@@ -374,61 +374,11 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 	return plan, nil
 }
 
-// Bound the dense interference matrix to 2 MiB per function. Above this
-// limit, assigning distinct slots costs O(R) space and preserves exact maps.
-// Block liveness and the output maps have their own storage costs.
-const maxColorRoots = 4096
-
 func assignSlots(needsSlot []bool, spOrder []ssa.ValueID, spLive map[ssa.ValueID]bitvec.BitVec) ([]int32, int32) {
-	numRoots := int32(len(needsSlot))
-	rootSlot := make([]int32, numRoots)
-	for i := range rootSlot {
-		rootSlot[i] = -1
+	coLive := make([]bitvec.BitVec, len(spOrder))
+	for i, sp := range spOrder {
+		coLive[i] = spLive[sp]
 	}
-	var numSlots int32
-	if numRoots > maxColorRoots {
-		for r, live := range needsSlot {
-			if live {
-				rootSlot[r] = numSlots
-				numSlots++
-			}
-		}
-		return rootSlot, numSlots
-	}
-	// Reuse slots for noninterfering roots.
-	adj := make([]bitvec.BitVec, numRoots)
-	for r := range numRoots {
-		adj[r] = bitvec.New(numRoots)
-	}
-	for _, sp := range spOrder {
-		live := spLive[sp]
-		for r1 := live.Next(0); r1 >= 0; r1 = live.Next(r1 + 1) {
-			for r2 := live.Next(r1 + 1); r2 >= 0; r2 = live.Next(r2 + 1) {
-				adj[r1].Set(r2)
-				adj[r2].Set(r1)
-			}
-		}
-	}
-
-	for r := int32(0); r < numRoots; r++ {
-		if !needsSlot[r] {
-			continue
-		}
-		used := make([]bool, numSlots+1)
-		for nb := adj[r].Next(0); nb >= 0; nb = adj[r].Next(nb + 1) {
-			if s := rootSlot[nb]; s >= 0 && s < int32(len(used)) {
-				used[s] = true
-			}
-		}
-		var slot int32
-		for used[slot] {
-			slot++
-		}
-		rootSlot[r] = slot
-		if slot+1 > numSlots {
-			numSlots = slot + 1
-		}
-	}
-
+	rootSlot, numSlots, _ := ssa.ColorCoLive(len(needsSlot), needsSlot, coLive, 0)
 	return rootSlot, numSlots
 }

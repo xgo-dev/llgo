@@ -1,13 +1,27 @@
 package ssa
 
+import (
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+type frontierTable struct {
+	df [][]BlockID
+}
+
 // DomTree holds Cooper-Harvey-Kennedy immediate dominators and dominance frontiers
-// (mirroring cmd/compile/internal/ssa/dom.go).
+// (mirroring cmd/compile/internal/ssa/dom.go). All accessor slices (RPO, Children,
+// Frontier) are clipped read-only views; Frontier computation is guarded by
+// sync.Once with a lock-free atomic fast path so a DomTree cached on an immutable
+// Func may be shared safely across goroutines.
 type DomTree struct {
-	rpo      []BlockID
-	rpoIndex []int32
-	idom     []BlockID
-	children [][]BlockID
-	frontier [][]BlockID // Populated by ComputeFrontiers
+	rpo          []BlockID
+	rpoIndex     []int32
+	idom         []BlockID
+	children     [][]BlockID
+	frontierOnce sync.Once
+	frontier     atomic.Pointer[frontierTable] // Populated lazily by ComputeFrontiers
 }
 
 // BuildDomTree computes Cooper-Harvey-Kennedy immediate dominators over f's
@@ -115,6 +129,10 @@ func BuildDomTreeWithCache(f FuncView, cache *Cache) *DomTree {
 			dt.children[parent] = append(dt.children[parent], b)
 		}
 	}
+	dt.rpo = slices.Clip(dt.rpo)
+	for i := range dt.children {
+		dt.children[i] = slices.Clip(dt.children[i])
+	}
 	return dt
 }
 
@@ -154,42 +172,63 @@ func (d *DomTree) Dominates(a, b BlockID) bool {
 
 // Frontier returns the dominance frontier of block b (populated by ComputeFrontiers).
 func (d *DomTree) Frontier(b BlockID) []BlockID {
-	if d == nil || uint64(b) >= uint64(len(d.frontier)) {
+	if d == nil {
 		return nil
 	}
-	return d.frontier[b]
+	ft := d.frontier.Load()
+	if ft == nil || uint64(b) >= uint64(len(ft.df)) {
+		return nil
+	}
+	return ft.df[b]
 }
 
 // ComputeFrontiers populates dominance frontiers for all reachable blocks in f.
+// Panics if f does not match this DomTree's block count. Safe for concurrent
+// calls on a shared DomTree; computed strictly once via sync.Once with a
+// lock-free atomic fast path on subsequent calls.
 func (d *DomTree) ComputeFrontiers(f FuncView) {
-	n := f.NumBlocks()
-	df := make([][]BlockID, n)
-	hasEdge := make([]map[BlockID]bool, n)
-	for _, b := range d.rpo {
-		bv := f.BlockView(b)
-		if bv.NumPreds() < 2 {
-			continue
-		}
-		for i := range bv.NumPreds() {
-			p := bv.Pred(i)
-			if uint64(p) >= uint64(n) || d.rpoIndex[p] < 0 {
+	if d == nil {
+		return
+	}
+	if f == nil || f.NumBlocks() != len(d.rpoIndex) {
+		panic("ssa: ComputeFrontiers FuncView block count mismatches DomTree")
+	}
+	if d.frontier.Load() != nil {
+		return
+	}
+	d.frontierOnce.Do(func() {
+		n := f.NumBlocks()
+		df := make([][]BlockID, n)
+		hasEdge := make([]map[BlockID]bool, n)
+		for _, b := range d.rpo {
+			bv := f.BlockView(b)
+			if bv.NumPreds() < 2 {
 				continue
 			}
-			runner := p
-			for runner != NoBlock && runner != d.idom[b] {
-				if hasEdge[runner] == nil {
-					hasEdge[runner] = make(map[BlockID]bool)
+			for i := range bv.NumPreds() {
+				p := bv.Pred(i)
+				if uint64(p) >= uint64(n) || d.rpoIndex[p] < 0 {
+					continue
 				}
-				if !hasEdge[runner][b] {
-					hasEdge[runner][b] = true
-					df[runner] = append(df[runner], b)
+				runner := p
+				for runner != NoBlock && runner != d.idom[b] {
+					if hasEdge[runner] == nil {
+						hasEdge[runner] = make(map[BlockID]bool)
+					}
+					if !hasEdge[runner][b] {
+						hasEdge[runner][b] = true
+						df[runner] = append(df[runner], b)
+					}
+					if runner == d.idom[runner] {
+						break
+					}
+					runner = d.idom[runner]
 				}
-				if runner == d.idom[runner] {
-					break
-				}
-				runner = d.idom[runner]
 			}
 		}
-	}
-	d.frontier = df
+		for i := range df {
+			df[i] = slices.Clip(df[i])
+		}
+		d.frontier.Store(&frontierTable{df: df})
+	})
 }

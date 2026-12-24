@@ -30,10 +30,19 @@ Proved theorems:
   3. `slot_reuse_stale_counterexample`: Without `CycleRule` (allowing an unrefreshed
      tainted register to survive across `alloc`), a read observes stale generation `0`
      while the slot is at generation `1`.
+  4. `cross_suspend_stack_sound`: Under `NoEscapeRule` plus the cross-suspend native-stack
+     rule (no register holds provenance of native-stack allocation `a` across `suspend`,
+     matching Stage 4 `internal/escape/suspend.go` and Stage 5 `internal/coro/promote.go`),
+     no reachable state ever holds a dangling pointer to torn-down native-stack slot `a`.
+  5. `cross_suspend_dangling_counterexample`: Without promoting a cross-suspend native-stack
+     allocation, executing `[.alloc 0 1, .suspend]` leaves `r0` referencing a torn-down
+     native-stack frame.
 
 Tie to code:
-  Defines the exact soundness contract and loop-reuse precondition for Stage 4
-  `internal/escape` and Stage 6 `dstack` lowering (Proposal 02 §4 & Proposal 04 §6).
+  Defines the exact soundness contract, loop-reuse precondition, and cross-suspend
+  promotion rule for Stage 4 `internal/escape` (`escape.go`, `suspend.go`), Stage 5
+  `internal/coro/promote.go`, and Stage 6 `dstack` lowering (Proposal 02 §4, Proposal 03
+  §3, Proposal 04 §6).
 -/
 
 namespace LLGoNewGen.Escape
@@ -373,8 +382,108 @@ theorem slot_reuse_stale_counterexample :
     st.regs 1 = some (1, 1) ∧ st.gen 1 = 2 ∧ (1 : Nat) ≠ 2 := by
   decide
 
+/-! ### Cross-Suspend Native-Stack Soundness (Stage 4 `escape/suspend.go` & Stage 5 `coro/promote.go`) -/
+
+inductive SuspendInstr where
+  | base    (ins : Instr)
+  | suspend (live : List Var)
+  deriving Repr, DecidableEq
+
+structure SuspendState where
+  base     : State
+  dangling : Bool
+
+def SuspendState.init : SuspendState :=
+  { base := State.init, dangling := false }
+
+/-- Executing `suspend live` tears down the native OS stack frame for any
+    native-stack allocation `a` that is still live in a register across the
+    suspend point (recording `dangling = true`). -/
+def stepSuspend (a : AllocId) (st : SuspendState) : SuspendInstr → SuspendState
+  | .base ins =>
+      { st with base := step st.base ins }
+  | .suspend live =>
+      let hasLiveA := live.any fun v =>
+        match st.base.regs v with
+        | some (id, _) => decide (id = a)
+        | none => false
+      { st with dangling := st.dangling || hasLiveA }
+
+def runSuspend (a : AllocId) (st : SuspendState) : List SuspendInstr → SuspendState
+  | [] => st
+  | i :: is => runSuspend a (stepSuspend a st i) is
+
+/-- Static certificate for keeping allocation `a` on the native OS stack across
+    a suspending function: every base op satisfies `instrOK a T`, AND no variable
+    live across any `suspend` site belongs to `a`'s taint closure `T`. -/
+def suspendInstrOK (a : AllocId) (T : Var → Bool) : SuspendInstr → Prop
+  | .base ins => instrOK a T ins
+  | .suspend live => ∀ v ∈ live, T v = false
+
+def NoDanglingStackInv (a : AllocId) (T : Var → Bool) (st : SuspendState) : Prop :=
+  NoEscapeInv a T st.base ∧ st.dangling = false
+
+theorem cross_suspend_step_preserves (a : AllocId) (T : Var → Bool) (st : SuspendState)
+    (ins : SuspendInstr) (hinv : NoDanglingStackInv a T st) (hok : suspendInstrOK a T ins) :
+    NoDanglingStackInv a T (stepSuspend a st ins) := by
+  rcases hinv with ⟨hbase, hdang⟩
+  cases ins with
+  | base b =>
+      exact ⟨noEscapeInv_step a T st.base b hbase hok, hdang⟩
+  | suspend live =>
+      refine ⟨hbase, ?_⟩
+      simp only [stepSuspend, hdang, Bool.false_or]
+      cases h : (live.any fun v =>
+        match st.base.regs v with
+        | some (id, _) => decide (id = a)
+        | none => false) with
+      | false => rfl
+      | true =>
+          rw [List.any_eq_true] at h
+          rcases h with ⟨v, hvmem, hvdec⟩
+          cases hreg : st.base.regs v with
+          | none => simp [hreg] at hvdec
+          | some p =>
+              rcases p with ⟨id, g⟩
+              simp [hreg] at hvdec
+              subst hvdec
+              have ha : hasAlloc id (st.base.regs v) := by rw [hreg]; trivial
+              have ht := hbase.1 v ha
+              have hf := hok v hvmem
+              rw [hf] at ht
+              cases ht
+
+/-- Soundness of Stage 4/5 cross-suspend native-stack eligibility: if every
+    instruction satisfies `suspendInstrOK a T` (so any allocation live across a
+    suspend point was promoted to heap instead), no reachable state leaks `a` or
+    leaves a dangling native-stack pointer across suspension. -/
+theorem cross_suspend_stack_sound (a : AllocId) (T : Var → Bool) (prog : List SuspendInstr)
+    (hok : ∀ ins ∈ prog, suspendInstrOK a T ins) :
+    NoDanglingStackInv a T (runSuspend a SuspendState.init prog) := by
+  have initInv : NoDanglingStackInv a T SuspendState.init := ⟨noEscapeInv_init a T, rfl⟩
+  have go : ∀ st (ps : List SuspendInstr), NoDanglingStackInv a T st →
+      (∀ ins ∈ ps, suspendInstrOK a T ins) → NoDanglingStackInv a T (runSuspend a st ps) := by
+    intro st ps
+    induction ps generalizing st with
+    | nil => intro h _; exact h
+    | cons i is ih =>
+        intro h hall
+        exact ih (stepSuspend a st i)
+          (cross_suspend_step_preserves a T st i h (hall i List.mem_cons_self))
+          (fun ins hm => hall ins (List.mem_cons_of_mem i hm))
+  exact go SuspendState.init prog initInv hok
+
+/-- Negative counterexample: keeping native-stack allocation `1` live in `r0`
+    across `suspend [0]` produces `dangling = true`. -/
+theorem cross_suspend_dangling_counterexample :
+    let prog : List SuspendInstr := [.base (.alloc 0 1), .suspend [0]]
+    (runSuspend 1 SuspendState.init prog).dangling = true := by
+  decide
+
 #print axioms no_escape_sound
 #print axioms slot_reuse_cycle_sound
 #print axioms slot_reuse_stale_counterexample
+#print axioms cross_suspend_stack_sound
+#print axioms cross_suspend_dangling_counterexample
 
 end LLGoNewGen.Escape

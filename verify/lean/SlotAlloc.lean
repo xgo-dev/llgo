@@ -2,9 +2,9 @@
 SlotAlloc.lean — LLGo NewGen Formal Verification (Group 3: Safepoint Root Slot Allocation)
 
 Target package/rule:
-  internal/liveness/liveness.go: Plan, assignSlots (greedy graph coloring for <= 4096
-  canonical roots and deterministic distinct-slot linear fallback for > 4096 roots),
-  and per-safepoint StackMap (LivePtrs bitmap + Bindings).
+  internal/ssa/coloring.go (`DefaultMaxColorNodes = 4096`, `ColorCoLive`, `ColorCompatible`)
+  and internal/liveness/liveness.go (`Plan`, `assignSlots`, per-safepoint `StackMap`
+  `LivePtrs` bitmap + `Bindings`).
 
 Model & assumptions:
   Given a finite set of safepoints `SP` and canonical base GC roots `Root` (`Nat`),
@@ -21,17 +21,23 @@ Proved theorems:
   1. `coloring_yields_valid_plan`: ANY interference-respecting coloring (assigning distinct
      in-range slots to roots co-live at any safepoint) produces a `ValidPlan` when
      `buildStackMap` derives `bindings` and `bitmap` from `liveAt` and `valueSlot`.
-  2. `linear_fallback_yields_valid_plan`: The `> 4096` linear fallback (assigning each
+  2. `compatible_coloring_yields_valid_plan`: ANY equivalence-class compatible coloring
+     (`ssa.ColorCompatible`, where two roots sharing a slot both avoid interference AND
+     belong to the same compatibility class `cls`) yields both a `ValidPlan` and
+     slot-class homogeneity (`valueSlot r1 = valueSlot r2 → cls r1 = cls r2`).
+  3. `linear_fallback_yields_valid_plan`: The `> 4096` linear fallback (assigning each
      live root its unique index in a deduplicated root table) unconditionally satisfies
      the interference-coloring hypothesis and therefore yields a `ValidPlan`.
-  3. `disjoint_roots_reuse_slot_valid`: Two non-overlapping roots at distinct safepoints
+  4. `disjoint_roots_reuse_slot_valid`: Two non-overlapping roots at distinct safepoints
      sharing slot `0` (`shadowSlots = 1`) satisfy `ValidPlan`.
-  4. `missing_root_invalid`, `collision_invalid`, `bitmap_mismatch_invalid`: All three
+  5. `missing_root_invalid`, `collision_invalid`, `bitmap_mismatch_invalid`: All three
      injected mutant classes are proved to violate `ValidPlan`.
 
 Tie to code:
-  Mirrors `internal/liveness/liveness.go:324-412`; runtime outputs on both `<= 4096`
-  and `> 4096` inputs are checked independently in `internal/liveness/verify_formal_test.go`.
+  Mirrors `internal/ssa/coloring.go` (`ColorCoLive`, `ColorCompatible`) and
+  `internal/liveness/liveness.go` (`Analyze`, `assignSlots`); runtime outputs on both
+  `<= 4096` and `> 4096` inputs are checked independently in
+  `internal/liveness/verify_formal_test.go` and `internal/ssa/coloring_test.go`.
 -/
 
 namespace LLGoNewGen.SlotAlloc
@@ -63,8 +69,9 @@ def ValidPlan (sps : List SP) (liveAt : SP → List Root) (p : Plan) : Prop :=
     -- (4) Exact bitmap <-> bindings correspondence.
     (∀ s, sm.bitmap s = true ↔ ∃ r, (s, r) ∈ sm.bindings)
 
-/-- Canonical StackMap construction from `liveAt` and `valueSlot` (models lines 336-350
-    of `internal/liveness/liveness.go`). -/
+/-- Canonical StackMap construction from `liveAt` and `valueSlot` (models the StackMap
+    loop in `Analyze` in `internal/liveness/liveness.go`, paired with `ssa.ColorCoLive`
+    and `ssa.ColorCompatible` in `internal/ssa/coloring.go`). -/
 def buildBindings (valueSlot : Root → Option Slot) (roots : List Root) : List (Slot × Root) :=
   roots.filterMap fun r => (valueSlot r).map fun s => (s, r)
 
@@ -147,6 +154,24 @@ theorem coloring_yields_valid_plan
     exact ⟨hr, hs, hlt⟩
   · intro s
     exact buildBitmap_iff (buildBindings valueSlot (liveAt sp)) s
+
+/-- Theorem 2: Equivalence-class compatible coloring (`ssa.ColorCompatible`) yields both
+    a `ValidPlan` and per-slot compatibility-class homogeneity (e.g. identical Go types
+    or single-word GC pointers in coroutine frames). -/
+theorem compatible_coloring_yields_valid_plan
+    {Class : Type}
+    (sps : List SP)
+    (liveAt : SP → List Root)
+    (shadowSlots : Nat)
+    (cls : Root → Class)
+    (valueSlot : Root → Option Slot)
+    (hbound : ∀ sp ∈ sps, ∀ r ∈ liveAt sp, ∃ s, valueSlot r = some s ∧ s < shadowSlots)
+    (hdisj : ∀ sp ∈ sps, ∀ r1 ∈ liveAt sp, ∀ r2 ∈ liveAt sp, ∀ s,
+      valueSlot r1 = some s → valueSlot r2 = some s → r1 = r2)
+    (hcompat : ∀ r1 r2 s, valueSlot r1 = some s → valueSlot r2 = some s → cls r1 = cls r2) :
+    ValidPlan sps liveAt (buildPlan shadowSlots valueSlot liveAt) ∧
+    (∀ r1 r2 s, valueSlot r1 = some s → valueSlot r2 = some s → cls r1 = cls r2) :=
+  ⟨coloring_yields_valid_plan sps liveAt shadowSlots valueSlot hbound hdisj, hcompat⟩
 
 /-- Linear fallback (> 4096 canonical roots): assigns each root in a duplicate-free
     canonical root table `rootIDs` its unique position `0 .. rootIDs.length - 1`. -/
@@ -246,6 +271,7 @@ theorem bitmap_mismatch_invalid :
   cases htrue
 
 #print axioms coloring_yields_valid_plan
+#print axioms compatible_coloring_yields_valid_plan
 #print axioms linear_fallback_yields_valid_plan
 #print axioms disjoint_roots_reuse_slot_valid
 #print axioms missing_root_invalid

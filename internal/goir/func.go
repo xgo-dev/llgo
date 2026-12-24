@@ -3,9 +3,14 @@ package goir
 import (
 	"math"
 	"slices"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+type loopCacheEntry struct {
+	loops []*ssa.Loop
+}
 
 type funcData struct {
 	sym            string
@@ -18,6 +23,8 @@ type funcData struct {
 	pkg            *Package
 	committed      bool   // Shared commit flag so copying FuncBuilder cannot bypass sealing
 	cfgGen         uint64 // Incremented on ResetCFG to invalidate old FuncView/BlockView handles
+	domCache       atomic.Pointer[ssa.DomTree]
+	loopCache      atomic.Pointer[loopCacheEntry]
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -60,8 +67,72 @@ func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPree
 func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }
 func (f Func) IsExported() bool           { return f.rec.policy&PolicyExported != 0 }
 
-func (f Func) DomTree() *ssa.DomTree { return ssa.BuildDomTree(f) }
-func (f Func) Loops() []*ssa.Loop    { return f.DomTree().Loops(f) }
+// DomTree returns the shared read-only Cooper-Harvey-Kennedy dominator tree
+// for f. Once f is committed to a Package (making its CFG permanently immutable),
+// the result is lazily cached lock-free via atomic.Pointer on first real query
+// (Package.Verify does not populate the cache eagerly) so repeated queries across
+// Stage 4, 5, and 6 and concurrent workers reuse the same *ssa.DomTree.
+// Callers must treat the returned *ssa.DomTree and its slice views as read-only.
+func (f Func) DomTree() *ssa.DomTree {
+	if !f.rec.committed {
+		return ssa.BuildDomTree(f)
+	}
+	if dt := f.rec.domCache.Load(); dt != nil {
+		return dt
+	}
+	dt := ssa.BuildDomTree(f)
+	if f.rec.domCache.CompareAndSwap(nil, dt) {
+		return dt
+	}
+	return f.rec.domCache.Load()
+}
+
+// Loops returns the natural loop nesting forest for f. Once f is committed to
+// a Package, the computed forest is lazily cached lock-free and each call
+// returns a defensive deep copy of the slice, *ssa.Loop structs, and Parent
+// links so callers cannot mutate or race on shared cache state.
+func (f Func) Loops() []*ssa.Loop {
+	if !f.rec.committed {
+		return f.DomTree().Loops(f)
+	}
+	if lc := f.rec.loopCache.Load(); lc != nil {
+		return cloneLoops(lc.loops)
+	}
+	lc := &loopCacheEntry{loops: f.DomTree().Loops(f)}
+	if f.rec.loopCache.CompareAndSwap(nil, lc) {
+		return cloneLoops(lc.loops)
+	}
+	return cloneLoops(f.rec.loopCache.Load().loops)
+}
+
+func cloneLoops(src []*ssa.Loop) []*ssa.Loop {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]*ssa.Loop, len(src))
+	byOrig := make(map[*ssa.Loop]*ssa.Loop, len(src))
+	for i, l := range src {
+		if l == nil {
+			continue
+		}
+		cp := &ssa.Loop{
+			Header:    l.Header,
+			Preheader: l.Preheader,
+			Latches:   slices.Clone(l.Latches),
+			Exits:     slices.Clone(l.Exits),
+			Blocks:    slices.Clone(l.Blocks),
+			Depth:     l.Depth,
+		}
+		dst[i] = cp
+		byOrig[l] = cp
+	}
+	for i, l := range src {
+		if l != nil && l.Parent != nil {
+			dst[i].Parent = byOrig[l.Parent]
+		}
+	}
+	return dst
+}
 func (f Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(f, track)
 }

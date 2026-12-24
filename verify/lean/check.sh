@@ -34,6 +34,7 @@ echo "Lean toolchain verified: ${ACTUAL_VER_LINE}"
 shopt -s nullglob
 REQUIRED_FILES=(
   "CFenceEpoch.lean"
+  "CGUSharding.lean"
   "CacheSoundness.lean"
   "Defer.lean"
   "Escape.lean"
@@ -92,6 +93,14 @@ required = {
         "LLGoNewGen.CFenceEpoch.saturated_always_fenced",
         "LLGoNewGen.CFenceEpoch.naive_wrap_counterexample",
     ],
+    "CGUSharding.lean": [
+        "LLGoNewGen.CGUSharding.shard_partition_exact",
+        "LLGoNewGen.CGUSharding.cross_shard_ref_linkable",
+        "LLGoNewGen.CGUSharding.coro_pair_colocated_preserves_internal",
+        "LLGoNewGen.CGUSharding.single_func_edit_isolated",
+        "LLGoNewGen.CGUSharding.unpromoted_internal_cross_ref_invalid",
+        "LLGoNewGen.CGUSharding.split_coro_pair_forces_promotion",
+    ],
     "Defer.lean": [
         "LLGoNewGen.Defer.path_strictly_increasing",
         "LLGoNewGen.Defer.pendingDesc_strictly_decreasing",
@@ -104,6 +113,8 @@ required = {
         "LLGoNewGen.Escape.no_escape_sound",
         "LLGoNewGen.Escape.slot_reuse_cycle_sound",
         "LLGoNewGen.Escape.slot_reuse_stale_counterexample",
+        "LLGoNewGen.Escape.cross_suspend_stack_sound",
+        "LLGoNewGen.Escape.cross_suspend_dangling_counterexample",
     ],
     "KeepSucc.lean": [
         "LLGoNewGen.KeepSucc.filterNotDrop_length_eq",
@@ -124,6 +135,7 @@ required = {
     ],
     "SlotAlloc.lean": [
         "LLGoNewGen.SlotAlloc.coloring_yields_valid_plan",
+        "LLGoNewGen.SlotAlloc.compatible_coloring_yields_valid_plan",
         "LLGoNewGen.SlotAlloc.linear_fallback_yields_valid_plan",
         "LLGoNewGen.SlotAlloc.disjoint_roots_reuse_slot_valid",
         "LLGoNewGen.SlotAlloc.missing_root_invalid",
