@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func applyInPlaceRewrites(
@@ -346,6 +347,7 @@ func rebuildWithBimorphicDiamonds(
 		wireTerminator(oldBi, curBlk)
 	}
 
+	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
 	pkg.ReplaceFunc(fb)
 	return nil
 }

@@ -330,8 +330,8 @@ func checkFunc(f *Func) error {
 		if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
 			return fmt.Errorf("lir: func %s param[%d] references invalid or void TypeID %d", f.Spec.Sym, i, p.TypeID)
 		}
-		if p.IsByVal() && p.ByValSize <= 0 {
-			return fmt.Errorf("lir: func %s param[%d] ByVal requires positive ByValSize", f.Spec.Sym, i)
+		if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
+			return fmt.Errorf("lir: func %s param[%d] ByVal/SRet requires positive ByValSize", f.Spec.Sym, i)
 		}
 	}
 	for i, rt := range f.Spec.Sig.Results {
@@ -361,8 +361,8 @@ func checkFunc(f *Func) error {
 			if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
 				return fmt.Errorf("lir: func %s callSig[%s] param[%d] references invalid or void TypeID %d", f.Spec.Sym, vid, i, p.TypeID)
 			}
-			if p.IsByVal() && p.ByValSize <= 0 {
-				return fmt.Errorf("lir: func %s callSig[%s] param[%d] ByVal requires positive ByValSize", f.Spec.Sym, vid, i)
+			if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
+				return fmt.Errorf("lir: func %s callSig[%s] param[%d] ByVal/SRet requires positive ByValSize", f.Spec.Sym, vid, i)
 			}
 		}
 		for i, rt := range csig.Results {

@@ -1,6 +1,10 @@
 package lower_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	gotypes "go/types"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -10,7 +14,54 @@ import (
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
+
+func buildGoIRFromSource(t *testing.T, pkgPath, src string, spec *target.Spec, scope directive.PackageScope) *goir.Package {
+	t.Helper()
+	if spec == nil {
+		var err error
+		spec, err = target.Resolve("linux", "amd64", "")
+		if err != nil {
+			t.Fatalf("target.Resolve: %v", err)
+		}
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	fd := directive.ParseFile(fset, file, spec.GOOS, spec.GOARCH, scope)
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+	}
+	tpkg, err := (&types.Config{
+		Target:    spec,
+		GoVersion: "go1.24",
+		Scope:     scope,
+	}).Check(fset, pkgPath, []*ast.File{file}, []*directive.FileDirectives{fd}, info)
+	if err != nil {
+		t.Fatalf("types.Check: %v", err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:         []*directive.FileDirectives{fd},
+		GOOS:         spec.GOOS,
+		GOARCH:       spec.GOARCH,
+		Scope:        scope,
+		GoWordSize:   spec.WordSize(),
+		PhysAddrSize: spec.PtrSize(),
+	}, tpkg, fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("goir.BuildPackage: %v", err)
+	}
+	return pkg
+}
 
 func TestLowerAtomicRMWPacking(t *testing.T) {
 	pkg := goir.NewPackage("example.com/atomicp0", 8, 8)
@@ -33,8 +84,12 @@ func TestLowerAtomicRMWPacking(t *testing.T) {
 	// 2. Bare ordering AtomicSeqCst + non-zero AuxSym("sub").
 	r2, m2 := b0.AddMemOp(goir.OpAtomic, m1.ID(), lir.AtomicSeqCst, symSub, 0, []goir.TypeID{i64T}, p, r1[0].ID())
 	// 3. Bare ordering AtomicAcqRel with auxSym==0 -> defaults to RMWXchg + OrderAcqRel (never OrderUnordered or SymID(0)).
-	r3, _ := b0.AddMemOp(goir.OpAtomic, m2.ID(), lir.AtomicAcqRel, 0, 0, []goir.TypeID{i64T}, p, r2[0].ID())
-	b0.Set(goir.Ret(r3[0].ID()))
+	r3, m3 := b0.AddMemOp(goir.OpAtomic, m2.ID(), lir.AtomicAcqRel, 0, 0, []goir.TypeID{i64T}, p, r2[0].ID())
+	// 4. Pre-packed lir.PackAtomicRMW(RMWAdd, OrderUnordered) must NOT collide with bare AtomicMonotonic (== 1).
+	r4, m4 := b0.AddMemOp(goir.OpAtomic, m3.ID(), lir.PackAtomicRMW(lir.RMWAdd, lir.OrderUnordered), 0, 0, []goir.TypeID{i64T}, p, r3[0].ID())
+	// 5. Bare ordering AtomicMonotonic (== 1) with auxSym==0 -> RMWXchg + OrderMonotonic.
+	r5, _ := b0.AddMemOp(goir.OpAtomic, m4.ID(), lir.AtomicMonotonic, 0, 0, []goir.TypeID{i64T}, p, r4[0].ID())
+	b0.Set(goir.Ret(r5[0].ID()))
 	pkg.AddFunc(fb)
 	pkg.Freeze()
 
@@ -61,6 +116,8 @@ func TestLowerAtomicRMWPacking(t *testing.T) {
 		{int64(lir.RMWAdd), int64(lir.OrderAcqRel)},
 		{int64(lir.RMWSub), int64(lir.OrderSeqCst)},
 		{int64(lir.RMWXchg), int64(lir.OrderAcqRel)},
+		{int64(lir.RMWAdd), int64(lir.OrderUnordered)},
+		{int64(lir.RMWXchg), int64(lir.OrderMonotonic)},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d OpAtomicRMW values (%v), want %d", len(got), got, len(want))
@@ -411,6 +468,9 @@ func TestLowerIntShiftDivGuardsAndStringOrdering(t *testing.T) {
 	if got := countCallSym(fn, "runtime.panicdivide"); got != 3 {
 		t.Fatalf("expected 3 runtime.panicdivide guards (sdiv, srem, udiv), got %d", got)
 	}
+	if got := countCallSym(fn, "runtime.panicshift"); got != 1 {
+		t.Fatalf("expected 1 runtime.panicshift guard (dynamic signed s2 := s1 >> y), got %d", got)
+	}
 	if countOp(fn, lir.OpSelect) < 5 {
 		t.Fatalf("expected >= 5 OpSelect guards for dynamic shifts and signed MinInt/-1 div/rem, got %d", countOp(fn, lir.OpSelect))
 	}
@@ -418,6 +478,75 @@ func TestLowerIntShiftDivGuardsAndStringOrdering(t *testing.T) {
 	fnS := cgu.Func("example.com/guards.StrCmp")
 	if got := countCallSym(fnS, "runtime.cmpstring"); got != 4 {
 		t.Fatalf("expected 4 runtime.cmpstring calls for <,<=,>,>=, got %d", got)
+	}
+}
+
+func TestLowerNegativeSignedShiftPanics(t *testing.T) {
+	pkg := goir.NewPackage("example.com/negshift", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	i8T := pkg.AddBasicType(goir.TypeInt8)
+	u8T := pkg.AddBasicType(goir.TypeUint8)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	pkg.NewFunc("example.com/negshift.onDefer", voidSig)
+	symDefer := pkg.AddSymbol("example.com/negshift.onDefer")
+
+	// 1. Dynamic signed shift (with defer -> BlockInvoke unwind) + constant negative signed shifts.
+	sig := pkg.AddFuncType([]goir.TypeID{i64T, i8T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/negshift.SignedShifts", sig)
+	b0 := fb.NewBlock()
+	m0 := fb.InitMem()
+	x, s8 := fb.Param(0), fb.Param(1)
+	_, m1 := b0.AddMemOp(goir.OpDeferPush, m0, 0, symDefer, 0, nil)
+	cNeg1 := b0.AddConstInt(i8T, -1)
+	cPos3 := b0.AddConstInt(i8T, 3)
+	d1 := b0.AddOp(goir.OpShl, i64T, ssa.NoValue, 0, 0, 0, x, s8)
+	d2 := b0.AddOp(goir.OpShr, i64T, ssa.NoValue, 0, 0, 0, d1.ID(), cNeg1.ID())
+	d3 := b0.AddOp(goir.OpShl, i64T, ssa.NoValue, 0, 0, 0, d2.ID(), cPos3.ID())
+	_, _ = b0.AddMemOp(goir.OpDeferRun, m1.ID(), 0, 0, 0, nil)
+	b0.Set(goir.Ret(d3.ID()))
+	pkg.AddFunc(fb)
+
+	// 2. Unsigned shifts (dynamic + constant) must NEVER emit runtime.panicshift.
+	sigU := pkg.AddFuncType([]goir.TypeID{i64T, u8T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fbU := pkg.NewFuncBuilder("example.com/negshift.UnsignedShifts", sigU)
+	ub0 := fbU.NewBlock()
+	uConst := ub0.AddConstInt(u8T, 255)
+	u1 := ub0.AddOp(goir.OpShl, i64T, ssa.NoValue, 0, 0, 0, fbU.Param(0), fbU.Param(1))
+	u2 := ub0.AddOp(goir.OpShr, i64T, ssa.NoValue, 0, 0, 0, u1.ID(), uConst.ID())
+	ub0.Set(goir.Ret(u2.ID()))
+	pkg.AddFunc(fbU)
+	pkg.Freeze()
+
+	cgu, err := lower.Run(pkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	fnS := cgu.Func("example.com/negshift.SignedShifts")
+	if got := countCallSym(fnS, "runtime.panicshift"); got != 2 {
+		t.Fatalf("expected 2 runtime.panicshift calls (dynamic s8 + const -1; const +3 skipped), got %d", got)
+	}
+	if err := verifyLIRShadowFrameBalance(fnS, nil); err != nil {
+		t.Fatalf("SignedShifts shadow balance failed: %v", err)
+	}
+	// Verify both panicshift calls inside defer-bearing function are BlockInvoke.
+	panicInvokes := 0
+	for bi := range fnS.NumBlocks() {
+		b := fnS.Block(ssa.BlockID(bi))
+		if b.Kind() == lir.BlockInvoke && b.NumControls() == 1 && fnS.Value(b.Control(0)).AuxSym == "runtime.panicshift" {
+			panicInvokes++
+		}
+	}
+	if panicInvokes != 2 {
+		t.Fatalf("expected both runtime.panicshift calls in defer function to use BlockInvoke, got %d", panicInvokes)
+	}
+
+	fnU := cgu.Func("example.com/negshift.UnsignedShifts")
+	if got := countCallSym(fnU, "runtime.panicshift"); got != 0 {
+		t.Fatalf("unsigned shifts must never emit runtime.panicshift, got %d", got)
 	}
 }
 
@@ -429,14 +558,20 @@ func TestLowerWasmImportExportAndLLVMIntrinsicMemTuple(t *testing.T) {
 	pkg := goir.NewPackage("example.com/wmod", 8, 4)
 	i32T := pkg.AddBasicType(goir.TypeInt32)
 
-	// Bodyless external Wasm import: "env.host_log".
+	// Explicit //go:wasmimport provenance (including dotted module name).
 	impSig := pkg.AddFuncType([]goir.TypeID{i32T}, []goir.TypeID{i32T}, directive.CallConvGo, false)
-	pkg.NewFunc("env.host_log", impSig)
+	impFB := pkg.NewFuncBuilder("my.dotted.mod.host_log", impSig)
+	impFB.SetWasmImport("my.dotted.mod", "host_log")
+	pkg.AddFunc(impFB)
+
+	// Bodyless //go:linkname without wasm provenance must NOT become a wasm import.
+	pkg.NewFunc("syscall.fd_fdstat_get_type", impSig)
 
 	// Defined //go:wasmexport function calling an OpLLVMIntrinsic returning (i32, mem).
 	expSig := pkg.AddFuncType([]goir.TypeID{i32T}, []goir.TypeID{i32T}, directive.CallConvGo, false)
 	fb := pkg.NewFuncBuilder("ExportedGrow", expSig)
 	fb.AddPolicy(goir.PolicyExported)
+	fb.SetWasmExport("ExportedGrow")
 	b0 := fb.NewBlock()
 	m0 := fb.InitMem()
 	cZero := b0.AddConstInt(i32T, 0)
@@ -456,9 +591,13 @@ func TestLowerWasmImportExportAndLLVMIntrinsicMemTuple(t *testing.T) {
 		t.Fatalf("cgu.Verify(wasm): %v", err)
 	}
 
-	impFn := cgu.Func("env.host_log")
-	if impFn == nil || impFn.Spec.Platform.WasmImportMod != "env" || impFn.Spec.Platform.WasmImportName != "host_log" {
+	impFn := cgu.Func("my.dotted.mod.host_log")
+	if impFn == nil || impFn.Spec.Platform.WasmImportMod != "my.dotted.mod" || impFn.Spec.Platform.WasmImportName != "host_log" {
 		t.Fatalf("unexpected Wasm import attrs: %+v", impFn.Spec.Platform)
+	}
+	linkFn := cgu.Func("syscall.fd_fdstat_get_type")
+	if linkFn == nil || linkFn.Spec.Platform.WasmImportMod != "" || linkFn.Spec.Platform.WasmImportName != "" {
+		t.Fatalf("bodyless //go:linkname must not become a Wasm import: %+v", linkFn.Spec.Platform)
 	}
 	expFn := cgu.Func("ExportedGrow")
 	if expFn == nil || expFn.Spec.Platform.WasmExportName != "ExportedGrow" {
@@ -466,5 +605,47 @@ func TestLowerWasmImportExportAndLLVMIntrinsicMemTuple(t *testing.T) {
 	}
 	if countOp(expFn, lir.OpLLVMIntrinsic) != 2 {
 		t.Fatalf("expected 2 OpLLVMIntrinsic ops with TypeMem stripped, got %d", countOp(expFn, lir.OpLLVMIntrinsic))
+	}
+
+	// End-to-end provenance check from Go source through types.Check -> goir.BuildPackage -> lower.Run.
+	src := `package wend
+
+import _ "unsafe"
+
+//go:wasmimport acme.host.v1 host_log
+func hostLog(x int32) int32
+
+//go:linkname fdStat syscall.fd_fdstat_get_type
+func fdStat(fd int32) int32
+
+//export c_callback
+func CCallback(x int32) int32 {
+	return x + 1
+}
+
+//go:wasmexport exported_entry
+func Entry(x int32) int32 {
+	return hostLog(x) + fdStat(x) + CCallback(x)
+}
+`
+	srcPkg := buildGoIRFromSource(t, "example.com/wend", src, spec, directive.ScopeRuntime)
+	srcCGU, err := lower.Run(srcPkg, nil, lower.Options{Target: spec})
+	if err != nil {
+		t.Fatalf("lower.Run(src wasm): %v", err)
+	}
+	if err := srcCGU.Verify(); err != nil {
+		t.Fatalf("srcCGU.Verify(wasm): %v", err)
+	}
+	if f := srcCGU.Func("acme.host.v1.host_log"); f == nil || f.Spec.Platform.WasmImportMod != "acme.host.v1" || f.Spec.Platform.WasmImportName != "host_log" {
+		t.Fatalf("dotted //go:wasmimport lost module/name provenance: %+v", f)
+	}
+	if f := srcCGU.Func("syscall.fd_fdstat_get_type"); f == nil || f.Spec.Platform.WasmImportMod != "" || f.Spec.Platform.WasmImportName != "" {
+		t.Fatalf("bodyless //go:linkname syscall.fd_fdstat_get_type was wrongly turned into wasm import: %+v", f.Spec.Platform)
+	}
+	if f := srcCGU.Func("c_callback"); f == nil || f.Spec.Platform.WasmExportName != "" {
+		t.Fatalf("//export C callback must not receive wasm-export-name: %+v", f.Spec.Platform)
+	}
+	if f := srcCGU.Func("exported_entry"); f == nil || f.Spec.Platform.WasmExportName != "exported_entry" {
+		t.Fatalf("//go:wasmexport missing wasm-export-name: %+v", f.Spec.Platform)
 	}
 }

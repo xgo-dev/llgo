@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"go/token"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -79,6 +81,29 @@ func maskConst(val int64, width int64) uint64 {
 	return uint64(val) & ((uint64(1) << uint(width)) - 1)
 }
 
+func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, pos token.Pos) {
+	bPanic := fl.lirFn.AddBlock()
+	bCont := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bPanic, bCont})
+
+	pCall := fl.lirFn.AddValue(bPanic, lir.OpCall, fl.tl.voidT, 0, sym)
+	fl.lirFn.Value(pCall).SetPos(pos)
+	fl.markSafepoint(pCall, nil)
+	if fl.hasDefer {
+		bNorm := fl.lirFn.AddBlock()
+		bLPad := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(bPanic, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		fl.routeUnwindToDeferDrain(bLPad, ex)
+	} else {
+		fl.lirFn.SetBlock(bPanic, lir.BlockUnreachable, nil, nil)
+	}
+	fl.curBlk = bCont
+}
+
 // lowerIntDivRem lowers integer OpDiv/OpRem honoring Go spec guards so LLVM
 // never sees UB/poison or hardware SIGFPE:
 //  1. Division/remainder by zero traps via runtime.panicdivide.
@@ -98,26 +123,7 @@ func (fl *funcLowerer) lowerIntDivRem(v goir.Value, physT lir.TypeID, x, y ssa.V
 	if !yIsConst || yUnsigned == 0 {
 		zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
 		isZero := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", y, zero)
-		bZero := fl.lirFn.AddBlock()
-		bNonZero := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isZero}, []ssa.BlockID{bZero, bNonZero})
-
-		pCall := fl.lirFn.AddValue(bZero, lir.OpCall, fl.tl.voidT, 0, "runtime.panicdivide")
-		fl.lirFn.Value(pCall).SetPos(v.Pos())
-		fl.markSafepoint(pCall, nil)
-		if fl.hasDefer {
-			bNorm := fl.lirFn.AddBlock()
-			bLPad := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bZero, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-			fl.routeUnwindToDeferDrain(bLPad, ex)
-		} else {
-			fl.lirFn.SetBlock(bZero, lir.BlockUnreachable, nil, nil)
-		}
-		fl.curBlk = bNonZero
+		fl.emitPanicGuard(isZero, "runtime.panicdivide", v.Pos())
 	}
 
 	if !isSigned {
@@ -157,9 +163,11 @@ func (fl *funcLowerer) lowerIntDivRem(v goir.Value, physT lir.TypeID, x, y ssa.V
 	return fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", isNegOne, negX, q)
 }
 
-// lowerIntShift lowers integer OpShl/OpShr honoring Go's overshift semantics
-// (shift >= W yields 0 for shl/lshr and sign-bit fill x >> (W-1) for signed
-// ashr) and matching operand bitwidths so LLVM never produces shift poison.
+// lowerIntShift lowers integer OpShl/OpShr honoring Go's shift semantics:
+//  1. Negative signed shift counts panic at run time via runtime.panicshift.
+//  2. Non-negative overshifts (shift >= W) yield 0 for shl/lshr and sign-bit
+//     fill x >> (W-1) for signed ashr.
+//  3. Operand bitwidths match so LLVM never produces shift poison.
 func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.ValueID, k goir.TypeKind, isRight, isSigned bool) ssa.ValueID {
 	w := intBitWidth(k, fl.tl.wordSize)
 	yGo := v.Arg(1)
@@ -167,13 +175,19 @@ func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.Va
 	yw := intBitWidth(yk, fl.tl.wordSize)
 	ySigned := isSignedIntKind(yk)
 
-	// Constant shift amount: fold overshift or emit poison-free constant shift directly.
+	// Constant shift amount: panic on negative signed count, fold overshift, or
+	// emit a poison-free constant shift directly.
 	if yGo.Op() == goir.OpConstInt {
 		amt := yGo.AuxInt()
 		var overshift bool
 		if ySigned {
 			sAmt := signExtendConst(amt, yw)
-			overshift = sAmt < 0 || sAmt >= w
+			if sAmt < 0 {
+				always := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+				fl.emitPanicGuard(always, "runtime.panicshift", v.Pos())
+				return fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+			}
+			overshift = sAmt >= w
 			amt = sAmt
 		} else {
 			uAmt := maskConst(amt, yw)
@@ -197,8 +211,15 @@ func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.Va
 		return fl.lirFn.AddValue(fl.curBlk, lir.OpLShr, physT, 0, "", x, cAmt)
 	}
 
-	// Dynamic shift amount: compare unsigned y < W at max(W, yW) width BEFORE truncation.
+	// Dynamic shift amount: guard negative signed shift count before overshift clamp.
 	yPhys := fl.lirFn.Value(y).TypeID
+	if ySigned {
+		zeroY := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, yPhys, 0, "")
+		isNeg := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSLT, "", y, zeroY)
+		fl.emitPanicGuard(isNeg, "runtime.panicshift", v.Pos())
+	}
+
+	// Compare unsigned y < W at max(W, yW) width BEFORE truncation.
 	cmpT := physT
 	yCmp := y
 	if yw > w {

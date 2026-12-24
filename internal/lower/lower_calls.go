@@ -63,10 +63,10 @@ func (fl *funcLowerer) callResultType(ls loweredSig) lir.TypeID {
 	}
 }
 
-func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.ValueID, sretSlot ssa.ValueID) {
+func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.ValueID, sretSlot ssa.ValueID) error {
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) == 0 {
-		return
+		return nil
 	}
 	out := make([]ssa.ValueID, len(resTypes))
 	if ls.hasSRet {
@@ -82,7 +82,10 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 				out[i] = fieldPtr
 				continue
 			}
-			physT, _ := fl.tl.lowerSSAType(rt.ID())
+			physT, err := fl.tl.lowerSSAType(rt.ID())
+			if err != nil {
+				return err
+			}
 			var lid ssa.ValueID
 			if rt.Size() == 0 {
 				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, physT, 0, "")
@@ -113,6 +116,7 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 	} else {
 		fl.valMap[v.ID()] = out[0]
 	}
+	return nil
 }
 
 func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal ssa.ValueID, rawArgs []ssa.ValueID, ls loweredSig, sretSlot ssa.ValueID, keepAlives []ssa.ValueID, safepoint bool) error {
@@ -147,8 +151,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		fl.curBlk = bNorm
 	}
 
-	fl.bindCallResults(v, ls, callID, sretSlot)
-	return nil
+	return fl.bindCallResults(v, ls, callID, sretSlot)
 }
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {

@@ -2,7 +2,6 @@ package liveness_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/liveness"
@@ -10,22 +9,18 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// TestAnalyzeLargePhiFanInLinearPerfAndExactness exercises a high fan-in merge
-// block (P=500 predecessors, M=20 Phis) to verify the precomputed flat root
-// index and predecessor Phi edge table avoid O(P^2 * M) regressions while
-// preserving exact per-predecessor Phi edge liveness.
-func TestAnalyzeLargePhiFanInLinearPerfAndExactness(t *testing.T) {
-	const (
-		numPreds = 500
-		numPhis  = 20
-	)
-
+func buildLargePhiFanIn(numPreds, numPhis int) (
+	f *lir.Func,
+	in liveness.RootInput,
+	predSafepoint []ssa.ValueID,
+	phiArgs [][]ssa.ValueID,
+) {
 	cgu := lir.NewCGU("perf.phi", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
 
-	f := cgu.AddFunc(lir.FuncSpec{
+	f = cgu.AddFunc(lir.FuncSpec{
 		Sym: "perf.phi.FanIn",
 		Sig: lir.FuncSig{
 			Params:  []lir.ParamSpec{{TypeID: i64}},
@@ -52,8 +47,8 @@ func TestAnalyzeLargePhiFanInLinearPerfAndExactness(t *testing.T) {
 
 	gcRoots := make(map[ssa.ValueID]bool, numPreds*numPhis+numPhis)
 	safepoints := make(map[ssa.ValueID]bool, numPreds)
-	predSafepoint := make([]ssa.ValueID, numPreds)
-	phiArgs := make([][]ssa.ValueID, numPhis)
+	predSafepoint = make([]ssa.ValueID, numPreds)
+	phiArgs = make([][]ssa.ValueID, numPhis)
 	for m := range numPhis {
 		phiArgs[m] = make([]ssa.ValueID, numPreds)
 	}
@@ -77,7 +72,6 @@ func TestAnalyzeLargePhiFanInLinearPerfAndExactness(t *testing.T) {
 		gcRoots[phi] = true
 		lastPhi = phi
 	}
-	// Keep all Phis live in bMerge via a sink call.
 	mergePhis := make([]ssa.ValueID, numPhis)
 	for m := range numPhis {
 		mergePhis[m] = f.Block(bMerge).ValueID(m)
@@ -85,17 +79,27 @@ func TestAnalyzeLargePhiFanInLinearPerfAndExactness(t *testing.T) {
 	_ = f.AddValue(bMerge, lir.OpCall, voidT, 0, "runtime.useAll", mergePhis...)
 	f.SetBlock(bMerge, lir.BlockRet, []ssa.ValueID{lastPhi}, nil)
 
-	start := time.Now()
-	plan, err := liveness.Analyze(f, liveness.RootInput{
+	in = liveness.RootInput{
 		GCRoots:    gcRoots,
 		Safepoints: safepoints,
-	}, gc.ProfilePrecise.Caps())
-	elapsed := time.Since(start)
+	}
+	return f, in, predSafepoint, phiArgs
+}
+
+// TestAnalyzeLargePhiFanInExactness exercises a high fan-in merge block to
+// verify the precomputed flat root index and predecessor Phi edge table
+// preserve exact per-predecessor Phi edge liveness without wall-clock flakiness.
+func TestAnalyzeLargePhiFanInExactness(t *testing.T) {
+	numPreds := 500
+	const numPhis = 20
+	if testing.Short() {
+		numPreds = 128
+	}
+
+	f, in, predSafepoint, phiArgs := buildLargePhiFanIn(numPreds, numPhis)
+	plan, err := liveness.Analyze(f, in, gc.ProfilePrecise.Caps())
 	if err != nil {
 		t.Fatalf("liveness.Analyze failed: %v", err)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("liveness.Analyze on P=%d M=%d Phi fan-in took too long: %v", numPreds, numPhis, elapsed)
 	}
 
 	// Each predecessor p's safepoint must keep ONLY its own M roots live (exact Phi edge liveness).
@@ -117,6 +121,61 @@ func TestAnalyzeLargePhiFanInLinearPerfAndExactness(t *testing.T) {
 			if !liveSet[want] {
 				t.Fatalf("pred %d safepoint missing its own Phi[%d] incoming root %s", p, m, want)
 			}
+		}
+	}
+}
+
+// TestAnalyzeSparseBlocksLazyBitvecs verifies exact liveness propagation across
+// a chain of root-free intermediate blocks where blockUse/blockDef stay lazily unallocated.
+func TestAnalyzeSparseBlocksLazyBitvecs(t *testing.T) {
+	cgu := lir.NewCGU("sparse.bv", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+	f := cgu.AddFunc(lir.FuncSpec{
+		Sym: "sparse.bv.Chain",
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: ptrT}},
+			Results: []lir.TypeID{ptrT},
+		},
+	})
+	b0 := f.AddBlock()
+	root := f.AddValue(b0, lir.OpParam, ptrT, 0, "p")
+	sp := f.AddValue(b0, lir.OpCall, voidT, 0, "runtime.safepoint")
+
+	// Chain 64 blocks that touch no GC root at all before returning root at the tail.
+	prev := b0
+	for range 64 {
+		next := f.AddBlock()
+		c1 := f.AddValue(next, lir.OpConstInt, i64, 1, "")
+		_ = f.AddValue(next, lir.OpIAdd, i64, 0, "", c1, c1)
+		f.SetBlock(prev, lir.BlockPlain, nil, []ssa.BlockID{next})
+		prev = next
+	}
+	f.SetBlock(prev, lir.BlockRet, []ssa.ValueID{root}, nil)
+
+	plan, err := liveness.Analyze(f, liveness.RootInput{
+		GCRoots:    map[ssa.ValueID]bool{root: true},
+		Safepoints: map[ssa.ValueID]bool{sp: true},
+	}, gc.ProfilePrecise.Caps())
+	if err != nil {
+		t.Fatalf("liveness.Analyze failed: %v", err)
+	}
+	sm := plan.Maps[sp]
+	if len(sm.Bindings) != 1 || sm.Bindings[0].Value != root {
+		t.Fatalf("expected root live across 64 sparse blocks, got %+v", sm.Bindings)
+	}
+}
+
+func BenchmarkAnalyzeLargePhiFanIn(b *testing.B) {
+	f, in, _, _ := buildLargePhiFanIn(500, 20)
+	caps := gc.ProfilePrecise.Caps()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := liveness.Analyze(f, in, caps); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

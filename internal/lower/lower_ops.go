@@ -472,8 +472,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerDeferPush(v)
 
 	case goir.OpDeferRun:
-		fl.curBlk, _ = fl.emitDeferDrain(fl.curBlk, ssa.NoValue)
-		return nil
+		var err error
+		fl.curBlk, _, err = fl.emitDeferDrain(fl.curBlk, ssa.NoValue)
+		return err
 
 	case goir.OpPanic:
 		args := fl.resolveArgs(v)
@@ -656,9 +657,10 @@ func parseGoIRAtomicRMWOp(sym string) (lir.AtomicRMWOp, bool) {
 func packGoIRAtomicRMW(v goir.Value) int64 {
 	raw := v.AuxInt()
 	rmwOp, rmwOrd := lir.UnpackAtomicRMW(raw)
-	// If upper byte carries an explicit AtomicOrdering (already packed with
-	// lir.PackAtomicRMW), preserve both sub-op and ordering cleanly.
-	if rmwOrd != lir.OrderUnordered {
+	// Preserve pre-packed lir.PackAtomicRMW values unconditionally (using the
+	// explicit discriminator bit so OrderUnordered never collides with bare
+	// orderings) and also accept legacy untagged non-zero upper-byte orderings.
+	if lir.IsPackedAtomicRMW(raw) || rmwOrd != lir.OrderUnordered {
 		return lir.PackAtomicRMW(rmwOp, rmwOrd)
 	}
 	ord := lir.OrderSeqCst

@@ -115,9 +115,13 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 // funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
 // into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
 type funcLowerMeta struct {
-	rootInput liveness.RootInput
-	rootType  map[ssa.ValueID]goir.TypeID
-	tlsCalls  []ssa.ValueID
+	rootInput       liveness.RootInput
+	rootType        map[ssa.ValueID]goir.TypeID
+	tlsCalls        []ssa.ValueID
+	hasDefer        bool
+	ehSlot          ssa.ValueID
+	deferDrainBlk   ssa.BlockID
+	deferDrainExPhi ssa.ValueID
 }
 
 type deferEntry struct {
@@ -208,14 +212,11 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		}
 	}
 	if isWasmTarget(pl.opts.Target) {
-		if fn.IsDefined() && fn.IsExported() {
-			spec.Platform.WasmExportName = fn.Sym()
-		} else if fn.IsDecl() && !fn.Sig().IsNativeFunc() {
-			if mod, name, ok := strings.Cut(fn.Sym(), "."); ok && mod != "" && name != "" &&
-				mod != pl.pkg.PkgPath() && mod != "runtime" && !strings.Contains(mod, "/") {
-				spec.Platform.WasmImportMod = mod
-				spec.Platform.WasmImportName = name
-			}
+		if fn.IsDefined() && fn.WasmExportName() != "" {
+			spec.Platform.WasmExportName = fn.WasmExportName()
+		} else if fn.IsDecl() && fn.WasmImportMod() != "" && fn.WasmImportName() != "" {
+			spec.Platform.WasmImportMod = fn.WasmImportMod()
+			spec.Platform.WasmImportName = fn.WasmImportName()
 		}
 	}
 
@@ -418,7 +419,14 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 				}
 				resTypes := fl.dataResultTypes(v)
-				if len(resTypes) > 0 {
+				switch len(resTypes) {
+				case 0:
+				case 1:
+					if isLargeAggregate(resTypes[0]) {
+						sz := max(alignUp(resTypes[0].Size(), max(resTypes[0].Align(), 1)), 1)
+						fl.preSRetSlot[v.ID()] = allocSlot(sz, fmt.Sprintf("sret_%d", v.ID()))
+					}
+				default:
 					ls, err := fl.tl.lowerCallSig(nil, resTypes, directive.CallConvGo, false)
 					if err != nil {
 						return err

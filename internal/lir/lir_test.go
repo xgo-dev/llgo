@@ -414,3 +414,59 @@ func TestOOPBlockAndValueMutatorsSurviveArenaGrowth(t *testing.T) {
 		t.Fatalf("BlockAt/Value lookup mismatch")
 	}
 }
+
+func TestVerifyRejectsZeroByValSizeForSRetAndByVal(t *testing.T) {
+	t.Run("spec_sret_zero_size", func(t *testing.T) {
+		cgu := NewCGU("bad.sret.spec", 8)
+		ptrT := cgu.AddType(PhysPtr, 8, 8)
+		f := cgu.AddFunc(FuncSpec{
+			Sym: "bad.SRetSpec",
+			Sig: FuncSig{
+				Params: []ParamSpec{{TypeID: ptrT, Attr: ParamSRet, ByValSize: 0}},
+			},
+		})
+		b0 := f.AddBlock()
+		f.SetBlock(b0, BlockRet, nil, nil)
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify() must reject ParamSRet with ByValSize == 0 in FuncSpec.Sig")
+		}
+		f.Spec.Sig.Params[0].ByValSize = 72
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("valid ParamSRet with ByValSize=72 failed Verify(): %v", err)
+		}
+	})
+
+	t.Run("callsig_sret_and_byval_zero_size", func(t *testing.T) {
+		cgu := NewCGU("bad.sret.callsig", 8)
+		voidT := cgu.AddType(PhysVoid, 0, 1)
+		ptrT := cgu.AddType(PhysPtr, 8, 8)
+		f := cgu.AddFunc(FuncSpec{
+			Sym: "bad.CallSigSRet",
+			Sig: FuncSig{Params: []ParamSpec{{TypeID: ptrT}}},
+		})
+		b0 := f.AddBlock()
+		p0 := f.AddValue(b0, OpParam, ptrT, 0, "")
+		call := f.AddValue(b0, OpCall, voidT, 0, "ext.SRet", p0)
+		f.SetCallSig(call, FuncSig{
+			Params: []ParamSpec{{TypeID: ptrT, Attr: ParamSRet, ByValSize: 0}},
+		})
+		f.SetBlock(b0, BlockRet, nil, nil)
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify() must reject ParamSRet with ByValSize == 0 in CallSig")
+		}
+
+		f.SetCallSig(call, FuncSig{
+			Params: []ParamSpec{{TypeID: ptrT, Attr: ParamByVal, ByValSize: 0}},
+		})
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify() must reject ParamByVal with ByValSize == 0 in CallSig")
+		}
+
+		f.SetCallSig(call, FuncSig{
+			Params: []ParamSpec{{TypeID: ptrT, Attr: ParamSRet, ByValSize: 80}},
+		})
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("valid CallSig ParamSRet with ByValSize=80 failed Verify(): %v", err)
+		}
+	})
+}

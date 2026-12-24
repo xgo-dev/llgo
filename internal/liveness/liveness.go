@@ -221,6 +221,17 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 	phiOut := make([]bitvec.BitVec, nBlocks)
 	blockUse := make([]bitvec.BitVec, nBlocks)
 	blockDef := make([]bitvec.BitVec, nBlocks)
+	setLazy := func(bv *bitvec.BitVec, r int32) {
+		if len(bv.B) == 0 {
+			*bv = bitvec.New(numRoots)
+		}
+		bv.Set(r)
+	}
+	unsetLazy := func(bv *bitvec.BitVec, r int32) {
+		if len(bv.B) != 0 {
+			bv.Unset(r)
+		}
+	}
 	for bi := range nBlocks {
 		b := f.Block(ssa.BlockID(bi))
 		nPreds := b.NumPreds()
@@ -232,19 +243,16 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 			for k := range nPreds {
 				if r := valRootIdx[pv.ArgID(k)]; r >= 0 {
 					pred := b.Pred(k)
-					if len(phiOut[pred].B) == 0 {
-						phiOut[pred] = bitvec.New(numRoots)
-					}
-					phiOut[pred].Set(r)
+					setLazy(&phiOut[pred], r)
 				}
 			}
 		}
 
-		useBV := bitvec.New(numRoots)
-		defBV := bitvec.New(numRoots)
+		useBV := &blockUse[bi]
+		defBV := &blockDef[bi]
 		for ci := range b.NumControls() {
 			if r := valRootIdx[b.Control(ci)]; r >= 0 {
-				useBV.Set(r)
+				setLazy(useBV, r)
 			}
 		}
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
@@ -252,30 +260,28 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 			v := f.Value(vid)
 			if v.Op == lir.OpPhi {
 				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
-					useBV.Unset(r)
-					defBV.Set(r)
+					unsetLazy(useBV, r)
+					setLazy(defBV, r)
 				}
 				continue
 			}
 			if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
-				useBV.Unset(r)
-				defBV.Set(r)
+				unsetLazy(useBV, r)
+				setLazy(defBV, r)
 			}
 			for ai := range v.NumArgs() {
 				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
-					useBV.Set(r)
+					setLazy(useBV, r)
 				}
 			}
 			if hasKeepAlives {
 				for _, ka := range in.KeepAlives[vid] {
 					if r := valRootIdx[ka]; r >= 0 {
-						useBV.Set(r)
+						setLazy(useBV, r)
 					}
 				}
 			}
 		}
-		blockUse[bi] = useBV
-		blockDef[bi] = defBV
 	}
 
 	// Exact backward SSA liveness over all blocks using precomputed bitvec transfer.
@@ -303,8 +309,14 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 			for si := range b.NumSuccs() {
 				outTmp.Or(outTmp, liveIn[b.Succ(si)])
 			}
-			curTmp.AndNot(outTmp, blockDef[bi])
-			curTmp.Or(curTmp, blockUse[bi])
+			if len(blockDef[bi].B) > 0 {
+				curTmp.AndNot(outTmp, blockDef[bi])
+			} else {
+				curTmp.Copy(outTmp)
+			}
+			if len(blockUse[bi].B) > 0 {
+				curTmp.Or(curTmp, blockUse[bi])
+			}
 
 			if !bvEqual(outTmp, liveOut[bi]) {
 				liveOut[bi].Copy(outTmp)

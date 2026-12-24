@@ -93,8 +93,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		if ls.needsCallSig() {
 			fl.lirFn.SetCallSig(callID, ls.sig)
 		}
-		fl.bindCallResults(v, ls, callID, sretSlot)
-		return nil
+		return fl.bindCallResults(v, ls, callID, sretSlot)
 	}
 
 	// Blocking / non-allowlisted C call.
@@ -194,8 +193,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		emitFastUnwind(bUnw)
 
 		fl.curBlk = bJoin
-		fl.bindCallResults(v, ls, callID, sretSlot)
-		return nil
+		return fl.bindCallResults(v, ls, callID, sretSlot)
 	}
 
 	// Blocking C call WITH per-site 4-byte epoch CFence guard:
@@ -290,8 +288,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	if callRetType != fl.tl.voidT {
 		finalCallID = fl.lirFn.AddValue(bJoin, lir.OpPhi, callRetType, 0, "", joinVals...)
 	}
-	fl.bindCallResults(v, ls, finalCallID, sretSlot)
-	return nil
+	return fl.bindCallResults(v, ls, finalCallID, sretSlot)
 }
 
 // emitCFenceWrapper emits the out-of-line cold `$cfence` helper called when a

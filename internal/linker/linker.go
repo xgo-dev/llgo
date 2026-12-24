@@ -113,6 +113,7 @@ type Config struct {
 	RPaths                []string
 	ResponseFileThreshold int
 	Archiver              string // Optional explicit ar/llvm-ar override for BuildModeCArchive
+	NoDefaultLibs         bool   // Omit default platform system libraries (e.g. freestanding / custom runtime links)
 }
 
 // Plan describes a deterministic linker invocation before execution.
@@ -310,15 +311,17 @@ func effectiveTriple(spec *target.Spec) string {
 }
 
 // ConfigDigest computes a canonical SHA-256 digest over the toolchain
-// fingerprint, linker tool identity, and ordered logical argument list
-// (DirectArgs, falling back to Args when DirectArgs is empty).
+// fingerprint, linker tool identity, ordered logical argument list
+// (DirectArgs, falling back to Args when DirectArgs is empty), and the
+// contents of any referenced linker scripts (encoding an explicit unreadable
+// sentinel marker with path when a referenced script cannot be read).
 //
 // Contract: the transient output file path (-o <out>, /OUT:<out>, or ar rcs
 // <out>) is replaced by a canonical placeholder so identical link actions
 // targeting different output destinations or atomic temporary paths share the
 // same cache key, while changes to toolchain fingerprint, tool identity, flags,
-// shared library install_name/soname, libraries, frameworks, or input ordering
-// always change the digest.
+// shared library install_name/soname, libraries, frameworks, input ordering, or
+// referenced linker script contents always change the digest.
 func ConfigDigest(plan *Plan) [32]byte {
 	if plan == nil {
 		return [32]byte{}
@@ -348,6 +351,10 @@ func ConfigDigest(plan *Plan) [32]byte {
 			h.Write([]byte("llgo-linker-script-v1\x00"))
 			writeHashString(h, script)
 			h.Write(sum[:])
+		} else {
+			h.Write([]byte("llgo-linker-script-unreadable-v1\x00"))
+			writeHashString(h, script)
+			writeHashString(h, resolved)
 		}
 	}
 	return [32]byte(h.Sum(nil))

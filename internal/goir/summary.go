@@ -404,6 +404,13 @@ func FuncBodyHash(f Func) [32]byte {
 	writeBool(f.IsDecl())
 	writeU32(uint32(f.rec.policy))
 	writeStr(f.rec.targetFeatures)
+	writeStr(f.rec.wasmImportMod)
+	writeStr(f.rec.wasmImportName)
+	writeStr(f.rec.wasmExportName)
+	writeU64(uint64(len(f.rec.retSlots)))
+	for _, slot := range f.rec.retSlots {
+		writeU32(uint32(slot))
+	}
 	writeType(f.rec.sigID)
 
 	writeU64(uint64(len(f.rec.blocks)))

@@ -92,10 +92,11 @@ type funcLowerer struct {
 	capturePtrs map[*gotypes.Var]int // var -> loaded *T from OpClosureEnv
 
 	// Return / defer support.
-	hasDefer     bool
-	retSlots     []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
-	namedResults []*gotypes.Var
-	deferRetBlk  int // Shared defer-drain & return block when hasDefer
+	hasDefer       bool
+	wasmExportName string
+	retSlots       []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
+	namedResults   []*gotypes.Var
+	deferRetBlk    int // Shared defer-drain & return block when hasDefer
 
 	// Control flow labels and break/continue targets.
 	cfStack      []cfTarget
@@ -120,6 +121,7 @@ func (b *pkgBuilder) buildFuncBody(
 		return nil
 	}
 	cc := directive.CallConvGo
+	var wasmExportName string
 	if decl != nil && decl.Name != nil {
 		if fn, ok := b.info.Defs[decl.Name].(*gotypes.Func); ok && fn != nil {
 			if obj := b.tpkg.Object(fn); obj != nil {
@@ -130,12 +132,16 @@ func (b *pkgBuilder) buildFuncBody(
 					case directive.LinkOriginStdcall:
 						cc = directive.CallConvStdcall
 					}
+					if ls.WasmName != "" {
+						wasmExportName = ls.WasmName
+					}
 				}
 			}
 		}
 	}
 	sigID := b.types.lowerFuncSig(sig, cc, decl != nil && decl.Recv != nil, false)
 	fl := newFuncLowerer(b, sym, sig, sigID, policy, subst, captures)
+	fl.wasmExportName = wasmExportName
 
 	var body *ast.BlockStmt
 	if decl != nil {
@@ -366,6 +372,11 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 				if dv, ok := fl.b.info.Defs[ident].(*gotypes.Var); ok && dv != nil && ident.Name != "_" {
 					fl.namedResults[ri] = dv
 					fl.retSlots[ri] = fl.allocLocalVar(dv, fl.resTIDs[ri], rt, true)
+					if fl.hasDefer {
+						if sid, ok := fl.varSlot[dv]; ok {
+							fl.slots[sid].promotable = false
+						}
+					}
 				} else {
 					fl.retSlots[ri] = fl.allocAnonSlot(fl.resTIDs[ri], rt)
 				}
@@ -378,6 +389,9 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 func (fl *funcLowerer) emitToPackage() error {
 	fb := fl.b.pkg.NewFuncBuilder(fl.sym, fl.sigID)
 	fb.SetPolicy(fl.policy)
+	if fl.wasmExportName != "" {
+		fb.SetWasmExport(fl.wasmExportName)
+	}
 
 	nBlocks := len(fl.blocks)
 	for range nBlocks {
@@ -489,6 +503,26 @@ func (fl *funcLowerer) emitToPackage() error {
 			for i, ctrl := range blk.controls {
 				bd.controls[i] = valMap[ctrl]
 			}
+		}
+	}
+
+	if fl.hasDefer && len(fl.namedResults) > 0 {
+		var retSlots []ssa.ValueID
+		hasAny := false
+		for i, nv := range fl.namedResults {
+			if nv != nil && i < len(fl.retSlots) {
+				ptrIR := fl.retSlots[i]
+				if ptrIR != 0 && !fl.vals[ptrIR].dead && valMap[ptrIR] != ssa.NoValue {
+					if retSlots == nil {
+						retSlots = make([]ssa.ValueID, len(fl.resTIDs))
+					}
+					retSlots[i] = valMap[ptrIR]
+					hasAny = true
+				}
+			}
+		}
+		if hasAny {
+			fb.SetResultSlots(retSlots)
 		}
 	}
 

@@ -45,10 +45,13 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 			seenLibs[strings.ToLower(path.Base(strings.ReplaceAll(flag, `\`, "/")))] = struct{}{}
 		}
 	}
-	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt.
-	for _, sysLib := range []string{"kernel32.lib", "bcrypt.lib"} {
-		if _, ok := seenLibs[sysLib]; !ok {
-			direct = append(direct, sysLib)
+	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt
+	// on standard MSVC Windows targets; omit for freestanding or non-MSVC builds.
+	if needsWindowsMSVCDefaultLibs(cfg) {
+		for _, sysLib := range []string{"kernel32.lib", "bcrypt.lib"} {
+			if _, ok := seenLibs[sysLib]; !ok {
+				direct = append(direct, sysLib)
+			}
 		}
 	}
 	direct = append(direct, cfg.Target.LDFlags...)
@@ -246,4 +249,48 @@ func formatWindowsLib(lib string) string {
 		return lib
 	}
 	return lib + ".lib"
+}
+
+// needsWindowsMSVCDefaultLibs reports whether planWindows should append the
+// default MSVC Win32 import libraries (kernel32.lib, bcrypt.lib) needed by the
+// pure-Go Windows runtime. Freestanding links (NoDefaultLibs, /NODEFAULTLIB,
+// -nostdlib/-nodefaultlibs, freestanding/baremetal build tags, or libc=none)
+// and non-MSVC toolchains (MinGW/GNU triples or libc) opt out automatically.
+func needsWindowsMSVCDefaultLibs(cfg Config) bool {
+	if cfg.NoDefaultLibs {
+		return false
+	}
+	if cfg.Target != nil {
+		triple := strings.ToLower(effectiveTriple(cfg.Target))
+		if strings.Contains(triple, "mingw") || strings.Contains(triple, "-gnu") || strings.Contains(triple, "-cygnus") {
+			return false
+		}
+		switch strings.ToLower(cfg.Target.Libc) {
+		case "none", "mingw", "gnu", "mingw32", "mingw64":
+			return false
+		}
+		if slices.Contains(cfg.Target.BuildTags, "freestanding") || slices.Contains(cfg.Target.BuildTags, "baremetal") {
+			return false
+		}
+		for _, f := range cfg.Target.LDFlags {
+			if isWindowsNoDefaultLibFlag(f) {
+				return false
+			}
+		}
+	}
+	for _, f := range cfg.ExtraFlags {
+		if isWindowsNoDefaultLibFlag(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsNoDefaultLibFlag(flag string) bool {
+	switch strings.ToLower(strings.TrimSpace(flag)) {
+	case "/nodefaultlib", "-nodefaultlib", "-nostdlib", "-nodefaultlibs":
+		return true
+	default:
+		return false
+	}
 }

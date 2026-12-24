@@ -158,6 +158,36 @@ func TestConfigDigestAndInputDigests(t *testing.T) {
 	if dRestored := ConfigDigest(ldPlan1); dRestored != dOrig {
 		t.Fatal("ConfigDigest did not match original after restoring Target.LinkerScript contents")
 	}
+
+	// An unreadable/missing linker script must encode an explicit sentinel marker
+	// distinct from both readable (even empty) script contents and no-script plans.
+	if err := os.WriteFile(ldPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dEmpty := ConfigDigest(ldPlan1)
+	if err := os.Remove(ldPath); err != nil {
+		t.Fatal(err)
+	}
+	dMissing := ConfigDigest(ldPlan1)
+	if dMissing == dOrig || dMissing == dEdited || dMissing == dEmpty {
+		t.Fatal("missing/unreadable linker script must produce a digest distinct from readable/empty scripts")
+	}
+	noScriptPlan := &Plan{
+		Tool:       ldPlan1.Tool,
+		Args:       slices.Clone(ldPlan1.Args),
+		DirectArgs: slices.Clone(ldPlan1.DirectArgs),
+	}
+	// Compare a manual plan referencing an unreadable linkerScript vs identical args with no script.
+	baseManual := &Plan{Tool: "ld.lld", Args: []string{"-o", "fw.elf", f1}}
+	missingManual := &Plan{Tool: "ld.lld", Args: []string{"-o", "fw.elf", f1}, linkerScript: ldPath}
+	missingOther := &Plan{Tool: "ld.lld", Args: []string{"-o", "fw.elf", f1}, linkerScript: filepath.Join(dir, "other.ld")}
+	if ConfigDigest(missingManual) == ConfigDigest(baseManual) {
+		t.Fatal("unreadable linker script was silently dropped instead of encoding an explicit sentinel")
+	}
+	if ConfigDigest(missingManual) == ConfigDigest(missingOther) {
+		t.Fatal("unreadable linker script sentinel must include script path")
+	}
+	_ = noScriptPlan
 }
 
 type countingReadSeeker struct {

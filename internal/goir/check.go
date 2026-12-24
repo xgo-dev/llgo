@@ -142,14 +142,56 @@ func checkFunc(f Func) error {
 	if !f.Valid() {
 		return fmt.Errorf("goir: invalid Func")
 	}
+	r := f.rec
+	if (r.wasmImportMod != "") != (r.wasmImportName != "") {
+		return fmt.Errorf("goir: %s wasm import requires both module and name", f.Sym())
+	}
+	if r.wasmImportMod != "" && r.wasmExportName != "" {
+		return fmt.Errorf("goir: %s cannot carry both wasm import and wasm export", f.Sym())
+	}
+	if r.wasmImportMod != "" && f.IsDefined() {
+		return fmt.Errorf("goir: %s wasm import must be a bodyless declaration", f.Sym())
+	}
+	if r.wasmExportName != "" && f.IsDecl() {
+		return fmt.Errorf("goir: %s wasm export must have a function body", f.Sym())
+	}
 	if f.IsDecl() {
+		if len(r.retSlots) > 0 {
+			return fmt.Errorf("goir: %s bodyless declaration cannot carry ResultSlots", f.Sym())
+		}
 		return nil
 	}
-	r := f.rec
 	sig := f.Sig()
 	seenParamIdx := make(map[int64]bool, sig.NumParams())
 	validVal := func(id ssa.ValueID) bool {
 		return id != ssa.NoValue && uint64(id) < uint64(len(r.values))
+	}
+	if len(r.retSlots) > 0 {
+		if len(r.retSlots) != sig.NumResults() {
+			return fmt.Errorf("goir: %s ResultSlots len %d != sig results %d", f.Sym(), len(r.retSlots), sig.NumResults())
+		}
+		for ri, slotID := range r.retSlots {
+			if slotID == ssa.NoValue {
+				continue
+			}
+			if !validVal(slotID) {
+				return fmt.Errorf("goir: %s ResultSlot[%d] has invalid ValueID %s", f.Sym(), ri, slotID)
+			}
+			sv := f.Value(slotID)
+			if sv.BlockID() != 0 {
+				return fmt.Errorf("goir: %s ResultSlot[%d] %s must reside in entry block b0", f.Sym(), ri, slotID)
+			}
+			if sv.Type().Kind() != TypePointer || !typesIdentical(sv.Type().Elem(), sig.Result(ri)) {
+				return fmt.Errorf("goir: %s ResultSlot[%d] %s type %s does not match *(%s)", f.Sym(), ri, slotID, sv.Type(), sig.Result(ri))
+			}
+			allocV := sv
+			if allocV.Op() == OpSelectN && allocV.NumArgs() == 1 && allocV.AuxInt() == 0 {
+				allocV = allocV.Arg(0)
+			}
+			if allocV.BlockID() != 0 || (allocV.Op() != OpAlloc && allocV.Op() != OpHeapAlloc) {
+				return fmt.Errorf("goir: %s ResultSlot[%d] %s must reference an entry-block OpAlloc or OpHeapAlloc", f.Sym(), ri, slotID)
+			}
+		}
 	}
 
 	for bi := range r.blocks {

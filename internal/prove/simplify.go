@@ -626,5 +626,6 @@ func rebuildFuncWithoutChecks(
 		fb.SetBlock(nb, spec)
 	}
 
+	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
 	pkg.ReplaceFunc(fb)
 }

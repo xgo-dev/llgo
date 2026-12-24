@@ -122,3 +122,97 @@ func straight(x int) int {
 		t.Fatal("missing OpAlloc in test func")
 	}
 }
+
+func TestWasmProvenanceAndExplicitNamedResultSlots(t *testing.T) {
+	specWasm, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(wasip1/wasm): %v", err)
+	}
+	src := `package wprov
+
+import _ "unsafe"
+
+//go:wasmimport my.dotted.mod host_fn
+func hostFn(x int32) int32
+
+//go:linkname fdStat syscall.fd_fdstat_get_type
+func fdStat(fd int32) int32
+
+//export c_cb
+func CCallback(x int32) int32 {
+	return x + 1
+}
+
+//go:wasmexport wasm_entry
+func WasmEntry(x int32) int32 {
+	return hostFn(x) + fdStat(x) + CCallback(x)
+}
+
+func RecoverNamed() (n int) {
+	m := 0
+	defer func() {
+		m++
+		_ = recover()
+	}()
+	n = 7
+	panic("boom")
+}
+`
+	pkg := buildFromSource(t, "example.com/wprov", src, specWasm, directive.ScopeRuntime, nil, nil)
+
+	imp := pkg.Func("my.dotted.mod.host_fn")
+	if !imp.Valid() || imp.WasmImportMod() != "my.dotted.mod" || imp.WasmImportName() != "host_fn" || imp.WasmExportName() != "" {
+		t.Fatalf("unexpected wasmimport provenance: valid=%v mod=%q name=%q exp=%q",
+			imp.Valid(), imp.WasmImportMod(), imp.WasmImportName(), imp.WasmExportName())
+	}
+
+	lnk := pkg.Func("syscall.fd_fdstat_get_type")
+	if !lnk.Valid() || lnk.WasmImportMod() != "" || lnk.WasmImportName() != "" {
+		t.Fatalf("bodyless //go:linkname must not carry wasm import provenance: mod=%q name=%q",
+			lnk.WasmImportMod(), lnk.WasmImportName())
+	}
+
+	cb := pkg.Func("c_cb")
+	if !cb.Valid() || !cb.IsExported() || cb.WasmExportName() != "" {
+		t.Fatalf("//export C callback must not carry WasmExportName: exported=%v wasmExp=%q",
+			cb.IsExported(), cb.WasmExportName())
+	}
+
+	exp := pkg.Func("wasm_entry")
+	if !exp.Valid() || exp.WasmExportName() != "wasm_entry" || exp.WasmImportMod() != "" {
+		t.Fatalf("unexpected wasmexport provenance: exp=%q mod=%q", exp.WasmExportName(), exp.WasmImportMod())
+	}
+
+	recFn := pkg.Func("example.com/wprov.RecoverNamed")
+	if !recFn.Valid() || recFn.NumResultSlots() != 1 || recFn.ResultSlot(0) == 0 {
+		t.Fatalf("RecoverNamed must carry explicit named ResultSlot[0], got num=%d slot0=%v",
+			recFn.NumResultSlots(), recFn.ResultSlot(0))
+	}
+	// Verify ResultSlot(0) is the slot receiving constant 7 (n), not m (which only receives 0 and m++).
+	slot0 := recFn.ResultSlot(0)
+	foundStore7 := false
+	for bi := range recFn.NumBlocks() {
+		b := recFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpStore && v.NumArgs() >= 2 && v.ArgID(0) == slot0 &&
+				v.Arg(1).Op() == goir.OpConstInt && v.Arg(1).AuxInt() == 7 {
+				foundStore7 = true
+			}
+		}
+	}
+	if !foundStore7 {
+		t.Fatalf("ResultSlot(0) (%s) does not match named result n (missing store of 7)", slot0)
+	}
+
+	// Verify checkFunc rejects malformed wasm attrs and invalid ResultSlots.
+	badPkg := goir.NewPackage("example.com/badmeta", 8, 8)
+	i64T := badPkg.AddBasicType(goir.TypeInt64)
+	sig := badPkg.AddFuncType(nil, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	badImp := badPkg.NewFuncBuilder("example.com/badmeta.BadImp", sig)
+	badImp.SetWasmImport("mod_only", "")
+	badPkg.AddFunc(badImp)
+	if err := badPkg.Verify(); err == nil {
+		t.Fatal("expected Verify() to reject half-populated WasmImport")
+	}
+}

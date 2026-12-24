@@ -156,6 +156,7 @@ func inlineCallerCFG(
 		fb.SetBlock(curBlk, spec)
 	}
 
+	caller.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
 	pkg.ReplaceFunc(fb)
 	return nil
 }

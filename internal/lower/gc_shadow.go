@@ -258,7 +258,11 @@ func applyShadowAndTLS(
 	type blockEdge struct {
 		from, to ssa.BlockID
 	}
-	postPredToPrePred := make([][]int, nBlocks)
+	type phiPredSource struct {
+		prePredIdx int         // >= 0: read valMap[prePhi.ArgID(prePredIdx)]; < 0: use directVal
+		directVal  ssa.ValueID // Synthesized exception value routed to deferDrainBlk
+	}
+	postPredSources := make([][]phiPredSource, nBlocks)
 	var usedEdgeCount map[blockEdge]int
 	recordPred := func(fromOrig, toOrig ssa.BlockID) {
 		tb := preFn.Block(toOrig)
@@ -267,7 +271,7 @@ func applyShadowAndTLS(
 		}
 		nPreds := tb.NumPreds()
 		if nPreds <= 1 {
-			postPredToPrePred[toOrig] = append(postPredToPrePred[toOrig], 0)
+			postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: 0})
 			return
 		}
 		firstIdx := -1
@@ -286,7 +290,7 @@ func applyShadowAndTLS(
 			if firstIdx < 0 {
 				firstIdx = 0
 			}
-			postPredToPrePred[toOrig] = append(postPredToPrePred[toOrig], firstIdx)
+			postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: firstIdx})
 			return
 		}
 		if usedEdgeCount == nil {
@@ -299,13 +303,13 @@ func applyShadowAndTLS(
 		for pi := range nPreds {
 			if tb.Pred(pi) == fromOrig {
 				if seen == occ {
-					postPredToPrePred[toOrig] = append(postPredToPrePred[toOrig], pi)
+					postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: pi})
 					return
 				}
 				seen++
 			}
 		}
-		postPredToPrePred[toOrig] = append(postPredToPrePred[toOrig], 0)
+		postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: 0})
 	}
 
 	emitShadowPush := func(blk ssa.BlockID) {
@@ -402,10 +406,13 @@ func applyShadowAndTLS(
 		}
 	}
 
-	// Lazily created cleanup landingpad for unwinding calls inside the active
-	// shadow-frame region (e.g. functions with needShadow && !hasDefer): unlinks
-	// the shadow frame via runtime.gcPop(tls, frame) before OpResume so panics
-	// never leave a dangling pointer to a popped stack frame in g.gcFrame.
+	// Lazily created unwind landingpad for non-invoke unwinding calls inside the
+	// active shadow-frame region:
+	//   - Without defers: cleanup landingpad unlinks the shadow frame via
+	//     runtime.gcPop(tls, frame) before OpResume.
+	//   - With defers: enters __llgo_eh_enter_lpad, pops the shadow frame if the
+	//     defer-drain block lies outside the active shadow region, and branches
+	//     into the defer-drain block so deferred calls still execute.
 	var cleanupBlk ssa.BlockID
 	getCleanupBlk := func() ssa.BlockID {
 		if cleanupBlk != 0 {
@@ -418,6 +425,25 @@ func applyShadowAndTLS(
 		_ = postFn.AddValue(cleanupBlk, lir.OpResume, tl.voidT, 0, "", lp)
 		postFn.SetBlock(cleanupBlk, lir.BlockUnreachable, nil, nil)
 		return cleanupBlk
+	}
+	var deferLPadBlk ssa.BlockID
+	getDeferLPadBlk := func() ssa.BlockID {
+		if deferLPadBlk != 0 {
+			return deferLPadBlk
+		}
+		deferLPadBlk = postFn.AddBlock()
+		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, tl.ptrT, 0, "__llgo_eh_personality")
+		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, tl.voidT, 0, "__llgo_eh_enter_lpad", valMap[meta.ehSlot], ex)
+		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		if !inRegion[meta.deferDrainBlk] {
+			emitShadowPop(deferLPadBlk)
+		}
+		postPredSources[meta.deferDrainBlk] = append(postPredSources[meta.deferDrainBlk], phiPredSource{
+			prePredIdx: -1,
+			directVal:  ex,
+		})
+		postFn.SetBlock(deferLPadBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[meta.deferDrainBlk]})
+		return deferLPadBlk
 	}
 
 	// Reusable scratch buffers for instruction/terminator rewriting (AddValue,
@@ -533,7 +559,13 @@ func applyShadowAndTLS(
 				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				!pv.HasFlag(lir.FlagNoUnwind) {
 				bCont := postFn.AddBlock()
-				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, getCleanupBlk()})
+				var unwBlk ssa.BlockID
+				if meta.hasDefer && meta.deferDrainBlk != 0 && reachable[meta.deferDrainBlk] {
+					unwBlk = getDeferLPadBlk()
+				} else {
+					unwBlk = getCleanupBlk()
+				}
+				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, unwBlk})
 				curBlk = bCont
 			}
 		}
@@ -614,10 +646,14 @@ func applyShadowAndTLS(
 	// Wire all OpPhi operands in exact postFn predecessor order.
 	for _, pp := range pendingPhis {
 		prePhi := preFn.Value(pp.prePhi)
-		order := postPredToPrePred[pp.origBlk]
+		order := postPredSources[pp.origBlk]
 		argBuf = argBuf[:0]
-		for _, prePredIdx := range order {
-			argBuf = append(argBuf, valMap[prePhi.ArgID(prePredIdx)])
+		for _, src := range order {
+			if src.prePredIdx < 0 {
+				argBuf = append(argBuf, src.directVal)
+			} else {
+				argBuf = append(argBuf, valMap[prePhi.ArgID(src.prePredIdx)])
+			}
 		}
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}

@@ -186,12 +186,33 @@ func (e *emitter) prescanModule() error {
 			return err
 		}
 	}
-	estBytes := 1024 + len(e.cgu.Globals)*128
+	const maxPreallocBytes int64 = 64 << 20 // Cap builder pre-growth so 32-bit int never overflows.
+	addEst := func(cur, delta int64) int64 {
+		if delta <= 0 || cur >= maxPreallocBytes {
+			return cur
+		}
+		if delta > maxPreallocBytes-cur {
+			return maxPreallocBytes
+		}
+		return cur + delta
+	}
+	estBytes := addEst(1024, int64(len(e.cgu.Globals))*128)
 	for i := range e.cgu.Globals {
-		estBytes += len(e.cgu.Globals[i].Data) * 2
+		g := &e.cgu.Globals[i]
+		// All-zero Data emits `zeroinitializer` rather than escaped bytes.
+		if len(g.Data) > 0 && !isAllZero(g.Data) {
+			if dLen := int64(len(g.Data)); dLen > maxPreallocBytes/2 {
+				estBytes = maxPreallocBytes
+			} else {
+				estBytes = addEst(estBytes, dLen*2)
+			}
+		}
+		if len(g.Relocs) > 0 {
+			estBytes = addEst(estBytes, int64(len(g.Relocs))*48)
+		}
 	}
 	for _, fn := range e.cgu.Funcs {
-		estBytes += 128 + fn.NumValues()*64 + fn.NumBlocks()*24
+		estBytes = addEst(estBytes, 128+int64(fn.NumValues())*64+int64(fn.NumBlocks())*24)
 		if fn.NumBlocks() == 0 {
 			continue
 		}
@@ -211,7 +232,9 @@ func (e *emitter) prescanModule() error {
 			bid++
 		}
 	}
-	e.out.Grow(estBytes)
+	if estBytes > 0 {
+		e.out.Grow(int(estBytes))
+	}
 	return nil
 }
 

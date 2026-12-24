@@ -605,4 +605,47 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 	if countOccurrences(winDedup.Args, "bcrypt.lib") != 0 || countOccurrences(winDedup.Args, `C:\sdk\bcrypt.lib`) != 1 {
 		t.Fatalf("duplicate bcrypt import lib in %v", winDedup.Args)
 	}
+
+	// 4. Freestanding and non-MSVC (MinGW/GNU) Windows links must NOT force MSVC kernel32.lib/bcrypt.lib.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			"no_default_libs_flag",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, NoDefaultLibs: true},
+		},
+		{
+			"extra_nodefaultlib",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, ExtraFlags: []string{"/NODEFAULTLIB"}},
+		},
+		{
+			"freestanding_tag",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", BuildTags: []string{"freestanding"}}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"libc_none",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Libc: "none"}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"mingw_gnu_triple",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-windows-gnu"}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"mingw32_triple",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-mingw32"}, Output: "app.exe", Inputs: in},
+		},
+	} {
+		t.Run("windows_gate_"+tc.name, func(t *testing.T) {
+			p, err := PlanLink(tc.cfg)
+			if err != nil {
+				t.Fatalf("PlanLink(%s): %v", tc.name, err)
+			}
+			for _, forbidden := range []string{"kernel32.lib", "bcrypt.lib"} {
+				if slices.Contains(p.Args, forbidden) {
+					t.Fatalf("%s must not force MSVC %s: %v", tc.name, forbidden, p.Args)
+				}
+			}
+		})
+	}
 }

@@ -102,9 +102,18 @@ const (
 	RMWFSub                    // fsub
 )
 
-// PackAtomicRMW packs an AtomicRMWOp and AtomicOrdering into OpAtomicRMW.AuxInt.
+const atomicRMWPacked int64 = 1 << 16
+
+// PackAtomicRMW packs an AtomicRMWOp and AtomicOrdering into OpAtomicRMW.AuxInt
+// with an explicit discriminator bit so packed values never collide with bare
+// AtomicUnordered..AtomicSeqCst orderings (including OrderUnordered).
 func PackAtomicRMW(op AtomicRMWOp, ord AtomicOrdering) int64 {
-	return (int64(op) & 0xFF) | ((int64(ord) & 0xFF) << 8)
+	return atomicRMWPacked | (int64(op) & 0xFF) | ((int64(ord) & 0xFF) << 8)
+}
+
+// IsPackedAtomicRMW reports whether auxInt carries the PackAtomicRMW discriminator bit.
+func IsPackedAtomicRMW(auxInt int64) bool {
+	return auxInt&atomicRMWPacked != 0
 }
 
 // UnpackAtomicRMW decodes OpAtomicRMW.AuxInt into (op, ordering).

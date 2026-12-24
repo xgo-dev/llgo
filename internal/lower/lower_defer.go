@@ -57,7 +57,7 @@ func (fl *funcLowerer) routeUnwindToDeferDrain(fromBlk ssa.BlockID, exVal ssa.Va
 // When activeEx != ssa.NoValue (inside finalizeDeferUnwindDrain), an unwinding
 // defer catches the new exception and merges it into curEx before continuing to
 // earlier defers.
-func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ssa.BlockID, ssa.ValueID) {
+func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ssa.BlockID, ssa.ValueID, error) {
 	cur := blk
 	curEx := activeEx
 	for i := len(fl.defers) - 1; i >= 0; i-- {
@@ -83,7 +83,10 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 			if isLargeAggregate(at) {
 				callArgs[ai] = d.argSlots[ai]
 			} else {
-				physT, _ := fl.tl.lowerSSAType(at.ID())
+				physT, err := fl.tl.lowerSSAType(at.ID())
+				if err != nil {
+					return 0, ssa.NoValue, err
+				}
 				callArgs[ai] = fl.lirFn.AddValue(bRun, lir.OpLoad, physT, max(at.Align(), 1), "", d.argSlots[ai])
 			}
 		}
@@ -112,7 +115,11 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 			}
 			dc = fl.lirFn.AddValue(bRun, lir.OpCall, fl.tl.voidT, 0, d.sym, actualArgs...)
 		}
-		if ls, err := fl.tl.lowerCallSig(sigArgTypes, nil, directive.CallConvGo, false); err == nil && ls.needsCallSig() {
+		ls, err := fl.tl.lowerCallSig(sigArgTypes, nil, directive.CallConvGo, false)
+		if err != nil {
+			return 0, ssa.NoValue, err
+		}
+		if ls.needsCallSig() {
 			fl.lirFn.SetCallSig(dc, ls.sig)
 		}
 		fl.markSafepoint(dc, nil)
@@ -132,7 +139,7 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 		}
 		cur = bNext
 	}
-	return cur, curEx
+	return cur, curEx, nil
 }
 
 // recordDeferRetSlots inspects a reachable BlockRet in a defer-bearing function
@@ -182,7 +189,15 @@ func (fl *funcLowerer) entryRetSlotForValue(v goir.Value) ssa.ValueID {
 	if v.Op() != goir.OpLoad || v.NumArgs() < 1 {
 		return ssa.NoValue
 	}
-	ptrV := v.Arg(0)
+	return fl.lirSlotForGoIRPtr(v.Arg(0))
+}
+
+// lirSlotForGoIRPtr maps an entry-block GoIR OpAlloc/OpHeapAlloc pointer value
+// to its dominating entry-block LIR slot pointer.
+func (fl *funcLowerer) lirSlotForGoIRPtr(ptrV goir.Value) ssa.ValueID {
+	if !ptrV.Valid() {
+		return ssa.NoValue
+	}
 	allocV := ptrV
 	if allocV.Op() == goir.OpSelectN && allocV.NumArgs() == 1 && allocV.AuxInt() == 0 {
 		allocV = allocV.Arg(0)
@@ -199,94 +214,49 @@ func (fl *funcLowerer) entryRetSlotForValue(v goir.Value) ssa.ValueID {
 		if lirPtr, ok := fl.valMap[ptrV.ID()]; ok && fl.lirFn.ValueBlock(lirPtr) == 0 {
 			return lirPtr
 		}
+		if elems, ok := fl.tupleResults[allocV.ID()]; ok && len(elems) > 0 && fl.lirFn.ValueBlock(elems[0]) == 0 {
+			return elems[0]
+		}
 	}
 	return ssa.NoValue
 }
 
-// detectPanicOnlyDeferRetSlots handles defer-bearing functions with no reachable
-// BlockRet (e.g. unconditional panic with recover modifying a named result).
-func (fl *funcLowerer) detectPanicOnlyDeferRetSlots() {
-	sig := fl.goFn.Sig()
-	nRes := sig.NumResults()
-	if nRes == 0 || len(fl.deferRetSlots) > 0 {
+// applyExplicitDeferRetSlots resolves explicit named-result slots carried by
+// goir.Func without heuristic type matching against unrelated captured locals.
+func (fl *funcLowerer) applyExplicitDeferRetSlots() {
+	nExplicit := fl.goFn.NumResultSlots()
+	nRes := fl.goFn.Sig().NumResults()
+	if nExplicit == 0 || nRes == 0 {
 		return
 	}
-	// Collect entry-block slots referenced by defer closures or OpDeferPush,
-	// excluding parameter copy slots (stored directly from OpParam).
-	gb0 := fl.goFn.BlockAt(0)
-	paramSlots := make(map[ssa.ValueID]bool)
-	for vi := range gb0.NumValues() {
-		v := gb0.Value(vi)
-		if v.Op() == goir.OpStore && v.NumArgs() >= 2 && v.Arg(1).Op() == goir.OpParam {
-			dst := v.Arg(0)
-			if dst.Op() == goir.OpSelectN && dst.NumArgs() == 1 {
-				paramSlots[dst.Arg(0).ID()] = true
-			}
-			paramSlots[dst.ID()] = true
-		}
-	}
-	deferUsed := make(map[ssa.ValueID]bool)
-	for bi := range fl.goFn.NumBlocks() {
-		gb := fl.goFn.BlockAt(bi)
-		for vi := range gb.NumValues() {
-			v := gb.Value(vi)
-			if v.Op() != goir.OpMakeClosure && v.Op() != goir.OpDeferPush {
-				continue
-			}
-			for ai := range v.NumArgs() {
-				a := v.Arg(ai)
-				deferUsed[a.ID()] = true
-				if a.Op() == goir.OpSelectN && a.NumArgs() == 1 {
-					deferUsed[a.Arg(0).ID()] = true
-				}
-			}
-		}
-	}
-
 	slots := make([]ssa.ValueID, nRes)
-	usedAlloc := make(map[ssa.ValueID]bool)
-	foundAny := false
-	for ri := range nRes {
-		rt := sig.Result(ri)
-		for vi := range gb0.NumValues() {
-			v := gb0.Value(vi)
-			if usedAlloc[v.ID()] || paramSlots[v.ID()] || !deferUsed[v.ID()] {
-				continue
-			}
-			if v.Op() != goir.OpAlloc && v.Op() != goir.OpHeapAlloc {
-				continue
-			}
-			if !fl.allocElemType(v).Identical(rt) {
-				continue
-			}
-			if v.Op() == goir.OpAlloc {
-				if slot, ok := fl.preAllocSlot[v.ID()]; ok {
-					slots[ri] = slot
-					usedAlloc[v.ID()] = true
-					foundAny = true
-					break
-				}
-			} else if elems, ok := fl.tupleResults[v.ID()]; ok && len(elems) > 0 && fl.lirFn.ValueBlock(elems[0]) == 0 {
-				slots[ri] = elems[0]
-				usedAlloc[v.ID()] = true
-				foundAny = true
-				break
-			}
+	copy(slots, fl.deferRetSlots)
+	for ri := range min(nExplicit, nRes) {
+		gid := fl.goFn.ResultSlot(ri)
+		if gid == ssa.NoValue {
+			continue
+		}
+		if lirSlot := fl.lirSlotForGoIRPtr(fl.goFn.Value(gid)); lirSlot != ssa.NoValue {
+			slots[ri] = lirSlot
 		}
 	}
-	if foundAny {
-		fl.deferRetSlots = slots
-	}
+	fl.deferRetSlots = slots
 }
 
 func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
-	if len(fl.deferRetSlots) == 0 && fl.goFn.Sig().NumResults() > 0 {
-		fl.detectPanicOnlyDeferRetSlots()
-	}
+	fl.applyExplicitDeferRetSlots()
 
 	bDrain := fl.unwindDrainBlk
 	exPhi := fl.lirFn.AddValue(bDrain, lir.OpPhi, fl.tl.ptrT, 0, "", fl.unwindDrainExIn...)
-	afterDrain, finalEx := fl.emitDeferDrain(bDrain, exPhi)
+	fl.meta.hasDefer = true
+	fl.meta.ehSlot = fl.ehSlot
+	fl.meta.deferDrainBlk = bDrain
+	fl.meta.deferDrainExPhi = exPhi
+
+	afterDrain, finalEx, err := fl.emitDeferDrain(bDrain, exPhi)
+	if err != nil {
+		return err
+	}
 
 	recovered := fl.lirFn.AddValue(afterDrain, lir.OpCall, fl.tl.i1T, 0, "__llgo_eh_end_catch", fl.ehSlot)
 	fl.lirFn.Value(recovered).AddFlags(lir.FlagNoUnwind)
@@ -317,7 +287,10 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 					sz := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
 					_ = fl.lirFn.AddValue(bRecRet, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", dst, slot, sz)
 				} else {
-					physT, _ := fl.tl.lowerSSAType(rt.ID())
+					physT, err := fl.tl.lowerSSAType(rt.ID())
+					if err != nil {
+						return err
+					}
 					val := fl.lirFn.AddValue(bRecRet, lir.OpLoad, physT, max(rt.Align(), 1), "", slot)
 					_ = fl.lirFn.AddValue(bRecRet, lir.OpStore, fl.tl.voidT, max(rt.Align(), 1), "", dst, val)
 				}
