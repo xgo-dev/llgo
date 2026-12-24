@@ -21,15 +21,28 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 		dstT = resTypes[0]
 	}
 
-	// Interface-to-interface conversion (e.g. non-empty interface -> any).
+	// Interface-to-interface conversion (non-empty -> any, or superset -> subset
+	// non-empty interface such as http.ResponseWriter -> io.Writer).
 	if v.NumArgs() >= 1 && srcT.Kind() == goir.TypeInterface {
 		srcVal := fl.getVal(v.ArgID(0))
 		srcTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", srcVal)
 		srcData := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", srcVal)
 		tabPtr := srcTab
-		if dstT.Valid() && dstT.IsEmptyInterface() && !srcT.IsEmptyInterface() {
-			tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", srcTab)
-			fl.lirFn.Value(tabPtr).AddFlags(lir.FlagNoUnwind)
+		if dstT.Valid() && dstT.Kind() == goir.TypeInterface {
+			switch {
+			case dstT.IsEmptyInterface() && !srcT.IsEmptyInterface():
+				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", srcTab)
+				fl.lirFn.Value(tabPtr).AddFlags(lir.FlagNoUnwind)
+			case !dstT.IsEmptyInterface() && !srcT.Identical(dstT):
+				isEfaceVal := int64(0)
+				if srcT.IsEmptyInterface() {
+					isEfaceVal = 1
+				}
+				isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, isEfaceVal, "")
+				rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), dstT))
+				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, srcTab)
+				fl.markSafepoint(tabPtr, nil)
+			}
 		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
 		i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, tabPtr)

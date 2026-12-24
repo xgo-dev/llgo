@@ -131,3 +131,8 @@ func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
 		*(*byte)(unsafe.Add(ptr, i)) = 0
 	}
 }
+
+//go:nosplit
+func gcRegisterRootTable(nodeRaw unsafe.Pointer) {
+	_ = nodeRaw
+}

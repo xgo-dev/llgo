@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -19,28 +20,36 @@ type typeLowerer struct {
 	addrSize int64
 	i64Align int64
 
-	voidT       lir.TypeID
-	i1T         lir.TypeID
-	i8T         lir.TypeID
-	i16T        lir.TypeID
-	i32T        lir.TypeID
-	i64T        lir.TypeID
-	f32T        lir.TypeID
-	f64T        lir.TypeID
-	ptrT        lir.TypeID
-	wordT       lir.TypeID
-	goPtrMemT   lir.TypeID
-	strHdrT     lir.TypeID
-	sliceHdrT   lir.TypeID
-	ifaceHdrT   lir.TypeID
-	complex64T  lir.TypeID
-	complex128T lir.TypeID
+	voidT          lir.TypeID
+	i1T            lir.TypeID
+	i8T            lir.TypeID
+	i16T           lir.TypeID
+	i32T           lir.TypeID
+	i64T           lir.TypeID
+	f32T           lir.TypeID
+	f64T           lir.TypeID
+	ptrT           lir.TypeID
+	wordT          lir.TypeID
+	goPtrMemT      lir.TypeID
+	strHdrT        lir.TypeID
+	sliceHdrT      lir.TypeID
+	ifaceHdrT      lir.TypeID
+	complex64T     lir.TypeID
+	complex128T    lir.TypeID
+	mapAccess2RetT lir.TypeID
 
 	ifaceDataFieldIdx int
 
 	memCache           map[goir.TypeID]lir.TypeID
 	ssaCache           map[goir.TypeID]lir.TypeID
+	arrayCache         map[lirArrayKey]lir.TypeID
+	structCache        map[string]lir.TypeID
 	structPhysFieldIdx map[goir.TypeID][]int
+}
+
+type lirArrayKey struct {
+	elem lir.TypeID
+	n    int64
 }
 
 func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *typeLowerer {
@@ -59,6 +68,8 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *typeLow
 		i64Align:           i64Align,
 		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
+		arrayCache:         make(map[lirArrayKey]lir.TypeID),
+		structCache:        make(map[string]lir.TypeID),
 		structPhysFieldIdx: make(map[goir.TypeID][]int),
 	}
 
@@ -90,6 +101,7 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *typeLow
 	tl.sliceHdrT = cgu.AddStructType(3*ws, ws, false, tl.ptrT, tl.wordT, tl.wordT)
 	tl.complex64T = cgu.AddStructType(8, 4, false, tl.f32T, tl.f32T)
 	tl.complex128T = cgu.AddStructType(16, i64Align, false, tl.f64T, tl.f64T)
+	tl.mapAccess2RetT = cgu.AddStructType(alignUp(as+1, as), as, false, tl.ptrT, tl.i1T)
 	return tl
 }
 
@@ -199,7 +211,7 @@ func (tl *typeLowerer) lowerMemType(tid goir.TypeID) (lir.TypeID, error) {
 	case goir.TypeArray:
 		var elem lir.TypeID
 		if elem, err = tl.lowerMemType(t.Elem().ID()); err == nil {
-			phys = tl.cgu.AddArrayType(elem, t.ArrayLen())
+			phys = tl.internArrayType(elem, t.ArrayLen())
 		}
 	case goir.TypeVector:
 		var elem lir.TypeID
@@ -252,10 +264,38 @@ func (tl *typeLowerer) lowerSSAType(tid goir.TypeID) (lir.TypeID, error) {
 	return phys, nil
 }
 
+func (tl *typeLowerer) internArrayType(elem lir.TypeID, n int64) lir.TypeID {
+	key := lirArrayKey{elem: elem, n: n}
+	if id, ok := tl.arrayCache[key]; ok {
+		return id
+	}
+	id := tl.cgu.AddArrayType(elem, n)
+	tl.arrayCache[key] = id
+	return id
+}
+
+func (tl *typeLowerer) internStructType(size, align int64, packed bool, fields ...lir.TypeID) lir.TypeID {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%d:%d:%v:", size, align, packed)
+	for i, fid := range fields {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "%d", fid)
+	}
+	key := sb.String()
+	if id, ok := tl.structCache[key]; ok {
+		return id
+	}
+	id := tl.cgu.AddStructType(size, align, packed, fields...)
+	tl.structCache[key] = id
+	return id
+}
+
 func (tl *typeLowerer) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	align := max(t.Align(), 1)
 	if t.NumFields() == 0 {
-		return tl.cgu.AddStructType(t.Size(), align, false), nil
+		return tl.internStructType(t.Size(), align, false), nil
 	}
 	fields := make([]lir.TypeID, t.NumFields())
 	physIdx := make([]int, t.NumFields())
@@ -280,7 +320,7 @@ func (tl *typeLowerer) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	}
 	if naturalOK && align >= maxFA && alignUp(natOff, align) <= t.Size() && t.Size()%align == 0 {
 		tl.structPhysFieldIdx[t.ID()] = physIdx
-		return tl.cgu.AddStructType(t.Size(), align, false, fields...), nil
+		return tl.internStructType(t.Size(), align, false, fields...), nil
 	}
 
 	packed := make([]lir.TypeID, 0, len(fields)*2)
@@ -288,7 +328,7 @@ func (tl *typeLowerer) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	for i := range t.NumFields() {
 		f := t.Field(i)
 		if f.Offset > curOff {
-			packed = append(packed, tl.cgu.AddArrayType(tl.i8T, f.Offset-curOff))
+			packed = append(packed, tl.internArrayType(tl.i8T, f.Offset-curOff))
 			curOff = f.Offset
 		}
 		physIdx[i] = len(packed)
@@ -296,10 +336,10 @@ func (tl *typeLowerer) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		curOff += tl.cgu.Type(fields[i]).Size()
 	}
 	if t.Size() > curOff {
-		packed = append(packed, tl.cgu.AddArrayType(tl.i8T, t.Size()-curOff))
+		packed = append(packed, tl.internArrayType(tl.i8T, t.Size()-curOff))
 	}
 	tl.structPhysFieldIdx[t.ID()] = physIdx
-	return tl.cgu.AddStructType(t.Size(), align, true, packed...), nil
+	return tl.internStructType(t.Size(), align, true, packed...), nil
 }
 
 // loweredSig describes the physical LIR calling signature derived from a GoIR
@@ -347,7 +387,7 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 	if cc == directive.CallConvGo && defaultCC != directive.CallConvGo {
 		cc = defaultCC
 	}
-	ls, err := tl.lowerCallSig(params, results, cc, sigType.IsVariadic())
+	ls, err := tl.lowerCallSig(params, results, cc, sigType.IsVariadic() && cc == directive.CallConvCdecl)
 	if err != nil {
 		return loweredSig{}, err
 	}
@@ -371,7 +411,7 @@ func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directi
 	ls := loweredSig{
 		sig: lir.FuncSig{
 			CallConv: lowerCallConv(cc),
-			Variadic: variadic,
+			Variadic: variadic && cc == directive.CallConvCdecl,
 			Params:   make([]lir.ParamSpec, 0, len(paramTypes)+1),
 			Results:  make([]lir.TypeID, 0, len(resTypes)),
 		},
