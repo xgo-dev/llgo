@@ -877,6 +877,26 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             ets_printf("[rxkick] sig17 cleared and re-posted\n");
         }
     }
+    /* the ROM's own sig7 timer processor (tbl[89], byte 356): the pp
+     * task runs this on every timer tick with the full TX context, and
+     * it is the legitimate service for wait-path re-parked (bit16) frames
+     * that a raw ppProcessTxQ pull faults on. Drive it once from here so
+     * the re-parked assoc frame gets its service inside the window. */
+    {
+        uint32_t tbl2 = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+        if (tbl2 >= 0x2f000000u && tbl2 < 0x2f080000u) {
+            uint32_t f89 = *(volatile uint32_t *)(uintptr_t)(tbl2 + 356u);
+            if ((f89 >= 0x2f800000u && f89 < 0x2f900000u) ||
+                (f89 >= 0x40000000u && f89 < 0x50000000u)) {
+                int32_t (*timer_proc)(uint32_t) =
+                    (int32_t (*)(uint32_t))(uintptr_t)f89;
+                int32_t rc = timer_proc(0u);
+                ets_printf("[t89] rc=%d\n", (int)rc);
+            } else {
+                ets_printf("[t89] f89=%08x bad\n", (unsigned)f89);
+            }
+        }
+    }
     ets_printf("[arm] after wait txf=%u txfret=%08x\n",
                (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     return (left == 0) ? 0 : -3;
