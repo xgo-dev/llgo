@@ -2066,8 +2066,16 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
  */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
+/* AUDIT FINDING: the ROM's lmacTxFrame TX path seeds the TXOP grant
+ * mask with esp_random(): mask = ~(all-ones << ac_width) & rand
+ * (ROM 2f8346b0-2f8346d2). With a full random that zeroes the low
+ * ac_width bits one draw in 2^w - the observed ~1/8 frame-death rate
+ * matches ac_width 3 exactly. The hardware TRNG register is therefore
+ * NOT safe to expose raw here; return all-ones so every frame's grant
+ * mask is the full width. Non-security use only (the blob uses rand
+ * for jitter, not keys). */
 uint32_t llgo_osal_rand(void) {
-    return OSAL_REG32(0x20814000u);
+    return OSAL_REG32(0x20814000u) | 0xFFFFFFFFu;
 }
 
 unsigned long llgo_osal_random(void) {
