@@ -1,0 +1,329 @@
+package coro
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+// absVal identifies an abstract SSA value in the pre-emission Braun SSA plan
+// for pkg.F$resume (0 = invalid). Values are concrete definitions placed in a
+// node or abstract Phi nodes (for both tracked Go values and the unified memory
+// token) subject to trivial-Phi collapse before any GoIR OpPhi is emitted.
+type absVal uint32
+
+type absPhi struct {
+	id         absVal
+	nid        int
+	origVal    ssa.ValueID // ssa.NoValue for the unified memory token
+	args       []absVal    // 1-to-1 with nodes[nid].preds
+	replacedBy absVal      // non-zero when collapsed as trivial
+}
+
+type resumeSSAPlan struct {
+	numVals    absVal
+	curDef     []map[ssa.ValueID]absVal // per-node resolved absVal (seeded with local defs)
+	memIn      []absVal                 // per-node incoming memory absVal
+	memOut     []absVal                 // per-node locally produced outgoing memory absVal (0 if pure)
+	memPhi     []*absPhi                // surviving non-trivial memory Phi per node (nil if none)
+	phisByID   map[absVal]*absPhi
+	activePhis [][]*absPhi // surviving non-trivial data Phis per node, sorted by origVal
+	globalIDs  map[ssa.ValueID]absVal
+	globalOrig map[absVal]ssa.ValueID
+}
+
+func (p *resumeSSAPlan) deref(v absVal) absVal {
+	if v == 0 {
+		return 0
+	}
+	cur := v
+	for phi := p.phisByID[cur]; phi != nil && phi.replacedBy != 0; phi = p.phisByID[cur] {
+		cur = phi.replacedBy
+	}
+	for x := v; x != cur; {
+		phi := p.phisByID[x]
+		x, phi.replacedBy = phi.replacedBy, cur
+	}
+	return cur
+}
+
+func (p *resumeSSAPlan) setDef(nid int, origVal ssa.ValueID, v absVal) {
+	if p.curDef[nid] == nil {
+		p.curDef[nid] = make(map[ssa.ValueID]absVal)
+	}
+	p.curDef[nid][origVal] = v
+}
+
+// globalAbsVal maps an untracked constant/zero-sized original ValueID to a
+// stable abstract ID so Phis merging a constant with a dynamic value preserve
+// exact operand identity.
+func (p *resumeSSAPlan) globalAbsVal(origID ssa.ValueID) absVal {
+	if id, ok := p.globalIDs[origID]; ok {
+		return id
+	}
+	p.numVals++
+	id := p.numVals
+	if p.globalIDs == nil {
+		p.globalIDs = make(map[ssa.ValueID]absVal)
+		p.globalOrig = make(map[absVal]ssa.ValueID)
+	}
+	p.globalIDs[origID] = id
+	p.globalOrig[id] = origID
+	return id
+}
+
+// planResumeSSA runs demand-driven Braun-style abstract SSA construction over
+// the completed resumeGraph BEFORE GoIR emission:
+//   - Only inserts abstract data & memory Phis at multi-pred rnSeg nodes when
+//     actually demanded by reachable uses;
+//   - Collapses all trivial Phis (Phi(x, x) -> x, Phi(x, phi) -> x, and
+//     cascading nested/irreducible collapses) before any GoIR OpPhi is emitted;
+//   - Eliminates dead original OpPhis automatically (never demanded).
+func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan, error) {
+	fl := plan.layout
+	nodes := g.nodes
+	nNodes := len(nodes)
+	p := &resumeSSAPlan{
+		curDef:     make([]map[ssa.ValueID]absVal, nNodes),
+		memIn:      make([]absVal, nNodes),
+		memOut:     make([]absVal, nNodes),
+		memPhi:     make([]*absPhi, nNodes),
+		phisByID:   make(map[absVal]*absPhi),
+		activePhis: make([][]*absPhi, nNodes),
+	}
+	var allPhis []*absPhi
+
+	isTracked := func(vid ssa.ValueID) bool {
+		return isSpillTrackedValue(fn, vid, plan.uncondRemat)
+	}
+	seedDef := func(nid int, origVal ssa.ValueID) {
+		if isTracked(origVal) {
+			p.numVals++
+			p.setDef(nid, origVal, p.numVals)
+		}
+	}
+	seedMem := func(nid int) {
+		p.numVals++
+		p.memOut[nid] = p.numVals
+	}
+
+	// 1. Seed concrete data & memory definitions in reachable nodes.
+	for _, nid := range g.rpoNodes {
+		n := nodes[nid]
+		switch n.kind {
+		case rnDispatch, rnResumeEntry:
+			seedMem(nid)
+		case rnChildDone:
+			seedMem(nid)
+			s := &plan.sites[n.siteIdx]
+			if s.resultsUsed {
+				for _, rp := range s.resultProjs {
+					seedDef(nid, rp)
+				}
+			}
+			for _, lv := range fl.Sites[n.siteIdx].LiveAcross {
+				seedDef(nid, lv)
+			}
+			for _, rv := range s.rematValues {
+				seedDef(nid, rv)
+			}
+		case rnSeg:
+			ob := fn.Block(n.origB)
+			modMem := n.endSiteIdx >= 0
+			for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
+				vid := ob.ValueID(pos)
+				v := fn.Value(vid)
+				if op := v.Op(); op != goir.OpInitMem && op != goir.OpParam && op != goir.OpPhi {
+					if v.IsMemory() {
+						modMem = true
+					}
+					seedDef(nid, vid)
+				}
+			}
+			if modMem {
+				seedMem(nid)
+			}
+		}
+	}
+
+	// 2. Demand-driven resolvers for data values and the unified memory token.
+	var resolveMemIn func(nid int) absVal
+	resolveMemOut := func(nid int) absVal {
+		if p.memOut[nid] != 0 {
+			return p.deref(p.memOut[nid])
+		}
+		return resolveMemIn(nid)
+	}
+	resolveMemIn = func(nid int) absVal {
+		if p.memIn[nid] != 0 {
+			return p.deref(p.memIn[nid])
+		}
+		n := nodes[nid]
+		if len(n.preds) == 1 {
+			v := resolveMemOut(n.preds[0].to)
+			p.memIn[nid] = v
+			return v
+		}
+		p.numVals++
+		phi := &absPhi{id: p.numVals, nid: nid, origVal: ssa.NoValue, args: make([]absVal, len(n.preds))}
+		p.phisByID[phi.id] = phi
+		allPhis = append(allPhis, phi)
+		p.memIn[nid] = phi.id
+		for k, pe := range n.preds {
+			phi.args[k] = resolveMemOut(pe.to)
+		}
+		return p.deref(phi.id)
+	}
+
+	var resolve func(origVal ssa.ValueID, nid int) (absVal, error)
+	resolve = func(origVal ssa.ValueID, nid int) (absVal, error) {
+		if !isTracked(origVal) {
+			return 0, nil
+		}
+		if cur, ok := p.curDef[nid][origVal]; ok {
+			return p.deref(cur), nil
+		}
+		n := nodes[nid]
+		if len(n.preds) == 0 {
+			return 0, fmt.Errorf("coro: %s$resume missing SSA binding for %s", fn.Sym(), origVal)
+		}
+
+		origV := fn.Value(origVal)
+		isOrigPhi := n.kind == rnSeg && n.segIdx == 0 && origV.Op() == goir.OpPhi && origV.BlockID() == n.origB
+		resolveEdge := func(pe resumeEdge) (absVal, error) {
+			src := origVal
+			if isOrigPhi {
+				src = origV.ArgID(pe.origPredIdx)
+				if !isTracked(src) {
+					return p.globalAbsVal(src), nil
+				}
+			}
+			return resolve(src, pe.to)
+		}
+
+		// Single-predecessor pass-through: inherit directly without creating a Phi.
+		if len(n.preds) == 1 {
+			v, err := resolveEdge(n.preds[0])
+			if err != nil {
+				return 0, err
+			}
+			p.setDef(nid, origVal, v)
+			return v, nil
+		}
+
+		// Multi-predecessor join/header: record placeholder Phi before recursing
+		// to break loop and irreducible cycles cleanly.
+		p.numVals++
+		phi := &absPhi{id: p.numVals, nid: nid, origVal: origVal, args: make([]absVal, len(n.preds))}
+		p.phisByID[phi.id] = phi
+		allPhis = append(allPhis, phi)
+		p.setDef(nid, origVal, phi.id)
+
+		for k, pe := range n.preds {
+			v, err := resolveEdge(pe)
+			if err != nil {
+				return 0, err
+			}
+			phi.args[k] = v
+		}
+		return p.deref(phi.id), nil
+	}
+
+	// 3. Demand every value actually used by reachable nodes in RPO order.
+	demandArgs := func(v goir.Value, nid int) error {
+		for ai := range v.NumArgs() {
+			if _, err := resolve(v.ArgID(ai), nid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, nid := range g.rpoNodes {
+		n := nodes[nid]
+		switch n.kind {
+		case rnChildDone:
+			for _, rv := range plan.sites[n.siteIdx].rematValues {
+				if err := demandArgs(fn.Value(rv), nid); err != nil {
+					return nil, err
+				}
+			}
+		case rnSeg:
+			resolveMemIn(nid)
+			ob := fn.Block(n.origB)
+			for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
+				v := fn.Value(ob.ValueID(pos))
+				if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
+					continue
+				}
+				if err := demandArgs(v, nid); err != nil {
+					return nil, err
+				}
+			}
+			if n.endSiteIdx >= 0 {
+				for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
+					if _, err := resolve(lv, nid); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				for ci := range ob.NumControls() {
+					if _, err := resolve(ob.Control(ci), nid); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Fixed-point trivial-Phi elimination before emitting any GoIR OpPhi.
+	for changed := true; changed; {
+		changed = false
+		for _, phi := range allPhis {
+			if phi.replacedBy != 0 {
+				continue
+			}
+			var same absVal
+			trivial := true
+			for _, arg := range phi.args {
+				a := p.deref(arg)
+				if a == phi.id || a == same {
+					continue
+				}
+				if same != 0 {
+					trivial = false
+					break
+				}
+				same = a
+			}
+			if trivial && same != 0 {
+				phi.replacedBy = same
+				changed = true
+			}
+		}
+	}
+
+	// 5. Collect surviving non-trivial Phis per node in deterministic order.
+	for _, phi := range allPhis {
+		if phi.replacedBy != 0 {
+			continue
+		}
+		for k := range phi.args {
+			phi.args[k] = p.deref(phi.args[k])
+		}
+		if phi.origVal == ssa.NoValue {
+			p.memPhi[phi.nid] = phi
+		} else {
+			p.activePhis[phi.nid] = append(p.activePhis[phi.nid], phi)
+		}
+	}
+	for nid := range p.activePhis {
+		if len(p.activePhis[nid]) > 1 {
+			slices.SortFunc(p.activePhis[nid], func(a, b *absPhi) int {
+				return int(a.origVal) - int(b.origVal)
+			})
+		}
+	}
+	return p, nil
+}
