@@ -406,6 +406,20 @@ func walkCallConvNode(
 				lhs[i] = exprType(l)
 			}
 			checkMultiAssign(lhs, x.Rhs)
+		} else if x.Tok == token.DEFINE {
+			lhs := make([]gotypes.Type, len(x.Lhs))
+			hasRedecl := false
+			for i, l := range x.Lhs {
+				if id, ok := ast.Unparen(l).(*ast.Ident); ok && id.Name != "_" {
+					if obj := info.Uses[id]; obj != nil {
+						lhs[i] = obj.Type()
+						hasRedecl = true
+					}
+				}
+			}
+			if hasRedecl {
+				checkMultiAssign(lhs, x.Rhs)
+			}
 		}
 
 	case *ast.ValueSpec:

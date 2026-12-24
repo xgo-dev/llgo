@@ -12,32 +12,51 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 )
 
+type importOwner struct {
+	waitingOn *inFlightImport // Guarded by exportImporter.mu
+}
+
+type inFlightImport struct {
+	done  chan struct{}
+	owner *importOwner // Guarded by exportImporter.mu; cleared on completion
+	pkg   *gotypes.Package
+	err   error
+}
+
 type exportImporter struct {
 	mu             sync.RWMutex
 	blobs          map[string][]byte
 	fallback       gotypes.Importer
 	pkgs           map[string]*gotypes.Package
-	visiting       map[string]bool
+	inFlight       map[string]*inFlightImport
 	callConvs      map[typeKey]directive.CallConv
 	callConvsByPkg map[string]map[string]directive.CallConv
+	objMetaByPkg   map[string]map[gotypes.Object]objectMeta
 }
 
-// ImporterFromExportData returns a concurrency-safe go/types.Importer that imports
-// upstream packages directly from canonical L1 ExportData blobs (preserving LLGo
-// calling-convention and HostLayout metadata across packages) with an optional
-// fallback importer.
+// ImporterFromExportData returns a go/types.Importer that imports upstream
+// packages directly from canonical L1 ExportData blobs (preserving LLGo
+// calling-convention, HostLayout, linkage, storage-class, and call-attribute
+// metadata across packages) with an optional fallback importer.
+//
+// Concurrency safety: the importer's internal state is synchronized and
+// singleflights concurrent imports of the same path; when fallback is non-nil,
+// fallback.Import is invoked without holding the internal mutex so distinct
+// missing paths proceed in parallel, which requires fallback itself to be
+// concurrency-safe when the returned importer is used concurrently.
+//
+// Callers must treat the byte slices inside blobs as immutable after passing
+// them to ImporterFromExportData: the map header is shallow-cloned, while the
+// underlying byte slices are retained directly without per-blob byte copying.
 func ImporterFromExportData(blobs map[string][]byte, fallback gotypes.Importer) gotypes.Importer {
-	cp := make(map[string][]byte, len(blobs))
-	for k, v := range blobs {
-		cp[k] = slices.Clone(v)
-	}
 	return &exportImporter{
-		blobs:          cp,
+		blobs:          maps.Clone(blobs),
 		fallback:       fallback,
 		pkgs:           make(map[string]*gotypes.Package),
-		visiting:       make(map[string]bool),
+		inFlight:       make(map[string]*inFlightImport),
 		callConvs:      make(map[typeKey]directive.CallConv),
 		callConvsByPkg: make(map[string]map[string]directive.CallConv),
+		objMetaByPkg:   make(map[string]map[gotypes.Object]objectMeta),
 	}
 }
 
@@ -54,6 +73,24 @@ func (imp *exportImporter) recordCallConvLocked(pkgPath, name string, cc directi
 	byName[name] = cc
 }
 
+func (imp *exportImporter) recordObjMetaLocked(pkgPath string, obj gotypes.Object, meta objectMeta) {
+	if obj == nil || !meta.hasAny() {
+		return
+	}
+	if pkgPath == "" && obj.Pkg() != nil {
+		pkgPath = obj.Pkg().Path()
+	}
+	if pkgPath == "" {
+		return
+	}
+	byObj := imp.objMetaByPkg[pkgPath]
+	if byObj == nil {
+		byObj = make(map[gotypes.Object]objectMeta)
+		imp.objMetaByPkg[pkgPath] = byObj
+	}
+	byObj[obj] = meta.clone()
+}
+
 func (imp *exportImporter) lookupCallConv(pkgPath, name string) (directive.CallConv, bool) {
 	imp.mu.RLock()
 	cc, ok := imp.callConvs[typeKey{pkgPath: pkgPath, name: name}]
@@ -61,16 +98,23 @@ func (imp *exportImporter) lookupCallConv(pkgPath, name string) (directive.CallC
 	return cc, ok
 }
 
-func (imp *exportImporter) pkgCallConvs(pkgPath string) map[string]directive.CallConv {
+func (imp *exportImporter) visitPkgMeta(
+	pkgPath string,
+	onCallConv func(name string, cc directive.CallConv),
+	onObjMeta func(obj gotypes.Object, meta objectMeta),
+) {
 	imp.mu.RLock()
-	m := imp.callConvsByPkg[pkgPath]
-	if len(m) == 0 {
-		imp.mu.RUnlock()
-		return nil
+	defer imp.mu.RUnlock()
+	if onCallConv != nil {
+		for name, cc := range imp.callConvsByPkg[pkgPath] {
+			onCallConv(name, cc)
+		}
 	}
-	cp := maps.Clone(m)
-	imp.mu.RUnlock()
-	return cp
+	if onObjMeta != nil {
+		for obj, meta := range imp.objMetaByPkg[pkgPath] {
+			onObjMeta(obj, meta)
+		}
+	}
 }
 
 // peekExportPkgName reads the declared PkgName from a valid export blob header without
@@ -137,27 +181,86 @@ func (imp *exportImporter) Import(path string) (*gotypes.Package, error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
 	}
+	imp.mu.RLock()
+	if p, ok := imp.pkgs[path]; ok && p.Complete() {
+		imp.mu.RUnlock()
+		return p, nil
+	}
+	imp.mu.RUnlock()
+
 	imp.mu.Lock()
 	defer imp.mu.Unlock()
-	return imp.importLocked(path)
+	return imp.importLocked(path, &importOwner{}, make(map[string]bool))
 }
 
-func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, retErr error) {
+func (imp *exportImporter) callFallbackUnlocked(path string) (*gotypes.Package, error) {
+	imp.mu.Unlock()
+	defer imp.mu.Lock()
+	return imp.fallback.Import(path)
+}
+
+func (imp *exportImporter) wouldDeadlockLocked(owner *importOwner, wait *inFlightImport) bool {
+	for cur := wait.owner; cur != nil; {
+		if cur == owner {
+			return true
+		}
+		next := cur.waitingOn
+		if next == nil {
+			return false
+		}
+		cur = next.owner
+	}
+	return false
+}
+
+func (imp *exportImporter) waitInFlightUnlocked(owner *importOwner, call *inFlightImport) (*gotypes.Package, error) {
+	owner.waitingOn = call
+	imp.mu.Unlock()
+	<-call.done
+	imp.mu.Lock()
+	owner.waitingOn = nil
+	return call.pkg, call.err
+}
+
+func (imp *exportImporter) decodeBlobUnlocked(blob []byte) (*decodedExport, error) {
+	imp.mu.Unlock()
+	defer imp.mu.Lock()
+	return decodeExportRaw(blob)
+}
+
+func (imp *exportImporter) importLocked(path string, owner *importOwner, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
 	}
 	if p, ok := imp.pkgs[path]; ok && p.Complete() {
 		return p, nil
 	}
-	if imp.visiting[path] {
+	if stack[path] {
 		return nil, fmt.Errorf("types: cyclic package import %q in export data", path)
 	}
+	if wait := imp.inFlight[path]; wait != nil {
+		if imp.wouldDeadlockLocked(owner, wait) {
+			return nil, fmt.Errorf("types: cyclic package import %q in export data", path)
+		}
+		return imp.waitInFlightUnlocked(owner, wait)
+	}
+
+	call := &inFlightImport{done: make(chan struct{}), owner: owner}
+	imp.inFlight[path] = call
+	stack[path] = true
+	defer func() {
+		delete(stack, path)
+		call.pkg = retPkg
+		call.err = retErr
+		call.owner = nil
+		delete(imp.inFlight, path)
+		close(call.done)
+	}()
+
 	blob, ok := imp.blobs[path]
 	if !ok {
 		if imp.fallback != nil {
-			imp.visiting[path] = true
-			p, err := imp.fallback.Import(path)
-			delete(imp.visiting, path)
+			p, err := imp.callFallbackUnlocked(path)
 			if err == nil && p != nil {
 				imp.pkgs[path] = p
 			}
@@ -166,10 +269,7 @@ func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, r
 		return nil, fmt.Errorf("types: export data not found for package %q", path)
 	}
 
-	imp.visiting[path] = true
-	defer delete(imp.visiting, path)
-
-	dec, err := decodeExportRaw(blob)
+	dec, err := imp.decodeBlobUnlocked(blob)
 	if err != nil {
 		return nil, fmt.Errorf("types: decode export data for %q: %w", path, err)
 	}
@@ -197,11 +297,14 @@ func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, r
 	re := &typeReconstructor{
 		imp:          imp,
 		curPkg:       pkg,
+		owner:        owner,
+		stack:        stack,
 		ctxt:         gotypes.NewContext(),
 		typeDefs:     dec.typeDefs,
 		resolved:     make([]gotypes.Type, len(dec.typeDefs)+1),
 		visiting:     make([]bool, len(dec.typeDefs)+1),
 		boundTParams: make(map[*gotypes.TypeParam]bool),
+		imports:      make(map[string]*gotypes.Package),
 	}
 
 	// Reconstruct exported declarations in package scope.
@@ -225,6 +328,9 @@ func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, r
 			}
 		}
 	}
+	if err := re.drainPending(); err != nil {
+		return cleanupOnErr(err)
+	}
 
 	for _, dc := range dec.consts {
 		t, err := re.resolve(dc.typeIdx)
@@ -241,8 +347,14 @@ func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, r
 		if err != nil {
 			return cleanupOnErr(err)
 		}
-		if pkg.Scope().Lookup(dv.name) == nil {
-			pkg.Scope().Insert(gotypes.NewVar(token.NoPos, pkg, dv.name, t))
+		obj := pkg.Scope().Lookup(dv.name)
+		if obj == nil {
+			v := gotypes.NewVar(token.NoPos, pkg, dv.name, t)
+			pkg.Scope().Insert(v)
+			obj = v
+		}
+		if dv.meta.hasAny() {
+			imp.recordObjMetaLocked(pkg.Path(), obj, dv.meta)
 		}
 	}
 
@@ -255,28 +367,103 @@ func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, r
 		if !ok {
 			return cleanupOnErr(fmt.Errorf("types: exported func %q has non-signature type %T", df.name, t))
 		}
-		if pkg.Scope().Lookup(df.name) == nil {
-			pkg.Scope().Insert(gotypes.NewFunc(token.NoPos, pkg, df.name, sig))
+		obj := pkg.Scope().Lookup(df.name)
+		if obj == nil {
+			fn := gotypes.NewFunc(token.NoPos, pkg, df.name, sig)
+			pkg.Scope().Insert(fn)
+			obj = fn
+		}
+		if df.meta.hasAny() {
+			imp.recordObjMetaLocked(pkg.Path(), obj, df.meta)
 		}
 	}
 
-	for _, iface := range re.interfaces {
-		iface.Complete()
+	if err := re.drainPending(); err != nil {
+		return cleanupOnErr(err)
 	}
 
+	for i := 0; i < len(re.interfaces); i++ {
+		re.interfaces[i].Complete()
+	}
+
+	if imports := re.sortedImports(); len(imports) > 0 {
+		pkg.SetImports(imports)
+	}
 	pkg.MarkComplete()
 	return pkg, nil
 }
 
+type pendingNamedMethod struct {
+	name    string
+	pkgPath string
+	sigIdx  uint32
+	meta    objectMeta
+}
+
+type pendingNamedDef struct {
+	named      *gotypes.Named
+	ownerPkg   *gotypes.Package
+	tName      string
+	uIdx       uint32
+	methods    []pendingNamedMethod
+	underDone  bool
+	methodDone bool
+}
+
+type pendingConstraint struct {
+	tp   *gotypes.TypeParam
+	cIdx uint32
+}
+
 type typeReconstructor struct {
-	imp          *exportImporter
-	curPkg       *gotypes.Package
-	ctxt         *gotypes.Context
-	typeDefs     [][]byte
-	resolved     []gotypes.Type
-	visiting     []bool
-	boundTParams map[*gotypes.TypeParam]bool
-	interfaces   []*gotypes.Interface
+	imp                *exportImporter
+	curPkg             *gotypes.Package
+	owner              *importOwner
+	stack              map[string]bool
+	ctxt               *gotypes.Context
+	typeDefs           [][]byte
+	resolved           []gotypes.Type
+	visiting           []bool
+	boundTParams       map[*gotypes.TypeParam]bool
+	interfaces         []*gotypes.Interface
+	imports            map[string]*gotypes.Package
+	pendingNamed       []*pendingNamedDef
+	pendingConstraints []pendingConstraint
+}
+
+func (re *typeReconstructor) recordImport(p *gotypes.Package) {
+	if p == nil || p == re.curPkg || p == gotypes.Unsafe || p.Path() == "" {
+		return
+	}
+	re.imports[p.Path()] = p
+}
+
+func (re *typeReconstructor) pkgFor(pPath, pName string) *gotypes.Package {
+	if pPath == "" {
+		return nil
+	}
+	if re.curPkg != nil && pPath == re.curPkg.Path() {
+		return re.curPkg
+	}
+	p := re.imp.getOrCreatePkg(pPath, pName)
+	re.recordImport(p)
+	return p
+}
+
+func (re *typeReconstructor) sortedImports() []*gotypes.Package {
+	if len(re.imports) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(re.imports))
+	for p := range re.imports {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	out := make([]*gotypes.Package, len(paths))
+	for i, p := range paths {
+		out[i] = re.imports[p]
+	}
+	return out
 }
 
 func (re *typeReconstructor) resolveExternalPkg(pPath, pName string) (*gotypes.Package, error) {
@@ -287,21 +474,25 @@ func (re *typeReconstructor) resolveExternalPkg(pPath, pName string) (*gotypes.P
 		return re.curPkg, nil
 	}
 	if p, ok := re.imp.pkgs[pPath]; ok && p.Complete() {
+		re.recordImport(p)
 		return p, nil
 	}
-	if re.imp.visiting[pPath] {
+	if re.stack[pPath] {
 		return nil, fmt.Errorf("types: cyclic package import %q in export data", pPath)
 	}
 	if _, hasBlob := re.imp.blobs[pPath]; hasBlob || re.imp.fallback != nil {
-		imported, err := re.imp.importLocked(pPath)
+		imported, err := re.imp.importLocked(pPath, re.owner, re.stack)
 		if err == nil && imported != nil {
+			re.recordImport(imported)
 			return imported, nil
 		}
 		if hasBlob {
 			return nil, err
 		}
 	}
-	return re.imp.getOrCreatePkg(pPath, pName), nil
+	p := re.imp.getOrCreatePkg(pPath, pName)
+	re.recordImport(p)
+	return p, nil
 }
 
 func isValidVariadicLastParam(t gotypes.Type) bool {
@@ -310,6 +501,9 @@ func isValidVariadicLastParam(t gotypes.Type) bool {
 	}
 	u := gotypes.Unalias(t)
 	if tp, ok := u.(*gotypes.TypeParam); ok {
+		if tp.Constraint() == nil {
+			return false
+		}
 		iface, ok := tp.Constraint().Underlying().(*gotypes.Interface)
 		if !ok || iface.NumEmbeddeds() == 0 {
 			return false
@@ -340,7 +534,7 @@ func isValidVariadicLastParam(t gotypes.Type) bool {
 	}
 }
 
-func (re *typeReconstructor) readTypeParams(r *binReader) ([]*gotypes.TypeParam, error) {
+func (re *typeReconstructor) readTypeParamIndices(r *binReader) ([]uint32, error) {
 	n, err := r.readUvarint()
 	if err != nil {
 		return nil, err
@@ -351,23 +545,145 @@ func (re *typeReconstructor) readTypeParams(r *binReader) ([]*gotypes.TypeParam,
 	if err := r.checkCount(n); err != nil {
 		return nil, err
 	}
-	out := make([]*gotypes.TypeParam, n)
+	out := make([]uint32, n)
 	for i := range n {
 		idx, err := r.readUvarint()
 		if err != nil {
 			return nil, err
 		}
-		t, err := re.resolve(uint32(idx))
+		out[i] = uint32(idx)
+	}
+	return out, nil
+}
+
+func (re *typeReconstructor) readTypeParamsDeferConstraints(r *binReader) ([]*gotypes.TypeParam, error) {
+	idxs, err := re.readTypeParamIndices(r)
+	if err != nil || len(idxs) == 0 {
+		return nil, err
+	}
+	out := make([]*gotypes.TypeParam, len(idxs))
+	for i, idx := range idxs {
+		tp, err := re.resolveTypeParamPlaceholder(idx)
 		if err != nil {
 			return nil, err
-		}
-		tp, ok := t.(*gotypes.TypeParam)
-		if !ok {
-			return nil, fmt.Errorf("types: expected TypeParam at index %d, got %T", idx, t)
 		}
 		out[i] = tp
 	}
 	return out, nil
+}
+
+func (re *typeReconstructor) resolveTypeParamPlaceholder(idx uint32) (*gotypes.TypeParam, error) {
+	if idx == 0 || int(idx) > len(re.typeDefs) {
+		return nil, fmt.Errorf("types: invalid type param index %d in export data", idx)
+	}
+	if t := re.resolved[idx]; t != nil {
+		tp, ok := t.(*gotypes.TypeParam)
+		if !ok {
+			return nil, fmt.Errorf("types: expected TypeParam at index %d, got %T", idx, t)
+		}
+		return tp, nil
+	}
+	r := &binReader{data: re.typeDefs[idx-1]}
+	tag, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	if tag != encTypeTypeParam {
+		return nil, fmt.Errorf("types: expected TypeParam at index %d, got tag %d", idx, tag)
+	}
+	pPath, err := r.readString()
+	if err != nil {
+		return nil, err
+	}
+	tpName, err := r.readString()
+	if err != nil {
+		return nil, err
+	}
+	cIdx, err := r.readUvarint()
+	if err != nil {
+		return nil, err
+	}
+	tn := gotypes.NewTypeName(token.NoPos, re.pkgFor(pPath, ""), tpName, nil)
+	tp := gotypes.NewTypeParam(tn, nil)
+	re.resolved[idx] = tp
+	re.pendingConstraints = append(re.pendingConstraints, pendingConstraint{tp: tp, cIdx: uint32(cIdx)})
+	return tp, nil
+}
+
+func (re *typeReconstructor) drainUnderlyingsAndConstraints() error {
+	for {
+		progressed := false
+		for i := 0; i < len(re.pendingNamed); i++ {
+			nd := re.pendingNamed[i]
+			if nd.underDone {
+				continue
+			}
+			nd.underDone = true
+			progressed = true
+			under, err := re.resolve(nd.uIdx)
+			if err != nil {
+				return err
+			}
+			if _, isNamed := gotypes.Unalias(under).(*gotypes.Named); isNamed {
+				return fmt.Errorf("types: named type %q cannot have named underlying type in export data", nd.tName)
+			}
+			nd.named.SetUnderlying(under)
+		}
+		for len(re.pendingConstraints) > 0 {
+			pc := re.pendingConstraints[0]
+			re.pendingConstraints = re.pendingConstraints[1:]
+			progressed = true
+			ct, err := re.resolve(pc.cIdx)
+			if err != nil {
+				return err
+			}
+			pc.tp.SetConstraint(ct)
+		}
+		if !progressed {
+			return nil
+		}
+	}
+}
+
+func (re *typeReconstructor) drainPending() error {
+	for {
+		if err := re.drainUnderlyingsAndConstraints(); err != nil {
+			return err
+		}
+		progressed := false
+		for i := 0; i < len(re.pendingNamed); i++ {
+			nd := re.pendingNamed[i]
+			if nd.methodDone {
+				continue
+			}
+			nd.methodDone = true
+			progressed = true
+			for _, m := range nd.methods {
+				mt, err := re.resolve(m.sigIdx)
+				if err != nil {
+					return err
+				}
+				if sig, ok := mt.(*gotypes.Signature); ok {
+					mPkg := re.pkgFor(m.pkgPath, "")
+					if mPkg == nil {
+						mPkg = nd.ownerPkg
+					}
+					mFunc := gotypes.NewFunc(token.NoPos, mPkg, m.name, sig)
+					nd.named.AddMethod(mFunc)
+					if m.meta.hasAny() {
+						ownerPath := m.pkgPath
+						if ownerPath == "" && mPkg != nil {
+							ownerPath = mPkg.Path()
+						}
+						re.imp.recordObjMetaLocked(ownerPath, mFunc, m.meta)
+					}
+				}
+			}
+		}
+		if !progressed && len(re.pendingConstraints) == 0 {
+			return nil
+		}
+	}
 }
 
 func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
@@ -399,7 +715,7 @@ func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
 		if err != nil {
 			return nil, err
 		}
-		vars[i] = gotypes.NewParam(token.NoPos, re.imp.getOrCreatePkg(pPath, ""), name, t)
+		vars[i] = gotypes.NewParam(token.NoPos, re.pkgFor(pPath, ""), name, t)
 	}
 	return gotypes.NewTuple(vars...), nil
 }

@@ -1,0 +1,216 @@
+package goir_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"slices"
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
+)
+
+func TestP0SoundLocalEscapeAnalysis(t *testing.T) {
+	src := `package escsound
+
+type Box struct {
+	P *int
+	V int
+}
+
+var globalIntPtr *int
+var globalBoxPtr *Box
+var globalSlicePtr []*int
+
+func LeakField(b *Box) {
+	globalIntPtr = b.P
+}
+
+func MutateField(b *Box) {
+	*b.P = 1
+}
+
+func ReturnField(b *Box) *int {
+	return b.P
+}
+
+func LocalStructReturnVal(p *int) Box {
+	var s Box
+	s.P = p
+	return s
+}
+
+func LocalStructLeakAddr(p *int) {
+	var s Box
+	s.P = p
+	globalBoxPtr = &s
+}
+
+func LocalStructReturnPtr(p *int) *Box {
+	var s Box
+	s.P = p
+	return &s
+}
+
+func LocalStructReadOnly(p *int) int {
+	var s Box
+	s.P = p
+	return *s.P
+}
+
+func SliceOf(p *int) []*int {
+	var arr [1]*int
+	arr[0] = p
+	return arr[:]
+}
+
+func SliceOfDeferredStore(p *int) []*int {
+	var arr [1]*int
+	s := arr[:]
+	arr[0] = p
+	return s
+}
+
+func SliceLeak(p *int) {
+	var arr [1]*int
+	arr[0] = p
+	globalSlicePtr = arr[:]
+}
+
+func SliceElemAddrReturn(p *int) **int {
+	var arr [1]*int
+	arr[0] = p
+	s := arr[:]
+	return &s[0]
+}
+`
+	pkg := buildFromSource(t, "example.com/escsound", src, nil, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+
+	if fs, _ := sum.Func("example.com/escsound.LeakField"); fs.Escape.NoEscapeParamMask != 0 {
+		t.Fatalf("LeakField (g = b.P) must mark b escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.MutateField"); fs.Escape.ReadOnlyParamMask != 0 {
+		t.Fatalf("MutateField (*b.P = 1) must clear ReadOnly on b: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.ReturnField"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("ReturnField (return b.P) must mark RetAlias on b: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.LocalStructReturnVal"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("LocalStructReturnVal (s.P = p; return s) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.LocalStructLeakAddr"); fs.Escape.NoEscapeParamMask != 0 {
+		t.Fatalf("LocalStructLeakAddr (s.P = p; g = &s) must mark p escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.LocalStructReturnPtr"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("LocalStructReturnPtr (s.P = p; return &s) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.LocalStructReadOnly"); fs.Escape.NoEscapeParamMask != 0b1 || fs.Escape.ReadOnlyParamMask != 0b1 || fs.Escape.RetAliasParamMask != 0 {
+		t.Fatalf("LocalStructReadOnly should stay non-escaping & read-only: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceOf"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("SliceOf (arr[0] = p; return arr[:]) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceOfDeferredStore"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("SliceOfDeferredStore (s := arr[:]; arr[0] = p; return s) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceLeak"); fs.Escape.NoEscapeParamMask != 0 {
+		t.Fatalf("SliceLeak (arr[0] = p; g = arr[:]) must mark p escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceElemAddrReturn"); fs.Escape.RetAliasParamMask != 0b1 {
+		t.Fatalf("SliceElemAddrReturn (&arr[:][0]) must mark RetAlias on p: %+v", fs.Escape)
+	}
+
+	// Direct GoIR verification for OpAtomic, OpIntrinsic, OpLLVMIntrinsic, and OpMakeTuple.
+	p := goir.NewPackage("example.com/escop", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	pi64 := p.AddPointerType(i64)
+	sig1 := p.AddFuncType([]goir.TypeID{pi64}, nil, directive.CallConvGo, false)
+	sigRet := p.AddFuncType([]goir.TypeID{pi64}, []goir.TypeID{pi64}, directive.CallConvGo, false)
+
+	addOpFunc := func(sym string, op goir.Op) {
+		fb := p.NewFuncBuilder(sym, sig1)
+		b0 := fb.NewBlock()
+		m0 := fb.InitMem()
+		p0 := fb.Param(0)
+		if op == goir.OpAtomic {
+			c1 := b0.AddConstInt(i64, 1)
+			_, _ = b0.AddMemOp(op, m0, 0, 0, 0, nil, p0, c1.ID())
+		} else {
+			_, _ = b0.AddMemOp(op, m0, 0, p.AddSymbol("ext.op"), 0, nil, p0)
+		}
+		b0.Set(goir.Ret())
+		p.AddFunc(fb)
+	}
+	addOpFunc("example.com/escop.UseAtomic", goir.OpAtomic)
+	addOpFunc("example.com/escop.UseIntrinsic", goir.OpIntrinsic)
+	addOpFunc("example.com/escop.UseLLVMIntrinsic", goir.OpLLVMIntrinsic)
+
+	// OpMakeTuple -> OpSelectN -> BlockRet must propagate RetAlias.
+	fbTup := p.NewFuncBuilder("example.com/escop.UseTuple", sigRet)
+	bt := fbTup.NewBlock()
+	p0 := fbTup.Param(0)
+	tupRes, _ := bt.AddMemOp(goir.OpMakeTuple, fbTup.InitMem(), 0, 0, 0, []goir.TypeID{pi64}, p0)
+	bt.Set(goir.Ret(tupRes[0].ID()))
+	p.AddFunc(fbTup)
+
+	if err := p.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze escop failed: %v", err)
+	}
+	opSum := goir.ComputeSummary(p)
+	for _, sym := range []string{"example.com/escop.UseAtomic", "example.com/escop.UseIntrinsic", "example.com/escop.UseLLVMIntrinsic"} {
+		fs, ok := opSum.Func(sym)
+		if !ok || fs.Escape.NoEscapeParamMask != 0 || fs.Escape.ReadOnlyParamMask != 0 {
+			t.Fatalf("%s must conservatively clear NoEscape and ReadOnly: %+v", sym, fs.Escape)
+		}
+	}
+	if fs, ok := opSum.Func("example.com/escop.UseTuple"); !ok || fs.Escape.RetAliasParamMask != 0b1 {
+		t.Fatalf("UseTuple must propagate RetAlias through OpMakeTuple+OpSelectN: %+v", fs.Escape)
+	}
+}
+
+func TestP0CrossPackageUintptrEscapesKeepAlive(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	upFile, err := parser.ParseFile(fset, "sys.go", `package sys
+
+//go:uintptrescapes
+func Trap(p uintptr) uintptr { return p }
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upTpkg, err := (&types.Config{
+		Target:    spec,
+		GoVersion: "go1.24",
+		Scope:     directive.ScopeUser,
+	}).Check(fset, "example.com/sys", []*ast.File{upFile}, nil, nil)
+	if err != nil {
+		t.Fatalf("check sys failed: %v", err)
+	}
+
+	imp := types.ImporterFromExportData(map[string][]byte{
+		"example.com/sys": upTpkg.ExportData(),
+	}, nil)
+	appSrc := `package app
+
+import (
+	"example.com/sys"
+	"unsafe"
+)
+
+func Call(x *int) uintptr {
+	return sys.Trap(uintptr(unsafe.Pointer(x)))
+}
+`
+	appPkg := buildFromSource(t, "example.com/app", appSrc, spec, directive.ScopeUser, imp, nil)
+	if got := countOp(appPkg.Func("example.com/app.Call"), goir.OpKeepAlive); got != 1 {
+		t.Fatalf("cross-package //go:uintptrescapes call must emit OpKeepAlive, got %d:\n%s", got, appPkg.Func("example.com/app.Call").String())
+	}
+}

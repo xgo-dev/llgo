@@ -107,7 +107,11 @@ func (c *Config) Check(
 		if info.Scopes != nil {
 			localInfo.Scopes = info.Scopes
 		}
-		localInfo.FileVersions = info.FileVersions
+		if info.FileVersions != nil {
+			localInfo.FileVersions = info.FileVersions
+		} else {
+			localInfo.FileVersions = make(map[*ast.File]string, len(checkFiles))
+		}
 	}
 
 	goConf := gotypes.Config{
@@ -122,14 +126,21 @@ func (c *Config) Check(
 	rawPkg, goTypesErr := goConf.Check(pkgPath, fset, checkFiles, localInfo)
 	if info != nil {
 		info.InitOrder = localInfo.InitOrder
+		if len(localInfo.FileVersions) > 0 {
+			if info.FileVersions == nil {
+				info.FileVersions = make(map[*ast.File]string, len(files))
+			}
+			for i, cf := range checkFiles {
+				if v, ok := localInfo.FileVersions[cf]; ok && i < len(files) && files[i] != nil {
+					info.FileVersions[files[i]] = v
+				}
+			}
+		}
 	}
-
-	// Collect imported calling conventions from any imported packages so the frozen
-	// sizer retains cross-package CallConv facts without retaining c.Importer.
-	importedCallConvs := collectImportedCallConvs(rawPkg, extMeta)
 
 	pkg := &Package{
 		raw:        rawPkg,
+		goVersion:  goVersion,
 		typesMap:   make(map[gotypes.Type]*Type),
 		objectsMap: make(map[gotypes.Object]*Object),
 	}
@@ -167,11 +178,10 @@ func (c *Config) Check(
 	// Apply #cgo noescape / #cgo nocallback flags onto matching functions.
 	applyCgoCallFlags(dirs, rawPkg, idx, ensureObj)
 
-	// Freeze sizer using ONLY validated calling conventions (plus imported ones).
-	frozenCallConvs := make(map[typeKey]directive.CallConv, len(importedCallConvs)+len(validatedCallConvs))
-	for k, v := range importedCallConvs {
-		frozenCallConvs[k] = v
-	}
+	// Collect imported calling conventions and LLGo object metadata in one
+	// transitive import walk so Package never retains c.Importer.
+	frozenCallConvs := make(map[typeKey]directive.CallConv, len(validatedCallConvs))
+	collectImportedMeta(rawPkg, extMeta, frozenCallConvs, objState)
 	for k, v := range validatedCallConvs {
 		frozenCallConvs[k] = v
 	}
@@ -406,11 +416,15 @@ func cloneFileWithoutImportC(f *ast.File) (*ast.File, bool) {
 	return &fCopy, true
 }
 
-func collectImportedCallConvs(rawPkg *gotypes.Package, extMeta exportMetadataProvider) map[typeKey]directive.CallConv {
+func collectImportedMeta(
+	rawPkg *gotypes.Package,
+	extMeta exportMetadataProvider,
+	callConvs map[typeKey]directive.CallConv,
+	objState map[gotypes.Object]*Object,
+) {
 	if rawPkg == nil || extMeta == nil {
-		return nil
+		return
 	}
-	var out map[typeKey]directive.CallConv
 	visited := make(map[*gotypes.Package]bool)
 	var walk func(p *gotypes.Package)
 	walk = func(p *gotypes.Package) {
@@ -418,16 +432,20 @@ func collectImportedCallConvs(rawPkg *gotypes.Package, extMeta exportMetadataPro
 			return
 		}
 		visited[p] = true
-		if ccs := extMeta.pkgCallConvs(p.Path()); len(ccs) > 0 {
-			if out == nil {
-				out = make(map[typeKey]directive.CallConv, len(ccs))
-			}
-			for name, cc := range ccs {
+		pPath := p.Path()
+		extMeta.visitPkgMeta(
+			pPath,
+			func(name string, cc directive.CallConv) {
 				if cc.IsNative() {
-					out[typeKey{pkgPath: p.Path(), name: name}] = cc
+					callConvs[typeKey{pkgPath: pPath, name: name}] = cc
 				}
-			}
-		}
+			},
+			func(rawObj gotypes.Object, meta objectMeta) {
+				if _, exists := objState[rawObj]; !exists {
+					objState[rawObj] = meta.toObject(rawObj)
+				}
+			},
+		)
 		for _, imp := range p.Imports() {
 			walk(imp)
 		}
@@ -435,7 +453,6 @@ func collectImportedCallConvs(rawPkg *gotypes.Package, extMeta exportMetadataPro
 	for _, imp := range rawPkg.Imports() {
 		walk(imp)
 	}
-	return out
 }
 
 type declIndex struct {

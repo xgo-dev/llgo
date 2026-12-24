@@ -105,6 +105,13 @@ type funcLowerer struct {
 	nextThunkIdx int
 	nextDeferIdx int
 	zeroCache    map[TypeID]int
+	err          error
+}
+
+func (fl *funcLowerer) setErr(err error) {
+	if fl.err == nil && err != nil {
+		fl.err = err
+	}
 }
 
 func (b *pkgBuilder) buildFuncBody(

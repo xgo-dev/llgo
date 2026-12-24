@@ -30,6 +30,19 @@ func (fl *funcLowerer) lowerSelectorExpr(x *ast.SelectorExpr) int {
 	}
 }
 
+func (fl *funcLowerer) isInterfaceMethod(sel *gotypes.Selection) bool {
+	fn, ok := sel.Obj().(*gotypes.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	sig, ok := fl.substType(fn.Type()).(*gotypes.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	_, isIface := gotypes.Unalias(sig.Recv().Type()).Underlying().(*gotypes.Interface)
+	return isIface
+}
+
 func (fl *funcLowerer) lowerMethodReceiver(baseExpr ast.Expr, sel *gotypes.Selection, pos token.Pos) (recvVal int, recvGoT gotypes.Type) {
 	fn := sel.Obj().(*gotypes.Func)
 	sig := fl.substType(fn.Type()).(*gotypes.Signature)
@@ -79,6 +92,9 @@ func (fl *funcLowerer) lowerMethodReceiver(baseExpr ast.Expr, sel *gotypes.Selec
 			return fl.emitAssignConvert(curPtr, gotypes.NewPointer(curGoT), wantRecvT, pos), wantRecvT
 		}
 		val := fl.emitLoad(fl.b.types.lower(curGoT), curPtr, pos)
+		if _, curIsIface := gotypes.Unalias(curGoT).Underlying().(*gotypes.Interface); curIsIface {
+			return val, curGoT
+		}
 		return fl.emitAssignConvert(val, curGoT, wantRecvT, pos), wantRecvT
 	}
 
@@ -106,8 +122,13 @@ func (fl *funcLowerer) lowerMethodValue(x *ast.SelectorExpr, sel *gotypes.Select
 	fl.nextThunkIdx++
 	thunkSym := fmt.Sprintf("%s$mval%d", fl.sym, fl.nextThunkIdx)
 
-	if _, isIface := gotypes.Unalias(fl.exprConcreteType(x.X)).Underlying().(*gotypes.Interface); isIface {
-		recv := fl.lowerExpr(x.X)
+	if fl.isInterfaceMethod(sel) {
+		var recv int
+		if len(sel.Index()) > 1 {
+			recv, _ = fl.lowerMethodReceiver(x.X, sel, x.Pos())
+		} else {
+			recv = fl.lowerExpr(x.X)
+		}
 		recvTID := fl.vals[recv].typeID
 		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
 		fl.synthesizeBoundIfaceMethodThunk(thunkSym, mvalSig, recvTID, slotKey)
@@ -179,7 +200,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 	}
 	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, slotKey string) {
@@ -200,7 +221,7 @@ func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.
 	}
 	res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Signature, sel *gotypes.Selection) {
@@ -219,7 +240,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
 		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, params...)
 		sub.termRet(res...)
-		_ = sub.finish()
+		fl.setErr(sub.finish())
 		return
 	}
 
@@ -273,11 +294,20 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		}
 	}
 
+	if fl.isInterfaceMethod(sel) {
+		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+		callArgs := append([]int{recvVal}, params[1:]...)
+		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
+		sub.termRet(res...)
+		fl.setErr(sub.finish())
+		return
+	}
+
 	targetSym := fl.resolveMethodCallSym(fn, wantRecvT)
 	callArgs := append([]int{recvVal}, params[1:]...)
 	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) resolveMethodCallSym(fn *gotypes.Func, recvGoT gotypes.Type) string {
@@ -334,7 +364,7 @@ func (fl *funcLowerer) lowerIndexExpr(x *ast.IndexExpr, commaOK bool) []int {
 	case *gotypes.Basic:
 		if u.Kind() == gotypes.String {
 			sVal := fl.lowerExpr(x.X)
-			idxVal := fl.lowerExpr(x.Index)
+			idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 			sLen := fl.emit(irVal{op: OpStringLen, typeID: intTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
 			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, sLen)
 			u8 := fl.b.types.basic(TypeUint8)
@@ -361,11 +391,11 @@ func (fl *funcLowerer) lowerSliceExpr(x *ast.SliceExpr) int {
 		sLen := fl.emit(irVal{op: OpStringLen, typeID: intTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
 		low := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerExprAs(x.Low, gotypes.Typ[gotypes.Int])
+			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
 		}
 		high := sLen
 		if x.High != nil {
-			high = fl.lowerExprAs(x.High, gotypes.Typ[gotypes.Int])
+			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
 		}
 		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), low, high, sLen)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{sVal, low, high}, pos: x.Pos(), slotID: -1})
@@ -376,15 +406,16 @@ func (fl *funcLowerer) lowerSliceExpr(x *ast.SliceExpr) int {
 		sCap := fl.emit(irVal{op: OpSliceCap, typeID: intTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
 		low := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerExprAs(x.Low, gotypes.Typ[gotypes.Int])
+			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
 		}
 		high := sLen
 		if x.High != nil {
-			high = fl.lowerExprAs(x.High, gotypes.Typ[gotypes.Int])
+			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
 		}
 		maxV := sCap
 		if x.Max != nil {
-			maxV = fl.lowerExprAs(x.Max, gotypes.Typ[gotypes.Int])
+			maxV = fl.lowerIndexAsInt(x.Max, x.Max.Pos())
+			fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), high, maxV, sCap)
 		}
 		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), low, high, maxV)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{sVal, low, high, maxV}, pos: x.Pos(), slotID: -1})
@@ -405,15 +436,16 @@ func (fl *funcLowerer) lowerSliceExpr(x *ast.SliceExpr) int {
 		lenVal := fl.emitConstInt(intTID, arrLen)
 		low := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerExprAs(x.Low, gotypes.Typ[gotypes.Int])
+			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
 		}
 		high := lenVal
 		if x.High != nil {
-			high = fl.lowerExprAs(x.High, gotypes.Typ[gotypes.Int])
+			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
 		}
 		maxV := lenVal
 		if x.Max != nil {
-			maxV = fl.lowerExprAs(x.Max, gotypes.Typ[gotypes.Int])
+			maxV = fl.lowerIndexAsInt(x.Max, x.Max.Pos())
+			fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), high, maxV, lenVal)
 		}
 		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), low, high, maxV)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{arrPtr, low, high, maxV}, pos: x.Pos(), slotID: -1})
@@ -432,7 +464,7 @@ func (fl *funcLowerer) lowerCompositeLit(x *ast.CompositeLit, heapAlloc bool) in
 		if heapAlloc {
 			ptr = fl.emitHeapAlloc(litTID, x.Pos())
 		} else {
-			slot := fl.emitAllocInEntry(litTID, litGoT)
+			slot := fl.emitAllocInCurBlock(litTID, litGoT)
 			ptr = slot.ptrVal
 		}
 		fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
@@ -479,7 +511,7 @@ func (fl *funcLowerer) lowerCompositeLit(x *ast.CompositeLit, heapAlloc bool) in
 		if heapAlloc {
 			ptr = fl.emitHeapAlloc(litTID, x.Pos())
 		} else {
-			slot := fl.emitAllocInEntry(litTID, litGoT)
+			slot := fl.emitAllocInCurBlock(litTID, litGoT)
 			ptr = slot.ptrVal
 		}
 		fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
@@ -610,16 +642,10 @@ func (fl *funcLowerer) lowerFuncLit(lit *ast.FuncLit) int {
 		ptrTID := fl.b.types.ptrTo(vTID)
 		cellPtr := fl.varAddr(fv, lit.Pos())
 
-		// Promote captured local stack alloca to heap cell so closures outliving
-		// this frame remain memory-safe (Stage 4 escape can demote non-escaping closures).
+		// Promote captured local stack alloca to heap cell in-place (preserving its
+		// lexical/loop block so per-iteration captures get distinct heap cells).
 		if sid, ok := fl.varSlot[fv]; ok {
-			s := fl.slots[sid]
-			s.promotable = false
-			allocV := fl.vals[s.allocTuple]
-			allocV.op = OpHeapAlloc
-			if !fl.b.pkg.Type(s.elemType).HasPointers() {
-				allocV.flags |= FlagNoScan
-			}
+			fl.promoteSlotToHeap(sid)
 		}
 
 		captures[i] = closureCapture{v: fv, goType: vGoT, ptrTID: ptrTID}

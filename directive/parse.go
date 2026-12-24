@@ -473,8 +473,8 @@ func parseLLGoDirective(
 			Code:     "LLGO0104",
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, pos),
-			Message:  fmt.Sprintf("//llgo:%s is invalid: %q belongs exclusively to the restricted //llgointernal:%s namespace (runtime and stdlib-patch packages only)", name, name, name),
-			FixHint:  fmt.Sprintf("use //llgointernal:%s inside a runtime or stdlib-patch package", name),
+			Message:  fmt.Sprintf("//llgo:%s is invalid: %q belongs exclusively to the restricted //llgointernal:%s namespace (runtime and standard-library packages only)", name, name, name),
+			FixHint:  fmt.Sprintf("use //llgointernal:%s inside a runtime or standard-library package", name),
 		})
 
 	case "export":
@@ -570,7 +570,7 @@ func parseLLGoInternalDirective(
 				Code:     "LLGO0103",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("//llgointernal:%s is restricted to runtime and stdlib-patch packages and is forbidden in user packages", name),
+				Message:  fmt.Sprintf("//llgointernal:%s is restricted to runtime and standard-library packages and is forbidden in user packages", name),
 			})
 		}
 		if len(args) != 0 {
@@ -1113,7 +1113,7 @@ func parseLinkTarget(
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
 				Message:  fmt.Sprintf("builtin %q belongs exclusively to the restricted `llgointernal.` namespace (disjoint from `llgo.`)", op),
-				FixHint:  fmt.Sprintf("use `llgointernal.%s` inside a runtime or stdlib-patch package", op),
+				FixHint:  fmt.Sprintf("use `llgointernal.%s` inside a runtime or standard-library package", op),
 			})
 		default:
 			bag.Add(diag.Diagnostic{
@@ -1154,7 +1154,7 @@ func parseLinkTarget(
 				Code:     "LLGO0103",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("internal link target %q is restricted to runtime and stdlib-patch packages and is forbidden in user packages", target),
+				Message:  fmt.Sprintf("internal link target %q is restricted to runtime and standard-library packages and is forbidden in user packages", target),
 			})
 		}
 

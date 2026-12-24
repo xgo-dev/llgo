@@ -13,7 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// StorageClass classifies global variable storage duration for runtime/stdlib-patch vars.
+// StorageClass classifies global variable storage duration for runtime and stdlib vars.
 type StorageClass uint8
 
 const (
@@ -150,14 +150,15 @@ func (t *Type) FieldOffset(i int) (int64, bool) {
 // with its validated LLGo linkage, storage class, and call-attribute semantics.
 // All getter methods are nil-receiver safe.
 type Object struct {
-	raw         gotypes.Object
-	typ         *Type
-	link        LinkSpec
-	hasLink     bool
-	storage     StorageClass
-	nonBlocking bool
-	noEscape    bool
-	noCallback  bool
+	raw            gotypes.Object
+	typ            *Type
+	link           LinkSpec
+	hasLink        bool
+	storage        StorageClass
+	nonBlocking    bool
+	noEscape       bool
+	noCallback     bool
+	uintptrEscapes bool
 }
 
 func (o *Object) GoObject() gotypes.Object {
@@ -202,11 +203,12 @@ func (o *Object) StorageClass() StorageClass {
 	return o.storage
 }
 
-func (o *Object) IsTLS() bool         { return o != nil && o.storage == StorageTLS }
-func (o *Object) IsGLS() bool         { return o != nil && o.storage == StorageGLS }
-func (o *Object) IsNonBlocking() bool { return o != nil && o.nonBlocking }
-func (o *Object) IsNoEscape() bool    { return o != nil && o.noEscape }
-func (o *Object) IsNoCallback() bool  { return o != nil && o.noCallback }
+func (o *Object) IsTLS() bool            { return o != nil && o.storage == StorageTLS }
+func (o *Object) IsGLS() bool            { return o != nil && o.storage == StorageGLS }
+func (o *Object) IsNonBlocking() bool    { return o != nil && o.nonBlocking }
+func (o *Object) IsNoEscape() bool       { return o != nil && o.noEscape }
+func (o *Object) IsNoCallback() bool     { return o != nil && o.noCallback }
+func (o *Object) IsUintptrEscapes() bool { return o != nil && o.uintptrEscapes }
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {
@@ -222,6 +224,7 @@ type Config struct {
 // exposing LLGo layout, calling-convention, storage-class, and linkage semantics.
 type Package struct {
 	raw        *gotypes.Package
+	goVersion  string
 	typesMap   map[gotypes.Type]*Type
 	objectsMap map[gotypes.Object]*Object
 	sizer      *targetSizes
@@ -235,6 +238,15 @@ func (p *Package) GoPackage() *gotypes.Package {
 		return nil
 	}
 	return p.raw
+}
+
+// GoVersion returns the normalized Go language version (e.g. "go1.24" or "")
+// that was configured when type-checking p.
+func (p *Package) GoVersion() string {
+	if p == nil {
+		return ""
+	}
+	return p.goVersion
 }
 
 func (p *Package) Path() string {
@@ -303,6 +315,14 @@ func (p *Package) Object(obj gotypes.Object) *Object {
 		if h, ok := p.objectsMap[obj]; ok {
 			cp := *h
 			return &cp
+		}
+		if fn, ok := obj.(*gotypes.Func); ok && fn.Origin() != fn {
+			if h, ok := p.objectsMap[fn.Origin()]; ok {
+				cp := *h
+				cp.raw = obj
+				cp.typ = p.Type(obj.Type())
+				return &cp
+			}
 		}
 	}
 	return &Object{raw: obj, typ: p.Type(obj.Type())}
