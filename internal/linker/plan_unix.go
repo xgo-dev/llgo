@@ -97,13 +97,16 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 }
 
 func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
-	directLLD := cfg.Tools != nil && tools.Clang == "" && isLLDLinker(tools.Linker) &&
+	isLLD := isLLDLinker(tools.Linker)
+	isMold := isMoldLinker(tools.Linker)
+	directLD := cfg.Tools != nil && tools.Clang == "" && (isLLD || isMold) &&
 		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
 
 	var tool string
-	usesLLD := directLLD
-	if directLLD {
+	usesLLD := directLD && isLLD
+	usesMold := directLD && isMold
+	if directLD {
 		tool = normalizeDirectLinker(tools.Linker, platformLinux)
 		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) {
 			args = append(args, "-m", emul)
@@ -117,16 +120,22 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	if tools.SDKPath != "" {
 		args = append(args, "--sysroot="+tools.SDKPath)
 	}
-	if !directLLD {
+	if !directLD {
 		switch {
 		case tools.Linker == "":
 			// Use the driver's default linker instead of assuming lld is installed.
 		case tools.Linker == "lld" || tools.Linker == "ld.lld":
 			usesLLD = true
 			args = append(args, "-fuse-ld=lld")
-		case isLLDLinker(tools.Linker):
+		case isLLD:
 			usesLLD = true
 			args = append(args, "-fuse-ld="+normalizeDirectLinker(tools.Linker, platformLinux))
+		case tools.Linker == "mold" || tools.Linker == "ld.mold":
+			usesMold = true
+			args = append(args, "-fuse-ld=mold")
+		case isMold:
+			usesMold = true
+			args = append(args, "-fuse-ld="+tools.Linker)
 		default:
 			args = append(args, "-fuse-ld="+tools.Linker)
 		}
@@ -137,25 +146,29 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = append(args, cfg.Output)
 	if isSharedMode(cfg.BuildMode) {
 		args = append(args, "-shared")
-		args = appendLinkerKeyValues(args, directLLD, "-soname", []string{filepath.Base(cfg.Output)})
+		args = appendLinkerKeyValues(args, directLD, "-soname", []string{filepath.Base(cfg.Output)})
 	}
 
 	ldFlag := func(f string) string {
-		if directLLD {
+		if directLD {
 			return f
 		}
 		return "-Wl," + f
 	}
 	args = append(args, ldFlag("--gc-sections"))
-	if usesLLD {
+	if (usesLLD || usesMold) && !cfg.FastLink {
 		args = append(args, ldFlag("--icf=safe"))
 	}
-	if directLLD {
-		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
+	if directLD {
+		if isLLD && cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 		}
 	} else {
-		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
+		cachePrefix := ""
+		if usesLLD {
+			cachePrefix = "-Wl,--thinlto-cache-dir="
+		}
+		args = appendClangLTO(args, cfg, cachePrefix)
 		args = appendSanitizersAndPGO(args, cfg)
 	}
 	if cfg.ExportDynamic {
@@ -163,13 +176,13 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), false)
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
-		args = appendLinkerKeyValues(args, directLLD, "-T", []string{script})
+		args = appendLinkerKeyValues(args, directLD, "-T", []string{script})
 	}
-	args = appendLinkerKeyValues(args, directLLD, "-u", cfg.KeepSymbols)
-	args = appendLinkerKeyValues(args, directLLD, "-rpath", cfg.RPaths)
+	args = appendLinkerKeyValues(args, directLD, "-u", cfg.KeepSymbols)
+	args = appendLinkerKeyValues(args, directLD, "-rpath", cfg.RPaths)
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLLD, true)
-	args = appendExtraFlags(args, cfg.ExtraFlags, directLLD)
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, true)
+	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -190,7 +203,7 @@ func appendClangLTO(args []string, cfg Config, cacheFlagPrefix string) []string 
 	switch cfg.LTOMode {
 	case LTOThin:
 		args = append(args, "-flto=thin")
-		if cfg.LTOCacheDir != "" {
+		if cfg.LTOCacheDir != "" && cacheFlagPrefix != "" {
 			args = append(args, cacheFlagPrefix+cfg.LTOCacheDir)
 		}
 	case LTOFull:
@@ -477,6 +490,12 @@ func isSharedMode(m BuildMode) bool { return m == BuildModeCShared || m == Build
 func isLLDLinker(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
 	return base == "lld" || base == "ld.lld" || strings.HasPrefix(base, "ld.lld-")
+}
+
+func isMoldLinker(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	return base == "mold" || base == "ld.mold" ||
+		strings.HasPrefix(base, "mold-") || strings.HasPrefix(base, "ld.mold-")
 }
 
 func isClangDriver(name string) bool {

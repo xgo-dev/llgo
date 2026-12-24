@@ -668,3 +668,37 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		return nil, fmt.Errorf("types: unknown encoded type tag %d", tag)
 	}
 }
+
+func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
+	n, err := r.readUvarint()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if err := r.checkCount(n); err != nil {
+		return nil, err
+	}
+	vars := make([]*gotypes.Var, n)
+	for i := range n {
+		name, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+		pPath, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+		tIdx, err := r.readUvarint()
+		if err != nil {
+			return nil, err
+		}
+		t, err := re.resolve(uint32(tIdx))
+		if err != nil {
+			return nil, err
+		}
+		vars[i] = gotypes.NewParam(token.NoPos, re.pkgFor(pPath, ""), name, t)
+	}
+	return gotypes.NewTuple(vars...), nil
+}

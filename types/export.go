@@ -17,7 +17,7 @@ import (
 
 const (
 	exportMagic   = "LLGOEX01"
-	exportVersion = uint64(2)
+	exportVersion = uint64(3)
 )
 
 const (
@@ -75,20 +75,22 @@ type ExportType struct {
 
 // ExportSummary is the decoded representation of a canonical L1 ExportData blob.
 type ExportSummary struct {
-	PkgPath      string
-	PkgName      string
-	GoVersion    string
-	Scope        directive.PackageScope
-	TargetGOOS   string
-	TargetGOARCH string
-	PtrSize      int64
-	WordSize     int64
-	I64Align     int64
-	Hash         [32]byte
-	Consts       []ExportConst
-	Vars         []ExportVar
-	Funcs        []ExportFunc
-	Types        []ExportType
+	PkgPath        string
+	PkgName        string
+	GoVersion      string
+	Scope          directive.PackageScope
+	TargetGOOS     string
+	TargetGOARCH   string
+	PtrSize        int64
+	WordSize       int64
+	I64Align       int64
+	Hash           [32]byte
+	Consts         []ExportConst
+	Vars           []ExportVar
+	Funcs          []ExportFunc
+	Types          []ExportType
+	GenericImports []string
+	GenericFiles   []GenericFile
 }
 
 func (s *ExportSummary) LookupConst(name string) (ExportConst, bool) {
@@ -285,6 +287,7 @@ func encodeExportData(
 	out.Write(varBuf.Bytes())
 	out.Write(funcBuf.Bytes())
 	out.Write(typeDeclBuf.Bytes())
+	writeGenericPackage(&out, pkg.genericPkgs[raw.Path()])
 
 	data := out.Bytes()
 	return data, sha256.Sum256(data)
@@ -314,12 +317,13 @@ func typeHasMethodLLGoMeta(pkg *Package, tn *gotypes.TypeName) bool {
 }
 
 type decodedExport struct {
-	summary  ExportSummary
-	typeDefs [][]byte
-	consts   []decodedConst
-	vars     []decodedVar
-	funcs    []decodedFunc
-	types    []decodedType
+	summary    ExportSummary
+	typeDefs   [][]byte
+	consts     []decodedConst
+	vars       []decodedVar
+	funcs      []decodedFunc
+	types      []decodedType
+	genericPkg *GenericPackage
 }
 
 type decodedConst struct {
@@ -649,6 +653,16 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			typeIdx:  uint32(tIdx),
 			callConv: directive.CallConv(ccByte),
 		}
+	}
+
+	gp, err := readGenericPackage(r, out.summary.PkgPath, out.summary.PkgName)
+	if err != nil {
+		return nil, err
+	}
+	if gp != nil {
+		out.genericPkg = gp
+		out.summary.GenericImports = slices.Clone(gp.Imports)
+		out.summary.GenericFiles = slices.Clone(gp.Files)
 	}
 
 	if r.remaining() != 0 {

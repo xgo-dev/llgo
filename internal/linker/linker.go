@@ -105,6 +105,7 @@ type Config struct {
 	LinkerScript          string
 	Strip                 bool
 	StripDebug            bool
+	FastLink              bool // Dev incremental link mode: skip expensive ICF passes
 	Race                  bool
 	ASan                  bool
 	PGOProfile            string
@@ -138,6 +139,7 @@ type Plan struct {
 	outputArgPrefix string
 	linkerScript    string
 	workDir         string
+	fastLink        bool
 }
 
 // Result summarizes a completed Link invocation.
@@ -214,6 +216,7 @@ func PlanLink(cfg Config) (*Plan, error) {
 	}
 	plan.linkerScript = cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript)
 	plan.workDir = cfg.WorkDir
+	plan.fastLink = cfg.FastLink
 	return plan, nil
 }
 
@@ -341,6 +344,9 @@ func ConfigDigest(plan *Plan) [32]byte {
 	h.Write(nbuf[:])
 	for _, arg := range canonical {
 		writeHashString(h, arg)
+	}
+	if plan.fastLink {
+		h.Write([]byte("llgo-linker-fastlink-v1\x00"))
 	}
 	for _, script := range collectLinkerScripts(plan, canonical) {
 		resolved := script

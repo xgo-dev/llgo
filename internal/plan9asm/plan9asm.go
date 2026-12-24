@@ -128,6 +128,7 @@ type Config struct {
 	Defines         map[string]string
 	Headers         map[string]string
 	Sigs            map[string]FuncSig
+	SymAliases      map[string]string // Local asm symbol -> external link symbol (e.g. //go:cgo_import_dynamic)
 	VolatileGlobals map[string]bool
 	AnnotateSource  bool
 }

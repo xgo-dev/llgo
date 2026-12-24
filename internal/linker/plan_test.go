@@ -649,3 +649,100 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanLinkFastLinkAndLinuxMold(t *testing.T) {
+	in := []Input{{Path: "main.o"}}
+	linuxSpec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+	mustPlan := func(cfg Config) *Plan {
+		t.Helper()
+		p, err := PlanLink(cfg)
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		return p
+	}
+	assertNoThinLTOCache := func(args []string) {
+		t.Helper()
+		for _, a := range args {
+			if strings.Contains(a, "thinlto-cache-dir") {
+				t.Fatalf("mold must not receive LLD-only flag %q: %v", a, args)
+			}
+		}
+	}
+
+	// 1. Linux LLD: release keeps --icf=safe; FastLink skips --icf=safe (driver & direct).
+	lldRel := mustPlan(Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"}, Output: "app", Inputs: in})
+	assertContainsAll(t, lldRel.Args, "-fuse-ld=lld", "-Wl,--gc-sections", "-Wl,--icf=safe")
+	lldFast := mustPlan(Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"}, Output: "app", Inputs: in, FastLink: true})
+	assertContainsAll(t, lldFast.Args, "-fuse-ld=lld", "-Wl,--gc-sections")
+	if slices.Contains(lldFast.Args, "-Wl,--icf=safe") {
+		t.Fatalf("FastLink must skip -Wl,--icf=safe on Linux LLD: %v", lldFast.Args)
+	}
+	if ConfigDigest(lldRel) == ConfigDigest(lldFast) {
+		t.Fatal("ConfigDigest must distinguish FastLink=false vs FastLink=true on Linux LLD")
+	}
+	lldDirectFast := mustPlan(Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, FastLink: true})
+	assertContainsAll(t, lldDirectFast.Args, "--gc-sections")
+	if slices.Contains(lldDirectFast.Args, "--icf=safe") {
+		t.Fatalf("FastLink must skip --icf=safe on direct ld.lld: %v", lldDirectFast.Args)
+	}
+
+	// 2. Linux mold via clang: recognizes mold, ld.mold, and full path; omits LLD-only --thinlto-cache-dir.
+	for _, tc := range []struct{ linker, wantFuse string }{
+		{"mold", "-fuse-ld=mold"},
+		{"ld.mold", "-fuse-ld=mold"},
+		{"/usr/local/bin/mold", "-fuse-ld=/usr/local/bin/mold"},
+	} {
+		moldRel := mustPlan(Config{
+			Target: linuxSpec, Tools: &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: tc.linker},
+			Output: "app", Inputs: in, LTOMode: LTOThin, LTOCacheDir: "/tmp/lto",
+		})
+		assertContainsAll(t, moldRel.Args, tc.wantFuse, "-Wl,--gc-sections", "-Wl,--icf=safe", "-flto=thin")
+		assertNoThinLTOCache(moldRel.Args)
+
+		moldFast := mustPlan(Config{
+			Target: linuxSpec, Tools: &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: tc.linker},
+			Output: "app", Inputs: in, FastLink: true,
+		})
+		assertContainsAll(t, moldFast.Args, tc.wantFuse, "-Wl,--gc-sections")
+		if slices.Contains(moldFast.Args, "-Wl,--icf=safe") {
+			t.Fatalf("FastLink must skip -Wl,--icf=safe on mold(%s): %v", tc.linker, moldFast.Args)
+		}
+		if ConfigDigest(moldRel) == ConfigDigest(moldFast) {
+			t.Fatalf("ConfigDigest must distinguish FastLink on mold(%s)", tc.linker)
+		}
+	}
+
+	// 3. Linux direct mold (Clang == ""): invokes mold/ld.mold directly without LLD-only flags.
+	moldDirectRel := mustPlan(Config{
+		Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "mold"},
+		Output: "app", Inputs: in, LTOMode: LTOThin, LTOCacheDir: "/tmp/lto",
+	})
+	if moldDirectRel.Tool != "mold" {
+		t.Fatalf("Tool = %q, want mold", moldDirectRel.Tool)
+	}
+	assertContainsSeq(t, moldDirectRel.Args, "-m", "elf_x86_64")
+	assertContainsAll(t, moldDirectRel.Args, "--gc-sections", "--icf=safe")
+	assertNoThinLTOCache(moldDirectRel.Args)
+
+	moldDirectFast := mustPlan(Config{
+		Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.mold"},
+		Output: "app", Inputs: in, FastLink: true,
+	})
+	if moldDirectFast.Tool != "ld.mold" || slices.Contains(moldDirectFast.Args, "--icf=safe") {
+		t.Fatalf("unexpected direct ld.mold fast plan: tool=%q args=%v", moldDirectFast.Tool, moldDirectFast.Args)
+	}
+	assertContainsAll(t, moldDirectFast.Args, "--gc-sections")
+
+	// 4. Windows FastLink uses /OPT:NOICF, and ConfigDigest folds FastLink on every platform.
+	winFast := mustPlan(Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, FastLink: true})
+	assertContainsAll(t, winFast.Args, "/OPT:REF", "/OPT:NOICF")
+	if slices.Contains(winFast.Args, "/OPT:ICF") {
+		t.Fatalf("Windows FastLink must omit /OPT:ICF: %v", winFast.Args)
+	}
+	darwinRel := mustPlan(Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{SDKPath: "/SDK"}, Output: "app", Inputs: in})
+	darwinFast := mustPlan(Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{SDKPath: "/SDK"}, Output: "app", Inputs: in, FastLink: true})
+	if ConfigDigest(darwinRel) == ConfigDigest(darwinFast) {
+		t.Fatal("ConfigDigest must fold FastLink even when platform flags match")
+	}
+}

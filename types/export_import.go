@@ -32,6 +32,7 @@ type exportImporter struct {
 	callConvs      map[typeKey]directive.CallConv
 	callConvsByPkg map[string]map[string]directive.CallConv
 	objMetaByPkg   map[string]map[gotypes.Object]objectMeta
+	genericByPkg   map[string]*GenericPackage
 }
 
 // ImporterFromExportData returns a go/types.Importer that imports upstream
@@ -57,6 +58,7 @@ func ImporterFromExportData(blobs map[string][]byte, fallback gotypes.Importer) 
 		callConvs:      make(map[typeKey]directive.CallConv),
 		callConvsByPkg: make(map[string]map[string]directive.CallConv),
 		objMetaByPkg:   make(map[string]map[gotypes.Object]objectMeta),
+		genericByPkg:   make(map[string]*GenericPackage),
 	}
 }
 
@@ -115,6 +117,29 @@ func (imp *exportImporter) visitPkgMeta(
 			onObjMeta(obj, meta)
 		}
 	}
+}
+
+func (imp *exportImporter) recordGenericPkgLocked(pkgPath string, gp *GenericPackage) {
+	if pkgPath == "" || gp == nil || len(gp.Files) == 0 {
+		return
+	}
+	imp.genericByPkg[pkgPath] = gp.clone()
+}
+
+func (imp *exportImporter) pkgGenericPkg(pkgPath string) *GenericPackage {
+	imp.mu.RLock()
+	gp := imp.genericByPkg[pkgPath]
+	imp.mu.RUnlock()
+	return gp.clone()
+}
+
+// GenericPackage returns the decoded L1 ExportData generic source bundle for pkgPath.
+func (imp *exportImporter) GenericPackage(pkgPath string) (*GenericPackage, bool) {
+	gp := imp.pkgGenericPkg(pkgPath)
+	if gp == nil {
+		return nil, false
+	}
+	return gp, true
 }
 
 // peekExportPkgName reads the declared PkgName from a valid export blob header without
@@ -228,6 +253,25 @@ func (imp *exportImporter) decodeBlobUnlocked(blob []byte) (*decodedExport, erro
 	return decodeExportRaw(blob)
 }
 
+func (imp *exportImporter) resolveVendoredBlobPath(path string) (string, bool) {
+	if path == "" || strings.HasPrefix(path, "vendor/") || strings.Contains(path, "/vendor/") {
+		return "", false
+	}
+	if _, ok := imp.blobs["vendor/"+path]; ok {
+		return "vendor/" + path, true
+	}
+	suffix := "/vendor/" + path
+	best := ""
+	for k := range imp.blobs {
+		if strings.HasSuffix(k, suffix) {
+			if best == "" || len(k) > len(best) || (len(k) == len(best) && k < best) {
+				best = k
+			}
+		}
+	}
+	return best, best != ""
+}
+
 func (imp *exportImporter) importLocked(path string, owner *importOwner, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
@@ -259,6 +303,9 @@ func (imp *exportImporter) importLocked(path string, owner *importOwner, stack m
 
 	blob, ok := imp.blobs[path]
 	if !ok {
+		if vendored, vOK := imp.resolveVendoredBlobPath(path); vOK {
+			return imp.importLocked(vendored, owner, stack)
+		}
 		if imp.fallback != nil {
 			p, err := imp.callFallbackUnlocked(path)
 			if err == nil && p != nil {
@@ -384,6 +431,22 @@ func (imp *exportImporter) importLocked(path string, owner *importOwner, stack m
 
 	for i := 0; i < len(re.interfaces); i++ {
 		re.interfaces[i].Complete()
+	}
+
+	if dec.genericPkg != nil {
+		imp.recordGenericPkgLocked(pkg.Path(), dec.genericPkg)
+		for _, gImpPath := range dec.genericPkg.Imports {
+			if gImpPath == "" || gImpPath == "unsafe" || gImpPath == pkg.Path() {
+				continue
+			}
+			_, hasBlob := imp.blobs[gImpPath]
+			if !hasBlob && imp.fallback == nil {
+				continue
+			}
+			if _, err := re.resolveExternalPkg(gImpPath, ""); err != nil && hasBlob {
+				return cleanupOnErr(err)
+			}
+		}
 	}
 
 	if imports := re.sortedImports(); len(imports) > 0 {
@@ -684,38 +747,4 @@ func (re *typeReconstructor) drainPending() error {
 			return nil
 		}
 	}
-}
-
-func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
-	n, err := r.readUvarint()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	if err := r.checkCount(n); err != nil {
-		return nil, err
-	}
-	vars := make([]*gotypes.Var, n)
-	for i := range n {
-		name, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		pPath, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		tIdx, err := r.readUvarint()
-		if err != nil {
-			return nil, err
-		}
-		t, err := re.resolve(uint32(tIdx))
-		if err != nil {
-			return nil, err
-		}
-		vars[i] = gotypes.NewParam(token.NoPos, re.pkgFor(pPath, ""), name, t)
-	}
-	return gotypes.NewTuple(vars...), nil
 }

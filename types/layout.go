@@ -19,6 +19,7 @@ type typeKey struct {
 
 type exportMetadataProvider interface {
 	lookupCallConv(pkgPath, name string) (directive.CallConv, bool)
+	pkgGenericPkg(pkgPath string) *GenericPackage
 	visitPkgMeta(pkgPath string, onCallConv func(name string, cc directive.CallConv), onObjMeta func(obj gotypes.Object, meta objectMeta))
 }
 

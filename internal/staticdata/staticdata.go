@@ -6,6 +6,7 @@ package staticdata
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -252,6 +253,17 @@ func (b *builder) lowerStructType(t goir.Type) (lir.TypeID, error) {
 	return b.cgu.AddStructType(t.Size(), align, true, packed...), nil
 }
 
+func (b *builder) globalLinkage(sym string, hasStaticData, isConst bool) lir.Linkage {
+	pkgPath := b.pkg.PkgPath()
+	if pkgPath != "" && !hasStaticData && !isConst && sym != "__llgo_cfence_safe_token" && !strings.HasPrefix(sym, pkgPath+".") {
+		// Cross-package //go:linkname variable alias (e.g. math/bits -> runtime.divideError,
+		// runtime -> internal/runtime/maps.errNilAssign): emit as weak so the owning package's
+		// strong definition wins without duplicate-symbol link errors.
+		return lir.LinkWeak
+	}
+	return lir.LinkExternal
+}
+
 func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error {
 	if g.Sym == "" {
 		return fmt.Errorf("staticdata: global has empty symbol")
@@ -298,7 +310,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 		align = int32(pt.Align())
 	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: physTID, Linkage: lir.LinkExternal,
+		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0, g.Const),
 		TLSModel: tlsModel, Const: g.Const, Align: align, Section: section, Data: data,
 	})
 }
@@ -323,7 +335,7 @@ func (b *builder) emitStringGlobal(sym string, content []byte, isConst bool, ali
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
 	return b.addGlobal(lir.Global{
-		Sym: sym, TypeID: b.strHdrT, Linkage: lir.LinkExternal,
+		Sym: sym, TypeID: b.strHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst),
 		TLSModel: tls, Const: isConst, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }

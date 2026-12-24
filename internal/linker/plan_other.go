@@ -21,7 +21,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	if isSharedMode(cfg.BuildMode) {
 		direct = append(direct, "/DLL")
 	}
-	direct = append(direct, "/OPT:REF", "/OPT:ICF")
+	if cfg.FastLink {
+		direct = append(direct, "/OPT:REF", "/OPT:NOICF")
+	} else {
+		direct = append(direct, "/OPT:REF", "/OPT:ICF")
+	}
 	if cfg.Strip || cfg.StripDebug {
 		direct = append(direct, "/DEBUG:NONE")
 	}

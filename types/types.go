@@ -223,14 +223,15 @@ type Config struct {
 // Package.Type(t) and Package.Object(obj) return nil-safe, read-only OO query handles
 // exposing LLGo layout, calling-convention, storage-class, and linkage semantics.
 type Package struct {
-	raw        *gotypes.Package
-	goVersion  string
-	typesMap   map[gotypes.Type]*Type
-	objectsMap map[gotypes.Object]*Object
-	sizer      *targetSizes
-	exportData []byte   // Serialized L1 ExportData (go/types + LLGo extensions)
-	exportHash [32]byte // Deterministic L1 cache key
-	diags      []diag.Diagnostic
+	raw         *gotypes.Package
+	goVersion   string
+	typesMap    map[gotypes.Type]*Type
+	objectsMap  map[gotypes.Object]*Object
+	genericPkgs map[string]*GenericPackage
+	sizer       *targetSizes
+	exportData  []byte   // Serialized L1 ExportData (go/types + LLGo extensions)
+	exportHash  [32]byte // Deterministic L1 cache key
+	diags       []diag.Diagnostic
 }
 
 func (p *Package) GoPackage() *gotypes.Package {
@@ -337,4 +338,33 @@ func (p *Package) Lookup(name string) *Object {
 		return nil
 	}
 	return p.Object(obj)
+}
+
+// GenericPackage returns a read-only copy of the canonical generic source
+// bundle for pkgPath (either p itself or a transitively imported package from
+// L1 ExportData).
+func (p *Package) GenericPackage(pkgPath string) (*GenericPackage, bool) {
+	if p == nil || len(p.genericPkgs) == 0 {
+		return nil, false
+	}
+	gp, ok := p.genericPkgs[pkgPath]
+	if !ok || gp == nil {
+		return nil, false
+	}
+	return gp.clone(), true
+}
+
+// GenericPackages returns a snapshot map of all generic source bundles
+// available in p and its transitive L1 ExportData imports.
+func (p *Package) GenericPackages() map[string]*GenericPackage {
+	if p == nil || len(p.genericPkgs) == 0 {
+		return nil
+	}
+	out := make(map[string]*GenericPackage, len(p.genericPkgs))
+	for k, v := range p.genericPkgs {
+		if v != nil {
+			out[k] = v.clone()
+		}
+	}
+	return out
 }

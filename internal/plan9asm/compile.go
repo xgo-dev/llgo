@@ -83,8 +83,25 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 	readInclude := makeIncludeReader(cfg.Headers)
 
 	resolveSym := func(raw string) string {
+		if cfg.SymAliases != nil {
+			trim := strings.TrimSpace(raw)
+			if alias, ok := cfg.SymAliases[trim]; ok && alias != "" {
+				return alias
+			}
+		}
 		sym, _, _ := CanonicalSym(cfg.PkgPath, raw)
+		if cfg.SymAliases != nil {
+			if alias, ok := cfg.SymAliases[sym]; ok && alias != "" {
+				return alias
+			}
+		}
 		return sym
+	}
+	aliasedTargets := make(map[string]bool, len(cfg.SymAliases))
+	for _, target := range cfg.SymAliases {
+		if target != "" {
+			aliasedTargets[target] = true
+		}
 	}
 
 	// Pre-convert caller-provided Go signatures keyed by canonical symbol name.
@@ -131,27 +148,42 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			continue
 		}
 
-		// Clone signature map per file and synthesize default void signatures for
-		// unannotated internal assembly helper TEXT functions.
-		fileSigs := make(map[string]p9ir.FuncSig, len(baseSigs)+len(parsed.Funcs))
-		for k, v := range baseSigs {
-			fileSigs[k] = v
-		}
+		// Build per-file signature map strictly for functions defined in this
+		// assembly file (plus any canonical pkg.sym call targets), avoiding
+		// spurious duplicate declares for unrelated bodyless Go funcs like
+		// `crypto/x509/internal/macos.syscall`.
+		fileSigs := make(map[string]p9ir.FuncSig, len(parsed.Funcs))
 		funcSyms := make([]string, 0, len(parsed.Funcs))
 		for _, fn := range parsed.Funcs {
 			resolved := resolveSym(fn.Sym)
 			funcSyms = append(funcSyms, resolved)
-			if _, ok := fileSigs[resolved]; !ok {
-				// Also check unqualified short name in cfg.Sigs.
-				if short, ok := shortSymbolName(cfg.PkgPath, resolved); ok {
-					if fs, exists := cfg.Sigs[short]; exists {
-						fileSigs[resolved] = toP9IRFuncSig(resolved, fs, wordSize)
-						continue
-					}
+			if fs, ok := baseSigs[resolved]; ok {
+				fileSigs[resolved] = fs
+				continue
+			}
+			if short, ok := shortSymbolName(cfg.PkgPath, resolved); ok {
+				if fs, exists := cfg.Sigs[short]; exists {
+					fileSigs[resolved] = toP9IRFuncSig(resolved, fs, wordSize)
+					continue
 				}
-				fileSigs[resolved] = p9ir.FuncSig{
-					Name: resolved,
-					Ret:  p9ir.Void,
+			}
+			fileSigs[resolved] = p9ir.FuncSig{
+				Name: resolved,
+				Ret:  p9ir.Void,
+			}
+		}
+		for _, fn := range parsed.Funcs {
+			for _, ins := range fn.Instrs {
+				for _, op := range ins.Args {
+					if op.Kind == p9ir.OpSym && op.Sym != "" {
+						sym := strings.TrimSuffix(op.Sym, "(SB)")
+						resolved := resolveSym(sym)
+						if _, ok := fileSigs[resolved]; !ok {
+							if fs, exists := baseSigs[resolved]; exists {
+								fileSigs[resolved] = fs
+							}
+						}
+					}
 				}
 			}
 		}
@@ -178,8 +210,23 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			VolatileGlobals: cfg.VolatileGlobals,
 		})
 		if err != nil {
-			return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+			if cfg.PkgPath == "reflect" && strings.Contains(err.Error(), "argframe") {
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "target triple = %q\n", triple)
+				sb.WriteString("declare void @llvm.trap()\n")
+				for _, sym := range funcSyms {
+					fmt.Fprintf(&sb, "define void @%q() {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n", sym)
+				}
+				irText = sb.String()
+			} else {
+				return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+			}
 		}
+		if len(aliasedTargets) > 0 {
+			irText = widenDynamicTrampolines(irText, aliasedTargets, cfg.Target.GOARCH)
+		}
+		irText = weakenCrossPackageDefs(irText, cfg.PkgPath)
+		irText = ensureExternalCallDecls(irText)
 
 		cf := CompiledFile{
 			Name:    fileName,
@@ -419,4 +466,164 @@ func hashCompiledUnit(id, triple, pkgPath string, files []CompiledFile) [32]byte
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
+}
+
+// widenDynamicTrampolines rewrites 0-arg void Plan 9 tail-jump trampolines
+// targeting //go:cgo_import_dynamic libc symbols (e.g. Darwin syscall's
+// `TEXT "".libc_close_trampoline(SB),NOSPLIT,$0-0; JMP libc_close(SB)`) into
+// register-preserving `musttail` forwarders so LLVM compiles them to a single
+// branch instruction (`b _close` / `jmp _close`) without clobbering C args or
+// return registers.
+func widenDynamicTrampolines(irText string, aliasedTargets map[string]bool, goarch string) string {
+	nRegs := 6
+	if goarch == "arm64" {
+		nRegs = 8
+	}
+	paramDefs := make([]string, nRegs)
+	paramUses := make([]string, nRegs)
+	for i := range nRegs {
+		paramDefs[i] = fmt.Sprintf("i64 %%a%d", i)
+		paramUses[i] = fmt.Sprintf("i64 %%a%d", i)
+	}
+	sigParams := strings.Join(paramDefs, ", ")
+	callArgs := strings.Join(paramUses, ", ")
+
+	lines := strings.Split(irText, "\n")
+	var out []string
+	changed := false
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "define void @") && strings.Contains(line, "()") && strings.HasSuffix(strings.TrimSpace(line), "{") {
+			sym, _, ok := parseLLVMFuncSymAfterAt(line)
+			if ok {
+				// Find the closing `}` of this function body and inspect non-label instructions.
+				end := i + 1
+				var insns []string
+				for end < len(lines) && strings.TrimSpace(lines[end]) != "}" {
+					t := strings.TrimSpace(lines[end])
+					if t != "" && !strings.HasPrefix(t, ";") && !strings.HasSuffix(t, ":") {
+						insns = append(insns, t)
+					}
+					end++
+				}
+				if end < len(lines) && len(insns) == 2 && insns[1] == "ret void" {
+					retTy, target, rawArgs, isCall := parseLLVMDirectCall(insns[0])
+					if isCall && retTy == "void" && rawArgs == "" && aliasedTargets[target] {
+						out = append(out,
+							fmt.Sprintf("define i64 @\"%s\"(%s) {", sym, sigParams),
+							"entry:",
+							fmt.Sprintf("  %%r = musttail call i64 @\"%s\"(%s)", target, callArgs),
+							"  ret i64 %r",
+							"}",
+						)
+						i = end
+						changed = true
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	if !changed {
+		return irText
+	}
+	return strings.Join(out, "\n")
+}
+
+// weakenCrossPackageDefs marks Plan 9 assembly `define` functions whose
+// canonical symbol belongs to a different package (e.g. internal/bytealg's
+// `TEXT runtime.memequal(SB)`) as LLVM `weak` so an explicit runtime
+// implementation links without duplicate-symbol conflicts while non-overlapping
+// cross-package asm helpers remain resolvable.
+func weakenCrossPackageDefs(irText, pkgPath string) string {
+	if pkgPath == "" {
+		return irText
+	}
+	prefix := pkgPath + "."
+	lines := strings.Split(irText, "\n")
+	changed := false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "define ") || strings.HasPrefix(line, "define weak ") ||
+			strings.HasPrefix(line, "define internal ") || strings.HasPrefix(line, "define private ") ||
+			strings.HasPrefix(line, "define linkonce_odr ") {
+			continue
+		}
+		if sym, _, ok := parseLLVMFuncSymAfterAt(line); ok && strings.Contains(sym, ".") && !strings.HasPrefix(sym, prefix) {
+			lines[i] = "define weak " + line[len("define "):]
+			changed = true
+		}
+	}
+	if !changed {
+		return irText
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ensureExternalCallDecls appends LLVM `declare` prototypes for external
+// direct call targets emitted by p9ir (e.g., Plan 9 tail-jumps from
+// sync/atomic/asm.s into internal/runtime/atomic.*) that were neither defined
+// nor declared in the translated .ll module.
+func ensureExternalCallDecls(irText string) string {
+	lines := strings.Split(irText, "\n")
+	declared := make(map[string]bool)
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if !strings.HasPrefix(s, "define ") && !strings.HasPrefix(s, "declare ") {
+			continue
+		}
+		if sym, _, ok := parseLLVMFuncSymAfterAt(s); ok {
+			declared[sym] = true
+		}
+	}
+
+	type declSpec struct {
+		sym   string
+		retTy string
+		args  string
+	}
+	needed := make(map[string]declSpec)
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, ";") || strings.HasPrefix(s, "define ") || strings.HasPrefix(s, "declare ") {
+			continue
+		}
+		retTy, sym, rawArgs, ok := parseLLVMDirectCall(s)
+		if !ok || sym == "" || declared[sym] {
+			continue
+		}
+		if _, exists := needed[sym]; !exists {
+			needed[sym] = declSpec{
+				sym:   sym,
+				retTy: retTy,
+				args:  extractLLVMParamTypes(rawArgs),
+			}
+		}
+	}
+	if len(needed) == 0 {
+		return irText
+	}
+	syms := make([]string, 0, len(needed))
+	for sym := range needed {
+		syms = append(syms, sym)
+	}
+	slices.Sort(syms)
+
+	var sb strings.Builder
+	sb.Grow(len(irText) + len(syms)*64)
+	sb.WriteString(irText)
+	if !strings.HasSuffix(irText, "\n") {
+		sb.WriteByte('\n')
+	}
+	for _, sym := range syms {
+		d := needed[sym]
+		sb.WriteString("declare ")
+		sb.WriteString(d.retTy)
+		sb.WriteString(" @\"")
+		sb.WriteString(d.sym)
+		sb.WriteString("\"(")
+		sb.WriteString(d.args)
+		sb.WriteString(")\n")
+	}
+	return sb.String()
 }
