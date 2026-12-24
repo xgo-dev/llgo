@@ -82,17 +82,43 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	}
 	args = append(args, optLevelFlag(cfg.OptLevel))
 
+	if cfg.Target != nil {
+		if name := strings.TrimSpace(cfg.Target.Name); name != "" && name != cfg.Target.GOOS+"/"+cfg.Target.GOARCH {
+			args = append(args, "-target="+name)
+		}
+		if triple := strings.TrimSpace(cfg.Target.Triple); triple != "" {
+			args = append(args, "-triple="+triple)
+		}
+		if cpu := strings.TrimSpace(cfg.Target.CPU); cpu != "" {
+			args = append(args, "-cpu="+cpu)
+		}
+		if features := strings.TrimSpace(cfg.Target.Features); features != "" {
+			args = append(args, "-features="+features)
+		}
+		if wp := strings.TrimSpace(cfg.Target.WasmProfile); wp != "" {
+			args = append(args, "-wasm-profile="+wp)
+		}
+	}
+
 	if bm := buildModeFlag(cfg.Mode); bm != "" {
 		args = append(args, "-buildmode="+bm)
 	}
 	if cfg.LTO != "" {
 		args = append(args, "-lto="+cfg.LTO)
 	}
-	if cfg.CoroMode != "" {
-		args = append(args, "-coro="+cfg.CoroMode)
+	coroMode := strings.TrimSpace(cfg.CoroMode)
+	if coroMode == "" && cfg.Target != nil {
+		coroMode = strings.TrimSpace(cfg.Target.Scheduler)
 	}
-	if cfg.GCProfile != "" {
-		args = append(args, "-gc="+cfg.GCProfile)
+	if coroMode != "" {
+		args = append(args, "-coro="+coroMode)
+	}
+	gcProfile := strings.TrimSpace(cfg.GCProfile)
+	if gcProfile == "" && cfg.Target != nil {
+		gcProfile = strings.TrimSpace(cfg.Target.GC)
+	}
+	if gcProfile != "" {
+		args = append(args, "-gc="+gcProfile)
 	}
 	if len(cfg.BuildTags) > 0 {
 		args = append(args, "-tags="+strings.Join(cfg.BuildTags, ","))

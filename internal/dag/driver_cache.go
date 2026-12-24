@@ -1,0 +1,677 @@
+package dag
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/plan9asm"
+	"github.com/xgo-dev/llgo/packages"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
+)
+
+const (
+	driverConfigRevision     = "llgo-driver-v3"
+	diskFrontendCacheVersion = 2
+)
+
+// DefaultCacheDir returns the canonical default on-disk artifact cache directory
+// shared by cmd/llgo, internal/backend/llvm, toolchain, and internal/dag.
+func DefaultCacheDir() string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "llgo-newgen-cache")
+}
+
+func writeLenStr(w io.Writer, s string) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+	_, _ = w.Write(buf[:])
+	_, _ = io.WriteString(w, s)
+}
+
+func writeU64(w io.Writer, v uint64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v)
+	_, _ = w.Write(buf[:])
+}
+
+func boolByte(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func deriveDiskKey(tag string, key [32]byte) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, tag)
+	writeLenStr(h, driverConfigRevision)
+	h.Write(key[:])
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func (d *Driver) computeNodeSourceDigest(
+	node *packages.GraphNode,
+	pkgPath string,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	buildTags []string,
+	overlay map[string][]byte,
+) ([32]byte, error) {
+	h := sha256.New()
+	writeLenStr(h, "llgo-pkg-src-v2")
+	writeLenStr(h, pkgPath)
+	writeLenStr(h, node.GoVersion)
+	goMinor := 0
+	if goTC != nil {
+		goMinor = goTC.Minor
+	}
+	writeU64(h, uint64(goMinor))
+	h.Write([]byte{byte(node.Scope())})
+	writeLenStr(h, spec.GOOS)
+	writeLenStr(h, spec.GOARCH)
+	writeLenStr(h, spec.Triple)
+	writeLenStr(h, spec.CPU)
+	writeLenStr(h, spec.Features)
+	writeU64(h, uint64(spec.WordSize()))
+	writeU64(h, uint64(spec.PtrSize()))
+
+	allTags := make([]string, 0, len(buildTags)+len(spec.BuildTags))
+	allTags = append(allTags, buildTags...)
+	allTags = append(allTags, spec.BuildTags...)
+	slices.Sort(allTags)
+	allTags = slices.Compact(allTags)
+	writeU64(h, uint64(len(allTags)))
+	for _, tag := range allTags {
+		writeLenStr(h, tag)
+	}
+
+	for _, envKey := range []string{"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+		writeLenStr(h, envKey)
+		writeLenStr(h, os.Getenv(envKey))
+	}
+
+	hashFileList := func(paths []string) error {
+		sorted := slices.Clone(paths)
+		slices.Sort(sorted)
+		sorted = slices.Compact(sorted)
+		writeU64(h, uint64(len(sorted)))
+		for _, p := range sorted {
+			writeLenStr(h, filepath.Base(p))
+			if data, ok := lookupOverlay(p, node, overlay); ok {
+				if data == nil {
+					h.Write([]byte{0})
+					continue
+				}
+				h.Write([]byte{1})
+				sum := sha256.Sum256(data)
+				h.Write(sum[:])
+				continue
+			}
+			h.Write([]byte{1})
+			sum, _, err := d.statIndex.Digest(p)
+			if err != nil {
+				return err
+			}
+			h.Write(sum[:])
+		}
+		return nil
+	}
+
+	if err := hashFileList(node.GoFiles); err != nil {
+		return [32]byte{}, err
+	}
+	if err := hashFileList(node.AsmFiles); err != nil {
+		return [32]byte{}, err
+	}
+
+	// Collect all sibling native/header/asm files in node.Dir (plus node metadata
+	// and virtual overlay entries) so editing any local .h/.c/.s invalidates L1/L2.
+	siblings := collectSiblingNativeFiles(node, overlay)
+	if err := hashFileList(siblings); err != nil {
+		return [32]byte{}, err
+	}
+
+	embedFiles := slices.Clone(node.EmbedFiles)
+	slices.Sort(embedFiles)
+	writeU64(h, uint64(len(embedFiles)))
+	for _, ef := range embedFiles {
+		writeLenStr(h, ef)
+		full := ef
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(node.Dir, filepath.FromSlash(ef))
+		}
+		if data, ok := lookupOverlay(full, node, overlay); ok {
+			sum := sha256.Sum256(data)
+			h.Write(sum[:])
+			continue
+		}
+		sum, _, err := d.statIndex.Digest(full)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		h.Write(sum[:])
+	}
+
+	var out [32]byte
+	h.Sum(out[:0])
+	return out, nil
+}
+
+func isSiblingNativeExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".s", ".m", ".mm", ".asm":
+		return true
+	default:
+		return false
+	}
+}
+
+func collectSiblingNativeFiles(node *packages.GraphNode, overlay map[string][]byte) []string {
+	seen := make(map[string]struct{}, len(node.HeaderFiles)+len(node.NativeFiles)+len(node.AsmFiles))
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		seen[filepath.Clean(p)] = struct{}{}
+	}
+	for _, p := range node.HeaderFiles {
+		add(p)
+	}
+	for _, p := range node.NativeFiles {
+		add(p)
+	}
+	for _, p := range node.AsmFiles {
+		add(p)
+	}
+	if node.Dir != "" {
+		cleanDir := filepath.Clean(node.Dir)
+		if entries, err := os.ReadDir(cleanDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !isSiblingNativeExt(ent.Name()) {
+					continue
+				}
+				full := filepath.Join(cleanDir, ent.Name())
+				if data, ok := lookupOverlay(full, node, overlay); ok && data == nil {
+					continue
+				}
+				add(full)
+			}
+		}
+		for k, v := range overlay {
+			if v == nil {
+				continue
+			}
+			ck := filepath.Clean(k)
+			if filepath.Dir(ck) == cleanDir && isSiblingNativeExt(ck) {
+				add(ck)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func lookupOverlay(path string, node *packages.GraphNode, overlay map[string][]byte) ([]byte, bool) {
+	clean := filepath.Clean(path)
+	if node != nil && node.SourceOverlay != nil {
+		if data, ok := node.SourceOverlay[path]; ok {
+			return data, true
+		}
+		if data, ok := node.SourceOverlay[clean]; ok {
+			return data, true
+		}
+		if abs, err := filepath.Abs(clean); err == nil {
+			if data, ok := node.SourceOverlay[abs]; ok {
+				return data, true
+			}
+		}
+	}
+	if overlay != nil {
+		if data, ok := overlay[path]; ok {
+			return data, true
+		}
+		if data, ok := overlay[clean]; ok {
+			return data, true
+		}
+		if abs, err := filepath.Abs(clean); err == nil {
+			if data, ok := overlay[abs]; ok {
+				return data, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func readSourceBytes(path string, node *packages.GraphNode, overlay map[string][]byte) ([]byte, error) {
+	if data, ok := lookupOverlay(path, node, overlay); ok {
+		return data, nil
+	}
+	return os.ReadFile(path)
+}
+
+func readEmbedMap(node *packages.GraphNode, overlay map[string][]byte) (map[string][]byte, error) {
+	if len(node.EmbedFiles) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]byte, len(node.EmbedFiles))
+	for _, ef := range node.EmbedFiles {
+		full := ef
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(node.Dir, filepath.FromSlash(ef))
+		}
+		data, err := readSourceBytes(full, node, overlay)
+		if err != nil {
+			return nil, err
+		}
+		out[ef] = data
+	}
+	return out, nil
+}
+
+func computeStage12Key(tag string, srcDigest [32]byte, depHashes [][32]byte) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, tag)
+	writeLenStr(h, driverConfigRevision)
+	h.Write(srcDigest[:])
+	writeU64(h, uint64(len(depHashes)))
+	for _, dh := range depHashes {
+		h.Write(dh[:])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-plan-salt-v1")
+	writeLenStr(h, driverConfigRevision)
+	writeLenStr(h, spec.Triple)
+	writeLenStr(h, spec.GOOS)
+	writeLenStr(h, spec.GOARCH)
+	h.Write([]byte{byte(mode)})
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-codegen-cfg-v2")
+	writeLenStr(h, driverConfigRevision)
+	writeLenStr(h, spec.Triple)
+	writeLenStr(h, spec.GOOS)
+	writeLenStr(h, spec.GOARCH)
+	writeLenStr(h, spec.CPU)
+	writeLenStr(h, spec.Features)
+	writeLenStr(h, gcName)
+	writeLenStr(h, coroMode.String())
+	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
+	writeLenStr(h, cfg.LLVMPGO)
+	h.Write([]byte{
+		byte(cfg.OptLevel),
+		byte(cfg.Mode),
+		boolByte(cfg.DebugInfo),
+		boolByte(cfg.Race),
+		boolByte(cfg.ASan),
+	})
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func estimateGoIRBytes(p *goir.Package) int64 {
+	if p == nil {
+		return 0
+	}
+	var n int64 = 1024 + int64(p.NumTypes())*96 + int64(p.NumGlobals())*128 + int64(p.NumSymbols())*32
+	for fi := range p.NumFuncs() {
+		fn := p.FuncAt(fi)
+		n += 256 + int64(fn.NumBlocks())*64 + int64(fn.NumValues())*48
+	}
+	return n
+}
+
+func estimateNodeWorkBytes(node *packages.GraphNode) int64 {
+	if node == nil {
+		return 1 << 20
+	}
+	return max(int64(len(node.GoFiles)+len(node.AsmFiles)+1)*(256<<10), 1<<20)
+}
+
+type diskL1Record struct {
+	Version    int      `json:"v"`
+	ExportData []byte   `json:"export_data"`
+	ExportHash [32]byte `json:"export_hash"`
+	GoVersion  string   `json:"go_version"`
+}
+
+func loadDiskL1(dc *DiskCache, l1Key [32]byte) (*l1Entry, bool) {
+	if dc == nil {
+		return nil, false
+	}
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l1-v2", l1Key))
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return nil, false
+	}
+	var rec diskL1Record
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != diskFrontendCacheVersion {
+		return nil, false
+	}
+	return &l1Entry{
+		exportData: rec.ExportData,
+		exportHash: rec.ExportHash,
+		goVersion:  rec.GoVersion,
+	}, true
+}
+
+func saveDiskL1(dc *DiskCache, l1Key [32]byte, e *l1Entry) {
+	if dc == nil || e == nil {
+		return
+	}
+	raw, err := json.Marshal(diskL1Record{
+		Version:    diskFrontendCacheVersion,
+		ExportData: e.exportData,
+		ExportHash: e.exportHash,
+		GoVersion:  e.goVersion,
+	})
+	if err != nil {
+		return
+	}
+	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l1-v2", l1Key), raw)
+}
+
+type diskCgoMeta struct {
+	PkgDir           string   `json:"pkg_dir"`
+	SrcDigest        [32]byte `json:"src_digest"`
+	CgoHash          [32]byte `json:"cgo_hash"`
+	CPPFlags         []string `json:"cpp_flags,omitempty"`
+	CFlags           []string `json:"c_flags,omitempty"`
+	LDFlags          []string `json:"ld_flags,omitempty"`
+	DarwinFrameworks []string `json:"darwin_frameworks,omitempty"`
+	CompanionC       []byte   `json:"companion_c,omitempty"`
+	ExportHeader     []byte   `json:"export_header,omitempty"`
+}
+
+func toDiskCgoMeta(m *cgoPkgMeta) *diskCgoMeta {
+	if m == nil {
+		return nil
+	}
+	return &diskCgoMeta{
+		PkgDir:           m.pkgDir,
+		SrcDigest:        m.srcDigest,
+		CgoHash:          m.cgoHash,
+		CPPFlags:         m.cppFlags,
+		CFlags:           m.cFlags,
+		LDFlags:          m.ldFlags,
+		DarwinFrameworks: m.darwinFrameworks,
+		CompanionC:       m.companionC,
+		ExportHeader:     m.exportHeader,
+	}
+}
+
+func fromDiskCgoMeta(m *diskCgoMeta) *cgoPkgMeta {
+	if m == nil {
+		return nil
+	}
+	return &cgoPkgMeta{
+		pkgDir:           m.PkgDir,
+		srcDigest:        m.SrcDigest,
+		cgoHash:          m.CgoHash,
+		cppFlags:         m.CPPFlags,
+		cFlags:           m.CFlags,
+		ldFlags:          m.LDFlags,
+		darwinFrameworks: m.DarwinFrameworks,
+		companionC:       m.CompanionC,
+		exportHeader:     m.ExportHeader,
+	}
+}
+
+type diskL2Index struct {
+	Version       int                         `json:"v"`
+	SummaryDigest [32]byte                    `json:"summary_digest"`
+	HasPkgInit    bool                        `json:"has_pkg_init"`
+	GoVersion     string                      `json:"go_version"`
+	CgoMeta       *diskCgoMeta                `json:"cgo_meta,omitempty"`
+	HasAsm        bool                        `json:"has_asm,omitempty"`
+	AsmSigs       map[string]plan9asm.FuncSig `json:"asm_sigs,omitempty"`
+}
+
+func loadDiskL2Index(dc *DiskCache, l2Key [32]byte) (*diskL2Index, bool) {
+	if dc == nil {
+		return nil, false
+	}
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2idx-v2", l2Key))
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return nil, false
+	}
+	var rec diskL2Index
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != diskFrontendCacheVersion {
+		return nil, false
+	}
+	return &rec, true
+}
+
+func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
+	if dc == nil || e == nil {
+		return
+	}
+	raw, err := json.Marshal(diskL2Index{
+		Version:       diskFrontendCacheVersion,
+		SummaryDigest: e.summaryDigest,
+		HasPkgInit:    e.hasPkgInit,
+		GoVersion:     e.goVersion,
+		CgoMeta:       toDiskCgoMeta(e.cgoMeta),
+		HasAsm:        e.hasAsm,
+		AsmSigs:       e.asmSigs,
+	})
+	if err != nil {
+		return
+	}
+	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2idx-v2", l2Key), raw)
+}
+
+func loadDiskL2Summary(dc *DiskCache, l2Key [32]byte) ([]byte, bool) {
+	if dc == nil {
+		return nil, false
+	}
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2sum-v2", l2Key))
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) {
+	if dc == nil || len(raw) == 0 {
+		return
+	}
+	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2sum-v2", l2Key), raw)
+}
+
+func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
+	if dc == nil {
+		return nil, false
+	}
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-plan-v2", planKey))
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return nil, false
+	}
+	facts, err := ipa.UnmarshalProgramFacts(raw)
+	if err != nil {
+		return nil, false
+	}
+	return facts, true
+}
+
+func saveDiskPlan(dc *DiskCache, planKey [32]byte, facts *ipa.ProgramFacts) {
+	if dc == nil || facts == nil {
+		return
+	}
+	raw, err := facts.MarshalBinary()
+	if err != nil {
+		return
+	}
+	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-plan-v2", planKey), raw)
+}
+
+func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("llgo-shard-manifest-v1\x00"))
+	h.Write(pkgCfg[:])
+	for _, v := range []int{opts.TargetShardWeight, opts.SoloFuncWeight, opts.MaxShards, opts.MinFuncsToShard, opts.FixedBuckets} {
+		writeU64(h, uint64(v))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func loadKeyManifestRefs(dc *DiskCache, manifestKey [32]byte, allowEmpty bool) ([]ArtifactRef, bool) {
+	ref, hit, err := dc.Get(manifestKey)
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return nil, false
+	}
+	var hexKeys []string
+	if err := json.Unmarshal(raw, &hexKeys); err != nil {
+		return nil, false
+	}
+	if len(hexKeys) == 0 {
+		if allowEmpty {
+			return nil, true
+		}
+		return nil, false
+	}
+	refs := make([]ArtifactRef, len(hexKeys))
+	for i, hk := range hexKeys {
+		b, err := hex.DecodeString(hk)
+		if err != nil || len(b) != 32 {
+			return nil, false
+		}
+		var k [32]byte
+		copy(k[:], b)
+		sRef, sHit, sErr := dc.Get(k)
+		if sErr != nil || !sHit {
+			return nil, false
+		}
+		refs[i] = sRef
+	}
+	return refs, true
+}
+
+func storeKeyManifest(dc *DiskCache, manifestKey [32]byte, keys [][32]byte) {
+	hexKeys := make([]string, len(keys))
+	for i, k := range keys {
+		hexKeys[i] = hex.EncodeToString(k[:])
+	}
+	raw, err := json.Marshal(hexKeys)
+	if err != nil {
+		return
+	}
+	_, _ = dc.PutBytes(manifestKey, raw)
+}
+
+func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-pre-asm-v2")
+	h.Write(l2Key[:])
+	writeU64(h, uint64(len(sigs)))
+	writeSlots := func(slots []plan9asm.Slot) {
+		writeU64(h, uint64(len(slots)))
+		for _, s := range slots {
+			writeLenStr(h, s.Name)
+			h.Write([]byte{byte(s.Kind), boolByte(s.HasOffset)})
+			writeU64(h, uint64(s.Offset))
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(sigs)) {
+		writeLenStr(h, k)
+		sig := sigs[k]
+		h.Write([]byte{byte(sig.ABI)})
+		writeSlots(sig.Params)
+		writeSlots(sig.Results)
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func selectBackendArtifact(out *backend.CompileOutput, opts backend.Options) ([]byte, error) {
+	if out == nil {
+		return nil, errors.New("backend returned nil CompileOutput")
+	}
+	if opts.EmitBitcode && !opts.EmitObject {
+		if len(out.Bitcode) == 0 {
+			return nil, errors.New("backend emitted empty LTO bitcode")
+		}
+		return out.Bitcode, nil
+	}
+	if len(out.Object) == 0 {
+		return nil, errors.New("backend emitted empty object bytes")
+	}
+	return out.Object, nil
+}
+
+func fileMatchesDigest(path string, wantDigest [32]byte, wantSize int64) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != wantSize {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	var got [32]byte
+	h.Sum(got[:0])
+	return got == wantDigest
+}
