@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 type pkgCodegenPlan struct {
@@ -279,7 +280,7 @@ func (d *Driver) buildReachableCodegenActions(
 						if serr != nil {
 							return serr
 						}
-						asmHeaders := readAsmHeaders(node, prep.effectiveOverlay)
+						asmHeaders := readAsmHeaders(node, prep.goTC, prep.effectiveOverlay)
 						if l2.asmGoAsmH != "" {
 							if asmHeaders == nil {
 								asmHeaders = make(map[string]string, 1)
@@ -671,16 +672,18 @@ func readAsmSources(node *packages.GraphNode, overlay map[string][]byte) ([]plan
 	return srcs, nil
 }
 
-func readAsmHeaders(node *packages.GraphNode, overlay map[string][]byte) map[string]string {
-	if node == nil || len(node.HeaderFiles) == 0 {
-		return nil
-	}
-	headers := make(map[string]string, len(node.HeaderFiles))
-	for _, hf := range node.HeaderFiles {
-		if data, err := readSourceBytes(hf, node, overlay); err == nil {
-			headers[filepath.Base(hf)] = string(data)
+func readAsmHeaders(node *packages.GraphNode, goTC *toolchain.GoToolchain, overlay map[string][]byte) map[string]string {
+	var headers map[string]string
+	if node != nil && len(node.HeaderFiles) > 0 {
+		headers = make(map[string]string, len(node.HeaderFiles))
+		for _, hf := range node.HeaderFiles {
+			if data, err := readSourceBytes(hf, node, overlay); err == nil {
+				headers[filepath.Base(hf)] = string(data)
+			}
 		}
 	}
+	// GOROOT standard assembly headers fill in any names not overridden locally.
+	headers = readGorootAsmHeaders(goTC, headers)
 	if len(headers) == 0 {
 		return nil
 	}

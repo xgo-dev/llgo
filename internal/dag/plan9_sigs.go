@@ -6,23 +6,28 @@ import (
 	gotypes "go/types"
 	"strings"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/target"
 )
 
-// extractPlan9AsmSigs inspects body-less Go function and method declarations
-// in files and lowers their signatures to exact Go ABI0 frame slot layouts
-// (including receiver slots, struct field alignment, and trailing struct/array
-// padding) for Stage 7 Plan 9 assembly translation.
+// extractPlan9AsmSigs inspects Go function and method declarations in files
+// (both body-less assembly stubs and Go-implemented package functions callable
+// from assembly, plus //go:linkname aliases) and lowers their signatures to
+// exact Go ABI0 frame slot layouts (including receiver slots, struct field
+// alignment, and trailing struct/array padding) for Stage 7 Plan 9 assembly
+// translation.
 func extractPlan9AsmSigs(
 	pkgPath string,
 	files []*ast.File,
+	fileDirs []*directive.FileDirectives,
 	info *gotypes.Info,
 	spec *target.Spec,
 ) map[string]plan9asm.FuncSig {
 	if info == nil || len(files) == 0 {
 		return nil
 	}
+	linkTargets := extractPlan9LinkTargets(fileDirs)
 	out := make(map[string]plan9asm.FuncSig)
 	for _, f := range files {
 		if f == nil {
@@ -30,7 +35,7 @@ func extractPlan9AsmSigs(
 		}
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body != nil || fd.Name == nil || fd.Name.Name == "_" {
+			if !ok || fd.Name == nil || fd.Name.Name == "_" {
 				continue
 			}
 			fnObj, ok := info.Defs[fd.Name].(*gotypes.Func)
@@ -41,9 +46,25 @@ func extractPlan9AsmSigs(
 			if !ok || sig == nil {
 				continue
 			}
+			if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
+				continue
+			}
+			if fd.Body != nil {
+				if fd.Name.Name == "init" && sig.Recv() == nil {
+					continue
+				}
+				if sigSlotCountExceeds(sig, spec, 64) {
+					continue
+				}
+			}
 			fsig := goSigToPlan9AsmSig(sig, spec)
 			for _, sym := range plan9AsmSymKeys(pkgPath, fnObj, sig) {
 				out[sym] = fsig
+			}
+			if sig.Recv() == nil {
+				for _, target := range linkTargets[fd.Name.Name] {
+					out[target] = fsig
+				}
 			}
 		}
 	}
@@ -53,13 +74,59 @@ func extractPlan9AsmSigs(
 	return out
 }
 
+func extractPlan9LinkTargets(fileDirs []*directive.FileDirectives) map[string][]string {
+	var out map[string][]string
+	for _, fd := range fileDirs {
+		if fd == nil {
+			continue
+		}
+		for _, d := range fd.All() {
+			if d.Kind != directive.KindGoLinkname || d.LocalName == "" || d.LinkTarget == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[string][]string)
+			}
+			out[d.LocalName] = append(out[d.LocalName], d.LinkTarget)
+		}
+	}
+	return out
+}
+
+func sigSlotCountExceeds(sig *gotypes.Signature, spec *target.Spec, limit int) bool {
+	wordSize, maxAlign := plan9TargetWidths(spec)
+	var total int64
+	checkTuple := func(t *gotypes.Tuple) bool {
+		if t == nil {
+			return false
+		}
+		for i := range t.Len() {
+			sz, _ := abiLayout(t.At(i).Type(), wordSize, maxAlign)
+			if sz > int64(limit)*wordSize {
+				return true
+			}
+			total += max(sz, 1)
+			if total > int64(limit)*wordSize {
+				return true
+			}
+		}
+		return false
+	}
+	if recv := sig.Recv(); recv != nil {
+		if sz, _ := abiLayout(recv.Type(), wordSize, maxAlign); sz > int64(limit)*wordSize {
+			return true
+		}
+	}
+	return checkTuple(sig.Params()) || checkTuple(sig.Results())
+}
+
 func plan9AsmSymKeys(pkgPath string, fnObj *gotypes.Func, sig *gotypes.Signature) []string {
 	name := fnObj.Name()
 	if sig.Recv() == nil {
 		if pkgPath == "" {
 			return []string{name}
 		}
-		return []string{pkgPath + "." + name, name}
+		return []string{pkgPath + "." + name}
 	}
 
 	recvType := gotypes.Unalias(sig.Recv().Type())

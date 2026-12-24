@@ -4,12 +4,54 @@ import (
 	"fmt"
 	"go/constant"
 	gotypes "go/types"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
 )
+
+// readGorootAsmHeaders loads standard Go assembly headers (e.g. asm_amd64.h,
+// asm_ppc64x.h, asm_riscv64.h, textflag.h, funcdata.h) from GOROOT/pkg/include,
+// falling back to GOROOT/src/runtime when pkg/include is absent.
+func readGorootAsmHeaders(goTC *toolchain.GoToolchain, dst map[string]string) map[string]string {
+	if goTC == nil || goTC.GOROOT == "" {
+		return dst
+	}
+	loadDir := func(dir string, filter func(name string) bool) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".h") {
+				continue
+			}
+			if filter != nil && !filter(e.Name()) {
+				continue
+			}
+			if _, exists := dst[e.Name()]; exists {
+				continue
+			}
+			data, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if rerr != nil {
+				continue
+			}
+			if dst == nil {
+				dst = make(map[string]string, len(entries))
+			}
+			dst[e.Name()] = string(data)
+		}
+	}
+	loadDir(filepath.Join(goTC.GOROOT, "pkg", "include"), nil)
+	loadDir(filepath.Join(goTC.GOROOT, "src", "runtime"), func(name string) bool {
+		return strings.HasPrefix(name, "asm_") || name == "go_tls.h" || name == "tls_arm64.h"
+	})
+	return dst
+}
 
 // extractPlan9SymAliases extracts `//go:cgo_import_dynamic local remote [lib]`
 // symbol aliases so Plan 9 assembly trampolines (such as Darwin syscall's
