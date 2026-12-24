@@ -1,0 +1,327 @@
+package llvm
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
+	if v.AuxSym == "" {
+		return fmt.Errorf("llvm: %s %s OpCall requires non-empty AuxSym", fs.fn.Spec.Sym, v)
+	}
+	callee := e.definedFuncs[v.AuxSym]
+	retTy, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+
+	var cc string
+	var explicitFnTy string
+	if callee != nil {
+		calleeRetTy, err := e.funcReturnType(callee.Spec.Sig)
+		if err != nil {
+			return err
+		}
+		if v.Type().Kind() == lir.PhysVoid {
+			retTy = calleeRetTy
+		}
+		cc, err = llvmCallConv(callee.Spec.Sig.CallConv)
+		if err != nil {
+			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		}
+		if callee.Spec.Sig.Variadic {
+			var sb strings.Builder
+			sb.WriteByte('(')
+			for i, p := range callee.Spec.Sig.Params {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				pt, err := e.llvmType(p.TypeID)
+				if err != nil {
+					return err
+				}
+				sb.WriteString(pt)
+			}
+			if len(callee.Spec.Sig.Params) > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("...)")
+			explicitFnTy = sb.String()
+		}
+	} else if decl, ok := e.autoFuncs[v.AuxSym]; ok {
+		if v.Type().Kind() == lir.PhysVoid && decl.retTy != "" {
+			retTy = decl.retTy
+		}
+		if decl.variadic {
+			explicitFnTy = "(...)"
+		}
+	}
+
+	e.out.WriteString("  ")
+	if v.Type().Kind() != lir.PhysVoid {
+		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.out.WriteString(" = ")
+	}
+	if isInvoke {
+		e.out.WriteString("invoke ")
+	} else {
+		switch {
+		case v.Flags&FlagMustTail != 0:
+			e.out.WriteString("musttail call ")
+		case v.Flags&FlagTail != 0:
+			e.out.WriteString("tail call ")
+		default:
+			e.out.WriteString("call ")
+		}
+	}
+	if cc != "" {
+		e.out.WriteString(cc)
+		e.out.WriteByte(' ')
+	}
+	e.out.WriteString(retTy)
+	e.out.WriteByte(' ')
+	if explicitFnTy != "" {
+		e.out.WriteString(explicitFnTy)
+		e.out.WriteByte(' ')
+	}
+	e.out.WriteString(quoteSym(v.AuxSym))
+	e.out.WriteByte('(')
+	for i := 0; i < v.NumArgs(); i++ {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		a := v.Arg(i)
+		at, err := e.llvmType(a.TypeID)
+		if err != nil {
+			return err
+		}
+		e.out.WriteString(at)
+		if callee != nil && i < len(callee.Spec.Sig.Params) {
+			if pa := e.formatParamAttrs(callee.Spec.Sig.Params[i]); pa != "" {
+				e.out.WriteByte(' ')
+				e.out.WriteString(pa)
+			}
+		}
+		e.out.WriteByte(' ')
+		e.out.WriteString(fs.valExpr[int(a.ID)])
+	}
+	e.out.WriteByte(')')
+	if v.Flags&FlagNoUnwind != 0 {
+		e.out.WriteString(" nounwind")
+	}
+	if isInvoke {
+		e.out.WriteString("\n          to label %")
+		e.out.WriteString(blockLabel(normBlk))
+		e.out.WriteString(" unwind label %")
+		e.out.WriteString(blockLabel(unwBlk))
+	}
+	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
+	if v.NumArgs() < 1 {
+		return fmt.Errorf("llvm: %s %s OpCallIndirect requires callee pointer arg", fs.fn.Spec.Sym, v)
+	}
+	fnPtr := v.Arg(0)
+	retTy, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+	cc, err := llvmCallConv(lir.CallConv(v.AuxInt))
+	if err != nil {
+		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+	}
+
+	argTys := make([]string, v.NumArgs()-1)
+	for i := 1; i < v.NumArgs(); i++ {
+		at, err := e.llvmType(v.Arg(i).TypeID)
+		if err != nil {
+			return err
+		}
+		argTys[i-1] = at
+	}
+
+	e.out.WriteString("  ")
+	if v.Type().Kind() != lir.PhysVoid {
+		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.out.WriteString(" = ")
+	}
+	if isInvoke {
+		e.out.WriteString("invoke ")
+	} else {
+		switch {
+		case v.Flags&FlagMustTail != 0:
+			e.out.WriteString("musttail call ")
+		case v.Flags&FlagTail != 0:
+			e.out.WriteString("tail call ")
+		default:
+			e.out.WriteString("call ")
+		}
+	}
+	if cc != "" {
+		e.out.WriteString(cc)
+		e.out.WriteByte(' ')
+	}
+	e.out.WriteString(retTy)
+	e.out.WriteString(" (")
+	e.out.WriteString(strings.Join(argTys, ", "))
+	e.out.WriteString(") ")
+	e.out.WriteString(fs.valExpr[int(fnPtr.ID)])
+	e.out.WriteByte('(')
+	for i := 1; i < v.NumArgs(); i++ {
+		if i > 1 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString(argTys[i-1])
+		e.out.WriteByte(' ')
+		e.out.WriteString(fs.valExpr[int(v.Arg(i).ID)])
+	}
+	e.out.WriteByte(')')
+	if v.Flags&FlagNoUnwind != 0 {
+		e.out.WriteString(" nounwind")
+	}
+	if isInvoke {
+		e.out.WriteString("\n          to label %")
+		e.out.WriteString(blockLabel(normBlk))
+		e.out.WriteString(" unwind label %")
+		e.out.WriteString(blockLabel(unwBlk))
+	}
+	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
+	retTy, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+	tmpl, constraints, hasConstraints := decodeInlineAsm(v.AuxSym)
+	if !hasConstraints {
+		var cs []string
+		if v.Type().Kind() != lir.PhysVoid {
+			cs = append(cs, "=r")
+		}
+		for i := 0; i < v.NumArgs(); i++ {
+			cs = append(cs, "r")
+		}
+		constraints = strings.Join(cs, ",")
+	}
+
+	e.out.WriteString("  ")
+	if v.Type().Kind() != lir.PhysVoid {
+		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.out.WriteString(" = ")
+	}
+	e.out.WriteString("call ")
+	e.out.WriteString(retTy)
+	e.out.WriteString(" asm ")
+	if v.Flags&FlagSideEffect != 0 || v.AuxInt&(1<<0) != 0 || v.Type().Kind() == lir.PhysVoid || v.NumArgs() == 0 {
+		e.out.WriteString("sideeffect ")
+	}
+	if v.Flags&FlagAlignStack != 0 || v.AuxInt&(1<<1) != 0 {
+		e.out.WriteString("alignstack ")
+	}
+	if v.Flags&FlagIntelDialect != 0 || v.AuxInt&(1<<2) != 0 {
+		e.out.WriteString("inteldialect ")
+	}
+	e.out.WriteByte('"')
+	e.out.WriteString(escapeLLVMString(tmpl))
+	e.out.WriteString("\", \"")
+	e.out.WriteString(escapeLLVMString(constraints))
+	e.out.WriteString("\"(")
+	for i := 0; i < v.NumArgs(); i++ {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		a := v.Arg(i)
+		at, err := e.llvmType(a.TypeID)
+		if err != nil {
+			return err
+		}
+		e.out.WriteString(at)
+		e.out.WriteByte(' ')
+		e.out.WriteString(fs.valExpr[int(a.ID)])
+	}
+	e.out.WriteString(")\n")
+	return nil
+}
+
+func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
+	clause := "catch ptr null"
+	if v.Flags&FlagCleanup != 0 {
+		clause = "cleanup"
+	}
+
+	idx := int(v.ID)
+	if raw := fs.lpadRawName[idx]; raw != "" {
+		// LIR models OpLandingPad as returning the exception pointer (PhysPtr).
+		// LLVM DWARF EH requires landingpad to return { ptr, i32 }, so we extract
+		// field 0 for general uses while preserving raw { ptr, i32 } for OpResume.
+		e.out.WriteString("  ")
+		e.out.WriteString(raw)
+		e.out.WriteString(" = landingpad { ptr, i32 }\n          ")
+		e.out.WriteString(clause)
+		e.out.WriteByte('\n')
+		e.out.WriteString("  ")
+		e.out.WriteString(fs.valExpr[idx])
+		e.out.WriteString(" = extractvalue { ptr, i32 } ")
+		e.out.WriteString(raw)
+		e.out.WriteString(", 0\n")
+		return nil
+	}
+
+	tyStr, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+	e.out.WriteString("  ")
+	e.out.WriteString(fs.valExpr[idx])
+	e.out.WriteString(" = landingpad ")
+	e.out.WriteString(tyStr)
+	e.out.WriteString("\n          ")
+	e.out.WriteString(clause)
+	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) emitResume(fs *funcState, v *lir.Value) error {
+	arg := v.Arg(0)
+	argIdx := int(arg.ID)
+	if raw := fs.lpadRawName[argIdx]; raw != "" {
+		e.out.WriteString("  resume { ptr, i32 } ")
+		e.out.WriteString(raw)
+		e.out.WriteByte('\n')
+		return nil
+	}
+	if arg.Type().Kind() == lir.PhysPtr {
+		t0 := fs.nextTmp("res")
+		t1 := fs.nextTmp("res")
+		e.out.WriteString("  ")
+		e.out.WriteString(t0)
+		e.out.WriteString(" = insertvalue { ptr, i32 } poison, ptr ")
+		e.out.WriteString(fs.valExpr[argIdx])
+		e.out.WriteString(", 0\n")
+		e.out.WriteString("  ")
+		e.out.WriteString(t1)
+		e.out.WriteString(" = insertvalue { ptr, i32 } ")
+		e.out.WriteString(t0)
+		e.out.WriteString(", i32 0, 1\n")
+		e.out.WriteString("  resume { ptr, i32 } ")
+		e.out.WriteString(t1)
+		e.out.WriteByte('\n')
+		return nil
+	}
+	argTy, err := e.llvmType(arg.TypeID)
+	if err != nil {
+		return err
+	}
+	e.out.WriteString("  resume ")
+	e.out.WriteString(argTy)
+	e.out.WriteByte(' ')
+	e.out.WriteString(fs.valExpr[argIdx])
+	e.out.WriteByte('\n')
+	return nil
+}

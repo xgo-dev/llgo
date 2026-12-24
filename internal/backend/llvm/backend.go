@@ -1,0 +1,244 @@
+package llvm
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+const (
+	backendID       = "llvm-ir"
+	adapterVersion  = "v1"
+	emitterRevision = "llvm22-textual-ir-v1"
+)
+
+// Config configures the pure-Go textual LLVM IR backend adapter.
+type Config struct {
+	// ClangPath optionally specifies the clang executable used for EmitObject
+	// and EmitBitcode. When empty, New checks LLGO_CLANG and then searches PATH.
+	// EmitIR requires no external binary and succeeds even when clang is absent.
+	ClangPath string
+
+	// ExtraArgs specifies additional flags appended to clang invocations.
+	ExtraArgs []string
+
+	// TempDir optionally overrides the directory used for short-lived compiler
+	// output files (defaults to os.TempDir()).
+	TempDir string
+}
+
+// Backend translates verified lir.CGU units into LLVM 22 textual IR, native
+// object files (.o), or LLVM bitcode (.bc) with zero CGo dependencies.
+type Backend struct {
+	clangPath    string
+	clangVersion string
+	clangMajor   int
+	clangIsApple bool
+	extraArgs    []string
+	tempDir      string
+	fingerprint  [32]byte
+	closed       atomic.Bool
+}
+
+var _ backend.Backend = (*Backend)(nil)
+
+// New creates a pure-Go textual LLVM IR backend adapter.
+// If cfg.ClangPath is explicitly set and cannot be located, New returns an error.
+// If cfg.ClangPath is empty and clang is not on PATH, New still succeeds so
+// EmitIR works everywhere without an installed LLVM toolchain.
+func New(cfg Config) (*Backend, error) {
+	clangPath, err := discoverClang(cfg.ClangPath)
+	if err != nil {
+		return nil, err
+	}
+
+	clangVersion := "none"
+	var clangMajor int
+	var clangIsApple bool
+	if clangPath != "" {
+		clangVersion = probeClangVersion(clangPath)
+		clangMajor, clangIsApple = parseClangMajorVersion(clangVersion)
+	}
+
+	extra := slices.Clone(cfg.ExtraArgs)
+	b := &Backend{
+		clangPath:    clangPath,
+		clangVersion: clangVersion,
+		clangMajor:   clangMajor,
+		clangIsApple: clangIsApple,
+		extraArgs:    extra,
+		tempDir:      cfg.TempDir,
+		fingerprint:  computeFingerprint(clangVersion, extra),
+	}
+	return b, nil
+}
+
+func discoverClang(explicit string) (string, error) {
+	if explicit != "" {
+		resolved, err := exec.LookPath(explicit)
+		if err != nil {
+			return "", fmt.Errorf("llvm: configured clang %q not found: %w", explicit, err)
+		}
+		return resolved, nil
+	}
+	if env := strings.TrimSpace(os.Getenv("LLGO_CLANG")); env != "" {
+		resolved, err := exec.LookPath(env)
+		if err != nil {
+			return "", fmt.Errorf("llvm: LLGO_CLANG %q not found: %w", env, err)
+		}
+		return resolved, nil
+	}
+	if resolved, err := exec.LookPath("clang"); err == nil {
+		return resolved, nil
+	}
+	return "", nil
+}
+
+func parseClangMajorVersion(verLine string) (major int, isApple bool) {
+	if verLine == "" || verLine == "none" || verLine == "unknown" {
+		return 0, false
+	}
+	lower := strings.ToLower(verLine)
+	isApple = strings.Contains(lower, "apple clang")
+	idx := strings.Index(lower, "version ")
+	if idx < 0 {
+		return 0, isApple
+	}
+	rest := verLine[idx+len("version "):]
+	dot := strings.IndexByte(rest, '.')
+	if dot <= 0 {
+		return 0, isApple
+	}
+	n, err := strconv.Atoi(rest[:dot])
+	if err != nil || n <= 0 {
+		return 0, isApple
+	}
+	return n, isApple
+}
+
+func probeClangVersion(clangPath string) string {
+	cmd := exec.Command(clangPath, "--version")
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	line, _, _ := bytes.Cut(bytes.TrimSpace(out), []byte{'\n'})
+	ver := strings.TrimSpace(string(line))
+	if ver == "" {
+		return "unknown"
+	}
+	return ver
+}
+
+func computeFingerprint(clangVersion string, extraArgs []string) [32]byte {
+	h := sha256.New()
+	writeStr := func(s string) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+		h.Write(buf[:])
+		h.Write([]byte(s))
+	}
+	writeStr(backendID)
+	writeStr(adapterVersion)
+	writeStr(emitterRevision)
+	writeStr(clangVersion)
+
+	var nbuf [8]byte
+	binary.LittleEndian.PutUint64(nbuf[:], uint64(len(extraArgs)))
+	h.Write(nbuf[:])
+	for _, arg := range extraArgs {
+		writeStr(arg)
+	}
+	return [32]byte(h.Sum(nil))
+}
+
+// ID returns the stable adapter identifier ("llvm-ir").
+func (b *Backend) ID() string { return backendID }
+
+// Fingerprint returns a deterministic SHA-256 digest covering adapter version,
+// emitter revision, toolchain version, and configured extra driver flags.
+func (b *Backend) Fingerprint() [32]byte { return b.fingerprint }
+
+// ClangPath returns the resolved clang binary path, or "" if unavailable.
+func (b *Backend) ClangPath() string { return b.clangPath }
+
+// ClangVersion returns the probed clang version line, "none" when no clang
+// binary is configured/found, or "unknown" if probing clang --version failed.
+func (b *Backend) ClangVersion() string { return b.clangVersion }
+
+// ClangMajorVersion returns the parsed major version of the resolved clang
+// binary, or 0 when clang is unavailable or its version string is unrecognized.
+func (b *Backend) ClangMajorVersion() int { return b.clangMajor }
+
+func (b *Backend) useLegacyNoCapture() bool {
+	if b == nil || b.clangPath == "" {
+		return false
+	}
+	if b.clangIsApple {
+		return true
+	}
+	return b.clangMajor > 0 && b.clangMajor < 21
+}
+
+// CompileCGU validates cgu via cgu.Verify(), emits deterministic LLVM textual
+// IR, and compiles to object code (.o) and/or bitcode (.bc) as requested in opts.
+func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
+	if b == nil {
+		return nil, errors.New("llvm: nil Backend")
+	}
+	if b.closed.Load() {
+		return nil, errors.New("llvm: backend is closed")
+	}
+	if cgu == nil {
+		return nil, errors.New("llvm: nil CGU")
+	}
+	if err := cgu.Verify(); err != nil {
+		return nil, fmt.Errorf("llvm: CGU verification failed: %w", err)
+	}
+
+	rt, err := resolveTarget(opts.Target, cgu.AddrSize)
+	if err != nil {
+		return nil, err
+	}
+
+	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
+	irText, err := emitModuleIR(cgu, rt, opts, legacyNoCapture)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &backend.CompileOutput{}
+	if opts.EmitIR {
+		out.IR = irText
+	}
+
+	if opts.EmitObject || opts.EmitBitcode {
+		obj, bc, err := b.compileWithClang(irText, rt, opts)
+		if err != nil {
+			return nil, err
+		}
+		out.Object = obj
+		out.Bitcode = bc
+	}
+
+	return out, nil
+}
+
+// Close releases backend resources. Subsequent CompileCGU calls return an error.
+func (b *Backend) Close() error {
+	if b != nil {
+		b.closed.Store(true)
+	}
+	return nil
+}

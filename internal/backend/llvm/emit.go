@@ -1,0 +1,435 @@
+package llvm
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+// EmitIR validates cgu via cgu.Verify() and mechanically emits deterministic
+// LLVM 22 textual IR with zero external toolchain dependencies.
+// Note: opts.DebugInfo is currently a no-op for textual IR emission until
+// dwarfgen metadata is wired into the emitter.
+func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
+	if cgu == nil {
+		return "", fmt.Errorf("llvm: nil CGU")
+	}
+	if err := cgu.Verify(); err != nil {
+		return "", fmt.Errorf("llvm: CGU verification failed: %w", err)
+	}
+	rt, err := resolveTarget(opts.Target, cgu.AddrSize)
+	if err != nil {
+		return "", err
+	}
+	return emitModuleIR(cgu, rt, opts, false)
+}
+
+type autoFuncDecl struct {
+	retTy    string
+	paramTys []string
+	immArgs  []bool
+	variadic bool
+}
+
+type ctorEntry struct {
+	priority uint16
+	sym      string
+}
+
+type emitter struct {
+	cgu             *lir.CGU
+	rt              resolvedTarget
+	opts            backend.Options
+	legacyNoCapture bool
+
+	typeCache []string
+
+	definedGlobals map[string]bool
+	definedFuncs   map[string]*lir.Func
+	autoFuncs      map[string]*autoFuncDecl
+	refExtGlobals  map[string]bool
+
+	attrGroups  []string
+	attrGroupID map[string]int
+
+	ctors []ctorEntry
+
+	out strings.Builder
+}
+
+func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool) (string, error) {
+	e := &emitter{
+		cgu:             cgu,
+		rt:              rt,
+		opts:            opts,
+		legacyNoCapture: legacyNoCapture,
+		typeCache:       make([]string, cgu.NumTypes()),
+		definedGlobals:  make(map[string]bool, len(cgu.Globals)),
+		definedFuncs:    make(map[string]*lir.Func, len(cgu.Funcs)),
+		autoFuncs:       make(map[string]*autoFuncDecl),
+		refExtGlobals:   make(map[string]bool),
+		attrGroupID:     make(map[string]int),
+	}
+
+	if err := e.prescanModule(); err != nil {
+		return "", err
+	}
+
+	// Module header.
+	modID := cgu.ID
+	if modID == "" {
+		modID = "llgo.cgu"
+	}
+	e.out.WriteString("; ModuleID = '")
+	e.out.WriteString(escapeLLVMString(modID))
+	e.out.WriteString("'\n")
+	e.out.WriteString("source_filename = \"")
+	e.out.WriteString(escapeLLVMString(modID))
+	e.out.WriteString("\"\n")
+	e.out.WriteString("target datalayout = \"")
+	e.out.WriteString(rt.dataLayout)
+	e.out.WriteString("\"\n")
+	e.out.WriteString("target triple = \"")
+	e.out.WriteString(escapeLLVMString(rt.triple))
+	e.out.WriteString("\"\n")
+
+	// Globals.
+	if len(cgu.Globals) > 0 {
+		e.out.WriteByte('\n')
+		for i := range cgu.Globals {
+			if err := e.emitGlobal(&cgu.Globals[i]); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	// Global constructors (@llvm.global_ctors).
+	if len(e.ctors) > 0 {
+		e.out.WriteByte('\n')
+		e.emitGlobalCtors()
+	}
+
+	// Explicit function declarations and definitions from cgu.Funcs.
+	for _, fn := range cgu.Funcs {
+		e.out.WriteByte('\n')
+		if err := e.emitFunc(fn); err != nil {
+			return "", err
+		}
+	}
+
+	// Auto-declared external globals (deterministic sorted order).
+	extGlobals := e.collectExternalGlobals()
+	if len(extGlobals) > 0 {
+		e.out.WriteByte('\n')
+		for _, sym := range extGlobals {
+			e.out.WriteString(quoteSym(sym))
+			e.out.WriteString(" = external global i8\n")
+		}
+	}
+
+	// Auto-declared external functions & LLVM intrinsics (deterministic sorted order).
+	if len(e.autoFuncs) > 0 {
+		e.out.WriteByte('\n')
+		syms := make([]string, 0, len(e.autoFuncs))
+		for sym := range e.autoFuncs {
+			syms = append(syms, sym)
+		}
+		slices.Sort(syms)
+		for _, sym := range syms {
+			decl := e.autoFuncs[sym]
+			e.emitAutoFuncDecl(sym, decl)
+		}
+	}
+
+	// Attribute groups.
+	if len(e.attrGroups) > 0 {
+		e.out.WriteByte('\n')
+		for i, attrs := range e.attrGroups {
+			e.out.WriteString("attributes #")
+			e.out.WriteString(strconv.Itoa(i))
+			e.out.WriteString(" = { ")
+			e.out.WriteString(attrs)
+			e.out.WriteString(" }\n")
+		}
+	}
+
+	return e.out.String(), nil
+}
+
+func (e *emitter) prescanModule() error {
+	for i := range e.cgu.Globals {
+		e.definedGlobals[e.cgu.Globals[i].Sym] = true
+	}
+	for _, fn := range e.cgu.Funcs {
+		e.definedFuncs[fn.Spec.Sym] = fn
+		if fn.Spec.Section.Kind == 2 && fn.NumBlocks() > 0 {
+			e.ctors = append(e.ctors, ctorEntry{
+				priority: fn.Spec.Section.Priority,
+				sym:      fn.Spec.Sym,
+			})
+		}
+	}
+	// Pre-populate type strings and detect auto-declared direct calls so variadic
+	// undeclared calls are known before emitting any function body.
+	for i := 0; i < e.cgu.NumTypes(); i++ {
+		if _, err := e.llvmType(lir.TypeID(i)); err != nil {
+			return err
+		}
+	}
+	for _, fn := range e.cgu.Funcs {
+		if fn.NumBlocks() == 0 {
+			continue
+		}
+		bid := fn.EntryBlock()
+		for bi := 0; bi < fn.NumBlocks(); bi++ {
+			b := fn.Block(bid)
+			for vi := 0; vi < b.NumValues(); vi++ {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op == lir.OpCall && v.AuxSym != "" {
+					if _, exists := e.definedFuncs[v.AuxSym]; !exists {
+						retTy, err := e.llvmType(v.TypeID)
+						if err != nil {
+							return err
+						}
+						argTys := make([]string, v.NumArgs())
+						for ai := 0; ai < v.NumArgs(); ai++ {
+							at, err := e.llvmType(v.Arg(ai).TypeID)
+							if err != nil {
+								return err
+							}
+							argTys[ai] = at
+						}
+						if err := e.registerAutoCall(v.AuxSym, retTy, argTys); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			bid++
+		}
+	}
+	return nil
+}
+
+func (e *emitter) registerAutoCall(sym, retTy string, argTys []string) error {
+	existing, ok := e.autoFuncs[sym]
+	if !ok {
+		e.autoFuncs[sym] = &autoFuncDecl{
+			retTy:    retTy,
+			paramTys: slices.Clone(argTys),
+		}
+		return nil
+	}
+	if !slices.Equal(existing.paramTys, argTys) {
+		existing.variadic = true
+		existing.paramTys = nil
+	}
+	if existing.retTy == "void" && retTy != "void" {
+		existing.retTy = retTy
+	} else if existing.retTy != "void" && retTy != "void" && existing.retTy != retTy {
+		return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", sym, existing.retTy, retTy)
+	}
+	return nil
+}
+
+func (e *emitter) registerIntrinsic(sym, retTy string, paramTys []string, immArgs []bool) {
+	if _, defined := e.definedFuncs[sym]; defined {
+		return
+	}
+	if _, exists := e.autoFuncs[sym]; exists {
+		return
+	}
+	e.autoFuncs[sym] = &autoFuncDecl{
+		retTy:    retTy,
+		paramTys: slices.Clone(paramTys),
+		immArgs:  slices.Clone(immArgs),
+	}
+}
+
+func (e *emitter) registerPersonality(sym string) {
+	if _, defined := e.definedFuncs[sym]; defined {
+		return
+	}
+	if _, exists := e.autoFuncs[sym]; exists {
+		return
+	}
+	e.autoFuncs[sym] = &autoFuncDecl{
+		retTy:    "i32",
+		variadic: true,
+	}
+}
+
+func (e *emitter) collectExternalGlobals() []string {
+	var syms []string
+	for sym := range e.refExtGlobals {
+		if e.definedGlobals[sym] {
+			continue
+		}
+		if _, ok := e.definedFuncs[sym]; ok {
+			continue
+		}
+		if _, ok := e.autoFuncs[sym]; ok {
+			continue
+		}
+		syms = append(syms, sym)
+	}
+	slices.Sort(syms)
+	return syms
+}
+
+func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) {
+	e.out.WriteString("declare ")
+	e.out.WriteString(decl.retTy)
+	e.out.WriteByte(' ')
+	e.out.WriteString(quoteSym(sym))
+	e.out.WriteByte('(')
+	for i, pt := range decl.paramTys {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString(pt)
+		if i < len(decl.immArgs) && decl.immArgs[i] {
+			e.out.WriteString(" immarg")
+		}
+	}
+	if decl.variadic {
+		if len(decl.paramTys) > 0 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString("...")
+	}
+	e.out.WriteString(")\n")
+}
+func validAlign(auxAlign, flagAlign, typeAlign int64) int64 {
+	for _, a := range []int64{flagAlign, auxAlign, typeAlign} {
+		if a > 0 && a&(a-1) == 0 {
+			return a
+		}
+	}
+	return 1
+}
+
+func validOptionalAlign(auxAlign, flagAlign int64) int64 {
+	for _, a := range []int64{flagAlign, auxAlign} {
+		if a > 0 && a&(a-1) == 0 {
+			return a
+		}
+	}
+	return 0
+}
+
+func formatConstInt(kind lir.PhysKind, val int64) (string, error) {
+	switch kind {
+	case lir.PhysI1:
+		if val != 0 {
+			return "true", nil
+		}
+		return "false", nil
+	case lir.PhysI8:
+		return strconv.FormatInt(int64(int8(val)), 10), nil
+	case lir.PhysI16:
+		return strconv.FormatInt(int64(int16(val)), 10), nil
+	case lir.PhysI32:
+		return strconv.FormatInt(int64(int32(val)), 10), nil
+	case lir.PhysI64:
+		return strconv.FormatInt(val, 10), nil
+	default:
+		return "", fmt.Errorf("OpConstInt invalid non-integer type %s", kind)
+	}
+}
+
+func formatConstFloat(kind lir.PhysKind, bits int64) (string, error) {
+	switch kind {
+	case lir.PhysF32:
+		return formatLLVMFloat32(uint32(bits)), nil
+	case lir.PhysF64:
+		return fmt.Sprintf("0x%016X", uint64(bits)), nil
+	default:
+		return "", fmt.Errorf("OpConstFloat invalid non-float type %s", kind)
+	}
+}
+
+// formatLLVMFloat32 formats an IEEE-754 binary32 bit pattern into the 64-bit
+// double hexadecimal constant syntax required by LLVM IR for `float` literals.
+func formatLLVMFloat32(bits uint32) string {
+	f64 := float64(math.Float32frombits(bits))
+	f64Bits := math.Float64bits(f64)
+	// LLVM requires the low 29 mantissa bits of a float hex literal to be zero.
+	f64Bits &^= (uint64(1) << 29) - 1
+	return fmt.Sprintf("0x%016X", f64Bits)
+}
+
+func formatZeroVal(kind lir.PhysKind) string {
+	switch kind {
+	case lir.PhysI1:
+		return "false"
+	case lir.PhysI8, lir.PhysI16, lir.PhysI32, lir.PhysI64:
+		return "0"
+	case lir.PhysF32, lir.PhysF64:
+		return "0.0"
+	case lir.PhysPtr:
+		return "null"
+	default:
+		return "zeroinitializer"
+	}
+}
+
+func quoteSym(sym string) string {
+	if isSimpleIdent(sym) {
+		return "@" + sym
+	}
+	return `@"` + escapeLLVMString(sym) + `"`
+}
+
+func isSimpleIdent(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func escapeLLVMString(s string) string {
+	return escapeLLVMBytes([]byte(s))
+}
+
+func escapeLLVMBytes(data []byte) string {
+	const hexDigits = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(data))
+	for _, b := range data {
+		if b >= 0x20 && b <= 0x7E && b != '"' && b != '\\' {
+			sb.WriteByte(b)
+		} else {
+			sb.WriteByte('\\')
+			sb.WriteByte(hexDigits[b>>4])
+			sb.WriteByte(hexDigits[b&0x0F])
+		}
+	}
+	return sb.String()
+}
+
+func isAllZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
