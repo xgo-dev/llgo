@@ -58,6 +58,7 @@ func verifyNonFreestandingReflectHooksNative(t *testing.T, clangPath string, obj
 }
 
 const nonFreestandingReflectHarnessC = `
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,37 +104,39 @@ typedef struct {
 } abiStructType;
 
 typedef struct {
-	abiType  base;
-	abiName  pkgPath;
-	void    *methodsPtr;
-	intptr_t methodsLen;
-	intptr_t methodsCap;
+	int32_t name;
+	int32_t typ;
+} abiImethod;
+
+typedef struct {
+	abiType     base;
+	abiName     pkgPath;
+	abiImethod *methodsPtr;
+	intptr_t    methodsLen;
+	intptr_t    methodsCap;
 } abiInterfaceType;
 
 typedef struct {
-	uintptr_t size;
-	uintptr_t ptrBytes;
-	uint32_t  hash;
-	uint8_t   tflag;
-	uint8_t   align;
-	uint8_t   fieldAlign;
-	uint8_t   kind;
-	void     *equal;
-	void     *hashFn;
-	void     *gcData;
-	const char *name;
-	void     *fields;
-	void     *methods;
-	int32_t   methodCount;
-	int32_t   fieldCount;
-} llgoRType;
+	int32_t  pkgPath;
+	uint16_t mcount;
+	uint16_t xcount;
+	uint32_t moff;
+	uint32_t unused;
+} abiUncommonType;
 
 typedef struct {
-	llgoRType *inter;
-	llgoRType *typ;
-	uint32_t   hash;
-	void      *fun[1];
-} llgoITab;
+	int32_t name;
+	int32_t mtyp;
+	int32_t ifn;
+	int32_t tfn;
+} abiMethod;
+
+typedef struct {
+	abiInterfaceType *inter;
+	abiType          *typ;
+	uint32_t          hash;
+	void             *fun[1];
+} abiITab;
 
 typedef struct {
 	const char *ptr;
@@ -148,9 +151,13 @@ typedef struct {
 extern int32_t rt_addReflectOff(void *ptr) __asm__("__SYM__runtime.rtReflectAddOff");
 extern void *rt_resolveReflectOff(void *base, int32_t off) __asm__("__SYM__runtime.rtReflectResolveOff");
 extern uintptr_t rt_reflectTypehash(abiType *t, void *p, uintptr_t h) __asm__("__SYM__reflect.typehash");
+extern void rt_reflectIfaceE2I(abiType *t, goIface src, goIface *dst) __asm__("__SYM__reflect.ifaceE2I");
+extern void rt_reflectliteIfaceE2I(abiType *t, goIface src, goIface *dst) __asm__("__SYM__internal/reflectlite.ifaceE2I");
 extern uintptr_t rt_wyHash(void *p, uintptr_t n, uintptr_t seed) __asm__("__SYM__runtime.wyHash");
 extern uintptr_t rt_wyHash32(void *p, uintptr_t seed) __asm__("__SYM__runtime.wyHash32");
 extern uintptr_t rt_wyHash64(void *p, uintptr_t seed) __asm__("__SYM__runtime.wyHash64");
+
+static void dummy_impl_fn(void) {}
 
 // Minimal bridges for GOROOT internal/runtime/maps symbols referenced by
 // compat_map_go127.go when linking runtime_nonfs.o standalone without maps.o.
@@ -177,6 +184,9 @@ static void run_main_checks(void) {
 	int32_t dynOff = rt_addReflectOff(&dummyTarget);
 	if ((dynOff & (1 << 30)) == 0) die("rtReflectAddOff missing 1<<30 dynamic tag");
 	if (rt_resolveReflectOff(baseBuf, dynOff) != &dummyTarget) die("rtReflectResolveOff dynamic lookup mismatch");
+	// Indirect slot offset (1<<29 | slotOff) must load pointer stored at base + slotOff.
+	*(void **)(baseBuf + 64) = &dummyTarget;
+	if (rt_resolveReflectOff(baseBuf, (1 << 29) | 64) != &dummyTarget) die("rtReflectResolveOff indirect slot mismatch");
 	if (rt_resolveReflectOff(baseBuf, 1) != baseBuf + 1) die("small positive static offset 1 collided with dynamic ID");
 	if (rt_resolveReflectOff(baseBuf, 16) != baseBuf + 16) die("small positive static offset 16 mismatch");
 	if (rt_resolveReflectOff(baseBuf + 32, -16) != baseBuf + 16) die("negative static offset -16 mismatch");
@@ -259,11 +269,10 @@ static void run_main_checks(void) {
 		.methodsLen = 0,
 		.methodsCap = 0,
 	};
-	llgoRType llgoStrT = {.size = sizeof(goString), .hash = 0x9999, .kind = 24, .name = "string"};
 	goString s1 = {sa, 10}, s2 = {sb, 10}, s3 = {sc, 10};
-	goIface ef1 = {&llgoStrT, &s1};
-	goIface ef2 = {&llgoStrT, &s2};
-	goIface ef3 = {&llgoStrT, &s3};
+	goIface ef1 = {&strT, &s1};
+	goIface ef2 = {&strT, &s2};
+	goIface ef3 = {&strT, &s3};
 	goIface efNil = {NULL, NULL};
 	if (rt_reflectTypehash(&efaceT.base, &efNil, 77) != 77) {
 		die("reflect.typehash nil any != seed");
@@ -275,18 +284,82 @@ static void run_main_checks(void) {
 		die("reflect.typehash any(string) failed to distinguish string contents");
 	}
 
-	uint8_t dummyMethod[8] = {0};
+	abiImethod dummyMethod[1] = {{0, 0}};
 	abiInterfaceType ifaceT = {
 		.base = {.size = sizeof(goIface), .hash = 0xaaaa, .tflag = 0, .kind = 20},
 		.methodsPtr = dummyMethod,
 		.methodsLen = 1,
 		.methodsCap = 1,
 	};
-	llgoITab tab = {.typ = &llgoStrT, .hash = 0x9999};
+	abiITab tab = {.inter = &ifaceT, .typ = &strT, .hash = 0x3333};
 	goIface if1 = {&tab, &s1};
 	goIface if2 = {&tab, &s2};
 	if (rt_reflectTypehash(&ifaceT.base, &if1, 88) != rt_reflectTypehash(&ifaceT.base, &if2, 88)) {
 		die("reflect.typehash non-empty iface(string) differed across distinct backing buffers");
+	}
+
+	// Verify reflect.ifaceE2I & internal/reflectlite.ifaceE2I construct a real
+	// *abi.ITab (not blindly copying eface's *abi.Type into dst's itab slot!).
+	struct {
+		abiType base;
+		uint8_t nameBytes[16];
+	} sigDesc = {
+		.base = {.hash = 0x999, .kind = 19},
+		.nameBytes = {0x00, 9, 'f','u','n','c','(',')','-','>','(',')'},
+	};
+	sigDesc.base.str = (int32_t)offsetof(typeof(sigDesc), nameBytes);
+
+	struct {
+		abiInterfaceType inter;
+		abiImethod       im[1];
+		void            *sigSlot;
+		uint8_t          mName[8];
+	} interDesc = {0};
+	interDesc.inter.base.kind = 20;
+	interDesc.inter.methodsPtr = interDesc.im;
+	interDesc.inter.methodsLen = 1;
+	interDesc.inter.methodsCap = 1;
+	interDesc.sigSlot = &sigDesc.base;
+	interDesc.mName[0] = 0x01; // exported
+	interDesc.mName[1] = 3;
+	interDesc.mName[2] = 'R'; interDesc.mName[3] = 'u'; interDesc.mName[4] = 'n';
+	interDesc.im[0].name = (int32_t)offsetof(typeof(interDesc), mName);
+	interDesc.im[0].typ  = (1 << 29) | (int32_t)offsetof(typeof(interDesc), sigSlot);
+
+	struct {
+		abiStructType   st;
+		abiUncommonType ut;
+		abiMethod       methods[1];
+		void           *sigSlot;
+		void           *fnSlot;
+		uint8_t         mName[8];
+	} concDesc = {0};
+	concDesc.st.base.hash = 0x777;
+	concDesc.st.base.tflag = (1 << 0); // TFlagUncommon
+	concDesc.st.base.kind = 25;
+	concDesc.ut.mcount = 1;
+	concDesc.ut.xcount = 1;
+	concDesc.ut.moff = (uint32_t)(offsetof(typeof(concDesc), methods) - offsetof(typeof(concDesc), ut));
+	concDesc.sigSlot = &sigDesc.base;
+	concDesc.fnSlot = (void *)&dummy_impl_fn;
+	concDesc.mName[0] = 0x01;
+	concDesc.mName[1] = 3;
+	concDesc.mName[2] = 'R'; concDesc.mName[3] = 'u'; concDesc.mName[4] = 'n';
+	concDesc.methods[0].name = (int32_t)offsetof(typeof(concDesc), mName);
+	concDesc.methods[0].mtyp = (1 << 29) | (int32_t)offsetof(typeof(concDesc), sigSlot);
+	concDesc.methods[0].ifn  = (1 << 29) | (int32_t)offsetof(typeof(concDesc), fnSlot);
+	concDesc.methods[0].tfn  = (1 << 29) | (int32_t)offsetof(typeof(concDesc), fnSlot);
+
+	int payload = 1234;
+	goIface e2iSrc = {.tab = &concDesc.st.base, .data = &payload};
+	goIface dst1 = {0}, dst2 = {0};
+	rt_reflectIfaceE2I(&interDesc.inter.base, e2iSrc, &dst1);
+	rt_reflectliteIfaceE2I(&interDesc.inter.base, e2iSrc, &dst2);
+	if (dst1.tab == NULL || dst1.tab == &concDesc.st.base) die("reflect.ifaceE2I did not build real itab");
+	if (dst1.tab != dst2.tab) die("reflect vs reflectlite ifaceE2I did not reuse cached itab");
+	abiITab *it = (abiITab *)dst1.tab;
+	if (it->inter != &interDesc.inter || it->typ != &concDesc.st.base || it->fun[0] != (void *)&dummy_impl_fn || dst1.data != &payload) {
+		die("reflect.ifaceE2I constructed corrupt itab");
 	}
 }
 

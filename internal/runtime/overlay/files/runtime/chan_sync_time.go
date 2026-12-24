@@ -23,8 +23,8 @@ func makechan(elemRTTI unsafe.Pointer, size int) unsafe.Pointer {
 		osExit(2)
 	}
 	esz := uintptr(1)
-	if elemRTTI != nil && (*llgoRType)(elemRTTI).size > 0 {
-		esz = (*llgoRType)(elemRTTI).size
+	if elemRTTI != nil && (*rtABIType)(elemRTTI).size > 0 {
+		esz = (*rtABIType)(elemRTTI).size
 	}
 	ch := (*rtChan)(rtAllocZeroed(unsafe.Sizeof(rtChan{})))
 	ch.elemSize = esz

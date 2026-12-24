@@ -5,17 +5,22 @@ package runtime
 import "unsafe"
 
 // Pure-Go RTTI, interface assertions, dynamic itab construction with bounded
-// caching, equality, and hashing matching the exact layouts emitted by
-// internal/reflectdata and the GOROOT alg.go ABI signatures.
+// caching, equality, and hashing matching the exact Go 1.24+ internal/abi.Type
+// and abi.*Type layouts emitted by internal/reflectdata.
 
 const (
 	abiKindMask        uint8 = 0x1F
 	abiKindDirectIface uint8 = 1 << 5
 
+	abiTFlagUncommon      uint8 = 1 << 0
+	abiTFlagExtraStar     uint8 = 1 << 1
+	abiTFlagNamed         uint8 = 1 << 2
 	abiTFlagRegularMemory uint8 = 1 << 3
 	abiTFlagDirectIface   uint8 = 1 << 5
 
 	abiKindInvalid    uint8 = 0
+	abiKindBool       uint8 = 1
+	abiKindUintptr    uint8 = 12
 	abiKindFloat32    uint8 = 13
 	abiKindFloat64    uint8 = 14
 	abiKindComplex64  uint8 = 15
@@ -33,40 +38,110 @@ const (
 	abiKindVector     uint8 = 27
 )
 
-type llgoRType struct {
-	size        uintptr
-	ptrBytes    uintptr
-	hash        uint32
-	tflag       uint8
-	align       uint8
-	fieldAlign  uint8
-	kind        uint8
-	equal       func(unsafe.Pointer, unsafe.Pointer) bool
-	hashFn      func(unsafe.Pointer, uintptr) uintptr
-	gcData      unsafe.Pointer
-	name        *byte
-	fields      unsafe.Pointer
-	methods     unsafe.Pointer
-	methodCount int32
-	fieldCount  int32
+// Exact Go 1.24+ internal/abi layouts (verified at compile time in core.go
+// against GOROOT internal/abi without importing internal/abi here so
+// freestanding targets remain zero-dependency).
+
+type rtABIType struct {
+	size       uintptr
+	ptrBytes   uintptr
+	hash       uint32
+	tflag      uint8
+	align      uint8
+	fieldAlign uint8
+	kind       uint8
+	equal      func(unsafe.Pointer, unsafe.Pointer) bool
+	gcData     *byte
+	str        int32
+	ptrToThis  int32
 }
 
-type llgoITab struct {
-	inter *llgoRType
-	typ   *llgoRType
+type rtABIName struct {
+	bytes *byte
+}
+
+type rtABIUncommonType struct {
+	pkgPath int32
+	mcount  uint16
+	xcount  uint16
+	moff    uint32
+	_       uint32
+}
+
+type rtABIMethod struct {
+	name int32
+	mtyp int32
+	ifn  int32
+	tfn  int32
+}
+
+type rtABIImethod struct {
+	name int32
+	typ  int32
+}
+
+type rtABIPtrType struct {
+	rtABIType
+	elem *rtABIType
+}
+
+type rtABISliceType struct {
+	rtABIType
+	elem *rtABIType
+}
+
+type rtABIArrayType struct {
+	rtABIType
+	elem  *rtABIType
+	slice *rtABIType
+	len   uintptr
+}
+
+type rtABIChanType struct {
+	rtABIType
+	elem *rtABIType
+	dir  int
+}
+
+type rtABIFuncType struct {
+	rtABIType
+	inCount  uint16
+	outCount uint16
+}
+
+type rtABIStructField struct {
+	name   rtABIName
+	typ    *rtABIType
+	offset uintptr
+}
+
+type rtABIStructType struct {
+	rtABIType
+	pkgPath rtABIName
+	fields  []rtABIStructField
+}
+
+type rtABIInterfaceType struct {
+	rtABIType
+	pkgPath rtABIName
+	methods []rtABIImethod
+}
+
+// rtABIMapTypeHead matches the common prefix of Go 1.24-1.26 abi.SwissMapType/
+// abi.MapType and Go 1.27+ abi.MapType.
+type rtABIMapTypeHead struct {
+	rtABIType
+	key    *rtABIType
+	elem   *rtABIType
+	group  *rtABIType
+	hasher func(unsafe.Pointer, uintptr) uintptr
+}
+
+type rtABIITab struct {
+	inter *rtABIInterfaceType
+	typ   *rtABIType
 	hash  uint32
 	fun   [1]unsafe.Pointer
-}
-
-type llgoMethod struct {
-	name *byte
-	sig  *llgoRType
-	fn   unsafe.Pointer
-}
-
-type llgoIMethod struct {
-	name *byte
-	sig  *llgoRType
 }
 
 type llgoString struct {
@@ -84,51 +159,147 @@ type efaceWord struct {
 	data unsafe.Pointer
 }
 
-//go:nosplit
-func cstrLen(p *byte) int {
-	if p == nil {
+// --- Reflect / RTTI offset resolution ---
+//
+// Offset encoding:
+//   - off == 0: nil
+//   - off > 0 && (off & (1<<30)) != 0: dynamic reflect offset registered via rtReflectAddOff
+//   - off > 0 && (off & (1<<29)) != 0: indirect pointer slot at base + (off & ((1<<29)-1))
+//   - otherwise: direct byte offset base + off (used for embedded abi.Name payloads)
+
+const (
+	reflectOffDynamicTag int32 = 1 << 30
+	reflectOffIndexMask  int32 = reflectOffDynamicTag - 1
+	reflectOffIndirTag   int32 = 1 << 29
+	reflectOffIndirMask  int32 = reflectOffIndirTag - 1
+)
+
+var (
+	reflectOffPtrs [4096]unsafe.Pointer
+	reflectOffNext int32 = 1
+)
+
+func rtReflectAddOff(ptr unsafe.Pointer) int32 {
+	if ptr == nil {
 		return 0
 	}
-	n := 0
-	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
-		n++
+	id := reflectOffNext
+	if int(id) >= len(reflectOffPtrs) {
+		return 0
 	}
-	return n
+	reflectOffPtrs[id] = ptr
+	reflectOffNext++
+	return reflectOffDynamicTag | id
+}
+
+func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
+	if off == 0 {
+		return nil
+	}
+	if off > 0 && (off&reflectOffDynamicTag) != 0 {
+		id := off & reflectOffIndexMask
+		if id > 0 && int(id) < int(reflectOffNext) {
+			return reflectOffPtrs[id]
+		}
+		return nil
+	}
+	if base == nil {
+		return nil
+	}
+	if off > 0 && (off&reflectOffIndirTag) != 0 {
+		slotOff := off & reflectOffIndirMask
+		return *(*unsafe.Pointer)(unsafe.Add(base, int(slotOff)))
+	}
+	return unsafe.Add(base, int(off))
+}
+
+// --- abi.Name & type descriptor introspection ---
+
+//go:nosplit
+func rtNameReadVarint(p *byte, off int) (int, int) {
+	v := 0
+	for i := uint(0); ; i++ {
+		x := *(*byte)(unsafe.Add(unsafe.Pointer(p), off+int(i)))
+		v += int(x&0x7f) << (7 * i)
+		if x&0x80 == 0 {
+			return int(i) + 1, v
+		}
+	}
 }
 
 //go:nosplit
-func cstrEqual(a, b *byte) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	for i := 0; ; i++ {
-		ca := *(*byte)(unsafe.Add(unsafe.Pointer(a), i))
-		cb := *(*byte)(unsafe.Add(unsafe.Pointer(b), i))
-		if ca != cb {
-			return false
-		}
-		if ca == 0 {
-			return true
-		}
-	}
-}
-
-//go:nosplit
-func cstrString(p *byte) string {
-	n := cstrLen(p)
-	if n == 0 {
+func rtNameString(n rtABIName) string {
+	if n.bytes == nil {
 		return ""
 	}
-	return unsafe.String(p, n)
+	i, l := rtNameReadVarint(n.bytes, 1)
+	if l <= 0 {
+		return ""
+	}
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), 1+i)), l)
+}
+
+//go:nosplit
+func rtNameIsBlank(n rtABIName) bool {
+	if n.bytes == nil {
+		return false
+	}
+	i, l := rtNameReadVarint(n.bytes, 1)
+	return l == 1 && *(*byte)(unsafe.Add(unsafe.Pointer(n.bytes), 1+i)) == '_'
+}
+
+//go:nosplit
+func rtNameIsExported(n rtABIName) bool {
+	return n.bytes != nil && ((*n.bytes)&(1<<0)) != 0
+}
+
+func rtTypeName(t *rtABIType) string {
+	if t == nil || t.str == 0 {
+		return ""
+	}
+	p := rtReflectResolveOff(unsafe.Pointer(t), t.str)
+	if p == nil {
+		return ""
+	}
+	s := rtNameString(rtABIName{bytes: (*byte)(p)})
+	if (t.tflag&abiTFlagExtraStar) != 0 && len(s) > 0 {
+		return s[1:]
+	}
+	return s
+}
+
+func rtTypeUncommon(t *rtABIType) *rtABIUncommonType {
+	if t == nil || (t.tflag&abiTFlagUncommon) == 0 {
+		return nil
+	}
+	var base uintptr
+	switch t.kind & abiKindMask {
+	case abiKindStruct:
+		base = unsafe.Sizeof(rtABIStructType{})
+	case abiKindPointer:
+		base = unsafe.Sizeof(rtABIPtrType{})
+	case abiKindFunc:
+		base = unsafe.Sizeof(rtABIFuncType{})
+	case abiKindSlice:
+		base = unsafe.Sizeof(rtABISliceType{})
+	case abiKindArray:
+		base = unsafe.Sizeof(rtABIArrayType{})
+	case abiKindChan:
+		base = unsafe.Sizeof(rtABIChanType{})
+	case abiKindMap:
+		base = rtABIMapTypeSize()
+	case abiKindInterface:
+		base = unsafe.Sizeof(rtABIInterfaceType{})
+	default:
+		base = unsafe.Sizeof(rtABIType{})
+	}
+	return (*rtABIUncommonType)(unsafe.Add(unsafe.Pointer(t), base))
 }
 
 func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
 	var sz uintptr
 	if rtti != nil {
-		sz = (*llgoRType)(rtti).size
+		sz = (*rtABIType)(rtti).size
 	}
 	p := rtAllocZeroed(sz)
 	if sz > 0 && src != nil {
@@ -142,25 +313,26 @@ func itabType(tab unsafe.Pointer) unsafe.Pointer {
 	if tab == nil {
 		return nil
 	}
-	return unsafe.Pointer((*llgoITab)(tab).typ)
+	return unsafe.Pointer((*rtABIITab)(tab).typ)
 }
 
 func assertI2TCheck(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) bool {
 	if tab == nil || wantRaw == nil {
 		return false
 	}
-	want := (*llgoRType)(wantRaw)
-	var actual *llgoRType
+	want := (*rtABIType)(wantRaw)
+	var actual *rtABIType
 	if isEface != 0 {
-		actual = (*llgoRType)(tab)
+		actual = (*rtABIType)(tab)
 	} else {
-		actual = (*llgoITab)(tab).typ
+		actual = (*rtABIITab)(tab).typ
 	}
 	if actual == want {
 		return true
 	}
-	if actual != nil && actual.hash == want.hash && actual.size == want.size && actual.kind == want.kind &&
-		cstrEqual(actual.name, want.name) {
+	if actual != nil && actual.hash == want.hash && actual.size == want.size &&
+		(actual.kind&abiKindMask) == (want.kind&abiKindMask) &&
+		rtTypeName(actual) == rtTypeName(want) {
 		return true
 	}
 	return false
@@ -170,7 +342,7 @@ const itabCacheSize = 256 // power of two
 
 var itabCache [itabCacheSize]unsafe.Pointer
 
-func itabCacheSlot(wantInter, actual *llgoRType) uintptr {
+func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
 	a := uint64(uintptr(unsafe.Pointer(wantInter)) >> 3)
 	b := uint64(uintptr(unsafe.Pointer(actual)) >> 3)
 	h := a*0x9e3779b97f4a7c15 ^ b*0xbf58476d1ce4e5b9
@@ -181,14 +353,14 @@ func itabCacheSlot(wantInter, actual *llgoRType) uintptr {
 	return uintptr(h) & (itabCacheSize - 1)
 }
 
-func itabCacheLookup(wantInter, actual *llgoRType) unsafe.Pointer {
+func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) unsafe.Pointer {
 	h := itabCacheSlot(wantInter, actual)
 	for probe := uintptr(0); probe < 8; probe++ {
 		p := itabCache[(h+probe)&(itabCacheSize-1)]
 		if p == nil {
 			return nil
 		}
-		it := (*llgoITab)(p)
+		it := (*rtABIITab)(p)
 		if it.inter == wantInter && it.typ == actual {
 			return p
 		}
@@ -196,7 +368,7 @@ func itabCacheLookup(wantInter, actual *llgoRType) unsafe.Pointer {
 	return nil
 }
 
-func itabCacheStore(wantInter, actual *llgoRType, tab unsafe.Pointer) {
+func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) {
 	h := itabCacheSlot(wantInter, actual)
 	for probe := uintptr(0); probe < 8; probe++ {
 		idx := (h + probe) & (itabCacheSize - 1)
@@ -205,7 +377,7 @@ func itabCacheStore(wantInter, actual *llgoRType, tab unsafe.Pointer) {
 			itabCache[idx] = tab
 			return
 		}
-		it := (*llgoITab)(p)
+		it := (*rtABIITab)(p)
 		if it.inter == wantInter && it.typ == actual {
 			return
 		}
@@ -213,12 +385,7 @@ func itabCacheStore(wantInter, actual *llgoRType, tab unsafe.Pointer) {
 	itabCache[h] = tab
 }
 
-func stripConcreteRecvSig(cmName, imName *byte) bool {
-	if cmName == nil || imName == nil {
-		return false
-	}
-	cmStr := cstrString(cmName)
-	imStr := cstrString(imName)
+func stripConcreteRecvSigStr(cmStr, imStr string) bool {
 	if len(cmStr) < 6 || len(imStr) < 6 {
 		return false
 	}
@@ -252,7 +419,8 @@ func stripConcreteRecvSig(cmName, imName *byte) bool {
 			if depth == 0 && c == ')' {
 				restLen := len(cmStr) - i
 				return len(imStr) == 5+restLen &&
-					memequal(unsafe.Add(unsafe.Pointer(imName), 5), unsafe.Add(unsafe.Pointer(cmName), i), uintptr(restLen))
+					memequal(unsafe.Add(unsafe.Pointer(unsafe.StringData(imStr)), 5),
+						unsafe.Add(unsafe.Pointer(unsafe.StringData(cmStr)), i), uintptr(restLen))
 			}
 			if depth > 0 {
 				depth--
@@ -261,38 +429,70 @@ func stripConcreteRecvSig(cmName, imName *byte) bool {
 			if depth == 0 {
 				restLen := len(cmStr) - (i + 1)
 				return len(imStr) == 5+restLen &&
-					memequal(unsafe.Add(unsafe.Pointer(imName), 5), unsafe.Add(unsafe.Pointer(cmName), i+1), uintptr(restLen))
+					memequal(unsafe.Add(unsafe.Pointer(unsafe.StringData(imStr)), 5),
+						unsafe.Add(unsafe.Pointer(unsafe.StringData(cmStr)), i+1), uintptr(restLen))
 			}
 		}
 	}
 	return false
 }
 
-func methodSigMatches(imSig, cmSig *llgoRType) bool {
+func methodSigMatches(imSig, cmSig *rtABIType) bool {
 	if imSig == nil || cmSig == nil {
 		return false
 	}
 	if imSig == cmSig {
 		return true
 	}
-	if imSig.name != nil && cmSig.name != nil {
-		if imSig.hash == cmSig.hash && cstrEqual(imSig.name, cmSig.name) {
+	imName := rtTypeName(imSig)
+	cmName := rtTypeName(cmSig)
+	if len(imName) > 0 && len(cmName) > 0 {
+		if imSig.hash == cmSig.hash && imName == cmName {
 			return true
 		}
-		if stripConcreteRecvSig(cmSig.name, imSig.name) {
+		if stripConcreteRecvSigStr(cmName, imName) {
 			return true
 		}
 	}
 	return false
 }
 
-func findConcreteMethod(actual *llgoRType, have int, im *llgoIMethod) unsafe.Pointer {
-	cmSz := unsafe.Sizeof(llgoMethod{})
+func findConcreteMethod(wantInter *rtABIInterfaceType, actual *rtABIType, ut *rtABIUncommonType, im *rtABIImethod) unsafe.Pointer {
+	imName := rtABIName{bytes: (*byte)(rtReflectResolveOff(unsafe.Pointer(wantInter), im.name))}
+	if imName.bytes == nil {
+		return nil
+	}
+	imNameStr := rtNameString(imName)
+	imExported := rtNameIsExported(imName)
+	imSig := (*rtABIType)(rtReflectResolveOff(unsafe.Pointer(wantInter), im.typ))
+
+	have := int(ut.mcount)
+	methodsBase := unsafe.Add(unsafe.Pointer(ut), uintptr(ut.moff))
+	cmSz := unsafe.Sizeof(rtABIMethod{})
 	for j := 0; j < have; j++ {
-		cm := (*llgoMethod)(unsafe.Add(actual.methods, uintptr(j)*cmSz))
-		if im.name != nil && cm.name != nil && cstrEqual(im.name, cm.name) && methodSigMatches(im.sig, cm.sig) {
-			return cm.fn
+		cm := (*rtABIMethod)(unsafe.Add(methodsBase, uintptr(j)*cmSz))
+		cmName := rtABIName{bytes: (*byte)(rtReflectResolveOff(unsafe.Pointer(actual), cm.name))}
+		if cmName.bytes == nil || rtNameString(cmName) != imNameStr {
+			continue
 		}
+		if !imExported {
+			if rtNameIsExported(cmName) {
+				continue
+			}
+			wantPkg := rtNameString(wantInter.pkgPath)
+			var actualPkg string
+			if ut.pkgPath != 0 {
+				actualPkg = rtNameString(rtABIName{bytes: (*byte)(rtReflectResolveOff(unsafe.Pointer(actual), ut.pkgPath))})
+			}
+			if wantPkg != "" && actualPkg != "" && wantPkg != actualPkg {
+				continue
+			}
+		}
+		cmSig := (*rtABIType)(rtReflectResolveOff(unsafe.Pointer(actual), cm.mtyp))
+		if !methodSigMatches(imSig, cmSig) {
+			continue
+		}
+		return rtReflectResolveOff(unsafe.Pointer(actual), cm.ifn)
 	}
 	return nil
 }
@@ -301,40 +501,38 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 	if tab == nil || wantInterRaw == nil {
 		return nil
 	}
-	wantInter := (*llgoRType)(wantInterRaw)
+	wantInter := (*rtABIInterfaceType)(wantInterRaw)
 	if isEface == 0 {
-		it := (*llgoITab)(tab)
+		it := (*rtABIITab)(tab)
 		if it.inter == wantInter {
 			return tab
 		}
 	}
-	var actual *llgoRType
+	var actual *rtABIType
 	if isEface != 0 {
-		actual = (*llgoRType)(tab)
+		actual = (*rtABIType)(tab)
 	} else {
-		actual = (*llgoITab)(tab).typ
+		actual = (*rtABIITab)(tab).typ
 	}
 	if actual == nil {
 		return nil
 	}
-	need := int(wantInter.methodCount)
+	need := len(wantInter.methods)
 	if need == 0 {
 		return unsafe.Pointer(actual)
 	}
 	if cached := itabCacheLookup(wantInter, actual); cached != nil {
 		return cached
 	}
-	have := int(actual.methodCount)
-	if wantInter.methods == nil || actual.methods == nil || have < need {
+	ut := rtTypeUncommon(actual)
+	if ut == nil || int(ut.mcount) < need {
 		return nil
 	}
 
-	imSz := unsafe.Sizeof(llgoIMethod{})
 	var stackFns [16]unsafe.Pointer
 	if need <= len(stackFns) {
 		for i := 0; i < need; i++ {
-			im := (*llgoIMethod)(unsafe.Add(wantInter.methods, uintptr(i)*imSz))
-			fn := findConcreteMethod(actual, have, im)
+			fn := findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i])
 			if fn == nil {
 				return nil
 			}
@@ -342,17 +540,16 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 		}
 	} else {
 		for i := 0; i < need; i++ {
-			im := (*llgoIMethod)(unsafe.Add(wantInter.methods, uintptr(i)*imSz))
-			if findConcreteMethod(actual, have, im) == nil {
+			if findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i]) == nil {
 				return nil
 			}
 		}
 	}
 
 	ptrSz := unsafe.Sizeof(uintptr(0))
-	funOff := unsafe.Offsetof(llgoITab{}.fun)
+	funOff := unsafe.Offsetof(rtABIITab{}.fun)
 	outRaw := rtAllocZeroed(funOff + uintptr(need)*ptrSz)
-	out := (*llgoITab)(outRaw)
+	out := (*rtABIITab)(outRaw)
 	out.inter = wantInter
 	out.typ = actual
 	out.hash = actual.hash
@@ -362,8 +559,7 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 		}
 	} else {
 		for i := 0; i < need; i++ {
-			im := (*llgoIMethod)(unsafe.Add(wantInter.methods, uintptr(i)*imSz))
-			*(*unsafe.Pointer)(unsafe.Add(outRaw, funOff+uintptr(i)*ptrSz)) = findConcreteMethod(actual, have, im)
+			*(*unsafe.Pointer)(unsafe.Add(outRaw, funOff+uintptr(i)*ptrSz)) = findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i])
 		}
 	}
 	itabCacheStore(wantInter, actual, outRaw)
@@ -371,304 +567,34 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 }
 
 func panicAssert(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) {
-	var actual *llgoRType
+	var actual *rtABIType
 	if tab != nil {
 		if isEface != 0 {
-			actual = (*llgoRType)(tab)
+			actual = (*rtABIType)(tab)
 		} else {
-			actual = (*llgoITab)(tab).typ
+			actual = (*rtABIITab)(tab).typ
 		}
 	}
 	rtFatalWrite("panic: interface conversion: interface is ")
-	if actual != nil && actual.name != nil {
-		rtFatalWrite(cstrString(actual.name))
+	if actual != nil {
+		if s := rtTypeName(actual); s != "" {
+			rtFatalWrite(s)
+		} else {
+			rtFatalWrite("<type>")
+		}
 	} else {
 		rtFatalWrite("nil")
 	}
 	rtFatalWrite(", not ")
-	if wantRaw != nil && (*llgoRType)(wantRaw).name != nil {
-		rtFatalWrite(cstrString((*llgoRType)(wantRaw).name))
+	if wantRaw != nil {
+		if s := rtTypeName((*rtABIType)(wantRaw)); s != "" {
+			rtFatalWrite(s)
+		} else {
+			rtFatalWrite("<unknown>")
+		}
 	} else {
 		rtFatalWrite("<unknown>")
 	}
 	rtFatalWrite("\n")
 	osExit(2)
-}
-
-// --- Equality ---
-
-//go:nosplit
-func memequal(a, b unsafe.Pointer, sz uintptr) bool {
-	if sz == 0 || a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	const wordSize = unsafe.Sizeof(uintptr(0))
-	var i uintptr
-	for ; i+wordSize <= sz; i += wordSize {
-		if *(*uintptr)(unsafe.Add(a, i)) != *(*uintptr)(unsafe.Add(b, i)) {
-			return false
-		}
-	}
-	for ; i < sz; i++ {
-		if *(*byte)(unsafe.Add(a, i)) != *(*byte)(unsafe.Add(b, i)) {
-			return false
-		}
-	}
-	return true
-}
-
-func strequal(a, b unsafe.Pointer) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	sa := (*llgoString)(a)
-	sb := (*llgoString)(b)
-	if sa.len != sb.len {
-		return false
-	}
-	return sa.len <= 0 || memequal(unsafe.Pointer(sa.ptr), unsafe.Pointer(sb.ptr), uintptr(sa.len))
-}
-
-func strequalVal(xPtr unsafe.Pointer, xLen int, yPtr unsafe.Pointer, yLen int) bool {
-	if xLen != yLen {
-		return false
-	}
-	return xLen <= 0 || memequal(xPtr, yPtr, uintptr(xLen))
-}
-
-//go:nosplit
-func rtypeIsDirectIface(t *llgoRType) bool {
-	return (t.kind&abiKindDirectIface) != 0 || (t.tflag&abiTFlagDirectIface) != 0
-}
-
-func panicUncomparable(t *llgoRType) {
-	rtFatalWrite("panic: runtime error: comparing uncomparable type ")
-	if t != nil && t.name != nil {
-		rtFatalWrite(cstrString(t.name))
-	} else {
-		rtFatalWrite("<unknown>")
-	}
-	rtFatalWrite("\n")
-	osExit(2)
-}
-
-func panicUnhashable(t *llgoRType) {
-	rtFatalWrite("panic: runtime error: hash of unhashable type ")
-	if t != nil && t.name != nil {
-		rtFatalWrite(cstrString(t.name))
-	} else {
-		rtFatalWrite("<unknown>")
-	}
-	rtFatalWrite("\n")
-	osExit(2)
-}
-
-func ifaceEq(ta *llgoRType, da unsafe.Pointer, tb *llgoRType, db unsafe.Pointer) bool {
-	if ta != tb {
-		return false
-	}
-	if ta == nil {
-		return true
-	}
-	direct := rtypeIsDirectIface(ta)
-	if ta.equal != nil {
-		if direct {
-			return da == db
-		}
-		return ta.equal(da, db)
-	}
-	kind := ta.kind & abiKindMask
-	switch kind {
-	case abiKindSlice, abiKindMap, abiKindFunc, abiKindInvalid:
-		panicUncomparable(ta)
-	case abiKindPointer, abiKindChan, abiKindUnsafePtr:
-		return da == db
-	case abiKindFloat32:
-		return da != nil && db != nil && *(*float32)(da) == *(*float32)(db)
-	case abiKindFloat64:
-		return da != nil && db != nil && *(*float64)(da) == *(*float64)(db)
-	case abiKindComplex64:
-		if da == nil || db == nil {
-			return false
-		}
-		ca := (*[2]float32)(da)
-		cb := (*[2]float32)(db)
-		return ca[0] == cb[0] && ca[1] == cb[1]
-	case abiKindComplex128:
-		if da == nil || db == nil {
-			return false
-		}
-		ca := (*[2]float64)(da)
-		cb := (*[2]float64)(db)
-		return ca[0] == cb[0] && ca[1] == cb[1]
-	case abiKindString:
-		return strequal(da, db)
-	}
-	if ta.tflag&abiTFlagRegularMemory != 0 {
-		if direct {
-			return da == db
-		}
-		return da == db || memequal(da, db, ta.size)
-	}
-	panicUncomparable(ta)
-	return false
-}
-
-func interequal(a, b unsafe.Pointer) bool {
-	x := (*ifaceWord)(a)
-	y := (*ifaceWord)(b)
-	var ta, tb *llgoRType
-	if x.tab != nil {
-		ta = (*llgoITab)(x.tab).typ
-	}
-	if y.tab != nil {
-		tb = (*llgoITab)(y.tab).typ
-	}
-	return ifaceEq(ta, x.data, tb, y.data)
-}
-
-func nilinterequal(a, b unsafe.Pointer) bool {
-	x := (*ifaceWord)(a)
-	y := (*ifaceWord)(b)
-	return ifaceEq((*llgoRType)(x.tab), x.data, (*llgoRType)(y.tab), y.data)
-}
-
-func interequalVal(xTab, xData, yTab, yData unsafe.Pointer) bool {
-	var ta, tb *llgoRType
-	if xTab != nil {
-		ta = (*llgoITab)(xTab).typ
-	}
-	if yTab != nil {
-		tb = (*llgoITab)(yTab).typ
-	}
-	return ifaceEq(ta, xData, tb, yData)
-}
-
-func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
-	return ifaceEq((*llgoRType)(xTyp), xData, (*llgoRType)(yTyp), yData)
-}
-
-// --- Float, Complex, and Interface Hashing ---
-
-var nanHashSeq uint64 = 0x9e3779b97f4a7c15
-
-func nextNaNHash(seed uintptr) uintptr {
-	x := nanHashSeq
-	x ^= x >> 12
-	x ^= x << 25
-	x ^= x >> 27
-	nanHashSeq = x
-	return seed ^ uintptr(x*0x2545f4914f6cdd1d)
-}
-
-func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
-	v := *(*float32)(p)
-	if v == 0 {
-		v = 0
-		return wyHash32(unsafe.Pointer(&v), seed)
-	}
-	if v != v {
-		return nextNaNHash(seed)
-	}
-	return wyHash32(p, seed)
-}
-
-func f64hash(p unsafe.Pointer, seed uintptr) uintptr {
-	v := *(*float64)(p)
-	if v == 0 {
-		v = 0
-		return wyHash64(unsafe.Pointer(&v), seed)
-	}
-	if v != v {
-		return nextNaNHash(seed)
-	}
-	return wyHash64(p, seed)
-}
-
-func c64hash(p unsafe.Pointer, seed uintptr) uintptr {
-	f := (*[2]float32)(p)
-	return f32hash(unsafe.Pointer(&f[1]), f32hash(unsafe.Pointer(&f[0]), seed))
-}
-
-func c128hash(p unsafe.Pointer, seed uintptr) uintptr {
-	f := (*[2]float64)(p)
-	return f64hash(unsafe.Pointer(&f[1]), f64hash(unsafe.Pointer(&f[0]), seed))
-}
-
-func ifaceHashValue(t *llgoRType, data unsafe.Pointer, seed uintptr) uintptr {
-	if t == nil {
-		return seed
-	}
-	direct := rtypeIsDirectIface(t)
-	s := seed ^ uintptr(t.hash)
-	if t.hashFn != nil {
-		if direct {
-			v := data
-			return t.hashFn(unsafe.Pointer(&v), s)
-		}
-		return t.hashFn(data, s)
-	}
-	kind := t.kind & abiKindMask
-	switch kind {
-	case abiKindSlice, abiKindMap, abiKindFunc, abiKindInvalid:
-		panicUnhashable(t)
-	case abiKindPointer, abiKindChan, abiKindUnsafePtr:
-		v := data
-		return wyHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
-	case abiKindFloat32:
-		return f32hash(data, s)
-	case abiKindFloat64:
-		return f64hash(data, s)
-	case abiKindComplex64:
-		return c64hash(data, s)
-	case abiKindComplex128:
-		return c128hash(data, s)
-	case abiKindString:
-		st := (*llgoString)(data)
-		if st == nil || st.len <= 0 {
-			return wyHash(nil, 0, s)
-		}
-		return wyHash(unsafe.Pointer(st.ptr), uintptr(st.len), s)
-	}
-	if t.tflag&abiTFlagRegularMemory != 0 {
-		if direct {
-			v := data
-			return wyHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
-		}
-		return wyHash(data, t.size, s)
-	}
-	if t.equal == nil {
-		panicUnhashable(t)
-	}
-	return s
-}
-
-func interhash(p unsafe.Pointer, seed uintptr) uintptr {
-	if p == nil {
-		return seed
-	}
-	a := (*ifaceWord)(p)
-	if a.tab == nil {
-		return seed
-	}
-	t := (*llgoITab)(a.tab).typ
-	return ifaceHashValue(t, a.data, seed)
-}
-
-//go:linkname nilinterhash runtime.nilinterhash
-func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
-	if p == nil {
-		return seed
-	}
-	a := (*ifaceWord)(p)
-	if a.tab == nil {
-		return seed
-	}
-	return ifaceHashValue((*llgoRType)(a.tab), a.data, seed)
 }

@@ -1,0 +1,348 @@
+//go:build llgo
+
+package runtime
+
+import "unsafe"
+
+// Pure-Go equality and structural hashing routines matching GOROOT runtime/alg.go
+// and internal/reflectdata *funcval calling conventions.
+
+//go:nosplit
+func memequal(a, b unsafe.Pointer, sz uintptr) bool {
+	if sz == 0 || a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	const wordSize = unsafe.Sizeof(uintptr(0))
+	var i uintptr
+	for ; i+wordSize <= sz; i += wordSize {
+		if *(*uintptr)(unsafe.Add(a, i)) != *(*uintptr)(unsafe.Add(b, i)) {
+			return false
+		}
+	}
+	for ; i < sz; i++ {
+		if *(*byte)(unsafe.Add(a, i)) != *(*byte)(unsafe.Add(b, i)) {
+			return false
+		}
+	}
+	return true
+}
+
+func strequal(a, b unsafe.Pointer) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	sa := (*llgoString)(a)
+	sb := (*llgoString)(b)
+	if sa.len != sb.len {
+		return false
+	}
+	return sa.len <= 0 || memequal(unsafe.Pointer(sa.ptr), unsafe.Pointer(sb.ptr), uintptr(sa.len))
+}
+
+func strequalVal(xPtr unsafe.Pointer, xLen int, yPtr unsafe.Pointer, yLen int) bool {
+	if xLen != yLen {
+		return false
+	}
+	return xLen <= 0 || memequal(xPtr, yPtr, uintptr(xLen))
+}
+
+//go:nosplit
+func rtypeIsDirectIface(t *rtABIType) bool {
+	return (t.kind&abiKindDirectIface) != 0 || (t.tflag&abiTFlagDirectIface) != 0
+}
+
+func rtKindName(kind uint8) string {
+	switch kind {
+	case abiKindSlice:
+		return "slice"
+	case abiKindMap:
+		return "map"
+	case abiKindFunc:
+		return "func"
+	case abiKindArray:
+		return "array"
+	case abiKindStruct:
+		return "struct"
+	case abiKindInterface:
+		return "interface"
+	default:
+		return "<unknown>"
+	}
+}
+
+func rtPanicTypeLabel(t *rtABIType) string {
+	if t == nil {
+		return "<unknown>"
+	}
+	if s := rtTypeName(t); s != "" {
+		return s
+	}
+	return rtKindName(t.kind & abiKindMask)
+}
+
+func panicUncomparable(t *rtABIType) {
+	rtFatalWrite("panic: runtime error: comparing uncomparable type ")
+	rtFatalWrite(rtPanicTypeLabel(t))
+	rtFatalWrite("\n")
+	osExit(2)
+}
+
+func panicUnhashable(t *rtABIType) {
+	rtFatalWrite("panic: runtime error: hash of unhashable type ")
+	rtFatalWrite(rtPanicTypeLabel(t))
+	rtFatalWrite("\n")
+	osExit(2)
+}
+
+func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer) bool {
+	if ta != tb {
+		return false
+	}
+	if ta == nil {
+		return true
+	}
+	direct := rtypeIsDirectIface(ta)
+	if ta.equal != nil {
+		if direct {
+			return da == db
+		}
+		return ta.equal(da, db)
+	}
+	kind := ta.kind & abiKindMask
+	switch kind {
+	case abiKindSlice, abiKindMap, abiKindFunc, abiKindInvalid:
+		panicUncomparable(ta)
+	case abiKindPointer, abiKindChan, abiKindUnsafePtr:
+		return da == db
+	case abiKindFloat32:
+		return da != nil && db != nil && *(*float32)(da) == *(*float32)(db)
+	case abiKindFloat64:
+		return da != nil && db != nil && *(*float64)(da) == *(*float64)(db)
+	case abiKindComplex64:
+		if da == nil || db == nil {
+			return false
+		}
+		ca := (*[2]float32)(da)
+		cb := (*[2]float32)(db)
+		return ca[0] == cb[0] && ca[1] == cb[1]
+	case abiKindComplex128:
+		if da == nil || db == nil {
+			return false
+		}
+		ca := (*[2]float64)(da)
+		cb := (*[2]float64)(db)
+		return ca[0] == cb[0] && ca[1] == cb[1]
+	case abiKindString:
+		return strequal(da, db)
+	}
+	if ta.tflag&abiTFlagRegularMemory != 0 {
+		if direct {
+			return da == db
+		}
+		return da == db || memequal(da, db, ta.size)
+	}
+	panicUncomparable(ta)
+	return false
+}
+
+func interequal(a, b unsafe.Pointer) bool {
+	x := (*ifaceWord)(a)
+	y := (*ifaceWord)(b)
+	var ta, tb *rtABIType
+	if x.tab != nil {
+		ta = (*rtABIITab)(x.tab).typ
+	}
+	if y.tab != nil {
+		tb = (*rtABIITab)(y.tab).typ
+	}
+	return ifaceEq(ta, x.data, tb, y.data)
+}
+
+func nilinterequal(a, b unsafe.Pointer) bool {
+	x := (*ifaceWord)(a)
+	y := (*ifaceWord)(b)
+	return ifaceEq((*rtABIType)(x.tab), x.data, (*rtABIType)(y.tab), y.data)
+}
+
+func interequalVal(xTab, xData, yTab, yData unsafe.Pointer) bool {
+	var ta, tb *rtABIType
+	if xTab != nil {
+		ta = (*rtABIITab)(xTab).typ
+	}
+	if yTab != nil {
+		tb = (*rtABIITab)(yTab).typ
+	}
+	return ifaceEq(ta, xData, tb, yData)
+}
+
+func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
+	return ifaceEq((*rtABIType)(xTyp), xData, (*rtABIType)(yTyp), yData)
+}
+
+// --- Float, Complex, and Structural Type Hashing ---
+
+var nanHashSeq uint64 = 0x9e3779b97f4a7c15
+
+func nextNaNHash(seed uintptr) uintptr {
+	x := nanHashSeq
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	nanHashSeq = x
+	return seed ^ uintptr(x*0x2545f4914f6cdd1d)
+}
+
+func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
+	v := *(*float32)(p)
+	if v == 0 {
+		v = 0
+		return wyHash32(unsafe.Pointer(&v), seed)
+	}
+	if v != v {
+		return nextNaNHash(seed)
+	}
+	return wyHash32(p, seed)
+}
+
+func f64hash(p unsafe.Pointer, seed uintptr) uintptr {
+	v := *(*float64)(p)
+	if v == 0 {
+		v = 0
+		return wyHash64(unsafe.Pointer(&v), seed)
+	}
+	if v != v {
+		return nextNaNHash(seed)
+	}
+	return wyHash64(p, seed)
+}
+
+func c64hash(p unsafe.Pointer, seed uintptr) uintptr {
+	f := (*[2]float32)(p)
+	return f32hash(unsafe.Pointer(&f[1]), f32hash(unsafe.Pointer(&f[0]), seed))
+}
+
+func c128hash(p unsafe.Pointer, seed uintptr) uintptr {
+	f := (*[2]float64)(p)
+	return f64hash(unsafe.Pointer(&f[1]), f64hash(unsafe.Pointer(&f[0]), seed))
+}
+
+func rtHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
+	if p == nil || size == 0 {
+		return h
+	}
+	switch size {
+	case 4:
+		return memhash32(p, h)
+	case 8:
+		return memhash64(p, h)
+	default:
+		return memhash(p, h, size)
+	}
+}
+
+// rtTypeHash mirrors GOROOT runtime/alg.go:typehash using genuine abi.*Type
+// metadata for structs, arrays, interfaces, strings, floats, and regular memory.
+func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
+	if t == nil {
+		return h
+	}
+	if t.tflag&abiTFlagRegularMemory != 0 {
+		return rtHashRegular(p, t.size, h)
+	}
+	kind := t.kind & abiKindMask
+	if (kind >= abiKindBool && kind <= abiKindUintptr) ||
+		kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+		return rtHashRegular(p, t.size, h)
+	}
+	switch kind {
+	case abiKindFloat32:
+		return f32hash(p, h)
+	case abiKindFloat64:
+		return f64hash(p, h)
+	case abiKindComplex64:
+		return c64hash(p, h)
+	case abiKindComplex128:
+		return c128hash(p, h)
+	case abiKindString:
+		return strhash(p, h)
+	case abiKindInterface:
+		it := (*rtABIInterfaceType)(unsafe.Pointer(t))
+		if len(it.methods) == 0 {
+			return nilinterhash(p, h)
+		}
+		return interhash(p, h)
+	case abiKindArray:
+		at := (*rtABIArrayType)(unsafe.Pointer(t))
+		if at.elem == nil {
+			panicUnhashable(t)
+			return 0
+		}
+		for i := uintptr(0); i < at.len; i++ {
+			h = rtTypeHash(at.elem, unsafe.Add(p, i*at.elem.size), h)
+		}
+		return h
+	case abiKindStruct:
+		st := (*rtABIStructType)(unsafe.Pointer(t))
+		for i := range st.fields {
+			f := &st.fields[i]
+			if rtNameIsBlank(f.name) || f.typ == nil {
+				continue
+			}
+			h = rtTypeHash(f.typ, unsafe.Add(p, f.offset), h)
+		}
+		return h
+	default:
+		panicUnhashable(t)
+		return 0
+	}
+}
+
+func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
+	if t == nil {
+		return seed
+	}
+	kind := t.kind & abiKindMask
+	if kind == abiKindSlice || kind == abiKindMap || kind == abiKindFunc || kind == abiKindInvalid {
+		panicUnhashable(t)
+	}
+	if (kind == abiKindStruct || kind == abiKindArray || kind == abiKindVector) &&
+		t.equal == nil && (t.tflag&abiTFlagRegularMemory) == 0 {
+		panicUnhashable(t)
+	}
+	s := seed ^ uintptr(t.hash)
+	if rtypeIsDirectIface(t) {
+		v := data
+		return rtTypeHash(t, unsafe.Pointer(&v), s)
+	}
+	return rtTypeHash(t, data, s)
+}
+
+func interhash(p unsafe.Pointer, seed uintptr) uintptr {
+	if p == nil {
+		return seed
+	}
+	a := (*ifaceWord)(p)
+	if a.tab == nil {
+		return seed
+	}
+	t := (*rtABIITab)(a.tab).typ
+	return ifaceHashValue(t, a.data, seed)
+}
+
+//go:linkname nilinterhash runtime.nilinterhash
+func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
+	if p == nil {
+		return seed
+	}
+	a := (*ifaceWord)(p)
+	if a.tab == nil {
+		return seed
+	}
+	return ifaceHashValue((*rtABIType)(a.tab), a.data, seed)
+}

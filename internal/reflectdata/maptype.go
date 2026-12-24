@@ -1,0 +1,289 @@
+package reflectdata
+
+import (
+	"encoding/binary"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+func needKeyUpdate(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeFloat32, goir.TypeFloat64, goir.TypeComplex64, goir.TypeComplex128, goir.TypeString, goir.TypeInterface:
+		return true
+	case goir.TypeArray, goir.TypeVector:
+		return t.ArrayLen() > 0 && needKeyUpdate(t.Elem())
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			if t.Field(i).Name != "_" && needKeyUpdate(t.FieldType(i)) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type) {
+	ws, cs := e.wordSize, e.abiTypeSize
+	keyT, elemT := t.Key(), t.Elem()
+
+	indirectKey := keyT.Size() > abiMapMaxKeyBytes
+	indirectElem := elemT.Size() > abiMapMaxElemBytes
+
+	storedKeySize, storedKeyAlign := keyT.Size(), max(keyT.Align(), 1)
+	if indirectKey {
+		storedKeySize, storedKeyAlign = ws, ws
+	}
+	storedElemSize, storedElemAlign := elemT.Size(), max(elemT.Align(), 1)
+	if indirectElem {
+		storedElemSize, storedElemAlign = ws, ws
+	}
+
+	// Interleaved slot struct: struct { key storedKey; elem storedElem }.
+	elemOffInSlot := alignUp(storedKeySize, storedElemAlign)
+	slotAlign := max(storedKeyAlign, storedElemAlign)
+	rawSlotEnd := elemOffInSlot + storedElemSize
+	if storedElemSize == 0 && elemOffInSlot > 0 {
+		rawSlotEnd++
+	}
+	slotSize := alignUp(rawSlotEnd, slotAlign)
+
+	// Group struct: struct { ctrl uint64; slots [8]slot }.
+	ctrlAlign := e.i64Align
+	keysOff := alignUp(8, slotAlign)
+	groupAlign := max(ctrlAlign, slotAlign)
+	slotsTotal := abiMapGroupSlots * slotSize
+	rawGroupEnd := keysOff + slotsTotal
+	if slotsTotal == 0 {
+		// Trailing zero-sized slots array after 8-byte ctrl reserves +1 byte
+		// before alignment (matching cmd/compile/internal/reflectdata/map.go).
+		rawGroupEnd++
+	}
+	groupSize := alignUp(rawGroupEnd, groupAlign)
+
+	groupSym := e.emitMapGroupType(
+		mapSym+"$group", keyT, elemT,
+		indirectKey, indirectElem,
+		keysOff, slotSize, elemOffInSlot, groupSize, groupAlign,
+	)
+
+	var hashValSym string
+	if isComparable(keyT) {
+		hashValSym = e.ensureHashFuncVal(keyT)
+	}
+
+	var flags uint32
+	if needKeyUpdate(keyT) {
+		flags |= abiMapNeedKeyUpdate
+	}
+	if algMayPanic(keyT) {
+		flags |= abiMapHashMightPanic
+	}
+	if indirectKey {
+		flags |= abiMapIndirectKey
+	}
+	if indirectElem {
+		flags |= abiMapIndirectElem
+	}
+
+	b.putPtr(cs+0*ws, e.typeSym(keyT))
+	b.putPtr(cs+1*ws, e.typeSym(elemT))
+	b.putPtr(cs+2*ws, groupSym)
+	b.putPtr(cs+3*ws, hashValSym)
+	e.putWord(b.buf[cs+4*ws:cs+5*ws], uint64(groupSize))
+	if e.goMinor >= 27 {
+		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(keysOff))
+		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(slotSize))
+		e.putWord(b.buf[cs+7*ws:cs+8*ws], uint64(keysOff+elemOffInSlot))
+		e.putWord(b.buf[cs+8*ws:cs+9*ws], uint64(slotSize))
+		e.putWord(b.buf[cs+9*ws:cs+10*ws], uint64(elemOffInSlot))
+		binary.LittleEndian.PutUint32(b.buf[cs+10*ws:cs+10*ws+4], flags)
+	} else {
+		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(slotSize))
+		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(elemOffInSlot))
+		binary.LittleEndian.PutUint32(b.buf[cs+7*ws:cs+7*ws+4], flags)
+	}
+}
+
+func (e *emitter) emitMapGroupType(
+	groupSym string,
+	keyT, elemT goir.Type,
+	indirectKey, indirectElem bool,
+	keysOff, slotSize, elemOffInSlot, groupSize, groupAlign int64,
+) string {
+	if e.seenGlobals[groupSym] {
+		return groupSym
+	}
+	ws := e.wordSize
+	var groupPtrBytes int64
+	for i := range abiMapGroupSlots {
+		kOff := keysOff + i*slotSize
+		eOff := kOff + elemOffInSlot
+		if indirectKey {
+			groupPtrBytes = max(groupPtrBytes, kOff+ws)
+		} else if kp := e.ptrBytes(keyT); kp > 0 {
+			groupPtrBytes = max(groupPtrBytes, kOff+kp)
+		}
+		if indirectElem {
+			groupPtrBytes = max(groupPtrBytes, eOff+ws)
+		} else if ep := e.ptrBytes(elemT); ep > 0 {
+			groupPtrBytes = max(groupPtrBytes, eOff+ep)
+		}
+	}
+
+	var gcDataSym string
+	if groupPtrBytes > 0 {
+		nBytes := max(((groupPtrBytes+ws-1)/ws+7)/8, 1)
+		bitmap := make([]byte, nBytes)
+		setWord := func(off int64) {
+			if w := off / ws; w >= 0 && int(w/8) < len(bitmap) {
+				bitmap[w/8] |= 1 << (w % 8)
+			}
+		}
+		for i := range abiMapGroupSlots {
+			kOff := keysOff + i*slotSize
+			eOff := kOff + elemOffInSlot
+			if indirectKey {
+				setWord(kOff)
+			} else {
+				e.markGCBitmap(keyT, kOff, bitmap)
+			}
+			if indirectElem {
+				setWord(eOff)
+			} else {
+				e.markGCBitmap(elemT, eOff, bitmap)
+			}
+		}
+		gcDataSym = groupSym + "$gcdata"
+		e.addGlobalIfNew(lir.Global{
+			Sym: gcDataSym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(bitmap))),
+			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: bitmap,
+		})
+	}
+
+	groupName := "group[" + e.typeDesc(keyT) + "]" + e.typeDesc(elemT)
+	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeStruct))
+	align := uint8(max(groupAlign, 1))
+	b.writeABITypeHeader(
+		groupSize, groupPtrBytes, typeHash32(groupName),
+		0, align, align, goirToABIKind[goir.TypeStruct],
+		"", gcDataSym, groupName, "",
+	)
+	b.finish(groupSym, lir.VisHidden)
+	return groupSym
+}
+
+func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
+	desc := "[]" + e.typeDesc(elem)
+	sym := "rtti.type." + keyFromHintDesc(goir.TypeSlice.String(), desc)
+	if e.seenGlobals[sym] {
+		return sym
+	}
+	ws, cs := e.wordSize, e.abiTypeSize
+	gcSym := sym + "$gcdata"
+	e.addGlobalIfNew(lir.Global{
+		Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
+	})
+	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeSlice))
+	b.writeABITypeHeader(
+		3*ws, ws, typeHash32(desc),
+		0, uint8(ws), uint8(ws), goirToABIKind[goir.TypeSlice],
+		"", gcSym, desc, "",
+	)
+	b.putPtr(cs, e.typeSym(elem))
+	b.finish(sym, lir.VisDefault)
+	return sym
+}
+
+// ensureMethodMtypDescriptor returns the RTTI symbol for the receiverless
+// abi.FuncType of method signature sigID (dropping Param(0)), synthesizing a
+// LinkOnceODR descriptor if that exact receiverless FuncType is not in pkg.
+func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
+	if sigID == 0 || uint64(sigID) >= uint64(e.pkg.NumTypes()) {
+		return ""
+	}
+	fnSig := e.pkg.Type(sigID)
+	if !fnSig.Valid() || fnSig.Kind() != goir.TypeFunc {
+		return ""
+	}
+	if fnSig.NumParams() == 0 {
+		return e.typeSym(fnSig)
+	}
+	params := make([]goir.Type, fnSig.NumParams()-1)
+	for i := range params {
+		params[i] = fnSig.Param(i + 1)
+	}
+	results := make([]goir.Type, fnSig.NumResults())
+	for i := range results {
+		results[i] = fnSig.Result(i)
+	}
+	desc := encodeCanonicalFuncParts(params, results, fnSig.IsVariadic(), fnSig.CallConv(), nil)
+	if existing, ok := e.unnamedFuncByDesc[desc]; ok {
+		return e.typeSym(existing)
+	}
+	sym := "rtti.type." + keyFromHintDesc(goir.TypeFunc.String(), desc)
+	if e.seenGlobals[sym] {
+		return sym
+	}
+	if _, exists := e.symCanonical[sym]; exists {
+		return sym
+	}
+	e.symCanonical[sym] = desc
+
+	ws, cs := e.wordSize, e.abiTypeSize
+	var size, ptrData int64
+	var gcSym string
+	isNative := fnSig.CallConv().IsNative()
+	if isNative {
+		size, ptrData = e.addrSize, 0
+	} else {
+		size, ptrData = ws, ws
+		gcSym = sym + "$gcdata"
+		e.addGlobalIfNew(lir.Global{
+			Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
+			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
+		})
+	}
+	var tflag uint8
+	kind := goirToABIKind[goir.TypeFunc]
+	if !isNative {
+		if e.goMinor >= 26 {
+			tflag |= tflagDirectIface
+		} else {
+			kind |= abiKindDirectIface
+		}
+	}
+
+	kindEnd := e.kindDescriptorSize(goir.TypeFunc)
+	fixedEnd := kindEnd + int64(len(params)+len(results))*ws
+	b := newTypeDescBuilder(e, fixedEnd)
+	b.writeABITypeHeader(
+		size, ptrData, typeHash32(desc),
+		tflag, uint8(size), uint8(size), kind,
+		"", gcSym, desc, "",
+	)
+	inCount := uint16(len(params))
+	outCount := uint16(len(results))
+	if fnSig.IsVariadic() {
+		outCount |= 1 << 15
+	}
+	binary.LittleEndian.PutUint16(b.buf[cs:cs+2], inCount)
+	binary.LittleEndian.PutUint16(b.buf[cs+2:cs+4], outCount)
+	pos := kindEnd
+	for _, pt := range params {
+		b.putPtr(pos, e.typeSym(pt))
+		pos += ws
+	}
+	for _, rt := range results {
+		b.putPtr(pos, e.typeSym(rt))
+		pos += ws
+	}
+	b.finish(sym, lir.VisDefault)
+	return sym
+}

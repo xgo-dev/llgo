@@ -31,7 +31,7 @@ import (
 // buildReflectdataMapTestObject compiles a real goir.Package containing map
 // types through reflectdata.Lower and LLVM object codegen, exporting a root
 // pointer table ("fsmaptest.mapDescs") so -O2 retains the LinkOnceODR map RTTI
-// descriptors and synthesized Eq funcvals for external native linking.
+// descriptors and synthesized Eq *funcval globals for external native linking.
 func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *target.Spec) []byte {
 	t.Helper()
 	ws := spec.WordSize()
@@ -53,7 +53,7 @@ func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *targe
 	pkg.Freeze()
 
 	cgu := lir.NewCGU("example.com/fsmaptest", as)
-	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{Target: spec}); err != nil {
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{Target: spec, GoVersion: "go1.27"}); err != nil {
 		t.Fatalf("reflectdata.Lower: %v", err)
 	}
 	ptrT := cgu.AddType(lir.PhysPtr, as, as)
@@ -86,9 +86,9 @@ func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *targe
 }
 
 // TestNativeHostExecutionOfRuntimeFixes compiles the actual LLGo runtime overlay
-// AND real reflectdata-emitted map RTTI descriptors to native machine code on
-// the host (macOS/Linux with clang), links them against a C driver, and executes
-// end-to-end tests verifying every runtime fix at machine-code level.
+// AND real reflectdata-emitted abi.MapType RTTI descriptors to native machine
+// code on the host (macOS/Linux with clang), links them against a C driver, and
+// executes end-to-end tests verifying every runtime fix at machine-code level.
 func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("native execution harness requires darwin or linux host")
@@ -232,6 +232,7 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 const nativeRuntimeHarnessC = `
 #include <fcntl.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,25 +248,46 @@ typedef struct {
 	uint8_t   fieldAlign;
 	uint8_t   kind;
 	void     *equal;
-	void     *hashFn;
 	void     *gcData;
-	const char *name;
-	void     *fields;
-	void     *methods;
-	int32_t   methodCount;
-	int32_t   fieldCount;
-} llgoRType;
+	int32_t   str;
+	int32_t   ptrToThis;
+} abiType;
 
 typedef struct {
-	const char *name;
-	llgoRType  *sig;
-	void       *fn;
-} llgoMethod;
+	int32_t name;
+	int32_t typ;
+} abiImethod;
 
 typedef struct {
-	const char *name;
-	llgoRType  *sig;
-} llgoIMethod;
+	abiType        base;
+	const uint8_t *pkgPath;
+	abiImethod    *methodsData;
+	intptr_t       methodsLen;
+	intptr_t       methodsCap;
+} abiInterfaceType;
+
+typedef struct {
+	abiType        base;
+	const uint8_t *pkgPath;
+	void          *fieldsData;
+	intptr_t       fieldsLen;
+	intptr_t       fieldsCap;
+} abiStructType;
+
+typedef struct {
+	int32_t  pkgPath;
+	uint16_t mcount;
+	uint16_t xcount;
+	uint32_t moff;
+	uint32_t unused;
+} abiUncommonType;
+
+typedef struct {
+	int32_t name;
+	int32_t mtyp;
+	int32_t ifn;
+	int32_t tfn;
+} abiMethod;
 
 typedef struct {
 	void *key;
@@ -299,7 +321,7 @@ extern void *fsmaptestDescs[3] __asm__("__SYM__fsmaptest.mapDescs");
 extern void rt_memmove(void *to, void *from, uintptr_t n) __asm__("__SYM__runtime.memmove");
 extern uint8_t rt_memequal(void *a, void *b, uintptr_t n) __asm__("__SYM__runtime.memequal");
 extern void *rt_assertI2ITab(void *wantInter, uint8_t isEface, void *tab) __asm__("__SYM__runtime.assertI2ITab");
-extern uintptr_t rt_itabCacheSlot(llgoRType *inter, llgoRType *actual) __asm__("__SYM__runtime.itabCacheSlot");
+extern uintptr_t rt_itabCacheSlot(abiInterfaceType *inter, abiType *actual) __asm__("__SYM__runtime.itabCacheSlot");
 extern uint8_t rt_nilinterequalVal(void *xTyp, void *xData, void *yTyp, void *yData) __asm__("__SYM__runtime.nilinterequalVal");
 extern void *rt_makemap(void *t, intptr_t hint, void *m) __asm__("__SYM__runtime.makemap");
 extern void *rt_mapassign(void *t, void *m, void *key) __asm__("__SYM__runtime.mapassign");
@@ -324,6 +346,13 @@ static void dummy_fn(void) {}
 static void die(const char *msg) {
 	fprintf(stderr, "FAIL: %s\n", msg);
 	exit(1);
+}
+
+static void encode_abi_name(uint8_t *dst, const char *s, uint8_t exported) {
+	size_t n = strlen(s);
+	dst[0] = exported ? 1 : 0;
+	dst[1] = (uint8_t)n;
+	memcpy(dst + 2, s, n);
 }
 
 static void test_memmove_memequal(void) {
@@ -371,40 +400,88 @@ static void test_fcntl_variadic(void) {
 }
 
 static void test_iface_itab_and_eq(void) {
-	llgoRType sigWant   = {.hash = 101, .kind = 19, .name = "func(int)->(string)"};
-	llgoRType sigRecvOk = {.hash = 202, .kind = 19, .name = "func(N(\"pkg.T\"),int)->(string)"};
-	llgoRType sigWrong  = {.hash = 303, .kind = 19, .name = "func(N(\"pkg.T\"),int)->(int)"};
+	typedef struct { abiType base; uint8_t strBuf[64]; } namedType;
+	namedType sigWant = {{.hash = 101, .kind = 19}};
+	encode_abi_name(sigWant.strBuf, "func(int)->(string)", 0);
+	sigWant.base.str = (int32_t)offsetof(namedType, strBuf);
 
-	llgoIMethod im = {.name = "Foo", .sig = &sigWant};
-	llgoRType inter = {.kind = 20, .name = "pkg.I", .methods = &im, .methodCount = 1};
+	namedType sigRecvOk = {{.hash = 202, .kind = 19}};
+	encode_abi_name(sigRecvOk.strBuf, "func(N(\"pkg.T\"),int)->(string)", 0);
+	sigRecvOk.base.str = (int32_t)offsetof(namedType, strBuf);
 
-	llgoMethod cmOk = {.name = "Foo", .sig = &sigRecvOk, .fn = (void*)&dummy_fn};
-	llgoRType concreteOk = {.hash = 777, .kind = 25, .name = "pkg.T", .methods = &cmOk, .methodCount = 1};
+	namedType sigWrong = {{.hash = 303, .kind = 19}};
+	encode_abi_name(sigWrong.strBuf, "func(N(\"pkg.T\"),int)->(int)", 0);
+	sigWrong.base.str = (int32_t)offsetof(namedType, strBuf);
 
-	llgoMethod cmSame = {.name = "Foo", .sig = &sigWant, .fn = (void*)&dummy_fn};
-	llgoRType concreteSame = {.hash = 778, .kind = 25, .name = "pkg.Same", .methods = &cmSame, .methodCount = 1};
+	typedef struct {
+		abiInterfaceType inter;
+		abiImethod       im[1];
+		void            *sigSlot;
+		uint8_t          mName[16];
+	} interDesc;
+	interDesc inter = {0};
+	inter.inter.base.kind = 20;
+	inter.inter.methodsData = inter.im;
+	inter.inter.methodsLen = 1;
+	inter.inter.methodsCap = 1;
+	inter.sigSlot = &sigWant.base;
+	encode_abi_name(inter.mName, "Foo", 1);
+	inter.im[0].name = (int32_t)offsetof(interDesc, mName);
+	inter.im[0].typ  = (1 << 29) | (int32_t)offsetof(interDesc, sigSlot);
 
-	llgoMethod cmBad = {.name = "Foo", .sig = &sigWrong, .fn = (void*)&dummy_fn};
-	llgoRType concreteBad = {.hash = 888, .kind = 25, .name = "pkg.Bad", .methods = &cmBad, .methodCount = 1};
+	interDesc interNilSig = inter;
+	interNilSig.inter.methodsData = interNilSig.im;
+	interNilSig.sigSlot = NULL;
+
+	typedef struct {
+		abiStructType   st;
+		abiUncommonType ut;
+		abiMethod       methods[1];
+		void           *sigSlot;
+		void           *fnSlot;
+		uint8_t         mName[16];
+	} concDesc;
+
+	concDesc concreteOk = {0};
+	concreteOk.st.base.hash = 777;
+	concreteOk.st.base.tflag = (1 << 0); // TFlagUncommon
+	concreteOk.st.base.kind = 25;
+	concreteOk.ut.mcount = 1;
+	concreteOk.ut.xcount = 1;
+	concreteOk.ut.moff = (uint32_t)(offsetof(concDesc, methods) - offsetof(concDesc, ut));
+	concreteOk.sigSlot = &sigRecvOk.base;
+	concreteOk.fnSlot = (void *)&dummy_fn;
+	encode_abi_name(concreteOk.mName, "Foo", 1);
+	concreteOk.methods[0].name = (int32_t)offsetof(concDesc, mName);
+	concreteOk.methods[0].mtyp = (1 << 29) | (int32_t)offsetof(concDesc, sigSlot);
+	concreteOk.methods[0].ifn  = (1 << 29) | (int32_t)offsetof(concDesc, fnSlot);
+	concreteOk.methods[0].tfn  = (1 << 29) | (int32_t)offsetof(concDesc, fnSlot);
+
+	concDesc concreteSame = concreteOk;
+	concreteSame.st.base.hash = 778;
+	concreteSame.sigSlot = &sigWant.base;
+
+	concDesc concreteBad = concreteOk;
+	concreteBad.st.base.hash = 888;
+	concreteBad.sigSlot = &sigWrong.base;
 
 	// Nil signature fail-closed checks: (non-nil, nil), (nil, non-nil), (nil, nil).
-	llgoMethod cmNilSig = {.name = "Foo", .sig = NULL, .fn = (void*)&dummy_fn};
-	llgoRType concreteNilSig = {.hash = 889, .kind = 25, .name = "pkg.NilSig", .methods = &cmNilSig, .methodCount = 1};
-	llgoIMethod imNilSig = {.name = "Foo", .sig = NULL};
-	llgoRType interNilSig = {.kind = 20, .name = "pkg.INilSig", .methods = &imNilSig, .methodCount = 1};
+	concDesc concreteNilSig = concreteOk;
+	concreteNilSig.st.base.hash = 889;
+	concreteNilSig.sigSlot = NULL;
 
-	void *tab1 = rt_assertI2ITab(&inter, 1, &concreteOk);
+	void *tab1 = rt_assertI2ITab(&inter.inter.base, 1, &concreteOk.st.base);
 	if (!tab1) die("assertI2ITab failed on matching receiver-prefixed sig");
-	if (rt_assertI2ITab(&inter, 1, &concreteOk) != tab1) die("assertI2ITab did not cache itab");
-	if (!rt_assertI2ITab(&inter, 1, &concreteSame)) die("assertI2ITab failed on identical sig ptr");
-	if (rt_assertI2ITab(&inter, 1, &concreteBad) != NULL) die("assertI2ITab matched mismatched signature");
-	if (rt_assertI2ITab(&inter, 1, &concreteNilSig) != NULL) die("methodSigMatches failed open for nil cmSig");
-	if (rt_assertI2ITab(&interNilSig, 1, &concreteOk) != NULL) die("methodSigMatches failed open for nil imSig");
-	if (rt_assertI2ITab(&interNilSig, 1, &concreteNilSig) != NULL) die("methodSigMatches failed open for both nil sigs");
+	if (rt_assertI2ITab(&inter.inter.base, 1, &concreteOk.st.base) != tab1) die("assertI2ITab did not cache itab");
+	if (!rt_assertI2ITab(&inter.inter.base, 1, &concreteSame.st.base)) die("assertI2ITab failed on identical sig ptr");
+	if (rt_assertI2ITab(&inter.inter.base, 1, &concreteBad.st.base) != NULL) die("assertI2ITab matched mismatched signature");
+	if (rt_assertI2ITab(&inter.inter.base, 1, &concreteNilSig.st.base) != NULL) die("methodSigMatches failed open for nil cmSig");
+	if (rt_assertI2ITab(&interNilSig.inter.base, 1, &concreteOk.st.base) != NULL) die("methodSigMatches failed open for nil imSig");
+	if (rt_assertI2ITab(&interNilSig.inter.base, 1, &concreteNilSig.st.base) != NULL) die("methodSigMatches failed open for both nil sigs");
 
-	// itabCacheSlot distribution across aligned llgoRType pointers (non-multiples of 8).
-	llgoRType inters[16] = {0};
-	llgoRType types[16] = {0};
+	// itabCacheSlot distribution across aligned abiInterfaceType / abiType pointers.
+	abiInterfaceType inters[16] = {0};
+	abiType types[16] = {0};
 	uint8_t seenBucket[256] = {0};
 	uint8_t seenMod8[8] = {0};
 	int nonMult8 = 0;
@@ -424,12 +501,12 @@ static void test_iface_itab_and_eq(void) {
 	if (distinctMod8 != 8 || nonMult8 == 0) die("itabCacheSlot low 3 bits lack entropy");
 	if (distinctBuckets < 128) die("itabCacheSlot poor bucket distribution");
 
-	llgoRType intType = {.size = 8, .tflag = (1 << 3), .kind = 6, .name = "int64"};
+	abiType intType = {.size = 8, .tflag = (1 << 3), .kind = 6};
 	int64_t x = 42, y = 42, z = 99;
 	if (!rt_nilinterequalVal(&intType, &x, &intType, &y)) die("ifaceEq regular memory equal failed");
 	if (rt_nilinterequalVal(&intType, &x, &intType, &z)) die("ifaceEq regular memory unequal failed");
 
-	llgoRType f64Type = {.size = 8, .tflag = 0, .kind = 14, .name = "float64"};
+	abiType f64Type = {.size = 8, .tflag = 0, .kind = 14};
 	double nanVal = NAN;
 	if (rt_nilinterequalVal(&f64Type, &nanVal, &f64Type, &nanVal)) die("ifaceEq NaN==NaN must be false");
 }
@@ -465,7 +542,7 @@ static void test_freestanding_maps_real_reflectdata(void) {
 	if (iterCount != 20) die("mapiter count != 20");
 
 	// 2. Real reflectdata-emitted map[struct{Label string; ID int64}][2]int64
-	// exercises synthesized rtti.eq.*$fval calling runtime.strequal.
+	// exercises synthesized rtti.eqval.* calling runtime.strequal.
 	void *cm = rt_makemap(rttiCompMap, 0, NULL);
 	char cbuf1[16], cbuf2[16];
 	strcpy(cbuf1, "composite");
@@ -547,7 +624,7 @@ static void test_wyhash_lengths(void) {
 }
 
 static void test_slice_growth(void) {
-	llgoRType elemT = {.size = 8};
+	abiType elemT = {.size = 8};
 	int64_t *p = (int64_t*)rt_makeslice(&elemT, 2, 2);
 	p[0] = 11;
 	p[1] = 22;
@@ -568,13 +645,15 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (strcmp(mode, "uncomparable_eq") == 0) {
-		llgoRType sliceType = {.size = 24, .kind = 23, .name = "[]int"};
+		struct { abiType base; uint8_t strBuf[16]; } sliceType = {{.size = 24, .kind = 23}};
+		encode_abi_name(sliceType.strBuf, "[]int", 0);
+		sliceType.base.str = (int32_t)offsetof(typeof(sliceType), strBuf);
 		uint8_t dummy[24] = {0};
-		(void)rt_nilinterequalVal(&sliceType, dummy, &sliceType, dummy);
+		(void)rt_nilinterequalVal(&sliceType.base, dummy, &sliceType.base, dummy);
 		return 0;
 	}
 	if (strcmp(mode, "makeslice_overflow") == 0) {
-		llgoRType elemT = {.size = 8};
+		abiType elemT = {.size = 8};
 		(void)rt_makeslice(&elemT, 0, INTPTR_MAX);
 		return 0;
 	}
