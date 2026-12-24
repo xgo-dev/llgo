@@ -46,13 +46,23 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 
-		// Interfaces & Closures
+		// Interfaces, Equality, Hashing & Closures
 		{Name: "convT", Category: "iface_closure"},
 		{Name: "assertI2ITab", Category: "iface_closure"},
 		{Name: "assertI2TCheck", Category: "iface_closure"},
 		{Name: "itabType", Category: "iface_closure"},
+		{Name: "memequal", Category: "iface_closure"},
+		{Name: "strequal", Category: "iface_closure"},
+		{Name: "interequal", Category: "iface_closure"},
+		{Name: "nilinterequal", Category: "iface_closure"},
 		{Name: "interequalVal", Category: "iface_closure"},
 		{Name: "nilinterequalVal", Category: "iface_closure"},
+		{Name: "f32hash", Category: "iface_closure"},
+		{Name: "f64hash", Category: "iface_closure"},
+		{Name: "c64hash", Category: "iface_closure"},
+		{Name: "c128hash", Category: "iface_closure"},
+		{Name: "interhash", Category: "iface_closure"},
+		{Name: "nilinterhash", Category: "iface_closure"},
 		{Name: "makeClosure", Category: "iface_closure"},
 		{Name: "getClosureCtx", Category: "iface_closure"},
 		{Name: "setClosureCtx", Category: "iface_closure"},
@@ -66,7 +76,8 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "slicebytetostring", Category: "slice_str"},
 		{Name: "intstring", Category: "slice_str"},
 		{Name: "strequalVal", Category: "slice_str"},
-		{Name: "decoderune", Category: "slice_str"},
+		{Name: "decoderuneAt", Category: "slice_str"},
+		{Name: "writeStdout", Category: "slice_str"},
 
 		// SwissMap Bridge (delegating to unmodified GOROOT internal/runtime/maps)
 		{Name: "makemap", Category: "map"},

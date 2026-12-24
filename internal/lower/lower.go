@@ -118,7 +118,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		// Stage 6.4: precise-shadow GC lowering (liveness.Analyze + cold-branch
 		// shrink-wrapping) and single-dominating TLS hoisting.
 		if fnIdx >= 0 && meta != nil {
-			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, opts.GCCaps, opts.Cache); err != nil {
+			fnCaps := opts.GCCaps
+			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
+				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
+				// gcPop, gcAlloc*) must never recursively push shadow frames.
+				fnCaps.NeedsShadowRoots = false
+			}
+			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, fnCaps, opts.Cache); err != nil {
 				return nil, err
 			}
 		}

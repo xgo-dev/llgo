@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	gotypes "go/types"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,12 +12,35 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/opt"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
 
 func hostTarget() *target.Spec {
-	return &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		return &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
+	}
+	return spec
+}
+
+func resolveSpec(t *testing.T, goos, goarch string) *target.Spec {
+	t.Helper()
+	spec, err := target.Resolve(goos, goarch, "")
+	if err != nil {
+		return &target.Spec{GOOS: goos, GOARCH: goarch}
+	}
+	return spec
 }
 
 func TestOverlaidPackagesAndGoVersionFloor(t *testing.T) {
@@ -78,44 +102,44 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 	cases := []check{
 		{
 			goos: "darwin", goarch: "arm64", minor: 24,
-			wantFiles:   []string{"target_consts.go", "core.go", "abi_compiler.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
-			forbidFiles: []string{"freestanding.go", "compat_map_go126.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			wantFiles:   []string{"target_consts.go", "os_darwin.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
+			forbidFiles: []string{"freestanding.go", "os_linux.go", "os_windows.go", "compat_map_go126.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash64.go"},
 		},
 		{
 			goos: "linux", goarch: "386", minor: 25,
-			wantFiles:   []string{"compat_map_go124.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
-			forbidFiles: []string{"compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_syscall_pre126.go"},
+			wantFiles:   []string{"os_linux.go", "os_linux_386.go", "alloc.go", "sched.go", "compat_map_go124.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
+			forbidFiles: []string{"os_darwin.go", "os_linux_amd64.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_syscall_pre126.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash32.go"},
 		},
 		{
 			goos: "darwin", goarch: "arm64", minor: 26,
-			wantFiles:   []string{"compat_map_go126.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
+			wantFiles:   []string{"os_darwin.go", "compat_map_go126.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
 			forbidFiles: []string{"compat_map_go124.go", "compat_map_go127.go", "compat_syscall_pre126.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash64.go"},
 		},
 		{
 			goos: "linux", goarch: "amd64", minor: 27,
-			wantFiles:   []string{"compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
-			forbidFiles: []string{"compat_map_go124.go", "compat_map_go126.go", "compat_utf8_pre127.go"},
+			wantFiles:   []string{"os_linux.go", "os_linux_amd64.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			forbidFiles: []string{"os_darwin.go", "compat_map_go124.go", "compat_map_go126.go", "compat_utf8_pre127.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go"},
 		},
 		{
 			goos: "windows", goarch: "amd64", minor: 27,
-			wantFiles:   []string{"core.go", "abi_compiler.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
-			forbidFiles: []string{"freestanding.go", "compat_syscall_pre126.go"},
+			wantFiles:   []string{"os_windows.go", "alloc.go", "sched.go", "core.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			forbidFiles: []string{"freestanding.go", "os_darwin.go", "os_linux.go", "compat_syscall_pre126.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go"},
 		},
 		{
 			goos: "wasip1", goarch: "wasm", minor: 27,
-			wantFiles:    []string{"target_consts.go", "freestanding.go"},
-			forbidFiles:  []string{"core.go", "map_swiss.go", "stdlib_hooks.go"},
+			wantFiles:    []string{"target_consts.go", "os_wasip1.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "freestanding.go"},
+			forbidFiles:  []string{"core.go", "map_swiss.go", "stdlib_hooks.go", "os_darwin.go", "os_linux.go"},
 			freestanding: true,
 		},
 		{
 			goos: "js", goarch: "wasm", minor: 24,
-			wantFiles:    []string{"target_consts.go", "freestanding.go"},
-			forbidFiles:  []string{"core.go", "map_swiss.go"},
+			wantFiles:    []string{"target_consts.go", "os_freestanding_other.go", "alloc.go", "sched.go", "freestanding.go"},
+			forbidFiles:  []string{"core.go", "map_swiss.go", "os_wasip1.go"},
 			freestanding: true,
 		},
 	}
@@ -171,20 +195,260 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 			t.Fatalf("%s/%s go1.%d: ReusedGOROOT=%v, want %v", tc.goos, tc.goarch, tc.minor, ps.ReusedGOROOT, tc.wantReused)
 		}
 	}
+}
 
-	// Verify plugin and runtime/cgo overlays parse cleanly as well.
-	for _, pkg := range []string{"plugin", "runtime/cgo"} {
-		ps, err := overlay.Resolve(pkg, overlay.Config{Target: hostTarget(), GoMinor: 27})
-		if err != nil {
-			t.Fatalf("Resolve(%q): %v", pkg, err)
+// TestDirectiveAndLinknameAuditAllTargets enforces that EVERY embedded overlay
+// file across all 3 overlaid packages, all target OS/arch pairs, and Go 1.24-1.27:
+//  1. Passes directive.ParseFile with ZERO diagnostics (catching invalid llgo.* targets).
+//  2. Uses ZERO libc C.* calls on Linux (direct llgo.syscall only), Windows (stdcall.* only),
+//     and Wasm (//go:wasmimport only).
+//  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
+func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
+	darwinAllowedC := map[string]bool{
+		"write": true, "mmap": true, "munmap": true, "clock_gettime": true,
+		"getentropy": true, "_exit": true, "nanosleep": true, "sched_yield": true,
+		"fcntl": true, "sysconf": true, "dlopen": true, "dlsym": true, "dlerror": true,
+	}
+
+	targets := []struct {
+		goos, goarch string
+		wantSyscall  bool
+		wantStdcall  bool
+		wantWasmImp  bool
+		allowLibSysC bool
+	}{
+		{"darwin", "arm64", false, false, false, true},
+		{"darwin", "amd64", false, false, false, true},
+		{"linux", "amd64", true, false, false, false},
+		{"linux", "arm64", true, false, false, false},
+		{"linux", "386", true, false, false, false},
+		{"linux", "arm", true, false, false, false},
+		{"windows", "amd64", false, true, false, false},
+		{"wasip1", "wasm", false, false, true, false},
+		{"js", "wasm", false, false, false, false},
+	}
+
+	for _, tc := range targets {
+		spec := resolveSpec(t, tc.goos, tc.goarch)
+		for _, minor := range []int{24, 25, 26, 27} {
+			var sawSyscall, sawStdcall, sawWasmImp bool
+			for _, pkgPath := range overlay.OverlaidPackages {
+				ps, err := overlay.Resolve(pkgPath, overlay.Config{Target: spec, GoMinor: minor})
+				if err != nil {
+					t.Fatalf("Resolve(%s, %s/%s go1.%d): %v", pkgPath, tc.goos, tc.goarch, minor, err)
+				}
+				scope := directive.ScopeStdPatch
+				if pkgPath == "runtime" {
+					scope = directive.ScopeRuntime
+				}
+				fset := token.NewFileSet()
+				for _, sf := range ps.Sources {
+					file, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
+					if perr != nil {
+						t.Fatalf("parse %s/%s: %v", pkgPath, sf.Name, perr)
+					}
+					fd := directive.ParseFile(fset, file, tc.goos, tc.goarch, scope)
+					if ds := fd.Diagnostics(); len(ds) != 0 {
+						t.Fatalf("%s/%s (%s/%s go1.%d) directive errors: %v", pkgPath, sf.Name, tc.goos, tc.goarch, minor, ds)
+					}
+					for _, d := range fd.All() {
+						if d.Kind == directive.KindGoWasmImport {
+							sawWasmImp = true
+						}
+						if !d.IsLink() {
+							continue
+						}
+						switch d.LinkOrigin {
+						case directive.LinkOriginLLGo:
+							if d.Builtin == directive.BuiltinSyscall {
+								sawSyscall = true
+							}
+						case directive.LinkOriginStdcall:
+							sawStdcall = true
+							if tc.goos != "windows" {
+								t.Fatalf("%s/%s on %s/%s used stdcall.%s", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
+							}
+						case directive.LinkOriginC:
+							if pkgPath == "plugin" && (tc.goos == "linux" || tc.goos == "darwin") {
+								if d.LinkTarget != "dlopen" && d.LinkTarget != "dlsym" && d.LinkTarget != "dlerror" {
+									t.Fatalf("plugin on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+								}
+								continue
+							}
+							if !tc.allowLibSysC {
+								t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
+							}
+							if !darwinAllowedC[d.LinkTarget] {
+								t.Fatalf("darwin %s/%s used non-allowlisted C symbol %q", pkgPath, sf.Name, d.LinkTarget)
+							}
+						}
+					}
+				}
+			}
+			if tc.wantSyscall && !sawSyscall {
+				t.Fatalf("%s/%s go1.%d: expected direct llgo.syscall linkname", tc.goos, tc.goarch, minor)
+			}
+			if tc.wantStdcall && !sawStdcall {
+				t.Fatalf("%s/%s go1.%d: expected direct stdcall.* linkname", tc.goos, tc.goarch, minor)
+			}
+			if tc.wantWasmImp && !sawWasmImp {
+				t.Fatalf("%s/%s go1.%d: expected //go:wasmimport directive", tc.goos, tc.goarch, minor)
+			}
 		}
-		if len(ps.Sources) != 1 {
-			t.Fatalf("Resolve(%q): expected 1 file, got %d", pkg, len(ps.Sources))
-		}
-		fset := token.NewFileSet()
-		if _, err := parser.ParseFile(fset, ps.Sources[0].Name, ps.Sources[0].Src, parser.ParseComments); err != nil {
-			t.Fatalf("parse %s: %v", pkg, err)
-		}
+	}
+}
+
+// TestCompilePureGoRuntimeThroughAll7Stages compiles the standalone pure-Go
+// runtime overlay (zero C files, zero GOROOT stdlib deps beyond "unsafe")
+// through Stage 1 (directive + types.Check) -> Stage 2 (goir.Build) ->
+// Stage 3 (ipa.Analyze) -> Stage 4 (opt.Run) -> Stage 5 (coro.Lower) ->
+// Stage 6 (lower.Run) -> Stage 7 (llvm.EmitIR + real host clang object codegen)
+// across darwin/arm64 (libSystem), linux/amd64 (inline syscall), linux/arm64
+// (inline svc #0), windows/amd64 (stdcall), and wasip1/wasm (wasmimport).
+func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+
+	matrix := []struct {
+		goos, goarch string
+		wantIR       []string
+		forbidIR     []string
+	}{
+		{
+			goos: "darwin", goarch: "arm64",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.makeslice"`, `@"runtime.printfloat"`, `@__llgo_cfence_safe_token`, `@mmap(`, `@write(`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@calloc(`, `@fprintf(`},
+		},
+		{
+			goos: "linux", goarch: "amd64",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "syscall"`, `={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+		},
+		{
+			goos: "linux", goarch: "arm64",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "svc #0"`, `={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+		},
+		{
+			goos: "linux", goarch: "386",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "int $$0x80"`, `={eax},{eax},{ebx},{ecx},{edx},{esi},{edi}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+		},
+		{
+			goos: "windows", goarch: "amd64",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@VirtualAlloc(`, `@WriteFile(`, `@ExitProcess(`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`},
+		},
+		{
+			goos: "wasip1", goarch: "wasm",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"wasi_snapshot_preview1.fd_write"`, `@"wasi_snapshot_preview1.proc_exit"`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`},
+		},
+	}
+
+	for _, tc := range matrix {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			ps, err := overlay.Resolve("runtime", overlay.Config{
+				Target:       spec,
+				GoMinor:      27,
+				Freestanding: true,
+			})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+
+			fset := token.NewFileSet()
+			astFiles := make([]*ast.File, 0, len(ps.Sources))
+			fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
+			for _, sf := range ps.Sources {
+				f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
+				if perr != nil {
+					t.Fatalf("parse %s: %v", sf.Name, perr)
+				}
+				fd := directive.ParseFile(fset, f, tc.goos, tc.goarch, directive.ScopeRuntime)
+				if ds := fd.Diagnostics(); len(ds) != 0 {
+					t.Fatalf("directive errors in %s: %v", sf.Name, ds)
+				}
+				astFiles = append(astFiles, f)
+				fileDirs = append(fileDirs, fd)
+			}
+
+			info := &gotypes.Info{
+				Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+				Defs:       make(map[*ast.Ident]gotypes.Object),
+				Uses:       make(map[*ast.Ident]gotypes.Object),
+				Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+				Scopes:     make(map[ast.Node]*gotypes.Scope),
+				Implicits:  make(map[ast.Node]gotypes.Object),
+				Instances:  make(map[*ast.Ident]gotypes.Instance),
+			}
+			tcfg := &types.Config{
+				Target:    spec,
+				Scope:     directive.ScopeRuntime,
+				GoVersion: "go1.27",
+			}
+			tpkg, err := tcfg.Check(fset, "runtime", astFiles, fileDirs, info)
+			if err != nil {
+				t.Fatalf("types.Check(runtime) failed: %v", err)
+			}
+
+			goPkg, err := goir.BuildPackage(goir.BuildConfig{
+				Dirs:   fileDirs,
+				GOOS:   tc.goos,
+				GOARCH: tc.goarch,
+				Scope:  directive.ScopeRuntime,
+			}, tpkg, fset, astFiles, info)
+			if err != nil {
+				t.Fatalf("goir.BuildPackage(runtime): %v", err)
+			}
+
+			facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
+			optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
+			if err != nil {
+				t.Fatalf("opt.Run(runtime): %v", err)
+			}
+			coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
+			if err != nil {
+				t.Fatalf("coro.Lower(runtime): %v", err)
+			}
+			cgu, err := lower.Run(coroPkg, facts, lower.Options{
+				Target: spec,
+				GCCaps: gc.ProfilePrecise.Caps(),
+			})
+			if err != nil {
+				t.Fatalf("lower.Run(runtime): %v", err)
+			}
+
+			emitObj := be.ClangPath() != "" && tc.goos == runtime.GOOS && tc.goarch == runtime.GOARCH
+			out, err := be.CompileCGU(cgu, backend.Options{
+				Target:     spec,
+				OptLevel:   backend.OptO2,
+				EmitIR:     true,
+				EmitObject: emitObj,
+			})
+			if err != nil {
+				t.Fatalf("llvm.CompileCGU(runtime): %v", err)
+			}
+			for _, w := range tc.wantIR {
+				if !strings.Contains(out.IR, w) {
+					t.Fatalf("LLVM IR missing %q", w)
+				}
+			}
+			for _, f := range tc.forbidIR {
+				if strings.Contains(out.IR, f) {
+					t.Fatalf("LLVM IR contains forbidden symbol %q", f)
+				}
+			}
+			if emitObj && len(out.Object) == 0 {
+				t.Fatal("expected non-empty native runtime.o compiled by host clang")
+			}
+			t.Logf("%s/%s: pure-Go runtime compiled cleanly (funcs=%d, globals=%d, ir=%d B, obj=%d B)",
+				tc.goos, tc.goarch, len(cgu.Funcs), len(cgu.Globals), len(out.IR), len(out.Object))
+		})
 	}
 }
 
@@ -194,7 +458,6 @@ func TestAuditLinknamesAgainstHostGOROOT(t *testing.T) {
 		t.Skip("runtime.GOROOT() is empty")
 	}
 
-	// Native targets against live host GOROOT (1.24+).
 	for _, spec := range []*target.Spec{
 		{GOOS: "darwin", GOARCH: "arm64"},
 		{GOOS: "linux", GOARCH: "amd64"},
@@ -207,7 +470,7 @@ func TestAuditLinknamesAgainstHostGOROOT(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AuditLinknames(%s/%s): %v", spec.GOOS, spec.GOARCH, err)
 		}
-		if rep.CompilerABITotal < 65 {
+		if rep.CompilerABITotal < 75 {
 			t.Fatalf("unexpectedly small CompilerABITotal=%d", rep.CompilerABITotal)
 		}
 		if len(rep.MissingCompilerABI) > 0 {
@@ -228,7 +491,6 @@ func TestAuditLinknamesAgainstHostGOROOT(t *testing.T) {
 			len(rep.GOROOTRuntimePulls), len(rep.OptionalRuntimePulls), len(rep.GOROOTRuntimePushes))
 	}
 
-	// Freestanding Wasm target must cover 100% of compiler ABI symbols.
 	wasmRep, err := overlay.AuditLinknames(overlay.Config{
 		Target:  &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
 		GoMinor: 27,
@@ -246,7 +508,6 @@ func TestAuditLinknamesDetectsMissingPullInSyntheticGOROOT(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "VERSION"), []byte("go1.27.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Populate minimal reused pure-Go runtime files.
 	rtDir := filepath.Join(tmp, "src", "runtime")
 	if err := os.MkdirAll(rtDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -260,7 +521,6 @@ func TestAuditLinknamesDetectsMissingPullInSyntheticGOROOT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a synthetic stdlib package pulling an unimplemented runtime symbol.
 	fakePkg := filepath.Join(tmp, "src", "fake", "futurepkg")
 	if err := os.MkdirAll(fakePkg, 0o755); err != nil {
 		t.Fatal(err)
@@ -302,7 +562,6 @@ func TestBuildOverlayMap(t *testing.T) {
 		t.Fatalf("BuildOverlayMap: %v", err)
 	}
 
-	// Non-reused GOROOT runtime/plugin/runtime_cgo files must be deleted (nil bytes).
 	procPath := filepath.Join(goroot, "src", "runtime", "proc.go")
 	if body, exists := ov[procPath]; !exists || body != nil {
 		t.Fatalf("expected %s to be marked deleted (nil) in overlay map, exists=%v len=%d", procPath, exists, len(body))
@@ -312,7 +571,6 @@ func TestBuildOverlayMap(t *testing.T) {
 		t.Fatalf("expected %s to be marked deleted (nil) in overlay map, exists=%v", cgoPath, exists)
 	}
 
-	// Reused pure-Go GOROOT files must NOT be deleted.
 	for _, keep := range []string{"complex.go", "float.go", "utf8.go", "alg.go"} {
 		keepPath := filepath.Join(goroot, "src", "runtime", keep)
 		if _, exists := ov[keepPath]; exists {
@@ -320,7 +578,6 @@ func TestBuildOverlayMap(t *testing.T) {
 		}
 	}
 
-	// Every virtual overlay file must parse cleanly and have //go:build stripped.
 	fset := token.NewFileSet()
 	materialized := 0
 	for p, body := range ov {
@@ -335,7 +592,7 @@ func TestBuildOverlayMap(t *testing.T) {
 			t.Fatalf("virtual overlay file %s failed to parse: %v", p, err)
 		}
 	}
-	if materialized < 8 {
-		t.Fatalf("expected at least 8 materialized overlay files across 3 packages, got %d", materialized)
+	if materialized < 10 {
+		t.Fatalf("expected at least 10 materialized overlay files across 3 packages, got %d", materialized)
 	}
 }

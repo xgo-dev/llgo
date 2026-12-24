@@ -1,0 +1,20 @@
+//go:build llgo && linux && !386
+
+package runtime
+
+import "unsafe"
+
+//go:linkname rawSyscall6 llgo.syscall
+func rawSyscall6(num, a1, a2, a3, a4, a5, a6 uintptr) uintptr
+
+//go:nosplit
+func osAllocPages(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return nil
+	}
+	r := rawSyscall6(sysNrMmap, 0, size, linuxProtRead|linuxProtWrite, linuxMapPriv|linuxMapAnon, ^uintptr(0), 0)
+	if linuxSyscallErr(r) {
+		return nil
+	}
+	return unsafe.Pointer(r)
+}

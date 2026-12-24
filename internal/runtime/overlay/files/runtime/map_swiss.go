@@ -68,7 +68,7 @@ func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
 	if t.PtrBytes > 0 {
 		gcWriteBarrierRange(tlsPtr(), dst, t.Size_)
 	}
-	sysMemmove(dst, src, t.Size_)
+	memmove(dst, src, t.Size_)
 }
 
 //go:linkname mapsTypedmemclr internal/runtime/maps.typedmemclr
@@ -79,12 +79,12 @@ func mapsTypedmemclr(t *abi.Type, ptr unsafe.Pointer) {
 	if t.PtrBytes > 0 {
 		gcWriteBarrierRange(tlsPtr(), ptr, t.Size_)
 	}
-	sysMemclr(ptr, t.Size_)
+	memclrNoHeapPointers(ptr, t.Size_)
 }
 
 //go:linkname mapsTypeString internal/runtime/maps.typeString
 func mapsTypeString(t *abi.Type) string {
-	return sysTypeString(unsafe.Pointer(t))
+	return rtTypeString(unsafe.Pointer(t))
 }
 
 // --- Core map entrypoints called by Stage 6 lowering ---

@@ -216,7 +216,8 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if valT.Size() == 0 {
 			return nil
 		}
-		needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() && !fl.stackAllocSet[dstPtr]
+		needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() && !fl.stackAllocSet[dstPtr] &&
+			!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 		if isLargeAggregate(valT) {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
 			if needWB {
@@ -347,7 +348,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerConvert(v)
 
 	case goir.OpBoundsCheck:
-		if v.HasFlag(goir.FlagInBounds) {
+		if v.HasFlag(goir.FlagInBounds) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
 			return nil
 		}
 		args := make([]ssa.ValueID, v.NumArgs())
@@ -358,7 +359,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpSliceBoundsCheck:
-		if v.HasFlag(goir.FlagInBounds) {
+		if v.HasFlag(goir.FlagInBounds) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
 			return nil
 		}
 		args := make([]ssa.ValueID, v.NumArgs())
@@ -369,7 +370,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpNilCheck:
-		if v.HasFlag(goir.FlagNonNil) {
+		if v.HasFlag(goir.FlagNonNil) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
 			return nil
 		}
 		ptr := fl.getVal(v.ArgID(0))
