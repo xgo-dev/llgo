@@ -157,8 +157,6 @@ extern uintptr_t rt_wyHash(void *p, uintptr_t n, uintptr_t seed) __asm__("__SYM_
 extern uintptr_t rt_wyHash32(void *p, uintptr_t seed) __asm__("__SYM__runtime.wyHash32");
 extern uintptr_t rt_wyHash64(void *p, uintptr_t seed) __asm__("__SYM__runtime.wyHash64");
 
-static void dummy_impl_fn(void) {}
-
 // Minimal bridges for GOROOT internal/runtime/maps symbols referenced by
 // compat_map_go127.go when linking runtime_nonfs.o standalone without maps.o.
 void stub_maps_AlgInit(void) __asm__("__SYM__internal/runtime/maps.AlgInit");
@@ -172,6 +170,8 @@ uintptr_t stub_maps_MemHash64(uint64_t k, uintptr_t h) { return rt_wyHash64(&k, 
 uintptr_t stub_maps_StrHash(goString s, uintptr_t h) __asm__("__SYM__internal/runtime/maps.StrHash");
 uintptr_t stub_maps_StrHash(goString s, uintptr_t h) { return rt_wyHash((void*)s.ptr, (uintptr_t)s.len, h); }
 
+static void dummy_impl_fn(void) {}
+
 static void die(const char *msg) {
 	fprintf(stderr, "FAIL: %s\n", msg);
 	exit(1);
@@ -184,7 +184,6 @@ static void run_main_checks(void) {
 	int32_t dynOff = rt_addReflectOff(&dummyTarget);
 	if ((dynOff & (1 << 30)) == 0) die("rtReflectAddOff missing 1<<30 dynamic tag");
 	if (rt_resolveReflectOff(baseBuf, dynOff) != &dummyTarget) die("rtReflectResolveOff dynamic lookup mismatch");
-	// Indirect slot offset (1<<29 | slotOff) must load pointer stored at base + slotOff.
 	*(void **)(baseBuf + 64) = &dummyTarget;
 	if (rt_resolveReflectOff(baseBuf, (1 << 29) | 64) != &dummyTarget) die("rtReflectResolveOff indirect slot mismatch");
 	if (rt_resolveReflectOff(baseBuf, 1) != baseBuf + 1) die("small positive static offset 1 collided with dynamic ID");
@@ -269,10 +268,11 @@ static void run_main_checks(void) {
 		.methodsLen = 0,
 		.methodsCap = 0,
 	};
+	abiType abiStrT = {.size = sizeof(goString), .hash = 0x9999, .kind = 24};
 	goString s1 = {sa, 10}, s2 = {sb, 10}, s3 = {sc, 10};
-	goIface ef1 = {&strT, &s1};
-	goIface ef2 = {&strT, &s2};
-	goIface ef3 = {&strT, &s3};
+	goIface ef1 = {&abiStrT, &s1};
+	goIface ef2 = {&abiStrT, &s2};
+	goIface ef3 = {&abiStrT, &s3};
 	goIface efNil = {NULL, NULL};
 	if (rt_reflectTypehash(&efaceT.base, &efNil, 77) != 77) {
 		die("reflect.typehash nil any != seed");
@@ -291,7 +291,7 @@ static void run_main_checks(void) {
 		.methodsLen = 1,
 		.methodsCap = 1,
 	};
-	abiITab tab = {.inter = &ifaceT, .typ = &strT, .hash = 0x3333};
+	abiITab tab = {.inter = &ifaceT, .typ = &abiStrT, .hash = 0x9999};
 	goIface if1 = {&tab, &s1};
 	goIface if2 = {&tab, &s2};
 	if (rt_reflectTypehash(&ifaceT.base, &if1, 88) != rt_reflectTypehash(&ifaceT.base, &if2, 88)) {
@@ -320,7 +320,7 @@ static void run_main_checks(void) {
 	interDesc.inter.methodsLen = 1;
 	interDesc.inter.methodsCap = 1;
 	interDesc.sigSlot = &sigDesc.base;
-	interDesc.mName[0] = 0x01; // exported
+	interDesc.mName[0] = 0x01;
 	interDesc.mName[1] = 3;
 	interDesc.mName[2] = 'R'; interDesc.mName[3] = 'u'; interDesc.mName[4] = 'n';
 	interDesc.im[0].name = (int32_t)offsetof(typeof(interDesc), mName);
@@ -335,7 +335,7 @@ static void run_main_checks(void) {
 		uint8_t         mName[8];
 	} concDesc = {0};
 	concDesc.st.base.hash = 0x777;
-	concDesc.st.base.tflag = (1 << 0); // TFlagUncommon
+	concDesc.st.base.tflag = (1 << 0);
 	concDesc.st.base.kind = 25;
 	concDesc.ut.mcount = 1;
 	concDesc.ut.xcount = 1;
@@ -351,10 +351,10 @@ static void run_main_checks(void) {
 	concDesc.methods[0].tfn  = (1 << 29) | (int32_t)offsetof(typeof(concDesc), fnSlot);
 
 	int payload = 1234;
-	goIface e2iSrc = {.tab = &concDesc.st.base, .data = &payload};
+	goIface src = {.tab = &concDesc.st.base, .data = &payload};
 	goIface dst1 = {0}, dst2 = {0};
-	rt_reflectIfaceE2I(&interDesc.inter.base, e2iSrc, &dst1);
-	rt_reflectliteIfaceE2I(&interDesc.inter.base, e2iSrc, &dst2);
+	rt_reflectIfaceE2I(&interDesc.inter.base, src, &dst1);
+	rt_reflectliteIfaceE2I(&interDesc.inter.base, src, &dst2);
 	if (dst1.tab == NULL || dst1.tab == &concDesc.st.base) die("reflect.ifaceE2I did not build real itab");
 	if (dst1.tab != dst2.tab) die("reflect vs reflectlite ifaceE2I did not reuse cached itab");
 	abiITab *it = (abiITab *)dst1.tab;

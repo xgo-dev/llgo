@@ -4,9 +4,10 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go TLS, GC shadow stack, closure context, and cooperative scheduler
-// primitives matching the exact runtime.tlsState hot prefix lowered by
-// Stage 5 (internal/coro) and Stage 6 (internal/lower).
+// Pure-Go TLS, GC shadow stack, closure context, and cooperative stackless
+// coroutine scheduler matching the exact runtime.tlsState hot prefix and
+// 2-symbol coroutine frame ABI lowered by Stage 5 (internal/coro) and
+// Stage 6 (internal/lower).
 
 type shadowFrame struct {
 	prev    *shadowFrame
@@ -35,7 +36,85 @@ var gTLSM mState
 //llgointernal:tls
 var gTLS tlsState
 
+// Uniform 2-symbol coroutine frame header matching internal/runtime/gc.CoroFrameHeader:
+//
+//	64-bit / Wasm32: 24 bytes (Child @0, Resume @8, State @16, Flags @20)
+//	32-bit native:   16 bytes (Child @0, Resume @4, State @8, Flags @12)
+type coroFrameHeader struct {
+	child  unsafe.Pointer
+	resume uintptr
+	state  int32
+	flags  uint32
+}
+
+type rtFuncVal struct {
+	fn uintptr
+}
+
+const (
+	coroDone      int32 = 0
+	coroSuspended int32 = 1
+
+	gIdle     uint32 = 0
+	gRunnable uint32 = 1
+	gRunning  uint32 = 2
+	gWaiting  uint32 = 3
+	gDead     uint32 = 4
+
+	waitReasonZero       uint8 = 0
+	waitReasonChanSend   uint8 = 1
+	waitReasonChanRecv   uint8 = 2
+	waitReasonSelect     uint8 = 3
+	waitReasonSleep      uint8 = 4
+	waitReasonSema       uint8 = 5
+	waitReasonNotifyList uint8 = 6
+	waitReasonNetpoll    uint8 = 7
+	waitReasonCoroutine  uint8 = 8
+	waitReasonGosched    uint8 = 9
+
+	runnextStreakCap = 4
+)
+
+// g represents a stackless goroutine scheduled by the pure-Go runtime.
+type g struct {
+	gcFrame       *shadowFrame
+	rootFrame     unsafe.Pointer
+	m             *mState
+	goid          uint64
+	status        uint32
+	waitReason    uint8
+	parked        bool
+	goexitPending bool
+	isMain        bool
+	isCoro        bool
+	started       bool
+	hasArg        bool
+	isFuncVal     bool
+	fn            unsafe.Pointer
+	arg           unsafe.Pointer
+	schedNext     *g
+	allNext       *g
+	param         unsafe.Pointer
+	pollErr       int32
+	coroArg       *coro
+}
+
+type schedState struct {
+	mainG         g
+	mainInited    bool
+	activeLoop    bool
+	runnext       *g
+	runnextStreak int
+	runqHead      *g
+	runqTail      *g
+	runqLen       int
+	freeG         *g
+	allG          *g
+	nextGoid      uint64
+}
+
 var (
+	rtSched        schedState
 	rtMaxProcs     int = 1
 	rtNumG         int = 1
 	rtLockedThread int
@@ -47,6 +126,32 @@ func tlsPtr() unsafe.Pointer {
 		gTLS.m = &gTLSM
 	}
 	return unsafe.Pointer(&gTLS)
+}
+
+//go:nosplit
+func rtCurrentG() *g {
+	t := (*tlsState)(tlsPtr())
+	if t.curG == nil {
+		if !rtSched.mainInited {
+			rtSched.mainInited = true
+			rtSched.nextGoid = 2
+			rtSched.mainG.goid = 1
+			rtSched.mainG.status = gRunning
+			rtSched.mainG.isMain = true
+			rtSched.mainG.m = t.m
+		}
+		t.curG = unsafe.Pointer(&rtSched.mainG)
+	}
+	return (*g)(t.curG)
+}
+
+//go:nosplit
+func rtCanSuspend() bool {
+	if !rtSched.activeLoop {
+		return false
+	}
+	gp := rtCurrentG()
+	return gp != nil && (!gp.isMain || gp.isCoro)
 }
 
 //go:nosplit
@@ -114,12 +219,25 @@ func gcPop(tls, frame unsafe.Pointer) {
 
 //go:nosplit
 func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
-	_, _, _ = tls, dst, val
+	_ = tls
+	if gcPhase != gcPhaseMark || dst == nil {
+		return
+	}
+	if oldVal := *(*unsafe.Pointer)(dst); oldVal != nil {
+		gcShade(oldVal)
+	}
+	if val != nil {
+		gcShade(val)
+	}
 }
 
 //go:nosplit
 func gcWriteBarrierRange(tls, dst unsafe.Pointer, size uintptr) {
-	_, _, _ = tls, dst, size
+	_ = tls
+	if gcPhase != gcPhaseMark || dst == nil || size == 0 {
+		return
+	}
+	gcShadeRangeWords(dst, size)
 }
 
 //go:noinline
@@ -166,81 +284,336 @@ func exitsyscall(tls, m unsafe.Pointer) {
 //go:nosplit
 func preemptCheck() {}
 
-func coroSuspend(state int32, frame unsafe.Pointer) {
-	_, _ = state, frame
+// --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
+
+// Static zero-allocation scratch slots used exclusively across 2-3 inline
+// instructions (never live across any call or safepoint) to reinterpret raw
+// function addresses without heap-allocating inside //go:nosplit runtime paths.
+var (
+	rtScratchFV       rtFuncVal
+	rtScratchPtr      unsafe.Pointer
+	rtScratchFn0      func()
+	rtScratchResumeFn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
+)
+
+//go:nosplit
+func rtResumeCodePtr(fn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32) uintptr {
+	rtScratchResumeFn = fn
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&rtScratchResumeFn))
+	rtScratchResumeFn = nil
+	if fv == nil {
+		return 0
+	}
+	return *(*uintptr)(fv)
 }
 
-func newproc(fn, args unsafe.Pointer) {
-	_, _ = fn, args
+//go:nosplit
+func rtCallRawFn0(fnAddr unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	rtScratchFV.fn = uintptr(fnAddr)
+	rtScratchPtr = unsafe.Pointer(&rtScratchFV)
+	f := *(*func())(unsafe.Pointer(&rtScratchPtr))
+	rtScratchPtr = nil
+	f()
 }
 
-// --- Public runtime scheduler controls ---
+//go:nosplit
+func rtCallRawFn1(fnAddr, arg unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	rtScratchFV.fn = uintptr(fnAddr)
+	rtScratchPtr = unsafe.Pointer(&rtScratchFV)
+	f := *(*func(unsafe.Pointer))(unsafe.Pointer(&rtScratchPtr))
+	rtScratchPtr = nil
+	f(arg)
+}
 
-func GC()           {}
-func Gosched()      { osYield() }
-func Goexit()       { osExit(0) }
-func Breakpoint()   {}
-func LockOSThread() { rtLockedThread++ }
-func UnlockOSThread() {
-	if rtLockedThread > 0 {
-		rtLockedThread--
+//go:nosplit
+func rtCallFuncVal0(fvPtr unsafe.Pointer) {
+	if fvPtr == nil {
+		return
+	}
+	rtScratchPtr = fvPtr
+	f := *(*func())(unsafe.Pointer(&rtScratchPtr))
+	rtScratchPtr = nil
+	f()
+}
+
+//go:nosplit
+func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
+	if resumePC == 0 {
+		return coroDone
+	}
+	rtScratchFV.fn = resumePC
+	rtScratchPtr = unsafe.Pointer(&rtScratchFV)
+	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&rtScratchPtr))
+	rtScratchPtr = nil
+	return f(tls, frame, retOut)
+}
+
+//go:nosplit
+func rtCallCoroFn(fn func(*coro), c *coro) {
+	if fn != nil {
+		fn(c)
 	}
 }
 
-func NumCPU() int {
-	if n := osNumCPU(); n > 0 {
-		return n
+// --- Runqueue & Goroutine Pool ---
+
+//go:nosplit
+func rtAllocG() *g {
+	if rtSched.nextGoid == 0 {
+		rtSched.nextGoid = 2
 	}
-	return 1
+	var gp *g
+	if rtSched.freeG != nil {
+		gp = rtSched.freeG
+		rtSched.freeG = gp.schedNext
+		allNext := gp.allNext
+		memclrNoHeapPointers(unsafe.Pointer(gp), unsafe.Sizeof(g{}))
+		gp.allNext = allNext
+	} else {
+		gp = (*g)(rtAllocZeroed(unsafe.Sizeof(g{})))
+		gp.allNext = rtSched.allG
+		rtSched.allG = gp
+	}
+	gp.goid = rtSched.nextGoid
+	rtSched.nextGoid++
+	return gp
 }
 
-func GOMAXPROCS(n int) int {
-	prev := rtMaxProcs
-	if prev < 1 {
-		prev = osNumCPU()
-		if prev < 1 {
-			prev = 1
+//go:nosplit
+func gcScanOneG(gp *g) {
+	if gp == nil {
+		return
+	}
+	if !gp.isMain {
+		gcShade(unsafe.Pointer(gp))
+	}
+	if gp.status == gDead || gp.status == gIdle {
+		return
+	}
+	if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
+		gcScanShadowStack(gp.gcFrame)
+	}
+	if gp.rootFrame != nil {
+		gcScanCoroFrameChain(gp.rootFrame)
+	}
+	if gp.fn != nil {
+		gcShade(gp.fn)
+	}
+	if gp.arg != nil {
+		gcShade(gp.arg)
+	}
+	if gp.param != nil {
+		gcShade(gp.param)
+	}
+	if gp.coroArg != nil {
+		gcShade(unsafe.Pointer(gp.coroArg))
+	}
+}
+
+// gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
+// mainG, and pooled) and their exact shadow stacks / coroutine frame chains.
+//
+//go:nosplit
+func gcScanSchedRoots() {
+	if rtSched.mainInited {
+		gcScanOneG(&rtSched.mainG)
+	}
+	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
+		gcScanOneG(gp)
+	}
+}
+
+//go:nosplit
+func rtFreeG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	gp.status = gDead
+	gp.rootFrame = nil
+	gp.fn = nil
+	gp.arg = nil
+	gp.param = nil
+	gp.coroArg = nil
+	gp.schedNext = rtSched.freeG
+	rtSched.freeG = gp
+}
+
+//go:nosplit
+func runqPushTail(gp *g) {
+	gp.schedNext = nil
+	if rtSched.runqTail != nil {
+		rtSched.runqTail.schedNext = gp
+		rtSched.runqTail = gp
+	} else {
+		rtSched.runqHead = gp
+		rtSched.runqTail = gp
+	}
+	rtSched.runqLen++
+}
+
+//go:nosplit
+func runqPopHead() *g {
+	gp := rtSched.runqHead
+	if gp == nil {
+		return nil
+	}
+	rtSched.runqHead = gp.schedNext
+	if rtSched.runqHead == nil {
+		rtSched.runqTail = nil
+	}
+	gp.schedNext = nil
+	rtSched.runqLen--
+	return gp
+}
+
+//go:nosplit
+func runqPut(gp *g, next bool) {
+	if gp == nil {
+		return
+	}
+	if next {
+		old := rtSched.runnext
+		rtSched.runnext = gp
+		if old != nil {
+			runqPushTail(old)
 		}
-		rtMaxProcs = prev
+		return
 	}
-	if n >= 1 {
-		rtMaxProcs = n
+	runqPushTail(gp)
+}
+
+//go:nosplit
+func runqGet() *g {
+	if rtSched.runnext != nil && (rtSched.runqHead == nil || rtSched.runnextStreak < runnextStreakCap) {
+		gp := rtSched.runnext
+		rtSched.runnext = nil
+		if rtSched.runqHead != nil {
+			rtSched.runnextStreak++
+		} else {
+			rtSched.runnextStreak = 0
+		}
+		return gp
 	}
-	return prev
-}
-
-func NumGoroutine() int {
-	if rtNumG < 1 {
-		return 1
+	if gp := runqPopHead(); gp != nil {
+		rtSched.runnextStreak = 0
+		return gp
 	}
-	return rtNumG
+	if rtSched.runnext != nil {
+		gp := rtSched.runnext
+		rtSched.runnext = nil
+		rtSched.runnextStreak = 0
+		return gp
+	}
+	return nil
 }
 
-//go:noinline
-func KeepAlive(x any) {
-	if x != nil {
-		words := (*[2]unsafe.Pointer)(unsafe.Pointer(&x))
-		keepAlive(words[1])
+//go:nosplit
+func runqEmpty() bool {
+	return rtSched.runnext == nil && rtSched.runqHead == nil
+}
+
+// --- Coroutine Suspend / Park / Ready / Spawn ---
+
+//go:nosplit
+func coroSuspend(state int32, frame unsafe.Pointer) {
+	t := (*tlsState)(tlsPtr())
+	if frame != nil {
+		(*coroFrameHeader)(frame).state = state
+		t.suspFrame = frame
 	}
 }
 
-func SetFinalizer(obj any, finalizer any) {
-	_, _ = obj, finalizer
+//go:nosplit
+func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
+	hdr := (*coroFrameHeader)(frame)
+	hdr.child = nil
+	hdr.resume = resumePC
+	hdr.state = 1
+	hdr.flags = cframeFlagCFrame
+	t := (*tlsState)(tlsPtr())
+	t.suspFrame = frame
+	coroSuspend(1, frame)
 }
 
-// Coroutine primitives pulled by stdlib iter.Pull.
-type coro struct {
-	fn func(*coro)
-}
-
-func newcoro(f func(*coro)) *coro {
-	return &coro{fn: f}
-}
-
-func coroswitch(c *coro) {
-	if c != nil && c.fn != nil {
-		f := c.fn
-		c.fn = nil
-		f(c)
+//go:nosplit
+func rtFreeCoroChain(frame unsafe.Pointer) {
+	for frame != nil {
+		hdr := (*coroFrameHeader)(frame)
+		child := hdr.child
+		hdr.child = nil
+		coroFreeFrame(frame)
+		frame = child
 	}
+}
+
+//go:nosplit
+func gopark(reason uint8) {
+	gp := rtCurrentG()
+	if gp == nil {
+		return
+	}
+	gp.status = gWaiting
+	gp.parked = true
+	gp.waitReason = reason
+}
+
+//go:nosplit
+func goready(gp *g) {
+	if gp == nil || gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		return
+	}
+	gp.parked = false
+	gp.waitReason = waitReasonZero
+	gp.status = gRunnable
+	runqPut(gp, true)
+}
+
+//go:nosplit
+func newproc(fn, args unsafe.Pointer) {
+	if fn == nil {
+		return
+	}
+	_ = rtCurrentG()
+	gp := rtAllocG()
+	gp.fn = fn
+	gp.arg = args
+	gp.hasArg = args != nil
+	gp.isFuncVal = false
+	gp.status = gRunnable
+	rtNumG++
+	runqPut(gp, true)
+}
+
+//go:nosplit
+func newprocFunc(f func()) {
+	if f == nil {
+		return
+	}
+	_ = rtCurrentG()
+	rtScratchFn0 = f
+	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&rtScratchFn0))
+	rtScratchFn0 = nil
+	gp := rtAllocG()
+	gp.fn = fnPtr
+	gp.isFuncVal = true
+	gp.status = gRunnable
+	rtNumG++
+	runqPut(gp, true)
+}
+
+//go:nosplit
+func rtFinishG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	if rtNumG > 1 {
+		rtNumG--
+	}
+	rtFreeG(gp)
 }

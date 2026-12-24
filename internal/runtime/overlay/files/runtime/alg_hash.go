@@ -57,8 +57,8 @@ func rtypeIsDirectIface(t *rtABIType) bool {
 	return (t.kind&abiKindDirectIface) != 0 || (t.tflag&abiTFlagDirectIface) != 0
 }
 
-func rtKindName(kind uint8) string {
-	switch kind {
+func rtABIKindName(k uint8) string {
+	switch k {
 	case abiKindSlice:
 		return "slice"
 	case abiKindMap:
@@ -72,32 +72,26 @@ func rtKindName(kind uint8) string {
 	case abiKindInterface:
 		return "interface"
 	default:
-		return "<unknown>"
+		return "invalid"
 	}
 }
 
-func rtPanicTypeLabel(t *rtABIType) string {
-	if t == nil {
-		return "<unknown>"
+func rtABITypeDesc(t *rtABIType) string {
+	if t != nil {
+		if s := rtTypeName(t); s != "" {
+			return s
+		}
+		return rtABIKindName(t.kind & abiKindMask)
 	}
-	if s := rtTypeName(t); s != "" {
-		return s
-	}
-	return rtKindName(t.kind & abiKindMask)
+	return "<unknown>"
 }
 
 func panicUncomparable(t *rtABIType) {
-	rtFatalWrite("panic: runtime error: comparing uncomparable type ")
-	rtFatalWrite(rtPanicTypeLabel(t))
-	rtFatalWrite("\n")
-	osExit(2)
+	rtRuntimeErrorPanic("comparing uncomparable type " + rtABITypeDesc(t))
 }
 
 func panicUnhashable(t *rtABIType) {
-	rtFatalWrite("panic: runtime error: hash of unhashable type ")
-	rtFatalWrite(rtPanicTypeLabel(t))
-	rtFatalWrite("\n")
-	osExit(2)
+	rtRuntimeErrorPanic("hash of unhashable type " + rtABITypeDesc(t))
 }
 
 func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer) bool {
@@ -185,9 +179,13 @@ func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
 	return ifaceEq((*rtABIType)(xTyp), xData, (*rtABIType)(yTyp), yData)
 }
 
-// --- Float, Complex, and Structural Type Hashing ---
+// --- Pure-Go Structural Type Hashing (wyHash-backed) ---
 
-var nanHashSeq uint64 = 0x9e3779b97f4a7c15
+var (
+	nanHashSeq uint64 = 0x9e3779b97f4a7c15
+	rtZeroF32  float32
+	rtZeroF64  float64
+)
 
 func nextNaNHash(seed uintptr) uintptr {
 	x := nanHashSeq
@@ -201,8 +199,7 @@ func nextNaNHash(seed uintptr) uintptr {
 func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
 	v := *(*float32)(p)
 	if v == 0 {
-		v = 0
-		return wyHash32(unsafe.Pointer(&v), seed)
+		return wyHash32(unsafe.Pointer(&rtZeroF32), seed)
 	}
 	if v != v {
 		return nextNaNHash(seed)
@@ -213,8 +210,7 @@ func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
 func f64hash(p unsafe.Pointer, seed uintptr) uintptr {
 	v := *(*float64)(p)
 	if v == 0 {
-		v = 0
-		return wyHash64(unsafe.Pointer(&v), seed)
+		return wyHash64(unsafe.Pointer(&rtZeroF64), seed)
 	}
 	if v != v {
 		return nextNaNHash(seed)
@@ -255,12 +251,10 @@ func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
 	if t.tflag&abiTFlagRegularMemory != 0 {
 		return rtHashRegular(p, t.size, h)
 	}
-	kind := t.kind & abiKindMask
-	if (kind >= abiKindBool && kind <= abiKindUintptr) ||
-		kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+	switch t.kind & abiKindMask {
+	case 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+		abiKindPointer, abiKindChan, abiKindUnsafePtr:
 		return rtHashRegular(p, t.size, h)
-	}
-	switch kind {
 	case abiKindFloat32:
 		return f32hash(p, h)
 	case abiKindFloat64:

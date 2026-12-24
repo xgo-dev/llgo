@@ -200,14 +200,24 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 // TestDirectiveAndLinknameAuditAllTargets enforces that EVERY embedded overlay
 // file across all 3 overlaid packages, all target OS/arch pairs, and Go 1.24-1.27:
 //  1. Passes directive.ParseFile with ZERO diagnostics (catching invalid llgo.* targets).
-//  2. Uses ZERO libc C.* calls on Linux (direct llgo.syscall only), Windows (stdcall.* only),
-//     and Wasm (//go:wasmimport only).
+//  2. Uses ZERO libc C.* calls on Linux (direct llgo.syscall only, except explicit
+//     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_dwarf.go
+//     Itanium _Unwind_*), Windows (stdcall.* only), and Wasm (//go:wasmimport only).
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
 func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	darwinAllowedC := map[string]bool{
 		"write": true, "mmap": true, "munmap": true, "clock_gettime": true,
 		"getentropy": true, "_exit": true, "nanosleep": true, "sched_yield": true,
-		"fcntl": true, "sysconf": true, "dlopen": true, "dlsym": true, "dlerror": true,
+		"fcntl": true, "sysconf": true, "kqueue": true, "kevent": true, "__error": true,
+		"dlopen": true, "dlsym": true, "dlerror": true,
+	}
+	dwarfUnwindAllowedC := map[string]bool{
+		"_Unwind_RaiseException":          true,
+		"_Unwind_GetLanguageSpecificData": true,
+		"_Unwind_GetIP":                   true,
+		"_Unwind_GetRegionStart":          true,
+		"_Unwind_SetGR":                   true,
+		"_Unwind_SetIP":                   true,
 	}
 
 	targets := []struct {
@@ -275,6 +285,12 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 								}
 								continue
 							}
+							if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+								if !dwarfUnwindAllowedC[d.LinkTarget] {
+									t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+								}
+								continue
+							}
 							if !tc.allowLibSysC {
 								t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
 							}
@@ -319,23 +335,28 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 	}{
 		{
 			goos: "darwin", goarch: "arm64",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.makeslice"`, `@"runtime.printfloat"`, `@__llgo_cfence_safe_token`, `@mmap(`, `@write(`, `@fcntl(i32, i32, ...)`, `thread_local`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.makeslice"`, `@"runtime.printfloat"`, `@__llgo_cfence_safe_token`, `@mmap(`, `@write(`, `@fcntl(i32, i32, ...)`, `@kqueue(`, `@kevent(`, `@"runtime.rtScheduleLoop"`, `@"runtime.coroPoolAlloc"`, `@"runtime.rtPollOpen"`, `thread_local`},
 			forbidIR: []string{`llgo.rt.`, `@calloc(`, `@fprintf(`},
 		},
 		{
 			goos: "linux", goarch: "amd64",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "syscall"`, `={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9}`, `thread_local`},
-			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.netpollOpen"`, `@"runtime.netpollPoll"`, `@"runtime.rtScheduleLoop"`, `@"runtime.coroPoolAlloc"`, `asm sideeffect "syscall"`, `={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`, `@epoll_create1(`, `@epoll_ctl(`, `@epoll_pwait(`, `@kqueue(`},
 		},
 		{
 			goos: "linux", goarch: "arm64",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "svc #0"`, `={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5}`, `thread_local`},
-			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.netpollOpen"`, `@"runtime.netpollPoll"`, `@"runtime.rtScheduleLoop"`, `asm sideeffect "svc #0"`, `={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`, `@epoll_create1(`, `@epoll_ctl(`, `@epoll_pwait(`, `@kqueue(`},
 		},
 		{
 			goos: "linux", goarch: "386",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `asm sideeffect "int $$0x80"`, `={eax},{eax},{ebx},{ecx},{edx},{esi},{edi}`, `thread_local`},
-			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.netpollOpen"`, `@"runtime.netpollPoll"`, `@"runtime.rtScheduleLoop"`, `asm sideeffect "int $$0x80"`, `={eax},{eax},{ebx},{ecx},{edx},{esi},{edi}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`, `@epoll_create1(`, `@epoll_ctl(`, `@epoll_pwait(`, `@kqueue(`},
+		},
+		{
+			goos: "linux", goarch: "arm",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.netpollOpen"`, `@"runtime.netpollPoll"`, `@"runtime.rtScheduleLoop"`, `asm sideeffect "svc #0"`, `={r0},{r7},{r0},{r1},{r2},{r3},{r4},{r5}`, `thread_local`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`, `@fprintf(`, `@epoll_create1(`, `@epoll_ctl(`, `@epoll_pwait(`, `@kqueue(`},
 		},
 		{
 			goos: "windows", goarch: "amd64",

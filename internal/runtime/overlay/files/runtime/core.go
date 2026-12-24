@@ -31,6 +31,8 @@ type errorString string
 func (e errorString) RuntimeError() {}
 func (e errorString) Error() string { return "runtime error: " + string(e) }
 
+func rtRuntimeErrorPanic(msg string) { gopanic(errorString(msg)) }
+
 // TypeAssertionError explains a failed type assertion.
 type TypeAssertionError struct {
 	_interface    *_type

@@ -7,29 +7,12 @@ import "unsafe"
 // Pure-Go slices, strings, UTF-8 decoding, bounds checks, panic/EH, print
 // builtins (including pure-Go float formatting), and exported CFence/EH hooks.
 
-// --- Exported CFence epoch token & EH runtime hooks ---
+// --- Exported CFence epoch token & EH helpers ---
 
 //go:linkname cfenceSafeToken __llgo_cfence_safe_token
 var cfenceSafeToken uint32 = 1
 
-//go:linkname ehPersonality __llgo_eh_personality
-func ehPersonality(version int32) int32 {
-	_ = version
-	return 0
-}
-
-//go:linkname ehEnterLpad __llgo_eh_enter_lpad
-func ehEnterLpad(slot, ex unsafe.Pointer) {
-	_, _ = slot, ex
-}
-
-//go:linkname ehEndCatch __llgo_eh_end_catch
-func ehEndCatch(slot unsafe.Pointer) bool {
-	_ = slot
-	return false
-}
-
-// --- Bounds checks, panic & recover ---
+// --- Bounds checks ---
 
 func checkBounds(idx, length int) {
 	if idx < 0 || idx >= length {
@@ -59,35 +42,9 @@ func panicdivide() {
 	osExit(2)
 }
 
-//go:nosplit
 func panicshift() {
-	rtFatalWrite("runtime error: negative shift amount\n")
-	osExit(2)
+	rtRuntimeErrorPanic("negative shift amount")
 }
-
-func gopanic(e any) {
-	ef := *(*efaceWord)(unsafe.Pointer(&e))
-	rtFatalWrite("panic: ")
-	if ef.typ != nil {
-		rt := (*rtABIType)(ef.typ)
-		if ((rt.kind&abiKindMask) == abiKindString || rtTypeName(rt) == "string") && ef.data != nil {
-			s := (*llgoString)(ef.data)
-			if s.ptr != nil && s.len > 0 {
-				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
-			}
-		} else if name := rtTypeName(rt); name != "" {
-			rtFatalWrite(name)
-		} else {
-			rtFatalWrite("<value>")
-		}
-	} else {
-		rtFatalWrite("nil")
-	}
-	rtFatalWrite("\n")
-	osExit(2)
-}
-
-func gorecover() any { return nil }
 
 func ehPayloadData(ex unsafe.Pointer) unsafe.Pointer { return ex }
 
@@ -99,20 +56,23 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		osExit(2)
 	}
 	elemSz := uintptr(1)
+	noscan := false
 	if elemRTTI != nil {
-		elemSz = (*rtABIType)(elemRTTI).size
+		rt := (*rtABIType)(elemRTTI)
+		elemSz = rt.size
+		noscan = rt.ptrBytes == 0
 	}
 	if elemSz == 0 || capacity == 0 {
-		return rtAllocZeroed(1)
+		return unsafe.Pointer(&gcZeroBase)
 	}
 	if uintptr(capacity) > (^uintptr(0))/elemSz {
 		rtFatalWrite("llgo runtime: makeslice cap out of range\n")
 		osExit(2)
 	}
-	return rtAllocZeroed(elemSz * uintptr(capacity))
+	return gcAllocObject(elemSz*uintptr(capacity), noscan)
 }
 
-func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
+func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int, noscan bool) unsafe.Pointer {
 	if oldLen < 0 || oldCap < 0 || addLen < 0 {
 		rtFatalWrite("llgo runtime: growslice len or cap out of range\n")
 		osExit(2)
@@ -147,13 +107,13 @@ func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintp
 		if oldPtr != nil {
 			return oldPtr
 		}
-		return rtAllocZeroed(1)
+		return unsafe.Pointer(&gcZeroBase)
 	}
 	if uintptr(newCap) > (^uintptr(0))/elemSize {
 		rtFatalWrite("llgo runtime: growslice cap out of range\n")
 		osExit(2)
 	}
-	newPtr := rtAllocZeroed(elemSize * uintptr(newCap))
+	newPtr := gcAllocObject(elemSize*uintptr(newCap), noscan)
 	if oldPtr != nil && oldLen > 0 {
 		memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
 	}
@@ -163,8 +123,12 @@ func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintp
 	return newPtr
 }
 
+func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
+	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, outCap, false)
+}
+
 func growsliceNoScan(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
-	return growslice(oldPtr, oldLen, oldCap, addLen, elemSize, outCap)
+	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, outCap, true)
 }
 
 func slicecopy(dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe.Pointer, srcLen int, elemSize uintptr) int {
@@ -191,7 +155,7 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 		rtFatalWrite("llgo runtime: concatstrings length overflow\n")
 		osExit(2)
 	}
-	dst := rtAllocZeroed(na + nb + 1)
+	dst := gcAllocObject(na+nb+1, true)
 	if na > 0 && aPtr != nil {
 		memmove(dst, aPtr, na)
 	}
@@ -206,8 +170,11 @@ func stringtoslicebyte(sPtr unsafe.Pointer, sLen int) unsafe.Pointer {
 	if sLen > 0 {
 		n = uintptr(sLen)
 	}
-	dst := rtAllocZeroed(n)
-	if n > 0 && sPtr != nil {
+	if n == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	dst := gcAllocObject(n, true)
+	if sPtr != nil {
 		memmove(dst, sPtr, n)
 	}
 	return dst
@@ -218,8 +185,11 @@ func slicebytetostring(bPtr unsafe.Pointer, bLen int) unsafe.Pointer {
 	if bLen > 0 {
 		n = uintptr(bLen)
 	}
-	dst := rtAllocZeroed(n + 1)
-	if n > 0 && bPtr != nil {
+	if n == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	dst := gcAllocObject(n+1, true)
+	if bPtr != nil {
 		memmove(dst, bPtr, n)
 	}
 	return dst

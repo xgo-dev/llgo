@@ -19,8 +19,6 @@ const (
 	abiTFlagDirectIface   uint8 = 1 << 5
 
 	abiKindInvalid    uint8 = 0
-	abiKindBool       uint8 = 1
-	abiKindUintptr    uint8 = 12
 	abiKindFloat32    uint8 = 13
 	abiKindFloat64    uint8 = 14
 	abiKindComplex64  uint8 = 15
@@ -218,11 +216,11 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
 //go:nosplit
 func rtNameReadVarint(p *byte, off int) (int, int) {
 	v := 0
-	for i := uint(0); ; i++ {
-		x := *(*byte)(unsafe.Add(unsafe.Pointer(p), off+int(i)))
+	for i := 0; ; i++ {
+		x := *(*byte)(unsafe.Add(unsafe.Pointer(p), off+i))
 		v += int(x&0x7f) << (7 * i)
 		if x&0x80 == 0 {
-			return int(i) + 1, v
+			return i + 1, v
 		}
 	}
 }

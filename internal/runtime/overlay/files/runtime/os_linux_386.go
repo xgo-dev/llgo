@@ -6,6 +6,7 @@ import "unsafe"
 
 const (
 	sysNrWrite            uintptr = 4
+	sysNrClose            uintptr = 6
 	sysNrFcntl            uintptr = 55
 	sysNrOldMmap          uintptr = 90
 	sysNrMunmap           uintptr = 91
@@ -13,9 +14,18 @@ const (
 	sysNrNanosleep        uintptr = 162
 	sysNrSchedGetaffinity uintptr = 242
 	sysNrExitGroup        uintptr = 252
+	sysNrEpollCtl         uintptr = 255
 	sysNrClockGettime     uintptr = 265
+	sysNrEpollPwait       uintptr = 319
+	sysNrEpollCreate1     uintptr = 329
 	sysNrGetrandom        uintptr = 355
 )
+
+// linuxEpollEvent matches Linux 386 struct epoll_event (12 bytes).
+type linuxEpollEvent struct {
+	events uint32
+	data   [8]byte
+}
 
 type linux386MmapArg struct {
 	addr   uintptr
@@ -42,4 +52,11 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		return nil
 	}
 	return unsafe.Pointer(r)
+}
+
+//go:nosplit
+func linuxEpollPwaitCall(epfd, evPtr, maxEv, timeout uintptr) uintptr {
+	// With sigmask == 0, Linux kernel returns before reading arg 6 (sigsetsize),
+	// keeping linux/386 within its 5-data-arg int 0x80 inline syscall limit.
+	return rawSyscall5(sysNrEpollPwait, epfd, evPtr, maxEv, timeout, 0)
 }

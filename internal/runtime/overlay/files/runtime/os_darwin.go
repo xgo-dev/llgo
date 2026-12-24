@@ -25,6 +25,12 @@ type darwinTimespec struct {
 	nsec int64
 }
 
+var (
+	darwinScratchTS  darwinTimespec
+	darwinScratchFV  rtFuncVal
+	darwinScratchPtr unsafe.Pointer
+)
+
 //llgo:nonblocking
 //go:linkname darwinWrite C.write
 func darwinWrite(fd int32, p unsafe.Pointer, n uintptr) int
@@ -65,6 +71,18 @@ func darwinFcntl(fd, cmd int32, __llgo_va_list ...any) int32
 //go:linkname darwinSysconf C.sysconf
 func darwinSysconf(name int32) int64
 
+//llgo:nonblocking
+//go:linkname darwinKqueue C.kqueue
+func darwinKqueue() int32
+
+//llgo:nonblocking
+//go:linkname darwinKevent C.kevent
+func darwinKevent(kq int32, changelist unsafe.Pointer, nchanges int32, eventlist unsafe.Pointer, nevents int32, timeout *darwinTimespec) int32
+
+//llgo:nonblocking
+//go:linkname darwinErrnoPtr C.__error
+func darwinErrnoPtr() *int32
+
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
@@ -97,16 +115,14 @@ func osFreePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
-	var ts darwinTimespec
-	darwinClockGettime(darwinClockMonotonic, &ts)
-	return ts.sec*1_000_000_000 + ts.nsec
+	darwinClockGettime(darwinClockMonotonic, &darwinScratchTS)
+	return darwinScratchTS.sec*1_000_000_000 + darwinScratchTS.nsec
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
-	var ts darwinTimespec
-	darwinClockGettime(darwinClockRealtime, &ts)
-	return ts.sec*1_000_000_000 + ts.nsec
+	darwinClockGettime(darwinClockRealtime, &darwinScratchTS)
+	return darwinScratchTS.sec*1_000_000_000 + darwinScratchTS.nsec
 }
 
 func osGetRandom(dst *byte, n uintptr) {
@@ -125,8 +141,9 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	req := darwinTimespec{sec: ns / 1_000_000_000, nsec: ns % 1_000_000_000}
-	darwinNanosleep(&req, nil)
+	darwinScratchTS.sec = ns / 1_000_000_000
+	darwinScratchTS.nsec = ns % 1_000_000_000
+	darwinNanosleep(&darwinScratchTS, nil)
 }
 
 func osYield() { darwinSchedYield() }
@@ -154,4 +171,73 @@ func osNumCPU() int {
 		return int(v)
 	}
 	return 1
+}
+
+// --- Unmodified GOROOT syscall Darwin libSystem dispatchers ---
+
+//go:nosplit
+func darwinRawCall9(fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr {
+	darwinScratchFV.fn = fn
+	darwinScratchPtr = unsafe.Pointer(&darwinScratchFV)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(&darwinScratchPtr))
+	darwinScratchPtr = nil
+	return f(a0, a1, a2, a3, a4, a5, a6, a7, stack0)
+}
+
+//go:linkname darwinSyscallRawN syscall.rawsyscalln
+//go:nosplit
+func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+	if fn == 0 {
+		return ^uintptr(0), 0, 22 // EINVAL
+	}
+	var a [8]uintptr
+	n := len(args)
+	if n > len(a) {
+		n = len(a)
+	}
+	for i := 0; i < n; i++ {
+		a[i] = args[i]
+	}
+	// Apple arm64 passes variadic args (open/fcntl/ioctl 3rd arg, openat 4th arg)
+	// at 0(SP), which is the 9th parameter slot of darwinRawCall9 (matching
+	// Go's runtime/sys_darwin_arm64.s:syscallN_trampoline).
+	var stack0 uintptr
+	switch len(args) {
+	case 3:
+		stack0 = a[2]
+	case 4, 6:
+		stack0 = a[3]
+	}
+	r1 = darwinRawCall9(fn, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], stack0)
+	if r1 == ^uintptr(0) {
+		if ep := darwinErrnoPtr(); ep != nil && *ep != 0 {
+			err = uintptr(*ep)
+		}
+	}
+	return r1, 0, err
+}
+
+//go:linkname darwinSyscallN syscall.syscalln
+//go:nosplit
+func darwinSyscallN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+	entersyscall()
+	r1, r2, err = darwinSyscallRawN(fn, args...)
+	exitsyscall(tlsPtr(), unsafe.Pointer(gTLS.m))
+	return r1, r2, err
+}
+
+//go:linkname darwinX509Syscall crypto/x509/internal/macos.syscall
+//go:nosplit
+func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
+	if fn == 0 {
+		return 0
+	}
+	entersyscall()
+	darwinScratchFV.fn = fn
+	darwinScratchPtr = unsafe.Pointer(&darwinScratchFV)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(&darwinScratchPtr))
+	darwinScratchPtr = nil
+	r := f(a1, a2, a3, a4, a5, f1)
+	exitsyscall(tlsPtr(), unsafe.Pointer(gTLS.m))
+	return r
 }
