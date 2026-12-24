@@ -778,4 +778,44 @@ import "C"
 			t.Fatal("import . \"C\" must not be misclassified as IsFlagOnly() == true")
 		}
 	})
+
+	t.Run("goroot_compat_detached_go_pragma_and_trailing_quote", func(t *testing.T) {
+		// Detached //go:noinline separated by a blank line is ignored (matching cmd/compile).
+		src := `package p
+
+//go:noinline
+
+func detached() {}
+
+//go:cgo_import_dynamic libc_write write "/usr/lib/libSystem.B.dylib""
+`
+		_, fd := parseTestSource(t, src, "darwin", "arm64", ScopeStdPatch)
+		if ds := fd.Diagnostics(); len(ds) != 0 {
+			t.Fatalf("expected zero diagnostics for GOROOT-compatible detached pragma and trailing quote, got %v", ds)
+		}
+		var foundNoInline, foundDyn int
+		for _, d := range fd.All() {
+			if d.Kind == KindGoNoInline {
+				foundNoInline++
+			}
+			if d.Kind == KindGoCgoImportDyn {
+				foundDyn++
+				if d.LocalName != "libc_write" || d.LinkTarget != "write" {
+					t.Fatalf("unexpected cgo_import_dynamic directive: %+v", d)
+				}
+			}
+		}
+		if foundNoInline != 0 {
+			t.Fatalf("expected detached //go:noinline to be ignored, got %d", foundNoInline)
+		}
+		if foundDyn != 1 {
+			t.Fatalf("expected 1 cgo_import_dynamic directive, got %d", foundDyn)
+		}
+
+		// Attaching //go:noinline directly to a non-func declaration still emits LLGO0102.
+		_, fdErr := parseTestSource(t, "package p\n//go:noinline\nvar x int\n", "darwin", "arm64", ScopeUser)
+		if ds := fdErr.Diagnostics(); len(ds) != 1 || ds[0].Code != "LLGO0102" {
+			t.Fatalf("expected LLGO0102 for //go:noinline attached to var, got %v", ds)
+		}
+	})
 }
