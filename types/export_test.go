@@ -427,6 +427,8 @@ func TestExportDataDefensiveDecodingAndIdentity(t *testing.T) {
 		out.Write(vb.Bytes())
 		out.Write(fb.Bytes())
 		out.Write(tb.Bytes())
+		writeUvarint(&out, 0)
+		writeUvarint(&out, 0)
 		return out.Bytes()
 	}
 

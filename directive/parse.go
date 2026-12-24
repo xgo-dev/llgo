@@ -665,7 +665,10 @@ func parseGoDirective(
 	args := fields[1:]
 
 	switch name {
-	case "linkname":
+	case "linkname", "linknamestd":
+		if name == "linknamestd" && scope != ScopeStdPatch && scope != ScopeRuntime {
+			return
+		}
 		if inBody {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0102",

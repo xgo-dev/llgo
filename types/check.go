@@ -195,8 +195,9 @@ func (c *Config) Check(
 		checkCallConvUsage(fset, files, localInfo, rawPkg, pkg.sizer, objState, &bag)
 	}
 
-	// Populate frozen typesMap and objectsMap (no AST or gotypes.Info retained).
+	// Populate frozen typesMap, objectsMap, and generic source bundles (no AST or gotypes.Info retained).
 	populatePackageMaps(pkg, rawPkg, localInfo, objState)
+	pkg.genericPkgs = collectAndExtractGenericPackages(rawPkg, checkFiles, localInfo, extMeta)
 
 	pkg.diags = bag.All()
 	if bag.HasErrors() || goTypesErr != nil {
