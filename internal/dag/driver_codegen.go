@@ -91,7 +91,11 @@ func (d *Driver) lowerPackageToCGU(
 
 	lowStart := time.Now()
 	l2 := prep.l2ByPkg[pkgPath]
-	lowerOpts := makeLowerOptions(prep.spec, l2.goVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
+	abiGoVersion := l2.goVersion
+	if prep.goTC != nil && prep.goTC.Version != "" {
+		abiGoVersion = prep.goTC.Version
+	}
+	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
 	if err != nil {
 		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)
@@ -243,6 +247,13 @@ func (d *Driver) buildReachableCodegenActions(
 					if err != nil {
 						return fmt.Errorf("dag: stage 7 shard %s: %w", pPath, err)
 					}
+					if cfg.OptLevel != build.OptO0 && pPath != "runtime" {
+						for _, sc := range shards {
+							if err := lower.AttachRuntimeInlineHooks(sc, prep.spec.WordSize()); err != nil {
+								return fmt.Errorf("dag: attach runtime inline hooks %s: %w", sc.ID, err)
+							}
+						}
+					}
 					pl.goShards = shards
 					pl.goShardKeys = make([][32]byte, len(shards))
 					pl.goShardRefs = make([]ArtifactRef, len(shards))
@@ -253,7 +264,7 @@ func (d *Driver) buildReachableCodegenActions(
 
 				if l2.hasAsm {
 					asmSigs := l2.asmSigsSnapshot()
-					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs), [32]byte{}, baseCodegenCfg)
+					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, l2.asmGoAsmH, l2.asmSymAliases), [32]byte{}, baseCodegenCfg)
 					if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
 						pl.asmHit = true
 						pl.asmReady = refs
@@ -268,12 +279,21 @@ func (d *Driver) buildReachableCodegenActions(
 							return serr
 						}
 						asmHeaders := readAsmHeaders(node, prep.effectiveOverlay)
+						if l2.asmGoAsmH != "" {
+							if asmHeaders == nil {
+								asmHeaders = make(map[string]string, 1)
+							}
+							if _, exists := asmHeaders["go_asm.h"]; !exists {
+								asmHeaders["go_asm.h"] = l2.asmGoAsmH
+							}
+						}
 						asmStart := time.Now()
 						asmUnit, asmErr := plan9asm.Compile(plan9asm.Config{
-							PkgPath: pPath,
-							Target:  prep.spec,
-							Headers: asmHeaders,
-							Sigs:    asmSigs,
+							PkgPath:    pPath,
+							Target:     prep.spec,
+							Headers:    asmHeaders,
+							Sigs:       asmSigs,
+							SymAliases: l2.asmSymAliases,
 						}, asmSrcs)
 						if asmErr != nil {
 							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)
@@ -611,7 +631,7 @@ func (d *Driver) makeBodyReader(
 			if strings.HasPrefix(sym, p+".") ||
 				strings.HasPrefix(sym, "(*"+p+".") ||
 				strings.HasPrefix(sym, "("+p+".") {
-				gpkg, err := d.materializeGoIR(ctx, cfg, prep, p, diskCache)
+				gpkg, err := d.loadExportGoIR(ctx, cfg, prep, p, diskCache)
 				if err != nil {
 					br.recordErr(fmt.Errorf("dag: materialize body %s (%s): %w", sym, p, err))
 					return goir.Func{}, false
@@ -619,7 +639,7 @@ func (d *Driver) makeBodyReader(
 				if gpkg == nil {
 					return goir.Func{}, false
 				}
-				if fn := gpkg.Func(sym); fn.Valid() && fn.IsDefined() {
+				if fn := gpkg.Func(sym); fn.Valid() {
 					return fn, true
 				}
 				return goir.Func{}, false

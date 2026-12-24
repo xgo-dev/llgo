@@ -18,6 +18,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
@@ -40,13 +41,17 @@ type l2Entry struct {
 	l2Key           [32]byte
 	pkgMu           sync.Mutex
 	pkg             *goir.Package
+	exportPkg       *goir.Package
 	rawSummaryBytes []byte
 	summaryDigest   [32]byte
 	hasPkgInit      bool
+	hasGCRoots      bool
 	goVersion       string
 	cgoMeta         *cgoPkgMeta
 	hasAsm          bool
 	asmSigs         map[string]plan9asm.FuncSig
+	asmGoAsmH       string
+	asmSymAliases   map[string]string
 }
 
 func (e *l2Entry) pkgSnapshot() *goir.Package {
@@ -286,10 +291,13 @@ func (d *Driver) prepareFrontendAndIPA(
 							l2Key:         l2Key,
 							summaryDigest: diskL2.SummaryDigest,
 							hasPkgInit:    diskL2.HasPkgInit,
+							hasGCRoots:    diskL2.HasGCRoots,
 							goVersion:     diskL2.GoVersion,
 							cgoMeta:       fromDiskCgoMeta(diskL2.CgoMeta),
 							hasAsm:        diskL2.HasAsm,
 							asmSigs:       diskL2.AsmSigs,
+							asmGoAsmH:     diskL2.AsmGoAsmH,
+							asmSymAliases: diskL2.AsmSymAliases,
 						}
 						d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
 						d.l2Cache.Put(l2Key, l2, 1024)
@@ -326,6 +334,7 @@ func (d *Driver) prepareFrontendAndIPA(
 				saveDiskL1(diskCache, l1Key, builtL1)
 				saveDiskL2Index(diskCache, l2Key, builtL2)
 				saveDiskL2Summary(diskCache, l2Key, builtL2.rawSummaryBytes)
+				saveDiskL2ExportIR(diskCache, l2Key, builtL2.pkg)
 				l1Results[pkgIdx] = builtL1
 				l2Results[pkgIdx] = builtL2
 				return nil
@@ -551,8 +560,12 @@ func (d *Driver) compileStage12Package(
 	}
 
 	var asmSigs map[string]plan9asm.FuncSig
+	var asmGoAsmH string
+	var asmSymAliases map[string]string
 	if len(node.AsmFiles) > 0 {
 		asmSigs = extractPlan9AsmSigs(pkgPath, astFiles, info, spec)
+		asmGoAsmH = generatePlan9GoAsmH(tpkg)
+		asmSymAliases = extractPlan9SymAliases(fileDirs)
 	}
 
 	l1 := &l1Entry{
@@ -595,34 +608,33 @@ func (d *Driver) compileStage12Package(
 		rawSummaryBytes: rawSumBytes,
 		summaryDigest:   sumDigest,
 		hasPkgInit:      gpkg.Func(pkgPath + ".init").IsDefined(),
+		hasGCRoots:      lower.HasGlobalGCRoots(gpkg),
 		goVersion:       node.GoVersion,
 		cgoMeta:         cgoMeta,
 		hasAsm:          len(node.AsmFiles) > 0,
 		asmSigs:         asmSigs,
+		asmGoAsmH:       asmGoAsmH,
+		asmSymAliases:   asmSymAliases,
 	}
 	return l1, l2, pkgDiags, timings, nil
 }
 
 // materializeGoIR lazily builds and caches the frozen Stage 2 *goir.Package for
 // pkgPath using the CURRENT build's live ctx, cfg, and prep (never stale closures).
-func (d *Driver) materializeGoIR(
-	ctx context.Context,
-	cfg build.Config,
-	prep *preparedBuild,
-	pkgPath string,
-	diskCache *DiskCache,
-) (*goir.Package, error) {
+func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.Package, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
 	}
 	l2.pkgMu.Lock()
-	defer l2.pkgMu.Unlock()
 	if l2.pkg != nil {
-		return l2.pkg, nil
+		p := l2.pkg
+		l2.pkgMu.Unlock()
+		return p, nil
 	}
 	node := prep.nodeByPkg[pkgPath]
 	if node == nil {
+		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
 	_, builtL2, _, _, err := d.compileStage12Package(
@@ -630,6 +642,7 @@ func (d *Driver) materializeGoIR(
 		node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, 0,
 	)
 	if err != nil {
+		l2.pkgMu.Unlock()
 		return nil, err
 	}
 	l2.pkg = builtL2.pkg
@@ -639,17 +652,55 @@ func (d *Driver) materializeGoIR(
 	if len(l2.asmSigs) == 0 && len(builtL2.asmSigs) > 0 {
 		l2.asmSigs = builtL2.asmSigs
 	}
-	saveDiskL2Summary(diskCache, l2.l2Key, builtL2.rawSummaryBytes)
-	return l2.pkg, nil
+	if l2.asmGoAsmH == "" && builtL2.asmGoAsmH != "" {
+		l2.asmGoAsmH = builtL2.asmGoAsmH
+	}
+	if len(l2.asmSymAliases) == 0 && len(builtL2.asmSymAliases) > 0 {
+		l2.asmSymAliases = builtL2.asmSymAliases
+	}
+	pkg := l2.pkg
+	rawSum := builtL2.rawSummaryBytes
+	l2Key := l2.l2Key
+	l2.pkgMu.Unlock()
+	saveDiskL2Summary(diskCache, l2Key, rawSum)
+	saveDiskL2ExportIR(diskCache, l2Key, pkg)
+	return pkg, nil
 }
 
-func (d *Driver) ensureRawSummary(
-	ctx context.Context,
-	cfg build.Config,
-	prep *preparedBuild,
-	pkgPath string,
-	diskCache *DiskCache,
-) ([]byte, error) {
+// loadExportGoIR returns a frozen *goir.Package for cross-package Stage 4
+// BodyReader lookups, preferring in-memory/on-disk L2 exported-bodies snapshots.
+func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.Package, error) {
+	l2 := prep.l2ByPkg[pkgPath]
+	if l2 == nil {
+		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
+	}
+	l2.pkgMu.Lock()
+	if l2.pkg != nil {
+		p := l2.pkg
+		l2.pkgMu.Unlock()
+		return p, nil
+	}
+	if l2.exportPkg != nil {
+		p := l2.exportPkg
+		l2.pkgMu.Unlock()
+		return p, nil
+	}
+	l2.pkgMu.Unlock()
+
+	if exp, ok := loadDiskL2ExportIR(diskCache, l2.l2Key); ok {
+		l2.pkgMu.Lock()
+		if l2.exportPkg == nil {
+			l2.exportPkg = exp
+		}
+		p := l2.exportPkg
+		l2.pkgMu.Unlock()
+		return p, nil
+	}
+
+	return d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)
+}
+
+func (d *Driver) ensureRawSummary(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) ([]byte, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)

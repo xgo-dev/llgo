@@ -41,7 +41,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 
 	p := NewPackage(pkgPath, ws, as)
 
-	nTypes, err := r.count(1 << 20)
+	nTypes, err := r.count(1<<20, 7)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 				return nil, err
 			}
 		case TypeStruct:
-			nf, err := r.count(1 << 16)
+			nf, err := r.count(1<<16, 6)
 			if err != nil {
 				return nil, err
 			}
@@ -178,7 +178,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 				}
 			}
 		case TypeInterface:
-			nm, err := r.count(1 << 16)
+			nm, err := r.count(1<<16, 3)
 			if err != nil {
 				return nil, err
 			}
@@ -205,7 +205,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 				}
 			}
 		case TypeFunc:
-			np, err := r.count(1 << 16)
+			np, err := r.count(1<<16, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -221,7 +221,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 					}
 				}
 			}
-			nr, err := r.count(1 << 16)
+			nr, err := r.count(1<<16, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -238,7 +238,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 				}
 			}
 		case TypeTuple:
-			ne, err := r.count(1 << 16)
+			ne, err := r.count(1<<16, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -258,7 +258,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		p.types[i] = tr
 	}
 
-	nSyms, err := r.count(1 << 20)
+	nSyms, err := r.count(1<<20, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		p.symbols[i] = s
 	}
 
-	nFuncs, err := r.count(1 << 20)
+	nFuncs, err := r.count(1<<20, 5)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +329,7 @@ func decodeFuncBody(
 	rec *funcData,
 	checkTypeID func(uint64) (TypeID, error),
 ) error {
-	nArgs, err := r.count(1 << 22)
+	nArgs, err := r.count(1<<22, 1)
 	if err != nil {
 		return err
 	}
@@ -344,7 +344,7 @@ func decodeFuncBody(
 		}
 	}
 
-	nVals, err := r.count(1 << 20)
+	nVals, err := r.count(1<<20, 4)
 	if err != nil {
 		return err
 	}
@@ -443,7 +443,7 @@ func decodeFuncBody(
 		}
 	}
 
-	nBlocks, err := r.count(1 << 18)
+	nBlocks, err := r.count(1<<18, 6)
 	if err != nil {
 		return err
 	}
@@ -457,7 +457,7 @@ func decodeFuncBody(
 			id:   ssa.BlockID(bi),
 			kind: BlockKind(kindB),
 		}
-		np, err := r.count(1 << 18)
+		np, err := r.count(1<<18, 2)
 		if err != nil {
 			return err
 		}
@@ -478,7 +478,7 @@ func decodeFuncBody(
 				b.preds[i] = Edge{b: ssa.BlockID(eb), i: int(ei)}
 			}
 		}
-		ns, err := r.count(1 << 18)
+		ns, err := r.count(1<<18, 2)
 		if err != nil {
 			return err
 		}
@@ -499,7 +499,7 @@ func decodeFuncBody(
 				b.succs[i] = Edge{b: ssa.BlockID(eb), i: int(ei)}
 			}
 		}
-		nv, err := r.count(1 << 20)
+		nv, err := r.count(1<<20, 1)
 		if err != nil {
 			return err
 		}
@@ -516,7 +516,7 @@ func decodeFuncBody(
 				b.values[i] = ssa.ValueID(vid)
 			}
 		}
-		nc, err := r.count(1 << 16)
+		nc, err := r.count(1<<16, 1)
 		if err != nil {
 			return err
 		}
@@ -533,7 +533,7 @@ func decodeFuncBody(
 				b.controls[i] = ssa.ValueID(cid)
 			}
 		}
-		nsw, err := r.count(1 << 16)
+		nsw, err := r.count(1<<16, 1)
 		if err != nil {
 			return err
 		}
@@ -589,13 +589,23 @@ func (r *exportReader) varint() (int64, error) {
 	return v, nil
 }
 
-func (r *exportReader) count(limit int) (int, error) {
+func (r *exportReader) remaining() int {
+	return len(r.b) - r.off
+}
+
+func (r *exportReader) count(limit, minRecordBytes int) (int, error) {
 	v, err := r.uvarint()
 	if err != nil {
 		return 0, err
 	}
 	if v > uint64(limit) {
 		return 0, fmt.Errorf("goir: exported IR count %d exceeds limit %d", v, limit)
+	}
+	if minRecordBytes < 1 {
+		minRecordBytes = 1
+	}
+	if maxAvail := uint64(r.remaining() / minRecordBytes); v > maxAvail {
+		return 0, fmt.Errorf("goir: exported IR count %d exceeds remaining input (%d bytes)", v, r.remaining())
 	}
 	return int(v), nil
 }

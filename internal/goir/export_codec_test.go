@@ -1,6 +1,8 @@
 package goir_test
 
 import (
+	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -126,5 +128,21 @@ func TestExportedBodiesRejectsCorruptInput(t *testing.T) {
 		if _, err := goir.DecodeExportedBodies(raw[:cut]); err == nil {
 			t.Fatalf("expected error for truncated snapshot at %d/%d bytes", cut, len(raw))
 		}
+	}
+}
+
+func TestExportedBodiesRejectsHugeCountInSmallBuffer(t *testing.T) {
+	// Construct a tiny snapshot with valid magic, empty pkgPath, widths (8, 8),
+	// and nTypes = 1<<20 to ensure DecodeExportedBodies rejects it against
+	// remaining input bytes before allocating slice backing storage.
+	buf := []byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 1}
+	buf = append(buf, 0, 8, 8) // empty pkgPath, wordSize=8, align=8
+	buf = binary.AppendUvarint(buf, 1<<20)
+	_, err := goir.DecodeExportedBodies(buf)
+	if err == nil {
+		t.Fatal("expected error for huge nTypes in tiny buffer")
+	}
+	if !strings.Contains(err.Error(), "exceeds remaining input") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -194,6 +194,8 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) int {
 	}
 	if spec.HasAttr(lir.AttrNoUnwind) {
 		attrs = append(attrs, "nounwind")
+	} else if isDef && e.opts.Target != nil && e.opts.Target.UsesDwarfEH() {
+		attrs = append(attrs, "uwtable(sync)")
 	}
 	if spec.HasAttr(lir.AttrNoReturn) {
 		attrs = append(attrs, "noreturn")

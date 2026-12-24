@@ -177,3 +177,50 @@ func TestStatIndexFutureTimestampDoesNotStayPermanentlyRacy(t *testing.T) {
 		t.Fatalf("future-timestamp file must hit stat cache on second lookup: rehashed=%v err=%v", rehashed2, err)
 	}
 }
+
+func TestStatIndexPersistRoundTripAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "stable.go")
+	if err := os.WriteFile(p, []byte("package stable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(dir, "statindex.bin")
+
+	baseNow := time.Now().Add(10 * time.Minute)
+	idx1 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+	d1, rehashed1, err := idx1.Digest(p)
+	if err != nil || !rehashed1 {
+		t.Fatalf("idx1 first Digest: rehashed=%v err=%v", rehashed1, err)
+	}
+	if err := idx1.SaveFile(indexPath); err != nil {
+		t.Fatalf("SaveFile: %v", err)
+	}
+
+	// Fresh StatIndex loads persisted settled entry and hits without re-hashing.
+	idx2 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+	if err := idx2.LoadFile(indexPath); err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	d2, rehashed2, err := idx2.Digest(p)
+	if err != nil || rehashed2 || d2 != d1 {
+		t.Fatalf("idx2 persisted hit failed: rehashed=%v match=%v err=%v", rehashed2, d2 == d1, err)
+	}
+
+	// Editing the file changes size/ctime and forces immediate re-hash.
+	if err := os.WriteFile(p, []byte("package stable // edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d3, rehashed3, err := idx2.Digest(p)
+	if err != nil || !rehashed3 || d3 == d1 {
+		t.Fatalf("idx2 must re-hash after edit: rehashed=%v same=%v err=%v", rehashed3, d3 == d1, err)
+	}
+
+	// Corrupt persisted file is ignored cleanly.
+	if err := os.WriteFile(indexPath, []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx3 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+	if err := idx3.LoadFile(indexPath); err != nil {
+		t.Fatalf("LoadFile corrupt should not fail: %v", err)
+	}
+}

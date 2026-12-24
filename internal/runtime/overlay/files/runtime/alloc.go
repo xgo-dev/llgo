@@ -14,6 +14,8 @@ const (
 	cframeHdrSize      uintptr = 16
 	cframeLargeHdrSize uintptr = 32
 	cframeSlabSize     uintptr = 16384
+	cframeSlabShift    uintptr = 14
+	cframeSlabCacheLen         = 512 // O(1) direct-mapped slab cache covering 8 MiB of cframe slabs
 	cframeSlabHdrSize  uintptr = 32
 	cframeMinPayload   uintptr = 32
 	cframeMaxPayload   uintptr = 4096
@@ -49,6 +51,7 @@ var (
 	cframeFreeCount  [cframeNumClasses]uint64
 	cframeSlabs      *cframeSlab
 	cframeCurSlab    *cframeSlab
+	cframeSlabCache  [cframeSlabCacheLen]*cframeSlab
 	cframeLargeHead  *cframeLargeNode
 	cframeMinAddr    uintptr
 	cframeMaxAddr    uintptr
@@ -167,6 +170,8 @@ func cframeCarveSlab(blockBytes uintptr) unsafe.Pointer {
 		slab.used = cframeSlabHdrSize
 		cframeSlabs = slab
 		cframeCurSlab = slab
+		cframeSlabCache[(start>>cframeSlabShift)&(cframeSlabCacheLen-1)] = slab
+		cframeSlabCache[((limit-1)>>cframeSlabShift)&(cframeSlabCacheLen-1)] = slab
 		cframeOSBytes += uint64(cframeSlabSize)
 		cframeTrackRange(start, limit)
 	}
@@ -303,9 +308,22 @@ func cframeLookupSize(frame unsafe.Pointer) uintptr {
 	if addr < cframeMinAddr || addr >= cframeMaxAddr {
 		return 0
 	}
+	// Fast path: O(1) direct-mapped slab cache lookup.
+	slot := (addr >> cframeSlabShift) & (cframeSlabCacheLen - 1)
+	if s := cframeSlabCache[slot]; s != nil {
+		minPayload := uintptr(s.base) + cframeSlabHdrSize + cframeHdrSize
+		if addr >= minPayload && addr < s.limit {
+			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+			if hdr.magic == cframeMagicPool {
+				return hdr.size
+			}
+			return 0
+		}
+	}
 	for s := cframeSlabs; s != nil; s = s.next {
 		minPayload := uintptr(s.base) + cframeSlabHdrSize + cframeHdrSize
 		if addr >= minPayload && addr < s.limit {
+			cframeSlabCache[slot] = s
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
 			if hdr.magic == cframeMagicPool {
 				return hdr.size

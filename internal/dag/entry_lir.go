@@ -13,6 +13,10 @@ import (
 // as a verified Layer-2 *lir.CGU with zero C source, zero stdio headers, and
 // zero host libc dependency.
 func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*lir.CGU, error) {
+	return buildEntryMainCGUWithArgs(spec, initSyms, mainSym, "")
+}
+
+func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym string, initArgsEnvSym string) (*lir.CGU, error) {
 	if mainSym == "" {
 		return nil, fmt.Errorf("dag: entry main symbol is empty")
 	}
@@ -26,7 +30,7 @@ func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*l
 	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 
-	declared := make(map[string]bool, len(initSyms)+1)
+	declared := make(map[string]bool, len(initSyms)+2)
 	declareVoidGoFunc := func(sym string) {
 		if sym == "" || declared[sym] {
 			return
@@ -35,6 +39,22 @@ func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*l
 		cgu.AddFunc(lir.FuncSpec{
 			Sym:     sym,
 			Sig:     lir.FuncSig{CallConv: lir.CCGo},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	}
+	if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
+		declared[initArgsEnvSym] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: initArgsEnvSym,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params: []lir.ParamSpec{
+					{TypeID: tyI32},
+					{TypeID: tyPtr},
+					{TypeID: tyPtr},
+				},
+			},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
 		})
@@ -69,6 +89,12 @@ func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*l
 		Vis:     lir.VisDefault,
 	})
 	blk := mainFn.NewBlock()
+	if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
+		pArgc := blk.AddValue(lir.OpParam, tyI32, 0, "")
+		pArgv := blk.AddValue(lir.OpParam, tyPtr, 1, "")
+		pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
+		blk.AddValue(lir.OpCall, tyVoid, 0, initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
+	}
 	for _, sym := range initSyms {
 		if sym != "" {
 			blk.AddValue(lir.OpCall, tyVoid, 0, sym)
@@ -90,10 +116,11 @@ func (d *Driver) getOrBuildEntryMain(
 	spec *target.Spec,
 	initSyms []string,
 	mainSym string,
+	initArgsEnvSym string,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 ) (ArtifactRef, error) {
-	cgu, err := buildEntryMainCGU(spec, initSyms, mainSym)
+	cgu, err := buildEntryMainCGUWithArgs(spec, initSyms, mainSym, initArgsEnvSym)
 	if err != nil {
 		return ArtifactRef{}, err
 	}

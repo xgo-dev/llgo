@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v3"
-	diskFrontendCacheVersion = 2
+	driverConfigRevision     = "llgo-driver-v12"
+	diskFrontendCacheVersion = 3
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
@@ -370,33 +370,36 @@ func estimateNodeWorkBytes(node *packages.GraphNode) int64 {
 	return max(int64(len(node.GoFiles)+len(node.AsmFiles)+1)*(256<<10), 1<<20)
 }
 
-type diskL1Record struct {
-	Version    int      `json:"v"`
-	ExportData []byte   `json:"export_data"`
-	ExportHash [32]byte `json:"export_hash"`
-	GoVersion  string   `json:"go_version"`
-}
+var diskL1BinMagic = [4]byte{'L', 'L', 'G', '1'}
 
 func loadDiskL1(dc *DiskCache, l1Key [32]byte) (*l1Entry, bool) {
 	if dc == nil {
 		return nil, false
 	}
-	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l1-v2", l1Key))
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l1-v3", l1Key))
 	if err != nil || !hit {
 		return nil, false
 	}
 	raw, err := os.ReadFile(ref.Path)
-	if err != nil {
+	if err != nil || len(raw) < 4+32+4 {
 		return nil, false
 	}
-	var rec diskL1Record
-	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != diskFrontendCacheVersion {
+	if raw[0] != diskL1BinMagic[0] || raw[1] != diskL1BinMagic[1] || raw[2] != diskL1BinMagic[2] || raw[3] != diskL1BinMagic[3] {
 		return nil, false
 	}
+	var exportHash [32]byte
+	copy(exportHash[:], raw[4:36])
+	verLen := binary.LittleEndian.Uint32(raw[36:40])
+	if uint64(verLen) > uint64(len(raw)-40) {
+		return nil, false
+	}
+	end := 40 + int(verLen)
+	goVersion := string(raw[40:end])
+	exportData := raw[end:]
 	return &l1Entry{
-		exportData: rec.ExportData,
-		exportHash: rec.ExportHash,
-		goVersion:  rec.GoVersion,
+		exportData: exportData,
+		exportHash: exportHash,
+		goVersion:  goVersion,
 	}, true
 }
 
@@ -404,16 +407,13 @@ func saveDiskL1(dc *DiskCache, l1Key [32]byte, e *l1Entry) {
 	if dc == nil || e == nil {
 		return
 	}
-	raw, err := json.Marshal(diskL1Record{
-		Version:    diskFrontendCacheVersion,
-		ExportData: e.exportData,
-		ExportHash: e.exportHash,
-		GoVersion:  e.goVersion,
-	})
-	if err != nil {
-		return
-	}
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l1-v2", l1Key), raw)
+	buf := make([]byte, 4+32+4+len(e.goVersion)+len(e.exportData))
+	copy(buf[0:4], diskL1BinMagic[:])
+	copy(buf[4:36], e.exportHash[:])
+	binary.LittleEndian.PutUint32(buf[36:40], uint32(len(e.goVersion)))
+	copy(buf[40:40+len(e.goVersion)], e.goVersion)
+	copy(buf[40+len(e.goVersion):], e.exportData)
+	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l1-v3", l1Key), buf)
 }
 
 type diskCgoMeta struct {
@@ -466,10 +466,13 @@ type diskL2Index struct {
 	Version       int                         `json:"v"`
 	SummaryDigest [32]byte                    `json:"summary_digest"`
 	HasPkgInit    bool                        `json:"has_pkg_init"`
+	HasGCRoots    bool                        `json:"has_gc_roots,omitempty"`
 	GoVersion     string                      `json:"go_version"`
 	CgoMeta       *diskCgoMeta                `json:"cgo_meta,omitempty"`
 	HasAsm        bool                        `json:"has_asm,omitempty"`
 	AsmSigs       map[string]plan9asm.FuncSig `json:"asm_sigs,omitempty"`
+	AsmGoAsmH     string                      `json:"asm_go_asm_h,omitempty"`
+	AsmSymAliases map[string]string           `json:"asm_sym_aliases,omitempty"`
 }
 
 func loadDiskL2Index(dc *DiskCache, l2Key [32]byte) (*diskL2Index, bool) {
@@ -499,10 +502,13 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 		Version:       diskFrontendCacheVersion,
 		SummaryDigest: e.summaryDigest,
 		HasPkgInit:    e.hasPkgInit,
+		HasGCRoots:    e.hasGCRoots,
 		GoVersion:     e.goVersion,
 		CgoMeta:       toDiskCgoMeta(e.cgoMeta),
 		HasAsm:        e.hasAsm,
 		AsmSigs:       e.asmSigsSnapshot(),
+		AsmGoAsmH:     e.asmGoAsmH,
+		AsmSymAliases: e.asmSymAliases,
 	})
 	if err != nil {
 		return
@@ -529,7 +535,56 @@ func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) {
 	if dc == nil || len(raw) == 0 {
 		return
 	}
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2sum-v2", l2Key), raw)
+	key := deriveDiskKey("llgo-disk-l2sum-v2", l2Key)
+	if dc.Has(key) {
+		return
+	}
+	_, _ = dc.PutBytes(key, raw)
+}
+
+func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
+	if dc == nil {
+		return nil, false
+	}
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2exp-v1", l2Key))
+	if err != nil || !hit {
+		return nil, false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	pkg, err := goir.DecodeExportedBodies(raw)
+	if err != nil {
+		return nil, false
+	}
+	return pkg, true
+}
+
+func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
+	if dc == nil || pkg == nil {
+		return
+	}
+	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
+	if dc.Has(key) {
+		return
+	}
+	var inlineSyms map[string]bool
+	if sum := pkg.Summary(); sum != nil {
+		for _, fs := range sum.Funcs {
+			if fs.InlineCandidate {
+				if inlineSyms == nil {
+					inlineSyms = make(map[string]bool)
+				}
+				inlineSyms[fs.Sym] = true
+			}
+		}
+	}
+	raw, err := goir.EncodeExportedBodies(pkg, inlineSyms)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	_, _ = dc.PutBytes(key, raw)
 }
 
 func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
@@ -622,10 +677,16 @@ func storeKeyManifest(dc *DiskCache, manifestKey [32]byte, keys [][32]byte) {
 	_, _ = dc.PutBytes(manifestKey, raw)
 }
 
-func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig) [32]byte {
+func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig, goAsmH string, aliases map[string]string) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pre-asm-v2")
+	writeLenStr(h, "llgo-pre-asm-v4")
 	h.Write(l2Key[:])
+	writeLenStr(h, goAsmH)
+	writeU64(h, uint64(len(aliases)))
+	for _, k := range slices.Sorted(maps.Keys(aliases)) {
+		writeLenStr(h, k)
+		writeLenStr(h, aliases[k])
+	}
 	writeU64(h, uint64(len(sigs)))
 	writeSlots := func(slots []plan9asm.Slot) {
 		writeU64(h, uint64(len(slots)))

@@ -48,14 +48,16 @@ type gcSpan struct {
 	elemSize  uintptr
 	reqSize   uintptr
 
-	nelems    uint16
-	nalloc    uint16
-	freeCur   uint16
-	bitmapW   uint8
-	kind      uint8
-	class     uint8
-	noscan    uint8
-	inPartial uint8
+	nelems     uint16
+	nalloc     uint16
+	freeCur    uint16
+	bitmapW    uint8
+	kind       uint8
+	class      uint8
+	noscan     uint8
+	inPartial  uint8
+	registered uint8
+	dead       uint8
 
 	partPrev *gcSpan
 	partNext *gcSpan
@@ -315,6 +317,8 @@ func gcRegisterSpan(sp *gcSpan) {
 	e.start = sp.start
 	e.limit = sp.limit
 	e.sp = sp
+	sp.registered = 1
+	sp.dead = 0
 	gcSpanIdxLen++
 
 	gcHeapMinAddr = gcSpanIdxEntry(0).start
@@ -330,12 +334,10 @@ func gcRegisterSpan(sp *gcSpan) {
 	}
 }
 
+// gcInvalidateSpanPageCache clears direct-mapped page cache slots pointing to sp.
+//
 //go:nosplit
-func gcUnregisterSpan(sp *gcSpan) {
-	if sp == nil || gcSpanIdxLen == 0 {
-		return
-	}
-	// Invalidate direct-mapped page cache entries referencing sp.
+func gcInvalidateSpanPageCache(sp *gcSpan) {
 	firstP := sp.start >> gcPageCacheShift
 	lastP := (sp.limit - 1) >> gcPageCacheShift
 	if lastP-firstP < gcPageCacheSize {
@@ -352,27 +354,33 @@ func gcUnregisterSpan(sp *gcSpan) {
 			}
 		}
 	}
+}
 
-	lo := uintptr(0)
-	hi := gcSpanIdxLen
-	for lo < hi {
-		mid := lo + ((hi - lo) >> 1)
-		cur := gcSpanIdxEntry(mid).start
-		if cur < sp.start {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+// gcCompactSpanIdx removes all spans marked dead in a single O(n) pass over
+// the sorted span index instead of shifting per freed span during sweep.
+//
+//go:nosplit
+func gcCompactSpanIdx() {
+	if gcSpanIdxLen == 0 {
+		return
 	}
-	if lo < gcSpanIdxLen && gcSpanIdxEntry(lo).sp == sp {
-		entrySz := unsafe.Sizeof(gcSpanRange{})
-		if lo+1 < gcSpanIdxLen {
-			dst := unsafe.Add(unsafe.Pointer(gcSpanIdxPtr), lo*entrySz)
-			src := unsafe.Add(dst, entrySz)
-			memmove(dst, src, (gcSpanIdxLen-lo-1)*entrySz)
+	var out uintptr
+	for i := uintptr(0); i < gcSpanIdxLen; i++ {
+		src := gcSpanIdxEntry(i)
+		sp := src.sp
+		if sp == nil || sp.dead != 0 {
+			if sp != nil {
+				gcInvalidateSpanPageCache(sp)
+				sp.registered = 0
+			}
+			continue
 		}
-		gcSpanIdxLen--
+		if out != i {
+			*gcSpanIdxEntry(out) = *src
+		}
+		out++
 	}
+	gcSpanIdxLen = out
 	if gcSpanIdxLen == 0 {
 		gcHeapMinAddr = 0
 		gcHeapMaxAddr = 0
@@ -587,7 +595,9 @@ func gcAllocFreshSmallSpan(cls int, ns uint8) *gcSpan {
 		sp.markBits[w] = 0
 	}
 	gcLinkSpan(&gcSmallSpans, sp)
-	gcRegisterSpan(sp)
+	if sp.registered == 0 {
+		gcRegisterSpan(sp)
+	}
 	gcLiveSpans++
 	return sp
 }
