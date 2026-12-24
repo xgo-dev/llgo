@@ -49,3 +49,10 @@ type Backend interface {
 	CompileCGU(cgu *lir.CGU, opts Options) (*CompileOutput, error)
 	Close() error
 }
+
+// IRCompiler is an optional interface implemented by LLVM backends capable of
+// compiling pre-generated textual LLVM IR (such as Stage 7 Plan 9 assembly
+// translated via github.com/xgo-dev/p9ir) directly to object code or bitcode.
+type IRCompiler interface {
+	CompileIR(irText string, opts Options) (*CompileOutput, error)
+}

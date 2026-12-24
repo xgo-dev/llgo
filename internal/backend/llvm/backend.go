@@ -51,7 +51,10 @@ type Backend struct {
 	closed       atomic.Bool
 }
 
-var _ backend.Backend = (*Backend)(nil)
+var (
+	_ backend.Backend    = (*Backend)(nil)
+	_ backend.IRCompiler = (*Backend)(nil)
+)
 
 // New creates a pure-Go textual LLVM IR backend adapter.
 // If cfg.ClangPath is explicitly set and cannot be located, New returns an error.
@@ -235,7 +238,41 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	return out, nil
 }
 
-// Close releases backend resources. Subsequent CompileCGU calls return an error.
+// CompileIR compiles pre-generated LLVM textual IR (such as Stage 7 Plan 9
+// assembly translated by github.com/xgo-dev/p9ir) to object code (.o) and/or
+// bitcode (.bc) using the backend's configured clang toolchain.
+func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.CompileOutput, error) {
+	if b == nil {
+		return nil, errors.New("llvm: nil Backend")
+	}
+	if b.closed.Load() {
+		return nil, errors.New("llvm: backend is closed")
+	}
+	addrSize := int64(8)
+	if opts.Target != nil && opts.Target.PtrSize() != 0 {
+		addrSize = opts.Target.PtrSize()
+	}
+	rt, err := resolveTarget(opts.Target, addrSize)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &backend.CompileOutput{}
+	if opts.EmitIR {
+		out.IR = irText
+	}
+	if opts.EmitObject || opts.EmitBitcode {
+		obj, bc, err := b.compileWithClang(irText, rt, opts)
+		if err != nil {
+			return nil, err
+		}
+		out.Object = obj
+		out.Bitcode = bc
+	}
+	return out, nil
+}
+
+// Close releases backend resources. Subsequent CompileCGU/CompileIR calls return an error.
 func (b *Backend) Close() error {
 	if b != nil {
 		b.closed.Store(true)

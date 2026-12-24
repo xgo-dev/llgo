@@ -802,4 +802,28 @@ func TestReviewEdgeCasesAndValidation(t *testing.T) {
 			t.Fatal("expected unresolvable LLGO_CLANG env to return error instead of falling back to PATH")
 		}
 	})
+
+	t.Run("CompileIR", func(t *testing.T) {
+		be, err := llvm.New(llvm.Config{})
+		if err != nil {
+			t.Fatalf("llvm.New: %v", err)
+		}
+		defer be.Close()
+		const sampleIR = "define i64 @demo.add(i64 %a, i64 %b) {\nentry:\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n"
+		spec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+		out, err := be.CompileIR(sampleIR, backend.Options{Target: spec, EmitIR: true})
+		if err != nil || out.IR != sampleIR {
+			t.Fatalf("CompileIR(EmitIR): out=%+v err=%v", out, err)
+		}
+		if be.ClangPath() != "" {
+			objOut, err := be.CompileIR(sampleIR, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitObject: true})
+			if err != nil || len(objOut.Object) == 0 {
+				t.Fatalf("CompileIR(EmitObject): len=%d err=%v", len(objOut.Object), err)
+			}
+		}
+		_ = be.Close()
+		if _, err := be.CompileIR(sampleIR, backend.Options{Target: spec, EmitIR: true}); err == nil {
+			t.Fatal("expected CompileIR on closed backend to fail")
+		}
+	})
 }
