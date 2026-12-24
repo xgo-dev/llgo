@@ -2,9 +2,10 @@
 CGUSharding.lean — LLGo NewGen Formal Verification (Group 2 / Stage 7 `internal/lir`)
 
 Target package/rule:
-  internal/lir/shard.go: Deterministic hybrid CGU sharding (`ShardCGU`), atomic
-  `F` / `F$resume` coroutine pair co-location, cross-shard `LinkInternal`/`LinkPrivate`
-  visibility promotion (`LinkExternal + VisHidden`), and per-shard warm-edit isolation.
+  internal/lir/shard.go & internal/lir/hash.go: Deterministic hybrid CGU sharding
+  (`ShardCGU`), atomic `F` / `F$resume` coroutine pair co-location, cross-shard
+  `LinkInternal`/`LinkPrivate` visibility promotion (`LinkExternal + VisHidden`),
+  per-shard `DebugInfo` filtering/hashing, and per-shard warm-edit isolation.
 
 Model & assumptions:
   A verified package CGU defines a finite list of unique symbols `defs : List Sym`
@@ -17,8 +18,8 @@ Model & assumptions:
     already-external symbols untouched.
   - A coroutine pair `(f, fres)` is co-located when `owner f = owner fres` and `fres`
     is referenced only from `owner f` (never cross-shard).
-  - A shard digest `shardHash` hashes only symbols belonging to shard `s` (via body hash
-    map `bodyHash : Sym → Hash`).
+  - A shard digest `shardHash` hashes only symbols and filtered `DebugInfo` belonging
+    to shard `s` (via body hash map `bodyHash : Sym → Hash`).
 
 Proved theorems:
   1. `shard_partition_exact`: Grouping `defs` by `owner` partitions `defs` so EVERY
@@ -40,8 +41,8 @@ Proved theorems:
      `F` and `F$resume` in distinct shards breaks `Linkage.internal` preservation.
 
 Tie to code:
-  Mirrors `internal/lir/shard.go` (`ShardCGU`, `ComputeHash`); real `*lir.CGU` shard
-  outputs and negative mutants are verified independently in
+  Mirrors `internal/lir/shard.go` (`ShardCGU`) and `internal/lir/hash.go` (`ComputeHash`);
+  real `*lir.CGU` shard outputs and negative mutants are verified independently in
   `internal/lir/shard_formal_test.go`.
 -/
 
