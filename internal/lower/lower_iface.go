@@ -27,6 +27,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 		srcVal := fl.getVal(v.ArgID(0))
 		srcTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", srcVal)
 		srcData := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", srcVal)
+		fl.registerBaseOf(srcData, srcVal)
 		tabPtr := srcTab
 		if dstT.Valid() && dstT.Kind() == goir.TypeInterface {
 			switch {
@@ -41,7 +42,21 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, isEfaceVal, "")
 				rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), dstT))
 				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, srcTab)
+				fl.lirFn.Value(tabPtr).SetPos(v.Pos())
 				fl.markSafepoint(tabPtr, nil)
+				fl.wrapDeferInvokeIfNeeded(tabPtr)
+				// Trap cleanly via runtime.panicAssert if a non-nil interface fails
+				// I2I conversion instead of returning a nil itab that later SIGSEGVs.
+				nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+				srcNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", srcTab, nullPtr)
+				tabIsNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tabPtr, nullPtr)
+				failed := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", srcNonNil, tabIsNil)
+				bFail := fl.lirFn.AddBlock()
+				bOK := fl.lirFn.AddBlock()
+				fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{failed}, []ssa.BlockID{bFail, bOK})
+				pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, srcTab)
+				fl.finishPanicBlock(bFail, pCall, v.Pos())
+				fl.curBlk = bOK
 			}
 		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
@@ -174,19 +189,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		bFail := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 		pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
-		fl.markSafepoint(pCall, nil)
-		if fl.hasDefer {
-			bNorm := fl.lirFn.AddBlock()
-			bLPad := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bFail, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-			fl.routeUnwindToDeferDrain(bLPad, ex)
-		} else {
-			fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
-		}
+		fl.finishPanicBlock(bFail, pCall, v.Pos())
 		fl.curBlk = bHit
 		if targetT.HasPointers() {
 			fl.registerGCRoot(outIface, targetT.ID())
@@ -321,19 +324,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 	bFail := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 	pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
-	fl.markSafepoint(pCall, nil)
-	if fl.hasDefer {
-		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(bFail, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
-	} else {
-		fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
-	}
+	fl.finishPanicBlock(bFail, pCall, v.Pos())
 
 	fl.curBlk = bHit
 	val := extractHit(bHit)

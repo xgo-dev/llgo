@@ -208,6 +208,7 @@ type pkgBuilder struct {
 	localNamedScope map[*gotypes.TypeName]string
 	fileByTokFile   map[*token.File]*ast.File
 	selectCaseTID   TypeID
+	mapIterBufTID   TypeID
 
 	// Summary tracking collected during AST->GoIR lowering.
 	boxedConcrete  map[TypeID]gotypes.Type

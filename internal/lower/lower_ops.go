@@ -257,22 +257,32 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			stride = argT.Elem().Size()
 		case goir.TypePointer:
 			basePtr = baseVal
-			if argT.Elem().Kind() == goir.TypeArray {
+			if v.Type().Kind() == goir.TypePointer {
+				stride = v.Type().Elem().Size()
+			} else if argT.Elem().Kind() == goir.TypeArray {
 				stride = argT.Elem().Elem().Size()
 			} else {
 				stride = argT.Elem().Size()
 			}
 		default:
 			basePtr = baseVal
-		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, idxVal)
-		fl.registerBaseOf(lid, baseVal)
-		if argT.Kind() == goir.TypePointer {
-			if fl.stackAllocSet[baseVal] {
-				fl.stackAllocSet[lid] = true
+			if v.Type().Kind() == goir.TypePointer {
+				stride = v.Type().Elem().Size()
 			}
-			if fl.noWBSet[baseVal] {
-				fl.noWBSet[lid] = true
+		}
+		var lid ssa.ValueID
+		if stride == 0 {
+			lid = basePtr
+		} else {
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, idxVal)
+			fl.registerBaseOf(lid, baseVal)
+			if argT.Kind() == goir.TypePointer {
+				if fl.stackAllocSet[baseVal] {
+					fl.stackAllocSet[lid] = true
+				}
+				if fl.noWBSet[baseVal] {
+					fl.noWBSet[lid] = true
+				}
 			}
 		}
 		fl.valMap[v.ID()] = lid
@@ -305,6 +315,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpMemZero:
+		if v.NumArgs() == 1 && v.Arg(0).Type().Kind() == goir.TypeSlice {
+			return fl.lowerSliceClear(v)
+		}
 		dst := fl.getVal(v.ArgID(0))
 		var sz ssa.ValueID
 		if v.NumArgs() >= 2 {
@@ -409,7 +422,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.curBlk = bOK
 			return nil
 		}
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
+		pCall := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
+		fl.lirFn.Value(pCall).SetPos(v.Pos())
+		fl.markSafepoint(pCall, nil)
+		fl.wrapDeferInvokeIfNeeded(pCall)
 		return nil
 
 	case goir.OpNilCheck:

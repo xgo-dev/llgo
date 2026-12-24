@@ -282,7 +282,7 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	size, ptrData int64,
 	hash uint32,
 	tflag, align, fieldAlign, kind uint8,
-	eqValSym, gcDataSym, strName, ptrToThisSym string,
+	eqValSym, gcDataSym, strName string,
 ) {
 	ws := b.e.wordSize
 	b.e.putWord(b.buf[0:ws], uint64(size))
@@ -302,10 +302,19 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	}
 	strOff := b.addNameOff(strName, "", exported, false)
 	binary.LittleEndian.PutUint32(b.buf[4*ws+8:4*ws+12], uint32(strOff))
-	if ptrToThisSym != "" {
-		ptrOff := b.addIndirOff(ptrToThisSym)
-		binary.LittleEndian.PutUint32(b.buf[4*ws+12:4*ws+16], uint32(ptrOff))
+}
+
+// writePtrToThis appends the optional PtrToThis indirection slot AFTER all
+// kind-specific embedded payloads (such as InterfaceType $imethods names/types
+// and UncommonType methods) so LinkOnceODR cross-package deduplication never
+// shifts offsets referenced by separate $imethods globals.
+func (b *typeDescBuilder) writePtrToThis(ptrToThisSym string) {
+	if ptrToThisSym == "" {
+		return
 	}
+	ws := b.e.wordSize
+	ptrOff := b.addIndirOff(ptrToThisSym)
+	binary.LittleEndian.PutUint32(b.buf[4*ws+12:4*ws+16], uint32(ptrOff))
 }
 
 func (b *typeDescBuilder) finish(sym string, vis lir.Visibility) {
@@ -379,11 +388,9 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	var methods []concreteMethod
 	if t.Kind() != goir.TypeInterface && !e.opts.PruneMethodTables {
-		if mk := typeMethodSetKey(t); mk != "" {
-			if ms := e.methodsByTy[mk]; len(ms) > 0 {
-				tflag |= tflagUncommon
-				methods = ms
-			}
+		if ms := e.concreteMethodsFor(t); len(ms) > 0 {
+			tflag |= tflagUncommon
+			methods = ms
 		}
 	}
 
@@ -415,7 +422,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	b.writeABITypeHeader(
 		t.Size(), ptrData, typeHash32(desc),
 		tflag, align, align, e.abiKind(t),
-		eqValSym, gcDataSym, nameText, ptrToThisSym,
+		eqValSym, gcDataSym, nameText,
 	)
 
 	// Kind-specific abi.*Type extension starting at offset cs.
@@ -488,7 +495,11 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
 	if len(methods) > 0 {
-		if pkgPath := typeDeclPkgPath(t); pkgPath != "" {
+		pkgPath := typeDeclPkgPath(t)
+		if pkgPath == "" && methods[0].pkgPath != "" {
+			pkgPath = methods[0].pkgPath
+		}
+		if pkgPath != "" {
 			pkgOff := b.addNameOff(pkgPath, "", false, false)
 			binary.LittleEndian.PutUint32(b.buf[uncommonOff:uncommonOff+4], uint32(pkgOff))
 		}
@@ -516,6 +527,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 			binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
 		}
 	}
+	b.writePtrToThis(ptrToThisSym)
 	b.finish(sym, e.symVis())
 	return nil
 }

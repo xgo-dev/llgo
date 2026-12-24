@@ -398,6 +398,31 @@ func (a *analyzeState) includeCaps(u goir.ReachUses) {
 	}
 }
 
+func isMethodFuncSym(sym string) bool {
+	if !strings.HasPrefix(sym, "(") {
+		return false
+	}
+	idx := strings.Index(sym, ").")
+	if idx < 0 {
+		return false
+	}
+	mname := sym[idx+2:]
+	return mname != "" && !strings.ContainsAny(mname, "$./()")
+}
+
+func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
+	s := a.pkgByPath[pkgPath]
+	if s == nil {
+		return
+	}
+	for i := range s.Funcs {
+		fs := &s.Funcs[i]
+		if !fs.IsDecl && isMethodFuncSym(fs.Sym) {
+			a.markFuncReachable(fs.Sym)
+		}
+	}
+}
+
 func (a *analyzeState) activateAllMethodTables() {
 	if a.allMTActivated {
 		return
@@ -406,6 +431,11 @@ func (a *analyzeState) activateAllMethodTables() {
 	for _, methods := range a.liveBoxedBySlot {
 		for m := range methods {
 			a.markSymReachable(m)
+		}
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		if a.pkgReachable[pkgPath] {
+			a.markPkgMethodsReachable(pkgPath)
 		}
 	}
 }
@@ -508,7 +538,7 @@ func (a *analyzeState) drainWorklists() {
 				if fs.Sym == "" {
 					continue
 				}
-				if retainAll || fs.IsRoot {
+				if retainAll || fs.IsRoot || (a.allMTActivated && !fs.IsDecl && isMethodFuncSym(fs.Sym)) {
 					a.markFuncReachable(fs.Sym)
 				}
 			}

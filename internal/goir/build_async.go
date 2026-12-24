@@ -37,6 +37,36 @@ func (b *pkgBuilder) selectCaseType() TypeID {
 	return b.selectCaseTID
 }
 
+// mapIterBufType returns a target-exact GoIR struct type matching Go 1.24+
+// internal/runtime/maps.Iter followed by an 8-byte started-flag tail so GC
+// scans only the pointer fields (key, elem, typ, m, tab, group) whether the
+// iterator stays on stack or is promoted to heap across a coroutine suspend.
+func (b *pkgBuilder) mapIterBufType() TypeID {
+	if b.mapIterBufTID != 0 {
+		return b.mapIterBufTID
+	}
+	uptrTID := b.types.basic(TypeUnsafePtr)
+	u64TID := b.types.basic(TypeUint64)
+	u8TID := b.types.basic(TypeUint8)
+	intTID := b.types.basic(TypeInt)
+	b.mapIterBufTID = b.pkg.AddStructType("", []FieldDesc{
+		{Name: "key", TypeID: uptrTID},
+		{Name: "elem", TypeID: uptrTID},
+		{Name: "typ", TypeID: uptrTID},
+		{Name: "m", TypeID: uptrTID},
+		{Name: "entryOffset", TypeID: u64TID},
+		{Name: "dirOffset", TypeID: u64TID},
+		{Name: "clearSeq", TypeID: u64TID},
+		{Name: "globalDepth", TypeID: u8TID},
+		{Name: "dirIdx", TypeID: intTID},
+		{Name: "tab", TypeID: uptrTID},
+		{Name: "group", TypeID: uptrTID},
+		{Name: "entryIdx", TypeID: u64TID},
+		{Name: "started", TypeID: u64TID},
+	})
+	return b.mapIterBufTID
+}
+
 func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 	rangeT := fl.exprConcreteType(s.X)
 	intTID := fl.b.types.basic(TypeInt)
@@ -227,13 +257,16 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 
 	case *gotypes.Map:
 		mVal := fl.lowerExpr(s.X)
-		iterTID := fl.b.types.basic(TypeUnsafePtr)
+		iterBufTID := fl.b.mapIterBufType()
+		iterPtrTID := fl.b.types.ptrTo(iterBufTID)
 		keyGoT := fl.substType(u.Key())
 		valGoT := fl.substType(u.Elem())
 		keyTID := fl.b.types.lower(keyGoT)
 		valTID := fl.b.types.lower(valGoT)
 
-		itRes, _ := fl.emitMemTuple(OpMapIterInit, 0, 0, 0, 0, []TypeID{iterTID}, s.X.Pos(), mVal)
+		iterSlot := fl.emitAllocInCurBlock(iterBufTID, nil)
+		iterSlot.promotable = false
+		itRes, _ := fl.emitMemTuple(OpMapIterInit, 0, 0, 0, 0, []TypeID{iterPtrTID}, s.X.Pos(), mVal, iterSlot.ptrVal)
 		itVal := itRes[0]
 
 		headBlk := fl.newBlock()

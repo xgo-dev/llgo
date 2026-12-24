@@ -127,7 +127,7 @@ func isNoUnwindRuntimeCall(sym string) bool {
 	case "runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
 		"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
 		"runtime.strequal", "runtime.strequalVal", "runtime.memequal",
-		"runtime.strhash", "runtime.memhash", "runtime.indexByte",
+		"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
 		"runtime.convT", "runtime.makeClosure",
 		"runtime.slicebytetostring", "runtime.stringtoslicebyte",
 		"runtime.stringtoslicerune", "runtime.slicerunetostring",

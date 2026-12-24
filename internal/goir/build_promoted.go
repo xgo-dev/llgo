@@ -28,7 +28,12 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		return cmp.Or(cmp.Compare(a.concrete, c.concrete), cmp.Compare(a.iface, c.iface))
 	})
 
+	seenConcrete := make(map[TypeID]bool, len(pairs))
 	for _, pair := range pairs {
+		if seenConcrete[pair.concrete] {
+			continue
+		}
+		seenConcrete[pair.concrete] = true
 		concreteGoT := b.boxedConcrete[pair.concrete]
 		if concreteGoT == nil || containsUninstantiatedTypeParam(concreteGoT, nil) {
 			continue
@@ -36,16 +41,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		mset := gotypes.NewMethodSet(concreteGoT)
 		if mset == nil || mset.Len() == 0 {
 			continue
-		}
-		ifaceT := b.pkg.Type(pair.iface)
-		wantAll := ifaceT.IsEmptyInterface()
-		var wantMethods map[string]bool
-		if !wantAll {
-			wantMethods = make(map[string]bool, ifaceT.NumMethods())
-			for i := range ifaceT.NumMethods() {
-				m := ifaceT.Method(i)
-				wantMethods[m.Name+"|"+m.PkgPath] = true
-			}
 		}
 
 		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
@@ -61,16 +56,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			// Never synthesize an unexported promoted method owned by a foreign package.
 			if !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
 				continue
-			}
-			if !wantAll {
-				pkgPath := ""
-				if fn.Pkg() != nil {
-					pkgPath = fn.Pkg().Path()
-				}
-				key := fn.Name() + "|" + normalizeIdentPkg(fn.Name(), pkgPath, b.pkg.PkgPath())
-				if !wantMethods[key] {
-					continue
-				}
 			}
 			wrapSym := "(" + recvName + ")." + fn.Name()
 			if b.pkg.Func(wrapSym).IsDefined() || b.thunkEmitted[wrapSym] {

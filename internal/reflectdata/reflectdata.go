@@ -13,8 +13,8 @@
 //     *funcval closure globals (rtti.eqval.* / rtti.hashval.*) whose offset-0
 //     word relocates to the actual rtti.eq.* / rtti.hash.* function, backed by
 //     runtime overlay alg implementations (memequal, strequal, interequal,
-//     nilinterequal, memhash, strhash, f32hash, f64hash, c64hash, c128hash,
-//     interhash, nilinterhash).
+//     nilinterequal, memhash, memhash32, memhash64, strhash, f32hash, f64hash,
+//     c64hash, c128hash, interhash, nilinterhash).
 //   - Because LLGo links via standard system linkers (ld64/lld/wasm-ld),
 //     NameOff fields store direct byte offsets to abi.Name payloads embedded in
 //     the same descriptor global, and TypeOff/TextOff fields use tagged
@@ -191,6 +191,7 @@ type emitter struct {
 	sliceToElem       map[goir.TypeID]goir.Type
 	unnamedFuncByDesc map[string]goir.Type
 	methodsByTy       map[string][]concreteMethod
+	anonMethodsByKey  map[string][]concreteMethod
 	emittedTypes      []goir.Type
 	memTypeCache      map[goir.TypeID]lir.TypeID
 	ssaTypeCache      map[goir.TypeID]lir.TypeID
@@ -236,6 +237,7 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		sliceToElem:       make(map[goir.TypeID]goir.Type),
 		unnamedFuncByDesc: make(map[string]goir.Type),
 		methodsByTy:       make(map[string][]concreteMethod),
+		anonMethodsByKey:  make(map[string][]concreteMethod),
 		memTypeCache:      make(map[goir.TypeID]lir.TypeID),
 		ssaTypeCache:      make(map[goir.TypeID]lir.TypeID),
 	}
@@ -385,20 +387,74 @@ func (e *emitter) emitFuncValGlobal(valSym, fnSym string) string {
 	return valSym
 }
 
+func sortConcreteMethods(ms []concreteMethod) {
+	slices.SortFunc(ms, func(a, b concreteMethod) int {
+		ea, eb := isExportedName(a.name), isExportedName(b.name)
+		if ea != eb {
+			if ea {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.pkgPath, b.pkgPath))
+	})
+}
+
+func (e *emitter) concreteMethodsFor(t goir.Type) []concreteMethod {
+	if !t.Valid() || t.Kind() == goir.TypeInterface {
+		return nil
+	}
+	if mk := typeMethodSetKey(t); mk != "" {
+		return e.methodsByTy[mk]
+	}
+	return e.anonMethodsByKey[e.typeKey(t)]
+}
+
 // collectConcreteMethods indexes methods under their declared receiver type key
 // (`T` for value receivers, `*T` for pointer receivers) and promotes value-
 // receiver methods of `T` into `*T`'s method set per Go's method-set rules.
-// Pointer-receiver methods are NEVER copied into value type `T`'s method set.
+// Anonymous structs (e.g. `struct{ io.Writer; fmt.Stringer }`) are indexed by
+// canonical type key so both UncommonType tables and itables see their promoted
+// methods. Pointer-receiver methods are NEVER copied into value type `T`.
 func (e *emitter) collectConcreteMethods() {
 	seen := make(map[string]map[string]bool)
 	var valRecvs []string
 	seenValRecv := make(map[string]bool)
+	seenAnon := make(map[string]map[string]bool)
+	var anonValRecvs []goir.Type
+	seenAnonValRecv := make(map[goir.TypeID]bool)
 
 	for i := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(i)
 		recv, mname, ok := parseMethodSym(fn.Sym())
 		if !ok {
 			continue
+		}
+		if fsig := fn.Sig(); fsig.Valid() && fsig.NumParams() > 0 {
+			if recvT := fsig.Param(0); recvT.Valid() && typeMethodSetKey(recvT) == "" && recvT.Kind() != goir.TypeInterface {
+				tk := e.typeKey(recvT)
+				mPkg := e.pkg.PkgPath()
+				mk := methodKey(mname, mPkg)
+				if seenAnon[tk] == nil {
+					seenAnon[tk] = make(map[string]bool)
+				}
+				if !seenAnon[tk][mk] {
+					seenAnon[tk][mk] = true
+					isVal := recvT.Kind() != goir.TypePointer
+					if isVal && !seenAnonValRecv[recvT.ID()] {
+						seenAnonValRecv[recvT.ID()] = true
+						anonValRecvs = append(anonValRecvs, recvT)
+					}
+					e.anonMethodsByKey[tk] = append(e.anonMethodsByKey[tk], concreteMethod{
+						name:      mname,
+						pkgPath:   mPkg,
+						sym:       fn.Sym(),
+						sig:       fn.SigID(),
+						isValRecv: isVal,
+					})
+				}
+				continue
+			}
 		}
 		mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
 		mk := methodKey(mname, mPkg)
@@ -439,19 +495,32 @@ func (e *emitter) collectConcreteMethods() {
 			e.methodsByTy[ptrRecv] = append(e.methodsByTy[ptrRecv], cm)
 		}
 	}
+	for _, recvT := range anonValRecvs {
+		ptrT, ok := e.ptrToType[recvT.ID()]
+		if !ok {
+			continue
+		}
+		valKey := e.typeKey(recvT)
+		ptrKey := e.typeKey(ptrT)
+		if seenAnon[ptrKey] == nil {
+			seenAnon[ptrKey] = make(map[string]bool)
+		}
+		for _, cm := range e.anonMethodsByKey[valKey] {
+			mk := methodKey(cm.name, cm.pkgPath)
+			if seenAnon[ptrKey][mk] {
+				continue
+			}
+			seenAnon[ptrKey][mk] = true
+			e.anonMethodsByKey[ptrKey] = append(e.anonMethodsByKey[ptrKey], cm)
+		}
+	}
 
 	// Sort each method table in abi.UncommonType order: exported methods first
 	// (by name), followed by unexported methods (by name, then pkgPath).
 	for k := range e.methodsByTy {
-		slices.SortFunc(e.methodsByTy[k], func(a, b concreteMethod) int {
-			ea, eb := isExportedName(a.name), isExportedName(b.name)
-			if ea != eb {
-				if ea {
-					return -1
-				}
-				return 1
-			}
-			return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.pkgPath, b.pkgPath))
-		})
+		sortConcreteMethods(e.methodsByTy[k])
+	}
+	for k := range e.anonMethodsByKey {
+		sortConcreteMethods(e.anonMethodsByKey[k])
 	}
 }

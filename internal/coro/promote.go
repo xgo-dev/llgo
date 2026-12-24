@@ -310,9 +310,15 @@ func findPromotedAllocs(
 						pushDerived(uid)
 					case goir.OpLoad, goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
 						goir.OpSliceLen, goir.OpSliceCap, goir.OpStringLen, goir.OpIfaceType,
-						goir.OpMemZero, goir.OpKeepAlive,
+						goir.OpMemZero, goir.OpKeepAlive, goir.OpMapIterNext,
 						goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
 						// Pure dereference, metadata read, or comparison does not escape address.
+					case goir.OpMapIterInit:
+						if uv.NumArgs() >= 2 && uv.ArgID(1) == cur {
+							pushDerived(uid)
+						} else {
+							unsafe = true
+						}
 					case goir.OpStore:
 						// Storing cur as the VALUE (arg[1]) into any memory (including
 						// self-referential struct `s.self = &s`) escapes the address.

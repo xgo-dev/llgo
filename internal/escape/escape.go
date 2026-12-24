@@ -318,6 +318,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					mutated[v.ArgID(0)] = true
 				}
 
+			case goir.OpMapIterInit:
+				if v.NumArgs() >= 2 {
+					mutated[v.ArgID(1)] = true
+					addFlow(v.ArgID(1), vid)
+					recordStore(v.ArgID(1), v.ArgID(0))
+				}
+
 			case goir.OpChanSend:
 				if v.NumArgs() >= 2 {
 					escapes[v.ArgID(1)] = true

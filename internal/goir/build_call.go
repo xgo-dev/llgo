@@ -12,24 +12,13 @@ func (fl *funcLowerer) lowerTypeAssert(x *ast.TypeAssertExpr, commaOK bool) []in
 	ifaceVal := fl.lowerExpr(x.X)
 	dstGoT := fl.exprConcreteType(x.Type)
 	dstTID := fl.b.types.lower(dstGoT)
-	boolTID := fl.b.types.basic(TypeBool)
-	res, _ := fl.emitMemTuple(OpTypeAssert, 0, 0, dstTID, 0, []TypeID{dstTID, boolTID}, x.Pos(), ifaceVal)
 	if commaOK {
+		boolTID := fl.b.types.basic(TypeBool)
+		res, _ := fl.emitMemTuple(OpTypeAssert, 0, 0, dstTID, 0, []TypeID{dstTID, boolTID}, x.Pos(), ifaceVal)
 		return res
 	}
-	okBlk := fl.newBlock()
-	panicBlk := fl.newBlock()
-	fl.termIf(res[1], okBlk, panicBlk)
-
-	fl.curBlk = panicBlk
-	anyTID := fl.b.types.lower(gotypes.NewInterfaceType(nil, nil))
-	msg := fl.emitConstString(fl.b.types.basic(TypeString), "interface conversion: type assertion failed")
-	boxed, _ := fl.emitMemTuple(OpMakeIface, 0, 0, fl.vals[msg].typeID, 0, []TypeID{anyTID}, x.Pos(), msg)
-	fl.emitMemTuple(OpPanic, 0, 0, 0, 0, nil, x.Pos(), boxed[0])
-	fl.termExit(boxed[0])
-
-	fl.curBlk = okBlk
-	return []int{res[0]}
+	res, _ := fl.emitMemTuple(OpTypeAssert, 0, 0, dstTID, 0, []TypeID{dstTID}, x.Pos(), ifaceVal)
+	return res
 }
 
 // ---------------------------------------------------------------------------
