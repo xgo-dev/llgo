@@ -195,7 +195,7 @@ func TestParseTestCLIArgs(t *testing.T) {
 
 func TestCLITestNoTestFilesPackage(t *testing.T) {
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/notestcli\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
