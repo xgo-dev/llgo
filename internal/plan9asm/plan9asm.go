@@ -1,29 +1,12 @@
-// Package plan9asm compiles unmodified Go Plan 9 assembly (.s) files into
-// verified backend-agnostic lir.CGU units for Stage 7 code generation.
+// Package plan9asm is the Stage 7 adapter translating unmodified Go / Plan 9
+// assembly (.s) files into portable LLVM IR text (.ll) via the pure-Go
+// github.com/xgo-dev/p9ir library (zero CGo, zero LLVM C/C++ bindings).
 //
-// Pipeline:
-//  1. Preprocessor & Parser (parse.go): handles #include (resolving names
-//     strictly against Config.Headers rather than the host filesystem, with
-//     built-in textflag.h and funcdata.h definitions plus an empty go_asm.h
-//     placeholder that callers override via Config.Headers["go_asm.h"] when
-//     .s files reference compiler-generated struct offsets or constants),
-//     #define object-like and function-like macros (with depth and expansion
-//     budgets), #ifdef/#ifndef/#if/#elif/#else/#endif, comments, line
-//     continuations, TEXT/DATA/GLOBL directives, labels, and addressing modes.
-//  2. Lowering (lower.go, amd64.go, arm64.go): canonicalizes Go middle-dot
-//     symbols, emits DATA/GLOBL tables as lir.Global records with relocations,
-//     lowers trivial branch-free routines directly to pure physical LIR SSA, and
-//     lowers full amd64/arm64 routines to LLVM-MC/gas OpInlineAsm with explicit
-//     FP/SB bindings, scoped local labels, and conservative register clobbers.
-//  3. Verification: every emitted *lir.CGU passes cgu.Verify() and
-//     cgu.VerifyAggregateLimit(64) before returning.
-//
-// InlineAsm encoding in lir.Value:
-//   - AuxSym stores "<asmTemplate>\x00<llvmConstraints>" (parsed via SplitInlineAsm).
-//   - AuxInt stores an InlineAsmFlags bitmask.
-//   - Templates follow LLVM IR inline asm conventions: $0, $1, ... refer to bound
-//     output/input operands, $$ emits a literal '$' for AT&T immediates, AT&T
-//     registers use single '%' (%rax, %xmm0), and AArch64 uses standard UAL syntax.
+// Each non-empty .s source file is preprocessed against deterministic virtual
+// headers (textflag.h, funcdata.h, go_asm.h, plus Config.Headers), parsed, and
+// translated independently so file-local `<>` symbols never collide across
+// sibling files. Stage 7 backends implementing backend.IRCompiler compile each
+// CompiledFile.IR directly to native object code (.o) or LTO bitcode (.bc).
 package plan9asm
 
 import (
@@ -32,31 +15,7 @@ import (
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/target"
-)
-
-// Flag represents Go Plan 9 textflag.h symbol and function attribute bits.
-type Flag uint32
-
-const (
-	FlagNoProf        Flag = 1
-	FlagDupOK         Flag = 2
-	FlagNoSplit       Flag = 4
-	FlagROData        Flag = 8
-	FlagNoPtr         Flag = 16
-	FlagWrapper       Flag = 32
-	FlagNeedCtxt      Flag = 64
-	FlagTLSBSS        Flag = 256
-	FlagNoFrame       Flag = 512
-	FlagReflectMethod Flag = 1024
-	FlagTopFrame      Flag = 2048
-	FlagABIWrapper    Flag = 4096
-)
-
-// InlineAsmFlags are stored in lir.Value.AuxInt for lir.OpInlineAsm instructions.
-const (
-	InlineAsmSideEffects  int64 = 1 << 0
-	InlineAsmAlignStack   int64 = 1 << 1
-	InlineAsmIntelDialect int64 = 1 << 2
+	"github.com/xgo-dev/p9ir"
 )
 
 // ABI identifies the calling convention suffix on a Plan 9 TEXT symbol.
@@ -79,7 +38,7 @@ func (a ABI) String() string {
 	}
 }
 
-// SlotKind identifies the physical scalar or pointer kind of a Go ABI slot.
+// SlotKind identifies the physical scalar or pointer kind of a Go ABI0 slot.
 type SlotKind uint8
 
 const (
@@ -109,8 +68,38 @@ func (k SlotKind) Size(ptrSize int64) int64 {
 	}
 }
 
+func (k SlotKind) llvmType(ptrSize int64) p9ir.LLVMType {
+	switch k {
+	case SlotI8:
+		return p9ir.I8
+	case SlotI16:
+		return p9ir.I16
+	case SlotI32:
+		return p9ir.I32
+	case SlotI64:
+		return p9ir.I64
+	case SlotF32:
+		return p9ir.LLVMType("float")
+	case SlotF64:
+		return p9ir.LLVMType("double")
+	case SlotPtr:
+		return p9ir.Ptr
+	case SlotUintptr:
+		if ptrSize == 4 {
+			return p9ir.I32
+		}
+		return p9ir.I64
+	default:
+		if ptrSize == 4 {
+			return p9ir.I32
+		}
+		return p9ir.I64
+	}
+}
+
 // Slot describes one flattened scalar or pointer parameter/result slot in a Go
-// function signature (aggregates like slices/strings are flattened into consecutive slots).
+// function signature (aggregates like slices/strings are flattened into
+// consecutive slots matching Go ABI0 frame layout).
 type Slot struct {
 	Name      string
 	Kind      SlotKind
@@ -118,7 +107,7 @@ type Slot struct {
 	HasOffset bool
 }
 
-// FuncSig supplies optional Go signature metadata for a Plan 9 TEXT symbol.
+// FuncSig supplies Go ABI0 signature metadata for a Plan 9 TEXT symbol.
 type FuncSig struct {
 	Params  []Slot
 	Results []Slot
@@ -131,17 +120,36 @@ type SourceFile struct {
 	Data []byte
 }
 
-// Config configures preprocessing, parsing, and LIR lowering.
+// Config configures Stage 7 Plan 9 assembly preprocessing and p9ir translation.
 type Config struct {
-	PkgPath string
-	Target  *target.Spec
-	ID      string
-	Defines map[string]string
-	Headers map[string]string
-	Sigs    map[string]FuncSig
+	PkgPath         string
+	Target          *target.Spec
+	ID              string
+	Defines         map[string]string
+	Headers         map[string]string
+	Sigs            map[string]FuncSig
+	VolatileGlobals map[string]bool
+	AnnotateSource  bool
 }
 
-// Error bundles structured diagnostics produced by Parse or Compile.
+// CompiledFile holds the p9ir-translated LLVM IR text (.ll) for one .s file.
+type CompiledFile struct {
+	Name    string
+	IR      string
+	Hash    [32]byte
+	Funcs   []string
+	Globals []string
+}
+
+// CompiledUnit holds the Stage 7 Plan 9 assembly translation output for a
+// package. Empty/comment-only marker .s files are omitted from Files.
+type CompiledUnit struct {
+	ID    string
+	Files []CompiledFile
+	Hash  [32]byte
+}
+
+// Error bundles structured diagnostics produced by Compile.
 type Error struct {
 	Diagnostics []diag.Diagnostic
 }
@@ -160,151 +168,31 @@ func (e *Error) Error() string {
 	return b.String()
 }
 
-// Unit is the parsed representation of one or more Plan 9 assembly files.
-type Unit struct {
-	Files  []string
-	Funcs  []*TextFunc
-	Data   []DataStmt
-	Globls []GloblStmt
+// ArchSupported reports whether github.com/xgo-dev/p9ir supports translating
+// Plan 9 assembly for the given GOARCH.
+func ArchSupported(goarch string) bool {
+	_, err := p9irArchFor(goarch)
+	return err == nil
 }
 
-// TextFunc represents a parsed Plan 9 TEXT function definition.
-type TextFunc struct {
-	FileIdx   int
-	Span      diag.Span
-	RawSym    string
-	Sym       string
-	ABI       ABI
-	FileLocal bool
-	Flags     Flag
-	FrameSize int64
-	ArgSize   int64 // -1 when omitted in TEXT header
-	Stmts     []Stmt
-}
-
-// DataKind classifies the value payload of a Plan 9 DATA directive.
-type DataKind uint8
-
-const (
-	DataInt DataKind = iota + 1
-	DataFloat
-	DataString
-	DataSymAddr
-)
-
-// DataStmt represents a parsed `DATA sym+off(SB)/width, value` directive.
-type DataStmt struct {
-	FileIdx   int
-	Span      diag.Span
-	RawSym    string
-	Sym       string
-	FileLocal bool
-	Offset    int64
-	Width     int64
-	Kind      DataKind
-	IntVal    uint64
-	FloatVal  float64
-	StrVal    string
-	TargetRaw string
-	TargetSym string
-	TargetOff int64
-	TargetLoc bool
-}
-
-// GloblStmt represents a parsed `GLOBL sym(SB), flags, $size` directive.
-type GloblStmt struct {
-	FileIdx   int
-	Span      diag.Span
-	RawSym    string
-	Sym       string
-	FileLocal bool
-	Flags     Flag
-	Size      int64
-}
-
-// StmtKind distinguishes labels from instructions inside a TextFunc.
-type StmtKind uint8
-
-const (
-	StmtLabel StmtKind = iota + 1
-	StmtInstr
-)
-
-// Stmt is a single label or instruction inside a TextFunc.
-type Stmt struct {
-	Kind  StmtKind
-	Span  diag.Span
-	Label string
-	Instr Instr
-}
-
-// Instr is a parsed Plan 9 assembly instruction.
-type Instr struct {
-	Op       string
-	Operands []Operand
-}
-
-// OperandKind classifies a parsed Plan 9 instruction operand.
-type OperandKind uint8
-
-const (
-	OpInvalid OperandKind = iota
-	OpReg
-	OpImm
-	OpFloatImm
-	OpSymAddr
-	OpMem
-	OpLabel
-	OpRegList
-	OpRegPair
-	OpShift
-)
-
-// MemBase identifies Plan 9 pseudo-registers in memory operands.
-type MemBase uint8
-
-const (
-	MemReg MemBase = iota
-	MemSB
-	MemFP
-	MemSP
-	MemPC
-)
-
-// Operand represents one parsed Plan 9 instruction operand.
-type Operand struct {
-	Kind     OperandKind
-	Raw      string
-	Reg      string
-	Imm      int64
-	UImm     uint64
-	FloatImm float64
-	Sym      string
-	Offset   int64
-	MemBase  MemBase
-	BaseReg  string
-	IndexReg string
-	Scale    int64
-	RegList  []string
-	ShiftOp  string
-	ShiftAmt int64
-	ShiftReg string
-}
-
-// SplitInlineAsm splits a lir.OpInlineAsm Value.AuxSym into its assembly
-// template string and LLVM constraint string.
-func SplitInlineAsm(auxSym string) (asm, constraints string) {
-	asm, constraints, _ = strings.Cut(auxSym, "\x00")
-	return asm, constraints
-}
-
-func joinInlineAsm(asm, constraints string) string {
-	return asm + "\x00" + constraints
+func p9irArchFor(goarch string) (p9ir.Arch, error) {
+	switch goarch {
+	case "amd64", "386":
+		return p9ir.ArchAMD64, nil
+	case "arm":
+		return p9ir.ArchARM, nil
+	case "arm64":
+		return p9ir.ArchARM64, nil
+	case "wasm":
+		return p9ir.ArchWASM, nil
+	default:
+		return "", fmt.Errorf("plan9asm: unsupported GOARCH %q", goarch)
+	}
 }
 
 // CanonicalSym resolves a raw Plan 9 symbol name (Unicode middle dot U+00B7,
-// division slash U+2215, file-local <> suffix, and <ABI0>/<ABIInternal> suffixes)
-// into a canonical Go/LIR symbol name.
+// division slash U+2215, file-local <> suffix, and <ABI0>/<ABIInternal>
+// suffixes) into a canonical Go/LLVM symbol name.
 func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) {
 	s := strings.TrimSpace(rawSym)
 	switch {
@@ -323,35 +211,28 @@ func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) 
 	case strings.HasPrefix(s, midDot):
 		name := strings.TrimPrefix(s, midDot)
 		if pkgPath != "" {
-			sym = pkgPath + "." + name
+			s = pkgPath + "." + name
 		} else {
-			sym = name
+			s = name
 		}
 	case strings.Contains(s, midDot):
-		sym = strings.ReplaceAll(s, midDot, ".")
-	case fileLocal && pkgPath != "":
-		sym = pkgPath + "." + s
-	default:
-		sym = s
+		pkg, name, _ := strings.Cut(s, midDot)
+		if pkg == "" || pkg == `""` {
+			if pkgPath != "" {
+				s = pkgPath + "." + name
+			} else {
+				s = name
+			}
+		} else {
+			s = pkg + "." + name
+		}
+	case strings.HasPrefix(s, `"".`):
+		name := strings.TrimPrefix(s, `"".`)
+		if pkgPath != "" {
+			s = pkgPath + "." + name
+		} else {
+			s = name
+		}
 	}
-	return sym, abi, fileLocal
-}
-
-func newDiagError(bag *diag.Bag) error {
-	if bag == nil || !bag.HasErrors() {
-		return nil
-	}
-	all := bag.All()
-	cp := make([]diag.Diagnostic, len(all))
-	copy(cp, all)
-	return &Error{Diagnostics: cp}
-}
-
-func addErr(bag *diag.Bag, code string, span diag.Span, format string, args ...any) {
-	bag.Add(diag.Diagnostic{
-		Code:     code,
-		Severity: diag.SeverityError,
-		Span:     span,
-		Message:  fmt.Sprintf(format, args...),
-	})
+	return s, abi, fileLocal
 }

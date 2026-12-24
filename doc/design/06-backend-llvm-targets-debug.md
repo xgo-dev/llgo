@@ -36,7 +36,7 @@ Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint
 
 ## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
 
-- Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) into native LLVM hardware intrinsics/instructions (evaluating reuse of `xgo-dev/plan9asm` vs. `p9ir` lowering straight into `lir`/LLVM IR).
+- Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) via pure-Go `github.com/xgo-dev/p9ir` (zero LLVM C++/CGo bindings, full `amd64`/`386`/`arm64`/`arm`/`wasm` ISA coverage including hardware crypto/SIMD/SVE/AVX-512/x87/LL-SC intrinsics) into per-file portable LLVM IR text (`.ll`), compiled directly by Stage 7 `backend.IRCompiler` (`internal/backend/llvm.Backend.CompileIR`).
 - Guarantees hardware-accelerated cryptography (`AES-GCM`, `SHA256`, `CRC32`) out of the box with zero GOROOT patches and full IEEE-754-2019 NaN-propagating `FMAX`/`FMIN` compliance.
 
 ---

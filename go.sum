@@ -1,2 +1,6 @@
+github.com/xgo-dev/p9ir v0.1.3 h1:3TYHl1WHK92+gIaCwiEpCwfjwrpcThIEXgL0b/NBNUE=
+github.com/xgo-dev/p9ir v0.1.3/go.mod h1:TsfOQ54PzxU7hRfAX2CV6CePl156oe1d0QUetHAZBio=
+golang.org/x/arch v0.14.0 h1:z9JUEZWr8x4rR0OU6c4/4t6E6jOZ8/QBS2bBYBm4tx4=
+golang.org/x/arch v0.14.0/go.mod h1:FEVrYAQjsQXMVJ1nsMoVVXPZg6p2JE2mx8psSWTDQys=
 golang.org/x/mod v0.44.0 h1:hg0fDBZ88WVX4qybWUskhnZCKlW/QT+FsC6RL0a8DhQ=
 golang.org/x/mod v0.44.0/go.mod h1:xvLutBHi5/CniiRvjdOQFmiqkA+6W75eqB/YrRpUnVo=
