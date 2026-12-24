@@ -1,0 +1,282 @@
+package lower
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
+	srcT := fl.pl.pkg.Type(v.AuxType())
+	if v.AuxType() == 0 && v.NumArgs() >= 1 {
+		srcT = v.Arg(0).Type()
+	}
+	resTypes := fl.dataResultTypes(v)
+	var dstT goir.Type
+	if len(resTypes) > 0 {
+		dstT = resTypes[0]
+	}
+
+	// Interface-to-interface conversion (e.g. non-empty interface -> any).
+	if v.NumArgs() >= 1 && srcT.Kind() == goir.TypeInterface {
+		srcVal := fl.getVal(v.ArgID(0))
+		srcTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", srcVal)
+		srcData := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", srcVal)
+		tabPtr := srcTab
+		if dstT.Valid() && dstT.IsEmptyInterface() && !srcT.IsEmptyInterface() {
+			tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", srcTab)
+			fl.lirFn.Value(tabPtr).AddFlags(lir.FlagNoUnwind)
+		}
+		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
+		i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, tabPtr)
+		i2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, srcData)
+		if len(resTypes) > 0 {
+			fl.registerGCRoot(i2, resTypes[0].ID())
+		}
+		fl.bindSingleOrTuple(v, i2)
+		return nil
+	}
+
+	rttiSym := reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), srcT)
+	rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
+	tabPtr := rttiPtr
+	if dstT.Valid() && dstT.Kind() == goir.TypeInterface && !dstT.IsEmptyInterface() {
+		tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.ITabSymbol(dstT, srcT))
+	}
+
+	var dataPtr ssa.ValueID
+	if v.NumArgs() == 0 {
+		dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	} else {
+		argGo := v.Arg(0)
+		argVal := fl.getVal(v.ArgID(0))
+		if isSingleGoPtrKind(argGo.Type()) {
+			dataPtr = argVal
+		} else {
+			boxSlot := fl.preBoxSlot[v.ID()]
+			if isLargeAggregate(argGo.Type()) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal, sz)
+			} else if argGo.Type().Size() > 0 {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal)
+			}
+			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
+			fl.markSafepoint(dataPtr, nil)
+		}
+	}
+
+	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
+	i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, tabPtr)
+	i2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, dataPtr)
+	if len(resTypes) > 0 {
+		fl.registerGCRoot(i2, resTypes[0].ID())
+	}
+	fl.bindSingleOrTuple(v, i2)
+	return nil
+}
+
+func (fl *funcLowerer) lowerIfaceType(v goir.Value) error {
+	ifc := fl.getVal(v.ArgID(0))
+	tab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
+	if it := v.Arg(0).Type(); it.Kind() == goir.TypeInterface && !it.IsEmptyInterface() {
+		rtti := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", tab)
+		fl.lirFn.Value(rtti).AddFlags(lir.FlagNoUnwind)
+		fl.valMap[v.ID()] = rtti
+		return nil
+	}
+	fl.valMap[v.ID()] = tab
+	return nil
+}
+
+func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
+	ifc := fl.getVal(v.ArgID(0))
+	srcT := v.Arg(0).Type()
+	targetT := fl.pl.pkg.Type(v.AuxType())
+	resTypes := fl.dataResultTypes(v)
+	commaOK := len(resTypes) >= 2
+
+	tab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
+	data := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
+	fl.registerBaseOf(data, ifc)
+
+	isEfaceVal := int64(0)
+	if srcT.Kind() == goir.TypeInterface && srcT.IsEmptyInterface() {
+		isEfaceVal = 1
+	}
+	isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, isEfaceVal, "")
+	rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), targetT))
+
+	// Interface-to-interface assertions delegate to runtime.assertI2I2 / assertI2I.
+	if targetT.Kind() == goir.TypeInterface {
+		var ok ssa.ValueID
+		var outIface ssa.ValueID
+		if targetT.IsEmptyInterface() {
+			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", tab, nullPtr)
+			outTab := tab
+			if isEfaceVal == 0 {
+				outTab = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", tab)
+				fl.lirFn.Value(outTab).AddFlags(lir.FlagNoUnwind)
+			}
+			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
+			i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, outTab)
+			outIface = fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, data)
+		} else {
+			outTab := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, tab)
+			fl.lirFn.Value(outTab).AddFlags(lir.FlagNoUnwind)
+			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", outTab, nullPtr)
+			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
+			i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, outTab)
+			outIface = fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, data)
+		}
+		if commaOK {
+			if targetT.HasPointers() {
+				fl.registerGCRoot(outIface, targetT.ID())
+			}
+			fl.tupleResults[v.ID()] = []ssa.ValueID{outIface, ok}
+			return nil
+		}
+		bHit := fl.lirFn.AddBlock()
+		bFail := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
+		pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
+		fl.markSafepoint(pCall, nil)
+		fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+		fl.curBlk = bHit
+		if targetT.HasPointers() {
+			fl.registerGCRoot(outIface, targetT.ID())
+		}
+		fl.bindSingleOrTuple(v, outIface)
+		return nil
+	}
+
+	// Concrete target type T: uniform C-ABI check returning i1, then typed extraction.
+	ok := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.assertI2TCheck", rttiPtr, isEface, tab)
+	fl.lirFn.Value(ok).AddFlags(lir.FlagNoUnwind)
+
+	dstPhys, err := fl.tl.lowerSSAType(targetT.ID())
+	if err != nil {
+		return err
+	}
+
+	extractHit := func(blk ssa.BlockID) ssa.ValueID {
+		if targetT.Size() == 0 {
+			return fl.lirFn.AddValue(blk, lir.OpConstZero, dstPhys, 0, "")
+		}
+		if isSingleGoPtrKind(targetT) {
+			return data
+		}
+		if isLargeAggregate(targetT) {
+			slot := fl.preAllocSlot[v.ID()]
+			sz := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, targetT.Size(), "")
+			_ = fl.lirFn.AddValue(blk, lir.OpMemmove, fl.tl.voidT, max(targetT.Align(), 1), "", slot, data, sz)
+			return slot
+		}
+		return fl.lirFn.AddValue(blk, lir.OpLoad, dstPhys, max(targetT.Align(), 1), "", data)
+	}
+
+	if commaOK {
+		if targetT.Size() == 0 {
+			zeroVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, dstPhys, 0, "")
+			fl.tupleResults[v.ID()] = []ssa.ValueID{zeroVal, ok}
+			return nil
+		}
+		bHit := fl.lirFn.AddBlock()
+		bMiss := fl.lirFn.AddBlock()
+		bMerge := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bMiss})
+
+		hitVal := extractHit(bHit)
+		fl.lirFn.SetBlock(bHit, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+		var missVal ssa.ValueID
+		if isLargeAggregate(targetT) {
+			slot := fl.preAllocSlot[v.ID()]
+			zByte := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.i8T, 0, "")
+			sz := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.wordT, targetT.Size(), "")
+			_ = fl.lirFn.AddValue(bMiss, lir.OpMemset, fl.tl.voidT, max(targetT.Align(), 1), "", slot, zByte, sz)
+			missVal = slot
+		} else {
+			missVal = fl.lirFn.AddValue(bMiss, lir.OpConstZero, dstPhys, 0, "")
+		}
+		fl.lirFn.SetBlock(bMiss, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+		fl.curBlk = bMerge
+		var merged ssa.ValueID
+		if isLargeAggregate(targetT) {
+			merged = fl.preAllocSlot[v.ID()]
+		} else {
+			merged = fl.lirFn.AddValue(bMerge, lir.OpPhi, dstPhys, 0, "", hitVal, missVal)
+			if targetT.HasPointers() {
+				fl.registerGCRoot(merged, targetT.ID())
+			}
+		}
+		fl.tupleResults[v.ID()] = []ssa.ValueID{merged, ok}
+		return nil
+	}
+
+	bHit := fl.lirFn.AddBlock()
+	bFail := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
+	pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
+	fl.markSafepoint(pCall, nil)
+	fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+
+	fl.curBlk = bHit
+	val := extractHit(bHit)
+	if targetT.HasPointers() && !isLargeAggregate(targetT) {
+		fl.registerGCRoot(val, targetT.ID())
+	}
+	fl.bindSingleOrTuple(v, val)
+	return nil
+}
+
+func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
+	ifc := fl.getVal(v.ArgID(0))
+	itab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
+	recv := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
+	fl.registerBaseOf(recv, ifc)
+	methodIdx := int64(0)
+	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface && ifcT.NumMethods() > 1 {
+		want := v.SymName()
+		if paren := strings.IndexByte(want, '('); paren >= 0 {
+			want = want[:paren]
+		}
+		if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
+			want = want[dot+1:]
+		}
+		for mi := range ifcT.NumMethods() {
+			if ifcT.Method(mi).Name == want {
+				methodIdx = int64(mi)
+				break
+			}
+		}
+	}
+	funSlot := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.itabFunOffset()+methodIdx*fl.tl.wordSize, "itab.fun", itab)
+	fnPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", funSlot)
+
+	resTypes := fl.dataResultTypes(v)
+	argTypes := make([]goir.Type, 0, v.NumArgs())
+	rawArgs := make([]ssa.ValueID, 0, v.NumArgs())
+	// Receiver data pointer + remaining explicit call arguments.
+	argTypes = append(argTypes, v.Arg(0).Type())
+	rawArgs = append(rawArgs, recv)
+	for i := 1; i < v.NumArgs(); i++ {
+		argTypes = append(argTypes, v.Arg(i).Type())
+		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
+	}
+	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, directive.CallConvGo, false)
+	if err != nil {
+		return err
+	}
+	sretSlots := fl.preSRetSlots[v.ID()]
+	for _, rIdx := range ls.sretResultIdx {
+		rawArgs = append(rawArgs, sretSlots[rIdx])
+	}
+	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlots, nil, true)
+}
