@@ -1,0 +1,250 @@
+//go:build llgo && !freestanding
+
+package runtime
+
+import (
+	"internal/abi"
+	"internal/runtime/maps"
+	"unsafe"
+)
+
+// Go 1.24+ SwissMap bridge delegating 100% of SwissTable storage, probing,
+// growth, fast32/fast64/faststr paths, iteration, and cloning directly to
+// unmodified GOROOT internal/runtime/maps.
+
+//go:linkname mapsErrNilAssign internal/runtime/maps.errNilAssign
+var mapsErrNilAssign error
+
+var mapsAlgDone bool
+
+func init() {
+	mapsErrNilAssign = plainError("assignment to entry in nil map")
+	ensureMapsAlgInit()
+}
+
+func ensureMapsAlgInit() {
+	if !mapsAlgDone {
+		initMapAlg()
+		mapsAlgDone = true
+	}
+}
+
+// --- Runtime hooks pushed into unmodified GOROOT internal/runtime/maps ---
+
+//go:linkname mapsFatal internal/runtime/maps.fatal
+func mapsFatal(s string) { gopanic(plainError(s)) }
+
+//go:linkname mapsRand internal/runtime/maps.rand
+func mapsRand() uint64 { return rand() }
+
+//go:linkname mapsNewobject internal/runtime/maps.newobject
+func mapsNewobject(t *abi.Type) unsafe.Pointer {
+	if t == nil || t.Size_ == 0 {
+		return unsafe.Pointer(&zeroVal[0])
+	}
+	if t.PtrBytes == 0 {
+		return gcAllocNoScan(t.Size_)
+	}
+	return gcAlloc(t.Size_, unsafe.Pointer(t))
+}
+
+//go:linkname mapsNewarray internal/runtime/maps.newarray
+func mapsNewarray(t *abi.Type, n int) unsafe.Pointer {
+	if t == nil || t.Size_ == 0 || n <= 0 {
+		return unsafe.Pointer(&zeroVal[0])
+	}
+	total := t.Size_ * uintptr(n)
+	if t.PtrBytes == 0 {
+		return gcAllocNoScan(total)
+	}
+	return gcAlloc(total, unsafe.Pointer(t))
+}
+
+//go:linkname mapsTypedmemmove internal/runtime/maps.typedmemmove
+func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
+	if t == nil || t.Size_ == 0 {
+		return
+	}
+	if t.PtrBytes > 0 {
+		gcWriteBarrierRange(tlsPtr(), dst, t.Size_)
+	}
+	sysMemmove(dst, src, t.Size_)
+}
+
+//go:linkname mapsTypedmemclr internal/runtime/maps.typedmemclr
+func mapsTypedmemclr(t *abi.Type, ptr unsafe.Pointer) {
+	if t == nil || t.Size_ == 0 {
+		return
+	}
+	if t.PtrBytes > 0 {
+		gcWriteBarrierRange(tlsPtr(), ptr, t.Size_)
+	}
+	sysMemclr(ptr, t.Size_)
+}
+
+//go:linkname mapsTypeString internal/runtime/maps.typeString
+func mapsTypeString(t *abi.Type) string {
+	return sysTypeString(unsafe.Pointer(t))
+}
+
+// --- Core map entrypoints called by Stage 6 lowering ---
+
+const maxMapAlloc = uintptr(1) << (unsafe.Sizeof(uintptr(0))*6 - 2)
+
+func makemap_small() *maps.Map {
+	ensureMapsAlgInit()
+	return maps.NewEmptyMap()
+}
+
+func makemap(t *abiMapType, hint int, m *maps.Map) *maps.Map {
+	ensureMapsAlgInit()
+	if hint < 0 {
+		hint = 0
+	}
+	return maps.NewMap(t, uintptr(hint), m, maxMapAlloc)
+}
+
+func makemap64(t *abiMapType, hint int64, m *maps.Map) *maps.Map {
+	if int64(int(hint)) != hint {
+		hint = 0
+	}
+	return makemap(t, int(hint), m)
+}
+
+// Pushed from unmodified GOROOT internal/runtime/maps via //go:linkname.
+//
+//go:linkname mapaccess1
+func mapaccess1(t *abiMapType, m *maps.Map, key unsafe.Pointer) unsafe.Pointer
+
+//go:linkname mapaccess2
+func mapaccess2(t *abiMapType, m *maps.Map, key unsafe.Pointer) (unsafe.Pointer, bool)
+
+//go:linkname mapassign
+func mapassign(t *abiMapType, m *maps.Map, key unsafe.Pointer) unsafe.Pointer
+
+//go:linkname mapaccess2_faststr
+func mapaccess2_faststr(t *abiMapType, m *maps.Map, ky string) (unsafe.Pointer, bool)
+
+//go:linkname mapassign_faststr
+func mapassign_faststr(t *abiMapType, m *maps.Map, s string) unsafe.Pointer
+
+//go:linkname mapdelete_faststr
+func mapdelete_faststr(t *abiMapType, m *maps.Map, ky string)
+
+func mapaccess(t *abiMapType, m *maps.Map, key unsafe.Pointer) (unsafe.Pointer, bool) {
+	return mapaccess2(t, m, key)
+}
+
+func mapdelete(t *abiMapType, m *maps.Map, key unsafe.Pointer) {
+	m.Delete(t, key)
+}
+
+func mapclear(t *abiMapType, m *maps.Map) {
+	m.Clear(t)
+}
+
+func maplen(m *maps.Map) int {
+	if m == nil {
+		return 0
+	}
+	return int(m.Used())
+}
+
+func mapiterinit(t *abiMapType, m *maps.Map, it *maps.Iter) {
+	it.Init(t, m)
+	it.Next()
+}
+
+func mapiternext(it *maps.Iter) {
+	it.Next()
+}
+
+// --- Reflect, internal/reflectlite, and maps.Clone runtime bridges ---
+
+//go:linkname reflectliteMaplen internal/reflectlite.maplen
+func reflectliteMaplen(m *maps.Map) int { return maplen(m) }
+
+//go:linkname reflectMaplen reflect.maplen
+func reflectMaplen(m *maps.Map) int { return maplen(m) }
+
+//go:linkname reflectMakemap reflect.makemap
+func reflectMakemap(t *abiMapType, cap int) *maps.Map {
+	if t.Key.Equal == nil {
+		gopanic(plainError("runtime.reflect_makemap: unsupported map key type"))
+	}
+	return makemap(t, cap, nil)
+}
+
+//go:linkname reflectMapaccess reflect.mapaccess
+func reflectMapaccess(t *abiMapType, m *maps.Map, key unsafe.Pointer) unsafe.Pointer {
+	elem, ok := mapaccess2(t, m, key)
+	if !ok {
+		return nil
+	}
+	return elem
+}
+
+//go:linkname reflectMapaccessFaststr reflect.mapaccess_faststr
+func reflectMapaccessFaststr(t *abiMapType, m *maps.Map, key string) unsafe.Pointer {
+	elem, ok := mapaccess2_faststr(t, m, key)
+	if !ok {
+		return nil
+	}
+	return elem
+}
+
+//go:linkname reflectMapassign0 reflect.mapassign0
+func reflectMapassign0(t *abiMapType, m *maps.Map, key, elem unsafe.Pointer) {
+	p := mapassign(t, m, key)
+	mapsTypedmemmove(t.Elem, p, elem)
+}
+
+//go:linkname reflectMapassignFaststr0 reflect.mapassign_faststr0
+func reflectMapassignFaststr0(t *abiMapType, m *maps.Map, key string, elem unsafe.Pointer) {
+	p := mapassign_faststr(t, m, key)
+	mapsTypedmemmove(t.Elem, p, elem)
+}
+
+//go:linkname reflectMapdelete reflect.mapdelete
+func reflectMapdelete(t *abiMapType, m *maps.Map, key unsafe.Pointer) { mapdelete(t, m, key) }
+
+//go:linkname reflectMapdeleteFaststr reflect.mapdelete_faststr
+func reflectMapdeleteFaststr(t *abiMapType, m *maps.Map, key string) { mapdelete_faststr(t, m, key) }
+
+//go:linkname reflectMapclear reflect.mapclear
+func reflectMapclear(t *abiMapType, m *maps.Map) { mapclear(t, m) }
+
+//go:linkname reflectMapiterinit reflect.mapiterinit
+func reflectMapiterinit(t *abiMapType, m *maps.Map, it *maps.Iter) { mapiterinit(t, m, it) }
+
+//go:linkname reflectMapiternext reflect.mapiternext
+func reflectMapiternext(it *maps.Iter) { mapiternext(it) }
+
+//go:linkname reflectMapiterkey reflect.mapiterkey
+func reflectMapiterkey(it *maps.Iter) unsafe.Pointer {
+	if it == nil {
+		return nil
+	}
+	return it.Key()
+}
+
+//go:linkname reflectMapiterelem reflect.mapiterelem
+func reflectMapiterelem(it *maps.Iter) unsafe.Pointer {
+	if it == nil {
+		return nil
+	}
+	return it.Elem()
+}
+
+//go:linkname mapsClone maps.clone
+func mapsClone(m any) any {
+	ef := *(*efaceWord)(unsafe.Pointer(&m))
+	if ef.data == nil {
+		return m
+	}
+	ensureMapsAlgInit()
+	typ := (*abiMapType)(ef.typ)
+	cloned := cloneSwissMap(typ, (*maps.Map)(ef.data))
+	out := efaceWord{typ: ef.typ, data: unsafe.Pointer(cloned)}
+	return *(*any)(unsafe.Pointer(&out))
+}

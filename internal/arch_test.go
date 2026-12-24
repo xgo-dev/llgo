@@ -82,10 +82,11 @@ var newGenLayerRules = map[string]layerRule{
 		allowCGo:             true,
 		allowLLVM:            true,
 	},
-	"internal/plan9asm":   {allowedModuleImports: []string{"diag", "target", "internal/lir"}},
-	"internal/linker":     {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/dag":        {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker"}},
-	"internal/runtime/gc": {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
+	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "target", "internal/lir"}},
+	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
+	"internal/dag":             {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker"}},
+	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
+	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
 }
 
 func scanPackageImports(repoRoot, pkgRel string) ([]string, bool, error) {
