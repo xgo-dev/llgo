@@ -473,7 +473,7 @@ func main() {
 		t.Fatal("expected synthesized pure-Go runtime unit to define runtime.init")
 	}
 	calls1 := cguMainCallOrder(cap1.findCGU("llgo.entry.main"))
-	wantCalls1 := []string{"runtime.init", "main.init", "main.main"}
+	wantCalls1 := []string{"runtime.init", "main.$registerGCRoots", "main.init", "main.main"}
 	if strings.Join(calls1, ",") != strings.Join(wantCalls1, ",") {
 		t.Fatalf("cold entry main call order = %v, want %v", calls1, wantCalls1)
 	}
@@ -522,7 +522,14 @@ func main() {
 		t.Fatal("expected synthesized runtime unit to hit DiskCache on build 2")
 	}
 	calls2 := cguMainCallOrder(cap2.findCGU("llgo.entry.main"))
-	wantCalls2 := []string{"runtime.init", "example.com/synthrtinit/dep.init", "main.init", "main.main"}
+	wantCalls2 := []string{
+		"runtime.init",
+		"example.com/synthrtinit/dep.$registerGCRoots",
+		"main.$registerGCRoots",
+		"example.com/synthrtinit/dep.init",
+		"main.init",
+		"main.main",
+	}
 	if strings.Join(calls2, ",") != strings.Join(wantCalls2, ",") {
 		t.Fatalf("warm-runtime entry main call order = %v, want %v", calls2, wantCalls2)
 	}

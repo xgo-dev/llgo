@@ -19,6 +19,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -178,6 +179,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	if cfg.NativeToolchain != nil {
 		d.nativeByID["default"] = cfg.NativeToolchain
 	}
+	_ = d.statIndex.LoadFile(filepath.Join(dc.Dir(), "statindex.bin"))
 	d.scheduleTrim(dc)
 	return d, nil
 }
@@ -431,6 +433,16 @@ func (d *Driver) BuildWithMetrics(
 		if synthRuntimeHasInit {
 			initSyms = append(initSyms, "runtime.init")
 		}
+		// Register all reachable packages' mutable pointer-bearing globals with
+		// the precise GC before running any package initializer so an early GC
+		// cycle during init() can never sweep live package globals.
+		if gcProf.Caps().NeedsShadowRoots {
+			for _, pkgPath := range prepared.reachableOrder {
+				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
+					initSyms = append(initSyms, lower.GCRootRegisterSym(pkgPath))
+				}
+			}
+		}
 		for _, pkgPath := range prepared.reachableOrder {
 			l2 := prepared.l2ByPkg[pkgPath]
 			if !l2.hasPkgInit {
@@ -441,8 +453,14 @@ func (d *Driver) BuildWithMetrics(
 				initSyms = append(initSyms, pkgPath+".init")
 			}
 		}
+		initArgsEnvSym := ""
+		if !prepared.spec.IsWasm() && slices.Contains(prepared.reachableOrder, "runtime") {
+			if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "stdlib_hooks.go")]; hasRtOverlay {
+				initArgsEnvSym = "runtime.initArgsEnv"
+			}
+		}
 		entryRef, err := d.getOrBuildEntryMain(
-			diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", baseCodegenCfg, backendOpts,
+			diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", initArgsEnvSym, baseCodegenCfg, backendOpts,
 		)
 		if err != nil {
 			return nil, metrics, err
@@ -474,6 +492,7 @@ func (d *Driver) BuildWithMetrics(
 		Libs:        cgoLibs,
 		Strip:       prepared.ldSpec.Strip,
 		StripDebug:  prepared.ldSpec.StripDebug,
+		FastLink:    cfg.OptLevel == build.OptO0,
 		Race:        cfg.Race,
 		ASan:        cfg.ASan,
 		ExtraFlags:  extraLinkFlags,
@@ -514,6 +533,7 @@ func (d *Driver) BuildWithMetrics(
 	metrics.StageDurations.Link = linkEnd.Sub(linkStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
 	d.setLastMetrics(metrics)
+	_ = d.statIndex.SaveFile(filepath.Join(diskCache.Dir(), "statindex.bin"))
 
 	trace.recordSpan("link", "stage7", 1, linkStart, linkEnd, map[string]any{
 		"relinked":   relinked,

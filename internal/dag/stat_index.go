@@ -2,12 +2,20 @@ package dag
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var statIndexMagic = [8]byte{'L', 'L', 'G', 'S', 'I', '0', '0', 1}
+
+const maxPersistedStatEntries = 32768
 
 // DefaultStatTickMargin is the racy-window guard around file ctime/mtime used
 // by StatIndex to prevent missed updates on coarse-granularity filesystems.
@@ -49,6 +57,7 @@ type StatIndex struct {
 	now        func() time.Time
 	statMeta   func(path string) (fileMeta, error)
 	entries    map[string]statEntry
+	dirty      atomic.Bool
 }
 
 // NewStatIndex creates a StatIndex with the given racy-tick margin and clock
@@ -137,7 +146,132 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 		smudged: smudged,
 	}
 	s.mu.Unlock()
+	if !smudged && postMeta.hasCtime {
+		s.dirty.Store(true)
+	}
 	return sum, true, nil
+}
+
+// LoadFile merges settled stat entries from a persisted binary index file into
+// s. Missing or corrupt files are ignored cleanly so callers fall back to full
+// SHA-256 hashing without error.
+func (s *StatIndex) LoadFile(path string) error {
+	if s == nil || path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(raw) < len(statIndexMagic)+4 || !slices.Equal(raw[:len(statIndexMagic)], statIndexMagic[:]) {
+		return nil
+	}
+	off := len(statIndexMagic)
+	count := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+	off += 4
+	if count < 0 || count > maxPersistedStatEntries {
+		return nil
+	}
+
+	loaded := make(map[string]statEntry, count)
+	for range count {
+		if off+2 > len(raw) {
+			return nil
+		}
+		pLen := int(binary.LittleEndian.Uint16(raw[off : off+2]))
+		off += 2
+		const recFixed = 8 + 8 + 8 + 8 + 8 + 32 // dev, ino, ctimeNS, mtimeNS, size, digest
+		if pLen <= 0 || off+pLen+recFixed > len(raw) {
+			return nil
+		}
+		p := string(raw[off : off+pLen])
+		off += pLen
+		meta := fileMeta{
+			dev:      binary.LittleEndian.Uint64(raw[off : off+8]),
+			ino:      binary.LittleEndian.Uint64(raw[off+8 : off+16]),
+			ctimeNS:  int64(binary.LittleEndian.Uint64(raw[off+16 : off+24])),
+			mtimeNS:  int64(binary.LittleEndian.Uint64(raw[off+24 : off+32])),
+			size:     int64(binary.LittleEndian.Uint64(raw[off+32 : off+40])),
+			hasCtime: true,
+		}
+		var digest [32]byte
+		copy(digest[:], raw[off+40:off+72])
+		off += recFixed
+		loaded[p] = statEntry{
+			meta:    meta,
+			digest:  digest,
+			smudged: false,
+		}
+	}
+
+	s.mu.Lock()
+	for k, v := range loaded {
+		if _, exists := s.entries[k]; !exists {
+			s.entries[k] = v
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// SaveFile atomically persists settled stat entries to path when new entries
+// have been recorded since the last SaveFile call. Smudged or ctime-less
+// entries are never persisted.
+func (s *StatIndex) SaveFile(path string) error {
+	if s == nil || path == "" || !s.dirty.Swap(false) {
+		return nil
+	}
+	type item struct {
+		path string
+		ent  statEntry
+	}
+	s.mu.Lock()
+	items := make([]item, 0, len(s.entries))
+	for k, v := range s.entries {
+		if v.smudged || !v.meta.hasCtime || len(k) == 0 || len(k) > 0xffff {
+			continue
+		}
+		items = append(items, item{path: k, ent: v})
+	}
+	s.mu.Unlock()
+	if len(items) == 0 {
+		return nil
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if a.path < b.path {
+			return -1
+		}
+		if a.path > b.path {
+			return 1
+		}
+		return 0
+	})
+	if len(items) > maxPersistedStatEntries {
+		items = items[:maxPersistedStatEntries]
+	}
+
+	const recFixed = 2 + 8 + 8 + 8 + 8 + 8 + 32
+	total := len(statIndexMagic) + 4
+	for _, it := range items {
+		total += recFixed + len(it.path)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, statIndexMagic[:]...)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(items)))
+	for _, it := range items {
+		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(it.path)))
+		buf = append(buf, it.path...)
+		buf = binary.LittleEndian.AppendUint64(buf, it.ent.meta.dev)
+		buf = binary.LittleEndian.AppendUint64(buf, it.ent.meta.ino)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(it.ent.meta.ctimeNS))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(it.ent.meta.mtimeNS))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(it.ent.meta.size))
+		buf = append(buf, it.ent.digest[:]...)
+	}
+	return PublishFile(path, buf, cacheFilePerm)
 }
 
 func hashFileSHA256(path string) ([32]byte, error) {

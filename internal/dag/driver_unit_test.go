@@ -401,12 +401,17 @@ func TestMakeBodyReaderPropagatesMaterializeError(t *testing.T) {
 	}
 	depL2.pkgMu.Lock()
 	depL2.pkg = nil
+	depL2.exportPkg = nil
 	depL2.pkgMu.Unlock()
 	delete(prep.nodeByPkg, depPath)
 
-	br := drv.makeBodyReader(context.Background(), cfg, prep, drv.diskCache)
+	emptyCache, err := OpenDiskCache(filepath.Join(t.TempDir(), "empty-cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	br := drv.makeBodyReader(context.Background(), cfg, prep, emptyCache)
 	_, _, _, err = drv.lowerPackageToCGU(
-		context.Background(), cfg, prep, "main", drv.diskCache, coro.ModeStackless, gc.ProfilePrecise, br, 1, nil,
+		context.Background(), cfg, prep, "main", emptyCache, coro.ModeStackless, gc.ProfilePrecise, br, 1, nil,
 	)
 	if err == nil || !strings.Contains(err.Error(), "materialize body") || !strings.Contains(err.Error(), "missing graph node") {
 		t.Fatalf("expected lowerPackageToCGU to propagate materializeGoIR error from bodyReader, got %v", err)
