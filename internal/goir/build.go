@@ -1,0 +1,476 @@
+package goir
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	gotypes "go/types"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/types"
+)
+
+// BuildConfig configures Stage 2 canonical GoIR construction from a checked
+// *types.Package, parsed *ast.File set, and *gotypes.Info.
+//
+// Stage 2 intentionally ignores binary-specific flags such as `-ldflags -X` so
+// the resulting frozen *goir.Package and L2 *RawSummary stay 100% shared across
+// builds with different `-X` overrides.
+type BuildConfig struct {
+	// Dirs optionally supplies pre-parsed per-file directives matching files.
+	// When nil, BuildPackage invokes directive.ParseFile using GOOS/GOARCH/Scope.
+	Dirs []*directive.FileDirectives
+
+	GOOS   string
+	GOARCH string
+	Scope  directive.PackageScope
+
+	// Optional target pointer/word widths (4 or 8). When 0, inferred from tpkg.
+	GoWordSize   int64
+	PhysAddrSize int64
+
+	// Optional static payloads for //go:embed patterns (keyed by embed pattern/name).
+	EmbedFiles map[string][]byte
+
+	// Optional inline cost ceiling for RawSummary.InlineCandidate (0 uses default 80).
+	MaxInlineCost int32
+}
+
+const defaultInlineCostLimit int32 = 80
+
+// BuildPackage lowers a type-checked package into a verified, frozen canonical
+// *goir.Package with an accurate Stage 2 *RawSummary.
+func BuildPackage(
+	cfg BuildConfig,
+	tpkg *types.Package,
+	fset *token.FileSet,
+	files []*ast.File,
+	info *gotypes.Info,
+) (*Package, error) {
+	if tpkg == nil || tpkg.GoPackage() == nil {
+		return nil, fmt.Errorf("goir: BuildPackage requires a non-nil checked *types.Package")
+	}
+	if info == nil {
+		return nil, fmt.Errorf("goir: BuildPackage requires a non-nil *gotypes.Info")
+	}
+	if fset == nil {
+		fset = token.NewFileSet()
+	}
+
+	ws, as := inferTargetWidths(cfg, tpkg)
+	pkgPath := tpkg.Path()
+	pkg := NewPackage(pkgPath, ws, as)
+
+	dirs := cfg.Dirs
+	if dirs == nil && len(files) > 0 {
+		dirs = make([]*directive.FileDirectives, len(files))
+		for i, f := range files {
+			if f != nil {
+				dirs[i] = directive.ParseFile(fset, f, cfg.GOOS, cfg.GOARCH, cfg.Scope)
+			}
+		}
+	}
+
+	b := &pkgBuilder{
+		cfg:             cfg,
+		tpkg:            tpkg,
+		rawPkg:          tpkg.GoPackage(),
+		fset:            fset,
+		files:           files,
+		dirs:            dirs,
+		info:            info,
+		pkg:             pkg,
+		symCache:        make(map[string]SymID),
+		funcDecls:       make(map[*gotypes.Func]*ast.FuncDecl),
+		funcPolicy:      make(map[*gotypes.Func]FuncPolicy),
+		varExprs:        make(map[*gotypes.Var]ast.Expr),
+		funcSyms:        make(map[*gotypes.Func]string),
+		globalSyms:      make(map[*gotypes.Var]string),
+		instQueued:      make(map[string]bool),
+		thunkEmitted:    make(map[string]bool),
+		boxedConcrete:   make(map[TypeID]gotypes.Type),
+		boxedTargets:    make(map[boxedPair]struct{}),
+		globalInitRefs:  make(map[string][]string),
+		maxInlineCost:   cfg.MaxInlineCost,
+		genericDecls:    make(map[*gotypes.Func]*ast.FuncDecl),
+		localNamedScope: make(map[*gotypes.TypeName]string),
+	}
+	if b.maxInlineCost <= 0 {
+		b.maxInlineCost = defaultInlineCostLimit
+	}
+	b.types = newTypeLowerer(b)
+
+	if err := b.build(); err != nil {
+		return nil, err
+	}
+	return pkg, nil
+}
+
+func inferTargetWidths(cfg BuildConfig, tpkg *types.Package) (wordSize, addrSize int64) {
+	wordSize = cfg.GoWordSize
+	if wordSize == 0 {
+		if sz := tpkg.Type(gotypes.Typ[gotypes.Int]).Size(); sz == 4 || sz == 8 {
+			wordSize = sz
+		} else {
+			wordSize = 8
+		}
+	}
+	addrSize = cfg.PhysAddrSize
+	if addrSize == 0 {
+		if cfg.GOARCH == "wasm" {
+			addrSize = 4
+		} else {
+			addrSize = wordSize
+		}
+	}
+	if addrSize > wordSize {
+		addrSize = wordSize
+	}
+	return wordSize, addrSize
+}
+
+type boxedPair struct {
+	concrete TypeID
+	iface    TypeID
+}
+
+type pendingInst struct {
+	sym      string
+	origFunc *gotypes.Func
+	decl     *ast.FuncDecl
+	typeArgs []gotypes.Type
+	sig      *gotypes.Signature
+}
+
+type pkgBuilder struct {
+	cfg    BuildConfig
+	tpkg   *types.Package
+	rawPkg *gotypes.Package
+	fset   *token.FileSet
+	files  []*ast.File
+	dirs   []*directive.FileDirectives
+	info   *gotypes.Info
+	pkg    *Package
+	types  *typeLowerer
+
+	symCache map[string]SymID
+
+	// Package declaration index (built deterministically in file/decl order).
+	funcDecls    map[*gotypes.Func]*ast.FuncDecl
+	funcOrder    []*gotypes.Func
+	initDecls    []*ast.FuncDecl
+	initSyms     []string
+	funcPolicy   map[*gotypes.Func]FuncPolicy
+	genericDecls map[*gotypes.Func]*ast.FuncDecl
+
+	varExprs   map[*gotypes.Var]ast.Expr
+	varOrder   []*gotypes.Var
+	funcSyms   map[*gotypes.Func]string
+	globalSyms map[*gotypes.Var]string
+
+	// Generic instantiations discovered while lowering.
+	instQueue  []pendingInst
+	instQueued map[string]bool
+
+	// Synthesized method-expression / method-value / defer helper thunks.
+	thunkEmitted map[string]bool
+
+	// Local named types declared inside functions (keyed to enclosing function symbol).
+	localNamedScope map[*gotypes.TypeName]string
+
+	// Summary tracking collected during AST->GoIR lowering.
+	boxedConcrete  map[TypeID]gotypes.Type
+	boxedTargets   map[boxedPair]struct{}
+	globalInitRefs map[string][]string
+	initStmts      []InitStmtSummary
+	hasCCallback   bool
+	maxInlineCost  int32
+}
+
+func (b *pkgBuilder) internSym(s string) SymID {
+	if id, ok := b.symCache[s]; ok {
+		return id
+	}
+	id := b.pkg.AddSymbol(s)
+	b.symCache[s] = id
+	return id
+}
+
+func (b *pkgBuilder) build() error {
+	// 1. Index package declarations, directives, and package-level policies.
+	b.indexDeclarations()
+
+	// 2. Register package-level globals (and //go:embed blobs) with exact static initializers.
+	b.registerGlobals()
+
+	// 3. Lower non-generic package functions and methods: defined bodies first so
+	// same-package bodyless //go:linkname aliases never shadow a local definition.
+	for _, fn := range b.funcOrder {
+		decl := b.funcDecls[fn]
+		if decl == nil || decl.Body == nil {
+			continue
+		}
+		if err := b.buildFuncDecl(fn, decl, b.funcSym(fn), fn.Type().(*gotypes.Signature), nil); err != nil {
+			return err
+		}
+	}
+	for _, fn := range b.funcOrder {
+		decl := b.funcDecls[fn]
+		if decl != nil && decl.Body != nil {
+			continue
+		}
+		if err := b.buildFuncDecl(fn, decl, b.funcSym(fn), fn.Type().(*gotypes.Signature), nil); err != nil {
+			return err
+		}
+	}
+
+	// 4. Lower source `func init()` declarations in exact source order.
+	for i, decl := range b.initDecls {
+		sym := fmt.Sprintf("%s.init#%d", b.pkg.PkgPath(), i+1)
+		b.initSyms = append(b.initSyms, sym)
+		sig := gotypes.NewSignatureType(nil, nil, nil, nil, nil, false)
+		if err := b.buildFuncBody(sym, sig, decl, nil, b.basePkgPolicy(), nil, nil); err != nil {
+			return err
+		}
+	}
+
+	// 5. Synthesize canonical `pkg.init` (var initializers in info.InitOrder + source init#k calls).
+	if len(b.info.InitOrder) > 0 || len(b.initSyms) > 0 {
+		if err := b.buildPkgInit(); err != nil {
+			return err
+		}
+	}
+
+	// 6. Drain generic function/method instantiations discovered in info.Instances / bodies.
+	b.collectTopLevelInstances()
+	for i := 0; i < len(b.instQueue); i++ {
+		inst := b.instQueue[i]
+		if b.pkg.Func(inst.sym).Valid() {
+			continue
+		}
+		if err := b.buildGenericInst(inst); err != nil {
+			return err
+		}
+	}
+
+	// 7. Compute real canonical RawSummary and attach it to Package.
+	summary := b.buildRawSummary()
+	b.pkg.SetSummary(summary)
+
+	// 8. Strictly verify all GoIR, CFG, SSA, call, and memory invariants and freeze.
+	if err := b.pkg.VerifyAndFreeze(); err != nil {
+		return fmt.Errorf("goir: BuildPackage(%s) verification failed: %w", b.pkg.PkgPath(), err)
+	}
+	return nil
+}
+
+func (b *pkgBuilder) basePkgPolicy() FuncPolicy {
+	var pol FuncPolicy
+	if b.pkg.Policy().SuppressLoopPreempt() {
+		pol |= PolicyNoLoopPreempt
+	}
+	if b.pkg.Policy().SkipCrossPkgInline() {
+		pol |= PolicySkipCrossInl
+	}
+	return pol
+}
+
+func (b *pkgBuilder) indexDeclarations() {
+	dirByNode := make(map[ast.Node][]directive.Directive)
+	for _, fd := range b.dirs {
+		if fd == nil {
+			continue
+		}
+		for _, d := range fd.All() {
+			if d.Target != nil {
+				dirByNode[d.Target] = append(dirByNode[d.Target], d)
+			}
+		}
+	}
+
+	for _, file := range b.files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Name == nil {
+					continue
+				}
+				if d.Recv == nil && d.Name.Name == "init" {
+					b.initDecls = append(b.initDecls, d)
+					b.indexLocalNamedTypes(d.Body, fmt.Sprintf("%s.init#%d", b.pkg.PkgPath(), len(b.initDecls)))
+					continue
+				}
+				if d.Name.Name == "_" {
+					continue
+				}
+				fn, ok := b.info.Defs[d.Name].(*gotypes.Func)
+				if !ok || fn == nil {
+					continue
+				}
+				b.funcDecls[fn] = d
+				pol := b.basePkgPolicy()
+				for _, dr := range dirByNode[d] {
+					switch dr.Kind {
+					case directive.KindGoNoInline:
+						pol |= PolicyNoInline
+					case directive.KindGoNoSplit:
+						pol |= PolicyNoSplit
+					case directive.KindGoNoEscape:
+						pol |= PolicyNoEscape
+					case directive.KindGoUintptrEscapes:
+						pol |= PolicyUintptrEscapes
+					case directive.KindLLGoNonBlocking:
+						pol |= PolicyNonBlocking
+					case directive.KindGoExport, directive.KindGoWasmExport:
+						pol |= PolicyExported
+					}
+				}
+				if obj := b.tpkg.Object(fn); obj != nil {
+					if obj.IsNonBlocking() {
+						pol |= PolicyNonBlocking
+					}
+					if obj.IsNoEscape() {
+						pol |= PolicyNoEscape
+					}
+					if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
+						pol |= PolicyExported
+					}
+				}
+				if pol&PolicyExported != 0 {
+					b.hasCCallback = true
+				}
+				b.funcPolicy[fn] = pol
+
+				if isGenericFuncDecl(fn, d) {
+					b.genericDecls[fn] = d
+					continue
+				}
+				b.funcOrder = append(b.funcOrder, fn)
+				b.indexLocalNamedTypes(d.Body, b.funcSym(fn))
+
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok || d.Tok != token.VAR {
+						continue
+					}
+					for i, ident := range vs.Names {
+						if ident.Name == "_" {
+							continue
+						}
+						v, ok := b.info.Defs[ident].(*gotypes.Var)
+						if !ok || v == nil {
+							continue
+						}
+						if len(vs.Values) == len(vs.Names) {
+							b.varExprs[v] = vs.Values[i]
+						}
+						b.varOrder = append(b.varOrder, v)
+					}
+					// Register any //go:embed payloads attached to this ValueSpec.
+					for _, dr := range dirByNode[vs] {
+						if dr.Kind == directive.KindGoEmbed && len(vs.Names) == 1 {
+							if v, ok := b.info.Defs[vs.Names[0]].(*gotypes.Var); ok && v != nil {
+								gSym := b.globalSym(v)
+								for _, pat := range dr.Patterns {
+									eb := EmbedBlob{Sym: gSym, Name: pat}
+									if data, ok := b.cfg.EmbedFiles[pat]; ok {
+										eb.SetData(data)
+									}
+									b.pkg.AddEmbed(eb)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (b *pkgBuilder) indexLocalNamedTypes(body *ast.BlockStmt, funcSym string) {
+	if body == nil {
+		return
+	}
+	seen := make(map[string]int)
+	ast.Inspect(body, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name == nil || ts.Assign.IsValid() {
+			return true
+		}
+		if tn, ok := b.info.Defs[ts.Name].(*gotypes.TypeName); ok && tn != nil {
+			seen[tn.Name()]++
+			if seen[tn.Name()] == 1 {
+				b.localNamedScope[tn] = funcSym + "." + tn.Name()
+			} else {
+				b.localNamedScope[tn] = fmt.Sprintf("%s.%s#%d", funcSym, tn.Name(), seen[tn.Name()])
+			}
+		}
+		return true
+	})
+}
+
+func isGenericFuncDecl(fn *gotypes.Func, decl *ast.FuncDecl) bool {
+	if decl != nil && decl.Type != nil && decl.Type.TypeParams != nil && decl.Type.TypeParams.NumFields() > 0 {
+		return true
+	}
+	if sig, ok := fn.Type().(*gotypes.Signature); ok {
+		if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *pkgBuilder) globalSym(v *gotypes.Var) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := b.globalSyms[v]; ok {
+		return s
+	}
+	if obj := b.tpkg.Object(v); obj != nil {
+		if ls, ok := obj.LinkSpec(); ok && ls.TargetSym != "" {
+			b.globalSyms[v] = ls.TargetSym
+			return ls.TargetSym
+		}
+	}
+	pkgPath := ""
+	if v.Pkg() != nil {
+		pkgPath = v.Pkg().Path()
+	}
+	sym := v.Name()
+	if pkgPath != "" {
+		sym = pkgPath + "." + v.Name()
+	}
+	b.globalSyms[v] = sym
+	return sym
+}
+
+func (b *pkgBuilder) funcSym(fn *gotypes.Func) string {
+	if fn == nil {
+		return ""
+	}
+	if s, ok := b.funcSyms[fn]; ok {
+		return s
+	}
+	if obj := b.tpkg.Object(fn); obj != nil {
+		if ls, ok := obj.LinkSpec(); ok {
+			switch {
+			case ls.WasmModule != "" && ls.WasmName != "":
+				s := ls.WasmModule + "." + ls.WasmName
+				b.funcSyms[fn] = s
+				return s
+			case ls.TargetSym != "":
+				b.funcSyms[fn] = ls.TargetSym
+				return ls.TargetSym
+			}
+		}
+	}
+	sym := canonicalFuncSym(fn)
+	b.funcSyms[fn] = sym
+	return sym
+}

@@ -132,11 +132,15 @@ func (v Value) LongString() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s = %s <%s>", v.id, vd.op, v.Type())
 	switch vd.op {
-	case OpParam, OpConstInt, OpSelectN, OpCoroAllocFrame, OpCoroSuspend:
+	case OpParam, OpConstInt, OpConstFloat, OpFieldAddr, OpSelectN, OpCoroAllocFrame, OpCoroSuspend:
 		fmt.Fprintf(&sb, " [%d]", vd.auxInt)
-	case OpCall, OpIfaceCall, OpGlobalAddr, OpFuncAddr, OpConstString:
+	case OpCall, OpIfaceCall, OpForeignCall, OpPyCall, OpGlobalAddr, OpFuncAddr, OpConstString, OpMakeClosure, OpDeferPush, OpGoSpawn, OpLLVMIntrinsic, OpIntrinsic:
 		if v.fn.pkg.validSymID(vd.auxSym) {
 			fmt.Fprintf(&sb, " [%s]", v.SymName())
+		}
+	case OpAlloc, OpHeapAlloc, OpConvert, OpSliceMake, OpMapMake, OpChanMake, OpMakeIface, OpTypeAssert:
+		if v.fn.pkg.validTypeID(vd.auxType) {
+			fmt.Fprintf(&sb, " [%s]", v.fn.pkg.Type(vd.auxType))
 		}
 	}
 	for i := range v.NumArgs() {

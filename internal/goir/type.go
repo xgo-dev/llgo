@@ -199,6 +199,15 @@ func (t Type) format(depth int) string {
 		return fmt.Sprintf("[%d]%s", r.arrayLen, t.Elem().format(depth+1))
 	case TypeMap:
 		return fmt.Sprintf("map[%s]%s", t.Key().format(depth+1), t.Elem().format(depth+1))
+	case TypeChan:
+		switch r.chanDir {
+		case 1:
+			return "<-chan " + t.Elem().format(depth+1)
+		case 2:
+			return "chan<- " + t.Elem().format(depth+1)
+		default:
+			return "chan " + t.Elem().format(depth+1)
+		}
 	case TypeTuple:
 		parts := make([]string, len(r.tupleElems))
 		for i := range r.tupleElems {
@@ -411,6 +420,27 @@ func (p *Package) AddMapType(key, elem TypeID) TypeID {
 		hasPtrs: true,
 		keyID:   key,
 		elemID:  elem,
+	})
+	return id
+}
+
+// AddChanType appends a channel type (dir: 1=Recv, 2=Send, 3=Both) to p.
+func (p *Package) AddChanType(elem TypeID, dir uint8) TypeID {
+	p.requireMutable()
+	p.validateDataTypeID(elem, true, "AddChanType elem")
+	if dir < 1 || dir > 3 {
+		panic("goir: AddChanType dir must be 1 (Recv), 2 (Send), or 3 (Both)")
+	}
+	ws, _ := p.layoutWidths()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:      id,
+		kind:    TypeChan,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+		chanDir: dir,
 	})
 	return id
 }
@@ -700,12 +730,156 @@ func (p *Package) DeclareNamedType(name string) TypeID {
 	return id
 }
 
+// declareAnonType reserves an incomplete unnamed TypeID for anonymous aggregate
+// types reached through a cycle-breaking indirection during Stage 2 lowering.
+func (p *Package) declareAnonType() TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:         id,
+		incomplete: true,
+	})
+	return id
+}
+
 func (p *Package) requireIncompleteNamed(id TypeID) string {
 	p.requireMutable()
 	if !p.validTypeID(id) || !p.types[id].incomplete {
 		panic("goir: Complete*Type requires an incomplete TypeID created by DeclareNamedType")
 	}
 	return p.types[id].name
+}
+
+func (p *Package) CompleteBasicType(id TypeID, kind TypeKind) {
+	name := p.requireIncompleteNamed(id)
+	ws, _ := p.layoutWidths()
+	var size, align int64
+	var hasPtrs bool
+	switch kind {
+	case TypeVoid:
+		size, align = 0, 1
+	case TypeBool, TypeInt8, TypeUint8:
+		size, align = 1, 1
+	case TypeInt16, TypeUint16:
+		size, align = 2, 2
+	case TypeInt32, TypeUint32, TypeFloat32:
+		size, align = 4, 4
+	case TypeInt64, TypeUint64, TypeFloat64:
+		size, align = 8, ws
+	case TypeComplex64:
+		size, align = 8, 4
+	case TypeComplex128:
+		size, align = 16, ws
+	case TypeInt, TypeUint, TypeUintptr:
+		size, align = ws, ws
+	case TypeUnsafePtr:
+		size, align, hasPtrs = ws, ws, true
+	case TypeString:
+		size, align, hasPtrs = 2*ws, ws, true
+	default:
+		panic("goir: CompleteBasicType accepts only basic primitive TypeKinds")
+	}
+	p.types[id] = typeRecord{
+		id:      id,
+		kind:    kind,
+		name:    name,
+		size:    size,
+		align:   align,
+		hasPtrs: hasPtrs,
+	}
+}
+
+func (p *Package) CompletePointerType(id TypeID, elem TypeID) {
+	name := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(elem, true, "CompletePointerType")
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:      id,
+		kind:    TypePointer,
+		name:    name,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+	}
+}
+
+func (p *Package) CompleteSliceType(id TypeID, elem TypeID) {
+	name := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(elem, true, "CompleteSliceType")
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:      id,
+		kind:    TypeSlice,
+		name:    name,
+		size:    3 * ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+	}
+}
+
+func (p *Package) CompleteArrayType(id TypeID, elem TypeID, length int64) {
+	name := p.requireIncompleteNamed(id)
+	if length < 0 {
+		panic("goir: CompleteArrayType length must be non-negative")
+	}
+	p.validateDataTypeID(elem, false, "CompleteArrayType elem")
+	et := &p.types[elem]
+	align := max(et.align, 1)
+	var size int64
+	if length > 0 && et.size > 0 {
+		if length > math.MaxInt64/et.size {
+			panic("goir: array layout size overflow")
+		}
+		size = et.size * length
+	}
+	p.types[id] = typeRecord{
+		id:       id,
+		kind:     TypeArray,
+		name:     name,
+		size:     size,
+		align:    align,
+		arrayLen: length,
+		hasPtrs:  length > 0 && et.hasPtrs,
+		elemID:   elem,
+	}
+}
+
+func (p *Package) CompleteMapType(id TypeID, key, elem TypeID) {
+	name := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(key, true, "CompleteMapType key")
+	p.validateDataTypeID(elem, true, "CompleteMapType elem")
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:      id,
+		kind:    TypeMap,
+		name:    name,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		keyID:   key,
+		elemID:  elem,
+	}
+}
+
+func (p *Package) CompleteChanType(id TypeID, elem TypeID, dir uint8) {
+	name := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(elem, true, "CompleteChanType elem")
+	if dir < 1 || dir > 3 {
+		panic("goir: CompleteChanType dir must be 1 (Recv), 2 (Send), or 3 (Both)")
+	}
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:      id,
+		kind:    TypeChan,
+		name:    name,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+		chanDir: dir,
+	}
 }
 
 func (p *Package) CompleteFuncType(id TypeID, params, results []TypeID, cc directive.CallConv, variadic bool) {
