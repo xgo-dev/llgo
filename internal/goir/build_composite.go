@@ -31,24 +31,54 @@ func (fl *funcLowerer) lowerSelectorExpr(x *ast.SelectorExpr) int {
 }
 
 func (fl *funcLowerer) isInterfaceMethod(sel *gotypes.Selection) bool {
-	fn, ok := sel.Obj().(*gotypes.Func)
-	if !ok || fn == nil {
-		return false
-	}
-	sig, ok := fl.substType(fn.Type()).(*gotypes.Signature)
-	if !ok || sig.Recv() == nil {
-		return false
-	}
-	_, isIface := gotypes.Unalias(sig.Recv().Type()).Underlying().(*gotypes.Interface)
+	_, _, isIface := fl.resolveSelectionMethod(sel)
 	return isIface
 }
 
+// resolveSelectionMethod resolves a method selection under the active generic
+// type substitution. When a method is selected on a type parameter constrained
+// by an interface (e.g. `p.SetBytes` for `P Point[P]` instantiated with
+// `*nistec.P256Point`), go/types records the constraint's interface method; this
+// helper maps it to the concrete type's method and field index chain.
+func (fl *funcLowerer) resolveSelectionMethod(sel *gotypes.Selection) (fn *gotypes.Func, indices []int, isIface bool) {
+	fn, ok := sel.Obj().(*gotypes.Func)
+	if !ok || fn == nil {
+		return nil, sel.Index(), false
+	}
+	indices = sel.Index()
+	sig, ok := fl.substType(fn.Type()).(*gotypes.Signature)
+	if !ok || sig.Recv() == nil {
+		return fn, indices, false
+	}
+	_, isIface = gotypes.Unalias(sig.Recv().Type()).Underlying().(*gotypes.Interface)
+	if isIface && len(fl.subst) > 0 {
+		substRecv := fl.substType(sel.Recv())
+		if _, recvIsIface := gotypes.Unalias(substRecv).Underlying().(*gotypes.Interface); !recvIsIface {
+			pkg := fn.Pkg()
+			if pkg == nil {
+				pkg = fl.b.rawPkg
+			}
+			if obj, idx, _ := gotypes.LookupFieldOrMethod(substRecv, true, pkg, fn.Name()); obj != nil {
+				if cfn, ok := obj.(*gotypes.Func); ok && cfn != nil {
+					fn = cfn
+					indices = idx
+					if csig, ok := fl.substType(cfn.Type()).(*gotypes.Signature); ok && csig.Recv() != nil {
+						_, isIface = gotypes.Unalias(csig.Recv().Type()).Underlying().(*gotypes.Interface)
+					} else {
+						isIface = false
+					}
+				}
+			}
+		}
+	}
+	return fn, indices, isIface
+}
+
 func (fl *funcLowerer) lowerMethodReceiver(baseExpr ast.Expr, sel *gotypes.Selection, pos token.Pos) (recvVal int, recvGoT gotypes.Type) {
-	fn := sel.Obj().(*gotypes.Func)
+	fn, indices, _ := fl.resolveSelectionMethod(sel)
 	sig := fl.substType(fn.Type()).(*gotypes.Signature)
 	wantRecvT := sig.Recv().Type()
 	baseGoT := fl.exprConcreteType(baseExpr)
-	indices := sel.Index()
 
 	// Walk embedded promotion chain (all indices except the final method index).
 	var curVal int
@@ -117,14 +147,14 @@ func (fl *funcLowerer) lowerMethodReceiver(baseExpr ast.Expr, sel *gotypes.Selec
 func (fl *funcLowerer) lowerMethodValue(x *ast.SelectorExpr, sel *gotypes.Selection) int {
 	mvalSig := fl.substType(fl.exprConcreteType(x)).(*gotypes.Signature)
 	mvalTID := fl.b.types.lower(mvalSig)
-	fn := sel.Obj().(*gotypes.Func)
+	fn, indices, isIface := fl.resolveSelectionMethod(sel)
 
 	fl.nextThunkIdx++
 	thunkSym := fmt.Sprintf("%s$mval%d", fl.sym, fl.nextThunkIdx)
 
-	if fl.isInterfaceMethod(sel) {
+	if isIface {
 		var recv int
-		if len(sel.Index()) > 1 {
+		if len(indices) > 1 {
 			recv, _ = fl.lowerMethodReceiver(x.X, sel, x.Pos())
 		} else {
 			recv = fl.lowerExpr(x.X)
@@ -147,11 +177,11 @@ func (fl *funcLowerer) lowerMethodValue(x *ast.SelectorExpr, sel *gotypes.Select
 func (fl *funcLowerer) lowerMethodExpr(x *ast.SelectorExpr, sel *gotypes.Selection) int {
 	exprSig := fl.substType(fl.exprConcreteType(x)).(*gotypes.Signature)
 	exprTID := fl.b.types.lower(exprSig)
-	fn := sel.Obj().(*gotypes.Func)
+	fn, indices, isIface := fl.resolveSelectionMethod(sel)
 	fnSig := fl.substType(fn.Type()).(*gotypes.Signature)
 
 	// Direct non-promoted method with matching receiver type: use OpFuncAddr directly.
-	if len(sel.Index()) == 1 && fnSig.Recv() != nil {
+	if !isIface && len(indices) == 1 && fnSig.Recv() != nil {
 		wantRecv := fl.b.types.lower(fnSig.Recv().Type())
 		gotRecv := fl.b.types.lower(exprSig.Params().At(0).Type())
 		if wantRecv == gotRecv {
@@ -184,7 +214,7 @@ func (fl *funcLowerer) lowerMethodExpr(x *ast.SelectorExpr, sel *gotypes.Selecti
 
 func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, targetSym string) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy(), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	envStruct := fl.b.pkg.AddStructType("", []FieldDesc{{Name: "recv", TypeID: recvTID}})
@@ -205,7 +235,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 
 func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, slotKey string) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy(), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	envStruct := fl.b.pkg.AddStructType("", []FieldDesc{{Name: "recv", TypeID: recvTID}})
@@ -226,14 +256,14 @@ func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.
 
 func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Signature, sel *gotypes.Selection) {
 	sigID := fl.b.types.lowerFuncSig(exprSig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, exprSig, sigID, fl.b.basePkgPolicy(), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, exprSig, sigID, fl.b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	params := make([]int, sigT.NumParams())
 	for i := range sigT.NumParams() {
 		params[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: sigT.ParamID(i), auxInt: int64(i), slotID: -1})
 	}
-	fn := sel.Obj().(*gotypes.Func)
+	fn, indices, _ := fl.resolveSelectionMethod(sel)
 	recvGoT := fl.substType(exprSig.Params().At(0).Type())
 
 	if _, isIface := gotypes.Unalias(recvGoT).Underlying().(*gotypes.Interface); isIface {
@@ -252,7 +282,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		curPtr := params[0]
 		sub.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, token.NoPos, curPtr)
 		curGoT = pt.Elem()
-		for _, fieldIdx := range sel.Index()[:len(sel.Index())-1] {
+		for _, fieldIdx := range indices[:len(indices)-1] {
 			st := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
 			fGoT := fl.substType(st.Field(fieldIdx).Type())
 			fTID := fl.b.types.lower(fGoT)
@@ -274,7 +304,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		slot := sub.emitAllocInEntry(sigT.ParamID(0), curGoT)
 		sub.emitStore(slot.ptrVal, params[0], token.NoPos)
 		curPtr := slot.ptrVal
-		for _, fieldIdx := range sel.Index()[:len(sel.Index())-1] {
+		for _, fieldIdx := range indices[:len(indices)-1] {
 			st := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
 			fGoT := fl.substType(st.Field(fieldIdx).Type())
 			fTID := fl.b.types.lower(fGoT)
@@ -312,19 +342,20 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 
 func (fl *funcLowerer) resolveMethodCallSym(fn *gotypes.Func, recvGoT gotypes.Type) string {
 	orig := fn.Origin()
-	if decl := fl.b.genericDecls[orig]; decl != nil {
-		r := gotypes.Unalias(recvGoT)
-		if ptr, ok := r.(*gotypes.Pointer); ok {
-			r = gotypes.Unalias(ptr.Elem())
+	r := gotypes.Unalias(recvGoT)
+	if ptr, ok := r.(*gotypes.Pointer); ok {
+		r = gotypes.Unalias(ptr.Elem())
+	}
+	if named, ok := r.(*gotypes.Named); ok && named.TypeArgs().Len() > 0 {
+		targs := make([]gotypes.Type, named.TypeArgs().Len())
+		for i := range named.TypeArgs().Len() {
+			targs[i] = fl.substType(named.TypeArgs().At(i))
 		}
-		if named, ok := r.(*gotypes.Named); ok && named.TypeArgs().Len() > 0 {
-			targs := make([]gotypes.Type, named.TypeArgs().Len())
-			for i := range named.TypeArgs().Len() {
-				targs[i] = fl.substType(named.TypeArgs().At(i))
-			}
-			instSig := fl.substType(fn.Type()).(*gotypes.Signature)
-			return fl.b.enqueueGenericInst(orig, decl, targs, instSig)
+		instSig := fl.substType(fn.Type()).(*gotypes.Signature)
+		if sym, ok := fl.b.enqueueGenericFuncOrExternal(orig, targs, instSig); ok {
+			return sym
 		}
+		return fl.b.instantiatedFuncSym(orig, targs)
 	}
 	return fl.b.funcSym(fn)
 }
@@ -354,11 +385,12 @@ func (fl *funcLowerer) lowerIndexExpr(x *ast.IndexExpr, commaOK bool) []int {
 		mVal := fl.lowerExpr(x.X)
 		kVal := fl.lowerExprAs(x.Index, u.Key())
 		valTID := fl.b.types.lower(u.Elem())
-		boolTID := fl.b.types.basic(TypeBool)
-		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{valTID, boolTID}, x.Pos(), mVal, kVal)
 		if commaOK {
+			boolTID := fl.b.types.basic(TypeBool)
+			res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{valTID, boolTID}, x.Pos(), mVal, kVal)
 			return res
 		}
+		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{valTID}, x.Pos(), mVal, kVal)
 		return []int{res[0]}
 
 	case *gotypes.Basic:
@@ -623,8 +655,9 @@ func (fl *funcLowerer) lowerFuncLit(lit *ast.FuncLit) int {
 
 	// Collect free local variables captured by lit (in deterministic AST order).
 	freeVars := fl.collectFreeVars(lit)
+	litPol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
 	if len(freeVars) == 0 {
-		_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, fl.b.basePkgPolicy(), fl.subst, nil)
+		_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, litPol, fl.subst, nil)
 		return fl.emit(irVal{
 			op:     OpFuncAddr,
 			typeID: litTID,
@@ -652,7 +685,7 @@ func (fl *funcLowerer) lowerFuncLit(lit *ast.FuncLit) int {
 		capArgs[i] = cellPtr
 	}
 
-	_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, fl.b.basePkgPolicy(), fl.subst, captures)
+	_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, litPol, fl.subst, captures)
 	res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(litSym), 0, 0, []TypeID{litTID}, lit.Pos(), capArgs...)
 	return res[0]
 }
@@ -700,6 +733,7 @@ func (fl *funcLowerer) collectFreeVars(lit *ast.FuncLit) []*gotypes.Var {
 func (b *pkgBuilder) recordBoxedImpl(concreteTID, ifaceTID TypeID, concreteGoT gotypes.Type) {
 	if _, ok := b.boxedConcrete[concreteTID]; !ok {
 		b.boxedConcrete[concreteTID] = concreteGoT
+		b.enqueueBoxedGenericMethods(concreteGoT)
 	}
 	b.boxedTargets[boxedPair{concrete: concreteTID, iface: ifaceTID}] = struct{}{}
 }

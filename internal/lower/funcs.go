@@ -204,8 +204,17 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
 	}
+	if fn.IsDefined() && !fn.IsExported() && fn.IsLinkOnce() {
+		spec.Linkage = lir.LinkOnceODR
+	}
 	if strings.HasSuffix(fn.Sym(), "$resume") {
-		spec.Linkage = lir.LinkInternal
+		baseSym := strings.TrimSuffix(fn.Sym(), "$resume")
+		parentFn := pl.pkg.Func(baseSym)
+		if fn.IsLinkOnce() || (parentFn.Valid() && parentFn.IsDefined() && !parentFn.IsExported() && parentFn.IsLinkOnce()) {
+			spec.Linkage = lir.LinkOnceODR
+		} else {
+			spec.Linkage = lir.LinkInternal
+		}
 		spec.Vis = lir.VisHidden
 		if fn.IsNoInline() {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize

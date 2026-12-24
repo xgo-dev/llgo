@@ -520,7 +520,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 	// 1. Direct Go function call: emit OpDeferPush / OpGoSpawn [calleeSym] args...
 	if id, ok := funExpr.(*ast.Ident); ok {
 		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
-			if obj := fl.b.tpkg.Object(fn); obj == nil || !hasSpecialLink(obj) {
+			if obj := fl.b.lookupObject(fn); obj == nil || !hasSpecialLink(obj) {
 				sym, sig := fl.resolveFuncRef(id, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), args...)
@@ -536,11 +536,11 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 	// 2. Selector calls: pkg.Fn, concrete x.Method, interface x.Method.
 	if selExpr, ok := funExpr.(*ast.SelectorExpr); ok {
 		if sel, hasSel := fl.b.info.Selections[selExpr]; hasSel && sel.Kind() == gotypes.MethodVal {
-			fn := sel.Obj().(*gotypes.Func)
+			fn, indices, isIface := fl.resolveSelectionMethod(sel)
 			sig := fl.substType(fn.Type()).(*gotypes.Signature)
-			if fl.isInterfaceMethod(sel) {
+			if isIface {
 				var recv int
-				if len(sel.Index()) > 1 {
+				if len(indices) > 1 {
 					recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
 				} else {
 					recv = fl.lowerExpr(selExpr.X)
@@ -560,7 +560,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 			return
 		}
 		if fn, ok := fl.b.info.Uses[selExpr.Sel].(*gotypes.Func); ok && fn != nil {
-			if obj := fl.b.tpkg.Object(fn); obj == nil || !hasSpecialLink(obj) {
+			if obj := fl.b.lookupObject(fn); obj == nil || !hasSpecialLink(obj) {
 				sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), args...)
@@ -621,7 +621,7 @@ func (fl *funcLowerer) synthesizeIfaceAsyncThunk(sig *gotypes.Signature, recvTID
 		}
 	}
 	thunkSigID := fl.b.pkg.AddFuncType(params, nil, 0, false)
-	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy(), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	pVals := make([]int, len(params))
 	for i, pt := range params {
 		pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
@@ -653,7 +653,7 @@ func (fl *funcLowerer) emitBuiltinAsyncThunk(op Op, name string, call *ast.CallE
 	}
 
 	thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
-	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy(), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	pVals := make([]int, len(paramTIDs))
 	for i, pt := range paramTIDs {
 		pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})

@@ -69,6 +69,9 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if a == nil || a.src == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
 	}
+	if a.src.PkgPath() == "runtime" && fn.IsNoSplit() {
+		return nil, nil
+	}
 	if !a.opts.Mode.NeedsSplitting() {
 		return nil, nil
 	}

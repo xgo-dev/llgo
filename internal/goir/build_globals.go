@@ -2,12 +2,9 @@ package goir
 
 import (
 	"cmp"
-	"encoding/binary"
 	"go/ast"
-	"go/constant"
 	"go/token"
 	gotypes "go/types"
-	"math"
 	"slices"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -31,111 +28,13 @@ func (b *pkgBuilder) registerGlobals() {
 			Align:   align,
 		}
 		if expr, ok := b.varExprs[v]; ok && expr != nil {
-			if data, ok := b.encodeStaticConstInit(expr, v.Type()); ok {
+			if data, ok := b.encodeStaticConstInit(expr, v.Type(), true); ok {
 				g.SetData(data)
+				b.staticInitVars[v] = true
 			}
 		}
 		b.pkg.AddGlobal(g)
 	}
-}
-
-func (b *pkgBuilder) encodeStaticConstInit(expr ast.Expr, dstType gotypes.Type) ([]byte, bool) {
-	tv, ok := b.info.Types[expr]
-	if !ok || tv.Value == nil {
-		return nil, false
-	}
-	tid := b.types.lower(dstType)
-	t := b.pkg.Type(tid)
-	switch t.Kind() {
-	case TypeBool:
-		if constant.BoolVal(tv.Value) {
-			return []byte{1}, true
-		}
-		return []byte{0}, true
-	case TypeInt8:
-		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		return []byte{byte(int8(v))}, true
-	case TypeUint8:
-		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		return []byte{byte(v)}, true
-	case TypeInt16:
-		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		var buf [2]byte
-		binary.LittleEndian.PutUint16(buf[:], uint16(int16(v)))
-		return buf[:], true
-	case TypeUint16:
-		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		var buf [2]byte
-		binary.LittleEndian.PutUint16(buf[:], uint16(v))
-		return buf[:], true
-	case TypeInt32:
-		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		var buf [4]byte
-		binary.LittleEndian.PutUint32(buf[:], uint32(int32(v)))
-		return buf[:], true
-	case TypeUint32:
-		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		var buf [4]byte
-		binary.LittleEndian.PutUint32(buf[:], uint32(v))
-		return buf[:], true
-	case TypeInt64:
-		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], uint64(v))
-		return buf[:], true
-	case TypeUint64:
-		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], v)
-		return buf[:], true
-	case TypeInt:
-		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		if b.pkg.WordSize() == 4 {
-			var buf [4]byte
-			binary.LittleEndian.PutUint32(buf[:], uint32(int32(v)))
-			return buf[:], true
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], uint64(v))
-		return buf[:], true
-	case TypeUint, TypeUintptr:
-		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		if b.pkg.WordSize() == 4 {
-			var buf [4]byte
-			binary.LittleEndian.PutUint32(buf[:], uint32(v))
-			return buf[:], true
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], v)
-		return buf[:], true
-	case TypeFloat32:
-		f, _ := constant.Float32Val(tv.Value)
-		var buf [4]byte
-		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(f))
-		return buf[:], true
-	case TypeFloat64:
-		f, _ := constant.Float64Val(tv.Value)
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
-		return buf[:], true
-	case TypeComplex64:
-		r, _ := constant.Float32Val(constant.Real(tv.Value))
-		im, _ := constant.Float32Val(constant.Imag(tv.Value))
-		var buf [8]byte
-		binary.LittleEndian.PutUint32(buf[0:4], math.Float32bits(r))
-		binary.LittleEndian.PutUint32(buf[4:8], math.Float32bits(im))
-		return buf[:], true
-	case TypeComplex128:
-		r, _ := constant.Float64Val(constant.Real(tv.Value))
-		im, _ := constant.Float64Val(constant.Imag(tv.Value))
-		var buf [16]byte
-		binary.LittleEndian.PutUint64(buf[0:8], math.Float64bits(r))
-		binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(im))
-		return buf[:], true
-	case TypeString:
-		return []byte(constant.StringVal(tv.Value)), true
-	}
-	return nil, false
 }
 
 func (b *pkgBuilder) buildFuncDecl(
@@ -145,13 +44,36 @@ func (b *pkgBuilder) buildFuncDecl(
 	sig *gotypes.Signature,
 	subst map[*gotypes.TypeParam]gotypes.Type,
 ) error {
+	return b.buildFuncDeclWithPolicy(fn, decl, sym, sig, subst, false)
+}
+
+func (b *pkgBuilder) buildFuncDeclWithPolicy(
+	fn *gotypes.Func,
+	decl *ast.FuncDecl,
+	sym string,
+	sig *gotypes.Signature,
+	subst map[*gotypes.TypeParam]gotypes.Type,
+	linkOnce bool,
+) error {
 	pol := b.funcPolicy[fn]
+	if pol == 0 {
+		pol = b.basePkgPolicy()
+	}
 	cc := directive.CallConvGo
 	isPullOnly := false
 	cVariadic := false
 	var wasmImportMod, wasmImportName string
 
-	if obj := b.tpkg.Object(fn); obj != nil {
+	if obj := b.lookupObject(fn); obj != nil {
+		if obj.IsNonBlocking() {
+			pol |= PolicyNonBlocking
+		}
+		if obj.IsNoEscape() {
+			pol |= PolicyNoEscape
+		}
+		if obj.IsUintptrEscapes() {
+			pol |= PolicyUintptrEscapes
+		}
 		if ls, ok := obj.LinkSpec(); ok {
 			isPullOnly = ls.IsPullOnly
 			cVariadic = ls.Variadic
@@ -167,6 +89,9 @@ func (b *pkgBuilder) buildFuncDecl(
 				wasmImportName = ls.WasmName
 			}
 		}
+	}
+	if linkOnce {
+		pol |= PolicyLinkOnce
 	}
 
 	sigID := b.types.lowerFuncSig(sig, cc, true, cVariadic)
@@ -189,6 +114,16 @@ func (b *pkgBuilder) buildFuncDecl(
 }
 
 func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
+	prevInfo := b.info
+	if inst.info != nil {
+		b.info = inst.info
+	}
+	defer func() { b.info = prevInfo }()
+
+	if inst.decl != nil && inst.decl.Body != nil {
+		b.indexLocalNamedTypes(inst.decl.Body, inst.sym)
+	}
+
 	origSig := inst.origFunc.Type().(*gotypes.Signature)
 	subst := make(map[*gotypes.TypeParam]gotypes.Type)
 	idx := 0
@@ -208,7 +143,7 @@ func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 			}
 		}
 	}
-	return b.buildFuncDecl(inst.origFunc, inst.decl, inst.sym, inst.sig, subst)
+	return b.buildFuncDeclWithPolicy(inst.origFunc, inst.decl, inst.sym, inst.sig, subst, inst.linkOnce)
 }
 
 func (b *pkgBuilder) collectTopLevelInstances() {
@@ -233,10 +168,6 @@ func (b *pkgBuilder) collectTopLevelInstances() {
 			continue
 		}
 		orig := fn.Origin()
-		decl := b.genericDecls[orig]
-		if decl == nil {
-			continue
-		}
 		targs := make([]gotypes.Type, inst.TypeArgs.Len())
 		hasTypeParam := false
 		for i := range inst.TypeArgs.Len() {
@@ -251,24 +182,9 @@ func (b *pkgBuilder) collectTopLevelInstances() {
 			continue
 		}
 		if sig, ok := inst.Type.(*gotypes.Signature); ok {
-			b.enqueueGenericInst(orig, decl, targs, sig)
+			b.enqueueGenericFuncOrExternal(orig, targs, sig)
 		}
 	}
-}
-
-func (b *pkgBuilder) enqueueGenericInst(orig *gotypes.Func, decl *ast.FuncDecl, targs []gotypes.Type, sig *gotypes.Signature) string {
-	sym := b.instantiatedFuncSym(orig, targs)
-	if !b.instQueued[sym] {
-		b.instQueued[sym] = true
-		b.instQueue = append(b.instQueue, pendingInst{
-			sym:      sym,
-			origFunc: orig,
-			decl:     decl,
-			typeArgs: slices.Clone(targs),
-			sig:      sig,
-		})
-	}
-	return sym
 }
 
 func containsUninstantiatedTypeParam(t gotypes.Type, seen map[gotypes.Type]bool) bool {
@@ -369,6 +285,9 @@ func (b *pkgBuilder) buildPkgInit() error {
 		lhsVars := initItem.Lhs
 		if len(lhsVars) == 1 {
 			v := lhsVars[0]
+			if b.staticInitVars[v] {
+				continue
+			}
 			val := fl.lowerExprAs(initItem.Rhs, v.Type())
 			if v.Name() != "_" {
 				gPtr := fl.emitGlobalAddr(v)

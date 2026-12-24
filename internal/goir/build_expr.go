@@ -89,14 +89,12 @@ func (fl *funcLowerer) lowerExprAs(e ast.Expr, dstType gotypes.Type) int {
 	e = ast.Unparen(e)
 	dstType = fl.substType(dstType)
 	if tv, ok := fl.b.info.Types[e]; ok && tv.Value != nil {
-		// If destination is an interface (e.g., var x any = 42), materialize concrete
-		// constant first and then box it into the target interface!
-		if _, dstIsIface := gotypes.Unalias(dstType).Underlying().(*gotypes.Interface); dstIsIface {
-			srcT := fl.substType(gotypes.Default(tv.Type))
-			val := fl.emitConstant(tv.Value, srcT, e.Pos())
-			return fl.emitAssignConvert(val, srcT, dstType, e.Pos())
+		if canEmitConstantDirectly(tv.Value, dstType) {
+			return fl.emitConstant(tv.Value, dstType, e.Pos())
 		}
-		return fl.emitConstant(tv.Value, dstType, e.Pos())
+		srcT := fl.substType(gotypes.Default(tv.Type))
+		val := fl.emitConstant(tv.Value, srcT, e.Pos())
+		return fl.emitAssignConvert(val, srcT, dstType, e.Pos())
 	}
 	srcT := fl.exprGoType(e)
 	if isUntypedNil(srcT) {
@@ -104,6 +102,27 @@ func (fl *funcLowerer) lowerExprAs(e ast.Expr, dstType gotypes.Type) int {
 	}
 	val := fl.lowerExpr(e)
 	return fl.emitAssignConvert(val, fl.exprConcreteType(e), dstType, e.Pos())
+}
+
+func canEmitConstantDirectly(v constant.Value, dstType gotypes.Type) bool {
+	if dstType == nil {
+		return false
+	}
+	b, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Basic)
+	if !ok {
+		return false
+	}
+	info := b.Info()
+	switch v.Kind() {
+	case constant.Bool:
+		return info&gotypes.IsBoolean != 0
+	case constant.String:
+		return info&gotypes.IsString != 0
+	case constant.Int, constant.Float, constant.Complex:
+		return info&(gotypes.IsInteger|gotypes.IsFloat|gotypes.IsComplex) != 0
+	default:
+		return false
+	}
 }
 
 // lowerMultiExpr lowers a multi-value expression (call, comma-ok map lookup,
@@ -301,8 +320,8 @@ func (fl *funcLowerer) resolveFuncRef(id *ast.Ident, fn *gotypes.Func) (sym stri
 		}
 		orig := fn.Origin()
 		instSig := fl.substType(inst.Type).(*gotypes.Signature)
-		if decl := fl.b.genericDecls[orig]; decl != nil {
-			return fl.b.enqueueGenericInst(orig, decl, targs, instSig), instSig
+		if enqSym, ok := fl.b.enqueueGenericFuncOrExternal(orig, targs, instSig); ok {
+			return enqSym, instSig
 		}
 		return fl.b.instantiatedFuncSym(orig, targs), instSig
 	}

@@ -221,7 +221,7 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 				}
 			}
 			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
-			concreteSym := b.funcSym(fn)
+			concreteSym := b.boxedMethodSym(concreteGoT, sel, fn)
 			out = append(out, IfaceImpl{
 				SlotKey:        slotKey,
 				ConcreteMethod: concreteSym,
@@ -277,12 +277,17 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	}
 
 	if f.IsDecl() {
+		fs.IsDecl = true
 		fs.Escape = summarizeDeclEscape(f)
 		// Blocking external C declarations without //llgo:nonblocking act as safepoints.
 		if f.Sig().IsNativeFunc() && f.Policy()&PolicyNonBlocking == 0 {
 			fs.LocalSafepoint = true
 		}
 		return fs
+	}
+
+	if p.PkgPath() == "runtime" && f.Sym() == "runtime.rtPublishLeafFrame" {
+		fs.LocalSuspend = true
 	}
 
 	directCalls := make(map[string]struct{})
@@ -306,6 +311,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			case OpCall:
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+					if name == "runtime.rtPublishLeafFrame" {
+						fs.LocalSuspend = true
+					}
 					if strings.HasPrefix(name, "reflect.") || strings.Contains(name, "reflect.") {
 						fs.UsesReflect = true
 					}

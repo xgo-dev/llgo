@@ -111,11 +111,11 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 		if sel, hasSel := fl.b.info.Selections[selExpr]; hasSel {
 			switch sel.Kind() {
 			case gotypes.MethodVal:
-				fn := sel.Obj().(*gotypes.Func)
+				fn, indices, isIface := fl.resolveSelectionMethod(sel)
 				sig := fl.substType(fn.Type()).(*gotypes.Signature)
-				if fl.isInterfaceMethod(sel) {
+				if isIface {
 					var recv int
-					if len(sel.Index()) > 1 {
+					if len(indices) > 1 {
 						recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
 					} else {
 						recv = fl.lowerExpr(selExpr.X)
@@ -180,7 +180,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 }
 
 func (fl *funcLowerer) isCVariadicFunc(fn *gotypes.Func) bool {
-	if obj := fl.b.tpkg.Object(fn); obj != nil {
+	if obj := fl.b.lookupObject(fn); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok && ls.Variadic {
 			return true
 		}
@@ -294,7 +294,7 @@ func (fl *funcLowerer) packVariadicSlice(sliceGoT, elemGoT gotypes.Type, elems [
 
 func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *gotypes.Signature, args []int, pos token.Pos) []int {
 	resTIDs := fl.sigResultTIDs(sig)
-	obj := fl.b.tpkg.Object(fn)
+	obj := fl.b.lookupObject(fn)
 	var res []int
 
 	if obj != nil {
@@ -339,7 +339,7 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos token.Pos) {
 	isUintptrEsc := fl.b.funcPolicy[fn]&PolicyUintptrEscapes != 0
 	if !isUintptrEsc {
-		if obj := fl.b.tpkg.Object(fn); obj != nil && obj.IsUintptrEscapes() {
+		if obj := fl.b.lookupObject(fn); obj != nil && obj.IsUintptrEscapes() {
 			isUintptrEsc = true
 		}
 	}
@@ -443,8 +443,10 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		slVal := fl.lowerExpr(call.Args[0])
 		slElemGoT := gotypes.Unalias(slGoT).Underlying().(*gotypes.Slice).Elem()
 		args := []int{slVal}
+		var ellipsisFlag int64
 		if call.Ellipsis.IsValid() && len(call.Args) == 2 {
 			// append(s, otherSlice...) or append([]byte, str...)
+			ellipsisFlag = 1
 			other := fl.lowerExpr(call.Args[1])
 			args = append(args, other)
 		} else {
@@ -452,7 +454,7 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 				args = append(args, fl.lowerExprAs(a, slElemGoT))
 			}
 		}
-		res, _ := fl.emitMemTuple(OpSliceAppend, 0, 0, 0, 0, []TypeID{slTID}, call.Pos(), args...)
+		res, _ := fl.emitMemTuple(OpSliceAppend, ellipsisFlag, 0, 0, 0, []TypeID{slTID}, call.Pos(), args...)
 		return res
 
 	case "copy":
@@ -576,6 +578,35 @@ func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int
 		ptr := fl.lowerExpr(call.Args[0])
 		n := fl.lowerExpr(call.Args[1])
 		return []int{fl.emit(irVal{op: OpIntrinsic, typeID: resTID, auxSym: fl.b.internSym("unsafe.String"), args: []int{ptr, n}, pos: call.Pos(), slotID: -1})}
+	case "Sizeof":
+		if len(call.Args) == 1 {
+			argTID := fl.b.types.lower(fl.exprConcreteType(call.Args[0]))
+			sz := fl.b.pkg.Type(argTID).Size()
+			return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: sz, pos: call.Pos(), slotID: -1})}
+		}
+	case "Alignof":
+		if len(call.Args) == 1 {
+			argTID := fl.b.types.lower(fl.exprConcreteType(call.Args[0]))
+			al := fl.b.pkg.Type(argTID).Align()
+			return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: al, pos: call.Pos(), slotID: -1})}
+		}
+	case "Offsetof":
+		if len(call.Args) == 1 {
+			if sel, ok := ast.Unparen(call.Args[0]).(*ast.SelectorExpr); ok {
+				if s, ok := fl.b.info.Selections[sel]; ok && s != nil {
+					curT := fl.b.pkg.Type(fl.b.types.lower(fl.exprConcreteType(sel.X)))
+					var off int64
+					for _, fi := range s.Index() {
+						if curT.Kind() != TypeStruct || fi < 0 || fi >= curT.NumFields() {
+							break
+						}
+						off += curT.Field(fi).Offset
+						curT = curT.FieldType(fi)
+					}
+					return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: off, pos: call.Pos(), slotID: -1})}
+				}
+			}
+		}
 	}
 	return []int{fl.emitZeroValue(resTID)}
 }

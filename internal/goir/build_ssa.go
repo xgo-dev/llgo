@@ -151,10 +151,16 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 	if len(fl.slots) == 0 {
 		return
 	}
+	// Drain pending named/anonymous struct definitions so isPromotableType sees
+	// exact completed sizes for parameter and local struct slots.
+	fl.b.types.drainPending()
 
 	// Map slot pointer ValueID -> slot index.
 	ptrToSlot := make(map[int]int, len(fl.slots))
 	for _, s := range fl.slots {
+		if s.promotable && !isPromotableType(fl.b.pkg.Type(s.elemType)) {
+			s.promotable = false
+		}
 		if s.promotable && !fl.vals[s.allocTuple].dead {
 			ptrToSlot[s.ptrVal] = s.id
 		}
