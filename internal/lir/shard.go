@@ -370,9 +370,14 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			g.TypeID = tr.remap(g.TypeID)
 			g.Data = slices.Clone(g.Data)
 			g.Relocs = slices.Clone(g.Relocs)
-			if promotedSym[g.Sym] && (g.Linkage == LinkInternal || g.Linkage == LinkPrivate) {
-				g.Linkage = LinkExternal
-				g.Vis = VisHidden
+			if promotedSym[g.Sym] {
+				switch g.Linkage {
+				case LinkInternal, LinkPrivate:
+					g.Linkage = LinkExternal
+					g.Vis = VisHidden
+				case LinkOnceODR:
+					g.Linkage = LinkWeak
+				}
 			}
 			sc.Globals = append(sc.Globals, g)
 		}
@@ -380,9 +385,14 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 		// Copy defined functions owned by this shard.
 		for _, srcF := range rs.funcs {
 			spec := remapFuncSpec(srcF.Spec, tr)
-			if promotedSym[spec.Sym] && (spec.Linkage == LinkInternal || spec.Linkage == LinkPrivate) {
-				spec.Linkage = LinkExternal
-				spec.Vis = VisHidden
+			if promotedSym[spec.Sym] {
+				switch spec.Linkage {
+				case LinkInternal, LinkPrivate:
+					spec.Linkage = LinkExternal
+					spec.Vis = VisHidden
+				case LinkOnceODR:
+					spec.Linkage = LinkWeak
+				}
 			}
 			cloneFuncBody(sc, srcF, spec, tr)
 		}
@@ -405,9 +415,12 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 					continue
 				}
 				spec := remapFuncSpec(srcF.Spec, tr)
-				if spec.Linkage == LinkInternal || spec.Linkage == LinkPrivate {
+				switch spec.Linkage {
+				case LinkInternal, LinkPrivate:
 					spec.Linkage = LinkExternal
 					spec.Vis = VisHidden
+				case LinkOnceODR:
+					spec.Linkage = LinkExternal
 				}
 				sc.AddFunc(spec)
 			}

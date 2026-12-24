@@ -119,8 +119,11 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 	}
 
 	// Cross-shard reference linkability and Func declaration presence.
+	// LinkOnceODR definitions are discardable by LLVM GlobalDCE when unreferenced
+	// within their owning shard (such as #data), so cross-shard targets must also
+	// be promoted off LinkOnceODR (to LinkWeak).
 	isLinkable := func(l lir.Linkage) bool {
-		return l != lir.LinkInternal && l != lir.LinkPrivate
+		return l != lir.LinkInternal && l != lir.LinkPrivate && l != lir.LinkOnceODR
 	}
 	for sIdx, sc := range shards {
 		shardFuncs := make(map[string]bool, len(sc.Funcs))
