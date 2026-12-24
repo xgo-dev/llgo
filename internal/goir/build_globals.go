@@ -319,6 +319,33 @@ func containsUninstantiatedTypeParam(t gotypes.Type, seen map[gotypes.Type]bool)
 			}
 		}
 		return false
+	case *gotypes.Struct:
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[u] = true
+		for i := range x.NumFields() {
+			if containsUninstantiatedTypeParam(x.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *gotypes.Interface:
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[u] = true
+		for i := range x.NumExplicitMethods() {
+			if containsUninstantiatedTypeParam(x.ExplicitMethod(i).Type(), seen) {
+				return true
+			}
+		}
+		for i := range x.NumEmbeddeds() {
+			if containsUninstantiatedTypeParam(x.EmbeddedType(i), seen) {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -532,6 +559,76 @@ func (fl *funcLowerer) substTypeSeen(t gotypes.Type, seen map[gotypes.Type]gotyp
 		res := gotypes.NewStruct(fields, tags)
 		seen[x] = res
 		return res
+	case *gotypes.Interface:
+		nMeth := x.NumExplicitMethods()
+		nEmb := x.NumEmbeddeds()
+		if nMeth == 0 && nEmb == 0 {
+			return x
+		}
+		if seen == nil {
+			seen = make(map[gotypes.Type]gotypes.Type)
+		}
+		seen[x] = x
+		methSigs := make([]*gotypes.Signature, nMeth)
+		changed := false
+		for i := range nMeth {
+			m := x.ExplicitMethod(i)
+			origSig := m.Type().(*gotypes.Signature)
+			newParams := origSig.Params()
+			if newParams != nil {
+				if pt := fl.substTypeSeen(newParams, seen).(*gotypes.Tuple); pt != newParams {
+					changed = true
+					newParams = pt
+				}
+			}
+			newResults := origSig.Results()
+			if newResults != nil {
+				if rt := fl.substTypeSeen(newResults, seen).(*gotypes.Tuple); rt != newResults {
+					changed = true
+					newResults = rt
+				}
+			}
+			methSigs[i] = gotypes.NewSignatureType(nil, nil, nil, newParams, newResults, origSig.Variadic())
+		}
+		embs := make([]gotypes.Type, nEmb)
+		for i := range nEmb {
+			et := x.EmbeddedType(i)
+			net := fl.substTypeSeen(et, seen)
+			if net != et {
+				changed = true
+			}
+			embs[i] = net
+		}
+		if !changed {
+			return x
+		}
+		meths := make([]*gotypes.Func, nMeth)
+		for i := range nMeth {
+			m := x.ExplicitMethod(i)
+			meths[i] = gotypes.NewFunc(m.Pos(), m.Pkg(), m.Name(), methSigs[i])
+		}
+		res := gotypes.NewInterfaceType(meths, embs)
+		res.Complete()
+		seen[x] = res
+		return res
+	case *gotypes.Union:
+		n := x.Len()
+		terms := make([]*gotypes.Term, n)
+		changed := false
+		for i := range n {
+			tm := x.Term(i)
+			nt := fl.substTypeSeen(tm.Type(), seen)
+			if nt != tm.Type() {
+				changed = true
+				terms[i] = gotypes.NewTerm(tm.Tilde(), nt)
+			} else {
+				terms[i] = tm
+			}
+		}
+		if !changed {
+			return x
+		}
+		return gotypes.NewUnion(terms)
 	default:
 		return u
 	}

@@ -180,6 +180,15 @@ func (c *Config) Check(
 	// Validate __llgo_va_list usage on all functions, methods, and native func types.
 	validateVaListUsage(fset, rawPkg, idx, objState, pkg.sizer, &bag)
 
+	// Merge imported LLGo object metadata (LinkSpec, StorageClass, call flags,
+	// UintptrEscapes) from transitively imported packages before ABI validation
+	// and freezing so Package never retains c.Importer.
+	for rawObj, meta := range collectImportedObjMeta(rawPkg, extMeta) {
+		if _, exists := objState[rawObj]; !exists {
+			objState[rawObj] = meta.toObject(rawObj)
+		}
+	}
+
 	// Validate calling-convention agreement and closure capture rules across AST.
 	if rawPkg != nil {
 		checkCallConvUsage(fset, files, localInfo, rawPkg, pkg.sizer, objState, &bag)
@@ -426,6 +435,36 @@ func collectImportedCallConvs(rawPkg *gotypes.Package, extMeta exportMetadataPro
 				if cc.IsNative() {
 					out[typeKey{pkgPath: p.Path(), name: name}] = cc
 				}
+			}
+		}
+		for _, imp := range p.Imports() {
+			walk(imp)
+		}
+	}
+	for _, imp := range rawPkg.Imports() {
+		walk(imp)
+	}
+	return out
+}
+
+func collectImportedObjMeta(rawPkg *gotypes.Package, extMeta exportMetadataProvider) map[gotypes.Object]objectMeta {
+	if rawPkg == nil || extMeta == nil {
+		return nil
+	}
+	var out map[gotypes.Object]objectMeta
+	visited := make(map[*gotypes.Package]bool)
+	var walk func(p *gotypes.Package)
+	walk = func(p *gotypes.Package) {
+		if p == nil || visited[p] {
+			return
+		}
+		visited[p] = true
+		if metas := extMeta.pkgObjMeta(p.Path()); len(metas) > 0 {
+			if out == nil {
+				out = make(map[gotypes.Object]objectMeta, len(metas))
+			}
+			for obj, m := range metas {
+				out[obj] = m
 			}
 		}
 		for _, imp := range p.Imports() {

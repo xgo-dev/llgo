@@ -1,6 +1,7 @@
 package goir
 
 import (
+	"go/ast"
 	"go/token"
 	gotypes "go/types"
 	"slices"
@@ -163,7 +164,86 @@ func isPromotableKind(k TypeKind) bool {
 	}
 }
 
+func (fl *funcLowerer) emitAllocInCurBlock(elemTID TypeID, goType gotypes.Type) *localSlot {
+	blk := fl.ensureCurBlock()
+	ptrTID := fl.b.types.ptrTo(elemTID)
+	slotID := len(fl.slots)
+	tupleTID := fl.b.pkg.internCallResultTuple([]TypeID{ptrTID})
+	memTID := fl.b.pkg.MemType()
+
+	allocTuple := fl.allocIRVal(blk, irVal{
+		op:      OpAlloc,
+		typeID:  tupleTID,
+		hasMem:  true,
+		auxType: elemTID,
+		slotID:  slotID,
+	})
+	ptrVal := fl.allocIRVal(blk, irVal{
+		op:     OpSelectN,
+		typeID: ptrTID,
+		args:   []int{allocTuple},
+		auxInt: 0,
+		slotID: -1,
+	})
+	allocMem := fl.allocIRVal(blk, irVal{
+		op:      OpSelectN,
+		typeID:  memTID,
+		prodMem: true,
+		args:    []int{allocTuple},
+		auxInt:  1,
+		slotID:  -1,
+	})
+	fl.blocks[blk].values = append(fl.blocks[blk].values, allocTuple, ptrVal, allocMem)
+
+	s := &localSlot{
+		id:         slotID,
+		allocTuple: allocTuple,
+		ptrVal:     ptrVal,
+		allocMem:   allocMem,
+		elemType:   elemTID,
+		goType:     goType,
+		promotable: isPromotableKind(fl.b.pkg.Type(elemTID).Kind()),
+	}
+	fl.slots = append(fl.slots, s)
+	return s
+}
+
+func (fl *funcLowerer) promoteSlotToHeap(sid int) {
+	if sid < 0 || sid >= len(fl.slots) {
+		return
+	}
+	s := fl.slots[sid]
+	s.promotable = false
+	allocV := fl.vals[s.allocTuple]
+	allocV.op = OpHeapAlloc
+	if !fl.b.pkg.Type(s.elemType).HasPointers() {
+		allocV.flags |= FlagNoScan
+	}
+}
+
+func (fl *funcLowerer) promotePtrSlotToHeap(ptrVal int) {
+	for _, s := range fl.slots {
+		if s.ptrVal == ptrVal {
+			fl.promoteSlotToHeap(s.id)
+			return
+		}
+	}
+}
+
 func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
+	s := fl.emitAllocInCurBlock(tid, goType)
+	if v != nil {
+		fl.varPtr[v] = s.ptrVal
+		fl.varSlot[v] = s.id
+	}
+	if zeroInit {
+		z := fl.emitZeroValue(tid)
+		fl.emitStore(s.ptrVal, z, token.NoPos)
+	}
+	return s.ptrVal
+}
+
+func (fl *funcLowerer) allocLocalVarInEntry(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
 	s := fl.emitAllocInEntry(tid, goType)
 	if v != nil {
 		fl.varPtr[v] = s.ptrVal
@@ -174,6 +254,235 @@ func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.
 		fl.emitStore(s.ptrVal, z, token.NoPos)
 	}
 	return s.ptrVal
+}
+
+// lowerIndexAsInt lowers an integer slice/array/string index expression and
+// converts non-int integer types to TypeInt while preserving signed/unsigned
+// semantics (and guarding 64-bit indices against truncation wraparound on
+// 32-bit targets).
+func (fl *funcLowerer) lowerIndexAsInt(e ast.Expr, pos token.Pos) int {
+	idxVal := fl.lowerExpr(e)
+	intTID := fl.b.types.basic(TypeInt)
+	srcTID := fl.vals[idxVal].typeID
+	if srcTID == intTID {
+		return idxVal
+	}
+	srcT := fl.b.pkg.Type(srcTID)
+	intT := fl.b.pkg.Type(intTID)
+	if srcT.Size() <= intT.Size() {
+		return fl.emit(irVal{
+			op:      OpConvert,
+			typeID:  intTID,
+			auxType: intTID,
+			args:    []int{idxVal},
+			pos:     pos,
+			slotID:  -1,
+		})
+	}
+	// 64-bit index on 32-bit target: map any value outside [0, MaxInt32] to -1
+	// so OpBoundsCheck/OpSliceBoundsCheck reliably traps instead of truncating.
+	boolTID := fl.b.types.basic(TypeBool)
+	maxInt32 := fl.emitConstInt(srcTID, 0x7fffffff)
+	leMax := fl.emit(irVal{op: OpCmpLE, typeID: boolTID, args: []int{idxVal, maxInt32}, pos: pos, slotID: -1})
+	inRange := leMax
+	if isSignedIntKind(srcT.Kind()) {
+		zero := fl.emitConstInt(srcTID, 0)
+		geZero := fl.emit(irVal{op: OpCmpGE, typeID: boolTID, args: []int{idxVal, zero}, pos: pos, slotID: -1})
+		inRange = fl.emit(irVal{op: OpAnd, typeID: boolTID, args: []int{geZero, leMax}, pos: pos, slotID: -1})
+	}
+	resSlot := fl.emitAllocInEntry(intTID, gotypes.Typ[gotypes.Int])
+	okBlk := fl.newBlock()
+	oobBlk := fl.newBlock()
+	joinBlk := fl.newBlock()
+	fl.termIf(inRange, okBlk, oobBlk)
+
+	fl.curBlk = okBlk
+	conv := fl.emit(irVal{op: OpConvert, typeID: intTID, auxType: intTID, args: []int{idxVal}, pos: pos, slotID: -1})
+	fl.emitStore(resSlot.ptrVal, conv, pos)
+	fl.termPlain(joinBlk)
+
+	fl.curBlk = oobBlk
+	fl.emitStore(resSlot.ptrVal, fl.emitConstInt(intTID, -1), pos)
+	fl.termPlain(joinBlk)
+
+	fl.curBlk = joinBlk
+	return fl.emitLoad(intTID, resSlot.ptrVal, pos)
+}
+
+type forPerIterVar struct {
+	v        *gotypes.Var
+	goType   gotypes.Type
+	tid      TypeID
+	ptrTID   TypeID
+	holder   *localSlot
+	captured bool
+}
+
+func (fl *funcLowerer) collectForPerIterVars(s *ast.ForStmt) []forPerIterVar {
+	assign, ok := s.Init.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE {
+		return nil
+	}
+	var out []forPerIterVar
+	for _, lhs := range assign.Lhs {
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
+		if !ok || id.Name == "_" {
+			continue
+		}
+		v, ok := fl.b.info.Defs[id].(*gotypes.Var)
+		if !ok || v == nil {
+			continue
+		}
+		addrTaken, captured := scanForInitVarUsage(s, v, fl.b.info)
+		if !addrTaken && !captured {
+			continue
+		}
+		vt := fl.substType(v.Type())
+		tid := fl.b.types.lower(vt)
+		ptrTID := fl.b.types.ptrTo(tid)
+		holder := fl.emitAllocInEntry(ptrTID, gotypes.NewPointer(vt))
+		out = append(out, forPerIterVar{
+			v:        v,
+			goType:   vt,
+			tid:      tid,
+			ptrTID:   ptrTID,
+			holder:   holder,
+			captured: captured,
+		})
+	}
+	return out
+}
+
+func scanForInitVarUsage(s *ast.ForStmt, target *gotypes.Var, info *gotypes.Info) (addrTaken, captured bool) {
+	isRootVar := func(e ast.Expr) bool {
+		for e != nil {
+			e = ast.Unparen(e)
+			switch x := e.(type) {
+			case *ast.Ident:
+				return info.Uses[x] == target
+			case *ast.SelectorExpr:
+				if sel, ok := info.Selections[x]; ok && sel.Kind() == gotypes.FieldVal {
+					if tv, ok := info.Types[x.X]; ok && tv.Type != nil {
+						if _, isPtr := gotypes.Unalias(tv.Type).Underlying().(*gotypes.Pointer); isPtr {
+							return false
+						}
+					}
+					e = x.X
+					continue
+				}
+				return false
+			case *ast.IndexExpr:
+				if tv, ok := info.Types[x.X]; ok && tv.Type != nil {
+					if _, isArr := gotypes.Unalias(tv.Type).Underlying().(*gotypes.Array); isArr {
+						e = x.X
+						continue
+					}
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	var walk func(n ast.Node, inLit bool)
+	walk = func(n ast.Node, inLit bool) {
+		if n == nil || (addrTaken && captured) {
+			return
+		}
+		ast.Inspect(n, func(cur ast.Node) bool {
+			if cur == nil || (addrTaken && captured) {
+				return false
+			}
+			switch x := cur.(type) {
+			case *ast.FuncLit:
+				if x.Body != nil {
+					walk(x.Body, true)
+				}
+				return false
+			case *ast.RangeStmt:
+				if tv, ok := info.Types[x.X]; ok && tv.Type != nil {
+					if _, isSig := gotypes.Unalias(tv.Type).Underlying().(*gotypes.Signature); isSig {
+						walk(x.X, inLit)
+						walk(x.Key, true)
+						walk(x.Value, true)
+						walk(x.Body, true)
+						return false
+					}
+				}
+			case *ast.Ident:
+				if inLit && info.Uses[x] == target {
+					captured = true
+				}
+			case *ast.UnaryExpr:
+				if x.Op == token.AND && isRootVar(x.X) {
+					addrTaken = true
+				}
+			case *ast.SelectorExpr:
+				if sel, ok := info.Selections[x]; ok && sel.Kind() == gotypes.MethodVal && isRootVar(x.X) {
+					if fn, ok := sel.Obj().(*gotypes.Func); ok {
+						if sig, ok := fn.Type().(*gotypes.Signature); ok && sig.Recv() != nil {
+							if _, wantPtr := gotypes.Unalias(sig.Recv().Type()).(*gotypes.Pointer); wantPtr {
+								if _, havePtr := gotypes.Unalias(target.Type()).(*gotypes.Pointer); !havePtr {
+									addrTaken = true
+								}
+							}
+						}
+					}
+				}
+			case *ast.SliceExpr:
+				if isRootVar(x.X) {
+					if _, isArr := gotypes.Unalias(target.Type()).Underlying().(*gotypes.Array); isArr {
+						addrTaken = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	walk(s.Cond, false)
+	walk(s.Post, false)
+	walk(s.Body, false)
+	return addrTaken, captured
+}
+
+func (fl *funcLowerer) emitForPerIterInit(pvs []forPerIterVar, pos token.Pos) {
+	for _, pv := range pvs {
+		cell0 := fl.varPtr[pv.v]
+		if sid, ok := fl.varSlot[pv.v]; ok {
+			if pv.captured {
+				fl.promoteSlotToHeap(sid)
+			} else {
+				fl.slots[sid].promotable = false
+			}
+		}
+		fl.emitStore(pv.holder.ptrVal, cell0, pos)
+	}
+}
+
+func (fl *funcLowerer) emitForPerIterHead(pvs []forPerIterVar, pos token.Pos) {
+	for _, pv := range pvs {
+		curCell := fl.emitLoad(pv.ptrTID, pv.holder.ptrVal, pos)
+		fl.varPtr[pv.v] = curCell
+		delete(fl.varSlot, pv.v)
+	}
+}
+
+func (fl *funcLowerer) emitForPerIterPost(pvs []forPerIterVar, pos token.Pos) {
+	for _, pv := range pvs {
+		prevCell := fl.emitLoad(pv.ptrTID, pv.holder.ptrVal, pos)
+		prevVal := fl.emitLoad(pv.tid, prevCell, pos)
+		nextSlot := fl.emitAllocInCurBlock(pv.tid, pv.goType)
+		if pv.captured {
+			fl.promoteSlotToHeap(nextSlot.id)
+		} else {
+			nextSlot.promotable = false
+		}
+		fl.emitStore(nextSlot.ptrVal, prevVal, pos)
+		fl.emitStore(pv.holder.ptrVal, nextSlot.ptrVal, pos)
+		fl.varPtr[pv.v] = nextSlot.ptrVal
+	}
 }
 
 func (fl *funcLowerer) allocAnonSlot(tid TypeID, goType gotypes.Type) int {

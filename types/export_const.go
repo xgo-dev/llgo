@@ -10,9 +10,65 @@ import (
 	gotypes "go/types"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/xgo-dev/llgo/directive"
 )
+
+type objectMeta struct {
+	link           LinkSpec
+	hasLink        bool
+	storage        StorageClass
+	nonBlocking    bool
+	noEscape       bool
+	noCallback     bool
+	uintptrEscapes bool
+}
+
+func (m objectMeta) hasAny() bool {
+	return m.hasLink || m.storage != StorageDefault ||
+		m.nonBlocking || m.noEscape || m.noCallback || m.uintptrEscapes
+}
+
+func (m objectMeta) clone() objectMeta {
+	if m.hasLink && m.link.LLVMIntrinsic != nil {
+		spec := *m.link.LLVMIntrinsic
+		spec.ImmArgIdx = slices.Clone(spec.ImmArgIdx)
+		m.link.LLVMIntrinsic = &spec
+	}
+	return m
+}
+
+func (m objectMeta) linkPtr() *LinkSpec {
+	if !m.hasLink {
+		return nil
+	}
+	cp := m.clone()
+	return &cp.link
+}
+
+func (m objectMeta) toObject(raw gotypes.Object) *Object {
+	cp := m.clone()
+	return &Object{
+		raw:            raw,
+		link:           cp.link,
+		hasLink:        cp.hasLink,
+		storage:        cp.storage,
+		nonBlocking:    cp.nonBlocking,
+		noEscape:       cp.noEscape,
+		noCallback:     cp.noCallback,
+		uintptrEscapes: cp.uintptrEscapes,
+	}
+}
+
+func makeVarMeta(storage StorageClass, ls *LinkSpec) objectMeta {
+	m := objectMeta{storage: storage}
+	if ls != nil {
+		m.hasLink = true
+		m.link = *ls
+	}
+	return m
+}
 
 func pkgPathOf(p *gotypes.Package) string {
 	if p == nil {
@@ -69,12 +125,14 @@ func writeFuncMeta(buf *bytes.Buffer, oh *Object) {
 		writeBool(buf, false)
 		writeBool(buf, false)
 		writeBool(buf, false)
+		writeBool(buf, false)
 		return
 	}
 	writeOptLinkSpec(buf, oh.hasLink, oh.link)
 	writeBool(buf, oh.nonBlocking)
 	writeBool(buf, oh.noEscape)
 	writeBool(buf, oh.noCallback)
+	writeBool(buf, oh.uintptrEscapes)
 }
 
 func writeOptLinkSpec(buf *bytes.Buffer, has bool, ls LinkSpec) {
@@ -339,24 +397,38 @@ func (r *binReader) readOptLinkSpec() (*LinkSpec, error) {
 	}, nil
 }
 
-func (r *binReader) readFuncMeta() (*LinkSpec, bool, bool, bool, error) {
+func (r *binReader) readFuncMeta() (objectMeta, error) {
 	ls, err := r.readOptLinkSpec()
 	if err != nil {
-		return nil, false, false, false, err
+		return objectMeta{}, err
 	}
 	nb, err := r.readBool()
 	if err != nil {
-		return nil, false, false, false, err
+		return objectMeta{}, err
 	}
 	ne, err := r.readBool()
 	if err != nil {
-		return nil, false, false, false, err
+		return objectMeta{}, err
 	}
 	nc, err := r.readBool()
 	if err != nil {
-		return nil, false, false, false, err
+		return objectMeta{}, err
 	}
-	return ls, nb, ne, nc, nil
+	ue, err := r.readBool()
+	if err != nil {
+		return objectMeta{}, err
+	}
+	m := objectMeta{
+		nonBlocking:    nb,
+		noEscape:       ne,
+		noCallback:     nc,
+		uintptrEscapes: ue,
+	}
+	if ls != nil {
+		m.hasLink = true
+		m.link = *ls
+	}
+	return m, nil
 }
 
 func (r *binReader) readConstVal() (constant.Value, error) {

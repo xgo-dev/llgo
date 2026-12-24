@@ -17,7 +17,7 @@ import (
 
 const (
 	exportMagic   = "LLGOEX01"
-	exportVersion = uint64(1)
+	exportVersion = uint64(2)
 )
 
 const (
@@ -39,7 +39,6 @@ const (
 // ExportConst is one decoded exported constant from L1 ExportData.
 type ExportConst struct {
 	Name       string
-	TypeString string
 	ValueKind  constant.Kind
 	ValueExact string
 }
@@ -48,20 +47,19 @@ type ExportConst struct {
 type ExportVar struct {
 	Name         string
 	Exported     bool
-	TypeString   string
 	StorageClass StorageClass
 	Link         *LinkSpec
 }
 
 // ExportFunc is one decoded function or method entry from L1 ExportData.
 type ExportFunc struct {
-	Name        string
-	Exported    bool
-	Signature   string
-	Link        *LinkSpec
-	NonBlocking bool
-	NoEscape    bool
-	NoCallback  bool
+	Name           string
+	Exported       bool
+	Link           *LinkSpec
+	NonBlocking    bool
+	NoEscape       bool
+	NoCallback     bool
+	UintptrEscapes bool
 }
 
 // ExportType is one decoded type entry from L1 ExportData.
@@ -69,7 +67,6 @@ type ExportType struct {
 	Name       string
 	Exported   bool
 	IsAlias    bool
-	Underlying string
 	CallConv   directive.CallConv
 	HostLayout bool
 	Layout     LayoutInfo
@@ -201,7 +198,6 @@ func encodeExportData(
 	for _, c := range consts {
 		writeString(&constBuf, c.Name())
 		writeUvarint(&constBuf, uint64(enc.internType(c.Type())))
-		writeString(&constBuf, typeStringCanonical(c.Type()))
 		writeConstVal(&constBuf, c.Val())
 	}
 
@@ -212,7 +208,6 @@ func encodeExportData(
 		writeString(&varBuf, v.Name())
 		writeBool(&varBuf, token.IsExported(v.Name()))
 		writeUvarint(&varBuf, uint64(enc.internType(v.Type())))
-		writeString(&varBuf, typeStringCanonical(v.Type()))
 		if oh != nil {
 			varBuf.WriteByte(byte(oh.storage))
 			writeOptLinkSpec(&varBuf, oh.hasLink, oh.link)
@@ -229,7 +224,6 @@ func encodeExportData(
 		writeString(&funcBuf, fn.Name())
 		writeBool(&funcBuf, token.IsExported(fn.Name()))
 		writeUvarint(&funcBuf, uint64(enc.internType(fn.Type())))
-		writeString(&funcBuf, typeStringCanonical(fn.Type()))
 		writeFuncMeta(&funcBuf, oh)
 	}
 
@@ -241,7 +235,6 @@ func encodeExportData(
 		writeBool(&typeDeclBuf, token.IsExported(tn.Name()))
 		writeBool(&typeDeclBuf, tn.IsAlias())
 		writeUvarint(&typeDeclBuf, uint64(enc.internType(tn.Type())))
-		writeString(&typeDeclBuf, typeStringCanonical(tn.Type().Underlying()))
 		typeDeclBuf.WriteByte(byte(th.CallConv()))
 		writeBool(&typeDeclBuf, th.HasHostLayout())
 		writeLayoutInfo(&typeDeclBuf, th.Layout())
@@ -263,7 +256,6 @@ func encodeExportData(
 			writeString(&typeDeclBuf, m.Name())
 			writeBool(&typeDeclBuf, token.IsExported(m.Name()))
 			writeUvarint(&typeDeclBuf, uint64(enc.internType(m.Type())))
-			writeString(&typeDeclBuf, typeStringCanonical(m.Type()))
 			writeFuncMeta(&typeDeclBuf, pkg.objectsMap[m])
 		}
 	}
@@ -302,7 +294,7 @@ func objectHasLLGoMeta(o *Object) bool {
 	if o == nil {
 		return false
 	}
-	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback
+	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback || o.uintptrEscapes
 }
 
 func typeHasMethodLLGoMeta(pkg *Package, tn *gotypes.TypeName) bool {
@@ -319,18 +311,6 @@ func typeHasMethodLLGoMeta(pkg *Package, tn *gotypes.TypeName) bool {
 		}
 	}
 	return false
-}
-
-func typeStringCanonical(t gotypes.Type) string {
-	if t == nil {
-		return ""
-	}
-	return gotypes.TypeString(t, func(p *gotypes.Package) string {
-		if p == nil {
-			return ""
-		}
-		return p.Path()
-	})
 }
 
 type decodedExport struct {
@@ -351,11 +331,13 @@ type decodedConst struct {
 type decodedVar struct {
 	name    string
 	typeIdx uint32
+	meta    objectMeta
 }
 
 type decodedFunc struct {
 	name    string
 	typeIdx uint32
+	meta    objectMeta
 }
 
 type decodedType struct {
@@ -465,17 +447,12 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if tIdx == 0 || tIdx > nTypes {
 			return nil, fmt.Errorf("types: invalid const type index %d in export data", tIdx)
 		}
-		tStr, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
 		val, err := r.readConstVal()
 		if err != nil {
 			return nil, err
 		}
 		out.summary.Consts[i] = ExportConst{
 			Name:       name,
-			TypeString: tStr,
 			ValueKind:  val.Kind(),
 			ValueExact: val.ExactString(),
 		}
@@ -510,10 +487,6 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if tIdx == 0 || tIdx > nTypes {
 			return nil, fmt.Errorf("types: invalid var type index %d in export data", tIdx)
 		}
-		tStr, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
 		stByte, err := r.readByte()
 		if err != nil {
 			return nil, err
@@ -522,14 +495,14 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if err != nil {
 			return nil, err
 		}
+		vm := makeVarMeta(StorageClass(stByte), ls)
 		out.summary.Vars[i] = ExportVar{
 			Name:         name,
 			Exported:     exported,
-			TypeString:   tStr,
 			StorageClass: StorageClass(stByte),
 			Link:         ls,
 		}
-		out.vars[i] = decodedVar{name: name, typeIdx: uint32(tIdx)}
+		out.vars[i] = decodedVar{name: name, typeIdx: uint32(tIdx), meta: vm}
 	}
 
 	// Funcs
@@ -560,24 +533,20 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if tIdx == 0 || tIdx > nTypes {
 			return nil, fmt.Errorf("types: invalid func type index %d in export data", tIdx)
 		}
-		sigStr, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		ls, nb, ne, nc, err := r.readFuncMeta()
+		fm, err := r.readFuncMeta()
 		if err != nil {
 			return nil, err
 		}
 		out.summary.Funcs[i] = ExportFunc{
-			Name:        name,
-			Exported:    exported,
-			Signature:   sigStr,
-			Link:        ls,
-			NonBlocking: nb,
-			NoEscape:    ne,
-			NoCallback:  nc,
+			Name:           name,
+			Exported:       exported,
+			Link:           fm.linkPtr(),
+			NonBlocking:    fm.nonBlocking,
+			NoEscape:       fm.noEscape,
+			NoCallback:     fm.noCallback,
+			UintptrEscapes: fm.uintptrEscapes,
 		}
-		out.funcs[i] = decodedFunc{name: name, typeIdx: uint32(tIdx)}
+		out.funcs[i] = decodedFunc{name: name, typeIdx: uint32(tIdx), meta: fm}
 	}
 
 	// Types
@@ -611,10 +580,6 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		}
 		if tIdx == 0 || tIdx > nTypes {
 			return nil, fmt.Errorf("types: invalid type decl index %d in export data", tIdx)
-		}
-		uStr, err := r.readString()
-		if err != nil {
-			return nil, err
 		}
 		ccByte, err := r.readByte()
 		if err != nil {
@@ -655,29 +620,24 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			if mTypeIdx == 0 || mTypeIdx > nTypes {
 				return nil, fmt.Errorf("types: invalid method type index %d in export data", mTypeIdx)
 			}
-			mSig, err := r.readString()
-			if err != nil {
-				return nil, err
-			}
-			ls, nb, ne, nc, err := r.readFuncMeta()
+			fm, err := r.readFuncMeta()
 			if err != nil {
 				return nil, err
 			}
 			methods[mi] = ExportFunc{
-				Name:        mName,
-				Exported:    mExp,
-				Signature:   mSig,
-				Link:        ls,
-				NonBlocking: nb,
-				NoEscape:    ne,
-				NoCallback:  nc,
+				Name:           mName,
+				Exported:       mExp,
+				Link:           fm.linkPtr(),
+				NonBlocking:    fm.nonBlocking,
+				NoEscape:       fm.noEscape,
+				NoCallback:     fm.noCallback,
+				UintptrEscapes: fm.uintptrEscapes,
 			}
 		}
 		out.summary.Types[i] = ExportType{
 			Name:       name,
 			Exported:   exported,
 			IsAlias:    isAlias,
-			Underlying: uStr,
 			CallConv:   directive.CallConv(ccByte),
 			HostLayout: hl,
 			Layout:     li,

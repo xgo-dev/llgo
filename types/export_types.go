@@ -151,6 +151,11 @@ func (e *exportEncoder) internType(t gotypes.Type) uint32 {
 		writeString(&buf, pkgPathOf(obj.Pkg()))
 		writeString(&buf, pkgNameOf(obj.Pkg()))
 		writeString(&buf, obj.Name())
+		if x.TypeArgs().Len() > 0 && x.Origin() != x {
+			writeUvarint(&buf, uint64(e.internType(x.Origin())))
+		} else {
+			writeUvarint(&buf, 0)
+		}
 		e.writeTypeParamList(&buf, x.TypeParams())
 		writeUvarint(&buf, uint64(x.TypeArgs().Len()))
 		for i := range x.TypeArgs().Len() {

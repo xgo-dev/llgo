@@ -1,0 +1,323 @@
+package goir
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	gotypes "go/types"
+
+	"github.com/xgo-dev/llgo/directive"
+)
+
+// lowerRangeFuncStmt lowers Go 1.23+ range-over-func (`for k, v := range iterFn`)
+// by synthesizing a yield callback closure returning bool (true to continue,
+// false to break) and propagating non-local returns / labeled outer jumps.
+func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Signature, label string) {
+	if iterSig.Params() == nil || iterSig.Params().Len() != 1 {
+		return
+	}
+	intTID := fl.b.types.basic(TypeInt)
+	boolTID := fl.b.types.basic(TypeBool)
+	yieldParamGoT := fl.substType(iterSig.Params().At(0).Type())
+	yieldSig, ok := gotypes.Unalias(yieldParamGoT).Underlying().(*gotypes.Signature)
+	if !ok {
+		return
+	}
+
+	iterVal := fl.lowerExpr(s.X)
+
+	// Collect free variables of fl used in s.Body (and Key/Value on `=` assign)
+	// plus any non-local return or outer labeled break/continue/goto exits.
+	rangeScope := fl.b.info.Scopes[s]
+	bodyScope := fl.b.info.Scopes[s.Body]
+	isLocalToRange := func(v *gotypes.Var) bool {
+		for sc := v.Parent(); sc != nil; sc = sc.Parent() {
+			if sc == rangeScope || sc == bodyScope {
+				return true
+			}
+		}
+		return false
+	}
+	seenVar := make(map[*gotypes.Var]bool)
+	var freeVars []*gotypes.Var
+	collectVarsIn := func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		ast.Inspect(n, func(cur ast.Node) bool {
+			id, ok := cur.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			v, ok := fl.b.info.Uses[id].(*gotypes.Var)
+			if !ok || v == nil || seenVar[v] || isPackageVar(v) || v.Parent() == nil || isLocalToRange(v) {
+				return true
+			}
+			if _, known := fl.varPtr[v]; known {
+				seenVar[v] = true
+				freeVars = append(freeVars, v)
+			}
+			return true
+		})
+	}
+	if s.Tok == token.ASSIGN {
+		collectVarsIn(s.Key)
+		collectVarsIn(s.Value)
+	}
+	collectVarsIn(s.Body)
+
+	// Detect non-local return, outer goto labels, and outer labeled break/continue.
+	localLabels := make(map[string]bool)
+	hasReturn := false
+	var outerGotoNames []string
+	seenGoto := make(map[string]bool)
+	ast.Inspect(s.Body, func(cur ast.Node) bool {
+		if cur == nil {
+			return false
+		}
+		if _, isLit := cur.(*ast.FuncLit); isLit {
+			return false
+		}
+		switch x := cur.(type) {
+		case *ast.LabeledStmt:
+			localLabels[x.Label.Name] = true
+		case *ast.ReturnStmt:
+			hasReturn = true
+		case *ast.BranchStmt:
+			if x.Tok == token.GOTO && x.Label != nil && !seenGoto[x.Label.Name] {
+				seenGoto[x.Label.Name] = true
+				outerGotoNames = append(outerGotoNames, x.Label.Name)
+			}
+		}
+		return true
+	})
+
+	type outerExit struct {
+		code     int64
+		outerBlk int
+		subBlk   int
+	}
+	var outerExits []outerExit
+	var nextCode int64 = 2
+	var outerCFMap []cfTarget
+	for _, t := range fl.cfStack {
+		if t.label == "" || localLabels[t.label] {
+			continue
+		}
+		mt := cfTarget{label: t.label, breakBlk: -1, contBlk: -1}
+		if t.breakBlk >= 0 {
+			mt.breakBlk = len(outerExits)
+			outerExits = append(outerExits, outerExit{code: nextCode, outerBlk: t.breakBlk})
+			nextCode++
+		}
+		if t.contBlk >= 0 {
+			mt.contBlk = len(outerExits)
+			outerExits = append(outerExits, outerExit{code: nextCode, outerBlk: t.contBlk})
+			nextCode++
+		}
+		outerCFMap = append(outerCFMap, mt)
+	}
+	outerGotoExitIdx := make(map[string]int)
+	for _, gname := range outerGotoNames {
+		if localLabels[gname] {
+			continue
+		}
+		outerGotoExitIdx[gname] = len(outerExits)
+		outerExits = append(outerExits, outerExit{code: nextCode, outerBlk: fl.labelBlock(gname)})
+		nextCode++
+	}
+
+	// Build capture list (free vars + optional exitState + optional return slots).
+	needExit := hasReturn || len(outerExits) > 0
+	var capArgs []int
+	var envFields []FieldDesc
+	addCap := func(ptr int) int {
+		idx := len(capArgs)
+		capArgs = append(capArgs, ptr)
+		envFields = append(envFields, FieldDesc{Name: fmt.Sprintf("cap%d", idx), TypeID: fl.vals[ptr].typeID})
+		return idx
+	}
+	for _, fv := range freeVars {
+		if sid, ok := fl.varSlot[fv]; ok {
+			fl.promoteSlotToHeap(sid)
+		}
+		addCap(fl.varPtr[fv])
+	}
+	var exitSlotPtr int
+	exitCapIdx := -1
+	if needExit {
+		es := fl.emitAllocInCurBlock(intTID, gotypes.Typ[gotypes.Int])
+		fl.promoteSlotToHeap(es.id)
+		fl.emitStore(es.ptrVal, fl.emitConstInt(intTID, 0), s.Pos())
+		exitSlotPtr = es.ptrVal
+		exitCapIdx = addCap(exitSlotPtr)
+	}
+	var outerRetPtrs []int
+	retCapBase := -1
+	if hasReturn && len(fl.resTIDs) > 0 {
+		retCapBase = len(capArgs)
+		if len(fl.retSlots) == len(fl.resTIDs) {
+			outerRetPtrs = fl.retSlots
+			for _, rp := range outerRetPtrs {
+				fl.promotePtrSlotToHeap(rp)
+				addCap(rp)
+			}
+		} else {
+			outerRetPtrs = make([]int, len(fl.resTIDs))
+			for i, rt := range fl.resTIDs {
+				rs := fl.emitAllocInCurBlock(rt, nil)
+				fl.promoteSlotToHeap(rs.id)
+				outerRetPtrs[i] = rs.ptrVal
+				addCap(rs.ptrVal)
+			}
+		}
+	}
+
+	// Synthesize yield callback function body.
+	fl.nextLitIdx++
+	yieldSym := fmt.Sprintf("%s$rangefunc%d", fl.sym, fl.nextLitIdx)
+	yieldSigID := fl.b.types.lowerFuncSig(yieldSig, directive.CallConvGo, false, false)
+	sub := newFuncLowerer(fl.b, yieldSym, yieldSig, yieldSigID, fl.b.basePkgPolicy(), fl.subst, nil)
+	ySigT := fl.b.pkg.Type(yieldSigID)
+
+	yParams := make([]int, ySigT.NumParams())
+	for i := range yParams {
+		yParams[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: ySigT.ParamID(i), auxInt: int64(i), slotID: -1})
+	}
+	var subExitPtr int
+	var subRetPtrs []int
+	if len(capArgs) > 0 {
+		envTID := fl.b.pkg.AddStructType("", envFields)
+		envVal := sub.emit(irVal{op: OpClosureEnv, typeID: fl.b.types.ptrTo(envTID), slotID: -1})
+		loadCap := func(idx int) int {
+			ft := envFields[idx].TypeID
+			fp := sub.emit(irVal{op: OpFieldAddr, typeID: fl.b.types.ptrTo(ft), args: []int{envVal}, auxInt: int64(idx), slotID: -1})
+			return sub.emitLoad(ft, fp, token.NoPos)
+		}
+		for i, fv := range freeVars {
+			sub.varPtr[fv] = loadCap(i)
+		}
+		if exitCapIdx >= 0 {
+			subExitPtr = loadCap(exitCapIdx)
+		}
+		if retCapBase >= 0 {
+			subRetPtrs = make([]int, len(fl.resTIDs))
+			for i := range fl.resTIDs {
+				subRetPtrs[i] = loadCap(retCapBase + i)
+			}
+		}
+	}
+
+	isDefine := s.Tok == token.DEFINE
+	if s.Key != nil && len(yParams) >= 1 {
+		kt := sub.prepareLHSTarget(s.Key, isDefine)
+		sub.storeTarget(kt, yParams[0], fl.substType(yieldSig.Params().At(0).Type()), s.Pos())
+	}
+	if s.Value != nil && len(yParams) >= 2 {
+		vt := sub.prepareLHSTarget(s.Value, isDefine)
+		sub.storeTarget(vt, yParams[1], fl.substType(yieldSig.Params().At(1).Type()), s.Pos())
+	}
+
+	contBlk := sub.newBlock()
+	breakBlk := sub.newBlock()
+	for i := range outerExits {
+		outerExits[i].subBlk = sub.newBlock()
+	}
+	for _, mt := range outerCFMap {
+		t := cfTarget{label: mt.label, breakBlk: -1, contBlk: -1}
+		if mt.breakBlk >= 0 {
+			t.breakBlk = outerExits[mt.breakBlk].subBlk
+		}
+		if mt.contBlk >= 0 {
+			t.contBlk = outerExits[mt.contBlk].subBlk
+		}
+		sub.cfStack = append(sub.cfStack, t)
+	}
+	for gname, idx := range outerGotoExitIdx {
+		sub.labels[gname] = outerExits[idx].subBlk
+	}
+	sub.cfStack = append(sub.cfStack, cfTarget{label: label, breakBlk: breakBlk, contBlk: contBlk})
+
+	retTrampBlk := -1
+	if hasReturn {
+		retTrampBlk = sub.newBlock()
+		sub.sig = fl.sig
+		sub.resTIDs = fl.resTIDs
+		sub.retSlots = subRetPtrs
+		sub.hasDefer = true
+		sub.deferRetBlk = retTrampBlk
+	}
+	sub.lowerBlockStmt(s.Body)
+	if sub.curBlk >= 0 {
+		sub.termPlain(contBlk)
+	}
+	if hasReturn {
+		sub.sig = yieldSig
+		sub.resTIDs = []TypeID{boolTID}
+		sub.retSlots = nil
+		sub.hasDefer = false
+		sub.deferRetBlk = -1
+		sub.curBlk = retTrampBlk
+		sub.emitStore(subExitPtr, sub.emitConstInt(intTID, 1), s.Pos())
+		sub.termRet(sub.emitConstBool(false))
+	}
+	sub.curBlk = contBlk
+	sub.termRet(sub.emitConstBool(true))
+	sub.curBlk = breakBlk
+	sub.termRet(sub.emitConstBool(false))
+	for _, oe := range outerExits {
+		sub.curBlk = oe.subBlk
+		sub.emitStore(subExitPtr, sub.emitConstInt(intTID, oe.code), s.Pos())
+		sub.termRet(sub.emitConstBool(false))
+	}
+	_ = sub.finish()
+
+	// Build yield closure/funcval and invoke iterVal(yieldVal).
+	var yieldVal int
+	if len(capArgs) == 0 {
+		yieldVal = fl.emit(irVal{op: OpFuncAddr, typeID: yieldSigID, auxSym: fl.b.internSym(yieldSym), pos: s.Pos(), slotID: -1})
+	} else {
+		res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(yieldSym), 0, 0, []TypeID{yieldSigID}, s.Pos(), capArgs...)
+		yieldVal = res[0]
+	}
+	yieldVal = fl.emitAssignConvert(yieldVal, yieldSig, yieldParamGoT, s.Pos())
+	if fl.vals[iterVal].op == OpFuncAddr {
+		iterSym := fl.b.pkg.Symbol(fl.vals[iterVal].auxSym)
+		fl.vals[iterVal].dead = true
+		fl.emitDirectCall(iterSym, nil, []int{yieldVal}, s.Pos())
+	} else {
+		fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, nil, s.Pos(), iterVal, yieldVal)
+	}
+
+	if !needExit {
+		return
+	}
+	doneBlk := fl.newBlock()
+	var swVals []int64
+	var swBlks []int
+	retBlk := -1
+	if hasReturn {
+		retBlk = fl.newBlock()
+		swVals = append(swVals, 1)
+		swBlks = append(swBlks, retBlk)
+	}
+	for _, oe := range outerExits {
+		swVals = append(swVals, oe.code)
+		swBlks = append(swBlks, oe.outerBlk)
+	}
+	code := fl.emitLoad(intTID, exitSlotPtr, s.Pos())
+	fl.termSwitch(code, doneBlk, swVals, swBlks)
+	if hasReturn {
+		fl.curBlk = retBlk
+		if fl.hasDefer {
+			fl.emitDeferReturn(nil)
+		} else {
+			res := make([]int, len(fl.resTIDs))
+			for i, rt := range fl.resTIDs {
+				res[i] = fl.emitLoad(rt, outerRetPtrs[i], s.Pos())
+			}
+			fl.termRet(res...)
+		}
+	}
+	fl.curBlk = doneBlk
+}

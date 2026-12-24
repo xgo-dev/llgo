@@ -82,6 +82,13 @@ func bindAndValidateDirectives(
 						ensureObj(fn).noEscape = true
 					}
 				}
+
+			case directive.KindGoUintptrEscapes:
+				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok {
+					if fn := idx.funcObjByDecl[fnDecl]; fn != nil {
+						ensureObj(fn).uintptrEscapes = true
+					}
+				}
 			}
 		}
 	}

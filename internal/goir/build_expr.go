@@ -340,10 +340,10 @@ func (fl *funcLowerer) varAddr(v *gotypes.Var, pos token.Pos) int {
 	if isPackageVar(v) {
 		return fl.emitGlobalAddr(v)
 	}
-	// Fallback: allocate local slot on demand (e.g. implicit switch/range vars).
+	// Fallback: allocate local slot on demand in entry block to guarantee dominance.
 	t := fl.substType(v.Type())
 	tid := fl.b.types.lower(t)
-	return fl.allocLocalVar(v, tid, t, true)
+	return fl.allocLocalVarInEntry(v, tid, t, true)
 }
 
 func isPackageVar(v *gotypes.Var) bool {
@@ -384,7 +384,7 @@ func (fl *funcLowerer) lowerAddr(e ast.Expr) int {
 	t := fl.exprConcreteType(e)
 	tid := fl.b.types.lower(t)
 	val := fl.lowerExpr(e)
-	slot := fl.emitAllocInEntry(tid, t)
+	slot := fl.emitAllocInCurBlock(tid, t)
 	fl.emitStore(slot.ptrVal, val, e.Pos())
 	return slot.ptrVal
 }
@@ -436,7 +436,7 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 	switch u := gotypes.Unalias(baseT).Underlying().(type) {
 	case *gotypes.Slice:
 		sVal := fl.lowerExpr(x.X)
-		idxVal := fl.lowerExpr(x.Index)
+		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 		sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
 		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, sLen)
 		elemTID := fl.b.types.lower(u.Elem())
@@ -446,7 +446,7 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 
 	case *gotypes.Array:
 		arrPtr := fl.lowerAddr(x.X)
-		idxVal := fl.lowerExpr(x.Index)
+		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 		arrLen := fl.emitConstInt(intTID, u.Len())
 		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, arrLen)
 		elemTID := fl.b.types.lower(u.Elem())
@@ -457,7 +457,7 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 		arrT := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 		arrPtr := fl.lowerExpr(x.X)
 		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, x.Pos(), arrPtr)
-		idxVal := fl.lowerExpr(x.Index)
+		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 		arrLen := fl.emitConstInt(intTID, arrT.Len())
 		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, arrLen)
 		elemTID := fl.b.types.lower(arrT.Elem())

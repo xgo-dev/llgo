@@ -171,7 +171,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if err != nil {
 				return nil, err
 			}
-			fields[i] = gotypes.NewField(token.NoPos, re.imp.getOrCreatePkg(fPkgPath, ""), fName, ft, fEmb)
+			fields[i] = gotypes.NewField(token.NoPos, re.pkgFor(fPkgPath, ""), fName, ft, fEmb)
 			tags[i] = fTag
 		}
 		t := gotypes.NewStruct(fields, tags)
@@ -205,9 +205,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if err != nil {
 				return nil, err
 			}
-			recv = gotypes.NewParam(token.NoPos, re.imp.getOrCreatePkg(rPkg, ""), rName, rt)
+			recv = gotypes.NewParam(token.NoPos, re.pkgFor(rPkg, ""), rName, rt)
 		}
-		recvTParams, err := re.readTypeParams(r)
+		recvTParams, err := re.readTypeParamsDeferConstraints(r)
 		if err != nil {
 			return nil, err
 		}
@@ -220,7 +220,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			}
 			re.boundTParams[tp] = true
 		}
-		tparams, err := re.readTypeParams(r)
+		tparams, err := re.readTypeParamsDeferConstraints(r)
 		if err != nil {
 			return nil, err
 		}
@@ -235,6 +235,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			return nil, err
 		}
 		if variadic {
+			if err := re.drainUnderlyingsAndConstraints(); err != nil {
+				return nil, err
+			}
 			if params == nil || params.Len() == 0 || !isValidVariadicLastParam(params.At(params.Len()-1).Type()) {
 				return nil, errors.New("types: invalid variadic signature in export data")
 			}
@@ -277,7 +280,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if !ok {
 				return nil, fmt.Errorf("types: interface method %q has non-signature type", mName)
 			}
-			meths[i] = gotypes.NewFunc(token.NoPos, re.imp.getOrCreatePkg(mPkg, ""), mName, sig)
+			meths[i] = gotypes.NewFunc(token.NoPos, re.pkgFor(mPkg, ""), mName, sig)
 		}
 		nEmb, err := r.readUvarint()
 		if err != nil {
@@ -349,7 +352,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		}
 
 		// Instantiated generic named type: instantiate from its generic origin so
-		// cross-package type identity matches `Origin[TArgs...]`.
+		// cross-package type identity matches Origin[TArgs...].
 		if originIdx != 0 {
 			orig, err := re.resolve(uint32(originIdx))
 			if err != nil {
@@ -359,7 +362,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if !ok || origNamed.TypeParams().Len() == 0 {
 				return nil, fmt.Errorf("types: invalid generic origin at index %d in export data", originIdx)
 			}
-			if _, err := re.readTypeParams(r); err != nil {
+			if _, err := re.readTypeParamIndices(r); err != nil {
 				return nil, err
 			}
 			nTArgs, err := r.readUvarint()
@@ -402,8 +405,10 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			}
 		}
 
-		// Allocate placeholder Named BEFORE resolving type params and underlying type
-		// so cyclic definitions and F-bounded generic constraints terminate cleanly.
+		// Allocate placeholder Named and bind TypeParams BEFORE resolving type-param
+		// constraints or underlying types so F-bounded generics (type Self[T Self[T]])
+		// and recursive aliases through structs (type A = *S; type S struct { P A })
+		// terminate cleanly in any order.
 		tn := gotypes.NewTypeName(token.NoPos, ownerPkg, tName, nil)
 		named := gotypes.NewNamed(tn, nil, nil)
 		re.resolved[idx] = named
@@ -411,7 +416,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			ownerPkg.Scope().Insert(tn)
 		}
 
-		tparams, err := re.readTypeParams(r)
+		tparams, err := re.readTypeParamsDeferConstraints(r)
 		if err != nil {
 			return nil, err
 		}
@@ -441,15 +446,6 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			return nil, err
 		}
 
-		under, err := re.resolve(uint32(uIdx))
-		if err != nil {
-			return nil, err
-		}
-		if _, isNamed := gotypes.Unalias(under).(*gotypes.Named); isNamed {
-			return nil, fmt.Errorf("types: named type %q cannot have named underlying type in export data", tName)
-		}
-		named.SetUnderlying(under)
-
 		nMeth, err := r.readUvarint()
 		if err != nil {
 			return nil, err
@@ -457,7 +453,11 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err := r.checkCount(nMeth); err != nil {
 			return nil, err
 		}
-		for range nMeth {
+		var methods []pendingNamedMethod
+		if nMeth > 0 {
+			methods = make([]pendingNamedMethod, nMeth)
+		}
+		for mi := range nMeth {
 			mName, err := r.readString()
 			if err != nil {
 				return nil, err
@@ -470,17 +470,24 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, _, _, _, err := r.readFuncMeta(); err != nil {
-				return nil, err
-			}
-			mt, err := re.resolve(uint32(mIdx))
+			meta, err := r.readFuncMeta()
 			if err != nil {
 				return nil, err
 			}
-			if sig, ok := mt.(*gotypes.Signature); ok {
-				named.AddMethod(gotypes.NewFunc(token.NoPos, re.imp.getOrCreatePkg(mPkg, ""), mName, sig))
+			methods[mi] = pendingNamedMethod{
+				name:    mName,
+				pkgPath: mPkg,
+				sigIdx:  uint32(mIdx),
+				meta:    meta,
 			}
 		}
+		re.pendingNamed = append(re.pendingNamed, &pendingNamedDef{
+			named:    named,
+			ownerPkg: ownerPkg,
+			tName:    tName,
+			uIdx:     uint32(uIdx),
+			methods:  methods,
+		})
 		return named, nil
 
 	case encTypeAlias:
@@ -496,13 +503,69 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		originIdx, err := r.readUvarint()
+		if err != nil {
+			return nil, err
+		}
 		if pPath == "" {
 			if uObj := gotypes.Universe.Lookup(tName); uObj != nil {
 				re.resolved[idx] = uObj.Type()
 				return uObj.Type(), nil
 			}
 		}
-		tparams, err := re.readTypeParams(r)
+		ownerPkg, err := re.resolveExternalPkg(pPath, pName)
+		if err != nil {
+			return nil, err
+		}
+
+		// Instantiated generic alias: instantiate from its generic origin so
+		// Origin() and TypeArgs() round-trip faithfully.
+		if originIdx != 0 {
+			orig, err := re.resolve(uint32(originIdx))
+			if err != nil {
+				return nil, err
+			}
+			origAlias, ok := orig.(*gotypes.Alias)
+			if !ok || origAlias.TypeParams().Len() == 0 {
+				return nil, fmt.Errorf("types: invalid generic alias origin at index %d in export data", originIdx)
+			}
+			if _, err := re.readTypeParamIndices(r); err != nil {
+				return nil, err
+			}
+			nTArgs, err := r.readUvarint()
+			if err != nil {
+				return nil, err
+			}
+			if err := r.checkCount(nTArgs); err != nil {
+				return nil, err
+			}
+			if int(nTArgs) != origAlias.TypeParams().Len() {
+				return nil, fmt.Errorf("types: generic alias arg count mismatch for %q: got %d, want %d", tName, nTArgs, origAlias.TypeParams().Len())
+			}
+			targs := make([]gotypes.Type, nTArgs)
+			for i := range nTArgs {
+				aIdx, err := r.readUvarint()
+				if err != nil {
+					return nil, err
+				}
+				at, err := re.resolve(uint32(aIdx))
+				if err != nil {
+					return nil, err
+				}
+				targs[i] = at
+			}
+			if _, err := r.readUvarint(); err != nil { // rhsIdx (derived via Instantiate)
+				return nil, err
+			}
+			inst, err := gotypes.Instantiate(re.ctxt, origAlias, targs, false)
+			if err != nil {
+				return nil, err
+			}
+			re.resolved[idx] = inst
+			return inst, nil
+		}
+
+		tparams, err := re.readTypeParamsDeferConstraints(r)
 		if err != nil {
 			return nil, err
 		}
@@ -519,10 +582,6 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			}
 		}
 		rhsIdx, err := r.readUvarint()
-		if err != nil {
-			return nil, err
-		}
-		ownerPkg, err := re.resolveExternalPkg(pPath, pName)
 		if err != nil {
 			return nil, err
 		}
@@ -568,14 +627,10 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
-		tn := gotypes.NewTypeName(token.NoPos, re.imp.getOrCreatePkg(pPath, ""), tpName, nil)
+		tn := gotypes.NewTypeName(token.NoPos, re.pkgFor(pPath, ""), tpName, nil)
 		tp := gotypes.NewTypeParam(tn, nil)
 		re.resolved[idx] = tp
-		ct, err := re.resolve(uint32(cIdx))
-		if err != nil {
-			return nil, err
-		}
-		tp.SetConstraint(ct)
+		re.pendingConstraints = append(re.pendingConstraints, pendingConstraint{tp: tp, cIdx: uint32(cIdx)})
 		return tp, nil
 
 	case encTypeUnion:

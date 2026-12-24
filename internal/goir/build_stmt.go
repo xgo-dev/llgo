@@ -368,19 +368,23 @@ func (fl *funcLowerer) lowerBoolCond(e ast.Expr) int {
 }
 
 func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
+	perIter := fl.collectForPerIterVars(s)
 	if s.Init != nil {
 		fl.lowerStmt(s.Init)
+		fl.emitForPerIterInit(perIter, s.Pos())
 	}
 	headBlk := fl.newBlock()
 	bodyBlk := fl.newBlock()
+	hasPost := s.Post != nil || len(perIter) > 0
 	postBlk := headBlk
-	if s.Post != nil {
+	if hasPost {
 		postBlk = fl.newBlock()
 	}
 	doneBlk := fl.newBlock()
 
 	fl.termPlain(headBlk)
 	fl.curBlk = headBlk
+	fl.emitForPerIterHead(perIter, s.Pos())
 	if s.Cond != nil {
 		cond := fl.lowerBoolCond(s.Cond)
 		fl.termIf(cond, bodyBlk, doneBlk)
@@ -396,9 +400,12 @@ func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
 	}
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 
-	if s.Post != nil {
+	if hasPost {
 		fl.curBlk = postBlk
-		fl.lowerStmt(s.Post)
+		fl.emitForPerIterPost(perIter, s.Pos())
+		if s.Post != nil {
+			fl.lowerStmt(s.Post)
+		}
 		if fl.curBlk >= 0 {
 			fl.termPlain(headBlk)
 		}
@@ -504,23 +511,28 @@ func (fl *funcLowerer) tryEmitIntSwitch(tagVal int, tagKind TypeKind, clauses []
 }
 
 func (fl *funcLowerer) lowerSwitchBodies(clauses []*ast.CaseClause, bodyBlks []int, doneBlk int, label string) {
+	const fallthroughKey = "$fallthrough"
+	prevFall, hadFall := fl.labels[fallthroughKey]
+	defer func() {
+		if hadFall {
+			fl.labels[fallthroughKey] = prevFall
+		} else {
+			delete(fl.labels, fallthroughKey)
+		}
+	}()
+
 	fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
 	for i, cc := range clauses {
 		fl.curBlk = bodyBlks[i]
-		fellThrough := false
+		if i+1 < len(bodyBlks) {
+			fl.labels[fallthroughKey] = bodyBlks[i+1]
+		} else {
+			fl.labels[fallthroughKey] = doneBlk
+		}
 		for _, stmt := range cc.Body {
-			if br, ok := stmt.(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
-				if i+1 < len(bodyBlks) {
-					fl.termPlain(bodyBlks[i+1])
-				} else {
-					fl.termPlain(doneBlk)
-				}
-				fellThrough = true
-				break
-			}
 			fl.lowerStmt(stmt)
 		}
-		if !fellThrough && fl.curBlk >= 0 {
+		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
 	}
@@ -722,6 +734,10 @@ func (fl *funcLowerer) lowerBranchStmt(s *ast.BranchStmt) {
 				fl.termPlain(t.contBlk)
 				return
 			}
+		}
+	case token.FALLTHROUGH:
+		if target, ok := fl.labels["$fallthrough"]; ok {
+			fl.termPlain(target)
 		}
 	}
 }

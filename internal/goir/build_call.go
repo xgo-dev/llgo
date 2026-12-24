@@ -113,8 +113,13 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 			case gotypes.MethodVal:
 				fn := sel.Obj().(*gotypes.Func)
 				sig := fl.substType(fn.Type()).(*gotypes.Signature)
-				if _, isIface := gotypes.Unalias(fl.exprConcreteType(selExpr.X)).Underlying().(*gotypes.Interface); isIface {
-					recv := fl.lowerExpr(selExpr.X)
+				if fl.isInterfaceMethod(sel) {
+					var recv int
+					if len(sel.Index()) > 1 {
+						recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
+					} else {
+						recv = fl.lowerExpr(selExpr.X)
+					}
 					args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 					allArgs := append([]int{recv}, args...)
 					slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
@@ -332,7 +337,13 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 }
 
 func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos token.Pos) {
-	if fl.b.funcPolicy[fn]&PolicyUintptrEscapes == 0 {
+	isUintptrEsc := fl.b.funcPolicy[fn]&PolicyUintptrEscapes != 0
+	if !isUintptrEsc {
+		if obj := fl.b.tpkg.Object(fn); obj != nil && obj.IsUintptrEscapes() {
+			isUintptrEsc = true
+		}
+	}
+	if !isUintptrEsc {
 		return
 	}
 	for _, a := range args {
