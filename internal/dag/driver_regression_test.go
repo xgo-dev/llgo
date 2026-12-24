@@ -3,7 +3,6 @@ package dag_test
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,10 +308,14 @@ func TestRegression_LTOEmitsBitcodeOnceWithoutDoubleCompile(t *testing.T) {
 
 // TestRegression_DriverFlagsTestAndTrim verifies:
 //   - DiskCache.Trim() is triggered automatically and writes trim.txt;
-//   - Driver.Test returns ErrTestNotImplemented cleanly;
+//   - Driver.Test reports [no test files] cleanly on a package without tests;
 //   - Unsupported -cover and -pgo flags fail explicitly instead of being ignored.
 func TestRegression_DriverFlagsTestAndTrim(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "cache")
+	noTestDir := t.TempDir()
+	writeTestFile(t, noTestDir, "go.mod", "module example.com/notests\n\ngo 1.24\n")
+	writeTestFile(t, noTestDir, "lib.go", "package notests\n\nfunc Value() int { return 1 }\n")
+
 	rec := &recordingLTOBackend{}
 	drv, err := dag.NewDriver(dag.DriverConfig{
 		Backend:  rec,
@@ -322,8 +325,12 @@ func TestRegression_DriverFlagsTestAndTrim(t *testing.T) {
 		t.Fatalf("NewDriver: %v", err)
 	}
 	// Driver.Close waits for the non-blocking Trim goroutine to finish.
-	if _, err := drv.Test(context.Background(), build.Config{}, "."); !errors.Is(err, dag.ErrTestNotImplemented) {
-		t.Fatalf("Driver.Test error = %v, want ErrTestNotImplemented", err)
+	tRes, err := drv.Test(context.Background(), build.Config{Dir: noTestDir}, ".")
+	if err != nil {
+		t.Fatalf("Driver.Test on package without tests failed: %v", err)
+	}
+	if len(tRes) != 1 || !tRes[0].Passed || !tRes[0].NoTestFiles || tRes[0].PkgPath != "example.com/notests" {
+		t.Fatalf("unexpected Driver.Test result for no-test package: %+v", tRes)
 	}
 	if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{Cover: true}, "."); err == nil || !strings.Contains(err.Error(), "-cover") {
 		t.Fatalf("expected explicit -cover error, got %v", err)

@@ -77,7 +77,7 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	args := make([]string, 0, 16+len(patterns))
 	args = append(args, subcmd)
 
-	if subcmd == "build" && cfg.OutputPath != "" {
+	if (subcmd == "build" || subcmd == "test") && cfg.OutputPath != "" {
 		args = append(args, "-o", cfg.OutputPath)
 	}
 	args = append(args, optLevelFlag(cfg.OptLevel))
@@ -154,10 +154,61 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 		args = append(args, "-j="+strconv.Itoa(cfg.Jobs))
 	}
 
+	if subcmd == "test" {
+		args = appendTestExecArgs(args, cfg.Test)
+	}
+
 	if len(patterns) == 0 {
 		args = append(args, ".")
 	} else {
 		args = append(args, patterns...)
+	}
+	if subcmd == "test" && len(cfg.Test.Args) > 0 {
+		args = append(args, "-args")
+		args = append(args, cfg.Test.Args...)
+	}
+	return args
+}
+
+func appendTestExecArgs(args []string, opts TestOptions) []string {
+	if opts.CompileOnly {
+		args = append(args, "-c")
+	}
+	if opts.Verbose {
+		args = append(args, "-v")
+	}
+	if opts.Run != "" {
+		args = append(args, "-run="+opts.Run)
+	}
+	if opts.Skip != "" {
+		args = append(args, "-skip="+opts.Skip)
+	}
+	if opts.Bench != "" {
+		args = append(args, "-bench="+opts.Bench)
+	}
+	if opts.BenchTime != "" {
+		args = append(args, "-benchtime="+opts.BenchTime)
+	}
+	if opts.BenchMem {
+		args = append(args, "-benchmem")
+	}
+	if opts.HasCount || opts.Count > 0 {
+		args = append(args, "-count="+strconv.Itoa(opts.Count))
+	}
+	if opts.Short {
+		args = append(args, "-short")
+	}
+	if opts.Timeout != "" {
+		args = append(args, "-timeout="+opts.Timeout)
+	}
+	if opts.Parallel > 0 {
+		args = append(args, "-parallel="+strconv.Itoa(opts.Parallel))
+	}
+	if opts.FailFast {
+		args = append(args, "-failfast")
+	}
+	if opts.List != "" {
+		args = append(args, "-list="+opts.List)
 	}
 	return args
 }

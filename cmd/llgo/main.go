@@ -102,6 +102,10 @@ func (f *cliFlags) bind(fs *flag.FlagSet) {
 }
 
 func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
+	f.bindFlags(fs, allowOutput, true)
+}
+
+func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
 	if allowOutput {
 		fs.StringVar(&f.output, "o", "", "output file path")
 	}
@@ -126,7 +130,9 @@ func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
 	fs.StringVar(&f.pgo, "pgo", "", "Go CPU pprof profile path (not yet supported)")
 	fs.StringVar(&f.llvmPGO, "llvmpgo", "", "LLVM IR PGO mode or .profdata path")
 	fs.IntVar(&f.jobs, "j", 0, "parallel build jobs")
-	fs.BoolVar(&f.verbose, "v", false, "print structured stage timings and cache metrics")
+	if includeVerbose {
+		fs.BoolVar(&f.verbose, "v", false, "print structured stage timings and cache metrics")
+	}
 	fs.StringVar(&f.targetName, "target", "", "named target or target JSON path")
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
 	fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
@@ -255,6 +261,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  build    compile and link Go packages into a native executable or library")
 	fmt.Fprintln(w, "  run      compile and execute a Go program")
+	fmt.Fprintln(w, "  test     compile and run Go package tests")
 	fmt.Fprintln(w, "  ir       emit LLVM textual IR for Go packages")
 	fmt.Fprintln(w, "  env      print LLGo environment configuration")
 	fmt.Fprintln(w, "  clean    remove cached build artifacts")
@@ -284,6 +291,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		var fl cliFlags
 		fl.bind(fs)
 		fs.PrintDefaults()
+		return 0
+	case "test":
+		printTestHelp(stdout)
 		return 0
 	case "ir":
 		fmt.Fprintln(stdout, "usage: llgo ir [flags] [packages]")
@@ -378,6 +388,9 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "run":
 		return runExec(rest, stdin, stdout, stderr)
+
+	case "test":
+		return runTest(rest, stdout, stderr)
 
 	case "ir":
 		return runIR(rest, stdout, stderr)

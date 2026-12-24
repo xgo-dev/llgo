@@ -50,6 +50,56 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 	}
 }
 
+func TestBuildExecArgsTestFlags(t *testing.T) {
+	args := buildExecArgs("test", Config{
+		OutputPath: "/tmp/demo.test",
+		OptLevel:   OptO1,
+		BuildTags:  []string{"fast"},
+		Test: TestOptions{
+			CompileOnly: true,
+			Verbose:     true,
+			Run:         "TestAdd",
+			Skip:        "TestSlow",
+			Bench:       "BenchmarkAdd",
+			BenchTime:   "2s",
+			BenchMem:    true,
+			Count:       3,
+			HasCount:    true,
+			Short:       true,
+			Timeout:     "30s",
+			Parallel:    2,
+			FailFast:    true,
+			List:        "Test.*",
+			Args:        []string{"-custom=1", "pos"},
+		},
+	}, []string{"./pkg"})
+
+	want := []string{
+		"test",
+		"-o", "/tmp/demo.test",
+		"-O1",
+		"-tags=fast",
+		"-c",
+		"-v",
+		"-run=TestAdd",
+		"-skip=TestSlow",
+		"-bench=BenchmarkAdd",
+		"-benchtime=2s",
+		"-benchmem",
+		"-count=3",
+		"-short",
+		"-timeout=30s",
+		"-parallel=2",
+		"-failfast",
+		"-list=Test.*",
+		"./pkg",
+		"-args", "-custom=1", "pos",
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("buildExecArgs(test) mismatch:\ngot:  %q\nwant: %q", args, want)
+	}
+}
+
 func TestBuildExecArgsForwardsFullTargetConfig(t *testing.T) {
 	spec := &target.Spec{
 		Name:        "wasi-custom",
