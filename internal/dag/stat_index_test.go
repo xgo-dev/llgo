@@ -187,7 +187,53 @@ func TestStatIndexPersistRoundTripAndInvalidation(t *testing.T) {
 	indexPath := filepath.Join(dir, "statindex.bin")
 
 	baseNow := time.Now().Add(10 * time.Minute)
+	if !statHasCtime {
+		// On hosts without POSIX ctime (e.g. Windows), StatIndex must stay
+		// conservative: never persist ctime-less entries and always re-hash.
+		idxNoCtime := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+		d1, rehashed1, err := idxNoCtime.Digest(p)
+		if err != nil || !rehashed1 {
+			t.Fatalf("ctime-less first Digest: rehashed=%v err=%v", rehashed1, err)
+		}
+		if err := idxNoCtime.SaveFile(indexPath); err != nil {
+			t.Fatalf("ctime-less SaveFile: %v", err)
+		}
+		idxNoCtime2 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+		if err := idxNoCtime2.LoadFile(indexPath); err != nil {
+			t.Fatalf("ctime-less LoadFile: %v", err)
+		}
+		d2, rehashed2, err := idxNoCtime2.Digest(p)
+		if err != nil || !rehashed2 || d2 != d1 {
+			t.Fatalf("ctime-less second Digest must re-hash conservatively: rehashed=%v match=%v err=%v", rehashed2, d2 == d1, err)
+		}
+	}
+
+	// Verify binary SaveFile/LoadFile persistence, hit, edit invalidation, and
+	// corrupt-file recovery on all platforms (using real os.Stat on POSIX hosts
+	// and a deterministic ctime-bearing stat hook on ctime-less hosts).
+	settledTS := baseNow.Add(-5 * time.Minute).UnixNano()
+	attachSyntheticStat := func(idx *StatIndex) {
+		if statHasCtime {
+			return
+		}
+		idx.statMeta = func(path string) (fileMeta, error) {
+			info, err := os.Stat(path)
+			if err != nil {
+				return fileMeta{}, err
+			}
+			return fileMeta{
+				dev:      1,
+				ino:      42,
+				ctimeNS:  settledTS + info.Size()*1_000_000,
+				mtimeNS:  settledTS + info.Size()*1_000_000,
+				size:     info.Size(),
+				hasCtime: true,
+			}, nil
+		}
+	}
+
 	idx1 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+	attachSyntheticStat(idx1)
 	d1, rehashed1, err := idx1.Digest(p)
 	if err != nil || !rehashed1 {
 		t.Fatalf("idx1 first Digest: rehashed=%v err=%v", rehashed1, err)
@@ -198,6 +244,7 @@ func TestStatIndexPersistRoundTripAndInvalidation(t *testing.T) {
 
 	// Fresh StatIndex loads persisted settled entry and hits without re-hashing.
 	idx2 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
+	attachSyntheticStat(idx2)
 	if err := idx2.LoadFile(indexPath); err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}

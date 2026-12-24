@@ -74,7 +74,8 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 	if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, badDir := range []string{".", "/tmp/..", string(filepath.Separator), "//", unmarkedDir} {
+	volRoot := filepath.VolumeName(unmarkedDir) + string(filepath.Separator)
+	for _, badDir := range []string{".", "/tmp/..", string(filepath.Separator), volRoot, "//", unmarkedDir} {
 		out.Reset()
 		errBuf.Reset()
 		if code := runCLI([]string{"clean", "-cache", "-cache-dir=" + badDir}, nil, &out, &errBuf); code == 0 {
@@ -131,12 +132,9 @@ func TestCLIBuildRunIRAndTrace(t *testing.T) {
 	if runtime.GOARCH == "wasm" {
 		t.Skip("native execution skipped under wasm")
 	}
-	if _, err := exec.LookPath("clang"); err != nil {
-		t.Skip("clang not available on PATH")
-	}
 
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/clitest\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -163,7 +161,7 @@ func main() {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	// 1. `llgo ir`
+	// 1. `llgo ir` (runs on all native hosts including Windows without requiring clang)
 	var irOut, irErr bytes.Buffer
 	if code := runCLI([]string{"ir", "-O2", "-cache-dir=" + cacheDir, "."}, nil, &irOut, &irErr); code != 0 {
 		t.Fatalf("llgo ir exited %d: %s", code, irErr.String())
@@ -171,9 +169,18 @@ func main() {
 	if !strings.Contains(irOut.String(), `@"main.main"`) {
 		t.Fatalf("expected main.main in LLVM IR:\n%s", irOut.String())
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows native PE runtime linking is not yet enabled; llgo ir verified")
+	}
+	if _, err := exec.LookPath("clang"); err != nil {
+		t.Skip("clang not available on PATH")
+	}
 
 	// 2. `llgo build -v -debug-trace`
 	binPath := filepath.Join(t.TempDir(), "clitest")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
 	tracePath := filepath.Join(t.TempDir(), "trace.json")
 	var buildOut, buildErr bytes.Buffer
 	if code := runCLI([]string{
@@ -230,12 +237,15 @@ func TestCLICrossProcessWarmBuildPersistence(t *testing.T) {
 	if runtime.GOARCH == "wasm" {
 		t.Skip("native execution skipped under wasm")
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows native PE runtime linking is not yet enabled")
+	}
 	if _, err := exec.LookPath("clang"); err != nil {
 		t.Skip("clang not available on PATH")
 	}
 
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/warmcli\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -269,6 +279,9 @@ func TestCLICrossProcessWarmBuildPersistence(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	binPath := filepath.Join(t.TempDir(), "warmcli")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
 	runBuildCmd := func() string {
 		var out, errBuf bytes.Buffer
 		if code := runCLI([]string{"build", "-O2", "-v", "-cache-dir=" + cacheDir, "-o", binPath, "."}, nil, &out, &errBuf); code != 0 {
@@ -333,17 +346,22 @@ func TestE2E_CmdLLGO_And_ExecDriver(t *testing.T) {
 	}
 	tools, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec})
 	if err != nil || tools == nil || tools.Clang == "" {
-		t.Skipf("native clang toolchain unavailable: %v", err)
+		if _, lookErr := exec.LookPath("clang"); lookErr != nil {
+			t.Skipf("native clang toolchain unavailable: %v", err)
+		}
 	}
 
 	llgoBin := filepath.Join(t.TempDir(), "llgo")
+	if runtime.GOOS == "windows" {
+		llgoBin += ".exe"
+	}
 	buildCLI := exec.Command("go", "build", "-o", llgoBin, ".")
 	if out, err := buildCLI.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/llgo failed: %v\n%s", err, out)
 	}
 
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	writeFile := func(rel, body string) {
 		t.Helper()
 		full := filepath.Join(modDir, rel)

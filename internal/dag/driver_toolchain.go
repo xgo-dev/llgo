@@ -2,6 +2,7 @@ package dag
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -95,6 +96,10 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 						fallback.SDKPath = strings.TrimSpace(string(out))
 					}
 					fallback.Linker = "/usr/bin/ld"
+				} else if spec.IsWindows() {
+					if lld := findWindowsFallbackLinker(clang); lld != "" {
+						fallback.Linker = lld
+					}
 				}
 				return fallback, nil
 			}
@@ -106,6 +111,47 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	d.nativeByID[key] = nt
 	d.tcMu.Unlock()
 	return nt, nil
+}
+
+func findWindowsFallbackLinker(clangPath string) string {
+	return findWindowsFallbackLinkerWith(clangPath, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && !info.IsDir()
+	}, exec.LookPath)
+}
+
+func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, lookPath func(string) (string, error)) string {
+	if clangPath != "" {
+		dir := dirWithAnySep(clangPath)
+		if dir != "" {
+			sep := string(filepath.Separator)
+			if strings.Contains(clangPath, `\`) && !strings.Contains(clangPath, "/") {
+				sep = `\`
+			} else if strings.Contains(clangPath, "/") && !strings.Contains(clangPath, `\`) {
+				sep = "/"
+			}
+			for _, name := range []string{"lld-link.exe", "lld-link"} {
+				cand := strings.TrimRight(dir, `/\`) + sep + name
+				if isFile(cand) {
+					return cand
+				}
+			}
+		}
+	}
+	if lookPath != nil {
+		if p, err := lookPath("lld-link"); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func dirWithAnySep(p string) string {
+	idx := strings.LastIndexAny(p, `/\`)
+	if idx <= 0 {
+		return ""
+	}
+	return p[:idx]
 }
 
 func (d *Driver) resolveClangPath(native *toolchain.NativeToolchain) (string, error) {

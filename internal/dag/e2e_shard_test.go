@@ -9,28 +9,19 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/target"
 )
 
 func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
-	spec, err := target.Resolve("", "", "")
-	if err != nil {
-		t.Skipf("host target resolve failed: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil || be.ClangPath() == "" {
-		if be != nil {
-			_ = be.Close()
-		}
-		t.Skipf("clang/LLVM unavailable: %v", err)
-	}
+	spec, be := requireNativeToolchain(t)
 
 	modDir := t.TempDir()
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	outBin := filepath.Join(t.TempDir(), "sharded-app")
+	if spec.IsWindows() {
+		outBin += ".exe"
+	}
 
 	writeSrc := func(f00Delta int) {
 		var sb strings.Builder
@@ -85,7 +76,6 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 		},
 	})
 	if err != nil {
-		_ = be.Close()
 		t.Fatalf("NewDriver failed: %v", err)
 	}
 	defer drv.Close()

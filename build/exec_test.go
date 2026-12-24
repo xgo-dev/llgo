@@ -293,3 +293,38 @@ func TestExecDriverBuildAndTest(t *testing.T) {
 		t.Fatal("expected error for canceled context")
 	}
 }
+
+func TestResolveBinForOSAndWindowsExe(t *testing.T) {
+	dir := t.TempDir()
+	winExe := filepath.Join(dir, "llgo.exe")
+	if err := os.WriteFile(winExe, []byte("mz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := resolveBinForOS("windows", filepath.Join(dir, "llgo"))
+	if err != nil || got != winExe {
+		t.Fatalf("resolveBinForOS(windows, no-ext) = (%q, %v), want (%q, nil)", got, err, winExe)
+	}
+	if _, err := resolveBinForOS("linux", filepath.Join(dir, "llgo")); err == nil {
+		t.Fatal("resolveBinForOS(linux) must not fall back to .exe")
+	}
+	if _, err := resolveBinForOS("windows", dir); err == nil {
+		t.Fatal("resolveBinForOS must reject directories")
+	}
+}
+
+func TestSetEnvVarCaseInsensitiveOnWindows(t *testing.T) {
+	winEnv := setEnvVarForOS("windows", []string{"Path=C:\\bin", "goos=darwin", "OTHER=1"}, "PATH", "D:\\bin")
+	winEnv = setEnvVarForOS("windows", winEnv, "GOOS", "windows")
+	if len(winEnv) != 3 {
+		t.Fatalf("windows setEnvVarForOS left duplicate entries: %v", winEnv)
+	}
+	if winEnv[0] != "PATH=D:\\bin" || winEnv[1] != "GOOS=windows" || winEnv[2] != "OTHER=1" {
+		t.Fatalf("unexpected windows env: %v", winEnv)
+	}
+
+	unixEnv := setEnvVarForOS("linux", []string{"Path=/a", "PATH=/b"}, "PATH", "/c")
+	if len(unixEnv) != 2 || unixEnv[0] != "Path=/a" || unixEnv[1] != "PATH=/c" {
+		t.Fatalf("unexpected unix env: %v", unixEnv)
+	}
+}

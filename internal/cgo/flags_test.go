@@ -517,3 +517,19 @@ func TestFlagDiagnosticsSourceSpansAndInlinePkgConfigSanitization(t *testing.T) 
 		}
 	}
 }
+
+func TestMergeEnvWindowsCaseInsensitive(t *testing.T) {
+	base := []string{"Path=C:\\Windows", "cgo_enabled=0", "HOME=/u"}
+	overrides := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "GOOS=windows"}
+
+	winMerged := mergeEnvForOS("windows", base, overrides)
+	wantWin := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "HOME=/u", "GOOS=windows"}
+	if !slices.Equal(winMerged, wantWin) {
+		t.Fatalf("mergeEnvForOS(windows) = %v, want %v", winMerged, wantWin)
+	}
+
+	linuxMerged := mergeEnvForOS("linux", base, overrides)
+	if len(linuxMerged) != 6 {
+		t.Fatalf("mergeEnvForOS(linux) should keep distinct-case keys separate, got %v", linuxMerged)
+	}
+}

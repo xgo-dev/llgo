@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,5 +55,87 @@ func TestResolveNativeErrorsWhenClangOrLinkerMissing(t *testing.T) {
 	}
 	if nt.Clang == "" || nt.Linker == "" || nt.EspClang != "" {
 		t.Fatalf("unexpected NativeToolchain: %+v", nt)
+	}
+}
+
+func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
+	winEnv := map[string]string{
+		"ProgramFiles":      `C:\Program Files`,
+		"ProgramFiles(x86)": `C:\Program Files (x86)`,
+		"USERPROFILE":       `C:\Users\runner`,
+		"ProgramData":       `C:\ProgramData`,
+		"MSYS2_ROOT":        `D:\msys64`,
+	}
+	winPaths := wellKnownLLVMToolPathsForOS("windows", "lld-link", func(k string) string { return winEnv[k] })
+	for _, want := range []string{
+		`C:\Program Files\LLVM\bin\lld-link.exe`,
+		`C:\Program Files (x86)\LLVM\bin\lld-link.exe`,
+		`C:\Users\runner\scoop\apps\llvm\current\bin\lld-link.exe`,
+		`C:\Users\runner\scoop\shims\lld-link.exe`,
+		`C:\ProgramData\chocolatey\bin\lld-link.exe`,
+		`D:\msys64\clang64\bin\lld-link.exe`,
+		`C:\msys64\clang64\bin\lld-link.exe`,
+	} {
+		if !slices.Contains(winPaths, want) {
+			t.Errorf("windows wellKnownLLVMToolPathsForOS missing %q; got %v", want, winPaths)
+		}
+	}
+	// Empty ProgramFiles falls back to C:\Program Files and avoids duplicates.
+	winDefault := wellKnownLLVMToolPathsForOS("windows", "clang", func(string) string { return "" })
+	if len(winDefault) == 0 || winDefault[0] != `C:\Program Files\LLVM\bin\clang.exe` {
+		t.Fatalf("windows default first candidate = %v, want C:\\Program Files\\LLVM\\bin\\clang.exe", winDefault)
+	}
+
+	darwinPaths := wellKnownLLVMToolPathsForOS("darwin", "clang", func(string) string { return "" })
+	for _, want := range []string{
+		"/opt/homebrew/opt/llvm@23/bin/clang",
+		"/opt/homebrew/opt/llvm@22/bin/clang",
+		"/opt/homebrew/opt/llvm/bin/clang",
+		"/usr/local/opt/llvm/bin/clang",
+	} {
+		if !slices.Contains(darwinPaths, want) {
+			t.Errorf("darwin wellKnownLLVMToolPathsForOS missing %q; got %v", want, darwinPaths)
+		}
+	}
+
+	linuxPaths := wellKnownLLVMToolPathsForOS("linux", "ld.lld", func(string) string { return "" })
+	for _, want := range []string{
+		"/usr/lib/llvm-23/bin/ld.lld",
+		"/usr/lib/llvm-22/bin/ld.lld",
+		"/usr/lib/llvm-19/bin/ld.lld",
+	} {
+		if !slices.Contains(linuxPaths, want) {
+			t.Errorf("linux wellKnownLLVMToolPathsForOS missing %q; got %v", want, linuxPaths)
+		}
+	}
+}
+
+func TestWithExeForOSAndCheckExecutable(t *testing.T) {
+	if got := withExeForOS("windows", "clang"); got != "clang.exe" {
+		t.Fatalf("withExeForOS(windows, clang) = %q, want clang.exe", got)
+	}
+	if got := withExeForOS("windows", "CLANG.EXE"); got != "CLANG.EXE" {
+		t.Fatalf("withExeForOS(windows, CLANG.EXE) = %q, want CLANG.EXE", got)
+	}
+	if got := withExeForOS("linux", "clang"); got != "clang" {
+		t.Fatalf("withExeForOS(linux, clang) = %q, want clang", got)
+	}
+
+	dir := t.TempDir()
+	// Directory must be rejected on all OSes.
+	if _, ok := checkExecutableForOS("windows", dir); ok {
+		t.Fatal("checkExecutableForOS must reject directories")
+	}
+	// Windows falls back from <path> to <path>.exe when only <path>.exe exists.
+	exeFile := filepath.Join(dir, "lld-link.exe")
+	if err := os.WriteFile(exeFile, []byte("mz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := checkExecutableForOS("windows", filepath.Join(dir, "lld-link"))
+	if !ok || got != exeFile {
+		t.Fatalf("checkExecutableForOS(windows, no-ext) = (%q, %v), want (%q, true)", got, ok, exeFile)
+	}
+	if _, ok := checkExecutableForOS("linux", filepath.Join(dir, "lld-link")); ok {
+		t.Fatal("checkExecutableForOS(linux) must not probe .exe fallback")
 	}
 }

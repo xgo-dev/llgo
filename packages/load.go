@@ -193,6 +193,30 @@ type graphLoader struct {
 	queue   []*resolvedPkg
 }
 
+func trimRecursivePattern(pat string) (string, bool) {
+	if pat == "..." {
+		return ".", true
+	}
+	if strings.HasSuffix(pat, "/...") {
+		base := strings.TrimSuffix(pat, "/...")
+		if base == "" {
+			return "/", true
+		}
+		return base, true
+	}
+	if strings.HasSuffix(pat, `\...`) {
+		base := strings.TrimSuffix(pat, `\...`)
+		if base == "" {
+			return `\`, true
+		}
+		if len(base) == 2 && base[1] == ':' {
+			base += `\`
+		}
+		return base, true
+	}
+	return pat, false
+}
+
 func (l *graphLoader) expandPatterns(patterns []string) ([]*resolvedPkg, error) {
 	var out []*resolvedPkg
 	seenDir := make(map[string]bool)
@@ -208,12 +232,8 @@ func (l *graphLoader) expandPatterns(patterns []string) ([]*resolvedPkg, error) 
 		if pat == "" {
 			continue
 		}
-		switch {
-		case strings.HasSuffix(pat, "/...") || pat == "...":
-			basePat := strings.TrimSuffix(pat, "/...")
-			if pat == "..." {
-				basePat = "."
-			}
+		switch basePat, recursive := trimRecursivePattern(pat); {
+		case recursive:
 			var baseDir string
 			var modRoot string
 			if strings.HasPrefix(basePat, ".") || filepath.IsAbs(basePat) {

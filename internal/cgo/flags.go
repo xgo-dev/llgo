@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -122,9 +123,14 @@ func (ExecCommandRunner) Run(ctx context.Context, dir string, env []string, name
 // inherited environment variables (such as PATH, HOME, TMPDIR) while ensuring
 // override values replace any existing entry for the same key.
 func mergeEnv(base, overrides []string) []string {
+	return mergeEnvForOS(runtime.GOOS, base, overrides)
+}
+
+func mergeEnvForOS(goos string, base, overrides []string) []string {
 	if len(overrides) == 0 {
 		return slices.Clone(base)
 	}
+	fold := goos == "windows"
 	out := make([]string, 0, len(base)+len(overrides))
 	idxByKey := make(map[string]int, len(base)+len(overrides))
 	add := func(entry string) {
@@ -132,11 +138,15 @@ func mergeEnv(base, overrides []string) []string {
 		if !hasEq || key == "" {
 			return
 		}
-		if idx, exists := idxByKey[key]; exists {
+		normKey := key
+		if fold {
+			normKey = strings.ToUpper(key)
+		}
+		if idx, exists := idxByKey[normKey]; exists {
 			out[idx] = entry
 			return
 		}
-		idxByKey[key] = len(out)
+		idxByKey[normKey] = len(out)
 		out = append(out, entry)
 	}
 	for _, e := range base {

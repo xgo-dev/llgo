@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -53,6 +54,11 @@ func nativeProbeCachePath(opts NativeOptions) string {
 	}
 	for _, k := range []string{"LLGO_LLVM_CONFIG", "LLVM_CONFIG", "SDKROOT", "SYSROOT", "LLGO_ESP_CLANG", "PATH"} {
 		writeHashField(h, "env_"+k, os.Getenv(k))
+	}
+	if runtime.GOOS == "windows" {
+		for _, k := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "MSYS2_ROOT"} {
+			writeHashField(h, "env_"+k, os.Getenv(k))
+		}
 	}
 	if !probeWellKnownPaths {
 		writeHashField(h, "well_known", "0")
@@ -233,7 +239,7 @@ func findLLVMConfig(explicit string) (string, error) {
 			return p, nil
 		}
 	}
-	for _, name := range []string{"llvm-config-22", "llvm-config-21", "llvm-config-20", "llvm-config-19", "llvm-config"} {
+	for _, name := range []string{"llvm-config-23", "llvm-config-22", "llvm-config-21", "llvm-config-20", "llvm-config-19", "llvm-config"} {
 		if p, err := exec.LookPath(name); err == nil {
 			return p, nil
 		}
@@ -253,7 +259,7 @@ func findNativeTool(binDir, name string) string {
 			return p
 		}
 	}
-	for _, v := range []string{name + "-22", name + "-21", name + "-20", name + "-19", name} {
+	for _, v := range []string{name + "-23", name + "-22", name + "-21", name + "-20", name + "-19", name} {
 		if p, err := exec.LookPath(v); err == nil {
 			return p
 		}
@@ -352,29 +358,101 @@ func wellKnownLLVMToolPaths(name string) []string {
 	if !probeWellKnownPaths {
 		return nil
 	}
-	exe := withExe(name)
-	var out []string
-	for _, ver := range []string{"22", "21", "20", "19"} {
-		out = append(out,
-			filepath.Join("/opt/homebrew/opt/llvm@"+ver, "bin", exe),
-			filepath.Join("/opt/homebrew/opt/lld@"+ver, "bin", exe),
-			filepath.Join("/usr/local/opt/llvm@"+ver, "bin", exe),
-			filepath.Join("/usr/lib/llvm-"+ver, "bin", exe),
-		)
+	return wellKnownLLVMToolPathsForOS(runtime.GOOS, name, os.Getenv)
+}
+
+func wellKnownLLVMToolPathsForOS(goos, name string, getenv func(string) string) []string {
+	exe := withExeForOS(goos, name)
+	if getenv == nil {
+		getenv = os.Getenv
 	}
-	out = append(out,
-		filepath.Join("/opt/homebrew/opt/llvm/bin", exe),
-		filepath.Join("/opt/homebrew/opt/lld/bin", exe),
-		filepath.Join("/usr/local/opt/llvm/bin", exe),
-	)
+	var out []string
+	addUnique := func(p string) {
+		if p == "" {
+			return
+		}
+		for _, existing := range out {
+			if existing == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+
+	switch goos {
+	case "windows":
+		progFiles := strings.TrimSpace(getenv("ProgramFiles"))
+		if progFiles == "" {
+			progFiles = `C:\Program Files`
+		}
+		addUnique(joinOSPath(goos, progFiles, "LLVM", "bin", exe))
+		if pf86 := strings.TrimSpace(getenv("ProgramFiles(x86)")); pf86 != "" {
+			addUnique(joinOSPath(goos, pf86, "LLVM", "bin", exe))
+		}
+		if home := strings.TrimSpace(getenv("USERPROFILE")); home != "" {
+			addUnique(joinOSPath(goos, home, "scoop", "apps", "llvm", "current", "bin", exe))
+			addUnique(joinOSPath(goos, home, "scoop", "shims", exe))
+		}
+		if progData := strings.TrimSpace(getenv("ProgramData")); progData != "" {
+			addUnique(joinOSPath(goos, progData, "chocolatey", "bin", exe))
+		}
+		if msys := strings.TrimSpace(getenv("MSYS2_ROOT")); msys != "" {
+			addUnique(joinOSPath(goos, msys, "clang64", "bin", exe))
+			addUnique(joinOSPath(goos, msys, "clangarm64", "bin", exe))
+		}
+		addUnique(joinOSPath(goos, `C:\msys64`, "clang64", "bin", exe))
+		addUnique(joinOSPath(goos, `C:\msys64`, "clangarm64", "bin", exe))
+
+	case "darwin":
+		for _, ver := range []string{"23", "22", "21", "20", "19"} {
+			addUnique(joinOSPath(goos, "/opt/homebrew/opt/llvm@"+ver, "bin", exe))
+			addUnique(joinOSPath(goos, "/opt/homebrew/opt/lld@"+ver, "bin", exe))
+			addUnique(joinOSPath(goos, "/usr/local/opt/llvm@"+ver, "bin", exe))
+			addUnique(joinOSPath(goos, "/usr/local/opt/lld@"+ver, "bin", exe))
+		}
+		addUnique(joinOSPath(goos, "/opt/homebrew/opt/llvm", "bin", exe))
+		addUnique(joinOSPath(goos, "/opt/homebrew/opt/lld", "bin", exe))
+		addUnique(joinOSPath(goos, "/usr/local/opt/llvm", "bin", exe))
+		addUnique(joinOSPath(goos, "/usr/local/opt/lld", "bin", exe))
+
+	default:
+		for _, ver := range []string{"23", "22", "21", "20", "19"} {
+			addUnique(joinOSPath(goos, "/usr/lib/llvm-"+ver, "bin", exe))
+			addUnique(joinOSPath(goos, "/usr/local/opt/llvm@"+ver, "bin", exe))
+		}
+		addUnique(joinOSPath(goos, "/usr/local/opt/llvm", "bin", exe))
+	}
 	return out
 }
 
+func joinOSPath(goos string, elems ...string) string {
+	if goos == "windows" {
+		parts := make([]string, 0, len(elems))
+		for i, e := range elems {
+			e = strings.ReplaceAll(e, "/", `\`)
+			if i == 0 {
+				e = strings.TrimRight(e, `\`)
+			} else {
+				e = strings.Trim(e, `\`)
+			}
+			if e != "" {
+				parts = append(parts, e)
+			}
+		}
+		return strings.Join(parts, `\`)
+	}
+	return path.Join(elems...)
+}
+
 func checkExecutable(path string) (string, bool) {
+	return checkExecutableForOS(runtime.GOOS, path)
+}
+
+func checkExecutableForOS(goos, path string) (string, bool) {
 	if path == "" {
 		return "", false
 	}
-	if !filepath.IsAbs(path) && !strings.ContainsRune(path, filepath.Separator) {
+	if !filepath.IsAbs(path) && !strings.ContainsAny(path, `/\`) {
 		p, err := exec.LookPath(path)
 		if err != nil {
 			return "", false
@@ -385,15 +463,25 @@ func checkExecutable(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	st, err := os.Stat(abs)
-	if err != nil || st.IsDir() {
-		return "", false
+	if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+		return abs, true
 	}
-	return abs, true
+	if goos == "windows" {
+		if withExt := withExeForOS(goos, abs); withExt != abs {
+			if st, err := os.Stat(withExt); err == nil && !st.IsDir() {
+				return withExt, true
+			}
+		}
+	}
+	return "", false
 }
 
 func withExe(name string) string {
-	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+	return withExeForOS(runtime.GOOS, name)
+}
+
+func withExeForOS(goos, name string) string {
+	if goos == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 		return name + ".exe"
 	}
 	return name

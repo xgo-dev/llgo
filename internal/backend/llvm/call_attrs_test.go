@@ -418,3 +418,48 @@ func TestEmitWeakODRLinkage(t *testing.T) {
 		}
 	}
 }
+
+func TestEndToEndClangCompilesAllFeatureCGUsForWindowsAMD64(t *testing.T) {
+	b, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer b.Close()
+	if b.ClangPath() == "" {
+		t.Skip("clang not found; skipping cross-target Windows COFF verification")
+	}
+	if maj := b.ClangMajorVersion(); maj > 0 && maj < 16 {
+		t.Skipf("clang major version %d (%q) is below minimum supported LLVM 16; skipping", maj, b.ClangVersion())
+	}
+
+	winSpec := &target.Spec{GOOS: "windows", GOARCH: "amd64"}
+	suites := []struct {
+		name string
+		cgu  *lir.CGU
+	}{
+		{"arith_casts", buildArithmeticAndCastsCGU(8)},
+		{"cfg_switch_phi_multiret", buildControlFlowAndMultiRetCGU(8)},
+		{"structs_gep_bulkmem", buildStructsGEPAndBulkMemCGU(8)},
+		{"globals_tls_relocs", buildGlobalsTLSAndRelocsCGU(8)},
+		{"cc_attrs_eh", buildCallingConvAttrsAndEHCGU(8)},
+		{"atomics_intrinsics_asm", buildAtomicsSIMDIntrinsicsAsmCGU(8)},
+	}
+	for _, s := range suites {
+		for _, optLvl := range []backend.OptLevel{backend.OptO0, backend.OptO2} {
+			t.Run(s.name, func(t *testing.T) {
+				out, err := b.CompileCGU(s.cgu, backend.Options{
+					Target:     winSpec,
+					OptLevel:   optLvl,
+					EmitIR:     true,
+					EmitObject: true,
+				})
+				if err != nil {
+					t.Fatalf("clang compile windows/amd64 (%s, opt=%d) failed: %v", s.name, optLvl, err)
+				}
+				if len(out.Object) == 0 {
+					t.Fatalf("empty COFF object output for %s", s.name)
+				}
+			})
+		}
+	}
+}

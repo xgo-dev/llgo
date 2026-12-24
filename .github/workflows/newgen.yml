@@ -26,7 +26,7 @@ jobs:
       - name: Set up Go
         uses: ./.github/actions/setup-go
 
-      - name: Check formatting, tests, vet, and cross-builds
+      - name: Check formatting, tests, vet, native build, and cross-builds
         shell: bash
         env:
           GOMEMLIMIT: 2GiB
@@ -34,9 +34,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t PKGS < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
-          mapfile -t BUILD_PKGS < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
-          mapfile -t FMT_DIRS < <(go list -f '{{.Dir}}' "${PKGS[@]}")
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          BUILD_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && BUILD_PKGS+=("$line")
+          done < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          FMT_DIRS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && FMT_DIRS+=("$line")
+          done < <(go list -f '{{.Dir}}' "${PKGS[@]}")
 
           UNFMT="$(gofmt -l "${FMT_DIRS[@]}" internal/dag/testdata/httpjsoncheck/main.go)"
           if [[ -n "$UNFMT" ]]; then
@@ -47,10 +61,270 @@ jobs:
           go test -race -count=1 "${PKGS[@]}"
           go vet "${PKGS[@]}"
 
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-ci-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
+            if command -v clang >/dev/null 2>&1; then
+              GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke-bin" .
+              OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+              [[ "$OUT" == "llgo-ci-ok" ]]
+            fi
+          )
+
+          GOOS=linux GOARCH=amd64 go build "${BUILD_PKGS[@]}"
           GOOS=linux GOARCH=386 go build "${BUILD_PKGS[@]}"
+          GOOS=darwin GOARCH=arm64 go build "${BUILD_PKGS[@]}"
+          GOOS=windows GOARCH=amd64 go build "${BUILD_PKGS[@]}"
           GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${BUILD_PKGS[@]}"
-          GOOS=wasip1 GOARCH=wasm go test -c -o /dev/null ./internal/coro
-          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o /dev/null ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+
+  newgen-macos:
+    name: NewGen packages (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Inspect host Clang and Apple SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          xcrun --show-sdk-path
+
+      - name: Check formatting, tests, vet, native E2E, and cross-builds
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          BUILD_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && BUILD_PKGS+=("$line")
+          done < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          FMT_DIRS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && FMT_DIRS+=("$line")
+          done < <(go list -f '{{.Dir}}' "${PKGS[@]}")
+
+          UNFMT="$(gofmt -l "${FMT_DIRS[@]}" internal/dag/testdata/httpjsoncheck/main.go)"
+          if [[ -n "$UNFMT" ]]; then
+            printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
+            exit 1
+          fi
+
+          go test -race -count=1 "${PKGS[@]}"
+          go vet "${PKGS[@]}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-macos-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-macos-ok" ]]
+            RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$TMP_DIR/cache" . 2>&1)"
+            [[ "$RUN_OUT" == "llgo-macos-ok" ]]
+          )
+
+          GOOS=linux GOARCH=amd64 go build "${BUILD_PKGS[@]}"
+          GOOS=linux GOARCH=386 go build "${BUILD_PKGS[@]}"
+          GOOS=darwin GOARCH=arm64 go build "${BUILD_PKGS[@]}"
+          GOOS=windows GOARCH=amd64 go build "${BUILD_PKGS[@]}"
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${BUILD_PKGS[@]}"
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+
+  newgen-windows:
+    name: NewGen packages (Windows amd64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Preserve LF line endings for gofmt
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure preinstalled LLVM and Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (Test-Path $llvmBin) {
+            Add-Content -Encoding utf8 $env:GITHUB_PATH $llvmBin
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+              Enter-VsDevShell -VsInstallPath $vsPath `
+                -SkipAutomaticLocation `
+                -DevCmdArguments "-arch=x64 -host_arch=x64"
+
+              foreach ($name in @(
+                "INCLUDE",
+                "LIB",
+                "LIBPATH",
+                "UCRTVersion",
+                "UniversalCRTSdkDir",
+                "VCINSTALLDIR",
+                "VCToolsInstallDir",
+                "VCToolsVersion",
+                "WindowsSdkDir",
+                "WindowsSDKVersion"
+              )) {
+                $value = [Environment]::GetEnvironmentVariable($name)
+                if ($value) {
+                  Add-Content -Encoding utf8 $env:GITHUB_ENV "$name=$value"
+                }
+              }
+
+              @("link.exe", "lib.exe") |
+                ForEach-Object { Get-Command $_ -ErrorAction SilentlyContinue } |
+                Where-Object { $_ } |
+                ForEach-Object { Split-Path $_.Source } |
+                Select-Object -Unique |
+                ForEach-Object { Add-Content -Encoding utf8 $env:GITHUB_PATH $_ }
+            }
+          }
+
+          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if ($cmd) {
+              Write-Host "${tool}: $($cmd.Source)"
+              & $cmd.Source --version
+            } else {
+              Write-Host "${tool}: not found on PATH"
+            }
+          }
+
+      - name: Check formatting, tests, vet, native build, and cross-builds
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          BUILD_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && BUILD_PKGS+=("$line")
+          done < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          FMT_DIRS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && FMT_DIRS+=("$line")
+          done < <(go list -f '{{.Dir}}' "${PKGS[@]}")
+
+          UNFMT="$(gofmt -l "${FMT_DIRS[@]}" internal/dag/testdata/httpjsoncheck/main.go)"
+          if [[ -n "$UNFMT" ]]; then
+            printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
+            exit 1
+          fi
+
+          # Go's -race detector on Windows requires MinGW gcc rather than MSVC/LLVM.
+          go test -count=1 "${PKGS[@]}"
+          go vet "${PKGS[@]}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          "$TMP_DIR/llgo.exe" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-windows-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
+          )
+
+          GOOS=linux GOARCH=amd64 go build "${BUILD_PKGS[@]}"
+          GOOS=linux GOARCH=386 go build "${BUILD_PKGS[@]}"
+          GOOS=darwin GOARCH=arm64 go build "${BUILD_PKGS[@]}"
+          GOOS=windows GOARCH=amd64 go build "${BUILD_PKGS[@]}"
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${BUILD_PKGS[@]}"
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
   formal-models:
     name: Formal verification (Go checkers & BFS models)

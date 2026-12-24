@@ -3,6 +3,7 @@ package linker
 import (
 	"cmp"
 	"fmt"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -350,6 +351,14 @@ func isClangDriverFlag(f string) bool {
 	return false
 }
 
+func toolBaseName(name string) string {
+	idx := strings.LastIndexAny(name, `/\`)
+	if idx >= 0 {
+		return name[idx+1:]
+	}
+	return name
+}
+
 func normalizeDirectLinker(name string, plat platformFamily) string {
 	hasDir := strings.ContainsAny(name, `/\`)
 	ext := ""
@@ -357,7 +366,7 @@ func normalizeDirectLinker(name string, plat platformFamily) string {
 	if strings.HasSuffix(lower, ".exe") {
 		ext = name[len(name)-4:]
 	}
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 
 	if base == "ld64" && !hasDir {
 		return "/usr/bin/ld"
@@ -375,7 +384,11 @@ func normalizeDirectLinker(name string, plat platformFamily) string {
 			flavor = "ld.lld"
 		}
 		if hasDir {
-			return filepath.Join(filepath.Dir(name), flavor+ext)
+			if strings.ContainsRune(name, '\\') {
+				idx := strings.LastIndexAny(name, `/\`)
+				return name[:idx+1] + flavor + ext
+			}
+			return path.Join(path.Dir(name), flavor+ext)
 		}
 		return flavor + ext
 	}
@@ -488,18 +501,18 @@ func hasEmulationFlag(flags []string) bool {
 func isSharedMode(m BuildMode) bool { return m == BuildModeCShared || m == BuildModePlugin }
 
 func isLLDLinker(name string) bool {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "lld" || base == "ld.lld" || strings.HasPrefix(base, "ld.lld-")
 }
 
 func isMoldLinker(name string) bool {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "mold" || base == "ld.mold" ||
 		strings.HasPrefix(base, "mold-") || strings.HasPrefix(base, "ld.mold-")
 }
 
 func isClangDriver(name string) bool {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "clang" || base == "clang++" ||
 		strings.HasPrefix(base, "clang-") || strings.HasPrefix(base, "esp-clang") || strings.HasSuffix(base, "-clang")
 }
@@ -508,7 +521,7 @@ func isArchiverTool(name string) bool {
 	if name == "" {
 		return false
 	}
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "ar" || base == "llvm-ar" || strings.HasPrefix(base, "llvm-ar-") || strings.HasSuffix(base, "-ar")
 }
 
