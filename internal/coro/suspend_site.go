@@ -21,19 +21,21 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	// 1. Read retSlot (its sole valid read window, iff non-nil).
 	if s.resultsUsed && e.siteRetSlotPtr[si] != ssa.NoValue {
 		if len(s.resultTypes) == 1 {
-			rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, e.siteRetSlotPtr[si])
-			m = mRead.ID()
-			if s.resultProjs[0] != ssa.NoValue {
-				e.bindLocal(nid, s.resultProjs[0], rRes[0].ID())
+			if proj := s.resultProjs[0]; proj != ssa.NoValue && e.ssa.isValDemanded(nid, proj) {
+				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, e.siteRetSlotPtr[si])
+				m = mRead.ID()
+				e.bindLocal(nid, proj, rRes[0].ID())
 			}
 		} else {
 			for ri, rTID := range s.resultTypes {
+				proj := s.resultProjs[ri]
+				if proj == ssa.NoValue || !e.ssa.isValDemanded(nid, proj) {
+					continue
+				}
 				rfPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(rTID), ssa.NoValue, int64(ri), 0, 0, e.siteRetSlotPtr[si])
 				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{rTID}, rfPtr.ID())
 				m = mRead.ID()
-				if s.resultProjs[ri] != ssa.NoValue {
-					e.bindLocal(nid, s.resultProjs[ri], rRes[0].ID())
-				}
+				e.bindLocal(nid, proj, rRes[0].ID())
 			}
 		}
 		// Large-aggregate retSlots (>64B) are registered in ShadowFrame.Ranges

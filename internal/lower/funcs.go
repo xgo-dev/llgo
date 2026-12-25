@@ -230,6 +230,13 @@ type funcLowerer struct {
 	stackAllocSet map[ssa.ValueID]bool // Known non-escaping local OpStackAlloc addresses
 	noWBSet       map[ssa.ValueID]bool // Known non-Go-heap addresses (stack, TLS, cframe, $resume retOut)
 
+	// Stage 5 coroutine lowering provenance (proven unmanaged pointers / transient retSlots).
+	isResumeFn        bool
+	isResumeUnwindFn  bool
+	resumeTLSGoParam  ssa.ValueID
+	resumeFrmGoParam  ssa.ValueID
+	transientRetSlots map[ssa.ValueID]bool
+
 	// Pre-allocated b0 slots keyed by GoIR ValueID
 	preAllocSlot    map[ssa.ValueID]ssa.ValueID
 	preSRetSlot     map[ssa.ValueID]ssa.ValueID
@@ -360,8 +367,8 @@ func (fl *funcLowerer) run() error {
 	}
 	gb0 := fl.goFn.BlockAt(0)
 	fnSym := fl.goFn.Sym()
-	isResumeFn := strings.HasSuffix(fnSym, "$resume")
-	isResumeUnwindFn := strings.HasSuffix(fnSym, "$resumeUnwind")
+	fl.isResumeFn = strings.HasSuffix(fnSym, "$resume")
+	fl.isResumeUnwindFn = strings.HasSuffix(fnSym, "$resumeUnwind")
 	for vi := range gb0.NumValues() {
 		v := gb0.Value(vi)
 		if v.Op() != goir.OpParam {
@@ -373,12 +380,19 @@ func (fl *funcLowerer) run() error {
 		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(physIdx), fmt.Sprintf("p%d", goIdx))
 		fl.setValDebug(lid, v)
 		fl.valMap[v.ID()] = lid
-		if (isResumeFn && goIdx <= 2) || (isResumeUnwindFn && goIdx <= 1) {
+		isUnmanagedResumeParam := (fl.isResumeFn && goIdx <= 2) || (fl.isResumeUnwindFn && goIdx <= 1)
+		if isUnmanagedResumeParam {
 			// $resume(tls, frame, retOut) and $resumeUnwind(tls, frame, st):
-			// TLS, unmanaged cframes, and stack retOut never point into the Go GC heap.
+			// TLS, unmanaged cframes, and stack retOut never point into the Go GC heap
+			// (verified in verify/lean/CoroRootChain.lean: unmanaged_ptrs_irrelevant_to_gc_mark).
 			fl.noWBSet[lid] = true
+			if goIdx == 0 {
+				fl.resumeTLSGoParam = v.ID()
+			} else if goIdx == 1 {
+				fl.resumeFrmGoParam = v.ID()
+			}
 		}
-		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && (fl.forceGoBody || !fl.goFn.Sig().IsNativeFunc()) {
+		if !isUnmanagedResumeParam && v.Type().HasPointers() && !isLargeAggregate(v.Type()) && (fl.forceGoBody || !fl.goFn.Sig().IsNativeFunc()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
 	}

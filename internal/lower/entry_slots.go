@@ -8,6 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -171,6 +172,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	var maxSharedCmp int64
 
 	transientRetSlots := collectTransientResumeRetSlots(fl.goFn, rpo)
+	fl.transientRetSlots = transientRetSlots
 
 	for _, bid := range rpo {
 		gb := fl.goFn.BlockAt(int(bid))
@@ -433,6 +435,94 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	}
 	fl.computeNoInBounds(rpo)
 	return nil
+}
+
+// isUnmanagedCoroPtrLoad reports whether GoIR OpLoad v strictly loads an
+// unmanaged coroutine frame pointer (disjoint from the Go GC heap, matching
+// verify/lean/CoroRootChain.lean):
+//  1. frame.Child (field 0 at CoroFrameABI.ChildOffset == 0) of param p1 in
+//     $resume or $resumeUnwind; or
+//  2. tls.suspFrame (field 1 of *runtime.tlsState derived from p0 in $resume
+//     or runtime.tlsPtr() in a Stage 5 lowered coroutine function).
+func (fl *funcLowerer) isUnmanagedCoroPtrLoad(v goir.Value) bool {
+	if v.Op() != goir.OpLoad || v.NumArgs() == 0 {
+		return false
+	}
+	addr := v.Arg(0)
+	if addr.Op() != goir.OpFieldAddr || addr.NumArgs() == 0 {
+		return false
+	}
+	base := addr.Arg(0)
+	origBase := base
+	for base.Op() == goir.OpConvert && base.NumArgs() > 0 {
+		base = base.Arg(0)
+	}
+
+	// Case 1: frame.Child at offset CoroFrameABI.ChildOffset (0) of p1 in $resume/$resumeUnwind.
+	if (fl.isResumeFn || fl.isResumeUnwindFn) && fl.resumeFrmGoParam != ssa.NoValue &&
+		base.ID() == fl.resumeFrmGoParam && addr.AuxInt() == 0 {
+		if origT := origBase.Type(); origT.Kind() == goir.TypePointer {
+			if elem := origT.Elem(); elem.Kind() == goir.TypeStruct && elem.NumFields() > 0 {
+				abi := gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize)
+				if elem.Field(0).Offset == abi.ChildOffset {
+					return true
+				}
+			}
+		}
+	}
+
+	// Case 2: tls.suspFrame (field 1 of *runtime.tlsState) in $resume or Stage 5 coro entry.
+	if addr.AuxInt() == 1 {
+		if origT := origBase.Type(); origT.Kind() == goir.TypePointer && origT.Elem().Name() == "runtime.tlsState" {
+			if fl.isResumeFn && fl.resumeTLSGoParam != ssa.NoValue && base.ID() == fl.resumeTLSGoParam {
+				return true
+			}
+			if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
+				if base.Op() == goir.OpSelectN && base.AuxInt() == 0 && base.NumArgs() > 0 {
+					call := base.Arg(0)
+					if call.Op() == goir.OpCall && call.SymName() == "runtime.tlsPtr" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (fl *funcLowerer) lowerCoroAllocFrame(v goir.Value) {
+	sz := v.AuxInt()
+	if sz <= 0 {
+		sz = gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).HeaderSize
+	}
+	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
+	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+	fl.noWBSet[callID] = true
+	resTypes := fl.dataResultTypes(v)
+	if len(resTypes) > 0 {
+		fl.registerGCRoot(callID, resTypes[0].ID())
+	}
+	fl.bindSingleOrTuple(v, callID)
+}
+
+func (fl *funcLowerer) lowerCoroSuspend(v goir.Value) {
+	// Stage 5 coro lowering already writes frame.State and tls.suspFrame
+	// explicitly before emitting OpCoroSuspend (setting tls.suspFrame=frame
+	// in initial pkg.F and preserving tls.suspFrame=nil in pkg.F$resume),
+	// so OpCoroSuspend is a zero-cost marker for lowered coroutine pairs.
+	if fl.isResumeFn {
+		return
+	}
+	if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
+		return
+	}
+	stateVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, v.AuxInt(), "")
+	args := make([]ssa.ValueID, 0, 1+v.NumArgs())
+	args = append(args, stateVal)
+	args = append(args, fl.resolveArgs(v)...)
+	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.coroSuspend", args...)
+	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 }
 
 // canMarkInBounds reports whether a GEP derived from goVal may soundly carry

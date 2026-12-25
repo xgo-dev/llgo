@@ -459,7 +459,13 @@ func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
 	if resumePC == 0 {
 		return coroDone
 	}
-	mp := rtCurrentM()
+	var mp *mState
+	if tls != nil {
+		mp = (*tlsState)(tls).m
+	}
+	if mp == nil {
+		mp = rtCurrentM()
+	}
 	mp.scratchFV = resumePC
 	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
 	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&mp.scratchPtr))
@@ -494,7 +500,6 @@ func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
 	hdr.flags = cframeFlagCFrame
 	t := (*tlsState)(tlsPtr())
 	t.suspFrame = frame
-	coroSuspend(1, frame)
 }
 
 //go:nosplit

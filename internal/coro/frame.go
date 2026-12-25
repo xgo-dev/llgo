@@ -169,12 +169,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 	postSuspendInsts := countPostSuspendInsts(fn, sites, sitesByBlock, postSuspendBlocks)
 
-	// 3. Compute exact per-site live values via ssa.BuildLiveness.
+	// 3. Compute exact per-site live values via post-suspend ROI liveness pruning.
 	isTracked := func(vid ssa.ValueID) bool {
 		return isSpillTrackedValue(fn, vid, uncondRemat)
 	}
 
-	lv := ssa.BuildLiveness(fn, isTracked)
+	lv := buildPostSuspendLiveness(fn, rpo, sites, sitesByBlock, postSuspendBlocks, isTracked)
 
 	// Compute raw per-site live sets (before conditional rematerialization) and
 	// detect whether each suspend call's results have any post-suspend uses.
@@ -309,7 +309,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	valToSlot, slotNeedsPtrCast, usedLinear := colorAndPackSlots(
-		fn, lv, fl, allSpilled, isSpilledMap, siteLiveLists, maxInterf,
+		fn, fl, allSpilled, siteLiveLists, maxInterf,
 	)
 	fl.linearSlotFallback = usedLinear
 
@@ -348,7 +348,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}, nil
 }
 
-func computeLiveAfterSite(fn goir.Func, lv *ssa.Liveness, s *siteInfo, isTracked func(ssa.ValueID) bool) bitvec.BitVec {
+func computeLiveAfterSite(fn goir.Func, lv *postSuspendLiveness, s *siteInfo, isTracked func(ssa.ValueID) bool) bitvec.BitVec {
 	nVals := int32(fn.NumValues())
 	live := bitvec.New(nVals)
 	b := fn.Block(s.block)
@@ -393,7 +393,7 @@ func computeLiveAfterSite(fn goir.Func, lv *ssa.Liveness, s *siteInfo, isTracked
 	return live
 }
 
-func anyResultUsedAfterSite(fn goir.Func, lv *ssa.Liveness, s *siteInfo) bool {
+func anyResultUsedAfterSite(fn goir.Func, lv *postSuspendLiveness, s *siteInfo) bool {
 	if len(s.resultProjs) == 0 {
 		return false
 	}
@@ -483,10 +483,8 @@ type rawSlot struct {
 
 func colorAndPackSlots(
 	fn goir.Func,
-	lv *ssa.Liveness,
 	fl *FrameLayout,
 	allSpilled []ssa.ValueID,
-	isSpilledMap map[ssa.ValueID]bool,
 	siteLiveLists [][]ssa.ValueID,
 	maxInterf int,
 ) (map[ssa.ValueID]int, []bool, bool) {
@@ -498,15 +496,8 @@ func colorAndPackSlots(
 		return valToSlot, nil, false
 	}
 
-	var ig *ssa.InterferenceGraph
-	if len(allSpilled) <= maxInterf {
-		ig = lv.Interference(fn, func(vid ssa.ValueID) bool {
-			return isSpilledMap[vid]
-		})
-	}
-
-	// Build site-membership index so co-liveness at any suspend site is always
-	// checked in O(sites) alongside SSA interference.
+	// Build site-membership index: two spilled coroutine values interfere for
+	// frame slot reuse iff they are co-live at some suspend site.
 	valSites := make(map[ssa.ValueID][]int, len(allSpilled))
 	for si, list := range siteLiveLists {
 		for _, vid := range list {
@@ -575,9 +566,6 @@ func colorAndPackSlots(
 			va, vb := allSpilled[a], allSpilled[b]
 			if va == vb {
 				return false
-			}
-			if ig != nil && ig.Interferes(va, vb) {
-				return true
 			}
 			return coLive(va, vb)
 		},

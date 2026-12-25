@@ -482,12 +482,13 @@ func (fl *funcLowerer) lowerChanRecv(x *ast.UnaryExpr, commaOK bool) []int {
 	ch := fl.lowerExpr(x.X)
 	chT := gotypes.Unalias(fl.exprConcreteType(x.X)).Underlying().(*gotypes.Chan)
 	elemTID := fl.b.types.lower(chT.Elem())
-	boolTID := fl.b.types.basic(TypeBool)
-	res, _ := fl.emitMemTuple(OpChanRecv, 0, 0, 0, 0, []TypeID{elemTID, boolTID}, x.Pos(), ch)
 	if commaOK {
+		boolTID := fl.b.types.basic(TypeBool)
+		res, _ := fl.emitMemTuple(OpChanRecv, 0, 0, 0, 0, []TypeID{elemTID, boolTID}, x.Pos(), ch)
 		return res
 	}
-	return []int{res[0]}
+	res, _ := fl.emitMemTuple(OpChanRecv, 0, 0, 0, 0, []TypeID{elemTID}, x.Pos(), ch)
+	return res
 }
 
 func (fl *funcLowerer) lowerDeref(x *ast.StarExpr) int {

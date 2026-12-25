@@ -79,9 +79,14 @@ func TestCoroResumeReusesParam0TLS(t *testing.T) {
 	b0 := fb.NewBlock()
 	m0 := fb.InitMem()
 	frame := fb.Param(1)
-	retOut := fb.Param(2)
-	_, m1 := b0.AddCall(m0, symSP, nil)
-	_, _ = b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, frame, retOut)
+	// Allocate a genuine Go GC-heap pointer live across symSP so $resume needs
+	// a shadow frame and must reuse Param(0) (tls) without calling runtime.tlsPtr.
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64T)
+	heapRes, m1 := b0.AddMemOp(goir.OpHeapAlloc, m0, 0, 0, i64T, []goir.TypeID{ptrI64})
+	_, m2 := b0.AddCall(m1.ID(), symSP, nil)
+	rawHeap := b0.AddOp(goir.OpConvert, ptrT, ssa.NoValue, 0, 0, ptrT, heapRes[0].ID())
+	_, _ = b0.AddMemOp(goir.OpStore, m2.ID(), 0, 0, 0, nil, frame, rawHeap.ID())
 	zero := b0.AddConstInt(i32T, 0)
 	b0.Set(goir.Ret(zero.ID()))
 	pkg.AddFunc(fb)

@@ -666,3 +666,47 @@ func main() {
 		t.Fatal("expected IPA to preserve ReadOnlyParamMask for lib.ReadFirst")
 	}
 }
+
+func TestBuildSingleValueVsCommaOkChanRecv(t *testing.T) {
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+	const src = `package chanopt
+
+func RecvSingle(ch chan int64) int64 {
+	return <-ch
+}
+
+func RecvCommaOk(ch chan int64) (int64, bool) {
+	v, ok := <-ch
+	return v, ok
+}
+`
+	pkg := buildFromSource(t, "chanopt", src, spec, directive.ScopeUser, nil, nil)
+	for _, tc := range []struct {
+		sym  string
+		want int
+	}{
+		{"chanopt.RecvSingle", 1},
+		{"chanopt.RecvCommaOk", 2},
+	} {
+		fn := pkg.Func(tc.sym)
+		if !fn.Valid() {
+			t.Fatalf("missing %s", tc.sym)
+		}
+		found := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op() == goir.OpChanRecv {
+					found++
+					if got := v.Type().NumTupleElems() - 1; got != tc.want {
+						t.Fatalf("%s OpChanRecv data results = %d, want %d", tc.sym, got, tc.want)
+					}
+				}
+			}
+		}
+		if found != 1 {
+			t.Fatalf("%s expected 1 OpChanRecv, got %d", tc.sym, found)
+		}
+	}
+}
