@@ -70,9 +70,13 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		if !isGCTrackedGlobal(pkg, g) {
 			continue
 		}
+		sz := pkg.Type(g.TypeID).Size()
+		if g.ElemCount > 0 {
+			sz *= g.ElemCount
+		}
 		roots = append(roots, rootItem{
 			sym:  g.Sym,
-			size: pkg.Type(g.TypeID).Size(),
+			size: sz,
 		})
 	}
 	if len(roots) == 0 {

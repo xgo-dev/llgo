@@ -389,11 +389,19 @@ func (d *Driver) buildWithGraph(
 	baseCodegenCfg := computeCodegenConfigDigest(prepared.spec, cfg, gcName, coroMode)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 
-	pkgRefs, err := d.compileReachableCGUs(
-		ctx, cfg, prepared, diskCache, sched, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace,
-	)
+	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
+	codegenSem := newPrioritySem(max(sched.maxWorkers, 1))
+	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, codegenSem, trace)
+	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
+	var rtRes synthRuntimeResult
+	if rtCh != nil {
+		rtRes = <-rtCh
+	}
 	if err != nil {
 		return nil, metrics, err
+	}
+	if rtRes.err != nil {
+		return nil, metrics, rtRes.err
 	}
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main + L4 LinkKey cache.
@@ -460,16 +468,12 @@ func (d *Driver) buildWithGraph(
 	}
 
 	synthRuntimeHasInit := false
-	if !slices.Contains(prepared.reachableOrder, "runtime") {
-		rtRef, hasInit, err := d.getOrBuildRuntimeUnit(
-			diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts,
-		)
-		if err != nil {
-			return nil, metrics, err
+	if rtCh != nil {
+		synthRuntimeHasInit = rtRes.hasInit
+		for _, ref := range rtRes.refs {
+			inputs = append(inputs, linker.Input{Path: ref.Path, Kind: artifactKind})
+			inputDigests = append(inputDigests, ref.Digest)
 		}
-		synthRuntimeHasInit = hasInit
-		inputs = append(inputs, linker.Input{Path: rtRef.Path, Kind: artifactKind})
-		inputDigests = append(inputDigests, rtRef.Digest)
 	}
 
 	if cfg.Mode == build.ModeExe {

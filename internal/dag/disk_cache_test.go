@@ -439,3 +439,42 @@ func TestArtifactFlightDedupAndAbortSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestDiskCacheRecoversWhenTmpOrShardDirsRemoved(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	dc, err := OpenDiskCache(dir, DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+
+	k1 := sha256.Sum256([]byte("recover-action-1"))
+	k2 := sha256.Sum256([]byte("recover-action-2"))
+	payload := []byte("recoverable-cache-payload")
+
+	ref1, err := dc.PutBytes(k1, payload)
+	if err != nil {
+		t.Fatalf("initial PutBytes: %v", err)
+	}
+
+	// Simulate external cache cleanup removing both tmp/ and the data shard dir
+	// after tmpCreated and shardCreated[outputID[0]] were memoized.
+	if err := os.RemoveAll(filepath.Join(dir, "tmp")); err != nil {
+		t.Fatalf("remove tmp dir: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Dir(ref1.Path)); err != nil {
+		t.Fatalf("remove shard dir: %v", err)
+	}
+
+	ref2, err := dc.PutBytes(k2, payload)
+	if err != nil {
+		t.Fatalf("PutBytes after external dir removal failed: %v", err)
+	}
+	got, hit, err := dc.Get(k2)
+	if err != nil || !hit || got != ref2 {
+		t.Fatalf("Get(k2) = (%+v, %v, %v), want (%+v, true, nil)", got, hit, err, ref2)
+	}
+	raw, err := os.ReadFile(got.Path)
+	if err != nil || !bytes.Equal(raw, payload) {
+		t.Fatalf("payload readback mismatch: err=%v got=%q", err, raw)
+	}
+}

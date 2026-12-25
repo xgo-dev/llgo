@@ -1,15 +1,16 @@
 package dag
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
-	"io"
 	"maps"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/directive"
@@ -28,7 +29,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const runtimeUnitRevision = "llgo-purego-runtime-unit-v7"
+const runtimeUnitRevision = "llgo-purego-runtime-unit-v8"
 
 type cachedOverlay struct {
 	files  map[string][]byte
@@ -146,12 +147,53 @@ func (d *Driver) buildRuntimeUnitCGU(
 	return cgu, nil
 }
 
+type synthRuntimeResult struct {
+	refs    []ArtifactRef
+	hasInit bool
+	err     error
+}
+
+// startRuntimeUnitAsync launches pure-Go runtime unit compilation concurrently
+// with reachable package CGUs whenever "runtime" is not already in
+// prepared.reachableOrder, sharing codegenSem so peak clang concurrency stays
+// bounded by maxWorkers.
+func (d *Driver) startRuntimeUnitAsync(
+	ctx context.Context,
+	diskCache *DiskCache,
+	prepared *preparedBuild,
+	cfg build.Config,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	maxWorkers int,
+	codegenSem *prioritySem,
+	trace *traceRecorder,
+) <-chan synthRuntimeResult {
+	if slices.Contains(prepared.reachableOrder, "runtime") {
+		return nil
+	}
+	rtCh := make(chan synthRuntimeResult, 1)
+	go func() {
+		rtStart := time.Now()
+		refs, hasInit, rerr := d.getOrBuildRuntimeUnit(
+			ctx, diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode,
+			baseCodegenCfg, backendOpts, maxWorkers, codegenSem,
+		)
+		trace.recordSpan("runtime_unit", "stage7", 900, rtStart, time.Now(), map[string]any{"shards": len(refs)})
+		rtCh <- synthRuntimeResult{refs: refs, hasInit: hasInit, err: rerr}
+	}()
+	return rtCh
+}
+
 // getOrBuildRuntimeUnit compiles the pure-Go runtime from internal/runtime/overlay
 // directly through the real 7-stage compiler pipeline (parser -> types -> goir ->
 // ipa -> opt -> coro -> lower -> backend.CompileCGU), cached across sessions and
-// processes in DiskCache. It also reports whether the compiled runtime unit
-// defines an external `runtime.init` function so entry main invokes it.
+// processes in DiskCache. It coordinates concurrent builds via a per-manifest OS
+// file lock and routes shard compiles through codegenSem so peak backend
+// concurrency never exceeds maxWorkers.
 func (d *Driver) getOrBuildRuntimeUnit(
+	ctx context.Context,
 	diskCache *DiskCache,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
@@ -160,7 +202,9 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	coroMode coro.Mode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
-) (ArtifactRef, bool, error) {
+	maxWorkers int,
+	codegenSem *prioritySem,
+) ([]ArtifactRef, bool, error) {
 	ovCfg := overlay.Config{
 		Target:       spec,
 		Freestanding: true,
@@ -173,7 +217,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	}
 	ps, err := overlay.Resolve("runtime", ovCfg)
 	if err != nil {
-		return ArtifactRef{}, false, fmt.Errorf("dag: resolve pure-Go runtime overlay: %w", err)
+		return nil, false, fmt.Errorf("dag: resolve pure-Go runtime overlay: %w", err)
 	}
 
 	h := sha256.New()
@@ -189,50 +233,105 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
+	manifestKey := deriveDiskKey("llgo-rt-shards-v1", key)
 	metaKey := deriveDiskKey("llgo-rt-meta-v1", key)
-	var hasInit bool
-
-	ref, hit, err := diskCache.GetOrBuildShared(key, func(_ string, out io.Writer) error {
-		cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, cfg, gcProf, coroMode)
-		if cerr != nil {
-			return cerr
+	if refs, hit := loadKeyManifestRefs(diskCache, manifestKey, false); hit {
+		if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
+			return refs, hasInit, nil
 		}
-		hasInit = cguDefinesExternalFunc(cgu, "runtime.init")
-
-		rtOpts := backendOpts
-		if rtOpts.OptLevel == backend.OptO0 {
-			rtOpts.OptLevel = backend.OptO2
-		}
-		compiled, cerr := d.backend.CompileCGU(cgu, rtOpts)
-		if cerr != nil {
-			return fmt.Errorf("dag: stage 7 compile pure-Go runtime CGU: %w", cerr)
-		}
-		payload, perr := selectBackendArtifact(compiled, rtOpts)
-		if perr != nil {
-			return fmt.Errorf("dag: pure-Go runtime artifact: %w", perr)
-		}
-		if _, werr := out.Write(payload); werr != nil {
-			return werr
-		}
-		_, _ = diskCache.PutBytes(metaKey, []byte{boolByte(hasInit)})
-		return nil
-	})
-	if err != nil {
-		return ArtifactRef{}, false, err
 	}
-	if hit {
-		if v, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
-			hasInit = v
-		} else {
-			cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, cfg, gcProf, coroMode)
-			if cerr != nil {
-				return ArtifactRef{}, false, cerr
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	// Coordinate concurrent drivers/processes sharing diskCache so only one
+	// builder runs the pure-Go runtime pipeline and compiles its shards.
+	if diskCache != nil {
+		unlock, lerr := lockFile(diskCache.lockPath(manifestKey))
+		if lerr != nil {
+			return nil, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
+		}
+		defer func() { _ = unlock() }()
+		if refs, hit := loadKeyManifestRefs(diskCache, manifestKey, false); hit {
+			if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
+				return refs, hasInit, nil
 			}
-			hasInit = cguDefinesExternalFunc(cgu, "runtime.init")
-			_, _ = diskCache.PutBytes(metaKey, []byte{boolByte(hasInit)})
 		}
 	}
-	return ref, hasInit, nil
+
+	cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, cfg, gcProf, coroMode)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
+
+	rtOpts := backendOpts
+	if rtOpts.OptLevel == backend.OptO0 {
+		rtOpts.OptLevel = backend.OptO2
+	}
+	shards, serr := lir.ShardCGU(cgu, lir.ShardOptions{
+		TargetShardWeight: 4096,
+		SoloFuncWeight:    16384,
+		MinFuncsToShard:   16,
+		MaxShards:         8,
+		FixedBuckets:      8,
+	})
+	if serr != nil {
+		return nil, false, fmt.Errorf("dag: shard pure-Go runtime CGU: %w", serr)
+	}
+
+	shardKeys := make([][32]byte, len(shards))
+	shardRefs := make([]ArtifactRef, len(shards))
+	weighted := make([]weightedCodegenTask, len(shards))
+	for i, sc := range shards {
+		idx := i
+		shardCGU := sc
+		sk := ObjectKey(d.backend, shardCGU.Hash, [32]byte{}, key)
+		shardKeys[idx] = sk
+		taskWeight := max(int64(lir.ShardWeight(shardCGU)), 1)
+		weighted[idx] = weightedCodegenTask{
+			weight: taskWeight,
+			run: func(tCtx context.Context) error {
+				if err := tCtx.Err(); err != nil {
+					return err
+				}
+				ref, err := d.objFlight.Do(sk, func() (ArtifactRef, error) {
+					if ref, hit, gerr := diskCache.Get(sk); gerr == nil && hit {
+						return ref, nil
+					}
+					if codegenSem != nil {
+						release, aerr := codegenSem.Acquire(tCtx, taskWeight)
+						if aerr != nil {
+							return ArtifactRef{}, aerr
+						}
+						defer release()
+					}
+					compiled, cerr := d.backend.CompileCGU(shardCGU, rtOpts)
+					if cerr != nil {
+						return ArtifactRef{}, fmt.Errorf("dag: stage 7 compile pure-Go runtime shard %s: %w", shardCGU.ID, cerr)
+					}
+					payload, perr := selectBackendArtifact(compiled, rtOpts)
+					if perr != nil {
+						return ArtifactRef{}, fmt.Errorf("dag: pure-Go runtime shard %s artifact: %w", shardCGU.ID, perr)
+					}
+					return diskCache.PutBytes(sk, payload)
+				})
+				if err != nil {
+					return err
+				}
+				shardRefs[idx] = ref
+				return nil
+			},
+		}
+	}
+	if err := runBoundedTasks(ctx, max(maxWorkers, 1), sortWeightedTasks(weighted)); err != nil {
+		return nil, false, err
+	}
+	// Publish metaKey before manifestKey so any lock-free reader observing the
+	// manifest is guaranteed to find the matching init metadata immediately.
+	_, _ = diskCache.PutBytes(metaKey, []byte{boolByte(hasInit)})
+	storeKeyManifest(diskCache, manifestKey, shardKeys)
+	return shardRefs, hasInit, nil
 }
 
 func computeOverlayDigest(overlay map[string][]byte) [32]byte {

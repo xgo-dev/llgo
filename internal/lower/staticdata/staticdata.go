@@ -203,26 +203,34 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		})
 	}
 
+	if g.ElemCount < 0 {
+		return fmt.Errorf("staticdata: global %q has negative ElemCount %d", g.Sym, g.ElemCount)
+	}
 	if overrideVal, ok := overrides[g.Sym]; ok {
-		if goType.Kind() != goir.TypeString {
+		if goType.Kind() != goir.TypeString || g.ElemCount > 0 {
 			return fmt.Errorf("staticdata: -X string override for %q requires string global, got %s", g.Sym, goType.Kind())
 		}
 		return b.emitStringGlobal(g.Sym, []byte(overrideVal), g.Const, g.Weak, g.Align, tlsModel, section)
 	}
-	switch goType.Kind() {
-	case goir.TypeString:
-		return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
-	case goir.TypeSlice:
-		return b.emitSliceGlobal(g, goType, tlsModel, section)
-	case goir.TypeStruct:
-		if len(varEmbeds) > 0 && isEmbedFSStruct(goType, b.wordSize) {
-			return b.emitEmbedFSGlobal(g, varEmbeds, tlsModel, section)
+	if g.ElemCount == 0 {
+		switch goType.Kind() {
+		case goir.TypeString:
+			return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
+		case goir.TypeSlice:
+			return b.emitSliceGlobal(g, goType, tlsModel, section)
+		case goir.TypeStruct:
+			if len(varEmbeds) > 0 && isEmbedFSStruct(goType, b.wordSize) {
+				return b.emitEmbedFSGlobal(g, varEmbeds, tlsModel, section)
+			}
 		}
 	}
 
 	physTID, err := b.ensureTypes().LowerMemType(g.TypeID)
 	if err != nil {
 		return fmt.Errorf("staticdata: global %q: %w", g.Sym, err)
+	}
+	if g.ElemCount > 0 {
+		physTID = b.ensureTypes().InternArrayType(physTID, g.ElemCount)
 	}
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
@@ -299,7 +307,12 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 	elemRelocs := toLIRRelocs(g.RelocsCopy())
 	var hdr []byte
 	var relocs []lir.Reloc
-	if len(content) > 0 {
+	if len(elemRelocs) == 1 && elemRelocs[0].Offset == 0 && int64(len(content)) == 3*b.wordSize {
+		// Pre-encoded 3-word slice header relocating to an explicit backing array
+		// or shared $zerobase sentinel (empty []T{} / pointer-bearing top-level slices).
+		hdr = content
+		relocs = elemRelocs
+	} else if len(content) > 0 {
 		elem := goType.Elem()
 		var elemCount uint64
 		if es := elem.Size(); es > 0 {

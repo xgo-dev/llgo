@@ -34,18 +34,19 @@ type GlobalReloc struct {
 // Initializer bytes and relocations are unexported so Derive() shares immutable
 // payloads while setters allocate fresh copies.
 type Global struct {
-	Sym      string
-	TypeID   TypeID
-	Storage  types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
-	Const    bool
-	External bool // True for foreign C./stdcall. or linker-script variables (declared externally)
-	Internal bool // Synthetic static backing global (LinkInternal, VisHidden)
-	Align    int32
-	Section  string // Optional custom object section (//llgo:section <name>)
-	Weak     bool   // Weak linkage (//llgo:weak)
-	Volatile bool   // Default volatile MMIO accesses (//llgo:volatile)
-	data     []byte
-	relocs   []GlobalReloc
+	Sym       string
+	TypeID    TypeID
+	ElemCount int64              // 0 = single TypeID object; >0 = static array of ElemCount elements of TypeID
+	Storage   types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
+	Const     bool
+	External  bool // True for foreign C./stdcall. or linker-script variables (declared externally)
+	Internal  bool // Synthetic static backing global (LinkInternal, VisHidden)
+	Align     int32
+	Section   string // Optional custom object section (//llgo:section <name>)
+	Weak      bool   // Weak linkage (//llgo:weak)
+	Volatile  bool   // Default volatile MMIO accesses (//llgo:volatile)
+	data      []byte
+	relocs    []GlobalReloc
 }
 
 func (g Global) IsTLS() bool               { return g.Storage == types.StorageTLS }
@@ -55,6 +56,7 @@ func (g Global) DataByte(i int) byte       { return g.data[i] }
 func (g Global) DataCopy() []byte          { return slices.Clone(g.data) }
 func (g *Global) SetData(b []byte)         { g.data = slices.Clone(b) }
 func (g Global) RelocsLen() int            { return len(g.relocs) }
+func (g Global) Reloc(i int) GlobalReloc   { return g.relocs[i] }
 func (g Global) RelocsCopy() []GlobalReloc { return slices.Clone(g.relocs) }
 func (g *Global) SetRelocs(r []GlobalReloc) {
 	if len(r) == 0 {

@@ -307,6 +307,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
 	}
+	if isHugeLoopFreeInit(pl.pkg.PkgPath(), fn) {
+		spec.Attr |= lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
+	}
 	if fn.IsDefined() && !fn.IsExported() && (fn.IsLinkOnce() || isGenericInstSym(fn.Sym())) {
 		// Use LinkWeakODR (weak_odr) rather than LinkOnceODR so LLVM -O2 GlobalDCE
 		// cannot discard a generic instantiation that Stage 4 cross-package inlining
@@ -331,6 +334,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if fn.IsDecl() {
 		return fnIdx, nil, nil
 	}
+	lirFn.Reserve(fn.NumBlocks(), fn.NumValues()*2+8, fn.NumValues()*3+16)
 
 	meta := newFuncLowerMeta()
 	fl := pl.newFuncLowerer(fn, lirFn, lsig, meta)

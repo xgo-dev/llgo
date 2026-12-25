@@ -44,6 +44,19 @@ func (b *capturingBackend) findCGU(id string) *lir.CGU {
 	return nil
 }
 
+func (b *capturingBackend) findCGUsForPkg(pkgID string) []*lir.CGU {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	prefix := pkgID + "#"
+	var out []*lir.CGU
+	for _, c := range b.cgus {
+		if c.ID == pkgID || strings.HasPrefix(c.ID, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func cguMainCallOrder(cgu *lir.CGU) []string {
 	if cgu == nil {
 		return nil
@@ -465,15 +478,17 @@ func main() {
 		t.Fatalf("cold binary output = %q, want user-init-ran", got)
 	}
 
-	rtCGU := cap1.findCGU("runtime")
-	if rtCGU == nil {
-		t.Fatal("expected synthesized runtime CGU to be compiled on cold build")
+	rtCGUs := cap1.findCGUsForPkg("runtime")
+	if len(rtCGUs) == 0 {
+		t.Fatal("expected synthesized runtime CGU (or shards) to be compiled on cold build")
 	}
 	rtHasInit := false
-	for _, fn := range rtCGU.Funcs {
-		if fn != nil && fn.Spec.Sym == "runtime.init" && fn.NumBlocks() > 0 {
-			rtHasInit = true
-			break
+	for _, rtCGU := range rtCGUs {
+		for _, fn := range rtCGU.Funcs {
+			if fn != nil && fn.Spec.Sym == "runtime.init" && fn.NumBlocks() > 0 {
+				rtHasInit = true
+				break
+			}
 		}
 	}
 	if !rtHasInit {
@@ -525,7 +540,7 @@ func main() {
 	if got := runNativeBinary(t, res2.OutputPath); got != "dep->main" {
 		t.Fatalf("warm-runtime binary output = %q, want dep->main", got)
 	}
-	if cap2.findCGU("runtime") != nil {
+	if len(cap2.findCGUsForPkg("runtime")) != 0 {
 		t.Fatal("expected synthesized runtime unit to hit DiskCache on build 2")
 	}
 	calls2 := cguMainCallOrder(cap2.findCGU("llgo.entry.main"))

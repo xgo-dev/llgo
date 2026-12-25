@@ -492,3 +492,96 @@ func TestEndToEndClangCompilesAllFeatureCGUsForWindowsAMD64(t *testing.T) {
 		}
 	}
 }
+
+func TestEmitOptNoneAndExtTLSGlobals(t *testing.T) {
+	cgu := lir.NewCGU("optnone_tls.cgu", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{
+			Sym:        "runtime.gTLSM",
+			TypeID:     i64T,
+			Linkage:    lir.LinkExternal,
+			Vis:        lir.VisDefault,
+			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+			Align:      8,
+		},
+		lir.Global{
+			Sym:        "runtime.gActivePanic",
+			TypeID:     i64T,
+			Linkage:    lir.LinkExternal,
+			Vis:        lir.VisHidden,
+			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+			Align:      8,
+		},
+	)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "demo.bigInit",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrOptNone | lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrCold,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+	b0 := fn.AddBlock()
+	p1 := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLSM")
+	p2 := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gActivePanic")
+	v1 := fn.AddValue(b0, lir.OpLoad, i64T, 8, "", p1)
+	v2 := fn.AddValue(b0, lir.OpLoad, i64T, 8, "", p2)
+	sum := fn.AddValue(b0, lir.OpIAdd, i64T, 0, "", v1, v2)
+	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{sum}, nil)
+
+	// Companion non-optnone functions verify alwaysinline and inlinehint remain intact.
+	fnInline := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "demo.fastHelper",
+		Linkage: lir.LinkInternal,
+		Attr:    lir.AttrAlwaysInline | lir.AttrInlineHint,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+	bi := fnInline.AddBlock()
+	ci := fnInline.AddValue(bi, lir.OpConstInt, i64T, 1, "")
+	fnInline.SetBlock(bi, lir.BlockRet, []ssa.ValueID{ci}, nil)
+
+	for _, opt := range []backend.OptLevel{backend.OptO2, backend.OptOs, backend.OptOz} {
+		ir, err := llvm.EmitIR(cgu, backend.Options{
+			Target:   hostTargetSpec(),
+			OptLevel: opt,
+		})
+		if err != nil {
+			t.Fatalf("EmitIR(opt=%v) failed: %v", opt, err)
+		}
+		assertContainsAll(t, ir,
+			`@"runtime.gTLSM" = external thread_local(initialexec) global i64, align 8`,
+			`@"runtime.gActivePanic" = external hidden thread_local(initialexec) global i64, align 8`,
+			`noinline optnone`,
+		)
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.Contains(line, "optnone") {
+				for _, forbidden := range []string{"alwaysinline", "inlinehint", "optsize", "minsize"} {
+					if strings.Contains(line, forbidden) {
+						t.Fatalf("opt=%v: optnone attr group must not contain %q: %s", opt, forbidden, line)
+					}
+				}
+			}
+		}
+	}
+
+	b, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer b.Close()
+	if b.ClangPath() != "" && (b.ClangMajorVersion() == 0 || b.ClangMajorVersion() >= 16) {
+		for _, opt := range []backend.OptLevel{backend.OptO2, backend.OptOz} {
+			if _, err := b.CompileCGU(cgu, backend.Options{
+				Target:     hostTargetSpec(),
+				OptLevel:   opt,
+				EmitObject: true,
+			}); err != nil {
+				t.Fatalf("clang rejected optnone+extTLS IR at %v: %v", opt, err)
+			}
+		}
+	}
+}

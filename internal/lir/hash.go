@@ -3,158 +3,210 @@ package lir
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+type bufferedHasher struct {
+	h   hash.Hash
+	buf [4096]byte
+	n   int
+}
+
+func (b *bufferedHasher) flush() {
+	if b.n > 0 {
+		_, _ = b.h.Write(b.buf[:b.n])
+		b.n = 0
+	}
+}
+
+func (b *bufferedHasher) writeBytes(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if b.n+len(p) <= len(b.buf) {
+		copy(b.buf[b.n:], p)
+		b.n += len(p)
+		return
+	}
+	b.flush()
+	if len(p) >= len(b.buf) {
+		_, _ = b.h.Write(p)
+		return
+	}
+	copy(b.buf[:], p)
+	b.n = len(p)
+}
+
+func (b *bufferedHasher) writeU64(v uint64) {
+	if b.n+8 > len(b.buf) {
+		b.flush()
+	}
+	binary.LittleEndian.PutUint64(b.buf[b.n:], v)
+	b.n += 8
+}
+
+func (b *bufferedHasher) writeBool(v bool) {
+	if v {
+		b.writeU64(1)
+	} else {
+		b.writeU64(0)
+	}
+}
+
+func (b *bufferedHasher) writeStr(s string) {
+	b.writeU64(uint64(len(s)))
+	if len(s) == 0 {
+		return
+	}
+	if b.n+len(s) <= len(b.buf) {
+		copy(b.buf[b.n:], s)
+		b.n += len(s)
+		return
+	}
+	b.flush()
+	for len(s) > 0 {
+		n := copy(b.buf[:], s)
+		b.n = n
+		s = s[n:]
+		if b.n == len(b.buf) {
+			b.flush()
+		}
+	}
+}
+
 // ComputeHash computes the canonical SHA-256 content digest of c (covering ID,
 // AddrSize, physical types, globals, relocs, function signatures/bodies, and
 // optional DWARF DebugInfo).
 func (c *CGU) ComputeHash() [32]byte {
-	h := sha256.New()
-	var buf [8]byte
-	writeU64 := func(v uint64) {
-		binary.LittleEndian.PutUint64(buf[:], v)
-		h.Write(buf[:])
-	}
-	writeBool := func(b bool) {
-		if b {
-			writeU64(1)
-		} else {
-			writeU64(0)
-		}
-	}
-	writeStr := func(s string) {
-		writeU64(uint64(len(s)))
-		h.Write([]byte(s))
-	}
-
+	bh := bufferedHasher{h: sha256.New()}
 	writeFuncSig := func(sig FuncSig) {
-		writeU64(uint64(sig.CallConv))
-		writeBool(sig.Variadic)
-		writeU64(uint64(len(sig.Params)))
+		bh.writeU64(uint64(sig.CallConv))
+		bh.writeBool(sig.Variadic)
+		bh.writeU64(uint64(len(sig.Params)))
 		for _, p := range sig.Params {
-			writeU64(uint64(p.TypeID))
-			writeU64(uint64(p.LogicalType))
-			writeU64(uint64(p.Attr))
-			writeU64(uint64(p.Sign))
-			writeU64(uint64(p.ByValSize))
+			bh.writeU64(uint64(p.TypeID))
+			bh.writeU64(uint64(p.LogicalType))
+			bh.writeU64(uint64(p.Attr))
+			bh.writeU64(uint64(p.Sign))
+			bh.writeU64(uint64(p.ByValSize))
 		}
-		writeU64(uint64(len(sig.Results)))
+		bh.writeU64(uint64(len(sig.Results)))
 		for _, r := range sig.Results {
-			writeU64(uint64(r))
+			bh.writeU64(uint64(r))
 		}
-		writeU64(uint64(len(sig.ResultSpecs)))
+		bh.writeU64(uint64(len(sig.ResultSpecs)))
 		for _, rs := range sig.ResultSpecs {
-			writeU64(uint64(rs.TypeID))
-			writeU64(uint64(rs.LogicalType))
-			writeU64(uint64(rs.Sign))
+			bh.writeU64(uint64(rs.TypeID))
+			bh.writeU64(uint64(rs.LogicalType))
+			bh.writeU64(uint64(rs.Sign))
 		}
 	}
 
-	h.Write([]byte("llgo-lir-cgu-v5\x00"))
-	writeStr(c.ID)
-	writeU64(uint64(c.AddrSize))
-	writeU64(uint64(len(c.types)))
+	bh.writeBytes([]byte("llgo-lir-cgu-v5\x00"))
+	bh.writeStr(c.ID)
+	bh.writeU64(uint64(c.AddrSize))
+	bh.writeU64(uint64(len(c.types)))
 	for ti := range len(c.types) {
 		r := &c.types[ti]
-		writeU64(uint64(r.kind))
-		writeU64(uint64(r.size))
-		writeU64(uint64(r.align))
-		writeU64(uint64(r.elemID))
-		writeU64(uint64(r.arrayLen))
-		writeBool(r.packed)
-		writeU64(uint64(len(r.fields)))
+		bh.writeU64(uint64(r.kind))
+		bh.writeU64(uint64(r.size))
+		bh.writeU64(uint64(r.align))
+		bh.writeU64(uint64(r.elemID))
+		bh.writeU64(uint64(r.arrayLen))
+		bh.writeBool(r.packed)
+		bh.writeU64(uint64(len(r.fields)))
 		for _, fid := range r.fields {
-			writeU64(uint64(fid))
+			bh.writeU64(uint64(fid))
 		}
-		writeU64(uint64(len(r.padFields)))
+		bh.writeU64(uint64(len(r.padFields)))
 		for _, isPad := range r.padFields {
-			writeBool(isPad)
+			bh.writeBool(isPad)
 		}
 	}
-	writeU64(uint64(len(c.Globals)))
+	bh.writeU64(uint64(len(c.Globals)))
 	for i := range c.Globals {
 		g := &c.Globals[i]
-		writeStr(g.Sym)
-		writeU64(uint64(g.TypeID))
-		writeU64(uint64(g.Linkage))
-		writeU64(uint64(g.Vis))
-		writeU64(uint64(g.TLSModel))
-		writeBool(g.ExternDecl)
-		writeU64(uint64(g.Align))
-		writeBool(g.Const)
-		writeStr(g.Section)
-		writeU64(uint64(len(g.Data)))
-		h.Write(g.Data)
-		writeU64(uint64(len(g.Relocs)))
+		bh.writeStr(g.Sym)
+		bh.writeU64(uint64(g.TypeID))
+		bh.writeU64(uint64(g.Linkage))
+		bh.writeU64(uint64(g.Vis))
+		bh.writeU64(uint64(g.TLSModel))
+		bh.writeBool(g.ExternDecl)
+		bh.writeU64(uint64(g.Align))
+		bh.writeBool(g.Const)
+		bh.writeStr(g.Section)
+		bh.writeU64(uint64(len(g.Data)))
+		bh.writeBytes(g.Data)
+		bh.writeU64(uint64(len(g.Relocs)))
 		for _, rel := range g.Relocs {
-			writeU64(uint64(rel.Offset))
-			writeStr(rel.Sym)
-			writeU64(uint64(rel.Addend))
-			writeU64(uint64(rel.Kind))
+			bh.writeU64(uint64(rel.Offset))
+			bh.writeStr(rel.Sym)
+			bh.writeU64(uint64(rel.Addend))
+			bh.writeU64(uint64(rel.Kind))
 		}
 	}
-	writeU64(uint64(len(c.Funcs)))
+	bh.writeU64(uint64(len(c.Funcs)))
 	for _, f := range c.Funcs {
-		writeStr(f.Spec.Sym)
-		writeU64(uint64(f.Spec.Linkage))
-		writeU64(uint64(f.Spec.Vis))
-		writeU64(uint64(f.Spec.Attr))
-		writeU64(uint64(f.Spec.Section.Kind))
-		writeU64(uint64(f.Spec.Section.Priority))
-		writeStr(f.Spec.Section.Name)
-		writeStr(f.Spec.Platform.WasmImportMod)
-		writeStr(f.Spec.Platform.WasmImportName)
-		writeStr(f.Spec.Platform.WasmExportName)
-		writeStr(f.Spec.Platform.TargetFeatures)
-		writeStr(f.Spec.Platform.Interrupt)
+		bh.writeStr(f.Spec.Sym)
+		bh.writeU64(uint64(f.Spec.Linkage))
+		bh.writeU64(uint64(f.Spec.Vis))
+		bh.writeU64(uint64(f.Spec.Attr))
+		bh.writeU64(uint64(f.Spec.Section.Kind))
+		bh.writeU64(uint64(f.Spec.Section.Priority))
+		bh.writeStr(f.Spec.Section.Name)
+		bh.writeStr(f.Spec.Platform.WasmImportMod)
+		bh.writeStr(f.Spec.Platform.WasmImportName)
+		bh.writeStr(f.Spec.Platform.WasmExportName)
+		bh.writeStr(f.Spec.Platform.TargetFeatures)
+		bh.writeStr(f.Spec.Platform.Interrupt)
 		writeFuncSig(f.Spec.Sig)
-		writeU64(uint64(f.NumBlocks()))
+		bh.writeU64(uint64(f.NumBlocks()))
 		for bi := range f.NumBlocks() {
 			b := f.Block(ssa.BlockID(bi))
-			writeU64(uint64(b.Kind()))
-			writeU64(uint64(b.NumValues()))
+			bh.writeU64(uint64(b.Kind()))
+			bh.writeU64(uint64(b.NumValues()))
 			for vi := range b.NumValues() {
 				v := f.Value(b.ValueID(vi))
-				writeU64(uint64(v.Op))
-				writeU64(uint64(v.TypeID))
-				writeU64(uint64(v.AuxInt))
-				writeStr(v.AuxSym)
-				writeU64(uint64(v.Flags))
+				bh.writeU64(uint64(v.Op))
+				bh.writeU64(uint64(v.TypeID))
+				bh.writeU64(uint64(v.AuxInt))
+				bh.writeStr(v.AuxSym)
+				bh.writeU64(uint64(v.Flags))
 				if c.Debug != nil {
-					writeU64(uint64(v.Loc.FileIdx))
-					writeU64(uint64(v.Loc.Line))
-					writeU64(uint64(v.Loc.Col))
-					writeU64(uint64(v.InlSite))
+					bh.writeU64(uint64(v.Loc.FileIdx))
+					bh.writeU64(uint64(v.Loc.Line))
+					bh.writeU64(uint64(v.Loc.Col))
+					bh.writeU64(uint64(v.InlSite))
 				}
-				writeU64(uint64(v.NumArgs()))
+				bh.writeU64(uint64(v.NumArgs()))
 				for ai := range v.NumArgs() {
-					writeU64(uint64(v.ArgID(ai)))
+					bh.writeU64(uint64(v.ArgID(ai)))
 				}
 			}
-			writeU64(uint64(b.NumControls()))
+			bh.writeU64(uint64(b.NumControls()))
 			for ci := range b.NumControls() {
-				writeU64(uint64(b.Control(ci)))
+				bh.writeU64(uint64(b.Control(ci)))
 			}
-			writeU64(uint64(b.NumSuccs()))
+			bh.writeU64(uint64(b.NumSuccs()))
 			for si := range b.NumSuccs() {
-				writeU64(uint64(b.Succ(si)))
+				bh.writeU64(uint64(b.Succ(si)))
 			}
-			writeU64(uint64(b.NumSwitchCases()))
+			bh.writeU64(uint64(b.NumSwitchCases()))
 			for ci := range b.NumSwitchCases() {
-				writeU64(uint64(b.SwitchCase(ci)))
+				bh.writeU64(uint64(b.SwitchCase(ci)))
 			}
 			if c.Debug != nil {
 				tl := b.TermLoc()
-				writeU64(uint64(tl.FileIdx))
-				writeU64(uint64(tl.Line))
-				writeU64(uint64(tl.Col))
-				writeU64(uint64(b.TermInlSite()))
+				bh.writeU64(uint64(tl.FileIdx))
+				bh.writeU64(uint64(tl.Line))
+				bh.writeU64(uint64(tl.Col))
+				bh.writeU64(uint64(b.TermInlSite()))
 			}
 		}
-		writeU64(uint64(len(f.callSigs)))
+		bh.writeU64(uint64(len(f.callSigs)))
 		if len(f.callSigs) > 0 {
 			ids := make([]ssa.ValueID, 0, len(f.callSigs))
 			for id := range f.callSigs {
@@ -163,89 +215,90 @@ func (c *CGU) ComputeHash() [32]byte {
 			slices.Sort(ids)
 			for _, id := range ids {
 				csig := f.callSigs[id]
-				writeU64(uint64(id))
+				bh.writeU64(uint64(id))
 				writeFuncSig(csig)
 			}
 		}
 	}
 	if c.Debug == nil {
-		writeU64(0)
+		bh.writeU64(0)
 	} else {
 		d := c.Debug
-		writeU64(1)
-		writeStr(d.Producer)
-		writeStr(d.UnitName)
-		writeStr(d.Triple)
-		writeStr(d.GOOS)
-		writeStr(d.GOARCH)
-		writeU64(uint64(d.AddrSize))
-		writeU64(uint64(d.DWARFVersion))
-		writeBool(d.SplitDWARF)
-		writeBool(d.UseDWARFEH)
-		writeU64(uint64(len(d.Files)))
+		bh.writeU64(1)
+		bh.writeStr(d.Producer)
+		bh.writeStr(d.UnitName)
+		bh.writeStr(d.Triple)
+		bh.writeStr(d.GOOS)
+		bh.writeStr(d.GOARCH)
+		bh.writeU64(uint64(d.AddrSize))
+		bh.writeU64(uint64(d.DWARFVersion))
+		bh.writeBool(d.SplitDWARF)
+		bh.writeBool(d.UseDWARFEH)
+		bh.writeU64(uint64(len(d.Files)))
 		for _, fpath := range d.Files {
-			writeStr(fpath)
+			bh.writeStr(fpath)
 		}
-		writeU64(uint64(len(d.Types)))
+		bh.writeU64(uint64(len(d.Types)))
 		for ti := range d.Types {
 			dt := &d.Types[ti]
-			writeU64(uint64(dt.Kind))
-			writeStr(dt.Name)
-			writeU64(uint64(dt.SizeBytes))
-			writeU64(uint64(dt.AlignBytes))
-			writeU64(uint64(dt.Encoding))
-			writeU64(uint64(dt.Elem))
-			writeU64(uint64(dt.Count))
-			writeU64(uint64(len(dt.Fields)))
+			bh.writeU64(uint64(dt.Kind))
+			bh.writeStr(dt.Name)
+			bh.writeU64(uint64(dt.SizeBytes))
+			bh.writeU64(uint64(dt.AlignBytes))
+			bh.writeU64(uint64(dt.Encoding))
+			bh.writeU64(uint64(dt.Elem))
+			bh.writeU64(uint64(dt.Count))
+			bh.writeU64(uint64(len(dt.Fields)))
 			for _, fld := range dt.Fields {
-				writeStr(fld.Name)
-				writeU64(uint64(fld.Type))
-				writeU64(uint64(fld.OffsetBytes))
+				bh.writeStr(fld.Name)
+				bh.writeU64(uint64(fld.Type))
+				bh.writeU64(uint64(fld.OffsetBytes))
 			}
 		}
-		writeU64(uint64(len(d.Subprograms)))
+		bh.writeU64(uint64(len(d.Subprograms)))
 		for i := range d.Subprograms {
 			sp := &d.Subprograms[i]
-			writeStr(sp.Sym)
-			writeStr(sp.Name)
-			writeStr(sp.LinkageName)
-			writeBool(sp.IsDefined)
-			writeBool(sp.IsArtificial)
-			writeBool(sp.UsesCoroFrame)
-			writeU64(uint64(sp.Loc.FileIdx))
-			writeU64(uint64(sp.Loc.Line))
-			writeU64(uint64(sp.Loc.Col))
-			writeU64(uint64(sp.Line))
-			writeU64(uint64(sp.RetDebugType))
-			writeU64(uint64(len(sp.Vars)))
+			bh.writeStr(sp.Sym)
+			bh.writeStr(sp.Name)
+			bh.writeStr(sp.LinkageName)
+			bh.writeBool(sp.IsDefined)
+			bh.writeBool(sp.IsArtificial)
+			bh.writeBool(sp.UsesCoroFrame)
+			bh.writeU64(uint64(sp.Loc.FileIdx))
+			bh.writeU64(uint64(sp.Loc.Line))
+			bh.writeU64(uint64(sp.Loc.Col))
+			bh.writeU64(uint64(sp.Line))
+			bh.writeU64(uint64(sp.RetDebugType))
+			bh.writeU64(uint64(len(sp.Vars)))
 			for _, dv := range sp.Vars {
-				writeStr(dv.Name)
-				writeU64(uint64(dv.TypeID))
-				writeU64(uint64(dv.DebugType))
-				writeU64(uint64(dv.ArgIdx))
-				writeU64(uint64(dv.Loc.FileIdx))
-				writeU64(uint64(dv.Loc.Line))
-				writeU64(uint64(dv.Loc.Col))
-				writeU64(uint64(dv.LocKind))
-				writeU64(uint64(dv.ValueID))
-				writeU64(uint64(dv.Offset))
+				bh.writeStr(dv.Name)
+				bh.writeU64(uint64(dv.TypeID))
+				bh.writeU64(uint64(dv.DebugType))
+				bh.writeU64(uint64(dv.ArgIdx))
+				bh.writeU64(uint64(dv.Loc.FileIdx))
+				bh.writeU64(uint64(dv.Loc.Line))
+				bh.writeU64(uint64(dv.Loc.Col))
+				bh.writeU64(uint64(dv.LocKind))
+				bh.writeU64(uint64(dv.ValueID))
+				bh.writeU64(uint64(dv.Offset))
 			}
-			writeU64(uint64(len(sp.InlSites)))
+			bh.writeU64(uint64(len(sp.InlSites)))
 			for _, inl := range sp.InlSites {
-				writeStr(inl.CalleeSym)
-				writeU64(uint64(inl.CalleeLoc.FileIdx))
-				writeU64(uint64(inl.CalleeLoc.Line))
-				writeU64(uint64(inl.CalleeLoc.Col))
-				writeU64(uint64(inl.CallLoc.FileIdx))
-				writeU64(uint64(inl.CallLoc.Line))
-				writeU64(uint64(inl.CallLoc.Col))
-				writeU64(uint64(inl.Parent))
-				writeU64(uint64(inl.CallVal))
-				writeU64(uint64(inl.Line))
+				bh.writeStr(inl.CalleeSym)
+				bh.writeU64(uint64(inl.CalleeLoc.FileIdx))
+				bh.writeU64(uint64(inl.CalleeLoc.Line))
+				bh.writeU64(uint64(inl.CalleeLoc.Col))
+				bh.writeU64(uint64(inl.CallLoc.FileIdx))
+				bh.writeU64(uint64(inl.CallLoc.Line))
+				bh.writeU64(uint64(inl.CallLoc.Col))
+				bh.writeU64(uint64(inl.Parent))
+				bh.writeU64(uint64(inl.CallVal))
+				bh.writeU64(uint64(inl.Line))
 			}
 		}
 	}
+	bh.flush()
 	var out [32]byte
-	h.Sum(out[:0])
+	bh.h.Sum(out[:0])
 	return out
 }

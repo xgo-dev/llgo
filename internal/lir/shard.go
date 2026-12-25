@@ -12,10 +12,10 @@ import (
 
 // Default thresholds for deterministic hybrid CGU sharding (Proposal 07 section 4).
 const (
-	DefaultTargetShardWeight = 98304 // Combined NumValues + NumBlocks target per shard
-	DefaultSoloFuncWeight    = 98304 // Single-unit weight threshold for dedicated solo shard
-	DefaultMaxShards         = 4     // Maximum hash-bucket shards (excluding data & solo shards)
-	DefaultMinFuncsToShard   = 128   // Small-package bypass when no oversized solo unit exists
+	DefaultTargetShardWeight = 32768 // Combined NumValues + NumBlocks target per shard
+	DefaultSoloFuncWeight    = 65536 // Single-unit weight threshold for dedicated solo shard
+	DefaultMaxShards         = 8     // Maximum hash-bucket shards (excluding data & solo shards)
+	DefaultMinFuncsToShard   = 48    // Small-package bypass when no oversized solo unit exists
 )
 
 // ShardOptions configures deterministic hybrid Stage 7 CGU sharding.
@@ -92,13 +92,16 @@ type rawShard struct {
 // ShardCGU deterministically partitions a verified package-level CGU into
 // standalone, independently verified shard CGUs using hybrid sharding:
 //  1. Coroutine pairs (F and F$resume) co-locate in one atomic unit.
-//  2. Oversized units (weight >= SoloFuncWeight) isolate into solo shards.
-//  3. Ordinary units map via FNV-1a(baseSym) % K into hash-bucket shards.
+//  2. Oversized units (weight >= SoloFuncWeight) isolate into <id>#solo.<sym>.
+//  3. Ordinary units map via FNV-1a(baseSym) % K into <id>#s0..#s{K-1}, where K
+//     depends only on coarse power-of-2 tiers of non-RTTI ordinary unit count.
 //  4. Single-shard private/internal globals co-locate with their sole code
-//     shard; shared/exported/reloc-referenced globals reside in <id>#data.
-//  5. Cross-shard local defs promote to LinkExternal+VisHidden (LinkOnceODR
-//     to LinkWeakODR) with matching Func declarations in referencing shards.
-//  6. Optional DWARF DebugInfo is filtered per shard (nil when empty).
+//     shard; shared/exported/reloc-referenced globals (including multi-shard
+//     TLS globals, paired with ExternDecl globals in referencing shards) reside
+//     in <id>#data.
+//  5. Cross-shard LinkInternal/LinkPrivate definitions promote to LinkExternal
+//     + VisHidden, and LinkOnceODR definitions promote to LinkWeakODR.
+//  6. Optional DWARF DebugInfo is filtered and remapped per shard (nil on #data).
 //
 // Small packages below threshold return []*CGU{cgu} zero-copy.
 func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
@@ -205,7 +208,16 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 
 	if len(ordinaryUnits) > 0 {
-		k := chooseBucketCount(len(ordinaryUnits), opts)
+		nRealOrdinary := 0
+		for _, u := range ordinaryUnits {
+			if !strings.HasPrefix(u.baseSym, "rtti.") {
+				nRealOrdinary++
+			}
+		}
+		if nRealOrdinary == 0 {
+			nRealOrdinary = len(ordinaryUnits)
+		}
+		k := chooseBucketCount(nRealOrdinary, opts)
 		bucketFuncs := make([][]*Func, k)
 		bucketWeights := make([]int, k)
 		for _, u := range ordinaryUnits {
@@ -281,21 +293,6 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 		localLink := g.Linkage == LinkPrivate || g.Linkage == LinkInternal
 		refs := globalRefShards[gi]
 
-		// Safety guard: cross-shard TLS globals require external thread_local decls;
-		// if a TLS global is referenced across multiple shards, fall back cleanly to single CGU.
-		if g.IsTLS() {
-			if len(refs) == 1 && !referencedByGlobal[gi] {
-				for soleShard := range refs {
-					shards[soleShard].globals = append(shards[soleShard].globals, gi)
-					globalToShard[g.Sym] = soleShard
-				}
-				continue
-			}
-			if len(refs) > 1 || (len(refs) == 1 && referencedByGlobal[gi]) {
-				return []*CGU{cgu}, nil
-			}
-		}
-
 		if localLink && !referencedByGlobal[gi] && len(refs) == 1 {
 			for soleShard := range refs {
 				shards[soleShard].globals = append(shards[soleShard].globals, gi)
@@ -356,6 +353,9 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			if owner, ok := globalToShard[sym]; ok {
 				if owner != sIdx {
 					promotedSym[sym] = true
+					if gi, ok := globalIdxBySym[sym]; ok && cgu.Globals[gi].IsTLS() {
+						shardNeedExtGlobal[sIdx][sym] = true
+					}
 				}
 				return
 			}
@@ -417,11 +417,24 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			}
 			slices.Sort(extSyms)
 			for _, sym := range extSyms {
-				g := cgu.Globals[extDeclGlobalBySym[sym]]
-				g.TypeID = tr.remap(g.TypeID)
-				g.Data = nil
-				g.Relocs = nil
-				sc.Globals = append(sc.Globals, g)
+				if gi, ok := extDeclGlobalBySym[sym]; ok {
+					g := cgu.Globals[gi]
+					g.TypeID = tr.remap(g.TypeID)
+					g.Data = nil
+					g.Relocs = nil
+					sc.Globals = append(sc.Globals, g)
+					continue
+				}
+				src := cgu.Globals[globalIdxBySym[sym]]
+				vis := src.Vis
+				if src.Linkage == LinkInternal || src.Linkage == LinkPrivate {
+					vis = VisHidden
+				}
+				sc.Globals = append(sc.Globals, Global{
+					Sym: src.Sym, TypeID: tr.remap(src.TypeID), Linkage: LinkExternal,
+					Vis: vis, TLSModel: src.TLSModel, ExternDecl: true,
+					Const: src.Const, Align: src.Align, Section: src.Section,
+				})
 			}
 		}
 
@@ -517,10 +530,12 @@ func chooseBucketCount(nOrdinary int, opts ShardOptions) int {
 	}
 	var k int
 	switch {
-	case nOrdinary < 256:
+	case nOrdinary < 128:
 		k = 2
-	default:
+	case nOrdinary < 384:
 		k = 4
+	default:
+		k = 8
 	}
 	if k > opts.MaxShards {
 		k = opts.MaxShards

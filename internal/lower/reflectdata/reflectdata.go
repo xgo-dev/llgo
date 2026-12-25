@@ -167,8 +167,22 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	return nil
 }
 
+func isCoroFrameType(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	if t.Kind() == goir.TypeStruct && strings.HasSuffix(t.Name(), "$frame") {
+		return true
+	}
+	if t.Kind() == goir.TypePointer && t.Name() == "" {
+		elem := t.Elem()
+		return elem.Valid() && elem.Kind() == goir.TypeStruct && strings.HasSuffix(elem.Name(), "$frame")
+	}
+	return false
+}
+
 func isDataType(t goir.Type) bool {
-	if !t.Valid() || !t.IsComplete() {
+	if !t.Valid() || !t.IsComplete() || isCoroFrameType(t) {
 		return false
 	}
 	k := t.Kind()

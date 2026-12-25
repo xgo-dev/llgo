@@ -344,9 +344,11 @@ func Apply(
 
 	// Rebuild postFn cleanly in one pass with hoisted TLS, shadow frame, slot spills,
 	// and balanced 2-operand gcPush*(tls, frame) / gcPop(tls, frame).
-	postFn := cgu.AddFunc(preFn.Spec)
+	// Use NewDetachedFunc so distinct fnIdx entries can run concurrently with zero
+	// mutation to cgu.Funcs's slice header while preserving deterministic order.
+	postFn := cgu.NewDetachedFunc(preFn.Spec)
+	postFn.Reserve(preFn.NumBlocks()+4, preFn.NumValues()+16, preFn.NumValues()*2)
 	cgu.Funcs[fnIdx] = postFn
-	cgu.Funcs = cgu.Funcs[:len(cgu.Funcs)-1]
 
 	nBlocks := preFn.NumBlocks()
 	newBlk := make([]ssa.BlockID, nBlocks)

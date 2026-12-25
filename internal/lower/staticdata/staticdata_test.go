@@ -328,3 +328,81 @@ func TestLowerDisableTLS(t *testing.T) {
 		t.Fatalf("expected TLSNone when DisableTLS=true, got %+v", gNoTLS)
 	}
 }
+
+func TestStaticdataElemCountInternalAndPreEncodedSliceAcrossTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wordSize int64
+		addrSize int64
+	}{
+		{"LP64", 8, 8},
+		{"Wasm32", 8, 4},
+		{"ILP32", 4, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := goir.NewPackage("example.com/comp", tc.wordSize, tc.addrSize)
+			u16T := pkg.AddBasicType(goir.TypeUint16)
+			sliceU16T := pkg.AddSliceType(u16T)
+			ptrU16T := pkg.AddPointerType(u16T)
+
+			arrG := goir.Global{
+				Sym:       "example.com/comp.$static.0",
+				TypeID:    u16T,
+				ElemCount: 3,
+				Internal:  true,
+			}
+			arrG.SetData([]byte{1, 0, 2, 0, 3, 0})
+			pkg.AddGlobal(arrG)
+
+			// Pre-encoded 3-word slice header relocating to the ElemCount backing global.
+			slData := make([]byte, 3*tc.wordSize)
+			if tc.wordSize == 8 {
+				binary.LittleEndian.PutUint64(slData[8:16], 3)
+				binary.LittleEndian.PutUint64(slData[16:24], 3)
+			} else {
+				binary.LittleEndian.PutUint32(slData[4:8], 3)
+				binary.LittleEndian.PutUint32(slData[8:12], 3)
+			}
+			slG := goir.Global{Sym: "example.com/comp.Items", TypeID: sliceU16T}
+			slG.SetData(slData)
+			slG.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: arrG.Sym}})
+			pkg.AddGlobal(slG)
+
+			ptrG := goir.Global{Sym: "example.com/comp.Second", TypeID: ptrU16T}
+			ptrG.SetData(make([]byte, tc.wordSize))
+			ptrG.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: arrG.Sym, Addend: 2}})
+			pkg.AddGlobal(ptrG)
+			pkg.Freeze()
+
+			cgu := lir.NewCGU("example.com/comp", tc.addrSize)
+			if err := staticdata.Lower(pkg, cgu, staticdata.Options{}); err != nil {
+				t.Fatalf("Lower(%s): %v", tc.name, err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify(%s): %v", tc.name, err)
+			}
+			lgArr := findGlobal(cgu, arrG.Sym)
+			if lgArr == nil || lgArr.Linkage != lir.LinkInternal || lgArr.Vis != lir.VisHidden || lgArr.Const {
+				t.Fatalf("backing array global mismatch: %+v", lgArr)
+			}
+			if gotSz := cgu.Type(lgArr.TypeID).Size(); gotSz != 6 {
+				t.Fatalf("backing array LIR type size = %d, want 6", gotSz)
+			}
+			lgSl := findGlobal(cgu, slG.Sym)
+			if lgSl == nil || len(lgSl.Relocs) != 1 || lgSl.Relocs[0].Sym != arrG.Sym {
+				t.Fatalf("pre-encoded slice global mismatch: %+v", lgSl)
+			}
+			if findGlobal(cgu, slG.Sym+"$slicedata") != nil {
+				t.Fatal("pre-encoded slice header must not synthesize duplicate $slicedata")
+			}
+		})
+	}
+
+	// Negative ElemCount must be rejected by staticdata.Lower.
+	pkgNeg := goir.NewPackage("example.com/neg", 8, 8)
+	u8T := pkgNeg.AddBasicType(goir.TypeUint8)
+	pkgNeg.AddGlobal(goir.Global{Sym: "example.com/neg.Bad", TypeID: u8T, ElemCount: -2})
+	if err := staticdata.Lower(pkgNeg, lir.NewCGU("example.com/neg", 8), staticdata.Options{}); err == nil {
+		t.Fatal("expected staticdata.Lower to reject negative ElemCount")
+	}
+}

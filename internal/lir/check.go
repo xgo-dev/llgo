@@ -212,8 +212,9 @@ func (c *CGU) Verify() error {
 		}
 	}
 
-	// 3. Validate functions.
+	// 3. Validate functions, reusing one ssa.Cache across the entire CGU.
 	seenFuncs := make(map[string]*Func, len(c.Funcs))
+	var domCache ssa.Cache
 	for i, f := range c.Funcs {
 		if f == nil {
 			return fmt.Errorf("lir: Funcs[%d] is nil", i)
@@ -228,7 +229,7 @@ func (c *CGU) Verify() error {
 			return fmt.Errorf("lir: duplicate func symbol %q", f.Spec.Sym)
 		}
 		seenFuncs[f.Spec.Sym] = f
-		if err := checkFunc(f); err != nil {
+		if err := checkFuncWithCache(f, &domCache); err != nil {
 			return err
 		}
 	}
@@ -398,6 +399,10 @@ func checkFuncSig(c *CGU, ctx string, sig FuncSig) error {
 }
 
 func checkFunc(f *Func) error {
+	return checkFuncWithCache(f, nil)
+}
+
+func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 	if f == nil {
 		return fmt.Errorf("lir: nil Func")
 	}
@@ -438,10 +443,15 @@ func checkFunc(f *Func) error {
 		block  ssa.BlockID
 		normal ssa.BlockID
 	}
-	unwindPreds := make([]int, nBlocks)
-	nonUnwindPreds := make([]int, nBlocks)
-	invokeDefs := make(map[ssa.ValueID]invokeDef)
-	seenParamIdx := make(map[int64]bool, len(f.Spec.Sig.Params))
+	var unwindPreds []int
+	var nonUnwindPreds []int
+	if nBlocks > 1 {
+		unwindPreds = make([]int, nBlocks)
+		nonUnwindPreds = make([]int, nBlocks)
+	}
+	var invokeDefs map[ssa.ValueID]invokeDef
+	var seenParamMask uint64
+	var seenParamIdx map[int64]bool
 
 	for bi := range nBlocks {
 		b := &f.blocks[bi]
@@ -493,10 +503,21 @@ func checkFunc(f *Func) error {
 				if v.AuxInt < 0 || v.AuxInt >= int64(len(f.Spec.Sig.Params)) {
 					return fmt.Errorf("lir: %s %s %s OpParam index %d out of range", f.Spec.Sym, bid, vid, v.AuxInt)
 				}
-				if seenParamIdx[v.AuxInt] {
-					return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.AuxInt)
+				if v.AuxInt < 64 {
+					bit := uint64(1) << uint(v.AuxInt)
+					if seenParamMask&bit != 0 {
+						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.AuxInt)
+					}
+					seenParamMask |= bit
+				} else {
+					if seenParamIdx == nil {
+						seenParamIdx = make(map[int64]bool)
+					}
+					if seenParamIdx[v.AuxInt] {
+						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.AuxInt)
+					}
+					seenParamIdx[v.AuxInt] = true
 				}
-				seenParamIdx[v.AuxInt] = true
 				if want := f.Spec.Sig.Params[v.AuxInt].TypeID; v.TypeID != want {
 					return fmt.Errorf("lir: %s %s %s OpParam[%d] TypeID %d != param TypeID %d", f.Spec.Sym, bid, vid, v.AuxInt, v.TypeID, want)
 				}
@@ -523,7 +544,7 @@ func checkFunc(f *Func) error {
 				return fmt.Errorf("lir: %s %s BlockPlain requires 0 controls, 1 succ, 0 cases (got %d/%d/%d)",
 					f.Spec.Sym, bid, len(b.controls), len(b.succs), len(b.swCases))
 			}
-			if uint64(b.succs[0]) < uint64(nBlocks) {
+			if uint64(b.succs[0]) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
 				nonUnwindPreds[b.succs[0]]++
 			}
 		case BlockIf:
@@ -535,7 +556,7 @@ func checkFunc(f *Func) error {
 				return fmt.Errorf("lir: %s %s BlockIf control %s must have type i1", f.Spec.Sym, bid, b.controls[0])
 			}
 			for _, s := range b.succs {
-				if uint64(s) < uint64(nBlocks) {
+				if uint64(s) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
 					nonUnwindPreds[s]++
 				}
 			}
@@ -555,7 +576,7 @@ func checkFunc(f *Func) error {
 				seenCases[cv] = struct{}{}
 			}
 			for _, s := range b.succs {
-				if uint64(s) < uint64(nBlocks) {
+				if uint64(s) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
 					nonUnwindPreds[s]++
 				}
 			}
@@ -576,8 +597,13 @@ func checkFunc(f *Func) error {
 			if uint64(normID) >= uint64(nBlocks) || uint64(unwindID) >= uint64(nBlocks) {
 				return fmt.Errorf("lir: %s %s BlockInvoke targets (%s, %s) out of range", f.Spec.Sym, bid, normID, unwindID)
 			}
-			nonUnwindPreds[normID]++
-			unwindPreds[unwindID]++
+			if len(nonUnwindPreds) > 0 {
+				nonUnwindPreds[normID]++
+				unwindPreds[unwindID]++
+			}
+			if invokeDefs == nil {
+				invokeDefs = make(map[ssa.ValueID]invokeDef)
+			}
 			invokeDefs[b.controls[0]] = invokeDef{block: bid, normal: normID}
 		case BlockRet:
 			if len(b.succs) != 0 || len(b.swCases) != 0 || len(b.controls) != len(f.Spec.Sig.Results) {
@@ -611,7 +637,7 @@ func checkFunc(f *Func) error {
 				break
 			}
 		}
-		if unwindPreds[bi] > 0 {
+		if len(unwindPreds) > 0 && unwindPreds[bi] > 0 {
 			if firstNonPhi != OpLandingPad {
 				return fmt.Errorf("lir: %s %s is a BlockInvoke unwind target but first non-Phi is %v, want OpLandingPad",
 					f.Spec.Sym, bid, firstNonPhi)
@@ -625,7 +651,13 @@ func checkFunc(f *Func) error {
 		}
 	}
 
-	dt := f.DomTree()
+	var dt *ssa.DomTree
+	if domCache != nil {
+		domCache.Reset()
+		dt = ssa.BuildDomTreeWithCache(f, domCache)
+	} else {
+		dt = f.DomTree()
+	}
 	if err := dt.VerifySSA(f); err != nil {
 		return err
 	}

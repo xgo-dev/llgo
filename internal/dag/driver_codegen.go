@@ -180,6 +180,7 @@ func (d *Driver) buildReachableCodegenActions(
 	prep *preparedBuild,
 	diskCache *DiskCache,
 	maxWorkers int,
+	codegenSem *prioritySem,
 	gcProf gc.Profile,
 	coroMode coro.Mode,
 	baseCodegenCfg [32]byte,
@@ -191,15 +192,8 @@ func (d *Driver) buildReachableCodegenActions(
 	actions := make([]Action, 0, len(prep.reachableOrder)*2)
 	irCompiler, _ := d.backend.(backend.IRCompiler)
 	workerCap := max(maxWorkers, 1)
-	codegenSem := make(chan struct{}, workerCap)
-
-	acquireCodegen := func(sCtx context.Context) (func(), error) {
-		select {
-		case codegenSem <- struct{}{}:
-			return func() { <-codegenSem }, nil
-		case <-sCtx.Done():
-			return nil, sCtx.Err()
-		}
+	if codegenSem == nil {
+		codegenSem = newPrioritySem(workerCap)
 	}
 
 	for i, pkgPath := range prep.reachableOrder {
@@ -208,7 +202,7 @@ func (d *Driver) buildReachableCodegenActions(
 		l2 := prep.l2ByPkg[pPath]
 		midTID := 10 + idx
 		cgTID := 100 + idx
-		estBytes := max(estimateGoIRBytes(l2.pkgSnapshot()), 1<<20)
+		estBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 
 		actions = append(actions, Action{
 			ID:       "midend:" + pPath,
@@ -323,13 +317,17 @@ func (d *Driver) buildReachableCodegenActions(
 					return err
 				}
 				pl := &plans[idx]
-				var tasks []func(context.Context) error
+				var tasks []weightedCodegenTask
+				addTask := func(weight int64, fn func(context.Context) error) {
+					tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
+				}
 
 				if len(pl.goShards) == 1 {
 					cgu := pl.goShards[0]
 					preKey := pl.preObjKey
 					cguKey := pl.goShardKeys[0]
-					tasks = append(tasks, func(tCtx context.Context) error {
+					taskWeight := max(int64(lir.ShardWeight(cgu)), 1)
+					addTask(taskWeight, func(tCtx context.Context) error {
 						if err := tCtx.Err(); err != nil {
 							return err
 						}
@@ -345,7 +343,7 @@ func (d *Driver) buildReachableCodegenActions(
 								counters.cacheHitCnt.Add(1)
 								return ref, nil
 							}
-							release, aerr := acquireCodegen(tCtx)
+							release, aerr := codegenSem.Acquire(tCtx, taskWeight)
 							if aerr != nil {
 								return ArtifactRef{}, aerr
 							}
@@ -385,7 +383,8 @@ func (d *Driver) buildReachableCodegenActions(
 						shardIdx := si
 						shardCGU := sc
 						shardKey := pl.goShardKeys[si]
-						tasks = append(tasks, func(tCtx context.Context) error {
+						taskWeight := max(int64(lir.ShardWeight(shardCGU)), 1)
+						addTask(taskWeight, func(tCtx context.Context) error {
 							if err := tCtx.Err(); err != nil {
 								return err
 							}
@@ -399,7 +398,7 @@ func (d *Driver) buildReachableCodegenActions(
 									counters.cacheHitCnt.Add(1)
 									return ref, nil
 								}
-								release, aerr := acquireCodegen(tCtx)
+								release, aerr := codegenSem.Acquire(tCtx, taskWeight)
 								if aerr != nil {
 									return ArtifactRef{}, aerr
 								}
@@ -442,7 +441,8 @@ func (d *Driver) buildReachableCodegenActions(
 						asmIdx := ai
 						asmFile := af
 						asmKey := pl.asmKeys[ai]
-						tasks = append(tasks, func(tCtx context.Context) error {
+						taskWeight := max(int64(len(asmFile.IR))*4, 1)
+						addTask(taskWeight, func(tCtx context.Context) error {
 							if err := tCtx.Err(); err != nil {
 								return err
 							}
@@ -456,7 +456,7 @@ func (d *Driver) buildReachableCodegenActions(
 									counters.cacheHitCnt.Add(1)
 									return ref, nil
 								}
-								release, aerr := acquireCodegen(tCtx)
+								release, aerr := codegenSem.Acquire(tCtx, taskWeight)
 								if aerr != nil {
 									return ArtifactRef{}, aerr
 								}
@@ -495,7 +495,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
-					if err := runBoundedTasks(sCtx, workerCap, tasks); err != nil {
+					if err := runBoundedTasks(sCtx, workerCap, sortWeightedTasks(tasks)); err != nil {
 						return err
 					}
 				}
@@ -526,6 +526,7 @@ func (d *Driver) compileReachableCGUs(
 	prep *preparedBuild,
 	diskCache *DiskCache,
 	sched *Scheduler,
+	codegenSem *prioritySem,
 	gcProf gc.Profile,
 	coroMode coro.Mode,
 	baseCodegenCfg [32]byte,
@@ -535,7 +536,7 @@ func (d *Driver) compileReachableCGUs(
 ) (map[string][]ArtifactRef, error) {
 	var counters codegenCounters
 	actions, plans := d.buildReachableCodegenActions(
-		cfg, prep, diskCache, sched.maxWorkers, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
+		cfg, prep, diskCache, sched.maxWorkers, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
 	)
 
 	if len(actions) > 0 {
@@ -664,6 +665,17 @@ func readAsmSources(node *packages.GraphNode, overlay map[string][]byte) ([]plan
 		})
 	}
 	return srcs, nil
+}
+
+func extractNodeAsmRefs(pkgPath string, node *packages.GraphNode, overlay map[string][]byte, aliases map[string]string) []string {
+	if node == nil || len(node.AsmFiles) == 0 {
+		return nil
+	}
+	srcs, err := readAsmSources(node, overlay)
+	if err != nil || len(srcs) == 0 {
+		return nil
+	}
+	return plan9asm.ExtractSymRefs(pkgPath, srcs, aliases)
 }
 
 func readAsmHeaders(node *packages.GraphNode, goTC *toolchain.GoToolchain, overlay map[string][]byte) map[string]string {

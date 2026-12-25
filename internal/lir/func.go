@@ -203,6 +203,19 @@ func (f *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 }
 func (f *Func) Verify() error { return checkFunc(f) }
 
+// Reserve pre-allocates block, value, and operand arena capacity for f when empty.
+func (f *Func) Reserve(nBlocks, nValues, nArgs int) {
+	if nBlocks > cap(f.blocks) {
+		f.blocks = slices.Grow(f.blocks, nBlocks-len(f.blocks))
+	}
+	if nValues > cap(f.values) {
+		f.values = slices.Grow(f.values, nValues-len(f.values))
+	}
+	if nArgs > cap(f.args) {
+		f.args = slices.Grow(f.args, nArgs-len(f.args))
+	}
+}
+
 // AddBlock appends a basic block to f and returns its BlockID.
 func (f *Func) AddBlock() ssa.BlockID {
 	id := ssa.BlockID(len(f.blocks))

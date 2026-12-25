@@ -11,9 +11,12 @@ import (
 )
 
 type staticInitEncoder struct {
-	b       *pkgBuilder
-	pending []Global
-	nextSeq int
+	b          *pkgBuilder
+	pending    []Global
+	nextSeq    int
+	needZerobs bool
+	u8TID      TypeID
+	hasU8TID   bool
 }
 
 func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type) ([]byte, []GlobalReloc, []Global, bool) {
@@ -26,6 +29,18 @@ func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Typ
 		return nil, nil, nil, false
 	}
 	b.staticInitCount = enc.nextSeq
+	if enc.needZerobs && !b.zerobaseEmitted {
+		b.zerobaseEmitted = true
+		zb := Global{
+			Sym:      b.pkg.PkgPath() + ".$zerobase",
+			TypeID:   enc.uint8TID(),
+			Const:    true,
+			Internal: true,
+			Align:    1,
+		}
+		zb.SetData([]byte{0})
+		enc.pending = append(enc.pending, zb)
+	}
 	return data, relocs, enc.pending, true
 }
 
@@ -35,12 +50,53 @@ func (e *staticInitEncoder) allocSym() string {
 	return sym
 }
 
+func (e *staticInitEncoder) uint8TID() TypeID {
+	if !e.hasU8TID {
+		e.u8TID = e.b.pkg.AddBasicType(TypeUint8)
+		e.hasU8TID = true
+	}
+	return e.u8TID
+}
+
+func (e *staticInitEncoder) zerobaseSym() string {
+	e.needZerobs = true
+	return e.b.pkg.PkgPath() + ".$zerobase"
+}
+
 func (e *staticInitEncoder) putWord(dst []byte, v uint64) {
 	if e.b.pkg.WordSize() == 8 {
 		binary.LittleEndian.PutUint64(dst, v)
 	} else {
 		binary.LittleEndian.PutUint32(dst, uint32(v))
 	}
+}
+
+func (e *staticInitEncoder) encodePtrComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type) ([]byte, []GlobalReloc, bool) {
+	ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer)
+	if !ok {
+		return nil, nil, false
+	}
+	elemGoT := ptrU.Elem()
+	elemTID := e.b.types.lower(elemGoT)
+	elemT := e.b.pkg.Type(elemTID)
+	if elemT.Size() <= 0 {
+		return nil, nil, false
+	}
+	elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
+	if !ok || int64(len(elemData)) != elemT.Size() {
+		return nil, nil, false
+	}
+	sym := e.allocSym()
+	bg := Global{
+		Sym:      sym,
+		TypeID:   elemTID,
+		Internal: true,
+		Align:    int32(max(elemT.Align(), 1)),
+	}
+	bg.SetData(elemData)
+	bg.SetRelocs(elemRelocs)
+	e.pending = append(e.pending, bg)
+	return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
 }
 
 func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
@@ -53,40 +109,61 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 	t := b.pkg.Type(tid)
 
 	if cl, ok := expr.(*ast.CompositeLit); ok {
+		// Elided pointer composite literal element (e.g. []*T{{...}}).
+		if t.Kind() == TypePointer {
+			return e.encodePtrComposite(cl, dstType, t)
+		}
 		return e.encodeComposite(cl, dstType, t, topLevel)
 	}
 
 	// &CompositeLit -> pointer to synthetic static backing global (e.g. unicode.RangeTable).
 	if ue, ok := expr.(*ast.UnaryExpr); ok && ue.Op == token.AND && t.Kind() == TypePointer {
-		if ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer); ok {
-			if cl, ok := ast.Unparen(ue.X).(*ast.CompositeLit); ok {
-				elemGoT := ptrU.Elem()
-				elemTID := b.types.lower(elemGoT)
-				elemT := b.pkg.Type(elemTID)
-				if elemT.Size() <= 0 {
-					return nil, nil, false
-				}
-				elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
-				if !ok || int64(len(elemData)) != elemT.Size() {
-					return nil, nil, false
-				}
-				sym := e.allocSym()
-				bg := Global{
-					Sym:      sym,
-					TypeID:   elemTID,
-					Internal: true,
-					Align:    int32(max(elemT.Align(), 1)),
-				}
-				bg.SetData(elemData)
-				bg.SetRelocs(elemRelocs)
-				e.pending = append(e.pending, bg)
-				return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
-			}
+		if cl, ok := ast.Unparen(ue.X).(*ast.CompositeLit); ok {
+			return e.encodePtrComposite(cl, dstType, t)
 		}
 	}
 
 	if data, relocs, ok := e.encodeAddrOrFunc(expr, t); ok {
 		return data, relocs, true
+	}
+
+	// Slice type conversions: []T(nil), []byte("..."), and []byte("").
+	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && t.Kind() == TypeSlice {
+		if funTV, ok := b.info.Types[call.Fun]; ok && funTV.IsType() {
+			if argTV, ok := b.info.Types[call.Args[0]]; ok {
+				if argTV.IsNil() {
+					if topLevel {
+						return nil, nil, true
+					}
+					return make([]byte, t.Size()), nil, true
+				}
+				if t.Elem().Kind() == TypeUint8 && argTV.Value != nil && argTV.Value.Kind() == constant.String {
+					s := constant.StringVal(argTV.Value)
+					ws := b.pkg.WordSize()
+					if len(s) == 0 {
+						return make([]byte, 3*ws), []GlobalReloc{{Offset: 0, Sym: e.zerobaseSym()}}, true
+					}
+					if topLevel {
+						return []byte(s), nil, true
+					}
+					sym := e.allocSym()
+					bg := Global{
+						Sym:       sym,
+						TypeID:    e.uint8TID(),
+						ElemCount: int64(len(s)),
+						Internal:  true,
+						Align:     1,
+					}
+					bg.SetData([]byte(s))
+					e.pending = append(e.pending, bg)
+					hdr := make([]byte, 3*ws)
+					e.putWord(hdr[ws:2*ws], uint64(len(s)))
+					e.putWord(hdr[2*ws:3*ws], uint64(len(s)))
+					return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
+				}
+			}
+		}
+		return nil, nil, false
 	}
 
 	tv, ok := b.info.Types[expr]
@@ -196,13 +273,13 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 		}
 		e.putWord(hdr[ws:2*ws], uint64(len(s)))
 		sym := e.allocSym()
-		u8 := b.pkg.AddBasicType(TypeUint8)
 		bg := Global{
-			Sym:      sym,
-			TypeID:   b.pkg.AddArrayType(u8, int64(len(s))),
-			Const:    true,
-			Internal: true,
-			Align:    1,
+			Sym:       sym,
+			TypeID:    e.uint8TID(),
+			ElemCount: int64(len(s)),
+			Const:     true,
+			Internal:  true,
+			Align:     1,
 		}
 		bg.SetData([]byte(s))
 		e.pending = append(e.pending, bg)
@@ -305,9 +382,9 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 }
 
 // encodeComposite folds pure-constant array, slice, and struct composite
-// literals (including nested static slices, strings, &CompositeLit tables,
-// and embedded interrupt vector tables) directly into static global byte
-// payloads and relocations, eliminating giant runtime init() functions.
+// literals (including empty []T{}, nested static slices, strings,
+// &CompositeLit tables, and embedded interrupt vector tables) directly into
+// static global byte payloads and relocations.
 func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	if cl == nil {
 		return nil, nil, false
@@ -367,7 +444,12 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 		elemGoT := slU.Elem()
 		elemT := t.Elem()
 		elemSz := elemT.Size()
-		if elemSz <= 0 || len(cl.Elts) == 0 {
+		ws := b.pkg.WordSize()
+		if len(cl.Elts) == 0 {
+			// Empty slice literal []T{} must be non-nil (ptr = &$zerobase, len = 0, cap = 0).
+			return make([]byte, 3*ws), []GlobalReloc{{Offset: 0, Sym: e.zerobaseSym()}}, true
+		}
+		if elemSz <= 0 {
 			return nil, nil, false
 		}
 		var maxLen int64
@@ -415,21 +497,23 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 			}
 			curIdx++
 		}
-		if topLevel {
-			return buf, relocs, true
+		// Keep legacy raw-bytes top-level slice format when pointer-free and reloc-free;
+		// pointer-bearing or reloc-bearing top-level slices use an explicit writable
+		// backing global so emitGlobalGCRoots registers their mutable elements.
+		if topLevel && !elemT.HasPointers() && len(relocs) == 0 {
+			return buf, nil, true
 		}
 		sym := e.allocSym()
-		arrTID := b.pkg.AddArrayType(elemT.ID(), maxLen)
 		bg := Global{
-			Sym:      sym,
-			TypeID:   arrTID,
-			Internal: true,
-			Align:    int32(max(elemT.Align(), 1)),
+			Sym:       sym,
+			TypeID:    elemT.ID(),
+			ElemCount: maxLen,
+			Internal:  true,
+			Align:     int32(max(elemT.Align(), 1)),
 		}
 		bg.SetData(buf)
 		bg.SetRelocs(relocs)
 		e.pending = append(e.pending, bg)
-		ws := b.pkg.WordSize()
 		hdr := make([]byte, 3*ws)
 		e.putWord(hdr[ws:2*ws], uint64(maxLen))
 		e.putWord(hdr[2*ws:3*ws], uint64(maxLen))

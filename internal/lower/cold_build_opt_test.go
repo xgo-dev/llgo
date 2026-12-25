@@ -1,0 +1,170 @@
+package lower_test
+
+import (
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+)
+
+func TestGlobalGCRootsStaticCompositeBacking(t *testing.T) {
+	const src = `package compgc
+
+type Range16 struct {
+	Lo, Hi, Stride uint16
+}
+
+type Holder struct {
+	Ranges []Range16
+	Label  string
+}
+
+var Names = []string{"alpha", "beta"}
+var Ranges = []Range16{{1, 2, 1}, {3, 4, 1}}
+var Box = &Holder{
+	Ranges: []Range16{{5, 6, 1}},
+	Label:  "ok",
+}
+`
+	gpkg, cgu := buildLowerFromGoSrc(t, "example.com/compgc", src, gc.ProfilePrecise)
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	if !lower.HasGlobalGCRoots(gpkg) {
+		t.Fatal("expected HasGlobalGCRoots == true")
+	}
+
+	var namesArrSym, boxBackingSym, boxRangesArrSym string
+	for i := range gpkg.NumGlobals() {
+		g := gpkg.Global(i)
+		switch g.Sym {
+		case "example.com/compgc.Names":
+			if g.RelocsLen() > 0 {
+				namesArrSym = g.Reloc(0).Sym
+			}
+		case "example.com/compgc.Box":
+			if g.RelocsLen() > 0 {
+				boxBackingSym = g.Reloc(0).Sym
+			}
+		}
+	}
+	if boxBackingSym != "" {
+		for i := range gpkg.NumGlobals() {
+			g := gpkg.Global(i)
+			if g.Sym == boxBackingSym && g.RelocsLen() > 0 {
+				boxRangesArrSym = g.Reloc(0).Sym
+			}
+		}
+	}
+	if namesArrSym == "" || boxBackingSym == "" || boxRangesArrSym == "" {
+		t.Fatalf("expected backing symbols for Names=%q Box=%q Box.Ranges=%q", namesArrSym, boxBackingSym, boxRangesArrSym)
+	}
+
+	var rootTable *lir.Global
+	for i := range cgu.Globals {
+		if cgu.Globals[i].Sym == "example.com/compgc.$gcRoots" {
+			rootTable = &cgu.Globals[i]
+			break
+		}
+	}
+	if rootTable == nil {
+		t.Fatal("missing example.com/compgc.$gcRoots")
+	}
+
+	entrySize := make(map[string]uint64, len(rootTable.Relocs))
+	for _, r := range rootTable.Relocs {
+		sz := binary.LittleEndian.Uint64(rootTable.Data[r.Offset+8 : r.Offset+16])
+		entrySize[r.Sym] = sz
+	}
+
+	if got := entrySize[namesArrSym]; got != 32 {
+		t.Fatalf("Names backing array %q GC root size = %d, want 32 (entries=%v)", namesArrSym, got, entrySize)
+	}
+	if got := entrySize[boxBackingSym]; got != 40 {
+		t.Fatalf("Box backing struct %q GC root size = %d, want 40 (entries=%v)", boxBackingSym, got, entrySize)
+	}
+	if _, found := entrySize[boxRangesArrSym]; found {
+		t.Fatalf("pointer-free Box.Ranges backing array %q must not be in $gcRoots", boxRangesArrSym)
+	}
+	const rangesBackingSym = "example.com/compgc.Ranges$slicedata"
+	foundRangesBacking := false
+	for i := range cgu.Globals {
+		if cgu.Globals[i].Sym == rangesBackingSym {
+			foundRangesBacking = true
+			break
+		}
+	}
+	if !foundRangesBacking {
+		t.Fatalf("missing expected LIR global %q (cannot vacuously verify $gcRoots exclusion)", rangesBackingSym)
+	}
+	if _, found := entrySize[rangesBackingSym]; found {
+		t.Fatalf("pointer-free %q backing array must not be in $gcRoots", rangesBackingSym)
+	}
+}
+
+func TestHugeLoopFreeInitMarksOptNone(t *testing.T) {
+	buildInitSrc := func(pkgName string, nOps int, addLoop bool) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "package %s\n\nvar sink int64\n\nfunc init() {\n\tacc := sink\n", pkgName)
+		for i := range nOps {
+			fmt.Fprintf(&sb, "\tacc = (acc + %d) ^ %d\n", i+1, (i%17)+3)
+		}
+		if addLoop {
+			sb.WriteString("\tfor i := int64(0); i < 10; i++ {\n\t\tacc += i\n\t}\n")
+		}
+		sb.WriteString("\tsink = acc\n}\n")
+		return sb.String()
+	}
+
+	_, hugeStraight := buildLowerFromGoSrc(t, "example.com/huge", buildInitSrc("huge", 400, false), gc.ProfilePrecise)
+	fnHuge := hugeStraight.Func("example.com/huge.init#1")
+	if fnHuge == nil || (fnHuge.Spec.Attr&lir.AttrOptNone) == 0 || (fnHuge.Spec.Attr&lir.AttrNoInline) == 0 {
+		t.Fatalf("huge loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnHuge)
+	}
+
+	_, smallStraight := buildLowerFromGoSrc(t, "example.com/small", buildInitSrc("small", 10, false), gc.ProfilePrecise)
+	fnSmall := smallStraight.Func("example.com/small.init#1")
+	if fnSmall == nil || (fnSmall.Spec.Attr&lir.AttrOptNone) != 0 {
+		t.Fatalf("small init must not set AttrOptNone, got fn=%v", fnSmall)
+	}
+
+	_, hugeLooped := buildLowerFromGoSrc(t, "example.com/looped", buildInitSrc("looped", 400, true), gc.ProfilePrecise)
+	fnLooped := hugeLooped.Func("example.com/looped.init#1")
+	if fnLooped == nil || (fnLooped.Spec.Attr&lir.AttrOptNone) != 0 {
+		t.Fatalf("init with loops must not set AttrOptNone, got fn=%v", fnLooped)
+	}
+}
+
+func TestParallelShadowLoweringDeterminism(t *testing.T) {
+	// Generate >= 64 pointer-rooting functions so lower.Run exercises the parallel
+	// Stage 6.4 worker pool and produces deterministic, verified LIR output.
+	var sb strings.Builder
+	sb.WriteString("package parshadow\n\n//go:noinline\nfunc sink(p *int) *int { return p }\n\n")
+	for i := range 70 {
+		fmt.Fprintf(&sb, "//go:noinline\nfunc F%02d(a, b *int) int {\n\tp := sink(a)\n\tq := sink(b)\n\treturn *p + *q + %d\n}\n", i, i)
+	}
+	src := sb.String()
+
+	_, cgu1 := buildLowerFromGoSrc(t, "example.com/parshadow", src, gc.ProfilePrecise)
+	_, cgu2 := buildLowerFromGoSrc(t, "example.com/parshadow", src, gc.ProfilePrecise)
+	if err := cgu1.Verify(); err != nil {
+		t.Fatalf("cgu1.Verify: %v", err)
+	}
+	if cgu1.Hash != cgu2.Hash {
+		t.Fatalf("parallel Stage 6.4 lowering hash non-deterministic: %x != %x", cgu1.Hash, cgu2.Hash)
+	}
+	for i := range 70 {
+		sym := fmt.Sprintf("example.com/parshadow.F%02d", i)
+		fn := cgu1.Func(sym)
+		if fn == nil {
+			t.Fatalf("missing %s", sym)
+		}
+		if err := verifyLIRShadowFrameBalance(fn, map[string]bool{"example.com/parshadow.sink": true}); err != nil {
+			t.Fatalf("%s shadow balance failed: %v", sym, err)
+		}
+	}
+}
