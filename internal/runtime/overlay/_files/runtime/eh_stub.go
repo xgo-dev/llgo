@@ -63,6 +63,12 @@ func gopanic(e any) {
 func gorecover() any { return nil }
 
 //go:nosplit
+func ehIsGoException(raw unsafe.Pointer) bool { _ = raw; return false }
+
+//go:nosplit
+func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) { _ = raw; osExit(2) }
+
+//go:nosplit
 func ehActivePanicPtr() unsafe.Pointer { return nil }
 
 //go:nosplit
