@@ -1,7 +1,6 @@
 package dag
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -189,20 +188,24 @@ func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 		}
 	}
 	l2.pkgMu.Lock()
-	raw := l2.rawSummaryBytes
+	rs := l2.rawSummary
 	l2Key := l2.l2Key
 	l2.pkgMu.Unlock()
-	if len(raw) == 0 && diskCache != nil {
-		raw, _ = loadDiskL2Summary(diskCache, l2Key)
+	if rs != nil {
+		return rs
 	}
-	if len(raw) == 0 {
+	if diskCache == nil {
 		return nil
 	}
-	var rs goir.RawSummary
-	if err := json.Unmarshal(raw, &rs); err != nil {
+	raw, ok := loadDiskL2Summary(diskCache, l2Key)
+	if !ok || len(raw) == 0 {
 		return nil
 	}
-	return &rs
+	decoded, err := goir.DecodeRawSummary(raw)
+	if err != nil {
+		return nil
+	}
+	return decoded
 }
 
 func reachableSummariesHaveZeroRuntimeInit(prepared *preparedBuild, diskCache *DiskCache) bool {

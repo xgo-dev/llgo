@@ -1,7 +1,7 @@
 package dag
 
 import (
-	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -161,13 +161,9 @@ func TestMinimalDirectMainEntryPlanning(t *testing.T) {
 	}
 
 	makePrep := func(mainSum *goir.RawSummary, extraPkgs []string, extraL2 map[string]*l2Entry, openWorld bool) *preparedBuild {
-		raw, err := json.Marshal(mainSum)
-		if err != nil {
-			t.Fatal(err)
-		}
 		sums := []*goir.RawSummary{mainSum}
 		l2ByPkg := map[string]*l2Entry{
-			"main": {pkgPath: "main", rawSummaryBytes: raw},
+			"main": {pkgPath: "main", rawSummary: mainSum},
 		}
 		reach := []string{"main"}
 		for _, p := range extraPkgs {
@@ -265,11 +261,30 @@ func TestMinimalDirectMainEntryPlanning(t *testing.T) {
 	if loadL2RawSummary(nil, nil) != nil {
 		t.Fatal("nil l2Entry must return nil summary")
 	}
-	if loadL2RawSummary(&l2Entry{pkgPath: "main", rawSummaryBytes: []byte("{bad json")}, nil) != nil {
-		t.Fatal("corrupt rawSummaryBytes must return nil summary")
-	}
 	if loadL2RawSummary(&l2Entry{pkgPath: "main"}, nil) != nil {
-		t.Fatal("empty rawSummaryBytes without diskCache must return nil summary")
+		t.Fatal("empty rawSummary without diskCache must return nil summary")
+	}
+	// Disk-cached binary RawSummary path (valid, corrupt, and miss):
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	validKey := [32]byte{1}
+	encoded, err := goir.EncodeRawSummary(fmtConstSum)
+	if err != nil {
+		t.Fatalf("EncodeRawSummary: %v", err)
+	}
+	saveDiskL2Summary(dc, validKey, encoded)
+	if got := loadL2RawSummary(&l2Entry{pkgPath: "main", l2Key: validKey}, dc); got == nil || got.PkgPath != "main" {
+		t.Fatalf("disk binary summary load = %+v, want main summary", got)
+	}
+	corruptKey := [32]byte{2}
+	saveDiskL2Summary(dc, corruptKey, []byte("{bad binary"))
+	if loadL2RawSummary(&l2Entry{pkgPath: "main", l2Key: corruptKey}, dc) != nil {
+		t.Fatal("corrupt disk summary must return nil")
+	}
+	if loadL2RawSummary(&l2Entry{pkgPath: "main", l2Key: [32]byte{3}}, dc) != nil {
+		t.Fatal("missing disk summary must return nil")
 	}
 	// In-memory pkg snapshot fast path:
 	inMemPkg := goir.NewPackage("main", 8, 8)
@@ -277,7 +292,7 @@ func TestMinimalDirectMainEntryPlanning(t *testing.T) {
 	inMemPkg.Freeze()
 	prepInMem := makePrep(fmtConstSum, nil, nil, false)
 	prepInMem.l2ByPkg["main"].pkg = inMemPkg
-	prepInMem.l2ByPkg["main"].rawSummaryBytes = nil
+	prepInMem.l2ByPkg["main"].rawSummary = nil
 	if !shouldUseMinimalDirectMain(prepInMem, nil, build.Config{}, false, false, false) {
 		t.Fatal("in-memory pkg snapshot with unsafe-only import must allow minimal entry")
 	}
@@ -292,7 +307,7 @@ func TestMinimalDirectMainEntryPlanning(t *testing.T) {
 	}
 	// Missing raw summary with unsafe-only UsesAlloc must fail closed (false):
 	prepMissing := makePrep(fmtConstSum, nil, nil, false)
-	prepMissing.l2ByPkg["main"].rawSummaryBytes = nil
+	prepMissing.l2ByPkg["main"].rawSummary = nil
 	if shouldUseMinimalDirectMain(prepMissing, nil, build.Config{}, false, false, false) {
 		t.Fatal("missing summary must fail closed and block minimal entry")
 	}
