@@ -376,8 +376,19 @@ func debugSetMaxStack(in int) int {
 	return prev
 }
 
+// debugSetPanicOnFault implements runtime/debug.SetPanicOnFault per goroutine.
+// Note: gp.panicOnFault (and the early-boot fallback rtPanicOnFault) records
+// the per-G flag for the runtime/debug API contract; the SIGSEGV/VEH
+// fault-to-panic handler that consults this flag is wired in the follow-up
+// fault-to-panic PR.
+//
 //go:linkname debugSetPanicOnFault runtime/debug.setPanicOnFault
 func debugSetPanicOnFault(enabled bool) bool {
+	if gp := rtCurrentG(); gp != nil {
+		prev := gp.panicOnFault
+		gp.panicOnFault = enabled
+		return prev
+	}
 	prev := rtPanicOnFault
 	rtPanicOnFault = enabled
 	return prev

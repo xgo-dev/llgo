@@ -400,3 +400,106 @@ func AssignWithDefer(m map[string]string, k, v string) (recovered bool) {
 		t.Fatalf("llvm.EmitIR: %v", err)
 	}
 }
+
+func TestLowerSwissMapIndirectElemUsesGenericHelpers(t *testing.T) {
+	src := `package mapindirect
+
+type HugeElem [200]byte
+type DirectMaxElem [128]byte
+
+func IndirectElemOps(k string, ki int, ku uint32, v HugeElem) (HugeElem, bool, HugeElem, HugeElem) {
+	ms := make(map[string]HugeElem)
+	ms[k] = v
+	s1 := ms[k]
+	s2, ok := ms[k]
+	delete(ms, k)
+
+	mi := make(map[int]HugeElem)
+	mi[ki] = v
+	i1 := mi[ki]
+	delete(mi, ki)
+
+	mu := make(map[uint32]HugeElem)
+	mu[ku] = v
+	u1 := mu[ku]
+	delete(mu, ku)
+	_ = u1
+
+	return s1, ok, s2, i1
+}
+
+func DirectMaxElemOps(k string, v DirectMaxElem) (DirectMaxElem, bool) {
+	ms := make(map[string]DirectMaxElem)
+	ms[k] = v
+	out, ok := ms[k]
+	delete(ms, k)
+	return out, ok
+}
+`
+	for _, tc := range []struct{ goos, goarch string }{
+		{"darwin", "arm64"},
+		{"linux", "386"},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve: %v", err)
+			}
+			pkg := buildMapPkg(t, spec, "example.com/mapindirect", src)
+			cgu, err := lower.Run(pkg, nil, lower.Options{
+				Target: spec,
+				GCCaps: gc.ProfilePrecise.Caps(),
+			})
+			if err != nil {
+				t.Fatalf("lower.Run: %v", err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify: %v", err)
+			}
+
+			fn := cgu.Func("example.com/mapindirect.IndirectElemOps")
+			if fn == nil {
+				t.Fatal("missing IndirectElemOps")
+			}
+			for _, bad := range []string{
+				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+				"runtime.mapassign_faststr", "runtime.mapdelete_faststr",
+				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+				"runtime.mapassign_fast64", "runtime.mapdelete_fast64",
+				"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+				"runtime.mapassign_fast32", "runtime.mapdelete_fast32",
+			} {
+				if got := len(findCallsBySym(fn, bad)); got != 0 {
+					t.Errorf("indirect-elem map (>128B) must not call %s, got %d", bad, got)
+				}
+			}
+			if got := len(findCallsBySym(fn, "runtime.mapassign")); got != 3 {
+				t.Errorf("expected 3 generic runtime.mapassign calls, got %d", got)
+			}
+			if got := len(findCallsBySym(fn, "runtime.mapaccess1")); got != 3 {
+				t.Errorf("expected 3 generic runtime.mapaccess1 calls, got %d", got)
+			}
+			if got := len(findCallsBySym(fn, "runtime.mapaccess2")); got != 1 {
+				t.Errorf("expected 1 generic runtime.mapaccess2 call, got %d", got)
+			}
+			if got := len(findCallsBySym(fn, "runtime.mapdelete")); got != 3 {
+				t.Errorf("expected 3 generic runtime.mapdelete calls, got %d", got)
+			}
+
+			// Boundary check: elem.Size() == 128 is still stored inline (direct) and keeps faststr.
+			fnDirect := cgu.Func("example.com/mapindirect.DirectMaxElemOps")
+			if fnDirect == nil {
+				t.Fatal("missing DirectMaxElemOps")
+			}
+			if got := len(findCallsBySym(fnDirect, "runtime.mapassign_faststr")); got != 1 {
+				t.Errorf("128B direct-elem map should use mapassign_faststr, got %d", got)
+			}
+			if got := len(findCallsBySym(fnDirect, "runtime.mapaccess2_faststr")); got != 1 {
+				t.Errorf("128B direct-elem map should use mapaccess2_faststr, got %d", got)
+			}
+			if got := len(findCallsBySym(fnDirect, "runtime.mapdelete_faststr")); got != 1 {
+				t.Errorf("128B direct-elem map should use mapdelete_faststr, got %d", got)
+			}
+		})
+	}
+}

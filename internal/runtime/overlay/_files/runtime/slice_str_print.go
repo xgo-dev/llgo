@@ -94,6 +94,40 @@ func panicSliceConvert(sliceLen, arrLen int) {
 
 func ehPayloadData(ex unsafe.Pointer) unsafe.Pointer { return ex }
 
+// Pre-boxed channel runtime errors raised via //go:nosplit ehRaisePanicVal so
+// Color 3 channel/select paths remain recoverable without allocating inside
+// //go:nosplit frames.
+var (
+	rtErrSendOnClosedChan any = plainError("send on closed channel")
+	rtErrCloseNilChan     any = plainError("close of nil channel")
+	rtErrCloseClosedChan  any = plainError("close of closed channel")
+	rtErrMakeChanSize     any = plainError("makechan: size out of range")
+)
+
+//go:noinline
+//go:nosplit
+func rtPanicSendClosed() {
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrSendOnClosedChan)))
+}
+
+//go:noinline
+//go:nosplit
+func rtPanicCloseNil() {
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrCloseNilChan)))
+}
+
+//go:noinline
+//go:nosplit
+func rtPanicCloseClosed() {
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrCloseClosedChan)))
+}
+
+//go:noinline
+//go:nosplit
+func rtPanicMakeChanSize() {
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrMakeChanSize)))
+}
+
 // --- Slices & Strings ---
 
 func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {

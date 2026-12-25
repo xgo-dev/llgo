@@ -646,7 +646,14 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 			}
 			ifnSym := e.methodIfaceCallSym(concreteT, m)
 			ifnOff = b.addIndirOff(ifnSym)
-			tfnOff = b.addIndirOff(m.sym)
+			tfnSym := m.sym
+			// Pointer types (*T) and synthetic *T descriptors (!concreteT.Valid())
+			// pass *T as receiver 0 in reflect.Type.Method(i).Func.Call, so promoted
+			// value-receiver methods must dispatch through the *T -> T unwrap thunk.
+			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
+				tfnSym = ifnSym
+			}
+			tfnOff = b.addIndirOff(tfnSym)
 		}
 		binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))

@@ -208,6 +208,7 @@ func runSinglePackageTest(
 	buildCfg := cfg
 	buildCfg.Mode = build.ModeExe
 	buildCfg.OutputPath = outPath
+	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
 	buildRes, buildErr := host.BuildWithGraph(ctx, buildCfg, testGraph)
 	if buildErr != nil {
 		if cfg.Test.Stdout != nil {
@@ -294,6 +295,13 @@ func runSinglePackageTest(
 		Output:      outBytes,
 		Diagnostics: buildRes.Diagnostics,
 	}, nil
+}
+
+func withTestBinaryLDFlags(ldflags []string) []string {
+	out := make([]string, 0, len(ldflags)+2)
+	out = append(out, "-X", "testing.testBinary=1")
+	out = append(out, ldflags...)
+	return out
 }
 
 func validateTestOptions(opts build.TestOptions) error {

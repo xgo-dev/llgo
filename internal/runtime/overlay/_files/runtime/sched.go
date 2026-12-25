@@ -205,6 +205,7 @@ type g struct {
 	isFuncVal        bool
 	inlineSudogInUse bool
 	inlineLeafInUse  bool
+	panicOnFault     bool
 	fn               unsafe.Pointer
 	arg              unsafe.Pointer
 	schedNext        *g
@@ -229,10 +230,11 @@ type schedState struct {
 }
 
 var (
-	rtSched     schedState
-	rtSchedLock rtMutex
-	rtGPoolLock rtMutex
-	rtNumG      uint64 = 1
+	rtSched             schedState
+	rtSchedLock         rtMutex
+	rtGPoolLock         rtMutex
+	rtNumG              uint64 = 1
+	rtGoroutinesCreated uint64 = 1
 )
 
 //go:nosplit
@@ -675,6 +677,17 @@ func rtMaybeStepNewG(gp *g) {
 	mp.inlineSpawnDepth--
 }
 
+//go:nosplit
+func rtIncNumG() {
+	if rtMultiM == 0 {
+		rtNumG++
+		rtGoroutinesCreated++
+	} else {
+		rtAtomicXadd64(&rtNumG, 1)
+		rtAtomicXadd64(&rtGoroutinesCreated, 1)
+	}
+}
+
 // newproc spawns a raw function pointer goroutine.
 //
 //go:nosplit
@@ -690,11 +703,7 @@ func newproc(fn, args unsafe.Pointer) {
 	gp.hasArg = args != nil
 	gp.isFuncVal = false
 	gp.status = gRunnable
-	if rtMultiM == 0 {
-		rtNumG++
-	} else {
-		rtAtomicXadd64(&rtNumG, 1)
-	}
+	rtIncNumG()
 	rtMaybeStepNewG(gp)
 }
 
@@ -713,11 +722,7 @@ func newprocFunc(f func()) {
 	gp.fn = fnPtr
 	gp.isFuncVal = true
 	gp.status = gRunnable
-	if rtMultiM == 0 {
-		rtNumG++
-	} else {
-		rtAtomicXadd64(&rtNumG, 1)
-	}
+	rtIncNumG()
 	rtMaybeStepNewG(gp)
 }
 

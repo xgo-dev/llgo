@@ -112,6 +112,7 @@ func IsNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
 		"runtime.ifaceHashValue",
 		"runtime.fsKeyEqual",
 		"runtime.godebugNotify",
+		"runtime.rtReadGodebugMetric",
 		"runtime.rtCallRawFn0",
 		"runtime.rtCallRawFn1",
 		"runtime.rtCallFuncVal0",

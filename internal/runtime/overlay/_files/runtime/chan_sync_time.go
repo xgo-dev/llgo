@@ -184,8 +184,8 @@ func leafChanSendResumeSlow(f *leafChanSendFrame, sg *sudog, retOut unsafe.Point
 	}
 	releaseInlineLeaf(sg, unsafe.Pointer(f), sz)
 	if wasClosed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
+		rtPanicSendClosed()
+		return coroDone
 	}
 	if retOut != nil {
 		*(*bool)(retOut) = true
@@ -405,8 +405,8 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 //go:nosplit
 func chansendFinish(closed bool, wakeG *g) bool {
 	if closed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
+		rtPanicSendClosed()
+		return false
 	}
 	if wakeG != nil {
 		goready(wakeG)
@@ -676,15 +676,15 @@ func chanAppendWake(batch *[64]*g, n *int, extra **g, gp *g) {
 //go:nosplit
 func closechan(chRaw unsafe.Pointer) {
 	if chRaw == nil {
-		rtFatalWrite("panic: close of nil channel\n")
-		osExit(2)
+		rtPanicCloseNil()
+		return
 	}
 	ch := (*rtChan)(chRaw)
 	ch.lock.lock()
 	if ch.closed {
 		ch.lock.unlock()
-		rtFatalWrite("panic: close of closed channel\n")
-		osExit(2)
+		rtPanicCloseClosed()
+		return
 	}
 	ch.closed = true
 	var wakeBatch [64]*g

@@ -534,6 +534,34 @@ func TestStdlibPackagesLoadWithTestsAndTestMainAssembly(t *testing.T) {
 	}
 }
 
+func TestTestBinaryLDFlagsInjection(t *testing.T) {
+	orig := []string{"-X", "example.com/app.Ver=1.0"}
+	got := withTestBinaryLDFlags(orig)
+	if len(orig) != 2 || orig[0] != "-X" || orig[1] != "example.com/app.Ver=1.0" {
+		t.Fatalf("withTestBinaryLDFlags mutated caller slice: %v", orig)
+	}
+	spec, err := build.ParseLDFlags(got)
+	if err != nil {
+		t.Fatalf("ParseLDFlags(%v): %v", got, err)
+	}
+	if spec.StringOverrides["testing.testBinary"] != "1" {
+		t.Fatalf("testing.testBinary = %q, want %q (flags=%v)", spec.StringOverrides["testing.testBinary"], "1", got)
+	}
+	if spec.StringOverrides["example.com/app.Ver"] != "1.0" {
+		t.Fatalf("example.com/app.Ver = %q, want %q", spec.StringOverrides["example.com/app.Ver"], "1.0")
+	}
+
+	// Explicit user override of testing.testBinary takes precedence.
+	custom := withTestBinaryLDFlags([]string{"-X", "testing.testBinary=0"})
+	spec2, err := build.ParseLDFlags(custom)
+	if err != nil {
+		t.Fatalf("ParseLDFlags(%v): %v", custom, err)
+	}
+	if spec2.StringOverrides["testing.testBinary"] != "0" {
+		t.Fatalf("user override testing.testBinary = %q, want 0", spec2.StringOverrides["testing.testBinary"])
+	}
+}
+
 func writeUnitFile(t *testing.T, dir, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(dir, filepath.FromSlash(rel))

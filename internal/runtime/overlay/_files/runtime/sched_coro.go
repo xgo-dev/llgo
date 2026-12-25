@@ -109,6 +109,17 @@ func GOMAXPROCS(n int) int {
 	return prev
 }
 
+func SetDefaultGOMAXPROCS() {
+	n := osNumCPU()
+	if n < 1 {
+		n = 1
+	}
+	if n > rtMaxP {
+		n = rtMaxP
+	}
+	GOMAXPROCS(n)
+}
+
 func NumGoroutine() int {
 	n := int(rtAtomicLoad64(&rtNumG))
 	if n < 1 {

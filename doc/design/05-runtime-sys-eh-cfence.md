@@ -40,7 +40,7 @@ NewGen pushes all high-level runtime logic into pure Go and shrinks platform glu
 - **`BeforeFork` vs. GC STW Deadlock Prevention**: Coordinates `syscall.forkLock` with cooperative GC STW (`rtGCBeforeFork` / `rtGCAfterFork` / `rtGCAfterForkChild`) so child processes forked via `os/exec` never deadlock holding a GC lock.
 - **`0 Hz` Event-Driven `os/signal`**: Signal handler writes 1 byte to a self-pipe; `os/signal.signal_recv` parks on the netpoller (zero 10 kHz polling, 0% idle CPU, preserving adaptive `sysmon` backoff).
 - **Hardware Fault Recovery (`sigpanic`)**: Converts `SIGSEGV`/`SIGBUS`/`SIGFPE` (Unix) and VEH faults (Windows) into recoverable Go runtime panics with exact fault-PC stack traces.
-- **`GODEBUG` Integration (`internal/godebug`)**: Reads initial `GODEBUG=...` from process env, hooks live updates (`os.Setenv("GODEBUG", ...)`), tracks non-default usage counters, and exports them to `runtime/metrics`.
+- **`GODEBUG` Integration (`internal/godebug`)**: Reads initial `GODEBUG=...` from process env, hooks live updates (`os.Setenv("GODEBUG", ...)`), registers live `IncNonDefault` callbacks via `internal/godebug.registerMetric`, and exports them to `runtime/metrics` (`/godebug/non-default-behavior/*:events`).
 - **`crypto/fips140`, `crypto/subtle`, `internal/chacha8rand`, `internal/cpu` Hooks**:
   - Lazy-seeded `runtime.rand` / `bootstrapRand` / `fastrand64` backed by unmodified GOROOT `internal/chacha8rand` (NEON/AVX2 assembly where available; dead-stripped cleanly when unused);
   - `crypto/fips140` indicator/bypass hooks, `crypto/internal/sysrand.fatal`, `crypto/subtle` hooks, and `runtime.getAuxv` / CPU HWCap detection feeding `internal/cpu` and Stage 4 FMV.
@@ -93,5 +93,5 @@ NewGen builds in the **per-call-site epoch-isolated unwind fence**:
 - **Live All-Goroutine / All-Thread Stack Capture (`runtime.Stack(buf, true)` & `GoroutineProfile`)**: Captures live stacks across both active worker threads (including ARM64 leaf-function `LR` recovery) and parked goroutines with accurate `waitReason` annotations and `pprof` goroutine labels.
 - **`runtime/pprof`, `runtime/metrics`, `runtime/trace` & `runtime/debug`**:
   - Async-signal-safe `SIGPROF` CPU profiling (zero `dladdr` in signal context), Poisson Heap (`MemProfile`), Block (`SetBlockProfileRate`), Mutex (`SetMutexProfileFraction`), and Goroutine profiles;
-  - Full `runtime/metrics` counters and histograms;
+  - `runtime/metrics` live scheduler, GC, heap, and memory counters (`/sched/*`, `/gc/cycles/{total,forced,automatic}`, `/gc/gogc`, `/gc/gomemlimit`, `/gc/heap/*`, `/memory/classes/*`) plus live `/godebug/non-default-behavior/*:events` callbacks; CPU/mutex timing classes (`/cpu/classes/*`, `/sync/mutex/wait/total`) and histogram buckets currently return lightweight zero placeholders;
   - `runtime/trace` hooks (`StartTrace`, `StopTrace`, `ReadTrace`), `runtime.SetCgoTraceback`, and `runtime/debug` (`SetMaxStack`, `SetMemoryLimit`, `FreeOSMemory`, `ReadBuildInfo`).

@@ -241,8 +241,7 @@ func mapaccess2(t, mRaw, key unsafe.Pointer) (unsafe.Pointer, bool) {
 
 func mapassign(t, mRaw, key unsafe.Pointer) unsafe.Pointer {
 	if mRaw == nil {
-		rtFatalWrite("panic: assignment to entry in nil map\n")
-		osExit(2)
+		gopanic(plainError("assignment to entry in nil map"))
 	}
 	mp := (*fsMap)(mRaw)
 	if mp.count == 0 && t != nil && mp.keyType == nil {
@@ -361,8 +360,7 @@ func mapaccess1_faststr(t, mRaw unsafe.Pointer, ky string) unsafe.Pointer {
 
 func mapassign_faststr(t, mRaw unsafe.Pointer, ky string) unsafe.Pointer {
 	if mRaw == nil {
-		rtFatalWrite("panic: assignment to entry in nil map\n")
-		osExit(2)
+		gopanic(plainError("assignment to entry in nil map"))
 	}
 	mp := (*fsMap)(mRaw)
 	if mp.count == 0 && t != nil && mp.keyType == nil {

@@ -114,214 +114,20 @@ func (fl *funcLowerer) lowerDeclStmt(s *ast.DeclStmt) {
 			}
 			continue
 		}
+		dstTypes := make([]gotypes.Type, len(vs.Values))
+		for i := range vs.Values {
+			if i < len(vars) && vars[i] != nil {
+				dstTypes[i] = fl.substType(vars[i].Type())
+			}
+		}
+		vals, _ := fl.lowerExprListOrdered(vs.Values, dstTypes)
 		for i, rhs := range vs.Values {
 			if i >= len(vars) || vars[i] == nil {
-				_ = fl.lowerExpr(rhs)
 				continue
 			}
-			val := fl.lowerExprAs(rhs, fl.substType(vars[i].Type()))
-			fl.emitStore(ptrs[i], val, rhs.Pos())
+			fl.emitStore(ptrs[i], vals[i], rhs.Pos())
 		}
 	}
-}
-
-type lhsTarget struct {
-	blank   bool
-	isMap   bool
-	mapVal  int
-	keyVal  int
-	addrVal int
-	dstType gotypes.Type
-}
-
-func (fl *funcLowerer) prepareLHSTarget(lhs ast.Expr, isDefine bool) lhsTarget {
-	lhs = ast.Unparen(lhs)
-	if id, ok := lhs.(*ast.Ident); ok && id.Name == "_" {
-		return lhsTarget{blank: true}
-	}
-	if isDefine {
-		if id, ok := lhs.(*ast.Ident); ok {
-			if v, ok := fl.b.info.Defs[id].(*gotypes.Var); ok && v != nil {
-				vt := fl.substType(v.Type())
-				tid := fl.b.types.lower(vt)
-				ptr := fl.allocLocalVar(v, tid, vt, false)
-				return lhsTarget{addrVal: ptr, dstType: vt}
-			}
-			if v, ok := fl.b.info.Uses[id].(*gotypes.Var); ok && v != nil {
-				return lhsTarget{addrVal: fl.varAddr(v, id.Pos()), dstType: fl.substType(v.Type())}
-			}
-		}
-	}
-	if idx, ok := lhs.(*ast.IndexExpr); ok {
-		baseT := fl.exprConcreteType(idx.X)
-		if mt, isMap := gotypes.Unalias(baseT).Underlying().(*gotypes.Map); isMap {
-			mVal := fl.lowerExpr(idx.X)
-			kVal := fl.lowerExprAs(idx.Index, fl.substType(mt.Key()))
-			return lhsTarget{
-				isMap:   true,
-				mapVal:  mVal,
-				keyVal:  kVal,
-				dstType: fl.substType(mt.Elem()),
-			}
-		}
-	}
-	dstT := fl.exprConcreteType(lhs)
-	addr := fl.lowerAddr(lhs)
-	return lhsTarget{addrVal: addr, dstType: dstT}
-}
-
-func (fl *funcLowerer) storeTarget(tgt lhsTarget, val int, srcType gotypes.Type, pos token.Pos) {
-	if tgt.blank {
-		return
-	}
-	conv := fl.emitAssignConvert(val, srcType, tgt.dstType, pos)
-	if tgt.isMap {
-		fl.emitMemTuple(OpMapAssign, 0, 0, 0, 0, nil, pos, tgt.mapVal, tgt.keyVal, conv)
-		return
-	}
-	fl.emitStore(tgt.addrVal, conv, pos)
-}
-
-func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
-	// Compound assignments: +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=, &^=.
-	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
-		fl.lowerCompoundAssign(s)
-		return
-	}
-
-	isDefine := s.Tok == token.DEFINE
-
-	// Phase 1: Evaluate all LHS targets (addresses/map keys) left-to-right before RHS stores.
-	targets := make([]lhsTarget, len(s.Lhs))
-	for i, lhs := range s.Lhs {
-		targets[i] = fl.prepareLHSTarget(lhs, isDefine)
-	}
-
-	// Phase 2: Evaluate all RHS values into temporaries (ensures `a, b = b, a` works).
-	if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
-		vals := fl.lowerMultiExpr(s.Rhs[0], len(s.Lhs))
-		for i, tgt := range targets {
-			if tgt.blank || i >= len(vals) {
-				continue
-			}
-			srcT := fl.tupleElemType(s.Rhs[0], i)
-			if _, isMap := ast.Unparen(s.Rhs[0]).(*ast.IndexExpr); isMap && i == 1 {
-				srcT = gotypes.Typ[gotypes.Bool]
-			} else if _, isTA := ast.Unparen(s.Rhs[0]).(*ast.TypeAssertExpr); isTA && i == 1 {
-				srcT = gotypes.Typ[gotypes.Bool]
-			} else if u, isUn := ast.Unparen(s.Rhs[0]).(*ast.UnaryExpr); isUn && u.Op == token.ARROW && i == 1 {
-				srcT = gotypes.Typ[gotypes.Bool]
-			}
-			fl.storeTarget(tgt, vals[i], srcT, s.Pos())
-		}
-		return
-	}
-
-	rhsVals := make([]int, len(s.Rhs))
-	rhsTypes := make([]gotypes.Type, len(s.Rhs))
-	for i, rhs := range s.Rhs {
-		if i < len(targets) && !targets[i].blank && targets[i].dstType != nil {
-			rhsVals[i] = fl.lowerExprAs(rhs, targets[i].dstType)
-			rhsTypes[i] = targets[i].dstType
-		} else {
-			rhsVals[i] = fl.lowerExpr(rhs)
-			rhsTypes[i] = fl.exprConcreteType(rhs)
-		}
-	}
-
-	// Phase 3: Commit all stores.
-	for i, tgt := range targets {
-		if tgt.blank || i >= len(rhsVals) {
-			continue
-		}
-		fl.storeTarget(tgt, rhsVals[i], rhsTypes[i], s.Pos())
-	}
-}
-
-func (fl *funcLowerer) lowerCompoundAssign(s *ast.AssignStmt) {
-	tgt := fl.prepareLHSTarget(s.Lhs[0], false)
-	dstTID := fl.b.types.lower(tgt.dstType)
-
-	var oldVal int
-	if tgt.isMap {
-		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
-		oldVal = res[0]
-	} else {
-		oldVal = fl.emitLoad(dstTID, tgt.addrVal, s.Pos())
-	}
-
-	binTok := compoundToBinaryToken(s.Tok)
-	var rhsVal int
-	if binTok == token.SHL || binTok == token.SHR {
-		rhsVal = fl.lowerShiftCount(s.Rhs[0])
-	} else {
-		rhsVal = fl.lowerExprAs(s.Rhs[0], tgt.dstType)
-	}
-
-	var newVal int
-	if binTok == token.ADD && fl.b.pkg.Type(dstTID).Kind() == TypeString {
-		res, _ := fl.emitMemTuple(OpStringConcat, 0, 0, 0, 0, []TypeID{dstTID}, s.Pos(), oldVal, rhsVal)
-		newVal = res[0]
-	} else {
-		newVal = fl.emit(irVal{
-			op:     binaryTokenToOp(binTok),
-			typeID: dstTID,
-			args:   []int{oldVal, rhsVal},
-			pos:    s.Pos(),
-			slotID: -1,
-		})
-	}
-	fl.storeTarget(tgt, newVal, tgt.dstType, s.Pos())
-}
-
-func compoundToBinaryToken(tok token.Token) token.Token {
-	switch tok {
-	case token.ADD_ASSIGN:
-		return token.ADD
-	case token.SUB_ASSIGN:
-		return token.SUB
-	case token.MUL_ASSIGN:
-		return token.MUL
-	case token.QUO_ASSIGN:
-		return token.QUO
-	case token.REM_ASSIGN:
-		return token.REM
-	case token.AND_ASSIGN:
-		return token.AND
-	case token.OR_ASSIGN:
-		return token.OR
-	case token.XOR_ASSIGN:
-		return token.XOR
-	case token.SHL_ASSIGN:
-		return token.SHL
-	case token.SHR_ASSIGN:
-		return token.SHR
-	case token.AND_NOT_ASSIGN:
-		return token.AND_NOT
-	default:
-		return token.ADD
-	}
-}
-
-func (fl *funcLowerer) lowerIncDecStmt(s *ast.IncDecStmt) {
-	tgt := fl.prepareLHSTarget(s.X, false)
-	dstTID := fl.b.types.lower(tgt.dstType)
-
-	var oldVal int
-	if tgt.isMap {
-		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
-		oldVal = res[0]
-	} else {
-		oldVal = fl.emitLoad(dstTID, tgt.addrVal, s.Pos())
-	}
-
-	one := fl.emitConstant(constant.MakeInt64(1), tgt.dstType, s.Pos())
-	op := OpAdd
-	if s.Tok == token.DEC {
-		op = OpSub
-	}
-	newVal := fl.emit(irVal{op: op, typeID: dstTID, args: []int{oldVal, one}, pos: s.Pos(), slotID: -1})
-	fl.storeTarget(tgt, newVal, tgt.dstType, s.Pos())
 }
 
 func (fl *funcLowerer) lowerIfStmt(s *ast.IfStmt) {
@@ -677,11 +483,11 @@ func (fl *funcLowerer) lowerReturnStmt(s *ast.ReturnStmt) {
 			vals[i] = fl.emitAssignConvert(raw[i], srcT, dstT, s.Pos())
 		}
 	} else {
-		vals = make([]int, nRes)
+		dstTypes := make([]gotypes.Type, nRes)
 		for i := range nRes {
-			dstT := fl.substType(sigResults.At(i).Type())
-			vals[i] = fl.lowerExprAs(s.Results[i], dstT)
+			dstTypes[i] = fl.substType(sigResults.At(i).Type())
 		}
+		vals, _ = fl.lowerExprListOrdered(s.Results[:nRes], dstTypes)
 	}
 
 	if fl.hasDefer {

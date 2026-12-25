@@ -20,20 +20,21 @@ const (
 var (
 	// Frequently updated allocation counters (isolated on their own cache line
 	// from read-mostly GC control state to avoid cross-core false sharing).
-	gcLiveBytes    uint64 // Live allocated heap bytes
-	gcTotalAlloc   uint64 // Cumulative allocated bytes
-	gcTotalAllocs  uint64 // Cumulative allocated objects
-	_gcCounterPad  [128]byte
-	gcFreedObjects uint64 // Cumulative reclaimed objects
-	gcNumCycles    uint64 // Completed GC cycles
-	gcOSHeapBytes  uint64 // Mapped OS bytes across active GC spans
-	gcLiveSpans    uint64 // Active small + large spans
-	gcFreedSpans   uint64 // Cumulative empty spans reclaimed
-	gcNextTarget   uint64 // Next automatic GC trigger threshold in bytes
-	gcPercentVal   int64
-	gcPercentSet   bool
-	gcInProgress   uint32
-	gcDeadSpans    *gcSpan
+	gcLiveBytes       uint64 // Live allocated heap bytes
+	gcTotalAlloc      uint64 // Cumulative allocated bytes
+	gcTotalAllocs     uint64 // Cumulative allocated objects
+	_gcCounterPad     [128]byte
+	gcFreedObjects    uint64 // Cumulative reclaimed objects
+	gcNumCycles       uint64 // Completed GC cycles
+	gcNumForcedCycles uint64 // Completed forced GC cycles (runtime.GC / debug.FreeOSMemory)
+	gcOSHeapBytes     uint64 // Mapped OS bytes across active GC spans
+	gcLiveSpans       uint64 // Active small + large spans
+	gcFreedSpans      uint64 // Cumulative empty spans reclaimed
+	gcNextTarget      uint64 // Next automatic GC trigger threshold in bytes
+	gcPercentVal      int64
+	gcPercentSet      bool
+	gcInProgress      uint32
+	gcDeadSpans       *gcSpan
 )
 
 //go:nosplit
@@ -522,6 +523,11 @@ func rtGCBeginMark() {
 //
 //go:nosplit
 func rtGCEndMarkAndSweep() {
+	rtGCEndMarkAndSweepImpl(false)
+}
+
+//go:nosplit
+func rtGCEndMarkAndSweepImpl(forced bool) {
 	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
 		return
 	}
@@ -532,6 +538,9 @@ func rtGCEndMarkAndSweep() {
 	extraMarks := gcMarkDetachExtraChunks()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcNumCycles++
+	if forced {
+		rtAtomicXadd64(&gcNumForcedCycles, 1)
+	}
 	gcUpdateTrigger()
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 	gcMarkFreeDetachedChunks(extraMarks)
@@ -567,7 +576,7 @@ func gcCollectImpl(fromExplicit bool) {
 				gTLS.closureCtx = prevCtx
 			}
 			rtGCBeginMarkLocked()
-			rtGCEndMarkAndSweep()
+			rtGCEndMarkAndSweepImpl(fromExplicit)
 			gcScheduleFinalizers()
 			return
 		} else {
@@ -611,6 +620,9 @@ func gcCollectImpl(fromExplicit bool) {
 	extraMarks := gcMarkDetachExtraChunks()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcNumCycles++
+	if fromExplicit {
+		rtAtomicXadd64(&gcNumForcedCycles, 1)
+	}
 	gcUpdateTrigger()
 
 	gcStartTheWorld(self)

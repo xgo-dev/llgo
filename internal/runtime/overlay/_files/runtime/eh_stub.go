@@ -35,11 +35,9 @@ func ehUnwindResume(ex unsafe.Pointer) {
 	osExit(2)
 }
 
-func gopanic(e any) {
-	if e == nil {
-		e = new(PanicNilError)
-	}
-	ef := *(*efaceWord)(unsafe.Pointer(&e))
+//go:noinline
+//go:nosplit
+func ehRaisePanicVal(ef efaceWord) {
 	rtFatalWrite("panic: ")
 	if ef.typ != nil {
 		rt := (*rtABIType)(ef.typ)
@@ -58,6 +56,13 @@ func gopanic(e any) {
 	}
 	rtFatalWrite("\n")
 	osExit(2)
+}
+
+func gopanic(e any) {
+	if e == nil {
+		e = new(PanicNilError)
+	}
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
 func gorecover() any { return nil }
