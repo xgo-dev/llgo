@@ -5,8 +5,9 @@ package runtime
 import "unsafe"
 
 // POSIX external C thread cleanup hook via pthread_key_create +
-// pthread_setspecific. Registers rtExtThreadDestructor once so exiting foreign
-// C threads detach and recycle their unmanaged mState with zero memory leaks.
+// pthread_setspecific. Registers rtExtThreadDestructor once before publishing
+// an external mState's TLS pointer into rtAllM; returns false on any failure
+// so rtAttachForeignM fails closed instead of risking a dangling mp.tls scan.
 
 const (
 	gcExtKeyUninit uint32 = 0
@@ -30,9 +31,9 @@ func posixPthreadKeyCreate(key *uintptr, dtor unsafe.Pointer) int32
 func posixPthreadSetSpecific(key uintptr, val unsafe.Pointer) int32
 
 //go:nosplit
-func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) {
+func rtRegisterExtThreadExitHook(mpRaw unsafe.Pointer) bool {
 	if mpRaw == nil {
-		return
+		return false
 	}
 	st := rtAtomicLoadSeq32(&gcExtKeyState)
 	if st == gcExtKeyUninit {
@@ -49,7 +50,8 @@ func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) {
 		}
 		gcExtKeyLock.unlock()
 	}
-	if st == gcExtKeyReady {
-		_ = posixPthreadSetSpecific(gcExtPosixKey, mpRaw)
+	if st != gcExtKeyReady {
+		return false
 	}
+	return posixPthreadSetSpecific(gcExtPosixKey, mpRaw) == 0
 }

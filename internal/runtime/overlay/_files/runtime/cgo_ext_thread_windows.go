@@ -5,8 +5,9 @@ package runtime
 import "unsafe"
 
 // Windows x64 external C thread cleanup hook via Win32 FlsAlloc + FlsSetValue
-// (kernel32.dll). Registers rtExtThreadDestructor so exiting foreign Win32
-// threads detach and recycle their unmanaged mState cleanly.
+// (kernel32.dll). Registers rtExtThreadDestructor before publishing an external
+// mState's TLS pointer into rtAllM; returns false on any failure so
+// rtAttachForeignM fails closed instead of risking a dangling mp.tls scan.
 
 const (
 	gcExtFlsUninit  uint32 = 0
@@ -30,9 +31,9 @@ func winFlsAlloc(cb unsafe.Pointer) uint32
 func winFlsSetValue(idx uint32, val unsafe.Pointer) int32
 
 //go:nosplit
-func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) {
+func rtRegisterExtThreadExitHook(mpRaw unsafe.Pointer) bool {
 	if mpRaw == nil {
-		return
+		return false
 	}
 	st := rtAtomicLoadSeq32(&gcExtKeyState)
 	if st == gcExtFlsUninit {
@@ -40,10 +41,13 @@ func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) {
 		st = rtAtomicLoadSeq32(&gcExtKeyState)
 		if st == gcExtFlsUninit {
 			dtor := rtExtThreadDtorCodePtr()
-			idx := winFlsAlloc(dtor)
-			if dtor != nil && idx != winFlsOutOfIdxs {
-				gcExtWinFls = idx
-				st = gcExtFlsReady
+			if dtor != nil {
+				if idx := winFlsAlloc(dtor); idx != winFlsOutOfIdxs {
+					gcExtWinFls = idx
+					st = gcExtFlsReady
+				} else {
+					st = gcExtFlsFailed
+				}
 			} else {
 				st = gcExtFlsFailed
 			}
@@ -51,7 +55,8 @@ func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) {
 		}
 		gcExtKeyLock.unlock()
 	}
-	if st == gcExtFlsReady {
-		_ = winFlsSetValue(gcExtWinFls, mpRaw)
+	if st != gcExtFlsReady {
+		return false
 	}
+	return winFlsSetValue(gcExtWinFls, mpRaw) != 0
 }

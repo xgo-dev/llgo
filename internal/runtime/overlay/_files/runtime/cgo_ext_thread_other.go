@@ -4,8 +4,13 @@ package runtime
 
 import "unsafe"
 
-// Fallback external-thread cleanup registration for single-threaded Wasm,
-// bare-metal embedded, and non-amd64 Windows targets.
+// Fallback external-thread cleanup hook for Wasm, bare-metal embedded, and
+// non-amd64 Windows targets. Returns true only on single-threaded substrates
+// where foreign OS threads cannot exist, and fails closed on multi-threaded
+// targets lacking an OS thread-exit destructor hook.
 
 //go:nosplit
-func rtExtThreadRegisterKey(mpRaw unsafe.Pointer) { _ = mpRaw }
+func rtRegisterExtThreadExitHook(mpRaw unsafe.Pointer) bool {
+	_ = mpRaw
+	return !osSupportsThreads()
+}

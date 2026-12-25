@@ -5,17 +5,18 @@ package runtime
 import "unsafe"
 
 // Go 1.21+ runtime.Pinner backed by a lock-safe, reference-counted unmanaged
-// open-addressed strong-root pin table (gcPinTable).
+// hash index + dense live-root array (gcPinTable / gcPinLive).
 //
 // All package globals are prefixed with `gcPin` so Stage 6's isGCTrackedGlobal
 // excludes unmanaged metadata from automatic scanning; instead, gcScanPinnedRoots
-// shades every pinned object base during STW mark so pinned Go heap objects
-// stay unconditionally alive and unmoved across arbitrary GC cycles until
-// Pinner.Unpin decrements their pin count to zero.
+// iterates strictly over the dense live array in O(live pins) during STW mark.
+// Both the hash index and dense live array shrink and return OS pages outside
+// gcPinLock after a pin burst drops back down.
 
 const (
 	pinnerRefStoreSize = 5
 	gcPinBootCap       = 128 // Power of two; zero OS allocation for <= 64 live pins
+	gcPinLiveBootCap   = 64
 )
 
 // A Pinner is a set of Go objects each pinned to a fixed location in memory.
@@ -26,23 +27,34 @@ type Pinner struct {
 	*pinner
 }
 
+// Avoid storing a self-interior slice header (e.g. refs = refStore[:0]) inside
+// pinner: gcProcessFinalizers Pass 0 scans outgoing pointers of unmarked
+// finalizer targets, so a self-interior pointer would mark pinner itself and
+// suppress pinnerFinalize. Keeping inlineLen + overflow avoids any self-pointer
+// while preserving zero extra allocations for <= pinnerRefStoreSize pins.
 type pinner struct {
-	refs     []uintptr
-	refStore [pinnerRefStoreSize]uintptr
+	inlineLen int
+	refStore  [pinnerRefStoreSize]uintptr
+	overflow  []uintptr
 }
 
 type gcPinEntry struct {
-	objBase unsafe.Pointer
-	count   uint64
+	objBase  unsafe.Pointer
+	count    uint64
+	denseIdx uintptr
 }
 
 var (
-	gcPinLock rtMutex
-	gcPinBoot [gcPinBootCap]gcPinEntry
-	gcPinPtr  *gcPinEntry
-	gcPinLen  uintptr
-	gcPinCap  uintptr
-	gcPinOSB  uintptr
+	gcPinLock     rtMutex
+	gcPinBoot     [gcPinBootCap]gcPinEntry
+	gcPinPtr      *gcPinEntry
+	gcPinLen      uintptr
+	gcPinCap      uintptr
+	gcPinOSB      uintptr
+	gcPinLiveBoot [gcPinLiveBootCap]unsafe.Pointer
+	gcPinLivePtr  *unsafe.Pointer
+	gcPinLiveCap  uintptr
+	gcPinLiveOSB  uintptr
 )
 
 //go:nosplit
@@ -51,16 +63,41 @@ func gcPinEntryAt(base *gcPinEntry, i uintptr) *gcPinEntry {
 }
 
 //go:nosplit
+func gcPinLiveAt(base *unsafe.Pointer, i uintptr) *unsafe.Pointer {
+	return (*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(base), i*unsafe.Sizeof(unsafe.Pointer(nil))))
+}
+
+//go:nosplit
 func gcPinHashSlot(base unsafe.Pointer, mask uintptr) uintptr {
 	h := uint64(uintptr(base)) * 0x9e3779b97f4a7c15
 	return uintptr(h^(h>>32)) & mask
+}
+
+//go:nosplit
+func gcPinRehashInto(dst *gcPinEntry, dstCap uintptr) {
+	mask := dstCap - 1
+	for i := uintptr(0); i < gcPinCap; i++ {
+		e := gcPinEntryAt(gcPinPtr, i)
+		if e.objBase == nil || e.count == 0 {
+			continue
+		}
+		slot := gcPinHashSlot(e.objBase, mask)
+		for {
+			de := gcPinEntryAt(dst, slot)
+			if de.objBase == nil {
+				*de = *e
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
 }
 
 // Caller holds gcPinLock; returns holding gcPinLock. OS page allocation and
 // reclamation occur strictly outside gcPinLock.
 //
 //go:nosplit
-func gcPinEnsureRoomLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
+func gcPinEnsureHashLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	for {
 		if gcPinPtr == nil {
 			gcPinPtr = &gcPinBoot[0]
@@ -98,29 +135,13 @@ func gcPinEnsureRoomLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 			gcPinLock.lock()
 			continue
 		}
-		// Keep capacity a strict power of two for O(1) bitmask probing.
 		actualCap := gcPinCap * 2
 		for actualCap*2 <= maxEntries {
 			actualCap *= 2
 		}
 		newPtr := (*gcPinEntry)(newBuf)
-		newMask := actualCap - 1
 		if gcPinPtr != nil {
-			for i := uintptr(0); i < gcPinCap; i++ {
-				e := gcPinEntryAt(gcPinPtr, i)
-				if e.objBase == nil || e.count == 0 {
-					continue
-				}
-				slot := gcPinHashSlot(e.objBase, newMask)
-				for {
-					dst := gcPinEntryAt(newPtr, slot)
-					if dst.objBase == nil {
-						*dst = *e
-						break
-					}
-					slot = (slot + 1) & newMask
-				}
-			}
+			gcPinRehashInto(newPtr, actualCap)
 		}
 		if gcPinOSB > 0 {
 			oldBuf = unsafe.Pointer(gcPinPtr)
@@ -131,6 +152,141 @@ func gcPinEnsureRoomLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 		gcPinOSB = newBytes
 		return oldBuf, oldBytes
 	}
+}
+
+// Caller holds gcPinLock; returns holding gcPinLock.
+//
+//go:nosplit
+func gcPinEnsureLiveLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
+	for {
+		if gcPinLivePtr == nil {
+			gcPinLivePtr = &gcPinLiveBoot[0]
+			gcPinLiveCap = gcPinLiveBootCap
+			return nil, 0
+		}
+		if gcPinLen < gcPinLiveCap {
+			return nil, 0
+		}
+		ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
+		newCap := gcPinLiveCap * 2
+		if newCap < gcPinLiveCap || newCap > (^uintptr(0))/ptrSz {
+			rtOOM()
+		}
+		newBytes, ok := gcAlignPage(newCap * ptrSz)
+		if !ok {
+			rtOOM()
+		}
+		gcPinLock.unlock()
+		newBuf := osAllocPages(newBytes)
+		if newBuf == nil {
+			rtOOM()
+		}
+		gcPinLock.lock()
+		if gcPinLivePtr != nil && gcPinLen < gcPinLiveCap {
+			gcPinLock.unlock()
+			osFreePages(newBuf, newBytes)
+			gcPinLock.lock()
+			return nil, 0
+		}
+		maxEntries := newBytes / ptrSz
+		if gcPinLiveCap >= maxEntries || gcPinLen >= maxEntries {
+			gcPinLock.unlock()
+			osFreePages(newBuf, newBytes)
+			gcPinLock.lock()
+			continue
+		}
+		if gcPinLen > 0 {
+			memmove(newBuf, unsafe.Pointer(gcPinLivePtr), gcPinLen*ptrSz)
+		}
+		if gcPinLiveOSB > 0 {
+			oldBuf = unsafe.Pointer(gcPinLivePtr)
+			oldBytes = gcPinLiveOSB
+		}
+		gcPinLivePtr = (*unsafe.Pointer)(newBuf)
+		gcPinLiveCap = maxEntries
+		gcPinLiveOSB = newBytes
+		return oldBuf, oldBytes
+	}
+}
+
+// Caller holds gcPinLock; returns detached oversized OS buffers to free outside
+// gcPinLock when the live count drops well below capacity.
+//
+//go:nosplit
+func gcPinMaybeShrinkLocked() (oldHash unsafe.Pointer, oldHashB uintptr, oldLive unsafe.Pointer, oldLiveB uintptr) {
+	if gcPinLen == 0 {
+		if gcPinOSB > 0 {
+			oldHash, oldHashB = unsafe.Pointer(gcPinPtr), gcPinOSB
+			memclrNoHeapPointers(unsafe.Pointer(&gcPinBoot[0]), unsafe.Sizeof(gcPinBoot))
+			gcPinPtr, gcPinCap, gcPinOSB = &gcPinBoot[0], gcPinBootCap, 0
+		}
+		if gcPinLiveOSB > 0 {
+			oldLive, oldLiveB = unsafe.Pointer(gcPinLivePtr), gcPinLiveOSB
+			gcPinLivePtr, gcPinLiveCap, gcPinLiveOSB = &gcPinLiveBoot[0], gcPinLiveBootCap, 0
+		}
+		return oldHash, oldHashB, oldLive, oldLiveB
+	}
+	if gcPinOSB > 0 && gcPinCap > gcPinBootCap && gcPinLen*8 <= gcPinCap {
+		targetCap := uintptr(gcPinBootCap)
+		for targetCap*2 < gcPinCap && gcPinLen*4 > targetCap {
+			targetCap *= 2
+		}
+		if targetCap == gcPinBootCap {
+			memclrNoHeapPointers(unsafe.Pointer(&gcPinBoot[0]), unsafe.Sizeof(gcPinBoot))
+			gcPinRehashInto(&gcPinBoot[0], gcPinBootCap)
+			oldHash, oldHashB = unsafe.Pointer(gcPinPtr), gcPinOSB
+			gcPinPtr, gcPinCap, gcPinOSB = &gcPinBoot[0], gcPinBootCap, 0
+		} else {
+			entrySz := unsafe.Sizeof(gcPinEntry{})
+			if newBytes, ok := gcAlignPage(targetCap * entrySz); ok {
+				gcPinLock.unlock()
+				newBuf := osAllocPages(newBytes)
+				gcPinLock.lock()
+				if newBuf != nil {
+					if gcPinOSB > 0 && gcPinCap > targetCap && gcPinLen*4 <= targetCap && targetCap <= newBytes/entrySz {
+						gcPinRehashInto((*gcPinEntry)(newBuf), targetCap)
+						oldHash, oldHashB = unsafe.Pointer(gcPinPtr), gcPinOSB
+						gcPinPtr, gcPinCap, gcPinOSB = (*gcPinEntry)(newBuf), targetCap, newBytes
+					} else {
+						gcPinLock.unlock()
+						osFreePages(newBuf, newBytes)
+						gcPinLock.lock()
+					}
+				}
+			}
+		}
+	}
+	if gcPinLiveOSB > 0 && gcPinLiveCap > gcPinLiveBootCap && gcPinLen*4 <= gcPinLiveCap {
+		ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
+		if gcPinLen <= gcPinLiveBootCap {
+			memmove(unsafe.Pointer(&gcPinLiveBoot[0]), unsafe.Pointer(gcPinLivePtr), gcPinLen*ptrSz)
+			oldLive, oldLiveB = unsafe.Pointer(gcPinLivePtr), gcPinLiveOSB
+			gcPinLivePtr, gcPinLiveCap, gcPinLiveOSB = &gcPinLiveBoot[0], gcPinLiveBootCap, 0
+		} else {
+			targetLive := gcPinLiveCap / 2
+			if targetLive < gcPinLiveBootCap {
+				targetLive = gcPinLiveBootCap
+			}
+			if newBytes, ok := gcAlignPage(targetLive * ptrSz); ok {
+				gcPinLock.unlock()
+				newBuf := osAllocPages(newBytes)
+				gcPinLock.lock()
+				if newBuf != nil {
+					maxEntries := newBytes / ptrSz
+					if gcPinLiveOSB > 0 && gcPinLiveCap > maxEntries && gcPinLen <= maxEntries {
+						memmove(newBuf, unsafe.Pointer(gcPinLivePtr), gcPinLen*ptrSz)
+						oldLive, oldLiveB = unsafe.Pointer(gcPinLivePtr), gcPinLiveOSB
+						gcPinLivePtr, gcPinLiveCap, gcPinLiveOSB = (*unsafe.Pointer)(newBuf), maxEntries, newBytes
+					} else {
+						gcPinLock.unlock()
+						osFreePages(newBuf, newBytes)
+						gcPinLock.lock()
+					}
+				}
+			}
+		}
+	}
+	return oldHash, oldHashB, oldLive, oldLiveB
 }
 
 // pinnerPin resolves ptr to its owning GC heap object and increments its strong
@@ -150,7 +306,15 @@ func pinnerPin(ptr unsafe.Pointer) (unsafe.Pointer, bool) {
 		return nil, false
 	}
 	gcPinLock.lock()
-	oldBuf, oldBytes := gcPinEnsureRoomLocked()
+	oldHash, oldHashB := gcPinEnsureHashLocked()
+	oldLive, oldLiveB := gcPinEnsureLiveLocked()
+	// Re-ensure hash room if gcPinEnsureLiveLocked released gcPinLock and
+	// concurrent pins filled the hash table.
+	var oldHash2 unsafe.Pointer
+	var oldHash2B uintptr
+	if (gcPinLen+1)*2 > gcPinCap {
+		oldHash2, oldHash2B = gcPinEnsureHashLocked()
+	}
 	mask := gcPinCap - 1
 	slot := gcPinHashSlot(base, mask)
 	for {
@@ -160,16 +324,25 @@ func pinnerPin(ptr unsafe.Pointer) (unsafe.Pointer, bool) {
 			break
 		}
 		if e.objBase == nil {
+			idx := gcPinLen
+			*gcPinLiveAt(gcPinLivePtr, idx) = base
 			e.objBase = base
 			e.count = 1
+			e.denseIdx = idx
 			gcPinLen++
 			break
 		}
 		slot = (slot + 1) & mask
 	}
 	gcPinLock.unlock()
-	if oldBuf != nil {
-		osFreePages(oldBuf, oldBytes)
+	if oldHash != nil {
+		osFreePages(oldHash, oldHashB)
+	}
+	if oldHash2 != nil {
+		osFreePages(oldHash2, oldHash2B)
+	}
+	if oldLive != nil {
+		osFreePages(oldLive, oldLiveB)
 	}
 	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		gcShade(base)
@@ -179,14 +352,17 @@ func pinnerPin(ptr unsafe.Pointer) (unsafe.Pointer, bool) {
 }
 
 // pinnerUnpin decrements the strong-root pin count for base (canonical heap
-// object base returned by pinnerPin) and removes the entry via backward-shift
-// deletion once its reference count reaches zero.
+// object base returned by pinnerPin), removes the entry via O(1) dense swap-
+// remove and Knuth backward-shift deletion once its count reaches zero, and
+// shrinks oversized tables outside gcPinLock.
 //
 //go:nosplit
 func pinnerUnpin(base unsafe.Pointer) {
 	if base == nil {
 		return
 	}
+	var oldHash, oldLive unsafe.Pointer
+	var oldHashB, oldLiveB uintptr
 	gcPinLock.lock()
 	if gcPinPtr == nil || gcPinLen == 0 {
 		gcPinLock.unlock()
@@ -206,8 +382,23 @@ func pinnerUnpin(base unsafe.Pointer) {
 				gcPinLock.unlock()
 				return
 			}
-			// Remove slot using Knuth Algorithm R backward-shift deletion so
-			// lookup probe chains stay contiguous with zero tombstones.
+			deadIdx := e.denseIdx
+			lastIdx := gcPinLen - 1
+			if deadIdx != lastIdx {
+				movedBase := *gcPinLiveAt(gcPinLivePtr, lastIdx)
+				*gcPinLiveAt(gcPinLivePtr, deadIdx) = movedBase
+				mSlot := gcPinHashSlot(movedBase, mask)
+				for {
+					me := gcPinEntryAt(gcPinPtr, mSlot)
+					if me.objBase == movedBase {
+						me.denseIdx = deadIdx
+						break
+					}
+					mSlot = (mSlot + 1) & mask
+				}
+			}
+			*gcPinLiveAt(gcPinLivePtr, lastIdx) = nil
+
 			hole := slot
 			cur := (hole + 1) & mask
 			for {
@@ -225,69 +416,62 @@ func pinnerUnpin(base unsafe.Pointer) {
 			he := gcPinEntryAt(gcPinPtr, hole)
 			he.objBase = nil
 			he.count = 0
+			he.denseIdx = 0
 			gcPinLen--
+			oldHash, oldHashB, oldLive, oldLiveB = gcPinMaybeShrinkLocked()
 			gcPinLock.unlock()
+			if oldHash != nil {
+				osFreePages(oldHash, oldHashB)
+			}
+			if oldLive != nil {
+				osFreePages(oldLive, oldLiveB)
+			}
 			return
 		}
 		slot = (slot + 1) & mask
 	}
 }
 
-// isPinned reports whether ptr is either a non-heap global/static address or a
-// Go heap object currently pinned in gcPinTable.
-//
-//go:nosplit
-func isPinned(ptr unsafe.Pointer) bool {
-	if ptr == nil {
-		return false
-	}
-	gcHeapLock.lock()
-	_, _, base, ok := gcFindObject(ptr)
-	gcHeapLock.unlock()
-	if !ok || base == nil {
-		return true
-	}
-	gcPinLock.lock()
-	pinned := false
-	if gcPinPtr != nil && gcPinLen > 0 {
-		mask := gcPinCap - 1
-		slot := gcPinHashSlot(base, mask)
-		for {
-			e := gcPinEntryAt(gcPinPtr, slot)
-			if e.objBase == nil {
-				break
-			}
-			if e.objBase == base && e.count > 0 {
-				pinned = true
-				break
-			}
-			slot = (slot + 1) & mask
-		}
-	}
-	gcPinLock.unlock()
-	keepAlive(ptr)
-	return pinned
-}
-
 // gcScanPinnedRoots shades every currently pinned Go heap object during STW
-// mark so pinned objects remain alive and unmoved across arbitrary GC cycles.
+// mark in O(live pins) over the dense gcPinLivePtr array.
 //
 //go:nosplit
 func gcScanPinnedRoots() {
-	if gcPinLen == 0 || gcPinPtr == nil {
+	if gcPinLen == 0 || gcPinLivePtr == nil {
 		return
 	}
-	for i := uintptr(0); i < gcPinCap; i++ {
-		e := gcPinEntryAt(gcPinPtr, i)
-		if e.objBase != nil && e.count > 0 {
-			gcShade(e.objBase)
+	for i := uintptr(0); i < gcPinLen; i++ {
+		if p := *gcPinLiveAt(gcPinLivePtr, i); p != nil {
+			gcShade(p)
 		}
 	}
 }
 
+// rtReadPinnerStats reports live pin count and current hash/live table
+// capacities for diagnostics and shrink regression tests.
+//
+//go:nosplit
+func rtReadPinnerStats(live, tableCap, liveCap *uintptr) {
+	gcPinLock.lock()
+	if live != nil {
+		*live = gcPinLen
+	}
+	if tableCap != nil {
+		*tableCap = gcPinCap
+	}
+	if liveCap != nil {
+		*liveCap = gcPinLiveCap
+	}
+	gcPinLock.unlock()
+}
+
+// pinnerFinalize enforces stdlib runtime.Pinner's contract: abandoning a Pinner
+// with active pinned references is a fatal error because C may still hold the
+// pinned address.
 func pinnerFinalize(i *pinner) {
-	if i != nil {
-		i.unpin()
+	if i != nil && (i.inlineLen != 0 || len(i.overflow) != 0) {
+		rtFatalWrite("fatal error: runtime.Pinner: found leaking pinned pointer; forgot to call Unpin()?\n")
+		osExit(2)
 	}
 }
 
@@ -308,11 +492,15 @@ func (p *Pinner) Pin(pointer any) {
 	}
 	if p.pinner == nil {
 		p.pinner = new(pinner)
-		p.refs = p.refStore[:0]
 		SetFinalizer(p.pinner, pinnerFinalize)
 	}
 	if base, ok := pinnerPin(ef.data); ok {
-		p.refs = append(p.refs, uintptr(base))
+		if p.inlineLen < pinnerRefStoreSize {
+			p.refStore[p.inlineLen] = uintptr(base)
+			p.inlineLen++
+		} else {
+			p.overflow = append(p.overflow, uintptr(base))
+		}
 	}
 }
 
@@ -326,16 +514,23 @@ func (p *Pinner) Unpin() {
 }
 
 func (p *pinner) unpin() {
-	if p == nil || len(p.refs) == 0 {
+	if p == nil || (p.inlineLen == 0 && len(p.overflow) == 0) {
 		return
 	}
-	for i := 0; i < len(p.refs); i++ {
-		addr := p.refs[i]
-		p.refs[i] = 0
+	for i := 0; i < p.inlineLen; i++ {
+		addr := p.refStore[i]
+		p.refStore[i] = 0
 		if addr != 0 {
 			pinnerUnpin(unsafe.Pointer(addr))
 		}
 	}
-	p.refStore = [pinnerRefStoreSize]uintptr{}
-	p.refs = p.refStore[:0]
+	p.inlineLen = 0
+	for i := 0; i < len(p.overflow); i++ {
+		addr := p.overflow[i]
+		p.overflow[i] = 0
+		if addr != 0 {
+			pinnerUnpin(unsafe.Pointer(addr))
+		}
+	}
+	p.overflow = nil
 }

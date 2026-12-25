@@ -202,26 +202,36 @@ func cbStackReset(st *rtCBStack) {
 //go:nosplit
 func gcExtEnableMultiM() {
 	if !osSupportsThreads() {
+		rtAtomicStoreSeq32(&rtSingleMainM, 0)
 		return
 	}
 	if rtAtomicLoadSeq32(&rtMultiM) != 0 {
 		return
 	}
-	// If single-M GC is currently in progress on M0, wait for it to finish
-	// before flipping rtMultiM from 0 to 1 so locks and STW stay consistent.
-	for rtAtomicLoadSeq32(&gcPhase) != 0 {
+	// Atomically claim the gcInProgress transition barrier (0 -> 2) so no
+	// single-M (non-STW) GC cycle in gcCollectImpl can run concurrently with
+	// this transition or start after rtMultiM flips to 1.
+	for {
+		if rtAtomicLoadSeq32(&rtMultiM) != 0 {
+			return
+		}
+		if rtAtomicCas32(&gcInProgress, 0, 2) {
+			break
+		}
 		rtProcPause()
 	}
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&rtMultiM, 1)
 	rtAtomicFence()
+	rtAtomicStoreSeq32(&gcInProgress, 0)
 }
 
 // rtAttachForeignM binds an OS thread not created by the Go runtime (e.g. a
 // C pthread invoking an exported Go callback) to a pooled or freshly allocated
-// unmanaged external mState + g, enables multi-M synchronization, enters STW
-// participation cleanly, and registers an OS thread-exit cleanup key so the
-// external M is recycled on thread exit with zero memory leak.
+// unmanaged external mState + g, enables multi-M synchronization atomically
+// with single-M GC, arms the OS thread-exit destructor BEFORE publishing mp.tls
+// or registering a new M into rtAllM (failing closed if arming fails), and
+// enters STW participation cleanly so exiting threads recycle their M.
 //
 //go:noinline
 //go:nosplit
@@ -233,7 +243,6 @@ func rtAttachForeignM() *mState {
 		rtInitMainThread()
 		return gTLS.m
 	}
-	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	gcExtEnableMultiM()
 
 	// Try to reuse a detached external thread node from the recycle pool first.
@@ -247,8 +256,18 @@ func rtAttachForeignM() *mState {
 
 	var mp *mState
 	if node != nil {
-		rtAtomicXadd64(&gcExtThreadReuses, 1)
 		mp = &node.m
+		// Arm the OS thread-exit destructor BEFORE binding gTLS.m / publishing
+		// mp.tls so an unhooked thread can never leave a dangling mp.tls in rtAllM.
+		if !rtRegisterExtThreadExitHook(unsafe.Pointer(mp)) {
+			gcExtMLock.lock()
+			node.freeNext = gcExtMFreeHead
+			gcExtMFreeHead = node
+			gcExtMLock.unlock()
+			rtFatalWrite("fatal error: runtime: failed to arm external thread exit hook\n")
+			osExit(2)
+		}
+		rtAtomicXadd64(&gcExtThreadReuses, 1)
 		// Bind gTLS.m BEFORE rtExitIdleM so if a concurrent STW triggers
 		// gcSTWPark inside rtExitIdleM, gcSTWPark parks mp (not gMainM!).
 		// mp.tls stays nil until rtExitIdleM returns safely outside STW.
@@ -270,6 +289,12 @@ func rtAttachForeignM() *mState {
 		mp.extNode = raw
 		mp.cbStack = unsafe.Pointer(&node.cbStack)
 		node.cbStack.cap = cbFrameInlineCap
+		// Arm the OS thread-exit hook BEFORE registering mp into rtAllM.
+		if !rtRegisterExtThreadExitHook(unsafe.Pointer(mp)) {
+			osFreePages(raw, sz)
+			rtFatalWrite("fatal error: runtime: failed to arm external thread exit hook\n")
+			osExit(2)
+		}
 		node.extG.goid = rtNextGoid(nil)
 		node.extG.isMain = true
 		node.extG.m = mp
@@ -296,8 +321,6 @@ func rtAttachForeignM() *mState {
 	gTLS.curG = unsafe.Pointer(&node.extG)
 	gTLS.m = mp
 	mp.tls = &gTLS
-
-	rtExtThreadRegisterKey(unsafe.Pointer(mp))
 	return mp
 }
 
@@ -437,6 +460,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	}
 	restore := saved & 0xFF
 	activeLoop := (saved & cbSavedActiveBit) != 0
+	var savedUnwindRoot unsafe.Pointer
 	if frame, ok := cbStackPop(mp); ok {
 		restore = frame.cState
 		activeLoop = frame.activeLoop
@@ -444,6 +468,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		gTLS.suspFrame = frame.suspFrame
 		gTLS.curG = frame.curG
 		gTLS.closureCtx = frame.closureCtx
+		savedUnwindRoot = frame.unwindRoot
 		ehRestore(frame.activePanic, frame.ehSlot)
 	}
 	mp.activeLoop = activeLoop
@@ -458,7 +483,9 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	if isGoEx {
 		mp.cbUnwindRoot = exData
 	} else {
-		mp.cbUnwindRoot = nil
+		// Preserve any outer anchored Go unwind root symmetrically with
+		// cgocallbackExit when a foreign C++ exception unwinds through Go.
+		mp.cbUnwindRoot = savedUnwindRoot
 	}
 	if restore == mCStateInC {
 		mp.activePanic = ehActivePanicPtr()
@@ -572,48 +599,111 @@ func rtExtThreadDtorCodePtr() unsafe.Pointer {
 	return *(*unsafe.Pointer)(fv)
 }
 
-// gcScanExtThreadRoots scans all active nested C-callback saved frames across
-// every registered M as well as active external C-thread goroutine state during
-// STW mark so outer Go locals, closures, and in-flight panics survive arbitrary
-// GC cycles triggered inside nested callbacks.
+// gcScanExtGAuxRoots scans auxiliary root fields on an external thread's g
+// whose gcFrame and rootFrame were already walked by gcScanOneM via mp.tls.curG.
+//
+//go:nosplit
+func gcScanExtGAuxRoots(gp *g) {
+	if gp.fn != nil {
+		gcShade(gp.fn)
+	}
+	if gp.arg != nil {
+		gcShade(gp.arg)
+	}
+	if gp.param != nil {
+		gcShade(gp.param)
+	}
+	if gp.coroArg != nil {
+		gcShade(unsafe.Pointer(gp.coroArg))
+	}
+	if gp.profLabels != nil {
+		gcShade(gp.profLabels)
+	}
+	if gp.inlineSudogInUse {
+		if gp.inlineSudog.elem != nil {
+			gcShade(gp.inlineSudog.elem)
+		}
+		if gp.inlineSudog.ch != nil {
+			gcShade(unsafe.Pointer(gp.inlineSudog.ch))
+		}
+	}
+	if gp.inlineLeafInUse {
+		if gp.inlineLeaf.frame.sg != nil {
+			gcShade(unsafe.Pointer(gp.inlineLeaf.frame.sg))
+		}
+		gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
+	}
+}
+
+// gcScanExtThreadRoots scans swapped-out outer callback roots (closureCtx,
+// activePanic, unwindRoot, suspFrame) across every M's nested callback stack
+// plus active external goroutine state during STW mark without re-walking
+// shadow-stack or curG chains already scanned by gcScanOneM.
 //
 //go:nosplit
 func gcScanExtThreadRoots() {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.cbStack != nil {
-			st := (*rtCBStack)(mp.cbStack)
-			for i := uintptr(0); i < st.depth; i++ {
-				f := cbStackAt(st, i)
-				if f.shadowTop != nil {
-					gcScanShadowStack(f.shadowTop)
-				}
-				if f.suspFrame != nil {
-					gcScanCoroFrameChain(f.suspFrame)
-				}
-				if f.closureCtx != nil {
-					gcShade(f.closureCtx)
-				}
-				if f.activePanic != nil {
-					ehScanPanicPtr(f.activePanic)
-				}
-				if f.unwindRoot != nil {
-					gcShade(f.unwindRoot)
-				}
-				if f.curG != nil {
-					gp := (*g)(f.curG)
-					if gp.gcFrame != nil {
-						gcScanShadowStack(gp.gcFrame)
-					}
-					if gp.rootFrame != nil {
-						gcScanCoroFrameChain(gp.rootFrame)
-					}
+		t := mp.tls
+		var activeGC *shadowFrame
+		var activeSusp, activeCurG unsafe.Pointer
+		if t != nil {
+			activeGC = t.gcFrame
+			activeSusp = t.suspFrame
+			activeCurG = t.curG
+		}
+		var extGPtr unsafe.Pointer
+		if mp.extNode != nil {
+			node := (*gcExtThreadNode)(mp.extNode)
+			extGPtr = unsafe.Pointer(&node.extG)
+			if node.extG.status != gIdle {
+				if activeCurG == extGPtr {
+					gcScanExtGAuxRoots(&node.extG)
+				} else {
+					gcScanOneG(&node.extG)
 				}
 			}
 		}
-		if mp.extNode != nil {
-			node := (*gcExtThreadNode)(mp.extNode)
-			if node.extG.status != gIdle {
-				gcScanOneG(&node.extG)
+		if mp.cbStack == nil {
+			continue
+		}
+		st := (*rtCBStack)(mp.cbStack)
+		if st.depth == 0 {
+			continue
+		}
+		// Nested callbacks push onto t.gcFrame without breaking its prev link,
+		// so gcScanOneM already walked every outer shadowTop when activeGC != nil
+		// (and gcScanSchedRoots / gcScanOneG(&node.extG) already walk switched-out
+		// curGs). Only detached Ms (or nil activeGC) need a single walk from the
+		// topmost saved shadowTop.
+		walkedShadow := activeGC != nil
+		lastCurG := activeCurG
+		for i := st.depth; i > 0; i-- {
+			f := cbStackAt(st, i-1)
+			if !walkedShadow && f.shadowTop != nil {
+				gcScanShadowStack(f.shadowTop)
+				walkedShadow = true
+			}
+			if f.suspFrame != nil && f.suspFrame != activeSusp {
+				gcScanCoroFrameChain(f.suspFrame)
+			}
+			if f.closureCtx != nil {
+				gcShade(f.closureCtx)
+			}
+			if f.activePanic != nil {
+				ehScanPanicPtr(f.activePanic)
+			}
+			if f.unwindRoot != nil {
+				gcShade(f.unwindRoot)
+			}
+			if f.curG != nil && f.curG != activeCurG && f.curG != lastCurG && f.curG != extGPtr {
+				gp := (*g)(f.curG)
+				if gp.gcFrame != nil && gp.gcFrame != activeGC {
+					gcScanShadowStack(gp.gcFrame)
+				}
+				if gp.rootFrame != nil {
+					gcScanCoroFrameChain(gp.rootFrame)
+				}
+				lastCurG = f.curG
 			}
 		}
 	}

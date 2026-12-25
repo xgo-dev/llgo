@@ -223,32 +223,25 @@ func ehReadEncoded(p uintptr, enc byte) (uintptr, uintptr) {
 	var val uintptr
 	switch enc & 0x0f {
 	case dwEHPEAbsPtr:
-		val = *(*uintptr)(unsafe.Pointer(p))
-		p += unsafe.Sizeof(uintptr(0))
+		val, p = *(*uintptr)(unsafe.Pointer(p)), p+unsafe.Sizeof(uintptr(0))
 	case dwEHPEULEB128:
 		val, p = ehReadULEB128(p)
 	case dwEHPEUData2:
-		val = uintptr(*(*uint16)(unsafe.Pointer(p)))
-		p += 2
+		val, p = uintptr(*(*uint16)(unsafe.Pointer(p))), p+2
 	case dwEHPEUData4:
-		val = uintptr(*(*uint32)(unsafe.Pointer(p)))
-		p += 4
+		val, p = uintptr(*(*uint32)(unsafe.Pointer(p))), p+4
 	case dwEHPEUData8:
-		val = uintptr(*(*uint64)(unsafe.Pointer(p)))
-		p += 8
+		val, p = uintptr(*(*uint64)(unsafe.Pointer(p))), p+8
 	case dwEHPESLEB128:
 		var sv int64
 		sv, p = ehReadSLEB128(p)
 		val = uintptr(sv)
 	case dwEHPESData2:
-		val = uintptr(int64(*(*int16)(unsafe.Pointer(p))))
-		p += 2
+		val, p = uintptr(int64(*(*int16)(unsafe.Pointer(p)))), p+2
 	case dwEHPESData4:
-		val = uintptr(int64(*(*int32)(unsafe.Pointer(p))))
-		p += 4
+		val, p = uintptr(int64(*(*int32)(unsafe.Pointer(p)))), p+4
 	case dwEHPESData8:
-		val = uintptr(*(*int64)(unsafe.Pointer(p)))
-		p += 8
+		val, p = uintptr(*(*int64)(unsafe.Pointer(p))), p+8
 	default:
 		return 0, p
 	}
@@ -439,21 +432,13 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 //go:nosplit
 func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
-	e := s.ex
-	prevPanic := s.prevPanic
-	prevSlot := s.prevSlot
-	goexitActive := s.goexitActive
-	savedGoexit := s.savedGoexit
+	e, prevPanic, prevSlot, goexitActive, savedGoexit := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit
 
 	if gActiveEHSlot == s {
 		gActiveEHSlot = prevSlot
 	}
 	gActivePanic = prevPanic
-	s.ex = nil
-	s.prevPanic = nil
-	s.prevSlot = nil
-	s.savedGoexit = nil
-	s.goexitActive = 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.goexitActive = nil, nil, nil, nil, 0
 
 	// If a deferred call suspended on a channel/timer/sema during Goexit unwind,
 	// return cleanly from this frame while wrapping tls.suspFrame in
@@ -589,7 +574,8 @@ func ehRethrow(exRaw unsafe.Pointer) {
 	ehPrintUncaughtAndExit(ex)
 }
 
-// ehFinishOrCrashUnwind finalizes a paused exception at a defer-free root.
+// ehUnlinkAndCrashUncaught unlinks an uncaught Go exception at the outermost
+// external C-to-Go callback boundary and exits; foreign exceptions are ignored.
 //
 //go:nosplit
 func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) {
@@ -600,6 +586,8 @@ func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) {
 	}
 }
 
+// ehFinishOrCrashUnwind finalizes a paused exception at a defer-free root.
+//
 //go:nosplit
 func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) {
 	ex := (*llgoUnwindException)(exRaw)
