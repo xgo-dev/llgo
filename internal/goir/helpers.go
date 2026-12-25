@@ -1,6 +1,10 @@
 package goir
 
-import "github.com/xgo-dev/llgo/internal/ssa"
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
 
 // IsTupleWithTrailingMem reports whether t is a multi-element tuple whose last
 // element is the linear memory token TypeMem.
@@ -37,9 +41,13 @@ func ComputeInlineCost(fn Func) int32 {
 		return -1
 	}
 	rpo := fn.DomTree().RPO()
+	liveBlks := ConstReachableBlocks(fn)
 	var cost int32
 	hasRet := false
 	for idx, bid := range rpo {
+		if !liveBlks[bid] {
+			continue
+		}
 		b := fn.Block(bid)
 		if b.Kind() == BlockRet {
 			hasRet = true
@@ -163,4 +171,119 @@ func VisitPtrWords(t Type, baseOffset, wordSize int64, visit func(wordIdx int64)
 			VisitPtrWords(ft, baseOffset+t.Field(i).Offset, wordSize, visit)
 		}
 	}
+}
+
+// BuildValueUsers constructs the direct data-argument use list for every value in fn.
+func BuildValueUsers(fn Func) [][]ssa.ValueID {
+	users := make([][]ssa.ValueID, fn.NumValues())
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			vid := blk.ValueID(vi)
+			v := fn.Value(vid)
+			for ai := range v.NumArgs() {
+				arg := v.ArgID(ai)
+				if int(arg) < len(users) {
+					users[arg] = append(users[arg], vid)
+				}
+			}
+		}
+	}
+	return users
+}
+
+// IsPureAddressCompareUintptr reports whether a ptr->uintptr OpConvert vid
+// flows exclusively through integer arithmetic into pure comparisons (e.g.
+// slices.overlaps address-range checks) without ever escaping to a pointer
+// reconstruction, store, call, phi, return, or switch. Shared by Stage 2
+// summary building and Stage 4 escape analysis so both engines agree identically.
+func IsPureAddressCompareUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID) bool {
+	if int(vid) >= len(users) {
+		return false
+	}
+	seen := make(map[ssa.ValueID]bool, 8)
+	queue := []ssa.ValueID{vid}
+	seen[vid] = true
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, uid := range users[cur] {
+			uv := fn.Value(uid)
+			switch uv.Op() {
+			case OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE:
+				// Pure comparison produces bool; address does not escape.
+			case OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor, OpAndNot, OpShl, OpShr:
+				if !seen[uid] {
+					seen[uid] = true
+					queue = append(queue, uid)
+				}
+			case OpConvert:
+				rt := uv.Type()
+				if rt.IsTuple() && rt.NumTupleElems() > 0 {
+					rt = rt.TupleElem(0)
+				}
+				if !rt.Valid() || rt.HasPointers() || rt.Kind() == TypeUnsafePtr || rt.Kind() == TypePointer {
+					return false
+				}
+				if !seen[uid] {
+					seen[uid] = true
+					queue = append(queue, uid)
+				}
+			default:
+				return false
+			}
+		}
+	}
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		if blk.Kind() == BlockRet || blk.Kind() == BlockExit || blk.Kind() == BlockSwitch {
+			for ci := range blk.NumControls() {
+				if seen[blk.Control(ci)] {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func isExportedTypeName(name string) bool {
+	if name == "" {
+		return false
+	}
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		name = name[dot+1:]
+	}
+	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func isReadOnlyNoEscapeDecl(sym string) bool {
+	switch sym {
+	case "internal/bytealg.Index", "internal/bytealg.IndexString",
+		"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
+		"internal/bytealg.Count", "internal/bytealg.CountString",
+		"internal/bytealg.Compare", "internal/bytealg.Equal",
+		"internal/bytealg.HashStr", "internal/bytealg.HashStrBytes",
+		"internal/bytealg.HashStrRev", "internal/bytealg.HashStrRevBytes":
+		return true
+	}
+	return false
+}
+
+func isPureReadOnlyIntrinsic(name string) bool {
+	switch name {
+	case "runtime.decoderune", "complex", "real", "imag":
+		return true
+	}
+	return false
+}
+
+func isScalarCopySource(v Value) bool {
+	if v.NumArgs() < 2 {
+		return false
+	}
+	srcT := v.Arg(1).Type()
+	if v.Op() == OpSliceCopy {
+		return srcT.Kind() == TypeString || (srcT.Kind() == TypeSlice && !srcT.Elem().HasPointers())
+	}
+	return srcT.Kind() == TypePointer && !srcT.Elem().HasPointers()
 }

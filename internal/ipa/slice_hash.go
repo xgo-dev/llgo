@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -134,6 +135,15 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			addIndirectSig(sk)
 		}
 	}
+	var pkgBoxedBySlot map[string][]string
+	if !sharedStd && len(pkg.BoxedImpls) > 0 {
+		pkgBoxedBySlot = make(map[string][]string)
+		for _, bi := range pkg.BoxedImpls {
+			if bi.SlotKey != "" && bi.ConcreteMethod != "" {
+				pkgBoxedBySlot[bi.SlotKey] = append(pkgBoxedBySlot[bi.SlotKey], bi.ConcreteMethod)
+			}
+		}
+	}
 
 	// Transitively close over cross-package inline candidates, devirtualized
 	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and factory edges using
@@ -193,6 +203,13 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			if sf.hasBi {
 				addCallee(sf.biTargets[0])
 				addCallee(sf.biTargets[1])
+			}
+			bareSlot := sl
+			if hashIdx := strings.IndexByte(bareSlot, '#'); hashIdx >= 0 {
+				bareSlot = bareSlot[:hashIdx]
+			}
+			for _, m := range pkgBoxedBySlot[bareSlot] {
+				addCallee(m)
 			}
 			if edges := bySlot[sl]; len(edges) > 0 && len(calleeSet) > 0 {
 				if len(edges) <= len(calleeSet) {

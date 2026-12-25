@@ -8,6 +8,13 @@ import (
 )
 
 func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
+	if fl.fusedMakeSlice[v.ID()] {
+		// Consumed directly by a fused OpSliceAppend in this block; emit a dead
+		// zero placeholder so any OpSelectN projection stays mapped without allocating.
+		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
+		fl.bindSingleOrTuple(v, z)
+		return nil
+	}
 	var ptrVal, lenVal, capVal ssa.ValueID
 	if v.NumArgs() == 3 {
 		ptrVal = fl.getVal(v.ArgID(0))
@@ -25,6 +32,16 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 			elemT = elemT.Elem()
 		}
 		if slot, ok := fl.preAllocSlot[v.ID()]; ok {
+			// Guard dynamic len against negative or > cap before using stack slot.
+			capArg := v.Arg(0)
+			if v.NumArgs() >= 2 {
+				capArg = v.Arg(1)
+			}
+			lenConstOK := v.Arg(0).Op() == goir.OpConstInt && v.Arg(0).AuxInt() >= 0 && v.Arg(0).AuxInt() <= capArg.AuxInt()
+			if !lenConstOK {
+				badLen := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", lenVal, capVal)
+				fl.emitMakeSliceTrapGuard(v, elemT, badLen, lenVal, capVal)
+			}
 			// Non-escaping no-scan slice with small constant capacity: stack-allocate backing array.
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.lirFn.Value(slot).AuxInt, "")
 			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
@@ -118,6 +135,9 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 }
 
 func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
+	if mkID, ok := fl.fusedAppendMake[v.ID()]; ok {
+		return fl.lowerFusedAppendMake(v, fl.goFn.Value(mkID))
+	}
 	slVal := fl.getVal(v.ArgID(0))
 	slT := v.Arg(0).Type()
 	elemT := slT.Elem()

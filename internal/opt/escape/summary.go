@@ -100,13 +100,14 @@ func applyCallEscapeSummary(
 
 // assignAllocPlacement assigns final stack/dstack/heap placement, 64 KiB
 // single-object and 128 KiB cumulative per-function caps, FlagNoScan,
-// FlagDStack, and FlagStackMap in deterministic RPO order.
+// FlagDStack, FlagStackBuf, and FlagStackMap in deterministic RPO order.
 func assignAllocPlacement(
 	pkg *goir.Package,
 	fn goir.Func,
+	dt *ssa.DomTree,
 	facts *ipa.ProgramFacts,
 	allocSites []ssa.ValueID,
-	escapes, mutated []bool,
+	escapes, mutated, noStackBuf []bool,
 	opts Options,
 ) []valueEdit {
 	var funcStackUsed int64
@@ -263,23 +264,38 @@ func assignAllocPlacement(
 
 		case goir.OpConvert:
 			newFlags |= goir.FlagNoScan
+			newFlags &^= goir.FlagDStack | goir.FlagStackBuf
+			canStackBuf := !esc && (noStackBuf == nil || !noStackBuf[allocID])
 			if isStringToBytes(v) {
-				// string -> []byte conversion: zero-copy when both non-escaping AND read-only.
+				// string -> []byte conversion: zero-copy when non-escaping & read-only,
+				// otherwise stack tmpBuf when non-escaping and not crossing suspend.
 				if !esc && !mut {
 					newFlags |= goir.FlagDStack
 					diagf(opts, "%s: %s string-to-bytes does not escape (zero-copy read-only)\n", fn.Sym(), allocID)
+				} else if canStackBuf {
+					bufBytes := goir.StackTmpBufBytes
+					if src := v.Arg(0); src.Op() == goir.OpConstString {
+						bufBytes = int64(len(src.SymName()))
+					}
+					if bufBytes <= goir.MaxStackConstStringBytes && funcStackUsed <= MaxFuncStackBytes-bufBytes {
+						funcStackUsed += bufBytes
+						newFlags |= goir.FlagStackBuf
+						diagf(opts, "%s: %s string-to-bytes does not escape (stack tmpBuf %dB)\n", fn.Sym(), allocID, bufBytes)
+					}
 				} else {
-					newFlags &^= goir.FlagDStack
 					diagf(opts, "%s: %s string-to-bytes requires heap copy (esc=%v mut=%v)\n", fn.Sym(), allocID, esc, mut)
 				}
 			} else if isBytesToString(v) {
 				// []byte -> string conversion: zero-copy when non-escaping AND source slice
-				// cannot be mutated before all uses of the temporary string complete.
-				if !esc && canZeroCopyBytesToString(pkg, fn, facts, opts.SpecFacts, allocID, mutated) {
+				// cannot be mutated before all uses of the temporary string complete,
+				// otherwise stack tmpBuf when non-escaping and not crossing suspend.
+				if !esc && canZeroCopyBytesToString(pkg, fn, dt, facts, opts.SpecFacts, allocID, escapes, mutated) {
 					newFlags |= goir.FlagDStack
 					diagf(opts, "%s: %s bytes-to-string does not escape (zero-copy tmp)\n", fn.Sym(), allocID)
-				} else {
-					newFlags &^= goir.FlagDStack
+				} else if canStackBuf && funcStackUsed <= MaxFuncStackBytes-goir.StackTmpBufBytes {
+					funcStackUsed += goir.StackTmpBufBytes
+					newFlags |= goir.FlagStackBuf
+					diagf(opts, "%s: %s bytes-to-string does not escape (stack tmpBuf %dB)\n", fn.Sym(), allocID, goir.StackTmpBufBytes)
 				}
 			}
 		}
@@ -370,17 +386,18 @@ func diagf(opts Options, format string, args ...any) {
 
 // canZeroCopyBytesToString reports whether a non-escaping []byte -> string
 // OpConvert at convID can safely alias the source slice backing bytes without
-// copying. Safe iff every use of the resulting string occurs within the same
-// basic block after convID with no intervening memory-modifying op, and any
-// call user has a known read-only escape summary on all arguments (or the
-// source slice is never mutated anywhere in fn).
+// copying. Safe iff every use of the resulting string is dominated by convBlk,
+// is a pure read-only string consumer (comparisons, map lookup key, len, index,
+// runtime.decoderune, or read-only non-escaping call), and no instruction on
+// any CFG path strictly between convID and any use can mutate memory or suspend.
 func canZeroCopyBytesToString(
 	pkg *goir.Package,
 	fn goir.Func,
+	dt *ssa.DomTree,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
 	convID ssa.ValueID,
-	mutated []bool,
+	escapes, mutated []bool,
 ) bool {
 	cv := fn.Value(convID)
 	if cv.NumArgs() < 1 {
@@ -414,10 +431,12 @@ func canZeroCopyBytesToString(
 		return false
 	}
 
-	// Scan all reachable blocks to ensure strID has NO use outside convBlk and
-	// collect the furthest use position inside convBlk.
-	lastUsePos := -1
+	// Scan all blocks for uses of strID, verifying every use is a read-only
+	// consumer dominated by convBlk.
+	useLastPos := make(map[ssa.BlockID]int, 4)
+	multiBlk := false
 	for bi := range fn.NumBlocks() {
+		bid := ssa.BlockID(bi)
 		b := fn.BlockAt(bi)
 		for ci := range b.NumControls() {
 			if b.Control(ci) == strID {
@@ -436,18 +455,34 @@ func canZeroCopyBytesToString(
 			if !usesStr {
 				continue
 			}
-			if ssa.BlockID(bi) != convBlk || vi <= convPos {
-				return false
+			if bid == convBlk {
+				if vi <= convPos {
+					return false
+				}
+			} else {
+				if dt == nil || !dt.Dominates(convBlk, bid) {
+					return false
+				}
+				multiBlk = true
 			}
 			switch v.Op() {
 			case goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE,
-				goir.OpMapLookup, goir.OpStringLen, goir.OpStringIndex:
+				goir.OpStringLen, goir.OpStringIndex:
 				// Pure read-only string consumers.
+			case goir.OpMapLookup:
+				if v.NumArgs() < 2 || v.ArgID(1) != strID || v.ArgID(0) == strID {
+					return false
+				}
+			case goir.OpIntrinsic:
+				if v.SymName() != "runtime.decoderune" {
+					return false
+				}
 			case goir.OpCall:
-				// Safe if callee is known to neither escape nor mutate any arg
-				// (e.g. strconv.ParseFloat(string(b), 64)), preventing mutation of srcSlice.
-				es := lookupFuncFacts(pkg, facts, specFacts, v.SymName()).Escape()
-				if !es.Known() {
+				// Safe if callee is known to neither escape strID, mutate any arg,
+				// nor suspend (preventing mutation of srcSlice during the call).
+				ff := lookupFuncFacts(pkg, facts, specFacts, v.SymName())
+				es := ff.Escape()
+				if !es.Known() || ff.MaySuspend() {
 					return false
 				}
 				for ai := range v.NumArgs() {
@@ -461,32 +496,144 @@ func canZeroCopyBytesToString(
 			default:
 				return false
 			}
-			if vi > lastUsePos {
-				lastUsePos = vi
+			if prev, ok := useLastPos[bid]; !ok || vi > prev {
+				useLastPos[bid] = vi
 			}
 		}
 	}
-	if lastUsePos < 0 {
+	if len(useLastPos) == 0 {
 		return false
 	}
-	if !mutated[srcSlice] {
-		return true
-	}
-	// Ensure no instruction strictly between convPos and lastUsePos can mutate memory.
-	for vi := convPos + 1; vi < lastUsePos; vi++ {
-		iv := blk.Value(vi)
+
+	unaliasedLocalUnmutated := !mutated[srcSlice] && !escapes[srcSlice] && isLocalSliceOrigin(fn, srcSlice)
+	mayMutateBetween := func(iv goir.Value) bool {
 		if iv.ID() == strID {
-			continue
+			return false
 		}
 		switch iv.Op() {
 		case goir.OpStore, goir.OpMemCopy, goir.OpMemZero, goir.OpSliceCopy, goir.OpSliceAppend,
 			goir.OpMapAssign, goir.OpMapDelete, goir.OpMapClear,
 			goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect, goir.OpChanClose,
 			goir.OpAtomic, goir.OpGoSpawn, goir.OpDeferPush, goir.OpDeferRun,
-			goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall,
-			goir.OpIntrinsic, goir.OpLLVMIntrinsic:
+			goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall,
+			goir.OpLLVMIntrinsic:
+			return true
+		case goir.OpIntrinsic:
+			name := iv.SymName()
+			return name != "runtime.decoderune" && name != "complex" && name != "real" && name != "imag"
+		case goir.OpCall:
+			sym := iv.SymName()
+			if sym == "internal/abi.NoEscape" {
+				return false
+			}
+			if unaliasedLocalUnmutated {
+				return false
+			}
+			// Any other intervening call can mutate an aliased or escaped
+			// source slice (either through a pointer/slice arg or via a
+			// package global, even if the callee is a non-suspending leaf).
+			return true
+		}
+		return false
+	}
+
+	// Fast path: all uses live in convBlk.
+	if !multiBlk {
+		lastUsePos := useLastPos[convBlk]
+		for vi := convPos + 1; vi < lastUsePos; vi++ {
+			if mayMutateBetween(blk.Value(vi)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Multi-block path (e.g. `switch string(b)` or `string(b) == "a" || string(b) == "b"`):
+	// backward BFS from every use block back to convBlk to collect all blocks
+	// lying on any path from convID to any use of strID.
+	const maxBetweenBlocks = 64
+	needFullScan := make(map[ssa.BlockID]bool, len(useLastPos)+4)
+	queue := make([]ssa.BlockID, 0, len(useLastPos)+4)
+	for ub := range useLastPos {
+		if ub == convBlk {
+			continue
+		}
+		b := fn.Block(ub)
+		for pi := range b.NumPreds() {
+			p := b.Pred(pi)
+			if p == convBlk {
+				continue
+			}
+			if !needFullScan[p] {
+				if len(needFullScan) >= maxBetweenBlocks {
+					return false
+				}
+				needFullScan[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if !dt.Dominates(convBlk, cur) {
+			return false
+		}
+		b := fn.Block(cur)
+		for pi := range b.NumPreds() {
+			p := b.Pred(pi)
+			if p == convBlk {
+				continue
+			}
+			if !needFullScan[p] {
+				if len(needFullScan) >= maxBetweenBlocks {
+					return false
+				}
+				needFullScan[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+
+	// Scan convBlk after convPos (through end of block because control flows to other use blocks).
+	for vi := convPos + 1; vi < blk.NumValues(); vi++ {
+		if mayMutateBetween(blk.Value(vi)) {
 			return false
 		}
 	}
+	// Scan every intermediate block in full.
+	for ib := range needFullScan {
+		b := fn.Block(ib)
+		for vi := range b.NumValues() {
+			if mayMutateBetween(b.Value(vi)) {
+				return false
+			}
+		}
+	}
+	// Scan every non-intermediate use block up to its last use of strID.
+	for ub, lastPos := range useLastPos {
+		if ub == convBlk || needFullScan[ub] {
+			continue
+		}
+		b := fn.Block(ub)
+		for vi := range lastPos {
+			if mayMutateBetween(b.Value(vi)) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+func isLocalSliceOrigin(fn goir.Func, id ssa.ValueID) bool {
+	v := fn.Value(id)
+	if v.Op() == goir.OpSelectN && v.NumArgs() == 1 {
+		v = v.Arg(0)
+	}
+	switch v.Op() {
+	case goir.OpSliceMake:
+		return v.NumArgs() < 2 || (v.Arg(0).Type().Kind() != goir.TypePointer && v.Arg(0).Type().Kind() != goir.TypeUnsafePtr)
+	case goir.OpConvert:
+		return isStringToBytes(v)
+	}
+	return false
 }

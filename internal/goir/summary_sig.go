@@ -172,16 +172,22 @@ func CanonicalFuncSigKey(t Type) string {
 	return sb.String()
 }
 
-// detectFactoryReturnType checks whether every BlockRet of f returns a single
-// concrete type boxed via OpMakeIface into return slot 0 (e.g. `New() Reader` -> `*pkg.Impl`).
+// detectFactoryReturnType checks whether every constant-reachable BlockRet of f
+// returns a single concrete type boxed via OpMakeIface into return slot 0
+// (e.g. `New() Reader` -> `*pkg.Impl`), ignoring statically-dead constant
+// branches such as `if boring.Enabled`.
 func detectFactoryReturnType(p *Package, f Func) string {
 	sig := f.Sig()
 	if sig.NumResults() == 0 || sig.Result(0).Kind() != TypeInterface {
 		return ""
 	}
+	live := ConstReachableBlocks(f)
 	var common string
 	foundRet := false
 	for bi := range f.NumBlocks() {
+		if !live[bi] {
+			continue
+		}
 		blk := f.BlockAt(bi)
 		if blk.Kind() != BlockRet || blk.NumControls() == 0 {
 			continue

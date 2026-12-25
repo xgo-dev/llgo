@@ -331,7 +331,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	localCostCache := make(map[string]int32)
 
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg bool, ok bool) {
-		if rtcontract.HasStage6HardwareIntrinsic(sym, opts.Target) {
+		if rtcontract.IsStage6LoweredBuiltin(sym, opts.Target) {
 			return goir.Func{}, -1, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
@@ -431,70 +431,82 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 
 	for _, fi := range order {
-		caller := pkg.FuncAt(fi)
-		if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
-			continue
-		}
-
-		dt := caller.DomTree()
-		loops := caller.Loops()
-		loopDepth := make([]int, caller.NumBlocks())
-		for _, L := range loops {
-			for _, bid := range L.Blocks {
-				if L.Depth > loopDepth[bid] {
-					loopDepth[bid] = L.Depth
-				}
-			}
-		}
-
 		type inlineTarget struct {
 			callee   goir.Func
 			crossPkg bool
 		}
-		liveBlks := goir.ConstReachableBlocks(caller)
-		wrapperCallID, isThinWrapper := thinWrapperCallTarget(caller, liveBlks)
-		sites := make(map[ssa.ValueID]inlineTarget)
-		estValues := caller.NumValues()
-		for _, bid := range dt.RPO() {
-			if !liveBlks[bid] {
-				continue
+		inlinedTotal := 0
+		for round := range 3 {
+			caller := pkg.FuncAt(fi)
+			if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
+				break
 			}
-			b := caller.Block(bid)
-			depth := loopDepth[bid]
-			for vi := range b.NumValues() {
-				v := caller.Value(b.ValueID(vi))
-				if v.Op() != goir.OpCall {
-					continue
-				}
-				if len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
-					break
-				}
-				callee, cost, crossPkg, ok := resolveCallee(v.SymName())
-				if !ok {
-					continue
-				}
-				isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
-				if canInlineSite(caller, v, callee, cost, depth, crossPkg, isWrapperSite) {
-					sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg}
-					estValues += callee.NumValues()
-					if opts.Debug > 0 && opts.DiagWriter != nil {
-						fmt.Fprintf(opts.DiagWriter, "%s: inlining call to %s\n", caller.Sym(), callee.Sym())
+
+			dt := caller.DomTree()
+			loops := caller.Loops()
+			loopDepth := make([]int, caller.NumBlocks())
+			for _, L := range loops {
+				for _, bid := range L.Blocks {
+					if L.Depth > loopDepth[bid] {
+						loopDepth[bid] = L.Depth
 					}
 				}
 			}
-		}
-		if len(sites) == 0 {
-			continue
-		}
 
-		if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool) {
-			t, ok := sites[callID]
-			return t.callee, t.crossPkg, ok
-		}); err != nil {
-			return err
+			liveBlks := goir.ConstReachableBlocks(caller)
+			wrapperCallID, isThinWrapper := ssa.NoValue, false
+			if round == 0 {
+				wrapperCallID, isThinWrapper = thinWrapperCallTarget(caller, liveBlks)
+			}
+			sites := make(map[ssa.ValueID]inlineTarget)
+			estValues := caller.NumValues()
+			for _, bid := range dt.RPO() {
+				if !liveBlks[bid] {
+					continue
+				}
+				b := caller.Block(bid)
+				depth := loopDepth[bid]
+				for vi := range b.NumValues() {
+					v := caller.Value(b.ValueID(vi))
+					if v.Op() != goir.OpCall {
+						continue
+					}
+					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+						break
+					}
+					callee, cost, crossPkg, ok := resolveCallee(v.SymName())
+					if !ok {
+						continue
+					}
+					// Follow-up rounds expand only newly revealed thin cross-package wrappers
+					// (e.g. sha256.New -> fips140/sha256.New, bufio.ReadString -> Builder.String).
+					if round > 0 && (!crossPkg || cost > 25) {
+						continue
+					}
+					isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
+					if canInlineSite(caller, v, callee, cost, depth, crossPkg, isWrapperSite) {
+						sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg}
+						estValues += callee.NumValues()
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: inlining call to %s\n", caller.Sym(), callee.Sym())
+						}
+					}
+				}
+			}
+			if len(sites) == 0 {
+				break
+			}
+			inlinedTotal += len(sites)
+
+			if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool) {
+				t, ok := sites[callID]
+				return t.callee, t.crossPkg, ok
+			}); err != nil {
+				return err
+			}
+			// Invalidate cached cost of caller since its body just expanded for upstream callers.
+			delete(localCostCache, caller.Sym())
 		}
-		// Invalidate cached cost of caller since its body just expanded for upstream callers.
-		delete(localCostCache, caller.Sym())
 	}
 	return nil
 }

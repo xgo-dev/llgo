@@ -462,17 +462,9 @@ func (e *shadowFrameEmitter) emitPush(blk ssa.BlockID) {
 		postFn.Value(push).AddFlags(lir.FlagNoUnwind)
 		return
 	}
-	if e.physSlots >= 5 {
-		slotsBase := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(0), "", e.frameVal)
-		zeroB := postFn.AddValue(blk, lir.OpConstInt, ty.I8T, 0, "")
-		szVal := postFn.AddValue(blk, lir.OpConstInt, ty.WordT, int64(e.physSlots)*ty.WordSize, "")
-		_ = postFn.AddValue(blk, lir.OpMemset, ty.VoidT, ty.WordSize, "", slotsBase, zeroB, szVal)
-	} else if e.physSlots > 0 {
-		nullPtr := postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
-		for s := range e.physSlots {
-			sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(s), "", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, nullPtr)
-		}
+	if e.physSlots > 0 {
+		var nullPtr ssa.ValueID
+		e.emitZeroRange(blk, 0, e.physSlots, &nullPtr)
 	}
 	nRanges := int32(len(e.activeRanges))
 	if e.physSlots >= 5 || nRanges > 0 {
@@ -526,6 +518,59 @@ func (e *shadowFrameEmitter) extractPtr(blk ssa.BlockID, rootVal ssa.ValueID, pa
 	return cur
 }
 
+// physPtrExtractPaths returns field-index extraction paths for every PhysPtr
+// element inside a physical LIR type. Used as a sound fallback when an SSA
+// value enters liveness (e.g. via registerBaseOf on an OpConstString {ptr,i64})
+// without a rootType entry, guaranteeing emitSafepointSpills never stores a
+// multi-word aggregate directly into a single-word shadow frame slot.
+func physPtrExtractPaths(cgu *lir.CGU, tid lir.TypeID) [][]int {
+	var out [][]int
+	var walk func(t lir.PhysType, prefix []int)
+	walk = func(t lir.PhysType, prefix []int) {
+		switch t.Kind() {
+		case lir.PhysPtr:
+			cp := make([]int, len(prefix))
+			copy(cp, prefix)
+			out = append(out, cp)
+		case lir.PhysStruct:
+			for i := range t.NumFields() {
+				walk(cgu.Type(t.FieldID(i)), append(prefix, i))
+			}
+		case lir.PhysArray:
+			elem := t.Elem()
+			if elem.Kind() == lir.PhysPtr || elem.Kind() == lir.PhysStruct || elem.Kind() == lir.PhysArray {
+				for i := range int(t.ArrayLen()) {
+					walk(elem, append(prefix, i))
+				}
+			}
+		}
+	}
+	walk(cgu.Type(tid), nil)
+	return out
+}
+
+func (e *shadowFrameEmitter) emitZeroRange(blk ssa.BlockID, startSlot, count int32, nullPtr *ssa.ValueID) {
+	if count <= 0 {
+		return
+	}
+	ty := e.types
+	postFn := e.postFn
+	if count >= 4 {
+		base := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(startSlot), "", e.frameVal)
+		zeroB := postFn.AddValue(blk, lir.OpConstInt, ty.I8T, 0, "")
+		szVal := postFn.AddValue(blk, lir.OpConstInt, ty.WordT, int64(count)*ty.WordSize, "")
+		_ = postFn.AddValue(blk, lir.OpMemset, ty.VoidT, ty.WordSize, "", base, zeroB, szVal)
+		return
+	}
+	if *nullPtr == ssa.NoValue {
+		*nullPtr = postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
+	}
+	for s := startSlot; s < startSlot+count; s++ {
+		sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(s), "", e.frameVal)
+		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, *nullPtr)
+	}
+}
+
 func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.StackMap) {
 	ty := e.types
 	postFn := e.postFn
@@ -541,6 +586,9 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 				want := shadowSlotState{kind: slotBound, preVal: bd.Value, pathIdx: int32(pi)}
 				if e.dynSlotState[k] != want {
 					ptrVal := e.extractPtr(blk, mappedVal, path)
+					if e.cgu.Type(postFn.Value(ptrVal).TypeID).Kind() != lir.PhysPtr {
+						continue
+					}
 					sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(k), "", e.frameVal)
 					_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, ptrVal)
 					e.dynSlotState[k] = want
@@ -569,6 +617,9 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 			want := shadowSlotState{kind: slotBound, preVal: bd.Value, pathIdx: int32(pi)}
 			if e.curSlotState[pSlot] != want {
 				ptrVal := e.extractPtr(blk, mappedVal, path)
+				if e.cgu.Type(postFn.Value(ptrVal).TypeID).Kind() != lir.PhysPtr {
+					continue
+				}
 				sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(pSlot), "", e.frameVal)
 				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, ptrVal)
 				e.curSlotState[pSlot] = want
@@ -577,15 +628,19 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 		}
 	}
 	var nullPtr ssa.ValueID
+	runStart := int32(-1)
 	for s := range e.physSlots {
-		if e.boundPhys[s] || e.curSlotState[s].kind == slotNull {
-			continue
+		if !e.boundPhys[s] && e.curSlotState[s].kind != slotNull {
+			e.curSlotState[s] = shadowSlotState{kind: slotNull}
+			if runStart < 0 {
+				runStart = s
+			}
+		} else if runStart >= 0 {
+			e.emitZeroRange(blk, runStart, s-runStart, &nullPtr)
+			runStart = -1
 		}
-		if nullPtr == ssa.NoValue {
-			nullPtr = postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
-		}
-		sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(s), "", e.frameVal)
-		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, nullPtr)
-		e.curSlotState[s] = shadowSlotState{kind: slotNull}
+	}
+	if runStart >= 0 {
+		e.emitZeroRange(blk, runStart, e.physSlots-runStart, &nullPtr)
 	}
 }

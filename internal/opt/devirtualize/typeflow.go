@@ -7,6 +7,95 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 )
 
+func resolveConcreteMakeIface(fn goir.Func, v goir.Value, constLive []bool, depth int) (goir.Type, bool) {
+	if !v.Valid() || depth > 4 {
+		return goir.Type{}, false
+	}
+	if v.Op() == goir.OpSelectN && v.NumArgs() == 1 && !v.IsMemory() && v.AuxInt() == 0 {
+		v = v.Arg(0)
+	}
+	switch v.Op() {
+	case goir.OpMakeIface:
+		var concT goir.Type
+		if v.AuxType() != 0 {
+			concT, _ = v.AuxTypeHandle()
+		}
+		if !concT.Valid() && v.NumArgs() > 0 {
+			concT = v.Arg(0).Type()
+		}
+		if concT.Valid() && concT.Kind() != goir.TypeInterface {
+			return concT, true
+		}
+		return goir.Type{}, false
+	case goir.OpPhi:
+		if v.IsMemory() || v.NumArgs() == 0 {
+			return goir.Type{}, false
+		}
+		blk := fn.Block(v.BlockID())
+		var common goir.Type
+		for pi := range v.NumArgs() {
+			if pi < blk.NumPreds() && int(blk.Pred(pi)) < len(constLive) && !constLive[blk.Pred(pi)] {
+				continue
+			}
+			got, ok := resolveConcreteMakeIface(fn, v.Arg(pi), constLive, depth+1)
+			if !ok {
+				return goir.Type{}, false
+			}
+			if !common.Valid() {
+				common = got
+			} else if !common.Identical(got) {
+				return goir.Type{}, false
+			}
+		}
+		return common, common.Valid()
+	default:
+		return goir.Type{}, false
+	}
+}
+
+func candidateMethodSyms(concT goir.Type, slotKey string) []string {
+	lp := strings.IndexByte(slotKey, '(')
+	if lp <= 0 {
+		return nil
+	}
+	mname := slotKey[:lp]
+	wantPkg := ""
+	if dot := strings.LastIndexByte(mname, '.'); dot >= 0 {
+		wantPkg = mname[:dot]
+		mname = mname[dot+1:]
+	}
+	if mname == "" {
+		return nil
+	}
+	pkgOfNamed := func(name string) string {
+		if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+			return name[:dot]
+		}
+		return ""
+	}
+	if concT.Kind() == goir.TypePointer {
+		elemName := concT.Elem().Name()
+		if elemName == "" {
+			return nil
+		}
+		if wantPkg != "" && pkgOfNamed(elemName) != wantPkg {
+			return nil
+		}
+		return []string{
+			"(*" + elemName + ")." + mname,
+			"(" + elemName + ")." + mname,
+		}
+	}
+	tname := concT.Name()
+	if tname == "" {
+		return nil
+	}
+	if wantPkg != "" && pkgOfNamed(tname) != wantPkg {
+		return nil
+	}
+	return []string{"(" + tname + ")." + mname}
+}
+
 func receiverFactorySym(recv goir.Value) (string, bool) {
 	if !recv.Valid() {
 		return "", false
@@ -261,6 +350,14 @@ func mapTypeForSpec(idx *goir.TypeMapper, want goir.Type, crossPkg bool) (goir.T
 }
 
 func mapReceiverTypeID(idx *goir.TypeMapper, recvType goir.Type, crossPkg bool) goir.TypeID {
+	if crossPkg && recvType.Kind() == goir.TypePointer {
+		if id, ok := idx.Lookup(recvType); ok {
+			return id
+		}
+		if recvType.Elem().Name() != "" {
+			return idx.FindOrAddBasicType(goir.TypeUnsafePtr)
+		}
+	}
 	if tid, ok := mapTypeForSpec(idx, recvType, crossPkg); ok {
 		return tid
 	}

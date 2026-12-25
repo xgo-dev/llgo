@@ -321,7 +321,7 @@ func TestLowerTwoDefersInnerSuspendsOuterStillRunsLIFO(t *testing.T) {
 			t.Fatalf("expected 1 re-suspend site in $resume (for OuterSusp), got %d:\n%s",
 				countOp(fRes, goir.OpCoroSuspend), fRes.String())
 		}
-		assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, 2)
+		assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, 1)
 		assertNoTrivialPhis(t, fRes)
 	})
 

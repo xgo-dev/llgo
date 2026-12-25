@@ -177,6 +177,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	var lazyUsers [][]ssa.ValueID
+
 	// Pass 1: Build value-flow edges, direct escape sinks, and mutation sinks.
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -226,8 +228,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					src := v.Arg(0)
 					dstT := resultDataType(v)
 					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
-						// Converting a pointer to uintptr conservatively escapes.
-						escapes[src.ID()] = true
+						if lazyUsers == nil {
+							lazyUsers = goir.BuildValueUsers(fn)
+						}
+						if !goir.IsPureAddressCompareUintptr(fn, vid, lazyUsers) {
+							escapes[src.ID()] = true
+						}
 					} else if !isStringToBytes(v) {
 						addFlow(src.ID(), vid)
 					}
@@ -361,6 +367,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 			case goir.OpCall:
 				calleeSym := v.SymName()
+				if calleeSym == "internal/abi.NoEscape" {
+					continue
+				}
 				if callee := pkg.Func(calleeSym); callee.Valid() && callee.HasUintptrEscapes() {
 					for ai := range v.NumArgs() {
 						escapes[v.ArgID(ai)] = true
@@ -374,8 +383,22 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v))
 				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addFlow)
 
+			case goir.OpIntrinsic:
+				name := v.SymName()
+				if name == "runtime.decoderune" || name == "complex" || name == "real" || name == "imag" {
+					continue
+				}
+				if name == "unsafe.String" && v.NumArgs() > 0 {
+					addFlow(v.ArgID(0), vid)
+					continue
+				}
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
 			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall,
-				goir.OpIntrinsic, goir.OpLLVMIntrinsic:
+				goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
@@ -469,14 +492,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// Any allocation whose address (or forward-reachable derived value) crosses
 	// a coroutine suspend point, is passed to a suspending call, or lives in a
 	// loop containing a suspend site cannot safely reside on the native OS stack.
-	markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
+	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
 
 	// Pass 3: Backward fixed-point propagation for escapes and mutated.
 	propagateBackward(escapes, flowsFrom)
 	propagateBackward(mutated, flowsFrom)
 
 	// Pass 4: Assign final placement, stack caps, and allocation flags.
-	return assignAllocPlacement(pkg, fn, facts, allocSites, escapes, mutated, opts)
+	return assignAllocPlacement(pkg, fn, dt, facts, allocSites, escapes, mutated, noStackBuf, opts)
 }
 
 // resolveStoreRoots finds root base value(s) behind an address derivation chain

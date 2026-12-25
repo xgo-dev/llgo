@@ -107,6 +107,10 @@ func (m *TypeMapper) FindOrAddPointerType(elemTID TypeID) TypeID {
 
 // CanMap reports without mutating pkg whether want can be mapped into pkg.
 func (m *TypeMapper) CanMap(want Type) bool {
+	return m.canMapRec(want, nil)
+}
+
+func (m *TypeMapper) canMapRec(want Type, visiting map[TypeID]bool) bool {
 	if !want.Valid() {
 		return false
 	}
@@ -114,6 +118,22 @@ func (m *TypeMapper) CanMap(want Type) bool {
 		return true
 	}
 	if _, ok := m.Lookup(want); ok {
+		return true
+	}
+	if want.Kind() == TypeStruct && (want.Name() == "" || isExportedTypeName(want.Name())) {
+		if !want.IsComplete() || visiting[want.ID()] {
+			return false
+		}
+		if visiting == nil {
+			visiting = make(map[TypeID]bool, 4)
+		}
+		visiting[want.ID()] = true
+		defer delete(visiting, want.ID())
+		for i := range want.NumFields() {
+			if !m.canMapRec(want.FieldType(i), visiting) {
+				return false
+			}
+		}
 		return true
 	}
 	if want.Name() != "" {
@@ -124,17 +144,17 @@ func (m *TypeMapper) CanMap(want Type) bool {
 	}
 	switch want.Kind() {
 	case TypePointer, TypeSlice, TypeArray:
-		return m.CanMap(want.Elem())
+		return m.canMapRec(want.Elem(), visiting)
 	case TypeMap:
-		return m.CanMap(want.Key()) && m.CanMap(want.Elem())
+		return m.canMapRec(want.Key(), visiting) && m.canMapRec(want.Elem(), visiting)
 	case TypeFunc:
 		for i := range want.NumParams() {
-			if !m.CanMap(want.Param(i)) {
+			if !m.canMapRec(want.Param(i), visiting) {
 				return false
 			}
 		}
 		for i := range want.NumResults() {
-			if !m.CanMap(want.Result(i)) {
+			if !m.canMapRec(want.Result(i), visiting) {
 				return false
 			}
 		}
@@ -146,6 +166,10 @@ func (m *TypeMapper) CanMap(want Type) bool {
 // MapType resolves or constructs want inside pkg. When crossPkg is false, it
 // returns want.ID() unchanged. Optional memo caches source->target mappings.
 func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (TypeID, error) {
+	return m.mapTypeRec(want, crossPkg, memo, nil)
+}
+
+func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID, visiting map[TypeID]bool) (TypeID, error) {
 	if !crossPkg {
 		return want.ID(), nil
 	}
@@ -166,19 +190,46 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 	if id, ok := m.Lookup(want); ok {
 		return cache(id)
 	}
+	if want.Kind() == TypeStruct && want.IsComplete() && (want.Name() == "" || isExportedTypeName(want.Name())) && !visiting[want.ID()] {
+		if visiting == nil {
+			visiting = make(map[TypeID]bool, 4)
+		}
+		visiting[want.ID()] = true
+		defer delete(visiting, want.ID())
+		fields := make([]FieldDesc, want.NumFields())
+		for i := range fields {
+			fd := want.Field(i)
+			ft, err := m.mapTypeRec(want.FieldType(i), true, memo, visiting)
+			if err != nil {
+				return 0, err
+			}
+			fd.TypeID = ft
+			fields[i] = fd
+		}
+		var id TypeID
+		if want.HasHostLayout() {
+			id = m.pkg.AddHostStructType(want.Name(), want.Size(), want.Align(), fields)
+		} else if want.Align() > 1 {
+			id = m.pkg.AddAlignedStructType(want.Name(), want.Align(), fields)
+		} else {
+			id = m.pkg.AddStructType(want.Name(), fields)
+		}
+		m.Sync()
+		return cache(id)
+	}
 	if want.Name() == "" {
 		if IsBasicScalarKind(want.Kind()) {
 			return cache(m.FindOrAddBasicType(want.Kind()))
 		}
 		switch want.Kind() {
 		case TypePointer:
-			elemID, err := m.MapType(want.Elem(), true, memo)
+			elemID, err := m.mapTypeRec(want.Elem(), true, memo, visiting)
 			if err != nil {
 				return 0, err
 			}
 			return cache(m.FindOrAddPointerType(elemID))
 		case TypeSlice:
-			elemID, err := m.MapType(want.Elem(), true, memo)
+			elemID, err := m.mapTypeRec(want.Elem(), true, memo, visiting)
 			if err != nil {
 				return 0, err
 			}
@@ -186,7 +237,7 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 			m.Sync()
 			return cache(id)
 		case TypeArray:
-			elemID, err := m.MapType(want.Elem(), true, memo)
+			elemID, err := m.mapTypeRec(want.Elem(), true, memo, visiting)
 			if err != nil {
 				return 0, err
 			}
@@ -194,11 +245,11 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 			m.Sync()
 			return cache(id)
 		case TypeMap:
-			keyID, err := m.MapType(want.Key(), true, memo)
+			keyID, err := m.mapTypeRec(want.Key(), true, memo, visiting)
 			if err != nil {
 				return 0, err
 			}
-			elemID, err := m.MapType(want.Elem(), true, memo)
+			elemID, err := m.mapTypeRec(want.Elem(), true, memo, visiting)
 			if err != nil {
 				return 0, err
 			}
@@ -208,7 +259,7 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 		case TypeFunc:
 			params := make([]TypeID, want.NumParams())
 			for i := range want.NumParams() {
-				pt, err := m.MapType(want.Param(i), true, memo)
+				pt, err := m.mapTypeRec(want.Param(i), true, memo, visiting)
 				if err != nil {
 					return 0, err
 				}
@@ -216,7 +267,7 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 			}
 			results := make([]TypeID, want.NumResults())
 			for i := range want.NumResults() {
-				rt, err := m.MapType(want.Result(i), true, memo)
+				rt, err := m.mapTypeRec(want.Result(i), true, memo, visiting)
 				if err != nil {
 					return 0, err
 				}

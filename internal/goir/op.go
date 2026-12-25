@@ -314,6 +314,17 @@ const (
 	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
 	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
 	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
+	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
+)
+
+const (
+	// StackTmpBufBytes is the fixed stack scratch buffer size used for
+	// non-escaping dynamic []byte(s) and string(b) conversions tagged with FlagStackBuf.
+	StackTmpBufBytes int64 = 64
+
+	// MaxStackConstStringBytes is the maximum constant string length copied into
+	// a stack buffer for non-escaping []byte("...") conversions tagged with FlagStackBuf.
+	MaxStackConstStringBytes int64 = 256
 )
 
 // BlockKind classifies basic-block control exits (mirroring cmd/compile/internal/ssa.BlockKind).

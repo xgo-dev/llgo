@@ -269,6 +269,10 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	sym := v.SymName()
+	if sym == "internal/abi.NoEscape" && v.NumArgs() == 1 {
+		fl.bindSingleOrTuple(v, fl.getVal(v.ArgID(0)))
+		return nil
+	}
 	if sym == "runtime.tlsPtr" && v.NumArgs() == 0 {
 		tls := fl.emitTLSLoad(fl.curBlk)
 		fl.bindSingleOrTuple(v, tls)
@@ -294,6 +298,19 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		n := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", seq)
 		c := fl.getVal(v.ArgID(1))
 		res := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.indexByte", p, n, c)
+		fl.lirFn.Value(res).AddFlags(lir.FlagNoUnwind)
+		fl.bindSingleOrTuple(v, res)
+		return nil
+	}
+	if sym == "runtime.cmpstring" && v.NumArgs() == 2 &&
+		v.Arg(0).Type().Kind() == goir.TypeString && v.Arg(1).Type().Kind() == goir.TypeString {
+		x := fl.getVal(v.ArgID(0))
+		y := fl.getVal(v.ArgID(1))
+		xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
+		xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
+		yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
+		yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
+		res := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.cmpstring", xPtr, xLen, yPtr, yLen)
 		fl.lirFn.Value(res).AddFlags(lir.FlagNoUnwind)
 		fl.bindSingleOrTuple(v, res)
 		return nil

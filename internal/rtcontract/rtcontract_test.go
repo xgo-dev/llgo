@@ -96,4 +96,14 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 			t.Errorf("expected linuxCloneThread false on %v", spec)
 		}
 	}
+
+	if !rtcontract.IsStage6LoweredBuiltin("internal/abi.NoEscape", amd64) ||
+		!rtcontract.IsStage6LoweredBuiltin("math.Sqrt", arm64) ||
+		rtcontract.IsStage6LoweredBuiltin("example.com/pkg.Foo", arm64) {
+		t.Error("unexpected IsStage6LoweredBuiltin result")
+	}
+	if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", "runtime.gcCollectImpl") ||
+		!rtcontract.IsNonSuspendingRuntimeIndirect("runtime", "runtime.gcCollect") {
+		t.Error("expected runtime.gcCollect and runtime.gcCollectImpl to be non-suspending runtime indirect")
+	}
 }

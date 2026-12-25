@@ -15,6 +15,10 @@ func summarizeDeclEscape(f Func) LocalEscape {
 	if f.Policy()&PolicyNoEscape != 0 {
 		le.NoEscapeParamMask = allMask
 	}
+	if isReadOnlyNoEscapeDecl(f.Sym()) {
+		le.NoEscapeParamMask = allMask
+		le.ReadOnlyParamMask = allMask
+	}
 	// Mark non-pointer parameters as trivially non-escaping & read-only.
 	var nonPtrMask uint64
 	for i := range nParams {
@@ -70,7 +74,7 @@ func (ep *escapeProvenance) valEnvOrigin(id ssa.ValueID) uint64 {
 }
 
 func isUnresolvedEscapeCall(p *Package, v Value, knownCallee map[string]LocalEscape) bool {
-	if v.Op() != OpCall || v.SymName() == "" {
+	if v.Op() != OpCall || v.SymName() == "" || v.SymName() == "internal/abi.NoEscape" {
 		return false
 	}
 	if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
@@ -208,7 +212,7 @@ func propagateEscapeProvenance(
 						}
 					}
 				case OpCall:
-					if skipUnresolved && isUnresolvedEscapeCall(p, v, knownCallee) {
+					if v.SymName() == "internal/abi.NoEscape" || (skipUnresolved && isUnresolvedEscapeCall(p, v, knownCallee)) {
 						break
 					}
 					if knownCallee != nil {
@@ -228,8 +232,24 @@ func propagateEscapeProvenance(
 						po |= ep.valParamOrigin(a)
 						eo |= ep.valEnvOrigin(a)
 					}
+				case OpIntrinsic:
+					name := v.SymName()
+					if isPureReadOnlyIntrinsic(name) {
+						break
+					}
+					if name == "unsafe.String" && v.NumArgs() > 0 {
+						a0 := v.ArgID(0)
+						po = ep.valParamOrigin(a0)
+						eo = ep.valEnvOrigin(a0)
+						break
+					}
+					for k := range v.NumArgs() {
+						a := v.ArgID(k)
+						po |= ep.valParamOrigin(a)
+						eo |= ep.valEnvOrigin(a)
+					}
 				case OpMakeTuple, OpMakeIface, OpMakeClosure,
-					OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
+					OpAtomic, OpLLVMIntrinsic,
 					OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
@@ -323,7 +343,7 @@ func propagateEscapeProvenance(
 						}
 					}
 				case OpStore, OpMemCopy, OpSliceCopy:
-					if v.NumArgs() >= 2 {
+					if v.NumArgs() >= 2 && (v.Op() == OpStore || !isScalarCopySource(v)) {
 						if dstRoot := ep.localRoot[v.ArgID(0)]; dstRoot != ssa.NoValue {
 							vpo := ep.valParamOrigin(v.ArgID(1))
 							if (ep.allocSlotOrigin[dstRoot] | vpo) != ep.allocSlotOrigin[dstRoot] {
@@ -477,7 +497,7 @@ func collectEscapeSinks(
 				if v.NumArgs() >= 2 {
 					dst, val := v.ArgID(0), v.ArgID(1)
 					res.mutated |= ep.paramOrigin[dst]
-					if ep.localRoot[dst] == ssa.NoValue {
+					if ep.localRoot[dst] == ssa.NoValue && (v.Op() == OpStore || !isScalarCopySource(v)) {
 						res.escapes |= ep.valParamOrigin(val)
 						res.envEscapes |= ep.valEnvOrigin(val)
 					}
@@ -506,9 +526,14 @@ func collectEscapeSinks(
 				}
 			case OpConvert:
 				if v.NumArgs() > 0 && v.Arg(0).Type().HasPointers() && v.Type().Kind() == TypeUintptr {
-					a := v.ArgID(0)
-					res.escapes |= ep.valParamOrigin(a)
-					res.envEscapes |= ep.valEnvOrigin(a)
+					if users == nil {
+						users = BuildValueUsers(f)
+					}
+					if !IsPureAddressCompareUintptr(f, vid, users) {
+						a := v.ArgID(0)
+						res.escapes |= ep.valParamOrigin(a)
+						res.envEscapes |= ep.valEnvOrigin(a)
+					}
 				}
 			case OpMakeIface, OpMakeClosure, OpChanSend, OpPanic:
 				for k := range v.NumArgs() {
@@ -516,7 +541,18 @@ func collectEscapeSinks(
 					res.escapes |= ep.valParamOrigin(a)
 					res.envEscapes |= ep.valEnvOrigin(a)
 				}
-			case OpChanSelect, OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
+			case OpIntrinsic:
+				name := v.SymName()
+				if isPureReadOnlyIntrinsic(name) || name == "unsafe.String" {
+					break
+				}
+				for k := range v.NumArgs() {
+					a := v.ArgID(k)
+					res.mutated |= ep.valParamOrigin(a)
+					res.escapes |= ep.valParamOrigin(a)
+					res.envEscapes |= ep.valEnvOrigin(a)
+				}
+			case OpChanSelect, OpAtomic, OpLLVMIntrinsic,
 				OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall, OpGoSpawn, OpDeferPush:
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
@@ -525,6 +561,9 @@ func collectEscapeSinks(
 					res.envEscapes |= ep.valEnvOrigin(a)
 				}
 			case OpCall:
+				if v.SymName() == "internal/abi.NoEscape" {
+					break
+				}
 				if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
 					for k := range v.NumArgs() {
 						res.mutated |= ep.paramOrigin[v.ArgID(k)]
@@ -607,10 +646,16 @@ func collectEscapeSinks(
 // RetSlotParamMasks, and EnvFieldNoEscapeMask). When knownCallee is non-nil,
 // intra-package direct calls consult already-computed callee summaries.
 func analyzeLocalEscape(p *Package, f Func, knownCallee map[string]LocalEscape) LocalEscape {
+	sig := f.Sig()
+	if f.Sym() == "internal/abi.NoEscape" && sig.NumParams() == 1 {
+		return LocalEscape{
+			NoEscapeParamMask: 1,
+			ReadOnlyParamMask: 1,
+		}
+	}
 	if f.HasUintptrEscapes() {
 		return LocalEscape{}
 	}
-	sig := f.Sig()
 	allParams := paramBitMask(min(sig.NumParams(), 64))
 	nResults := sig.NumResults()
 
@@ -691,7 +736,7 @@ func refinePkgLocalEscapes(p *Package, funcs []FuncSummary) {
 				funcs[i].Escape = analyzeLocalEscape(p, f, known)
 			}
 		}
-		if funcs[i].Sym != "" {
+		if funcs[i].Sym != "" && len(funcs[i].Escape.CallEdges) == 0 {
 			known[funcs[i].Sym] = funcs[i].Escape
 		}
 	}

@@ -39,10 +39,26 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 	if len(ptrToAlloc) == 0 {
 		return nil
 	}
-	// Map derived values (OpConvert / OpFieldAddr) back to their root b0 OpAlloc.
-	valOwner := make(map[ssa.ValueID]ssa.ValueID, len(ptrToAlloc)*2)
+	// Map derived values (OpConvert / OpFieldAddr / OpPhi) back to their root b0 OpAlloc(s).
+	valOwners := make(map[ssa.ValueID][]ssa.ValueID, len(ptrToAlloc)*2)
 	for ptrID, allocID := range ptrToAlloc {
-		valOwner[ptrID] = allocID
+		valOwners[ptrID] = []ssa.ValueID{allocID}
+	}
+	appendOwners := func(dst ssa.ValueID, src []ssa.ValueID) {
+		cur := valOwners[dst]
+		for _, o := range src {
+			dup := false
+			for _, existing := range cur {
+				if existing == o {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				cur = append(cur, o)
+			}
+		}
+		valOwners[dst] = cur
 	}
 	disqualified := make(map[ssa.ValueID]bool)
 	for _, bid := range rpo {
@@ -51,29 +67,51 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			op := v.Op()
-			// Check if any operand derives from a candidate b0 OpAlloc.
+			// Check if any operand derives from candidate b0 OpAlloc(s).
 			for ai := range v.NumArgs() {
-				owner, ok := valOwner[v.ArgID(ai)]
-				if !ok || disqualified[owner] {
+				owners := valOwners[v.ArgID(ai)]
+				if len(owners) == 0 {
 					continue
 				}
 				switch op {
 				case goir.OpConvert, goir.OpFieldAddr:
 					if ai == 0 {
-						valOwner[v.ID()] = owner
+						appendOwners(v.ID(), owners)
 					} else {
-						disqualified[owner] = true
+						for _, owner := range owners {
+							disqualified[owner] = true
+						}
+					}
+				case goir.OpPhi:
+					if !v.IsMemory() {
+						appendOwners(v.ID(), owners)
+					} else {
+						for _, owner := range owners {
+							disqualified[owner] = true
+						}
 					}
 				case goir.OpCallIndirect:
 					if !v.HasFlag(goir.FlagDirectCall) {
-						disqualified[owner] = true
+						for _, owner := range owners {
+							disqualified[owner] = true
+						}
 					}
 				case goir.OpLoad:
 					if seenSafepoint {
-						disqualified[owner] = true
+						for _, owner := range owners {
+							disqualified[owner] = true
+						}
+					}
+				case goir.OpMemZero:
+					if ai != 0 {
+						for _, owner := range owners {
+							disqualified[owner] = true
+						}
 					}
 				default:
-					disqualified[owner] = true
+					for _, owner := range owners {
+						disqualified[owner] = true
+					}
 				}
 			}
 			// Track whether any instruction before subsequent loads in this block
@@ -82,7 +120,7 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
 				goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
 				goir.OpSelectN, goir.OpFieldAddr, goir.OpConvert, goir.OpLoad, goir.OpStore,
-				goir.OpPhi, goir.OpParam, goir.OpAlloc:
+				goir.OpMemZero, goir.OpPhi, goir.OpParam, goir.OpAlloc:
 			case goir.OpCall:
 				if v.SymName() != "runtime.coroFreeFrame" {
 					seenSafepoint = true
@@ -92,7 +130,7 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 			}
 		}
 		for ci := range gb.NumControls() {
-			if owner, ok := valOwner[gb.Control(ci)]; ok {
+			for _, owner := range valOwners[gb.Control(ci)] {
 				disqualified[owner] = true
 			}
 		}
@@ -254,6 +292,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 				}
 			case goir.OpSliceMake:
+				if fl.fusedMakeSlice[v.ID()] {
+					continue
+				}
 				if v.HasFlag(goir.FlagDStack) && v.NumArgs() != 3 {
 					elemT := fl.pl.pkg.Type(v.AuxType())
 					if elemT.Kind() == goir.TypeSlice {
@@ -321,6 +362,19 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						slot := allocSlot(max(dstT.Size(), 1), fmt.Sprintf("s2a_%d", v.ID()))
 						fl.preBoxSlot[v.ID()] = slot
 						fl.registerStackRange(slot, 0, dstT)
+					}
+					if v.HasFlag(goir.FlagStackBuf) {
+						if sk == goir.TypeString && dk == goir.TypeSlice && dstT.Elem().Kind() == goir.TypeUint8 {
+							if v.Arg(0).Op() == goir.OpConstString {
+								if n := int64(len(v.Arg(0).SymName())); n > 0 && n <= goir.MaxStackConstStringBytes {
+									fl.preAllocSlot[v.ID()] = allocSlot(n, fmt.Sprintf("str2b_%d", v.ID()))
+								}
+							} else {
+								fl.preAllocSlot[v.ID()] = allocSlot(goir.StackTmpBufBytes, fmt.Sprintf("str2b_%d", v.ID()))
+							}
+						} else if sk == goir.TypeSlice && srcT.Elem().Kind() == goir.TypeUint8 && dk == goir.TypeString {
+							fl.preAllocSlot[v.ID()] = allocSlot(goir.StackTmpBufBytes, fmt.Sprintf("b2str_%d", v.ID()))
+						}
 					}
 				}
 			}
