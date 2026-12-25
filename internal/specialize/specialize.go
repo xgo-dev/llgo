@@ -153,6 +153,9 @@ func AnalyzeAndRewrite(
 			continue
 		}
 		ctx.rewriteFile(i, f)
+		if ctx.editErr != nil {
+			return nil, ctx.editErr
+		}
 	}
 
 	res.Stats = ctx.stats
@@ -171,6 +174,9 @@ func AnalyzeAndRewrite(
 	// Remove dead import specs per file and determine package-wide pruned imports.
 	rewrittenTargets := ctx.rewrittenTargets()
 	prunedImports, remainingPkgImports := pruneFileImports(ctx, rewrittenTargets)
+	if ctx.editErr != nil {
+		return nil, ctx.editErr
+	}
 	res.PrunedImports = prunedImports
 
 	// Synthesize helper file if any specialized call needed helpers.
@@ -353,6 +359,7 @@ type pkgContext struct {
 	fileImports         []*fileImportInfo
 	fileEdits           [][]sourceEdit
 	curFileIdx          int
+	editErr             error
 	blockedPkgs         map[string]bool
 	helpers             *helperSet
 }

@@ -18,9 +18,15 @@ type LDFlagsSpec struct {
 	Extra           []string
 }
 
-// ParseLDFlags parses Go-compatible `-ldflags` entries (including
-// `-X importpath.name=value`, `-X=importpath.name=value`, `-s`, and `-w`) and
-// validates unrecognized extra linker flags.
+// ParseLDFlags parses Go-compatible `-ldflags` entries:
+//   - `-X importpath.name=value` and `-X=importpath.name=value` populate StringOverrides.
+//   - `-s[=bool]` and `-w[=bool]` control Strip and StripDebug.
+//   - `-extldflags <flags>` / `-extldflags=<flags>` expand, validate, and append
+//     tokens to Extra for forwarding to the native linker.
+//   - Go cmd/link-only flags (see consumeGoLinkerOnlyFlag) are validated for
+//     syntax/control characters and dropped rather than forwarded to native ld.
+//   - All remaining flags are validated against disallowed linker arguments and
+//     forwarded in Extra.
 func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 	spec := LDFlagsSpec{
 		StringOverrides: make(map[string]string),
@@ -117,17 +123,28 @@ func consumeGoLinkerOnlyFlag(tokens []string, idx int) (consumed int, matched bo
 	if !strings.HasPrefix(tok, "-") || tok == "-" {
 		return 0, false, nil
 	}
-	name, val, hasEq := strings.Cut(strings.TrimPrefix(tok, "-"), "=")
+	name, _, hasEq := strings.Cut(strings.TrimPrefix(tok, "-"), "=")
 	if name == "" {
 		return 0, false, nil
 	}
 
-	// Special-case -B=none / -B=gobuildid so native -Bsymbolic / -Bstatic keep passing through.
-	if name == "B" && hasEq && (val == "none" || val == "gobuildid") {
+	// Handle Go cmd/link -B <note> / -B=<note> while letting native linker
+	// flags such as -Bsymbolic, -Bstatic, and -Bdynamic pass through (their
+	// flag name is "Bsymbolic", not "B").
+	if name == "B" {
 		if err := validateControlChars(tok); err != nil {
 			return 0, false, err
 		}
-		return 1, true, nil
+		if hasEq {
+			return 1, true, nil
+		}
+		if idx+1 >= len(tokens) {
+			return 0, false, errors.New("build: -ldflags -B missing argument")
+		}
+		if err := validateControlChars(tokens[idx+1]); err != nil {
+			return 0, false, err
+		}
+		return 2, true, nil
 	}
 
 	switch name {
@@ -152,13 +169,13 @@ func consumeGoLinkerOnlyFlag(tokens []string, idx int) (consumed int, matched bo
 		if hasEq {
 			return 1, true, nil
 		}
-		if idx+1 < len(tokens) {
-			if err := validateControlChars(tokens[idx+1]); err != nil {
-				return 0, false, err
-			}
-			return 2, true, nil
+		if idx+1 >= len(tokens) {
+			return 0, false, fmt.Errorf("build: -ldflags -%s missing argument", name)
 		}
-		return 1, true, nil
+		if err := validateControlChars(tokens[idx+1]); err != nil {
+			return 0, false, err
+		}
+		return 2, true, nil
 	}
 	return 0, false, nil
 }

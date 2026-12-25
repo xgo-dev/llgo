@@ -432,7 +432,7 @@ not_applicable:
     reason: "not applicable: this case torture-tests segmented and growable Go stacks through deep unary recursion; LLGo runs goroutines on fixed native stacks, so matching Go's unbounded growable-stack mechanism is not currently an LLGo compatibility goal"
   - directive: rundir
     case: uintptrescapes.go
-    reason: "not applicable: this case recursively grows 4,096 1 KiB frames on a spawned goroutine to force Go stack copying; LLGo runs goroutines on fixed native stacks, so matching Go's growable-stack copying mechanism is not currently an LLGo compatibility goal"
+    reason: "not applicable: uintptrescapes.dir/main.go spawns four goroutines each holding a [1024]int local and calls a.F1/F2/M1/M2 (uintptrescapes.dir/a.go), which recurse 4,096 frames with a [1024]byte buffer (>4 MiB) to force Go stack growth and copying; LLGo runs goroutines on fixed native stacks, so matching Go's growable-stack copying mechanism is not currently an LLGo compatibility goal"
   - directive: runindir
     case: fixedbugs/issue11656.go
     reason: "not applicable: this case intentionally jumps to an artificial JIT-mapped bad PC with no unwind metadata and explicitly excludes gccgo and GoLLVM; LLGo relies on LLVM and native unwind tables, so unwinding from unannotated JIT code is not an LLGo compatibility goal"

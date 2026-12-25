@@ -16,8 +16,15 @@ type sourceEdit struct {
 	text  string
 }
 
+func (c *pkgContext) setEditErr(err error) {
+	if c != nil && c.editErr == nil && err != nil {
+		c.editErr = err
+	}
+}
+
 func (c *pkgContext) recordSourceEdit(fileIdx, start, end int, text string) {
 	if fileIdx < 0 || fileIdx >= len(c.fileEdits) || start < 0 || end < start {
+		c.setEditErr(fmt.Errorf("specialize: invalid source edit span [%d:%d] for file index %d", start, end, fileIdx))
 		return
 	}
 	edits := c.fileEdits[fileIdx]
@@ -34,15 +41,18 @@ func (c *pkgContext) recordSourceEdit(fileIdx, start, end int, text string) {
 
 func (c *pkgContext) recordExprEdit(orig ast.Node, repl ast.Expr) {
 	if c.fset == nil || orig == nil || repl == nil {
+		c.setEditErr(fmt.Errorf("specialize: cannot record expression edit with nil fset/node/replacement"))
 		return
 	}
 	startPos := c.fset.Position(orig.Pos())
 	endPos := c.fset.Position(orig.End())
 	if !startPos.IsValid() || !endPos.IsValid() || endPos.Offset < startPos.Offset {
+		c.setEditErr(fmt.Errorf("specialize: invalid expression span [%v..%v]", startPos, endPos))
 		return
 	}
 	var buf bytes.Buffer
 	if err := format.Node(&buf, token.NewFileSet(), repl); err != nil {
+		c.setEditErr(fmt.Errorf("specialize: format rewritten expression: %w", err))
 		return
 	}
 	c.recordSourceEdit(c.curFileIdx, startPos.Offset, endPos.Offset, buf.String())

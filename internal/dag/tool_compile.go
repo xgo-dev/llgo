@@ -22,25 +22,26 @@ import (
 // ToolCompileOptions configures the standalone `llgo tool compile` frontend
 // and export-data compilation mode.
 type ToolCompileOptions struct {
-	Dir            string
-	Files          []string
-	PkgPath        string
-	OutputPath     string
-	IncludeDirs    []string
-	LocalImportDir string
-	ImportCfg      string
-	Lang           string
-	Std            bool
-	CompilingRT    bool
-	Complete       bool
-	NoLocalImports bool
-	UnlimitedErrs  bool
-	HaltOnErr      bool
-	CacheDir       string
-	GOOS           string
-	GOARCH         string
-	TargetName     string
-	EnvOverrides   map[string]string
+	Dir             string
+	Files           []string
+	PkgPath         string
+	OutputPath      string
+	IncludeDirs     []string
+	LocalImportDir  string
+	ImportCfg       string
+	Lang            string
+	Std             bool
+	CompilingRT     bool
+	Complete        bool
+	NoLocalImports  bool
+	UnlimitedErrs   bool
+	HaltOnErr       bool
+	ShowRawFilename bool
+	CacheDir        string
+	GOOS            string
+	GOARCH          string
+	TargetName      string
+	EnvOverrides    map[string]string
 }
 
 // ToolCompileDiagnostic represents one compiler diagnostic in Go file:line:col format.
@@ -48,6 +49,9 @@ type ToolCompileDiagnostic struct {
 	File    string
 	Line    int
 	Col     int
+	RawFile string
+	RawLine int
+	RawCol  int
 	Message string
 }
 
@@ -108,6 +112,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		return nil, fmt.Errorf("compile: resolve Go toolchain: %w", err)
 	}
 
+	explicitCacheDir := strings.TrimSpace(opts.CacheDir) != "" || strings.TrimSpace(envGet("LLGO_CACHE")) != ""
 	cacheDir := strings.TrimSpace(opts.CacheDir)
 	if cacheDir == "" {
 		cacheDir = strings.TrimSpace(envGet("LLGO_CACHE"))
@@ -145,6 +150,12 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 	}
 
 	if len(parseDiags) > 0 {
+		if opts.ShowRawFilename {
+			attachRawLinePositions(fset, astFiles, parseDiags)
+		}
+		if opts.HaltOnErr && len(parseDiags) > 1 {
+			parseDiags = parseDiags[:1]
+		}
 		return &ToolCompileResult{
 			Diagnostics: parseDiags,
 			Failed:      true,
@@ -179,7 +190,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		pkgPath = pkgName
 	}
 
-	imp, err := newToolCompileImporter(wd, opts, spec, goTC, cacheDir, envGet("GOPATH"))
+	imp, err := newToolCompileImporter(wd, opts, spec, goTC, cacheDir, explicitCacheDir, envGet("GOPATH"), envGet("GOEXPERIMENT"))
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +250,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 
 	diags = append(diags, checkCompileDirectives(fset, astFiles, fileDirs, explicitLang)...)
 	if tpkg != nil && len(diags) == 0 {
-		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec.PtrSize())...)
+		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec)...)
 	}
 
 	if opts.Complete {
@@ -249,6 +260,12 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 	if len(diags) > 0 || (checkErr != nil && !ignorePre118Linkname) {
 		if len(diags) == 0 && checkErr != nil {
 			diags = append(diags, ToolCompileDiagnostic{Message: checkErr.Error()})
+		}
+		if opts.ShowRawFilename {
+			attachRawLinePositions(fset, astFiles, diags)
+		}
+		if opts.HaltOnErr {
+			diags = truncateAtFirstError(diags)
 		}
 		return &ToolCompileResult{
 			Diagnostics: diags,
@@ -373,4 +390,64 @@ func hasDiagAtLine(diags []ToolCompileDiagnostic, file string, line int) bool {
 
 func isRelativeImportPath(p string) bool {
 	return p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../")
+}
+
+func truncateAtFirstError(diags []ToolCompileDiagnostic) []ToolCompileDiagnostic {
+	if len(diags) == 0 {
+		return diags
+	}
+	end := 1
+	for end < len(diags) && strings.HasPrefix(diags[end].Message, "\t") {
+		end++
+	}
+	return diags[:end]
+}
+
+func attachRawLinePositions(fset *token.FileSet, files []*ast.File, diags []ToolCompileDiagnostic) {
+	if fset == nil || len(diags) == 0 {
+		return
+	}
+	type adjKey struct {
+		file string
+		line int
+	}
+	type rawLoc struct {
+		file string
+		line int
+	}
+	var rev map[adjKey]rawLoc
+	for _, af := range files {
+		if af == nil {
+			continue
+		}
+		tf := fset.File(af.Pos())
+		if tf == nil {
+			continue
+		}
+		nLines := tf.LineCount()
+		for rawLine := 1; rawLine <= nLines; rawLine++ {
+			pos := tf.LineStart(rawLine)
+			adj := fset.Position(pos)
+			raw := fset.PositionFor(pos, false)
+			if adj.Filename != raw.Filename || adj.Line != raw.Line {
+				if rev == nil {
+					rev = make(map[adjKey]rawLoc)
+				}
+				k := adjKey{file: adj.Filename, line: adj.Line}
+				if _, exists := rev[k]; !exists {
+					rev[k] = rawLoc{file: raw.Filename, line: raw.Line}
+				}
+			}
+		}
+	}
+	if len(rev) == 0 {
+		return
+	}
+	for i := range diags {
+		if rl, ok := rev[adjKey{file: diags[i].File, line: diags[i].Line}]; ok {
+			diags[i].RawFile = rl.file
+			diags[i].RawLine = rl.line
+			diags[i].RawCol = diags[i].Col
+		}
+	}
 }

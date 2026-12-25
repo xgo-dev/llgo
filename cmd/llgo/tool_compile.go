@@ -17,7 +17,7 @@ import (
 
 const defaultToolCompileMaxErrors = 10
 
-// countFlag implements Go cmd/compile counter/boolean flags such as -l, -l=4,
+// countFlag implements Go cmd/compile counter/boolean flags such as -l, -l=1,
 // -m, -m=2, -wb=0, -live, and -+.
 type countFlag int
 
@@ -42,6 +42,32 @@ func (c *countFlag) Set(s string) error {
 	return nil
 }
 
+// versionFlag implements Go cmd/compile's -V flag (matching objabi.AddVersionFlag),
+// accepting -V, -V=true, -V=false, -V=full, and -V=goexperiment.
+type versionFlag string
+
+func (v *versionFlag) String() string   { return string(*v) }
+func (v *versionFlag) IsBoolFlag() bool { return true }
+func (v *versionFlag) enabled() bool    { return *v != "" }
+func (v *versionFlag) Set(s string) error {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "true":
+		*v = "default"
+		return nil
+	case "false":
+		*v = ""
+		return nil
+	case "full":
+		*v = "full"
+		return nil
+	case "goexperiment":
+		*v = "goexperiment"
+		return nil
+	default:
+		return fmt.Errorf("invalid -V value %q (expected full, goexperiment, or boolean)", s)
+	}
+}
+
 type toolCompileFlags struct {
 	unlimitedErrs   bool
 	noColumns       bool
@@ -57,13 +83,14 @@ type toolCompileFlags struct {
 	complete        bool
 	noLocalImports  bool
 	trimpath        string
-	version         bool
+	version         versionFlag
 	haltOnErr       bool
-	debugFlags      multiStringFlag
 	envFlags        multiStringFlag
 	cacheDir        string
+	disableInline   countFlag
 
 	// Accepted for Go cmd/compile CLI compatibility (gc/backend-specific options).
+	debugFlags        multiStringFlag
 	pctFlag           countFlag
 	disableBounds     countFlag
 	debugExport       countFlag
@@ -71,7 +98,6 @@ type toolCompileFlags struct {
 	disableOpt        countFlag
 	asmListing        countFlag
 	debugParseTree    countFlag
-	disableInline     countFlag
 	optDecisions      countFlag
 	debugWrappers     countFlag
 	traceDebug        countFlag
@@ -124,7 +150,7 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 
 	fs.BoolVar(&f.unlimitedErrs, "e", false, "no limit on number of errors reported")
 	fs.BoolVar(&f.noColumns, "C", false, "disable printing of columns in error messages")
-	fs.BoolVar(&f.showRawFilename, "L", false, "show actual file names for //line positions")
+	fs.BoolVar(&f.showRawFilename, "L", false, "also show actual file names for //line positions")
 	fs.StringVar(&f.output, "o", "", "write export/object output to file")
 	fs.StringVar(&f.pkgPath, "p", "", "set expected package import path")
 	fs.Var(&f.includeDirs, "I", "add directory to import search path")
@@ -136,13 +162,14 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.complete, "complete", false, "compiling complete package")
 	fs.BoolVar(&f.noLocalImports, "nolocalimports", false, "reject local (relative) imports")
 	fs.StringVar(&f.trimpath, "trimpath", "", "remove prefix from recorded source file paths")
-	fs.BoolVar(&f.version, "V", false, "print version and exit")
-	fs.BoolVar(&f.haltOnErr, "h", false, "halt on error")
-	fs.Var(&f.debugFlags, "d", "enable debugging settings")
+	fs.Var(&f.version, "V", "print version and exit (supports -V=full, -V=goexperiment)")
+	fs.BoolVar(&f.haltOnErr, "h", false, "halt after the first error diagnostic")
 	fs.Var(&f.envFlags, "env", "add key=value to environment")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
+	fs.Var(&f.disableInline, "l", "disable inlining (only 0 and 1 are supported)")
 
 	// Compatible gc/backend options accepted without failing flag parsing.
+	fs.Var(&f.debugFlags, "d", "accepted for gc CLI compatibility (gc debug settings)")
 	fs.Var(&f.pctFlag, "%", "debug non-static initializers")
 	fs.Var(&f.disableBounds, "B", "disable bounds checking")
 	fs.Var(&f.debugExport, "E", "debug symbol export")
@@ -150,7 +177,6 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.Var(&f.disableOpt, "N", "disable optimizations")
 	fs.Var(&f.asmListing, "S", "print assembly listing")
 	fs.Var(&f.debugParseTree, "W", "debug parse tree after type checking")
-	fs.Var(&f.disableInline, "l", "disable inlining")
 	fs.Var(&f.optDecisions, "m", "print optimization decisions")
 	fs.Var(&f.debugWrappers, "r", "debug generated wrappers")
 	fs.Var(&f.traceDebug, "t", "enable tracing for debugging the compiler")
@@ -230,9 +256,13 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if fl.version {
-		fmt.Fprintf(stdout, "compile version %s (%s/%s)\n", llgoVersion, runtime.GOOS, runtime.GOARCH)
+	if fl.version.enabled() {
+		printToolCompileVersion(stdout, string(fl.version))
 		return 0
+	}
+	if fl.disableInline < 0 || fl.disableInline > 1 {
+		fmt.Fprintf(stderr, "llgo tool compile: invalid -l value %d: only 0 and 1 are supported\n", fl.disableInline)
+		return 2
 	}
 
 	files := fs.Args()
@@ -258,22 +288,23 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 	}
 
 	res, err := dag.ToolCompile(context.Background(), dag.ToolCompileOptions{
-		Dir:            wd,
-		Files:          files,
-		PkgPath:        fl.pkgPath,
-		OutputPath:     fl.output,
-		IncludeDirs:    []string(fl.includeDirs),
-		LocalImportDir: fl.localImportDir,
-		ImportCfg:      fl.importCfg,
-		Lang:           fl.lang,
-		Std:            fl.std,
-		CompilingRT:    fl.compilingRT > 0,
-		Complete:       fl.complete,
-		NoLocalImports: fl.noLocalImports,
-		UnlimitedErrs:  fl.unlimitedErrs,
-		HaltOnErr:      fl.haltOnErr,
-		CacheDir:       fl.cacheDir,
-		EnvOverrides:   envOverrides,
+		Dir:             wd,
+		Files:           files,
+		PkgPath:         fl.pkgPath,
+		OutputPath:      fl.output,
+		IncludeDirs:     []string(fl.includeDirs),
+		LocalImportDir:  fl.localImportDir,
+		ImportCfg:       fl.importCfg,
+		Lang:            fl.lang,
+		Std:             fl.std,
+		CompilingRT:     fl.compilingRT > 0,
+		Complete:        fl.complete,
+		NoLocalImports:  fl.noLocalImports,
+		UnlimitedErrs:   fl.unlimitedErrs,
+		HaltOnErr:       fl.haltOnErr,
+		ShowRawFilename: fl.showRawFilename,
+		CacheDir:        fl.cacheDir,
+		EnvOverrides:    envOverrides,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
@@ -281,7 +312,7 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if res != nil && len(res.Diagnostics) > 0 {
-		writeToolCompileDiagnostics(stderr, res.Diagnostics, fl.noColumns, fl.unlimitedErrs, fl.trimpath)
+		writeToolCompileDiagnostics(stderr, res.Diagnostics, fl.noColumns, fl.unlimitedErrs, fl.haltOnErr, fl.trimpath)
 	}
 	if res != nil && res.Failed {
 		return 2
@@ -289,21 +320,41 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func printToolCompileVersion(w io.Writer, mode string) {
+	goexp := strings.TrimSpace(os.Getenv("GOEXPERIMENT"))
+	if mode == "goexperiment" {
+		fmt.Fprintln(w, goexp)
+		return
+	}
+	extra := ""
+	if goexp != "" {
+		extra += " X:" + goexp
+	}
+	if mode == "full" {
+		extra += " buildID=" + llgoVersion
+	}
+	fmt.Fprintf(w, "compile version %s (%s/%s)%s\n", llgoVersion, runtime.GOOS, runtime.GOARCH, extra)
+}
+
 func writeToolCompileDiagnostics(
 	w io.Writer,
 	diags []dag.ToolCompileDiagnostic,
 	noColumns bool,
 	unlimited bool,
+	haltOnErr bool,
 	trimpath string,
 ) {
 	emitted := 0
 	lastLoc := ""
 	for _, d := range diags {
 		isContinuation := strings.HasPrefix(d.Message, "\t")
+		if haltOnErr && !isContinuation && emitted >= 1 {
+			return
+		}
 		if !unlimited && !isContinuation && emitted >= defaultToolCompileMaxErrors {
 			loc := lastLoc
 			if loc == "" {
-				loc = formatCompileDiagLocation(applyTrimPath(d.File, trimpath), d.Line, d.Col, noColumns)
+				loc = formatCompileDiagLocation(d, noColumns, trimpath)
 			}
 			if loc != "" {
 				fmt.Fprintf(w, "%s: too many errors\n", loc)
@@ -312,8 +363,7 @@ func writeToolCompileDiagnostics(
 			}
 			return
 		}
-		file := applyTrimPath(d.File, trimpath)
-		loc := formatCompileDiagLocation(file, d.Line, d.Col, noColumns)
+		loc := formatCompileDiagLocation(d, noColumns, trimpath)
 		if isContinuation {
 			msg := strings.TrimPrefix(d.Message, "\t")
 			if strings.Contains(msg, " refers to ") {
@@ -339,7 +389,21 @@ func writeToolCompileDiagnostics(
 	}
 }
 
-func formatCompileDiagLocation(file string, line, col int, noColumns bool) string {
+func formatCompileDiagLocation(d dag.ToolCompileDiagnostic, noColumns bool, trimpath string) string {
+	base := formatFileLineCol(applyTrimPath(d.File, trimpath), d.Line, d.Col, noColumns)
+	if base == "" {
+		return ""
+	}
+	if d.RawFile != "" && d.RawLine > 0 {
+		raw := formatFileLineCol(applyTrimPath(d.RawFile, trimpath), d.RawLine, d.RawCol, noColumns)
+		if raw != "" && raw != base {
+			return base + "[" + raw + "]"
+		}
+	}
+	return base
+}
+
+func formatFileLineCol(file string, line, col int, noColumns bool) string {
 	if file == "" || line <= 0 {
 		return ""
 	}

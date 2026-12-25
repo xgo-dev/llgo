@@ -191,10 +191,17 @@ func main() {
 		t.Fatalf("live strings import was dropped:\n%s", outSrc)
 	}
 
-	// Guard paths on recordSourceEdit / recordExprEdit / buildPatchedOverlays.
+	// Guard paths on recordSourceEdit / recordExprEdit record errors instead of silently swallowing them.
 	var ctx pkgContext
 	ctx.recordSourceEdit(-1, 0, 1, "x")
-	ctx.recordExprEdit(nil, nil)
+	if ctx.editErr == nil {
+		t.Fatal("expected recordSourceEdit with out-of-range fileIdx to record editErr")
+	}
+	var ctx2 pkgContext
+	ctx2.recordExprEdit(nil, nil)
+	if ctx2.editErr == nil {
+		t.Fatal("expected recordExprEdit with nil inputs to record editErr")
+	}
 	if _, _, _, err := buildPatchedOverlays([][]byte{[]byte("package p\n")}, [][]sourceEdit{{{start: 0, end: 99, text: "x"}}}, []string{"a.go"}, "", nil); err == nil {
 		t.Fatal("expected buildPatchedOverlays edit error")
 	}

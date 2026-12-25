@@ -483,7 +483,7 @@ For source builds and Pixi, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Go environment
 
-> **Current NewGen `dev` CLI subset**: The in-tree `cmd/llgo` currently implements `build`, `run`, `ir`, `env` (printing `GOOS`, `GOARCH`, `GOROOT`, `LLGO_CACHE`, `LLGO_CLANG`), `clean` (`-cache`, `-cache-dir`), `version`, and `help`. The broader `env` flags (`-json`, `-target`, `-changed`, `-w`, `-u`) and Go-toolchain subcommands (`mod`, `list`, `get`, `fix`, `generate`, `vet`, `fmt`, `work`, `install`, `test`, `tool compile`) described below track the full CLI parity target.
+> **Current NewGen `dev` CLI subset**: The in-tree `cmd/llgo` currently implements `build`, `run`, `test`, `tool compile`, `ir`, `env` (printing `GOOS`, `GOARCH`, `GOROOT`, `LLGO_CACHE`, `LLGO_CLANG`), `clean` (`-cache`, `-cache-dir`), `version`, and `help`. The broader `env` flags (`-json`, `-target`, `-changed`, `-w`, `-u`) and Go-toolchain subcommands (`mod`, `list`, `get`, `fix`, `generate`, `vet`, `fmt`, `work`, `install`) described below track the full CLI parity target.
 
 Use `llgo env GOOS GOARCH` to query Go environment values and `llgo env LLGO_ROOT LLGO_RUNTIME_DIR LLGO_LLVM_VERSION` to inspect the LLGo installation and selected LLVM toolchain. With no variable names it prints both sets. `-json` provides machine-readable output, and `-target name` adds the resolved `LLGO_TARGET_*` fields for an embedded target without downloading tools or building libraries. For `LLGO_*` fields, `-changed` includes only values explicitly set in the process environment and omits derived values; Go fields retain the underlying `go env -changed` behavior. Paths for optional packaged tools are empty when the payload is not installed.
 

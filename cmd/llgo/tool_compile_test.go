@@ -16,10 +16,25 @@ func TestGCFlagsParsingAndOptOverride(t *testing.T) {
 		t.Fatal("expected all=-N -l to disable opt")
 	}
 	if !gcFlagsDisableOpt([]string{"-l"}) {
-		t.Fatal("expected -l to disable opt")
+		t.Fatal("expected -l (level 1) to disable opt")
 	}
-	if !gcFlagsDisableOpt([]string{"./...=-l=0"}) {
-		t.Fatal("expected ./...=-l=0 to disable opt")
+	if !gcFlagsDisableOpt([]string{"./...=-l=1"}) {
+		t.Fatal("expected ./...=-l=1 to disable opt")
+	}
+	if !gcFlagsDisableOpt([]string{"-N=1"}) {
+		t.Fatal("expected -N=1 to disable opt")
+	}
+	if gcFlagsDisableOpt([]string{"all=-l=0"}) {
+		t.Fatal("expected all=-l=0 (gc default: inlining on) NOT to disable opt")
+	}
+	if gcFlagsDisableOpt([]string{"-l -l"}) {
+		t.Fatal("expected -l -l (level 2: inlining on) NOT to disable opt")
+	}
+	if gcFlagsDisableOpt([]string{"-l -l=0"}) {
+		t.Fatal("expected -l -l=0 override NOT to disable opt")
+	}
+	if gcFlagsDisableOpt([]string{"-N=0"}) {
+		t.Fatal("expected -N=0 NOT to disable opt")
 	}
 	if gcFlagsDisableOpt([]string{"-d=converthash=qy", "-l=4", "", `invalid "quote`}) {
 		t.Fatal("expected -d=converthash=qy and -l=4 not to disable opt")
@@ -81,6 +96,26 @@ func TestToolSubcommandDispatchAndFlags(t *testing.T) {
 	errBuf.Reset()
 	if code := runCLI([]string{"tool", "compile", "-V"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), llgoVersion) {
 		t.Fatalf("tool compile -V = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-V=full"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), llgoVersion) {
+		t.Fatalf("tool compile -V=full = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-V=goexperiment"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("tool compile -V=goexperiment = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-V=bogus"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool compile -V=bogus = %d, want 2", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-l=4", "a.go"}, nil, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "only 0 and 1 are supported") {
+		t.Fatalf("tool compile -l=4 = (%d, %q), want code 2 and 'only 0 and 1 are supported'", code, errBuf.String())
 	}
 
 	out.Reset()
@@ -203,6 +238,32 @@ func TestToolCompileCLIEndToEndAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected too many errors at 10th error line 13, got:\n%s", gotErr)
 	}
 
+	// 2b. -h halts after first error, and -L shows raw filename for //line directives.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"tool", "compile", "-e", "-h", "-C", "-trimpath=" + dir, "-cache-dir=" + cacheDir, badPath,
+	}, nil, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("compile -h bad.go exited %d, want 2", code)
+	}
+	if lines := strings.Split(strings.TrimSpace(errBuf.String()), "\n"); len(lines) != 1 {
+		t.Fatalf("expected -h to halt after 1 diagnostic, got %d:\n%s", len(lines), errBuf.String())
+	}
+
+	lineDirPath := filepath.Join(dir, "linedir.go")
+	if err := os.WriteFile(lineDirPath, []byte("package p\n//line virtual.go:100\nvar _ = missingIdent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"tool", "compile", "-e", "-C", "-L", "-trimpath=" + dir, "-cache-dir=" + cacheDir, lineDirPath,
+	}, nil, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "virtual.go:100[linedir.go:3]:") {
+		t.Fatalf("expected -L to include [rawFile:rawLine], code=%d stderr=%q", code, errBuf.String())
+	}
+
 	// 3. Direct formatting of continuation lines and unlocated diagnostics.
 	var diagBuf bytes.Buffer
 	writeToolCompileDiagnostics(&diagBuf, []dag.ToolCompileDiagnostic{
@@ -212,7 +273,7 @@ func TestToolCompileCLIEndToEndAndDiagnostics(t *testing.T) {
 		{File: "/a/x.go", Line: 4, Col: 2, Message: "\tother declaration of L"},
 		{Message: "general error"},
 		{Message: "\tcontinuation without pos"},
-	}, false, true, "/a")
+	}, false, true, false, "/a")
 	formatted := diagBuf.String()
 	if !strings.Contains(formatted, "x.go:5:2: invalid recursive type A\n\tx.go:6:3: A refers to A\n") {
 		t.Fatalf("unexpected cycle continuation formatting:\n%s", formatted)

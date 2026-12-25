@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"fmt"
 	"go/ast"
 	gobuild "go/build"
@@ -13,7 +13,6 @@ import (
 	gotypes "go/types"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -23,12 +22,13 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const toolCompileL1CacheVersion = "tool-compile-l1-v1"
+const toolCompileL1CacheDomain = "llgo-tool-compile-l1-v2\x00"
 
 var llgoExportMagic = []byte("LLGOEX01")
 
 type toolCompileImporter struct {
 	wd             string
+	rootDir        string
 	localImportDir string
 	includeDirs    []string
 	importMap      map[string]string
@@ -38,10 +38,12 @@ type toolCompileImporter struct {
 	gopaths        []string
 	modRoot        string
 	modPath        string
-	l1CacheDir     string
+	diskCache      *DiskCache
 	buildCtx       gobuild.Context
+	goExperiment   string
 	pkgs           map[string]*gotypes.Package
 	loading        map[string]bool
+	loadingDirs    map[string]bool
 }
 
 func newToolCompileImporter(
@@ -50,7 +52,9 @@ func newToolCompileImporter(
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
 	cacheDir string,
+	explicitCacheDir bool,
 	gopathEnv string,
+	goExperiment string,
 ) (*toolCompileImporter, error) {
 	impMap := make(map[string]string)
 	pkgFiles := make(map[string]string)
@@ -60,14 +64,16 @@ func newToolCompileImporter(
 		}
 	}
 
-	probeDir := wd
+	rootDir := wd
 	if len(opts.Files) > 0 {
 		if abs, err := filepath.Abs(opts.Files[0]); err == nil {
-			probeDir = filepath.Dir(abs)
+			rootDir = filepath.Dir(abs)
 		}
 	}
-	modRoot, modPath := findEnclosingModule(probeDir)
-	if modRoot == "" && probeDir != wd {
+	rootDir = filepath.Clean(rootDir)
+
+	modRoot, modPath := findEnclosingModule(rootDir)
+	if modRoot == "" && rootDir != filepath.Clean(wd) {
 		modRoot, modPath = findEnclosingModule(wd)
 	}
 
@@ -80,9 +86,16 @@ func newToolCompileImporter(
 		}
 	}
 
-	var l1CacheDir string
+	var dc *DiskCache
 	if cacheDir != "" {
-		l1CacheDir = filepath.Join(cacheDir, toolCompileL1CacheVersion)
+		opened, err := OpenDiskCache(cacheDir, DiskCacheOptions{})
+		if err != nil {
+			if explicitCacheDir {
+				return nil, fmt.Errorf("compile: open cache dir %s: %w", cacheDir, err)
+			}
+		} else {
+			dc = opened
+		}
 	}
 
 	bc := gobuild.Default
@@ -92,10 +105,32 @@ func newToolCompileImporter(
 	bc.CgoEnabled = false
 	bc.Compiler = "gc"
 	bc.ReleaseTags = releaseTagsForGoMinor(goTC.Minor)
+	if goexp := strings.TrimSpace(goExperiment); goexp != "" {
+		bc.ToolTags = applyGoExperimentTags(bc.ToolTags, goexp)
+	}
+
+	loading := make(map[string]bool)
+	loadingDirs := make(map[string]bool)
+	if rootDir != "" {
+		loadingDirs[rootDir] = true
+	}
+	if explicitPkg := strings.TrimSpace(opts.PkgPath); explicitPkg != "" && explicitPkg != "main" {
+		loading[explicitPkg] = true
+	}
+	if modRoot != "" && modPath != "" {
+		if rel, err := filepath.Rel(modRoot, rootDir); err == nil && !strings.HasPrefix(rel, "..") {
+			rootModPkg := modPath
+			if rel != "." {
+				rootModPkg = modPath + "/" + filepath.ToSlash(rel)
+			}
+			loading[rootModPkg] = true
+		}
+	}
 
 	return &toolCompileImporter{
-		wd:             wd,
-		localImportDir: opts.LocalImportDir,
+		wd:             filepath.Clean(wd),
+		rootDir:        rootDir,
+		localImportDir: strings.TrimSpace(opts.LocalImportDir),
 		includeDirs:    slices.Clone(opts.IncludeDirs),
 		importMap:      impMap,
 		packageFiles:   pkgFiles,
@@ -104,11 +139,33 @@ func newToolCompileImporter(
 		gopaths:        gopaths,
 		modRoot:        modRoot,
 		modPath:        modPath,
-		l1CacheDir:     l1CacheDir,
+		diskCache:      dc,
 		buildCtx:       bc,
+		goExperiment:   strings.TrimSpace(goExperiment),
 		pkgs:           make(map[string]*gotypes.Package),
-		loading:        make(map[string]bool),
+		loading:        loading,
+		loadingDirs:    loadingDirs,
 	}, nil
+}
+
+func applyGoExperimentTags(base []string, goexp string) []string {
+	var kept []string
+	for _, tag := range base {
+		if !strings.HasPrefix(tag, "goexperiment.") {
+			kept = append(kept, tag)
+		}
+	}
+	if goexp == "none" {
+		return kept
+	}
+	for _, tok := range strings.Split(goexp, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || strings.HasPrefix(tok, "no") {
+			continue
+		}
+		kept = append(kept, "goexperiment."+tok)
+	}
+	return kept
 }
 
 func releaseTagsForGoMinor(minor int) []string {
@@ -190,6 +247,29 @@ func (imp *toolCompileImporter) Import(path string) (*gotypes.Package, error) {
 	return imp.ImportFrom(path, imp.wd, 0)
 }
 
+func (imp *toolCompileImporter) resolveRelativeBase(srcDir, relImport string) string {
+	if imp.localImportDir != "" {
+		return imp.localImportDir
+	}
+	cleanSrc := ""
+	if srcDir != "" {
+		cleanSrc = filepath.Clean(srcDir)
+	}
+	// Inside an already-imported subpackage (distinct from rootDir), resolve
+	// relative imports against the subpackage's own source directory.
+	if cleanSrc != "" && cleanSrc != imp.rootDir {
+		return cleanSrc
+	}
+	// For root package files, prefer working directory (matching cmd/compile),
+	// falling back to srcDir if the target only exists beside the source file.
+	if imp.wd != "" {
+		if dirHasGoFiles(filepath.Join(imp.wd, filepath.FromSlash(relImport))) || cleanSrc == "" {
+			return imp.wd
+		}
+	}
+	return cleanSrc
+}
+
 func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.ImportMode) (*gotypes.Package, error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
@@ -199,13 +279,7 @@ func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.Import
 	}
 
 	if isRelativeImportPath(path) {
-		base := srcDir
-		if base == "" {
-			base = imp.localImportDir
-		}
-		if base == "" {
-			base = imp.wd
-		}
+		base := imp.resolveRelativeBase(srcDir, path)
 		targetDir := filepath.Clean(filepath.Join(base, filepath.FromSlash(path)))
 		canonPath := path
 		if imp.modRoot != "" && imp.modPath != "" {
@@ -223,7 +297,10 @@ func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.Import
 		if p, ok := imp.pkgs[canonPath]; ok {
 			return p, nil
 		}
-		p, err := imp.importFromSourceDir(canonPath, targetDir, directive.ScopeUser, false)
+		if imp.loadingDirs[targetDir] {
+			return nil, fmt.Errorf("import cycle not allowed (importing %q)", path)
+		}
+		p, err := imp.importFromSourceDir(canonPath, targetDir, directive.ScopeUser)
 		if err == nil {
 			imp.pkgs[targetDir] = p
 			imp.pkgs[canonPath] = p
@@ -267,7 +344,7 @@ func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.Import
 		rel = strings.TrimPrefix(rel, "/")
 		targetDir := filepath.Join(imp.modRoot, filepath.FromSlash(rel))
 		if dirHasGoFiles(targetDir) {
-			p, err := imp.importFromSourceDir(path, targetDir, directive.ScopeUser, false)
+			p, err := imp.importFromSourceDir(path, targetDir, directive.ScopeUser)
 			if err != nil {
 				return nil, err
 			}
@@ -291,7 +368,7 @@ func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.Import
 	for _, gp := range imp.gopaths {
 		cand := filepath.Join(gp, "src", filepath.FromSlash(path))
 		if dirHasGoFiles(cand) {
-			p, err := imp.importFromSourceDir(path, cand, directive.ScopeUser, false)
+			p, err := imp.importFromSourceDir(path, cand, directive.ScopeUser)
 			if err != nil {
 				return nil, err
 			}
@@ -300,7 +377,7 @@ func (imp *toolCompileImporter) ImportFrom(path, srcDir string, _ gotypes.Import
 		}
 	}
 
-	// 6. GOROOT standard library (with persistent L1 ExportData disk cache).
+	// 6. GOROOT standard library (with hardened content-addressed L1 DiskCache).
 	if stdDir, stdPath, ok := imp.resolveGorootDir(path); ok {
 		scope := directive.ScopeStdPatch
 		if stdPath == "runtime" || strings.HasPrefix(stdPath, "runtime/internal/") || strings.HasPrefix(stdPath, "internal/runtime/") {
@@ -329,7 +406,7 @@ func (imp *toolCompileImporter) tryImportFromIncludeDir(path, dir string) (*goty
 	}
 	subDir := filepath.Join(dir, rel)
 	if dirHasGoFiles(subDir) {
-		p, ierr := imp.importFromSourceDir(path, subDir, directive.ScopeUser, false)
+		p, ierr := imp.importFromSourceDir(path, subDir, directive.ScopeUser)
 		return p, true, ierr
 	}
 	return nil, false, nil
@@ -362,40 +439,133 @@ func (imp *toolCompileImporter) resolveGorootDir(path string) (string, string, b
 	return "", "", false
 }
 
-func (imp *toolCompileImporter) gorootCachePath(stdPath string) string {
-	if imp.l1CacheDir == "" {
-		return ""
-	}
+func computeGorootL1ActionID(
+	stdPath string,
+	scope directive.PackageScope,
+	ptrSize, wordSize, i64Align int64,
+	goos, goarch, triple string,
+	cgoEnabled bool,
+	buildTags, releaseTags []string,
+	fileNames []string,
+	fileContents [][]byte,
+) [32]byte {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		toolCompileL1CacheVersion,
-		filepath.Clean(imp.goTC.GOROOT),
-		imp.goTC.Version,
-		imp.spec.GOOS,
-		imp.spec.GOARCH,
-		runtime.Version(),
-		stdPath,
-	)
-	return filepath.Join(imp.l1CacheDir, hex.EncodeToString(h.Sum(nil))+".exp")
+	var nbuf [8]byte
+	writeU64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(nbuf[:], v)
+		h.Write(nbuf[:])
+	}
+	writeStr := func(s string) {
+		writeU64(uint64(len(s)))
+		h.Write([]byte(s))
+	}
+	writeStrList := func(list []string) {
+		sorted := slices.Clone(list)
+		slices.Sort(sorted)
+		writeU64(uint64(len(sorted)))
+		for _, item := range sorted {
+			writeStr(item)
+		}
+	}
+
+	h.Write([]byte(toolCompileL1CacheDomain))
+	writeU64(types.ExportVersion())
+	writeStr(stdPath)
+	writeU64(uint64(scope))
+	writeU64(uint64(ptrSize))
+	writeU64(uint64(wordSize))
+	writeU64(uint64(i64Align))
+	writeStr(goos)
+	writeStr(goarch)
+	writeStr(triple)
+	if cgoEnabled {
+		writeU64(1)
+	} else {
+		writeU64(0)
+	}
+	writeStrList(buildTags)
+	writeStrList(releaseTags)
+	writeU64(uint64(len(fileNames)))
+	for i, name := range fileNames {
+		writeStr(name)
+		var content []byte
+		if i < len(fileContents) {
+			content = fileContents[i]
+		}
+		sum := sha256.Sum256(content)
+		h.Write(sum[:])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
 }
 
 func (imp *toolCompileImporter) importGorootPkg(stdPath, stdDir string, scope directive.PackageScope) (*gotypes.Package, error) {
-	cacheFile := imp.gorootCachePath(stdPath)
-	if cacheFile != "" {
-		if data, err := os.ReadFile(cacheFile); err == nil && bytes.HasPrefix(data, llgoExportMagic) {
-			exImp := types.ImporterFromExportData(map[string][]byte{stdPath: data}, imp)
-			if p, ierr := exImp.Import(stdPath); ierr == nil && p != nil {
-				return p, nil
+	goFiles, err := imp.matchDirGoFiles(stdDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(goFiles) == 0 {
+		return nil, fmt.Errorf("no buildable Go source files in %s", stdDir)
+	}
+	fileNames := make([]string, len(goFiles))
+	fileContents := make([][]byte, len(goFiles))
+	for i, gf := range goFiles {
+		fileNames[i] = filepath.Base(gf)
+		data, rerr := os.ReadFile(gf)
+		if rerr != nil {
+			return nil, rerr
+		}
+		fileContents[i] = data
+	}
+
+	info := imp.spec.Info()
+	var effectiveTags []string
+	effectiveTags = append(effectiveTags, imp.buildCtx.BuildTags...)
+	effectiveTags = append(effectiveTags, imp.buildCtx.ToolTags...)
+	if imp.goExperiment != "" {
+		effectiveTags = append(effectiveTags, "GOEXPERIMENT="+imp.goExperiment)
+	}
+	actionID := computeGorootL1ActionID(
+		stdPath,
+		scope,
+		info.PtrSize,
+		info.WordSize,
+		info.I64Align,
+		imp.spec.GOOS,
+		imp.spec.GOARCH,
+		imp.spec.Triple,
+		imp.buildCtx.CgoEnabled,
+		effectiveTags,
+		imp.buildCtx.ReleaseTags,
+		fileNames,
+		fileContents,
+	)
+
+	if imp.diskCache != nil {
+		if ref, hit, gerr := imp.diskCache.Get(actionID); gerr == nil && hit {
+			if data, rerr := os.ReadFile(ref.Path); rerr == nil && bytes.HasPrefix(data, llgoExportMagic) {
+				exImp := types.ImporterFromExportData(map[string][]byte{stdPath: data}, imp)
+				if p, ierr := exImp.Import(stdPath); ierr == nil && p != nil {
+					return p, nil
+				}
 			}
 		}
 	}
-	return imp.importFromSourceDir(stdPath, stdDir, scope, cacheFile != "")
+
+	tpkg, err := imp.checkSourceFiles(stdPath, stdDir, scope, goFiles, fileContents)
+	if err != nil {
+		return nil, err
+	}
+	if imp.diskCache != nil {
+		_, _ = imp.diskCache.PutBytes(actionID, tpkg.ExportData())
+	}
+	return tpkg.GoPackage(), nil
 }
 
 func (imp *toolCompileImporter) importFromSourceDir(
 	pkgPath, dir string,
 	scope directive.PackageScope,
-	cacheL1 bool,
 ) (*gotypes.Package, error) {
 	goFiles, err := imp.matchDirGoFiles(dir)
 	if err != nil {
@@ -404,16 +574,39 @@ func (imp *toolCompileImporter) importFromSourceDir(
 	if len(goFiles) == 0 {
 		return nil, fmt.Errorf("no buildable Go source files in %s", dir)
 	}
+	fileContents := make([][]byte, len(goFiles))
+	for i, gf := range goFiles {
+		data, rerr := os.ReadFile(gf)
+		if rerr != nil {
+			return nil, rerr
+		}
+		fileContents[i] = data
+	}
+	tpkg, err := imp.checkSourceFiles(pkgPath, dir, scope, goFiles, fileContents)
+	if err != nil {
+		return nil, err
+	}
+	return tpkg.GoPackage(), nil
+}
+
+func (imp *toolCompileImporter) checkSourceFiles(
+	pkgPath, dir string,
+	scope directive.PackageScope,
+	goFiles []string,
+	fileContents [][]byte,
+) (*types.Package, error) {
+	cleanDir := filepath.Clean(dir)
+	if imp.loadingDirs[cleanDir] {
+		return nil, fmt.Errorf("import cycle not allowed (importing %q)", pkgPath)
+	}
+	imp.loadingDirs[cleanDir] = true
+	defer delete(imp.loadingDirs, cleanDir)
 
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(goFiles))
 	fileDirs := make([]*directive.FileDirectives, 0, len(goFiles))
-	for _, gf := range goFiles {
-		src, rerr := os.ReadFile(gf)
-		if rerr != nil {
-			return nil, rerr
-		}
-		af, perr := goparser.ParseFile(fset, gf, src, goparser.ParseComments)
+	for i, gf := range goFiles {
+		af, perr := goparser.ParseFile(fset, gf, fileContents[i], goparser.ParseComments)
 		if perr != nil {
 			return nil, perr
 		}
@@ -426,16 +619,7 @@ func (imp *toolCompileImporter) importFromSourceDir(
 		Scope:    scope,
 		Importer: imp,
 	}
-	tpkg, err := tcfg.Check(fset, pkgPath, astFiles, fileDirs, nil)
-	if err != nil {
-		return nil, err
-	}
-	if cacheL1 {
-		if cacheFile := imp.gorootCachePath(pkgPath); cacheFile != "" {
-			_ = writeFileAtomic(cacheFile, tpkg.ExportData())
-		}
-	}
-	return tpkg.GoPackage(), nil
+	return tcfg.Check(fset, pkgPath, astFiles, fileDirs, nil)
 }
 
 func (imp *toolCompileImporter) matchDirGoFiles(dir string) ([]string, error) {
@@ -482,27 +666,5 @@ func writeFileAtomic(dst string, data []byte) error {
 			return err
 		}
 	}
-	tmp, err := os.CreateTemp(parent, ".llgo-compile-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return PublishFile(dst, data, 0o644)
 }

@@ -11,11 +11,33 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/target"
 )
 
 const (
 	goMaxChanElemBytes = 1 << 16 // Go runtime channel element limit (64 KiB)
 )
+
+// archMaxWidth returns Go cmd/compile's MaxWidth for spec's target architecture:
+//   - mips / mipsle: (1 << 31) - 1
+//   - other 32-bit non-wasm targets (386, arm, ...): (1 << 32) - 1
+//   - 64-bit targets and wasm: 1 << 50
+func archMaxWidth(spec *target.Spec) int64 {
+	if spec != nil {
+		switch spec.GOARCH {
+		case "mips", "mipsle":
+			return (1 << 31) - 1
+		case "386", "arm":
+			return (1 << 32) - 1
+		case "wasm", "amd64", "arm64", "loong64", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x":
+			return 1 << 50
+		}
+		if spec.PtrSize() > 0 && spec.PtrSize() <= 4 {
+			return (1 << 32) - 1
+		}
+	}
+	return 1 << 50
+}
 
 // checkImportPaths validates -nolocalimports, absolute import paths, and
 // non-canonical import paths prior to typechecking.
@@ -64,7 +86,8 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 
 // checkCompileDirectives enforces Go cmd/compile directive constraints beyond
 // go/types (//go:embed version & import "embed", //go:noescape on bodyless
-// funcs only, and //go:uintptrkeepalive requiring //go:nosplit).
+// funcs only, and //go:uintptrkeepalive requiring //go:nosplit on bodied funcs
+// not marked //go:uintptrescapes).
 func checkCompileDirectives(
 	fset *token.FileSet,
 	files []*ast.File,
@@ -79,87 +102,90 @@ func checkCompileDirectives(
 		if i < len(dirs) {
 			fd = dirs[i]
 		}
+		if fd == nil {
+			continue
+		}
 		hasEmbedImport := fileImportsPath(af, "embed")
 
-		if fd != nil {
-			for _, d := range fd.All() {
-				switch d.Kind {
-				case directive.KindGoEmbed:
-					pos := fset.Position(d.Pos)
-					if embedTooOld {
-						diags = append(diags, ToolCompileDiagnostic{
-							File:    pos.Filename,
-							Line:    pos.Line,
-							Col:     pos.Column,
-							Message: "go:embed requires go1.16 or later",
-						})
-					} else if !hasEmbedImport {
-						diags = append(diags, ToolCompileDiagnostic{
-							File:    pos.Filename,
-							Line:    pos.Line,
-							Col:     pos.Column,
-							Message: `go:embed only allowed in Go files that import "embed"`,
-						})
-					}
-				case directive.KindGoNoEscape:
-					if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil {
-						pos := fset.Position(fn.Pos())
-						diags = append(diags, ToolCompileDiagnostic{
-							File:    pos.Filename,
-							Line:    pos.Line,
-							Col:     pos.Column,
-							Message: "can only use //go:noescape with external func implementations",
-						})
+		for _, d := range fd.All() {
+			switch d.Kind {
+			case directive.KindGoEmbed:
+				pos := fset.Position(d.Pos)
+				if embedTooOld {
+					diags = append(diags, ToolCompileDiagnostic{
+						File:    pos.Filename,
+						Line:    pos.Line,
+						Col:     pos.Column,
+						Message: "go:embed requires go1.16 or later",
+					})
+				} else if !hasEmbedImport {
+					diags = append(diags, ToolCompileDiagnostic{
+						File:    pos.Filename,
+						Line:    pos.Line,
+						Col:     pos.Column,
+						Message: `go:embed only allowed in Go files that import "embed"`,
+					})
+				}
+			case directive.KindGoNoEscape:
+				if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil {
+					pos := fset.Position(fn.Pos())
+					diags = append(diags, ToolCompileDiagnostic{
+						File:    pos.Filename,
+						Line:    pos.Line,
+						Col:     pos.Column,
+						Message: "can only use //go:noescape with external func implementations",
+					})
+				}
+			case directive.KindGoUintptrKeepAlive:
+				fn, ok := d.Target.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				hasNoSplit := false
+				hasUintptrEscapes := false
+				for _, nd := range fd.ForNode(fn) {
+					switch nd.Kind {
+					case directive.KindGoNoSplit:
+						hasNoSplit = true
+					case directive.KindGoUintptrEscapes:
+						hasUintptrEscapes = true
 					}
 				}
-			}
-		}
-
-		for _, decl := range af.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Doc == nil {
-				continue
-			}
-			hasKeepAlive := false
-			hasNoSplit := false
-			for _, c := range fn.Doc.List {
-				switch strings.TrimSpace(c.Text) {
-				case "//go:uintptrkeepalive":
-					hasKeepAlive = true
-				case "//go:nosplit":
-					hasNoSplit = true
+				if !hasNoSplit && !hasUintptrEscapes {
+					pos := fset.Position(fn.Pos())
+					diags = append(diags, ToolCompileDiagnostic{
+						File:    pos.Filename,
+						Line:    pos.Line,
+						Col:     pos.Column,
+						Message: "go:uintptrkeepalive requires go:nosplit",
+					})
 				}
-			}
-			if hasKeepAlive && !hasNoSplit {
-				pos := fset.Position(fn.Pos())
-				diags = append(diags, ToolCompileDiagnostic{
-					File:    pos.Filename,
-					Line:    pos.Line,
-					Col:     pos.Column,
-					Message: "go:uintptrkeepalive requires go:nosplit",
-				})
 			}
 		}
 	}
 	return diags
 }
 
+type typeSizeOutcome struct {
+	size int64
+	ok   bool
+}
+
 // checkCompileTypeLimits enforces Go compile-time channel element size (< 64 KiB)
-// and array address-space size bounds across declarations and make(chan ...) calls.
+// and architecture-specific MaxWidth array/type bounds across declarations and
+// channel/array expressions.
 func checkCompileTypeLimits(
 	fset *token.FileSet,
 	files []*ast.File,
 	info *gotypes.Info,
 	sizes gotypes.Sizes,
-	ptrSize int64,
+	spec *target.Spec,
 ) []ToolCompileDiagnostic {
 	if info == nil || sizes == nil {
 		return nil
 	}
-	maxAddrBytes := int64(1) << 48
-	if ptrSize <= 4 {
-		maxAddrBytes = (int64(1) << 31) - 1
-	}
+	maxWidth := archMaxWidth(spec)
+	memo := make(map[gotypes.Type]typeSizeOutcome)
 
 	var diags []ToolCompileDiagnostic
 	reported := make(map[token.Pos]bool)
@@ -183,11 +209,12 @@ func checkCompileTypeLimits(
 		}
 		switch u := gotypes.Unalias(t).Underlying().(type) {
 		case *gotypes.Chan:
-			if elemSz, ok := safeTypeSize(sizes, u.Elem(), maxAddrBytes); !ok || elemSz >= goMaxChanElemBytes {
+			res := memoTypeSize(sizes, u.Elem(), maxWidth, memo)
+			if !res.ok || res.size >= goMaxChanElemBytes {
 				emit(pos, "channel element type too large")
 			}
 		case *gotypes.Array:
-			if _, ok := safeTypeSize(sizes, u, maxAddrBytes); !ok {
+			if res := memoTypeSize(sizes, u, maxWidth, memo); !res.ok {
 				emit(pos, "type larger than address space")
 			}
 		}
@@ -223,41 +250,58 @@ func checkCompileTypeLimits(
 	return diags
 }
 
-func safeTypeSize(sizes gotypes.Sizes, t gotypes.Type, maxBytes int64) (int64, bool) {
+// memoTypeSize computes t's byte width using sizes.Sizeof directly (which is
+// memoized and overflow-checked by *types.targetSizes) with a memoized
+// fallback for overflow/boundary verification matching gc's MaxWidth arithmetic.
+func memoTypeSize(
+	sizes gotypes.Sizes,
+	t gotypes.Type,
+	maxWidth int64,
+	memo map[gotypes.Type]typeSizeOutcome,
+) typeSizeOutcome {
 	if t == nil {
-		return 0, true
+		return typeSizeOutcome{size: 0, ok: true}
 	}
+	if cached, ok := memo[t]; ok {
+		return cached
+	}
+	// Mark in-progress to guard against pathological cyclic inputs.
+	memo[t] = typeSizeOutcome{size: 0, ok: true}
+
+	sz := sizes.Sizeof(t)
+	if sz < 0 {
+		out := typeSizeOutcome{size: -1, ok: false}
+		memo[t] = out
+		return out
+	}
+
 	switch u := gotypes.Unalias(t).Underlying().(type) {
 	case *gotypes.Array:
 		n := u.Len()
 		if n <= 0 {
-			return 0, true
+			out := typeSizeOutcome{size: 0, ok: true}
+			memo[t] = out
+			return out
 		}
-		elemSz, ok := safeTypeSize(sizes, u.Elem(), maxBytes)
-		if !ok {
-			return 0, false
+		elemRes := memoTypeSize(sizes, u.Elem(), maxWidth, memo)
+		if !elemRes.ok {
+			out := typeSizeOutcome{size: -1, ok: false}
+			memo[t] = out
+			return out
 		}
-		if elemSz > 0 && n > maxBytes/elemSz {
-			return 0, false
+		if elemRes.size > 0 && uint64(n) > (uint64(maxWidth)-1)/uint64(elemRes.size) {
+			out := typeSizeOutcome{size: -1, ok: false}
+			memo[t] = out
+			return out
 		}
-		return n * elemSz, true
-	case *gotypes.Struct:
-		for i := range u.NumFields() {
-			if _, ok := safeTypeSize(sizes, u.Field(i).Type(), maxBytes); !ok {
-				return 0, false
-			}
-		}
-		sz := sizes.Sizeof(u)
-		if sz < 0 || sz > maxBytes {
-			return 0, false
-		}
-		return sz, true
+		out := typeSizeOutcome{size: sz, ok: uint64(sz) < uint64(maxWidth)}
+		memo[t] = out
+		return out
+
 	default:
-		sz := sizes.Sizeof(t)
-		if sz < 0 || sz > maxBytes {
-			return 0, false
-		}
-		return sz, true
+		out := typeSizeOutcome{size: sz, ok: uint64(sz) < uint64(maxWidth)}
+		memo[t] = out
+		return out
 	}
 }
 

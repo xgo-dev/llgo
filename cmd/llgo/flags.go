@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -77,9 +78,15 @@ func (f *cliFlags) optLevel() build.OptLevel {
 }
 
 // gcFlagsDisableOpt parses Go-compatible -gcflags="[pattern=]arg list" entries
-// and reports whether optimization or inlining was disabled via -N or -l/-l=0.
-// Unsupported gc-private flags (e.g. -d=converthash=qy, -l=4) are ignored.
+// and matches gc's -N and -l semantics:
+//   - -N (non-zero count/value) disables optimization.
+//   - -l is a counter where 0 means default (inlining enabled), 1 (-l or -l=1)
+//     disables inlining, and >= 2 enables more aggressive inlining.
+//
+// Other gc-specific flags (e.g. -d=converthash=qy, -l=4) are ignored.
 func gcFlagsDisableOpt(entries []string) bool {
+	nCount := 0
+	lCount := 0
 	for _, entry := range entries {
 		payload := strings.TrimSpace(entry)
 		if payload == "" {
@@ -97,13 +104,35 @@ func gcFlagsDisableOpt(entries []string) bool {
 			continue
 		}
 		for _, tok := range tokens {
-			switch tok {
-			case "-N", "-l", "-l=0":
-				return true
+			if !strings.HasPrefix(tok, "-") || tok == "-" {
+				continue
+			}
+			name, val, hasEq := strings.Cut(strings.TrimLeft(tok, "-"), "=")
+			switch name {
+			case "N":
+				nCount = applyGCCountFlag(nCount, val, hasEq)
+			case "l":
+				lCount = applyGCCountFlag(lCount, val, hasEq)
 			}
 		}
 	}
-	return false
+	return nCount != 0 || lCount == 1
+}
+
+func applyGCCountFlag(cur int, val string, hasEq bool) int {
+	if !hasEq {
+		return cur + 1
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+		return n
+	}
+	if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+		if b {
+			return cur + 1
+		}
+		return 0
+	}
+	return cur
 }
 
 func (f *cliFlags) parseBuildMode() (build.BuildMode, error) {
@@ -139,7 +168,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.optO3, "O3", false, "optimization level O3")
 	fs.BoolVar(&f.optOs, "Os", false, "optimization level Os")
 	fs.BoolVar(&f.optOz, "Oz", false, "optimization level Oz")
-	fs.Var(&f.gcflags, "gcflags", "arguments to pass on Go compiler invocations (honors -N/-l; ignores gc-private options)")
+	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N and -l=1 to disable optimization; ignores other gc-specific flags)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
