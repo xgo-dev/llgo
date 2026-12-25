@@ -33,12 +33,21 @@ import (
 // staticdata) so Stage 2 L2 Canonical goir stays shared across builds with
 // different `-X` values.
 type Options struct {
-	Target              *target.Spec
-	GoVersion           string
-	GCCaps              gc.GCModeCaps
-	CallConv            directive.CallConv
-	Cache               *ssa.Cache
+	Target    *target.Spec
+	GoVersion string
+	GCCaps    gc.GCModeCaps
+	CallConv  directive.CallConv
+	Cache     *ssa.Cache
+	// DebugInfo controls whether Stage 6 emits source-location, inline-site,
+	// and (unless LineTablesOnly is set) full DWARF metadata into the CGU.
+	// On native OS targets the driver sets DebugInfo=true unconditionally (with
+	// LineTablesOnly=true when -g was not requested) so Stage 7 can populate
+	// .llgo_pcln for runtime.Caller/CallersFrames/tracebacks; separately,
+	// backend.Options.DebugInfo controls whether full DWARF sections are kept
+	// in the final object file. Like Go's default pclntab before -trimpath,
+	// .llgo_pcln embeds compiler-visible source paths from these line tables.
 	DebugInfo           bool
+	LineTablesOnly      bool // Emit source locs/inline sites without DWARF types or local vars
 	StringOverrides     map[string]string
 	HideInternalSymbols bool
 	InlineRuntimeHooks  bool // Attach Stage 6 alwaysinline GC/TLS hooks before Verify/ShardCGU
@@ -252,7 +261,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {
-		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target}); err != nil {
+		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {
 			return nil, fmt.Errorf("lower dwarfgen: %w", err)
 		}
 	}

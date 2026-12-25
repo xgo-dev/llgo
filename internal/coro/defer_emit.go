@@ -109,7 +109,7 @@ func buildDeferUnwindFunc(
 		curMem = mPush.ID()
 	}
 
-	endBlk, _ := emitDeferDrainFromState(work, ufb, h, dl, b0, curMem, stParam, nil)
+	endBlk, _ := emitDeferDrainFromState(work, ufb, h, dl, b0, curMem, stParam, goir.SrcLoc{}, 0, nil)
 	ufb.SetBlock(endBlk, goir.Ret())
 	if work.Func(unwindSym).Valid() {
 		work.ReplaceFunc(ufb)
@@ -191,6 +191,8 @@ func emitDeferDrainFromState(
 	curBlk ssa.BlockID,
 	curMem ssa.ValueID,
 	stVal ssa.ValueID,
+	runLoc goir.SrcLoc,
+	runInl int32,
 	canReach func(deferPushDesc) bool,
 ) (ssa.BlockID, ssa.ValueID) {
 	if !dl.useDynList {
@@ -238,7 +240,7 @@ func emitDeferDrainFromState(
 					mRun = mZero.ID()
 				}
 			}
-			mRun = emitDeferredCall(fb, bRun, mRun, d, callArgs)
+			mRun = emitDeferredCall(fb, bRun, mRun, d, callArgs, runLoc, runInl)
 			fb.SetBlock(bRun, goir.Plain(bNext))
 
 			curMem = fb.AddPhi(bNext, h.memTID, curMem, mRun)
@@ -321,7 +323,7 @@ func emitDeferDrainFromState(
 			mCase = mArg.ID()
 			callArgs[j] = argRes[0].ID()
 		}
-		mCase = emitDeferredCall(fb, bCase, mCase, d, callArgs)
+		mCase = emitDeferredCall(fb, bCase, mCase, d, callArgs, runLoc, runInl)
 		fb.SetBlock(bCase, goir.Plain(bHdr, goir.PhiIncoming{Phi: mHdrPhi, Value: mCase}))
 	}
 
@@ -334,11 +336,28 @@ func emitDeferredCall(
 	curMem ssa.ValueID,
 	d deferPushDesc,
 	callArgs []ssa.ValueID,
+	loc goir.SrcLoc,
+	inlSite int32,
 ) ssa.ValueID {
+	var res []goir.Value
+	var mAfter goir.Value
 	if d.symName == "" || d.isClosureCall {
-		_, mAfter := fb.Block(blk).AddMemOp(goir.OpCallIndirect, curMem, 0, 0, 0, d.resTypes, callArgs...)
-		return mAfter.ID()
+		res, mAfter = fb.Block(blk).AddMemOp(goir.OpCallIndirect, curMem, 0, 0, 0, d.resTypes, callArgs...)
+	} else {
+		res, mAfter = fb.Block(blk).AddCall(curMem, d.sym, d.resTypes, callArgs...)
 	}
-	_, mAfter := fb.Block(blk).AddCall(curMem, d.sym, d.resTypes, callArgs...)
+	if loc.FileIdx != 0 || loc.Line != 0 || loc.Col != 0 || inlSite != 0 {
+		if len(res) > 0 {
+			op := res[0].Arg(0)
+			op.SetLoc(loc)
+			op.SetInlSite(inlSite)
+			for _, r := range res {
+				r.SetLoc(loc)
+				r.SetInlSite(inlSite)
+			}
+		}
+		mAfter.SetLoc(loc)
+		mAfter.SetInlSite(inlSite)
+	}
 	return mAfter.ID()
 }

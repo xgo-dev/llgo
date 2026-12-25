@@ -117,6 +117,7 @@ func ehUnlinkInFlight(ex *llgoUnwindException) {
 	if ex == nil {
 		return
 	}
+	rtClearPanicTrace(unsafe.Pointer(ex))
 	rtEHLock.lock()
 	if gInFlightPanic == ex {
 		gInFlightPanic = ex.prevInFlight

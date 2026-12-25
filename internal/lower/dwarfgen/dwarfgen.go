@@ -15,8 +15,9 @@ import (
 
 // Options configures DWARF debug generation for native, Wasm, and embedded targets.
 type Options struct {
-	Target     *target.Spec
-	SplitDWARF bool
+	Target         *target.Spec
+	SplitDWARF     bool
+	LineTablesOnly bool
 }
 
 // Emit annotates cgu with target DWARF metadata prior to Stage 7 backend emission.
@@ -63,7 +64,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		if fn == nil {
 			return fmt.Errorf("dwarfgen: nil lir.Func in CGU %q", cgu.ID)
 		}
-		sp := buildSubprogram(cgu, fn)
+		sp := buildSubprogram(cgu, fn, opts.LineTablesOnly)
 		di.Subprograms = append(di.Subprograms, sp)
 	}
 
@@ -71,7 +72,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	return nil
 }
 
-func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
+func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugSubprogram {
 	sym := fn.Spec.Sym
 	usesCoroFrame := strings.HasSuffix(sym, "$coro") || strings.HasSuffix(sym, "$resume") || strings.HasSuffix(sym, "$rescoro")
 	sp := lir.DebugSubprogram{
@@ -110,6 +111,9 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 				}
 				sp.InlSites[i] = inl
 			}
+		}
+		if lineTablesOnly {
+			return sp
 		}
 		for _, vm := range dm.Vars {
 			if vm.Name == "" || !cgu.ValidTypeID(vm.TypeID) {
@@ -152,6 +156,9 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 		return sp
 	}
 
+	if lineTablesOnly {
+		return sp
+	}
 	// Fallback path for hand-crafted LIR (unit tests or synthetic helpers
 	// without Stage 6 FuncDebugMeta): never guesses native stack offsets and
 	// excludes hidden ParamSRet from logical user ArgIdx numbering.

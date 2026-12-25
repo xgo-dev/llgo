@@ -27,6 +27,7 @@ func emitUnboxReceiver(
 	recvType goir.Type,
 	crossPkg bool,
 	tIdx *goir.TypeMapper,
+	src goir.Value,
 ) (goir.Value, goir.Value) {
 	recvTID := mapReceiverTypeID(tIdx, recvType, crossPkg)
 	if isDirectIfaceReceiver(recvType) {
@@ -34,8 +35,10 @@ func emitUnboxReceiver(
 	}
 	ptrRecvTID := tIdx.FindOrAddPointerType(recvTID)
 	dataPtr := blk.AddOp(goir.OpIfaceData, ptrRecvTID, ssa.NoValue, 0, 0, 0, ifc.ID())
-	_, curMem = blk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, dataPtr.ID())
-	loaded, nextMem := blk.AddMemOp(goir.OpLoad, curMem.ID(), 0, 0, 0, []goir.TypeID{recvTID}, dataPtr.ID())
+	nilRes, nextMem := blk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, dataPtr.ID())
+	stampCallLoc(nilRes, nextMem, src)
+	loaded, nextMem := blk.AddMemOp(goir.OpLoad, nextMem.ID(), 0, 0, 0, []goir.TypeID{recvTID}, dataPtr.ID())
+	stampCallLoc(loaded, nextMem, src)
 	return loaded[0], nextMem
 }
 
@@ -308,7 +311,7 @@ func rebuildWithDevirtRewrites(
 				curBlk.Set(goir.If(cmp1.ID(), bFast1.BlockID(), bCheck2.BlockID()))
 
 				// Fast path 1: direct OpCall sym1 (unboxing value receivers via *T + OpLoad)
-				recv1, callMem1 := emitUnboxReceiver(bFast1, ifc, curMem, bw.recvTypes[0], bw.crossPkgs[0], tIdx)
+				recv1, callMem1 := emitUnboxReceiver(bFast1, ifc, curMem, bw.recvTypes[0], bw.crossPkgs[0], tIdx, v)
 				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
@@ -322,7 +325,7 @@ func rebuildWithDevirtRewrites(
 				bCheck2.Set(goir.If(cmp2.ID(), bFast2.BlockID(), bFallback.BlockID()))
 
 				// Fast path 2: direct OpCall sym2 (unboxing value receivers via *T + OpLoad)
-				recv2, callMem2 := emitUnboxReceiver(bFast2, ifc, curMem, bw.recvTypes[1], bw.crossPkgs[1], tIdx)
+				recv2, callMem2 := emitUnboxReceiver(bFast2, ifc, curMem, bw.recvTypes[1], bw.crossPkgs[1], tIdx, v)
 				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
@@ -371,9 +374,11 @@ func rebuildWithDevirtRewrites(
 				curMem := valMap[uint32(v.MemoryArg())]
 				if !isProvenNonNilIface(v.Arg(0)) {
 					itype := curBlk.AddOp(goir.OpIfaceType, uptrT, noMem, 0, 0, 0, ifc.ID())
-					_, curMem = curBlk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, itype.ID())
+					nilRes, nextMem := curBlk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, itype.ID())
+					stampCallLoc(nilRes, nextMem, v)
+					curMem = nextMem
 				}
-				recv, callMem := emitUnboxReceiver(curBlk, ifc, curMem, mw.recvType, mw.crossPkg, tIdx)
+				recv, callMem := emitUnboxReceiver(curBlk, ifc, curMem, mw.recvType, mw.crossPkg, tIdx, v)
 				callArgs := makeSlice(noMem, v.NumArgs())
 				callArgs[0] = recv.ID()
 				for ai := 1; ai < v.NumArgs(); ai++ {

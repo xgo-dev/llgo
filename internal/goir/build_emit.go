@@ -733,7 +733,7 @@ func (fl *funcLowerer) finalizeDeferRetBlock() {
 		return
 	}
 	fl.curBlk = fl.deferRetBlk
-	fl.emitMemTuple(OpDeferRun, 0, 0, 0, 0, nil, token.NoPos)
+	fl.emitMemTuple(OpDeferRun, 0, 0, 0, 0, nil, fl.endPos)
 	res := make([]int, len(fl.retSlots))
 	for i, ptr := range fl.retSlots {
 		res[i] = fl.emitLoad(fl.resTIDs[i], ptr, token.NoPos)

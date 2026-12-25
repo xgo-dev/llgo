@@ -34,6 +34,7 @@ type funcDebugState struct {
 	line0LocID        int
 	declLocID         int
 	inlScopeIDs       []int // 0-based into sp.InlSites -> distinct !DISubprogram
+	inlFileIDs        []int // 0-based into sp.InlSites -> !DIFile of inlined subprogram
 	inlCallLocIDs     []int // 0-based into sp.InlSites -> !DILocation for call site
 	varMD             []int // 0-based into sp.Vars -> !DILocalVariable
 	varsByVal         map[int][]int
@@ -44,6 +45,24 @@ type funcDebugState struct {
 	phiReloadName     map[uint64]string // (pred<<32)|paramID -> reloaded SSA name
 }
 
+func funcHasValidLoc(fn *lir.Func) bool {
+	if fn == nil {
+		return false
+	}
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		if b.TermLoc().IsValid() {
+			return true
+		}
+		for vi := range b.NumValues() {
+			if b.Value(vi).Loc.IsValid() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	if e.dbg == nil {
 		return nil
@@ -52,7 +71,7 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	if !ok || !sp.IsDefined || sp.IsArtificial {
 		return nil
 	}
-	if sp.Line == 0 && !sp.Loc.IsValid() && len(sp.Vars) == 0 && len(sp.InlSites) == 0 {
+	if !e.lineTableOnly && sp.Line == 0 && !sp.Loc.IsValid() && len(sp.Vars) == 0 && len(sp.InlSites) == 0 && !funcHasValidLoc(fs.fn) {
 		return nil
 	}
 
@@ -62,7 +81,12 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	if line == 0 {
 		line = sp.Loc.Line
 	}
-	subTypeID := e.mdSubroutineType(sp, fs.fn)
+	var subTypeID int
+	if e.lineTableOnly {
+		subTypeID = ds.addMD("!DISubroutineType(types: !{})")
+	} else {
+		subTypeID = e.mdSubroutineType(sp, fs.fn)
+	}
 
 	spFlags := "DISPFlagDefinition"
 	if isLocalLinkage(fs.fn.Spec.Linkage) {
@@ -106,9 +130,11 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	// Build inline site scopes and inlinedAt location chain.
 	if len(sp.InlSites) > 0 {
 		fds.inlScopeIDs = make([]int, len(sp.InlSites))
+		fds.inlFileIDs = make([]int, len(sp.InlSites))
 		fds.inlCallLocIDs = make([]int, len(sp.InlSites))
 		for i, inl := range sp.InlSites {
 			fds.inlScopeIDs[i] = ds.internInlinedSubprogram(inl.CalleeSym, inl.CalleeLoc)
+			fds.inlFileIDs[i] = ds.mdFileForIdx(inl.CalleeLoc.FileIdx)
 		}
 		var resolveInlCallLoc func(idx int, depth int) int
 		resolveInlCallLoc = func(idx int, depth int) int {
@@ -121,11 +147,14 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 				callLine = inl.Line
 			}
 			scope := spID
+			baseFile := fileID
 			inlinedAt := -1
 			if inl.Parent >= 0 && int(inl.Parent) < len(sp.InlSites) && depth < len(sp.InlSites) {
 				scope = fds.inlScopeIDs[inl.Parent]
+				baseFile = fds.inlFileIDs[inl.Parent]
 				inlinedAt = resolveInlCallLoc(int(inl.Parent), depth+1)
 			}
+			scope = ds.internFileScope(scope, inl.CallLoc.FileIdx, baseFile)
 			locID := ds.internLoc(callLine, inl.CallLoc.Col, scope, inlinedAt)
 			fds.inlCallLocIDs[idx] = locID
 			return locID
@@ -133,6 +162,11 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		for i := range sp.InlSites {
 			resolveInlCallLoc(i, 0)
 		}
+	}
+
+	if e.lineTableOnly {
+		fs.dbg = fds
+		return nil
 	}
 
 	// Check which ArgIdx params already have an explicit DebugLocAddr (address-taken GoIR alloca).
@@ -622,6 +656,24 @@ func formatFragmentExpr(bitOff, bitSz, totalVarBits int64) string {
 	return fmt.Sprintf("!DIExpression(DW_OP_LLVM_fragment, %d, %d)", bitOff, bitSz)
 }
 
+func (fds *funcDebugState) outerCallLocForInl(inlSite int32) int {
+	if fds == nil || inlSite <= 0 || int(inlSite) > len(fds.sp.InlSites) {
+		return fds.line0LocID
+	}
+	idx := int(inlSite) - 1
+	for steps := 0; steps < len(fds.sp.InlSites); steps++ {
+		p := fds.sp.InlSites[idx].Parent
+		if p < 0 || int(p) >= len(fds.sp.InlSites) {
+			if idx < len(fds.inlCallLocIDs) && fds.inlCallLocIDs[idx] > 0 {
+				return fds.inlCallLocIDs[idx]
+			}
+			return fds.line0LocID
+		}
+		idx = int(p)
+	}
+	return fds.line0LocID
+}
+
 func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 	if fs.dbg == nil {
 		return nil
@@ -630,7 +682,12 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 	if len(varIdxs) == 0 {
 		return nil
 	}
-	locID := e.debugLocForValue(fs, v)
+	var locID int
+	if v.InlSite > 0 {
+		locID = fs.dbg.outerCallLocForInl(v.InlSite)
+	} else {
+		locID = e.debugLocForValue(fs, v)
+	}
 	for _, vi := range varIdxs {
 		varMD := fs.dbg.varMD[vi]
 		if varMD == 0 {

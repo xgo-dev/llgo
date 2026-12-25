@@ -28,6 +28,7 @@ type debugState struct {
 	voidPtrMD       int
 	subprogramBySym map[string]*lir.DebugSubprogram
 	inlSubprogramMD map[string]int
+	fileScopeMD     map[uint64]int
 	locCache        map[dbgLocKey]int
 	mdNodes         []string
 	usedDeclare     bool
@@ -35,7 +36,7 @@ type debugState struct {
 }
 
 func (e *emitter) initDebugState() {
-	if !e.opts.DebugInfo || e.cgu.Debug == nil {
+	if (!e.opts.DebugInfo && !e.lineTableOnly) || e.cgu.Debug == nil {
 		return
 	}
 	d := e.cgu.Debug
@@ -73,11 +74,15 @@ func (e *emitter) initDebugState() {
 		producer = "LLGo NewGen"
 	}
 	isOpt := e.opts.OptLevel != backend.OptO0
+	emissionKind := "FullDebug"
+	if e.lineTableOnly {
+		emissionKind = "LineTablesOnly"
+	}
 	// Use DW_LANG_C so stock LLDB/GDB expression evaluators (which lack a
 	// native Go language plugin) inspect structs and evaluate field mutations.
 	ds.mdNodes[ds.cuID] = fmt.Sprintf(
-		`distinct !DICompileUnit(language: DW_LANG_C, file: !%d, producer: "%s", isOptimized: %t, runtimeVersion: 0, emissionKind: FullDebug)`,
-		ds.defaultFileID, escapeLLVMString(producer), isOpt,
+		`distinct !DICompileUnit(language: DW_LANG_C, file: !%d, producer: "%s", isOptimized: %t, runtimeVersion: 0, emissionKind: %s)`,
+		ds.defaultFileID, escapeLLVMString(producer), isOpt, emissionKind,
 	)
 	e.dbg = ds
 }
@@ -95,9 +100,15 @@ func (ds *debugState) addMD(body string) int {
 }
 
 func splitDIFilePath(p string) (dir, base string) {
+	if p == "??" {
+		return "", "??"
+	}
 	norm := stdpath.Clean(strings.ReplaceAll(p, "\\", "/"))
 	if norm == "" || norm == "." {
 		return ".", p
+	}
+	if norm == "??" {
+		return "", "??"
 	}
 	dir = stdpath.Dir(norm)
 	base = stdpath.Base(norm)
@@ -152,6 +163,28 @@ func (ds *debugState) internLoc(line, col uint32, scope, inlinedAt int) int {
 	}
 	id := ds.addMD(body)
 	ds.locCache[key] = id
+	return id
+}
+
+// internFileScope wraps scope in a !DILexicalBlockFile when fileIdx refers to a
+// different DIFile than baseFileID (such as //line directives mid-function).
+func (ds *debugState) internFileScope(scope int, fileIdx uint32, baseFileID int) int {
+	if fileIdx == 0 {
+		return scope
+	}
+	fid := ds.mdFileForIdx(fileIdx)
+	if fid == baseFileID {
+		return scope
+	}
+	if ds.fileScopeMD == nil {
+		ds.fileScopeMD = make(map[uint64]int, 8)
+	}
+	key := (uint64(uint32(scope)) << 32) | uint64(uint32(fid))
+	if id, ok := ds.fileScopeMD[key]; ok {
+		return id
+	}
+	id := ds.addMD(fmt.Sprintf("!DILexicalBlockFile(scope: !%d, file: !%d, discriminator: 0)", scope, fid))
+	ds.fileScopeMD[key] = id
 	return id
 }
 

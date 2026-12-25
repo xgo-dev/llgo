@@ -236,10 +236,16 @@ func (b *pkgBuilder) resolvePos(pos token.Pos) SrcLoc {
 		return SrcLoc{}
 	}
 	p := b.fset.Position(pos)
-	if p.Line <= 0 || p.Filename == "" {
+	if p.Line <= 0 {
 		return SrcLoc{}
 	}
-	fidx := b.pkg.InternSrcFile(p.Filename)
+	fname := p.Filename
+	if fname == "" {
+		// //line :N directives clear the filename while setting a positive line;
+		// Go reports these locations with file "??" (e.g. test/fixedbugs/issue22662.go).
+		fname = "??"
+	}
+	fidx := b.pkg.InternSrcFile(fname)
 	if fidx == 0 {
 		return SrcLoc{}
 	}

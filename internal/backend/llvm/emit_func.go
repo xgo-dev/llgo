@@ -168,6 +168,10 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.out.WriteString(strconv.Itoa(fs.dbg.spID))
 	}
 	e.out.WriteString(" {\n")
+	if e.emitPCLNBoundsOverrideBody(fs) {
+		e.out.WriteString("}\n")
+		return nil
+	}
 
 	// Emit basic blocks.
 	bid := fn.EntryBlock()
@@ -181,26 +185,6 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 
 	e.out.WriteString("}\n")
 	return nil
-}
-
-func (e *emitter) funcSection(sec lir.SectionAttr) string {
-	switch sec.Kind {
-	case 1: // Startup
-		switch {
-		case e.rt.isMachO:
-			return "__TEXT,__text"
-		case e.rt.isCOFF:
-			return ".text$startup"
-		case e.rt.isELF:
-			return ".text.startup"
-		default:
-			return ""
-		}
-	case 3: // Named
-		return sec.Name
-	default:
-		return ""
-	}
 }
 
 func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {

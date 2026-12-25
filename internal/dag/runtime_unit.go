@@ -29,7 +29,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const runtimeUnitRevision = "llgo-purego-runtime-unit-v8"
+const runtimeUnitRevision = "llgo-purego-runtime-unit-v9"
 
 type cachedOverlay struct {
 	files  map[string][]byte
@@ -135,11 +135,13 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: midend verify pure-Go runtime: %w", err)
 	}
 
+	nativeOS := spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
 	cgu, err := lower.Run(work, facts, lower.Options{
-		Target:    spec,
-		GoVersion: ps.GoVersion,
-		GCCaps:    gcProf.Caps(),
-		DebugInfo: cfg.DebugInfo,
+		Target:         spec,
+		GoVersion:      ps.GoVersion,
+		GCCaps:         gcProf.Caps(),
+		DebugInfo:      cfg.DebugInfo || nativeOS,
+		LineTablesOnly: !cfg.DebugInfo && nativeOS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)

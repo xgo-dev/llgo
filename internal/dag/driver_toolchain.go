@@ -330,6 +330,14 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 	}
 }
 
+// makeLowerOptions configures Stage 6 lowering. On native OS targets
+// (non-bare-metal, non-wasm), lower.Options.DebugInfo is intentionally enabled
+// even when the user did not request -g (paired with LineTablesOnly=true) so
+// Stage 7 can extract post-optimization PC-to-line and inline-frame metadata
+// into .llgo_pcln for runtime.Caller, CallersFrames, and panic tracebacks, and
+// then strip DWARF sections because backend.Options.DebugInfo still reflects
+// the user's -g flag. Matching standard Go builds before -trimpath, .llgo_pcln
+// embeds the compiler-visible source paths until a trimpath rewrite is added.
 func makeLowerOptions(
 	spec *target.Spec,
 	goVersion string,
@@ -337,11 +345,13 @@ func makeLowerOptions(
 	debugInfo bool,
 	overrides map[string]string,
 ) lower.Options {
+	nativeOS := spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
 	return lower.Options{
 		Target:          spec,
 		GoVersion:       goVersion,
 		GCCaps:          gcProf.Caps(),
-		DebugInfo:       debugInfo,
+		DebugInfo:       debugInfo || nativeOS,
+		LineTablesOnly:  !debugInfo && nativeOS,
 		StringOverrides: overrides,
 	}
 }
@@ -409,7 +419,7 @@ func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR,
 		EmitIR:      emitIR,
 		EmitObject:  emitArtifact && !ltoEnabled,
 		EmitBitcode: emitArtifact && ltoEnabled,
-		DebugInfo:   cfg.DebugInfo,
+		DebugInfo:   cfg.DebugInfo, // Controls whether user DWARF (-g) is kept in the final object.
 		Race:        cfg.Race,
 		ASan:        cfg.ASan,
 		LLVMPGO:     cfg.LLVMPGO,

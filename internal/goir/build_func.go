@@ -120,7 +120,8 @@ type funcLowerer struct {
 	paramDecls     []paramDeclInfo
 	retSlots       []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
 	namedResults   []*gotypes.Var
-	deferRetBlk    int // Shared defer-drain & return block when hasDefer
+	deferRetBlk    int       // Shared defer-drain & return block when hasDefer
+	endPos         token.Pos // Closing brace position for normal OpDeferRun line attribution
 
 	// Control flow labels and break/continue targets.
 	cfStack      []cfTarget
@@ -214,6 +215,7 @@ func (b *pkgBuilder) buildFuncBody(
 		body = lit.Body
 	}
 	if body != nil {
+		fl.endPos = body.Rbrace
 		b.indexLocalNamedTypes(body, sym)
 		fl.hasDefer = blockContainsDefer(body)
 	}
