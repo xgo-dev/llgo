@@ -9,7 +9,9 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
 
 // DefaultMaxCost mirrors cmd/compile/internal/inline's default inline budget.
@@ -33,6 +35,7 @@ type BodyReader func(sym string) (goir.Func, bool)
 // Options configures inline budget, PGO hot-edge overrides, cross-package body
 // lookup, cache reuse, and -m diagnostics.
 type Options struct {
+	Target     *target.Spec
 	MaxCost    int32
 	HotMaxCost int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
 	HotEdges   map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
@@ -43,234 +46,15 @@ type Options struct {
 }
 
 // ComputeCost estimates the instruction/CFG inlining cost of fn over its
-// reachable CFG. Returns a negative value if fn has no reachable BlockRet or
-// contains an op that must never be inlined (e.g., OpRecover, OpDeferPush,
-// OpDeferRun, or Stage 5 OpCoro* ops).
+// reachable CFG (delegating to canonical goir.ComputeInlineCost).
 func ComputeCost(fn goir.Func) int32 {
-	if !fn.Valid() || !fn.IsDefined() {
-		return -1
-	}
-	dt := fn.DomTree()
-	rpo := dt.RPO()
-	var cost int32
-	hasRet := false
-	for idx, bid := range rpo {
-		b := fn.Block(bid)
-		if b.Kind() == goir.BlockRet {
-			hasRet = true
-		}
-		if idx > 0 {
-			cost += 2
-		}
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			switch v.Op() {
-			case goir.OpInvalid, goir.OpRecover, goir.OpDeferPush, goir.OpDeferRun,
-				goir.OpCoroAllocFrame, goir.OpCoroSuspend:
-				return -1
-			case goir.OpInitMem, goir.OpParam, goir.OpSelectN, goir.OpUndef:
-				// Zero-cost SSA plumbing.
-			case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
-				cost += 5
-			case goir.OpGoSpawn, goir.OpChanSelect, goir.OpPanic:
-				cost += 40
-			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake,
-				goir.OpMakeClosure, goir.OpMakeIface:
-				cost += 2
-			default:
-				cost++
-			}
-		}
-	}
-	if !hasRet {
-		return -1
-	}
-	return cost
-}
-
-// isStage6HardwareIntrinsic reports whether sym is lowered directly to a
-// hardware LLVM intrinsic or bitcast in Stage 6 (internal/lower). Skipping
-// Stage 4 inlining preserves the semantic call so software Go fallback bodies
-// (e.g. math.sqrt, math/bits.RotateLeft32) are not prematurely expanded.
-func isStage6HardwareIntrinsic(sym string) bool {
-	switch sym {
-	case "math.Sqrt", "math.Abs", "math.Floor", "math.Ceil", "math.Trunc",
-		"math.Round", "math.RoundToEven", "math.FMA",
-		"math.Float64bits", "math.Float64frombits", "math.Float32bits", "math.Float32frombits",
-		"math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32",
-		"math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
-		"math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32",
-		"math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
-		"math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32",
-		"math/bits.OnesCount16", "math/bits.OnesCount8",
-		"math/bits.ReverseBytes", "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
-		"math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8",
-		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
-		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
-		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8",
-		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32", "internal/runtime/sys.LeadingZeros8",
-		"internal/runtime/sys.OnesCount64", "internal/runtime/sys.OnesCount32", "internal/runtime/sys.OnesCount8",
-		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32",
-		"runtime.gcTrailingZeros64", "runtime.memclrNoHeapPointers", "runtime.memmove":
-		return true
-	}
-	return false
-}
-
-func isBasicScalarKind(k goir.TypeKind) bool {
-	switch k {
-	case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
-		goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
-		goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
-		goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
-		return true
-	}
-	return false
-}
-
-func isUnnamedBasicScalar(t goir.Type) bool {
-	return t.Name() == "" && isBasicScalarKind(t.Kind())
-}
-
-type typeBucketKey struct {
-	kind goir.TypeKind
-	name string
-}
-
-// pkgTypeIndex indexes pkg's types by (TypeKind, Name) bucket so repeated
-// cross-package type lookups avoid O(pkg.NumTypes()) scans per value.
-type pkgTypeIndex struct {
-	pkg     *goir.Package
-	indexed int
-	buckets map[typeBucketKey][]goir.TypeID
-}
-
-func newPkgTypeIndex(pkg *goir.Package) *pkgTypeIndex {
-	idx := &pkgTypeIndex{
-		pkg:     pkg,
-		buckets: make(map[typeBucketKey][]goir.TypeID, pkg.NumTypes()),
-	}
-	idx.sync()
-	return idx
-}
-
-func (t *pkgTypeIndex) sync() {
-	n := t.pkg.NumTypes()
-	for id := goir.TypeID(t.indexed); int(id) < n; id++ {
-		ty := t.pkg.Type(id)
-		k := typeBucketKey{kind: ty.Kind(), name: ty.Name()}
-		t.buckets[k] = append(t.buckets[k], id)
-	}
-	t.indexed = n
-}
-
-func (t *pkgTypeIndex) lookup(want goir.Type) (goir.TypeID, bool) {
-	t.sync()
-	k := typeBucketKey{kind: want.Kind(), name: want.Name()}
-	for _, id := range t.buckets[k] {
-		if t.pkg.Type(id).Identical(want) {
-			return id, true
-		}
-	}
-	return 0, false
-}
-
-func (t *pkgTypeIndex) canMap(want goir.Type) bool {
-	if !want.Valid() {
-		return false
-	}
-	if want.IsMemory() {
-		return true
-	}
-	if _, ok := t.lookup(want); ok {
-		return true
-	}
-	if isUnnamedBasicScalar(want) {
-		return true
-	}
-	if want.Name() == "" {
-		switch want.Kind() {
-		case goir.TypePointer, goir.TypeSlice, goir.TypeArray:
-			return t.canMap(want.Elem())
-		}
-	}
-	return false
-}
-
-func (t *pkgTypeIndex) mapType(want goir.Type, crossPkg bool, memo map[goir.TypeID]goir.TypeID) (goir.TypeID, error) {
-	if !crossPkg {
-		return want.ID(), nil
-	}
-	if want.IsMemory() {
-		return t.pkg.MemType(), nil
-	}
-	if memo != nil {
-		if id, ok := memo[want.ID()]; ok {
-			return id, nil
-		}
-	}
-	if id, ok := t.lookup(want); ok {
-		if memo != nil {
-			memo[want.ID()] = id
-		}
-		return id, nil
-	}
-	if isUnnamedBasicScalar(want) {
-		id := t.pkg.AddBasicType(want.Kind())
-		t.sync()
-		if memo != nil {
-			memo[want.ID()] = id
-		}
-		return id, nil
-	}
-	if want.Name() == "" {
-		switch want.Kind() {
-		case goir.TypePointer:
-			elemID, err := t.mapType(want.Elem(), true, memo)
-			if err != nil {
-				return 0, err
-			}
-			id := t.pkg.AddPointerType(elemID)
-			t.sync()
-			if memo != nil {
-				memo[want.ID()] = id
-			}
-			return id, nil
-		case goir.TypeSlice:
-			elemID, err := t.mapType(want.Elem(), true, memo)
-			if err != nil {
-				return 0, err
-			}
-			id := t.pkg.AddSliceType(elemID)
-			t.sync()
-			if memo != nil {
-				memo[want.ID()] = id
-			}
-			return id, nil
-		case goir.TypeArray:
-			elemID, err := t.mapType(want.Elem(), true, memo)
-			if err != nil {
-				return 0, err
-			}
-			id := t.pkg.AddArrayType(elemID, want.ArrayLen())
-			t.sync()
-			if memo != nil {
-				memo[want.ID()] = id
-			}
-			return id, nil
-		}
-	}
-	return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, t.pkg.PkgPath())
-}
-
-func isTupleWithTrailingMem(t goir.Type) bool {
-	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
+	return goir.ComputeInlineCost(fn)
 }
 
 // canMapCalleeTypes verifies without mutating pkg that every type referenced
 // anywhere in callee's reachable CFG can be mapped into pkg; if not, optional
 // inlining cleanly skips this call site rather than failing compilation.
-func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
+func canMapCalleeTypes(typeIdx *goir.TypeMapper, callee goir.Func) bool {
 	checked := make(map[goir.TypeID]bool, 16)
 	checkType := func(t goir.Type) bool {
 		if !t.Valid() {
@@ -279,7 +63,7 @@ func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
 		if res, ok := checked[t.ID()]; ok {
 			return res
 		}
-		res := typeIdx.canMap(t)
+		res := typeIdx.CanMap(t)
 		checked[t.ID()] = res
 		return res
 	}
@@ -291,7 +75,7 @@ func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
 			if cv.Op() == goir.OpInitMem || cv.Op() == goir.OpParam {
 				continue
 			}
-			if isTupleWithTrailingMem(cv.Type()) {
+			if goir.IsTupleWithTrailingMem(cv.Type()) {
 				nRes := cv.Type().NumTupleElems() - 1
 				for ri := range nRes {
 					if !checkType(cv.Type().TupleElem(ri)) {
@@ -397,7 +181,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		hotMaxCost = maxCost * 4
 	}
 
-	typeIdx := newPkgTypeIndex(pkg)
+	typeIdx := goir.NewTypeMapper(pkg)
 
 	type crossPkgEntry struct {
 		fn       goir.Func
@@ -408,7 +192,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	localCostCache := make(map[string]int32)
 
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg bool, ok bool) {
-		if isStage6HardwareIntrinsic(sym) {
+		if rtcontract.HasStage6HardwareIntrinsic(sym, opts.Target) {
 			return goir.Func{}, -1, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
@@ -521,7 +305,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			callee   goir.Func
 			crossPkg bool
 		}
-		liveBlks := constReachableBlocks(caller)
+		liveBlks := goir.ConstReachableBlocks(caller)
 		sites := make(map[ssa.ValueID]inlineTarget)
 		estValues := caller.NumValues()
 		for _, bid := range dt.RPO() {
@@ -565,43 +349,4 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		delete(localCostCache, caller.Sym())
 	}
 	return nil
-}
-
-// constReachableBlocks marks blocks reachable from b0 while pruning
-// statically-dead constant-condition BlockIf edges (e.g. `if race.Enabled`,
-// `if goexperiment.MapSplitGroup`).
-func constReachableBlocks(fn goir.Func) []bool {
-	n := fn.NumBlocks()
-	live := make([]bool, n)
-	if n == 0 {
-		return live
-	}
-	live[0] = true
-	queue := make([]ssa.BlockID, 1, n)
-	queue[0] = 0
-	for head := 0; head < len(queue); head++ {
-		b := fn.Block(queue[head])
-		if b.Kind() == goir.BlockIf && b.NumControls() == 1 && b.NumSuccs() == 2 {
-			cond := fn.Value(b.Control(0))
-			if cond.Op() == goir.OpConstInt {
-				target := b.Succ(1)
-				if cond.AuxInt() != 0 {
-					target = b.Succ(0)
-				}
-				if !live[target] {
-					live[target] = true
-					queue = append(queue, target)
-				}
-				continue
-			}
-		}
-		for i := range b.NumSuccs() {
-			s := b.Succ(i)
-			if !live[s] {
-				live[s] = true
-				queue = append(queue, s)
-			}
-		}
-	}
-	return live
 }

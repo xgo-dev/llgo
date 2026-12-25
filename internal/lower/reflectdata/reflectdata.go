@@ -35,6 +35,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -53,6 +54,9 @@ type Options struct {
 	// HideInternalSymbols emits RTTI descriptors and method declarations with
 	// VisHidden in executable/archive builds to eliminate dynamic export/weak-def bloat.
 	HideInternalSymbols bool
+	// Types optionally supplies a shared Stage 6 physical type mapper so
+	// reflectdata, staticdata, and lower reuse identical lir.TypeIDs.
+	Types *typelayout.Mapper
 }
 
 // Go internal/abi.Kind (1..26), LLGo SIMD vector kind (27), TFlag, MapType
@@ -79,9 +83,6 @@ const (
 	// slot offset inside the owning type descriptor global (resolved by
 	// runtime.rtReflectResolveOff via *(*unsafe.Pointer)(base + slotOff)).
 	reflectOffIndirTag int32 = 1 << 29
-
-	// maxScalarAggregateBytes mirrors internal/lower.MaxScalarAggregateBytes.
-	maxScalarAggregateBytes int64 = 64
 )
 
 var goirToABIKind = [...]uint8{
@@ -175,6 +176,7 @@ type concreteMethod struct {
 type emitter struct {
 	pkg               *goir.Package
 	cgu               *lir.CGU
+	tm                *typelayout.Mapper
 	opts              Options
 	summary           *goir.RawSummary
 	goMinor           int
@@ -193,8 +195,6 @@ type emitter struct {
 	methodsByTy       map[string][]concreteMethod
 	anonMethodsByKey  map[string][]concreteMethod
 	emittedTypes      []goir.Type
-	memTypeCache      map[goir.TypeID]lir.TypeID
-	ssaTypeCache      map[goir.TypeID]lir.TypeID
 
 	hasTypes                                                   bool
 	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID
@@ -221,10 +221,11 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 	return &emitter{
 		pkg:               pkg,
 		cgu:               cgu,
+		tm:                opts.Types,
 		opts:              opts,
 		summary:           pkg.Summary(),
 		goMinor:           resolveGoMinor(opts.GoVersion),
-		callConv:          lowerCallConv(opts.CallConv),
+		callConv:          typelayout.LowerCallConv(opts.CallConv),
 		wordSize:          ws,
 		addrSize:          cgu.AddrSize,
 		i64Align:          i64Align,
@@ -238,8 +239,6 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		unnamedFuncByDesc: make(map[string]goir.Type),
 		methodsByTy:       make(map[string][]concreteMethod),
 		anonMethodsByKey:  make(map[string][]concreteMethod),
-		memTypeCache:      make(map[goir.TypeID]lir.TypeID),
-		ssaTypeCache:      make(map[goir.TypeID]lir.TypeID),
 	}
 }
 
@@ -306,40 +305,36 @@ func (e *emitter) ensureTypes() {
 		return
 	}
 	e.hasTypes = true
-	ws, as := e.wordSize, e.addrSize
-	e.voidT = e.cgu.AddType(lir.PhysVoid, 0, 1)
-	e.i1T = e.cgu.AddType(lir.PhysI1, 1, 1)
-	e.i8T = e.cgu.AddType(lir.PhysI8, 1, 1)
-	e.i16T = e.cgu.AddType(lir.PhysI16, 2, 2)
-	e.i32T = e.cgu.AddType(lir.PhysI32, 4, 4)
-	e.i64T = e.cgu.AddType(lir.PhysI64, 8, e.i64Align)
-	e.f32T = e.cgu.AddType(lir.PhysF32, 4, 4)
-	e.f64T = e.cgu.AddType(lir.PhysF64, 8, e.i64Align)
-	e.ptrT = e.cgu.AddType(lir.PhysPtr, as, as)
-	e.wordT = e.i32T
-	if ws == 8 {
-		e.wordT = e.i64T
+	if e.tm == nil {
+		e.tm = typelayout.NewMapper(e.pkg, e.cgu, e.opts.Target)
 	}
-	if ws == 8 && as == 4 {
-		e.goPtrMemT = e.cgu.AddStructType(8, 8, false, e.ptrT, e.i32T)
-		e.ifaceHdrT = e.cgu.AddStructType(16, 8, false, e.ptrT, e.i32T, e.ptrT, e.i32T)
-	} else {
-		e.goPtrMemT = e.ptrT
-		e.ifaceHdrT = e.cgu.AddStructType(2*ws, ws, false, e.ptrT, e.ptrT)
-	}
-	e.strHdrT = e.cgu.AddStructType(2*ws, ws, false, e.ptrT, e.wordT)
-	e.sliceHdrT = e.cgu.AddStructType(3*ws, ws, false, e.ptrT, e.wordT, e.wordT)
-	e.complex64T = e.cgu.AddStructType(8, 4, false, e.f32T, e.f32T)
-	e.complex128T = e.cgu.AddStructType(16, e.i64Align, false, e.f64T, e.f64T)
+	tm := e.tm
+	ws := e.wordSize
+	e.voidT = tm.VoidT
+	e.i1T = tm.I1T
+	e.i8T = tm.I8T
+	e.i16T = tm.I16T
+	e.i32T = tm.I32T
+	e.i64T = tm.I64T
+	e.f32T = tm.F32T
+	e.f64T = tm.F64T
+	e.ptrT = tm.PtrT
+	e.wordT = tm.WordT
+	e.goPtrMemT = tm.GoPtrMemT
+	e.ifaceHdrT = tm.IfaceHdrT
+	e.strHdrT = tm.StrHdrT
+	e.sliceHdrT = tm.SliceHdrT
+	e.complex64T = tm.Complex64T
+	e.complex128T = tm.Complex128T
 
 	// Go internal/abi.Type header: 4*ws + 16 (48 B on ws=8, 32 B on ws=4).
 	e.abiTypeSize = 4*ws + 16
 	// abi.StructField: { Name (*byte), Typ (*Type), Offset (uintptr) } = 3*ws.
 	e.fieldEntrySz = 3 * ws
-	e.fieldEntryT = e.cgu.AddStructType(e.fieldEntrySz, ws, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
+	e.fieldEntryT = tm.InternStructType(e.fieldEntrySz, ws, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
 	// abi.Imethod: { Name (NameOff int32), Typ (TypeOff int32) } = 8 B.
 	e.imethodSz = 8
-	e.imethodT = e.cgu.AddStructType(e.imethodSz, 4, false, e.i32T, e.i32T)
+	e.imethodT = tm.InternStructType(e.imethodSz, 4, false, e.i32T, e.i32T)
 }
 
 func (e *emitter) putWord(dst []byte, v uint64) {

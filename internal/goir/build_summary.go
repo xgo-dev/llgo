@@ -8,6 +8,8 @@ import (
 	gotypes "go/types"
 	"slices"
 	"strings"
+
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
 // ComputeSummary computes a fresh canonical Stage 2 *RawSummary directly from p's
@@ -297,7 +299,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 		for vi := range blk.NumValues() {
 			v := f.Value(blk.ValueID(vi))
 			op := v.Op()
-			inlineCost += opInlineCost(op)
+			if c := OpInlineCost(op); c < 0 {
+				disallowInline = true
+			} else {
+				inlineCost += c
+			}
 
 			if IsLocalSafepointValue(v) {
 				fs.LocalSafepoint = true
@@ -628,21 +634,6 @@ func CanonicalFuncSigKey(t Type) string {
 	return sb.String()
 }
 
-func opInlineCost(op Op) int32 {
-	switch op {
-	case OpInvalid, OpInitMem, OpParam, OpPhi, OpSelectN, OpConstInt, OpConstFloat, OpConstString, OpConstNil, OpConstZero, OpUndef:
-		return 0
-	case OpCall, OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
-		return 10
-	case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpMapMake, OpChanMake, OpMakeClosure, OpMakeIface:
-		return 5
-	case OpDeferPush, OpDeferRun, OpGoSpawn, OpChanSelect:
-		return 50
-	default:
-		return 1
-	}
-}
-
 // detectFactoryReturnType checks whether every BlockRet of f returns a single
 // concrete type boxed via OpMakeIface into return slot 0 (e.g. `New() Reader` -> `*pkg.Impl`).
 func detectFactoryReturnType(p *Package, f Func) string {
@@ -685,39 +676,6 @@ func detectFactoryReturnType(p *Package, f Func) string {
 	return common
 }
 
-// isNonSuspendingRuntimeIndirect identifies runtime-internal functions whose
-// OpCallIndirect sites only invoke non-suspending compiler/runtime hooks
-// (synthesized map hash/equal helpers, sync.poolCleanup, or OS syscall trampolines).
-// Their OpCallIndirect instructions still mark LocalSafepoint=true via
-// IsLocalSafepointValue, while avoiding false MaySuspend propagation across
-// every allocator, map access, and interface comparison in the program.
 func isNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
-	if pkgPath == "internal/runtime/maps" {
-		return true
-	}
-	switch sym {
-	case "runtime.gcCollect",
-		"runtime.ifaceEq",
-		"runtime.darwinRawCall9",
-		"runtime.mapaccess1",
-		"runtime.mapaccess2",
-		"runtime.mapassign",
-		"runtime.mapdelete",
-		"runtime.mapclear",
-		"runtime.mapaccess1_faststr",
-		"runtime.mapaccess2_faststr",
-		"runtime.mapassign_faststr",
-		"runtime.mapdelete_faststr",
-		"runtime.mapaccess1_fast64",
-		"runtime.mapaccess2_fast64",
-		"runtime.mapassign_fast64",
-		"runtime.mapdelete_fast64",
-		"runtime.mapaccess1_fast32",
-		"runtime.mapaccess2_fast32",
-		"runtime.mapassign_fast32",
-		"runtime.mapdelete_fast32",
-		"crypto/x509/internal/macos.syscall":
-		return true
-	}
-	return false
+	return rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym)
 }

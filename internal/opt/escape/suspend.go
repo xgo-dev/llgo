@@ -204,32 +204,9 @@ func isSuspendSite(
 	specFacts map[string]ipa.FuncFacts,
 	anyDeferMaySuspend bool,
 ) bool {
-	switch v.Op() {
-	case goir.OpCall:
-		sym := v.SymName()
-		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" {
-			return false
-		}
+	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
 		return lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend()
-	case goir.OpIfaceCall:
-		if facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
-			return true
-		}
-		return facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName()).MaySuspend()
-	case goir.OpCallIndirect:
-		if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
-			return true
-		}
-		return facts.FuncSigMaySuspendForPkg(pkg.PkgPath(), goir.CanonicalFuncSigKey(v.Arg(0).Type()))
-	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
-		return true
-	case goir.OpPreemptCheck:
-		return !fn.SuppressLoopPreempt()
-	case goir.OpDeferRun:
-		return anyDeferMaySuspend
-	default:
-		return false
-	}
+	}, anyDeferMaySuspend)
 }
 
 // isSameBlockTempNoSuspend reports whether stack OpAlloc allocID and every

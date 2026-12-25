@@ -168,6 +168,15 @@ func (c *CGU) Verify() error {
 		if g.Align < 0 || (g.Align > 0 && g.Align&(g.Align-1) != 0) {
 			return fmt.Errorf("lir: global %q has invalid align %d", g.Sym, g.Align)
 		}
+		if g.ExternDecl {
+			if len(g.Data) > 0 || len(g.Relocs) > 0 {
+				return fmt.Errorf("lir: external global decl %q must not have initializer data or relocs", g.Sym)
+			}
+			if g.Linkage == LinkInternal || g.Linkage == LinkPrivate {
+				return fmt.Errorf("lir: external global decl %q cannot have local linkage %d", g.Sym, g.Linkage)
+			}
+			continue
+		}
 		objSize := c.types[g.TypeID].size
 		if len(g.Data) > 0 && int64(len(g.Data)) > objSize {
 			return fmt.Errorf("lir: global %q initializer len %d exceeds type size %d", g.Sym, len(g.Data), objSize)

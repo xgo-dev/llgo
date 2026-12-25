@@ -66,6 +66,36 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 	}
 }
 
+// ShadowFrameLayout describes byte offsets for gc.ShadowFrame's header
+// ({Prev *ShadowFrame, NSlots uint32, NRanges uint32}) and pointer slot array.
+type ShadowFrameLayout struct {
+	WordSize      int64
+	PrevOffset    int64
+	NSlotsOffset  int64
+	NRangesOffset int64
+	HeaderSize    int64
+}
+
+// ShadowFrameLayoutForTarget computes the canonical ShadowFrame layout for a
+// target with Go word width goWordSize (4 or 8).
+func ShadowFrameLayoutForTarget(goWordSize int64) ShadowFrameLayout {
+	if goWordSize != 4 && goWordSize != 8 {
+		panic("gc: unsupported Go word size (expected 4 or 8)")
+	}
+	return ShadowFrameLayout{
+		WordSize:      goWordSize,
+		PrevOffset:    0,
+		NSlotsOffset:  goWordSize,
+		NRangesOffset: goWordSize + 4,
+		HeaderSize:    goWordSize + 8,
+	}
+}
+
+// SlotOffset returns the byte offset of pointer slot index s inside a ShadowFrame.
+func (l ShadowFrameLayout) SlotOffset(slot int32) int64 {
+	return l.HeaderSize + int64(slot)*l.WordSize
+}
+
 // Per-call-site CFence 4-byte epoch constants (verify/lean/CFenceEpoch.lean).
 const (
 	CFenceEpochUninit    uint32 = 0           // Call site not yet probed

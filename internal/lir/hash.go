@@ -55,6 +55,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		writeU64(uint64(g.Linkage))
 		writeU64(uint64(g.Vis))
 		writeU64(uint64(g.TLSModel))
+		writeBool(g.ExternDecl)
 		writeU64(uint64(g.Align))
 		writeBool(g.Const)
 		writeStr(g.Section)

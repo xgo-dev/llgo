@@ -1,0 +1,433 @@
+// Package typelayout provides the canonical Stage 6 GoIR-to-LIR physical type
+// mapper and large-aggregate SRet/ByVal call-signature layout shared by
+// internal/lower, internal/lower/staticdata, and internal/lower/reflectdata.
+package typelayout
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/target"
+)
+
+// MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
+// aggregate values (PhysArray / PhysStruct) must be lowered by address
+// (OpGEP/OpFieldPtr + OpMemcpy/OpMemmove/OpMemset + sret/byval).
+const MaxScalarAggregateBytes int64 = 64
+
+// AlignUp rounds v up to the next multiple of power-of-two align.
+func AlignUp(v, align int64) int64 {
+	if align <= 1 {
+		return v
+	}
+	return (v + align - 1) &^ (align - 1)
+}
+
+// LowerCallConv converts a directive calling convention to its physical LIR kind.
+func LowerCallConv(cc directive.CallConv) lir.CallConv {
+	switch cc {
+	case directive.CallConvCdecl:
+		return lir.CCC
+	case directive.CallConvStdcall:
+		return lir.CCStdcall
+	default:
+		return lir.CCGo
+	}
+}
+
+// IsLargeAggregate reports whether t is an array or struct larger than
+// MaxScalarAggregateBytes and therefore lowered strictly by address.
+func IsLargeAggregate(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeArray, goir.TypeStruct:
+		return t.Size() > MaxScalarAggregateBytes
+	}
+	return false
+}
+
+type arrayKey struct {
+	elem lir.TypeID
+	n    int64
+}
+
+// Mapper deterministically lowers GoIR types to physical LIR types inside cgu
+// while deduplicating array and struct records so staticdata, reflectdata, and
+// lower share identical lir.TypeIDs.
+type Mapper struct {
+	Pkg      *goir.Package
+	CGU      *lir.CGU
+	WordSize int64
+	AddrSize int64
+	I64Align int64
+
+	VoidT          lir.TypeID
+	I1T            lir.TypeID
+	I8T            lir.TypeID
+	I16T           lir.TypeID
+	I32T           lir.TypeID
+	I64T           lir.TypeID
+	F32T           lir.TypeID
+	F64T           lir.TypeID
+	PtrT           lir.TypeID
+	WordT          lir.TypeID
+	GoPtrMemT      lir.TypeID
+	StrHdrT        lir.TypeID
+	SliceHdrT      lir.TypeID
+	IfaceHdrT      lir.TypeID
+	Complex64T     lir.TypeID
+	Complex128T    lir.TypeID
+	MapAccess2RetT lir.TypeID
+
+	IfaceDataFieldIdx int
+
+	memCache           map[goir.TypeID]lir.TypeID
+	ssaCache           map[goir.TypeID]lir.TypeID
+	arrayCache         map[arrayKey]lir.TypeID
+	structCache        map[string]lir.TypeID
+	structPhysFieldIdx map[goir.TypeID][]int
+}
+
+// NewMapper creates a Mapper bound to (pkg, cgu, spec) and pre-interns the
+// canonical primitive and runtime-header physical types once.
+func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
+	ws := pkg.WordSize()
+	as := cgu.AddrSize
+	i64Align := ws
+	if spec != nil && spec.Info().I64Align > 0 {
+		i64Align = spec.Info().I64Align
+	}
+
+	m := &Mapper{
+		Pkg:                pkg,
+		CGU:                cgu,
+		WordSize:           ws,
+		AddrSize:           as,
+		I64Align:           i64Align,
+		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
+		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
+		arrayCache:         make(map[arrayKey]lir.TypeID),
+		structCache:        make(map[string]lir.TypeID),
+		structPhysFieldIdx: make(map[goir.TypeID][]int),
+	}
+
+	m.VoidT = cgu.AddType(lir.PhysVoid, 0, 1)
+	m.I1T = cgu.AddType(lir.PhysI1, 1, 1)
+	m.I8T = cgu.AddType(lir.PhysI8, 1, 1)
+	m.I16T = cgu.AddType(lir.PhysI16, 2, 2)
+	m.I32T = cgu.AddType(lir.PhysI32, 4, 4)
+	m.I64T = cgu.AddType(lir.PhysI64, 8, i64Align)
+	m.F32T = cgu.AddType(lir.PhysF32, 4, 4)
+	m.F64T = cgu.AddType(lir.PhysF64, 8, i64Align)
+	m.PtrT = cgu.AddType(lir.PhysPtr, as, as)
+	if ws == 8 {
+		m.WordT = m.I64T
+	} else {
+		m.WordT = m.I32T
+	}
+	if ws == 8 && as == 4 {
+		// Official Go Wasm32 model: 8-byte Go pointer slot storing 4-byte address + 4B pad.
+		m.GoPtrMemT = cgu.AddStructType(8, 8, false, m.PtrT, m.I32T)
+		m.IfaceHdrT = cgu.AddStructType(16, 8, false, m.PtrT, m.I32T, m.PtrT, m.I32T)
+		m.IfaceDataFieldIdx = 2
+	} else {
+		m.GoPtrMemT = m.PtrT
+		m.IfaceHdrT = cgu.AddStructType(2*ws, ws, false, m.PtrT, m.PtrT)
+		m.IfaceDataFieldIdx = 1
+	}
+	m.StrHdrT = cgu.AddStructType(2*ws, ws, false, m.PtrT, m.WordT)
+	m.SliceHdrT = cgu.AddStructType(3*ws, ws, false, m.PtrT, m.WordT, m.WordT)
+	m.Complex64T = cgu.AddStructType(8, 4, false, m.F32T, m.F32T)
+	m.Complex128T = cgu.AddStructType(16, i64Align, false, m.F64T, m.F64T)
+	m.MapAccess2RetT = cgu.AddStructType(AlignUp(as+1, as), as, false, m.PtrT, m.I1T)
+	return m
+}
+
+// InternArrayType returns a deduplicated [n]elem physical LIR type.
+func (m *Mapper) InternArrayType(elem lir.TypeID, n int64) lir.TypeID {
+	key := arrayKey{elem: elem, n: n}
+	if id, ok := m.arrayCache[key]; ok {
+		return id
+	}
+	id := m.CGU.AddArrayType(elem, n)
+	m.arrayCache[key] = id
+	return id
+}
+
+// InternStructType returns a deduplicated physical LIR struct type.
+func (m *Mapper) InternStructType(size, align int64, packed bool, fields ...lir.TypeID) lir.TypeID {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%d:%d:%v:", size, align, packed)
+	for i, fid := range fields {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "%d", fid)
+	}
+	key := sb.String()
+	if id, ok := m.structCache[key]; ok {
+		return id
+	}
+	id := m.CGU.AddStructType(size, align, packed, fields...)
+	m.structCache[key] = id
+	return id
+}
+
+// StructPhysFieldIndices returns the Go field index -> physical LIR struct field
+// index map populated by LowerMemType for struct type tid.
+func (m *Mapper) StructPhysFieldIndices(tid goir.TypeID) []int {
+	return m.structPhysFieldIdx[tid]
+}
+
+// LowerMemType lowers a GoIR type to its physical in-memory layout type.
+func (m *Mapper) LowerMemType(tid goir.TypeID) (lir.TypeID, error) {
+	if uint64(tid) >= uint64(m.Pkg.NumTypes()) {
+		return 0, fmt.Errorf("typelayout: invalid goir.TypeID %d", tid)
+	}
+	if phys, ok := m.memCache[tid]; ok {
+		return phys, nil
+	}
+	t := m.Pkg.Type(tid)
+	if !t.IsComplete() {
+		return 0, fmt.Errorf("typelayout: incomplete goir type %q (TypeID %d)", t.Name(), tid)
+	}
+
+	var phys lir.TypeID
+	var err error
+	switch t.Kind() {
+	case goir.TypeVoid:
+		phys = m.VoidT
+	case goir.TypeBool:
+		phys = m.I1T
+	case goir.TypeInt8, goir.TypeUint8:
+		phys = m.I8T
+	case goir.TypeInt16, goir.TypeUint16:
+		phys = m.I16T
+	case goir.TypeInt32, goir.TypeUint32:
+		phys = m.I32T
+	case goir.TypeInt64, goir.TypeUint64:
+		phys = m.I64T
+	case goir.TypeInt, goir.TypeUint, goir.TypeUintptr:
+		phys = m.WordT
+	case goir.TypeFloat32:
+		phys = m.F32T
+	case goir.TypeFloat64:
+		phys = m.F64T
+	case goir.TypeComplex64:
+		phys = m.Complex64T
+	case goir.TypeComplex128:
+		phys = m.Complex128T
+	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan:
+		phys = m.GoPtrMemT
+	case goir.TypeFunc:
+		if t.IsNativeFunc() {
+			phys = m.PtrT
+		} else {
+			// Go funcval is a single word (*runtime.funcval) in Go ABI.
+			phys = m.GoPtrMemT
+		}
+	case goir.TypeString:
+		phys = m.StrHdrT
+	case goir.TypeSlice:
+		phys = m.SliceHdrT
+	case goir.TypeInterface:
+		phys = m.IfaceHdrT
+	case goir.TypeArray:
+		var elem lir.TypeID
+		if elem, err = m.LowerMemType(t.Elem().ID()); err == nil {
+			phys = m.InternArrayType(elem, t.ArrayLen())
+		}
+	case goir.TypeVector:
+		var elem lir.TypeID
+		if elem, err = m.LowerSSAType(t.Elem().ID()); err == nil {
+			phys = m.CGU.AddVecType(elem, t.ArrayLen())
+		}
+	case goir.TypeStruct:
+		phys, err = m.lowerStructMemType(t)
+	default:
+		err = fmt.Errorf("typelayout: unsupported goir type kind %s (TypeID %d)", t.Kind(), tid)
+	}
+	if err != nil {
+		return 0, err
+	}
+	m.memCache[tid] = phys
+	return phys, nil
+}
+
+// LowerSSAType lowers a GoIR type to its physical SSA value type.
+// Large aggregates (> MaxScalarAggregateBytes) ALWAYS lower to PhysPtr.
+func (m *Mapper) LowerSSAType(tid goir.TypeID) (lir.TypeID, error) {
+	if uint64(tid) >= uint64(m.Pkg.NumTypes()) {
+		return 0, fmt.Errorf("typelayout: invalid goir.TypeID %d", tid)
+	}
+	if phys, ok := m.ssaCache[tid]; ok {
+		return phys, nil
+	}
+	t := m.Pkg.Type(tid)
+	if !t.IsComplete() {
+		return 0, fmt.Errorf("typelayout: incomplete goir type %q (TypeID %d)", t.Name(), tid)
+	}
+
+	var phys lir.TypeID
+	var err error
+	switch t.Kind() {
+	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan, goir.TypeFunc:
+		phys = m.PtrT
+	default:
+		if IsLargeAggregate(t) {
+			phys = m.PtrT
+		} else {
+			phys, err = m.LowerMemType(tid)
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	m.ssaCache[tid] = phys
+	return phys, nil
+}
+
+func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
+	align := max(t.Align(), 1)
+	if t.NumFields() == 0 {
+		return m.InternStructType(t.Size(), align, false), nil
+	}
+	fields := make([]lir.TypeID, t.NumFields())
+	physIdx := make([]int, t.NumFields())
+	naturalOK := !t.HasHostLayout()
+	var natOff, maxFA int64 = 0, 1
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		ftID, err := m.LowerMemType(f.TypeID)
+		if err != nil {
+			return 0, err
+		}
+		fields[i] = ftID
+		physIdx[i] = i
+		ft := m.CGU.Type(ftID)
+		fa := max(ft.Align(), 1)
+		maxFA = max(maxFA, fa)
+		aligned := AlignUp(natOff, fa)
+		if aligned != f.Offset {
+			naturalOK = false
+		}
+		natOff = aligned + ft.Size()
+	}
+	if naturalOK && align >= maxFA && AlignUp(natOff, align) <= t.Size() && t.Size()%align == 0 {
+		m.structPhysFieldIdx[t.ID()] = physIdx
+		return m.InternStructType(t.Size(), align, false, fields...), nil
+	}
+
+	packed := make([]lir.TypeID, 0, len(fields)*2)
+	var curOff int64
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		if f.Offset > curOff {
+			packed = append(packed, m.InternArrayType(m.I8T, f.Offset-curOff))
+			curOff = f.Offset
+		}
+		physIdx[i] = len(packed)
+		packed = append(packed, fields[i])
+		curOff += m.CGU.Type(fields[i]).Size()
+	}
+	if t.Size() > curOff {
+		packed = append(packed, m.InternArrayType(m.I8T, t.Size()-curOff))
+	}
+	m.structPhysFieldIdx[t.ID()] = physIdx
+	return m.InternStructType(t.Size(), align, true, packed...), nil
+}
+
+// ResultLayout describes how a function's Go return tuple lowers to either
+// direct physical results (single scalar/aggregate or <= 64B multi-return
+// struct) or a single LLVM-compliant ParamSRet buffer at physical index 0.
+type ResultLayout struct {
+	HasSRet          bool
+	SRetSpec         lir.ParamSpec
+	SRetSize         int64
+	SRetAlign        int64
+	SRetResultOffset []int64
+	Results          []lir.TypeID
+	MultiRetStruct   lir.TypeID
+}
+
+// PlanResultLayout computes the canonical Stage 6 return ABI layout shared by
+// internal/lower and internal/lower/reflectdata value-receiver thunks.
+func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
+	var rl ResultLayout
+	if len(resTypes) == 0 {
+		return rl, nil
+	}
+	useSRet := false
+	physRes := make([]lir.TypeID, len(resTypes))
+	var retTupleOff int64
+	var retTupleMaxAlign int64 = 1
+	for i, rt := range resTypes {
+		if IsLargeAggregate(rt) {
+			useSRet = true
+			break
+		}
+		physT, err := m.LowerSSAType(rt.ID())
+		if err != nil {
+			return ResultLayout{}, err
+		}
+		physRes[i] = physT
+		pt := m.CGU.Type(physT)
+		fa := max(pt.Align(), 1)
+		retTupleMaxAlign = max(retTupleMaxAlign, fa)
+		retTupleOff = AlignUp(retTupleOff, fa) + pt.Size()
+	}
+	if !useSRet && len(resTypes) >= 2 && AlignUp(retTupleOff, retTupleMaxAlign) > MaxScalarAggregateBytes {
+		useSRet = true
+	}
+
+	if useSRet {
+		rl.HasSRet = true
+		rl.SRetResultOffset = make([]int64, len(resTypes))
+		var off int64
+		var maxAlign int64 = 1
+		for i, rt := range resTypes {
+			fa := max(rt.Align(), 1)
+			maxAlign = max(maxAlign, fa)
+			off = AlignUp(off, fa)
+			rl.SRetResultOffset[i] = off
+			off += rt.Size()
+		}
+		rl.SRetAlign = maxAlign
+		rl.SRetSize = max(AlignUp(off, maxAlign), 1)
+		rl.SRetSpec = lir.ParamSpec{
+			TypeID:    m.PtrT,
+			Attr:      lir.ParamSRet,
+			ByValSize: rl.SRetSize,
+		}
+		return rl, nil
+	}
+
+	rl.Results = physRes
+	if len(physRes) >= 2 {
+		tupleSize := AlignUp(retTupleOff, retTupleMaxAlign)
+		rl.MultiRetStruct = m.InternStructType(tupleSize, retTupleMaxAlign, false, physRes...)
+	}
+	return rl, nil
+}
+
+// ParamSpecFor lowers one Go parameter type to its physical ParamSpec (using
+// ParamByVal for > MaxScalarAggregateBytes aggregates).
+func (m *Mapper) ParamSpecFor(pt goir.Type) (lir.ParamSpec, bool, error) {
+	if IsLargeAggregate(pt) {
+		return lir.ParamSpec{
+			TypeID:    m.PtrT,
+			Attr:      lir.ParamByVal,
+			ByValSize: pt.Size(),
+		}, true, nil
+	}
+	physT, err := m.LowerSSAType(pt.ID())
+	if err != nil {
+		return lir.ParamSpec{}, false, err
+	}
+	return lir.ParamSpec{TypeID: physT}, false, nil
+}

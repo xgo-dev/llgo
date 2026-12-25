@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 )
 
 // TypeSymbol returns the deterministic canonical RTTI global symbol name for t.
@@ -257,21 +258,11 @@ func typeHash32(desc string) uint32 {
 }
 
 func alignUp(v, align int64) int64 {
-	if align <= 1 {
-		return v
-	}
-	return (v + align - 1) &^ (align - 1)
+	return typelayout.AlignUp(v, align)
 }
 
 func lowerCallConv(cc directive.CallConv) lir.CallConv {
-	switch cc {
-	case directive.CallConvCdecl:
-		return lir.CCC
-	case directive.CallConvStdcall:
-		return lir.CCStdcall
-	default:
-		return lir.CCGo
-	}
+	return typelayout.LowerCallConv(cc)
 }
 
 func isExportedName(name string) bool {
@@ -314,14 +305,7 @@ func typeMethodSetKey(t goir.Type) string {
 }
 
 func isLargeAggregate(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypeArray, goir.TypeStruct:
-		return t.Size() > maxScalarAggregateBytes
-	}
-	return false
+	return typelayout.IsLargeAggregate(t)
 }
 
 // encodeABIName encodes an internal/abi.Name payload (flags byte + varint len +

@@ -20,11 +20,11 @@ LLGo NewGen is a pure-Go 7-stage ahead-of-time Go compiler targeting LLVM IR (ze
    - `internal/testrun` - Package test discovery, `_testmain.go` synthesis, and test binary runner
 3. **7-Stage One-Way Compiler Pipeline (`internal/`)**:
    - **Stage 1 & 1.5**: `internal/parser`, `internal/cgo`, `internal/specialize`
-   - **Stage 2 (Layer-1 GoIR)**: `internal/goir`, shared `internal/ssa`, `internal/bitvec`
+   - **Stage 2 (Layer-1 GoIR)**: `internal/goir`, shared `internal/ssa`, `internal/bitvec`, `internal/rtcontract`
    - **Stage 3 (Pure-Metadata IPA)**: `internal/ipa`
    - **Stage 4 (Single-Pass Opt)**: `internal/opt` (`opt/devirtualize`, `opt/inline`, `opt/escape`, `opt/prove`)
    - **Stage 5 (Concurrency Lowering)**: `internal/coro`
-   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`lower/staticdata`, `lower/reflectdata`, `lower/liveness`, `lower/dwarfgen`, `lower/cabi`, `lower/target`) -> `internal/lir`
+   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`lower/typelayout`, `lower/staticdata`, `lower/reflectdata`, `lower/liveness`, `lower/dwarfgen`, `lower/cabi`, `lower/target`) -> `internal/lir`
    - **Stage 7 (Backend & Link)**: `internal/backend`, `internal/backend/llvm`, `internal/plan9asm` (`github.com/xgo-dev/p9ir`), `internal/linker`
 4. **Go-First Runtime**:
    - `internal/runtime/gc` - Shared compiler/runtime ABI contracts (`GCModeCaps`, `CoroFrameABI`, `ShadowFrame`, `TLSLayout`) and formal BFS models

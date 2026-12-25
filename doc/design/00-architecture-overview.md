@@ -189,6 +189,7 @@ xgo-dev/llgo (dev)
 │   └── lean/                     # Pinned Lean 4 core-lib proofs (zero Mathlib, axiom-audited in CI; non-Go dir)
 └── internal/
     ├── bitvec/                   # Shared compact bitvectors (mirroring cmd/compile/internal/bitvec)
+    ├── rtcontract/               # Shared compiler/runtime symbol & target-aware hardware intrinsic contracts
     ├── specialize/               # Stage 1.5 entry specialization (fmt, encoding/binary, encoding/json) and graph pruning
     ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
     ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
@@ -202,6 +203,7 @@ xgo-dev/llgo (dev)
     │   └── prove/                # Stage 4.4: Poset-based BCE & nilcheck elimination
     ├── coro/                     # Stage 5: Pluggable concurrency lowering (stackless/stackful/pthread)
     ├── lower/                    # Stage 6: Monotonic goir -> lir lowering driver
+    │   ├── typelayout/           # Stage 6: Shared GoIR->LIR type mapper & SRet/ByVal call-signature ABI layout
     │   ├── reflectdata/          # Stage 6.1: RTTI descriptors, synthesized Eq/Hash, interface vtables
     │   ├── staticdata/           # Stage 6.1: Globals, //go:embed blobs, pkginit tables
     │   ├── liveness/             # Stage 6.4: Layer-2 LIR safepoint pointer liveness & GC stack maps

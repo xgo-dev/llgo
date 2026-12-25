@@ -31,15 +31,35 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		return fmt.Errorf("empty shard slice")
 	}
 
+	isReplicatedHelper := func(f *lir.Func) bool {
+		if f.Spec.Linkage == lir.LinkAvailableExternally {
+			return true
+		}
+		return f.Spec.Linkage == lir.LinkInternal &&
+			f.Spec.Attr&lir.AttrAlwaysInline != 0 &&
+			strings.HasPrefix(f.Spec.Sym, "__llgo.inline.")
+	}
+
 	origDefFuncs := make(map[string]bool)
+	origHelperFuncs := make(map[string]bool)
 	for _, f := range orig.Funcs {
-		if f.NumBlocks() > 0 {
+		if f.NumBlocks() == 0 {
+			continue
+		}
+		if isReplicatedHelper(f) {
+			origHelperFuncs[f.Spec.Sym] = true
+		} else {
 			origDefFuncs[f.Spec.Sym] = true
 		}
 	}
 	origGlobals := make(map[string]bool, len(orig.Globals))
+	origExtGlobals := make(map[string]bool)
 	for i := range orig.Globals {
-		origGlobals[orig.Globals[i].Sym] = true
+		if orig.Globals[i].ExternDecl {
+			origExtGlobals[orig.Globals[i].Sym] = true
+		} else {
+			origGlobals[orig.Globals[i].Sym] = true
+		}
 	}
 
 	funcOwner := make(map[string]int, len(origDefFuncs))
@@ -75,6 +95,12 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 			if f.NumBlocks() == 0 {
 				continue
 			}
+			if isReplicatedHelper(f) {
+				if !origHelperFuncs[f.Spec.Sym] {
+					return fmt.Errorf("shard %q defines unknown helper func %q", sc.ID, f.Spec.Sym)
+				}
+				continue
+			}
 			if !origDefFuncs[f.Spec.Sym] {
 				return fmt.Errorf("shard %q defines unknown func %q", sc.ID, f.Spec.Sym)
 			}
@@ -86,6 +112,12 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		}
 		for i := range sc.Globals {
 			g := &sc.Globals[i]
+			if g.ExternDecl {
+				if !origExtGlobals[g.Sym] {
+					return fmt.Errorf("shard %q declares unknown extern global %q", sc.ID, g.Sym)
+				}
+				continue
+			}
 			if !origGlobals[g.Sym] {
 				return fmt.Errorf("shard %q defines unknown global %q", sc.ID, g.Sym)
 			}

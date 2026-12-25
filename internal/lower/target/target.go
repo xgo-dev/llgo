@@ -4,25 +4,16 @@
 package targetlower
 
 import (
-	"strings"
-
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
 // IsWasm reports whether spec targets WebAssembly (wasip1, js, or wasm32/64).
 func IsWasm(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	if spec.IsWasm() {
-		return true
-	}
-	return spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
-		spec.GOOS == "wasip1" || spec.GOOS == "js" ||
-		strings.HasPrefix(strings.ToLower(spec.Triple), "wasm")
+	return rtcontract.IsWasm(spec)
 }
 
 // IsFreestandingOrWasm reports whether spec is a freestanding/bare-metal or Wasm target.
@@ -35,7 +26,7 @@ func IsFreestandingOrWasm(spec *target.Spec) bool {
 
 // IsARM64 reports whether spec targets 64-bit ARM.
 func IsARM64(spec *target.Spec) bool {
-	return spec != nil && spec.GOARCH == "arm64"
+	return rtcontract.IsARM64(spec)
 }
 
 // IsAMD64 reports whether spec targets x86-64.
@@ -46,7 +37,7 @@ func IsAMD64(spec *target.Spec) bool {
 // HasBaselineRoundFP reports whether the target baseline ISA has single-instruction
 // IEEE-754 floor/ceil/trunc without libm calls.
 func HasBaselineRoundFP(spec *target.Spec) bool {
-	return IsARM64(spec) || IsWasm(spec)
+	return rtcontract.HasBaselineRoundFP(spec)
 }
 
 // Emitter carries the narrow physical LIR emission context needed by target

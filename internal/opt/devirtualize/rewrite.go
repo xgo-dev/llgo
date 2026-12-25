@@ -26,13 +26,13 @@ func emitUnboxReceiver(
 	curMem goir.Value,
 	recvType goir.Type,
 	crossPkg bool,
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 ) (goir.Value, goir.Value) {
-	recvTID := tIdx.mapReceiverTypeID(recvType, crossPkg)
+	recvTID := mapReceiverTypeID(tIdx, recvType, crossPkg)
 	if isDirectIfaceReceiver(recvType) {
 		return blk.AddOp(goir.OpIfaceData, recvTID, ssa.NoValue, 0, 0, 0, ifc.ID()), curMem
 	}
-	ptrRecvTID := tIdx.findOrAddPointerType(recvTID)
+	ptrRecvTID := tIdx.FindOrAddPointerType(recvTID)
 	dataPtr := blk.AddOp(goir.OpIfaceData, ptrRecvTID, ssa.NoValue, 0, 0, 0, ifc.ID())
 	loaded, nextMem := blk.AddMemOp(goir.OpLoad, curMem.ID(), 0, 0, 0, []goir.TypeID{recvTID}, dataPtr.ID())
 	return loaded[0], nextMem
@@ -43,7 +43,7 @@ func applyInPlaceRewrites(
 	fn goir.Func,
 	monoSites map[uint32]monoRewrite,
 	specTargets map[uint32]specCallRewrite,
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 	opts Options,
 ) error {
 	fb := fn.CloneInto(pkg)
@@ -62,7 +62,7 @@ func applyInPlaceRewrites(
 			key := uint32(vid)
 			if mw, ok := monoSites[key]; ok {
 				symID := pkg.InternSymbol(mw.targetSym)
-				recvTID := tIdx.mapReceiverTypeID(mw.recvType, mw.crossPkg)
+				recvTID := mapReceiverTypeID(tIdx, mw.recvType, mw.crossPkg)
 				ifc := v.Arg(0)
 				recv := v.InsertBefore(goir.OpIfaceData, recvTID, 0, 0, 0, ifc.ID())
 				v.Rewrite(goir.OpCall, symID, false)
@@ -103,11 +103,11 @@ func rebuildWithDevirtRewrites(
 	monoSites map[uint32]monoRewrite,
 	biSites map[uint32]biRewrite,
 	specTargets map[uint32]specCallRewrite,
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 	opts Options,
 ) error {
-	uptrT := tIdx.findOrAddBasicType(goir.TypeUnsafePtr)
-	boolT := tIdx.findOrAddBasicType(goir.TypeBool)
+	uptrT := tIdx.FindOrAddBasicType(goir.TypeUnsafePtr)
+	boolT := tIdx.FindOrAddBasicType(goir.TypeBool)
 
 	rpo := fn.DomTree().RPO()
 	nOldBlocks := fn.NumBlocks()
