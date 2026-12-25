@@ -194,6 +194,8 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	}
 }
 
+var rtPreemptFlag uint32
+
 //go:nosplit
 func preemptCheck() {}
 

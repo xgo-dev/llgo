@@ -39,6 +39,7 @@ func rtInitCursorTrampolines() {
 	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)
 	rtLeafChanRecvResumePC = rtResumeCodePtr(leafChanRecvResume)
 	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
+	rtPreemptInitTrampoline()
 }
 
 // rtStepGResume drives gp's coroutine $resume loop inside ONE DWARF EH catch
@@ -317,6 +318,7 @@ func rtStepG(gp *g) {
 	gp.status = gRunning
 	gp.parked = false
 	gp.parkState = gParkNone
+	rtPreemptOnStepStart(mp)
 
 	if !gp.started {
 		gp.started = true
@@ -464,6 +466,7 @@ func rtStepG(gp *g) {
 		rtFinishG(gp)
 	}
 
+	rtPreemptOnStepEnd(mp)
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC

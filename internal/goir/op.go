@@ -317,6 +317,7 @@ const (
 	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
 	FlagVolatile                          // Volatile MMIO load/store (//llgo:volatile, llgo.volatile*, runtime/volatile)
 	FlagNoEscape                          // Callee carries //go:noescape or #cgo noescape (args do not escape)
+	FlagUnlikely                          // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))
 )
 
 const (

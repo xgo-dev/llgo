@@ -1,0 +1,553 @@
+package preempt_test
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/opt"
+	"github.com/xgo-dev/llgo/internal/opt/preempt"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
+)
+
+func buildActiveLoopPreemptFacts(pkg *goir.Package) *ipa.ProgramFacts {
+	sum := goir.ComputeSummary(pkg)
+	// Add a reachable goroutine-spawn marker so IPA activates loop preemption.
+	for i := range sum.Funcs {
+		sum.Funcs[i].IsRoot = true
+		sum.Funcs[i].RuntimeInit |= goir.UsesConcurrency | goir.UsesGoSpawn
+	}
+	return ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{
+		EntryID:           pkg.PkgPath(),
+		EnableLoopPreempt: true,
+	})
+}
+
+func countPreemptChecks(fn goir.Func) int {
+	n := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpPreemptCheck {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func countUnlikelyFlag(fn goir.Func) int {
+	n := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).HasFlag(goir.FlagUnlikely) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// buildPureLoopPkg constructs a pure-arithmetic loop with zero initial memory
+// Phis (matching tight compute loops like sum/spin loops).
+func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy, intr string) *goir.Package {
+	p := goir.NewPackage(pkgPath, 8, 8)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sig := p.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, 0, false)
+
+	fb := p.NewFuncBuilder(pkgPath+"."+fnName, sig)
+	if pol != 0 {
+		fb.SetPolicy(pol)
+	}
+	if intr != "" {
+		fb.SetInterrupt(intr)
+	}
+	b0 := fb.AddBlock()
+	bHdr := fb.AddBlock()
+	bBody := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	_ = fb.InitMem()
+	nParam := fb.Param(0)
+	c0 := fb.AddConstInt(b0, i64T, 0)
+	fb.SetBlock(b0, goir.Plain(bHdr))
+
+	iPhi := fb.AddPhi(bHdr, i64T, c0)
+	sPhi := fb.AddPhi(bHdr, i64T, c0)
+	cond := fb.Block(bHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iPhi, nParam)
+	fb.SetBlock(bHdr, goir.If(cond.ID(), bBody, bExit))
+
+	c1 := fb.AddConstInt(bBody, i64T, 1)
+	sNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, sPhi, iPhi)
+	iNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iPhi, c1)
+	fb.SetBlock(bBody, goir.Plain(bHdr,
+		goir.PhiIncoming{Phi: iPhi, Value: iNext.ID()},
+		goir.PhiIncoming{Phi: sPhi, Value: sNext.ID()},
+	))
+
+	fb.SetBlock(bExit, goir.Ret(sPhi))
+	p.AddFunc(fb)
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+	return p
+}
+
+func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
+	src := buildPureLoopPkg("example.com/compute", "Sum", 0, "")
+	facts := buildActiveLoopPreemptFacts(src)
+	if !facts.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == true")
+	}
+	if !facts.Func("example.com/compute.Sum").MaySuspend() {
+		t.Fatal("expected IPA to mark loop function MaySuspend == true")
+	}
+
+	var diag bytes.Buffer
+	work := src.Derive()
+	if err := preempt.Run(work, facts, preempt.Options{Debug: 1, DiagWriter: &diag}); err != nil {
+		t.Fatalf("preempt.Run: %v", err)
+	}
+	if !strings.Contains(diag.String(), "inserted 1 cooperative loop preemption poll") {
+		t.Fatalf("unexpected debug diagnostic: %q", diag.String())
+	}
+	fn := work.Func("example.com/compute.Sum")
+	if got := countPreemptChecks(fn); got != 1 {
+		t.Fatalf("expected 1 OpPreemptCheck, got %d:\n%s", got, fn)
+	}
+	if got := countUnlikelyFlag(fn); got != 1 {
+		t.Fatalf("expected 1 FlagUnlikely branch condition, got %d:\n%s", got, fn)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("post-preempt Verify failed: %v\n%s", err, fn)
+	}
+
+	// Idempotence: running again on the already-polled function must not insert a second poll.
+	if err := preempt.Run(work, facts, preempt.Options{}); err != nil {
+		t.Fatalf("second preempt.Run: %v", err)
+	}
+	if got := countPreemptChecks(work.Func("example.com/compute.Sum")); got != 1 {
+		t.Fatalf("expected idempotent 1 OpPreemptCheck, got %d", got)
+	}
+
+	// Run full opt -> coro -> lower pipeline and verify:
+	// 1. $resume is generated.
+	// 2. llvm.expect.i1 cold hint is emitted.
+	// 3. runtime.preemptCheck decl carries AttrCold | AttrNoUnwind.
+	work2 := src.Derive()
+	if err := opt.RunOn(work2, facts, opt.Options{CheckIR: true}); err != nil {
+		t.Fatalf("opt.RunOn: %v", err)
+	}
+	if err := coro.LowerInto(work2, facts, coro.Options{Mode: coro.ModeStackless}); err != nil {
+		t.Fatalf("coro.LowerInto: %v", err)
+	}
+	if err := work2.VerifyAndFreeze(); err != nil {
+		t.Fatalf("post-coro VerifyAndFreeze: %v", err)
+	}
+	if !work2.Func("example.com/compute.Sum$resume").Valid() {
+		t.Fatal("expected coro lowering to synthesize Sum$resume")
+	}
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	cgu, err := lower.Run(work2, facts, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	mainFn := cgu.Func("example.com/compute.Sum")
+	if mainFn == nil {
+		t.Fatal("missing lowered Sum LIR function")
+	}
+	hasExpect := false
+	hasFlagLoad := false
+	for bi := range mainFn.NumBlocks() {
+		b := mainFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == lir.OpLLVMIntrinsic && v.AuxSym == "llvm.expect.i1" {
+				hasExpect = true
+			}
+			if v.Op == lir.OpSymAddr && v.AuxSym == preempt.SymPreemptFlag {
+				hasFlagLoad = true
+			}
+		}
+	}
+	if !hasExpect || !hasFlagLoad {
+		t.Fatalf("expected llvm.expect.i1 (%v) and runtime.rtPreemptFlag load (%v) in lowered Sum", hasExpect, hasFlagLoad)
+	}
+	pcDecl := cgu.Func("runtime.preemptCheck")
+	if pcDecl == nil {
+		t.Fatal("missing runtime.preemptCheck decl in CGU")
+	}
+	if pcDecl.Spec.Attr&(lir.AttrCold|lir.AttrNoUnwind) != lir.AttrCold|lir.AttrNoUnwind {
+		t.Fatalf("expected runtime.preemptCheck AttrCold|AttrNoUnwind, got %v", pcDecl.Spec.Attr)
+	}
+}
+
+func TestPreemptGuardsAndSuppression(t *testing.T) {
+	// 1. Error checks on nil / frozen package.
+	if err := preempt.Run(nil, nil, preempt.Options{}); err == nil {
+		t.Fatal("expected error for nil package")
+	}
+	frozen := buildPureLoopPkg("example.com/frozen", "Loop", 0, "")
+	if err := preempt.Run(frozen, nil, preempt.Options{}); err == nil {
+		t.Fatal("expected error for frozen package")
+	}
+
+	// 2. Inactive IPA (single-goroutine binary without UsesConcurrency): zero polls.
+	singlePkg := buildPureLoopPkg("example.com/single", "Loop", 0, "")
+	singleFacts := ipa.Analyze([]*goir.RawSummary{singlePkg.Summary()}, ipa.PlanOptions{
+		EntryID:           "example.com/single",
+		EnableLoopPreempt: true,
+	})
+	if singleFacts.LoopPreemptActive() {
+		t.Fatal("single-goroutine package must keep LoopPreemptActive == false")
+	}
+	wSingle := singlePkg.Derive()
+	if err := preempt.Run(wSingle, singleFacts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run(single): %v", err)
+	}
+	if got := countPreemptChecks(wSingle.Func("example.com/single.Loop")); got != 0 {
+		t.Fatalf("expected 0 polls when LoopPreemptActive==false, got %d", got)
+	}
+
+	// 3. Runtime package, internal/runtime/*, //go:nosplit, PolicyNoLoopPreempt, and //llgo:interrupt: ZERO polls.
+	cases := []struct {
+		name string
+		pkg  *goir.Package
+		sym  string
+	}{
+		{"runtime", buildPureLoopPkg("runtime", "Spin", 0, ""), "runtime.Spin"},
+		{"internal_runtime_atomic", buildPureLoopPkg("internal/runtime/atomic", "Spin", 0, ""), "internal/runtime/atomic.Spin"},
+		{"internal_abi", buildPureLoopPkg("internal/abi", "Spin", 0, ""), "internal/abi.Spin"},
+		{"nosplit", buildPureLoopPkg("example.com/user", "NoSplitLoop", goir.PolicyNoSplit, ""), "example.com/user.NoSplitLoop"},
+		{"nopreempt", buildPureLoopPkg("example.com/user", "NoPreemptLoop", goir.PolicyNoLoopPreempt, ""), "example.com/user.NoPreemptLoop"},
+		{"interrupt", buildPureLoopPkg("example.com/user", "ISR", 0, "irq"), "example.com/user.ISR"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := buildActiveLoopPreemptFacts(tc.pkg)
+			w := tc.pkg.Derive()
+			if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+				t.Fatalf("preempt.Run(%s): %v", tc.name, err)
+			}
+			if got := countPreemptChecks(w.Func(tc.sym)); got != 0 {
+				t.Fatalf("%s must never receive preemption polls, got %d", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestPreemptSmallBoundedInnerLoopElision verifies that nested counted loops
+// with proven trip count <= 1024 (including dependent triangular bounds like
+// `for j := i + 1; j < 5; j++`, countdown loops, and unsigned loops) elide
+// inner polls while the enclosing outer loop remains polled, whereas unbounded
+// or large (> 1024) inner loops ARE polled.
+func TestPreemptSmallBoundedInnerLoopElision(t *testing.T) {
+	buildNested := func(innerKind goir.TypeKind, innerInit, innerBound, innerStep int64, cmpOp goir.Op, triangular bool) *goir.Package {
+		p := goir.NewPackage("example.com/nested", 8, 8)
+		i64T := p.AddBasicType(goir.TypeInt64)
+		inT := p.AddBasicType(innerKind)
+		boolT := p.AddBasicType(goir.TypeBool)
+		sig := p.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, 0, false)
+
+		fb := p.NewFuncBuilder("example.com/nested.Kernel", sig)
+		b0 := fb.AddBlock()
+		bOutHdr := fb.AddBlock()
+		bMidHdr := fb.AddBlock()
+		bInHdr := fb.AddBlock()
+		bInBody := fb.AddBlock()
+		bMidLatch := fb.AddBlock()
+		bOutLatch := fb.AddBlock()
+		bExit := fb.AddBlock()
+
+		_ = fb.InitMem()
+		nParam := fb.Param(0)
+		c0 := fb.AddConstInt(b0, i64T, 0)
+		fb.SetBlock(b0, goir.Plain(bOutHdr))
+
+		// Outer unbounded loop: for outer := 0; outer < n; outer++
+		outI := fb.AddPhi(bOutHdr, i64T, c0)
+		outAcc := fb.AddPhi(bOutHdr, i64T, c0)
+		outCond := fb.Block(bOutHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, outI, nParam)
+		fb.SetBlock(bOutHdr, goir.If(outCond.ID(), bMidHdr, bExit))
+
+		// Middle small loop: for i := 0; i < 5; i++
+		mid0 := fb.AddConstInt(bOutHdr, inT, 0)
+		_ = mid0
+		// Note: keep constants in b0 so they dominate all blocks cleanly.
+		cMidInit := fb.AddConstInt(b0, inT, 0)
+		cMidBound := fb.AddConstInt(b0, inT, 5)
+		cInInit := fb.AddConstInt(b0, inT, innerInit)
+		cInBound := fb.AddConstInt(b0, inT, innerBound)
+		cInStep := fb.AddConstInt(b0, inT, innerStep)
+		cOneIn := fb.AddConstInt(b0, inT, 1)
+		cOne64 := fb.AddConstInt(b0, i64T, 1)
+
+		midI := fb.AddPhi(bMidHdr, inT, cMidInit)
+		midAcc := fb.AddPhi(bMidHdr, i64T, outAcc)
+		midCond := fb.Block(bMidHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, midI, cMidBound)
+		var initForInner ssa.ValueID
+		if triangular {
+			initForInner = fb.Block(bMidHdr).AddOp(goir.OpAdd, inT, ssa.NoValue, 0, 0, 0, midI, cOneIn).ID()
+		} else {
+			initForInner = cInInit
+		}
+		fb.SetBlock(bMidHdr, goir.If(midCond.ID(), bInHdr, bOutLatch))
+
+		inJ := fb.AddPhi(bInHdr, inT, initForInner)
+		inAcc := fb.AddPhi(bInHdr, i64T, midAcc)
+		inCond := fb.Block(bInHdr).AddOp(cmpOp, boolT, ssa.NoValue, 0, 0, 0, inJ, cInBound)
+		fb.SetBlock(bInHdr, goir.If(inCond.ID(), bInBody, bMidLatch))
+
+		inAccNext := fb.Block(bInBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, inAcc, cOne64)
+		var inJNext goir.Value
+		if innerStep >= 0 {
+			inJNext = fb.Block(bInBody).AddOp(goir.OpAdd, inT, ssa.NoValue, 0, 0, 0, inJ, cInStep)
+		} else {
+			cPos := fb.AddConstInt(bInBody, inT, -innerStep)
+			inJNext = fb.Block(bInBody).AddOp(goir.OpSub, inT, ssa.NoValue, 0, 0, 0, inJ, cPos)
+		}
+		fb.SetBlock(bInBody, goir.Plain(bInHdr,
+			goir.PhiIncoming{Phi: inJ, Value: inJNext.ID()},
+			goir.PhiIncoming{Phi: inAcc, Value: inAccNext.ID()},
+		))
+
+		midINext := fb.Block(bMidLatch).AddOp(goir.OpAdd, inT, ssa.NoValue, 0, 0, 0, midI, cOneIn)
+		fb.SetBlock(bMidLatch, goir.Plain(bMidHdr,
+			goir.PhiIncoming{Phi: midI, Value: midINext.ID()},
+			goir.PhiIncoming{Phi: midAcc, Value: inAcc},
+		))
+
+		outINext := fb.Block(bOutLatch).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, outI, cOne64)
+		fb.SetBlock(bOutLatch, goir.Plain(bOutHdr,
+			goir.PhiIncoming{Phi: outI, Value: outINext.ID()},
+			goir.PhiIncoming{Phi: outAcc, Value: midAcc},
+		))
+
+		fb.SetBlock(bExit, goir.Ret(outAcc))
+		p.AddFunc(fb)
+		p.SetSummary(goir.ComputeSummary(p))
+		p.Freeze()
+		return p
+	}
+
+	cases := []struct {
+		name      string
+		kind      goir.TypeKind
+		initVal   int64
+		boundVal  int64
+		step      int64
+		op        goir.Op
+		tri       bool
+		wantPolls int
+	}{
+		{"nbody_triangular_5x5", goir.TypeInt64, 0, 5, 1, goir.OpCmpLT, true, 1},
+		{"signed_le_50", goir.TypeInt64, 0, 50, 1, goir.OpCmpLE, false, 1},
+		{"signed_ne_20", goir.TypeInt64, 0, 20, 2, goir.OpCmpNE, false, 1},
+		{"signed_countdown_gt", goir.TypeInt64, 50, 0, -1, goir.OpCmpGT, false, 1},
+		{"signed_countdown_ge", goir.TypeInt64, 50, 0, -1, goir.OpCmpGE, false, 1},
+		{"signed_countdown_ne", goir.TypeInt64, 20, 0, -2, goir.OpCmpNE, false, 1},
+		{"unsigned_lt_50", goir.TypeUint32, 0, 50, 1, goir.OpCmpLT, false, 1},
+		{"unsigned_le_50", goir.TypeUint32, 0, 50, 1, goir.OpCmpLE, false, 1},
+		{"unsigned_countdown_gt", goir.TypeUint32, 50, 0, -1, goir.OpCmpGT, false, 1},
+		{"unsigned_countdown_ge", goir.TypeUint32, 50, 1, -1, goir.OpCmpGE, false, 1},
+		{"large_inner_2000_not_elided", goir.TypeInt64, 0, 2000, 1, goir.OpCmpLT, false, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := buildNested(tc.kind, tc.initVal, tc.boundVal, tc.step, tc.op, tc.tri)
+			facts := buildActiveLoopPreemptFacts(pkg)
+			w := pkg.Derive()
+			if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+				t.Fatalf("preempt.Run: %v", err)
+			}
+			if err := w.Verify(); err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			got := countPreemptChecks(w.Func("example.com/nested.Kernel"))
+			if got != tc.wantPolls {
+				t.Fatalf("got %d polls, want %d:\n%s", got, tc.wantPolls, w.Func("example.com/nested.Kernel"))
+			}
+		})
+	}
+}
+
+// TestPreemptIrreducibleCycle verifies that a goto-based irreducible 2-entry
+// loop cycle receives a preemption poll and passes full SSA + memCheck Verify.
+func TestPreemptIrreducibleCycle(t *testing.T) {
+	p := goir.NewPackage("example.com/irred", 8, 8)
+	boolT := p.AddBasicType(goir.TypeBool)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	sig := p.AddFuncType([]goir.TypeID{boolT, i64T}, []goir.TypeID{i64T}, 0, false)
+
+	fb := p.NewFuncBuilder("example.com/irred.Cycle", sig)
+	b0 := fb.AddBlock()
+	bA := fb.AddBlock()
+	bB := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	_ = fb.InitMem()
+	sel := fb.Param(0)
+	lim := fb.Param(1)
+	c0 := fb.AddConstInt(b0, i64T, 0)
+	c1 := fb.AddConstInt(b0, i64T, 1)
+	fb.SetBlock(b0, goir.If(sel, bA, bB))
+
+	// Irreducible cycle: b0 -> bA, b0 -> bB, bA <-> bB.
+	xA := fb.AddPhi(bA, i64T, c0)
+	xA1 := fb.Block(bA).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, xA, c1)
+	doneA := fb.Block(bA).AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, xA1.ID(), lim)
+	fb.SetBlock(bA, goir.If(doneA.ID(), bExit, bB))
+
+	xB := fb.AddPhi(bB, i64T, c0, xA1.ID())
+	xB1 := fb.Block(bB).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, xB, c1)
+	doneB := fb.Block(bB).AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, xB1.ID(), lim)
+	fb.SetBlock(bB, goir.If(doneB.ID(), bExit, bA).WithEdgePhis(1, goir.PhiIncoming{Phi: xA, Value: xB1.ID()}))
+
+	resPhi := fb.AddPhi(bExit, i64T, xA1.ID(), xB1.ID())
+	fb.SetBlock(bExit, goir.Ret(resPhi))
+	p.AddFunc(fb)
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+
+	facts := buildActiveLoopPreemptFacts(p)
+	w := p.Derive()
+	if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run(irred): %v", err)
+	}
+	if err := w.Verify(); err != nil {
+		t.Fatalf("Verify(irred): %v\n%s", err, w.Func("example.com/irred.Cycle"))
+	}
+	if got := countPreemptChecks(w.Func("example.com/irred.Cycle")); got < 1 {
+		t.Fatalf("expected >= 1 OpPreemptCheck on irreducible cycle, got %d", got)
+	}
+}
+
+// TestPreemptStripMineMemAndSliceLen exercises strip-mining on a loop with an
+// in-header loop-invariant OpSliceLen bound, an OpStore memory mutation inside
+// the body (requiring inner memory Phi), a non-strip-mined call loop fallback,
+// and SpecFacts / DerivedFuncFacts suppression.
+func TestPreemptStripMineMemAndSliceLen(t *testing.T) {
+	p := goir.NewPackage("example.com/smmem", 8, 8)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	ptrI64T := p.AddPointerType(i64T)
+	sliceI64T := p.AddSliceType(i64T)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sig := p.AddFuncType([]goir.TypeID{sliceI64T}, []goir.TypeID{i64T}, 0, false)
+
+	// 1. Strip-mined memory-storing slice loop with in-header OpSliceLen bound.
+	fb := p.NewFuncBuilder("example.com/smmem.Fill", sig)
+	b0 := fb.AddBlock()
+	bHdr := fb.AddBlock()
+	bBody := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	m0 := fb.InitMem()
+	sl := fb.Param(0)
+	c0 := fb.AddConstInt(b0, i64T, 0)
+	c1 := fb.AddConstInt(b0, i64T, 1)
+	fb.SetBlock(b0, goir.Plain(bHdr))
+
+	mPhi := fb.AddPhi(bHdr, p.MemType(), m0)
+	iPhi := fb.AddPhi(bHdr, i64T, c0)
+	nLen := fb.Block(bHdr).AddOp(goir.OpSliceLen, i64T, ssa.NoValue, 0, 0, 0, sl)
+	cond := fb.Block(bHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iPhi, nLen.ID())
+	fb.SetBlock(bHdr, goir.If(cond.ID(), bBody, bExit))
+
+	elemPtr := fb.Block(bBody).AddOp(goir.OpIndexAddr, ptrI64T, ssa.NoValue, 0, 0, 0, sl, iPhi)
+	_, mStore := fb.Block(bBody).AddMemOp(goir.OpStore, mPhi, 0, 0, 0, nil, elemPtr.ID(), iPhi)
+	iNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iPhi, c1)
+	fb.SetBlock(bBody, goir.Plain(bHdr,
+		goir.PhiIncoming{Phi: mPhi, Value: mStore.ID()},
+		goir.PhiIncoming{Phi: iPhi, Value: iNext.ID()},
+	))
+	fb.SetBlock(bExit, goir.Ret(iPhi))
+	p.AddFunc(fb)
+
+	// 2. Loop containing a call: MUST NOT strip-mine, MUST still poll directly.
+	calleeSym := p.InternSymbol("example.com/smmem.Helper")
+	helperSig := p.AddFuncType(nil, nil, 0, false)
+	hfb := p.NewFuncBuilder("example.com/smmem.Helper", helperSig)
+	p.AddFunc(hfb)
+
+	cfb := p.NewFuncBuilder("example.com/smmem.CallLoop", sig)
+	cb0 := cfb.AddBlock()
+	cbHdr := cfb.AddBlock()
+	cbBody := cfb.AddBlock()
+	cbExit := cfb.AddBlock()
+	cm0 := cfb.InitMem()
+	csl := cfb.Param(0)
+	cc0 := cfb.AddConstInt(cb0, i64T, 0)
+	cc1 := cfb.AddConstInt(cb0, i64T, 1)
+	cn := cfb.Block(cb0).AddOp(goir.OpSliceLen, i64T, ssa.NoValue, 0, 0, 0, csl)
+	cfb.SetBlock(cb0, goir.Plain(cbHdr))
+
+	cmPhi := cfb.AddPhi(cbHdr, p.MemType(), cm0)
+	ciPhi := cfb.AddPhi(cbHdr, i64T, cc0)
+	ccond := cfb.Block(cbHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, ciPhi, cn.ID())
+	cfb.SetBlock(cbHdr, goir.If(ccond.ID(), cbBody, cbExit))
+
+	_, cmCall := cfb.AddCall(cbBody, cmPhi, calleeSym, nil)
+	ciNext := cfb.Block(cbBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, ciPhi, cc1)
+	cfb.SetBlock(cbBody, goir.Plain(cbHdr,
+		goir.PhiIncoming{Phi: cmPhi, Value: cmCall},
+		goir.PhiIncoming{Phi: ciPhi, Value: ciNext.ID()},
+	))
+	cfb.SetBlock(cbExit, goir.Ret(ciPhi))
+	p.AddFunc(cfb)
+
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+
+	facts := buildActiveLoopPreemptFacts(p)
+	w := p.Derive()
+	if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run: %v", err)
+	}
+	if err := w.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	fillFn := w.Func("example.com/smmem.Fill")
+	if got := countPreemptChecks(fillFn); got != 1 {
+		t.Fatalf("Fill: expected 1 OpPreemptCheck, got %d", got)
+	}
+	if len(fillFn.Loops()) != 2 {
+		t.Fatalf("Fill: expected strip-mined 2-level loop nest, got %d loops:\n%s", len(fillFn.Loops()), fillFn)
+	}
+	callFn := w.Func("example.com/smmem.CallLoop")
+	if got := countPreemptChecks(callFn); got != 1 {
+		t.Fatalf("CallLoop: expected 1 OpPreemptCheck, got %d", got)
+	}
+	if len(callFn.Loops()) != 1 {
+		t.Fatalf("CallLoop must not be strip-mined (contains call), got %d loops", len(callFn.Loops()))
+	}
+
+	// 3. SpecFacts / DerivedFuncFacts with MaySuspend=false suppresses polling.
+	wSpec := p.Derive()
+	wSpec.SetDerivedFuncFacts("example.com/smmem.Fill", goir.DerivedFuncFacts{MaySuspend: false})
+	specMap := map[string]ipa.FuncFacts{
+		"example.com/smmem.CallLoop": ipa.FuncFactsFromDerived(goir.DerivedFuncFacts{MaySuspend: false}),
+	}
+	if err := preempt.Run(wSpec, facts, preempt.Options{SpecFacts: specMap}); err != nil {
+		t.Fatalf("preempt.Run(spec): %v", err)
+	}
+	if countPreemptChecks(wSpec.Func("example.com/smmem.Fill")) != 0 {
+		t.Fatal("DerivedFuncFacts(MaySuspend=false) must suppress polling")
+	}
+	if countPreemptChecks(wSpec.Func("example.com/smmem.CallLoop")) != 0 {
+		t.Fatal("SpecFacts(MaySuspend=false) must suppress polling")
+	}
+}

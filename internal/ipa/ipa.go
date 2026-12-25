@@ -225,6 +225,7 @@ type ProgramFacts struct {
 	inlineSummaries     map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
 	pkgSliceHash        map[string][32]byte
 	hasCCallback        bool
+	loopPreemptActive   bool            // True when cooperative loop-backedge preemption is enabled for this program
 	closedTypeDomain    bool            // True when Analyze proved closed-world interface/reflect type visibility
 	visibleTypes        map[string]bool // Whole-program reflect-visible / interface-domain canonical type keys
 }
@@ -269,6 +270,7 @@ func (p *ProgramFacts) HasFunc(sym string) bool {
 }
 func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
+func (p *ProgramFacts) LoopPreemptActive() bool                 { return p != nil && p.loopPreemptActive }
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
 func (p *ProgramFacts) ClosedTypeDomain() bool                  { return p != nil && p.closedTypeDomain }
 

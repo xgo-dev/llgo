@@ -16,6 +16,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/opt/devirtualize"
 	"github.com/xgo-dev/llgo/internal/opt/escape"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
+	"github.com/xgo-dev/llgo/internal/opt/preempt"
 	"github.com/xgo-dev/llgo/internal/opt/prove"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
@@ -90,10 +91,19 @@ func DefaultPasses() []Pass {
 			},
 		},
 		{
-			Name: "escape",
-			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
-				return escape.Run(work, facts, escape.Options{
+			Name: "prove",
+			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
+				return prove.Run(work, prove.Options{
 					Cache:      opts.Cache,
+					Debug:      opts.DebugProve,
+					DiagWriter: opts.DiagWriter,
+				})
+			},
+		},
+		{
+			Name: "preempt",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				return preempt.Run(work, facts, preempt.Options{
 					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
 					SpecFacts:  opts.SpecFacts,
@@ -101,12 +111,13 @@ func DefaultPasses() []Pass {
 			},
 		},
 		{
-			Name: "prove",
-			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
-				return prove.Run(work, prove.Options{
+			Name: "escape",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				return escape.Run(work, facts, escape.Options{
 					Cache:      opts.Cache,
-					Debug:      opts.DebugProve,
+					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
+					SpecFacts:  opts.SpecFacts,
 				})
 			},
 		},

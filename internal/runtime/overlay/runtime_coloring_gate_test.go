@@ -447,7 +447,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.chansend", "runtime.chanrecv", "runtime.chanrecvGo",
 		"runtime.selectgo", "runtime.rtSemaAcquire", "runtime.rtNotifyWait",
 		"runtime.rtPollWait", "runtime.Gosched", "runtime.rtSleepNs",
-		"runtime.coroswitch",
+		"runtime.coroswitch", "runtime.preemptCheck",
 	}
 	if fullRuntime {
 		color3LeafInitiators = append(color3LeafInitiators, "time.Sleep")

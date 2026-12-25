@@ -1,0 +1,314 @@
+package preempt
+
+import (
+	"bytes"
+	"context"
+	"math"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+//go:noinline
+func stripSumLT(n int64) int64 {
+	var s int64
+	for i := int64(0); i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:noinline
+func stripSumLE(n int64) int64 {
+	var s int64
+	for i := int64(1); i <= n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:noinline
+func stripFillAndSum(buf []int64) int64 {
+	for i := 0; i < len(buf); i++ {
+		buf[i] = int64(i*3 + 1)
+	}
+	var s int64
+	for i := 0; i < len(buf); i++ {
+		s += buf[i]
+	}
+	return s
+}
+
+//go:noinline
+func stripHighSigned(start, end int64) int64 {
+	var count int64
+	for i := start; i < end; i++ {
+		count++
+	}
+	return count
+}
+
+//go:noinline
+func stripHighUnsigned(start, end uint64) uint64 {
+	var count uint64
+	for i := start; i < end; i++ {
+		count++
+	}
+	return count
+}
+
+//go:noinline
+func burnCounted(n int64) int64 {
+	var x int64 = 1
+	for i := int64(0); i < n; i++ {
+		x = x*3 + (i ^ 7)
+	}
+	return x
+}
+
+func runStripMineBoundaries(t *testing.T) {
+	t.Helper()
+	for _, n := range []int64{0, 1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 10000} {
+		wantLT := n * (n - 1) / 2
+		if got := stripSumLT(n); got != wantLT {
+			t.Fatalf("stripSumLT(%d) = %d, want %d", n, got, wantLT)
+		}
+		wantLE := n * (n + 1) / 2
+		if got := stripSumLE(n); got != wantLE {
+			t.Fatalf("stripSumLE(%d) = %d, want %d", n, got, wantLE)
+		}
+	}
+	buf := make([]int64, 9000)
+	gotFill := stripFillAndSum(buf)
+	var wantFill int64
+	for i := int64(0); i < 9000; i++ {
+		wantFill += i*3 + 1
+	}
+	if gotFill != wantFill {
+		t.Fatalf("stripFillAndSum = %d, want %d", gotFill, wantFill)
+	}
+	if got := stripHighSigned(math.MaxInt64-5, math.MaxInt64); got != 5 {
+		t.Fatalf("stripHighSigned = %d, want 5", got)
+	}
+	if got := stripHighUnsigned(math.MaxUint64-7, math.MaxUint64); got != 7 {
+		t.Fatalf("stripHighUnsigned = %d, want 7", got)
+	}
+}
+
+func runSpawnedTightLoopPreempt(t *testing.T) {
+	t.Helper()
+	var stop uint32
+	var acc atomic.Int64
+	doneSpin := make(chan struct{})
+	go func() {
+		var x int64 = 1
+		for atomic.LoadUint32(&stop) == 0 {
+			x = x*3 + 1
+		}
+		acc.Store(x)
+		close(doneSpin)
+	}()
+
+	sibling := make(chan int, 1)
+	go func() {
+		sibling <- 42
+	}()
+	if v := <-sibling; v != 42 {
+		t.Fatalf("sibling = %d, want 42", v)
+	}
+	atomic.StoreUint32(&stop, 1)
+	<-doneSpin
+	if acc.Load() == 0 {
+		t.Fatal("spinner did not execute")
+	}
+}
+
+func runMainTightLoopPreempt(t *testing.T) {
+	t.Helper()
+	var ready uint32
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		atomic.StoreUint32(&ready, 1)
+	}()
+	var spins uint64
+	for atomic.LoadUint32(&ready) == 0 {
+		spins++
+	}
+	if spins == 0 {
+		t.Fatal("main spin did not run")
+	}
+}
+
+func runGCSTWWithTightLoops(t *testing.T) {
+	t.Helper()
+	var stop uint32
+	var sinkA, sinkB atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		var x int64 = 1
+		for atomic.LoadUint32(&stop) == 0 {
+			x = x*5 + 3
+		}
+		sinkA.Store(x)
+	}()
+	go func() {
+		defer wg.Done()
+		var s int64
+		for atomic.LoadUint32(&stop) == 0 {
+			s += burnCounted(200000)
+		}
+		sinkB.Store(s)
+	}()
+	// Under GOMAXPROCS>=2, run 20 back-to-back GC cycles so STW repeatedly
+	// interrupts tight loops executing on worker threads. Under GOMAXPROCS=1
+	// or Go's race detector, stock Go's concurrent runtime.GC() sweeps spans
+	// with per-span Gosched() calls that yield 10ms to CPU spinners, so bound
+	// the cycle count to stay deterministic and fast while exercising GC+preempt.
+	cycles := 20
+	if raceDetectorEnabled {
+		if runtime.GOMAXPROCS(0) == 1 {
+			cycles = 1
+		} else {
+			cycles = 4
+		}
+	} else if runtime.GOMAXPROCS(0) == 1 {
+		cycles = 5
+	}
+	for i := 0; i < cycles; i++ {
+		runtime.GC()
+	}
+	atomic.StoreUint32(&stop, 1)
+	wg.Wait()
+	_ = sinkA.Load() + sinkB.Load()
+}
+
+func runConcurrentGCAndSpinPatterns(t *testing.T) {
+	t.Helper()
+	// Tight atomic spin loop alongside time.Sleep (Go issue 19182 pattern).
+	var stopSpin uint32
+	var counter uint64
+	doneSpin := make(chan struct{})
+	go func() {
+		for atomic.LoadUint32(&stopSpin) == 0 {
+			atomic.AddUint64(&counter, 1)
+		}
+		close(doneSpin)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	atomic.StoreUint32(&stopSpin, 1)
+	<-doneSpin
+	if atomic.LoadUint64(&counter) == 0 {
+		t.Fatal("atomic spin loop counter remained 0")
+	}
+
+	// Background runtime.GC() loop alongside concurrent runtime.Gosched()
+	// (Go issue 25897 and issue 30977 patterns).
+	var stopGC uint32
+	doneGC := make(chan struct{})
+	go func() {
+		for atomic.LoadUint32(&stopGC) == 0 {
+			runtime.GC()
+		}
+		close(doneGC)
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(64)
+	for i := 0; i < 64; i++ {
+		go func() {
+			defer wg.Done()
+			runtime.Gosched()
+		}()
+	}
+	wg.Wait()
+	for i := 0; i < 200; i++ {
+		runtime.Gosched()
+	}
+	atomic.StoreUint32(&stopGC, 1)
+	<-doneGC
+}
+
+func TestStripMineBoundaries(t *testing.T) {
+	runStripMineBoundaries(t)
+}
+
+func TestTightLoopPreempt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		procs int
+	}{
+		{"default", 0},
+		{"GOMAXPROCS_1", 1},
+		{"GOMAXPROCS_2", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.procs > 0 {
+				prev := runtime.GOMAXPROCS(tc.procs)
+				defer runtime.GOMAXPROCS(prev)
+			}
+			runSpawnedTightLoopPreempt(t)
+			runMainTightLoopPreempt(t)
+			runGCSTWWithTightLoops(t)
+			runConcurrentGCAndSpinPatterns(t)
+		})
+	}
+}
+
+func TestTightLoopPreemptProcessGOMAXPROCS(t *testing.T) {
+	const helperEnv = "LLGO_PREEMPT_SUBPROCESS"
+	if os.Getenv(helperEnv) == "1" {
+		runStripMineBoundaries(t)
+		runSpawnedTightLoopPreempt(t)
+		runMainTightLoopPreempt(t)
+		runGCSTWWithTightLoops(t)
+		runConcurrentGCAndSpinPatterns(t)
+		return
+	}
+	if runtime.GOARCH == "wasm" {
+		t.Skip("subprocess exec unsupported on wasm")
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseEnv []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOMAXPROCS=") || strings.HasPrefix(kv, helperEnv+"=") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+
+	subTimeout := 15 * time.Second
+	if raceDetectorEnabled {
+		subTimeout = 45 * time.Second
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"GOMAXPROCS_1", "1"},
+		{"GOMAXPROCS_2", "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), subTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestTightLoopPreemptProcessGOMAXPROCS$")
+			cmd.Env = append(append([]string(nil), baseEnv...), helperEnv+"=1", "GOMAXPROCS="+tc.val)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("subprocess %s failed: %v\nstdout:\n%s\nstderr:\n%s", tc.name, err, stdout.String(), stderr.String())
+			}
+		})
+	}
+}

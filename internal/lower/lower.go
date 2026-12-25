@@ -332,6 +332,9 @@ func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
 		}
 		return lir.AttrCold, true
 	}
+	if sym == "runtime.preemptCheck" {
+		return lir.AttrCold | lir.AttrNoUnwind, true
+	}
 	if isColdCheckSym(sym) {
 		return lir.AttrCold, true
 	}

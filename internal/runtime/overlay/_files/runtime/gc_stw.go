@@ -68,6 +68,7 @@ func gcStopTheWorld(self *mState) {
 		return
 	}
 	gcCollectorM = self
+	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
 
 	spins := 0
@@ -120,6 +121,7 @@ func gcStartTheWorld(self *mState) {
 	}
 	gcCollectorM = nil
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
+	rtPreemptClearSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
 	osFutexWake(&gcSTWSeq, 0x7fffffff)
 }

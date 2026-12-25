@@ -16,7 +16,7 @@ var (
 )
 
 const (
-	planCodecVersion   uint32 = 8
+	planCodecVersion   uint32 = 9
 	maxCodecItems             = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 	maxCodecStringByte        = 64 << 20
 )
@@ -65,6 +65,9 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	}
 	if p.caps.UsesReflectTypeSynth {
 		hdrFlags |= 1 << 10
+	}
+	if p.loopPreemptActive {
+		hdrFlags |= 1 << 11
 	}
 	w.uvar(uint64(hdrFlags))
 	w.u8(uint8(p.caps.RuntimeInitFlags))
@@ -209,7 +212,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 
 	p := &ProgramFacts{}
 	hdrFlags := r.uvar()
-	if r.err == nil && hdrFlags & ^uint64(0x7ff) != 0 {
+	if r.err == nil && hdrFlags & ^uint64(0xfff) != 0 {
 		r.failf("invalid header flags 0x%x", hdrFlags)
 	}
 	p.hasCCallback = hdrFlags&(1<<0) != 0
@@ -223,6 +226,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	p.caps.UsesStructOf = hdrFlags&(1<<8) != 0
 	p.caps.UsesDirectTypeLinks = hdrFlags&(1<<9) != 0
 	p.caps.UsesReflectTypeSynth = hdrFlags&(1<<10) != 0
+	p.loopPreemptActive = hdrFlags&(1<<11) != 0
 	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(r.u8())
 
 	if visTypes := r.strSlice(); len(visTypes) > 0 {

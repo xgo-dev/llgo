@@ -80,14 +80,15 @@ func buildRichRawSummary() *RawSummary {
 				FuncValSigs: []FuncSigTarget{
 					{SigKey: "func(int)->(error)", TargetSym: repeatedSym},
 				},
-				IndirectCallSigs: []string{"func(int)->(error)"},
-				HasIndirectCall:  true,
-				LocalSuspend:     true,
-				LocalSafepoint:   true,
-				LocalMayPanic:    true,
-				HasLoop:          true,
-				IsRoot:           true,
-				IsDecl:           false,
+				IndirectCallSigs:    []string{"func(int)->(error)"},
+				HasIndirectCall:     true,
+				LocalSuspend:        true,
+				LocalSafepoint:      true,
+				LocalMayPanic:       true,
+				HasLoop:             true,
+				SuppressLoopPreempt: true,
+				IsRoot:              true,
+				IsDecl:              false,
 				Escape: LocalEscape{
 					NoEscapeParamMask:    0b101,
 					ReadOnlyParamMask:    0b001,
@@ -168,8 +169,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update summary_codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 24 {
-		t.Fatalf("FuncSummary field count changed (%d != 24); update summary_codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 25 {
+		t.Fatalf("FuncSummary field count changed (%d != 25); update summary_codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
 		t.Fatalf("ReachUses field count changed (%d != 8); update summary_codec.go", got)
@@ -339,5 +340,22 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badStrID = binary.AppendUvarint(badStrID, 5) // string id 5 out of range
 	if _, err := DecodeRawSummary(badStrID); err == nil {
 		t.Fatal("expected error on out-of-range string ID")
+	}
+
+	// Invalid FuncSummary flags (bit 9 set beyond 0x1ff) must fail.
+	var badFF []byte
+	badFF = append(badFF, rawSummaryCodecMagic[:]...)
+	badFF = binary.LittleEndian.AppendUint32(badFF, rawSummaryCodecVersion)
+	badFF = binary.AppendUvarint(badFF, 0) // 0 strings
+	badFF = binary.AppendUvarint(badFF, 0) // 0 blob bytes
+	badFF = binary.AppendUvarint(badFF, 0) // PkgPath = ""
+	badFF = append(badFF, make([]byte, 32)...)
+	badFF = append(badFF, 0)               // topFlags = 0 (no Reach)
+	badFF = binary.AppendUvarint(badFF, 1) // 1 FuncSummary
+	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
+	badFF = binary.AppendUvarint(badFF, 1<<9)
+	badFF = append(badFF, make([]byte, 20)...)
+	if _, err := DecodeRawSummary(badFF); err == nil {
+		t.Fatal("expected error on invalid FuncSummary flags")
 	}
 }

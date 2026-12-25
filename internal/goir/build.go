@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/types"
@@ -393,7 +394,7 @@ func (b *pkgBuilder) indexDeclarations() {
 					case directive.KindGoNoInline:
 						pol |= PolicyNoInline
 					case directive.KindGoNoSplit:
-						pol |= PolicyNoSplit
+						pol |= PolicyNoSplit | PolicyNoLoopPreempt
 					case directive.KindGoNoEscape:
 						pol |= PolicyNoEscape
 					case directive.KindGoUintptrEscapes:
@@ -438,6 +439,9 @@ func (b *pkgBuilder) indexDeclarations() {
 					if obj.IsVolatile() {
 						pol |= PolicyVolatile
 					}
+				}
+				if hasNoPreemptComment(d.Doc) {
+					pol |= PolicyNoLoopPreempt
 				}
 				if pol&PolicyExported != 0 {
 					b.hasCCallback = true
@@ -522,6 +526,19 @@ func (b *pkgBuilder) indexLocalNamedTypesNode(root ast.Node, funcSym string, see
 		}
 		return true
 	})
+}
+
+func hasNoPreemptComment(doc *ast.CommentGroup) bool {
+	if doc == nil {
+		return false
+	}
+	for _, c := range doc.List {
+		t := strings.TrimSpace(c.Text)
+		if t == "//go:nowritebarrier" || t == "//go:nowritebarrierrec" || t == "//go:systemstack" {
+			return true
+		}
+	}
+	return false
 }
 
 func isGenericFuncDecl(fn *gotypes.Func, decl *ast.FuncDecl) bool {

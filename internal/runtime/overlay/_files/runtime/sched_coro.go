@@ -13,7 +13,10 @@ func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
-func GC() { rtRunGC() }
+func GC() {
+	rtRunGC()
+	rtPreemptAfterGC()
+}
 
 //go:nosplit
 func Gosched() {

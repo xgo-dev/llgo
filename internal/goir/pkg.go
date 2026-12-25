@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"maps"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/types"
@@ -15,7 +16,12 @@ type PkgPolicy struct {
 }
 
 func (p PkgPolicy) SuppressLoopPreempt() bool {
-	return p.pkgPath == "runtime" || p.pkgPath == "internal/runtime/maps" || p.pkgPath == "internal/runtime/atomic"
+	switch p.pkgPath {
+	case "runtime", "internal/abi", "internal/bytealg", "internal/chacha8rand",
+		"internal/cpu", "internal/goarch", "internal/goos", "internal/profilerecord":
+		return true
+	}
+	return strings.HasPrefix(p.pkgPath, "internal/runtime/")
 }
 
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
@@ -162,29 +168,30 @@ type FuncSigTarget struct {
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
-	Sym               string
-	MethodSlotKey     string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
-	DataRefs          []string        // Referenced global, method-table and address-taken symbols
-	DirectCalls       []string        // Direct static call targets
-	IfaceCallSlots    []string        // Canonical interface slot keys invoked dynamically
-	IfaceMethodNames  []string        // Canonical interface method keys from calls, type asserts, and conversions
-	BoxedImpls        []IfaceImpl     // Concrete types boxed into interfaces inside this function
-	BoxedTypes        []string        // Canonical keys of concrete types boxed via OpMakeIface
-	TypeAssertTypes   []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
-	FuncValSigs       []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
-	IndirectCallSigs  []string        // Canonical Go function signatures invoked via typed OpCallIndirect
-	HasIndirectCall   bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
-	LocalSuspend      bool            // Contains direct suspend site (chan/select/park/yield)
-	LocalSafepoint    bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
-	LocalMayPanic     bool            // Function body can locally initiate a Go panic / runtime unwind
-	HasLoop           bool            // Contains a CFG cycle
-	IsRoot            bool            // Entrypoint / init / exported symbol / runtime bridge
-	IsDecl            bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
-	Escape            LocalEscape     // Local parameter & closure-env escape masks
-	FactoryReturnType string          // Concrete type returned via interface (e.g. "*sha256.digest")
-	InlineCost        int32           // Estimated instruction cost for Stage 4 inlining
-	InlineCandidate   bool            // Small body eligible for cross-package inlining
-	InlineBodyHash    [32]byte        // Canonical digest of inline candidate body
+	Sym                 string
+	MethodSlotKey       string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
+	DataRefs            []string        // Referenced global, method-table and address-taken symbols
+	DirectCalls         []string        // Direct static call targets
+	IfaceCallSlots      []string        // Canonical interface slot keys invoked dynamically
+	IfaceMethodNames    []string        // Canonical interface method keys from calls, type asserts, and conversions
+	BoxedImpls          []IfaceImpl     // Concrete types boxed into interfaces inside this function
+	BoxedTypes          []string        // Canonical keys of concrete types boxed via OpMakeIface
+	TypeAssertTypes     []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
+	FuncValSigs         []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
+	IndirectCallSigs    []string        // Canonical Go function signatures invoked via typed OpCallIndirect
+	HasIndirectCall     bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
+	LocalSuspend        bool            // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint      bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
+	HasLoop             bool            // Contains a CFG cycle
+	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, //llgo:interrupt, or runtime pkg)
+	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
+	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
+	Escape              LocalEscape     // Local parameter & closure-env escape masks
+	FactoryReturnType   string          // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost          int32           // Estimated instruction cost for inlining
+	InlineCandidate     bool            // Small body eligible for cross-package inlining
+	InlineBodyHash      [32]byte        // Canonical digest of inline candidate body
 }
 
 func (f FuncSummary) IsLocallyPureLeaf() bool {

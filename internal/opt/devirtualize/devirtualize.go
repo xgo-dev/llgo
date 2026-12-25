@@ -32,6 +32,9 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 	if !fn.Valid() || !fn.IsDefined() || facts == nil {
 		return true
 	}
+	if facts.LoopPreemptActive() && !fn.SuppressLoopPreempt() && !fn.IsNoSplit() && fn.Interrupt() == "" && fn.HasLoops() {
+		return true
+	}
 	fnPkgPath := fn.PkgPath()
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)

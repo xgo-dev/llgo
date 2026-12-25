@@ -1,0 +1,164 @@
+package goir_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	gotypes "go/types"
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
+)
+
+func TestBuildPackageNoPreemptDirectivesAndPkgPolicy(t *testing.T) {
+	for _, pkgPath := range []string{
+		"runtime",
+		"internal/runtime/atomic",
+		"internal/runtime/maps",
+		"internal/runtime/sys",
+		"internal/abi",
+		"internal/bytealg",
+		"internal/chacha8rand",
+		"internal/cpu",
+		"internal/goarch",
+		"internal/goos",
+		"internal/profilerecord",
+	} {
+		if !goir.NewPackage(pkgPath, 8, 8).Policy().SuppressLoopPreempt() {
+			t.Fatalf("expected SuppressLoopPreempt()==true for %q", pkgPath)
+		}
+	}
+	if goir.NewPackage("example.com/app", 8, 8).Policy().SuppressLoopPreempt() {
+		t.Fatal("user package must report SuppressLoopPreempt()==false")
+	}
+
+	const src = `package p
+
+//go:nosplit
+func noSplitLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:nowritebarrier
+func noWBLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:nowritebarrierrec
+func noWBRecLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:systemstack
+func sysStackLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+func normalLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	fd := directive.ParseFile(fset, file, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+	}
+	tpkg, err := (&types.Config{
+		Target:    spec,
+		Scope:     directive.ScopeRuntime,
+		GoVersion: "go1.24",
+	}).Check(fset, "example.com/p", []*ast.File{file}, []*directive.FileDirectives{fd}, info)
+	if err != nil {
+		t.Fatalf("types.Check: %v", err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:   []*directive.FileDirectives{fd},
+		GOOS:   spec.GOOS,
+		GOARCH: spec.GOARCH,
+		Scope:  directive.ScopeRuntime,
+	}, tpkg, fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("BuildPackage: %v", err)
+	}
+
+	sum := pkg.Summary()
+	for _, tc := range []struct {
+		sym  string
+		want bool
+	}{
+		{"example.com/p.noSplitLoop", true},
+		{"example.com/p.noWBLoop", true},
+		{"example.com/p.noWBRecLoop", true},
+		{"example.com/p.sysStackLoop", true},
+		{"example.com/p.normalLoop", false},
+	} {
+		fn := pkg.Func(tc.sym)
+		if !fn.Valid() {
+			t.Fatalf("missing func %s", tc.sym)
+		}
+		if fn.SuppressLoopPreempt() != tc.want {
+			t.Errorf("%s: Func.SuppressLoopPreempt() = %v, want %v", tc.sym, fn.SuppressLoopPreempt(), tc.want)
+		}
+		fs, ok := sum.Func(tc.sym)
+		if !ok {
+			t.Fatalf("missing FuncSummary %s", tc.sym)
+		}
+		if fs.SuppressLoopPreempt != tc.want {
+			t.Errorf("%s: FuncSummary.SuppressLoopPreempt = %v, want %v", tc.sym, fs.SuppressLoopPreempt, tc.want)
+		}
+	}
+
+	// Verify OpPreemptCheck sets LocalSuspend=true and runtime.newproc sets UsesGoSpawn in ComputeSummary.
+	chkPkg := goir.NewPackage("example.com/chk", 8, 8)
+	sig := chkPkg.AddFuncType(nil, nil, 0, false)
+	fb := chkPkg.NewFuncBuilder("example.com/chk.Poll", sig)
+	b0 := fb.AddBlock()
+	m0 := fb.InitMem()
+	_, m1 := fb.Block(b0).AddMemOp(goir.OpPreemptCheck, m0, 0, 0, 0, nil)
+	npSym := chkPkg.InternSymbol("runtime.newprocFunc")
+	_, _ = fb.AddCall(b0, m1.ID(), npSym, nil)
+	fb.SetBlock(b0, goir.Ret())
+	chkPkg.AddFunc(fb)
+	chkPkg.Freeze()
+	fs, ok := goir.ComputeSummary(chkPkg).Func("example.com/chk.Poll")
+	if !ok || !fs.LocalSuspend || fs.RuntimeInit&goir.UsesGoSpawn == 0 {
+		t.Fatalf("expected OpPreemptCheck+newprocFunc to set LocalSuspend and UsesGoSpawn, got ok=%v fs=%+v", ok, fs)
+	}
+}

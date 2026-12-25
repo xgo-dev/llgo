@@ -418,6 +418,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
+					if pkgPath != "runtime" && (name == "runtime.newproc" || name == "runtime.newprocFunc" || name == "time.AfterFunc") {
+						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
+					}
 					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
 						fs.RuntimeInit |= UsesPanic | UsesAlloc
@@ -567,7 +570,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpChanClose:
 				fs.RuntimeInit |= UsesConcurrency
 			case OpGoSpawn:
-				fs.RuntimeInit |= UsesConcurrency
+				fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
@@ -621,6 +624,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 						}
 					}
 				}
+			case OpPreemptCheck:
+				if !f.SuppressLoopPreempt() {
+					fs.LocalSuspend = true
+				}
 			case OpCoroSuspend:
 				fs.LocalSuspend = true
 			case OpForeignCall:
@@ -632,6 +639,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 
 	fs.HasLoop = f.HasLoops()
+	fs.SuppressLoopPreempt = f.SuppressLoopPreempt() || f.IsNoSplit() || f.Interrupt() != "" || p.Policy().SuppressLoopPreempt()
 	if fs.HasLoop {
 		inlineCost += 20
 	}

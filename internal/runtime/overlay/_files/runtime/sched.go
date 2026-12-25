@@ -460,11 +460,6 @@ func exitsyscall() {
 	}
 }
 
-//go:nosplit
-func preemptCheck() {
-	gcSTWCheck()
-}
-
 // --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
 
 //go:nosplit
@@ -656,6 +651,7 @@ func goreadyMode(gp *g, next bool) {
 
 //go:nosplit
 func rtMaybeStepNewG(gp *g) {
+	rtPreemptNotifyActive()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
