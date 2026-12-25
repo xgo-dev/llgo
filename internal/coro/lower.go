@@ -93,7 +93,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		if helpers == nil {
 			helpers = newCoroHelpers(work)
 		}
-		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn.Sym(), plan)
+		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
 
 		if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 			return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
@@ -259,6 +259,7 @@ func lowerInitialFunc(
 
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
+	fn.CopyInlSites(fb)
 
 	// Allocate entry segment BlockID for each reachable original block (b0 -> 0).
 	entrySeg := make([]ssa.BlockID, nOrigBlocks)
@@ -468,14 +469,17 @@ func lowerInitialFunc(
 			}
 		}
 		fb.SetBlock(curBlk, spec)
+		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
 	}
 
-	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID {
+	remap := func(id ssa.ValueID) ssa.ValueID {
 		if int(id) < len(valMap) {
 			return valMap[id]
 		}
 		return ssa.NoValue
-	})
+	}
+	fn.RemapResultSlots(fb, remap)
+	fn.RemapVars(fb, remap)
 	work.ReplaceFunc(fb)
 	return nil
 }

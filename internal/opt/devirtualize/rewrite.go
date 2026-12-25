@@ -114,6 +114,7 @@ func rebuildWithDevirtRewrites(
 
 	fb := fn.CloneInto(pkg)
 	fb.ResetCFG()
+	fn.CopyInlSites(fb)
 
 	// Allocate entry block (b0) and one starting block per reachable original block.
 	oldToEntry := make([]goir.Block, nOldBlocks)
@@ -189,6 +190,8 @@ func rebuildWithDevirtRewrites(
 			}
 		}
 		curExit.Set(spec)
+		curExit.SetTermLoc(ob.TermLoc())
+		curExit.SetTermInlSite(ob.TermInlSite())
 	}
 
 	for _, oldBid := range rpo {
@@ -270,6 +273,7 @@ func rebuildWithDevirtRewrites(
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
 				res1, mem1 := bFast1.AddCall(callMem1.ID(), pkg.InternSymbol(sym1), resTypes, callArgs1...)
+				stampCallLoc(res1, mem1, v)
 				bFast1.Set(goir.Plain(bMerge.BlockID()))
 
 				// Guard 2: compare dynamic type against sym2
@@ -283,6 +287,7 @@ func rebuildWithDevirtRewrites(
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
 				res2, mem2 := bFast2.AddCall(callMem2.ID(), pkg.InternSymbol(sym2), resTypes, callArgs2...)
+				stampCallLoc(res2, mem2, v)
 				bFast2.Set(goir.Plain(bMerge.BlockID()))
 
 				// Fallback path: original OpIfaceCall (tagged FlagGuardedWPD when enabled)
@@ -290,6 +295,7 @@ func rebuildWithDevirtRewrites(
 				fbArgs[0] = ifc.ID()
 				copy(fbArgs[1:], methodArgs)
 				resFB, memFB := bFallback.AddMemOp(goir.OpIfaceCall, curMem.ID(), 0, v.AuxSym(), 0, resTypes, fbArgs...)
+				stampCallLoc(resFB, memFB, v)
 				if opts.GuardedWPD {
 					if len(resTypes) == 0 {
 						memFB.AddFlags(goir.FlagGuardedWPD)
@@ -342,6 +348,7 @@ func rebuildWithDevirtRewrites(
 					}
 				}
 				res, nextMem := curBlk.AddCall(callMem.ID(), pkg.InternSymbol(mw.targetSym), resTypes, callArgs...)
+				stampCallLoc(res, nextMem, v)
 				if len(resTypes) == 0 {
 					valMap[key] = nextMem
 				} else {
@@ -376,6 +383,7 @@ func rebuildWithDevirtRewrites(
 					}
 				}
 				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.InternSymbol(sw.specSym), resTypes, remArgs...)
+				stampCallLoc(res, nextMem, v)
 				if len(resTypes) == 0 {
 					valMap[key] = nextMem
 				} else {
@@ -393,6 +401,7 @@ func rebuildWithDevirtRewrites(
 	}
 
 	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
+	fn.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
 	pkg.ReplaceFunc(fb)
 	return nil
 }
@@ -444,7 +453,28 @@ func cloneSamePkgValue(
 	}
 	nv := blk.AddOp(v.Op(), v.TypeID(), memID, v.AuxInt(), auxSym, auxType, args...)
 	nv.SetFlags(v.Flags())
+	nv.SetLoc(v.Loc())
+	nv.SetInlSite(v.InlSite())
 	return nv
+}
+
+func stampCallLoc(res []goir.Value, nextMem, src goir.Value) {
+	loc := src.Loc()
+	site := src.InlSite()
+	if len(res) == 0 {
+		nextMem.SetLoc(loc)
+		nextMem.SetInlSite(site)
+		return
+	}
+	op := res[0].Arg(0)
+	op.SetLoc(loc)
+	op.SetInlSite(site)
+	for _, r := range res {
+		r.SetLoc(loc)
+		r.SetInlSite(site)
+	}
+	nextMem.SetLoc(loc)
+	nextMem.SetInlSite(site)
 }
 
 func makeSlice[T any](_ T, n int) []T {

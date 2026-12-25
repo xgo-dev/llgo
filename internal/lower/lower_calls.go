@@ -206,7 +206,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	}
 	callRetType := fl.callResultType(ls)
 	callID := fl.lirFn.AddValue(fl.curBlk, op, callRetType, int64(ls.sig.CallConv), sym, args...)
-	fl.lirFn.Value(callID).SetPos(v.Pos())
+	fl.setValDebug(callID, v)
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
@@ -524,7 +524,7 @@ func (fl *funcLowerer) lowerLLVMIntrinsic(v goir.Value) error {
 	}
 
 	lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, v.SymName(), fl.resolveArgs(v)...)
-	fl.lirFn.Value(lid).SetPos(v.Pos())
+	fl.setValDebug(lid, v)
 	switch len(resTypes) {
 	case 0:
 		if !v.Type().IsTuple() && v.Type().Kind() != goir.TypeMem {

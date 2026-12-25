@@ -481,7 +481,7 @@ func Apply(
 			}
 			nv := postFn.AddValue(nb, lir.OpPhi, pv.TypeID, pv.AuxInt, pv.AuxSym)
 			postFn.Value(nv).SetFlags(pv.Flags)
-			postFn.Value(nv).SetPos(pv.Pos)
+			copyValDebug(postFn.Value(nv), pv)
 			valMap[pv.ID] = nv
 			pendingPhis = append(pendingPhis, struct {
 				prePhi  ssa.ValueID
@@ -497,7 +497,7 @@ func Apply(
 				pv := ob.Value(vi)
 				nv := postFn.AddValue(nb, lir.OpParam, pv.TypeID, pv.AuxInt, pv.AuxSym)
 				postFn.Value(nv).SetFlags(pv.Flags)
-				postFn.Value(nv).SetPos(pv.Pos)
+				copyValDebug(postFn.Value(nv), pv)
 				valMap[pv.ID] = nv
 				if pv.ID == resumeTLSParam {
 					tlsVal = nv
@@ -513,7 +513,7 @@ func Apply(
 				pv := ob.Value(vi)
 				nv := postFn.AddValue(nb, lir.OpStackAlloc, pv.TypeID, pv.AuxInt, pv.AuxSym)
 				postFn.Value(nv).SetFlags(pv.Flags)
-				postFn.Value(nv).SetPos(pv.Pos)
+				copyValDebug(postFn.Value(nv), pv)
 				valMap[pv.ID] = nv
 				vi++
 			}
@@ -537,7 +537,7 @@ func Apply(
 			pv := ob.Value(vi)
 			nv := postFn.AddValue(nb, lir.OpLandingPad, pv.TypeID, pv.AuxInt, pv.AuxSym)
 			postFn.Value(nv).SetFlags(pv.Flags)
-			postFn.Value(nv).SetPos(pv.Pos)
+			copyValDebug(postFn.Value(nv), pv)
 			valMap[pv.ID] = nv
 			vi++
 		}
@@ -593,7 +593,7 @@ func Apply(
 			}
 			nv := postFn.AddValue(curBlk, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym, argBuf...)
 			postFn.Value(nv).SetFlags(pv.Flags)
-			postFn.Value(nv).SetPos(pv.Pos)
+			copyValDebug(postFn.Value(nv), pv)
 			if csig, hasSig := preFn.CallSig(pv.ID); hasSig {
 				postFn.SetCallSig(nv, csig)
 			}
@@ -684,6 +684,7 @@ func Apply(
 			}
 			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 		}
+		copyBlockDebug(postFn.Block(curBlk), ob)
 	}
 
 	// Wire all OpPhi operands in exact postFn predecessor order.
@@ -701,5 +702,6 @@ func Apply(
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}
 
+	postFn.DebugMeta = remapFuncDebugMeta(preFn.DebugMeta, valMap)
 	return nil
 }

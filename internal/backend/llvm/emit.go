@@ -13,9 +13,8 @@ import (
 )
 
 // EmitIR validates cgu via cgu.Verify() and mechanically emits deterministic
-// LLVM 22 textual IR with zero external toolchain dependencies.
-// Note: opts.DebugInfo is currently a no-op for textual IR emission until
-// dwarfgen metadata is wired into the emitter.
+// LLVM 22 textual IR (including DWARF debug metadata when opts.DebugInfo &&
+// cgu.Debug != nil) with zero external toolchain dependencies.
 func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 	if cgu == nil {
 		return "", fmt.Errorf("llvm: nil CGU")
@@ -65,6 +64,9 @@ type emitter struct {
 
 	ctors []ctorEntry
 
+	dbg    *debugState
+	dbgBuf strings.Builder
+
 	out strings.Builder
 }
 
@@ -87,6 +89,7 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 	if err := e.prescanModule(); err != nil {
 		return "", err
 	}
+	e.initDebugState()
 
 	// Module header.
 	modID := cgu.ID
@@ -169,6 +172,9 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 			e.out.WriteString(" }\n")
 		}
 	}
+
+	// DWARF debug metadata trailer (!llvm.dbg.cu, !llvm.module.flags, !DI*).
+	e.emitDebugTrailer()
 
 	return e.out.String(), nil
 }

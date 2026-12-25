@@ -59,7 +59,7 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 		}
 		eqSym := reflectdata.EqSymbol(fl.pl.pkg.PkgPath(), argT)
 		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), eqSym, xPtr, yPtr)
-		fl.lirFn.Value(eq).SetPos(v.Pos())
+		fl.setValDebug(eq, v)
 		if typeEqMayPanic(argT) {
 			fl.markSafepoint(eq, nil)
 			fl.wrapDeferInvokeIfNeeded(eq)
@@ -331,7 +331,7 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 	xData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
 	yData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
 	slowEq := fl.lirFn.AddValue(bCall, lir.OpCall, fl.tl.i1T, 0, sym, xTab, xData, yTab, yData)
-	fl.lirFn.Value(slowEq).SetPos(v.Pos())
+	fl.setValDebug(slowEq, v)
 	if fl.hasDefer {
 		fl.markSafepoint(slowEq, nil)
 		bNorm := fl.lirFn.AddBlock()

@@ -31,6 +31,9 @@ type pkgLowerer struct {
 	strLitSyms      map[string]string
 	funcValSyms     map[string]string
 	trampolineSyms  map[string]string
+	srcFileMap      map[uint32]uint32
+	debugTypeMap    map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes map[string]lir.DebugTypeID
 	cfenceSiteCount int
 }
 
@@ -44,16 +47,19 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		sf[f.Spec.Sym] = true
 	}
 	return &pkgLowerer{
-		pkg:            pkg,
-		cgu:            cgu,
-		facts:          facts,
-		opts:           opts,
-		tl:             tl,
-		seenGlobals:    sg,
-		seenFuncs:      sf,
-		strLitSyms:     make(map[string]string),
-		funcValSyms:    make(map[string]string),
-		trampolineSyms: make(map[string]string),
+		pkg:             pkg,
+		cgu:             cgu,
+		facts:           facts,
+		opts:            opts,
+		tl:              tl,
+		seenGlobals:     sg,
+		seenFuncs:       sf,
+		strLitSyms:      make(map[string]string),
+		funcValSyms:     make(map[string]string),
+		trampolineSyms:  make(map[string]string),
+		srcFileMap:      make(map[uint32]uint32),
+		debugTypeMap:    make(map[goir.TypeID]lir.DebugTypeID),
+		synthDebugTypes: make(map[string]lir.DebugTypeID),
 	}
 }
 
@@ -356,7 +362,7 @@ func (fl *funcLowerer) run() error {
 		physIdx := goIdx + fl.lsig.paramOffset
 		physT := fl.lsig.sig.Params[physIdx].TypeID
 		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(physIdx), fmt.Sprintf("p%d", goIdx))
-		fl.lirFn.Value(lid).SetPos(v.Pos())
+		fl.setValDebug(lid, v)
 		fl.valMap[v.ID()] = lid
 		if (isResumeFn && goIdx <= 2) || (isResumeUnwindFn && goIdx <= 1) {
 			// $resume(tls, frame, retOut) and $resumeUnwind(tls, frame, st):
@@ -402,6 +408,7 @@ func (fl *funcLowerer) run() error {
 			if err := fl.lowerValue(v); err != nil {
 				return err
 			}
+			fl.stampLoweredLoc(beforeVals, v)
 			// Derive GC safepoints from the canonical goir.IsLocalSafepointValue
 			// classifier so Stage 6 lowering cannot silently drift out of sync.
 			if goir.IsLocalSafepointValue(v) {
@@ -410,6 +417,14 @@ func (fl *funcLowerer) run() error {
 		}
 		if err := fl.lowerTerminator(gb); err != nil {
 			return err
+		}
+		if fl.pl.opts.DebugInfo {
+			if tl := fl.pl.mapLoc(gb.TermLoc()); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
+				fl.lirFn.Block(fl.curBlk).SetTermLoc(tl)
+			}
+			if ti := gb.TermInlSite(); ti != 0 {
+				fl.lirFn.Block(fl.curBlk).SetTermInlSite(ti)
+			}
 		}
 	}
 	if visited != nil {
@@ -437,6 +452,7 @@ func (fl *funcLowerer) run() error {
 		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
 	}
 
+	fl.populateFuncDebugMeta()
 	return nil
 }
 
@@ -669,6 +685,14 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 	case goir.BlockExit:
 		payload := fl.getVal(gb.Control(0))
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gopanic", payload)
+		if fl.pl.opts.DebugInfo {
+			if tl := fl.pl.mapLoc(gb.TermLoc()); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
+				fl.lirFn.Value(callID).SetLoc(tl)
+			}
+			if ti := gb.TermInlSite(); ti != 0 {
+				fl.lirFn.Value(callID).SetInlSite(ti)
+			}
+		}
 		fl.markSafepoint(callID, nil)
 		if fl.hasDefer {
 			bNorm := fl.lirFn.AddBlock()

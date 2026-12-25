@@ -462,6 +462,7 @@ func rebuildFuncWithoutChecks(
 
 	fb := fn.CloneInto(pkg)
 	fb.ResetCFG()
+	fn.CopyInlSites(fb)
 
 	oldToNew := make([]ssa.BlockID, nOldBlocks)
 	for _, oldBid := range rpo {
@@ -585,6 +586,8 @@ func rebuildFuncWithoutChecks(
 				}
 				nv := fb.Block(nb).AddOp(v.Op(), v.TypeID(), memArg, v.AuxInt(), auxSym, auxType, args...)
 				nv.SetFlags(flags)
+				nv.SetLoc(v.Loc())
+				nv.SetInlSite(v.InlSite())
 				valMap[oldID] = nv.ID()
 			}
 		}
@@ -629,8 +632,10 @@ func rebuildFuncWithoutChecks(
 			}
 		}
 		fb.SetBlock(nb, spec)
+		fb.SetBlockLoc(nb, ob.TermLoc(), ob.TermInlSite())
 	}
 
 	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
+	fn.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
 	pkg.ReplaceFunc(fb)
 }

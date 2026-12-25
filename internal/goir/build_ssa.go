@@ -342,7 +342,11 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			switch v.op {
 			case OpStore:
 				if sid, ok := ptrToSlot[v.args[0]]; ok && promotable[sid] {
-					setCur(sid, resolve(v.args[1]))
+					val := resolve(v.args[1])
+					if fl.slots[sid].promotedVal == 0 {
+						fl.slots[sid].promotedVal = val
+					}
+					setCur(sid, val)
 					v.dead = true
 				}
 			case OpLoad:
@@ -398,6 +402,11 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 
 	// Apply replacements across all Phis and instructions, then simplify trivial/dead Phis.
 	fl.applyReplacementsAndSimplifyPhis(replace)
+	for sid := range promotable {
+		if pv := fl.slots[sid].promotedVal; pv != 0 {
+			fl.slots[sid].promotedVal = resolve(pv)
+		}
+	}
 }
 
 func (fl *funcLowerer) prependPhi(blk int, tid TypeID) int {

@@ -1,0 +1,193 @@
+package lower_test
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/target"
+)
+
+// TestLowerDebugMetadataWithoutFileSet verifies that lowering a frozen GoIR
+// package (both direct and after L2 ExportIR round-trip in complete isolation
+// with ZERO token.FileSet) preserves real source lines, logical user parameter
+// names/arg indices, and local variable names without guessing stack offsets.
+func TestLowerDebugMetadataWithoutFileSet(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package dbgmeta
+
+type Pair struct {
+	A int64
+	B int64
+}
+
+type Triple struct {
+	X int64
+	Y int64
+	Z int64
+}
+
+func Compute(p Pair, scale int64) Triple {
+	sum := p.A + p.B
+	return Triple{X: p.A * scale, Y: p.B * scale, Z: sum}
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/dbgmeta", src, spec)
+
+	checkLowered := func(label string, gpkg *goir.Package) {
+		t.Helper()
+		cgu, err := lower.Run(gpkg, nil, lower.Options{
+			Target:    spec,
+			GCCaps:    gc.ProfilePrecise.Caps(),
+			DebugInfo: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: lower.Run: %v", label, err)
+		}
+		if cgu.Debug == nil {
+			t.Fatalf("%s: cgu.Debug is nil", label)
+		}
+		var sp *lir.DebugSubprogram
+		for i := range cgu.Debug.Subprograms {
+			if cgu.Debug.Subprograms[i].Sym == "example.com/dbgmeta.Compute" {
+				sp = &cgu.Debug.Subprograms[i]
+				break
+			}
+		}
+		if sp == nil {
+			t.Fatalf("%s: missing DebugSubprogram for Compute", label)
+		}
+		if sp.Line != 14 {
+			t.Fatalf("%s: Compute sp.Line = %d, want 14 (without any token.FileSet!)", label, sp.Line)
+		}
+		var sawP, sawScale bool
+		for _, dv := range sp.Vars {
+			if dv.Name == "p" && dv.ArgIdx == 1 {
+				sawP = true
+			}
+			if dv.Name == "scale" && dv.ArgIdx == 2 {
+				sawScale = true
+			}
+		}
+		if !sawP || !sawScale {
+			t.Fatalf("%s: expected logical params p(arg=1) and scale(arg=2), got %+v", label, sp.Vars)
+		}
+	}
+
+	// 1. Direct frozen package (fset already discarded by buildGoIRFromSourceForLower).
+	checkLowered("direct", pkg)
+
+	// 2. Round-tripped through L2 EncodeExportedBodies/DecodeExportedBodies (fresh isolated package).
+	raw, err := goir.EncodeExportedBodies(pkg, map[string]bool{"example.com/dbgmeta.Compute": true})
+	if err != nil {
+		t.Fatalf("EncodeExportedBodies: %v", err)
+	}
+	dec, err := goir.DecodeExportedBodies(raw)
+	if err != nil {
+		t.Fatalf("DecodeExportedBodies: %v", err)
+	}
+	checkLowered("decoded-l2", dec)
+}
+
+func TestLowerDebugTypesCWrapperAndShadowRemap(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package dbgall
+
+import "unsafe"
+
+type Node struct {
+	Val  int64
+	Next *Node
+}
+
+type Big80 struct {
+	Data [10]int64
+}
+
+//llgo:cdecl
+type CbFn func(int64) int64
+
+//go:linkname extTouch C.ext_touch
+func extTouch(cb CbFn, x int64) int64
+
+//go:noinline
+func myCb(x int64) int64 { return x + 1 }
+
+//go:noinline
+func AllTypes(
+	b bool,
+	i8 int8, i16 int16, i32 int32, i64 int64, iv int,
+	u8 uint8, u16 uint16, u32 uint32, u64 uint64, uv uint, up uintptr,
+	f32 float32, f64 float64,
+	c64 complex64, c128 complex128,
+	p unsafe.Pointer, node *Node, arr [4]int64,
+	s string, sl []int64, iface any, big Big80,
+) int64 {
+	localSum := i64 + int64(iv) + int64(u64) + int64(uv) + int64(up)
+	addrTaken := &localSum
+	*addrTaken += int64(i8) + int64(i16) + int64(i32) + int64(u8) + int64(u16) + int64(u32)
+	if b && f32 > 0 && f64 > 0 && real(c64) > 0 && real(c128) > 0 && p != nil && node != nil {
+		*addrTaken += arr[0] + int64(len(s)) + int64(len(sl)) + big.Data[0]
+	}
+	_ = iface
+	// Keep node live across safepoint call extTouch so applyShadowAndTLS
+	// rewrites the function body and exercises remapFuncDebugMeta + copyValDebug.
+	res := extTouch(CbFn(myCb), *addrTaken)
+	if node != nil {
+		res += node.Val
+	}
+	return res
+}
+
+//export c_export_dbg
+func CExportDbg(n Node, k int64) int64 {
+	return n.Val + k
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/dbgall", src, spec)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if cgu.Debug == nil || len(cgu.Debug.Types) < 15 {
+		t.Fatalf("expected rich lowered DebugTypes (>=15), got %d", len(cgu.Debug.Types))
+	}
+
+	var sawAllTypes, sawCExport, sawTramp bool
+	for _, sp := range cgu.Debug.Subprograms {
+		switch sp.Sym {
+		case "example.com/dbgall.AllTypes":
+			sawAllTypes = true
+			if sp.Line == 0 || len(sp.Vars) < 20 {
+				t.Fatalf("AllTypes subprogram missing line/vars: line=%d vars=%d", sp.Line, len(sp.Vars))
+			}
+		case "c_export_dbg":
+			sawCExport = true
+			if sp.IsArtificial || sp.Line == 0 || len(sp.Vars) != 2 {
+				t.Fatalf("c_export_dbg subprogram mismatch: %+v", sp)
+			}
+			if sp.Vars[0].Name != "n" || sp.Vars[0].ArgIdx != 1 || sp.Vars[1].Name != "k" || sp.Vars[1].ArgIdx != 2 {
+				t.Fatalf("c_export_dbg params mismatch: %+v", sp.Vars)
+			}
+		default:
+			if sp.IsArtificial && len(sp.Sym) > 0 && sp.Sym[len(sp.Sym)-len("$ctram.cdecl"):] == "$ctram.cdecl" {
+				sawTramp = true
+			}
+		}
+	}
+	if !sawAllTypes || !sawCExport || !sawTramp {
+		t.Fatalf("missing subprograms: allTypes=%v cExport=%v tramp=%v", sawAllTypes, sawCExport, sawTramp)
+	}
+}

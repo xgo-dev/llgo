@@ -1,7 +1,6 @@
 package lir
 
 import (
-	"go/token"
 	"math"
 	"slices"
 
@@ -26,7 +25,8 @@ type Value struct {
 	AuxInt  int64  // Const value / predicate / atomic ordering / alignment / sub-op
 	AuxSym  string // Callee or global symbol
 	Flags   uint32 // Volatile, InBounds, MustTail, NoUnwind, GuardedWPD, BranchWeights
-	Pos     token.Pos
+	Loc     SrcLoc
+	InlSite int32 // 0 = not inlined, 1-based index into DebugSubprogram.InlSites
 	fn      *Func
 }
 
@@ -75,12 +75,21 @@ func (v *Value) ClearFlags(flags uint32) {
 	}
 }
 
-// SetPos updates the source position attached to v (reallocation-safe).
-func (v *Value) SetPos(pos token.Pos) {
+// SetLoc updates the cache-serializable source location attached to v (reallocation-safe).
+func (v *Value) SetLoc(loc SrcLoc) {
 	lv := v.live()
-	lv.Pos = pos
+	lv.Loc = loc
 	if lv != v {
-		v.Pos = pos
+		v.Loc = loc
+	}
+}
+
+// SetInlSite updates the 1-based inline site index attached to v (reallocation-safe).
+func (v *Value) SetInlSite(site int32) {
+	lv := v.live()
+	lv.InlSite = site
+	if lv != v {
+		v.InlSite = site
 	}
 }
 
@@ -102,6 +111,8 @@ type Block struct {
 	kind     BlockKind
 	controls []ssa.ValueID
 	swCases  []int64
+	termLoc  SrcLoc
+	termInl  int32
 }
 
 var _ ssa.BlockView = (*Block)(nil)
@@ -127,6 +138,26 @@ func (b *Block) NumControls() int          { return len(b.live().controls) }
 func (b *Block) Control(i int) ssa.ValueID { return b.live().controls[i] }
 func (b *Block) NumSwitchCases() int       { return len(b.live().swCases) }
 func (b *Block) SwitchCase(i int) int64    { return b.live().swCases[i] }
+func (b *Block) TermLoc() SrcLoc           { return b.live().termLoc }
+func (b *Block) TermInlSite() int32        { return b.live().termInl }
+
+// SetTermLoc updates the source location attached to b's terminator.
+func (b *Block) SetTermLoc(loc SrcLoc) {
+	lb := b.live()
+	lb.termLoc = loc
+	if lb != b {
+		b.termLoc = loc
+	}
+}
+
+// SetTermInlSite updates the 1-based inline site index attached to b's terminator.
+func (b *Block) SetTermInlSite(site int32) {
+	lb := b.live()
+	lb.termInl = site
+	if lb != b {
+		b.termInl = site
+	}
+}
 
 // AddValue appends an instruction to b and returns its *Value handle.
 func (b *Block) AddValue(op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) *Value {
@@ -139,12 +170,13 @@ func (b *Block) Set(kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID,
 }
 
 type Func struct {
-	Spec     FuncSpec
-	blocks   []Block
-	values   []Value
-	args     []ssa.ValueID
-	callSigs map[ssa.ValueID]FuncSig
-	cgu      *CGU
+	Spec      FuncSpec
+	blocks    []Block
+	values    []Value
+	args      []ssa.ValueID
+	callSigs  map[ssa.ValueID]FuncSig
+	DebugMeta *FuncDebugMeta // Optional logical Go debug metadata from Stage 6 lowering
+	cgu       *CGU
 }
 
 var _ ssa.FuncView = (*Func)(nil)

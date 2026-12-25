@@ -2,53 +2,157 @@ package lir
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+// SrcLoc is a cache-serializable source location referencing CGU.SrcFiles /
+// DebugInfo.Files (1-based FileIdx; 0 means unknown/synthetic). Line and Col
+// are 1-based (0 means unknown or compiler-generated glue).
+type SrcLoc struct {
+	FileIdx uint32
+	Line    uint32
+	Col     uint32
+}
+
+// IsValid reports whether l carries both a file reference and a non-zero line.
+func (l SrcLoc) IsValid() bool { return l.FileIdx != 0 && l.Line != 0 }
+
+// DebugTypeID is a 1-based index into CGU.DebugTypes / DebugInfo.Types (0 = unset).
+type DebugTypeID uint32
+
+// DebugTypeKind classifies logical DWARF type descriptions lowered from GoIR.
+type DebugTypeKind uint8
+
+const (
+	DebugTypeInvalid DebugTypeKind = iota
+	DebugTypeBasic
+	DebugTypePointer
+	DebugTypeArray
+	DebugTypeStruct
+	DebugTypeTypedef
+)
+
+// DebugEncoding mirrors standard DWARF DW_ATE_* basic type encodings.
+type DebugEncoding uint8
+
+const (
+	DWATENone DebugEncoding = iota
+	DWATEAddress
+	DWATEBoolean
+	DWATEComplexFloat
+	DWATEFloat
+	DWATESigned
+	DWATEUnsigned
+)
+
+// DebugField describes one field of a DebugTypeStruct.
+type DebugField struct {
+	Name        string
+	Type        DebugTypeID
+	OffsetBytes int64
+}
+
+// DebugType describes one logical Go/C type for DWARF emission without coupling
+// Stage 7 backends to internal/goir.
+type DebugType struct {
+	Kind       DebugTypeKind
+	Name       string
+	SizeBytes  int64
+	AlignBytes int64
+	Encoding   DebugEncoding // Valid for DebugTypeBasic
+	Elem       DebugTypeID   // Element/pointee/underlying type (0 allowed for void*)
+	Count      int64         // Element count for DebugTypeArray
+	Fields     []DebugField  // Member fields for DebugTypeStruct
+}
 
 // DebugLocKind classifies how a DWARF variable location expression is encoded
 // by Stage 7 backends.
 type DebugLocKind uint8
 
 const (
-	DebugLocValue     DebugLocKind = iota // Direct SSA ValueID
-	DebugLocStack                         // Stack frame offset (DW_OP_fbreg)
+	DebugLocValue     DebugLocKind = iota // Direct SSA ValueID (param or promoted local)
+	DebugLocAddr                          // SSA ValueID holding variable storage address (PhysPtr)
 	DebugLocCoroFrame                     // Coroutine frame offset (DW_OP_plus_uconst)
 )
 
 // DebugVar describes one parameter, local variable, or coroutine-frame slot
 // attached to a DebugSubprogram.
 type DebugVar struct {
-	Name    string
-	TypeID  TypeID
-	ArgIdx  int32 // 0 = local variable, 1-based parameter index for parameters
-	LocKind DebugLocKind
-	ValueID ssa.ValueID // Valid for DebugLocValue
-	Offset  int64       // Byte offset: DW_OP_fbreg for DebugLocStack, DW_OP_plus_uconst for DebugLocCoroFrame
+	Name      string
+	TypeID    TypeID      // Physical LIR TypeID
+	DebugType DebugTypeID // Optional logical DWARF type (0 => fallback from TypeID)
+	ArgIdx    int32       // 0 = local variable, 1-based logical user parameter index
+	Loc       SrcLoc      // Optional declaration source location
+	LocKind   DebugLocKind
+	ValueID   ssa.ValueID // Valid for DebugLocValue (NoValue allowed for dead param) and DebugLocAddr
+	Offset    int64       // Byte offset for DebugLocCoroFrame (DW_OP_plus_uconst)
 }
 
 // DebugInlSite records one inlined call site inside a DebugSubprogram for
-// DWARF InlTree and .pcln reconstruction.
+// DWARF DW_TAG_inlined_subroutine and inlinedAt chains.
 type DebugInlSite struct {
 	CalleeSym string
-	CallVal   ssa.ValueID
-	Line      uint32
+	CalleeLoc SrcLoc      // Declaration location of the inlined callee
+	CallLoc   SrcLoc      // Call-site location in caller (or parent inlined frame)
+	Parent    int32       // -1 for direct call in enclosing func, else 0-based index into InlSites
+	CallVal   ssa.ValueID // Optional call instruction ValueID if present
+	Line      uint32      // Convenience 1-based call-site line (mirrors CallLoc.Line)
 }
 
 // DebugSubprogram holds DWARF subprogram metadata for one lir.Func.
 type DebugSubprogram struct {
 	Sym           string
+	Name          string // Human-readable source name (defaults to Sym when empty)
 	LinkageName   string
 	IsDefined     bool
+	IsArtificial  bool // True for compiler-generated glue/trampolines/inline hooks
 	UsesCoroFrame bool // True for coroutine entry/resume bodies ($coro, $resume, $rescoro)
-	FrameSize     int64
-	Line          uint32
+	Loc           SrcLoc
+	Line          uint32      // Convenience mirror of Loc.Line
+	RetDebugType  DebugTypeID // Optional logical return DWARF type (0 => void / fallback)
 	Vars          []DebugVar
 	InlSites      []DebugInlSite
 }
 
+// FuncVarMeta carries logical Go parameter/local identity attached to a lir.Func
+// during Stage 6 lowering before dwarfgen finalizes CGU.Debug.
+type FuncVarMeta struct {
+	Name      string
+	TypeID    TypeID
+	DebugType DebugTypeID
+	ArgIdx    int32 // 1-based logical user source parameter index (0 for locals)
+	Loc       SrcLoc
+	LocKind   DebugLocKind
+	ValueID   ssa.ValueID
+	Offset    int64
+}
+
+// FuncDebugMeta carries logical function debug metadata attached to a lir.Func
+// during Stage 6 lowering so dwarfgen never guesses file/line or arg numbers.
+type FuncDebugMeta struct {
+	Name         string
+	Loc          SrcLoc
+	IsGlue       bool
+	RetDebugType DebugTypeID
+	Vars         []FuncVarMeta
+	InlSites     []DebugInlSite
+}
+
+// Clone returns a deep copy of m (or nil if m is nil).
+func (m *FuncDebugMeta) Clone() *FuncDebugMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.Vars = slices.Clone(m.Vars)
+	cp.InlSites = slices.Clone(m.InlSites)
+	return &cp
+}
+
 // DebugInfo holds target-aware DWARF compile-unit metadata attached to a CGU
-// by internal/dwarfgen with zero dependence on LLVM or CGo.
+// by internal/lower/dwarfgen with zero dependence on LLVM, CGo, or token.FileSet.
 type DebugInfo struct {
 	Producer     string
 	UnitName     string
@@ -59,6 +163,8 @@ type DebugInfo struct {
 	DWARFVersion uint8 // Default 5
 	SplitDWARF   bool
 	UseDWARFEH   bool
+	Files        []string    // 1-based FileIdx table (index i => FileIdx i+1)
+	Types        []DebugType // 1-based DebugTypeID table (index i => DebugTypeID i+1)
 	Subprograms  []DebugSubprogram
 }
 
@@ -72,6 +178,28 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 	}
 	if d.DWARFVersion < 2 || d.DWARFVersion > 5 {
 		return fmt.Errorf("lir: debug info invalid DWARFVersion %d (expected 2..5)", d.DWARFVersion)
+	}
+	maxFile := uint32(len(d.Files))
+	maxType := DebugTypeID(len(d.Types))
+	for i := range d.Types {
+		dt := &d.Types[i]
+		if dt.Kind == DebugTypeInvalid || dt.Kind > DebugTypeTypedef {
+			return fmt.Errorf("lir: debug type[%d] has invalid Kind %d", i+1, dt.Kind)
+		}
+		if dt.SizeBytes < 0 || dt.AlignBytes < 0 {
+			return fmt.Errorf("lir: debug type[%d] %q has negative size/align (%d, %d)", i+1, dt.Name, dt.SizeBytes, dt.AlignBytes)
+		}
+		if dt.Elem > maxType {
+			return fmt.Errorf("lir: debug type[%d] %q Elem %d out of range [0,%d]", i+1, dt.Name, dt.Elem, maxType)
+		}
+		for fi, fld := range dt.Fields {
+			if fld.Type > maxType {
+				return fmt.Errorf("lir: debug type[%d] %q field[%d] %q Type %d out of range [0,%d]", i+1, dt.Name, fi, fld.Name, fld.Type, maxType)
+			}
+			if fld.OffsetBytes < 0 {
+				return fmt.Errorf("lir: debug type[%d] %q field[%d] %q has negative offset %d", i+1, dt.Name, fi, fld.Name, fld.OffsetBytes)
+			}
+		}
 	}
 	seen := make(map[string]bool, len(d.Subprograms))
 	for i := range d.Subprograms {
@@ -90,8 +218,11 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 		if fnHasBody := fn.NumBlocks() > 0; sp.IsDefined != fnHasBody {
 			return fmt.Errorf("lir: debug subprogram %q IsDefined=%v disagrees with function body presence=%v", sp.Sym, sp.IsDefined, fnHasBody)
 		}
-		if sp.FrameSize < 0 {
-			return fmt.Errorf("lir: debug subprogram %q has negative FrameSize %d", sp.Sym, sp.FrameSize)
+		if sp.Loc.FileIdx > maxFile {
+			return fmt.Errorf("lir: debug subprogram %q Loc.FileIdx %d out of range [0,%d]", sp.Sym, sp.Loc.FileIdx, maxFile)
+		}
+		if sp.RetDebugType > maxType {
+			return fmt.Errorf("lir: debug subprogram %q RetDebugType %d out of range [0,%d]", sp.Sym, sp.RetDebugType, maxType)
 		}
 		for vi, dv := range sp.Vars {
 			if dv.Name == "" {
@@ -100,14 +231,34 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 			if !c.ValidTypeID(dv.TypeID) {
 				return fmt.Errorf("lir: debug subprogram %q var %q references invalid TypeID %d", sp.Sym, dv.Name, dv.TypeID)
 			}
+			if dv.DebugType > maxType {
+				return fmt.Errorf("lir: debug subprogram %q var %q DebugType %d out of range [0,%d]", sp.Sym, dv.Name, dv.DebugType, maxType)
+			}
+			if dv.Loc.FileIdx > maxFile {
+				return fmt.Errorf("lir: debug subprogram %q var %q Loc.FileIdx %d out of range [0,%d]", sp.Sym, dv.Name, dv.Loc.FileIdx, maxFile)
+			}
+			if dv.ArgIdx < 0 {
+				return fmt.Errorf("lir: debug subprogram %q var %q has negative ArgIdx %d", sp.Sym, dv.Name, dv.ArgIdx)
+			}
 			switch dv.LocKind {
 			case DebugLocValue:
-				if fn.NumBlocks() == 0 || dv.ValueID == ssa.NoValue || uint64(dv.ValueID) >= uint64(fn.NumValues()) {
+				if fn.NumBlocks() == 0 {
+					return fmt.Errorf("lir: debug subprogram %q var %q attached to declaration", sp.Sym, dv.Name)
+				}
+				if dv.ValueID == ssa.NoValue {
+					if dv.ArgIdx == 0 {
+						return fmt.Errorf("lir: debug subprogram %q local var %q has NoValue", sp.Sym, dv.Name)
+					}
+				} else if uint64(dv.ValueID) >= uint64(fn.NumValues()) {
 					return fmt.Errorf("lir: debug subprogram %q var %q references invalid ValueID %s", sp.Sym, dv.Name, dv.ValueID)
 				}
-			case DebugLocStack:
-				if dv.Offset < 0 || dv.Offset >= sp.FrameSize {
-					return fmt.Errorf("lir: debug subprogram %q stack var %q offset %d out of frame bounds [0, %d)", sp.Sym, dv.Name, dv.Offset, sp.FrameSize)
+			case DebugLocAddr:
+				if fn.NumBlocks() == 0 || dv.ValueID == ssa.NoValue || uint64(dv.ValueID) >= uint64(fn.NumValues()) {
+					return fmt.Errorf("lir: debug subprogram %q addr var %q references invalid ValueID %s", sp.Sym, dv.Name, dv.ValueID)
+				}
+				if fn.Value(dv.ValueID).Type().Kind() != PhysPtr {
+					return fmt.Errorf("lir: debug subprogram %q addr var %q ValueID %s has kind %s, want PhysPtr",
+						sp.Sym, dv.Name, dv.ValueID, fn.Value(dv.ValueID).Type().Kind())
 				}
 			case DebugLocCoroFrame:
 				if dv.Offset < 0 {
@@ -121,8 +272,35 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 			if inl.CalleeSym == "" {
 				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] has empty CalleeSym", sp.Sym, ii)
 			}
+			if inl.CalleeLoc.FileIdx > maxFile {
+				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] CalleeLoc.FileIdx %d out of range [0,%d]", sp.Sym, ii, inl.CalleeLoc.FileIdx, maxFile)
+			}
+			if inl.CallLoc.FileIdx > maxFile {
+				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] CallLoc.FileIdx %d out of range [0,%d]", sp.Sym, ii, inl.CallLoc.FileIdx, maxFile)
+			}
+			if inl.Parent < -1 || inl.Parent >= int32(len(sp.InlSites)) || inl.Parent == int32(ii) {
+				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] Parent %d out of range", sp.Sym, ii, inl.Parent)
+			}
 			if inl.CallVal != ssa.NoValue && (fn.NumBlocks() == 0 || uint64(inl.CallVal) >= uint64(fn.NumValues())) {
 				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] references invalid CallVal %s", sp.Sym, ii, inl.CallVal)
+			}
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.Block(ssa.BlockID(bi))
+			if blk.TermLoc().FileIdx > maxFile {
+				return fmt.Errorf("lir: debug subprogram %q block b%d TermLoc.FileIdx %d out of range [0,%d]", sp.Sym, bi, blk.TermLoc().FileIdx, maxFile)
+			}
+			if s := blk.TermInlSite(); s < 0 || int(s) > len(sp.InlSites) {
+				return fmt.Errorf("lir: debug subprogram %q block b%d TermInlSite %d out of range [0,%d]", sp.Sym, bi, s, len(sp.InlSites))
+			}
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				if v.Loc.FileIdx > maxFile {
+					return fmt.Errorf("lir: debug subprogram %q value %s Loc.FileIdx %d out of range [0,%d]", sp.Sym, v.ID, v.Loc.FileIdx, maxFile)
+				}
+				if s := v.InlSite; s < 0 || int(s) > len(sp.InlSites) {
+					return fmt.Errorf("lir: debug subprogram %q value %s InlSite %d out of range [0,%d]", sp.Sym, v.ID, s, len(sp.InlSites))
+				}
 			}
 		}
 	}

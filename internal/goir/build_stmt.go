@@ -688,6 +688,9 @@ func (fl *funcLowerer) lowerReturnStmt(s *ast.ReturnStmt) {
 		fl.emitDeferReturn(vals)
 		return
 	}
+	if fl.curBlk >= 0 {
+		fl.blocks[fl.curBlk].termPos = s.Pos()
+	}
 	fl.termRet(vals...)
 }
 

@@ -19,6 +19,7 @@ func inlineCallerCFG(
 
 	fb := caller.CloneInto(pkg)
 	fb.ResetCFG()
+	caller.CopyInlSites(fb)
 
 	oldToEntry := make([]ssa.BlockID, nOldBlocks)
 	for _, oldBid := range rpo {
@@ -89,7 +90,7 @@ func inlineCallerCFG(
 					for ai := range v.NumArgs() {
 						callArgs[ai] = valMap[v.ArgID(ai)]
 					}
-					nextBlk, outRes, outMem, err := spliceCallee(pkg, typeIdx, fb, curBlk, callMem, callArgs, callee, crossPkg)
+					nextBlk, outRes, outMem, err := spliceCallee(pkg, typeIdx, fb, curBlk, callMem, callArgs, v, callee, crossPkg)
 					if err != nil {
 						return err
 					}
@@ -103,7 +104,7 @@ func inlineCallerCFG(
 				}
 			}
 
-			newID, elems, err := cloneInst(pkg, typeIdx, nil, fb, curBlk, caller, v, valMap, false)
+			newID, elems, err := cloneInst(pkg, typeIdx, nil, fb, curBlk, caller, v, valMap, false, nil)
 			if err != nil {
 				return err
 			}
@@ -154,9 +155,11 @@ func inlineCallerCFG(
 			}
 		}
 		fb.SetBlock(curBlk, spec)
+		stampBlockDebug(fb, curBlk, ob, nil)
 	}
 
 	caller.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
+	caller.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
 	pkg.ReplaceFunc(fb)
 	return nil
 }
@@ -172,9 +175,11 @@ func spliceCallee(
 	entryBlk ssa.BlockID,
 	callMem ssa.ValueID,
 	callArgs []ssa.ValueID,
+	callVal goir.Value,
 	callee goir.Func,
 	crossPkg bool,
 ) (contBlk ssa.BlockID, results []ssa.ValueID, outMem ssa.ValueID, err error) {
+	dbg := newInlineDebugCtx(pkg, fb, callee, callVal, crossPkg)
 	var typeMemo map[goir.TypeID]goir.TypeID
 	if crossPkg {
 		typeMemo = make(map[goir.TypeID]goir.TypeID, 16)
@@ -217,7 +222,7 @@ func spliceCallee(
 					continue
 				}
 			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, entryBlk, callee, cv, cMap, crossPkg)
+			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, entryBlk, callee, cv, cMap, crossPkg, dbg)
 			if cerr != nil {
 				return 0, nil, ssa.NoValue, cerr
 			}
@@ -431,7 +436,7 @@ func spliceCallee(
 					continue
 				}
 			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, nb, callee, cv, cMap, crossPkg)
+			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, nb, callee, cv, cMap, crossPkg, dbg)
 			if cerr != nil {
 				return 0, nil, ssa.NoValue, cerr
 			}
@@ -514,6 +519,7 @@ func spliceCallee(
 			}
 		}
 		fb.SetBlock(nb, spec)
+		stampBlockDebug(fb, nb, cb, dbg)
 	}
 
 	if !needMergeBlk {
@@ -553,6 +559,7 @@ func cloneInst(
 	v goir.Value,
 	valMap map[ssa.ValueID]ssa.ValueID,
 	crossPkg bool,
+	dbg *inlineDebugCtx,
 ) (ssa.ValueID, []ssa.ValueID, error) {
 	switch v.Op() {
 	case goir.OpInitMem:
@@ -638,10 +645,17 @@ func cloneInst(
 		res, nextMem := fb.AddCall(blk, valMap[v.MemoryArg()], auxSym, resTypes, args...)
 		if len(resTypes) == 0 {
 			fb.Value(nextMem).SetFlags(v.Flags())
+			stampDebug(fb, nextMem, v, dbg)
 			return nextMem, nil, nil
 		}
-		fb.Value(res[0]).Arg(0).SetFlags(v.Flags())
-		return ssa.NoValue, append(res, nextMem), nil
+		callOp := fb.Value(res[0]).Arg(0)
+		callOp.SetFlags(v.Flags())
+		stampDebug(fb, callOp.ID(), v, dbg)
+		elems := append(res, nextMem)
+		for _, eid := range elems {
+			stampDebug(fb, eid, v, dbg)
+		}
+		return ssa.NoValue, elems, nil
 	}
 
 	if goir.IsTupleWithTrailingMem(v.Type()) {
@@ -655,12 +669,16 @@ func cloneInst(
 			resTypes[ri] = tid
 		}
 		res, nextMem := fb.Block(blk).AddMemOp(v.Op(), valMap[v.MemoryArg()], v.AuxInt(), auxSym, auxType, resTypes, args...)
-		res[0].Arg(0).SetFlags(v.Flags())
+		tupleOp := res[0].Arg(0)
+		tupleOp.SetFlags(v.Flags())
+		stampDebug(fb, tupleOp.ID(), v, dbg)
 		elems := make([]ssa.ValueID, len(res)+1)
 		for i, rv := range res {
 			elems[i] = rv.ID()
+			stampDebug(fb, rv.ID(), v, dbg)
 		}
 		elems[len(res)] = nextMem.ID()
+		stampDebug(fb, nextMem.ID(), v, dbg)
 		return ssa.NoValue, elems, nil
 	}
 
@@ -674,6 +692,7 @@ func cloneInst(
 	}
 	nv := fb.Block(blk).AddOp(v.Op(), tid, memArg, v.AuxInt(), auxSym, auxType, args...)
 	nv.SetFlags(v.Flags())
+	stampDebug(fb, nv.ID(), v, dbg)
 	return nv.ID(), nil, nil
 }
 

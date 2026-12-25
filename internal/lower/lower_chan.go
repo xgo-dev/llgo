@@ -49,7 +49,7 @@ func (fl *funcLowerer) lowerChanSend(v goir.Value) error {
 	}
 	blockTrue := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
 	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), "runtime.chansend", chVal, valPtr, blockTrue)
-	fl.lirFn.Value(callID).SetPos(v.Pos())
+	fl.setValDebug(callID, v)
 	fl.markSafepoint(callID, nil)
 	fl.wrapDeferInvokeIfNeeded(callID)
 	return nil
@@ -66,7 +66,7 @@ func (fl *funcLowerer) lowerChanRecv(v goir.Value) error {
 		hasOk := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
 		nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), "runtime.chanrecvGo", chVal, nilPtr, hasOk)
-		fl.lirFn.Value(callID).SetPos(v.Pos())
+		fl.setValDebug(callID, v)
 		fl.markSafepoint(callID, nil)
 		fl.wrapDeferInvokeIfNeeded(callID)
 		return nil
@@ -85,7 +85,7 @@ func (fl *funcLowerer) lowerChanRecv(v goir.Value) error {
 	}
 	hasOk := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, hasOkVal, "")
 	okVal := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), "runtime.chanrecvGo", chVal, valSlot, hasOk)
-	fl.lirFn.Value(okVal).SetPos(v.Pos())
+	fl.setValDebug(okVal, v)
 	fl.markSafepoint(okVal, nil)
 	fl.wrapDeferInvokeIfNeeded(okVal)
 
@@ -134,7 +134,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 		fnPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
 		nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.newproc", fnPtr, nilPtr)
-		fl.lirFn.Value(callID).SetPos(v.Pos())
+		fl.setValDebug(callID, v)
 		fl.markSafepoint(callID, nil)
 		fl.wrapDeferInvokeIfNeeded(callID)
 		return nil
@@ -153,7 +153,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 	if (sym == "" || isCapturingClosure) && nArgs == 1 {
 		fnVal := fl.getVal(v.ArgID(0))
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.newprocFunc", fnVal)
-		fl.lirFn.Value(callID).SetPos(v.Pos())
+		fl.setValDebug(callID, v)
 		fl.markSafepoint(callID, nil)
 		fl.wrapDeferInvokeIfNeeded(callID)
 		return nil
@@ -184,7 +184,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 	} else {
 		argsBuf = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, int64(lir.CCGo), "runtime.gcAllocNoScan", szVal)
 	}
-	fl.lirFn.Value(argsBuf).SetPos(v.Pos())
+	fl.setValDebug(argsBuf, v)
 	fl.lirFn.Value(argsBuf).AddFlags(lir.FlagNoUnwind)
 	fl.markSafepoint(argsBuf, nil)
 	fl.meta.rootInput.GCRoots[argsBuf] = true
@@ -209,7 +209,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 	}
 	wrapPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, wrapSym)
 	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.newproc", wrapPtr, argsBuf)
-	fl.lirFn.Value(callID).SetPos(v.Pos())
+	fl.setValDebug(callID, v)
 	fl.markSafepoint(callID, nil)
 	fl.wrapDeferInvokeIfNeeded(callID)
 	return nil

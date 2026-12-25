@@ -7,7 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 1}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 2}
 
 // EncodeExportedBodies encodes a compact, self-contained binary snapshot of
 // pkg's cross-package Stage 4 surface: full SSA bodies for symbols in
@@ -51,6 +51,31 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		return id
 	}
 
+	fileList := make([]string, 0, 16)
+	fileMap := make(map[string]uint32, 16)
+	internFile := func(oldIdx uint32) uint32 {
+		if oldIdx == 0 {
+			return 0
+		}
+		name := pkg.SrcFile(oldIdx)
+		if name == "" {
+			return 0
+		}
+		if id, ok := fileMap[name]; ok {
+			return id
+		}
+		id := uint32(len(fileList) + 1)
+		fileList = append(fileList, name)
+		fileMap[name] = id
+		return id
+	}
+	remapLoc := func(loc SrcLoc) SrcLoc {
+		if loc.FileIdx == 0 && loc.Line == 0 && loc.Col == 0 {
+			return SrcLoc{}
+		}
+		return SrcLoc{FileIdx: internFile(loc.FileIdx), Line: loc.Line, Col: loc.Col}
+	}
+
 	type encFunc struct {
 		rec      *funcData
 		withBody bool
@@ -63,6 +88,7 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		withBody := inlineSyms != nil && inlineSyms[rec.sym]
 		funcs = append(funcs, encFunc{rec: rec, withBody: withBody})
 		visitType(rec.sigID)
+		internFile(rec.loc.FileIdx)
 		if withBody {
 			for i := 1; i < len(rec.values); i++ {
 				vd := &rec.values[i]
@@ -73,6 +99,18 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 				if vd.op.usesAuxSym() && pkg.validSymID(vd.auxSym) {
 					internSym(pkg.symbols[vd.auxSym])
 				}
+				internFile(vd.loc.FileIdx)
+			}
+			for bi := range rec.blocks {
+				internFile(rec.blocks[bi].termLoc.FileIdx)
+			}
+			for _, vdbg := range rec.vars {
+				visitType(vdbg.TypeID)
+				internFile(vdbg.Loc.FileIdx)
+			}
+			for _, inl := range rec.inlSites {
+				internFile(inl.CalleeLoc.FileIdx)
+				internFile(inl.CallLoc.FileIdx)
 			}
 		}
 	}
@@ -196,6 +234,19 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		putStr(s)
 	}
 
+	// Source files table (1-based FileIdx).
+	putUvar(uint64(len(fileList)))
+	for _, f := range fileList {
+		putStr(f)
+	}
+
+	putLoc := func(loc SrcLoc) {
+		r := remapLoc(loc)
+		putUvar(uint64(r.FileIdx))
+		putUvar(uint64(r.Line))
+		putUvar(uint64(r.Col))
+	}
+
 	// Functions table.
 	putUvar(uint64(len(funcs)))
 	for _, ef := range funcs {
@@ -204,6 +255,7 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		putUvar(uint64(typeRemap[rec.sigID]))
 		putUvar(uint64(rec.policy))
 		putStr(rec.targetFeatures)
+		putLoc(rec.loc)
 		if !ef.withBody {
 			buf = append(buf, 0)
 			continue
@@ -253,6 +305,12 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			if auxType != 0 {
 				mask |= 1 << 5
 			}
+			if vd.loc.FileIdx != 0 || vd.loc.Line != 0 || vd.loc.Col != 0 {
+				mask |= 1 << 6
+			}
+			if vd.inlSite != 0 {
+				mask |= 1 << 7
+			}
 			buf = append(buf, mask)
 			if mask&(1<<0) != 0 {
 				putUvar(uint64(vd.mem))
@@ -272,6 +330,12 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			}
 			if mask&(1<<5) != 0 {
 				putUvar(uint64(auxType))
+			}
+			if mask&(1<<6) != 0 {
+				putLoc(vd.loc)
+			}
+			if mask&(1<<7) != 0 {
+				putUvar(uint64(vd.inlSite))
 			}
 		}
 
@@ -302,6 +366,30 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			for _, sc := range b.swCases {
 				putVar(sc)
 			}
+			putLoc(b.termLoc)
+			putUvar(uint64(b.termInl))
+		}
+
+		// Logical variable debug descriptors and inlined call-site chains.
+		putUvar(uint64(len(rec.vars)))
+		for _, vdbg := range rec.vars {
+			putStr(vdbg.Name)
+			putUvar(uint64(typeRemap[vdbg.TypeID]))
+			putVar(int64(vdbg.ArgIdx))
+			putLoc(vdbg.Loc)
+			putUvar(uint64(vdbg.ValueID))
+			if vdbg.IsAddr {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+		}
+		putUvar(uint64(len(rec.inlSites)))
+		for _, inl := range rec.inlSites {
+			putStr(inl.CalleeSym)
+			putLoc(inl.CalleeLoc)
+			putLoc(inl.CallLoc)
+			putVar(int64(inl.Parent))
 		}
 	}
 	return buf, nil

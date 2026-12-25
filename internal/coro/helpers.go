@@ -175,13 +175,31 @@ func (h *coroHelpers) multiRetStructType(types []goir.TypeID) goir.TypeID {
 
 // buildFrameStructType constructs the GoIR struct type matching plan.layout
 // byte-for-byte (4-field header followed by pointer-first spill slots).
-func (h *coroHelpers) buildFrameStructType(fnSym string, plan *funcPlan) (structTID, ptrTID goir.TypeID, slotTIDs []goir.TypeID) {
+func (h *coroHelpers) buildFrameStructType(fn goir.Func, plan *funcPlan) (structTID, ptrTID goir.TypeID, slotTIDs []goir.TypeID) {
+	fnSym := fn.Sym()
 	fl := plan.layout
 	fields := make([]goir.FieldDesc, 4+len(fl.Slots))
 	fields[0] = goir.FieldDesc{Name: "child", TypeID: h.uptrTID}
 	fields[1] = goir.FieldDesc{Name: "resume", TypeID: h.uintptrTID}
 	fields[2] = goir.FieldDesc{Name: "state", TypeID: h.i32TID}
 	fields[3] = goir.FieldDesc{Name: "flags", TypeID: h.u32TID}
+
+	slotNames := make([]string, len(fl.Slots))
+	for vi := range fn.NumVars() {
+		vd := fn.Var(vi)
+		if vd.Name == "" || vd.ValueID == ssa.NoValue {
+			continue
+		}
+		if si, ok := plan.valToSlot[vd.ValueID]; ok && si >= 0 && si < len(slotNames) {
+			switch slotNames[si] {
+			case "":
+				slotNames[si] = vd.Name
+			case vd.Name:
+			default:
+				slotNames[si] = "$"
+			}
+		}
+	}
 
 	slotTIDs = make([]goir.TypeID, len(fl.Slots))
 	for i := range fl.Slots {
@@ -191,8 +209,12 @@ func (h *coroHelpers) buildFrameStructType(fnSym string, plan *funcPlan) (struct
 			fl.Slots[i].Type = h.pkg.Type(h.uptrTID)
 		}
 		slotTIDs[i] = tid
+		name := slotNames[i]
+		if name == "" || name == "$" {
+			name = fmt.Sprintf("slot%d", i)
+		}
 		fields[4+i] = goir.FieldDesc{
-			Name:   fmt.Sprintf("slot%d", i),
+			Name:   name,
 			TypeID: tid,
 		}
 	}
@@ -357,6 +379,12 @@ func cloneInstruction(
 	newV := fb.Block(blk).AddOp(op, v.TypeID(), memIn, v.AuxInt(), v.AuxSym(), v.AuxType(), args...)
 	if flags != 0 {
 		newV.SetFlags(flags)
+	}
+	if loc := v.Loc(); loc.FileIdx != 0 || loc.Line != 0 || loc.Col != 0 {
+		newV.SetLoc(loc)
+	}
+	if site := v.InlSite(); site != 0 {
+		newV.SetInlSite(site)
 	}
 
 	nextMem := curMem

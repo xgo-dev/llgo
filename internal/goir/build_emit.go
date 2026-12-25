@@ -240,6 +240,7 @@ func (fl *funcLowerer) promotePtrSlotToHeap(ptrVal int) {
 func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
 	s := fl.emitAllocInCurBlock(tid, goType)
 	if v != nil {
+		s.name, s.declPos = v.Name(), v.Pos()
 		fl.varPtr[v] = s.ptrVal
 		fl.varSlot[v] = s.id
 	}
@@ -253,6 +254,7 @@ func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.
 func (fl *funcLowerer) allocLocalVarInEntry(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
 	s := fl.emitAllocInEntry(tid, goType)
 	if v != nil {
+		s.name, s.declPos = v.Name(), v.Pos()
 		fl.varPtr[v] = s.ptrVal
 		fl.varSlot[v] = s.id
 	}

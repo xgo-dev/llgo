@@ -43,6 +43,7 @@ type irBlock struct {
 	succs    []int
 	swCases  []int64
 	preds    []irEdge // Populated during CFG finalization
+	termPos  token.Pos
 }
 
 type irEdge struct {
@@ -51,13 +52,26 @@ type irEdge struct {
 }
 
 type localSlot struct {
-	id         int
-	allocTuple int
-	ptrVal     int
-	allocMem   int
-	elemType   TypeID
-	goType     gotypes.Type
-	promotable bool
+	id          int
+	allocTuple  int
+	ptrVal      int
+	allocMem    int
+	elemType    TypeID
+	goType      gotypes.Type
+	promotable  bool
+	name        string
+	declPos     token.Pos
+	isParam     bool
+	promotedVal int // Representative promoted SSA value captured by Mem2Reg
+}
+
+type paramDeclInfo struct {
+	name     string
+	tid      TypeID
+	argIdx   int32 // 1-based user source parameter index
+	pos      token.Pos
+	paramVal int // OpParam irVal id
+	slotID   int // >= 0 if bound to a localSlot, else -1
 }
 
 type cfTarget struct {
@@ -101,6 +115,8 @@ type funcLowerer struct {
 	hasDefer       bool
 	wasmExportName string
 	section        string
+	funcPos        token.Pos
+	paramDecls     []paramDeclInfo
 	retSlots       []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
 	namedResults   []*gotypes.Var
 	deferRetBlk    int // Shared defer-drain & return block when hasDefer
@@ -158,6 +174,15 @@ func (b *pkgBuilder) buildFuncBody(
 	fl := newFuncLowerer(b, sym, sig, sigID, policy, subst, captures)
 	fl.wasmExportName = wasmExportName
 	fl.section = section
+	if decl != nil {
+		if decl.Name != nil && decl.Name.Pos().IsValid() {
+			fl.funcPos = decl.Name.Pos()
+		} else {
+			fl.funcPos = decl.Pos()
+		}
+	} else if lit != nil {
+		fl.funcPos = lit.Pos()
+	}
 
 	// Go 1.27 compiler intrinsics:
 	// - crypto/internal/constanttime.boolToUint8(b bool) uint8
@@ -303,17 +328,36 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 
 	// Helper to bind a parameter *gotypes.Var to a local stack slot initialized with OpParam.
 	bindParam := func(v *gotypes.Var, tid TypeID, goType gotypes.Type) {
+		pPos := token.NoPos
+		if v != nil {
+			pPos = v.Pos()
+		}
 		pVal := fl.emitInBlock(0, irVal{
 			op:     OpParam,
 			typeID: tid,
 			auxInt: int64(paramIdx),
+			pos:    pPos,
 		})
+		argIdx := int32(paramIdx + 1)
 		paramIdx++
 		if v == nil || v.Name() == "" || v.Name() == "_" {
 			return
 		}
 		slotPtr := fl.allocLocalVar(v, tid, goType, false)
-		fl.emitStore(slotPtr, pVal, v.Pos())
+		sid := -1
+		if s, ok := fl.varSlot[v]; ok {
+			sid = s
+			fl.slots[s].isParam = true
+		}
+		fl.paramDecls = append(fl.paramDecls, paramDeclInfo{
+			name:     v.Name(),
+			tid:      tid,
+			argIdx:   argIdx,
+			pos:      pPos,
+			paramVal: pVal,
+			slotID:   sid,
+		})
+		fl.emitStore(slotPtr, pVal, pPos)
 	}
 
 	// Receiver (if method declaration).
@@ -439,6 +483,9 @@ func (fl *funcLowerer) emitToPackage() error {
 	}
 	fb := fl.b.pkg.NewFuncBuilder(fl.sym, fl.sigID)
 	fb.SetPolicy(fl.policy)
+	if fl.funcPos.IsValid() {
+		fb.SetLoc(fl.b.resolvePos(fl.funcPos))
+	}
 	if fl.wasmExportName != "" {
 		fb.SetWasmExport(fl.wasmExportName)
 	}
@@ -546,17 +593,78 @@ func (fl *funcLowerer) emitToPackage() error {
 				auxInt:  v.auxInt,
 				auxSym:  v.auxSym,
 				auxType: v.auxType,
-				pos:     v.pos,
+				loc:     fl.b.resolvePos(v.pos),
 			}
 		}
 
 		blk := fl.blocks[bi]
+		if blk.termPos.IsValid() {
+			bd.termLoc = fl.b.resolvePos(blk.termPos)
+		}
 		if len(blk.controls) > 0 {
 			bd.controls = make([]ssa.ValueID, len(blk.controls))
 			for i, ctrl := range blk.controls {
 				bd.controls[i] = valMap[ctrl]
 			}
 		}
+	}
+
+	// Attach logical Go parameter and local variable debug metadata.
+	var dbgVars []VarDebug
+	for _, pd := range fl.paramDecls {
+		loc := fl.b.resolvePos(pd.pos)
+		if pd.slotID >= 0 && pd.slotID < len(fl.slots) {
+			s := fl.slots[pd.slotID]
+			if !fl.vals[s.ptrVal].dead && valMap[s.ptrVal] != ssa.NoValue {
+				dbgVars = append(dbgVars, VarDebug{
+					Name:    pd.name,
+					TypeID:  pd.tid,
+					ArgIdx:  pd.argIdx,
+					Loc:     loc,
+					ValueID: valMap[s.ptrVal],
+					IsAddr:  true,
+				})
+				continue
+			}
+		}
+		if pd.paramVal > 0 && !fl.vals[pd.paramVal].dead && valMap[pd.paramVal] != ssa.NoValue {
+			dbgVars = append(dbgVars, VarDebug{
+				Name:    pd.name,
+				TypeID:  pd.tid,
+				ArgIdx:  pd.argIdx,
+				Loc:     loc,
+				ValueID: valMap[pd.paramVal],
+				IsAddr:  false,
+			})
+		}
+	}
+	for _, s := range fl.slots {
+		if s.isParam || s.name == "" || s.name == "_" {
+			continue
+		}
+		loc := fl.b.resolvePos(s.declPos)
+		if !fl.vals[s.ptrVal].dead && valMap[s.ptrVal] != ssa.NoValue {
+			dbgVars = append(dbgVars, VarDebug{
+				Name:    s.name,
+				TypeID:  s.elemType,
+				ArgIdx:  0,
+				Loc:     loc,
+				ValueID: valMap[s.ptrVal],
+				IsAddr:  true,
+			})
+		} else if s.promotedVal > 0 && s.promotedVal < len(fl.vals) && !fl.vals[s.promotedVal].dead && valMap[s.promotedVal] != ssa.NoValue {
+			dbgVars = append(dbgVars, VarDebug{
+				Name:    s.name,
+				TypeID:  s.elemType,
+				ArgIdx:  0,
+				Loc:     loc,
+				ValueID: valMap[s.promotedVal],
+				IsAddr:  false,
+			})
+		}
+	}
+	if len(dbgVars) > 0 {
+		fb.SetVars(dbgVars)
 	}
 
 	if fl.hasDefer && len(fl.namedResults) > 0 {

@@ -116,11 +116,18 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	slices.Sort(syms)
 
 	getOrAddHookFunc := func(spec lir.FuncSpec) *lir.Func {
+		var fn *lir.Func
 		if existing := cgu.Func(spec.Sym); existing != nil && existing.NumBlocks() == 0 {
 			existing.Spec = spec
-			return existing
+			fn = existing
+		} else {
+			fn = cgu.AddFunc(spec)
 		}
-		return cgu.AddFunc(spec)
+		fn.DebugMeta = &lir.FuncDebugMeta{
+			Name:   spec.Sym,
+			IsGlue: true,
+		}
+		return fn
 	}
 
 	tlsLayout := gc.TLSLayoutForTarget(wordSize, cgu.AddrSize)
@@ -276,6 +283,10 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}},
 				},
 			})
+			fn.DebugMeta = &lir.FuncDebugMeta{
+				Name:   inlineSym,
+				IsGlue: true,
+			}
 			b0 := fn.AddBlock()
 			bSlow := fn.AddBlock()
 			bDone := fn.AddBlock()
@@ -306,6 +317,10 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: wordT}},
 				},
 			})
+			fn.DebugMeta = &lir.FuncDebugMeta{
+				Name:   inlineSym,
+				IsGlue: true,
+			}
 			b0 := fn.AddBlock()
 			bSlow := fn.AddBlock()
 			bDone := fn.AddBlock()
