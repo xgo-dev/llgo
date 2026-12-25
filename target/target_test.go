@@ -201,3 +201,29 @@ func TestDecodeJSONRejectsTrailingData(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONCRTModeAndWindowsCRTInheritance(t *testing.T) {
+	parent, err := DecodeJSON([]byte(`{
+		"crt-mode": "system",
+		"windows-crt": "static"
+	}`))
+	if err != nil {
+		t.Fatalf("decode parent: %v", err)
+	}
+	child, err := DecodeJSON([]byte(`{
+		"crt-mode": "host-owned",
+		"windows-crt": "dynamic"
+	}`))
+	if err != nil {
+		t.Fatalf("decode child: %v", err)
+	}
+	var spec Spec
+	parent.ApplyTo(&spec)
+	if spec.CRTMode != "system" || spec.WindowsCRT != "static" {
+		t.Fatalf("parent ApplyTo = (%q, %q), want (system, static)", spec.CRTMode, spec.WindowsCRT)
+	}
+	child.ApplyTo(&spec)
+	if spec.CRTMode != "host-owned" || spec.WindowsCRT != "dynamic" {
+		t.Fatalf("child ApplyTo = (%q, %q), want (host-owned, dynamic)", spec.CRTMode, spec.WindowsCRT)
+	}
+}

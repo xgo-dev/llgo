@@ -317,6 +317,12 @@ func validateBuildConfig(cfg build.Config) error {
 	if _, err := parseLTOMode(cfg.LTO); err != nil {
 		return err
 	}
+	if !cfg.CRTMode.Valid() {
+		return fmt.Errorf("dag: unsupported CRT mode %s", cfg.CRTMode)
+	}
+	if _, err := build.ParseWindowsCRT(cfg.WindowsCRT); err != nil {
+		return fmt.Errorf("dag: %w", err)
+	}
 	return nil
 }
 
@@ -477,7 +483,57 @@ func (d *Driver) buildWithGraph(
 		}
 	}
 
-	if cfg.Mode == build.ModeExe {
+	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.Extra)+len(cgoExtraFlags))
+	extraLinkFlags = append(extraLinkFlags, prepared.ldSpec.Extra...)
+	extraLinkFlags = append(extraLinkFlags, cgoExtraFlags...)
+
+	linkerCRT, err := toLinkerCRTMode(cfg.CRTMode)
+	if err != nil {
+		return nil, metrics, err
+	}
+	linkerWinCRT, err := toLinkerWindowsCRT(cfg.WindowsCRT)
+	if err != nil {
+		return nil, metrics, err
+	}
+	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
+	noDefaultLibs := (prepared.spec.IsBareMetal() && linkerCRT != linker.CRTSystem) || linkerCRT == linker.CRTNone
+	crtProbeCfg := linker.Config{
+		Target:        prepared.spec,
+		Tools:         nativeTC,
+		BuildMode:     toLinkerBuildMode(cfg.Mode),
+		CRTMode:       linkerCRT,
+		WindowsCRT:    linkerWinCRT,
+		HasCInterop:   hasCInterop,
+		Libs:          cgoLibs,
+		ExtraFlags:    extraLinkFlags,
+		NoDefaultLibs: noDefaultLibs,
+	}
+	effectiveCRT, err := linker.ResolveCRTMode(crtProbeCfg)
+	if err != nil {
+		return nil, metrics, err
+	}
+	if effectiveCRT == linker.CRTNone && hasCInterop {
+		return nil, metrics, fmt.Errorf(
+			"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+			cfg.Mode,
+		)
+	}
+	emitMain, err := linker.ShouldEmitMain(crtProbeCfg)
+	if err != nil {
+		return nil, metrics, err
+	}
+
+	if !emitMain {
+		initSyms := collectInitSyms(prepared, gcProf, synthRuntimeHasInit)
+		libInitRef, err := d.getOrBuildLibraryInit(
+			diskCache, prepared.spec, cfg.Mode, initSyms, baseCodegenCfg, backendOpts,
+		)
+		if err != nil {
+			return nil, metrics, err
+		}
+		inputs = append(inputs, linker.Input{Path: libInitRef.Path, Kind: artifactKind})
+		inputDigests = append(inputDigests, libInitRef.Digest)
+	} else {
 		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
@@ -497,10 +553,6 @@ func (d *Driver) buildWithGraph(
 		}
 	}
 
-	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.Extra)+len(cgoExtraFlags))
-	extraLinkFlags = append(extraLinkFlags, prepared.ldSpec.Extra...)
-	extraLinkFlags = append(extraLinkFlags, cgoExtraFlags...)
-
 	ltoCacheDir := ""
 	if ltoEnabled {
 		ltoCacheDir = filepath.Join(diskCache.Dir(), "lto")
@@ -512,6 +564,9 @@ func (d *Driver) buildWithGraph(
 		Output:        outPath,
 		WorkDir:       cfg.Dir,
 		BuildMode:     toLinkerBuildMode(cfg.Mode),
+		CRTMode:       linkerCRT,
+		WindowsCRT:    linkerWinCRT,
+		HasCInterop:   hasCInterop,
 		LTOMode:       toLinkerLTOMode(cfg.LTO),
 		LTOCacheDir:   ltoCacheDir,
 		Inputs:        inputs,
@@ -525,7 +580,7 @@ func (d *Driver) buildWithGraph(
 		Race:          cfg.Race,
 		ASan:          cfg.ASan,
 		ExtraFlags:    extraLinkFlags,
-		NoDefaultLibs: prepared.spec.IsBareMetal(),
+		NoDefaultLibs: noDefaultLibs,
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
 	if err != nil {

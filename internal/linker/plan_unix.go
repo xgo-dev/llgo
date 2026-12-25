@@ -43,7 +43,7 @@ func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
 	return newDirectPlan(tool, args, outIdx, ""), nil
 }
 
-func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
+func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
 	platform, minVer := darwinPlatformVersion(cfg.Target)
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.Frameworks)*2)
@@ -77,6 +77,9 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		if tools.SDKPath != "" {
 			args = append(args, "-isysroot", tools.SDKPath)
 		}
+		if crt == CRTNone && !hasUnixNoStdlibFlag(cfg) {
+			args = append(args, "-nostdlib")
+		}
 		if isSharedMode(cfg.BuildMode) {
 			args = append(args, "-dynamiclib", "-Wl,-install_name,@rpath/"+filepath.Base(cfg.Output))
 		}
@@ -88,7 +91,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 
 	args = appendLinkerKeyValues(args, directLD, "-u", cfg.KeepSymbols)
 	args = appendLinkerKeyValues(args, directLD, "-rpath", cfg.RPaths)
-	args = appendUnixInputsAndLibs(args, cfg, directLD)
+	args = appendUnixInputsAndLibs(args, cfg, directLD && crt != CRTNone)
 	for _, fw := range dedupeStrings(cfg.Frameworks) {
 		args = append(args, "-framework", fw)
 	}
@@ -97,11 +100,10 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
-func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
+func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	isLLD := isLLDLinker(tools.Linker)
 	isMold := isMoldLinker(tools.Linker)
-	directLD := cfg.Tools != nil && tools.Clang == "" && (isLLD || isMold) &&
-		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	directLD := isLinuxDirectLD(cfg)
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
 
 	var tool string
@@ -145,6 +147,9 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
+	if !directLD && crt == CRTNone && !hasUnixNoStdlibFlag(cfg) {
+		args = append(args, "-nostdlib")
+	}
 	if isSharedMode(cfg.BuildMode) {
 		args = append(args, "-shared")
 		args = appendLinkerKeyValues(args, directLD, "-soname", []string{filepath.Base(cfg.Output)})

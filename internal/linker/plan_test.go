@@ -69,12 +69,12 @@ func TestSymbolicLinkerNormalization(t *testing.T) {
 		},
 		{
 			"linux_lld_direct",
-			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "app", Inputs: in},
+			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "app", Inputs: in, CRTMode: CRTNone},
 			"ld.lld",
 		},
 		{
 			"linux_path_lld_direct",
-			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "/opt/llvm/bin/lld"}, Output: "app", Inputs: in},
+			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "/opt/llvm/bin/lld"}, Output: "app", Inputs: in, CRTMode: CRTNone},
 			"/opt/llvm/bin/ld.lld",
 		},
 		{
@@ -625,30 +625,12 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 		name string
 		cfg  Config
 	}{
-		{
-			"no_default_libs_flag",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, NoDefaultLibs: true},
-		},
-		{
-			"extra_nodefaultlib",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, ExtraFlags: []string{"/NODEFAULTLIB"}},
-		},
-		{
-			"freestanding_tag",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", BuildTags: []string{"freestanding"}}, Output: "app.exe", Inputs: in},
-		},
-		{
-			"libc_none",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Libc: "none"}, Output: "app.exe", Inputs: in},
-		},
-		{
-			"mingw_gnu_triple",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-windows-gnu"}, Output: "app.exe", Inputs: in},
-		},
-		{
-			"mingw32_triple",
-			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-mingw32"}, Output: "app.exe", Inputs: in},
-		},
+		{"no_default_libs_flag", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, NoDefaultLibs: true}},
+		{"extra_nodefaultlib", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, ExtraFlags: []string{"/NODEFAULTLIB"}}},
+		{"freestanding_tag", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", BuildTags: []string{"freestanding"}}, Output: "app.exe", Inputs: in}},
+		{"libc_none", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Libc: "none"}, Output: "app.exe", Inputs: in}},
+		{"mingw_gnu_triple", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-windows-gnu"}, Output: "app.exe", Inputs: in}},
+		{"mingw32_triple", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-mingw32"}, Output: "app.exe", Inputs: in}},
 	} {
 		t.Run("windows_gate_"+tc.name, func(t *testing.T) {
 			p, err := PlanLink(tc.cfg)
@@ -695,7 +677,7 @@ func TestPlanLinkFastLinkAndLinuxMold(t *testing.T) {
 	if ConfigDigest(lldRel) == ConfigDigest(lldFast) {
 		t.Fatal("ConfigDigest must distinguish FastLink=false vs FastLink=true on Linux LLD")
 	}
-	lldDirectFast := mustPlan(Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, FastLink: true})
+	lldDirectFast := mustPlan(Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, FastLink: true, CRTMode: CRTNone})
 	assertContainsAll(t, lldDirectFast.Args, "--gc-sections")
 	if slices.Contains(lldDirectFast.Args, "--icf=safe") {
 		t.Fatalf("FastLink must skip --icf=safe on direct ld.lld: %v", lldDirectFast.Args)
@@ -730,7 +712,7 @@ func TestPlanLinkFastLinkAndLinuxMold(t *testing.T) {
 	// 3. Linux direct mold (Clang == ""): invokes mold/ld.mold directly without LLD-only flags.
 	moldDirectRel := mustPlan(Config{
 		Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "mold"},
-		Output: "app", Inputs: in, LTOMode: LTOThin, LTOCacheDir: "/tmp/lto",
+		Output: "app", Inputs: in, LTOMode: LTOThin, LTOCacheDir: "/tmp/lto", CRTMode: CRTNone,
 	})
 	if moldDirectRel.Tool != "mold" {
 		t.Fatalf("Tool = %q, want mold", moldDirectRel.Tool)
@@ -741,7 +723,7 @@ func TestPlanLinkFastLinkAndLinuxMold(t *testing.T) {
 
 	moldDirectFast := mustPlan(Config{
 		Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.mold"},
-		Output: "app", Inputs: in, FastLink: true,
+		Output: "app", Inputs: in, FastLink: true, CRTMode: CRTNone,
 	})
 	if moldDirectFast.Tool != "ld.mold" || slices.Contains(moldDirectFast.Args, "--icf=safe") {
 		t.Fatalf("unexpected direct ld.mold fast plan: tool=%q args=%v", moldDirectFast.Tool, moldDirectFast.Args)

@@ -95,6 +95,9 @@ type Config struct {
 	Output                string
 	WorkDir               string
 	BuildMode             BuildMode
+	CRTMode               CRTMode    // auto | system | none | host-owned
+	WindowsCRT            WindowsCRT // auto | static (/MT) | dynamic (/MD)
+	HasCInterop           bool       // Program uses CGo or links external C libraries/objects requiring libc
 	LTOMode               LTOMode
 	LTOCacheDir           string
 	Inputs                []Input
@@ -140,6 +143,8 @@ type Plan struct {
 	linkerScript    string
 	workDir         string
 	fastLink        bool
+	crtMode         CRTMode
+	winCRT          WindowsCRT
 	platform        platformFamily
 	explicitInputs  []string
 }
@@ -185,29 +190,30 @@ func PlanLink(cfg Config) (*Plan, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
+	crtMode, winCRT, err := validateCRTContract(cfg)
+	if err != nil {
+		return nil, err
+	}
 	var tools toolchain.NativeToolchain
 	if cfg.Tools != nil {
 		tools = *cfg.Tools
 	}
 
-	var (
-		plan *Plan
-		err  error
-	)
+	var plan *Plan
 	if cfg.BuildMode == BuildModeCArchive {
 		plan, err = planArchive(cfg, tools)
 	} else {
 		switch classifyPlatform(cfg.Target) {
 		case platformDarwin:
-			plan = planDarwin(cfg, tools)
+			plan = planDarwin(cfg, tools, crtMode)
 		case platformWindows:
-			plan = planWindows(cfg, tools)
+			plan = planWindows(cfg, tools, crtMode, winCRT)
 		case platformWasm:
-			plan = planWasm(cfg, tools)
+			plan = planWasm(cfg, tools, crtMode)
 		case platformEmbedded:
-			plan = planEmbedded(cfg, tools)
+			plan = planEmbedded(cfg, tools, crtMode)
 		default:
-			plan = planLinux(cfg, tools)
+			plan = planLinux(cfg, tools, crtMode)
 		}
 	}
 	if err != nil {
@@ -219,6 +225,8 @@ func PlanLink(cfg Config) (*Plan, error) {
 	plan.linkerScript = cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript)
 	plan.workDir = cfg.WorkDir
 	plan.fastLink = cfg.FastLink
+	plan.crtMode = crtMode
+	plan.winCRT = winCRT
 	plan.platform = classifyPlatform(cfg.Target)
 	plan.explicitInputs = make([]string, len(cfg.Inputs))
 	for i, in := range cfg.Inputs {
@@ -354,6 +362,10 @@ func ConfigDigest(plan *Plan) [32]byte {
 	}
 	if plan.fastLink {
 		h.Write([]byte("llgo-linker-fastlink-v1\x00"))
+	}
+	if plan.crtMode != CRTAuto {
+		h.Write([]byte("llgo-linker-crt-v1\x00"))
+		h.Write([]byte{byte(plan.crtMode), byte(plan.winCRT)})
 	}
 	for _, script := range collectLinkerScripts(plan, canonical) {
 		resolved := script
