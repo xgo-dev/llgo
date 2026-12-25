@@ -87,7 +87,6 @@ var newGenLayerRules = map[string]layerRule{
 	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/runtime/gc", "internal/runtime/overlay"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
-	"internal/runtime/sys":     {allowedModuleImports: []string{"target"}},
 }
 
 func scanPackageImports(repoRoot, pkgRel string) ([]string, bool, error) {

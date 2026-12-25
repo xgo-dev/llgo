@@ -23,7 +23,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
-	"github.com/xgo-dev/llgo/internal/runtime/sys"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -414,7 +413,7 @@ func TestFreestandingChunkSizeFitsLinearHeap(t *testing.T) {
 	}
 }
 
-// TestTLSLayoutMatchesSchedGo cross-checks internal/runtime/sys.TLSLayoutForTarget
+// TestTLSLayoutMatchesSchedGo cross-checks internal/runtime/gc.TLSLayoutForTarget
 // against the actual tlsState and mState structs defined in
 // overlay/_files/runtime/sched.go on both 64-bit and 32-bit targets.
 func TestTLSLayoutMatchesSchedGo(t *testing.T) {
@@ -479,7 +478,7 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			t.Fatalf("check sched.go types (ws=%d): %v", ws, err)
 		}
 
-		want := sys.TLSLayoutForTarget(ws, ws)
+		want := gc.TLSLayoutForTarget(ws, ws)
 
 		tlsStruct := pkg.Scope().Lookup("tlsState").Type().Underlying().(*gotypes.Struct)
 		fields := make([]*gotypes.Var, tlsStruct.NumFields())

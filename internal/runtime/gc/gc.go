@@ -1,6 +1,6 @@
-// Package gc defines the standalone, host-testable pure-Go garbage collector
-// contract and compile-time profile capability descriptors (precise, linear,
-// tiny, nogc, plus optional bdwgc and arena).
+// Package gc defines the shared compiler-to-runtime GC & ABI contract
+// descriptors (Profile, GCModeCaps, CoroFrameABI, ShadowFrame, TLSLayout)
+// consumed by Stage 5 (coro), Stage 6 (lower/liveness), and runtime/overlay.
 package gc
 
 import "unsafe"
@@ -26,8 +26,6 @@ type GCModeCaps struct {
 	SupportsWeak      bool
 	SupportsFinalizer bool
 }
-
-func (c GCModeCaps) IsConservative() bool { return !c.NeedsShadowRoots && !c.NeedsTypeBitmap }
 
 func (p Profile) Caps() GCModeCaps {
 	switch p {
@@ -66,7 +64,6 @@ func (p Profile) Caps() GCModeCaps {
 // NOT the C physical address width (target.Info.PtrSize):
 //   - 64-bit native & J64 (WordSize=8, AddrSize=8): 24B {Child @0, Resume @8, State @16, Flags @20, Align=8}
 //   - Wasm32 W32/J32     (WordSize=8, AddrSize=4): 24B {Child @0, Resume @8, State @16, Flags @20, Align=8}
-//     (official Go WebAssembly 64-bit word model: Go pointers/uintptr occupy 8-byte slots; valid Memory32 addresses use low 32 bits)
 //   - 32-bit ILP32 native/MCU (386, Cortex-M, riscv32; WordSize=4, AddrSize=4):
 //     16B {Child @0, Resume @4, State @8, Flags @12, Align=4}
 type CoroFrameABI struct {
@@ -112,7 +109,7 @@ func HostCoroFrameABI() CoroFrameABI {
 }
 
 // CoroFrameHeader mirrors the exact memory layout at the start of every stackless
-// coroutine frame scanned by RootProvider.ForEachGRoot on the host target.
+// coroutine frame scanned on the host target.
 type CoroFrameHeader struct {
 	Child  unsafe.Pointer
 	Resume uintptr
@@ -142,116 +139,3 @@ type TypeDesc struct {
 	PtrData uintptr
 	Bitmap  []byte
 }
-
-// MemStats mirrors runtime.MemStats counters tracked by the collector.
-type MemStats struct {
-	Alloc        uint64
-	TotalAlloc   uint64
-	Sys          uint64
-	HeapAlloc    uint64
-	HeapInuse    uint64
-	HeapIdle     uint64
-	HeapReleased uint64
-	NumGC        uint32
-}
-
-// MemProfileRecord captures one Poisson heap allocation sampling bucket.
-type MemProfileRecord struct {
-	AllocBytes   int64
-	FreeBytes    int64
-	AllocObjects int64
-	FreeObjects  int64
-	Stack0       [32]uintptr
-}
-
-// WeakHandle deduplicates weak references to a single GC-managed target object.
-type WeakHandle struct {
-	ptr unsafe.Pointer
-}
-
-func (w *WeakHandle) Value() unsafe.Pointer { return w.ptr }
-
-// PageSource provides OS/Wasm/SRAM virtual memory pages (zero libc malloc inside STW/mark workers).
-type PageSource interface {
-	AllocPages(bytes, align uintptr) (unsafe.Pointer, error)
-	FreePages(ptr unsafe.Pointer, bytes uintptr)
-	AdviseUnused(ptr unsafe.Pointer, bytes uintptr) // MADV_FREE / MADV_DONTNEED / MEM_RESET
-}
-
-// RootProvider enumerates live roots during STW1/STW2 and coordinates cooperative STW.
-type RootProvider interface {
-	StopTheWorld()
-	StartTheWorld()
-	ForEachGlobalRoot(fn func(base unsafe.Pointer, ptrData uintptr, bitmap []byte))
-	ForEachGRoot(fn func(gcFrame *ShadowFrame, coroFrame unsafe.Pointer, coroType *TypeDesc))
-	FlushWriteBarrierBuffers(fn func(ptr unsafe.Pointer))
-}
-
-// Heap is an injectable, host-testable GC heap instance.
-type Heap struct {
-	profile Profile
-	pages   PageSource
-	roots   RootProvider
-
-	// Active GC-managed spans with O(1) append / swap-remove via span.activeIdx.
-	activeSpans []*span
-	// O(1) page lookup table mapping (addr >> minPageShift) -> owning active *span.
-	pageSpans map[uintptr]*span
-	// Active small spans with at least one free slot, indexed by [class][noscanIdx].
-	smallPartial [numSizeClasses][2][]*span
-	// Bounded cache of empty small spans retained for reuse.
-	idleSmall []*span
-	// Bounded exact-size recycled cache of empty large spans.
-	idleLarge      []*span
-	idleLargeBytes uintptr
-
-	// Monotonic bump-allocator chunks for ProfileNoGC and ProfileArena.
-	arenaChunks []arenaChunk
-
-	// Mark-phase state.
-	wbActive bool
-	inGC     bool
-	gray     []grayItem
-
-	// Pacing and statistics.
-	stats        MemStats
-	gcPercent    int
-	memLimit     int64
-	lastLive     uint64
-	lastRetained uint64
-	gogcTrigger  uint64
-	limitTrigger uint64
-	nextTrigger  uint64
-
-	// Lifecycle hooks (weak handles, cleanups, finalizers) and callback queue.
-	weaks             map[uintptr]weakEntry
-	cleanups          []cleanupEntry
-	finalizers        []finalizerEntry
-	finalizerIndex    map[uintptr]int
-	activeCallbacks   []pendingCallback
-	activeCbHead      int
-	drainingCallbacks bool
-
-	// On-demand heap allocation profiler.
-	memProfileRate int
-	profNextSample int64
-	profSeed       uint64
-	profBuckets    []memProfBucket
-	profBucketMap  map[profileKey]int
-}
-
-func NewHeap(profile Profile, pages PageSource, roots RootProvider) *Heap {
-	h := &Heap{
-		profile:   profile,
-		pages:     pages,
-		roots:     roots,
-		gcPercent: 100,
-		memLimit:  maxInt64,
-		profSeed:  0x9e3779b97f4a7c15,
-	}
-	h.recomputeTrigger(0, 0)
-	return h
-}
-
-func (h *Heap) Profile() Profile { return h.profile }
-func (h *Heap) Caps() GCModeCaps { return h.profile.Caps() }
