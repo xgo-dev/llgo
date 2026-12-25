@@ -140,6 +140,8 @@ type Plan struct {
 	linkerScript    string
 	workDir         string
 	fastLink        bool
+	platform        platformFamily
+	explicitInputs  []string
 }
 
 // Result summarizes a completed Link invocation.
@@ -217,6 +219,11 @@ func PlanLink(cfg Config) (*Plan, error) {
 	plan.linkerScript = cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript)
 	plan.workDir = cfg.WorkDir
 	plan.fastLink = cfg.FastLink
+	plan.platform = classifyPlatform(cfg.Target)
+	plan.explicitInputs = make([]string, len(cfg.Inputs))
+	for i, in := range cfg.Inputs {
+		plan.explicitInputs[i] = in.Path
+	}
 	return plan, nil
 }
 
@@ -460,15 +467,30 @@ func InputDigests(inputs []Input) ([][32]byte, error) {
 // publishing the artifact via atomic rename so concurrent readers never observe
 // partial binaries or ETXTBSY.
 func Link(ctx context.Context, cfg Config) (*Result, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	plan, err := PlanLink(cfg)
 	if err != nil {
 		return nil, err
 	}
+	return LinkWithPlan(ctx, cfg, plan)
+}
+
+// LinkWithPlan executes a precomputed Plan produced by PlanLink(cfg), allowing
+// callers (such as internal/dag) to share the exact same Plan between L4 cache
+// key calculation and linker execution.
+func LinkWithPlan(ctx context.Context, cfg Config, plan *Plan) (*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if plan == nil {
+		var err error
+		plan, err = PlanLink(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	outPath := cfg.Output
+	var err error
 	if !filepath.IsAbs(outPath) {
 		if cfg.WorkDir != "" {
 			outPath = filepath.Join(cfg.WorkDir, outPath)

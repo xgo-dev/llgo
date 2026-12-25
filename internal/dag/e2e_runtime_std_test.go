@@ -282,6 +282,7 @@ import (
 
 type Node struct {
 	Child *int
+	Next  *Node
 	Tag   string
 }
 
@@ -410,6 +411,68 @@ func main() {
 		v1, v2 = v2, v1
 	}
 	fmt.Println("cleanup_multi:", v1, v2, stopped)
+
+	// 7. SetFinalizer dependency ordering (A -> B) for both registration orders
+	//    and resurrection of A keeping B alive.
+	runOrder := func(regBFirst bool) string {
+		ordCh := make(chan string, 2)
+		func() {
+			b := &Node{Tag: "B"}
+			a := &Node{Next: b, Tag: "A"}
+			if regBFirst {
+				runtime.SetFinalizer(b, func(p *Node) { ordCh <- p.Tag })
+				runtime.SetFinalizer(a, func(p *Node) { ordCh <- p.Tag })
+			} else {
+				runtime.SetFinalizer(a, func(p *Node) { ordCh <- p.Tag })
+				runtime.SetFinalizer(b, func(p *Node) { ordCh <- p.Tag })
+			}
+		}()
+		var got []string
+		for range 8 {
+			runtime.GC()
+			select {
+			case s := <-ordCh:
+				got = append(got, s)
+			case <-time.After(150 * time.Millisecond):
+			}
+			if len(got) == 2 {
+				break
+			}
+		}
+		if len(got) != 2 {
+			panic("finalizer dependency order timed out")
+		}
+		return got[0] + "->" + got[1]
+	}
+	fmt.Println("fin_order_ba:", runOrder(true))
+	fmt.Println("fin_order_ab:", runOrder(false))
+
+	var resurrectedA *Node
+	bRanOnResurrect := false
+	resurrectDone := make(chan struct{}, 1)
+	func() {
+		b := &Node{Tag: "kept-B"}
+		a := &Node{Next: b, Tag: "kept-A"}
+		// Register B before A to ensure dependency ordering protects B even
+		// when A resurrects itself.
+		runtime.SetFinalizer(b, func(*Node) { bRanOnResurrect = true })
+		runtime.SetFinalizer(a, func(p *Node) {
+			resurrectedA = p
+			resurrectDone <- struct{}{}
+		})
+	}()
+	runtime.GC()
+	select {
+	case <-resurrectDone:
+	case <-time.After(2 * time.Second):
+		panic("finalizer resurrection timed out")
+	}
+	for range 3 {
+		runtime.GC()
+		runtime.Gosched()
+	}
+	fmt.Println("fin_resurrect:", resurrectedA != nil && resurrectedA.Next != nil && resurrectedA.Next.Tag == "kept-B", bRanOnResurrect)
+	runtime.KeepAlive(resurrectedA)
 }
 `,
 		},

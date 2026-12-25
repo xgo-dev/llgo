@@ -231,8 +231,13 @@ func gcScanFinRoots() {
 
 // gcProcessFinalizers runs at the end of GC mark (before sweep). It detects
 // unreachable tracked objects:
-//  1. Unmarked SetFinalizer targets are moved to the pending queue and shaded
-//     transitively so the finalized object and its references survive sweep.
+//  0. Outgoing pointers of unmarked SetFinalizer targets are scanned and
+//     drained WITHOUT marking those targets themselves, enforcing Go's
+//     dependency ordering: if A -> B and both have finalizers, B becomes marked
+//     reachable from A so only A runs in this cycle (regardless of registration
+//     order) and resurrection of A keeps B alive.
+//  1. Remaining unmarked SetFinalizer targets are moved to the pending queue
+//     and shaded transitively so the finalized object survives sweep.
 //  2. Unmarked AddCleanup targets are moved to the pending queue without
 //     shading the target object so it can be swept in this same cycle.
 //
@@ -242,7 +247,23 @@ func gcProcessFinalizers() {
 		return
 	}
 
-	// Pass 1: SetFinalizer entries (resurrect target + transitive graph).
+	// Pass 0: Propagate reachability from unmarked SetFinalizer targets to
+	// their outgoing children without marking the targets themselves.
+	scannedChildren := false
+	for i := uintptr(0); i < gcFinLen; i++ {
+		e := gcFinEntryAt(gcFinPtr, i)
+		if e.kind == gcFinKindFinalizer && e.objBase != nil && !gcIsMarked(e.objBase) {
+			if sp, slot, _, ok := gcFindObject(e.objBase); ok {
+				gcScanObjectSlot(sp, slot)
+				scannedChildren = true
+			}
+		}
+	}
+	if scannedChildren {
+		gcDrainMarkStack()
+	}
+
+	// Pass 1: Enqueue still-unmarked SetFinalizer roots (resurrect target).
 	resurrected := false
 	for i := uintptr(0); i < gcFinLen; {
 		e := gcFinEntryAt(gcFinPtr, i)
@@ -547,6 +568,9 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 	return id
 }
 
+// gcStopCleanup cancels a registered AddCleanup entry if it has not yet been
+// queued for execution (per Go's runtime.Cleanup.Stop contract, Stop is a
+// no-op once the cleanup has already been queued in gcFinPendPtr).
 func gcStopCleanup(id uint64) {
 	if id == 0 {
 		return
@@ -555,21 +579,6 @@ func gcStopCleanup(id uint64) {
 		e := gcFinEntryAt(gcFinPtr, i)
 		if e.kind == gcFinKindCleanup && e.id == id {
 			gcFinRemoveAt(i)
-			return
-		}
-	}
-	for i := uintptr(0); i < gcFinPendLen; i++ {
-		e := gcFinEntryAt(gcFinPendPtr, i)
-		if e.kind == gcFinKindCleanup && e.id == id {
-			entrySz := unsafe.Sizeof(gcFinEntry{})
-			if i+1 < gcFinPendLen {
-				dst := unsafe.Pointer(e)
-				src := unsafe.Add(dst, entrySz)
-				memmove(dst, src, (gcFinPendLen-1-i)*entrySz)
-			}
-			last := gcFinPendLen - 1
-			memclrNoHeapPointers(unsafe.Pointer(gcFinEntryAt(gcFinPendPtr, last)), entrySz)
-			gcFinPendLen = last
 			return
 		}
 	}
