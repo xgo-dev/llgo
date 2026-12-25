@@ -279,7 +279,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := computeStage12Key("llgo-l2-v3", srcDigest, depExportHashes)
+				l2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir)
 
 				if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 					if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
@@ -595,6 +595,7 @@ func (d *Driver) compileStage12Package(
 		GoWordSize:   spec.WordSize(),
 		PhysAddrSize: spec.PtrSize(),
 		EmbedFiles:   embeds,
+		TrimPath:     buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)

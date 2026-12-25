@@ -279,6 +279,10 @@ func isAllocatingConversion(src, dst Type) bool {
 }
 
 func (fl *funcLowerer) lowerIdent(id *ast.Ident) int {
+	return fl.lowerIdentAt(id, id.Pos())
+}
+
+func (fl *funcLowerer) lowerIdentAt(id *ast.Ident, exprPos token.Pos) int {
 	obj := fl.b.info.Uses[id]
 	if obj == nil {
 		obj = fl.b.info.Defs[id]
@@ -289,6 +293,9 @@ func (fl *funcLowerer) lowerIdent(id *ast.Ident) int {
 	case *gotypes.Const:
 		return fl.emitConstant(o.Val(), fl.substType(gotypes.Default(o.Type())), id.Pos())
 	case *gotypes.Var:
+		if op := fl.b.varBuiltin(o); op != 0 {
+			return fl.emitVarBuiltin(op, o.Type(), exprPos)
+		}
 		ptr := fl.varAddr(o, id.Pos())
 		tid := fl.b.types.lower(fl.substType(o.Type()))
 		return fl.emitLoad(tid, ptr, id.Pos())

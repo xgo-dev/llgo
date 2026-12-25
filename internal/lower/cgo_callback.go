@@ -66,10 +66,6 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 		vis = lir.VisHidden
 	}
 	var sec lir.SectionAttr
-	if fn.Section() != "" {
-		sec = lir.SectionAttr{Kind: 3, Name: fn.Section()}
-		vis = lir.VisDefault
-	}
 	var extraAttr lir.FuncAttr
 	if fn.IsWeak() {
 		linkage = lir.LinkWeak
@@ -405,7 +401,7 @@ func (fl *funcLowerer) lowerFuncToNativeCallback(v goir.Value, srcGo goir.Value,
 			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
 			return nil
 		}
-		if callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
+		if callee.IsDefined() && !callee.IsWeak() {
 			targetSym = sym + "$go"
 		} else {
 			return fmt.Errorf("lower %s: cannot convert external %s symbol %q to %s callback", fl.goFn.Sym(), callee.Sig().CallConv(), sym, dstCC)

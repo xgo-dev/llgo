@@ -154,7 +154,7 @@ func (b *builder) putWord(dst []byte, v uint64) {
 func (b *builder) internFuncVal(fnSym string) string {
 	targetSym := fnSym
 	if callee := b.pkg.Func(targetSym); callee.Valid() && callee.Sig().IsNativeFunc() &&
-		callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
+		callee.IsDefined() && !callee.IsWeak() {
 		targetSym = targetSym + "$go"
 	}
 	sym := targetSym + "$fval"
@@ -206,12 +206,12 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	}
 
 	goType := b.pkg.Type(g.TypeID)
-	tlsModel, section := lir.TLSNone, g.Section
+	tlsModel, section := lir.TLSNone, ""
 	if g.IsTLS() {
 		if !b.disableTLS {
 			tlsModel = lir.TLSInitialExec
 		}
-	} else if g.IsGLS() && section == "" {
+	} else if g.IsGLS() {
 		section = ".llgo.gls"
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -684,4 +685,20 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 			t.Fatalf("not-found LLGO_ROOT = %q, want empty", got)
 		}
 	})
+}
+
+func TestCLITrimPathFlagWiring(t *testing.T) {
+	var fl cliFlags
+	fs := flag.NewFlagSet("build", flag.ContinueOnError)
+	fl.bind(fs)
+	if err := fs.Parse([]string{"-trimpath", "-O2"}); err != nil {
+		t.Fatalf("parse -trimpath: %v", err)
+	}
+	cfg, err := fl.toBuildConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("toBuildConfig: %v", err)
+	}
+	if !cfg.TrimPath || cfg.OptLevel != build.OptO2 {
+		t.Fatalf("unexpected build config: TrimPath=%v OptLevel=%v", cfg.TrimPath, cfg.OptLevel)
+	}
 }

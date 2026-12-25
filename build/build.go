@@ -100,6 +100,7 @@ type Config struct {
 	LDFlags    []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
 	CacheDir   string            // Optional on-disk artifact cache directory
 	Overlay    map[string][]byte // Virtual in-memory source files
+	TrimPath   bool              // Strip local filesystem path prefixes (like go build -trimpath)
 	DebugInfo  bool
 	Race       bool
 	ASan       bool

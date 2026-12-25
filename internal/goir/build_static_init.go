@@ -18,6 +18,7 @@ type staticInitEncoder struct {
 	needZerobs          bool
 	u8TID               TypeID
 	hasU8TID            bool
+	pendingCstr         map[string]string
 	funcValSigs         map[string]TypeID
 	pendingFuncLits     []pendingStaticFuncLit
 	pendingMethodThunks []pendingStaticMethodThunk
@@ -36,6 +37,9 @@ func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Typ
 	}
 	b.staticInitCount = enc.nextSeq
 	b.staticFuncCount = enc.nextFuncSeq
+	for cstr, sym := range enc.pendingCstr {
+		b.staticCstrSyms[cstr] = sym
+	}
 	if len(enc.pendingFuncLits) > 0 {
 		b.staticFuncLits = append(b.staticFuncLits, enc.pendingFuncLits...)
 	}
@@ -141,6 +145,10 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 
 	if data, relocs, ok := e.encodeAddrOrFunc(expr, t); ok {
 		return data, relocs, true
+	}
+
+	if _, op := e.lookupVarBuiltin(expr); op != 0 {
+		return e.encodeVarBuiltin(op, expr.Pos(), t)
 	}
 
 	// Slice type conversions: []T(nil), []byte("..."), and []byte("").
@@ -354,6 +362,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		if _, isNil := b.info.Uses[id].(*gotypes.Nil); isNil {
 			return make([]byte, t.Size()), nil, true
 		}
+	}
+
+	if _, op := e.lookupVarBuiltin(inner); op != 0 {
+		return e.encodeVarBuiltin(op, inner.Pos(), t)
 	}
 
 	// Go function value (package func, method expression, generic inst, zero-capture FuncLit).

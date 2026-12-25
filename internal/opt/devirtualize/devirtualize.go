@@ -39,7 +39,7 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 			v := b.Value(vi)
 			switch v.Op() {
 			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect, goir.OpPreemptCheck,
-				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall, goir.OpPyCall:
+				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall:
 				return true
 			case goir.OpCall:
 				calleeSym := v.SymName()

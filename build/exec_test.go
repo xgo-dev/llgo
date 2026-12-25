@@ -26,6 +26,7 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 		LDFlags:    []string{"-X", "example.com/dep.Version=1.2"},
 		CacheDir:   "/tmp/cache",
 		DebugTrace: "/tmp/trace.json",
+		TrimPath:   true,
 		DebugInfo:  true,
 		Jobs:       4,
 	}, []string{"./cmd/demo"})
@@ -42,6 +43,7 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 		"-ldflags=-X example.com/dep.Version=1.2",
 		"-cache-dir=/tmp/cache",
 		"-debug-trace=/tmp/trace.json",
+		"-trimpath",
 		"-g",
 		"-j=4",
 		"./cmd/demo",

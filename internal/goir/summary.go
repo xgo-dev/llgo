@@ -577,8 +577,6 @@ func FuncBodyHash(f Func) [32]byte {
 	writeStr(f.rec.wasmImportMod)
 	writeStr(f.rec.wasmImportName)
 	writeStr(f.rec.wasmExportName)
-	writeStr(f.rec.section)
-	writeStr(f.rec.interrupt)
 	writeU64(uint64(len(f.rec.retSlots)))
 	for _, slot := range f.rec.retSlots {
 		writeU32(uint32(slot))

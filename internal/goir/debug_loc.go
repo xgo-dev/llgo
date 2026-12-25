@@ -244,6 +244,8 @@ func (b *pkgBuilder) resolvePos(pos token.Pos) SrcLoc {
 		// //line :N directives clear the filename while setting a positive line;
 		// Go reports these locations with file "??" (e.g. test/fixedbugs/issue22662.go).
 		fname = "??"
+	} else {
+		fname = applyTrimPath(fname, b.cfg.TrimPath)
 	}
 	fidx := b.pkg.InternSrcFile(fname)
 	if fidx == 0 {

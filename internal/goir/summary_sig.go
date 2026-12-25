@@ -410,7 +410,7 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 			return true
 		}
 		return !v.HasFlag(FlagNonBlock)
-	case OpPyCall, OpIntrinsic:
+	case OpIntrinsic:
 		return true
 	case OpCall:
 		return isDirectPanicSym(v.SymName())

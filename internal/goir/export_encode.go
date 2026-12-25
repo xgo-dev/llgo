@@ -7,7 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 2}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 3}
 
 // EncodeExportedBodies encodes a compact, self-contained binary snapshot of
 // pkg's cross-package Stage 4 surface: full SSA bodies for symbols in

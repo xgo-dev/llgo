@@ -56,9 +56,7 @@ type Global struct {
 	External  bool // True for foreign C./stdcall. or linker-script variables (declared externally)
 	Internal  bool // Synthetic static backing global (LinkInternal, VisHidden)
 	Align     int32
-	Section   string // Optional custom object section (//llgo:section <name>)
-	Weak      bool   // Weak linkage (//llgo:weak)
-	Volatile  bool   // Default volatile MMIO accesses (//llgo:volatile)
+	Weak      bool // Weak linkage (//llgointernal:weak)
 	data      []byte
 	relocs    []GlobalReloc
 }

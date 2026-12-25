@@ -335,7 +335,7 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	}
 	origSym := sym
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
-		if callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
+		if callee.IsDefined() && !callee.IsWeak() {
 			sym = sym + "$go"
 		} else {
 			return fl.lowerCCall(v, sym, callee.Sig().CallConv())

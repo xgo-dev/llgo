@@ -149,6 +149,9 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if cfg.DebugTrace != "" {
 		args = append(args, "-debug-trace="+cfg.DebugTrace)
 	}
+	if cfg.TrimPath {
+		args = append(args, "-trimpath")
+	}
 	if cfg.DebugInfo {
 		args = append(args, "-g")
 	}

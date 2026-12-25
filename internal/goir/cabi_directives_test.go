@@ -14,7 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-func TestGoIR_StdcallExportSectionAlignExternalVarAndCallbacks(t *testing.T) {
+func TestGoIR_StdcallExportExternalVarAndCallbacks(t *testing.T) {
 	src := `package cabipkg
 
 //llgo:stdcall
@@ -26,15 +26,10 @@ func extStd(x int32) int32
 //go:linkname extCounter C.ext_counter
 var extCounter int32
 
-//llgo:section .custom_data
-//llgo:align 64
-var customBuf [16]byte
-
 //export WinExported
 //llgo:stdcall
-//llgo:section .win_text
 func WinExported(x int32) int32 {
-	return extStd(x) + extCounter + int32(customBuf[0])
+	return extStd(x) + extCounter
 }
 
 func helperGo(x int32) int32 { return x + 1 }
@@ -62,9 +57,6 @@ func MakeCallbacks() (WinCb, WinCb) {
 	if winExp.Sig().CallConv() != directive.CallConvStdcall {
 		t.Fatalf("WinExported CallConv = %v, want stdcall", winExp.Sig().CallConv())
 	}
-	if winExp.Section() != ".win_text" {
-		t.Fatalf("WinExported Section = %q, want .win_text", winExp.Section())
-	}
 
 	// Verify OpForeignCall target keeps stdcall. prefix.
 	foundStdCall := false
@@ -81,25 +73,19 @@ func MakeCallbacks() (WinCb, WinCb) {
 		t.Fatalf("expected OpForeignCall stdcall.WinExternal in WinExported:\n%s", winExp.String())
 	}
 
-	// Verify external C var has External: true and customBuf has Section & Align.
-	var gotExt, gotBuf bool
+	// Verify external C var has External: true.
+	var gotExt bool
 	for gi := range pkg.NumGlobals() {
 		g := pkg.Global(gi)
-		switch g.Sym {
-		case "ext_counter":
+		if g.Sym == "ext_counter" {
 			gotExt = true
 			if !g.External {
 				t.Fatalf("ext_counter expected External=true, got %+v", g)
 			}
-		case "example.com/cabipkg.customBuf":
-			gotBuf = true
-			if g.External || g.Section != ".custom_data" || g.Align != 64 {
-				t.Fatalf("customBuf got %+v, want External=false Section=.custom_data Align=64", g)
-			}
 		}
 	}
-	if !gotExt || !gotBuf {
-		t.Fatalf("missing expected globals: gotExt=%v gotBuf=%v", gotExt, gotBuf)
+	if !gotExt {
+		t.Fatal("missing expected external global ext_counter")
 	}
 
 	// Verify MakeCallbacks emits OpConvert -> native stdcall type for both Go func and FuncLit.

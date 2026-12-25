@@ -200,7 +200,7 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 // TestDirectiveAndLinknameAuditAllTargets enforces that EVERY embedded overlay
 // file across all 3 overlaid packages, all target OS/arch pairs, and Go 1.24-1.27:
 //  1. Passes directive.ParseFile with ZERO diagnostics (catching invalid llgo.* targets).
-//  2. Uses ZERO libc C.* calls on Linux (direct llgo.syscall only, except explicit
+//  2. Uses ZERO libc C.* calls on Linux (direct llgointernal.syscall only, except explicit
 //     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_dwarf.go
 //     Itanium _Unwind_*), Windows (stdcall.* only), and Wasm (//go:wasmimport only).
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
@@ -284,7 +284,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 							continue
 						}
 						switch d.LinkOrigin {
-						case directive.LinkOriginLLGo:
+						case directive.LinkOriginLLGoInternal:
 							if d.Builtin == directive.BuiltinSyscall {
 								sawSyscall = true
 							}
@@ -323,7 +323,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 				}
 			}
 			if tc.wantSyscall && !sawSyscall {
-				t.Fatalf("%s/%s go1.%d: expected direct llgo.syscall linkname", tc.goos, tc.goarch, minor)
+				t.Fatalf("%s/%s go1.%d: expected direct llgointernal.syscall linkname", tc.goos, tc.goarch, minor)
 			}
 			if tc.wantStdcall && !sawStdcall {
 				t.Fatalf("%s/%s go1.%d: expected direct stdcall.* linkname", tc.goos, tc.goarch, minor)

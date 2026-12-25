@@ -5,7 +5,7 @@ package runtime
 import "unsafe"
 
 // Linux zero-libc POSIX signal and ITIMER_PROF primitives using 100% direct
-// Linux kernel syscalls via rawSyscall5 (llgo.syscall).
+// Linux kernel syscalls via rawSyscall5 (llgointernal.syscall).
 
 const (
 	osSigSARestart int32 = 0x10000000

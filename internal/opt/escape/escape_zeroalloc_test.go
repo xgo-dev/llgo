@@ -470,7 +470,7 @@ func TestNoEscapeForeignIntrinsicAndRuntimeNoSplitSuspendSkip(t *testing.T) {
 	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
 	uintptrT := pkg.AddBasicType(goir.TypeUintptr)
 
-	symSys := pkg.InternSymbol("llgo.syscall")
+	symSys := pkg.InternSymbol("llgointernal.syscall")
 	symCNoEsc := pkg.InternSymbol("c_noesc_out")
 	symCEsc := pkg.InternSymbol("c_esc_out")
 	symSusp := pkg.InternSymbol("runtime.maySuspendCallee")
@@ -543,7 +543,7 @@ func TestNoEscapeForeignIntrinsicAndRuntimeNoSplitSuspendSkip(t *testing.T) {
 }
 
 func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
-	// 1. Intrinsics (unsafe.Slice, llgo.syscall, llgo.asm, llvm.memcpy) prevent UAF stack promotion
+	// 1. Intrinsics (unsafe.Slice, llgointernal.syscall, llvm.memcpy) prevent UAF stack promotion
 	//    and prevent zero-copy FlagDStack on []byte(s).
 	p := goir.NewPackage("example.com/escintr", 8, 8)
 	i64 := p.AddBasicType(goir.TypeInt64)
@@ -566,13 +566,9 @@ func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
 
 	aSys, m3 := b0.AddMemOp(goir.OpAlloc, m2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
 	aSysID := aSys[0].Arg(0).ID()
-	_, m4 := b0.AddMemOp(goir.OpIntrinsic, m3.ID(), 0, p.AddSymbol("llgo.syscall"), 0, []goir.TypeID{i64}, aSys[0].ID())
+	_, m4 := b0.AddMemOp(goir.OpIntrinsic, m3.ID(), 0, p.AddSymbol("llgointernal.syscall"), 0, []goir.TypeID{i64}, aSys[0].ID())
 
-	aAsm, m5 := b0.AddMemOp(goir.OpHeapAlloc, m4.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
-	aAsmID := aAsm[0].Arg(0).ID()
-	_, m6 := b0.AddMemOp(goir.OpIntrinsic, m5.ID(), 0, p.AddSymbol("llgo.asm"), 0, nil, aAsm[0].ID())
-
-	aMem, m7 := b0.AddMemOp(goir.OpAlloc, m6.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aMem, m7 := b0.AddMemOp(goir.OpAlloc, m4.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
 	aMemID := aMem[0].Arg(0).ID()
 	symMemcpy := p.AddSymbol("llvm.memcpy.p0.p0.i64")
 	_, m8 := b0.AddMemOp(goir.OpLLVMIntrinsic, m7.ID(), 0, symMemcpy, 0, nil, fb.Param(0), aMem[0].ID(), c8.ID())
@@ -624,7 +620,7 @@ func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		id   ssa.ValueID
-	}{{"unsafe.Slice", aSliceID}, {"llgo.syscall", aSysID}, {"llgo.asm", aAsmID}, {"llvm.memcpy", aMemID}} {
+	}{{"unsafe.Slice", aSliceID}, {"llgointernal.syscall", aSysID}, {"llvm.memcpy", aMemID}} {
 		if got := fn.Value(tc.id).Op(); got != goir.OpHeapAlloc {
 			t.Fatalf("%s arg must remain OpHeapAlloc, got %s", tc.name, got)
 		}

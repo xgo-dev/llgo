@@ -539,13 +539,9 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		fl.tupleResults[v.ID()] = []ssa.ValueID{rVal, nextPos}
 		return nil
 
-	case "llgo.syscall":
+	case "llgointernal.syscall":
 		e := fl.targetEmitter()
 		return e.LowerLinuxSyscall(v)
-	}
-
-	if handled, err := fl.tryLowerEmbeddedIntrinsic(v); handled || err != nil {
-		return err
 	}
 
 	if v.IsMemory() {

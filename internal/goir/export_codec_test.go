@@ -135,7 +135,7 @@ func TestExportedBodiesRejectsHugeCountInSmallBuffer(t *testing.T) {
 	// Construct a tiny snapshot with valid magic, empty pkgPath, widths (8, 8),
 	// and nTypes = 1<<20 to ensure DecodeExportedBodies rejects it against
 	// remaining input bytes before allocating slice backing storage.
-	buf := []byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 2}
+	buf := []byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 3}
 	buf = append(buf, 0, 8, 8) // empty pkgPath, wordSize=8, align=8
 	buf = binary.AppendUvarint(buf, 1<<20)
 	_, err := goir.DecodeExportedBodies(buf)

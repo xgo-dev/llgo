@@ -206,12 +206,12 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 				}
 				switch v.op {
 				case OpLoad:
-					if ai != 0 || v.flags&FlagVolatile != 0 || !typesIdentical(fl.b.pkg.Type(v.typeID), fl.b.pkg.Type(fl.slots[sid].elemType)) {
+					if ai != 0 || !typesIdentical(fl.b.pkg.Type(v.typeID), fl.b.pkg.Type(fl.slots[sid].elemType)) {
 						fl.slots[sid].promotable = false
 					}
 				case OpStore:
-					if ai != 0 || v.flags&FlagVolatile != 0 {
-						// Slot pointer stored as a value escapes or access is volatile.
+					if ai != 0 {
+						// Slot pointer stored as a value escapes.
 						fl.slots[sid].promotable = false
 					}
 				default:

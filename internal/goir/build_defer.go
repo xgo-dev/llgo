@@ -145,7 +145,7 @@ func hasSpecialLink(obj *types.Object) bool {
 		return false
 	}
 	ls, ok := obj.LinkSpec()
-	return ok && (ls.IsForeign() || ls.IsPython() || ls.IsLLVMIntrinsic() || ls.Builtin != 0)
+	return ok && (ls.IsForeign() || ls.IsLLVMIntrinsic() || ls.Builtin != 0)
 }
 
 func (fl *funcLowerer) lowerAsyncBuiltinArgs(name string, call *ast.CallExpr) []int {

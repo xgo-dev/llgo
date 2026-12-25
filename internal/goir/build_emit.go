@@ -513,14 +513,13 @@ func (fl *funcLowerer) emitLoad(tid TypeID, ptr int, pos token.Pos) int {
 		typeID: tid,
 		hasMem: true,
 		args:   []int{ptr},
-		flags:  fl.ptrAccessFlags(ptr),
 		pos:    pos,
 		slotID: -1,
 	})
 }
 
 func (fl *funcLowerer) emitStore(ptr, val int, pos token.Pos) {
-	fl.emitMemTuple(OpStore, 0, 0, 0, fl.ptrAccessFlags(ptr), nil, pos, ptr, val)
+	fl.emitMemTuple(OpStore, 0, 0, 0, 0, nil, pos, ptr, val)
 }
 
 func (fl *funcLowerer) emitGlobalAddr(v *gotypes.Var) int {

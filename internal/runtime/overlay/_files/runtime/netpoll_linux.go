@@ -6,7 +6,7 @@ import "unsafe"
 
 // Linux thread-safe edge-triggered epoll netpoll backend using 100% direct
 // Linux kernel syscalls (SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_pwait,
-// SYS_eventfd2, SYS_write via llgo.syscall; zero libc / zero C.* calls).
+// SYS_eventfd2, SYS_write via llgointernal.syscall; zero libc / zero C.* calls).
 
 const (
 	linuxEpollIn       uint32 = 0x00000001
