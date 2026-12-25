@@ -9,15 +9,15 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bitvec"
-	"github.com/xgo-dev/llgo/internal/dwarfgen"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/liveness"
-	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/dwarfgen"
+	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/staticdata"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
-	"github.com/xgo-dev/llgo/internal/staticdata"
 	"github.com/xgo-dev/llgo/target"
 )
 

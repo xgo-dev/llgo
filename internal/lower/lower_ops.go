@@ -7,7 +7,8 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/cabi"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -639,7 +640,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		cc := directive.CallConvCdecl
 		if strings.HasPrefix(sym, "stdcall.") {
 			cc = directive.CallConvStdcall
-		} else if callee := fl.pl.pkg.Func(stripCPrefix(sym)); callee.Valid() && callee.Sig().IsNativeFunc() {
+		} else if callee := fl.pl.pkg.Func(cabi.StripCPrefix(sym)); callee.Valid() && callee.Sig().IsNativeFunc() {
 			cc = callee.Sig().CallConv()
 		}
 		return fl.lowerCCall(v, sym, cc)

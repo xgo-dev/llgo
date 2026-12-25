@@ -9,9 +9,9 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/coro"
-	"github.com/xgo-dev/llgo/internal/escape"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/opt/escape"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )

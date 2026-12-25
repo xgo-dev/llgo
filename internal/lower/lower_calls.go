@@ -6,7 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -218,7 +218,8 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.bindSingleOrTuple(v, z)
 		return nil
 	}
-	if fl.tryLowerStdIntrinsicCall(v, sym) {
+	e := fl.targetEmitter()
+	if e.TryLowerStdIntrinsic(v, sym) {
 		return nil
 	}
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {

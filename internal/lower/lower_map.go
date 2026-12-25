@@ -5,7 +5,8 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -76,7 +77,7 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	var slots mapOpSlots
 	switch v.Op() {
 	case goir.OpMapMake:
-		if v.HasFlag(goir.FlagStackMap) && !isFreestandingOrWasmTarget(fl.pl.opts.Target) {
+		if v.HasFlag(goir.FlagStackMap) && !targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
 			slots.stackMap = allocSlot(fl.stackMapHdrSize(), fmt.Sprintf("stackmap_%d", v.ID()))
 			rttiSym := fl.pl.internStackMapHdrRTTI()
 			fl.registerRawStackRange(slots.stackMap, 0, rttiSym)

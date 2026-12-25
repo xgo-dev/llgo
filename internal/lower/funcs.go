@@ -9,33 +9,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/liveness"
+	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
-	"github.com/xgo-dev/llgo/target"
 )
 
 func isGenericInstSym(sym string) bool {
 	i := strings.IndexByte(sym, '[')
 	return i >= 0 && strings.IndexByte(sym[i+1:], ']') >= 0
-}
-
-func isWasmTarget(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	if spec.IsWasm() {
-		return true
-	}
-	return spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
-		spec.GOOS == "wasip1" || spec.GOOS == "js" ||
-		strings.HasPrefix(strings.ToLower(spec.Triple), "wasm")
-}
-
-func isFreestandingOrWasmTarget(spec *target.Spec) bool {
-	if isWasmTarget(spec) {
-		return true
-	}
-	return spec != nil && (spec.GOOS == "none" || spec.GOOS == "baremetal")
 }
 
 type pkgLowerer struct {
@@ -318,7 +299,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize
 		}
 	}
-	if isWasmTarget(pl.opts.Target) {
+	if targetlower.IsWasm(pl.opts.Target) {
 		if fn.IsDefined() && fn.WasmExportName() != "" {
 			spec.Platform.WasmExportName = fn.WasmExportName()
 		} else if fn.IsDecl() && fn.WasmImportMod() != "" && fn.WasmImportName() != "" {
@@ -599,6 +580,29 @@ func (fl *funcLowerer) emitTLSLoad(blk ssa.BlockID) ssa.ValueID {
 	fl.blockTLS[blk] = id
 	fl.meta.tlsCalls = append(fl.meta.tlsCalls, id)
 	return id
+}
+
+func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
+	return targetlower.Emitter{
+		Target:         fl.pl.opts.Target,
+		WordSize:       fl.tl.wordSize,
+		GoFnSym:        fl.goFn.Sym(),
+		LIRFn:          fl.lirFn,
+		CurBlk:         fl.curBlk,
+		I1T:            fl.tl.i1T,
+		I8T:            fl.tl.i8T,
+		I16T:           fl.tl.i16T,
+		I32T:           fl.tl.i32T,
+		I64T:           fl.tl.i64T,
+		WordT:          fl.tl.wordT,
+		F32T:           fl.tl.f32T,
+		F64T:           fl.tl.f64T,
+		GetVal:         fl.getVal,
+		Bind:           fl.bindSingleOrTuple,
+		CoerceToWord:   fl.coerceToWord,
+		DataResultType: fl.dataResultTypes,
+		LowerSSAType:   fl.tl.lowerSSAType,
+	}
 }
 
 func (fl *funcLowerer) getVal(goID ssa.ValueID) ssa.ValueID {

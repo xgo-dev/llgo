@@ -73,7 +73,7 @@ jobs:
           FORMAL_PKGS=(
             ./internal/goir
             ./internal/lir
-            ./internal/liveness
+            ./internal/lower/liveness
             ./internal/ipa
             ./internal/dag
             ./internal/lower

@@ -683,7 +683,7 @@ func readAsmHeaders(node *packages.GraphNode, goTC *toolchain.GoToolchain, overl
 		}
 	}
 	// GOROOT standard assembly headers fill in any names not overridden locally.
-	headers = readGorootAsmHeaders(goTC, headers)
+	headers = plan9asm.ReadGorootAsmHeaders(goTC, headers)
 	if len(headers) == 0 {
 		return nil
 	}

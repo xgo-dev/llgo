@@ -568,9 +568,9 @@ func (d *Driver) compileStage12Package(
 	var asmGoAsmH string
 	var asmSymAliases map[string]string
 	if len(node.AsmFiles) > 0 {
-		asmSigs = extractPlan9AsmSigs(pkgPath, astFiles, fileDirs, info, spec)
-		asmGoAsmH = generatePlan9GoAsmH(tpkg)
-		asmSymAliases = extractPlan9SymAliases(fileDirs)
+		asmSigs = plan9asm.ExtractSigs(pkgPath, astFiles, fileDirs, info, spec)
+		asmGoAsmH = plan9asm.GenerateGoAsmHeader(tpkg)
+		asmSymAliases = plan9asm.ExtractSymAliases(fileDirs)
 	}
 
 	l1 := &l1Entry{
