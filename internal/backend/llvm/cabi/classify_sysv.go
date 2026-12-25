@@ -1,5 +1,36 @@
 package cabi
 
+import "github.com/xgo-dev/llgo/internal/lir"
+
+type sysvAMD64Classifier struct{}
+
+func (sysvAMD64Classifier) Name() string { return "sysv-amd64" }
+
+func (sysvAMD64Classifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilySysVAMD64
+}
+
+func (sysvAMD64Classifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	return standardScalarExt(kind, sign)
+}
+
+func (sysvAMD64Classifier) ClassifyReturn(_ Target, ty Type) RetPlan {
+	return classifySysVAMD64Return(ty)
+}
+
+func (sysvAMD64Classifier) NewState(_ Target, hasSRet bool) CallState {
+	st := newSysVRegState(hasSRet)
+	return &st
+}
+
+func (sysvAMD64Classifier) ClassifyParam(_ Target, ty Type, state CallState) ParamPlan {
+	var regs *sysvRegState
+	if state != nil {
+		regs, _ = state.(*sysvRegState)
+	}
+	return classifySysVAMD64Param(ty, regs)
+}
+
 type sysvClass uint8
 
 const (
@@ -191,7 +222,7 @@ func classifySysVAMD64Param(ty Type, regs *sysvRegState) ParamPlan {
 	return base
 }
 
-func accountSysVDirectScalar(ty Type, regs *sysvRegState) {
+func (regs *sysvRegState) AccountDirectScalar(ty Type) {
 	if regs == nil {
 		return
 	}

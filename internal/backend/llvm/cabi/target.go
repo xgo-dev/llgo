@@ -8,7 +8,6 @@
 package cabi
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -182,63 +181,10 @@ func (e ExtAttr) LLVMString() string {
 
 // ScalarExtAttr derives the target-specific LLVM signext/zeroext attribute for
 // a scalar C ABI parameter or return value from its physical kind and semantic
-// signedness, matching Clang's target ABI rules:
-//   - Apple ARM64 (Darwin PCS): signext/zeroext for i8/i16, zeroext for i1.
-//   - Linux/Windows AAPCS64: no signext/zeroext on narrow scalars.
-//   - Win64 (x86_64-windows): zeroext for i1 only; no signext/zeroext on i8/i16.
-//   - SysV AMD64, x86-32, ARM32, Wasm: signext/zeroext for i8/i16, zeroext for i1.
-//   - RISC-V64 (LP64/LP64D): signext/zeroext for i8/i16, zeroext for i1, and
-//     signext for all 32-bit integers (both signed and unsigned).
+// signedness via the matching Classifier in DefaultRegistry.
 func ScalarExtAttr(t Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
-	switch kind {
-	case lir.PhysI1:
-		if t.Family == FamilyAAPCS64 && !t.IsDarwin {
-			return ExtNone
-		}
-		return ExtZeroExt
-
-	case lir.PhysI8, lir.PhysI16:
-		if t.Family == FamilyWin64 {
-			return ExtNone
-		}
-		if t.Family == FamilyAAPCS64 && !t.IsDarwin {
-			return ExtNone
-		}
-		switch sign {
-		case lir.SignSigned:
-			return ExtSignExt
-		case lir.SignUnsigned:
-			return ExtZeroExt
-		default:
-			return ExtNone
-		}
-
-	case lir.PhysI32:
-		if t.Family == FamilyRISCV64 {
-			return ExtSignExt
-		}
-		return ExtNone
-
-	default:
-		return ExtNone
+	if clf, ok := defaultRegistry.LookupClassifier(t, lir.CCC); ok {
+		return clf.ScalarExt(t, kind, sign)
 	}
-}
-
-// LLVMCallConv translates a lir.CallConv to its LLVM IR calling convention
-// keyword for target t. On Windows 386, CCStdcall emits x86_stdcallcc; on
-// 64-bit Windows (Win64 / ARM64), stdcall aliases the default C convention.
-func LLVMCallConv(t Target, cc lir.CallConv) (string, error) {
-	switch cc {
-	case lir.CCGo, lir.CCC, lir.CCWasm:
-		return "", nil
-	case lir.CCStdcall:
-		if t.Family == FamilyX86_32 {
-			return "x86_stdcallcc", nil
-		}
-		return "", nil
-	case lir.CCPreserveMost:
-		return "preserve_mostcc", nil
-	default:
-		return "", fmt.Errorf("cabi: unknown lir.CallConv %d", cc)
-	}
+	return standardScalarExt(kind, sign)
 }

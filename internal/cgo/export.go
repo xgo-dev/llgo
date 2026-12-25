@@ -56,8 +56,8 @@ func validateExportDirective(
 	cc := directive.CallConvCdecl
 	if fd != nil {
 		for _, nd := range fd.ForNode(fn) {
-			if nd.Kind == directive.KindLLGoStdcall {
-				cc = directive.CallConvStdcall
+			if dirCC, ok := directive.CallConvFromDirectiveKind(nd.Kind); ok {
+				cc = dirCC
 			}
 		}
 	}
@@ -258,8 +258,8 @@ func emitExportHeader(spec *target.Spec, pa *PackageAnalysis) []byte {
 			}
 		}
 		ccAttr := ""
-		if ef.CallConv == directive.CallConvStdcall {
-			ccAttr = "__stdcall "
+		if attr := ef.CallConv.CAttr(); attr != "" {
+			ccAttr = attr + " "
 		}
 		fmt.Fprintf(&b, "extern %s %s%s(%s);\n", retType, ccAttr, ef.ExportName, strings.Join(cparams, ", "))
 	}

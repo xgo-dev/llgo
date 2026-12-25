@@ -385,15 +385,6 @@ func llvmTLSModel(m lir.TLSModel) string {
 	}
 }
 
-func llvmCallConv(cc lir.CallConv) (string, error) {
-	switch cc {
-	case lir.CCGo, lir.CCC, lir.CCWasm:
-		return "", nil
-	case lir.CCStdcall:
-		return "x86_stdcallcc", nil
-	case lir.CCPreserveMost:
-		return "preserve_mostcc", nil
-	default:
-		return "", fmt.Errorf("unknown lir.CallConv %d", cc)
-	}
+func (e *emitter) llvmCallConv(cc lir.CallConv) (string, error) {
+	return e.cabiReg.LLVMCallConv(e.cabiTarget, cc)
 }

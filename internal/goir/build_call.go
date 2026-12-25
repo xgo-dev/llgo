@@ -346,10 +346,7 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 				// bodyless native declaration exists so Stage 6 lowers the call with
 				// the target C/stdcall ABI.
 				if fn.Pkg() != fl.b.rawPkg && !fl.b.pkg.Func(sym).Valid() {
-					cc := directive.CallConvCdecl
-					if ls.Origin == directive.LinkOriginStdcall {
-						cc = directive.CallConvStdcall
-					}
+					cc, _ := directive.CallConvFromLinkOrigin(ls.Origin)
 					declSig := fl.b.types.lowerFuncSig(sig, cc, false, ls.Variadic)
 					fb := fl.b.pkg.NewFuncBuilder(sym, declSig)
 					fl.b.pkg.AddFunc(fb)

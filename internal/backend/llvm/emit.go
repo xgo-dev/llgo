@@ -16,6 +16,13 @@ import (
 // LLVM 22 textual IR (including DWARF debug metadata when opts.DebugInfo &&
 // cgu.Debug != nil) with zero external toolchain dependencies.
 func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
+	return EmitIRWithCABIRegistry(cgu, opts, nil)
+}
+
+// EmitIRWithCABIRegistry validates cgu and emits LLVM IR using reg (or
+// cabi.DefaultRegistry() when reg is nil) for C ABI classification and LLVM
+// calling-convention keyword resolution.
+func EmitIRWithCABIRegistry(cgu *lir.CGU, opts backend.Options, reg *cabi.Registry) (string, error) {
 	if cgu == nil {
 		return "", fmt.Errorf("llvm: nil CGU")
 	}
@@ -26,7 +33,7 @@ func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return emitModuleIR(cgu, rt, opts, false)
+	return emitModuleIR(cgu, rt, opts, false, reg)
 }
 
 type autoFuncDecl struct {
@@ -48,6 +55,7 @@ type emitter struct {
 	cgu             *lir.CGU
 	rt              resolvedTarget
 	cabiTarget      cabi.Target
+	cabiReg         *cabi.Registry
 	opts            backend.Options
 	legacyNoCapture bool
 
@@ -70,11 +78,15 @@ type emitter struct {
 	out strings.Builder
 }
 
-func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool) (string, error) {
+func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool, cabiReg *cabi.Registry) (string, error) {
+	if cabiReg == nil {
+		cabiReg = cabi.DefaultRegistry()
+	}
 	e := &emitter{
 		cgu:             cgu,
 		rt:              rt,
 		cabiTarget:      resolveCABITarget(opts.Target, rt),
+		cabiReg:         cabiReg,
 		opts:            opts,
 		legacyNoCapture: legacyNoCapture,
 		typeCache:       make([]string, cgu.NumTypes()),
@@ -261,18 +273,15 @@ func (e *emitter) prescanModule() error {
 }
 
 func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
-	cc := lir.CallConv(v.AuxInt)
 	callSig, hasCallSig := fn.CallSig(v.ID)
-	if hasCallSig && callSig.CallConv != lir.CCGo {
-		cc = callSig.CallConv
-	}
-	if _, err := llvmCallConv(cc); err != nil {
+	cc := e.resolveCallConv(v, callSig, hasCallSig, false)
+	if _, err := e.llvmCallConv(cc); err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
 
-	if cabi.NeedsCABI(cc) {
+	if e.cabiReg.NeedsCABI(cc) {
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, false)
-		plan, err := cabi.ComputePlan(e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 		}
@@ -449,7 +458,7 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
 		e.emitCABIAutoFuncDecl(sym, decl.cabiPlan)
 		return nil
 	}
-	cc, err := llvmCallConv(decl.callConv)
+	cc, err := e.llvmCallConv(decl.callConv)
 	if err != nil {
 		return fmt.Errorf("llvm: auto-declared func %q: %w", sym, err)
 	}

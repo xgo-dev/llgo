@@ -48,7 +48,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		if err != nil {
 			return err
 		}
-		cc, err = llvmCallConv(fn.Spec.Sig.CallConv)
+		cc, err = e.llvmCallConv(fn.Spec.Sig.CallConv)
 		if err != nil {
 			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 		}

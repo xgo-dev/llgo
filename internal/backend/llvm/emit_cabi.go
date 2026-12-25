@@ -27,14 +27,27 @@ func resolveCABITarget(spec *target.Spec, rt resolvedTarget) cabi.Target {
 	return cabi.ResolveTarget(&eff, rt.addrSize)
 }
 
+func (e *emitter) resolveCallConv(v *lir.Value, callSig lir.FuncSig, hasCallSig, checkAutoDecl bool) lir.CallConv {
+	cc := lir.CallConv(v.AuxInt)
+	if hasCallSig && callSig.CallConv != lir.CCGo {
+		return callSig.CallConv
+	}
+	if checkAutoDecl && cc == lir.CCGo {
+		if decl := e.autoFuncs[v.AuxSym]; decl != nil {
+			return decl.callConv
+		}
+	}
+	return cc
+}
+
 func (e *emitter) cabiPlanForFunc(fn *lir.Func) (*cabi.Plan, error) {
-	if fn == nil || !cabi.NeedsCABI(fn.Spec.Sig.CallConv) {
+	if fn == nil || !e.cabiReg.NeedsCABI(fn.Spec.Sig.CallConv) {
 		return nil, nil
 	}
 	if plan, ok := e.funcCABIPlans[fn.Spec.Sym]; ok {
 		return plan, nil
 	}
-	plan, err := cabi.ComputePlan(e.cabiTarget, e.cgu, fn.Spec.Sig, e.legacyNoCapture)
+	plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, fn.Spec.Sig, e.legacyNoCapture)
 	if err != nil {
 		return nil, fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}
@@ -93,13 +106,8 @@ func (e *emitter) cabiPlanForCall(fn *lir.Func, v *lir.Value) (*cabi.Plan, error
 			return e.cabiPlanForFunc(callee)
 		}
 		callSig, hasCallSig := fn.CallSig(v.ID)
-		cc := lir.CallConv(v.AuxInt)
-		if hasCallSig && callSig.CallConv != lir.CCGo {
-			cc = callSig.CallConv
-		} else if decl := e.autoFuncs[v.AuxSym]; decl != nil && cc == lir.CCGo {
-			cc = decl.callConv
-		}
-		if !cabi.NeedsCABI(cc) {
+		cc := e.resolveCallConv(v, callSig, hasCallSig, true)
+		if !e.cabiReg.NeedsCABI(cc) {
 			return nil, nil
 		}
 		if decl := e.autoFuncs[v.AuxSym]; decl != nil {
@@ -111,19 +119,16 @@ func (e *emitter) cabiPlanForCall(fn *lir.Func, v *lir.Value) (*cabi.Plan, error
 			}
 		}
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, false)
-		return cabi.ComputePlan(e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
 
 	case lir.OpCallIndirect:
 		callSig, hasCallSig := fn.CallSig(v.ID)
-		cc := lir.CallConv(v.AuxInt)
-		if cc == lir.CCGo && hasCallSig {
-			cc = callSig.CallConv
-		}
-		if !cabi.NeedsCABI(cc) {
+		cc := e.resolveCallConv(v, callSig, hasCallSig, false)
+		if !e.cabiReg.NeedsCABI(cc) {
 			return nil, nil
 		}
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, true)
-		return cabi.ComputePlan(e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
 	}
 	return nil, nil
 }

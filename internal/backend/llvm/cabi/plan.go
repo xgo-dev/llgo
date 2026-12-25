@@ -7,12 +7,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-// NeedsCABI reports whether cc requires target C ABI classification and
-// marshaling. CCGo, CCPreserveMost, and CCWasm bypass C ABI lowering.
-func NeedsCABI(cc lir.CallConv) bool {
-	return cc == lir.CCC || cc == lir.CCStdcall
-}
-
 // PassKind describes how one logical C ABI parameter maps to LLVM IR.
 type PassKind uint8
 
@@ -105,14 +99,15 @@ func (r RetPlan) NeedsPostCallUnmarshal() bool {
 // across function declarations, definitions, direct calls/invokes, indirect
 // calls/invokes, and variadic calls.
 type Plan struct {
-	Target       Target
-	CallConv     lir.CallConv
-	LLVMCallConv string
-	Variadic     bool
-	Ret          RetPlan
-	Params       []ParamPlan  // 1:1 with lir.FuncSig.Params
-	LLVMParams   []LLVMParam  // Physical LLVM parameter list (fixed prefix when Variadic)
-	Pieces       []ParamPiece // 1:1 with LLVMParams
+	Target         Target
+	CallConv       lir.CallConv
+	LLVMCallConv   string
+	ClassifierName string
+	Variadic       bool
+	Ret            RetPlan
+	Params         []ParamPlan  // 1:1 with lir.FuncSig.Params
+	LLVMParams     []LLVMParam  // Physical LLVM parameter list (fixed prefix when Variadic)
+	Pieces         []ParamPiece // 1:1 with LLVMParams
 }
 
 // ParamForLIRIndex returns the ParamPlan for 0-based LIR parameter index idx.
@@ -244,75 +239,37 @@ func formatNonABIAttrs(attr lir.ParamAttr, legacyNoCapture bool) []string {
 	return parts
 }
 
-func classifyReturnType(t Target, ty Type) RetPlan {
+func classifyReturnType(clf Classifier, t Target, ty Type) RetPlan {
 	if ty.Kind == KindVoid || ty.Size == 0 {
 		return RetPlan{Kind: RetVoid, LLVMRetTypeStr: "void"}
 	}
 	if ty.Kind == KindInt || ty.Kind == KindFloat || ty.Kind == KindPtr || ty.Kind == KindVector {
 		return RetPlan{
 			Kind:  RetDirect,
-			Ext:   ScalarExtAttr(t, ty.PhysKind, ty.Sign),
+			Ext:   clf.ScalarExt(t, ty.PhysKind, ty.Sign),
 			Size:  ty.Size,
 			Align: max(ty.Align, 1),
 		}
 	}
-	switch t.Family {
-	case FamilySysVAMD64:
-		return classifySysVAMD64Return(ty)
-	case FamilyAAPCS64:
-		return classifyAAPCS64Return(ty)
-	case FamilyWin64:
-		return classifyWin64Return(ty)
-	case FamilyX86_32:
-		return classifyX86_32Return(t, ty)
-	case FamilyARM32:
-		return classifyARM32Return(t, ty)
-	case FamilyRISCV32:
-		return classifyRISCV32Return(ty)
-	case FamilyRISCV64:
-		return classifyRISCV64Return(t, ty)
-	case FamilyWasm:
-		return classifyWasmReturn(ty)
-	default:
-		return RetPlan{Kind: RetSRet, Size: ty.Size, Align: max(ty.Align, 1)}
-	}
+	return clf.ClassifyReturn(t, ty)
 }
 
-func classifyParamType(t Target, ty Type, sysvRegs *sysvRegState) ParamPlan {
+func classifyParamType(clf Classifier, t Target, ty Type, state CallState) ParamPlan {
 	if ty.Kind == KindVoid || ty.Size == 0 {
 		return ParamPlan{Kind: PassIgnore}
 	}
 	if ty.Kind == KindInt || ty.Kind == KindFloat || ty.Kind == KindPtr || ty.Kind == KindVector {
-		if t.Family == FamilySysVAMD64 {
-			accountSysVDirectScalar(ty, sysvRegs)
+		if state != nil {
+			state.AccountDirectScalar(ty)
 		}
 		return ParamPlan{
 			Kind:  PassDirect,
-			Ext:   ScalarExtAttr(t, ty.PhysKind, ty.Sign),
+			Ext:   clf.ScalarExt(t, ty.PhysKind, ty.Sign),
 			Size:  ty.Size,
 			Align: max(ty.Align, 1),
 		}
 	}
-	switch t.Family {
-	case FamilySysVAMD64:
-		return classifySysVAMD64Param(ty, sysvRegs)
-	case FamilyAAPCS64:
-		return classifyAAPCS64Param(ty)
-	case FamilyWin64:
-		return classifyWin64Param(ty)
-	case FamilyX86_32:
-		return classifyX86_32Param(ty)
-	case FamilyARM32:
-		return classifyARM32Param(t, ty)
-	case FamilyRISCV32:
-		return classifyRISCV32Param(ty)
-	case FamilyRISCV64:
-		return classifyRISCV64Param(t, ty)
-	case FamilyWasm:
-		return classifyWasmParam(ty)
-	default:
-		return ParamPlan{Kind: PassByVal, Size: ty.Size, Align: max(ty.Align, 1)}
-	}
+	return clf.ClassifyParam(t, ty, state)
 }
 
 func formatCoercedRetType(cts []CoerceType) string {
@@ -334,22 +291,33 @@ func formatCoercedRetType(cts []CoerceType) string {
 	return sb.String()
 }
 
-// ComputePlan computes the complete target C ABI plan for sig on target t.
+// ComputePlan computes the complete target C ABI plan for sig on target t
+// using DefaultRegistry.
 func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) (*Plan, error) {
-	if t.Family == FamilyUnsupported {
-		return nil, fmt.Errorf("cabi: unsupported C ABI target %q (%s/%s)", t.Triple, t.GOOS, t.GOARCH)
-	}
-	llvmCC, err := LLVMCallConv(t, sig.CallConv)
+	return ComputePlanWithRegistry(defaultRegistry, t, cgu, sig, legacyNoCapture)
+}
+
+// ComputePlanWithRegistry computes the complete target C ABI plan for sig on
+// target t by looking up the LLVM calling-convention rule and matching
+// Classifier in reg (defaulting to DefaultRegistry when reg is nil).
+func ComputePlanWithRegistry(reg *Registry, t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) (*Plan, error) {
+	reg = reg.effective()
+	llvmCC, err := reg.LLVMCallConv(t, sig.CallConv)
 	if err != nil {
 		return nil, err
 	}
+	clf, ok := reg.LookupClassifier(t, sig.CallConv)
+	if !ok {
+		return nil, fmt.Errorf("cabi: unsupported C ABI target %q (%s/%s) for callconv %s", t.Triple, t.GOOS, t.GOARCH, sig.CallConv)
+	}
 
 	plan := &Plan{
-		Target:       t,
-		CallConv:     sig.CallConv,
-		LLVMCallConv: llvmCC,
-		Variadic:     sig.Variadic,
-		Params:       make([]ParamPlan, len(sig.Params)),
+		Target:         t,
+		CallConv:       sig.CallConv,
+		LLVMCallConv:   llvmCC,
+		ClassifierName: clf.Name(),
+		Variadic:       sig.Variadic,
+		Params:         make([]ParamPlan, len(sig.Params)),
 	}
 
 	appendLLVMParam := func(lp LLVMParam) {
@@ -414,7 +382,7 @@ func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) 
 	} else if len(sig.Results) == 1 {
 		rs := sig.ResultSpecAt(0)
 		rt := FromLIRType(cgu, rs.EffectiveType(), rs.Sign)
-		rp := classifyReturnType(t, rt)
+		rp := classifyReturnType(clf, t, rt)
 		rp.ResultOffsets = []int64{0}
 		switch rp.Kind {
 		case RetVoid:
@@ -451,7 +419,7 @@ func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) 
 		plan.Ret = rp
 	} else {
 		tupTy, offs := PackResultTuple(cgu, sig)
-		rp := classifyReturnType(t, tupTy)
+		rp := classifyReturnType(clf, t, tupTy)
 		rp.ResultOffsets = offs
 		switch rp.Kind {
 		case RetVoid:
@@ -484,7 +452,7 @@ func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) 
 	}
 
 	// 2. Classify each user LIR parameter (fixed prefix when Variadic).
-	sysvRegs := newSysVRegState(plan.Ret.Kind == RetSRet)
+	callState := clf.NewState(t, plan.Ret.Kind == RetSRet)
 	startIdx := 0
 	if hasLIRSRet {
 		startIdx = 1
@@ -505,7 +473,7 @@ func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) 
 			ty = FromLIRType(cgu, ps.TypeID, ps.Sign)
 		}
 
-		pp := classifyParamType(t, ty, &sysvRegs)
+		pp := classifyParamType(clf, t, ty, callState)
 		pp.LIRParamIdx = i
 		pp.SourceArgIdx = userArgNum
 		pp.LLVMStart = len(plan.LLVMParams)
@@ -598,10 +566,17 @@ func ComputePlan(t Target, cgu *lir.CGU, sig lir.FuncSig, legacyNoCapture bool) 
 }
 
 // ClassifyVariadicArg classifies one extra actual argument passed past the
-// fixed parameter prefix of a variadic C call.
+// fixed parameter prefix of a variadic C call using DefaultRegistry.
 func ClassifyVariadicArg(t Target, cgu *lir.CGU, tid lir.TypeID, sign lir.IntSign) (ParamPlan, error) {
-	if t.Family == FamilyUnsupported {
-		return ParamPlan{}, fmt.Errorf("cabi: unsupported C ABI target %q (%s/%s)", t.Triple, t.GOOS, t.GOARCH)
+	return ClassifyVariadicArgWithRegistry(defaultRegistry, t, lir.CCC, cgu, tid, sign)
+}
+
+// ClassifyVariadicArgWithRegistry classifies one extra actual argument passed
+// past the fixed parameter prefix of a variadic call using reg.
+func ClassifyVariadicArgWithRegistry(reg *Registry, t Target, cc lir.CallConv, cgu *lir.CGU, tid lir.TypeID, sign lir.IntSign) (ParamPlan, error) {
+	clf, ok := reg.effective().LookupClassifier(t, cc)
+	if !ok {
+		return ParamPlan{}, fmt.Errorf("cabi: unsupported C ABI target %q (%s/%s) for callconv %s", t.Triple, t.GOOS, t.GOARCH, cc)
 	}
 	pt := cgu.Type(tid)
 	switch pt.Kind() {
@@ -618,14 +593,14 @@ func ClassifyVariadicArg(t Target, cgu *lir.CGU, tid lir.TypeID, sign lir.IntSig
 		return ParamPlan{
 			LIRParamIdx: -1,
 			Kind:        PassDirect,
-			Ext:         ScalarExtAttr(t, lir.PhysI32, lir.SignUnsigned),
+			Ext:         clf.ScalarExt(t, lir.PhysI32, lir.SignUnsigned),
 			Size:        4,
 			Align:       4,
 			PromotedTo:  CoerceI32,
 		}, nil
 	}
 	ty := FromLIRType(cgu, tid, sign)
-	pp := classifyParamType(t, ty, nil)
+	pp := classifyParamType(clf, t, ty, nil)
 	pp.LIRParamIdx = -1
 	return pp, nil
 }
