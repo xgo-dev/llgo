@@ -467,7 +467,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpMapAssign:
 				fs.RuntimeInit |= UsesAlloc
 			case OpMakeIface:
-				fs.RuntimeInit |= UsesAlloc
+				if !isZeroSizedConcreteMakeIface(v) {
+					fs.RuntimeInit |= UsesAlloc
+				}
 				if v.NumArgs() >= 1 {
 					srcT := v.Arg(0).Type()
 					if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {

@@ -202,12 +202,14 @@ type pendingPhi struct {
 }
 
 type mapOpSlots struct {
-	stackMap ssa.ValueID
-	key      ssa.ValueID
-	agg      ssa.ValueID
-	iter     ssa.ValueID
-	iterKey  ssa.ValueID
-	iterVal  ssa.ValueID
+	stackMap      ssa.ValueID
+	stackGroupOff int64
+	stackMapSize  int64
+	key           ssa.ValueID
+	agg           ssa.ValueID
+	iter          ssa.ValueID
+	iterKey       ssa.ValueID
+	iterVal       ssa.ValueID
 }
 
 type funcLowerer struct {

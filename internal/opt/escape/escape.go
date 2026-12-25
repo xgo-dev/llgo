@@ -16,10 +16,12 @@ import (
 // Stack promotion safety caps (matching Go's MaxImplicitStackVarSize and
 // protecting 512 KiB worker stacks from stack overflow).
 const (
-	MaxStackObjBytes  int64 = 64 << 10
-	MaxFuncStackBytes int64 = 128 << 10
-	DStackMinBytes    int64 = 16 << 10 // Large non-escaping buffers routed to Per-G LIFO dstack
-	MaxStackMapHint   int64 = 8        // Single-group SwissMap threshold for stack allocation
+	MaxStackObjBytes           int64 = 64 << 10
+	MaxFuncStackBytes          int64 = 128 << 10
+	DStackMinBytes             int64 = 16 << 10 // Large non-escaping buffers routed to Per-G LIFO dstack
+	MaxStackMapHint            int64 = 8        // Single-group SwissMap threshold for stack allocation
+	MaxStackMapBytes           int64 = 2048     // Cap combined stack maps.Map header + 8-slot group well under 4 KiB guard page
+	MaxStackMapDirectElemBytes int64 = 128      // Match abi.MapMaxKeyBytes / abi.MapMaxElemBytes direct-slot threshold
 )
 
 // Options configures escape analysis diagnostics (-m / -m=2), Stage 4
@@ -333,6 +335,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					mutated[v.ArgID(1)] = true
 					addFlow(v.ArgID(1), vid)
 					recordStore(v.ArgID(1), v.ArgID(0))
+				} else if v.NumArgs() == 1 {
+					addFlow(v.ArgID(0), vid)
 				}
 
 			case goir.OpChanSend:

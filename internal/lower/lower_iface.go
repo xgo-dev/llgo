@@ -77,12 +77,19 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	}
 
 	var dataPtr ssa.ValueID
+	isZeroSized := false
 	if v.NumArgs() == 0 {
 		dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	} else {
 		argGo := v.Arg(0)
 		argVal := fl.getVal(v.ArgID(0))
-		if isSingleGoPtrKind(argGo.Type()) {
+		if srcT.Valid() && srcT.Size() == 0 {
+			// Zero-sized concrete value (struct{}, [0]T, empty named struct):
+			// reuse static non-nil runtime.gcZeroBase with zero heap allocation,
+			// zero stack box slot, and zero runtime.convT call.
+			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
+			isZeroSized = true
+		} else if isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
 		} else if boxSlot, hasSlot := fl.preBoxSlot[v.ID()]; hasSlot {
 			if isLargeAggregate(argGo.Type()) {
@@ -114,7 +121,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
 	i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, tabPtr)
 	i2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, dataPtr)
-	if len(resTypes) > 0 {
+	if len(resTypes) > 0 && !isZeroSized {
 		fl.registerGCRoot(i2, resTypes[0].ID())
 	}
 	fl.bindSingleOrTuple(v, i2)

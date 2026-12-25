@@ -206,7 +206,7 @@ func assignAllocPlacement(
 			promoted := false
 			if !esc && mapT.Valid() && mapT.Kind() == goir.TypeMap && isSmallMapHint(fn, v) {
 				mapBytes := estimateStackMapBytes(pkg, mapT)
-				if mapBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-mapBytes {
+				if mapBytes <= MaxStackMapBytes && funcStackUsed <= MaxFuncStackBytes-mapBytes {
 					funcStackUsed += mapBytes
 					newFlags |= goir.FlagStackMap
 					promoted = true
@@ -255,7 +255,11 @@ func assignAllocPlacement(
 			} else {
 				newFlags &^= goir.FlagNoScan
 			}
-			if !esc && concT.Valid() && concT.Size() <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-concT.Size() {
+			if concT.Valid() && concT.Kind() != goir.TypeInterface && concT.Size() == 0 {
+				// Zero-sized concrete values box directly to static runtime.gcZeroBase
+				// without allocating stack or heap storage.
+				newFlags &^= goir.FlagDStack
+			} else if !esc && concT.Valid() && concT.Size() <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-concT.Size() {
 				funcStackUsed += concT.Size()
 				newFlags |= goir.FlagDStack
 			} else {
@@ -364,18 +368,30 @@ func isSmallMapHint(fn goir.Func, v goir.Value) bool {
 }
 
 func estimateStackMapBytes(pkg *goir.Package, mapT goir.Type) int64 {
-	ks := mapT.Key().Size()
-	es := mapT.Elem().Size()
-	if ks > MaxStackObjBytes/MaxStackMapHint || es > MaxStackObjBytes/MaxStackMapHint {
-		return MaxStackObjBytes + 1
+	keyT, elemT := mapT.Key(), mapT.Elem()
+	ks, es := keyT.Size(), elemT.Size()
+	if ks > MaxStackMapDirectElemBytes || es > MaxStackMapDirectElemBytes {
+		return MaxStackMapBytes + 1
 	}
-	entryBytes := MaxStackMapHint * (ks + es)
+	ka, ea := max(keyT.Align(), 1), max(elemT.Align(), 1)
+	alignUp := func(n, a int64) int64 { return (n + a - 1) &^ (a - 1) }
+	elemOff := alignUp(ks, ea)
+	slotAlign := max(ka, ea)
+	rawSlotEnd := elemOff + es
+	if es == 0 && elemOff > 0 {
+		rawSlotEnd++
+	}
+	slotSize := alignUp(rawSlotEnd, slotAlign)
+	keysOff := alignUp(8, slotAlign)
+	groupAlign := max(int64(8), slotAlign)
+	slotsTotal := MaxStackMapHint * slotSize
+	rawGroupEnd := keysOff + slotsTotal
+	if slotsTotal == 0 {
+		rawGroupEnd++
+	}
+	groupSize := alignUp(rawGroupEnd, groupAlign)
 	headerBytes := 16 + 4*pkg.WordSize()
-	total := entryBytes + headerBytes
-	if total < 64 {
-		total = 64
-	}
-	return total
+	return alignUp(headerBytes, groupAlign) + groupSize
 }
 
 func diagf(opts Options, format string, args ...any) {

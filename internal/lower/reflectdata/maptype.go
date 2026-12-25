@@ -28,20 +28,28 @@ func needKeyUpdate(t goir.Type) bool {
 	}
 }
 
-func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type) {
-	ws, cs := e.wordSize, e.abiTypeSize
-	keyT, elemT := t.Key(), t.Elem()
+type mapGroupSpec struct {
+	indirectKey   bool
+	indirectElem  bool
+	keysOff       int64
+	slotSize      int64
+	elemOffInSlot int64
+	groupSize     int64
+	groupAlign    int64
+}
 
+func computeMapGroupSpec(mapT goir.Type, wordSize, i64Align int64) mapGroupSpec {
+	keyT, elemT := mapT.Key(), mapT.Elem()
 	indirectKey := keyT.Size() > abiMapMaxKeyBytes
 	indirectElem := elemT.Size() > abiMapMaxElemBytes
 
 	storedKeySize, storedKeyAlign := keyT.Size(), max(keyT.Align(), 1)
 	if indirectKey {
-		storedKeySize, storedKeyAlign = ws, ws
+		storedKeySize, storedKeyAlign = wordSize, wordSize
 	}
 	storedElemSize, storedElemAlign := elemT.Size(), max(elemT.Align(), 1)
 	if indirectElem {
-		storedElemSize, storedElemAlign = ws, ws
+		storedElemSize, storedElemAlign = wordSize, wordSize
 	}
 
 	// Interleaved slot struct: struct { key storedKey; elem storedElem }.
@@ -54,9 +62,8 @@ func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type
 	slotSize := alignUp(rawSlotEnd, slotAlign)
 
 	// Group struct: struct { ctrl uint64; slots [8]slot }.
-	ctrlAlign := e.i64Align
 	keysOff := alignUp(8, slotAlign)
-	groupAlign := max(ctrlAlign, slotAlign)
+	groupAlign := max(i64Align, slotAlign)
 	slotsTotal := abiMapGroupSlots * slotSize
 	rawGroupEnd := keysOff + slotsTotal
 	if slotsTotal == 0 {
@@ -65,11 +72,43 @@ func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type
 		rawGroupEnd++
 	}
 	groupSize := alignUp(rawGroupEnd, groupAlign)
+	return mapGroupSpec{
+		indirectKey:   indirectKey,
+		indirectElem:  indirectElem,
+		keysOff:       keysOff,
+		slotSize:      slotSize,
+		elemOffInSlot: elemOffInSlot,
+		groupSize:     groupSize,
+		groupAlign:    groupAlign,
+	}
+}
+
+// MapGroupLayout computes the exact byte size, alignment, and indirect-storage
+// flag of a single Go 1.24+ SwissMap 8-slot group (`struct { ctrl uint64; slots [8]slot }`),
+// matching abi.MapType.GroupSize and emitMapGroupType.
+func MapGroupLayout(mapT goir.Type, wordSize, i64Align int64) (groupSize, groupAlign int64, indirect bool) {
+	if !mapT.Valid() || mapT.Kind() != goir.TypeMap {
+		return 0, 1, false
+	}
+	gs := computeMapGroupSpec(mapT, wordSize, i64Align)
+	return gs.groupSize, gs.groupAlign, gs.indirectKey || gs.indirectElem
+}
+
+// MapGroupTypeSymbol returns the canonical RTTI global symbol emitted by
+// populateMapType for a SwissMap's 8-slot group descriptor.
+func MapGroupTypeSymbol(pkgPath string, mapT goir.Type) string {
+	return TypeSymbol(pkgPath, mapT) + "$group"
+}
+
+func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type) {
+	ws, cs := e.wordSize, e.abiTypeSize
+	keyT, elemT := t.Key(), t.Elem()
+	gs := computeMapGroupSpec(t, ws, e.i64Align)
 
 	groupSym := e.emitMapGroupType(
 		mapSym+"$group", keyT, elemT,
-		indirectKey, indirectElem,
-		keysOff, slotSize, elemOffInSlot, groupSize, groupAlign,
+		gs.indirectKey, gs.indirectElem,
+		gs.keysOff, gs.slotSize, gs.elemOffInSlot, gs.groupSize, gs.groupAlign,
 	)
 
 	var hashValSym string
@@ -84,10 +123,10 @@ func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type
 	if algMayPanic(keyT) {
 		flags |= abiMapHashMightPanic
 	}
-	if indirectKey {
+	if gs.indirectKey {
 		flags |= abiMapIndirectKey
 	}
-	if indirectElem {
+	if gs.indirectElem {
 		flags |= abiMapIndirectElem
 	}
 
@@ -95,17 +134,17 @@ func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type
 	b.putPtr(cs+1*ws, e.typeSym(elemT))
 	b.putPtr(cs+2*ws, groupSym)
 	b.putPtr(cs+3*ws, hashValSym)
-	e.putWord(b.buf[cs+4*ws:cs+5*ws], uint64(groupSize))
+	e.putWord(b.buf[cs+4*ws:cs+5*ws], uint64(gs.groupSize))
 	if e.goMinor >= 27 {
-		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(keysOff))
-		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(slotSize))
-		e.putWord(b.buf[cs+7*ws:cs+8*ws], uint64(keysOff+elemOffInSlot))
-		e.putWord(b.buf[cs+8*ws:cs+9*ws], uint64(slotSize))
-		e.putWord(b.buf[cs+9*ws:cs+10*ws], uint64(elemOffInSlot))
+		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(gs.keysOff))
+		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(gs.slotSize))
+		e.putWord(b.buf[cs+7*ws:cs+8*ws], uint64(gs.keysOff+gs.elemOffInSlot))
+		e.putWord(b.buf[cs+8*ws:cs+9*ws], uint64(gs.slotSize))
+		e.putWord(b.buf[cs+9*ws:cs+10*ws], uint64(gs.elemOffInSlot))
 		binary.LittleEndian.PutUint32(b.buf[cs+10*ws:cs+10*ws+4], flags)
 	} else {
-		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(slotSize))
-		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(elemOffInSlot))
+		e.putWord(b.buf[cs+5*ws:cs+6*ws], uint64(gs.slotSize))
+		e.putWord(b.buf[cs+6*ws:cs+7*ws], uint64(gs.elemOffInSlot))
 		binary.LittleEndian.PutUint32(b.buf[cs+7*ws:cs+7*ws+4], flags)
 	}
 }

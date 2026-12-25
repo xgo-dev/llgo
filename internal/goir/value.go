@@ -133,6 +133,17 @@ func (v Value) String() string {
 	return v.id.String()
 }
 
+func isZeroSizedConcreteMakeIface(v Value) bool {
+	if !v.Valid() || v.Op() != OpMakeIface {
+		return false
+	}
+	srcT, ok := v.AuxTypeHandle()
+	if !ok && v.NumArgs() >= 1 {
+		srcT = v.Arg(0).Type()
+	}
+	return srcT.Valid() && srcT.Kind() != TypeInterface && srcT.Size() == 0
+}
+
 // IsLocalSafepointValue reports whether v is a local GC safepoint instruction
 // independent of callee summaries (canonical classifier shared by Stage 2
 // summary building and Stage 4 derived-fact analysis).
@@ -143,11 +154,15 @@ func IsLocalSafepointValue(v Value) bool {
 	switch v.Op() {
 	case OpMakeClosure, OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
 		OpMapMake, OpMapAssign, OpMapDelete, OpMapClear, OpMapIterInit, OpMapIterNext,
-		OpMakeIface, OpTypeAssert,
+		OpTypeAssert,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,
 		OpGoSpawn, OpDeferPush, OpDeferRun, OpPanic, OpRecover,
 		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend, OpPyCall:
 		return true
+	case OpMakeIface:
+		// Zero-sized concrete values (struct{}, [0]T, empty named structs) box
+		// directly to static runtime.gcZeroBase with zero runtime calls.
+		return !isZeroSizedConcreteMakeIface(v)
 	case OpMapLookup:
 		// Read-only fast{str,64,32} SwissMap lookups never allocate, trigger GC,
 		// or execute user code. Generic map lookups remain safepoints because
