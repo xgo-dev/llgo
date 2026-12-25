@@ -8,410 +8,489 @@ import (
 )
 
 type binWriter struct {
-	buf []byte
+	buf     []byte
+	strMap  map[string]uint32
+	strLens []uint32
+	strBlob []byte
+	err     error
 }
 
-func (w *binWriter) raw(p []byte) { w.buf = append(w.buf, p...) }
-func (w *binWriter) u8(v uint8)   { w.buf = append(w.buf, v) }
-func (w *binWriter) bool(v bool) {
-	if v {
-		w.buf = append(w.buf, 1)
-	} else {
-		w.buf = append(w.buf, 0)
+func (w *binWriter) init() {
+	w.buf = make([]byte, 0, 8192)
+	w.strMap = make(map[string]uint32, 512)
+	w.strLens = make([]uint32, 0, 512)
+	w.strBlob = make([]byte, 0, 8192)
+}
+
+func (w *binWriter) failf(format string, args ...any) {
+	if w.err == nil {
+		w.err = fmt.Errorf("ipa: "+format, args...)
 	}
 }
-func (w *binWriter) u32(v uint32) { w.buf = binary.LittleEndian.AppendUint32(w.buf, v) }
-func (w *binWriter) u64(v uint64) { w.buf = binary.LittleEndian.AppendUint64(w.buf, v) }
-func (w *binWriter) count(n int) error {
+
+func (w *binWriter) raw(p []byte)  { w.buf = append(w.buf, p...) }
+func (w *binWriter) u8(v uint8)    { w.buf = append(w.buf, v) }
+func (w *binWriter) uvar(v uint64) { w.buf = binary.AppendUvarint(w.buf, v) }
+func (w *binWriter) svar(v int64)  { w.buf = binary.AppendVarint(w.buf, v) }
+
+func (w *binWriter) count(n int) {
 	if n < 0 || n > maxCodecItems {
-		return fmt.Errorf("ipa: serialized count %d exceeds codec limit %d", n, maxCodecItems)
+		w.failf("serialized count %d exceeds codec limit %d", n, maxCodecItems)
+		return
 	}
-	w.u32(uint32(n))
-	return nil
+	w.uvar(uint64(n))
 }
-func (w *binWriter) str(s string) error {
-	if err := w.count(len(s)); err != nil {
-		return err
+
+func (w *binWriter) str(s string) {
+	if s == "" {
+		w.uvar(0)
+		return
 	}
-	w.buf = append(w.buf, s...)
-	return nil
+	if id, ok := w.strMap[s]; ok {
+		w.uvar(uint64(id))
+		return
+	}
+	if len(w.strLens) >= maxCodecItems || len(w.strBlob)+len(s) > maxCodecStringByte {
+		w.failf("serialized string table exceeds codec limits")
+		return
+	}
+	id := uint32(len(w.strLens) + 1)
+	w.strMap[s] = id
+	w.strLens = append(w.strLens, uint32(len(s)))
+	w.strBlob = append(w.strBlob, s...)
+	w.uvar(uint64(id))
 }
-func (w *binWriter) strSlice(ss []string) error {
-	if err := w.count(len(ss)); err != nil {
-		return err
-	}
+
+func (w *binWriter) strSlice(ss []string) {
+	w.count(len(ss))
 	for _, s := range ss {
-		if err := w.str(s); err != nil {
-			return err
-		}
+		w.str(s)
 	}
-	return nil
 }
-func (w *binWriter) u64Slice(vs []uint64) error {
-	if err := w.count(len(vs)); err != nil {
-		return err
-	}
+
+func (w *binWriter) u64Slice(vs []uint64) {
+	w.count(len(vs))
 	for _, v := range vs {
-		w.u64(v)
+		w.uvar(v)
 	}
-	return nil
 }
-func (w *binWriter) escapeSummary(es EscapeSummary) error {
-	w.bool(es.known)
-	w.u64(es.noEscapeParamMask)
-	w.u64(es.readOnlyParamMask)
-	w.u64(es.retAliasParamMask)
-	w.u64(es.envFieldNoEscapeMask)
-	return w.u64Slice(es.retSlotParamMasks)
+
+func (w *binWriter) escapeSummary(es EscapeSummary) {
+	var mask uint8
+	if es.known {
+		mask |= 1 << 0
+	}
+	if es.noEscapeParamMask != 0 {
+		mask |= 1 << 1
+	}
+	if es.readOnlyParamMask != 0 {
+		mask |= 1 << 2
+	}
+	if es.retAliasParamMask != 0 {
+		mask |= 1 << 3
+	}
+	if es.envFieldNoEscapeMask != 0 {
+		mask |= 1 << 4
+	}
+	if len(es.retSlotParamMasks) > 0 {
+		mask |= 1 << 5
+	}
+	w.u8(mask)
+	if mask&(1<<1) != 0 {
+		w.uvar(es.noEscapeParamMask)
+	}
+	if mask&(1<<2) != 0 {
+		w.uvar(es.readOnlyParamMask)
+	}
+	if mask&(1<<3) != 0 {
+		w.uvar(es.retAliasParamMask)
+	}
+	if mask&(1<<4) != 0 {
+		w.uvar(es.envFieldNoEscapeMask)
+	}
+	if mask&(1<<5) != 0 {
+		w.u64Slice(es.retSlotParamMasks)
+	}
 }
-func (w *binWriter) funcSummary(fs goir.FuncSummary) error {
-	w.bool(fs.UsesReflect)
-	w.bool(fs.UsesMethodMetadata)
-	w.bool(fs.UsesDynamicIfaceAssert)
-	w.bool(fs.UsesTypeLinks)
-	w.bool(fs.UsesStructOf)
-	w.bool(fs.UsesDirectTypeLinks)
-	w.bool(fs.UsesReflectTypeSynth)
+
+func (w *binWriter) funcSummary(fs goir.FuncSummary) {
+	var rFlags uint8
+	if fs.UsesReflect {
+		rFlags |= 1 << 0
+	}
+	if fs.UsesMethodMetadata {
+		rFlags |= 1 << 1
+	}
+	if fs.UsesDynamicIfaceAssert {
+		rFlags |= 1 << 2
+	}
+	if fs.UsesTypeLinks {
+		rFlags |= 1 << 3
+	}
+	if fs.UsesStructOf {
+		rFlags |= 1 << 4
+	}
+	if fs.UsesDirectTypeLinks {
+		rFlags |= 1 << 5
+	}
+	if fs.UsesReflectTypeSynth {
+		rFlags |= 1 << 6
+	}
+	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
+	if hasBodyHash {
+		rFlags |= 1 << 7
+	}
+	w.u8(rFlags)
 	w.u8(uint8(fs.RuntimeInit))
-	if err := w.str(fs.Sym); err != nil {
-		return err
+
+	var bFlags uint8
+	if fs.HasIndirectCall {
+		bFlags |= 1 << 0
 	}
-	if err := w.str(fs.MethodSlotKey); err != nil {
-		return err
+	if fs.LocalSuspend {
+		bFlags |= 1 << 1
 	}
-	if err := w.strSlice(fs.DataRefs); err != nil {
-		return err
+	if fs.LocalSafepoint {
+		bFlags |= 1 << 2
 	}
-	if err := w.strSlice(fs.DirectCalls); err != nil {
-		return err
+	if fs.LocalMayPanic {
+		bFlags |= 1 << 3
 	}
-	if err := w.strSlice(fs.IfaceCallSlots); err != nil {
-		return err
+	if fs.HasLoop {
+		bFlags |= 1 << 4
 	}
-	if err := w.strSlice(fs.IfaceMethodNames); err != nil {
-		return err
+	if fs.IsRoot {
+		bFlags |= 1 << 5
 	}
-	if err := w.count(len(fs.BoxedImpls)); err != nil {
-		return err
+	if fs.InlineCandidate {
+		bFlags |= 1 << 6
 	}
+	w.u8(bFlags)
+
+	w.str(fs.Sym)
+	w.str(fs.MethodSlotKey)
+	w.strSlice(fs.DataRefs)
+	w.strSlice(fs.DirectCalls)
+	w.strSlice(fs.IfaceCallSlots)
+	w.strSlice(fs.IfaceMethodNames)
+	w.count(len(fs.BoxedImpls))
 	for _, bi := range fs.BoxedImpls {
-		if err := w.str(bi.SlotKey); err != nil {
-			return err
-		}
-		if err := w.str(bi.ConcreteMethod); err != nil {
-			return err
-		}
-		if err := w.str(bi.Receiver); err != nil {
-			return err
-		}
+		w.str(bi.SlotKey)
+		w.str(bi.ConcreteMethod)
+		w.str(bi.Receiver)
 	}
-	if err := w.strSlice(fs.BoxedTypes); err != nil {
-		return err
-	}
-	if err := w.strSlice(fs.TypeAssertTypes); err != nil {
-		return err
-	}
-	if err := w.count(len(fs.FuncValSigs)); err != nil {
-		return err
-	}
+	w.strSlice(fs.BoxedTypes)
+	w.strSlice(fs.TypeAssertTypes)
+	w.count(len(fs.FuncValSigs))
 	for _, fvt := range fs.FuncValSigs {
-		if err := w.str(fvt.SigKey); err != nil {
-			return err
-		}
-		if err := w.str(fvt.TargetSym); err != nil {
-			return err
-		}
+		w.str(fvt.SigKey)
+		w.str(fvt.TargetSym)
 	}
-	if err := w.strSlice(fs.IndirectCallSigs); err != nil {
-		return err
+	w.strSlice(fs.IndirectCallSigs)
+	w.escapeSummary(EscapeSummary{
+		noEscapeParamMask:    fs.Escape.NoEscapeParamMask,
+		readOnlyParamMask:    fs.Escape.ReadOnlyParamMask,
+		retAliasParamMask:    fs.Escape.RetAliasParamMask,
+		envFieldNoEscapeMask: fs.Escape.EnvFieldNoEscapeMask,
+		retSlotParamMasks:    fs.Escape.RetSlotParamMasks,
+	})
+	w.str(fs.FactoryReturnType)
+	w.svar(int64(fs.InlineCost))
+	if hasBodyHash {
+		w.raw(fs.InlineBodyHash[:])
 	}
-	w.bool(fs.HasIndirectCall)
-	w.bool(fs.LocalSuspend)
-	w.bool(fs.LocalSafepoint)
-	w.bool(fs.LocalMayPanic)
-	w.bool(fs.HasLoop)
-	w.bool(fs.IsRoot)
-	w.u64(fs.Escape.NoEscapeParamMask)
-	w.u64(fs.Escape.ReadOnlyParamMask)
-	w.u64(fs.Escape.RetAliasParamMask)
-	w.u64(fs.Escape.EnvFieldNoEscapeMask)
-	if err := w.u64Slice(fs.Escape.RetSlotParamMasks); err != nil {
-		return err
+}
+
+func (w *binWriter) finish() ([]byte, error) {
+	if w.err != nil {
+		return nil, w.err
 	}
-	if err := w.str(fs.FactoryReturnType); err != nil {
-		return err
+	out := make([]byte, 0, 16+len(w.strLens)*2+len(w.strBlob)+len(w.buf))
+	out = append(out, planCodecMagic[:]...)
+	out = binary.LittleEndian.AppendUint32(out, planCodecVersion)
+	out = binary.AppendUvarint(out, uint64(len(w.strLens)))
+	out = binary.AppendUvarint(out, uint64(len(w.strBlob)))
+	for _, n := range w.strLens {
+		out = binary.AppendUvarint(out, uint64(n))
 	}
-	w.u32(uint32(fs.InlineCost))
-	w.bool(fs.InlineCandidate)
-	w.raw(fs.InlineBodyHash[:])
-	return nil
+	out = append(out, w.strBlob...)
+	out = append(out, w.buf...)
+	return out, nil
 }
 
 type binReader struct {
-	buf []byte
-	pos int
+	buf  []byte
+	pos  int
+	strs []string
+	err  error
 }
 
-func (r *binReader) take(n int) ([]byte, error) {
+func (r *binReader) failf(format string, args ...any) {
+	if r.err == nil {
+		r.err = fmt.Errorf("%w: "+format, append([]any{errCorruptPlan}, args...)...)
+	}
+}
+
+func (r *binReader) take(n int) []byte {
+	if r.err != nil {
+		return nil
+	}
 	if n < 0 || n > len(r.buf)-r.pos {
-		return nil, fmt.Errorf("%w: unexpected EOF", errCorruptPlan)
+		r.failf("unexpected EOF")
+		return nil
 	}
 	out := r.buf[r.pos : r.pos+n]
 	r.pos += n
-	return out, nil
+	return out
 }
-func (r *binReader) u8() (uint8, error) {
-	b, err := r.take(1)
-	if err != nil {
-		return 0, err
+
+func (r *binReader) u8() uint8 {
+	b := r.take(1)
+	if len(b) == 0 {
+		return 0
 	}
-	return b[0], nil
+	return b[0]
 }
-func (r *binReader) bool() (bool, error) {
-	v, err := r.u8()
-	if err != nil {
-		return false, err
+
+func (r *binReader) u32() uint32 {
+	b := r.take(4)
+	if len(b) == 0 {
+		return 0
 	}
-	if v > 1 {
-		return false, fmt.Errorf("%w: invalid bool byte %d", errCorruptPlan, v)
-	}
-	return v == 1, nil
+	return binary.LittleEndian.Uint32(b)
 }
-func (r *binReader) u32() (uint32, error) {
-	b, err := r.take(4)
-	if err != nil {
-		return 0, err
+
+func (r *binReader) uvar() uint64 {
+	if r.err != nil {
+		return 0
 	}
-	return binary.LittleEndian.Uint32(b), nil
-}
-func (r *binReader) u64() (uint64, error) {
-	b, err := r.take(8)
-	if err != nil {
-		return 0, err
+	v, n := binary.Uvarint(r.buf[r.pos:])
+	if n <= 0 {
+		r.failf("invalid uvarint")
+		return 0
 	}
-	return binary.LittleEndian.Uint64(b), nil
+	r.pos += n
+	return v
 }
-func (r *binReader) countMinBytes(minBytesPerItem int) (int, error) {
-	v, err := r.u32()
-	if err != nil {
-		return 0, err
+
+func (r *binReader) svar() int64 {
+	if r.err != nil {
+		return 0
+	}
+	v, n := binary.Varint(r.buf[r.pos:])
+	if n <= 0 {
+		r.failf("invalid varint")
+		return 0
+	}
+	r.pos += n
+	return v
+}
+
+func (r *binReader) countMinBytes(minBytesPerItem int) int {
+	v := r.uvar()
+	if r.err != nil {
+		return 0
 	}
 	if v > maxCodecItems {
-		return 0, fmt.Errorf("%w: count %d exceeds limit", errCorruptPlan, v)
+		r.failf("count %d exceeds limit", v)
+		return 0
 	}
 	rem := uint64(len(r.buf) - r.pos)
-	if minBytesPerItem > 0 && uint64(v)*uint64(minBytesPerItem) > rem {
-		return 0, fmt.Errorf("%w: count %d exceeds remaining %d bytes", errCorruptPlan, v, rem)
+	if minBytesPerItem > 0 && v*uint64(minBytesPerItem) > rem {
+		r.failf("count %d exceeds remaining %d bytes", v, rem)
+		return 0
 	}
-	return int(v), nil
+	return int(v)
 }
-func (r *binReader) str() (string, error) {
-	n, err := r.countMinBytes(1)
-	if err != nil {
-		return "", err
+
+func (r *binReader) readStringTable() {
+	nStrs := r.countMinBytes(2)
+	blobLen := r.uvar()
+	if r.err != nil {
+		return
 	}
-	b, err := r.take(n)
-	if err != nil {
-		return "", err
+	rem := uint64(len(r.buf) - r.pos)
+	if blobLen > maxCodecStringByte || blobLen > rem {
+		r.failf("string blob length %d invalid", blobLen)
+		return
 	}
-	return string(b), nil
+	lens := make([]uint32, nStrs)
+	var sum uint64
+	for i := range nStrs {
+		l := r.uvar()
+		if r.err != nil {
+			return
+		}
+		if l == 0 || l > blobLen-sum {
+			r.failf("invalid string table entry length %d", l)
+			return
+		}
+		lens[i] = uint32(l)
+		sum += l
+	}
+	if sum != blobLen {
+		r.failf("string table length mismatch (%d != %d)", sum, blobLen)
+		return
+	}
+	rawBlob := r.take(int(blobLen))
+	if r.err != nil {
+		return
+	}
+	// Single allocation for all interned strings in this Plan.
+	blob := string(rawBlob)
+	strs := make([]string, nStrs+1)
+	off := 0
+	for i, l := range lens {
+		end := off + int(l)
+		strs[i+1] = blob[off:end]
+		off = end
+	}
+	r.strs = strs
 }
-func (r *binReader) strSlice() ([]string, error) {
-	n, err := r.countMinBytes(4)
-	if err != nil {
-		return nil, err
+
+func (r *binReader) str() string {
+	id := r.uvar()
+	if r.err != nil {
+		return ""
 	}
-	if n == 0 {
-		return nil, nil
+	if id >= uint64(len(r.strs)) {
+		r.failf("string id %d out of range (%d)", id, len(r.strs))
+		return ""
+	}
+	return r.strs[id]
+}
+
+func (r *binReader) strSlice() []string {
+	n := r.countMinBytes(1)
+	if r.err != nil || n == 0 {
+		return nil
 	}
 	out := make([]string, n)
 	for i := range n {
-		s, err := r.str()
-		if err != nil {
-			return nil, err
+		out[i] = r.str()
+		if r.err != nil {
+			return nil
 		}
-		out[i] = s
 	}
-	return out, nil
+	return out
 }
-func (r *binReader) u64Slice() ([]uint64, error) {
-	n, err := r.countMinBytes(8)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
+
+func (r *binReader) u64Slice() []uint64 {
+	n := r.countMinBytes(1)
+	if r.err != nil || n == 0 {
+		return nil
 	}
 	out := make([]uint64, n)
 	for i := range n {
-		v, err := r.u64()
-		if err != nil {
-			return nil, err
+		out[i] = r.uvar()
+		if r.err != nil {
+			return nil
 		}
-		out[i] = v
 	}
-	return out, nil
+	return out
 }
-func (r *binReader) escapeSummary() (EscapeSummary, error) {
+
+func (r *binReader) escapeSummary() EscapeSummary {
 	var es EscapeSummary
-	var err error
-	if es.known, err = r.bool(); err != nil {
-		return es, err
+	mask := r.u8()
+	if r.err != nil {
+		return es
 	}
-	if es.noEscapeParamMask, err = r.u64(); err != nil {
-		return es, err
+	if mask & ^uint8(0x3f) != 0 {
+		r.failf("invalid escape mask 0x%x", mask)
+		return es
 	}
-	if es.readOnlyParamMask, err = r.u64(); err != nil {
-		return es, err
+	es.known = mask&(1<<0) != 0
+	if mask&(1<<1) != 0 {
+		es.noEscapeParamMask = r.uvar()
 	}
-	if es.retAliasParamMask, err = r.u64(); err != nil {
-		return es, err
+	if mask&(1<<2) != 0 {
+		es.readOnlyParamMask = r.uvar()
 	}
-	if es.envFieldNoEscapeMask, err = r.u64(); err != nil {
-		return es, err
+	if mask&(1<<3) != 0 {
+		es.retAliasParamMask = r.uvar()
 	}
-	if es.retSlotParamMasks, err = r.u64Slice(); err != nil {
-		return es, err
+	if mask&(1<<4) != 0 {
+		es.envFieldNoEscapeMask = r.uvar()
 	}
-	return es, nil
+	if mask&(1<<5) != 0 {
+		es.retSlotParamMasks = r.u64Slice()
+	}
+	return es
 }
-func (r *binReader) funcSummary() (goir.FuncSummary, error) {
+
+func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
-	var err error
-	if fs.UsesReflect, err = r.bool(); err != nil {
-		return fs, err
+	rFlags, rtFlags, bFlags := r.u8(), r.u8(), r.u8()
+	if r.err == nil && bFlags & ^uint8(0x7f) != 0 {
+		r.failf("invalid FuncSummary flags 0x%x", bFlags)
+		return fs
 	}
-	if fs.UsesMethodMetadata, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesDynamicIfaceAssert, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesTypeLinks, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesStructOf, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesDirectTypeLinks, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesReflectTypeSynth, err = r.bool(); err != nil {
-		return fs, err
-	}
-	rtFlags, err := r.u8()
-	if err != nil {
-		return fs, err
-	}
+	fs.UsesReflect = rFlags&(1<<0) != 0
+	fs.UsesMethodMetadata = rFlags&(1<<1) != 0
+	fs.UsesDynamicIfaceAssert = rFlags&(1<<2) != 0
+	fs.UsesTypeLinks = rFlags&(1<<3) != 0
+	fs.UsesStructOf = rFlags&(1<<4) != 0
+	fs.UsesDirectTypeLinks = rFlags&(1<<5) != 0
+	fs.UsesReflectTypeSynth = rFlags&(1<<6) != 0
+	hasBodyHash := rFlags&(1<<7) != 0
 	fs.RuntimeInit = goir.RuntimeInitFlags(rtFlags)
-	if fs.Sym, err = r.str(); err != nil {
-		return fs, err
-	}
-	if fs.MethodSlotKey, err = r.str(); err != nil {
-		return fs, err
-	}
-	if fs.DataRefs, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.DirectCalls, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.IfaceCallSlots, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.IfaceMethodNames, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	nBI, err := r.countMinBytes(12)
-	if err != nil {
-		return fs, err
-	}
-	if nBI > 0 {
+	fs.HasIndirectCall = bFlags&(1<<0) != 0
+	fs.LocalSuspend = bFlags&(1<<1) != 0
+	fs.LocalSafepoint = bFlags&(1<<2) != 0
+	fs.LocalMayPanic = bFlags&(1<<3) != 0
+	fs.HasLoop = bFlags&(1<<4) != 0
+	fs.IsRoot = bFlags&(1<<5) != 0
+	fs.InlineCandidate = bFlags&(1<<6) != 0
+
+	fs.Sym = r.str()
+	fs.MethodSlotKey = r.str()
+	fs.DataRefs = r.strSlice()
+	fs.DirectCalls = r.strSlice()
+	fs.IfaceCallSlots = r.strSlice()
+	fs.IfaceMethodNames = r.strSlice()
+	if nBI := r.countMinBytes(3); r.err == nil && nBI > 0 {
 		fs.BoxedImpls = make([]goir.IfaceImpl, nBI)
 		for i := range nBI {
-			if fs.BoxedImpls[i].SlotKey, err = r.str(); err != nil {
-				return fs, err
+			fs.BoxedImpls[i] = goir.IfaceImpl{
+				SlotKey:        r.str(),
+				ConcreteMethod: r.str(),
+				Receiver:       r.str(),
 			}
-			if fs.BoxedImpls[i].ConcreteMethod, err = r.str(); err != nil {
-				return fs, err
-			}
-			if fs.BoxedImpls[i].Receiver, err = r.str(); err != nil {
-				return fs, err
+			if r.err != nil {
+				return fs
 			}
 		}
 	}
-	if fs.BoxedTypes, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.TypeAssertTypes, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	nFVT, err := r.countMinBytes(8)
-	if err != nil {
-		return fs, err
-	}
-	if nFVT > 0 {
+	fs.BoxedTypes = r.strSlice()
+	fs.TypeAssertTypes = r.strSlice()
+	if nFVT := r.countMinBytes(2); r.err == nil && nFVT > 0 {
 		fs.FuncValSigs = make([]goir.FuncSigTarget, nFVT)
 		for i := range nFVT {
-			if fs.FuncValSigs[i].SigKey, err = r.str(); err != nil {
-				return fs, err
-			}
-			if fs.FuncValSigs[i].TargetSym, err = r.str(); err != nil {
-				return fs, err
+			fs.FuncValSigs[i] = goir.FuncSigTarget{SigKey: r.str(), TargetSym: r.str()}
+			if r.err != nil {
+				return fs
 			}
 		}
 	}
-	if fs.IndirectCallSigs, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.HasIndirectCall, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.LocalSuspend, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.LocalSafepoint, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.LocalMayPanic, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.HasLoop, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.IsRoot, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.NoEscapeParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.ReadOnlyParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.RetAliasParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.EnvFieldNoEscapeMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.RetSlotParamMasks, err = r.u64Slice(); err != nil {
-		return fs, err
-	}
-	if fs.FactoryReturnType, err = r.str(); err != nil {
-		return fs, err
-	}
-	ic, err := r.u32()
-	if err != nil {
-		return fs, err
+	fs.IndirectCallSigs = r.strSlice()
+	es := r.escapeSummary()
+	fs.Escape.NoEscapeParamMask = es.noEscapeParamMask
+	fs.Escape.ReadOnlyParamMask = es.readOnlyParamMask
+	fs.Escape.RetAliasParamMask = es.retAliasParamMask
+	fs.Escape.EnvFieldNoEscapeMask = es.envFieldNoEscapeMask
+	fs.Escape.RetSlotParamMasks = es.retSlotParamMasks
+	fs.FactoryReturnType = r.str()
+	ic := r.svar()
+	if r.err == nil && (ic < -1<<31 || ic > 1<<31-1) {
+		r.failf("inline cost %d overflows int32", ic)
+		return fs
 	}
 	fs.InlineCost = int32(ic)
-	if fs.InlineCandidate, err = r.bool(); err != nil {
-		return fs, err
+	if hasBodyHash {
+		if rawHash := r.take(32); r.err == nil {
+			copy(fs.InlineBodyHash[:], rawHash)
+		}
 	}
-	rawHash, err := r.take(32)
-	if err != nil {
-		return fs, err
-	}
-	copy(fs.InlineBodyHash[:], rawHash)
-	return fs, nil
+	return fs
 }

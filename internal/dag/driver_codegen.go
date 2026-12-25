@@ -195,6 +195,7 @@ func (d *Driver) buildReachableCodegenActions(
 	if codegenSem == nil {
 		codegenSem = newPrioritySem(workerCap)
 	}
+	midSem := newPrioritySem(max(workerCap/2, 1))
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i
@@ -220,8 +221,22 @@ func (d *Driver) buildReachableCodegenActions(
 					pl.pkgCfg = StartupConfig(pl.pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
 				}
 				pl.sliceHash = prep.facts.SliceHash(pPath)
+				pkgShardOpts := d.shardOpts
+				if pPath == prep.entryPkgPath && pkgShardOpts == (lir.ShardOptions{}) {
+					// Entry packages are edited on incremental builds; shard medium-sized
+					// entry packages into 4 stable buckets so single-function edits reuse
+					// sibling shards from the L3 disk cache while tiny entry packages still
+					// hit the small-package bypass.
+					pkgShardOpts = lir.ShardOptions{
+						TargetShardWeight: 8192,
+						SoloFuncWeight:    lir.DefaultSoloFuncWeight,
+						MaxShards:         lir.DefaultMaxShards,
+						MinFuncsToShard:   lir.DefaultMinFuncsToShard,
+						FixedBuckets:      4,
+					}
+				}
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
-				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, d.shardOpts))
+				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
 				if ref, hit, gerr := diskCache.Get(pl.preObjKey); gerr == nil && hit {
 					counters.cacheHitCnt.Add(1)
@@ -230,17 +245,23 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
 				} else {
+					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
+					if aerr != nil {
+						return aerr
+					}
 					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
 						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, midTID, trace,
 					)
 					if err != nil {
+						releaseMid()
 						return err
 					}
 					counters.midEndNS.Add(midDur.Nanoseconds())
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
-					shards, err := lir.ShardCGU(cgu, d.shardOpts)
+					shards, err := lir.ShardCGU(cgu, pkgShardOpts)
+					releaseMid()
 					if err != nil {
 						return fmt.Errorf("dag: stage 7 shard %s: %w", pPath, err)
 					}
@@ -540,7 +561,13 @@ func (d *Driver) compileReachableCGUs(
 	)
 
 	if len(actions) > 0 {
-		if _, err := sched.Run(ctx, actions); err != nil {
+		// CPU concurrency across midend+lower and LLVM codegen is strictly
+		// bounded to sched.maxWorkers by codegenSem. Give the DAG container
+		// scheduler enough slots so blocked codegen:<pkg> actions never starve
+		// remaining midend:<pkg> actions or delay heavy shards (e.g. io/fs)
+		// from entering codegenSem's global LPT priority queue.
+		cgSched := NewScheduler(sched.budget, max(sched.maxWorkers, len(prep.reachableOrder)))
+		if _, err := cgSched.Run(ctx, actions); err != nil {
 			return nil, err
 		}
 	}
