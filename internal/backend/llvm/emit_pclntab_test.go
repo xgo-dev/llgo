@@ -1,6 +1,7 @@
 package llvm
 
 import (
+	"bytes"
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
@@ -623,5 +624,113 @@ func TestPCLNRelocAndLookupHelpers(t *testing.T) {
 	}
 	if findPCLNFunc(recs, 0x220) != nil {
 		t.Fatal("expected nil at exclusive end")
+	}
+}
+
+// TestPCLNNoOutlinePreservesInlinedColdCalls verifies that debug and line-table
+// IR definitions carry LLVM's "nooutline" attribute so MachineOutliner (enabled
+// by default at -O2 on Apple Clang AArch64 and at -Os/-Oz on upstream LLVM)
+// cannot outline cold/minsize call sites into OUTLINED_FUNCTION_* stubs that
+// drop !dbg line numbers and DW_TAG_inlined_subroutine ranges.
+func TestPCLNNoOutlinePreservesInlinedColdCalls(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("resolve darwin/arm64: %v", err)
+	}
+	cgu := lir.NewCGU("example.com/noout", 8)
+	tyPtr := cgu.AddType(lir.PhysPtr, 8, 8)
+	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
+	fMain := cgu.InternSrcFile("/work/main.go")
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.checkNil",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: tyPtr}}},
+	})
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo NewGen", UnitName: cgu.ID, Triple: spec.Triple,
+		GOOS: spec.GOOS, GOARCH: spec.GOARCH, AddrSize: spec.PtrSize(), DWARFVersion: 4,
+		Files: []string{"/work/main.go"},
+	}
+	for i, name := range []string{"example.com/noout.cold1", "example.com/noout.cold2"} {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym: name, Linkage: lir.LinkExternal,
+			Attr: lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline | lir.AttrPreserveFP,
+			Sig:  lir.FuncSig{CallConv: lir.CCGo},
+		})
+		b0 := fn.NewBlock()
+		nilV := b0.AddValue(lir.OpConstNull, tyPtr, 0, "")
+		call := b0.AddValue(lir.OpCall, tyVoid, 0, "runtime.checkNil", nilV.ID)
+		call.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 118})
+		call.SetInlSite(1)
+		b0.Set(lir.BlockUnreachable, nil, nil)
+		callLine := uint32(133 + i*40)
+		cgu.Debug.Subprograms = append(cgu.Debug.Subprograms, lir.DebugSubprogram{
+			Sym: name, Name: name, IsDefined: true,
+			Loc: lir.SrcLoc{FileIdx: fMain, Line: callLine - 10}, Line: callLine - 10,
+			InlSites: []lir.DebugInlSite{{
+				CalleeSym: "example.com/noout.nilPanicker",
+				CalleeLoc: lir.SrcLoc{FileIdx: fMain, Line: 116},
+				CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: callLine},
+				Parent:    -1, Line: callLine,
+			}},
+		})
+	}
+
+	rt, err := resolveTarget(spec, cgu.AddrSize)
+	if err != nil {
+		t.Fatalf("resolveTarget: %v", err)
+	}
+	optsNoDbg := backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: false}
+	if irPlain, err := EmitIR(cgu, optsNoDbg); err != nil {
+		t.Fatalf("EmitIR(no debug): %v", err)
+	} else if strings.Contains(irPlain, `"nooutline"`) {
+		t.Fatalf("non-debug EmitIR must not force nooutline:\n%s", irPlain)
+	}
+	if irLT, err := emitModuleIRLineTables(cgu, rt, optsNoDbg, false); err != nil {
+		t.Fatalf("emitModuleIRLineTables: %v", err)
+	} else if !strings.Contains(irLT, `"nooutline"`) {
+		t.Fatalf("line-table IR missing nooutline attribute:\n%s", irLT)
+	}
+	if irDbg, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: true}); err != nil {
+		t.Fatalf("EmitIR(-g): %v", err)
+	} else if !strings.Contains(irDbg, `"nooutline"`) {
+		t.Fatalf("-g EmitIR missing nooutline attribute:\n%s", irDbg)
+	}
+
+	be, err := New(Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() == "" {
+		return
+	}
+	for _, dbgInfo := range []bool{false, true} {
+		out, err := be.CompileCGU(cgu, backend.Options{
+			Target: spec, OptLevel: backend.OptO2, EmitObject: true, DebugInfo: dbgInfo,
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "No available targets are compatible with triple") {
+				t.Skipf("clang lacks darwin/arm64 target: %v", err)
+			}
+			t.Fatalf("CompileCGU(dbg=%v): %v", dbgInfo, err)
+		}
+		mf, err := macho.NewFile(bytes.NewReader(out.Object))
+		if err != nil {
+			t.Fatalf("macho.NewFile(dbg=%v): %v", dbgInfo, err)
+		}
+		for _, sym := range mf.Symtab.Syms {
+			if strings.Contains(sym.Name, "OUTLINED_FUNCTION") {
+				t.Fatalf("dbg=%v: unexpected MachineOutliner stub %q", dbgInfo, sym.Name)
+			}
+		}
+		pclnData, err := mf.Section("__llgo_pcln_data").Data()
+		if err != nil {
+			t.Fatalf("read __llgo_pcln_data (dbg=%v): %v", dbgInfo, err)
+		}
+		if !bytes.Contains(pclnData, []byte("example.com/noout.nilPanicker")) {
+			t.Fatalf("dbg=%v: __llgo_pcln_data missing inlined nilPanicker callee", dbgInfo)
+		}
+		_ = mf.Close()
 	}
 }

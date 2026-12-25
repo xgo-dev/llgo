@@ -219,6 +219,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	}
+	if isDef && e.dbg != nil {
+		// Prevent LLVM's MachineOutliner (enabled by default at -O2 on Apple
+		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call
+		// sequences into frame-pointerless OUTLINED_FUNCTION_* stubs whose
+		// call sites drop !dbg line numbers and DW_TAG_inlined_subroutine ranges.
+		attrs = append(attrs, `"nooutline"`)
+	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))
 	}

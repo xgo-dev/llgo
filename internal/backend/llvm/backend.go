@@ -24,7 +24,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v5"
+	emitterRevision = "llvm22-textual-ir-v6"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
