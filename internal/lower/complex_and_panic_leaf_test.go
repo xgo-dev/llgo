@@ -156,6 +156,8 @@ func TestLowerPanickingLeafCalleeUsesInvokeUnderDefer(t *testing.T) {
 	}
 	src := `package deferleaf
 
+import "unsafe"
+
 func PureAdd(a, b int) int {
 	return a + b
 }
@@ -181,7 +183,15 @@ func LeafSliceArr(b []byte) [4]byte {
 	return [4]byte(b)
 }
 
-func CallerWithDefer(b []byte, p *int, ch chan int) (recovered bool) {
+func LeafUnsafeSlice(p *byte, n int) []byte {
+	return unsafe.Slice(p, n)
+}
+
+func LeafUnsafeString(p *byte, n int) string {
+	return unsafe.String(p, n)
+}
+
+func CallerWithDefer(b []byte, p *int, bp *byte, n int, ch chan int) (recovered bool) {
 	defer func() {
 		recovered = recover() != nil
 	}()
@@ -191,7 +201,11 @@ func CallerWithDefer(b []byte, p *int, ch chan int) (recovered bool) {
 	_ = LeafShift(1, -1)
 	_ = LeafNil(p)
 	_ = LeafSliceArr(b)
+	_ = LeafUnsafeSlice(bp, n)
+	_ = LeafUnsafeString(bp, n)
 	_ = [4]byte(b)
+	_ = b[:4]
+	_ = unsafe.Slice(bp, n)
 	close(ch)
 	return false
 }
@@ -208,6 +222,8 @@ func CallerWithDefer(b []byte, p *int, ch chan int) (recovered bool) {
 		"example.com/deferleaf.LeafShift",
 		"example.com/deferleaf.LeafNil",
 		"example.com/deferleaf.LeafSliceArr",
+		"example.com/deferleaf.LeafUnsafeSlice",
+		"example.com/deferleaf.LeafUnsafeString",
 	} {
 		if facts.Func(sym).IsPureLeaf() {
 			t.Fatalf("%s must NOT be IsPureLeaf() because it can panic", sym)
@@ -256,7 +272,12 @@ func CallerWithDefer(b []byte, p *int, ch chan int) (recovered bool) {
 		"example.com/deferleaf.LeafShift",
 		"example.com/deferleaf.LeafNil",
 		"example.com/deferleaf.LeafSliceArr",
+		"example.com/deferleaf.LeafUnsafeSlice",
+		"example.com/deferleaf.LeafUnsafeString",
+		"runtime.panicSliceConvert",
 		"runtime.checkSliceBounds",
+		"runtime.panicunsafeslicelen",
+		"runtime.panicunsafeslicenilptr",
 		"runtime.closechan",
 	}
 	for _, sym := range mustInvoke {
@@ -269,13 +290,18 @@ func CallerWithDefer(b []byte, p *int, ch chan int) (recovered bool) {
 	}
 
 	if err := verifyLIRShadowFrameBalance(caller, map[string]bool{
-		"example.com/deferleaf.LeafBounds":   true,
-		"example.com/deferleaf.LeafDiv":      true,
-		"example.com/deferleaf.LeafShift":    true,
-		"example.com/deferleaf.LeafNil":      true,
-		"example.com/deferleaf.LeafSliceArr": true,
-		"runtime.checkSliceBounds":           true,
-		"runtime.closechan":                  true,
+		"example.com/deferleaf.LeafBounds":       true,
+		"example.com/deferleaf.LeafDiv":          true,
+		"example.com/deferleaf.LeafShift":        true,
+		"example.com/deferleaf.LeafNil":          true,
+		"example.com/deferleaf.LeafSliceArr":     true,
+		"example.com/deferleaf.LeafUnsafeSlice":  true,
+		"example.com/deferleaf.LeafUnsafeString": true,
+		"runtime.panicSliceConvert":              true,
+		"runtime.checkSliceBounds":               true,
+		"runtime.panicunsafeslicelen":            true,
+		"runtime.panicunsafeslicenilptr":         true,
+		"runtime.closechan":                      true,
 	}); err != nil {
 		t.Fatalf("CallerWithDefer failed shadow-frame balance verification: %v", err)
 	}

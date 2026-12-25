@@ -188,6 +188,9 @@ func IsLocalPanicValue(v Value) bool {
 		return !v.HasFlag(FlagInBounds)
 	case OpNilCheck:
 		return !v.HasFlag(FlagNonNil)
+	case OpIntrinsic:
+		name := v.SymName()
+		return name == "unsafe.Slice" || name == "unsafe.String"
 	case OpDiv, OpRem, OpShl, OpShr, OpConvert:
 		var arg0T, arg1T Type
 		var hasArg1, arg1IsConst bool
@@ -240,6 +243,9 @@ func isLocalPanicPureOp(
 		}
 		return false
 	case OpConvert:
+		if dstT.Valid() && dstT.IsTuple() && dstT.NumTupleElems() > 0 {
+			dstT = dstT.TupleElem(0)
+		}
 		if arg0T.Valid() && arg0T.Kind() == TypeSlice {
 			if dstT.Kind() == TypeArray && dstT.ArrayLen() > 0 {
 				return true

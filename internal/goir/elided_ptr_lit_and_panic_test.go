@@ -83,6 +83,8 @@ func MakeSliceOfSlicePtr() []*[]int {
 func TestIsLocalPanicValueAndSummaryPureLeaf(t *testing.T) {
 	src := `package panicleaf
 
+import "unsafe"
+
 func PureAdd(a, b int) int {
 	return a + b
 }
@@ -127,6 +129,14 @@ func SliceToArray(b []byte) [4]byte {
 func SliceToArrayPtr(b []byte) *[4]byte {
 	return (*[4]byte)(b)
 }
+
+func UnsafeSlice(p *byte, n int) []byte {
+	return unsafe.Slice(p, n)
+}
+
+func UnsafeString(p *byte, n int) string {
+	return unsafe.String(p, n)
+}
 `
 	pkg := buildFromSource(t, "example.com/panicleaf", src, nil, directive.ScopeUser, nil, nil)
 	sum := pkg.Summary()
@@ -161,6 +171,8 @@ func SliceToArrayPtr(b []byte) *[4]byte {
 		"example.com/panicleaf.DynamicSignedShift",
 		"example.com/panicleaf.SliceToArray",
 		"example.com/panicleaf.SliceToArrayPtr",
+		"example.com/panicleaf.UnsafeSlice",
+		"example.com/panicleaf.UnsafeString",
 	}
 	for _, sym := range panickingSyms {
 		fs, ok := sum.Func(sym)

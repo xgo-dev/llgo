@@ -102,8 +102,8 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 	cases := []check{
 		{
 			goos: "darwin", goarch: "arm64", minor: 24,
-			wantFiles:   []string{"target_consts.go", "os_darwin.go", "cpu_darwin_arm64.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
-			forbidFiles: []string{"freestanding.go", "os_linux.go", "os_windows.go", "compat_map_go126.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			wantFiles:   []string{"target_consts.go", "os_darwin.go", "cpu_darwin_arm64.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_panic_pre127.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
+			forbidFiles: []string{"freestanding.go", "os_linux.go", "os_windows.go", "compat_map_go126.go", "compat_map_go127.go", "compat_panic_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
@@ -120,8 +120,8 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 		},
 		{
 			goos: "linux", goarch: "amd64", minor: 27,
-			wantFiles:   []string{"os_linux.go", "os_linux_amd64.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
-			forbidFiles: []string{"os_darwin.go", "compat_map_go124.go", "compat_map_go126.go", "compat_utf8_pre127.go"},
+			wantFiles:   []string{"os_linux.go", "os_linux_amd64.go", "compat_map_go127.go", "compat_panic_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			forbidFiles: []string{"os_darwin.go", "compat_map_go124.go", "compat_map_go126.go", "compat_panic_pre127.go", "compat_utf8_pre127.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{

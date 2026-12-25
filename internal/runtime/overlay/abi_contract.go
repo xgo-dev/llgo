@@ -50,6 +50,12 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},
+		{Name: "panicshift", Category: "eh_checks"},
+		{Name: "panicSliceConvert", Category: "eh_checks"},
+		{Name: "panicunsafeslicelen", Category: "eh_checks"},
+		{Name: "panicunsafeslicenilptr", Category: "eh_checks"},
+		{Name: "panicunsafestringlen", Category: "eh_checks"},
+		{Name: "panicunsafestringnilptr", Category: "eh_checks"},
 
 		// Interfaces, Equality, Hashing & Closures
 		{Name: "convT", Category: "iface_closure"},

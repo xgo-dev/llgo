@@ -524,13 +524,10 @@ func ehStopFn(version int32, actions int32, exClass uint64, ex, ctx, param unsaf
 	return urcNoReason
 }
 
-var ehStopScratch func(int32, int32, uint64, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
-
 //go:nosplit
 func ehStopCodePtr() unsafe.Pointer {
-	ehStopScratch = ehStopFn
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&ehStopScratch))
-	ehStopScratch = nil
+	fn := ehStopFn
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
 	if fv == nil {
 		return nil
 	}
@@ -621,13 +618,10 @@ func ehBacktraceCallback(ctx, arg unsafe.Pointer) int32 {
 	return urcNoReason
 }
 
-var ehBacktraceScratch func(unsafe.Pointer, unsafe.Pointer) int32
-
 //go:nosplit
 func ehBacktraceCodePtr() unsafe.Pointer {
-	ehBacktraceScratch = ehBacktraceCallback
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&ehBacktraceScratch))
-	ehBacktraceScratch = nil
+	fn := ehBacktraceCallback
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
 	if fv == nil {
 		return nil
 	}
