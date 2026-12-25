@@ -377,20 +377,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkBounds", idxW, lenW)
-		fl.lirFn.Value(pCall).SetPos(v.Pos())
-		if fl.hasDefer {
-			fl.markSafepoint(pCall, nil)
-			bNorm := fl.lirFn.AddBlock()
-			bLPad := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-			fl.routeUnwindToDeferDrain(bLPad, ex)
-		} else {
-			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
-		}
+		fl.finishPanicBlock(bTrap, pCall, v.Pos())
 		fl.curBlk = bOK
 		return nil
 
@@ -411,26 +398,26 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
-			fl.lirFn.Value(pCall).SetPos(v.Pos())
-			if fl.hasDefer {
-				fl.markSafepoint(pCall, nil)
-				bNorm := fl.lirFn.AddBlock()
-				bLPad := fl.lirFn.AddBlock()
-				fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-				fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-				ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-				ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-				fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-				fl.routeUnwindToDeferDrain(bLPad, ex)
-			} else {
-				fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
-			}
+			fl.finishPanicBlock(bTrap, pCall, v.Pos())
+			fl.curBlk = bOK
+			return nil
+		}
+		if len(args) == 2 {
+			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args[0], args[1])
+			bTrap := fl.lirFn.AddBlock()
+			bOK := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
+			pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, args[0], args[1])
+			fl.finishPanicBlock(bTrap, pCall, v.Pos())
 			fl.curBlk = bOK
 			return nil
 		}
 		pCall := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
 		fl.lirFn.Value(pCall).SetPos(v.Pos())
-		fl.markSafepoint(pCall, nil)
+		if fl.hasDefer {
+			fl.markSafepoint(pCall, nil)
+		}
 		fl.wrapDeferInvokeIfNeeded(pCall)
 		return nil
 
@@ -445,20 +432,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
 		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", ptr)
-		fl.lirFn.Value(pCall).SetPos(v.Pos())
-		if fl.hasDefer {
-			fl.markSafepoint(pCall, nil)
-			bNorm := fl.lirFn.AddBlock()
-			bLPad := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
-			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-			fl.routeUnwindToDeferDrain(bLPad, ex)
-		} else {
-			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
-		}
+		fl.finishPanicBlock(bTrap, pCall, v.Pos())
 		fl.curBlk = bOK
 		return nil
 

@@ -179,7 +179,10 @@ func (fl *funcLowerer) emitMapCall(
 	if safepoint {
 		fl.markSafepoint(callID, keepAlives)
 	}
-	if fl.hasDefer && safepoint && !noUnwind {
+	if fl.hasDefer && !noUnwind {
+		if !safepoint {
+			fl.markSafepoint(callID, keepAlives)
+		}
 		bNorm := fl.lirFn.AddBlock()
 		bLPad := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})

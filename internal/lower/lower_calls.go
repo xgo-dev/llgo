@@ -142,6 +142,7 @@ func isNoUnwindRuntimeCall(sym string) bool {
 		"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
 		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
 		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+		"runtime.chanlen", "runtime.chancap",
 		"runtime.itabType", "runtime.getClosureCtx", "runtime.setClosureCtx":
 		return true
 	}
@@ -172,7 +173,16 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 	// When the function has active defers and the call may unwind, emit BlockInvoke
 	// with a dedicated landingpad block routing to the shared defer-drain block.
-	if fl.hasDefer && safepoint && !fl.lirFn.Value(callID).HasFlag(lir.FlagNoUnwind) {
+	// Callees without normal GC safepoints can still panic (e.g. bounds/nil checks,
+	// divide-by-zero, or closechan), so unwinding protection depends strictly on
+	// FlagNoUnwind. We also register the invoke as a safepoint because runtime.gopanic
+	// and deferred functions can allocate and trigger GC before recover() returns;
+	// if no GC roots are live across the invoke, Stage 6.4's liveness planner allocates
+	// zero shadow slots and elides the shadow frame.
+	if fl.hasDefer && !fl.lirFn.Value(callID).HasFlag(lir.FlagNoUnwind) {
+		if !safepoint {
+			fl.markSafepoint(callID, keepAlives)
+		}
 		bNorm := fl.lirFn.AddBlock()
 		bLPad := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})

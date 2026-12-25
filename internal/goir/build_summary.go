@@ -308,6 +308,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			if IsLocalSafepointValue(v) {
 				fs.LocalSafepoint = true
 			}
+			if IsLocalPanicValue(v) {
+				fs.RuntimeInit |= UsesPanic
+			}
 			switch op {
 			case OpCall:
 				if name := v.SymName(); name != "" {

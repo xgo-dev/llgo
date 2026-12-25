@@ -172,6 +172,113 @@ func IsLocalSafepointValue(v Value) bool {
 	}
 }
 
+// IsLocalPanicValue reports whether v can locally trigger a runtime panic/unwind
+// without invoking a user callee (bounds checks, nil checks, integer divide or
+// remainder, signed shifts, slice-to-array conversions, explicit panic, or
+// type assertions). Shared by Stage 2 summary building and Stage 4 specialization
+// so panicking leaf functions are never marked IsPureLeaf / FlagNoUnwind.
+func IsLocalPanicValue(v Value) bool {
+	if !v.Valid() {
+		return false
+	}
+	switch v.Op() {
+	case OpPanic, OpDeferPush, OpDeferRun, OpRecover, OpTypeAssert:
+		return true
+	case OpBoundsCheck, OpSliceBoundsCheck:
+		return !v.HasFlag(FlagInBounds)
+	case OpNilCheck:
+		return !v.HasFlag(FlagNonNil)
+	case OpDiv, OpRem, OpShl, OpShr, OpConvert:
+		var arg0T, arg1T Type
+		var hasArg1, arg1IsConst bool
+		var arg1Const int64
+		if v.NumArgs() >= 1 {
+			arg0T = v.Arg(0).Type()
+		}
+		if v.NumArgs() >= 2 {
+			hasArg1 = true
+			a1 := v.Arg(1)
+			arg1T = a1.Type()
+			if a1.Op() == OpConstInt {
+				arg1IsConst = true
+				arg1Const = a1.AuxInt()
+			}
+		}
+		return isLocalPanicPureOp(v.Op(), v.Type(), arg0T, hasArg1, arg1T, arg1IsConst, arg1Const)
+	default:
+		return false
+	}
+}
+
+// isLocalPanicPureOp is the single canonical local-panic predicate for
+// otherwise-pure value operations (integer div/rem, signed shift counts, and
+// slice-to-array conversions), shared between Stage 2 dead-value pruning
+// (build_ssa.go) and IsLocalPanicValue.
+func isLocalPanicPureOp(
+	op Op,
+	dstT, arg0T Type,
+	hasArg1 bool,
+	arg1T Type,
+	arg1IsConst bool,
+	arg1Const int64,
+) bool {
+	switch op {
+	case OpDiv, OpRem:
+		if isIntKind(dstT.Kind()) {
+			if hasArg1 && arg1IsConst {
+				return !constIntNonZeroForType(arg1Const, dstT)
+			}
+			return true
+		}
+		return false
+	case OpShl, OpShr:
+		if hasArg1 && isSignedIntKind(arg1T.Kind()) {
+			if arg1IsConst {
+				return signExtendIntForType(arg1Const, arg1T) < 0
+			}
+			return true
+		}
+		return false
+	case OpConvert:
+		if arg0T.Valid() && arg0T.Kind() == TypeSlice {
+			if dstT.Kind() == TypeArray && dstT.ArrayLen() > 0 {
+				return true
+			}
+			if dstT.Kind() == TypePointer && dstT.Elem().Kind() == TypeArray && dstT.Elem().ArrayLen() > 0 {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func intTypeBitWidth(t Type) int64 {
+	if sz := t.Size(); sz > 0 && sz <= 8 {
+		return sz * 8
+	}
+	return 64
+}
+
+func constIntNonZeroForType(val int64, t Type) bool {
+	w := intTypeBitWidth(t)
+	if w >= 64 {
+		return val != 0
+	}
+	mask := (uint64(1) << uint(w)) - 1
+	return (uint64(val) & mask) != 0
+}
+
+func signExtendIntForType(val int64, t Type) int64 {
+	w := intTypeBitWidth(t)
+	if w <= 0 || w >= 64 {
+		return val
+	}
+	shift := uint(64 - w)
+	return (val << shift) >> shift
+}
+
 // LongString formats v in cmd/compile/internal/ssa style:
 // `v3 = Call <(int64,mem)> [pkg.Read] v1 v2`.
 func (v Value) LongString() string {

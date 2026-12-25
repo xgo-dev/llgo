@@ -9,9 +9,21 @@ import (
 )
 
 func (fl *funcLowerer) lowerCompositeLit(x *ast.CompositeLit, heapAlloc bool) int {
-	litGoT := fl.exprConcreteType(x)
+	return fl.lowerCompositeLitOfType(x, fl.exprConcreteType(x), heapAlloc)
+}
+
+func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotypes.Type, heapAlloc bool) int {
 	litTID := fl.b.types.lower(litGoT)
 	intTID := fl.b.types.basic(TypeInt)
+
+	// Go spec elided-type pointer composite literals: inside []*T{{...}},
+	// [N]*T{{...}}, or map[K]*T{k: {...}}, go/types assigns *T to the inner
+	// composite literal, which allocates a heap T and yields *T. Go syntax
+	// forbids taking the address of an elided literal (&{...}), so heapAlloc is
+	// always false here; returning the inner *T directly matches litGoT.
+	if ptrU, isPtr := gotypes.Unalias(litGoT).Underlying().(*gotypes.Pointer); isPtr {
+		return fl.lowerCompositeLitOfType(x, fl.substType(ptrU.Elem()), true)
+	}
 
 	switch u := gotypes.Unalias(litGoT).Underlying().(type) {
 	case *gotypes.Struct:
