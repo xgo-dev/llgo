@@ -85,23 +85,6 @@ func PushHelperName(physSlots int32) string {
 	}
 }
 
-func domLCA(dt *ssa.DomTree, blocks []ssa.BlockID) ssa.BlockID {
-	if len(blocks) == 0 {
-		return 0
-	}
-	lca := blocks[0]
-	for _, b := range blocks[1:] {
-		for lca != b && !dt.Dominates(lca, b) {
-			next := dt.IDom(lca)
-			if next == ssa.NoBlock || next == lca {
-				return 0
-			}
-			lca = next
-		}
-	}
-	return lca
-}
-
 // Apply runs Stage 6.4 precise-shadow GC lowering and single-dominating TLS
 // hoisting on cgu.Funcs[fnIdx]:
 //  1. When caps.NeedsShadowRoots is true, runs liveness.Analyze on preFn.
@@ -254,93 +237,55 @@ func Apply(
 		}
 	}
 
-	// Compute cold-branch shrink-wrapped push block & active region R.
-	var pushBlock ssa.BlockID
-	var inRegion []bool
+	// Compute cold-branch shrink-wrapped push region(s) (disjoint cold subgraphs
+	// whenever a !HasDefer function has a safepoint-free entry-to-return spine).
+	var sp shadowPlan
 	if needShadow {
-		inRegion = make([]bool, preFn.NumBlocks())
-		var spBlocks []ssa.BlockID
-		seenSPBlk := make([]bool, preFn.NumBlocks())
-		if len(activeRanges) > 0 {
-			for sp, isSP := range in.RootInput.Safepoints {
-				if !isSP {
-					continue
-				}
-				sb := preFn.ValueBlock(sp)
-				if reachable[sb] && !seenSPBlk[sb] {
-					seenSPBlk[sb] = true
-					spBlocks = append(spBlocks, sb)
-				}
+		sp = computeShadowPlan(preFn, dt, rpo, reachable, &in, plan, activeRanges, zeroRangeSlots)
+		if len(sp.regions) == 0 {
+			needShadow = false
+			needSlots = false
+			physSlots = 0
+			activeRanges = nil
+			zeroRangeSlots = nil
+			if (!isResumeTLS && len(existingTLSBlocks) <= 1) ||
+				(isResumeTLS && len(existingTLSBlocks) == 0) {
+				return nil
 			}
-		} else {
-			for sp, sm := range plan.Maps {
-				if len(sm.Bindings) == 0 {
-					continue
+		}
+	}
+
+	// Compute shared TLS block when needed (for pre-existing tlsPtr calls or
+	// single-region functions); disjoint cold regions without pre-existing TLS
+	// calls emit region-local runtime.tlsPtr() calls strictly inside each cold
+	// region so the hot fast path executes zero TLS lookups.
+	tlsBlock := ssa.NoBlock
+	if !isResumeTLS {
+		switch {
+		case len(existingTLSBlocks) > 0 && needShadow && len(sp.regions) == 1 && sp.regions[0].preheaderSrc == ssa.NoBlock:
+			tlsBlocks := make([]ssa.BlockID, 0, len(existingTLSBlocks)+1)
+			tlsBlocks = append(tlsBlocks, sp.regions[0].pushBlock)
+			tlsBlocks = append(tlsBlocks, existingTLSBlocks...)
+			tlsBlock = domLCA(dt, tlsBlocks)
+			sp.regions[0].useSharedTLS = true
+		case len(existingTLSBlocks) > 0:
+			tlsBlock = domLCA(dt, existingTLSBlocks)
+			for i := range sp.regions {
+				r := &sp.regions[i]
+				domTarget := r.pushBlock
+				if r.preheaderSrc != ssa.NoBlock {
+					domTarget = r.preheaderSrc
 				}
-				sb := preFn.ValueBlock(sp)
-				if reachable[sb] && !seenSPBlk[sb] {
-					seenSPBlk[sb] = true
-					spBlocks = append(spBlocks, sb)
+				if dt.Dominates(tlsBlock, domTarget) {
+					r.useSharedTLS = true
 				}
 			}
 		}
-		pushBlock = domLCA(dt, spBlocks)
-
-		for {
-			if pushBlock == 0 {
-				copy(inRegion, reachable)
-				break
-			}
-			clear(inRegion)
-			for _, b := range rpo {
-				if dt.Dominates(pushBlock, b) {
-					inRegion[b] = true
-				}
-			}
-			valid := true
-			// Condition 1: pushBlock must not have a back-edge from inside R.
-			pb := preFn.Block(pushBlock)
-			for pi := range pb.NumPreds() {
-				if inRegion[pb.Pred(pi)] {
-					valid = false
-					break
-				}
-			}
-			// Condition 2: every BlockInvoke in R must have its unwind target in R
-			// (unwind edges cannot be split because OpLandingPad blocks accept only
-			// direct BlockInvoke unwind predecessors).
-			if valid {
-				for _, b := range rpo {
-					if !inRegion[b] {
-						continue
-					}
-					blk := preFn.Block(b)
-					if blk.Kind() == lir.BlockInvoke && !inRegion[blk.Succ(1)] {
-						valid = false
-						break
-					}
-				}
-			}
-			if valid {
-				break
-			}
-			next := dt.IDom(pushBlock)
-			if next == ssa.NoBlock || next == pushBlock {
-				pushBlock = 0
-			} else {
-				pushBlock = next
-			}
+	} else {
+		for i := range sp.regions {
+			sp.regions[i].useSharedTLS = true
 		}
-		shrinkShadowRegionExit(preFn, &in, rpo, inRegion, pushBlock, spBlocks)
 	}
-
-	// Compute single dominating TLS block covering pushBlock and all existing TLS uses.
-	tlsBlocks := make([]ssa.BlockID, 0, len(existingTLSBlocks)+1)
-	if needShadow {
-		tlsBlocks = append(tlsBlocks, pushBlock)
-	}
-	tlsBlocks = append(tlsBlocks, existingTLSBlocks...)
-	tlsBlock := domLCA(dt, tlsBlocks)
 
 	// Rebuild postFn cleanly in one pass with hoisted TLS, shadow frame, slot spills,
 	// and balanced 2-operand gcPush*(tls, frame) / gcPop(tls, frame).
@@ -425,11 +370,11 @@ func Apply(
 	// Dynamic NSlots packing: when no stack ranges follow the pointer slots and
 	// physSlots >= 5 (gcPushN), pack only the K live pointers into slots 0..K-1
 	// and update frame.nSlots = K, eliminating all per-safepoint dead-slot zeroing.
-	dynamicNSlots := needSlots && len(activeRanges) == 0 && physSlots >= 5
+	dynamicNSlots := needSlots && sp.maxRangeCount == 0 && physSlots >= 5
 	var slotInStates [][]shadowSlotState
 	if needSlots && !dynamicNSlots {
 		slotInStates = computeShadowSlotInStates(
-			preFn, rpo, inRegion, pushBlock, &in, plan, physSlots, logicalBaseSlot, getExtractPaths,
+			preFn, rpo, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths,
 		)
 	}
 	shadowEmit := newShadowFrameEmitter(
@@ -437,6 +382,46 @@ func Apply(
 		physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
 		dynamicNSlots, slotInStates,
 	)
+
+	var preheaderByEdge map[blockEdge]int
+	for i := range sp.regions {
+		r := &sp.regions[i]
+		if r.preheaderSrc != ssa.NoBlock {
+			r.preheaderBlk = postFn.AddBlock()
+			if preheaderByEdge == nil {
+				preheaderByEdge = make(map[blockEdge]int, len(sp.regions))
+			}
+			preheaderByEdge[blockEdge{from: r.preheaderSrc, to: r.pushBlock}] = i
+		}
+	}
+
+	emitZeroSlots := func(blk ssa.BlockID, slots []ssa.ValueID) {
+		if len(slots) == 0 {
+			return
+		}
+		zeroB := postFn.AddValue(blk, lir.OpConstInt, types.I8T, 0, "")
+		for _, preSlot := range slots {
+			slotBytes := preFn.Value(preSlot).AuxInt
+			if slotBytes <= 0 {
+				continue
+			}
+			szVal := postFn.AddValue(blk, lir.OpConstInt, types.WordT, slotBytes, "")
+			_ = postFn.AddValue(blk, lir.OpMemset, types.VoidT, 1, "", valMap[preSlot], zeroB, szVal)
+		}
+	}
+
+	emitRegionPush := func(blk ssa.BlockID, r *shadowRegion) {
+		if r.useSharedTLS {
+			r.tlsVal = tlsVal
+		} else {
+			r.tlsVal = postFn.AddValue(blk, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
+			postFn.Value(r.tlsVal).AddFlags(lir.FlagNoUnwind)
+		}
+		emitZeroSlots(blk, r.zeroSlots)
+		shadowEmit.tlsVal = r.tlsVal
+		shadowEmit.activeRanges = r.ranges
+		shadowEmit.emitPush(blk)
+	}
 
 	blockOrder := rpo
 	if len(rpo) < nBlocks {
@@ -449,21 +434,21 @@ func Apply(
 		}
 	}
 
-	var cleanupBlk ssa.BlockID
-	getCleanupBlk := func() ssa.BlockID {
-		if cleanupBlk != 0 {
-			return cleanupBlk
+	getCleanupBlk := func(r *shadowRegion) ssa.BlockID {
+		if r.cleanupBlk != 0 {
+			return r.cleanupBlk
 		}
-		cleanupBlk = postFn.AddBlock()
-		lp := postFn.AddValue(cleanupBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
+		r.cleanupBlk = postFn.AddBlock()
+		lp := postFn.AddValue(r.cleanupBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
 		postFn.Value(lp).AddFlags(lir.FlagCleanup)
-		shadowEmit.emitPop(cleanupBlk)
-		_ = postFn.AddValue(cleanupBlk, lir.OpResume, types.VoidT, 0, "", lp)
-		postFn.SetBlock(cleanupBlk, lir.BlockUnreachable, nil, nil)
-		return cleanupBlk
+		shadowEmit.tlsVal = r.tlsVal
+		shadowEmit.emitPop(r.cleanupBlk)
+		_ = postFn.AddValue(r.cleanupBlk, lir.OpResume, types.VoidT, 0, "", lp)
+		postFn.SetBlock(r.cleanupBlk, lir.BlockUnreachable, nil, nil)
+		return r.cleanupBlk
 	}
 	var deferLPadBlk ssa.BlockID
-	getDeferLPadBlk := func() ssa.BlockID {
+	getDeferLPadBlk := func(r *shadowRegion) ssa.BlockID {
 		if deferLPadBlk != 0 {
 			return deferLPadBlk
 		}
@@ -471,7 +456,8 @@ func Apply(
 		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
 		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, types.VoidT, 0, "__llgo_eh_enter_lpad", valMap[in.EHSlot], ex)
 		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		if !inRegion[in.DeferDrainBlk] {
+		if sp.regionOf[in.DeferDrainBlk] != r.id {
+			shadowEmit.tlsVal = r.tlsVal
 			shadowEmit.emitPop(deferLPadBlk)
 		}
 		postPredSources[in.DeferDrainBlk] = append(postPredSources[in.DeferDrainBlk], phiPredSource{
@@ -537,21 +523,11 @@ func Apply(
 				vi++
 			}
 			if needShadow {
-				frameBytes := sfLayout.HeaderSize + int64(physSlots)*types.WordSize + int64(len(activeRanges))*2*types.WordSize
+				frameBytes := sfLayout.HeaderSize + int64(physSlots)*types.WordSize + int64(sp.maxRangeCount)*2*types.WordSize
 				frameVal = postFn.AddValue(nb, lir.OpStackAlloc, types.PtrT, frameBytes, "gc_shadow_frame")
 				shadowEmit.frameVal = frameVal
 			}
-			if len(zeroRangeSlots) > 0 {
-				zeroB := postFn.AddValue(nb, lir.OpConstInt, types.I8T, 0, "")
-				for _, preSlot := range zeroRangeSlots {
-					slotBytes := preFn.Value(preSlot).AuxInt
-					if slotBytes <= 0 {
-						continue
-					}
-					szVal := postFn.AddValue(nb, lir.OpConstInt, types.WordT, slotBytes, "")
-					_ = postFn.AddValue(nb, lir.OpMemset, types.VoidT, 1, "", valMap[preSlot], zeroB, szVal)
-				}
-			}
+			emitZeroSlots(nb, sp.entryZero)
 		} else if vi < ob.NumValues() && ob.Value(vi).Op == lir.OpLandingPad {
 			pv := ob.Value(vi)
 			nv := postFn.AddValue(nb, lir.OpLandingPad, pv.TypeID, pv.AuxInt, pv.AuxSym)
@@ -561,19 +537,29 @@ func Apply(
 			vi++
 		}
 
-		// Phase 3: Hoisted dominating runtime.tlsPtr() in tlsBlock.
-		if origBID == tlsBlock && !isResumeTLS {
+		// Phase 3: Hoisted dominating runtime.tlsPtr() in shared tlsBlock (when present).
+		if tlsBlock != ssa.NoBlock && origBID == tlsBlock && !isResumeTLS {
 			tlsVal = postFn.AddValue(nb, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
 			postFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
 			shadowEmit.tlsVal = tlsVal
 		}
 
 		// Phase 4: Shrink-wrapped runtime.gcPush*(tls, frame) at pushBlock entry.
-		if needShadow && origBID == pushBlock {
-			shadowEmit.emitPush(nb)
+		var curReg *shadowRegion
+		curRegID := 0
+		if needShadow {
+			curRegID = sp.regionOf[origBID]
+			if curRegID > 0 {
+				curReg = &sp.regions[curRegID-1]
+				if origBID == curReg.pushBlock && curReg.preheaderSrc == ssa.NoBlock {
+					emitRegionPush(nb, curReg)
+				} else {
+					shadowEmit.tlsVal = curReg.tlsVal
+				}
+			}
 		}
-		if needSlots && inRegion[origBID] {
-			shadowEmit.enterBlock(origBID, pushBlock)
+		if needSlots && curReg != nil {
+			shadowEmit.enterBlock(origBID, origBID == curReg.pushBlock && curReg.preheaderSrc == ssa.NoBlock)
 		}
 
 		// Phase 5: Copy remaining instructions, inserting safepoint root spills,
@@ -590,18 +576,20 @@ func Apply(
 				valMap[pv.ID] = tlsVal
 				continue
 			}
-			prePopTrap := needShadow && inRegion[origBID] && !in.HasDefer &&
+			prePopTrap := curReg != nil && !in.HasDefer &&
 				ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 &&
-				pv.ID != invokeCtrlID && IsNoHeapArgTrapCall(pv)
+				pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
 			if prePopTrap {
+				shadowEmit.tlsVal = curReg.tlsVal
 				shadowEmit.emitPop(curBlk)
-			} else if needShadow && inRegion[origBID] {
+			} else if curReg != nil {
 				if physSlots > 0 {
 					if sm, isSP := plan.Maps[pv.ID]; isSP {
 						shadowEmit.emitSafepointSpills(curBlk, sm)
 					}
 				}
 				if pv.Op == lir.OpResume {
+					shadowEmit.tlsVal = curReg.tlsVal
 					shadowEmit.emitPop(curBlk)
 				}
 			}
@@ -618,15 +606,15 @@ func Apply(
 			}
 			valMap[pv.ID] = nv
 
-			if needShadow && inRegion[origBID] && !prePopTrap && pv.ID != invokeCtrlID &&
+			if curReg != nil && !prePopTrap && pv.ID != invokeCtrlID &&
 				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				!pv.HasFlag(lir.FlagNoUnwind) {
 				bCont := postFn.AddBlock()
 				var unwBlk ssa.BlockID
 				if in.HasDefer && in.DeferDrainBlk != 0 && reachable[in.DeferDrainBlk] {
-					unwBlk = getDeferLPadBlk()
+					unwBlk = getDeferLPadBlk(curReg)
 				} else {
-					unwBlk = getCleanupBlk()
+					unwBlk = getCleanupBlk(curReg)
 				}
 				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, unwBlk})
 				curBlk = bCont
@@ -643,16 +631,17 @@ func Apply(
 			caseBuf = append(caseBuf, ob.SwitchCase(ci))
 		}
 
-		if needShadow && inRegion[origBID] && ob.Kind() == lir.BlockRet {
+		if curReg != nil && ob.Kind() == lir.BlockRet {
+			shadowEmit.tlsVal = curReg.tlsVal
 			shadowEmit.emitPop(curBlk)
 		}
 
 		succBuf = succBuf[:0]
 		allSuccsOutside := ob.NumSuccs() > 0
 		anySuccOutside := false
-		if needShadow && inRegion[origBID] {
+		if curReg != nil {
 			for si := range ob.NumSuccs() {
-				if inRegion[ob.Succ(si)] {
+				if sp.regionOf[ob.Succ(si)] == curRegID {
 					allSuccsOutside = false
 				} else {
 					anySuccOutside = true
@@ -663,6 +652,7 @@ func Apply(
 		}
 
 		if allSuccsOutside && anySuccOutside {
+			shadowEmit.tlsVal = curReg.tlsVal
 			shadowEmit.emitPop(curBlk)
 			for si := range ob.NumSuccs() {
 				origSucc := ob.Succ(si)
@@ -677,11 +667,12 @@ func Apply(
 			}
 			for si := range ob.NumSuccs() {
 				origSucc := ob.Succ(si)
-				if inRegion[origSucc] {
+				if sp.regionOf[origSucc] == curRegID {
 					succBuf = append(succBuf, newBlk[origSucc])
 					recordPred(origBID, origSucc)
 				} else {
 					bPop := postFn.AddBlock()
+					shadowEmit.tlsVal = curReg.tlsVal
 					shadowEmit.emitPop(bPop)
 					succBuf = append(succBuf, bPop)
 					trampolines = append(trampolines, struct {
@@ -696,12 +687,32 @@ func Apply(
 				postFn.SetBlock(tr.bPop, lir.BlockPlain, nil, []ssa.BlockID{newBlk[tr.origSucc]})
 			}
 		} else {
+			var preheaders []struct {
+				regIdx   int
+				origSucc ssa.BlockID
+			}
 			for si := range ob.NumSuccs() {
 				origSucc := ob.Succ(si)
+				if preheaderByEdge != nil {
+					if rIdx, isPre := preheaderByEdge[blockEdge{from: origBID, to: origSucc}]; isPre {
+						succBuf = append(succBuf, sp.regions[rIdx].preheaderBlk)
+						preheaders = append(preheaders, struct {
+							regIdx   int
+							origSucc ssa.BlockID
+						}{regIdx: rIdx, origSucc: origSucc})
+						continue
+					}
+				}
 				succBuf = append(succBuf, newBlk[origSucc])
 				recordPred(origBID, origSucc)
 			}
 			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
+			for _, ph := range preheaders {
+				r := &sp.regions[ph.regIdx]
+				emitRegionPush(r.preheaderBlk, r)
+				recordPred(origBID, ph.origSucc)
+				postFn.SetBlock(r.preheaderBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[ph.origSucc]})
+			}
 		}
 		copyBlockDebug(postFn.Block(curBlk), ob)
 	}

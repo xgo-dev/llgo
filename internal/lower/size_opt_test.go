@@ -126,10 +126,10 @@ func TestGCInlineHooks64BitSingleHeaderStoreAndLoopWB(t *testing.T) {
 	frame := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 24, "sf")
 
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush1", tls, frame)
-	straightWB := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", tls, dst, val)
+	straightWB := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
 	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
 
-	loopWB := fn.AddValue(bLoop, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", tls, dst, val)
+	loopWB := fn.AddValue(bLoop, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
 	fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bLoop, bExit})
 
 	_ = fn.AddValue(bExit, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
@@ -139,12 +139,12 @@ func TestGCInlineHooks64BitSingleHeaderStoreAndLoopWB(t *testing.T) {
 		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
 	}
 
-	// Straight-line WB in AttrMinSize func stays direct call; loop WB is inlined.
-	if got := fn.Value(straightWB).AuxSym; got != "runtime.gcWriteBarrier" {
-		t.Fatalf("straight-line WB in AttrMinSize func was rewritten to %q, want direct call", got)
+	// Both straight-line and loop WBs in non-cold functions inline the tiny gcPhase guard.
+	if got := fn.Value(straightWB).AuxSym; got != "__llgo.inline.gcWriteBarrier" {
+		t.Fatalf("straight-line WB in non-cold func = %q, want inline wrapper", got)
 	}
 	if got := fn.Value(loopWB).AuxSym; got != "__llgo.inline.gcWriteBarrier" {
-		t.Fatalf("loop WB in AttrMinSize func = %q, want inline wrapper", got)
+		t.Fatalf("loop WB in non-cold func = %q, want inline wrapper", got)
 	}
 
 	// Verify runtime.gcPush1 uses a single 64-bit header store on wordSize==8.

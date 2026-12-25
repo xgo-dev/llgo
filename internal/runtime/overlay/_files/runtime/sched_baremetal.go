@@ -113,8 +113,7 @@ func gcPop(tls, frame unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
-	_ = tls
+func gcWriteBarrier(dst, val unsafe.Pointer) {
 	if gcPhase != gcPhaseMark || dst == nil {
 		return
 	}
@@ -127,8 +126,7 @@ func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcWriteBarrierRange(tls, dst unsafe.Pointer, size uintptr) {
-	_ = tls
+func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 	if gcPhase != gcPhaseMark || dst == nil || size == 0 {
 		return
 	}

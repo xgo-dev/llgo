@@ -197,14 +197,12 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 			needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && elemT.HasPointers() &&
 				!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 			if needWB {
-				tls := fl.emitTLSLoad(bCopy)
-				wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+				wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 				fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 			}
 			_ = fl.lirFn.AddValue(bCopy, lir.OpMemmove, fl.tl.voidT, elemAlign, "", dstPtr, otherPtr, byteLen)
 			if needWB {
-				tls := fl.emitTLSLoad(bCopy)
-				wbPost := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+				wbPost := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 				fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
 			}
 			fl.lirFn.SetBlock(bCopy, lir.BlockPlain, nil, []ssa.BlockID{bAfter})
@@ -308,14 +306,12 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 	needWB := elemHasPtrs && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
 		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 	if needWB {
-		tls := fl.emitTLSLoad(bCopy)
-		wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+		wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 	}
 	_ = fl.lirFn.AddValue(bCopy, lir.OpMemmove, fl.tl.voidT, elemAlign, "", dstPtr, srcPtr, byteLen)
 	if needWB {
-		tls := fl.emitTLSLoad(bCopy)
-		wbPost := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+		wbPost := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 		fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
 	}
 	fl.lirFn.SetBlock(bCopy, lir.BlockPlain, nil, []ssa.BlockID{bDone})
@@ -378,8 +374,7 @@ func (fl *funcLowerer) lowerSliceClear(v goir.Value) error {
 	needWB := elemT.HasPointers() && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
 		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 	if needWB {
-		tls := fl.emitTLSLoad(bClear)
-		wbPre := fl.lirFn.AddValue(bClear, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, slPtr, byteLen)
+		wbPre := fl.lirFn.AddValue(bClear, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", slPtr, byteLen)
 		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 	}
 	zeroB := fl.lirFn.AddValue(bClear, lir.OpConstInt, fl.tl.i8T, 0, "")

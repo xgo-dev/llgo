@@ -253,8 +253,7 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 		needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && elemT.HasPointers() &&
 			!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 		if needWB {
-			tls := fl.emitTLSLoad(bZero)
-			wbPre := fl.lirFn.AddValue(bZero, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+			wbPre := fl.lirFn.AddValue(bZero, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 			fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 		}
 		zeroB := fl.lirFn.AddValue(bZero, lir.OpConstInt, fl.tl.i8T, 0, "")

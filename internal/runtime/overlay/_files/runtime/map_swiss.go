@@ -25,10 +25,8 @@ func init() {
 	ensureMapsAlgInit()
 }
 
-func ensureMapsAlgInit() {
-	if rtAtomicLoad32(&mapsAlgDone) != 0 {
-		return
-	}
+//go:noinline
+func ensureMapsAlgInitSlow() {
 	rtMapsInitLock.lock()
 	if rtAtomicLoad32(&mapsAlgDone) == 0 {
 		initMapAlg()
@@ -37,13 +35,62 @@ func ensureMapsAlgInit() {
 	rtMapsInitLock.unlock()
 }
 
+func ensureMapsAlgInit() {
+	if rtAtomicLoadRelaxed32(&mapsAlgDone) != 0 {
+		return
+	}
+	ensureMapsAlgInitSlow()
+}
+
 // --- Runtime hooks pushed into unmodified GOROOT internal/runtime/maps ---
 
 //go:linkname mapsFatal internal/runtime/maps.fatal
 func mapsFatal(s string) { gopanic(plainError(s)) }
 
+//go:noinline
+//go:nosplit
+func rtMapsRandSeedSlow() uint64 {
+	mp := rtCurrentM()
+	if mp == nil {
+		return 0x9e3779b97f4a7c15
+	}
+	x := mp.randState
+	if x == 0 {
+		x = uint64(osNanotime()) ^ (uint64(mp.id+1) * 0x9e3779b97f4a7c15) ^ 0x2545f4914f6cdd1d
+	}
+	x += 0x9e3779b97f4a7c15
+	mp.randState = x
+	z := x
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// rtMapsFastRand returns a fast lock-free per-M SplitMix64 random value for
+// per-map hash seeds and iteration randomization (seeded lazily per M from
+// nanotime and M ID, avoiding rtRandLock + chacha8rand on every make(map)).
+//
+//go:nosplit
+func rtMapsFastRand() uint64 {
+	mp := gTLS.m
+	if mp == nil {
+		return rtMapsRandSeedSlow()
+	}
+	x := mp.randState
+	if x == 0 {
+		return rtMapsRandSeedSlow()
+	}
+	x += 0x9e3779b97f4a7c15
+	mp.randState = x
+	z := x
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
 //go:linkname mapsRand internal/runtime/maps.rand
-func mapsRand() uint64 { return rand() }
+//go:nosplit
+func mapsRand() uint64 { return rtMapsFastRand() }
 
 //go:linkname mapsBootstrapRand internal/runtime/maps.bootstrapRand
 func mapsBootstrapRand() uint64 { return rand() }
@@ -77,7 +124,7 @@ func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
 		return
 	}
 	if t.PtrBytes > 0 {
-		gcWriteBarrierRange(tlsPtr(), dst, t.Size_)
+		gcWriteBarrierRange(dst, t.Size_)
 	}
 	memmove(dst, src, t.Size_)
 }
@@ -88,7 +135,7 @@ func mapsTypedmemclr(t *abi.Type, ptr unsafe.Pointer) {
 		return
 	}
 	if t.PtrBytes > 0 {
-		gcWriteBarrierRange(tlsPtr(), ptr, t.Size_)
+		gcWriteBarrierRange(ptr, t.Size_)
 	}
 	memclrNoHeapPointers(ptr, t.Size_)
 }
@@ -107,19 +154,49 @@ const (
 	_ uint = uint(int64(16+4*unsafe.Sizeof(uintptr(0))) - int64(unsafe.Sizeof(maps.Map{})))
 )
 
-const maxMapAlloc = uintptr(1) << (unsafe.Sizeof(uintptr(0))*6 - 2)
+// rtMapHdr mirrors the fixed leading fields of Go 1.24+ internal/runtime/maps.Map
+// (used @0, seed @8, dirPtr @8+wordSize).
+type rtMapHdr struct {
+	used uint64
+	seed uintptr
+}
+
+const (
+	_ uint = uint(int64(unsafe.Offsetof(rtMapHdr{}.seed)) - 8)
+	_ uint = uint(8 - int64(unsafe.Offsetof(rtMapHdr{}.seed)))
+
+	mapGroupSlots = 8
+	maxMapAlloc   = uintptr(1) << (unsafe.Sizeof(uintptr(0))*6 - 2)
+)
 
 func makemap_small() *maps.Map {
 	ensureMapsAlgInit()
 	return maps.NewEmptyMap()
 }
 
-func makemap(t *abiMapType, hint int, m *maps.Map) *maps.Map {
+//go:noinline
+func makemapSlow(t *abiMapType, hint int, m *maps.Map) *maps.Map {
 	ensureMapsAlgInit()
 	if hint < 0 {
 		hint = 0
 	}
 	return maps.NewMap(t, uintptr(hint), m, maxMapAlloc)
+}
+
+func makemap(t *abiMapType, hint int, m *maps.Map) *maps.Map {
+	if m != nil && hint >= 0 && hint <= mapGroupSlots && rtAtomicLoadRelaxed32(&mapsAlgDone) != 0 {
+		if mp := gTLS.m; mp != nil && mp.randState != 0 {
+			x := mp.randState + 0x9e3779b97f4a7c15
+			mp.randState = x
+			z := (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+			z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+			(*rtMapHdr)(unsafe.Pointer(m)).seed = uintptr(z ^ (z >> 31))
+			return m
+		}
+		(*rtMapHdr)(unsafe.Pointer(m)).seed = uintptr(rtMapsRandSeedSlow())
+		return m
+	}
+	return makemapSlow(t, hint, m)
 }
 
 func makemap64(t *abiMapType, hint int64, m *maps.Map) *maps.Map {

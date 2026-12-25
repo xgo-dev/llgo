@@ -233,10 +233,11 @@ var (
 
 //go:nosplit
 func tlsPtr() unsafe.Pointer {
-	if gTLS.m == nil {
+	t := &gTLS
+	if t.m == nil {
 		rtInitMainThread()
 	}
-	return unsafe.Pointer(&gTLS)
+	return unsafe.Pointer(t)
 }
 
 //go:nosplit
@@ -367,9 +368,8 @@ func gcPop(tls, frame unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
-	_ = tls
-	if rtAtomicLoad32(&gcPhase) != gcPhaseMark || dst == nil {
+func gcWriteBarrier(dst, val unsafe.Pointer) {
+	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil {
 		return
 	}
 	if oldVal := *(*unsafe.Pointer)(dst); oldVal != nil {
@@ -381,9 +381,8 @@ func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcWriteBarrierRange(tls, dst unsafe.Pointer, size uintptr) {
-	_ = tls
-	if rtAtomicLoad32(&gcPhase) != gcPhaseMark || dst == nil || size == 0 {
+func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
+	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil || size == 0 {
 		return
 	}
 	gcShadeRangeWords(dst, size)

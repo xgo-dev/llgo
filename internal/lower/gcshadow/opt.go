@@ -189,8 +189,8 @@ func killBlockRedefs(preFn *lir.Func, bid ssa.BlockID, state []shadowSlotState) 
 func computeShadowSlotInStates(
 	preFn *lir.Func,
 	rpo []ssa.BlockID,
-	inRegion []bool,
-	pushBlock ssa.BlockID,
+	regionOf []int,
+	regions []shadowRegion,
 	in *Input,
 	plan *liveness.Plan,
 	physSlots int32,
@@ -200,19 +200,10 @@ func computeShadowSlotInStates(
 	nBlocks := preFn.NumBlocks()
 	inState := make([][]shadowSlotState, nBlocks)
 	for _, b := range rpo {
-		if inRegion[b] {
+		if regionOf[b] > 0 {
 			inState[b] = make([]shadowSlotState, physSlots)
 		}
 	}
-	for s := range physSlots {
-		inState[pushBlock][s] = shadowSlotState{kind: slotNull}
-	}
-	if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && inRegion[in.DeferDrainBlk] {
-		for s := range physSlots {
-			inState[in.DeferDrainBlk][s] = shadowSlotState{kind: slotUnknown}
-		}
-	}
-
 	queue := make([]ssa.BlockID, 0, len(rpo))
 	inQueue := make([]bool, nBlocks)
 	enqueue := func(b ssa.BlockID) {
@@ -221,8 +212,17 @@ func computeShadowSlotInStates(
 			queue = append(queue, b)
 		}
 	}
-	enqueue(pushBlock)
-	if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && inRegion[in.DeferDrainBlk] {
+	for i := range regions {
+		pb := regions[i].pushBlock
+		for s := range physSlots {
+			inState[pb][s] = shadowSlotState{kind: slotNull}
+		}
+		enqueue(pb)
+	}
+	if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && regionOf[in.DeferDrainBlk] > 0 {
+		for s := range physSlots {
+			inState[in.DeferDrainBlk][s] = shadowSlotState{kind: slotUnknown}
+		}
 		enqueue(in.DeferDrainBlk)
 	}
 
@@ -242,7 +242,7 @@ func computeShadowSlotInStates(
 		for vi := range ob.NumValues() {
 			pv := ob.Value(vi)
 			prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
-				vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && IsNoHeapArgTrapCall(pv)
+				vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
 			if prePopTrap {
 				continue
 			}
@@ -272,7 +272,7 @@ func computeShadowSlotInStates(
 
 		for si := range ob.NumSuccs() {
 			succ := ob.Succ(si)
-			if !inRegion[succ] {
+			if regionOf[succ] != regionOf[bid] {
 				continue
 			}
 			dst := inState[succ]
@@ -434,10 +434,10 @@ func newShadowFrameEmitter(
 	return e
 }
 
-func (e *shadowFrameEmitter) enterBlock(origBID, pushBlock ssa.BlockID) {
+func (e *shadowFrameEmitter) enterBlock(origBID ssa.BlockID, isFreshRegionEntry bool) {
 	if e.dynamicNSlots {
 		clear(e.dynSlotState)
-		if origBID == pushBlock {
+		if isFreshRegionEntry {
 			e.dynNSlots = 0
 		} else {
 			e.dynNSlots = -1

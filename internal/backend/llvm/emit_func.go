@@ -23,6 +23,7 @@ type funcState struct {
 	isInvokeCtrl     []bool
 	lpadRawName      []string
 	hoistedAllocas   []*lir.Value
+	tlsGlobals       map[string]bool
 	hasEH            bool
 	personality      string
 	tmpCounter       int
@@ -242,6 +243,14 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 		lpadRawName:     make([]string, nVals),
 	}
 	e.prepareCABIFuncHeader(fs)
+	for i := range e.cgu.Globals {
+		if e.cgu.Globals[i].TLSModel != lir.TLSNone {
+			if fs.tlsGlobals == nil {
+				fs.tlsGlobals = make(map[string]bool, 4)
+			}
+			fs.tlsGlobals[e.cgu.Globals[i].Sym] = true
+		}
+	}
 
 	bid := fn.EntryBlock()
 	for bi := 0; bi < fn.NumBlocks(); bi++ {
@@ -321,6 +330,13 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 					return nil, fmt.Errorf("llvm: %s %s OpSymAddr has empty symbol", fn.Spec.Sym, v)
 				}
 				e.refExtGlobals[v.AuxSym] = true
+				if fs.tlsGlobals[v.AuxSym] {
+					// Materialize thread-local global addresses via @llvm.threadlocal.address.p0
+					// as a hoisted SSA value so LLVM CSEs and keeps the TLS base pointer in a
+					// register across calls instead of rematerializing _tlv_get_addr on Darwin.
+					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+					break
+				}
 				expr := quoteSym(v.AuxSym)
 				if v.AuxInt != 0 {
 					expr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", expr, e.rt.addrIntType, v.AuxInt)
@@ -434,6 +450,9 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 		}
 		var term bool
 		err := e.emitWithDbgLoc(locID, func() error {
+			if v.Op == lir.OpSymAddr {
+				return e.emitTLSSymAddr(fs, v)
+			}
 			var ierr error
 			term, ierr = e.emitInst(fs, v)
 			return ierr
@@ -525,6 +544,35 @@ func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
 		e.out.WriteString(" ]")
 	}
 	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) emitTLSSymAddr(fs *funcState, v *lir.Value) error {
+	const intrSym = "llvm.threadlocal.address.p0"
+	e.registerIntrinsic(intrSym, "ptr", []string{"ptr"}, nil)
+	dst := fs.valExpr[int(v.ID)]
+	base := dst
+	if v.AuxInt != 0 {
+		base = fs.nextTmp("tls")
+	}
+	e.out.WriteString("  ")
+	e.out.WriteString(base)
+	e.out.WriteString(" = call ptr ")
+	e.out.WriteString(quoteSym(intrSym))
+	e.out.WriteString("(ptr ")
+	e.out.WriteString(quoteSym(v.AuxSym))
+	e.out.WriteString(")\n")
+	if v.AuxInt != 0 {
+		e.out.WriteString("  ")
+		e.out.WriteString(dst)
+		e.out.WriteString(" = getelementptr i8, ptr ")
+		e.out.WriteString(base)
+		e.out.WriteString(", ")
+		e.out.WriteString(e.rt.addrIntType)
+		e.out.WriteByte(' ')
+		e.out.WriteString(strconv.FormatInt(v.AuxInt, 10))
+		e.out.WriteByte('\n')
+	}
 	return nil
 }
 

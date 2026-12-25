@@ -33,8 +33,8 @@ func TestAttachRuntimeInlineHooks(t *testing.T) {
 	sz := fn.AddValue(b0, lir.OpConstInt, i64T, 16, "")
 
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush1", tls, frame)
-	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", tls, dst, val)
-	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", tls, dst, sz)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
@@ -56,7 +56,7 @@ func TestAttachRuntimeInlineHooks(t *testing.T) {
 		`define internal void @"__llgo.inline.gcWriteBarrier"`,
 		`define internal void @"__llgo.inline.gcWriteBarrierRange"`,
 		`alwaysinline`,
-		`load atomic i32, ptr @"runtime.gcPhase" acquire, align 4`,
+		`load i32, ptr @"runtime.gcPhase", align 4`,
 		`tail call void @"runtime.gcWriteBarrier"`,
 		`tail call void @"runtime.gcWriteBarrierRange"`,
 	} {
@@ -94,7 +94,7 @@ func TestAttachRuntimeInlineHooksWasm32(t *testing.T) {
 	frame := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 16, "sf")
 	sz := fn.AddValue(b0, lir.OpConstInt, i32T, 8, "")
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush2", tls, frame)
-	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", tls, dst, sz)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
 	spec, err := target.Resolve("wasip1", "wasm", "")
@@ -111,7 +111,7 @@ func TestAttachRuntimeInlineHooksWasm32(t *testing.T) {
 	for _, want := range []string{
 		`define available_externally void @"runtime.gcPush2"`,
 		`define internal void @"__llgo.inline.gcWriteBarrierRange"`,
-		`i32 %p2`,
+		`i32 %p1`,
 	} {
 		if !strings.Contains(ir, want) {
 			t.Fatalf("missing %q in wasm32 IR:\n%s", want, ir)
