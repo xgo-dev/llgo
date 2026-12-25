@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: newgen.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -52,7 +53,7 @@ jobs:
             exit 1
           fi
 
-          go test -race -count=1 "${PKGS[@]}"
+          go test -race -count=1 -covermode=atomic -coverprofile=coverage-newgen-linux.txt "${PKGS[@]}"
           go vet ./...
 
           TMP_DIR="$(mktemp -d)"
@@ -92,6 +93,19 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
+      - name: Upload Linux coverage report to Codecov
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-linux.txt') != '' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          use_pypi: true
+          version: "11.3.1"
+          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          files: coverage-newgen-linux.txt
+          flags: newgen-linux
+          disable_search: true
+
   newgen-macos:
     name: NewGen packages (macOS arm64)
     runs-on: macos-latest
@@ -125,7 +139,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
-          go test -count=1 "${PKGS[@]}"
+          go test -count=1 -covermode=atomic -coverprofile=coverage-newgen-macos.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -155,6 +169,44 @@ jobs:
             RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$TMP_DIR/cache" . 2>&1)"
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
+
+      - name: Select supported Python for Codecov on macOS
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' }}
+        id: macos_codecov_python
+        continue-on-error: true
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          update-environment: false
+
+      - name: Install Codecov CLI with isolated macOS Python
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' && steps.macos_codecov_python.outputs.python-path != '' }}
+        id: macos_codecov
+        continue-on-error: true
+        shell: bash
+        env:
+          CODECOV_PYTHON: ${{ steps.macos_codecov_python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/llgo-codecov"
+          "$CODECOV_PYTHON" -m venv "$venv"
+          "$venv/bin/python" -m pip install --only-binary=:all: codecov-cli==11.3.1
+          "$venv/bin/codecovcli" --version
+          echo "binary=$venv/bin/codecovcli" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS coverage report to Codecov
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' && steps.macos_codecov.outputs.binary != '' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          binary: ${{ steps.macos_codecov.outputs.binary }}
+          use_pypi: true
+          version: "11.3.1"
+          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          files: coverage-newgen-macos.txt
+          flags: newgen-macos
+          disable_search: true
 
   newgen-windows:
     name: NewGen packages (Windows amd64)
@@ -204,7 +256,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the Windows runner on host-native windows/amd64 execution.
-          go test -count=1 "${PKGS[@]}"
+          go test -count=1 -covermode=atomic -coverprofile=coverage-newgen-windows.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -229,6 +281,49 @@ jobs:
             cd "$TMP_DIR/smoke"
             GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
           )
+
+      - name: Select supported Python for Codecov on Windows
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' }}
+        id: windows_codecov_python
+        continue-on-error: true
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          update-environment: false
+
+      - name: Install Codecov CLI with isolated Windows Python
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' && steps.windows_codecov_python.outputs.python-path != '' }}
+        id: windows_codecov
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CODECOV_PYTHON: ${{ steps.windows_codecov_python.outputs.python-path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $venv = Join-Path $env:RUNNER_TEMP "llgo-codecov"
+          & $env:CODECOV_PYTHON -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw "Creating Codecov venv failed: $LASTEXITCODE" }
+          $venvPython = Join-Path $venv "Scripts\python.exe"
+          & $venvPython -m pip install --only-binary=:all: codecov-cli==11.3.1
+          if ($LASTEXITCODE -ne 0) { throw "Installing Codecov CLI failed: $LASTEXITCODE" }
+          $binary = Join-Path $venv "Scripts\codecovcli.exe"
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw "Codecov CLI version probe failed: $LASTEXITCODE" }
+          "binary=$binary" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Windows coverage report to Codecov
+        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' && steps.windows_codecov.outputs.binary != '' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          binary: ${{ steps.windows_codecov.outputs.binary }}
+          use_pypi: true
+          version: "11.3.1"
+          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          files: coverage-newgen-windows.txt
+          flags: newgen-windows
+          disable_search: true
 
   formal-models:
     name: Formal verification (Go checkers & BFS models)
