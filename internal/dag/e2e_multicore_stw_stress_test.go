@@ -196,17 +196,28 @@ func runPipeNetpollAndSTWGCStorm() int64 {
 }
 
 func runMultiMTimerOrderingStress() int {
-	// Verify multi-M timer firing, Stop, Reset, and AfterFunc completion while
-	// 4 OS threads are active and GC runs concurrently.
+	// Verify multi-M timer firing, Stop, Reset, non-premature deadlines, and
+	// AfterFunc completion while 4 OS threads are active and GC runs concurrently.
+	// Note: time.AfterFunc invokes each callback in its own goroutine, so under
+	// GOMAXPROCS=4 + concurrent runtime.GC() two timers expiring during a STW/VM
+	// pause may acquire mu in either order. Assert exact membership, suppression
+	// of the stopped timer, and monotonic non-premature firing deadlines instead
+	// of racing callback goroutine lock acquisition order.
 	const rounds = 6
 	total := 0
 	for r := 0; r < rounds; r++ {
 		var mu sync.Mutex
-		var order []int
+		fired := make(map[int]time.Duration, 3)
 		done := make(chan struct{}, 3)
+		start := time.Now()
 		record := func(id int) {
+			elapsed := time.Since(start)
 			mu.Lock()
-			order = append(order, id)
+			if _, dup := fired[id]; dup {
+				mu.Unlock()
+				panic(fmt.Sprintf("round %d duplicate timer %d", r, id))
+			}
+			fired[id] = elapsed
 			mu.Unlock()
 			done <- struct{}{}
 		}
@@ -221,6 +232,7 @@ func runMultiMTimerOrderingStress() int {
 		if tStop.Stop() {
 			panic("expected second Stop to return false")
 		}
+		resetAt := time.Since(start)
 		if !t2.Reset(30 * time.Millisecond) {
 			panic("expected active timer Reset to return true")
 		}
@@ -231,10 +243,28 @@ func runMultiMTimerOrderingStress() int {
 		}
 		_ = t1
 		_ = t3
-		if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
-			panic(fmt.Sprintf("round %d timer order mismatch: %v", r, order))
+		if len(fired) != 3 {
+			panic(fmt.Sprintf("round %d unexpected fired count: %v", r, fired))
 		}
-		total += len(order)
+		if _, stopped := fired[99]; stopped {
+			panic(fmt.Sprintf("round %d stopped timer 99 fired", r))
+		}
+		d1, ok1 := fired[1]
+		d2, ok2 := fired[2]
+		d3, ok3 := fired[3]
+		if !ok1 || !ok2 || !ok3 {
+			panic(fmt.Sprintf("round %d missing timer id: %v", r, fired))
+		}
+		if d1 < 10*time.Millisecond {
+			panic(fmt.Sprintf("round %d timer 1 fired prematurely: %v", r, d1))
+		}
+		if d2 < resetAt+25*time.Millisecond {
+			panic(fmt.Sprintf("round %d reset timer 2 fired prematurely: %v (resetAt=%v)", r, d2, resetAt))
+		}
+		if d3 < 40*time.Millisecond {
+			panic(fmt.Sprintf("round %d timer 3 fired prematurely: %v", r, d3))
+		}
+		total += len(fired)
 	}
 	return total
 }
