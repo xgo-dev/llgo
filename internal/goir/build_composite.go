@@ -107,8 +107,8 @@ func (fl *funcLowerer) lowerMethodValueForExpr(x *ast.SelectorExpr, sel *gotypes
 
 	recvVal, recvGoT := fl.lowerMethodReceiver(x.X, sel, x.Pos())
 	recvTID := fl.vals[recvVal].typeID
-	targetSym, _ := fl.resolveMethodInst(fn, recvGoT, x.Sel)
-	fl.synthesizeBoundMethodThunk(thunkSym, mvalSig, recvTID, targetSym)
+	targetSym, fnSig := fl.resolveMethodInst(fn, recvGoT, x.Sel)
+	fl.synthesizeBoundMethodThunk(thunkSym, mvalSig, recvTID, fn, targetSym, fnSig)
 	res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(thunkSym), 0, 0, []TypeID{mvalTID}, x.Pos(), recvVal)
 	return res[0]
 }
@@ -198,7 +198,7 @@ func (fl *funcLowerer) lowerGenericFuncValue(fun ast.Expr, indexNode ast.Expr) i
 	return fl.emitZeroValue(fl.b.types.lower(fl.exprConcreteType(indexNode)))
 }
 
-func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, targetSym string) {
+func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, fn *gotypes.Func, targetSym string, fnSig *gotypes.Signature) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
 	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
@@ -219,7 +219,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 	for i := range sigT.NumParams() {
 		callArgs[i+1] = sub.emitInBlock(0, irVal{op: OpParam, typeID: sigT.ParamID(i), auxInt: int64(i), slotID: -1})
 	}
-	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
+	res := sub.emitCallToFuncObj(fn, targetSym, fnSig, callArgs, token.NoPos)
 	sub.termRet(res...)
 	fl.setErr(sub.finish())
 }
@@ -329,9 +329,9 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		return
 	}
 
-	targetSym, _ := fl.resolveMethodInst(fn, wantRecvT, selIdent)
+	targetSym, instSig := fl.resolveMethodInst(fn, wantRecvT, selIdent)
 	callArgs := append([]int{recvVal}, params[1:]...)
-	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
+	res := sub.emitCallToFuncObj(fn, targetSym, instSig, callArgs, token.NoPos)
 	sub.termRet(res...)
 	fl.setErr(sub.finish())
 }

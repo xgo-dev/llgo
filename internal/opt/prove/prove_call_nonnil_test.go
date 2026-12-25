@@ -146,3 +146,72 @@ func TestProveCallNonNilAndMakeIfaceSoundness(t *testing.T) {
 		t.Fatalf("IndirectNonNil expected 3/4 FlagNonNil, got %d/%d:\n%s", f4NonNil, f4Total, fn4.String())
 	}
 }
+
+func TestProve_ExternWeakGlobalAndFuncNotMarkedNonNil(t *testing.T) {
+	pkg := goir.NewPackage("example.com/weaknn", 8, 8)
+	i32T := pkg.AddBasicType(goir.TypeInt32)
+	ptrI32 := pkg.AddPointerType(i32T)
+	fnT := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+	pkg.AddGlobal(goir.Global{Sym: "weak_ext_var", TypeID: i32T, External: true, Weak: true})
+	pkg.AddGlobal(goir.Global{Sym: "strong_var", TypeID: i32T})
+
+	weakVarSym := pkg.AddSymbol("weak_ext_var")
+	strongVarSym := pkg.AddSymbol("strong_var")
+	weakFnSym := pkg.AddSymbol("weak_ext_fn")
+	strongFnSym := pkg.AddSymbol("strong_fn")
+
+	weakDecl := pkg.NewFuncBuilder("weak_ext_fn", fnT)
+	weakDecl.SetPolicy(goir.PolicyWeak)
+	_ = pkg.AddFunc(weakDecl)
+
+	strongFn := pkg.NewFuncBuilder("strong_fn", fnT)
+	sb0 := strongFn.NewBlock()
+	sb0.Set(goir.Ret())
+	_ = pkg.AddFunc(strongFn)
+
+	fb := pkg.NewFuncBuilder("example.com/weaknn.Check", fnT)
+	b0 := fb.NewBlock()
+	wVar := b0.AddOp(goir.OpGlobalAddr, ptrI32, ssa.NoValue, 0, weakVarSym, 0)
+	_, m1 := b0.AddMemOp(goir.OpNilCheck, fb.InitMem(), 0, 0, 0, nil, wVar.ID())
+	sVar := b0.AddOp(goir.OpGlobalAddr, ptrI32, ssa.NoValue, 0, strongVarSym, 0)
+	_, m2 := b0.AddMemOp(goir.OpNilCheck, m1.ID(), 0, 0, 0, nil, sVar.ID())
+	wFn := b0.AddOp(goir.OpFuncAddr, fnT, ssa.NoValue, 0, weakFnSym, 0)
+	_, m3 := b0.AddMemOp(goir.OpCallIndirect, m2.ID(), 0, 0, 0, nil, wFn.ID())
+	sFn := b0.AddOp(goir.OpFuncAddr, fnT, ssa.NoValue, 0, strongFnSym, 0)
+	_, _ = b0.AddMemOp(goir.OpCallIndirect, m3.ID(), 0, 0, 0, nil, sFn.ID())
+	b0.Set(goir.Ret())
+	_ = pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	work := pkg.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+
+	fn := work.Func("example.com/weaknn.Check")
+	nilChecks, nonNilCalls, weakNilCalls := 0, 0, 0
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op() == goir.OpNilCheck {
+				nilChecks++
+			}
+			if v.Op() == goir.OpCallIndirect {
+				if v.HasFlag(goir.FlagNonNil) {
+					nonNilCalls++
+				} else {
+					weakNilCalls++
+				}
+			}
+		}
+	}
+	if nilChecks != 1 || nonNilCalls != 1 || weakNilCalls != 1 {
+		t.Fatalf("expected 1 kept NilCheck (weak_ext_var), 1 nonNilCall (strong_fn), 1 unchecked call (weak_ext_fn), got %d/%d/%d:\n%s",
+			nilChecks, nonNilCalls, weakNilCalls, fn.String())
+	}
+}

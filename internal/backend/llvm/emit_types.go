@@ -210,7 +210,7 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrReadOnly) {
 		attrs = append(attrs, "memory(read)")
 	}
-	if isDef && e.opts.Race {
+	if isDef && e.opts.Race && !isTSanUninstrumentedSyncSym(spec.Sym) {
 		attrs = append(attrs, "sanitize_thread")
 	}
 	if isDef && e.opts.ASan {
@@ -326,6 +326,20 @@ func llvmInterruptAttr(triple, mode string) (string, error) {
 		}
 	default:
 		return "", fmt.Errorf("unsupported interrupt attribute (mode %q) for target %q", m, triple)
+	}
+}
+
+func isTSanUninstrumentedSyncSym(sym string) bool {
+	// Go stdlib's internal/sync.Mutex slow paths perform benign non-atomic
+	// spin-reads of m.state while delegating all acquire/release edges to
+	// sync/atomic and runtime semaphores (which remain TSan-instrumented).
+	switch sym {
+	case "(*internal/sync.Mutex).TryLock",
+		"(*internal/sync.Mutex).lockSlow",
+		"(*internal/sync.Mutex).unlockSlow":
+		return true
+	default:
+		return false
 	}
 }
 

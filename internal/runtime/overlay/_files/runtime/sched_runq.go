@@ -330,8 +330,9 @@ func rtAnyStealableWork() bool {
 			return true
 		}
 		if rtAtomicLoadPtr(&pp.runnext) != nil {
+			vm := (*mState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&pp.m))))
 			if rtAtomicLoadRelaxed32(&pp.directHandoffs) == 0 ||
-				pp.m == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&pp.m.cState))) != uint32(mCStateGo) {
+				vm == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState))) != uint32(mCStateGo) {
 				return true
 			}
 		}
@@ -367,7 +368,6 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 			if stealRunNext {
 				if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
 					if rtAtomicCasPtr(&victim.runnext, rn, nil) {
-						rtAtomicStore32(&victim.directHandoffs, 0)
 						return (*g)(rn)
 					}
 				}
@@ -432,7 +432,8 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 		if victim == pp {
 			continue
 		}
-		victimIdle := victim.m == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&victim.m.cState))) != uint32(mCStateGo)
+		vm := (*mState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&victim.m))))
+		victimIdle := vm == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState))) != uint32(mCStateGo)
 		stealRN := victimIdle || (forceHysteresis && rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0)
 		if gp := pRunqSteal(pp, victim, stealRN); gp != nil {
 			if pp.directHandoffs != 0 {
@@ -445,7 +446,6 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 				gen := rtAtomicLoad32(&victim.runnextGen)
 				if rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0 {
 					if forceHysteresis && rtAtomicCasPtr(&victim.runnext, rn, nil) {
-						rtAtomicStore32(&victim.directHandoffs, 0)
 						return (*g)(rn)
 					}
 				}
@@ -468,7 +468,6 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	curGen := rtAtomicLoad32(&victim.runnextGen)
 	if curG == *seenG && curGen == *seenGen {
 		if rtAtomicCasPtr(&victim.runnext, curG, nil) {
-			rtAtomicStore32(&victim.directHandoffs, 0)
 			if pp.directHandoffs != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}

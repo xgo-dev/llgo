@@ -215,10 +215,10 @@ func rtSpawnWorkerM(id int32) bool {
 	pp := &rtAllP[id]
 	mp.id = id
 	mp.isMain = false
-	mp.cState = mCStateIdle
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	mp.p = unsafe.Pointer(pp)
 	pp.id = id
-	pp.m = mp
+	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&pp.m)), unsafe.Pointer(mp))
 	entry := rtWorkerEntryCodePtr()
 	if entry == nil {
 		return false
