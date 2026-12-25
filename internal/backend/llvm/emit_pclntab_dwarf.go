@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/dwarf"
 	"debug/macho"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -132,22 +133,16 @@ func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pc
 		return strings.Compare(a.name, b.name)
 	})
 
+	nextAddr := computeNextGreaterAddrs(allText, textEnd, func(s rawSym) uint64 { return s.value })
 	var funcs []*pclnFuncRecord
 	for i, rs := range allText {
 		meta, ok := funcMap[rs.name]
 		if !ok {
 			continue
 		}
-		endAddr := textEnd
-		for j := i + 1; j < len(allText); j++ {
-			if allText[j].value > rs.value {
-				endAddr = allText[j].value
-				break
-			}
-		}
 		var sz uint32
-		if endAddr > rs.value {
-			sz = uint32(endAddr - rs.value)
+		if nextAddr[i] > rs.value {
+			sz = uint32(nextAddr[i] - rs.value)
 		}
 		funcs = append(funcs, &pclnFuncRecord{
 			asmSym:  meta.asmSym,
@@ -163,10 +158,154 @@ func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pc
 		return nil, nil
 	}
 
-	if dw, derr := mf.DWARF(); derr == nil && dw != nil {
+	if dw, derr := loadRelocatedMachODWARF(mf); derr == nil && dw != nil {
 		extractDWARFPCLN(dw, funcs)
 	}
 	return funcs, nil
+}
+
+// computeNextGreaterAddrs returns, for each element of a value-sorted slice,
+// the next strictly greater address (or end when no greater element exists) in O(n).
+func computeNextGreaterAddrs[T any](sorted []T, end uint64, addr func(T) uint64) []uint64 {
+	next := make([]uint64, len(sorted))
+	cur := end
+	for i := len(sorted) - 1; i >= 0; i-- {
+		if i+1 < len(sorted) && addr(sorted[i+1]) > addr(sorted[i]) {
+			cur = addr(sorted[i+1])
+		}
+		next[i] = cur
+	}
+	return next
+}
+
+func machoDWARFSuffix(name string) string {
+	if !strings.HasPrefix(name, "__debug_") {
+		return ""
+	}
+	if name == "__debug_str_offs" {
+		return "str_offsets"
+	}
+	return name[len("__debug_"):]
+}
+
+func machoDebugRelocTypes(cpu macho.Cpu) (unsType, subType uint8, hasSub bool, ok bool) {
+	switch cpu {
+	case macho.CpuArm64:
+		return uint8(macho.ARM64_RELOC_UNSIGNED), uint8(macho.ARM64_RELOC_SUBTRACTOR), true, true
+	case macho.CpuAmd64:
+		return uint8(macho.X86_64_RELOC_UNSIGNED), uint8(macho.X86_64_RELOC_SUBTRACTOR), true, true
+	case macho.Cpu386, macho.CpuArm:
+		return uint8(macho.GENERIC_RELOC_VANILLA), 0, false, true
+	default:
+		return 0, 0, false, false
+	}
+}
+
+func addMachORelocVal(bo binary.ByteOrder, buf []byte, off uint64, width int, delta uint64) {
+	if width == 8 {
+		bo.PutUint64(buf[off:off+8], bo.Uint64(buf[off:off+8])+delta)
+	} else {
+		bo.PutUint32(buf[off:off+4], bo.Uint32(buf[off:off+4])+uint32(delta))
+	}
+}
+
+// applyMachODebugRelocs applies relocations on a Mach-O __DWARF section buffer.
+// Non-extern (section-relative) UNSIGNED relocations already store sec.Addr+off
+// in-place (matching nlist_64.n_value in segment VM address space), whereas
+// extern (symbol-targeted) relocations store only the addend in-place and must
+// have the target symbol's VM address added.
+func applyMachODebugRelocs(mf *macho.File, relocs []macho.Reloc, buf []byte) {
+	unsType, subType, hasSub, ok := machoDebugRelocTypes(mf.Cpu)
+	if !ok || len(relocs) == 0 {
+		return
+	}
+	bo := mf.ByteOrder
+	var syms []macho.Symbol
+	if mf.Symtab != nil {
+		syms = mf.Symtab.Syms
+	}
+	symVal := func(idx uint32) (uint64, bool) {
+		if int(idx) >= len(syms) {
+			return 0, false
+		}
+		return syms[idx].Value, true
+	}
+	for i := 0; i < len(relocs); i++ {
+		rel := relocs[i]
+		if rel.Pcrel || rel.Scattered {
+			continue
+		}
+		width := 1 << rel.Len
+		if width != 4 && width != 8 {
+			continue
+		}
+		off := uint64(rel.Addr)
+		if off+uint64(width) > uint64(len(buf)) {
+			continue
+		}
+		if hasSub && rel.Type == subType && i+1 < len(relocs) {
+			next := relocs[i+1]
+			if !next.Scattered && !next.Pcrel && next.Addr == rel.Addr && next.Type == unsType && next.Len == rel.Len {
+				var addAddr, subAddr uint64
+				valid := true
+				if rel.Extern {
+					subAddr, valid = symVal(rel.Value)
+				}
+				if valid && next.Extern {
+					addAddr, valid = symVal(next.Value)
+				}
+				if valid && (rel.Extern || next.Extern) {
+					addMachORelocVal(bo, buf, off, width, addAddr-subAddr)
+				}
+				i++
+				continue
+			}
+		}
+		if rel.Type == unsType && rel.Extern {
+			if addr, ok := symVal(rel.Value); ok {
+				addMachORelocVal(bo, buf, off, width, addr)
+			}
+		}
+	}
+}
+
+func loadRelocatedMachODWARF(mf *macho.File) (*dwarf.Data, error) {
+	secData := make(map[string][]byte)
+	for _, sec := range mf.Sections {
+		suffix := machoDWARFSuffix(sec.Name)
+		if suffix == "" {
+			continue
+		}
+		d, err := sec.Data()
+		if err != nil {
+			continue
+		}
+		cp := slices.Clone(d)
+		applyMachODebugRelocs(mf, sec.Relocs, cp)
+		secData[suffix] = cp
+	}
+	if len(secData["info"]) == 0 && len(secData["line"]) == 0 {
+		return nil, nil
+	}
+	dw, err := dwarf.New(
+		secData["abbrev"],
+		secData["aranges"],
+		secData["frame"],
+		secData["info"],
+		secData["line"],
+		secData["pubnames"],
+		secData["ranges"],
+		secData["str"],
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, extra := range []string{"addr", "line_str", "rnglists", "str_offsets"} {
+		if d := secData[extra]; len(d) > 0 {
+			_ = dw.AddSection(".debug_"+extra, d)
+		}
+	}
+	return dw, nil
 }
 
 func findPCLNFunc(funcs []*pclnFuncRecord, addr uint64) *pclnFuncRecord {
@@ -279,7 +418,7 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 				}
 			}
 			callFile := ""
-			if cf, ok := e.Val(dwarf.AttrCallFile).(int64); ok && cf > 0 && int(cf) < len(cuFiles) && cuFiles[cf] != nil {
+			if cf, ok := e.Val(dwarf.AttrCallFile).(int64); ok && cf >= 0 && int(cf) < len(cuFiles) && cuFiles[cf] != nil {
 				callFile = cuFiles[cf].Name
 			}
 			callLine := uint32(0)

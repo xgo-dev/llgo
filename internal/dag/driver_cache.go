@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v43"
-	diskFrontendCacheVersion = 19
+	driverConfigRevision     = "llgo-driver-v44"
+	diskFrontendCacheVersion = 20
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory

@@ -100,6 +100,22 @@ func rtPanicAssert(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer)
 //go:linkname rtReadMemStats runtime.ReadMemStats
 func rtReadMemStats(m *rtMemStats)
 
+//go:linkname rtCapturePanicStack __llgo_rt_capture_panic_stack
+func rtCapturePanicStack(ex unsafe.Pointer)
+
+//go:linkname rtFindPanicTrace runtime.rtFindPanicTrace
+func rtFindPanicTrace(ex unsafe.Pointer) *rtPanicTraceMirror
+
+//go:linkname rtClearPanicTrace runtime.rtClearPanicTrace
+func rtClearPanicTrace(ex unsafe.Pointer)
+
+type rtPanicTraceMirror struct {
+	ex      unsafe.Pointer
+	n       int32
+	pcs     [64]uintptr
+	entries [64]uintptr
+}
+
 // Mirrors the leading fields of runtime.MemStats in core.go.
 type rtMemStats struct {
 	Alloc         uint64
@@ -312,6 +328,46 @@ func testReadMemStatsLive() int32 {
 	return 0
 }
 
+//go:noinline
+func captureFromOrigin(ex unsafe.Pointer) {
+	rtCapturePanicStack(ex)
+}
+
+//go:noinline
+func captureFromRethrow(ex unsafe.Pointer) {
+	rtCapturePanicStack(ex)
+}
+
+func testCapturePanicStackRethrowNoOverwrite() int32 {
+	var dummy uint64
+	ex := unsafe.Pointer(&dummy)
+	rtClearPanicTrace(ex)
+	captureFromOrigin(ex)
+	pt1 := rtFindPanicTrace(ex)
+	if pt1 == nil || pt1.n <= 0 || pt1.pcs[0] == 0 {
+		return 351
+	}
+	origPC := pt1.pcs[0]
+	// Second capture for the same ex (rethrow) must be a no-op and preserve origPC.
+	captureFromRethrow(ex)
+	pt2 := rtFindPanicTrace(ex)
+	if pt2 != pt1 || pt2.pcs[0] != origPC {
+		return 352
+	}
+	// After unlink/clear, reusing the same address must capture the fresh call site.
+	rtClearPanicTrace(ex)
+	if rtFindPanicTrace(ex) != nil {
+		return 353
+	}
+	captureFromRethrow(ex)
+	pt3 := rtFindPanicTrace(ex)
+	if pt3 == nil || pt3.n <= 0 || pt3.pcs[0] == 0 || pt3.pcs[0] == origPC {
+		return 354
+	}
+	rtClearPanicTrace(ex)
+	return 0
+}
+
 func RunGoexitPanicMemStatsTests() int32 {
 	if rc := testGoexitCase1(); rc != 0 {
 		return rc
@@ -329,6 +385,9 @@ func RunGoexitPanicMemStatsTests() int32 {
 		return rc
 	}
 	if rc := testReadMemStatsLive(); rc != 0 {
+		return rc
+	}
+	if rc := testCapturePanicStackRethrowNoOverwrite(); rc != 0 {
 		return rc
 	}
 	for i := 0; i < 8 && rtNumGoroutine() > 1; i++ {
@@ -381,6 +440,9 @@ func RunGoexitPanicMemStatsTests() int32 {
 			{Sym: "runtime.NumGoroutine", LocalSafepoint: false},
 			{Sym: "runtime.panicAssert", LocalSafepoint: true},
 			{Sym: "runtime.ReadMemStats", LocalSafepoint: false},
+			{Sym: "__llgo_rt_capture_panic_stack", LocalSafepoint: false},
+			{Sym: "runtime.rtFindPanicTrace", LocalSafepoint: false},
+			{Sym: "runtime.rtClearPanicTrace", LocalSafepoint: false},
 		},
 	}
 	facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary(), rtSum}, ipa.PlanOptions{

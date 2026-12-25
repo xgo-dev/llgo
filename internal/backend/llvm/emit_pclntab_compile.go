@@ -10,8 +10,13 @@ import (
 // compileObjectWithPCLN compiles irText to a native object in a single direct
 // clang/-cc1 invocation (identical to the non-PCLN fast path), extracts exact
 // post-optimization PC-to-line and inline-frame metadata from the resulting
-// object in memory, strips DWARF sections when !opts.DebugInfo, and appends
-// compact dead-strippable .llgo_pcln sections directly in pure Go.
+// object's DWARF sections in memory, strips DWARF sections when !opts.DebugInfo,
+// and appends compact dead-strippable .llgo_pcln sections directly in pure Go.
+//
+// When !opts.DebugInfo, CompileCGU supplies irText emitted with LineTablesOnly
+// !dbg metadata so LLVM preserves exact post-optimization line and inline-site
+// mappings through codegen; patchObjectWithPCLN harvests those DWARF tables
+// from the single-pass object and strips them before returning the final .o.
 func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolvedTarget, opts backend.Options) ([]byte, error) {
 	obj, _, err := b.compileWithClang(irText, rt, backend.Options{
 		Target:     opts.Target,

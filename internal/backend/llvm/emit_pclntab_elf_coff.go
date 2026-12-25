@@ -79,23 +79,15 @@ func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcln
 		secSize := ef.Sections[secIdx].Size
 		base := secBase[secIdx]
 		grp := secGroup[int(secIdx)]
+		nextAddr := computeNextGreaterAddrs(list, secSize, func(s secSym) uint64 { return s.value })
 		for i, rs := range list {
 			meta, ok := funcMap[rs.name]
 			if !ok {
 				continue
 			}
 			sz := rs.size
-			if sz == 0 {
-				end := secSize
-				for j := i + 1; j < len(list); j++ {
-					if list[j].value > rs.value {
-						end = list[j].value
-						break
-					}
-				}
-				if end > rs.value {
-					sz = end - rs.value
-				}
+			if sz == 0 && nextAddr[i] > rs.value {
+				sz = nextAddr[i] - rs.value
 			}
 			funcs = append(funcs, &pclnFuncRecord{
 				asmSym:         meta.asmSym,
@@ -382,21 +374,15 @@ func extractPCLNCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcl
 		sec := pf.Sections[secIdx]
 		isComdat := sec.Characteristics&imageScnLnkComdat != 0
 		base := secBase[secIdx]
+		nextAddr := computeNextGreaterAddrs(list, uint64(sec.Size), func(s secSym) uint64 { return s.value })
 		for i, rs := range list {
 			meta, ok := funcMap[rs.name]
 			if !ok {
 				continue
 			}
-			end := uint64(sec.Size)
-			for j := i + 1; j < len(list); j++ {
-				if list[j].value > rs.value {
-					end = list[j].value
-					break
-				}
-			}
 			var sz uint32
-			if end > rs.value {
-				sz = uint32(end - rs.value)
+			if nextAddr[i] > rs.value {
+				sz = uint32(nextAddr[i] - rs.value)
 			}
 			funcs = append(funcs, &pclnFuncRecord{
 				asmSym:     meta.asmSym,

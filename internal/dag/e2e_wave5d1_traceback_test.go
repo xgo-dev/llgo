@@ -264,7 +264,138 @@ func main() {
 	testDeferClosingBrace()
 	testMethodNames()
 	testPanicTraces()
+	testDeepStack()
+	testPCLNGCSurvival()
+	testRethrowPanicTrace()
+	testConcurrentCallers()
 	fmt.Println("OK", sub.InitTrace)
+}
+
+//go:noinline
+func recurseCallers(depth int) int {
+	if depth > 0 {
+		return recurseCallers(depth - 1)
+	}
+	pcs := make([]uintptr, 128)
+	n := runtime.Callers(1, pcs)
+	if n <= 64 {
+		panic(fmt.Sprintf("deep stack Callers truncated: got %d frames, want > 64", n))
+	}
+	it := runtime.CallersFrames(pcs[:n])
+	recCount := 0
+	for {
+		fr, more := it.Next()
+		if fr.Function == "main.recurseCallers" {
+			recCount++
+		}
+		if !more {
+			break
+		}
+	}
+	if recCount < 75 {
+		panic(fmt.Sprintf("deep stack CallersFrames saw %d recurseCallers frames, want >= 75", recCount))
+	}
+	return n
+}
+
+func testDeepStack() {
+	_ = recurseCallers(80)
+}
+
+func testPCLNGCSurvival() {
+	pc1, file1, line1, ok1 := runtime.Caller(0)
+	if !ok1 || !strings.HasSuffix(file1, "main.go") || line1 <= 0 {
+		panic(fmt.Sprintf("pre-GC Caller failed: %v %s:%d", ok1, file1, line1))
+	}
+	fn1 := runtime.FuncForPC(pc1)
+	if fn1 == nil || fn1.Name() != "main.testPCLNGCSurvival" {
+		panic(fmt.Sprintf("pre-GC FuncForPC failed: %v", fn1))
+	}
+	for i := 0; i < 6; i++ {
+		junk := make([][]byte, 64)
+		for j := range junk {
+			junk[j] = make([]byte, 4096)
+		}
+		_ = junk
+		runtime.GC()
+	}
+	pc2, file2, line2, ok2 := runtime.Caller(0)
+	if !ok2 || !strings.HasSuffix(file2, "main.go") || line2 <= line1 {
+		panic(fmt.Sprintf("post-GC Caller failed: %v %s:%d", ok2, file2, line2))
+	}
+	fn2 := runtime.FuncForPC(pc1)
+	if fn2 == nil || fn2.Name() != "main.testPCLNGCSurvival" {
+		panic(fmt.Sprintf("post-GC FuncForPC(pc1) failed: %v", fn2))
+	}
+	flFile, flLine := fn2.FileLine(pc1)
+	if flFile != file1 || flLine != line1 {
+		panic(fmt.Sprintf("post-GC FileLine mismatch: got %s:%d, want %s:%d", flFile, flLine, file1, line1))
+	}
+	_ = pc2
+}
+
+//go:noinline
+func rethrowLeaf(ch chan struct{}) {
+	<-ch
+	panic("rethrow-origin")
+}
+
+//go:noinline
+func rethrowMid(ch chan struct{}) {
+	rethrowLeaf(ch)
+}
+
+func testRethrowPanicTrace() {
+	// Exercise coroutine suspension + unwind rethrow across ancestor $resume frames
+	// and verify the original panic site (rethrowLeaf) is preserved, not overwritten.
+	for round := 0; round < 3; round++ {
+		ch := make(chan struct{})
+		done := make(chan string, 1)
+		go func() {
+			defer func() {
+				if r := recover(); r != "rethrow-origin" {
+					done <- fmt.Sprintf("bad recover: %v", r)
+					return
+				}
+				done <- string(debug.Stack())
+			}()
+			rethrowMid(ch)
+		}()
+		close(ch)
+		stk := <-done
+		if !strings.Contains(stk, "main.rethrowLeaf") {
+			panic(fmt.Sprintf("round %d: rethrow stack lost main.rethrowLeaf:\n%s", round, stk))
+		}
+		if strings.Contains(stk, "runtime.ehRethrow") {
+			panic(fmt.Sprintf("round %d: rethrow stack polluted by runtime.ehRethrow:\n%s", round, stk))
+		}
+	}
+}
+
+func testConcurrentCallers() {
+	const workers = 4
+	done := make(chan struct{}, workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			var pcs [16]uintptr
+			for i := 0; i < 16; i++ {
+				pc, file, line, ok := inlF(0)
+				if !ok || !strings.HasSuffix(file, "main.go") || line != 26 || pc == 0 {
+					panic(fmt.Sprintf("concurrent Caller failed: %v %s:%d", ok, file, line))
+				}
+				n := runtime.Callers(1, pcs[:])
+				it := runtime.CallersFrames(pcs[:n])
+				f0, _ := it.Next()
+				if f0.Function == "" || f0.Line <= 0 {
+					panic(fmt.Sprintf("concurrent CallersFrames failed: %+v", f0))
+				}
+			}
+			done <- struct{}{}
+		}()
+	}
+	for w := 0; w < workers; w++ {
+		<-done
+	}
 }
 `
 	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o600); err != nil {

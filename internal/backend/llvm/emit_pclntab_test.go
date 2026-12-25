@@ -148,7 +148,7 @@ func TestEmitRuntimePCLNHooksAcrossTargets(t *testing.T) {
 			addRetZero("runtime.rtPCLNEnd")
 
 			// runtime.gopanic calling _Unwind_ForcedUnwind should get capture hook;
-			// runtime.ehRaiseGoexit calling _Unwind_ForcedUnwind must not.
+			// runtime.ehRaiseGoexit and runtime.ehRethrow must not.
 			addUnwindCaller := func(sym string) {
 				fn := cgu.AddFunc(lir.FuncSpec{
 					Sym:     sym,
@@ -163,6 +163,7 @@ func TestEmitRuntimePCLNHooksAcrossTargets(t *testing.T) {
 			}
 			addUnwindCaller("runtime.gopanic")
 			addUnwindCaller("runtime.ehRaiseGoexit")
+			addUnwindCaller("runtime.ehRethrow")
 			_ = tyVoid
 
 			ir, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})

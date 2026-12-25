@@ -171,7 +171,9 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 	if !supportsPCLNRuntimeHooks(e.rt) || v == nil || v.NumArgs() < 1 {
 		return
 	}
-	if v.AuxSym != "_Unwind_ForcedUnwind" || fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" {
+	if v.AuxSym != "_Unwind_ForcedUnwind" ||
+		fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" ||
+		fs.fn.Spec.Sym == "runtime.ehRethrow" {
 		return
 	}
 	const hook = "__llgo_rt_capture_panic_stack"
@@ -308,9 +310,7 @@ func classifyPCLNFlags(cguID, sym string) uint32 {
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
 		"__llgo_rt_capture_panic_stack",
-		"__llgo_rt_bind_panic_stack",
-		"runtime.rtCapturePanicStack",
-		"runtime.rtBindPanicStack":
+		"runtime.rtCapturePanicStack":
 		return pclnFlagSkip
 	}
 	return 0
@@ -347,7 +347,9 @@ func appendPCLNString(dst []byte, s string) []byte {
 }
 
 // encodePCLNPayload encodes one function's metadata into a compact, pointer-free,
-// self-contained read-only byte blob decoded in O(1) without heap allocation.
+// self-contained read-only byte blob decoded without heap allocation (O(1) for
+// the leading function name via rtPCLNEntryName; linear scan over the function's
+// sorted line and inline-range entries for PC lookup and inline expansion).
 func encodePCLNPayload(f *pclnFuncRecord) []byte {
 	var buf []byte
 	buf = appendPCLNString(buf, f.goName)

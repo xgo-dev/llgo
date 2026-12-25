@@ -655,6 +655,7 @@ func gcScanAllRoots() {
 		}
 	}
 	ehScanRoots()
+	pclnScanRoots()
 	gcScanFinRoots()
 }
 
