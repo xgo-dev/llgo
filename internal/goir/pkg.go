@@ -169,6 +169,8 @@ type FuncSummary struct {
 	IfaceCallSlots    []string        // Canonical interface slot keys invoked dynamically
 	IfaceMethodNames  []string        // Canonical interface method keys from calls, type asserts, and conversions
 	BoxedImpls        []IfaceImpl     // Concrete types boxed into interfaces inside this function
+	BoxedTypes        []string        // Canonical keys of concrete types boxed via OpMakeIface
+	TypeAssertTypes   []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
 	FuncValSigs       []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
 	IndirectCallSigs  []string        // Canonical Go function signatures invoked via typed OpCallIndirect
 	HasIndirectCall   bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
@@ -200,14 +202,19 @@ type IfaceImpl struct {
 
 // RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
 type RawSummary struct {
-	PkgPath           string
-	Hash              [32]byte
-	Reach             *ReachSummary
-	Funcs             []FuncSummary
-	BoxedImpls        []IfaceImpl         // Concrete types converted to interfaces in this package
-	HasFuncBoxedImpls bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
-	IfaceMethodSets   map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
-	HasCCallback      bool                // True if package exports C->Go callbacks
+	PkgPath            string
+	Hash               [32]byte
+	Reach              *ReachSummary
+	Funcs              []FuncSummary
+	BoxedImpls         []IfaceImpl         // Concrete types converted to interfaces in this package
+	HasFuncBoxedImpls  bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
+	IfaceMethodSets    map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
+	TypeChildren       map[string][]string // Canonical type key -> sorted direct structural child type keys
+	MethodTypeChildren []MethodTypeEdge    // Defined concrete method signature param/result type edges
+	StructTypes        []string            // Canonical keys of named field-bearing structs in this package
+	TypelinkLeafTypes  []string            // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
+	HasTypelinks       bool                // True when package contains at least one complete data type descriptor
+	HasCCallback       bool                // True if package exports C->Go callbacks
 }
 
 func cloneFuncSummary(fs FuncSummary) FuncSummary {
@@ -216,6 +223,8 @@ func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 	fs.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
 	fs.BoxedImpls = slices.Clone(fs.BoxedImpls)
+	fs.BoxedTypes = slices.Clone(fs.BoxedTypes)
+	fs.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
 	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
 	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape = cloneLocalEscape(fs.Escape)
@@ -233,15 +242,38 @@ func cloneRawSummary(s *RawSummary) *RawSummary {
 			ims[k] = slices.Clone(v)
 		}
 	}
+	var tc map[string][]string
+	if len(s.TypeChildren) > 0 {
+		tc = make(map[string][]string, len(s.TypeChildren))
+		for k, v := range s.TypeChildren {
+			tc[k] = slices.Clone(v)
+		}
+	}
+	var mtc []MethodTypeEdge
+	if len(s.MethodTypeChildren) > 0 {
+		mtc = make([]MethodTypeEdge, len(s.MethodTypeChildren))
+		for i, e := range s.MethodTypeChildren {
+			mtc[i] = MethodTypeEdge{
+				Receiver:  e.Receiver,
+				MethodKey: e.MethodKey,
+				Types:     slices.Clone(e.Types),
+			}
+		}
+	}
 	cp := &RawSummary{
-		PkgPath:           s.PkgPath,
-		Hash:              s.Hash,
-		Reach:             s.Reach.clone(),
-		Funcs:             make([]FuncSummary, len(s.Funcs)),
-		BoxedImpls:        slices.Clone(s.BoxedImpls),
-		HasFuncBoxedImpls: s.HasFuncBoxedImpls,
-		IfaceMethodSets:   ims,
-		HasCCallback:      s.HasCCallback,
+		PkgPath:            s.PkgPath,
+		Hash:               s.Hash,
+		Reach:              s.Reach.clone(),
+		Funcs:              make([]FuncSummary, len(s.Funcs)),
+		BoxedImpls:         slices.Clone(s.BoxedImpls),
+		HasFuncBoxedImpls:  s.HasFuncBoxedImpls,
+		IfaceMethodSets:    ims,
+		TypeChildren:       tc,
+		MethodTypeChildren: mtc,
+		StructTypes:        slices.Clone(s.StructTypes),
+		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
+		HasTypelinks:       s.HasTypelinks,
+		HasCCallback:       s.HasCCallback,
 	}
 	for i := range s.Funcs {
 		cp.Funcs[i] = cloneFuncSummary(s.Funcs[i])

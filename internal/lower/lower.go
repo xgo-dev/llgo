@@ -123,29 +123,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.1b: Materialize RTTI type descriptors, synthesized Eq/Hash helpers,
 	// and interface itables.
-	var liveMethodNames map[string]bool
-	pruneMT := false
-	keepMethodMeta := false
-	if facts != nil {
-		keepMethodMeta = facts.MethodMetadataObservableForPkg(pkg.PkgPath())
-		if liveNames := facts.LiveMethodNamesForPkg(pkg.PkgPath()); liveNames != nil {
-			pruneMT = true
-			liveMethodNames = make(map[string]bool, len(liveNames))
-			for _, mk := range liveNames {
-				liveMethodNames[mk] = true
-			}
-		}
-	}
-	reflectOpts := reflectdata.Options{
-		PruneMethodTables:   pruneMT,
-		KeepMethodMetadata:  keepMethodMeta,
-		LiveMethodNames:     liveMethodNames,
-		Target:              opts.Target,
-		GoVersion:           opts.GoVersion,
-		CallConv:            opts.CallConv,
-		HideInternalSymbols: opts.HideInternalSymbols,
-		Types:               tm,
-	}
+	reflectOpts := buildReflectDataOptions(pkg.PkgPath(), facts, opts, tm)
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}

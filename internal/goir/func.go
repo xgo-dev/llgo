@@ -28,6 +28,7 @@ const (
 	FeatHasSuspendOp
 	FeatHasCoroOp
 	FeatHasInvalidOp
+	FeatHasTypeAssert
 )
 
 const featComputedBit uint32 = 1 << 31
@@ -190,6 +191,8 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 			mask |= FeatHasSuspendOp
 		case OpCoroAllocFrame, OpCoroSuspend:
 			mask |= FeatHasCoroOp
+		case OpTypeAssert:
+			mask |= FeatHasTypeAssert
 		}
 	}
 	return mask

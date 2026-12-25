@@ -225,6 +225,8 @@ type ProgramFacts struct {
 	inlineSummaries     map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
 	pkgSliceHash        map[string][32]byte
 	hasCCallback        bool
+	closedTypeDomain    bool            // True when Analyze proved closed-world interface/reflect type visibility
+	visibleTypes        map[string]bool // Whole-program reflect-visible / interface-domain canonical type keys
 }
 
 // unknownFuncFacts is the conservative fallback returned for any symbol
@@ -268,6 +270,90 @@ func (p *ProgramFacts) HasFunc(sym string) bool {
 func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
+func (p *ProgramFacts) ClosedTypeDomain() bool                  { return p != nil && p.closedTypeDomain }
+
+// CanRejectInterfaceType reports whether a concrete non-interface type with
+// canonical key typeKey is provably absent from the program's closed interface
+// domain (so comma-ok x.(T) assertions always evaluate to (zero, false)).
+// Basic and named types cannot be synthesized by reflect.*Of / New / Addr;
+// unnamed composite types additionally require !UsesReflectTypeSynth.
+func (p *ProgramFacts) CanRejectInterfaceType(typeKey string) bool {
+	if p == nil || typeKey == "" || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
+		return false
+	}
+	if p.visibleTypes[typeKey] {
+		return false
+	}
+	if goir.IsBasicTypeKey(typeKey) || goir.IsNamedTypeKey(typeKey) {
+		return true
+	}
+	return !p.caps.UsesReflectTypeSynth
+}
+
+// CanRejectInterfaceTypeForPkg returns CanRejectInterfaceType(typeKey) guarded
+// by shared-stdlib cache policy so KeepAllSafeStd objects stay entry-independent.
+func (p *ProgramFacts) CanRejectInterfaceTypeForPkg(pkgPath, typeKey string) bool {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return false
+	}
+	return p.CanRejectInterfaceType(typeKey)
+}
+
+// CanDropStructFields reports whether abi.StructType.Fields may be omitted for
+// the struct with canonical key typeKey. Structs in the reflect-visible closure
+// and any struct under open-world / direct typelinks lookup are always kept.
+// Unnamed structs are also retained when reflect.StructOf is reachable.
+func (p *ProgramFacts) CanDropStructFields(typeKey string) bool {
+	if p == nil || typeKey == "" || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
+		return false
+	}
+	if p.visibleTypes[typeKey] {
+		return false
+	}
+	if goir.IsNamedTypeKey(typeKey) {
+		return true
+	}
+	return !p.caps.UsesStructOf
+}
+
+// CanDropStructFieldsForPkg returns CanDropStructFields(typeKey) guarded by
+// shared-stdlib cache policy so KeepAllSafeStd objects stay entry-independent.
+func (p *ProgramFacts) CanDropStructFieldsForPkg(pkgPath, typeKey string) bool {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return false
+	}
+	return p.CanDropStructFields(typeKey)
+}
+
+// IsReflectVisibleType reports whether typeKey is in the program's transitive
+// reflect-visible closure (or conservatively true under open-world / direct
+// typelinks mode).
+func (p *ProgramFacts) IsReflectVisibleType(typeKey string) bool {
+	if p == nil || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
+		return true
+	}
+	return p.visibleTypes[typeKey]
+}
+
+// IsReflectVisibleTypeForPkg returns IsReflectVisibleType(typeKey) guarded by
+// shared-stdlib cache policy.
+func (p *ProgramFacts) IsReflectVisibleTypeForPkg(pkgPath, typeKey string) bool {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return p.IsReflectVisibleType(typeKey)
+}
+
+// NeedsTypeLinksForPkg reports whether pkgPath must emit compiled typelinks
+// tables and its $registerTypelinks helper. Shared stdlib packages and
+// non-closed-world facts (including NewFactsFromSummaries) return true
+// conservatively so cached objects and partial-summary lowering stay sound.
+func (p *ProgramFacts) NeedsTypeLinksForPkg(pkgPath string) bool {
+	if p == nil || !p.closedTypeDomain || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return p.caps.NeedsTypeLinks
+}
 
 // IsSharedStdPkg reports whether pkgPath is compiled under the shared-stdlib
 // cache policy (KeepAllSafeStd). Shared stdlib packages intentionally opt out of
@@ -386,6 +472,8 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 	fs.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
 	fs.BoxedImpls = slices.Clone(fs.BoxedImpls)
+	fs.BoxedTypes = slices.Clone(fs.BoxedTypes)
+	fs.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
 	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
 	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)

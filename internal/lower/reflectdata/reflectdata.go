@@ -59,6 +59,19 @@ type Options struct {
 	PruneMethodTables  bool
 	KeepMethodMetadata bool
 	LiveMethodNames    map[string]bool
+	// DropStructFields optionally reports whether abi.StructType.Fields may be
+	// omitted for a reflect-unobserved struct with canonical key typeKey.
+	DropStructFields func(typeKey string) bool
+	// SkipTypelinks disables emitting <pkg>.$typelinks, <pkg>.$typelinkNode, and
+	// <pkg>.$registerTypelinks when whole-program IPA proves typelinks are unused.
+	SkipTypelinks bool
+	// TypelinkVisible optionally reports whether a leaf/named canonical type key
+	// is reflect-visible so $typelinks retains only unnamed composite types
+	// constructible from reflect-visible types.
+	TypelinkVisible func(typeKey string) bool
+	// OpenWorldTypelinks retains all emitted data types in $typelinks (used for
+	// dynamic plugin hosts and direct external reflect.typelinks callers).
+	OpenWorldTypelinks bool
 	Target             *target.Spec
 	// GoVersion selects Go-version-specific RTTI ABI layouts (Go 1.24-1.26 vs
 	// Go 1.27+ abi.MapType and Go 1.24-1.25 KindDirectIface vs Go 1.26+

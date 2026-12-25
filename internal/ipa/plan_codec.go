@@ -16,7 +16,7 @@ var (
 )
 
 const (
-	planCodecVersion uint32 = 6
+	planCodecVersion uint32 = 7
 	maxCodecItems           = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 )
 
@@ -32,6 +32,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	w.raw(planCodecMagic[:])
 	w.u32(planCodecVersion)
 	w.bool(p.hasCCallback)
+	w.bool(p.closedTypeDomain)
 
 	// ProgramCaps.
 	w.bool(p.caps.UsesReflect)
@@ -39,7 +40,17 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	w.bool(p.caps.UsesDynamicIfaceAssert)
 	w.bool(p.caps.UnboundedDynamicIfaceAssert)
 	w.bool(p.caps.PluginHostOpenWorld)
+	w.bool(p.caps.NeedsTypeLinks)
+	w.bool(p.caps.UsesStructOf)
+	w.bool(p.caps.UsesDirectTypeLinks)
+	w.bool(p.caps.UsesReflectTypeSynth)
 	w.u8(uint8(p.caps.RuntimeInitFlags))
+
+	// visibleTypes (sorted slice).
+	visTypes := slices.Sorted(maps.Keys(p.visibleTypes))
+	if err := w.strSlice(visTypes); err != nil {
+		return nil, err
+	}
 
 	// liveMethodNames (sorted slice when !NeedsAllMethodTables()).
 	if err := w.strSlice(p.liveMethodNames); err != nil {
@@ -209,6 +220,9 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	if p.hasCCallback, err = r.bool(); err != nil {
 		return nil, err
 	}
+	if p.closedTypeDomain, err = r.bool(); err != nil {
+		return nil, err
+	}
 	if p.caps.UsesReflect, err = r.bool(); err != nil {
 		return nil, err
 	}
@@ -224,11 +238,34 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	if p.caps.PluginHostOpenWorld, err = r.bool(); err != nil {
 		return nil, err
 	}
+	if p.caps.NeedsTypeLinks, err = r.bool(); err != nil {
+		return nil, err
+	}
+	if p.caps.UsesStructOf, err = r.bool(); err != nil {
+		return nil, err
+	}
+	if p.caps.UsesDirectTypeLinks, err = r.bool(); err != nil {
+		return nil, err
+	}
+	if p.caps.UsesReflectTypeSynth, err = r.bool(); err != nil {
+		return nil, err
+	}
 	rtFlags, err := r.u8()
 	if err != nil {
 		return nil, err
 	}
 	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(rtFlags)
+
+	visTypes, err := r.strSlice()
+	if err != nil {
+		return nil, err
+	}
+	if len(visTypes) > 0 {
+		p.visibleTypes = make(map[string]bool, len(visTypes))
+		for _, tk := range visTypes {
+			p.visibleTypes[tk] = true
+		}
+	}
 
 	if p.liveMethodNames, err = r.strSlice(); err != nil {
 		return nil, err

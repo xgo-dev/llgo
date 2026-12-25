@@ -140,6 +140,7 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 	a.buildIfaceSlots()
 	a.buildFactoryMethods()
 	a.publishInlineCandidates()
+	a.analyzeTypeDomain()
 	a.finalizePackagesAndCaps()
 	return a.pf
 }

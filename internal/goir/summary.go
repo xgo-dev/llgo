@@ -27,9 +27,17 @@ const (
 //   - UsesReflect (Level 2): dynamically looks up/invokes methods via
 //     Method / MethodByName / Methods, requiring callable method bodies.
 //   - UsesDynamicIfaceAssert: performs dynamic interface assertions.
+//   - UsesTypeLinks: performs dynamic RTTI typelinks lookup (typesByString /
+//     PointerTo / SliceOf / StructOf / etc.).
+//   - UsesStructOf: dynamically constructs/matches unnamed structs via StructOf.
+//   - UsesDirectTypeLinks: directly invokes reflect.typelinks / compiledTypelinks
+//     outside standard reflect type-constructor helpers.
+//   - UsesReflectTypeSynth: dynamically derives or synthesizes composite types
+//     (New / Zero / Addr / PointerTo / SliceOf / MapOf / MakeSlice / etc.).
 type ReachUses struct {
-	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert bool
-	RuntimeInit                                             RuntimeInitFlags
+	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert                bool
+	UsesTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth bool
+	RuntimeInit                                                            RuntimeInitFlags
 }
 
 // InitStmtSummary describes one initializer in canonical source order.
@@ -117,6 +125,10 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(u.UsesReflect)
 		writeBool(u.UsesMethodMetadata)
 		writeBool(u.UsesDynamicIfaceAssert)
+		writeBool(u.UsesTypeLinks)
+		writeBool(u.UsesStructOf)
+		writeBool(u.UsesDirectTypeLinks)
+		writeBool(u.UsesReflectTypeSynth)
 		writeU8(uint8(u.RuntimeInit))
 	}
 	var scratch []string
@@ -156,7 +168,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v7\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v8\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -234,6 +246,8 @@ func (s *RawSummary) Digest() [32]byte {
 		writeStrSet(f.IfaceCallSlots)
 		writeStrSet(f.IfaceMethodNames)
 		writeBoxedImpls(f.BoxedImpls)
+		writeStrSet(f.BoxedTypes)
+		writeStrSet(f.TypeAssertTypes)
 		if len(f.FuncValSigs) == 0 {
 			writeU64(0)
 		} else {
@@ -321,6 +335,53 @@ func (s *RawSummary) Digest() [32]byte {
 			writeStrSet(s.IfaceMethodSets[k])
 		}
 	}
+
+	if len(s.TypeChildren) == 0 {
+		writeU64(0)
+	} else {
+		keys := make([]string, 0, len(s.TypeChildren))
+		for k := range s.TypeChildren {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		writeU64(uint64(len(keys)))
+		for _, k := range keys {
+			writeStr(k)
+			writeStrSet(s.TypeChildren[k])
+		}
+	}
+
+	if len(s.MethodTypeChildren) == 0 {
+		writeU64(0)
+	} else {
+		edges := make([]MethodTypeEdge, len(s.MethodTypeChildren))
+		for i, e := range s.MethodTypeChildren {
+			ts := slices.Clone(e.Types)
+			slices.Sort(ts)
+			ts = slices.Compact(ts)
+			edges[i] = MethodTypeEdge{Receiver: e.Receiver, MethodKey: e.MethodKey, Types: ts}
+		}
+		slices.SortFunc(edges, func(a, b MethodTypeEdge) int {
+			return cmp.Or(
+				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.MethodKey, b.MethodKey),
+				slices.Compare(a.Types, b.Types),
+			)
+		})
+		edges = slices.CompactFunc(edges, func(a, b MethodTypeEdge) bool {
+			return a.Receiver == b.Receiver && a.MethodKey == b.MethodKey && slices.Equal(a.Types, b.Types)
+		})
+		writeU64(uint64(len(edges)))
+		for _, e := range edges {
+			writeStr(e.Receiver)
+			writeStr(e.MethodKey)
+			writeStrSet(e.Types)
+		}
+	}
+
+	writeStrSet(s.StructTypes)
+	writeStrSet(s.TypelinkLeafTypes)
+	writeBool(s.HasTypelinks)
 
 	var out [32]byte
 	h.Sum(out[:0])

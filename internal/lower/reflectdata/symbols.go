@@ -142,123 +142,15 @@ func canonicalTypeKey(t goir.Type) string {
 	return keyFromCanonicalDesc(t, encodeCanonicalType(t, nil))
 }
 
-func encodeCanonicalFuncParts(params, results []goir.Type, variadic bool, cc directive.CallConv, active map[goir.TypeID]int) string {
-	var sb strings.Builder
-	sb.WriteString("func(")
-	for i, pt := range params {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteString(encodeCanonicalType(pt, active))
-	}
-	if variadic {
-		sb.WriteString("...")
-	}
-	sb.WriteString(")->(")
-	for i, rt := range results {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteString(encodeCanonicalType(rt, active))
-	}
-	sb.WriteByte(')')
-	if cc != directive.CallConvGo {
-		sb.WriteByte('[')
-		sb.WriteString(cc.String())
-		sb.WriteByte(']')
-	}
-	return sb.String()
+func encodeCanonicalFuncParts(params, results []goir.Type, variadic bool, cc directive.CallConv, _ map[goir.TypeID]int) string {
+	return goir.EncodeCanonicalFuncParts(params, results, variadic, cc)
 }
 
-// encodeCanonicalType produces an injective, cycle-safe, untruncated structural
-// encoding of t capturing all Go type-identity attributes (names, unexported
-// package paths, embedded flags, struct tags, HostLayout, variadic, callconv).
-func encodeCanonicalType(t goir.Type, active map[goir.TypeID]int) string {
-	if !t.Valid() {
-		return "invalid"
-	}
-	if name := t.Name(); name != "" {
-		return "N(" + strconv.Quote(name) + ")"
-	}
-	if d, ok := active[t.ID()]; ok {
-		return "$rec(" + strconv.Itoa(d) + ")"
-	}
-	if active == nil {
-		active = make(map[goir.TypeID]int, 4)
-	}
-	active[t.ID()] = len(active)
-	defer delete(active, t.ID())
-
-	switch t.Kind() {
-	case goir.TypePointer:
-		return "*" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeSlice:
-		return "[]" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeArray:
-		return "[" + strconv.FormatInt(t.ArrayLen(), 10) + "]" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeVector:
-		return "vec[" + strconv.FormatInt(t.ArrayLen(), 10) + "]" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeMap:
-		return "map[" + encodeCanonicalType(t.Key(), active) + "]" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeChan:
-		return "chan(" + strconv.Itoa(int(t.ChanDir())) + ")" + encodeCanonicalType(t.Elem(), active)
-	case goir.TypeStruct:
-		var sb strings.Builder
-		if t.HasHostLayout() {
-			sb.WriteString("hoststruct{")
-		} else {
-			sb.WriteString("struct{")
-		}
-		for i := range t.NumFields() {
-			if i > 0 {
-				sb.WriteByte(';')
-			}
-			f := t.Field(i)
-			sb.WriteString(strconv.Quote(f.Name))
-			sb.WriteByte(':')
-			sb.WriteString(strconv.Quote(f.PkgPath))
-			sb.WriteByte(':')
-			if f.Embedded {
-				sb.WriteByte('1')
-			} else {
-				sb.WriteByte('0')
-			}
-			sb.WriteByte(':')
-			sb.WriteString(strconv.Quote(f.Tag))
-			sb.WriteByte(':')
-			sb.WriteString(encodeCanonicalType(t.FieldType(i), active))
-		}
-		sb.WriteByte('}')
-		return sb.String()
-	case goir.TypeInterface:
-		var sb strings.Builder
-		sb.WriteString("interface{")
-		for i := range t.NumMethods() {
-			if i > 0 {
-				sb.WriteByte(';')
-			}
-			m := t.Method(i)
-			sb.WriteString(strconv.Quote(m.Name))
-			sb.WriteByte(':')
-			sb.WriteString(strconv.Quote(m.PkgPath))
-			sb.WriteByte(':')
-			sb.WriteString(encodeCanonicalType(t.MethodSig(i), active))
-		}
-		sb.WriteByte('}')
-		return sb.String()
-	case goir.TypeFunc:
-		params := make([]goir.Type, t.NumParams())
-		for i := range params {
-			params[i] = t.Param(i)
-		}
-		results := make([]goir.Type, t.NumResults())
-		for i := range results {
-			results[i] = t.Result(i)
-		}
-		return encodeCanonicalFuncParts(params, results, t.IsVariadic(), t.CallConv(), active)
-	default:
-		return t.Kind().String()
-	}
+// encodeCanonicalType delegates to goir.CanonicalTypeKey so Stage 2 summaries,
+// Stage 3 IPA, Stage 4 devirtualize, and Stage 6 reflectdata share one exact
+// injective structural type identity.
+func encodeCanonicalType(t goir.Type, _ map[goir.TypeID]int) string {
+	return goir.CanonicalTypeKey(t)
 }
 
 func typeHash32(desc string) uint32 {

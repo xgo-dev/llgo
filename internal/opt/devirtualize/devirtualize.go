@@ -128,9 +128,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	origNumFuncs := pkg.NumFuncs()
 	tIdx := goir.NewTypeMapper(pkg)
 
+	canFoldTypeAssert := !sharedStd && facts.ClosedTypeDomain() && !facts.ProgramCaps().UsesDirectTypeLinks
 	needFeat := goir.FeatHasIfaceCall | goir.FeatHasDirectCall
 	if opts.IfaceOnly {
 		needFeat = goir.FeatHasIfaceCall
+	}
+	if canFoldTypeAssert {
+		needFeat |= goir.FeatHasTypeAssert
 	}
 
 	for fi := range origNumFuncs {
@@ -144,10 +148,18 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			continue
 		}
 
+		var pruned prunedCFGPlan
+		if len(plan.deadTypeAsserts) > 0 {
+			pruned = buildPrunedCFGPlan(fn, plan.deadTypeAsserts)
+		}
+
 		// Pre-create caller-local specialized variants for higher-order calls
-		// and publish their non-suspending facts onto pkg + opts.SpecFacts.
+		// in live blocks and publish their non-suspending facts onto pkg + opts.SpecFacts.
 		specTargets := make(map[uint32]specCallRewrite, len(plan.specSites))
 		for _, site := range plan.specSites {
+			if len(pruned.liveBlocks) > 0 && !pruned.liveBlocks[site.blockID] {
+				continue
+			}
 			specSym, paramRemap, created, ok := ensureSpecializedClone(pkg, site.callee, site.staticParams, site.crossPkg, tIdx)
 			if !ok {
 				continue
@@ -174,16 +186,16 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 		}
 
-		if len(plan.monoSites) == 0 && len(plan.biSites) == 0 && len(specTargets) == 0 {
+		if len(plan.monoSites) == 0 && len(plan.biSites) == 0 && len(plan.deadTypeAsserts) == 0 && len(specTargets) == 0 {
 			continue
 		}
 
-		if len(plan.biSites) == 0 && !anyMonoNeedsRebuild(pkg, fn, plan.monoSites) {
+		if len(plan.biSites) == 0 && len(plan.deadTypeAsserts) == 0 && !anyMonoNeedsRebuild(pkg, fn, plan.monoSites) {
 			if err := applyInPlaceRewrites(pkg, fn, plan.monoSites, specTargets, tIdx, opts); err != nil {
 				return err
 			}
 		} else {
-			if err := rebuildWithDevirtRewrites(pkg, fn, plan.monoSites, plan.biSites, specTargets, tIdx, opts); err != nil {
+			if err := rebuildWithDevirtRewrites(pkg, fn, plan.monoSites, plan.biSites, plan.deadTypeAsserts, pruned, specTargets, tIdx, opts); err != nil {
 				return err
 			}
 		}
@@ -308,6 +320,7 @@ type biRewrite struct {
 }
 
 type specCandidate struct {
+	blockID      int
 	callValKey   uint32
 	callee       goir.Func
 	crossPkg     bool
@@ -320,13 +333,14 @@ type specCallRewrite struct {
 }
 
 type funcDevirtPlan struct {
-	monoSites map[uint32]monoRewrite
-	biSites   map[uint32]biRewrite
-	specSites []specCandidate
+	monoSites       map[uint32]monoRewrite
+	biSites         map[uint32]biRewrite
+	deadTypeAsserts map[uint32]deadTypeAssertRewrite
+	specSites       []specCandidate
 }
 
 func (p *funcDevirtPlan) empty() bool {
-	return len(p.monoSites) == 0 && len(p.biSites) == 0 && len(p.specSites) == 0
+	return len(p.monoSites) == 0 && len(p.biSites) == 0 && len(p.deadTypeAsserts) == 0 && len(p.specSites) == 0
 }
 
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, sharedStd bool, tIdx *goir.TypeMapper) funcDevirtPlan {
@@ -476,11 +490,37 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				plan.specSites = append(plan.specSites, specCandidate{
+					blockID:      bi,
 					callValKey:   uint32(v.ID()),
 					callee:       callee,
 					crossPkg:     crossPkg,
 					staticParams: staticParams,
 				})
+
+			case goir.OpTypeAssert:
+				if sharedStd || v.AuxType() == 0 {
+					continue
+				}
+				// Fold ONLY comma-ok assertions (targetT, bool, mem) to preserve exact
+				// runtime.panicAssert semantics on non-comma-ok assertions.
+				vt := v.Type()
+				if !vt.IsTuple() || vt.NumTupleElems() != 3 ||
+					vt.TupleElem(1).Kind() != goir.TypeBool || !vt.TupleElem(2).IsMemory() {
+					continue
+				}
+				targetT := pkg.Type(v.AuxType())
+				if !targetT.Valid() || targetT.Kind() == goir.TypeInterface {
+					continue
+				}
+				if facts.CanRejectInterfaceTypeForPkg(pkgPath, goir.CanonicalTypeKey(targetT)) {
+					if plan.deadTypeAsserts == nil {
+						plan.deadTypeAsserts = make(map[uint32]deadTypeAssertRewrite)
+					}
+					plan.deadTypeAsserts[uint32(v.ID())] = deadTypeAssertRewrite{
+						targetTID: vt.TupleElemID(0),
+						boolTID:   vt.TupleElemID(1),
+					}
+				}
 			}
 		}
 	}
