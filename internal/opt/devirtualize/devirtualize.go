@@ -128,9 +128,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	origNumFuncs := pkg.NumFuncs()
 	tIdx := goir.NewTypeMapper(pkg)
 
-	needFeat := goir.FeatHasIfaceCall | goir.FeatHasDirectCall | goir.FeatHasTypeAssert
+	canFoldTypeAssert := !sharedStd && facts.ClosedTypeDomain() && !facts.ProgramCaps().UsesDirectTypeLinks
+	needFeat := goir.FeatHasIfaceCall | goir.FeatHasDirectCall
 	if opts.IfaceOnly {
-		needFeat = goir.FeatHasIfaceCall | goir.FeatHasTypeAssert
+		needFeat = goir.FeatHasIfaceCall
+	}
+	if canFoldTypeAssert {
+		needFeat |= goir.FeatHasTypeAssert
 	}
 
 	for fi := range origNumFuncs {

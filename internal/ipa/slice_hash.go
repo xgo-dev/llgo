@@ -29,6 +29,11 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			h.Write([]byte{0})
 		}
 	}
+	writeU64 := func(v uint64) {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], v)
+		h.Write(b[:])
+	}
 	writeEscape := func(es EscapeSummary) {
 		writeBool(es.known)
 		var buf [36]byte
@@ -85,13 +90,15 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		h.Write(p.liveMethodNamesHash[:])
 	}
 	sharedStd := facts.KeepAllSafeStd
+	hasTypelinks := pkg.HasTypelinks || len(pkg.TypeChildren) > 0 || len(pkg.StructTypes) > 0 || len(pkg.TypelinkLeafTypes) > 0
 	needsTypeLinks := p.NeedsTypeLinksForPkg(pkg.PkgPath)
-	writeBool(needsTypeLinks)
-	writeBool(p.caps.UsesDirectTypeLinks)
-	if !sharedStd {
-		writeBool(p.closedTypeDomain)
-		writeBool(p.caps.UsesStructOf)
-		writeBool(p.caps.UsesReflectTypeSynth)
+	openWorldTypelinks := sharedStd || p.caps.PluginHostOpenWorld || p.caps.UsesDirectTypeLinks || !p.closedTypeDomain
+	writeBool(hasTypelinks)
+	if hasTypelinks {
+		writeBool(needsTypeLinks)
+		if needsTypeLinks {
+			writeBool(openWorldTypelinks)
+		}
 	}
 
 	ownSyms := make([]string, 0, len(pkg.Funcs))
@@ -316,6 +323,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 
+	writeU64(uint64(len(indirectSigSet)))
 	if len(indirectSigSet) > 0 {
 		sigs := make([]string, 0, len(indirectSigSet))
 		for sk := range indirectSigSet {
@@ -329,6 +337,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 
+	writeU64(uint64(len(typeAssertSet)))
 	if len(typeAssertSet) > 0 {
 		tks := make([]string, 0, len(typeAssertSet))
 		for tk := range typeAssertSet {
@@ -341,38 +350,47 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 
+	var sts []string
 	if !sharedStd && len(pkg.StructTypes) > 0 {
-		sts := slices.Clone(pkg.StructTypes)
+		sts = slices.Clone(pkg.StructTypes)
 		slices.Sort(sts)
 		sts = slices.Compact(sts)
-		for _, sk := range sts {
-			writeStr(sk)
-			writeBool(p.CanDropStructFieldsForPkg(pkg.PkgPath, sk))
-		}
+	}
+	writeU64(uint64(len(sts)))
+	for _, sk := range sts {
+		writeStr(sk)
+		writeBool(p.CanDropStructFieldsForPkg(pkg.PkgPath, sk))
 	}
 
-	if !sharedStd && needsTypeLinks && p.closedTypeDomain && !p.caps.UsesDirectTypeLinks {
-		tlSet := make(map[string]struct{}, len(pkg.TypeChildren)+len(pkg.StructTypes))
+	var tlKeys []string
+	if hasTypelinks && needsTypeLinks && !openWorldTypelinks {
+		tlSet := make(map[string]struct{}, len(goir.BasicTypeKeys)+1+len(pkg.TypelinkLeafTypes)+len(pkg.StructTypes)+len(pkg.TypeChildren))
+		for _, bk := range goir.BasicTypeKeys {
+			tlSet[bk] = struct{}{}
+		}
+		tlSet["interface{}"] = struct{}{}
+		for _, lk := range pkg.TypelinkLeafTypes {
+			tlSet[lk] = struct{}{}
+		}
+		for _, sk := range pkg.StructTypes {
+			tlSet[sk] = struct{}{}
+		}
 		for parent, children := range pkg.TypeChildren {
 			tlSet[parent] = struct{}{}
 			for _, ch := range children {
 				tlSet[ch] = struct{}{}
 			}
 		}
-		for _, sk := range pkg.StructTypes {
-			tlSet[sk] = struct{}{}
+		tlKeys = make([]string, 0, len(tlSet))
+		for tk := range tlSet {
+			tlKeys = append(tlKeys, tk)
 		}
-		if len(tlSet) > 0 {
-			tks := make([]string, 0, len(tlSet))
-			for tk := range tlSet {
-				tks = append(tks, tk)
-			}
-			slices.Sort(tks)
-			for _, tk := range tks {
-				writeStr(tk)
-				writeBool(p.IsReflectVisibleTypeForPkg(pkg.PkgPath, tk))
-			}
-		}
+		slices.Sort(tlKeys)
+	}
+	writeU64(uint64(len(tlKeys)))
+	for _, tk := range tlKeys {
+		writeStr(tk)
+		writeBool(p.IsReflectVisibleTypeForPkg(pkg.PkgPath, tk))
 	}
 
 	var out [32]byte

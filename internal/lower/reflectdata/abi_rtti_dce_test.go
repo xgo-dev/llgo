@@ -50,11 +50,18 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	})
 	_ = pkg.AddPointerType(frameT)
 
+	// Unnamed struct: must retain $fields even if DropStructFields returns true
+	// so body-local unnamed structs stay excluded from RawSummary.StructTypes / PlanKey.
+	anonStructT := pkg.AddStructType("", []goir.FieldDesc{
+		{Name: "AnonField", PkgPath: "example.com/rttidce", TypeID: intT, Offset: 0},
+	})
+
 	pkg.Freeze()
 
 	hiddenKey := goir.CanonicalTypeKey(pkg.Type(hiddenT))
 	visKey := goir.CanonicalTypeKey(pkg.Type(visT))
 	frameKey := goir.CanonicalTypeKey(pkg.Type(frameT))
+	anonKey := goir.CanonicalTypeKey(pkg.Type(anonStructT))
 
 	// Baseline unpruned lowering for byte-for-byte ABI header comparison.
 	baseCGU := lir.NewCGU("example.com/rttidce", 8)
@@ -74,7 +81,7 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	if err := reflectdata.Lower(pkg, prunedCGU, reflectdata.Options{
 		GoVersion: "go1.27",
 		DropStructFields: func(tk string) bool {
-			return tk == hiddenKey || tk == frameKey
+			return tk == hiddenKey || tk == frameKey || tk == anonKey
 		},
 		TypelinkVisible: func(tk string) bool {
 			return visibleSet[tk]
@@ -126,6 +133,12 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	}
 	if n := binary.LittleEndian.Uint64(visG.Data[64:72]); n != 1 {
 		t.Fatalf("Visible StructType.Fields len = %d, want 1", n)
+	}
+
+	// 2b. Unnamed struct MUST keep $fields even when DropStructFields returns true.
+	anonSym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(anonStructT))
+	if findLIRGlobal(prunedCGU, anonSym+"$fields") == nil {
+		t.Fatalf("unnamed struct %q must retain $fields for LinkOnceODR/PlanKey safety", anonSym)
 	}
 
 	// 3. $typelinks contains ONLY unnamed composites constructible from visibleSet.

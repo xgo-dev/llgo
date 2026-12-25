@@ -345,10 +345,11 @@ func (p *ProgramFacts) IsReflectVisibleTypeForPkg(pkgPath, typeKey string) bool 
 }
 
 // NeedsTypeLinksForPkg reports whether pkgPath must emit compiled typelinks
-// tables and its $registerTypelinks helper. Shared stdlib packages return true
-// conservatively so one cached object works across all entries.
+// tables and its $registerTypelinks helper. Shared stdlib packages and
+// non-closed-world facts (including NewFactsFromSummaries) return true
+// conservatively so cached objects and partial-summary lowering stay sound.
 func (p *ProgramFacts) NeedsTypeLinksForPkg(pkgPath string) bool {
-	if p == nil || p.IsSharedStdPkg(pkgPath) {
+	if p == nil || !p.closedTypeDomain || p.IsSharedStdPkg(pkgPath) {
 		return true
 	}
 	return p.caps.NeedsTypeLinks

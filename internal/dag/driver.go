@@ -494,7 +494,7 @@ func (d *Driver) buildWithGraph(
 		// Register compiled RTTI descriptors with runtime typelinks only when
 		// IPA proves typelinks are queried (e.g. PointerTo/SliceOf/StructOf/
 		// reflect.typelinks) so non-typelinks binaries dead-strip them completely.
-		if prepared.facts != nil && prepared.facts.ProgramCaps().NeedsTypeLinks && slices.Contains(prepared.reachableOrder, "runtime") {
+		if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && slices.Contains(prepared.reachableOrder, "runtime") {
 			for _, pkgPath := range prepared.reachableOrder {
 				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
 					initSyms = append(initSyms, lower.TypelinkRegisterSym(pkgPath))

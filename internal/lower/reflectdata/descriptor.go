@@ -557,7 +557,13 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 }
 
 func (e *emitter) shouldDropStructFields(t goir.Type) bool {
-	if e.opts.DropStructFields == nil {
+	if e.opts.DropStructFields == nil || !t.Valid() || t.Kind() != goir.TypeStruct || t.NumFields() == 0 {
+		return false
+	}
+	// Restrict field-table pruning to named structs so purely body-local unnamed
+	// structs can stay excluded from RawSummary.StructTypes / PlanKey without
+	// risking cross-package LinkOnceODR descriptor mismatches.
+	if t.Name() == "" {
 		return false
 	}
 	return e.opts.DropStructFields(e.typeDesc(t))

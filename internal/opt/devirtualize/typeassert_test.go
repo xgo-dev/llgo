@@ -271,4 +271,26 @@ func TestClosedWorldTypeAssertFoldingAndDeadBranchPruning(t *testing.T) {
 	if sharedAsserts != 4 {
 		t.Fatalf("KeepAllSafeStd FormatSwitch OpTypeAssert count = %d, want 4", sharedAsserts)
 	}
+
+	// 6. Partial facts (NewFactsFromSummaries, !ClosedTypeDomain) and direct typelinks
+	//    skip FeatHasTypeAssert and leave FormatSwitch completely untouched.
+	partialFacts := ipa.NewFactsFromSummaries([]*goir.RawSummary{mainSum, depSum}, salt)
+	workPartial := dep.Derive()
+	if err := devirtualize.Run(workPartial, partialFacts, devirtualize.Options{IfaceOnly: true}); err != nil {
+		t.Fatalf("devirtualize.Run(partial): %v", err)
+	}
+	workPartial.Freeze()
+	partialAsserts := 0
+	partialSw := workPartial.Func(depPkg + ".FormatSwitch")
+	for bi := range partialSw.NumBlocks() {
+		b := partialSw.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpTypeAssert {
+				partialAsserts++
+			}
+		}
+	}
+	if partialAsserts != 4 {
+		t.Fatalf("partial-facts FormatSwitch OpTypeAssert count = %d, want 4", partialAsserts)
+	}
 }

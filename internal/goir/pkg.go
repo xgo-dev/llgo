@@ -211,7 +211,9 @@ type RawSummary struct {
 	IfaceMethodSets    map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
 	TypeChildren       map[string][]string // Canonical type key -> sorted direct structural child type keys
 	MethodTypeChildren []MethodTypeEdge    // Defined concrete method signature param/result type edges
-	StructTypes        []string            // Canonical keys of field-bearing structs in this package
+	StructTypes        []string            // Canonical keys of named field-bearing structs in this package
+	TypelinkLeafTypes  []string            // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
+	HasTypelinks       bool                // True when package contains at least one complete data type descriptor
 	HasCCallback       bool                // True if package exports C->Go callbacks
 }
 
@@ -269,6 +271,8 @@ func cloneRawSummary(s *RawSummary) *RawSummary {
 		TypeChildren:       tc,
 		MethodTypeChildren: mtc,
 		StructTypes:        slices.Clone(s.StructTypes),
+		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
+		HasTypelinks:       s.HasTypelinks,
 		HasCCallback:       s.HasCCallback,
 	}
 	for i := range s.Funcs {

@@ -380,6 +380,8 @@ func (s *RawSummary) Digest() [32]byte {
 	}
 
 	writeStrSet(s.StructTypes)
+	writeStrSet(s.TypelinkLeafTypes)
+	writeBool(s.HasTypelinks)
 
 	var out [32]byte
 	h.Sum(out[:0])

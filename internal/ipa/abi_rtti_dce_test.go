@@ -450,3 +450,106 @@ func TestClosedWorldIfaceDomainAndStructFieldsSoundness(t *testing.T) {
 		}
 	})
 }
+
+func TestComputeSliceHashSectionBoundaryAndReflectSynthStability(t *testing.T) {
+	salt := sha256.Sum256([]byte("slice-hash-boundary"))
+	const keyA = `N("example.com/p.A")`
+	const keyB = `N("example.com/p.B")`
+
+	// 1. Section-boundary self-delimiting test:
+	//    typeAssert={A:true, B:true}, structTypes={} MUST NOT collide with
+	//    typeAssert={A:true}, structTypes={B:true}.
+	mainSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{Imports: []string{"example.com/p"}, InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main", IsRoot: true, DirectCalls: []string{"example.com/p.F"}}},
+	}
+	pBothAsserts := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/p.F", TypeAssertTypes: []string{keyA, keyB}}},
+	}
+	pSplit := &goir.RawSummary{
+		PkgPath:     "example.com/p",
+		Reach:       &goir.ReachSummary{InitPure: true},
+		Funcs:       []goir.FuncSummary{{Sym: "example.com/p.F", TypeAssertTypes: []string{keyA}}},
+		StructTypes: []string{keyB},
+	}
+	pf := ipa.Analyze([]*goir.RawSummary{mainSum, pBothAsserts}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if !pf.CanRejectInterfaceType(keyA) || !pf.CanRejectInterfaceType(keyB) || !pf.CanDropStructFields(keyB) {
+		t.Fatal("expected A and B to be rejectable/droppable in closed world")
+	}
+	hBoth := pf.ComputeSliceHash(pBothAsserts, salt)
+	hSplit := pf.ComputeSliceHash(pSplit, salt)
+	if hBoth == hSplit {
+		t.Fatal("SliceHash boundary collision between typeAssertSet and StructTypes")
+	}
+
+	// Also verify indirectSigSet vs typeAssertSet boundary cannot collide.
+	pIndirect := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/p.F", IndirectCallSigs: []string{"func()->()"}}},
+	}
+	pAssertOnly := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/p.F", TypeAssertTypes: []string{"func()->()"}}},
+	}
+	if pf.ComputeSliceHash(pIndirect, salt) == pf.ComputeSliceHash(pAssertOnly, salt) {
+		t.Fatal("SliceHash boundary collision between indirectSigSet and typeAssertSet")
+	}
+
+	// 2. Unrelated package SliceHash stability when another package adds reflect.New / Zero / StructOf.
+	//    (a) Unrelated package with no type asserts, structs, or typelinks stays stable even when main adds reflect.New.
+	makeApp := func(extraCalls ...string) *goir.RawSummary {
+		calls := append([]string{"example.com/util.Do"}, extraCalls...)
+		return &goir.RawSummary{
+			PkgPath: "main",
+			Reach:   &goir.ReachSummary{Imports: []string{"example.com/util"}, InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "main.main", IsRoot: true, DirectCalls: calls}},
+		}
+	}
+	utilEmpty := &goir.RawSummary{
+		PkgPath: "example.com/util",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/util.Do"}},
+	}
+	pfBase := ipa.Analyze([]*goir.RawSummary{makeApp(), utilEmpty}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfReflectNew := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.New"), utilEmpty}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfReflectZero := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.Zero"), utilEmpty}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfStructOf := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.StructOf"), utilEmpty}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+
+	hUtilBase := pfBase.SliceHash("example.com/util")
+	if pfReflectNew.SliceHash("example.com/util") != hUtilBase {
+		t.Fatal("unrelated package without typelinks/structs/asserts must keep SliceHash stable when another package adds reflect.New")
+	}
+	if pfReflectZero.SliceHash("example.com/util") != hUtilBase {
+		t.Fatal("unrelated package must keep SliceHash stable when another package adds reflect.Zero")
+	}
+	if pfStructOf.SliceHash("example.com/util") != hUtilBase {
+		t.Fatal("unrelated package must keep SliceHash stable when another package adds reflect.StructOf")
+	}
+
+	//    (b) Unrelated package WITH HasTypelinks=true (e.g. func Add(int,int) int) stays stable
+	//        across reflect.Zero (no typelinks change) and across reflect.New / reflect.StructOf
+	//        when NeedsTypeLinks is already enabled.
+	utilWithTL := &goir.RawSummary{
+		PkgPath:      "example.com/util",
+		Reach:        &goir.ReachSummary{InitPure: true},
+		HasTypelinks: true,
+		Funcs:        []goir.FuncSummary{{Sym: "example.com/util.Do"}},
+	}
+	pfTLBase := ipa.Analyze([]*goir.RawSummary{makeApp(), utilWithTL}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfTLZero := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.Zero"), utilWithTL}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if pfTLBase.SliceHash("example.com/util") != pfTLZero.SliceHash("example.com/util") {
+		t.Fatal("unrelated package with HasTypelinks must stay stable when another package adds reflect.Zero")
+	}
+	pfTLPtr := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.PointerTo"), utilWithTL}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfTLPtrNew := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.PointerTo", "reflect.New"), utilWithTL}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	pfTLPtrStructOf := ipa.Analyze([]*goir.RawSummary{makeApp("reflect.PointerTo", "reflect.StructOf"), utilWithTL}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if pfTLPtr.SliceHash("example.com/util") != pfTLPtrNew.SliceHash("example.com/util") ||
+		pfTLPtr.SliceHash("example.com/util") != pfTLPtrStructOf.SliceHash("example.com/util") {
+		t.Fatal("unrelated typelink-bearing package with no structs/asserts must stay stable across reflect.New/StructOf when NeedsTypeLinks is unchanged")
+	}
+}

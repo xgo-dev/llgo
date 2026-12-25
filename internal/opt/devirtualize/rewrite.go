@@ -124,8 +124,10 @@ func rebuildWithDevirtRewrites(
 
 	// Allocate entry block (b0) and one starting block per reachable original block.
 	oldToEntry := make([]goir.Block, nOldBlocks)
+	inRPO := make([]bool, nOldBlocks)
 	for _, oldBid := range rpo {
 		oldToEntry[int(oldBid)] = fb.NewBlock()
+		inRPO[int(oldBid)] = true
 	}
 
 	noMem := fb.Value(fb.InitMem()).MemoryArg()
@@ -262,7 +264,11 @@ func rebuildWithDevirtRewrites(
 			// Handle OpSelectN referencing a split/expanded tuple.
 			if v.Op() == goir.OpSelectN {
 				if elems, ok := tupleMap[uint32(v.ArgID(0))]; ok {
-					valMap[key] = elems[int(v.AuxInt())]
+					// Leave elided dead SelectN[0] (invalid zero goir.Value) unmapped
+					// rather than storing a zero handle whose ID() == 0 (OpInitMem).
+					if elem := elems[int(v.AuxInt())]; elem.Valid() {
+						valMap[key] = elem
+					}
 					continue
 				}
 			}
@@ -455,15 +461,53 @@ func rebuildWithDevirtRewrites(
 	}
 
 	remapVal := func(id ssa.ValueID) ssa.ValueID {
-		if nv, ok := valMap[uint32(id)]; ok {
-			return nv.ID()
-		}
-		return ssa.NoValue
+		return remapRebuiltValue(fn, id, valMap, inRPO, deadTypeAsserts, pruned.select0Used)
 	}
 	fn.RemapResultSlots(fb, remapVal)
 	fn.RemapVars(fb, remapVal)
 	pkg.ReplaceFunc(fb)
 	return nil
+}
+
+// remapRebuiltValue translates an original ValueID when remapping result slots
+// and debug variables onto the rebuilt function. Returning ssa.NoValue is
+// permitted ONLY for values intentionally omitted during rebuild:
+//  1. Values defined in blocks pruned or unreachable (not in inRPO);
+//  2. Unused SelectN[0] extractions from folded dead OpTypeAssert sites whose
+//     zero value was elided because !select0Used[srcKey].
+//
+// Any missing mapping for a live instruction panics loudly instead of silently
+// dropping debug/result-slot metadata.
+func remapRebuiltValue(
+	fn goir.Func,
+	id ssa.ValueID,
+	valMap map[uint32]goir.Value,
+	inRPO []bool,
+	deadTypeAsserts map[uint32]deadTypeAssertRewrite,
+	select0Used map[uint32]bool,
+) ssa.ValueID {
+	if id == ssa.NoValue {
+		return ssa.NoValue
+	}
+	if nv, ok := valMap[uint32(id)]; ok {
+		if !nv.Valid() {
+			panic(fmt.Sprintf("devirtualize: invalid remapped value for v%d in %s", id, fn.Sym()))
+		}
+		return nv.ID()
+	}
+	if oldVal := fn.Value(id); oldVal.Valid() {
+		bid := int(oldVal.BlockID())
+		if bid >= 0 && bid < len(inRPO) && !inRPO[bid] {
+			return ssa.NoValue
+		}
+		if oldVal.Op() == goir.OpSelectN && oldVal.AuxInt() == 0 && oldVal.NumArgs() == 1 {
+			srcKey := uint32(oldVal.ArgID(0))
+			if _, dead := deadTypeAsserts[srcKey]; dead && !select0Used[srcKey] {
+				return ssa.NoValue
+			}
+		}
+	}
+	panic(fmt.Sprintf("devirtualize: missing value remap for live value v%d in %s", id, fn.Sym()))
 }
 
 func cloneSamePkgValue(

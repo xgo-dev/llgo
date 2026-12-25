@@ -60,7 +60,11 @@ func ComputeSummary(p *Package) *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
-	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes = collectPkgTypeGraph(p)
+	var imports []string
+	if raw.Reach != nil {
+		imports = raw.Reach.Imports
+	}
+	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(p, imports)
 	refinePkgLocalEscapes(p, raw.Funcs)
 
 	raw.Hash = raw.Digest()
@@ -151,7 +155,7 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
-	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes = collectPkgTypeGraph(b.pkg)
+	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(b.pkg, imports)
 	refinePkgLocalEscapes(b.pkg, raw.Funcs)
 
 	raw.Hash = raw.Digest()

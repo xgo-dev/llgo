@@ -433,9 +433,11 @@ func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Optio
 			}
 		}
 		caps := facts.ProgramCaps()
-		skipTypelinks = !facts.NeedsTypeLinksForPkg(pkgPath)
-		openWorldTypelinks = caps.PluginHostOpenWorld || caps.UsesDirectTypeLinks
-		if !facts.IsSharedStdPkg(pkgPath) && facts.ClosedTypeDomain() && !caps.UsesDirectTypeLinks {
+		sharedStd := facts.IsSharedStdPkg(pkgPath)
+		closedDomain := facts.ClosedTypeDomain()
+		skipTypelinks = !sharedStd && closedDomain && !facts.NeedsTypeLinksForPkg(pkgPath)
+		openWorldTypelinks = sharedStd || caps.PluginHostOpenWorld || caps.UsesDirectTypeLinks || !closedDomain
+		if !sharedStd && closedDomain && !caps.UsesDirectTypeLinks {
 			dropStructFields = func(typeKey string) bool {
 				return facts.CanDropStructFieldsForPkg(pkgPath, typeKey)
 			}

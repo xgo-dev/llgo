@@ -149,6 +149,29 @@ func encodeCanonicalType(t Type, active map[TypeID]int) string {
 	}
 }
 
+// BasicTypeKeys lists the sorted canonical type keys of all 18 predeclared Go
+// basic types (which reflect.*Of / New / Addr cannot dynamically synthesize).
+var BasicTypeKeys = []string{
+	"bool",
+	"complex128",
+	"complex64",
+	"float32",
+	"float64",
+	"int",
+	"int16",
+	"int32",
+	"int64",
+	"int8",
+	"string",
+	"uint",
+	"uint16",
+	"uint32",
+	"uint64",
+	"uint8",
+	"uintptr",
+	"unsafe.Pointer",
+}
+
 // IsBasicTypeKey reports whether key is the CanonicalTypeKey of an unnamed
 // predeclared Go basic type (which reflect.*Of / New / Addr cannot synthesize).
 func IsBasicTypeKey(key string) bool {
@@ -270,10 +293,47 @@ func recordReflectTypeCapRef(callerSym, targetSym string, fs *FuncSummary) {
 	}
 }
 
-func collectPkgTypeGraph(p *Package) (map[string][]string, []MethodTypeEdge, []string) {
-	if p == nil {
-		return nil, nil, nil
+func isImportedNonGenericNamed(p *Package, t Type, importedPkgs map[string]bool) bool {
+	if len(importedPkgs) == 0 || !t.Valid() {
+		return false
 	}
+	name := t.Name()
+	if name == "" || strings.ContainsAny(name, "[#(") {
+		return false
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 {
+		return false
+	}
+	declPkg := name[:dot]
+	return declPkg != p.PkgPath() && importedPkgs[declPkg]
+}
+
+// collectPkgTypeGraph builds the pruned per-package type graph required by
+// Stage 3 IPA closed-world visibility analysis and Stage 6 SliceHash soundness:
+//   - TypeChildren is seeded ONLY from types that can enter or propagate inside
+//     the reflect-visible closure: (1) boxed concrete types (OpMakeIface /
+//     OpPanic), (2) locally declared/instantiated/non-imported named types, and
+//     (3) defined concrete method receivers/params/results. Structural expansion
+//     stops at non-generic imported named types (whose declaring package summary
+//     already contributes their internal children), keeping purely body-local
+//     unboxed unnamed composites out of RawSummary.Digest() and PlanKey.
+//   - StructTypes records only named field-bearing structs (matching reflectdata's
+//     shouldDropStructFields eligibility).
+//   - TypelinkLeafTypes records non-basic leaf types (named types and rare
+//     unnamed non-constructible types such as non-empty unnamed interfaces) whose
+//     visibility governs Stage 6 isReflectConstructible typelinks filtering.
+func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []MethodTypeEdge, []string, []string, bool) {
+	if p == nil {
+		return nil, nil, nil, nil, false
+	}
+	importedPkgs := make(map[string]bool, len(imports))
+	for _, imp := range imports {
+		if imp != "" {
+			importedPkgs[imp] = true
+		}
+	}
+
 	keyMemo := make(map[TypeID]string, p.NumTypes())
 	typeKey := func(t Type) string {
 		if !t.Valid() || !t.IsComplete() || isNonDataKind(t.Kind()) {
@@ -300,36 +360,154 @@ func collectPkgTypeGraph(p *Package) (map[string][]string, []MethodTypeEdge, []s
 		s[child] = struct{}{}
 	}
 
+	var worklist []TypeID
+	seen := make(map[TypeID]bool)
+	enqueue := func(tid TypeID) {
+		if tid == 0 || !p.validTypeID(tid) || seen[tid] {
+			return
+		}
+		t := p.Type(tid)
+		if !t.Valid() || !t.IsComplete() || isNonDataKind(t.Kind()) {
+			return
+		}
+		seen[tid] = true
+		worklist = append(worklist, tid)
+	}
+
 	structSet := make(map[string]struct{})
+	leafSet := make(map[string]struct{})
+	hasTypelinks := false
 	for i := range p.NumTypes() {
 		t := p.Type(TypeID(i))
 		pk := typeKey(t)
 		if pk == "" {
 			continue
 		}
+		hasTypelinks = true
+		if t.Name() != "" {
+			leafSet[pk] = struct{}{}
+			if t.Kind() == TypeStruct && t.NumFields() > 0 {
+				structSet[pk] = struct{}{}
+			}
+			if !isImportedNonGenericNamed(p, t, importedPkgs) {
+				enqueue(t.ID())
+			}
+			continue
+		}
+		if (t.Kind() == TypeInterface && t.NumMethods() > 0) ||
+			t.Kind() == TypeVector ||
+			t.HasHostLayout() ||
+			(t.Kind() == TypeFunc && t.IsNativeFunc()) {
+			leafSet[pk] = struct{}{}
+		}
+	}
+
+	var methodEdges []MethodTypeEdge
+	for fi := range p.NumFuncs() {
+		f := p.FuncAt(fi)
+		if !f.Valid() || f.IsDecl() {
+			continue
+		}
+		for bi := range f.NumBlocks() {
+			b := f.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				switch v.Op() {
+				case OpMakeIface:
+					var srcT Type
+					if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {
+						srcT = p.Type(v.AuxType())
+					} else if v.NumArgs() >= 1 {
+						srcT = v.Arg(0).Type()
+					}
+					if srcT.Valid() && srcT.Kind() != TypeInterface && !isNonDataKind(srcT.Kind()) {
+						enqueue(srcT.ID())
+					}
+				case OpPanic:
+					if v.NumArgs() >= 1 {
+						argT := v.Arg(0).Type()
+						if argT.Valid() && argT.Kind() != TypeInterface && !isNonDataKind(argT.Kind()) {
+							enqueue(argT.ID())
+						}
+					}
+				}
+			}
+		}
+
+		mk := methodSlotKeyForFunc(p, f)
+		if mk == "" {
+			continue
+		}
+		sig := f.Sig()
+		if !sig.Valid() || sig.Kind() != TypeFunc || sig.NumParams() < 1 {
+			continue
+		}
+		recvT := sig.Param(0)
+		recvKey := typeKey(recvT)
+		if recvKey == "" {
+			continue
+		}
+		enqueue(recvT.ID())
+		tset := make(map[string]struct{})
+		for pi := 1; pi < sig.NumParams(); pi++ {
+			pt := sig.Param(pi)
+			if tk := typeKey(pt); tk != "" && tk != recvKey {
+				tset[tk] = struct{}{}
+				enqueue(pt.ID())
+			}
+		}
+		for ri := range sig.NumResults() {
+			rt := sig.Result(ri)
+			if tk := typeKey(rt); tk != "" && tk != recvKey {
+				tset[tk] = struct{}{}
+				enqueue(rt.ID())
+			}
+		}
+		if len(tset) == 0 {
+			continue
+		}
+		methodEdges = append(methodEdges, MethodTypeEdge{
+			Receiver:  recvKey,
+			MethodKey: mk,
+			Types:     sortedKeys(tset),
+		})
+	}
+
+	for head := 0; head < len(worklist); head++ {
+		t := p.Type(worklist[head])
+		if isImportedNonGenericNamed(p, t, importedPkgs) {
+			continue
+		}
+		pk := typeKey(t)
+		if pk == "" {
+			continue
+		}
+		visitChild := func(ct Type) {
+			if ck := typeKey(ct); ck != "" {
+				addChild(pk, ck)
+				enqueue(ct.ID())
+			}
+		}
 		switch t.Kind() {
 		case TypePointer, TypeSlice, TypeArray, TypeChan, TypeVector:
-			addChild(pk, typeKey(t.Elem()))
+			visitChild(t.Elem())
 		case TypeMap:
-			addChild(pk, typeKey(t.Key()))
-			addChild(pk, typeKey(t.Elem()))
+			visitChild(t.Key())
+			visitChild(t.Elem())
 		case TypeStruct:
-			if t.NumFields() > 0 {
-				structSet[pk] = struct{}{}
-				for fi := range t.NumFields() {
-					addChild(pk, typeKey(t.FieldType(fi)))
-				}
+			for fi := range t.NumFields() {
+				visitChild(t.FieldType(fi))
 			}
 		case TypeInterface:
 			for mi := range t.NumMethods() {
-				addChild(pk, typeKey(t.MethodSig(mi)))
+				visitChild(t.MethodSig(mi))
 			}
 		case TypeFunc:
 			for pi := range t.NumParams() {
-				addChild(pk, typeKey(t.Param(pi)))
+				visitChild(t.Param(pi))
 			}
 			for ri := range t.NumResults() {
-				addChild(pk, typeKey(t.Result(ri)))
+				visitChild(t.Result(ri))
 			}
 		}
 	}
@@ -342,44 +520,6 @@ func collectPkgTypeGraph(p *Package) (map[string][]string, []MethodTypeEdge, []s
 		}
 	}
 
-	var methodEdges []MethodTypeEdge
-	for fi := range p.NumFuncs() {
-		f := p.FuncAt(fi)
-		if !f.Valid() || f.IsDecl() {
-			continue
-		}
-		mk := methodSlotKeyForFunc(p, f)
-		if mk == "" {
-			continue
-		}
-		sig := f.Sig()
-		if !sig.Valid() || sig.Kind() != TypeFunc || sig.NumParams() < 1 {
-			continue
-		}
-		recvKey := typeKey(sig.Param(0))
-		if recvKey == "" {
-			continue
-		}
-		tset := make(map[string]struct{})
-		for pi := 1; pi < sig.NumParams(); pi++ {
-			if tk := typeKey(sig.Param(pi)); tk != "" && tk != recvKey {
-				tset[tk] = struct{}{}
-			}
-		}
-		for ri := range sig.NumResults() {
-			if tk := typeKey(sig.Result(ri)); tk != "" && tk != recvKey {
-				tset[tk] = struct{}{}
-			}
-		}
-		if len(tset) == 0 {
-			continue
-		}
-		methodEdges = append(methodEdges, MethodTypeEdge{
-			Receiver:  recvKey,
-			MethodKey: mk,
-			Types:     sortedKeys(tset),
-		})
-	}
 	if len(methodEdges) > 0 {
 		slices.SortFunc(methodEdges, func(a, b MethodTypeEdge) int {
 			return cmp.Or(
@@ -393,5 +533,5 @@ func collectPkgTypeGraph(p *Package) (map[string][]string, []MethodTypeEdge, []s
 		})
 	}
 
-	return typeChildren, methodEdges, sortedKeys(structSet)
+	return typeChildren, methodEdges, sortedKeys(structSet), sortedKeys(leafSet), hasTypelinks
 }
