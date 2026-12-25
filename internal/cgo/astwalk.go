@@ -325,7 +325,7 @@ func walkScopedFile(file *ast.File, mutate bool, hook astWalkHook) {
 func collectCRefs(filename string, file *ast.File) []CRef {
 	var refs []CRef
 	walkScopedFile(file, false, func(e ast.Expr, inCall bool, arity int, sc *scopeTracker) (ast.Expr, bool) {
-		if sc.isShadowed("C") {
+		if sc.isLocallyShadowed("C") {
 			return e, true
 		}
 		switch x := e.(type) {
@@ -411,6 +411,19 @@ func (s *scopeTracker) declareFieldList(fl *ast.FieldList) {
 }
 func (s *scopeTracker) isShadowed(name string) bool {
 	for i := len(s.scopes) - 1; i >= 0; i-- {
+		if s.scopes[i][name] {
+			return true
+		}
+	}
+	return false
+}
+
+// isLocallyShadowed reports whether name is declared in any inner lexical scope
+// (excluding package-level declarations in scopes[0]). In Go/cgo, `import "C"`
+// lives in file scope and is stripped before Go typechecking, so a package-level
+// `type C struct{...}` in the same file does not shadow `C.<sym>` references.
+func (s *scopeTracker) isLocallyShadowed(name string) bool {
+	for i := len(s.scopes) - 1; i >= 1; i-- {
 		if s.scopes[i][name] {
 			return true
 		}

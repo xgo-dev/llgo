@@ -326,6 +326,9 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.curBlk = e.CurBlk
 		return nil
 	}
+	if fl.tryLowerRuntimeCEnvCall(v, sym) {
+		return nil
+	}
 	if handled, err := fl.tryLowerVolatileStdCall(v, sym); handled || err != nil {
 		return err
 	}

@@ -331,6 +331,7 @@ func syscallRuntimeEnvs() []string { return rtEnvs }
 
 //go:linkname syscallRuntimeSetenv syscall.runtimeSetenv
 func syscallRuntimeSetenv(key, value string) {
+	rtSyncCgoSetenv(key, value)
 	if key == "GODEBUG" {
 		godebugEnvVal = value
 		godebugEnvLoaded = true
@@ -340,6 +341,7 @@ func syscallRuntimeSetenv(key, value string) {
 
 //go:linkname syscallRuntimeUnsetenv syscall.runtimeUnsetenv
 func syscallRuntimeUnsetenv(key string) {
+	rtSyncCgoUnsetenv(key)
 	if key == "GODEBUG" {
 		godebugEnvVal = ""
 		godebugEnvLoaded = true
@@ -354,6 +356,9 @@ func syscallRuntimeClearenv(env map[string]int) {
 		godebugEnvLoaded = true
 		godebugNotify(true)
 		return
+	}
+	for k := range env {
+		rtSyncCgoUnsetenv(k)
 	}
 	if _, ok := env["GODEBUG"]; ok || godebugEnvVal != "" {
 		godebugEnvVal = ""

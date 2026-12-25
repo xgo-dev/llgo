@@ -334,7 +334,7 @@ TEXT "".noop(SB), NOSPLIT, $0-0
 	}
 
 	// 2. reflect/asm_amd64.s style (CALL runtime.spillArgs + LEAQ argframe+0(FP))
-	// must emit trap stubs cleanly just like arm64.
+	// must lower to the real runtime.rtReflectMakeFuncCall trampoline.
 	specAMD64 := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
 	reflectSrc := "#include \"textflag.h\"\n" +
 		"TEXT \"\".makeFuncStub(SB), NOSPLIT, $64\n" +
@@ -347,10 +347,10 @@ TEXT "".noop(SB), NOSPLIT, $0-0
 		Sigs:    map[string]plan9asm.FuncSig{"reflect.makeFuncStub": {}},
 	}, []plan9asm.SourceFile{{Name: "asm_amd64.s", Data: []byte(reflectSrc)}})
 	if err != nil {
-		t.Fatalf("Compile reflect amd64 fallback failed: %v", err)
+		t.Fatalf("Compile reflect amd64 trampoline failed: %v", err)
 	}
-	if !strings.Contains(uRef.Files[0].IR, `@llvm.trap()`) || !strings.Contains(uRef.Files[0].IR, `"reflect.makeFuncStub"`) {
-		t.Fatalf("expected trap stub for reflect.makeFuncStub:\n%s", uRef.Files[0].IR)
+	if !strings.Contains(uRef.Files[0].IR, `@"runtime.rtReflectMakeFuncCall"`) || !strings.Contains(uRef.Files[0].IR, `"reflect.makeFuncStub"`) {
+		t.Fatalf("expected rtReflectMakeFuncCall trampoline for reflect.makeFuncStub:\n%s", uRef.Files[0].IR)
 	}
 }
 
