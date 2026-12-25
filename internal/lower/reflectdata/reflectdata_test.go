@@ -176,8 +176,9 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 			if !hasReloc(nodeDesc, cs+ws, nodeSym+"$fields") {
 				t.Fatalf("Node missing StructType.Fields.Data reloc at %d: %+v", cs+ws, nodeDesc.Relocs)
 			}
-			if findGlobal(cguFull, nodeSym+"$gcdata") == nil {
-				t.Fatal("Node has pointers and must emit $gcdata bitmap")
+			gcSym := relocTargetAt(nodeDesc, 3*ws+8)
+			if !strings.HasPrefix(gcSym, "rtti.gcdata.") || findGlobal(cguFull, gcSym) == nil {
+				t.Fatalf("Node has pointers and must reference deduplicated rtti.gcdata.* bitmap, got %q", gcSym)
 			}
 			if strName, exp := decodeABINameAt(nodeDesc.Data, int32(binary.LittleEndian.Uint32(nodeDesc.Data[4*ws+8:4*ws+12]))); strName != "rtti.Node" || !exp {
 				t.Fatalf("Node Str = (%q, exported=%v), want (rtti.Node, true)", strName, exp)
@@ -538,11 +539,11 @@ func TestReflectdataBoxedImplsResolveRealDescriptorsAndDeepTypeKeys(t *testing.T
 	}
 
 	// Deep types must preserve distinct GC bitmaps (no pointer vs pointer).
-	if findGlobal(cgu, symDeepNoPtr+"$gcdata") != nil {
-		t.Fatal("deep non-pointer struct must not emit $gcdata")
+	if gcSym := relocTargetAt(findGlobal(cgu, symDeepNoPtr), 3*8+8); gcSym != "" {
+		t.Fatalf("deep non-pointer struct must not reference gcdata, got %q", gcSym)
 	}
-	if findGlobal(cgu, symDeepWithPtr+"$gcdata") == nil {
-		t.Fatal("deep pointer struct must emit its own $gcdata")
+	if gcSym := relocTargetAt(findGlobal(cgu, symDeepWithPtr), 3*8+8); !strings.HasPrefix(gcSym, "rtti.gcdata.") || findGlobal(cgu, gcSym) == nil {
+		t.Fatalf("deep pointer struct must reference deduplicated rtti.gcdata.*, got %q", gcSym)
 	}
 
 	// BoxedImpls itab must link real emitted Closer and *File descriptors (zero dangling targets).

@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -8,7 +9,10 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -148,4 +152,157 @@ func TestComputeCodegenConfigDigest_TargetABIAndBareMetal(t *testing.T) {
 		computeCodegenConfigDigest(&bmSpec, cfg, "nogc", coro.ModeNone) {
 		t.Fatal("computeCodegenConfigDigest must distinguish IsBareMetal() specs (-ffunction-sections/-fdata-sections)")
 	}
+}
+
+func TestMinimalDirectMainEntryPlanning(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makePrep := func(mainSum *goir.RawSummary, extraPkgs []string, extraL2 map[string]*l2Entry, openWorld bool) *preparedBuild {
+		raw, err := json.Marshal(mainSum)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sums := []*goir.RawSummary{mainSum}
+		l2ByPkg := map[string]*l2Entry{
+			"main": {pkgPath: "main", rawSummaryBytes: raw},
+		}
+		reach := []string{"main"}
+		for _, p := range extraPkgs {
+			reach = append(reach, p)
+			if e, ok := extraL2[p]; ok {
+				l2ByPkg[p] = e
+			}
+		}
+		facts := ipa.Analyze(sums, ipa.PlanOptions{EntryID: "main", PluginHostOpenWorld: openWorld})
+		return &preparedBuild{
+			spec:           spec,
+			entryPkgPath:   "main",
+			reachableOrder: reach,
+			l2ByPkg:        l2ByPkg,
+			facts:          facts,
+		}
+	}
+
+	// 1. Clean zero-runtime hello: minimal direct-main omits runtime.init and sets noUnwind.
+	helloSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main"}},
+	}
+	inits, opts := planExeEntryMain(makePrep(helloSum, nil, nil, false), nil, build.Config{}, gc.ProfilePrecise, true, false)
+	if len(inits) != 0 || !opts.noUnwind || opts.initArgsEnvSym != "" {
+		t.Fatalf("hello plan = (inits=%v, opts=%+v), want empty inits + noUnwind", inits, opts)
+	}
+	cgu, err := buildEntryMainCGUWithOpts(spec, inits, "main.main", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ir, "nounwind") || strings.Contains(ir, "runtime.init") {
+		t.Fatalf("minimal entry IR must carry nounwind and omit runtime.init:\n%s", ir)
+	}
+
+	// 2. Specialized fmt_const importing only "unsafe": still qualifies for minimal entry.
+	fmtConstSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{Imports: []string{"unsafe"}, InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main", DirectCalls: []string{"runtime.writeStdout"}}},
+	}
+	inits, opts = planExeEntryMain(makePrep(fmtConstSum, nil, nil, false), nil, build.Config{}, gc.ProfilePrecise, true, false)
+	if len(inits) != 0 || !opts.noUnwind {
+		t.Fatalf("fmt_const unsafe-only plan = (inits=%v, opts=%+v), want minimal direct-main", inits, opts)
+	}
+
+	// 3. Negative cases: alloc, panic, concurrency, args, reflect, CCallback,
+	//    runtime pkg, GC roots, pkg init, native/CGo, Race/ASan, open-world,
+	//    unknown non-unsafe import MUST all retain runtime.init.
+	negCases := []struct {
+		name      string
+		sum       *goir.RawSummary
+		extraPkgs []string
+		cfg       build.Config
+		gcRoots   bool
+		pkgInit   bool
+		nativeCgo bool
+		openWorld bool
+	}{
+		{"uses_alloc", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesAlloc}}}}, nil, build.Config{}, false, false, false, false},
+		{"uses_panic", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesPanic}}}}, nil, build.Config{}, false, false, false, false},
+		{"uses_concurrency", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesConcurrency}}}}, nil, build.Config{}, false, false, false, false},
+		{"uses_args", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesArgs}}}}, nil, build.Config{}, false, false, false, false},
+		{"uses_reflect", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{UsesReflect: true}}}}, nil, build.Config{}, false, false, false, false},
+		{"has_ccallback", &goir.RawSummary{PkgPath: "main", HasCCallback: true, Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main"}}}, nil, build.Config{}, false, false, false, false},
+		{"runtime_pkg", helloSum, []string{"runtime"}, build.Config{}, false, false, false, false},
+		{"gc_roots", helloSum, nil, build.Config{}, true, false, false, false},
+		{"pkg_init", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: false}, Funcs: []goir.FuncSummary{{Sym: "main.main"}, {Sym: "main.init"}}}, nil, build.Config{}, false, true, false, false},
+		{"native_cgo", helloSum, nil, build.Config{}, false, false, true, false},
+		{"race", helloSum, nil, build.Config{Race: true}, false, false, false, false},
+		{"asan", helloSum, nil, build.Config{ASan: true}, false, false, false, false},
+		{"open_world", helloSum, nil, build.Config{}, false, false, false, true},
+		{"unknown_import", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{Imports: []string{"ext/unknown"}, InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main"}}}, nil, build.Config{}, false, false, false, false},
+		{"impure_init_stmt", &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{Imports: []string{"unsafe"}, InitPure: true, InitStmts: []goir.InitStmtSummary{{Pure: false}}}, Funcs: []goir.FuncSummary{{Sym: "main.main"}}}, nil, build.Config{}, false, false, false, false},
+	}
+	for _, tc := range negCases {
+		t.Run("keep_rt_init_"+tc.name, func(t *testing.T) {
+			extra := map[string]*l2Entry{"runtime": {pkgPath: "runtime", hasPkgInit: true}}
+			prep := makePrep(tc.sum, tc.extraPkgs, extra, tc.openWorld)
+			prep.l2ByPkg["main"].hasGCRoots = tc.gcRoots
+			prep.l2ByPkg["main"].hasPkgInit = tc.pkgInit
+			inits, opts := planExeEntryMain(prep, nil, tc.cfg, gc.ProfilePrecise, true, tc.nativeCgo)
+			if opts.noUnwind || !containsStr(inits, "runtime.init") {
+				t.Fatalf("%s must retain runtime.init and !noUnwind, got inits=%v opts=%+v", tc.name, inits, opts)
+			}
+		})
+	}
+
+	// 4. Exercise loadL2RawSummary & reachableSummariesHaveZeroRuntimeInit edge paths.
+	if loadL2RawSummary(nil, nil) != nil {
+		t.Fatal("nil l2Entry must return nil summary")
+	}
+	if loadL2RawSummary(&l2Entry{pkgPath: "main", rawSummaryBytes: []byte("{bad json")}, nil) != nil {
+		t.Fatal("corrupt rawSummaryBytes must return nil summary")
+	}
+	if loadL2RawSummary(&l2Entry{pkgPath: "main"}, nil) != nil {
+		t.Fatal("empty rawSummaryBytes without diskCache must return nil summary")
+	}
+	// In-memory pkg snapshot fast path:
+	inMemPkg := goir.NewPackage("main", 8, 8)
+	inMemPkg.SetSummary(fmtConstSum)
+	inMemPkg.Freeze()
+	prepInMem := makePrep(fmtConstSum, nil, nil, false)
+	prepInMem.l2ByPkg["main"].pkg = inMemPkg
+	prepInMem.l2ByPkg["main"].rawSummaryBytes = nil
+	if !shouldUseMinimalDirectMain(prepInMem, nil, build.Config{}, false, false, false) {
+		t.Fatal("in-memory pkg snapshot with unsafe-only import must allow minimal entry")
+	}
+	// Package-level ReachUses.RuntimeInit != 0 must block minimal entry:
+	pkgLevelAlloc := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{Imports: []string{"unsafe"}, InitPure: true, ReachUses: goir.ReachUses{RuntimeInit: goir.UsesAlloc}},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main"}},
+	}
+	if shouldUseMinimalDirectMain(makePrep(pkgLevelAlloc, nil, nil, false), nil, build.Config{}, false, false, false) {
+		t.Fatal("package-level ReachUses.RuntimeInit must block minimal entry")
+	}
+	// Missing raw summary with unsafe-only UsesAlloc must fail closed (false):
+	prepMissing := makePrep(fmtConstSum, nil, nil, false)
+	prepMissing.l2ByPkg["main"].rawSummaryBytes = nil
+	if shouldUseMinimalDirectMain(prepMissing, nil, build.Config{}, false, false, false) {
+		t.Fatal("missing summary must fail closed and block minimal entry")
+	}
+}
+
+func containsStr(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }

@@ -198,11 +198,7 @@ func (e *emitter) emitMapGroupType(
 				e.markGCBitmap(elemT, eOff, bitmap)
 			}
 		}
-		gcDataSym = groupSym + "$gcdata"
-		e.addGlobalIfNew(lir.Global{
-			Sym: gcDataSym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(bitmap))),
-			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: bitmap,
-		})
+		gcDataSym = e.internGCData(bitmap)
 	}
 
 	groupDesc := "group[" + e.typeDesc(keyT) + "]" + e.typeDesc(elemT)
@@ -218,19 +214,18 @@ func (e *emitter) emitMapGroupType(
 	return groupSym
 }
 
-func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
+func (e *emitter) emitSyntheticSliceType(elem goir.Type, recordTypelink bool) string {
 	desc := "[]" + e.typeDesc(elem)
 	sym := "rtti.type." + keyFromHintDesc(goir.TypeSlice.String(), desc)
+	strText := "[]" + formatGoTypeString(elem, nil)
 	if e.seenGlobals[sym] {
+		if recordTypelink && !e.opts.SkipTypelinks {
+			e.recordEmittedTypeSym(sym, strText)
+		}
 		return sym
 	}
 	ws, cs := e.wordSize, e.abiTypeSize
-	gcSym := sym + "$gcdata"
-	e.addGlobalIfNew(lir.Global{
-		Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
-	})
-	strText := "[]" + formatGoTypeString(elem, nil)
+	gcSym := e.internGCData([]byte{1})
 	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeSlice))
 	b.writeABITypeHeader(
 		3*ws, ws, typeHash32(desc),
@@ -239,7 +234,9 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	b.finish(sym, e.symVis())
-	e.recordSyntheticElemTypelink(elem, sym, strText)
+	if recordTypelink && !e.opts.SkipTypelinks {
+		e.recordEmittedTypeSym(sym, strText)
+	}
 	return sym
 }
 
@@ -260,11 +257,7 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 	e.symCanonical[sym] = desc
 
 	ws, cs := e.wordSize, e.abiTypeSize
-	gcSym := sym + "$gcdata"
-	e.addGlobalIfNew(lir.Global{
-		Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
-	})
+	gcSym := e.internGCData([]byte{1})
 	kindEnd := e.kindDescriptorSize(goir.TypePointer)
 	uncommonOff := kindEnd
 	methodsOff := uncommonOff + 16
@@ -286,7 +279,8 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 		e.ensureRegularMemEqFuncVal(ws), gcSym, strText, isTypeNameExported(elem),
 	)
 	b.putPtr(cs, e.typeSym(elem))
-	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff)
+	ownerVisible := e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem)
+	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff, ownerVisible)
 	b.finishWithLinkage(sym, linkage, e.symVis())
 	e.recordSyntheticElemTypelink(elem, sym, strText)
 	return sym
@@ -295,7 +289,7 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 // ensureMethodMtypDescriptor returns the RTTI symbol for the receiverless
 // abi.FuncType of method signature sigID (dropping Param(0)), synthesizing a
 // LinkOnceODR descriptor if that exact receiverless FuncType is not in pkg.
-func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
+func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink bool) string {
 	if sigID == 0 || uint64(sigID) >= uint64(e.pkg.NumTypes()) {
 		return ""
 	}
@@ -304,7 +298,11 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 		return ""
 	}
 	if fnSig.NumParams() == 0 {
-		return e.typeSym(fnSig)
+		sym := e.typeSym(fnSig)
+		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
+			e.recordEmittedTypeSym(sym, formatGoTypeString(fnSig, nil))
+		}
+		return sym
 	}
 	params := make([]goir.Type, fnSig.NumParams()-1)
 	for i := range params {
@@ -316,13 +314,25 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 	}
 	desc := encodeCanonicalFuncParts(params, results, fnSig.IsVariadic(), fnSig.CallConv(), nil)
 	if existing, ok := e.unnamedFuncByDesc[desc]; ok {
-		return e.typeSym(existing)
+		sym := e.typeSym(existing)
+		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
+			e.recordEmittedTypeSym(sym, formatGoTypeString(existing, nil))
+		}
+		return sym
 	}
 	sym := "rtti.type." + keyFromHintDesc(goir.TypeFunc.String(), desc)
+	strText := formatGoFuncString(params, results, fnSig.IsVariadic(), nil)
+	isNative := fnSig.CallConv().IsNative()
 	if e.seenGlobals[sym] {
+		if recordTypelink && !e.opts.SkipTypelinks && !isNative {
+			e.recordEmittedTypeSym(sym, strText)
+		}
 		return sym
 	}
 	if _, exists := e.symCanonical[sym]; exists {
+		if recordTypelink && !e.opts.SkipTypelinks && !isNative {
+			e.recordEmittedTypeSym(sym, strText)
+		}
 		return sym
 	}
 	e.symCanonical[sym] = desc
@@ -330,16 +340,11 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 	ws, cs := e.wordSize, e.abiTypeSize
 	var size, ptrData int64
 	var gcSym string
-	isNative := fnSig.CallConv().IsNative()
 	if isNative {
 		size, ptrData = e.addrSize, 0
 	} else {
 		size, ptrData = ws, ws
-		gcSym = sym + "$gcdata"
-		e.addGlobalIfNew(lir.Global{
-			Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
-			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
-		})
+		gcSym = e.internGCData([]byte{1})
 	}
 	var tflag uint8
 	kind := goirToABIKind[goir.TypeFunc]
@@ -353,7 +358,6 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 
 	kindEnd := e.kindDescriptorSize(goir.TypeFunc)
 	fixedEnd := kindEnd + int64(len(params)+len(results))*ws
-	strText := formatGoFuncString(params, results, fnSig.IsVariadic(), nil)
 	b := newTypeDescBuilder(e, fixedEnd)
 	b.writeABITypeHeader(
 		size, ptrData, typeHash32(desc),
@@ -377,8 +381,8 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 		pos += ws
 	}
 	b.finish(sym, e.symVis())
-	if !isNative {
-		e.recordSyntheticFuncTypelink(params, results, sym, strText)
+	if !isNative && recordTypelink && !e.opts.SkipTypelinks {
+		e.recordEmittedTypeSym(sym, strText)
 	}
 	return sym
 }

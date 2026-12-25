@@ -448,6 +448,70 @@ func TestClosedWorldIfaceDomainAndStructFieldsSoundness(t *testing.T) {
 		if !factsWithCall.ProgramCaps().NeedsTypeLinks {
 			t.Fatalf("expected NeedsTypeLinks=true when reflect.PointerTo is called")
 		}
+		// Pointer synthesis must NOT spuriously mark *int as visible when *int
+		// has zero pointer-receiver methods and was never boxed.
+		if factsWithCall.IsReflectVisibleType("*int") {
+			t.Fatalf("unexpectedly marked unboxed methodless *int as reflect-visible")
+		}
+	})
+
+	// 6. Pointer synthesis on a visible value type WITH a pointer-receiver method
+	//    must still propagate that pointer-receiver method's signature types.
+	t.Run("ptr_synth_propagates_ptr_receiver_method_types_only", func(t *testing.T) {
+		lib := goir.NewPackage("example.com/ptrmeth", 8, 8)
+		intT := lib.AddBasicType(goir.TypeInt)
+		resT := lib.DeclareNamedType("example.com/ptrmeth.MethodResult")
+		lib.CompleteStructType(resT, []goir.FieldDesc{{Name: "V", TypeID: intT, Offset: 0}})
+		valT := lib.DeclareNamedType("example.com/ptrmeth.BoxedVal")
+		lib.CompleteStructType(valT, []goir.FieldDesc{{Name: "X", TypeID: intT, Offset: 0}})
+		ptrValT := lib.AddPointerType(valT)
+		plainT := lib.DeclareNamedType("example.com/ptrmeth.PlainVal")
+		lib.CompleteStructType(plainT, []goir.FieldDesc{{Name: "Y", TypeID: intT, Offset: 0}})
+		ptrPlainT := lib.AddPointerType(plainT)
+		_ = ptrPlainT
+
+		mSig := lib.AddFuncType([]goir.TypeID{ptrValT}, []goir.TypeID{resT}, directive.CallConvGo, false)
+		mfb := lib.NewFuncBuilder("(*example.com/ptrmeth.BoxedVal).Build", mSig)
+		mb0 := mfb.NewBlock()
+		mz := mb0.AddOp(goir.OpConstZero, resT, ssa.NoValue, 0, 0, 0)
+		mb0.Set(goir.Ret(mz.ID()))
+		lib.AddFunc(mfb)
+		lib.Freeze()
+		libSum := goir.ComputeSummary(lib)
+
+		entry := goir.NewPackage("main", 8, 8)
+		eInt := entry.AddBasicType(goir.TypeInt)
+		eAny := entry.AddInterfaceType("", nil)
+		eVal := entry.DeclareNamedType("example.com/ptrmeth.BoxedVal")
+		entry.CompleteStructType(eVal, []goir.FieldDesc{{Name: "X", TypeID: eInt, Offset: 0}})
+		ePlain := entry.DeclareNamedType("example.com/ptrmeth.PlainVal")
+		entry.CompleteStructType(ePlain, []goir.FieldDesc{{Name: "Y", TypeID: eInt, Offset: 0}})
+		voidSig := entry.AddFuncType(nil, nil, directive.CallConvGo, false)
+		fb := entry.NewFuncBuilder("main.main", voidSig)
+		b0 := fb.NewBlock()
+		mem := fb.InitMem()
+		z1 := b0.AddOp(goir.OpConstZero, eVal, ssa.NoValue, 0, 0, 0)
+		_, m1 := b0.AddMemOp(goir.OpMakeIface, mem, 0, 0, eVal, []goir.TypeID{eAny}, z1.ID())
+		z2 := b0.AddOp(goir.OpConstZero, ePlain, ssa.NoValue, 0, 0, 0)
+		_, m2 := b0.AddMemOp(goir.OpMakeIface, m1.ID(), 0, 0, ePlain, []goir.TypeID{eAny}, z2.ID())
+		_, m3 := b0.AddCall(m2.ID(), entry.InternSymbol("reflect.PointerTo"), nil)
+		_, _ = b0.AddCall(m3.ID(), entry.InternSymbol("(*reflect.rtype).NumMethod"), nil)
+		b0.Set(goir.Ret())
+		entry.AddFunc(fb)
+		entry.SetSummary(&goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{Imports: []string{"example.com/ptrmeth"}, InitPure: true}})
+		entry.Freeze()
+
+		facts := ipa.Analyze([]*goir.RawSummary{goir.ComputeSummary(entry), libSum}, ipa.PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+		resKey := goir.CanonicalTypeKey(lib.Type(resT))
+		ptrValKey := goir.CanonicalTypeKey(lib.Type(ptrValT))
+		ptrPlainKey := goir.CanonicalTypeKey(lib.Type(ptrPlainT))
+		if !facts.IsReflectVisibleType(ptrValKey) || !facts.IsReflectVisibleType(resKey) {
+			t.Fatalf("expected *BoxedVal and MethodResult to be reflect-visible (ptrVal=%v res=%v)",
+				facts.IsReflectVisibleType(ptrValKey), facts.IsReflectVisibleType(resKey))
+		}
+		if facts.IsReflectVisibleType(ptrPlainKey) {
+			t.Fatalf("methodless *PlainVal must NOT be spuriously marked reflect-visible")
+		}
 	})
 }
 

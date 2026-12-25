@@ -29,18 +29,38 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	_ = sliceHiddenT
 	_ = deadFnT
 
-	// Reflect-visible struct.
+	// Reflect-visible struct with a pointer-receiver method.
 	visT := pkg.DeclareNamedType("example.com/rttidce.Visible")
 	pkg.CompleteStructType(visT, []goir.FieldDesc{
 		{Name: "VisibleField", PkgPath: "example.com/rttidce", TypeID: intT, Offset: 0, Tag: `json:"vis"`},
 	})
 	ptrVisT := pkg.AddPointerType(visT)
+	ptrPtrVisT := pkg.AddPointerType(ptrVisT)
 	sliceVisT := pkg.AddSliceType(visT)
-	ptrSliceVisT := pkg.AddPointerType(sliceVisT)
+	sliceSliceVisT := pkg.AddSliceType(sliceVisT)
 	visFnT := pkg.AddFuncType([]goir.TypeID{visT}, []goir.TypeID{intT}, directive.CallConvGo, false)
-	_ = ptrVisT
-	_ = ptrSliceVisT
+	synthTupleT := pkg.AddStructType("", []goir.FieldDesc{
+		{Name: "r0", TypeID: intT, Offset: 0},
+		{Name: "r1", TypeID: intT, Offset: 8},
+	})
+	// Attach a 0-arg pointer-receiver method on *Visible so PointerTo(Visible)
+	// retains *Visible in $typelinks even if *Visible itself is not in visibleSet.
+	pingSig := pkg.AddFuncType([]goir.TypeID{ptrVisT}, nil, directive.CallConvGo, false)
+	pfb := pkg.NewFuncBuilder("(*example.com/rttidce.Visible).Ping", pingSig)
+	pfb.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(pfb)
+	// Add a non-comma-ok OpTypeAssert for [][]Visible so local assert tracking
+	// retains both [][]Visible and its structural child []Visible in $typelinks.
+	anyT := pkg.AddInterfaceType("", nil)
+	assertSig := pkg.AddFuncType([]goir.TypeID{anyT}, []goir.TypeID{sliceSliceVisT}, directive.CallConvGo, false)
+	afb := pkg.NewFuncBuilder("example.com/rttidce.AssertNested", assertSig)
+	ab0 := afb.NewBlock()
+	ares, _ := ab0.AddMemOp(goir.OpTypeAssert, afb.InitMem(), 0, 0, sliceSliceVisT, []goir.TypeID{sliceSliceVisT}, afb.Param(0))
+	ab0.Set(goir.Ret(ares[0].ID()))
+	pkg.AddFunc(afb)
+	_ = ptrPtrVisT
 	_ = visFnT
+	_ = synthTupleT
 
 	// Synthetic Stage 5 coroutine $frame struct (unobserved).
 	frameT := pkg.DeclareNamedType("example.com/rttidce.Run$frame")
@@ -93,15 +113,19 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 		t.Fatalf("pruned cgu.Verify: %v", err)
 	}
 
-	// 1. Hidden struct keeps exact 48B abi.Type header + PkgPath, drops $fields and field names!
+	// 1. Hidden struct keeps exact 44B abi.Type core header + PkgPath, drops $fields,
+	//    field names, and unobservable PtrToThis.
 	hiddenSym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(hiddenT))
 	baseHidden := findLIRGlobal(baseCGU, hiddenSym)
 	prunedHidden := findLIRGlobal(prunedCGU, hiddenSym)
 	if baseHidden == nil || prunedHidden == nil {
 		t.Fatalf("missing Hidden descriptor: base=%v pruned=%v", baseHidden != nil, prunedHidden != nil)
 	}
-	if !bytes.Equal(baseHidden.Data[:48], prunedHidden.Data[:48]) {
-		t.Fatal("pruning Hidden fields mutated abi.Type 48-byte header")
+	if !bytes.Equal(baseHidden.Data[:44], prunedHidden.Data[:44]) {
+		t.Fatal("pruning Hidden fields mutated abi.Type core 44-byte header")
+	}
+	if ptrOff := binary.LittleEndian.Uint32(prunedHidden.Data[44:48]); ptrOff != 0 {
+		t.Fatalf("pruned unobserved Hidden PtrToThis = %d, want 0", ptrOff)
 	}
 	// StructType.Fields slice at offsets [56:80] (ptr, len, cap) must be zero.
 	for off := 56; off < 80; off += 8 {
@@ -141,7 +165,9 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 		t.Fatalf("unnamed struct %q must retain $fields for LinkOnceODR/PlanKey safety", anonSym)
 	}
 
-	// 3. $typelinks contains ONLY unnamed composites constructible from visibleSet.
+	// 3. $typelinks retains method-bearing *Visible and locally type-asserted
+	//    [][]Visible + []Visible, while excluding unboxed/unasserted func
+	//    signatures, stack-slot **Visible, synthetic structs, named types, and Hidden composites.
 	tlG := findLIRGlobal(prunedCGU, "example.com/rttidce.$typelinks")
 	if tlG == nil {
 		t.Fatal("missing filtered $typelinks global")
@@ -150,14 +176,14 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	for _, r := range tlG.Relocs {
 		tlSyms[r.Sym] = true
 	}
-	wantInTL := []goir.TypeID{ptrVisT, sliceVisT, ptrSliceVisT, visFnT}
+	wantInTL := []goir.TypeID{ptrVisT, sliceVisT, sliceSliceVisT}
 	for _, tid := range wantInTL {
 		sym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(tid))
 		if !tlSyms[sym] {
-			t.Fatalf("expected reflect-constructible unnamed composite %q in $typelinks", sym)
+			t.Fatalf("expected required unnamed composite %q in $typelinks", sym)
 		}
 	}
-	wantNotInTL := []goir.TypeID{visT, hiddenT, frameT, ptrHiddenT, sliceHiddenT, deadFnT, intT}
+	wantNotInTL := []goir.TypeID{visT, hiddenT, frameT, ptrHiddenT, sliceHiddenT, deadFnT, intT, ptrPtrVisT, visFnT, synthTupleT}
 	for _, tid := range wantNotInTL {
 		sym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(tid))
 		if tlSyms[sym] {

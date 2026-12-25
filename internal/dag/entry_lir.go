@@ -1,22 +1,39 @@
 package dag
 
 import (
+	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 
+	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
+
+type entryMainOpts struct {
+	initArgsEnvSym string
+	noUnwind       bool
+}
 
 // buildEntryMainCGU synthesizes the minimal OS/Wasm startup entry point
 // `main(argc, argv, envp) int32` (or `main(argc, argv) int32` on Wasm) directly
 // as a verified Layer-2 *lir.CGU with zero C source, zero stdio headers, and
 // zero host libc dependency.
 func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*lir.CGU, error) {
-	return buildEntryMainCGUWithArgs(spec, initSyms, mainSym, "")
+	return buildEntryMainCGUWithOpts(spec, initSyms, mainSym, entryMainOpts{})
 }
 
 func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym string, initArgsEnvSym string) (*lir.CGU, error) {
+	return buildEntryMainCGUWithOpts(spec, initSyms, mainSym, entryMainOpts{initArgsEnvSym: initArgsEnvSym})
+}
+
+func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym string, opts entryMainOpts) (*lir.CGU, error) {
+	initArgsEnvSym := opts.initArgsEnvSym
 	if mainSym == "" {
 		return nil, fmt.Errorf("dag: entry main symbol is empty")
 	}
@@ -82,6 +99,9 @@ func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym str
 			{TypeID: tyPtr},
 		}
 	}
+	if opts.noUnwind {
+		mainAttr |= lir.AttrNoUnwind
+	}
 
 	mainFn := cgu.AddFunc(lir.FuncSpec{
 		Sym: "main",
@@ -117,16 +137,194 @@ func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym str
 	return cgu, nil
 }
 
+// shouldUseMinimalDirectMain reports whether an executable uses the
+// freestanding runtime unit with zero allocator, concurrency, panic/defer,
+// args/env, reflection, GC-root, package-init, CGo/native, or sanitizer
+// requirements, allowing C `main` to invoke `main.main` directly so the linker
+// dead-strips unused scheduler/TLS/GC startup code.
+func shouldUseMinimalDirectMain(
+	prepared *preparedBuild,
+	diskCache *DiskCache,
+	cfg build.Config,
+	hasGCRoots, hasPkgInits, hasNativeOrCgo bool,
+) bool {
+	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || hasGCRoots || hasPkgInits || hasNativeOrCgo {
+		return false
+	}
+	if cfg.Race || cfg.ASan {
+		return false
+	}
+	if slices.Contains(prepared.reachableOrder, "runtime") {
+		return false
+	}
+	if prepared.facts.HasCCallback() {
+		return false
+	}
+	caps := prepared.facts.ProgramCaps()
+	if caps.UsesReflect || caps.UsesMethodMetadata || caps.UsesDynamicIfaceAssert ||
+		caps.NeedsTypeLinks || caps.PluginHostOpenWorld {
+		return false
+	}
+	if caps.RuntimeInitFlags == 0 {
+		return true
+	}
+	// When no package initializer actually exists (hasPkgInits == false), a
+	// compiler-builtin import such as "unsafe" (e.g. from specialized
+	// runtime.writeStdout) can conservatively set UsesAlloc via
+	// anyReachableInit. Verify directly from reachable summaries that zero
+	// reachable code or init statements require runtime initialization.
+	if caps.RuntimeInitFlags != goir.UsesAlloc {
+		return false
+	}
+	return reachableSummariesHaveZeroRuntimeInit(prepared, diskCache)
+}
+
+func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
+	if l2 == nil {
+		return nil
+	}
+	if gpkg := l2.pkgSnapshot(); gpkg != nil {
+		if sum := gpkg.Summary(); sum != nil {
+			return sum
+		}
+	}
+	l2.pkgMu.Lock()
+	raw := l2.rawSummaryBytes
+	l2Key := l2.l2Key
+	l2.pkgMu.Unlock()
+	if len(raw) == 0 && diskCache != nil {
+		raw, _ = loadDiskL2Summary(diskCache, l2Key)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var rs goir.RawSummary
+	if err := json.Unmarshal(raw, &rs); err != nil {
+		return nil
+	}
+	return &rs
+}
+
+func reachableSummariesHaveZeroRuntimeInit(prepared *preparedBuild, diskCache *DiskCache) bool {
+	for _, pkgPath := range prepared.reachableOrder {
+		sum := loadL2RawSummary(prepared.l2ByPkg[pkgPath], diskCache)
+		if sum == nil || sum.Reach == nil {
+			return false
+		}
+		r := sum.Reach
+		if r.ReachUses.RuntimeInit != 0 {
+			return false
+		}
+		for _, imp := range r.Imports {
+			if imp == "" || imp == pkgPath || imp == "unsafe" {
+				continue
+			}
+			if prepared.l2ByPkg[imp] == nil {
+				return false
+			}
+		}
+		for _, stmt := range r.InitStmts {
+			if !stmt.Pure || stmt.ReachUses.RuntimeInit != 0 {
+				return false
+			}
+		}
+		for i := range sum.Funcs {
+			fs := &sum.Funcs[i]
+			if fs.Sym != "" && prepared.facts.Func(fs.Sym).Reachable() && fs.ReachUses.RuntimeInit != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func planExeEntryMain(
+	prepared *preparedBuild,
+	diskCache *DiskCache,
+	cfg build.Config,
+	gcProf gc.Profile,
+	synthRuntimeHasInit bool,
+	hasNativeOrCgo bool,
+) ([]string, entryMainOpts) {
+	var gcRootInits []string
+	if gcProf.Caps().NeedsShadowRoots {
+		for _, pkgPath := range prepared.reachableOrder {
+			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
+				gcRootInits = append(gcRootInits, lower.GCRootRegisterSym(pkgPath))
+			}
+		}
+	}
+	var typelinkInits []string
+	hasRuntimePkg := slices.Contains(prepared.reachableOrder, "runtime")
+	if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && hasRuntimePkg {
+		for _, pkgPath := range prepared.reachableOrder {
+			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
+				typelinkInits = append(typelinkInits, lower.TypelinkRegisterSym(pkgPath))
+			}
+		}
+	}
+	var pkgInits []string
+	for _, pkgPath := range prepared.reachableOrder {
+		l2 := prepared.l2ByPkg[pkgPath]
+		if !l2.hasPkgInit {
+			continue
+		}
+		pf, ok := prepared.facts.PkgFacts(pkgPath)
+		if !ok || pf.ReachableInit {
+			pkgInits = append(pkgInits, pkgPath+".init")
+		}
+	}
+
+	if shouldUseMinimalDirectMain(prepared, diskCache, cfg, len(gcRootInits) > 0, len(pkgInits) > 0, hasNativeOrCgo) {
+		return nil, entryMainOpts{noUnwind: true}
+	}
+
+	var initSyms []string
+	if synthRuntimeHasInit {
+		initSyms = append(initSyms, "runtime.init")
+	}
+	initSyms = append(initSyms, gcRootInits...)
+	initSyms = append(initSyms, typelinkInits...)
+
+	// Always run runtime.init before all other package initializers (matching Go
+	// startup ordering so runtime CPU feature detection, map algorithms, and
+	// static tables are initialized before crypto/bytealg/stdlib inits).
+	emittedRuntimeInit := synthRuntimeHasInit
+	if !emittedRuntimeInit {
+		if l2 := prepared.l2ByPkg["runtime"]; l2 != nil && l2.hasPkgInit {
+			pf, ok := prepared.facts.PkgFacts("runtime")
+			if !ok || pf.ReachableInit {
+				initSyms = append(initSyms, "runtime.init")
+				emittedRuntimeInit = true
+			}
+		}
+	}
+	for _, sym := range pkgInits {
+		if sym == "runtime.init" && emittedRuntimeInit {
+			continue
+		}
+		initSyms = append(initSyms, sym)
+	}
+
+	var opts entryMainOpts
+	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
+		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
+			opts.initArgsEnvSym = "runtime.initArgsEnv"
+		}
+	}
+	return initSyms, opts
+}
+
 func (d *Driver) getOrBuildEntryMain(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	initSyms []string,
 	mainSym string,
-	initArgsEnvSym string,
+	opts entryMainOpts,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 ) (ArtifactRef, error) {
-	cgu, err := buildEntryMainCGUWithArgs(spec, initSyms, mainSym, initArgsEnvSym)
+	cgu, err := buildEntryMainCGUWithOpts(spec, initSyms, mainSym, opts)
 	if err != nil {
 		return ArtifactRef{}, err
 	}
