@@ -17,13 +17,14 @@ LLGo NewGen is a pure-Go 7-stage ahead-of-time Go compiler targeting LLVM IR (ze
 2. **CLI & Driver**:
    - `cmd/llgo` - Main `llgo` CLI (`build`, `run`, `test`, `ir`, `version`, `env`, etc.)
    - `internal/dag` - Priority Action DAG scheduler, 4-layer Early-Cutoff cache, and build orchestration
+   - `internal/testrun` - Package test discovery, `_testmain.go` synthesis, and test binary runner
 3. **7-Stage One-Way Compiler Pipeline (`internal/`)**:
    - **Stage 1 & 1.5**: `internal/parser`, `internal/cgo`, `internal/specialize`
    - **Stage 2 (Layer-1 GoIR)**: `internal/goir`, shared `internal/ssa`, `internal/bitvec`
    - **Stage 3 (Pure-Metadata IPA)**: `internal/ipa`
-   - **Stage 4 (Single-Pass Opt)**: `internal/opt` (`devirtualize`, `inline`, `escape`, `prove`)
+   - **Stage 4 (Single-Pass Opt)**: `internal/opt` (`opt/devirtualize`, `opt/inline`, `opt/escape`, `opt/prove`)
    - **Stage 5 (Concurrency Lowering)**: `internal/coro`
-   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`staticdata`, `reflectdata`, `liveness`, `dwarfgen`) -> `internal/lir`
+   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`lower/staticdata`, `lower/reflectdata`, `lower/liveness`, `lower/dwarfgen`, `lower/cabi`, `lower/target`) -> `internal/lir`
    - **Stage 7 (Backend & Link)**: `internal/backend`, `internal/backend/llvm`, `internal/plan9asm` (`github.com/xgo-dev/p9ir`), `internal/linker`
 4. **Go-First Runtime**:
    - `internal/runtime/gc` - Shared compiler/runtime ABI contracts (`GCModeCaps`, `CoroFrameABI`, `ShadowFrame`, `TLSLayout`) and formal BFS models
@@ -48,7 +49,7 @@ GOMEMLIMIT=2GiB GOGC=50 go test -count=1 ./internal -run TestNewGenImportLayerBo
 
 # Formal verification (8-group Go checkers & BFS models, zero skips allowed)
 GOMEMLIMIT=2GiB GOGC=50 go test -race -count=1 -v -run '^TestFormal' \
-  ./internal/goir ./internal/lir ./internal/liveness ./internal/ipa \
+  ./internal/goir ./internal/lir ./internal/lower/liveness ./internal/ipa \
   ./internal/dag ./internal/lower ./internal/coro ./internal/runtime/gc
 
 # Static analysis & cross-builds

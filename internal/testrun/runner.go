@@ -1,0 +1,661 @@
+package testrun
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/packages"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
+)
+
+const (
+	testMainVirtualDirName = "__llgo_testmain__.test"
+	testMainFallbackPkg    = "_llgo_test_main"
+)
+
+type testTarget struct {
+	pkgPath      string
+	dir          string
+	goVersion    string
+	isStd        bool
+	baseNode     *packages.GraphNode
+	internalNode *packages.GraphNode
+	externalNode *packages.GraphNode
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.buf.Bytes())
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// Host supplies the compiler driver callbacks needed by Run without creating an
+// import cycle back into internal/dag.
+type Host interface {
+	ValidateConfig(cfg build.Config) error
+	ResolveTarget(explicit *target.Spec) (*target.Spec, error)
+	ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error)
+	EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error)
+	BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error)
+}
+
+// Run discovers, synthesizes _testmain.go for, builds, and executes Go package
+// tests matching patterns.
+func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) ([]*build.TestResult, error) {
+	if host == nil {
+		return nil, errors.New("testrun: host is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := host.ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	if err := validateTestOptions(cfg.Test); err != nil {
+		return nil, err
+	}
+
+	spec, err := host.ResolveTarget(cfg.Target)
+	if err != nil {
+		return nil, err
+	}
+	goTC, err := host.ResolveGoToolchain(cfg)
+	if err != nil {
+		return nil, err
+	}
+	effectiveOverlay, err := host.EffectiveOverlayMap(spec, goTC, cfg.Overlay)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	pkgCfg := packages.Config{
+		Dir:         cfg.Dir,
+		Target:      spec,
+		GoToolchain: goTC,
+		BuildTags:   cfg.BuildTags,
+		Overlay:     effectiveOverlay,
+		Tests:       true,
+	}
+	testsGraph, err := pkgCfg.LoadGraph(patterns...)
+	if err != nil {
+		return nil, fmt.Errorf("dag: load test packages: %w", err)
+	}
+	targets := groupTestTargets(testsGraph)
+	if len(targets) == 0 {
+		return nil, errors.New("dag: pattern matched zero packages")
+	}
+
+	testableCount := 0
+	for _, tgt := range targets {
+		if tgt.internalNode != nil || tgt.externalNode != nil {
+			testableCount++
+		}
+	}
+	multiPkg := testableCount > 1
+
+	results := make([]*build.TestResult, 0, len(targets))
+	for _, tgt := range targets {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		if tgt.internalNode == nil && tgt.externalNode == nil {
+			results = append(results, &build.TestResult{
+				PkgPath:     tgt.pkgPath,
+				Passed:      true,
+				NoTestFiles: true,
+			})
+			if cfg.Test.Stdout != nil {
+				fmt.Fprintf(cfg.Test.Stdout, "?   \t%s\t[no test files]\n", tgt.pkgPath)
+			}
+			continue
+		}
+
+		res, err := runSinglePackageTest(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, tgt, multiPkg)
+		if res != nil {
+			results = append(results, res)
+		}
+		if err != nil {
+			return results, err
+		}
+		if cfg.Test.FailFast && res != nil && !res.Passed {
+			break
+		}
+	}
+	return results, nil
+}
+
+func runSinglePackageTest(
+	ctx context.Context,
+	host Host,
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveOverlay map[string][]byte,
+	testsGraph *packages.Graph,
+	tgt *testTarget,
+	multiPkg bool,
+) (*build.TestResult, error) {
+	dt, err := discoverPackageTests(tgt, effectiveOverlay)
+	if err != nil {
+		return nil, fmt.Errorf("dag: inspect tests for %s: %w", tgt.pkgPath, err)
+	}
+	testMainSrc, err := generateTestMainSource(dt)
+	if err != nil {
+		return nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
+	}
+
+	virtualDir := filepath.Join(tgt.dir, testMainVirtualDirName)
+	harnessGraph, err := loadTestHarnessGraph(cfg, spec, goTC, effectiveOverlay, virtualDir, dt.TestMain != nil)
+	if err != nil {
+		return nil, fmt.Errorf("dag: load test harness for %s: %w", tgt.pkgPath, err)
+	}
+	testGraph, err := assembleTestGraph(tgt, testsGraph, harnessGraph, dt, virtualDir, testMainSrc)
+	if err != nil {
+		return nil, fmt.Errorf("dag: assemble test graph for %s: %w", tgt.pkgPath, err)
+	}
+
+	outPath, tmpDir, keepBin, err := resolveTestOutputPath(cfg, tgt, spec, multiPkg)
+	if err != nil {
+		return nil, err
+	}
+	if tmpDir != "" {
+		defer os.RemoveAll(tmpDir)
+	}
+
+	buildCfg := cfg
+	buildCfg.Mode = build.ModeExe
+	buildCfg.OutputPath = outPath
+	buildRes, buildErr := host.BuildWithGraph(ctx, buildCfg, testGraph)
+	if buildErr != nil {
+		if cfg.Test.Stdout != nil {
+			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s [build failed]\n", tgt.pkgPath)
+		}
+		return &build.TestResult{
+			PkgPath: tgt.pkgPath,
+			Passed:  false,
+		}, fmt.Errorf("dag: build test %s: %w", tgt.pkgPath, buildErr)
+	}
+
+	compiledPath := ""
+	if keepBin {
+		compiledPath = buildRes.OutputPath
+	}
+	if cfg.Test.CompileOnly {
+		return &build.TestResult{
+			PkgPath:     tgt.pkgPath,
+			Passed:      true,
+			Compiled:    compiledPath,
+			Diagnostics: buildRes.Diagnostics,
+		}, nil
+	}
+
+	binArgs := buildTestBinaryArgs(cfg.Test)
+	stream := cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != ""
+	var outBuf lockedBuffer
+	var outMu sync.Mutex
+
+	cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
+	cmd.Dir = tgt.dir
+	if stream && cfg.Test.Stdout != nil {
+		cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+	} else {
+		cmd.Stdout = &outBuf
+	}
+	if stream && cfg.Test.Stderr != nil {
+		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
+	} else if stream && cfg.Test.Stdout != nil {
+		cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
+	} else {
+		cmd.Stderr = &outBuf
+	}
+
+	start := time.Now()
+	runErr := cmd.Run()
+	dur := time.Since(start)
+	outBytes := outBuf.Bytes()
+
+	passed := runErr == nil
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) {
+			return &build.TestResult{
+				PkgPath:     tgt.pkgPath,
+				Passed:      false,
+				Compiled:    compiledPath,
+				Duration:    dur,
+				Output:      outBytes,
+				Diagnostics: buildRes.Diagnostics,
+			}, fmt.Errorf("dag: exec test %s: %w", tgt.pkgPath, runErr)
+		}
+	}
+
+	if cfg.Test.Stdout != nil {
+		if !passed && !stream && len(outBytes) > 0 {
+			_, _ = cfg.Test.Stdout.Write(outBytes)
+			if outBytes[len(outBytes)-1] != '\n' {
+				_, _ = io.WriteString(cfg.Test.Stdout, "\n")
+			}
+		}
+		if passed {
+			fmt.Fprintf(cfg.Test.Stdout, "ok  \t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
+		} else {
+			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
+		}
+	}
+
+	return &build.TestResult{
+		PkgPath:     tgt.pkgPath,
+		Passed:      passed,
+		Compiled:    compiledPath,
+		Duration:    dur,
+		Output:      outBytes,
+		Diagnostics: buildRes.Diagnostics,
+	}, nil
+}
+
+func validateTestOptions(opts build.TestOptions) error {
+	if opts.Count < 0 {
+		return fmt.Errorf("dag: invalid test -count %d (must be >= 0)", opts.Count)
+	}
+	if opts.Parallel < 0 {
+		return fmt.Errorf("dag: invalid test -parallel %d (must be >= 0)", opts.Parallel)
+	}
+	if s := strings.TrimSpace(opts.Timeout); s != "" {
+		if _, err := time.ParseDuration(s); err != nil {
+			return fmt.Errorf("dag: invalid test -timeout %q: %w", opts.Timeout, err)
+		}
+	}
+	return nil
+}
+
+func groupTestTargets(graph *packages.Graph) []*testTarget {
+	if graph == nil {
+		return nil
+	}
+	var order []*testTarget
+	byPkg := make(map[string]*testTarget, len(graph.Roots))
+	getOrCreate := func(pkgPath, dir, goVer string, isStd bool) *testTarget {
+		if t, ok := byPkg[pkgPath]; ok {
+			return t
+		}
+		t := &testTarget{
+			pkgPath:   pkgPath,
+			dir:       dir,
+			goVersion: goVer,
+			isStd:     isStd,
+			baseNode:  graph.Node(pkgPath),
+		}
+		byPkg[pkgPath] = t
+		order = append(order, t)
+		return t
+	}
+
+	for _, root := range graph.Roots {
+		if root == nil {
+			continue
+		}
+		if !root.IsTest() {
+			t := getOrCreate(root.PkgPath, root.Dir, root.GoVersion, root.IsStd())
+			if root.ID == "command-line-arguments" && hasAnyTestGoFile(root.GoFiles) {
+				t.internalNode = root
+			} else {
+				t.baseNode = root
+			}
+			continue
+		}
+		basePkg, isExternal := splitTestNodeID(root)
+		t := getOrCreate(basePkg, root.Dir, root.GoVersion, root.IsStd())
+		if isExternal {
+			t.externalNode = root
+		} else {
+			t.internalNode = root
+		}
+	}
+	return order
+}
+
+func splitTestNodeID(n *packages.GraphNode) (basePkg string, isExternal bool) {
+	if idx := strings.LastIndex(n.ID, " ["); idx > 0 && strings.HasSuffix(n.ID, ".test]") {
+		basePkg = n.ID[idx+2 : len(n.ID)-len(".test]")]
+		return basePkg, n.PkgPath != basePkg
+	}
+	if strings.HasSuffix(n.PkgPath, "_test") {
+		return strings.TrimSuffix(n.PkgPath, "_test"), true
+	}
+	return n.PkgPath, false
+}
+
+func hasAnyTestGoFile(files []string) bool {
+	for _, f := range files {
+		if strings.HasSuffix(filepath.Base(f), "_test.go") {
+			return true
+		}
+	}
+	return false
+}
+
+func loadTestHarnessGraph(
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveOverlay map[string][]byte,
+	virtualDir string,
+	needReflect bool,
+) (*packages.Graph, error) {
+	var stub strings.Builder
+	stub.WriteString("package main\n\nimport (\n")
+	stub.WriteString("\t_ \"os\"\n")
+	if needReflect {
+		stub.WriteString("\t_ \"reflect\"\n")
+	}
+	stub.WriteString("\t_ \"testing\"\n")
+	stub.WriteString("\t_ \"testing/internal/testdeps\"\n")
+	stub.WriteString(")\n\nfunc main() {}\n")
+
+	ov := make(map[string][]byte, len(effectiveOverlay)+1)
+	maps.Copy(ov, effectiveOverlay)
+	ov[filepath.Join(virtualDir, "testmain.go")] = []byte(stub.String())
+
+	pkgCfg := packages.Config{
+		Dir:         cfg.Dir,
+		Target:      spec,
+		GoToolchain: goTC,
+		BuildTags:   cfg.BuildTags,
+		Overlay:     ov,
+	}
+	return pkgCfg.LoadGraph(virtualDir)
+}
+
+func cloneGraphNodeCopy(n *packages.GraphNode) *packages.GraphNode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	cp.GoFiles = slices.Clone(n.GoFiles)
+	cp.AsmFiles = slices.Clone(n.AsmFiles)
+	cp.NativeFiles = slices.Clone(n.NativeFiles)
+	cp.HeaderFiles = slices.Clone(n.HeaderFiles)
+	cp.EmbedFiles = slices.Clone(n.EmbedFiles)
+	cp.AsmGlobalDefs = slices.Clone(n.AsmGlobalDefs)
+	cp.DarwinFramework = slices.Clone(n.DarwinFramework)
+	cp.Imports = slices.Clone(n.Imports)
+	if n.SourceOverlay != nil {
+		cp.SourceOverlay = make(map[string][]byte, len(n.SourceOverlay))
+		for k, v := range n.SourceOverlay {
+			cp.SourceOverlay[k] = slices.Clone(v)
+		}
+	}
+	return &cp
+}
+
+func assembleTestGraph(
+	tgt *testTarget,
+	testsGraph *packages.Graph,
+	harnessGraph *packages.Graph,
+	dt *discoveredTests,
+	virtualDir string,
+	testMainSrc []byte,
+) (*packages.Graph, error) {
+	if harnessGraph == nil || len(harnessGraph.Roots) == 0 {
+		return nil, errors.New("missing harness graph root")
+	}
+	harnessRoot := harnessGraph.Roots[0]
+	merged := make(map[string]*packages.GraphNode, len(harnessGraph.Nodes)+len(testsGraph.Nodes))
+
+	copySubgraph := func(src *packages.Graph, startIDs []string) {
+		queue := slices.Clone(startIDs)
+		for len(queue) > 0 {
+			id := queue[0]
+			queue = queue[1:]
+			if id == "" || merged[id] != nil {
+				continue
+			}
+			node := src.Node(id)
+			if node == nil {
+				continue
+			}
+			merged[id] = cloneGraphNodeCopy(node)
+			queue = append(queue, node.Imports...)
+		}
+	}
+
+	copySubgraph(harnessGraph, harnessRoot.Imports)
+
+	if tgt.internalNode != nil {
+		inNode := cloneGraphNodeCopy(tgt.internalNode)
+		inNode.ID = dt.InternalImportPath
+		inNode.PkgPath = dt.InternalImportPath
+		merged[inNode.ID] = inNode
+		copySubgraph(testsGraph, inNode.Imports)
+	}
+
+	if tgt.externalNode != nil {
+		exNode := cloneGraphNodeCopy(tgt.externalNode)
+		exNode.ID = dt.ExternalImportPath
+		exNode.PkgPath = dt.ExternalImportPath
+		if tgt.pkgPath != dt.InternalImportPath {
+			for i, imp := range exNode.Imports {
+				if imp == tgt.pkgPath {
+					exNode.Imports[i] = dt.InternalImportPath
+				}
+			}
+		}
+		merged[exNode.ID] = exNode
+		copySubgraph(testsGraph, exNode.Imports)
+	}
+
+	testMainPath := filepath.Join(virtualDir, "_testmain.go")
+	mainNode := cloneGraphNodeCopy(harnessRoot)
+	mainNode.ID = tgt.pkgPath + ".test"
+	mainNode.PkgPath = tgt.pkgPath + ".test"
+	mainNode.Name = "main"
+	mainNode.Dir = virtualDir
+	mainNode.GoFiles = []string{testMainPath}
+	mainNode.SourceOverlay = map[string][]byte{testMainPath: slices.Clone(testMainSrc)}
+	mainImports := slices.Clone(harnessRoot.Imports)
+	if dt.ImportTest {
+		mainImports = append(mainImports, dt.InternalImportPath)
+	}
+	if dt.ImportXtest {
+		mainImports = append(mainImports, dt.ExternalImportPath)
+	}
+	slices.Sort(mainImports)
+	mainNode.Imports = slices.Compact(mainImports)
+	merged[mainNode.ID] = mainNode
+
+	g := &packages.Graph{
+		Roots: []*packages.GraphNode{mainNode},
+		Nodes: merged,
+	}
+	if err := checkTestGraphAcyclic(g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func checkTestGraphAcyclic(g *packages.Graph) error {
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := make(map[string]int, len(g.Nodes))
+	var stack []string
+	var dfs func(id string) error
+	dfs = func(id string) error {
+		switch state[id] {
+		case done:
+			return nil
+		case visiting:
+			return fmt.Errorf("import cycle not allowed in test: %s -> %s", strings.Join(stack, " -> "), id)
+		}
+		n := g.Nodes[id]
+		if n == nil {
+			return nil
+		}
+		state[id] = visiting
+		stack = append(stack, id)
+		for _, dep := range n.Imports {
+			if err := dfs(dep); err != nil {
+				return err
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[id] = done
+		return nil
+	}
+	for _, root := range g.Roots {
+		if root != nil {
+			if err := dfs(root.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func resolveTestOutputPath(cfg build.Config, tgt *testTarget, spec *target.Spec, multiPkg bool) (outPath, tmpDir string, keep bool, err error) {
+	base := path.Base(tgt.pkgPath)
+	if base == "" || base == "." || base == "/" || base == "command-line-arguments" {
+		base = filepath.Base(tgt.dir)
+	}
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "pkg"
+	}
+	binName := base + ".test"
+	if spec != nil && spec.IsWindows() {
+		binName += ".exe"
+	}
+
+	if cfg.OutputPath != "" {
+		p := cfg.OutputPath
+		endsWithSep := strings.HasSuffix(p, "/") || strings.HasSuffix(p, string(filepath.Separator))
+		if !filepath.IsAbs(p) && cfg.Dir != "" {
+			p = filepath.Join(cfg.Dir, p)
+		}
+		isDirTarget := endsWithSep
+		if !isDirTarget {
+			if st, serr := os.Stat(p); serr == nil && st.IsDir() {
+				isDirTarget = true
+			}
+		}
+		if isDirTarget {
+			if err := os.MkdirAll(p, 0o755); err != nil {
+				return "", "", false, fmt.Errorf("dag: create test output dir %q: %w", p, err)
+			}
+			p = filepath.Join(p, binName)
+		} else if multiPkg {
+			return "", "", false, errors.New("dag: cannot use -o flag with multiple packages")
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", "", false, fmt.Errorf("dag: resolve test output path %q: %w", p, err)
+		}
+		return abs, "", true, nil
+	}
+
+	if cfg.Test.CompileOnly {
+		dir := cfg.Dir
+		if dir == "" {
+			dir = "."
+		}
+		abs, err := filepath.Abs(filepath.Join(dir, binName))
+		if err != nil {
+			return "", "", false, fmt.Errorf("dag: resolve test binary path: %w", err)
+		}
+		return abs, "", true, nil
+	}
+
+	tmpDir, err = os.MkdirTemp("", "llgo-test-*")
+	if err != nil {
+		return "", "", false, fmt.Errorf("dag: create temp test dir: %w", err)
+	}
+	return filepath.Join(tmpDir, binName), tmpDir, false, nil
+}
+
+func buildTestBinaryArgs(opts build.TestOptions) []string {
+	var args []string
+	if opts.Verbose {
+		args = append(args, "-test.v")
+	}
+	if opts.Run != "" {
+		args = append(args, "-test.run="+opts.Run)
+	}
+	if opts.Skip != "" {
+		args = append(args, "-test.skip="+opts.Skip)
+	}
+	if opts.Bench != "" {
+		args = append(args, "-test.bench="+opts.Bench)
+	}
+	if opts.BenchTime != "" {
+		args = append(args, "-test.benchtime="+opts.BenchTime)
+	}
+	if opts.BenchMem {
+		args = append(args, "-test.benchmem")
+	}
+	if opts.HasCount || opts.Count > 0 {
+		args = append(args, "-test.count="+strconv.Itoa(opts.Count))
+	}
+	if opts.Short {
+		args = append(args, "-test.short")
+	}
+	if opts.Timeout != "" {
+		args = append(args, "-test.timeout="+opts.Timeout)
+	}
+	if opts.Parallel > 0 {
+		args = append(args, "-test.parallel="+strconv.Itoa(opts.Parallel))
+	}
+	if opts.FailFast {
+		args = append(args, "-test.failfast")
+	}
+	if opts.List != "" {
+		args = append(args, "-test.list="+opts.List)
+	}
+	if len(opts.Args) > 0 {
+		args = append(args, opts.Args...)
+	}
+	return args
+}

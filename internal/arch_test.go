@@ -2,20 +2,23 @@
 // mechanically in `go test`. Because `go build` only rejects import cycles and
 // does NOT forbid illegal acyclic layer skips (such as internal/lower importing
 // internal/opt, or a public package importing "C" or LLVM), this test verifies:
-//  1. Direct in-module import whitelists across all NewGen packages (including
-//     planned layers as soon as their directories exist).
-//  2. Forbidden `import "C"` and LLVM imports on non-LLVM layers.
-//  3. Transitive dependency closure of all 7 public packages (zero CGo, zero
+//  1. Complete coverage: every production Go package in the repository MUST
+//     appear in newGenLayerRules (no unlisted packages).
+//  2. Direct in-module import whitelists across all packages.
+//  3. Forbidden `import "C"` and LLVM imports on non-LLVM layers.
+//  4. Transitive dependency closure of all 7 public packages (zero CGo, zero
 //     LLVM, zero internal/*).
-//  4. Negative counterexample self-tests proving the guardrail itself catches
-//     violations (build -> import "C", internal/lower -> internal/opt, and
-//     transitive LLVM reachability from public packages).
+//  5. Cross-platform Windows-safe repository filenames (no CON/PRN/AUX/NUL/COM*/LPT*).
+//  6. Negative counterexample self-tests proving the guardrail itself catches
+//     violations (unlisted packages, build -> import "C", internal/lower ->
+//     internal/opt, and transitive LLVM reachability from public packages).
 package newgenarch_test
 
 import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,8 +47,8 @@ var publicNewGenPackages = []string{
 	"build",
 }
 
-// newGenLayerRules covers every current and planned NewGen package boundary.
-// Any package whose directory exists under repoRoot is checked automatically.
+// newGenLayerRules covers every production Go package boundary in the repo.
+// discoverRepoPackages fails CI if any production Go package is missing here.
 var newGenLayerRules = map[string]layerRule{
 	// Public L0-L3 (strictly pure Go: zero CGo, zero LLVM, zero internal/*)
 	"diag":      {},
@@ -56,37 +59,98 @@ var newGenLayerRules = map[string]layerRule{
 	"packages":  {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"build":     {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages"}},
 
-	// Internal strictly one-way compiler pipeline (aligned with cmd/compile/internal/*)
-	"internal/bitvec":       {stdlibOnly: true},
-	"internal/specialize":   {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
-	"internal/parser":       {allowedModuleImports: []string{"diag", "directive"}},
-	"internal/cgo":          {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
-	"internal/ssa":          {allowedModuleImports: []string{"internal/bitvec"}},
-	"internal/goir":         {allowedModuleImports: []string{"directive", "types", "internal/ssa"}},
-	"internal/ipa":          {allowedModuleImports: []string{"internal/goir"}},
-	"internal/devirtualize": {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
-	"internal/inline":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
-	"internal/escape":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
-	"internal/prove":        {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
-	"internal/opt":          {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/devirtualize", "internal/inline", "internal/escape", "internal/prove"}},
-	"internal/coro":         {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
-	"internal/reflectdata":  {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
-	"internal/staticdata":   {allowedModuleImports: []string{"internal/goir", "internal/lir"}},
-	"internal/liveness":     {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/lir", "internal/runtime/gc"}},
-	"internal/dwarfgen":     {allowedModuleImports: []string{"target", "internal/lir"}},
-	"internal/lower":        {allowedModuleImports: []string{"directive", "target", "internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/lir", "internal/runtime/gc", "internal/reflectdata", "internal/staticdata", "internal/liveness", "internal/dwarfgen"}},
-	"internal/lir":          {allowedModuleImports: []string{"internal/ssa"}},
-	"internal/backend":      {allowedModuleImports: []string{"internal/lir", "target"}},
+	// CLI entrypoint (wires internal/dag and internal/backend/llvm)
+	"cmd/llgo": {
+		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/backend/llvm"},
+		allowLLVM:            true,
+	},
+
+	// Internal strictly one-way compiler pipeline
+	"internal/bitvec":            {stdlibOnly: true},
+	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
+	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
+	"internal/cgo":               {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
+	"internal/ssa":               {allowedModuleImports: []string{"internal/bitvec"}},
+	"internal/goir":              {allowedModuleImports: []string{"directive", "types", "internal/ssa"}},
+	"internal/ipa":               {allowedModuleImports: []string{"internal/goir"}},
+	"internal/opt/devirtualize":  {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
+	"internal/opt/inline":        {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
+	"internal/opt/escape":        {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
+	"internal/opt/prove":         {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
+	"internal/opt":               {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/opt/devirtualize", "internal/opt/inline", "internal/opt/escape", "internal/opt/prove"}},
+	"internal/coro":              {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
+	"internal/lower/reflectdata": {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
+	"internal/lower/staticdata":  {allowedModuleImports: []string{"internal/goir", "internal/lir"}},
+	"internal/lower/liveness":    {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/lir", "internal/runtime/gc"}},
+	"internal/lower/dwarfgen":    {allowedModuleImports: []string{"target", "internal/lir"}},
+	"internal/lower/cabi":        {allowedModuleImports: []string{"internal/ssa", "internal/lir", "internal/runtime/gc"}},
+	"internal/lower/target":      {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/lir"}},
+	"internal/lower":             {allowedModuleImports: []string{"directive", "target", "internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/lir", "internal/runtime/gc", "internal/lower/reflectdata", "internal/lower/staticdata", "internal/lower/liveness", "internal/lower/dwarfgen", "internal/lower/cabi", "internal/lower/target"}},
+	"internal/lir":               {allowedModuleImports: []string{"internal/ssa"}},
+	"internal/backend":           {allowedModuleImports: []string{"internal/lir", "target"}},
 	"internal/backend/llvm": {
 		allowedModuleImports: []string{"internal/lir", "internal/backend", "target"},
 		allowCGo:             true,
 		allowLLVM:            true,
 	},
-	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "target", "internal/lir"}},
+	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain"}},
+	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
+}
+
+var excludedTopLevelDirs = map[string]bool{
+	"benchmark": true,
+	"chore":     true,
+	"dev":       true,
+	"doc":       true,
+	"targets":   true,
+	"test":      true,
+	"verify":    true,
+}
+
+func discoverRepoPackages(repoRoot string) ([]string, error) {
+	found := make(map[string]bool)
+	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path == repoRoot {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
+				return filepath.SkipDir
+			}
+			rel, rerr := filepath.Rel(repoRoot, path)
+			if rerr == nil && !strings.ContainsRune(rel, filepath.Separator) && excludedTopLevelDirs[name] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		relDir, rerr := filepath.Rel(repoRoot, filepath.Dir(path))
+		if rerr != nil {
+			return rerr
+		}
+		found[filepath.ToSlash(relDir)] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	pkgs := make([]string, 0, len(found))
+	for p := range found {
+		pkgs = append(pkgs, p)
+	}
+	slices.Sort(pkgs)
+	return pkgs, nil
 }
 
 func scanPackageImports(repoRoot, pkgRel string) ([]string, bool, error) {
@@ -119,11 +183,22 @@ func scanPackageImports(repoRoot, pkgRel string) ([]string, bool, error) {
 }
 
 // checkImportBoundaries audits all existing NewGen packages under repoRoot for
-// direct whitelist violations, forbidden CGo/LLVM imports, and transitive leaks
-// from the 7 public packages.
+// unlisted packages, direct whitelist violations, forbidden CGo/LLVM imports,
+// and transitive leaks from the 7 public packages.
 func checkImportBoundaries(repoRoot string) []string {
 	var violations []string
 	directGraph := make(map[string][]string)
+
+	discovered, err := discoverRepoPackages(repoRoot)
+	if err != nil {
+		violations = append(violations, fmt.Sprintf("discover packages: %v", err))
+	} else {
+		for _, pkgRel := range discovered {
+			if _, ok := newGenLayerRules[pkgRel]; !ok {
+				violations = append(violations, fmt.Sprintf("%s: unlisted production Go package (add explicit layer rule in internal/arch_test.go)", pkgRel))
+			}
+		}
+	}
 
 	for pkgRel, rule := range newGenLayerRules {
 		imports, exists, err := scanPackageImports(repoRoot, pkgRel)
@@ -242,6 +317,43 @@ func TestNewGenImportLayerBoundaries(t *testing.T) {
 	}
 }
 
+var windowsReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+func TestRepoWindowsSafeFilenames(t *testing.T) {
+	repoRoot := filepath.Clean("..")
+	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == repoRoot {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && name == ".git" {
+			return filepath.SkipDir
+		}
+		stem, _, _ := strings.Cut(name, ".")
+		if windowsReservedNames[strings.ToUpper(stem)] {
+			rel, _ := filepath.Rel(repoRoot, path)
+			t.Errorf("Windows reserved filename %q in repository", filepath.ToSlash(rel))
+		}
+		if strings.ContainsAny(name, `<>:"|?*`) || strings.HasSuffix(name, " ") || (strings.HasSuffix(name, ".") && name != "." && name != "..") {
+			rel, _ := filepath.Rel(repoRoot, path)
+			t.Errorf("Windows-unsafe filename %q in repository", filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo: %v", err)
+	}
+}
+
 func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 	writeFile := func(t *testing.T, root, rel, content string) {
 		t.Helper()
@@ -253,6 +365,22 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 			t.Fatalf("write %s: %v", full, err)
 		}
 	}
+
+	t.Run("unlisted_production_package", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/rogue/rogue.go", "package rogue\n")
+		got := checkImportBoundaries(tmp)
+		found := false
+		for _, v := range got {
+			if strings.Contains(v, "internal/rogue: unlisted production Go package") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected guardrail to reject unlisted package internal/rogue, got: %v", got)
+		}
+	})
 
 	t.Run("build_import_C", func(t *testing.T) {
 		tmp := t.TempDir()
@@ -274,10 +402,10 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 
 	t.Run("liveness_import_goir", func(t *testing.T) {
 		tmp := t.TempDir()
-		writeFile(t, tmp, "internal/liveness/bad.go", "package liveness\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
+		writeFile(t, tmp, "internal/lower/liveness/bad.go", "package liveness\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
-			t.Fatal("expected guardrail to reject internal/liveness importing internal/goir, got 0 violations")
+			t.Fatal("expected guardrail to reject internal/lower/liveness importing internal/goir, got 0 violations")
 		}
 	})
 
@@ -291,10 +419,10 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 
 	t.Run("escape_import_coro", func(t *testing.T) {
 		tmp := t.TempDir()
-		writeFile(t, tmp, "internal/escape/bad.go", "package escape\nimport _ \"github.com/xgo-dev/llgo/internal/coro\"\n")
+		writeFile(t, tmp, "internal/opt/escape/bad.go", "package escape\nimport _ \"github.com/xgo-dev/llgo/internal/coro\"\n")
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
-			t.Fatal("expected guardrail to reject internal/escape importing internal/coro, got 0 violations")
+			t.Fatal("expected guardrail to reject internal/opt/escape importing internal/coro, got 0 violations")
 		}
 	})
 

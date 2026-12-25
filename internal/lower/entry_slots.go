@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/cabi"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -61,12 +62,12 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall:
 				switch v.Op() {
 				case goir.OpForeignCall:
-					if !v.HasFlag(goir.FlagNonBlock) && !isAllowlistedNonBlockingC(v.SymName()) {
+					if !v.HasFlag(goir.FlagNonBlock) && !cabi.IsAllowlistedNonBlockingC(v.SymName()) {
 						fl.hasBlockingC = true
 					}
 				case goir.OpCall:
 					if callee := fl.pl.pkg.Func(v.SymName()); callee.Valid() && callee.Sig().IsNativeFunc() {
-						if !v.HasFlag(goir.FlagNonBlock) && !isAllowlistedNonBlockingC(v.SymName()) {
+						if !v.HasFlag(goir.FlagNonBlock) && !cabi.IsAllowlistedNonBlockingC(v.SymName()) {
 							fl.hasBlockingC = true
 						}
 					}

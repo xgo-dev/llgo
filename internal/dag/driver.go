@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/testrun"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -258,7 +259,36 @@ func (d *Driver) Build(ctx context.Context, cfg build.Config, patterns ...string
 
 // Test implements build.Driver.
 func (d *Driver) Test(ctx context.Context, cfg build.Config, patterns ...string) ([]*build.TestResult, error) {
-	return d.runTest(ctx, cfg, patterns...)
+	if d == nil || d.closed.Load() {
+		return nil, errors.New("dag: driver is nil or closed")
+	}
+	return testrun.Run(ctx, &testRunHost{d: d}, cfg, patterns...)
+}
+
+type testRunHost struct {
+	d *Driver
+}
+
+func (h *testRunHost) ValidateConfig(cfg build.Config) error {
+	return validateBuildConfig(cfg)
+}
+
+func (h *testRunHost) ResolveTarget(explicit *target.Spec) (*target.Spec, error) {
+	return h.d.resolveTarget(explicit)
+}
+
+func (h *testRunHost) ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error) {
+	return h.d.resolveGoToolchain(cfg)
+}
+
+func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error) {
+	ov, _, err := h.d.effectiveOverlayMap(spec, goTC, user)
+	return ov, err
+}
+
+func (h *testRunHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
+	res, _, err := h.d.buildWithGraph(ctx, cfg, preloaded)
+	return res, err
 }
 
 // Close waits for any in-flight background DiskCache.Trim work and closes the Backend.

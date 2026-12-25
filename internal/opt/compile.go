@@ -11,12 +11,12 @@ import (
 	"io"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/devirtualize"
-	"github.com/xgo-dev/llgo/internal/escape"
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/inline"
 	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/prove"
+	"github.com/xgo-dev/llgo/internal/opt/devirtualize"
+	"github.com/xgo-dev/llgo/internal/opt/escape"
+	"github.com/xgo-dev/llgo/internal/opt/inline"
+	"github.com/xgo-dev/llgo/internal/opt/prove"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
