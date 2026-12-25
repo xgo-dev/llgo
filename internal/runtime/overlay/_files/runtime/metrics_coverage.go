@@ -102,9 +102,55 @@ func rtMetricIsValidGodebug(name string) bool {
 	return info != nil && !info.Opaque
 }
 
-func rtEnsureMemStats(ms *MemStats, loaded *bool) {
+type rtGodebugMetric struct {
+	name string
+	read func() uint64
+}
+
+var (
+	rtGodebugMetricsLock rtMutex
+	rtGodebugMetrics     []rtGodebugMetric
+)
+
+//go:linkname godebugRegisterMetric internal/godebug.registerMetric
+func godebugRegisterMetric(name string, read func() uint64) {
+	if name == "" || read == nil {
+		return
+	}
+	rtGodebugMetricsLock.lock()
+	for i := range rtGodebugMetrics {
+		if rtGodebugMetrics[i].name == name {
+			rtGodebugMetrics[i].read = read
+			rtGodebugMetricsLock.unlock()
+			return
+		}
+	}
+	rtGodebugMetrics = append(rtGodebugMetrics, rtGodebugMetric{name: name, read: read})
+	rtGodebugMetricsLock.unlock()
+}
+
+func rtReadGodebugMetric(name string) (uint64, bool) {
+	rtGodebugMetricsLock.lock()
+	var fn func() uint64
+	for i := range rtGodebugMetrics {
+		if rtGodebugMetrics[i].name == name {
+			fn = rtGodebugMetrics[i].read
+			break
+		}
+	}
+	rtGodebugMetricsLock.unlock()
+	if fn != nil {
+		return fn(), true
+	}
+	if rtMetricIsValidGodebug(name) {
+		return 0, true
+	}
+	return 0, false
+}
+
+func rtEnsureMemSnapshot(snap *rtMemSnapshot, loaded *bool) {
 	if !*loaded {
-		ReadMemStats(ms)
+		*snap = rtCollectMemSnapshot()
 		*loaded = true
 	}
 }
@@ -117,7 +163,7 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 	}
 	samples := unsafe.Slice((*rtMetricSample)(samplesp), length)
 
-	var ms MemStats
+	var snap rtMemSnapshot
 	memLoaded := false
 
 	for i := range samples {
@@ -141,13 +187,7 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 		case "/sched/goroutines/not-in-go:goroutines":
 			rtMetricSetUint64(&s.value, 0)
 		case "/sched/goroutines-created:goroutines":
-			created := rtAtomicLoad64(&rtSched.nextGoid)
-			if created > 1 {
-				created--
-			} else {
-				created = 1
-			}
-			rtMetricSetUint64(&s.value, created)
+			rtMetricSetUint64(&s.value, rtAtomicLoad64(&rtGoroutinesCreated))
 		case "/sched/threads/total:threads":
 			rtMetricSetUint64(&s.value, uint64(rtAtomicLoad32(&rtActiveWorkers))+1)
 
@@ -161,58 +201,58 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 		case "/gc/gomemlimit:bytes":
 			rtMetricSetUint64(&s.value, uint64(rtMemoryLimit))
 		case "/gc/cycles/total:gc-cycles":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, uint64(ms.NumGC))
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, uint64(snap.numGC))
 		case "/gc/cycles/forced:gc-cycles":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, uint64(ms.NumForcedGC))
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, uint64(snap.numForcedGC))
 		case "/gc/cycles/automatic:gc-cycles":
-			rtEnsureMemStats(&ms, &memLoaded)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
 			auto := uint64(0)
-			if ms.NumGC >= ms.NumForcedGC {
-				auto = uint64(ms.NumGC - ms.NumForcedGC)
+			if snap.numGC >= snap.numForcedGC {
+				auto = uint64(snap.numGC - snap.numForcedGC)
 			}
 			rtMetricSetUint64(&s.value, auto)
 		case "/gc/heap/allocs:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.TotalAlloc)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.totalAlloc)
 		case "/gc/heap/allocs:objects":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.Mallocs)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.mallocs)
 		case "/gc/heap/frees:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
 			freed := uint64(0)
-			if ms.TotalAlloc >= ms.HeapAlloc {
-				freed = ms.TotalAlloc - ms.HeapAlloc
+			if snap.totalAlloc >= snap.live {
+				freed = snap.totalAlloc - snap.live
 			}
 			rtMetricSetUint64(&s.value, freed)
 		case "/gc/heap/frees:objects":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.Frees)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.frees)
 		case "/gc/heap/live:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.HeapAlloc)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.live)
 		case "/gc/heap/goal:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.NextGC)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.nextGC)
 		case "/gc/heap/objects:objects":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.HeapObjects)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.heapObjects)
 		case "/gc/stack/starting-size:bytes":
 			rtMetricSetUint64(&s.value, 2048)
 
 		case "/memory/classes/heap/objects:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.HeapAlloc)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.live)
 		case "/memory/classes/heap/free:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.HeapIdle)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.heapIdle)
 		case "/memory/classes/heap/released:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.HeapReleased)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.heapReleased)
 		case "/memory/classes/total:bytes":
-			rtEnsureMemStats(&ms, &memLoaded)
-			rtMetricSetUint64(&s.value, ms.Sys)
+			rtEnsureMemSnapshot(&snap, &memLoaded)
+			rtMetricSetUint64(&s.value, snap.sys)
 
 		case "/cgo/go-to-c-calls:calls",
 			"/gc/cleanups/executed:cleanups",
@@ -262,8 +302,8 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 			rtMetricSetZeroHistogram(&s.value)
 
 		default:
-			if rtMetricIsValidGodebug(s.name) {
-				rtMetricSetUint64(&s.value, 0)
+			if v, ok := rtReadGodebugMetric(s.name); ok {
+				rtMetricSetUint64(&s.value, v)
 			} else {
 				s.value.kind = rtMetricKindBad
 				s.value.scalar = 0

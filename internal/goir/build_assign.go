@@ -20,9 +20,7 @@ type addrStep struct {
 	kind         addrStepKind
 	pos          token.Pos
 	needNilCheck bool
-	loadPtrAfter bool
 	fieldIdx     int
-	fieldTID     TypeID
 	fieldPtrTID  TypeID
 	idxVal       int
 	arrLen       int64
@@ -215,12 +213,71 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 
 func (fl *funcLowerer) prepareFieldTarget(baseExpr ast.Expr, sel *gotypes.Selection, pos token.Pos) (int, []addrStep) {
 	baseGoT := fl.exprConcreteType(baseExpr)
+	indices := sel.Index()
+
+	// Find the last intermediate embedded pointer field, if any.
+	// Intermediate embedded pointers must be loaded in Phase 1 (before any
+	// Phase-2 stores can mutate them), keeping only the final dereference's
+	// OpNilCheck deferred to Phase 2 (matching gc evaluation order).
+	scanGoT := baseGoT
+	if ptrT, isPtr := gotypes.Unalias(scanGoT).Underlying().(*gotypes.Pointer); isPtr {
+		scanGoT = ptrT.Elem()
+	}
+	lastPtrStep := -1
+	for i := 0; i < len(indices)-1; i++ {
+		st := gotypes.Unalias(scanGoT).Underlying().(*gotypes.Struct)
+		fGoT := fl.substType(st.Field(indices[i]).Type())
+		if ptrT, isPtr := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); isPtr {
+			lastPtrStep = i
+			scanGoT = ptrT.Elem()
+		} else {
+			scanGoT = fGoT
+		}
+	}
+
 	var baseVal int
 	var steps []addrStep
 	var curGoT gotypes.Type
 	needNil := false
+	startIdx := 0
 
-	if ptrT, isPtr := gotypes.Unalias(baseGoT).Underlying().(*gotypes.Pointer); isPtr {
+	if lastPtrStep >= 0 {
+		var curPtr int
+		if ptrT, isPtr := gotypes.Unalias(baseGoT).Underlying().(*gotypes.Pointer); isPtr {
+			curPtr = fl.lowerExpr(baseExpr)
+			fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, pos, curPtr)
+			curGoT = ptrT.Elem()
+		} else {
+			curPtr = fl.lowerAddr(baseExpr)
+			curGoT = baseGoT
+		}
+		for i := 0; i <= lastPtrStep; i++ {
+			st := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
+			fGoT := fl.substType(st.Field(indices[i]).Type())
+			fTID := fl.b.types.lower(fGoT)
+			fPtrTID := fl.b.types.ptrTo(fTID)
+			curPtr = fl.emit(irVal{
+				op:     OpFieldAddr,
+				typeID: fPtrTID,
+				args:   []int{curPtr},
+				auxInt: int64(indices[i]),
+				pos:    pos,
+				slotID: -1,
+			})
+			if ptrT, isPtr := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); isPtr {
+				curPtr = fl.emitLoad(fTID, curPtr, pos)
+				if i < lastPtrStep {
+					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, pos, curPtr)
+				}
+				curGoT = ptrT.Elem()
+			} else {
+				curGoT = fGoT
+			}
+		}
+		baseVal = curPtr
+		needNil = true
+		startIdx = lastPtrStep + 1
+	} else if ptrT, isPtr := gotypes.Unalias(baseGoT).Underlying().(*gotypes.Pointer); isPtr {
 		baseVal = fl.lowerExpr(baseExpr)
 		curGoT = ptrT.Elem()
 		needNil = true
@@ -229,31 +286,20 @@ func (fl *funcLowerer) prepareFieldTarget(baseExpr ast.Expr, sel *gotypes.Select
 		curGoT = baseGoT
 	}
 
-	indices := sel.Index()
-	for i, fieldIdx := range indices {
+	for i := startIdx; i < len(indices); i++ {
 		st := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
-		fGoT := fl.substType(st.Field(fieldIdx).Type())
+		fGoT := fl.substType(st.Field(indices[i]).Type())
 		fTID := fl.b.types.lower(fGoT)
 		fPtrTID := fl.b.types.ptrTo(fTID)
-		loadAfter := false
-		var nextGoT gotypes.Type = fGoT
-		if i < len(indices)-1 {
-			if ptrT, isPtr := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); isPtr {
-				loadAfter = true
-				nextGoT = ptrT.Elem()
-			}
-		}
 		steps = append(steps, addrStep{
 			kind:         addrStepField,
 			pos:          pos,
 			needNilCheck: needNil,
-			loadPtrAfter: loadAfter,
-			fieldIdx:     fieldIdx,
-			fieldTID:     fTID,
+			fieldIdx:     indices[i],
 			fieldPtrTID:  fPtrTID,
 		})
-		needNil = loadAfter
-		curGoT = nextGoT
+		needNil = false
+		curGoT = fGoT
 	}
 	return baseVal, steps
 }
@@ -277,9 +323,6 @@ func (fl *funcLowerer) resolveLHSTarget(tgt lhsTarget) int {
 				pos:    st.pos,
 				slotID: -1,
 			})
-			if st.loadPtrAfter {
-				cur = fl.emitLoad(st.fieldTID, cur, st.pos)
-			}
 		case addrStepSliceIndex:
 			sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{cur}, pos: st.pos, slotID: -1})
 			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, st.pos, st.idxVal, sLen)

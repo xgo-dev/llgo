@@ -108,7 +108,7 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 		"runtime.rtCallFuncVal0", "runtime.rtCallResume",
 		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll",
 		"runtime.rtTypeHash", "runtime.ifaceHashValue",
-		"runtime.fsKeyEqual", "runtime.godebugNotify",
+		"runtime.fsKeyEqual", "runtime.godebugNotify", "runtime.rtReadGodebugMetric",
 	} {
 		if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", sym) {
 			t.Errorf("expected %q to be non-suspending runtime indirect", sym)

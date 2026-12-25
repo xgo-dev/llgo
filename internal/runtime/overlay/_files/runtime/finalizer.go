@@ -397,11 +397,7 @@ func gcScheduleFinalizers() {
 	gp.fn = fnPtr
 	gp.isFuncVal = true
 	gp.status = gRunnable
-	if rtMultiM == 0 {
-		rtNumG++
-	} else {
-		rtAtomicXadd64(&rtNumG, 1)
-	}
+	rtIncNumG()
 	runqPut(gp, false)
 	rtWakeP()
 }

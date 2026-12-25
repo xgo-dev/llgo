@@ -294,16 +294,27 @@ type MemStats struct {
 	}
 }
 
-func ReadMemStats(m *MemStats) {
-	if m == nil {
-		return
-	}
-	memclrNoHeapPointers(unsafe.Pointer(m), unsafe.Sizeof(*m))
+type rtMemSnapshot struct {
+	live         uint64
+	totalAlloc   uint64
+	mallocs      uint64
+	frees        uint64
+	heapObjects  uint64
+	heapSys      uint64
+	heapIdle     uint64
+	heapReleased uint64
+	sys          uint64
+	nextGC       uint64
+	numGC        uint32
+	numForcedGC  uint32
+}
+
+func rtCollectMemSnapshot() rtMemSnapshot {
 	var live, totalAlloc, cycles, freed, osHeap, nextT, cframeOS uint64
 	rtReadGCStats(&live, &totalAlloc, &cycles, &freed)
 	rtReadGCExtraStats(&osHeap, nil, nil, &nextT)
 	rtReadCFrameStats(nil, nil, nil, &cframeOS)
-	var totalAllocs, unusedObjs uint64
+	var totalAllocs, unusedObjs, forced uint64
 	gcHeapLock.lock()
 	totalAllocs = rtAtomicLoad64(&gcTotalAllocs)
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
@@ -311,27 +322,58 @@ func ReadMemStats(m *MemStats) {
 		_, uo := gcEstimateUnusedTLAB(mp)
 		unusedObjs += uo
 	}
+	cycles = gcNumCycles
+	forced = rtAtomicLoad64(&gcNumForcedCycles)
 	gcHeapLock.unlock()
 	if totalAllocs >= unusedObjs {
 		totalAllocs -= unusedObjs
 	} else {
 		totalAllocs = 0
 	}
-	m.Alloc = live
-	m.TotalAlloc = totalAlloc
-	m.HeapAlloc = live
-	m.Mallocs = totalAllocs
-	m.Frees = freed
+	if forced > cycles {
+		forced = cycles
+	}
+	var heapObjs, heapIdle uint64
 	if totalAllocs >= freed {
-		m.HeapObjects = totalAllocs - freed
+		heapObjs = totalAllocs - freed
 	}
-	m.NumGC = uint32(cycles)
-	m.HeapSys = osHeap
-	m.HeapInuse = live
 	if osHeap >= live {
-		m.HeapIdle = osHeap - live
+		heapIdle = osHeap - live
 	}
-	m.Sys = osHeap + cframeOS
-	m.NextGC = nextT
+	return rtMemSnapshot{
+		live:        live,
+		totalAlloc:  totalAlloc,
+		mallocs:     totalAllocs,
+		frees:       freed,
+		heapObjects: heapObjs,
+		heapSys:     osHeap,
+		heapIdle:    heapIdle,
+		sys:         osHeap + cframeOS,
+		nextGC:      nextT,
+		numGC:       uint32(cycles),
+		numForcedGC: uint32(forced),
+	}
+}
+
+func ReadMemStats(m *MemStats) {
+	if m == nil {
+		return
+	}
+	memclrNoHeapPointers(unsafe.Pointer(m), unsafe.Sizeof(*m))
+	snap := rtCollectMemSnapshot()
+	m.Alloc = snap.live
+	m.TotalAlloc = snap.totalAlloc
+	m.HeapAlloc = snap.live
+	m.Mallocs = snap.mallocs
+	m.Frees = snap.frees
+	m.HeapObjects = snap.heapObjects
+	m.NumGC = snap.numGC
+	m.NumForcedGC = snap.numForcedGC
+	m.HeapSys = snap.heapSys
+	m.HeapInuse = snap.live
+	m.HeapIdle = snap.heapIdle
+	m.HeapReleased = snap.heapReleased
+	m.Sys = snap.sys
+	m.NextGC = snap.nextGC
 	m.EnableGC = true
 }

@@ -86,8 +86,9 @@ func RangeAssign(x []int, y []int) int {
 		t.Fatal("missing RangeAssign")
 	}
 
-	// In the loop body block (b2), OpBoundsCheck for x[i] must index using the
-	// pre-store value of i (ConstInt 1), NOT the post-store range key (ConstInt 0).
+	// Across every block containing an OpStore, any OpBoundsCheck for x[i] must
+	// index using the pre-store value of i (ConstInt 1) rather than the
+	// post-store range induction variable.
 	foundBodyBounds := false
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)
@@ -230,6 +231,110 @@ func MultiAssignAllTargets(m map[int]int, o *Outer, pa *[4]int, s []int, idx int
 	} {
 		if !pkg.Func(name).Valid() {
 			t.Fatalf("missing %s", name)
+		}
+	}
+}
+
+func TestEvalOrderEmbeddedPtrLHSLoadBeforeStore(t *testing.T) {
+	src := `package embeddedlhs
+
+type Inner struct{ Y int }
+type O struct{ *Inner }
+type Mid struct{ *Inner }
+type Wrap struct{ Mid }
+type O2 struct{ *O }
+
+func AssignStructBase(o O) {
+	o.Inner, o.Y = &Inner{}, 2
+}
+
+func AssignPtrBase(p *O) {
+	p.Inner, p.Y = &Inner{}, 2
+}
+
+func AssignNestedValueThenPtr(w Wrap) {
+	w.Inner, w.Y = &Inner{}, 2
+}
+
+func AssignTwoLevelEmbeddedPtr(o2 O2) {
+	o2.O, o2.Y = &O{Inner: &Inner{}}, 2
+}
+`
+	pkg := buildWave4GoIR(t, "example.com/embeddedlhs", src, nil)
+
+	// For o.Inner, o.Y = &Inner{}, 2 (value struct base), the implicit load of
+	// o.Inner for o.Y must happen in Phase 1 (BEFORE storing &Inner{} to
+	// o.Inner), while the OpNilCheck on that loaded *Inner must remain deferred
+	// to Phase 2 (AFTER storing &Inner{} to o.Inner).
+	t.Run("StructBase", func(t *testing.T) {
+		fn := pkg.Func("example.com/embeddedlhs.AssignStructBase")
+		if !fn.Valid() {
+			t.Fatal("missing AssignStructBase")
+		}
+		var loadedInnerVal goir.Value
+		var loadPos, innerStorePos, nilCheckPos = -1, -1, -1
+		idx := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpLoad && v.Type().Kind() == goir.TypePointer && v.Type().Elem().Name() == "example.com/embeddedlhs.Inner" {
+					loadedInnerVal = v
+					loadPos = idx
+				}
+				if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+					v.Arg(1).Type().Kind() == goir.TypePointer &&
+					v.Arg(1).Type().Elem().Name() == "example.com/embeddedlhs.Inner" &&
+					v.Arg(0).Op() == goir.OpFieldAddr &&
+					innerStorePos < 0 {
+					innerStorePos = idx
+				}
+				if v.Op() == goir.OpNilCheck && v.NumArgs() >= 1 && loadedInnerVal.Valid() && v.Arg(0).ID() == loadedInnerVal.ID() {
+					nilCheckPos = idx
+				}
+				idx++
+			}
+		}
+		if loadPos < 0 || innerStorePos < 0 || nilCheckPos < 0 {
+			t.Fatalf("missing expected ops (load=%d, innerStore=%d, nilCheck=%d)\n%s",
+				loadPos, innerStorePos, nilCheckPos, fn.String())
+		}
+		if !(loadPos < innerStorePos && innerStorePos < nilCheckPos) {
+			t.Fatalf("expected load (%d) < innerStore (%d) < deferred nilCheck (%d)\n%s",
+				loadPos, innerStorePos, nilCheckPos, fn.String())
+		}
+	})
+
+	for _, fnName := range []string{
+		"example.com/embeddedlhs.AssignPtrBase",
+		"example.com/embeddedlhs.AssignNestedValueThenPtr",
+		"example.com/embeddedlhs.AssignTwoLevelEmbeddedPtr",
+	} {
+		fn := pkg.Func(fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing %s", fnName)
+		}
+		var innerLoadPos, storePos, finalNilPos = -1, -1, -1
+		idx := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpLoad && v.Type().Kind() == goir.TypePointer && v.Type().Elem().Name() == "example.com/embeddedlhs.Inner" {
+					innerLoadPos = idx
+				}
+				if v.Op() == goir.OpStore && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpFieldAddr && storePos < 0 {
+					storePos = idx
+				}
+				if v.Op() == goir.OpNilCheck {
+					finalNilPos = idx
+				}
+				idx++
+			}
+		}
+		if !(innerLoadPos >= 0 && innerLoadPos < storePos && storePos < finalNilPos) {
+			t.Fatalf("%s: expected innerLoad (%d) < firstFieldStore (%d) < deferredNilCheck (%d)\n%s",
+				fnName, innerLoadPos, storePos, finalNilPos, fn.String())
 		}
 	}
 }

@@ -407,9 +407,6 @@ func godebugSetNewIncNonDefault(fn func(string) func()) {
 	godebugNewIncNonDefault = fn
 }
 
-//go:linkname godebugRegisterMetric internal/godebug.registerMetric
-func godebugRegisterMetric(name string, read func() uint64) { _, _ = name, read }
-
 // --- internal/reflectlite & reflect (pure-Go reflect offset registry) ---
 
 type rtSliceHdr struct {

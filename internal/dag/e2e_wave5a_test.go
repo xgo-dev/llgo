@@ -30,12 +30,14 @@ func TestE2E_Wave5A_P0CorrectnessAndRuntimeHooks(t *testing.T) {
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	"os"
 	"reflect"
 	"runtime"
 	"runtime/coverage"
 	"runtime/debug"
 	"runtime/metrics"
+	"sync"
 	"time"
 )
 
@@ -161,6 +163,9 @@ func parseOID(s string) (OID, error) {
 	return o, o.unmarshal(s)
 }
 
+type Inner struct{ Y int }
+type Outer struct{ *Inner }
+
 func testEvalOrder() {
 	oid, err := parseOID("1.2.3")
 	if err != nil || string(oid.der) != "1.2.3" {
@@ -189,6 +194,51 @@ func testEvalOrder() {
 	}()
 	if len(m) != 1 || m[2] != 42 {
 		panic(fmt.Sprintf("multi-assign map not updated before *p panic: %v", m))
+	}
+
+	// Embedded pointer indirection happens in Phase 1 (before o.Inner store),
+	// while the nil check on the loaded pointer stays deferred to Phase 2.
+	old := &Inner{Y: 1}
+	o := Outer{Inner: old}
+	o.Inner, o.Y = &Inner{}, 2
+	if old.Y != 2 || o.Inner.Y != 0 {
+		panic(fmt.Sprintf("embedded ptr LHS assign: old.Y=%d o.Inner.Y=%d want (2, 0)", old.Y, o.Inner.Y))
+	}
+
+	var oNil Outer
+	var gotNilPanic bool
+	func() {
+		defer func() {
+			if recover() != nil {
+				gotNilPanic = true
+			}
+		}()
+		oNil.Inner, oNil.Y = &Inner{}, 2
+	}()
+	if !gotNilPanic || oNil.Inner == nil || oNil.Inner.Y != 0 {
+		panic(fmt.Sprintf("nil embedded ptr LHS assign: panic=%v inner=%v", gotNilPanic, oNil.Inner))
+	}
+
+	oldP := &Inner{Y: 1}
+	po := &Outer{Inner: oldP}
+	po.Inner, po.Y = &Inner{}, 2
+	if oldP.Y != 2 || po.Inner.Y != 0 {
+		panic(fmt.Sprintf("ptr-base embedded ptr LHS assign: oldP.Y=%d po.Inner.Y=%d want (2, 0)", oldP.Y, po.Inner.Y))
+	}
+
+	m2 := map[int]int{}
+	poNil := &Outer{Inner: nil}
+	var gotMapNilPanic bool
+	func() {
+		defer func() {
+			if recover() != nil {
+				gotMapNilPanic = true
+			}
+		}()
+		m2[1], poNil.Y = 42, 2
+	}()
+	if !gotMapNilPanic || m2[1] != 42 {
+		panic(fmt.Sprintf("m2[1], poNil.Y: panic=%v m2=%v", gotMapNilPanic, m2))
 	}
 }
 
@@ -346,6 +396,72 @@ func testRuntimeHooks() {
 	}
 	// Second read reuses histogram pointers cleanly.
 	metrics.Read(samples)
+
+	// Verify explicit runtime.GC() increments MemStats.NumForcedGC and
+	// /gc/cycles/forced:gc-cycles consistently.
+	var ms0, ms1 runtime.MemStats
+	runtime.ReadMemStats(&ms0)
+	gcSamples := []metrics.Sample{
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/gc/cycles/forced:gc-cycles"},
+		{Name: "/gc/cycles/automatic:gc-cycles"},
+	}
+	metrics.Read(gcSamples)
+	tot0 := gcSamples[0].Value.Uint64()
+	forced0 := gcSamples[1].Value.Uint64()
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&ms1)
+	metrics.Read(gcSamples)
+	tot1 := gcSamples[0].Value.Uint64()
+	forced1 := gcSamples[1].Value.Uint64()
+	auto1 := gcSamples[2].Value.Uint64()
+	if ms1.NumForcedGC-ms0.NumForcedGC != 2 {
+		panic(fmt.Sprintf("MemStats.NumForcedGC delta=%d want 2", ms1.NumForcedGC-ms0.NumForcedGC))
+	}
+	if forced1-forced0 != 2 {
+		panic(fmt.Sprintf("/gc/cycles/forced delta=%d want 2", forced1-forced0))
+	}
+	if tot1 < tot0+2 || tot1 != forced1+auto1 {
+		panic(fmt.Sprintf("gc cycle invariant broken: tot=%d forced=%d auto=%d", tot1, forced1, auto1))
+	}
+
+	// Verify exact /sched/goroutines-created:goroutines across multi-M spawns
+	// (avoiding per-M goidBatchSize over-counting).
+	prevProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prevProcs)
+	gSample := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}
+	metrics.Read(gSample)
+	g0 := gSample[0].Value.Uint64()
+	var wg sync.WaitGroup
+	wg.Add(8)
+	for k := 0; k < 4; k++ {
+		go func() {
+			defer wg.Done()
+			go func() {
+				defer wg.Done()
+			}()
+		}()
+	}
+	wg.Wait()
+	metrics.Read(gSample)
+	g1 := gSample[0].Value.Uint64()
+	if g1-g0 != 8 {
+		panic(fmt.Sprintf("/sched/goroutines-created delta=%d want 8", g1-g0))
+	}
+
+	// Verify live GODEBUG non-default callback exported to runtime/metrics.
+	if err := os.Setenv("GODEBUG", "randseednop=0"); err != nil {
+		panic(err)
+	}
+	defer os.Unsetenv("GODEBUG")
+	rand.Seed(1)
+	rand.Seed(2)
+	gdSample := []metrics.Sample{{Name: "/godebug/non-default-behavior/randseednop:events"}}
+	metrics.Read(gdSample)
+	if gdSample[0].Value.Kind() != metrics.KindUint64 || gdSample[0].Value.Uint64() != 2 {
+		panic(fmt.Sprintf("godebug metric kind=%d val=%d want (Uint64, 2)", gdSample[0].Value.Kind(), gdSample[0].Value.Uint64()))
+	}
 }
 
 func main() {
