@@ -277,9 +277,12 @@ func buildResumeFunc(
 		siteRetSlotType[si] = slotTID
 	}
 
-	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
-	stateVal := stateRes[0].ID()
-	mCur = mStateLoad.ID()
+	var stateVal ssa.ValueID
+	if nSites > 1 {
+		stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
+		stateVal = stateRes[0].ID()
+		mCur = mStateLoad.ID()
+	}
 
 	if g.defaultID >= 0 {
 		fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())

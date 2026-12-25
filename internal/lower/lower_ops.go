@@ -9,7 +9,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -155,7 +154,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		slot, ok := fl.preAllocSlot[v.ID()]
 		if !ok {
 			slot = fl.emitHeapTempAlloc(fl.curBlk, allocT, v)
-		} else if allocT.Size() > 0 {
+		} else if allocT.Size() > 0 && !(fl.transientRetSlots[v.ID()] && !allocT.HasPointers()) {
 			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, allocT.Size(), "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(allocT.Align(), 1), "", slot, zeroB, sz)
@@ -216,7 +215,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.lirFn.Value(lid).AddFlags(lir.FlagVolatile)
 		}
 		if elemT.HasPointers() {
-			fl.registerGCRoot(lid, elemT.ID())
+			if fl.isUnmanagedCoroPtrLoad(v) {
+				fl.noWBSet[lid] = true
+			} else {
+				fl.registerGCRoot(lid, elemT.ID())
+			}
 		}
 		fl.bindSingleOrTuple(v, lid)
 		return nil
@@ -712,28 +715,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpCoroAllocFrame:
-		sz := v.AuxInt()
-		if sz <= 0 {
-			sz = gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).HeaderSize
-		}
-		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
-		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		fl.noWBSet[callID] = true
-		resTypes := fl.dataResultTypes(v)
-		if len(resTypes) > 0 {
-			fl.registerGCRoot(callID, resTypes[0].ID())
-		}
-		fl.bindSingleOrTuple(v, callID)
+		fl.lowerCoroAllocFrame(v)
 		return nil
 
 	case goir.OpCoroSuspend:
-		stateVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, v.AuxInt(), "")
-		args := make([]ssa.ValueID, 0, 1+v.NumArgs())
-		args = append(args, stateVal)
-		args = append(args, fl.resolveArgs(v)...)
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.coroSuspend", args...)
-		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		fl.lowerCoroSuspend(v)
 		return nil
 
 	default:

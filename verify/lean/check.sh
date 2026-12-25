@@ -36,6 +36,7 @@ REQUIRED_FILES=(
   "CFenceEpoch.lean"
   "CGUSharding.lean"
   "CacheSoundness.lean"
+  "CoroRootChain.lean"
   "Defer.lean"
   "Escape.lean"
   "KeepSucc.lean"
@@ -100,6 +101,12 @@ required = {
         "LLGoNewGen.CGUSharding.single_func_edit_isolated",
         "LLGoNewGen.CGUSharding.unpromoted_internal_cross_ref_invalid",
         "LLGoNewGen.CGUSharding.split_coro_pair_forces_promotion",
+    ],
+    "CoroRootChain.lean": [
+        "LLGoNewGen.CoroRootChain.unmanaged_ptrs_irrelevant_to_gc_mark",
+        "LLGoNewGen.CoroRootChain.retOut_no_postwrite_safepoint_sound",
+        "LLGoNewGen.CoroRootChain.counterexample_gc_object_omitted_unsafe",
+        "LLGoNewGen.CoroRootChain.counterexample_postwrite_safepoint_unsafe",
     ],
     "Defer.lean": [
         "LLGoNewGen.Defer.path_strictly_increasing",
