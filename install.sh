@@ -179,22 +179,10 @@ run_as_root() {
 }
 
 install_macos_dependencies() {
-    command_exists brew || die "Homebrew is required to install LLGo dependencies: https://brew.sh"
     command_exists xcode-select || die "xcode-select is required on macOS"
     if ! xcode-select -p >/dev/null 2>&1; then
         xcode-select --install || true
         die "finish installing the Xcode Command Line Tools, then run the installer again"
-    fi
-
-    local formula
-    local missing=()
-    for formula in bdw-gc openssl cjson libffi libuv pkg-config sqlite zlib; do
-        if ! brew list --versions "$formula" >/dev/null 2>&1; then
-            missing+=("$formula")
-        fi
-    done
-    if ((${#missing[@]})); then
-        brew install "${missing[@]}"
     fi
 }
 
@@ -212,36 +200,23 @@ install_linux_dependencies() {
     case " $distribution " in
         *" debian "* | *" ubuntu "*)
             run_as_root apt-get update
-            run_as_root apt-get install -y \
-                build-essential ca-certificates curl pkg-config \
-                libgc-dev libssl-dev zlib1g-dev libffi-dev libcjson-dev \
-                libsqlite3-dev libuv1-dev
+            run_as_root apt-get install -y clang lld ca-certificates curl
             ;;
         *" fedora "* | *" rhel "*)
-            run_as_root dnf install -y \
-                gcc gcc-c++ make ca-certificates curl pkgconf-pkg-config \
-                gc-devel openssl-devel zlib-devel libffi-devel cjson-devel \
-                sqlite-devel libuv-devel
+            run_as_root dnf install -y clang lld ca-certificates curl
             ;;
         *" alpine "*)
-            run_as_root apk add \
-                build-base ca-certificates curl pkgconf gc-dev openssl-dev \
-                zlib-dev libffi-dev cjson-dev sqlite-dev libuv-dev
+            run_as_root apk add clang lld ca-certificates curl
             ;;
         *" arch "*)
             printf 'Installing Arch dependencies performs a full unattended system upgrade (pacman -Syu --noconfirm).\n' >&2
-            run_as_root pacman -Syu --needed --noconfirm \
-                base-devel ca-certificates curl pkgconf gc openssl zlib \
-                libffi cjson sqlite libuv
+            run_as_root pacman -Syu --needed --noconfirm clang lld ca-certificates curl
             ;;
         *" suse "* | *" opensuse "*)
-            run_as_root zypper --non-interactive install \
-                gcc gcc-c++ make ca-certificates curl pkg-config \
-                gc-devel libopenssl-devel zlib-devel libffi-devel \
-                cJSON-devel sqlite3-devel libuv-devel
+            run_as_root zypper --non-interactive install clang lld ca-certificates curl
             ;;
         *)
-            die "unsupported Linux distribution; install a C/C++ toolchain, pkg-config, bdwgc, OpenSSL, zlib, libffi, cJSON, SQLite, and libuv, then rerun with --no-deps"
+            die "unsupported Linux distribution; install clang (>= 16), lld, curl, ca-certificates, and Go >= $LLGO_GO_VERSION, then rerun with --no-deps"
             ;;
     esac
 }
@@ -343,8 +318,8 @@ install_dependencies() {
     local os="$2"
     local arch="$3"
     export PATH="$root/bin:$PATH"
-    local marker="$root/dependencies/unix-v2-$os-$arch-go-$LLGO_GO_VERSION.complete"
-    if [[ -f "$marker" ]] && system_go_is_compatible; then
+    local marker="$root/dependencies/unix-v3-$os-$arch-go-$LLGO_GO_VERSION.complete"
+    if [[ -f "$marker" ]] && system_go_is_compatible && command_exists clang; then
         return
     fi
     case "$os" in
@@ -374,6 +349,14 @@ install_release() {
     local local_archive="$5"
 
     local tag="$requested_version"
+    if [[ -z "$tag" && -n "$local_archive" ]]; then
+        local base_archive
+        base_archive="$(basename "$local_archive")"
+        if [[ "$base_archive" == llgo*."$os-$arch".tar.gz ]]; then
+            tag="${base_archive#llgo}"
+            tag="${tag%."$os-$arch".tar.gz}"
+        fi
+    fi
     if [[ -z "$tag" ]]; then
         tag="$(latest_version)" || die "could not resolve the latest GitHub release"
     fi
@@ -410,7 +393,9 @@ install_release() {
         mkdir -p "$extracted"
         tar -xzf "$archive" -C "$extracted"
         [[ -x "$extracted/bin/llgo" ]] || die "$asset does not contain bin/llgo"
-        [[ -f "$extracted/runtime/go.mod" ]] || die "$asset does not contain the LLGo runtime"
+        if [[ ! -f "$extracted/targets/wasi.json" && ! -f "$extracted/runtime/go.mod" ]]; then
+            die "$asset does not contain targets/wasi.json or runtime/go.mod"
+        fi
         mkdir -p "$(dirname "$version_root")"
         mv "$extracted" "$version_root"
         trap - EXIT

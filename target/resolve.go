@@ -129,6 +129,40 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 	return spec, nil
 }
 
+var executablePath = os.Executable
+
+func hasTargetsMarker(dir string) bool {
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, "wasi.json"))
+	return err == nil
+}
+
+func findTargetsDirFromExecutable(exe string) string {
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		return ""
+	}
+	candidates := []string{exe}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" && resolved != exe {
+		candidates = append(candidates, resolved)
+	}
+	for _, path := range candidates {
+		exeDir := filepath.Dir(path)
+		for _, cand := range []string{
+			filepath.Join(filepath.Dir(exeDir), "targets"),
+			filepath.Join(exeDir, "targets"),
+		} {
+			if hasTargetsMarker(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
 func findTargetsDir() (string, error) {
 	if root := strings.TrimSpace(os.Getenv("LLGO_ROOT")); root != "" {
 		cand := filepath.Join(root, "targets")
@@ -136,14 +170,17 @@ func findTargetsDir() (string, error) {
 			return cand, nil
 		}
 	}
+	if exe, err := executablePath(); err == nil {
+		if cand := findTargetsDirFromExecutable(exe); cand != "" {
+			return cand, nil
+		}
+	}
 	if wd, err := os.Getwd(); err == nil {
 		cur := wd
 		for {
 			cand := filepath.Join(cur, "targets")
-			if st, err := os.Stat(cand); err == nil && st.IsDir() {
-				if _, jerr := os.Stat(filepath.Join(cand, "wasi.json")); jerr == nil {
-					return cand, nil
-				}
+			if hasTargetsMarker(cand) {
+				return cand, nil
 			}
 			parent := filepath.Dir(cur)
 			if parent == cur {

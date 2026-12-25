@@ -1,6 +1,6 @@
 $script:LLGoRepository = 'xgo-dev/llgo'
 $script:LLGoGoVersion = '1.27.0'
-$script:LLGoLLVMVersion = '23.1.6'
+$script:LLGoLLVMMinMajor = 16
 
 function ConvertTo-LLGoArchitecture {
   param([Parameter(Mandatory = $true)][string]$Architecture)
@@ -87,6 +87,21 @@ function Get-LLGoClangTarget {
   } catch {
     return ''
   }
+}
+
+function Get-LLGoClangMajorVersion {
+  param([string]$Clang)
+
+  if (-not $Clang -or -not (Test-Path -LiteralPath $Clang)) { return 0 }
+  try {
+    $line = (& $Clang --version 2>$null | Select-Object -First 1)
+    if ($line -match 'clang version (\d+)\.') {
+      return [int]$Matches[1]
+    }
+  } catch {
+    return 0
+  }
+  return 0
 }
 
 function Resolve-LLGoWindowsABI {
@@ -243,7 +258,7 @@ function Find-LLGoVisualStudio {
 
   $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
   if (-not (Test-Path -LiteralPath $vswhere)) { return '' }
-  $arguments = @('-latest', '-products', '*', '-version', '[17.0,18.0)')
+  $arguments = @('-latest', '-products', '*', '-version', '[17.0,19.0)')
   foreach ($component in (Get-LLGoVisualStudioComponents $Architecture)) {
     $arguments += @('-requires', $component)
   }
@@ -269,40 +284,34 @@ function Install-LLGoVisualStudio {
   }
 }
 
-function Install-LLGoGit {
-  $git = Get-Command git.exe -ErrorAction SilentlyContinue
-  if ($git) { return $git.Source }
-
-  Install-LLGoWinGetPackage -Identifier 'Git.Git'
-  $gitBin = Join-Path $env:ProgramFiles 'Git\cmd'
-  Add-LLGoProcessPath @($gitBin)
-  $git = Get-Command git.exe -ErrorAction SilentlyContinue
-  if (-not $git) { throw 'Git was installed but is not usable' }
-  return $git.Source
-}
-
 function Install-LLGoLLVM {
-  $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
-  $clang = Join-Path $llvmBin 'clang.exe'
-  $versionPattern = "clang version $([regex]::Escape($script:LLGoLLVMVersion))(?:\s|$)"
-  $version = if (Test-Path -LiteralPath $clang) {
-    (& $clang --version | Select-Object -First 1)
-  } else {
-    ''
+  $candidates = [Collections.Generic.List[string]]::new()
+  $defaultBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+  $candidates.Add($defaultBin)
+  $existingClang = Get-Command clang.exe -ErrorAction SilentlyContinue
+  if ($existingClang) {
+    $candidates.Add((Split-Path -Parent $existingClang.Source))
   }
-  if ($version -notmatch $versionPattern) {
-    Install-LLGoWinGetPackage `
-      -Identifier 'LLVM.LLVM' `
-      -Version $script:LLGoLLVMVersion
+  foreach ($binDir in ($candidates | Select-Object -Unique)) {
+    $clang = Join-Path $binDir 'clang.exe'
+    $lld = Join-Path $binDir 'lld-link.exe'
+    if ((Test-Path -LiteralPath $clang) -and (Test-Path -LiteralPath $lld) -and
+        (Get-LLGoClangMajorVersion $clang) -ge $script:LLGoLLVMMinMajor) {
+      return $binDir
+    }
   }
-  if (-not (Test-Path -LiteralPath $clang)) {
-    throw "LLVM $script:LLGoLLVMVersion was installed but clang.exe is missing"
+
+  Install-LLGoWinGetPackage -Identifier 'LLVM.LLVM'
+  $clang = Join-Path $defaultBin 'clang.exe'
+  $lld = Join-Path $defaultBin 'lld-link.exe'
+  if (-not (Test-Path -LiteralPath $clang) -or -not (Test-Path -LiteralPath $lld)) {
+    throw "LLVM was installed but clang.exe or lld-link.exe is missing in $defaultBin"
   }
-  $version = (& $clang --version | Select-Object -First 1)
-  if ($version -notmatch $versionPattern) {
-    throw "LLVM $script:LLGoLLVMVersion is required, found: $version"
+  $major = Get-LLGoClangMajorVersion $clang
+  if ($major -lt $script:LLGoLLVMMinMajor) {
+    throw "LLVM >= $script:LLGoLLVMMinMajor is required, found major version $major at $clang"
   }
-  return $llvmBin
+  return $defaultBin
 }
 
 function Install-LLGoMSVCDependencies {
@@ -314,60 +323,9 @@ function Install-LLGoMSVCDependencies {
 
   $goPaths = @(Install-LLGoGo)
   Install-LLGoVisualStudio $Architecture
-  $git = Install-LLGoGit
   $llvmBin = Install-LLGoLLVM
 
-  $dependencyRoot = Join-Path $Root "dependencies\$Version\windows-$Architecture-msvc"
-  $manifestRoot = Join-Path $dependencyRoot 'manifest'
-  $installRoot = Join-Path $dependencyRoot 'installed'
-  New-Item -ItemType Directory -Force $manifestRoot | Out-Null
-  $manifest = Join-Path $manifestRoot 'vcpkg.json'
-  Invoke-LLGoDownload `
-    -Uri "https://raw.githubusercontent.com/$script:LLGoRepository/v$Version/.github/windows/vcpkg/vcpkg.json" `
-    -OutFile $manifest
-  $configuration = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
-  $baseline = $configuration.'builtin-baseline'
-  if ($baseline -notmatch '^[0-9a-f]{40}$') {
-    throw 'The release vcpkg manifest does not contain a valid baseline'
-  }
-
-  $sourceRoot = Join-Path $Root "toolchains\vcpkg\$baseline"
-  if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot '.git'))) {
-    New-Item -ItemType Directory -Force (Split-Path $sourceRoot) | Out-Null
-    & $git clone --no-checkout https://github.com/microsoft/vcpkg.git $sourceRoot | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Cloning vcpkg failed' }
-    & $git -C $sourceRoot checkout --detach $baseline | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Checking out vcpkg $baseline failed" }
-  }
-  $vcpkg = Join-Path $sourceRoot 'vcpkg.exe'
-  if (-not (Test-Path -LiteralPath $vcpkg)) {
-    & (Join-Path $sourceRoot 'bootstrap-vcpkg.bat') -disableMetrics | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Bootstrapping vcpkg failed' }
-  }
-
-  $triplet = if ($Architecture -eq 'arm64') { 'arm64-windows' } else { 'x64-windows' }
-  & $vcpkg install `
-    "--triplet=$triplet" `
-    "--host-triplet=$triplet" `
-    "--x-manifest-root=$manifestRoot" `
-    "--x-install-root=$installRoot" `
-    --clean-after-build | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw 'Installing vcpkg dependencies failed' }
-
-  $tripletRoot = Join-Path $installRoot $triplet
-  $pkgconf = Join-Path $tripletRoot 'tools\pkgconf\pkgconf.exe'
-  if (-not (Test-Path -LiteralPath $pkgconf)) {
-    throw "vcpkg did not install pkgconf at $pkgconf"
-  }
-  $profileTools = Join-Path $Root "profiles\windows-$Architecture-msvc\bin"
-  New-Item -ItemType Directory -Force $profileTools | Out-Null
-  $pkgConfig = Join-Path $profileTools 'pkg-config.cmd'
-  @"
-@echo off
-"$pkgconf" --dont-define-prefix "--with-path=$tripletRoot\lib\pkgconfig" "--with-path=$tripletRoot\share\pkgconfig" %*
-"@ | Set-Content -Encoding ascii -LiteralPath $pkgConfig
-
-  $paths = @($profileTools, $llvmBin, (Join-Path $tripletRoot 'bin')) + $goPaths
+  $paths = @($llvmBin) + $goPaths
   Add-LLGoProcessPath $paths
   return $paths
 }
@@ -422,81 +380,28 @@ pacman_retry() {
 }
 
 case "$LLGO_INSTALL_MINGW_ARCH" in
-  arm64)
-    repo=https://repo.msys2.org/mingw/clangarm64
-    prefix=mingw-w64-clang-aarch64
-    ;;
-  amd64)
-    repo=https://repo.msys2.org/mingw/clang64
-    prefix=mingw-w64-clang-x86_64
-    ;;
+  arm64) prefix=mingw-w64-clang-aarch64 ;;
+  amd64) prefix=mingw-w64-clang-x86_64 ;;
   *)
     echo "unsupported MinGW host architecture: $LLGO_INSTALL_MINGW_ARCH" >&2
     exit 1
     ;;
 esac
 
-llvm_version=23.1.6
-package_version=23.1.6-1
-runtime_package_version=23.1.6-1
-packages=(
-  "clang-$package_version"
-  "clang-libs-$package_version"
-  "compiler-rt-$package_version"
-  "llvm-$package_version"
-  "llvm-libs-$package_version"
-  "llvm-tools-$package_version"
-  "lld-$package_version"
-  "libc++-$runtime_package_version"
-  "libunwind-$runtime_package_version"
-)
-urls=()
-for package in "${packages[@]}"; do
-  urls+=("$repo/$prefix-$package-any.pkg.tar.zst")
-done
-
 pacman_retry -Sy --noconfirm
-pacman_retry -U --noconfirm \
-  --assume-installed "$prefix-cc-libs=$llvm_version" \
-  "${urls[@]}"
-pacman_retry -S --needed --noconfirm \
-  "$prefix-pkgconf" "$prefix-sqlite3" "$prefix-libuv" \
-  "$prefix-gc" "$prefix-libatomic_ops" "$prefix-libffi" \
-  "$prefix-openssl" "$prefix-zlib" "$prefix-cjson" "$prefix-make" make
-
-test "$(llvm-config --version)" = "$llvm_version"
-cflags="$(llvm-config --cflags)"
-ldflags="$(llvm-config --ldflags --libs all --system-libs)"
-pc_dir="$MINGW_PREFIX/lib/pkgconfig"
-mkdir -p "$pc_dir"
-printf '%s\n' \
-  'Name: LLVM 23' \
-  'Description: LLVM 23 host compiler and linker flags' \
-  "Version: $llvm_version" \
-  "Cflags: ${cflags//$'\n'/ }" \
-  "Libs: ${ldflags//$'\n'/ }" \
-  > "$pc_dir/llvm-23.pc"
+pacman_retry -S --needed --noconfirm "$prefix-clang" "$prefix-lld"
 '@
   & $bash -lc $setup | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'Installing MSYS2 MinGW dependencies failed' }
 
   $mingwRoot = Join-Path $msysRoot $mingwSubdirectory
   $mingwBin = Join-Path $mingwRoot 'bin'
-  $pkgconf = Join-Path $mingwBin 'pkgconf.exe'
   $clang = Join-Path $mingwBin 'clang.exe'
-  if (-not (Test-Path -LiteralPath $pkgconf) -or -not (Test-Path -LiteralPath $clang)) {
-    throw "The MSYS2 $mingwSubdirectory profile is incomplete"
+  if (-not (Test-Path -LiteralPath $clang)) {
+    throw "The MSYS2 $mingwSubdirectory profile is missing clang.exe"
   }
 
-  $profileTools = Join-Path $Root "profiles\windows-$Architecture-mingw\bin"
-  New-Item -ItemType Directory -Force $profileTools | Out-Null
-  $pkgConfig = Join-Path $profileTools 'pkg-config.cmd'
-  @"
-@echo off
-"$pkgconf" --define-prefix "--with-path=$mingwRoot\lib\pkgconfig" %*
-"@ | Set-Content -Encoding ascii -LiteralPath $pkgConfig
-
-  $paths = @($profileTools, $mingwBin) + $goPaths
+  $paths = @($mingwBin) + $goPaths
   Add-LLGoProcessPath $paths
   return $paths
 }
@@ -510,7 +415,7 @@ function Install-LLGoWindowsDependencies {
   )
 
   $stateRoot = Join-Path $Root "dependencies\$Version\windows-$Architecture-$ABI"
-  $marker = Join-Path $stateRoot 'installer-v1-paths.txt'
+  $marker = Join-Path $stateRoot 'installer-v2-paths.txt'
   if ((Test-Path -LiteralPath $marker) -and (Test-LLGoGoVersion)) {
     $savedPaths = @(Get-Content -LiteralPath $marker | Where-Object { $_ })
     $validPaths = @($savedPaths | Where-Object { Test-Path -LiteralPath $_ })
@@ -617,8 +522,10 @@ function Install-LLGoRelease {
       if (-not (Test-Path -LiteralPath (Join-Path $extracted 'bin\llgo.exe'))) {
         throw "$asset does not contain bin\llgo.exe"
       }
-      if (-not (Test-Path -LiteralPath (Join-Path $extracted 'runtime\go.mod'))) {
-        throw "$asset does not contain the LLGo runtime"
+      $hasTargets = Test-Path -LiteralPath (Join-Path $extracted 'targets\wasi.json')
+      $hasLegacyRuntime = Test-Path -LiteralPath (Join-Path $extracted 'runtime\go.mod')
+      if (-not $hasTargets -and -not $hasLegacyRuntime) {
+        throw "$asset does not contain targets\wasi.json or runtime\go.mod"
       }
       New-Item -ItemType Directory -Force (Split-Path $versionRoot) | Out-Null
       Move-Item -LiteralPath $extracted -Destination $versionRoot
@@ -653,8 +560,14 @@ function Install-LLGoRelease {
   }
   foreach ($directory in @('runtime', 'targets', 'crosscompile')) {
     $target = Join-Path $current $directory
+    $linkPath = Join-Path $Root $directory
     if (Test-Path -LiteralPath $target -PathType Container) {
-      Set-LLGoJunction -Path (Join-Path $Root $directory) -Target $target
+      Set-LLGoJunction -Path $linkPath -Target $target
+    } else {
+      $existing = Get-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue
+      if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -Force -LiteralPath $linkPath
+      }
     }
   }
   return $executable
@@ -669,6 +582,9 @@ function Install-LLGo {
   $abi = Resolve-LLGoWindowsABI -Architecture $architecture
   $version = if ($env:LLGO_VERSION) {
     ConvertTo-LLGoVersion $env:LLGO_VERSION
+  } elseif ($env:LLGO_ARCHIVE_PATH -and
+      ([IO.Path]::GetFileName($env:LLGO_ARCHIVE_PATH) -match "^llgo(.+)\.windows-$([regex]::Escape($architecture))(?:-(?:msvc|mingw))?\.zip$")) {
+    ConvertTo-LLGoVersion $Matches[1]
   } else {
     Get-LLGoLatestVersion
   }

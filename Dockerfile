@@ -1,31 +1,32 @@
 # syntax=docker/dockerfile:1
 
-ARG BASE_IMAGE=golang:1.27.0-bookworm
+ARG BASE_IMAGE=golang:1.27-bookworm
 FROM ${BASE_IMAGE} AS unpack
 
-ARG TARGETPLATFORM
+ARG DIST_DIR=.dist
+ARG TARGETOS=linux
+ARG TARGETARCH
 
-# GoReleaser supplies exactly one complete DEB per target platform.
-COPY ${TARGETPLATFORM}/*.deb /tmp/llgo.deb
-# Extract the payload so Go comes from the pinned base image, not Debian.
-RUN dpkg-deb --extract /tmp/llgo.deb /install
+# Extract the tested DEB payload so Go comes from the pinned base image.
+COPY ${DIST_DIR}/llgo*.${TARGETOS}-${TARGETARCH}.deb /tmp/
+RUN set -eux; \
+    set -- /tmp/llgo*.${TARGETOS}-${TARGETARCH}.deb; \
+    test "$#" -eq 1; \
+    dpkg-deb --extract "$1" /install
 
 FROM ${BASE_IMAGE}
-# Keep native dependencies aligned with the DEB override in .goreleaser.yaml.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
-    && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-        | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
-    && . /etc/os-release \
-    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-23 main" \
-        > /etc/apt/sources.list.d/llvm-23.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-    libllvm23 llvm-23 clang-23 lld-23 libc++-23-dev tar xz-utils \
-    build-essential pkg-config libgc-dev libssl-dev zlib1g-dev libffi-dev \
-    libcjson-dev libsqlite3-dev libuv1-dev \
-    && if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get install -y --no-install-recommends libclang-rt-23-dev; fi \
+
+# Install stock Debian Clang (>= 16) and LLD without third-party apt repos.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang-16 \
+        lld-16 \
+        ca-certificates \
+    && ln -sfn /usr/bin/clang-16 /usr/bin/clang \
+    && ln -sfn /usr/bin/clang++-16 /usr/bin/clang++ \
+    && ln -sfn /usr/bin/ld.lld-16 /usr/bin/ld.lld \
+    && ln -sfn /usr/bin/lld-16 /usr/bin/lld \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=unpack /install/ /
-ENV LLVM_CONFIG=/usr/bin/llvm-config-23
 WORKDIR /workspace
 CMD ["llgo", "version"]

@@ -1,0 +1,506 @@
+name: NewGen Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label for dry-run verification"
+        required: false
+        type: string
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - ".goreleaser.yaml"
+      - "Dockerfile"
+      - "install.sh"
+      - "install.ps1"
+      - ".github/linux/test-installed.sh"
+      - ".github/linux/test-packages.sh"
+      - ".github/workflows/newgen-release.yml"
+      - "cmd/llgo/version.go"
+      - "target/resolve.go"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newgen-release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 5
+    outputs:
+      linux_runner: ${{ steps.meta.outputs.linux_runner }}
+      linux_large_runner: ${{ steps.meta.outputs.linux_large_runner }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_stable: ${{ steps.meta.outputs.is_stable }}
+    steps:
+      - name: Compute runners and tag classification
+        id: meta
+        shell: bash
+        env:
+          DRY_RUN_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DRY_RUN_VERSION:-}" ]]; then
+            echo "Dry-run version label: ${DRY_RUN_VERSION}"
+          fi
+          if [[ "${{ github.repository_owner }}" == "xgo-dev" ]]; then
+            echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+          fi
+
+          is_tag=false
+          is_stable=false
+          if [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref }}" == refs/tags/v* ]]; then
+            is_tag=true
+            if [[ "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              is_stable=true
+            fi
+          fi
+          echo "is_tag=${is_tag}" >> "$GITHUB_OUTPUT"
+          echo "is_stable=${is_stable}" >> "$GITHUB_OUTPUT"
+
+  build-artifacts:
+    name: Build pure-Go release artifacts
+    needs: prepare
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Build archives and Linux packages with GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: ${{ needs.prepare.outputs.is_tag == 'true' && 'release --clean --skip=publish' || 'release --snapshot --clean --skip=publish' }}
+
+      - name: Verify generated artifacts and checksums
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(python3 -c 'import json; print(json.load(open(".dist/metadata.json"))["version"])')"
+          test -n "$ver"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+          expected_files=(
+            "llgo${ver}.linux-amd64.tar.gz"
+            "llgo${ver}.linux-arm64.tar.gz"
+            "llgo${ver}.darwin-amd64.tar.gz"
+            "llgo${ver}.darwin-arm64.tar.gz"
+            "llgo${ver}.windows-amd64.zip"
+            "llgo${ver}.windows-arm64.zip"
+            "llgo${ver}.windows-386.zip"
+            "llgo${ver}.linux-amd64.deb"
+            "llgo${ver}.linux-arm64.deb"
+            "llgo${ver}.linux-amd64.rpm"
+            "llgo${ver}.linux-arm64.rpm"
+            "llgo${ver}.checksums.txt"
+          )
+          for f in "${expected_files[@]}"; do
+            test -s ".dist/$f"
+          done
+          (cd .dist && sha256sum -c "llgo${ver}.checksums.txt")
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llgo-release-dist
+          path: .dist
+          retention-days: 7
+
+  verify-archives:
+    name: Verify archive (${{ matrix.os }}/${{ matrix.arch }})
+    needs: [prepare, build-artifacts]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            ext: tar.gz
+            runs_on: ${{ needs.prepare.outputs.linux_large_runner }}
+          - os: darwin
+            arch: arm64
+            ext: tar.gz
+            runs_on: '["macos-latest"]'
+          - os: windows
+            arch: amd64
+            ext: zip
+            runs_on: '["windows-2022"]'
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: llgo-release-dist
+          path: .dist
+
+      - name: Ensure stock Clang and LLD on Linux
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
+
+      - name: Install and smoke-test Unix archive
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          VER: ${{ needs.build-artifacts.outputs.version }}
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          asset="llgo${VER}.${TARGET_OS}-${TARGET_ARCH}.tar.gz"
+          checksums=".dist/llgo${VER}.checksums.txt"
+          archive="$PWD/.dist/${asset}"
+
+          expected="$(awk -v a="$asset" '$2 == a { print $1; exit }' "$checksums")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$archive" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          fi
+          test "$actual" = "$expected"
+
+          tmp_root="$(mktemp -d)"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root" "$work"' EXIT
+
+          LLGO_ARCHIVE_PATH="$archive" LLGO_UPDATE_PATH=0 \
+            bash install.sh --no-deps --version "$VER" --root "$tmp_root"
+
+          unset LLGO_ROOT LLVM_CONFIG
+          cd "$work"
+
+          ver_out="$("$tmp_root/bin/llgo" version)"
+          printf '%s\n' "$ver_out"
+          [[ "$ver_out" == *"llgo version v${VER}"* ]]
+
+          llgo_root="$("$tmp_root/bin/llgo" env LLGO_ROOT)"
+          test -n "$llgo_root"
+          test -f "$llgo_root/targets/wasi.json"
+
+          cat > go.mod <<'EOF'
+          module example.com/releaseverify
+
+          go 1.24
+          EOF
+          cat > main.go <<'EOF'
+          package main
+
+          //llgo:link cAbs C.abs
+          func cAbs(value int32) int32 { return 0 }
+
+          func main() {
+          	done := make(chan int32, 1)
+          	go func() {
+          		done <- cAbs(-42)
+          	}()
+          	println("llgo-release-ok:", <-done)
+          }
+          EOF
+
+          GOWORK=off "$tmp_root/bin/llgo" build -O2 -cache-dir="$work/cache" -o "$work/smoke-bin" .
+          out="$("$work/smoke-bin" 2>&1)"
+          test "$out" = "llgo-release-ok: 42"
+
+          GOWORK=off "$tmp_root/bin/llgo" ir -target=wasi -cache-dir="$work/cache" . | grep -q 'wasm32-unknown-wasip1'
+
+      - name: Configure Visual Studio SDK and LLVM on Windows
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (-not (Test-Path -LiteralPath $llvmBin)) {
+            throw "Expected preinstalled LLVM bin directory at $llvmBin"
+          }
+          Add-Content -Encoding utf8 $env:GITHUB_PATH $llvmBin
+
+      - name: Install and smoke-test Windows archive
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          VER: ${{ needs.build-artifacts.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:VER
+          $asset = "llgo$ver.windows-amd64.zip"
+          $archive = Join-Path $PWD ".dist\$asset"
+          $checksums = Get-Content -LiteralPath (Join-Path $PWD ".dist\llgo$ver.checksums.txt")
+          $row = @($checksums | Where-Object { $_ -match "^[0-9a-f]{64}\s+$([regex]::Escape($asset))$" })
+          if ($row.Count -ne 1) { throw "Checksum missing for $asset" }
+          $expected = ($row[0] -split '\s+')[0]
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for $asset" }
+
+          $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) "llgo-install-$([Guid]::NewGuid())"
+          $work = Join-Path ([IO.Path]::GetTempPath()) "llgo-smoke-$([Guid]::NewGuid())"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          try {
+            $env:LLGO_ARCHIVE_PATH = $archive
+            $env:LLGO_VERSION = $ver
+            $env:LLGO_INSTALL_DEPS = "0"
+            $env:LLGO_UPDATE_PATH = "0"
+            $env:LLGO_INSTALL_ROOT = $tmpRoot
+            & (Join-Path $PWD "install.ps1")
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with exit code $LASTEXITCODE" }
+
+            $env:LLGO_ROOT = $null
+            $env:LLVM_CONFIG = $null
+            $env:GOWORK = "off"
+            $llgo = Join-Path $tmpRoot "bin\llgo.exe"
+
+            $verOut = (& $llgo version | Out-String).Trim()
+            Write-Host $verOut
+            if ($verOut -notlike "*llgo version v$ver*") {
+              throw "Unexpected version output: $verOut"
+            }
+
+            $llgoRoot = (& $llgo env LLGO_ROOT | Out-String).Trim()
+            if (-not $llgoRoot -or -not (Test-Path -LiteralPath (Join-Path $llgoRoot "targets\wasi.json"))) {
+              throw "LLGO_ROOT did not resolve to an installed root with targets\wasi.json: $llgoRoot"
+            }
+
+            Push-Location $work
+            try {
+              @(
+                "module example.com/releaseverify"
+                ""
+                "go 1.24"
+              ) | Set-Content -Encoding utf8 -LiteralPath (Join-Path $work "go.mod")
+              @(
+                "package main"
+                ""
+                "//llgo:link cAbs C.abs"
+                "func cAbs(value int32) int32 { return 0 }"
+                ""
+                "func main() {"
+                "`tdone := make(chan int32, 1)"
+                "`tgo func() {"
+                "`t`tdone <- cAbs(-42)"
+                "`t}()"
+                '`tprintln("llgo-release-ok:", <-done)'
+                "}"
+              ) | Set-Content -Encoding utf8 -LiteralPath (Join-Path $work "main.go")
+
+              $cache = Join-Path $work "cache"
+              $smokeExe = Join-Path $work "smoke.exe"
+              & $llgo build -O2 "-cache-dir=$cache" -o $smokeExe .
+              if ($LASTEXITCODE -ne 0) { throw "llgo build failed with exit code $LASTEXITCODE" }
+              $runOut = (& $smokeExe 2>&1 | Out-String).Trim()
+              if ($runOut -ne "llgo-release-ok: 42") {
+                throw "Unexpected smoke output: $runOut"
+              }
+
+              $wasiIR = (& $llgo ir -target=wasi "-cache-dir=$cache" . | Out-String)
+              if ($LASTEXITCODE -ne 0 -or $wasiIR -notmatch 'wasm32-unknown-wasip1') {
+                throw "llgo ir -target=wasi failed to resolve targets\wasi.json"
+              }
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
+            if (Test-Path -LiteralPath $tmpRoot) {
+              foreach ($link in @('runtime', 'targets', 'crosscompile', 'current')) {
+                $linkPath = Join-Path $tmpRoot $link
+                if (Get-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue) {
+                  Remove-Item -Force -LiteralPath $linkPath
+                }
+              }
+              Remove-Item -Recurse -Force -LiteralPath $tmpRoot
+            }
+          }
+
+  verify-linux-packages:
+    name: Verify Linux DEB/RPM packages and Dockerfile
+    needs: [prepare, build-artifacts]
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: llgo-release-dist
+          path: .dist
+
+      - name: Test DEB and RPM packages in clean containers
+        shell: bash
+        run: bash .github/linux/test-packages.sh .dist amd64
+
+      - name: Build and verify Dockerfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --build-arg DIST_DIR=. -f Dockerfile -t llgo-release-test:local .dist
+          docker run --rm llgo-release-test:local llgo version
+          docker run --rm llgo-release-test:local bash -c '
+            set -euo pipefail
+            unset LLGO_ROOT
+            work=$(mktemp -d)
+            cd "$work"
+            printf "module example.com/dockersmoke\n\ngo 1.24\n" > go.mod
+            printf "package main\nfunc main() { println(\"docker-ok\") }\n" > main.go
+            GOWORK=off llgo build -O2 -o hello .
+            test "$(./hello 2>&1)" = "docker-ok"
+            GOWORK=off llgo ir -target=wasi . | grep -q "wasm32-unknown-wasip1"
+          '
+
+  publish-release:
+    name: Publish GitHub Release, GHCR image, and Gemfury packages
+    needs: [prepare, build-artifacts, verify-archives, verify-linux-packages]
+    if: needs.prepare.outputs.is_tag == 'true' && github.repository == 'xgo-dev/llgo'
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: llgo-release-dist
+          path: .dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.build-artifacts.outputs.version }}
+          IS_STABLE: ${{ needs.prepare.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          assets=(
+            ".dist/llgo${VER}.linux-amd64.tar.gz"
+            ".dist/llgo${VER}.linux-arm64.tar.gz"
+            ".dist/llgo${VER}.darwin-amd64.tar.gz"
+            ".dist/llgo${VER}.darwin-arm64.tar.gz"
+            ".dist/llgo${VER}.windows-amd64.zip"
+            ".dist/llgo${VER}.windows-arm64.zip"
+            ".dist/llgo${VER}.windows-386.zip"
+            ".dist/llgo${VER}.linux-amd64.deb"
+            ".dist/llgo${VER}.linux-arm64.deb"
+            ".dist/llgo${VER}.linux-amd64.rpm"
+            ".dist/llgo${VER}.linux-arm64.rpm"
+            ".dist/llgo${VER}.checksums.txt"
+          )
+          flags=(--generate-notes --verify-tag)
+          if [[ "$IS_STABLE" != "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" "${assets[@]}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute container tags
+        id: docker_tags
+        shell: bash
+        env:
+          VER: ${{ needs.build-artifacts.outputs.version }}
+          IS_STABLE: ${{ needs.prepare.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/xgo-dev/llgo"
+          tags="${repo}:${VER}"
+          if [[ "$IS_STABLE" == "true" ]]; then
+            major="${VER%%.*}"
+            rest="${VER#*.}"
+            minor="${rest%%.*}"
+            tags="${tags}"$'\n'"${repo}:${major}.${minor}"$'\n'"${repo}:${major}"$'\n'"${repo}:latest"
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .dist
+          file: Dockerfile
+          build-args: DIST_DIR=.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xgo-dev/llgo
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ needs.build-artifacts.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Upload stable DEB and RPM packages to Gemfury
+        if: needs.prepare.outputs.is_stable == 'true'
+        shell: bash
+        env:
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+          FURY_ACCOUNT: ${{ vars.FURY_ACCOUNT || 'goplus' }}
+          VER: ${{ needs.build-artifacts.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FURY_TOKEN:-}" ]]; then
+            echo "FURY_TOKEN secret is not configured; skipping Gemfury upload."
+            exit 0
+          fi
+          for pkg in \
+            ".dist/llgo${VER}.linux-amd64.deb" \
+            ".dist/llgo${VER}.linux-arm64.deb" \
+            ".dist/llgo${VER}.linux-amd64.rpm" \
+            ".dist/llgo${VER}.linux-arm64.rpm"; do
+            curl --fail-with-body --silent --show-error \
+              -F "package=@${pkg}" \
+              "https://${FURY_TOKEN}@push.fury.io/${FURY_ACCOUNT}/"
+          done

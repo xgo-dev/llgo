@@ -1,0 +1,14 @@
+package target
+
+// SetExecutablePathForTest overrides executablePath for unit tests and returns
+// a restore function.
+func SetExecutablePathForTest(fn func() (string, error)) func() {
+	prev := executablePath
+	executablePath = fn
+	return func() { executablePath = prev }
+}
+
+// FindTargetsDirForTest exposes findTargetsDir to external package tests.
+func FindTargetsDirForTest() (string, error) {
+	return findTargetsDir()
+}

@@ -5,17 +5,19 @@ packages=$(cd "${1:?package directory required}" && pwd)
 arch=${2:?architecture required}
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# Fresh distributions keep the runner's installed LLVM and libraries from
-# masking missing package contents or dependency declarations.
+deb_image="${LLGO_DEB_IMAGE:-ubuntu:24.04}"
+rpm_image="${LLGO_RPM_IMAGE:-fedora:42}"
+
+# Fresh distributions ensure package metadata and stock distro clang/lld work
+# without third-party LLVM repositories.
 for format in deb rpm; do
     package=("$packages"/*.linux-"$arch"."$format")
     test "${#package[@]}" = 1
     test -s "${package[0]}"
     if [[ "$format" == deb ]]; then
-        # Enable the LLVM 23 repository inside the clean Ubuntu image.
-        image=ubuntu:26.04
+        image="$deb_image"
     else
-        image=fedora:45
+        image="$rpm_image"
     fi
     docker run --rm --platform "linux/$arch" \
         -e DEBIAN_FRONTEND=noninteractive \
@@ -25,12 +27,14 @@ for format in deb rpm; do
             set -euo pipefail
             if [[ "$1" == deb ]]; then
                 apt-get update
-                apt-get install -y --no-install-recommends ca-certificates curl
-                curl -fsSL --retry 5 https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm-snapshot.asc
-                . /etc/os-release
-                echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-23 main" > /etc/apt/sources.list.d/llvm.list
-                apt-get update
                 apt-get install -y --no-install-recommends /packages/llgo.deb
+                # Ubuntu 24.04 defaults golang-go to Go 1.22; install stock
+                # golang-1.24-go when the distro default is older than Go 1.24.
+                go_ver="$(go env GOVERSION 2>/dev/null || true)"
+                if [[ ! "$go_ver" =~ ^go1\.(2[4-9]|[3-9][0-9]) ]]; then
+                    apt-get install -y --no-install-recommends golang-1.24-go
+                    export PATH="/usr/lib/go-1.24/bin:$PATH"
+                fi
             else
                 dnf install -y /packages/llgo.rpm
             fi
