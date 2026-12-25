@@ -96,10 +96,10 @@ func ParseWindowsCRT(s string) (WindowsCRT, error) {
 //     is present without freestanding opt-outs; otherwise CRTNone.
 //  6. Desktop executables (Darwin, Linux, Windows): CRTNone when freestanding
 //     opt-outs apply (NoDefaultLibs, Target.Libc=="none", "freestanding" or
-//     "baremetal" tags, or -nostdlib/-nodefaultlibs/-nostartfiles//NODEFAULTLIB);
+//     "baremetal" tags, or -nostdlib, -nodefaultlibs, -nostartfiles, /NODEFAULTLIB);
 //     otherwise CRTSystem. On Windows, CRTNone omits MSVC CRT libraries while
 //     keeping Win32 OS import libraries unless opted out via NoDefaultLibs,
-//     /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
+//     bare /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
 func ResolveCRTMode(cfg Config) (CRTMode, error) {
 	if cfg.Target == nil {
 		return CRTAuto, errors.New("linker: target spec is required")
@@ -198,6 +198,9 @@ func validateCRTContract(cfg Config) (CRTMode, WindowsCRT, error) {
 		if hasExplicitLibcRef(cfg) {
 			return CRTAuto, WindowsCRTAuto, errors.New("linker: CRTNone forbids linking standard C runtime / libc libraries; use CRTSystem or CRTHostOwned")
 		}
+		if reason := crtNoneBypassFlagReason(cfg, plat); reason != "" {
+			return CRTAuto, WindowsCRTAuto, fmt.Errorf("linker: CRTNone forbids %s (could pull external C/libc inputs); use CRTSystem or CRTHostOwned", reason)
+		}
 	}
 
 	// Gate 2: Windows CRT validation (/MT vs /MD conflict detection).
@@ -276,9 +279,9 @@ func forEachFlagToken(flags []string, fn func(tok string) bool) bool {
 				if p == "" {
 					continue
 				}
-				if p == "-l" && j+1 < len(parts) {
+				if paired, consumed := pairLinkerFlag(p, parts, j); consumed {
 					j++
-					if fn("-l" + strings.TrimSpace(parts[j])) {
+					if fn(paired) {
 						return true
 					}
 					continue
@@ -289,9 +292,9 @@ func forEachFlagToken(flags []string, fn func(tok string) bool) bool {
 			}
 			continue
 		}
-		if tok == "-l" && i+1 < len(flags) {
+		if paired, consumed := pairLinkerFlag(tok, flags, i); consumed {
 			i++
-			if fn("-l" + strings.TrimSpace(flags[i])) {
+			if fn(paired) {
 				return true
 			}
 			continue
@@ -303,17 +306,85 @@ func forEachFlagToken(flags []string, fn func(tok string) bool) bool {
 	return false
 }
 
+func pairLinkerFlag(tok string, list []string, idx int) (string, bool) {
+	if idx+1 >= len(list) {
+		return "", false
+	}
+	next := strings.TrimSpace(list[idx+1])
+	switch tok {
+	case "-l":
+		return "-l" + next, true
+	case "--just-symbols":
+		return "--just-symbols=" + next, true
+	case "-T":
+		return "-T" + next, true
+	case "--script":
+		return "--script=" + next, true
+	default:
+		return "", false
+	}
+}
+
 // HasExternalCLibFlags reports whether flags reference external C libraries,
-// frameworks, or precompiled archive/shared/object inputs (unwrapping -Wl,
-// wrappers and classifying Unix absolute paths by extension while ignoring
-// Windows slash flags like /OPT:REF or /SUBSYSTEM:CONSOLE).
+// frameworks, precompiled archive/shared/object inputs, @response files, or
+// --just-symbols inputs (unwrapping -Wl, wrappers and classifying Unix absolute
+// paths by extension while ignoring Windows slash flags like /OPT:REF or
+// /SUBSYSTEM:CONSOLE and Mach-O @rpath/@loader_path/@executable_path tokens).
 func HasExternalCLibFlags(flags []string) bool {
 	return forEachFlagToken(flags, isExternalCLibToken)
+}
+
+// HasLinkerScriptFlags reports whether flags contain custom linker script
+// directives (-T / --script, including -Wl,-T,... / -Wl,--script=...).
+func HasLinkerScriptFlags(flags []string) bool {
+	return forEachFlagToken(flags, isLinkerScriptFlag)
+}
+
+func isResponseFileToken(tok string) bool {
+	if len(tok) <= 1 || tok[0] != '@' {
+		return false
+	}
+	low := strings.ToLower(tok)
+	for _, machoPrefix := range []string{"@rpath", "@loader_path", "@executable_path"} {
+		if low == machoPrefix || strings.HasPrefix(low, machoPrefix+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func isJustSymbolsToken(tok string) bool {
+	return tok == "--just-symbols" || strings.HasPrefix(tok, "--just-symbols=")
+}
+
+func isLinkerScriptFlag(tok string) bool {
+	return tok == "-T" || strings.HasPrefix(tok, "-T") ||
+		tok == "--script" || strings.HasPrefix(tok, "--script=")
+}
+
+func crtNoneBypassFlagReason(cfg Config, plat platformFamily) string {
+	var targetLD []string
+	if cfg.Target != nil {
+		targetLD = cfg.Target.LDFlags
+	}
+	if forEachFlagToken(targetLD, isResponseFileToken) || forEachFlagToken(cfg.ExtraFlags, isResponseFileToken) {
+		return "@response files"
+	}
+	if forEachFlagToken(targetLD, isJustSymbolsToken) || forEachFlagToken(cfg.ExtraFlags, isJustSymbolsToken) {
+		return "--just-symbols"
+	}
+	if plat != platformEmbedded && (HasLinkerScriptFlags(targetLD) || HasLinkerScriptFlags(cfg.ExtraFlags)) {
+		return "custom linker scripts (-T/--script) on non-embedded targets"
+	}
+	return ""
 }
 
 func isExternalCLibToken(tok string) bool {
 	if tok == "" {
 		return false
+	}
+	if isResponseFileToken(tok) || isJustSymbolsToken(tok) {
+		return true
 	}
 	if tok == "-l" || (strings.HasPrefix(tok, "-l") && len(tok) > 2) || tok == "-framework" {
 		return true
@@ -364,6 +435,9 @@ func hasFreestandingOptOut(cfg Config) bool {
 	return cfg.Target != nil && slices.Contains(cfg.Target.BuildTags, "baremetal")
 }
 
+// isFreestandingLinkFlag matches whole-link freestanding flags including bare
+// /NODEFAULTLIB (which suppresses all default libraries, distinct from
+// selective /NODEFAULTLIB:<lib>).
 func isFreestandingLinkFlag(flag string) bool {
 	switch strings.ToLower(strings.TrimSpace(flag)) {
 	case "-nostdlib", "-nodefaultlibs", "-nostartfiles", "/nodefaultlib", "-nodefaultlib":

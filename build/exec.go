@@ -272,6 +272,14 @@ func validateExecConfig(cfg Config) error {
 	if strings.TrimSpace(cfg.WindowsCRT) != "" {
 		return fmt.Errorf("build: ExecDriver does not support Config.WindowsCRT=%q (use an in-process dag.Driver)", cfg.WindowsCRT)
 	}
+	if cfg.Target != nil {
+		if strings.TrimSpace(cfg.Target.CRTMode) != "" {
+			return fmt.Errorf("build: ExecDriver does not support Target.CRTMode=%q (use an in-process dag.Driver)", cfg.Target.CRTMode)
+		}
+		if strings.TrimSpace(cfg.Target.WindowsCRT) != "" {
+			return fmt.Errorf("build: ExecDriver does not support Target.WindowsCRT=%q (use an in-process dag.Driver)", cfg.Target.WindowsCRT)
+		}
+	}
 	return nil
 }
 

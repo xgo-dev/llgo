@@ -3,6 +3,7 @@ package dag
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -33,11 +34,76 @@ func shouldRegisterGlobalCtor(spec *target.Spec, mode build.BuildMode) bool {
 	return true
 }
 
+// libraryInitInProgressTLSModel selects the TLS storage model for
+// @llgo.rt.initInProgress. Desktop targets use TLSGeneralDynamic (safe in both
+// executables and PIC shared libraries). Threaded WebAssembly (+atomics /
+// wasi_threads) and multi-core/threaded bare-metal targets use TLSLocalExec so
+// concurrent threads never share the reentrancy flag. TLSNone (a plain
+// process-global i8) is used ONLY for single-threaded WebAssembly and
+// single-core bare-metal targets without thread-local storage.
 func libraryInitInProgressTLSModel(spec *target.Spec) lir.TLSModel {
-	if spec != nil && (spec.IsWasm() || spec.IsBareMetal()) {
+	if spec == nil {
+		return lir.TLSGeneralDynamic
+	}
+	if isWasmTargetSpec(spec) {
+		if isThreadedWasmSpec(spec) {
+			return lir.TLSLocalExec
+		}
+		return lir.TLSNone
+	}
+	if spec.IsBareMetal() {
+		if isThreadedBareMetalSpec(spec) {
+			return lir.TLSLocalExec
+		}
 		return lir.TLSNone
 	}
 	return lir.TLSGeneralDynamic
+}
+
+func isWasmTargetSpec(spec *target.Spec) bool {
+	if spec.IsWasm() {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(spec.Triple), "wasm") ||
+		strings.EqualFold(spec.GOARCH, "wasm") ||
+		strings.EqualFold(spec.GOOS, "wasip1") ||
+		strings.EqualFold(spec.GOOS, "js")
+}
+
+func isThreadedWasmSpec(spec *target.Spec) bool {
+	if strings.Contains(strings.ToLower(spec.Triple), "threads") {
+		return true
+	}
+	for _, feat := range strings.Split(spec.Features, ",") {
+		if strings.EqualFold(strings.TrimSpace(feat), "+atomics") {
+			return true
+		}
+	}
+	for _, tag := range spec.BuildTags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "wasi_threads", "threads", "atomics":
+			return true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(spec.Scheduler)) {
+	case "pthread", "cores":
+		return true
+	}
+	return false
+}
+
+func isThreadedBareMetalSpec(spec *target.Spec) bool {
+	switch strings.ToLower(strings.TrimSpace(spec.Scheduler)) {
+	case "cores", "pthread":
+		return true
+	}
+	for _, tag := range spec.BuildTags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "multicore", "smp":
+			return true
+		}
+	}
+	return false
 }
 
 func librarySpinPauseTemplate(spec *target.Spec) string {

@@ -113,12 +113,176 @@ func TestWindowsCRTNoneKeepsWin32OSImportLibs(t *testing.T) {
 					t.Fatalf("%s must omit MSVC CRT %s: %v", tc.name, forbid, p.DirectArgs)
 				}
 			}
-			for _, want := range []string{"kernel32.lib", "bcrypt.lib"} {
+			for _, want := range []string{"kernel32.lib", "bcrypt.lib", "/ENTRY:main"} {
 				if !slices.Contains(p.DirectArgs, want) {
-					t.Fatalf("%s must keep Win32 OS import lib %s: %v", tc.name, want, p.DirectArgs)
+					t.Fatalf("%s must keep %s: %v", tc.name, want, p.DirectArgs)
 				}
 			}
 		})
+	}
+
+	// Comment 4: respect explicit user /ENTRY: flags without duplicating /ENTRY:main,
+	// and never emit /ENTRY:main on Windows DLLs.
+	for _, tc := range []struct {
+		name      string
+		cfg       Config
+		wantEntry string
+	}{
+		{
+			"custom_extra_entry",
+			Config{
+				Target:     &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+				Output:     "app.exe",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"/ENTRY:CustomStart"},
+			},
+			"/ENTRY:CustomStart",
+		},
+		{
+			"custom_target_entry",
+			Config{
+				Target:  &target.Spec{GOOS: "windows", GOARCH: "amd64", LDFlags: []string{"-entry:BoardMain"}},
+				Output:  "app.exe",
+				Inputs:  in,
+				CRTMode: CRTNone,
+			},
+			"-entry:BoardMain",
+		},
+		{
+			"dll_no_main_entry",
+			Config{
+				Target:    &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+				BuildMode: BuildModeCShared,
+				Output:    "app.dll",
+				Inputs:    in,
+				CRTMode:   CRTNone,
+			},
+			"",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := PlanLink(tc.cfg)
+			if err != nil {
+				t.Fatalf("PlanLink(%s): %v", tc.name, err)
+			}
+			if slices.Contains(p.DirectArgs, "/ENTRY:main") {
+				t.Fatalf("%s must not emit default /ENTRY:main: %v", tc.name, p.DirectArgs)
+			}
+			if tc.wantEntry != "" && !slices.Contains(p.DirectArgs, tc.wantEntry) {
+				t.Fatalf("%s missing explicit entry %s: %v", tc.name, tc.wantEntry, p.DirectArgs)
+			}
+		})
+	}
+}
+
+func TestCRTNoneRejectsBypassFlagsAndAllowsEmbeddedLinkerScript(t *testing.T) {
+	in := []Input{{Path: "main.o"}}
+
+	// Comment 5: reject @response files, --just-symbols, and non-embedded -T/--script
+	// under CRTNone so external C libraries cannot bypass the gate.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			"linux_rsp_file",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"@args.rsp"},
+			},
+		},
+		{
+			"linux_wl_rsp_file",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"-Wl,@args.rsp"},
+			},
+		},
+		{
+			"linux_just_symbols_eq",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"--just-symbols=libc.a"},
+			},
+		},
+		{
+			"linux_just_symbols_pair",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"--just-symbols", "libc.a"},
+			},
+		},
+		{
+			"linux_desktop_script_flag",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"-T", "script.ld"},
+			},
+		},
+		{
+			"linux_desktop_wl_script_flag",
+			Config{
+				Target:     &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+				Output:     "a",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"-Wl,--script=script.ld"},
+			},
+		},
+		{
+			"embedded_rsp_file_rejected",
+			Config{
+				Target:     &target.Spec{GOOS: "none", GOARCH: "riscv32", Triple: "riscv32-unknown-none-elf", Libc: "none", Linker: "ld.lld"},
+				Output:     "fw.elf",
+				Inputs:     in,
+				CRTMode:    CRTNone,
+				ExtraFlags: []string{"@hidden.rsp"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := PlanLink(tc.cfg); err == nil {
+				t.Fatalf("PlanLink(%s): expected CRTNone bypass rejection error, got nil", tc.name)
+			}
+		})
+	}
+
+	// Embedded bare-metal board linker scripts (Target.LinkerScript and embedded
+	// Target.LDFlags -T) must remain allowed under CRTNone.
+	embSpec := &target.Spec{
+		GOOS:         "none",
+		GOARCH:       "riscv32",
+		Triple:       "riscv32-unknown-none-elf",
+		BuildTags:    []string{"baremetal"},
+		Libc:         "none",
+		Linker:       "ld.lld",
+		LinkerScript: "/opt/boards/qemu_rv32.ld",
+		LDFlags:      []string{"-T", "/opt/boards/memory.ld"},
+	}
+	if _, err := PlanLink(Config{
+		Target:  embSpec,
+		Tools:   &toolchain.NativeToolchain{Linker: "ld.lld"},
+		Output:  "fw.elf",
+		Inputs:  in,
+		CRTMode: CRTNone,
+	}); err != nil {
+		t.Fatalf("embedded CRTNone with board linker scripts must succeed, got: %v", err)
 	}
 }
 
@@ -182,6 +346,11 @@ func TestHasExternalCLibFlags(t *testing.T) {
 		{[]string{"/opt/obj/helper.o"}, true},
 		{[]string{"-l", "z"}, true},
 		{[]string{"/DEFAULTLIB:foo.lib"}, true},
+		{[]string{"@args.rsp"}, true},
+		{[]string{"-Wl,@args.rsp"}, true},
+		{[]string{"--just-symbols=libc.a"}, true},
+		{[]string{"--just-symbols", "libc.a"}, true},
+		{[]string{"-Wl,-rpath,@loader_path"}, false},
 		{[]string{"/OPT:REF", "/SUBSYSTEM:CONSOLE", "-Wl,--build-id=none"}, false},
 		{[]string{"-T", "/path/to/board.ld"}, false},
 	} {

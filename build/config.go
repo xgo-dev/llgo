@@ -20,10 +20,10 @@ const (
 	//      is configured without freestanding opt-outs; otherwise CRTNone.
 	//   5. Desktop executables (Darwin, Linux, Windows): CRTNone when freestanding
 	//      opt-outs apply (NoDefaultLibs, Target.Libc=="none", "freestanding" or
-	//      "baremetal" tags, or -nostdlib/-nodefaultlibs/-nostartfiles//NODEFAULTLIB);
+	//      "baremetal" tags, or -nostdlib, -nodefaultlibs, -nostartfiles, /NODEFAULTLIB);
 	//      otherwise CRTSystem. On Windows, CRTNone omits MSVC CRT libraries while
 	//      keeping Win32 OS import libraries unless opted out via NoDefaultLibs,
-	//      /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
+	//      bare /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
 	CRTAuto CRTMode = iota
 	// CRTSystem uses the target OS CRT startup and standard C library initialization.
 	CRTSystem

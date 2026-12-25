@@ -20,6 +20,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	}
 	if isSharedMode(cfg.BuildMode) {
 		direct = append(direct, "/DLL")
+	} else if cfg.BuildMode == BuildModeExe && crt == CRTNone && !hasWindowsEntryFlag(cfg) {
+		// Windows CRTNone omits MSVC CRT startup (mainCRTStartup), so lld-link
+		// requires an explicit entry point. Default to /ENTRY:main unless the
+		// target or user already supplied a custom /ENTRY: symbol.
+		direct = append(direct, "/ENTRY:main")
 	}
 	if cfg.FastLink {
 		direct = append(direct, "/OPT:REF", "/OPT:NOICF")
@@ -344,6 +349,9 @@ func needsWindowsMSVCDefaultLibs(cfg Config) bool {
 	return true
 }
 
+// isWindowsNoDefaultLibFlag matches bare /NODEFAULTLIB (or -nodefaultlib,
+// -nostdlib, -nodefaultlibs), which suppresses ALL default libraries. Selective
+// /NODEFAULTLIB:<lib> forms (suppressing only one named library) do not match.
 func isWindowsNoDefaultLibFlag(flag string) bool {
 	switch strings.ToLower(strings.TrimSpace(flag)) {
 	case "/nodefaultlib", "-nodefaultlib", "-nostdlib", "-nodefaultlibs":
@@ -351,4 +359,16 @@ func isWindowsNoDefaultLibFlag(flag string) bool {
 	default:
 		return false
 	}
+}
+
+func hasWindowsEntryFlag(cfg Config) bool {
+	isEntry := func(flag string) bool {
+		low := strings.ToLower(strings.TrimSpace(flag))
+		return low == "/entry" || low == "-entry" ||
+			strings.HasPrefix(low, "/entry:") || strings.HasPrefix(low, "-entry:")
+	}
+	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, isEntry) {
+		return true
+	}
+	return slices.ContainsFunc(cfg.ExtraFlags, isEntry)
 }

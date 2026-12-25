@@ -527,8 +527,9 @@ func main() {}
 	}
 }
 
-// TestE2E_CRTMode_CRTNoneGate verifies that CRTNone rejects CGo, sibling C
-// sources, and external C libraries at compile time with clear diagnostics.
+// TestE2E_CRTMode_CRTNoneGate verifies that CRTNone rejects CGo, external C
+// libraries (including -Wl,-lc and Target.LDFlags archives), and CGo in
+// c-archive builds at compile time with clear diagnostics.
 func TestE2E_CRTMode_CRTNoneGate(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))

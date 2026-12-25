@@ -260,23 +260,48 @@ func toLinkerWindowsCRT(s string) (linker.WindowsCRT, error) {
 	return linker.ParseWindowsCRT(norm)
 }
 
-// detectCInterop reports whether the build uses CGo or links external C
-// libraries/frameworks/archives requiring libc/CRT. Freestanding sibling .c
-// board-initialization files (without CGo or external C libraries) are allowed
-// under CRTNone.
+// detectCInterop reports whether the build uses CGo, sibling C/C++/ObjC sources
+// requiring host CRT/stdlib, or external C libraries/frameworks/archives/bypass
+// linker flags requiring libc/CRT. Freestanding sibling .c board-initialization
+// files (without CGo or external C libraries) and board linker scripts are
+// allowed under CRTNone ONLY on bare-metal/embedded targets.
 func detectCInterop(prepared *preparedBuild, cgoFrameworks, cgoLibs, extraLinkFlags []string) bool {
 	if len(cgoFrameworks) > 0 || len(cgoLibs) > 0 {
 		return true
 	}
+	if prepared == nil {
+		return linker.HasExternalCLibFlags(extraLinkFlags) || linker.HasLinkerScriptFlags(extraLinkFlags)
+	}
+	isEmbedded := prepared.spec != nil && prepared.spec.IsBareMetal()
 	for _, pkgPath := range prepared.reachableOrder {
 		if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.cgoMeta != nil {
 			return true
 		}
+		if node := prepared.nodeByPkg[pkgPath]; node != nil {
+			for _, nf := range node.NativeFiles {
+				switch strings.ToLower(filepath.Ext(nf)) {
+				case ".cc", ".cpp", ".cxx", ".m", ".mm":
+					return true
+				case ".c":
+					if !isEmbedded {
+						return true
+					}
+				}
+			}
+		}
 	}
-	if prepared != nil && prepared.spec != nil && linker.HasExternalCLibFlags(prepared.spec.LDFlags) {
+	if prepared.spec != nil {
+		if linker.HasExternalCLibFlags(prepared.spec.LDFlags) {
+			return true
+		}
+		if !isEmbedded && linker.HasLinkerScriptFlags(prepared.spec.LDFlags) {
+			return true
+		}
+	}
+	if linker.HasExternalCLibFlags(extraLinkFlags) {
 		return true
 	}
-	return linker.HasExternalCLibFlags(extraLinkFlags)
+	return !isEmbedded && linker.HasLinkerScriptFlags(extraLinkFlags)
 }
 
 func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {

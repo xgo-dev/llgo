@@ -20,6 +20,7 @@ const (
 	crtMutantWindowsAllowsMixedCRT
 	crtMutantWASISystemDropsCRT1
 	crtMutantTargetCRTModeIgnored
+	crtMutantTargetLibcIgnored
 )
 
 func (m crtModelMutant) String() string {
@@ -38,6 +39,8 @@ func (m crtModelMutant) String() string {
 		return "wasi_system_drops_crt1"
 	case crtMutantTargetCRTModeIgnored:
 		return "target_crt_mode_ignored"
+	case crtMutantTargetLibcIgnored:
+		return "target_libc_ignored"
 	default:
 		return fmt.Sprintf("mutant(%d)", uint8(m))
 	}
@@ -88,6 +91,12 @@ func buildMatrixConfig(st matrixState) Config {
 		switch st.variant {
 		case "clang":
 			cfg.Tools = &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"}
+		case "target_crt_none":
+			cfg.Target.CRTMode = "none"
+			cfg.Tools = &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"}
+		case "target_crt_system":
+			cfg.Target.CRTMode = "system"
+			cfg.Tools = &toolchain.NativeToolchain{Linker: "ld.lld"}
 		case "directLD_noCRT":
 			cfg.Tools = &toolchain.NativeToolchain{Linker: "ld.lld"}
 		case "directLD_withCRT":
@@ -211,6 +220,23 @@ func evalCRTState(st matrixState, mut crtModelMutant) crtEvalResult {
 			}
 		}
 	case crtMutantTargetCRTModeIgnored:
+		if st.targetOS == "linux" && st.variant == "target_crt_none" && st.crtMode == CRTAuto {
+			// Simulate bug: ignoring Target.CRTMode="none" when cfg.CRTMode==CRTAuto
+			// (falling back to desktop CRTSystem / CRTHostOwned and bypassing CRTNone checks).
+			noTargetCRT := *cfg.Target
+			noTargetCRT.CRTMode = ""
+			badCfg := cfg
+			badCfg.Target = &noTargetCRT
+			badCRT, _ := ResolveCRTMode(badCfg)
+			badPlan, badErr := PlanLink(badCfg)
+			return crtEvalResult{
+				effectiveCRT: badCRT,
+				emitMain:     emitMain,
+				plan:         badPlan,
+				err:          badErr,
+			}
+		}
+	case crtMutantTargetLibcIgnored:
 		if st.targetOS == "embedded" && st.variant == "picolibc" && st.crtMode == CRTAuto && st.buildMode == BuildModeExe {
 			// Simulate old bug: ignoring Target.Libc on embedded CRTAuto (forcing CRTNone + -nostdlib).
 			return crtEvalResult{
@@ -268,7 +294,7 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 				return fmt.Sprintf("invariant(b) violated: darwin clang CRTSystem emitted -nostdlib: %v", res.plan.Args)
 			}
 		case "linux":
-			if st.variant == "directLD_noCRT" {
+			if st.variant == "directLD_noCRT" || st.variant == "target_crt_system" {
 				if res.err == nil {
 					return fmt.Sprintf("invariant(b) violated: linux directLD without CRT objects succeeded in CRTSystem: %s (tool=%s args=%v)", st, res.plan.Tool, res.plan.Args)
 				}
@@ -277,7 +303,7 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 			if res.err != nil {
 				return fmt.Sprintf("invariant(b) violated: valid linux CRTSystem failed: %s: %v", st, res.err)
 			}
-			if st.variant == "clang" {
+			if st.variant == "clang" || st.variant == "target_crt_none" {
 				if !isClangDriver(res.plan.Tool) || slices.Contains(res.plan.Args, "-nostdlib") {
 					return fmt.Sprintf("invariant(b) violated: linux clang CRTSystem missing driver CRT: tool=%s args=%v", res.plan.Tool, res.plan.Args)
 				}
@@ -344,6 +370,18 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 		}
 	}
 
+	// Target.CRTMode must take precedence over CRTAuto defaults.
+	if st.targetOS == "linux" && st.variant == "target_crt_none" && st.crtMode == CRTAuto {
+		if res.effectiveCRT != CRTNone {
+			return fmt.Sprintf("invariant(f) violated: linux Target.CRTMode=none with CRTAuto resolved to %s, want none", res.effectiveCRT)
+		}
+	}
+	if st.targetOS == "linux" && st.variant == "target_crt_system" && st.crtMode == CRTAuto {
+		if res.effectiveCRT != CRTSystem {
+			return fmt.Sprintf("invariant(f) violated: linux Target.CRTMode=system with CRTAuto resolved to %s, want system", res.effectiveCRT)
+		}
+	}
+
 	// Embedded picolibc with CRTAuto exe must auto-resolve to CRTSystem (not CRTNone).
 	if st.targetOS == "embedded" && st.variant == "picolibc" && st.crtMode == CRTAuto && st.buildMode == BuildModeExe {
 		if res.effectiveCRT != CRTSystem {
@@ -352,7 +390,8 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 	}
 
 	// Windows desktop CRTNone (without /NODEFAULTLIB or NoDefaultLibs) must omit
-	// MSVC CRT libs while retaining Win32 OS import libs (kernel32.lib, bcrypt.lib).
+	// MSVC CRT libs while retaining Win32 OS import libs (kernel32.lib, bcrypt.lib),
+	// and Windows CRTNone executables must emit /ENTRY:main when no entry is given.
 	if st.targetOS == "windows" && res.effectiveCRT == CRTNone && st.buildMode != BuildModeCArchive && res.err == nil {
 		for _, forbid := range []string{"libcmt.lib", "libvcruntime.lib", "libucrt.lib", "msvcrt.lib", "vcruntime.lib", "ucrt.lib"} {
 			if slices.Contains(res.plan.DirectArgs, forbid) {
@@ -363,6 +402,9 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 			if !slices.Contains(res.plan.DirectArgs, want) {
 				return fmt.Sprintf("invariant(e) violated: windows CRTNone dropped Win32 import lib %s: %v", want, res.plan.DirectArgs)
 			}
+		}
+		if st.buildMode == BuildModeExe && !slices.Contains(res.plan.DirectArgs, "/ENTRY:main") {
+			return fmt.Sprintf("invariant(e) violated: windows CRTNone exe missing /ENTRY:main: %v", res.plan.DirectArgs)
 		}
 	}
 
@@ -385,6 +427,8 @@ func enumerateCRTMatrixStates() []matrixState {
 		{"darwin", "clang"},
 		{"darwin", "directLD"},
 		{"linux", "clang"},
+		{"linux", "target_crt_none"},
+		{"linux", "target_crt_system"},
 		{"linux", "directLD_noCRT"},
 		{"linux", "directLD_withCRT"},
 		{"windows", "msvc"},
@@ -426,12 +470,12 @@ func enumerateCRTMatrixStates() []matrixState {
 
 // TestFormalCRTModeMatrixAndMutants exhaustively verifies all CRT/linker
 // contract invariants across the full (TargetOS x Variant x BuildMode x
-// HasCInterop x CRTMode x WindowsCRT) Cartesian product and proves 5 negative
+// HasCInterop x CRTMode x WindowsCRT) Cartesian product and proves 7 negative
 // mutants are deterministically caught.
 func TestFormalCRTModeMatrixAndMutants(t *testing.T) {
 	states := enumerateCRTMatrixStates()
-	if len(states) < 300 {
-		t.Fatalf("expected >= 300 matrix states, got %d", len(states))
+	if len(states) < 400 {
+		t.Fatalf("expected >= 400 matrix states, got %d", len(states))
 	}
 
 	// 1. Production verification: 0 invariant violations across all states.
@@ -458,6 +502,7 @@ func TestFormalCRTModeMatrixAndMutants(t *testing.T) {
 		crtMutantWindowsAllowsMixedCRT,
 		crtMutantWASISystemDropsCRT1,
 		crtMutantTargetCRTModeIgnored,
+		crtMutantTargetLibcIgnored,
 	}
 	for _, mut := range mutants {
 		caught := 0
