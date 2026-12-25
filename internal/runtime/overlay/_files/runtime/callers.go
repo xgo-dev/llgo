@@ -2,8 +2,6 @@
 
 package runtime
 
-import "internal/runtime/atomic"
-
 // Stack unwinding and symbol resolution for Callers, Caller, CallersFrames,
 // FuncForPC, and Stack.
 
@@ -61,19 +59,15 @@ type pcCacheEntry struct {
 }
 
 var (
-	rtPCCacheLock uint32
+	rtPCCacheLock rtMutex
 	rtPCCache     [pcCacheSize]pcCacheEntry
 )
 
-func rtPCLock() {
-	for !atomic.Cas(&rtPCCacheLock, 0, 1) {
-		osYield()
-	}
-}
+//go:nosplit
+func rtPCLock() { rtPCCacheLock.lock() }
 
-func rtPCUnlock() {
-	atomic.StoreRel(&rtPCCacheLock, 0)
-}
+//go:nosplit
+func rtPCUnlock() { rtPCCacheLock.unlock() }
 
 func rtPCHash(pc uintptr) uintptr {
 	h := uint64(pc)

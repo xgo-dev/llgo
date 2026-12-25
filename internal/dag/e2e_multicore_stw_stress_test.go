@@ -269,3 +269,190 @@ func main() {
 		}
 	}
 }
+
+// TestE2E_Multicore_CoroswitchGCRootsAndFinalizerLockStress validates two P0
+// runtime fixes under real GOMAXPROCS=4 execution with aggressive STW GC:
+//  1. coroswitch (iter.Pull) anchors the caller's live shadow stack on
+//     (*g)(prevG).gcFrame so caller heap objects survive GC triggered inside
+//     the producer coroutine and by concurrent worker Ms.
+//  2. SetFinalizer and runtime.AddCleanup hold gcHeapLock around gcFindObject
+//     while other Ms concurrently grow the span directory (gcEnsureSpanIdxCap).
+func TestE2E_Multicore_CoroswitchGCRootsAndFinalizerLockStress(t *testing.T) {
+	spec, be := requireNativeToolchain(t)
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/corofinstress\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"fmt"
+	"iter"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+type sentinelNode struct {
+	tag   uint64
+	magic uint64
+	buf   [16]uint64
+	next  *sentinelNode
+}
+
+func makeSentinel(id uint64) *sentinelNode {
+	n := &sentinelNode{tag: id, magic: 0x5a5a5a5a00000000 ^ id}
+	for i := range n.buf {
+		n.buf[i] = id*31 + uint64(i)
+	}
+	return n
+}
+
+func verifySentinel(n *sentinelNode, id uint64) {
+	if n == nil || n.tag != id || n.magic != (0x5a5a5a5a00000000^id) {
+		panic(fmt.Sprintf("corrupted caller heap object across coroswitch: id=%d got=%+v", id, n))
+	}
+	for i := range n.buf {
+		if n.buf[i] != id*31+uint64(i) {
+			panic(fmt.Sprintf("corrupted payload word %d for id=%d", i, id))
+		}
+	}
+}
+
+func runCoroswitchGCRootsStress() int {
+	// Producer triggers GC and allocates fresh objects on every single yield,
+	// immediately overwriting any swept/unrooted memory from the caller's stack.
+	seq := func(yield func(int) bool) {
+		for i := 0; i < 120; i++ {
+			for g := 0; g < 8; g++ {
+				_ = make([]uint64, 64)
+			}
+			runtime.GC()
+			if !yield(i) {
+				return
+			}
+		}
+	}
+
+	next, stop := iter.Pull(seq)
+	defer stop()
+
+	// Caller holds newly allocated heap pointers ONLY in local variables
+	// across every coroswitch (next()) call.
+	a := makeSentinel(101)
+	b := makeSentinel(202)
+	b.next = makeSentinel(303)
+	sum := 0
+	for {
+		v, ok := next()
+		if !ok {
+			break
+		}
+		verifySentinel(a, 101)
+		verifySentinel(b, 202)
+		verifySentinel(b.next, 303)
+		// Allocate a fresh per-step caller object live across the next yield.
+		c := makeSentinel(uint64(1000 + v))
+		v2, ok2 := next()
+		verifySentinel(c, uint64(1000+v))
+		verifySentinel(a, 101)
+		verifySentinel(b, 202)
+		verifySentinel(b.next, 303)
+		sum += v
+		if !ok2 {
+			break
+		}
+		sum += v2
+	}
+	return sum
+}
+
+func runConcurrentFinalizerSpanGrowthStress() (int64, int64) {
+	var finFired atomic.Int64
+	var clnFired atomic.Int64
+	var stopSpam atomic.Bool
+	var wg sync.WaitGroup
+
+	// Concurrent span-directory churners (trigger gcRegisterSpan & gcEnsureSpanIdxCap).
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stopSpam.Load() {
+				s := make([]byte, 8192)
+				s[0] = 1
+				s[len(s)-1] = 2
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	// Concurrent SetFinalizer and AddCleanup registrants.
+	var regWG sync.WaitGroup
+	for w := 0; w < 2; w++ {
+		regWG.Add(1)
+		go func(id int) {
+			defer regWG.Done()
+			for i := 0; i < 40; i++ {
+				obj1 := new([8]uint64)
+				obj1[0] = uint64(id*100 + i)
+				runtime.SetFinalizer(obj1, func(p *[8]uint64) {
+					_ = p[0]
+					finFired.Add(1)
+				})
+				obj2 := new([8]uint64)
+				obj2[0] = uint64(id*100 + i)
+				runtime.AddCleanup(obj2, func(v int) {
+					_ = v
+					clnFired.Add(1)
+				}, i)
+				if i%10 == 0 {
+					runtime.GC()
+				}
+			}
+		}(w)
+	}
+	regWG.Wait()
+	stopSpam.Store(true)
+	wg.Wait()
+
+	for i := 0; i < 6; i++ {
+		runtime.GC()
+		runtime.Gosched()
+	}
+	return finFired.Load(), clnFired.Load()
+}
+
+func main() {
+	sum := runCoroswitchGCRootsStress()
+	fin, cln := runConcurrentFinalizerSpanGrowthStress()
+	if sum != 7140 {
+		panic(fmt.Sprintf("unexpected iter.Pull sum: %d", sum))
+	}
+	if fin == 0 || cln == 0 {
+		panic(fmt.Sprintf("expected finalizers & cleanups to fire, got fin=%d cln=%d", fin, cln))
+	}
+	fmt.Printf("PASS coro_gc_fin sum=%d fin_ok=1 cln_ok=1\n", sum)
+}
+`)
+
+	binPath := filepath.Join(t.TempDir(), "corofinstress")
+	if _, err := drv.Build(context.Background(), build.Config{
+		Dir:        modDir,
+		OutputPath: binPath,
+		Target:     spec,
+		OptLevel:   build.OptO2,
+		GCProfile:  "precise",
+		CoroMode:   "stackless",
+	}, "."); err != nil {
+		t.Fatalf("llgo build corofinstress: %v", err)
+	}
+
+	const want = "PASS coro_gc_fin sum=7140 fin_ok=1 cln_ok=1"
+	for run := 0; run < 3; run++ {
+		got := strings.TrimSpace(string(runMulticoreBinaryWithEnv(t, binPath, "GOMAXPROCS=4", "GOGC=0")))
+		if got != want {
+			t.Fatalf("run %d output mismatch:\ngot:  %q\nwant: %q", run, got, want)
+		}
+	}
+}

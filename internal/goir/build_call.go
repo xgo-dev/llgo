@@ -331,6 +331,9 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 					} else {
 						flags |= FlagCWrapSafe
 					}
+					if obj.IsNoEscape() || fl.b.funcPolicy[fn]&PolicyNoEscape != 0 {
+						flags |= FlagNoEscape
+					}
 					targetSym := ls.TargetSym
 					if ls.Origin == directive.LinkOriginStdcall {
 						targetSym = "stdcall." + targetSym
@@ -362,7 +365,11 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 				res, _ = fl.emitMemTuple(OpLLVMIntrinsic, 0, fl.b.internSym(name), 0, 0, resTIDs, pos, args...)
 				return res
 			case directive.LinkOriginLLGo, directive.LinkOriginLLGoInternal:
-				res, _ = fl.emitMemTuple(OpIntrinsic, int64(ls.Builtin), fl.b.internSym(ls.TargetSym), 0, 0, resTIDs, pos, args...)
+				var flags ValueFlags
+				if obj.IsNoEscape() || fl.b.funcPolicy[fn]&PolicyNoEscape != 0 {
+					flags |= FlagNoEscape
+				}
+				res, _ = fl.emitMemTuple(OpIntrinsic, int64(ls.Builtin), fl.b.internSym(ls.TargetSym), 0, flags, resTIDs, pos, args...)
 				return res
 			}
 		}

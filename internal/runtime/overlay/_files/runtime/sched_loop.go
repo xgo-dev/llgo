@@ -306,6 +306,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		}
 	}
 	if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
+		rtAtomicFence()
 		nextDeadline = rtNextTimerDeadlineNs()
 		var delayNs int64 = -1
 		if nextDeadline > 0 {

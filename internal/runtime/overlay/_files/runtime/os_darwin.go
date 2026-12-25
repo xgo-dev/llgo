@@ -46,6 +46,7 @@ var (
 	darwinSpawnTID  uintptr
 )
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinWrite C.write
 func darwinWrite(fd int32, p unsafe.Pointer, n uintptr) int
@@ -58,10 +59,12 @@ func darwinMmap(addr unsafe.Pointer, length uintptr, prot, flags, fd int32, offs
 //go:linkname darwinMunmap C.munmap
 func darwinMunmap(addr unsafe.Pointer, length uintptr) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinClockGettime C.clock_gettime
 func darwinClockGettime(clkID int32, tp *darwinTimespec) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinGetentropy C.getentropy
 func darwinGetentropy(buf unsafe.Pointer, buflen uintptr) int32
@@ -70,6 +73,7 @@ func darwinGetentropy(buf unsafe.Pointer, buflen uintptr) int32
 //go:linkname darwinExit C._exit
 func darwinExit(code int32)
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinNanosleep C.nanosleep
 func darwinNanosleep(req, rem *darwinTimespec) int32
@@ -90,6 +94,7 @@ func darwinSysconf(name int32) int64
 //go:linkname darwinKqueue C.kqueue
 func darwinKqueue() int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinKevent C.kevent
 func darwinKevent(kq int32, changelist unsafe.Pointer, nchanges int32, eventlist unsafe.Pointer, nevents int32, timeout *darwinTimespec) int32
@@ -98,10 +103,12 @@ func darwinKevent(kq int32, changelist unsafe.Pointer, nchanges int32, eventlist
 //go:linkname darwinErrnoPtr C.__error
 func darwinErrnoPtr() *int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinUlockWait C.__ulock_wait
 func darwinUlockWait(op uint32, addr unsafe.Pointer, value uint64, timeoutUS uint32) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinUlockWake C.__ulock_wake
 func darwinUlockWake(op uint32, addr unsafe.Pointer, wakeValue uint64) int32
@@ -211,6 +218,7 @@ func osYield() { darwinSchedYield() }
 //go:nosplit
 func osExit(code int32) { darwinExit(code) }
 
+//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) {
 	r := darwinFcntl(fd, cmd, arg)
 	if r < 0 {
@@ -226,6 +234,7 @@ func osPageSize() int {
 	return 16384
 }
 
+//go:nosplit
 func osNumCPU() int {
 	if v := darwinSysconf(darwinSCNProcessorsOn); v > 0 {
 		return int(v)
@@ -346,8 +355,12 @@ func darwinSyscallN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	entersyscall()
 	r1, r2, err = darwinSyscallRawN(fn, args...)
 	t := (*tlsState)(tlsPtr())
-	if t.m != nil && !rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-		exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+	if t.m != nil {
+		if rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+			t.m.activePanic = nil
+		} else {
+			exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+		}
 	}
 	return r1, r2, err
 }
@@ -371,8 +384,12 @@ func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
 	*pp = nil
 	r := f(a1, a2, a3, a4, a5, f1)
 	t := (*tlsState)(tlsPtr())
-	if t.m != nil && !rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-		exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+	if t.m != nil {
+		if rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+			t.m.activePanic = nil
+		} else {
+			exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+		}
 	}
 	return r
 }

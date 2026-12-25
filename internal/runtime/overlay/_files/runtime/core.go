@@ -153,7 +153,7 @@ var zeroVal [abi.ZeroValSize]byte
 var staticuint64s [256]uint64
 
 func init() {
-	for i := range staticuint64s {
+	for i := 0; i < len(staticuint64s); i++ {
 		staticuint64s[i] = uint64(i)
 	}
 }

@@ -246,6 +246,113 @@ func IsPureAddressCompareUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID
 	return true
 }
 
+// IsNoEscapeCallOnlyUintptr reports whether a ptr->uintptr OpConvert vid flows
+// exclusively through integer arithmetic into pure comparisons or arguments of
+// //go:noescape calls, foreign calls, or intrinsics without escaping to a
+// pointer reconstruction, store, escaping call, phi, return, or switch.
+func IsNoEscapeCallOnlyUintptr(p *Package, fn Func, vid ssa.ValueID, users [][]ssa.ValueID) bool {
+	if int(vid) >= len(users) {
+		return false
+	}
+	seen := make(map[ssa.ValueID]bool, 8)
+	queue := []ssa.ValueID{vid}
+	seen[vid] = true
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, uid := range users[cur] {
+			uv := fn.Value(uid)
+			switch uv.Op() {
+			case OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE:
+			case OpForeignCall, OpIntrinsic:
+				if !uv.HasFlag(FlagNoEscape) {
+					return false
+				}
+			case OpCall:
+				sym := uv.SymName()
+				if sym != "internal/abi.NoEscape" {
+					if p == nil {
+						return false
+					}
+					if callee := p.Func(sym); !callee.Valid() || callee.Policy()&PolicyNoEscape == 0 {
+						return false
+					}
+				}
+			case OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor, OpAndNot, OpShl, OpShr:
+				if !seen[uid] {
+					seen[uid] = true
+					queue = append(queue, uid)
+				}
+			case OpConvert:
+				rt := uv.Type()
+				if rt.IsTuple() && rt.NumTupleElems() > 0 {
+					rt = rt.TupleElem(0)
+				}
+				if !rt.Valid() || rt.HasPointers() || rt.Kind() == TypeUnsafePtr || rt.Kind() == TypePointer {
+					return false
+				}
+				if !seen[uid] {
+					seen[uid] = true
+					queue = append(queue, uid)
+				}
+			default:
+				return false
+			}
+		}
+	}
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		if blk.Kind() == BlockRet || blk.Kind() == BlockExit || blk.Kind() == BlockSwitch {
+			for ci := range blk.NumControls() {
+				if seen[blk.Control(ci)] {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func summarizeDeclEscape(f Func) LocalEscape {
+	sig := f.Sig()
+	nParams := min(sig.NumParams(), 64)
+	if nParams == 0 {
+		return LocalEscape{}
+	}
+	allMask := paramBitMask(nParams)
+	var le LocalEscape
+	if f.Policy()&PolicyNoEscape != 0 {
+		le.NoEscapeParamMask = allMask
+	}
+	if isReadOnlyNoEscapeDecl(f.Sym()) {
+		le.NoEscapeParamMask = allMask
+		le.ReadOnlyParamMask = allMask
+	}
+	// Mark non-pointer parameters as trivially non-escaping & read-only.
+	var nonPtrMask uint64
+	for i := range nParams {
+		if !sig.Param(i).HasPointers() {
+			nonPtrMask |= 1 << i
+		}
+	}
+	le.NoEscapeParamMask |= nonPtrMask
+	le.ReadOnlyParamMask |= nonPtrMask
+	if f.Policy()&PolicyUintptrEscapes != 0 {
+		le.NoEscapeParamMask = 0
+		le.ReadOnlyParamMask = 0
+	}
+	return le
+}
+
+func paramBitMask(n int) uint64 {
+	if n <= 0 {
+		return 0
+	}
+	if n >= 64 {
+		return ^uint64(0)
+	}
+	return (uint64(1) << n) - 1
+}
+
 func isExportedTypeName(name string) bool {
 	if name == "" {
 		return false

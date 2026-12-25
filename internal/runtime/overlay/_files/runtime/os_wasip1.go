@@ -11,12 +11,15 @@ type wasiIOVec struct {
 	len uint32
 }
 
+//go:noescape
 //go:wasmimport wasi_snapshot_preview1 fd_write
 func wasiFDWrite(fd uint32, iovs unsafe.Pointer, iovsLen uint32, nwritten *uint32) uint32
 
+//go:noescape
 //go:wasmimport wasi_snapshot_preview1 clock_time_get
 func wasiClockTimeGet(id uint32, precision uint64, outTime *uint64) uint32
 
+//go:noescape
 //go:wasmimport wasi_snapshot_preview1 random_get
 func wasiRandomGet(buf unsafe.Pointer, bufLen uint32) uint32
 
@@ -84,15 +87,22 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:nosplit
 func osSleepNs(ns int64) { _ = ns }
-func osYield()           { wasiSchedYield() }
+
+//go:nosplit
+func osYield() { wasiSchedYield() }
 
 //go:nosplit
 func osExit(code int32) { wasiProcExit(uint32(code)) }
 
+//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
-func osPageSize() int                           { return 65536 }
-func osNumCPU() int                             { return 1 }
+
+func osPageSize() int { return 65536 }
+
+//go:nosplit
+func osNumCPU() int { return 1 }
 
 //go:nosplit
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) { _, _, _ = addr, val, timeoutNs }

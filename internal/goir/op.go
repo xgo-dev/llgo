@@ -316,6 +316,7 @@ const (
 	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
 	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
 	FlagVolatile                          // Volatile MMIO load/store (//llgo:volatile, llgo.volatile*, runtime/volatile)
+	FlagNoEscape                          // Callee carries //go:noescape or #cgo noescape (args do not escape)
 )
 
 const (

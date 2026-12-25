@@ -51,15 +51,22 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:nosplit
 func osSleepNs(ns int64) { _ = ns }
-func osYield()           {}
+
+//go:nosplit
+func osYield() {}
 
 //go:nosplit
 func osExit(code int32) { _ = code }
 
+//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
-func osPageSize() int                           { return 4096 }
-func osNumCPU() int                             { return 1 }
+
+func osPageSize() int { return 4096 }
+
+//go:nosplit
+func osNumCPU() int { return 1 }
 
 //go:nosplit
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) { _, _, _ = addr, val, timeoutNs }

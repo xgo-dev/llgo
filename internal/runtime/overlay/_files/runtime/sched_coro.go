@@ -179,6 +179,13 @@ func coroswitch(c *coro) {
 	prevGC := t.gcFrame
 	prevSusp := t.suspFrame
 	prevActive := mp.activeLoop
+	var prevSavedGC *shadowFrame
+	if prevG != nil {
+		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
+		// any GC cycle triggered while c.gp runs still scans prevG's full stack.
+		prevSavedGC = (*g)(prevG).gcFrame
+		(*g)(prevG).gcFrame = prevGC
+	}
 
 	t.curG = unsafe.Pointer(c.gp)
 	t.gcFrame = c.gp.gcFrame
@@ -224,6 +231,9 @@ func coroswitch(c *coro) {
 	}
 
 	mp.activeLoop = prevActive
+	if prevG != nil {
+		(*g)(prevG).gcFrame = prevSavedGC
+	}
 	t.curG = prevG
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp

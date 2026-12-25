@@ -232,7 +232,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 							lazyUsers = goir.BuildValueUsers(fn)
 						}
 						if !goir.IsPureAddressCompareUintptr(fn, vid, lazyUsers) {
-							escapes[src.ID()] = true
+							if goir.IsNoEscapeCallOnlyUintptr(pkg, fn, vid, lazyUsers) {
+								mutated[src.ID()] = true
+							} else {
+								escapes[src.ID()] = true
+							}
 						}
 					} else if !isStringToBytes(v) {
 						addFlow(src.ID(), vid)
@@ -392,12 +396,24 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					addFlow(v.ArgID(0), vid)
 					continue
 				}
+				noEsc := v.HasFlag(goir.FlagNoEscape)
 				for ai := range v.NumArgs() {
-					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
+					if !noEsc {
+						escapes[v.ArgID(ai)] = true
+					}
 				}
 
-			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall,
+			case goir.OpForeignCall:
+				noEsc := v.HasFlag(goir.FlagNoEscape)
+				for ai := range v.NumArgs() {
+					mutated[v.ArgID(ai)] = true
+					if !noEsc {
+						escapes[v.ArgID(ai)] = true
+					}
+				}
+
+			case goir.OpCallIndirect, goir.OpPyCall,
 				goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true

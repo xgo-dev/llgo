@@ -210,3 +210,91 @@ func TestSummaryEscapeBytealgNoEscapeScalarCopyAndDeadFactory(t *testing.T) {
 		t.Fatalf("NewHasher ComputeInlineCost with dead branch = %d, expected small positive cost", cost)
 	}
 }
+
+func TestNoEscapeUintptrAndAtomicEscapeSummaries(t *testing.T) {
+	pkg := goir.NewPackage("example.com/noesc", 8, 8)
+	u32 := pkg.AddBasicType(goir.TypeUint32)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	ptrU32 := pkg.AddPointerType(u32)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	uintptrT := pkg.AddBasicType(goir.TypeUintptr)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+
+	// Decl: //go:noescape helper taking uintptr.
+	declSig := pkg.AddFuncType([]goir.TypeID{uintptrT}, nil, directive.CallConvGo, false)
+	fbDecl := pkg.NewFuncBuilder("example.com/noesc.NoEscDecl", declSig)
+	fbDecl.SetPolicy(goir.PolicyNoEscape)
+	pkg.AddFunc(fbDecl)
+	symDecl := pkg.InternSymbol("example.com/noesc.NoEscDecl")
+
+	escDeclSig := pkg.AddFuncType([]goir.TypeID{uintptrT}, nil, directive.CallConvGo, false)
+	pkg.NewFunc("example.com/noesc.EscDecl", escDeclSig)
+	symEscDecl := pkg.InternSymbol("example.com/noesc.EscDecl")
+
+	symSys := pkg.InternSymbol("llgo.syscall")
+	symCNoEsc := pkg.InternSymbol("c_noesc_fn")
+	symCEsc := pkg.InternSymbol("c_esc_fn")
+
+	// 1. Function passing ptr->uintptr through arithmetic + int convert into
+	// FlagNoEscape OpIntrinsic, FlagNoEscape OpForeignCall, and PolicyNoEscape OpCall:
+	// ALL 3 params must stay non-escaping!
+	_ = u32
+	_ = ptrU32
+	sigOK := pkg.AddFuncType([]goir.TypeID{uptr, uptr, uptr}, []goir.TypeID{boolT}, directive.CallConvGo, false)
+	fbOK := pkg.NewFuncBuilder("example.com/noesc.AllNoEscape", sigOK)
+	b0 := fbOK.NewBlock()
+	u0 := b0.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbOK.Param(0))
+	u0Add := b0.AddOp(goir.OpAdd, uintptrT, ssa.NoValue, 0, 0, 0, u0.ID(), b0.AddConstInt(uintptrT, 8).ID())
+	u0I64 := b0.AddOp(goir.OpConvert, i64, ssa.NoValue, 0, 0, i64, u0Add.ID())
+	res1, m1 := b0.AddMemOp(goir.OpIntrinsic, fbOK.InitMem(), 0, symSys, 0, []goir.TypeID{uintptrT}, u0I64.ID())
+	fbOK.Value(res1[0].ArgID(0)).SetFlags(goir.FlagNoEscape)
+	_, m2 := b0.AddMemOp(goir.OpForeignCall, m1.ID(), 0, symCNoEsc, 0, nil, fbOK.Param(1))
+	m2.SetFlags(goir.FlagNoEscape)
+	u2 := b0.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbOK.Param(2))
+	_, _ = b0.AddCall(m2.ID(), symDecl, nil, u2.ID())
+	cmp := b0.AddOp(goir.OpCmpNE, boolT, ssa.NoValue, 0, 0, 0, u0.ID(), b0.AddConstInt(uintptrT, 0).ID())
+	b0.Set(goir.Ret(cmp.ID()))
+	pkg.AddFunc(fbOK)
+
+	// 2. Negative cases: escaping foreign call, escaping syscall (no FlagNoEscape),
+	// escaping Policy=0 OpCall, ptr reconstruction, and returning uintptr.
+	sigBad := pkg.AddFuncType([]goir.TypeID{uptr, uptr, uptr, uptr, uptr}, []goir.TypeID{uintptrT}, directive.CallConvGo, false)
+	fbBad := pkg.NewFuncBuilder("example.com/noesc.EscapingCases", sigBad)
+	bb := fbBad.NewBlock()
+	_, bm1 := bb.AddMemOp(goir.OpForeignCall, fbBad.InitMem(), 0, symCEsc, 0, nil, fbBad.Param(0))
+	bu1 := bb.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbBad.Param(1))
+	_, bm2 := bb.AddMemOp(goir.OpIntrinsic, bm1.ID(), 0, symSys, 0, []goir.TypeID{uintptrT}, bu1.ID())
+	bu2 := bb.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbBad.Param(2))
+	_, _ = bb.AddCall(bm2.ID(), symEscDecl, nil, bu2.ID())
+	bu3 := bb.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbBad.Param(3))
+	_ = bb.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, bu3.ID())
+	bu4 := bb.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, fbBad.Param(4))
+	bb.Set(goir.Ret(bu4.ID()))
+	pkg.AddFunc(fbBad)
+
+	pkg.Freeze()
+	fOK := pkg.Func("example.com/noesc.AllNoEscape")
+	usersOK := goir.BuildValueUsers(fOK)
+	if !goir.IsNoEscapeCallOnlyUintptr(pkg, fOK, u0.ID(), usersOK) || !goir.IsNoEscapeCallOnlyUintptr(pkg, fOK, u2.ID(), usersOK) {
+		t.Fatal("expected IsNoEscapeCallOnlyUintptr=true for FlagNoEscape intrinsic and PolicyNoEscape call")
+	}
+	fBad := pkg.Func("example.com/noesc.EscapingCases")
+	usersBad := goir.BuildValueUsers(fBad)
+	for _, id := range []ssa.ValueID{bu1.ID(), bu2.ID(), bu3.ID(), bu4.ID()} {
+		if goir.IsNoEscapeCallOnlyUintptr(pkg, fBad, id, usersBad) {
+			t.Fatalf("expected IsNoEscapeCallOnlyUintptr=false for escaping value %s", id)
+		}
+	}
+
+	sum := goir.ComputeSummary(pkg)
+	bySym := make(map[string]goir.FuncSummary, len(sum.Funcs))
+	for _, fs := range sum.Funcs {
+		bySym[fs.Sym] = fs
+	}
+	if esc := bySym["example.com/noesc.AllNoEscape"].Escape; esc.NoEscapeParamMask != 0x07 {
+		t.Fatalf("AllNoEscape NoEscapeParamMask = %#x, want 0x07", esc.NoEscapeParamMask)
+	}
+	if esc := bySym["example.com/noesc.EscapingCases"].Escape; esc.NoEscapeParamMask != 0 {
+		t.Fatalf("EscapingCases NoEscapeParamMask = %#x, want 0", esc.NoEscapeParamMask)
+	}
+}

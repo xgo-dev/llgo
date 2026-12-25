@@ -268,8 +268,8 @@ func TestCallersAndEHDwarfReviewFixes(t *testing.T) {
 	if strings.Contains(callersSrc, `"goroutine 1 [running]:`) {
 		t.Fatal("callers.go Stack must not hardcode goroutine 1")
 	}
-	if !strings.Contains(callersSrc, `"internal/runtime/atomic"`) {
-		t.Fatal("callers.go must synchronize PC cache accesses with internal/runtime/atomic")
+	if !strings.Contains(callersSrc, "rtPCCacheLock rtMutex") {
+		t.Fatal("callers.go must synchronize PC cache accesses with rtMutex")
 	}
 	if strings.Contains(callersSrc, "rtPCNext") {
 		t.Fatal("callers.go must replace racy linear rtPCNext ring with O(1) memoized PC cache")

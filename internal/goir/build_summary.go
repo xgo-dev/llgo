@@ -296,10 +296,12 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 	switch sym {
 	case "runtime.GC", "runtime.rtRunGC", "runtime.gcCollect",
-		"runtime.gcAlloc", "runtime.gcAllocNoScan":
+		"runtime.gcAlloc", "runtime.gcAllocNoScan",
+		"runtime.SetFinalizer", "runtime.gcAddCleanup":
 		fs.LocalSafepoint = true
 	case "runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
-		"runtime.rtCallFuncVal0", "runtime.rtCallResume":
+		"runtime.rtCallFuncVal0", "runtime.rtCallResume",
+		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll":
 		fs.LocalSafepoint = true
 		fs.LocalMayPanic = true
 	}

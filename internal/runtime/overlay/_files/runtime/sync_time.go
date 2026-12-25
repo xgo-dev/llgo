@@ -594,6 +594,7 @@ func rtTimerNotifySched() {
 	if rtMultiM == 0 {
 		return
 	}
+	rtAtomicFence()
 	if rtAtomicLoad32(&rtNetpollOwner) != 0 {
 		netpollBreak()
 	}

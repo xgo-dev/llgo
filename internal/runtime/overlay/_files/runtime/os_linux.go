@@ -40,6 +40,7 @@ type linuxTimespec struct {
 
 var linuxBootTS linuxTimespec
 
+//go:noescape
 //go:linkname rawSyscall5 llgo.syscall
 func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
 
@@ -124,6 +125,7 @@ func osExit(code int32) {
 	rawSyscall5(sysNrExitGroup, uintptr(code), 0, 0, 0, 0)
 }
 
+//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) {
 	r := rawSyscall5(sysNrFcntl, uintptr(fd), uintptr(cmd), uintptr(arg), 0, 0)
 	if linuxSyscallErr(r) {
@@ -134,6 +136,7 @@ func osFcntl(fd, cmd, arg int32) (int32, int32) {
 
 func osPageSize() int { return 4096 }
 
+//go:nosplit
 func osNumCPU() int {
 	var mask [16]uint64
 	r := rawSyscall5(sysNrSchedGetaffinity, 0, unsafe.Sizeof(mask), uintptr(unsafe.Pointer(&mask[0])), 0, 0)

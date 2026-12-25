@@ -211,6 +211,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	}
 }
 
+//go:noinline
 //go:nosplit
 func rtInitMainThread() {
 	if gTLS.m != nil {
@@ -409,6 +410,7 @@ func rtWakeMainM() {
 		return
 	}
 	rtAtomicXadd32(&gMainM.parkFutex, 1)
+	rtAtomicFence()
 	st := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&gMainM.cState))))
 	if st == mCStateIdle || st == mCStateDetachedSTW {
 		osFutexWake(&gMainM.parkFutex, 1)
@@ -535,6 +537,7 @@ func rtWorkerLoop(mp *mState) {
 			seq := rtAtomicLoad32(&rtRetiredSeq)
 			rtAtomicXadd32(&rtRetiredWorkers, 1)
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+			rtAtomicFence()
 			rtNotifyMainIfAllIdle()
 			if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 				osFutexWait(&rtRetiredSeq, seq, -1)
@@ -585,6 +588,7 @@ func rtWorkerLoop(mp *mState) {
 
 		hasPollers := rtPollWaiterCount() > 0
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 1) {
+			rtAtomicFence()
 			nextDeadline := rtNextTimerDeadlineNs()
 			var delayNs int64 = -1
 			if nextDeadline > 0 {
@@ -595,7 +599,7 @@ func rtWorkerLoop(mp *mState) {
 					delayNs = nextDeadline - now
 				}
 			}
-			if rtPollWaiterCount() > 0 && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() && rtAtomicLoad32(&gcSTWRequested) == 0 {
+			if rtPollWaiterCount() > 0 && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 				netpollPoll(delayNs)
 			}
 			rtAtomicStore32(&rtNetpollOwner, 0)

@@ -462,3 +462,82 @@ func TestEscapeMultiBlockBytesToStringReadOnlyCallAndInterveningMutation(t *test
 		t.Fatal("UseBlockMutReject MUST NOT allow zero-copy FlagDStack across use-block store")
 	}
 }
+
+func TestNoEscapeForeignIntrinsicAndRuntimeNoSplitSuspendSkip(t *testing.T) {
+	pkg := goir.NewPackage("runtime", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	uintptrT := pkg.AddBasicType(goir.TypeUintptr)
+
+	symSys := pkg.InternSymbol("llgo.syscall")
+	symCNoEsc := pkg.InternSymbol("c_noesc_out")
+	symCEsc := pkg.InternSymbol("c_esc_out")
+	symSusp := pkg.InternSymbol("runtime.maySuspendCallee")
+	pkg.NewFunc("runtime.maySuspendCallee", pkg.AddFuncType(nil, nil, directive.CallConvGo, false))
+
+	// //go:nosplit runtime function allocating 3 locals:
+	//  - allocF passed to FlagNoEscape OpForeignCall -> stays OpAlloc (stack)
+	//  - allocS converted to uintptr & passed to FlagNoEscape OpIntrinsic -> stays OpAlloc (stack)
+	//  - allocE passed to escaping OpForeignCall (no FlagNoEscape) -> promoted to OpHeapAlloc
+	// Plus a call to a MaySuspend callee while allocF/allocS are live across it:
+	// PolicyNoSplit in package runtime must skip cross-suspend heap promotion!
+	sig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("runtime.noSplitLocalStack", sig)
+	fb.SetPolicy(goir.PolicyNoSplit)
+	b0 := fb.NewBlock()
+
+	af, m1 := b0.AddMemOp(goir.OpAlloc, fb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	allocFID := af[0].ArgID(0)
+	as, m2 := b0.AddMemOp(goir.OpAlloc, m1.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	allocSID := as[0].ArgID(0)
+	ae, m3 := b0.AddMemOp(goir.OpAlloc, m2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	allocEID := ae[0].ArgID(0)
+
+	pfU := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, af[0].ID())
+	_, m4 := b0.AddMemOp(goir.OpForeignCall, m3.ID(), 0, symCNoEsc, 0, nil, pfU.ID())
+	m4.SetFlags(goir.FlagNoEscape)
+
+	psU := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, as[0].ID())
+	psInt := b0.AddOp(goir.OpConvert, uintptrT, ssa.NoValue, 0, 0, uintptrT, psU.ID())
+	res5, m5 := b0.AddMemOp(goir.OpIntrinsic, m4.ID(), 0, symSys, 0, []goir.TypeID{uintptrT}, psInt.ID())
+	fb.Value(res5[0].ArgID(0)).SetFlags(goir.FlagNoEscape)
+
+	peU := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, ae[0].ID())
+	_, m6 := b0.AddMemOp(goir.OpForeignCall, m5.ID(), 0, symCEsc, 0, nil, peU.ID())
+
+	// Cross-suspend site while af and as remain live for loads below.
+	_, m7 := b0.AddCall(m6.ID(), symSusp, nil)
+	vf, m8 := b0.AddMemOp(goir.OpLoad, m7.ID(), 0, 0, 0, []goir.TypeID{i64}, af[0].ID())
+	vs, _ := b0.AddMemOp(goir.OpLoad, m8.ID(), 0, 0, 0, []goir.TypeID{i64}, as[0].ID())
+	sum := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, vf[0].ID(), vs[0].ID())
+	b0.Set(goir.Ret(sum.ID()))
+	pkg.AddFunc(fb)
+
+	pkg.Freeze()
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "runtime",
+		Funcs: []goir.FuncSummary{
+			{Sym: "runtime.noSplitLocalStack", IsRoot: true, DirectCalls: []string{"runtime.maySuspendCallee"}},
+			{Sym: "runtime.maySuspendCallee", LocalSuspend: true},
+		},
+	}}, ipa.PlanOptions{EntryID: "runtime"})
+
+	work := pkg.Derive()
+	if err := escape.Run(work, facts, escape.Options{}); err != nil {
+		t.Fatalf("escape.Run: %v", err)
+	}
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+	fn := work.Func("runtime.noSplitLocalStack")
+	if got := fn.Value(allocFID).Op(); got != goir.OpAlloc {
+		t.Fatalf("FlagNoEscape OpForeignCall alloc op = %v, want OpAlloc", got)
+	}
+	if got := fn.Value(allocSID).Op(); got != goir.OpAlloc {
+		t.Fatalf("FlagNoEscape OpIntrinsic uintptr alloc op = %v, want OpAlloc", got)
+	}
+	if got := fn.Value(allocEID).Op(); got != goir.OpHeapAlloc {
+		t.Fatalf("escaping OpForeignCall alloc op = %v, want OpHeapAlloc", got)
+	}
+}
