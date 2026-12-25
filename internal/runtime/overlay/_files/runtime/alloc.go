@@ -4,15 +4,17 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go memory allocator entrypoints, O(1) size-classed coroutine frame
-// (cframe) reuse pool, and low-level byte primitives backed directly by
-// osAllocPages / osFreePages (zero libc malloc/calloc/free dependency).
+// Pure-Go memory allocator entrypoints, unified O(1) per-M lock-free
+// size-classed coroutine frame (cframe) reuse pool, and low-level byte
+// primitives backed directly by osAllocPages / osFreePages (zero libc
+// malloc/calloc/free dependency).
 
 const (
-	cframeMagicPool    uint32  = 0x4346524D // "CFRM"
-	cframeMagicLarge   uint32  = 0x43464C47 // "CFLG"
-	cframeHdrSize      uintptr = 16
-	cframeLargeHdrSize uintptr = 32
+	cframeMagicPool    uint32  = 0x4346524D // "CFRM" (live pool frame)
+	cframeMagicLarge   uint32  = 0x43464C47 // "CFLG" (live oversized frame)
+	cframeMagicFree    uint32  = 0x43464652 // "CFFR" (free pool frame; guards double-free)
+	cframeHdrSize      uintptr = 16         // 16B on both 32-bit and 64-bit targets
+	cframeLargeHdrSize uintptr = 48         // 32B cframeLargeNode prefix + 16B cframeHeader (16B aligned)
 	cframeSlabSize     uintptr = 16384
 	cframeSlabShift    uintptr = 14
 	cframeSlabCacheLen         = 512 // O(1) direct-mapped slab cache covering 8 MiB of cframe slabs
@@ -20,15 +22,20 @@ const (
 	cframeMinPayload   uintptr = 32
 	cframeMaxPayload   uintptr = 4096
 	cframeNumClasses           = 8 // 32, 64, 128, 256, 512, 1024, 2048, 4096 B
-	cframeCacheCap             = 32
+	cframeCacheCap             = 64
+	cframeCacheBatch           = 32
 )
 
 // cframeHeader sits strictly at offset -cframeHdrSize (16 bytes) before every
-// pointer returned by coroAllocFrame.
+// coroutine frame returned by coroAllocFrame / coroPoolAlloc. Keeps exact 16B
+// alignment on both 32-bit and 64-bit targets while storing the parent link
+// for O(1) activeFrame cursor unwinds with zero change to CoroFrameHeader ABI.
 type cframeHeader struct {
-	magic uint32
-	class uint32
-	size  uintptr
+	magic  uint32
+	class  uint8
+	flags  uint8
+	_      uint16
+	parent unsafe.Pointer
 }
 
 // cframeSlab is an unmanaged OS page slab carved into fixed-size cframe blocks.
@@ -40,26 +47,30 @@ type cframeSlab struct {
 }
 
 // cframeLargeNode prefixes oversized (>4096 B) coroutine frames allocated via
-// dedicated osAllocPages mappings. cframeHeader sits at offset +16 inside the
-// 32-byte prefix so frame - 16 always points to cframeHeader.
+// dedicated osAllocPages mappings. cframeHeader sits at offset +32 inside the
+// 48-byte prefix so frame - 16 always points to cframeHeader.
 type cframeLargeNode struct {
-	prev *cframeLargeNode
-	next *cframeLargeNode
+	prev  *cframeLargeNode
+	next  *cframeLargeNode
+	total uintptr
 }
 
 var (
-	cframeLock       rtMutex
-	cframeFree       [cframeNumClasses]unsafe.Pointer
-	cframeFreeCount  [cframeNumClasses]uint64
-	cframeSlabs      *cframeSlab
-	cframeCurSlab    *cframeSlab
-	cframeSlabCache  [cframeSlabCacheLen]*cframeSlab
-	cframeLargeHead  *cframeLargeNode
-	cframeMinAddr    uintptr
-	cframeMaxAddr    uintptr
-	cframeInUseCount uint64
-	cframeReusedCnt  uint64
-	cframeOSBytes    uint64
+	cframeLock         rtMutex
+	cframeFree         [cframeNumClasses]unsafe.Pointer
+	cframeFreeCount    [cframeNumClasses]uint64
+	cframeSlabs        *cframeSlab
+	cframeCurSlab      *cframeSlab
+	cframeSlabCache    [cframeSlabCacheLen]*cframeSlab
+	cframeLargeHead    *cframeLargeNode
+	cframeMinAddr      uintptr
+	cframeMaxAddr      uintptr
+	cframeInUseCount   uint64
+	cframeAllocCnt     uint64
+	cframeFreeTotalCnt uint64
+	cframeReusedCnt    uint64
+	cframeSlabCount    uint64
+	cframeOSBytes      uint64
 )
 
 //go:nosplit
@@ -109,6 +120,34 @@ func gcAlloc(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
 //go:nosplit
 func gcAllocNoScan(size uintptr) unsafe.Pointer {
 	return gcAllocObject(size, true)
+}
+
+//go:nosplit
+func cframeHasHeader() bool {
+	return true
+}
+
+//go:nosplit
+func cframeSetParent(frame, parent unsafe.Pointer) {
+	if frame == nil {
+		return
+	}
+	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+	if hdr.magic == cframeMagicPool || hdr.magic == cframeMagicLarge {
+		hdr.parent = parent
+	}
+}
+
+//go:nosplit
+func cframeGetParent(frame unsafe.Pointer) unsafe.Pointer {
+	if frame == nil {
+		return nil
+	}
+	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+	if hdr.magic == cframeMagicPool || hdr.magic == cframeMagicLarge {
+		return hdr.parent
+	}
+	return nil
 }
 
 //go:nosplit
@@ -174,6 +213,7 @@ func cframeCarveSlab(blockBytes uintptr) unsafe.Pointer {
 		cframeCurSlab = slab
 		cframeSlabCache[(start>>cframeSlabShift)&(cframeSlabCacheLen-1)] = slab
 		cframeSlabCache[((limit-1)>>cframeSlabShift)&(cframeSlabCacheLen-1)] = slab
+		cframeSlabCount++
 		cframeOSBytes += uint64(cframeSlabSize)
 		cframeTrackRange(start, limit)
 	}
@@ -196,32 +236,66 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 				mp.cframeCache[cls] = next
 				*(*unsafe.Pointer)(head) = nil
 				mp.cframeCacheCnt[cls]--
+				mp.cframeAllocs++
+				mp.cframeReuses++
+				(*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize))).magic = cframeMagicPool
 				return head
 			}
 		}
-		cframeLock.lock()
-		if head := cframeFree[cls]; head != nil {
-			next := *(*unsafe.Pointer)(head)
-			cframeFree[cls] = next
-			*(*unsafe.Pointer)(head) = nil
-			cframeFreeCount[cls]--
-			cframeInUseCount++
-			cframeReusedCnt++
-			cframeLock.unlock()
-			return head
-		}
-		payload := cframeClassPayload(cls)
-		blk := cframeCarveSlab(cframeHdrSize + payload)
-		hdr := (*cframeHeader)(blk)
-		hdr.magic = cframeMagicPool
-		hdr.class = uint32(cls)
-		hdr.size = payload
-		cframeInUseCount++
-		cframeLock.unlock()
-		return unsafe.Add(blk, cframeHdrSize)
+		return coroAllocFrameSlow(mp, cls)
 	}
+	return coroAllocFrameLarge(size)
+}
 
-	// Oversized coroutine frame (> 4096 B): dedicated OS page mapping.
+//go:noinline
+//go:nosplit
+func coroAllocFrameSlow(mp *mState, cls int) unsafe.Pointer {
+	cframeLock.lock()
+	if head := cframeFree[cls]; head != nil {
+		next := *(*unsafe.Pointer)(head)
+		cframeFree[cls] = next
+		*(*unsafe.Pointer)(head) = nil
+		cframeFreeCount[cls]--
+		cframeInUseCount++
+		cframeAllocCnt++
+		cframeReusedCnt++
+		// Batch-refill per-M cache to amortize cframeLock across future allocs.
+		if mp != nil {
+			for i := 1; i < cframeCacheBatch && cframeFree[cls] != nil && mp.cframeCacheCnt[cls] < cframeCacheCap; i++ {
+				node := cframeFree[cls]
+				cframeFree[cls] = *(*unsafe.Pointer)(node)
+				cframeFreeCount[cls]--
+				*(*unsafe.Pointer)(node) = mp.cframeCache[cls]
+				mp.cframeCache[cls] = node
+				mp.cframeCacheCnt[cls]++
+				cframeInUseCount++
+			}
+		}
+		cframeLock.unlock()
+		hdr := (*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize)))
+		hdr.magic = cframeMagicPool
+		hdr.flags = 0
+		hdr.parent = nil
+		return head
+	}
+	payload := cframeClassPayload(cls)
+	blk := cframeCarveSlab(cframeHdrSize + payload)
+	hdr := (*cframeHeader)(blk)
+	hdr.magic = cframeMagicPool
+	hdr.class = uint8(cls)
+	hdr.flags = 0
+	hdr.parent = nil
+	cframeInUseCount++
+	cframeAllocCnt++
+	cframeLock.unlock()
+	frame := unsafe.Add(blk, cframeHdrSize)
+	memclrNoHeapPointers(frame, payload)
+	return frame
+}
+
+//go:noinline
+//go:nosplit
+func coroAllocFrameLarge(size uintptr) unsafe.Pointer {
 	if size > (^uintptr(0))-cframeLargeHdrSize {
 		rtOOM()
 	}
@@ -237,6 +311,7 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 	node := (*cframeLargeNode)(raw)
 	node.prev = nil
 	node.next = cframeLargeHead
+	node.total = total
 	if cframeLargeHead != nil {
 		cframeLargeHead.prev = node
 	}
@@ -244,15 +319,19 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 
 	hdr := (*cframeHeader)(unsafe.Add(raw, cframeLargeHdrSize-cframeHdrSize))
 	hdr.magic = cframeMagicLarge
-	hdr.class = 0
-	hdr.size = total
+	hdr.class = 0xFF
+	hdr.flags = 0
+	hdr.parent = nil
 
 	start := uintptr(raw)
 	cframeTrackRange(start, start+total)
 	cframeInUseCount++
+	cframeAllocCnt++
 	cframeOSBytes += uint64(total)
 	cframeLock.unlock()
-	return unsafe.Add(raw, cframeLargeHdrSize)
+	frame := unsafe.Add(raw, cframeLargeHdrSize)
+	memclrNoHeapPointers(frame, total-cframeLargeHdrSize)
+	return frame
 }
 
 //go:nosplit
@@ -260,78 +339,171 @@ func coroFreeFrame(frame unsafe.Pointer) {
 	if frame == nil {
 		return
 	}
-	// Check the leaf cframe chunk pool FIRST so leaf frames whose addresses
-	// fall between two cframeSlabs are always freed cleanly without reading
-	// frame - cframeHdrSize out of bounds.
-	if cframePoolLookupSize(frame) > 0 {
-		coroPoolFree(frame)
-		return
-	}
-	cframeLock.lock()
-	if cframeMinAddr == 0 {
-		cframeLock.unlock()
-		return
-	}
-	addr := uintptr(frame)
-	if addr < cframeMinAddr+cframeHdrSize || addr >= cframeMaxAddr {
-		cframeLock.unlock()
-		return
-	}
-	if cframeLookupSizeLocked(frame) == 0 {
-		cframeLock.unlock()
-		return
-	}
 	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-	if hdr.magic == cframeMagicPool && hdr.class < cframeNumClasses {
+	magic := hdr.magic
+	if magic == cframeMagicPool {
 		cls := int(hdr.class)
+		if cls >= cframeNumClasses {
+			return
+		}
+		hdr.magic = cframeMagicFree
+		hdr.flags = 0
+		hdr.parent = nil
 		payload := cframeClassPayload(cls)
+		memclrNoHeapPointers(frame, payload)
 		mp := gTLS.m
-		if mp != nil && mp.cframeCacheCnt[cls] < cframeCacheCap {
-			cframeLock.unlock()
-			memclrNoHeapPointers(frame, payload)
+		if mp != nil {
 			*(*unsafe.Pointer)(frame) = mp.cframeCache[cls]
 			mp.cframeCache[cls] = frame
 			mp.cframeCacheCnt[cls]++
+			mp.cframeFrees++
+			if mp.cframeCacheCnt[cls] >= cframeCacheCap {
+				coroFreeFrameSpill(mp, cls)
+			}
 			return
 		}
-		memclrNoHeapPointers(frame, payload)
-		*(*unsafe.Pointer)(frame) = cframeFree[cls]
-		cframeFree[cls] = frame
-		cframeFreeCount[cls]++
-		if cframeInUseCount > 0 {
-			cframeInUseCount--
-		}
-		cframeLock.unlock()
+		coroFreeFrameCentral(frame, cls)
 		return
 	}
-	if hdr.magic == cframeMagicLarge {
-		total := hdr.size
-		node := (*cframeLargeNode)(unsafe.Add(frame, -int(cframeLargeHdrSize)))
-		if node.prev != nil {
-			node.prev.next = node.next
-		} else {
-			cframeLargeHead = node.next
+	if magic == cframeMagicLarge {
+		coroFreeFrameLarge(frame)
+	}
+}
+
+//go:noinline
+//go:nosplit
+func coroFreeFrameSpill(mp *mState, cls int) {
+	var head, tail unsafe.Pointer
+	var n uint64
+	for n < cframeCacheBatch && mp.cframeCache[cls] != nil {
+		node := mp.cframeCache[cls]
+		mp.cframeCache[cls] = *(*unsafe.Pointer)(node)
+		mp.cframeCacheCnt[cls]--
+		*(*unsafe.Pointer)(node) = head
+		if tail == nil {
+			tail = node
 		}
-		if node.next != nil {
-			node.next.prev = node.prev
-		}
-		if cframeInUseCount > 0 {
-			cframeInUseCount--
-		}
-		if cframeOSBytes >= uint64(total) {
-			cframeOSBytes -= uint64(total)
-		} else {
-			cframeOSBytes = 0
-		}
-		cframeLock.unlock()
-		osFreePages(unsafe.Pointer(node), total)
+		head = node
+		n++
+	}
+	if head == nil {
 		return
+	}
+	cframeLock.lock()
+	*(*unsafe.Pointer)(tail) = cframeFree[cls]
+	cframeFree[cls] = head
+	cframeFreeCount[cls] += n
+	if cframeInUseCount >= n {
+		cframeInUseCount -= n
+	} else {
+		cframeInUseCount = 0
+	}
+	cframeLock.unlock()
+}
+
+//go:noinline
+//go:nosplit
+func coroFreeFrameCentral(frame unsafe.Pointer, cls int) {
+	cframeLock.lock()
+	*(*unsafe.Pointer)(frame) = cframeFree[cls]
+	cframeFree[cls] = frame
+	cframeFreeCount[cls]++
+	cframeFreeTotalCnt++
+	if cframeInUseCount > 0 {
+		cframeInUseCount--
+	}
+	cframeLock.unlock()
+}
+
+//go:noinline
+//go:nosplit
+func coroFreeFrameLarge(frame unsafe.Pointer) {
+	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+	if hdr.magic != cframeMagicLarge {
+		return
+	}
+	hdr.magic = 0
+	hdr.flags = 0
+	hdr.parent = nil
+	node := (*cframeLargeNode)(unsafe.Add(frame, -int(cframeLargeHdrSize)))
+	cframeLock.lock()
+	total := node.total
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		cframeLargeHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+	cframeFreeTotalCnt++
+	if cframeInUseCount > 0 {
+		cframeInUseCount--
+	}
+	if cframeOSBytes >= uint64(total) {
+		cframeOSBytes -= uint64(total)
+	} else {
+		cframeOSBytes = 0
+	}
+	cframeLock.unlock()
+	if total > 0 {
+		osFreePages(unsafe.Pointer(node), total)
+	}
+}
+
+// rtFlushMCFrameCache returns all cached cframes on mp back to the central
+// free lists when mp retires (dynamic GOMAXPROCS shrink) or a foreign thread
+// detaches so zero frames are stranded in inactive caches.
+//
+//go:nosplit
+func rtFlushMCFrameCache(mp *mState) {
+	if mp == nil {
+		return
+	}
+	any := false
+	for cls := 0; cls < cframeNumClasses; cls++ {
+		if mp.cframeCache[cls] != nil {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return
+	}
+	cframeLock.lock()
+	for cls := 0; cls < cframeNumClasses; cls++ {
+		head := mp.cframeCache[cls]
+		if head == nil {
+			continue
+		}
+		tail := head
+		var n uint64 = 1
+		for {
+			next := *(*unsafe.Pointer)(tail)
+			if next == nil {
+				break
+			}
+			tail = next
+			n++
+		}
+		mp.cframeCache[cls] = nil
+		mp.cframeCacheCnt[cls] = 0
+		*(*unsafe.Pointer)(tail) = cframeFree[cls]
+		cframeFree[cls] = head
+		cframeFreeCount[cls] += n
+		if cframeInUseCount >= n {
+			cframeInUseCount -= n
+		} else {
+			cframeInUseCount = 0
+		}
 	}
 	cframeLock.unlock()
 }
 
 // cframeLookupSize returns the payload byte size of frame if it was allocated
-// by coroAllocFrame, or 0 otherwise. Safe to call on arbitrary pointers.
+// by coroAllocFrame / coroPoolAlloc, or 0 otherwise. Safe on arbitrary pointers.
 //
 //go:nosplit
 func cframeLookupSize(frame unsafe.Pointer) uintptr {
@@ -356,14 +528,13 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 	if addr < cframeMinAddr || addr >= cframeMaxAddr {
 		return 0
 	}
-	// Fast path: O(1) direct-mapped slab cache lookup.
 	slot := (addr >> cframeSlabShift) & (cframeSlabCacheLen - 1)
 	if s := cframeSlabCache[slot]; s != nil {
 		minPayload := uintptr(s.base) + cframeSlabHdrSize + cframeHdrSize
 		if addr >= minPayload && addr < s.limit {
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-			if hdr.magic == cframeMagicPool {
-				return hdr.size
+			if hdr.magic == cframeMagicPool && hdr.class < cframeNumClasses {
+				return cframeClassPayload(int(hdr.class))
 			}
 			return 0
 		}
@@ -373,8 +544,8 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 		if addr >= minPayload && addr < s.limit {
 			cframeSlabCache[slot] = s
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-			if hdr.magic == cframeMagicPool {
-				return hdr.size
+			if hdr.magic == cframeMagicPool && hdr.class < cframeNumClasses {
+				return cframeClassPayload(int(hdr.class))
 			}
 			return 0
 		}
@@ -383,8 +554,8 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 		payload := unsafe.Add(unsafe.Pointer(n), cframeLargeHdrSize)
 		if payload == frame {
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-			if hdr.magic == cframeMagicLarge && hdr.size > cframeLargeHdrSize {
-				return hdr.size - cframeLargeHdrSize
+			if hdr.magic == cframeMagicLarge && n.total > cframeLargeHdrSize {
+				return n.total - cframeLargeHdrSize
 			}
 			return 0
 		}
@@ -395,11 +566,12 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 //go:nosplit
 func rtReadCFrameStats(inUse, freeSlots, reused, osBytes *uint64) {
 	cframeLock.lock()
-	var cached uint64
+	var cached, mReuses uint64
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		for i := 0; i < cframeNumClasses; i++ {
 			cached += uint64(mp.cframeCacheCnt[i])
 		}
+		mReuses += mp.cframeReuses
 	}
 	if inUse != nil {
 		if cframeInUseCount >= cached {
@@ -416,7 +588,7 @@ func rtReadCFrameStats(inUse, freeSlots, reused, osBytes *uint64) {
 		*freeSlots = total
 	}
 	if reused != nil {
-		*reused = cframeReusedCnt
+		*reused = cframeReusedCnt + mReuses
 	}
 	if osBytes != nil {
 		*osBytes = cframeOSBytes
@@ -442,7 +614,6 @@ func memmove(to, from unsafe.Pointer, n uintptr) {
 		}
 		return
 	}
-	// Overlapping backward copy: word-at-a-time with byte tail.
 	rem := n
 	for rem >= wordSize {
 		rem -= wordSize

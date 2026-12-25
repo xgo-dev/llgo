@@ -53,7 +53,7 @@ type llgoUnwindException struct {
 	curDepth         uint32
 	targetDepth      uint32
 	atOutermost      uint32
-	_pad             uint32
+	coroPause        uint32
 }
 
 // llgoEHSlot fits strictly inside Stage 6's 64-byte stack-allocated eh_slot.
@@ -463,6 +463,15 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		return true
 	}
 
+	// Non-root panic/Goexit paused by rtStepGResume: keep e in gInFlightPanic.
+	if e != nil && e.coroPause != 0 {
+		e.coroPause = 0
+		if savedGoexit != nil && savedGoexit != e {
+			ehUnlinkInFlight(savedGoexit)
+		}
+		return true
+	}
+
 	if e != nil && e.isGoexit != 0 {
 		if savedGoexit != nil && savedGoexit != e {
 			ehUnlinkInFlight(savedGoexit)
@@ -535,6 +544,55 @@ func ehCatchGoexit() {
 		ehUnlinkInFlight(ex)
 		ehPrintUncaughtAndExit(ex)
 	}
+}
+
+// ehCatchStepResume pauses non-root exceptions for parent-chain unwind;
+// at gp.rootFrame it matches ehCatchGoexit identically.
+//
+//go:nosplit
+func ehCatchStepResume() {
+	ex := gActivePanic
+	if ex == nil {
+		return
+	}
+	if mp := gTLS.m; mp != nil && !mp.scratchResumeIsRoot {
+		ex.coroPause = 1
+		mp.pendingUnwindEx = unsafe.Pointer(ex)
+		mp.scratchResumeStatus = coroUnwind
+		return
+	}
+	ehCatchGoexit()
+}
+
+// ehRethrow re-raises a paused exception inside an ancestor $resume frame
+// without re-linking it into gInFlightPanic.
+//
+//go:nosplit
+func ehRethrow(exRaw unsafe.Pointer) {
+	ex := (*llgoUnwindException)(exRaw)
+	if ex == nil {
+		return
+	}
+	ex.private1, ex.private2, ex.coroPause = 0, 0, 0
+	ex.atOutermost, ex.curDepth, ex.targetDepth, ex.phase1Pass = 0, 0, 0, 0
+	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
+	ehUnlinkInFlight(ex)
+	ehPrintUncaughtAndExit(ex)
+}
+
+// ehFinishOrCrashUnwind finalizes a paused exception at a defer-free root.
+//
+//go:nosplit
+func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) {
+	ex := (*llgoUnwindException)(exRaw)
+	if ex == nil {
+		return
+	}
+	ehUnlinkInFlight(ex)
+	if ex.isGoexit != 0 {
+		return
+	}
+	ehPrintUncaughtAndExit(ex)
 }
 
 //go:nosplit

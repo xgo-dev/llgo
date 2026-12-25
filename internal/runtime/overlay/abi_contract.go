@@ -18,6 +18,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "coroAllocFrame", Category: "coro_tls"},
 		{Name: "coroFreeFrame", Category: "coro_tls"},
 		{Name: "coroSuspend", Category: "coro_tls"},
+		{Name: "rtWrapRecoveredSuspend", Category: "coro_tls"},
 		{Name: "newproc", Category: "coro_tls"},
 		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},

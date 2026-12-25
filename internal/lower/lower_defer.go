@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -303,9 +305,40 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	bResume := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(afterDrain, lir.BlockIf, []ssa.ValueID{recovered}, []ssa.BlockID{bRecRet, bResume})
 
+	// When a coroutine $resume recovers from a panic, its caller's non-pointer
+	// transient retSlot may be uninitialized (entry memset elided), so zero
+	// *retOut (if non-nil) before returning CoroDone (0).
+	if fl.isResumeFn && fl.resumeRetOutLIR != ssa.NoValue {
+		if retSz := fl.resumeOrigResultBytes(); retSz > 0 {
+			nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			hasOut := fl.lirFn.AddValue(bRecRet, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", fl.resumeRetOutLIR, nilPtr)
+			bZeroOut := fl.lirFn.AddBlock()
+			bRetDone := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(bRecRet, lir.BlockIf, []ssa.ValueID{hasOut}, []ssa.BlockID{bZeroOut, bRetDone})
+			zeroB := fl.lirFn.AddValue(bZeroOut, lir.OpConstInt, fl.tl.i8T, 0, "")
+			sz := fl.lirFn.AddValue(bZeroOut, lir.OpConstInt, fl.tl.wordT, retSz, "")
+			_ = fl.lirFn.AddValue(bZeroOut, lir.OpMemset, fl.tl.voidT, 1, "", fl.resumeRetOutLIR, zeroB, sz)
+			fl.lirFn.SetBlock(bZeroOut, lir.BlockPlain, nil, []ssa.BlockID{bRetDone})
+			bRecRet = bRetDone
+		}
+	}
+
 	// Recovered return path: preserve live named return slots when present,
 	// falling back to zero-initialization only for results without a live slot.
 	sig := fl.goFn.Sig()
+	// If a defer inside a suspending non-void function suspended after recover(),
+	// wrap gTLS.suspFrame in rtZeroAfterChildResume so the suspending caller's
+	// elided-memset transient retSlot is zeroed when the defer completes.
+	if !fl.isResumeFn && !fl.isResumeUnwindFn && fl.pl.pkg.PkgPath() != "runtime" {
+		if retSz := sigResultPayloadBytes(sig); retSz > 0 && retSz <= 65535 {
+			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
+			if hasCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
+				szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
+				wrapCall := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.voidT, 0, "runtime.rtWrapRecoveredSuspend", szVal)
+				fl.lirFn.Value(wrapCall).AddFlags(lir.FlagNoUnwind)
+			}
+		}
+	}
 	if fl.lsig.hasSRet {
 		for i := range sig.NumResults() {
 			rt := sig.Result(i)
@@ -361,4 +394,36 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	_ = fl.lirFn.AddValue(bResume, lir.OpResume, fl.tl.voidT, 0, "", finalEx)
 	fl.lirFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)
 	return nil
+}
+
+// resumeOrigResultBytes computes the exact byte size written to *retOut by
+// pkg.F$resume on normal completion (matching coro.multiRetStructType layout).
+func (fl *funcLowerer) resumeOrigResultBytes() int64 {
+	origSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+	origFn := fl.pl.pkg.Func(origSym)
+	if !origFn.Valid() {
+		return 0
+	}
+	return sigResultPayloadBytes(origFn.Sig())
+}
+
+func sigResultPayloadBytes(sig goir.Type) int64 {
+	nRes := sig.NumResults()
+	if nRes == 0 {
+		return 0
+	}
+	if nRes == 1 {
+		return sig.Result(0).Size()
+	}
+	var off, maxAlign int64 = 0, 1
+	for i := range nRes {
+		rt := sig.Result(i)
+		al := max(rt.Align(), 1)
+		if al > maxAlign {
+			maxAlign = al
+		}
+		off = alignUp(off, al)
+		off += rt.Size()
+	}
+	return alignUp(off, maxAlign)
 }
