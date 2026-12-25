@@ -4,6 +4,7 @@ import (
 	"math"
 	stdpath "path"
 	"strings"
+	"sync/atomic"
 )
 
 type Reloc struct {
@@ -54,6 +55,15 @@ type CGU struct {
 	srcFileIndex map[string]uint32
 	DebugTypes   []DebugType // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
 	Debug        *DebugInfo  // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
+
+	frozen           atomic.Bool
+	frozenID         string
+	frozenAddrSize   int64
+	frozenHash       [32]byte
+	frozenNumTypes   int
+	frozenNumGlobals int
+	frozenNumFuncs   int
+	frozenHasDebug   bool
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width
@@ -69,6 +79,7 @@ func (c *CGU) NumTypes() int              { return len(c.types) }
 func (c *CGU) ValidTypeID(id TypeID) bool { return c != nil && uint64(id) < uint64(len(c.types)) }
 
 func (c *CGU) AddType(kind PhysKind, size, align int64) TypeID {
+	c.requireMutable()
 	id := TypeID(len(c.types))
 	c.types = append(c.types, physTypeRecord{
 		id:    id,
@@ -79,11 +90,7 @@ func (c *CGU) AddType(kind PhysKind, size, align int64) TypeID {
 	return id
 }
 
-func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
-	if !c.ValidTypeID(elem) || c.types[elem].kind == PhysVoid || n < 0 {
-		panic("lir: AddArrayType invalid elem or negative length")
-	}
-	et := &c.types[elem]
+func makeArrayTypeRecord(id TypeID, elem TypeID, et *physTypeRecord, n int64) physTypeRecord {
 	var size int64
 	if n > 0 && et.size > 0 {
 		if n > math.MaxInt64/et.size {
@@ -92,23 +99,27 @@ func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
 			size = et.size * n
 		}
 	}
-	id := TypeID(len(c.types))
-	c.types = append(c.types, physTypeRecord{
+	return physTypeRecord{
 		id:       id,
 		kind:     PhysArray,
 		size:     size,
 		align:    et.align,
 		elemID:   elem,
 		arrayLen: n,
-	})
+	}
+}
+
+func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
+	c.requireMutable()
+	if !c.ValidTypeID(elem) || c.types[elem].kind == PhysVoid || n < 0 {
+		panic("lir: AddArrayType invalid elem or negative length")
+	}
+	id := TypeID(len(c.types))
+	c.types = append(c.types, makeArrayTypeRecord(id, elem, &c.types[elem], n))
 	return id
 }
 
-func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
-	if !c.ValidTypeID(elem) || c.types[elem].kind < PhysI1 || c.types[elem].kind > PhysPtr || n <= 0 {
-		panic("lir: AddVecType invalid scalar elem or non-positive lane count")
-	}
-	et := &c.types[elem]
+func makeVecTypeRecord(id TypeID, elem TypeID, et *physTypeRecord, n int64) physTypeRecord {
 	var size int64
 	if et.size > 0 {
 		if n > math.MaxInt64/et.size {
@@ -121,15 +132,23 @@ func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
 	if size > align && size&(size-1) == 0 {
 		align = size
 	}
-	id := TypeID(len(c.types))
-	c.types = append(c.types, physTypeRecord{
+	return physTypeRecord{
 		id:       id,
 		kind:     PhysVec,
 		size:     size,
 		align:    align,
 		elemID:   elem,
 		arrayLen: n,
-	})
+	}
+}
+
+func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
+	c.requireMutable()
+	if !c.ValidTypeID(elem) || c.types[elem].kind < PhysI1 || c.types[elem].kind > PhysPtr || n <= 0 {
+		panic("lir: AddVecType invalid scalar elem or non-positive lane count")
+	}
+	id := TypeID(len(c.types))
+	c.types = append(c.types, makeVecTypeRecord(id, elem, &c.types[elem], n))
 	return id
 }
 
@@ -137,20 +156,7 @@ func (c *CGU) AddStructType(size, align int64, packed bool, fields ...TypeID) Ty
 	return c.AddStructTypeWithPadding(size, align, packed, fields, nil)
 }
 
-// AddStructTypeWithPadding registers a PhysStruct type whose padFields slice
-// (optional; nil or len == len(fields)) distinguishes artificial alignment
-// padding fields inserted during layout lowering from real user fields such as
-// `[N]byte`.
-func (c *CGU) AddStructTypeWithPadding(size, align int64, packed bool, fields []TypeID, padFields []bool) TypeID {
-	if len(padFields) != 0 && len(padFields) != len(fields) {
-		panic("lir: AddStructTypeWithPadding padFields length mismatch")
-	}
-	for _, fid := range fields {
-		if !c.ValidTypeID(fid) || c.types[fid].kind == PhysVoid {
-			panic("lir: AddStructType invalid field TypeID")
-		}
-	}
-	id := TypeID(len(c.types))
+func makeStructTypeRecord(id TypeID, size, align int64, packed bool, fields []TypeID, padFields []bool) physTypeRecord {
 	cp := make([]TypeID, len(fields))
 	copy(cp, fields)
 	var padCopy []bool
@@ -161,7 +167,7 @@ func (c *CGU) AddStructTypeWithPadding(size, align int64, packed bool, fields []
 			break
 		}
 	}
-	c.types = append(c.types, physTypeRecord{
+	return physTypeRecord{
 		id:        id,
 		kind:      PhysStruct,
 		size:      size,
@@ -169,11 +175,30 @@ func (c *CGU) AddStructTypeWithPadding(size, align int64, packed bool, fields []
 		packed:    packed,
 		fields:    cp,
 		padFields: padCopy,
-	})
+	}
+}
+
+// AddStructTypeWithPadding registers a PhysStruct type whose padFields slice
+// (optional; nil or len == len(fields)) distinguishes artificial alignment
+// padding fields inserted during layout lowering from real user fields such as
+// `[N]byte`.
+func (c *CGU) AddStructTypeWithPadding(size, align int64, packed bool, fields []TypeID, padFields []bool) TypeID {
+	c.requireMutable()
+	if len(padFields) != 0 && len(padFields) != len(fields) {
+		panic("lir: AddStructTypeWithPadding padFields length mismatch")
+	}
+	for _, fid := range fields {
+		if !c.ValidTypeID(fid) || c.types[fid].kind == PhysVoid {
+			panic("lir: AddStructType invalid field TypeID")
+		}
+	}
+	id := TypeID(len(c.types))
+	c.types = append(c.types, makeStructTypeRecord(id, size, align, packed, fields, padFields))
 	return id
 }
 
 func (c *CGU) AddFunc(spec FuncSpec) *Func {
+	c.requireMutable()
 	f := &Func{Spec: spec, cgu: c}
 	c.Funcs = append(c.Funcs, f)
 	return f
@@ -183,6 +208,7 @@ func (c *CGU) AddFunc(spec FuncSpec) *Func {
 // Callers may populate detached funcs concurrently and assign them into
 // pre-allocated c.Funcs slots in deterministic order.
 func (c *CGU) NewDetachedFunc(spec FuncSpec) *Func {
+	c.requireMutable()
 	return &Func{Spec: spec, cgu: c}
 }
 
@@ -202,28 +228,34 @@ func (c *CGU) Func(sym string) *Func {
 	return nil
 }
 
-// InternSrcFile deduplicates path into c.SrcFiles and returns its 1-based
-// FileIdx (or 0 for an empty path).
-func (c *CGU) InternSrcFile(path string) uint32 {
+func internCleanSrcFile(files *[]string, index *map[string]uint32, path string) uint32 {
 	if path == "" {
 		return 0
 	}
 	clean := stdpath.Clean(strings.ReplaceAll(path, "\\", "/"))
-	if c.srcFileIndex == nil {
-		c.srcFileIndex = make(map[string]uint32, len(c.SrcFiles)+8)
-		for i, existing := range c.SrcFiles {
-			if _, ok := c.srcFileIndex[existing]; !ok {
-				c.srcFileIndex[existing] = uint32(i + 1)
+	if *index == nil {
+		m := make(map[string]uint32, len(*files)+8)
+		for i, existing := range *files {
+			if _, ok := m[existing]; !ok {
+				m[existing] = uint32(i + 1)
 			}
 		}
+		*index = m
 	}
-	if id, ok := c.srcFileIndex[clean]; ok {
+	if id, ok := (*index)[clean]; ok {
 		return id
 	}
-	id := uint32(len(c.SrcFiles) + 1)
-	c.SrcFiles = append(c.SrcFiles, clean)
-	c.srcFileIndex[clean] = id
+	id := uint32(len(*files) + 1)
+	*files = append(*files, clean)
+	(*index)[clean] = id
 	return id
+}
+
+// InternSrcFile deduplicates path into c.SrcFiles and returns its 1-based
+// FileIdx (or 0 for an empty path).
+func (c *CGU) InternSrcFile(path string) uint32 {
+	c.requireMutable()
+	return internCleanSrcFile(&c.SrcFiles, &c.srcFileIndex, path)
 }
 
 // SrcFile returns the interned source path for 1-based idx, or "".
@@ -236,6 +268,7 @@ func (c *CGU) SrcFile(idx uint32) string {
 
 // AddDebugType appends dt to c.DebugTypes and returns its 1-based DebugTypeID.
 func (c *CGU) AddDebugType(dt DebugType) DebugTypeID {
+	c.requireMutable()
 	c.DebugTypes = append(c.DebugTypes, dt)
 	return DebugTypeID(len(c.DebugTypes))
 }
@@ -243,6 +276,7 @@ func (c *CGU) AddDebugType(dt DebugType) DebugTypeID {
 // SetDebugType updates an already-allocated DebugType slot (used to break
 // cycles when lowering recursive struct types).
 func (c *CGU) SetDebugType(id DebugTypeID, dt DebugType) {
+	c.requireMutable()
 	if id == 0 || uint64(id) > uint64(len(c.DebugTypes)) {
 		panic("lir: CGU.SetDebugType DebugTypeID out of range")
 	}
