@@ -82,6 +82,11 @@ func (f *FuncBuilder) SetTargetFeatures(features string) {
 	f.rec.targetFeatures = features
 }
 
+func (f *FuncBuilder) SetSection(section string) {
+	f.requireOpen()
+	f.rec.section = section
+}
+
 func (f *FuncBuilder) SetWasmImport(mod, name string) {
 	f.requireOpen()
 	f.rec.wasmImportMod = mod

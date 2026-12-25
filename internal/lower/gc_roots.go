@@ -16,7 +16,7 @@ func GCRootRegisterSym(pkgPath string) string {
 }
 
 func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
-	if g.Const || g.IsTLS() || g.IsGLS() || g.Sym == "" {
+	if g.External || g.Const || g.IsTLS() || g.IsGLS() || g.Sym == "" {
 		return false
 	}
 	if uint64(g.TypeID) >= uint64(pkg.NumTypes()) {

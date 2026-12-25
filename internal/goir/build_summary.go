@@ -461,7 +461,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 
 	if !isInit && !isMain && !unimportableMain && !disallowInline &&
 		!f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
-		inlineCost <= maxInlineCost {
+		f.Section() == "" && inlineCost <= maxInlineCost {
 		fs.InlineCandidate = true
 		fs.InlineBodyHash = FuncBodyHash(f)
 	}

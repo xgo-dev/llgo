@@ -31,12 +31,16 @@ import (
 type Mode uint8
 
 const (
-	// ModeNone indicates no import "C" or //export usage in the package.
+	// ModeNone indicates no import "C" or #cgo flags in the package.
+	// Standalone //export declarations without import "C" are validated and
+	// lowered directly by Stage 2/6 without invoking CGo header probing.
 	ModeNone Mode = iota
-	// ModeFlagOnly indicates import "C" with only #cgo flags or Darwin framework
-	// extraction and zero C.<ident> references, C preamble code, or //export.
+	// ModeFlagOnly indicates import "C" (or //go:cgo_ldflag) with only #cgo
+	// flags or Darwin framework extraction and zero C.<ident> references,
+	// C preamble code, or //export.
 	ModeFlagOnly
-	// ModeFull indicates C.<ident> references, C preamble code, or //export.
+	// ModeFull indicates import "C" with C.<ident> references, C preamble code,
+	// or //export declarations requiring CGo analysis and _cgo_export.h.
 	ModeFull
 )
 
@@ -59,10 +63,11 @@ func ClassifyFile(pf *parser.ParsedFile) Mode {
 		return ModeNone
 	}
 	hasLDFlag := false
+	hasExport := false
 	if pf.Directives != nil {
 		for _, d := range pf.Directives.All() {
 			if d.Kind == directive.KindGoExport {
-				return ModeFull
+				hasExport = true
 			}
 			if d.Kind == directive.KindGoCgoLDFlag {
 				hasLDFlag = true
@@ -74,6 +79,9 @@ func ClassifyFile(pf *parser.ParsedFile) Mode {
 			return ModeFlagOnly
 		}
 		return ModeNone
+	}
+	if hasExport {
+		return ModeFull
 	}
 	if pf.IsFlagOnlyCgo() {
 		return ModeFlagOnly

@@ -299,9 +299,25 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 					} else {
 						flags |= FlagCWrapSafe
 					}
-					res, _ = fl.emitMemTuple(OpForeignCall, 0, fl.b.internSym(ls.TargetSym), 0, flags, resTIDs, pos, args...)
+					targetSym := ls.TargetSym
+					if ls.Origin == directive.LinkOriginStdcall {
+						targetSym = "stdcall." + targetSym
+					}
+					res, _ = fl.emitMemTuple(OpForeignCall, 0, fl.b.internSym(targetSym), 0, flags, resTIDs, pos, args...)
 					fl.emitUintptrKeepAlives(fn, args, pos)
 					return res
+				}
+				// Cross-package call to an exported C/stdcall Go function: ensure a
+				// bodyless native declaration exists so Stage 6 lowers the call with
+				// the target C/stdcall ABI.
+				if fn.Pkg() != fl.b.rawPkg && !fl.b.pkg.Func(sym).Valid() {
+					cc := directive.CallConvCdecl
+					if ls.Origin == directive.LinkOriginStdcall {
+						cc = directive.CallConvStdcall
+					}
+					declSig := fl.b.types.lowerFuncSig(sig, cc, false, ls.Variadic)
+					fb := fl.b.pkg.NewFuncBuilder(sym, declSig)
+					fl.b.pkg.AddFunc(fb)
 				}
 			case directive.LinkOriginPy:
 				res, _ = fl.emitMemTuple(OpPyCall, 0, fl.b.internSym(ls.TargetSym), 0, 0, resTIDs, pos, args...)

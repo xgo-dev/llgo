@@ -289,6 +289,57 @@ func exitsyscall(tls, m unsafe.Pointer) {
 	}
 }
 
+// cgocallbackEnter is the pure-Go entry guard for C-to-Go //export functions
+// and //llgo:cdecl / //llgo:stdcall callback trampolines. Marked //go:nosplit
+// so AttachRuntimeInlineHooks never strips the lazy TLS initialization for
+// foreign C threads (gTLS.m == nil). Returns the previous m.cState token so
+// nested C->Go->C->Go callbacks restore the exact caller state.
+//
+//go:nosplit
+func cgocallbackEnter() int32 {
+	if gTLS.m == nil {
+		gTLS.m = &gMainM
+	}
+	m := gTLS.m
+	prev := m.cState
+	if prev != 0 {
+		if prev == 1 {
+			m.cState = 0
+		} else {
+			exitsyscall(unsafe.Pointer(&gTLS), unsafe.Pointer(m))
+		}
+	}
+	return prev
+}
+
+// cgocallbackExit restores CStateInC on normal return from a C-to-Go callback
+// when the saved token indicates the thread entered from C.
+//
+//go:nosplit
+func cgocallbackExit(saved int32) {
+	if saved != 0 {
+		if gTLS.m == nil {
+			gTLS.m = &gMainM
+		}
+		gTLS.m.cState = 1
+	}
+}
+
+// cgocallbackUnwind clears any pending suspend frame and restores CStateInC on
+// exceptional panic/Goexit unwind out of a C-to-Go callback before OpResume.
+//
+//go:nosplit
+func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
+	_ = exData
+	gTLS.suspFrame = nil
+	if saved != 0 {
+		if gTLS.m == nil {
+			gTLS.m = &gMainM
+		}
+		gTLS.m.cState = 1
+	}
+}
+
 //go:nosplit
 func preemptCheck() {}
 

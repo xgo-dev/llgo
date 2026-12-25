@@ -58,14 +58,15 @@ func (k PhysKind) String() string {
 }
 
 type physTypeRecord struct {
-	id       TypeID
-	kind     PhysKind
-	size     int64
-	align    int64
-	elemID   TypeID
-	arrayLen int64
-	fields   []TypeID
-	packed   bool
+	id        TypeID
+	kind      PhysKind
+	size      int64
+	align     int64
+	elemID    TypeID
+	arrayLen  int64
+	fields    []TypeID
+	padFields []bool // Optional; when non-empty, len == len(fields) and true marks artificial padding
+	packed    bool
 }
 
 // PhysType is an immutable, read-only value handle to one physical type entry
@@ -89,6 +90,34 @@ func (t PhysType) Elem() PhysType           { return t.cgu.Type(t.rec().elemID) 
 func (t PhysType) NumFields() int           { return len(t.rec().fields) }
 func (t PhysType) FieldID(i int) TypeID     { return t.rec().fields[i] }
 func (t PhysType) FieldType(i int) PhysType { return t.cgu.Type(t.rec().fields[i]) }
+func (t PhysType) IsPaddingField(i int) bool {
+	pf := t.rec().padFields
+	return i >= 0 && i < len(pf) && pf[i]
+}
+func (t PhysType) HasPaddingFields() bool { return len(t.rec().padFields) > 0 }
+
+// FieldOffset returns the physical byte offset of field i inside a PhysStruct.
+func (t PhysType) FieldOffset(i int) int64 {
+	r := t.rec()
+	if r.kind != PhysStruct || i < 0 || i >= len(r.fields) {
+		return 0
+	}
+	var off int64
+	for k := 0; k < i; k++ {
+		ft := t.cgu.Type(r.fields[k])
+		if !r.packed {
+			al := max(ft.Align(), 1)
+			off = (off + al - 1) &^ (al - 1)
+		}
+		off += ft.Size()
+	}
+	if !r.packed {
+		ft := t.cgu.Type(r.fields[i])
+		al := max(ft.Align(), 1)
+		off = (off + al - 1) &^ (al - 1)
+	}
+	return off
+}
 func (t PhysType) String() string {
 	if !t.Valid() {
 		return "<invalid>"

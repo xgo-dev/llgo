@@ -25,12 +25,14 @@ func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 // Initializer bytes are unexported so Derive() shares immutable payloads while
 // SetData allocates a fresh copy.
 type Global struct {
-	Sym     string
-	TypeID  TypeID
-	Storage types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
-	Const   bool
-	Align   int32
-	data    []byte
+	Sym      string
+	TypeID   TypeID
+	Storage  types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
+	Const    bool
+	External bool // True for foreign C./stdcall. linked variables (declared externally, not defined here)
+	Align    int32
+	Section  string // Optional custom object section (//llgo:section <name>)
+	data     []byte
 }
 
 func (g Global) IsTLS() bool         { return g.Storage == types.StorageTLS }

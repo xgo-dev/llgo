@@ -145,7 +145,39 @@ func (ls loweredSig) hasByVal() bool {
 }
 
 func (ls loweredSig) needsCallSig() bool {
-	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv != lir.CCGo
+	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv != lir.CCGo || ls.sig.Variadic
+}
+
+func (tl *typeLowerer) lowerGoFuncSig(sigType goir.Type, esc ipa.EscapeSummary) (loweredSig, error) {
+	if !sigType.Valid() || sigType.Kind() != goir.TypeFunc {
+		return loweredSig{}, fmt.Errorf("lower: expected TypeFunc signature, got %s", sigType)
+	}
+	params := make([]goir.Type, sigType.NumParams())
+	for i := range params {
+		params[i] = sigType.Param(i)
+	}
+	results := make([]goir.Type, sigType.NumResults())
+	for i := range results {
+		results[i] = sigType.Result(i)
+	}
+	ls, err := tl.lowerCallSig(params, results, directive.CallConvGo, false)
+	if err != nil {
+		return loweredSig{}, err
+	}
+	if esc.Known() {
+		for i := range len(params) {
+			pi := i + ls.paramOffset
+			if ls.sig.Params[pi].TypeID == tl.ptrT {
+				if !esc.ParamEscapes(i) {
+					ls.sig.Params[pi].Attr |= lir.ParamNoCapture
+				}
+				if esc.ParamReadOnly(i) {
+					ls.sig.Params[pi].Attr |= lir.ParamReadOnly
+				}
+			}
+		}
+	}
+	return ls, nil
 }
 
 func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, defaultCC directive.CallConv) (loweredSig, error) {
@@ -168,7 +200,7 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 	if err != nil {
 		return loweredSig{}, err
 	}
-	if esc.Known() {
+	if esc.Known() && !cc.IsNative() {
 		for i := range len(params) {
 			pi := i + ls.paramOffset
 			if ls.sig.Params[pi].TypeID == tl.ptrT {
@@ -208,6 +240,9 @@ func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directi
 		ls.sig.Params = append(ls.sig.Params, rl.SRetSpec)
 	} else {
 		ls.sig.Results = rl.Results
+		if cc.IsNative() {
+			ls.sig.ResultSpecs = rl.ResultSpecs
+		}
 		ls.multiRetStruct = rl.MultiRetStruct
 	}
 

@@ -138,11 +138,34 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 	}
 
 	goType := b.pkg.Type(g.TypeID)
-	tlsModel, section := lir.TLSNone, ""
+	tlsModel, section := lir.TLSNone, g.Section
 	if g.IsTLS() {
 		tlsModel = lir.TLSInitialExec
-	} else if g.IsGLS() {
+	} else if g.IsGLS() && section == "" {
 		section = ".llgo.gls"
+	}
+
+	if g.External {
+		physTID, err := b.ensureTypes().LowerMemType(g.TypeID)
+		if err != nil {
+			return fmt.Errorf("staticdata: extern global %q: %w", g.Sym, err)
+		}
+		pt := b.cgu.Type(physTID)
+		align := g.Align
+		if align == 0 {
+			align = int32(pt.Align())
+		}
+		return b.addGlobal(lir.Global{
+			Sym:        g.Sym,
+			TypeID:     physTID,
+			Linkage:    lir.LinkExternal,
+			Vis:        lir.VisDefault,
+			TLSModel:   tlsModel,
+			ExternDecl: true,
+			Const:      g.Const,
+			Align:      align,
+			Section:    section,
+		})
 	}
 
 	if overrideVal, ok := overrides[g.Sym]; ok {

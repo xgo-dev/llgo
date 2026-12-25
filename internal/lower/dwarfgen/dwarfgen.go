@@ -116,17 +116,35 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugS
 
 			switch v.Op {
 			case lir.OpParam:
+				// Hidden ParamSRet is synthetic return storage and must never
+				// occupy a user source parameter index (ArgIdx).
+				physIdx := int(v.AuxInt)
+				if physIdx >= 0 && physIdx < len(fn.Spec.Sig.Params) && fn.Spec.Sig.Params[physIdx].IsSRet() {
+					continue
+				}
+				logicalIdx := physIdx
+				for k := 0; k < physIdx && k < len(fn.Spec.Sig.Params); k++ {
+					if fn.Spec.Sig.Params[k].IsSRet() {
+						logicalIdx--
+					}
+				}
 				name := v.AuxSym
 				if name == "" {
-					name = fmt.Sprintf("arg%d", v.AuxInt)
+					name = fmt.Sprintf("arg%d", logicalIdx)
 				}
 				if usesCoroFrame && (name == "frame" || v.AuxInt == 1) {
 					coroFrameVal = vid
 				}
+				varTypeID := v.TypeID
+				if physIdx >= 0 && physIdx < len(fn.Spec.Sig.Params) {
+					if lt := fn.Spec.Sig.Params[physIdx].LogicalType; lt != 0 {
+						varTypeID = lt
+					}
+				}
 				sp.Vars = append(sp.Vars, lir.DebugVar{
 					Name:    name,
-					TypeID:  v.TypeID,
-					ArgIdx:  int32(v.AuxInt + 1),
+					TypeID:  varTypeID,
+					ArgIdx:  int32(logicalIdx + 1),
 					LocKind: lir.DebugLocValue,
 					ValueID: vid,
 				})

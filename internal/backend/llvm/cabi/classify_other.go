@@ -1,0 +1,281 @@
+package cabi
+
+func classifyARM32Param(t Target, ty Type) ParamPlan {
+	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if t.IsHardFloat {
+		if elem, cnt, ok := ClassifyHFA(ty, 4); ok {
+			base.Kind = PassCoerce
+			base.CoerceTypes = []CoerceType{CoerceArrayOf(elem, int64(cnt))}
+			base.CoerceOffsets = []int64{0}
+			return base
+		}
+	}
+	if ty.Size <= 64 {
+		base.Kind = PassCoerce
+		base.CoerceOffsets = []int64{0}
+		if ty.Align >= 8 && ty.Size%8 == 0 {
+			base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI64, ty.Size/8)}
+		} else if ty.Size <= 4 {
+			base.CoerceTypes = []CoerceType{{Kind: CoerceI32}}
+		} else {
+			base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI32, (ty.Size+3)/4)}
+		}
+		return base
+	}
+	base.Kind = PassByVal
+	return base
+}
+
+func classifyARM32Return(t Target, ty Type) RetPlan {
+	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if t.IsHardFloat {
+		if elem, cnt, ok := ClassifyHFA(ty, 4); ok {
+			base.Kind = RetCoerce
+			base.CoerceTypes = []CoerceType{CoerceArrayOf(elem, int64(cnt))}
+			base.CoerceOffsets = []int64{0}
+			return base
+		}
+	}
+	if ty.Size <= 4 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{{Kind: CoerceI32}}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = RetSRet
+	return base
+}
+
+type riscvLeaf struct {
+	offset int64
+	ct     CoerceType
+	isFP   bool
+}
+
+// classifyRISCV64HardwareFP implements the RISC-V LP64D hardware floating-point
+// aggregate flattening rule (at most 2 scalar fields with at least one float/double).
+func classifyRISCV64HardwareFP(ty Type) ([]CoerceType, []int64, bool) {
+	if ty.Kind != KindStruct || ty.Size <= 0 || ty.Size > 16 {
+		return nil, nil, false
+	}
+	var leaves []riscvLeaf
+	var walk func(cur Type, baseOff int64) bool
+	walk = func(cur Type, baseOff int64) bool {
+		if cur.Size == 0 {
+			return true
+		}
+		switch cur.Kind {
+		case KindFloat:
+			if len(leaves) >= 2 || (cur.Size != 4 && cur.Size != 8) {
+				return false
+			}
+			ct := CoerceType{Kind: CoerceF64}
+			if cur.Size == 4 {
+				ct = CoerceType{Kind: CoerceF32}
+			}
+			leaves = append(leaves, riscvLeaf{offset: baseOff, ct: ct, isFP: true})
+			return true
+		case KindInt:
+			if len(leaves) >= 2 || cur.Size > 8 {
+				return false
+			}
+			leaves = append(leaves, riscvLeaf{offset: baseOff, ct: CoerceInt(cur.Size), isFP: false})
+			return true
+		case KindPtr:
+			if len(leaves) >= 2 {
+				return false
+			}
+			leaves = append(leaves, riscvLeaf{offset: baseOff, ct: CoerceType{Kind: CoercePtr}, isFP: false})
+			return true
+		case KindStruct:
+			for _, f := range cur.Fields {
+				if f.Type.Size == 0 {
+					continue
+				}
+				if !walk(f.Type, baseOff+f.Offset) {
+					return false
+				}
+			}
+			return true
+		case KindArray:
+			if cur.Elem == nil || cur.Length <= 0 {
+				return true
+			}
+			for i := int64(0); i < cur.Length; i++ {
+				if !walk(*cur.Elem, baseOff+i*cur.Elem.Size) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(ty, 0) || len(leaves) == 0 || len(leaves) > 2 {
+		return nil, nil, false
+	}
+	hasFP := false
+	for _, lf := range leaves {
+		if lf.isFP {
+			hasFP = true
+		}
+	}
+	if !hasFP {
+		return nil, nil, false
+	}
+	types := make([]CoerceType, len(leaves))
+	offs := make([]int64, len(leaves))
+	for i, lf := range leaves {
+		types[i] = lf.ct
+		offs[i] = lf.offset
+	}
+	return types, offs, true
+}
+
+func classifyRISCV64Param(t Target, ty Type) ParamPlan {
+	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if t.IsHardFloat {
+		if tys, offs, ok := classifyRISCV64HardwareFP(ty); ok {
+			base.Kind = PassCoerce
+			base.CoerceTypes = tys
+			base.CoerceOffsets = offs
+			return base
+		}
+	}
+	if ty.Size <= 8 {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{{Kind: CoerceI64}}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	if ty.Size <= 16 {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI64, 2)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = PassIndirect
+	return base
+}
+
+func classifyRISCV64Return(t Target, ty Type) RetPlan {
+	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if t.IsHardFloat {
+		if tys, offs, ok := classifyRISCV64HardwareFP(ty); ok {
+			base.Kind = RetCoerce
+			base.CoerceTypes = tys
+			base.CoerceOffsets = offs
+			return base
+		}
+	}
+	if ty.Size <= 8 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{{Kind: CoerceI64}}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	if ty.Size <= 16 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI64, 2)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = RetSRet
+	return base
+}
+
+func classifyRISCV32Param(ty Type) ParamPlan {
+	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ty.Size <= 4 {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{{Kind: CoerceI32}}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	if ty.Size <= 8 {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI32, 2)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = PassIndirect
+	return base
+}
+
+func classifyRISCV32Return(ty Type) RetPlan {
+	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ty.Size <= 4 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{{Kind: CoerceI32}}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	if ty.Size <= 8 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{CoerceArrayOf(CoerceI32, 2)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = RetSRet
+	return base
+}
+
+func classifySingleScalarWasm(ty Type) (CoerceType, bool) {
+	switch ty.Kind {
+	case KindInt:
+		return CoerceInt(ty.Size), true
+	case KindPtr:
+		return CoerceType{Kind: CoercePtr}, true
+	case KindFloat:
+		if ty.Size == 4 {
+			return CoerceType{Kind: CoerceF32}, true
+		}
+		return CoerceType{Kind: CoerceF64}, true
+	case KindStruct:
+		var found *Field
+		for i := range ty.Fields {
+			if ty.Fields[i].Type.Size == 0 {
+				continue
+			}
+			if found != nil {
+				return CoerceType{}, false
+			}
+			found = &ty.Fields[i]
+		}
+		if found != nil && found.Offset == 0 && found.Type.Size == ty.Size {
+			return classifySingleScalarWasm(found.Type)
+		}
+		return CoerceType{}, false
+	case KindArray:
+		if ty.Length == 1 && ty.Elem != nil {
+			return classifySingleScalarWasm(*ty.Elem)
+		}
+		return CoerceType{}, false
+	default:
+		return CoerceType{}, false
+	}
+}
+
+func classifyWasmParam(ty Type) ParamPlan {
+	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ct, ok := classifySingleScalarWasm(ty); ok {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{ct}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = PassByVal
+	return base
+}
+
+func classifyWasmReturn(ty Type) RetPlan {
+	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ct, ok := classifySingleScalarWasm(ty); ok {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{ct}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = RetSRet
+	return base
+}

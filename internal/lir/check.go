@@ -51,6 +51,9 @@ func (c *CGU) verifyTypes() error {
 		if r.kind != PhysVoid && (r.align < 1 || r.align&(r.align-1) != 0) {
 			return fmt.Errorf("lir: type[%d] (%s) has invalid align %d", i, r.kind, r.align)
 		}
+		if r.kind != PhysStruct && len(r.padFields) != 0 {
+			return fmt.Errorf("lir: non-struct type[%d] (%s) has padFields", i, r.kind)
+		}
 		switch r.kind {
 		case PhysVoid:
 			if r.size != 0 {
@@ -97,6 +100,9 @@ func (c *CGU) verifyTypes() error {
 		case PhysStruct:
 			if r.size < 0 {
 				return fmt.Errorf("lir: type[%d] (struct) has negative size %d", i, r.size)
+			}
+			if len(r.padFields) != 0 && len(r.padFields) != len(r.fields) {
+				return fmt.Errorf("lir: struct type[%d] padFields len %d != fields len %d", i, len(r.padFields), len(r.fields))
 			}
 			var offset int64
 			var maxFieldAlign int64 = 1
@@ -271,10 +277,21 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 			if isBadType(p.TypeID) {
 				return typeErr(fmt.Sprintf("%s param[%d]", f.Spec.Sym, i), p.TypeID)
 			}
+			if p.LogicalType != 0 && !c.ValidTypeID(p.LogicalType) {
+				return fmt.Errorf("lir: %s param[%d] references invalid LogicalType %d", f.Spec.Sym, i, p.LogicalType)
+			}
 		}
 		for i, rt := range f.Spec.Sig.Results {
 			if isBadType(rt) {
 				return typeErr(fmt.Sprintf("%s result[%d]", f.Spec.Sym, i), rt)
+			}
+		}
+		for i, rs := range f.Spec.Sig.ResultSpecs {
+			if isBadType(rs.TypeID) {
+				return typeErr(fmt.Sprintf("%s resultSpec[%d]", f.Spec.Sym, i), rs.TypeID)
+			}
+			if rs.LogicalType != 0 && !c.ValidTypeID(rs.LogicalType) {
+				return fmt.Errorf("lir: %s resultSpec[%d] references invalid LogicalType %d", f.Spec.Sym, i, rs.LogicalType)
 			}
 		}
 		for vid, csig := range f.callSigs {
@@ -282,10 +299,21 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 				if isBadType(p.TypeID) {
 					return typeErr(fmt.Sprintf("%s callSig[%s] param[%d]", f.Spec.Sym, vid, i), p.TypeID)
 				}
+				if p.LogicalType != 0 && !c.ValidTypeID(p.LogicalType) {
+					return fmt.Errorf("lir: %s callSig[%s] param[%d] references invalid LogicalType %d", f.Spec.Sym, vid, i, p.LogicalType)
+				}
 			}
 			for i, rt := range csig.Results {
 				if isBadType(rt) {
 					return typeErr(fmt.Sprintf("%s callSig[%s] result[%d]", f.Spec.Sym, vid, i), rt)
+				}
+			}
+			for i, rs := range csig.ResultSpecs {
+				if isBadType(rs.TypeID) {
+					return typeErr(fmt.Sprintf("%s callSig[%s] resultSpec[%d]", f.Spec.Sym, vid, i), rs.TypeID)
+				}
+				if rs.LogicalType != 0 && !c.ValidTypeID(rs.LogicalType) {
+					return fmt.Errorf("lir: %s callSig[%s] resultSpec[%d] references invalid LogicalType %d", f.Spec.Sym, vid, i, rs.LogicalType)
 				}
 			}
 		}
@@ -327,6 +355,45 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 	return nil
 }
 
+func checkFuncSig(c *CGU, ctx string, sig FuncSig) error {
+	for i, p := range sig.Params {
+		if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
+			return fmt.Errorf("lir: %s param[%d] references invalid or void TypeID %d", ctx, i, p.TypeID)
+		}
+		if p.LogicalType != 0 && (!c.ValidTypeID(p.LogicalType) || c.types[p.LogicalType].kind == PhysVoid) {
+			return fmt.Errorf("lir: %s param[%d] references invalid or void LogicalType %d", ctx, i, p.LogicalType)
+		}
+		if p.Sign > SignUnsigned {
+			return fmt.Errorf("lir: %s param[%d] has invalid IntSign %d", ctx, i, p.Sign)
+		}
+		if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
+			return fmt.Errorf("lir: %s param[%d] ByVal/SRet requires positive ByValSize", ctx, i)
+		}
+	}
+	for i, rt := range sig.Results {
+		if !c.ValidTypeID(rt) || c.types[rt].kind == PhysVoid {
+			return fmt.Errorf("lir: %s result[%d] references invalid or void TypeID %d", ctx, i, rt)
+		}
+	}
+	if len(sig.ResultSpecs) > 0 {
+		if len(sig.ResultSpecs) != len(sig.Results) {
+			return fmt.Errorf("lir: %s ResultSpecs len %d != Results len %d", ctx, len(sig.ResultSpecs), len(sig.Results))
+		}
+		for i, rs := range sig.ResultSpecs {
+			if rs.TypeID != sig.Results[i] {
+				return fmt.Errorf("lir: %s resultSpec[%d] TypeID %d != Results[%d] %d", ctx, i, rs.TypeID, i, sig.Results[i])
+			}
+			if rs.LogicalType != 0 && (!c.ValidTypeID(rs.LogicalType) || c.types[rs.LogicalType].kind == PhysVoid) {
+				return fmt.Errorf("lir: %s resultSpec[%d] references invalid or void LogicalType %d", ctx, i, rs.LogicalType)
+			}
+			if rs.Sign > SignUnsigned {
+				return fmt.Errorf("lir: %s resultSpec[%d] has invalid IntSign %d", ctx, i, rs.Sign)
+			}
+		}
+	}
+	return nil
+}
+
 func checkFunc(f *Func) error {
 	if f == nil {
 		return fmt.Errorf("lir: nil Func")
@@ -335,18 +402,8 @@ func checkFunc(f *Func) error {
 	if c == nil {
 		return fmt.Errorf("lir: func %q has nil CGU", f.Spec.Sym)
 	}
-	for i, p := range f.Spec.Sig.Params {
-		if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
-			return fmt.Errorf("lir: func %s param[%d] references invalid or void TypeID %d", f.Spec.Sym, i, p.TypeID)
-		}
-		if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
-			return fmt.Errorf("lir: func %s param[%d] ByVal/SRet requires positive ByValSize", f.Spec.Sym, i)
-		}
-	}
-	for i, rt := range f.Spec.Sig.Results {
-		if !c.ValidTypeID(rt) || c.types[rt].kind == PhysVoid {
-			return fmt.Errorf("lir: func %s result[%d] references invalid or void TypeID %d", f.Spec.Sym, i, rt)
-		}
+	if err := checkFuncSig(c, "func "+f.Spec.Sym, f.Spec.Sig); err != nil {
+		return err
 	}
 
 	if len(f.blocks) == 0 {
@@ -366,18 +423,8 @@ func checkFunc(f *Func) error {
 		if op != OpCall && op != OpCallIndirect {
 			return fmt.Errorf("lir: func %s callSig[%s] attached to non-call op %v", f.Spec.Sym, vid, op)
 		}
-		for i, p := range csig.Params {
-			if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
-				return fmt.Errorf("lir: func %s callSig[%s] param[%d] references invalid or void TypeID %d", f.Spec.Sym, vid, i, p.TypeID)
-			}
-			if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
-				return fmt.Errorf("lir: func %s callSig[%s] param[%d] ByVal/SRet requires positive ByValSize", f.Spec.Sym, vid, i)
-			}
-		}
-		for i, rt := range csig.Results {
-			if !c.ValidTypeID(rt) || c.types[rt].kind == PhysVoid {
-				return fmt.Errorf("lir: func %s callSig[%s] result[%d] references invalid or void TypeID %d", f.Spec.Sym, vid, i, rt)
-			}
+		if err := checkFuncSig(c, fmt.Sprintf("func %s callSig[%s]", f.Spec.Sym, vid), csig); err != nil {
+			return err
 		}
 	}
 	isPhysInt := func(k PhysKind) bool {

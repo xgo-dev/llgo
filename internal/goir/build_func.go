@@ -95,6 +95,7 @@ type funcLowerer struct {
 	// Return / defer support.
 	hasDefer       bool
 	wasmExportName string
+	section        string
 	retSlots       []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
 	namedResults   []*gotypes.Var
 	deferRetBlk    int // Shared defer-drain & return block when hasDefer
@@ -129,10 +130,11 @@ func (b *pkgBuilder) buildFuncBody(
 		return nil
 	}
 	cc := directive.CallConvGo
-	var wasmExportName string
+	var wasmExportName, section string
 	if decl != nil && decl.Name != nil {
 		if fn, ok := b.info.Defs[decl.Name].(*gotypes.Func); ok && fn != nil {
 			if obj := b.lookupObject(fn); obj != nil {
+				section = obj.Section()
 				if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
 					switch ls.Origin {
 					case directive.LinkOriginC:
@@ -150,6 +152,7 @@ func (b *pkgBuilder) buildFuncBody(
 	sigID := b.types.lowerFuncSig(sig, cc, decl != nil && decl.Recv != nil, false)
 	fl := newFuncLowerer(b, sym, sig, sigID, policy, subst, captures)
 	fl.wasmExportName = wasmExportName
+	fl.section = section
 
 	// Go 1.27 compiler intrinsics:
 	// - crypto/internal/constanttime.boolToUint8(b bool) uint8
@@ -415,6 +418,9 @@ func (fl *funcLowerer) emitToPackage() error {
 	fb.SetPolicy(fl.policy)
 	if fl.wasmExportName != "" {
 		fb.SetWasmExport(fl.wasmExportName)
+	}
+	if fl.section != "" {
+		fb.SetSection(fl.section)
 	}
 
 	nBlocks := len(fl.blocks)

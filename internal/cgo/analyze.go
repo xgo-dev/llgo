@@ -53,6 +53,7 @@ type ExportFunc struct {
 	File       string
 	GoName     string
 	ExportName string
+	CallConv   directive.CallConv
 	Pos        token.Pos
 	Params     []ExportParam
 	Results    []ExportParam
@@ -167,7 +168,7 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 		}
 		for _, d := range pf.Directives.All() {
 			if d.Kind == directive.KindGoExport {
-				validateExportDirective(pf.Filename, d, opts.Target, opts.Fset, pa.Preamble, seenExports, &pa.Exports, &bag)
+				validateExportDirective(pf.Filename, d, pf.Directives, opts.Target, opts.Fset, pa.Preamble, seenExports, &pa.Exports, &bag)
 			}
 		}
 	}

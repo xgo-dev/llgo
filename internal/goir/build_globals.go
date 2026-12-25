@@ -18,19 +18,32 @@ func (b *pkgBuilder) registerGlobals() {
 		lt := b.tpkg.Type(v.Type())
 		align := int32(max(lt.Align(), 1))
 		var storage types.StorageClass
+		var section string
+		var external bool
 		if obj := b.tpkg.Object(v); obj != nil {
 			storage = obj.StorageClass()
+			section = obj.Section()
+			if oa := obj.Align(); oa > align {
+				align = oa
+			}
+			if ls, ok := obj.LinkSpec(); ok && ls.IsForeign() {
+				external = true
+			}
 		}
 		g := Global{
-			Sym:     sym,
-			TypeID:  tid,
-			Storage: storage,
-			Align:   align,
+			Sym:      sym,
+			TypeID:   tid,
+			Storage:  storage,
+			External: external,
+			Align:    align,
+			Section:  section,
 		}
-		if expr, ok := b.varExprs[v]; ok && expr != nil {
-			if data, ok := b.encodeStaticConstInit(expr, v.Type(), true); ok {
-				g.SetData(data)
-				b.staticInitVars[v] = true
+		if !external {
+			if expr, ok := b.varExprs[v]; ok && expr != nil {
+				if data, ok := b.encodeStaticConstInit(expr, v.Type(), true); ok {
+					g.SetData(data)
+					b.staticInitVars[v] = true
+				}
 			}
 		}
 		b.pkg.AddGlobal(g)

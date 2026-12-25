@@ -24,8 +24,8 @@ LLGo NewGen is a pure-Go 7-stage ahead-of-time Go compiler targeting LLVM IR (ze
    - **Stage 3 (Pure-Metadata IPA)**: `internal/ipa`
    - **Stage 4 (Single-Pass Opt)**: `internal/opt` (`opt/devirtualize`, `opt/inline`, `opt/escape`, `opt/prove`)
    - **Stage 5 (Concurrency Lowering)**: `internal/coro`
-   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`lower/typelayout`, `lower/staticdata`, `lower/reflectdata`, `lower/liveness`, `lower/dwarfgen`, `lower/cabi`, `lower/target`) -> `internal/lir`
-   - **Stage 7 (Backend & Link)**: `internal/backend`, `internal/backend/llvm`, `internal/plan9asm` (`github.com/xgo-dev/p9ir`), `internal/linker`
+   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`lower/typelayout`, `lower/staticdata`, `lower/reflectdata`, `lower/liveness`, `lower/dwarfgen`, `lower/target`) -> `internal/lir`
+   - **Stage 7 (Backend & Link)**: `internal/backend`, `internal/backend/llvm` (`llvm/cabi`), `internal/plan9asm` (`github.com/xgo-dev/p9ir`), `internal/linker`
 4. **Go-First Runtime**:
    - `internal/runtime/gc` - Shared compiler/runtime ABI contracts (`GCModeCaps`, `CoroFrameABI`, `ShadowFrame`, `TLSLayout`) and formal BFS models
    - `internal/runtime/overlay` - Embedded 3-package Go overlay (`_files/runtime`, `_files/plugin`, `_files/runtime_cgo`)

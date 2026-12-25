@@ -229,8 +229,12 @@ func (b *pkgBuilder) internSym(s string) SymID {
 }
 
 func (b *pkgBuilder) build() error {
-	// 1. Index package declarations, directives, and package-level policies.
+	// 1. Index package declarations, directives, and package-level policies,
+	// and validate standalone //export declarations (LLGO0160-LLGO0165).
 	b.indexDeclarations()
+	if err := b.validateDirectExports(); err != nil {
+		return err
+	}
 
 	// 2. Register package-level globals (and //go:embed blobs) with exact static initializers.
 	b.registerGlobals()

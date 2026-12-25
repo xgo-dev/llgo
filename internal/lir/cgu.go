@@ -126,6 +126,17 @@ func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
 }
 
 func (c *CGU) AddStructType(size, align int64, packed bool, fields ...TypeID) TypeID {
+	return c.AddStructTypeWithPadding(size, align, packed, fields, nil)
+}
+
+// AddStructTypeWithPadding registers a PhysStruct type whose padFields slice
+// (optional; nil or len == len(fields)) distinguishes artificial alignment
+// padding fields inserted during layout lowering from real user fields such as
+// `[N]byte`.
+func (c *CGU) AddStructTypeWithPadding(size, align int64, packed bool, fields []TypeID, padFields []bool) TypeID {
+	if len(padFields) != 0 && len(padFields) != len(fields) {
+		panic("lir: AddStructTypeWithPadding padFields length mismatch")
+	}
 	for _, fid := range fields {
 		if !c.ValidTypeID(fid) || c.types[fid].kind == PhysVoid {
 			panic("lir: AddStructType invalid field TypeID")
@@ -134,13 +145,22 @@ func (c *CGU) AddStructType(size, align int64, packed bool, fields ...TypeID) Ty
 	id := TypeID(len(c.types))
 	cp := make([]TypeID, len(fields))
 	copy(cp, fields)
+	var padCopy []bool
+	for _, isPad := range padFields {
+		if isPad {
+			padCopy = make([]bool, len(padFields))
+			copy(padCopy, padFields)
+			break
+		}
+	}
 	c.types = append(c.types, physTypeRecord{
-		id:     id,
-		kind:   PhysStruct,
-		size:   size,
-		align:  align,
-		packed: packed,
-		fields: cp,
+		id:        id,
+		kind:      PhysStruct,
+		size:      size,
+		align:     align,
+		packed:    packed,
+		fields:    cp,
+		padFields: padCopy,
 	})
 	return id
 }

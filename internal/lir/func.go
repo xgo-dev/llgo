@@ -255,10 +255,11 @@ func (f *Func) SetCallSig(id ssa.ValueID, sig FuncSig) {
 		f.callSigs = make(map[ssa.ValueID]FuncSig)
 	}
 	f.callSigs[id] = FuncSig{
-		CallConv: sig.CallConv,
-		Variadic: sig.Variadic,
-		Params:   slices.Clone(sig.Params),
-		Results:  slices.Clone(sig.Results),
+		CallConv:    sig.CallConv,
+		Variadic:    sig.Variadic,
+		Params:      slices.Clone(sig.Params),
+		Results:     slices.Clone(sig.Results),
+		ResultSpecs: slices.Clone(sig.ResultSpecs),
 	}
 }
 

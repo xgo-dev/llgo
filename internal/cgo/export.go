@@ -15,7 +15,7 @@ import (
 )
 
 func validateExportDirective(
-	filename string, d directive.Directive, spec *target.Spec, fset *token.FileSet,
+	filename string, d directive.Directive, fd *directive.FileDirectives, spec *target.Spec, fset *token.FileSet,
 	preamble *PreambleDecls, seenExports map[string]diag.Span, out *[]ExportFunc, bag *diag.Bag,
 ) {
 	span := spanFromTokenPos(fset, filename, d.Pos)
@@ -53,7 +53,15 @@ func validateExportDirective(
 		return
 	}
 
-	ef := ExportFunc{File: filename, GoName: fn.Name.Name, ExportName: d.LinkTarget, Pos: d.Pos}
+	cc := directive.CallConvCdecl
+	if fd != nil {
+		for _, nd := range fd.ForNode(fn) {
+			if nd.Kind == directive.KindLLGoStdcall {
+				cc = directive.CallConvStdcall
+			}
+		}
+	}
+	ef := ExportFunc{File: filename, GoName: fn.Name.Name, ExportName: d.LinkTarget, CallConv: cc, Pos: d.Pos}
 	valid := true
 	if fn.Type.Params != nil {
 		idx := 0
@@ -249,7 +257,11 @@ func emitExportHeader(spec *target.Spec, pa *PackageAnalysis) []byte {
 				cparams = append(cparams, p.CType+" "+p.Name)
 			}
 		}
-		fmt.Fprintf(&b, "extern %s %s(%s);\n", retType, ef.ExportName, strings.Join(cparams, ", "))
+		ccAttr := ""
+		if ef.CallConv == directive.CallConvStdcall {
+			ccAttr = "__stdcall "
+		}
+		fmt.Fprintf(&b, "extern %s %s%s(%s);\n", retType, ccAttr, ef.ExportName, strings.Join(cparams, ", "))
 	}
 	b.WriteString("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* _LLGO_CGO_EXPORT_H */\n")
 	return []byte(b.String())

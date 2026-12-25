@@ -54,10 +54,23 @@ const (
 	ParamSwiftSelf                       // Closure env / MakeFunc context register (X20/R13)
 )
 
+// IntSign records backend-agnostic integer signedness semantics so Stage 7
+// target C ABI lowering can derive target-specific extension attributes
+// (e.g., signext vs zeroext) without baking LLVM attributes into LIR.
+type IntSign uint8
+
+const (
+	SignUnknown IntSign = iota
+	SignSigned
+	SignUnsigned
+)
+
 type ParamSpec struct {
-	TypeID    TypeID
-	Attr      ParamAttr
-	ByValSize int64 // Byte size of aggregate when IsByVal() or IsSRet()
+	TypeID      TypeID
+	LogicalType TypeID // Optional full logical aggregate TypeID when TypeID is PhysPtr (>64B by-address)
+	Attr        ParamAttr
+	Sign        IntSign
+	ByValSize   int64 // Byte size of aggregate when IsByVal() or IsSRet()
 }
 
 func (p ParamSpec) IsSRet() bool      { return p.Attr&ParamSRet != 0 }
@@ -65,12 +78,48 @@ func (p ParamSpec) IsByVal() bool     { return p.Attr&ParamByVal != 0 }
 func (p ParamSpec) IsNoCapture() bool { return p.Attr&ParamNoCapture != 0 }
 func (p ParamSpec) IsReadOnly() bool  { return p.Attr&ParamReadOnly != 0 }
 func (p ParamSpec) IsSwiftSelf() bool { return p.Attr&ParamSwiftSelf != 0 }
+func (p ParamSpec) EffectiveType() TypeID {
+	if p.LogicalType != 0 {
+		return p.LogicalType
+	}
+	return p.TypeID
+}
+
+// ResultSpec carries symmetric backend-agnostic metadata for a return value.
+type ResultSpec struct {
+	TypeID      TypeID
+	LogicalType TypeID // Optional full logical aggregate TypeID
+	Sign        IntSign
+}
+
+func (r ResultSpec) EffectiveType() TypeID {
+	if r.LogicalType != 0 {
+		return r.LogicalType
+	}
+	return r.TypeID
+}
 
 type FuncSig struct {
-	CallConv CallConv
-	Variadic bool
-	Params   []ParamSpec
-	Results  []TypeID // 0, 1, or small register-return tuple
+	CallConv    CallConv
+	Variadic    bool
+	Params      []ParamSpec  // When Variadic == true, holds ONLY the fixed prefix (len(Params) == fixed count)
+	Results     []TypeID     // 0, 1, or small register-return tuple
+	ResultSpecs []ResultSpec // Optional symmetric result metadata; when non-empty, len == len(Results)
+}
+
+// ResultSpecAt returns the ResultSpec for result i, falling back to Results[i]
+// with SignUnknown when ResultSpecs is not populated.
+func (s FuncSig) ResultSpecAt(i int) ResultSpec {
+	if i < 0 {
+		return ResultSpec{}
+	}
+	if i < len(s.ResultSpecs) {
+		return s.ResultSpecs[i]
+	}
+	if i < len(s.Results) {
+		return ResultSpec{TypeID: s.Results[i]}
+	}
+	return ResultSpec{}
 }
 
 type SectionAttr struct {

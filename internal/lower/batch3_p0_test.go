@@ -267,15 +267,29 @@ func TestLowerDirectCallFlagAndIndirectCallConv(t *testing.T) {
 	}
 
 	stdFn := cgu.Func("example.com/icall.IndirectStdcall")
-	if countCallSym(stdFn, "runtime.setClosureCtx") != 0 || countOp(stdFn, lir.OpLoad) != 0 {
-		t.Fatalf("native stdcall indirect must skip setClosureCtx and *funcval load")
+	if countCallSym(stdFn, "runtime.setClosureCtx") != 0 {
+		t.Fatalf("native stdcall indirect must skip setClosureCtx")
 	}
 	foundStd := false
+	foundInCSince := false
+	var stdParam0 ssa.ValueID
 	for bi := range stdFn.NumBlocks() {
 		b := stdFn.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := stdFn.Value(b.ValueID(vi))
+			if v.Op == lir.OpParam && v.AuxInt == 0 {
+				stdParam0 = v.ID
+			}
+			if v.Op == lir.OpLoad && v.NumArgs() > 0 && v.Arg(0).ID == stdParam0 {
+				t.Fatalf("native stdcall indirect must not dereference *funcval from p0")
+			}
+			if v.Op == lir.OpAtomicStore && v.AuxSym == "inCSince" {
+				foundInCSince = true
+			}
 			if v.Op == lir.OpCallIndirect {
+				if v.NumArgs() == 0 || v.Arg(0).ID != stdParam0 {
+					t.Fatalf("native stdcall indirect must invoke p0 directly, got arg0=%v", v.Arg(0).ID)
+				}
 				if lir.CallConv(v.AuxInt) != lir.CCStdcall {
 					t.Fatalf("stdcall OpCallIndirect AuxInt = %d, want CCStdcall (%d)", v.AuxInt, lir.CCStdcall)
 				}
@@ -289,6 +303,9 @@ func TestLowerDirectCallFlagAndIndirectCallConv(t *testing.T) {
 	}
 	if !foundStd {
 		t.Fatal("missing OpCallIndirect in IndirectStdcall")
+	}
+	if !foundInCSince {
+		t.Fatal("blocking native stdcall indirect must emit inCSince C-call transition")
 	}
 
 	cFn := cgu.Func("example.com/icall.IndirectCdecl")

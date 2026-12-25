@@ -22,6 +22,9 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},
 		{Name: "exitsyscall", Category: "coro_tls"},
+		{Name: "cgocallbackEnter", Category: "coro_tls"},
+		{Name: "cgocallbackExit", Category: "coro_tls"},
+		{Name: "cgocallbackUnwind", Category: "coro_tls"},
 		{Name: "Goexit", Category: "coro_tls"},
 
 		// Precise GC & Shadow Stack

@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/diag"
@@ -74,7 +75,21 @@ func parseLLGoDirective(
 					Code:     "LLGO0102",
 					Severity: diag.SeverityError,
 					Span:     spanFromPos(fset, pos),
-					Message:  fmt.Sprintf("//llgo:%s is valid only on standalone `type Name func(...)` declarations", name),
+					Message:  fmt.Sprintf("//llgo:%s is valid only on standalone `type Name func(...)` or exported top-level function declarations", name),
+				})
+			}
+		} else if isAttached && !inBody && att.isFunc {
+			fn := att.node.(*ast.FuncDecl)
+			d.Target = fn
+			if fn.Name != nil {
+				d.LocalName = fn.Name.Name
+			}
+			if fn.Recv != nil {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0102",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  fmt.Sprintf("//llgo:%s cannot be applied to a method", name),
 				})
 			}
 		} else {
@@ -82,7 +97,7 @@ func parseLLGoDirective(
 				Code:     "LLGO0102",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("//llgo:%s must immediately precede a standalone `type Name func(...)` declaration", name),
+				Message:  fmt.Sprintf("//llgo:%s must immediately precede a standalone `type Name func(...)` or exported top-level function declaration", name),
 			})
 		}
 		add(d)
@@ -145,6 +160,100 @@ func parseLLGoDirective(
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
 				Message:  "//llgo:nonblocking must immediately precede a function or method declaration",
+			})
+		}
+		add(d)
+
+	case "section":
+		if len(args) != 1 || !isValidSectionName(args[0]) {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgo:section requires exactly one valid section name argument: `//llgo:section <name>`",
+			})
+			return
+		}
+		d := Directive{
+			Kind:    KindLLGoSection,
+			prefix:  PrefixLLGo,
+			Pos:     pos,
+			Raw:     raw,
+			Section: args[0],
+		}
+		if isAttached && !inBody && att.isFunc {
+			fn := att.node.(*ast.FuncDecl)
+			d.Target = fn
+			if fn.Name != nil {
+				d.LocalName = fn.Name.Name
+			}
+		} else if isAttached && !inBody && att.tok == token.VAR {
+			if vs, ok := att.node.(*ast.ValueSpec); ok && len(vs.Names) == 1 {
+				d.Target = vs
+				d.LocalName = vs.Names[0].Name
+			} else {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0102",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  "//llgo:section must apply to a single package-level variable or function declaration",
+				})
+			}
+		} else {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0102",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgo:section must immediately precede a function or package-level var declaration",
+			})
+		}
+		add(d)
+
+	case "align":
+		if len(args) != 1 {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgo:align requires exactly one power-of-two byte alignment argument: `//llgo:align <N>`",
+			})
+			return
+		}
+		n, err := strconv.ParseInt(args[0], 10, 32)
+		if err != nil || n < 1 || n > 65536 || n&(n-1) != 0 {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  fmt.Sprintf("invalid //llgo:align value %q: must be a power of two between 1 and 65536", args[0]),
+			})
+			return
+		}
+		d := Directive{
+			Kind:   KindLLGoAlign,
+			prefix: PrefixLLGo,
+			Pos:    pos,
+			Raw:    raw,
+			Align:  int32(n),
+		}
+		if isAttached && !inBody && att.tok == token.VAR {
+			if vs, ok := att.node.(*ast.ValueSpec); ok && len(vs.Names) == 1 {
+				d.Target = vs
+				d.LocalName = vs.Names[0].Name
+			} else {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0102",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  "//llgo:align must apply to a single package-level variable declaration",
+				})
+			}
+		} else {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0102",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgo:align is only allowed on package-level var declarations",
 			})
 		}
 		add(d)
@@ -296,7 +405,7 @@ func parseLLGoInternalDirective(
 		}
 		add(d)
 
-	case "cdecl", "stdcall", "link", "nonblocking":
+	case "cdecl", "stdcall", "link", "nonblocking", "section", "align":
 		// Disjoint namespace rule: public directives must never use //llgointernal:*.
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0104",
@@ -586,6 +695,19 @@ func isLLVMTypeOverloadSuffix(seg string) bool {
 		return true
 	}
 	return false
+}
+
+func isValidSectionName(sec string) bool {
+	if sec == "" {
+		return false
+	}
+	for i := range len(sec) {
+		c := sec[i]
+		if c <= 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 func isAllDigits(s string) bool {

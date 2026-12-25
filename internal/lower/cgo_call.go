@@ -2,18 +2,89 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower/cabi"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// lowerCCall lowers a C/foreign call (OpForeignCall or native CallConv OpCall):
+// resolveCCallSite inspects a GoIR call op and returns (isC, isIndirect, rawSym,
+// cc, variadic, nFixedArgs) so entry_slots.go and lowerCCall stay in exact sync.
+func (fl *funcLowerer) resolveCCallSite(v goir.Value) (isC, isIndirect bool, rawSym string, cc directive.CallConv, variadic bool, nFixed int) {
+	switch v.Op() {
+	case goir.OpForeignCall:
+		sym := v.SymName()
+		if sym == "" && v.NumArgs() > 0 {
+			fnT := v.Arg(0).Type()
+			cc = directive.CallConvCdecl
+			if fnT.Kind() == goir.TypeFunc && fnT.IsNativeFunc() {
+				cc = fnT.CallConv()
+				variadic = fnT.IsVariadic()
+				nFixed = fnT.NumParams()
+			} else {
+				nFixed = v.NumArgs() - 1
+			}
+			return true, true, "", cc, variadic, nFixed
+		}
+		cc = directive.CallConvCdecl
+		if strings.HasPrefix(sym, "stdcall.") {
+			cc = directive.CallConvStdcall
+		}
+		cSym := stripCPrefix(sym)
+		if callee := fl.pl.pkg.Func(cSym); callee.Valid() && callee.Sig().IsNativeFunc() {
+			cc = callee.Sig().CallConv()
+			variadic = callee.Sig().IsVariadic()
+			nFixed = callee.Sig().NumParams()
+		} else {
+			nFixed = v.NumArgs()
+		}
+		return true, false, sym, cc, variadic, nFixed
+
+	case goir.OpPyCall:
+		return true, false, v.SymName(), directive.CallConvCdecl, false, v.NumArgs()
+
+	case goir.OpCall:
+		if callee := fl.pl.pkg.Func(v.SymName()); callee.Valid() && !callee.IsDefined() && callee.Sig().IsNativeFunc() {
+			return true, false, v.SymName(), callee.Sig().CallConv(), callee.Sig().IsVariadic(), callee.Sig().NumParams()
+		}
+
+	case goir.OpCallIndirect:
+		if v.NumArgs() > 0 && v.Arg(0).Type().IsNativeFunc() {
+			fnT := v.Arg(0).Type()
+			return true, true, "", fnT.CallConv(), fnT.IsVariadic(), fnT.NumParams()
+		}
+	}
+	return false, false, "", directive.CallConvGo, false, 0
+}
+
+// promoteVariadicCArg applies ISO C default argument promotions (C11 6.5.2.2p6)
+// for variadic actual arguments beyond the fixed parameter prefix:
+//   - float32 -> double (OpFPExt)
+//   - int8 / int16 -> int32 (OpSExt)
+//   - uint8 / uint16 / bool -> int32 (OpZExt)
+func (fl *funcLowerer) promoteVariadicCArg(goT goir.Type, lirVal ssa.ValueID) ssa.ValueID {
+	switch goT.Kind() {
+	case goir.TypeFloat32:
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpFPExt, fl.tl.f64T, 0, "", lirVal)
+	case goir.TypeInt8, goir.TypeInt16:
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i32T, 0, "", lirVal)
+	case goir.TypeUint8, goir.TypeUint16, goir.TypeBool:
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i32T, 0, "", lirVal)
+	default:
+		return lirVal
+	}
+}
+
+// lowerCCall lowers a direct or indirect C/foreign call (OpForeignCall,
+// OpPyCall, or native CallConv OpCall / OpCallIndirect) into clean,
+// backend-agnostic LIR with logical CallConv (CCC / CCStdcall), leaving all
+// target-specific struct coercion, HFA, sret/byval, and signext/zeroext
+// classification to Stage 7 (internal/backend/llvm/cabi):
 //   - Allowlisted non-blocking C calls (or FlagNonBlock): direct zero-overhead
-//     OpCall with FlagNoUnwind (no TLS lookup, no inCSince/cState, no CFence).
+//     call with FlagNoUnwind (no TLS lookup, no inCSince/cState, no CFence).
 //   - Blocking / non-allowlisted C calls:
 //   - Single-state-word inCSince/cState entry (atomic.store seq_cst 1) and
 //     balanced exit (atomic.cmpxchg seq_cst 1->0 + cold runtime.exitsyscall)
@@ -24,41 +95,85 @@ import (
 //   - Honors NewGen's Call-Boundary Root-Handoff ABI Contract by registering
 //     traceable Go base roots of all pointer/uintptr arguments in KeepAlives.
 func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.CallConv) error {
-	cSym := cabi.StripCPrefix(rawSym)
-	if cSym == "" {
-		cSym = rawSym
+	_, isIndirect, _, _, variadic, nFixed := fl.resolveCCallSite(v)
+	cSym := ""
+	if !isIndirect {
+		cSym = stripCPrefix(rawSym)
+		if cSym == "" {
+			cSym = rawSym
+		}
 	}
 
-	resTypes := fl.dataResultTypes(v)
-	argTypes := make([]goir.Type, v.NumArgs())
-	for i := range argTypes {
-		argTypes[i] = v.Arg(i).Type()
+	argStart := 0
+	var calleePtr ssa.ValueID
+	if isIndirect {
+		argStart = 1
+		calleePtr = fl.getVal(v.ArgID(0))
 	}
-	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, cc, false)
+
+	nActual := max(v.NumArgs()-argStart, 0)
+	if !variadic || nFixed > nActual {
+		nFixed = nActual
+	}
+	resTypes := fl.dataResultTypes(v)
+
+	// When variadic, lir.FuncSig.Params holds ONLY the fixed prefix (len(Params)
+	// is the fixed prefix count); actual callArgs carry all fixed + variadic args.
+	fixedArgTypes := make([]goir.Type, nFixed)
+	for i := range nFixed {
+		fixedArgTypes[i] = v.Arg(argStart + i).Type()
+	}
+	ls, err := fl.tl.lowerCallSig(fixedArgTypes, resTypes, cc, variadic)
 	if err != nil {
 		return err
 	}
 
-	callArgs, sretSlot := fl.prepareCallArgsAndSRet(v, ls)
+	callArgs := make([]ssa.ValueID, 0, nActual+ls.paramOffset)
+	var sretSlot ssa.ValueID
+	if ls.hasSRet {
+		sretSlot = fl.preSRetSlot[v.ID()]
+		callArgs = append(callArgs, sretSlot)
+	}
+	for i := range nActual {
+		goArg := v.Arg(argStart + i)
+		argVal := fl.getVal(v.ArgID(argStart + i))
+		if ls.sig.Variadic && i >= nFixed {
+			argVal = fl.promoteVariadicCArg(goArg.Type(), argVal)
+		}
+		callArgs = append(callArgs, argVal)
+	}
 	callRetType := fl.callResultType(ls)
+
+	emitDirectOrIndirect := func(blk ssa.BlockID) ssa.ValueID {
+		var cid ssa.ValueID
+		if isIndirect {
+			indArgs := make([]ssa.ValueID, 0, 1+len(callArgs))
+			indArgs = append(indArgs, calleePtr)
+			indArgs = append(indArgs, callArgs...)
+			cid = fl.lirFn.AddValue(blk, lir.OpCallIndirect, callRetType, int64(ls.sig.CallConv), "", indArgs...)
+		} else {
+			cid = fl.lirFn.AddValue(blk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
+		}
+		fl.lirFn.Value(cid).SetPos(v.Pos())
+		if ls.needsCallSig() || isIndirect {
+			fl.lirFn.SetCallSig(cid, ls.sig)
+		}
+		return cid
+	}
 
 	// Fast path 1: Allowlisted or explicitly //llgo:nonblocking C call -> direct
 	// zero-overhead call (no inCSince, no TLS, no CFence, no GC safepoint).
-	if v.HasFlag(goir.FlagNonBlock) || cabi.IsAllowlistedNonBlockingC(cSym) {
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
+	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && isAllowlistedNonBlockingC(cSym)) {
+		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		fl.lirFn.Value(callID).SetPos(v.Pos())
-		if ls.needsCallSig() {
-			fl.lirFn.SetCallSig(callID, ls.sig)
-		}
 		return fl.bindCallResults(v, ls, callID, sretSlot)
 	}
 
 	// Blocking / non-allowlisted C call.
-	keepAlives := fl.collectCallKeepAlives(v, callArgs[ls.paramOffset:])
+	keepAlives := fl.collectCallKeepAlivesFrom(v, argStart)
 	needEnter := !v.HasFlag(goir.FlagNoEnterC)
 	needExit := !v.HasFlag(goir.FlagNoExitC)
-	needsCFence := !v.HasFlag(goir.FlagNoCFence) && !cabi.IsNoCFenceC(cSym) &&
+	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !isNoCFenceC(cSym)) &&
 		(v.HasFlag(goir.FlagCWrapSafe) || (fl.pl.facts != nil && fl.pl.facts.HasCCallback()))
 
 	tlsLayout := gc.TLSLayoutForTarget(fl.tl.wordSize, fl.tl.addrSize)
@@ -100,7 +215,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		}
 
 		// Clear tls.suspFrame after reacquiring P and before any Go defer/resume.
-		suspPtr := fl.lirFn.AddValue(bHandoff, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "tls.suspFrame", tlsVal)
+		suspPtr := fl.lirFn.AddValue(bHandoff, lir.OpFieldPtr, fl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 		nullPtr := fl.lirFn.AddValue(bHandoff, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		_ = fl.lirFn.AddValue(bHandoff, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", suspPtr, nullPtr)
 
@@ -124,11 +239,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		if needEnter {
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicStore, fl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 		}
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
-		fl.lirFn.Value(callID).SetPos(v.Pos())
-		if ls.needsCallSig() {
-			fl.lirFn.SetCallSig(callID, ls.sig)
-		}
+		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.markSafepoint(callID, keepAlives)
 
 		bNorm := fl.lirFn.AddBlock()
@@ -158,33 +269,30 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	// fastPath(site, tok) = (tok != 0xFFFF_FFFF && site == tok).
 	fl.pl.cfenceSiteCount++
 	siteIdx := fl.pl.cfenceSiteCount
+	siteLabel := cSym
+	if isIndirect {
+		siteLabel = "indirect"
+	}
 	siteSym := fl.pl.addGlobal(lir.Global{
-		Sym:     fmt.Sprintf("%s.%s.%d$site", fl.goFn.Sym(), cSym, siteIdx),
+		Sym:     fmt.Sprintf("%s.%s.%d$site", fl.goFn.Sym(), siteLabel, siteIdx),
 		TypeID:  fl.tl.i32T,
 		Linkage: lir.LinkInternal,
 		Vis:     lir.VisHidden,
 		Align:   4,
 	})
-	cfenceSym := fmt.Sprintf("%s.%s.%d$cfence", fl.goFn.Sym(), cSym, siteIdx)
-	if !fl.pl.seenFuncs[cfenceSym] {
-		cabi.EmitCFenceWrapper(cabi.CFenceSpec{
-			CGU:         fl.pl.cgu,
-			WordSize:    fl.tl.wordSize,
-			AddrSize:    fl.tl.addrSize,
-			VoidT:       fl.tl.voidT,
-			I1T:         fl.tl.i1T,
-			I32T:        fl.tl.i32T,
-			PtrT:        fl.tl.ptrT,
-			CFenceSym:   cfenceSym,
-			CSym:        cSym,
-			SiteSym:     siteSym,
-			CallSig:     ls.sig,
-			CallRetType: callRetType,
-			NeedEnter:   needEnter,
-			NeedExit:    needExit,
-		})
-		fl.pl.seenFuncs[cfenceSym] = true
+	cfenceSym := fmt.Sprintf("%s.%s.%d$cfence", fl.goFn.Sym(), siteLabel, siteIdx)
+	coldArgs := callArgs
+	coldParamTypes := make([]lir.TypeID, 0, len(callArgs)+1)
+	if isIndirect {
+		coldArgs = make([]ssa.ValueID, 0, 1+len(callArgs))
+		coldArgs = append(coldArgs, calleePtr)
+		coldArgs = append(coldArgs, callArgs...)
+		coldParamTypes = append(coldParamTypes, fl.tl.ptrT)
 	}
+	for _, a := range callArgs {
+		coldParamTypes = append(coldParamTypes, fl.lirFn.Value(a).TypeID)
+	}
+	fl.pl.emitCFenceWrapper(cfenceSym, cSym, isIndirect, siteSym, ls.sig, coldParamTypes, callRetType, needEnter, needExit)
 
 	siteAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, siteSym)
 	tokAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "__llgo_cfence_safe_token")
@@ -204,11 +312,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	if needEnter {
 		_ = fl.lirFn.AddValue(bFast, lir.OpAtomicStore, fl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 	}
-	fastCallID := fl.lirFn.AddValue(bFast, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
-	fl.lirFn.Value(fastCallID).SetPos(v.Pos())
-	if ls.needsCallSig() {
-		fl.lirFn.SetCallSig(fastCallID, ls.sig)
-	}
+	fastCallID := emitDirectOrIndirect(bFast)
 	fl.markSafepoint(fastCallID, keepAlives)
 
 	bFastNorm := fl.lirFn.AddBlock()
@@ -233,11 +337,8 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	emitFastUnwind(bFastUnw)
 
 	// Cold path: out-of-line $cfence wrapper handles setjmp fence & cState exit internally.
-	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, int64(ls.sig.CallConv), cfenceSym, callArgs...)
+	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, int64(lir.CCGo), cfenceSym, coldArgs...)
 	fl.lirFn.Value(coldCallID).SetPos(v.Pos())
-	if ls.needsCallSig() {
-		fl.lirFn.SetCallSig(coldCallID, ls.sig)
-	}
 	fl.markSafepoint(coldCallID, keepAlives)
 
 	bColdNorm := fl.lirFn.AddBlock()
@@ -247,7 +348,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	joinVals = append(joinVals, coldCallID)
 
 	exCold := fl.lirFn.AddValue(bColdUnw, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-	suspPtrCold := fl.lirFn.AddValue(bColdUnw, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "tls.suspFrame", tlsVal)
+	suspPtrCold := fl.lirFn.AddValue(bColdUnw, lir.OpFieldPtr, fl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 	nullPtrCold := fl.lirFn.AddValue(bColdUnw, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	_ = fl.lirFn.AddValue(bColdUnw, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", suspPtrCold, nullPtrCold)
 	if fl.hasDefer {
