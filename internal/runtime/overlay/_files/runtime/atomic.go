@@ -16,6 +16,10 @@ func rtAtomicLoad32(p *uint32) uint32 { return *p }
 
 //go:noinline
 //go:nosplit
+func rtAtomicLoadSeq32(p *uint32) uint32 { return *p }
+
+//go:noinline
+//go:nosplit
 func rtAtomicLoadRelaxed32(p *uint32) uint32 { return *p }
 
 //go:noinline
@@ -134,7 +138,18 @@ var rtMultiM uint32
 
 // rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,
 // 2=locked contended) with a zero-overhead bypass when rtMultiM == 0.
-// Callers MUST NOT trigger STW GC or park for STW while holding an rtMutex.
+//
+// STW, GC-root, and lock-hierarchy contract:
+//   - Callers MUST NOT trigger STW GC, park for STW, or perform blocking C /
+//     syscall transitions while holding an rtMutex.
+//   - lock/lockSlow MUST NOT transition mp.cState to mCStateIdle or call
+//     rtExitIdleM/gcSTWPark: doing so breaks the single-waiter futex wakeup
+//     chain across STW (deadlocking co-waiters with mp.locks > 0 against
+//     gcStopTheWorld) and exposes unrooted pointers held in registers of
+//     //go:nosplit callers to precise-GC sweeping.
+//   - All runtime mutexes are leaf locks (zero lock nesting), except selectgo
+//     acquiring multiple rtChan.lock instances in strictly ascending pointer
+//     address order and one-time rtMapsInitLock -> rtRandLock.
 type rtMutex struct {
 	state uint32
 }
@@ -144,10 +159,10 @@ func (mu *rtMutex) lock() {
 	if rtMultiM == 0 {
 		return
 	}
+	if mp := gTLS.m; mp != nil {
+		mp.locks++
+	}
 	if rtAtomicCas32(&mu.state, 0, 1) {
-		if mp := gTLS.m; mp != nil {
-			mp.locks++
-		}
 		return
 	}
 	mu.lockSlow()
@@ -156,32 +171,17 @@ func (mu *rtMutex) lock() {
 //go:noinline
 //go:nosplit
 func (mu *rtMutex) lockSlow() {
-	mp := gTLS.m
 	for spin := 0; spin < 40; spin++ {
 		if rtAtomicLoadRelaxed32(&mu.state) == 0 && rtAtomicCas32(&mu.state, 0, 1) {
-			if mp != nil {
-				mp.locks++
-			}
 			return
 		}
 		rtProcPause()
 	}
 	for {
 		if rtAtomicXchg32(&mu.state, 2) == 0 {
-			if mp != nil {
-				mp.locks++
-			}
 			return
 		}
-		if mp != nil && mp.locks == 0 {
-			mp.activePanic = ehActivePanicPtr()
-			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-			osFutexWait(&mu.state, 2, -1)
-			rtExitIdleM(mp)
-			mp.activePanic = nil
-		} else {
-			osFutexWait(&mu.state, 2, -1)
-		}
+		osFutexWait(&mu.state, 2, -1)
 	}
 }
 

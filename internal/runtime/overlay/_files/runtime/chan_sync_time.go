@@ -414,6 +414,18 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 }
 
 //go:nosplit
+func chansendFinish(closed bool, wakeG *g) bool {
+	if closed {
+		rtFatalWrite("panic: send on closed channel\n")
+		osExit(2)
+	}
+	if wakeG != nil {
+		goready(wakeG)
+	}
+	return true
+}
+
+//go:nosplit
 func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	if chRaw == nil {
 		if !block {
@@ -432,30 +444,27 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	ch.lock.lock()
 	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
 		ch.lock.unlock()
-		if closed {
-			rtFatalWrite("panic: send on closed channel\n")
-			osExit(2)
-		}
-		if wakeG != nil {
-			goready(wakeG)
-		}
-		return true
+		return chansendFinish(closed, wakeG)
 	}
 	if !block {
 		ch.lock.unlock()
 		return false
 	}
+	ch.lock.unlock()
 
+	// Allocate sudog and suspend frame strictly outside ch.lock so ch.lock
+	// never nests with rtSudogLock, rtCFramePoolLock, or gcHeapLock.
 	gp := rtCurrentG()
 	sg := acquireSudog()
 	sg.g = gp
 	sg.ch = ch
 	sg.elem = val
 	sg.isSend = true
-
-	if rtCanSuspend() {
+	canSusp := rtCanSuspend()
+	var frameRaw unsafe.Pointer
+	if canSusp {
 		hdrSz := unsafe.Sizeof(leafChanSendFrame{})
-		frameRaw := coroPoolAlloc(hdrSz + ch.elemSize)
+		frameRaw = coroPoolAlloc(hdrSz + ch.elemSize)
 		frame := (*leafChanSendFrame)(frameRaw)
 		if ch.elemSize > 0 {
 			payload := unsafe.Add(frameRaw, hdrSz)
@@ -465,14 +474,24 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			sg.elem = payload
 		}
 		frame.sg = sg
-		ch.sendq.enqueue(sg)
+	}
+
+	ch.lock.lock()
+	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
+		ch.lock.unlock()
+		if frameRaw != nil {
+			coroPoolFree(frameRaw)
+		}
+		releaseSudog(sg)
+		return chansendFinish(closed, wakeG)
+	}
+	ch.sendq.enqueue(sg)
+	if canSusp {
 		gopark(waitReasonChanSend)
 		ch.lock.unlock()
 		rtPublishLeafFrame(frameRaw, rtResumeCodePtr(leafChanSendResume))
 		return false
 	}
-
-	ch.sendq.enqueue(sg)
 	ch.lock.unlock()
 	rtMainWaitFlag(&sg.completed)
 	wasClosed := sg.closed
@@ -512,6 +531,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		ch.lock.unlock()
 		return false, false
 	}
+	ch.lock.unlock()
 
 	gp := rtCurrentG()
 	sg := acquireSudog()
@@ -519,17 +539,24 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	sg.ch = ch
 	sg.elem = val
 
+	ch.lock.lock()
+	if sel, ok, wakeG := chanrecvTryLocked(ch, val); sel {
+		ch.lock.unlock()
+		releaseSudog(sg)
+		if wakeG != nil {
+			goready(wakeG)
+		}
+		return true, ok
+	}
+	ch.recvq.enqueue(sg)
 	if rtCanSuspend() {
-		frame := (*leafChanRecvFrame)(coroPoolAlloc(unsafe.Sizeof(leafChanRecvFrame{})))
-		frame.sg = sg
-		ch.recvq.enqueue(sg)
 		gopark(waitReasonChanRecv)
 		ch.lock.unlock()
+		frame := (*leafChanRecvFrame)(coroPoolAlloc(unsafe.Sizeof(leafChanRecvFrame{})))
+		frame.sg = sg
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafChanRecvResume))
 		return false, false
 	}
-
-	ch.recvq.enqueue(sg)
 	ch.lock.unlock()
 	rtMainWaitFlag(&sg.completed)
 	ok := sg.success
@@ -560,16 +587,18 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		}
 		return ok
 	}
+	ch.lock.unlock()
 
 	gp := rtCurrentG()
 	sg := acquireSudog()
 	sg.g = gp
 	sg.ch = ch
 	sg.elem = dst
-
-	if rtCanSuspend() {
+	canSusp := rtCanSuspend()
+	var frameRaw unsafe.Pointer
+	if canSusp {
 		hdrSz := unsafe.Sizeof(leafChanRecvGoFrame{})
-		frameRaw := coroPoolAlloc(hdrSz + ch.elemSize)
+		frameRaw = coroPoolAlloc(hdrSz + ch.elemSize)
 		frame := (*leafChanRecvGoFrame)(frameRaw)
 		if ch.elemSize > 0 {
 			sg.elem = unsafe.Add(frameRaw, hdrSz)
@@ -579,14 +608,27 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		frame.sg = sg
 		frame.elemSize = ch.elemSize
 		frame.hasOk = hasOk
-		ch.recvq.enqueue(sg)
+	}
+
+	ch.lock.lock()
+	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
+		ch.lock.unlock()
+		if frameRaw != nil {
+			coroPoolFree(frameRaw)
+		}
+		releaseSudog(sg)
+		if wakeG != nil {
+			goready(wakeG)
+		}
+		return ok
+	}
+	ch.recvq.enqueue(sg)
+	if canSusp {
 		gopark(waitReasonChanRecv)
 		ch.lock.unlock()
 		rtPublishLeafFrame(frameRaw, rtResumeCodePtr(leafChanRecvGoResume))
 		return false
 	}
-
-	ch.recvq.enqueue(sg)
 	ch.lock.unlock()
 	rtMainWaitFlag(&sg.completed)
 	ok := sg.success
@@ -616,19 +658,6 @@ func closechan(chRaw unsafe.Pointer) {
 	nWake := 0
 	var extraWake *g
 
-	pushWake := func(gp *g) {
-		if gp == nil {
-			return
-		}
-		if nWake < len(wakeBatch) {
-			wakeBatch[nWake] = gp
-			nWake++
-		} else {
-			gp.schedNext = extraWake
-			extraWake = gp
-		}
-	}
-
 	for {
 		sg := ch.recvq.dequeue()
 		if sg == nil {
@@ -640,7 +669,15 @@ func closechan(chRaw unsafe.Pointer) {
 		if sg.elem != nil && ch.elemSize > 0 {
 			memclrNoHeapPointers(sg.elem, ch.elemSize)
 		}
-		pushWake(completeSudog(sg, false, false))
+		if gp := completeSudog(sg, false, false); gp != nil {
+			if nWake < len(wakeBatch) {
+				wakeBatch[nWake] = gp
+				nWake++
+			} else {
+				gp.schedNext = extraWake
+				extraWake = gp
+			}
+		}
 	}
 	for {
 		sg := ch.sendq.dequeue()
@@ -650,7 +687,15 @@ func closechan(chRaw unsafe.Pointer) {
 		if !claimSudog(sg) {
 			continue
 		}
-		pushWake(completeSudog(sg, false, true))
+		if gp := completeSudog(sg, false, true); gp != nil {
+			if nWake < len(wakeBatch) {
+				wakeBatch[nWake] = gp
+				nWake++
+			} else {
+				gp.schedNext = extraWake
+				extraWake = gp
+			}
+		}
 	}
 	ch.lock.unlock()
 

@@ -78,7 +78,7 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 		return spec == nil || IsARM64(spec)
 
 	// Non-Wasm hardware atomic and pause intrinsics for pure-Go M:N runtime.
-	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadRelaxed32",
+	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
 		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32",
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",

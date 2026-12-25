@@ -430,16 +430,16 @@ func rtExitIdleM(mp *mState) {
 			gcSTWCheck()
 			return
 		}
-		if rtAtomicLoad32(&gcSTWRequested) == 0 {
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			if st == mCStateIdle && rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle), uint32(mCStateGo)) {
-				if rtAtomicLoad32(&gcSTWRequested) == 0 {
+				if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 					return
 				}
 				gcSTWPark()
 				return
 			}
 			if st == mCStateDetachedSTW && rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
-				if rtAtomicLoad32(&gcSTWRequested) == 0 {
+				if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 					return
 				}
 				gcSTWPark()
@@ -447,7 +447,7 @@ func rtExitIdleM(mp *mState) {
 			}
 		}
 		seq := rtAtomicLoad32(&gcSTWSeq)
-		if rtAtomicLoad32(&gcSTWRequested) != 0 {
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			osFutexWait(&gcSTWSeq, seq, 1_000_000)
 		}
 	}
@@ -536,7 +536,7 @@ func rtWorkerLoop(mp *mState) {
 			rtAtomicXadd32(&rtRetiredWorkers, 1)
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 			rtNotifyMainIfAllIdle()
-			if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) && rtAtomicLoad32(&gcSTWRequested) == 0 {
+			if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 				osFutexWait(&rtRetiredSeq, seq, -1)
 			}
 			rtAtomicXadd32(&rtRetiredWorkers, -1)
@@ -612,6 +612,7 @@ func rtWorkerLoop(mp *mState) {
 		rtWorkerParkEnter()
 		seq := rtAtomicLoad32(&rtWorkerWakeSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		rtAtomicFence()
 		rtNotifyMainIfAllIdle()
 
 		nextDeadline := rtNextTimerDeadlineNs()
@@ -626,7 +627,7 @@ func rtWorkerLoop(mp *mState) {
 		}
 		if waitNs != 0 && (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&
 			rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-			rtAtomicLoad32(&gcSTWRequested) == 0 &&
+			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
 			mp.id < int32(rtAtomicLoad32(&rtMaxProcsVal)) {
 			osFutexWait(&rtWorkerWakeSeq, seq, waitNs)

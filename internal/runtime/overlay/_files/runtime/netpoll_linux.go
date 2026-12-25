@@ -24,8 +24,9 @@ const (
 )
 
 var (
-	linuxEpfd   int32 = -1
-	linuxWakeFD int32 = -1
+	linuxEpfd       int32 = -1
+	linuxWakeFD     int32 = -1
+	linuxPollEvents [64]linuxEpollEvent
 )
 
 //go:nosplit
@@ -128,28 +129,29 @@ func netpollPoll(delayNs int64) int {
 		}
 	}
 
-	var events [64]linuxEpollEvent
 	var mp *mState
 	if delayNs != 0 && rtMultiM != 0 {
 		mp = rtCurrentM()
 		mp.activePanic = ehActivePanicPtr()
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
-	r := linuxEpollPwaitCall(uintptr(epfd), uintptr(unsafe.Pointer(&events[0])), uintptr(len(events)), uintptr(timeoutMs))
+	r := linuxEpollPwaitCall(uintptr(epfd), uintptr(unsafe.Pointer(&linuxPollEvents[0])), uintptr(len(linuxPollEvents)), uintptr(timeoutMs))
 	if mp != nil {
 		rtExitIdleM(mp)
 		mp.activePanic = nil
 	}
-	if rtMultiM != 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
-	}
 	if linuxSyscallErr(r) || r == 0 {
+		if rtMultiM != 0 {
+			rtAtomicStore32(&rtNetpollBusy, 0)
+		}
 		return 0
 	}
+	var readyPDs [64]*pollDesc
+	var readyModes [64]int
 	n := int(r)
 	woken := 0
 	for i := 0; i < n; i++ {
-		ev := &events[i]
+		ev := &linuxPollEvents[i]
 		pdPtr := *(*uintptr)(unsafe.Pointer(&ev.data[0]))
 		if pdPtr == 0 || pdPtr == linuxNetpollWakeID {
 			continue
@@ -163,9 +165,16 @@ func netpollPoll(delayNs int64) int {
 			mode += 'w'
 		}
 		if mode != 0 {
-			rtPollReady(pd, mode)
+			readyPDs[woken] = pd
+			readyModes[woken] = mode
 			woken++
 		}
+	}
+	if rtMultiM != 0 {
+		rtAtomicStore32(&rtNetpollBusy, 0)
+	}
+	for i := 0; i < woken; i++ {
+		rtPollReady(readyPDs[i], readyModes[i])
 	}
 	return woken
 }

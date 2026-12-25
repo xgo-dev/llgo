@@ -95,6 +95,20 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 }
 
 //go:nosplit
+func selectReleaseUnusedSudogs(st *selectWaitState) {
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	for i := 0; i < st.count; i++ {
+		var sg *sudog
+		if i < len(st.inline) {
+			sg = st.inline[i]
+		} else {
+			sg = *(**sudog)(unsafe.Add(st.extra, uintptr(i-len(st.inline))*ptrSz))
+		}
+		releaseSudog(sg)
+	}
+}
+
+//go:nosplit
 func selectUnlockOrder(chans unsafe.Pointer, n int) {
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	for i := n - 1; i >= 0; i-- {
@@ -228,6 +242,42 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		return -1, false
 	}
 
+	// Pre-allocate selectWaitState and all sudogs strictly outside channel
+	// locks so ch.lock never nests with gcHeapLock, rtSudogLock, or
+	// rtCFramePoolLock.
+	gp := rtCurrentG()
+	st := (*selectWaitState)(rtAllocZeroed(unsafe.Sizeof(selectWaitState{})))
+	if ncases > len(st.inline) {
+		st.extra = rtAllocZeroed(uintptr(ncases-len(st.inline)) * ptrSz)
+	}
+	for k := 0; k < ncases; k++ {
+		var idx int
+		if heapOrder == nil {
+			idx = inlineOrder[k]
+		} else {
+			idx = *(*int)(unsafe.Add(heapOrder, uintptr(k)*intSz))
+		}
+		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(idx)*caseSz))
+		if c.ch == nil || (c.dir != 1 && c.dir != 2) {
+			continue
+		}
+		sg := acquireSudog()
+		sg.g = gp
+		sg.ch = (*rtChan)(c.ch)
+		sg.elem = c.val
+		sg.isSelect = true
+		sg.isSend = c.dir == 1
+		sg.selectWon = &st.won
+		sg.selectDone = &st.done
+		sg.caseIdx = idx
+		if st.count < len(st.inline) {
+			st.inline[st.count] = sg
+		} else {
+			*(**sudog)(unsafe.Add(st.extra, uintptr(st.count-len(st.inline))*ptrSz)) = sg
+		}
+		st.count++
+	}
+
 	// Acquire all unique channel locks in ascending address order.
 	for i := 0; i < nLocks; i++ {
 		ch := *(**rtChan)(unsafe.Add(locksPtr, uintptr(i)*ptrSz))
@@ -251,6 +301,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		case 1:
 			if sent, closed, wakeG := chansendTryLocked(ch, c.val); sent || closed {
 				selectUnlockOrder(locksPtr, nLocks)
+				selectReleaseUnusedSudogs(st)
 				if closed {
 					rtFatalWrite("panic: send on closed channel\n")
 					osExit(2)
@@ -263,6 +314,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		case 2:
 			if sel, ok, wakeG := chanrecvTryLocked(ch, c.val); sel {
 				selectUnlockOrder(locksPtr, nLocks)
+				selectReleaseUnusedSudogs(st)
 				if wakeG != nil {
 					goready(wakeG)
 				}
@@ -271,51 +323,26 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		}
 	}
 
-	// Pass 2b: enqueue sudogs on all non-nil channels while holding all locks.
-	gp := rtCurrentG()
-	st := (*selectWaitState)(rtAllocZeroed(unsafe.Sizeof(selectWaitState{})))
-	if ncases > len(st.inline) {
-		st.extra = rtAllocZeroed(uintptr(ncases-len(st.inline)) * ptrSz)
-	}
-	for k := 0; k < ncases; k++ {
-		var idx int
-		if heapOrder == nil {
-			idx = inlineOrder[k]
+	// Pass 2b: enqueue pre-allocated sudogs while holding all channel locks.
+	for i := 0; i < st.count; i++ {
+		var sg *sudog
+		if i < len(st.inline) {
+			sg = st.inline[i]
 		} else {
-			idx = *(*int)(unsafe.Add(heapOrder, uintptr(k)*intSz))
+			sg = *(**sudog)(unsafe.Add(st.extra, uintptr(i-len(st.inline))*ptrSz))
 		}
-		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(idx)*caseSz))
-		if c.ch == nil || (c.dir != 1 && c.dir != 2) {
-			continue
-		}
-		ch := (*rtChan)(c.ch)
-		sg := acquireSudog()
-		sg.g = gp
-		sg.ch = ch
-		sg.elem = c.val
-		sg.isSelect = true
-		sg.isSend = c.dir == 1
-		sg.selectWon = &st.won
-		sg.selectDone = &st.done
-		sg.caseIdx = idx
 		if sg.isSend {
-			ch.sendq.enqueue(sg)
+			sg.ch.sendq.enqueue(sg)
 		} else {
-			ch.recvq.enqueue(sg)
+			sg.ch.recvq.enqueue(sg)
 		}
-		if st.count < len(st.inline) {
-			st.inline[st.count] = sg
-		} else {
-			*(**sudog)(unsafe.Add(st.extra, uintptr(st.count-len(st.inline))*ptrSz)) = sg
-		}
-		st.count++
 	}
 
 	if rtCanSuspend() {
-		frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
-		frame.st = st
 		gopark(waitReasonSelect)
 		selectUnlockOrder(locksPtr, nLocks)
+		frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
+		frame.st = st
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSelectResume))
 		return -1, false
 	}

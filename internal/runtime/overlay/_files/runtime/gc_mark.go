@@ -639,6 +639,19 @@ func gcScanAllRoots() {
 	if rtTimerHeapBuf != nil {
 		gcShade(rtTimerHeapBuf)
 	}
+	if rtTimersRunning != 0 {
+		for i := range rtTimerFireBatch {
+			b := &rtTimerFireBatch[i]
+			gcShade(unsafe.Pointer(b.wakeG))
+			gcShade(b.rawArg)
+			if b.f != nil {
+				gcShade(*(*unsafe.Pointer)(unsafe.Pointer(&b.f)))
+			}
+			if b.arg != nil {
+				gcShade((*efaceWord)(unsafe.Pointer(&b.arg)).data)
+			}
+		}
+	}
 	if rtPollAll != nil {
 		gcShade(unsafe.Pointer(rtPollAll))
 	}
