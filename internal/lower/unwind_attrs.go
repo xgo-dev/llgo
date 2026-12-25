@@ -41,12 +41,12 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	}
 	spec.Vis = lir.VisHidden
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
-		if pkg.PkgPath() != "main" && !pkg.Policy().SuppressLoopPreempt() &&
-			(!meta.HasLoopSuspend && meta.NumSites >= 3 && fn.NumBlocks() >= 10) {
-			spec.Attr |= lir.AttrNoInline
+		if !meta.HasLoopSuspend || meta.NumSites >= 3 ||
+			(pkg.PkgPath() != "main" && !pkg.Policy().SuppressLoopPreempt() && fn.NumBlocks() >= 10) {
+			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 		}
 	} else if fn.IsNoInline() {
-		spec.Attr |= lir.AttrNoInline
+		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 	}
 }
 

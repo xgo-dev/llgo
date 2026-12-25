@@ -61,7 +61,7 @@ func TestOvertakeP1_FuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 	fbDeferUnw.NewBlock().Set(goir.Ret())
 	pkg.AddFunc(fbDeferUnw)
 
-	// 4. Multi-site non-loop stdlib $resume (>=10 blocks): AttrNoInline ONLY (no AttrMinSize/AttrCold).
+	// 4. Acyclic / multi-site stdlib $resume: AttrCold | AttrOptSize | AttrNoInline, NEVER AttrMinSize.
 	resSig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
 	fbResBig := pkg.NewFuncBuilder("text/template.big$resume", resSig)
 	prev := fbResBig.NewBlock()
@@ -79,13 +79,25 @@ func TestOvertakeP1_FuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 		HasLoopSuspend: false,
 	})
 
-	// 5. NoInline $resume without CoroFrameMeta: AttrNoInline ONLY (no AttrMinSize/AttrCold).
+	// 5. NoInline $resume without CoroFrameMeta: AttrCold | AttrOptSize | AttrNoInline, NEVER AttrMinSize.
 	fbResNI := pkg.NewFuncBuilder("text/template.ni$resume", resSig)
 	fbResNI.SetPolicy(goir.PolicyNoInline)
 	nb := fbResNI.NewBlock()
 	nz := nb.AddConstInt(i32T, 0)
 	nb.Set(goir.Ret(nz.ID()))
 	pkg.AddFunc(fbResNI)
+
+	// 6. Hot loop-suspending $resume (<10 blocks, <3 sites): ZERO cold/size/noinline attrs.
+	fbResLoop := pkg.NewFuncBuilder("text/template.hotloop$resume", resSig)
+	lb := fbResLoop.NewBlock()
+	lz := lb.AddConstInt(i32T, 0)
+	lb.Set(goir.Ret(lz.ID()))
+	pkg.AddFunc(fbResLoop)
+	pkg.SetCoroFrameMeta("text/template.hotloop", goir.CoroFrameMeta{
+		Size:           32,
+		NumSites:       1,
+		HasLoopSuspend: true,
+	})
 
 	pkg.Freeze()
 	spec, err := target.Resolve("darwin", "arm64", "")
@@ -119,14 +131,20 @@ func TestOvertakeP1_FuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 		}
 	}
 
+	wantAcyclicRes := lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 	for _, sym := range []string{"text/template.big$resume", "text/template.ni$resume"} {
 		fn := cgu.Func(sym)
-		if fn.Spec.Attr&lir.AttrNoInline == 0 {
-			t.Fatalf("%s missing AttrNoInline: %v", sym, fn.Spec.Attr)
+		if fn.Spec.Attr&wantAcyclicRes != wantAcyclicRes {
+			t.Fatalf("%s attr = %v, want %v", sym, fn.Spec.Attr, wantAcyclicRes)
 		}
-		if fn.Spec.Attr&(lir.AttrMinSize|lir.AttrOptSize|lir.AttrCold) != 0 {
-			t.Fatalf("%s must not carry AttrMinSize/AttrOptSize/AttrCold: %v", sym, fn.Spec.Attr)
+		if fn.Spec.Attr&lir.AttrMinSize != 0 {
+			t.Fatalf("%s must not carry AttrMinSize: %v", sym, fn.Spec.Attr)
 		}
+	}
+
+	loopResFn := cgu.Func("text/template.hotloop$resume")
+	if loopResFn.Spec.Attr&(lir.AttrMinSize|lir.AttrOptSize|lir.AttrCold|lir.AttrNoInline) != 0 {
+		t.Fatalf("hotloop$resume got unexpected cold/size/noinline attrs: %v", loopResFn.Spec.Attr)
 	}
 }
 

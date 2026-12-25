@@ -143,6 +143,8 @@ func computeShadowPlan(
 		return shadowPlan{}
 	}
 
+	spBlocks = markAllIterSafepointLoopHeaders(preFn, dt, rpo, reachable, isSPBlk, spBlocks)
+
 	if !in.HasDefer && !hasManualShadowPushPop(preFn, rpo) {
 		if sp, ok := tryMultiRegionPlan(preFn, dt, rpo, reachable, in, isSPBlk, spBlocks, activeRanges, zeroRangeSlots); ok {
 			return sp
@@ -321,69 +323,101 @@ func tryMultiRegionPlan(
 	regionOf := make([]int, nBlocks)
 	regions := make([]shadowRegion, 0, len(headers))
 	candRegion := make([]bool, nBlocks)
+	exclSlotBlocks := collectExclusiveHeaderSlotBlocks(preFn, dt, rpo, in, headers, zeroRangeSlots)
 
-	for idx, h := range headers {
+	for idx, maxHdr := range headers {
 		id := idx + 1
-		clear(candRegion)
 		var hdrSPs []ssa.BlockID
 		for _, b := range rpo {
-			if dt.Dominates(h, b) {
-				candRegion[b] = true
-				if isSPBlk[b] {
-					hdrSPs = append(hdrSPs, b)
-				}
+			if dt.Dominates(maxHdr, b) && isSPBlk[b] {
+				hdrSPs = append(hdrSPs, b)
 			}
 		}
-		shrinkShadowRegionExit(preFn, in, rpo, candRegion, h, hdrSPs)
-
-		// Verify no BlockInvoke unwind edge crosses the region boundary.
-		for _, b := range rpo {
-			blk := preFn.Block(b)
-			if blk.Kind() != lir.BlockInvoke || blk.NumSuccs() < 2 {
-				continue
-			}
-			unw := blk.Succ(1)
-			if candRegion[b] && !candRegion[unw] {
-				return shadowPlan{}, false
-			}
-			if !candRegion[b] && unw == h {
-				return shadowPlan{}, false
-			}
+		seedBlocks := hdrSPs
+		if len(exclSlotBlocks) > 0 && len(exclSlotBlocks[idx]) > 0 {
+			seedBlocks = make([]ssa.BlockID, 0, len(hdrSPs)+len(exclSlotBlocks[idx]))
+			seedBlocks = append(seedBlocks, hdrSPs...)
+			seedBlocks = append(seedBlocks, exclSlotBlocks[idx]...)
 		}
-
-		// Verify every member block (other than h) has all reachable preds inside candRegion
-		// and check back-edges into h.
-		hasBackEdge := false
-		var outsidePreds []ssa.BlockID
-		hb := preFn.Block(h)
-		for pi := range hb.NumPreds() {
-			p := hb.Pred(pi)
-			if !reachable[p] {
-				continue
-			}
-			if candRegion[p] {
-				hasBackEdge = true
-			} else {
-				outsidePreds = append(outsidePreds, p)
-			}
-		}
+		// Tighten pushBlock to the deepest valid dominator inside dom(maxHdr)
+		// (starting at domLCA of this header's safepoints and exclusive cold
+		// stack-range uses), so leading nil/bounds checks before a cold
+		// safepoint do not needlessly push/pop a shadow frame.
+		h := domLCA(dt, seedBlocks)
 		preheaderSrc := ssa.NoBlock
-		if hasBackEdge {
-			if len(outsidePreds) != 1 {
-				return shadowPlan{}, false
-			}
-			p := outsidePreds[0]
-			pb := preFn.Block(p)
-			edgeCount := 0
-			for si := range pb.NumSuccs() {
-				if pb.Succ(si) == h {
-					edgeCount++
+		for {
+			clear(candRegion)
+			for _, b := range rpo {
+				if dt.Dominates(h, b) {
+					candRegion[b] = true
 				}
 			}
-			if edgeCount != 1 {
+			shrinkShadowRegionExit(preFn, in, rpo, candRegion, h, hdrSPs)
+
+			valid := h == maxHdr || !reentersHeaderWithinDom(preFn, dt, rpo, reachable, maxHdr, h, candRegion)
+			if valid {
+				for _, b := range rpo {
+					blk := preFn.Block(b)
+					if blk.Kind() != lir.BlockInvoke || blk.NumSuccs() < 2 {
+						continue
+					}
+					unw := blk.Succ(1)
+					if (candRegion[b] && !candRegion[unw]) || (!candRegion[b] && unw == h) {
+						valid = false
+						break
+					}
+				}
+			}
+			preheaderSrc = ssa.NoBlock
+			if valid {
+				hasBackEdge := false
+				var outsidePreds []ssa.BlockID
+				hb := preFn.Block(h)
+				for pi := range hb.NumPreds() {
+					p := hb.Pred(pi)
+					if !reachable[p] {
+						continue
+					}
+					if candRegion[p] {
+						hasBackEdge = true
+					} else {
+						outsidePreds = append(outsidePreds, p)
+					}
+				}
+				if hasBackEdge {
+					// When h is strictly beneath maxHdr, climb to an enclosing
+					// preheader inside dom(maxHdr) instead of synthesizing an
+					// extra preheader block.
+					if h != maxHdr || len(outsidePreds) != 1 {
+						valid = false
+					} else {
+						p := outsidePreds[0]
+						pb := preFn.Block(p)
+						edgeCount := 0
+						for si := range pb.NumSuccs() {
+							if pb.Succ(si) == h {
+								edgeCount++
+							}
+						}
+						if edgeCount != 1 {
+							valid = false
+						} else {
+							preheaderSrc = p
+						}
+					}
+				}
+			}
+			if valid {
+				break
+			}
+			if h == maxHdr {
 				return shadowPlan{}, false
 			}
-			preheaderSrc = p
+			next := dt.IDom(h)
+			if next == ssa.NoBlock || next == h || !dt.Dominates(maxHdr, next) {
+				return shadowPlan{}, false
+			}
+			h = next
 		}
 
 		for _, b := range rpo {
@@ -460,138 +494,161 @@ func attachEnclosedPrePopTraps(preFn *lir.Func, rpo []ssa.BlockID, reachable []b
 	}
 }
 
-// partitionRegionRangesAndZeros sinks entry-block stack-range zeroing and
-// ShadowFrame.Ranges registration into a single cold region whenever a slot is
-// exclusively referenced inside that region and the region cannot be re-entered
-// after exiting (guaranteeing the slot is dead outside that region).
-func partitionRegionRangesAndZeros(
+// markAllIterSafepointLoopHeaders adds to isSPBlk/spBlocks any natural loop
+// header L whose loop body contains a safepoint and has no safepoint-free
+// cycle back to L. This prevents while-style loops (L -> body(SP) -> L,
+// L -> exit) from leaving L on the hot spine and emitting gcPush/gcPop inside
+// the loop body on every iteration, while preserving cold-branch shrink-wrapping
+// on hot loops that do have a safepoint-free iteration path.
+func markAllIterSafepointLoopHeaders(
 	preFn *lir.Func,
-	in *Input,
+	dt *ssa.DomTree,
 	rpo []ssa.BlockID,
 	reachable []bool,
-	sp *shadowPlan,
-	activeRanges []StackRange,
-	zeroRangeSlots []ssa.ValueID,
-) {
-	slotSet := make(map[ssa.ValueID]bool, len(zeroRangeSlots))
-	for _, s := range zeroRangeSlots {
-		slotSet[s] = true
-	}
-	resolveSlot := func(v ssa.ValueID) ssa.ValueID {
-		cur := v
-		for range len(in.RootInput.BaseOf) + 1 {
-			if slotSet[cur] {
-				return cur
-			}
-			next, ok := in.RootInput.BaseOf[cur]
-			if !ok || next == cur {
-				return ssa.NoValue
-			}
-			cur = next
-		}
-		return ssa.NoValue
-	}
-
-	// Track which region(s) reference each stack slot:
-	//   0 = unseen, >0 = seen only in region ID, -1 = seen outside regions or in multiple regions.
-	slotOwner := make(map[ssa.ValueID]int, len(slotSet))
-	recordUse := func(v ssa.ValueID, bid ssa.BlockID) {
-		slot := resolveSlot(v)
-		if slot == ssa.NoValue {
-			return
-		}
-		r := sp.regionOf[bid]
-		prev := slotOwner[slot]
-		if prev == -1 {
-			return
-		}
-		if r == 0 {
-			slotOwner[slot] = -1
-		} else if prev == 0 {
-			slotOwner[slot] = r
-		} else if prev != r {
-			slotOwner[slot] = -1
-		}
-	}
-	for _, bid := range rpo {
-		b := preFn.Block(bid)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
-				recordUse(v.ArgID(ai), bid)
-			}
-		}
-		for ci := range b.NumControls() {
-			recordUse(b.Control(ci), bid)
-		}
-	}
-
-	// Determine whether each region can be re-entered after exiting.
+	isSPBlk []bool,
+	spBlocks []ssa.BlockID,
+) []ssa.BlockID {
 	nBlocks := preFn.NumBlocks()
-	canReenter := make([]bool, len(sp.regions)+1)
 	vis := make([]bool, nBlocks)
+	inLoop := make([]bool, nBlocks)
 	queue := make([]ssa.BlockID, 0, len(rpo))
-	for i := range sp.regions {
-		r := &sp.regions[i]
-		clear(vis)
-		queue = queue[:0]
-		for _, bid := range rpo {
-			if sp.regionOf[bid] != r.id {
+
+	for changed := true; changed; {
+		changed = false
+		for _, L := range rpo {
+			if isSPBlk[L] {
 				continue
 			}
-			b := preFn.Block(bid)
-			for si := range b.NumSuccs() {
-				succ := b.Succ(si)
-				if reachable[succ] && sp.regionOf[succ] != r.id && !vis[succ] {
-					vis[succ] = true
-					queue = append(queue, succ)
+			lb := preFn.Block(L)
+			var backPreds []ssa.BlockID
+			for pi := range lb.NumPreds() {
+				p := lb.Pred(pi)
+				if reachable[p] && dt.Dominates(L, p) {
+					backPreds = append(backPreds, p)
 				}
 			}
-		}
-		for head := 0; head < len(queue); head++ {
-			cur := queue[head]
-			if cur == r.pushBlock {
-				canReenter[r.id] = true
-				break
+			if len(backPreds) == 0 {
+				continue
 			}
-			b := preFn.Block(cur)
-			for si := range b.NumSuccs() {
-				succ := b.Succ(si)
-				if reachable[succ] && !vis[succ] {
-					vis[succ] = true
-					queue = append(queue, succ)
-				}
-			}
-		}
-	}
 
-	sp.entryZero = sp.entryZero[:0]
-	exclusiveRegion := make(map[ssa.ValueID]int, len(zeroRangeSlots))
-	for _, slot := range zeroRangeSlots {
-		owner := slotOwner[slot]
-		if owner > 0 && !canReenter[owner] {
-			exclusiveRegion[slot] = owner
-			sp.regions[owner-1].zeroSlots = append(sp.regions[owner-1].zeroSlots, slot)
-		} else {
-			sp.entryZero = append(sp.entryZero, slot)
-		}
-	}
-	for i := range sp.regions {
-		sp.regions[i].ranges = nil
-	}
-	for _, sr := range activeRanges {
-		if owner := exclusiveRegion[sr.Slot]; owner > 0 {
-			sp.regions[owner-1].ranges = append(sp.regions[owner-1].ranges, sr)
-		} else {
-			for i := range sp.regions {
-				sp.regions[i].ranges = append(sp.regions[i].ranges, sr)
+			// Step 1: Collect L's natural loop body and check for any safepoint.
+			clear(inLoop)
+			queue = queue[:0]
+			loopHasSP := false
+			for _, bp := range backPreds {
+				if bp == L || inLoop[bp] {
+					continue
+				}
+				inLoop[bp] = true
+				queue = append(queue, bp)
+				if isSPBlk[bp] {
+					loopHasSP = true
+				}
+			}
+			for head := 0; head < len(queue); head++ {
+				cb := preFn.Block(queue[head])
+				for pi := range cb.NumPreds() {
+					p := cb.Pred(pi)
+					if !reachable[p] || p == L || inLoop[p] {
+						continue
+					}
+					inLoop[p] = true
+					queue = append(queue, p)
+					if isSPBlk[p] {
+						loopHasSP = true
+					}
+				}
+			}
+			if !loopHasSP {
+				continue
+			}
+
+			// Step 2: Check whether L has any safepoint-free cycle back to L.
+			clear(vis)
+			queue = queue[:0]
+			hasFreeCycle := false
+			for si := range lb.NumSuccs() {
+				s := lb.Succ(si)
+				if s == L {
+					hasFreeCycle = true
+					break
+				}
+				if inLoop[s] && !isSPBlk[s] && !vis[s] {
+					vis[s] = true
+					queue = append(queue, s)
+				}
+			}
+			for head := 0; head < len(queue) && !hasFreeCycle; head++ {
+				cb := preFn.Block(queue[head])
+				for si := range cb.NumSuccs() {
+					s := cb.Succ(si)
+					if s == L {
+						hasFreeCycle = true
+						break
+					}
+					if inLoop[s] && !isSPBlk[s] && !vis[s] {
+						vis[s] = true
+						queue = append(queue, s)
+					}
+				}
+			}
+			if !hasFreeCycle {
+				isSPBlk[L] = true
+				spBlocks = append(spBlocks, L)
+				changed = true
 			}
 		}
 	}
-	sp.maxRangeCount = 0
-	for i := range sp.regions {
-		if n := len(sp.regions[i].ranges); n > sp.maxRangeCount {
-			sp.maxRangeCount = n
+	return spBlocks
+}
+
+// reentersHeaderWithinDom reports whether any exit from candRegion can reach h
+// again while staying inside dom(maxHdr), indicating h sits inside a nested
+// cold loop beneath maxHdr.
+func reentersHeaderWithinDom(
+	preFn *lir.Func,
+	dt *ssa.DomTree,
+	rpo []ssa.BlockID,
+	reachable []bool,
+	maxHdr, h ssa.BlockID,
+	candRegion []bool,
+) bool {
+	vis := make([]bool, preFn.NumBlocks())
+	queue := make([]ssa.BlockID, 0, len(rpo))
+	for _, bid := range rpo {
+		if !candRegion[bid] {
+			continue
+		}
+		b := preFn.Block(bid)
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if !reachable[succ] || candRegion[succ] || !dt.Dominates(maxHdr, succ) {
+				continue
+			}
+			if succ == h {
+				return true
+			}
+			if !vis[succ] {
+				vis[succ] = true
+				queue = append(queue, succ)
+			}
 		}
 	}
+	for head := 0; head < len(queue); head++ {
+		b := preFn.Block(queue[head])
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if !reachable[succ] || !dt.Dominates(maxHdr, succ) {
+				continue
+			}
+			if succ == h {
+				return true
+			}
+			if !vis[succ] {
+				vis[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+	}
+	return false
 }

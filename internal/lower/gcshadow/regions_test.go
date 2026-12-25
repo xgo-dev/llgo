@@ -591,4 +591,140 @@ func TestApplyMultiRegionEdgeCasesAndReenterableRange(t *testing.T) {
 				countCallSym(got, "runtime.tlsPtr"), countCallSym(got, "runtime.gcPush1"))
 		}
 	})
+
+	t.Run("TightensPushPastColdLeadingNilCheckGuard", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/hotcold", 8)
+		ty := newTestCGUTypes(cgu, 8)
+		i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/hotcold.HotCold",
+			Linkage: lir.LinkExternal,
+			Sig: lir.FuncSig{
+				Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
+				Results: []lir.TypeID{ty.PtrT},
+			},
+		})
+		b0 := fn.AddBlock()
+		bGuard := fn.AddBlock()
+		bTrap := fn.AddBlock()
+		bAlloc := fn.AddBlock()
+		bHot := fn.AddBlock()
+
+		p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
+		slow := fn.AddValue(b0, lir.OpParam, i1T, 1, "slow")
+		isNil := fn.AddValue(b0, lir.OpParam, i1T, 2, "isNil")
+		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{slow}, []ssa.BlockID{bGuard, bHot})
+		fn.SetBlock(bGuard, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bAlloc})
+
+		zPtr := fn.AddValue(bTrap, lir.OpConstZero, ty.PtrT, 0, "")
+		chk := fn.AddValue(bTrap, lir.OpCall, ty.VoidT, 0, "runtime.checkNil", zPtr)
+		fn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+
+		sp := fn.AddValue(bAlloc, lir.OpCall, ty.VoidT, 0, "runtime.gcAlloc", p0)
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(bAlloc, lir.BlockRet, []ssa.ValueID{p0}, nil)
+		fn.SetBlock(bHot, lir.BlockRet, []ssa.ValueID{p0}, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				GCRoots:    map[ssa.ValueID]bool{p0: true},
+				Safepoints: map[ssa.ValueID]bool{chk: true, sp: true},
+			},
+		}
+		if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		got := cgu.Funcs[0]
+		verifyShadowBalance(t, got, map[string]bool{"runtime.gcAlloc": true})
+		for _, bid := range []ssa.BlockID{b0, bGuard, bTrap, bHot} {
+			for vi := range got.Block(bid).NumValues() {
+				v := got.Block(bid).Value(vi)
+				if v.Op == lir.OpCall && (v.AuxSym == "runtime.tlsPtr" || v.AuxSym == "runtime.gcPush1" || v.AuxSym == "runtime.gcPop") {
+					t.Fatalf("block b%d must not emit %s after tightening push to bAlloc", bid, v.AuxSym)
+				}
+			}
+		}
+	})
+
+	t.Run("ClimbsOutOfNestedColdLoopAndPreservesColdRangeZero", func(t *testing.T) {
+		for _, withColdSlot := range []bool{false, true} {
+			cgu := lir.NewCGU("example.com/nestedcold", 8)
+			ty := newTestCGUTypes(cgu, 8)
+			i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+			fn := cgu.AddFunc(lir.FuncSpec{
+				Sym:     "example.com/nestedcold.LoopAndSlot",
+				Linkage: lir.LinkExternal,
+				Sig: lir.FuncSig{
+					Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
+					Results: []lir.TypeID{ty.PtrT},
+				},
+			})
+			b0 := fn.AddBlock()
+			bColdHdr := fn.AddBlock()
+			bLoop := fn.AddBlock()
+			bBody := fn.AddBlock()
+			bColdExit := fn.AddBlock()
+			bHot := fn.AddBlock()
+
+			p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
+			slow := fn.AddValue(b0, lir.OpParam, i1T, 1, "slow")
+			again := fn.AddValue(b0, lir.OpParam, i1T, 2, "again")
+			var slot ssa.ValueID
+			if withColdSlot {
+				slot = fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 16, "cold_slot")
+			}
+			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{slow}, []ssa.BlockID{bColdHdr, bHot})
+
+			if withColdSlot {
+				_ = fn.AddValue(bColdHdr, lir.OpStore, ty.VoidT, 8, "", slot, p0)
+			}
+			fn.SetBlock(bColdHdr, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
+			fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{again}, []ssa.BlockID{bBody, bColdExit})
+
+			spArg := p0
+			if withColdSlot {
+				spArg = slot
+			}
+			sp := fn.AddValue(bBody, lir.OpCall, ty.VoidT, 0, "pkg.ColdStep", spArg)
+			fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+			fn.SetBlock(bBody, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
+
+			fn.SetBlock(bColdExit, lir.BlockRet, []ssa.ValueID{p0}, nil)
+			fn.SetBlock(bHot, lir.BlockRet, []ssa.ValueID{p0}, nil)
+
+			in := gcshadow.Input{
+				RootInput: liveness.RootInput{
+					GCRoots:    map[ssa.ValueID]bool{p0: true},
+					Safepoints: map[ssa.ValueID]bool{sp: true},
+				},
+			}
+			if withColdSlot {
+				in.StackRanges = []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.cold"}}
+			}
+			if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+				t.Fatalf("withColdSlot=%v gcshadow.Apply: %v", withColdSlot, err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("withColdSlot=%v cgu.Verify: %v", withColdSlot, err)
+			}
+			got := cgu.Funcs[0]
+			verifyShadowBalance(t, got, map[string]bool{"pkg.ColdStep": true})
+			for vi := range got.Block(b0).NumValues() {
+				if got.Block(b0).Value(vi).Op == lir.OpMemset {
+					t.Fatalf("withColdSlot=%v exclusive cold_slot memset must not stay in b0", withColdSlot)
+				}
+			}
+			for vi := range got.Block(bBody).NumValues() {
+				v := got.Block(bBody).Value(vi)
+				if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcPush" || v.AuxSym == "runtime.gcPush1") {
+					t.Fatalf("withColdSlot=%v push must hoist out of nested cold loop body bBody, got %s", withColdSlot, v.AuxSym)
+				}
+			}
+		}
+	})
 }
