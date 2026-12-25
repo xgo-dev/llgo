@@ -73,13 +73,14 @@ type closureCapture struct {
 }
 
 type funcLowerer struct {
-	b       *pkgBuilder
-	sym     string
-	sig     *gotypes.Signature
-	sigID   TypeID
-	policy  FuncPolicy
-	subst   map[*gotypes.TypeParam]gotypes.Type
-	resTIDs []TypeID
+	b             *pkgBuilder
+	sym           string
+	sig           *gotypes.Signature
+	sigID         TypeID
+	policy        FuncPolicy
+	subst         map[*gotypes.TypeParam]gotypes.Type
+	substCacheKey string
+	resTIDs       []TypeID
 
 	blocks  []*irBlock
 	vals    []*irVal // 1-indexed (vals[0] is nil sentinel)
@@ -175,6 +176,7 @@ func (b *pkgBuilder) buildFuncBody(
 		body = lit.Body
 	}
 	if body != nil {
+		b.indexLocalNamedTypes(body, sym)
 		fl.hasDefer = blockContainsDefer(body)
 	}
 

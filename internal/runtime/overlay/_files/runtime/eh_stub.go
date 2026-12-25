@@ -33,6 +33,9 @@ func ehUnwindResume(ex unsafe.Pointer) {
 }
 
 func gopanic(e any) {
+	if e == nil {
+		e = new(PanicNilError)
+	}
 	ef := *(*efaceWord)(unsafe.Pointer(&e))
 	rtFatalWrite("panic: ")
 	if ef.typ != nil {
@@ -70,3 +73,12 @@ func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
 //go:nosplit
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) { _, _ = prevPanic, prevSlot }
+
+//go:nosplit
+func ehBacktraceSupported() bool { return false }
+
+//go:nosplit
+func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
+	_, _, _, _, _ = skip, pcs, entries, maxFrames, maxEntries
+	return 0
+}

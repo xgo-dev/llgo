@@ -107,6 +107,7 @@ func BuildPackage(
 		extGenericUnits:  make(map[string]*extGenericUnit),
 		extGenericFailed: make(map[string]bool),
 		localNamedScope:  make(map[*gotypes.TypeName]string),
+		localSubstNamed:  make(map[localSubstKey]*gotypes.Named),
 		fileByTokFile:    make(map[*token.File]*ast.File, len(files)),
 	}
 	for _, f := range files {
@@ -206,6 +207,7 @@ type pkgBuilder struct {
 
 	// Local named types declared inside functions (keyed to enclosing function symbol).
 	localNamedScope map[*gotypes.TypeName]string
+	localSubstNamed map[localSubstKey]*gotypes.Named
 	fileByTokFile   map[*token.File]*ast.File
 	selectCaseTID   TypeID
 	mapIterBufTID   TypeID
@@ -332,6 +334,7 @@ func (b *pkgBuilder) indexDeclarations() {
 		}
 	}
 
+	varLocalSeen := make(map[string]int)
 	for _, file := range b.files {
 		if file == nil {
 			continue
@@ -388,18 +391,21 @@ func (b *pkgBuilder) indexDeclarations() {
 				}
 				b.funcPolicy[fn] = pol
 
+				b.indexLocalNamedTypes(d.Body, b.funcSym(fn))
 				if isGenericFuncDecl(fn, d) {
 					b.genericDecls[fn] = d
 					continue
 				}
 				b.funcOrder = append(b.funcOrder, fn)
-				b.indexLocalNamedTypes(d.Body, b.funcSym(fn))
 
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					vs, ok := spec.(*ast.ValueSpec)
 					if !ok || d.Tok != token.VAR {
 						continue
+					}
+					for _, valExpr := range vs.Values {
+						b.indexLocalNamedTypesNode(valExpr, b.pkg.PkgPath()+".init", varLocalSeen)
 					}
 					for i, ident := range vs.Names {
 						if ident.Name == "_" {
@@ -415,12 +421,14 @@ func (b *pkgBuilder) indexDeclarations() {
 						b.varOrder = append(b.varOrder, v)
 					}
 					// Register any //go:embed payloads attached to this ValueSpec.
+					embedIdx := 0
 					for _, dr := range dirByNode[vs] {
 						if dr.Kind == directive.KindGoEmbed && len(vs.Names) == 1 {
 							if v, ok := b.info.Defs[vs.Names[0]].(*gotypes.Var); ok && v != nil {
 								gSym := b.globalSym(v)
 								for _, pat := range dr.Patterns {
-									eb := EmbedBlob{Sym: gSym, Name: pat}
+									eb := EmbedBlob{Sym: fmt.Sprintf("%s$embed%d", gSym, embedIdx), Name: pat}
+									embedIdx++
 									if data, ok := b.cfg.EmbedFiles[pat]; ok {
 										eb.SetData(data)
 									}
@@ -439,13 +447,22 @@ func (b *pkgBuilder) indexLocalNamedTypes(body *ast.BlockStmt, funcSym string) {
 	if body == nil {
 		return
 	}
-	seen := make(map[string]int)
-	ast.Inspect(body, func(n ast.Node) bool {
+	b.indexLocalNamedTypesNode(body, funcSym, make(map[string]int))
+}
+
+func (b *pkgBuilder) indexLocalNamedTypesNode(root ast.Node, funcSym string, seen map[string]int) {
+	if root == nil {
+		return
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
 		ts, ok := n.(*ast.TypeSpec)
 		if !ok || ts.Name == nil || ts.Assign.IsValid() {
 			return true
 		}
 		if tn, ok := b.info.Defs[ts.Name].(*gotypes.TypeName); ok && tn != nil {
+			if _, exists := b.localNamedScope[tn]; exists {
+				return true
+			}
 			seen[tn.Name()]++
 			if seen[tn.Name()] == 1 {
 				b.localNamedScope[tn] = funcSym + "." + tn.Name()

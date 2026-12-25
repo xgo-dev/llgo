@@ -31,36 +31,47 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			return fl.emitZeroValue(litTID)
 		}
 		type fieldInit struct {
-			idx int
-			tid TypeID
-			val int
-			pos token.Pos
+			path []int
+			tid  TypeID
+			val  int
+			pos  token.Pos
 		}
 		inits := make([]fieldInit, 0, len(x.Elts))
 		for i, elt := range x.Elts {
-			var fIdx int
+			var path []int
+			var fGoT gotypes.Type
 			var valExpr ast.Expr
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				keyID := kv.Key.(*ast.Ident)
-				fIdx = -1
+				valExpr = kv.Value
 				for fi := range u.NumFields() {
 					if u.Field(fi).Name() == keyID.Name {
-						fIdx = fi
+						path = []int{fi}
+						fGoT = fl.substType(u.Field(fi).Type())
 						break
 					}
 				}
-				valExpr = kv.Value
+				if len(path) == 0 {
+					if obj, idx, _ := gotypes.LookupFieldOrMethod(litGoT, false, fl.b.rawPkg, keyID.Name); obj != nil && len(idx) > 0 {
+						if fv, ok := obj.(*gotypes.Var); ok {
+							path = idx
+							fGoT = fl.substType(fv.Type())
+						}
+					}
+				}
 			} else {
-				fIdx = i
+				if i < u.NumFields() {
+					path = []int{i}
+					fGoT = fl.substType(u.Field(i).Type())
+				}
 				valExpr = elt
 			}
-			if fIdx < 0 || fIdx >= u.NumFields() {
+			if len(path) == 0 || fGoT == nil {
 				continue
 			}
-			fGoT := fl.substType(u.Field(fIdx).Type())
 			fTID := fl.b.types.lower(fGoT)
 			val := fl.lowerExprAs(valExpr, fGoT)
-			inits = append(inits, fieldInit{idx: fIdx, tid: fTID, val: val, pos: elt.Pos()})
+			inits = append(inits, fieldInit{path: path, tid: fTID, val: val, pos: elt.Pos()})
 		}
 		var ptr int
 		if heapAlloc {
@@ -70,15 +81,21 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
 		}
 		for _, fi := range inits {
-			fPtr := fl.emit(irVal{
-				op:     OpFieldAddr,
-				typeID: fl.b.types.ptrTo(fi.tid),
-				args:   []int{ptr},
-				auxInt: int64(fi.idx),
-				pos:    fi.pos,
-				slotID: -1,
-			})
-			fl.emitStore(fPtr, fi.val, fi.pos)
+			curPtr := ptr
+			curT := fl.b.pkg.Type(litTID)
+			for _, step := range fi.path {
+				ft := curT.FieldType(step)
+				curPtr = fl.emit(irVal{
+					op:     OpFieldAddr,
+					typeID: fl.b.types.ptrTo(ft.ID()),
+					args:   []int{curPtr},
+					auxInt: int64(step),
+					pos:    fi.pos,
+					slotID: -1,
+				})
+				curT = ft
+			}
+			fl.emitStore(curPtr, fi.val, fi.pos)
 		}
 		if heapAlloc {
 			return ptr

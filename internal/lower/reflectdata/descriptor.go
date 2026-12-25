@@ -3,7 +3,6 @@ package reflectdata
 import (
 	"encoding/binary"
 	"fmt"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -174,11 +173,16 @@ func typeDeclPkgPath(t goir.Type) string {
 		return ""
 	}
 	if name := t.Name(); name != "" {
-		return parseRecvPkgPath(name, "")
+		pkgPath, _, _ := parseNamedTypeIdentity(name)
+		return pkgPath
+	}
+	if t.Kind() == goir.TypeUnsafePtr {
+		return "unsafe"
 	}
 	if t.Kind() == goir.TypePointer {
 		if elem := t.Elem(); elem.Valid() && elem.Name() != "" {
-			return parseRecvPkgPath(elem.Name(), "")
+			pkgPath, _, _ := parseNamedTypeIdentity(elem.Name())
+			return pkgPath
 		}
 	}
 	switch t.Kind() {
@@ -259,6 +263,7 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	hash uint32,
 	tflag, align, fieldAlign, kind uint8,
 	eqValSym, gcDataSym, strName string,
+	strExported bool,
 ) {
 	ws := b.e.wordSize
 	b.e.putWord(b.buf[0:ws], uint64(size))
@@ -270,13 +275,7 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	b.buf[2*ws+7] = kind
 	b.putPtr(2*ws+8, eqValSym)
 	b.putPtr(3*ws+8, gcDataSym)
-	exported := false
-	if dot := strings.LastIndexByte(strName, '.'); dot >= 0 && dot+1 < len(strName) {
-		exported = isExportedName(strName[dot+1:])
-	} else {
-		exported = isExportedName(strName)
-	}
-	strOff := b.addNameOff(strName, "", exported, false)
+	strOff := b.addNameOff(strName, "", strExported, false)
 	binary.LittleEndian.PutUint32(b.buf[4*ws+8:4*ws+12], uint32(strOff))
 }
 
@@ -327,10 +326,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.emittedTypes = append(e.emittedTypes, t)
 
 	ws, cs := e.wordSize, e.abiTypeSize
-	nameText := t.Name()
-	if nameText == "" {
-		nameText = desc
-	}
+	nameText := formatGoTypeString(t, nil)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -352,7 +348,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	}
 
 	var tflag uint8
-	if t.Name() != "" {
+	if t.Name() != "" || isPredeclaredBasicType(t) {
 		tflag |= tflagNamed
 	}
 	if isRegularMemory(t) {
@@ -365,15 +361,19 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	var methods []concreteMethod
 	if t.Kind() != goir.TypeInterface && !e.opts.PruneMethodTables {
 		if ms := e.concreteMethodsFor(t); len(ms) > 0 {
-			tflag |= tflagUncommon
 			methods = ms
 		}
+	}
+	declPkgPath := typeDeclPkgPath(t)
+	hasUncommon := len(methods) > 0 || (tflag&tflagNamed != 0 && declPkgPath != "")
+	if hasUncommon {
+		tflag |= tflagUncommon
 	}
 
 	kindEnd := e.kindDescriptorSize(t.Kind())
 	fixedEnd := kindEnd
 	var uncommonOff int64
-	if len(methods) > 0 {
+	if hasUncommon {
 		uncommonOff = fixedEnd
 		fixedEnd += 16 // sizeof(abi.UncommonType)
 	}
@@ -398,7 +398,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	b.writeABITypeHeader(
 		t.Size(), ptrData, typeHash32(desc),
 		tflag, align, align, e.abiKind(t),
-		eqValSym, gcDataSym, nameText,
+		eqValSym, gcDataSym, nameText, isTypeNameExported(t),
 	)
 
 	// Kind-specific abi.*Type extension starting at offset cs.
@@ -470,9 +470,9 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	}
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
-	if len(methods) > 0 {
-		pkgPath := typeDeclPkgPath(t)
-		if pkgPath == "" && methods[0].pkgPath != "" {
+	if hasUncommon {
+		pkgPath := declPkgPath
+		if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
 			pkgPath = methods[0].pkgPath
 		}
 		if pkgPath != "" {
@@ -487,7 +487,9 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		}
 		binary.LittleEndian.PutUint16(b.buf[uncommonOff+4:uncommonOff+6], uint16(len(methods)))
 		binary.LittleEndian.PutUint16(b.buf[uncommonOff+6:uncommonOff+8], xcount)
-		binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
+		if len(methods) > 0 {
+			binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
+		}
 
 		for i, m := range methods {
 			mOff := methodsOff + int64(i)*16

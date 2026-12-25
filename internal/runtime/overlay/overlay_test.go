@@ -210,11 +210,12 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"getentropy": true, "_exit": true, "nanosleep": true, "sched_yield": true,
 		"fcntl": true, "sysconf": true, "kqueue": true, "kevent": true, "__error": true,
 		"sysctlbyname": true,
-		"dlopen":       true, "dlsym": true, "dlerror": true,
+		"dlopen":       true, "dlsym": true, "dlerror": true, "dladdr": true,
 	}
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,
 		"_Unwind_ForcedUnwind":            true,
+		"_Unwind_Backtrace":               true,
 		"_Unwind_GetLanguageSpecificData": true,
 		"_Unwind_GetIP":                   true,
 		"_Unwind_GetRegionStart":          true,

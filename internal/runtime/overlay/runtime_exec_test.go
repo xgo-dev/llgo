@@ -213,7 +213,7 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 		wantMsg string
 	}{
 		{"uncomparable_eq", "comparing uncomparable type"},
-		{"makeslice_overflow", "makeslice cap out of range"},
+		{"makeslice_overflow", "makeslice: cap out of range"},
 		{"growslice_overflow", "growslice"},
 		{"faststr_assign_nonstring", "mapassign_faststr on non-string map"},
 		{"faststr_access_nonstring", "mapaccess2_faststr on non-string map"},

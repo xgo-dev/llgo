@@ -45,13 +45,63 @@ func panicshift() {
 	rtRuntimeErrorPanic("negative shift amount")
 }
 
+func panicunsafeslicelen() {
+	rtRuntimeErrorPanic("unsafe.Slice: len out of range")
+}
+
+func panicunsafeslicenilptr() {
+	rtRuntimeErrorPanic("unsafe.Slice: ptr is nil and len is not zero")
+}
+
+func panicunsafestringlen() {
+	rtRuntimeErrorPanic("unsafe.String: len out of range")
+}
+
+func panicunsafestringnilptr() {
+	rtRuntimeErrorPanic("unsafe.String: ptr is nil and len is not zero")
+}
+
+func rtFormatInt(n int) string {
+	var buf [24]byte
+	neg := n < 0
+	var u uint64
+	if neg {
+		u = uint64(-n)
+	} else {
+		u = uint64(n)
+	}
+	i := len(buf)
+	if u == 0 {
+		i--
+		buf[i] = '0'
+	} else {
+		for u > 0 {
+			i--
+			buf[i] = byte('0' + u%10)
+			u /= 10
+		}
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func panicSliceConvert(sliceLen, arrLen int) {
+	rtRuntimeErrorPanic("cannot convert slice with length " + rtFormatInt(sliceLen) + " to array or pointer to array with length " + rtFormatInt(arrLen))
+}
+
 func ehPayloadData(ex unsafe.Pointer) unsafe.Pointer { return ex }
 
 // --- Slices & Strings ---
 
 func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
-	if length < 0 || capacity < 0 || length > capacity {
+	if length < 0 {
 		rtRuntimeErrorPanic("makeslice: len out of range")
+	}
+	if capacity < 0 || length > capacity {
+		rtRuntimeErrorPanic("makeslice: cap out of range")
 	}
 	elemSz := uintptr(1)
 	noscan := false
@@ -67,7 +117,7 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		if uintptr(length) > (^uintptr(0))/elemSz || elemSz*uintptr(length) > rtMaxAlloc {
 			rtRuntimeErrorPanic("makeslice: len out of range")
 		}
-		rtRuntimeErrorPanic("makeslice cap out of range")
+		rtRuntimeErrorPanic("makeslice: cap out of range")
 	}
 	return gcAllocObject(elemSz*uintptr(capacity), noscan)
 }
