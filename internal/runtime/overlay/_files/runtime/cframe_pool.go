@@ -12,11 +12,22 @@ import "unsafe"
 
 const cframeFlagCFrame uint32 = 1 << 0
 
+//go:noinline
+//go:nosplit
+func coroPoolAllocOversized(size uintptr) unsafe.Pointer {
+	return rtAllocZeroed(size)
+}
+
 // coroPoolAlloc allocates a zeroed coroutine frame from the unified per-M
-// lock-free cframe pool.
+// lock-free cframe pool for sizes up to cframeMaxPayload (4096 B), falling
+// back to GC-managed rtAllocZeroed for oversized leaf frames (such as channels
+// with element types > 4096 B) to avoid per-op mmap/munmap syscalls.
 //
 //go:nosplit
 func coroPoolAlloc(size uintptr) unsafe.Pointer {
+	if size > cframeMaxPayload {
+		return coroPoolAllocOversized(size)
+	}
 	return coroAllocFrame(size)
 }
 
@@ -37,10 +48,11 @@ func cframePoolLookupSize(frame unsafe.Pointer) uintptr {
 }
 
 // coroPoolStats exports unified cframe pool telemetry counters for diagnostics
-// and tests.
+// and tests. outSlabs reports the number of allocated 16 KiB cframe slabs
+// (cframeSlabCount).
 //
 //go:nosplit
-func coroPoolStats(outAllocs, outFrees, outReuses, outChunks *uint64) {
+func coroPoolStats(outAllocs, outFrees, outReuses, outSlabs *uint64) {
 	cframeLock.lock()
 	var mAllocs, mFrees, mReuses uint64
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
@@ -57,8 +69,8 @@ func coroPoolStats(outAllocs, outFrees, outReuses, outChunks *uint64) {
 	if outReuses != nil {
 		*outReuses = cframeReusedCnt + mReuses
 	}
-	if outChunks != nil {
-		*outChunks = cframeSlabCount
+	if outSlabs != nil {
+		*outSlabs = cframeSlabCount
 	}
 	cframeLock.unlock()
 }

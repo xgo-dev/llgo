@@ -94,7 +94,7 @@ const (
 	FrameHeaderRetSizeShift        = 16
 	FrameHeaderRetSizeMask  uint32 = 0xFFFF << FrameHeaderRetSizeShift
 	CoroCursorMaxRetBytes   int64  = 64
-	CoroMaxEncodedRetBytes  int64  = 65535
+	CoroMaxEncodedRetBytes  int64  = goir.CoroMaxEncodedRetBytes
 
 	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
 	// instructions allowed for an acyclic pkg.F$resume to be classified as
@@ -179,6 +179,7 @@ type FrameLayout struct {
 
 	resumeSym          string
 	frameTypeID        goir.TypeID
+	resultSlotOffsets  []int64
 	resumeOpt          ResumeOpt
 	postSuspendHasLoop bool
 	postSuspendInsts   int
@@ -273,6 +274,7 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		Align:              fl.Align,
 		PtrData:            fl.PtrData,
 		PtrBitmap:          fl.PtrBitmap,
+		ResultSlotOffsets:  fl.resultSlotOffsets,
 		UseCFrame:          fl.useCFrame,
 		ResumeCold:         fl.ResumeCold(),
 		ResumeMinSize:      fl.ResumeMinSize(),

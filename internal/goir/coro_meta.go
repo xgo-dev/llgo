@@ -4,6 +4,11 @@ import (
 	"slices"
 )
 
+// CoroMaxEncodedRetBytes is the maximum return payload byte size encodable in
+// the 16-bit upper half of CoroFrameHeader.Flags (shared by Stage 5 coro and
+// Stage 6 lower).
+const CoroMaxEncodedRetBytes int64 = 65535
+
 // CoroFrameMeta captures a summary of Stage 5 coroutine frame metadata
 // attached directly onto a lowered Package for self-contained Stage 5 IR
 // inspection and caching. Full frame ABI, slot, and promoted-allocation details
@@ -17,6 +22,7 @@ type CoroFrameMeta struct {
 	Align              int64
 	PtrData            int64
 	PtrBitmap          []byte
+	ResultSlotOffsets  []int64
 	UseCFrame          bool
 	ResumeCold         bool
 	ResumeMinSize      bool
@@ -26,9 +32,10 @@ type CoroFrameMeta struct {
 	NumSites           int
 }
 
-// Clone returns a defensive value copy whose PtrBitmap slice does not alias m.
+// Clone returns a defensive value copy whose slices do not alias m.
 func (m CoroFrameMeta) Clone() CoroFrameMeta {
 	m.PtrBitmap = slices.Clone(m.PtrBitmap)
+	m.ResultSlotOffsets = slices.Clone(m.ResultSlotOffsets)
 	return m
 }
 

@@ -64,17 +64,18 @@ type mState struct {
 	gFreeCacheCnt  uint16
 
 	// Per-M scratch slots (zero heap allocation, zero cross-thread races).
-	scratchFV           uintptr
-	scratchPtr          unsafe.Pointer
-	scratchFn0          func()
-	scratchResumeFn     func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
-	scratchResumeStatus int32
-	scratchResumeIsRoot bool
-	scratchPollFn1      func(unsafe.Pointer)
-	scratchWorkerFn     func(unsafe.Pointer) unsafe.Pointer
-	scratchTS           [2]int64
-	scratchEv           [2][4]uint64
-	scratchOut          [2][4]uint64
+	scratchFV               uintptr
+	scratchPtr              unsafe.Pointer
+	scratchFn0              func()
+	scratchResumeFn         func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
+	scratchResumeStatus     int32
+	scratchResumeIsRoot     bool
+	scratchDirectNoRetFrame unsafe.Pointer
+	scratchPollFn1          func(unsafe.Pointer)
+	scratchWorkerFn         func(unsafe.Pointer) unsafe.Pointer
+	scratchTS               [2]int64
+	scratchEv               [2][4]uint64
+	scratchOut              [2][4]uint64
 
 	// O(1) activeFrame completion-latch return buffer (64B, 8B-aligned) and
 	// paused non-root exception anchor (both scanned by STW GC in gcScanOneM).
@@ -132,11 +133,12 @@ const (
 	coroUnwind    int32 = 2
 
 	// CoroFrameHeader.Flags bits matching internal/coro/coro.go.
-	cframeFlagHasDefer uint32 = 1 << 1
-	cframeFlagCursorOK uint32 = 1 << 2
-	cframeFlagLeaf     uint32 = 1 << 3
-	cframeRetSizeShift        = 16
-	cframeRetSizeMask  uint32 = 0xFFFF << cframeRetSizeShift
+	cframeFlagHasDefer uint32  = 1 << 1
+	cframeFlagCursorOK uint32  = 1 << 2
+	cframeFlagLeaf     uint32  = 1 << 3
+	cframeRetSizeShift         = 16
+	cframeRetSizeMask  uint32  = 0xFFFF << cframeRetSizeShift
+	cframeRetBufBytes  uintptr = 64
 
 	gIdle     uint32 = 0
 	gRunnable uint32 = 1

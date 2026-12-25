@@ -24,16 +24,16 @@ func rtStepGRunInitial(gp *g) {
 
 var (
 	rtCompletedChildResumePC uintptr
-	rtZeroChildResumePC      uintptr
-	rtZeroAfterChildResumePC uintptr
+	rtForwardWrapResumePC    uintptr
+	rtRecoverWrapResumePC    uintptr
 	rtRethrowChildResumePC   uintptr
 )
 
 //go:nosplit
 func rtInitCursorTrampolines() {
 	rtCompletedChildResumePC = rtResumeCodePtr(rtCompletedChildResume)
-	rtZeroChildResumePC = rtResumeCodePtr(rtZeroChildResume)
-	rtZeroAfterChildResumePC = rtResumeCodePtr(rtZeroAfterChildResume)
+	rtForwardWrapResumePC = rtResumeCodePtr(rtForwardWrapResume)
+	rtRecoverWrapResumePC = rtResumeCodePtr(rtRecoverWrapResume)
 	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
 }
 
@@ -59,24 +59,34 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 
 		var retOut unsafe.Pointer
 		var retSize uintptr
+		cursorOK := false
 		if !isRoot {
 			retSize = cframeRetSizeFromFlags(hdr.flags)
-			if (hdr.flags&cframeFlagCursorOK) != 0 && retSize > 0 {
-				retOut = unsafe.Pointer(&mp.coroRetBuf[0])
+			if (hdr.flags&cframeFlagCursorOK) != 0 && retSize <= cframeRetBufBytes {
+				cursorOK = true
+				if retSize > 0 {
+					retOut = unsafe.Pointer(&mp.coroRetBuf[0])
+				}
 			}
 		}
 
 		mp.scratchResumeIsRoot = isRoot
+		if !isRoot && retOut == nil {
+			mp.scratchDirectNoRetFrame = af
+		} else {
+			mp.scratchDirectNoRetFrame = nil
+		}
 		status := rtCallResume(hdr.resume, unsafe.Pointer(t), af, retOut)
+		mp.scratchDirectNoRetFrame = nil
 		mp.scratchResumeStatus = status
 		if status != coroDone || isRoot || gp.goexitForceKill || t.suspFrame != nil {
 			return
 		}
-		if (hdr.flags & cframeFlagCursorOK) != 0 {
+		if cursorOK {
 			mp.completedRetSize = retSize
 			hdr.resume = rtCompletedChildResumePC
-		} else {
-			hdr.resume = rtZeroChildResumePC
+		} else if hdr.resume != rtForwardWrapResumePC {
+			hdr.resume = rtCompletedChildResumePC
 		}
 		gp.activeFrame = rtPopResumableAncestor(gp, af)
 	}
@@ -90,7 +100,11 @@ func cframeRetSizeFromFlags(flags uint32) uintptr {
 //go:nosplit
 func rtClearRetBuf(mp *mState) {
 	if mp != nil && mp.completedRetSize > 0 {
-		memclrNoHeapPointers(unsafe.Pointer(&mp.coroRetBuf[0]), mp.completedRetSize)
+		sz := mp.completedRetSize
+		if sz > cframeRetBufBytes {
+			sz = cframeRetBufBytes
+		}
+		memclrNoHeapPointers(unsafe.Pointer(&mp.coroRetBuf[0]), sz)
 		mp.completedRetSize = 0
 	}
 }
@@ -105,6 +119,10 @@ func rtCompletedChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 	mp := (*tlsState)(tls).m
 	sz := mp.completedRetSize
 	if sz > 0 {
+		if sz > cframeRetBufBytes {
+			rtFatalWrite("llgo runtime: coroRetBuf overflow\n")
+			osExit(2)
+		}
 		if sz == 8 && (uintptr(retOut)&7) == 0 {
 			if retOut != nil {
 				*(*uint64)(retOut) = mp.coroRetBuf[0]
@@ -126,60 +144,6 @@ func rtCompletedChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 		mp.completedRetSize = 0
 	}
 	return coroDone
-}
-
-// rtZeroChildResume is installed on a recovered !CursorOK (>64B return) frame
-// so its parent's stack retSlot is cleanly zero-initialized before unlinking.
-//
-//go:nosplit
-func rtZeroChildResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_ = tls
-	if retOut != nil && frame != nil {
-		if sz := cframeRetSizeFromFlags((*coroFrameHeader)(frame).flags); sz > 0 {
-			memclrNoHeapPointers(retOut, sz)
-		}
-	}
-	return coroDone
-}
-
-// rtZeroAfterChildResume wraps a defer chain suspended after recover() inside a
-// non-root non-void frame so parent's retSlot is zeroed once the defer finishes.
-//
-//go:nosplit
-func rtZeroAfterChildResume(tls, frame, retOut unsafe.Pointer) int32 {
-	hdr := (*coroFrameHeader)(frame)
-	if hdr.child != nil {
-		chdr := (*coroFrameHeader)(hdr.child)
-		status := rtCallResume(chdr.resume, tls, hdr.child, nil)
-		if status != coroDone {
-			return coroSuspended
-		}
-		child := hdr.child
-		hdr.child = nil
-		rtFreeCoroChain(child)
-	}
-	if retOut != nil {
-		if sz := cframeRetSizeFromFlags(hdr.flags); sz > 0 {
-			memclrNoHeapPointers(retOut, sz)
-		}
-	}
-	return coroDone
-}
-
-// rtWrapRecoveredSuspend wraps gTLS.suspFrame in rtZeroAfterChildResume when a
-// defer suspended after recover() on an initial non-void call stack.
-//
-//go:nosplit
-func rtWrapRecoveredSuspend(retSz uintptr) {
-	if retSz == 0 || gTLS.suspFrame == nil || !cframeHasHeader() {
-		return
-	}
-	wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
-	wrap.child = gTLS.suspFrame
-	wrap.resume = rtZeroAfterChildResumePC
-	wrap.state = 1
-	wrap.flags = cframeFlagCFrame | (uint32(retSz) << cframeRetSizeShift)
-	gTLS.suspFrame = unsafe.Pointer(wrap)
 }
 
 // rtRethrowChildResume re-raises a paused non-root exception directly at the
@@ -419,23 +383,11 @@ func rtStepG(gp *g) {
 				} else {
 					parent := cframeGetParent(af)
 					if parent != nil {
-						splice := susp
-						if !gp.goexitPending {
-							if afRetSz := cframeRetSizeFromFlags((*coroFrameHeader)(af).flags); afRetSz > 0 {
-								wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
-								wrap.child = susp
-								wrap.resume = rtZeroAfterChildResumePC
-								wrap.state = 1
-								wrap.flags = cframeFlagCFrame | (uint32(afRetSz) << cframeRetSizeShift)
-								cframeSetParent(susp, unsafe.Pointer(wrap))
-								splice = unsafe.Pointer(wrap)
-							}
-						}
-						(*coroFrameHeader)(parent).child = splice
-						cframeSetParent(splice, parent)
+						(*coroFrameHeader)(parent).child = susp
+						cframeSetParent(susp, parent)
 						gp.activeFrame = parent
 						coroFreeFrame(af)
-						rtAdvanceCursor(gp, splice)
+						rtAdvanceCursor(gp, susp)
 					} else {
 						oldRoot := gp.rootFrame
 						gp.rootFrame = susp

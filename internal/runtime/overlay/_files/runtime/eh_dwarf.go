@@ -454,7 +454,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		if e != nil {
 			ehUnlinkInFlight(e)
 		}
-		wrap := (*coroFrameHeader)(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})))
+		wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
 		wrap.child = gTLS.suspFrame
 		wrap.resume = rtResumeCodePtr(goexitDeferResume)
 		wrap.state = 1

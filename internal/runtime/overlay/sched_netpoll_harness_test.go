@@ -706,9 +706,9 @@ static void test_cframe_goexit_sema_notify(void) {
 		rt_coroPoolFree(c2);
 	}
 	rt_coroPoolFree(parent);
-	uint64_t allocs = 0, frees = 0, reuses = 0, chunks = 0;
-	rt_coroPoolStats(&allocs, &frees, &reuses, &chunks);
-	if (reuses < 150 || chunks > 2) die("cframe pool failed reuse or bounded high-water");
+	uint64_t allocs = 0, frees = 0, reuses = 0, slabs = 0;
+	rt_coroPoolStats(&allocs, &frees, &reuses, &slabs);
+	if (reuses < 150 || slabs > 2) die("cframe pool failed reuse or bounded slab high-water");
 
 	rt_newproc((void *)&goexit_worker, NULL);
 	rt_newproc((void *)&peer_worker, NULL);
@@ -724,8 +724,8 @@ static void test_cframe_goexit_sema_notify(void) {
 	rt_newproc((void *)&sync_notify_waker, &sctx);
 	rt_scheduleLoop();
 	if (sctx.stage != 2) die("sema/notifyList waiter did not resume to completion");
-	printf("PASS cframe_goexit_sema_notify reuses=%llu chunks=%llu\n",
-		(unsigned long long)reuses, (unsigned long long)chunks);
+	printf("PASS cframe_goexit_sema_notify reuses=%llu slabs=%llu\n",
+		(unsigned long long)reuses, (unsigned long long)slabs);
 }
 
 int main(void) {

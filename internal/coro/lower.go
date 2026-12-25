@@ -618,27 +618,11 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 			flags |= FrameHeaderFlagHasDefer
 		}
 	}
-	retSize := resumeReturnPayloadSize(fn.Sig(), h)
+	retSize, _ := goir.MultiResultLayout(fn.Sig())
 	if retSize >= 0 && retSize <= CoroCursorMaxRetBytes {
 		flags |= FrameHeaderFlagCursorOK | (uint32(retSize) << FrameHeaderRetSizeShift)
 	} else if retSize > CoroCursorMaxRetBytes && retSize <= CoroMaxEncodedRetBytes {
 		flags |= uint32(retSize) << FrameHeaderRetSizeShift
 	}
 	return flags
-}
-
-func resumeReturnPayloadSize(sig goir.Type, h *coroHelpers) int64 {
-	nRes := sig.NumResults()
-	if nRes == 0 {
-		return 0
-	}
-	if nRes == 1 {
-		return sig.Result(0).Size()
-	}
-	resTypes := make([]goir.TypeID, nRes)
-	for i := range nRes {
-		resTypes[i] = sig.ResultID(i)
-	}
-	stTID := h.multiRetStructType(resTypes)
-	return h.pkg.Type(stTID).Size()
 }

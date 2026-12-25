@@ -70,6 +70,7 @@ func TestE2E_CoroCursorAndUnifiedPool(t *testing.T) {
 const coroCursorE2ESrc = `package main
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -415,6 +416,158 @@ func testDeepPanicRecover() {
 		deferCh <- 42
 		if got := <-done; got != 16 {
 			panic(fmt.Sprintf("midRecoverSuspendDefer got %d want 16", got))
+		}
+	}
+
+	testNamedResultRecoverAndEdgeShapes()
+}
+
+var errRecoveredNamed = errors.New("recovered-named-err")
+
+//go:noinline
+func namedRecoverNoSuspend(depth int, ch chan int) (res int) {
+	if depth == 16 {
+		defer func() {
+			if recover() != nil {
+				res = 42
+			}
+		}()
+	}
+	if depth <= 0 {
+		<-ch
+		panic("named-no-sus")
+	}
+	return namedRecoverNoSuspend(depth-1, ch) + 1
+}
+
+//go:noinline
+func namedRecoverSuspendMulti(depth int, ch, deferCh chan int, setAfter bool) (res int, err error) {
+	if depth == 16 {
+		defer func() {
+			if recover() != nil {
+				if !setAfter {
+					res = 42
+					err = errRecoveredNamed
+				}
+				<-deferCh
+				if setAfter {
+					res = 99
+					err = errRecoveredNamed
+				}
+			}
+		}()
+	}
+	if depth <= 0 {
+		if ch != nil {
+			<-ch
+		}
+		panic("named-sus-multi")
+	}
+	v, e := namedRecoverSuspendMulti(depth-1, ch, deferCh, setAfter)
+	return v + 1, e
+}
+
+//go:noinline
+func trailingZeroResultRecover(depth int, ch chan int) (int64, struct{}) {
+	if depth == 8 {
+		defer func() { _ = recover() }()
+	}
+	if depth <= 0 {
+		<-ch
+		panic("trailing-zero")
+	}
+	v, z := trailingZeroResultRecover(depth-1, ch)
+	return v + 1, z
+}
+
+func testNamedResultRecoverAndEdgeShapes() {
+	// 1. Named result set by recovering defer across resumed deep stack (no defer suspend).
+	{
+		ch := make(chan int)
+		done := make(chan int)
+		go func() { done <- namedRecoverNoSuspend(32, ch) }()
+		ch <- 1
+		if got := <-done; got != 42+16 {
+			panic(fmt.Sprintf("namedRecoverNoSuspend got %d want 58", got))
+		}
+	}
+	// 2. Named (int, error) set BEFORE defer suspends on deferCh (resumed stack).
+	{
+		ch := make(chan int)
+		deferCh := make(chan int)
+		type pair struct {
+			v int
+			e error
+		}
+		done := make(chan pair)
+		go func() {
+			v, e := namedRecoverSuspendMulti(32, ch, deferCh, false)
+			done <- pair{v, e}
+		}()
+		ch <- 1
+		deferCh <- 1
+		got := <-done
+		if got.v != 42+16 || got.e != errRecoveredNamed {
+			panic(fmt.Sprintf("namedRecoverSuspendMulti(before) got (%d, %v) want (58, %v)", got.v, got.e, errRecoveredNamed))
+		}
+	}
+	// 3. Named (int, error) set AFTER defer suspends on deferCh (both resumed and initial stack!).
+	for _, initialOnly := range []bool{false, true} {
+		var ch chan int
+		if !initialOnly {
+			ch = make(chan int)
+		}
+		deferCh := make(chan int)
+		type pair struct {
+			v int
+			e error
+		}
+		done := make(chan pair)
+		go func() {
+			v, e := namedRecoverSuspendMulti(32, ch, deferCh, true)
+			done <- pair{v, e}
+		}()
+		if ch != nil {
+			ch <- 1
+		}
+		deferCh <- 1
+		got := <-done
+		if got.v != 99+16 || got.e != errRecoveredNamed {
+			panic(fmt.Sprintf("namedRecoverSuspendMulti(after,init=%v) got (%d, %v) want (115, %v)", initialOnly, got.v, got.e, errRecoveredNamed))
+		}
+	}
+	// 4. Trailing zero-sized result (int64, struct{}) recovery + oversized (>4096B) channel elem.
+	{
+		ch := make(chan int)
+		done := make(chan int64)
+		go func() {
+			v, _ := trailingZeroResultRecover(16, ch)
+			done <- v
+		}()
+		ch <- 1
+		if got := <-done; got != 8 {
+			panic(fmt.Sprintf("trailingZeroResultRecover got %d want 8", got))
+		}
+
+		type bigElem [600]int64 // 4800 B > 4096 B cframeMaxPayload
+		bigCh := make(chan bigElem)
+		bigDone := make(chan int64)
+		go func() {
+			var acc int64
+			for i := 0; i < 4; i++ {
+				e := <-bigCh
+				acc += e[0] + e[599]
+			}
+			bigDone <- acc
+		}()
+		for i := int64(1); i <= 4; i++ {
+			var e bigElem
+			e[0] = i
+			e[599] = i * 10
+			bigCh <- e
+		}
+		if got := <-bigDone; got != 110 {
+			panic(fmt.Sprintf("bigElem chan got %d want 110", got))
 		}
 	}
 }

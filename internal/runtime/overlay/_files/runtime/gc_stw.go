@@ -154,7 +154,11 @@ func gcScanOneM(mp *mState) {
 		ehScanPanicPtr(mp.pendingUnwindEx)
 	}
 	if mp.completedRetSize > 0 {
-		gcShadeRangeWords(unsafe.Pointer(&mp.coroRetBuf[0]), mp.completedRetSize)
+		sz := mp.completedRetSize
+		if sz > cframeRetBufBytes {
+			sz = cframeRetBufBytes
+		}
+		gcShadeRangeWords(unsafe.Pointer(&mp.coroRetBuf[0]), sz)
 	}
 	if mp.cbUnwindRoot != nil {
 		gcShade(mp.cbUnwindRoot)

@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -305,37 +306,52 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	bResume := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(afterDrain, lir.BlockIf, []ssa.ValueID{recovered}, []ssa.BlockID{bRecRet, bResume})
 
-	// When a coroutine $resume recovers from a panic, its caller's non-pointer
-	// transient retSlot may be uninitialized (entry memset elided), so zero
-	// *retOut (if non-nil) before returning CoroDone (0).
-	if fl.isResumeFn && fl.resumeRetOutLIR != ssa.NoValue {
-		if retSz := fl.resumeOrigResultBytes(); retSz > 0 {
-			nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
-			hasOut := fl.lirFn.AddValue(bRecRet, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", fl.resumeRetOutLIR, nilPtr)
-			bZeroOut := fl.lirFn.AddBlock()
-			bRetDone := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bRecRet, lir.BlockIf, []ssa.ValueID{hasOut}, []ssa.BlockID{bZeroOut, bRetDone})
-			zeroB := fl.lirFn.AddValue(bZeroOut, lir.OpConstInt, fl.tl.i8T, 0, "")
-			sz := fl.lirFn.AddValue(bZeroOut, lir.OpConstInt, fl.tl.wordT, retSz, "")
-			_ = fl.lirFn.AddValue(bZeroOut, lir.OpMemset, fl.tl.voidT, 1, "", fl.resumeRetOutLIR, zeroB, sz)
-			fl.lirFn.SetBlock(bZeroOut, lir.BlockPlain, nil, []ssa.BlockID{bRetDone})
-			bRecRet = bRetDone
+	// When a coroutine $resume recovers from a panic:
+	//  - If a defer suspended after recover() (or direct non-root !CursorOK
+	//    unwind ran with retOut==nil), wrap it in rtRecoverWrapFrame with all
+	//    live named result pointers and return wrap.hdr.state (1 if suspended,
+	//    0 if completed direct-unwind wrap).
+	//  - Otherwise, if retOut != nil, zero *retOut (retSz bytes) and copy any
+	//    named results from their frame slots into *retOut before returning 0.
+	if fl.isResumeFn && fl.resumeFrameLIR != ssa.NoValue && fl.resumeRetOutLIR != ssa.NoValue {
+		if err := fl.emitResumeRecoverReturn(bRecRet); err != nil {
+			return err
 		}
+		_ = fl.lirFn.AddValue(bResume, lir.OpResume, fl.tl.voidT, 0, "", finalEx)
+		fl.lirFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)
+		return nil
 	}
 
 	// Recovered return path: preserve live named return slots when present,
 	// falling back to zero-initialization only for results without a live slot.
 	sig := fl.goFn.Sig()
 	// If a defer inside a suspending non-void function suspended after recover(),
-	// wrap gTLS.suspFrame in rtZeroAfterChildResume so the suspending caller's
-	// elided-memset transient retSlot is zeroed when the defer completes.
+	// wrap gTLS.suspFrame in rtRecoverWrapFrame with all named results so the
+	// suspending caller's retSlot receives exact named/zero values on resume.
 	if !fl.isResumeFn && !fl.isResumeUnwindFn && fl.pl.pkg.PkgPath() != "runtime" {
-		if retSz := sigResultPayloadBytes(sig); retSz > 0 && retSz <= 65535 {
+		if retSz, offsets := goir.MultiResultLayout(sig); retSz > 0 {
 			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
 			if hasCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
+				nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
 				szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
-				wrapCall := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.voidT, 0, "runtime.rtWrapRecoveredSuspend", szVal)
-				fl.lirFn.Value(wrapCall).AddFlags(lir.FlagNoUnwind)
+				wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend", nilPtr, szVal, nilPtr)
+				fl.lirFn.Value(wrap).AddFlags(lir.FlagNoUnwind)
+				for ri := range sig.NumResults() {
+					rt := sig.Result(ri)
+					if rt.Size() == 0 || ri >= len(fl.deferRetSlots) || fl.deferRetSlots[ri] == ssa.NoValue {
+						continue
+					}
+					slot := fl.deferRetSlots[ri]
+					var copyNow int64
+					if fl.stackAllocSet[slot] {
+						copyNow = 1
+					}
+					dstOff := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, offsets[ri], "")
+					rSz := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+					cn := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.i32T, copyNow, "")
+					addCall := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.voidT, 0, "runtime.rtWrapAddNamedResult", wrap, dstOff, slot, rSz, cn)
+					fl.lirFn.Value(addCall).AddFlags(lir.FlagNoUnwind)
+				}
 			}
 		}
 	}
@@ -396,34 +412,93 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	return nil
 }
 
-// resumeOrigResultBytes computes the exact byte size written to *retOut by
-// pkg.F$resume on normal completion (matching coro.multiRetStructType layout).
-func (fl *funcLowerer) resumeOrigResultBytes() int64 {
+// emitResumeRecoverReturn lowers the recovered exit path of a coroutine $resume
+// function, handling both suspending post-recover defers (via rtRecoverWrapFrame)
+// and direct completion into *retOut (zeroing unnamed results while copying any
+// named result slots preserved in the coroutine frame).
+func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 	origSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
 	origFn := fl.pl.pkg.Func(origSym)
-	if !origFn.Valid() {
-		return 0
+	var retSz int64
+	var offsets []int64
+	var origSig goir.Type
+	if origFn.Valid() {
+		origSig = origFn.Sig()
+		retSz, offsets = goir.MultiResultLayout(origSig)
 	}
-	return sigResultPayloadBytes(origFn.Sig())
-}
+	meta, hasMeta := fl.pl.pkg.CoroFrameMeta(origSym)
 
-func sigResultPayloadBytes(sig goir.Type) int64 {
-	nRes := sig.NumResults()
-	if nRes == 0 {
-		return 0
+	szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
+	wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend",
+		fl.resumeFrameLIR, szVal, fl.resumeRetOutLIR)
+	fl.lirFn.Value(wrap).AddFlags(lir.FlagNoUnwind)
+
+	type namedCopyInfo struct {
+		dstOff int64
+		size   int64
+		srcPtr ssa.ValueID
 	}
-	if nRes == 1 {
-		return sig.Result(0).Size()
-	}
-	var off, maxAlign int64 = 0, 1
-	for i := range nRes {
-		rt := sig.Result(i)
-		al := max(rt.Align(), 1)
-		if al > maxAlign {
-			maxAlign = al
+	var named []namedCopyInfo
+	if hasMeta && len(meta.ResultSlotOffsets) > 0 && origSig.Valid() {
+		zeroCopyNow := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.i32T, 0, "")
+		for ri := range min(len(meta.ResultSlotOffsets), origSig.NumResults()) {
+			slotOff := meta.ResultSlotOffsets[ri]
+			rt := origSig.Result(ri)
+			if slotOff < 0 || rt.Size() == 0 {
+				continue
+			}
+			slotAddr := fl.lirFn.AddValue(bRecRet, lir.OpFieldPtr, fl.tl.ptrT, slotOff, "", fl.resumeFrameLIR)
+			srcPtr := fl.lirFn.AddValue(bRecRet, lir.OpLoad, fl.tl.ptrT, fl.tl.wordSize, "", slotAddr)
+			dstOffVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, offsets[ri], "")
+			rSzVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+			addCall := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.voidT, 0, "runtime.rtWrapAddNamedResult",
+				wrap, dstOffVal, srcPtr, rSzVal, zeroCopyNow)
+			fl.lirFn.Value(addCall).AddFlags(lir.FlagNoUnwind)
+			named = append(named, namedCopyInfo{dstOff: offsets[ri], size: rt.Size(), srcPtr: srcPtr})
 		}
-		off = alignUp(off, al)
-		off += rt.Size()
 	}
-	return alignUp(off, maxAlign)
+
+	nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	hasWrap := fl.lirFn.AddValue(bRecRet, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", wrap, nilPtr)
+	bWrap := fl.lirFn.AddBlock()
+	bNoWrap := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(bRecRet, lir.BlockIf, []ssa.ValueID{hasWrap}, []ssa.BlockID{bWrap, bNoWrap})
+
+	stateOff := gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).StateOffset
+	statePtr := fl.lirFn.AddValue(bWrap, lir.OpFieldPtr, fl.tl.ptrT, stateOff, "", wrap)
+	stateVal := fl.lirFn.AddValue(bWrap, lir.OpLoad, fl.tl.i32T, 4, "", statePtr)
+	fl.lirFn.SetBlock(bWrap, lir.BlockRet, []ssa.ValueID{stateVal}, nil)
+
+	cur := bNoWrap
+	if retSz > 0 {
+		hasOut := fl.lirFn.AddValue(cur, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", fl.resumeRetOutLIR, nilPtr)
+		bWriteOut := fl.lirFn.AddBlock()
+		bRetDone := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(cur, lir.BlockIf, []ssa.ValueID{hasOut}, []ssa.BlockID{bWriteOut, bRetDone})
+
+		zeroB := fl.lirFn.AddValue(bWriteOut, lir.OpConstInt, fl.tl.i8T, 0, "")
+		sz := fl.lirFn.AddValue(bWriteOut, lir.OpConstInt, fl.tl.wordT, retSz, "")
+		_ = fl.lirFn.AddValue(bWriteOut, lir.OpMemset, fl.tl.voidT, 1, "", fl.resumeRetOutLIR, zeroB, sz)
+
+		wCur := bWriteOut
+		for _, nc := range named {
+			hasSrc := fl.lirFn.AddValue(wCur, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", nc.srcPtr, nilPtr)
+			bCopy := fl.lirFn.AddBlock()
+			bAfter := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(wCur, lir.BlockIf, []ssa.ValueID{hasSrc}, []ssa.BlockID{bCopy, bAfter})
+			dst := fl.resumeRetOutLIR
+			if nc.dstOff > 0 {
+				dst = fl.lirFn.AddValue(bCopy, lir.OpFieldPtr, fl.tl.ptrT, nc.dstOff, "", fl.resumeRetOutLIR)
+			}
+			cSz := fl.lirFn.AddValue(bCopy, lir.OpConstInt, fl.tl.wordT, nc.size, "")
+			_ = fl.lirFn.AddValue(bCopy, lir.OpMemmove, fl.tl.voidT, 1, "", dst, nc.srcPtr, cSz)
+			fl.lirFn.SetBlock(bCopy, lir.BlockPlain, nil, []ssa.BlockID{bAfter})
+			wCur = bAfter
+		}
+		fl.lirFn.SetBlock(wCur, lir.BlockPlain, nil, []ssa.BlockID{bRetDone})
+		cur = bRetDone
+	}
+	doneZero := fl.lirFn.AddValue(cur, lir.OpConstInt, fl.tl.i32T, 0, "")
+	fl.lirFn.SetBlock(cur, lir.BlockRet, []ssa.ValueID{doneZero}, nil)
+	return nil
 }
