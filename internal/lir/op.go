@@ -99,7 +99,6 @@ type FuncSpec struct {
 
 func (s *FuncSpec) HasAttr(a FuncAttr) bool { return s.Attr&a != 0 }
 func (s *FuncSpec) IsNoUnwind() bool        { return s.HasAttr(AttrNoUnwind) }
-func (s *FuncSpec) IsCold() bool            { return s.HasAttr(AttrCold) }
 func (s *FuncSpec) IsExported() bool        { return s.Linkage == LinkExternal && s.Vis == VisDefault }
 
 // Op enumerates strictly physical low-level SSA operations (zero Go/Coro/Defer ops).

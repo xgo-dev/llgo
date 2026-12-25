@@ -1,189 +1,68 @@
-# LLGo Project AI Assistant Guide
+# LLGo Project Guide
 
-This document provides essential information for AI assistants to help fix bugs and implement features in the LLGo project.
+This document describes the LLGo NewGen (`dev`) architecture, directory layout, and development workflows.
 
-## About LLGo
+## Architecture Overview
 
-LLGo is a Go compiler based on LLVM designed to better integrate Go with the C ecosystem, including Python and JavaScript. It's a subproject of the XGo project that aims to expand the boundaries of Go/XGo for game development, AI and data science, WebAssembly, and embedded development.
+LLGo NewGen is a pure-Go 7-stage ahead-of-time Go compiler targeting LLVM IR (zero CGo, zero GOROOT source patches, minimum target Go 1.24+):
 
-## Project Structure
+1. **Public Pure-Go Packages (zero LLVM / CGo / `internal/*` transitive deps)**:
+   - `diag` - Structured diagnostics (`Span`, stable error codes, `Bag`)
+   - `target` - Target `Spec`, ABI/data-model descriptors, JSON board presets (`targets/`)
+   - `directive` - Authoritative `#3337` (`//llgo:*`, `//llgointernal:*`), `#cgo llgo`, and C-call safety parsing
+   - `toolchain` - Split Go (`ResolveGo`) and native LLVM/Clang/LLD (`ResolveNative`) discovery
+   - `types` - `go/types` wrapper, `structs.HostLayout`, and L1 binary `ExportData` codec
+   - `packages` - Pure-Go streaming `LoadGraph` / `Load` package loader
+   - `build` - Programmatic build/test API decoupled via `build.Driver`
+2. **CLI & Driver**:
+   - `cmd/llgo` - Main `llgo` CLI (`build`, `run`, `test`, `ir`, `version`, `env`, etc.)
+   - `internal/dag` - Priority Action DAG scheduler, 4-layer Early-Cutoff cache, and build orchestration
+3. **7-Stage One-Way Compiler Pipeline (`internal/`)**:
+   - **Stage 1 & 1.5**: `internal/parser`, `internal/cgo`, `internal/specialize`
+   - **Stage 2 (Layer-1 GoIR)**: `internal/goir`, shared `internal/ssa`, `internal/bitvec`
+   - **Stage 3 (Pure-Metadata IPA)**: `internal/ipa`
+   - **Stage 4 (Single-Pass Opt)**: `internal/opt` (`devirtualize`, `inline`, `escape`, `prove`)
+   - **Stage 5 (Concurrency Lowering)**: `internal/coro`
+   - **Stage 6 (Monotonic Lowering -> Layer-2 LIR)**: `internal/lower` (`staticdata`, `reflectdata`, `liveness`, `dwarfgen`) -> `internal/lir`
+   - **Stage 7 (Backend & Link)**: `internal/backend`, `internal/backend/llvm`, `internal/plan9asm` (`github.com/xgo-dev/p9ir`), `internal/linker`
+4. **Go-First Runtime**:
+   - `internal/runtime/gc` - Shared compiler/runtime ABI contracts (`GCModeCaps`, `CoroFrameABI`, `ShadowFrame`, `TLSLayout`) and formal BFS models
+   - `internal/runtime/overlay` - Embedded 3-package Go overlay (`_files/runtime`, `_files/plugin`, `_files/runtime_cgo`)
+5. **Formal Verification**:
+   - `verify/lean/` - Pinned Lean 4 core-lib proofs (zero Mathlib, axiom-audited in CI)
+   - `internal/arch_test.go` - Mechanical one-way import-layer boundary gate
 
-- `cmd/llgo` - Main llgo compiler command (usage similar to `go` command)
-- `cl/` - Core compiler logic that converts Go packages to LLVM IR
-- `ssa/` - LLVM IR file generation using Go SSA semantics
-- `internal/build/` - Build process orchestration
-- `runtime/` - LLGo runtime library
-- `chore/` - Development tools (llgen, llpyg, ssadump, etc.)
-- `_demo/` - Example programs demonstrating C/C++ interop (`c/hello`, `c/qsort`) and Python integration (`py/callpy`, `py/numpy`)
-- `_cmptest/` - Comparison tests to verify the same program gets the same output with Go and LLGo
+## Build, Test & Validation Commands
 
-## Development Environment
-
-For detailed dependency requirements and installation instructions, see [Build dependencies](CONTRIBUTING.md#build-dependencies) and [Manual development setup](CONTRIBUTING.md#manual-development-setup) in the contribution guide.
-
-## Testing & Validation
-
-The following commands and workflows are essential when fixing bugs or implementing features in the LLGo project:
-
-### Run all tests
-```bash
-go test ./...
-```
-
-**Note:** Some tests may fail if optional dependencies (like Python) are not properly configured. The test suite includes comprehensive tests for:
-- Compiler functionality
-- SSA generation
-- C interop
-- Python integration (requires Python development headers)
-
-### Write and run tests for your changes
-
-When adding new functionality or fixing bugs, create appropriate test cases:
+Always bound Go GC memory during full test runs (`GOMEMLIMIT=2GiB GOGC=50`).
 
 ```bash
-# Add your test to the relevant package's *_test.go file
-# Then run tests for that package
-go test ./path/to/package
+# Format check
+gofmt -l $(go list -f '{{.Dir}}' $(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/'))
 
-# Or run all tests
-go test ./...
+# Full race test suite (matches .github/workflows/newgen.yml)
+GOMEMLIMIT=2GiB GOGC=50 go test -race -count=1 $(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+# Architecture boundary guardrail
+GOMEMLIMIT=2GiB GOGC=50 go test -count=1 ./internal -run TestNewGenImportLayerBoundaries
+
+# Formal verification (8-group Go checkers & BFS models, zero skips allowed)
+GOMEMLIMIT=2GiB GOGC=50 go test -race -count=1 -v -run '^TestFormal' \
+  ./internal/goir ./internal/lir ./internal/liveness ./internal/ipa \
+  ./internal/dag ./internal/lower ./internal/coro ./internal/runtime/gc
+
+# Static analysis & cross-builds
+GOMEMLIMIT=2GiB GOGC=50 go vet ./...
+GOOS=linux GOARCH=386 GOMEMLIMIT=2GiB GOGC=50 go build ./...
+GOOS=js GOARCH=wasm GOMEMLIMIT=2GiB GOGC=50 go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./...
+
+# Build llgo CLI
+GOMEMLIMIT=2GiB GOGC=50 go build -o llgo ./cmd/llgo
 ```
 
-**Important:** The `LLGO_ROOT` environment variable must be set to the repository root when running llgo commands during development.
+## Coding Conventions
 
-### Maintain LLVM IR checks by test intent
-
-Do not refresh every FileCheck assertion after an IR change. First identify the
-single compiler property a test is intended to protect, then keep the smallest
-handwritten assertions that prove that property. Runtime output and focused IR
-checks protect different contracts; avoid only the redundant full IR snapshot.
-
-Treat 100 FileCheck directive lines as a review threshold, not a hard limit.
-Above that threshold, verify that each handwritten group protects a distinct,
-named semantic contract. If the test instead needs a long contiguous IR shape,
-make that region reproducible with `litgen`.
-
-The repository keeps a curated set of source-embedded autogenerated checks for
-cases where a broad function or module shape is itself the contract. They
-remain in the Go source and carry a reproducible `UTC_ARGS` note:
-
-```go
-// LITTEST
-// NOTE: Assertions have been autogenerated by chore/litgen UTC_ARGS: --function=run --check-globals=smart
-```
-
-Declare known platform differences with a target matrix and exact FileCheck
-prefixes instead of regular-expression alternatives. The ordinary marker uses
-the historical pre-ABI stage; only checks after target ABI lowering need an
-explicit stage:
-
-```go
-// LITTEST darwin/arm64 linux/amd64
-// LITTEST: POST-ABI linux/amd64 linux/arm64
-```
-
-The harness cross-compiles IR for every listed target, independent of the host.
-It also always checks the fixture's current effective target; listed targets are
-additional coverage and are deduplicated against the current target.
-FileCheck enables `CHECK`, the GOARCH prefix, and the exact target prefix (for
-example `CHECK,ARM64,DARWIN-ARM64`). Put assertions shared by targets with the
-same architecture under `ARM64`, `AMD64`, and similar architecture prefixes.
-Fixtures that depend on cgo still require the corresponding target C toolchain
-and sysroot, so keep them on plain `// LITTEST` unless CI provides those inputs.
-
-Refresh and verify all opted-in snapshots with:
-
-```bash
-go run ./chore/litgen -u cl
-go run ./chore/litgen -u --check cl
-```
-
-`litgen` will not replace a handwritten test during update-only operation. When
-creating an autogenerated test, pass one or more `--function` expressions; use
-`--all-functions` only for a deliberate whole-module contract. See
-`dev/README.md` for the complete options and marker conventions.
-
-## Code Quality
-
-Before submitting any code updates, you must run the following formatting and validation commands:
-
-### Format code
-```bash
-go fmt ./...
-```
-
-**Important:** Always run `go fmt ./...` before committing code changes. This ensures consistent code formatting across the project.
-
-### Run static analysis
-```bash
-go vet ./...
-```
-
-**Note:** Currently reports some issues related to lock passing by value in `ssa/type_cvt.go` and a possible unsafe.Pointer misuse in `cl/builtin_test.go`. These are known issues.
-
-### Documentation checks
-
-Run the [documentation checks](CONTRIBUTING.md#documentation-checks) for changes
-to README.md, CONTRIBUTING.md, and dev/README.md. Keep the commands and embedded
-example guidance in that contribution-guide section.
-
-## Common Development Tasks
-
-### Build the entire project
-```bash
-go build -v ./...
-```
-
-### Build llgo command specifically
-```bash
-go build -o llgo ./cmd/llgo
-```
-
-### Check llgo version
-```bash
-llgo version
-```
-
-### Install llgo for system-wide use
-```bash
-./install.sh
-```
-
-### Build development tools
-```bash
-go install -v ./cmd/...
-go install -v ./chore/...
-go install -C ./chore/check_std_symbols .
-```
-
-## Key Modules for Understanding
-
-- `ssa` - Generates LLVM IR using Go SSA semantics
-- `cl` - Core compiler converting Go to LLVM IR
-- `internal/build` - Orchestrates the compilation process
-
-## Debugging
-
-### Disable Garbage Collection
-For testing purposes, you can disable GC:
-```bash
-LLGO_ROOT=/path/to/llgo llgo run -tags nogc .
-```
-
-## LLGO_ROOT Environment Variable
-
-**CRITICAL:** Always set `LLGO_ROOT` to the repository root when running llgo during development:
-
-```bash
-export LLGO_ROOT=/path/to/llgo
-# or
-LLGO_ROOT=/path/to/llgo llgo run .
-```
-
-## Important Notes
-
-1. **Testing Requirement:** All bug fixes and features MUST include tests
-2. **Demo Directory:** Examples in `_demo` are prefixed with `_` to prevent standard `go` command from trying to compile them
-3. **Defer in Loops:** LLGo now supports `defer` within loops, matching Go's semantics of executing defers in LIFO order for every iteration. Be mindful of loop-heavy defer usage as it allocates per iteration.
-4. **C Ecosystem Integration:** LLGo uses `go:linkname` directive to link external symbols through ABI
-5. **Python Integration:** Third-party Python libraries require separate installation of library files
+- Keep individual `.go` files concise and modular (aim for <= 750 lines per file).
+- Preserve strict one-way layer boundaries enforced by `internal/arch_test.go`.
+- Use `-cache-dir=...` or `LLGO_CACHE=...` when overriding the LLGo build cache.
+- Reference test suites live under `test/{std,goroot,go,simd,cgo,...}`, `_cmptest/`, `_demo/`, and `benchmark/`.

@@ -85,8 +85,6 @@ func (t PhysType) Align() int64             { return t.rec().align }
 func (t PhysType) ArrayLen() int64          { return t.rec().arrayLen }
 func (t PhysType) IsPacked() bool           { return t.rec().packed }
 func (t PhysType) IsScalar() bool           { return t.rec().kind >= PhysI1 && t.rec().kind <= PhysPtr }
-func (t PhysType) IsVector() bool           { return t.rec().kind == PhysVec }
-func (t PhysType) IsAggregate() bool        { return t.rec().kind == PhysArray || t.rec().kind == PhysStruct }
 func (t PhysType) Elem() PhysType           { return t.cgu.Type(t.rec().elemID) }
 func (t PhysType) NumFields() int           { return len(t.rec().fields) }
 func (t PhysType) FieldID(i int) TypeID     { return t.rec().fields[i] }

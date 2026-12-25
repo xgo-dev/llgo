@@ -1,0 +1,76 @@
+package gc
+
+// CState encodes the single atomic per-M execution state word shared between
+// mutators, Stage 6 C-call wrappers, cooperative GC STW, and sysmon retake.
+type CState uint32
+
+const (
+	CStateGo       CState = 0 // Executing Go code with an attached P
+	CStateInC      CState = 1 // Executing foreign C/syscall code; P still owned unless retaken
+	CStateDetached CState = 2 // P was retaken by sysmon / STW; must call runtime.exitsyscall
+)
+
+// CoroStatus is the return code of private 2-symbol resume bodies (pkg.F$resume).
+type CoroStatus uint8
+
+const (
+	CoroDone      CoroStatus = 0 // Frame completed normally (retOut populated if non-nil)
+	CoroSuspended CoroStatus = 1 // Frame suspended again; holder retains frame
+	CoroUnwind    CoroStatus = 2 // Frame exited via panic or runtime.Goexit
+)
+
+// TLSLayout describes the exact byte offsets of runtime.tlsState fields for a
+// target with Go pointer-storage width goWordSize (4 or 8) and physical C
+// address width physAddrSize (4 or 8).
+//
+// Canonical hot prefix shared across Stage 5 (internal/coro), Stage 6
+// (internal/lower), and runtime/overlay (_files/runtime/sched.go):
+//
+//	GCFrame    @ 0
+//	SuspFrame  @ 1 * goWordSize
+//	CurM       @ 2 * goWordSize  (*mState, with atomic CState at offset 0)
+//	CurG       @ 3 * goWordSize
+//	ClosureCtx @ 4 * goWordSize
+type TLSLayout struct {
+	WordSize         int64
+	AddrSize         int64
+	GCFrameOffset    int64 // *ShadowFrame (precise shadow stack top)
+	SuspFrameOffset  int64 // unsafe.Pointer (temporary 2-symbol coro suspend frame)
+	CurMOffset       int64 // *mState (current OS thread M; m.cState lives at offset 0)
+	CurGOffset       int64 // unsafe.Pointer (current *g)
+	ClosureCtxOffset int64 // unsafe.Pointer (fallback closure env slot)
+	MCStateOffset    int64 // uint32 offset of atomic CState word inside *mState (0)
+	Size             int64
+	Align            int64
+}
+
+// TLSLayoutForTarget computes the canonical runtime.tlsState layout for a target.
+func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
+	if goWordSize != 4 && goWordSize != 8 {
+		panic("gc: unsupported Go word size (expected 4 or 8)")
+	}
+	if (physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
+		panic("gc: unsupported physical address size")
+	}
+	return TLSLayout{
+		WordSize:         goWordSize,
+		AddrSize:         physAddrSize,
+		GCFrameOffset:    0,
+		SuspFrameOffset:  goWordSize,
+		CurMOffset:       2 * goWordSize,
+		CurGOffset:       3 * goWordSize,
+		ClosureCtxOffset: 4 * goWordSize,
+		MCStateOffset:    0,
+		Size:             5 * goWordSize,
+		Align:            goWordSize,
+	}
+}
+
+// Per-call-site CFence 4-byte epoch constants (verify/lean/CFenceEpoch.lean).
+const (
+	CFenceEpochUninit    uint32 = 0           // Call site not yet probed
+	CFenceEpochInitial   uint32 = 1           // First active odd epoch
+	CFenceEpochStep      uint32 = 2           // Active odd epochs advance by +2
+	CFenceEpochMaxActive uint32 = 0xFFFF_FFFD // Last active odd epoch before saturation
+	CFenceEpochSaturated uint32 = 0xFFFF_FFFF // Permanent saturated state: always fenced
+)

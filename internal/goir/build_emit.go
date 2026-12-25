@@ -586,15 +586,6 @@ func (fl *funcLowerer) emitConstFloat(tid TypeID, bits int64) int {
 	})
 }
 
-func (fl *funcLowerer) emitConstString(tid TypeID, s string) int {
-	return fl.emit(irVal{
-		op:     OpConstString,
-		typeID: tid,
-		auxSym: fl.b.internSym(s),
-		slotID: -1,
-	})
-}
-
 func (fl *funcLowerer) emitConstNil(tid TypeID) int {
 	return fl.emit(irVal{
 		op:     OpConstNil,

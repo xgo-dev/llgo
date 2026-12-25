@@ -20,8 +20,7 @@ const (
 	ModePthread               // 1:1 OS thread per goroutine
 )
 
-func (m Mode) NeedsSplitting() bool  { return m == ModeStackless }
-func (m Mode) UsesNativeStack() bool { return m == ModeStackless }
+func (m Mode) NeedsSplitting() bool { return m == ModeStackless }
 
 func (m Mode) String() string {
 	switch m {

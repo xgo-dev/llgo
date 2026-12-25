@@ -65,10 +65,9 @@ func NewSparseSet(n int) *SparseSet {
 	}
 }
 
-func (s *SparseSet) Cap() int           { return len(s.sparse) }
-func (s *SparseSet) Size() int          { return len(s.dense) }
-func (s *SparseSet) Clear()             { s.dense = s.dense[:0] }
-func (s *SparseSet) Contents() []uint32 { return s.dense }
+func (s *SparseSet) Cap() int  { return len(s.sparse) }
+func (s *SparseSet) Size() int { return len(s.dense) }
+func (s *SparseSet) Clear()    { s.dense = s.dense[:0] }
 
 func (s *SparseSet) Contains(x uint32) bool {
 	if uint64(x) >= uint64(len(s.sparse)) {

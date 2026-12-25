@@ -77,7 +77,6 @@ func (v Value) IsPure() bool     { return v.rec().mem == ssa.NoValue }
 func (v Value) IsMemory() bool   { return v.Valid() && v.Type().IsMemory() }
 func (v Value) IsNoScan() bool   { return v.HasFlag(FlagNoScan) }
 func (v Value) IsInBounds() bool { return v.HasFlag(FlagInBounds) }
-func (v Value) IsNonNil() bool   { return v.HasFlag(FlagNonNil) }
 func (v Value) UsesDStack() bool { return v.HasFlag(FlagDStack) }
 func (v Value) SymName() string  { return v.fn.pkg.Symbol(v.rec().auxSym) }
 
