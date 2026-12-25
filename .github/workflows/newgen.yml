@@ -84,6 +84,7 @@ jobs:
               [[ "$OUT" == "llgo-ci-ok" ]]
             fi
           )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$TMP_DIR/cache" --mode unix
 
           GOOS=linux GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=386 go build ./...
@@ -169,6 +170,7 @@ jobs:
             RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$TMP_DIR/cache" . 2>&1)"
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$TMP_DIR/cache" --mode unix
 
       - name: Select supported Python for Codecov on macOS
         if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' }}
@@ -273,18 +275,186 @@ jobs:
           cat > "$TMP_DIR/smoke/main.go" <<'EOF'
           package main
 
+          import (
+          	"bufio"
+          	"bytes"
+          	"encoding/binary"
+          	"encoding/json/jsontext"
+          	"errors"
+          	"io"
+          	"maps"
+          	"reflect"
+          	"regexp"
+          	"slices"
+          	"sort"
+          	"strconv"
+          	"strings"
+          	"sync/atomic"
+          	"unsafe"
+          )
+
+          //llgo:link cStrlen C.strlen
+          func cStrlen(s *byte) uintptr { panic("llgo:link") }
+
+          //llgo:link winGetCurrentProcessId stdcall.GetCurrentProcessId
+          //llgo:nonblocking
+          func winGetCurrentProcessId() uint32 { panic("llgo:link") }
+
+          //llgo:link winQueryPerfFreq stdcall.QueryPerformanceFrequency
+          //llgo:nonblocking
+          func winQueryPerfFreq(freq *int64) int32 { panic("llgo:link") }
+
+          func testDeferOrder() (res string) {
+          	var parts []string
+          	defer func() {
+          		if r := recover(); r != nil {
+          			parts = append(parts, "unexpected-panic")
+          		}
+          		res = strings.Join(parts, ",")
+          	}()
+          	defer func() { parts = append(parts, "d1") }()
+          	defer func() { parts = append(parts, "d2") }()
+          	parts = append(parts, "body")
+          	return ""
+          }
+
+          func testJSONText() string {
+          	var buf bytes.Buffer
+          	enc := jsontext.NewEncoder(&buf)
+          	for _, tok := range []jsontext.Token{
+          		jsontext.BeginObject,
+          		jsontext.String("ok"),
+          		jsontext.Bool(true),
+          		jsontext.String("n"),
+          		jsontext.Int(42),
+          		jsontext.EndObject,
+          	} {
+          		if err := enc.WriteToken(tok); err != nil {
+          			panic(err)
+          		}
+          	}
+          	v := jsontext.Value(bytes.TrimSpace(buf.Bytes()))
+          	if !v.IsValid() {
+          		panic("invalid json")
+          	}
+          	dec := jsontext.NewDecoder(bytes.NewReader(v))
+          	toks := 0
+          	for {
+          		_, err := dec.ReadToken()
+          		if err != nil {
+          			if errors.Is(err, io.EOF) {
+          				break
+          			}
+          			panic(err)
+          		}
+          		toks++
+          	}
+          	return string(v) + "/" + strconv.Itoa(toks)
+          }
+
           func main() {
-          	println("llgo-windows-ok")
+          	xs := []int{9, 2, 7, 1, 5}
+          	slices.Sort(xs)
+          	if !sort.IntsAreSorted(xs) {
+          		panic("not sorted")
+          	}
+
+          	m := map[string]int{"b": 2, "a": 1, "c": 3}
+          	mc := maps.Clone(m)
+          	keys := make([]string, 0, len(mc))
+          	for k := range mc {
+          		keys = append(keys, k)
+          	}
+          	slices.Sort(keys)
+
+          	var atomicSum atomic.Int64
+          	ch := make(chan int, 4)
+          	for i := 1; i <= 4; i++ {
+          		n := i
+          		go func() {
+          			sq := n * n
+          			atomicSum.Add(int64(sq))
+          			ch <- sq
+          		}()
+          	}
+          	chanSum := 0
+          	for range 4 {
+          		chanSum += <-ch
+          	}
+
+          	var beBuf [4]byte
+          	binary.BigEndian.PutUint32(beBuf[:], 0x12345678)
+          	beVal := binary.BigEndian.Uint32(beBuf[:])
+
+          	sc := bufio.NewScanner(strings.NewReader("alpha\nbeta\n"))
+          	var lines []string
+          	for sc.Scan() {
+          		lines = append(lines, sc.Text())
+          	}
+
+          	re := regexp.MustCompile(`[a-z]+-[0-9]+`)
+          	reHit := re.FindString("xx win-2026 yy")
+          	rtName := reflect.TypeOf(xs).String()
+
+          	cstr := append([]byte("llgo-win-c"), 0)
+          	clen := cStrlen(unsafe.SliceData(cstr))
+          	pid := winGetCurrentProcessId()
+          	var freq int64
+          	okFreq := winQueryPerfFreq(&freq)
+
+          	var out strings.Builder
+          	out.WriteString("llgo-windows-ok")
+          	out.WriteString(" xs=")
+          	for i, v := range xs {
+          		if i > 0 {
+          			out.WriteByte(',')
+          		}
+          		out.WriteString(strconv.Itoa(v))
+          	}
+          	out.WriteString(" keys=")
+          	out.WriteString(strings.Join(keys, ","))
+          	out.WriteString(" lines=")
+          	out.WriteString(strings.Join(lines, "+"))
+          	out.WriteString(" chan=")
+          	out.WriteString(strconv.Itoa(chanSum))
+          	out.WriteString(" atomic=")
+          	out.WriteString(strconv.FormatInt(atomicSum.Load(), 10))
+          	out.WriteString(" be=")
+          	out.WriteString(strconv.FormatUint(uint64(beVal), 16))
+          	out.WriteString(" re=")
+          	out.WriteString(reHit)
+          	out.WriteString(" rt=")
+          	out.WriteString(rtName)
+          	out.WriteString(" json=")
+          	out.WriteString(testJSONText())
+          	out.WriteString(" defer=")
+          	out.WriteString(testDeferOrder())
+          	out.WriteString(" clen=")
+          	out.WriteString(strconv.FormatUint(uint64(clen), 10))
+          	out.WriteString(" pid=")
+          	out.WriteString(strconv.FormatBool(pid > 0))
+          	out.WriteString(" freq=")
+          	out.WriteString(strconv.FormatBool(okFreq != 0 && freq > 0))
+          	println(out.String())
           }
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
+            IR_TEXT="$(GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" .)"
+            printf '%s\n' "$IR_TEXT" | grep -q '@"main.main"'
+            printf '%s\n' "$IR_TEXT" | grep -q '@strlen('
+            printf '%s\n' "$IR_TEXT" | grep -q '@GetCurrentProcessId('
+            printf '%s\n' "$IR_TEXT" | grep -q '@QueryPerformanceFrequency('
             GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke.exe" .
             OUT="$("$TMP_DIR/smoke.exe" 2>&1)"
             OUT="${OUT%$'\r'}"
-            [[ "$OUT" == "llgo-windows-ok" ]]
+            EXPECTED='llgo-windows-ok xs=1,2,5,7,9 keys=a,b,c lines=alpha+beta chan=30 atomic=30 be=12345678 re=win-2026 rt=[]int json={"ok":true,"n":42}/6 defer=body,d2,d1 clen=10 pid=true freq=true'
+            if [[ "$OUT" != "$EXPECTED" ]]; then
+              echo "Unexpected Windows smoke output: $OUT" >&2
+              exit 1
+            fi
           )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$TMP_DIR/cache" --mode windows
 
       - name: Select supported Python for Codecov on Windows
         if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' }}
