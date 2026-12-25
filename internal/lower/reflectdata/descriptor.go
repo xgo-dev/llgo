@@ -663,6 +663,13 @@ func (e *emitter) shouldDropStructFields(t goir.Type) bool {
 	if t.Name() == "" {
 		return false
 	}
+	// Preserve abi.StructType.Fields when hashing or comparing the struct can
+	// panic (interface fields or composites containing them): stdlib
+	// internal/runtime/maps.mapKeyError2 walks StructType.Fields on nil/empty
+	// maps to reject unhashable dynamic keys (Go issue 23734).
+	if algMayPanic(t) {
+		return false
+	}
 	return e.opts.DropStructFields(e.typeDesc(t))
 }
 

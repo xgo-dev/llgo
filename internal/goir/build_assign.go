@@ -173,7 +173,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 		switch u := gotypes.Unalias(baseT).Underlying().(type) {
 		case *gotypes.Slice:
 			sVal := fl.lowerExpr(x.X)
-			idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+			idxVal := fl.lowerRawIndex(x.Index)
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(u.Elem()))
 			return sVal, []addrStep{{
 				kind:       addrStepSliceIndex,
@@ -183,7 +183,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 			}}
 		case *gotypes.Array:
 			baseVal, steps := fl.prepareAddrTarget(x.X)
-			idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+			idxVal := fl.lowerRawIndex(x.Index)
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(u.Elem()))
 			steps = append(steps, addrStep{
 				kind:       addrStepArrayIndex,
@@ -196,7 +196,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 		case *gotypes.Pointer:
 			arrT := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 			arrPtr := fl.lowerExpr(x.X)
-			idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+			idxVal := fl.lowerRawIndex(x.Index)
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(arrT.Elem()))
 			return arrPtr, []addrStep{{
 				kind:         addrStepArrayIndex,
@@ -326,15 +326,17 @@ func (fl *funcLowerer) resolveLHSTarget(tgt lhsTarget) int {
 		case addrStepSliceIndex:
 			sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{cur}, pos: st.pos, slotID: -1})
 			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, st.pos, st.idxVal, sLen)
+			idxInt := fl.indexValToInt(st.idxVal, st.pos)
 			basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: st.elemPtrTID, args: []int{cur}, pos: st.pos, slotID: -1})
-			cur = fl.emit(irVal{op: OpIndexAddr, typeID: st.elemPtrTID, args: []int{basePtr, st.idxVal}, pos: st.pos, slotID: -1})
+			cur = fl.emit(irVal{op: OpIndexAddr, typeID: st.elemPtrTID, args: []int{basePtr, idxInt}, pos: st.pos, slotID: -1})
 		case addrStepArrayIndex:
 			if st.needNilCheck {
 				fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, st.pos, cur)
 			}
 			arrLen := fl.emitConstInt(intTID, st.arrLen)
 			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, st.pos, st.idxVal, arrLen)
-			cur = fl.emit(irVal{op: OpIndexAddr, typeID: st.elemPtrTID, args: []int{cur, st.idxVal}, pos: st.pos, slotID: -1})
+			idxInt := fl.indexValToInt(st.idxVal, st.pos)
+			cur = fl.emit(irVal{op: OpIndexAddr, typeID: st.elemPtrTID, args: []int{cur, idxInt}, pos: st.pos, slotID: -1})
 		}
 	}
 	return cur

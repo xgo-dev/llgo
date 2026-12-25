@@ -19,15 +19,98 @@ const (
 	rtMaxAlloc = (uintptr(1) << (31 + 17*rtIs64Bit)) - (1 - rtIs64Bit)
 )
 
+func rtFormatUint64(u uint64) string {
+	var buf [24]byte
+	i := len(buf)
+	if u == 0 {
+		i--
+		buf[i] = '0'
+	} else {
+		for u > 0 {
+			i--
+			buf[i] = byte('0' + u%10)
+			u /= 10
+		}
+	}
+	return string(buf[i:])
+}
+
+func rtFormatInt64(n int64) string {
+	if n < 0 {
+		return "-" + rtFormatUint64(uint64(-n))
+	}
+	return rtFormatUint64(uint64(n))
+}
+
+// panicBoundsCode formats Go 1.13+ bounds-check panic messages matching
+// runtime.boundsError.Error(). Bit 0 of code selects unsigned formatting for x;
+// code>>1 selects the bounds-check shape (0=index, 1=2-idx cap, 2=2-idx len,
+// 3=2-idx low, 4=3-idx cap, 5=3-idx len, 6=3-idx high, 7=3-idx low).
+func panicBoundsCode(x, y int64, code uint8) {
+	unsigned := (code & 1) != 0
+	neg := !unsigned && x < 0
+	var xs string
+	if unsigned {
+		xs = rtFormatUint64(uint64(x))
+	} else {
+		xs = rtFormatInt64(x)
+	}
+	switch code >> 1 {
+	case 0:
+		if neg {
+			rtRuntimeErrorPanic("index out of range [" + xs + "]")
+		}
+		rtRuntimeErrorPanic("index out of range [" + xs + "] with length " + rtFormatInt64(y))
+	case 1:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [:" + xs + "]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [:" + xs + "] with capacity " + rtFormatInt64(y))
+	case 2:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [:" + xs + "]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [:" + xs + "] with length " + rtFormatInt64(y))
+	case 3:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [" + xs + ":]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [" + xs + ":" + rtFormatInt64(y) + "]")
+	case 4:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [::" + xs + "]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [::" + xs + "] with capacity " + rtFormatInt64(y))
+	case 5:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [::" + xs + "]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [::" + xs + "] with length " + rtFormatInt64(y))
+	case 6:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [:" + xs + ":]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [:" + xs + ":" + rtFormatInt64(y) + "]")
+	default:
+		if neg {
+			rtRuntimeErrorPanic("slice bounds out of range [" + xs + "::]")
+		}
+		rtRuntimeErrorPanic("slice bounds out of range [" + xs + ":" + rtFormatInt64(y) + ":]")
+	}
+}
+
 func checkBounds(idx, length int) {
 	if idx < 0 || idx >= length {
-		rtRuntimeErrorPanic("index out of range")
+		panicBoundsCode(int64(idx), int64(length), 0)
 	}
 }
 
 func checkSliceBounds(low, high, capacity int) {
-	if low < 0 || low > high || high > capacity {
-		rtRuntimeErrorPanic("slice bounds out of range")
+	if high < 0 || high > capacity {
+		panicBoundsCode(int64(high), int64(capacity), 2)
+	}
+	if low < 0 || low > high {
+		panicBoundsCode(int64(low), int64(high), 6)
 	}
 }
 
@@ -602,74 +685,6 @@ func printhex(v uint64) {
 }
 
 func printpointer(p unsafe.Pointer) { printhex(uint64(uintptr(p))) }
-
-// printfloat formats an IEEE-754 float64 in Go's builtin print notation
-// (+d.ddddddde+ddd, NaN, +Inf, -Inf) in pure Go with zero stdio/fprintf.
-func printfloat(v float64) {
-	switch {
-	case v != v:
-		s := "NaN"
-		printstring(unsafe.Pointer(unsafe.StringData(s)), len(s))
-		return
-	case v+v == v && v > 0:
-		s := "+Inf"
-		printstring(unsafe.Pointer(unsafe.StringData(s)), len(s))
-		return
-	case v+v == v && v < 0:
-		s := "-Inf"
-		printstring(unsafe.Pointer(unsafe.StringData(s)), len(s))
-		return
-	}
-	const n = 7
-	var buf [n + 7]byte
-	buf[0] = '+'
-	e := 0
-	if v == 0 {
-		if 1/v < 0 {
-			buf[0] = '-'
-		}
-	} else {
-		if v < 0 {
-			v = -v
-			buf[0] = '-'
-		}
-		for v >= 10 {
-			e++
-			v /= 10
-		}
-		for v < 1 {
-			e--
-			v *= 10
-		}
-		h := 5.0
-		for i := 0; i < n; i++ {
-			h /= 10
-		}
-		v += h
-		if v >= 10 {
-			e++
-			v /= 10
-		}
-	}
-	for i := 0; i < n; i++ {
-		s := int(v)
-		buf[i+2] = byte(s + '0')
-		v -= float64(s)
-		v *= 10
-	}
-	buf[1] = buf[2]
-	buf[2] = '.'
-	buf[n+2] = 'e'
-	buf[n+3] = '+'
-	if e < 0 {
-		e = -e
-		buf[n+3] = '-'
-	}
-	buf[n+4] = byte(e/100) + '0'
-	buf[n+5] = byte(e/10)%10 + '0'
-	buf[n+6] = byte(e%10) + '0'
-	printWriteBytes(unsafe.Pointer(&buf[0]), len(buf))
-}
 
 func printslice(p unsafe.Pointer, length, capacity int) {
 	const (

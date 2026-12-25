@@ -113,6 +113,7 @@ type funcLowerer struct {
 
 	// Return / defer support.
 	hasDefer       bool
+	deferChainHead int // Heap *unsafe.Pointer head when defer appears inside range-over-func
 	wasmExportName string
 	section        string
 	interrupt      string
@@ -221,6 +222,9 @@ func (b *pkgBuilder) buildFuncBody(
 	}
 
 	fl.initParamsAndCaptures(decl, lit)
+	if body != nil && fl.blockContainsRangeFuncDefer(body) {
+		fl.initDeferChain()
+	}
 
 	if body != nil {
 		fl.lowerBlockStmt(body)

@@ -167,6 +167,7 @@ func (fl *funcLowerer) pruneUnreachableAndBuildPreds() {
 		}
 	}
 	fl.blocks = newBlocks
+	fl.mergeLinearBlocks()
 }
 
 func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {

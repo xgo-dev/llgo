@@ -68,12 +68,13 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	}
 	collectVarsIn(s.Body)
 
-	// Detect non-local return, unsupported defer, outer goto labels, and outer labeled break/continue.
+	// Detect non-local return, outer goto labels, and outer labeled break/continue.
 	localLabels := make(map[string]bool)
 	hasReturn := false
-	var deferPos token.Pos
 	var outerGotoNames []string
 	seenGoto := make(map[string]bool)
+	usedBreaks := make(map[string]bool)
+	usedConts := make(map[string]bool)
 	ast.Inspect(s.Body, func(cur ast.Node) bool {
 		if cur == nil {
 			return false
@@ -86,22 +87,23 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 			localLabels[x.Label.Name] = true
 		case *ast.ReturnStmt:
 			hasReturn = true
-		case *ast.DeferStmt:
-			if !deferPos.IsValid() {
-				deferPos = x.Pos()
-			}
 		case *ast.BranchStmt:
-			if x.Tok == token.GOTO && x.Label != nil && !seenGoto[x.Label.Name] {
-				seenGoto[x.Label.Name] = true
-				outerGotoNames = append(outerGotoNames, x.Label.Name)
+			if x.Label != nil {
+				switch x.Tok {
+				case token.GOTO:
+					if !seenGoto[x.Label.Name] {
+						seenGoto[x.Label.Name] = true
+						outerGotoNames = append(outerGotoNames, x.Label.Name)
+					}
+				case token.BREAK:
+					usedBreaks[x.Label.Name] = true
+				case token.CONTINUE:
+					usedConts[x.Label.Name] = true
+				}
 			}
 		}
 		return true
 	})
-	if deferPos.IsValid() {
-		fl.setErr(fmt.Errorf("goir: %s (%s): defer inside range-over-func body is not supported", fl.sym, fl.b.fset.Position(deferPos)))
-		return
-	}
 
 	type outerExit struct {
 		code     int64
@@ -116,17 +118,19 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 			continue
 		}
 		mt := cfTarget{label: t.label, breakBlk: -1, contBlk: -1}
-		if t.breakBlk >= 0 {
+		if t.breakBlk >= 0 && usedBreaks[t.label] {
 			mt.breakBlk = len(outerExits)
 			outerExits = append(outerExits, outerExit{code: nextCode, outerBlk: t.breakBlk})
 			nextCode++
 		}
-		if t.contBlk >= 0 {
+		if t.contBlk >= 0 && usedConts[t.label] {
 			mt.contBlk = len(outerExits)
 			outerExits = append(outerExits, outerExit{code: nextCode, outerBlk: t.contBlk})
 			nextCode++
 		}
-		outerCFMap = append(outerCFMap, mt)
+		if mt.breakBlk >= 0 || mt.contBlk >= 0 {
+			outerCFMap = append(outerCFMap, mt)
+		}
 	}
 	outerGotoExitIdx := make(map[string]int)
 	for _, gname := range outerGotoNames {
@@ -184,6 +188,11 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		}
 	}
 
+	deferChainCapIdx := -1
+	if fl.deferChainHead != 0 {
+		deferChainCapIdx = addCap(fl.deferChainHead)
+	}
+
 	// Synthesize yield callback function body.
 	fl.nextLitIdx++
 	yieldSym := fmt.Sprintf("%s$rangefunc%d", fl.sym, fl.nextLitIdx)
@@ -216,6 +225,9 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 			for i := range fl.resTIDs {
 				subRetPtrs[i] = loadCap(retCapBase + i)
 			}
+		}
+		if deferChainCapIdx >= 0 {
+			sub.deferChainHead = loadCap(deferChainCapIdx)
 		}
 	}
 
@@ -325,7 +337,12 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		swBlks = append(swBlks, oe.outerBlk)
 	}
 	code := fl.emitLoad(intTID, exitSlotPtr, s.Pos())
-	fl.termSwitch(code, doneBlk, swVals, swBlks)
+	if len(swVals) == 1 {
+		cond := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{code, fl.emitConstInt(intTID, swVals[0])}, pos: s.Pos(), slotID: -1})
+		fl.termIf(cond, swBlks[0], doneBlk)
+	} else {
+		fl.termSwitch(code, doneBlk, swVals, swBlks)
+	}
 	if hasReturn {
 		fl.curBlk = retBlk
 		if fl.hasDefer {

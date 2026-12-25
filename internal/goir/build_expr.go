@@ -168,10 +168,10 @@ func (fl *funcLowerer) emitConstant(v constant.Value, dstType gotypes.Type, pos 
 		uv, _ := constant.Uint64Val(constant.ToInt(v))
 		return fl.emit(irVal{op: OpConstInt, typeID: tid, auxInt: int64(uv), pos: pos, slotID: -1})
 	case k == TypeFloat32:
-		fv, _ := constant.Float32Val(v)
+		fv, _ := constant.Float32Val(constant.ToFloat(v))
 		return fl.emit(irVal{op: OpConstFloat, typeID: tid, auxInt: int64(math.Float32bits(fv)), pos: pos, slotID: -1})
 	case k == TypeFloat64:
-		fv, _ := constant.Float64Val(v)
+		fv, _ := constant.Float64Val(constant.ToFloat(v))
 		return fl.emit(irVal{op: OpConstFloat, typeID: tid, auxInt: int64(math.Float64bits(fv)), pos: pos, slotID: -1})
 	case k == TypeComplex64:
 		rv, _ := constant.Float32Val(constant.Real(v))
@@ -432,9 +432,10 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 	switch u := gotypes.Unalias(baseT).Underlying().(type) {
 	case *gotypes.Slice:
 		sVal := fl.lowerExpr(x.X)
-		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+		rawIdx := fl.lowerRawIndex(x.Index)
 		sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, sLen)
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, sLen)
+		idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())
 		elemTID := fl.b.types.lower(u.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
 		basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: elemPtrTID, args: []int{sVal}, pos: checkPos, slotID: -1})
@@ -442,9 +443,10 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 
 	case *gotypes.Array:
 		arrPtr := fl.lowerAddr(x.X)
-		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+		rawIdx := fl.lowerRawIndex(x.Index)
 		arrLen := fl.emitConstInt(intTID, u.Len())
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, arrLen)
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, arrLen)
+		idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())
 		elemTID := fl.b.types.lower(u.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
 		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: checkPos, slotID: -1})
@@ -453,9 +455,10 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 		arrT := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 		arrPtr := fl.lowerExpr(x.X)
 		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, checkPos, arrPtr)
-		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+		rawIdx := fl.lowerRawIndex(x.Index)
 		arrLen := fl.emitConstInt(intTID, arrT.Len())
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, arrLen)
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, arrLen)
+		idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())
 		elemTID := fl.b.types.lower(arrT.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
 		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: checkPos, slotID: -1})

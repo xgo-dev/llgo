@@ -417,7 +417,11 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
 		} else if v.HasFlag(goir.FlagDStack) {
 			// Zero-copy read-only string -> []byte view proved non-escaping & unmutated by escape.
-			newPtr = sPtr
+			// Preserve Go's non-nil invariant for []byte("") when the source string has a nil pointer.
+			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", sPtr, nullPtr)
+			zeroBase := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
+			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, fl.tl.ptrT, 0, "", isNil, zeroBase, sPtr)
 			outLen = sLen
 		} else {
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicebyte", sPtr, sLen)
@@ -658,21 +662,39 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	}
 
 	// Float -> Int.
-	// Sub-64-bit conversions go through int64 first to match Go's wraparound
-	// semantics without triggering LLVM fptosi/fptoui poison on overflow or
-	// negative-to-unsigned casts (e.g. uint32(float32(-1.1)) == 0xffffffff).
+	// Use saturating LLVM intrinsics (fptosi.sat / fptoui.sat) so out-of-range
+	// inputs never trigger LLVM fptosi/fptoui poison and match Go's ARM64/portable
+	// semantics:
+	//  - signed <= 32-bit, uint8, uint16: fptosi.sat.i32 (+ trunc if < 32-bit)
+	//  - signed 64-bit:                   fptosi.sat.i64
+	//  - uint32:                          fptosi.sat.i64 + trunc
+	//  - uint64:                          fptoui.sat.i64
 	if isFloatTypeKind(sk) && isIntTypeKind(dk) {
 		dw := intBitWidth(dk, fl.tl.wordSize)
-		if dw < 64 {
-			i64Val := fl.lirFn.AddValue(fl.curBlk, lir.OpFPToSI, fl.tl.i64T, 0, "", src)
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", i64Val)
+		if isSignedIntKind(dk) {
+			if dw <= 32 {
+				sat32 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i32T, int64(lir.HWFPToSISat), "fptosi.sat", src)
+				if dw < 32 {
+					fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat32)
+				} else {
+					fl.valMap[v.ID()] = sat32
+				}
+				return nil
+			}
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, dstPhys, int64(lir.HWFPToSISat), "fptosi.sat", src)
 			return nil
 		}
-		if isSignedIntKind(dk) {
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpFPToSI, dstPhys, 0, "", src)
-		} else {
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpFPToUI, dstPhys, 0, "", src)
+		if dw < 32 {
+			sat32 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i32T, int64(lir.HWFPToSISat), "fptosi.sat", src)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat32)
+			return nil
 		}
+		if dw < 64 {
+			sat64 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i64T, int64(lir.HWFPToSISat), "fptosi.sat", src)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat64)
+			return nil
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, dstPhys, int64(lir.HWFPToUISat), "fptoui.sat", src)
 		return nil
 	}
 

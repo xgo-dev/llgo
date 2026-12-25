@@ -76,12 +76,22 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 		{Name: "AnonField", PkgPath: "example.com/rttidce", TypeID: intT, Offset: 0},
 	})
 
+	// Named struct with an interface field: must retain $fields even if
+	// DropStructFields returns true so internal/runtime/maps.mapKeyError2 can
+	// inspect dynamic interface fields on nil/empty maps.
+	ifaceKeyT := pkg.DeclareNamedType("example.com/rttidce.IfaceKey")
+	pkg.CompleteStructType(ifaceKeyT, []goir.FieldDesc{
+		{Name: "_", PkgPath: "example.com/rttidce", TypeID: intT, Offset: 0},
+		{Name: "Val", PkgPath: "example.com/rttidce", TypeID: anyT, Offset: 8},
+	})
+
 	pkg.Freeze()
 
 	hiddenKey := goir.CanonicalTypeKey(pkg.Type(hiddenT))
 	visKey := goir.CanonicalTypeKey(pkg.Type(visT))
 	frameKey := goir.CanonicalTypeKey(pkg.Type(frameT))
 	anonKey := goir.CanonicalTypeKey(pkg.Type(anonStructT))
+	ifaceKey := goir.CanonicalTypeKey(pkg.Type(ifaceKeyT))
 
 	// Baseline unpruned lowering for byte-for-byte ABI header comparison.
 	baseCGU := lir.NewCGU("example.com/rttidce", 8)
@@ -101,7 +111,7 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	if err := reflectdata.Lower(pkg, prunedCGU, reflectdata.Options{
 		GoVersion: "go1.27",
 		DropStructFields: func(tk string) bool {
-			return tk == hiddenKey || tk == frameKey || tk == anonKey
+			return tk == hiddenKey || tk == frameKey || tk == anonKey || tk == ifaceKey
 		},
 		TypelinkVisible: func(tk string) bool {
 			return visibleSet[tk]
@@ -163,6 +173,12 @@ func TestStructFieldsPruningAndTypelinksFiltering(t *testing.T) {
 	anonSym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(anonStructT))
 	if findLIRGlobal(prunedCGU, anonSym+"$fields") == nil {
 		t.Fatalf("unnamed struct %q must retain $fields for LinkOnceODR/PlanKey safety", anonSym)
+	}
+
+	// 2c. Struct containing interface fields MUST keep $fields for map key checks.
+	ifaceKeySym := reflectdata.TypeSymbol("example.com/rttidce", pkg.Type(ifaceKeyT))
+	if findLIRGlobal(prunedCGU, ifaceKeySym+"$fields") == nil {
+		t.Fatalf("interface-bearing struct %q must retain $fields for mapKeyError2", ifaceKeySym)
 	}
 
 	// 3. $typelinks retains method-bearing *Visible and locally type-asserted

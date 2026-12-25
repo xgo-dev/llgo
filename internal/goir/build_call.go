@@ -165,10 +165,16 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 			sig := fl.substType(fn.Type()).(*gotypes.Signature)
 			var recv int
 			if len(indices) > 1 {
-				recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
-			} else {
-				recv = fl.lowerExpr(selExpr.X)
+				prep := fl.prepareMethodReceiver(selExpr.X, sel, selExpr.Pos())
+				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
+				recv, _ = fl.resolveMethodReceiver(prep)
+				allArgs := append([]int{recv}, args...)
+				slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+				resTIDs := fl.sigResultTIDs(sig)
+				res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, call.Pos(), allArgs...)
+				return res, true
 			}
+			recv = fl.lowerExpr(selExpr.X)
 			args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 			allArgs := append([]int{recv}, args...)
 			slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
@@ -180,10 +186,11 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 			res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, callPos, allArgs...)
 			return res, true
 		}
-		recvVal, recvGoT := fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
-		sym, sig := fl.resolveMethodInst(fn, recvGoT, selExpr.Sel)
+		prep := fl.prepareMethodReceiver(selExpr.X, sel, selExpr.Pos())
+		sym, sig := fl.resolveMethodInst(fn, prep.wantRecvT, selExpr.Sel)
 		cVar := fl.isCVariadicFunc(fn)
 		args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
+		recvVal, _ := fl.resolveMethodReceiver(prep)
 		allArgs := append([]int{recvVal}, args...)
 		return fl.emitCallToFuncObj(fn, sym, sig, allArgs, call.Pos()), true
 
@@ -421,7 +428,9 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			v := fl.lowerExpr(call.Args[0])
 			return []int{fl.emit(irVal{op: OpChanLen, typeID: intTID, hasMem: true, args: []int{v}, pos: call.Pos(), slotID: -1})}
 		case *gotypes.Array:
-			_ = fl.lowerExpr(call.Args[0])
+			if fl.exprHasCallOrRecv(call.Args[0]) {
+				_ = fl.lowerExpr(call.Args[0])
+			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
 			_ = fl.lowerExpr(call.Args[0])
@@ -439,7 +448,9 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			v := fl.lowerExpr(call.Args[0])
 			return []int{fl.emit(irVal{op: OpChanCap, typeID: intTID, hasMem: true, args: []int{v}, pos: call.Pos(), slotID: -1})}
 		case *gotypes.Array:
-			_ = fl.lowerExpr(call.Args[0])
+			if fl.exprHasCallOrRecv(call.Args[0]) {
+				_ = fl.lowerExpr(call.Args[0])
+			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
 			_ = fl.lowerExpr(call.Args[0])
@@ -497,12 +508,35 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		}
 
 	case "append":
-		slGoT := fl.exprConcreteType(call.Args[0])
-		slTID := fl.b.types.lower(slGoT)
-		slVal := fl.lowerExpr(call.Args[0])
-		slElemGoT := gotypes.Unalias(slGoT).Underlying().(*gotypes.Slice).Elem()
-		args := []int{slVal}
+		var slGoT gotypes.Type
+		var slVal int
+		var args []int
 		var ellipsisFlag int64
+		if len(call.Args) == 1 {
+			if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+				vals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+				slGoT = fl.substType(tup.At(0).Type())
+				slVal = vals[0]
+				slElemGoT := gotypes.Unalias(slGoT).Underlying().(*gotypes.Slice).Elem()
+				args = []int{slVal}
+				if call.Ellipsis.IsValid() && len(vals) == 2 {
+					ellipsisFlag = 1
+					args = append(args, vals[1])
+				} else {
+					for i := 1; i < len(vals); i++ {
+						args = append(args, fl.emitAssignConvert(vals[i], fl.substType(tup.At(i).Type()), slElemGoT, call.Pos()))
+					}
+				}
+				slTID := fl.b.types.lower(slGoT)
+				res, _ := fl.emitMemTuple(OpSliceAppend, ellipsisFlag, 0, 0, 0, []TypeID{slTID}, call.Pos(), args...)
+				return res
+			}
+		}
+		slGoT = fl.exprConcreteType(call.Args[0])
+		slTID := fl.b.types.lower(slGoT)
+		slVal = fl.lowerExpr(call.Args[0])
+		slElemGoT := gotypes.Unalias(slGoT).Underlying().(*gotypes.Slice).Elem()
+		args = []int{slVal}
 		if call.Ellipsis.IsValid() && len(call.Args) == 2 {
 			// append(s, otherSlice...) or append([]byte, str...)
 			ellipsisFlag = 1
@@ -517,12 +551,30 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		return res
 
 	case "copy":
-		dst := fl.lowerExpr(call.Args[0])
-		src := fl.lowerExpr(call.Args[1])
+		var dst, src int
+		if len(call.Args) == 1 {
+			if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+				vals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+				dst, src = vals[0], vals[1]
+				res, _ := fl.emitMemTuple(OpSliceCopy, 0, 0, 0, 0, []TypeID{intTID}, call.Pos(), dst, src)
+				return res
+			}
+		}
+		dst = fl.lowerExpr(call.Args[0])
+		src = fl.lowerExpr(call.Args[1])
 		res, _ := fl.emitMemTuple(OpSliceCopy, 0, 0, 0, 0, []TypeID{intTID}, call.Pos(), dst, src)
 		return res
 
 	case "delete":
+		if len(call.Args) == 1 {
+			if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+				vals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+				mGoT := gotypes.Unalias(fl.substType(tup.At(0).Type())).Underlying().(*gotypes.Map)
+				kVal := fl.emitAssignConvert(vals[1], fl.substType(tup.At(1).Type()), fl.substType(mGoT.Key()), call.Pos())
+				fl.emitMemTuple(OpMapDelete, 0, 0, 0, 0, nil, call.Pos(), vals[0], kVal)
+				return nil
+			}
+		}
 		mGoT := gotypes.Unalias(fl.exprConcreteType(call.Args[0])).Underlying().(*gotypes.Map)
 		mVal := fl.lowerExpr(call.Args[0])
 		kVal := fl.lowerExprAs(call.Args[1], mGoT.Key())
@@ -569,8 +621,17 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		if fl.b.pkg.Type(resTID).Kind() == TypeComplex64 {
 			elemGoT = gotypes.Typ[gotypes.Float32]
 		}
-		rv := fl.lowerExprAs(call.Args[0], elemGoT)
-		iv := fl.lowerExprAs(call.Args[1], elemGoT)
+		var rv, iv int
+		if len(call.Args) == 1 {
+			if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+				vals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+				rv = fl.emitAssignConvert(vals[0], fl.substType(tup.At(0).Type()), elemGoT, call.Pos())
+				iv = fl.emitAssignConvert(vals[1], fl.substType(tup.At(1).Type()), elemGoT, call.Pos())
+				return []int{fl.emit(irVal{op: OpIntrinsic, typeID: resTID, auxSym: fl.b.internSym("complex"), args: []int{rv, iv}, pos: call.Pos(), slotID: -1})}
+			}
+		}
+		rv = fl.lowerExprAs(call.Args[0], elemGoT)
+		iv = fl.lowerExprAs(call.Args[1], elemGoT)
 		return []int{fl.emit(irVal{op: OpIntrinsic, typeID: resTID, auxSym: fl.b.internSym("complex"), args: []int{rv, iv}, pos: call.Pos(), slotID: -1})}
 
 	case "real", "imag":
@@ -579,152 +640,20 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		return []int{fl.emit(irVal{op: OpIntrinsic, typeID: resTID, auxSym: fl.b.internSym(name), args: []int{cv}, pos: call.Pos(), slotID: -1})}
 
 	case "print", "println":
-		args := make([]int, len(call.Args))
-		for i, a := range call.Args {
-			args[i] = fl.lowerExpr(a)
+		var args []int
+		if len(call.Args) == 1 {
+			if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() > 1 {
+				args = fl.lowerMultiExpr(call.Args[0], tup.Len())
+			}
+		}
+		if args == nil {
+			args = make([]int, len(call.Args))
+			for i, a := range call.Args {
+				args[i] = fl.lowerExpr(a)
+			}
 		}
 		fl.emitMemTuple(OpIntrinsic, 0, fl.b.internSym(name), 0, 0, nil, call.Pos(), args...)
 		return nil
 	}
 	return nil
-}
-
-func (fl *funcLowerer) lowerMinMax(isMin bool, call *ast.CallExpr) int {
-	resGoT := fl.exprConcreteType(call)
-	resTID := fl.b.types.lower(resGoT)
-	boolTID := fl.b.types.basic(TypeBool)
-	accSlot := fl.emitAllocInEntry(resTID, resGoT)
-
-	first := fl.lowerExprAs(call.Args[0], resGoT)
-	fl.emitStore(accSlot.ptrVal, first, call.Args[0].Pos())
-
-	cmpOp := OpCmpLT
-	if !isMin {
-		cmpOp = OpCmpGT
-	}
-	resKind := fl.b.pkg.Type(resTID).Kind()
-	isFloat := resKind == TypeFloat32 || resKind == TypeFloat64
-	for _, argExpr := range call.Args[1:] {
-		pos := argExpr.Pos()
-		cand := fl.lowerExprAs(argExpr, resGoT)
-		cur := fl.emitLoad(resTID, accSlot.ptrVal, pos)
-		cond := fl.emit(irVal{op: cmpOp, typeID: boolTID, args: []int{cand, cur}, pos: pos, slotID: -1})
-		if !isFloat {
-			thenBlk := fl.newBlock()
-			joinBlk := fl.newBlock()
-			fl.termIf(cond, thenBlk, joinBlk)
-
-			fl.curBlk = thenBlk
-			fl.emitStore(accSlot.ptrVal, cand, pos)
-			fl.termPlain(joinBlk)
-
-			fl.curBlk = joinBlk
-			continue
-		}
-		// Per Go spec:
-		//  1. NaN propagates whenever any floating-point argument is NaN.
-		//  2. Among signed zeros, min returns -0.0 if either is -0.0, and
-		//     max returns +0.0 if either is +0.0.
-		candNaN := fl.emit(irVal{op: OpCmpNE, typeID: boolTID, args: []int{cand, cand}, pos: pos, slotID: -1})
-		takeCand := fl.emit(irVal{op: OpOr, typeID: boolTID, args: []int{cond, candNaN}, pos: pos, slotID: -1})
-		thenBlk := fl.newBlock()
-		elseBlk := fl.newBlock()
-		zeroBlk := fl.newBlock()
-		joinBlk := fl.newBlock()
-		fl.termIf(takeCand, thenBlk, elseBlk)
-
-		fl.curBlk = thenBlk
-		fl.emitStore(accSlot.ptrVal, cand, pos)
-		fl.termPlain(joinBlk)
-
-		fl.curBlk = elseBlk
-		zero := fl.emit(irVal{op: OpConstFloat, typeID: resTID, auxInt: 0, pos: pos, slotID: -1})
-		curZero := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{cur, zero}, pos: pos, slotID: -1})
-		candZero := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{cand, zero}, pos: pos, slotID: -1})
-		bothZero := fl.emit(irVal{op: OpAnd, typeID: boolTID, args: []int{curZero, candZero}, pos: pos, slotID: -1})
-		fl.termIf(bothZero, zeroBlk, joinBlk)
-
-		fl.curBlk = zeroBlk
-		var signedZero int
-		if isMin {
-			// IEEE-754: (-cur) - cand yields -0.0 iff cur==+0.0 && cand==+0.0,
-			// else +0.0; negating yields +0.0 iff both are +0.0, else -0.0.
-			negCur := fl.emit(irVal{op: OpNeg, typeID: resTID, args: []int{cur}, pos: pos, slotID: -1})
-			diff := fl.emit(irVal{op: OpSub, typeID: resTID, args: []int{negCur, cand}, pos: pos, slotID: -1})
-			signedZero = fl.emit(irVal{op: OpNeg, typeID: resTID, args: []int{diff}, pos: pos, slotID: -1})
-		} else {
-			// IEEE-754: cur + cand yields -0.0 iff both are -0.0, else +0.0.
-			signedZero = fl.emit(irVal{op: OpAdd, typeID: resTID, args: []int{cur, cand}, pos: pos, slotID: -1})
-		}
-		fl.emitStore(accSlot.ptrVal, signedZero, pos)
-		fl.termPlain(joinBlk)
-
-		fl.curBlk = joinBlk
-	}
-	return fl.emitLoad(resTID, accSlot.ptrVal, call.Pos())
-}
-
-func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int {
-	resTID := fl.b.types.lower(fl.exprConcreteType(call))
-	switch name {
-	case "Add":
-		ptr := fl.lowerExprAs(call.Args[0], gotypes.Typ[gotypes.UnsafePointer])
-		off := fl.lowerExpr(call.Args[1])
-		return []int{fl.emit(irVal{op: OpPtrAdd, typeID: resTID, args: []int{ptr, off}, pos: call.Pos(), slotID: -1})}
-	case "SliceData":
-		sl := fl.lowerExpr(call.Args[0])
-		return []int{fl.emit(irVal{op: OpSlicePtr, typeID: resTID, args: []int{sl}, pos: call.Pos(), slotID: -1})}
-	case "StringData":
-		s := fl.lowerExpr(call.Args[0])
-		return []int{fl.emit(irVal{op: OpStringPtr, typeID: resTID, args: []int{s}, pos: call.Pos(), slotID: -1})}
-	case "Slice":
-		var ptrGoT gotypes.Type
-		if slT, ok := gotypes.Unalias(fl.exprConcreteType(call)).Underlying().(*gotypes.Slice); ok {
-			ptrGoT = gotypes.NewPointer(slT.Elem())
-		}
-		var ptr int
-		if ptrGoT != nil {
-			ptr = fl.lowerExprAs(call.Args[0], ptrGoT)
-		} else {
-			ptr = fl.lowerExpr(call.Args[0])
-		}
-		n := fl.lowerExpr(call.Args[1])
-		res, _ := fl.emitMemTuple(OpIntrinsic, 0, fl.b.internSym("unsafe.Slice"), 0, 0, []TypeID{resTID}, call.Pos(), ptr, n)
-		return res
-	case "String":
-		ptr := fl.lowerExprAs(call.Args[0], gotypes.NewPointer(gotypes.Typ[gotypes.Byte]))
-		n := fl.lowerExpr(call.Args[1])
-		res, _ := fl.emitMemTuple(OpIntrinsic, 0, fl.b.internSym("unsafe.String"), 0, 0, []TypeID{resTID}, call.Pos(), ptr, n)
-		return res
-	case "Sizeof":
-		if len(call.Args) == 1 {
-			argTID := fl.b.types.lower(fl.exprConcreteType(call.Args[0]))
-			sz := fl.b.pkg.Type(argTID).Size()
-			return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: sz, pos: call.Pos(), slotID: -1})}
-		}
-	case "Alignof":
-		if len(call.Args) == 1 {
-			argTID := fl.b.types.lower(fl.exprConcreteType(call.Args[0]))
-			al := fl.b.pkg.Type(argTID).Align()
-			return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: al, pos: call.Pos(), slotID: -1})}
-		}
-	case "Offsetof":
-		if len(call.Args) == 1 {
-			if sel, ok := ast.Unparen(call.Args[0]).(*ast.SelectorExpr); ok {
-				if s, ok := fl.b.info.Selections[sel]; ok && s != nil {
-					curT := fl.b.pkg.Type(fl.b.types.lower(fl.exprConcreteType(sel.X)))
-					var off int64
-					for _, fi := range s.Index() {
-						if curT.Kind() != TypeStruct || fi < 0 || fi >= curT.NumFields() {
-							break
-						}
-						off += curT.Field(fi).Offset
-						curT = curT.FieldType(fi)
-					}
-					return []int{fl.emit(irVal{op: OpConstInt, typeID: resTID, auxInt: off, pos: call.Pos(), slotID: -1})}
-				}
-			}
-		}
-	}
-	return []int{fl.emitZeroValue(resTID)}
 }
