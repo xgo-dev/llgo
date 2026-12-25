@@ -49,10 +49,25 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 			seenLibs[strings.ToLower(path.Base(strings.ReplaceAll(flag, `\`, "/")))] = struct{}{}
 		}
 	}
-	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt
-	// on standard MSVC Windows targets; omit for freestanding or non-MSVC builds.
+	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt,
+	// while entry mainCRTStartup, _fltused, and LLVM memset/memmove intrinsics
+	// resolve from the static MSVC CRT (libcmt/libvcruntime/libucrt) unless the
+	// caller already selected a CRT library. Omit all default libs for
+	// freestanding or non-MSVC builds.
 	if needsWindowsMSVCDefaultLibs(cfg) {
-		for _, sysLib := range []string{"kernel32.lib", "bcrypt.lib"} {
+		hasCRT := false
+		for _, crt := range []string{"libcmt.lib", "libcmtd.lib", "msvcrt.lib", "msvcrtd.lib"} {
+			if _, ok := seenLibs[crt]; ok {
+				hasCRT = true
+				break
+			}
+		}
+		var defaultLibs []string
+		if !hasCRT {
+			defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+		}
+		defaultLibs = append(defaultLibs, "kernel32.lib", "bcrypt.lib")
+		for _, sysLib := range defaultLibs {
 			if _, ok := seenLibs[sysLib]; !ok {
 				direct = append(direct, sysLib)
 			}
@@ -256,10 +271,11 @@ func formatWindowsLib(lib string) string {
 }
 
 // needsWindowsMSVCDefaultLibs reports whether planWindows should append the
-// default MSVC Win32 import libraries (kernel32.lib, bcrypt.lib) needed by the
-// pure-Go Windows runtime. Freestanding links (NoDefaultLibs, /NODEFAULTLIB,
-// -nostdlib/-nodefaultlibs, freestanding/baremetal build tags, or libc=none)
-// and non-MSVC toolchains (MinGW/GNU triples or libc) opt out automatically.
+// default MSVC CRT and Win32 import libraries (libcmt.lib, libvcruntime.lib,
+// libucrt.lib, kernel32.lib, bcrypt.lib) needed by the pure-Go Windows runtime.
+// Freestanding links (NoDefaultLibs, /NODEFAULTLIB, -nostdlib/-nodefaultlibs,
+// freestanding/baremetal build tags, or libc=none) and non-MSVC toolchains
+// (MinGW/GNU triples or libc) opt out automatically.
 func needsWindowsMSVCDefaultLibs(cfg Config) bool {
 	if cfg.NoDefaultLibs {
 		return false

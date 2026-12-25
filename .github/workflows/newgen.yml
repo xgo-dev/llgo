@@ -280,6 +280,10 @@ jobs:
           (
             cd "$TMP_DIR/smoke"
             GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke.exe" .
+            OUT="$("$TMP_DIR/smoke.exe" 2>&1)"
+            OUT="${OUT%$'\r'}"
+            [[ "$OUT" == "llgo-windows-ok" ]]
           )
 
       - name: Select supported Python for Codecov on Windows

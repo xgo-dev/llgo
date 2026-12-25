@@ -579,7 +579,7 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 	}
 	assertContainsAll(t, linuxOptIn.Args, "-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs")
 
-	// 3. Windows includes default Win32 system import libs (kernel32.lib, bcrypt.lib) without duplicating user libs.
+	// 3. Windows includes default MSVC CRT and Win32 system import libs without duplicating user libs.
 	winDefaults, err := PlanLink(Config{
 		Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"},
 		Output: "app.exe",
@@ -588,7 +588,21 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanLink windows defaults: %v", err)
 	}
-	assertContainsAll(t, winDefaults.Args, "kernel32.lib", "bcrypt.lib")
+	assertContainsAll(t, winDefaults.Args, "libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib", "bcrypt.lib")
+
+	winCustomCRT, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+		Output: "app.exe",
+		Inputs: in,
+		Libs:   []string{"msvcrt.lib"},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink windows custom CRT: %v", err)
+	}
+	if slices.Contains(winCustomCRT.Args, "libcmt.lib") {
+		t.Fatalf("custom msvcrt.lib must suppress default libcmt.lib: %v", winCustomCRT.Args)
+	}
+	assertContainsAll(t, winCustomCRT.Args, "msvcrt.lib", "kernel32.lib", "bcrypt.lib")
 
 	winDedup, err := PlanLink(Config{
 		Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"},
@@ -641,7 +655,7 @@ func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PlanLink(%s): %v", tc.name, err)
 			}
-			for _, forbidden := range []string{"kernel32.lib", "bcrypt.lib"} {
+			for _, forbidden := range []string{"libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib", "bcrypt.lib"} {
 				if slices.Contains(p.Args, forbidden) {
 					t.Fatalf("%s must not force MSVC %s: %v", tc.name, forbidden, p.Args)
 				}

@@ -89,7 +89,7 @@ func TestWindowsFreestandingAndArchivePlan(t *testing.T) {
 	if p.Tool != `C:\Program Files\LLVM\bin\lld-link.exe` {
 		t.Fatalf("Plan.Tool = %q, want C:\\Program Files\\LLVM\\bin\\lld-link.exe", p.Tool)
 	}
-	for _, forbidden := range []string{"kernel32.lib", "bcrypt.lib"} {
+	for _, forbidden := range []string{"libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib", "bcrypt.lib"} {
 		if slices.Contains(p.DirectArgs, forbidden) {
 			t.Fatalf("freestanding Windows plan unexpectedly included %q: %v", forbidden, p.DirectArgs)
 		}

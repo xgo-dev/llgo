@@ -109,10 +109,11 @@ type rawShard struct {
 //     from discarding unreferenced-in-shard definitions), with matching
 //     LinkExternal Func declarations materialized in referencing shards.
 //  6. Optional DWARF DebugInfo is filtered per shard: defined subprograms move
-//     exclusively to their owning shard, external declaration subprograms are
-//     retained in each referencing shard that declares them, DebugVar TypeIDs
-//     are remapped, UnitName is rewritten to the shard ID, and shards with no
-//     retained subprograms (such as #data) receive nil DebugInfo.
+//     exclusively to their owning shard, replicated inline helpers retain their
+//     defined subprogram in every shard that includes them, external declaration
+//     subprograms are retained in each referencing shard that declares them,
+//     DebugVar TypeIDs are remapped, UnitName is rewritten to the shard ID, and
+//     shards with no retained subprograms (such as #data) receive nil DebugInfo.
 //
 // Small packages below threshold return []*CGU{cgu} zero-copy.
 func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
@@ -500,7 +501,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 
 		// Filter and remap optional DWARF DebugInfo to functions present in this shard.
 		if cgu.Debug != nil {
-			dbg, err := filterShardDebug(cgu.Debug, sc, sIdx, funcToShard, tr)
+			dbg, err := filterShardDebug(cgu.Debug, sc, sIdx, funcToShard, replicatedFuncBySym, shardNeedHelper[sIdx], tr)
 			if err != nil {
 				return nil, fmt.Errorf("lir: shard %q debug filter failed: %w", sc.ID, err)
 			}
@@ -684,14 +685,27 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 
 // filterShardDebug copies the source DebugInfo header (rewriting UnitName to
 // sc.ID) and retains only the subprograms belonging to shard sIdx:
-//   - defined subprograms (IsDefined == true) are keyed off funcToShard and
-//     emitted exclusively in their owning shard (returning an error if unowned);
+//   - defined subprograms (IsDefined == true) for ordinary/solo functions are
+//     keyed off funcToShard and emitted exclusively in their owning shard;
+//   - defined subprograms for shard-replicated inline helpers are emitted in
+//     each shard that replicates that helper (needHelper[sym]) and omitted
+//     otherwise;
+//   - defined subprograms matching neither funcToShard nor replicatedFuncBySym
+//     return an error;
 //   - external declaration subprograms (IsDefined == false) are emitted in each
 //     shard whose Funcs contains that declaration.
 //
 // Returns nil when no subprograms are retained (e.g. data-only #data shards) so
 // downstream backends do not emit an empty DWARF compile unit.
-func filterShardDebug(src *DebugInfo, sc *CGU, sIdx int, funcToShard map[string]int, tr *typeRemapper) (*DebugInfo, error) {
+func filterShardDebug(
+	src *DebugInfo,
+	sc *CGU,
+	sIdx int,
+	funcToShard map[string]int,
+	replicatedFuncBySym map[string]*Func,
+	needHelper map[string]bool,
+	tr *typeRemapper,
+) (*DebugInfo, error) {
 	hasFunc := make(map[string]bool, len(sc.Funcs))
 	for _, f := range sc.Funcs {
 		hasFunc[f.Spec.Sym] = true
@@ -703,15 +717,19 @@ func filterShardDebug(src *DebugInfo, sc *CGU, sIdx int, funcToShard map[string]
 	for i := range src.Subprograms {
 		sp := &src.Subprograms[i]
 		owner, isOwnedDef := funcToShard[sp.Sym]
+		_, isReplicated := replicatedFuncBySym[sp.Sym]
 		if sp.IsDefined {
-			if !isOwnedDef {
+			if isReplicated {
+				if !needHelper[sp.Sym] {
+					continue
+				}
+			} else if !isOwnedDef {
 				return nil, fmt.Errorf("defined debug subprogram %q has no owning shard", sp.Sym)
-			}
-			if owner != sIdx {
+			} else if owner != sIdx {
 				continue
 			}
 		} else {
-			if isOwnedDef || !hasFunc[sp.Sym] {
+			if isOwnedDef || isReplicated || !hasFunc[sp.Sym] {
 				continue
 			}
 		}

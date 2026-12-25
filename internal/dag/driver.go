@@ -561,11 +561,22 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	extInputs := linkPlan.ResolveExternalInputs()
+	linkCacheable := true
+	for _, ei := range extInputs {
+		if !ei.Readable {
+			if ei.Explicit {
+				linkCacheable = false
+			}
+			continue
+		}
+		inputDigests = append(inputDigests, ei.Digest)
+	}
 	linkKey := LinkKey(linker.ConfigDigest(linkPlan), inputDigests)
 
 	relinked := false
 	var artifactSize int64
-	if ref, hit, gerr := diskCache.Get(linkKey); gerr == nil && hit {
+	if ref, hit, gerr := diskCache.Get(linkKey); linkCacheable && gerr == nil && hit {
 		if fileMatchesDigest(outPath, ref.Digest, ref.Size) {
 			artifactSize = ref.Size
 		} else {
@@ -575,15 +586,17 @@ func (d *Driver) buildWithGraph(
 			artifactSize = ref.Size
 		}
 	} else {
-		linkRes, lerr := linker.Link(ctx, linkCfg)
+		linkRes, lerr := linker.LinkWithPlan(ctx, linkCfg, linkPlan)
 		if lerr != nil {
 			return nil, metrics, lerr
 		}
 		relinked = true
 		artifactSize = linkRes.OutputSize
-		if f, oerr := os.Open(outPath); oerr == nil {
-			_, _ = diskCache.Put(linkKey, f)
-			_ = f.Close()
+		if linkCacheable {
+			if f, oerr := os.Open(outPath); oerr == nil {
+				_, _ = diskCache.Put(linkKey, f)
+				_ = f.Close()
+			}
 		}
 	}
 

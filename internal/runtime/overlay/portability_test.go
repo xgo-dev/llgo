@@ -8,6 +8,7 @@ import (
 	gotypes "go/types"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -47,6 +48,7 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 		out, err := be.CompileCGU(cgu, backend.Options{
 			Target:     spec,
 			OptLevel:   backend.OptO2,
+			EmitIR:     true,
 			EmitObject: true,
 		})
 		if err != nil {
@@ -54,6 +56,12 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 		}
 		if len(out.Object) == 0 {
 			t.Fatal("expected non-empty windows/amd64 COFF runtime object")
+		}
+		if !strings.Contains(out.IR, `define hidden void @"_Unwind_Resume"`) &&
+			!strings.Contains(out.IR, `define void @"_Unwind_Resume"`) &&
+			!strings.Contains(out.IR, `define hidden void @_Unwind_Resume`) &&
+			!strings.Contains(out.IR, `define void @_Unwind_Resume`) {
+			t.Fatal("windows/amd64 runtime IR missing _Unwind_Resume definition required by lld-link")
 		}
 	})
 
