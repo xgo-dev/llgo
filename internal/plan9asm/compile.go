@@ -233,24 +233,19 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		}
 		slices.Sort(globalSyms)
 
-		irText, err := p9ir.Translate(parsed, p9ir.Options{
-			TargetTriple:    triple,
-			ResolveSym:      resolveSym,
-			Sigs:            fileSigs,
-			Goarch:          cfg.Target.GOARCH,
-			AnnotateSource:  cfg.AnnotateSource,
-			VolatileGlobals: cfg.VolatileGlobals,
-		})
-		if err != nil {
-			if cfg.PkgPath == "reflect" && (strings.Contains(err.Error(), "argframe") || fileUsesFPName(parsed, "argframe")) {
-				var sb strings.Builder
-				fmt.Fprintf(&sb, "target triple = %q\n", triple)
-				sb.WriteString("declare void @llvm.trap()\n")
-				for _, sym := range funcSyms {
-					fmt.Fprintf(&sb, "define void @%q() {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n", sym)
-				}
-				irText = sb.String()
-			} else {
+		var irText string
+		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
+			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
+		} else {
+			irText, err = p9ir.Translate(parsed, p9ir.Options{
+				TargetTriple:    triple,
+				ResolveSym:      resolveSym,
+				Sigs:            fileSigs,
+				Goarch:          cfg.Target.GOARCH,
+				AnnotateSource:  cfg.AnnotateSource,
+				VolatileGlobals: cfg.VolatileGlobals,
+			})
+			if err != nil {
 				return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
 			}
 		}

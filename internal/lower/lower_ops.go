@@ -140,6 +140,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
 				if callee.IsDefined() {
 					sym = fl.pl.internFuncVal(sym + "$go")
+				} else {
+					var err error
+					sym, err = fl.pl.internNativeGoFuncVal(callee)
+					if err != nil {
+						return err
+					}
 				}
 			} else {
 				sym = fl.pl.internFuncVal(sym)

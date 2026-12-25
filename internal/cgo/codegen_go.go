@@ -158,6 +158,16 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	if body.Len() == 0 {
 		return nil, bindings, nil
 	}
+	if spec != nil && !spec.IsWindows() && !spec.IsWasm() && !spec.IsBareMetal() && !spec.IsFreestanding() && spec.GOOS != "" {
+		body.WriteString("//llgo:cdecl\n")
+		body.WriteString("type _Cgo_c_setenv_fn func(name, value *byte, overwrite int32) int32\n\n")
+		body.WriteString("//llgo:cdecl\n")
+		body.WriteString("type _Cgo_c_unsetenv_fn func(name *byte) int32\n\n")
+		body.WriteString("//llgo:link _Cgo_libc_setenv C.setenv\n//llgo:nonblocking\nfunc _Cgo_libc_setenv(name, value *byte, overwrite int32) int32 { panic(\"llgo:link\") }\n\n")
+		body.WriteString("//llgo:link _Cgo_libc_unsetenv C.unsetenv\n//llgo:nonblocking\nfunc _Cgo_libc_unsetenv(name *byte) int32 { panic(\"llgo:link\") }\n\n")
+		body.WriteString("//llgo:link _Cgo_rt_register_env runtime.rtRegisterCgoEnvHooks\nfunc _Cgo_rt_register_env(setFn _Cgo_c_setenv_fn, unsetFn _Cgo_c_unsetenv_fn) { panic(\"llgo:link\") }\n\n")
+		body.WriteString("func init() {\n\t_Cgo_rt_register_env(_Cgo_libc_setenv, _Cgo_libc_unsetenv)\n}\n\n")
+	}
 	var imports []string
 	if needStructs {
 		imports = append(imports, "structs")
@@ -328,10 +338,7 @@ func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[
 		return 4, 4
 	}
 
-	mapped := cur.Base
-	if m, ok := cBaseToCgoMap[mapped]; ok {
-		mapped = m
-	}
+	mapped := canonicalizeCBaseType(cur.Base)
 	if goType, ok := PrimitiveGoType(mapped, spec); ok {
 		return goTypeSize(goType, spec), goTypeAlign(goType, spec)
 	}

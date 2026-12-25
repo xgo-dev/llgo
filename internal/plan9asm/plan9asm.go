@@ -364,6 +364,10 @@ func ExtractSymRefs(pkgPath string, sources []SourceFile, symAliases map[string]
 		}
 	}
 
+	if pkgPath == "reflect" && (defined["reflect.makeFuncStub"] || defined["reflect.methodValueCall"]) {
+		refs["runtime.rtReflectMakeFuncCall"] = true
+	}
+
 	out := make([]string, 0, len(refs))
 	for sym := range refs {
 		if !defined[sym] {

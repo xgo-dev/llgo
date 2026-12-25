@@ -167,6 +167,92 @@ var cBaseToCgoMap = map[string]string{
 	"pid_t": "int", "uid_t": "int", "gid_t": "int", "mode_t": "int",
 }
 
+// canonicalizeCBaseType normalizes arbitrary valid C arithmetic type-specifier
+// word permutations (e.g. "long unsigned int" from Apple <sys/_types.h>,
+// "int long long unsigned", "_Complex double") into their canonical CGo name.
+func canonicalizeCBaseType(base string) string {
+	if m, ok := cBaseToCgoMap[base]; ok {
+		return m
+	}
+	if !strings.ContainsRune(base, ' ') {
+		return base
+	}
+	var nSigned, nUnsigned, nShort, nLong, nInt, nChar, nFloat, nDouble, nComplex, nVoid, nBool int
+	for _, w := range strings.Fields(base) {
+		switch w {
+		case "signed":
+			nSigned++
+		case "unsigned":
+			nUnsigned++
+		case "short":
+			nShort++
+		case "long":
+			nLong++
+		case "int":
+			nInt++
+		case "char":
+			nChar++
+		case "float":
+			nFloat++
+		case "double":
+			nDouble++
+		case "_Complex":
+			nComplex++
+		case "void":
+			nVoid++
+		case "bool", "_Bool":
+			nBool++
+		default:
+			return base
+		}
+	}
+	switch {
+	case nVoid > 0:
+		return "void"
+	case nBool > 0:
+		return "bool"
+	case nChar > 0:
+		if nUnsigned > 0 {
+			return "uchar"
+		}
+		if nSigned > 0 {
+			return "schar"
+		}
+		return "char"
+	case nFloat > 0:
+		if nComplex > 0 {
+			return "complexfloat"
+		}
+		return "float"
+	case nDouble > 0:
+		if nComplex > 0 {
+			return "complexdouble"
+		}
+		return "double"
+	case nShort > 0:
+		if nUnsigned > 0 {
+			return "ushort"
+		}
+		return "short"
+	case nLong >= 2:
+		if nUnsigned > 0 {
+			return "ulonglong"
+		}
+		return "longlong"
+	case nLong == 1:
+		if nUnsigned > 0 {
+			return "ulong"
+		}
+		return "long"
+	case nUnsigned > 0:
+		return "uint"
+	case nSigned > 0 || nInt > 0:
+		return "int"
+	default:
+		return base
+	}
+}
+
 func resolveTypedefChain(ct CType, typedefs map[string]CType) CType {
 	cur := ct
 	cur.ArrayDims = slices.Clone(ct.ArrayDims)
@@ -223,10 +309,7 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 			baseGo = "_Ctype_enum_" + cur.Tag
 		}
 	default:
-		mapped := cur.Base
-		if m, ok := cBaseToCgoMap[mapped]; ok {
-			mapped = m
-		}
+		mapped := canonicalizeCBaseType(cur.Base)
 		if g, ok := PrimitiveGoType(mapped, spec); ok {
 			baseGo = g
 		} else if cur.Base != "" {

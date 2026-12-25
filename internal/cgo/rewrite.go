@@ -195,7 +195,7 @@ func rewriteGoFile(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte
 	unsafeIdent := detectUnsafeImportAlias(file)
 	if analysis != nil {
 		walkScopedFile(file, true, func(e ast.Expr, inCall bool, arity int, sc *scopeTracker) (ast.Expr, bool) {
-			if sc.isShadowed("C") {
+			if sc.isLocallyShadowed("C") {
 				return e, true
 			}
 			switch x := e.(type) {
