@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -37,8 +38,20 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 		switch {
 		case tok == "-s":
 			spec.Strip = true
+		case strings.HasPrefix(tok, "-s="):
+			val, err := strconv.ParseBool(strings.TrimPrefix(tok, "-s="))
+			if err != nil {
+				return spec, fmt.Errorf("build: invalid -ldflags %q: %w", tok, err)
+			}
+			spec.Strip = val
 		case tok == "-w":
 			spec.StripDebug = true
+		case strings.HasPrefix(tok, "-w="):
+			val, err := strconv.ParseBool(strings.TrimPrefix(tok, "-w="))
+			if err != nil {
+				return spec, fmt.Errorf("build: invalid -ldflags %q: %w", tok, err)
+			}
+			spec.StripDebug = val
 		case tok == "-X":
 			if i+1 >= len(tokens) {
 				return spec, errors.New("build: -ldflags -X missing argument")
@@ -57,7 +70,34 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 				return spec, fmt.Errorf("build: invalid -ldflags %q (expected -X=importpath.name=value)", tok)
 			}
 			spec.StringOverrides[sym] = val
+		case tok == "-extldflags" || strings.HasPrefix(tok, "-extldflags="):
+			var extRaw string
+			if tok == "-extldflags" {
+				if i+1 >= len(tokens) {
+					return spec, errors.New("build: -ldflags -extldflags missing argument")
+				}
+				i++
+				extRaw = tokens[i]
+			} else {
+				extRaw = strings.TrimPrefix(tok, "-extldflags=")
+			}
+			extTokens, err := SplitFlagString(extRaw)
+			if err != nil {
+				return spec, err
+			}
+			for _, extTok := range extTokens {
+				if err := validateExtraLDFlag(extTok); err != nil {
+					return spec, err
+				}
+				spec.Extra = append(spec.Extra, extTok)
+			}
 		default:
+			if consumed, ok, err := consumeGoLinkerOnlyFlag(tokens, i); err != nil {
+				return spec, err
+			} else if ok {
+				i += consumed - 1
+				continue
+			}
 			if err := validateExtraLDFlag(tok); err != nil {
 				return spec, err
 			}
@@ -70,12 +110,72 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 	return spec, nil
 }
 
-func validateExtraLDFlag(tok string) error {
+// consumeGoLinkerOnlyFlag identifies flags specific to Go's cmd/link that have
+// no native linker equivalent and should be dropped before invoking ld/clang.
+func consumeGoLinkerOnlyFlag(tokens []string, idx int) (consumed int, matched bool, err error) {
+	tok := tokens[idx]
+	if !strings.HasPrefix(tok, "-") || tok == "-" {
+		return 0, false, nil
+	}
+	name, val, hasEq := strings.Cut(strings.TrimPrefix(tok, "-"), "=")
+	if name == "" {
+		return 0, false, nil
+	}
+
+	// Special-case -B=none / -B=gobuildid so native -Bsymbolic / -Bstatic keep passing through.
+	if name == "B" && hasEq && (val == "none" || val == "gobuildid") {
+		if err := validateControlChars(tok); err != nil {
+			return 0, false, err
+		}
+		return 1, true, nil
+	}
+
+	switch name {
+	// Go cmd/link boolean flags (accept -flag and -flag=<bool>).
+	case "aslr", "bindnow", "checklinkname", "compressdwarf", "debugnosplit",
+		"dumpdep", "linkshared", "pruneweakmap", "setcfg":
+		if err := validateControlChars(tok); err != nil {
+			return 0, false, err
+		}
+		return 1, true, nil
+
+	// Go cmd/link value flags (accept -flag=<val> or -flag <val>).
+	case "H", "benchmark", "benchmarkprofile", "buildid", "buildmode",
+		"capturehostobjs", "cpuprofile", "debugtextsize", "debugtramp",
+		"extar", "extld", "fipso", "funcalign", "importcfg", "installsuffix",
+		"k", "libgcc", "linkmode", "macos", "macsdk", "memprofile",
+		"memprofilerate", "pkgdir", "pluginpath", "randlayout", "strictdups",
+		"tmpdir":
+		if err := validateControlChars(tok); err != nil {
+			return 0, false, err
+		}
+		if hasEq {
+			return 1, true, nil
+		}
+		if idx+1 < len(tokens) {
+			if err := validateControlChars(tokens[idx+1]); err != nil {
+				return 0, false, err
+			}
+			return 2, true, nil
+		}
+		return 1, true, nil
+	}
+	return 0, false, nil
+}
+
+func validateControlChars(tok string) error {
 	for i := range len(tok) {
 		c := tok[i]
 		if c < 0x20 || c == 0x7f {
 			return fmt.Errorf("build: disallowed control character in -ldflags token %q", tok)
 		}
+	}
+	return nil
+}
+
+func validateExtraLDFlag(tok string) error {
+	if err := validateControlChars(tok); err != nil {
+		return err
 	}
 	if strings.HasPrefix(tok, "@") {
 		return fmt.Errorf("build: response file %q is disallowed in -ldflags", tok)

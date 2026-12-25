@@ -418,3 +418,21 @@ not_applicable:
   - directive: runindir
     case: wasmmemsize.go
     reason: "not applicable: this case uses Go assembler to enforce the standard Go allocator's current 3 MiB WebAssembly memory threshold; LLGo uses tinygogc and the Emscripten layout, so matching that implementation-specific threshold is not an LLGo compatibility goal"
+  - directive: run
+    case: fixedbugs/issue47928.go
+    reason: "not applicable: fieldtrack and //go:nointerface are private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume them, so supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: run
+    case: typeparam/mdempsky/15.go
+    reason: "not applicable: fieldtrack and //go:nointerface are private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume them, so supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: runindir
+    case: fixedbugs/issue30862.go
+    reason: "not applicable: fieldtrack is private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume it, so supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: run
+    case: peano.go
+    reason: "not applicable: this case torture-tests segmented and growable Go stacks through deep unary recursion; LLGo runs goroutines on fixed native stacks, so matching Go's unbounded growable-stack mechanism is not currently an LLGo compatibility goal"
+  - directive: rundir
+    case: uintptrescapes.go
+    reason: "not applicable: this case recursively grows 4,096 1 KiB frames on a spawned goroutine to force Go stack copying; LLGo runs goroutines on fixed native stacks, so matching Go's growable-stack copying mechanism is not currently an LLGo compatibility goal"
+  - directive: runindir
+    case: fixedbugs/issue11656.go
+    reason: "not applicable: this case intentionally jumps to an artificial JIT-mapped bad PC with no unwind metadata and explicitly excludes gccgo and GoLLVM; LLGo relies on LLVM and native unwind tables, so unwinding from unannotated JIT code is not an LLGo compatibility goal"

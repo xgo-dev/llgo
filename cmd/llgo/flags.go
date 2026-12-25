@@ -28,6 +28,7 @@ type cliFlags struct {
 	optO3        bool
 	optOs        bool
 	optOz        bool
+	gcflags      multiStringFlag
 	ldflags      multiStringFlag
 	debugTrace   string
 	cacheDir     string
@@ -56,6 +57,9 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
+	if gcFlagsDisableOpt([]string(f.gcflags)) {
+		return build.OptO0
+	}
 	switch {
 	case f.optO3:
 		return build.OptO3
@@ -70,6 +74,36 @@ func (f *cliFlags) optLevel() build.OptLevel {
 	default:
 		return build.OptO0
 	}
+}
+
+// gcFlagsDisableOpt parses Go-compatible -gcflags="[pattern=]arg list" entries
+// and reports whether optimization or inlining was disabled via -N or -l/-l=0.
+// Unsupported gc-private flags (e.g. -d=converthash=qy, -l=4) are ignored.
+func gcFlagsDisableOpt(entries []string) bool {
+	for _, entry := range entries {
+		payload := strings.TrimSpace(entry)
+		if payload == "" {
+			continue
+		}
+		if eq := strings.IndexByte(payload, '='); eq > 0 && !strings.HasPrefix(payload, "-") {
+			// Strip optional package pattern prefix such as "all=" or "./...=".
+			prefix := payload[:eq]
+			if !strings.ContainsAny(prefix, " \t") {
+				payload = strings.TrimSpace(payload[eq+1:])
+			}
+		}
+		tokens, err := build.SplitFlagString(payload)
+		if err != nil {
+			continue
+		}
+		for _, tok := range tokens {
+			switch tok {
+			case "-N", "-l", "-l=0":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (f *cliFlags) parseBuildMode() (build.BuildMode, error) {
@@ -105,6 +139,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.optO3, "O3", false, "optimization level O3")
 	fs.BoolVar(&f.optOs, "Os", false, "optimization level Os")
 	fs.BoolVar(&f.optOz, "Oz", false, "optimization level Oz")
+	fs.Var(&f.gcflags, "gcflags", "arguments to pass on Go compiler invocations (honors -N/-l; ignores gc-private options)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
@@ -146,6 +181,11 @@ func (f *cliFlags) validate() error {
 	}
 	if _, err := build.ParseLDFlags([]string(f.ldflags)); err != nil {
 		return err
+	}
+	for _, entry := range f.gcflags {
+		if _, err := build.SplitFlagString(entry); err != nil {
+			return fmt.Errorf("invalid -gcflags %q: %w", entry, err)
+		}
 	}
 	return nil
 }

@@ -41,6 +41,42 @@ func TestParseLDFlags(t *testing.T) {
 	}
 }
 
+func TestParseLDFlagsGoLinkerFilteringAndExtLDFlags(t *testing.T) {
+	spec, err := ParseLDFlags([]string{
+		`-strictdups=2 -w=0 -s=1 -checklinkname=0 -compressdwarf=false`,
+		`-buildid=abc123 -buildid def456 -linkmode=internal -H windowsgui -k=main.ft`,
+		`-B=none -B=gobuildid -Bsymbolic -L/opt/lib -lfoo`,
+		`-extldflags "-rpath /usr/local/lib -Wl,--as-needed"`,
+		`-extldflags=-lm`,
+	})
+	if err != nil {
+		t.Fatalf("ParseLDFlags failed: %v", err)
+	}
+	if !spec.Strip {
+		t.Fatalf("expected Strip=true from -s=1, got false")
+	}
+	if spec.StripDebug {
+		t.Fatalf("expected StripDebug=false from -w=0, got true")
+	}
+	wantExtra := []string{
+		"-Bsymbolic", "-L/opt/lib", "-lfoo",
+		"-rpath", "/usr/local/lib", "-Wl,--as-needed",
+		"-lm",
+	}
+	if !slices.Equal(spec.Extra, wantExtra) {
+		t.Fatalf("Extra = %q, want %q", spec.Extra, wantExtra)
+	}
+
+	// Trailing Go linker value flag without argument is filtered safely without panic.
+	spec2, err := ParseLDFlags([]string{"-s=false -w=true - -=ignored -strictdups"})
+	if err != nil {
+		t.Fatalf("ParseLDFlags trailing flag failed: %v", err)
+	}
+	if spec2.Strip || !spec2.StripDebug || !slices.Equal(spec2.Extra, []string{"-", "-=ignored"}) {
+		t.Fatalf("unexpected spec2: %+v", spec2)
+	}
+}
+
 func TestParseLDFlagsErrors(t *testing.T) {
 	cases := [][]string{
 		{"-X"},
@@ -74,6 +110,16 @@ func TestParseLDFlagsErrors(t *testing.T) {
 		{"-rpath\x00/opt/lib"},
 		{`"-rpath` + "\n" + `/opt/lib"`},
 		{`"-rpath` + "\x1b" + `/opt/lib"`},
+		{"-s=notabool"},
+		{"-w=notabool"},
+		{"-extldflags"},
+		{`-extldflags "@evil.rsp"`},
+		{`-extldflags=-o/tmp/out`},
+		{`-extldflags="unterminated`},
+		{"-strictdups=1\x00"},
+		{"-buildid", "bad\x00id"},
+		{"-checklinkname=0\x00"},
+		{"-B=none\x00"},
 	}
 	for _, tc := range cases {
 		if _, err := ParseLDFlags(tc); err == nil {

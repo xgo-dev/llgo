@@ -127,7 +127,7 @@ func AnalyzeAndRewrite(
 		return res, nil
 	}
 
-	workFset, workFiles, filePaths, err := cloneFiles(fset, files)
+	workFset, workFiles, filePaths, workSources, err := cloneFiles(fset, files)
 	if err != nil {
 		return nil, fmt.Errorf("specialize: clone ASTs: %w", err)
 	}
@@ -159,9 +159,9 @@ func AnalyzeAndRewrite(
 
 	// If no call sites were rewritten, return untouched clones and original graph.
 	if res.Stats.TotalRewrites() == 0 {
-		overlays, err := formatFilesToOverlays(workFset, workFiles, filePaths)
-		if err != nil {
-			return nil, err
+		overlays := make(map[string][]byte, len(workSources))
+		for i, p := range filePaths {
+			overlays[p] = slices.Clone(workSources[i])
 		}
 		res.Overlays = overlays
 		res.SpecHash = computeSpecHash(entryPkgPath, opts, res.Stats, nil, filePaths, overlays, res.PrunedGraph)
@@ -175,6 +175,7 @@ func AnalyzeAndRewrite(
 
 	// Synthesize helper file if any specialized call needed helpers.
 	var helperPath string
+	var helperSrc []byte
 	helperImportPaths := ctx.helpers.importPaths()
 	if ctx.helpers.hasAny() {
 		pkgName := ""
@@ -191,19 +192,20 @@ func AnalyzeAndRewrite(
 			}
 		}
 		helperPath = chooseHelperPath(helperDir, filePaths, findEntryRoot(graph, entryPkgPath))
-		helperFile, err := synthesizeHelperFile(workFset, pkgName, helperPath, ctx.helpers)
+		var err error
+		_, helperSrc, err = synthesizeHelperFile(workFset, pkgName, helperPath, ctx.helpers)
 		if err != nil {
 			return nil, fmt.Errorf("specialize: synthesize helper file: %w", err)
 		}
-		workFiles = append(workFiles, helperFile)
 		filePaths = append(filePaths, helperPath)
-		res.Files = workFiles
 	}
 
-	overlays, err := formatFilesToOverlays(workFset, workFiles, filePaths)
+	outFset, outFiles, overlays, err := buildPatchedOverlays(workSources, ctx.fileEdits, filePaths, helperPath, helperSrc)
 	if err != nil {
 		return nil, err
 	}
+	res.FileSet = outFset
+	res.Files = outFiles
 	res.Overlays = overlays
 
 	// Wire rewritten overlays, helper imports, and dead-import removals through packages.Graph.Prune.
@@ -269,10 +271,10 @@ func collectFilePaths(fset *token.FileSet, files []*ast.File) []string {
 
 // cloneFiles isolates caller ASTs by formatting and reparsing into a fresh FileSet.
 // This guarantees zero shared AST nodes, slices, or comments with caller inputs.
-func cloneFiles(fset *token.FileSet, files []*ast.File) (*token.FileSet, []*ast.File, []string, error) {
+func cloneFiles(fset *token.FileSet, files []*ast.File) (*token.FileSet, []*ast.File, []string, [][]byte, error) {
 	workFset := token.NewFileSet()
 	if len(files) == 0 {
-		return workFset, nil, nil, nil
+		return workFset, nil, nil, nil, nil
 	}
 	srcFset := fset
 	if srcFset == nil {
@@ -280,10 +282,11 @@ func cloneFiles(fset *token.FileSet, files []*ast.File) (*token.FileSet, []*ast.
 	}
 	cloned := make([]*ast.File, len(files))
 	paths := make([]string, len(files))
+	sources := make([][]byte, len(files))
 	var buf bytes.Buffer
 	for i, f := range files {
 		if f == nil {
-			return nil, nil, nil, fmt.Errorf("nil ast.File at index %d", i)
+			return nil, nil, nil, nil, fmt.Errorf("nil ast.File at index %d", i)
 		}
 		fname := ""
 		if fset != nil && f.Pos().IsValid() {
@@ -296,16 +299,21 @@ func cloneFiles(fset *token.FileSet, files []*ast.File) (*token.FileSet, []*ast.
 		}
 		buf.Reset()
 		if err := format.Node(&buf, srcFset, f); err != nil {
-			return nil, nil, nil, fmt.Errorf("format %s: %w", fname, err)
+			return nil, nil, nil, nil, fmt.Errorf("format %s: %w", fname, err)
 		}
-		parsed, err := parser.ParseFile(workFset, fname, buf.Bytes(), parser.ParseComments)
+		formatted, err := format.Source(buf.Bytes())
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("reparse %s: %w", fname, err)
+			return nil, nil, nil, nil, fmt.Errorf("gofmt %s: %w", fname, err)
+		}
+		parsed, err := parser.ParseFile(workFset, fname, formatted, parser.ParseComments)
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("reparse %s: %w", fname, err)
 		}
 		cloned[i] = parsed
 		paths[i] = fname
+		sources[i] = formatted
 	}
-	return workFset, cloned, paths, nil
+	return workFset, cloned, paths, sources, nil
 }
 
 type importBinding struct {
@@ -343,6 +351,8 @@ type pkgContext struct {
 	jsonSpecs           map[string]*JSONStructSpec
 	jsonChecked         map[string]bool
 	fileImports         []*fileImportInfo
+	fileEdits           [][]sourceEdit
+	curFileIdx          int
 	blockedPkgs         map[string]bool
 	helpers             *helperSet
 }
@@ -367,6 +377,7 @@ func newPkgContext(fset *token.FileSet, graph *packages.Graph, files []*ast.File
 		jsonSpecs:        make(map[string]*JSONStructSpec),
 		jsonChecked:      make(map[string]bool),
 		fileImports:      make([]*fileImportInfo, len(files)),
+		fileEdits:        make([][]sourceEdit, len(files)),
 		blockedPkgs:      make(map[string]bool),
 		helpers:          newHelperSet(),
 	}

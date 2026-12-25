@@ -65,6 +65,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  build    compile and link Go packages into a native executable or library")
 	fmt.Fprintln(w, "  run      compile and execute a Go program")
 	fmt.Fprintln(w, "  test     compile and run Go package tests")
+	fmt.Fprintln(w, "  tool     run specified llgo tool (e.g. compile)")
 	fmt.Fprintln(w, "  ir       emit LLVM textual IR for Go packages")
 	fmt.Fprintln(w, "  env      print LLGo environment configuration")
 	fmt.Fprintln(w, "  clean    remove cached build artifacts")
@@ -97,6 +98,10 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "test":
 		printTestHelp(stdout)
+		return 0
+	case "tool":
+		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
+		fmt.Fprintln(stdout, "\nRun an LLGo compiler tool (currently supported: compile).")
 		return 0
 	case "ir":
 		fmt.Fprintln(stdout, "usage: llgo ir [flags] [packages]")
@@ -194,6 +199,9 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "test":
 		return runTest(rest, stdout, stderr)
+
+	case "tool":
+		return runTool(rest, stdout, stderr)
 
 	case "ir":
 		return runIR(rest, stdout, stderr)

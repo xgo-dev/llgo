@@ -1,0 +1,226 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/dag"
+)
+
+func TestGCFlagsParsingAndOptOverride(t *testing.T) {
+	if !gcFlagsDisableOpt([]string{"all=-N -l"}) {
+		t.Fatal("expected all=-N -l to disable opt")
+	}
+	if !gcFlagsDisableOpt([]string{"-l"}) {
+		t.Fatal("expected -l to disable opt")
+	}
+	if !gcFlagsDisableOpt([]string{"./...=-l=0"}) {
+		t.Fatal("expected ./...=-l=0 to disable opt")
+	}
+	if gcFlagsDisableOpt([]string{"-d=converthash=qy", "-l=4", "", `invalid "quote`}) {
+		t.Fatal("expected -d=converthash=qy and -l=4 not to disable opt")
+	}
+
+	var fl cliFlags
+	fl.optO2 = true
+	if got := fl.optLevel(); got != build.OptO2 {
+		t.Fatalf("optLevel = %v, want OptO2", got)
+	}
+	fl.gcflags = multiStringFlag{"all=-N -l"}
+	if got := fl.optLevel(); got != build.OptO0 {
+		t.Fatalf("optLevel with -gcflags='all=-N -l' = %v, want OptO0", got)
+	}
+	if err := fl.validate(); err != nil {
+		t.Fatalf("validate valid -gcflags failed: %v", err)
+	}
+
+	flBad := cliFlags{gcflags: multiStringFlag{`all="-N`}}
+	if err := flBad.validate(); err == nil {
+		t.Fatal("expected error for unterminated quote in -gcflags")
+	}
+
+	// `llgo test` accepts -gcflags without flag error.
+	if _, _, _, err := parseTestCLIArgs([]string{"-gcflags=all=-N -l", "-c", "."}, t.TempDir(), ioDiscard{}); err != nil {
+		t.Fatalf("parseTestCLIArgs with -gcflags failed: %v", err)
+	}
+}
+
+type ioDiscard struct{}
+
+func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestToolSubcommandDispatchAndFlags(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"help", "tool"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "llgo tool") {
+		t.Fatalf("help tool = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool with no args = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "-help"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "compile") {
+		t.Fatalf("tool -help = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "bogus"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool bogus = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-V"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), llgoVersion) {
+		t.Fatalf("tool compile -V = (%d, %q, %q)", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-help"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("tool compile -help = %d, want 0", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool compile with no files = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-unknown-flag", "a.go"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool compile unknown flag = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"tool", "compile", "-env", "BADENV", "a.go"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("tool compile invalid -env = %d, want 2", code)
+	}
+}
+
+func TestCountFlagAndTrimPathHelpers(t *testing.T) {
+	var c countFlag
+	if !c.IsBoolFlag() {
+		t.Fatal("countFlag must be a bool flag")
+	}
+	if err := c.Set("true"); err != nil || c != 1 || c.String() != "1" {
+		t.Fatalf("Set(true) => %v, %d", err, c)
+	}
+	if err := c.Set("4"); err != nil || c != 4 {
+		t.Fatalf("Set(4) => %v, %d", err, c)
+	}
+	if err := c.Set("false"); err != nil || c != 0 {
+		t.Fatalf("Set(false) => %v, %d", err, c)
+	}
+	if err := c.Set("notanint"); err == nil {
+		t.Fatal("expected error for non-integer countFlag")
+	}
+
+	if got := applyTrimPath("/work/src/a.go", "/work/src=>pkg"); got != "pkg/a.go" {
+		t.Fatalf("applyTrimPath repl = %q, want pkg/a.go", got)
+	}
+	if got := applyTrimPath("/work/src/a.go", "/work/src"); got != "a.go" {
+		t.Fatalf("applyTrimPath strip = %q, want a.go", got)
+	}
+	if got := applyTrimPath("/work/src", "/work/src=>pkg"); got != "pkg" {
+		t.Fatalf("applyTrimPath exact repl = %q, want pkg", got)
+	}
+	if got := applyTrimPath("/work/src", "/work/src"); got != "" {
+		t.Fatalf("applyTrimPath exact strip = %q, want empty", got)
+	}
+	if got := applyTrimPath("/other/a.go", ";/work/src=>pkg"); got != "/other/a.go" {
+		t.Fatalf("applyTrimPath no match = %q", got)
+	}
+}
+
+func TestToolCompileCLIEndToEndAndDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	// 1. Multi-package compilation: compile dep -> dep.o, then compile main with -I.
+	depSrc := filepath.Join(dir, "dep.go")
+	if err := os.WriteFile(depSrc, []byte("package dep\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depObj := filepath.Join(dir, "dep.o")
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{
+		"tool", "compile", "-e", "-N", "-l", "-m=2", "-wb=0", "-B", "-S", "-d=panic",
+		"-p=dep", "-cache-dir=" + cacheDir, "-o", depObj, depSrc,
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("compile dep failed (code=%d): %s", code, errBuf.String())
+	}
+
+	mainSrc := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(mainSrc, []byte("package main\n\nimport \"dep\"\n\nfunc main() { _ = dep.Add(1, 2) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"tool", "compile", "-e", "-I", dir, "-cache-dir=" + cacheDir, mainSrc,
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("compile main with -I failed (code=%d): %s", code, errBuf.String())
+	}
+
+	// 2. Error formatting with -C and -trimpath, plus -e=0 too many errors cap.
+	var badSrc strings.Builder
+	badSrc.WriteString("package p\n\nfunc f() {\n")
+	for range 12 {
+		badSrc.WriteString("\t_ = undefVar\n")
+	}
+	badSrc.WriteString("}\n")
+	badPath := filepath.Join(dir, "bad.go")
+	if err := os.WriteFile(badPath, []byte(badSrc.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"tool", "compile", "-e=0", "-C", "-trimpath=" + dir, "-cache-dir=" + cacheDir, badPath,
+	}, nil, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("compile bad.go exited %d, want 2", code)
+	}
+	gotErr := errBuf.String()
+	if !strings.Contains(gotErr, "bad.go:4: undefined: undefVar") {
+		t.Fatalf("expected trimmed -C diagnostic, got:\n%s", gotErr)
+	}
+	if !strings.Contains(gotErr, "bad.go:13: too many errors") {
+		t.Fatalf("expected too many errors at 10th error line 13, got:\n%s", gotErr)
+	}
+
+	// 3. Direct formatting of continuation lines and unlocated diagnostics.
+	var diagBuf bytes.Buffer
+	writeToolCompileDiagnostics(&diagBuf, []dag.ToolCompileDiagnostic{
+		{File: "/a/x.go", Line: 5, Col: 2, Message: "invalid recursive type A"},
+		{File: "/a/x.go", Line: 6, Col: 3, Message: "\tA refers to A"},
+		{File: "/a/x.go", Line: 7, Col: 2, Message: "label L already declared"},
+		{File: "/a/x.go", Line: 4, Col: 2, Message: "\tother declaration of L"},
+		{Message: "general error"},
+		{Message: "\tcontinuation without pos"},
+	}, false, true, "/a")
+	formatted := diagBuf.String()
+	if !strings.Contains(formatted, "x.go:5:2: invalid recursive type A\n\tx.go:6:3: A refers to A\n") {
+		t.Fatalf("unexpected cycle continuation formatting:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, "x.go:7:2: label L already declared\nx.go:4:2: \tother declaration of L\n") {
+		t.Fatalf("unexpected secondary continuation formatting:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, "general error\n\tcontinuation without pos\n") {
+		t.Fatalf("unexpected unlocated formatting:\n%s", formatted)
+	}
+}
