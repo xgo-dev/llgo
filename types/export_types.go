@@ -119,7 +119,8 @@ func (e *exportEncoder) internType(t gotypes.Type) uint32 {
 		buf.WriteByte(byte(th.CallConv()))
 		writeBool(&buf, th.HasHostLayout())
 		writeLayoutInfo(&buf, th.Layout())
-		if x.TypeArgs().Len() > 0 && x.Origin() != x {
+		isInst := x.TypeArgs().Len() > 0 && x.Origin() != x
+		if isInst {
 			writeUvarint(&buf, uint64(e.internType(x.Origin())))
 		} else {
 			writeUvarint(&buf, 0)
@@ -129,20 +130,26 @@ func (e *exportEncoder) internType(t gotypes.Type) uint32 {
 		for i := range x.TypeArgs().Len() {
 			writeUvarint(&buf, uint64(e.internType(x.TypeArgs().At(i))))
 		}
-		writeUvarint(&buf, uint64(e.internType(x.Underlying())))
-		meths := make([]*gotypes.Func, x.NumMethods())
-		for i := range x.NumMethods() {
-			meths[i] = x.Method(i)
-		}
-		slices.SortFunc(meths, func(a, b *gotypes.Func) int {
-			return strings.Compare(a.Name(), b.Name())
-		})
-		writeUvarint(&buf, uint64(len(meths)))
-		for _, m := range meths {
-			writeString(&buf, m.Name())
-			writeString(&buf, pkgPathOf(m.Pkg()))
-			writeUvarint(&buf, uint64(e.internType(m.Type())))
-			writeFuncMeta(&buf, e.pkg.objectsMap[m])
+		// Instantiated generic named types are reconstructed directly via
+		// gotypes.Instantiate(origin, targs) without reading underlying/methods;
+		// skipping x.Method(i) also avoids infinite lazy method instantiation
+		// on self-referential generic methods like `func (l List[E]) apply[P](...) List[P]`.
+		if !isInst {
+			writeUvarint(&buf, uint64(e.internType(x.Underlying())))
+			meths := make([]*gotypes.Func, x.NumMethods())
+			for i := range x.NumMethods() {
+				meths[i] = x.Method(i)
+			}
+			slices.SortFunc(meths, func(a, b *gotypes.Func) int {
+				return strings.Compare(a.Name(), b.Name())
+			})
+			writeUvarint(&buf, uint64(len(meths)))
+			for _, m := range meths {
+				writeString(&buf, m.Name())
+				writeString(&buf, pkgPathOf(m.Pkg()))
+				writeUvarint(&buf, uint64(e.internType(m.Type())))
+				writeFuncMeta(&buf, e.pkg.objectsMap[m])
+			}
 		}
 
 	case *gotypes.Alias:

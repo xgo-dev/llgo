@@ -1,7 +1,8 @@
 // Package reflectdata emits Go 1.24+ internal/abi-compatible RTTI type
-// descriptors, compiler-synthesized *funcval Eq/Hash routines, value-receiver
-// itab wrapper thunks, and interface itables during Stage 6 lowering
-// (mirroring cmd/compile/internal/reflectdata).
+// descriptors, per-package compiled typelinks tables (`$typelinks` /
+// `$registerTypelinks`), compiler-synthesized *funcval Eq/Hash routines,
+// value-receiver itab wrapper thunks, and interface itables during Stage 6
+// lowering (mirroring cmd/compile/internal/reflectdata).
 //
 // Descriptor ABI notes:
 //   - Every emitted type descriptor begins with the exact Go 1.24+
@@ -162,6 +163,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		}
 	}
 	e.emitItables()
+	e.emitTypelinks()
 	return nil
 }
 
@@ -210,6 +212,7 @@ type emitter struct {
 	methodsByTy       map[string][]concreteMethod
 	anonMethodsByKey  map[string][]concreteMethod
 	emittedTypes      []goir.Type
+	emittedTypeSyms   []emittedTypeRef
 
 	hasTypes                                                   bool
 	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID

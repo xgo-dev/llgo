@@ -356,7 +356,7 @@ func parseMethodSym(sym string) (recv, method string, ok bool) {
 		return "", "", false
 	}
 	method = sym[closeIdx+2:]
-	if strings.ContainsAny(method, "$./()") {
+	if strings.ContainsAny(method, "$./()[]") {
 		return "", "", false
 	}
 	return sym[1:closeIdx], method, true

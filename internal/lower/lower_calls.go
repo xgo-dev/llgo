@@ -88,7 +88,7 @@ func (fl *funcLowerer) collectCallKeepAlivesFrom(v goir.Value, argStart int) []s
 func (fl *funcLowerer) prepareCallArgsAndSRet(v goir.Value, ls loweredSig) (args []ssa.ValueID, sretSlot ssa.ValueID) {
 	args = make([]ssa.ValueID, 0, v.NumArgs()+ls.paramOffset)
 	if ls.hasSRet {
-		sretSlot = fl.preSRetSlot[v.ID()]
+		sretSlot = fl.resolveSRetSlot(v, ls)
 		args = append(args, sretSlot)
 	}
 	for i := range v.NumArgs() {
@@ -360,7 +360,7 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	rawArgs := make([]ssa.ValueID, 0, len(argTypes)+ls.paramOffset)
 	var sretSlot ssa.ValueID
 	if ls.hasSRet {
-		sretSlot = fl.preSRetSlot[v.ID()]
+		sretSlot = fl.resolveSRetSlot(v, ls)
 		rawArgs = append(rawArgs, sretSlot)
 	}
 	for i := 1; i < v.NumArgs(); i++ {
@@ -370,6 +370,9 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	// function pointers) invoke fnVal directly without closure context or *funcval load.
 	codePtr := fnVal
 	if !v.HasFlag(goir.FlagDirectCall) && !isNative && cc == directive.CallConvGo {
+		if !v.HasFlag(goir.FlagNonNil) {
+			fl.emitNilCheckPtr(fnVal, v)
+		}
 		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
 		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
 		codePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
@@ -479,7 +482,7 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	args := make([]ssa.ValueID, 0, v.NumArgs()+2+ls.paramOffset)
 	var sretSlot ssa.ValueID
 	if ls.hasSRet {
-		sretSlot = fl.preSRetSlot[v.ID()]
+		sretSlot = fl.resolveSRetSlot(v, ls)
 		args = append(args, sretSlot)
 	}
 	if v.AuxType() != 0 {

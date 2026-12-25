@@ -13,7 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-func (b *pkgBuilder) registerGlobals() {
+func (b *pkgBuilder) registerGlobals() error {
 	for _, v := range b.varOrder {
 		sym := b.globalSym(v)
 		tid := b.types.lower(v.Type())
@@ -42,7 +42,12 @@ func (b *pkgBuilder) registerGlobals() {
 		}
 		var extraGlobals []Global
 		if !external {
-			if expr, ok := b.varExprs[v]; ok && expr != nil {
+			if pats := b.varEmbeds[v]; len(pats) > 0 {
+				if err := b.populateEmbedGlobal(v, &g, pats); err != nil {
+					return err
+				}
+				b.staticInitVars[v] = true
+			} else if expr, ok := b.varExprs[v]; ok && expr != nil {
 				if data, relocs, backing, ok := b.encodeTopLevelStaticInit(expr, v.Type()); ok {
 					g.SetData(data)
 					g.SetRelocs(relocs)
@@ -56,6 +61,7 @@ func (b *pkgBuilder) registerGlobals() {
 			b.pkg.AddGlobal(bg)
 		}
 	}
+	return nil
 }
 
 func (b *pkgBuilder) buildFuncDecl(
@@ -196,6 +202,11 @@ func (b *pkgBuilder) collectTopLevelInstances() {
 			continue
 		}
 		orig := fn.Origin()
+		if origSig, ok := orig.Type().(*gotypes.Signature); ok && origSig.Recv() != nil {
+			// Methods (including Go 1.27 generic methods) are instantiated at their
+			// selection sites where both receiver and method type arguments are known.
+			continue
+		}
 		targs := make([]gotypes.Type, inst.TypeArgs.Len())
 		hasTypeParam := false
 		for i := range inst.TypeArgs.Len() {

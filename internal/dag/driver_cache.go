@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v37"
-	diskFrontendCacheVersion = 13
+	driverConfigRevision     = "llgo-driver-v38"
+	diskFrontendCacheVersion = 14
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
@@ -467,6 +467,7 @@ type diskL2Index struct {
 	SummaryDigest [32]byte                    `json:"summary_digest"`
 	HasPkgInit    bool                        `json:"has_pkg_init"`
 	HasGCRoots    bool                        `json:"has_gc_roots,omitempty"`
+	HasTypelinks  bool                        `json:"has_typelinks,omitempty"`
 	GoVersion     string                      `json:"go_version"`
 	CgoMeta       *diskCgoMeta                `json:"cgo_meta,omitempty"`
 	HasAsm        bool                        `json:"has_asm,omitempty"`
@@ -503,6 +504,7 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 		SummaryDigest: e.summaryDigest,
 		HasPkgInit:    e.hasPkgInit,
 		HasGCRoots:    e.hasGCRoots,
+		HasTypelinks:  e.hasTypelinks,
 		GoVersion:     e.goVersion,
 		CgoMeta:       toDiskCgoMeta(e.cgoMeta),
 		HasAsm:        e.hasAsm,

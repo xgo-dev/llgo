@@ -46,6 +46,7 @@ type l2Entry struct {
 	summaryDigest   [32]byte
 	hasPkgInit      bool
 	hasGCRoots      bool
+	hasTypelinks    bool
 	goVersion       string
 	cgoMeta         *cgoPkgMeta
 	hasAsm          bool
@@ -297,6 +298,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 							summaryDigest: diskL2.SummaryDigest,
 							hasPkgInit:    diskL2.HasPkgInit,
 							hasGCRoots:    diskL2.HasGCRoots,
+							hasTypelinks:  diskL2.HasTypelinks,
 							goVersion:     diskL2.GoVersion,
 							cgoMeta:       fromDiskCgoMeta(diskL2.CgoMeta),
 							hasAsm:        diskL2.HasAsm,
@@ -614,6 +616,7 @@ func (d *Driver) compileStage12Package(
 		summaryDigest:   sumDigest,
 		hasPkgInit:      gpkg.Func(pkgPath + ".init").IsDefined(),
 		hasGCRoots:      lower.HasGlobalGCRoots(gpkg),
+		hasTypelinks:    lower.HasTypelinks(gpkg),
 		goVersion:       node.GoVersion,
 		cgoMeta:         cgoMeta,
 		hasAsm:          len(node.AsmFiles) > 0,

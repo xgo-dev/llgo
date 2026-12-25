@@ -21,7 +21,7 @@ func (fl *funcLowerer) allocChanEntrySlot(v goir.Value, allocSlot func(size int6
 			}
 		}
 	case goir.OpChanRecv:
-		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 {
+		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && resTypes[0].Size() <= maxStackSlotBytes {
 			slot := allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("chrecv_%d", v.ID()))
 			fl.preChanSlot[v.ID()] = slot
 			fl.registerStackRange(slot, 0, resTypes[0])
@@ -74,7 +74,9 @@ func (fl *funcLowerer) lowerChanRecv(v goir.Value) error {
 
 	elemT := resTypes[0]
 	valSlot := fl.preChanSlot[v.ID()]
-	if elemT.Size() > 0 && elemT.HasPointers() {
+	if valSlot == ssa.NoValue {
+		valSlot = fl.emitHeapTempAlloc(fl.curBlk, elemT, v)
+	} else if elemT.Size() > 0 && elemT.HasPointers() {
 		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemT.Size(), "")
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", valSlot, zeroB, szVal)

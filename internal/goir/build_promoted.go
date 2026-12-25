@@ -96,6 +96,7 @@ func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.T
 	}
 
 	wantRecvT := fnSig.Recv().Type()
+	_, wantPtr := gotypes.Unalias(wantRecvT).(*gotypes.Pointer)
 	var recvVal int
 	curGoT := recvGoT
 	var curPtr int
@@ -109,7 +110,8 @@ func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.T
 		curPtr = slot.ptrVal
 	}
 
-	for _, fieldIdx := range sel.Index()[:len(sel.Index())-1] {
+	fieldSteps := sel.Index()[:len(sel.Index())-1]
+	for idxPos, fieldIdx := range fieldSteps {
 		st, ok := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
 		if !ok || fieldIdx < 0 || fieldIdx >= st.NumFields() {
 			sub.termRet()
@@ -127,7 +129,9 @@ func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.T
 		})
 		if fpt, ok := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); ok {
 			curPtr = sub.emitLoad(fTID, curPtr, token.NoPos)
-			sub.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, token.NoPos, curPtr)
+			if idxPos < len(fieldSteps)-1 || !wantPtr {
+				sub.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, token.NoPos, curPtr)
+			}
 			curGoT = fpt.Elem()
 		} else {
 			curGoT = fGoT
@@ -144,7 +148,7 @@ func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.T
 		return
 	}
 
-	if _, wantPtr := gotypes.Unalias(wantRecvT).(*gotypes.Pointer); wantPtr {
+	if wantPtr {
 		recvVal = curPtr
 	} else {
 		recvVal = sub.emitLoad(b.types.lower(curGoT), curPtr, token.NoPos)

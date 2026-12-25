@@ -67,6 +67,7 @@ func (g *Global) SetRelocs(r []GlobalReloc) {
 type EmbedBlob struct {
 	Sym       string
 	Name      string
+	VarSym    string // Owning Go package variable symbol (empty for standalone blobs)
 	data      []byte
 	digest    [32]byte
 	hasDigest bool

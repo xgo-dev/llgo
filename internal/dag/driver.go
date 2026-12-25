@@ -487,6 +487,15 @@ func (d *Driver) buildWithGraph(
 				}
 			}
 		}
+		// Register compiled RTTI descriptors with runtime typelinks only when
+		// package reflect is reachable so non-reflect binaries dead-strip them.
+		if slices.Contains(prepared.reachableOrder, "reflect") && slices.Contains(prepared.reachableOrder, "runtime") {
+			for _, pkgPath := range prepared.reachableOrder {
+				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
+					initSyms = append(initSyms, lower.TypelinkRegisterSym(pkgPath))
+				}
+			}
+		}
 		// Always run runtime.init before all other package initializers (matching
 		// Go startup ordering so runtime CPU feature detection, map algorithms,
 		// and static tables are initialized before crypto/bytealg/stdlib inits).

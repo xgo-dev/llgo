@@ -549,9 +549,16 @@ func (fl *funcLowerer) lowerGoStmt(s *ast.GoStmt) {
 // Go's exact argument evaluation at the defer/go statement site.
 func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 	funExpr := ast.Unparen(call.Fun)
+	baseExpr := funExpr
+	switch f := funExpr.(type) {
+	case *ast.IndexExpr:
+		baseExpr = ast.Unparen(f.X)
+	case *ast.IndexListExpr:
+		baseExpr = ast.Unparen(f.X)
+	}
 
 	// 1. Direct Go function call: emit OpDeferPush / OpGoSpawn [calleeSym] args...
-	if id, ok := funExpr.(*ast.Ident); ok {
+	if id, ok := baseExpr.(*ast.Ident); ok {
 		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
 			if obj := fl.b.lookupObject(fn); obj == nil || !hasSpecialLink(obj) {
 				sym, sig := fl.resolveFuncRef(id, fn)
@@ -566,12 +573,12 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 		}
 	}
 
-	// 2. Selector calls: pkg.Fn, concrete x.Method, interface x.Method.
-	if selExpr, ok := funExpr.(*ast.SelectorExpr); ok {
+	// 2. Selector calls: pkg.Fn, concrete x.Method, interface x.Method (including generic methods).
+	if selExpr, ok := baseExpr.(*ast.SelectorExpr); ok {
 		if sel, hasSel := fl.b.info.Selections[selExpr]; hasSel && sel.Kind() == gotypes.MethodVal {
 			fn, indices, isIface := fl.resolveSelectionMethod(sel)
-			sig := fl.substType(fn.Type()).(*gotypes.Signature)
 			if isIface {
+				sig := fl.substType(fn.Type()).(*gotypes.Signature)
 				var recv int
 				if len(indices) > 1 {
 					recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
@@ -586,9 +593,9 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 				return
 			}
 			recvVal, recvGoT := fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
+			sym, sig := fl.resolveMethodInst(fn, recvGoT, selExpr.Sel)
 			args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 			allArgs := append([]int{recvVal}, args...)
-			sym := fl.resolveMethodCallSym(fn, recvGoT)
 			fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), allArgs...)
 			return
 		}

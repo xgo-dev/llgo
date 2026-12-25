@@ -86,10 +86,14 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpConstZero:
 		if isLargeAggregate(v.Type()) {
-			slot := fl.preAllocSlot[v.ID()]
-			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
-			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, v.Type().Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(v.Type().Align(), 1), "", slot, zeroB, sz)
+			slot, ok := fl.preAllocSlot[v.ID()]
+			if !ok {
+				slot = fl.emitHeapTempAlloc(fl.curBlk, v.Type(), v)
+			} else {
+				zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, v.Type().Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(v.Type().Align(), 1), "", slot, zeroB, sz)
+			}
 			fl.valMap[v.ID()] = slot
 			return nil
 		}
@@ -108,7 +112,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpUndef:
 		if isLargeAggregate(v.Type()) {
-			fl.valMap[v.ID()] = fl.preAllocSlot[v.ID()]
+			slot, ok := fl.preAllocSlot[v.ID()]
+			if !ok {
+				slot = fl.emitHeapTempAlloc(fl.curBlk, v.Type(), v)
+			}
+			fl.valMap[v.ID()] = slot
 			return nil
 		}
 		physT, err := fl.tl.lowerSSAType(v.TypeID())
@@ -143,9 +151,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpAlloc:
-		slot := fl.preAllocSlot[v.ID()]
 		allocT := fl.allocElemType(v)
-		if allocT.Size() > 0 {
+		slot, ok := fl.preAllocSlot[v.ID()]
+		if !ok {
+			slot = fl.emitHeapTempAlloc(fl.curBlk, allocT, v)
+		} else if allocT.Size() > 0 {
 			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, allocT.Size(), "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(allocT.Align(), 1), "", slot, zeroB, sz)
@@ -182,7 +192,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		elemT := resTypes[0]
 		srcPtr := fl.getVal(v.ArgID(0))
 		if isLargeAggregate(elemT) {
-			slot := fl.preAllocSlot[v.ID()]
+			slot, ok := fl.preAllocSlot[v.ID()]
+			if !ok {
+				slot = fl.emitHeapTempAlloc(fl.curBlk, elemT, v)
+			}
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemT.Size(), "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(elemT.Align(), 1), "", slot, srcPtr, sz)
 			fl.bindSingleOrTuple(v, slot)
@@ -435,14 +448,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			return nil
 		}
 		ptr := fl.getVal(v.ArgID(0))
-		nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
-		isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", ptr, nilPtr)
-		bTrap := fl.lirFn.AddBlock()
-		bOK := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
-		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", nilPtr)
-		fl.finishPanicBlock(bTrap, pCall, v)
-		fl.curBlk = bOK
+		if v.Arg(0).Type().Kind() == goir.TypeInterface {
+			ptr = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ptr)
+		}
+		fl.emitNilCheckPtr(ptr, v)
 		return nil
 
 	case goir.OpSliceMake:

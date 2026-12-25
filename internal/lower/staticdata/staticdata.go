@@ -43,13 +43,25 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	}
 
 	b := newBuilder(pkg, cgu, opts.Types, opts.HideInternalSymbols, opts.DisableTLS)
+	embedsByVar := make(map[string][]goir.EmbedBlob)
+	for i := range pkg.NumEmbeds() {
+		eb := pkg.Embed(i)
+		if eb.VarSym != "" {
+			embedsByVar[eb.VarSym] = append(embedsByVar[eb.VarSym], eb)
+		}
+	}
 	for i := range pkg.NumGlobals() {
-		if err := b.lowerGlobal(pkg.Global(i), opts.StringOverrides); err != nil {
+		g := pkg.Global(i)
+		if err := b.lowerGlobal(g, opts.StringOverrides, embedsByVar[g.Sym]); err != nil {
 			return err
 		}
 	}
 	for i := range pkg.NumEmbeds() {
-		if err := b.lowerEmbed(pkg.Embed(i)); err != nil {
+		eb := pkg.Embed(i)
+		if eb.VarSym != "" {
+			continue
+		}
+		if err := b.lowerEmbed(eb); err != nil {
 			return err
 		}
 	}
@@ -143,7 +155,7 @@ func (b *builder) globalLinkage(sym string, hasStaticData, isConst, isInternal b
 	return lir.LinkExternal
 }
 
-func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error {
+func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmbeds []goir.EmbedBlob) error {
 	if g.Sym == "" {
 		return fmt.Errorf("staticdata: global has empty symbol")
 	}
@@ -198,6 +210,10 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 		return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Align, tlsModel, section)
 	case goir.TypeSlice:
 		return b.emitSliceGlobal(g, goType, tlsModel, section)
+	case goir.TypeStruct:
+		if len(varEmbeds) > 0 && isEmbedFSStruct(goType, b.wordSize) {
+			return b.emitEmbedFSGlobal(g, varEmbeds, tlsModel, section)
+		}
 	}
 
 	physTID, err := b.ensureTypes().LowerMemType(g.TypeID)

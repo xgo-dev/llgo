@@ -85,19 +85,19 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	case goir.OpMapLookup:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric {
+			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
 				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
 		}
-		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) {
+		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
 			slots.agg = allocSlot(resTypes[0].Size(), fmt.Sprintf("mapelem_%d", v.ID()))
 			fl.registerStackRange(slots.agg, 0, resTypes[0])
 		}
 	case goir.OpMapAssign, goir.OpMapDelete:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric {
+			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
 				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
@@ -108,11 +108,11 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 		}
 	case goir.OpMapIterNext:
 		resTypes := fl.dataResultTypes(v)
-		if len(resTypes) >= 2 && isLargeAggregate(resTypes[1]) {
+		if len(resTypes) >= 2 && isLargeAggregate(resTypes[1]) && resTypes[1].Size() <= maxStackSlotBytes {
 			slots.iterKey = allocSlot(resTypes[1].Size(), fmt.Sprintf("mapiterkey_%d", v.ID()))
 			fl.registerStackRange(slots.iterKey, 0, resTypes[1])
 		}
-		if len(resTypes) >= 3 && isLargeAggregate(resTypes[2]) {
+		if len(resTypes) >= 3 && isLargeAggregate(resTypes[2]) && resTypes[2].Size() <= maxStackSlotBytes {
 			slots.iterVal = allocSlot(resTypes[2].Size(), fmt.Sprintf("mapiterval_%d", v.ID()))
 			fl.registerStackRange(slots.iterVal, 0, resTypes[2])
 		}
@@ -151,6 +151,9 @@ func (fl *funcLowerer) spillMapKey(valID ssa.ValueID, keyGo goir.Value) ssa.Valu
 	slot := fl.preMapSlots[valID].key
 	keyT := keyGo.Type()
 	keyVal := fl.getVal(keyGo.ID())
+	if slot == ssa.NoValue && isLargeAggregate(keyT) {
+		return keyVal
+	}
 	if keyT.Size() > 0 {
 		if isLargeAggregate(keyT) {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, keyT.Size(), "")
@@ -197,8 +200,11 @@ func (fl *funcLowerer) emitMapCall(
 	return callID
 }
 
-func (fl *funcLowerer) loadMapSlotValue(blk ssa.BlockID, ptr ssa.ValueID, elemT goir.Type, aggSlot ssa.ValueID) (ssa.ValueID, error) {
+func (fl *funcLowerer) loadMapSlotValue(blk ssa.BlockID, ptr ssa.ValueID, elemT goir.Type, aggSlot ssa.ValueID, src goir.Value) (ssa.ValueID, error) {
 	if isLargeAggregate(elemT) {
+		if aggSlot == ssa.NoValue {
+			aggSlot = fl.emitHeapTempAlloc(blk, elemT, src)
+		}
 		sz := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, elemT.Size(), "")
 		_ = fl.lirFn.AddValue(blk, lir.OpMemmove, fl.tl.voidT, max(elemT.Align(), 1), "", aggSlot, ptr, sz)
 		return aggSlot, nil
@@ -213,8 +219,11 @@ func (fl *funcLowerer) loadMapSlotValue(blk ssa.BlockID, ptr ssa.ValueID, elemT 
 	return fl.lirFn.AddValue(blk, lir.OpLoad, physT, max(elemT.Align(), 1), "", ptr), nil
 }
 
-func (fl *funcLowerer) zeroMapSlotValue(blk ssa.BlockID, elemT goir.Type, aggSlot ssa.ValueID) (ssa.ValueID, error) {
+func (fl *funcLowerer) zeroMapSlotValue(blk ssa.BlockID, elemT goir.Type, aggSlot ssa.ValueID, src goir.Value) (ssa.ValueID, error) {
 	if isLargeAggregate(elemT) {
+		if aggSlot == ssa.NoValue {
+			return fl.emitHeapTempAlloc(blk, elemT, src), nil
+		}
 		zB := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 0, "")
 		sz := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, elemT.Size(), "")
 		_ = fl.lirFn.AddValue(blk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", aggSlot, zB, sz)
@@ -340,8 +349,9 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 		sym := "runtime.mapaccess2" + fastKind.suffix()
 		callID := fl.emitMapCall(v, sym, fl.tl.mapAccess2RetT, safepoint, noUnwind, nil, rttiPtr, mVal, keyArg)
 		elemPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", callID)
+		fl.registerBaseOf(elemPtr, mVal)
 		okVal := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.i1T, 1, "", callID)
-		elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot)
+		elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot, v)
 		if err != nil {
 			return err
 		}
@@ -354,7 +364,8 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 
 	sym := "runtime.mapaccess1" + fastKind.suffix()
 	elemPtr := fl.emitMapCall(v, sym, fl.tl.ptrT, safepoint, noUnwind, nil, rttiPtr, mVal, keyArg)
-	elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot)
+	fl.registerBaseOf(elemPtr, mVal)
+	elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot, v)
 	if err != nil {
 		return err
 	}
@@ -518,22 +529,24 @@ func (fl *funcLowerer) lowerMapIterNext(v goir.Value) error {
 	missVals := make([]ssa.ValueID, len(resTypes))
 
 	// Load key (index 1) and optional elem (index 2) only when keyPtr != nil.
+	fl.registerBaseOf(keyPtr, iterPtr)
 	keyT := resTypes[1]
 	var err error
-	if hitVals[1], err = fl.loadMapSlotValue(bHit, keyPtr, keyT, slots.iterKey); err != nil {
+	if hitVals[1], err = fl.loadMapSlotValue(bHit, keyPtr, keyT, slots.iterKey, v); err != nil {
 		return err
 	}
-	if missVals[1], err = fl.zeroMapSlotValue(bMiss, keyT, slots.iterKey); err != nil {
+	if missVals[1], err = fl.zeroMapSlotValue(bMiss, keyT, slots.iterKey, v); err != nil {
 		return err
 	}
 	if len(resTypes) >= 3 {
 		valT := resTypes[2]
 		elemField := fl.lirFn.AddValue(bHit, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "iter.elem", iterPtr)
 		elemPtr := fl.lirFn.AddValue(bHit, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", elemField)
-		if hitVals[2], err = fl.loadMapSlotValue(bHit, elemPtr, valT, slots.iterVal); err != nil {
+		fl.registerBaseOf(elemPtr, iterPtr)
+		if hitVals[2], err = fl.loadMapSlotValue(bHit, elemPtr, valT, slots.iterVal, v); err != nil {
 			return err
 		}
-		if missVals[2], err = fl.zeroMapSlotValue(bMiss, valT, slots.iterVal); err != nil {
+		if missVals[2], err = fl.zeroMapSlotValue(bMiss, valT, slots.iterVal, v); err != nil {
 			return err
 		}
 	}
@@ -547,7 +560,13 @@ func (fl *funcLowerer) lowerMapIterNext(v goir.Value) error {
 	for i := 1; i < len(resTypes); i++ {
 		rt := resTypes[i]
 		if isLargeAggregate(rt) {
-			out[i] = hitVals[i] // Dominating entry-block stack slot written in both branches.
+			if hitVals[i] == missVals[i] {
+				out[i] = hitVals[i] // Dominating entry-block stack slot written in both branches.
+			} else {
+				phi := fl.lirFn.AddValue(bJoin, lir.OpPhi, fl.tl.ptrT, 0, "", hitVals[i], missVals[i])
+				fl.meta.rootInput.GCRoots[phi] = true
+				out[i] = phi
+			}
 			continue
 		}
 		physT, err := fl.tl.lowerSSAType(rt.ID())

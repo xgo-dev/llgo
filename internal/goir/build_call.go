@@ -81,34 +81,29 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 		}
 	}
 
-	// 4. Generic instantiation call F[T](args...) or pkg.F[T](args...).
+	// 4. Generic instantiation call F[T](args...), pkg.F[T](args...), or x.M[T](args...).
+	var instBase ast.Expr
 	switch f := funExpr.(type) {
 	case *ast.IndexExpr:
-		if id, ok := ast.Unparen(f.X).(*ast.Ident); ok {
-			if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
-				sym, sig := fl.resolveFuncRef(id, fn)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
-			}
-		}
-		if sel, ok := ast.Unparen(f.X).(*ast.SelectorExpr); ok {
-			if fn, ok := fl.b.info.Uses[sel.Sel].(*gotypes.Func); ok && fn != nil {
-				sym, sig := fl.resolveFuncRef(sel.Sel, fn)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
-			}
-		}
+		instBase = ast.Unparen(f.X)
 	case *ast.IndexListExpr:
-		if id, ok := ast.Unparen(f.X).(*ast.Ident); ok {
+		instBase = ast.Unparen(f.X)
+	}
+	if instBase != nil {
+		if id, ok := instBase.(*ast.Ident); ok {
 			if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
 				sym, sig := fl.resolveFuncRef(id, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
 			}
 		}
-		if sel, ok := ast.Unparen(f.X).(*ast.SelectorExpr); ok {
-			if fn, ok := fl.b.info.Uses[sel.Sel].(*gotypes.Func); ok && fn != nil {
-				sym, sig := fl.resolveFuncRef(sel.Sel, fn)
+		if selExpr, ok := instBase.(*ast.SelectorExpr); ok {
+			if sel, hasSel := fl.b.info.Selections[selExpr]; hasSel {
+				if res, handled := fl.tryLowerMethodSelectorCall(selExpr, sel, funExpr, call); handled {
+					return res
+				}
+			} else if fn, ok := fl.b.info.Uses[selExpr.Sel].(*gotypes.Func); ok && fn != nil {
+				sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
 			}
@@ -128,43 +123,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	// 6. Selector calls: pkg.Func(...), concrete x.Method(...), interface x.Method(...), or T.Method(...).
 	if selExpr, ok := funExpr.(*ast.SelectorExpr); ok {
 		if sel, hasSel := fl.b.info.Selections[selExpr]; hasSel {
-			switch sel.Kind() {
-			case gotypes.MethodVal:
-				fn, indices, isIface := fl.resolveSelectionMethod(sel)
-				sig := fl.substType(fn.Type()).(*gotypes.Signature)
-				if isIface {
-					var recv int
-					if len(indices) > 1 {
-						recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
-					} else {
-						recv = fl.lowerExpr(selExpr.X)
-					}
-					args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-					allArgs := append([]int{recv}, args...)
-					slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
-					resTIDs := fl.sigResultTIDs(sig)
-					res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, call.Pos(), allArgs...)
-					return res
-				}
-				recvVal, recvGoT := fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
-				cVar := fl.isCVariadicFunc(fn)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
-				allArgs := append([]int{recvVal}, args...)
-				sym := fl.resolveMethodCallSym(fn, recvGoT)
-				return fl.emitCallToFuncObj(fn, sym, sig, allArgs, call.Pos())
-
-			case gotypes.MethodExpr:
-				fnVal := fl.lowerMethodExpr(selExpr, sel)
-				sig := fl.substType(fl.exprConcreteType(selExpr)).(*gotypes.Signature)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				resTIDs := fl.sigResultTIDs(sig)
-				if fl.vals[fnVal].op == OpFuncAddr {
-					sym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
-					fl.vals[fnVal].dead = true
-					return fl.emitDirectCall(sym, resTIDs, args, call.Pos())
-				}
-				allArgs := append([]int{fnVal}, args...)
-				res, _ := fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, call.Pos(), allArgs...)
+			if res, handled := fl.tryLowerMethodSelectorCall(selExpr, sel, selExpr, call); handled {
 				return res
 			}
 		} else if fn, ok := fl.b.info.Uses[selExpr.Sel].(*gotypes.Func); ok && fn != nil {
@@ -196,6 +155,49 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	}
 	res, _ := fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, call.Pos(), allArgs...)
 	return res
+}
+
+func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel *gotypes.Selection, exprNode ast.Expr, call *ast.CallExpr) ([]int, bool) {
+	switch sel.Kind() {
+	case gotypes.MethodVal:
+		fn, indices, isIface := fl.resolveSelectionMethod(sel)
+		if isIface {
+			sig := fl.substType(fn.Type()).(*gotypes.Signature)
+			var recv int
+			if len(indices) > 1 {
+				recv, _ = fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
+			} else {
+				recv = fl.lowerExpr(selExpr.X)
+			}
+			args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
+			allArgs := append([]int{recv}, args...)
+			slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+			resTIDs := fl.sigResultTIDs(sig)
+			res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, call.Pos(), allArgs...)
+			return res, true
+		}
+		recvVal, recvGoT := fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())
+		sym, sig := fl.resolveMethodInst(fn, recvGoT, selExpr.Sel)
+		cVar := fl.isCVariadicFunc(fn)
+		args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
+		allArgs := append([]int{recvVal}, args...)
+		return fl.emitCallToFuncObj(fn, sym, sig, allArgs, call.Pos()), true
+
+	case gotypes.MethodExpr:
+		fnVal := fl.lowerMethodExprForExpr(selExpr, sel, exprNode)
+		sig := fl.substType(fl.exprConcreteType(exprNode)).(*gotypes.Signature)
+		args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
+		resTIDs := fl.sigResultTIDs(sig)
+		if fl.vals[fnVal].op == OpFuncAddr {
+			sym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
+			fl.vals[fnVal].dead = true
+			return fl.emitDirectCall(sym, resTIDs, args, call.Pos()), true
+		}
+		allArgs := append([]int{fnVal}, args...)
+		res, _ := fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, call.Pos(), allArgs...)
+		return res, true
+	}
+	return nil, false
 }
 
 func (fl *funcLowerer) isCVariadicFunc(fn *gotypes.Func) bool {

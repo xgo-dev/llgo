@@ -34,6 +34,7 @@ func emitUnboxReceiver(
 	}
 	ptrRecvTID := tIdx.FindOrAddPointerType(recvTID)
 	dataPtr := blk.AddOp(goir.OpIfaceData, ptrRecvTID, ssa.NoValue, 0, 0, 0, ifc.ID())
+	_, curMem = blk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, dataPtr.ID())
 	loaded, nextMem := blk.AddMemOp(goir.OpLoad, curMem.ID(), 0, 0, 0, []goir.TypeID{recvTID}, dataPtr.ID())
 	return loaded[0], nextMem
 }

@@ -131,7 +131,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	callArgs := make([]ssa.ValueID, 0, nActual+ls.paramOffset)
 	var sretSlot ssa.ValueID
 	if ls.hasSRet {
-		sretSlot = fl.preSRetSlot[v.ID()]
+		sretSlot = fl.resolveSRetSlot(v, ls)
 		callArgs = append(callArgs, sretSlot)
 	}
 	for i := range nActual {

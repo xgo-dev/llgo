@@ -323,30 +323,6 @@ func (fl *funcLowerer) resolveFuncRef(id *ast.Ident, fn *gotypes.Func) (sym stri
 	return fl.b.funcSym(fn), fl.substType(fn.Type()).(*gotypes.Signature)
 }
 
-func (fl *funcLowerer) lowerGenericFuncValue(fun ast.Expr, indexNode ast.Expr) int {
-	var id *ast.Ident
-	switch f := ast.Unparen(fun).(type) {
-	case *ast.Ident:
-		id = f
-	case *ast.SelectorExpr:
-		id = f.Sel
-	}
-	if id != nil {
-		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
-			sym, sig := fl.resolveFuncRef(id, fn)
-			sigTID := fl.b.types.lower(sig)
-			return fl.emit(irVal{
-				op:     OpFuncAddr,
-				typeID: sigTID,
-				auxSym: fl.b.internSym(sym),
-				pos:    indexNode.Pos(),
-				slotID: -1,
-			})
-		}
-	}
-	return fl.emitZeroValue(fl.b.types.lower(fl.exprConcreteType(indexNode)))
-}
-
 func (fl *funcLowerer) varAddr(v *gotypes.Var, pos token.Pos) int {
 	if ptr, ok := fl.varPtr[v]; ok {
 		return ptr
@@ -390,7 +366,9 @@ func (fl *funcLowerer) lowerAddr(e ast.Expr) int {
 			return fl.emitGlobalAddr(v)
 		}
 	case *ast.IndexExpr:
-		return fl.lowerIndexAddr(x)
+		if _, isMap := gotypes.Unalias(fl.exprConcreteType(x.X)).Underlying().(*gotypes.Map); !isMap {
+			return fl.lowerIndexAddr(x)
+		}
 	case *ast.CompositeLit:
 		return fl.lowerCompositeLit(x, true)
 	}
