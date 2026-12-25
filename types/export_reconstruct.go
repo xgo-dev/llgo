@@ -702,3 +702,22 @@ func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
 	}
 	return gotypes.NewTuple(vars...), nil
 }
+
+func (re *typeReconstructor) drainNamedUnderlyings() error {
+	for i := 0; i < len(re.pendingNamed); i++ {
+		nd := re.pendingNamed[i]
+		if nd.underDone {
+			continue
+		}
+		nd.underDone = true
+		under, err := re.resolve(nd.uIdx)
+		if err != nil {
+			return err
+		}
+		if _, isNamed := gotypes.Unalias(under).(*gotypes.Named); isNamed {
+			return fmt.Errorf("types: named type %q cannot have named underlying type in export data", nd.tName)
+		}
+		nd.named.SetUnderlying(under)
+	}
+	return nil
+}

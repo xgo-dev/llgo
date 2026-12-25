@@ -170,24 +170,40 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 	})
 	b0 := fn.NewBlock()
 
-	callArgs := make([]lir.ValueID, 0, len(thunkParams))
+	var sretArg lir.ValueID
 	if hasSRet {
-		callArgs = append(callArgs, b0.AddValue(lir.OpParam, e.ptrT, 0, "sret").ID)
+		sretArg = b0.AddValue(lir.OpParam, e.ptrT, 0, "sret").ID
 	}
 	recvPtr := b0.AddValue(lir.OpParam, e.ptrT, int64(paramOffset), "recv").ID
+	explicitArgs := make([]lir.ValueID, 0, len(thunkParams)-(paramOffset+1))
+	for i := paramOffset + 1; i < len(thunkParams); i++ {
+		explicitArgs = append(explicitArgs, b0.AddValue(lir.OpParam, thunkParams[i].TypeID, int64(i), "").ID)
+	}
+
+	// Guard against calling a value-receiver method through a (*T)(nil) interface
+	// value (including zero-sized and >64B value receivers per Go spec).
+	nullPtr := b0.AddValue(lir.OpConstNull, e.ptrT, 0, "").ID
+	isNil := b0.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", recvPtr, nullPtr).ID
+	bTrap := fn.NewBlock()
+	bOK := fn.NewBlock()
+	b0.Set(lir.BlockIf, []lir.ValueID{isNil}, []lir.BlockID{bTrap.BlockID(), bOK.BlockID()})
+	bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.checkNil", recvPtr)
+	bTrap.Set(lir.BlockUnreachable, nil, nil)
+
+	callArgs := make([]lir.ValueID, 0, len(thunkParams))
+	if hasSRet {
+		callArgs = append(callArgs, sretArg)
+	}
 	switch {
 	case isLargeAggregate(recvT):
 		callArgs = append(callArgs, recvPtr)
 	case recvT.Size() == 0:
-		callArgs = append(callArgs, b0.AddValue(lir.OpConstZero, e.lowerSSAType(recvT), 0, "").ID)
+		callArgs = append(callArgs, bOK.AddValue(lir.OpConstZero, e.lowerSSAType(recvT), 0, "").ID)
 	default:
 		recvPhys := e.lowerSSAType(recvT)
-		callArgs = append(callArgs, b0.AddValue(lir.OpLoad, recvPhys, max(recvT.Align(), 1), "", recvPtr).ID)
+		callArgs = append(callArgs, bOK.AddValue(lir.OpLoad, recvPhys, max(recvT.Align(), 1), "", recvPtr).ID)
 	}
-
-	for i := paramOffset + 1; i < len(thunkParams); i++ {
-		callArgs = append(callArgs, b0.AddValue(lir.OpParam, thunkParams[i].TypeID, int64(i), "").ID)
-	}
+	callArgs = append(callArgs, explicitArgs...)
 
 	needCallSig := hasSRet || cc != lir.CCGo
 	for _, p := range calleeParams {
@@ -199,27 +215,27 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 
 	switch len(results) {
 	case 0:
-		cid := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...).ID
+		cid := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
 			fn.SetCallSig(cid, calleeSig)
 		}
-		b0.Set(lir.BlockRet, nil, nil)
+		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
-		rv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...).ID
+		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
 			fn.SetCallSig(rv, calleeSig)
 		}
-		b0.Set(lir.BlockRet, []lir.ValueID{rv}, nil)
+		bOK.Set(lir.BlockRet, []lir.ValueID{rv}, nil)
 	default:
-		tup := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...).ID
+		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
 			fn.SetCallSig(tup, calleeSig)
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", tup).ID
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup).ID
 		}
-		b0.Set(lir.BlockRet, rets, nil)
+		bOK.Set(lir.BlockRet, rets, nil)
 	}
 	return thunkSym
 }

@@ -47,6 +47,18 @@ type Options struct {
 // checked via (*lir.CGU).VerifyAggregateLimit(MaxScalarAggregateBytes).
 const MaxScalarAggregateBytes int64 = 64
 
+// TypelinkRegisterSym returns the canonical symbol name of the package RTTI
+// typelink registration helper emitted by Stage 6 when HasTypelinks(pkg) holds.
+func TypelinkRegisterSym(pkgPath string) string {
+	return reflectdata.TypelinkRegisterSym(pkgPath)
+}
+
+// HasTypelinks reports whether pkg emits at least one RTTI type descriptor that
+// requires typelink registration when reflect is linked.
+func HasTypelinks(pkg *goir.Package) bool {
+	return reflectdata.HasTypelinks(pkg)
+}
+
 // Keep typed references to subpackage contracts explicit for arch_test boundary verification.
 var (
 	_ func(*goir.Package, *lir.CGU, reflectdata.Options) error                             = reflectdata.Lower

@@ -386,21 +386,50 @@ func TestEmitWeakODRLinkage(t *testing.T) {
 		Sig:     lir.FuncSig{Results: []lir.TypeID{i64}},
 	})
 
-	ir, err := llvm.EmitIR(cgu, backend.Options{
-		Target: hostTargetSpec(),
+	linuxSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(linux/amd64): %v", err)
+	}
+	irLinux, err := llvm.EmitIR(cgu, backend.Options{
+		Target: linuxSpec,
 	})
 	if err != nil {
-		t.Fatalf("EmitIR(weak_odr) failed: %v", err)
+		t.Fatalf("EmitIR(weak_odr, linux) failed: %v", err)
 	}
-	assertContainsAll(t, ir,
+	assertContainsAll(t, irLinux,
 		`@"rtti.type.default" = weak_odr constant i64 zeroinitializer, align 8`,
 		`@"rtti.type.hidden" = weak_odr hidden constant i64 zeroinitializer, align 8`,
 		`define weak_odr hidden i64 @"rtti.eq.hidden"()`,
 		`define weak_odr i64 @"rtti.hash.default"()`,
 		`declare hidden i64 @"rtti.eq.decl"()`,
 	)
-	if strings.Contains(ir, "extern_weak") {
-		t.Fatalf("unexpected extern_weak in weak_odr IR:\n%s", ir)
+	if strings.Contains(irLinux, "extern_weak") {
+		t.Fatalf("unexpected extern_weak in weak_odr IR:\n%s", irLinux)
+	}
+
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	irWin, err := llvm.EmitIR(cgu, backend.Options{
+		Target: winSpec,
+	})
+	if err != nil {
+		t.Fatalf("EmitIR(weak_odr, windows) failed: %v", err)
+	}
+	assertContainsAll(t, irWin,
+		`$"rtti.type.default" = comdat any`,
+		`$"rtti.type.hidden" = comdat any`,
+		`$"rtti.eq.hidden" = comdat any`,
+		`$"rtti.hash.default" = comdat any`,
+		`@"rtti.type.default" = weak_odr constant i64 zeroinitializer, comdat, align 8`,
+		`@"rtti.type.hidden" = weak_odr hidden constant i64 zeroinitializer, comdat, align 8`,
+		`define weak_odr hidden i64 @"rtti.eq.hidden"() comdat {`,
+		`define weak_odr i64 @"rtti.hash.default"() comdat {`,
+		`declare hidden i64 @"rtti.eq.decl"()`,
+	)
+	if strings.Contains(irWin, "extern_weak") {
+		t.Fatalf("unexpected extern_weak in windows weak_odr IR:\n%s", irWin)
 	}
 
 	b, err := llvm.New(llvm.Config{})
@@ -414,7 +443,7 @@ func TestEmitWeakODRLinkage(t *testing.T) {
 			OptLevel:   backend.OptO2,
 			EmitObject: true,
 		}); err != nil {
-			t.Fatalf("clang rejected weak_odr IR: %v\n--- IR ---\n%s", err, ir)
+			t.Fatalf("clang rejected weak_odr IR: %v\n--- IR ---\n%s", err, irLinux)
 		}
 	}
 }

@@ -113,6 +113,9 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteString(escapeLLVMString(g.Section))
 		e.out.WriteByte('"')
 	}
+	if e.rt.isCOFF && needsCOFFComdat(g.Linkage) {
+		e.out.WriteString(", comdat")
+	}
 
 	align := int64(g.Align)
 	if align == 0 {

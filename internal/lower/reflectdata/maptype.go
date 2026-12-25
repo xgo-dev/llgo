@@ -191,14 +191,16 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 		Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
 		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
 	})
+	strText := "[]" + formatGoTypeString(elem, nil)
 	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeSlice))
 	b.writeABITypeHeader(
 		3*ws, ws, typeHash32(desc),
 		0, uint8(ws), uint8(ws), goirToABIKind[goir.TypeSlice],
-		"", gcSym, "[]"+formatGoTypeString(elem, nil), false,
+		"", gcSym, strText, false,
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	b.finish(sym, e.symVis())
+	e.recordEmittedTypeSym(sym, strText)
 	return sym
 }
 
@@ -207,7 +209,7 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 // *T did not appear in T's defining package's GoIR types, so cross-package
 // reflect.TypeOf(&T{}).NumMethod() / reflect.PointerTo(reflect.TypeOf(T{}))
 // observe T's promoted value-receiver method table.
-func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []concreteMethod) string {
+func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []concreteMethod, linkage lir.Linkage) string {
 	desc := "*" + e.typeDesc(elem)
 	sym := "rtti.type." + keyFromHintDesc(goir.TypePointer.String(), desc)
 	if e.seenGlobals[sym] {
@@ -237,15 +239,17 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 		kind |= abiKindDirectIface
 	}
 
+	strText := "*" + formatGoTypeString(elem, nil)
 	b := newTypeDescBuilder(e, fixedEnd)
 	b.writeABITypeHeader(
 		ws, ws, typeHash32(desc),
 		tflag, uint8(ws), uint8(ws), kind,
-		e.ensureRegularMemEqFuncVal(ws), gcSym, "*"+formatGoTypeString(elem, nil), false,
+		e.ensureRegularMemEqFuncVal(ws), gcSym, strText, isTypeNameExported(elem),
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff)
-	b.finishWithLinkage(sym, lir.LinkWeakODR, e.symVis())
+	b.finishWithLinkage(sym, linkage, e.symVis())
+	e.recordEmittedTypeSym(sym, strText)
 	return sym
 }
 
@@ -310,11 +314,12 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 
 	kindEnd := e.kindDescriptorSize(goir.TypeFunc)
 	fixedEnd := kindEnd + int64(len(params)+len(results))*ws
+	strText := formatGoFuncString(params, results, fnSig.IsVariadic(), nil)
 	b := newTypeDescBuilder(e, fixedEnd)
 	b.writeABITypeHeader(
 		size, ptrData, typeHash32(desc),
 		tflag, uint8(size), uint8(size), kind,
-		"", gcSym, formatGoFuncString(params, results, fnSig.IsVariadic(), nil), false,
+		"", gcSym, strText, false,
 	)
 	inCount := uint16(len(params))
 	outCount := uint16(len(results))
@@ -333,5 +338,6 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 		pos += ws
 	}
 	b.finish(sym, e.symVis())
+	e.recordEmittedTypeSym(sym, strText)
 	return sym
 }

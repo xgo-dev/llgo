@@ -502,6 +502,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	}
 	if sk == goir.TypeSlice && dk == goir.TypeArray {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
+		fl.registerBaseOf(bPtr, src)
 		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
 		if arrLen := dstT.ArrayLen(); arrLen > 0 {
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
@@ -520,11 +521,11 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		}
 		if isLargeAggregate(dstT) {
 			slot := fl.preBoxSlot[v.ID()]
+			if slot == ssa.NoValue {
+				slot = fl.emitHeapTempAlloc(fl.curBlk, dstT, v)
+			}
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, dstT.Size(), "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(dstT.Align(), 1), "", slot, bPtr, sz)
-			if dstT.HasPointers() {
-				fl.registerGCRoot(slot, dstT.ID())
-			}
 			fl.bindSingleOrTuple(v, slot)
 			return nil
 		}

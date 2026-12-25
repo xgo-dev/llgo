@@ -427,16 +427,6 @@ func rtIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
 	*(*ifaceWord)(dst) = ifaceWord{tab: tab, data: ef.data}
 }
 
-//go:linkname reflectliteResolveNameOff internal/reflectlite.resolveNameOff
-func reflectliteResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(ptrInModule, off)
-}
-
-//go:linkname reflectliteResolveTypeOff internal/reflectlite.resolveTypeOff
-func reflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
 //go:linkname reflectliteChanlen internal/reflectlite.chanlen
 func reflectliteChanlen(p unsafe.Pointer) int { return chanlen(p) }
 
@@ -450,30 +440,6 @@ func reflectliteTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmo
 func reflectliteIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
 	rtIfaceE2I(t, src, dst)
 }
-
-//go:linkname reflectResolveNameOff reflect.resolveNameOff
-func reflectResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(ptrInModule, off)
-}
-
-//go:linkname reflectResolveTypeOff reflect.resolveTypeOff
-func reflectResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
-//go:linkname reflectResolveTextOff reflect.resolveTextOff
-func reflectResolveTextOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
-//go:linkname reflectAddReflectOff reflect.addReflectOff
-func reflectAddReflectOff(ptr unsafe.Pointer) int32 { return rtReflectAddOff(ptr) }
-
-//go:linkname reflectTypelinks reflect.typelinks
-func reflectTypelinks() ([]unsafe.Pointer, [][]int32) { return nil, nil }
-
-//go:linkname reflectCompiledTypelinks reflect.compiledTypelinks
-func reflectCompiledTypelinks() ([]unsafe.Pointer, [][]unsafe.Pointer) { return nil, nil }
 
 //go:linkname reflectUnsafeNew reflect.unsafe_New
 func reflectUnsafeNew(t *_type) unsafe.Pointer { return mapsNewobject(t) }

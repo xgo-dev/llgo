@@ -97,7 +97,7 @@ Orchestrated by [internal/opt/compile.go](../../internal/opt/compile.go) using a
    - Routes non-escaping large buffers (`io.Copy` 32 KiB) to **Per-G LIFO Data Side-Stack (`dstack`)**;
    - Routes small non-escaping maps to **stack-allocated SwissMap**;
    - Tags `FlagNoScan` and computes exact `NoCapture` parameter masks (`ParamAttr`).
-5. **Single `internal/prove` (Poset-Based BCE + `NilCheck` Elimination)**: Uses `fn.DomTree()` and `fn.Loops()` induction variables (mirroring `cmd/compile/internal/ssa/prove.go` and `poset.go`) to prove bounds/subslice checks and non-nil invariants across post-inline code.
+5. **Single `internal/opt/prove` (Poset-Based BCE + `NilCheck` Elimination)**: Uses `fn.DomTree()` and `fn.Loops()` induction variables (mirroring `cmd/compile/internal/ssa/prove.go` and `poset.go`) to prove bounds/subslice checks and non-nil invariants across post-inline code (including tagging provably non-nil `OpLoad`, `OpStore`, `OpIfaceCall`, and `OpCallIndirect` with `FlagNonNil`).
 6. **`CombineBytes` + `ClosureOpt` + `CWrapCoalesce` + Zero-Sized Interface Elision**:
    - `CombineBytes`: merges byte loads/stores into wide loads + bswap;
    - `ClosureOpt`: eliminates non-escaping closure allocations, elides zero-sized interface boxing, and **hoists provably read-only closure `.env` field loads out of loops to block 0**;

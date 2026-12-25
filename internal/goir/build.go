@@ -94,6 +94,7 @@ func BuildPackage(
 		funcDecls:          make(map[*gotypes.Func]*ast.FuncDecl),
 		funcPolicy:         make(map[*gotypes.Func]FuncPolicy),
 		varExprs:           make(map[*gotypes.Var]ast.Expr),
+		varEmbeds:          make(map[*gotypes.Var][]string),
 		staticInitVars:     make(map[*gotypes.Var]bool),
 		funcSyms:           make(map[*gotypes.Func]string),
 		globalSyms:         make(map[*gotypes.Var]string),
@@ -192,6 +193,7 @@ type pkgBuilder struct {
 	genericDecls map[*gotypes.Func]*ast.FuncDecl
 
 	varExprs        map[*gotypes.Var]ast.Expr
+	varEmbeds       map[*gotypes.Var][]string
 	staticInitVars  map[*gotypes.Var]bool
 	staticInitCount int
 	varOrder        []*gotypes.Var
@@ -246,7 +248,9 @@ func (b *pkgBuilder) build() error {
 	}
 
 	// 2. Register package-level globals (and //go:embed blobs) with exact static initializers.
-	b.registerGlobals()
+	if err := b.registerGlobals(); err != nil {
+		return err
+	}
 
 	// 3. Lower non-generic package functions and methods: defined bodies first so
 	// same-package bodyless //go:linkname aliases never shadow a local definition.
@@ -427,20 +431,11 @@ func (b *pkgBuilder) indexDeclarations() {
 						}
 						b.varOrder = append(b.varOrder, v)
 					}
-					// Register any //go:embed payloads attached to this ValueSpec.
-					embedIdx := 0
+					// Record any //go:embed directives attached to this ValueSpec.
 					for _, dr := range dirByNode[vs] {
 						if dr.Kind == directive.KindGoEmbed && len(vs.Names) == 1 {
 							if v, ok := b.info.Defs[vs.Names[0]].(*gotypes.Var); ok && v != nil {
-								gSym := b.globalSym(v)
-								for _, pat := range dr.Patterns {
-									eb := EmbedBlob{Sym: fmt.Sprintf("%s$embed%d", gSym, embedIdx), Name: pat}
-									embedIdx++
-									if data, ok := b.cfg.EmbedFiles[pat]; ok {
-										eb.SetData(data)
-									}
-									b.pkg.AddEmbed(eb)
-								}
+								b.varEmbeds[v] = append(b.varEmbeds[v], dr.Patterns...)
 							}
 						}
 					}

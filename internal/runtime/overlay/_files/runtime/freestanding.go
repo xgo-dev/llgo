@@ -23,6 +23,8 @@ type errorString string
 func (e errorString) RuntimeError() {}
 func (e errorString) Error() string { return "runtime error: " + string(e) }
 
+func rtRegisterTypelinks(node unsafe.Pointer) { _ = node }
+
 func rtRuntimeErrorPanic(msg string) {
 	gopanic(errorString(msg))
 }

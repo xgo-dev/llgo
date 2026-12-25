@@ -42,11 +42,22 @@ func (b *pkgBuilder) instantiatedFuncSym(orig *gotypes.Func, targs []gotypes.Typ
 			recvT = ptr.Elem()
 		}
 		base := canonicalNamedBase(recvT, b.localNamedScope)
-		instRecv := base + "[" + strings.Join(argStrs, ",") + "]"
+		nRecv := sig.RecvTypeParams().Len()
+		if nRecv > len(argStrs) {
+			nRecv = len(argStrs)
+		}
+		instRecv := base
+		if nRecv > 0 {
+			instRecv += "[" + strings.Join(argStrs[:nRecv], ",") + "]"
+		}
 		if isPtr {
 			instRecv = "*" + instRecv
 		}
-		return "(" + instRecv + ")." + orig.Name()
+		sym := "(" + instRecv + ")." + orig.Name()
+		if nRecv < len(argStrs) {
+			sym += "[" + strings.Join(argStrs[nRecv:], ",") + "]"
+		}
+		return sym
 	}
 	base := canonicalFuncSym(orig)
 	return base + "[" + strings.Join(argStrs, ",") + "]"
@@ -109,7 +120,11 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 		case gotypes.SendOnly:
 			return "chan<- " + canonicalTypeName(x.Elem(), localNames)
 		default:
-			return "chan " + canonicalTypeName(x.Elem(), localNames)
+			elem := canonicalTypeName(x.Elem(), localNames)
+			if strings.HasPrefix(elem, "<-") {
+				return "chan (" + elem + ")"
+			}
+			return "chan " + elem
 		}
 	case *gotypes.Signature:
 		return canonicalSigString(x, localNames)

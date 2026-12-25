@@ -674,38 +674,24 @@ func (re *typeReconstructor) resolveTypeParamPlaceholder(idx uint32) (*gotypes.T
 }
 
 func (re *typeReconstructor) drainUnderlyingsAndConstraints() error {
-	for {
-		progressed := false
-		for i := 0; i < len(re.pendingNamed); i++ {
-			nd := re.pendingNamed[i]
-			if nd.underDone {
-				continue
-			}
-			nd.underDone = true
-			progressed = true
-			under, err := re.resolve(nd.uIdx)
-			if err != nil {
-				return err
-			}
-			if _, isNamed := gotypes.Unalias(under).(*gotypes.Named); isNamed {
-				return fmt.Errorf("types: named type %q cannot have named underlying type in export data", nd.tName)
-			}
-			nd.named.SetUnderlying(under)
-		}
-		for len(re.pendingConstraints) > 0 {
-			pc := re.pendingConstraints[0]
-			re.pendingConstraints = re.pendingConstraints[1:]
-			progressed = true
-			ct, err := re.resolve(pc.cIdx)
-			if err != nil {
-				return err
-			}
-			pc.tp.SetConstraint(ct)
-		}
-		if !progressed {
-			return nil
-		}
+	if err := re.drainNamedUnderlyings(); err != nil {
+		return err
 	}
+	for len(re.pendingConstraints) > 0 {
+		pc := re.pendingConstraints[0]
+		re.pendingConstraints = re.pendingConstraints[1:]
+		ct, err := re.resolve(pc.cIdx)
+		if err != nil {
+			return err
+		}
+		// Populate any newly discovered Named underlyings (such as unexported
+		// named interface constraints) before SetConstraint calls t.iface().
+		if err := re.drainNamedUnderlyings(); err != nil {
+			return err
+		}
+		pc.tp.SetConstraint(ct)
+	}
+	return nil
 }
 
 func (re *typeReconstructor) drainPending() error {

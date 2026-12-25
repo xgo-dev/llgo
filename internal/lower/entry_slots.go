@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -144,6 +145,11 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 	return out
 }
 
+// maxStackSlotBytes caps entry-block OpStackAlloc sizes so giant aggregates
+// (e.g. [128<<20]byte in nilptr2.go) do not overflow fixed OS thread stacks
+// in the function prologue before reaching runtime nil/bounds checks.
+const maxStackSlotBytes int64 = 64 << 10
+
 func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID) error {
 	allocSlot := func(size int64, name string) ssa.ValueID {
 		if size <= 0 {
@@ -187,21 +193,23 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				fl.deferByGoIRVal[v.ID()] = idx
 			case goir.OpAlloc:
 				allocT := fl.allocElemType(v)
-				slot := allocSlot(max(allocT.Size(), 1), fmt.Sprintf("local_%d", v.ID()))
-				fl.preAllocSlot[v.ID()] = slot
-				if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
-					fl.registerStackRange(slot, 0, allocT)
+				if allocT.Size() <= maxStackSlotBytes {
+					slot := allocSlot(max(allocT.Size(), 1), fmt.Sprintf("local_%d", v.ID()))
+					fl.preAllocSlot[v.ID()] = slot
+					if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
+						fl.registerStackRange(slot, 0, allocT)
+					}
 				}
 			case goir.OpLoad, goir.OpConstZero, goir.OpUndef:
 				resTypes := fl.dataResultTypes(v)
-				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) {
+				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
 					slot := allocSlot(resTypes[0].Size(), fmt.Sprintf("agg_%d", v.ID()))
 					fl.preAllocSlot[v.ID()] = slot
 					fl.registerStackRange(slot, 0, resTypes[0])
 				}
 			case goir.OpTypeAssert:
 				resTypes := fl.dataResultTypes(v)
-				if len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) {
+				if len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
 					slot := allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("assert_%d", v.ID()))
 					fl.preAllocSlot[v.ID()] = slot
 					fl.registerStackRange(slot, 0, resTypes[0])
@@ -226,14 +234,16 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 							}
 						}
 						if hasLargeRet {
-							sretSlot := allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
-							if ls.sretAlign > 1 {
-								fl.lirFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
-							}
-							fl.preSRetSlot[v.ID()] = sretSlot
-							for ri, rt := range resTypes {
-								if isLargeAggregate(rt) {
-									fl.registerStackRange(sretSlot, ls.sretResultOffset[ri], rt)
+							if ls.sretSize <= maxStackSlotBytes {
+								sretSlot := allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
+								if ls.sretAlign > 1 {
+									fl.lirFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
+								}
+								fl.preSRetSlot[v.ID()] = sretSlot
+								for ri, rt := range resTypes {
+									if isLargeAggregate(rt) {
+										fl.registerStackRange(sretSlot, ls.sretResultOffset[ri], rt)
+									}
 								}
 							}
 						} else {
@@ -275,7 +285,13 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				if v.NumArgs() >= 1 {
 					dt := v.Arg(0).Type()
 					if !isSingleGoPtrKind(dt) {
-						if v.HasFlag(goir.FlagDStack) || isLargeAggregate(dt) {
+						if isLargeAggregate(dt) {
+							if v.HasFlag(goir.FlagDStack) && dt.Size() <= maxStackSlotBytes {
+								slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
+								fl.preBoxSlot[v.ID()] = slot
+								fl.registerStackRange(slot, 0, dt)
+							}
+						} else if v.HasFlag(goir.FlagDStack) {
 							slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
 							fl.preBoxSlot[v.ID()] = slot
 							fl.registerStackRange(slot, 0, dt)
@@ -358,7 +374,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						}
 						fl.preWordSlot[v.ID()] = sharedWord
 					}
-					if sk == goir.TypeSlice && dk == goir.TypeArray && isLargeAggregate(dstT) {
+					if sk == goir.TypeSlice && dk == goir.TypeArray && isLargeAggregate(dstT) && dstT.Size() <= maxStackSlotBytes {
 						slot := allocSlot(max(dstT.Size(), 1), fmt.Sprintf("s2a_%d", v.ID()))
 						fl.preBoxSlot[v.ID()] = slot
 						fl.registerStackRange(slot, 0, dstT)
@@ -400,6 +416,12 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 		fl.ehSlot = allocSlot(64, "eh_slot")
 		for i := range fl.defers {
 			for ai, at := range fl.defers[i].argTypes {
+				if at.Size() > maxStackSlotBytes {
+					slot := allocSlot(fl.tl.addrSize, fmt.Sprintf("defer_%d_arg%d_ptr", i, ai))
+					fl.defers[i].argSlots[ai] = slot
+					fl.registerRawStackRange(slot, 0, fl.pl.internSinglePtrRTTI())
+					continue
+				}
 				slot := allocSlot(max(at.Size(), 1), fmt.Sprintf("defer_%d_arg%d", i, ai))
 				fl.defers[i].argSlots[ai] = slot
 				fl.registerStackRange(slot, 0, at)
@@ -517,4 +539,65 @@ func (fl *funcLowerer) computeNoInBounds(rpo []ssa.BlockID) {
 		}
 	}
 	fl.goNoInBounds = tainted
+}
+
+// emitHeapTempAlloc allocates a zeroed GC-managed buffer for an oversized
+// aggregate (> maxStackSlotBytes) at the point of use rather than on the stack.
+func (fl *funcLowerer) emitHeapTempAlloc(blk ssa.BlockID, elemT goir.Type, src goir.Value) ssa.ValueID {
+	szVal := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, max(elemT.Size(), 1), "")
+	var callID ssa.ValueID
+	if !elemT.HasPointers() {
+		callID = fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
+	} else {
+		rttiSym := reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT)
+		rttiPtr := fl.lirFn.AddValue(blk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
+		callID = fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
+	}
+	fl.setValDebug(callID, src)
+	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+	fl.markSafepoint(callID, nil)
+	fl.meta.rootInput.GCRoots[callID] = true
+	return callID
+}
+
+// resolveSRetSlot returns the preallocated stack sret slot for v or allocates
+// a GC-managed heap buffer when the sret return frame exceeds maxStackSlotBytes.
+func (fl *funcLowerer) resolveSRetSlot(v goir.Value, ls loweredSig) ssa.ValueID {
+	if slot := fl.preSRetSlot[v.ID()]; slot != ssa.NoValue {
+		return slot
+	}
+	resTypes := fl.dataResultTypes(v)
+	if len(resTypes) == 1 {
+		return fl.emitHeapTempAlloc(fl.curBlk, resTypes[0], v)
+	}
+	rttiSym := fl.pl.internMultiSRetRTTI(resTypes, ls.sretResultOffset, ls.sretSize)
+	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, max(ls.sretSize, 1), "")
+	var callID ssa.ValueID
+	if rttiSym == "" {
+		callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
+	} else {
+		rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
+		callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
+	}
+	fl.setValDebug(callID, v)
+	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+	fl.markSafepoint(callID, nil)
+	fl.meta.rootInput.GCRoots[callID] = true
+	return callID
+}
+
+// emitNilCheckPtr guards ptr against nil, invoking runtime.checkNil on the trap
+// path (wrapped in BlockInvoke when fl.hasDefer so defers/recover unwind cleanly).
+func (fl *funcLowerer) emitNilCheckPtr(ptr ssa.ValueID, src goir.Value) {
+	if fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit() {
+		return
+	}
+	nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", ptr, nilPtr)
+	bTrap := fl.lirFn.AddBlock()
+	bOK := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
+	pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", nilPtr)
+	fl.finishPanicBlock(bTrap, pCall, src)
+	fl.curBlk = bOK
 }

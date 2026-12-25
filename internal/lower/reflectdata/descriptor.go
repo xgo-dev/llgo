@@ -331,6 +331,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	ws, cs := e.wordSize, e.abiTypeSize
 	nameText := formatGoTypeString(t, nil)
+	e.recordEmittedTypeSym(sym, nameText)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -407,8 +408,21 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	var ptrToThisSym string
 	if pt, ok := e.ptrToType[t.ID()]; ok {
 		ptrToThisSym = e.typeSym(pt)
-	} else if isAuthoritativeMethods && t.Kind() != goir.TypePointer && t.Name() != "" {
-		ptrToThisSym = e.emitSyntheticPtrTypeWithMethods(t, methods)
+	} else if t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface &&
+		(isAuthoritativeMethods || !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata) {
+		var ptrMethods []concreteMethod
+		if mk := typeMethodSetKey(t); mk != "" {
+			ptrMethods = e.methodsByTy["*"+mk]
+		} else if len(methods) > 0 {
+			ptrMethods = methods
+		}
+		if len(ptrMethods) > 0 {
+			ptrLinkage := lir.LinkOnceODR
+			if isAuthoritativeMethods {
+				ptrLinkage = lir.LinkWeakODR
+			}
+			ptrToThisSym = e.emitSyntheticPtrTypeWithMethods(t, ptrMethods, ptrLinkage)
+		}
 	}
 
 	b := newTypeDescBuilder(e, fixedEnd)

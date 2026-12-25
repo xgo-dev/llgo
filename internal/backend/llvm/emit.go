@@ -109,6 +109,14 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 	e.out.WriteString(escapeLLVMString(rt.triple))
 	e.out.WriteString("\"\n")
 
+	// Windows COFF requires explicit COMDAT groups (`$sym = comdat any`) on
+	// linkonce_odr / weak_odr globals and functions so lld-link / link.exe
+	// deduplicates ODR symbols (RTTI descriptors, Eq/Hash helpers, thunks,
+	// generic instantiations) across object files.
+	if e.rt.isCOFF {
+		e.emitCOFFComdats()
+	}
+
 	// Globals.
 	if len(cgu.Globals) > 0 {
 		e.out.WriteByte('\n')
@@ -549,6 +557,44 @@ func formatZeroVal(kind lir.PhysKind) string {
 		return "null"
 	default:
 		return "zeroinitializer"
+	}
+}
+
+func needsCOFFComdat(l lir.Linkage) bool {
+	return l == lir.LinkOnceODR || l == lir.LinkWeakODR
+}
+
+func quoteComdat(sym string) string {
+	if isSimpleIdent(sym) {
+		return "$" + sym
+	}
+	return `$"` + escapeLLVMString(sym) + `"`
+}
+
+func (e *emitter) emitCOFFComdats() {
+	seen := make(map[string]bool)
+	var syms []string
+	for i := range e.cgu.Globals {
+		g := &e.cgu.Globals[i]
+		if !g.ExternDecl && needsCOFFComdat(g.Linkage) && !seen[g.Sym] {
+			seen[g.Sym] = true
+			syms = append(syms, g.Sym)
+		}
+	}
+	for _, fn := range e.cgu.Funcs {
+		if fn.NumBlocks() > 0 && needsCOFFComdat(fn.Spec.Linkage) && !seen[fn.Spec.Sym] {
+			seen[fn.Spec.Sym] = true
+			syms = append(syms, fn.Spec.Sym)
+		}
+	}
+	if len(syms) == 0 {
+		return
+	}
+	slices.Sort(syms)
+	e.out.WriteByte('\n')
+	for _, sym := range syms {
+		e.out.WriteString(quoteComdat(sym))
+		e.out.WriteString(" = comdat any\n")
 	}
 }
 

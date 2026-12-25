@@ -71,11 +71,20 @@ func TestReflectdataGoSyntaxTypeNamesAndPkgPath(t *testing.T) {
 	genTypeID := pkg.AddStructType("example.com/fmtstr.Box[int]", []goir.FieldDesc{
 		{Name: "V", TypeID: intT},
 	})
+	genCrossPkgID := pkg.AddStructType("example.com/fmtstr.Future[example.com/sub.Item]", []goir.FieldDesc{
+		{Name: "V", TypeID: intT},
+	})
+	genNestedPtrID := pkg.AddStructType("example.com/fmtstr.Future[*example.com/fmtstr.Tuple[error]]", []goir.FieldDesc{
+		{Name: "V", TypeID: intT},
+	})
 	mapID := pkg.AddMapType(strT, ptrPersonID)
 	chBothID := pkg.AddChanType(intT, 3)
 	chRecvID := pkg.AddChanType(intT, 1)
 	chSendID := pkg.AddChanType(intT, 2)
 	chOfRecvID := pkg.AddChanType(chRecvID, 3)
+	namedRecvChID := pkg.DeclareNamedType("example.com/fmtstr.MyRecvChan")
+	pkg.CompleteChanType(namedRecvChID, intT, 1)
+	chOfNamedRecvID := pkg.AddChanType(namedRecvChID, 3)
 
 	errSig := pkg.AddFuncType(nil, []goir.TypeID{strT}, directive.CallConvGo, false)
 	errIfaceID := pkg.AddInterfaceType("error", []goir.MethodDesc{{Name: "Error", SigID: errSig}})
@@ -139,11 +148,14 @@ func TestReflectdataGoSyntaxTypeNamesAndPkgPath(t *testing.T) {
 		{"*unexported", ptrUnexportedID, "*fmtstr.hidden", false, "", cs + ws, false},
 		{"*unsafe.Pointer", ptrUnsafeID, "*unsafe.Pointer", false, "", cs + ws, true},
 		{"generic Box[int]", genTypeID, "fmtstr.Box[int]", true, "example.com/fmtstr", cs + 4*ws, true},
+		{"generic Future[sub.Item]", genCrossPkgID, "fmtstr.Future[example.com/sub.Item]", true, "example.com/fmtstr", cs + 4*ws, true},
+		{"generic Future[*Tuple[error]]", genNestedPtrID, "fmtstr.Future[*example.com/fmtstr.Tuple[error]]", true, "example.com/fmtstr", cs + 4*ws, true},
 		{"map", mapID, "map[string]*binary.Person", false, "", cs, false},
 		{"chan int", chBothID, "chan int", false, "", cs + 2*ws, false},
 		{"<-chan int", chRecvID, "<-chan int", false, "", cs + 2*ws, false},
 		{"chan<- int", chSendID, "chan<- int", false, "", cs + 2*ws, false},
 		{"chan (<-chan int)", chOfRecvID, "chan (<-chan int)", false, "", cs + 2*ws, false},
+		{"chan named recv", chOfNamedRecvID, "chan fmtstr.MyRecvChan", false, "", cs + 2*ws, false},
 		{"error", errIfaceID, "error", true, "", cs + 4*ws, false},
 		{"empty iface", emptyIfaceID, "interface {}", false, "", cs + 4*ws, false},
 		{"anon iface", anonIfaceID, "interface { Foo(int) (string, error); fmtstr.bar() }", false, "", cs + 4*ws, false},

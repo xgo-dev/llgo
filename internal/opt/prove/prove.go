@@ -46,8 +46,9 @@ func Run(pkg *goir.Package, opts Options) error {
 }
 
 func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
-	// O(1) feature fast-skip: functions without checks or memory/index ops skip DomTree/Loops zero-clone.
-	if !fn.HasFeature(goir.FeatHasCheckOrMem) {
+	// O(1) feature fast-skip: functions without checks, memory/index ops, or
+	// nil-checked indirect/interface calls skip DomTree/Loops zero-clone.
+	if !fn.HasFeature(goir.FeatHasCheckOrMem | goir.FeatHasIfaceCall | goir.FeatHasIndirectCall) {
 		return nil
 	}
 
@@ -64,7 +65,8 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 		for vi := range b.NumValues() {
 			switch fn.Value(b.ValueID(vi)).Op() {
 			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
-				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex:
+				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex,
+				goir.OpIfaceCall, goir.OpCallIndirect:
 				interesting = true
 			}
 			if interesting {
@@ -129,16 +131,27 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 
 			switch v.Op() {
 			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpGlobalAddr, goir.OpFuncAddr,
-				goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure, goir.OpMakeIface:
+				goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure:
 				ft.markNonNil(vid)
+
+			case goir.OpMakeIface:
+				// Boxing a concrete value always produces a non-nil interface descriptor;
+				// interface-to-interface conversion preserves nil unless src is proven non-nil.
+				if v.NumArgs() >= 1 && (v.Arg(0).Type().Kind() != goir.TypeInterface || ft.isNonNil(v.ArgID(0))) {
+					ft.markNonNil(vid)
+				}
 
 			case goir.OpSelectN:
 				if v.NumArgs() == 1 && !v.IsMemory() {
 					src := v.Arg(0)
 					switch src.Op() {
 					case goir.OpAlloc, goir.OpHeapAlloc, goir.OpMapMake, goir.OpChanMake,
-						goir.OpMakeClosure, goir.OpMakeIface:
+						goir.OpMakeClosure:
 						if v.AuxInt() == 0 {
+							ft.markNonNil(vid)
+						}
+					case goir.OpMakeIface:
+						if v.AuxInt() == 0 && ft.isNonNil(src.ID()) {
 							ft.markNonNil(vid)
 						}
 					}
@@ -274,6 +287,20 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 					} else {
 						// Dereferencing ptr proves it non-nil for all dominated uses.
 						ft.markNonNil(ptr)
+					}
+				}
+
+			case goir.OpIfaceCall, goir.OpCallIndirect:
+				if v.NumArgs() >= 1 && !v.HasFlag(goir.FlagDirectCall) {
+					callee := v.ArgID(0)
+					if ft.isNonNil(callee) {
+						if !v.HasFlag(goir.FlagNonNil) {
+							addFlags[vid] |= goir.FlagNonNil
+						}
+					} else {
+						// Executing a non-direct interface/closure call traps on nil,
+						// proving callee non-nil for all dominated uses.
+						ft.markNonNil(callee)
 					}
 				}
 

@@ -172,3 +172,65 @@ func Use() int {
 		t.Fatalf("appPkg.GenericPackages() missing example.com/lib: %v", allGPs)
 	}
 }
+
+func TestExportDataRecursiveGenericMethodNoStackOverflow(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libPkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/genmethlib", map[string]string{
+		"list.go": `package genmethlib
+
+type List[E any] struct {
+	Head E
+	Tail *List[E]
+}
+
+func (l List[E]) Apply[P any](f func(E) P) List[P] {
+	var out List[P]
+	out.Head = f(l.Head)
+	if l.Tail != nil {
+		t := l.Tail.Apply(f)
+		out.Tail = &t
+	}
+	return out
+}
+
+type intConstraint interface {
+	~int | ~int64 | ~uint16
+}
+
+type RandLike struct{}
+
+func (r *RandLike) N[Int intConstraint](n Int) Int { return n }
+
+func MakeInts() List[int] {
+	return List[int]{Head: 1}
+}
+`,
+	})
+	if err != nil {
+		t.Fatalf("check genmethlib: %v (diags: %v)", err, libPkg.Diagnostics())
+	}
+	data := libPkg.ExportData()
+	if len(data) == 0 {
+		t.Fatal("empty export data for recursive generic method package")
+	}
+
+	imp := ImporterFromExportData(map[string][]byte{"example.com/genmethlib": data}, nil)
+	appPkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, imp, "example.com/genmethapp", map[string]string{
+		"app.go": `package genmethapp
+
+import "example.com/genmethlib"
+
+func Use() (genmethlib.List[int64], uint16) {
+	xs := genmethlib.MakeInts()
+	var r genmethlib.RandLike
+	return xs.Apply(func(x int) int64 { return int64(x + 1) }), r.N(uint16(7))
+}
+`,
+	})
+	if err != nil {
+		t.Fatalf("check genmethapp via export data: %v (diags: %v)", err, appPkg.Diagnostics())
+	}
+}

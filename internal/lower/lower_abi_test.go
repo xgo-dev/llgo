@@ -611,8 +611,9 @@ func TestLowerShadowGCEdgeCases(t *testing.T) {
 		if err := verifyLIRShadowFrameBalance(f, nil); err != nil {
 			t.Fatalf("Everything shadow balance failed: %v", err)
 		}
-		if countCallSym(f, "runtime.checkBounds") != 0 || countCallSym(f, "runtime.checkNil") != 0 {
-			t.Fatal("FlagInBounds/FlagNonNil checks should be elided")
+		if countCallSym(f, "runtime.checkBounds") != 0 || countCallSym(f, "runtime.checkNil") != 2 {
+			t.Fatalf("expected 0 checkBounds and 2 checkNil (OpIfaceCall + OpCallIndirect; FlagNonNil OpNilCheck elided), got %d/%d",
+				countCallSym(f, "runtime.checkBounds"), countCallSym(f, "runtime.checkNil"))
 		}
 		if countCallSym(f, "runtime.coroAllocFrame") != 1 || countCallSym(f, "runtime.coroSuspend") != 1 {
 			t.Fatal("expected coroAllocFrame and coroSuspend calls")

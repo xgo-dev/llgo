@@ -129,14 +129,17 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 	e.out.WriteByte(')')
 
+	if attrID >= 0 {
+		e.out.WriteString(" #")
+		e.out.WriteString(strconv.Itoa(attrID))
+	}
 	if sec := e.funcSection(fn.Spec.Section); sec != "" {
 		e.out.WriteString(" section \"")
 		e.out.WriteString(escapeLLVMString(sec))
 		e.out.WriteByte('"')
 	}
-	if attrID >= 0 {
-		e.out.WriteString(" #")
-		e.out.WriteString(strconv.Itoa(attrID))
+	if e.rt.isCOFF && needsCOFFComdat(fn.Spec.Linkage) {
+		e.out.WriteString(" comdat")
 	}
 	if fs.hasEH {
 		e.registerPersonality(fs.personality)

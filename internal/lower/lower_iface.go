@@ -84,8 +84,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 		argVal := fl.getVal(v.ArgID(0))
 		if isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
-		} else {
-			boxSlot := fl.preBoxSlot[v.ID()]
+		} else if boxSlot, hasSlot := fl.preBoxSlot[v.ID()]; hasSlot {
 			if isLargeAggregate(argGo.Type()) {
 				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
 				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal, sz)
@@ -104,6 +103,11 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				}
 				fl.markSafepoint(dataPtr, ka)
 			}
+		} else {
+			// Large aggregate boxing: argVal is already a pointer to the value.
+			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, argVal)
+			fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(dataPtr, nil)
 		}
 	}
 
@@ -276,7 +280,10 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			return data
 		}
 		if isLargeAggregate(targetT) {
-			slot := fl.preAllocSlot[v.ID()]
+			slot, ok := fl.preAllocSlot[v.ID()]
+			if !ok {
+				slot = fl.emitHeapTempAlloc(blk, targetT, v)
+			}
 			sz := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, targetT.Size(), "")
 			_ = fl.lirFn.AddValue(blk, lir.OpMemmove, fl.tl.voidT, max(targetT.Align(), 1), "", slot, data, sz)
 			return slot
@@ -300,10 +307,14 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 
 		var missVal ssa.ValueID
 		if isLargeAggregate(targetT) {
-			slot := fl.preAllocSlot[v.ID()]
-			zByte := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.i8T, 0, "")
-			sz := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.wordT, targetT.Size(), "")
-			_ = fl.lirFn.AddValue(bMiss, lir.OpMemset, fl.tl.voidT, max(targetT.Align(), 1), "", slot, zByte, sz)
+			slot, ok := fl.preAllocSlot[v.ID()]
+			if !ok {
+				slot = fl.emitHeapTempAlloc(bMiss, targetT, v)
+			} else {
+				zByte := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.i8T, 0, "")
+				sz := fl.lirFn.AddValue(bMiss, lir.OpConstInt, fl.tl.wordT, targetT.Size(), "")
+				_ = fl.lirFn.AddValue(bMiss, lir.OpMemset, fl.tl.voidT, max(targetT.Align(), 1), "", slot, zByte, sz)
+			}
 			missVal = slot
 		} else {
 			missVal = fl.lirFn.AddValue(bMiss, lir.OpConstZero, dstPhys, 0, "")
@@ -313,7 +324,12 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		fl.curBlk = bMerge
 		var merged ssa.ValueID
 		if isLargeAggregate(targetT) {
-			merged = fl.preAllocSlot[v.ID()]
+			if slot, ok := fl.preAllocSlot[v.ID()]; ok {
+				merged = slot
+			} else {
+				merged = fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.ptrT, 0, "", hitVal, missVal)
+				fl.meta.rootInput.GCRoots[merged] = true
+			}
 		} else {
 			merged = fl.lirFn.AddValue(bMerge, lir.OpPhi, dstPhys, 0, "", hitVal, missVal)
 			if targetT.HasPointers() {
@@ -344,6 +360,9 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	itab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
 	recv := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
 	fl.registerBaseOf(recv, ifc)
+	if !v.HasFlag(goir.FlagNonNil) {
+		fl.emitNilCheckPtr(itab, v)
+	}
 	methodIdx := int64(0)
 	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface && ifcT.NumMethods() > 1 {
 		want := v.SymName()
@@ -377,7 +396,7 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	rawArgs := make([]ssa.ValueID, 0, v.NumArgs()+ls.paramOffset)
 	var sretSlot ssa.ValueID
 	if ls.hasSRet {
-		sretSlot = fl.preSRetSlot[v.ID()]
+		sretSlot = fl.resolveSRetSlot(v, ls)
 		rawArgs = append(rawArgs, sretSlot)
 	}
 	rawArgs = append(rawArgs, recv)
