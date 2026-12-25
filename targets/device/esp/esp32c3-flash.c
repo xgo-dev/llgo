@@ -59,6 +59,46 @@ unsigned int llgoRiscv32Cycle(void) {
     return last;
 }
 
+/* CPU clock: the ROM bootloader leaves the C3 at 160 MHz (PLL 480 / 3).
+ * Halve it to 80 MHz at boot (PLL 480 / 6) to cut core power on the XIP
+ * target. Continuing from the same 480 MHz PLL keeps every bus and
+ * peripheral frequency the firmware already depends on:
+ *   - APB/AHB stay fixed at 80 MHz whenever the CPU is PLL-sourced
+ *     (clk_hal_ahb_get_freq_hz: CLK_LL_AHB_MAX_FREQ_MHZ = 80), so UART /
+ *     USB-Serial-JTAG baud, SPI flash XIP timing and GPTimer rates do
+ *     not change; I2C runs from XTAL (40 MHz) regardless.
+ *   - SYSTIMER ticks from XTAL, so all llgo time conversions and sleep
+ *     deadlines are unaffected.
+ * The only CPU-sensitive ROM state is the ticks-per-microsecond variable
+ * behind ets_delay_us / ets_get_cpu_frequency; update it through the ROM
+ * entry (0x40000588, ets_update_cpu_frequency from esp32c3.rom.ld) exactly
+ * as IDF's rtc_clk_cpu_freq_to_pll_mhz does, so ROM delays and the
+ * llgoTimeTicksPerUs calibration stay in real microseconds.
+ * Guard: only switch when the bootloader actually left us on the 480 MHz
+ * PLL at CPUPERIOD_SEL=1 (160 MHz); any other configuration is left alone. */
+#define C3_SYSTEM_CPU_PER_CONF  0x600C0008u /* SYSTEM_CPU_PER_CONF_REG */
+#define C3_SYSTEM_SYSCLK_CONF   0x600C0058u /* SYSTEM_SYSCLK_CONF_REG */
+#define C3_ROM_ETS_UPDATE_CPU_FREQ 0x40000588u
+
+__attribute__((constructor)) static void esp32c3_flash_boot_cpu_80mhz(void) {
+    volatile unsigned int *per = (volatile unsigned int *)C3_SYSTEM_CPU_PER_CONF;
+    volatile unsigned int *sysclk = (volatile unsigned int *)C3_SYSTEM_SYSCLK_CONF;
+    unsigned int p = *per;
+    unsigned int sc = *sysclk;
+    if (((sc >> 10) & 3u) != 1u) { /* SOC_CLK_SEL: 1 = PLL */
+        return;
+    }
+    if ((p & 4u) == 0u) { /* PLL_FREQ_SEL: 1 = 480 MHz */
+        return;
+    }
+    if ((p & 3u) != 1u) { /* CPUPERIOD_SEL: 1 = 160 MHz */
+        return;
+    }
+    *per = p & ~3u; /* CPUPERIOD_SEL = 0 -> 80 MHz */
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    ((void (*)(unsigned int))C3_ROM_ETS_UPDATE_CPU_FREQ)(80u);
+}
+
 /* hexstr2bin for the net80211 blob: on the C3 the ROM carries no such
  * helper (it is not in any esp32c3 ROM ld script) and the vendor build
  * satisfies the blob's reference from the wpa_supplicant source copy
