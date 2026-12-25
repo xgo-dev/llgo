@@ -16,132 +16,140 @@ var (
 )
 
 const (
-	planCodecVersion uint32 = 7
-	maxCodecItems           = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
+	planCodecVersion   uint32 = 8
+	maxCodecItems             = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
+	maxCodecStringByte        = 64 << 20
 )
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
-// a compact, versioned binary representation suitable for cross-process
-// on-disk PlanCache persistence.
+// a compact, versioned binary representation with a deduplicated string table
+// suitable for cross-process on-disk PlanCache persistence.
 func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	if p == nil {
 		return nil, errors.New("ipa: cannot marshal nil ProgramFacts")
 	}
 
 	var w binWriter
-	w.raw(planCodecMagic[:])
-	w.u32(planCodecVersion)
-	w.bool(p.hasCCallback)
-	w.bool(p.closedTypeDomain)
+	w.init()
 
-	// ProgramCaps.
-	w.bool(p.caps.UsesReflect)
-	w.bool(p.caps.UsesMethodMetadata)
-	w.bool(p.caps.UsesDynamicIfaceAssert)
-	w.bool(p.caps.UnboundedDynamicIfaceAssert)
-	w.bool(p.caps.PluginHostOpenWorld)
-	w.bool(p.caps.NeedsTypeLinks)
-	w.bool(p.caps.UsesStructOf)
-	w.bool(p.caps.UsesDirectTypeLinks)
-	w.bool(p.caps.UsesReflectTypeSynth)
+	var hdrFlags uint16
+	if p.hasCCallback {
+		hdrFlags |= 1 << 0
+	}
+	if p.closedTypeDomain {
+		hdrFlags |= 1 << 1
+	}
+	if p.caps.UsesReflect {
+		hdrFlags |= 1 << 2
+	}
+	if p.caps.UsesMethodMetadata {
+		hdrFlags |= 1 << 3
+	}
+	if p.caps.UsesDynamicIfaceAssert {
+		hdrFlags |= 1 << 4
+	}
+	if p.caps.UnboundedDynamicIfaceAssert {
+		hdrFlags |= 1 << 5
+	}
+	if p.caps.PluginHostOpenWorld {
+		hdrFlags |= 1 << 6
+	}
+	if p.caps.NeedsTypeLinks {
+		hdrFlags |= 1 << 7
+	}
+	if p.caps.UsesStructOf {
+		hdrFlags |= 1 << 8
+	}
+	if p.caps.UsesDirectTypeLinks {
+		hdrFlags |= 1 << 9
+	}
+	if p.caps.UsesReflectTypeSynth {
+		hdrFlags |= 1 << 10
+	}
+	w.uvar(uint64(hdrFlags))
 	w.u8(uint8(p.caps.RuntimeInitFlags))
 
-	// visibleTypes (sorted slice).
-	visTypes := slices.Sorted(maps.Keys(p.visibleTypes))
-	if err := w.strSlice(visTypes); err != nil {
-		return nil, err
-	}
+	w.strSlice(slices.Sorted(maps.Keys(p.visibleTypes)))
+	w.strSlice(p.liveMethodNames)
 
-	// liveMethodNames (sorted slice when !NeedsAllMethodTables()).
-	if err := w.strSlice(p.liveMethodNames); err != nil {
-		return nil, err
-	}
-
-	// packages (sorted by key).
 	pkgKeys := slices.Sorted(maps.Keys(p.packages))
-	if err := w.count(len(pkgKeys)); err != nil {
-		return nil, err
-	}
+	w.count(len(pkgKeys))
 	for _, k := range pkgKeys {
 		pf := p.packages[k]
-		if err := w.str(k); err != nil {
-			return nil, err
+		w.str(k)
+		var pfFlags uint8
+		if pf.Reachable {
+			pfFlags |= 1 << 0
 		}
-		w.bool(pf.Reachable)
-		w.bool(pf.ReachableInit)
-		w.bool(pf.InitPure)
-		w.bool(pf.KeepAllSafeStd)
-		if err := w.count(len(pf.PrunedInitStmts)); err != nil {
-			return nil, err
+		if pf.ReachableInit {
+			pfFlags |= 1 << 1
 		}
+		if pf.InitPure {
+			pfFlags |= 1 << 2
+		}
+		if pf.KeepAllSafeStd {
+			pfFlags |= 1 << 3
+		}
+		w.u8(pfFlags)
+		w.count(len(pf.PrunedInitStmts))
 		for _, idx := range pf.PrunedInitStmts {
-			w.u32(idx)
+			w.uvar(uint64(idx))
 		}
-		if err := w.strSlice(pf.InitCalls); err != nil {
-			return nil, err
-		}
+		w.strSlice(pf.InitCalls)
 	}
 
-	// funcs (sorted by key).
 	fnKeys := slices.Sorted(maps.Keys(p.funcs))
-	if err := w.count(len(fnKeys)); err != nil {
-		return nil, err
-	}
+	w.count(len(fnKeys))
 	for _, k := range fnKeys {
 		ff := p.funcs[k]
-		if err := w.str(k); err != nil {
-			return nil, err
+		w.str(k)
+		var ffFlags uint8
+		if ff.reachable {
+			ffFlags |= 1 << 0
 		}
-		w.bool(ff.reachable)
-		w.bool(ff.maySuspend)
-		w.bool(ff.maySafepoint)
-		w.bool(ff.mayPanic)
-		w.bool(ff.noNormalSafepoint)
-		if err := w.escapeSummary(ff.escape); err != nil {
-			return nil, err
+		if ff.maySuspend {
+			ffFlags |= 1 << 1
 		}
+		if ff.maySafepoint {
+			ffFlags |= 1 << 2
+		}
+		if ff.mayPanic {
+			ffFlags |= 1 << 3
+		}
+		if ff.noNormalSafepoint {
+			ffFlags |= 1 << 4
+		}
+		w.u8(ffFlags)
+		w.escapeSummary(ff.escape)
 	}
 
-	// ifaceSlots (sorted by key).
 	slotKeys := slices.Sorted(maps.Keys(p.ifaceSlots))
-	if err := w.count(len(slotKeys)); err != nil {
-		return nil, err
-	}
+	w.count(len(slotKeys))
 	for _, k := range slotKeys {
 		sf := p.ifaceSlots[k]
-		if err := w.str(k); err != nil {
-			return nil, err
-		}
-		if err := w.str(sf.monoTarget); err != nil {
-			return nil, err
-		}
-		w.bool(sf.hasBi)
+		w.str(k)
+		w.str(sf.monoTarget)
+		var sfFlags uint8
 		if sf.hasBi {
-			if err := w.str(sf.biTargets[0]); err != nil {
-				return nil, err
-			}
-			if err := w.str(sf.biTargets[1]); err != nil {
-				return nil, err
-			}
+			sfFlags |= 1 << 0
 		}
-		w.bool(sf.noSuspend)
-		w.bool(sf.noPanic)
-		if err := w.escapeSummary(sf.escape); err != nil {
-			return nil, err
+		if sf.noSuspend {
+			sfFlags |= 1 << 1
 		}
+		if sf.noPanic {
+			sfFlags |= 1 << 2
+		}
+		w.u8(sfFlags)
+		if sf.hasBi {
+			w.str(sf.biTargets[0])
+			w.str(sf.biTargets[1])
+		}
+		w.escapeSummary(sf.escape)
 	}
 
-	// funcSigNoSuspend and funcSigNoPanic.
-	noSuspSigs := slices.Sorted(maps.Keys(p.funcSigNoSuspend))
-	if err := w.strSlice(noSuspSigs); err != nil {
-		return nil, err
-	}
-	noPanicSigs := slices.Sorted(maps.Keys(p.funcSigNoPanic))
-	if err := w.strSlice(noPanicSigs); err != nil {
-		return nil, err
-	}
+	w.strSlice(slices.Sorted(maps.Keys(p.funcSigNoSuspend)))
+	w.strSlice(slices.Sorted(maps.Keys(p.funcSigNoPanic)))
 
-	// factoryMethods (sorted by CallSym, then SlotKey).
 	fkList := make([]FactoryKey, 0, len(p.factoryMethods))
 	for k := range p.factoryMethods {
 		fkList = append(fkList, k)
@@ -152,58 +160,37 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		}
 		return cmp.Compare(a.SlotKey, b.SlotKey)
 	})
-	if err := w.count(len(fkList)); err != nil {
-		return nil, err
-	}
+	w.count(len(fkList))
 	for _, k := range fkList {
-		if err := w.str(k.CallSym); err != nil {
-			return nil, err
-		}
-		if err := w.str(k.SlotKey); err != nil {
-			return nil, err
-		}
-		if err := w.str(p.factoryMethods[k]); err != nil {
-			return nil, err
-		}
+		w.str(k.CallSym)
+		w.str(k.SlotKey)
+		w.str(p.factoryMethods[k])
 	}
 
-	// inlineSummaries (sorted by key).
 	inlKeys := slices.Sorted(maps.Keys(p.inlineSummaries))
-	if err := w.count(len(inlKeys)); err != nil {
-		return nil, err
-	}
+	w.count(len(inlKeys))
 	for _, k := range inlKeys {
-		fs := p.inlineSummaries[k]
-		if err := w.str(k); err != nil {
-			return nil, err
-		}
-		if err := w.funcSummary(fs); err != nil {
-			return nil, err
-		}
+		w.str(k)
+		w.funcSummary(p.inlineSummaries[k])
 	}
 
-	// pkgSliceHash (sorted by key).
 	shKeys := slices.Sorted(maps.Keys(p.pkgSliceHash))
-	if err := w.count(len(shKeys)); err != nil {
-		return nil, err
-	}
+	w.count(len(shKeys))
 	for _, k := range shKeys {
 		h := p.pkgSliceHash[k]
-		if err := w.str(k); err != nil {
-			return nil, err
-		}
+		w.str(k)
 		w.raw(h[:])
 	}
 
-	return w.buf, nil
+	return w.finish()
 }
 
 // UnmarshalProgramFacts decodes a serialized ProgramFacts snapshot produced by
 // MarshalBinary into a frozen read-only ProgramFacts.
 func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	r := binReader{buf: data}
-	magic, err := r.take(len(planCodecMagic))
-	if err != nil {
+	magic := r.take(len(planCodecMagic))
+	if r.err != nil {
 		return nil, fmt.Errorf("%w: truncated header", errCorruptPlan)
 	}
 	for i := range planCodecMagic {
@@ -211,268 +198,176 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 			return nil, fmt.Errorf("%w: bad magic", errCorruptPlan)
 		}
 	}
-	ver, err := r.u32()
-	if err != nil || ver != planCodecVersion {
+	ver := r.u32()
+	if r.err != nil || ver != planCodecVersion {
 		return nil, fmt.Errorf("%w: unsupported version %d", errCorruptPlan, ver)
+	}
+	r.readStringTable()
+	if r.err != nil {
+		return nil, r.err
 	}
 
 	p := &ProgramFacts{}
-	if p.hasCCallback, err = r.bool(); err != nil {
-		return nil, err
+	hdrFlags := r.uvar()
+	if r.err == nil && hdrFlags & ^uint64(0x7ff) != 0 {
+		r.failf("invalid header flags 0x%x", hdrFlags)
 	}
-	if p.closedTypeDomain, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesReflect, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesMethodMetadata, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesDynamicIfaceAssert, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UnboundedDynamicIfaceAssert, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.PluginHostOpenWorld, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.NeedsTypeLinks, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesStructOf, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesDirectTypeLinks, err = r.bool(); err != nil {
-		return nil, err
-	}
-	if p.caps.UsesReflectTypeSynth, err = r.bool(); err != nil {
-		return nil, err
-	}
-	rtFlags, err := r.u8()
-	if err != nil {
-		return nil, err
-	}
-	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(rtFlags)
+	p.hasCCallback = hdrFlags&(1<<0) != 0
+	p.closedTypeDomain = hdrFlags&(1<<1) != 0
+	p.caps.UsesReflect = hdrFlags&(1<<2) != 0
+	p.caps.UsesMethodMetadata = hdrFlags&(1<<3) != 0
+	p.caps.UsesDynamicIfaceAssert = hdrFlags&(1<<4) != 0
+	p.caps.UnboundedDynamicIfaceAssert = hdrFlags&(1<<5) != 0
+	p.caps.PluginHostOpenWorld = hdrFlags&(1<<6) != 0
+	p.caps.NeedsTypeLinks = hdrFlags&(1<<7) != 0
+	p.caps.UsesStructOf = hdrFlags&(1<<8) != 0
+	p.caps.UsesDirectTypeLinks = hdrFlags&(1<<9) != 0
+	p.caps.UsesReflectTypeSynth = hdrFlags&(1<<10) != 0
+	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(r.u8())
 
-	visTypes, err := r.strSlice()
-	if err != nil {
-		return nil, err
-	}
-	if len(visTypes) > 0 {
+	if visTypes := r.strSlice(); len(visTypes) > 0 {
 		p.visibleTypes = make(map[string]bool, len(visTypes))
 		for _, tk := range visTypes {
 			p.visibleTypes[tk] = true
 		}
 	}
-
-	if p.liveMethodNames, err = r.strSlice(); err != nil {
-		return nil, err
-	}
+	p.liveMethodNames = r.strSlice()
 	if len(p.liveMethodNames) > 0 {
 		p.liveMethodNamesHash = computeLiveMethodNamesHash(p.liveMethodNames)
 	}
 
-	// packages (each entry >= 4B key len + 4 bools + 4B stmts len + 4B calls len = 16B).
-	nPkgs, err := r.countMinBytes(16)
-	if err != nil {
-		return nil, err
-	}
-	p.packages = make(map[string]PkgFacts, nPkgs)
-	for range nPkgs {
-		k, err := r.str()
-		if err != nil {
-			return nil, err
-		}
-		var pf PkgFacts
-		if pf.Reachable, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if pf.ReachableInit, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if pf.InitPure, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if pf.KeepAllSafeStd, err = r.bool(); err != nil {
-			return nil, err
-		}
-		nStmts, err := r.countMinBytes(4)
-		if err != nil {
-			return nil, err
-		}
-		if nStmts > 0 {
-			pf.PrunedInitStmts = make([]uint32, nStmts)
-			for i := range nStmts {
-				if pf.PrunedInitStmts[i], err = r.u32(); err != nil {
-					return nil, err
+	if nPkgs := r.countMinBytes(4); r.err == nil {
+		p.packages = make(map[string]PkgFacts, nPkgs)
+		for range nPkgs {
+			k := r.str()
+			pfFlags := r.u8()
+			if r.err == nil && pfFlags & ^uint8(0x0f) != 0 {
+				r.failf("invalid PkgFacts flags 0x%x", pfFlags)
+			}
+			pf := PkgFacts{
+				Reachable:      pfFlags&(1<<0) != 0,
+				ReachableInit:  pfFlags&(1<<1) != 0,
+				InitPure:       pfFlags&(1<<2) != 0,
+				KeepAllSafeStd: pfFlags&(1<<3) != 0,
+			}
+			if nStmts := r.countMinBytes(1); r.err == nil && nStmts > 0 {
+				pf.PrunedInitStmts = make([]uint32, nStmts)
+				for i := range nStmts {
+					v := r.uvar()
+					if r.err == nil && v > 0xffffffff {
+						r.failf("stmt index %d overflows uint32", v)
+					}
+					pf.PrunedInitStmts[i] = uint32(v)
 				}
 			}
-		}
-		if pf.InitCalls, err = r.strSlice(); err != nil {
-			return nil, err
-		}
-		p.packages[k] = pf
-	}
-
-	// funcs (each entry >= 4B key + 5 bools + 37B escapeSummary = 46B).
-	nFuncs, err := r.countMinBytes(46)
-	if err != nil {
-		return nil, err
-	}
-	p.funcs = make(map[string]FuncFacts, nFuncs)
-	for range nFuncs {
-		k, err := r.str()
-		if err != nil {
-			return nil, err
-		}
-		var ff FuncFacts
-		if ff.reachable, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if ff.maySuspend, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if ff.maySafepoint, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if ff.mayPanic, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if ff.noNormalSafepoint, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if ff.escape, err = r.escapeSummary(); err != nil {
-			return nil, err
-		}
-		p.funcs[k] = ff
-	}
-
-	// ifaceSlots (each entry >= 4B key + 4B mono + 3 bools + 37B escape = 48B).
-	nSlots, err := r.countMinBytes(48)
-	if err != nil {
-		return nil, err
-	}
-	p.ifaceSlots = make(map[string]IfaceSlotFacts, nSlots)
-	for range nSlots {
-		k, err := r.str()
-		if err != nil {
-			return nil, err
-		}
-		var sf IfaceSlotFacts
-		if sf.monoTarget, err = r.str(); err != nil {
-			return nil, err
-		}
-		if sf.hasBi, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if sf.hasBi {
-			if sf.biTargets[0], err = r.str(); err != nil {
-				return nil, err
+			pf.InitCalls = r.strSlice()
+			if r.err != nil {
+				break
 			}
-			if sf.biTargets[1], err = r.str(); err != nil {
-				return nil, err
-			}
+			p.packages[k] = pf
 		}
-		if sf.noSuspend, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if sf.noPanic, err = r.bool(); err != nil {
-			return nil, err
-		}
-		if sf.escape, err = r.escapeSummary(); err != nil {
-			return nil, err
-		}
-		p.ifaceSlots[k] = sf
 	}
 
-	// funcSigNoSuspend and funcSigNoPanic.
-	noSuspSigs, err := r.strSlice()
-	if err != nil {
-		return nil, err
+	if nFuncs := r.countMinBytes(3); r.err == nil {
+		p.funcs = make(map[string]FuncFacts, nFuncs)
+		for range nFuncs {
+			k := r.str()
+			ffFlags := r.u8()
+			if r.err == nil && ffFlags & ^uint8(0x1f) != 0 {
+				r.failf("invalid FuncFacts flags 0x%x", ffFlags)
+			}
+			ff := FuncFacts{
+				reachable:         ffFlags&(1<<0) != 0,
+				maySuspend:        ffFlags&(1<<1) != 0,
+				maySafepoint:      ffFlags&(1<<2) != 0,
+				mayPanic:          ffFlags&(1<<3) != 0,
+				noNormalSafepoint: ffFlags&(1<<4) != 0,
+				escape:            r.escapeSummary(),
+			}
+			if r.err != nil {
+				break
+			}
+			p.funcs[k] = ff
+		}
 	}
-	if len(noSuspSigs) > 0 {
+
+	if nSlots := r.countMinBytes(4); r.err == nil {
+		p.ifaceSlots = make(map[string]IfaceSlotFacts, nSlots)
+		for range nSlots {
+			k := r.str()
+			sf := IfaceSlotFacts{monoTarget: r.str()}
+			sfFlags := r.u8()
+			if r.err == nil && sfFlags & ^uint8(0x07) != 0 {
+				r.failf("invalid IfaceSlotFacts flags 0x%x", sfFlags)
+			}
+			sf.hasBi = sfFlags&(1<<0) != 0
+			sf.noSuspend = sfFlags&(1<<1) != 0
+			sf.noPanic = sfFlags&(1<<2) != 0
+			if sf.hasBi {
+				sf.biTargets[0] = r.str()
+				sf.biTargets[1] = r.str()
+			}
+			sf.escape = r.escapeSummary()
+			if r.err != nil {
+				break
+			}
+			p.ifaceSlots[k] = sf
+		}
+	}
+
+	if noSuspSigs := r.strSlice(); len(noSuspSigs) > 0 {
 		p.funcSigNoSuspend = make(map[string]bool, len(noSuspSigs))
 		for _, sk := range noSuspSigs {
 			p.funcSigNoSuspend[sk] = true
 		}
 	}
-	noPanicSigs, err := r.strSlice()
-	if err != nil {
-		return nil, err
-	}
-	if len(noPanicSigs) > 0 {
+	if noPanicSigs := r.strSlice(); len(noPanicSigs) > 0 {
 		p.funcSigNoPanic = make(map[string]bool, len(noPanicSigs))
 		for _, sk := range noPanicSigs {
 			p.funcSigNoPanic[sk] = true
 		}
 	}
 
-	// factoryMethods (each entry >= 3 * 4B string lengths = 12B).
-	nFact, err := r.countMinBytes(12)
-	if err != nil {
-		return nil, err
-	}
-	if nFact > 0 {
+	if nFact := r.countMinBytes(3); r.err == nil && nFact > 0 {
 		p.factoryMethods = make(map[FactoryKey]string, nFact)
 		for range nFact {
-			callSym, err := r.str()
-			if err != nil {
-				return nil, err
-			}
-			slotKey, err := r.str()
-			if err != nil {
-				return nil, err
-			}
-			target, err := r.str()
-			if err != nil {
-				return nil, err
+			callSym, slotKey, target := r.str(), r.str(), r.str()
+			if r.err != nil {
+				break
 			}
 			p.factoryMethods[FactoryKey{CallSym: callSym, SlotKey: slotKey}] = target
 		}
 	}
 
-	// inlineSummaries (each entry >= 4B key + 110B funcSummary = 114B).
-	nInl, err := r.countMinBytes(114)
-	if err != nil {
-		return nil, err
-	}
-	if nInl > 0 {
+	if nInl := r.countMinBytes(15); r.err == nil && nInl > 0 {
 		p.inlineSummaries = make(map[string]goir.FuncSummary, nInl)
 		for range nInl {
-			k, err := r.str()
-			if err != nil {
-				return nil, err
-			}
-			fs, err := r.funcSummary()
-			if err != nil {
-				return nil, err
+			k := r.str()
+			fs := r.funcSummary()
+			if r.err != nil {
+				break
 			}
 			p.inlineSummaries[k] = fs
 		}
 	}
 
-	// pkgSliceHash (each entry >= 4B key + 32B hash = 36B).
-	nSH, err := r.countMinBytes(36)
-	if err != nil {
-		return nil, err
-	}
-	p.pkgSliceHash = make(map[string][32]byte, nSH)
-	for range nSH {
-		k, err := r.str()
-		if err != nil {
-			return nil, err
+	if nSH := r.countMinBytes(33); r.err == nil {
+		p.pkgSliceHash = make(map[string][32]byte, nSH)
+		for range nSH {
+			k := r.str()
+			raw := r.take(32)
+			if r.err != nil {
+				break
+			}
+			var h [32]byte
+			copy(h[:], raw)
+			p.pkgSliceHash[k] = h
 		}
-		raw, err := r.take(32)
-		if err != nil {
-			return nil, err
-		}
-		var h [32]byte
-		copy(h[:], raw)
-		p.pkgSliceHash[k] = h
 	}
 
+	if r.err != nil {
+		return nil, r.err
+	}
 	if r.pos != len(r.buf) {
 		return nil, fmt.Errorf("%w: trailing bytes (%d)", errCorruptPlan, len(r.buf)-r.pos)
 	}

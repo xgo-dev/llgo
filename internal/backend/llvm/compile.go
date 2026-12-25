@@ -7,10 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 )
+
+const cc1OutSentinel = "__LLGO_CC1_OUT_SENTINEL__"
 
 func optLevelFlag(level backend.OptLevel) (string, error) {
 	switch level {
@@ -87,6 +91,19 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	return args, nil
 }
 
+func (b *Backend) canUseDirectCC1(opts backend.Options) bool {
+	if runtime.GOOS == "windows" || b.clangPath == "" || len(b.extraArgs) > 0 {
+		return false
+	}
+	if opts.Race || opts.ASan {
+		return false
+	}
+	if pgo := strings.TrimSpace(opts.LLVMPGO); pgo != "" && pgo != "off" {
+		return false
+	}
+	return true
+}
+
 func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backend.Options) (obj []byte, bc []byte, err error) {
 	if b.clangPath == "" {
 		return nil, nil, errors.New("llvm: clang toolchain not found (set Config.ClangPath or install clang on PATH)")
@@ -106,12 +123,10 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 	}
 	defer os.RemoveAll(tmpDir)
 
+	allowCC1 := b.canUseDirectCC1(opts)
 	if opts.EmitObject {
 		outPath := filepath.Join(tmpDir, "out.o")
-		args := make([]string, 0, len(baseArgs)+4)
-		args = append(args, baseArgs...)
-		args = append(args, "-c", "-o", outPath, "-")
-		if err := b.runClang(args, irText); err != nil {
+		if err := b.compileArtifact(baseArgs, false, outPath, irText, allowCC1); err != nil {
 			return nil, nil, err
 		}
 		obj, err = os.ReadFile(outPath)
@@ -122,10 +137,7 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 
 	if opts.EmitBitcode {
 		outPath := filepath.Join(tmpDir, "out.bc")
-		args := make([]string, 0, len(baseArgs)+5)
-		args = append(args, baseArgs...)
-		args = append(args, "-c", "-emit-llvm", "-o", outPath, "-")
-		if err := b.runClang(args, irText); err != nil {
+		if err := b.compileArtifact(baseArgs, true, outPath, irText, allowCC1); err != nil {
 			return nil, nil, err
 		}
 		bc, err = os.ReadFile(outPath)
@@ -137,8 +149,267 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 	return obj, bc, nil
 }
 
-func (b *Backend) runClang(args []string, irText string) error {
-	cmd := exec.Command(b.clangPath, args...)
+func driverArgsForArtifact(baseArgs []string, emitBitcode bool, outPath string) []string {
+	args := make([]string, 0, len(baseArgs)+5)
+	args = append(args, baseArgs...)
+	args = append(args, "-c")
+	if emitBitcode {
+		args = append(args, "-emit-llvm")
+	}
+	args = append(args, "-o", outPath, "-")
+	return args
+}
+
+func cc1CacheKey(baseArgs []string, emitBitcode bool) string {
+	mode := "obj"
+	if emitBitcode {
+		mode = "bc"
+	}
+	return mode + "\x00" + strings.Join(baseArgs, "\x00")
+}
+
+func (b *Backend) compileArtifact(baseArgs []string, emitBitcode bool, outPath, irText string, allowCC1 bool) error {
+	if allowCC1 {
+		if tmpl, ok := b.lookupOrProbeCC1(baseArgs, emitBitcode); ok && tmpl.Valid {
+			args := instantiateCC1Args(tmpl, outPath)
+			err := b.runCommand(tmpl.Exe, args, irText)
+			if err == nil {
+				return nil
+			}
+			// If the cached -cc1 executable disappeared on disk, invalidate and fall back.
+			if errors.Is(err, os.ErrNotExist) {
+				b.invalidateCC1(cc1CacheKey(baseArgs, emitBitcode))
+			} else {
+				return err
+			}
+		}
+	}
+	return b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, emitBitcode, outPath), irText)
+}
+
+func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
+	args := slices.Clone(tmpl.Args)
+	args[tmpl.OutIdx] = outPath
+	if tmpl.DebugDirIdx >= 0 || tmpl.CovDirIdx >= 0 {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			if tmpl.DebugDirIdx >= 0 {
+				args[tmpl.DebugDirIdx] = "-fdebug-compilation-dir=" + wd
+			}
+			if tmpl.CovDirIdx >= 0 {
+				args[tmpl.CovDirIdx] = "-fcoverage-compilation-dir=" + wd
+			}
+		}
+	}
+	return args
+}
+
+func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode bool) (cc1Template, bool) {
+	key := cc1CacheKey(baseArgs, emitBitcode)
+	b.cc1Mu.Lock()
+	if tmpl, ok := b.cc1Cache[key]; ok {
+		b.cc1Mu.Unlock()
+		return tmpl, true
+	}
+	if b.closed.Load() || b.cc1Probing[key] {
+		b.cc1Mu.Unlock()
+		return cc1Template{}, false
+	}
+	if b.cc1Probing == nil {
+		b.cc1Probing = make(map[string]bool)
+	}
+	b.cc1Probing[key] = true
+
+	// On Apple clang (/usr/bin/clang xcrun shim), direct -cc1 cuts per-CGU
+	// launch overhead in half (~9ms saved), so probe synchronously once.
+	// On integrated-cc1 toolchains (e.g. Homebrew LLVM 22), probe in the
+	// background so single-CGU or first-wave calls pay zero probe latency.
+	if b.clangIsApple {
+		b.cc1Mu.Unlock()
+		tmpl := b.probeCC1Template(baseArgs, emitBitcode)
+		b.storeCC1Template(key, tmpl)
+		return tmpl, true
+	}
+
+	b.probeWG.Add(1)
+	b.cc1Mu.Unlock()
+	baseCopy := slices.Clone(baseArgs)
+	go func() {
+		defer b.probeWG.Done()
+		tmpl := b.probeCC1Template(baseCopy, emitBitcode)
+		b.storeCC1Template(key, tmpl)
+	}()
+	return cc1Template{}, false
+}
+
+func (b *Backend) storeCC1Template(key string, tmpl cc1Template) {
+	b.cc1Mu.Lock()
+	if b.cc1Cache == nil {
+		b.cc1Cache = make(map[string]cc1Template)
+	}
+	b.cc1Cache[key] = tmpl
+	delete(b.cc1Probing, key)
+	var snapshot map[string]cc1Template
+	if b.clangIDValid && tmpl.Valid {
+		snapshot = cloneCC1Map(b.cc1Cache)
+	}
+	b.cc1Mu.Unlock()
+
+	if snapshot != nil {
+		rec := clangProbeRecord{
+			Identity: b.clangID,
+			Version:  b.clangVersion,
+			CC1:      snapshot,
+		}
+		memClangProbeMu.Lock()
+		memClangProbes[b.clangID] = rec
+		memClangProbeMu.Unlock()
+		saveDiskClangProbe(rec)
+	}
+}
+
+func (b *Backend) invalidateCC1(key string) {
+	b.cc1Mu.Lock()
+	delete(b.cc1Cache, key)
+	b.cc1Mu.Unlock()
+}
+
+func (b *Backend) probeCC1Template(baseArgs []string, emitBitcode bool) cc1Template {
+	probeArgs := make([]string, 0, len(baseArgs)+6)
+	probeArgs = append(probeArgs, "-###")
+	probeArgs = append(probeArgs, driverArgsForArtifact(baseArgs, emitBitcode, cc1OutSentinel)...)
+	cmd := exec.Command(b.clangPath, probeArgs...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return cc1Template{}
+	}
+	tmpl, ok := parseCC1ProbeOutput(stderr.String(), os.TempDir())
+	if !ok {
+		return cc1Template{}
+	}
+	if st, err := os.Stat(tmpl.Exe); err != nil || st.IsDir() {
+		return cc1Template{}
+	}
+	return tmpl
+}
+
+// parseCC1ProbeOutput parses `clang -###` stderr and extracts a reusable
+// single-command `-cc1` template when it is safe to bypass the clang driver.
+func parseCC1ProbeOutput(stderr, hostTmpDir string) (cc1Template, bool) {
+	var cmds [][]string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, `"`) {
+			continue
+		}
+		argv, ok := splitQuotedCommandLine(trimmed)
+		if !ok || len(argv) == 0 {
+			return cc1Template{}, false
+		}
+		cmds = append(cmds, argv)
+	}
+	if len(cmds) != 1 {
+		return cc1Template{}, false
+	}
+	argv := cmds[0]
+	if len(argv) < 5 || argv[1] != "-cc1" {
+		return cc1Template{}, false
+	}
+	cleanTmp := ""
+	if hostTmpDir != "" {
+		cleanTmp = filepath.Clean(hostTmpDir)
+	}
+	args := argv[1:]
+	outIdx := -1
+	debugDirIdx := -1
+	covDirIdx := -1
+	sawXIR := false
+	sawStdin := false
+	for i, a := range args {
+		if a == cc1OutSentinel {
+			if outIdx >= 0 || i == 0 || args[i-1] != "-o" {
+				return cc1Template{}, false
+			}
+			outIdx = i
+			continue
+		}
+		if strings.HasPrefix(a, "-fdebug-compilation-dir=") {
+			debugDirIdx = i
+			continue
+		}
+		if strings.HasPrefix(a, "-fcoverage-compilation-dir=") {
+			covDirIdx = i
+			continue
+		}
+		if a == "-x" && i+1 < len(args) && args[i+1] == "ir" {
+			sawXIR = true
+		}
+		if a == "-" && (i == 0 || args[i-1] != "-main-file-name") {
+			sawStdin = true
+		}
+		if strings.HasPrefix(a, "/tmp/") || strings.HasPrefix(a, "/var/folders/") ||
+			(cleanTmp != "" && strings.HasPrefix(a, cleanTmp+string(filepath.Separator))) {
+			return cc1Template{}, false
+		}
+	}
+	if outIdx < 0 || !sawXIR || !sawStdin {
+		return cc1Template{}, false
+	}
+	return cc1Template{
+		Exe:         argv[0],
+		Args:        args,
+		OutIdx:      outIdx,
+		DebugDirIdx: debugDirIdx,
+		CovDirIdx:   covDirIdx,
+		Valid:       true,
+	}, true
+}
+
+func splitQuotedCommandLine(line string) ([]string, bool) {
+	var args []string
+	var cur strings.Builder
+	inQuote := false
+	inToken := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			inToken = true
+			continue
+		}
+		if !inQuote && (c == ' ' || c == '\t') {
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inToken = true
+	}
+	if inQuote || escaped {
+		return nil, false
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, true
+}
+
+func (b *Backend) runCommand(exe string, args []string, irText string) error {
+	cmd := exec.Command(exe, args...)
 	cmd.Stdin = strings.NewReader(irText)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

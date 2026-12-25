@@ -3,6 +3,7 @@ package ipa
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"reflect"
 	"testing"
 
@@ -153,10 +154,107 @@ func TestUnmarshalProgramFactsRejectsCorrupt(t *testing.T) {
 	// Tiny payload claiming 1M packages must fail before pre-allocating a huge map.
 	var hostile []byte
 	hostile = append(hostile, planCodecMagic[:]...)
-	hostile = append(hostile, 1, 0, 0, 0)    // version 1
-	hostile = append(hostile, 0, 0, 0, 0, 0) // hasCCallback + ProgramCaps
-	hostile = append(hostile, 0, 0, 0x10, 0) // nPkgs = 1<<20
+	hostile = binary.LittleEndian.AppendUint32(hostile, planCodecVersion)
+	hostile = binary.AppendUvarint(hostile, 1<<20) // 1M interned strings in tiny buffer
 	if _, err := UnmarshalProgramFacts(hostile); err == nil {
-		t.Fatalf("expected error on hostile count exceeding remaining payload bytes")
+		t.Fatalf("expected error on hostile string count exceeding remaining payload bytes")
+	}
+
+	// Hostile blob length on current codec version.
+	var hostileBlob []byte
+	hostileBlob = append(hostileBlob, planCodecMagic[:]...)
+	hostileBlob = binary.LittleEndian.AppendUint32(hostileBlob, planCodecVersion)
+	hostileBlob = binary.AppendUvarint(hostileBlob, 1)
+	hostileBlob = binary.AppendUvarint(hostileBlob, 1<<30)
+	if _, err := UnmarshalProgramFacts(hostileBlob); err == nil {
+		t.Fatalf("expected error on hostile string blob length")
+	}
+
+	// Truncating at every single byte offset must fail without panicking.
+	for cut := range len(bin) {
+		if _, err := UnmarshalProgramFacts(bin[:cut]); err == nil {
+			t.Fatalf("expected error on truncated payload at offset %d/%d", cut, len(bin))
+		}
+	}
+
+	// Unsupported old version must fail.
+	var oldVer []byte
+	oldVer = append(oldVer, planCodecMagic[:]...)
+	oldVer = binary.LittleEndian.AppendUint32(oldVer, planCodecVersion-1)
+	if _, err := UnmarshalProgramFacts(oldVer); err == nil {
+		t.Fatalf("expected error on old plan codec version")
+	}
+
+	// Out-of-range string ID in body must fail.
+	var badStrID []byte
+	badStrID = append(badStrID, planCodecMagic[:]...)
+	badStrID = binary.LittleEndian.AppendUint32(badStrID, planCodecVersion)
+	badStrID = binary.AppendUvarint(badStrID, 0) // 0 strings
+	badStrID = binary.AppendUvarint(badStrID, 0) // 0 blob bytes
+	badStrID = binary.AppendUvarint(badStrID, 0) // hdrFlags
+	badStrID = append(badStrID, 0)               // RuntimeInitFlags
+	badStrID = binary.AppendUvarint(badStrID, 1) // 1 visibleType
+	badStrID = binary.AppendUvarint(badStrID, 9) // invalid string id 9
+	if _, err := UnmarshalProgramFacts(badStrID); err == nil {
+		t.Fatalf("expected error on out-of-range string ID")
+	}
+}
+
+func TestProgramFactsStringInternDeduplication(t *testing.T) {
+	// Construct a summary where a long canonical type string is repeated across
+	// dozens of inline summaries and visible types; string interning must store
+	// the long string only once in the serialized payload.
+	longType := `struct{"Alpha":"":0:"json:\"alpha\"":*N("example.com/very/long/package/path/subpkg.VeryLongStructTypeName");"Beta":"":0:"":[]string}`
+	funcs := make([]goir.FuncSummary, 0, 32)
+	calls := make([]string, 0, 32)
+	for i := range 30 {
+		sym := "example.com/dep.Helper" + string(rune('A'+i%26)) + string(rune('0'+i/26))
+		calls = append(calls, sym)
+		funcs = append(funcs, goir.FuncSummary{
+			Sym:               sym,
+			InlineCost:        5,
+			InlineCandidate:   true,
+			InlineBodyHash:    sha256.Sum256([]byte(sym)),
+			BoxedTypes:        []string{longType},
+			TypeAssertTypes:   []string{longType},
+			FactoryReturnType: longType,
+			IfaceCallSlots:    []string{"Handle(" + longType + ")error"},
+		})
+	}
+	dep := &goir.RawSummary{
+		PkgPath:     "example.com/dep",
+		Funcs:       funcs,
+		StructTypes: []string{longType},
+	}
+	main := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs: []goir.FuncSummary{{
+			Sym:         "main.main",
+			IsRoot:      true,
+			DirectCalls: calls,
+		}},
+		Reach: &goir.ReachSummary{Imports: []string{"example.com/dep"}},
+	}
+
+	orig := Analyze([]*goir.RawSummary{dep, main}, PlanOptions{EntryID: "main"})
+	bin, err := orig.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	// Long type string (~135 bytes) appears ~120 times across structures; if stored
+	// verbatim it would exceed 16 KiB, whereas string-interned must stay tiny.
+	if got := bytes.Count(bin, []byte("VeryLongStructTypeName")); got > 2 {
+		t.Fatalf("expected long type string deduplicated in string table, found %d occurrences (total=%d B)", got, len(bin))
+	}
+	dec, err := UnmarshalProgramFacts(bin)
+	if err != nil {
+		t.Fatalf("UnmarshalProgramFacts: %v", err)
+	}
+	bin2, err := dec.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary(decoded): %v", err)
+	}
+	if !bytes.Equal(bin, bin2) {
+		t.Fatalf("round-trip binary mismatch on interned plan")
 	}
 }

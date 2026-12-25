@@ -2,7 +2,6 @@ package dag
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -36,24 +35,24 @@ type l1Entry struct {
 
 // l2Entry stores strictly pure data (never closures capturing prior ctx/cfg).
 type l2Entry struct {
-	pkgPath         string
-	srcDigest       [32]byte
-	l2Key           [32]byte
-	pkgMu           sync.Mutex
-	pkg             *goir.Package
-	exportPkg       *goir.Package
-	rawSummaryBytes []byte
-	summaryDigest   [32]byte
-	hasPkgInit      bool
-	definesMain     bool
-	hasGCRoots      bool
-	hasTypelinks    bool
-	goVersion       string
-	cgoMeta         *cgoPkgMeta
-	hasAsm          bool
-	asmSigs         map[string]plan9asm.FuncSig
-	asmGoAsmH       string
-	asmSymAliases   map[string]string
+	pkgPath       string
+	srcDigest     [32]byte
+	l2Key         [32]byte
+	pkgMu         sync.Mutex
+	pkg           *goir.Package
+	exportPkg     *goir.Package
+	rawSummary    *goir.RawSummary
+	summaryDigest [32]byte
+	hasPkgInit    bool
+	definesMain   bool
+	hasGCRoots    bool
+	hasTypelinks  bool
+	goVersion     string
+	cgoMeta       *cgoPkgMeta
+	hasAsm        bool
+	asmSigs       map[string]plan9asm.FuncSig
+	asmGoAsmH     string
+	asmSymAliases map[string]string
 }
 
 func (e *l2Entry) pkgSnapshot() *goir.Package {
@@ -339,10 +338,9 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 				compiledStage2.Add(1)
 
 				d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(builtL2.pkg)+int64(len(builtL2.rawSummaryBytes)))
+				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(builtL2.pkg)+4096)
 				saveDiskL1(diskCache, l1Key, builtL1)
 				saveDiskL2Index(diskCache, l2Key, builtL2)
-				saveDiskL2Summary(diskCache, l2Key, builtL2.rawSummaryBytes)
 				saveDiskL2ExportIR(diskCache, l2Key, builtL2.pkg)
 				l1Results[pkgIdx] = builtL1
 				l2Results[pkgIdx] = builtL2
@@ -417,21 +415,25 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	if planHit {
 		metrics.PlanCacheHit = true
 	} else {
-		summaries := make([]*goir.RawSummary, 0, len(topo))
-		for _, node := range topo {
+		summaries := make([]*goir.RawSummary, len(topo))
+		tasks := make([]func(context.Context) error, len(topo))
+		for i, node := range topo {
+			idx := i
 			p := pkgPathByID[node.ID]
-			rawBytes, serr := d.ensureRawSummary(ctx, cfg, prep, p, diskCache)
-			if serr != nil {
-				return nil, fmt.Errorf("dag: load raw summary %s: %w", p, serr)
-			}
-			var rs goir.RawSummary
-			if err := json.Unmarshal(rawBytes, &rs); err != nil {
-				return nil, fmt.Errorf("dag: decode raw summary %s: %w", p, err)
-			}
 			if p != entryPkgPath {
 				metrics.DepSummariesDecoded++
 			}
-			summaries = append(summaries, &rs)
+			tasks[idx] = func(tCtx context.Context) error {
+				rs, serr := d.loadRawSummary(tCtx, cfg, prep, p, diskCache)
+				if serr != nil {
+					return fmt.Errorf("dag: load raw summary %s: %w", p, serr)
+				}
+				summaries[idx] = rs
+				return nil
+			}
+		}
+		if err := runBoundedTasks(ctx, sched.maxWorkers, tasks); err != nil {
+			return nil, err
 		}
 		facts = ipa.Analyze(summaries, planOpts)
 		d.planCache.Put(planKey, facts)
@@ -602,10 +604,11 @@ func (d *Driver) compileStage12Package(
 		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, asmSymAliases)
 	}
 	sumDigest := rawSum.Digest()
-	rawSumBytes, err := json.Marshal(rawSum)
+	rawSumBytes, err := goir.EncodeRawSummary(rawSum)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: encode raw summary %s: %w", pkgPath, err)
 	}
+	saveDiskL2Summary(diskCache, l2Key, rawSumBytes)
 	s2End := time.Now()
 	timings.goir = s2End.Sub(s2Start)
 	if trace != nil {
@@ -613,22 +616,22 @@ func (d *Driver) compileStage12Package(
 	}
 
 	l2 := &l2Entry{
-		pkgPath:         pkgPath,
-		srcDigest:       srcDigest,
-		l2Key:           l2Key,
-		pkg:             gpkg,
-		rawSummaryBytes: rawSumBytes,
-		summaryDigest:   sumDigest,
-		hasPkgInit:      gpkg.Func(pkgPath + ".init").IsDefined(),
-		definesMain:     gpkg.Func("main").IsDefined(),
-		hasGCRoots:      lower.HasGlobalGCRoots(gpkg),
-		hasTypelinks:    lower.HasTypelinks(gpkg),
-		goVersion:       node.GoVersion,
-		cgoMeta:         cgoMeta,
-		hasAsm:          len(node.AsmFiles) > 0,
-		asmSigs:         asmSigs,
-		asmGoAsmH:       asmGoAsmH,
-		asmSymAliases:   asmSymAliases,
+		pkgPath:       pkgPath,
+		srcDigest:     srcDigest,
+		l2Key:         l2Key,
+		pkg:           gpkg,
+		rawSummary:    rawSum,
+		summaryDigest: sumDigest,
+		hasPkgInit:    gpkg.Func(pkgPath + ".init").IsDefined(),
+		definesMain:   gpkg.Func("main").IsDefined(),
+		hasGCRoots:    lower.HasGlobalGCRoots(gpkg),
+		hasTypelinks:  lower.HasTypelinks(gpkg),
+		goVersion:     node.GoVersion,
+		cgoMeta:       cgoMeta,
+		hasAsm:        len(node.AsmFiles) > 0,
+		asmSigs:       asmSigs,
+		asmGoAsmH:     asmGoAsmH,
+		asmSymAliases: asmSymAliases,
 	}
 	return l1, l2, pkgDiags, timings, nil
 }
@@ -660,8 +663,8 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		return nil, err
 	}
 	l2.pkg = builtL2.pkg
-	if len(l2.rawSummaryBytes) == 0 {
-		l2.rawSummaryBytes = builtL2.rawSummaryBytes
+	if l2.rawSummary == nil {
+		l2.rawSummary = builtL2.rawSummary
 	}
 	if len(l2.asmSigs) == 0 && len(builtL2.asmSigs) > 0 {
 		l2.asmSigs = builtL2.asmSigs
@@ -672,11 +675,8 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	if len(l2.asmSymAliases) == 0 && len(builtL2.asmSymAliases) > 0 {
 		l2.asmSymAliases = builtL2.asmSymAliases
 	}
-	pkg := l2.pkg
-	rawSum := builtL2.rawSummaryBytes
-	l2Key := l2.l2Key
+	pkg, l2Key := l2.pkg, l2.l2Key
 	l2.pkgMu.Unlock()
-	saveDiskL2Summary(diskCache, l2Key, rawSum)
 	saveDiskL2ExportIR(diskCache, l2Key, pkg)
 	return pkg, nil
 }
@@ -700,7 +700,6 @@ func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *pre
 		return p, nil
 	}
 	l2.pkgMu.Unlock()
-
 	if exp, ok := loadDiskL2ExportIR(diskCache, l2.l2Key); ok {
 		l2.pkgMu.Lock()
 		if l2.exportPkg == nil {
@@ -710,41 +709,37 @@ func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *pre
 		l2.pkgMu.Unlock()
 		return p, nil
 	}
-
 	return d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)
 }
 
-func (d *Driver) ensureRawSummary(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) ([]byte, error) {
+func (d *Driver) loadRawSummary(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.RawSummary, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
 	}
 	l2.pkgMu.Lock()
-	if len(l2.rawSummaryBytes) > 0 {
-		out := l2.rawSummaryBytes
-		l2.pkgMu.Unlock()
-		return out, nil
-	}
+	rs := l2.rawSummary
+	l2.rawSummary = nil
 	l2.pkgMu.Unlock()
-
-	if raw, ok := loadDiskL2Summary(diskCache, l2.l2Key); ok {
-		l2.pkgMu.Lock()
-		if len(l2.rawSummaryBytes) == 0 {
-			l2.rawSummaryBytes = raw
-		}
-		out := l2.rawSummaryBytes
-		l2.pkgMu.Unlock()
-		return out, nil
+	if rs != nil {
+		return rs, nil
 	}
-
+	if diskRaw, ok := loadDiskL2Summary(diskCache, l2.l2Key); ok {
+		decoded, err := goir.DecodeRawSummary(diskRaw)
+		if err != nil {
+			return nil, fmt.Errorf("dag: decode raw summary %s: %w", pkgPath, err)
+		}
+		return decoded, nil
+	}
 	if _, err := d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache); err != nil {
 		return nil, err
 	}
 	l2.pkgMu.Lock()
-	out := l2.rawSummaryBytes
+	rs = l2.rawSummary
+	l2.rawSummary = nil
 	l2.pkgMu.Unlock()
-	if len(out) == 0 {
-		return nil, fmt.Errorf("dag: missing raw summary bytes for %s", pkgPath)
+	if rs == nil {
+		return nil, fmt.Errorf("dag: missing raw summary for %s", pkgPath)
 	}
-	return out, nil
+	return rs, nil
 }
