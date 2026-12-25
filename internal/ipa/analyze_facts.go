@@ -59,6 +59,7 @@ func (a *analyzeState) propagateCallFacts() {
 	totalNodes := numFuncs + len(calledSlots) + len(funcSigIdx.sigs)
 	maySusp := make([]bool, totalNodes)
 	maySP := make([]bool, totalNodes)
+	mayPanic := make([]bool, totalNodes)
 	revDeg := make([]int, totalNodes)
 
 	// Pass 1: seed initial monotone facts and count reverse-edge degrees for flat CSR.
@@ -66,6 +67,7 @@ func (a *analyzeState) propagateCallFacts() {
 		sid := numFuncs + i
 		targets := a.sortedSlotTargets[sl]
 		if len(targets) == 0 {
+			mayPanic[sid] = true // Nil interface call panics.
 			if a.anyMissingReach {
 				maySusp[sid] = true
 				maySP[sid] = true
@@ -83,6 +85,7 @@ func (a *analyzeState) propagateCallFacts() {
 				// Unindexed concrete target: fall back to conservative unknownFuncFacts.
 				maySusp[sid] = true
 				maySP[sid] = true
+				mayPanic[sid] = true
 			}
 		}
 	}
@@ -91,6 +94,7 @@ func (a *analyzeState) propagateCallFacts() {
 		maySP[sid] = true // Indirect calls always trap on nil or perform a call safepoint.
 		if funcSigIdx.unknown[sk] {
 			maySusp[sid] = true
+			mayPanic[sid] = true
 			continue
 		}
 		for _, tid := range funcSigIdx.targets[sk] {
@@ -101,9 +105,11 @@ func (a *analyzeState) propagateCallFacts() {
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
 		isShared := a.effectiveSharedStd[rec.pkgPath]
+		s := a.pkgByPath[rec.pkgPath]
 
 		susp := fs.LocalSuspend || fs.HasIndirectCall
 		sp := fs.LocalSafepoint || susp
+		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil
 
 		for _, callee := range fs.DirectCalls {
 			if callee == "" {
@@ -115,6 +121,7 @@ func (a *analyzeState) propagateCallFacts() {
 				// Unknown external callee: share unknownFuncFacts fallback.
 				susp = true
 				sp = true
+				pan = true
 			}
 		}
 
@@ -125,6 +132,7 @@ func (a *analyzeState) propagateCallFacts() {
 			if a.opts.PluginHostOpenWorld || isShared {
 				susp = true
 				sp = true
+				pan = true
 				continue
 			}
 			if sid, ok := slotID[sl]; ok {
@@ -132,6 +140,7 @@ func (a *analyzeState) propagateCallFacts() {
 			} else {
 				susp = true
 				sp = true
+				pan = true
 			}
 		}
 
@@ -142,6 +151,7 @@ func (a *analyzeState) propagateCallFacts() {
 			if !funcSigIdx.enabled || isShared {
 				susp = true
 				sp = true
+				pan = true
 				continue
 			}
 			if sid, ok := funcSigIdx.nodeID[sk]; ok {
@@ -149,11 +159,13 @@ func (a *analyzeState) propagateCallFacts() {
 			} else {
 				susp = true
 				sp = true
+				pan = true
 			}
 		}
 
 		maySusp[uid] = susp
 		maySP[uid] = sp
+		mayPanic[uid] = pan
 	}
 
 	// Build flat CSR reverse adjacency table with 2 allocations total.
@@ -223,25 +235,27 @@ func (a *analyzeState) propagateCallFacts() {
 	queue := make([]int, 0, totalNodes)
 	inQueue := make([]bool, totalNodes)
 	for id := range totalNodes {
-		if maySusp[id] || maySP[id] {
+		if maySusp[id] || maySP[id] || mayPanic[id] {
 			inQueue[id] = true
 			queue = append(queue, id)
 		}
 	}
 
-	// Each node has two monotone boolean facts (maySusp, maySP) that only
-	// transition false -> true, so each node is dequeued at most twice.
+	// Each node has three monotone boolean facts (maySusp, maySP, mayPanic)
+	// that only transition false -> true, so each node is dequeued at most 3x.
 	for head := 0; head < len(queue); head++ {
 		nid := queue[head]
 		inQueue[nid] = false
-		cs, csp := maySusp[nid], maySP[nid]
+		cs, csp, cp := maySusp[nid], maySP[nid], mayPanic[nid]
 		for _, parent := range revEdges[revOff[nid]:revOff[nid+1]] {
-			os, osp := maySusp[parent], maySP[parent]
+			os, osp, op := maySusp[parent], maySP[parent], mayPanic[parent]
 			ns := os || cs
 			nsp := osp || csp || cs
-			if ns != os || nsp != osp {
+			np := op || cp
+			if ns != os || nsp != osp || np != op {
 				maySusp[parent] = ns
 				maySP[parent] = nsp
+				mayPanic[parent] = np
 				if !inQueue[parent] {
 					inQueue[parent] = true
 					queue = append(queue, parent)
@@ -258,6 +272,12 @@ func (a *analyzeState) propagateCallFacts() {
 			}
 			a.pf.funcSigNoSuspend[sk] = true
 		}
+		if !mayPanic[sid] {
+			if a.pf.funcSigNoPanic == nil {
+				a.pf.funcSigNoPanic = make(map[string]bool)
+			}
+			a.pf.funcSigNoPanic[sk] = true
+		}
 	}
 
 	for uid, rec := range reachFuncs {
@@ -267,6 +287,7 @@ func (a *analyzeState) propagateCallFacts() {
 			reachable:         true,
 			maySuspend:        maySusp[uid],
 			maySafepoint:      sp,
+			mayPanic:          mayPanic[uid],
 			noNormalSafepoint: !sp && fs.IsLocallyPureLeaf(),
 			escape:            escapeSummaryFromLocal(fs.Escape),
 		}
@@ -490,13 +511,21 @@ func (a *analyzeState) buildIfaceSlots() {
 			sf.biTargets = [2]string{targets[0], targets[1]}
 		}
 		anySusp := false
+		anyPanic := false
 		for _, tgt := range targets {
-			if a.pf.Func(tgt).MaySuspend() {
+			tf := a.pf.Func(tgt)
+			if tf.MaySuspend() {
 				anySusp = true
+			}
+			if tf.MayPanic() {
+				anyPanic = true
+			}
+			if anySusp && anyPanic {
 				break
 			}
 		}
 		sf.noSuspend = !anySusp
+		sf.noPanic = !anyPanic
 		esc := a.pf.Func(targets[0]).Escape()
 		for i := 1; i < len(targets) && esc.Known(); i++ {
 			esc = meetEscape(esc, a.pf.Func(targets[i]).Escape())
@@ -521,6 +550,8 @@ func (a *analyzeState) publishInlineCandidates() {
 			cp.DataRefs = slices.Clone(fs.DataRefs)
 			cp.DirectCalls = slices.Clone(fs.DirectCalls)
 			cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+			cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
+			cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
 			cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
 			cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 			end := len(fs.Escape.RetSlotParamMasks)
@@ -601,8 +632,18 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 	if anyReachableInit || a.pf.caps.RuntimeInitFlags&goir.UsesPanic != 0 {
 		a.pf.caps.RuntimeInitFlags |= goir.UsesAlloc
 	}
-	if a.pf.caps.UsesReflect || a.pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
+	if a.pf.caps.UsesReflect || a.pf.caps.UsesMethodMetadata || a.pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
 		a.pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
+	}
+
+	if !a.pf.caps.NeedsAllMethodTables() && len(a.liveMethodNames) > 0 {
+		names := make([]string, 0, len(a.liveMethodNames))
+		for mk := range a.liveMethodNames {
+			names = append(names, mk)
+		}
+		slices.Sort(names)
+		a.pf.liveMethodNames = names
+		a.pf.liveMethodNamesHash = computeLiveMethodNamesHash(names)
 	}
 
 	for _, pkgPath := range a.sortedPkgPaths {

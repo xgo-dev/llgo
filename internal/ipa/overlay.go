@@ -17,6 +17,7 @@ func NewFuncFacts(reachable, maySuspend, maySafepoint, pureLeaf bool, esc Escape
 		reachable:         reachable,
 		maySuspend:        maySuspend,
 		maySafepoint:      maySafepoint || maySuspend,
+		mayPanic:          true,
 		noNormalSafepoint: pureLeaf && !maySafepoint && !maySuspend,
 		escape:            esc,
 	}

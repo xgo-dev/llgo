@@ -98,7 +98,11 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			} else {
 				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
 				fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
-				fl.markSafepoint(dataPtr, nil)
+				var ka []ssa.ValueID
+				if !isLargeAggregate(argGo.Type()) && argGo.Type().HasPointers() {
+					ka = []ssa.ValueID{argVal}
+				}
+				fl.markSafepoint(dataPtr, ka)
 			}
 		}
 	}

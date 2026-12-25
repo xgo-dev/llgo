@@ -12,10 +12,10 @@ import (
 
 // Default thresholds for deterministic hybrid CGU sharding (Proposal 07 section 4).
 const (
-	DefaultTargetShardWeight = 24576 // Combined NumValues + NumBlocks target per shard
-	DefaultSoloFuncWeight    = 24576 // Single-unit weight threshold for dedicated solo shard
-	DefaultMaxShards         = 16    // Maximum hash-bucket shards (excluding data & solo shards)
-	DefaultMinFuncsToShard   = 32    // Small-package bypass when no oversized solo unit exists
+	DefaultTargetShardWeight = 98304 // Combined NumValues + NumBlocks target per shard
+	DefaultSoloFuncWeight    = 98304 // Single-unit weight threshold for dedicated solo shard
+	DefaultMaxShards         = 4     // Maximum hash-bucket shards (excluding data & solo shards)
+	DefaultMinFuncsToShard   = 128   // Small-package bypass when no oversized solo unit exists
 )
 
 // ShardOptions configures deterministic hybrid Stage 7 CGU sharding.
@@ -527,14 +527,10 @@ func chooseBucketCount(nOrdinary int, opts ShardOptions) int {
 	}
 	var k int
 	switch {
-	case nOrdinary < 32:
+	case nOrdinary < 256:
 		k = 2
-	case nOrdinary < 128:
-		k = 4
-	case nOrdinary < 512:
-		k = 8
 	default:
-		k = 16
+		k = 4
 	}
 	if k > opts.MaxShards {
 		k = opts.MaxShards

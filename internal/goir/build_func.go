@@ -93,6 +93,10 @@ type funcLowerer struct {
 	captures    []closureCapture
 	capturePtrs map[*gotypes.Var]int // var -> loaded *T from OpClosureEnv
 
+	// Concrete Go types boxed into interfaces inside this function (Stage 2 per-func RTA).
+	boxedConcretes    []gotypes.Type
+	boxedConcreteSeen map[TypeID]bool
+
 	// Return / defer support.
 	hasDefer       bool
 	wasmExportName string
@@ -415,7 +419,24 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 	}
 }
 
+func (fl *funcLowerer) recordBoxedConcrete(tid TypeID, t gotypes.Type) {
+	if t == nil {
+		return
+	}
+	if fl.boxedConcreteSeen == nil {
+		fl.boxedConcreteSeen = make(map[TypeID]bool, 4)
+	}
+	if fl.boxedConcreteSeen[tid] {
+		return
+	}
+	fl.boxedConcreteSeen[tid] = true
+	fl.boxedConcretes = append(fl.boxedConcretes, t)
+}
+
 func (fl *funcLowerer) emitToPackage() error {
+	if len(fl.boxedConcretes) > 0 {
+		fl.b.funcBoxedConcretes[fl.sym] = append(fl.b.funcBoxedConcretes[fl.sym], fl.boxedConcretes...)
+	}
 	fb := fl.b.pkg.NewFuncBuilder(fl.sym, fl.sigID)
 	fb.SetPolicy(fl.policy)
 	if fl.wasmExportName != "" {

@@ -286,10 +286,15 @@ func emitSpillAndZeroDead(
 	site *SuspendSite,
 	plan *funcPlan,
 	slotTIDs []goir.TypeID,
+	skipSpill func(ssa.ValueID) bool,
+	skipZero func(int32) bool,
 	mapVal func(ssa.ValueID) (ssa.ValueID, error),
 ) (ssa.ValueID, error) {
 	m := curMem
 	for _, origV := range site.LiveAcross {
+		if skipSpill != nil && skipSpill(origV) {
+			continue
+		}
 		slotIdx := plan.valToSlot[origV]
 		v, err := mapVal(origV)
 		if err != nil {
@@ -298,6 +303,9 @@ func emitSpillAndZeroDead(
 		m = emitStoreSlot(h, fb, blk, m, framePtr, slotIdx, slotTIDs[slotIdx], v)
 	}
 	for _, deadIdx := range site.DeadPtrSlot {
+		if skipZero != nil && skipZero(deadIdx) {
+			continue
+		}
 		m = emitZeroSlot(h, fb, blk, m, framePtr, int(deadIdx), slotTIDs[deadIdx])
 	}
 	return m, nil

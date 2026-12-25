@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -251,7 +252,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 			nrPtr := fn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.sfLayout.NRangesOffset, "", cbFrame)
 			_ = fn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nrPtr, fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 0, ""))
 		}
-		pushCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, gcPushHelperName(int32(nShadowSlots)), tlsVal, cbFrame)
+		pushCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, gcshadow.PushHelperName(int32(nShadowSlots)), tlsVal, cbFrame)
 		fn.Value(pushCall).AddFlags(lir.FlagNoUnwind)
 	}
 

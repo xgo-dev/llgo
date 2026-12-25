@@ -27,9 +27,12 @@ package reflectdata
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -41,9 +44,21 @@ import (
 
 // Options configures Stage 6 RTTI, Eq/Hash, thunk, and itable emission.
 type Options struct {
-	// Set only when IPA proves that the reachable program can omit full tables.
-	PruneMethodTables bool
-	Target            *target.Spec
+	// Set only when IPA proves that the reachable program does not require full
+	// callable method tables (Level 2). When PruneMethodTables is true:
+	//   - If KeepMethodMetadata is true (Level 1 MethodMetadataObservable, e.g.
+	//     reflect.Type.NumMethod / reflect.Value.NumMethod), UncommonType keeps
+	//     all concrete method metadata entries (Mcount, Xcount, Name, Mtyp)
+	//     while populating Ifn/Tfn ONLY for methods in LiveMethodNames (leaving
+	//     Ifn=0, Tfn=0 and skipping thunks for metadata-only dead methods).
+	//   - If KeepMethodMetadata is false and LiveMethodNames is non-empty, only
+	//     methods matching LiveMethodNames are retained in UncommonType.
+	//   - If KeepMethodMetadata is false and LiveMethodNames is empty/nil,
+	//     concrete UncommonType method tables are omitted.
+	PruneMethodTables  bool
+	KeepMethodMetadata bool
+	LiveMethodNames    map[string]bool
+	Target             *target.Spec
 	// GoVersion selects Go-version-specific RTTI ABI layouts (Go 1.24-1.26 vs
 	// Go 1.27+ abi.MapType and Go 1.24-1.25 KindDirectIface vs Go 1.26+
 	// TFlagDirectIface). Defaults to the host Go minor version when empty.
@@ -294,10 +309,20 @@ func (e *emitter) typeKey(t goir.Type) string {
 	return k
 }
 
-func (e *emitter) typeSym(t goir.Type) string    { return "rtti.type." + e.typeKey(t) }
-func (e *emitter) eqSym(t goir.Type) string      { return "rtti.eq." + e.typeKey(t) }
-func (e *emitter) hashSym(t goir.Type) string    { return "rtti.hash." + e.typeKey(t) }
-func (e *emitter) eqValSym(t goir.Type) string   { return "rtti.eqval." + e.typeKey(t) }
+func (e *emitter) typeSym(t goir.Type) string { return "rtti.type." + e.typeKey(t) }
+func (e *emitter) eqSym(t goir.Type) string {
+	if isRegularMemory(t) {
+		return "rtti.eq.mem" + strconv.FormatInt(t.Size(), 10)
+	}
+	return "rtti.eq." + e.typeKey(t)
+}
+func (e *emitter) hashSym(t goir.Type) string { return "rtti.hash." + e.typeKey(t) }
+func (e *emitter) eqValSym(t goir.Type) string {
+	if isRegularMemory(t) {
+		return "rtti.eqval.mem" + strconv.FormatInt(t.Size(), 10)
+	}
+	return "rtti.eqval." + e.typeKey(t)
+}
 func (e *emitter) hashValSym(t goir.Type) string { return "rtti.hashval." + e.typeKey(t) }
 
 func (e *emitter) ensureTypes() {
@@ -353,10 +378,12 @@ func (e *emitter) addGlobalIfNew(g lir.Global) {
 	e.cgu.Globals = append(e.cgu.Globals, g)
 }
 
-func (e *emitter) emitABINameGlobal(sym, name, tag string, exported, embedded bool) string {
+func (e *emitter) emitABINameGlobal(_, name, tag string, exported, embedded bool) string {
 	e.ensureTypes()
+	raw := encodeABIName(name, tag, exported, embedded)
+	sum := sha256.Sum256(raw)
+	sym := "rtti.name." + hex.EncodeToString(sum[:12])
 	if !e.seenGlobals[sym] {
-		raw := encodeABIName(name, tag, exported, embedded)
 		e.addGlobalIfNew(lir.Global{
 			Sym: sym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(raw))),
 			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: raw,

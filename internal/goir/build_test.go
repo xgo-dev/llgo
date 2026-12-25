@@ -354,7 +354,7 @@ func SpawnDemo() int {
 	}
 
 	spawnSum, _ := sum.Func("example.com/conc.SpawnDemo")
-	if !spawnSum.LocalSuspend || !spawnSum.LocalSafepoint || !slices.Contains(spawnSum.DirectCalls, "example.com/conc.Worker") {
+	if !spawnSum.LocalSuspend || !spawnSum.LocalSafepoint || !slices.Contains(spawnSum.DataRefs, "example.com/conc.Worker") || slices.Contains(spawnSum.DirectCalls, "example.com/conc.Worker") {
 		t.Fatalf("unexpected SpawnDemo summary: %+v", spawnSum)
 	}
 }

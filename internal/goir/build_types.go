@@ -120,7 +120,11 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 		parts := make([]string, x.NumMethods())
 		for i := range x.NumMethods() {
 			m := x.Method(i)
-			parts[i] = m.Name() + canonicalSigString(m.Type().(*gotypes.Signature), localNames)
+			name := m.Name()
+			if !token.IsExported(name) && m.Pkg() != nil && m.Pkg().Path() != "" {
+				name = m.Pkg().Path() + "." + name
+			}
+			parts[i] = name + canonicalSigString(m.Type().(*gotypes.Signature), localNames)
 		}
 		slices.Sort(parts)
 		return "interface{" + strings.Join(parts, ";") + "}"

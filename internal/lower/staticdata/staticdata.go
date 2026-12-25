@@ -115,7 +115,21 @@ func (b *builder) putWord(dst []byte, v uint64) {
 	}
 }
 
-func (b *builder) globalLinkage(sym string, hasStaticData, isConst bool) lir.Linkage {
+func toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
+	if len(rs) == 0 {
+		return nil
+	}
+	out := make([]lir.Reloc, len(rs))
+	for i, r := range rs {
+		out[i] = lir.Reloc{Offset: r.Offset, Sym: r.Sym, Addend: r.Addend, Kind: lir.RelocAbsPtr}
+	}
+	return out
+}
+
+func (b *builder) globalLinkage(sym string, hasStaticData, isConst, isInternal bool) lir.Linkage {
+	if isInternal {
+		return lir.LinkInternal
+	}
 	pkgPath := b.pkg.PkgPath()
 	if pkgPath != "" && !hasStaticData && !isConst && sym != "__llgo_cfence_safe_token" && !strings.HasPrefix(sym, pkgPath+".") {
 		// Cross-package //go:linkname variable alias (e.g. math/bits -> runtime.divideError,
@@ -187,16 +201,24 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 	}
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
+	relocs := toLIRRelocs(g.RelocsCopy())
 	if int64(len(data)) > pt.Size() {
 		return fmt.Errorf("staticdata: global %q data len %d exceeds type size %d", g.Sym, len(data), pt.Size())
+	}
+	if len(data) == 0 && len(relocs) > 0 {
+		data = make([]byte, pt.Size())
 	}
 	align := g.Align
 	if align == 0 {
 		align = int32(pt.Align())
 	}
+	vis := b.symVis()
+	if g.Internal {
+		vis = lir.VisHidden
+	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0, g.Const), Vis: b.symVis(),
-		TLSModel: tlsModel, Const: g.Const, Align: align, Section: section, Data: data,
+		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal), Vis: vis,
+		TLSModel: tlsModel, Const: g.Const, Align: align, Section: section, Data: data, Relocs: relocs,
 	})
 }
 
@@ -220,7 +242,7 @@ func (b *builder) emitStringGlobal(sym string, content []byte, isConst bool, ali
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
 	return b.addGlobal(lir.Global{
-		Sym: sym, TypeID: tm.StrHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst), Vis: b.symVis(),
+		Sym: sym, TypeID: tm.StrHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst, false), Vis: b.symVis(),
 		TLSModel: tls, Const: isConst, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }
@@ -232,6 +254,7 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		align = int32(b.wordSize)
 	}
 	content := g.DataCopy()
+	elemRelocs := toLIRRelocs(g.RelocsCopy())
 	var hdr []byte
 	var relocs []lir.Reloc
 	if len(content) > 0 {
@@ -248,7 +271,7 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		if err := b.addGlobal(lir.Global{
 			Sym: dataSym, TypeID: tm.InternArrayType(tm.I8T, int64(len(content))),
 			Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: g.Const,
-			Align: int32(max(elem.Align(), 1)), Data: content,
+			Align: int32(max(elem.Align(), 1)), Data: content, Relocs: elemRelocs,
 		}); err != nil {
 			return err
 		}
@@ -257,8 +280,12 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		b.putWord(hdr[2*b.wordSize:3*b.wordSize], elemCount)
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
+	vis := b.symVis()
+	if g.Internal {
+		vis = lir.VisHidden
+	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: tm.SliceHdrT, Linkage: lir.LinkExternal, Vis: b.symVis(),
+		Sym: g.Sym, TypeID: tm.SliceHdrT, Linkage: b.globalLinkage(g.Sym, len(content) > 0, g.Const, g.Internal), Vis: vis,
 		TLSModel: tls, Const: g.Const, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }

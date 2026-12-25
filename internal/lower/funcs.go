@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -174,7 +175,7 @@ type funcLowerMeta struct {
 	rootInput       liveness.RootInput
 	rootType        map[ssa.ValueID]goir.TypeID
 	tlsCalls        []ssa.ValueID
-	stackRanges     []stackRootRange
+	stackRanges     []gcshadow.StackRange
 	hasDefer        bool
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
@@ -302,21 +303,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		// causes a downstream package to reference, while still deduplicating across TUs.
 		spec.Linkage = lir.LinkWeakODR
 	}
-	if strings.HasSuffix(fn.Sym(), "$resume") {
-		baseSym := strings.TrimSuffix(fn.Sym(), "$resume")
-		parentFn := pl.pkg.Func(baseSym)
-		parentLinkOnce := fn.IsLinkOnce() || isGenericInstSym(baseSym) ||
-			(parentFn.Valid() && parentFn.IsDefined() && !parentFn.IsExported() && parentFn.IsLinkOnce())
-		if parentLinkOnce {
-			spec.Linkage = lir.LinkWeakODR
-		} else {
-			spec.Linkage = lir.LinkInternal
-		}
-		spec.Vis = lir.VisHidden
-		if fn.IsNoInline() {
-			spec.Attr |= lir.AttrCold | lir.AttrOptSize
-		}
-	}
+	applyResumeFuncAttrs(pl.pkg, fn, &spec)
 	if targetlower.IsWasm(pl.opts.Target) {
 		if fn.IsDefined() && fn.WasmExportName() != "" {
 			spec.Platform.WasmExportName = fn.WasmExportName()

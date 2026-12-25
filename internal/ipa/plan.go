@@ -68,19 +68,49 @@ type PkgFacts struct {
 	InitCalls []string
 }
 
-// ProgramCaps controls method-table emission and tiered runtime startup.
+// ProgramCaps controls 3-level IPA reachability and tiered runtime startup:
+//   - Level 1 (MethodMetadataObservable): concrete UncommonType method
+//     metadata (Mcount, Xcount, Name, Mtyp) is observable (e.g. NumMethod),
+//     without forcing uncalled method bodies to remain callable.
+//   - Level 2 (NeedsAllMethodTables): arbitrary concrete method bodies may be
+//     invoked dynamically (Method / MethodByName / Methods / unbounded dynamic
+//     interface assert / open-world plugin host).
 type ProgramCaps struct {
-	UsesReflect, UsesDynamicIfaceAssert, PluginHostOpenWorld bool
-	RuntimeInitFlags                                         goir.RuntimeInitFlags
+	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert, PluginHostOpenWorld bool
+	UnboundedDynamicIfaceAssert                                                  bool
+	RuntimeInitFlags                                                             goir.RuntimeInitFlags
 }
 
 func (c ProgramCaps) NeedsAllMethodTables() bool {
-	return c.UsesReflect || c.UsesDynamicIfaceAssert || c.PluginHostOpenWorld
+	return c.UsesReflect || c.UnboundedDynamicIfaceAssert || c.PluginHostOpenWorld
+}
+
+// MethodMetadataObservable reports Level 1 IPA reachability: whether concrete
+// UncommonType method metadata (Mcount, Xcount, Name, Mtyp) must be preserved
+// even when uncalled method bodies stay pruned.
+func (c ProgramCaps) MethodMetadataObservable() bool {
+	return c.UsesMethodMetadata || c.NeedsAllMethodTables()
 }
 
 func (c *ProgramCaps) include(u goir.ReachUses) {
 	c.UsesReflect = c.UsesReflect || u.UsesReflect
-	c.UsesDynamicIfaceAssert = c.UsesDynamicIfaceAssert || u.UsesDynamicIfaceAssert
+	c.UsesMethodMetadata = c.UsesMethodMetadata || u.UsesMethodMetadata
+	if u.UsesDynamicIfaceAssert {
+		c.UsesDynamicIfaceAssert = true
+		c.UnboundedDynamicIfaceAssert = true
+	}
+	c.RuntimeInitFlags |= u.RuntimeInit
+}
+
+func (c *ProgramCaps) includeFunc(u goir.ReachUses, hasBoundedMethodNames bool) {
+	c.UsesReflect = c.UsesReflect || u.UsesReflect
+	c.UsesMethodMetadata = c.UsesMethodMetadata || u.UsesMethodMetadata
+	if u.UsesDynamicIfaceAssert {
+		c.UsesDynamicIfaceAssert = true
+		if !hasBoundedMethodNames {
+			c.UnboundedDynamicIfaceAssert = true
+		}
+	}
 	c.RuntimeInitFlags |= u.RuntimeInit
 }
 
@@ -131,6 +161,15 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 		for _, s := range inl.IfaceCallSlots {
 			n += 16 + int64(len(s))
 		}
+	}
+	for k := range p.funcSigNoSuspend {
+		n += 32 + int64(len(k))
+	}
+	for k := range p.funcSigNoPanic {
+		n += 32 + int64(len(k))
+	}
+	for _, mk := range p.liveMethodNames {
+		n += 16 + int64(len(mk))
 	}
 	for k := range p.pkgSliceHash {
 		n += 64 + int64(len(k))

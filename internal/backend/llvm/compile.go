@@ -64,6 +64,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 		args = append(args, "-fprofile-use="+pgo)
 	}
 
+	if rt.isELF {
+		args = append(args, "-ffunction-sections", "-fdata-sections")
+	}
 	if !rt.isWasm {
 		switch strings.ToLower(strings.TrimSpace(rt.relocModel)) {
 		case "pic":

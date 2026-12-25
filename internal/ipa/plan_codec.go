@@ -2,7 +2,6 @@ package ipa
 
 import (
 	"cmp"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,7 +16,7 @@ var (
 )
 
 const (
-	planCodecVersion uint32 = 3
+	planCodecVersion uint32 = 6
 	maxCodecItems           = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 )
 
@@ -36,9 +35,16 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 
 	// ProgramCaps.
 	w.bool(p.caps.UsesReflect)
+	w.bool(p.caps.UsesMethodMetadata)
 	w.bool(p.caps.UsesDynamicIfaceAssert)
+	w.bool(p.caps.UnboundedDynamicIfaceAssert)
 	w.bool(p.caps.PluginHostOpenWorld)
 	w.u8(uint8(p.caps.RuntimeInitFlags))
+
+	// liveMethodNames (sorted slice when !NeedsAllMethodTables()).
+	if err := w.strSlice(p.liveMethodNames); err != nil {
+		return nil, err
+	}
 
 	// packages (sorted by key).
 	pkgKeys := slices.Sorted(maps.Keys(p.packages))
@@ -78,6 +84,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		w.bool(ff.reachable)
 		w.bool(ff.maySuspend)
 		w.bool(ff.maySafepoint)
+		w.bool(ff.mayPanic)
 		w.bool(ff.noNormalSafepoint)
 		if err := w.escapeSummary(ff.escape); err != nil {
 			return nil, err
@@ -107,14 +114,19 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			}
 		}
 		w.bool(sf.noSuspend)
+		w.bool(sf.noPanic)
 		if err := w.escapeSummary(sf.escape); err != nil {
 			return nil, err
 		}
 	}
 
-	// funcSigNoSuspend (sorted slice of proven non-suspending canonical func sigs).
+	// funcSigNoSuspend and funcSigNoPanic.
 	noSuspSigs := slices.Sorted(maps.Keys(p.funcSigNoSuspend))
 	if err := w.strSlice(noSuspSigs); err != nil {
+		return nil, err
+	}
+	noPanicSigs := slices.Sorted(maps.Keys(p.funcSigNoPanic))
+	if err := w.strSlice(noPanicSigs); err != nil {
 		return nil, err
 	}
 
@@ -200,7 +212,13 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	if p.caps.UsesReflect, err = r.bool(); err != nil {
 		return nil, err
 	}
+	if p.caps.UsesMethodMetadata, err = r.bool(); err != nil {
+		return nil, err
+	}
 	if p.caps.UsesDynamicIfaceAssert, err = r.bool(); err != nil {
+		return nil, err
+	}
+	if p.caps.UnboundedDynamicIfaceAssert, err = r.bool(); err != nil {
 		return nil, err
 	}
 	if p.caps.PluginHostOpenWorld, err = r.bool(); err != nil {
@@ -211,6 +229,13 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		return nil, err
 	}
 	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(rtFlags)
+
+	if p.liveMethodNames, err = r.strSlice(); err != nil {
+		return nil, err
+	}
+	if len(p.liveMethodNames) > 0 {
+		p.liveMethodNamesHash = computeLiveMethodNamesHash(p.liveMethodNames)
+	}
 
 	// packages (each entry >= 4B key len + 4 bools + 4B stmts len + 4B calls len = 16B).
 	nPkgs, err := r.countMinBytes(16)
@@ -254,8 +279,8 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.packages[k] = pf
 	}
 
-	// funcs (each entry >= 4B key + 4 bools + 37B escapeSummary = 45B).
-	nFuncs, err := r.countMinBytes(45)
+	// funcs (each entry >= 4B key + 5 bools + 37B escapeSummary = 46B).
+	nFuncs, err := r.countMinBytes(46)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +300,9 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		if ff.maySafepoint, err = r.bool(); err != nil {
 			return nil, err
 		}
+		if ff.mayPanic, err = r.bool(); err != nil {
+			return nil, err
+		}
 		if ff.noNormalSafepoint, err = r.bool(); err != nil {
 			return nil, err
 		}
@@ -284,8 +312,8 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.funcs[k] = ff
 	}
 
-	// ifaceSlots (each entry >= 4B key + 4B mono + 2 bools + 37B escape = 47B).
-	nSlots, err := r.countMinBytes(47)
+	// ifaceSlots (each entry >= 4B key + 4B mono + 3 bools + 37B escape = 48B).
+	nSlots, err := r.countMinBytes(48)
 	if err != nil {
 		return nil, err
 	}
@@ -313,13 +341,16 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		if sf.noSuspend, err = r.bool(); err != nil {
 			return nil, err
 		}
+		if sf.noPanic, err = r.bool(); err != nil {
+			return nil, err
+		}
 		if sf.escape, err = r.escapeSummary(); err != nil {
 			return nil, err
 		}
 		p.ifaceSlots[k] = sf
 	}
 
-	// funcSigNoSuspend.
+	// funcSigNoSuspend and funcSigNoPanic.
 	noSuspSigs, err := r.strSlice()
 	if err != nil {
 		return nil, err
@@ -328,6 +359,16 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.funcSigNoSuspend = make(map[string]bool, len(noSuspSigs))
 		for _, sk := range noSuspSigs {
 			p.funcSigNoSuspend[sk] = true
+		}
+	}
+	noPanicSigs, err := r.strSlice()
+	if err != nil {
+		return nil, err
+	}
+	if len(noPanicSigs) > 0 {
+		p.funcSigNoPanic = make(map[string]bool, len(noPanicSigs))
+		for _, sk := range noPanicSigs {
+			p.funcSigNoPanic[sk] = true
 		}
 	}
 
@@ -355,8 +396,8 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		}
 	}
 
-	// inlineSummaries (each entry >= 4B key + 96B funcSummary = 100B).
-	nInl, err := r.countMinBytes(100)
+	// inlineSummaries (each entry >= 4B key + 110B funcSummary = 114B).
+	nInl, err := r.countMinBytes(114)
 	if err != nil {
 		return nil, err
 	}
@@ -399,333 +440,4 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		return nil, fmt.Errorf("%w: trailing bytes (%d)", errCorruptPlan, len(r.buf)-r.pos)
 	}
 	return p, nil
-}
-
-type binWriter struct {
-	buf []byte
-}
-
-func (w *binWriter) raw(p []byte) { w.buf = append(w.buf, p...) }
-func (w *binWriter) u8(v uint8)   { w.buf = append(w.buf, v) }
-func (w *binWriter) bool(v bool) {
-	if v {
-		w.buf = append(w.buf, 1)
-	} else {
-		w.buf = append(w.buf, 0)
-	}
-}
-func (w *binWriter) u32(v uint32) { w.buf = binary.LittleEndian.AppendUint32(w.buf, v) }
-func (w *binWriter) u64(v uint64) { w.buf = binary.LittleEndian.AppendUint64(w.buf, v) }
-func (w *binWriter) count(n int) error {
-	if n < 0 || n > maxCodecItems {
-		return fmt.Errorf("ipa: serialized count %d exceeds codec limit %d", n, maxCodecItems)
-	}
-	w.u32(uint32(n))
-	return nil
-}
-func (w *binWriter) str(s string) error {
-	if err := w.count(len(s)); err != nil {
-		return err
-	}
-	w.buf = append(w.buf, s...)
-	return nil
-}
-func (w *binWriter) strSlice(ss []string) error {
-	if err := w.count(len(ss)); err != nil {
-		return err
-	}
-	for _, s := range ss {
-		if err := w.str(s); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-func (w *binWriter) u64Slice(vs []uint64) error {
-	if err := w.count(len(vs)); err != nil {
-		return err
-	}
-	for _, v := range vs {
-		w.u64(v)
-	}
-	return nil
-}
-func (w *binWriter) escapeSummary(es EscapeSummary) error {
-	w.bool(es.known)
-	w.u64(es.noEscapeParamMask)
-	w.u64(es.readOnlyParamMask)
-	w.u64(es.retAliasParamMask)
-	w.u64(es.envFieldNoEscapeMask)
-	return w.u64Slice(es.retSlotParamMasks)
-}
-func (w *binWriter) funcSummary(fs goir.FuncSummary) error {
-	w.bool(fs.UsesReflect)
-	w.bool(fs.UsesDynamicIfaceAssert)
-	w.u8(uint8(fs.RuntimeInit))
-	if err := w.str(fs.Sym); err != nil {
-		return err
-	}
-	if err := w.strSlice(fs.DataRefs); err != nil {
-		return err
-	}
-	if err := w.strSlice(fs.DirectCalls); err != nil {
-		return err
-	}
-	if err := w.strSlice(fs.IfaceCallSlots); err != nil {
-		return err
-	}
-	if err := w.count(len(fs.FuncValSigs)); err != nil {
-		return err
-	}
-	for _, fvt := range fs.FuncValSigs {
-		if err := w.str(fvt.SigKey); err != nil {
-			return err
-		}
-		if err := w.str(fvt.TargetSym); err != nil {
-			return err
-		}
-	}
-	if err := w.strSlice(fs.IndirectCallSigs); err != nil {
-		return err
-	}
-	w.bool(fs.HasIndirectCall)
-	w.bool(fs.LocalSuspend)
-	w.bool(fs.LocalSafepoint)
-	w.bool(fs.HasLoop)
-	w.bool(fs.IsRoot)
-	w.u64(fs.Escape.NoEscapeParamMask)
-	w.u64(fs.Escape.ReadOnlyParamMask)
-	w.u64(fs.Escape.RetAliasParamMask)
-	w.u64(fs.Escape.EnvFieldNoEscapeMask)
-	if err := w.u64Slice(fs.Escape.RetSlotParamMasks); err != nil {
-		return err
-	}
-	if err := w.str(fs.FactoryReturnType); err != nil {
-		return err
-	}
-	w.u32(uint32(fs.InlineCost))
-	w.bool(fs.InlineCandidate)
-	w.raw(fs.InlineBodyHash[:])
-	return nil
-}
-
-type binReader struct {
-	buf []byte
-	pos int
-}
-
-func (r *binReader) take(n int) ([]byte, error) {
-	if n < 0 || n > len(r.buf)-r.pos {
-		return nil, fmt.Errorf("%w: unexpected EOF", errCorruptPlan)
-	}
-	out := r.buf[r.pos : r.pos+n]
-	r.pos += n
-	return out, nil
-}
-func (r *binReader) u8() (uint8, error) {
-	b, err := r.take(1)
-	if err != nil {
-		return 0, err
-	}
-	return b[0], nil
-}
-func (r *binReader) bool() (bool, error) {
-	v, err := r.u8()
-	if err != nil {
-		return false, err
-	}
-	if v > 1 {
-		return false, fmt.Errorf("%w: invalid bool byte %d", errCorruptPlan, v)
-	}
-	return v == 1, nil
-}
-func (r *binReader) u32() (uint32, error) {
-	b, err := r.take(4)
-	if err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint32(b), nil
-}
-func (r *binReader) u64() (uint64, error) {
-	b, err := r.take(8)
-	if err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint64(b), nil
-}
-func (r *binReader) countMinBytes(minBytesPerItem int) (int, error) {
-	v, err := r.u32()
-	if err != nil {
-		return 0, err
-	}
-	if v > maxCodecItems {
-		return 0, fmt.Errorf("%w: count %d exceeds limit", errCorruptPlan, v)
-	}
-	rem := uint64(len(r.buf) - r.pos)
-	if minBytesPerItem > 0 && uint64(v)*uint64(minBytesPerItem) > rem {
-		return 0, fmt.Errorf("%w: count %d exceeds remaining %d bytes", errCorruptPlan, v, rem)
-	}
-	return int(v), nil
-}
-func (r *binReader) str() (string, error) {
-	n, err := r.countMinBytes(1)
-	if err != nil {
-		return "", err
-	}
-	b, err := r.take(n)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-func (r *binReader) strSlice() ([]string, error) {
-	n, err := r.countMinBytes(4)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	out := make([]string, n)
-	for i := range n {
-		s, err := r.str()
-		if err != nil {
-			return nil, err
-		}
-		out[i] = s
-	}
-	return out, nil
-}
-func (r *binReader) u64Slice() ([]uint64, error) {
-	n, err := r.countMinBytes(8)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	out := make([]uint64, n)
-	for i := range n {
-		v, err := r.u64()
-		if err != nil {
-			return nil, err
-		}
-		out[i] = v
-	}
-	return out, nil
-}
-func (r *binReader) escapeSummary() (EscapeSummary, error) {
-	var es EscapeSummary
-	var err error
-	if es.known, err = r.bool(); err != nil {
-		return es, err
-	}
-	if es.noEscapeParamMask, err = r.u64(); err != nil {
-		return es, err
-	}
-	if es.readOnlyParamMask, err = r.u64(); err != nil {
-		return es, err
-	}
-	if es.retAliasParamMask, err = r.u64(); err != nil {
-		return es, err
-	}
-	if es.envFieldNoEscapeMask, err = r.u64(); err != nil {
-		return es, err
-	}
-	if es.retSlotParamMasks, err = r.u64Slice(); err != nil {
-		return es, err
-	}
-	return es, nil
-}
-func (r *binReader) funcSummary() (goir.FuncSummary, error) {
-	var fs goir.FuncSummary
-	var err error
-	if fs.UsesReflect, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.UsesDynamicIfaceAssert, err = r.bool(); err != nil {
-		return fs, err
-	}
-	rtFlags, err := r.u8()
-	if err != nil {
-		return fs, err
-	}
-	fs.RuntimeInit = goir.RuntimeInitFlags(rtFlags)
-	if fs.Sym, err = r.str(); err != nil {
-		return fs, err
-	}
-	if fs.DataRefs, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.DirectCalls, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.IfaceCallSlots, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	nFVT, err := r.countMinBytes(8)
-	if err != nil {
-		return fs, err
-	}
-	if nFVT > 0 {
-		fs.FuncValSigs = make([]goir.FuncSigTarget, nFVT)
-		for i := range nFVT {
-			if fs.FuncValSigs[i].SigKey, err = r.str(); err != nil {
-				return fs, err
-			}
-			if fs.FuncValSigs[i].TargetSym, err = r.str(); err != nil {
-				return fs, err
-			}
-		}
-	}
-	if fs.IndirectCallSigs, err = r.strSlice(); err != nil {
-		return fs, err
-	}
-	if fs.HasIndirectCall, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.LocalSuspend, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.LocalSafepoint, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.HasLoop, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.IsRoot, err = r.bool(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.NoEscapeParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.ReadOnlyParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.RetAliasParamMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.EnvFieldNoEscapeMask, err = r.u64(); err != nil {
-		return fs, err
-	}
-	if fs.Escape.RetSlotParamMasks, err = r.u64Slice(); err != nil {
-		return fs, err
-	}
-	if fs.FactoryReturnType, err = r.str(); err != nil {
-		return fs, err
-	}
-	ic, err := r.u32()
-	if err != nil {
-		return fs, err
-	}
-	fs.InlineCost = int32(ic)
-	if fs.InlineCandidate, err = r.bool(); err != nil {
-		return fs, err
-	}
-	rawHash, err := r.take(32)
-	if err != nil {
-		return fs, err
-	}
-	copy(fs.InlineBodyHash[:], rawHash)
-	return fs, nil
 }

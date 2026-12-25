@@ -68,15 +68,19 @@ type resumeEmitter struct {
 	g   *resumeGraph
 	ssa *resumeSSAPlan
 
-	b0         ssa.BlockID
-	m0         ssa.ValueID
-	mDispatch  ssa.ValueID
-	pTLS       ssa.ValueID
-	pRetOut    ssa.ValueID
-	suspSlot   ssa.ValueID
-	framePtr   ssa.ValueID
-	childField ssa.ValueID
-	stateField ssa.ValueID
+	b0                 ssa.BlockID
+	m0                 ssa.ValueID
+	mDispatch          ssa.ValueID
+	pTLS               ssa.ValueID
+	pRetOut            ssa.ValueID
+	suspSlot           ssa.ValueID
+	framePtr           ssa.ValueID
+	childField         ssa.ValueID
+	stateField         ssa.ValueID
+	entryChildVal      ssa.ValueID
+	entryChildResumeFn ssa.ValueID
+	retSlotByType      map[goir.TypeID]ssa.ValueID
+	retSlotRawByType   map[goir.TypeID]ssa.ValueID
 
 	globalValMap   map[ssa.ValueID]ssa.ValueID
 	absGoIR        []ssa.ValueID // absVal -> emitted GoIR ValueID (data & memory)
@@ -246,7 +250,45 @@ func buildResumeFunc(
 	}
 
 	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
-	mDispatch := mStateLoad.ID()
+	// Hoist common child frame + child.Resume load into b0 so multi-site $resume
+	// dispatch does not duplicate child header dereference in every rnResumeEntry.
+	childRes, mChildLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mStateLoad.ID(), 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
+	entryChildVal := childRes[0].ID()
+	childHdr := fb.Block(b0).AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, entryChildVal)
+	childResumePtr := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
+	childPCRes, mChildPC := fb.Block(b0).AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
+	entryChildResumeFn := fb.Block(b0).AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID()).ID()
+	mDispatch := mChildPC.ID()
+
+	// Share one stack retSlot per distinct return type in b0 across all mutually
+	// exclusive rnResumeEntry sites (preventing N separate entry allocas / stack
+	// zeroings in multi-site $resume functions).
+	var retSlotByType map[goir.TypeID]ssa.ValueID
+	var retSlotRawByType map[goir.TypeID]ssa.ValueID
+	for si := range nSites {
+		s := &plan.sites[si]
+		if !s.resultsUsed || len(s.resultTypes) == 0 {
+			continue
+		}
+		var rTID goir.TypeID
+		if len(s.resultTypes) == 1 {
+			rTID = s.resultTypes[0]
+		} else {
+			rTID = h.multiRetStructType(s.resultTypes)
+		}
+		if retSlotByType != nil && retSlotByType[rTID] != ssa.NoValue {
+			continue
+		}
+		if retSlotByType == nil {
+			retSlotByType = make(map[goir.TypeID]ssa.ValueID)
+			retSlotRawByType = make(map[goir.TypeID]ssa.ValueID)
+		}
+		rPtrTID := h.ptrTo(rTID)
+		slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mDispatch, 0, 0, rTID, []goir.TypeID{rPtrTID})
+		mDispatch = mSlot.ID()
+		retSlotByType[rTID] = slotRes[0].ID()
+		retSlotRawByType[rTID] = fb.Block(b0).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotRes[0].ID()).ID()
+	}
 
 	swCases := make([]goir.SwitchCase, nSites)
 	for si := range nSites {
@@ -259,29 +301,33 @@ func buildResumeFunc(
 	fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
 
 	em := &resumeEmitter{
-		work:           work,
-		fn:             fn,
-		plan:           plan,
-		h:              h,
-		fb:             fb,
-		slotTIDs:       slotTIDs,
-		g:              g,
-		ssa:            ssaPlan,
-		b0:             b0,
-		m0:             m0,
-		mDispatch:      mDispatch,
-		pTLS:           pTLS,
-		pRetOut:        pRetOut,
-		suspSlot:       suspSlot,
-		framePtr:       framePtr,
-		childField:     childField,
-		stateField:     stateField,
-		globalValMap:   make(map[ssa.ValueID]ssa.ValueID),
-		absGoIR:        make([]ssa.ValueID, ssaPlan.numVals+1),
-		nodeVisited:    make([]bool, len(g.nodes)),
-		nodeWiredPreds: make([][]resumeEdge, len(g.nodes)),
-		siteChildVal:   make([]ssa.ValueID, nSites),
-		siteRetSlotPtr: make([]ssa.ValueID, nSites),
+		work:               work,
+		fn:                 fn,
+		plan:               plan,
+		h:                  h,
+		fb:                 fb,
+		slotTIDs:           slotTIDs,
+		g:                  g,
+		ssa:                ssaPlan,
+		b0:                 b0,
+		m0:                 m0,
+		mDispatch:          mDispatch,
+		pTLS:               pTLS,
+		pRetOut:            pRetOut,
+		suspSlot:           suspSlot,
+		framePtr:           framePtr,
+		childField:         childField,
+		stateField:         stateField,
+		entryChildVal:      entryChildVal,
+		entryChildResumeFn: entryChildResumeFn,
+		retSlotByType:      retSlotByType,
+		retSlotRawByType:   retSlotRawByType,
+		globalValMap:       make(map[ssa.ValueID]ssa.ValueID),
+		absGoIR:            make([]ssa.ValueID, ssaPlan.numVals+1),
+		nodeVisited:        make([]bool, len(g.nodes)),
+		nodeWiredPreds:     make([][]resumeEdge, len(g.nodes)),
+		siteChildVal:       make([]ssa.ValueID, nSites),
+		siteRetSlotPtr:     make([]ssa.ValueID, nSites),
 	}
 	em.absGoIR[ssaPlan.memOut[g.dispatchID]] = mDispatch
 	em.nodeVisited[g.dispatchID] = true

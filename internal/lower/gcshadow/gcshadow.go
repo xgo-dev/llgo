@@ -1,17 +1,76 @@
-package lower
+// Package gcshadow implements Stage 6.4 precise-shadow GC stack lowering,
+// single-dominating TLS hoisting, cold-branch entry/exit shrink-wrapping,
+// dynamic NSlots packing, forward spill elision, pre-pop trap lowering, and
+// Stage 6 alwaysinline runtime GC/TLS hook attachment over Layer-2 LIR.
+package gcshadow
 
 import (
 	"fmt"
 	"strings"
 
-	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func gcPushHelperName(physSlots int32) string {
+// StackRange describes one pointer-bearing entry-block OpStackAlloc range
+// registered in ShadowFrame.Ranges ({Base, RTTI}) whenever the slot may hold
+// live Go pointers across a safepoint.
+type StackRange struct {
+	Slot    ssa.ValueID
+	Offset  int64
+	RTTISym string
+}
+
+// Types supplies the pre-interned LIR physical types and target word/address
+// sizes used when lowering shadow frames and hoisted TLS lookups.
+type Types struct {
+	VoidT    lir.TypeID
+	I8T      lir.TypeID
+	I32T     lir.TypeID
+	WordT    lir.TypeID
+	PtrT     lir.TypeID
+	WordSize int64
+	AddrSize int64
+}
+
+// Input carries per-function GC root, safepoint, TLS, and defer/EH metadata
+// from Stage 6.2/6.3 into Stage 6.4 shadow-stack lowering.
+type Input struct {
+	RootInput       liveness.RootInput
+	TLSCalls        []ssa.ValueID
+	StackRanges     []StackRange
+	HasDefer        bool
+	EHSlot          ssa.ValueID
+	DeferDrainBlk   ssa.BlockID
+	DeferDrainExPhi ssa.ValueID
+	ExtractPaths    func(val ssa.ValueID) [][]int
+}
+
+// IsNoHeapArgTrapCall reports whether v is a non-returning runtime trap call
+// whose arguments carry zero live Go-heap pointers, allowing a !HasDefer
+// function to pop its GC shadow frame immediately before calling the trap
+// instead of emitting a BlockInvoke + cleanup landingpad + LSDA entry.
+func IsNoHeapArgTrapCall(v *lir.Value) bool {
+	if v == nil || v.Op != lir.OpCall {
+		return false
+	}
+	switch v.AuxSym {
+	case "runtime.checkBounds",
+		"runtime.checkSliceBounds",
+		"runtime.checkNil",
+		"runtime.panicdivide",
+		"runtime.panicshift",
+		"runtime.panicAssert":
+		return true
+	}
+	return false
+}
+
+// PushHelperName returns the runtime shadow-stack push helper symbol for
+// physSlots root slots (specialized gcPush1..gcPush4, or gcPushN otherwise).
+func PushHelperName(physSlots int32) string {
 	switch physSlots {
 	case 1:
 		return "runtime.gcPush1"
@@ -43,22 +102,23 @@ func domLCA(dt *ssa.DomTree, blocks []ssa.BlockID) ssa.BlockID {
 	return lca
 }
 
-// applyShadowAndTLS runs Stage 6.4 precise-shadow GC lowering and single-dominating
-// TLS hoisting on cgu.Funcs[fnIdx]:
-//  1. When caps.NeedsShadowRoots is true, runs real liveness.Analyze on preFn.
+// Apply runs Stage 6.4 precise-shadow GC lowering and single-dominating TLS
+// hoisting on cgu.Funcs[fnIdx]:
+//  1. When caps.NeedsShadowRoots is true, runs liveness.Analyze on preFn.
 //  2. Computes the minimal dominating cold-branch shrink-wrapped push region R
 //     so safepoint-free hot fast paths perform ZERO TLS lookups and ZERO
-//     gcPush/gcPop operations.
-//  3. Hoists at most one dominating runtime.tlsPtr() call per function needing TLS.
+//     gcPush/gcPop operations, and trims trailing safepoint-free exit blocks.
+//  3. Hoists at most one dominating runtime.tlsPtr() call per function needing
+//     TLS (reusing Param(0) directly for $resume functions).
 //  4. Emits 2-operand runtime.gcPush*(tls, frame) and balanced LIFO
-//     runtime.gcPop(tls, frame) on EVERY exit path (BlockRet, OpResume, and
-//     cold-region exit edges) while storing exact live base GC roots from
-//     liveness.Plan.Bindings before every safepoint.
-func applyShadowAndTLS(
+//     runtime.gcPop(tls, frame) on EVERY exit path (BlockRet, OpResume,
+//     pre-popped unreachable traps, and cold-region exit edges) while spilling
+//     exact live base GC roots before every safepoint.
+func Apply(
 	cgu *lir.CGU,
 	fnIdx int,
-	tl *typeLowerer,
-	meta *funcLowerMeta,
+	types Types,
+	in Input,
 	caps gc.GCModeCaps,
 	cache *ssa.Cache,
 ) error {
@@ -67,21 +127,23 @@ func applyShadowAndTLS(
 		return nil
 	}
 
+	sfLayout := gc.ShadowFrameLayoutForTarget(types.WordSize)
+
 	var plan *liveness.Plan
-	if caps.NeedsShadowRoots && len(meta.rootInput.Safepoints) > 0 && len(meta.rootInput.GCRoots) > 0 {
+	if caps.NeedsShadowRoots && len(in.RootInput.Safepoints) > 0 && len(in.RootInput.GCRoots) > 0 {
 		var err error
-		plan, err = liveness.Analyze(preFn, meta.rootInput, caps)
+		plan, err = liveness.Analyze(preFn, in.RootInput, caps)
 		if err != nil {
-			return fmt.Errorf("lower %s liveness: %w", preFn.Spec.Sym, err)
+			return fmt.Errorf("gcshadow %s liveness: %w", preFn.Spec.Sym, err)
 		}
 	}
 
 	needSlots := plan != nil && plan.ShadowSlots > 0
-	maybeRanges := caps.NeedsShadowRoots && len(meta.rootInput.Safepoints) > 0 && len(meta.stackRanges) > 0
+	maybeRanges := caps.NeedsShadowRoots && len(in.RootInput.Safepoints) > 0 && len(in.StackRanges) > 0
 
 	// Stackless coroutine $resume functions receive tls directly as Param(0),
-	// so reuse Param(0) (materializing it in postFn b0 if unused in GoIR)
-	// instead of calling runtime.tlsPtr().
+	// so reuse Param(0) (materializing it in postFn b0 if unused) instead of
+	// calling runtime.tlsPtr().
 	isResumeTLS := strings.HasSuffix(preFn.Spec.Sym, "$resume") &&
 		len(preFn.Spec.Sig.Params) > 0 &&
 		cgu.Type(preFn.Spec.Sig.Params[0].TypeID).Kind() == lir.PhysPtr
@@ -99,8 +161,8 @@ func applyShadowAndTLS(
 
 	// Early fast exit before DomTree construction: no shadow roots/ranges AND
 	// no TLS hoisting or $resume Param(0) replacement is required.
-	if !needSlots && !maybeRanges && ((!isResumeTLS && len(meta.tlsCalls) <= 1) ||
-		(isResumeTLS && len(meta.tlsCalls) == 0)) {
+	if !needSlots && !maybeRanges && ((!isResumeTLS && len(in.TLSCalls) <= 1) ||
+		(isResumeTLS && len(in.TLSCalls) == 0)) {
 		return nil
 	}
 
@@ -115,20 +177,20 @@ func applyShadowAndTLS(
 		reachable[b] = true
 	}
 
-	var activeRanges []stackRootRange
+	var activeRanges []StackRange
 	var zeroRangeSlots []ssa.ValueID
 	if maybeRanges {
-		activeRanges, zeroRangeSlots = filterActiveStackRanges(preFn, meta, reachable)
+		activeRanges, zeroRangeSlots = filterActiveStackRanges(preFn, &in, reachable)
 	}
 	needShadow := needSlots || len(activeRanges) > 0
 
 	// Collect reachable existing runtime.tlsPtr() calls.
 	var existingTLSBlocks []ssa.BlockID
 	var existingTLSSet map[ssa.ValueID]bool
-	if len(meta.tlsCalls) > 0 {
-		existingTLSBlocks = make([]ssa.BlockID, 0, len(meta.tlsCalls))
-		existingTLSSet = make(map[ssa.ValueID]bool, len(meta.tlsCalls))
-		for _, vid := range meta.tlsCalls {
+	if len(in.TLSCalls) > 0 {
+		existingTLSBlocks = make([]ssa.BlockID, 0, len(in.TLSCalls))
+		existingTLSSet = make(map[ssa.ValueID]bool, len(in.TLSCalls))
+		for _, vid := range in.TLSCalls {
 			b := preFn.ValueBlock(vid)
 			if reachable[b] {
 				existingTLSSet[vid] = true
@@ -144,25 +206,15 @@ func applyShadowAndTLS(
 	}
 
 	// Compute physical pointer slot layout for each logical liveness slot.
-	// Single-pointer roots (PhysPtr, string, slice, interface) occupy 1 slot;
-	// multi-pointer small structs expand cleanly so no pointer field is dropped.
+	// Single-pointer roots occupy 1 slot; multi-pointer small structs expand
+	// cleanly so no pointer field is dropped.
 	var physSlots int32
 	var logicalBaseSlot []int32
-	var typePaths map[goir.TypeID][][]int
-	getExtractPaths := func(val ssa.ValueID) [][]int {
-		goTID, ok := meta.rootType[val]
-		if !ok {
-			return nil
-		}
-		if paths, cached := typePaths[goTID]; cached {
-			return paths
-		}
-		paths := tl.ptrExtractPaths(tl.pkg.Type(goTID))
-		typePaths[goTID] = paths
-		return paths
+	getExtractPaths := in.ExtractPaths
+	if getExtractPaths == nil {
+		getExtractPaths = func(ssa.ValueID) [][]int { return nil }
 	}
 	if needSlots {
-		typePaths = make(map[goir.TypeID][][]int, len(meta.rootType))
 		logicalWidth := make([]int32, plan.ShadowSlots)
 		for i := range logicalWidth {
 			logicalWidth[i] = 1
@@ -193,7 +245,7 @@ func applyShadowAndTLS(
 		var spBlocks []ssa.BlockID
 		seenSPBlk := make([]bool, preFn.NumBlocks())
 		if len(activeRanges) > 0 {
-			for sp, isSP := range meta.rootInput.Safepoints {
+			for sp, isSP := range in.RootInput.Safepoints {
 				if !isSP {
 					continue
 				}
@@ -262,6 +314,7 @@ func applyShadowAndTLS(
 				pushBlock = next
 			}
 		}
+		shrinkShadowRegionExit(preFn, &in, rpo, inRegion, pushBlock, spBlocks)
 	}
 
 	// Compute single dominating TLS block covering pushBlock and all existing TLS uses.
@@ -275,8 +328,6 @@ func applyShadowAndTLS(
 	// Rebuild postFn cleanly in one pass with hoisted TLS, shadow frame, slot spills,
 	// and balanced 2-operand gcPush*(tls, frame) / gcPop(tls, frame).
 	postFn := cgu.AddFunc(preFn.Spec)
-	// Swap postFn into fnIdx immediately and pop the trailing slot so cgu.Funcs
-	// preserves exact deterministic function order.
 	cgu.Funcs[fnIdx] = postFn
 	cgu.Funcs = cgu.Funcs[:len(cgu.Funcs)-1]
 
@@ -295,8 +346,6 @@ func applyShadowAndTLS(
 		origBlk ssa.BlockID
 	}
 
-	// Track predecessor correspondence only for blocks that actually start with
-	// OpPhi, avoiding per-block map allocations across non-Phi CFG blocks.
 	type blockEdge struct {
 		from, to ssa.BlockID
 	}
@@ -354,109 +403,22 @@ func applyShadowAndTLS(
 		postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: 0})
 	}
 
-	emitShadowPush := func(blk ssa.BlockID) {
-		// Initialize shadow frame slots to null before linking into g.gcFrame.
-		if physSlots > 0 {
-			nullPtr := postFn.AddValue(blk, lir.OpConstNull, tl.ptrT, 0, "")
-			for s := range physSlots {
-				sp := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, tl.shadowSlotOffset(s), "", frameVal)
-				_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, tl.wordSize, "", sp, nullPtr)
-			}
-		}
-		nRanges := int32(len(activeRanges))
-		if physSlots >= 5 || nRanges > 0 {
-			// Populate ShadowFrame.NSlots, NRanges, and inline [NRanges]RootRange
-			// ({Base, RTTI}) for runtime.gcPushN(tls, frame).
-			nSlotsVal := postFn.AddValue(blk, lir.OpConstInt, tl.i32T, int64(physSlots), "")
-			nSlotsPtr := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, tl.wordSize, "shadow.nSlots", frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, 4, "", nSlotsPtr, nSlotsVal)
-			nRangesVal := postFn.AddValue(blk, lir.OpConstInt, tl.i32T, int64(nRanges), "")
-			nRangesPtr := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, tl.wordSize+4, "shadow.nRanges", frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, 4, "", nRangesPtr, nRangesVal)
-			rangesOff := tl.shadowSlotOffset(physSlots)
-			for ri, sr := range activeRanges {
-				basePtr := valMap[sr.slot]
-				if sr.offset > 0 {
-					basePtr = postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, sr.offset, "", basePtr)
-				}
-				rttiPtr := postFn.AddValue(blk, lir.OpSymAddr, tl.ptrT, 0, sr.rttiSym)
-				rrOff := rangesOff + int64(ri)*2*tl.wordSize
-				bDst := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, rrOff, "shadow.range.base", frameVal)
-				_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, tl.addrSize, "", bDst, basePtr)
-				rDst := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, rrOff+tl.wordSize, "shadow.range.rtti", frameVal)
-				_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, tl.addrSize, "", rDst, rttiPtr)
-			}
-			push := postFn.AddValue(blk, lir.OpCall, tl.voidT, 0, "runtime.gcPushN", tlsVal, frameVal)
-			postFn.Value(push).AddFlags(lir.FlagNoUnwind)
-			return
-		}
-		push := postFn.AddValue(blk, lir.OpCall, tl.voidT, 0, gcPushHelperName(physSlots), tlsVal, frameVal)
-		postFn.Value(push).AddFlags(lir.FlagNoUnwind)
+	// Dynamic NSlots packing: when no stack ranges follow the pointer slots and
+	// physSlots >= 5 (gcPushN), pack only the K live pointers into slots 0..K-1
+	// and update frame.nSlots = K, eliminating all per-safepoint dead-slot zeroing.
+	dynamicNSlots := needSlots && len(activeRanges) == 0 && physSlots >= 5
+	var slotInStates [][]shadowSlotState
+	if needSlots && !dynamicNSlots {
+		slotInStates = computeShadowSlotInStates(
+			preFn, rpo, inRegion, pushBlock, &in, plan, physSlots, logicalBaseSlot, getExtractPaths,
+		)
 	}
+	shadowEmit := newShadowFrameEmitter(
+		cgu, preFn, postFn, types, sfLayout, valMap,
+		physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
+		dynamicNSlots, slotInStates,
+	)
 
-	emitShadowPop := func(blk ssa.BlockID) {
-		pop := postFn.AddValue(blk, lir.OpCall, tl.voidT, 0, "runtime.gcPop", tlsVal, frameVal)
-		postFn.Value(pop).AddFlags(lir.FlagNoUnwind)
-	}
-
-	extractPtr := func(blk ssa.BlockID, rootVal ssa.ValueID, path []int) ssa.ValueID {
-		cur := rootVal
-		for _, fieldIdx := range path {
-			curType := cgu.Type(postFn.Value(cur).TypeID)
-			var nextT lir.TypeID
-			switch curType.Kind() {
-			case lir.PhysStruct:
-				nextT = curType.FieldID(fieldIdx)
-			case lir.PhysArray:
-				nextT = curType.Elem().ID()
-			default:
-				nextT = tl.ptrT
-			}
-			cur = postFn.AddValue(blk, lir.OpSelectN, nextT, int64(fieldIdx), "", cur)
-		}
-		return cur
-	}
-
-	var boundPhys []bool
-	if physSlots > 0 {
-		boundPhys = make([]bool, physSlots)
-	}
-	directPtrPath := [][]int{{}}
-	emitSafepointSpills := func(blk ssa.BlockID, sm liveness.StackMap) {
-		clear(boundPhys)
-		for _, bd := range sm.Bindings {
-			mappedVal := valMap[bd.Value]
-			baseSlot := logicalBaseSlot[bd.Slot]
-			paths := getExtractPaths(bd.Value)
-			if len(paths) == 0 {
-				// Direct PhysPtr root.
-				paths = directPtrPath
-			}
-			for pi, path := range paths {
-				pSlot := baseSlot + int32(pi)
-				ptrVal := extractPtr(blk, mappedVal, path)
-				sp := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, tl.shadowSlotOffset(pSlot), "", frameVal)
-				_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, tl.wordSize, "", sp, ptrVal)
-				boundPhys[pSlot] = true
-			}
-		}
-		// Null any unused slots so dead pointers are never retained across GC.
-		var nullPtr ssa.ValueID
-		for s := range physSlots {
-			if boundPhys[s] {
-				continue
-			}
-			if nullPtr == ssa.NoValue {
-				nullPtr = postFn.AddValue(blk, lir.OpConstNull, tl.ptrT, 0, "")
-			}
-			sp := postFn.AddValue(blk, lir.OpFieldPtr, tl.ptrT, tl.shadowSlotOffset(s), "", frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, tl.voidT, tl.wordSize, "", sp, nullPtr)
-		}
-	}
-
-	// Emit blocks in exact RPO order first (guaranteeing dominating definitions,
-	// including tlsVal and frameVal, are created before any uses), then any
-	// unreachable blocks.
 	blockOrder := rpo
 	if len(rpo) < nBlocks {
 		blockOrder = make([]ssa.BlockID, 0, nBlocks)
@@ -468,23 +430,16 @@ func applyShadowAndTLS(
 		}
 	}
 
-	// Lazily created unwind landingpad for non-invoke unwinding calls inside the
-	// active shadow-frame region:
-	//   - Without defers: cleanup landingpad unlinks the shadow frame via
-	//     runtime.gcPop(tls, frame) before OpResume.
-	//   - With defers: enters __llgo_eh_enter_lpad, pops the shadow frame if the
-	//     defer-drain block lies outside the active shadow region, and branches
-	//     into the defer-drain block so deferred calls still execute.
 	var cleanupBlk ssa.BlockID
 	getCleanupBlk := func() ssa.BlockID {
 		if cleanupBlk != 0 {
 			return cleanupBlk
 		}
 		cleanupBlk = postFn.AddBlock()
-		lp := postFn.AddValue(cleanupBlk, lir.OpLandingPad, tl.ptrT, 0, "__llgo_eh_personality")
+		lp := postFn.AddValue(cleanupBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
 		postFn.Value(lp).AddFlags(lir.FlagCleanup)
-		emitShadowPop(cleanupBlk)
-		_ = postFn.AddValue(cleanupBlk, lir.OpResume, tl.voidT, 0, "", lp)
+		shadowEmit.emitPop(cleanupBlk)
+		_ = postFn.AddValue(cleanupBlk, lir.OpResume, types.VoidT, 0, "", lp)
 		postFn.SetBlock(cleanupBlk, lir.BlockUnreachable, nil, nil)
 		return cleanupBlk
 	}
@@ -494,22 +449,20 @@ func applyShadowAndTLS(
 			return deferLPadBlk
 		}
 		deferLPadBlk = postFn.AddBlock()
-		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, tl.ptrT, 0, "__llgo_eh_personality")
-		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, tl.voidT, 0, "__llgo_eh_enter_lpad", valMap[meta.ehSlot], ex)
+		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
+		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, types.VoidT, 0, "__llgo_eh_enter_lpad", valMap[in.EHSlot], ex)
 		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		if !inRegion[meta.deferDrainBlk] {
-			emitShadowPop(deferLPadBlk)
+		if !inRegion[in.DeferDrainBlk] {
+			shadowEmit.emitPop(deferLPadBlk)
 		}
-		postPredSources[meta.deferDrainBlk] = append(postPredSources[meta.deferDrainBlk], phiPredSource{
+		postPredSources[in.DeferDrainBlk] = append(postPredSources[in.DeferDrainBlk], phiPredSource{
 			prePredIdx: -1,
 			directVal:  ex,
 		})
-		postFn.SetBlock(deferLPadBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[meta.deferDrainBlk]})
+		postFn.SetBlock(deferLPadBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[in.DeferDrainBlk]})
 		return deferLPadBlk
 	}
 
-	// Reusable scratch buffers for instruction/terminator rewriting (AddValue,
-	// SetValueArgs, and SetBlock all copy their slice inputs immediately).
 	argBuf := make([]ssa.ValueID, 0, 8)
 	ctrlBuf := make([]ssa.ValueID, 0, 4)
 	caseBuf := make([]int64, 0, 4)
@@ -538,7 +491,7 @@ func applyShadowAndTLS(
 			vi++
 		}
 
-		// Phase 2: Copy OpParam + static OpStackAlloc (in b0) or OpLandingPad (first non-Phi of unwind target).
+		// Phase 2: Copy OpParam + static OpStackAlloc (in b0) or OpLandingPad.
 		if origBID == 0 {
 			for vi < ob.NumValues() && ob.Value(vi).Op == lir.OpParam {
 				pv := ob.Value(vi)
@@ -548,11 +501,13 @@ func applyShadowAndTLS(
 				valMap[pv.ID] = nv
 				if pv.ID == resumeTLSParam {
 					tlsVal = nv
+					shadowEmit.tlsVal = nv
 				}
 				vi++
 			}
 			if isResumeTLS && tlsVal == ssa.NoValue {
-				tlsVal = postFn.AddValue(nb, lir.OpParam, tl.ptrT, 0, "p0")
+				tlsVal = postFn.AddValue(nb, lir.OpParam, types.PtrT, 0, "p0")
+				shadowEmit.tlsVal = tlsVal
 			}
 			for vi < ob.NumValues() && ob.Value(vi).Op == lir.OpStackAlloc {
 				pv := ob.Value(vi)
@@ -562,22 +517,20 @@ func applyShadowAndTLS(
 				valMap[pv.ID] = nv
 				vi++
 			}
-			// Static entry-block alloca for the GC shadow frame.
 			if needShadow {
-				frameBytes := tl.shadowHeaderSize() + int64(physSlots)*tl.wordSize + int64(len(activeRanges))*2*tl.wordSize
-				frameVal = postFn.AddValue(nb, lir.OpStackAlloc, tl.ptrT, frameBytes, "gc_shadow_frame")
+				frameBytes := sfLayout.HeaderSize + int64(physSlots)*types.WordSize + int64(len(activeRanges))*2*types.WordSize
+				frameVal = postFn.AddValue(nb, lir.OpStackAlloc, types.PtrT, frameBytes, "gc_shadow_frame")
+				shadowEmit.frameVal = frameVal
 			}
-			// Zero-initialize every stack-range alloca at b0 entry so GC never
-			// observes uninitialized stack bytes before the first store.
 			if len(zeroRangeSlots) > 0 {
-				zeroB := postFn.AddValue(nb, lir.OpConstInt, tl.i8T, 0, "")
+				zeroB := postFn.AddValue(nb, lir.OpConstInt, types.I8T, 0, "")
 				for _, preSlot := range zeroRangeSlots {
 					slotBytes := preFn.Value(preSlot).AuxInt
 					if slotBytes <= 0 {
 						continue
 					}
-					szVal := postFn.AddValue(nb, lir.OpConstInt, tl.wordT, slotBytes, "")
-					_ = postFn.AddValue(nb, lir.OpMemset, tl.voidT, 1, "", valMap[preSlot], zeroB, szVal)
+					szVal := postFn.AddValue(nb, lir.OpConstInt, types.WordT, slotBytes, "")
+					_ = postFn.AddValue(nb, lir.OpMemset, types.VoidT, 1, "", valMap[preSlot], zeroB, szVal)
 				}
 			}
 		} else if vi < ob.NumValues() && ob.Value(vi).Op == lir.OpLandingPad {
@@ -589,22 +542,24 @@ func applyShadowAndTLS(
 			vi++
 		}
 
-		// Phase 3: Hoisted dominating runtime.tlsPtr() in tlsBlock (skipped when
-		// $resume already provides tls via Param(0)).
+		// Phase 3: Hoisted dominating runtime.tlsPtr() in tlsBlock.
 		if origBID == tlsBlock && !isResumeTLS {
-			tlsVal = postFn.AddValue(nb, lir.OpCall, tl.ptrT, 0, "runtime.tlsPtr")
+			tlsVal = postFn.AddValue(nb, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
 			postFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+			shadowEmit.tlsVal = tlsVal
 		}
 
 		// Phase 4: Shrink-wrapped runtime.gcPush*(tls, frame) at pushBlock entry.
 		if needShadow && origBID == pushBlock {
-			emitShadowPush(nb)
+			shadowEmit.emitPush(nb)
+		}
+		if needSlots && inRegion[origBID] {
+			shadowEmit.enterBlock(origBID, pushBlock)
 		}
 
-		// Phase 5: Copy remaining instructions, inserting safepoint root spills
-		// right before each active safepoint, gcPop right before OpResume, and
-		// cleanup BlockInvoke wrappers around non-invoke unwinding calls inside
-		// the active shadow-frame region.
+		// Phase 5: Copy remaining instructions, inserting safepoint root spills,
+		// gcPop before OpResume or non-defer unreachable traps, and cleanup
+		// BlockInvoke wrappers around unwinding calls in the active shadow region.
 		curBlk := nb
 		invokeCtrlID := ssa.NoValue
 		if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
@@ -616,14 +571,19 @@ func applyShadowAndTLS(
 				valMap[pv.ID] = tlsVal
 				continue
 			}
-			if needShadow && inRegion[origBID] {
+			prePopTrap := needShadow && inRegion[origBID] && !in.HasDefer &&
+				ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 &&
+				pv.ID != invokeCtrlID && IsNoHeapArgTrapCall(pv)
+			if prePopTrap {
+				shadowEmit.emitPop(curBlk)
+			} else if needShadow && inRegion[origBID] {
 				if physSlots > 0 {
 					if sm, isSP := plan.Maps[pv.ID]; isSP {
-						emitSafepointSpills(curBlk, sm)
+						shadowEmit.emitSafepointSpills(curBlk, sm)
 					}
 				}
 				if pv.Op == lir.OpResume {
-					emitShadowPop(curBlk)
+					shadowEmit.emitPop(curBlk)
 				}
 			}
 
@@ -639,12 +599,12 @@ func applyShadowAndTLS(
 			}
 			valMap[pv.ID] = nv
 
-			if needShadow && inRegion[origBID] && pv.ID != invokeCtrlID &&
+			if needShadow && inRegion[origBID] && !prePopTrap && pv.ID != invokeCtrlID &&
 				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				!pv.HasFlag(lir.FlagNoUnwind) {
 				bCont := postFn.AddBlock()
 				var unwBlk ssa.BlockID
-				if meta.hasDefer && meta.deferDrainBlk != 0 && reachable[meta.deferDrainBlk] {
+				if in.HasDefer && in.DeferDrainBlk != 0 && reachable[in.DeferDrainBlk] {
 					unwBlk = getDeferLPadBlk()
 				} else {
 					unwBlk = getCleanupBlk()
@@ -665,7 +625,7 @@ func applyShadowAndTLS(
 		}
 
 		if needShadow && inRegion[origBID] && ob.Kind() == lir.BlockRet {
-			emitShadowPop(curBlk)
+			shadowEmit.emitPop(curBlk)
 		}
 
 		succBuf = succBuf[:0]
@@ -684,7 +644,7 @@ func applyShadowAndTLS(
 		}
 
 		if allSuccsOutside && anySuccOutside {
-			emitShadowPop(curBlk)
+			shadowEmit.emitPop(curBlk)
 			for si := range ob.NumSuccs() {
 				origSucc := ob.Succ(si)
 				succBuf = append(succBuf, newBlk[origSucc])
@@ -692,7 +652,6 @@ func applyShadowAndTLS(
 			}
 			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 		} else if anySuccOutside {
-			// Mixed in-region / out-of-region successors: insert pop trampoline on each exiting edge.
 			var trampolines []struct {
 				bPop     ssa.BlockID
 				origSucc ssa.BlockID
@@ -704,7 +663,7 @@ func applyShadowAndTLS(
 					recordPred(origBID, origSucc)
 				} else {
 					bPop := postFn.AddBlock()
-					emitShadowPop(bPop)
+					shadowEmit.emitPop(bPop)
 					succBuf = append(succBuf, bPop)
 					trampolines = append(trampolines, struct {
 						bPop     ssa.BlockID

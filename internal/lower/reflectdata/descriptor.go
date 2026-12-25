@@ -293,6 +293,10 @@ func (b *typeDescBuilder) writePtrToThis(ptrToThisSym string) {
 }
 
 func (b *typeDescBuilder) finish(sym string, vis lir.Visibility) {
+	b.finishWithLinkage(sym, lir.LinkOnceODR, vis)
+}
+
+func (b *typeDescBuilder) finishWithLinkage(sym string, linkage lir.Linkage, vis lir.Visibility) {
 	ws := b.e.wordSize
 	if aligned := alignUp(int64(len(b.buf)), ws); aligned > int64(len(b.buf)) {
 		b.buf = append(b.buf, make([]byte, aligned-int64(len(b.buf)))...)
@@ -300,7 +304,7 @@ func (b *typeDescBuilder) finish(sym string, vis lir.Visibility) {
 	b.e.addGlobalIfNew(lir.Global{
 		Sym:     sym,
 		TypeID:  b.e.cgu.AddArrayType(b.e.i8T, int64(len(b.buf))),
-		Linkage: lir.LinkOnceODR,
+		Linkage: linkage,
 		Vis:     vis,
 		Const:   true,
 		Align:   int32(ws),
@@ -359,9 +363,19 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	}
 
 	var methods []concreteMethod
-	if t.Kind() != goir.TypeInterface && !e.opts.PruneMethodTables {
-		if ms := e.concreteMethodsFor(t); len(ms) > 0 {
-			methods = ms
+	if t.Kind() != goir.TypeInterface {
+		if !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata {
+			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
+				methods = ms
+			}
+		} else if len(e.opts.LiveMethodNames) > 0 {
+			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
+				for _, m := range ms {
+					if e.isLiveConcreteMethod(m) {
+						methods = append(methods, m)
+					}
+				}
+			}
 		}
 	}
 	declPkgPath := typeDeclPkgPath(t)
@@ -388,9 +402,13 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		fixedEnd += int64(len(methods)) * 16 // sizeof(abi.Method)
 	}
 
+	isAuthoritativeMethods := e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
+		len(methods) > 0 && typeDeclPkgPath(t) == e.pkg.PkgPath()
 	var ptrToThisSym string
 	if pt, ok := e.ptrToType[t.ID()]; ok {
 		ptrToThisSym = e.typeSym(pt)
+	} else if isAuthoritativeMethods && t.Kind() != goir.TypePointer && t.Name() != "" {
+		ptrToThisSym = e.emitSyntheticPtrTypeWithMethods(t, methods)
 	}
 
 	b := newTypeDescBuilder(e, fixedEnd)
@@ -471,43 +489,57 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
 	if hasUncommon {
-		pkgPath := declPkgPath
-		if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
-			pkgPath = methods[0].pkgPath
-		}
-		if pkgPath != "" {
-			pkgOff := b.addNameOff(pkgPath, "", false, false)
-			binary.LittleEndian.PutUint32(b.buf[uncommonOff:uncommonOff+4], uint32(pkgOff))
-		}
-		var xcount uint16
-		for _, m := range methods {
-			if isExportedName(m.name) {
-				xcount++
-			}
-		}
-		binary.LittleEndian.PutUint16(b.buf[uncommonOff+4:uncommonOff+6], uint16(len(methods)))
-		binary.LittleEndian.PutUint16(b.buf[uncommonOff+6:uncommonOff+8], xcount)
-		if len(methods) > 0 {
-			binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
-		}
-
-		for i, m := range methods {
-			mOff := methodsOff + int64(i)*16
-			nameOff := b.addNameOff(m.name, "", isExportedName(m.name), false)
-			mtypSym := e.ensureMethodMtypDescriptor(m.sig)
-			ifnSym := e.methodIfaceCallSym(t, m)
-			mtypOff := b.addIndirOff(mtypSym)
-			ifnOff := b.addIndirOff(ifnSym)
-			tfnOff := b.addIndirOff(m.sym)
-			binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
-			binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))
-			binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))
-			binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
-		}
+		e.writeUncommonMethods(b, t, declPkgPath, methods, uncommonOff, methodsOff)
 	}
 	b.writePtrToThis(ptrToThisSym)
-	b.finish(sym, e.symVis())
+	linkage := lir.LinkOnceODR
+	if isAuthoritativeMethods {
+		// Authoritative declaring package for a method-bearing concrete type:
+		// emit weak_odr so LLVM -O2 GlobalDCE cannot discard the descriptor
+		// before cross-package linking while still deduplicating with downstream
+		// linkonce_odr descriptors and dead-stripping unreferenced types at link time.
+		linkage = lir.LinkWeakODR
+	}
+	b.finishWithLinkage(sym, linkage, e.symVis())
 	return nil
+}
+
+func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64) {
+	if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
+		pkgPath = methods[0].pkgPath
+	}
+	if pkgPath != "" {
+		pkgOff := b.addNameOff(pkgPath, "", false, false)
+		binary.LittleEndian.PutUint32(b.buf[uncommonOff:uncommonOff+4], uint32(pkgOff))
+	}
+	var xcount uint16
+	for _, m := range methods {
+		if isExportedName(m.name) {
+			xcount++
+		}
+	}
+	binary.LittleEndian.PutUint16(b.buf[uncommonOff+4:uncommonOff+6], uint16(len(methods)))
+	binary.LittleEndian.PutUint16(b.buf[uncommonOff+6:uncommonOff+8], xcount)
+	if len(methods) > 0 {
+		binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
+	}
+
+	for i, m := range methods {
+		mOff := methodsOff + int64(i)*16
+		nameOff := b.addNameOff(m.name, "", isExportedName(m.name), false)
+		mtypSym := e.ensureMethodMtypDescriptor(m.sig)
+		mtypOff := b.addIndirOff(mtypSym)
+		var ifnOff, tfnOff int32
+		if e.isCallableUncommonMethod(m) {
+			ifnSym := e.methodIfaceCallSym(concreteT, m)
+			ifnOff = b.addIndirOff(ifnSym)
+			tfnOff = b.addIndirOff(m.sym)
+		}
+		binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
+		binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))
+		binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))
+		binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
+	}
 }
 
 func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {

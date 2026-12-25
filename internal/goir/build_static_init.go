@@ -4,140 +4,235 @@ import (
 	"encoding/binary"
 	"go/ast"
 	"go/constant"
+	"go/token"
 	gotypes "go/types"
 	"math"
+	"strconv"
 )
 
-func (b *pkgBuilder) encodeStaticConstInit(expr ast.Expr, dstType gotypes.Type, topLevel bool) ([]byte, bool) {
+type staticInitEncoder struct {
+	b       *pkgBuilder
+	pending []Global
+	nextSeq int
+}
+
+func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type) ([]byte, []GlobalReloc, []Global, bool) {
+	enc := staticInitEncoder{
+		b:       b,
+		nextSeq: b.staticInitCount,
+	}
+	data, relocs, ok := enc.encode(expr, dstType, true)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	b.staticInitCount = enc.nextSeq
+	return data, relocs, enc.pending, true
+}
+
+func (e *staticInitEncoder) allocSym() string {
+	sym := e.b.pkg.PkgPath() + ".$static." + strconv.Itoa(e.nextSeq)
+	e.nextSeq++
+	return sym
+}
+
+func (e *staticInitEncoder) putWord(dst []byte, v uint64) {
+	if e.b.pkg.WordSize() == 8 {
+		binary.LittleEndian.PutUint64(dst, v)
+	} else {
+		binary.LittleEndian.PutUint32(dst, uint32(v))
+	}
+}
+
+func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	expr = ast.Unparen(expr)
 	if expr == nil {
-		return nil, false
+		return nil, nil, false
 	}
+	b := e.b
 	tid := b.types.lower(dstType)
 	t := b.pkg.Type(tid)
 
 	if cl, ok := expr.(*ast.CompositeLit); ok {
-		return b.encodeStaticCompositeInit(cl, dstType, t, topLevel)
+		return e.encodeComposite(cl, dstType, t, topLevel)
+	}
+
+	// &CompositeLit -> pointer to synthetic static backing global (e.g. unicode.RangeTable).
+	if ue, ok := expr.(*ast.UnaryExpr); ok && ue.Op == token.AND && t.Kind() == TypePointer {
+		ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer)
+		if !ok {
+			return nil, nil, false
+		}
+		cl, ok := ast.Unparen(ue.X).(*ast.CompositeLit)
+		if !ok {
+			return nil, nil, false
+		}
+		elemGoT := ptrU.Elem()
+		elemTID := b.types.lower(elemGoT)
+		elemT := b.pkg.Type(elemTID)
+		if elemT.Size() <= 0 {
+			return nil, nil, false
+		}
+		elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
+		if !ok || int64(len(elemData)) != elemT.Size() {
+			return nil, nil, false
+		}
+		sym := e.allocSym()
+		bg := Global{
+			Sym:      sym,
+			TypeID:   elemTID,
+			Internal: true,
+			Align:    int32(max(elemT.Align(), 1)),
+		}
+		bg.SetData(elemData)
+		bg.SetRelocs(elemRelocs)
+		e.pending = append(e.pending, bg)
+		return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
 	}
 
 	tv, ok := b.info.Types[expr]
-	if !ok || tv.Value == nil {
-		return nil, false
+	if !ok {
+		return nil, nil, false
+	}
+	if tv.IsNil() {
+		switch t.Kind() {
+		case TypePointer, TypeUnsafePtr, TypeMap, TypeChan, TypeFunc, TypeInterface:
+			return make([]byte, t.Size()), nil, true
+		case TypeSlice:
+			if topLevel {
+				return nil, nil, true
+			}
+			return make([]byte, t.Size()), nil, true
+		}
+		return nil, nil, false
+	}
+	if tv.Value == nil {
+		return nil, nil, false
 	}
 	switch t.Kind() {
 	case TypeBool:
 		if constant.BoolVal(tv.Value) {
-			return []byte{1}, true
+			return []byte{1}, nil, true
 		}
-		return []byte{0}, true
+		return []byte{0}, nil, true
 	case TypeInt8:
 		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		return []byte{byte(int8(v))}, true
+		return []byte{byte(int8(v))}, nil, true
 	case TypeUint8:
 		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		return []byte{byte(v)}, true
+		return []byte{byte(v)}, nil, true
 	case TypeInt16:
 		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
 		var buf [2]byte
 		binary.LittleEndian.PutUint16(buf[:], uint16(int16(v)))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeUint16:
 		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
 		var buf [2]byte
 		binary.LittleEndian.PutUint16(buf[:], uint16(v))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeInt32:
 		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], uint32(int32(v)))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeUint32:
 		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], uint32(v))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeInt64:
 		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], uint64(v))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeUint64:
 		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], v)
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeInt:
 		v, _ := constant.Int64Val(constant.ToInt(tv.Value))
-		if b.pkg.WordSize() == 4 {
-			var buf [4]byte
-			binary.LittleEndian.PutUint32(buf[:], uint32(int32(v)))
-			return buf[:], true
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], uint64(v))
-		return buf[:], true
+		buf := make([]byte, b.pkg.WordSize())
+		e.putWord(buf, uint64(v))
+		return buf, nil, true
 	case TypeUint, TypeUintptr:
 		v, _ := constant.Uint64Val(constant.ToInt(tv.Value))
-		if b.pkg.WordSize() == 4 {
-			var buf [4]byte
-			binary.LittleEndian.PutUint32(buf[:], uint32(v))
-			return buf[:], true
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], v)
-		return buf[:], true
+		buf := make([]byte, b.pkg.WordSize())
+		e.putWord(buf, v)
+		return buf, nil, true
 	case TypeFloat32:
 		f, _ := constant.Float32Val(tv.Value)
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(f))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeFloat64:
 		f, _ := constant.Float64Val(tv.Value)
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeComplex64:
 		r, _ := constant.Float32Val(constant.Real(tv.Value))
 		im, _ := constant.Float32Val(constant.Imag(tv.Value))
 		var buf [8]byte
 		binary.LittleEndian.PutUint32(buf[0:4], math.Float32bits(r))
 		binary.LittleEndian.PutUint32(buf[4:8], math.Float32bits(im))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeComplex128:
 		r, _ := constant.Float64Val(constant.Real(tv.Value))
 		im, _ := constant.Float64Val(constant.Imag(tv.Value))
 		var buf [16]byte
 		binary.LittleEndian.PutUint64(buf[0:8], math.Float64bits(r))
 		binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(im))
-		return buf[:], true
+		return buf[:], nil, true
 	case TypeString:
-		if !topLevel {
-			return nil, false
+		s := constant.StringVal(tv.Value)
+		if topLevel {
+			return []byte(s), nil, true
 		}
-		return []byte(constant.StringVal(tv.Value)), true
+		ws := b.pkg.WordSize()
+		hdr := make([]byte, 2*ws)
+		if len(s) == 0 {
+			return hdr, nil, true
+		}
+		e.putWord(hdr[ws:2*ws], uint64(len(s)))
+		sym := e.allocSym()
+		u8 := b.pkg.AddBasicType(TypeUint8)
+		bg := Global{
+			Sym:      sym,
+			TypeID:   b.pkg.AddArrayType(u8, int64(len(s))),
+			Const:    true,
+			Internal: true,
+			Align:    1,
+		}
+		bg.SetData([]byte(s))
+		e.pending = append(e.pending, bg)
+		return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
 	}
-	return nil, false
+	return nil, nil, false
 }
 
-// encodeStaticCompositeInit folds pure-constant array, slice, and struct
-// composite literals (such as unicode/norm/idna lookup tables) directly into
-// static global byte payloads, eliminating giant runtime init() functions.
-func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, bool) {
+// encodeComposite folds pure-constant array, slice, and struct composite
+// literals (including nested static slices, strings, and &CompositeLit tables
+// such as unicode.RangeTable and hpack.staticTable) directly into static global
+// byte payloads and relocations, eliminating giant runtime init() functions.
+func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	if cl == nil {
-		return nil, false
+		return nil, nil, false
 	}
+	b := e.b
 	switch t.Kind() {
 	case TypeArray:
 		arrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Array)
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 		arrLen := t.ArrayLen()
 		elemSz := t.Elem().Size()
 		if arrLen < 0 || elemSz < 0 || arrLen*elemSz > 16<<20 {
-			return nil, false
+			return nil, nil, false
 		}
 		buf := make([]byte, arrLen*elemSz)
+		var relocs []GlobalReloc
 		elemGoT := arrU.Elem()
 		var idx int64
 		for _, elt := range cl.Elts {
@@ -145,39 +240,42 @@ func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType got
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				ktv, ok := b.info.Types[kv.Key]
 				if !ok || ktv.Value == nil {
-					return nil, false
+					return nil, nil, false
 				}
 				k, ok := constant.Int64Val(constant.ToInt(ktv.Value))
 				if !ok || k < 0 || k >= arrLen {
-					return nil, false
+					return nil, nil, false
 				}
 				idx = k
 				valExpr = kv.Value
 			}
 			if idx < 0 || idx >= arrLen {
-				return nil, false
+				return nil, nil, false
 			}
-			eb, ok := b.encodeStaticConstInit(valExpr, elemGoT, false)
+			eb, er, ok := e.encode(valExpr, elemGoT, false)
 			if !ok || int64(len(eb)) != elemSz {
-				return nil, false
+				return nil, nil, false
 			}
-			copy(buf[idx*elemSz:(idx+1)*elemSz], eb)
+			off := idx * elemSz
+			copy(buf[off:off+elemSz], eb)
+			for _, r := range er {
+				r.Offset += off
+				relocs = append(relocs, r)
+			}
 			idx++
 		}
-		return buf, true
+		return buf, relocs, true
 
 	case TypeSlice:
-		if !topLevel {
-			return nil, false
-		}
 		slU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Slice)
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 		elemGoT := slU.Elem()
-		elemSz := t.Elem().Size()
+		elemT := t.Elem()
+		elemSz := elemT.Size()
 		if elemSz <= 0 || len(cl.Elts) == 0 {
-			return nil, false
+			return nil, nil, false
 		}
 		var maxLen int64
 		var curIdx int64
@@ -185,11 +283,11 @@ func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType got
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				ktv, ok := b.info.Types[kv.Key]
 				if !ok || ktv.Value == nil {
-					return nil, false
+					return nil, nil, false
 				}
 				k, ok := constant.Int64Val(constant.ToInt(ktv.Value))
 				if !ok || k < 0 {
-					return nil, false
+					return nil, nil, false
 				}
 				curIdx = k
 			}
@@ -199,9 +297,10 @@ func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType got
 			curIdx++
 		}
 		if maxLen <= 0 || maxLen*elemSz > 16<<20 {
-			return nil, false
+			return nil, nil, false
 		}
 		buf := make([]byte, maxLen*elemSz)
+		var relocs []GlobalReloc
 		curIdx = 0
 		for _, elt := range cl.Elts {
 			valExpr := elt
@@ -211,32 +310,56 @@ func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType got
 				curIdx = k
 				valExpr = kv.Value
 			}
-			eb, ok := b.encodeStaticConstInit(valExpr, elemGoT, false)
+			eb, er, ok := e.encode(valExpr, elemGoT, false)
 			if !ok || int64(len(eb)) != elemSz {
-				return nil, false
+				return nil, nil, false
 			}
-			copy(buf[curIdx*elemSz:(curIdx+1)*elemSz], eb)
+			off := curIdx * elemSz
+			copy(buf[off:off+elemSz], eb)
+			for _, r := range er {
+				r.Offset += off
+				relocs = append(relocs, r)
+			}
 			curIdx++
 		}
-		return buf, true
+		if topLevel {
+			return buf, relocs, true
+		}
+		sym := e.allocSym()
+		arrTID := b.pkg.AddArrayType(elemT.ID(), maxLen)
+		bg := Global{
+			Sym:      sym,
+			TypeID:   arrTID,
+			Internal: true,
+			Align:    int32(max(elemT.Align(), 1)),
+		}
+		bg.SetData(buf)
+		bg.SetRelocs(relocs)
+		e.pending = append(e.pending, bg)
+		ws := b.pkg.WordSize()
+		hdr := make([]byte, 3*ws)
+		e.putWord(hdr[ws:2*ws], uint64(maxLen))
+		e.putWord(hdr[2*ws:3*ws], uint64(maxLen))
+		return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
 
 	case TypeStruct:
 		stU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Struct)
 		if !ok || stU.NumFields() != t.NumFields() {
-			return nil, false
+			return nil, nil, false
 		}
 		sz := t.Size()
 		if sz < 0 || sz > 16<<20 {
-			return nil, false
+			return nil, nil, false
 		}
 		buf := make([]byte, sz)
+		var relocs []GlobalReloc
 		for i, elt := range cl.Elts {
 			fi := i
 			valExpr := elt
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				id, ok := kv.Key.(*ast.Ident)
 				if !ok {
-					return nil, false
+					return nil, nil, false
 				}
 				fi = -1
 				for j := range stU.NumFields() {
@@ -246,23 +369,27 @@ func (b *pkgBuilder) encodeStaticCompositeInit(cl *ast.CompositeLit, dstType got
 					}
 				}
 				if fi < 0 {
-					return nil, false
+					return nil, nil, false
 				}
 				valExpr = kv.Value
 			}
 			if fi < 0 || fi >= t.NumFields() {
-				return nil, false
+				return nil, nil, false
 			}
 			fDesc := t.Field(fi)
 			fGoT := stU.Field(fi).Type()
 			fSz := t.FieldType(fi).Size()
-			fb, ok := b.encodeStaticConstInit(valExpr, fGoT, false)
+			fb, fr, ok := e.encode(valExpr, fGoT, false)
 			if !ok || int64(len(fb)) != fSz || fDesc.Offset+fSz > sz {
-				return nil, false
+				return nil, nil, false
 			}
 			copy(buf[fDesc.Offset:fDesc.Offset+fSz], fb)
+			for _, r := range fr {
+				r.Offset += fDesc.Offset
+				relocs = append(relocs, r)
+			}
 		}
-		return buf, true
+		return buf, relocs, true
 	}
-	return nil, false
+	return nil, nil, false
 }

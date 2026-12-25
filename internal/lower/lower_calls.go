@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -47,7 +48,8 @@ func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
 
 func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 	if sym == "runtime.tlsPtr" || sym == "runtime.keepAlive" || sym == "runtime.ehPayloadData" ||
-		sym == "runtime.cgocallbackExit" || sym == "runtime.cgocallbackUnwind" {
+		sym == "runtime.cgocallbackExit" || sym == "runtime.cgocallbackUnwind" ||
+		sym == "runtime.coroFreeFrame" {
 		return false
 	}
 	if fl.pl.facts != nil {
@@ -168,17 +170,28 @@ func isNoUnwindRuntimeCall(sym string) bool {
 	case "runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
 		"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
 		"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
-		"runtime.strequal", "runtime.strequalVal", "runtime.memequal",
+		"runtime.strequal", "runtime.strequalVal", "runtime.memequal", "runtime.cmpstring",
 		"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
 		"runtime.convT", "runtime.makeClosure",
+		"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcPop",
+		"runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN",
+		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
 		"runtime.slicebytetostring", "runtime.stringtoslicebyte",
 		"runtime.stringtoslicerune", "runtime.slicerunetostring",
 		"runtime.concatstrings", "runtime.intstring",
+		"runtime.decoderune", "runtime.decoderuneAt",
 		"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
 		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
 		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-		"runtime.chanlen", "runtime.chancap",
-		"runtime.itabType", "runtime.getClosureCtx", "runtime.setClosureCtx":
+		"runtime.mapclear", "runtime.mapiterinit", "runtime.mapiternext", "runtime.maplen",
+		"runtime.assertI2TCheck", "runtime.itabType",
+		"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
+		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
+		"runtime.newproc", "runtime.newprocFunc",
+		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck",
+		"runtime.printbool", "runtime.printeface", "runtime.printfloat", "runtime.printint",
+		"runtime.printnl", "runtime.printpointer", "runtime.printslice", "runtime.printsp",
+		"runtime.printstring", "runtime.printuint":
 		return true
 	}
 	return false
@@ -198,8 +211,27 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
 	if op == lir.OpCall {
-		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && fl.pl.facts.Func(sym).IsPureLeaf()) {
+		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
+		pkgPath := fl.pl.pkg.PkgPath()
+		switch v.Op() {
+		case goir.OpIfaceCall:
+			if !fl.pl.facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MayPanic() {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			}
+		case goir.OpCallIndirect:
+			if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
+				if pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			} else if v.HasFlag(goir.FlagDirectCall) && strings.HasSuffix(fl.goFn.Sym(), "$resume") {
+				baseSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+				if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			}
 		}
 	}
 	if safepoint {

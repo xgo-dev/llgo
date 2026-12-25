@@ -1,0 +1,343 @@
+package ipa
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
+
+func isExportedMethodName(name string) bool {
+	r, _ := utf8.DecodeRuneInString(name)
+	return r != utf8.RuneError && unicode.IsUpper(r)
+}
+
+func recvPkgPath(recv, fallback string) string {
+	base := strings.TrimPrefix(recv, "*")
+	if strings.HasPrefix(base, "struct{") || strings.HasPrefix(base, "interface{") {
+		return fallback
+	}
+	if br := strings.IndexByte(base, '['); br >= 0 {
+		base = base[:br]
+	}
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		return base[:dot]
+	}
+	return fallback
+}
+
+// methodKeyForSym returns the canonical method-table key matching
+// reflectdata.methodKey (`Name` for exported, `pkgPath.Name` for unexported)
+// when sym is a defined Go method symbol `(<recv>).<Method>`.
+func methodKeyForSym(sym, fallbackPkg string) (string, bool) {
+	if !strings.HasPrefix(sym, "(") {
+		return "", false
+	}
+	idx := strings.LastIndex(sym, ").")
+	if idx <= 1 || idx+2 >= len(sym) {
+		return "", false
+	}
+	mname := sym[idx+2:]
+	if mname == "" || strings.ContainsAny(mname, "$./()") {
+		return "", false
+	}
+	if isExportedMethodName(mname) {
+		return mname, true
+	}
+	pkg := recvPkgPath(sym[1:idx], fallbackPkg)
+	if pkg == "" {
+		return mname, true
+	}
+	return pkg + "." + mname, true
+}
+
+func bareSlotKeyOf(qualSlot string) string {
+	if i := strings.LastIndexByte(qualSlot, '#'); i > 0 {
+		return qualSlot[:i]
+	}
+	return qualSlot
+}
+
+func (a *analyzeState) indexPkgMethodKeys(pkgPath string, s *goir.RawSummary) {
+	var byKey map[string][]string
+	for i := range s.Funcs {
+		fs := &s.Funcs[i]
+		if fs.IsDecl || fs.Sym == "" {
+			continue
+		}
+		mk, ok := methodKeyForSym(fs.Sym, pkgPath)
+		if !ok {
+			continue
+		}
+		if byKey == nil {
+			byKey = make(map[string][]string)
+		}
+		byKey[mk] = append(byKey[mk], fs.Sym)
+		if fs.MethodSlotKey != "" && fs.MethodSlotKey != mk {
+			byKey[fs.MethodSlotKey] = append(byKey[fs.MethodSlotKey], fs.Sym)
+		}
+	}
+	if len(byKey) > 0 {
+		a.pkgMethodsByKey[pkgPath] = byKey
+	}
+
+	for qualSlot, reqSlots := range s.IfaceMethodSets {
+		if qualSlot == "" || len(reqSlots) <= 1 {
+			continue
+		}
+		if _, exists := a.ifaceMethodSets[qualSlot]; exists {
+			continue
+		}
+		cp := slices.Clone(reqSlots)
+		slices.Sort(cp)
+		cp = slices.Compact(cp)
+		a.ifaceMethodSets[qualSlot] = cp
+		for _, req := range cp {
+			a.qualSlotsByBare[req] = append(a.qualSlotsByBare[req], qualSlot)
+		}
+	}
+}
+
+func (a *analyzeState) addLiveMethodName(mk string) {
+	if mk == "" || a.liveMethodNames[mk] {
+		return
+	}
+	a.liveMethodNames[mk] = true
+	if a.allMTActivated {
+		return
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] {
+			continue
+		}
+		if syms := a.pkgMethodsByKey[pkgPath][mk]; len(syms) > 0 {
+			for _, sym := range syms {
+				a.markFuncReachable(sym)
+			}
+		}
+	}
+}
+
+func (a *analyzeState) markPkgLiveMethodNames(pkgPath string) {
+	if a.allMTActivated || len(a.liveMethodNames) == 0 {
+		return
+	}
+	byKey := a.pkgMethodsByKey[pkgPath]
+	if len(byKey) == 0 {
+		return
+	}
+	if len(byKey) <= len(a.liveMethodNames) {
+		for mk, syms := range byKey {
+			if a.liveMethodNames[mk] {
+				for _, sym := range syms {
+					a.markFuncReachable(sym)
+				}
+			}
+		}
+		return
+	}
+	for mk := range a.liveMethodNames {
+		for _, sym := range byKey[mk] {
+			a.markFuncReachable(sym)
+		}
+	}
+}
+
+func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string) {
+	mset := a.liveBoxedBySlot[slotKey]
+	if mset == nil {
+		mset = make(map[string]struct{})
+		a.liveBoxedBySlot[slotKey] = mset
+	}
+	if _, exists := mset[concreteMethod]; !exists {
+		mset[concreteMethod] = struct{}{}
+		if a.slotCalled[slotKey] || a.allMTActivated {
+			a.markSymReachable(concreteMethod)
+		} else if a.methodMetaActivated {
+			if rec, ok := a.funcBySym[concreteMethod]; ok {
+				a.markPkgReachable(rec.pkgPath)
+			}
+		}
+	}
+}
+
+func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
+	if bi.SlotKey == "" || bi.ConcreteMethod == "" {
+		return
+	}
+	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod)
+
+	if len(a.qualSlotsByBare) == 0 {
+		return
+	}
+	recv := bi.Receiver
+	if recv == "" {
+		recv, _, _ = parseMethodReceiver(bi.ConcreteMethod)
+	}
+	if recv == "" {
+		return
+	}
+	rmap := a.liveRecvSlots[recv]
+	if rmap == nil {
+		rmap = make(map[string]string)
+		a.liveRecvSlots[recv] = rmap
+	}
+	if _, dup := rmap[bi.SlotKey]; dup {
+		return
+	}
+	rmap[bi.SlotKey] = bi.ConcreteMethod
+
+	for _, qualSlot := range a.qualSlotsByBare[bi.SlotKey] {
+		reqSlots := a.ifaceMethodSets[qualSlot]
+		if len(rmap) < len(reqSlots) {
+			continue
+		}
+		allMatch := true
+		for _, req := range reqSlots {
+			if _, ok := rmap[req]; !ok {
+				allMatch = false
+				break
+			}
+		}
+		if !allMatch {
+			continue
+		}
+		bare := bareSlotKeyOf(qualSlot)
+		if target := rmap[bare]; target != "" {
+			a.addBoxedSlotTarget(qualSlot, target)
+		}
+	}
+}
+
+func computeLiveMethodNamesHash(names []string) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("llgo-ipa-live-methods-v1\x00"))
+	var n [4]byte
+	binary.LittleEndian.PutUint32(n[:], uint32(len(names)))
+	h.Write(n[:])
+	for _, s := range names {
+		binary.LittleEndian.PutUint32(n[:], uint32(len(s)))
+		h.Write(n[:])
+		h.Write([]byte(s))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func isMethodFuncSym(sym string) bool {
+	if !strings.HasPrefix(sym, "(") {
+		return false
+	}
+	idx := strings.LastIndex(sym, ").")
+	if idx <= 1 || idx+2 >= len(sym) {
+		return false
+	}
+	mname := sym[idx+2:]
+	return mname != "" && !strings.ContainsAny(mname, "$./()")
+}
+
+func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
+	s := a.pkgByPath[pkgPath]
+	if s == nil {
+		return
+	}
+	for i := range s.Funcs {
+		fs := &s.Funcs[i]
+		if !fs.IsDecl && isMethodFuncSym(fs.Sym) {
+			a.markFuncReachable(fs.Sym)
+		}
+	}
+}
+
+// activateMethodMetadata records Level 1 method-metadata observability:
+// owning packages of boxed concrete types are marked pkgReachable so their
+// authoritative LinkOnceODR RTTI descriptors (with accurate UncommonType
+// Mcount/Xcount) are emitted and linked before dependents, WITHOUT marking
+// uncalled method bodies funcReachable.
+func (a *analyzeState) activateMethodMetadata() {
+	if a.methodMetaActivated {
+		return
+	}
+	a.methodMetaActivated = true
+	for _, methods := range a.liveBoxedBySlot {
+		for m := range methods {
+			if rec, ok := a.funcBySym[m]; ok {
+				a.markPkgReachable(rec.pkgPath)
+			}
+		}
+	}
+}
+
+// LiveDefinedFuncsForPkg computes the shared intra-package live defined
+// function set for Stage 5 (coro) and Stage 6 (lower) from Level 2 callable
+// IPA reachability plus stage-local additions (newly synthesized functions
+// absent from Stage 2 IPA, extraLive relocation targets, exported/Wasm entry
+// points, init functions, and all defined methods under NeedsAllMethodTables).
+// Metadata-only uncalled methods (Level 1 only) are NOT retained. Returns nil
+// when conservative full-package lowering is required.
+func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[string]bool) map[string]bool {
+	if pkg == nil || p == nil || p.caps.PluginHostOpenWorld {
+		return nil
+	}
+	pkgPath := pkg.PkgPath()
+	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || p.IsSharedStdPkg(pkgPath) {
+		return nil
+	}
+	pf, ok := p.PkgFacts(pkgPath)
+	if !ok || !pf.Reachable {
+		return nil
+	}
+	needsAllMT := p.NeedsAllMethodTablesForPkg(pkgPath)
+	defined := make(map[string]goir.Func, pkg.NumFuncs())
+	live := make(map[string]bool, pkg.NumFuncs())
+	var queue []string
+	enqueue := func(sym string) {
+		if live[sym] {
+			return
+		}
+		live[sym] = true
+		queue = append(queue, sym)
+	}
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		sym := fn.Sym()
+		defined[sym] = fn
+		if !p.HasFunc(sym) || p.Func(sym).Reachable() ||
+			extraLive[sym] ||
+			fn.IsExported() || fn.WasmExportName() != "" ||
+			isInitFuncSym(pkgPath, sym) ||
+			sym == "main.main" || sym == pkgPath+".main" ||
+			(needsAllMT && isMethodFuncSym(sym)) {
+			enqueue(sym)
+		}
+	}
+	if len(live) == len(defined) {
+		return nil
+	}
+	for head := 0; head < len(queue); head++ {
+		fn := defined[queue[head]]
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				switch v.Op() {
+				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
+					if sym := v.SymName(); sym != "" {
+						if _, isDef := defined[sym]; isDef {
+							enqueue(sym)
+						}
+					}
+				}
+			}
+		}
+	}
+	return live
+}

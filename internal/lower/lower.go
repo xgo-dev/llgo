@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/dwarfgen"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/lower/staticdata"
@@ -48,11 +49,13 @@ const MaxScalarAggregateBytes int64 = 64
 
 // Keep typed references to subpackage contracts explicit for arch_test boundary verification.
 var (
-	_ func(*goir.Package, *lir.CGU, reflectdata.Options) error                   = reflectdata.Lower
-	_ func(*goir.Package, *lir.CGU, staticdata.Options) error                    = staticdata.Lower
-	_ func(*lir.Func, liveness.RootInput, gc.GCModeCaps) (*liveness.Plan, error) = liveness.Analyze
-	_ func(*lir.CGU, dwarfgen.Options) error                                     = dwarfgen.Emit
-	_ func(*lir.CGU, int64) error                                                = (*lir.CGU).VerifyAggregateLimit
+	_ func(*goir.Package, *lir.CGU, reflectdata.Options) error                             = reflectdata.Lower
+	_ func(*goir.Package, *lir.CGU, staticdata.Options) error                              = staticdata.Lower
+	_ func(*lir.Func, liveness.RootInput, gc.GCModeCaps) (*liveness.Plan, error)           = liveness.Analyze
+	_ func(*lir.CGU, int, gcshadow.Types, gcshadow.Input, gc.GCModeCaps, *ssa.Cache) error = gcshadow.Apply
+	_ func(*lir.CGU, int64) error                                                          = gcshadow.AttachRuntimeInlineHooks
+	_ func(*lir.CGU, dwarfgen.Options) error                                               = dwarfgen.Emit
+	_ func(*lir.CGU, int64) error                                                          = (*lir.CGU).VerifyAggregateLimit
 	_ bitvec.BitVec
 )
 
@@ -102,8 +105,23 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.1b: Materialize RTTI type descriptors, synthesized Eq/Hash helpers,
 	// and interface itables.
+	var liveMethodNames map[string]bool
+	pruneMT := false
+	keepMethodMeta := false
+	if facts != nil {
+		keepMethodMeta = facts.MethodMetadataObservableForPkg(pkg.PkgPath())
+		if liveNames := facts.LiveMethodNamesForPkg(pkg.PkgPath()); liveNames != nil {
+			pruneMT = true
+			liveMethodNames = make(map[string]bool, len(liveNames))
+			for _, mk := range liveNames {
+				liveMethodNames[mk] = true
+			}
+		}
+	}
 	reflectOpts := reflectdata.Options{
-		PruneMethodTables:   facts != nil && !facts.NeedsAllMethodTablesForPkg(pkg.PkgPath()),
+		PruneMethodTables:   pruneMT,
+		KeepMethodMetadata:  keepMethodMeta,
+		LiveMethodNames:     liveMethodNames,
 		Target:              opts.Target,
 		GoVersion:           opts.GoVersion,
 		CallConv:            opts.CallConv,
@@ -144,9 +162,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
+			markNoUnwindCalls(cgu.Funcs[fnIdx], facts)
 			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, fnCaps, opts.Cache); err != nil {
 				return nil, err
 			}
+			applyFuncNoUnwindAttr(cgu.Funcs[fnIdx], fn, meta)
 		}
 	}
 
@@ -362,6 +382,57 @@ func lirTypesEqual(cgu *lir.CGU, a, b lir.TypeID) bool {
 	}
 	return true
 }
+
+// AttachRuntimeInlineHooks delegates to gcshadow.AttachRuntimeInlineHooks to
+// attach Stage 6 alwaysinline LIR fast-path bodies for runtime GC/TLS hooks.
+func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
+	return gcshadow.AttachRuntimeInlineHooks(cgu, wordSize)
+}
+
+func applyShadowAndTLS(
+	cgu *lir.CGU,
+	fnIdx int,
+	tl *typeLowerer,
+	meta *funcLowerMeta,
+	caps gc.GCModeCaps,
+	cache *ssa.Cache,
+) error {
+	var typePaths map[goir.TypeID][][]int
+	in := gcshadow.Input{
+		RootInput:       meta.rootInput,
+		TLSCalls:        meta.tlsCalls,
+		StackRanges:     meta.stackRanges,
+		HasDefer:        meta.hasDefer,
+		EHSlot:          meta.ehSlot,
+		DeferDrainBlk:   meta.deferDrainBlk,
+		DeferDrainExPhi: meta.deferDrainExPhi,
+		ExtractPaths: func(val ssa.ValueID) [][]int {
+			goTID, ok := meta.rootType[val]
+			if !ok {
+				return nil
+			}
+			if typePaths == nil {
+				typePaths = make(map[goir.TypeID][][]int, len(meta.rootType))
+			}
+			if paths, cached := typePaths[goTID]; cached {
+				return paths
+			}
+			paths := tl.ptrExtractPaths(tl.pkg.Type(goTID))
+			typePaths[goTID] = paths
+			return paths
+		},
+	}
+	types := gcshadow.Types{
+		VoidT:    tl.voidT,
+		I8T:      tl.i8T,
+		I32T:     tl.i32T,
+		WordT:    tl.wordT,
+		PtrT:     tl.ptrT,
+		WordSize: tl.wordSize,
+		AddrSize: tl.addrSize,
+	}
+	return gcshadow.Apply(cgu, fnIdx, types, in, caps, cache)
+}
 func lirFuncCallsAlloc(fn *lir.Func) bool {
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
@@ -385,37 +456,10 @@ func isLowerInitSym(pkgPath, sym string) bool {
 	return false
 }
 
-func isLowerExportedMethodSym(sym string) bool {
-	if !strings.HasPrefix(sym, "(") {
-		return false
-	}
-	idx := strings.LastIndex(sym, ").")
-	if idx < 0 || idx+2 >= len(sym) {
-		return false
-	}
-	mname := sym[idx+2:]
-	if strings.ContainsAny(mname, "$./()") {
-		return false
-	}
-	c := mname[0]
-	return c >= 'A' && c <= 'Z'
-}
-
-// computeLowerLiveFuncs computes the intra-package live defined-function set
-// when closed-world IPA facts allow omitting provably dead unreachable bodies.
-// Any symbol referenced by staticdata/reflectdata relocations or transitively
-// reachable from a live function or exported method (under NeedsAllMethodTables)
-// is retained so link-time symbol resolution and reflection remain 100% sound.
+// computeLowerLiveFuncs delegates to IPA's shared Level 2 live-function closure
+// while adding Stage 6.1 staticdata/reflectdata relocation and helper targets.
 func computeLowerLiveFuncs(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts) map[string]bool {
-	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
-		return nil
-	}
-	pkgPath := pkg.PkgPath()
-	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
-		return nil
-	}
-	pf, ok := facts.PkgFacts(pkgPath)
-	if !ok || !pf.Reachable || facts.NeedsAllMethodTablesForPkg(pkgPath) {
+	if pkg == nil || facts == nil {
 		return nil
 	}
 	relocRefs := make(map[string]bool, len(cgu.Globals))
@@ -426,7 +470,6 @@ func computeLowerLiveFuncs(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFa
 			}
 		}
 	}
-	// Also retain any symbol referenced by already-emitted reflectdata/staticdata helper functions.
 	for _, lf := range cgu.Funcs {
 		for bi := range lf.NumBlocks() {
 			b := lf.Block(ssa.BlockID(bi))
@@ -438,53 +481,5 @@ func computeLowerLiveFuncs(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFa
 			}
 		}
 	}
-
-	needsAllMT := facts.NeedsAllMethodTablesForPkg(pkgPath)
-	defined := make(map[string]goir.Func, pkg.NumFuncs())
-	live := make(map[string]bool, pkg.NumFuncs())
-	var queue []string
-	enqueue := func(sym string) {
-		if live[sym] {
-			return
-		}
-		live[sym] = true
-		queue = append(queue, sym)
-	}
-	for fi := range pkg.NumFuncs() {
-		fn := pkg.FuncAt(fi)
-		if !fn.Valid() || !fn.IsDefined() {
-			continue
-		}
-		sym := fn.Sym()
-		defined[sym] = fn
-		if !facts.HasFunc(sym) || facts.Func(sym).Reachable() ||
-			relocRefs[sym] ||
-			fn.IsExported() || fn.WasmExportName() != "" ||
-			isLowerInitSym(pkgPath, sym) ||
-			sym == "main.main" || sym == pkgPath+".main" ||
-			(needsAllMT && isLowerExportedMethodSym(sym)) {
-			enqueue(sym)
-		}
-	}
-	if len(live) == len(defined) {
-		return nil
-	}
-	for head := 0; head < len(queue); head++ {
-		fn := defined[queue[head]]
-		for bi := range fn.NumBlocks() {
-			blk := fn.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				v := fn.Value(blk.ValueID(vi))
-				switch v.Op() {
-				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
-					if sym := v.SymName(); sym != "" {
-						if _, isDef := defined[sym]; isDef {
-							enqueue(sym)
-						}
-					}
-				}
-			}
-		}
-	}
-	return live
+	return facts.LiveDefinedFuncsForPkg(pkg, relocRefs)
 }

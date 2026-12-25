@@ -2,12 +2,109 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+// collectTransientResumeRetSlots identifies b0 OpAlloc values in a $resume
+// function that serve exclusively as transient child-resume retSlots whose
+// values are loaded immediately after non-safepoint runtime.coroFreeFrame and
+// never escape or survive across any safepoint. Skipping ShadowFrame.Ranges
+// for these slots avoids N entry memsets, N range descriptors, and enables
+// dynamic NSlots packing.
+func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.ValueID]bool {
+	if !strings.HasSuffix(fn.Sym(), "$resume") || fn.NumBlocks() == 0 {
+		return nil
+	}
+	b0 := fn.BlockAt(0)
+	// Map OpAlloc tuple ID -> its data projection OpSelectN(0) ID.
+	allocToPtr := make(map[ssa.ValueID]ssa.ValueID)
+	ptrToAlloc := make(map[ssa.ValueID]ssa.ValueID)
+	for vi := range b0.NumValues() {
+		v := b0.Value(vi)
+		if v.Op() == goir.OpAlloc {
+			allocToPtr[v.ID()] = ssa.NoValue
+		} else if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() > 0 {
+			src := v.ArgID(0)
+			if _, ok := allocToPtr[src]; ok {
+				allocToPtr[src] = v.ID()
+				ptrToAlloc[v.ID()] = src
+			}
+		}
+	}
+	if len(ptrToAlloc) == 0 {
+		return nil
+	}
+	// Map derived values (OpConvert / OpFieldAddr) back to their root b0 OpAlloc.
+	valOwner := make(map[ssa.ValueID]ssa.ValueID, len(ptrToAlloc)*2)
+	for ptrID, allocID := range ptrToAlloc {
+		valOwner[ptrID] = allocID
+	}
+	disqualified := make(map[ssa.ValueID]bool)
+	for _, bid := range rpo {
+		gb := fn.BlockAt(int(bid))
+		seenSafepoint := false
+		for vi := range gb.NumValues() {
+			v := gb.Value(vi)
+			op := v.Op()
+			// Check if any operand derives from a candidate b0 OpAlloc.
+			for ai := range v.NumArgs() {
+				owner, ok := valOwner[v.ArgID(ai)]
+				if !ok || disqualified[owner] {
+					continue
+				}
+				switch op {
+				case goir.OpConvert, goir.OpFieldAddr:
+					if ai == 0 {
+						valOwner[v.ID()] = owner
+					} else {
+						disqualified[owner] = true
+					}
+				case goir.OpCallIndirect:
+					if !v.HasFlag(goir.FlagDirectCall) {
+						disqualified[owner] = true
+					}
+				case goir.OpLoad:
+					if seenSafepoint {
+						disqualified[owner] = true
+					}
+				default:
+					disqualified[owner] = true
+				}
+			}
+			// Track whether any instruction before subsequent loads in this block
+			// could act as a safepoint.
+			switch op {
+			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
+				goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
+				goir.OpSelectN, goir.OpFieldAddr, goir.OpConvert, goir.OpLoad, goir.OpStore,
+				goir.OpPhi, goir.OpParam, goir.OpAlloc:
+			case goir.OpCall:
+				if v.SymName() != "runtime.coroFreeFrame" {
+					seenSafepoint = true
+				}
+			default:
+				seenSafepoint = true
+			}
+		}
+		for ci := range gb.NumControls() {
+			if owner, ok := valOwner[gb.Control(ci)]; ok {
+				disqualified[owner] = true
+			}
+		}
+	}
+	out := make(map[ssa.ValueID]bool, len(ptrToAlloc))
+	for allocID, ptrID := range allocToPtr {
+		if ptrID != ssa.NoValue && !disqualified[allocID] {
+			out[allocID] = true
+		}
+	}
+	return out
+}
 
 func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID) error {
 	allocSlot := func(size int64, name string) ssa.ValueID {
@@ -19,6 +116,17 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 		fl.noWBSet[id] = true
 		return id
 	}
+
+	var sharedSRet ssa.ValueID
+	var maxSharedSRet int64
+	var maxSharedSRetAlign int64
+	var sharedBox ssa.ValueID
+	var maxSharedBox int64
+	var sharedWord ssa.ValueID
+	var sharedCmp [2]ssa.ValueID
+	var maxSharedCmp int64
+
+	transientRetSlots := collectTransientResumeRetSlots(fl.goFn, rpo)
 
 	for _, bid := range rpo {
 		gb := fl.goFn.BlockAt(int(bid))
@@ -43,7 +151,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				allocT := fl.allocElemType(v)
 				slot := allocSlot(max(allocT.Size(), 1), fmt.Sprintf("local_%d", v.ID()))
 				fl.preAllocSlot[v.ID()] = slot
-				fl.registerStackRange(slot, 0, allocT)
+				if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
+					fl.registerStackRange(slot, 0, allocT)
+				}
 			case goir.OpLoad, goir.OpConstZero, goir.OpUndef:
 				resTypes := fl.dataResultTypes(v)
 				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) {
@@ -70,13 +180,38 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						return err
 					}
 					if ls.hasSRet {
-						sretSlot := allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
-						if ls.sretAlign > 1 {
-							fl.lirFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
+						hasLargeRet := false
+						for _, rt := range resTypes {
+							if isLargeAggregate(rt) {
+								hasLargeRet = true
+								break
+							}
 						}
-						fl.preSRetSlot[v.ID()] = sretSlot
-						for ri, rt := range resTypes {
-							fl.registerStackRange(sretSlot, ls.sretResultOffset[ri], rt)
+						if hasLargeRet {
+							sretSlot := allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
+							if ls.sretAlign > 1 {
+								fl.lirFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
+							}
+							fl.preSRetSlot[v.ID()] = sretSlot
+							for ri, rt := range resTypes {
+								if isLargeAggregate(rt) {
+									fl.registerStackRange(sretSlot, ls.sretResultOffset[ri], rt)
+								}
+							}
+						} else {
+							if sharedSRet == ssa.NoValue {
+								sharedSRet = allocSlot(ls.sretSize, "sret_shared")
+								maxSharedSRet = ls.sretSize
+								maxSharedSRetAlign = ls.sretAlign
+							} else {
+								if ls.sretSize > maxSharedSRet {
+									maxSharedSRet = ls.sretSize
+								}
+								if ls.sretAlign > maxSharedSRetAlign {
+									maxSharedSRetAlign = ls.sretAlign
+								}
+							}
+							fl.preSRetSlot[v.ID()] = sharedSRet
 						}
 					}
 				}
@@ -86,10 +221,14 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				if v.NumArgs() >= 2 {
 					at := v.Arg(0).Type()
 					if (at.Kind() == goir.TypeArray || at.Kind() == goir.TypeStruct) && at.Size() > 0 && !isLargeAggregate(at) {
-						fl.preCmpSlot[v.ID()] = [2]ssa.ValueID{
-							allocSlot(at.Size(), fmt.Sprintf("cmpx_%d", v.ID())),
-							allocSlot(at.Size(), fmt.Sprintf("cmpy_%d", v.ID())),
+						if sharedCmp[0] == ssa.NoValue {
+							sharedCmp[0] = allocSlot(at.Size(), "cmpx_shared")
+							sharedCmp[1] = allocSlot(at.Size(), "cmpy_shared")
+							maxSharedCmp = at.Size()
+						} else if at.Size() > maxSharedCmp {
+							maxSharedCmp = at.Size()
 						}
+						fl.preCmpSlot[v.ID()] = sharedCmp
 					}
 				}
 			case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapIterInit, goir.OpMapIterNext:
@@ -98,9 +237,20 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				if v.NumArgs() >= 1 {
 					dt := v.Arg(0).Type()
 					if !isSingleGoPtrKind(dt) {
-						slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
-						fl.preBoxSlot[v.ID()] = slot
-						fl.registerStackRange(slot, 0, dt)
+						if v.HasFlag(goir.FlagDStack) || isLargeAggregate(dt) {
+							slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
+							fl.preBoxSlot[v.ID()] = slot
+							fl.registerStackRange(slot, 0, dt)
+						} else {
+							sz := max(dt.Size(), 1)
+							if sharedBox == ssa.NoValue {
+								sharedBox = allocSlot(sz, "box_shared")
+								maxSharedBox = sz
+							} else if sz > maxSharedBox {
+								maxSharedBox = sz
+							}
+							fl.preBoxSlot[v.ID()] = sharedBox
+						}
 					}
 				}
 			case goir.OpSliceMake:
@@ -139,10 +289,16 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 				}
 			case goir.OpSliceAppend:
-				fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outcap_%d", v.ID()))
+				if sharedWord == ssa.NoValue {
+					sharedWord = allocSlot(fl.tl.wordSize, "word_shared")
+				}
+				fl.preWordSlot[v.ID()] = sharedWord
 			case goir.OpIntrinsic:
 				if v.SymName() == "runtime.decoderune" {
-					fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outnext_%d", v.ID()))
+					if sharedWord == ssa.NoValue {
+						sharedWord = allocSlot(fl.tl.wordSize, "word_shared")
+					}
+					fl.preWordSlot[v.ID()] = sharedWord
 				}
 			case goir.OpConvert:
 				if v.NumArgs() >= 1 {
@@ -156,7 +312,10 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						(sk == goir.TypeString && dk == goir.TypeSlice && dstT.Elem().Kind() == goir.TypeInt32) ||
 						(sk == goir.TypeSlice && srcT.Elem().Kind() == goir.TypeInt32 && dk == goir.TypeString)
 					if needOutLen {
-						fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outlen_%d", v.ID()))
+						if sharedWord == ssa.NoValue {
+							sharedWord = allocSlot(fl.tl.wordSize, "word_shared")
+						}
+						fl.preWordSlot[v.ID()] = sharedWord
 					}
 					if sk == goir.TypeSlice && dk == goir.TypeArray && isLargeAggregate(dstT) {
 						slot := allocSlot(max(dstT.Size(), 1), fmt.Sprintf("s2a_%d", v.ID()))
@@ -166,6 +325,20 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				}
 			}
 		}
+	}
+
+	if sharedSRet != ssa.NoValue && maxSharedSRet > 0 {
+		fl.lirFn.Value(sharedSRet).AuxInt = maxSharedSRet
+		if maxSharedSRetAlign > 1 {
+			fl.lirFn.Value(sharedSRet).AddFlags(lir.EncodeAlignFlag(maxSharedSRetAlign))
+		}
+	}
+	if sharedBox != ssa.NoValue && maxSharedBox > 0 {
+		fl.lirFn.Value(sharedBox).AuxInt = maxSharedBox
+	}
+	if sharedCmp[0] != ssa.NoValue && maxSharedCmp > 0 {
+		fl.lirFn.Value(sharedCmp[0]).AuxInt = maxSharedCmp
+		fl.lirFn.Value(sharedCmp[1]).AuxInt = maxSharedCmp
 	}
 
 	if fl.hasDefer {

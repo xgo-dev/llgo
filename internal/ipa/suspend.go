@@ -35,7 +35,7 @@ func ValueMaySuspend(
 		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.ProgramCaps().PluginHostOpenWorld {
 			return true
 		}
-		return facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend()
+		return facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MaySuspend()
 	case goir.OpCallIndirect:
 		if facts == nil || v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
 			return true

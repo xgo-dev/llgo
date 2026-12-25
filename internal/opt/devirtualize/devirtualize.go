@@ -53,7 +53,7 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 				}
 			case goir.OpIfaceCall:
 				// Interface call inside helper: conservative unless closed-world mono target is non-suspending.
-				sf := facts.IfaceSlotForPkg(fnPkgPath, v.SymName())
+				sf := facts.IfaceSlotForPkg(fnPkgPath, goir.IfaceCallSlotKey(v))
 				mono, ok := sf.MonomorphicTarget()
 				if !ok || facts.ProgramCaps().PluginHostOpenWorld || facts.Func(mono).MaySuspend() {
 					return true
@@ -276,7 +276,7 @@ func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.Progr
 				}
 			case goir.OpIfaceCall:
 				hasCall = true
-				sf := facts.IfaceSlotForPkg(pkgPath, v.SymName())
+				sf := facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v))
 				mono, ok := sf.MonomorphicTarget()
 				if !ok || facts.ProgramCaps().PluginHostOpenWorld || facts.Func(mono).MaySafepoint() {
 					maySafepoint = true
@@ -336,7 +336,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if sharedStd || v.NumArgs() == 0 {
 					continue
 				}
-				slotKey := v.SymName()
+				slotKey := goir.IfaceCallSlotKey(v)
 				if slotKey == "" {
 					continue
 				}

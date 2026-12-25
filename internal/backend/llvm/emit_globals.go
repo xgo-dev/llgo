@@ -93,7 +93,11 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteByte(' ')
 	}
 	if g.Const {
-		e.out.WriteString("constant ")
+		if isUnnamedAddrConstGlobal(g.Sym) {
+			e.out.WriteString("unnamed_addr constant ")
+		} else {
+			e.out.WriteString("constant ")
+		}
 	} else {
 		e.out.WriteString("global ")
 	}
@@ -120,6 +124,13 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 	}
 	e.out.WriteByte('\n')
 	return nil
+}
+
+func isUnnamedAddrConstGlobal(sym string) bool {
+	return strings.HasPrefix(sym, "rtti.name.") ||
+		strings.HasSuffix(sym, "$gcdata") ||
+		strings.HasSuffix(sym, "$strdata") ||
+		strings.Contains(sym, ".$str.")
 }
 
 func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
