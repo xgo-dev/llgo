@@ -93,3 +93,15 @@ func osExit(code int32) { wasiProcExit(uint32(code)) }
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
 func osPageSize() int                           { return 65536 }
 func osNumCPU() int                             { return 1 }
+
+//go:nosplit
+func osFutexWait(addr *uint32, val uint32, timeoutNs int64) { _, _, _ = addr, val, timeoutNs }
+
+//go:nosplit
+func osFutexWake(addr *uint32, count int32) { _, _ = addr, count }
+
+//go:nosplit
+func osSupportsThreads() bool { return false }
+
+//go:nosplit
+func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }

@@ -4,8 +4,8 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go sweep, span reclamation, adaptive GOGC trigger pacing, and GC
-// statistics / collection entrypoints.
+// Pure-Go sweep, span reclamation, adaptive GOGC trigger pacing, and
+// multi-M cooperative STW GC entrypoints.
 
 const (
 	gcMinTargetNative       uint64 = 4 << 20  // 4 MiB minimum trigger on native (matches Go runtime floor)
@@ -49,51 +49,60 @@ func gcUpdateTrigger() {
 	const maxU64 = ^uint64(0)
 	curPct := gcEffectivePercent()
 	if curPct < 0 {
-		gcNextTarget = maxU64
+		rtAtomicStore64(&gcNextTarget, maxU64)
 		return
 	}
+	live := rtAtomicLoad64(&gcLiveBytes)
 	if curPct == 0 {
-		if gcLiveBytes < maxU64 {
-			gcNextTarget = gcLiveBytes + 1
+		if live < maxU64 {
+			rtAtomicStore64(&gcNextTarget, live+1)
 		} else {
-			gcNextTarget = maxU64
+			rtAtomicStore64(&gcNextTarget, maxU64)
 		}
 		return
 	}
 	pct := uint64(curPct)
 	var growth uint64
-	if gcLiveBytes > maxU64/pct {
+	if live > maxU64/pct {
 		growth = maxU64
 	} else {
-		growth = (gcLiveBytes * pct) / 100
+		growth = (live * pct) / 100
 	}
 	var target uint64
-	if gcLiveBytes > maxU64-growth {
+	if live > maxU64-growth {
 		target = maxU64
 	} else {
-		target = gcLiveBytes + growth
+		target = live + growth
 	}
 	minT := gcMinTarget()
 	if target < minT {
 		target = minT
 	}
-	gcNextTarget = target
+	rtAtomicStore64(&gcNextTarget, target)
 }
 
 //go:nosplit
 func gcMaybeTrigger(allocBytes uintptr) {
-	if gcInProgress != 0 || gcPhase != gcPhaseOff {
+	if rtAtomicLoadRelaxed32(&gcInProgress) != 0 || rtAtomicLoad32(&gcPhase) != gcPhaseOff {
+		gcSTWCheck()
 		return
 	}
-	if gcNextTarget == 0 {
-		gcUpdateTrigger()
+	target := rtAtomicLoad64(&gcNextTarget)
+	if target == 0 {
+		gcHeapLock.lock()
+		if gcNextTarget == 0 {
+			gcUpdateTrigger()
+		}
+		target = gcNextTarget
+		gcHeapLock.unlock()
 	}
 	const maxU64 = ^uint64(0)
-	if gcNextTarget == maxU64 {
+	if target == maxU64 {
 		return
 	}
+	live := rtAtomicLoad64(&gcLiveBytes)
 	add := uint64(allocBytes)
-	if gcLiveBytes > maxU64-add || gcLiveBytes+add >= gcNextTarget {
+	if live > maxU64-add || live+add >= target {
 		gcCollect()
 	}
 }
@@ -110,7 +119,6 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.nalloc = 0
 	sp.freeCur = 0
 	if !gcIsNativeOS() {
-		// Freestanding/Wasm: always recycle (stays registered with allocBits == 0).
 		if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
@@ -179,10 +187,20 @@ func gcDrainNativeIdleSpans() {
 }
 
 //go:nosplit
+func gcClearAllMCaches() {
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		for c := 0; c < gcNumSizeClasses; c++ {
+			mp.mcache[c][0] = nil
+			mp.mcache[c][1] = nil
+		}
+	}
+}
+
+//go:nosplit
 func gcSweepAll() {
+	gcFlushAllLocalCounters()
+	gcClearAllMCaches()
 	for c := 0; c < gcNumSizeClasses; c++ {
-		gcActiveSpan[c][0] = nil
-		gcActiveSpan[c][1] = nil
 		gcPartialSpans[c][0] = nil
 		gcPartialSpans[c][1] = nil
 	}
@@ -311,16 +329,15 @@ func gcSweepAll() {
 }
 
 // rtGCBeginMark enters gcPhaseMark, scans all roots, and drains the initial
-// gray mark stack. Pair with rtGCEndMarkAndSweep (used internally by gcCollect
-// and available for testing hybrid write barriers during the mark window).
+// gray mark stack (used internally by gcCollect and standalone WB tests).
 //
 //go:nosplit
 func rtGCBeginMark() {
-	if gcInProgress != 0 {
+	if rtMultiM == 0 && gcInProgress != 0 {
 		return
 	}
-	gcInProgress = 1
-	gcPhase = gcPhaseMark
+	rtAtomicStoreSeq32(&gcInProgress, 1)
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
 	gcClearAllMarks()
 	gcMarkReset()
 	gcScanAllRoots()
@@ -334,44 +351,87 @@ func rtGCBeginMark() {
 //
 //go:nosplit
 func rtGCEndMarkAndSweep() {
-	if gcInProgress == 0 || gcPhase != gcPhaseMark {
+	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
 		return
 	}
 	gcDrainMarkStack()
 	gcProcessFinalizers()
-	gcPhase = gcPhaseSweep
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcSweepAll()
-	gcPhase = gcPhaseOff
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcMarkReleaseExtraChunks()
 	gcNumCycles++
 	gcUpdateTrigger()
-	gcInProgress = 0
+	rtAtomicStoreSeq32(&gcInProgress, 0)
 }
 
 var (
 	gcPoolCleanup func()
-	syncPinDepth  int
+	syncPinDepth  uint32
 )
 
 //go:nosplit
 func gcCollectImpl(fromExplicit bool) {
-	if gcInProgress != 0 {
+	if mp := gTLS.m; mp != nil && mp.locks > 0 {
 		return
 	}
-	// Run sync.Pool cleanup before mark begins when no goroutine is inside a
-	// pinned sync.Pool section; gcInProgress=1 blocks any re-entrant trigger,
-	// and preserving gTLS.closureCtx prevents indirect func() invocation from
-	// clobbering an in-flight closure entry's TLS context slot.
-	if gcPoolCleanup != nil && syncPinDepth == 0 {
-		gcInProgress = 1
+	if rtMultiM == 0 {
+		if gcInProgress != 0 {
+			return
+		}
+		if gcPoolCleanup != nil && syncPinDepth == 0 {
+			gcInProgress = 1
+			prevCtx := gTLS.closureCtx
+			gcPoolCleanup()
+			gTLS.closureCtx = prevCtx
+			gcInProgress = 0
+		}
+		rtGCBeginMark()
+		rtGCEndMarkAndSweep()
+		gcScheduleFinalizers()
+		return
+	}
+
+	// Multi-M cooperative STW: race atomically to become the sole collector.
+	for !rtAtomicCas32(&gcInProgress, 0, 1) {
+		for rtAtomicLoad32(&gcInProgress) != 0 {
+			if rtAtomicLoad32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+				break
+			}
+			rtProcPause()
+		}
+		if !fromExplicit {
+			return
+		}
+	}
+
+	self := rtCurrentM()
+	self.activePanic = ehActivePanicPtr()
+	gcStopTheWorld(self)
+
+	// All other Ms are stopped outside all runtime locks.
+	if gcPoolCleanup != nil && rtAtomicLoad32(&syncPinDepth) == 0 {
 		prevCtx := gTLS.closureCtx
 		gcPoolCleanup()
 		gTLS.closureCtx = prevCtx
-		gcInProgress = 0
 	}
-	rtGCBeginMark()
-	rtGCEndMarkAndSweep()
-	_ = fromExplicit
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
+	gcClearAllMarks()
+	gcMarkReset()
+	gcScanAllRoots()
+	gcDrainMarkStack()
+	gcProcessFinalizers()
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
+	gcSweepAll()
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
+	gcMarkReleaseExtraChunks()
+	gcNumCycles++
+	gcUpdateTrigger()
+
+	gcStartTheWorld(self)
+	self.activePanic = nil
+	rtAtomicStore32(&gcInProgress, 0)
 	gcScheduleFinalizers()
 }
 
@@ -393,20 +453,28 @@ func debugSetGCPercent(in int32) int32 {
 
 //go:nosplit
 func rtSetGCPercent(pct int64) int64 {
+	gcHeapLock.lock()
 	prev := gcEffectivePercent()
 	gcPercentVal = pct
 	gcPercentSet = true
 	gcUpdateTrigger()
+	gcHeapLock.unlock()
 	return prev
 }
 
 //go:nosplit
 func rtReadGCStats(live, totalAlloc, cycles, freed *uint64) {
+	gcHeapLock.lock()
+	var localLive, localTotal uint64
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		localLive += mp.localLiveBytes
+		localTotal += mp.localTotalAlloc
+	}
 	if live != nil {
-		*live = gcLiveBytes
+		*live = rtAtomicLoad64(&gcLiveBytes) + localLive
 	}
 	if totalAlloc != nil {
-		*totalAlloc = gcTotalAlloc
+		*totalAlloc = rtAtomicLoad64(&gcTotalAlloc) + localTotal
 	}
 	if cycles != nil {
 		*cycles = gcNumCycles
@@ -414,10 +482,12 @@ func rtReadGCStats(live, totalAlloc, cycles, freed *uint64) {
 	if freed != nil {
 		*freed = gcFreedObjects
 	}
+	gcHeapLock.unlock()
 }
 
 //go:nosplit
 func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
+	gcHeapLock.lock()
 	if osBytes != nil {
 		*osBytes = gcOSHeapBytes
 	}
@@ -428,11 +498,12 @@ func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
 		*freedSpans = gcFreedSpans
 	}
 	if nextTarget != nil {
-		*nextTarget = gcNextTarget
+		*nextTarget = rtAtomicLoad64(&gcNextTarget)
 	}
+	gcHeapLock.unlock()
 }
 
-// --- Unmanaged gcSpan header pool ---
+// --- Unmanaged gcSpan header pool (caller holds gcHeapLock or STW) ---
 
 //go:nosplit
 func gcAllocSpanHdr() *gcSpan {

@@ -4,8 +4,8 @@ package runtime
 
 import "unsafe"
 
-// macOS (darwin) edge-triggered kqueue netpoll backend using Apple
-// libSystem.B.dylib kqueue/kevent directly (zero custom C glue).
+// macOS (darwin) thread-safe edge-triggered kqueue netpoll backend using
+// Apple libSystem.B.dylib kqueue/kevent directly (zero custom C glue).
 
 const (
 	darwinEvAdd     uint16 = 0x0001
@@ -37,10 +37,19 @@ type darwinKeventT struct {
 var (
 	darwinKQ          int32 = -1
 	darwinPollEvents  [64]darwinKeventT
-	darwinScratchEv   [2]darwinKeventT
-	darwinScratchOut  [2]darwinKeventT
+	darwinBootEv      [2]darwinKeventT
+	darwinBootOut     [2]darwinKeventT
 	darwinScratchPoll darwinTimespec
 )
+
+//go:nosplit
+func darwinEvScratch() (*[2]darwinKeventT, *[2]darwinKeventT) {
+	if mp := gTLS.m; mp != nil {
+		return (*[2]darwinKeventT)(unsafe.Pointer(&mp.scratchEv[0])),
+			(*[2]darwinKeventT)(unsafe.Pointer(&mp.scratchOut[0]))
+	}
+	return &darwinBootEv, &darwinBootOut
+}
 
 //go:nosplit
 func netpollInit() {
@@ -52,57 +61,58 @@ func netpollInit() {
 		return
 	}
 	_, _ = osFcntl(kq, darwinFSetFD, darwinFDCloexec)
-	// Register an EVFILT_USER wake event for netpollBreak.
-	darwinScratchEv[0] = darwinKeventT{
+	ev, _ := darwinEvScratch()
+	ev[0] = darwinKeventT{
 		ident:  0,
 		filter: darwinEvfiltUser,
 		flags:  darwinEvAdd | darwinEvClear,
 	}
-	darwinKevent(kq, unsafe.Pointer(&darwinScratchEv[0]), 1, nil, 0, nil)
-	darwinKQ = kq
+	darwinKevent(kq, unsafe.Pointer(&ev[0]), 1, nil, 0, nil)
+	rtAtomicStore32((*uint32)(unsafe.Pointer(&darwinKQ)), uint32(kq))
 }
 
 //go:nosplit
 func netpollIsPollDescriptor(fd uintptr) bool {
-	return darwinKQ >= 0 && fd == uintptr(darwinKQ)
+	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	return kq >= 0 && fd == uintptr(kq)
 }
 
 //go:nosplit
 func netpollOpen(fd uintptr, pd *pollDesc) int32 {
-	if darwinKQ < 0 {
-		netpollInit()
-		if darwinKQ < 0 {
+	kq := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	if kq < 0 {
+		rtPollServerInit()
+		kq = int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&darwinKQ))))
+		if kq < 0 {
 			return 1
 		}
 	}
-	darwinScratchEv[0] = darwinKeventT{
+	ev, out := darwinEvScratch()
+	ev[0] = darwinKeventT{
 		ident:  uint64(fd),
 		filter: darwinEvfiltRead,
 		flags:  darwinEvAdd | darwinEvClear | darwinEvReceipt,
 		udata:  unsafe.Pointer(pd),
 	}
-	darwinScratchEv[1] = darwinKeventT{
+	ev[1] = darwinKeventT{
 		ident:  uint64(fd),
 		filter: darwinEvfiltWrite,
 		flags:  darwinEvAdd | darwinEvClear | darwinEvReceipt,
 		udata:  unsafe.Pointer(pd),
 	}
-	n := darwinKevent(darwinKQ, unsafe.Pointer(&darwinScratchEv[0]), 2, unsafe.Pointer(&darwinScratchOut[0]), 2, nil)
-	darwinScratchEv[0].udata = nil
-	darwinScratchEv[1].udata = nil
-	darwinScratchOut[0].udata = nil
-	darwinScratchOut[1].udata = nil
+	n := darwinKevent(kq, unsafe.Pointer(&ev[0]), 2, unsafe.Pointer(&out[0]), 2, nil)
+	ev[0].udata = nil
+	ev[1].udata = nil
+	out[0].udata = nil
+	out[1].udata = nil
 	if n < 0 {
 		return 1
 	}
-	// With EV_RECEIPT, macOS reports per-filter status in out[i].data (0 = OK).
-	// Unidirectional pipes accept only EVFILT_READ (read end) or EVFILT_WRITE
-	// (write end); succeed if at least one filter registered cleanly.
-	readOK := n >= 1 && darwinScratchOut[0].data == 0
-	writeOK := n >= 2 && darwinScratchOut[1].data == 0
+	readOK := n >= 1 && out[0].data == 0
+	writeOK := n >= 2 && out[1].data == 0
 	if !readOK && !writeOK {
-		if n >= 1 && darwinScratchOut[0].data != 0 {
-			return int32(darwinScratchOut[0].data)
+		if n >= 1 && out[0].data != 0 {
+			return int32(out[0].data)
 		}
 		return 1
 	}
@@ -111,22 +121,24 @@ func netpollOpen(fd uintptr, pd *pollDesc) int32 {
 
 //go:nosplit
 func netpollClose(fd uintptr) int32 {
-	if darwinKQ < 0 {
+	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	if kq < 0 {
 		return 0
 	}
-	darwinScratchEv[0] = darwinKeventT{
+	ev, out := darwinEvScratch()
+	ev[0] = darwinKeventT{
 		ident:  uint64(fd),
 		filter: darwinEvfiltRead,
 		flags:  darwinEvDelete | darwinEvReceipt,
 	}
-	darwinScratchEv[1] = darwinKeventT{
+	ev[1] = darwinKeventT{
 		ident:  uint64(fd),
 		filter: darwinEvfiltWrite,
 		flags:  darwinEvDelete | darwinEvReceipt,
 	}
-	darwinKevent(darwinKQ, unsafe.Pointer(&darwinScratchEv[0]), 2, unsafe.Pointer(&darwinScratchOut[0]), 2, nil)
-	darwinScratchOut[0].udata = nil
-	darwinScratchOut[1].udata = nil
+	darwinKevent(kq, unsafe.Pointer(&ev[0]), 2, unsafe.Pointer(&out[0]), 2, nil)
+	out[0].udata = nil
+	out[1].udata = nil
 	return 0
 }
 
@@ -137,20 +149,26 @@ func netpollArm(pd *pollDesc, mode int) {
 
 //go:nosplit
 func netpollBreak() {
-	if darwinKQ < 0 {
+	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	if kq < 0 {
 		return
 	}
-	darwinScratchEv[0] = darwinKeventT{
+	ev, _ := darwinEvScratch()
+	ev[0] = darwinKeventT{
 		ident:  0,
 		filter: darwinEvfiltUser,
 		fflags: darwinNoteTrigger,
 	}
-	darwinKevent(darwinKQ, unsafe.Pointer(&darwinScratchEv[0]), 1, nil, 0, nil)
+	darwinKevent(kq, unsafe.Pointer(&ev[0]), 1, nil, 0, nil)
 }
 
 //go:nosplit
 func netpollPoll(delayNs int64) int {
-	if darwinKQ < 0 {
+	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	if kq < 0 {
+		return 0
+	}
+	if rtMultiM != 0 && !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
 		return 0
 	}
 	var tsp *darwinTimespec
@@ -164,10 +182,27 @@ func netpollPoll(delayNs int64) int {
 		tsp = &darwinScratchPoll
 	}
 
-	n := darwinKevent(darwinKQ, nil, 0, unsafe.Pointer(&darwinPollEvents[0]), int32(len(darwinPollEvents)), tsp)
+	var mp *mState
+	if delayNs != 0 && rtMultiM != 0 {
+		mp = rtCurrentM()
+		mp.activePanic = ehActivePanicPtr()
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	}
+	n := darwinKevent(kq, nil, 0, unsafe.Pointer(&darwinPollEvents[0]), int32(len(darwinPollEvents)), tsp)
+	if mp != nil {
+		rtExitIdleM(mp)
+		mp.activePanic = nil
+	}
 	if n <= 0 {
+		if rtMultiM != 0 {
+			rtAtomicStore32(&rtNetpollBusy, 0)
+		}
 		return 0
 	}
+	// Copy ready (pd, mode) pairs before releasing rtNetpollBusy so rtPollReady
+	// can safely wake waiters and overlap with subsequent polls.
+	var readyPDs [64]*pollDesc
+	var readyModes [64]int
 	woken := 0
 	for i := int32(0); i < n; i++ {
 		ev := &darwinPollEvents[i]
@@ -186,9 +221,16 @@ func netpollPoll(delayNs int64) int {
 			mode = 'r' + 'w'
 		}
 		if mode != 0 {
-			rtPollReady(pd, mode)
+			readyPDs[woken] = pd
+			readyModes[woken] = mode
 			woken++
 		}
+	}
+	if rtMultiM != 0 {
+		rtAtomicStore32(&rtNetpollBusy, 0)
+	}
+	for i := 0; i < woken; i++ {
+		rtPollReady(readyPDs[i], readyModes[i])
 	}
 	return woken
 }

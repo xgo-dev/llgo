@@ -59,4 +59,41 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 			t.Errorf("expected %q to be true on arm64", sym)
 		}
 	}
+
+	// Runtime hardware atomic & pause intrinsics: native only, not Wasm.
+	for _, sym := range []string{
+		"runtime.rtAtomicLoad32", "runtime.rtAtomicCas32", "runtime.rtAtomicXadd64",
+		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicCasPtr", "runtime.rtAtomicFence",
+		"runtime.rtProcPause",
+	} {
+		if !rtcontract.HasStage6HardwareIntrinsic(sym, amd64) ||
+			!rtcontract.HasStage6HardwareIntrinsic(sym, arm64) ||
+			!rtcontract.HasStage6HardwareIntrinsic(sym, nil) {
+			t.Errorf("expected %q to be true on native/nil specs", sym)
+		}
+		if rtcontract.HasStage6HardwareIntrinsic(sym, wasm) {
+			t.Errorf("expected %q to be false on wasm", sym)
+		}
+	}
+
+	// Zero-libc linuxCloneThread: linux/amd64 and linux/arm64 only.
+	linuxArm64, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatalf("resolve linux/arm64: %v", err)
+	}
+	linux386, err := target.Resolve("linux", "386", "")
+	if err != nil {
+		t.Fatalf("resolve linux/386: %v", err)
+	}
+	if !rtcontract.HasStage6HardwareIntrinsic("runtime.linuxCloneThread", amd64) {
+		t.Errorf("expected linuxCloneThread true on linux/amd64")
+	}
+	if !rtcontract.HasStage6HardwareIntrinsic("runtime.linuxCloneThread", linuxArm64) {
+		t.Errorf("expected linuxCloneThread true on linux/arm64")
+	}
+	for _, spec := range []*target.Spec{arm64, linux386, wasm, nil} {
+		if rtcontract.HasStage6HardwareIntrinsic("runtime.linuxCloneThread", spec) {
+			t.Errorf("expected linuxCloneThread false on %v", spec)
+		}
+	}
 }

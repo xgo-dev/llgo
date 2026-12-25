@@ -8,6 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -37,13 +38,12 @@ func TestAttachRuntimeInlineHooks(t *testing.T) {
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
-	if err := lower.AttachRuntimeInlineHooks(cgu, 8); err != nil {
-		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
-	}
-
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := lower.AttachRuntimeInlineHooksForTarget(cgu, 8, spec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget: %v", err)
 	}
 	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
 	if err != nil {
@@ -56,7 +56,7 @@ func TestAttachRuntimeInlineHooks(t *testing.T) {
 		`define internal void @"__llgo.inline.gcWriteBarrier"`,
 		`define internal void @"__llgo.inline.gcWriteBarrierRange"`,
 		`alwaysinline`,
-		`@"runtime.gcPhase"`,
+		`load atomic i32, ptr @"runtime.gcPhase" acquire, align 4`,
 		`tail call void @"runtime.gcWriteBarrier"`,
 		`tail call void @"runtime.gcWriteBarrierRange"`,
 	} {
@@ -97,12 +97,12 @@ func TestAttachRuntimeInlineHooksWasm32(t *testing.T) {
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", tls, dst, sz)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
-	if err := lower.AttachRuntimeInlineHooks(cgu, 4); err != nil {
-		t.Fatalf("AttachRuntimeInlineHooks(wasm32): %v", err)
-	}
 	spec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := lower.AttachRuntimeInlineHooksForTarget(cgu, 4, spec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget(wasm32): %v", err)
 	}
 	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
 	if err != nil {
@@ -116,5 +116,112 @@ func TestAttachRuntimeInlineHooksWasm32(t *testing.T) {
 		if !strings.Contains(ir, want) {
 			t.Fatalf("missing %q in wasm32 IR:\n%s", want, ir)
 		}
+	}
+}
+
+func TestAttachRuntimeInlineHooksExternalTLS(t *testing.T) {
+	makeCGU := func(addrSize int64) *lir.CGU {
+		cgu := lir.NewCGU("example.com/tlshook", addrSize)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/tlshook.UseTLS",
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+		})
+		b0 := fn.AddBlock()
+		tls := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.setClosureCtx", tls)
+		ctx := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.getClosureCtx")
+		fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{ctx}, nil)
+		return cgu
+	}
+
+	// Native OS target emits external thread_local(initialexec) global i8.
+	nativeSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cguNative := makeCGU(8)
+	if err := lower.AttachRuntimeInlineHooksForTarget(cguNative, 8, nativeSpec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget(darwin/arm64): %v", err)
+	}
+	irNative, err := llvm.EmitIR(cguNative, backend.Options{Target: nativeSpec, OptLevel: backend.OptO2})
+	if err != nil {
+		t.Fatalf("EmitIR(native): %v", err)
+	}
+	for _, want := range []string{
+		`@"runtime.gTLS" = external thread_local(initialexec) global i8`,
+		`define available_externally ptr @"runtime.tlsPtr"`,
+		`define available_externally ptr @"runtime.getClosureCtx"`,
+		`define available_externally void @"runtime.setClosureCtx"`,
+	} {
+		if !strings.Contains(irNative, want) {
+			t.Fatalf("missing %q in native IR:\n%s", want, irNative)
+		}
+	}
+
+	// Wasm and baremetal targets must NOT emit thread_local on runtime.gTLS.
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bareSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "armv7em-none-eabi"}
+	for _, tc := range []struct {
+		name     string
+		addrSize int64
+		wordSize int64
+		spec     *target.Spec
+	}{
+		{"wasip1/wasm", 4, 8, wasmSpec},
+		{"none/arm", 4, 4, bareSpec},
+	} {
+		cgu := makeCGU(tc.addrSize)
+		if err := lower.AttachRuntimeInlineHooksForTarget(cgu, tc.wordSize, tc.spec); err != nil {
+			t.Fatalf("AttachRuntimeInlineHooksForTarget(%s): %v", tc.name, err)
+		}
+		var gTLS *lir.Global
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == "runtime.gTLS" {
+				gTLS = &cgu.Globals[i]
+				break
+			}
+		}
+		if gTLS == nil {
+			t.Fatalf("%s: expected external runtime.gTLS decl", tc.name)
+		}
+		if gTLS.TLSModel != lir.TLSNone {
+			t.Fatalf("%s: expected TLSNone for runtime.gTLS, got %v", tc.name, gTLS.TLSModel)
+		}
+	}
+
+	// A CGU referencing only runtime.coroSuspend also references runtime.gTLS
+	// and must emit the matching external thread_local(initialexec) decl on OS targets.
+	cguCoro := lir.NewCGU("example.com/corohook", 8)
+	voidT := cguCoro.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cguCoro.AddType(lir.PhysPtr, 8, 8)
+	i32T := cguCoro.AddType(lir.PhysI32, 4, 4)
+	cfn := cguCoro.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/corohook.SuspendOnly",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+	})
+	cb0 := cfn.AddBlock()
+	cframe := cfn.AddValue(cb0, lir.OpParam, ptrT, 0, "frame")
+	c1 := cfn.AddValue(cb0, lir.OpConstInt, i32T, 1, "")
+	_ = cfn.AddValue(cb0, lir.OpCall, voidT, 0, "runtime.coroSuspend", c1, cframe)
+	cfn.SetBlock(cb0, lir.BlockRet, nil, nil)
+	if err := lower.AttachRuntimeInlineHooksForTarget(cguCoro, 8, nativeSpec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget(coroSuspend): %v", err)
+	}
+	var coroGTLS *lir.Global
+	for i := range cguCoro.Globals {
+		if cguCoro.Globals[i].Sym == "runtime.gTLS" {
+			coroGTLS = &cguCoro.Globals[i]
+			break
+		}
+	}
+	if coroGTLS == nil || coroGTLS.TLSModel != lir.TLSInitialExec {
+		t.Fatalf("coroSuspend: expected TLSInitialExec external runtime.gTLS decl, got %+v", coroGTLS)
 	}
 }

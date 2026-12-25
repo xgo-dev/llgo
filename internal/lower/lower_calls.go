@@ -23,6 +23,7 @@ func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
 		SeenFuncs:      fl.pl.seenFuncs,
 		LIRFn:          fl.lirFn,
 		CurBlk:         fl.curBlk,
+		VoidT:          fl.tl.voidT,
 		I1T:            fl.tl.i1T,
 		I8T:            fl.tl.i8T,
 		I16T:           fl.tl.i16T,
@@ -43,6 +44,7 @@ func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
 		V4I32:          fl.tl.v4i32,
 		V2I64:          fl.tl.v2i64,
 		U64Pair:        fl.tl.u64Pair,
+		RegisterGCRoot: fl.registerGCRoot,
 	}
 }
 

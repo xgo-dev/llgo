@@ -222,18 +222,13 @@ func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
 // --- Pure-Go Structural Type Hashing (wyHash-backed) ---
 
 var (
-	nanHashSeq uint64 = 0x9e3779b97f4a7c15
-	rtZeroF32  float32
-	rtZeroF64  float64
+	rtZeroF32 float32
+	rtZeroF64 float64
 )
 
 func nextNaNHash(seed uintptr) uintptr {
-	x := nanHashSeq
-	x ^= x >> 12
-	x ^= x << 25
-	x ^= x >> 27
-	nanHashSeq = x
-	return seed ^ uintptr(x*0x2545f4914f6cdd1d)
+	x := uint64(rtFastrand()) | (uint64(rtFastrand()) << 32)
+	return seed ^ uintptr(x)
 }
 
 func f32hash(p unsafe.Pointer, seed uintptr) uintptr {

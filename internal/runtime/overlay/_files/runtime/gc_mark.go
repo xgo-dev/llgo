@@ -63,7 +63,8 @@ type gcRootTableNode struct {
 }
 
 var (
-	gcPhase uint32
+	gcPhase       uint32
+	gcRootRegLock rtMutex
 
 	// Unmanaged iterative mark stack (static bootstrap chunk + osAllocPages overflow).
 	gcMarkBoot     gcMarkChunk
@@ -233,7 +234,7 @@ func rtGCWriteBarrier(slot *unsafe.Pointer, val unsafe.Pointer) {
 	if slot == nil {
 		return
 	}
-	if gcPhase == gcPhaseMark {
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		oldVal := *slot
 		if oldVal != nil {
 			gcShade(oldVal)
@@ -255,7 +256,7 @@ func rtGCWriteBarrierRange(dst, src unsafe.Pointer, size uintptr) {
 	if dst == nil || size == 0 {
 		return
 	}
-	if gcPhase == gcPhaseMark {
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		gcShadeRangeWords(dst, size)
 		if src != nil {
 			gcShadeRangeWords(src, size)
@@ -281,13 +282,16 @@ func gcRegisterRootTable(nodeRaw unsafe.Pointer) {
 	if nodeRaw == nil {
 		return
 	}
+	gcRootRegLock.lock()
 	node := (*gcRootTableNode)(nodeRaw)
 	if node.registered != 0 || node.entries == nil || node.count == 0 {
+		gcRootRegLock.unlock()
 		return
 	}
 	node.registered = 1
 	node.next = gcRootTables
 	gcRootTables = node
+	gcRootRegLock.unlock()
 }
 
 //go:nosplit
@@ -295,6 +299,7 @@ func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 	if addr == nil || size == 0 {
 		return
 	}
+	gcRootRegLock.lock()
 	if gcRootsPtr == nil {
 		gcRootsPtr = &gcRootsBoot[0]
 		gcRootsCap = uintptr(len(gcRootsBoot))
@@ -304,6 +309,7 @@ func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 		if e.addr == addr {
 			e.size = size
 			e.ptrMask = ptrMask
+			gcRootRegLock.unlock()
 			return
 		}
 	}
@@ -331,11 +337,17 @@ func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 	e.size = size
 	e.ptrMask = ptrMask
 	gcRootsLen++
+	gcRootRegLock.unlock()
 }
 
 //go:nosplit
 func gcUnregisterRoot(addr unsafe.Pointer) {
-	if addr == nil || gcRootsPtr == nil || gcRootsLen == 0 {
+	if addr == nil {
+		return
+	}
+	gcRootRegLock.lock()
+	if gcRootsPtr == nil || gcRootsLen == 0 {
+		gcRootRegLock.unlock()
 		return
 	}
 	for i := uintptr(0); i < gcRootsLen; i++ {
@@ -346,9 +358,11 @@ func gcUnregisterRoot(addr unsafe.Pointer) {
 				*e = *gcRootEntryAt(last)
 			}
 			gcRootsLen = last
+			gcRootRegLock.unlock()
 			return
 		}
 	}
+	gcRootRegLock.unlock()
 }
 
 //go:nosplit
@@ -361,6 +375,7 @@ func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte,
 	if resumePC == 0 {
 		return
 	}
+	gcRootRegLock.lock()
 	if gcCoroDescsPtr == nil {
 		gcCoroDescsPtr = &gcCoroDescsBoot[0]
 		gcCoroDescsCap = uintptr(len(gcCoroDescsBoot))
@@ -371,6 +386,7 @@ func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte,
 			d.ptrData = ptrData
 			d.ptrBitmap = ptrBitmap
 			d.bitmapLen = bitmapLen
+			gcRootRegLock.unlock()
 			return
 		}
 	}
@@ -399,6 +415,7 @@ func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte,
 	d.ptrBitmap = ptrBitmap
 	d.bitmapLen = bitmapLen
 	gcCoroDescsLen++
+	gcRootRegLock.unlock()
 }
 
 //go:nosplit
@@ -544,32 +561,36 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 
 //go:nosplit
 func gcScanAllRoots() {
-	// 1. Active shadow stack chain rooted at gTLS.gcFrame.
-	gcScanShadowStack(gTLS.gcFrame)
-
-	// 2. Transient coroutine suspend frame handoff slot.
-	if gTLS.suspFrame != nil {
-		gcScanCoroFrameChain(gTLS.suspFrame)
+	// 1. Scan all registered Ms (main + workers) shadow stacks, transient
+	//    suspFrame handoffs, active closureCtx, and per-M caches.
+	scannedAnyM := false
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		gcScanOneM(mp)
+		scannedAnyM = true
 	}
-
-	// 3. Current goroutine's shadow stack & persistent rootFrame chain.
-	if gTLS.curG != nil {
-		gp := (*gcGPrefix)(gTLS.curG)
-		if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
-			gcScanShadowStack(gp.gcFrame)
+	if !scannedAnyM {
+		gcScanShadowStack(gTLS.gcFrame)
+		if gTLS.suspFrame != nil {
+			gcScanCoroFrameChain(gTLS.suspFrame)
 		}
-		if gp.rootFrame != nil {
-			gcScanCoroFrameChain(gp.rootFrame)
+		if gTLS.curG != nil {
+			gp := (*gcGPrefix)(gTLS.curG)
+			if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
+				gcScanShadowStack(gp.gcFrame)
+			}
+			if gp.rootFrame != nil {
+				gcScanCoroFrameChain(gp.rootFrame)
+			}
+		}
+		if gTLS.closureCtx != nil {
+			gcShade(gTLS.closureCtx)
 		}
 	}
 
-	// 4. Active closure context slot & all scheduler-managed goroutines.
-	if gTLS.closureCtx != nil {
-		gcShade(gTLS.closureCtx)
-	}
+	// 2. All scheduler-managed goroutines (mainG, runnable, parked, pooled).
 	gcScanSchedRoots()
 
-	// 5. Registered global roots (dynamic + compiler-emitted package root tables).
+	// 3. Registered global roots (dynamic + compiler-emitted package root tables).
 	if gcRootsPtr != nil {
 		for i := uintptr(0); i < gcRootsLen; i++ {
 			e := gcRootEntryAt(i)
@@ -597,13 +618,13 @@ func gcScanAllRoots() {
 		}
 	}
 
-	// 6. Built-in runtime global pointer tables (iface.go, timers, netpoll, sudog).
+	// 4. Built-in runtime global pointer tables (iface, timers, netpoll, sudog, sync).
 	for i := 0; i < itabCacheSize; i++ {
 		if p := itabCache[i].tab; p != nil {
 			gcShade(p)
 		}
 	}
-	limit := int(reflectOffNext)
+	limit := int(rtAtomicLoad32(&reflectOffNext))
 	if limit > len(reflectOffPtrs) {
 		limit = len(reflectOffPtrs)
 	}
@@ -623,6 +644,14 @@ func gcScanAllRoots() {
 	}
 	if rtSudogPool != nil {
 		gcShade(unsafe.Pointer(rtSudogPool))
+	}
+	for i := 0; i < syncTableBuckets; i++ {
+		if w := rtSemaTable[i].head; w != nil {
+			gcShade(unsafe.Pointer(w))
+		}
+		if w := rtNotifyTable[i]; w != nil {
+			gcShade(unsafe.Pointer(w))
+		}
 	}
 	if gcPoolCleanup != nil {
 		if fnVal := *(*unsafe.Pointer)(unsafe.Pointer(&gcPoolCleanup)); fnVal != nil {

@@ -299,3 +299,32 @@ func TestStaticdataInitTaskStrideAcrossTargetsAndAddrSizeCheck(t *testing.T) {
 		t.Fatal("expected error when pkg.AddrSize (4) disagrees with CGU.AddrSize (8)")
 	}
 }
+
+func TestLowerDisableTLS(t *testing.T) {
+	pkg := goir.NewPackage("runtime", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	pkg.AddGlobal(goir.Global{
+		Sym:     "runtime.gTLS",
+		TypeID:  i64T,
+		Storage: types.StorageTLS,
+	})
+	pkg.Freeze()
+
+	cguNative := lir.NewCGU("runtime", 8)
+	if err := staticdata.Lower(pkg, cguNative, staticdata.Options{DisableTLS: false}); err != nil {
+		t.Fatalf("Lower(DisableTLS=false): %v", err)
+	}
+	gNative := findGlobal(cguNative, "runtime.gTLS")
+	if gNative == nil || gNative.TLSModel != lir.TLSInitialExec {
+		t.Fatalf("expected TLSInitialExec when DisableTLS=false, got %+v", gNative)
+	}
+
+	cguNoTLS := lir.NewCGU("runtime", 8)
+	if err := staticdata.Lower(pkg, cguNoTLS, staticdata.Options{DisableTLS: true}); err != nil {
+		t.Fatalf("Lower(DisableTLS=true): %v", err)
+	}
+	gNoTLS := findGlobal(cguNoTLS, "runtime.gTLS")
+	if gNoTLS == nil || gNoTLS.TLSModel != lir.TLSNone {
+		t.Fatalf("expected TLSNone when DisableTLS=true, got %+v", gNoTLS)
+	}
+}

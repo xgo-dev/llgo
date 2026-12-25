@@ -4,8 +4,8 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go parked semaphores, notifyList, binary min-heap timers, and
-// goroutine-aware time.Sleep integrated with the stackless scheduler.
+// Pure-Go thread-safe parked semaphores (64-bucket striped locks + atomic CAS),
+// notifyList (sync.Cond), binary min-heap timers, and goroutine-aware time.Sleep.
 
 const syncTableBuckets = 64
 
@@ -13,7 +13,7 @@ type semaWaiter struct {
 	addr  *uint32
 	g     *g
 	next  *semaWaiter
-	woken bool
+	woken uint32
 }
 
 type leafSemaFrame struct {
@@ -22,6 +22,7 @@ type leafSemaFrame struct {
 }
 
 type semaBucketList struct {
+	lock rtMutex
 	head *semaWaiter
 	tail *semaWaiter
 }
@@ -34,10 +35,23 @@ func semaBucket(addr uintptr) int {
 }
 
 //go:nosplit
+func rtCanSemaAcquire(s *uint32) bool {
+	for {
+		v := rtAtomicLoad32(s)
+		if v == 0 {
+			return false
+		}
+		if rtAtomicCas32(s, v, v-1) {
+			return true
+		}
+	}
+}
+
+//go:nosplit
 func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, retOut
 	f := (*leafSemaFrame)(frame)
-	if f.w == nil || !f.w.woken {
+	if f.w == nil || rtAtomicLoad32(&f.w.woken) == 0 {
 		gopark(waitReasonSema)
 		return coroSuspended
 	}
@@ -50,15 +64,19 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if s == nil {
 		return
 	}
-	if *s > 0 {
-		*s--
+	if rtCanSemaAcquire(s) {
 		return
 	}
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
+	lst := &rtSemaTable[b]
+	lst.lock.lock()
+	if rtCanSemaAcquire(s) {
+		lst.lock.unlock()
+		return
+	}
 	w := (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
 	w.addr = s
 	w.g = rtCurrentG()
-	lst := &rtSemaTable[b]
 	if lst.head == nil {
 		lst.head = w
 		lst.tail = w
@@ -71,18 +89,15 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 
 	if rtCanSuspend() {
-		gopark(waitReasonSema)
 		frame := (*leafSemaFrame)(coroPoolAlloc(unsafe.Sizeof(leafSemaFrame{})))
 		frame.w = w
+		gopark(waitReasonSema)
+		lst.lock.unlock()
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSemaResume))
 		return
 	}
-	for !w.woken {
-		if !rtScheduleStep(true) && !w.woken {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
+	lst.lock.unlock()
+	rtMainWaitFlag(&w.woken)
 }
 
 //go:nosplit
@@ -92,6 +107,7 @@ func rtSemaRelease(s *uint32, handoff bool) {
 	}
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
 	lst := &rtSemaTable[b]
+	lst.lock.lock()
 	var prev *semaWaiter
 	for cur := lst.head; cur != nil; cur = cur.next {
 		if cur.addr == s {
@@ -104,17 +120,20 @@ func rtSemaRelease(s *uint32, handoff bool) {
 				lst.tail = prev
 			}
 			cur.next = nil
-			cur.woken = true
+			gp := cur.g
+			rtAtomicStore32(&cur.woken, 1)
+			lst.lock.unlock()
 			if handoff {
-				goready(cur.g)
+				goready(gp)
 			} else {
-				goreadyTail(cur.g)
+				goreadyTail(gp)
 			}
 			return
 		}
 		prev = cur
 	}
-	*s++
+	rtAtomicXadd32(s, 1)
+	lst.lock.unlock()
 }
 
 type rtNotifyList struct {
@@ -127,7 +146,7 @@ type notifyWaiter struct {
 	ticket uint32
 	g      *g
 	next   *notifyWaiter
-	woken  bool
+	woken  uint32
 }
 
 type leafNotifyFrame struct {
@@ -135,13 +154,16 @@ type leafNotifyFrame struct {
 	w   *notifyWaiter
 }
 
-var rtNotifyTable [syncTableBuckets]*notifyWaiter
+var (
+	rtNotifyTable [syncTableBuckets]*notifyWaiter
+	rtNotifyLocks [syncTableBuckets]rtMutex
+)
 
 //go:nosplit
 func leafNotifyResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, retOut
 	f := (*leafNotifyFrame)(frame)
-	if f.w == nil || !f.w.woken {
+	if f.w == nil || rtAtomicLoad32(&f.w.woken) == 0 {
 		gopark(waitReasonNotifyList)
 		return coroSuspended
 	}
@@ -155,9 +177,7 @@ func rtNotifyAdd(l unsafe.Pointer) uint32 {
 		return 0
 	}
 	nl := (*rtNotifyList)(l)
-	t := nl.wait
-	nl.wait++
-	return t
+	return uint32(rtAtomicXadd32(&nl.wait, 1) - 1)
 }
 
 //go:nosplit
@@ -166,10 +186,16 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 		return
 	}
 	nl := (*rtNotifyList)(l)
-	if int32(nl.notify-t) > 0 {
+	if int32(rtAtomicLoad32(&nl.notify)-t) > 0 {
 		return
 	}
 	b := semaBucket(uintptr(l))
+	lk := &rtNotifyLocks[b]
+	lk.lock()
+	if int32(rtAtomicLoad32(&nl.notify)-t) > 0 {
+		lk.unlock()
+		return
+	}
 	w := (*notifyWaiter)(rtAllocZeroed(unsafe.Sizeof(notifyWaiter{})))
 	w.list = l
 	w.ticket = t
@@ -178,18 +204,15 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	rtNotifyTable[b] = w
 
 	if rtCanSuspend() {
-		gopark(waitReasonNotifyList)
 		frame := (*leafNotifyFrame)(coroPoolAlloc(unsafe.Sizeof(leafNotifyFrame{})))
 		frame.w = w
+		gopark(waitReasonNotifyList)
+		lk.unlock()
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafNotifyResume))
 		return
 	}
-	for !w.woken {
-		if !rtScheduleStep(true) && !w.woken {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
+	lk.unlock()
+	rtMainWaitFlag(&w.woken)
 }
 
 //go:nosplit
@@ -198,11 +221,19 @@ func rtNotifyAll(l unsafe.Pointer) {
 		return
 	}
 	nl := (*rtNotifyList)(l)
-	if nl.notify == nl.wait {
+	if rtAtomicLoad32(&nl.notify) == rtAtomicLoad32(&nl.wait) {
 		return
 	}
-	nl.notify = nl.wait
 	b := semaBucket(uintptr(l))
+	lk := &rtNotifyLocks[b]
+	lk.lock()
+	w := rtAtomicLoad32(&nl.wait)
+	if rtAtomicLoad32(&nl.notify) == w {
+		lk.unlock()
+		return
+	}
+	rtAtomicStore32(&nl.notify, w)
+	var wakeHead *notifyWaiter
 	var prev *notifyWaiter
 	cur := rtNotifyTable[b]
 	for cur != nil {
@@ -213,13 +244,22 @@ func rtNotifyAll(l unsafe.Pointer) {
 			} else {
 				rtNotifyTable[b] = next
 			}
-			cur.next = nil
-			cur.woken = true
-			goready(cur.g)
+			cur.next = wakeHead
+			wakeHead = cur
 		} else {
 			prev = cur
 		}
 		cur = next
+	}
+	lk.unlock()
+
+	for wakeHead != nil {
+		node := wakeHead
+		wakeHead = node.next
+		node.next = nil
+		gp := node.g
+		rtAtomicStore32(&node.woken, 1)
+		goready(gp)
 	}
 }
 
@@ -229,12 +269,18 @@ func rtNotifyOne(l unsafe.Pointer) {
 		return
 	}
 	nl := (*rtNotifyList)(l)
-	if nl.notify == nl.wait {
+	if rtAtomicLoad32(&nl.notify) == rtAtomicLoad32(&nl.wait) {
 		return
 	}
-	t := nl.notify
-	nl.notify++
 	b := semaBucket(uintptr(l))
+	lk := &rtNotifyLocks[b]
+	lk.lock()
+	t := rtAtomicLoad32(&nl.notify)
+	if t == rtAtomicLoad32(&nl.wait) {
+		lk.unlock()
+		return
+	}
+	rtAtomicStore32(&nl.notify, t+1)
 	var prev *notifyWaiter
 	for cur := rtNotifyTable[b]; cur != nil; cur = cur.next {
 		if cur.list == l && cur.ticket == t {
@@ -244,12 +290,15 @@ func rtNotifyOne(l unsafe.Pointer) {
 				rtNotifyTable[b] = cur.next
 			}
 			cur.next = nil
-			cur.woken = true
-			goready(cur.g)
+			gp := cur.g
+			rtAtomicStore32(&cur.woken, 1)
+			lk.unlock()
+			goready(gp)
 			return
 		}
 		prev = cur
 	}
+	lk.unlock()
 }
 
 // --- Binary Min-Heap Timers & time.Sleep ---
@@ -270,7 +319,7 @@ type rtTimer struct {
 	rawArg    unsafe.Pointer
 	heapIdx   int
 	active    bool
-	fired     bool
+	fired     uint32
 }
 
 type leafSleepFrame struct {
@@ -279,9 +328,12 @@ type leafSleepFrame struct {
 }
 
 var (
-	rtTimerHeapBuf unsafe.Pointer // array of *rtTimer
-	rtTimerHeapLen int
-	rtTimerHeapCap int
+	rtTimerLock     rtMutex
+	rtTimerHeapBuf  unsafe.Pointer // array of *rtTimer
+	rtTimerHeapLen  int
+	rtTimerHeapCap  int
+	rtTimerCnt      uint32 // Atomic count for lock-free scheduler checks
+	rtTimerNextWhen uint64 // Atomic earliest deadline (0 when empty)
 )
 
 //go:nosplit
@@ -336,7 +388,17 @@ func rtTimerSiftDown(i int) {
 }
 
 //go:nosplit
-func rtTimerHeapPush(t *rtTimer) {
+func rtTimerSyncMetaLocked() {
+	rtAtomicStore32(&rtTimerCnt, uint32(rtTimerHeapLen))
+	if rtTimerHeapLen > 0 {
+		rtAtomicStore64(&rtTimerNextWhen, uint64((*rtTimerSlot(0)).when))
+	} else {
+		rtAtomicStore64(&rtTimerNextWhen, 0)
+	}
+}
+
+//go:nosplit
+func rtTimerHeapPushLocked(t *rtTimer) {
 	if rtTimerHeapLen >= rtTimerHeapCap {
 		newCap := 64
 		if rtTimerHeapCap > 0 {
@@ -355,10 +417,11 @@ func rtTimerHeapPush(t *rtTimer) {
 	*rtTimerSlot(idx) = t
 	t.heapIdx = idx
 	rtTimerSiftUp(idx)
+	rtTimerSyncMetaLocked()
 }
 
 //go:nosplit
-func rtTimerHeapRemove(t *rtTimer) {
+func rtTimerHeapRemoveLocked(t *rtTimer) {
 	idx := t.heapIdx
 	if idx < 0 || idx >= rtTimerHeapLen || *rtTimerSlot(idx) != t {
 		t.heapIdx = -1
@@ -379,6 +442,7 @@ func rtTimerHeapRemove(t *rtTimer) {
 		*rtTimerSlot(last) = nil
 	}
 	t.heapIdx = -1
+	rtTimerSyncMetaLocked()
 }
 
 //go:nosplit
@@ -389,51 +453,102 @@ func rtCallTimerFunc(f func(any, uintptr, int64), arg any, seq uintptr, delta in
 }
 
 //go:nosplit
-func rtTimerCount() int { return rtTimerHeapLen }
+func rtTimerCount() int {
+	return int(rtAtomicLoadRelaxed32(&rtTimerCnt))
+}
 
 //go:nosplit
 func rtNextTimerDeadlineNs() int64 {
-	if rtTimerHeapLen == 0 {
-		return 0
-	}
-	return (*rtTimerSlot(0)).when
+	return int64(rtAtomicLoad64(&rtTimerNextWhen))
+}
+
+type firedTimerItem struct {
+	wakeG  *g
+	rawCb  unsafe.Pointer
+	rawArg unsafe.Pointer
+	f      func(any, uintptr, int64)
+	arg    any
+	seq    uintptr
+	delta  int64
 }
 
 //go:nosplit
 func rtTimersPoll(now int64) int {
-	fired := 0
-	for rtTimerHeapLen > 0 {
-		t := *rtTimerSlot(0)
-		if t.when > now {
+	next := rtNextTimerDeadlineNs()
+	if next == 0 || next > now {
+		return 0
+	}
+	totalFired := 0
+	for {
+		var batch [32]firedTimerItem
+		n := 0
+		rtTimerLock.lock()
+		for n < len(batch) && rtTimerHeapLen > 0 {
+			t := *rtTimerSlot(0)
+			if t.when > now {
+				break
+			}
+			when := t.when
+			rtTimerHeapRemoveLocked(t)
+			if t.period > 0 {
+				nxt := when + t.period
+				if nxt <= now {
+					nxt = now + t.period
+				}
+				t.when = nxt
+				rtTimerHeapPushLocked(t)
+			} else {
+				t.active = false
+				rtAtomicStore32(&t.fired, 1)
+			}
+			item := &batch[n]
+			item.wakeG = t.wakeG
+			t.wakeG = nil
+			item.rawCb = t.rawCb
+			item.rawArg = t.rawArg
+			item.f = t.f
+			item.arg = t.arg
+			item.seq = t.seq
+			item.delta = now - when
+			n++
+		}
+		rtTimerLock.unlock()
+
+		if n == 0 {
 			break
 		}
-		when := t.when
-		rtTimerHeapRemove(t)
-		if t.period > 0 {
-			next := when + t.period
-			if next <= now {
-				next = now + t.period
+		totalFired += n
+		for i := 0; i < n; i++ {
+			item := &batch[i]
+			if item.wakeG != nil {
+				goready(item.wakeG)
 			}
-			t.when = next
-			rtTimerHeapPush(t)
-		} else {
-			t.active = false
-			t.fired = true
+			if item.rawCb != nil {
+				rtCallRawFn1(item.rawCb, item.rawArg)
+			}
+			if item.f != nil {
+				rtCallTimerFunc(item.f, item.arg, item.seq, item.delta)
+			}
 		}
-		fired++
-		if t.wakeG != nil {
-			gp := t.wakeG
-			t.wakeG = nil
-			goready(gp)
-		}
-		if t.rawCb != nil {
-			rtCallRawFn1(t.rawCb, t.rawArg)
-		}
-		if t.f != nil {
-			rtCallTimerFunc(t.f, t.arg, t.seq, now-when)
+		if n < len(batch) {
+			break
 		}
 	}
-	return fired
+	return totalFired
+}
+
+//go:nosplit
+func rtTimerNotifySched() {
+	if rtMultiM == 0 {
+		return
+	}
+	if rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		netpollBreak()
+	}
+	if rtIdleWorkerCount() > 0 {
+		rtWakeP()
+	}
+	rtWakeMainM()
 }
 
 //go:nosplit
@@ -443,8 +558,11 @@ func rtTimerNew(when, period int64) unsafe.Pointer {
 	t.period = period
 	t.heapIdx = -1
 	if when > 0 {
+		rtTimerLock.lock()
 		t.active = true
-		rtTimerHeapPush(t)
+		rtTimerHeapPushLocked(t)
+		rtTimerLock.unlock()
+		rtTimerNotifySched()
 	}
 	return unsafe.Pointer(t)
 }
@@ -460,8 +578,11 @@ func rtTimerNewWithFunc(when, period int64, f func(any, uintptr, int64), arg any
 	t.seq = seq
 	t.heapIdx = -1
 	if when > 0 {
+		rtTimerLock.lock()
 		t.active = true
-		rtTimerHeapPush(t)
+		rtTimerHeapPushLocked(t)
+		rtTimerLock.unlock()
+		rtTimerNotifySched()
 	}
 	return unsafe.Pointer(t)
 }
@@ -475,8 +596,11 @@ func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
 	t.rawArg = arg
 	t.heapIdx = -1
 	if when > 0 {
+		rtTimerLock.lock()
 		t.active = true
-		rtTimerHeapPush(t)
+		rtTimerHeapPushLocked(t)
+		rtTimerLock.unlock()
+		rtTimerNotifySched()
 	}
 	return unsafe.Pointer(t)
 }
@@ -487,11 +611,13 @@ func rtTimerStop(p unsafe.Pointer) bool {
 		return false
 	}
 	t := (*rtTimer)(p)
+	rtTimerLock.lock()
 	was := t.active
 	if was {
-		rtTimerHeapRemove(t)
+		rtTimerHeapRemoveLocked(t)
 		t.active = false
 	}
+	rtTimerLock.unlock()
 	return was
 }
 
@@ -501,18 +627,23 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 		return false
 	}
 	t := (*rtTimer)(p)
+	rtTimerLock.lock()
 	was := t.active
 	if was {
-		rtTimerHeapRemove(t)
+		rtTimerHeapRemoveLocked(t)
 	}
 	t.when = when
 	t.period = period
-	t.fired = false
+	rtAtomicStore32(&t.fired, 0)
 	if when > 0 {
 		t.active = true
-		rtTimerHeapPush(t)
+		rtTimerHeapPushLocked(t)
 	} else {
 		t.active = false
+	}
+	rtTimerLock.unlock()
+	if when > 0 {
+		rtTimerNotifySched()
 	}
 	return was
 }
@@ -521,7 +652,7 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 func leafSleepResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, retOut
 	f := (*leafSleepFrame)(frame)
-	if f.tm == nil || !f.tm.fired {
+	if f.tm == nil || rtAtomicLoad32(&f.tm.fired) == 0 {
 		gopark(waitReasonSleep)
 		return coroSuspended
 	}
@@ -541,22 +672,20 @@ func rtSleepNs(ns int64) {
 		t.when = deadline
 		t.wakeG = gp
 		t.heapIdx = -1
-		t.active = true
-		rtTimerHeapPush(t)
-
-		gopark(waitReasonSleep)
 		frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
 		frame.tm = t
+		rtTimerLock.lock()
+		t.active = true
+		rtTimerHeapPushLocked(t)
+		gopark(waitReasonSleep)
+		rtTimerLock.unlock()
+		rtTimerNotifySched()
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSleepResume))
 		return
 	}
-	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
+	if rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
 		t := (*rtTimer)(rtTimerNew(deadline, 0))
-		for !t.fired {
-			if !rtScheduleStep(true) {
-				break
-			}
-		}
+		rtMainWaitFlag(&t.fired)
 		return
 	}
 	osSleepNs(ns)

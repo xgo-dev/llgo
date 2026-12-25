@@ -23,6 +23,7 @@ type Options struct {
 	StringOverrides     map[string]string  // Package-local `-ldflags -X` overrides (sym -> value)
 	HideInternalSymbols bool               // Emit VisHidden for executable/archive builds to eliminate dynamic export bloat
 	Types               *typelayout.Mapper // Optional shared Stage 6 physical type mapper
+	DisableTLS          bool               // Downgrade //llgointernal:tls globals to plain globals on targets without native TLS (Wasm/baremetal)
 }
 
 // Lower converts pkg's globals, embed blobs, and init registration tables into
@@ -41,7 +42,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		return fmt.Errorf("staticdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
 	}
 
-	b := newBuilder(pkg, cgu, opts.Types, opts.HideInternalSymbols)
+	b := newBuilder(pkg, cgu, opts.Types, opts.HideInternalSymbols, opts.DisableTLS)
 	for i := range pkg.NumGlobals() {
 		if err := b.lowerGlobal(pkg.Global(i), opts.StringOverrides); err != nil {
 			return err
@@ -62,10 +63,11 @@ type builder struct {
 	wordSize            int64
 	addrSize            int64
 	hideInternalSymbols bool
+	disableTLS          bool
 	seenSyms            map[string]bool
 }
 
-func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, hideInternalSymbols bool) *builder {
+func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, hideInternalSymbols, disableTLS bool) *builder {
 	seen := make(map[string]bool, len(cgu.Globals)+pkg.NumGlobals()+pkg.NumEmbeds()+1)
 	for i := range cgu.Globals {
 		seen[cgu.Globals[i].Sym] = true
@@ -77,6 +79,7 @@ func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, hideInte
 		wordSize:            pkg.WordSize(),
 		addrSize:            cgu.AddrSize,
 		hideInternalSymbols: hideInternalSymbols,
+		disableTLS:          disableTLS,
 		seenSyms:            seen,
 	}
 }
@@ -154,7 +157,9 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 	goType := b.pkg.Type(g.TypeID)
 	tlsModel, section := lir.TLSNone, g.Section
 	if g.IsTLS() {
-		tlsModel = lir.TLSInitialExec
+		if !b.disableTLS {
+			tlsModel = lir.TLSInitialExec
+		}
 	} else if g.IsGLS() && section == "" {
 		section = ".llgo.gls"
 	}

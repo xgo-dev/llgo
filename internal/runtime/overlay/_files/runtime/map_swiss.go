@@ -15,7 +15,10 @@ import (
 //go:linkname mapsErrNilAssign internal/runtime/maps.errNilAssign
 var mapsErrNilAssign error
 
-var mapsAlgDone bool
+var (
+	rtMapsInitLock rtMutex
+	mapsAlgDone    uint32
+)
 
 func init() {
 	mapsErrNilAssign = plainError("assignment to entry in nil map")
@@ -23,10 +26,15 @@ func init() {
 }
 
 func ensureMapsAlgInit() {
-	if !mapsAlgDone {
-		initMapAlg()
-		mapsAlgDone = true
+	if rtAtomicLoad32(&mapsAlgDone) != 0 {
+		return
 	}
+	rtMapsInitLock.lock()
+	if rtAtomicLoad32(&mapsAlgDone) == 0 {
+		initMapAlg()
+		rtAtomicStore32(&mapsAlgDone, 1)
+	}
+	rtMapsInitLock.unlock()
 }
 
 // --- Runtime hooks pushed into unmodified GOROOT internal/runtime/maps ---

@@ -4,53 +4,25 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go unbuffered/buffered channels with sudog waiter queues, randomized
-// selectgo, parked semaphores, notifyList, and binary min-heap timers
-// (zero C runtime dependency).
+// Pure-Go thread-safe unbuffered/buffered channels with per-channel rtMutex,
+// per-M sudog cache, atomic completion handoff, and lock-outside goready.
 
-// --- Fast xorshift64* PRNG for randomized selectgo ---
-
-var rtRandSeed uint64
-
-//go:nosplit
-func rtFastrand() uint32 {
-	x := rtRandSeed
-	if x == 0 {
-		x = uint64(osNanotime()) ^ 0x9e3779b97f4a7c15
-		if x == 0 {
-			x = 0x2545f4914f6cdd1d
-		}
-	}
-	x ^= x >> 12
-	x ^= x << 25
-	x ^= x >> 27
-	rtRandSeed = x
-	return uint32((x * 0x2545f4914f6cdd1d) >> 32)
-}
-
-//go:nosplit
-func rtFastrandn(n uint32) uint32 {
-	if n <= 1 {
-		return 0
-	}
-	return uint32((uint64(rtFastrand()) * uint64(n)) >> 32)
-}
-
-// --- sudog waiter queue & pool ---
+const sudogCacheCap = 32
 
 type sudog struct {
-	g         *g
-	next      *sudog
-	prev      *sudog
-	elem      unsafe.Pointer
-	ch        *rtChan
-	selectWon *bool
-	caseIdx   int
-	isSelect  bool
-	isSend    bool
-	completed bool
-	success   bool
-	closed    bool
+	g          *g
+	next       *sudog
+	prev       *sudog
+	elem       unsafe.Pointer
+	ch         *rtChan
+	selectWon  *uint32
+	selectDone *uint32
+	caseIdx    int
+	isSelect   bool
+	isSend     bool
+	completed  uint32
+	success    bool
+	closed     bool
 }
 
 type waitq struct {
@@ -58,16 +30,30 @@ type waitq struct {
 	last  *sudog
 }
 
-var rtSudogPool *sudog
+var (
+	rtSudogPool *sudog
+	rtSudogLock rtMutex
+)
 
 //go:nosplit
 func acquireSudog() *sudog {
-	if rtSudogPool != nil {
-		sg := rtSudogPool
-		rtSudogPool = sg.next
+	mp := gTLS.m
+	if mp != nil && mp.sudogCache != nil {
+		sg := (*sudog)(mp.sudogCache)
+		mp.sudogCache = unsafe.Pointer(sg.next)
+		mp.sudogCacheCnt--
 		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
 		return sg
 	}
+	rtSudogLock.lock()
+	if rtSudogPool != nil {
+		sg := rtSudogPool
+		rtSudogPool = sg.next
+		rtSudogLock.unlock()
+		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
+		return sg
+	}
+	rtSudogLock.unlock()
 	return (*sudog)(rtAllocZeroed(unsafe.Sizeof(sudog{})))
 }
 
@@ -77,8 +63,17 @@ func releaseSudog(sg *sudog) {
 		return
 	}
 	memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
+	mp := gTLS.m
+	if mp != nil && mp.sudogCacheCnt < sudogCacheCap {
+		sg.next = (*sudog)(mp.sudogCache)
+		mp.sudogCache = unsafe.Pointer(sg)
+		mp.sudogCacheCnt++
+		return
+	}
+	rtSudogLock.lock()
 	sg.next = rtSudogPool
 	rtSudogPool = sg
+	rtSudogLock.unlock()
 }
 
 //go:nosplit
@@ -124,7 +119,7 @@ func (q *waitq) dequeue() *sudog {
 		}
 		sg.prev = nil
 		sg.next = nil
-		if sg.selectWon != nil && *sg.selectWon {
+		if sg.selectWon != nil && rtAtomicLoadRelaxed32(sg.selectWon) != 0 {
 			continue
 		}
 		return sg
@@ -135,24 +130,42 @@ func (q *waitq) dequeue() *sudog {
 //go:nosplit
 func claimSudog(sg *sudog) bool {
 	if sg.selectWon != nil {
-		if *sg.selectWon {
+		if !rtAtomicCas32(sg.selectWon, 0, 1) {
 			return false
 		}
-		*sg.selectWon = true
 		if sg.g != nil {
-			sg.g.param = unsafe.Pointer(sg)
+			rtAtomicStorePtr(&sg.g.param, unsafe.Pointer(sg))
 		}
 	}
 	return true
 }
 
+//go:nosplit
+func completeSudog(sg *sudog, success, closed bool) *g {
+	sg.success = success
+	sg.closed = closed
+	if rtMultiM == 0 {
+		sg.completed = 1
+		if sg.selectDone != nil {
+			*sg.selectDone = 1
+		}
+		return sg.g
+	}
+	rtAtomicStore32(&sg.completed, 1)
+	if sg.selectDone != nil {
+		rtAtomicStore32(sg.selectDone, 1)
+	}
+	return sg.g
+}
+
 // --- Channels ---
 
 type rtChan struct {
+	lock     rtMutex
+	qcount   uint32
 	buf      unsafe.Pointer
 	elemSize uintptr
 	cap      int
-	len      int
 	sendIdx  int
 	recvIdx  int
 	closed   bool
@@ -194,7 +207,7 @@ func leafChanSendResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafChanSendFrame)(frame)
 	sg := f.sg
-	if sg == nil || !sg.completed {
+	if sg == nil || rtAtomicLoad32(&sg.completed) == 0 {
 		gopark(waitReasonChanSend)
 		return coroSuspended
 	}
@@ -216,7 +229,7 @@ func leafChanRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafChanRecvFrame)(frame)
 	sg := f.sg
-	if sg == nil || !sg.completed {
+	if sg == nil || rtAtomicLoad32(&sg.completed) == 0 {
 		gopark(waitReasonChanRecv)
 		return coroSuspended
 	}
@@ -236,7 +249,7 @@ func leafChanRecvGoResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafChanRecvGoFrame)(frame)
 	sg := f.sg
-	if sg == nil || !sg.completed {
+	if sg == nil || rtAtomicLoad32(&sg.completed) == 0 {
 		gopark(waitReasonChanRecv)
 		return coroSuspended
 	}
@@ -304,6 +317,102 @@ func rtBlockForeverDeadlock() {
 	osExit(2)
 }
 
+// Caller holds ch.lock. Attempts immediate send without blocking.
+//
+//go:nosplit
+func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeG *g) {
+	if ch.closed {
+		return false, true, nil
+	}
+	for {
+		sg := ch.recvq.dequeue()
+		if sg == nil {
+			break
+		}
+		if claimSudog(sg) {
+			if sg.elem != nil && val != nil && ch.elemSize > 0 {
+				memmove(sg.elem, val, ch.elemSize)
+			}
+			return true, false, completeSudog(sg, true, false)
+		}
+	}
+	if int(ch.qcount) < ch.cap {
+		if ch.buf != nil && val != nil && ch.elemSize > 0 {
+			dst := unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize)
+			memmove(dst, val, ch.elemSize)
+		}
+		ch.sendIdx++
+		if ch.sendIdx >= ch.cap {
+			ch.sendIdx = 0
+		}
+		rtAtomicStore32(&ch.qcount, ch.qcount+1)
+		return true, false, nil
+	}
+	return false, false, nil
+}
+
+// Caller holds ch.lock. Attempts immediate receive without blocking.
+//
+//go:nosplit
+func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool, wakeG *g) {
+	if ch.cap == 0 {
+		for {
+			sg := ch.sendq.dequeue()
+			if sg == nil {
+				break
+			}
+			if claimSudog(sg) {
+				if val != nil && sg.elem != nil && ch.elemSize > 0 {
+					memmove(val, sg.elem, ch.elemSize)
+				}
+				return true, true, completeSudog(sg, true, false)
+			}
+		}
+	}
+	if ch.qcount > 0 {
+		if ch.buf != nil && ch.elemSize > 0 {
+			src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*ch.elemSize)
+			if val != nil {
+				memmove(val, src, ch.elemSize)
+			}
+			memclrNoHeapPointers(src, ch.elemSize)
+		}
+		ch.recvIdx++
+		if ch.recvIdx >= ch.cap {
+			ch.recvIdx = 0
+		}
+		q := ch.qcount - 1
+		for {
+			sg := ch.sendq.dequeue()
+			if sg == nil {
+				break
+			}
+			if claimSudog(sg) {
+				if ch.buf != nil && sg.elem != nil && ch.elemSize > 0 {
+					dst := unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize)
+					memmove(dst, sg.elem, ch.elemSize)
+				}
+				ch.sendIdx++
+				if ch.sendIdx >= ch.cap {
+					ch.sendIdx = 0
+				}
+				q++
+				wakeG = completeSudog(sg, true, false)
+				break
+			}
+		}
+		rtAtomicStore32(&ch.qcount, q)
+		return true, true, wakeG
+	}
+	if ch.closed {
+		if val != nil && ch.elemSize > 0 {
+			memclrNoHeapPointers(val, ch.elemSize)
+		}
+		return true, false, nil
+	}
+	return false, false, nil
+}
+
 //go:nosplit
 func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	if chRaw == nil {
@@ -320,57 +429,31 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		return false
 	}
 	ch := (*rtChan)(chRaw)
-	if ch.closed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
-	}
-
-	// Fast path 1: direct rendezvous with a waiting receiver.
-	for {
-		sg := ch.recvq.dequeue()
-		if sg == nil {
-			break
+	ch.lock.lock()
+	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
+		ch.lock.unlock()
+		if closed {
+			rtFatalWrite("panic: send on closed channel\n")
+			osExit(2)
 		}
-		if claimSudog(sg) {
-			if sg.elem != nil && val != nil && ch.elemSize > 0 {
-				memmove(sg.elem, val, ch.elemSize)
-			}
-			sg.success = true
-			sg.completed = true
-			goready(sg.g)
-			return true
+		if wakeG != nil {
+			goready(wakeG)
 		}
-	}
-
-	// Fast path 2: space available in ring buffer.
-	if ch.len < ch.cap {
-		if ch.buf != nil && val != nil && ch.elemSize > 0 {
-			dst := unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize)
-			memmove(dst, val, ch.elemSize)
-		}
-		ch.sendIdx++
-		if ch.sendIdx >= ch.cap {
-			ch.sendIdx = 0
-		}
-		ch.len++
 		return true
 	}
-
 	if !block {
+		ch.lock.unlock()
 		return false
 	}
 
-	// Slow path: enqueue sender sudog and suspend via gopark.
 	gp := rtCurrentG()
 	sg := acquireSudog()
 	sg.g = gp
 	sg.ch = ch
 	sg.elem = val
 	sg.isSend = true
-	ch.sendq.enqueue(sg)
 
 	if rtCanSuspend() {
-		gopark(waitReasonChanSend)
 		hdrSz := unsafe.Sizeof(leafChanSendFrame{})
 		frameRaw := coroPoolAlloc(hdrSz + ch.elemSize)
 		frame := (*leafChanSendFrame)(frameRaw)
@@ -382,16 +465,16 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			sg.elem = payload
 		}
 		frame.sg = sg
+		ch.sendq.enqueue(sg)
+		gopark(waitReasonChanSend)
+		ch.lock.unlock()
 		rtPublishLeafFrame(frameRaw, rtResumeCodePtr(leafChanSendResume))
 		return false
 	}
 
-	for !sg.completed {
-		if !rtScheduleStep(true) && !sg.completed {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
+	ch.sendq.enqueue(sg)
+	ch.lock.unlock()
+	rtMainWaitFlag(&sg.completed)
 	wasClosed := sg.closed
 	releaseSudog(sg)
 	if wasClosed {
@@ -417,110 +500,44 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		return false, false
 	}
 	ch := (*rtChan)(chRaw)
-
-	// Fast path 1: unbuffered rendezvous with a waiting sender.
-	if ch.cap == 0 {
-		for {
-			sg := ch.sendq.dequeue()
-			if sg == nil {
-				break
-			}
-			if claimSudog(sg) {
-				if val != nil && sg.elem != nil && ch.elemSize > 0 {
-					memmove(val, sg.elem, ch.elemSize)
-				}
-				sg.success = true
-				sg.completed = true
-				goready(sg.g)
-				return true, true
-			}
+	ch.lock.lock()
+	if sel, ok, wakeG := chanrecvTryLocked(ch, val); sel {
+		ch.lock.unlock()
+		if wakeG != nil {
+			goready(wakeG)
 		}
+		return true, ok
 	}
-
-	// Fast path 2: element available in ring buffer.
-	if ch.len > 0 {
-		if ch.buf != nil && ch.elemSize > 0 {
-			src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*ch.elemSize)
-			if val != nil {
-				memmove(val, src, ch.elemSize)
-			}
-			memclrNoHeapPointers(src, ch.elemSize)
-		}
-		ch.recvIdx++
-		if ch.recvIdx >= ch.cap {
-			ch.recvIdx = 0
-		}
-		ch.len--
-
-		// If a sender is queued behind a full buffer, move its item in now.
-		for {
-			sg := ch.sendq.dequeue()
-			if sg == nil {
-				break
-			}
-			if claimSudog(sg) {
-				if ch.buf != nil && sg.elem != nil && ch.elemSize > 0 {
-					dst := unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize)
-					memmove(dst, sg.elem, ch.elemSize)
-				}
-				ch.sendIdx++
-				if ch.sendIdx >= ch.cap {
-					ch.sendIdx = 0
-				}
-				ch.len++
-				sg.success = true
-				sg.completed = true
-				goready(sg.g)
-				break
-			}
-		}
-		return true, true
-	}
-
-	// Fast path 3: closed and empty.
-	if ch.closed {
-		if val != nil && ch.elemSize > 0 {
-			memclrNoHeapPointers(val, ch.elemSize)
-		}
-		return true, false
-	}
-
 	if !block {
+		ch.lock.unlock()
 		return false, false
 	}
 
-	// Slow path: enqueue receiver sudog and suspend via gopark.
 	gp := rtCurrentG()
 	sg := acquireSudog()
 	sg.g = gp
 	sg.ch = ch
 	sg.elem = val
-	ch.recvq.enqueue(sg)
 
 	if rtCanSuspend() {
-		gopark(waitReasonChanRecv)
 		frame := (*leafChanRecvFrame)(coroPoolAlloc(unsafe.Sizeof(leafChanRecvFrame{})))
 		frame.sg = sg
+		ch.recvq.enqueue(sg)
+		gopark(waitReasonChanRecv)
+		ch.lock.unlock()
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafChanRecvResume))
 		return false, false
 	}
 
-	for !sg.completed {
-		if !rtScheduleStep(true) && !sg.completed {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
+	ch.recvq.enqueue(sg)
+	ch.lock.unlock()
+	rtMainWaitFlag(&sg.completed)
 	ok := sg.success
 	releaseSudog(sg)
 	return true, ok
 }
 
-// chanrecvGo is the Stage 6 compiler channel receive entrypoint. On fast paths
-// and blocking mainG waits it writes directly into dst and returns ok. On a
-// stackless coroutine suspension it buffers the received element inline in a
-// leafChanRecvGoFrame so leafChanRecvGoResume copies {elem, ok} into the
-// resuming caller's retOut slot with zero dangling stack pointers.
+// chanrecvGo is the Stage 6 compiler channel receive entrypoint.
 //
 //go:nosplit
 func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
@@ -535,82 +552,22 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		return false
 	}
 	ch := (*rtChan)(chRaw)
-
-	// Fast path 1: unbuffered rendezvous with waiting sender.
-	if ch.cap == 0 {
-		for {
-			sg := ch.sendq.dequeue()
-			if sg == nil {
-				break
-			}
-			if claimSudog(sg) {
-				if dst != nil && sg.elem != nil && ch.elemSize > 0 {
-					memmove(dst, sg.elem, ch.elemSize)
-				}
-				sg.success = true
-				sg.completed = true
-				goready(sg.g)
-				return true
-			}
+	ch.lock.lock()
+	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
+		ch.lock.unlock()
+		if wakeG != nil {
+			goready(wakeG)
 		}
+		return ok
 	}
 
-	// Fast path 2: element available in ring buffer.
-	if ch.len > 0 {
-		if ch.buf != nil && ch.elemSize > 0 {
-			src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*ch.elemSize)
-			if dst != nil {
-				memmove(dst, src, ch.elemSize)
-			}
-			memclrNoHeapPointers(src, ch.elemSize)
-		}
-		ch.recvIdx++
-		if ch.recvIdx >= ch.cap {
-			ch.recvIdx = 0
-		}
-		ch.len--
-		for {
-			sg := ch.sendq.dequeue()
-			if sg == nil {
-				break
-			}
-			if claimSudog(sg) {
-				if ch.buf != nil && sg.elem != nil && ch.elemSize > 0 {
-					bufDst := unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize)
-					memmove(bufDst, sg.elem, ch.elemSize)
-				}
-				ch.sendIdx++
-				if ch.sendIdx >= ch.cap {
-					ch.sendIdx = 0
-				}
-				ch.len++
-				sg.success = true
-				sg.completed = true
-				goready(sg.g)
-				break
-			}
-		}
-		return true
-	}
-
-	// Fast path 3: closed and empty.
-	if ch.closed {
-		if dst != nil && ch.elemSize > 0 {
-			memclrNoHeapPointers(dst, ch.elemSize)
-		}
-		return false
-	}
-
-	// Slow path: park receiver.
 	gp := rtCurrentG()
 	sg := acquireSudog()
 	sg.g = gp
 	sg.ch = ch
 	sg.elem = dst
-	ch.recvq.enqueue(sg)
 
 	if rtCanSuspend() {
-		gopark(waitReasonChanRecv)
 		hdrSz := unsafe.Sizeof(leafChanRecvGoFrame{})
 		frameRaw := coroPoolAlloc(hdrSz + ch.elemSize)
 		frame := (*leafChanRecvGoFrame)(frameRaw)
@@ -622,16 +579,16 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		frame.sg = sg
 		frame.elemSize = ch.elemSize
 		frame.hasOk = hasOk
+		ch.recvq.enqueue(sg)
+		gopark(waitReasonChanRecv)
+		ch.lock.unlock()
 		rtPublishLeafFrame(frameRaw, rtResumeCodePtr(leafChanRecvGoResume))
 		return false
 	}
 
-	for !sg.completed {
-		if !rtScheduleStep(true) && !sg.completed {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
+	ch.recvq.enqueue(sg)
+	ch.lock.unlock()
+	rtMainWaitFlag(&sg.completed)
 	ok := sg.success
 	if !ok && dst != nil && ch.elemSize > 0 {
 		memclrNoHeapPointers(dst, ch.elemSize)
@@ -647,13 +604,31 @@ func closechan(chRaw unsafe.Pointer) {
 		osExit(2)
 	}
 	ch := (*rtChan)(chRaw)
+	ch.lock.lock()
 	if ch.closed {
+		ch.lock.unlock()
 		rtFatalWrite("panic: close of closed channel\n")
 		osExit(2)
 	}
 	ch.closed = true
 
-	// Wake all waiting receivers with zeroed value and ok=false.
+	var wakeBatch [64]*g
+	nWake := 0
+	var extraWake *g
+
+	pushWake := func(gp *g) {
+		if gp == nil {
+			return
+		}
+		if nWake < len(wakeBatch) {
+			wakeBatch[nWake] = gp
+			nWake++
+		} else {
+			gp.schedNext = extraWake
+			extraWake = gp
+		}
+	}
+
 	for {
 		sg := ch.recvq.dequeue()
 		if sg == nil {
@@ -665,12 +640,8 @@ func closechan(chRaw unsafe.Pointer) {
 		if sg.elem != nil && ch.elemSize > 0 {
 			memclrNoHeapPointers(sg.elem, ch.elemSize)
 		}
-		sg.success = false
-		sg.completed = true
-		goready(sg.g)
+		pushWake(completeSudog(sg, false, false))
 	}
-
-	// Wake all waiting senders so they panic "send on closed channel".
 	for {
 		sg := ch.sendq.dequeue()
 		if sg == nil {
@@ -679,9 +650,18 @@ func closechan(chRaw unsafe.Pointer) {
 		if !claimSudog(sg) {
 			continue
 		}
-		sg.closed = true
-		sg.completed = true
-		goready(sg.g)
+		pushWake(completeSudog(sg, false, true))
+	}
+	ch.lock.unlock()
+
+	for i := 0; i < nWake; i++ {
+		goready(wakeBatch[i])
+	}
+	for extraWake != nil {
+		gp := extraWake
+		extraWake = gp.schedNext
+		gp.schedNext = nil
+		goready(gp)
 	}
 }
 
@@ -689,7 +669,7 @@ func chanlen(chRaw unsafe.Pointer) int {
 	if chRaw == nil {
 		return 0
 	}
-	return (*rtChan)(chRaw).len
+	return int(rtAtomicLoad32(&(*rtChan)(chRaw).qcount))
 }
 
 func chancap(chRaw unsafe.Pointer) int {

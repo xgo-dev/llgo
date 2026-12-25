@@ -4,10 +4,10 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go size-classed GC heap allocator and span directory.
-// All metadata (span headers, sorted span index, page cache) lives exclusively
-// in static BSS bootstrap arrays or unmanaged pages from osAllocPages so
-// gcAlloc never recurses on the Go heap.
+// Pure-Go size-classed GC heap allocator and span directory with lock-free
+// per-M small-span caches (m.mcache) and an rtMutex-protected central span
+// manager. All metadata lives exclusively in static BSS bootstrap arrays or
+// unmanaged pages from osAllocPages so gcAlloc never recurses on the Go heap.
 
 const (
 	gcNumSizeClasses = 24
@@ -84,16 +84,15 @@ type gcSpanRange struct {
 }
 
 var (
-	// Active fast-path span per [class][noscan].
-	gcActiveSpan [gcNumSizeClasses][2]*gcSpan
-	// Partially-free swept small spans per [class][noscan].
+	gcHeapLock rtMutex
+
+	// Partially-free swept small spans per [class][noscan] (protected by gcHeapLock).
 	gcPartialSpans [gcNumSizeClasses][2]*gcSpan
-	// All active small spans and all active large spans.
+	// All active small spans and all active large spans (protected by gcHeapLock).
 	gcSmallSpans *gcSpan
 	gcLargeSpans *gcSpan
 
-	// Empty small-span recycle lists (unbounded on freestanding where
-	// osFreePages is a no-op; bounded on native OS to avoid mmap/munmap thrash).
+	// Empty small-span recycle lists (protected by gcHeapLock).
 	gcIdleSmall16K      *gcSpan
 	gcIdleSmall64K      *gcSpan
 	gcIdleSmall16KCount uint32
@@ -163,6 +162,7 @@ func gcSizeToClass(size uintptr) int {
 	return lo
 }
 
+//go:noinline
 //go:nosplit
 func gcTrailingZeros64(x uint64) uint16 {
 	if x == 0 {
@@ -213,7 +213,6 @@ func gcEnsureSpanIdxCap() {
 //go:nosplit
 func gcRegisterSpan(sp *gcSpan) {
 	gcEnsureSpanIdxCap()
-	// Binary search for insertion point by start address.
 	lo := uintptr(0)
 	hi := gcSpanIdxLen
 	for lo < hi {
@@ -241,7 +240,6 @@ func gcRegisterSpan(sp *gcSpan) {
 	gcHeapMinAddr = gcSpanIdxEntry(0).start
 	gcHeapMaxAddr = gcSpanIdxEntry(gcSpanIdxLen - 1).limit
 
-	// Warm direct-mapped page cache (bounded to 64 pages so huge spans stay O(1)).
 	firstP := sp.start >> gcPageCacheShift
 	lastP := (sp.limit - 1) >> gcPageCacheShift
 	if lastP-firstP < 64 {
@@ -251,8 +249,6 @@ func gcRegisterSpan(sp *gcSpan) {
 	}
 }
 
-// gcInvalidateSpanPageCache clears direct-mapped page cache slots pointing to sp.
-//
 //go:nosplit
 func gcInvalidateSpanPageCache(sp *gcSpan) {
 	firstP := sp.start >> gcPageCacheShift
@@ -273,9 +269,6 @@ func gcInvalidateSpanPageCache(sp *gcSpan) {
 	}
 }
 
-// gcCompactSpanIdx removes all spans marked dead in a single O(n) pass over
-// the sorted span index instead of shifting per freed span during sweep.
-//
 //go:nosplit
 func gcCompactSpanIdx() {
 	if gcSpanIdxLen == 0 {
@@ -365,7 +358,7 @@ func gcFindObject(ptr unsafe.Pointer) (sp *gcSpan, slot uint16, objBase unsafe.P
 	return sp, slot, objBase, true
 }
 
-// --- Span list helpers ---
+// --- Span list helpers (caller holds gcHeapLock or STW) ---
 
 //go:nosplit
 func gcLinkSpan(head **gcSpan, sp *gcSpan) {
@@ -423,7 +416,23 @@ func gcPopPartialSpan(cls int, ns uint8) *gcSpan {
 	return sp
 }
 
-// --- Small & Large Object Allocation ---
+// --- Per-M Counter Accounting & Small/Large Allocation ---
+
+//go:nosplit
+func gcAccountAlloc(mp *mState, elemSize uintptr) {
+	if rtMultiM == 0 {
+		gcLiveBytes += uint64(elemSize)
+		gcTotalAlloc += uint64(elemSize)
+		gcTotalAllocs++
+		return
+	}
+	mp.localLiveBytes += uint64(elemSize)
+	mp.localTotalAlloc += uint64(elemSize)
+	mp.localAllocs++
+	if mp.localLiveBytes >= 8192 {
+		gcFlushLocalCounters(mp)
+	}
+}
 
 //go:nosplit
 func gcSpanFindFreeSlot(sp *gcSpan) (uint16, bool) {
@@ -461,8 +470,10 @@ func gcSpanFindFreeSlot(sp *gcSpan) (uint16, bool) {
 	return 0, false
 }
 
+// Caller holds gcHeapLock.
+//
 //go:nosplit
-func gcAllocFreshSmallSpan(cls int, ns uint8) *gcSpan {
+func gcAllocFreshSmallSpanLocked(cls int, ns uint8) *gcSpan {
 	spanBytes := gcSmallSpanBytes(cls)
 	var sp *gcSpan
 	if spanBytes == gcSmallSpan16K && gcIdleSmall16K != nil {
@@ -522,7 +533,7 @@ func gcAllocFreshSmallSpan(cls int, ns uint8) *gcSpan {
 }
 
 //go:nosplit
-func gcAllocBumpSlot(sp *gcSpan, cls int, ns uint8) unsafe.Pointer {
+func gcAllocBumpSlot(mp *mState, sp *gcSpan, cls int, ns uint8) unsafe.Pointer {
 	ptr := sp.bumpCur
 	sp.bumpCur = unsafe.Add(ptr, sp.elemSize)
 	slot := sp.freeCur
@@ -530,46 +541,47 @@ func gcAllocBumpSlot(sp *gcSpan, cls int, ns uint8) unsafe.Pointer {
 	w := slot >> 6
 	bit := uint64(1) << uint64(slot&63)
 	sp.allocBits[w] |= bit
-	if gcPhase == gcPhaseMark {
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		sp.markBits[w] |= bit
 	}
 	sp.nalloc++
 	if sp.nalloc >= sp.nelems {
-		gcActiveSpan[cls][ns] = nil
+		mp.mcache[cls][ns] = nil
 	}
-	gcLiveBytes += uint64(sp.elemSize)
-	gcTotalAlloc += uint64(sp.elemSize)
-	gcTotalAllocs++
+	gcAccountAlloc(mp, sp.elemSize)
 	return ptr
 }
 
 //go:nosplit
-func gcAllocSmall(cls int, ns uint8) unsafe.Pointer {
-	sp := gcActiveSpan[cls][ns]
+func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
+	sp := (*gcSpan)(mp.mcache[cls][ns])
 	if sp != nil && uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
-		return gcAllocBumpSlot(sp, cls, ns)
+		return gcAllocBumpSlot(mp, sp, cls, ns)
 	}
 	if sp == nil || sp.nalloc >= sp.nelems {
+		gcHeapLock.lock()
 		sp = gcPopPartialSpan(cls, ns)
 		if sp == nil {
-			sp = gcAllocFreshSmallSpan(cls, ns)
+			sp = gcAllocFreshSmallSpanLocked(cls, ns)
 		}
-		gcActiveSpan[cls][ns] = sp
+		gcHeapLock.unlock()
+		mp.mcache[cls][ns] = unsafe.Pointer(sp)
 	}
 	if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
-		return gcAllocBumpSlot(sp, cls, ns)
+		return gcAllocBumpSlot(mp, sp, cls, ns)
 	}
 	slot, ok := gcSpanFindFreeSlot(sp)
 	if !ok {
-		sp = gcAllocFreshSmallSpan(cls, ns)
-		gcActiveSpan[cls][ns] = sp
-		return gcAllocBumpSlot(sp, cls, ns)
+		gcHeapLock.lock()
+		sp = gcAllocFreshSmallSpanLocked(cls, ns)
+		gcHeapLock.unlock()
+		mp.mcache[cls][ns] = unsafe.Pointer(sp)
+		return gcAllocBumpSlot(mp, sp, cls, ns)
 	}
 	w := slot >> 6
 	bit := uint64(1) << uint64(slot&63)
 	sp.allocBits[w] |= bit
-	if gcPhase == gcPhaseMark {
-		// Allocate-Black when marking is active.
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		sp.markBits[w] |= bit
 	}
 	sp.nalloc++
@@ -578,17 +590,14 @@ func gcAllocSmall(cls int, ns uint8) unsafe.Pointer {
 		sp.freeCur = 0
 	}
 	if sp.nalloc >= sp.nelems {
-		gcActiveSpan[cls][ns] = nil
+		mp.mcache[cls][ns] = nil
 	}
-
-	gcLiveBytes += uint64(sp.elemSize)
-	gcTotalAlloc += uint64(sp.elemSize)
-	gcTotalAllocs++
+	gcAccountAlloc(mp, sp.elemSize)
 	return unsafe.Add(sp.base, uintptr(slot)*sp.elemSize)
 }
 
 //go:nosplit
-func gcAllocLarge(reqSize uintptr, ns uint8) unsafe.Pointer {
+func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
 	spanBytes, ok := gcAlignPage(reqSize)
 	if !ok {
 		rtOOM()
@@ -597,6 +606,7 @@ func gcAllocLarge(reqSize uintptr, ns uint8) unsafe.Pointer {
 	if raw == nil {
 		rtOOM()
 	}
+	gcHeapLock.lock()
 	sp := gcAllocSpanHdr()
 	sp.base = raw
 	sp.start = uintptr(raw)
@@ -612,7 +622,7 @@ func gcAllocLarge(reqSize uintptr, ns uint8) unsafe.Pointer {
 	sp.class = 0
 	sp.noscan = ns
 	sp.allocBits[0] = 1
-	if gcPhase == gcPhaseMark {
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		sp.markBits[0] = 1
 	} else {
 		sp.markBits[0] = 0
@@ -621,47 +631,56 @@ func gcAllocLarge(reqSize uintptr, ns uint8) unsafe.Pointer {
 	gcRegisterSpan(sp)
 	gcLiveSpans++
 	gcOSHeapBytes += uint64(spanBytes)
-	gcLiveBytes += uint64(spanBytes)
-	gcTotalAlloc += uint64(spanBytes)
-	gcTotalAllocs++
+	gcHeapLock.unlock()
+	gcAccountAlloc(mp, spanBytes)
 	return raw
 }
 
 // gcAllocObjectNoTrigger allocates a zeroed GC-managed object without
-// triggering an in-place collection cycle. Used by //go:nosplit runtime
-// helpers whose live heap pointers live in registers/stack rather than a
-// shadow frame (such as selectgo, makechan, and timer/netpoll setup).
+// triggering an in-place collection cycle or parking for STW.
 //
 //go:nosplit
 func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
+	mp := rtCurrentM()
 	var ns uint8
 	if noscan {
 		ns = 1
 	}
 	if size <= gcMaxSmallSize {
 		cls := gcSizeToClass(size)
-		return gcAllocSmall(cls, ns)
+		return gcAllocSmall(mp, cls, ns)
 	}
-	return gcAllocLarge(size, ns)
+	return gcAllocLarge(mp, size, ns)
 }
 
 //go:noinline
 //go:nosplit
-func gcAllocObjectSlow(size uintptr, ns uint8) unsafe.Pointer {
+func gcAllocObjectSlow(mp *mState, size uintptr, ns uint8) unsafe.Pointer {
+	canCollect := mp == nil || mp.locks == 0
+	if canCollect {
+		gcSTWCheck()
+	}
+	if rtMultiM != 0 {
+		gcFlushLocalCounters(mp)
+	}
 	if size <= gcMaxSmallSize {
 		cls := gcSizeToClass(size)
-		gcMaybeTrigger(gcClassSize(cls))
-		return gcAllocSmall(cls, ns)
+		if canCollect {
+			gcMaybeTrigger(gcClassSize(cls))
+		}
+		return gcAllocSmall(mp, cls, ns)
 	}
 	spanBytes, ok := gcAlignPage(size)
 	if !ok {
 		rtOOM()
 	}
-	gcMaybeTrigger(spanBytes)
-	return gcAllocLarge(size, ns)
+	if canCollect {
+		gcMaybeTrigger(spanBytes)
+	}
+	return gcAllocLarge(mp, size, ns)
 }
 
 //go:nosplit
@@ -669,16 +688,24 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
+	mp := gTLS.m
+	if mp == nil {
+		mp = rtCurrentM()
+	}
+	if rtMultiM != 0 && mp.locks == 0 && rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+		gcSTWPark()
+	}
 	var ns uint8
 	if noscan {
 		ns = 1
 	}
 	if size <= 256 {
 		cls := int(gcSmallClassTable[((size-1)>>3)&31])
-		sp := gcActiveSpan[cls][ns]
-		if sp != nil && gcNextTarget != 0 && gcLiveBytes+uint64(sp.elemSize) < gcNextTarget {
+		sp := (*gcSpan)(mp.mcache[cls][ns])
+		target := gcNextTarget
+		if sp != nil && target != 0 && gcLiveBytes+mp.localLiveBytes+uint64(sp.elemSize) < target {
 			if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
-				return gcAllocBumpSlot(sp, cls, ns)
+				return gcAllocBumpSlot(mp, sp, cls, ns)
 			}
 			cur := sp.freeCur
 			if cur < sp.nelems {
@@ -686,7 +713,7 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 				bit := uint64(1) << uint64(cur&63)
 				if (sp.allocBits[w] & bit) == 0 {
 					sp.allocBits[w] |= bit
-					if gcPhase == gcPhaseMark {
+					if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 						sp.markBits[w] |= bit
 					}
 					sp.nalloc++
@@ -696,15 +723,13 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 						sp.freeCur = 0
 					}
 					if sp.nalloc >= sp.nelems {
-						gcActiveSpan[cls][ns] = nil
+						mp.mcache[cls][ns] = nil
 					}
-					gcLiveBytes += uint64(sp.elemSize)
-					gcTotalAlloc += uint64(sp.elemSize)
-					gcTotalAllocs++
+					gcAccountAlloc(mp, sp.elemSize)
 					return unsafe.Add(sp.base, uintptr(cur)*sp.elemSize)
 				}
 			}
 		}
 	}
-	return gcAllocObjectSlow(size, ns)
+	return gcAllocObjectSlow(mp, size, ns)
 }

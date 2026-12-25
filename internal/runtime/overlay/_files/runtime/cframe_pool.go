@@ -57,7 +57,10 @@ type cframePoolState struct {
 	activeChunks    uint64
 }
 
-var rtCFramePool cframePoolState
+var (
+	rtCFramePool     cframePoolState
+	rtCFramePoolLock rtMutex
+)
 
 //go:nosplit
 func cframeDataOffset() uintptr {
@@ -195,6 +198,7 @@ func coroPoolAlloc(size uintptr) unsafe.Pointer {
 	}
 	slotSize := cframeClassSize(cls)
 	pool := &rtCFramePool
+	rtCFramePoolLock.lock()
 
 	// Fast path 1: O(1) reuse from a partial chunk's intrusive freelist.
 	if ch := pool.partial[cls]; ch != nil && ch.freeHead[cls] != nil {
@@ -211,6 +215,7 @@ func coroPoolAlloc(size uintptr) unsafe.Pointer {
 		pool.allocs++
 		pool.reuses++
 		pool.liveFrames++
+		rtCFramePoolLock.unlock()
 		return p
 	}
 
@@ -219,6 +224,7 @@ func coroPoolAlloc(size uintptr) unsafe.Pointer {
 	if ch == nil || uintptr(ch.top)+slotSize > cframeChunkSize {
 		ch = cframeAcquireChunk(pool)
 		if ch == nil {
+			rtCFramePoolLock.unlock()
 			return rtAllocZeroed(size)
 		}
 		pool.current = ch
@@ -232,6 +238,7 @@ func coroPoolAlloc(size uintptr) unsafe.Pointer {
 	ch.liveCount++
 	pool.allocs++
 	pool.liveFrames++
+	rtCFramePoolLock.unlock()
 	return p
 }
 
@@ -248,25 +255,31 @@ func coroPoolFree(frame unsafe.Pointer) {
 	}
 	pool := &rtCFramePool
 	addr := uintptr(frame)
+	rtCFramePoolLock.lock()
 	if pool.minAddr == 0 || addr < pool.minAddr || addr >= pool.maxAddr {
+		rtCFramePoolLock.unlock()
 		return
 	}
 	base := addr &^ (cframeChunkSize - 1)
 	ch := (*cframeChunk)(unsafe.Pointer(base))
 	if ch.magic != cframeChunkMagic || ch.self != unsafe.Pointer(ch) {
+		rtCFramePoolLock.unlock()
 		return
 	}
 	dataOff := cframeDataOffset()
 	off := addr - base
 	if off < dataOff || off >= cframeChunkSize || (off&(cframeQuantum-1)) != 0 {
+		rtCFramePoolLock.unlock()
 		return
 	}
 	q := off >> cframeQuantumShift
 	if q >= cframeNumQuanta {
+		rtCFramePoolLock.unlock()
 		return
 	}
 	tag := ch.slotClass[q]
 	if tag == 0 || tag > cframePoolNumClasses {
+		rtCFramePoolLock.unlock()
 		return
 	}
 	cls := int(tag - 1)
@@ -302,15 +315,19 @@ func coroPoolFree(frame unsafe.Pointer) {
 			} else {
 				ch.magic = 0
 				ch.self = nil
+				rtCFramePoolLock.unlock()
 				osFreePages(unsafe.Pointer(ch), cframeChunkSize)
+				return
 			}
 		}
+		rtCFramePoolLock.unlock()
 		return
 	}
 
 	// Case 2: Slot sits at bump top -> O(1) bump rewind.
 	if off+slotSize == uintptr(ch.top) {
 		ch.top = uint16(off)
+		rtCFramePoolLock.unlock()
 		return
 	}
 
@@ -318,6 +335,7 @@ func coroPoolFree(frame unsafe.Pointer) {
 	*(*unsafe.Pointer)(frame) = ch.freeHead[cls]
 	ch.freeHead[cls] = frame
 	cframeLinkPartial(pool, ch, cls)
+	rtCFramePoolLock.unlock()
 }
 
 // cframePoolLookupSize returns the slot size of a coroutine frame allocated
@@ -328,6 +346,17 @@ func cframePoolLookupSize(frame unsafe.Pointer) uintptr {
 	if frame == nil {
 		return 0
 	}
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
+		return cframePoolLookupSizeLocked(frame)
+	}
+	rtCFramePoolLock.lock()
+	sz := cframePoolLookupSizeLocked(frame)
+	rtCFramePoolLock.unlock()
+	return sz
+}
+
+//go:nosplit
+func cframePoolLookupSizeLocked(frame unsafe.Pointer) uintptr {
 	pool := &rtCFramePool
 	addr := uintptr(frame)
 	if pool.minAddr == 0 || addr < pool.minAddr || addr >= pool.maxAddr {
@@ -358,6 +387,7 @@ func cframePoolLookupSize(frame unsafe.Pointer) uintptr {
 //
 //go:nosplit
 func coroPoolStats(outAllocs, outFrees, outReuses, outChunks *uint64) {
+	rtCFramePoolLock.lock()
 	if outAllocs != nil {
 		*outAllocs = rtCFramePool.allocs
 	}
@@ -370,4 +400,5 @@ func coroPoolStats(outAllocs, outFrees, outReuses, outChunks *uint64) {
 	if outChunks != nil {
 		*outChunks = rtCFramePool.chunksAlloc
 	}
+	rtCFramePoolLock.unlock()
 }

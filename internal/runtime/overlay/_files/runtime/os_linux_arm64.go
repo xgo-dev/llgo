@@ -3,18 +3,22 @@
 package runtime
 
 const (
+	sysNrEventfd2         uintptr = 19
 	sysNrEpollCreate1     uintptr = 20
 	sysNrEpollCtl         uintptr = 21
 	sysNrEpollPwait       uintptr = 22
 	sysNrFcntl            uintptr = 25
 	sysNrClose            uintptr = 57
 	sysNrWrite            uintptr = 64
+	sysNrExit             uintptr = 93
 	sysNrExitGroup        uintptr = 94
+	sysNrFutex            uintptr = 98
 	sysNrNanosleep        uintptr = 101
 	sysNrClockGettime     uintptr = 113
 	sysNrSchedGetaffinity uintptr = 123
 	sysNrSchedYield       uintptr = 124
 	sysNrMunmap           uintptr = 215
+	sysNrClone            uintptr = 220
 	sysNrMmap             uintptr = 222
 	sysNrGetrandom        uintptr = 278
 )

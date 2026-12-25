@@ -321,5 +321,179 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 	case "math/bits.Mul32":
 		return e.emitUMulFull(v, 32)
 	}
+	return e.tryLowerRuntimeAtomicIntrinsic(v, sym)
+}
+
+func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool {
+	if IsWasm(e.Target) {
+		return false
+	}
+	emitLoad := func(ty lir.TypeID, ord int64, isPtr bool) bool {
+		if v.NumArgs() != 1 {
+			return false
+		}
+		p := e.GetVal(v.ArgID(0))
+		res := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicLoad, ty, ord, "", p)
+		if isPtr && e.DataResultType != nil && e.RegisterGCRoot != nil {
+			resTypes := e.DataResultType(v)
+			if len(resTypes) == 1 && resTypes[0].HasPointers() {
+				e.RegisterGCRoot(res, resTypes[0].ID())
+			}
+		}
+		e.Bind(v, res)
+		return true
+	}
+	emitStore := func(ord int64) bool {
+		if v.NumArgs() != 2 {
+			return false
+		}
+		p := e.GetVal(v.ArgID(0))
+		val := e.GetVal(v.ArgID(1))
+		_ = e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicStore, e.VoidT, ord, "", p, val)
+		return true
+	}
+	emitCas := func() bool {
+		if v.NumArgs() != 3 {
+			return false
+		}
+		p := e.GetVal(v.ArgID(0))
+		oldV := e.GetVal(v.ArgID(1))
+		newV := e.GetVal(v.ArgID(2))
+		ord := lir.PackCmpXchgOrder(lir.OrderSeqCst, lir.OrderAcquire)
+		res := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicCmpXchg, e.I1T, ord, "", p, oldV, newV)
+		e.Bind(v, res)
+		return true
+	}
+	emitXadd := func(ty lir.TypeID) bool {
+		if v.NumArgs() != 2 {
+			return false
+		}
+		p := e.GetVal(v.ArgID(0))
+		delta := e.GetVal(v.ArgID(1))
+		packed := lir.PackAtomicRMW(lir.RMWAdd, lir.OrderSeqCst)
+		oldV := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicRMW, ty, packed, "", p, delta)
+		newV := e.LIRFn.AddValue(e.CurBlk, lir.OpIAdd, ty, 0, "", oldV, delta)
+		e.Bind(v, newV)
+		return true
+	}
+	emitXchg := func(ty lir.TypeID, isPtr bool) bool {
+		if v.NumArgs() != 2 {
+			return false
+		}
+		p := e.GetVal(v.ArgID(0))
+		newV := e.GetVal(v.ArgID(1))
+		packed := lir.PackAtomicRMW(lir.RMWXchg, lir.OrderSeqCst)
+		oldV := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicRMW, ty, packed, "", p, newV)
+		if isPtr && e.DataResultType != nil && e.RegisterGCRoot != nil {
+			resTypes := e.DataResultType(v)
+			if len(resTypes) == 1 && resTypes[0].HasPointers() {
+				e.RegisterGCRoot(oldV, resTypes[0].ID())
+			}
+		}
+		e.Bind(v, oldV)
+		return true
+	}
+
+	switch sym {
+	case "runtime.rtAtomicLoad32":
+		return emitLoad(e.I32T, lir.AtomicAcquire, false)
+	case "runtime.rtAtomicLoadRelaxed32":
+		return emitLoad(e.I32T, lir.AtomicMonotonic, false)
+	case "runtime.rtAtomicStore32":
+		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicStoreSeq32":
+		return emitStore(lir.AtomicSeqCst)
+	case "runtime.rtAtomicCas32":
+		return emitCas()
+	case "runtime.rtAtomicXadd32":
+		return emitXadd(e.I32T)
+	case "runtime.rtAtomicXchg32":
+		return emitXchg(e.I32T, false)
+
+	case "runtime.rtAtomicLoad64":
+		return emitLoad(e.I64T, lir.AtomicAcquire, false)
+	case "runtime.rtAtomicStore64":
+		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicCas64":
+		return emitCas()
+	case "runtime.rtAtomicXadd64":
+		return emitXadd(e.I64T)
+	case "runtime.rtAtomicXchg64":
+		return emitXchg(e.I64T, false)
+
+	case "runtime.rtAtomicLoadPtr":
+		return emitLoad(e.PtrT, lir.AtomicAcquire, true)
+	case "runtime.rtAtomicStorePtr":
+		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicCasPtr":
+		return emitCas()
+	case "runtime.rtAtomicXchgPtr":
+		return emitXchg(e.PtrT, true)
+
+	case "runtime.rtAtomicFence":
+		if v.NumArgs() == 0 {
+			_ = e.LIRFn.AddValue(e.CurBlk, lir.OpFence, e.VoidT, lir.AtomicSeqCst, "")
+			return true
+		}
+
+	case "runtime.rtProcPause":
+		if v.NumArgs() == 0 && e.Target != nil {
+			var tmpl string
+			switch e.Target.GOARCH {
+			case "arm64":
+				tmpl = "yield"
+			case "amd64", "386":
+				tmpl = "pause"
+			}
+			if tmpl != "" {
+				asmID := e.LIRFn.AddValue(e.CurBlk, lir.OpInlineAsm, e.VoidT, 1, tmpl+"\x00~{memory}")
+				e.LIRFn.Value(asmID).AddFlags(lir.FlagNoUnwind)
+				return true
+			}
+		}
+
+	case "runtime.linuxCloneThread":
+		return e.emitLinuxCloneThread(v)
+	}
 	return false
+}
+
+// emitLinuxCloneThread lowers runtime.linuxCloneThread(flags, stackTop, tls) uintptr
+// to a zero-libc Linux clone syscall trampoline on amd64 and arm64.
+// The caller writes [fn @0, arg @8] at stackTop (16-byte aligned) before calling.
+func (e *Emitter) emitLinuxCloneThread(v goir.Value) bool {
+	if v.NumArgs() != 3 || e.Target == nil || e.Target.GOOS != "linux" {
+		return false
+	}
+	flags := e.CoerceToWord(v.Arg(0), e.GetVal(v.ArgID(0)))
+	stackTop := e.CoerceToWord(v.Arg(1), e.GetVal(v.ArgID(1)))
+	tlsPtr := e.CoerceToWord(v.Arg(2), e.GetVal(v.ArgID(2)))
+	zero := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.WordT, 0, "")
+
+	var sysNr int64
+	var tmpl, constraints string
+	var args []ssa.ValueID
+	switch e.Target.GOARCH {
+	case "amd64":
+		// clone(flags=rdi, stack=rsi, ptid=rdx, ctid=r10, tls=r8)
+		sysNr = 56
+		tmpl = "syscall\n\ttestq %rax, %rax\n\tjnz 1f\n\txorl %ebp, %ebp\n\tpopq %rax\n\tpopq %rdi\n\tcall *%rax\n\tmovl $$60, %eax\n\txorl %edi, %edi\n\tsyscall\n1:"
+		constraints = "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"
+		nrVal := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.WordT, sysNr, "")
+		args = []ssa.ValueID{nrVal, flags, stackTop, zero, zero, tlsPtr}
+	case "arm64":
+		// clone(flags=x0, stack=x1, ptid=x2, tls=x3, ctid=x4)
+		sysNr = 220
+		tmpl = "svc #0\n\tcbnz x0, 1f\n\tmov x29, #0\n\tldp x1, x0, [sp], #16\n\tblr x1\n\tmov x8, #93\n\tmov x0, #0\n\tsvc #0\n1:"
+		constraints = "={x0},{x8},{x0},{x1},{x2},{x3},{x4},~{memory}"
+		nrVal := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.WordT, sysNr, "")
+		args = []ssa.ValueID{nrVal, flags, stackTop, zero, tlsPtr, zero}
+	default:
+		return false
+	}
+
+	asmID := e.LIRFn.AddValue(e.CurBlk, lir.OpInlineAsm, e.WordT, 1, tmpl+"\x00"+constraints, args...)
+	e.LIRFn.Value(asmID).AddFlags(lir.FlagNoUnwind)
+	e.Bind(v, asmID)
+	return true
 }

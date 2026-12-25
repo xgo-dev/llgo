@@ -29,7 +29,9 @@ func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname internalSyncCanSpin internal/sync.runtime_canSpin
-func internalSyncCanSpin(i int) bool { return i < 4 && rtMaxProcs > 1 && NumCPU() > 1 }
+func internalSyncCanSpin(i int) bool {
+	return i < 4 && rtAtomicLoad32(&rtMaxProcsVal) > 1 && NumCPU() > 1
+}
 
 //go:linkname internalSyncDoSpin internal/sync.runtime_doSpin
 func internalSyncDoSpin() { osYield() }
@@ -75,7 +77,9 @@ func syncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname syncCanSpin sync.runtime_canSpin
-func syncCanSpin(i int) bool { return i < 4 && rtMaxProcs > 1 && NumCPU() > 1 }
+func syncCanSpin(i int) bool {
+	return i < 4 && rtAtomicLoad32(&rtMaxProcsVal) > 1 && NumCPU() > 1
+}
 
 //go:linkname syncDoSpin sync.runtime_doSpin
 func syncDoSpin() { osYield() }
@@ -102,54 +106,23 @@ func syncNotifyListCheck(sz uintptr) { _ = sz }
 //go:linkname syncProcPin sync.runtime_procPin
 //go:nosplit
 func syncProcPin() int {
-	syncPinDepth++
+	rtAtomicXadd32(&syncPinDepth, 1)
+	if mp := gTLS.m; mp != nil && mp.p != nil {
+		return int((*pState)(mp.p).id)
+	}
 	return 0
 }
 
 //go:linkname syncProcUnpin sync.runtime_procUnpin
 //go:nosplit
 func syncProcUnpin() {
-	if syncPinDepth > 0 {
-		syncPinDepth--
-	}
+	rtAtomicXadd32(&syncPinDepth, -1)
 }
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
 //go:nosplit
 func syncRegisterPoolCleanup(f func()) {
 	gcPoolCleanup = f
-}
-
-// --- sync/atomic pointer helpers (pushed into unmodified GOROOT sync/atomic) ---
-
-//go:linkname atomicStorePointer sync/atomic.StorePointer
-//go:nosplit
-func atomicStorePointer(addr *unsafe.Pointer, val unsafe.Pointer) {
-	if addr == nil {
-		return
-	}
-	rtGCWriteBarrier(addr, val)
-}
-
-//go:linkname atomicSwapPointer sync/atomic.SwapPointer
-//go:nosplit
-func atomicSwapPointer(addr *unsafe.Pointer, newVal unsafe.Pointer) unsafe.Pointer {
-	if addr == nil {
-		return nil
-	}
-	old := *addr
-	rtGCWriteBarrier(addr, newVal)
-	return old
-}
-
-//go:linkname atomicCompareAndSwapPointer sync/atomic.CompareAndSwapPointer
-//go:nosplit
-func atomicCompareAndSwapPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
-	if addr == nil || *addr != oldVal {
-		return false
-	}
-	rtGCWriteBarrier(addr, newVal)
-	return true
 }
 
 // --- time & internal/poll ---
@@ -290,6 +263,7 @@ func rtCStringToGo(p *byte) string {
 // initArgsEnv populates os.Args and syscall.runtime_envs from C-style
 // (argc, argv, envp) entry point arguments without requiring RTTI descriptors.
 func initArgsEnv(argc int32, argv **byte, envp **byte) {
+	rtInitMainThread()
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	strSz := unsafe.Sizeof("")
 	if argc > 0 && argv != nil {
@@ -331,6 +305,7 @@ func initArgsEnv(argc int32, argv **byte, envp **byte) {
 	if godebugUpdateFn != nil {
 		godebugNotify(false)
 	}
+	rtInitProcsFromEnv(rtEnvs)
 }
 
 //go:linkname osRuntimeArgs os.runtime_args
@@ -738,11 +713,3 @@ func unixGostring(p *byte) string { return rtCStringToGo(p) }
 //go:linkname reflectAdjustAIXGCData reflect.adjustAIXGCDataForRuntime
 //go:nosplit
 func reflectAdjustAIXGCData(addr *byte) *byte { return addr }
-
-//go:linkname atomicProcPin sync/atomic.runtime_procPin
-//go:nosplit
-func atomicProcPin() int { return 0 }
-
-//go:linkname atomicProcUnpin sync/atomic.runtime_procUnpin
-//go:nosplit
-func atomicProcUnpin() {}

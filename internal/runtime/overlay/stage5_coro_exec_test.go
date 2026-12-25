@@ -39,6 +39,9 @@ func rtNewprocFunc(f func())
 //go:linkname rtScheduleLoop runtime.rtScheduleLoop
 func rtScheduleLoop()
 
+//go:linkname rtGOMAXPROCS runtime.GOMAXPROCS
+func rtGOMAXPROCS(n int) int
+
 type rtCoro struct{}
 
 //go:linkname rtNewcoro runtime.newcoro
@@ -82,7 +85,8 @@ func pullProducer(c *rtCoro) {
 }
 
 func RunStage5CoroTests() int32 {
-	// 1. Two Stage 5 loop-suspending goroutines strictly alternating via Gosched.
+	// 1. Two Stage 5 loop-suspending goroutines strictly alternating via Gosched (single-P cooperative test).
+	rtGOMAXPROCS(1)
 	tracePos = 0
 	rtNewprocFunc(workerA)
 	rtNewprocFunc(workerB)
@@ -157,6 +161,7 @@ func RunStage5CoroTests() int32 {
 			{Sym: "runtime.coroswitch", LocalSuspend: true, LocalSafepoint: true},
 			{Sym: "runtime.newprocFunc", LocalSuspend: false, LocalSafepoint: true},
 			{Sym: "runtime.rtScheduleLoop", LocalSuspend: false, LocalSafepoint: true},
+			{Sym: "runtime.GOMAXPROCS", LocalSuspend: false, LocalSafepoint: true},
 			{Sym: "runtime.newcoro", LocalSuspend: false, LocalSafepoint: true},
 		},
 	}

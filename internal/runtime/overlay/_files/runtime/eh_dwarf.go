@@ -75,40 +75,69 @@ var gActiveEHSlot *llgoEHSlot
 // gInFlightPanic heads the chain of live exception objects across
 // _Unwind_RaiseException and nested panic/defer unwinds so GC never sweeps
 // an outer or inner ex / ex.panicVal before its landingpad completes.
-var gInFlightPanic *llgoUnwindException
+var (
+	rtEHLock       rtMutex
+	gInFlightPanic *llgoUnwindException
+)
+
+//go:nosplit
+func ehActivePanicPtr() unsafe.Pointer {
+	return unsafe.Pointer(gActivePanic)
+}
+
+//go:nosplit
+func ehScanPanicPtr(raw unsafe.Pointer) {
+	e := (*llgoUnwindException)(raw)
+	if e == nil {
+		return
+	}
+	gcShade(unsafe.Pointer(e))
+	if e.panicVal.data != nil {
+		gcShade(e.panicVal.data)
+	}
+}
+
+//go:nosplit
+func ehLinkInFlight(ex *llgoUnwindException) {
+	if ex == nil {
+		return
+	}
+	rtEHLock.lock()
+	ex.prevInFlight = gInFlightPanic
+	gInFlightPanic = ex
+	rtEHLock.unlock()
+}
 
 //go:nosplit
 func ehUnlinkInFlight(ex *llgoUnwindException) {
 	if ex == nil {
 		return
 	}
+	rtEHLock.lock()
 	if gInFlightPanic == ex {
 		gInFlightPanic = ex.prevInFlight
 		ex.prevInFlight = nil
+		rtEHLock.unlock()
 		return
 	}
 	for cur := gInFlightPanic; cur != nil; cur = cur.prevInFlight {
 		if cur.prevInFlight == ex {
 			cur.prevInFlight = ex.prevInFlight
 			ex.prevInFlight = nil
+			rtEHLock.unlock()
 			return
 		}
 	}
+	rtEHLock.unlock()
 }
 
 //go:nosplit
 func ehScanRoots() {
 	if gActivePanic != nil {
-		gcShade(unsafe.Pointer(gActivePanic))
-		if gActivePanic.panicVal.data != nil {
-			gcShade(gActivePanic.panicVal.data)
-		}
+		ehScanPanicPtr(unsafe.Pointer(gActivePanic))
 	}
 	for e := gInFlightPanic; e != nil; e = e.prevInFlight {
-		gcShade(unsafe.Pointer(e))
-		if e.panicVal.data != nil {
-			gcShade(e.panicVal.data)
-		}
+		ehScanPanicPtr(unsafe.Pointer(e))
 	}
 }
 
@@ -539,8 +568,7 @@ func ehRaiseGoexit() bool {
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
 	ex.isGoexit = 1
-	ex.prevInFlight = gInFlightPanic
-	gInFlightPanic = ex
+	ehLinkInFlight(ex)
 
 	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
 	ehUnlinkInFlight(ex)
@@ -558,8 +586,7 @@ func gopanic(e any) {
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
 	ex.panicVal = *(*efaceWord)(unsafe.Pointer(&e))
-	ex.prevInFlight = gInFlightPanic
-	gInFlightPanic = ex
+	ehLinkInFlight(ex)
 
 	// Single-pass forced unwind: avoids Phase 1 full-stack search (and Pass 0
 	// double-walk) so recovered panics inspect only the frames between gopanic

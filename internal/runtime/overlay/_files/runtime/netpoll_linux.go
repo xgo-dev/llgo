@@ -4,23 +4,29 @@ package runtime
 
 import "unsafe"
 
-// Linux edge-triggered epoll netpoll backend using 100% direct Linux kernel
-// syscalls (SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_pwait via llgo.syscall;
-// zero libc / zero C.* calls across amd64, arm64, 386, arm).
+// Linux thread-safe edge-triggered epoll netpoll backend using 100% direct
+// Linux kernel syscalls (SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_pwait,
+// SYS_eventfd2, SYS_write via llgo.syscall; zero libc / zero C.* calls).
 
 const (
-	linuxEpollIn      uint32 = 0x00000001
-	linuxEpollOut     uint32 = 0x00000004
-	linuxEpollErr     uint32 = 0x00000008
-	linuxEpollHup     uint32 = 0x00000010
-	linuxEpollRdhup   uint32 = 0x00002000
-	linuxEpollET      uint32 = 0x80000000
-	linuxEpollCloexec        = 0x80000
-	linuxEpollCtlAdd         = 1
-	linuxEpollCtlDel         = 2
+	linuxEpollIn       uint32 = 0x00000001
+	linuxEpollOut      uint32 = 0x00000004
+	linuxEpollErr      uint32 = 0x00000008
+	linuxEpollHup      uint32 = 0x00000010
+	linuxEpollRdhup    uint32 = 0x00002000
+	linuxEpollET       uint32 = 0x80000000
+	linuxEpollCloexec         = 0x80000
+	linuxEpollCtlAdd          = 1
+	linuxEpollCtlDel          = 2
+	linuxEfdNonblock          = 0x00800
+	linuxEfdCloexec           = 0x80000
+	linuxNetpollWakeID        = uintptr(1)
 )
 
-var linuxEpfd int32 = -1
+var (
+	linuxEpfd   int32 = -1
+	linuxWakeFD int32 = -1
+)
 
 //go:nosplit
 func netpollInit() {
@@ -31,26 +37,39 @@ func netpollInit() {
 	if linuxSyscallErr(r) {
 		return
 	}
-	linuxEpfd = int32(r)
+	epfd := int32(r)
+	wfd := rawSyscall5(sysNrEventfd2, 0, linuxEfdNonblock|linuxEfdCloexec, 0, 0, 0)
+	if !linuxSyscallErr(wfd) {
+		var ev linuxEpollEvent
+		ev.events = linuxEpollIn | linuxEpollET
+		*(*uintptr)(unsafe.Pointer(&ev.data[0])) = linuxNetpollWakeID
+		rawSyscall5(sysNrEpollCtl, uintptr(epfd), linuxEpollCtlAdd, wfd, uintptr(unsafe.Pointer(&ev)), 0)
+		rtAtomicStore32((*uint32)(unsafe.Pointer(&linuxWakeFD)), uint32(wfd))
+	}
+	rtAtomicStore32((*uint32)(unsafe.Pointer(&linuxEpfd)), uint32(epfd))
 }
 
 //go:nosplit
 func netpollIsPollDescriptor(fd uintptr) bool {
-	return linuxEpfd >= 0 && fd == uintptr(linuxEpfd)
+	epfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxEpfd))))
+	wfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxWakeFD))))
+	return (epfd >= 0 && fd == uintptr(epfd)) || (wfd >= 0 && fd == uintptr(wfd))
 }
 
 //go:nosplit
 func netpollOpen(fd uintptr, pd *pollDesc) int32 {
-	if linuxEpfd < 0 {
-		netpollInit()
-		if linuxEpfd < 0 {
+	epfd := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&linuxEpfd))))
+	if epfd < 0 {
+		rtPollServerInit()
+		epfd = int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&linuxEpfd))))
+		if epfd < 0 {
 			return 1
 		}
 	}
 	var ev linuxEpollEvent
 	ev.events = linuxEpollIn | linuxEpollOut | linuxEpollRdhup | linuxEpollET
 	*(*uintptr)(unsafe.Pointer(&ev.data[0])) = uintptr(unsafe.Pointer(pd))
-	r := rawSyscall5(sysNrEpollCtl, uintptr(linuxEpfd), linuxEpollCtlAdd, fd, uintptr(unsafe.Pointer(&ev)), 0)
+	r := rawSyscall5(sysNrEpollCtl, uintptr(epfd), linuxEpollCtlAdd, fd, uintptr(unsafe.Pointer(&ev)), 0)
 	if linuxSyscallErr(r) {
 		return int32(-int(r))
 	}
@@ -59,11 +78,12 @@ func netpollOpen(fd uintptr, pd *pollDesc) int32 {
 
 //go:nosplit
 func netpollClose(fd uintptr) int32 {
-	if linuxEpfd < 0 {
+	epfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxEpfd))))
+	if epfd < 0 {
 		return 0
 	}
 	var ev linuxEpollEvent
-	r := rawSyscall5(sysNrEpollCtl, uintptr(linuxEpfd), linuxEpollCtlDel, fd, uintptr(unsafe.Pointer(&ev)), 0)
+	r := rawSyscall5(sysNrEpollCtl, uintptr(epfd), linuxEpollCtlDel, fd, uintptr(unsafe.Pointer(&ev)), 0)
 	if linuxSyscallErr(r) {
 		return int32(-int(r))
 	}
@@ -75,12 +95,24 @@ func netpollArm(pd *pollDesc, mode int) {
 	_, _ = pd, mode
 }
 
+var linuxWakeVal uint64 = 1
+
 //go:nosplit
-func netpollBreak() {}
+func netpollBreak() {
+	wfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxWakeFD))))
+	if wfd < 0 {
+		return
+	}
+	rawSyscall5(sysNrWrite, uintptr(wfd), uintptr(unsafe.Pointer(&linuxWakeVal)), 8, 0, 0)
+}
 
 //go:nosplit
 func netpollPoll(delayNs int64) int {
-	if linuxEpfd < 0 {
+	epfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxEpfd))))
+	if epfd < 0 {
+		return 0
+	}
+	if rtMultiM != 0 && !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
 		return 0
 	}
 	var timeoutMs int64 = -1
@@ -97,7 +129,20 @@ func netpollPoll(delayNs int64) int {
 	}
 
 	var events [64]linuxEpollEvent
-	r := linuxEpollPwaitCall(uintptr(linuxEpfd), uintptr(unsafe.Pointer(&events[0])), uintptr(len(events)), uintptr(timeoutMs))
+	var mp *mState
+	if delayNs != 0 && rtMultiM != 0 {
+		mp = rtCurrentM()
+		mp.activePanic = ehActivePanicPtr()
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	}
+	r := linuxEpollPwaitCall(uintptr(epfd), uintptr(unsafe.Pointer(&events[0])), uintptr(len(events)), uintptr(timeoutMs))
+	if mp != nil {
+		rtExitIdleM(mp)
+		mp.activePanic = nil
+	}
+	if rtMultiM != 0 {
+		rtAtomicStore32(&rtNetpollBusy, 0)
+	}
 	if linuxSyscallErr(r) || r == 0 {
 		return 0
 	}
@@ -106,7 +151,7 @@ func netpollPoll(delayNs int64) int {
 	for i := 0; i < n; i++ {
 		ev := &events[i]
 		pdPtr := *(*uintptr)(unsafe.Pointer(&ev.data[0]))
-		if pdPtr == 0 {
+		if pdPtr == 0 || pdPtr == linuxNetpollWakeID {
 			continue
 		}
 		pd := (*pollDesc)(unsafe.Pointer(pdPtr))

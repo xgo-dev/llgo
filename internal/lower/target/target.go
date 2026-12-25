@@ -53,6 +53,7 @@ type Emitter struct {
 	LIRFn     *lir.Func
 	CurBlk    ssa.BlockID
 
+	VoidT lir.TypeID
 	I1T   lir.TypeID
 	I8T   lir.TypeID
 	I16T  lir.TypeID
@@ -74,4 +75,5 @@ type Emitter struct {
 	V4I32          func() lir.TypeID
 	V2I64          func() lir.TypeID
 	U64Pair        func() lir.TypeID
+	RegisterGCRoot func(ssa.ValueID, goir.TypeID)
 }
