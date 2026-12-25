@@ -82,6 +82,25 @@ func Compute(p Pair, scale int64) Triple {
 	// 1. Direct frozen package (fset already discarded by buildGoIRFromSourceForLower).
 	checkLowered("direct", pkg)
 
+	// LineTablesOnly keeps source lines/subprograms while omitting DWARF types and local vars.
+	ltCGU, err := lower.Run(pkg, nil, lower.Options{
+		Target:         spec,
+		GCCaps:         gc.ProfilePrecise.Caps(),
+		DebugInfo:      true,
+		LineTablesOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("LineTablesOnly lower.Run: %v", err)
+	}
+	if ltCGU.Debug == nil || len(ltCGU.Debug.Types) != 0 {
+		t.Fatalf("LineTablesOnly expected empty Debug.Types, got %+v", ltCGU.Debug)
+	}
+	for _, sp := range ltCGU.Debug.Subprograms {
+		if len(sp.Vars) != 0 {
+			t.Fatalf("LineTablesOnly subprogram %s unexpectedly kept %d vars", sp.Sym, len(sp.Vars))
+		}
+	}
+
 	// 2. Round-tripped through L2 EncodeExportedBodies/DecodeExportedBodies (fresh isolated package).
 	raw, err := goir.EncodeExportedBodies(pkg, map[string]bool{"example.com/dbgmeta.Compute": true})
 	if err != nil {

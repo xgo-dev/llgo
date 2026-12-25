@@ -100,73 +100,8 @@ func TestPCLNPayloadEncodingAndAsmHelpers(t *testing.T) {
 	if len(payload) == 0 {
 		t.Fatal("empty encoded payload")
 	}
-	// Verify quoted asm symbol handles special Go characters.
-	if q := quoteAsmSym("_(*test/mysync.WaitGroup).Add"); q != `"_(*test/mysync.WaitGroup).Add"` {
-		t.Fatalf("quoteAsmSym = %q", q)
-	}
-	if q := quoteAsmSym("_main.main"); q != "_main.main" {
-		t.Fatalf("quoteAsmSym simple = %q", q)
-	}
 	if cleanPCLNFile("./a\\b.go") != "a/b.go" || cleanPCLNFile(".") != "" {
 		t.Fatalf("cleanPCLNFile unexpected")
-	}
-
-	// Verify Mach-O, ELF (plain + COMDAT), and COFF (plain + associative) asm emitters.
-	machoRT := resolvedTarget{isMachO: true, addrSize: 8}
-	machoAsm := formatPCLNAsm(machoRT, []*pclnFuncRecord{rec})
-	if !strings.Contains(machoAsm, "__DATA,__llgo_pcln,regular,live_support") || !strings.Contains(machoAsm, ".subsections_via_symbols") {
-		t.Fatalf("unexpected Mach-O pcln asm:\n%s", machoAsm)
-	}
-
-	elfRec := *rec
-	elfRec.elfGroup = "main.comdatFn"
-	elfRT := resolvedTarget{isELF: true, addrSize: 4}
-	elfAsm := formatPCLNAsm(elfRT, []*pclnFuncRecord{rec, &elfRec})
-	if !strings.Contains(elfAsm, `llgo_pcln,"ao",%progbits`) || !strings.Contains(elfAsm, `llgo_pcln,"aoG",%progbits`) || !strings.Contains(elfAsm, "\t.long\t") {
-		t.Fatalf("unexpected ELF pcln asm:\n%s", elfAsm)
-	}
-
-	coffRec := *rec
-	coffRec.isCOMDAT = true
-	coffRT := resolvedTarget{isCOFF: true, addrSize: 8}
-	coffAsm := formatPCLNAsm(coffRT, []*pclnFuncRecord{rec, &coffRec})
-	if !strings.Contains(coffAsm, `.llgo_pcln$m,"dr",associative`) || !strings.Contains(coffAsm, `.llgo_pcln$m,"dr"`) {
-		t.Fatalf("unexpected COFF pcln asm:\n%s", coffAsm)
-	}
-}
-
-func TestStripDebugSectionsFromAsm(t *testing.T) {
-	sample := strings.Join([]string{
-		"\t.text",
-		"\t.globl _main.f",
-		"_main.f:",
-		"\t.file 1 \"/tmp\" \"f.go\"",
-		"\t.loc 1 10 0",
-		"\t.cfi_startproc",
-		"\t.cv_loc 0 1 10 0",
-		"\tret",
-		"\t.cfi_endproc",
-		"\t.section __DWARF,__debug_info,regular,debug",
-		"\t.long 1234",
-		"\t.section .debug_line,\"\",@progbits",
-		"\t.byte 1",
-		"\t.section .debug$S,\"dr\"",
-		"\t.long 4",
-		"\t.data",
-		"\t.long 42",
-		".subsections_via_symbols",
-		"",
-	}, "\n")
-	got := stripDebugSectionsFromAsm(sample)
-	for _, want := range []string{"_main.f:", ".cfi_startproc", "\tret", ".data", ".long 42", ".subsections_via_symbols"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("stripped asm missing %q:\n%s", want, got)
-		}
-	}
-	for _, forbid := range []string{"__DWARF", ".debug_line", ".debug$S", ".loc ", ".file 1", ".cv_loc", ".long 1234"} {
-		if strings.Contains(got, forbid) {
-			t.Errorf("stripped asm unexpectedly retained %q:\n%s", forbid, got)
-		}
 	}
 }
 
@@ -392,12 +327,15 @@ func TestCompileObjectWithPCLNCrossTarget(t *testing.T) {
 				DebugInfo:  tc.debugInfo,
 			})
 			if err != nil {
+				if strings.Contains(err.Error(), "No available targets are compatible with triple") {
+					t.Skipf("clang lacks target %s (%s): %v", name, spec.Triple, err)
+				}
 				t.Fatalf("CompileCGU(%s): %v", name, err)
 			}
 			if len(out.Object) == 0 {
 				t.Fatalf("CompileCGU(%s) returned empty object", name)
 			}
-			if tc.goos == "wasip1" || tc.goarch == "riscv64" {
+			if tc.goos == "wasip1" {
 				return
 			}
 

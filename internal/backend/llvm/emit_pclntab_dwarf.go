@@ -1,10 +1,12 @@
 package llvm
 
 import (
+	"bytes"
 	"debug/dwarf"
 	"debug/macho"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -49,29 +51,39 @@ func buildCGUFuncMap(rt resolvedTarget, cgu *lir.CGU) map[string]cguFuncMeta {
 }
 
 // extractPCLNFromObject reads machine-code function boundaries, line tables,
-// and nested DW_TAG_inlined_subroutine trees from a freshly assembled object
-// file (Mach-O, ELF, or COFF) using Go's standard debug/* packages.
+// and nested DW_TAG_inlined_subroutine trees from an object file on disk.
 func extractPCLNFromObject(objPath string, rt resolvedTarget, cgu *lir.CGU) ([]*pclnFuncRecord, error) {
+	raw, err := os.ReadFile(objPath)
+	if err != nil {
+		return nil, fmt.Errorf("pclntab: read object %s: %w", objPath, err)
+	}
+	return extractPCLNFromBytes(raw, rt, cgu)
+}
+
+// extractPCLNFromBytes reads machine-code function boundaries, line tables,
+// and nested DW_TAG_inlined_subroutine trees from in-memory object bytes
+// (Mach-O, ELF, or COFF) using Go's standard debug/* packages.
+func extractPCLNFromBytes(rawObj []byte, rt resolvedTarget, cgu *lir.CGU) ([]*pclnFuncRecord, error) {
 	funcMap := buildCGUFuncMap(rt, cgu)
 	if len(funcMap) == 0 {
 		return nil, nil
 	}
 	switch {
 	case rt.isMachO:
-		return extractPCLNMachO(objPath, funcMap)
+		return extractPCLNMachOBytes(rawObj, funcMap)
 	case rt.isELF:
-		return extractPCLNELF(objPath, funcMap)
+		return extractPCLNELFBytes(rawObj, funcMap)
 	case rt.isCOFF:
-		return extractPCLNCOFF(objPath, funcMap)
+		return extractPCLNCOFFBytes(rawObj, funcMap)
 	default:
 		return nil, nil
 	}
 }
 
-func extractPCLNMachO(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
-	mf, err := macho.Open(objPath)
+func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+	mf, err := macho.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: open Mach-O %s: %w", objPath, err)
+		return nil, fmt.Errorf("pclntab: parse Mach-O: %w", err)
 	}
 	defer mf.Close()
 
@@ -92,11 +104,12 @@ func extractPCLNMachO(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFu
 	}
 
 	type rawSym struct {
-		name  string
-		value uint64
+		name   string
+		value  uint64
+		symIdx uint32
 	}
 	var allText []rawSym
-	for _, s := range mf.Symtab.Syms {
+	for symIdx, s := range mf.Symtab.Syms {
 		if s.Sect != textSecIdx {
 			continue
 		}
@@ -107,7 +120,7 @@ func extractPCLNMachO(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFu
 		if strings.HasPrefix(s.Name, "ltmp") || strings.HasPrefix(s.Name, "L") {
 			continue
 		}
-		allText = append(allText, rawSym{name: s.Name, value: s.Value})
+		allText = append(allText, rawSym{name: s.Name, value: s.Value, symIdx: uint32(symIdx)})
 	}
 	slices.SortFunc(allText, func(a, b rawSym) int {
 		if a.value != b.value {
@@ -143,6 +156,7 @@ func extractPCLNMachO(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFu
 			addr:    rs.value,
 			fnSize:  sz,
 			flags:   meta.flags,
+			symIdx:  rs.symIdx,
 		})
 	}
 	if len(funcs) == 0 {

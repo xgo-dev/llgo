@@ -39,6 +39,7 @@ type Options struct {
 	CallConv            directive.CallConv
 	Cache               *ssa.Cache
 	DebugInfo           bool
+	LineTablesOnly      bool // Emit source locs/inline sites without DWARF types or local vars
 	StringOverrides     map[string]string
 	HideInternalSymbols bool
 	InlineRuntimeHooks  bool // Attach Stage 6 alwaysinline GC/TLS hooks before Verify/ShardCGU
@@ -250,7 +251,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {
-		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target}); err != nil {
+		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {
 			return nil, fmt.Errorf("lower dwarfgen: %w", err)
 		}
 	}

@@ -1,7 +1,6 @@
 package llvm
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,20 +29,23 @@ type pclnInlRange struct {
 }
 
 type pclnFuncRecord struct {
-	asmSym    string
-	origSym   string
-	goName    string
-	addr      uint64
-	fnSize    uint32
-	flags     uint32
-	isCOMDAT  bool
-	elfGroup  string
-	files     []string
-	fileIndex map[string]uint32
-	lines     []pclnLineEntry
-	inlNames  []string
-	inlIndex  map[string]uint32
-	inlRanges []pclnInlRange
+	asmSym         string
+	origSym        string
+	goName         string
+	addr           uint64
+	fnSize         uint32
+	flags          uint32
+	symIdx         uint32
+	funcSecIdx     int
+	elfGroupSecIdx int
+	isCOMDAT       bool
+	elfGroup       string
+	files          []string
+	fileIndex      map[string]uint32
+	lines          []pclnLineEntry
+	inlNames       []string
+	inlIndex       map[string]uint32
+	inlRanges      []pclnInlRange
 }
 
 func (f *pclnFuncRecord) internFile(path string) uint32 {
@@ -78,11 +80,6 @@ func shouldEmitPCLN(rt resolvedTarget, cgu *lir.CGU) bool {
 		return false
 	}
 	if !rt.isMachO && !rt.isELF && !rt.isCOFF {
-		return false
-	}
-	// LLVM's RISC-V textual assembler rejects quoted Go symbol operands on
-	// call/tail instructions emitted by clang -S; skip .s round-tripping there.
-	if strings.HasPrefix(rt.triple, "riscv") {
 		return false
 	}
 	// Only emit PCLN when CGU carries debug metadata (all real native Go
@@ -417,268 +414,4 @@ func encodePCLNPayload(f *pclnFuncRecord) []byte {
 		buf = appendULEB128(buf, parentPlus1)
 	}
 	return buf
-}
-
-func quoteAsmSym(sym string) string {
-	simple := len(sym) > 0
-	for i := 0; i < len(sym); i++ {
-		c := sym[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$'
-		if !ok || (i == 0 && c >= '0' && c <= '9') {
-			simple = false
-			break
-		}
-	}
-	if simple {
-		return sym
-	}
-	var sb strings.Builder
-	sb.Grow(len(sym) + 2)
-	sb.WriteByte('"')
-	for i := 0; i < len(sym); i++ {
-		if sym[i] == '"' || sym[i] == '\\' {
-			sb.WriteByte('\\')
-		}
-		sb.WriteByte(sym[i])
-	}
-	sb.WriteByte('"')
-	return sb.String()
-}
-
-func emitAsmBytes(sb *strings.Builder, data []byte) {
-	for i := 0; i < len(data); i += 16 {
-		end := min(i+16, len(data))
-		sb.WriteString("\t.byte\t")
-		for j := i; j < end; j++ {
-			if j > i {
-				sb.WriteByte(',')
-			}
-			sb.WriteString(strconv.Itoa(int(data[j])))
-		}
-		sb.WriteByte('\n')
-	}
-}
-
-// formatPCLNAsm emits dead-strippable per-function .llgo_pcln index entries and
-// compact read-only payloads matching the target object format (Mach-O
-// live_support, ELF SHF_LINK_ORDER, COFF associative).
-func formatPCLNAsm(rt resolvedTarget, funcs []*pclnFuncRecord) string {
-	if len(funcs) == 0 {
-		return ""
-	}
-	sorted := slices.Clone(funcs)
-	slices.SortFunc(sorted, func(a, b *pclnFuncRecord) int {
-		return strings.Compare(a.asmSym, b.asmSym)
-	})
-
-	ptrDir := "\t.quad\t"
-	ptrAlign := "3"
-	if rt.addrSize == 4 {
-		ptrDir = "\t.long\t"
-		ptrAlign = "2"
-	}
-
-	var sb strings.Builder
-	sb.WriteByte('\n')
-	for i, f := range sorted {
-		payload := encodePCLNPayload(f)
-		qSym := quoteAsmSym(f.asmSym)
-		switch {
-		case rt.isMachO:
-			payLbl := fmt.Sprintf("l_llgo_pclnp_%d", i)
-			entLbl := fmt.Sprintf("l_llgo_pclne_%d", i)
-			sb.WriteString("\t.section\t__TEXT,__const\n")
-			sb.WriteString("\t.p2align\t0\n")
-			sb.WriteString(payLbl)
-			sb.WriteString(":\n")
-			emitAsmBytes(&sb, payload)
-
-			sb.WriteString("\t.section\t__DATA,__llgo_pcln,regular,live_support\n")
-			sb.WriteString("\t.p2align\t")
-			sb.WriteString(ptrAlign)
-			sb.WriteByte('\n')
-			sb.WriteString(entLbl)
-			sb.WriteString(":\n")
-			sb.WriteString(ptrDir)
-			sb.WriteString(qSym)
-			sb.WriteByte('\n')
-			sb.WriteString(ptrDir)
-			sb.WriteString(payLbl)
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.fnSize), 10))
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.flags), 10))
-			sb.WriteByte('\n')
-
-		case rt.isELF:
-			payLbl := fmt.Sprintf(".Lllgo_pclnp_%d", i)
-			if f.elfGroup != "" {
-				qGrp := quoteAsmSym(f.elfGroup)
-				fmt.Fprintf(&sb, "\t.section\t.rodata.llgo_pcln.%d,\"aG\",%%progbits,%s,comdat\n", i, qGrp)
-			} else {
-				fmt.Fprintf(&sb, "\t.section\t.rodata.llgo_pcln.%d,\"a\",%%progbits\n", i)
-			}
-			sb.WriteString("\t.p2align\t0\n")
-			sb.WriteString(payLbl)
-			sb.WriteString(":\n")
-			emitAsmBytes(&sb, payload)
-
-			if f.elfGroup != "" {
-				qGrp := quoteAsmSym(f.elfGroup)
-				fmt.Fprintf(&sb, "\t.section\tllgo_pcln,\"aoG\",%%progbits,%s,%s,comdat\n", qSym, qGrp)
-			} else {
-				fmt.Fprintf(&sb, "\t.section\tllgo_pcln,\"ao\",%%progbits,%s\n", qSym)
-			}
-			sb.WriteString("\t.p2align\t")
-			sb.WriteString(ptrAlign)
-			sb.WriteByte('\n')
-			sb.WriteString(ptrDir)
-			sb.WriteString(qSym)
-			sb.WriteByte('\n')
-			sb.WriteString(ptrDir)
-			sb.WriteString(payLbl)
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.fnSize), 10))
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.flags), 10))
-			sb.WriteByte('\n')
-
-		case rt.isCOFF:
-			payLbl := fmt.Sprintf(".Lllgo_pclnp_%d", i)
-			if f.isCOMDAT {
-				fmt.Fprintf(&sb, "\t.section\t.rdata,\"dr\",associative,%s\n", qSym)
-			} else {
-				sb.WriteString("\t.section\t.rdata,\"dr\"\n")
-			}
-			sb.WriteString("\t.p2align\t0\n")
-			sb.WriteString(payLbl)
-			sb.WriteString(":\n")
-			emitAsmBytes(&sb, payload)
-
-			if f.isCOMDAT {
-				fmt.Fprintf(&sb, "\t.section\t.llgo_pcln$m,\"dr\",associative,%s\n", qSym)
-			} else {
-				sb.WriteString("\t.section\t.llgo_pcln$m,\"dr\"\n")
-			}
-			sb.WriteString("\t.p2align\t")
-			sb.WriteString(ptrAlign)
-			sb.WriteByte('\n')
-			sb.WriteString(ptrDir)
-			sb.WriteString(qSym)
-			sb.WriteByte('\n')
-			sb.WriteString(ptrDir)
-			sb.WriteString(payLbl)
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.fnSize), 10))
-			sb.WriteByte('\n')
-			sb.WriteString("\t.long\t")
-			sb.WriteString(strconv.FormatUint(uint64(f.flags), 10))
-			sb.WriteByte('\n')
-		}
-	}
-	if rt.isMachO {
-		sb.WriteString("\n.subsections_via_symbols\n")
-	}
-	return sb.String()
-}
-
-// stripDebugSectionsFromAsm removes DWARF/CodeView debug sections and .loc/.file
-// directives from assembly emitted under internal LineTablesOnly mode when the
-// caller did not request -g DebugInfo, leaving all executable code, EH CFI/SEH,
-// and data sections completely intact.
-func stripDebugSectionsFromAsm(asmText string) string {
-	var sb strings.Builder
-	sb.Grow(len(asmText))
-	inDebugSec := false
-
-	start := 0
-	for start < len(asmText) {
-		nl := strings.IndexByte(asmText[start:], '\n')
-		var line string
-		if nl < 0 {
-			line = asmText[start:]
-			start = len(asmText)
-		} else {
-			line = asmText[start : start+nl+1]
-			start += nl + 1
-		}
-		trimmed := strings.TrimSpace(line)
-		if isSectionDirective(trimmed) {
-			inDebugSec = isDebugSectionDirective(trimmed)
-			if inDebugSec {
-				continue
-			}
-			sb.WriteString(line)
-			continue
-		}
-		if strings.HasPrefix(trimmed, ".subsections_via_symbols") {
-			inDebugSec = false
-			sb.WriteString(line)
-			continue
-		}
-		if inDebugSec {
-			continue
-		}
-		if isInlineDebugDirective(trimmed) {
-			continue
-		}
-		sb.WriteString(line)
-	}
-	return sb.String()
-}
-
-func isSectionDirective(trimmed string) bool {
-	switch {
-	case strings.HasPrefix(trimmed, ".section"),
-		trimmed == ".text" || strings.HasPrefix(trimmed, ".text ") || strings.HasPrefix(trimmed, ".text\t"),
-		trimmed == ".data" || strings.HasPrefix(trimmed, ".data ") || strings.HasPrefix(trimmed, ".data\t"),
-		trimmed == ".bss" || strings.HasPrefix(trimmed, ".bss ") || strings.HasPrefix(trimmed, ".bss\t"),
-		trimmed == ".rodata" || strings.HasPrefix(trimmed, ".rodata ") || strings.HasPrefix(trimmed, ".rodata\t"),
-		trimmed == ".const" || strings.HasPrefix(trimmed, ".const ") || strings.HasPrefix(trimmed, ".const\t"),
-		trimmed == ".const_data" || strings.HasPrefix(trimmed, ".const_data ") || strings.HasPrefix(trimmed, ".const_data\t"),
-		trimmed == ".cstring" || strings.HasPrefix(trimmed, ".cstring ") || strings.HasPrefix(trimmed, ".cstring\t"),
-		strings.HasPrefix(trimmed, ".literal4"),
-		strings.HasPrefix(trimmed, ".literal8"),
-		strings.HasPrefix(trimmed, ".literal16"),
-		strings.HasPrefix(trimmed, ".mod_init_func"),
-		strings.HasPrefix(trimmed, ".init_array"),
-		strings.HasPrefix(trimmed, ".fini_array"),
-		strings.HasPrefix(trimmed, ".zerofill"):
-		return true
-	}
-	return false
-}
-
-func isDebugSectionDirective(trimmed string) bool {
-	if !strings.HasPrefix(trimmed, ".section") {
-		return false
-	}
-	rest := strings.TrimSpace(trimmed[len(".section"):])
-	rest = strings.TrimPrefix(rest, `"`)
-	return strings.HasPrefix(rest, "__DWARF,") ||
-		strings.HasPrefix(rest, ".debug_") ||
-		strings.HasPrefix(rest, ".debug$")
-}
-
-func isInlineDebugDirective(trimmed string) bool {
-	if strings.HasPrefix(trimmed, ".loc ") || strings.HasPrefix(trimmed, ".loc\t") ||
-		strings.HasPrefix(trimmed, ".cv_loc") || strings.HasPrefix(trimmed, ".cv_file") ||
-		strings.HasPrefix(trimmed, ".cv_inline") || strings.HasPrefix(trimmed, ".cv_fpo") ||
-		strings.HasPrefix(trimmed, ".cv_linetable") || strings.HasPrefix(trimmed, ".cv_stringtable") ||
-		strings.HasPrefix(trimmed, ".cv_def_range") {
-		return true
-	}
-	if strings.HasPrefix(trimmed, ".file ") || strings.HasPrefix(trimmed, ".file\t") {
-		rest := strings.TrimSpace(trimmed[len(".file"):])
-		if len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9' {
-			return true
-		}
-	}
-	return false
 }

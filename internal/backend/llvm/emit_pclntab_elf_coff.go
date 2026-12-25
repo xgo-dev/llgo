@@ -1,6 +1,7 @@
 package llvm
 
 import (
+	"bytes"
 	"debug/dwarf"
 	"debug/elf"
 	"debug/pe"
@@ -10,10 +11,15 @@ import (
 	"strings"
 )
 
-func extractPCLNELF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
-	ef, err := elf.Open(objPath)
+type elfGroupRef struct {
+	sigName string
+	secIdx  int
+}
+
+func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+	ef, err := elf.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: open ELF %s: %w", objPath, err)
+		return nil, fmt.Errorf("pclntab: parse ELF: %w", err)
 	}
 	defer ef.Close()
 
@@ -35,16 +41,17 @@ func extractPCLNELF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFunc
 		curBase = (curBase + span + 15) &^ 15
 	}
 
-	// Map section index -> COMDAT group signature symbol (if any).
+	// Map section index -> COMDAT group signature symbol + group section index.
 	secGroup := collectELFSectionGroups(ef, syms)
 
 	type secSym struct {
-		name  string
-		value uint64
-		size  uint64
+		name   string
+		value  uint64
+		size   uint64
+		symIdx uint32
 	}
 	bySec := make(map[elf.SectionIndex][]secSym)
-	for _, s := range syms {
+	for i, s := range syms {
 		if int(s.Section) <= 0 || int(s.Section) >= len(ef.Sections) {
 			continue
 		}
@@ -54,7 +61,8 @@ func extractPCLNELF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFunc
 		if s.Name == "" {
 			continue
 		}
-		bySec[s.Section] = append(bySec[s.Section], secSym{name: s.Name, value: s.Value, size: s.Size})
+		// ef.Symbols() omits STN_UNDEF (index 0), so true ELF symtab index is i+1.
+		bySec[s.Section] = append(bySec[s.Section], secSym{name: s.Name, value: s.Value, size: s.Size, symIdx: uint32(i + 1)})
 	}
 
 	var funcs []*pclnFuncRecord
@@ -90,13 +98,16 @@ func extractPCLNELF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFunc
 				}
 			}
 			funcs = append(funcs, &pclnFuncRecord{
-				asmSym:   meta.asmSym,
-				origSym:  meta.sym,
-				goName:   meta.goName,
-				addr:     base + rs.value,
-				fnSize:   uint32(sz),
-				flags:    meta.flags,
-				elfGroup: grp,
+				asmSym:         meta.asmSym,
+				origSym:        meta.sym,
+				goName:         meta.goName,
+				addr:           base + rs.value,
+				fnSize:         uint32(sz),
+				flags:          meta.flags,
+				symIdx:         rs.symIdx,
+				funcSecIdx:     int(secIdx),
+				elfGroupSecIdx: grp.secIdx,
+				elfGroup:       grp.sigName,
 			})
 		}
 	}
@@ -119,9 +130,9 @@ func extractPCLNELF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFunc
 	return funcs, nil
 }
 
-func collectELFSectionGroups(ef *elf.File, syms []elf.Symbol) map[int]string {
-	groups := make(map[int]string)
-	for _, sec := range ef.Sections {
+func collectELFSectionGroups(ef *elf.File, syms []elf.Symbol) map[int]elfGroupRef {
+	groups := make(map[int]elfGroupRef)
+	for secIdx, sec := range ef.Sections {
 		if sec.Type != elf.SHT_GROUP {
 			continue
 		}
@@ -140,7 +151,7 @@ func collectELFSectionGroups(ef *elf.File, syms []elf.Symbol) map[int]string {
 		}
 		for off := 4; off+4 <= len(data); off += 4 {
 			member := int(ef.ByteOrder.Uint32(data[off : off+4]))
-			groups[member] = sigName
+			groups[member] = elfGroupRef{sigName: sigName, secIdx: secIdx}
 		}
 	}
 	return groups
@@ -314,10 +325,10 @@ func elfAbsRelocWidth(mach elf.Machine, rType uint32) int {
 	return 0
 }
 
-func extractPCLNCOFF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
-	pf, err := pe.Open(objPath)
+func extractPCLNCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+	pf, err := pe.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: open COFF %s: %w", objPath, err)
+		return nil, fmt.Errorf("pclntab: parse COFF: %w", err)
 	}
 	defer pf.Close()
 
@@ -337,19 +348,24 @@ func extractPCLNCOFF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFun
 	}
 
 	type secSym struct {
-		name  string
-		value uint64
+		name   string
+		value  uint64
+		symIdx uint32
 	}
 	bySec := make(map[int][]secSym)
-	for _, s := range pf.Symbols {
-		secIdx := int(s.SectionNumber) - 1
-		if secIdx < 0 || secIdx >= len(pf.Sections) {
-			continue
+	for i := 0; i < len(pf.COFFSymbols); {
+		cs := pf.COFFSymbols[i]
+		secIdx := int(cs.SectionNumber) - 1
+		if secIdx >= 0 && secIdx < len(pf.Sections) && secBase[secIdx] != 0 {
+			if name, nerr := cs.FullName(pf.StringTable); nerr == nil && name != "" {
+				bySec[secIdx] = append(bySec[secIdx], secSym{
+					name:   name,
+					value:  uint64(cs.Value),
+					symIdx: uint32(i),
+				})
+			}
 		}
-		if secBase[secIdx] == 0 {
-			continue
-		}
-		bySec[secIdx] = append(bySec[secIdx], secSym{name: s.Name, value: uint64(s.Value)})
+		i += 1 + int(cs.NumberOfAuxSymbols)
 	}
 
 	var funcs []*pclnFuncRecord
@@ -383,13 +399,15 @@ func extractPCLNCOFF(objPath string, funcMap map[string]cguFuncMeta) ([]*pclnFun
 				sz = uint32(end - rs.value)
 			}
 			funcs = append(funcs, &pclnFuncRecord{
-				asmSym:   meta.asmSym,
-				origSym:  meta.sym,
-				goName:   meta.goName,
-				addr:     base + rs.value,
-				fnSize:   sz,
-				flags:    meta.flags,
-				isCOMDAT: isComdat,
+				asmSym:     meta.asmSym,
+				origSym:    meta.sym,
+				goName:     meta.goName,
+				addr:       base + rs.value,
+				fnSize:     sz,
+				flags:      meta.flags,
+				symIdx:     rs.symIdx,
+				funcSecIdx: secIdx + 1, // 1-based COFF section number
+				isCOMDAT:   isComdat,
 			})
 		}
 	}

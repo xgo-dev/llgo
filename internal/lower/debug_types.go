@@ -78,7 +78,7 @@ func (pl *pkgLowerer) debugPtrType(elem lir.DebugTypeID) lir.DebugTypeID {
 }
 
 func (pl *pkgLowerer) debugTypeOf(gt goir.Type) lir.DebugTypeID {
-	if !pl.opts.DebugInfo || !gt.Valid() {
+	if !pl.opts.DebugInfo || pl.opts.LineTablesOnly || !gt.Valid() {
 		return 0
 	}
 	if id, ok := pl.debugTypeMap[gt.ID()]; ok {
@@ -358,9 +358,6 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 		Name: fl.lirFn.Spec.Sym,
 		Loc:  fl.pl.mapLoc(goFn.Loc()),
 	}
-	if sig := goFn.Sig(); sig.Valid() && sig.NumResults() == 1 {
-		dm.RetDebugType = fl.pl.debugTypeOf(sig.Result(0))
-	}
 	if nInl := goFn.NumInlSites(); nInl > 0 {
 		dm.InlSites = make([]lir.DebugInlSite, nInl)
 		for i := range nInl {
@@ -374,6 +371,13 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 				Line:      callLoc.Line,
 			}
 		}
+	}
+	if fl.pl.opts.LineTablesOnly {
+		fl.lirFn.DebugMeta = dm
+		return
+	}
+	if sig := goFn.Sig(); sig.Valid() && sig.NumResults() == 1 {
+		dm.RetDebugType = fl.pl.debugTypeOf(sig.Result(0))
 	}
 	if nVars := goFn.NumVars(); nVars > 0 {
 		dm.Vars = make([]lir.FuncVarMeta, 0, nVars)
@@ -438,7 +442,7 @@ func (pl *pkgLowerer) populateCWrapperDebugMeta(
 	cSig loweredSig,
 	cParams []ssa.ValueID,
 ) {
-	if !pl.opts.DebugInfo {
+	if !pl.opts.DebugInfo || pl.opts.LineTablesOnly {
 		return
 	}
 	if srcFn == nil {

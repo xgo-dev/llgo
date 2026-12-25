@@ -149,55 +149,28 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 	return obj, bc, nil
 }
 
-type artifactMode string
-
-const (
-	artifactObj artifactMode = "obj"
-	artifactBC  artifactMode = "bc"
-	artifactAsm artifactMode = "asm"
-)
-
-func artifactModeFor(emitBitcode bool) artifactMode {
-	if emitBitcode {
-		return artifactBC
-	}
-	return artifactObj
-}
-
-func driverArgsForMode(baseArgs []string, mode artifactMode, outPath string) []string {
+func driverArgsForArtifact(baseArgs []string, emitBitcode bool, outPath string) []string {
 	args := make([]string, 0, len(baseArgs)+5)
 	args = append(args, baseArgs...)
-	switch mode {
-	case artifactAsm:
-		args = append(args, "-S")
-	case artifactBC:
-		args = append(args, "-c", "-emit-llvm")
-	default:
-		args = append(args, "-c")
+	args = append(args, "-c")
+	if emitBitcode {
+		args = append(args, "-emit-llvm")
 	}
 	args = append(args, "-o", outPath, "-")
 	return args
 }
 
-func driverArgsForArtifact(baseArgs []string, emitBitcode bool, outPath string) []string {
-	return driverArgsForMode(baseArgs, artifactModeFor(emitBitcode), outPath)
-}
-
-func cc1CacheKeyForMode(baseArgs []string, mode artifactMode) string {
-	return string(mode) + "\x00" + strings.Join(baseArgs, "\x00")
-}
-
 func cc1CacheKey(baseArgs []string, emitBitcode bool) string {
-	return cc1CacheKeyForMode(baseArgs, artifactModeFor(emitBitcode))
+	mode := "obj"
+	if emitBitcode {
+		mode = "bc"
+	}
+	return mode + "\x00" + strings.Join(baseArgs, "\x00")
 }
 
 func (b *Backend) compileArtifact(baseArgs []string, emitBitcode bool, outPath, irText string, allowCC1 bool) error {
-	return b.compileArtifactMode(baseArgs, artifactModeFor(emitBitcode), outPath, irText, allowCC1)
-}
-
-func (b *Backend) compileArtifactMode(baseArgs []string, mode artifactMode, outPath, irText string, allowCC1 bool) error {
 	if allowCC1 {
-		if tmpl, ok := b.lookupOrProbeCC1Mode(baseArgs, mode); ok && tmpl.Valid {
+		if tmpl, ok := b.lookupOrProbeCC1(baseArgs, emitBitcode); ok && tmpl.Valid {
 			args := instantiateCC1Args(tmpl, outPath)
 			err := b.runCommand(tmpl.Exe, args, irText)
 			if err == nil {
@@ -205,13 +178,13 @@ func (b *Backend) compileArtifactMode(baseArgs []string, mode artifactMode, outP
 			}
 			// If the cached -cc1 executable disappeared on disk, invalidate and fall back.
 			if errors.Is(err, os.ErrNotExist) {
-				b.invalidateCC1(cc1CacheKeyForMode(baseArgs, mode))
+				b.invalidateCC1(cc1CacheKey(baseArgs, emitBitcode))
 			} else {
 				return err
 			}
 		}
 	}
-	return b.runCommand(b.clangPath, driverArgsForMode(baseArgs, mode, outPath), irText)
+	return b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, emitBitcode, outPath), irText)
 }
 
 func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
@@ -231,11 +204,7 @@ func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
 }
 
 func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode bool) (cc1Template, bool) {
-	return b.lookupOrProbeCC1Mode(baseArgs, artifactModeFor(emitBitcode))
-}
-
-func (b *Backend) lookupOrProbeCC1Mode(baseArgs []string, mode artifactMode) (cc1Template, bool) {
-	key := cc1CacheKeyForMode(baseArgs, mode)
+	key := cc1CacheKey(baseArgs, emitBitcode)
 	b.cc1Mu.Lock()
 	if tmpl, ok := b.cc1Cache[key]; ok {
 		b.cc1Mu.Unlock()
@@ -256,7 +225,7 @@ func (b *Backend) lookupOrProbeCC1Mode(baseArgs []string, mode artifactMode) (cc
 	// background so single-CGU or first-wave calls pay zero probe latency.
 	if b.clangIsApple {
 		b.cc1Mu.Unlock()
-		tmpl := b.probeCC1TemplateMode(baseArgs, mode)
+		tmpl := b.probeCC1Template(baseArgs, emitBitcode)
 		b.storeCC1Template(key, tmpl)
 		return tmpl, true
 	}
@@ -266,7 +235,7 @@ func (b *Backend) lookupOrProbeCC1Mode(baseArgs []string, mode artifactMode) (cc
 	baseCopy := slices.Clone(baseArgs)
 	go func() {
 		defer b.probeWG.Done()
-		tmpl := b.probeCC1TemplateMode(baseCopy, mode)
+		tmpl := b.probeCC1Template(baseCopy, emitBitcode)
 		b.storeCC1Template(key, tmpl)
 	}()
 	return cc1Template{}, false
@@ -305,13 +274,9 @@ func (b *Backend) invalidateCC1(key string) {
 }
 
 func (b *Backend) probeCC1Template(baseArgs []string, emitBitcode bool) cc1Template {
-	return b.probeCC1TemplateMode(baseArgs, artifactModeFor(emitBitcode))
-}
-
-func (b *Backend) probeCC1TemplateMode(baseArgs []string, mode artifactMode) cc1Template {
 	probeArgs := make([]string, 0, len(baseArgs)+6)
 	probeArgs = append(probeArgs, "-###")
-	probeArgs = append(probeArgs, driverArgsForMode(baseArgs, mode, cc1OutSentinel)...)
+	probeArgs = append(probeArgs, driverArgsForArtifact(baseArgs, emitBitcode, cc1OutSentinel)...)
 	cmd := exec.Command(b.clangPath, probeArgs...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
