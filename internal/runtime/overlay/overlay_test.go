@@ -212,6 +212,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"sysctlbyname": true,
 		"__ulock_wait": true, "__ulock_wake": true,
 		"pthread_create": true, "pthread_detach": true,
+		"pthread_key_create": true, "pthread_setspecific": true,
 		"pthread_attr_init": true, "pthread_attr_setstacksize": true,
 		"pthread_attr_setdetachstate": true, "pthread_attr_destroy": true,
 		"dlopen": true, "dlsym": true, "dlerror": true, "dladdr": true,
@@ -225,6 +226,10 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"_Unwind_GetRegionStart":          true,
 		"_Unwind_SetGR":                   true,
 		"_Unwind_SetIP":                   true,
+	}
+	extThreadAllowedC := map[string]bool{
+		"pthread_key_create":  true,
+		"pthread_setspecific": true,
 	}
 
 	targets := []struct {
@@ -295,6 +300,12 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 							if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
 								if !dwarfUnwindAllowedC[d.LinkTarget] {
 									t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+								}
+								continue
+							}
+							if pkgPath == "runtime" && sf.Name == "cgo_ext_thread_posix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+								if !extThreadAllowedC[d.LinkTarget] {
+									t.Fatalf("runtime/cgo_ext_thread_posix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
 								}
 								continue
 							}

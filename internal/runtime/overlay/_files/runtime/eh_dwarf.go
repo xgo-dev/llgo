@@ -86,12 +86,17 @@ func ehActivePanicPtr() unsafe.Pointer {
 }
 
 //go:nosplit
+func ehIsGoException(raw unsafe.Pointer) bool {
+	return raw != nil && (*llgoUnwindException)(raw).exceptionClass == llgoExceptionClass
+}
+
+//go:nosplit
 func ehScanPanicPtr(raw unsafe.Pointer) {
-	e := (*llgoUnwindException)(raw)
-	if e == nil {
+	if !ehIsGoException(raw) {
 		return
 	}
-	gcShade(unsafe.Pointer(e))
+	e := (*llgoUnwindException)(raw)
+	gcShade(raw)
 	if e.panicVal.data != nil {
 		gcShade(e.panicVal.data)
 	}
@@ -103,8 +108,7 @@ func ehLinkInFlight(ex *llgoUnwindException) {
 		return
 	}
 	rtEHLock.lock()
-	ex.prevInFlight = gInFlightPanic
-	gInFlightPanic = ex
+	ex.prevInFlight, gInFlightPanic = gInFlightPanic, ex
 	rtEHLock.unlock()
 }
 
@@ -367,6 +371,14 @@ func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
 //go:nosplit
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	s := (*llgoEHSlot)(slot)
+	if !ehIsGoException(ex) {
+		if gActiveEHSlot != s {
+			s.prevSlot, s.prevPanic = gActiveEHSlot, gActivePanic
+			s.ex, s.savedGoexit, s.goexitActive = nil, nil, 0
+			gActiveEHSlot, gActivePanic = s, nil
+		}
+		return
+	}
 	e := (*llgoUnwindException)(ex)
 	if gActiveEHSlot != s {
 		// First landingpad entry for this frame: initialize every slot field.
@@ -512,17 +524,14 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 
 //go:nosplit
 func ehSaveAndClear() (prevPanic, prevSlot unsafe.Pointer) {
-	prevPanic = unsafe.Pointer(gActivePanic)
-	prevSlot = unsafe.Pointer(gActiveEHSlot)
-	gActivePanic = nil
-	gActiveEHSlot = nil
+	prevPanic, prevSlot = unsafe.Pointer(gActivePanic), unsafe.Pointer(gActiveEHSlot)
+	gActivePanic, gActiveEHSlot = nil, nil
 	return prevPanic, prevSlot
 }
 
 //go:nosplit
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) {
-	gActivePanic = (*llgoUnwindException)(prevPanic)
-	gActiveEHSlot = (*llgoEHSlot)(prevSlot)
+	gActivePanic, gActiveEHSlot = (*llgoUnwindException)(prevPanic), (*llgoEHSlot)(prevSlot)
 }
 
 // ehCatchGoexit is deferred at the goroutine root boundary (rtStepGRunInitial
@@ -583,16 +592,24 @@ func ehRethrow(exRaw unsafe.Pointer) {
 // ehFinishOrCrashUnwind finalizes a paused exception at a defer-free root.
 //
 //go:nosplit
+func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) {
+	if ehIsGoException(raw) {
+		e := (*llgoUnwindException)(raw)
+		ehUnlinkInFlight(e)
+		ehPrintUncaughtAndExit(e)
+	}
+}
+
+//go:nosplit
 func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) {
 	ex := (*llgoUnwindException)(exRaw)
 	if ex == nil {
 		return
 	}
 	ehUnlinkInFlight(ex)
-	if ex.isGoexit != 0 {
-		return
+	if ex.isGoexit == 0 {
+		ehPrintUncaughtAndExit(ex)
 	}
-	ehPrintUncaughtAndExit(ex)
 }
 
 //go:nosplit
@@ -615,11 +632,10 @@ func ehStopFn(version int32, actions int32, exClass uint64, ex, ctx, param unsaf
 //go:nosplit
 func ehStopCodePtr() unsafe.Pointer {
 	fn := ehStopFn
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
-	if fv == nil {
-		return nil
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
+		return *(*unsafe.Pointer)(fv)
 	}
-	return *(*unsafe.Pointer)(fv)
+	return nil
 }
 
 //go:nosplit
@@ -707,11 +723,10 @@ func ehBacktraceCallback(ctx, arg unsafe.Pointer) int32 {
 //go:nosplit
 func ehBacktraceCodePtr() unsafe.Pointer {
 	fn := ehBacktraceCallback
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
-	if fv == nil {
-		return nil
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
+		return *(*unsafe.Pointer)(fv)
 	}
-	return *(*unsafe.Pointer)(fv)
+	return nil
 }
 
 //go:nosplit
@@ -726,13 +741,7 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 	if skip < 0 {
 		skip = 0
 	}
-	st := ehBacktraceState{
-		pcs:        pcs,
-		entries:    entries,
-		max:        maxFrames,
-		entriesMax: maxEntries,
-		skip:       skip,
-	}
+	st := ehBacktraceState{pcs: pcs, entries: entries, max: maxFrames, entriesMax: maxEntries, skip: skip}
 	_ = unwindBacktrace(ehBacktraceCodePtr(), unsafe.Pointer(&st))
 	return st.count
 }

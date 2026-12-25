@@ -88,6 +88,10 @@ type mState struct {
 	cbUnwindRoot unsafe.Pointer
 	mainWaitRoot unsafe.Pointer
 
+	// External C thread node and nested C-to-Go callback reentry stack (unmanaged).
+	extNode unsafe.Pointer
+	cbStack unsafe.Pointer
+
 	// Prevent cross-M false sharing in rtWorkerMs across 64B and 128B cache lines.
 	_padEnd [128]byte
 }

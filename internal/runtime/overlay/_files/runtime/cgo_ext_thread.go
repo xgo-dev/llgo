@@ -1,0 +1,636 @@
+//go:build llgo && !(embedded && sched_none)
+
+package runtime
+
+import "unsafe"
+
+// External C thread attachment, pooled external-M recycling, nested callback
+// reentry state stacks, STW safepoint coordination, and outermost C-boundary
+// uncaught-panic containment.
+//
+// All package globals are prefixed with `gcExt` so Stage 6's isGCTrackedGlobal
+// excludes unmanaged osAllocPages metadata from automatic scanning; instead,
+// gcScanExtThreadRoots explicitly scans all live callback frames and active
+// external goroutine roots during STW mark.
+
+const (
+	cbFrameInlineCap = 16
+)
+
+// cbSavedFrame captures the caller's scheduler, GC shadow-stack, and EH state
+// across one C-to-Go callback frame so nested Go->C->Go->C->Go reentry on both
+// Go worker threads and external C threads restores exact state on normal
+// return and exceptional unwind.
+type cbSavedFrame struct {
+	cState      int32
+	activeLoop  bool
+	shadowTop   *shadowFrame
+	suspFrame   unsafe.Pointer
+	curG        unsafe.Pointer
+	closureCtx  unsafe.Pointer
+	activePanic unsafe.Pointer
+	ehSlot      unsafe.Pointer
+	unwindRoot  unsafe.Pointer
+}
+
+// rtCBStack is a thread-private unmanaged stack of active cbSavedFrame records.
+type rtCBStack struct {
+	inline   [cbFrameInlineCap]cbSavedFrame
+	buf      *cbSavedFrame
+	depth    uintptr
+	cap      uintptr
+	osBytes  uintptr
+	heapNode bool
+}
+
+// gcExtThreadNode bundles an external OS thread's unmanaged mState, dedicated
+// non-suspendable g, and inline callback reentry stack into a single page-aligned
+// unmanaged allocation that is recycled across short-lived C threads via
+// pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64).
+type gcExtThreadNode struct {
+	m        mState
+	extG     g
+	cbStack  rtCBStack
+	freeNext *gcExtThreadNode
+}
+
+var (
+	gcExtMLock          rtMutex
+	gcExtMFreeHead      *gcExtThreadNode
+	gcExtMainCBStack    rtCBStack
+	gcExtThreadAttaches uint64
+	gcExtThreadReuses   uint64
+	gcExtThreadDetaches uint64
+)
+
+//go:nosplit
+func gcExtAlignPage(n uintptr) (uintptr, bool) {
+	const page = 4096
+	if n == 0 {
+		return page, true
+	}
+	if n > ^uintptr(0)-(page-1) {
+		return 0, false
+	}
+	return (n + (page - 1)) &^ (page - 1), true
+}
+
+//go:nosplit
+func cbStackAt(st *rtCBStack, idx uintptr) *cbSavedFrame {
+	base := st.buf
+	if base == nil {
+		base = &st.inline[0]
+	}
+	return (*cbSavedFrame)(unsafe.Add(unsafe.Pointer(base), idx*unsafe.Sizeof(cbSavedFrame{})))
+}
+
+//go:nosplit
+func cbStackEnsureForM(mp *mState) *rtCBStack {
+	if mp == nil {
+		return nil
+	}
+	if mp.cbStack != nil {
+		return (*rtCBStack)(mp.cbStack)
+	}
+	if mp.isMain {
+		mp.cbStack = unsafe.Pointer(&gcExtMainCBStack)
+		return &gcExtMainCBStack
+	}
+	if mp.extNode != nil {
+		node := (*gcExtThreadNode)(mp.extNode)
+		mp.cbStack = unsafe.Pointer(&node.cbStack)
+		return &node.cbStack
+	}
+	sz, ok := gcExtAlignPage(unsafe.Sizeof(rtCBStack{}))
+	if !ok {
+		rtOOM()
+	}
+	raw := osAllocPages(sz)
+	if raw == nil {
+		rtOOM()
+	}
+	st := (*rtCBStack)(raw)
+	st.heapNode = true
+	mp.cbStack = raw
+	return st
+}
+
+//go:noinline
+//go:nosplit
+func cbStackGrow(st *rtCBStack) {
+	entrySz := unsafe.Sizeof(cbSavedFrame{})
+	curCap := st.cap
+	if curCap == 0 {
+		curCap = cbFrameInlineCap
+	}
+	newCap := curCap * 2
+	if newCap < curCap || newCap > (^uintptr(0))/entrySz {
+		rtOOM()
+	}
+	newBytes, ok := gcExtAlignPage(newCap * entrySz)
+	if !ok {
+		rtOOM()
+	}
+	newBuf := osAllocPages(newBytes)
+	if newBuf == nil {
+		rtOOM()
+	}
+	src := unsafe.Pointer(&st.inline[0])
+	if st.buf != nil {
+		src = unsafe.Pointer(st.buf)
+	}
+	if st.depth > 0 {
+		memmove(newBuf, src, st.depth*entrySz)
+	}
+	oldBuf := unsafe.Pointer(st.buf)
+	oldBytes := st.osBytes
+	st.buf = (*cbSavedFrame)(newBuf)
+	st.cap = newBytes / entrySz
+	st.osBytes = newBytes
+	if oldBuf != nil && oldBytes > 0 {
+		osFreePages(oldBuf, oldBytes)
+	}
+}
+
+//go:nosplit
+func cbStackPush(mp *mState, frame cbSavedFrame) {
+	st := cbStackEnsureForM(mp)
+	if st == nil {
+		return
+	}
+	if st.cap == 0 {
+		st.cap = cbFrameInlineCap
+	}
+	if st.depth >= st.cap {
+		cbStackGrow(st)
+	}
+	*cbStackAt(st, st.depth) = frame
+	st.depth++
+}
+
+//go:nosplit
+func cbStackPop(mp *mState) (cbSavedFrame, bool) {
+	if mp == nil || mp.cbStack == nil {
+		return cbSavedFrame{}, false
+	}
+	st := (*rtCBStack)(mp.cbStack)
+	if st.depth == 0 {
+		return cbSavedFrame{}, false
+	}
+	st.depth--
+	slot := cbStackAt(st, st.depth)
+	f := *slot
+	memclrNoHeapPointers(unsafe.Pointer(slot), unsafe.Sizeof(cbSavedFrame{}))
+	return f, true
+}
+
+//go:nosplit
+func cbStackReset(st *rtCBStack) {
+	if st == nil {
+		return
+	}
+	if st.buf != nil && st.osBytes > 0 {
+		osFreePages(unsafe.Pointer(st.buf), st.osBytes)
+		st.buf = nil
+		st.osBytes = 0
+	}
+	st.depth = 0
+	st.cap = cbFrameInlineCap
+	memclrNoHeapPointers(unsafe.Pointer(&st.inline[0]), unsafe.Sizeof(st.inline))
+}
+
+//go:nosplit
+func gcExtEnableMultiM() {
+	if !osSupportsThreads() {
+		return
+	}
+	if rtAtomicLoadSeq32(&rtMultiM) != 0 {
+		return
+	}
+	// If single-M GC is currently in progress on M0, wait for it to finish
+	// before flipping rtMultiM from 0 to 1 so locks and STW stay consistent.
+	for rtAtomicLoadSeq32(&gcPhase) != 0 {
+		rtProcPause()
+	}
+	rtAtomicStoreSeq32(&rtSingleMainM, 0)
+	rtAtomicStoreSeq32(&rtMultiM, 1)
+	rtAtomicFence()
+}
+
+// rtAttachForeignM binds an OS thread not created by the Go runtime (e.g. a
+// C pthread invoking an exported Go callback) to a pooled or freshly allocated
+// unmanaged external mState + g, enables multi-M synchronization, enters STW
+// participation cleanly, and registers an OS thread-exit cleanup key so the
+// external M is recycled on thread exit with zero memory leak.
+//
+//go:noinline
+//go:nosplit
+func rtAttachForeignM() *mState {
+	if gTLS.m != nil {
+		return gTLS.m
+	}
+	if rtAtomicLoad32(&rtMainInited) == 0 {
+		rtInitMainThread()
+		return gTLS.m
+	}
+	rtAtomicStoreSeq32(&rtSingleMainM, 0)
+	gcExtEnableMultiM()
+
+	// Try to reuse a detached external thread node from the recycle pool first.
+	gcExtMLock.lock()
+	node := gcExtMFreeHead
+	if node != nil {
+		gcExtMFreeHead = node.freeNext
+		node.freeNext = nil
+	}
+	gcExtMLock.unlock()
+
+	var mp *mState
+	if node != nil {
+		rtAtomicXadd64(&gcExtThreadReuses, 1)
+		mp = &node.m
+		// Bind gTLS.m BEFORE rtExitIdleM so if a concurrent STW triggers
+		// gcSTWPark inside rtExitIdleM, gcSTWPark parks mp (not gMainM!).
+		// mp.tls stays nil until rtExitIdleM returns safely outside STW.
+		gTLS.m = mp
+		rtExitIdleM(mp)
+	} else {
+		sz, ok := gcExtAlignPage(unsafe.Sizeof(gcExtThreadNode{}))
+		if !ok {
+			rtOOM()
+		}
+		raw := osAllocPages(sz)
+		if raw == nil {
+			rtOOM()
+		}
+		node = (*gcExtThreadNode)(raw)
+		mp = &node.m
+		mp.id = -1
+		mp.cState = mCStateIdle
+		mp.extNode = raw
+		mp.cbStack = unsafe.Pointer(&node.cbStack)
+		node.cbStack.cap = cbFrameInlineCap
+		node.extG.goid = rtNextGoid(nil)
+		node.extG.isMain = true
+		node.extG.m = mp
+		node.extG.status = gIdle
+		gTLS.m = mp
+		rtRegisterM(mp)
+		rtExitIdleM(mp)
+	}
+
+	rtAtomicXadd64(&gcExtThreadAttaches, 1)
+	mp.randState = uint64(osNanotime()) ^ 0x9e3779b97f4a7c15
+	if mp.randState == 0 {
+		mp.randState = 0x2545f4914f6cdd1d
+	}
+	node.extG.m = mp
+	node.extG.gcFrame = nil
+	node.extG.rootFrame = nil
+	node.extG.activeFrame = nil
+	node.extG.status = gRunning
+
+	gTLS.gcFrame = nil
+	gTLS.suspFrame = nil
+	gTLS.closureCtx = nil
+	gTLS.curG = unsafe.Pointer(&node.extG)
+	gTLS.m = mp
+	mp.tls = &gTLS
+
+	rtExtThreadRegisterKey(unsafe.Pointer(mp))
+	return mp
+}
+
+// cgocallbackEnter is the pure-Go entry guard for C-to-Go //export functions
+// and //llgo:cdecl / //llgo:stdcall callback trampolines. Marked //go:nosplit
+// so AttachRuntimeInlineHooks never strips lazy external-thread attachment.
+// Saves the caller's complete per-M scheduler/shadow-stack/EH frame onto
+// mp.cbStack and returns an opaque token encoding the restored cState and
+// activeLoop flag for nested Go->C->Go->C->Go reentry.
+//
+//go:nosplit
+func cgocallbackEnter() int32 {
+	mp := gTLS.m
+	if mp == nil {
+		mp = rtAttachForeignM()
+		mp.cbUnwindRoot = nil
+		if mp.id < 0 {
+			cbStackPush(mp, cbSavedFrame{
+				cState: mCStateIdle,
+				curG:   gTLS.curG,
+			})
+			return mCStateIdle
+		}
+		cbStackPush(mp, cbSavedFrame{
+			cState:    mCStateGo,
+			shadowTop: gTLS.gcFrame,
+			curG:      gTLS.curG,
+		})
+		return mCStateGo
+	}
+
+	savedActiveLoop := mp.activeLoop
+	var activeFlag int32
+	if savedActiveLoop {
+		activeFlag = cbSavedActiveBit
+		mp.activeLoop = false
+	}
+
+	prev := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+	restoreState := mCStateGo
+	if prev != mCStateGo {
+		if prev == mCStateInC {
+			if !rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+				exitsyscall(unsafe.Pointer(&gTLS), unsafe.Pointer(mp))
+			}
+			restoreState = mCStateInC
+		} else {
+			rtExitIdleM(mp)
+			if mp.id < 0 {
+				restoreState = mCStateIdle
+			} else {
+				restoreState = mCStateInC
+			}
+		}
+		mp.activePanic = nil
+	}
+
+	if mp.extNode != nil {
+		node := (*gcExtThreadNode)(mp.extNode)
+		node.extG.status = gRunning
+		if gTLS.curG == nil {
+			gTLS.curG = unsafe.Pointer(&node.extG)
+		}
+	}
+
+	prevPanic, prevSlot := ehSaveAndClear()
+	cbStackPush(mp, cbSavedFrame{
+		cState:      restoreState,
+		activeLoop:  savedActiveLoop,
+		shadowTop:   gTLS.gcFrame,
+		suspFrame:   gTLS.suspFrame,
+		curG:        gTLS.curG,
+		closureCtx:  gTLS.closureCtx,
+		activePanic: prevPanic,
+		ehSlot:      prevSlot,
+		unwindRoot:  mp.cbUnwindRoot,
+	})
+	gTLS.suspFrame = nil
+	gTLS.closureCtx = nil
+	mp.cbUnwindRoot = nil
+	return restoreState | activeFlag
+}
+
+// cgocallbackExit restores per-M scheduler, shadow-stack, EH, and CState
+// invariants on normal return from a C-to-Go callback.
+//
+//go:nosplit
+func cgocallbackExit(saved int32) {
+	mp := gTLS.m
+	if mp == nil {
+		return
+	}
+	restore := saved & 0xFF
+	activeLoop := (saved & cbSavedActiveBit) != 0
+	if frame, ok := cbStackPop(mp); ok {
+		restore = frame.cState
+		activeLoop = frame.activeLoop
+		gTLS.gcFrame = frame.shadowTop
+		gTLS.suspFrame = frame.suspFrame
+		gTLS.curG = frame.curG
+		gTLS.closureCtx = frame.closureCtx
+		mp.cbUnwindRoot = frame.unwindRoot
+		ehRestore(frame.activePanic, frame.ehSlot)
+	} else if mp.tls == nil {
+		// Called during external thread teardown after mp.tls was detached.
+		gTLS.curG = nil
+	}
+	mp.activeLoop = activeLoop
+	if restore == mCStateInC {
+		mp.activePanic = ehActivePanicPtr()
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+	} else if restore == mCStateIdle {
+		if mp.extNode != nil {
+			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
+		}
+		if mp.id < 0 && mp.locks == 0 {
+			gcFlushAndReleaseMCache(mp)
+			rtFlushMCFrameCache(mp)
+		}
+		mp.activePanic = nil
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	}
+}
+
+// cgocallbackUnwind clears any pending suspend frame, restores the outer
+// callback frame, anchors unwinding Go exception payloads for STW GC, and
+// aborts cleanly if an uncaught Go panic attempts to escape past the outermost
+// external C-to-Go callback boundary (while letting foreign C++ exceptions
+// continue unwinding cleanly to their C++ catch handler).
+//
+//go:nosplit
+func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
+	gTLS.suspFrame = nil
+	mp := gTLS.m
+	if mp == nil {
+		return
+	}
+	restore := saved & 0xFF
+	activeLoop := (saved & cbSavedActiveBit) != 0
+	if frame, ok := cbStackPop(mp); ok {
+		restore = frame.cState
+		activeLoop = frame.activeLoop
+		gTLS.gcFrame = frame.shadowTop
+		gTLS.suspFrame = frame.suspFrame
+		gTLS.curG = frame.curG
+		gTLS.closureCtx = frame.closureCtx
+		ehRestore(frame.activePanic, frame.ehSlot)
+	}
+	mp.activeLoop = activeLoop
+
+	isGoEx := ehIsGoException(exData)
+	if restore == mCStateIdle && mp.id < 0 && isGoEx {
+		// Uncaught Go panic at the outermost C-to-Go boundary on an external
+		// OS thread: never unwind raw across C frames; print and exit cleanly.
+		ehUnlinkAndCrashUncaught(exData)
+	}
+
+	if isGoEx {
+		mp.cbUnwindRoot = exData
+	} else {
+		mp.cbUnwindRoot = nil
+	}
+	if restore == mCStateInC {
+		mp.activePanic = ehActivePanicPtr()
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+	} else if restore == mCStateIdle {
+		if mp.extNode != nil {
+			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
+		}
+		if mp.id < 0 && mp.locks == 0 {
+			gcFlushAndReleaseMCache(mp)
+			rtFlushMCFrameCache(mp)
+		}
+		mp.activePanic = nil
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	}
+}
+
+//go:nosplit
+func gcExtDrainMCaches(mp *mState) {
+	gcFlushAndReleaseMCache(mp)
+	rtFlushMCFrameCache(mp)
+	if mp.gFreeCache != nil {
+		head := (*g)(mp.gFreeCache)
+		tail := head
+		for tail.schedNext != nil {
+			tail = tail.schedNext
+		}
+		mp.gFreeCache = nil
+		mp.gFreeCacheCnt = 0
+		rtGPoolLock.lock()
+		tail.schedNext = rtSched.freeG
+		rtSched.freeG = head
+		rtGPoolLock.unlock()
+	}
+	if mp.sudogCache != nil {
+		head := (*sudog)(mp.sudogCache)
+		tail := head
+		for tail.next != nil {
+			tail = tail.next
+		}
+		mp.sudogCache = nil
+		mp.sudogCacheCnt = 0
+		rtSudogLock.lock()
+		tail.next = rtSudogPool
+		rtSudogPool = head
+		rtSudogLock.unlock()
+	}
+}
+
+// rtExtThreadDestructor is the OS thread-exit destructor invoked by
+// pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64) when an
+// attached external C thread exits. Synchronizes cleanly with STW GC, detaches
+// the dying thread's TLS pointer before returning to mCStateIdle, flushes all
+// per-M caches, and recycles the external thread node into gcExtMFreeHead.
+//
+//go:noinline
+//go:nosplit
+func rtExtThreadDestructor(raw unsafe.Pointer) {
+	if raw == nil {
+		return
+	}
+	mp := (*mState)(raw)
+	if mp.id >= 0 || mp.extNode == nil {
+		return
+	}
+	node := (*gcExtThreadNode)(mp.extNode)
+
+	// Bind gTLS.m before rtExitIdleM so any gcSTWPark parks mp, not gMainM,
+	// and synchronize with any active STW before detaching mp.tls.
+	gTLS.m = mp
+	rtExitIdleM(mp)
+
+	gcExtDrainMCaches(mp)
+	cbStackReset(&node.cbStack)
+	node.extG.status = gIdle
+	node.extG.gcFrame = nil
+	node.extG.rootFrame = nil
+	node.extG.activeFrame = nil
+	node.extG.profLabels = nil
+	node.extG.inlineSudogInUse = false
+	node.extG.inlineLeafInUse = false
+	mp.activePanic = nil
+	mp.cbUnwindRoot = nil
+	mp.mainWaitRoot = nil
+	mp.pendingUnwindEx = nil
+	mp.completedRetSize = 0
+	mp.tls = nil
+
+	// Transition mp.cState back to mCStateIdle (and clear gTLS.curG) before
+	// releasing node into the recycle pool.
+	cgocallbackExit(mCStateIdle)
+	gTLS.m = nil
+	gTLS.gcFrame = nil
+	gTLS.suspFrame = nil
+	gTLS.closureCtx = nil
+
+	rtAtomicXadd64(&gcExtThreadDetaches, 1)
+	gcExtMLock.lock()
+	node.freeNext = gcExtMFreeHead
+	gcExtMFreeHead = node
+	gcExtMLock.unlock()
+}
+
+//go:nosplit
+func rtExtThreadDtorCodePtr() unsafe.Pointer {
+	fn := rtExtThreadDestructor
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if fv == nil {
+		return nil
+	}
+	return *(*unsafe.Pointer)(fv)
+}
+
+// gcScanExtThreadRoots scans all active nested C-callback saved frames across
+// every registered M as well as active external C-thread goroutine state during
+// STW mark so outer Go locals, closures, and in-flight panics survive arbitrary
+// GC cycles triggered inside nested callbacks.
+//
+//go:nosplit
+func gcScanExtThreadRoots() {
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp.cbStack != nil {
+			st := (*rtCBStack)(mp.cbStack)
+			for i := uintptr(0); i < st.depth; i++ {
+				f := cbStackAt(st, i)
+				if f.shadowTop != nil {
+					gcScanShadowStack(f.shadowTop)
+				}
+				if f.suspFrame != nil {
+					gcScanCoroFrameChain(f.suspFrame)
+				}
+				if f.closureCtx != nil {
+					gcShade(f.closureCtx)
+				}
+				if f.activePanic != nil {
+					ehScanPanicPtr(f.activePanic)
+				}
+				if f.unwindRoot != nil {
+					gcShade(f.unwindRoot)
+				}
+				if f.curG != nil {
+					gp := (*g)(f.curG)
+					if gp.gcFrame != nil {
+						gcScanShadowStack(gp.gcFrame)
+					}
+					if gp.rootFrame != nil {
+						gcScanCoroFrameChain(gp.rootFrame)
+					}
+				}
+			}
+		}
+		if mp.extNode != nil {
+			node := (*gcExtThreadNode)(mp.extNode)
+			if node.extG.status != gIdle {
+				gcScanOneG(&node.extG)
+			}
+		}
+	}
+}
+
+// rtReadExtThreadStats reports cumulative external-thread attach, pool-reuse,
+// and destructor-detach counts for diagnostics and tests.
+//
+//go:nosplit
+func rtReadExtThreadStats(attaches, reuses, detaches *uint64) {
+	if attaches != nil {
+		*attaches = rtAtomicLoad64(&gcExtThreadAttaches)
+	}
+	if reuses != nil {
+		*reuses = rtAtomicLoad64(&gcExtThreadReuses)
+	}
+	if detaches != nil {
+		*detaches = rtAtomicLoad64(&gcExtThreadDetaches)
+	}
+}
