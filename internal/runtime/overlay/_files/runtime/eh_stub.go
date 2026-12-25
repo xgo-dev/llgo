@@ -24,6 +24,14 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 	return false
 }
 
+//go:linkname ehUnwindResume _Unwind_Resume
+//go:nosplit
+func ehUnwindResume(ex unsafe.Pointer) {
+	_ = ex
+	rtFatalWrite("fatal error: unexpected _Unwind_Resume on non-DWARF target\n")
+	osExit(2)
+}
+
 func gopanic(e any) {
 	ef := *(*efaceWord)(unsafe.Pointer(&e))
 	rtFatalWrite("panic: ")
