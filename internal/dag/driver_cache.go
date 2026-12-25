@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v39"
-	diskFrontendCacheVersion = 15
+	driverConfigRevision     = "llgo-driver-v40"
+	diskFrontendCacheVersion = 16
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
@@ -363,13 +363,6 @@ func estimateGoIRBytes(p *goir.Package) int64 {
 		n += 256 + int64(fn.NumBlocks())*64 + int64(fn.NumValues())*48
 	}
 	return n
-}
-
-func estimateNodeWorkBytes(node *packages.GraphNode) int64 {
-	if node == nil {
-		return 1 << 20
-	}
-	return max(int64(len(node.GoFiles)+len(node.AsmFiles)+1)*(256<<10), 1<<20)
 }
 
 var diskL1BinMagic = [4]byte{'L', 'L', 'G', '1'}

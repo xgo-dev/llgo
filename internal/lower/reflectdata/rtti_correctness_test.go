@@ -299,3 +299,42 @@ func TestReflectdataAnonStructEmbeddedInterfaceUncommonMethods(t *testing.T) {
 	checkUncommon("anonStruct", anonStruct, cs+4*ws)
 	checkUncommon("*anonStruct", ptrAnonStruct, cs+ws)
 }
+
+func TestReflectdataSkipsSyntheticCoroFrameStructs(t *testing.T) {
+	pkg := goir.NewPackage("example.com/corortti", 8, 8)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+
+	realStruct := pkg.AddStructType("example.com/corortti.UserData", []goir.FieldDesc{
+		{Name: "N", TypeID: i64},
+	})
+	frameStruct := pkg.AddStructType("example.com/corortti.Worker$frame", []goir.FieldDesc{
+		{Name: "child", TypeID: uptr},
+		{Name: "slot0", TypeID: i64},
+	})
+	framePtr := pkg.AddPointerType(frameStruct)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("example.com/corortti", 8)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{}); err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify failed: %v", err)
+	}
+	if findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(realStruct))) == nil {
+		t.Fatal("expected UserData RTTI descriptor to be emitted")
+	}
+	if findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(frameStruct))) != nil {
+		t.Fatal("synthetic $frame struct must NOT emit RTTI descriptor")
+	}
+	if findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(framePtr))) != nil {
+		t.Fatal("pointer to synthetic $frame struct must NOT emit RTTI descriptor")
+	}
+	if cgu.Func(reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(frameStruct))) != nil {
+		t.Fatal("synthetic $frame struct must NOT synthesize rtti.eq.*")
+	}
+	if cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(frameStruct))) != nil {
+		t.Fatal("synthetic $frame struct must NOT synthesize rtti.hash.*")
+	}
+}

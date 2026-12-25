@@ -258,7 +258,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 			ID:       "stage12:" + pkgPath,
 			Stage:    "frontend",
 			Priority: PriorityFront,
-			EstBytes: estimateNodeWorkBytes(pkgNode),
+			EstBytes: estimateSourceWorkBytes(pkgNode, effectiveOverlay),
 			Deps:     depActIDs,
 			Run: func(runCtx context.Context) error {
 				if err := runCtx.Err(); err != nil {
@@ -598,6 +598,9 @@ func (d *Driver) compileStage12Package(
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)
 	}
 	rawSum := gpkg.Summary()
+	if len(node.AsmFiles) > 0 && rawSum.Reach != nil {
+		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, asmSymAliases)
+	}
 	sumDigest := rawSum.Digest()
 	rawSumBytes, err := json.Marshal(rawSum)
 	if err != nil {

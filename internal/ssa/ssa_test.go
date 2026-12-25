@@ -290,3 +290,78 @@ func TestBuildLivenessAndInterference(t *testing.T) {
 	slv := BuildLiveness(sentinelFunc, nil)
 	_ = slv.Interference(sentinelFunc, nil)
 }
+
+func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
+	// 1. Equal total succ/pred counts with mismatched edge pairs -> verifyCFGEdgesSlow.
+	badEdge := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{1}},
+			{id: 1, preds: []BlockID{2}, succs: []BlockID{2}},
+			{id: 2, preds: []BlockID{1}},
+		},
+	}
+	if err := BuildDomTree(badEdge).VerifySSA(badEdge); err == nil {
+		t.Fatal("expected CFG edge multiset mismatch error")
+	}
+
+	// 2. Invalid control ValueID.
+	badCtrl := &testFunc{
+		blocks: []testBlock{
+			{id: 0, values: []ValueID{1}, controls: []ValueID{99}},
+		},
+		vals: []testVal{{}, {blk: 0}},
+	}
+	if err := BuildDomTree(badCtrl).VerifySSA(badCtrl); err == nil {
+		t.Fatal("expected invalid control ValueID error")
+	}
+
+	// 3. Unplaced ValueMem reference.
+	badMem := &testFunc{
+		blocks: []testBlock{
+			{id: 0, values: []ValueID{1}},
+		},
+		vals: []testVal{{}, {blk: 0, mem: 2}, {blk: 0}},
+	}
+	if err := BuildDomTree(badMem).VerifySSA(badMem); err == nil {
+		t.Fatal("expected unplaced mem ValueID error")
+	}
+
+	// 4. Use-before-def in same block.
+	useBeforeDef := &testFunc{
+		blocks: []testBlock{
+			{id: 0, values: []ValueID{1, 2}},
+		},
+		vals: []testVal{{}, {blk: 0, args: []ValueID{2}}, {blk: 0}},
+	}
+	if err := BuildDomTree(useBeforeDef).VerifySSA(useBeforeDef); err == nil {
+		t.Fatal("expected use-before-def error")
+	}
+
+	// 5. Non-dominating arg across diamond branches.
+	nonDom := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{1, 2}},
+			{id: 1, preds: []BlockID{0}, succs: []BlockID{3}, values: []ValueID{1}},
+			{id: 2, preds: []BlockID{0}, succs: []BlockID{3}},
+			{id: 3, preds: []BlockID{1, 2}, values: []ValueID{2}},
+		},
+		vals: []testVal{{}, {blk: 1}, {blk: 3, args: []ValueID{1}}},
+	}
+	if err := BuildDomTree(nonDom).VerifySSA(nonDom); err == nil {
+		t.Fatal("expected non-dominating use error")
+	}
+
+	// 6. Single-block fast path in BuildDomTreeWithCache.
+	single := &testFunc{
+		blocks: []testBlock{{id: 0, values: []ValueID{1}}},
+		vals:   []testVal{{}, {blk: 0}},
+	}
+	var cache Cache
+	dt := BuildDomTreeWithCache(single, &cache)
+	if !dt.Dominates(0, 0) || len(dt.RPO()) != 1 {
+		t.Fatal("1-block DomTree fast path mismatch")
+	}
+	if err := dt.VerifySSA(single); err != nil {
+		t.Fatalf("1-block VerifySSA failed: %v", err)
+	}
+}

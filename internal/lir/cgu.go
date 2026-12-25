@@ -178,6 +178,13 @@ func (c *CGU) AddFunc(spec FuncSpec) *Func {
 	return f
 }
 
+// NewDetachedFunc allocates a Func bound to c without appending to c.Funcs.
+// Callers may populate detached funcs concurrently and assign them into
+// pre-allocated c.Funcs slots in deterministic order.
+func (c *CGU) NewDetachedFunc(spec FuncSpec) *Func {
+	return &Func{Spec: spec, cgu: c}
+}
+
 func (c *CGU) Type(id TypeID) PhysType {
 	if !c.ValidTypeID(id) {
 		panic("lir: CGU.Type TypeID out of range")

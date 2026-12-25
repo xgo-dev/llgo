@@ -311,3 +311,142 @@ func TestShardCGU_CrossShardLinkOnceODRPromotesToWeakODR(t *testing.T) {
 		}
 	})
 }
+
+func TestShardCGU_CrossShardTLSGlobalsAndRTTIBucketExclusion(t *testing.T) {
+	cgu := lir.NewCGU("runtime", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+
+	// Two TLSInitialExec globals referenced across multiple sharded functions.
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{
+			Sym:      "runtime.gTLSM",
+			TypeID:   i64T,
+			Linkage:  lir.LinkExternal,
+			Vis:      lir.VisDefault,
+			Align:    8,
+			TLSModel: lir.TLSInitialExec,
+		},
+		lir.Global{
+			Sym:      "runtime.gActivePanic",
+			TypeID:   i64T,
+			Linkage:  lir.LinkInternal,
+			Vis:      lir.VisHidden,
+			Align:    8,
+			TLSModel: lir.TLSInitialExec,
+		},
+	)
+
+	// Add 10 ordinary Go functions referencing both TLS globals, plus 150 synthetic
+	// rtti.eq.* functions that must NOT inflate chooseBucketCount into 4+ buckets.
+	for i := range 10 {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     fmt.Sprintf("runtime.Work%02d", i),
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+		})
+		fn.Reserve(1, 8, 8)
+		b := fn.AddBlock()
+		p1 := fn.AddValue(b, lir.OpSymAddr, ptrT, 0, "runtime.gTLSM")
+		p2 := fn.AddValue(b, lir.OpSymAddr, ptrT, 0, "runtime.gActivePanic")
+		v1 := fn.AddValue(b, lir.OpLoad, i64T, 8, "", p1)
+		v2 := fn.AddValue(b, lir.OpLoad, i64T, 8, "", p2)
+		sum := fn.AddValue(b, lir.OpIAdd, i64T, 0, "", v1, v2)
+		fn.SetBlock(b, lir.BlockRet, []ssa.ValueID{sum}, nil)
+	}
+	for i := range 150 {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     fmt.Sprintf("rtti.eq.synth.%03d", i),
+			Linkage: lir.LinkOnceODR,
+			Vis:     lir.VisHidden,
+			Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+		})
+		b := fn.AddBlock()
+		c := fn.AddValue(b, lir.OpConstInt, i64T, int64(i), "")
+		fn.SetBlock(b, lir.BlockRet, []ssa.ValueID{c}, nil)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("input cgu.Verify: %v", err)
+	}
+
+	opts := lir.ShardOptions{
+		TargetShardWeight: 20,
+		SoloFuncWeight:    10000,
+		MaxShards:         8,
+		MinFuncsToShard:   8,
+	}
+	shards, err := lir.ShardCGU(cgu, opts)
+	if err != nil {
+		t.Fatalf("ShardCGU: %v", err)
+	}
+	if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+		t.Fatalf("verifyShardPartitionIndependently: %v", err)
+	}
+	if len(shards) < 2 || len(shards) > 3 {
+		t.Fatalf("expected 2..3 shards (<=2 code buckets + #data), got %d", len(shards))
+	}
+
+	var dataTLS, extTLSCode int
+	for _, sc := range shards {
+		if sc.ID == "runtime#data" {
+			for _, g := range sc.Globals {
+				if g.IsTLS() && !g.ExternDecl {
+					dataTLS++
+					if g.Sym == "runtime.gActivePanic" && g.Linkage != lir.LinkExternal {
+						t.Fatalf("cross-shard TLS global %s linkage = %v, want LinkExternal", g.Sym, g.Linkage)
+					}
+				}
+			}
+		} else {
+			for _, g := range sc.Globals {
+				if g.ExternDecl && g.IsTLS() {
+					if g.TLSModel != lir.TLSInitialExec {
+						t.Fatalf("shard %s extern TLS %s TLSModel = %v, want TLSInitialExec", sc.ID, g.Sym, g.TLSModel)
+					}
+					extTLSCode++
+				}
+			}
+		}
+	}
+	if dataTLS != 2 {
+		t.Fatalf("expected 2 TLS globals defined in runtime#data, got %d", dataTLS)
+	}
+	if extTLSCode < 2 {
+		t.Fatalf("expected code shards to declare ExternDecl TLS globals, got %d", extTLSCode)
+	}
+
+	// Verify NewDetachedFunc, large-payload ComputeHash buffering (>4KB), and 65+ params Verify.
+	big := lir.NewCGU("hashbuf", 8)
+	i8 := big.AddType(lir.PhysI8, 1, 1)
+	i64 := big.AddType(lir.PhysI64, 8, 8)
+	arrT := big.AddArrayType(i8, 5000)
+	big.Globals = append(big.Globals, lir.Global{
+		Sym:    "hashbuf.BigData." + string(make([]byte, 4200)),
+		TypeID: arrT,
+		Data:   make([]byte, 5000),
+		Align:  1,
+	})
+	params := make([]lir.ParamSpec, 66)
+	for i := range params {
+		params[i] = lir.ParamSpec{TypeID: i64}
+	}
+	df := big.NewDetachedFunc(lir.FuncSpec{
+		Sym:     "hashbuf.ManyParams",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: params, Results: []lir.TypeID{i64}},
+	})
+	df.Reserve(1, 70, 8)
+	b0 := df.AddBlock()
+	var last ssa.ValueID
+	for i := range 66 {
+		last = df.AddValue(b0, lir.OpParam, i64, int64(i), "")
+	}
+	df.SetBlock(b0, lir.BlockRet, []ssa.ValueID{last}, nil)
+	big.Funcs = append(big.Funcs, df)
+	if err := big.Verify(); err != nil {
+		t.Fatalf("big.Verify: %v", err)
+	}
+	if big.ComputeHash() != big.ComputeHash() {
+		t.Fatal("ComputeHash non-deterministic on large buffered CGU")
+	}
+}

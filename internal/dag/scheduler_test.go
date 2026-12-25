@@ -13,19 +13,28 @@ import (
 func TestSchedulerDependenciesPriorityAndCriticalPath(t *testing.T) {
 	sched := NewScheduler(MemoryBudget{WorkBytes: 100}, 4)
 
-	var doneFront atomic.Bool
+	var (
+		doneFront atomic.Bool
+		fastDur   atomic.Int64
+	)
+	fastDone := make(chan struct{})
 	actions := []Action{
 		{
 			ID: "front-fast", Stage: "front", Priority: PriorityFront, EstBytes: 10,
 			Run: func(ctx context.Context) error {
+				start := time.Now()
 				time.Sleep(5 * time.Millisecond)
+				fastDur.Store(int64(time.Since(start)))
+				close(fastDone)
 				return nil
 			},
 		},
 		{
 			ID: "front-slow", Stage: "front", Priority: PriorityFront, EstBytes: 10,
 			Run: func(ctx context.Context) error {
-				time.Sleep(35 * time.Millisecond)
+				<-fastDone
+				wait := max(40*time.Millisecond, time.Duration(fastDur.Load())+40*time.Millisecond)
+				time.Sleep(wait)
 				doneFront.Store(true)
 				return nil
 			},
@@ -37,7 +46,7 @@ func TestSchedulerDependenciesPriorityAndCriticalPath(t *testing.T) {
 				if !doneFront.Load() {
 					return errors.New("codegen ran before front-slow completed")
 				}
-				time.Sleep(15 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 				return nil
 			},
 		},
@@ -45,7 +54,7 @@ func TestSchedulerDependenciesPriorityAndCriticalPath(t *testing.T) {
 			ID: "link", Stage: "link", Priority: PriorityLink, EstBytes: 20,
 			Deps: []string{"codegen"},
 			Run: func(ctx context.Context) error {
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 				return nil
 			},
 		},

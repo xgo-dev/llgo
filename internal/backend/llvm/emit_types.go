@@ -174,23 +174,30 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 
 func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, error) {
 	var attrs []string
-	if spec.HasAttr(lir.AttrNoInline) {
+	optNone := spec.HasAttr(lir.AttrOptNone)
+	if optNone || spec.HasAttr(lir.AttrNoInline) {
 		attrs = append(attrs, "noinline")
 	}
-	if spec.HasAttr(lir.AttrAlwaysInline) {
-		attrs = append(attrs, "alwaysinline")
-	}
-	if spec.HasAttr(lir.AttrInlineHint) {
-		attrs = append(attrs, "inlinehint")
+	if optNone {
+		attrs = append(attrs, "optnone")
+	} else {
+		if spec.HasAttr(lir.AttrAlwaysInline) {
+			attrs = append(attrs, "alwaysinline")
+		}
+		if spec.HasAttr(lir.AttrInlineHint) {
+			attrs = append(attrs, "inlinehint")
+		}
 	}
 	if spec.HasAttr(lir.AttrCold) {
 		attrs = append(attrs, "cold")
 	}
-	if spec.HasAttr(lir.AttrOptSize) || (isDef && (e.opts.OptLevel == backend.OptOs || e.opts.OptLevel == backend.OptOz)) {
-		attrs = append(attrs, "optsize")
-	}
-	if spec.HasAttr(lir.AttrMinSize) || (isDef && e.opts.OptLevel == backend.OptOz) {
-		attrs = append(attrs, "minsize")
+	if !optNone {
+		if spec.HasAttr(lir.AttrOptSize) || (isDef && (e.opts.OptLevel == backend.OptOs || e.opts.OptLevel == backend.OptOz)) {
+			attrs = append(attrs, "optsize")
+		}
+		if spec.HasAttr(lir.AttrMinSize) || (isDef && e.opts.OptLevel == backend.OptOz) {
+			attrs = append(attrs, "minsize")
+		}
 	}
 	if spec.HasAttr(lir.AttrNoUnwind) {
 		attrs = append(attrs, "nounwind")

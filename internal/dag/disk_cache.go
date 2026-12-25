@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -78,6 +79,9 @@ type DiskCache struct {
 	trimInterval  time.Duration
 	trimLimit     time.Duration
 	now           func() time.Time
+	customNow     bool
+	tmpCreated    atomic.Bool
+	shardCreated  [256]atomic.Bool
 }
 
 // OpenDiskCache opens or initializes an on-disk artifact cache rooted at dir.
@@ -140,6 +144,7 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 		trimInterval:  trimInt,
 		trimLimit:     trimLim,
 		now:           nowFn,
+		customNow:     opts.Now != nil,
 	}, nil
 }
 
@@ -327,10 +332,21 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 		return ArtifactRef{}, errors.New("dag: nil DiskCache")
 	}
 	tmpDir := filepath.Join(c.dir, "tmp")
-	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-		return ArtifactRef{}, fmt.Errorf("dag: create cache tmp dir: %w", err)
+	if !c.tmpCreated.Load() {
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			return ArtifactRef{}, fmt.Errorf("dag: create cache tmp dir: %w", err)
+		}
+		c.tmpCreated.Store(true)
 	}
 	tmp, err := os.CreateTemp(tmpDir, "put-*")
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		c.tmpCreated.Store(false)
+		if mkErr := os.MkdirAll(tmpDir, 0o700); mkErr != nil {
+			return ArtifactRef{}, fmt.Errorf("dag: create cache tmp dir: %w", mkErr)
+		}
+		c.tmpCreated.Store(true)
+		tmp, err = os.CreateTemp(tmpDir, "put-*")
+	}
 	if err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: create cache temp file: %w", err)
 	}
@@ -373,10 +389,22 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	// Step 1: Atomically publish immutable payload `<OutputID>-d`.
 	dPath := c.dataPath(outputID)
 	dShard := filepath.Dir(dPath)
-	if err := os.MkdirAll(dShard, 0o700); err != nil {
-		return ArtifactRef{}, fmt.Errorf("dag: create data shard dir: %w", err)
+	if !c.shardCreated[outputID[0]].Load() {
+		if err := os.MkdirAll(dShard, 0o700); err != nil {
+			return ArtifactRef{}, fmt.Errorf("dag: create data shard dir: %w", err)
+		}
+		c.shardCreated[outputID[0]].Store(true)
 	}
-	if err := os.Rename(tmpPath, dPath); err != nil {
+	err = os.Rename(tmpPath, dPath)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		c.shardCreated[outputID[0]].Store(false)
+		if mkErr := os.MkdirAll(dShard, 0o700); mkErr != nil {
+			return ArtifactRef{}, fmt.Errorf("dag: create data shard dir: %w", mkErr)
+		}
+		c.shardCreated[outputID[0]].Store(true)
+		err = os.Rename(tmpPath, dPath)
+	}
+	if err != nil {
 		if isTextFileBusy(err) {
 			if info, serr := os.Lstat(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
 				// Already-present identical executable payload; clean hit.
@@ -392,7 +420,9 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 		cleanupTmp = false
 	}
 	now := c.now()
-	_ = os.Chtimes(dPath, now, now)
+	if c.customNow {
+		_ = os.Chtimes(dPath, now, now)
+	}
 
 	// Step 2: Atomically publish mutable action index `<ActionID>-a`.
 	aPath := c.actionPath(actionID)
@@ -400,7 +430,9 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	if err := PublishFile(aPath, entry, cacheFilePerm); err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: publish action entry %q: %w", aPath, err)
 	}
-	_ = os.Chtimes(aPath, now, now)
+	if c.customNow {
+		_ = os.Chtimes(aPath, now, now)
+	}
 
 	return ArtifactRef{
 		Path:   dPath,

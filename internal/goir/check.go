@@ -20,11 +20,35 @@ func (p *Package) Verify() error {
 			return fmt.Errorf("goir: incomplete forward-declared type %q (TypeID %d)", p.types[i].name, i)
 		}
 	}
+	for i := range p.globals {
+		g := &p.globals[i]
+		if g.ElemCount < 0 {
+			return fmt.Errorf("goir: global %q has negative ElemCount %d", g.Sym, g.ElemCount)
+		}
+		if g.RelocsLen() > 0 {
+			if len(g.data) == 0 {
+				return fmt.Errorf("goir: global %q has relocs with empty data", g.Sym)
+			}
+			ptrSz := p.addrSize
+			if ptrSz == 0 {
+				ptrSz = p.wordSize
+			}
+			for ri, rel := range g.relocs {
+				if rel.Sym == "" {
+					return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
+				}
+				if int64(len(g.data)) < ptrSz || rel.Offset < 0 || rel.Offset > int64(len(g.data))-ptrSz {
+					return fmt.Errorf("goir: global %q reloc[%d] offset %d out of bounds [0,%d)", g.Sym, ri, rel.Offset, len(g.data))
+				}
+			}
+		}
+	}
 	if err := p.VerifyCalls(); err != nil {
 		return err
 	}
+	var domCache ssa.Cache
 	for _, r := range p.funcs {
-		if err := checkFunc(Func{rec: r}); err != nil {
+		if err := checkFuncWithCache(Func{rec: r}, &domCache); err != nil {
 			return err
 		}
 	}
@@ -139,6 +163,10 @@ func (p *Package) VerifyCalls() error {
 // checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants
 // of f (mirroring cmd/compile/internal/ssa/check.go).
 func checkFunc(f Func) error {
+	return checkFuncWithCache(f, nil)
+}
+
+func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 	if !f.Valid() {
 		return fmt.Errorf("goir: invalid Func")
 	}
@@ -162,7 +190,8 @@ func checkFunc(f Func) error {
 		return nil
 	}
 	sig := f.Sig()
-	seenParamIdx := make(map[int64]bool, sig.NumParams())
+	var seenParamMask uint64
+	var seenParamIdx map[int64]bool
 	validVal := func(id ssa.ValueID) bool {
 		return id != ssa.NoValue && uint64(id) < uint64(len(r.values))
 	}
@@ -294,10 +323,21 @@ func checkFunc(f Func) error {
 				if vd.auxInt < 0 || vd.auxInt >= int64(sig.NumParams()) {
 					return fmt.Errorf("goir: %s %s OpParam index %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, sig.NumParams())
 				}
-				if seenParamIdx[vd.auxInt] {
-					return fmt.Errorf("goir: %s duplicate OpParam index %d", f.Sym(), vd.auxInt)
+				if vd.auxInt < 64 {
+					bit := uint64(1) << uint(vd.auxInt)
+					if seenParamMask&bit != 0 {
+						return fmt.Errorf("goir: %s duplicate OpParam index %d", f.Sym(), vd.auxInt)
+					}
+					seenParamMask |= bit
+				} else {
+					if seenParamIdx == nil {
+						seenParamIdx = make(map[int64]bool)
+					}
+					if seenParamIdx[vd.auxInt] {
+						return fmt.Errorf("goir: %s duplicate OpParam index %d", f.Sym(), vd.auxInt)
+					}
+					seenParamIdx[vd.auxInt] = true
 				}
-				seenParamIdx[vd.auxInt] = true
 				if !typesIdentical(v.Type(), sig.Param(int(vd.auxInt))) {
 					return fmt.Errorf("goir: %s %s OpParam[%d] type mismatch", f.Sym(), vid, vd.auxInt)
 				}
@@ -345,7 +385,12 @@ func checkFunc(f Func) error {
 		dt = f.rec.domCache.Load()
 	}
 	if dt == nil {
-		dt = ssa.BuildDomTree(f)
+		if domCache != nil {
+			domCache.Reset()
+			dt = ssa.BuildDomTreeWithCache(f, domCache)
+		} else {
+			dt = ssa.BuildDomTree(f)
+		}
 	}
 	if err := dt.VerifySSA(f); err != nil {
 		return err

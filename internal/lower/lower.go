@@ -5,8 +5,11 @@ package lower
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -150,6 +153,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	tl := newTypeLowerer(pkg, cgu, tm)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
+	type shadowJob struct {
+		fnIdx int
+		fn    goir.Func
+		meta  *funcLowerMeta
+		caps  gc.GCModeCaps
+	}
+	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
@@ -159,8 +169,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		if err != nil {
 			return nil, err
 		}
-		// Stage 6.4: precise-shadow GC lowering (liveness.Analyze + cold-branch
-		// shrink-wrapping) and single-dominating TLS hoisting.
 		if fnIdx >= 0 && meta != nil {
 			fnCaps := opts.GCCaps
 			if fn.Interrupt() != "" {
@@ -178,11 +186,66 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
-			markNoUnwindCalls(cgu.Funcs[fnIdx], facts)
-			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, fnCaps, opts.Cache); err != nil {
+			shadowJobs = append(shadowJobs, shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps})
+		}
+	}
+
+	// Stage 6.4: precise-shadow GC lowering (gcshadow.Apply) and single-dominating
+	// TLS hoisting. Precompute read-only pointer extraction paths so large packages
+	// can run per-function shadow lowering in parallel with deterministic cgu.Funcs order.
+	prePaths := make(map[goir.TypeID][][]int)
+	for _, job := range shadowJobs {
+		for _, goTID := range job.meta.rootType {
+			if _, ok := prePaths[goTID]; !ok {
+				prePaths[goTID] = tl.ptrExtractPaths(tl.pkg.Type(goTID))
+			}
+		}
+	}
+	runShadowJob := func(job shadowJob, cache *ssa.Cache) error {
+		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
+		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, cache, prePaths); err != nil {
+			return err
+		}
+		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
+		return nil
+	}
+	if workers := min(runtime.GOMAXPROCS(0), 4); workers > 1 && len(shadowJobs) >= 64 {
+		var (
+			nextIdx  atomic.Int64
+			errMu    sync.Mutex
+			firstErr error
+			wg       sync.WaitGroup
+		)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				var localCache ssa.Cache
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(shadowJobs) {
+						return
+					}
+					if err := runShadowJob(shadowJobs[idx], &localCache); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	} else {
+		for _, job := range shadowJobs {
+			if err := runShadowJob(job, opts.Cache); err != nil {
 				return nil, err
 			}
-			applyFuncNoUnwindAttr(cgu.Funcs[fnIdx], fn, meta)
 		}
 	}
 
@@ -437,6 +500,7 @@ func applyShadowAndTLS(
 	meta *funcLowerMeta,
 	caps gc.GCModeCaps,
 	cache *ssa.Cache,
+	prePaths map[goir.TypeID][][]int,
 ) error {
 	var typePaths map[goir.TypeID][][]int
 	in := gcshadow.Input{
@@ -451,6 +515,11 @@ func applyShadowAndTLS(
 			goTID, ok := meta.rootType[val]
 			if !ok {
 				return nil
+			}
+			if prePaths != nil {
+				if paths, cached := prePaths[goTID]; cached {
+					return paths
+				}
 			}
 			if typePaths == nil {
 				typePaths = make(map[goir.TypeID][][]int, len(meta.rootType))
@@ -474,6 +543,14 @@ func applyShadowAndTLS(
 	}
 	return gcshadow.Apply(cgu, fnIdx, types, in, caps, cache)
 }
+
+func isHugeLoopFreeInit(pkgPath string, fn goir.Func) bool {
+	if !fn.IsDefined() || !isLowerInitSym(pkgPath, fn.Sym()) || fn.NumValues() <= 1000 {
+		return false
+	}
+	return !goFuncHasLoop(fn)
+}
+
 func lirFuncCallsAlloc(fn *lir.Func) bool {
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))

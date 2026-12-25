@@ -54,6 +54,14 @@ func BuildDomTreeWithCache(f FuncView, cache *Cache) *DomTree {
 	if uint64(entry) >= uint64(n) {
 		panic("ssa: EntryBlock out of range")
 	}
+	if n == 1 {
+		dt.rpo = []BlockID{entry}
+		dt.rpoIndex[entry] = 0
+		dt.idom[entry] = entry
+		dt.tin[entry] = 1
+		dt.tout[entry] = 1
+		return dt
+	}
 
 	// Iterative DFS postorder (matching cmd/compile/internal/ssa.postorderWithNumbering).
 	type blockAndIndex struct {

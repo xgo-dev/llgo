@@ -540,7 +540,7 @@ func TestCompileReachableCGUsSingleDAGNoPhaseBarrier(t *testing.T) {
 	backendOpts := makeBackendOptions(spec, cfg, false, false, true)
 	var counters codegenCounters
 	actions, _ := drv.buildReachableCodegenActions(
-		cfg, prep, drv.diskCache, 4, gc.ProfilePrecise, coro.ModeStackless, baseCfg, backendOpts, &counters, nil,
+		cfg, prep, drv.diskCache, 4, nil, gc.ProfilePrecise, coro.ModeStackless, baseCfg, backendOpts, &counters, nil,
 	)
 
 	// Verify single DAG: codegen:<fast> depends ONLY on midend:<fast>, not midend:<slow>.

@@ -45,6 +45,7 @@ const (
 	AttrNoReturn
 	AttrReadOnly
 	AttrMinSize
+	AttrOptNone
 )
 
 type ParamAttr uint16

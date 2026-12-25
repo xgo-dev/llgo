@@ -204,6 +204,7 @@ type pkgBuilder struct {
 	varEmbeds       map[*gotypes.Var][]string
 	staticInitVars  map[*gotypes.Var]bool
 	staticInitCount int
+	zerobaseEmitted bool
 	varOrder        []*gotypes.Var
 	funcSyms        map[*gotypes.Func]string
 	globalSyms      map[*gotypes.Var]string

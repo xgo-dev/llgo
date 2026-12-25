@@ -54,11 +54,15 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 	}
 	origGlobals := make(map[string]bool, len(orig.Globals))
 	origExtGlobals := make(map[string]bool)
+	origTLSGlobals := make(map[string]lir.TLSModel)
 	for i := range orig.Globals {
 		if orig.Globals[i].ExternDecl {
 			origExtGlobals[orig.Globals[i].Sym] = true
 		} else {
 			origGlobals[orig.Globals[i].Sym] = true
+			if orig.Globals[i].IsTLS() {
+				origTLSGlobals[orig.Globals[i].Sym] = orig.Globals[i].TLSModel
+			}
 		}
 	}
 
@@ -113,7 +117,7 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		for i := range sc.Globals {
 			g := &sc.Globals[i]
 			if g.ExternDecl {
-				if !origExtGlobals[g.Sym] {
+				if !origExtGlobals[g.Sym] && (origTLSGlobals[g.Sym] == lir.TLSNone || origTLSGlobals[g.Sym] != g.TLSModel) {
 					return fmt.Errorf("shard %q declares unknown extern global %q", sc.ID, g.Sym)
 				}
 				continue
