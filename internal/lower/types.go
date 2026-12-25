@@ -186,7 +186,7 @@ func (ls loweredSig) hasByVal() bool {
 }
 
 func (ls loweredSig) needsCallSig() bool {
-	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv != lir.CCGo || ls.sig.Variadic
+	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv.Spec().RequiresExplicitCallSig || ls.sig.Variadic
 }
 
 func (tl *typeLowerer) lowerGoFuncSig(sigType goir.Type, esc ipa.EscapeSummary) (loweredSig, error) {
@@ -237,7 +237,7 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 	if cc == directive.CallConvGo && defaultCC != directive.CallConvGo {
 		cc = defaultCC
 	}
-	ls, err := tl.lowerCallSig(params, results, cc, sigType.IsVariadic() && cc == directive.CallConvCdecl)
+	ls, err := tl.lowerCallSig(params, results, cc, sigType.IsVariadic() && cc.SupportsNativeVariadic())
 	if err != nil {
 		return loweredSig{}, err
 	}
@@ -258,10 +258,11 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 }
 
 func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directive.CallConv, variadic bool) (loweredSig, error) {
+	lirCC := lowerCallConv(cc)
 	ls := loweredSig{
 		sig: lir.FuncSig{
-			CallConv: lowerCallConv(cc),
-			Variadic: variadic && cc == directive.CallConvCdecl,
+			CallConv: lirCC,
+			Variadic: variadic && lirCC.Spec().SupportsVariadic,
 			Params:   make([]lir.ParamSpec, 0, len(paramTypes)+1),
 			Results:  make([]lir.TypeID, 0, len(resTypes)),
 		},

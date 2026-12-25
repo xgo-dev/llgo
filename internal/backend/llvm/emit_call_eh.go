@@ -31,7 +31,7 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		if v.Type().Kind() == lir.PhysVoid {
 			retTy = calleeRetTy
 		}
-		cc, err = llvmCallConv(callee.Spec.Sig.CallConv)
+		cc, err = e.llvmCallConv(callee.Spec.Sig.CallConv)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
@@ -58,13 +58,8 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	} else {
 		callSig, hasCallSig := fs.fn.CallSig(v.ID)
 		decl, hasDecl := e.autoFuncs[v.AuxSym]
-		callConv := lir.CallConv(v.AuxInt)
-		if hasCallSig && callSig.CallConv != lir.CCGo {
-			callConv = callSig.CallConv
-		} else if callConv == lir.CCGo && hasDecl {
-			callConv = decl.callConv
-		}
-		cc, err = llvmCallConv(callConv)
+		callConv := e.resolveCallConv(v, callSig, hasCallSig, hasDecl)
+		cc, err = e.llvmCallConv(callConv)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
@@ -197,11 +192,8 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		return err
 	}
 	callSig, hasCallSig := fs.fn.CallSig(v.ID)
-	callConv := lir.CallConv(v.AuxInt)
-	if callConv == lir.CCGo && hasCallSig {
-		callConv = callSig.CallConv
-	}
-	cc, err := llvmCallConv(callConv)
+	callConv := e.resolveCallConv(v, callSig, hasCallSig, false)
+	cc, err := e.llvmCallConv(callConv)
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}

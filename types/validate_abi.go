@@ -22,9 +22,9 @@ func bindCallConvDirective(
 	callConvs map[typeKey]directive.CallConv,
 	bag *diag.Bag,
 ) {
-	cc := directive.CallConvCdecl
-	if d.Kind == directive.KindLLGoStdcall {
-		cc = directive.CallConvStdcall
+	cc, ok := directive.CallConvFromDirectiveKind(d.Kind)
+	if !ok {
+		return
 	}
 	ts, ok := d.Target.(*ast.TypeSpec)
 	if !ok || ts == nil {
@@ -58,12 +58,12 @@ func bindCallConvDirective(
 		})
 		return
 	}
-	if cc == directive.CallConvStdcall && !spec.IsWindows() {
+	if cc.WindowsOnly() && !spec.IsWindows() {
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0201",
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("//llgo:stdcall on %q is only supported on Windows targets (current target: %s/%s)", ts.Name.Name, spec.GOOS, spec.GOARCH),
+			Message:  fmt.Sprintf("//llgo:%s on %q is only supported on Windows targets (current target: %s/%s)", cc, ts.Name.Name, spec.GOOS, spec.GOARCH),
 		})
 		return
 	}
@@ -71,12 +71,12 @@ func bindCallConvDirective(
 	tn := idx.typeObjBySpec[ts]
 	if tn != nil {
 		if sig, ok := tn.Type().Underlying().(*gotypes.Signature); ok {
-			if cc == directive.CallConvStdcall && sig.Variadic() {
+			if !cc.AllowsVariadic() && sig.Variadic() {
 				bag.Add(diag.Diagnostic{
 					Code:     "LLGO0201",
 					Severity: diag.SeverityError,
 					Span:     spanFromPos(fset, d.Pos),
-					Message:  fmt.Sprintf("//llgo:stdcall function type %q cannot be variadic", ts.Name.Name),
+					Message:  fmt.Sprintf("//llgo:%s function type %q cannot be variadic", cc, ts.Name.Name),
 				})
 				return
 			}
@@ -193,7 +193,7 @@ func validateVaListUsage(
 			if !ok {
 				continue
 			}
-			allowC := sizer.callConvOf(tn.Type()) == directive.CallConvCdecl
+			allowC := sizer.callConvOf(tn.Type()).SupportsNativeVariadic()
 			checkSig(sig, allowC, tn.Name(), tn.Pos())
 		}
 	}
@@ -551,14 +551,7 @@ func linkedFuncNativeCC(fn *gotypes.Func, objState map[gotypes.Object]*Object) (
 	if o == nil || !o.hasLink {
 		return directive.CallConvGo, false
 	}
-	switch o.link.Origin {
-	case directive.LinkOriginC:
-		return directive.CallConvCdecl, true
-	case directive.LinkOriginStdcall:
-		return directive.CallConvStdcall, true
-	default:
-		return directive.CallConvGo, false
-	}
+	return directive.CallConvFromLinkOrigin(o.link.Origin)
 }
 
 func funcLitCaptures(lit *ast.FuncLit, info *gotypes.Info, rawPkg *gotypes.Package) bool {

@@ -442,7 +442,7 @@ func (tl *typeLowerer) completeNamed(id TypeID, named *gotypes.Named) {
 		elem := tl.lowerInner(u.Elem(), true)
 		tl.b.pkg.CompleteChanType(id, elem, chanDirFromGo(u.Dir()))
 	case *gotypes.Signature:
-		cVariadic := cc == directive.CallConvCdecl && u.Variadic() && hasVaListParam(u)
+		cVariadic := cc.SupportsNativeVariadic() && u.Variadic() && hasVaListParam(u)
 		params, results, variadic := tl.lowerSigParts(u, cc, false, cVariadic)
 		tl.b.pkg.CompleteFuncType(id, params, results, cc, variadic)
 	case *gotypes.Struct:
@@ -580,7 +580,7 @@ func (tl *typeLowerer) lowerSigParts(sig *gotypes.Signature, cc directive.CallCo
 	variadic = sig.Variadic()
 	if sigParams := sig.Params(); sigParams != nil {
 		n := sigParams.Len()
-		if cc == directive.CallConvCdecl && (cVariadic || (variadic && hasVaListParam(sig))) {
+		if cc.SupportsNativeVariadic() && (cVariadic || (variadic && hasVaListParam(sig))) {
 			// Native C variadic functions drop the synthetic `__llgo_va_list ...any`
 			// placeholder from fixed parameter slots while retaining variadic=true.
 			n--

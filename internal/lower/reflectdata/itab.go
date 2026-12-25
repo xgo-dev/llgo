@@ -205,7 +205,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 	}
 	callArgs = append(callArgs, explicitArgs...)
 
-	needCallSig := hasSRet || cc != lir.CCGo
+	needCallSig := hasSRet || cc.Spec().RequiresExplicitCallSig
 	for _, p := range calleeParams {
 		if p.Attr != 0 {
 			needCallSig = true

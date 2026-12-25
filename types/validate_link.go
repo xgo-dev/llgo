@@ -62,10 +62,7 @@ func bindAndValidateDirectives(
 			switch d.Kind {
 			case directive.KindLLGoCdecl, directive.KindLLGoStdcall:
 				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok {
-					cc := directive.CallConvCdecl
-					if d.Kind == directive.KindLLGoStdcall {
-						cc = directive.CallConvStdcall
-					}
+					cc, _ := directive.CallConvFromDirectiveKind(d.Kind)
 					if fn := validateFuncCallConvDirective(fset, spec, d, fnDecl, cc, idx, bag); fn != nil {
 						if prev, dup := funcCCs[fn]; dup && prev.cc != cc {
 							bag.Add(diag.Diagnostic{
@@ -163,23 +160,18 @@ func bindAndValidateDirectives(
 				})
 				continue
 			}
-			if e.cc == directive.CallConvStdcall {
-				if exportFromGoExport[e.fn] {
-					o.link.Origin = directive.LinkOriginStdcall
-				} else if o.link.Origin == directive.LinkOriginC {
-					bag.Add(diag.Diagnostic{
-						Code:     "LLGO0201",
-						Severity: diag.SeverityError,
-						Span:     spanFromPos(fset, e.pos),
-						Message:  fmt.Sprintf("conflicting calling convention on %q: C.* linkname cannot be combined with //llgo:stdcall", e.name),
-					})
+			if exportFromGoExport[e.fn] {
+				o.link.Origin = e.cc.LinkOrigin()
+			} else if o.link.Origin != e.cc.LinkOrigin() {
+				originPfx := "C"
+				if o.link.Origin == directive.LinkOriginStdcall {
+					originPfx = "stdcall"
 				}
-			} else if e.cc == directive.CallConvCdecl && o.link.Origin == directive.LinkOriginStdcall {
 				bag.Add(diag.Diagnostic{
 					Code:     "LLGO0201",
 					Severity: diag.SeverityError,
 					Span:     spanFromPos(fset, e.pos),
-					Message:  fmt.Sprintf("conflicting calling convention on %q: stdcall.* linkname cannot be combined with //llgo:cdecl", e.name),
+					Message:  fmt.Sprintf("conflicting calling convention on %q: %s.* linkname cannot be combined with //llgo:%s", e.name, originPfx, e.cc),
 				})
 			}
 		}
@@ -220,22 +212,22 @@ func validateFuncCallConvDirective(
 		})
 		return nil
 	}
-	if cc == directive.CallConvStdcall {
-		if !spec.IsWindows() {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0201",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, d.Pos),
-				Message:  fmt.Sprintf("//llgo:stdcall on %q is only supported on Windows targets (current target: %s/%s)", fn.Name(), spec.GOOS, spec.GOARCH),
-			})
-			return nil
-		}
+	if cc.WindowsOnly() && !spec.IsWindows() {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0201",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("//llgo:%s on %q is only supported on Windows targets (current target: %s/%s)", cc, fn.Name(), spec.GOOS, spec.GOARCH),
+		})
+		return nil
+	}
+	if !cc.AllowsVariadic() {
 		if sig, ok := fn.Type().(*gotypes.Signature); ok && sig.Variadic() {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0201",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, d.Pos),
-				Message:  fmt.Sprintf("//llgo:stdcall function %q cannot be variadic", fn.Name()),
+				Message:  fmt.Sprintf("//llgo:%s function %q cannot be variadic", cc, fn.Name()),
 			})
 			return nil
 		}

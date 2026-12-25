@@ -26,16 +26,13 @@ func AlignUp(v, align int64) int64 {
 	return (v + align - 1) &^ (align - 1)
 }
 
-// LowerCallConv converts a directive calling convention to its physical LIR kind.
+// LowerCallConv converts a directive calling convention to its physical LIR
+// kind via the canonical lir.CallConvSpec table.
 func LowerCallConv(cc directive.CallConv) lir.CallConv {
-	switch cc {
-	case directive.CallConvCdecl:
-		return lir.CCC
-	case directive.CallConvStdcall:
-		return lir.CCStdcall
-	default:
-		return lir.CCGo
+	if lcc, ok := lir.ParseCallConv(cc.String()); ok {
+		return lcc
 	}
+	return lir.CCGo
 }
 
 // IsLargeAggregate reports whether t is an array or struct larger than

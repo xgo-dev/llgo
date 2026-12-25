@@ -74,7 +74,7 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 		fn.SetCallSig(callID, callSig)
 	} else {
 		callID = fn.AddValue(b0, lir.OpCall, callRetType, int64(callSig.CallConv), cSym, paramVals...)
-		if callSig.CallConv != lir.CCGo || callSig.Variadic {
+		if callSig.CallConv.Spec().RequiresExplicitCallSig || callSig.Variadic {
 			fn.SetCallSig(callID, callSig)
 		} else {
 			for _, p := range callSig.Params {

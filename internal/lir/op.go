@@ -2,16 +2,6 @@ package lir
 
 import "fmt"
 
-type CallConv uint8
-
-const (
-	CCGo CallConv = iota
-	CCC
-	CCStdcall
-	CCWasm
-	CCPreserveMost // Cold runtime slow paths (gc alloc slow, panic)
-)
-
 type Linkage uint8
 
 const (

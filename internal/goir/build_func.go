@@ -165,11 +165,8 @@ func (b *pkgBuilder) buildFuncBody(
 					interrupt = obj.Interrupt()
 				}
 				if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
-					switch ls.Origin {
-					case directive.LinkOriginC:
-						cc = directive.CallConvCdecl
-					case directive.LinkOriginStdcall:
-						cc = directive.CallConvStdcall
+					if nativeCC, ok := directive.CallConvFromLinkOrigin(ls.Origin); ok {
+						cc = nativeCC
 					}
 					if ls.WasmName != "" {
 						wasmExportName = ls.WasmName

@@ -313,16 +313,8 @@ func collectDeclaredCallConvs(pkgPath string, spec *target.Spec, dirs []*directi
 			continue
 		}
 		for _, d := range fd.All() {
-			var cc directive.CallConv
-			switch d.Kind {
-			case directive.KindLLGoCdecl:
-				cc = directive.CallConvCdecl
-			case directive.KindLLGoStdcall:
-				if !spec.IsWindows() {
-					continue
-				}
-				cc = directive.CallConvStdcall
-			default:
+			cc, ok := directive.CallConvFromDirectiveKind(d.Kind)
+			if !ok || (cc.WindowsOnly() && !spec.IsWindows()) {
 				continue
 			}
 			ts, ok := d.Target.(*ast.TypeSpec)

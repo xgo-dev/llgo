@@ -360,6 +360,13 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 }
 
 func checkFuncSig(c *CGU, ctx string, sig FuncSig) error {
+	ccSpec, ok := sig.CallConv.LookupSpec()
+	if !ok {
+		return fmt.Errorf("lir: %s has unknown CallConv %d", ctx, sig.CallConv)
+	}
+	if sig.Variadic && ccSpec.IsForeign && !ccSpec.SupportsVariadic {
+		return fmt.Errorf("lir: %s variadic signature unsupported for CallConv %s", ctx, ccSpec.Name)
+	}
 	for i, p := range sig.Params {
 		if !c.ValidTypeID(p.TypeID) || c.types[p.TypeID].kind == PhysVoid {
 			return fmt.Errorf("lir: %s param[%d] references invalid or void TypeID %d", ctx, i, p.TypeID)
@@ -520,6 +527,10 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 				}
 				if want := f.Spec.Sig.Params[v.AuxInt].TypeID; v.TypeID != want {
 					return fmt.Errorf("lir: %s %s %s OpParam[%d] TypeID %d != param TypeID %d", f.Spec.Sym, bid, vid, v.AuxInt, v.TypeID, want)
+				}
+			case OpCall, OpCallIndirect:
+				if v.AuxInt < 0 || v.AuxInt > math.MaxUint8 || !CallConv(v.AuxInt).Valid() {
+					return fmt.Errorf("lir: %s %s %s has unknown CallConv %d", f.Spec.Sym, bid, vid, v.AuxInt)
 				}
 			case OpResume:
 				if v.NumArgs() != 1 {

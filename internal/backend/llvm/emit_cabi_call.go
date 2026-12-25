@@ -53,7 +53,7 @@ func (e *emitter) prepareCABICallValue(fs *funcState, bi int, b *lir.Block, v *l
 	}
 	for i := len(plan.Params); i < numActual; i++ {
 		argVal := v.Arg(argBase + i)
-		vpp, err := cabi.ClassifyVariadicArg(t, e.cgu, argVal.TypeID, lir.SignUnknown)
+		vpp, err := cabi.ClassifyVariadicArgWithRegistry(e.cabiReg, t, plan.CallConv, e.cgu, argVal.TypeID, lir.SignUnknown)
 		if err != nil {
 			return err
 		}
@@ -363,7 +363,7 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 	}
 	for i := len(plan.Params); i < numActual; i++ {
 		argVal := v.Arg(argBase + i)
-		vpp, err := cabi.ClassifyVariadicArg(t, e.cgu, argVal.TypeID, lir.SignUnknown)
+		vpp, err := cabi.ClassifyVariadicArgWithRegistry(e.cabiReg, t, plan.CallConv, e.cgu, argVal.TypeID, lir.SignUnknown)
 		if err != nil {
 			return err
 		}
@@ -387,10 +387,11 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 	if isInvoke {
 		e.out.WriteString("invoke ")
 	} else {
+		allowTail := plan.CallConv.Spec().AllowTailCall && !usesAlloca && !needsUnmarshal
 		switch {
-		case v.Flags&FlagMustTail != 0 && !usesAlloca && !needsUnmarshal:
+		case v.Flags&FlagMustTail != 0 && allowTail:
 			e.out.WriteString("musttail call ")
-		case v.Flags&FlagTail != 0 && !usesAlloca && !needsUnmarshal:
+		case v.Flags&FlagTail != 0 && allowTail:
 			e.out.WriteString("tail call ")
 		default:
 			e.out.WriteString("call ")

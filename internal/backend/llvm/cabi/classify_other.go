@@ -1,5 +1,98 @@
 package cabi
 
+import "github.com/xgo-dev/llgo/internal/lir"
+
+type arm32Classifier struct{}
+
+func (arm32Classifier) Name() string { return "arm32" }
+
+func (arm32Classifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilyARM32
+}
+
+func (arm32Classifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	return standardScalarExt(kind, sign)
+}
+
+func (arm32Classifier) ClassifyReturn(t Target, ty Type) RetPlan {
+	return classifyARM32Return(t, ty)
+}
+
+func (arm32Classifier) NewState(_ Target, _ bool) CallState { return nil }
+
+func (arm32Classifier) ClassifyParam(t Target, ty Type, _ CallState) ParamPlan {
+	return classifyARM32Param(t, ty)
+}
+
+type riscv32Classifier struct{}
+
+func (riscv32Classifier) Name() string { return "riscv32" }
+
+func (riscv32Classifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilyRISCV32
+}
+
+func (riscv32Classifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	return standardScalarExt(kind, sign)
+}
+
+func (riscv32Classifier) ClassifyReturn(_ Target, ty Type) RetPlan {
+	return classifyRISCV32Return(ty)
+}
+
+func (riscv32Classifier) NewState(_ Target, _ bool) CallState { return nil }
+
+func (riscv32Classifier) ClassifyParam(_ Target, ty Type, _ CallState) ParamPlan {
+	return classifyRISCV32Param(ty)
+}
+
+type riscv64Classifier struct{}
+
+func (riscv64Classifier) Name() string { return "riscv64" }
+
+func (riscv64Classifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilyRISCV64
+}
+
+func (riscv64Classifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	if kind == lir.PhysI32 {
+		return ExtSignExt
+	}
+	return standardScalarExt(kind, sign)
+}
+
+func (riscv64Classifier) ClassifyReturn(t Target, ty Type) RetPlan {
+	return classifyRISCV64Return(t, ty)
+}
+
+func (riscv64Classifier) NewState(_ Target, _ bool) CallState { return nil }
+
+func (riscv64Classifier) ClassifyParam(t Target, ty Type, _ CallState) ParamPlan {
+	return classifyRISCV64Param(t, ty)
+}
+
+type wasmClassifier struct{}
+
+func (wasmClassifier) Name() string { return "wasm" }
+
+func (wasmClassifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilyWasm
+}
+
+func (wasmClassifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	return standardScalarExt(kind, sign)
+}
+
+func (wasmClassifier) ClassifyReturn(_ Target, ty Type) RetPlan {
+	return classifyWasmReturn(ty)
+}
+
+func (wasmClassifier) NewState(_ Target, _ bool) CallState { return nil }
+
+func (wasmClassifier) ClassifyParam(_ Target, ty Type, _ CallState) ParamPlan {
+	return classifyWasmParam(ty)
+}
+
 func classifyARM32Param(t Target, ty Type) ParamPlan {
 	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
 	if t.IsHardFloat {

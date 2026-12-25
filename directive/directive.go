@@ -20,21 +20,119 @@ const (
 	CallConvGo      CallConv = iota // Standard Go funcval calling convention
 	CallConvCdecl                   // //llgo:cdecl   (bare C function pointer)
 	CallConvStdcall                 // //llgo:stdcall (Windows 386/ABI bare function pointer)
+	callConvCount
 )
 
-func (c CallConv) IsNative() bool { return c == CallConvCdecl || c == CallConvStdcall }
+type callConvInfo struct {
+	name           string
+	native         bool
+	allowsVariadic bool
+	windowsOnly    bool
+	cAttr          string
+	linkOrigin     LinkOrigin
+	directiveKind  Kind
+}
+
+var callConvInfos = [callConvCount]callConvInfo{
+	CallConvGo: {
+		name:           "go",
+		native:         false,
+		allowsVariadic: true,
+		linkOrigin:     LinkOriginGo,
+		directiveKind:  KindInvalid,
+	},
+	CallConvCdecl: {
+		name:           "cdecl",
+		native:         true,
+		allowsVariadic: true,
+		linkOrigin:     LinkOriginC,
+		directiveKind:  KindLLGoCdecl,
+	},
+	CallConvStdcall: {
+		name:           "stdcall",
+		native:         true,
+		allowsVariadic: false,
+		windowsOnly:    true,
+		cAttr:          "__stdcall",
+		linkOrigin:     LinkOriginStdcall,
+		directiveKind:  KindLLGoStdcall,
+	},
+}
+
+// Valid reports whether c is a recognized directive.CallConv enum value.
+func (c CallConv) Valid() bool { return int(c) < len(callConvInfos) }
+
+// IsNative reports whether c represents a bare native (non-Go funcval) function
+// pointer calling convention.
+func (c CallConv) IsNative() bool { return c.Valid() && callConvInfos[c].native }
+
+// AllowsVariadic reports whether signatures using c may be variadic (Go slice
+// variadic for CallConvGo, C variadic for CallConvCdecl; false for stdcall).
+func (c CallConv) AllowsVariadic() bool { return c.Valid() && callConvInfos[c].allowsVariadic }
+
+// SupportsNativeVariadic reports whether c is a native calling convention that
+// supports C-style variadic (`...`) signatures.
+func (c CallConv) SupportsNativeVariadic() bool { return c.IsNative() && c.AllowsVariadic() }
+
+// WindowsOnly reports whether c is only valid on Windows targets.
+func (c CallConv) WindowsOnly() bool { return c.Valid() && callConvInfos[c].windowsOnly }
+
+// CAttr returns the optional C declaration attribute keyword for _cgo_export.h
+// (e.g. "__stdcall" for CallConvStdcall, "" otherwise).
+func (c CallConv) CAttr() string {
+	if !c.Valid() {
+		return ""
+	}
+	return callConvInfos[c].cAttr
+}
+
+// LinkOrigin returns the canonical directive.LinkOrigin associated with c.
+func (c CallConv) LinkOrigin() LinkOrigin {
+	if !c.Valid() {
+		return LinkOriginGo
+	}
+	return callConvInfos[c].linkOrigin
+}
 
 func (c CallConv) String() string {
-	switch c {
-	case CallConvGo:
-		return "go"
-	case CallConvCdecl:
-		return "cdecl"
-	case CallConvStdcall:
-		return "stdcall"
-	default:
+	if !c.Valid() {
 		return "unknown"
 	}
+	return callConvInfos[c].name
+}
+
+// AllCallConvs returns all defined directive.CallConv values in enum order.
+func AllCallConvs() []CallConv {
+	out := make([]CallConv, len(callConvInfos))
+	for i := range callConvInfos {
+		out[i] = CallConv(i)
+	}
+	return out
+}
+
+// CallConvFromLinkOrigin maps a native foreign LinkOrigin (e.g. LinkOriginC,
+// LinkOriginStdcall) to its corresponding native CallConv.
+func CallConvFromLinkOrigin(origin LinkOrigin) (CallConv, bool) {
+	for i, info := range callConvInfos {
+		if info.native && info.linkOrigin == origin {
+			return CallConv(i), true
+		}
+	}
+	return CallConvGo, false
+}
+
+// CallConvFromDirectiveKind maps a calling-convention directive Kind (e.g.
+// KindLLGoCdecl, KindLLGoStdcall) to its corresponding native CallConv.
+func CallConvFromDirectiveKind(k Kind) (CallConv, bool) {
+	if k == KindInvalid {
+		return CallConvGo, false
+	}
+	for i, info := range callConvInfos {
+		if info.directiveKind == k {
+			return CallConv(i), true
+		}
+	}
+	return CallConvGo, false
 }
 
 // Prefix distinguishes directive and builtin namespaces.

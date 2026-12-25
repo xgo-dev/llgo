@@ -389,7 +389,7 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	// Raw code pointers (FlagDirectCall such as coroutine $resume, or native C/stdcall
 	// function pointers) invoke fnVal directly without closure context or *funcval load.
 	codePtr := fnVal
-	if !v.HasFlag(goir.FlagDirectCall) && !isNative && cc == directive.CallConvGo {
+	if !v.HasFlag(goir.FlagDirectCall) && !isNative && !cc.IsNative() {
 		if !v.HasFlag(goir.FlagNonNil) {
 			fl.emitNilCheckPtr(fnVal, v)
 		}

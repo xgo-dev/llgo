@@ -276,7 +276,7 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	}
 
 	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
-	irText, err := emitModuleIR(cgu, rt, opts, legacyNoCapture)
+	irText, err := emitModuleIR(cgu, rt, opts, legacyNoCapture, nil)
 	if err != nil {
 		return nil, err
 	}
