@@ -55,19 +55,33 @@ func (b *pkgBuilder) registerGlobals() error {
 				}
 				b.staticInitVars[v] = true
 			} else if expr, ok := b.varExprs[v]; ok && expr != nil {
-				if data, relocs, backing, ok := b.encodeTopLevelStaticInit(expr, v.Type()); ok {
+				if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(expr, v.Type()); ok {
 					g.SetData(data)
 					g.SetRelocs(relocs)
 					extraGlobals = backing
-					if len(relocs) > 0 {
-						refs := make([]string, 0, len(relocs))
-						for _, rel := range relocs {
+					recordRelocRefs := func(ownerSym string, rs []GlobalReloc) {
+						if len(rs) == 0 {
+							return
+						}
+						refs := make([]string, 0, len(rs))
+						for _, rel := range rs {
 							refs = append(refs, rel.Sym)
 							if section != "" {
 								b.sectionRelocRoots[rel.Sym] = true
 							}
+							if rel.Kind == GlobalRelocFuncVal {
+								b.staticFuncValSigs = append(b.staticFuncValSigs, pendingStaticFuncValSig{
+									ownerSym:  ownerSym,
+									targetSym: rel.Sym,
+									sigTypeID: funcValSigs[rel.Sym],
+								})
+							}
 						}
-						b.globalInitRefs[sym] = append(b.globalInitRefs[sym], refs...)
+						b.globalInitRefs[ownerSym] = append(b.globalInitRefs[ownerSym], refs...)
+					}
+					recordRelocRefs(sym, relocs)
+					for _, bg := range backing {
+						recordRelocRefs(bg.Sym, bg.relocs)
 					}
 					b.staticInitVars[v] = true
 				}

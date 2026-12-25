@@ -144,6 +144,23 @@ func isZeroSizedConcreteMakeIface(v Value) bool {
 	return srcT.Valid() && srcT.Kind() != TypeInterface && srcT.Size() == 0
 }
 
+// IsZeroAllocClosure reports whether v is an OpMakeClosure whose captured
+// environment occupies zero bytes (no captured arguments, or every captured
+// argument has zero size such as empty struct{} / [0]T method values).
+// Stage 6 lowers such closures directly to the static read-only `$fval`
+// descriptor with zero stack slot, zero heap allocation, and no safepoint.
+func IsZeroAllocClosure(v Value) bool {
+	if !v.Valid() || v.Op() != OpMakeClosure {
+		return false
+	}
+	for i := range v.NumArgs() {
+		if v.Arg(i).Type().Size() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // IsLocalSafepointValue reports whether v is a local GC safepoint instruction
 // independent of callee summaries (canonical classifier shared by Stage 2
 // summary building and Stage 4 derived-fact analysis).
@@ -152,7 +169,9 @@ func IsLocalSafepointValue(v Value) bool {
 		return false
 	}
 	switch v.Op() {
-	case OpMakeClosure, OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
+	case OpMakeClosure:
+		return !IsZeroAllocClosure(v)
+	case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
 		OpMapMake, OpMapAssign, OpMapDelete, OpMapClear, OpMapIterInit, OpMapIterNext,
 		OpTypeAssert,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,

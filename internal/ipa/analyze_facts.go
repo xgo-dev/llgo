@@ -651,3 +651,46 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 		a.pf.pkgSliceHash[pkgPath] = a.pf.ComputeSliceHash(s, a.opts.BuildConfigSalt)
 	}
 }
+
+func (a *analyzeState) collectReachableGlobalFuncValSigs(
+	idx *closedFuncSigIndex,
+	funcID map[string]int,
+	seenEdge map[uint64]struct{},
+) {
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] {
+			continue
+		}
+		s := a.pkgByPath[pkgPath]
+		if s == nil || s.Reach == nil || len(s.Reach.GlobalFuncValSigs) == 0 {
+			continue
+		}
+		gSyms := make([]string, 0, len(s.Reach.GlobalFuncValSigs))
+		for gSym := range s.Reach.GlobalFuncValSigs {
+			if a.symReachable[gSym] {
+				gSyms = append(gSyms, gSym)
+			}
+		}
+		if len(gSyms) == 0 {
+			continue
+		}
+		slices.Sort(gSyms)
+		for _, gSym := range gSyms {
+			for _, fvt := range s.Reach.GlobalFuncValSigs[gSym] {
+				sid, needed := idx.nodeID[fvt.SigKey]
+				if !needed {
+					continue
+				}
+				if tid, ok := funcID[fvt.TargetSym]; ok {
+					ek := (uint64(sid) << 32) | uint64(uint32(tid))
+					if _, dup := seenEdge[ek]; !dup {
+						seenEdge[ek] = struct{}{}
+						idx.targets[fvt.SigKey] = append(idx.targets[fvt.SigKey], tid)
+					}
+				} else {
+					idx.unknown[fvt.SigKey] = true
+				}
+			}
+		}
+	}
+}

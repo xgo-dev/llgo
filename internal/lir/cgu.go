@@ -23,17 +23,18 @@ const (
 )
 
 type Global struct {
-	Sym        string
-	TypeID     TypeID
-	Linkage    Linkage
-	Vis        Visibility
-	TLSModel   TLSModel // Non-zero for //llgointernal:tls globals
-	ExternDecl bool     // External global declaration without initializer (e.g. external thread_local global)
-	Const      bool
-	Align      int32
-	Section    string
-	Data       []byte  // Raw static initializer bytes (nil => zeroinit)
-	Relocs     []Reloc // Static pointer/offset relocations inside Data
+	Sym         string
+	TypeID      TypeID
+	Linkage     Linkage
+	Vis         Visibility
+	TLSModel    TLSModel // Non-zero for //llgointernal:tls globals
+	ExternDecl  bool     // External global declaration without initializer (e.g. external thread_local global)
+	Const       bool
+	UnnamedAddr bool // Emit LLVM unnamed_addr (address identity insignificant; enables ICF/DCE)
+	Align       int32
+	Section     string
+	Data        []byte  // Raw static initializer bytes (nil => zeroinit)
+	Relocs      []Reloc // Static pointer/offset relocations inside Data
 }
 
 func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }

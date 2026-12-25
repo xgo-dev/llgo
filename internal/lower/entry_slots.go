@@ -332,7 +332,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 				}
 			case goir.OpMakeClosure:
-				if v.HasFlag(goir.FlagDStack) {
+				if !goir.IsZeroAllocClosure(v) && v.HasFlag(goir.FlagDStack) {
 					off := fl.tl.wordSize
 					fieldOffs := make([]int64, v.NumArgs())
 					for i := range v.NumArgs() {

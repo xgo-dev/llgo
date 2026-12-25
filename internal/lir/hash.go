@@ -105,7 +105,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		}
 	}
 
-	bh.writeBytes([]byte("llgo-lir-cgu-v5\x00"))
+	bh.writeBytes([]byte("llgo-lir-cgu-v6\x00"))
 	bh.writeStr(c.ID)
 	bh.writeU64(uint64(c.AddrSize))
 	bh.writeU64(uint64(len(c.types)))
@@ -137,6 +137,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		bh.writeBool(g.ExternDecl)
 		bh.writeU64(uint64(g.Align))
 		bh.writeBool(g.Const)
+		bh.writeBool(g.UnnamedAddr)
 		bh.writeStr(g.Section)
 		bh.writeU64(uint64(len(g.Data)))
 		bh.writeBytes(g.Data)

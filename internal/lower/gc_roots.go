@@ -55,7 +55,7 @@ func HasGlobalGCRoots(pkg *goir.Package) bool {
 // package globals (`<pkg>.$gcRoots`), a static 4-word intrusive list node
 // (`<pkg>.$gcRootNode`), and a tiny zero-allocation registration function
 // `<pkg>.$registerGCRoots()` that calls `runtime.gcRegisterRootTable(&node)`.
-func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps) error {
+func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps, prunedGlobals map[string]bool) error {
 	if !caps.NeedsShadowRoots || pkg == nil {
 		return nil
 	}
@@ -65,9 +65,14 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		size int64
 	}
 	var roots []rootItem
+	var hasAnyTracked bool
 	for i := range pkg.NumGlobals() {
 		g := pkg.Global(i)
 		if !isGCTrackedGlobal(pkg, g) {
+			continue
+		}
+		hasAnyTracked = true
+		if prunedGlobals[g.Sym] {
 			continue
 		}
 		sz := pkg.Type(g.TypeID).Size()
@@ -80,6 +85,28 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		})
 	}
 	if len(roots) == 0 {
+		// If L2 HasGlobalGCRoots was true (only pruned mutable pointer globals
+		// existed), still emit a trivial no-op registration helper so entry
+		// startup calls never fail with an undefined symbol.
+		if hasAnyTracked {
+			regFnSym := GCRootRegisterSym(pkg.PkgPath())
+			if !pl.seenFuncs[regFnSym] {
+				pl.seenFuncs[regFnSym] = true
+				vis := lir.VisDefault
+				if pl.opts.HideInternalSymbols {
+					vis = lir.VisHidden
+				}
+				fn := cgu.AddFunc(lir.FuncSpec{
+					Sym:     regFnSym,
+					Sig:     lir.FuncSig{CallConv: lir.CCGo},
+					Linkage: lir.LinkExternal,
+					Vis:     vis,
+					Attr:    lir.AttrNoUnwind,
+				})
+				b0 := fn.AddBlock()
+				fn.SetBlock(b0, lir.BlockRet, nil, nil)
+			}
+		}
 		return nil
 	}
 

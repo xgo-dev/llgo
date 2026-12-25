@@ -728,5 +728,6 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 			}
 		}
 	}
+	a.collectReachableGlobalFuncValSigs(&idx, funcID, seenEdge)
 	return idx
 }

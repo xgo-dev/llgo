@@ -20,10 +20,28 @@ import (
 type Options struct {
 	SkipInit            bool
 	PrunedInitStmts     []uint32
+	PrunedGlobals       map[string]bool    // Unreachable pure static globals pruned by Stage 3 IPA
 	StringOverrides     map[string]string  // Package-local `-ldflags -X` overrides (sym -> value)
 	HideInternalSymbols bool               // Emit VisHidden for executable/archive builds to eliminate dynamic export bloat
 	Types               *typelayout.Mapper // Optional shared Stage 6 physical type mapper
 	DisableTLS          bool               // Downgrade //llgointernal:tls globals to plain globals on targets without native TLS (Wasm/baremetal)
+}
+
+// NewFuncValGlobal constructs the canonical read-only Go *funcval descriptor
+// (`<fnSym>$fval`) with LinkOnceODR + VisHidden + Const + UnnamedAddr so LLVM
+// GlobalDCE can delete it when indirect calls fold and ShardCGU keeps it local.
+func NewFuncValGlobal(sym, targetSym string, ptrMemT lir.TypeID, wordSize int64) lir.Global {
+	return lir.Global{
+		Sym:         sym,
+		TypeID:      ptrMemT,
+		Linkage:     lir.LinkOnceODR,
+		Vis:         lir.VisHidden,
+		Const:       true,
+		UnnamedAddr: true,
+		Align:       int32(wordSize),
+		Data:        make([]byte, wordSize),
+		Relocs:      []lir.Reloc{{Offset: 0, Sym: targetSym, Kind: lir.RelocAbsPtr}},
+	}
 }
 
 // Lower converts pkg's globals, embed blobs, and init registration tables into
@@ -52,6 +70,9 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	}
 	for i := range pkg.NumGlobals() {
 		g := pkg.Global(i)
+		if opts.PrunedGlobals[g.Sym] {
+			continue
+		}
 		if err := b.lowerGlobal(g, opts.StringOverrides, embedsByVar[g.Sym]); err != nil {
 			return err
 		}
@@ -130,13 +151,31 @@ func (b *builder) putWord(dst []byte, v uint64) {
 	}
 }
 
-func toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
+func (b *builder) internFuncVal(fnSym string) string {
+	targetSym := fnSym
+	if callee := b.pkg.Func(targetSym); callee.Valid() && callee.Sig().IsNativeFunc() &&
+		callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
+		targetSym = targetSym + "$go"
+	}
+	sym := targetSym + "$fval"
+	if !b.seenSyms[sym] {
+		b.seenSyms[sym] = true
+		b.cgu.Globals = append(b.cgu.Globals, NewFuncValGlobal(sym, targetSym, b.ensureTypes().GoPtrMemT, b.wordSize))
+	}
+	return sym
+}
+
+func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 	if len(rs) == 0 {
 		return nil
 	}
 	out := make([]lir.Reloc, len(rs))
 	for i, r := range rs {
-		out[i] = lir.Reloc{Offset: r.Offset, Sym: r.Sym, Addend: r.Addend, Kind: lir.RelocAbsPtr}
+		sym := r.Sym
+		if r.Kind == goir.GlobalRelocFuncVal {
+			sym = b.internFuncVal(r.Sym)
+		}
+		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: lir.RelocAbsPtr}
 	}
 	return out
 }
@@ -234,7 +273,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	}
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
-	relocs := toLIRRelocs(g.RelocsCopy())
+	relocs := b.toLIRRelocs(g.RelocsCopy())
 	if int64(len(data)) > pt.Size() {
 		return fmt.Errorf("staticdata: global %q data len %d exceeds type size %d", g.Sym, len(data), pt.Size())
 	}
@@ -304,7 +343,7 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		align = int32(b.wordSize)
 	}
 	content := g.DataCopy()
-	elemRelocs := toLIRRelocs(g.RelocsCopy())
+	elemRelocs := b.toLIRRelocs(g.RelocsCopy())
 	var hdr []byte
 	var relocs []lir.Reloc
 	if len(elemRelocs) == 1 && elemRelocs[0].Offset == 0 && int64(len(content)) == 3*b.wordSize {

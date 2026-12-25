@@ -345,13 +345,12 @@ func gcWriteBarrierRange(tls, dst unsafe.Pointer, size uintptr) {
 //go:nosplit
 func keepAlive(p unsafe.Pointer) { _ = p }
 
-//go:nosplit
 func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
 	ptrSize := unsafe.Sizeof(uintptr(0))
 	if envSize < ptrSize {
 		envSize = ptrSize
 	}
-	p := rtAllocZeroed(envSize)
+	p := gcAlloc(envSize, nil)
 	*(*unsafe.Pointer)(p) = fnAddr
 	return p
 }

@@ -37,6 +37,12 @@ func (p *Package) Verify() error {
 				if rel.Sym == "" {
 					return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
 				}
+				if rel.Kind != GlobalRelocAddr && rel.Kind != GlobalRelocFuncVal {
+					return fmt.Errorf("goir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)
+				}
+				if rel.Kind == GlobalRelocFuncVal && rel.Addend != 0 {
+					return fmt.Errorf("goir: global %q reloc[%d] funcval reloc has non-zero addend %d", g.Sym, ri, rel.Addend)
+				}
 				if int64(len(g.data)) < ptrSz || rel.Offset < 0 || rel.Offset > int64(len(g.data))-ptrSz {
 					return fmt.Errorf("goir: global %q reloc[%d] offset %d out of bounds [0,%d)", g.Sym, ri, rel.Offset, len(g.data))
 				}

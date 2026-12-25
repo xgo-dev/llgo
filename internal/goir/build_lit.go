@@ -268,6 +268,7 @@ func (fl *funcLowerer) lowerFuncLit(lit *ast.FuncLit) int {
 func (fl *funcLowerer) collectFreeVars(lit *ast.FuncLit) []*gotypes.Var {
 	litScope := fl.b.info.Scopes[lit.Type]
 	seen := make(map[*gotypes.Var]bool)
+	addrTaken := make(map[*gotypes.Var]bool)
 	var out []*gotypes.Var
 
 	isLocalToLit := func(v *gotypes.Var) bool {
@@ -282,26 +283,66 @@ func (fl *funcLowerer) collectFreeVars(lit *ast.FuncLit) []*gotypes.Var {
 		return false
 	}
 
+	markBaseVar := func(e ast.Expr) {
+		for {
+			e = ast.Unparen(e)
+			switch x := e.(type) {
+			case *ast.Ident:
+				if v, ok := fl.b.info.Uses[x].(*gotypes.Var); ok && v != nil {
+					addrTaken[v] = true
+				}
+				return
+			case *ast.SelectorExpr:
+				e = x.X
+			case *ast.IndexExpr:
+				e = x.X
+			default:
+				return
+			}
+		}
+	}
+
 	ast.Inspect(lit.Body, func(n ast.Node) bool {
-		id, ok := n.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		v, ok := fl.b.info.Uses[id].(*gotypes.Var)
-		if !ok || v == nil || seen[v] {
-			return true
-		}
-		if isPackageVar(v) || v.Parent() == nil || isLocalToLit(v) {
-			return true
-		}
-		// Only capture variables live in the enclosing function (or already captured by it).
-		if _, known := fl.varPtr[v]; known {
-			seen[v] = true
-			out = append(out, v)
+		switch x := n.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				markBaseVar(x.X)
+			}
+		case *ast.SelectorExpr:
+			if sel, ok := fl.b.info.Selections[x]; ok && sel.Kind() == gotypes.MethodVal {
+				markBaseVar(x.X)
+			}
+		case *ast.Ident:
+			v, ok := fl.b.info.Uses[x].(*gotypes.Var)
+			if !ok || v == nil || seen[v] {
+				return true
+			}
+			if isPackageVar(v) || v.Parent() == nil || isLocalToLit(v) {
+				return true
+			}
+			// Only capture variables live in the enclosing function (or already captured by it).
+			if _, known := fl.varPtr[v]; known {
+				seen[v] = true
+				out = append(out, v)
+			}
 		}
 		return true
 	})
-	return out
+
+	// Drop non-address-taken zero-sized free variables (e.g. struct{} / [0]T):
+	// they carry zero bytes of mutable state so capturing them by heap cell is unnecessary.
+	n := 0
+	for _, v := range out {
+		if !addrTaken[v] {
+			vTID := fl.b.types.lower(fl.substType(v.Type()))
+			if fl.b.pkg.Type(vTID).Size() == 0 {
+				continue
+			}
+		}
+		out[n] = v
+		n++
+	}
+	return out[:n]
 }
 
 // recordBoxedImpl registers a concrete-to-interface boxing event for Stage 2 RawSummary.BoxedImpls.

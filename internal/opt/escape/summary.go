@@ -23,8 +23,10 @@ type slotProj struct {
 func isAllocSite(v goir.Value) bool {
 	switch v.Op() {
 	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
-		goir.OpMakeClosure, goir.OpMakeIface:
+		goir.OpMakeIface:
 		return true
+	case goir.OpMakeClosure:
+		return !goir.IsZeroAllocClosure(v)
 	case goir.OpConvert:
 		return isStringToBytes(v) || isBytesToString(v)
 	}

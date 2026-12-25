@@ -103,7 +103,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.1a: Lower globals, //go:embed payloads, -ldflags -X string overrides,
 	// and package init tasks without mutating the frozen Stage 2/5 goir.Package.
+	prunedGlobals := computePrunedStaticGlobals(pkg, facts, opts)
 	staticOpts := staticdata.Options{
+		PrunedGlobals:       prunedGlobals,
 		StringOverrides:     opts.StringOverrides,
 		HideInternalSymbols: opts.HideInternalSymbols,
 		Types:               tm,
@@ -251,7 +253,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.4b: Emit static global GC root table and O(1) registration helper
 	// for packages with mutable pointer-bearing globals under precise-shadow GC.
-	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
+	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps, prunedGlobals); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
 
@@ -600,4 +602,131 @@ func computeLowerLiveFuncs(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFa
 		}
 	}
 	return facts.LiveDefinedFuncsForPkg(pkg, relocRefs)
+}
+
+// computePrunedStaticGlobals identifies pure statically initialized globals (and
+// their orphaned synthetic `$static.*` backing globals) proven unreachable by
+// Stage 3 IPA (`PrunedInitStmts`), skipping any global referenced by live code,
+// non-pruned globals, `-ldflags -X`, custom sections, weak/external/TLS/GLS
+// linkage, or open-world/shared-stdlib builds.
+func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) map[string]bool {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+		return nil
+	}
+	pkgPath := pkg.PkgPath()
+	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
+		return nil
+	}
+	pf, ok := facts.PkgFacts(pkgPath)
+	if !ok || !pf.Reachable || len(pf.PrunedInitStmts) == 0 {
+		return nil
+	}
+	sum := pkg.Summary()
+	if sum == nil || sum.Reach == nil || len(sum.Reach.InitStmts) == 0 {
+		return nil
+	}
+
+	candDead := make(map[string]bool, len(pf.PrunedInitStmts))
+	for _, idx := range pf.PrunedInitStmts {
+		if int(idx) >= len(sum.Reach.InitStmts) {
+			continue
+		}
+		stmt := sum.Reach.InitStmts[idx]
+		if !stmt.Pure {
+			continue
+		}
+		for _, defSym := range stmt.Defines {
+			if defSym != "" {
+				candDead[defSym] = true
+			}
+		}
+	}
+	if len(candDead) == 0 {
+		return nil
+	}
+
+	liveFuncs := facts.LiveDefinedFuncsForPkg(pkg, nil)
+	codeRefGlobals := make(map[string]bool)
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		if liveFuncs != nil && !liveFuncs[fn.Sym()] {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				if v.Op() == goir.OpGlobalAddr {
+					if sym := v.SymName(); sym != "" {
+						codeRefGlobals[sym] = true
+					}
+				}
+			}
+		}
+	}
+
+	globalBySym := make(map[string]int, pkg.NumGlobals())
+	for i := range pkg.NumGlobals() {
+		globalBySym[pkg.Global(i).Sym] = i
+	}
+	retained := make(map[string]bool, pkg.NumGlobals())
+	var queue []string
+	retain := func(sym string) {
+		if sym == "" || retained[sym] {
+			return
+		}
+		retained[sym] = true
+		queue = append(queue, sym)
+	}
+	pkgPrefix := pkgPath + "."
+	for i := range pkg.NumGlobals() {
+		g := pkg.Global(i)
+		if g.Internal {
+			if codeRefGlobals[g.Sym] {
+				retain(g.Sym)
+			}
+			continue
+		}
+		if g.External || g.Weak || g.Section != "" || g.IsTLS() || g.IsGLS() ||
+			!strings.HasPrefix(g.Sym, pkgPrefix) ||
+			codeRefGlobals[g.Sym] ||
+			!candDead[g.Sym] {
+			retain(g.Sym)
+		}
+	}
+	for sym := range opts.StringOverrides {
+		if _, ok := globalBySym[sym]; ok {
+			retain(sym)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		gi, ok := globalBySym[queue[head]]
+		if !ok {
+			continue
+		}
+		g := pkg.Global(gi)
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			if rel.Kind == goir.GlobalRelocAddr {
+				if _, isLocalGlobal := globalBySym[rel.Sym]; isLocalGlobal {
+					retain(rel.Sym)
+				}
+			}
+		}
+	}
+
+	pruned := make(map[string]bool)
+	for i := range pkg.NumGlobals() {
+		sym := pkg.Global(i).Sym
+		if !retained[sym] {
+			pruned[sym] = true
+		}
+	}
+	if len(pruned) == 0 {
+		return nil
+	}
+	return pruned
 }
