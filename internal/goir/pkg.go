@@ -253,10 +253,13 @@ type Package struct {
 	parent       *Package
 	baseTypes    int
 	baseSyms     int
+	baseSrcFiles int
 	types        []typeRecord
 	tupleCache   map[string]TypeID
 	symbols      []string
 	symIndex     map[string]SymID
+	srcFiles     []string
+	srcFileIndex map[string]uint32
 	globals      []Global
 	funcs        []*funcData
 	funcIndex    map[string]int
@@ -446,12 +449,14 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 	}
 	minTypes := len(p.types)
 	minSyms := len(p.symbols)
+	minSrcFiles := len(p.srcFiles)
 	for cur := p; cur != nil; cur = cur.parent {
 		if cur == anc {
-			return len(anc.types) <= minTypes && len(anc.symbols) <= minSyms
+			return len(anc.types) <= minTypes && len(anc.symbols) <= minSyms && len(anc.srcFiles) <= minSrcFiles
 		}
 		minTypes = min(minTypes, cur.baseTypes)
 		minSyms = min(minSyms, cur.baseSyms)
+		minSrcFiles = min(minSrcFiles, cur.baseSrcFiles)
 	}
 	return false
 }
@@ -482,10 +487,13 @@ func (p *Package) DeriveScratch() *Package {
 		parent:       p,
 		baseTypes:    len(p.types),
 		baseSyms:     len(p.symbols),
+		baseSrcFiles: len(p.srcFiles),
 		types:        slices.Clone(p.types),
 		tupleCache:   maps.Clone(p.tupleCache),
 		symbols:      slices.Clone(p.symbols),
 		symIndex:     maps.Clone(p.symIndex),
+		srcFiles:     slices.Clone(p.srcFiles),
+		srcFileIndex: maps.Clone(p.srcFileIndex),
 		globals:      slices.Clone(p.globals),
 		funcs:        slices.Clone(p.funcs),
 		funcIndex:    maps.Clone(p.funcIndex),

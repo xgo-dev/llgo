@@ -538,6 +538,9 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		anyGoT := gotypes.NewInterfaceType(nil, nil)
 		payload := fl.lowerExprAs(call.Args[0], anyGoT)
 		fl.emitMemTuple(OpPanic, 0, 0, 0, 0, nil, call.Pos(), payload)
+		if fl.curBlk >= 0 {
+			fl.blocks[fl.curBlk].termPos = call.Pos()
+		}
 		fl.termExit(payload)
 		return nil
 

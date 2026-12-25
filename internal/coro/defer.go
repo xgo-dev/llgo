@@ -247,6 +247,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 	//    and OpDeferPush @fn$deferUnwind(st) installed in b0.
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
+	fn.CopyInlSites(fb)
 
 	segEntry := make([]ssa.BlockID, nBlocks)
 	for i := range segEntry {
@@ -445,8 +446,17 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			}
 		}
 		fb.SetBlock(curBlk, spec)
+		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
 	}
 
+	remap := func(id ssa.ValueID) ssa.ValueID {
+		if int(id) < len(valMap) {
+			return valMap[id]
+		}
+		return ssa.NoValue
+	}
+	fn.RemapResultSlots(fb, remap)
+	fn.RemapVars(fb, remap)
 	work.ReplaceFunc(fb)
 	return work.Func(fn.Sym()), true, nil
 }

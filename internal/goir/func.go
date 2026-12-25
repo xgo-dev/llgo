@@ -41,6 +41,9 @@ type funcData struct {
 	wasmImportMod  string        // Explicit //go:wasmimport module provenance
 	wasmImportName string        // Explicit //go:wasmimport name provenance
 	wasmExportName string        // Explicit //go:wasmexport name provenance
+	loc            SrcLoc        // Cache-serializable declaration source location
+	vars           []VarDebug    // Logical Go parameter and local variable debug identities
+	inlSites       []InlSite     // Inlined call-site chains inside this function
 	retSlots       []ssa.ValueID // Explicit entry-block named-result slot pointers
 	blocks         []blockData
 	values         []valueData
@@ -386,6 +389,9 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 		wasmImportMod:  wasmImportMod,
 		wasmImportName: wasmImportName,
 		wasmExportName: wasmExportName,
+		loc:            f.rec.loc,
+		vars:           slices.Clone(f.rec.vars),
+		inlSites:       slices.Clone(f.rec.inlSites),
 		retSlots:       slices.Clone(f.rec.retSlots),
 		blocks:         make([]blockData, len(f.rec.blocks)),
 		values:         cpValues,
@@ -402,6 +408,8 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 			kind:     b.kind,
 			controls: slices.Clone(b.controls),
 			swCases:  slices.Clone(b.swCases),
+			termLoc:  b.termLoc,
+			termInl:  b.termInl,
 		}
 	}
 	return &FuncBuilder{rec: cp}

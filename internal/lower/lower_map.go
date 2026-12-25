@@ -172,7 +172,7 @@ func (fl *funcLowerer) emitMapCall(
 	args ...ssa.ValueID,
 ) ssa.ValueID {
 	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, retT, int64(lir.CCGo), sym, args...)
-	fl.lirFn.Value(callID).SetPos(v.Pos())
+	fl.setValDebug(callID, v)
 	if noUnwind {
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 	}
@@ -489,7 +489,7 @@ func (fl *funcLowerer) lowerMapIterNext(v goir.Value) error {
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isStarted}, []ssa.BlockID{bAdvance, bFirst})
 
 	nextCall := fl.lirFn.AddValue(bAdvance, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.mapiternext", iterPtr)
-	fl.lirFn.Value(nextCall).SetPos(v.Pos())
+	fl.setValDebug(nextCall, v)
 	fl.lirFn.Value(nextCall).AddFlags(lir.FlagNoUnwind)
 	fl.markSafepoint(nextCall, nil)
 	fl.lirFn.SetBlock(bAdvance, lir.BlockPlain, nil, []ssa.BlockID{bCheck})

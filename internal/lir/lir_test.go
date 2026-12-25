@@ -397,8 +397,11 @@ func TestOOPBlockAndValueMutatorsSurviveArenaGrowth(t *testing.T) {
 	phi.SetFlags(FlagLikely)
 	phi.AddFlags(FlagInlined)
 	phi.ClearFlags(FlagLikely)
-	phi.SetPos(42)
+	fIdx := cgu.InternSrcFile("/src/phi.go")
+	phi.SetLoc(SrcLoc{FileIdx: fIdx, Line: 42, Col: 7})
+	phi.SetInlSite(0)
 	bJoin.Set(BlockRet, []ssa.ValueID{phi.ID}, nil)
+	bJoin.SetTermLoc(SrcLoc{FileIdx: fIdx, Line: 43, Col: 2})
 
 	if err := cgu.Verify(); err != nil {
 		t.Fatalf("CGU.Verify failed: %v", err)
@@ -407,8 +410,11 @@ func TestOOPBlockAndValueMutatorsSurviveArenaGrowth(t *testing.T) {
 	if !livePhi.HasFlag(FlagInlined) || livePhi.HasFlag(FlagLikely) {
 		t.Fatalf("expected FlagInlined set and FlagLikely cleared, got %#x", livePhi.Flags)
 	}
-	if livePhi.Pos != 42 || livePhi.Block().BlockID() != bJoin.BlockID() {
-		t.Fatalf("unexpected livePhi metadata: pos=%d block=%s", livePhi.Pos, livePhi.Block())
+	if livePhi.Loc.Line != 42 || livePhi.Loc.FileIdx != fIdx || livePhi.Block().BlockID() != bJoin.BlockID() {
+		t.Fatalf("unexpected livePhi metadata: loc=%+v block=%s", livePhi.Loc, livePhi.Block())
+	}
+	if bJoin.TermLoc().Line != 43 {
+		t.Fatalf("unexpected bJoin TermLoc: %+v", bJoin.TermLoc())
 	}
 	if fn.BlockAt(int(bJoin.BlockID())).Value(0).ID != phi.ID {
 		t.Fatalf("BlockAt/Value lookup mismatch")

@@ -499,13 +499,16 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			}
 		}
 
-		// Filter and remap optional DWARF DebugInfo to functions present in this shard.
+		// Filter and compact optional DWARF DebugInfo (and per-shard SrcFiles/DebugTypes)
+		// to functions present in this shard so shard hashes stay independent of other shards.
 		if cgu.Debug != nil {
-			dbg, err := filterShardDebug(cgu.Debug, sc, sIdx, funcToShard, replicatedFuncBySym, shardNeedHelper[sIdx], tr)
+			dbg, err := filterShardDebug(cgu, sc, sIdx, funcToShard, replicatedFuncBySym, shardNeedHelper[sIdx], tr)
 			if err != nil {
 				return nil, fmt.Errorf("lir: shard %q debug filter failed: %w", sc.ID, err)
 			}
 			sc.Debug = dbg
+		} else {
+			compactShardSrcFiles(cgu, sc)
 		}
 
 		if err := sc.Verify(); err != nil {
@@ -658,6 +661,8 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 			kind:     sb.kind,
 			controls: slices.Clone(sb.controls),
 			swCases:  slices.Clone(sb.swCases),
+			termLoc:  sb.termLoc,
+			termInl:  sb.termInl,
 		}
 	}
 	nf.args = slices.Clone(src.args)
@@ -676,72 +681,12 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 			nf.callSigs[vid] = remapFuncSig(sig, tr)
 		}
 	}
+	if src.DebugMeta != nil {
+		dm := src.DebugMeta.Clone()
+		for i := range dm.Vars {
+			dm.Vars[i].TypeID = tr.remap(dm.Vars[i].TypeID)
+		}
+		nf.DebugMeta = dm
+	}
 	return nf
-}
-
-// filterShardDebug copies the source DebugInfo header (rewriting UnitName to
-// sc.ID) and retains only the subprograms belonging to shard sIdx:
-//   - defined subprograms (IsDefined == true) for ordinary/solo functions are
-//     keyed off funcToShard and emitted exclusively in their owning shard;
-//   - defined subprograms for shard-replicated inline helpers are emitted in
-//     each shard that replicates that helper (needHelper[sym]) and omitted
-//     otherwise;
-//   - defined subprograms matching neither funcToShard nor replicatedFuncBySym
-//     return an error;
-//   - external declaration subprograms (IsDefined == false) are emitted in each
-//     shard whose Funcs contains that declaration.
-//
-// Returns nil when no subprograms are retained (e.g. data-only #data shards) so
-// downstream backends do not emit an empty DWARF compile unit.
-func filterShardDebug(
-	src *DebugInfo,
-	sc *CGU,
-	sIdx int,
-	funcToShard map[string]int,
-	replicatedFuncBySym map[string]*Func,
-	needHelper map[string]bool,
-	tr *typeRemapper,
-) (*DebugInfo, error) {
-	hasFunc := make(map[string]bool, len(sc.Funcs))
-	for _, f := range sc.Funcs {
-		hasFunc[f.Spec.Sym] = true
-	}
-	out := *src
-	out.UnitName = sc.ID
-	out.Subprograms = nil
-
-	for i := range src.Subprograms {
-		sp := &src.Subprograms[i]
-		owner, isOwnedDef := funcToShard[sp.Sym]
-		_, isReplicated := replicatedFuncBySym[sp.Sym]
-		if sp.IsDefined {
-			if isReplicated {
-				if !needHelper[sp.Sym] {
-					continue
-				}
-			} else if !isOwnedDef {
-				return nil, fmt.Errorf("defined debug subprogram %q has no owning shard", sp.Sym)
-			} else if owner != sIdx {
-				continue
-			}
-		} else {
-			if isOwnedDef || isReplicated || !hasFunc[sp.Sym] {
-				continue
-			}
-		}
-		cp := *sp
-		if len(sp.Vars) > 0 {
-			cp.Vars = make([]DebugVar, len(sp.Vars))
-			for vi, dv := range sp.Vars {
-				dv.TypeID = tr.remap(dv.TypeID)
-				cp.Vars[vi] = dv
-			}
-		}
-		cp.InlSites = slices.Clone(sp.InlSites)
-		out.Subprograms = append(out.Subprograms, cp)
-	}
-	if len(out.Subprograms) == 0 {
-		return nil, nil
-	}
-	return &out, nil
 }

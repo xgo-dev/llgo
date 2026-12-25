@@ -18,6 +18,7 @@ type extGenericDecl struct {
 
 type extGenericUnit struct {
 	pkgPath string
+	fset    *token.FileSet
 	info    *gotypes.Info
 	decls   map[string]extGenericDecl
 }
@@ -141,18 +142,18 @@ func genericDeclKey(fn *gotypes.Func) string {
 	return "func:" + orig.Name()
 }
 
-func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Func, *ast.FuncDecl, *gotypes.Info, bool) {
+func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Func, *ast.FuncDecl, *gotypes.Info, *token.FileSet, bool) {
 	if orig == nil || orig.Pkg() == nil {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	pkgPath := orig.Pkg().Path()
 	if pkgPath == "" {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	unit, ok := b.extGenericUnits[pkgPath]
 	if !ok {
 		if b.extGenericFailed[pkgPath] {
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		var gp *types.GenericPackage
 		if b.cfg.GenericSourceProvider != nil {
@@ -167,7 +168,7 @@ func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Fu
 		}
 		if gp == nil {
 			b.extGenericFailed[pkgPath] = true
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		loaded, err := b.loadExternalGenericUnit(gp)
 		if err != nil {
@@ -175,16 +176,16 @@ func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Fu
 			if b.extGenericErr == nil {
 				b.extGenericErr = err
 			}
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		unit = loaded
 		b.extGenericUnits[pkgPath] = unit
 	}
 	ed, found := unit.decls[genericDeclKey(orig)]
 	if !found || ed.decl == nil || ed.decl.Body == nil {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, false
 	}
-	return ed.fn, ed.decl, unit.info, true
+	return ed.fn, ed.decl, unit.info, unit.fset, true
 }
 
 func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGenericUnit, error) {
@@ -227,6 +228,7 @@ func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGene
 	}
 	return &extGenericUnit{
 		pkgPath: gp.PkgPath,
+		fset:    fset,
 		info:    info,
 		decls:   decls,
 	}, nil
@@ -242,10 +244,10 @@ func (b *pkgBuilder) enqueueGenericFuncOrExternal(orig *gotypes.Func, targs []go
 		}
 	}
 	if decl := b.genericDecls[orig]; decl != nil {
-		return b.enqueueGenericInst(orig, decl, nil, targs, sig, true), true
+		return b.enqueueGenericInst(orig, decl, nil, nil, targs, sig, true), true
 	}
-	if extFn, extDecl, extInfo, ok := b.resolveExternalGenericDecl(orig); ok {
-		return b.enqueueGenericInst(extFn, extDecl, extInfo, targs, sig, true), true
+	if extFn, extDecl, extInfo, extFSet, ok := b.resolveExternalGenericDecl(orig); ok {
+		return b.enqueueGenericInst(extFn, extDecl, extInfo, extFSet, targs, sig, true), true
 	}
 	return b.instantiatedFuncSym(orig, targs), false
 }
@@ -254,6 +256,7 @@ func (b *pkgBuilder) enqueueGenericInst(
 	orig *gotypes.Func,
 	decl *ast.FuncDecl,
 	info *gotypes.Info,
+	fset *token.FileSet,
 	targs []gotypes.Type,
 	sig *gotypes.Signature,
 	linkOnce bool,
@@ -266,6 +269,7 @@ func (b *pkgBuilder) enqueueGenericInst(
 			origFunc: orig,
 			decl:     decl,
 			info:     info,
+			fset:     fset,
 			typeArgs: slices.Clone(targs),
 			sig:      sig,
 			linkOnce: linkOnce,

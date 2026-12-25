@@ -1,6 +1,10 @@
 package lir
 
-import "math"
+import (
+	"math"
+	stdpath "path"
+	"strings"
+)
 
 type Reloc struct {
 	Offset int64
@@ -39,13 +43,16 @@ func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 // Stage 7 CGU sharder), validated with Verify() before handoff, and treated as
 // strictly read-only after handoff (no mutation by downstream consumers).
 type CGU struct {
-	ID       string
-	AddrSize int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
-	Hash     [32]byte
-	types    []physTypeRecord
-	Globals  []Global
-	Funcs    []*Func
-	Debug    *DebugInfo // Optional target-aware DWARF metadata attached by internal/dwarfgen
+	ID           string
+	AddrSize     int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
+	Hash         [32]byte
+	types        []physTypeRecord
+	Globals      []Global
+	Funcs        []*Func
+	SrcFiles     []string // 1-based interned source file paths (index i => FileIdx i+1)
+	srcFileIndex map[string]uint32
+	DebugTypes   []DebugType // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
+	Debug        *DebugInfo  // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width
@@ -185,4 +192,51 @@ func (c *CGU) Func(sym string) *Func {
 		}
 	}
 	return nil
+}
+
+// InternSrcFile deduplicates path into c.SrcFiles and returns its 1-based
+// FileIdx (or 0 for an empty path).
+func (c *CGU) InternSrcFile(path string) uint32 {
+	if path == "" {
+		return 0
+	}
+	clean := stdpath.Clean(strings.ReplaceAll(path, "\\", "/"))
+	if c.srcFileIndex == nil {
+		c.srcFileIndex = make(map[string]uint32, len(c.SrcFiles)+8)
+		for i, existing := range c.SrcFiles {
+			if _, ok := c.srcFileIndex[existing]; !ok {
+				c.srcFileIndex[existing] = uint32(i + 1)
+			}
+		}
+	}
+	if id, ok := c.srcFileIndex[clean]; ok {
+		return id
+	}
+	id := uint32(len(c.SrcFiles) + 1)
+	c.SrcFiles = append(c.SrcFiles, clean)
+	c.srcFileIndex[clean] = id
+	return id
+}
+
+// SrcFile returns the interned source path for 1-based idx, or "".
+func (c *CGU) SrcFile(idx uint32) string {
+	if c == nil || idx == 0 || uint64(idx) > uint64(len(c.SrcFiles)) {
+		return ""
+	}
+	return c.SrcFiles[idx-1]
+}
+
+// AddDebugType appends dt to c.DebugTypes and returns its 1-based DebugTypeID.
+func (c *CGU) AddDebugType(dt DebugType) DebugTypeID {
+	c.DebugTypes = append(c.DebugTypes, dt)
+	return DebugTypeID(len(c.DebugTypes))
+}
+
+// SetDebugType updates an already-allocated DebugType slot (used to break
+// cycles when lowering recursive struct types).
+func (c *CGU) SetDebugType(id DebugTypeID, dt DebugType) {
+	if id == 0 || uint64(id) > uint64(len(c.DebugTypes)) {
+		panic("lir: CGU.SetDebugType DebugTypeID out of range")
+	}
+	c.DebugTypes[id-1] = dt
 }

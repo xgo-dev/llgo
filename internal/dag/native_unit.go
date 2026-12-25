@@ -48,6 +48,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	node *packages.GraphNode,
 	cm *cgoPkgMeta,
 	overlay map[string][]byte,
+	debugInfo bool,
 ) ([]ArtifactRef, error) {
 	if node == nil || node.IsStd() || node.Scope() != directive.ScopeUser {
 		return nil, nil
@@ -106,8 +107,9 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 			return nil, fmt.Errorf("dag: read native source %s: %w", srcPath, err)
 		}
 		h := sha256.New()
-		writeLenStr(h, "llgo-native-unit-v2")
+		writeLenStr(h, "llgo-native-unit-v3")
 		writeLenStr(h, clangPath)
+		h.Write([]byte{boolByte(debugInfo)})
 		if native != nil {
 			fp := native.Fingerprint()
 			h.Write(fp[:])
@@ -161,7 +163,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 				extra = append(extra, cm.cppFlags...)
 				extra = append(extra, cm.cFlags...)
 			}
-			return compileNativeUnitToObject(ctx, clangPath, spec, native, localSrc, extra, workDir, out)
+			return compileNativeUnitToObject(ctx, clangPath, spec, native, localSrc, extra, debugInfo, workDir, out)
 		})
 		if err != nil {
 			return nil, err
@@ -178,11 +180,15 @@ func compileNativeUnitToObject(
 	native *toolchain.NativeToolchain,
 	srcPath string,
 	extraFlags []string,
+	debugInfo bool,
 	workDir string,
 	out io.Writer,
 ) error {
 	objPath := filepath.Join(workDir, filepath.Base(srcPath)+".o")
 	args := []string{"-O2", "-c", "-o", objPath}
+	if debugInfo {
+		args = append(args, "-g")
+	}
 	if spec != nil && spec.UsesDwarfEH() {
 		// Emit unwind tables so Go panics raised in C callbacks cleanly unwind
 		// through native C frames back to outer Go recover() handlers.

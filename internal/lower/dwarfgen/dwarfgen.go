@@ -1,11 +1,12 @@
 // Package dwarfgen attaches DWARF variable, coroutine frame (DW_OP_plus_uconst),
 // and inlined-call debug metadata to Layer-2 LIR units
-// (mirroring cmd/compile/internal/dwarfgen).
+// (mirroring cmd/compile/internal/dwarfgen) using cache-serializable source
+// locations with zero token.FileSet dependence.
 package dwarfgen
 
 import (
 	"fmt"
-	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -15,7 +16,6 @@ import (
 // Options configures DWARF debug generation for native, Wasm, and embedded targets.
 type Options struct {
 	Target     *target.Spec
-	FSet       *token.FileSet // Resolves lir.Value.Pos token.Pos values to 1-based source line numbers
 	SplitDWARF bool
 }
 
@@ -42,6 +42,8 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		AddrSize:     cgu.AddrSize,
 		DWARFVersion: 5,
 		SplitDWARF:   opts.SplitDWARF,
+		Files:        slices.Clone(cgu.SrcFiles),
+		Types:        slices.Clone(cgu.DebugTypes),
 		Subprograms:  make([]lir.DebugSubprogram, 0, len(cgu.Funcs)),
 	}
 	if opts.Target != nil {
@@ -61,7 +63,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		if fn == nil {
 			return fmt.Errorf("dwarfgen: nil lir.Func in CGU %q", cgu.ID)
 		}
-		sp := buildSubprogram(cgu, fn, opts.FSet)
+		sp := buildSubprogram(cgu, fn)
 		di.Subprograms = append(di.Subprograms, sp)
 	}
 
@@ -69,35 +71,91 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	return nil
 }
 
-func resolvePos(fset *token.FileSet, pos token.Pos) (file string, line uint32) {
-	if fset == nil || !pos.IsValid() {
-		return "", 0
-	}
-	p := fset.Position(pos)
-	if p.Line <= 0 {
-		return "", 0
-	}
-	return p.Filename, uint32(p.Line)
-}
-
-func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugSubprogram {
+func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 	sym := fn.Spec.Sym
 	usesCoroFrame := strings.HasSuffix(sym, "$coro") || strings.HasSuffix(sym, "$resume") || strings.HasSuffix(sym, "$rescoro")
 	sp := lir.DebugSubprogram{
 		Sym:           sym,
+		Name:          sym,
 		LinkageName:   sym,
 		IsDefined:     fn.NumBlocks() > 0,
 		UsesCoroFrame: usesCoroFrame,
 	}
 	if fn.NumBlocks() == 0 {
+		if dm := fn.DebugMeta; dm != nil {
+			if dm.Name != "" {
+				sp.Name = dm.Name
+			}
+			sp.IsArtificial = dm.IsGlue
+			sp.Loc = dm.Loc
+			sp.Line = dm.Loc.Line
+			sp.RetDebugType = dm.RetDebugType
+		}
 		return sp
 	}
 
-	// Track the coroutine frame pointer parameter when lowering $coro/$resume/$rescoro
-	// bodies so field accesses emit DW_OP_plus_uconst coroutine-frame variable locations.
+	if dm := fn.DebugMeta; dm != nil {
+		if dm.Name != "" {
+			sp.Name = dm.Name
+		}
+		sp.IsArtificial = dm.IsGlue
+		sp.Loc = dm.Loc
+		sp.Line = dm.Loc.Line
+		sp.RetDebugType = dm.RetDebugType
+		if len(dm.InlSites) > 0 {
+			sp.InlSites = make([]lir.DebugInlSite, len(dm.InlSites))
+			for i, inl := range dm.InlSites {
+				if inl.Line == 0 && inl.CallLoc.Line != 0 {
+					inl.Line = inl.CallLoc.Line
+				}
+				sp.InlSites[i] = inl
+			}
+		}
+		for _, vm := range dm.Vars {
+			if vm.Name == "" || !cgu.ValidTypeID(vm.TypeID) {
+				continue
+			}
+			switch vm.LocKind {
+			case lir.DebugLocValue:
+				if vm.ValueID == lir.NoValue && vm.ArgIdx == 0 {
+					continue
+				}
+				if vm.ValueID != lir.NoValue && uint64(vm.ValueID) >= uint64(fn.NumValues()) {
+					continue
+				}
+			case lir.DebugLocAddr:
+				if vm.ValueID == lir.NoValue || uint64(vm.ValueID) >= uint64(fn.NumValues()) ||
+					fn.Value(vm.ValueID).Type().Kind() != lir.PhysPtr {
+					continue
+				}
+			case lir.DebugLocCoroFrame:
+				if vm.Offset < 0 {
+					continue
+				}
+			default:
+				continue
+			}
+			sp.Vars = append(sp.Vars, lir.DebugVar{
+				Name:      vm.Name,
+				TypeID:    vm.TypeID,
+				DebugType: vm.DebugType,
+				ArgIdx:    vm.ArgIdx,
+				Loc:       vm.Loc,
+				LocKind:   vm.LocKind,
+				ValueID:   vm.ValueID,
+				Offset:    vm.Offset,
+			})
+		}
+		if usesCoroFrame {
+			appendCoroFrameVars(fn, &sp)
+		}
+		return sp
+	}
+
+	// Fallback path for hand-crafted LIR (unit tests or synthetic helpers
+	// without Stage 6 FuncDebugMeta): never guesses native stack offsets and
+	// excludes hidden ParamSRet from logical user ArgIdx numbering.
 	var coroFrameVal lir.ValueID
-	var stackOff int64
-	var spFile string
 	seenCoroSlot := make(map[int64]bool)
 
 	for bi := range fn.NumBlocks() {
@@ -105,19 +163,18 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugS
 		for vi := range blk.NumValues() {
 			v := blk.Value(vi)
 			vid := v.ID
-			if file, line := resolvePos(fset, v.Pos); line > 0 {
-				if sp.Line == 0 {
-					spFile = file
-					sp.Line = line
-				} else if file == spFile && line < sp.Line {
-					sp.Line = line
+			if v.Loc.IsValid() {
+				if !sp.Loc.IsValid() {
+					sp.Loc = v.Loc
+					sp.Line = v.Loc.Line
+				} else if v.Loc.FileIdx == sp.Loc.FileIdx && v.Loc.Line < sp.Loc.Line {
+					sp.Loc = v.Loc
+					sp.Line = v.Loc.Line
 				}
 			}
 
 			switch v.Op {
 			case lir.OpParam:
-				// Hidden ParamSRet is synthetic return storage and must never
-				// occupy a user source parameter index (ArgIdx).
 				physIdx := int(v.AuxInt)
 				if physIdx >= 0 && physIdx < len(fn.Spec.Sig.Params) && fn.Spec.Sig.Params[physIdx].IsSRet() {
 					continue
@@ -145,28 +202,23 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugS
 					Name:    name,
 					TypeID:  varTypeID,
 					ArgIdx:  int32(logicalIdx + 1),
+					Loc:     v.Loc,
 					LocKind: lir.DebugLocValue,
 					ValueID: vid,
 				})
 
 			case lir.OpStackAlloc:
-				if v.AuxInt <= 0 {
+				if v.AuxInt <= 0 || v.AuxSym == "" {
 					continue
 				}
-				align := max(cgu.AddrSize, 1)
-				stackOff = (stackOff + align - 1) &^ (align - 1)
-				name := v.AuxSym
-				if name == "" {
-					name = fmt.Sprintf("local_%d", vid)
-				}
 				sp.Vars = append(sp.Vars, lir.DebugVar{
-					Name:    name,
+					Name:    v.AuxSym,
 					TypeID:  v.TypeID,
 					ArgIdx:  0,
-					LocKind: lir.DebugLocStack,
-					Offset:  stackOff,
+					Loc:     v.Loc,
+					LocKind: lir.DebugLocAddr,
+					ValueID: vid,
 				})
-				stackOff += v.AuxInt
 
 			case lir.OpFieldPtr:
 				if usesCoroFrame && coroFrameVal != lir.NoValue && v.NumArgs() == 1 && v.ArgID(0) == coroFrameVal && v.AuxInt >= 0 {
@@ -188,16 +240,60 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugS
 
 			case lir.OpCall, lir.OpCallIndirect:
 				if v.HasFlag(lir.FlagInlined) && v.AuxSym != "" {
-					_, inlLine := resolvePos(fset, v.Pos)
 					sp.InlSites = append(sp.InlSites, lir.DebugInlSite{
 						CalleeSym: v.AuxSym,
+						CallLoc:   v.Loc,
+						Parent:    -1,
 						CallVal:   vid,
-						Line:      inlLine,
+						Line:      v.Loc.Line,
 					})
 				}
 			}
 		}
 	}
-	sp.FrameSize = stackOff
 	return sp
+}
+
+func appendCoroFrameVars(fn *lir.Func, sp *lir.DebugSubprogram) {
+	var coroFrameVal lir.ValueID
+	b0 := fn.BlockAt(0)
+	for vi := range b0.NumValues() {
+		v := b0.Value(vi)
+		if v.Op == lir.OpParam && (v.AuxSym == "frame" || v.AuxInt == 1) {
+			coroFrameVal = v.ID
+			break
+		}
+	}
+	if coroFrameVal == lir.NoValue {
+		return
+	}
+	seenCoroSlot := make(map[int64]bool)
+	for _, dv := range sp.Vars {
+		if dv.LocKind == lir.DebugLocCoroFrame {
+			seenCoroSlot[dv.Offset] = true
+		}
+	}
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpFieldPtr && v.NumArgs() == 1 && v.ArgID(0) == coroFrameVal && v.AuxInt >= 0 {
+				if seenCoroSlot[v.AuxInt] {
+					continue
+				}
+				seenCoroSlot[v.AuxInt] = true
+				name := v.AuxSym
+				if name == "" {
+					name = fmt.Sprintf("coro_slot_%d", v.AuxInt)
+				}
+				sp.Vars = append(sp.Vars, lir.DebugVar{
+					Name:    name,
+					TypeID:  v.TypeID,
+					ArgIdx:  0,
+					LocKind: lir.DebugLocCoroFrame,
+					Offset:  v.AuxInt,
+				})
+			}
+		}
+	}
 }

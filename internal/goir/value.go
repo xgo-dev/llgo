@@ -2,7 +2,6 @@ package goir
 
 import (
 	"fmt"
-	"go/token"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -20,7 +19,8 @@ type valueData struct {
 	auxInt  int64
 	auxSym  SymID
 	auxType TypeID
-	pos     token.Pos
+	loc     SrcLoc
+	inlSite int32 // 1-based index into funcData.inlSites (0 = not inlined)
 }
 
 // Value is a value handle to one arena-allocated SSA instruction inside a Func
@@ -72,7 +72,6 @@ func (v Value) AuxTypeHandle() (Type, bool) {
 	}
 	return v.fn.pkg.Type(id), true
 }
-func (v Value) Pos() token.Pos   { return v.rec().pos }
 func (v Value) IsPure() bool     { return v.rec().mem == ssa.NoValue }
 func (v Value) IsMemory() bool   { return v.Valid() && v.Type().IsMemory() }
 func (v Value) IsNoScan() bool   { return v.HasFlag(FlagNoScan) }

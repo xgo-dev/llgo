@@ -33,6 +33,8 @@ type blockData struct {
 	kind     BlockKind
 	controls []ssa.ValueID
 	swCases  []int64
+	termLoc  SrcLoc
+	termInl  int32
 }
 
 // Block is a value handle to one basic block in a Func or open FuncBuilder,

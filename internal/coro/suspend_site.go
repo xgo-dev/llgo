@@ -243,6 +243,7 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			return err
 		}
 		e.fb.SetBlock(blk, goir.Exit(payload))
+		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
 		return nil
 	case goir.BlockUnreachable:
 		e.fb.SetBlock(blk, goir.Unreachable())
@@ -281,6 +282,7 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			}
 		}
 		e.fb.SetBlock(blk, spec)
+		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
 		return nil
 	}
 }
@@ -348,6 +350,7 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 	if nRes == 0 {
 		cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
 		e.fb.SetBlock(blk, goir.Ret(cDone))
+		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
 		return nil
 	}
 
@@ -393,6 +396,7 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
 	cDone := e.fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))
 	e.fb.SetBlock(bDone, goir.Ret(cDone))
+	e.fb.SetBlockLoc(bDone, ob.TermLoc(), ob.TermInlSite())
 	return nil
 }
 

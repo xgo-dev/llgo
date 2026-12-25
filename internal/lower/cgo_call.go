@@ -154,7 +154,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		} else {
 			cid = fl.lirFn.AddValue(blk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
 		}
-		fl.lirFn.Value(cid).SetPos(v.Pos())
+		fl.setValDebug(cid, v)
 		if ls.needsCallSig() || isIndirect {
 			fl.lirFn.SetCallSig(cid, ls.sig)
 		}
@@ -338,7 +338,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 
 	// Cold path: out-of-line $cfence wrapper handles setjmp fence & cState exit internally.
 	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, int64(lir.CCGo), cfenceSym, coldArgs...)
-	fl.lirFn.Value(coldCallID).SetPos(v.Pos())
+	fl.setValDebug(coldCallID, v)
 	fl.markSafepoint(coldCallID, keepAlives)
 
 	bColdNorm := fl.lirFn.AddBlock()

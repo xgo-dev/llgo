@@ -163,7 +163,8 @@ type pendingInst struct {
 	sym      string
 	origFunc *gotypes.Func
 	decl     *ast.FuncDecl
-	info     *gotypes.Info // nil => b.info (same-package generic)
+	info     *gotypes.Info  // nil => b.info (same-package generic)
+	fset     *token.FileSet // nil => b.fset (same-package generic)
 	typeArgs []gotypes.Type
 	sig      *gotypes.Signature
 	linkOnce bool

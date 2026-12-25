@@ -45,8 +45,6 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	}
 
 	if opts.DebugInfo {
-		// Note: currently passes -g to clang only; !dbg / DI metadata emission in
-		// textual IR is a no-op until dwarfgen metadata is wired into the emitter.
 		args = append(args, "-g")
 	}
 	if opts.Race {

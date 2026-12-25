@@ -263,9 +263,10 @@ func (e *emitter) emitCABIPrologue(fs *funcState) error {
 	t := fs.cabiPlan.Target
 	sig := fs.fn.Spec.Sig
 	for _, pp := range fs.cabiPlan.Params {
+		skipLoad := fs.dbg != nil && fs.dbg.skipCABIParamLoad[pp.LIRParamIdx]
 		switch pp.Kind {
 		case cabi.PassByVal, cabi.PassIndirect:
-			if pp.IsLIRPtr {
+			if pp.IsLIRPtr || skipLoad {
 				continue
 			}
 			lirTyID := sig.Params[pp.LIRParamIdx].TypeID
@@ -289,19 +290,61 @@ func (e *emitter) emitCABIPrologue(fs *funcState) error {
 			_, bufAl := cabi.CoerceBufferLayout(t, pp.Size, pp.Align, pp.CoerceTypes, pp.CoerceOffsets)
 			for ci, ct := range pp.CoerceTypes {
 				off := pp.CoerceOffsets[ci]
+				llvmIdx := pp.LLVMStart + ci
+				if fs.dbg != nil && ct.Kind == cabi.CoerceArray && ct.Count > 1 {
+					// Store element-wise when emitting debug info so the extracted
+					// scalar pieces have real executable uses and survive LLVM -O2 DCE
+					// for DW_OP_LLVM_fragment dbg.value tracking.
+					elemCT := cabi.CoerceType{Kind: ct.Elem}
+					elemTy := elemCT.LLVMString()
+					elemSz := elemCT.Size(e.rt.addrSize)
+					elemAl := elemCT.Align(t)
+					arrTy := ct.LLVMString()
+					elems := make([]string, ct.Count)
+					for ei := int64(0); ei < ct.Count; ei++ {
+						tmp := fs.nextTmp("cabi.ae")
+						e.out.WriteString("  ")
+						e.out.WriteString(tmp)
+						e.out.WriteString(" = extractvalue ")
+						e.out.WriteString(arrTy)
+						e.out.WriteString(" %p")
+						e.out.WriteString(strconv.Itoa(llvmIdx))
+						e.out.WriteString(", ")
+						e.out.WriteString(strconv.FormatInt(ei, 10))
+						e.out.WriteByte('\n')
+						eOff := off + ei*elemSz
+						p := e.emitCABIByteGEP(fs, slot, eOff)
+						al := cabi.OffsetSafeAlign(bufAl, eOff, elemAl)
+						e.out.WriteString("  store ")
+						e.out.WriteString(elemTy)
+						e.out.WriteByte(' ')
+						e.out.WriteString(tmp)
+						e.out.WriteString(", ptr ")
+						e.out.WriteString(p)
+						e.out.WriteString(", align ")
+						e.out.WriteString(strconv.FormatInt(al, 10))
+						e.out.WriteByte('\n')
+						elems[ei] = tmp
+					}
+					if fs.cabiArrayElems == nil {
+						fs.cabiArrayElems = make(map[int][]string)
+					}
+					fs.cabiArrayElems[llvmIdx] = elems
+					continue
+				}
 				p := e.emitCABIByteGEP(fs, slot, off)
 				al := cabi.OffsetSafeAlign(bufAl, off, ct.Align(t))
 				e.out.WriteString("  store ")
 				e.out.WriteString(ct.LLVMString())
 				e.out.WriteString(" %p")
-				e.out.WriteString(strconv.Itoa(pp.LLVMStart + ci))
+				e.out.WriteString(strconv.Itoa(llvmIdx))
 				e.out.WriteString(", ptr ")
 				e.out.WriteString(p)
 				e.out.WriteString(", align ")
 				e.out.WriteString(strconv.FormatInt(al, 10))
 				e.out.WriteByte('\n')
 			}
-			if !pp.IsLIRPtr {
+			if !pp.IsLIRPtr && !skipLoad {
 				lirTyID := sig.Params[pp.LIRParamIdx].TypeID
 				lirTyStr, err := e.llvmType(lirTyID)
 				if err != nil {

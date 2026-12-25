@@ -28,7 +28,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			return err
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpPhi, physT, 0, "")
-		fl.lirFn.Value(lid).SetPos(v.Pos())
+		fl.setValDebug(lid, v)
 		fl.valMap[v.ID()] = lid
 		fl.pendingPhis = append(fl.pendingPhis, pendingPhi{goirPhi: v, lirPhi: lid, toGB: v.BlockID()})
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
@@ -164,7 +164,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
 			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
 		}
-		fl.lirFn.Value(callID).SetPos(v.Pos())
+		fl.setValDebug(callID, v)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, nil)
 		resTypes := fl.dataResultTypes(v)
@@ -198,7 +198,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			return nil
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
-		fl.lirFn.Value(lid).SetPos(v.Pos())
+		fl.setValDebug(lid, v)
 		if elemT.HasPointers() {
 			fl.registerGCRoot(lid, elemT.ID())
 		}
@@ -384,7 +384,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkBounds", idxW, lenW)
-		fl.finishPanicBlock(bTrap, pCall, v.Pos())
+		fl.finishPanicBlock(bTrap, pCall, v)
 		fl.curBlk = bOK
 		return nil
 
@@ -405,7 +405,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
-			fl.finishPanicBlock(bTrap, pCall, v.Pos())
+			fl.finishPanicBlock(bTrap, pCall, v)
 			fl.curBlk = bOK
 			return nil
 		}
@@ -416,12 +416,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
 			pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, args[0], args[1])
-			fl.finishPanicBlock(bTrap, pCall, v.Pos())
+			fl.finishPanicBlock(bTrap, pCall, v)
 			fl.curBlk = bOK
 			return nil
 		}
 		pCall := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
-		fl.lirFn.Value(pCall).SetPos(v.Pos())
+		fl.setValDebug(pCall, v)
 		if fl.hasDefer {
 			fl.markSafepoint(pCall, nil)
 		}
@@ -441,7 +441,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
 		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", nilPtr)
-		fl.finishPanicBlock(bTrap, pCall, v.Pos())
+		fl.finishPanicBlock(bTrap, pCall, v)
 		fl.curBlk = bOK
 		return nil
 

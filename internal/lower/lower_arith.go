@@ -1,8 +1,6 @@
 package lower
 
 import (
-	"go/token"
-
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -177,8 +175,8 @@ func maskConst(val int64, width int64) uint64 {
 	return uint64(val) & ((uint64(1) << uint(width)) - 1)
 }
 
-func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, pos token.Pos) {
-	fl.lirFn.Value(pCall).SetPos(pos)
+func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, src goir.Value) {
+	fl.setValDebug(pCall, src)
 	if fl.hasDefer {
 		fl.markSafepoint(pCall, nil)
 		bNorm := fl.lirFn.AddBlock()
@@ -194,13 +192,13 @@ func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, p
 	}
 }
 
-func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, pos token.Pos) {
+func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, src goir.Value) {
 	bPanic := fl.lirFn.AddBlock()
 	bCont := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bPanic, bCont})
 
 	pCall := fl.lirFn.AddValue(bPanic, lir.OpCall, fl.tl.voidT, 0, sym)
-	fl.finishPanicBlock(bPanic, pCall, pos)
+	fl.finishPanicBlock(bPanic, pCall, src)
 	fl.curBlk = bCont
 }
 
@@ -223,7 +221,7 @@ func (fl *funcLowerer) lowerIntDivRem(v goir.Value, physT lir.TypeID, x, y ssa.V
 	if !yIsConst || yUnsigned == 0 {
 		zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
 		isZero := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", y, zero)
-		fl.emitPanicGuard(isZero, "runtime.panicdivide", v.Pos())
+		fl.emitPanicGuard(isZero, "runtime.panicdivide", v)
 	}
 
 	if !isSigned {
@@ -284,7 +282,7 @@ func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.Va
 			sAmt := signExtendConst(amt, yw)
 			if sAmt < 0 {
 				always := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-				fl.emitPanicGuard(always, "runtime.panicshift", v.Pos())
+				fl.emitPanicGuard(always, "runtime.panicshift", v)
 				return fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
 			}
 			overshift = sAmt >= w
@@ -316,7 +314,7 @@ func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.Va
 	if ySigned {
 		zeroY := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, yPhys, 0, "")
 		isNeg := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSLT, "", y, zeroY)
-		fl.emitPanicGuard(isNeg, "runtime.panicshift", v.Pos())
+		fl.emitPanicGuard(isNeg, "runtime.panicshift", v)
 	}
 
 	// Compare unsigned y < W at max(W, yW) width BEFORE truncation.
@@ -495,7 +493,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicSliceConvert", bLen, need)
-			fl.finishPanicBlock(bTrap, chk, v.Pos())
+			fl.finishPanicBlock(bTrap, chk, v)
 			fl.curBlk = bOK
 		}
 		fl.registerBaseOf(bPtr, src)
@@ -512,7 +510,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicSliceConvert", bLen, need)
-			fl.finishPanicBlock(bTrap, chk, v.Pos())
+			fl.finishPanicBlock(bTrap, chk, v)
 			fl.curBlk = bOK
 		}
 		if dstT.Size() == 0 {

@@ -13,6 +13,7 @@ type funcState struct {
 	cabiPlan         *cabi.Plan
 	cabiCallPlans    map[int]*cabi.Plan
 	cabiAllocas      []cabiAlloca
+	cabiArrayElems   map[int][]string
 	invokeSplitLabel map[int]string
 	invokeSplitNorm  map[int]int
 	curBlockIdx      int
@@ -25,6 +26,7 @@ type funcState struct {
 	hasEH            bool
 	personality      string
 	tmpCounter       int
+	dbg              *funcDebugState
 }
 
 func (fs *funcState) nextTmp(prefix string) string {
@@ -140,6 +142,10 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.registerPersonality(fs.personality)
 		e.out.WriteString(" personality ptr ")
 		e.out.WriteString(quoteSym(fs.personality))
+	}
+	if fs.dbg != nil {
+		e.out.WriteString(" !dbg !")
+		e.out.WriteString(strconv.Itoa(fs.dbg.spID))
 	}
 	e.out.WriteString(" {\n")
 
@@ -338,6 +344,9 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 	if fs.hasEH && fs.personality == "" {
 		fs.personality = e.rt.defaultPersonality
 	}
+	if err := e.prepareFuncDebug(fs); err != nil {
+		return nil, err
+	}
 	return fs, nil
 }
 
@@ -347,6 +356,7 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 	e.out.WriteString(":\n")
 
 	// 1. Emit all OpPhi instructions strictly at block start.
+	var phiVals []*lir.Value
 	for vi := 0; vi < b.NumValues(); vi++ {
 		v := fs.fn.Value(b.ValueID(vi))
 		if v.Op != lir.OpPhi || fs.isInlineVal[int(v.ID)] {
@@ -355,15 +365,33 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 		if err := e.emitPhi(fs, b, v); err != nil {
 			return err
 		}
+		if fs.dbg != nil {
+			phiVals = append(phiVals, v)
+		}
+	}
+	for _, pv := range phiVals {
+		if err := e.emitPostDefDebug(fs, pv); err != nil {
+			return err
+		}
 	}
 
-	// 2. Emit hoisted static stack allocations and C ABI entry unmarshaling.
+	// 2. Emit hoisted static stack allocations, C ABI entry unmarshaling, and debug prologue.
 	if bi == 0 {
 		for _, alloc := range fs.hoistedAllocas {
 			e.emitStackAlloc(fs, alloc)
 		}
 		e.emitCABIAllocas(fs)
-		if err := e.emitCABIPrologue(fs); err != nil {
+		e.emitDebugAllocas(fs)
+		prolLoc := -1
+		if fs.dbg != nil {
+			prolLoc = fs.dbg.line0LocID
+		}
+		if err := e.emitWithDbgLoc(prolLoc, func() error {
+			return e.emitCABIPrologue(fs)
+		}); err != nil {
+			return err
+		}
+		if err := e.emitDebugPrologue(fs); err != nil {
 			return err
 		}
 	}
@@ -376,9 +404,31 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 		if v.Op == lir.OpPhi || fs.isInlineVal[idx] || fs.isHoistedAlloca[idx] || fs.isInvokeCtrl[idx] {
 			continue
 		}
-		term, err := e.emitInst(fs, v)
+		locID := e.debugLocForValue(fs, v)
+		var restore func()
+		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 && v.NumArgs() > 0 {
+			argIDs := make([]int, v.NumArgs())
+			for ai := 0; ai < v.NumArgs(); ai++ {
+				argIDs[ai] = int(v.ArgID(ai))
+			}
+			restore = e.reloadHomedParamArgs(fs, argIDs, locID)
+		}
+		var term bool
+		err := e.emitWithDbgLoc(locID, func() error {
+			var ierr error
+			term, ierr = e.emitInst(fs, v)
+			return ierr
+		})
+		if restore != nil {
+			restore()
+		}
 		if err != nil {
 			return err
+		}
+		if !term {
+			if err := e.emitPostDefDebug(fs, v); err != nil {
+				return err
+			}
 		}
 		if term {
 			terminated = true
@@ -388,7 +438,34 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 
 	// 4. Emit block terminator unless already terminated (e.g. OpResume).
 	if !terminated {
-		if err := e.emitTerminator(fs, b); err != nil {
+		termLoc := e.debugLocForBlock(fs, b)
+		if fs.dbg != nil {
+			e.emitPhiParamReloadsForBlock(fs, bi, termLoc)
+		}
+		var restore func()
+		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 {
+			var argIDs []int
+			if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
+				cv := fs.fn.Value(b.Control(0))
+				argIDs = make([]int, cv.NumArgs())
+				for ai := 0; ai < cv.NumArgs(); ai++ {
+					argIDs[ai] = int(cv.ArgID(ai))
+				}
+			} else if b.NumControls() > 0 {
+				argIDs = make([]int, b.NumControls())
+				for ci := 0; ci < b.NumControls(); ci++ {
+					argIDs[ci] = int(b.Control(ci))
+				}
+			}
+			restore = e.reloadHomedParamArgs(fs, argIDs, termLoc)
+		}
+		err := e.emitWithDbgLoc(termLoc, func() error {
+			return e.emitTerminator(fs, b)
+		})
+		if restore != nil {
+			restore()
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -410,10 +487,17 @@ func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
 			e.out.WriteString(", ")
 		}
 		arg := v.Arg(k)
-		e.out.WriteString("[ ")
-		e.out.WriteString(fs.valExpr[int(arg.ID)])
-		e.out.WriteString(", %")
 		pred := int(b.Pred(k))
+		argExpr := fs.valExpr[int(arg.ID)]
+		if fs.dbg != nil && len(fs.dbg.phiReloadName) > 0 {
+			key := (uint64(uint32(pred)) << 32) | uint64(uint32(arg.ID))
+			if name, ok := fs.dbg.phiReloadName[key]; ok {
+				argExpr = name
+			}
+		}
+		e.out.WriteString("[ ")
+		e.out.WriteString(argExpr)
+		e.out.WriteString(", %")
 		if split := fs.invokeSplitLabel[pred]; split != "" && fs.invokeSplitNorm[pred] == fs.curBlockIdx {
 			e.out.WriteString(split)
 		} else {

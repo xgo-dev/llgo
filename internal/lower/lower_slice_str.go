@@ -37,7 +37,7 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 		} else {
 			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT))
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeslice", rttiPtr, lenVal, capVal)
-			fl.lirFn.Value(ptrVal).SetPos(v.Pos())
+			fl.setValDebug(ptrVal, v)
 			fl.markSafepoint(ptrVal, nil)
 			fl.wrapDeferInvokeIfNeeded(ptrVal)
 		}
@@ -311,7 +311,7 @@ func (fl *funcLowerer) emitGrowSliceCall(
 	oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr ssa.ValueID,
 ) (grownPtr, grownCap ssa.ValueID) {
 	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr)
-	fl.lirFn.Value(grownPtr).SetPos(v.Pos())
+	fl.setValDebug(grownPtr, v)
 	fl.markSafepoint(grownPtr, nil)
 	loadBlk := bGrow
 	if fl.hasDefer {
@@ -545,14 +545,14 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 	zeroLen := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, lenPhys, 0, "")
 	if lSigned {
 		isNeg := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSLT, "", lenRaw, zeroLen)
-		fl.emitPanicGuard(isNeg, panicLenSym, v.Pos())
+		fl.emitPanicGuard(isNeg, panicLenSym, v)
 	}
 	if lw >= wordBits {
 		maxInt := int64((uint64(1) << (uint(wordBits) - 1)) - 1)
 		maxIntV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, lenPhys, maxInt, "")
 		if !lSigned || lw > wordBits {
 			tooBig := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", lenRaw, maxIntV)
-			fl.emitPanicGuard(tooBig, panicLenSym, v.Pos())
+			fl.emitPanicGuard(tooBig, panicLenSym, v)
 		}
 	}
 
@@ -564,7 +564,7 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 	pIsNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", pInt, zeroW)
 	lenPos := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", l, zeroW)
 	nilNonZero := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", pIsNil, lenPos)
-	fl.emitPanicGuard(nilNonZero, panicNilSym, v.Pos())
+	fl.emitPanicGuard(nilNonZero, panicNilSym, v)
 
 	if elemSz <= 0 {
 		return l
@@ -574,12 +574,12 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", zeroW, pInt)
 	if elemSz == 1 {
 		overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, negPtr)
-		fl.emitPanicGuard(overAddr, panicLenSym, v.Pos())
+		fl.emitPanicGuard(overAddr, panicLenSym, v)
 		return l
 	}
 	elemSzV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
 	maxElems := fl.lirFn.AddValue(fl.curBlk, lir.OpUDiv, fl.tl.wordT, 0, "", negPtr, elemSzV)
 	overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, maxElems)
-	fl.emitPanicGuard(overAddr, panicLenSym, v.Pos())
+	fl.emitPanicGuard(overAddr, panicLenSym, v)
 	return l
 }

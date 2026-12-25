@@ -136,10 +136,17 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 
 func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 	prevInfo := b.info
+	prevFSet := b.fset
 	if inst.info != nil {
 		b.info = inst.info
 	}
-	defer func() { b.info = prevInfo }()
+	if inst.fset != nil {
+		b.fset = inst.fset
+	}
+	defer func() {
+		b.info = prevInfo
+		b.fset = prevFSet
+	}()
 
 	if inst.decl != nil && inst.decl.Body != nil {
 		b.indexLocalNamedTypes(inst.decl.Body, inst.sym)
