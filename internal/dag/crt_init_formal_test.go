@@ -19,13 +19,15 @@ import (
 type onceCallerPC uint8
 
 const (
-	pcFastLoad    onceCallerPC = iota // b0: load_acquire(&initState)
-	pcTryCAS                          // b2: cmpxchg(&initState, 0, 1, acq_rel, acquire)
-	pcCheckedZero                     // mutant-only: observed state==0 before non-atomic write
-	pcInitRun                         // b3a: executing initSyms (runtime.init + pkg inits)
-	pcStoreReady                      // b3b: store_release(&initState, 2)
-	pcSpinLoad                        // b4: spin load_acquire(&initState) until == 2
-	pcDone                            // b1: returned to C caller
+	pcFastLoad     onceCallerPC = iota // b0: load_acquire(&initState)
+	pcCheckReentry                     // b2: load TLS initInProgress != 0
+	pcTryCAS                           // b3: cmpxchg(&initState, 0, 1, acq_rel, acquire)
+	pcCheckedZero                      // mutant-only: observed state==0 before non-atomic write
+	pcInitRun                          // b4a: inProgress=1, executing initSyms (may re-enter!)
+	pcReenterInit                      // nested re-entrant call to llgo_rt_ensure_init by owner
+	pcStoreReady                       // b4b: inProgress=0, store_release(&initState, 2)
+	pcSpinLoad                         // b5: pause/yield + spin load_acquire(&initState) until == 2
+	pcDone                             // b1: returned to C caller
 )
 
 type onceMutant uint8
@@ -35,6 +37,7 @@ const (
 	onceMutantNonAtomicCheckThenSet
 	onceMutantReturnWhileInitializing
 	onceMutantPublishBeforeInitCompletes
+	onceMutantNoReentrancyGuard
 )
 
 func (m onceMutant) String() string {
@@ -47,6 +50,8 @@ func (m onceMutant) String() string {
 		return "return_while_initializing"
 	case onceMutantPublishBeforeInitCompletes:
 		return "publish_before_init_completes"
+	case onceMutantNoReentrancyGuard:
+		return "no_reentrancy_guard"
 	default:
 		return fmt.Sprintf("onceMutant(%d)", uint8(m))
 	}
@@ -57,6 +62,8 @@ const numOnceCallers = 3 // Caller 0: early C ctor, Caller 1: C thread A, Caller
 type onceBFSState struct {
 	pc             [numOnceCallers]onceCallerPC
 	synced         [numOnceCallers]bool // Caller established happens-before with completed initSyms
+	inProgress     [numOnceCallers]bool // Thread-local @llgo.rt.initInProgress flag
+	reentered      [numOnceCallers]bool // Owner already exercised re-entrant callback path
 	initState      uint8                // 0=uninit, 1=initializing, 2=ready
 	initStarted    uint8
 	initCompleted  uint8
@@ -72,91 +79,129 @@ func (s onceBFSState) isTerminal() bool {
 	return true
 }
 
-func stepOnceCaller(s onceBFSState, i int, mut onceMutant) (onceBFSState, bool) {
-	next := s
+func stepOnceCaller(s onceBFSState, i int, mut onceMutant) []onceBFSState {
 	switch s.pc[i] {
 	case pcDone:
-		return next, false
+		return nil
 
 	case pcFastLoad:
+		next := s
 		if s.initState == 2 {
 			next.pc[i] = pcDone
 			next.synced[i] = s.readyPublished
-			return next, true
+			return []onceBFSState{next}
 		}
 		if mut == onceMutantReturnWhileInitializing && s.initState == 1 {
 			next.pc[i] = pcDone
 			next.synced[i] = false
-			return next, true
+			return []onceBFSState{next}
+		}
+		next.pc[i] = pcCheckReentry
+		return []onceBFSState{next}
+
+	case pcCheckReentry:
+		next := s
+		if mut != onceMutantNoReentrancyGuard && s.inProgress[i] {
+			next.pc[i] = pcDone
+			next.synced[i] = true
+			return []onceBFSState{next}
 		}
 		next.pc[i] = pcTryCAS
-		return next, true
+		return []onceBFSState{next}
 
 	case pcTryCAS:
+		next := s
 		if mut == onceMutantNonAtomicCheckThenSet {
 			if s.initState == 0 {
 				next.pc[i] = pcCheckedZero
-				return next, true
+				return []onceBFSState{next}
 			}
 			next.pc[i] = pcSpinLoad
-			return next, true
+			return []onceBFSState{next}
 		}
 		if s.initState == 0 {
 			next.initState = 1
 			next.initStarted++
+			next.inProgress[i] = true
 			if mut == onceMutantPublishBeforeInitCompletes {
 				next.initState = 2
 				next.readyPublished = false
 			}
 			next.pc[i] = pcInitRun
-			return next, true
+			return []onceBFSState{next}
 		}
 		if mut == onceMutantReturnWhileInitializing && s.initState == 1 {
 			next.pc[i] = pcDone
 			next.synced[i] = false
-			return next, true
+			return []onceBFSState{next}
 		}
 		next.pc[i] = pcSpinLoad
-		return next, true
+		return []onceBFSState{next}
 
 	case pcCheckedZero:
-		// Non-atomic store after separate check: races with another caller.
+		next := s
 		next.initState = 1
 		next.initStarted++
+		next.inProgress[i] = true
 		next.pc[i] = pcInitRun
-		return next, true
+		return []onceBFSState{next}
 
 	case pcInitRun:
-		next.initCompleted++
-		next.synced[i] = true
+		// Owner either finishes initSyms directly OR invokes a C callback that
+		// re-entrantly calls llgo_rt_ensure_init() on the same thread.
+		finish := s
+		finish.initCompleted++
+		finish.synced[i] = true
 		if mut == onceMutantPublishBeforeInitCompletes {
-			next.pc[i] = pcDone
-			return next, true
+			finish.inProgress[i] = false
+			finish.pc[i] = pcDone
+		} else {
+			finish.pc[i] = pcStoreReady
 		}
-		next.pc[i] = pcStoreReady
-		return next, true
+		if s.reentered[i] {
+			return []onceBFSState{finish}
+		}
+		reenter := s
+		reenter.reentered[i] = true
+		reenter.pc[i] = pcReenterInit
+		return []onceBFSState{finish, reenter}
+
+	case pcReenterInit:
+		// Re-entrant call by owner executes b0 (state != 2) -> b2 (check TLS
+		// inProgress[i]): returns cleanly back to pcInitRun when guarded, or
+		// traps in pcSpinLoad (self-deadlock!) when the guard is missing.
+		next := s
+		if mut != onceMutantNoReentrancyGuard && s.inProgress[i] {
+			next.pc[i] = pcInitRun
+			return []onceBFSState{next}
+		}
+		next.pc[i] = pcSpinLoad
+		return []onceBFSState{next}
 
 	case pcStoreReady:
+		next := s
+		next.inProgress[i] = false
 		next.initState = 2
 		next.readyPublished = next.initCompleted > 0
 		next.pc[i] = pcDone
-		return next, true
+		return []onceBFSState{next}
 
 	case pcSpinLoad:
+		next := s
 		if s.initState == 2 {
 			next.pc[i] = pcDone
 			next.synced[i] = s.readyPublished
-			return next, true
+			return []onceBFSState{next}
 		}
 		if mut == onceMutantReturnWhileInitializing && s.initState == 1 {
 			next.pc[i] = pcDone
 			next.synced[i] = false
-			return next, true
+			return []onceBFSState{next}
 		}
 		// Still initializing (state == 1): stay in spin wait (enabled self-loop).
-		return next, true
+		return []onceBFSState{next}
 	}
-	return next, false
+	return nil
 }
 
 type onceBFSReport struct {
@@ -208,19 +253,17 @@ func runLibraryOnceBFS(mut onceMutant) onceBFSReport {
 
 		enabled := 0
 		for i := range numOnceCallers {
-			nxt, ok := stepOnceCaller(cur, i, mut)
-			if !ok {
-				continue
-			}
-			enabled++
-			nid, seen := visited[nxt]
-			if !seen {
-				nid = len(order)
-				visited[nxt] = nid
-				order = append(order, nxt)
-			}
-			if nid != head {
-				revEdges[nid] = append(revEdges[nid], head)
+			for _, nxt := range stepOnceCaller(cur, i, mut) {
+				enabled++
+				nid, seen := visited[nxt]
+				if !seen {
+					nid = len(order)
+					visited[nxt] = nid
+					order = append(order, nxt)
+				}
+				if nid != head {
+					revEdges[nid] = append(revEdges[nid], head)
+				}
 			}
 		}
 		// Liveness invariant 1: every non-terminal state has at least one enabled step.
@@ -283,6 +326,7 @@ func TestFormalLibraryOnceInitBFS(t *testing.T) {
 		onceMutantNonAtomicCheckThenSet,
 		onceMutantReturnWhileInitializing,
 		onceMutantPublishBeforeInitCompletes,
+		onceMutantNoReentrancyGuard,
 	} {
 		mrep := runLibraryOnceBFS(mut)
 		if mrep.violation == "" {
@@ -348,8 +392,8 @@ func TestFormalLibraryInitCGUAndLLVMIR(t *testing.T) {
 			if fn.Spec.Linkage != lir.LinkExternal || fn.Spec.Vis != lir.VisDefault || fn.Spec.Sig.CallConv != lir.CCC {
 				t.Fatalf("unexpected %s spec: %+v", libraryEnsureInitSym, fn.Spec)
 			}
-			if fn.NumBlocks() != 5 {
-				t.Fatalf("expected 5-block atomic-once CFG, got %d blocks", fn.NumBlocks())
+			if fn.NumBlocks() != 6 {
+				t.Fatalf("expected 6-block reentrancy-safe atomic-once CFG, got %d blocks", fn.NumBlocks())
 			}
 
 			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
@@ -437,8 +481,8 @@ func TestDriverCRTHelpersAndCaching(t *testing.T) {
 		l2ByPkg:        map[string]*l2Entry{"main": {}},
 		nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main", NativeFiles: []string{"helper.c"}}},
 	}
-	if !detectCInterop(prepC, nil, nil, nil) {
-		t.Fatal("expected sibling .c file to trigger C interop detection")
+	if detectCInterop(prepC, nil, nil, nil) {
+		t.Fatal("freestanding sibling .c file must not trigger C interop detection")
 	}
 	prepCgo := &preparedBuild{
 		reachableOrder: []string{"main"},

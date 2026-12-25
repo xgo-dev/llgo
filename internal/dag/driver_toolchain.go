@@ -260,44 +260,10 @@ func toLinkerWindowsCRT(s string) (linker.WindowsCRT, error) {
 	return linker.ParseWindowsCRT(norm)
 }
 
-func isCInteropSourceFile(p string) bool {
-	switch strings.ToLower(filepath.Ext(p)) {
-	case ".c", ".cc", ".cpp", ".cxx", ".m", ".mm":
-		return true
-	default:
-		return false
-	}
-}
-
-func isExternalCLibFlag(flag string) bool {
-	tok := strings.TrimSpace(flag)
-	if tok == "" {
-		return false
-	}
-	if rest, ok := strings.CutPrefix(tok, "-Wl,"); ok {
-		for _, part := range strings.Split(rest, ",") {
-			if isExternalCLibFlag(part) {
-				return true
-			}
-		}
-		return false
-	}
-	if tok == "-l" || (strings.HasPrefix(tok, "-l") && len(tok) > 2) || tok == "-framework" {
-		return true
-	}
-	if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "/") {
-		return false
-	}
-	switch strings.ToLower(filepath.Ext(tok)) {
-	case ".a", ".so", ".dylib", ".lib", ".dll":
-		return true
-	default:
-		return false
-	}
-}
-
-// detectCInterop reports whether the build uses CGo, non-assembly C/C++/ObjC
-// sibling sources, or external C libraries/frameworks requiring libc/CRT.
+// detectCInterop reports whether the build uses CGo or links external C
+// libraries/frameworks/archives requiring libc/CRT. Freestanding sibling .c
+// board-initialization files (without CGo or external C libraries) are allowed
+// under CRTNone.
 func detectCInterop(prepared *preparedBuild, cgoFrameworks, cgoLibs, extraLinkFlags []string) bool {
 	if len(cgoFrameworks) > 0 || len(cgoLibs) > 0 {
 		return true
@@ -306,20 +272,11 @@ func detectCInterop(prepared *preparedBuild, cgoFrameworks, cgoLibs, extraLinkFl
 		if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.cgoMeta != nil {
 			return true
 		}
-		if node := prepared.nodeByPkg[pkgPath]; node != nil && !node.IsStd() {
-			for _, p := range collectSiblingNativeFiles(node, prepared.effectiveOverlay) {
-				if isCInteropSourceFile(p) {
-					return true
-				}
-			}
-		}
 	}
-	for _, f := range extraLinkFlags {
-		if isExternalCLibFlag(f) {
-			return true
-		}
+	if prepared != nil && prepared.spec != nil && linker.HasExternalCLibFlags(prepared.spec.LDFlags) {
+		return true
 	}
-	return false
+	return linker.HasExternalCLibFlags(extraLinkFlags)
 }
 
 func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {
@@ -397,16 +354,29 @@ func parseLTOMode(lto string) (bool, error) {
 	}
 }
 
-func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
-	targetSpec := spec
-	if spec != nil &&
-		(cfg.Mode == build.ModeCArchive || cfg.Mode == build.ModeCShared || cfg.Mode == build.ModePlugin) &&
-		strings.TrimSpace(spec.RelocationModel) == "" &&
+func effectiveRelocationModel(spec *target.Spec, mode build.BuildMode) string {
+	if spec == nil {
+		return ""
+	}
+	if rm := strings.TrimSpace(spec.RelocationModel); rm != "" {
+		return rm
+	}
+	if (mode == build.ModeCArchive || mode == build.ModeCShared || mode == build.ModePlugin) &&
 		!spec.IsWasm() && !spec.IsBareMetal() &&
 		(spec.IsLinux() || spec.Caps().Has(target.CapELF)) {
-		cp := *spec
-		cp.RelocationModel = "pic"
-		targetSpec = &cp
+		return "pic"
+	}
+	return ""
+}
+
+func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
+	targetSpec := spec
+	if spec != nil {
+		if rm := effectiveRelocationModel(spec, cfg.Mode); rm != "" && rm != strings.TrimSpace(spec.RelocationModel) {
+			cp := *spec
+			cp.RelocationModel = rm
+			targetSpec = &cp
+		}
 	}
 	return backend.Options{
 		Target:      targetSpec,

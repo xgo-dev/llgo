@@ -88,3 +88,26 @@ func TestParseWindowsCRT(t *testing.T) {
 		}
 	}
 }
+
+func TestExecDriverRejectsUnsupportedCRTOptions(t *testing.T) {
+	drv := ExecDriver("llgo")
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"crt_system", Config{CRTMode: CRTSystem}},
+		{"crt_none", Config{CRTMode: CRTNone}},
+		{"crt_host_owned", Config{CRTMode: CRTHostOwned}},
+		{"windows_crt_static", Config{WindowsCRT: WindowsCRTStatic}},
+		{"windows_crt_dynamic", Config{WindowsCRT: "/MD"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := drv.Build(t.Context(), tc.cfg, "."); err == nil {
+				t.Fatalf("ExecDriver.Build(%s): expected fail-closed error, got nil", tc.name)
+			}
+			if _, err := drv.Test(t.Context(), tc.cfg, "."); err == nil {
+				t.Fatalf("ExecDriver.Test(%s): expected fail-closed error, got nil", tc.name)
+			}
+		})
+	}
+}

@@ -262,6 +262,19 @@ func setEnvVarForOS(goos string, env []string, key, val string) []string {
 	return append(env, key+"="+val)
 }
 
+func validateExecConfig(cfg Config) error {
+	if len(cfg.Overlay) > 0 {
+		return errors.New("build: ExecDriver does not support in-memory Config.Overlay (use an in-process dag.Driver)")
+	}
+	if cfg.CRTMode != CRTAuto {
+		return fmt.Errorf("build: ExecDriver does not support Config.CRTMode=%s (use an in-process dag.Driver)", cfg.CRTMode)
+	}
+	if strings.TrimSpace(cfg.WindowsCRT) != "" {
+		return fmt.Errorf("build: ExecDriver does not support Config.WindowsCRT=%q (use an in-process dag.Driver)", cfg.WindowsCRT)
+	}
+	return nil
+}
+
 func (d *execDriver) Build(ctx context.Context, cfg Config, patterns ...string) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -269,8 +282,8 @@ func (d *execDriver) Build(ctx context.Context, cfg Config, patterns ...string) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(cfg.Overlay) > 0 {
-		return nil, errors.New("build: ExecDriver does not support in-memory Config.Overlay (use an in-process dag.Driver)")
+	if err := validateExecConfig(cfg); err != nil {
+		return nil, err
 	}
 	bin, err := d.resolveBin()
 	if err != nil {
@@ -315,8 +328,8 @@ func (d *execDriver) Test(ctx context.Context, cfg Config, patterns ...string) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(cfg.Overlay) > 0 {
-		return nil, errors.New("build: ExecDriver does not support in-memory Config.Overlay (use an in-process dag.Driver)")
+	if err := validateExecConfig(cfg); err != nil {
+		return nil, err
 	}
 	bin, err := d.resolveBin()
 	if err != nil {

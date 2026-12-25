@@ -83,9 +83,23 @@ func ParseWindowsCRT(s string) (WindowsCRT, error) {
 	}
 }
 
-// ResolveCRTMode resolves CRTAuto using target platform, build mode, and
-// freestanding opt-outs, returning a concrete mode (CRTSystem, CRTNone, or
-// CRTHostOwned).
+// ResolveCRTMode resolves CRTAuto to a concrete mode (CRTSystem, CRTNone, or
+// CRTHostOwned) in strict precedence order:
+//  1. Explicit cfg.CRTMode when != CRTAuto.
+//  2. cfg.Target.CRTMode (e.g. target JSON "crt-mode") when non-empty.
+//  3. Build mode: BuildModeCArchive, BuildModeCShared, BuildModePlugin -> CRTHostOwned.
+//  4. Embedded targets: CRTNone if freestanding opt-outs apply (NoDefaultLibs,
+//     Target.Libc=="none", "freestanding" tag, or -nostdlib/-nodefaultlibs/
+//     -nostartfiles flags) or no Target.Libc / CRT startup object is configured;
+//     otherwise CRTSystem (e.g. boards declaring libc "picolibc"/"newlib-esp32").
+//  5. WASI/Wasm executables: CRTSystem when Tools.SDKPath or explicit crt1*.o
+//     is present without freestanding opt-outs; otherwise CRTNone.
+//  6. Desktop executables (Darwin, Linux, Windows): CRTNone when freestanding
+//     opt-outs apply (NoDefaultLibs, Target.Libc=="none", "freestanding" or
+//     "baremetal" tags, or -nostdlib/-nodefaultlibs/-nostartfiles//NODEFAULTLIB);
+//     otherwise CRTSystem. On Windows, CRTNone omits MSVC CRT libraries while
+//     keeping Win32 OS import libraries unless opted out via NoDefaultLibs,
+//     /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
 func ResolveCRTMode(cfg Config) (CRTMode, error) {
 	if cfg.Target == nil {
 		return CRTAuto, errors.New("linker: target spec is required")
@@ -110,6 +124,12 @@ func ResolveCRTMode(cfg Config) (CRTMode, error) {
 	}
 	switch classifyPlatform(cfg.Target) {
 	case platformEmbedded:
+		if hasEmbeddedFreestandingOptOut(cfg) {
+			return CRTNone, nil
+		}
+		if hasEmbeddedCRTBasis(cfg) {
+			return CRTSystem, nil
+		}
 		return CRTNone, nil
 	case platformWasm:
 		if hasFreestandingOptOut(cfg) {
@@ -175,7 +195,7 @@ func validateCRTContract(cfg Config) (CRTMode, WindowsCRT, error) {
 				plat, cfg.BuildMode,
 			)
 		}
-		if cfg.CRTMode == CRTNone && hasExplicitLibcRef(cfg) {
+		if hasExplicitLibcRef(cfg) {
 			return CRTAuto, WindowsCRTAuto, errors.New("linker: CRTNone forbids linking standard C runtime / libc libraries; use CRTSystem or CRTHostOwned")
 		}
 	}
@@ -207,13 +227,13 @@ func validateCRTContract(cfg Config) (CRTMode, WindowsCRT, error) {
 					toolName,
 				)
 			}
-		} else if cfg.CRTMode == CRTSystem && hasUnixNoStdlibFlag(cfg) {
+		} else if hasUnixNoStdlibFlag(cfg) {
 			return CRTAuto, WindowsCRTAuto, errors.New("linker: linux CRTSystem conflicts with -nostdlib/-nostartfiles; use CRTNone for freestanding links")
 		}
 	}
 
-	// Gate 4: Darwin CRTSystem conflicts with explicit -nostdlib/-nostartfiles.
-	if plat == platformDarwin && cfg.CRTMode == CRTSystem && hasUnixNoStdlibFlag(cfg) {
+	// Gate 4: Darwin CRTSystem conflicts with -nostdlib/-nostartfiles.
+	if plat == platformDarwin && crt == CRTSystem && hasUnixNoStdlibFlag(cfg) {
 		return CRTAuto, WindowsCRTAuto, errors.New("linker: darwin CRTSystem conflicts with -nostdlib/-nostartfiles; use CRTNone for freestanding links")
 	}
 
@@ -243,7 +263,83 @@ func isLinuxDirectLD(cfg Config) bool {
 		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
 }
 
-func hasFreestandingOptOut(cfg Config) bool {
+func forEachFlagToken(flags []string, fn func(tok string) bool) bool {
+	for i := 0; i < len(flags); i++ {
+		tok := strings.TrimSpace(flags[i])
+		if tok == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(tok, "-Wl,"); ok {
+			parts := strings.Split(rest, ",")
+			for j := 0; j < len(parts); j++ {
+				p := strings.TrimSpace(parts[j])
+				if p == "" {
+					continue
+				}
+				if p == "-l" && j+1 < len(parts) {
+					j++
+					if fn("-l" + strings.TrimSpace(parts[j])) {
+						return true
+					}
+					continue
+				}
+				if fn(p) {
+					return true
+				}
+			}
+			continue
+		}
+		if tok == "-l" && i+1 < len(flags) {
+			i++
+			if fn("-l" + strings.TrimSpace(flags[i])) {
+				return true
+			}
+			continue
+		}
+		if fn(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasExternalCLibFlags reports whether flags reference external C libraries,
+// frameworks, or precompiled archive/shared/object inputs (unwrapping -Wl,
+// wrappers and classifying Unix absolute paths by extension while ignoring
+// Windows slash flags like /OPT:REF or /SUBSYSTEM:CONSOLE).
+func HasExternalCLibFlags(flags []string) bool {
+	return forEachFlagToken(flags, isExternalCLibToken)
+}
+
+func isExternalCLibToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if tok == "-l" || (strings.HasPrefix(tok, "-l") && len(tok) > 2) || tok == "-framework" {
+		return true
+	}
+	low := strings.ToLower(tok)
+	if strings.HasPrefix(low, "/defaultlib:") || strings.HasPrefix(low, "-defaultlib:") ||
+		strings.HasPrefix(low, "/wholearchive:") || strings.HasPrefix(low, "-wholearchive:") {
+		return true
+	}
+	if strings.HasPrefix(tok, "-") {
+		return false
+	}
+	norm := strings.ReplaceAll(tok, `\`, "/")
+	base := strings.ToLower(path.Base(norm))
+	if strings.Contains(base, ".so.") {
+		return true
+	}
+	switch strings.ToLower(path.Ext(base)) {
+	case ".a", ".so", ".dylib", ".lib", ".dll", ".o", ".obj", ".tbd":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasEmbeddedFreestandingOptOut(cfg Config) bool {
 	if cfg.NoDefaultLibs {
 		return true
 	}
@@ -251,21 +347,21 @@ func hasFreestandingOptOut(cfg Config) bool {
 		if strings.EqualFold(strings.TrimSpace(cfg.Target.Libc), "none") {
 			return true
 		}
-		if slices.Contains(cfg.Target.BuildTags, "freestanding") || slices.Contains(cfg.Target.BuildTags, "baremetal") {
+		if slices.Contains(cfg.Target.BuildTags, "freestanding") {
 			return true
 		}
-		for _, f := range cfg.Target.LDFlags {
-			if isFreestandingLinkFlag(f) {
-				return true
-			}
-		}
-	}
-	for _, f := range cfg.ExtraFlags {
-		if isFreestandingLinkFlag(f) {
+		if forEachFlagToken(cfg.Target.LDFlags, isFreestandingLinkFlag) {
 			return true
 		}
 	}
-	return false
+	return forEachFlagToken(cfg.ExtraFlags, isFreestandingLinkFlag)
+}
+
+func hasFreestandingOptOut(cfg Config) bool {
+	if hasEmbeddedFreestandingOptOut(cfg) {
+		return true
+	}
+	return cfg.Target != nil && slices.Contains(cfg.Target.BuildTags, "baremetal")
 }
 
 func isFreestandingLinkFlag(flag string) bool {
@@ -278,19 +374,18 @@ func isFreestandingLinkFlag(flag string) bool {
 }
 
 func hasUnixNoStdlibFlag(cfg Config) bool {
-	check := func(flags []string) bool {
-		for _, f := range flags {
-			switch strings.TrimSpace(f) {
-			case "-nostdlib", "-nostartfiles", "-nodefaultlibs":
-				return true
-			}
+	isNoStdlib := func(tok string) bool {
+		switch tok {
+		case "-nostdlib", "-nostartfiles", "-nodefaultlibs":
+			return true
+		default:
+			return false
 		}
-		return false
 	}
-	if cfg.Target != nil && check(cfg.Target.LDFlags) {
+	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isNoStdlib) {
 		return true
 	}
-	return check(cfg.ExtraFlags)
+	return forEachFlagToken(cfg.ExtraFlags, isNoStdlib)
 }
 
 func hasExplicitLibcRef(cfg Config) bool {
@@ -299,12 +394,10 @@ func hasExplicitLibcRef(cfg Config) bool {
 			return true
 		}
 	}
-	for _, f := range cfg.ExtraFlags {
-		if isStandardLibcToken(f) {
-			return true
-		}
+	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isStandardLibcToken) {
+		return true
 	}
-	return false
+	return forEachFlagToken(cfg.ExtraFlags, isStandardLibcToken)
 }
 
 func isStandardLibcToken(tok string) bool {
@@ -312,10 +405,15 @@ func isStandardLibcToken(tok string) bool {
 	if t == "" {
 		return false
 	}
-	if rest, ok := strings.CutPrefix(t, "-l"); ok {
+	if rest, ok := strings.CutPrefix(t, "-l:"); ok {
+		t = rest
+	} else if rest, ok := strings.CutPrefix(t, "-l"); ok {
 		t = rest
 	}
 	base := strings.ToLower(path.Base(strings.ReplaceAll(t, `\`, "/")))
+	if strings.HasPrefix(base, "libc.so.") {
+		return true
+	}
 	switch base {
 	case "c", "system", "libc.a", "libc.so", "libsystem.tbd", "libsystem.dylib":
 		return true
@@ -465,7 +563,7 @@ func validateWindowsCRTConfig(cfg Config, crt CRTMode, winCRT WindowsCRT) error 
 			strings.Join(staticLibs, ","),
 		)
 	}
-	if cfg.CRTMode == CRTSystem && hasWindowsNoDefaultLibFlag(cfg) {
+	if crt == CRTSystem && hasWindowsNoDefaultLibFlag(cfg) {
 		return errors.New("linker: windows CRTSystem conflicts with /NODEFAULTLIB or -nostdlib; use CRTNone for freestanding links")
 	}
 	return nil

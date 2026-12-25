@@ -408,7 +408,8 @@ func (d *Driver) buildWithGraph(
 		return nil, metrics, rtRes.err
 	}
 
-	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main + L4 LinkKey cache.
+	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
+	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.
 	linkStart := time.Now()
 	outPath, err := resolveOutputPath(cfg, prepared.spec, prepared.entryNode)
 	if err != nil {
@@ -495,29 +496,30 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
-	noDefaultLibs := (prepared.spec.IsBareMetal() && linkerCRT != linker.CRTSystem) || linkerCRT == linker.CRTNone
 	crtProbeCfg := linker.Config{
-		Target:        prepared.spec,
-		Tools:         nativeTC,
-		BuildMode:     toLinkerBuildMode(cfg.Mode),
-		CRTMode:       linkerCRT,
-		WindowsCRT:    linkerWinCRT,
-		HasCInterop:   hasCInterop,
-		Libs:          cgoLibs,
-		ExtraFlags:    extraLinkFlags,
-		NoDefaultLibs: noDefaultLibs,
+		Target:     prepared.spec,
+		Tools:      nativeTC,
+		BuildMode:  toLinkerBuildMode(cfg.Mode),
+		CRTMode:    linkerCRT,
+		WindowsCRT: linkerWinCRT,
+		Libs:       cgoLibs,
+		ExtraFlags: extraLinkFlags,
 	}
 	effectiveCRT, err := linker.ResolveCRTMode(crtProbeCfg)
 	if err != nil {
 		return nil, metrics, err
 	}
-	if effectiveCRT == linker.CRTNone && hasCInterop {
-		return nil, metrics, fmt.Errorf(
-			"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
-			cfg.Mode,
-		)
+	hasCInterop := false
+	if effectiveCRT == linker.CRTNone {
+		hasCInterop = detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
+		if hasCInterop {
+			return nil, metrics, fmt.Errorf(
+				"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+				cfg.Mode,
+			)
+		}
 	}
+	noDefaultLibs := prepared.spec.IsBareMetal() && effectiveCRT == linker.CRTNone
 	emitMain, err := linker.ShouldEmitMain(crtProbeCfg)
 	if err != nil {
 		return nil, metrics, err

@@ -52,19 +52,23 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt,
 	// while entry mainCRTStartup, _fltused, and LLVM memset/memmove intrinsics
 	// resolve from the selected MSVC CRT (/MT static libcmt/libvcruntime/libucrt
-	// or /MD dynamic msvcrt/vcruntime/ucrt). Omit all default libs for CRTNone,
-	// freestanding, or non-MSVC builds.
-	if crt != CRTNone && needsWindowsMSVCDefaultLibs(cfg) {
-		staticLibs, dynamicLibs := classifyWindowsCRTLibs(cfg)
+	// or /MD dynamic msvcrt/vcruntime/ucrt). Gate only the MSVC CRT libraries on
+	// crt != CRTNone so desktop Windows CRTNone keeps Win32 OS import libraries
+	// unless freestanding opt-outs (NoDefaultLibs, /NODEFAULTLIB, freestanding
+	// tag, Libc=="none", or non-MSVC triples) disable all default libraries.
+	if needsWindowsMSVCDefaultLibs(cfg) {
 		var defaultLibs []string
-		switch winCRT {
-		case WindowsCRTDynamic:
-			defaultLibs = append(defaultLibs, "msvcrt.lib", "vcruntime.lib", "ucrt.lib")
-		case WindowsCRTStatic:
-			defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
-		default:
-			if len(staticLibs) == 0 && len(dynamicLibs) == 0 {
+		if crt != CRTNone {
+			staticLibs, dynamicLibs := classifyWindowsCRTLibs(cfg)
+			switch winCRT {
+			case WindowsCRTDynamic:
+				defaultLibs = append(defaultLibs, "msvcrt.lib", "vcruntime.lib", "ucrt.lib")
+			case WindowsCRTStatic:
 				defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+			default:
+				if len(staticLibs) == 0 && len(dynamicLibs) == 0 {
+					defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+				}
 			}
 		}
 		defaultLibs = append(defaultLibs, "kernel32.lib", "bcrypt.lib")

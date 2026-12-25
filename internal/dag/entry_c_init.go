@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	libraryInitStateSym  = "llgo.rt.initState"
-	libraryEnsureInitSym = "llgo_rt_ensure_init"
-	libraryCtorPriority  = 65535
+	libraryInitStateSym      = "llgo.rt.initState"
+	libraryInitInProgressSym = "llgo.rt.initInProgress"
+	libraryEnsureInitSym     = "llgo_rt_ensure_init"
+	libraryCtorPriority      = 65535
 )
 
 // shouldRegisterGlobalCtor reports whether llgo_rt_ensure_init should be
@@ -23,7 +24,8 @@ const (
 // Wasm __wasm_call_ctors, COFF .CRT$XCU). On Windows c-shared/plugin DLLs,
 // .CRT$XCU executes inside DllMain under the OS loader lock, where spawning
 // runtime threads or acquiring synchronization primitives can deadlock; those
-// builds omit @llvm.global_ctors and rely on explicit/lazy llgo_rt_ensure_init.
+// builds omit @llvm.global_ctors, so Windows DLL host consumers must invoke
+// llgo_rt_ensure_init() explicitly before calling exported Go functions.
 func shouldRegisterGlobalCtor(spec *target.Spec, mode build.BuildMode) bool {
 	if spec != nil && spec.IsWindows() && (mode == build.ModeCShared || mode == build.ModePlugin) {
 		return false
@@ -31,15 +33,56 @@ func shouldRegisterGlobalCtor(spec *target.Spec, mode build.BuildMode) bool {
 	return true
 }
 
+func libraryInitInProgressTLSModel(spec *target.Spec) lir.TLSModel {
+	if spec != nil && (spec.IsWasm() || spec.IsBareMetal()) {
+		return lir.TLSNone
+	}
+	return lir.TLSGeneralDynamic
+}
+
+func librarySpinPauseTemplate(spec *target.Spec) string {
+	if spec == nil {
+		return ""
+	}
+	switch spec.GOARCH {
+	case "arm64":
+		return "yield"
+	case "amd64", "386":
+		return "pause"
+	default:
+		return ""
+	}
+}
+
+func dedupeNonEmptySyms(syms []string) []string {
+	if len(syms) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(syms))
+	out := make([]string, 0, len(syms))
+	for _, sym := range syms {
+		if sym == "" || seen[sym] {
+			continue
+		}
+		seen[sym] = true
+		out = append(out, sym)
+	}
+	return out
+}
+
 // buildLibraryInitCGU synthesizes the host-owned library startup CGU
 // (`llgo.entry.cinit`) for c-archive, c-shared, plugin, and CRTHostOwned
 // builds. It NEVER emits C `main`. Instead it emits:
 //   - An internal i32 atomic state global `@llgo.rt.initState` (0=uninit, 1=initializing, 2=ready),
+//   - An internal thread-local i8 flag `@llgo.rt.initInProgress` (plain global on
+//     Wasm/bare-metal) preventing deadlock if Go `init()` re-enters
+//     `llgo_rt_ensure_init()` via a C callback on the initializing thread,
 //   - An exported idempotent C-ABI function `llgo_rt_ensure_init()` with an
-//     acquire-load fast path (`state == 2 -> ret`), atomic CAS `0 -> 1`
-//     (acq_rel/acquire) to claim one-time execution of all `initSyms`, a
-//     release store `state = 2` on completion, and an acquire-load spin wait
-//     for concurrent callers while `state == 1`,
+//     acquire-load fast path (`state == 2 -> ret`), reentrancy check, atomic CAS
+//     `0 -> 1` (acq_rel/acquire) to claim one-time execution of all deduplicated
+//     `initSyms`, a release store `state = 2` on completion, and an acquire-load
+//     spin wait (with target CPU pause/yield hint) for concurrent callers while
+//     `state == 1`,
 //   - Optional `@llvm.global_ctors` registration via SectionAttr{Kind: 2}.
 func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []string) (*lir.CGU, error) {
 	addrSize := int64(8)
@@ -50,22 +93,28 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 	cgu := lir.NewCGU("llgo.entry.cinit", addrSize)
 	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
 	tyI1 := cgu.AddType(lir.PhysI1, 1, 1)
+	tyI8 := cgu.AddType(lir.PhysI8, 1, 1)
 	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 
-	cgu.Globals = append(cgu.Globals, lir.Global{
-		Sym:     libraryInitStateSym,
-		TypeID:  tyI32,
-		Linkage: lir.LinkInternal,
-		Align:   4,
-	})
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{
+			Sym:     libraryInitStateSym,
+			TypeID:  tyI32,
+			Linkage: lir.LinkInternal,
+			Align:   4,
+		},
+		lir.Global{
+			Sym:      libraryInitInProgressSym,
+			TypeID:   tyI8,
+			Linkage:  lir.LinkInternal,
+			TLSModel: libraryInitInProgressTLSModel(spec),
+			Align:    1,
+		},
+	)
 
-	declared := make(map[string]bool, len(initSyms))
-	for _, sym := range initSyms {
-		if sym == "" || declared[sym] {
-			continue
-		}
-		declared[sym] = true
+	uniqueInits := dedupeNonEmptySyms(initSyms)
+	for _, sym := range uniqueInits {
 		cgu.AddFunc(lir.FuncSpec{
 			Sym:     sym,
 			Sig:     lir.FuncSig{CallConv: lir.CCGo},
@@ -95,39 +144,52 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 		Section: sec,
 	})
 
-	bEntry := fn.NewBlock()    // b0: acquire-load fast path
-	bRet := fn.NewBlock()      // b1: void return
-	bTryClaim := fn.NewBlock() // b2: atomic CAS 0 -> 1
-	bDoInit := fn.NewBlock()   // b3: run initSyms once, release-store 2
-	bSpin := fn.NewBlock()     // b4: acquire-load spin wait until 2
+	bEntry := fn.NewBlock()        // b0: acquire-load fast path
+	bRet := fn.NewBlock()          // b1: void return
+	bCheckReentry := fn.NewBlock() // b2: check TLS initInProgress on current thread
+	bTryClaim := fn.NewBlock()     // b3: atomic CAS 0 -> 1
+	bDoInit := fn.NewBlock()       // b4: set TLS flag, run uniqueInits once, clear TLS flag, release-store 2
+	bSpin := fn.NewBlock()         // b5: pause/yield + acquire-load spin wait until 2
 
 	// b0: if atomic_load_acquire(&initState) == 2 { return }
 	stateAddr := bEntry.AddValue(lir.OpSymAddr, tyPtr, 0, libraryInitStateSym)
 	st0 := bEntry.AddValue(lir.OpAtomicLoad, tyI32, lir.AtomicAcquire, "", stateAddr.ID)
 	c2 := bEntry.AddValue(lir.OpConstInt, tyI32, 2, "")
 	doneFast := bEntry.AddValue(lir.OpICmp, tyI1, lir.ICmpEQ, "", st0.ID, c2.ID)
-	bEntry.Set(lir.BlockIf, []lir.ValueID{doneFast.ID}, []lir.BlockID{bRet.BlockID(), bTryClaim.BlockID()})
+	bEntry.Set(lir.BlockIf, []lir.ValueID{doneFast.ID}, []lir.BlockID{bRet.BlockID(), bCheckReentry.BlockID()})
 
 	// b1: ret void
 	bRet.Set(lir.BlockRet, nil, nil)
 
-	// b2: if cmpxchg(&initState, 0, 1, acq_rel, acquire) { goto bDoInit } else { goto bSpin }
+	// b2: if tls_initInProgress != 0 { return } // owner re-entered during init()
+	inProgAddr := bCheckReentry.AddValue(lir.OpSymAddr, tyPtr, 0, libraryInitInProgressSym)
+	inProgVal := bCheckReentry.AddValue(lir.OpLoad, tyI8, 1, "", inProgAddr.ID)
+	c0i8 := bCheckReentry.AddValue(lir.OpConstInt, tyI8, 0, "")
+	isReentry := bCheckReentry.AddValue(lir.OpICmp, tyI1, lir.ICmpNE, "", inProgVal.ID, c0i8.ID)
+	bCheckReentry.Set(lir.BlockIf, []lir.ValueID{isReentry.ID}, []lir.BlockID{bRet.BlockID(), bTryClaim.BlockID()})
+
+	// b3: if cmpxchg(&initState, 0, 1, acq_rel, acquire) { goto bDoInit } else { goto bSpin }
 	c0 := bTryClaim.AddValue(lir.OpConstInt, tyI32, 0, "")
 	c1 := bTryClaim.AddValue(lir.OpConstInt, tyI32, 1, "")
 	casOrder := lir.PackCmpXchgOrder(lir.OrderAcqRel, lir.OrderAcquire)
 	won := bTryClaim.AddValue(lir.OpAtomicCmpXchg, tyI1, casOrder, "", stateAddr.ID, c0.ID, c1.ID)
 	bTryClaim.Set(lir.BlockIf, []lir.ValueID{won.ID}, []lir.BlockID{bDoInit.BlockID(), bSpin.BlockID()})
 
-	// b3: execute all initSyms in deterministic order, then publish state = 2 (release).
-	for _, sym := range initSyms {
-		if sym != "" {
-			bDoInit.AddValue(lir.OpCall, tyVoid, 0, sym)
-		}
+	// b4: mark current thread as initializing, run uniqueInits once, clear flag, publish state = 2 (release).
+	c1i8 := bDoInit.AddValue(lir.OpConstInt, tyI8, 1, "")
+	bDoInit.AddValue(lir.OpStore, tyVoid, 1, "", inProgAddr.ID, c1i8.ID)
+	for _, sym := range uniqueInits {
+		bDoInit.AddValue(lir.OpCall, tyVoid, 0, sym)
 	}
+	bDoInit.AddValue(lir.OpStore, tyVoid, 1, "", inProgAddr.ID, c0i8.ID)
 	bDoInit.AddValue(lir.OpAtomicStore, tyVoid, lir.AtomicRelease, "", stateAddr.ID, c2.ID)
 	bDoInit.Set(lir.BlockPlain, nil, []lir.BlockID{bRet.BlockID()})
 
-	// b4: spin until atomic_load_acquire(&initState) == 2.
+	// b5: emit target CPU spin-pause hint and spin until atomic_load_acquire(&initState) == 2.
+	if pauseTmpl := librarySpinPauseTemplate(spec); pauseTmpl != "" {
+		asmVal := bSpin.AddValue(lir.OpInlineAsm, tyVoid, 1, pauseTmpl+"\x00~{memory}")
+		asmVal.AddFlags(lir.FlagSideEffect | lir.FlagNoUnwind)
+	}
 	st1 := bSpin.AddValue(lir.OpAtomicLoad, tyI32, lir.AtomicAcquire, "", stateAddr.ID)
 	doneSpin := bSpin.AddValue(lir.OpICmp, tyI1, lir.ICmpEQ, "", st1.ID, c2.ID)
 	bSpin.Set(lir.BlockIf, []lir.ValueID{doneSpin.ID}, []lir.BlockID{bRet.BlockID(), bSpin.BlockID()})

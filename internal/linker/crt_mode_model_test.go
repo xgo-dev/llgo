@@ -19,6 +19,7 @@ const (
 	crtMutantLinuxDirectLDDropsCRT
 	crtMutantWindowsAllowsMixedCRT
 	crtMutantWASISystemDropsCRT1
+	crtMutantTargetCRTModeIgnored
 )
 
 func (m crtModelMutant) String() string {
@@ -35,6 +36,8 @@ func (m crtModelMutant) String() string {
 		return "windows_allows_mixed_crt"
 	case crtMutantWASISystemDropsCRT1:
 		return "wasi_system_drops_crt1"
+	case crtMutantTargetCRTModeIgnored:
+		return "target_crt_mode_ignored"
 	default:
 		return fmt.Sprintf("mutant(%d)", uint8(m))
 	}
@@ -123,14 +126,23 @@ func buildMatrixConfig(st matrixState) Config {
 			cfg.Tools = &toolchain.NativeToolchain{Linker: "wasm-ld"}
 		}
 	case "embedded":
-		cfg.Target = &target.Spec{
-			GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf",
-			BuildTags: []string{"baremetal"}, Linker: "ld.lld",
+		if st.variant == "picolibc" {
+			cfg.Target = &target.Spec{
+				GOOS: "linux", GOARCH: "arm", Triple: "thumbv7em-none-eabihf",
+				BuildTags: []string{"cortexm", "baremetal", "linux", "arm"},
+				Libc:      "picolibc",
+			}
+			cfg.Tools = &toolchain.NativeToolchain{Clang: "/opt/llvm/bin/clang"}
+		} else {
+			cfg.Target = &target.Spec{
+				GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf",
+				BuildTags: []string{"baremetal"}, Libc: "none", Linker: "ld.lld",
+			}
+			cfg.Tools = &toolchain.NativeToolchain{Linker: "ld.lld"}
 		}
 		if st.buildMode != BuildModeCArchive {
 			cfg.Output = "fw.elf"
 		}
-		cfg.Tools = &toolchain.NativeToolchain{Linker: "ld.lld"}
 	}
 	return cfg
 }
@@ -195,6 +207,16 @@ func evalCRTState(st matrixState, mut crtModelMutant) crtEvalResult {
 				effectiveCRT: effCRT,
 				emitMain:     emitMain,
 				plan:         planWasm(cfg, *cfg.Tools, CRTNone),
+				err:          nil,
+			}
+		}
+	case crtMutantTargetCRTModeIgnored:
+		if st.targetOS == "embedded" && st.variant == "picolibc" && st.crtMode == CRTAuto && st.buildMode == BuildModeExe {
+			// Simulate old bug: ignoring Target.Libc on embedded CRTAuto (forcing CRTNone + -nostdlib).
+			return crtEvalResult{
+				effectiveCRT: CRTNone,
+				emitMain:     emitMain,
+				plan:         planEmbedded(cfg, *cfg.Tools, CRTNone),
 				err:          nil,
 			}
 		}
@@ -306,10 +328,41 @@ func checkCRTStateInvariants(st matrixState, res crtEvalResult) string {
 				return fmt.Sprintf("invariant(b) violated: wasi CRTSystem missing %s or -lc: %v", wantCRT, res.plan.Args)
 			}
 		case "embedded":
-			if res.err == nil {
-				return fmt.Sprintf("invariant(b) violated: bare-metal embedded CRTSystem without libc succeeded: %s", st)
+			if st.variant == "picolibc" {
+				if res.err != nil {
+					return fmt.Sprintf("invariant(b) violated: embedded picolibc CRTSystem failed: %s: %v", st, res.err)
+				}
+				if slices.Contains(res.plan.Args, "-nostdlib") {
+					return fmt.Sprintf("invariant(b) violated: embedded picolibc CRTSystem emitted -nostdlib: %v", res.plan.Args)
+				}
+			} else {
+				if res.err == nil {
+					return fmt.Sprintf("invariant(b) violated: bare-metal embedded CRTSystem without libc succeeded: %s", st)
+				}
+				return ""
 			}
-			return ""
+		}
+	}
+
+	// Embedded picolibc with CRTAuto exe must auto-resolve to CRTSystem (not CRTNone).
+	if st.targetOS == "embedded" && st.variant == "picolibc" && st.crtMode == CRTAuto && st.buildMode == BuildModeExe {
+		if res.effectiveCRT != CRTSystem {
+			return fmt.Sprintf("invariant(b) violated: embedded picolibc CRTAuto exe resolved to %s, want system", res.effectiveCRT)
+		}
+	}
+
+	// Windows desktop CRTNone (without /NODEFAULTLIB or NoDefaultLibs) must omit
+	// MSVC CRT libs while retaining Win32 OS import libs (kernel32.lib, bcrypt.lib).
+	if st.targetOS == "windows" && res.effectiveCRT == CRTNone && st.buildMode != BuildModeCArchive && res.err == nil {
+		for _, forbid := range []string{"libcmt.lib", "libvcruntime.lib", "libucrt.lib", "msvcrt.lib", "vcruntime.lib", "ucrt.lib"} {
+			if slices.Contains(res.plan.DirectArgs, forbid) {
+				return fmt.Sprintf("invariant(e) violated: windows CRTNone leaked MSVC CRT %s: %v", forbid, res.plan.DirectArgs)
+			}
+		}
+		for _, want := range []string{"kernel32.lib", "bcrypt.lib"} {
+			if !slices.Contains(res.plan.DirectArgs, want) {
+				return fmt.Sprintf("invariant(e) violated: windows CRTNone dropped Win32 import lib %s: %v", want, res.plan.DirectArgs)
+			}
 		}
 	}
 
@@ -338,6 +391,7 @@ func enumerateCRTMatrixStates() []matrixState {
 		{"wasip1", "withSDK"},
 		{"wasip1", "withoutSDK"},
 		{"embedded", "baremetal"},
+		{"embedded", "picolibc"},
 	}
 	buildModes := []BuildMode{BuildModeExe, BuildModeCArchive, BuildModeCShared, BuildModePlugin}
 	crtModes := []CRTMode{CRTAuto, CRTSystem, CRTNone, CRTHostOwned}
@@ -403,6 +457,7 @@ func TestFormalCRTModeMatrixAndMutants(t *testing.T) {
 		crtMutantLinuxDirectLDDropsCRT,
 		crtMutantWindowsAllowsMixedCRT,
 		crtMutantWASISystemDropsCRT1,
+		crtMutantTargetCRTModeIgnored,
 	}
 	for _, mut := range mutants {
 		caught := 0

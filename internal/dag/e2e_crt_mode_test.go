@@ -303,6 +303,74 @@ int main(void) {
 			t.Fatalf("c-archive auto ctor host output = %q, want %q", got, want)
 		}
 	})
+
+	t.Run("reentrant_init_callback", func(t *testing.T) {
+		reModDir := t.TempDir()
+		writeTestFile(t, reModDir, "go.mod", "module example.com/goreenter\n\ngo 1.24\n")
+		writeTestFile(t, reModDir, "main.go", `package main
+
+//go:linkname cTriggerReentry C.c_trigger_reentry
+func cTriggerReentry() int32
+
+var reInitCount int32
+var reObserved int32
+
+func init() {
+	reInitCount++
+	reObserved = cTriggerReentry()
+}
+
+//export GoReentryStatus
+func GoReentryStatus() int32 {
+	return reInitCount*100 + reObserved
+}
+
+func main() {}
+`)
+		reArcPath := filepath.Join(t.TempDir(), "libgoreenter.a")
+		reRes, err := drv.Build(context.Background(), build.Config{
+			Dir:        reModDir,
+			OutputPath: reArcPath,
+			Target:     spec,
+			Mode:       build.ModeCArchive,
+			OptLevel:   build.OptO2,
+			GCProfile:  "precise",
+			CoroMode:   "stackless",
+		}, ".")
+		if err != nil {
+			t.Fatalf("Build(reentrant c-archive) failed: %v", err)
+		}
+		hostDir := t.TempDir()
+		hostC := writeTestFile(t, hostDir, "host_reenter.c", `#include <stdint.h>
+#include <stdio.h>
+
+extern void llgo_rt_ensure_init(void);
+extern int32_t GoReentryStatus(void);
+
+int32_t c_trigger_reentry(void) {
+	// Re-enter llgo_rt_ensure_init() on the initializing thread during Go init().
+	llgo_rt_ensure_init();
+	return 7;
+}
+
+int main(void) {
+	llgo_rt_ensure_init();
+	printf("REENTER_OK status=%d\n", GoReentryStatus());
+	return 0;
+}
+`)
+		hostBin := filepath.Join(hostDir, "host_reenter")
+		linkArgs := []string{"-O2", hostC, reRes.OutputPath, "-pthread", "-o", hostBin}
+		if runtime.GOOS == "linux" {
+			linkArgs = append(linkArgs, "-lm", "-ldl")
+		}
+		runCommandOutput(t, clangPath, linkArgs...)
+		got := runCommandOutput(t, hostBin)
+		want := "REENTER_OK status=107"
+		if got != want {
+			t.Fatalf("re-entrant c-archive output = %q, want %q", got, want)
+		}
+	})
 }
 
 // TestE2E_CRTMode_CSharedFromCHost builds a Go package as BuildModeCShared
@@ -494,29 +562,22 @@ func main() {
 		}
 	})
 
-	t.Run("rejects_sibling_c", func(t *testing.T) {
+	t.Run("rejects_target_ldflags_archive", func(t *testing.T) {
 		modDir := t.TempDir()
-		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonec\n\ngo 1.24\n")
-		writeTestFile(t, modDir, "helper.c", "int c_helper(void) { return 42; }\n")
-		writeTestFile(t, modDir, "main.go", `package main
-
-//go:linkname cHelper C.c_helper
-func cHelper() int32
-
-func main() {
-	println(cHelper())
-}
-`)
+		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonearcflag\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", "package main\nfunc main() { println(1) }\n")
+		tgtCopy := *spec
+		tgtCopy.LDFlags = append(append([]string(nil), spec.LDFlags...), "/usr/lib/libfoo.a")
 		_, err := drv.Build(context.Background(), build.Config{
 			Dir:        modDir,
 			OutputPath: filepath.Join(t.TempDir(), "app"),
-			Target:     spec,
+			Target:     &tgtCopy,
 			Mode:       build.ModeExe,
 			CRTMode:    build.CRTNone,
 			OptLevel:   build.OptO0,
 		}, ".")
 		if err == nil || !strings.Contains(err.Error(), "CRTNone") {
-			t.Fatalf("expected CRTNone compile-time gate error for sibling .c, got: %v", err)
+			t.Fatalf("expected CRTNone compile-time gate error for Target.LDFlags archive, got: %v", err)
 		}
 	})
 
@@ -530,25 +591,26 @@ func main() {
 			Target:     spec,
 			Mode:       build.ModeExe,
 			CRTMode:    build.CRTNone,
-			LDFlags:    []string{"-lc"},
+			LDFlags:    []string{"-Wl,-lc"},
 			OptLevel:   build.OptO0,
 		}, ".")
 		if err == nil || !strings.Contains(err.Error(), "CRTNone") {
-			t.Fatalf("expected CRTNone compile-time gate error for -lc, got: %v", err)
+			t.Fatalf("expected CRTNone compile-time gate error for -Wl,-lc, got: %v", err)
 		}
 	})
 
 	t.Run("rejects_c_archive_with_cgo_and_crt_none", func(t *testing.T) {
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonearc\n\ngo 1.24\n")
-		writeTestFile(t, modDir, "helper.c", "int c_helper(void) { return 9; }\n")
 		writeTestFile(t, modDir, "main.go", `package main
 
-//go:linkname cHelper C.c_helper
-func cHelper() int32
+/*
+static int c_helper(void) { return 9; }
+*/
+import "C"
 
 //export GoArcHelper
-func GoArcHelper() int32 { return cHelper() }
+func GoArcHelper() int32 { return int32(C.c_helper()) }
 
 func main() {}
 `)
@@ -561,7 +623,7 @@ func main() {}
 			OptLevel:   build.OptO0,
 		}, ".")
 		if err == nil || !strings.Contains(err.Error(), "CRTNone") {
-			t.Fatalf("expected CRTNone compile-time gate error for c-archive with C interop, got: %v", err)
+			t.Fatalf("expected CRTNone compile-time gate error for c-archive with CGo, got: %v", err)
 		}
 	})
 }

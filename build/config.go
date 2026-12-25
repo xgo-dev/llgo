@@ -9,10 +9,21 @@ import (
 type CRTMode uint8
 
 const (
-	// CRTAuto resolves automatically from target and build mode:
-	//   - CRTSystem on desktop executables (Darwin, Linux, Windows, and WASI with SDK)
-	//   - CRTHostOwned on c-archive, c-shared, and plugin outputs
-	//   - CRTNone on embedded/freestanding targets (or WASI without wasi-sdk)
+	// CRTAuto resolves automatically in strict precedence order:
+	//   1. Target.CRTMode (e.g. target JSON "crt-mode"), when non-empty.
+	//   2. Build mode: ModeCArchive, ModeCShared, and ModePlugin -> CRTHostOwned.
+	//   3. Embedded targets: CRTNone if freestanding opt-outs apply (NoDefaultLibs,
+	//      Target.Libc=="none", "freestanding" tag, or -nostdlib/-nodefaultlibs/
+	//      -nostartfiles flags) or no Target.Libc / CRT startup object is present;
+	//      otherwise CRTSystem (e.g. boards declaring libc "picolibc"/"newlib-esp32").
+	//   4. WASI/Wasm executables: CRTSystem when wasi-sdk SDKPath or explicit crt1*.o
+	//      is configured without freestanding opt-outs; otherwise CRTNone.
+	//   5. Desktop executables (Darwin, Linux, Windows): CRTNone when freestanding
+	//      opt-outs apply (NoDefaultLibs, Target.Libc=="none", "freestanding" or
+	//      "baremetal" tags, or -nostdlib/-nodefaultlibs/-nostartfiles//NODEFAULTLIB);
+	//      otherwise CRTSystem. On Windows, CRTNone omits MSVC CRT libraries while
+	//      keeping Win32 OS import libraries unless opted out via NoDefaultLibs,
+	//      /NODEFAULTLIB, freestanding tags, or non-MSVC triples.
 	CRTAuto CRTMode = iota
 	// CRTSystem uses the target OS CRT startup and standard C library initialization.
 	CRTSystem
