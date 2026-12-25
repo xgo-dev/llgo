@@ -40,16 +40,130 @@ func (e *emitter) recordEmittedTypeSym(sym, str string) {
 	e.emittedTypeSyms = append(e.emittedTypeSyms, emittedTypeRef{sym: sym, str: str})
 }
 
-// emitTypelinks emits a static read-only table of all RTTI *abi.Type pointers
-// emitted for pkg (`<pkg>.$typelinks`), a 4-word intrusive list node
+func isTypelinkCompositeKind(t goir.Type) bool {
+	if !t.Valid() || t.Name() != "" {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypePointer, goir.TypeArray, goir.TypeChan, goir.TypeMap, goir.TypeSlice:
+		return true
+	case goir.TypeFunc:
+		return !t.IsNativeFunc()
+	case goir.TypeStruct:
+		return !t.HasHostLayout()
+	default:
+		return false
+	}
+}
+
+// isReflectConstructible reports whether t can be obtained or dynamically
+// constructed by reflect (either directly in the reflect-visible closure, or
+// an unnamed composite whose component types are all reflect-constructible).
+func (e *emitter) isReflectConstructible(t goir.Type, active map[goir.TypeID]bool) bool {
+	if !isDataType(t) {
+		return false
+	}
+	if e.opts.TypelinkVisible == nil {
+		return true
+	}
+	if e.opts.TypelinkVisible(e.typeDesc(t)) {
+		return true
+	}
+	if !isTypelinkCompositeKind(t) {
+		return false
+	}
+	if active[t.ID()] {
+		return false
+	}
+	if active == nil {
+		active = make(map[goir.TypeID]bool, 4)
+	}
+	active[t.ID()] = true
+	defer delete(active, t.ID())
+
+	switch t.Kind() {
+	case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan:
+		return e.isReflectConstructible(t.Elem(), active)
+	case goir.TypeMap:
+		return e.isReflectConstructible(t.Key(), active) && e.isReflectConstructible(t.Elem(), active)
+	case goir.TypeFunc:
+		for i := range t.NumParams() {
+			if !e.isReflectConstructible(t.Param(i), active) {
+				return false
+			}
+		}
+		for i := range t.NumResults() {
+			if !e.isReflectConstructible(t.Result(i), active) {
+				return false
+			}
+		}
+		return true
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			if !e.isReflectConstructible(t.FieldType(i), active) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
+	if e.opts.SkipTypelinks || sym == "" {
+		return
+	}
+	if e.opts.OpenWorldTypelinks {
+		e.recordEmittedTypeSym(sym, str)
+		return
+	}
+	if !isTypelinkCompositeKind(t) {
+		return
+	}
+	if e.isReflectConstructible(t, nil) {
+		e.recordEmittedTypeSym(sym, str)
+	}
+}
+
+func (e *emitter) recordSyntheticElemTypelink(elem goir.Type, sym, str string) {
+	if e.opts.SkipTypelinks || sym == "" {
+		return
+	}
+	if e.opts.OpenWorldTypelinks || e.isReflectConstructible(elem, nil) {
+		e.recordEmittedTypeSym(sym, str)
+	}
+}
+
+func (e *emitter) recordSyntheticFuncTypelink(params, results []goir.Type, sym, str string) {
+	if e.opts.SkipTypelinks || sym == "" {
+		return
+	}
+	if !e.opts.OpenWorldTypelinks && e.opts.TypelinkVisible != nil {
+		for _, pt := range params {
+			if !e.isReflectConstructible(pt, nil) {
+				return
+			}
+		}
+		for _, rt := range results {
+			if !e.isReflectConstructible(rt, nil) {
+				return
+			}
+		}
+	}
+	e.recordEmittedTypeSym(sym, str)
+}
+
+// emitTypelinks emits a static read-only table of eligible RTTI *abi.Type
+// pointers for pkg (`<pkg>.$typelinks`), a 4-word intrusive list node
 // (`<pkg>.$typelinkNode`), and a zero-allocation registration helper
 // `<pkg>.$registerTypelinks()` calling `runtime.rtRegisterTypelinks(&node)`.
 //
-// Entry main only invokes `<pkg>.$registerTypelinks()` when package `reflect`
-// is reachable, allowing the system linker to dead-strip typelink tables from
-// non-reflection binaries with zero size overhead.
+// When SkipTypelinks is true, nothing is emitted. When SkipTypelinks is false
+// and all descriptors in pkg are filtered out, a no-op `<pkg>.$registerTypelinks`
+// is emitted so entry startup links cleanly with zero RTTI retention.
 func (e *emitter) emitTypelinks() {
-	if e.pkg.PkgPath() == "" || len(e.emittedTypeSyms) == 0 {
+	if e.pkg.PkgPath() == "" || e.opts.SkipTypelinks {
 		return
 	}
 	e.ensureTypes()
@@ -64,6 +178,20 @@ func (e *emitter) emitTypelinks() {
 		refs = append(refs, r)
 	}
 	if len(refs) == 0 {
+		if HasTypelinks(e.pkg) {
+			regFnSym := TypelinkRegisterSym(e.pkg.PkgPath())
+			if !e.seenFuncs[regFnSym] {
+				e.seenFuncs[regFnSym] = true
+				fn := e.cgu.AddFunc(lir.FuncSpec{
+					Sym:     regFnSym,
+					Sig:     lir.FuncSig{CallConv: lir.CCGo},
+					Linkage: lir.LinkExternal,
+					Vis:     e.symVis(),
+				})
+				b0 := fn.NewBlock()
+				b0.Set(lir.BlockRet, nil, nil)
+			}
+		}
 		return
 	}
 	slices.SortFunc(refs, func(a, b emittedTypeRef) int {

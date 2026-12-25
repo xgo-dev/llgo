@@ -239,7 +239,7 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	b.finish(sym, e.symVis())
-	e.recordEmittedTypeSym(sym, strText)
+	e.recordSyntheticElemTypelink(elem, sym, strText)
 	return sym
 }
 
@@ -288,7 +288,7 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 	b.putPtr(cs, e.typeSym(elem))
 	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff)
 	b.finishWithLinkage(sym, linkage, e.symVis())
-	e.recordEmittedTypeSym(sym, strText)
+	e.recordSyntheticElemTypelink(elem, sym, strText)
 	return sym
 }
 
@@ -377,6 +377,8 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 		pos += ws
 	}
 	b.finish(sym, e.symVis())
-	e.recordEmittedTypeSym(sym, strText)
+	if !isNative {
+		e.recordSyntheticFuncTypelink(params, results, sym, strText)
+	}
 	return sym
 }

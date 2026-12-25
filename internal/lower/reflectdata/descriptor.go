@@ -331,7 +331,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	ws, cs := e.wordSize, e.abiTypeSize
 	nameText := formatGoTypeString(t, nil)
-	e.recordEmittedTypeSym(sym, nameText)
+	e.recordTypeForTypelinks(t, sym, nameText)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -479,7 +479,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		if pkgPath := typeDeclPkgPath(t); pkgPath != "" {
 			b.putPtr(cs, e.emitABINameGlobal(sym+"$pkg", pkgPath, "", false, false))
 		}
-		if n := t.NumFields(); n > 0 {
+		if n := t.NumFields(); n > 0 && !e.shouldDropStructFields(t) {
 			fieldsSym := e.emitStructFields(sym, t)
 			b.putPtr(cs+ws, fieldsSym)
 			e.putWord(b.buf[cs+2*ws:cs+3*ws], uint64(n))
@@ -554,6 +554,13 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 		binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
 	}
+}
+
+func (e *emitter) shouldDropStructFields(t goir.Type) bool {
+	if e.opts.DropStructFields == nil {
+		return false
+	}
+	return e.opts.DropStructFields(e.typeDesc(t))
 }
 
 func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {

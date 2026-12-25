@@ -552,6 +552,8 @@ func (a *analyzeState) publishInlineCandidates() {
 			cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 			cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
 			cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
+			cp.BoxedTypes = slices.Clone(fs.BoxedTypes)
+			cp.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
 			cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
 			cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 			end := len(fs.Escape.RetSlotParamMasks)

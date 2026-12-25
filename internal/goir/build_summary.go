@@ -60,6 +60,7 @@ func ComputeSummary(p *Package) *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
+	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes = collectPkgTypeGraph(p)
 	refinePkgLocalEscapes(p, raw.Funcs)
 
 	raw.Hash = raw.Digest()
@@ -150,6 +151,7 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
+	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes = collectPkgTypeGraph(b.pkg)
 	refinePkgLocalEscapes(b.pkg, raw.Funcs)
 
 	raw.Hash = raw.Digest()
@@ -289,6 +291,10 @@ func mergeReachUses(a, b ReachUses) ReachUses {
 		UsesReflect:            a.UsesReflect || b.UsesReflect,
 		UsesMethodMetadata:     a.UsesMethodMetadata || b.UsesMethodMetadata,
 		UsesDynamicIfaceAssert: a.UsesDynamicIfaceAssert || b.UsesDynamicIfaceAssert,
+		UsesTypeLinks:          a.UsesTypeLinks || b.UsesTypeLinks,
+		UsesStructOf:           a.UsesStructOf || b.UsesStructOf,
+		UsesDirectTypeLinks:    a.UsesDirectTypeLinks || b.UsesDirectTypeLinks,
+		UsesReflectTypeSynth:   a.UsesReflectTypeSynth || b.UsesReflectTypeSynth,
 		RuntimeInit:            a.RuntimeInit | b.RuntimeInit,
 	}
 }
@@ -366,6 +372,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	directCalls := make(map[string]struct{})
 	ifaceSlots := make(map[string]struct{})
 	ifaceMethodNames := make(map[string]struct{})
+	boxedTypes := make(map[string]struct{})
+	typeAssertTypes := make(map[string]struct{})
 	dataRefs := make(map[string]struct{})
 	funcValSigs := make(map[FuncSigTarget]struct{})
 	indirectCallSigs := make(map[string]struct{})
@@ -402,6 +410,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpCall:
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+					recordReflectTypeCapRef(sym, name, &fs)
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
@@ -460,6 +469,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpFuncAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					recordReflectTypeCapRef(sym, name, &fs)
 					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
 						fs.RuntimeInit |= UsesPanic | UsesAlloc
@@ -479,6 +489,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				}
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					recordReflectTypeCapRef(sym, name, &fs)
 					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
 						fs.RuntimeInit |= UsesPanic | UsesAlloc
@@ -504,11 +515,18 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				if !isZeroSizedConcreteMakeIface(v) {
 					fs.RuntimeInit |= UsesAlloc
 				}
-				if v.NumArgs() >= 1 {
-					srcT := v.Arg(0).Type()
-					if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {
-						srcT = p.Type(v.AuxType())
+				var srcT Type
+				if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {
+					srcT = p.Type(v.AuxType())
+				} else if v.NumArgs() >= 1 {
+					srcT = v.Arg(0).Type()
+				}
+				if srcT.Valid() && srcT.Kind() != TypeInterface && !isNonDataKind(srcT.Kind()) {
+					if tk := CanonicalTypeKey(srcT); tk != "" && tk != "invalid" {
+						boxedTypes[tk] = struct{}{}
 					}
+				}
+				if v.NumArgs() >= 1 {
 					dstT := v.Type()
 					if dstT.IsTuple() && dstT.NumTupleElems() > 0 {
 						dstT = dstT.TupleElem(0)
@@ -541,12 +559,14 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					recordReflectTypeCapRef(sym, name, &fs)
 				}
 			case OpDeferPush:
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+					recordReflectTypeCapRef(sym, name, &fs)
 				} else if v.NumArgs() > 0 {
 					if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
 						indirectCallSigs[sk] = struct{}{}
@@ -562,6 +582,14 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpPanic:
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
+				if v.NumArgs() >= 1 {
+					argT := v.Arg(0).Type()
+					if argT.Valid() && argT.Kind() != TypeInterface && !isNonDataKind(argT.Kind()) {
+						if tk := CanonicalTypeKey(argT); tk != "" && tk != "invalid" {
+							boxedTypes[tk] = struct{}{}
+						}
+					}
+				}
 			case OpRecover:
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
@@ -574,6 +602,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					if at.Kind() == TypeInterface && !at.IsEmptyInterface() {
 						fs.UsesDynamicIfaceAssert = true
 						collectDirectIfaceMethodNames(at, ifaceMethodNames)
+					} else if at.Valid() && at.Kind() != TypeInterface && !isNonDataKind(at.Kind()) &&
+						v.Type().IsTuple() && v.Type().NumTupleElems() == 3 {
+						if tk := CanonicalTypeKey(at); tk != "" && tk != "invalid" {
+							typeAssertTypes[tk] = struct{}{}
+						}
 					}
 				}
 			case OpCoroSuspend:
@@ -594,6 +627,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.DirectCalls = sortedKeys(directCalls)
 	fs.IfaceCallSlots = sortedKeys(ifaceSlots)
 	fs.IfaceMethodNames = sortedKeys(ifaceMethodNames)
+	fs.BoxedTypes = sortedKeys(boxedTypes)
+	fs.TypeAssertTypes = sortedKeys(typeAssertTypes)
 	fs.DataRefs = sortedKeys(dataRefs)
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)

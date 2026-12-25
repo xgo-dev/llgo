@@ -28,7 +28,7 @@ func PlanKey(deps map[string][32]byte, entry [32]byte, opts PlanOptions) [32]byt
 	slices.Sort(keep)
 	keep = slices.Compact(keep)
 	h := sha256.New()
-	h.Write([]byte("llgo-ipa-plan-v1\x00"))
+	h.Write([]byte("llgo-ipa-plan-v2\x00"))
 	h.Write(opts.BuildConfigSalt[:])
 	if opts.PluginHostOpenWorld {
 		h.Write([]byte{1})
@@ -78,6 +78,7 @@ type PkgFacts struct {
 type ProgramCaps struct {
 	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert, PluginHostOpenWorld bool
 	UnboundedDynamicIfaceAssert                                                  bool
+	NeedsTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth      bool
 	RuntimeInitFlags                                                             goir.RuntimeInitFlags
 }
 
@@ -99,6 +100,10 @@ func (c *ProgramCaps) include(u goir.ReachUses) {
 		c.UsesDynamicIfaceAssert = true
 		c.UnboundedDynamicIfaceAssert = true
 	}
+	c.NeedsTypeLinks = c.NeedsTypeLinks || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
+	c.UsesStructOf = c.UsesStructOf || u.UsesStructOf
+	c.UsesDirectTypeLinks = c.UsesDirectTypeLinks || u.UsesDirectTypeLinks
+	c.UsesReflectTypeSynth = c.UsesReflectTypeSynth || u.UsesReflectTypeSynth || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
 	c.RuntimeInitFlags |= u.RuntimeInit
 }
 
@@ -111,6 +116,10 @@ func (c *ProgramCaps) includeFunc(u goir.ReachUses, hasBoundedMethodNames bool) 
 			c.UnboundedDynamicIfaceAssert = true
 		}
 	}
+	c.NeedsTypeLinks = c.NeedsTypeLinks || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
+	c.UsesStructOf = c.UsesStructOf || u.UsesStructOf
+	c.UsesDirectTypeLinks = c.UsesDirectTypeLinks || u.UsesDirectTypeLinks
+	c.UsesReflectTypeSynth = c.UsesReflectTypeSynth || u.UsesReflectTypeSynth || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
 	c.RuntimeInitFlags |= u.RuntimeInit
 }
 
@@ -170,6 +179,9 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 	}
 	for _, mk := range p.liveMethodNames {
 		n += 16 + int64(len(mk))
+	}
+	for tk := range p.visibleTypes {
+		n += 32 + int64(len(tk))
 	}
 	for k := range p.pkgSliceHash {
 		n += 64 + int64(len(k))

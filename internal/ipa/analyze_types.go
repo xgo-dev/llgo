@@ -1,0 +1,133 @@
+package ipa
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
+
+// analyzeTypeDomain solves the closed-world reflect-visibility and interface
+// type-domain fixed point after reachability and method-liveness drain.
+//
+// Soundness contract:
+//   - Under PluginHostOpenWorld or missing Reach metadata, closedTypeDomain is
+//     false and NeedsTypeLinks / UsesDirectTypeLinks / UsesReflectTypeSynth
+//     stay conservatively enabled.
+//   - In a closed world, visibleTypes is the monotone transitive closure of all
+//     concrete types boxed by OpMakeIface / OpPanic in reachable functions,
+//     propagated across structural TypeChildren (fields, elements, keys,
+//     params, results, interface method signatures), observable concrete
+//     MethodTypeChildren (methods retained in UncommonType), and T -> *T when
+//     dynamic pointer synthesis (PointerTo / New / Addr) is reachable.
+func (a *analyzeState) analyzeTypeDomain() {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+		a.pf.closedTypeDomain = false
+		a.pf.caps.NeedsTypeLinks = true
+		a.pf.caps.UsesDirectTypeLinks = true
+		a.pf.caps.UsesReflectTypeSynth = true
+		return
+	}
+
+	// Belt-and-suspenders scan over reachable non-runtime-seeded function symbols
+	// so indirect reachability of reflect type constructors / typelinks never
+	// escapes per-callsite flag recording, while uncalled runtime linkname defs
+	// (such as runtime's reflect.compiledTypelinks/reflect.typelinks) do not
+	// falsely enable typelinks when nothing calls them.
+	for sym := range a.funcReachable {
+		if rec, ok := a.funcBySym[sym]; ok && a.pkgSeedAll[rec.pkgPath] {
+			continue
+		}
+		if goir.IsReflectTypeLinksSym(sym) {
+			a.pf.caps.NeedsTypeLinks = true
+		}
+		if goir.IsReflectStructOfSym(sym) {
+			a.pf.caps.UsesStructOf = true
+			a.pf.caps.NeedsTypeLinks = true
+		}
+		if goir.IsReflectTypeSynthSym(sym) {
+			a.pf.caps.UsesReflectTypeSynth = true
+		}
+	}
+	if a.pf.caps.UsesStructOf || a.pf.caps.UsesDirectTypeLinks {
+		a.pf.caps.NeedsTypeLinks = true
+	}
+	if a.pf.caps.NeedsTypeLinks {
+		a.pf.caps.UsesReflectTypeSynth = true
+	}
+
+	a.pf.closedTypeDomain = true
+
+	// Merge structural TypeChildren and concrete MethodTypeChildren across all
+	// indexed summaries so cross-package named types never miss field/method
+	// children defined in their declaring package.
+	typeChildren := make(map[string][]string)
+	methodEdgesByRecv := make(map[string][]goir.MethodTypeEdge)
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil {
+			continue
+		}
+		for parent, children := range s.TypeChildren {
+			if len(children) > 0 {
+				typeChildren[parent] = append(typeChildren[parent], children...)
+			}
+		}
+		for _, edge := range s.MethodTypeChildren {
+			if edge.Receiver != "" && len(edge.Types) > 0 {
+				methodEdgesByRecv[edge.Receiver] = append(methodEdgesByRecv[edge.Receiver], edge)
+			}
+		}
+	}
+
+	visible := make(map[string]bool)
+	var queue []string
+	enqueue := func(tk string) {
+		if tk == "" || tk == "invalid" || visible[tk] {
+			return
+		}
+		visible[tk] = true
+		queue = append(queue, tk)
+	}
+
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil || !a.pkgReachable[pkgPath] {
+			continue
+		}
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			if fs.Sym == "" || !a.funcReachable[fs.Sym] {
+				continue
+			}
+			for _, tk := range fs.BoxedTypes {
+				enqueue(tk)
+			}
+		}
+	}
+
+	allMethodMeta := a.pf.caps.MethodMetadataObservable()
+	canSynthesizePtr := a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
+	for head := 0; head < len(queue); head++ {
+		tk := queue[head]
+		for _, ch := range typeChildren[tk] {
+			enqueue(ch)
+		}
+		for _, edge := range methodEdgesByRecv[tk] {
+			if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+				for _, mt := range edge.Types {
+					enqueue(mt)
+				}
+			}
+		}
+		if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
+			ptrKey := "*" + tk
+			if len(methodEdgesByRecv[ptrKey]) > 0 || len(typeChildren[ptrKey]) > 0 {
+				enqueue(ptrKey)
+			}
+		}
+	}
+
+	if len(visible) > 0 {
+		a.pf.visibleTypes = visible
+	}
+}

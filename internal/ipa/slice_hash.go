@@ -84,12 +84,21 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(p.MethodMetadataObservableForPkg(pkg.PkgPath))
 		h.Write(p.liveMethodNamesHash[:])
 	}
-
 	sharedStd := facts.KeepAllSafeStd
+	needsTypeLinks := p.NeedsTypeLinksForPkg(pkg.PkgPath)
+	writeBool(needsTypeLinks)
+	writeBool(p.caps.UsesDirectTypeLinks)
+	if !sharedStd {
+		writeBool(p.closedTypeDomain)
+		writeBool(p.caps.UsesStructOf)
+		writeBool(p.caps.UsesReflectTypeSynth)
+	}
+
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})
 	slotSet := make(map[string]struct{})
 	indirectSigSet := make(map[string]struct{})
+	typeAssertSet := make(map[string]struct{})
 	expandedInline := make(map[string]bool)
 
 	var calleeQueue []string
@@ -121,6 +130,12 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 		indirectSigSet[sk] = struct{}{}
 	}
+	addTypeAssert := func(tk string) {
+		if tk == "" || sharedStd {
+			return
+		}
+		typeAssertSet[tk] = struct{}{}
+	}
 
 	for i := range pkg.Funcs {
 		fs := &pkg.Funcs[i]
@@ -133,6 +148,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 		for _, sk := range fs.IndirectCallSigs {
 			addIndirectSig(sk)
+		}
+		for _, tk := range fs.TypeAssertTypes {
+			addTypeAssert(tk)
 		}
 	}
 	var pkgBoxedBySlot map[string][]string
@@ -174,6 +192,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 					}
 					for _, sk := range inl.IndirectCallSigs {
 						addIndirectSig(sk)
+					}
+					for _, tk := range inl.TypeAssertTypes {
+						addTypeAssert(tk)
 					}
 				}
 			}
@@ -305,6 +326,52 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			writeStr(sk)
 			writeBool(p.FuncSigMaySuspendForPkg(pkg.PkgPath, sk))
 			writeBool(p.FuncSigMayPanicForPkg(pkg.PkgPath, sk))
+		}
+	}
+
+	if len(typeAssertSet) > 0 {
+		tks := make([]string, 0, len(typeAssertSet))
+		for tk := range typeAssertSet {
+			tks = append(tks, tk)
+		}
+		slices.Sort(tks)
+		for _, tk := range tks {
+			writeStr(tk)
+			writeBool(p.CanRejectInterfaceTypeForPkg(pkg.PkgPath, tk))
+		}
+	}
+
+	if !sharedStd && len(pkg.StructTypes) > 0 {
+		sts := slices.Clone(pkg.StructTypes)
+		slices.Sort(sts)
+		sts = slices.Compact(sts)
+		for _, sk := range sts {
+			writeStr(sk)
+			writeBool(p.CanDropStructFieldsForPkg(pkg.PkgPath, sk))
+		}
+	}
+
+	if !sharedStd && needsTypeLinks && p.closedTypeDomain && !p.caps.UsesDirectTypeLinks {
+		tlSet := make(map[string]struct{}, len(pkg.TypeChildren)+len(pkg.StructTypes))
+		for parent, children := range pkg.TypeChildren {
+			tlSet[parent] = struct{}{}
+			for _, ch := range children {
+				tlSet[ch] = struct{}{}
+			}
+		}
+		for _, sk := range pkg.StructTypes {
+			tlSet[sk] = struct{}{}
+		}
+		if len(tlSet) > 0 {
+			tks := make([]string, 0, len(tlSet))
+			for tk := range tlSet {
+				tks = append(tks, tk)
+			}
+			slices.Sort(tks)
+			for _, tk := range tks {
+				writeStr(tk)
+				writeBool(p.IsReflectVisibleTypeForPkg(pkg.PkgPath, tk))
+			}
 		}
 	}
 
@@ -471,6 +538,8 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 				cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
 				cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
+				cp.BoxedTypes = slices.Clone(fs.BoxedTypes)
+				cp.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
 				cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
 				cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)

@@ -103,6 +103,8 @@ func rebuildWithDevirtRewrites(
 	fn goir.Func,
 	monoSites map[uint32]monoRewrite,
 	biSites map[uint32]biRewrite,
+	deadTypeAsserts map[uint32]deadTypeAssertRewrite,
+	pruned prunedCFGPlan,
 	specTargets map[uint32]specCallRewrite,
 	tIdx *goir.TypeMapper,
 	opts Options,
@@ -110,7 +112,10 @@ func rebuildWithDevirtRewrites(
 	uptrT := tIdx.FindOrAddBasicType(goir.TypeUnsafePtr)
 	boolT := tIdx.FindOrAddBasicType(goir.TypeBool)
 
-	rpo := fn.DomTree().RPO()
+	rpo := pruned.rpo
+	if len(rpo) == 0 {
+		rpo = fn.DomTree().RPO()
+	}
 	nOldBlocks := fn.NumBlocks()
 
 	fb := fn.CloneInto(pkg)
@@ -150,6 +155,34 @@ func rebuildWithDevirtRewrites(
 	// supplying PhiIncoming entries for any target block whose Phis were already emitted.
 	wireTerminator := func(oldBi int, curExit goir.Block) {
 		ob := fn.BlockAt(oldBi)
+		if ob.Kind() == goir.BlockIf && len(pruned.constCond) > 0 && ob.NumControls() == 1 && ob.NumSuccs() == 2 {
+			if truth, known := pruned.constCond[uint32(ob.Control(0))]; known {
+				chosenSlot := 1
+				if truth {
+					chosenSlot = 0
+				}
+				tgtOld := int(ob.Succ(chosenSlot))
+				oldPredIdx := findOldPredIdx(oldBi, chosenSlot, tgtOld)
+				spec := goir.Plain(oldToEntry[tgtOld].BlockID())
+				wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx})
+				if len(emittedPhis[tgtOld]) > 0 {
+					var incomings []goir.PhiIncoming
+					for pi, newPhi := range emittedPhis[tgtOld] {
+						oldPhi := oldPhis[tgtOld][pi]
+						argVal := valMap[uint32(oldPhi.ArgID(oldPredIdx))]
+						incomings = append(incomings, goir.PhiIncoming{
+							Phi:   newPhi.ID(),
+							Value: argVal.ID(),
+						})
+					}
+					spec = spec.WithEdgePhis(0, incomings...)
+				}
+				curExit.Set(spec)
+				curExit.SetTermLoc(ob.TermLoc())
+				curExit.SetTermInlSite(ob.TermInlSite())
+				return
+			}
+		}
 		nSuccs := ob.NumSuccs()
 		targets := makeSlice(curExit.BlockID(), nSuccs)
 		for si := range nSuccs {
@@ -365,6 +398,26 @@ func rebuildWithDevirtRewrites(
 				continue
 			}
 
+			// Handle closed-world unboxed comma-ok OpTypeAssert -> (zero, false, mem).
+			if dta, ok := deadTypeAsserts[key]; ok {
+				curMem := valMap[uint32(v.MemoryArg())]
+				var zeroVal goir.Value
+				if pruned.select0Used[key] {
+					zeroVal = curBlk.AddOp(goir.OpConstZero, dta.targetTID, noMem, 0, 0, 0)
+					zeroVal.SetLoc(v.Loc())
+					zeroVal.SetInlSite(v.InlSite())
+				}
+				constFalse := curBlk.AddConstInt(dta.boolTID, 0)
+				constFalse.SetLoc(v.Loc())
+				constFalse.SetInlSite(v.InlSite())
+				tupleMap[key] = []goir.Value{zeroVal, constFalse, curMem}
+				if opts.Debug > 0 && opts.DiagWriter != nil {
+					fmt.Fprintf(opts.DiagWriter, "%s: folded unboxed type assert %s -> (zero, false)\n",
+						fn.Sym(), goir.CanonicalTypeKey(pkg.Type(dta.targetTID)))
+				}
+				continue
+			}
+
 			// Handle specialized higher-order OpCall.
 			if sw, ok := specTargets[key]; ok {
 				curMem := valMap[uint32(v.MemoryArg())]
@@ -401,8 +454,14 @@ func rebuildWithDevirtRewrites(
 		wireTerminator(oldBi, curBlk)
 	}
 
-	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
-	fn.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
+	remapVal := func(id ssa.ValueID) ssa.ValueID {
+		if nv, ok := valMap[uint32(id)]; ok {
+			return nv.ID()
+		}
+		return ssa.NoValue
+	}
+	fn.RemapResultSlots(fb, remapVal)
+	fn.RemapVars(fb, remapVal)
 	pkg.ReplaceFunc(fb)
 	return nil
 }

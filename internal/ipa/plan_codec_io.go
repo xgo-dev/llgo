@@ -68,6 +68,10 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) error {
 	w.bool(fs.UsesReflect)
 	w.bool(fs.UsesMethodMetadata)
 	w.bool(fs.UsesDynamicIfaceAssert)
+	w.bool(fs.UsesTypeLinks)
+	w.bool(fs.UsesStructOf)
+	w.bool(fs.UsesDirectTypeLinks)
+	w.bool(fs.UsesReflectTypeSynth)
 	w.u8(uint8(fs.RuntimeInit))
 	if err := w.str(fs.Sym); err != nil {
 		return err
@@ -100,6 +104,12 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) error {
 		if err := w.str(bi.Receiver); err != nil {
 			return err
 		}
+	}
+	if err := w.strSlice(fs.BoxedTypes); err != nil {
+		return err
+	}
+	if err := w.strSlice(fs.TypeAssertTypes); err != nil {
+		return err
 	}
 	if err := w.count(len(fs.FuncValSigs)); err != nil {
 		return err
@@ -277,6 +287,18 @@ func (r *binReader) funcSummary() (goir.FuncSummary, error) {
 	if fs.UsesDynamicIfaceAssert, err = r.bool(); err != nil {
 		return fs, err
 	}
+	if fs.UsesTypeLinks, err = r.bool(); err != nil {
+		return fs, err
+	}
+	if fs.UsesStructOf, err = r.bool(); err != nil {
+		return fs, err
+	}
+	if fs.UsesDirectTypeLinks, err = r.bool(); err != nil {
+		return fs, err
+	}
+	if fs.UsesReflectTypeSynth, err = r.bool(); err != nil {
+		return fs, err
+	}
 	rtFlags, err := r.u8()
 	if err != nil {
 		return fs, err
@@ -317,6 +339,12 @@ func (r *binReader) funcSummary() (goir.FuncSummary, error) {
 				return fs, err
 			}
 		}
+	}
+	if fs.BoxedTypes, err = r.strSlice(); err != nil {
+		return fs, err
+	}
+	if fs.TypeAssertTypes, err = r.strSlice(); err != nil {
+		return fs, err
 	}
 	nFVT, err := r.countMinBytes(8)
 	if err != nil {

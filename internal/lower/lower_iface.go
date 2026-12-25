@@ -5,8 +5,10 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -411,4 +413,49 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+}
+
+func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper) reflectdata.Options {
+	var liveMethodNames map[string]bool
+	var dropStructFields func(string) bool
+	var typelinkVisible func(string) bool
+	pruneMT := false
+	keepMethodMeta := false
+	skipTypelinks := false
+	openWorldTypelinks := false
+	if facts != nil {
+		keepMethodMeta = facts.MethodMetadataObservableForPkg(pkgPath)
+		if liveNames := facts.LiveMethodNamesForPkg(pkgPath); liveNames != nil {
+			pruneMT = true
+			liveMethodNames = make(map[string]bool, len(liveNames))
+			for _, mk := range liveNames {
+				liveMethodNames[mk] = true
+			}
+		}
+		caps := facts.ProgramCaps()
+		skipTypelinks = !facts.NeedsTypeLinksForPkg(pkgPath)
+		openWorldTypelinks = caps.PluginHostOpenWorld || caps.UsesDirectTypeLinks
+		if !facts.IsSharedStdPkg(pkgPath) && facts.ClosedTypeDomain() && !caps.UsesDirectTypeLinks {
+			dropStructFields = func(typeKey string) bool {
+				return facts.CanDropStructFieldsForPkg(pkgPath, typeKey)
+			}
+			typelinkVisible = func(typeKey string) bool {
+				return facts.IsReflectVisibleTypeForPkg(pkgPath, typeKey)
+			}
+		}
+	}
+	return reflectdata.Options{
+		PruneMethodTables:   pruneMT,
+		KeepMethodMetadata:  keepMethodMeta,
+		LiveMethodNames:     liveMethodNames,
+		DropStructFields:    dropStructFields,
+		SkipTypelinks:       skipTypelinks,
+		TypelinkVisible:     typelinkVisible,
+		OpenWorldTypelinks:  openWorldTypelinks,
+		Target:              opts.Target,
+		GoVersion:           opts.GoVersion,
+		CallConv:            opts.CallConv,
+		HideInternalSymbols: opts.HideInternalSymbols,
+		Types:               tm,
+	}
 }
