@@ -433,14 +433,10 @@ func stripConcreteRecvSigStr(cmStr, imStr string) bool {
 			}
 		case ',':
 			if depth == 0 {
-				next := i + 1
-				if next < len(cmStr) && cmStr[next] == ' ' {
-					next++
-				}
-				restLen := len(cmStr) - next
+				restLen := len(cmStr) - (i + 1)
 				return len(imStr) == 5+restLen &&
 					memequal(unsafe.Add(unsafe.Pointer(unsafe.StringData(imStr)), 5),
-						unsafe.Add(unsafe.Pointer(unsafe.StringData(cmStr)), next), uintptr(restLen))
+						unsafe.Add(unsafe.Pointer(unsafe.StringData(cmStr)), i+1), uintptr(restLen))
 			}
 		}
 	}
@@ -592,11 +588,3 @@ func panicAssert(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) {
 	}
 	rtPanicTypeAssertion(interRaw, actualRaw, wantRaw)
 }
-
-// PanicNilError happens when code calls panic(nil) (Go 1.21+).
-type PanicNilError struct {
-	_ [0]*PanicNilError
-}
-
-func (*PanicNilError) Error() string { return "panic called with nil argument" }
-func (*PanicNilError) RuntimeError() {}

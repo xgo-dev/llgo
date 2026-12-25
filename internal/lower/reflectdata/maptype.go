@@ -166,14 +166,13 @@ func (e *emitter) emitMapGroupType(
 		})
 	}
 
-	groupDesc := "group[" + e.typeDesc(keyT) + "]" + e.typeDesc(elemT)
-	groupName := "map.group[" + formatGoTypeString(keyT, nil) + "]" + formatGoTypeString(elemT, nil)
+	groupName := "group[" + e.typeDesc(keyT) + "]" + e.typeDesc(elemT)
 	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeStruct))
 	align := uint8(max(groupAlign, 1))
 	b.writeABITypeHeader(
-		groupSize, groupPtrBytes, typeHash32(groupDesc),
+		groupSize, groupPtrBytes, typeHash32(groupName),
 		0, align, align, goirToABIKind[goir.TypeStruct],
-		"", gcDataSym, groupName, false,
+		"", gcDataSym, groupName,
 	)
 	b.finish(groupSym, lir.VisHidden)
 	return groupSym
@@ -195,7 +194,7 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 	b.writeABITypeHeader(
 		3*ws, ws, typeHash32(desc),
 		0, uint8(ws), uint8(ws), goirToABIKind[goir.TypeSlice],
-		"", gcSym, "[]"+formatGoTypeString(elem, nil), false,
+		"", gcSym, desc,
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	b.finish(sym, e.symVis())
@@ -267,7 +266,7 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 	b.writeABITypeHeader(
 		size, ptrData, typeHash32(desc),
 		tflag, uint8(size), uint8(size), kind,
-		"", gcSym, formatGoFuncString(params, results, fnSig.IsVariadic(), nil), false,
+		"", gcSym, desc,
 	)
 	inCount := uint16(len(params))
 	outCount := uint16(len(results))

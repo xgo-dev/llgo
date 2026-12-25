@@ -271,10 +271,16 @@ func (fl *funcLowerer) emitAssignConvert(val int, srcType, dstType gotypes.Type,
 
 func isAllocatingConversion(src, dst Type) bool {
 	sk, dk := src.Kind(), dst.Kind()
-	if (sk == TypeString && dk == TypeSlice) || (sk == TypeSlice && dk == TypeString) || (isIntKind(sk) && dk == TypeString) {
+	if sk == TypeString && dk == TypeSlice {
 		return true
 	}
-	return sk == TypeSlice && (dk == TypeArray || (dk == TypePointer && dst.Elem().Valid() && dst.Elem().Kind() == TypeArray))
+	if sk == TypeSlice && dk == TypeString {
+		return true
+	}
+	if isIntKind(sk) && dk == TypeString {
+		return true
+	}
+	return false
 }
 
 func (fl *funcLowerer) lowerIdent(id *ast.Ident) int {
@@ -532,7 +538,7 @@ func (fl *funcLowerer) lowerBinaryExpr(x *ast.BinaryExpr) int {
 	var lhs, rhs int
 	if x.Op == token.SHL || x.Op == token.SHR {
 		lhs = fl.lowerExprAs(x.X, resT)
-		rhs = fl.lowerShiftCount(x.Y)
+		rhs = fl.lowerExpr(x.Y)
 	} else if isComparisonOp(x.Op) {
 		cmpT := chooseCompareType(lhsT, rhsT)
 		lhs = fl.lowerExprAs(x.X, cmpT)
@@ -556,20 +562,6 @@ func (fl *funcLowerer) lowerBinaryExpr(x *ast.BinaryExpr) int {
 		pos:    x.Pos(),
 		slotID: -1,
 	})
-}
-
-func (fl *funcLowerer) lowerShiftCount(expr ast.Expr) int {
-	if tv, ok := fl.b.info.Types[expr]; ok && tv.Value != nil {
-		if b, isBasic := gotypes.Unalias(fl.substType(tv.Type)).(*gotypes.Basic); isBasic && (b.Info()&gotypes.IsUntyped) != 0 {
-			return fl.emitConstant(tv.Value, gotypes.Typ[gotypes.Uint], expr.Pos())
-		}
-	}
-	t := fl.exprConcreteType(expr)
-	if b, ok := gotypes.Unalias(t).Underlying().(*gotypes.Basic); ok &&
-		(b.Info()&gotypes.IsInteger) != 0 && (b.Info()&gotypes.IsUntyped) == 0 {
-		return fl.lowerExpr(expr)
-	}
-	return fl.lowerExprAs(expr, gotypes.Typ[gotypes.Uint])
 }
 
 func isComparisonOp(tok token.Token) bool {

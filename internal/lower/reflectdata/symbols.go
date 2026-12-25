@@ -279,8 +279,11 @@ func methodKey(name, pkgPath string) string {
 
 func parseRecvPkgPath(recv, fallback string) string {
 	base := strings.TrimPrefix(recv, "*")
-	if pkg, _, _ := parseNamedTypeIdentity(base); pkg != "" {
-		return pkg
+	if br := strings.IndexByte(base, '['); br >= 0 {
+		base = base[:br]
+	}
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		return base[:dot]
 	}
 	return fallback
 }

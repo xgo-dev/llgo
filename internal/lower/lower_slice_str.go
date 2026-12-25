@@ -434,26 +434,21 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 
 	case "unsafe.String":
 		p := fl.getVal(v.ArgID(0))
-		l := fl.lowerUnsafeLenCheck(v, p, 1, "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr")
+		l := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, p)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, l)
-		fl.bindSingleOrTuple(v, s2)
+		fl.valMap[v.ID()] = s2
 		return nil
 
 	case "unsafe.Slice":
 		p := fl.getVal(v.ArgID(0))
-		var elemSz int64 = 1
-		resTypes := fl.dataResultTypes(v)
-		if len(resTypes) > 0 && resTypes[0].Kind() == goir.TypeSlice && resTypes[0].Elem().Valid() {
-			elemSz = resTypes[0].Elem().Size()
-		}
-		l := fl.lowerUnsafeLenCheck(v, p, elemSz, "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr")
+		l := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, p)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, l)
 		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, l)
-		fl.bindSingleOrTuple(v, s3)
+		fl.valMap[v.ID()] = s3
 		return nil
 
 	case "complex":
@@ -510,59 +505,4 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 	}
 	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, physT, v.AuxInt(), sym, fl.resolveArgs(v)...)
 	return nil
-}
-
-// lowerUnsafeLenCheck enforces Go's unsafe.Slice / unsafe.String runtime checks
-// (negative length, int/address-space overflow, nil pointer with len > 0) and
-// returns the validated word-sized length.
-func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, elemSz int64, panicLenSym, panicNilSym string) ssa.ValueID {
-	lenGo := v.Arg(1)
-	lenRaw := fl.getVal(v.ArgID(1))
-	lk := lenGo.Type().Kind()
-	lw := intBitWidth(lk, fl.tl.wordSize)
-	wordBits := fl.tl.wordSize * 8
-	lSigned := isSignedIntKind(lk)
-
-	// 1. Validate len fits in non-negative signed Go int: [0, MaxInt].
-	lenPhys := fl.lirFn.Value(lenRaw).TypeID
-	zeroLen := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, lenPhys, 0, "")
-	if lSigned {
-		isNeg := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSLT, "", lenRaw, zeroLen)
-		fl.emitPanicGuard(isNeg, panicLenSym, v.Pos())
-	}
-	if lw >= wordBits {
-		maxInt := int64((uint64(1) << (uint(wordBits) - 1)) - 1)
-		maxIntV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, lenPhys, maxInt, "")
-		if !lSigned || lw > wordBits {
-			tooBig := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", lenRaw, maxIntV)
-			fl.emitPanicGuard(tooBig, panicLenSym, v.Pos())
-		}
-	}
-
-	l := fl.coerceToWord(lenGo, lenRaw)
-	zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
-	pInt := fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, fl.tl.wordT, 0, "", ptrVal)
-
-	// 2. Check nil pointer with non-zero length.
-	pIsNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", pInt, zeroW)
-	lenPos := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", l, zeroW)
-	nilNonZero := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", pIsNil, lenPos)
-	fl.emitPanicGuard(nilNonZero, panicNilSym, v.Pos())
-
-	if elemSz <= 0 {
-		return l
-	}
-
-	// 3. Check mem = len * elemSz <= -uintptr(ptr) without overflow.
-	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", zeroW, pInt)
-	if elemSz == 1 {
-		overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, negPtr)
-		fl.emitPanicGuard(overAddr, panicLenSym, v.Pos())
-		return l
-	}
-	elemSzV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
-	maxElems := fl.lirFn.AddValue(fl.curBlk, lir.OpUDiv, fl.tl.wordT, 0, "", negPtr, elemSzV)
-	overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, maxElems)
-	fl.emitPanicGuard(overAddr, panicLenSym, v.Pos())
-	return l
 }

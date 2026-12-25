@@ -253,7 +253,7 @@ func (fl *funcLowerer) lowerCompoundAssign(s *ast.AssignStmt) {
 	binTok := compoundToBinaryToken(s.Tok)
 	var rhsVal int
 	if binTok == token.SHL || binTok == token.SHR {
-		rhsVal = fl.lowerShiftCount(s.Rhs[0])
+		rhsVal = fl.lowerExpr(s.Rhs[0])
 	} else {
 		rhsVal = fl.lowerExprAs(s.Rhs[0], tgt.dstType)
 	}
@@ -459,11 +459,8 @@ func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 			continue // Default is reached if no case matches.
 		}
 		for _, expr := range cc.List {
-			rhsGoT := fl.exprConcreteType(expr)
-			cmpT := chooseCompareType(tagGoT, rhsGoT)
-			lhs := fl.emitAssignConvert(tagVal, tagGoT, cmpT, expr.Pos())
-			rhs := fl.lowerExprAs(expr, cmpT)
-			cmp := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{lhs, rhs}, pos: expr.Pos(), slotID: -1})
+			rhs := fl.lowerExprAs(expr, tagGoT)
+			cmp := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{tagVal, rhs}, pos: expr.Pos(), slotID: -1})
 			nextTest := fl.newBlock()
 			fl.termIf(cmp, bodyBlks[i], nextTest)
 			fl.curBlk = nextTest

@@ -651,9 +651,6 @@ func weakMakeStrong(p unsafe.Pointer) unsafe.Pointer { return p }
 //go:linkname uniqueBlockCleanup unique.runtime_blockUntilEmptyCleanupQueue
 func uniqueBlockCleanup(timeout int64) bool { _ = timeout; return true }
 
-//go:linkname syncTestBlockCleanup sync_test.runtime_blockUntilEmptyCleanupQueue
-func syncTestBlockCleanup(timeout int64) bool { _ = timeout; return true }
-
 //go:linkname synctestRun internal/synctest.Run
 func synctestRun(f func()) {
 	if f != nil {

@@ -13,18 +13,8 @@ const Compiler = "gc"
 func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
 
-type plainError string
-
-func (e plainError) RuntimeError() {}
-func (e plainError) Error() string { return string(e) }
-
-type errorString string
-
-func (e errorString) RuntimeError() {}
-func (e errorString) Error() string { return "runtime error: " + string(e) }
-
 func rtRuntimeErrorPanic(msg string) {
-	gopanic(errorString(msg))
+	gopanic(msg)
 }
 
 func rtPanicTypeAssertion(interRaw, actualRaw, assertedRaw unsafe.Pointer) {
