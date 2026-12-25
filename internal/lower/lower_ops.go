@@ -360,6 +360,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerCompare(v)
 
 	case goir.OpConvert:
+		if fl.tryLowerStackConvert(v) {
+			return nil
+		}
 		return fl.lowerConvert(v)
 
 	case goir.OpBoundsCheck:

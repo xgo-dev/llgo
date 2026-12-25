@@ -25,12 +25,12 @@ func markCrossSuspendAllocs(
 	visited []int32,
 	visitGen *int32,
 	bfsQueue []ssa.ValueID,
-) {
+) []bool {
 	if facts == nil {
-		return
+		return nil
 	}
 	if !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
-		return
+		return nil
 	}
 
 	anyDeferMaySuspend := false
@@ -74,7 +74,7 @@ func markCrossSuspendAllocs(
 		}
 	}
 	if len(suspendBlocks) == 0 {
-		return
+		return nil
 	}
 
 	// Compute exact non-memory SSA values live across or passed into any suspend site.
@@ -138,7 +138,10 @@ func markCrossSuspendAllocs(
 
 	// Mark native-stack candidate allocations (OpAlloc, OpHeapAlloc, OpMapMake,
 	// OpSliceMake, OpMakeIface, OpMakeClosure) whose derived values cross a
-	// suspend site or live in a suspending loop.
+	// suspend site or live in a suspending loop. OpConvert stack tmpBuf candidates
+	// are recorded separately in noStackBuf so zero-copy FlagDStack views remain
+	// eligible when their backing buffer does not live on the native stack.
+	var noStackBuf []bool
 	if len(visited) < nVals {
 		visited = make([]int32, nVals)
 		*visitGen = 0
@@ -151,9 +154,21 @@ func markCrossSuspendAllocs(
 			continue
 		}
 		op := fn.Value(allocID).Op()
-		if op != goir.OpAlloc && op != goir.OpHeapAlloc && op != goir.OpMapMake &&
+		isConv := op == goir.OpConvert
+		if !isConv && op != goir.OpAlloc && op != goir.OpHeapAlloc && op != goir.OpMapMake &&
 			op != goir.OpSliceMake && op != goir.OpMakeIface && op != goir.OpMakeClosure {
 			continue
+		}
+
+		markBlocked := func() {
+			if isConv {
+				if noStackBuf == nil {
+					noStackBuf = make([]bool, nVals)
+				}
+				noStackBuf[allocID] = true
+			} else {
+				escapes[allocID] = true
+			}
 		}
 
 		allocBlk := fn.ValueBlock(allocID)
@@ -170,7 +185,7 @@ func markCrossSuspendAllocs(
 			// struct/array composite literals) whose derived values stay strictly
 			// within allocBlk with zero intervening suspend sites.
 			if op != goir.OpAlloc || !isSameBlockTempNoSuspend(fn, allocID, allocBlk, isSuspend, flowsTo) {
-				escapes[allocID] = true
+				markBlocked()
 				continue
 			}
 		}
@@ -183,7 +198,7 @@ func markCrossSuspendAllocs(
 		for head := 0; head < len(bfsQueue); head++ {
 			cur := bfsQueue[head]
 			if crossSuspend[cur] {
-				escapes[allocID] = true
+				markBlocked()
 				break
 			}
 			for _, nxt := range flowsTo[cur] {
@@ -194,6 +209,7 @@ func markCrossSuspendAllocs(
 			}
 		}
 	}
+	return noStackBuf
 }
 
 func isSuspendSite(

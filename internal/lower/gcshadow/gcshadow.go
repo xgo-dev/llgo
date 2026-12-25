@@ -210,9 +210,26 @@ func Apply(
 	// cleanly so no pointer field is dropped.
 	var physSlots int32
 	var logicalBaseSlot []int32
-	getExtractPaths := in.ExtractPaths
-	if getExtractPaths == nil {
-		getExtractPaths = func(ssa.ValueID) [][]int { return nil }
+	var physPaths map[lir.TypeID][][]int
+	getExtractPaths := func(val ssa.ValueID) [][]int {
+		if in.ExtractPaths != nil {
+			if paths := in.ExtractPaths(val); len(paths) > 0 {
+				return paths
+			}
+		}
+		if int(val) < preFn.NumValues() {
+			tid := preFn.Value(val).TypeID
+			if paths, cached := physPaths[tid]; cached {
+				return paths
+			}
+			paths := physPtrExtractPaths(cgu, tid)
+			if physPaths == nil {
+				physPaths = make(map[lir.TypeID][][]int, 8)
+			}
+			physPaths[tid] = paths
+			return paths
+		}
+		return nil
 	}
 	if needSlots {
 		logicalWidth := make([]int32, plan.ShadowSlots)

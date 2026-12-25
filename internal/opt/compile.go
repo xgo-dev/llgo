@@ -77,6 +77,19 @@ func DefaultPasses() []Pass {
 			},
 		},
 		{
+			Name: "devirtualize-post-inline",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				return devirtualize.Run(work, facts, devirtualize.Options{
+					GuardedWPD: true,
+					IfaceOnly:  true,
+					Debug:      opts.DebugOpt,
+					ReadBody:   opts.ReadBody,
+					DiagWriter: opts.DiagWriter,
+					SpecFacts:  opts.SpecFacts,
+				})
+			},
+		},
+		{
 			Name: "escape",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return escape.Run(work, facts, escape.Options{

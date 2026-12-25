@@ -24,8 +24,6 @@ type resumeNodeKind uint8
 const (
 	rnDispatch resumeNodeKind = iota
 	rnDefault
-	rnResumeEntry
-	rnChildResusp
 	rnChildDone
 	rnSeg
 )
@@ -33,7 +31,7 @@ const (
 type resumeNode struct {
 	id         int
 	kind       resumeNodeKind
-	siteIdx    int         // valid for rnResumeEntry, rnChildResusp, rnChildDone
+	siteIdx    int         // valid for rnChildDone
 	origB      ssa.BlockID // valid for rnSeg
 	segIdx     int         // valid for rnSeg (0..len(sitesInBlock))
 	startPos   int         // inclusive instruction index in origB (rnSeg)
@@ -45,13 +43,11 @@ type resumeNode struct {
 }
 
 type resumeGraph struct {
-	nodes          []*resumeNode
-	dispatchID     int
-	defaultID      int
-	resumeEntryIDs []int
-	childResuspIDs []int
-	childDoneIDs   []int
-	rpoNodes       []int
+	nodes        []*resumeNode
+	dispatchID   int
+	defaultID    int // -1 when nSites == 1
+	childDoneIDs []int
+	rpoNodes     []int
 }
 
 // resumeEmitter holds per-function emission state while building pkg.F$resume
@@ -68,27 +64,29 @@ type resumeEmitter struct {
 	g   *resumeGraph
 	ssa *resumeSSAPlan
 
-	b0                 ssa.BlockID
-	m0                 ssa.ValueID
-	mDispatch          ssa.ValueID
-	pTLS               ssa.ValueID
-	pRetOut            ssa.ValueID
-	suspSlot           ssa.ValueID
-	framePtr           ssa.ValueID
-	childField         ssa.ValueID
-	stateField         ssa.ValueID
-	entryChildVal      ssa.ValueID
-	entryChildResumeFn ssa.ValueID
-	retSlotByType      map[goir.TypeID]ssa.ValueID
-	retSlotRawByType   map[goir.TypeID]ssa.ValueID
+	b0         ssa.BlockID
+	m0         ssa.ValueID
+	mDispatch  ssa.ValueID
+	pTLS       ssa.ValueID
+	pRetOut    ssa.ValueID
+	suspSlot   ssa.ValueID
+	framePtr   ssa.ValueID
+	childField ssa.ValueID
+	stateField ssa.ValueID
 
 	globalValMap   map[ssa.ValueID]ssa.ValueID
 	absGoIR        []ssa.ValueID // absVal -> emitted GoIR ValueID (data & memory)
 	nodeVisited    []bool
 	nodeWiredPreds [][]resumeEdge
 
-	siteChildVal   []ssa.ValueID
-	siteRetSlotPtr []ssa.ValueID
+	siteRetSlotPtr  []ssa.ValueID
+	siteRetSlotType []goir.TypeID
+
+	retMergeBlk     ssa.BlockID
+	retMergeInMem   []ssa.ValueID
+	retMergeInVals  [][]ssa.ValueID
+	retMergeLoc     goir.SrcLoc
+	retMergeInlSite int32
 }
 
 func (e *resumeEmitter) getGlobalRemat(origID ssa.ValueID) (ssa.ValueID, bool, error) {
@@ -251,89 +249,172 @@ func buildResumeFunc(
 		}
 	}
 
-	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
-	// Hoist common child frame + child.Resume load into b0 so multi-site $resume
-	// dispatch does not duplicate child header dereference in every rnResumeEntry.
-	childRes, mChildLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mStateLoad.ID(), 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
-	entryChildVal := childRes[0].ID()
-	childHdr := fb.Block(b0).AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, entryChildVal)
-	childResumePtr := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
-	childPCRes, mChildPC := fb.Block(b0).AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
-	entryChildResumeFn := fb.Block(b0).AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID()).ID()
-	mDispatch := mChildPC.ID()
-
 	// Share one stack retSlot per distinct return type in b0 across all mutually
-	// exclusive rnResumeEntry sites (preventing N separate entry allocas / stack
-	// zeroings in multi-site $resume functions).
-	var retSlotByType map[goir.TypeID]ssa.ValueID
-	var retSlotRawByType map[goir.TypeID]ssa.ValueID
+	// exclusive resume sites (preventing N separate entry allocas / stack zeroings
+	// in multi-site $resume functions).
+	siteRetSlotPtr := make([]ssa.ValueID, nSites)
+	siteRetSlotType := make([]goir.TypeID, nSites)
+	retSlotByType := make(map[goir.TypeID]ssa.ValueID)
 	for si := range nSites {
 		s := &plan.sites[si]
 		if !s.resultsUsed || len(s.resultTypes) == 0 {
 			continue
 		}
-		var rTID goir.TypeID
+		var slotTID goir.TypeID
 		if len(s.resultTypes) == 1 {
-			rTID = s.resultTypes[0]
+			slotTID = s.resultTypes[0]
 		} else {
-			rTID = h.multiRetStructType(s.resultTypes)
+			slotTID = h.multiRetStructType(s.resultTypes)
 		}
-		if retSlotByType != nil && retSlotByType[rTID] != ssa.NoValue {
-			continue
+		slotPtr, exists := retSlotByType[slotTID]
+		if !exists {
+			slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mCur, 0, 0, slotTID, []goir.TypeID{h.ptrTo(slotTID)})
+			mCur = mSlot.ID()
+			slotPtr = slotRes[0].ID()
+			retSlotByType[slotTID] = slotPtr
 		}
-		if retSlotByType == nil {
-			retSlotByType = make(map[goir.TypeID]ssa.ValueID)
-			retSlotRawByType = make(map[goir.TypeID]ssa.ValueID)
-		}
-		rPtrTID := h.ptrTo(rTID)
-		slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mDispatch, 0, 0, rTID, []goir.TypeID{rPtrTID})
-		mDispatch = mSlot.ID()
-		retSlotByType[rTID] = slotRes[0].ID()
-		retSlotRawByType[rTID] = fb.Block(b0).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotRes[0].ID()).ID()
+		siteRetSlotPtr[si] = slotPtr
+		siteRetSlotType[si] = slotTID
 	}
 
-	swCases := make([]goir.SwitchCase, nSites)
-	for si := range nSites {
-		swCases[si] = goir.SwitchCase{
-			Value:  int64(fl.Sites[si].StateID),
-			Target: g.nodes[g.resumeEntryIDs[si]].fbBlock,
-		}
+	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
+	stateVal := stateRes[0].ID()
+	mCur = mStateLoad.ID()
+
+	if g.defaultID >= 0 {
+		fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
 	}
-	fb.SetBlock(b0, goir.Switch(stateRes[0].ID(), g.nodes[g.defaultID].fbBlock, swCases...))
-	fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
+
+	// Hoist child.Resume(tls, child, retSlotArg), status != 0 return,
+	// Holder-Unlinks-Before-Free (frame.Child = nil), and runtime.coroFreeFrame
+	// ONCE before dispatching on frame.State to each site's reload/continuation.
+	// This avoids duplicating N invokes, N coroFreeFrame calls, and 2N safepoints
+	// across multi-site $resume state machines.
+	groupOfSite := make([]int, nSites)
+	var groupSlots []ssa.ValueID
+	groupIndex := make(map[ssa.ValueID]int)
+	for si := range nSites {
+		slot := siteRetSlotPtr[si]
+		gi, ok := groupIndex[slot]
+		if !ok {
+			gi = len(groupSlots)
+			groupIndex[slot] = gi
+			groupSlots = append(groupSlots, slot)
+		}
+		groupOfSite[si] = gi
+	}
+
+	var bDrive ssa.BlockID
+	var retSlotArg ssa.ValueID
+	if len(groupSlots) == 1 {
+		bDrive = b0
+		if groupSlots[0] == ssa.NoValue {
+			retSlotArg = fb.AddConstNil(b0, h.uptrTID)
+		} else {
+			retSlotArg = fb.Block(b0).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, groupSlots[0]).ID()
+		}
+	} else {
+		bDrive = fb.AddBlock()
+		pickBlks := make([]ssa.BlockID, len(groupSlots))
+		pickArgs := make([]ssa.ValueID, len(groupSlots))
+		for gi, slot := range groupSlots {
+			pb := fb.AddBlock()
+			pickBlks[gi] = pb
+			if slot == ssa.NoValue {
+				pickArgs[gi] = fb.AddConstNil(pb, h.uptrTID)
+			} else {
+				pickArgs[gi] = fb.Block(pb).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slot).ID()
+			}
+		}
+		preCases := make([]goir.SwitchCase, nSites)
+		for si := range nSites {
+			preCases[si] = goir.SwitchCase{
+				Value:  int64(fl.Sites[si].StateID),
+				Target: pickBlks[groupOfSite[si]],
+			}
+		}
+		fb.SetBlock(b0, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, preCases...))
+		for _, pb := range pickBlks {
+			fb.SetBlock(pb, goir.Plain(bDrive))
+		}
+		retSlotArg = fb.AddPhi(bDrive, h.uptrTID, pickArgs...)
+	}
+
+	// Single hoisted child.ResumeFn(tls, child, retSlotArg) call + status check.
+	bd := fb.Block(bDrive)
+	childRes, mChildLoad := bd.AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
+	childVal := childRes[0].ID()
+	childHdr := bd.AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, childVal)
+	childResumePtr := bd.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
+	childPCRes, mPCLoad := bd.AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
+	childResumeFn := bd.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
+
+	statusRes, mInv := bd.AddMemOp(goir.OpCallIndirect, mPCLoad.ID(), 0, 0, 0, []goir.TypeID{h.i32TID},
+		childResumeFn.ID(), pTLS, childVal, retSlotArg)
+	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
+	cDone := fb.AddConstInt(bDrive, h.i32TID, int64(CoroDone))
+	isResusp := bd.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
+
+	bResusp := fb.AddBlock()
+	bDoneCommon := fb.AddBlock()
+	fb.SetBlock(bDrive, goir.If(isResusp, bResusp, bDoneCommon))
+
+	// Child re-suspended (status != 0): return CoroSuspended (1) immediately.
+	cSusp := fb.AddConstInt(bResusp, h.i32TID, int64(CoroSuspended))
+	fb.SetBlock(bResusp, goir.Ret(cSusp))
+
+	// Holder-Unlinks-Before-Free (Proposal 03, section 3.1):
+	//   1. Unlink frame.Child = nil FIRST!
+	//   2. Call runtime.coroFreeFrame(child) SECOND!
+	nilChild := fb.AddConstNil(bDoneCommon, h.uptrTID)
+	_, mUnlink := fb.Block(bDoneCommon).AddMemOp(goir.OpStore, mInv.ID(), 0, 0, 0, nil, childField, nilChild)
+	_, mFree := fb.Block(bDoneCommon).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
+	mDispatch := mFree.ID()
+
+	if nSites == 1 {
+		fb.SetBlock(bDoneCommon, goir.Plain(g.nodes[g.childDoneIDs[0]].fbBlock))
+	} else {
+		swCases := make([]goir.SwitchCase, nSites)
+		for si := range nSites {
+			swCases[si] = goir.SwitchCase{
+				Value:  int64(fl.Sites[si].StateID),
+				Target: g.nodes[g.childDoneIDs[si]].fbBlock,
+			}
+		}
+		fb.SetBlock(bDoneCommon, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, swCases...))
+	}
 
 	em := &resumeEmitter{
-		work:               work,
-		fn:                 fn,
-		plan:               plan,
-		h:                  h,
-		fb:                 fb,
-		slotTIDs:           slotTIDs,
-		g:                  g,
-		ssa:                ssaPlan,
-		b0:                 b0,
-		m0:                 m0,
-		mDispatch:          mDispatch,
-		pTLS:               pTLS,
-		pRetOut:            pRetOut,
-		suspSlot:           suspSlot,
-		framePtr:           framePtr,
-		childField:         childField,
-		stateField:         stateField,
-		entryChildVal:      entryChildVal,
-		entryChildResumeFn: entryChildResumeFn,
-		retSlotByType:      retSlotByType,
-		retSlotRawByType:   retSlotRawByType,
-		globalValMap:       make(map[ssa.ValueID]ssa.ValueID),
-		absGoIR:            make([]ssa.ValueID, ssaPlan.numVals+1),
-		nodeVisited:        make([]bool, len(g.nodes)),
-		nodeWiredPreds:     make([][]resumeEdge, len(g.nodes)),
-		siteChildVal:       make([]ssa.ValueID, nSites),
-		siteRetSlotPtr:     make([]ssa.ValueID, nSites),
+		work:            work,
+		fn:              fn,
+		plan:            plan,
+		h:               h,
+		fb:              fb,
+		slotTIDs:        slotTIDs,
+		g:               g,
+		ssa:             ssaPlan,
+		b0:              b0,
+		m0:              m0,
+		mDispatch:       mDispatch,
+		pTLS:            pTLS,
+		pRetOut:         pRetOut,
+		suspSlot:        suspSlot,
+		framePtr:        framePtr,
+		childField:      childField,
+		stateField:      stateField,
+		globalValMap:    make(map[ssa.ValueID]ssa.ValueID),
+		absGoIR:         make([]ssa.ValueID, ssaPlan.numVals+1),
+		nodeVisited:     make([]bool, len(g.nodes)),
+		nodeWiredPreds:  make([][]resumeEdge, len(g.nodes)),
+		siteRetSlotPtr:  siteRetSlotPtr,
+		siteRetSlotType: siteRetSlotType,
+		retMergeBlk:     ssa.NoBlock,
 	}
 	em.absGoIR[ssaPlan.memOut[g.dispatchID]] = mDispatch
 	em.nodeVisited[g.dispatchID] = true
-	em.nodeVisited[g.defaultID] = true
+	if g.defaultID >= 0 {
+		em.nodeVisited[g.defaultID] = true
+	}
 
 	// 4. Emit all remaining nodes in RPO order.
 	for _, nid := range g.rpoNodes {
@@ -343,10 +424,6 @@ func buildResumeFunc(
 		n := g.nodes[nid]
 		var err error
 		switch n.kind {
-		case rnResumeEntry:
-			em.emitResumeEntry(n)
-		case rnChildResusp:
-			em.emitChildResuspend(n)
 		case rnChildDone:
 			err = em.emitChildDone(n)
 		case rnSeg:
@@ -356,6 +433,7 @@ func buildResumeFunc(
 			return err
 		}
 	}
+	em.finalizeResumeReturn()
 
 	work.AddFunc(fb)
 	return nil
@@ -435,14 +513,13 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 	}
 
 	dispatchID := addNode(&resumeNode{kind: rnDispatch, endSiteIdx: -1})
-	defaultID := addNode(&resumeNode{kind: rnDefault, endSiteIdx: -1})
+	defaultID := -1
+	if nSites > 1 {
+		defaultID = addNode(&resumeNode{kind: rnDefault, endSiteIdx: -1})
+	}
 
-	resumeEntryIDs := make([]int, nSites)
-	childResuspIDs := make([]int, nSites)
 	childDoneIDs := make([]int, nSites)
 	for si := range nSites {
-		resumeEntryIDs[si] = addNode(&resumeNode{kind: rnResumeEntry, siteIdx: si, endSiteIdx: -1})
-		childResuspIDs[si] = addNode(&resumeNode{kind: rnChildResusp, siteIdx: si, endSiteIdx: -1})
 		childDoneIDs[si] = addNode(&resumeNode{kind: rnChildDone, siteIdx: si, endSiteIdx: -1})
 	}
 
@@ -488,11 +565,11 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		nodes[to].preds = append(nodes[to].preds, resumeEdge{to: from, slot: succSlot, origPredIdx: origPredIdx})
 	}
 
-	link(dispatchID, defaultID, -1)
+	if defaultID >= 0 {
+		link(dispatchID, defaultID, -1)
+	}
 	for si := range nSites {
-		link(dispatchID, resumeEntryIDs[si], -1)
-		link(resumeEntryIDs[si], childResuspIDs[si], -1)
-		link(resumeEntryIDs[si], childDoneIDs[si], -1)
+		link(dispatchID, childDoneIDs[si], -1)
 
 		s := &plan.sites[si]
 		posInBlock := slices.Index(plan.sitesByBlock[s.block], si)
@@ -517,13 +594,11 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 	}
 
 	return &resumeGraph{
-		nodes:          nodes,
-		dispatchID:     dispatchID,
-		defaultID:      defaultID,
-		resumeEntryIDs: resumeEntryIDs,
-		childResuspIDs: childResuspIDs,
-		childDoneIDs:   childDoneIDs,
-		rpoNodes:       computeAbstractRPO(nodes, dispatchID),
+		nodes:        nodes,
+		dispatchID:   dispatchID,
+		defaultID:    defaultID,
+		childDoneIDs: childDoneIDs,
+		rpoNodes:     computeAbstractRPO(nodes, dispatchID),
 	}
 }
 

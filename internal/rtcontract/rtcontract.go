@@ -35,6 +35,13 @@ func HasBaselineRoundFP(spec *target.Spec) bool {
 	return IsARM64(spec) || IsWasm(spec)
 }
 
+// IsStage6LoweredBuiltin reports whether sym is lowered directly in Stage 6
+// (hardware intrinsic, bitcast, or compiler builtin such as internal/abi.NoEscape)
+// so Stage 4 inlining preserves the semantic call site.
+func IsStage6LoweredBuiltin(sym string, spec *target.Spec) bool {
+	return sym == "internal/abi.NoEscape" || HasStage6HardwareIntrinsic(sym, spec)
+}
+
 // HasStage6HardwareIntrinsic reports whether sym is lowered directly to a
 // hardware LLVM intrinsic or bitcast in Stage 6 (internal/lower/target) for the
 // given target spec. When spec is nil (target-agnostic unit tests), target-
@@ -99,6 +106,7 @@ func IsNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
 	}
 	switch sym {
 	case "runtime.gcCollect",
+		"runtime.gcCollectImpl",
 		"runtime.ifaceEq",
 		"runtime.darwinRawCall9",
 		"runtime.mapaccess1",

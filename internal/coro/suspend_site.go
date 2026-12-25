@@ -8,59 +8,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func (e *resumeEmitter) emitResumeEntry(n *resumeNode) {
-	blk := n.fbBlock
-	b := e.fb.Block(blk)
-	si := n.siteIdx
-	s := &e.plan.sites[si]
-	m := e.mDispatch
-	h := e.h
-
-	// Reuse child pointer and child.Resume PC hoisted into b0 dispatch.
-	childVal := e.entryChildVal
-	e.siteChildVal[si] = childVal
-	childResumeFn := e.entryChildResumeFn
-
-	// Reuse shared stack &retSlot per distinct return type iff the call returns
-	// used results; otherwise pass nil (explicit discarded-result contract, Proposal 03, section 3.1).
-	var retSlotArg ssa.ValueID
-	if !s.resultsUsed || len(s.resultTypes) == 0 {
-		retSlotArg = e.fb.AddConstNil(blk, h.uptrTID)
-	} else {
-		var rTID goir.TypeID
-		if len(s.resultTypes) == 1 {
-			rTID = s.resultTypes[0]
-		} else {
-			rTID = h.multiRetStructType(s.resultTypes)
-		}
-		e.siteRetSlotPtr[si] = e.retSlotByType[rTID]
-		retSlotArg = e.retSlotRawByType[rTID]
-	}
-
-	// Drive child.ResumeFn(tls, child, retSlotArg) -> int32.
-	// child.Resume holds a raw @pkg.F$resume code pointer rather than a Go *funcval.
-	// FlagDirectCall tells Stage 6 lowerCallIndirect to call it directly without
-	// closure context setup or a *funcval offset-0 code pointer load.
-	statusRes, mInv := b.AddMemOp(goir.OpCallIndirect, m, 0, 0, 0, []goir.TypeID{h.i32TID},
-		childResumeFn, e.pTLS, childVal, retSlotArg)
-	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
-	m = mInv.ID()
-	cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
-	isResusp := b.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
-
-	e.absGoIR[e.ssa.memOut[n.id]] = m
-	e.nodeVisited[n.id] = true
-	e.fb.SetBlock(blk, goir.If(isResusp, e.g.nodes[e.g.childResuspIDs[si]].fbBlock, e.g.nodes[e.g.childDoneIDs[si]].fbBlock))
-}
-
-func (e *resumeEmitter) emitChildResuspend(n *resumeNode) {
-	// Child re-suspended (status != 0): return CoroSuspended (1) immediately
-	// WITHOUT reading retSlot, running defers, or freeing frame.
-	cSusp := e.fb.AddConstInt(n.fbBlock, e.h.i32TID, int64(CoroSuspended))
-	e.nodeVisited[n.id] = true
-	e.fb.SetBlock(n.fbBlock, goir.Ret(cSusp))
-}
-
 func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	nid := n.id
 	blk := n.fbBlock
@@ -69,19 +16,9 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	s := &e.plan.sites[si]
 	site := &e.plan.layout.Sites[si]
 	h := e.h
-	m := e.absGoIR[e.ssa.memOut[e.g.resumeEntryIDs[si]]]
-	childVal := e.siteChildVal[si]
+	m := e.absGoIR[e.ssa.memOut[e.g.dispatchID]]
 
-	// Holder-Unlinks-Before-Free (Proposal 03, section 3.1):
-	//   1. Unlink frame.Child = nil FIRST!
-	//   2. Call runtime.coroFreeFrame(child) SECOND!
-	nilChild := e.fb.AddConstNil(blk, h.uptrTID)
-	_, mUnlink := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, e.childField, nilChild)
-	m = mUnlink.ID()
-	_, mFree := b.AddCall(m, h.symCoroFreeFrame, nil, childVal)
-	m = mFree.ID()
-
-	// 3. Read retSlot (its sole valid read window, iff non-nil).
+	// 1. Read retSlot (its sole valid read window, iff non-nil).
 	if s.resultsUsed && e.siteRetSlotPtr[si] != ssa.NoValue {
 		if len(s.resultTypes) == 1 {
 			rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, e.siteRetSlotPtr[si])
@@ -97,6 +34,16 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 				if s.resultProjs[ri] != ssa.NoValue {
 					e.bindLocal(nid, s.resultProjs[ri], rRes[0].ID())
 				}
+			}
+		}
+		// Large-aggregate retSlots (>64B) are registered in ShadowFrame.Ranges
+		// by Stage 6; zero pointer-bearing large retSlots right after reading so
+		// stale pointers are never retained across post-suspend calls. Small
+		// retSlots are excluded as transient by Stage 6 collectTransientResumeRetSlots.
+		if slotTID := e.siteRetSlotType[si]; slotTID != 0 {
+			if st := e.work.Type(slotTID); st.Valid() && st.HasPointers() && st.Size() > 64 {
+				_, mClr := b.AddMemOp(goir.OpMemZero, m, st.Size(), 0, 0, nil, e.siteRetSlotPtr[si])
+				m = mClr.ID()
 			}
 		}
 	}
@@ -363,6 +310,47 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 		rets[i] = v
 	}
 
+	if e.retMergeBlk == ssa.NoBlock {
+		e.retMergeBlk = e.fb.AddBlock()
+		e.retMergeInVals = make([][]ssa.ValueID, nRes)
+		e.retMergeLoc = ob.TermLoc()
+		e.retMergeInlSite = ob.TermInlSite()
+	}
+	e.retMergeInMem = append(e.retMergeInMem, curMem)
+	for i := range nRes {
+		e.retMergeInVals[i] = append(e.retMergeInVals[i], rets[i])
+	}
+	e.fb.SetBlock(blk, goir.Plain(e.retMergeBlk))
+	e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+	return nil
+}
+
+// finalizeResumeReturn emits a single shared return epilogue block checking
+// retOut != nil, writing *retOut, and returning CoroDone (0) across all
+// post-suspend BlockRet sites in pkg.F$resume.
+func (e *resumeEmitter) finalizeResumeReturn() {
+	if e.retMergeBlk == ssa.NoBlock {
+		return
+	}
+	sig := e.fn.Sig()
+	nRes := sig.NumResults()
+	h := e.h
+	blk := e.retMergeBlk
+
+	var curMem ssa.ValueID
+	rets := make([]ssa.ValueID, nRes)
+	if len(e.retMergeInMem) == 1 {
+		curMem = e.retMergeInMem[0]
+		for i := range nRes {
+			rets[i] = e.retMergeInVals[i][0]
+		}
+	} else {
+		curMem = e.fb.AddPhi(blk, h.memTID, e.retMergeInMem...)
+		for i := range nRes {
+			rets[i] = e.fb.AddPhi(blk, sig.ResultID(i), e.retMergeInVals[i]...)
+		}
+	}
+
 	nilPtr := e.fb.AddConstNil(blk, h.uptrTID)
 	hasRetOut := e.fb.Block(blk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, e.pRetOut, nilPtr).ID()
 
@@ -396,8 +384,9 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
 	cDone := e.fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))
 	e.fb.SetBlock(bDone, goir.Ret(cDone))
-	e.fb.SetBlockLoc(bDone, ob.TermLoc(), ob.TermInlSite())
-	return nil
+	if len(e.retMergeInMem) == 1 {
+		e.fb.SetBlockLoc(bDone, e.retMergeLoc, e.retMergeInlSite)
+	}
 }
 
 type deferPushInfo struct {
@@ -419,7 +408,8 @@ type funcSuspendScan struct {
 
 // scanFuncSuspendInfo merges defer-push collection, suspend-site discovery,
 // unconditional-remat classification, and native-stack OpAlloc detection into
-// one RPO pass over reachable instructions.
+// one RPO pass over reachable instructions (ignoring suspend sites inside
+// statically-dead constant branches such as `if boring.Enabled`).
 func scanFuncSuspendInfo(
 	pkg *goir.Package,
 	fn goir.Func,
@@ -430,6 +420,7 @@ func scanFuncSuspendInfo(
 	if pkg != nil {
 		pkgPath = pkg.PkgPath()
 	}
+	constLive := goir.ConstReachableBlocks(fn)
 	type siteCand struct {
 		block      ssa.BlockID
 		pos        int
@@ -447,6 +438,7 @@ func scanFuncSuspendInfo(
 
 	for _, bid := range rpo {
 		b := fn.Block(bid)
+		blkLive := int(bid) < len(constLive) && constLive[bid]
 		for pos := range b.NumValues() {
 			vid := b.ValueID(pos)
 			v := fn.Value(vid)
@@ -466,6 +458,9 @@ func scanFuncSuspendInfo(
 					hasNonDStackAlloc = true
 				}
 			case goir.OpDeferPush:
+				if !blkLive {
+					continue
+				}
 				sym := v.SymName()
 				maySusp := true
 				if sym != "" {
@@ -501,10 +496,13 @@ func scanFuncSuspendInfo(
 					pushByHandle[handle] = dp
 				}
 			case goir.OpDeferRun:
+				if !blkLive {
+					continue
+				}
 				hasDeferRun = true
 				cands = append(cands, siteCand{block: bid, pos: pos, vid: vid, isDeferRun: true})
 			default:
-				if isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts) {
+				if blkLive && isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts) {
 					cands = append(cands, siteCand{block: bid, pos: pos, vid: vid})
 				}
 			}

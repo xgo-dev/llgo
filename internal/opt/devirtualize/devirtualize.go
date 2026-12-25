@@ -17,6 +17,7 @@ import (
 // specialization, and optional Stage 4 facts overlay publication.
 type Options struct {
 	GuardedWPD bool                               // Tag 1-2 target interface fallback sites with goir.FlagGuardedWPD
+	IfaceOnly  bool                               // Skip higher-order call specialization (used by post-inline devirtualize)
 	Debug      int                                // -m diagnostic verbosity (0=off)
 	ReadBody   func(sym string) (goir.Func, bool) // Optional frozen cross-package body reader for caller-local specialization
 	DiagWriter io.Writer                          // Optional destination for -m diagnostics
@@ -127,9 +128,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	origNumFuncs := pkg.NumFuncs()
 	tIdx := goir.NewTypeMapper(pkg)
 
+	needFeat := goir.FeatHasIfaceCall | goir.FeatHasDirectCall
+	if opts.IfaceOnly {
+		needFeat = goir.FeatHasIfaceCall
+	}
+
 	for fi := range origNumFuncs {
 		fn := pkg.FuncAt(fi)
-		if !fn.IsDefined() || !fn.HasFeature(goir.FeatHasIfaceCall|goir.FeatHasDirectCall) {
+		if !fn.IsDefined() || !fn.HasFeature(needFeat) {
 			continue
 		}
 
@@ -326,6 +332,7 @@ func (p *funcDevirtPlan) empty() bool {
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, sharedStd bool, tIdx *goir.TypeMapper) funcDevirtPlan {
 	var plan funcDevirtPlan
 	pkgPath := pkg.PkgPath()
+	var constLive []bool
 
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)
@@ -341,7 +348,34 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 
-				// 1. Check factory-return devirtualization first (receiver came from a factory OpCall).
+				// 0. Check local concrete OpMakeIface receiver (including through
+				// const-reachable OpPhi merges exposed by Stage 4 inlining).
+				if constLive == nil {
+					constLive = goir.ConstReachableBlocks(fn)
+				}
+				if concT, ok := resolveConcreteMakeIface(fn, v.Arg(0), constLive, 0); ok {
+					matched := false
+					for _, candSym := range candidateMethodSyms(concT, slotKey) {
+						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, candSym, opts.ReadBody, tIdx); ok {
+							if plan.monoSites == nil {
+								plan.monoSites = make(map[uint32]monoRewrite)
+							}
+							plan.monoSites[uint32(v.ID())] = monoRewrite{
+								targetSym: candSym,
+								recvType:  recvT,
+								crossPkg:  crossPkg,
+								isFactory: true,
+							}
+							matched = true
+							break
+						}
+					}
+					if matched {
+						continue
+					}
+				}
+
+				// 1. Check factory-return devirtualization (receiver came from a factory OpCall).
 				if factorySym, ok := receiverFactorySym(v.Arg(0)); ok {
 					if targetSym, found := facts.FactoryMethodForPkg(pkgPath, factorySym, slotKey); found {
 						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, targetSym, opts.ReadBody, tIdx); ok {
@@ -390,7 +424,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpCall:
-				if sharedStd || v.NumArgs() == 0 {
+				if opts.IfaceOnly || sharedStd || v.NumArgs() == 0 {
 					continue
 				}
 				calleeSym := v.SymName()

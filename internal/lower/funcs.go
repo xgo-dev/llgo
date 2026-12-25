@@ -231,18 +231,20 @@ type funcLowerer struct {
 	noWBSet       map[ssa.ValueID]bool // Known non-Go-heap addresses (stack, TLS, cframe, $resume retOut)
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
-	preAllocSlot  map[ssa.ValueID]ssa.ValueID
-	preSRetSlot   map[ssa.ValueID]ssa.ValueID
-	preBoxSlot    map[ssa.ValueID]ssa.ValueID
-	preWordSlot   map[ssa.ValueID]ssa.ValueID
-	preMapSlots   map[ssa.ValueID]mapOpSlots
-	preChanSlot   map[ssa.ValueID]ssa.ValueID
-	preCmpSlot    map[ssa.ValueID][2]ssa.ValueID
-	nextGoWrap    int
-	blockTLS      map[ssa.BlockID]ssa.ValueID
-	uintptrBaseOf map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
-	goUseCounts   []int                       // Lazy per-value use counts for single-use FMA contraction
-	goNoInBounds  []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
+	preAllocSlot    map[ssa.ValueID]ssa.ValueID
+	preSRetSlot     map[ssa.ValueID]ssa.ValueID
+	preBoxSlot      map[ssa.ValueID]ssa.ValueID
+	preWordSlot     map[ssa.ValueID]ssa.ValueID
+	preMapSlots     map[ssa.ValueID]mapOpSlots
+	preChanSlot     map[ssa.ValueID]ssa.ValueID
+	preCmpSlot      map[ssa.ValueID][2]ssa.ValueID
+	fusedMakeSlice  map[ssa.ValueID]bool
+	fusedAppendMake map[ssa.ValueID]ssa.ValueID
+	nextGoWrap      int
+	blockTLS        map[ssa.BlockID]ssa.ValueID
+	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
+	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
 
 	// Defer / EH state
 	hasDefer        bool
@@ -374,10 +376,10 @@ func (fl *funcLowerer) run() error {
 		}
 	}
 
-	// 2. Single linear pass over reachable blocks (RPO): discover defers and
-	// blocking C calls, and emit all entry-block OpStackAlloc slots right after
-	// OpParams (ensuring static allocas stay at the top of b0 without emitting
-	// dead stack slots for unreachable blocks).
+	// 2. Detect single-use `append(s, make([]T, n)...)` fusion pairs, then
+	// perform a single linear pass over reachable blocks (RPO) to discover
+	// defers/blocking C calls and emit entry-block OpStackAlloc slots.
+	fl.scanFusedAppendMakes(rpo)
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}

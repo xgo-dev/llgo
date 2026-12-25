@@ -313,7 +313,7 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 	for _, nid := range g.rpoNodes {
 		n := nodes[nid]
 		switch n.kind {
-		case rnDispatch, rnResumeEntry:
+		case rnDispatch:
 			seedMem(nid)
 		case rnChildDone:
 			seedMem(nid)

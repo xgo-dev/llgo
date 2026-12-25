@@ -407,8 +407,8 @@ func TestLowerSingleSuspendConverged2SymbolABI(t *testing.T) {
 				rSig.Result(0).Kind() != goir.TypeInt32 {
 				t.Fatalf("unexpected $resume signature: %s", rSig)
 			}
-			if fRes.Block(0).Kind() != goir.BlockSwitch {
-				t.Fatalf("$resume b0 kind = %s, want BlockSwitch", fRes.Block(0).Kind())
+			if fRes.Block(0).Kind() != goir.BlockIf {
+				t.Fatalf("single-site $resume b0 kind = %s, want BlockIf (hoisted driveChild)", fRes.Block(0).Kind())
 			}
 			if countOp(fRes, goir.OpCallIndirect) != 1 {
 				t.Fatalf("expected 1 OpCallIndirect driving child.ResumeFn, got %d", countOp(fRes, goir.OpCallIndirect))

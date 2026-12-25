@@ -78,10 +78,45 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 				retTy = decl.retTy
 			}
 			if decl.variadic {
-				if len(decl.paramTys) > 0 {
+				if hasCallSig && callSig.Variadic {
+					var sb strings.Builder
+					sb.WriteByte('(')
+					for i, p := range callSig.Params {
+						if i > 0 {
+							sb.WriteString(", ")
+						}
+						pt, err := e.llvmType(p.TypeID)
+						if err != nil {
+							return err
+						}
+						sb.WriteString(pt)
+					}
+					if len(callSig.Params) > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString("...)")
+					explicitFnTy = sb.String()
+				} else if len(decl.paramTys) > 0 {
 					explicitFnTy = "(" + strings.Join(decl.paramTys, ", ") + ", ...)"
 				} else {
-					explicitFnTy = "(...)"
+					// Never lower a non-variadic call site with `(...)`: on Darwin
+					// arm64 variadic calls move arguments to the stack instead of
+					// x0..x7, corrupting non-variadic callees when two sites in one
+					// CGU caused auto-declare to widen the prototype to `(...)`.
+					var sb strings.Builder
+					sb.WriteByte('(')
+					for ai := 0; ai < v.NumArgs(); ai++ {
+						if ai > 0 {
+							sb.WriteString(", ")
+						}
+						at, err := e.llvmType(v.Arg(ai).TypeID)
+						if err != nil {
+							return err
+						}
+						sb.WriteString(at)
+					}
+					sb.WriteByte(')')
+					explicitFnTy = sb.String()
 				}
 			}
 		}

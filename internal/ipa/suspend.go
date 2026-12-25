@@ -21,7 +21,7 @@ func ValueMaySuspend(
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
-		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" {
+		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" || sym == "internal/abi.NoEscape" {
 			return false
 		}
 		if funcMaySuspend != nil {

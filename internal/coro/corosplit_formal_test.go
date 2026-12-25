@@ -430,8 +430,12 @@ func formalCheckResumeUnlinkBeforeFree(t *testing.T, resFn goir.Func, wantSites 
 			}
 		}
 	}
-	if freeBlocks != wantSites {
-		t.Fatalf("%s coroFreeFrame blocks = %d, want %d", resFn.Sym(), freeBlocks, wantSites)
+	wantFree := 1
+	if wantSites == 0 {
+		wantFree = 0
+	}
+	if freeBlocks != wantFree {
+		t.Fatalf("%s coroFreeFrame blocks = %d, want %d (hoisted across %d sites)", resFn.Sym(), freeBlocks, wantFree, wantSites)
 	}
 }
 
@@ -532,7 +536,7 @@ func TestFormalGroup8_RealCoroLowerArtifacts(t *testing.T) {
 		fRes := out.Func(tc.sym + coro.ResumeSymSuffix)
 		formalCheckInitialEntryInvariants(t, tc.origSig, fInit, tc.wantSites)
 		formalCheckResumeUnlinkBeforeFree(t, fRes, tc.wantSites)
-		assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, tc.wantSites)
+		assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, 1)
 		assertNoTrivialPhis(t, fRes)
 	}
 
