@@ -5,15 +5,6 @@
 # Applicability is global: entries must not select a Go version or platform.
 not_applicable:
   - directive: run
-    case: typeparam/chans.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary; LLGo uses conservative native and WebAssembly roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: rundir
-    case: typeparam/chansimp.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary; LLGo uses conservative native and WebAssembly roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue5493.go
-    reason: "not applicable: this case requires every captured function variable to be finalized within 20 GC cycles and explicitly skips gccgo's conservative GC; LLGo uses conservative BDWGC or tinygogc roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
     case: fixedbugs/issue75764.go
     reason: "not applicable: this case asserts cmd/compile's promoted-interface-wrapper tail-call optimization through a wall-clock ratio for 1,000 versus 10,000 wrappers; LLGo delegates optimization to LLVM and does not require gc's constant-time wrapper-chain performance, so this compiler-specific optimization benchmark is outside language compatibility goals"
   - directive: run
@@ -21,46 +12,7 @@ not_applicable:
     reason: "not applicable: this case requires gc's exact capacity after four int64 appends; LLGo rounds slice growth to its allocator's size classes, and matching gc's capacity is outside its compatibility goals. TestSliceRangeAfterAppendReallocation checks the same range semantics with an explicit capacity bound."
   - directive: run
     case: finprofiled.go
-    reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; LLGo uses BDWGC or tinygogc without that allocator/profile mechanism, so reproducing it is not an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue15277.go
-    reason: "not applicable: this case requires precise PC-specific stack and register liveness after a value's last use; LLGo uses conservative BDWGC roots, so exact GC liveness is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue15281.go
-    reason: "not applicable: this case requires precise last-use liveness across channel operations; LLGo uses conservative BDWGC stack and register roots, so exact GC liveness is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue24491b.go
-    reason: "not applicable: this case requires precise pointer lifetime through uintptr arguments and exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue27518b.go
-    reason: "not applicable: this case requires precise stack-object and return-slot liveness across faults and defers; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue32477.go
-    reason: "not applicable: this case requires precise defer and fault-path live maps with exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue46725.go
-    reason: "not applicable: this case requires exact interface and slice backing-object lifetime after the final use; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue57823.go
-    reason: "not applicable: this case requires exact slice and string data-pointer lifetime after the final use; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: stackobj.go
-    reason: "not applicable: this case requires typed cross-frame stack-object tracing and precise register liveness; LLGo uses conservative BDWGC roots, so precise stack-object GC is not currently an LLGo compatibility goal"
-  - directive: run
-    case: stackobj3.go
-    reason: "not applicable: this case requires precise liveness for ambiguous by-value stack objects across calls; LLGo uses conservative BDWGC roots, so precise stack-object GC is not currently an LLGo compatibility goal"
-  - directive: run
-    case: deferfin.go
-    reason: "not applicable: this case requires deferred closures to stop retaining objects at gc's exact liveness boundary and observes exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue29362.go
-    reason: "not applicable: this case requires typed stack maps that exclude non-pointer uintptr arguments from GC roots; LLGo uses conservative BDWGC roots, so excluding pointer-shaped integer values is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue45045.go
-    reason: "not applicable: this case observes the exact finalization boundary of a replaced map key while the equal replacement remains live; LLGo uses conservative BDWGC roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue54343.go
-    reason: "not applicable: this case observes the exact receiver lifetime of a cleared bound method through a finalizer; LLGo uses conservative BDWGC roots, so exact finalizer timing is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; LLGo's mark-sweep allocator does not coalesce allocations into gc tiny blocks or expose that profile mechanism, so reproducing it is not an LLGo compatibility goal"
   - directive: errorcheck
     case: escape_array.go
     reason: "not applicable: this case asserts cmd/compile-specific -m escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -138,7 +90,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific append and slice optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: writebarrier.go
-    reason: "not applicable: this case validates gc write-barrier insertion and elimination diagnostics; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers, so reproducing those diagnostics is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile write-barrier insertion and elimination diagnostics; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing those diagnostics is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue19743.go
     reason: "not applicable: this case asserts cmd/compile-specific -m optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -162,7 +114,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific -m optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/notinheap3.go
-    reason: "not applicable: this case validates gc write-barrier elimination for cgo.Incomplete-based notinheap values; LLGo's runtimes do not use Go GC write barriers, so this gc heap optimization has no LLGo counterpart and is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile write-barrier elimination diagnostics for cgo.Incomplete-based notinheap values; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing those diagnostics is not an LLGo compatibility goal"
   - directive: errorcheck
     case: escape_mutations.go
     reason: "not applicable: this case asserts cmd/compile-specific escape-mutation and zerocopy diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -225,7 +177,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific escape and liveness diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue19168.go
-    reason: "not applicable: this case validates gc write-barrier recognition for reflect header pointer stores; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers, so reproducing those diagnostics is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile write-barrier diagnostics for reflect header pointer stores; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing those diagnostics is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue75278.go
     reason: "not applicable: this case asserts cmd/compile-specific -m optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -303,7 +255,7 @@ not_applicable:
     reason: "not applicable: this case asserts gc SSA prove diagnostics; LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue13587.go
-    reason: "not applicable: this case validates gc write-barrier insertion for implicit stores to escaped result parameters; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers, so reproducing that diagnostic is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile write-barrier diagnostics for implicit stores to escaped result parameters; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing that diagnostic is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue16241.go
     reason: "not applicable: this case asserts cmd/compile-specific -m optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -342,7 +294,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific -m inlining diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: nowritebarrier.go
-    reason: "not applicable: this case validates gc runtime's private go:nowritebarrier directives; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers or those runtime-only pragmas, so supporting them is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile diagnostics for gc runtime's private go:nowritebarrier directives; LLGo uses LLVM with its own shadow-stack GC lowering and does not expose cmd/compile's private runtime-only write-barrier pragmas, so supporting them is not an LLGo compatibility goal"
   - directive: errorcheck
     case: tailcall.go
     reason: "not applicable: this case asserts cmd/compile-specific tail-call optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -351,7 +303,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific liveness diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: fixedbugs/issue34723.go
-    reason: "not applicable: this case validates gc write-barrier elimination for stores into newly allocated zeroed objects; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers, so reproducing that diagnostic is not an LLGo compatibility goal"
+    reason: "not applicable: this case asserts cmd/compile write-barrier elimination diagnostics for stores into newly allocated zeroed objects; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing that diagnostic is not an LLGo compatibility goal"
   - directive: errorcheck
     case: escape_bloop.go
     reason: "not applicable: this case asserts cmd/compile-specific -m escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -390,7 +342,7 @@ not_applicable:
     reason: "not applicable: LLGo uses fixed native stacks, so gc's growable-stack maymorestack debug hook has no corresponding behavior; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: run
     case: stack.go
-    reason: "not applicable: this case recursively grows through 8,000 large frames to validate cmd/compile's stack-splitting implementation; LLGo maps each goroutine to a native OS thread with a fixed stack, so reproducing Go's growable-stack mechanism is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case recursively grows through 8,000 large frames to validate cmd/compile's stack-splitting implementation; LLGo executes synchronous recursion on fixed native C stacks alongside stackless coroutines for suspendable calls, so reproducing Go's growable-stack splitting mechanism is not currently an LLGo compatibility goal"
   - directive: errorcheckandrundir
     case: intrinsic.go
     reason: "not applicable: this case asserts gc SSA intrinsic diagnostics; LLGo uses LLVM's optimization pipeline instead of gc SSA; the language-level run stage remains covered separately; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -417,7 +369,7 @@ not_applicable:
     reason: "not applicable: this case asserts cmd/compile-specific -d=nil optimization diagnostics for WebAssembly; LLGo delegates those optimizations to LLVM, so reproducing gc compiler diagnostics is not an LLGo compatibility goal"
   - directive: runindir
     case: wasmmemsize.go
-    reason: "not applicable: this case uses Go assembler to enforce the standard Go allocator's current 3 MiB WebAssembly memory threshold; LLGo uses tinygogc and the Emscripten layout, so matching that implementation-specific threshold is not an LLGo compatibility goal"
+    reason: "not applicable: this case uses Go assembler to enforce the standard Go allocator's current 3 MiB WebAssembly memory threshold; LLGo uses LLVM with its own runtime and WebAssembly memory layout, so matching that implementation-specific threshold is not an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue47928.go
     reason: "not applicable: fieldtrack and //go:nointerface are private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume them, so supporting this toolchain-specific behavior is not an LLGo compatibility goal"
