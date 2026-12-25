@@ -63,14 +63,26 @@ func (k mapFastKeyKind) suffix() string {
 	}
 }
 
-// stackMapHdrSize returns the byte size of a stack-allocated Go 1.24+
-// internal/runtime/maps.Map header (48B on 64-bit padded to 64B, 32B on
-// 32-bit padded to 48B).
+const (
+	// maxStackMapTotalBytes caps the combined stack-allocated maps.Map header
+	// plus inline 8-slot SwissMap group well under a 4 KiB OS guard page.
+	maxStackMapTotalBytes int64 = 2048
+
+	// swissCtrlEmptyWord is the bit pattern 0x8080808080808080 (all 8 SwissMap
+	// group control lanes initialized to ctrlEmpty = 0x80, endian-independent).
+	swissCtrlEmptyWord int64 = -0x7f7f7f7f7f7f7f80
+)
+
+// stackMapHdrSize returns the exact byte size of Go 1.24+
+// internal/runtime/maps.Map (48B on 64-bit, 32B on 32-bit).
 func (fl *funcLowerer) stackMapHdrSize() int64 {
-	if fl.tl.wordSize == 8 {
-		return 64
-	}
-	return 48
+	return 16 + 4*fl.tl.wordSize
+}
+
+// stackMapDirPtrOffset returns the exact byte offset of maps.Map.dirPtr
+// (16 on 64-bit, 12 on 32-bit), matching internStackMapHdrRTTI.
+func (fl *funcLowerer) stackMapDirPtrOffset() int64 {
+	return 8 + fl.tl.wordSize
 }
 
 func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int64, name string) ssa.ValueID) {
@@ -78,9 +90,29 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	switch v.Op() {
 	case goir.OpMapMake:
 		if v.HasFlag(goir.FlagStackMap) && !targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
-			slots.stackMap = allocSlot(fl.stackMapHdrSize(), fmt.Sprintf("stackmap_%d", v.ID()))
-			rttiSym := fl.pl.internStackMapHdrRTTI()
-			fl.registerRawStackRange(slots.stackMap, 0, rttiSym)
+			mapT := fl.mapTypeOf(v)
+			if grpSize, grpAlign, indirect := reflectdata.MapGroupLayout(mapT, fl.tl.wordSize, fl.tl.i64Align); grpSize > 0 && !indirect {
+				hdrSize := fl.stackMapHdrSize()
+				hdrAlign := max(fl.tl.wordSize, fl.tl.i64Align)
+				slotAlign := max(hdrAlign, grpAlign)
+				grpOff := alignUp(hdrSize, grpAlign)
+				totalSize := grpOff + grpSize
+				needGrpRoot := mapT.Key().HasPointers() || mapT.Elem().HasPointers()
+				grpRTTI := reflectdata.MapGroupTypeSymbol(fl.pl.pkg.PkgPath(), mapT)
+				if totalSize <= maxStackMapTotalBytes && (!needGrpRoot || fl.pl.seenGlobals[grpRTTI]) {
+					slots.stackMap = allocSlot(totalSize, fmt.Sprintf("stackmap_%d", v.ID()))
+					if slotAlign > 1 {
+						fl.lirFn.Value(slots.stackMap).AddFlags(lir.EncodeAlignFlag(slotAlign))
+					}
+					slots.stackGroupOff = grpOff
+					slots.stackMapSize = totalSize
+					hdrRTTI := fl.pl.internStackMapHdrRTTI()
+					fl.registerRawStackRange(slots.stackMap, 0, hdrRTTI)
+					if needGrpRoot {
+						fl.registerRawStackRange(slots.stackMap, grpOff, grpRTTI)
+					}
+				}
+			}
 		}
 	case goir.OpMapLookup:
 		if v.NumArgs() >= 2 {
@@ -295,14 +327,26 @@ func (fl *funcLowerer) lowerMapMake(v goir.Value) error {
 	} else {
 		hintWord = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 	}
-	stackSlot := fl.preMapSlots[v.ID()].stackMap
+	slots := fl.preMapSlots[v.ID()]
+	stackSlot := slots.stackMap
 	mapArg := stackSlot
 	if stackSlot != ssa.NoValue {
-		// Zero the stack maps.Map header on every dynamic execution (including
-		// loop iterations reusing the entry slot) before calling runtime.makemap.
+		// Zero the combined stack maps.Map header + inline 8-slot group on
+		// every dynamic execution (including loop iterations reusing the entry
+		// slot), initialize ctrlGroup = ctrlEmpty x 8, and point m.dirPtr at
+		// the inline stack group before calling runtime.makemap.
 		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
-		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.stackMapHdrSize(), "")
+		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, slots.stackMapSize, "")
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, fl.tl.wordSize, "", stackSlot, zeroB, sz)
+
+		grpPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, slots.stackGroupOff, "stackmap.group", stackSlot)
+		fl.lirFn.Value(grpPtr).AddFlags(lir.FlagInBounds)
+		ctrlEmpty := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i64T, swissCtrlEmptyWord, "")
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", grpPtr, ctrlEmpty)
+
+		dirPtrField := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.stackMapDirPtrOffset(), "stackmap.dirPtr", stackSlot)
+		fl.lirFn.Value(dirPtrField).AddFlags(lir.FlagInBounds)
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", dirPtrField, grpPtr)
 	} else {
 		mapArg = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	}

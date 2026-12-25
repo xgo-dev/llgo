@@ -283,8 +283,11 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				fl.allocMapEntrySlots(v, allocSlot)
 			case goir.OpMakeIface:
 				if v.NumArgs() >= 1 {
-					dt := v.Arg(0).Type()
-					if !isSingleGoPtrKind(dt) {
+					dt := fl.pl.pkg.Type(v.AuxType())
+					if v.AuxType() == 0 {
+						dt = v.Arg(0).Type()
+					}
+					if dt.Valid() && dt.Kind() != goir.TypeInterface && dt.Size() > 0 && !isSingleGoPtrKind(dt) {
 						if isLargeAggregate(dt) {
 							if v.HasFlag(goir.FlagDStack) && dt.Size() <= maxStackSlotBytes {
 								slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))

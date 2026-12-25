@@ -165,3 +165,62 @@ func NoSuspend(m map[int]int) int {
 		}
 	})
 }
+
+func findMapMakeFlag(fn goir.Func) (found bool, hasStackMap bool) {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpMapMake {
+				return true, v.HasFlag(goir.FlagStackMap)
+			}
+		}
+	}
+	return false, false
+}
+
+// TestLocalMapCrossSuspendSkipsFlagStackMap verifies that a local small map
+// iterated across a coroutine suspend site does NOT receive FlagStackMap, while
+// a local small map fully consumed before the suspend site safely keeps FlagStackMap.
+func TestLocalMapCrossSuspendSkipsFlagStackMap(t *testing.T) {
+	src := `package localmapcoro
+
+func LocalCrossSuspend(ch <-chan int) int {
+	m := make(map[int]int, 4)
+	m[1] = 10
+	m[2] = 20
+	sum := 0
+	for k, v := range m {
+		sum += k + v + <-ch
+	}
+	return sum
+}
+
+func LocalPreSuspend(ch <-chan int) int {
+	m := make(map[int]int, 4)
+	m[1] = 10
+	m[2] = 20
+	sum := m[1] + m[2]
+	return sum + <-ch
+}
+`
+	pkg := buildCoroMapPkg(t, "example.com/localmapcoro", src)
+	facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{EntryID: "example.com/localmapcoro"})
+
+	work := pkg.Derive()
+	if err := escape.Run(work, facts, escape.Options{}); err != nil {
+		t.Fatalf("escape.Run: %v", err)
+	}
+	if found, has := findMapMakeFlag(work.Func("example.com/localmapcoro.LocalCrossSuspend")); !found || has {
+		t.Fatalf("LocalCrossSuspend map must NOT set FlagStackMap (found=%v has=%v)", found, has)
+	}
+	if found, has := findMapMakeFlag(work.Func("example.com/localmapcoro.LocalPreSuspend")); !found || !has {
+		t.Fatalf("LocalPreSuspend map dead before suspend should keep FlagStackMap (found=%v has=%v)", found, has)
+	}
+	if err := coro.LowerInto(work, facts, coro.Options{Mode: coro.ModeStackless}); err != nil {
+		t.Fatalf("coro.LowerInto: %v", err)
+	}
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+}

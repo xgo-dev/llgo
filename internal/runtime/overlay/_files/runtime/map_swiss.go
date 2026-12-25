@@ -100,6 +100,13 @@ func mapsTypeString(t *abi.Type) string {
 
 // --- Core map entrypoints called by Stage 6 lowering ---
 
+// Compile-time layout assertion matching Stage 6 stackMapHdrSize and
+// internStackMapHdrRTTI (48B on 64-bit, 32B on 32-bit).
+const (
+	_ uint = uint(int64(unsafe.Sizeof(maps.Map{})) - int64(16+4*unsafe.Sizeof(uintptr(0))))
+	_ uint = uint(int64(16+4*unsafe.Sizeof(uintptr(0))) - int64(unsafe.Sizeof(maps.Map{})))
+)
+
 const maxMapAlloc = uintptr(1) << (unsafe.Sizeof(uintptr(0))*6 - 2)
 
 func makemap_small() *maps.Map {
