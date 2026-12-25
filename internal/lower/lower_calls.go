@@ -401,12 +401,22 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 }
 
 func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
+	if goir.IsZeroAllocClosure(v) {
+		fvalSym := fl.pl.internFuncVal(v.SymName())
+		clo := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, fvalSym)
+		fl.bindSingleOrTuple(v, clo)
+		return nil
+	}
 	fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
 	// Compute exact closure funcval layout: { codePtr @ 0, env fields @ wordSize... }.
 	off := fl.tl.wordSize
 	fieldOffs := make([]int64, v.NumArgs())
+	hasPtrs := false
 	for i := range v.NumArgs() {
 		ft := v.Arg(i).Type()
+		if ft.HasPointers() {
+			hasPtrs = true
+		}
 		off = alignUp(off, max(ft.Align(), 1))
 		fieldOffs[i] = off
 		off += ft.Size()
@@ -417,6 +427,14 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		// Non-escaping closure: allocate funcval directly on the stack.
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", slot, fnAddr)
 		clo = slot
+	} else if !hasPtrs {
+		// Escaping scalar-only closure: allocate from a NoScan span (zero false
+		// pointer retention and faster bump allocation) and write fnAddr at offset 0.
+		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
+		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
+		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+		fl.markSafepoint(clo, nil)
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", clo, fnAddr)
 	} else {
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
 		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)

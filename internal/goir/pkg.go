@@ -21,13 +21,27 @@ func (p PkgPolicy) SuppressLoopPreempt() bool {
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
 func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 
+// GlobalRelocKind classifies how a static GlobalReloc target symbol is resolved
+// during Stage 6 staticdata lowering.
+type GlobalRelocKind uint8
+
+const (
+	// GlobalRelocAddr relocates directly to the address of Sym (global variable,
+	// synthetic static backing table, or native //llgo:cdecl function symbol).
+	GlobalRelocAddr GlobalRelocKind = iota
+	// GlobalRelocFuncVal relocates to the read-only Go *funcval descriptor
+	// (`<Sym>$fval`, or `<Sym>$go$fval` for defined native Go funcs) pointing to Sym.
+	GlobalRelocFuncVal
+)
+
 // GlobalReloc records one static pointer relocation inside Global.data
-// (e.g., nested static tables or flash-resident vector tables referencing
-// //llgo:cdecl handlers or global symbols without runtime init).
+// (e.g., nested static tables, static Go function tables, or flash-resident
+// vector tables referencing handlers or global symbols without runtime init).
 type GlobalReloc struct {
 	Offset int64
 	Sym    string
 	Addend int64
+	Kind   GlobalRelocKind
 }
 
 // Global describes a package-level variable in Layer-1 GoIR.

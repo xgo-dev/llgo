@@ -96,6 +96,30 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 			reach.InitPure = false
 		}
 	}
+	if len(b.staticFuncValSigs) > 0 {
+		gfvs := make(map[string][]FuncSigTarget)
+		for _, item := range b.staticFuncValSigs {
+			if item.ownerSym == "" || item.targetSym == "" || !b.pkg.validTypeID(item.sigTypeID) {
+				continue
+			}
+			if sk := CanonicalFuncSigKey(b.pkg.Type(item.sigTypeID)); sk != "" {
+				gfvs[item.ownerSym] = append(gfvs[item.ownerSym], FuncSigTarget{
+					SigKey:    sk,
+					TargetSym: item.targetSym,
+				})
+			}
+		}
+		for ownerSym, list := range gfvs {
+			slices.SortFunc(list, func(a, c FuncSigTarget) int {
+				return cmp.Or(cmp.Compare(a.SigKey, c.SigKey), cmp.Compare(a.TargetSym, c.TargetSym))
+			})
+			list = slices.Compact(list)
+			gfvs[ownerSym] = list
+		}
+		if len(gfvs) > 0 {
+			reach.GlobalFuncValSigs = gfvs
+		}
+	}
 	if len(reach.SymbolRefs) == 0 {
 		reach.SymbolRefs = nil
 	}
@@ -138,6 +162,14 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 		if v.Name() != "_" {
 			stmt.Defines = append(stmt.Defines, b.globalSym(v))
 		}
+	}
+	if len(initItem.Lhs) == 1 && b.staticInitVars[initItem.Lhs[0]] {
+		if len(stmt.Defines) == 1 {
+			refs := slices.Clone(b.globalInitRefs[stmt.Defines[0]])
+			slices.Sort(refs)
+			stmt.Refs = slices.Compact(refs)
+		}
+		return stmt
 	}
 
 	var refs []string
@@ -442,7 +474,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					}
 				}
 			case OpMakeClosure:
-				fs.RuntimeInit |= UsesAlloc
+				if !IsZeroAllocClosure(v) {
+					fs.RuntimeInit |= UsesAlloc
+				}
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
 					if !isReflectImpl && isReflectMethodLookupSym(name) {

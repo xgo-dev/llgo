@@ -48,8 +48,12 @@ type ReachSummary struct {
 	Imports, AsmRefs []string
 	// SymbolRefs holds outgoing references of static globals and method tables.
 	SymbolRefs map[string][]string
-	InitPure   bool
-	InitStmts  []InitStmtSummary
+	// GlobalFuncValSigs maps a statically initialized global symbol to the
+	// Go function values embedded in its static initializer so Stage 3 IPA
+	// activates their indirect-call signatures only when the global is reachable.
+	GlobalFuncValSigs map[string][]FuncSigTarget
+	InitPure          bool
+	InitStmts         []InitStmtSummary
 }
 
 func (r *ReachSummary) clone() *ReachSummary {
@@ -62,6 +66,10 @@ func (r *ReachSummary) clone() *ReachSummary {
 	out.SymbolRefs = maps.Clone(r.SymbolRefs)
 	for sym, refs := range r.SymbolRefs {
 		out.SymbolRefs[sym] = slices.Clone(refs)
+	}
+	out.GlobalFuncValSigs = maps.Clone(r.GlobalFuncValSigs)
+	for sym, fvts := range r.GlobalFuncValSigs {
+		out.GlobalFuncValSigs[sym] = slices.Clone(fvts)
 	}
 	out.InitStmts = slices.Clone(r.InitStmts)
 	for i, stmt := range r.InitStmts {
@@ -148,7 +156,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v6\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v7\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -173,6 +181,29 @@ func (s *RawSummary) Digest() [32]byte {
 			for _, sym := range syms {
 				writeStr(sym)
 				writeStrSet(r.SymbolRefs[sym])
+			}
+		}
+		if len(r.GlobalFuncValSigs) == 0 {
+			writeU64(0)
+		} else {
+			syms := make([]string, 0, len(r.GlobalFuncValSigs))
+			for sym := range r.GlobalFuncValSigs {
+				syms = append(syms, sym)
+			}
+			slices.Sort(syms)
+			writeU64(uint64(len(syms)))
+			for _, sym := range syms {
+				writeStr(sym)
+				fvts := slices.Clone(r.GlobalFuncValSigs[sym])
+				slices.SortFunc(fvts, func(a, b FuncSigTarget) int {
+					return cmp.Or(cmp.Compare(a.SigKey, b.SigKey), cmp.Compare(a.TargetSym, b.TargetSym))
+				})
+				fvts = slices.Compact(fvts)
+				writeU64(uint64(len(fvts)))
+				for _, fvt := range fvts {
+					writeStr(fvt.SigKey)
+					writeStr(fvt.TargetSym)
+				}
 			}
 		}
 		writeU64(uint64(len(r.InitStmts)))

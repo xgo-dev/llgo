@@ -127,13 +127,17 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteByte(' ')
 	}
 	if g.Const {
-		if isUnnamedAddrConstGlobal(g.Sym) {
+		if g.UnnamedAddr || isUnnamedAddrConstGlobal(g.Sym) {
 			e.out.WriteString("unnamed_addr constant ")
 		} else {
 			e.out.WriteString("constant ")
 		}
 	} else {
-		e.out.WriteString("global ")
+		if g.UnnamedAddr {
+			e.out.WriteString("unnamed_addr global ")
+		} else {
+			e.out.WriteString("global ")
+		}
 	}
 
 	initStr, err := e.formatGlobalInit(g)

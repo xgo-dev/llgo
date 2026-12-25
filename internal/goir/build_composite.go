@@ -285,11 +285,16 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
-	envStruct := fl.b.pkg.AddStructType("", []FieldDesc{{Name: "recv", TypeID: recvTID}})
-	envPtr := fl.b.types.ptrTo(envStruct)
-	envVal := sub.emit(irVal{op: OpClosureEnv, typeID: envPtr, slotID: -1})
-	fPtr := sub.emit(irVal{op: OpFieldAddr, typeID: fl.b.types.ptrTo(recvTID), args: []int{envVal}, auxInt: 0, slotID: -1})
-	recvVal := sub.emitLoad(recvTID, fPtr, token.NoPos)
+	var recvVal int
+	if fl.b.pkg.Type(recvTID).Size() == 0 {
+		recvVal = sub.emitZeroValue(recvTID)
+	} else {
+		envStruct := fl.b.pkg.AddStructType("", []FieldDesc{{Name: "recv", TypeID: recvTID}})
+		envPtr := fl.b.types.ptrTo(envStruct)
+		envVal := sub.emit(irVal{op: OpClosureEnv, typeID: envPtr, slotID: -1})
+		fPtr := sub.emit(irVal{op: OpFieldAddr, typeID: fl.b.types.ptrTo(recvTID), args: []int{envVal}, auxInt: 0, slotID: -1})
+		recvVal = sub.emitLoad(recvTID, fPtr, token.NoPos)
+	}
 
 	callArgs := make([]int, 1+sigT.NumParams())
 	callArgs[0] = recvVal

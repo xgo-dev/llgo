@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	"github.com/xgo-dev/llgo/internal/lower/staticdata"
 	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -70,16 +71,7 @@ func (pl *pkgLowerer) internFuncVal(fnSym string) string {
 	sym := fnSym + "$fval"
 	if !pl.seenGlobals[sym] {
 		pl.seenGlobals[sym] = true
-		pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
-			Sym:     sym,
-			TypeID:  pl.tl.goPtrMemT,
-			Linkage: lir.LinkOnceODR,
-			Vis:     lir.VisHidden,
-			Const:   true,
-			Align:   int32(pl.tl.wordSize),
-			Data:    make([]byte, pl.tl.wordSize),
-			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsPtr}},
-		})
+		pl.cgu.Globals = append(pl.cgu.Globals, staticdata.NewFuncValGlobal(sym, fnSym, pl.tl.goPtrMemT, pl.tl.wordSize))
 	}
 	pl.funcValSyms[fnSym] = sym
 	return sym

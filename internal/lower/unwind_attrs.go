@@ -72,11 +72,16 @@ func classifyNormalFuncSizeAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 	for bi := range nBlocks {
 		b := fn.BlockAt(bi)
 		for vi := range b.NumValues() {
-			switch b.Value(vi).Op() {
+			v := b.Value(vi)
+			switch v.Op() {
 			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall,
-				goir.OpHeapAlloc, goir.OpMakeIface, goir.OpMakeClosure,
+				goir.OpHeapAlloc, goir.OpMakeIface,
 				goir.OpSliceMake, goir.OpSliceAppend, goir.OpMapMake, goir.OpMapAssign:
 				nCalls++
+			case goir.OpMakeClosure:
+				if !goir.IsZeroAllocClosure(v) {
+					nCalls++
+				}
 			case goir.OpAdd, goir.OpSub, goir.OpMul, goir.OpDiv, goir.OpRem,
 				goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpShl, goir.OpShr:
 				nArith++

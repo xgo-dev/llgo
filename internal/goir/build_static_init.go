@@ -11,24 +11,40 @@ import (
 )
 
 type staticInitEncoder struct {
-	b          *pkgBuilder
-	pending    []Global
-	nextSeq    int
-	needZerobs bool
-	u8TID      TypeID
-	hasU8TID   bool
+	b                   *pkgBuilder
+	pending             []Global
+	nextSeq             int
+	nextFuncSeq         int
+	needZerobs          bool
+	u8TID               TypeID
+	hasU8TID            bool
+	funcValSigs         map[string]TypeID
+	pendingFuncLits     []pendingStaticFuncLit
+	pendingMethodThunks []pendingStaticMethodThunk
+	pendingGenericInsts []pendingStaticGenericInst
 }
 
-func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type) ([]byte, []GlobalReloc, []Global, bool) {
+func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type) ([]byte, []GlobalReloc, []Global, map[string]TypeID, bool) {
 	enc := staticInitEncoder{
-		b:       b,
-		nextSeq: b.staticInitCount,
+		b:           b,
+		nextSeq:     b.staticInitCount,
+		nextFuncSeq: b.staticFuncCount,
 	}
 	data, relocs, ok := enc.encode(expr, dstType, true)
 	if !ok {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	b.staticInitCount = enc.nextSeq
+	b.staticFuncCount = enc.nextFuncSeq
+	if len(enc.pendingFuncLits) > 0 {
+		b.staticFuncLits = append(b.staticFuncLits, enc.pendingFuncLits...)
+	}
+	if len(enc.pendingMethodThunks) > 0 {
+		b.staticMethodThunks = append(b.staticMethodThunks, enc.pendingMethodThunks...)
+	}
+	for _, gi := range enc.pendingGenericInsts {
+		b.enqueueGenericFuncOrExternal(gi.orig, gi.targs, gi.sig)
+	}
 	if enc.needZerobs && !b.zerobaseEmitted {
 		b.zerobaseEmitted = true
 		zb := Global{
@@ -41,7 +57,7 @@ func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Typ
 		zb.SetData([]byte{0})
 		enc.pending = append(enc.pending, zb)
 	}
-	return data, relocs, enc.pending, true
+	return data, relocs, enc.pending, enc.funcValSigs, true
 }
 
 func (e *staticInitEncoder) allocSym() string {
@@ -288,14 +304,15 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 	return nil, nil, false
 }
 
-// encodeAddrOrFunc folds nil pointers, native C function references
-// (//llgo:cdecl types), &globalVar addresses, and constant address casts
-// (e.g., unsafe.Pointer(uintptr(0x20010000))) into static initializer bytes
-// and GlobalReloc entries so flash-resident vector tables require zero init().
+// encodeAddrOrFunc folds nil pointers, Go function values (package funcs,
+// method expressions, generic instantiations, zero-capture func literals),
+// native C function references (//llgo:cdecl types), &globalVar addresses, and
+// constant address casts (e.g., unsafe.Pointer(uintptr(0x20010000))) into
+// static initializer bytes and GlobalReloc entries so tables require zero init().
 func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []GlobalReloc, bool) {
 	b := e.b
 	k := t.Kind()
-	if k != TypePointer && k != TypeUnsafePtr && k != TypeUintptr && !(k == TypeFunc && t.IsNativeFunc()) {
+	if k != TypePointer && k != TypeUnsafePtr && k != TypeUintptr && k != TypeFunc {
 		return nil, nil, false
 	}
 	if id, ok := expr.(*ast.Ident); ok {
@@ -304,7 +321,7 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 	}
 
-	// Unwrap nested pointer / uintptr / unsafe.Pointer / native-func type conversions.
+	// Unwrap nested pointer / uintptr / unsafe.Pointer / same-ABI func type conversions.
 	inner := expr
 	for {
 		call, ok := inner.(*ast.CallExpr)
@@ -315,13 +332,33 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		if !ok || !ftv.IsType() {
 			break
 		}
-		inner = ast.Unparen(call.Args[0])
+		arg := ast.Unparen(call.Args[0])
+		if k == TypeFunc {
+			atv, ok := b.info.Types[arg]
+			if !ok || atv.Type == nil {
+				break
+			}
+			if !atv.IsNil() {
+				if _, isSig := gotypes.Unalias(atv.Type).Underlying().(*gotypes.Signature); !isSig {
+					break
+				}
+				if b.tpkg != nil && b.tpkg.Type(atv.Type).IsNativeFunc() != t.IsNativeFunc() {
+					break
+				}
+			}
+		}
+		inner = arg
 	}
 
 	if id, ok := inner.(*ast.Ident); ok {
 		if _, isNil := b.info.Uses[id].(*gotypes.Nil); isNil {
 			return make([]byte, t.Size()), nil, true
 		}
+	}
+
+	// Go function value (package func, method expression, generic inst, zero-capture FuncLit).
+	if k == TypeFunc && !t.IsNativeFunc() {
+		return e.encodeGoFuncVal(inner, t)
 	}
 
 	// Native C function pointer (//llgo:cdecl func() / ISR handler).

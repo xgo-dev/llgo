@@ -243,16 +243,21 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 		}
 	}
 
-	// 4. Assign globals: external global declarations replicate on demand into
-	//    every referencing shard; co-locate private/internal globals used by ONLY
-	//    one code shard (and not referenced by another global's reloc); place all
-	//    others in #data.
+	// 4. Assign globals: external global declarations and read-only
+	//    LinkOnceODR+VisHidden+Const+UnnamedAddr globals (such as `$fval`
+	//    descriptors) replicate on demand into every referencing shard so
+	//    LLVM -O2 GlobalDCE can still delete folded `$fval` symbols; single-
+	//    shard private/internal globals co-locate with their sole code shard;
+	//    all others live in #data.
 	globalIdxBySym := make(map[string]int, len(cgu.Globals))
 	extDeclGlobalBySym := make(map[string]int)
+	replicatedGlobalBySym := make(map[string]int)
 	for gi := range cgu.Globals {
 		g := &cgu.Globals[gi]
 		if g.ExternDecl || g.Linkage == LinkExternWeak {
 			extDeclGlobalBySym[g.Sym] = gi
+		} else if isShardReplicatedGlobal(g) {
+			replicatedGlobalBySym[g.Sym] = gi
 		} else {
 			globalIdxBySym[g.Sym] = gi
 		}
@@ -287,7 +292,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	globalToShard := make(map[string]int, len(cgu.Globals))
 	for gi := range cgu.Globals {
 		g := &cgu.Globals[gi]
-		if g.ExternDecl || g.Linkage == LinkExternWeak {
+		if g.ExternDecl || g.Linkage == LinkExternWeak || isShardReplicatedGlobal(g) {
 			continue
 		}
 		localLink := g.Linkage == LinkPrivate || g.Linkage == LinkInternal
@@ -330,11 +335,14 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	shardNeedDecl := make([]map[string]bool, len(shards))
 	shardNeedHelper := make([]map[string]bool, len(shards))
 	shardNeedExtGlobal := make([]map[string]bool, len(shards))
+	shardNeedRepGlobal := make([]map[string]bool, len(shards))
 	for sIdx := range shards {
 		shardNeedDecl[sIdx] = make(map[string]bool)
 		shardNeedHelper[sIdx] = make(map[string]bool)
 		shardNeedExtGlobal[sIdx] = make(map[string]bool)
+		shardNeedRepGlobal[sIdx] = make(map[string]bool)
 		var helperQueue []*Func
+		var repGlobalQueue []int
 		recordRef := func(sym string) {
 			if owner, ok := funcToShard[sym]; ok {
 				if owner != sIdx {
@@ -347,6 +355,13 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 				if !shardNeedHelper[sIdx][sym] {
 					shardNeedHelper[sIdx][sym] = true
 					helperQueue = append(helperQueue, hf)
+				}
+				return
+			}
+			if gi, ok := replicatedGlobalBySym[sym]; ok {
+				if !shardNeedRepGlobal[sIdx][sym] {
+					shardNeedRepGlobal[sIdx][sym] = true
+					repGlobalQueue = append(repGlobalQueue, gi)
 				}
 				return
 			}
@@ -375,8 +390,15 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 				recordRef(rel.Sym)
 			}
 		}
-		for head := 0; head < len(helperQueue); head++ {
-			forEachFuncSymRef(helperQueue[head], recordRef)
+		for hHead, gHead := 0, 0; hHead < len(helperQueue) || gHead < len(repGlobalQueue); {
+			for ; hHead < len(helperQueue); hHead++ {
+				forEachFuncSymRef(helperQueue[hHead], recordRef)
+			}
+			for ; gHead < len(repGlobalQueue); gHead++ {
+				for _, rel := range cgu.Globals[repGlobalQueue[gHead]].Relocs {
+					recordRef(rel.Sym)
+				}
+			}
 		}
 	}
 
@@ -407,6 +429,22 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 				}
 			}
 			sc.Globals = append(sc.Globals, g)
+		}
+
+		// Copy referenced replicated LinkOnceODR+Const+UnnamedAddr globals locally in sorted order.
+		if len(shardNeedRepGlobal[sIdx]) > 0 {
+			repSyms := make([]string, 0, len(shardNeedRepGlobal[sIdx]))
+			for sym := range shardNeedRepGlobal[sIdx] {
+				repSyms = append(repSyms, sym)
+			}
+			slices.Sort(repSyms)
+			for _, sym := range repSyms {
+				g := cgu.Globals[replicatedGlobalBySym[sym]]
+				g.TypeID = tr.remap(g.TypeID)
+				g.Data = slices.Clone(g.Data)
+				g.Relocs = slices.Clone(g.Relocs)
+				sc.Globals = append(sc.Globals, g)
+			}
 		}
 
 		// Copy referenced external global declarations (including extern_weak) in deterministic order.
@@ -544,6 +582,11 @@ func chooseBucketCount(nOrdinary int, opts ShardOptions) int {
 		k = 1
 	}
 	return k
+}
+
+func isShardReplicatedGlobal(g *Global) bool {
+	return g != nil && !g.ExternDecl && !g.IsTLS() && g.Section == "" &&
+		g.Linkage == LinkOnceODR && g.Vis == VisHidden && g.Const && g.UnnamedAddr
 }
 
 func isShardReplicatedHelper(f *Func) bool {

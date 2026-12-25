@@ -200,14 +200,18 @@ type pkgBuilder struct {
 	sectionRelocRoots map[string]bool
 	genericDecls      map[*gotypes.Func]*ast.FuncDecl
 
-	varExprs        map[*gotypes.Var]ast.Expr
-	varEmbeds       map[*gotypes.Var][]string
-	staticInitVars  map[*gotypes.Var]bool
-	staticInitCount int
-	zerobaseEmitted bool
-	varOrder        []*gotypes.Var
-	funcSyms        map[*gotypes.Func]string
-	globalSyms      map[*gotypes.Var]string
+	varExprs           map[*gotypes.Var]ast.Expr
+	varEmbeds          map[*gotypes.Var][]string
+	staticInitVars     map[*gotypes.Var]bool
+	staticInitCount    int
+	staticFuncCount    int
+	staticFuncLits     []pendingStaticFuncLit
+	staticMethodThunks []pendingStaticMethodThunk
+	staticFuncValSigs  []pendingStaticFuncValSig
+	zerobaseEmitted    bool
+	varOrder           []*gotypes.Var
+	funcSyms           map[*gotypes.Func]string
+	globalSyms         map[*gotypes.Var]string
 
 	// Generic instantiations discovered while lowering (local and cross-package).
 	instQueue        []pendingInst
@@ -280,6 +284,11 @@ func (b *pkgBuilder) build() error {
 		if err := b.buildFuncDecl(fn, decl, b.funcSym(fn), fn.Type().(*gotypes.Signature), nil); err != nil {
 			return err
 		}
+	}
+
+	// 3.5. Materialize static-initializer function literals and method-expression thunks.
+	if err := b.materializeStaticInitFuncs(); err != nil {
+		return err
 	}
 
 	// 4. Lower source `func init()` declarations in exact source order.

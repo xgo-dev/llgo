@@ -40,6 +40,11 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 			strings.HasPrefix(f.Spec.Sym, "__llgo.inline.")
 	}
 
+	isReplicatedGlobal := func(g *lir.Global) bool {
+		return !g.ExternDecl && !g.IsTLS() && g.Section == "" &&
+			g.Linkage == lir.LinkOnceODR && g.Vis == lir.VisHidden && g.Const && g.UnnamedAddr
+	}
+
 	origDefFuncs := make(map[string]bool)
 	origHelperFuncs := make(map[string]bool)
 	for _, f := range orig.Funcs {
@@ -53,15 +58,19 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		}
 	}
 	origGlobals := make(map[string]bool, len(orig.Globals))
+	origReplicatedGlobals := make(map[string]lir.Global)
 	origExtGlobals := make(map[string]bool)
 	origTLSGlobals := make(map[string]lir.TLSModel)
 	for i := range orig.Globals {
-		if orig.Globals[i].ExternDecl {
-			origExtGlobals[orig.Globals[i].Sym] = true
+		g := &orig.Globals[i]
+		if g.ExternDecl {
+			origExtGlobals[g.Sym] = true
+		} else if isReplicatedGlobal(g) {
+			origReplicatedGlobals[g.Sym] = *g
 		} else {
-			origGlobals[orig.Globals[i].Sym] = true
-			if orig.Globals[i].IsTLS() {
-				origTLSGlobals[orig.Globals[i].Sym] = orig.Globals[i].TLSModel
+			origGlobals[g.Sym] = true
+			if g.IsTLS() {
+				origTLSGlobals[g.Sym] = g.TLSModel
 			}
 		}
 	}
@@ -122,6 +131,20 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 				}
 				continue
 			}
+			if origG, ok := origReplicatedGlobals[g.Sym]; ok {
+				if !isReplicatedGlobal(g) {
+					return fmt.Errorf("shard %q altered replicated global %q linkage/attrs: got %+v", sc.ID, g.Sym, *g)
+				}
+				if string(g.Data) != string(origG.Data) || len(g.Relocs) != len(origG.Relocs) {
+					return fmt.Errorf("shard %q mutated replicated global %q payload/relocs", sc.ID, g.Sym)
+				}
+				for ri := range g.Relocs {
+					if g.Relocs[ri] != origG.Relocs[ri] {
+						return fmt.Errorf("shard %q mutated replicated global %q reloc[%d]", sc.ID, g.Sym, ri)
+					}
+				}
+				continue
+			}
 			if !origGlobals[g.Sym] {
 				return fmt.Errorf("shard %q defines unknown global %q", sc.ID, g.Sym)
 			}
@@ -167,7 +190,19 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		for _, f := range sc.Funcs {
 			shardFuncs[f.Spec.Sym] = true
 		}
+		shardLocalGlobals := make(map[string]bool, len(sc.Globals))
+		for i := range sc.Globals {
+			if !sc.Globals[i].ExternDecl {
+				shardLocalGlobals[sc.Globals[i].Sym] = true
+			}
+		}
 		checkRef := func(sym string) error {
+			if _, isRep := origReplicatedGlobals[sym]; isRep {
+				if !shardLocalGlobals[sym] {
+					return fmt.Errorf("shard %q references replicated global %q without local definition", sc.ID, sym)
+				}
+				return nil
+			}
 			if owner, ok := funcOwner[sym]; ok && owner != sIdx {
 				if !isLinkable(funcLinkage[sym]) {
 					return fmt.Errorf("shard %q references non-linkable func %q (linkage=%d) in shard %d",
