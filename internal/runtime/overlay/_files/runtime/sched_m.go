@@ -8,23 +8,26 @@ import "unsafe"
 // adaptive spinning, dynamic GOMAXPROCS, and zero-lost-wakeup parking.
 
 const (
-	rtMaxP         = 64
-	rtLocalQSize   = 256
-	rtLocalQMask   = rtLocalQSize - 1
-	rtMaxSpinningM = 2
+	rtMaxP              = 64
+	rtLocalQSize        = 256
+	rtLocalQMask        = rtLocalQSize - 1
+	rtMaxSpinningM      = 2
+	rtWatchdogTimeoutNs = 1_000_000
 )
 
 type pState struct {
-	id            int32
-	_pad0         [60]byte
-	runqHead      uint32
-	runqTail      uint32
-	runnext       unsafe.Pointer
-	runnextStreak int32
-	schedTick     uint32
-	m             *mState
-	runq          [rtLocalQSize]*g
-	_pad1         [56]byte
+	id             int32
+	_pad0          [60]byte
+	runqHead       uint32
+	runqTail       uint32
+	runnext        unsafe.Pointer
+	runnextStreak  int32
+	schedTick      uint32
+	directHandoffs uint32
+	runnextGen     uint32
+	m              *mState
+	runq           [rtLocalQSize]*g
+	_pad1          [48]byte
 }
 
 var (
@@ -32,6 +35,7 @@ var (
 	rtWorkerMs       [rtMaxP]mState
 	rtAllM           unsafe.Pointer // Lock-free append-only *mState list head
 	rtMainInited     uint32
+	rtSingleMainM    uint32 // 1 while only gMainM exists (no workers, no foreign Ms)
 	rtMaxProcsVal    uint32
 	rtActiveWorkers  uint32
 	rtWorkerPark     uint64 // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
@@ -39,6 +43,7 @@ var (
 	rtRetiredWorkers uint32 // Workers parked due to dynamic GOMAXPROCS shrink
 	rtRetiredSeq     uint32 // Futex word for retired workers (0 Hz idle)
 	rtSpinningMs     uint32
+	rtWatchdogArmed  uint32 // 1 while one parked worker sleeps with bounded watchdog timeout
 	rtNetpollOwner   uint32 // 0=none, 1=worker M, 2=main M0
 )
 
@@ -108,6 +113,7 @@ func rtAttachForeignM() *mState {
 		rtInitMainThread()
 		return gTLS.m
 	}
+	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	raw := osAllocPages(unsafe.Sizeof(mState{}))
 	if raw == nil {
 		rtOOM()
@@ -254,6 +260,9 @@ func rtInitMainThread() {
 			}
 			rtAtomicStore32(&rtMaxProcsVal, uint32(n))
 		}
+		if rtMultiM == 0 {
+			rtAtomicStoreSeq32(&rtSingleMainM, 1)
+		}
 	}
 	gTLS.curG = unsafe.Pointer(&rtSched.mainG)
 }
@@ -306,6 +315,7 @@ func rtEnableMultiM() {
 		return
 	}
 	if rtAtomicLoad32(&rtMaxProcsVal) > 1 {
+		rtAtomicStoreSeq32(&rtSingleMainM, 0)
 		rtAtomicStoreSeq32(&rtMultiM, 1)
 	}
 }
@@ -415,7 +425,7 @@ func rtWakeAllWorkers() {
 
 //go:nosplit
 func rtWakeMainM() {
-	if rtMultiM == 0 {
+	if rtMultiM == 0 || gTLS.m == &gMainM {
 		return
 	}
 	rtAtomicXadd32(&gMainM.parkFutex, 1)
@@ -539,10 +549,14 @@ func rtWorkerLoop(mp *mState) {
 		gcSTWCheck()
 
 		if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) {
-			pRunqDrainToGlobal((*pState)(mp.p))
+			pp := (*pState)(mp.p)
+			if pp != nil && pp.directHandoffs != 0 {
+				rtAtomicStore32(&pp.directHandoffs, 0)
+			}
+			pRunqDrainToGlobal(pp)
 			gcFlushAndReleaseMCache(mp)
 			rtFlushMCFrameCache(mp)
-			if rtAtomicLoad32(&rtSched.globLen) > 0 {
+			if rtAtomicLoad32(&rtSched.globLen) > 0 || rtAnyPNonEmpty() {
 				rtWakeP()
 			}
 			seq := rtAtomicLoad32(&rtRetiredSeq)
@@ -581,13 +595,45 @@ func rtWorkerLoop(mp *mState) {
 			}
 		}
 		if mp.spinning {
-			for spin := 0; spin < 32; spin++ {
+			var seenP int32 = -1
+			var seenG unsafe.Pointer
+			var seenGen uint32
+			for spin := 0; spin < 48; spin++ {
 				gcSTWCheck()
-				pollSys := (spin & 15) == 15
-				if gp = rtFindRunnableWorker(mp, pollSys, spin >= 16); gp != nil {
+				if gp = pRunqGet((*pState)(mp.p)); gp != nil {
 					rtStopSpinning(mp, true)
 					rtStepG(gp)
 					break
+				}
+				if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 {
+					if gp = globRunqPop((*pState)(mp.p), rtLocalQSize/2); gp != nil {
+						rtStopSpinning(mp, true)
+						rtStepG(gp)
+						break
+					}
+				}
+				if (spin & 15) == 15 {
+					if rtTimerCount() > 0 {
+						rtTimersPoll(osNanotime())
+						if gp = pRunqGet((*pState)(mp.p)); gp != nil {
+							rtStopSpinning(mp, true)
+							rtStepG(gp)
+							break
+						}
+					}
+					if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+						netpollPoll(0)
+						if gp = pRunqGet((*pState)(mp.p)); gp != nil {
+							rtStopSpinning(mp, true)
+							rtStepG(gp)
+							break
+						}
+					}
+					if gp = rtStealWorkHysteresis(mp, spin == 47, &seenP, &seenG, &seenGen); gp != nil {
+						rtStopSpinning(mp, true)
+						rtStepG(gp)
+						break
+					}
 				}
 				rtSpinPause(8)
 			}
@@ -624,6 +670,9 @@ func rtWorkerLoop(mp *mState) {
 		// Waiter-first packed parkState protocol (Proposal 03 section 4.4):
 		// publish waiter before reading seq / rechecking queues so idle workers
 		// sleep at 0 Hz (timeoutNs = -1 when no timers) with zero lost wakeups.
+		// When any P is in direct-handoff mode, at most one parked worker arms
+		// rtWatchdogArmed with a bounded timeout so non-parking producers cannot
+		// strand a runnext goroutine while keeping ping-pong 100% in L1.
 		rtWorkerParkEnter()
 		seq := rtAtomicLoad32(&rtWorkerWakeSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
@@ -640,16 +689,32 @@ func rtWorkerLoop(mp *mState) {
 				waitNs = nextDeadline - now
 			}
 		}
-		if waitNs != 0 && (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&
-			rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
+		watchdog := false
+		canSleep := waitNs != 0 && (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&
+			rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyStealableWork() &&
 			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
-			mp.id < int32(rtAtomicLoad32(&rtMaxProcsVal)) {
+			mp.id < int32(rtAtomicLoad32(&rtMaxProcsVal))
+		if canSleep && rtAnyPDirectHandoff() {
+			if rtAtomicCas32(&rtWatchdogArmed, 0, 1) {
+				watchdog = true
+				if waitNs < 0 || waitNs > rtWatchdogTimeoutNs {
+					waitNs = rtWatchdogTimeoutNs
+				}
+			} else if rtAtomicLoadSeq32(&rtWatchdogArmed) == 0 {
+				canSleep = false
+			}
+		}
+		if canSleep {
 			osFutexWait(&rtWorkerWakeSeq, seq, waitNs)
 		}
 
 		rtWorkerParkExit()
 		rtExitIdleM(mp)
+		if watchdog {
+			rtAtomicStoreSeq32(&rtWatchdogArmed, 0)
+			rtAtomicFence()
+		}
 		if rtTimerCount() > 0 {
 			rtTimersPoll(osNanotime())
 		}
