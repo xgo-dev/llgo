@@ -258,3 +258,225 @@ func TestProgramFactsStringInternDeduplication(t *testing.T) {
 		t.Fatalf("round-trip binary mismatch on interned plan")
 	}
 }
+
+func TestPlanCodecRichFlagsAndReaderWriterErrors(t *testing.T) {
+	// Exercise every ProgramCaps/PkgFacts/FuncFacts/IfaceSlotFacts/FuncSummary/EscapeSummary
+	// flag bit and map section during MarshalBinary + UnmarshalProgramFacts.
+	bodyHash := sha256.Sum256([]byte("rich-body"))
+	richFS := goir.FuncSummary{
+		ReachUses: goir.ReachUses{
+			UsesReflect:            true,
+			UsesMethodMetadata:     true,
+			UsesDynamicIfaceAssert: true,
+			UsesTypeLinks:          true,
+			UsesStructOf:           true,
+			UsesDirectTypeLinks:    true,
+			UsesReflectTypeSynth:   true,
+			RuntimeInit:            goir.AllRuntimeInit,
+		},
+		Sym:              "example.com/p.Rich",
+		MethodSlotKey:    "Rich()error",
+		DataRefs:         []string{"example.com/p.g"},
+		DirectCalls:      []string{"example.com/p.Callee"},
+		IfaceCallSlots:   []string{"Read([]byte)(int,error)"},
+		IfaceMethodNames: []string{"Read"},
+		BoxedImpls: []goir.IfaceImpl{
+			{SlotKey: "Read([]byte)(int,error)", ConcreteMethod: "(*example.com/p.R).Read", Receiver: "*example.com/p.R"},
+		},
+		BoxedTypes:      []string{"*example.com/p.R"},
+		TypeAssertTypes: []string{"*example.com/p.R"},
+		FuncValSigs: []goir.FuncSigTarget{
+			{SigKey: "func(int)->(int)", TargetSym: "example.com/p.Callee"},
+		},
+		IndirectCallSigs: []string{"func(int)->(int)"},
+		HasIndirectCall:  true,
+		LocalSuspend:     true,
+		LocalSafepoint:   true,
+		LocalMayPanic:    true,
+		HasLoop:          true,
+		IsRoot:           true,
+		Escape: goir.LocalEscape{
+			NoEscapeParamMask:    0b101,
+			ReadOnlyParamMask:    0b001,
+			RetAliasParamMask:    0b010,
+			EnvFieldNoEscapeMask: 0b111,
+			RetSlotParamMasks:    []uint64{0b10, 0},
+		},
+		FactoryReturnType: "*example.com/p.R",
+		InlineCost:        19,
+		InlineCandidate:   true,
+		InlineBodyHash:    bodyHash,
+	}
+
+	orig := &ProgramFacts{
+		hasCCallback:     true,
+		closedTypeDomain: true,
+		caps: ProgramCaps{
+			UsesReflect:                 true,
+			UsesMethodMetadata:          true,
+			UsesDynamicIfaceAssert:      true,
+			UnboundedDynamicIfaceAssert: true,
+			PluginHostOpenWorld:         true,
+			NeedsTypeLinks:              true,
+			UsesStructOf:                true,
+			UsesDirectTypeLinks:         true,
+			UsesReflectTypeSynth:        true,
+			RuntimeInitFlags:            goir.AllRuntimeInit,
+		},
+		visibleTypes:    map[string]bool{"*example.com/p.R": true, "string": true},
+		liveMethodNames: []string{"Read", "Write"},
+		packages: map[string]PkgFacts{
+			"example.com/p": {
+				Reachable:       true,
+				ReachableInit:   true,
+				InitPure:        true,
+				KeepAllSafeStd:  true,
+				PrunedInitStmts: []uint32{0, 2},
+				InitCalls:       []string{"example.com/p.init#0"},
+			},
+		},
+		funcs: map[string]FuncFacts{
+			"example.com/p.Rich": {
+				reachable:         true,
+				maySuspend:        true,
+				maySafepoint:      true,
+				mayPanic:          true,
+				noNormalSafepoint: true,
+				escape: EscapeSummary{
+					known:                true,
+					noEscapeParamMask:    0b11,
+					readOnlyParamMask:    0b01,
+					retAliasParamMask:    0b10,
+					envFieldNoEscapeMask: 0b101,
+					retSlotParamMasks:    []uint64{0b10},
+				},
+			},
+		},
+		ifaceSlots: map[string]IfaceSlotFacts{
+			"Read([]byte)(int,error)": {
+				monoTarget: "",
+				biTargets:  [2]string{"(*example.com/p.A).Read", "(*example.com/p.B).Read"},
+				hasBi:      true,
+				noSuspend:  true,
+				noPanic:    true,
+				escape:     EscapeSummary{known: true, noEscapeParamMask: 0b1},
+			},
+		},
+		funcSigNoSuspend: map[string]bool{"func(int)->(int)": true},
+		funcSigNoPanic:   map[string]bool{"func(int)->(int)": true},
+		factoryMethods: map[FactoryKey]string{
+			{CallSym: "example.com/p.NewA", SlotKey: "Read([]byte)(int,error)"}:  "(*example.com/p.A).Read",
+			{CallSym: "example.com/p.NewA", SlotKey: "Write([]byte)(int,error)"}: "(*example.com/p.A).Write",
+			{CallSym: "example.com/p.NewB", SlotKey: "Read([]byte)(int,error)"}:  "(*example.com/p.B).Read",
+		},
+		inlineSummaries: map[string]goir.FuncSummary{
+			"example.com/p.Rich": richFS,
+		},
+		pkgSliceHash: map[string][32]byte{
+			"example.com/p": sha256.Sum256([]byte("slice")),
+		},
+	}
+
+	var nilPF *ProgramFacts
+	if _, err := nilPF.MarshalBinary(); err == nil {
+		t.Fatal("expected error marshaling nil ProgramFacts")
+	}
+
+	bin, err := orig.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary(rich): %v", err)
+	}
+	dec, err := UnmarshalProgramFacts(bin)
+	if err != nil {
+		t.Fatalf("UnmarshalProgramFacts(rich): %v", err)
+	}
+	bin2, err := dec.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary(dec): %v", err)
+	}
+	if !bytes.Equal(bin, bin2) {
+		t.Fatal("rich Plan round-trip binary mismatch")
+	}
+
+	// Truncating at every byte offset of the rich payload exercises every reader error path.
+	for cut := range len(bin) {
+		if _, err := UnmarshalProgramFacts(bin[:cut]); err == nil {
+			t.Fatalf("expected error on truncated rich plan at offset %d/%d", cut, len(bin))
+		}
+	}
+
+	// binWriter limit errors.
+	var bw binWriter
+	bw.init()
+	bw.count(maxCodecItems + 1)
+	if _, err := bw.finish(); err == nil {
+		t.Fatal("expected binWriter count overflow error")
+	}
+	var bwStr binWriter
+	bwStr.init()
+	bwStr.strBlob = make([]byte, maxCodecStringByte)
+	bwStr.str("overflow")
+	if _, err := bwStr.finish(); err == nil {
+		t.Fatal("expected binWriter string table overflow error")
+	}
+
+	// binReader error paths: invalid uvarint, svar, count > maxCodecItems, string table
+	// zero/mismatch lengths, invalid escape/funcSummary flags, int32 inline cost overflow.
+	rBadVar := binReader{buf: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}
+	_ = rBadVar.uvar()
+	if rBadVar.err == nil {
+		t.Fatal("expected uvarint overflow error")
+	}
+	rBadSVar := binReader{buf: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}
+	_ = rBadSVar.svar()
+	if rBadSVar.err == nil {
+		t.Fatal("expected varint overflow error")
+	}
+	rMaxCnt := binReader{buf: binary.AppendUvarint(nil, maxCodecItems+1)}
+	_ = rMaxCnt.countMinBytes(0)
+	if rMaxCnt.err == nil {
+		t.Fatal("expected count > maxCodecItems error")
+	}
+	// String table entry length 0 and mismatch.
+	for _, buf := range [][]byte{
+		append(binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(nil, 1), 1), 0), 'a'),
+		append(binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(nil, 1), 4), 2), "abcd"...),
+	} {
+		r := binReader{buf: buf}
+		r.readStringTable()
+		if r.err == nil {
+			t.Fatal("expected readStringTable error")
+		}
+	}
+	// Invalid escape mask & invalid FuncSummary flags & int32 inline cost overflow.
+	rEsc := binReader{buf: []byte{0x80}}
+	_ = rEsc.escapeSummary()
+	if rEsc.err == nil {
+		t.Fatal("expected invalid escape mask error")
+	}
+	rFSFlag := binReader{buf: []byte{0, 0, 0x80}}
+	_ = rFSFlag.funcSummary()
+	if rFSFlag.err == nil {
+		t.Fatal("expected invalid FuncSummary flags error")
+	}
+	// Construct a minimal valid FuncSummary header + empty slices + overflowing InlineCost.
+	var fsBuf []byte
+	fsBuf = append(fsBuf, 0, 0, 0)             // rFlags, rtFlags, bFlags
+	fsBuf = append(fsBuf, make([]byte, 13)...) // 11 empty strings/slices + 0 escape mask + 0 FactoryReturnType
+	fsBuf = binary.AppendVarint(fsBuf, int64(1)<<33)
+	rFSOver := binReader{buf: fsBuf, strs: []string{""}}
+	_ = rFSOver.funcSummary()
+	if rFSOver.err == nil {
+		t.Fatal("expected inline cost overflow error")
+	}
+
+	// Corrupt header/pkg/func/slot flags in UnmarshalProgramFacts.
+	prefix := append(append([]byte{}, planCodecMagic[:]...), byte(planCodecVersion), 0, 0, 0, 0, 0)
+	for _, tail := range [][]byte{
+		binary.AppendUvarint(nil, 1<<12), // invalid hdrFlags
+	} {
+		if _, err := UnmarshalProgramFacts(append(bytes.Clone(prefix), tail...)); err == nil {
+			t.Fatal("expected invalid header flags error")
+		}
+	}
+}
