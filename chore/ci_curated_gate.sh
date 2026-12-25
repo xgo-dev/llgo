@@ -19,7 +19,7 @@
 set -euo pipefail
 
 LLGO_BIN="${LLGO:-}"
-CACHE_DIR=""
+CACHE_DIR="${LLGO_CACHE:-}"
 MODE="auto"
 
 while [[ $# -gt 0 ]]; do

@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - dev
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,15 +18,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    name: Prepare NewGen CI
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 5
+    outputs:
+      run_code_ci: ${{ steps.classify.outputs.run_code_ci }}
+      linux_runner: ${{ steps.classify.outputs.linux_runner }}
+      linux_large_runner: ${{ steps.classify.outputs.linux_large_runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify diff and select runners
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPO_OWNER" == "xgo-dev" ]]; then
+            echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+            fi
+          fi
+          run_ci="$(bash ./chore/ci_prepare_classify.sh \
+            --event-name "$EVENT_NAME" \
+            --base-sha "$PR_BASE_SHA" \
+            --head-sha "$PR_HEAD_SHA")"
+          echo "run_code_ci=${run_ci}" >> "$GITHUB_OUTPUT"
+          echo "NewGen prepare decision: run_code_ci=${run_ci} (event=${EVENT_NAME})"
+
   newgen:
     name: NewGen packages (test, vet, cross-build)
-    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
-    timeout-minutes: 15
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up Go
         uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-newgen-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-newgen-cache
+        with:
+          scope: pr-linux
+          clang-version: ${{ steps.clang.outputs.clang-version }}
 
       - name: Check formatting, tests, vet, native build, and cross-builds
         shell: bash
@@ -77,14 +133,12 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
-            if command -v clang >/dev/null 2>&1; then
-              GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke-bin" .
-              OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
-              [[ "$OUT" == "llgo-ci-ok" ]]
-            fi
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-ci-ok" ]]
           )
-          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$TMP_DIR/cache" --mode unix
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
 
           GOOS=linux GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=386 go build ./...
@@ -109,6 +163,8 @@ jobs:
 
   newgen-macos:
     name: NewGen packages (macOS arm64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -123,6 +179,11 @@ jobs:
           set -euo pipefail
           clang --version
           xcrun --show-sdk-path
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-newgen-cache
+        with:
+          scope: pr-macos
 
       - name: Run macOS package tests and native smoke build
         shell: bash
@@ -163,14 +224,14 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$TMP_DIR/cache" . | grep -q '@"main.main"'
-            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke-bin" .
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
             OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-macos-ok" ]]
-            RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$TMP_DIR/cache" . 2>&1)"
+            RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$LLGO_CACHE" . 2>&1)"
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
-          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$TMP_DIR/cache" --mode unix
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
 
       - name: Select supported Python for Codecov on macOS
         if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' }}
@@ -212,6 +273,8 @@ jobs:
 
   newgen-windows:
     name: NewGen packages (Windows amd64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -241,6 +304,11 @@ jobs:
             Write-Host "${tool}: $($cmd.Source)"
             & $cmd.Source --version
           }
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-newgen-cache
+        with:
+          scope: pr-windows
 
       - name: Run Windows package tests and native smoke build
         shell: bash
@@ -440,12 +508,12 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            IR_TEXT="$(GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$TMP_DIR/cache" .)"
+            IR_TEXT="$(GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$LLGO_CACHE" .)"
             printf '%s\n' "$IR_TEXT" | grep -q '@"main.main"'
             printf '%s\n' "$IR_TEXT" | grep -q '@strlen('
             printf '%s\n' "$IR_TEXT" | grep -q '@GetCurrentProcessId('
             printf '%s\n' "$IR_TEXT" | grep -q '@QueryPerformanceFrequency('
-            GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$TMP_DIR/cache" -o "$TMP_DIR/smoke.exe" .
+            GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke.exe" .
             OUT="$("$TMP_DIR/smoke.exe" 2>&1)"
             OUT="${OUT%$'\r'}"
             EXPECTED='llgo-windows-ok xs=1,2,5,7,9 keys=a,b,c lines=alpha+beta chan=30 atomic=30 be=12345678 re=win-2026 rt=[]int json={"ok":true,"n":42}/6 defer=body,d2,d1 clen=10 pid=true freq=true'
@@ -454,7 +522,7 @@ jobs:
               exit 1
             fi
           )
-          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$TMP_DIR/cache" --mode windows
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
 
       - name: Select supported Python for Codecov on Windows
         if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' }}
@@ -501,7 +569,9 @@ jobs:
 
   formal-models:
     name: Formal verification (Go checkers & BFS models)
-    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -537,7 +607,9 @@ jobs:
 
   lean4-proofs:
     name: Formal verification (Lean 4 core-lib proofs)
-    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -589,3 +661,50 @@ jobs:
           PLAT="${{ steps.lean_ver.outputs.platform }}"
           LEAN_BIN="$HOME/.cache/llgo-lean/lean-${VER}-${PLAT}/bin/lean"
           LEAN="$LEAN_BIN" ./verify/lean/check.sh
+
+  ci-gate:
+    name: CI gate (NewGen)
+    needs: [prepare, newgen, newgen-macos, newgen-windows, formal-models, lean4-proofs]
+    if: always()
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate NewGen CI results
+        shell: bash
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
+          NEWGEN_RESULT: ${{ needs.newgen.result }}
+          MACOS_RESULT: ${{ needs.newgen-macos.result }}
+          WINDOWS_RESULT: ${{ needs.newgen-windows.result }}
+          FORMAL_RESULT: ${{ needs.formal-models.result }}
+          LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "FAIL: prepare job did not succeed (result=${PREPARE_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "$RUN_CODE_CI" == "false" ]]; then
+            echo "PASS: doc-only PR skipped code CI cleanly."
+            exit 0
+          fi
+          failed=0
+          for pair in \
+            "newgen:${NEWGEN_RESULT}" \
+            "newgen-macos:${MACOS_RESULT}" \
+            "newgen-windows:${WINDOWS_RESULT}" \
+            "formal-models:${FORMAL_RESULT}" \
+            "lean4-proofs:${LEAN4_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" != "success" ]]; then
+              failed=1
+            fi
+          done
+          if [[ "$failed" -ne 0 ]]; then
+            echo "FAIL: one or more required NewGen CI jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "PASS: all required NewGen CI jobs succeeded."

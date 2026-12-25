@@ -1,0 +1,42 @@
+name: "Setup NewGen Clang"
+description: "Ensure Clang (>= 16) and LLD are available for LLGo NewGen builds"
+outputs:
+  clang-version:
+    description: "Normalized Clang version token for cache keys"
+    value: ${{ steps.clang.outputs.clang-version }}
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure Clang and LLD
+      id: clang
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "${{ runner.os }}" == "Linux" ]]; then
+          need_install=0
+          if command -v clang >/dev/null 2>&1; then
+            ver="$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+            major="${ver%%.*}"
+            if [[ -z "$major" || "$major" -lt 16 ]]; then
+              need_install=1
+            fi
+          else
+            need_install=1
+          fi
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            need_install=1
+          fi
+          if [[ "$need_install" -eq 1 ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+        fi
+        clang --version
+        if command -v ld.lld >/dev/null 2>&1; then
+          ld.lld --version
+        elif command -v lld-link >/dev/null 2>&1; then
+          lld-link --version
+        fi
+        raw="$(clang --version | head -n 1)"
+        key="$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
+        echo "clang-version=${key:-clang}" >> "$GITHUB_OUTPUT"
