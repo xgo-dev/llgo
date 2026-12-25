@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v44"
+	driverConfigRevision     = "llgo-driver-v45"
 	diskFrontendCacheVersion = 20
 )
 
@@ -336,6 +336,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	writeLenStr(h, spec.CPU)
 	writeLenStr(h, spec.Features)
 	writeLenStr(h, spec.TargetABI)
+	writeLenStr(h, effectiveRelocationModel(spec, cfg.Mode))
 	writeLenStr(h, gcName)
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))

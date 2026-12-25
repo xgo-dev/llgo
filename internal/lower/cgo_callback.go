@@ -241,7 +241,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	}
 
 	// 2. Runtime C-to-Go entry guard via pure-Go //go:nosplit helper.
-	var savedTok, tlsVal ssa.ValueID
+	var savedTok, tlsVal, savedGCFrame ssa.ValueID
 	if !noGuard {
 		savedTok = fn.AddValue(b0, lir.OpCall, pl.tl.i32T, 0, "runtime.cgocallbackEnter")
 		fn.Value(savedTok).AddFlags(lir.FlagNoUnwind)
@@ -273,6 +273,10 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		}
 		pushCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, gcshadow.PushHelperName(int32(nShadowSlots)), tlsVal, cbFrame)
 		fn.Value(pushCall).AddFlags(lir.FlagNoUnwind)
+	} else if exRootSlot != ssa.NoValue {
+		tlsVal = fn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
+		fn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+		savedGCFrame = fn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", tlsVal)
 	}
 
 	// 3. Invoke Go implementation using Go ABI (same 64B threshold => 1:1 params).
@@ -306,6 +310,9 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		// runtime.cgocallbackUnwind, then resume unwinding into C.
 		ex := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
 		fn.Value(ex).AddFlags(lir.FlagCleanup)
+		if savedGCFrame != ssa.NoValue {
+			_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", tlsVal, savedGCFrame)
+		}
 		exData := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehPayloadData", ex)
 		fn.Value(exData).AddFlags(lir.FlagNoUnwind)
 		if cbFrame != ssa.NoValue {
@@ -317,12 +324,10 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 			popCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, cbFrame)
 			fn.Value(popCall).AddFlags(lir.FlagNoUnwind)
 		} else if exRootSlot != ssa.NoValue {
-			tlsUnw := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
-			fn.Value(tlsUnw).AddFlags(lir.FlagNoUnwind)
 			storeFrameSlot(bUnw, exRootSlot, 0, exData)
-			pushEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPush1", tlsUnw, exRootSlot)
+			pushEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPush1", tlsVal, exRootSlot)
 			fn.Value(pushEx).AddFlags(lir.FlagNoUnwind)
-			popEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsUnw, exRootSlot)
+			popEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, exRootSlot)
 			fn.Value(popEx).AddFlags(lir.FlagNoUnwind)
 		}
 		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, exData)

@@ -657,6 +657,8 @@ func gcScanAllRoots() {
 	ehScanRoots()
 	pclnScanRoots()
 	gcScanFinRoots()
+	gcScanPinnedRoots()
+	gcScanExtThreadRoots()
 }
 
 // --- Mark-bit clear & iterative tri-color worklist drain ---

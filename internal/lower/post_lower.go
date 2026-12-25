@@ -1,0 +1,100 @@
+package lower
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+// postLowerValue applies targeted post-lowering adjustments right after a
+// GoIR value lowers into LIR instructions [beforeVals, fl.lirFn.NumValues()):
+//  1. Registers standalone uintptr -> unsafe.Pointer (OpIntToPtr) results as
+//     GC roots when no BaseOf provenance exists.
+//  2. Rewrites runtime.panicAssert to runtime.rtPanicAssertIface(srcRTTI, want, tab)
+//     when asserting/converting from a non-empty interface.
+//  3. Rewrites devirtualized value-receiver nil checks (OpNilCheck on
+//     OpIfaceData) to runtime.rtPanicWrap(recvRTTI, methPtr, methLen).
+func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, beforeVals int) {
+	switch v.Op() {
+	case goir.OpConvert:
+		if lid, ok := fl.valMap[v.ID()]; ok && fl.lirFn.Value(lid).Op == lir.OpIntToPtr {
+			if _, hasBase := fl.meta.rootInput.BaseOf[lid]; !hasBase {
+				if rt := fl.dataResultTypes(v); len(rt) > 0 && rt[0].HasPointers() {
+					fl.registerGCRoot(lid, rt[0].ID())
+				}
+			}
+		}
+	case goir.OpTypeAssert, goir.OpMakeIface:
+		if v.NumArgs() >= 1 {
+			if st := v.Arg(0).Type(); st.Valid() && st.Kind() == goir.TypeInterface && !st.IsEmptyInterface() {
+				for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
+					if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.panicAssert" && lv.NumArgs() == 3 {
+						wantArg, tabArg := lv.ArgID(0), lv.ArgID(2)
+						srcRTTI := fl.lirFn.AddValue(fl.entryBlk[0], lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), st))
+						fl.lirFn.Value(id).AuxSym = "runtime.rtPanicAssertIface"
+						fl.lirFn.SetValueArgs(id, srcRTTI, wantArg, tabArg)
+					}
+				}
+			}
+		}
+	case goir.OpNilCheck:
+		if v.NumArgs() < 1 || !v.Arg(0).Valid() || v.Arg(0).Op() != goir.OpIfaceData || v.Arg(0).NumArgs() < 1 {
+			return
+		}
+		arg := v.Arg(0)
+		if !arg.Type().Valid() || arg.Type().Kind() != goir.TypePointer || !arg.Type().Elem().Valid() || !arg.Arg(0).Type().Valid() || arg.Arg(0).Type().Kind() != goir.TypeInterface {
+			return
+		}
+		checkID := ssa.NoValue
+		for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
+			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.checkNil" {
+				checkID = id
+				break
+			}
+		}
+		if checkID == ssa.NoValue {
+			return
+		}
+		recvT, ifcT := arg.Type().Elem(), arg.Arg(0).Type()
+		meth, recvPrefix := "", "("+recvT.Name()+")."
+		if v.AuxSym() != 0 {
+			meth = v.SymName()
+		}
+		// Match the exact SSA unboxed-receiver chain (OpIfaceData -> OpLoad -> optional
+		// OpSelectN(0) -> OpCall) over a small bounded window rather than scanning the block.
+		loadTupleID, loadedID := ssa.NoValue, arg.ID()
+		limit := min(vi+12, gb.NumValues())
+		for fj := vi + 1; fj < limit && meth == "" && recvT.Name() != ""; fj++ {
+			fv := gb.Value(fj)
+			switch fv.Op() {
+			case goir.OpLoad:
+				if fv.NumArgs() >= 1 && fv.ArgID(0) == arg.ID() {
+					loadTupleID, loadedID = fv.ID(), fv.ID()
+				}
+			case goir.OpSelectN:
+				if fv.AuxInt() == 0 && loadTupleID != ssa.NoValue && fv.NumArgs() >= 1 && fv.ArgID(0) == loadTupleID {
+					loadedID = fv.ID()
+				}
+			case goir.OpCall:
+				if fv.NumArgs() >= 1 && fv.ArgID(0) == loadedID && strings.HasPrefix(fv.SymName(), recvPrefix) {
+					meth = fv.SymName()[len(recvPrefix):]
+				}
+			}
+		}
+		if meth == "" && ifcT.NumMethods() == 1 {
+			meth = ifcT.Method(0).Name
+		}
+		if meth == "" {
+			return
+		}
+		b0 := fl.entryBlk[0]
+		recvRTTI := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), recvT))
+		methPtr := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.internStringLit(meth))
+		methLen := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.wordT, int64(len(meth)), "")
+		fl.lirFn.Value(checkID).AuxSym = "runtime.rtPanicWrap"
+		fl.lirFn.SetValueArgs(checkID, recvRTTI, methPtr, methLen)
+	}
+}

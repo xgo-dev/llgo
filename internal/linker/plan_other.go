@@ -20,6 +20,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	}
 	if isSharedMode(cfg.BuildMode) {
 		direct = append(direct, "/DLL")
+	} else if cfg.BuildMode == BuildModeExe && crt == CRTNone && !hasWindowsEntryFlag(cfg) {
+		// Windows CRTNone omits MSVC CRT startup (mainCRTStartup), so lld-link
+		// requires an explicit entry point. Default to /ENTRY:main unless the
+		// target or user already supplied a custom /ENTRY: symbol.
+		direct = append(direct, "/ENTRY:main")
 	}
 	if cfg.FastLink {
 		direct = append(direct, "/OPT:REF", "/OPT:NOICF")
@@ -52,19 +57,23 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt,
 	// while entry mainCRTStartup, _fltused, and LLVM memset/memmove intrinsics
 	// resolve from the selected MSVC CRT (/MT static libcmt/libvcruntime/libucrt
-	// or /MD dynamic msvcrt/vcruntime/ucrt). Omit all default libs for CRTNone,
-	// freestanding, or non-MSVC builds.
-	if crt != CRTNone && needsWindowsMSVCDefaultLibs(cfg) {
-		staticLibs, dynamicLibs := classifyWindowsCRTLibs(cfg)
+	// or /MD dynamic msvcrt/vcruntime/ucrt). Gate only the MSVC CRT libraries on
+	// crt != CRTNone so desktop Windows CRTNone keeps Win32 OS import libraries
+	// unless freestanding opt-outs (NoDefaultLibs, /NODEFAULTLIB, freestanding
+	// tag, Libc=="none", or non-MSVC triples) disable all default libraries.
+	if needsWindowsMSVCDefaultLibs(cfg) {
 		var defaultLibs []string
-		switch winCRT {
-		case WindowsCRTDynamic:
-			defaultLibs = append(defaultLibs, "msvcrt.lib", "vcruntime.lib", "ucrt.lib")
-		case WindowsCRTStatic:
-			defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
-		default:
-			if len(staticLibs) == 0 && len(dynamicLibs) == 0 {
+		if crt != CRTNone {
+			staticLibs, dynamicLibs := classifyWindowsCRTLibs(cfg)
+			switch winCRT {
+			case WindowsCRTDynamic:
+				defaultLibs = append(defaultLibs, "msvcrt.lib", "vcruntime.lib", "ucrt.lib")
+			case WindowsCRTStatic:
 				defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+			default:
+				if len(staticLibs) == 0 && len(dynamicLibs) == 0 {
+					defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+				}
 			}
 		}
 		defaultLibs = append(defaultLibs, "kernel32.lib", "bcrypt.lib")
@@ -340,6 +349,9 @@ func needsWindowsMSVCDefaultLibs(cfg Config) bool {
 	return true
 }
 
+// isWindowsNoDefaultLibFlag matches bare /NODEFAULTLIB (or -nodefaultlib,
+// -nostdlib, -nodefaultlibs), which suppresses ALL default libraries. Selective
+// /NODEFAULTLIB:<lib> forms (suppressing only one named library) do not match.
 func isWindowsNoDefaultLibFlag(flag string) bool {
 	switch strings.ToLower(strings.TrimSpace(flag)) {
 	case "/nodefaultlib", "-nodefaultlib", "-nostdlib", "-nodefaultlibs":
@@ -347,4 +359,16 @@ func isWindowsNoDefaultLibFlag(flag string) bool {
 	default:
 		return false
 	}
+}
+
+func hasWindowsEntryFlag(cfg Config) bool {
+	isEntry := func(flag string) bool {
+		low := strings.ToLower(strings.TrimSpace(flag))
+		return low == "/entry" || low == "-entry" ||
+			strings.HasPrefix(low, "/entry:") || strings.HasPrefix(low, "-entry:")
+	}
+	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, isEntry) {
+		return true
+	}
+	return slices.ContainsFunc(cfg.ExtraFlags, isEntry)
 }

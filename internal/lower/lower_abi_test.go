@@ -463,8 +463,12 @@ func TestLowerShadowGCEdgeCases(t *testing.T) {
 		if blockHasCallPrefix(f, bEntry, "runtime.gcPush") || blockHasCallPrefix(f, f.Block(bEntry).Succ(0), "runtime.gcPush") {
 			t.Fatal("MixedColdExit hot entry/branch must have ZERO gcPush")
 		}
-		if got := countCallSym(f, "runtime.gcPop"); got != 3 {
-			t.Fatalf("MixedColdExit expected 3 gcPop (trampoline on bCold1->bJoin + bCold2->bJoin + cleanup landingpad), got %d", got)
+		if got := countCallSym(f, "runtime.gcPop"); got != 2 {
+			t.Fatalf("MixedColdExit expected 2 gcPop (trampoline on bCold1->bJoin + bCold2->bJoin; non-deferring unwind skips cleanup landingpad), got %d", got)
+		}
+		if countBlockKind(f, lir.BlockInvoke) != 0 || countOp(f, lir.OpLandingPad) != 0 || countOp(f, lir.OpResume) != 0 {
+			t.Fatalf("MixedColdExit expected 0 BlockInvoke/OpLandingPad/OpResume, got invoke=%d lpad=%d resume=%d",
+				countBlockKind(f, lir.BlockInvoke), countOp(f, lir.OpLandingPad), countOp(f, lir.OpResume))
 		}
 	})
 

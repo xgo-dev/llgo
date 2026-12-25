@@ -147,12 +147,13 @@ func TestTypelinksEmissionSyntheticPtrAndValueRecvNilGuard(t *testing.T) {
 	}
 
 	// 3. Value-receiver thunk for zero-sized EmptyM must check recvPtr == nil
-	// and call runtime.checkNil so (*EmptyM)(nil).MarshalJSON() panics cleanly.
+	// and call runtime.rtPanicWrap so (*EmptyM)(nil).MarshalJSON() panics with
+	// Go's exact value-method nil pointer message.
 	thunkFn := cgu.Func(reflectdata.ThunkSymbol(mSym))
 	if thunkFn == nil {
 		t.Fatalf("missing value-receiver thunk %q", reflectdata.ThunkSymbol(mSym))
 	}
-	var sawNilCmp, sawCheckNil bool
+	var sawNilCmp, sawPanicWrap bool
 	for bi := range thunkFn.NumBlocks() {
 		blk := thunkFn.BlockAt(bi)
 		for vi := range blk.NumValues() {
@@ -160,13 +161,13 @@ func TestTypelinksEmissionSyntheticPtrAndValueRecvNilGuard(t *testing.T) {
 			if v.Op == lir.OpICmp && v.AuxInt == lir.ICmpEQ {
 				sawNilCmp = true
 			}
-			if v.Op == lir.OpCall && v.AuxSym == "runtime.checkNil" {
-				sawCheckNil = true
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.rtPanicWrap" {
+				sawPanicWrap = true
 			}
 		}
 	}
-	if !sawNilCmp || !sawCheckNil {
-		t.Fatalf("value-receiver thunk missing nil guard (cmp=%v, checkNil=%v)", sawNilCmp, sawCheckNil)
+	if !sawNilCmp || !sawPanicWrap {
+		t.Fatalf("value-receiver thunk missing nil guard (cmp=%v, panicWrap=%v)", sawNilCmp, sawPanicWrap)
 	}
 }
 

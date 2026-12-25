@@ -35,7 +35,6 @@ type shadowRegion struct {
 	preheaderBlk ssa.BlockID // Synthesized postFn preheader block for preheaderSrc -> pushBlock
 	useSharedTLS bool        // Reuse function-wide tlsVal (e.g. $resume Param(0) or dominating tlsBlock)
 	tlsVal       ssa.ValueID
-	cleanupBlk   ssa.BlockID
 	ranges       []StackRange
 	zeroSlots    []ssa.ValueID
 }

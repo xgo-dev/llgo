@@ -166,11 +166,15 @@ func TestFormalGroup8_RealLowerRunShadowFrameBalance(t *testing.T) {
 		if !blockHasCallPrefix(f, coldBlk, "runtime.gcPush1") {
 			t.Fatal("cold branch must contain shrink-wrapped runtime.gcPush1")
 		}
-		if f.Block(coldBlk).Kind() != lir.BlockInvoke {
-			t.Fatalf("cold branch unwinding call must use BlockInvoke for shadow cleanup, got %v", f.Block(coldBlk).Kind())
+		if f.Block(coldBlk).Kind() != lir.BlockPlain {
+			t.Fatalf("cold branch unwinding call in !HasDefer func must stay plain OpCall (BlockPlain), got %v", f.Block(coldBlk).Kind())
 		}
-		if !blockHasCallPrefix(f, f.Block(coldBlk).Succ(0), "runtime.gcPop") || !blockHasCallPrefix(f, f.Block(coldBlk).Succ(1), "runtime.gcPop") {
-			t.Fatal("cold branch invoke must emit balanced runtime.gcPop on both normal continuation and unwind cleanup")
+		if countBlockKind(f, lir.BlockInvoke) != 0 || countOp(f, lir.OpLandingPad) != 0 || countOp(f, lir.OpResume) != 0 {
+			t.Fatalf("cold branch !HasDefer func must emit 0 BlockInvoke/OpLandingPad/OpResume, got invoke=%d lpad=%d resume=%d",
+				countBlockKind(f, lir.BlockInvoke), countOp(f, lir.OpLandingPad), countOp(f, lir.OpResume))
+		}
+		if !blockHasCallPrefix(f, coldBlk, "runtime.gcPop") {
+			t.Fatal("cold branch must emit balanced runtime.gcPop on normal region exit")
 		}
 	})
 }
