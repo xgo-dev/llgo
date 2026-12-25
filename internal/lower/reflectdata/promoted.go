@@ -34,6 +34,75 @@ type embedCand struct {
 	method concreteMethod
 }
 
+type embedNode struct {
+	depth      int
+	path       []embedStep
+	hasPtrStep bool // True if any step along path dereferenced an embedded pointer
+	isPtr      bool // True if embedded field itself is unnamed *E
+	isIface    bool // True if embedded field is a non-empty interface
+	fieldT     goir.Type
+	elemT      goir.Type
+}
+
+func (e *emitter) collectEmbedNodes(rootStruct goir.Type) []embedNode {
+	type bfsItem struct {
+		curT       goir.Type
+		path       []embedStep
+		hasPtrStep bool
+		depth      int
+	}
+	queue := []bfsItem{{curT: rootStruct, depth: 0}}
+	visited := map[goir.TypeID]bool{rootStruct.ID(): true}
+	var nodes []embedNode
+	for head := 0; head < len(queue); head++ {
+		item := queue[head]
+		for fi := range item.curT.NumFields() {
+			f := item.curT.Field(fi)
+			if !f.Embedded {
+				continue
+			}
+			ft := item.curT.FieldType(fi)
+			if !ft.Valid() {
+				continue
+			}
+			nextDepth := item.depth + 1
+			if ft.Kind() == goir.TypePointer && ft.Name() == "" {
+				elem := ft.Elem()
+				if !elem.Valid() {
+					continue
+				}
+				nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: true})
+				nodes = append(nodes, embedNode{
+					depth: nextDepth, path: nextPath, hasPtrStep: true,
+					isPtr: true, fieldT: ft, elemT: elem,
+				})
+				if elem.Kind() == goir.TypeStruct && !visited[elem.ID()] {
+					visited[elem.ID()] = true
+					queue = append(queue, bfsItem{curT: elem, path: nextPath, hasPtrStep: true, depth: nextDepth})
+				}
+				continue
+			}
+			nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: false})
+			if ft.Kind() == goir.TypeInterface && ft.NumMethods() > 0 {
+				nodes = append(nodes, embedNode{
+					depth: nextDepth, path: nextPath, hasPtrStep: item.hasPtrStep,
+					isIface: true, fieldT: ft, elemT: ft,
+				})
+				continue
+			}
+			nodes = append(nodes, embedNode{
+				depth: nextDepth, path: nextPath, hasPtrStep: item.hasPtrStep,
+				fieldT: ft, elemT: ft,
+			})
+			if ft.Kind() == goir.TypeStruct && !visited[ft.ID()] {
+				visited[ft.ID()] = true
+				queue = append(queue, bfsItem{curT: ft, path: nextPath, hasPtrStep: item.hasPtrStep, depth: nextDepth})
+			}
+		}
+	}
+	return nodes
+}
+
 func (e *emitter) collectPromotedEmbeddedMethods() {
 	type structTarget struct {
 		t    goir.Type
@@ -58,28 +127,35 @@ func (e *emitter) collectPromotedEmbeddedMethods() {
 		if !hasEmbed {
 			continue
 		}
-		ptrT := e.ptrToType[t.ID()]
-		targets = append(targets, structTarget{t: t, ptrT: ptrT})
+		targets = append(targets, structTarget{t: t, ptrT: e.ptrToType[t.ID()]})
 	}
 	if len(targets) == 0 {
 		return
 	}
 
-	// Snapshot existing direct/GoIR-synthesized methods per receiver key so
-	// promotion follows Go's shallowest-depth rule without cascading loops.
+	// Lazily index OpCall / BoxedImpls foreign unexported methods only when
+	// pkg actually has at least one package-owned struct with an Embedded field.
+	e.collectCallMethodsByTy()
+
+	dirtyNamed := make(map[string]bool)
+	dirtyAnon := make(map[string]bool)
 	for _, st := range targets {
-		e.promoteStructMethods(st.t, false, st.t)
+		nodes := e.collectEmbedNodes(st.t)
+		if len(nodes) == 0 {
+			continue
+		}
+		e.promoteStructMethods(st.t, nodes, false, st.t, dirtyNamed, dirtyAnon)
 		if st.ptrT.Valid() {
-			e.promoteStructMethods(st.t, true, st.ptrT)
+			e.promoteStructMethods(st.t, nodes, true, st.ptrT, dirtyNamed, dirtyAnon)
 		} else if st.t.Name() != "" {
-			e.promoteStructMethods(st.t, true, goir.Type{})
+			e.promoteStructMethods(st.t, nodes, true, goir.Type{}, dirtyNamed, dirtyAnon)
 		}
 	}
 
-	for k := range e.methodsByTy {
+	for k := range dirtyNamed {
 		sortConcreteMethods(e.methodsByTy[k])
 	}
-	for k := range e.anonMethodsByKey {
+	for k := range dirtyAnon {
 		sortConcreteMethods(e.anonMethodsByKey[k])
 	}
 }
@@ -116,7 +192,13 @@ func (e *emitter) embeddableMethodsFor(t goir.Type) []concreteMethod {
 	return e.anonMethodsByKey[e.typeKey(t)]
 }
 
-func (e *emitter) promoteStructMethods(rootStruct goir.Type, ptrRecv bool, recvT goir.Type) {
+func (e *emitter) promoteStructMethods(
+	rootStruct goir.Type,
+	nodes []embedNode,
+	ptrRecv bool,
+	recvT goir.Type,
+	dirtyNamed, dirtyAnon map[string]bool,
+) {
 	isNamed := rootStruct.Name() != ""
 	var recvKey, anonKey string
 	var existing []concreteMethod
@@ -139,26 +221,17 @@ func (e *emitter) promoteStructMethods(rootStruct goir.Type, ptrRecv bool, recvT
 		haveKey[methodKey(cm.name, cm.pkgPath)] = true
 	}
 
-	type bfsItem struct {
-		curT       goir.Type
-		path       []embedStep
-		hasPtrStep bool
-		depth      int
-	}
-	queue := []bfsItem{{curT: rootStruct, hasPtrStep: ptrRecv, depth: 0}}
-	visited := map[goir.TypeID]bool{rootStruct.ID(): true}
-	cands := make(map[string][]embedCand)
-	addCand := func(mk string, depth int, cm concreteMethod) {
-		// Stage 2 already emits promoted wrappers for exported and same-package
-		// methods; only synthesize foreign unexported promoted methods here so
-		// dead exported methods on embedded types are never resurrected.
-		if isExportedName(cm.name) || cm.pkgPath == "" || cm.pkgPath == e.pkg.PkgPath() {
-			return
+	// Stage 2 already emits promoted wrappers for exported and same-package
+	// methods; filter before allocating promotedMethodSpec or building symbols.
+	wantForeignMethod := func(mname, mPkg string) (string, bool) {
+		if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
+			return "", false
 		}
+		mk := methodKey(mname, mPkg)
 		if haveKey[mk] {
-			return
+			return "", false
 		}
-		cands[mk] = append(cands[mk], embedCand{depth: depth, method: cm})
+		return mk, true
 	}
 
 	makeSym := func(mname, mPkg string) string {
@@ -177,147 +250,100 @@ func (e *emitter) promoteStructMethods(rootStruct goir.Type, ptrRecv bool, recvT
 		return base
 	}
 
-	for head := 0; head < len(queue); head++ {
-		item := queue[head]
-		for fi := range item.curT.NumFields() {
-			f := item.curT.Field(fi)
-			if !f.Embedded {
-				continue
-			}
-			ft := item.curT.FieldType(fi)
-			if !ft.Valid() {
-				continue
-			}
-			nextDepth := item.depth + 1
-
-			if ft.Kind() == goir.TypePointer && ft.Name() == "" {
-				elem := ft.Elem()
-				if !elem.Valid() {
-					continue
-				}
-				nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: true})
-				for _, em := range e.embeddableMethodsFor(ft) {
-					if em.promoted != nil {
-						continue
-					}
-					mk := methodKey(em.name, em.pkgPath)
-					wrapSym := makeSym(em.name, em.pkgPath)
-					spec := &promotedMethodSpec{
-						recvT:         recvT,
-						sig:           em.sig,
-						sigHasRecv:    !em.sigNoRecv,
-						path:          nextPath,
-						targetSym:     em.sym,
-						targetRecvT:   elem,
-						targetWantPtr: !em.isValRecv,
-					}
-					if !em.isValRecv {
-						spec.targetRecvT = ft
-					}
-					addCand(mk, nextDepth, concreteMethod{
-						name:      em.name,
-						pkgPath:   em.pkgPath,
-						sym:       wrapSym,
-						sig:       em.sig,
-						sigNoRecv: em.sigNoRecv,
-						isValRecv: !ptrRecv,
-						promoted:  spec,
-					})
-				}
-				if elem.Kind() == goir.TypeStruct && !visited[elem.ID()] {
-					visited[elem.ID()] = true
-					queue = append(queue, bfsItem{
-						curT:       elem,
-						path:       nextPath,
-						hasPtrStep: true,
-						depth:      nextDepth,
-					})
-				}
-				continue
-			}
-
-			nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: false})
-			if ft.Kind() == goir.TypeInterface && ft.NumMethods() > 0 {
-				ifacePkg := interfacePkgPath(ft)
-				for mi := range ft.NumMethods() {
-					im := ft.Method(mi)
-					mPkg := im.PkgPath
-					if !isExportedName(im.Name) && mPkg == "" {
-						mPkg = ifacePkg
-					}
-					mk := methodKey(im.Name, mPkg)
-					wrapSym := makeSym(im.Name, mPkg)
-					spec := &promotedMethodSpec{
-						recvT:          recvT,
-						sig:            im.SigID,
-						sigHasRecv:     false,
-						path:           nextPath,
-						isIface:        true,
-						ifaceMethodIdx: mi,
-					}
-					addCand(mk, nextDepth, concreteMethod{
-						name:      im.Name,
-						pkgPath:   mPkg,
-						sym:       wrapSym,
-						sig:       im.SigID,
-						sigNoRecv: true,
-						isValRecv: !ptrRecv,
-						promoted:  spec,
-					})
-				}
-				continue
-			}
-
-			var fieldMethods []concreteMethod
-			if item.hasPtrStep {
-				if mk := typeMethodSetKey(ft); mk != "" {
-					fieldMethods = e.embeddableMethodsByKey("*" + mk)
-				} else if pt, ok := e.ptrToType[ft.ID()]; ok {
-					fieldMethods = e.embeddableMethodsFor(pt)
-				}
-				if len(fieldMethods) == 0 {
-					fieldMethods = e.embeddableMethodsFor(ft)
-				}
-			} else {
-				fieldMethods = e.embeddableMethodsFor(ft)
-			}
-			for _, em := range fieldMethods {
+	cands := make(map[string][]embedCand)
+	for _, node := range nodes {
+		if node.isPtr {
+			for _, em := range e.embeddableMethodsFor(node.fieldT) {
 				if em.promoted != nil {
 					continue
 				}
-				if !em.isValRecv && !item.hasPtrStep {
+				mk, ok := wantForeignMethod(em.name, em.pkgPath)
+				if !ok {
 					continue
 				}
-				mk := methodKey(em.name, em.pkgPath)
-				wrapSym := makeSym(em.name, em.pkgPath)
 				spec := &promotedMethodSpec{
 					recvT:         recvT,
 					sig:           em.sig,
 					sigHasRecv:    !em.sigNoRecv,
-					path:          nextPath,
+					path:          node.path,
 					targetSym:     em.sym,
-					targetRecvT:   ft,
+					targetRecvT:   node.elemT,
 					targetWantPtr: !em.isValRecv,
 				}
-				addCand(mk, nextDepth, concreteMethod{
-					name:      em.name,
-					pkgPath:   em.pkgPath,
-					sym:       wrapSym,
-					sig:       em.sig,
-					sigNoRecv: em.sigNoRecv,
-					isValRecv: !ptrRecv,
-					promoted:  spec,
+				if !em.isValRecv {
+					spec.targetRecvT = node.fieldT
+				}
+				cands[mk] = append(cands[mk], embedCand{
+					depth: node.depth,
+					method: concreteMethod{
+						name: em.name, pkgPath: em.pkgPath, sym: makeSym(em.name, em.pkgPath),
+						sig: em.sig, sigNoRecv: em.sigNoRecv, isValRecv: !ptrRecv, promoted: spec,
+					},
 				})
 			}
-			if ft.Kind() == goir.TypeStruct && !visited[ft.ID()] {
-				visited[ft.ID()] = true
-				queue = append(queue, bfsItem{
-					curT:       ft,
-					path:       nextPath,
-					hasPtrStep: item.hasPtrStep,
-					depth:      nextDepth,
+			continue
+		}
+
+		if node.isIface {
+			ifacePkg := interfacePkgPath(node.fieldT)
+			for mi := range node.fieldT.NumMethods() {
+				im := node.fieldT.Method(mi)
+				mPkg := im.PkgPath
+				if !isExportedName(im.Name) && mPkg == "" {
+					mPkg = ifacePkg
+				}
+				mk, ok := wantForeignMethod(im.Name, mPkg)
+				if !ok {
+					continue
+				}
+				spec := &promotedMethodSpec{
+					recvT: recvT, sig: im.SigID, sigHasRecv: false,
+					path: node.path, isIface: true, ifaceMethodIdx: mi,
+				}
+				cands[mk] = append(cands[mk], embedCand{
+					depth: node.depth,
+					method: concreteMethod{
+						name: im.Name, pkgPath: mPkg, sym: makeSym(im.Name, mPkg),
+						sig: im.SigID, sigNoRecv: true, isValRecv: !ptrRecv, promoted: spec,
+					},
 				})
 			}
+			continue
+		}
+
+		hasPtr := ptrRecv || node.hasPtrStep
+		var fieldMethods []concreteMethod
+		if hasPtr {
+			if mk := typeMethodSetKey(node.fieldT); mk != "" {
+				fieldMethods = e.embeddableMethodsByKey("*" + mk)
+			} else if pt, ok := e.ptrToType[node.fieldT.ID()]; ok {
+				fieldMethods = e.embeddableMethodsFor(pt)
+			}
+			if len(fieldMethods) == 0 {
+				fieldMethods = e.embeddableMethodsFor(node.fieldT)
+			}
+		} else {
+			fieldMethods = e.embeddableMethodsFor(node.fieldT)
+		}
+		for _, em := range fieldMethods {
+			if em.promoted != nil || (!em.isValRecv && !hasPtr) {
+				continue
+			}
+			mk, ok := wantForeignMethod(em.name, em.pkgPath)
+			if !ok {
+				continue
+			}
+			spec := &promotedMethodSpec{
+				recvT: recvT, sig: em.sig, sigHasRecv: !em.sigNoRecv,
+				path: node.path, targetSym: em.sym, targetRecvT: node.fieldT, targetWantPtr: !em.isValRecv,
+			}
+			cands[mk] = append(cands[mk], embedCand{
+				depth: node.depth,
+				method: concreteMethod{
+					name: em.name, pkgPath: em.pkgPath, sym: makeSym(em.name, em.pkgPath),
+					sig: em.sig, sigNoRecv: em.sigNoRecv, isValRecv: !ptrRecv, promoted: spec,
+				},
+			})
 		}
 	}
 
@@ -348,7 +374,6 @@ func (e *emitter) promoteStructMethods(rootStruct goir.Type, ptrRecv bool, recvT
 		}
 		cm := winners[0].method
 		if cm.promoted != nil && !cm.promoted.recvT.Valid() {
-			// Synthetic pointer receiver for named struct without *T in pkg.
 			cm.promoted.recvT = rootStruct
 		}
 		if cm.promoted != nil {
@@ -356,8 +381,10 @@ func (e *emitter) promoteStructMethods(rootStruct goir.Type, ptrRecv bool, recvT
 		}
 		if isNamed {
 			e.methodsByTy[recvKey] = append(e.methodsByTy[recvKey], cm)
+			dirtyNamed[recvKey] = true
 		} else {
 			e.anonMethodsByKey[anonKey] = append(e.anonMethodsByKey[anonKey], cm)
+			dirtyAnon[anonKey] = true
 		}
 	}
 }

@@ -287,7 +287,6 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		sliceToElem:       make(map[goir.TypeID]goir.Type),
 		unnamedFuncByDesc: make(map[string]goir.Type),
 		methodsByTy:       make(map[string][]concreteMethod),
-		callMethodsByTy:   make(map[string][]concreteMethod),
 		anonMethodsByKey:  make(map[string][]concreteMethod),
 		promotedBySym:     make(map[string]*promotedMethodSpec),
 	}
@@ -537,149 +536,6 @@ func (e *emitter) collectConcreteMethods() {
 		})
 	}
 
-	// Also index cross-package concrete methods referenced only via OpCall
-	// (e.g. after Stage 4 inlining/devirtualization) without a FuncDecl in pkg.
-	// Store these in callMethodsByTy (separate from methodsByTy) so foreign
-	// non-embedded types (like reflect.Value) do not acquire partial UncommonType
-	// tables or synthetic *T descriptors; promoteStructMethods merges them only
-	// when a struct in pkg actually embeds that type.
-	seenCall := make(map[string]map[string]bool)
-	var callValRecvs []string
-	seenCallValRecv := make(map[string]bool)
-	for i := range e.pkg.NumFuncs() {
-		fn := e.pkg.FuncAt(i)
-		if !fn.IsDefined() {
-			continue
-		}
-		for bi := range fn.NumBlocks() {
-			blk := fn.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				v := blk.Value(vi)
-				if v.Op() != goir.OpCall || v.NumArgs() < 1 {
-					continue
-				}
-				sym := v.SymName()
-				recv, mname, ok := parseMethodSym(sym)
-				if !ok {
-					continue
-				}
-				mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
-				mk := methodKey(mname, mPkg)
-				if (seen[recv] != nil && seen[recv][mk]) || (seenCall[recv] != nil && seenCall[recv][mk]) {
-					continue
-				}
-				var expParams []goir.Type
-				for ai := 1; ai < v.NumArgs(); ai++ {
-					if pt := v.Arg(ai).Type(); pt.Valid() && !pt.IsMemory() {
-						expParams = append(expParams, pt)
-					}
-				}
-				var resTypes []goir.Type
-				if vt := v.Type(); vt.Valid() && !vt.IsMemory() && vt.Kind() != goir.TypeVoid {
-					if vt.IsTuple() {
-						for ti := range vt.NumTupleElems() {
-							if et := vt.TupleElem(ti); et.Valid() && !et.IsMemory() {
-								resTypes = append(resTypes, et)
-							}
-						}
-					} else {
-						resTypes = []goir.Type{vt}
-					}
-				}
-				desc := encodeCanonicalFuncParts(expParams, resTypes, false, directive.CallConvGo, nil)
-				sigT, hasSig := e.unnamedFuncByDesc[desc]
-				if !hasSig {
-					continue
-				}
-				if seenCall[recv] == nil {
-					seenCall[recv] = make(map[string]bool)
-				}
-				seenCall[recv][mk] = true
-				isVal := !strings.HasPrefix(recv, "*")
-				if isVal && !seenCallValRecv[recv] {
-					seenCallValRecv[recv] = true
-					callValRecvs = append(callValRecvs, recv)
-				}
-				e.callMethodsByTy[recv] = append(e.callMethodsByTy[recv], concreteMethod{
-					name:      mname,
-					pkgPath:   mPkg,
-					sym:       sym,
-					sig:       sigT.ID(),
-					sigNoRecv: true,
-					isValRecv: isVal,
-				})
-			}
-		}
-	}
-	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
-		ifaceSigBySlot := make(map[string]goir.TypeID)
-		for i := range e.pkg.NumTypes() {
-			it := e.pkg.Type(goir.TypeID(i))
-			if !isDataType(it) || it.Kind() != goir.TypeInterface {
-				continue
-			}
-			for mi := range it.NumMethods() {
-				im := it.Method(mi)
-				mPkg := im.PkgPath
-				if !isExportedName(im.Name) && mPkg == "" {
-					mPkg = interfacePkgPath(it)
-				}
-				if sk := goir.MethodSlotKey(im.Name, mPkg, e.pkg.PkgPath(), it.MethodSig(mi), false); sk != "" {
-					if _, exists := ifaceSigBySlot[sk]; !exists {
-						ifaceSigBySlot[sk] = im.SigID
-					}
-				}
-			}
-		}
-		for _, impl := range e.summary.BoxedImpls {
-			recv, mname, ok := parseMethodSym(impl.ConcreteMethod)
-			if !ok {
-				continue
-			}
-			sigID := ifaceSigBySlot[impl.SlotKey]
-			if sigID == 0 {
-				continue
-			}
-			mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
-			mk := methodKey(mname, mPkg)
-			if (seen[recv] != nil && seen[recv][mk]) || (seenCall[recv] != nil && seenCall[recv][mk]) {
-				continue
-			}
-			if seenCall[recv] == nil {
-				seenCall[recv] = make(map[string]bool)
-			}
-			seenCall[recv][mk] = true
-			isVal := !strings.HasPrefix(recv, "*")
-			if isVal && !seenCallValRecv[recv] {
-				seenCallValRecv[recv] = true
-				callValRecvs = append(callValRecvs, recv)
-			}
-			e.callMethodsByTy[recv] = append(e.callMethodsByTy[recv], concreteMethod{
-				name:      mname,
-				pkgPath:   mPkg,
-				sym:       impl.ConcreteMethod,
-				sig:       sigID,
-				sigNoRecv: true,
-				isValRecv: isVal,
-			})
-		}
-	}
-	slices.Sort(callValRecvs)
-	for _, recv := range callValRecvs {
-		ptrRecv := "*" + recv
-		if seenCall[ptrRecv] == nil {
-			seenCall[ptrRecv] = make(map[string]bool)
-		}
-		for _, cm := range e.callMethodsByTy[recv] {
-			mk := methodKey(cm.name, cm.pkgPath)
-			if (seen[ptrRecv] != nil && seen[ptrRecv][mk]) || seenCall[ptrRecv][mk] {
-				continue
-			}
-			seenCall[ptrRecv][mk] = true
-			e.callMethodsByTy[ptrRecv] = append(e.callMethodsByTy[ptrRecv], cm)
-		}
-	}
-
 	// Promote value-receiver methods of T into *T's method set.
 	slices.Sort(valRecvs)
 	for _, recv := range valRecvs {
@@ -725,4 +581,146 @@ func (e *emitter) collectConcreteMethods() {
 		sortConcreteMethods(e.anonMethodsByKey[k])
 	}
 	e.collectPromotedEmbeddedMethods()
+}
+
+func (e *emitter) hasConcreteMethod(recv, mk string) bool {
+	for _, cm := range e.methodsByTy[recv] {
+		if methodKey(cm.name, cm.pkgPath) == mk {
+			return true
+		}
+	}
+	return false
+}
+
+// collectCallMethodsByTy lazily indexes cross-package concrete methods
+// referenced only via OpCall or RawSummary.BoxedImpls (without a FuncDecl in
+// pkg). Invoked only when pkg defines at least one struct with an Embedded
+// field, keeping packages without embedded structs completely zero-overhead.
+func (e *emitter) collectCallMethodsByTy() {
+	if e.callMethodsByTy != nil {
+		return
+	}
+	e.callMethodsByTy = make(map[string][]concreteMethod)
+	seenCall := make(map[string]map[string]bool)
+	var callValRecvs []string
+	seenCallValRecv := make(map[string]bool)
+	addCallMethod := func(recv, mname, mPkg, sym string, sigID goir.TypeID) {
+		mk := methodKey(mname, mPkg)
+		if e.hasConcreteMethod(recv, mk) || (seenCall[recv] != nil && seenCall[recv][mk]) {
+			return
+		}
+		if seenCall[recv] == nil {
+			seenCall[recv] = make(map[string]bool)
+		}
+		seenCall[recv][mk] = true
+		isVal := !strings.HasPrefix(recv, "*")
+		if isVal && !seenCallValRecv[recv] {
+			seenCallValRecv[recv] = true
+			callValRecvs = append(callValRecvs, recv)
+		}
+		e.callMethodsByTy[recv] = append(e.callMethodsByTy[recv], concreteMethod{
+			name:      mname,
+			pkgPath:   mPkg,
+			sym:       sym,
+			sig:       sigID,
+			sigNoRecv: true,
+			isValRecv: isVal,
+		})
+	}
+
+	for i := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(i)
+		if !fn.IsDefined() {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				if v.Op() != goir.OpCall || v.NumArgs() < 1 {
+					continue
+				}
+				sym := v.SymName()
+				recv, mname, ok := parseMethodSym(sym)
+				if !ok {
+					continue
+				}
+				mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
+				if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
+					continue
+				}
+				var expParams []goir.Type
+				for ai := 1; ai < v.NumArgs(); ai++ {
+					if pt := v.Arg(ai).Type(); pt.Valid() && !pt.IsMemory() {
+						expParams = append(expParams, pt)
+					}
+				}
+				var resTypes []goir.Type
+				if vt := v.Type(); vt.Valid() && !vt.IsMemory() && vt.Kind() != goir.TypeVoid {
+					if vt.IsTuple() {
+						for ti := range vt.NumTupleElems() {
+							if et := vt.TupleElem(ti); et.Valid() && !et.IsMemory() {
+								resTypes = append(resTypes, et)
+							}
+						}
+					} else {
+						resTypes = []goir.Type{vt}
+					}
+				}
+				desc := encodeCanonicalFuncParts(expParams, resTypes, false, directive.CallConvGo, nil)
+				if sigT, hasSig := e.unnamedFuncByDesc[desc]; hasSig {
+					addCallMethod(recv, mname, mPkg, sym, sigT.ID())
+				}
+			}
+		}
+	}
+	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
+		ifaceSigBySlot := make(map[string]goir.TypeID)
+		for i := range e.pkg.NumTypes() {
+			it := e.pkg.Type(goir.TypeID(i))
+			if !isDataType(it) || it.Kind() != goir.TypeInterface {
+				continue
+			}
+			for mi := range it.NumMethods() {
+				im := it.Method(mi)
+				mPkg := im.PkgPath
+				if !isExportedName(im.Name) && mPkg == "" {
+					mPkg = interfacePkgPath(it)
+				}
+				if sk := goir.MethodSlotKey(im.Name, mPkg, e.pkg.PkgPath(), it.MethodSig(mi), false); sk != "" {
+					if _, exists := ifaceSigBySlot[sk]; !exists {
+						ifaceSigBySlot[sk] = im.SigID
+					}
+				}
+			}
+		}
+		for _, impl := range e.summary.BoxedImpls {
+			recv, mname, ok := parseMethodSym(impl.ConcreteMethod)
+			if !ok {
+				continue
+			}
+			mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
+			if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
+				continue
+			}
+			if sigID := ifaceSigBySlot[impl.SlotKey]; sigID != 0 {
+				addCallMethod(recv, mname, mPkg, impl.ConcreteMethod, sigID)
+			}
+		}
+	}
+	slices.Sort(callValRecvs)
+	for _, recv := range callValRecvs {
+		ptrRecv := "*" + recv
+		if seenCall[ptrRecv] == nil {
+			seenCall[ptrRecv] = make(map[string]bool)
+		}
+		for _, cm := range e.callMethodsByTy[recv] {
+			mk := methodKey(cm.name, cm.pkgPath)
+			if e.hasConcreteMethod(ptrRecv, mk) || seenCall[ptrRecv][mk] {
+				continue
+			}
+			seenCall[ptrRecv][mk] = true
+			e.callMethodsByTy[ptrRecv] = append(e.callMethodsByTy[ptrRecv], cm)
+		}
+	}
 }

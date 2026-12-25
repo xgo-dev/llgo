@@ -292,7 +292,7 @@ func isNoReturnTrapSym(sym string) bool {
 
 func isColdCheckSym(sym string) bool {
 	switch sym {
-	case "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds":
+	case "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.rtPanicWrap":
 		return true
 	}
 	return false

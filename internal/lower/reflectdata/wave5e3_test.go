@@ -338,7 +338,7 @@ func TestWave5E3_PromotedValueNestedAnonymousSRetAndBoxedImpls(t *testing.T) {
 		{Name: "SRetI", PkgPath: "main", TypeID: sretIface, Offset: 0, Embedded: true},
 	})
 
-	// Anonymous struct embedding *test/p.Val and SRetI.
+	// Anonymous struct embedding *test/p.Val.
 	anonWrapT := pkg.AddStructType("", []goir.FieldDesc{
 		{Name: "Val", PkgPath: "main", TypeID: ptrPVal, Offset: 0, Embedded: true},
 	})
@@ -399,7 +399,8 @@ func TestWave5E3_PromotedValueNestedAnonymousSRetAndBoxedImpls(t *testing.T) {
 		t.Fatal("ambiguous diamond method dup must not be promoted")
 	}
 
-	// Verify anonymous embedded struct received promoted methods in its descriptor.
+	// Verify anonymous embedded struct received promoted methods in its descriptor,
+	// and its value-receiver thunk passes the logical method name (never mangled rtti.promoted.*).
 	anonSym := reflectdata.TypeSymbol("main", pkg.Type(anonWrapT))
 	anonG := findLIRGlobal(cgu, anonSym)
 	if anonG == nil {
@@ -407,5 +408,87 @@ func TestWave5E3_PromotedValueNestedAnonymousSRetAndBoxedImpls(t *testing.T) {
 	}
 	if mcount := binary.LittleEndian.Uint16(anonG.Data[84:86]); mcount < 3 {
 		t.Fatalf("anonWrapT mcount = %d, want >= 3", mcount)
+	}
+	foundAnonThunk := false
+	for _, fn := range cgu.Funcs {
+		if !strings.HasPrefix(fn.Spec.Sym, "rtti.thunk.rtti.promoted.") {
+			continue
+		}
+		foundAnonThunk = true
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				if v.Op == lir.OpSymAddr && strings.HasPrefix(v.AuxSym, "rtti.mname.") {
+					mg := findLIRGlobal(cgu, v.AuxSym)
+					if mg == nil {
+						t.Fatalf("missing %s global", v.AuxSym)
+					}
+					if strings.Contains(string(mg.Data), "rtti.promoted.") {
+						t.Fatalf("thunk %s passed mangled method name %q to rtPanicWrap", fn.Spec.Sym, string(mg.Data))
+					}
+				}
+			}
+		}
+	}
+	if !foundAnonThunk {
+		t.Fatal("expected at least one rtti.thunk.rtti.promoted.* thunk for anonymous embedded struct")
+	}
+}
+
+func TestWave5E3_NoEmbedPackageSkipsPromotionAndExportedMethodsFiltered(t *testing.T) {
+	// 1. Package with NO embedded fields must emit cleanly without promoting foreign OpCall methods.
+	pkg1 := goir.NewPackage("main", 8, 8)
+	i64 := pkg1.AddBasicType(goir.TypeInt64)
+	pS := pkg1.AddStructType("test/p.S", []goir.FieldDesc{
+		{Name: "v", PkgPath: "test/p", TypeID: i64, Offset: 0},
+	})
+	ptrPS := pkg1.AddPointerType(pS)
+	plainT := pkg1.AddStructType("main.Plain", []goir.FieldDesc{
+		{Name: "S", PkgPath: "main", TypeID: ptrPS, Offset: 0, Embedded: false},
+	})
+	_ = pkg1.AddFuncType(nil, nil, directive.CallConvGo, false)
+	runSig := pkg1.AddFuncType([]goir.TypeID{ptrPS, plainT}, nil, directive.CallConvGo, false)
+	fb := pkg1.NewFuncBuilder("main.noEmbed", runSig)
+	b0 := fb.NewBlock()
+	_, _ = b0.AddCall(fb.InitMem(), pkg1.InternSymbol("(*test/p.S).get"), nil, fb.Param(0))
+	b0.Set(goir.Ret())
+	pkg1.AddFunc(fb)
+	pkg1.Freeze()
+
+	cgu1 := lir.NewCGU("main", 8)
+	if err := reflectdata.Lower(pkg1, cgu1, reflectdata.Options{GoVersion: "go1.27"}); err != nil {
+		t.Fatalf("reflectdata.Lower(noEmbed): %v", err)
+	}
+	if cgu1.Func("(main.Plain).get") != nil {
+		t.Fatal("non-embedded struct Plain unexpectedly received promoted method get")
+	}
+
+	// 2. Package with embedded struct having exported and same-package methods must NOT
+	// synthesize Stage 6 promoted wrappers for them (only foreign unexported methods).
+	pkg2 := goir.NewPackage("main", 8, 8)
+	i64b := pkg2.AddBasicType(goir.TypeInt64)
+	foreignT := pkg2.AddStructType("test/p.F", []goir.FieldDesc{
+		{Name: "X", PkgPath: "test/p", TypeID: i64b, Offset: 0},
+	})
+	localT := pkg2.AddStructType("main.L", []goir.FieldDesc{
+		{Name: "Y", PkgPath: "main", TypeID: i64b, Offset: 0},
+	})
+	pkg2.AddFunc(pkg2.NewFuncBuilder("(test/p.F).Exported", pkg2.AddFuncType([]goir.TypeID{foreignT}, nil, directive.CallConvGo, false)))
+	pkg2.AddFunc(pkg2.NewFuncBuilder("(main.L).samePkg", pkg2.AddFuncType([]goir.TypeID{localT}, nil, directive.CallConvGo, false)))
+	_ = pkg2.AddStructType("main.Wrap", []goir.FieldDesc{
+		{Name: "F", PkgPath: "main", TypeID: foreignT, Offset: 0, Embedded: true},
+		{Name: "L", PkgPath: "main", TypeID: localT, Offset: 8, Embedded: true},
+	})
+	pkg2.Freeze()
+
+	cgu2 := lir.NewCGU("main", 8)
+	if err := reflectdata.Lower(pkg2, cgu2, reflectdata.Options{GoVersion: "go1.27"}); err != nil {
+		t.Fatalf("reflectdata.Lower(filter): %v", err)
+	}
+	for _, forbidden := range []string{"(main.Wrap).Exported", "(main.Wrap).samePkg"} {
+		if cgu2.Func(forbidden) != nil {
+			t.Fatalf("unexpectedly synthesized promoted wrapper %q for exported/same-package method", forbidden)
+		}
 	}
 }

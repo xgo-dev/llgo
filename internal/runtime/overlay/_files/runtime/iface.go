@@ -41,17 +41,12 @@ const (
 // freestanding targets remain zero-dependency).
 
 type rtABIType struct {
-	size       uintptr
-	ptrBytes   uintptr
-	hash       uint32
-	tflag      uint8
-	align      uint8
-	fieldAlign uint8
-	kind       uint8
-	equal      func(unsafe.Pointer, unsafe.Pointer) bool
-	gcData     *byte
-	str        int32
-	ptrToThis  int32
+	size, ptrBytes                 uintptr
+	hash                           uint32
+	tflag, align, fieldAlign, kind uint8
+	equal                          func(unsafe.Pointer, unsafe.Pointer) bool
+	gcData                         *byte
+	str, ptrToThis                 int32
 }
 
 type rtABIName struct{ bytes *byte }
@@ -600,14 +595,12 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 			stackFns[i] = fn
 		}
 	}
-
-	ptrSz := unsafe.Sizeof(uintptr(0))
-	funOff := unsafe.Offsetof(rtABIITab{}.fun)
+	ptrSz, funOff := unsafe.Sizeof(uintptr(0)), unsafe.Offsetof(rtABIITab{}.fun)
 	outRaw := rtAllocZeroed(funOff + uintptr(need)*ptrSz)
 	out := (*rtABIITab)(outRaw)
 	out.inter, out.typ, out.hash = wantInter, actual, actual.hash
 	for i := 0; i < need; i++ {
-		fn := stackFns[0]
+		var fn unsafe.Pointer
 		if i < len(stackFns) {
 			fn = stackFns[i]
 		} else {
@@ -635,10 +628,8 @@ func rtMissingMethod(wantInter *rtABIInterfaceType, actual *rtABIType) string {
 
 // TypeAssertionError explains a failed type assertion.
 type TypeAssertionError struct {
-	_interface    *rtABIType
-	concrete      *rtABIType
-	asserted      *rtABIType
-	missingMethod string
+	_interface, concrete, asserted *rtABIType
+	missingMethod                  string
 }
 
 func (*TypeAssertionError) RuntimeError() {}
@@ -676,29 +667,33 @@ func (e *TypeAssertionError) Error() string {
 
 func rtPanicTypeAssertion(interRaw, actualRaw, assertedRaw unsafe.Pointer) {
 	var missing string
-	if actualRaw != nil && assertedRaw != nil && ((*rtABIType)(assertedRaw).kind&abiKindMask) == abiKindInterface {
-		missing = rtMissingMethod((*rtABIInterfaceType)(assertedRaw), (*rtABIType)(actualRaw))
+	if assertedRaw != nil && ((*rtABIType)(assertedRaw).kind&abiKindMask) == abiKindInterface {
+		if actualRaw == nil {
+			// Go's runtime.typeAssert / panicnildottype leaves _interface nil
+			// for nil source -> interface target ("interface is nil, not <T>").
+			interRaw = nil
+		} else {
+			missing = rtMissingMethod((*rtABIInterfaceType)(assertedRaw), (*rtABIType)(actualRaw))
+		}
 	}
 	gopanic(&TypeAssertionError{
-		_interface:    (*rtABIType)(interRaw),
-		concrete:      (*rtABIType)(actualRaw),
-		asserted:      (*rtABIType)(assertedRaw),
-		missingMethod: missing,
+		_interface: (*rtABIType)(interRaw), concrete: (*rtABIType)(actualRaw),
+		asserted: (*rtABIType)(assertedRaw), missingMethod: missing,
 	})
 }
 
 var rtEmptyIfaceType = struct {
-	typ  rtABIType
-	name [14]byte
+	iface rtABIInterfaceType
+	name  [14]byte
 }{
-	typ:  rtABIType{kind: abiKindInterface, str: int32(unsafe.Sizeof(rtABIType{}))},
-	name: [14]byte{0, 12, 'i', 'n', 't', 'e', 'r', 'f', 'a', 'c', 'e', ' ', '{', '}'},
+	iface: rtABIInterfaceType{rtABIType: rtABIType{kind: abiKindInterface, str: int32(unsafe.Sizeof(rtABIInterfaceType{}))}},
+	name:  [14]byte{0, 12, 'i', 'n', 't', 'e', 'r', 'f', 'a', 'c', 'e', ' ', '{', '}'},
 }
 
 func panicAssert(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) {
 	var interRaw, actualRaw unsafe.Pointer
 	if isEface != 0 {
-		interRaw, actualRaw = unsafe.Pointer(&rtEmptyIfaceType.typ), tab
+		interRaw, actualRaw = unsafe.Pointer(&rtEmptyIfaceType.iface.rtABIType), tab
 	} else if tab != nil {
 		it := (*rtABIITab)(tab)
 		interRaw, actualRaw = unsafe.Pointer(it.inter), unsafe.Pointer(it.typ)
@@ -720,8 +715,7 @@ func rtPanicAssertIface(srcInterRaw, wantRaw, tab unsafe.Pointer) {
 }
 
 func rtPanicWrap(recvRTTI unsafe.Pointer, methPtr *byte, methLen int) {
-	meth := unsafe.String(methPtr, methLen)
-	t := (*rtABIType)(recvRTTI)
+	meth, t := unsafe.String(methPtr, methLen), (*rtABIType)(recvRTTI)
 	full, pkg := rtTypeDisplay(t, "<type>"), rtTypePkgPath(t)
 	short, end := full, len(full)
 	for i := 0; i < len(full); i++ {
@@ -736,10 +730,11 @@ func rtPanicWrap(recvRTTI unsafe.Pointer, methPtr *byte, methLen int) {
 			break
 		}
 	}
+	prefix := short
 	if pkg != "" {
-		gopanic(plainError("value method " + pkg + "." + short + "." + meth + " called using nil *" + short + " pointer"))
+		prefix = pkg + "." + short
 	}
-	gopanic(plainError("value method " + short + "." + meth + " called using nil *" + short + " pointer"))
+	gopanic(plainError("value method " + prefix + "." + meth + " called using nil *" + short + " pointer"))
 }
 
 // PanicNilError happens when code calls panic(nil) (Go 1.21+).

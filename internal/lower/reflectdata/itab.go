@@ -117,14 +117,14 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	if !recvT.Valid() {
 		return m.sym
 	}
-	return e.ensureValueRecvThunk(m.sym, recvT, fnSig, sigHasRecv)
+	return e.ensureValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 }
 
 // ensureValueRecvThunk synthesizes `rtti.thunk.<methodSym>` taking
 // ([ParamSRet@0,] *T, args...) and forwarding to methodSym with the unboxed
 // value receiver T (OpLoad for scalar/small types, OpConstZero for 0B types,
 // direct pointer forwarding to callee ParamByVal for >64B aggregates).
-func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, sigIncludesRecv bool) string {
+func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig goir.Type, sigIncludesRecv bool) string {
 	thunkSym := ThunkSymbol(methodSym)
 	if e.seenFuncs[thunkSym] {
 		return thunkSym
@@ -228,9 +228,12 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 	bTrap := fn.NewBlock()
 	bOK := fn.NewBlock()
 	b0.Set(lir.BlockIf, []lir.ValueID{isNil}, []lir.BlockID{bTrap.BlockID(), bOK.BlockID()})
-	_, methName, ok := parseMethodSym(methodSym)
-	if !ok {
-		methName = methodSym
+	if methName == "" {
+		if _, parsed, ok := parseMethodSym(methodSym); ok {
+			methName = parsed
+		} else {
+			methName = methodSym
+		}
 	}
 	methSym := e.emitMethodNameGlobal(methName)
 	recvRTTI := bTrap.AddValue(lir.OpSymAddr, e.ptrT, 0, e.typeSym(recvT)).ID
@@ -566,9 +569,9 @@ func (e *emitter) emitItables() {
 						}
 						ifnSym := rawSym
 						if promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() {
-							ifnSym = e.ensureValueRecvThunk(rawSym, srcT.Elem(), dstT.MethodSig(mi), false)
+							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
 						} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
-							ifnSym = e.ensureValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
+							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, dstT.MethodSig(mi), false)
 						}
 						cand = append(cand, ifnSym)
 					}
@@ -611,7 +614,7 @@ func (e *emitter) emitItables() {
 						}
 						ifnSym := rawSym
 						if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
-							ifnSym = e.ensureValueRecvThunk(rawSym, srcT, mSig, false)
+							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, mSig, false)
 						}
 						cand = append(cand, ifnSym)
 					}

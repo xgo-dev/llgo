@@ -1,12 +1,14 @@
 package lower_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -31,11 +33,14 @@ func TestWave5E3_PostLowerValueRewritesAndIntToPtrRoot(t *testing.T) {
 		{Name: "G", PkgPath: "main", SigID: voidSig},
 	})
 
-	// Declare (main.T).F so devirtualized call lowering sees its signature.
+	// Declare (main.T).F and (main.T).Other so devirtualized call lowering sees their signatures.
 	mfb := pkg.NewFuncBuilder("(main.T).F", valMethodSig)
 	mb0 := mfb.NewBlock()
 	mb0.Set(goir.Ret())
 	pkg.AddFunc(mfb)
+	mfbOther := pkg.NewFuncBuilder("(main.T).Other", valMethodSig)
+	mfbOther.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(mfbOther)
 
 	// External safepoint callee so GC root frame is emitted for OpIntToPtr test.
 	pkg.AddFunc(pkg.NewFuncBuilder("runtime.GC", voidSig))
@@ -77,6 +82,28 @@ func TestWave5E3_PostLowerValueRewritesAndIntToPtrRoot(t *testing.T) {
 	_, _ = b4.AddMemOp(goir.OpNilCheck, f4.InitMem(), 0, 0, 0, nil, dataPtr4.ID())
 	b4.Set(goir.Ret())
 	pkg.AddFunc(f4)
+
+	// 5. Multi-method interface with an unrelated (main.T).Other call between OpNilCheck
+	// and the true unboxed (main.T).F call: must match SSA receiver and pass "F", not "Other".
+	f5Sig := pkg.AddFuncType([]goir.TypeID{dstIfaceT, valT}, nil, directive.CallConvGo, false)
+	f5 := pkg.NewFuncBuilder("main.devirtMultiUnrelated", f5Sig)
+	b5 := f5.NewBlock()
+	dataPtr5 := b5.AddOp(goir.OpIfaceData, ptrValT, ssa.NoValue, 0, 0, 0, f5.Param(0))
+	_, m5 := b5.AddMemOp(goir.OpNilCheck, f5.InitMem(), 0, 0, 0, nil, dataPtr5.ID())
+	loaded5 := b5.AddOp(goir.OpLoad, valT, m5.ID(), 0, 0, valT, dataPtr5.ID())
+	_, m5b := b5.AddCall(m5.ID(), pkg.InternSymbol("(main.T).Other"), nil, f5.Param(1))
+	_, _ = b5.AddCall(m5b.ID(), pkg.InternSymbol("(main.T).F"), nil, loaded5.ID())
+	b5.Set(goir.Ret())
+	pkg.AddFunc(f5)
+
+	// 6. FlagNonNil OpNilCheck must NOT rewrite or intern any method name literal.
+	f6 := pkg.NewFuncBuilder("main.devirtNonNil", f3Sig)
+	b6 := f6.NewBlock()
+	dataPtr6 := b6.AddOp(goir.OpIfaceData, ptrValT, ssa.NoValue, 0, 0, 0, f6.Param(0))
+	_, m6 := b6.AddMemOp(goir.OpNilCheck, f6.InitMem(), 0, 0, 0, nil, dataPtr6.ID())
+	m6.SetFlags(goir.FlagNonNil)
+	b6.Set(goir.Ret())
+	pkg.AddFunc(f6)
 
 	pkg.Freeze()
 
@@ -127,5 +154,53 @@ func TestWave5E3_PostLowerValueRewritesAndIntToPtrRoot(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// Verify devirtMultiUnrelated passes "F" (not "Other") to runtime.rtPanicWrap.
+	lf5 := cgu.Func("main.devirtMultiUnrelated")
+	if lf5 == nil {
+		t.Fatal("missing main.devirtMultiUnrelated")
+	}
+	var wrapSym string
+	for bi := range lf5.NumBlocks() {
+		blk := lf5.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.rtPanicWrap" && v.NumArgs() == 3 {
+				wrapSym = lf5.Value(v.ArgID(1)).AuxSym
+			}
+		}
+	}
+	if wrapSym == "" {
+		t.Fatal("main.devirtMultiUnrelated missing runtime.rtPanicWrap call")
+	}
+	if g := findGlobal(cgu, wrapSym); g == nil || string(g.Data) != "F" {
+		t.Fatalf("main.devirtMultiUnrelated wrapped method = %q, want %q", func() string {
+			if g == nil {
+				return "<nil>"
+			}
+			return string(g.Data)
+		}(), "F")
+	}
+
+	// Verify devirtNonNil did NOT emit rtPanicWrap or intern any stray "Other" literal.
+	if lf6 := cgu.Func("main.devirtNonNil"); lf6 == nil || countCallSym(lf6, "runtime.rtPanicWrap") != 0 {
+		t.Fatalf("main.devirtNonNil unexpectedly emitted rtPanicWrap")
+	}
+	for _, g := range cgu.Globals {
+		if strings.HasPrefix(g.Sym, "main.$str.") && string(g.Data) == "Other" {
+			t.Fatalf("unexpectedly interned unused method string %q in %s", string(g.Data), g.Sym)
+		}
+	}
+
+	// Verify runtime.rtPanicWrap is marked AttrCold and IsNoHeapArgTrapCall (while rtPanicAssertIface is not).
+	if wrapDecl := cgu.Func("runtime.rtPanicWrap"); wrapDecl == nil || wrapDecl.Spec.Attr&lir.AttrCold == 0 {
+		t.Fatalf("expected runtime.rtPanicWrap declaration with AttrCold, got %+v", wrapDecl)
+	}
+	if !gcshadow.IsNoHeapArgTrapCall(&lir.Value{Op: lir.OpCall, AuxSym: "runtime.rtPanicWrap"}) {
+		t.Fatal("expected gcshadow.IsNoHeapArgTrapCall(runtime.rtPanicWrap) == true")
+	}
+	if gcshadow.IsNoHeapArgTrapCall(&lir.Value{Op: lir.OpCall, AuxSym: "runtime.rtPanicAssertIface"}) {
+		t.Fatal("expected gcshadow.IsNoHeapArgTrapCall(runtime.rtPanicAssertIface) == false")
 	}
 }

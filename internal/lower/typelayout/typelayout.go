@@ -350,9 +350,25 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		}
 		natOff = aligned + ft.Size()
 	}
-	if naturalOK && align >= maxFA && AlignUp(natOff, align) == t.Size() && t.Size()%align == 0 {
-		m.structPhysFieldIdx[t.ID()] = physIdx
-		return m.InternStructType(t.Size(), align, false, fields...), nil
+	if naturalOK && align >= maxFA && t.Size()%align == 0 {
+		natSize := AlignUp(natOff, align)
+		if natSize == t.Size() {
+			m.structPhysFieldIdx[t.ID()] = physIdx
+			return m.InternStructType(t.Size(), align, false, fields...), nil
+		}
+		if natSize < t.Size() {
+			// Trailing zero-sized fields increase Go's ABI size beyond the natural
+			// layout size. Append an explicit [N x i8] padding field to an unpacked
+			// struct so natural field alignment is preserved without packing.
+			padBytes := t.Size() - natOff
+			unpacked := make([]lir.TypeID, len(fields)+1)
+			copy(unpacked, fields)
+			unpacked[len(fields)] = m.InternArrayType(m.I8T, padBytes)
+			padFlags := make([]bool, len(unpacked))
+			padFlags[len(fields)] = true
+			m.structPhysFieldIdx[t.ID()] = physIdx
+			return m.InternStructTypeWithPadding(t.Size(), align, false, unpacked, padFlags), nil
+		}
 	}
 
 	packed := make([]lir.TypeID, 0, len(fields)*2)

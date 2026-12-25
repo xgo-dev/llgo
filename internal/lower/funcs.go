@@ -11,7 +11,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
-	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/lower/staticdata"
 	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -49,11 +48,19 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		sf[f.Spec.Sym] = true
 	}
 	return &pkgLowerer{
-		pkg: pkg, cgu: cgu, facts: facts, opts: opts, tl: tl,
-		seenGlobals: sg, seenFuncs: sf,
-		strLitSyms: make(map[string]string), funcValSyms: make(map[string]string),
-		trampolineSyms: make(map[string]string), srcFileMap: make(map[uint32]uint32),
-		debugTypeMap: make(map[goir.TypeID]lir.DebugTypeID), synthDebugTypes: make(map[string]lir.DebugTypeID),
+		pkg:             pkg,
+		cgu:             cgu,
+		facts:           facts,
+		opts:            opts,
+		tl:              tl,
+		seenGlobals:     sg,
+		seenFuncs:       sf,
+		strLitSyms:      make(map[string]string),
+		funcValSyms:     make(map[string]string),
+		trampolineSyms:  make(map[string]string),
+		srcFileMap:      make(map[uint32]uint32),
+		debugTypeMap:    make(map[goir.TypeID]lir.DebugTypeID),
+		synthDebugTypes: make(map[string]lir.DebugTypeID),
 	}
 }
 
@@ -94,31 +101,46 @@ func (pl *pkgLowerer) internStackMapHdrRTTI() string {
 	if !pl.seenGlobals[gcSym] {
 		pl.seenGlobals[gcSym] = true
 		pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
-			Sym: gcSym, TypeID: pl.cgu.AddArrayType(pl.tl.i8T, 1),
-			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{maskByte},
+			Sym:     gcSym,
+			TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, 1),
+			Linkage: lir.LinkOnceODR,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   1,
+			Data:    []byte{maskByte},
 		})
 	}
 	data := make([]byte, abiSize)
 	if ws == 8 {
 		binary.LittleEndian.PutUint64(data[0:8], uint64(hdrSize))
 		binary.LittleEndian.PutUint64(data[8:16], uint64(ptrBytes))
-		data[21], data[22], data[23] = 8, 8, 25 // abi.Struct
+		data[21] = 8
+		data[22] = 8
+		data[23] = 25 // abi.Struct
 	} else {
 		binary.LittleEndian.PutUint32(data[0:4], uint32(hdrSize))
 		binary.LittleEndian.PutUint32(data[4:8], uint32(ptrBytes))
-		data[13], data[14], data[15] = 4, 4, 25 // abi.Struct
+		data[13] = 4
+		data[14] = 4
+		data[15] = 25 // abi.Struct
 	}
 	pl.seenGlobals[sym] = true
 	pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
-		Sym: sym, TypeID: pl.cgu.AddArrayType(pl.tl.i8T, abiSize),
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data,
-		Relocs: []lir.Reloc{{Offset: gcDataOff, Sym: gcSym, Kind: lir.RelocAbsPtr}},
+		Sym:     sym,
+		TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, abiSize),
+		Linkage: lir.LinkOnceODR,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   int32(ws),
+		Data:    data,
+		Relocs:  []lir.Reloc{{Offset: gcDataOff, Sym: gcSym, Kind: lir.RelocAbsPtr}},
 	})
 	return sym
 }
 
 func (pl *pkgLowerer) addGlobal(g lir.Global) string {
-	base, sym := g.Sym, g.Sym
+	base := g.Sym
+	sym := base
 	for suffix := 1; pl.seenGlobals[sym]; suffix++ {
 		sym = base + "$" + strconv.Itoa(suffix)
 	}
@@ -135,7 +157,11 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 	sym := pl.addGlobal(lir.Global{
 		Sym:     pl.pkg.PkgPath() + ".$str." + strconv.Itoa(len(pl.strLitSyms)),
 		TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, int64(len(s))),
-		Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte(s),
+		Linkage: lir.LinkPrivate,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   1,
+		Data:    []byte(s),
 	})
 	pl.strLitSyms[s] = sym
 	return sym
@@ -199,9 +225,13 @@ type funcLowerer struct {
 	noWBSet       map[ssa.ValueID]bool // Known non-Go-heap addresses (stack, TLS, cframe, $resume retOut)
 
 	// Stage 5 coroutine lowering provenance (proven unmanaged pointers / transient retSlots).
-	isResumeFn, isResumeUnwindFn                                        bool
-	resumeTLSGoParam, resumeFrmGoParam, resumeFrameLIR, resumeRetOutLIR ssa.ValueID
-	transientRetSlots                                                   map[ssa.ValueID]bool
+	isResumeFn        bool
+	isResumeUnwindFn  bool
+	resumeTLSGoParam  ssa.ValueID
+	resumeFrmGoParam  ssa.ValueID
+	resumeFrameLIR    ssa.ValueID
+	resumeRetOutLIR   ssa.ValueID
+	transientRetSlots map[ssa.ValueID]bool
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
 	preAllocSlot    map[ssa.ValueID]ssa.ValueID
@@ -220,14 +250,17 @@ type funcLowerer struct {
 	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
 
 	// Defer / EH state
-	hasDefer, hasBlockingC        bool
-	defers                        []deferEntry
-	deferByGoIRVal                map[ssa.ValueID]int
-	deferMask, ehSlot, exRootSlot ssa.ValueID
-	unwindDrainBlk                ssa.BlockID
-	unwindDrainExIn               []ssa.ValueID
-	deferRetSlots                 []ssa.ValueID // Entry-block return slots preserved across recover()
-	deferRetFromRet               bool          // True once recorded from a reachable BlockRet after OpDeferRun
+	hasDefer        bool
+	hasBlockingC    bool
+	defers          []deferEntry
+	deferByGoIRVal  map[ssa.ValueID]int
+	deferMask       ssa.ValueID
+	ehSlot          ssa.ValueID
+	exRootSlot      ssa.ValueID
+	unwindDrainBlk  ssa.BlockID
+	unwindDrainExIn []ssa.ValueID
+	deferRetSlots   []ssa.ValueID // Entry-block return slots preserved across recover()
+	deferRetFromRet bool          // True once recorded from a reachable BlockRet after OpDeferRun
 }
 
 func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
@@ -255,8 +288,14 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		vis = lir.VisHidden
 	}
 	spec := lir.FuncSpec{
-		Sym: fn.Sym(), Sig: lsig.sig, Linkage: lir.LinkExternal, Vis: vis,
-		Attr: lir.AttrPreserveFP, Platform: lir.PlatformAttr{TargetFeatures: fn.TargetFeatures()},
+		Sym:     fn.Sym(),
+		Sig:     lsig.sig,
+		Linkage: lir.LinkExternal,
+		Vis:     vis,
+		Attr:    lir.AttrPreserveFP,
+		Platform: lir.PlatformAttr{
+			TargetFeatures: fn.TargetFeatures(),
+		},
 	}
 	if fn.Section() != "" {
 		spec.Section = lir.SectionAttr{Kind: 3, Name: fn.Section()}
@@ -439,65 +478,6 @@ func (fl *funcLowerer) run() error {
 	return nil
 }
 
-func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, beforeVals int) {
-	switch v.Op() {
-	case goir.OpConvert:
-		if lid, ok := fl.valMap[v.ID()]; ok && fl.lirFn.Value(lid).Op == lir.OpIntToPtr {
-			if _, hasBase := fl.meta.rootInput.BaseOf[lid]; !hasBase {
-				if rt := fl.dataResultTypes(v); len(rt) > 0 && rt[0].HasPointers() {
-					fl.registerGCRoot(lid, rt[0].ID())
-				}
-			}
-		}
-	case goir.OpTypeAssert, goir.OpMakeIface:
-		if v.NumArgs() >= 1 {
-			if st := v.Arg(0).Type(); st.Valid() && st.Kind() == goir.TypeInterface && !st.IsEmptyInterface() {
-				for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
-					if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.panicAssert" && lv.NumArgs() == 3 {
-						wantArg, tabArg := lv.ArgID(0), lv.ArgID(2)
-						srcRTTI := fl.lirFn.AddValue(fl.entryBlk[0], lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), st))
-						fl.lirFn.Value(id).AuxSym = "runtime.rtPanicAssertIface"
-						fl.lirFn.SetValueArgs(id, srcRTTI, wantArg, tabArg)
-					}
-				}
-			}
-		}
-	case goir.OpNilCheck:
-		if v.NumArgs() < 1 || !v.Arg(0).Valid() || v.Arg(0).Op() != goir.OpIfaceData || v.Arg(0).NumArgs() < 1 {
-			return
-		}
-		arg := v.Arg(0)
-		if !arg.Type().Valid() || arg.Type().Kind() != goir.TypePointer || !arg.Type().Elem().Valid() || !arg.Arg(0).Type().Valid() || arg.Arg(0).Type().Kind() != goir.TypeInterface {
-			return
-		}
-		recvT, ifcT := arg.Type().Elem(), arg.Arg(0).Type()
-		meth, recvPrefix := "", "("+recvT.Name()+")."
-		for fj := vi + 1; fj < gb.NumValues() && recvT.Name() != ""; fj++ {
-			if fv := gb.Value(fj); fv.Op() == goir.OpCall && strings.HasPrefix(fv.SymName(), recvPrefix) {
-				meth = fv.SymName()[len(recvPrefix):]
-				break
-			}
-		}
-		if meth == "" && ifcT.NumMethods() == 1 {
-			meth = ifcT.Method(0).Name
-		}
-		if meth == "" {
-			return
-		}
-		methSym, recvRTTISym := fl.pl.internStringLit(meth), reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), recvT)
-		for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
-			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.checkNil" {
-				b0 := fl.entryBlk[0]
-				recvRTTI := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, recvRTTISym)
-				methPtr := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, methSym)
-				methLen := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.wordT, int64(len(meth)), "")
-				fl.lirFn.Value(id).AuxSym = "runtime.rtPanicWrap"
-				fl.lirFn.SetValueArgs(id, recvRTTI, methPtr, methLen)
-			}
-		}
-	}
-}
-
 func (fl *funcLowerer) allocElemType(v goir.Value) goir.Type {
 	if aux := v.AuxType(); aux != 0 {
 		return fl.pl.pkg.Type(aux)
@@ -638,29 +618,29 @@ func (fl *funcLowerer) resolveArgs(v goir.Value) []ssa.ValueID {
 
 func (fl *funcLowerer) coerceToWord(goVal goir.Value, lirVal ssa.ValueID) ssa.ValueID {
 	k := goVal.Type().Kind()
-	sw, dw := intBitWidth(k, fl.tl.wordSize), fl.tl.wordSize*8
+	sw := intBitWidth(k, fl.tl.wordSize)
+	dw := fl.tl.wordSize * 8
 	if sw == dw {
 		return lirVal
 	}
-	op := lir.OpTrunc
 	if sw < dw {
-		op = lir.OpZExt
 		if isSignedIntKind(k) {
-			op = lir.OpSExt
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.wordT, 0, "", lirVal)
 		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.wordT, 0, "", lirVal)
 	}
-	return fl.lirFn.AddValue(fl.curBlk, op, fl.tl.wordT, 0, "", lirVal)
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", lirVal)
 }
 
 func (fl *funcLowerer) coerceToI64(goVal goir.Value, lirVal ssa.ValueID, signed bool) ssa.ValueID {
-	if intBitWidth(goVal.Type().Kind(), fl.tl.wordSize) == 64 {
+	sw := intBitWidth(goVal.Type().Kind(), fl.tl.wordSize)
+	if sw == 64 {
 		return lirVal
 	}
-	op := lir.OpZExt
 	if signed {
-		op = lir.OpSExt
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i64T, 0, "", lirVal)
 	}
-	return fl.lirFn.AddValue(fl.curBlk, op, fl.tl.i64T, 0, "", lirVal)
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i64T, 0, "", lirVal)
 }
 
 func (fl *funcLowerer) recordOutgoingEdges(gb goir.Block) []ssa.BlockID {
@@ -676,22 +656,31 @@ func (fl *funcLowerer) recordOutgoingEdges(gb goir.Block) []ssa.BlockID {
 func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 	switch gb.Kind() {
 	case goir.BlockPlain:
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockPlain, nil, fl.recordOutgoingEdges(gb))
+		succs := fl.recordOutgoingEdges(gb)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockPlain, nil, succs)
+
 	case goir.BlockIf:
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{fl.getVal(gb.Control(0))}, fl.recordOutgoingEdges(gb))
+		cond := fl.getVal(gb.Control(0))
+		succs := fl.recordOutgoingEdges(gb)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
+
 	case goir.BlockSwitch:
+		tag := fl.getVal(gb.Control(0))
+		succs := fl.recordOutgoingEdges(gb)
 		cases := make([]int64, gb.NumSwitchCases())
 		for i := range cases {
 			cases[i] = gb.SwitchCase(i)
 		}
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{fl.getVal(gb.Control(0))}, fl.recordOutgoingEdges(gb), cases...)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
+
 	case goir.BlockRet:
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)
 		}
 		if fl.lsig.hasSRet {
 			for i := range gb.NumControls() {
-				rv, rt := fl.getVal(gb.Control(i)), fl.goFn.Sig().Result(i)
+				rv := fl.getVal(gb.Control(i))
+				rt := fl.goFn.Sig().Result(i)
 				if rt.Size() == 0 {
 					continue
 				}
@@ -714,8 +703,10 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 			}
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockRet, scalarRets, nil)
 		}
+
 	case goir.BlockExit:
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gopanic", fl.getVal(gb.Control(0)))
+		payload := fl.getVal(gb.Control(0))
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gopanic", payload)
 		if fl.pl.opts.DebugInfo {
 			if tl := fl.pl.mapLoc(gb.TermLoc()); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
 				fl.lirFn.Value(callID).SetLoc(tl)
@@ -726,9 +717,11 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		}
 		fl.markSafepoint(callID, nil)
 		if fl.hasDefer {
-			bNorm, bLPad := fl.lirFn.AddBlock(), fl.lirFn.AddBlock()
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
 			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+
 			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
 			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
 			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
@@ -736,8 +729,10 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		} else {
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
 		}
+
 	case goir.BlockUnreachable:
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
+
 	default:
 		return fmt.Errorf("unsupported goir.BlockKind %s in %s", gb.Kind(), gb)
 	}

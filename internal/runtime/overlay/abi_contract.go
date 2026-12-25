@@ -48,6 +48,8 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "gorecover", Category: "eh_checks"},
 		{Name: "ehPayloadData", Category: "eh_checks"},
 		{Name: "panicAssert", Category: "eh_checks"},
+		{Name: "rtPanicAssertIface", Category: "eh_checks"},
+		{Name: "rtPanicWrap", Category: "eh_checks"},
 		{Name: "checkBounds", Category: "eh_checks"},
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},

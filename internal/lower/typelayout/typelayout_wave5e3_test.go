@@ -51,9 +51,9 @@ func TestLowerStructTrailingZeroSizedFieldPadding(t *testing.T) {
 		t.Fatalf("LowerMemType(S2): %v", err)
 	}
 	s2PT := cgu.Type(s2Phys)
-	if !s2PT.IsPacked() || s2PT.Size() != 16 || s2PT.NumFields() != 3 {
-		t.Fatalf("S2 phys = packed:%v size:%d fields:%d, want packed:true size:16 fields:3",
-			s2PT.IsPacked(), s2PT.Size(), s2PT.NumFields())
+	if s2PT.IsPacked() || s2PT.Size() != 16 || s2PT.Align() != 8 || s2PT.NumFields() != 3 {
+		t.Fatalf("S2 phys = packed:%v size:%d align:%d fields:%d, want packed:false size:16 align:8 fields:3",
+			s2PT.IsPacked(), s2PT.Size(), s2PT.Align(), s2PT.NumFields())
 	}
 	if !s2PT.IsPaddingField(2) || cgu.Type(s2PT.FieldID(2)).Size() != 8 {
 		t.Fatalf("S2 trailing pad field: isPad=%v size=%d, want true / 8",
@@ -74,9 +74,9 @@ func TestLowerStructTrailingZeroSizedFieldPadding(t *testing.T) {
 		t.Fatalf("LowerMemType(SmallTrail): %v", err)
 	}
 	smallPT := cgu.Type(smallPhys)
-	if !smallPT.IsPacked() || smallPT.Size() != 2 || !smallPT.IsPaddingField(2) {
-		t.Fatalf("SmallTrail phys = packed:%v size:%d pad2:%v, want true / 2 / true",
-			smallPT.IsPacked(), smallPT.Size(), smallPT.IsPaddingField(2))
+	if smallPT.IsPacked() || smallPT.Size() != 2 || smallPT.Align() != 1 || !smallPT.IsPaddingField(2) {
+		t.Fatalf("SmallTrail phys = packed:%v size:%d align:%d pad2:%v, want false / 2 / 1 / true",
+			smallPT.IsPacked(), smallPT.Size(), smallPT.Align(), smallPT.IsPaddingField(2))
 	}
 
 	normalPhys, err := m.LowerMemType(normalPadT)

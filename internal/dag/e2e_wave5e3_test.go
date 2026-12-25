@@ -149,13 +149,32 @@ func testBucket10() string {
 		_ = x.(hasM)
 	})
 
-	// 4. Nil non-empty interface (typeparam/mdempsky/16)
-	eNilIface := catchError(func() {
+	// 4. Nil non-empty interface -> concrete target (typeparam/mdempsky/16)
+	eNilIfaceToConcrete := catchError(func() {
 		var g genI[genImpl]
 		_ = g.(genImpl)
 	})
 
-	return fmt.Sprintf("b10=%q|%q|%q|%q", eScope, ePkg, eMiss, eNilIface)
+	// 5. Nil empty interface -> concrete target
+	eNilAnyToConcrete := catchError(func() {
+		var x any
+		_ = x.(int)
+	})
+
+	// 6. Nil empty interface -> interface target (Go prints "interface is nil, not ...")
+	eNilAnyToIface := catchError(func() {
+		var x any
+		_ = x.(hasM)
+	})
+
+	// 7. Nil non-empty interface -> interface target (Go prints "interface is nil, not ...")
+	eNilIfaceToIface := catchError(func() {
+		var g genI[genImpl]
+		_ = g.(hasM)
+	})
+
+	return fmt.Sprintf("b10=%q|%q|%q|%q|%q|%q|%q",
+		eScope, ePkg, eMiss, eNilIfaceToConcrete, eNilAnyToConcrete, eNilAnyToIface, eNilIfaceToIface)
 }
 
 // --- Bucket 17: Embedded foreign unexported methods ---
@@ -260,7 +279,7 @@ func testBucket25() string {
 	tHiddenMain := reflect.TypeOf(struct{ x int }{})
 	a3 := tHiddenNamed.AssignableTo(tHiddenMain)
 
-	// 2. issue19040: panicwrap on devirtualized AND polymorphic nil pointer
+	// 2. issue19040: panicwrap on devirtualized, polymorphic, and anonymous promoted nil pointer
 	eDevirt := catchError(func() {
 		_ = gSingle.SingleF()
 	})
@@ -268,6 +287,11 @@ func testBucket25() string {
 	ePoly := catchError(func() {
 		var f FerVal = (*ValRec)(nil)
 		_ = callPoly(f)
+	})
+	type anonWrap = struct{ *pkgp.S }
+	eAnonWrap := catchError(func() {
+		var w any = (*anonWrap)(nil)
+		_ = pkgp.CallI(w.(pkgp.I))
 	})
 
 	// 3. issue8606b: struct equality compares scalar fields before string body
@@ -310,9 +334,9 @@ func testBucket25() string {
 	gotElem0 := *(*int)(p)
 	gotElem1 := *(*int)(unsafe.Add(p, unsafe.Sizeof(int(0))))
 
-	return fmt.Sprintf("b25=%t,%t,%t|%q|%q|%t,%t,%t,%t,%t|%d|%d,%d",
+	return fmt.Sprintf("b25=%t,%t,%t|%q|%q|%q|%t,%t,%t,%t,%t|%d|%d,%d",
 		a1, a2, a3,
-		eDevirt, ePoly,
+		eDevirt, ePoly, eAnonWrap,
 		eqDiffInt, eqDiffLen, eqSamePtr,
 		eqAnyPanic != "<no panic>", eqAnyNoPanic,
 		tzSum, gotElem0, gotElem1)

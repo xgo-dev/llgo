@@ -249,9 +249,11 @@ func (b *typeDescBuilder) addIndirOff(sym string) int32 {
 }
 
 // structPkgPath returns the package path stored in abi.StructType.PkgPath:
-// non-empty if and only if at least one struct field is unexported (matching
-// cmd/compile/internal/reflectdata/reflect.go so reflect.Type.AssignableTo
-// succeeds between named and identical unnamed exported-field structs).
+// non-empty when at least one unexported struct field carries a package path
+// (or belongs to a named struct with a declaring package), and empty when all
+// fields are exported (matching cmd/compile/internal/reflectdata/reflect.go so
+// reflect.Type.AssignableTo succeeds between named and identical unnamed
+// exported-field structs).
 func structPkgPath(t goir.Type) string {
 	for i := range t.NumFields() {
 		f := t.Field(i)
