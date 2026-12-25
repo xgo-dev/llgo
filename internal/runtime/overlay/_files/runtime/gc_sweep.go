@@ -490,8 +490,21 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 	return gcDetachDeadSpansLocked(), scavList
 }
 
+// rtGCBeginMarkLocked enters gcPhaseMark assuming gcInProgress == 1 is
+// already held by the caller.
+//
+//go:nosplit
+func rtGCBeginMarkLocked() {
+	gcFlushAllTLABs()
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
+	gcClearAllMarks()
+	gcMarkReset()
+	gcScanAllRoots()
+	gcDrainMarkStack()
+}
+
 // rtGCBeginMark enters gcPhaseMark, flushes all TLAB tails, scans all roots,
-// and drains the initial gray mark stack (used by gcCollect and standalone WB tests).
+// and drains the initial gray mark stack (used by standalone WB tests).
 //
 //go:nosplit
 func rtGCBeginMark() {
@@ -499,12 +512,7 @@ func rtGCBeginMark() {
 		return
 	}
 	rtAtomicStoreSeq32(&gcInProgress, 1)
-	gcFlushAllTLABs()
-	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
-	gcClearAllMarks()
-	gcMarkReset()
-	gcScanAllRoots()
-	gcDrainMarkStack()
+	rtGCBeginMarkLocked()
 }
 
 // rtGCEndMarkAndSweep drains any objects shaded by write barriers during the
@@ -550,21 +558,30 @@ func gcCollectImpl(fromExplicit bool) {
 	if mp := gTLS.m; mp != nil && mp.locks > 0 {
 		return
 	}
-	if rtMultiM == 0 {
-		if gcInProgress != 0 {
+	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+		// Atomically claim gcInProgress (0 -> 1) and Dekker re-check rtMultiM
+		// so gcExtEnableMultiM (which claims 0 -> 2) cannot flip rtMultiM
+		// concurrently with a non-STW single-M GC cycle.
+		if !rtAtomicCas32(&gcInProgress, 0, 1) {
+			for rtAtomicLoadSeq32(&gcInProgress) == 2 {
+				rtProcPause()
+			}
+			if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+				return
+			}
+		} else if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+			if gcPoolCleanup != nil && syncPinDepth == 0 {
+				prevCtx := gTLS.closureCtx
+				gcPoolCleanup()
+				gTLS.closureCtx = prevCtx
+			}
+			rtGCBeginMarkLocked()
+			rtGCEndMarkAndSweepImpl(fromExplicit)
+			gcScheduleFinalizers()
 			return
+		} else {
+			rtAtomicStoreSeq32(&gcInProgress, 0)
 		}
-		if gcPoolCleanup != nil && syncPinDepth == 0 {
-			gcInProgress = 1
-			prevCtx := gTLS.closureCtx
-			gcPoolCleanup()
-			gTLS.closureCtx = prevCtx
-			gcInProgress = 0
-		}
-		rtGCBeginMark()
-		rtGCEndMarkAndSweepImpl(fromExplicit)
-		gcScheduleFinalizers()
-		return
 	}
 
 	// Multi-M cooperative STW: race atomically to become the sole collector.

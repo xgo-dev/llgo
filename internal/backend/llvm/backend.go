@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -46,10 +49,17 @@ type Backend struct {
 	clangVersion string
 	clangMajor   int
 	clangIsApple bool
+	clangID      clangStatIdentity
+	clangIDValid bool
 	extraArgs    []string
 	tempDir      string
 	fingerprint  [32]byte
 	closed       atomic.Bool
+
+	cc1Mu      sync.Mutex
+	cc1Cache   map[string]cc1Template
+	cc1Probing map[string]bool
+	probeWG    sync.WaitGroup
 }
 
 var (
@@ -70,8 +80,11 @@ func New(cfg Config) (*Backend, error) {
 	clangVersion := "none"
 	var clangMajor int
 	var clangIsApple bool
+	var clangID clangStatIdentity
+	var clangIDValid bool
+	var cachedCC1 map[string]cc1Template
 	if clangPath != "" {
-		clangVersion = probeClangVersion(clangPath)
+		clangVersion, clangID, clangIDValid, cachedCC1 = resolveClangProbeInfo(clangPath)
 		clangMajor, clangIsApple = parseClangMajorVersion(clangVersion)
 	}
 
@@ -81,9 +94,12 @@ func New(cfg Config) (*Backend, error) {
 		clangVersion: clangVersion,
 		clangMajor:   clangMajor,
 		clangIsApple: clangIsApple,
+		clangID:      clangID,
+		clangIDValid: clangIDValid,
 		extraArgs:    extra,
 		tempDir:      cfg.TempDir,
 		fingerprint:  computeFingerprint(clangVersion, extra),
+		cc1Cache:     cachedCC1,
 	}
 	return b, nil
 }
@@ -188,6 +204,172 @@ func parseClangMajorVersion(verLine string) (major int, isApple bool) {
 		return 0, isApple
 	}
 	return n, isApple
+}
+
+const (
+	clangProbeCacheName    = "clang-probe-v1.json"
+	minCacheableClangBytes = 64 * 1024 // Skip tiny wrapper scripts in tests/dev
+)
+
+type clangStatIdentity struct {
+	ClangPath   string `json:"clang_path"`
+	RealPath    string `json:"real_path"`
+	Size        int64  `json:"size"`
+	ModTimeNano int64  `json:"mtime_ns"`
+	LinkModNano int64  `json:"link_mtime_ns,omitempty"`
+}
+
+type cc1Template struct {
+	Exe         string   `json:"exe"`
+	Args        []string `json:"args"`
+	OutIdx      int      `json:"out_idx"`
+	DebugDirIdx int      `json:"debug_dir_idx"`
+	CovDirIdx   int      `json:"cov_dir_idx"`
+	Valid       bool     `json:"valid"`
+}
+
+type clangProbeRecord struct {
+	Identity clangStatIdentity      `json:"id"`
+	Version  string                 `json:"version"`
+	CC1      map[string]cc1Template `json:"cc1,omitempty"`
+}
+
+var (
+	memClangProbeMu sync.RWMutex
+	memClangProbes  = make(map[clangStatIdentity]clangProbeRecord)
+)
+
+func statClangIdentity(clangPath string) (clangStatIdentity, bool) {
+	linfo, err := os.Lstat(clangPath)
+	if err != nil {
+		return clangStatIdentity{}, false
+	}
+	realPath, err := filepath.EvalSymlinks(clangPath)
+	if err != nil {
+		realPath = clangPath
+	}
+	rinfo, err := os.Stat(realPath)
+	if err != nil || !rinfo.Mode().IsRegular() || rinfo.Size() < minCacheableClangBytes {
+		return clangStatIdentity{}, false
+	}
+	id := clangStatIdentity{
+		ClangPath:   clangPath,
+		RealPath:    realPath,
+		Size:        rinfo.Size(),
+		ModTimeNano: rinfo.ModTime().UnixNano(),
+	}
+	if realPath != clangPath {
+		id.LinkModNano = linfo.ModTime().UnixNano()
+	}
+	return id, true
+}
+
+func clangProbeCachePath() string {
+	if dir := strings.TrimSpace(os.Getenv("LLGO_CACHE")); dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return filepath.Join(dir, clangProbeCacheName)
+		}
+		return ""
+	}
+	ucd, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(ucd) == "" {
+		return ""
+	}
+	dir := filepath.Join(ucd, "llgo-newgen-cache")
+	if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		return filepath.Join(dir, clangProbeCacheName)
+	}
+	return ""
+}
+
+func loadDiskClangProbe(id clangStatIdentity) (clangProbeRecord, bool) {
+	p := clangProbeCachePath()
+	if p == "" {
+		return clangProbeRecord{}, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return clangProbeRecord{}, false
+	}
+	var rec clangProbeRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Identity != id || rec.Version == "" || rec.Version == "unknown" {
+		return clangProbeRecord{}, false
+	}
+	return rec, true
+}
+
+func saveDiskClangProbe(rec clangProbeRecord) {
+	p := clangProbeCachePath()
+	if p == "" || rec.Version == "" || rec.Version == "unknown" {
+		return
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".llgo-probe-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func cloneCC1Map(src map[string]cc1Template) map[string]cc1Template {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]cc1Template, len(src))
+	for k, v := range src {
+		v.Args = slices.Clone(v.Args)
+		dst[k] = v
+	}
+	return dst
+}
+
+func resolveClangProbeInfo(clangPath string) (string, clangStatIdentity, bool, map[string]cc1Template) {
+	id, ok := statClangIdentity(clangPath)
+	if !ok {
+		return probeClangVersion(clangPath), clangStatIdentity{}, false, nil
+	}
+	memClangProbeMu.RLock()
+	if rec, hit := memClangProbes[id]; hit {
+		memClangProbeMu.RUnlock()
+		return rec.Version, id, true, cloneCC1Map(rec.CC1)
+	}
+	memClangProbeMu.RUnlock()
+
+	if rec, hit := loadDiskClangProbe(id); hit {
+		memClangProbeMu.Lock()
+		memClangProbes[id] = clangProbeRecord{
+			Identity: rec.Identity,
+			Version:  rec.Version,
+			CC1:      cloneCC1Map(rec.CC1),
+		}
+		memClangProbeMu.Unlock()
+		return rec.Version, id, true, cloneCC1Map(rec.CC1)
+	}
+
+	ver := probeClangVersion(clangPath)
+	if ver != "" && ver != "unknown" {
+		rec := clangProbeRecord{Identity: id, Version: ver}
+		memClangProbeMu.Lock()
+		memClangProbes[id] = rec
+		memClangProbeMu.Unlock()
+		saveDiskClangProbe(rec)
+	}
+	return ver, id, true, nil
 }
 
 func probeClangVersion(clangPath string) string {
@@ -335,7 +517,10 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 // Close releases backend resources. Subsequent CompileCGU/CompileIR calls return an error.
 func (b *Backend) Close() error {
 	if b != nil {
+		b.cc1Mu.Lock()
 		b.closed.Store(true)
+		b.cc1Mu.Unlock()
+		b.probeWG.Wait()
 	}
 	return nil
 }

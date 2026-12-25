@@ -11,7 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
+func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCRT WindowsCRT) *Plan {
 	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "lld-link"), platformWindows)
 	direct := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.LibDirs))
 	direct = append(direct, "/OUT:"+cfg.Output)
@@ -20,6 +20,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	if isSharedMode(cfg.BuildMode) {
 		direct = append(direct, "/DLL")
+	} else if cfg.BuildMode == BuildModeExe && crt == CRTNone && !hasWindowsEntryFlag(cfg) {
+		// Windows CRTNone omits MSVC CRT startup (mainCRTStartup), so lld-link
+		// requires an explicit entry point. Default to /ENTRY:main unless the
+		// target or user already supplied a custom /ENTRY: symbol.
+		direct = append(direct, "/ENTRY:main")
 	}
 	if cfg.FastLink {
 		direct = append(direct, "/OPT:REF", "/OPT:NOICF")
@@ -51,20 +56,25 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt,
 	// while entry mainCRTStartup, _fltused, and LLVM memset/memmove intrinsics
-	// resolve from the static MSVC CRT (libcmt/libvcruntime/libucrt) unless the
-	// caller already selected a CRT library. Omit all default libs for
-	// freestanding or non-MSVC builds.
+	// resolve from the selected MSVC CRT (/MT static libcmt/libvcruntime/libucrt
+	// or /MD dynamic msvcrt/vcruntime/ucrt). Gate only the MSVC CRT libraries on
+	// crt != CRTNone so desktop Windows CRTNone keeps Win32 OS import libraries
+	// unless freestanding opt-outs (NoDefaultLibs, /NODEFAULTLIB, freestanding
+	// tag, Libc=="none", or non-MSVC triples) disable all default libraries.
 	if needsWindowsMSVCDefaultLibs(cfg) {
-		hasCRT := false
-		for _, crt := range []string{"libcmt.lib", "libcmtd.lib", "msvcrt.lib", "msvcrtd.lib"} {
-			if _, ok := seenLibs[crt]; ok {
-				hasCRT = true
-				break
-			}
-		}
 		var defaultLibs []string
-		if !hasCRT {
-			defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+		if crt != CRTNone {
+			staticLibs, dynamicLibs := classifyWindowsCRTLibs(cfg)
+			switch winCRT {
+			case WindowsCRTDynamic:
+				defaultLibs = append(defaultLibs, "msvcrt.lib", "vcruntime.lib", "ucrt.lib")
+			case WindowsCRTStatic:
+				defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+			default:
+				if len(staticLibs) == 0 && len(dynamicLibs) == 0 {
+					defaultLibs = append(defaultLibs, "libcmt.lib", "libvcruntime.lib", "libucrt.lib")
+				}
+			}
 		}
 		defaultLibs = append(defaultLibs, "kernel32.lib", "bcrypt.lib")
 		for _, sysLib := range defaultLibs {
@@ -89,9 +99,9 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	return plan
 }
 
-func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
+func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "wasm-ld"), platformWasm)
-	args := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs))
+	args := make([]string, 0, 20+len(cfg.Inputs)+len(cfg.Libs))
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
@@ -100,7 +110,11 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = append(args, "--gc-sections")
 	if isSharedMode(cfg.BuildMode) {
-		args = append(args, "--no-entry")
+		if crt == CRTSystem {
+			args = append(args, "--entry=_initialize")
+		} else {
+			args = append(args, "--no-entry")
+		}
 	}
 	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", false)
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -119,13 +133,42 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	if cfg.Target.WasmStackSize > 0 {
 		args = append(args, "-z", "stack-size="+strconv.FormatUint(cfg.Target.WasmStackSize, 10))
 	}
-	args = appendUnixInputsAndLibs(args, cfg, false)
+
+	wasiLibDir := ""
+	if crt == CRTSystem && strings.TrimSpace(tools.SDKPath) != "" {
+		wasiLibDir = wasiSysrootLibDir(cfg.Target, tools.SDKPath)
+	}
+	libDirs := cfg.LibDirs
+	if wasiLibDir != "" {
+		libDirs = append(slices.Clone(libDirs), wasiLibDir)
+	}
+	args = appendPrefixed(args, "-L", libDirs)
+	if crt == CRTSystem && wasiLibDir != "" && !hasExplicitWasiCRTInput(cfg.Inputs) {
+		crtObj := "crt1-command.o"
+		if isSharedMode(cfg.BuildMode) {
+			crtObj = "crt1-reactor.o"
+		}
+		args = append(args, path.Join(wasiLibDir, crtObj))
+	}
+	for _, in := range cfg.Inputs {
+		args = append(args, in.Path)
+	}
+	hasLibC := false
+	for _, lib := range cfg.Libs {
+		if flag := formatUnixLib(lib); flag != "" {
+			hasLibC = hasLibC || flag == "-lc"
+			args = append(args, flag)
+		}
+	}
+	if crt == CRTSystem && wasiLibDir != "" && !hasLibC {
+		args = append(args, "-lc")
+	}
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, true)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
-func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
+func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	tool, useClang := resolveEmbeddedTool(cfg, tools)
 	direct := !useClang
 	ldFlag := func(f string) string {
@@ -144,7 +187,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
-	if useClang {
+	if useClang && crt != CRTSystem {
 		args = append(args, "-nostdlib")
 	}
 	args = append(args, ldFlag("--gc-sections"))
@@ -306,6 +349,9 @@ func needsWindowsMSVCDefaultLibs(cfg Config) bool {
 	return true
 }
 
+// isWindowsNoDefaultLibFlag matches bare /NODEFAULTLIB (or -nodefaultlib,
+// -nostdlib, -nodefaultlibs), which suppresses ALL default libraries. Selective
+// /NODEFAULTLIB:<lib> forms (suppressing only one named library) do not match.
 func isWindowsNoDefaultLibFlag(flag string) bool {
 	switch strings.ToLower(strings.TrimSpace(flag)) {
 	case "/nodefaultlib", "-nodefaultlib", "-nostdlib", "-nodefaultlibs":
@@ -313,4 +359,16 @@ func isWindowsNoDefaultLibFlag(flag string) bool {
 	default:
 		return false
 	}
+}
+
+func hasWindowsEntryFlag(cfg Config) bool {
+	isEntry := func(flag string) bool {
+		low := strings.ToLower(strings.TrimSpace(flag))
+		return low == "/entry" || low == "-entry" ||
+			strings.HasPrefix(low, "/entry:") || strings.HasPrefix(low, "-entry:")
+	}
+	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, isEntry) {
+		return true
+	}
+	return slices.ContainsFunc(cfg.ExtraFlags, isEntry)
 }

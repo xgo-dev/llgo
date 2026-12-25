@@ -17,6 +17,7 @@ const (
 var (
 	gcZeroBase     uintptr
 	gcPhase        uint32
+	gcInProgress   uint32
 	gcSTWRequested uint32
 	gcSTWSeq       uint32
 )

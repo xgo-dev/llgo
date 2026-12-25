@@ -179,76 +179,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		return t, nil
 
 	case encTypeSignature:
-		variadic, err := r.readBool()
-		if err != nil {
-			return nil, err
-		}
-		hasRecv, err := r.readBool()
-		if err != nil {
-			return nil, err
-		}
-		var recv *gotypes.Var
-		if hasRecv {
-			rName, err := r.readString()
-			if err != nil {
-				return nil, err
-			}
-			rPkg, err := r.readString()
-			if err != nil {
-				return nil, err
-			}
-			rIdx, err := r.readUvarint()
-			if err != nil {
-				return nil, err
-			}
-			rt, err := re.resolve(uint32(rIdx))
-			if err != nil {
-				return nil, err
-			}
-			recv = gotypes.NewParam(token.NoPos, re.pkgFor(rPkg, ""), rName, rt)
-		}
-		recvTParams, err := re.readTypeParamsDeferConstraints(r)
-		if err != nil {
-			return nil, err
-		}
-		if len(recvTParams) > 0 && recv == nil {
-			return nil, errors.New("types: signature with receiver type params missing receiver in export data")
-		}
-		for _, tp := range recvTParams {
-			if re.boundTParams[tp] {
-				return nil, errors.New("types: duplicate receiver type parameter binding in export data")
-			}
-			re.boundTParams[tp] = true
-		}
-		tparams, err := re.readTypeParamsDeferConstraints(r)
-		if err != nil {
-			return nil, err
-		}
-		for _, tp := range tparams {
-			if re.boundTParams[tp] {
-				return nil, errors.New("types: duplicate signature type parameter binding in export data")
-			}
-			re.boundTParams[tp] = true
-		}
-		params, err := re.readTuple(r)
-		if err != nil {
-			return nil, err
-		}
-		if variadic {
-			if err := re.drainUnderlyingsAndConstraints(); err != nil {
-				return nil, err
-			}
-			if params == nil || params.Len() == 0 || !isValidVariadicLastParam(params.At(params.Len()-1).Type()) {
-				return nil, errors.New("types: invalid variadic signature in export data")
-			}
-		}
-		results, err := re.readTuple(r)
-		if err != nil {
-			return nil, err
-		}
-		t := gotypes.NewSignatureType(recv, recvTParams, tparams, params, results, variadic)
-		re.resolved[idx] = t
-		return t, nil
+		return re.decodeSignature(idx, r, 0)
 
 	case encTypeInterface:
 		nMeth, err := r.readUvarint()
@@ -272,7 +203,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if err != nil {
 				return nil, err
 			}
-			mt, err := re.resolve(uint32(mIdx))
+			mt, err := re.resolveInterfaceMethodSig(uint32(mIdx), idx)
 			if err != nil {
 				return nil, err
 			}
@@ -667,40 +598,6 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 	default:
 		return nil, fmt.Errorf("types: unknown encoded type tag %d", tag)
 	}
-}
-
-func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
-	n, err := r.readUvarint()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	if err := r.checkCount(n); err != nil {
-		return nil, err
-	}
-	vars := make([]*gotypes.Var, n)
-	for i := range n {
-		name, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		pPath, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		tIdx, err := r.readUvarint()
-		if err != nil {
-			return nil, err
-		}
-		t, err := re.resolve(uint32(tIdx))
-		if err != nil {
-			return nil, err
-		}
-		vars[i] = gotypes.NewParam(token.NoPos, re.pkgFor(pPath, ""), name, t)
-	}
-	return gotypes.NewTuple(vars...), nil
 }
 
 func (re *typeReconstructor) drainNamedUnderlyings() error {

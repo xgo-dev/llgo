@@ -430,6 +430,7 @@ func (fl *funcLowerer) run() error {
 				return err
 			}
 			fl.stampLoweredLoc(beforeVals, v)
+			fl.postLowerValue(gb, vi, v, beforeVals)
 			// Derive GC safepoints from the canonical goir.IsLocalSafepointValue
 			// classifier so Stage 6 lowering cannot silently drift out of sync.
 			if goir.IsLocalSafepointValue(v) {

@@ -304,26 +304,32 @@ func TestCallersAndEHDwarfReviewFixes(t *testing.T) {
 }
 
 // TestCompilerEmittedPanicSymbolsRegisteredInABIContract verifies that every
-// runtime.panic* symbol emitted by Stage 6 (internal/lower) is registered in
-// overlay.CompilerABISymbols() and present in both native and freestanding overlays.
+// runtime.panic* / runtime.rtPanic* symbol emitted by Stage 6 (internal/lower
+// and internal/lower/reflectdata) is registered in overlay.CompilerABISymbols()
+// and present in both native and freestanding overlays.
 func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
-	lowerDir := filepath.Join("..", "..", "lower")
-	entries, err := os.ReadDir(lowerDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", lowerDir, err)
+	dirs := []string{
+		filepath.Join("..", "..", "lower"),
+		filepath.Join("..", "..", "lower", "reflectdata"),
 	}
-	re := regexp.MustCompile(`"runtime\.(panic[A-Za-z0-9_]*)"`)
+	re := regexp.MustCompile(`"runtime\.((?:panic|rtPanic)[A-Za-z0-9_]*)"`)
 	emitted := make(map[string]bool)
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
-			continue
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
 		}
-		data, rerr := os.ReadFile(filepath.Join(lowerDir, ent.Name()))
-		if rerr != nil {
-			t.Fatalf("ReadFile(%s): %v", ent.Name(), rerr)
-		}
-		for _, m := range re.FindAllStringSubmatch(string(data), -1) {
-			emitted[m[1]] = true
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			data, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if rerr != nil {
+				t.Fatalf("ReadFile(%s): %v", ent.Name(), rerr)
+			}
+			for _, m := range re.FindAllStringSubmatch(string(data), -1) {
+				emitted[m[1]] = true
+			}
 		}
 	}
 	if len(emitted) == 0 {
@@ -343,6 +349,49 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 	slices.Sort(missing)
 	if len(missing) > 0 {
 		t.Fatalf("compiler-emitted panic symbols missing from CompilerABISymbols(): %v", missing)
+	}
+
+	// Verify rtEmptyIfaceType in iface.go embeds full rtABIInterfaceType (not
+	// bare rtABIType) so rtTypePkgPath / rtTypeUncommon are always memory-safe.
+	ifaceBytes, err := os.ReadFile(filepath.Join("_files", "runtime", "iface.go"))
+	if err != nil {
+		t.Fatalf("ReadFile(iface.go): %v", err)
+	}
+	fset := token.NewFileSet()
+	af, err := parser.ParseFile(fset, "iface.go", ifaceBytes, 0)
+	if err != nil {
+		t.Fatalf("ParseFile(iface.go): %v", err)
+	}
+	foundEmptyIface := false
+	for _, d := range af.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "rtEmptyIfaceType" {
+					continue
+				}
+				foundEmptyIface = true
+				cl, ok := vs.Values[i].(*ast.CompositeLit)
+				st, ok2 := cl.Type.(*ast.StructType)
+				if !ok || !ok2 || len(st.Fields.List) == 0 {
+					t.Fatal("rtEmptyIfaceType must be a struct literal")
+				}
+				id, ok := st.Fields.List[0].Type.(*ast.Ident)
+				if !ok || id.Name != "rtABIInterfaceType" {
+					t.Fatalf("rtEmptyIfaceType first field must be rtABIInterfaceType, got %T", st.Fields.List[0].Type)
+				}
+			}
+		}
+	}
+	if !foundEmptyIface {
+		t.Fatal("missing rtEmptyIfaceType declaration in iface.go")
 	}
 }
 

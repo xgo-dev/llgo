@@ -134,10 +134,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	type shadowJob struct {
-		fnIdx int
-		fn    goir.Func
-		meta  *funcLowerMeta
-		caps  gc.GCModeCaps
+		fnIdx       int
+		fn          goir.Func
+		meta        *funcLowerMeta
+		caps        gc.GCModeCaps
+		restoreLPad bool
 	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
 	for fi := range pkg.NumFuncs() {
@@ -166,7 +167,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
-			shadowJobs = append(shadowJobs, shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps})
+			restoreLPad := opts.GCCaps.NeedsShadowRoots && fn.Interrupt() == ""
+			shadowJobs = append(shadowJobs, shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: restoreLPad})
 		}
 	}
 
@@ -183,7 +185,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 	runShadowJob := func(job shadowJob, cache *ssa.Cache) error {
 		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
-		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, cache, prePaths); err != nil {
+		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, prePaths); err != nil {
 			return err
 		}
 		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
@@ -292,7 +294,7 @@ func isNoReturnTrapSym(sym string) bool {
 
 func isColdCheckSym(sym string) bool {
 	switch sym {
-	case "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds":
+	case "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.rtPanicWrap":
 		return true
 	}
 	return false
@@ -479,18 +481,20 @@ func applyShadowAndTLS(
 	tl *typeLowerer,
 	meta *funcLowerMeta,
 	caps gc.GCModeCaps,
+	restoreLPad bool,
 	cache *ssa.Cache,
 	prePaths map[goir.TypeID][][]int,
 ) error {
 	var typePaths map[goir.TypeID][][]int
 	in := gcshadow.Input{
-		RootInput:       meta.rootInput,
-		TLSCalls:        meta.tlsCalls,
-		StackRanges:     meta.stackRanges,
-		HasDefer:        meta.hasDefer,
-		EHSlot:          meta.ehSlot,
-		DeferDrainBlk:   meta.deferDrainBlk,
-		DeferDrainExPhi: meta.deferDrainExPhi,
+		RootInput:              meta.rootInput,
+		TLSCalls:               meta.tlsCalls,
+		StackRanges:            meta.stackRanges,
+		HasDefer:               meta.hasDefer,
+		RestoreShadowTopOnLPad: restoreLPad,
+		EHSlot:                 meta.ehSlot,
+		DeferDrainBlk:          meta.deferDrainBlk,
+		DeferDrainExPhi:        meta.deferDrainExPhi,
 		ExtractPaths: func(val ssa.ValueID) [][]int {
 			goTID, ok := meta.rootType[val]
 			if !ok {

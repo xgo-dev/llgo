@@ -183,18 +183,19 @@ const (
 	KindLLGoInternalGLS // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib only)
 
 	// Standard Go directives honored by LLGo
-	KindGoLinkname        // //go:linkname local [target] (C./stdcall./py./llvm./llgo.*/llgointernal.*)
-	KindGoExport          // //export <name>
-	KindGoWasmExport      // //go:wasmexport <name>
-	KindGoWasmImport      // //go:wasmimport <module> <name>
-	KindGoEmbed           // //go:embed <pattern...>
-	KindGoNoInline        // //go:noinline
-	KindGoNoEscape        // //go:noescape
-	KindGoNoSplit         // //go:nosplit
-	KindGoUintptrEscapes  // //go:uintptrescapes
-	KindGoCgoImportDyn    // //go:cgo_import_dynamic
-	KindGoCgoImportStatic // //go:cgo_import_static
-	KindGoCgoLDFlag       // //go:cgo_ldflag
+	KindGoLinkname         // //go:linkname local [target] (C./stdcall./py./llvm./llgo.*/llgointernal.*)
+	KindGoExport           // //export <name>
+	KindGoWasmExport       // //go:wasmexport <name>
+	KindGoWasmImport       // //go:wasmimport <module> <name>
+	KindGoEmbed            // //go:embed <pattern...>
+	KindGoNoInline         // //go:noinline
+	KindGoNoEscape         // //go:noescape
+	KindGoNoSplit          // //go:nosplit
+	KindGoUintptrEscapes   // //go:uintptrescapes
+	KindGoUintptrKeepAlive // //go:uintptrkeepalive
+	KindGoCgoImportDyn     // //go:cgo_import_dynamic
+	KindGoCgoImportStatic  // //go:cgo_import_static
+	KindGoCgoLDFlag        // //go:cgo_ldflag
 
 	// Explicitly retired legacy directives (emit migration diag naming the #3337 replacement)
 	KindDeprecated // //llgo:export, //llgo:skip, //llgo:skipall, //llgo:env, //llgo:type, LLGoPackage, LLGoFiles

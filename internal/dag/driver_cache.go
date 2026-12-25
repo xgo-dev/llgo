@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v42"
-	diskFrontendCacheVersion = 18
+	driverConfigRevision     = "llgo-driver-v44"
+	diskFrontendCacheVersion = 19
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
@@ -336,6 +336,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	writeLenStr(h, spec.CPU)
 	writeLenStr(h, spec.Features)
 	writeLenStr(h, spec.TargetABI)
+	writeLenStr(h, effectiveRelocationModel(spec, cfg.Mode))
 	writeLenStr(h, gcName)
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
@@ -519,7 +520,7 @@ func loadDiskL2Summary(dc *DiskCache, l2Key [32]byte) ([]byte, bool) {
 	if dc == nil {
 		return nil, false
 	}
-	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2sum-v2", l2Key))
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2sum-v3", l2Key))
 	if err != nil || !hit {
 		return nil, false
 	}
@@ -534,7 +535,7 @@ func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) {
 	if dc == nil || len(raw) == 0 {
 		return
 	}
-	key := deriveDiskKey("llgo-disk-l2sum-v2", l2Key)
+	key := deriveDiskKey("llgo-disk-l2sum-v3", l2Key)
 	if dc.Has(key) {
 		return
 	}

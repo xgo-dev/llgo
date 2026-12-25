@@ -8,6 +8,7 @@ import (
 
 // rewriteFile performs a scope-aware, bottom-up rewrite pass over a cloned AST file.
 func (c *pkgContext) rewriteFile(fileIdx int, f *ast.File) {
+	c.curFileIdx = fileIdx
 	sc := newFileScope(c, c.fileImports[fileIdx])
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
@@ -483,12 +484,14 @@ func (c *pkgContext) rewriteExpr(expr ast.Expr, sc *scope, callCtx callSiteConte
 		// Try specializing this call before recursing into e.Fun.
 		if c.canRewriteMore() {
 			if repl, ok := c.tryRewriteCall(e, sc, callCtx); ok {
+				finalRepl := repl
 				if needsParen {
 					if _, isBin := repl.(*ast.BinaryExpr); isBin {
-						return &ast.ParenExpr{X: repl}
+						finalRepl = &ast.ParenExpr{X: repl}
 					}
 				}
-				return repl
+				c.recordExprEdit(e, finalRepl)
+				return finalRepl
 			}
 		}
 		e.Fun = c.rewriteExpr(e.Fun, sc, callCtxExpr, true)

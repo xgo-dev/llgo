@@ -12,8 +12,8 @@ import (
 
 // Default thresholds for deterministic hybrid CGU sharding (Proposal 07 section 4).
 const (
-	DefaultTargetShardWeight = 32768 // Combined NumValues + NumBlocks target per shard
-	DefaultSoloFuncWeight    = 65536 // Single-unit weight threshold for dedicated solo shard
+	DefaultTargetShardWeight = 32768 // Combined weighted codegen cost threshold per shard
+	DefaultSoloFuncWeight    = 5632  // Single-unit weighted cost threshold for dedicated solo shard
 	DefaultMaxShards         = 8     // Maximum hash-bucket shards (excluding data & solo shards)
 	DefaultMinFuncsToShard   = 48    // Small-package bypass when no oversized solo unit exists
 )
@@ -42,36 +42,6 @@ func (o ShardOptions) normalize() ShardOptions {
 		o.MinFuncsToShard = DefaultMinFuncsToShard
 	}
 	return o
-}
-
-// FuncWeight returns the deterministic compilation-cost weight of f measured in
-// SSA values plus basic blocks (at least 1 for defined functions, 0 for decls).
-func FuncWeight(f *Func) int {
-	if f == nil || f.NumBlocks() == 0 {
-		return 0
-	}
-	w := f.NumValues() + f.NumBlocks()
-	if w < 1 {
-		return 1
-	}
-	return w
-}
-
-// ShardWeight returns the combined deterministic codegen weight of all defined
-// functions and static global payloads in cgu (used by dag.Scheduler to assign
-// critical-path EstBytes so solo huge-function shards start earliest).
-func ShardWeight(cgu *CGU) int {
-	if cgu == nil {
-		return 0
-	}
-	total := 0
-	for _, f := range cgu.Funcs {
-		total += FuncWeight(f)
-	}
-	for i := range cgu.Globals {
-		total += 1 + len(cgu.Globals[i].Data)/64
-	}
-	return total
 }
 
 type shardUnit struct {
@@ -208,16 +178,16 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 
 	if len(ordinaryUnits) > 0 {
-		nRealOrdinary := 0
-		for _, u := range ordinaryUnits {
+		nRealUnits := 0
+		for _, u := range units {
 			if !strings.HasPrefix(u.baseSym, "rtti.") {
-				nRealOrdinary++
+				nRealUnits++
 			}
 		}
-		if nRealOrdinary == 0 {
-			nRealOrdinary = len(ordinaryUnits)
+		if nRealUnits == 0 {
+			nRealUnits = len(units)
 		}
-		k := chooseBucketCount(nRealOrdinary, opts)
+		k := chooseBucketCount(nRealUnits, opts)
 		bucketFuncs := make([][]*Func, k)
 		bucketWeights := make([]int, k)
 		for _, u := range ordinaryUnits {
@@ -403,8 +373,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 
 	// 6. Materialize, verify, and hash each standalone shard CGU.
-	out := make([]*CGU, len(shards))
-	for sIdx := range shards {
+	out, err := materializeShards(len(shards), func(sIdx int) (*CGU, error) {
 		rs := &shards[sIdx]
 		sc := NewCGU(rs.id, cgu.AddrSize)
 		tr := &typeRemapper{
@@ -553,35 +522,13 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
 		}
 		sc.Hash = sc.ComputeHash()
-		out[sIdx] = sc
+		return sc, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return out, nil
-}
-
-// chooseBucketCount picks a bucket count K that depends strictly on coarse
-// power-of-2 tiers of ordinary unit count (never on instruction counts) so
-// editing function bodies never changes K or reshuffles hash buckets.
-func chooseBucketCount(nOrdinary int, opts ShardOptions) int {
-	if opts.FixedBuckets > 0 {
-		return min(opts.FixedBuckets, opts.MaxShards)
-	}
-	var k int
-	switch {
-	case nOrdinary < 128:
-		k = 2
-	case nOrdinary < 384:
-		k = 4
-	default:
-		k = 8
-	}
-	if k > opts.MaxShards {
-		k = opts.MaxShards
-	}
-	if k < 1 {
-		k = 1
-	}
-	return k
 }
 
 func isShardReplicatedGlobal(g *Global) bool {

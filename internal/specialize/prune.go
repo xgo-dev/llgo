@@ -1,7 +1,6 @@
 package specialize
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -299,7 +298,7 @@ func pruneFileImports(c *pkgContext, rewrittenTargets map[string]bool) (prunedIm
 		}
 
 		if len(deadSpecs) > 0 {
-			removeImportSpecsFromFile(f, deadSpecs)
+			removeImportSpecsFromFile(c, i, f, deadSpecs)
 		}
 	}
 
@@ -312,7 +311,7 @@ func pruneFileImports(c *pkgContext, rewrittenTargets map[string]bool) (prunedIm
 	return prunedImports, remainingPkgImports
 }
 
-func removeImportSpecsFromFile(f *ast.File, deadSpecs map[*ast.ImportSpec]bool) {
+func removeImportSpecsFromFile(c *pkgContext, fileIdx int, f *ast.File, deadSpecs map[*ast.ImportSpec]bool) {
 	dropComments := make(map[*ast.CommentGroup]bool)
 	for sp := range deadSpecs {
 		if sp.Doc != nil {
@@ -346,10 +345,42 @@ func removeImportSpecsFromFile(f *ast.File, deadSpecs map[*ast.ImportSpec]bool) 
 			keptSpecs = append(keptSpecs, spec)
 		}
 		if len(keptSpecs) == 0 {
+			startPos := gd.Pos()
 			if gd.Doc != nil && gd.Doc != f.Doc {
 				dropComments[gd.Doc] = true
+				startPos = gd.Doc.Pos()
+			}
+			endPos := gd.End()
+			if gd.Rparen == token.NoPos && len(gd.Specs) == 1 {
+				if ispec, ok := gd.Specs[0].(*ast.ImportSpec); ok && ispec.Comment != nil && ispec.Comment.End() > endPos {
+					endPos = ispec.Comment.End()
+				}
+			}
+			if c != nil && c.fset != nil {
+				sOff := c.fset.Position(startPos).Offset
+				eOff := c.fset.Position(endPos).Offset
+				c.recordSourceEdit(fileIdx, sOff, eOff, "")
 			}
 			continue
+		}
+		if c != nil && c.fset != nil {
+			for _, spec := range gd.Specs {
+				ispec, ok := spec.(*ast.ImportSpec)
+				if !ok || !deadSpecs[ispec] {
+					continue
+				}
+				startPos := ispec.Pos()
+				if ispec.Doc != nil {
+					startPos = ispec.Doc.Pos()
+				}
+				endPos := ispec.End()
+				if ispec.Comment != nil && ispec.Comment.End() > endPos {
+					endPos = ispec.Comment.End()
+				}
+				sOff := c.fset.Position(startPos).Offset
+				eOff := c.fset.Position(endPos).Offset
+				c.recordSourceEdit(fileIdx, sOff, eOff, "")
+			}
 		}
 		gd.Specs = keptSpecs
 		newDecls = append(newDecls, gd)
@@ -392,7 +423,7 @@ func chooseHelperPath(dir string, filePaths []string, root *packages.GraphNode) 
 	}
 }
 
-func synthesizeHelperFile(fset *token.FileSet, pkgName, helperPath string, helpers *helperSet) (*ast.File, error) {
+func synthesizeHelperFile(fset *token.FileSet, pkgName, helperPath string, helpers *helperSet) (*ast.File, []byte, error) {
 	if pkgName == "" {
 		pkgName = "main"
 	}
@@ -418,26 +449,13 @@ func synthesizeHelperFile(fset *token.FileSet, pkgName, helperPath string, helpe
 	}
 	formatted, err := format.Source([]byte(b.String()))
 	if err != nil {
-		return nil, fmt.Errorf("format generated helpers: %w", err)
+		return nil, nil, fmt.Errorf("format generated helpers: %w", err)
 	}
-	return parser.ParseFile(fset, helperPath, formatted, parser.ParseComments)
-}
-
-func formatFilesToOverlays(fset *token.FileSet, files []*ast.File, filePaths []string) (map[string][]byte, error) {
-	overlays := make(map[string][]byte, len(files))
-	var buf bytes.Buffer
-	for i, f := range files {
-		buf.Reset()
-		if err := format.Node(&buf, fset, f); err != nil {
-			return nil, fmt.Errorf("specialize: format %s: %w", filePaths[i], err)
-		}
-		formatted, err := format.Source(buf.Bytes())
-		if err != nil {
-			return nil, fmt.Errorf("specialize: gofmt %s: %w", filePaths[i], err)
-		}
-		overlays[filePaths[i]] = formatted
+	parsed, err := parser.ParseFile(fset, helperPath, formatted, parser.ParseComments)
+	if err != nil {
+		return nil, nil, err
 	}
-	return overlays, nil
+	return parsed, formatted, nil
 }
 
 func findPkgNodeID(g *packages.Graph, pkgPath string) string {
