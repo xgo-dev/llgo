@@ -1,7 +1,6 @@
 package dag
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -179,6 +178,23 @@ func shouldUseMinimalDirectMain(
 	return reachableSummariesHaveZeroRuntimeInit(prepared, diskCache)
 }
 
+// decodeDiskL2Summary loads and decodes a disk-cached binary L2 RawSummary.
+// It returns (nil, false, nil) on cache miss and (nil, true, err) on decode failure.
+func decodeDiskL2Summary(dc *DiskCache, l2Key [32]byte) (*goir.RawSummary, bool, error) {
+	raw, ok := loadDiskL2Summary(dc, l2Key)
+	if !ok || len(raw) == 0 {
+		return nil, false, nil
+	}
+	decoded, err := goir.DecodeRawSummary(raw)
+	if err != nil {
+		return nil, true, err
+	}
+	return decoded, true, nil
+}
+
+// loadL2RawSummary returns a read-only *goir.RawSummary for l2, checking the
+// in-memory GoIR package snapshot, cached l2.rawSummary, and disk cache in
+// order. The returned pointer may alias l2.rawSummary and must not be mutated.
 func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 	if l2 == nil {
 		return nil
@@ -189,20 +205,17 @@ func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 		}
 	}
 	l2.pkgMu.Lock()
-	raw := l2.rawSummaryBytes
+	rs := l2.rawSummary
 	l2Key := l2.l2Key
 	l2.pkgMu.Unlock()
-	if len(raw) == 0 && diskCache != nil {
-		raw, _ = loadDiskL2Summary(diskCache, l2Key)
+	if rs != nil {
+		return rs
 	}
-	if len(raw) == 0 {
+	decoded, ok, err := decodeDiskL2Summary(diskCache, l2Key)
+	if !ok || err != nil {
 		return nil
 	}
-	var rs goir.RawSummary
-	if err := json.Unmarshal(raw, &rs); err != nil {
-		return nil
-	}
-	return &rs
+	return decoded
 }
 
 func reachableSummariesHaveZeroRuntimeInit(prepared *preparedBuild, diskCache *DiskCache) bool {
