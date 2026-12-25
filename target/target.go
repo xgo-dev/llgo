@@ -83,6 +83,8 @@ type Spec struct {
 	GC                 string // precise | linear | tiny | nogc | bdwgc | arena
 	Scheduler          string // stackless | stackful | pthread
 	Libc               string
+	CRTMode            string // auto | system | none | host-owned
+	WindowsCRT         string // auto | static | dynamic
 	RTLib              string
 	Linker             string
 	LinkerScript       string
@@ -206,6 +208,8 @@ type JSONTargetSpec struct {
 	GC                 string    `json:"gc,omitempty"`
 	Scheduler          string    `json:"scheduler,omitempty"`
 	Libc               string    `json:"libc,omitempty"`
+	CRTMode            string    `json:"crt-mode,omitempty"`
+	WindowsCRT         string    `json:"windows-crt,omitempty"`
 	RTLib              string    `json:"rtlib,omitempty"`
 	Linker             string    `json:"linker,omitempty"`
 	LinkerScript       string    `json:"linkerscript,omitempty"`
@@ -293,6 +297,12 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 	}
 	if j.Libc != "" {
 		dst.Libc = j.Libc
+	}
+	if j.CRTMode != "" {
+		dst.CRTMode = j.CRTMode
+	}
+	if j.WindowsCRT != "" {
+		dst.WindowsCRT = j.WindowsCRT
 	}
 	if j.RTLib != "" {
 		dst.RTLib = j.RTLib

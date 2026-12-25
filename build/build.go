@@ -90,6 +90,8 @@ type Config struct {
 	Toolchain  *toolchain.Set
 	Driver     Driver // Explicit in-process driver or ExecDriver(llgoBin)
 	Mode       BuildMode
+	CRTMode    CRTMode // auto | system | none | host-owned
+	WindowsCRT string  // "" / auto | static (/MT) | dynamic (/MD)
 	OptLevel   OptLevel
 	LTO        string // off | thin | full
 	CoroMode   string // stackless | stackful | pthread
