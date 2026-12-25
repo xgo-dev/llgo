@@ -7,7 +7,6 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower/cabi"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -130,7 +129,13 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 	case goir.OpFuncAddr:
 		sym := v.SymName()
 		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !strings.HasSuffix(sym, "$resume") {
-			sym = fl.pl.internFuncVal(sym)
+			if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
+				if callee.IsDefined() {
+					sym = fl.pl.internFuncVal(sym + "$go")
+				}
+			} else {
+				sym = fl.pl.internFuncVal(sym)
+			}
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
 		fl.valMap[v.ID()] = lid
@@ -563,7 +568,16 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.valMap[v.ID()] = src
 			return nil
 		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, physT, v.AuxInt(), "", src)
+		physFieldIdx := v.AuxInt()
+		if srcGoT.Kind() == goir.TypeStruct {
+			if _, err := fl.tl.lowerMemType(srcGoT.ID()); err != nil {
+				return err
+			}
+			if physMap := fl.tl.tm.StructPhysFieldIndices(srcGoT.ID()); idx >= 0 && idx < len(physMap) {
+				physFieldIdx = int64(physMap[idx])
+			}
+		}
+		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, physT, physFieldIdx, "", src)
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
@@ -636,14 +650,8 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerCallIndirect(v)
 
 	case goir.OpForeignCall:
-		sym := v.SymName()
-		cc := directive.CallConvCdecl
-		if strings.HasPrefix(sym, "stdcall.") {
-			cc = directive.CallConvStdcall
-		} else if callee := fl.pl.pkg.Func(cabi.StripCPrefix(sym)); callee.Valid() && callee.Sig().IsNativeFunc() {
-			cc = callee.Sig().CallConv()
-		}
-		return fl.lowerCCall(v, sym, cc)
+		_, _, rawSym, cc, _, _ := fl.resolveCCallSite(v)
+		return fl.lowerCCall(v, rawSym, cc)
 
 	case goir.OpPyCall:
 		return fl.lowerCCall(v, v.SymName(), directive.CallConvCdecl)

@@ -161,6 +161,20 @@ func (m *Mapper) InternArrayType(elem lir.TypeID, n int64) lir.TypeID {
 
 // InternStructType returns a deduplicated physical LIR struct type.
 func (m *Mapper) InternStructType(size, align int64, packed bool, fields ...lir.TypeID) lir.TypeID {
+	return m.InternStructTypeWithPadding(size, align, packed, fields, nil)
+}
+
+// InternStructTypeWithPadding returns a deduplicated physical LIR struct type,
+// preserving artificial padding flags so materialized `[N x i8]` padding is
+// never merged with real user `[N]byte` fields.
+func (m *Mapper) InternStructTypeWithPadding(size, align int64, packed bool, fields []lir.TypeID, padFields []bool) lir.TypeID {
+	hasPad := false
+	for _, isPad := range padFields {
+		if isPad {
+			hasPad = true
+			break
+		}
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%d:%d:%v:", size, align, packed)
 	for i, fid := range fields {
@@ -168,14 +182,35 @@ func (m *Mapper) InternStructType(size, align int64, packed bool, fields ...lir.
 			sb.WriteByte(',')
 		}
 		fmt.Fprintf(&sb, "%d", fid)
+		if hasPad && i < len(padFields) && padFields[i] {
+			sb.WriteByte('P')
+		}
 	}
 	key := sb.String()
 	if id, ok := m.structCache[key]; ok {
 		return id
 	}
-	id := m.CGU.AddStructType(size, align, packed, fields...)
+	var id lir.TypeID
+	if hasPad {
+		id = m.CGU.AddStructTypeWithPadding(size, align, packed, fields, padFields)
+	} else {
+		id = m.CGU.AddStructType(size, align, packed, fields...)
+	}
 	m.structCache[key] = id
 	return id
+}
+
+// IntSignForGoIR maps a GoIR basic integer/bool kind to its backend-agnostic
+// lir.IntSign semantic marker.
+func IntSignForGoIR(k goir.TypeKind) lir.IntSign {
+	switch k {
+	case goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64, goir.TypeInt:
+		return lir.SignSigned
+	case goir.TypeBool, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		return lir.SignUnsigned
+	default:
+		return lir.SignUnknown
+	}
 }
 
 // StructPhysFieldIndices returns the Go field index -> physical LIR struct field
@@ -324,22 +359,26 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	}
 
 	packed := make([]lir.TypeID, 0, len(fields)*2)
+	padFlags := make([]bool, 0, len(fields)*2)
 	var curOff int64
 	for i := range t.NumFields() {
 		f := t.Field(i)
 		if f.Offset > curOff {
 			packed = append(packed, m.InternArrayType(m.I8T, f.Offset-curOff))
+			padFlags = append(padFlags, true)
 			curOff = f.Offset
 		}
 		physIdx[i] = len(packed)
 		packed = append(packed, fields[i])
+		padFlags = append(padFlags, false)
 		curOff += m.CGU.Type(fields[i]).Size()
 	}
 	if t.Size() > curOff {
 		packed = append(packed, m.InternArrayType(m.I8T, t.Size()-curOff))
+		padFlags = append(padFlags, true)
 	}
 	m.structPhysFieldIdx[t.ID()] = physIdx
-	return m.InternStructType(t.Size(), align, true, packed...), nil
+	return m.InternStructTypeWithPadding(t.Size(), align, true, packed, padFlags), nil
 }
 
 // ResultLayout describes how a function's Go return tuple lowers to either
@@ -352,6 +391,7 @@ type ResultLayout struct {
 	SRetAlign        int64
 	SRetResultOffset []int64
 	Results          []lir.TypeID
+	ResultSpecs      []lir.ResultSpec
 	MultiRetStruct   lir.TypeID
 }
 
@@ -364,6 +404,7 @@ func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
 	}
 	useSRet := false
 	physRes := make([]lir.TypeID, len(resTypes))
+	resSpecs := make([]lir.ResultSpec, len(resTypes))
 	var retTupleOff int64
 	var retTupleMaxAlign int64 = 1
 	for i, rt := range resTypes {
@@ -376,6 +417,10 @@ func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
 			return ResultLayout{}, err
 		}
 		physRes[i] = physT
+		resSpecs[i] = lir.ResultSpec{
+			TypeID: physT,
+			Sign:   IntSignForGoIR(rt.Kind()),
+		}
 		pt := m.CGU.Type(physT)
 		fa := max(pt.Align(), 1)
 		retTupleMaxAlign = max(retTupleMaxAlign, fa)
@@ -399,15 +444,25 @@ func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
 		}
 		rl.SRetAlign = maxAlign
 		rl.SRetSize = max(AlignUp(off, maxAlign), 1)
+		var logicalT lir.TypeID
+		if len(resTypes) == 1 {
+			memT, err := m.LowerMemType(resTypes[0].ID())
+			if err != nil {
+				return ResultLayout{}, err
+			}
+			logicalT = memT
+		}
 		rl.SRetSpec = lir.ParamSpec{
-			TypeID:    m.PtrT,
-			Attr:      lir.ParamSRet,
-			ByValSize: rl.SRetSize,
+			TypeID:      m.PtrT,
+			LogicalType: logicalT,
+			Attr:        lir.ParamSRet,
+			ByValSize:   rl.SRetSize,
 		}
 		return rl, nil
 	}
 
 	rl.Results = physRes
+	rl.ResultSpecs = resSpecs
 	if len(physRes) >= 2 {
 		tupleSize := AlignUp(retTupleOff, retTupleMaxAlign)
 		rl.MultiRetStruct = m.InternStructType(tupleSize, retTupleMaxAlign, false, physRes...)
@@ -416,18 +471,26 @@ func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
 }
 
 // ParamSpecFor lowers one Go parameter type to its physical ParamSpec (using
-// ParamByVal for > MaxScalarAggregateBytes aggregates).
+// ParamByVal with LogicalType for > MaxScalarAggregateBytes aggregates).
 func (m *Mapper) ParamSpecFor(pt goir.Type) (lir.ParamSpec, bool, error) {
 	if IsLargeAggregate(pt) {
+		memT, err := m.LowerMemType(pt.ID())
+		if err != nil {
+			return lir.ParamSpec{}, false, err
+		}
 		return lir.ParamSpec{
-			TypeID:    m.PtrT,
-			Attr:      lir.ParamByVal,
-			ByValSize: pt.Size(),
+			TypeID:      m.PtrT,
+			LogicalType: memT,
+			Attr:        lir.ParamByVal,
+			ByValSize:   pt.Size(),
 		}, true, nil
 	}
 	physT, err := m.LowerSSAType(pt.ID())
 	if err != nil {
 		return lir.ParamSpec{}, false, err
 	}
-	return lir.ParamSpec{TypeID: physT}, false, nil
+	return lir.ParamSpec{
+		TypeID: physT,
+		Sign:   IntSignForGoIR(pt.Kind()),
+	}, false, nil
 }

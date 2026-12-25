@@ -70,10 +70,12 @@ const (
 	KindInvalid Kind = iota
 
 	// #3337 public //llgo:* directives (allowed in ScopeUser, ScopeStdPatch, ScopeRuntime)
-	KindLLGoCdecl       // //llgo:cdecl   (standalone `type T func(...)` only)
-	KindLLGoStdcall     // //llgo:stdcall (standalone `type T func(...)` only)
+	KindLLGoCdecl       // //llgo:cdecl       (standalone `type T func(...)` or exported `func`)
+	KindLLGoStdcall     // //llgo:stdcall     (standalone `type T func(...)` or exported `func`)
 	KindLLGoLink        // //llgo:link local target (pull-only, placeholder body required)
 	KindLLGoNonBlocking // //llgo:nonblocking
+	KindLLGoSection     // //llgo:section <name> (top-level func or single package-level var)
+	KindLLGoAlign       // //llgo:align <N>      (single package-level var, power-of-two bytes)
 
 	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
 	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib only)
@@ -165,6 +167,8 @@ type Directive struct {
 	WasmModule    string             // Valid for KindGoWasmImport
 	WasmName      string             // Valid for KindGoWasmImport / KindGoWasmExport
 	Patterns      []string           // Valid for KindGoEmbed
+	Section       string             // Valid for KindLLGoSection
+	Align         int32              // Valid for KindLLGoAlign
 }
 
 func (d *Directive) Prefix() Prefix { return d.prefix }

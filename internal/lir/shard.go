@@ -602,7 +602,7 @@ func (tr *typeRemapper) remap(oldID TypeID) TypeID {
 		for i, fid := range r.fields {
 			fields[i] = tr.remap(fid)
 		}
-		newID = tr.dst.AddStructType(r.size, r.align, r.packed, fields...)
+		newID = tr.dst.AddStructTypeWithPadding(r.size, r.align, r.packed, fields, r.padFields)
 	default:
 		newID = tr.dst.AddType(r.kind, r.size, r.align)
 	}
@@ -616,6 +616,9 @@ func remapFuncSig(sig FuncSig, tr *typeRemapper) FuncSig {
 		out.Params = make([]ParamSpec, len(sig.Params))
 		for i, p := range sig.Params {
 			p.TypeID = tr.remap(p.TypeID)
+			if p.LogicalType != 0 {
+				p.LogicalType = tr.remap(p.LogicalType)
+			}
 			out.Params[i] = p
 		}
 	}
@@ -623,6 +626,16 @@ func remapFuncSig(sig FuncSig, tr *typeRemapper) FuncSig {
 		out.Results = make([]TypeID, len(sig.Results))
 		for i, r := range sig.Results {
 			out.Results[i] = tr.remap(r)
+		}
+	}
+	if len(sig.ResultSpecs) > 0 {
+		out.ResultSpecs = make([]ResultSpec, len(sig.ResultSpecs))
+		for i, rs := range sig.ResultSpecs {
+			rs.TypeID = tr.remap(rs.TypeID)
+			if rs.LogicalType != 0 {
+				rs.LogicalType = tr.remap(rs.LogicalType)
+			}
+			out.ResultSpecs[i] = rs
 		}
 	}
 	return out

@@ -6,7 +6,6 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower/cabi"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -60,17 +59,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					fl.registerStackRange(slot, 0, resTypes[0])
 				}
 			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall:
-				switch v.Op() {
-				case goir.OpForeignCall:
-					if !v.HasFlag(goir.FlagNonBlock) && !cabi.IsAllowlistedNonBlockingC(v.SymName()) {
-						fl.hasBlockingC = true
-					}
-				case goir.OpCall:
-					if callee := fl.pl.pkg.Func(v.SymName()); callee.Valid() && callee.Sig().IsNativeFunc() {
-						if !v.HasFlag(goir.FlagNonBlock) && !cabi.IsAllowlistedNonBlockingC(v.SymName()) {
-							fl.hasBlockingC = true
-						}
-					}
+				isC, isIndirect, rawSym, _, _, _ := fl.resolveCCallSite(v)
+				if isC && !v.HasFlag(goir.FlagNonBlock) && (isIndirect || !isAllowlistedNonBlockingC(rawSym)) {
+					fl.hasBlockingC = true
 				}
 				resTypes := fl.dataResultTypes(v)
 				if len(resTypes) > 0 {
@@ -80,6 +71,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 					if ls.hasSRet {
 						sretSlot := allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
+						if ls.sretAlign > 1 {
+							fl.lirFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
+						}
 						fl.preSRetSlot[v.ID()] = sretSlot
 						for ri, rt := range resTypes {
 							fl.registerStackRange(sretSlot, ls.sretResultOffset[ri], rt)

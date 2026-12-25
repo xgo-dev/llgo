@@ -442,6 +442,11 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		return nil
 	}
 
+	// Go function -> native cdecl/stdcall callback function pointer trampoline.
+	if dstT.IsNativeFunc() && sk == goir.TypeFunc {
+		return fl.lowerFuncToNativeCallback(v, srcGo, srcT, dstT)
+	}
+
 	// Pointer <-> Pointer (same PhysPtr).
 	if srcPhys == fl.tl.ptrT && dstPhys == fl.tl.ptrT {
 		fl.valMap[v.ID()] = src

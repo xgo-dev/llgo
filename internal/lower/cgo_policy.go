@@ -1,8 +1,11 @@
-// Package cabi owns Stage 6 C-ABI classification, C-call safety allowlists,
-// and out-of-line CFence unwind-barrier wrapper emission.
-package cabi
+package lower
 
-import "strings"
+import (
+	"strings"
+
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
+	"github.com/xgo-dev/llgo/target"
+)
 
 // allowlistedNonBlockingC lists proven pure-leaf C functions that never block,
 // never invoke Go callbacks, and never unwind across Go frames, enabling
@@ -33,21 +36,37 @@ var noCFenceC = map[string]bool{
 	"vfork": true, "getcontext": true, "setcontext": true, "makecontext": true, "swapcontext": true,
 }
 
-// StripCPrefix removes canonical C. / stdcall. prefixes from foreign call symbols.
-func StripCPrefix(sym string) string {
+func stripCPrefix(sym string) string {
 	sym = strings.TrimPrefix(sym, "C.")
 	sym = strings.TrimPrefix(sym, "stdcall.")
 	return sym
 }
 
-// IsAllowlistedNonBlockingC reports whether sym is a proven pure-leaf C function
-// that never blocks, never re-enters Go, and never unwinds across Go frames.
-func IsAllowlistedNonBlockingC(sym string) bool {
-	return allowlistedNonBlockingC[StripCPrefix(sym)]
+func isAllowlistedNonBlockingC(sym string) bool {
+	return allowlistedNonBlockingC[stripCPrefix(sym)]
 }
 
-// IsNoCFenceC reports whether sym is a returns_twice / non-local-jump C function
-// that must never be wrapped inside an out-of-line $cfence helper.
-func IsNoCFenceC(sym string) bool {
-	return noCFenceC[StripCPrefix(sym)]
+func isNoCFenceC(sym string) bool {
+	return noCFenceC[stripCPrefix(sym)]
+}
+
+func targetUsesDwarfEH(spec *target.Spec) bool {
+	if spec == nil {
+		return true
+	}
+	if spec.UsesDwarfEH() {
+		return true
+	}
+	if targetlower.IsFreestandingOrWasm(spec) {
+		return false
+	}
+	goos := strings.ToLower(strings.TrimSpace(spec.GOOS))
+	triple := strings.ToLower(strings.TrimSpace(spec.Triple))
+	if goos == "windows" || strings.Contains(triple, "windows") || strings.Contains(triple, "mingw") {
+		return false
+	}
+	return goos == "linux" || goos == "darwin" || goos == "ios" ||
+		goos == "freebsd" || goos == "netbsd" || goos == "openbsd" ||
+		strings.Contains(triple, "linux") || strings.Contains(triple, "darwin") ||
+		strings.Contains(triple, "macosx") || strings.Contains(triple, "freebsd")
 }

@@ -4,20 +4,27 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/internal/backend/llvm/cabi"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
 type funcState struct {
-	fn              *lir.Func
-	valExpr         []string
-	isInlineVal     []bool
-	isHoistedAlloca []bool
-	isInvokeCtrl    []bool
-	lpadRawName     []string
-	hoistedAllocas  []*lir.Value
-	hasEH           bool
-	personality     string
-	tmpCounter      int
+	fn               *lir.Func
+	cabiPlan         *cabi.Plan
+	cabiCallPlans    map[int]*cabi.Plan
+	cabiAllocas      []cabiAlloca
+	invokeSplitLabel map[int]string
+	invokeSplitNorm  map[int]int
+	curBlockIdx      int
+	valExpr          []string
+	isInlineVal      []bool
+	isHoistedAlloca  []bool
+	isInvokeCtrl     []bool
+	lpadRawName      []string
+	hoistedAllocas   []*lir.Value
+	hasEH            bool
+	personality      string
+	tmpCounter       int
 }
 
 func (fs *funcState) nextTmp(prefix string) string {
@@ -26,19 +33,29 @@ func (fs *funcState) nextTmp(prefix string) string {
 }
 
 func (e *emitter) emitFunc(fn *lir.Func) error {
-	retTy, err := e.funcReturnType(fn.Spec.Sig)
+	cabiPlan, err := e.cabiPlanForFunc(fn)
 	if err != nil {
 		return err
+	}
+	var retTy, cc string
+	if cabiPlan != nil {
+		retTy = cabiPlan.Ret.LLVMRetHeader()
+		cc = cabiPlan.LLVMCallConv
+	} else {
+		retTy, err = e.funcReturnType(fn.Spec.Sig)
+		if err != nil {
+			return err
+		}
+		cc, err = llvmCallConv(fn.Spec.Sig.CallConv)
+		if err != nil {
+			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+		}
 	}
 
 	isDef := fn.NumBlocks() > 0
 	attrID := e.internFuncAttrGroup(&fn.Spec, isDef)
 
 	vis, err := llvmVisibility(fn.Spec.Vis)
-	if err != nil {
-		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
-	}
-	cc, err := llvmCallConv(fn.Spec.Sig.CallConv)
 	if err != nil {
 		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}
@@ -62,7 +79,9 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.out.WriteByte(' ')
 		e.out.WriteString(quoteSym(fn.Spec.Sym))
 		e.out.WriteByte('(')
-		if err := e.emitFuncParamList(fn.Spec.Sig, false); err != nil {
+		if cabiPlan != nil {
+			e.emitCABIParamList(cabiPlan, false)
+		} else if err := e.emitFuncParamList(fn.Spec.Sig, false); err != nil {
 			return err
 		}
 		e.out.WriteByte(')')
@@ -74,7 +93,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		return nil
 	}
 
-	fs, err := e.prepareFuncState(fn)
+	fs, err := e.prepareFuncState(fn, cabiPlan)
 	if err != nil {
 		return err
 	}
@@ -101,7 +120,9 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	e.out.WriteByte(' ')
 	e.out.WriteString(quoteSym(fn.Spec.Sym))
 	e.out.WriteByte('(')
-	if err := e.emitFuncParamList(fn.Spec.Sig, true); err != nil {
+	if cabiPlan != nil {
+		e.emitCABIParamList(cabiPlan, true)
+	} else if err := e.emitFuncParamList(fn.Spec.Sig, true); err != nil {
 		return err
 	}
 	e.out.WriteByte(')')
@@ -184,16 +205,18 @@ func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
 	return nil
 }
 
-func (e *emitter) prepareFuncState(fn *lir.Func) (*funcState, error) {
+func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcState, error) {
 	nVals := fn.NumValues()
 	fs := &funcState{
 		fn:              fn,
+		cabiPlan:        cabiPlan,
 		valExpr:         make([]string, nVals),
 		isInlineVal:     make([]bool, nVals),
 		isHoistedAlloca: make([]bool, nVals),
 		isInvokeCtrl:    make([]bool, nVals),
 		lpadRawName:     make([]string, nVals),
 	}
+	e.prepareCABIFuncHeader(fs)
 
 	bid := fn.EntryBlock()
 	for bi := 0; bi < fn.NumBlocks(); bi++ {
@@ -217,7 +240,33 @@ func (e *emitter) prepareFuncState(fn *lir.Func) (*funcState, error) {
 					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
 				}
 			case lir.OpParam:
-				fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+				if fs.cabiPlan != nil {
+					pIdx := int(v.AuxInt)
+					pp, ok := fs.cabiPlan.ParamForLIRIndex(pIdx)
+					if !ok {
+						return nil, fmt.Errorf("llvm: %s %s OpParam index %d out of range", fn.Spec.Sym, v, pIdx)
+					}
+					switch pp.Kind {
+					case cabi.PassIgnore:
+						fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+					case cabi.PassDirect:
+						fs.valExpr[idx] = "%p" + strconv.Itoa(pp.LLVMStart)
+					case cabi.PassByVal, cabi.PassIndirect:
+						if pp.IsLIRPtr {
+							fs.valExpr[idx] = "%p" + strconv.Itoa(pp.LLVMStart)
+						} else {
+							fs.valExpr[idx] = "%cabi.param." + strconv.Itoa(pIdx)
+						}
+					case cabi.PassCoerce:
+						if pp.IsLIRPtr {
+							fs.valExpr[idx] = "%cabi.parg." + strconv.Itoa(pIdx)
+						} else {
+							fs.valExpr[idx] = "%cabi.param." + strconv.Itoa(pIdx)
+						}
+					}
+				} else {
+					fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+				}
 				fs.isInlineVal[idx] = true
 			case lir.OpConstInt:
 				lit, err := formatConstInt(v.Type().Kind(), v.AuxInt)
@@ -270,6 +319,13 @@ func (e *emitter) prepareFuncState(fn *lir.Func) (*funcState, error) {
 				}
 			case lir.OpResume:
 				fs.hasEH = true
+			case lir.OpCall, lir.OpCallIndirect:
+				if v.Type().Kind() != lir.PhysVoid {
+					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				}
+				if err := e.prepareCABICallValue(fs, bi, b, v); err != nil {
+					return nil, err
+				}
 			default:
 				if v.Type().Kind() != lir.PhysVoid {
 					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
@@ -286,6 +342,7 @@ func (e *emitter) prepareFuncState(fn *lir.Func) (*funcState, error) {
 }
 
 func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
+	fs.curBlockIdx = bi
 	e.out.WriteString(blockLabel(bi))
 	e.out.WriteString(":\n")
 
@@ -300,10 +357,14 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 		}
 	}
 
-	// 2. Emit hoisted static stack allocations at top of entry block.
+	// 2. Emit hoisted static stack allocations and C ABI entry unmarshaling.
 	if bi == 0 {
 		for _, alloc := range fs.hoistedAllocas {
 			e.emitStackAlloc(fs, alloc)
+		}
+		e.emitCABIAllocas(fs)
+		if err := e.emitCABIPrologue(fs); err != nil {
+			return err
 		}
 	}
 
@@ -352,7 +413,12 @@ func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
 		e.out.WriteString("[ ")
 		e.out.WriteString(fs.valExpr[int(arg.ID)])
 		e.out.WriteString(", %")
-		e.out.WriteString(blockLabel(int(b.Pred(k))))
+		pred := int(b.Pred(k))
+		if split := fs.invokeSplitLabel[pred]; split != "" && fs.invokeSplitNorm[pred] == fs.curBlockIdx {
+			e.out.WriteString(split)
+		} else {
+			e.out.WriteString(blockLabel(pred))
+		}
 		e.out.WriteString(" ]")
 	}
 	e.out.WriteByte('\n')
@@ -457,6 +523,9 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 		}
 
 	case lir.BlockRet:
+		if fs.cabiPlan != nil {
+			return e.emitCABIRet(fs, b)
+		}
 		n := b.NumControls()
 		switch n {
 		case 0:

@@ -214,3 +214,54 @@ func TestDwarfgen32BitAndWasmTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestDwarfgenSkipsHiddenSRetAndUsesLogicalParamIndex(t *testing.T) {
+	cgu := lir.NewCGU("example.com/sretdbg", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	f32T := cgu.AddType(lir.PhysF32, 4, 4)
+	arr9T := cgu.AddArrayType(i64T, 9)
+	vec3T := cgu.AddStructType(12, 4, false, f32T, f32T, f32T)
+	s72T := cgu.AddStructType(72, 8, false, arr9T)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "example.com/sretdbg.WithSRet",
+		Sig: lir.FuncSig{
+			CallConv: lir.CCC,
+			Params: []lir.ParamSpec{
+				{TypeID: ptrT, LogicalType: s72T, Attr: lir.ParamSRet, ByValSize: 72},
+				{TypeID: vec3T},
+				{TypeID: i32T, Sign: lir.SignSigned},
+				{TypeID: ptrT, LogicalType: s72T, Attr: lir.ParamByVal, ByValSize: 72},
+			},
+		},
+	})
+	b0 := fn.AddBlock()
+	_ = fn.AddValue(b0, lir.OpParam, ptrT, 0, "sret")
+	_ = fn.AddValue(b0, lir.OpParam, vec3T, 1, "v")
+	_ = fn.AddValue(b0, lir.OpParam, i32T, 2, "n")
+	_ = fn.AddValue(b0, lir.OpParam, ptrT, 3, "big")
+	fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", Triple: "x86_64-unknown-linux-gnu"}
+	if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: spec}); err != nil {
+		t.Fatalf("dwarfgen.Emit: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	vars := cgu.Debug.Subprograms[0].Vars
+	if len(vars) != 3 {
+		t.Fatalf("expected 3 user param DebugVars (hidden sret excluded), got %+v", vars)
+	}
+	if vars[0].Name != "v" || vars[0].ArgIdx != 1 || vars[0].TypeID != vec3T {
+		t.Fatalf("vars[0] = %+v, want Name=v ArgIdx=1 TypeID=%d", vars[0], vec3T)
+	}
+	if vars[1].Name != "n" || vars[1].ArgIdx != 2 || vars[1].TypeID != i32T {
+		t.Fatalf("vars[1] = %+v, want Name=n ArgIdx=2 TypeID=%d", vars[1], i32T)
+	}
+	if vars[2].Name != "big" || vars[2].ArgIdx != 3 || vars[2].TypeID != s72T {
+		t.Fatalf("vars[2] = %+v, want Name=big ArgIdx=3 LogicalType=%d", vars[2], s72T)
+	}
+}

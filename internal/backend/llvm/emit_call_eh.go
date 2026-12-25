@@ -8,6 +8,9 @@ import (
 )
 
 func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
+	if plan := fs.cabiCallPlans[int(v.ID)]; plan != nil {
+		return e.emitCABICall(fs, fs.curBlockIdx, v, plan, false, isInvoke, normBlk, unwBlk)
+	}
 	if v.AuxSym == "" {
 		return fmt.Errorf("llvm: %s %s OpCall requires non-empty AuxSym", fs.fn.Spec.Sym, v)
 	}
@@ -75,7 +78,11 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 				retTy = decl.retTy
 			}
 			if decl.variadic {
-				explicitFnTy = "(...)"
+				if len(decl.paramTys) > 0 {
+					explicitFnTy = "(" + strings.Join(decl.paramTys, ", ") + ", ...)"
+				} else {
+					explicitFnTy = "(...)"
+				}
 			}
 		}
 	}
@@ -143,6 +150,9 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 }
 
 func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
+	if plan := fs.cabiCallPlans[int(v.ID)]; plan != nil {
+		return e.emitCABICall(fs, fs.curBlockIdx, v, plan, true, isInvoke, normBlk, unwBlk)
+	}
 	if v.NumArgs() < 1 {
 		return fmt.Errorf("llvm: %s %s OpCallIndirect requires callee pointer arg", fs.fn.Spec.Sym, v)
 	}

@@ -40,6 +40,15 @@ func bindAndValidateDirectives(
 		})
 	}
 
+	type funcCCEntry struct {
+		fn   *gotypes.Func
+		cc   directive.CallConv
+		pos  token.Pos
+		name string
+	}
+	funcCCs := make(map[*gotypes.Func]funcCCEntry)
+	exportFromGoExport := make(map[*gotypes.Func]bool)
+
 	for _, fd := range dirs {
 		if fd == nil {
 			continue
@@ -52,16 +61,43 @@ func bindAndValidateDirectives(
 
 			switch d.Kind {
 			case directive.KindLLGoCdecl, directive.KindLLGoStdcall:
-				bindCallConvDirective(fset, pkgPath, spec, d, idx, callConvs, bag)
+				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok {
+					cc := directive.CallConvCdecl
+					if d.Kind == directive.KindLLGoStdcall {
+						cc = directive.CallConvStdcall
+					}
+					if fn := validateFuncCallConvDirective(fset, spec, d, fnDecl, cc, idx, bag); fn != nil {
+						if prev, dup := funcCCs[fn]; dup && prev.cc != cc {
+							bag.Add(diag.Diagnostic{
+								Code:     "LLGO0201",
+								Severity: diag.SeverityError,
+								Span:     spanFromPos(fset, d.Pos),
+								Message:  fmt.Sprintf("conflicting calling convention directives on function %q (%s vs %s)", fn.Name(), prev.cc, cc),
+							})
+						} else if !dup {
+							funcCCs[fn] = funcCCEntry{fn: fn, cc: cc, pos: d.Pos, name: fn.Name()}
+						}
+					}
+				} else {
+					bindCallConvDirective(fset, pkgPath, spec, d, idx, callConvs, bag)
+				}
 
 			case directive.KindLLGoInternalTLS, directive.KindLLGoInternalGLS:
 				bindStorageDirective(fset, d, idx, ensureObj, bag)
+
+			case directive.KindLLGoSection:
+				bindSectionDirective(fset, d, idx, ensureObj, bag)
+
+			case directive.KindLLGoAlign:
+				bindAlignDirective(fset, d, idx, ensureObj, bag)
 
 			case directive.KindLLGoLink, directive.KindGoLinkname:
 				bindLinkDirective(fset, spec, d, idx, rawPkg, ensureObj, bag)
 
 			case directive.KindGoExport:
-				bindExportDirective(fset, d, idx, ensureObj, bag)
+				if fn := bindExportDirective(fset, d, idx, ensureObj, bag); fn != nil {
+					exportFromGoExport[fn] = true
+				}
 
 			case directive.KindGoWasmExport:
 				bindWasmExportDirective(fset, d, idx, ensureObj, bag)
@@ -92,6 +128,171 @@ func bindAndValidateDirectives(
 			}
 		}
 	}
+
+	if len(funcCCs) > 0 {
+		entries := make([]funcCCEntry, 0, len(funcCCs))
+		for _, e := range funcCCs {
+			entries = append(entries, e)
+		}
+		slices.SortFunc(entries, func(a, b funcCCEntry) int {
+			if a.pos < b.pos {
+				return -1
+			}
+			if a.pos > b.pos {
+				return 1
+			}
+			return strings.Compare(a.name, b.name)
+		})
+		for _, e := range entries {
+			o := ensureObj(e.fn)
+			if !o.hasLink || !o.link.IsExport || !o.link.IsForeign() {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0201",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, e.pos),
+					Message:  fmt.Sprintf("//llgo:%s on function %q requires //export or a C/stdcall export linkname", e.cc, e.name),
+				})
+				continue
+			}
+			if e.cc == directive.CallConvStdcall {
+				if exportFromGoExport[e.fn] {
+					o.link.Origin = directive.LinkOriginStdcall
+				} else if o.link.Origin == directive.LinkOriginC {
+					bag.Add(diag.Diagnostic{
+						Code:     "LLGO0201",
+						Severity: diag.SeverityError,
+						Span:     spanFromPos(fset, e.pos),
+						Message:  fmt.Sprintf("conflicting calling convention on %q: C.* linkname cannot be combined with //llgo:stdcall", e.name),
+					})
+				}
+			} else if e.cc == directive.CallConvCdecl && o.link.Origin == directive.LinkOriginStdcall {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0201",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, e.pos),
+					Message:  fmt.Sprintf("conflicting calling convention on %q: stdcall.* linkname cannot be combined with //llgo:cdecl", e.name),
+				})
+			}
+		}
+	}
+}
+
+func validateFuncCallConvDirective(
+	fset *token.FileSet,
+	spec *target.Spec,
+	d directive.Directive,
+	fnDecl *ast.FuncDecl,
+	cc directive.CallConv,
+	idx *declIndex,
+	bag *diag.Bag,
+) *gotypes.Func {
+	if fnDecl == nil || fnDecl.Recv != nil {
+		return nil
+	}
+	fn := idx.funcObjByDecl[fnDecl]
+	if fn == nil {
+		return nil
+	}
+	if fnDecl.Type != nil && fnDecl.Type.TypeParams != nil && fnDecl.Type.TypeParams.NumFields() > 0 {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0201",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("//llgo:%s cannot be applied to generic function %q", cc, fn.Name()),
+		})
+		return nil
+	}
+	if fnDecl.Body == nil {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0201",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("//llgo:%s on function %q requires a function body", cc, fn.Name()),
+		})
+		return nil
+	}
+	if cc == directive.CallConvStdcall {
+		if !spec.IsWindows() {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0201",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, d.Pos),
+				Message:  fmt.Sprintf("//llgo:stdcall on %q is only supported on Windows targets (current target: %s/%s)", fn.Name(), spec.GOOS, spec.GOARCH),
+			})
+			return nil
+		}
+		if sig, ok := fn.Type().(*gotypes.Signature); ok && sig.Variadic() {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0201",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, d.Pos),
+				Message:  fmt.Sprintf("//llgo:stdcall function %q cannot be variadic", fn.Name()),
+			})
+			return nil
+		}
+	}
+	return fn
+}
+
+func bindSectionDirective(
+	fset *token.FileSet,
+	d directive.Directive,
+	idx *declIndex,
+	ensureObj func(gotypes.Object) *Object,
+	bag *diag.Bag,
+) {
+	var rawObj gotypes.Object
+	switch n := d.Target.(type) {
+	case *ast.FuncDecl:
+		rawObj = idx.funcObjByDecl[n]
+	case *ast.ValueSpec:
+		if vars := idx.varObjBySpec[n]; len(vars) == 1 {
+			rawObj = vars[0]
+		}
+	}
+	if rawObj == nil {
+		return
+	}
+	o := ensureObj(rawObj)
+	if o.section != "" {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0204",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("duplicate //llgo:section directive on %q (%q vs %q)", rawObj.Name(), o.section, d.Section),
+		})
+		return
+	}
+	o.section = d.Section
+}
+
+func bindAlignDirective(
+	fset *token.FileSet,
+	d directive.Directive,
+	idx *declIndex,
+	ensureObj func(gotypes.Object) *Object,
+	bag *diag.Bag,
+) {
+	vs, ok := d.Target.(*ast.ValueSpec)
+	if !ok || vs == nil {
+		return
+	}
+	vars := idx.varObjBySpec[vs]
+	if len(vars) != 1 {
+		return
+	}
+	v := vars[0]
+	o := ensureObj(v)
+	if o.align != 0 {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0204",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("duplicate //llgo:align directive on variable %q (%d vs %d)", v.Name(), o.align, d.Align),
+		})
+		return
+	}
+	o.align = d.Align
 }
 
 func bindStorageDirective(
@@ -259,17 +460,17 @@ func bindExportDirective(
 	idx *declIndex,
 	ensureObj func(gotypes.Object) *Object,
 	bag *diag.Bag,
-) {
+) *gotypes.Func {
 	fnDecl, ok := d.Target.(*ast.FuncDecl)
 	if !ok || fnDecl == nil {
-		return
+		return nil
 	}
 	if fnDecl.Recv != nil {
-		return // Already reported by directive.ParseFile.
+		return nil // Already reported by directive.ParseFile.
 	}
 	fn := idx.funcObjByDecl[fnDecl]
 	if fn == nil {
-		return
+		return nil
 	}
 	if fnDecl.Body == nil {
 		bag.Add(diag.Diagnostic{
@@ -278,7 +479,7 @@ func bindExportDirective(
 			Span:     spanFromPos(fset, d.Pos),
 			Message:  fmt.Sprintf("//export function %q must have a function body", fn.Name()),
 		})
-		return
+		return nil
 	}
 	obj := ensureObj(fn)
 	if obj.hasLink {
@@ -288,7 +489,7 @@ func bindExportDirective(
 			Span:     spanFromPos(fset, d.Pos),
 			Message:  fmt.Sprintf("conflicting linkage directive on //export function %q", fn.Name()),
 		})
-		return
+		return nil
 	}
 	obj.hasLink = true
 	obj.link = LinkSpec{
@@ -296,6 +497,7 @@ func bindExportDirective(
 		TargetSym: d.LinkTarget,
 		IsExport:  true,
 	}
+	return fn
 }
 
 func bindWasmExportDirective(

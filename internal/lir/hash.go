@@ -30,7 +30,30 @@ func (c *CGU) ComputeHash() [32]byte {
 		h.Write([]byte(s))
 	}
 
-	h.Write([]byte("llgo-lir-cgu-v3\x00"))
+	writeFuncSig := func(sig FuncSig) {
+		writeU64(uint64(sig.CallConv))
+		writeBool(sig.Variadic)
+		writeU64(uint64(len(sig.Params)))
+		for _, p := range sig.Params {
+			writeU64(uint64(p.TypeID))
+			writeU64(uint64(p.LogicalType))
+			writeU64(uint64(p.Attr))
+			writeU64(uint64(p.Sign))
+			writeU64(uint64(p.ByValSize))
+		}
+		writeU64(uint64(len(sig.Results)))
+		for _, r := range sig.Results {
+			writeU64(uint64(r))
+		}
+		writeU64(uint64(len(sig.ResultSpecs)))
+		for _, rs := range sig.ResultSpecs {
+			writeU64(uint64(rs.TypeID))
+			writeU64(uint64(rs.LogicalType))
+			writeU64(uint64(rs.Sign))
+		}
+	}
+
+	h.Write([]byte("llgo-lir-cgu-v4\x00"))
 	writeStr(c.ID)
 	writeU64(uint64(c.AddrSize))
 	writeU64(uint64(len(c.types)))
@@ -45,6 +68,10 @@ func (c *CGU) ComputeHash() [32]byte {
 		writeU64(uint64(len(r.fields)))
 		for _, fid := range r.fields {
 			writeU64(uint64(fid))
+		}
+		writeU64(uint64(len(r.padFields)))
+		for _, isPad := range r.padFields {
+			writeBool(isPad)
 		}
 	}
 	writeU64(uint64(len(c.Globals)))
@@ -82,18 +109,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		writeStr(f.Spec.Platform.WasmImportName)
 		writeStr(f.Spec.Platform.WasmExportName)
 		writeStr(f.Spec.Platform.TargetFeatures)
-		writeU64(uint64(f.Spec.Sig.CallConv))
-		writeBool(f.Spec.Sig.Variadic)
-		writeU64(uint64(len(f.Spec.Sig.Params)))
-		for _, p := range f.Spec.Sig.Params {
-			writeU64(uint64(p.TypeID))
-			writeU64(uint64(p.Attr))
-			writeU64(uint64(p.ByValSize))
-		}
-		writeU64(uint64(len(f.Spec.Sig.Results)))
-		for _, r := range f.Spec.Sig.Results {
-			writeU64(uint64(r))
-		}
+		writeFuncSig(f.Spec.Sig)
 		writeU64(uint64(f.NumBlocks()))
 		for bi := range f.NumBlocks() {
 			b := f.Block(ssa.BlockID(bi))
@@ -137,18 +153,7 @@ func (c *CGU) ComputeHash() [32]byte {
 			for _, id := range ids {
 				csig := f.callSigs[id]
 				writeU64(uint64(id))
-				writeU64(uint64(csig.CallConv))
-				writeBool(csig.Variadic)
-				writeU64(uint64(len(csig.Params)))
-				for _, p := range csig.Params {
-					writeU64(uint64(p.TypeID))
-					writeU64(uint64(p.Attr))
-					writeU64(uint64(p.ByValSize))
-				}
-				writeU64(uint64(len(csig.Results)))
-				for _, r := range csig.Results {
-					writeU64(uint64(r))
-				}
+				writeFuncSig(csig)
 			}
 		}
 	}

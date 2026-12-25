@@ -29,6 +29,7 @@ type pkgLowerer struct {
 	seenFuncs       map[string]bool
 	strLitSyms      map[string]string
 	funcValSyms     map[string]string
+	trampolineSyms  map[string]string
 	cfenceSiteCount int
 }
 
@@ -42,15 +43,16 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		sf[f.Spec.Sym] = true
 	}
 	return &pkgLowerer{
-		pkg:         pkg,
-		cgu:         cgu,
-		facts:       facts,
-		opts:        opts,
-		tl:          tl,
-		seenGlobals: sg,
-		seenFuncs:   sf,
-		strLitSyms:  make(map[string]string),
-		funcValSyms: make(map[string]string),
+		pkg:            pkg,
+		cgu:            cgu,
+		facts:          facts,
+		opts:           opts,
+		tl:             tl,
+		seenGlobals:    sg,
+		seenFuncs:      sf,
+		strLitSyms:     make(map[string]string),
+		funcValSyms:    make(map[string]string),
+		trampolineSyms: make(map[string]string),
 	}
 }
 
@@ -202,12 +204,13 @@ type mapOpSlots struct {
 }
 
 type funcLowerer struct {
-	pl    *pkgLowerer
-	tl    *typeLowerer
-	goFn  goir.Func
-	lirFn *lir.Func
-	lsig  loweredSig
-	meta  *funcLowerMeta
+	pl          *pkgLowerer
+	tl          *typeLowerer
+	goFn        goir.Func
+	lirFn       *lir.Func
+	lsig        loweredSig
+	meta        *funcLowerMeta
+	forceGoBody bool // true when lowering <sym>$go body of a native-exported func
 
 	// Block & value mapping
 	entryBlk      []ssa.BlockID
@@ -255,6 +258,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.facts != nil {
 		esc = pl.facts.Func(fn.Sym()).Escape()
 	}
+	if fn.IsDefined() && fn.Sig().IsNativeFunc() {
+		return pl.lowerNativeDefinedFunc(fn, esc)
+	}
 	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
 	if err != nil {
 		return -1, nil, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
@@ -274,6 +280,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		Platform: lir.PlatformAttr{
 			TargetFeatures: fn.TargetFeatures(),
 		},
+	}
+	if fn.Section() != "" {
+		spec.Section = lir.SectionAttr{Kind: 3, Name: fn.Section()}
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
@@ -316,41 +325,8 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		return fnIdx, nil, nil
 	}
 
-	meta := &funcLowerMeta{
-		rootInput: liveness.RootInput{
-			GCRoots:    make(map[ssa.ValueID]bool),
-			BaseOf:     make(map[ssa.ValueID]ssa.ValueID),
-			Safepoints: make(map[ssa.ValueID]bool),
-			KeepAlives: make(map[ssa.ValueID][]ssa.ValueID),
-		},
-		rootType: make(map[ssa.ValueID]goir.TypeID),
-	}
-
-	fl := &funcLowerer{
-		pl:             pl,
-		tl:             pl.tl,
-		goFn:           fn,
-		lirFn:          lirFn,
-		lsig:           lsig,
-		meta:           meta,
-		entryBlk:       make([]ssa.BlockID, fn.NumBlocks()),
-		lirPredOrder:   make([][]int, fn.NumBlocks()),
-		valMap:         make(map[ssa.ValueID]ssa.ValueID, fn.NumValues()),
-		tupleResults:   make(map[ssa.ValueID][]ssa.ValueID),
-		stackAllocSet:  make(map[ssa.ValueID]bool),
-		noWBSet:        make(map[ssa.ValueID]bool),
-		preAllocSlot:   make(map[ssa.ValueID]ssa.ValueID),
-		preSRetSlot:    make(map[ssa.ValueID]ssa.ValueID),
-		preBoxSlot:     make(map[ssa.ValueID]ssa.ValueID),
-		preWordSlot:    make(map[ssa.ValueID]ssa.ValueID),
-		preMapSlots:    make(map[ssa.ValueID]mapOpSlots),
-		preChanSlot:    make(map[ssa.ValueID]ssa.ValueID),
-		preCmpSlot:     make(map[ssa.ValueID][2]ssa.ValueID),
-		blockTLS:       make(map[ssa.BlockID]ssa.ValueID),
-		uintptrBaseOf:  make(map[ssa.ValueID]ssa.ValueID),
-		deferByGoIRVal: make(map[ssa.ValueID]int),
-	}
-
+	meta := newFuncLowerMeta()
+	fl := pl.newFuncLowerer(fn, lirFn, lsig, meta)
 	if err := fl.run(); err != nil {
 		return -1, nil, fmt.Errorf("lower %s: %w", fn.Sym(), err)
 	}
@@ -391,7 +367,7 @@ func (fl *funcLowerer) run() error {
 			// TLS, unmanaged cframes, and stack retOut never point into the Go GC heap.
 			fl.noWBSet[lid] = true
 		}
-		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && !fl.goFn.Sig().IsNativeFunc() {
+		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && (fl.forceGoBody || !fl.goFn.Sig().IsNativeFunc()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
 	}

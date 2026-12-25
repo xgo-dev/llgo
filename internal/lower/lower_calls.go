@@ -11,7 +11,8 @@ import (
 )
 
 func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
-	if sym == "runtime.tlsPtr" || sym == "runtime.keepAlive" || sym == "runtime.ehPayloadData" {
+	if sym == "runtime.tlsPtr" || sym == "runtime.keepAlive" || sym == "runtime.ehPayloadData" ||
+		sym == "runtime.cgocallbackExit" || sym == "runtime.cgocallbackUnwind" {
 		return false
 	}
 	if fl.pl.facts != nil {
@@ -23,10 +24,15 @@ func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 }
 
 func (fl *funcLowerer) collectCallKeepAlives(v goir.Value, lirArgs []ssa.ValueID) []ssa.ValueID {
+	_ = lirArgs
+	return fl.collectCallKeepAlivesFrom(v, 0)
+}
+
+func (fl *funcLowerer) collectCallKeepAlivesFrom(v goir.Value, argStart int) []ssa.ValueID {
 	var ka []ssa.ValueID
-	for i := range v.NumArgs() {
+	for i := argStart; i < v.NumArgs(); i++ {
 		ga := v.Arg(i)
-		la := lirArgs[i]
+		la := fl.getVal(v.ArgID(i))
 		if fl.meta.rootInput.GCRoots[la] {
 			ka = append(ka, la)
 		} else if _, hasBase := fl.meta.rootInput.BaseOf[la]; hasBase {
@@ -125,6 +131,7 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 func isNoUnwindRuntimeCall(sym string) bool {
 	switch sym {
 	case "runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
+		"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
 		"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
 		"runtime.strequal", "runtime.strequalVal", "runtime.memequal",
 		"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
@@ -222,8 +229,13 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	if e.TryLowerStdIntrinsic(v, sym) {
 		return nil
 	}
+	origSym := sym
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
-		return fl.lowerCCall(v, sym, callee.Sig().CallConv())
+		if callee.IsDefined() {
+			sym = sym + "$go"
+		} else {
+			return fl.lowerCCall(v, sym, callee.Sig().CallConv())
+		}
 	}
 	resTypes := fl.dataResultTypes(v)
 	argTypes := make([]goir.Type, v.NumArgs())
@@ -236,10 +248,10 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	}
 	callArgs, sretSlot := fl.prepareCallArgsAndSRet(v, ls)
 	var ka []ssa.ValueID
-	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.HasUintptrEscapes() {
+	if callee := fl.pl.pkg.Func(origSym); callee.Valid() && callee.HasUintptrEscapes() {
 		ka = fl.collectCallKeepAlives(v, callArgs[ls.paramOffset:])
 	}
-	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, callArgs, ls, sretSlot, ka, fl.isCalleeMaySafepoint(sym))
+	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, callArgs, ls, sretSlot, ka, fl.isCalleeMaySafepoint(origSym))
 }
 
 func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
@@ -252,11 +264,16 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	}
 	cc := directive.CallConvGo
 	isNative := false
+	variadic := false
 	if fnType.Kind() == goir.TypeFunc {
 		cc = fnType.CallConv()
 		isNative = fnType.IsNativeFunc()
+		variadic = fnType.IsVariadic()
 	}
-	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, cc, false)
+	if isNative {
+		return fl.lowerCCall(v, "", cc)
+	}
+	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, cc, variadic)
 	if err != nil {
 		return err
 	}

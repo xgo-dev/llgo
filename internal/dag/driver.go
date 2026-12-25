@@ -429,8 +429,9 @@ func (d *Driver) buildWithGraph(
 			cgoFrameworks = appendUniqueStrings(cgoFrameworks, node.DarwinFramework...)
 		}
 		l2 := prepared.l2ByPkg[pkgPath]
+		var cm *cgoPkgMeta
 		if l2 != nil && l2.cgoMeta != nil {
-			cm := l2.cgoMeta
+			cm = l2.cgoMeta
 			cgoFrameworks = appendUniqueStrings(cgoFrameworks, cm.darwinFrameworks...)
 			fw, ldDirs, ldLibs, ldExtra := splitCgoLDFlags(cm.ldFlags)
 			cgoFrameworks = appendUniqueStrings(cgoFrameworks, fw...)
@@ -444,6 +445,16 @@ func (d *Driver) buildWithGraph(
 				}
 				inputs = append(inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
 				inputDigests = append(inputDigests, compRef.Digest)
+			}
+		}
+		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay)
+			if nerr != nil {
+				return nil, metrics, nerr
+			}
+			for _, ref := range natRefs {
+				inputs = append(inputs, linker.Input{Path: ref.Path, Kind: linker.InputObject})
+				inputDigests = append(inputDigests, ref.Digest)
 			}
 		}
 	}

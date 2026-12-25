@@ -159,6 +159,8 @@ type Object struct {
 	noEscape       bool
 	noCallback     bool
 	uintptrEscapes bool
+	section        string
+	align          int32
 }
 
 func (o *Object) GoObject() gotypes.Object {
@@ -209,6 +211,18 @@ func (o *Object) IsNonBlocking() bool    { return o != nil && o.nonBlocking }
 func (o *Object) IsNoEscape() bool       { return o != nil && o.noEscape }
 func (o *Object) IsNoCallback() bool     { return o != nil && o.noCallback }
 func (o *Object) IsUintptrEscapes() bool { return o != nil && o.uintptrEscapes }
+func (o *Object) Section() string {
+	if o == nil {
+		return ""
+	}
+	return o.section
+}
+func (o *Object) Align() int32 {
+	if o == nil {
+		return 0
+	}
+	return o.align
+}
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {

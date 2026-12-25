@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm/cabi"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -36,6 +37,7 @@ type autoFuncDecl struct {
 	paramSpecs []lir.ParamSpec
 	immArgs    []bool
 	variadic   bool
+	cabiPlan   *cabi.Plan
 }
 
 type ctorEntry struct {
@@ -46,6 +48,7 @@ type ctorEntry struct {
 type emitter struct {
 	cgu             *lir.CGU
 	rt              resolvedTarget
+	cabiTarget      cabi.Target
 	opts            backend.Options
 	legacyNoCapture bool
 
@@ -53,6 +56,7 @@ type emitter struct {
 
 	definedGlobals map[string]bool
 	definedFuncs   map[string]*lir.Func
+	funcCABIPlans  map[string]*cabi.Plan
 	autoFuncs      map[string]*autoFuncDecl
 	refExtGlobals  map[string]bool
 
@@ -68,11 +72,13 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 	e := &emitter{
 		cgu:             cgu,
 		rt:              rt,
+		cabiTarget:      resolveCABITarget(opts.Target, rt),
 		opts:            opts,
 		legacyNoCapture: legacyNoCapture,
 		typeCache:       make([]string, cgu.NumTypes()),
 		definedGlobals:  make(map[string]bool, len(cgu.Globals)),
 		definedFuncs:    make(map[string]*lir.Func, len(cgu.Funcs)),
+		funcCABIPlans:   make(map[string]*cabi.Plan),
 		autoFuncs:       make(map[string]*autoFuncDecl),
 		refExtGlobals:   make(map[string]bool),
 		attrGroupID:     make(map[string]int),
@@ -241,10 +247,6 @@ func (e *emitter) prescanModule() error {
 }
 
 func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
-	retTy, err := e.llvmType(v.TypeID)
-	if err != nil {
-		return err
-	}
 	cc := lir.CallConv(v.AuxInt)
 	callSig, hasCallSig := fn.CallSig(v.ID)
 	if hasCallSig && callSig.CallConv != lir.CCGo {
@@ -252,6 +254,59 @@ func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
 	}
 	if _, err := llvmCallConv(cc); err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+	}
+
+	if cabi.NeedsCABI(cc) {
+		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, false)
+		plan, err := cabi.ComputePlan(e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		if err != nil {
+			return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+		}
+		retHeader := plan.Ret.LLVMRetHeader()
+		if existing, ok := e.autoFuncs[v.AuxSym]; ok {
+			if existing.cabiPlan == nil {
+				if !existing.variadic {
+					existing.cabiPlan = plan
+					existing.callConv = cc
+					existing.variadic = plan.Variadic
+					existing.retTy = retHeader
+				}
+			} else if existing.cabiPlan.Variadic {
+				// Keep the declared fixed-prefix variadic plan.
+			} else if hasCallSig && plan.Variadic {
+				existing.cabiPlan = plan
+				existing.variadic = true
+				if existing.retTy == "void" && retHeader != "void" {
+					existing.retTy = retHeader
+				}
+			} else if !sameCABIPlanParams(existing.cabiPlan, plan) {
+				existing.cabiPlan = nil
+				existing.variadic = true
+				existing.paramTys = nil
+				existing.paramSpecs = nil
+			}
+			if existing.retTy == "void" && retHeader != "void" {
+				existing.retTy = retHeader
+				if existing.cabiPlan != nil && existing.cabiPlan.Ret.Kind == cabi.RetVoid && plan.Ret.Kind != cabi.RetVoid {
+					existing.cabiPlan.Ret = plan.Ret
+				}
+			} else if existing.retTy != "void" && retHeader != "void" && existing.retTy != retHeader {
+				return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", v.AuxSym, existing.retTy, retHeader)
+			}
+			return nil
+		}
+		e.autoFuncs[v.AuxSym] = &autoFuncDecl{
+			retTy:    retHeader,
+			callConv: cc,
+			variadic: plan.Variadic,
+			cabiPlan: plan,
+		}
+		return nil
+	}
+
+	retTy, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
 	}
 
 	if existing, ok := e.autoFuncs[v.AuxSym]; ok {
@@ -287,6 +342,25 @@ func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
 			existing.retTy = retTy
 		} else if existing.retTy != "void" && retTy != "void" && existing.retTy != retTy {
 			return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", v.AuxSym, existing.retTy, retTy)
+		}
+		return nil
+	}
+
+	if hasCallSig && callSig.Variadic {
+		fixedTys := make([]string, len(callSig.Params))
+		for ai, p := range callSig.Params {
+			at, err := e.llvmType(p.TypeID)
+			if err != nil {
+				return err
+			}
+			fixedTys[ai] = at
+		}
+		e.autoFuncs[v.AuxSym] = &autoFuncDecl{
+			retTy:      retTy,
+			callConv:   cc,
+			paramTys:   fixedTys,
+			paramSpecs: slices.Clone(callSig.Params),
+			variadic:   true,
 		}
 		return nil
 	}
@@ -357,6 +431,10 @@ func (e *emitter) collectExternalGlobals() []string {
 }
 
 func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
+	if decl.cabiPlan != nil {
+		e.emitCABIAutoFuncDecl(sym, decl.cabiPlan)
+		return nil
+	}
 	cc, err := llvmCallConv(decl.callConv)
 	if err != nil {
 		return fmt.Errorf("llvm: auto-declared func %q: %w", sym, err)

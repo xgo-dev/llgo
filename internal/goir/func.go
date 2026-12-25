@@ -37,6 +37,7 @@ type funcData struct {
 	sigID          TypeID
 	policy         FuncPolicy
 	targetFeatures string        // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
+	section        string        // Optional custom object section (//llgo:section <name>)
 	wasmImportMod  string        // Explicit //go:wasmimport module provenance
 	wasmImportName string        // Explicit //go:wasmimport name provenance
 	wasmExportName string        // Explicit //go:wasmexport name provenance
@@ -69,6 +70,7 @@ func (f Func) SigID() TypeID          { return f.rec.sigID }
 func (f Func) Sig() Type              { return f.rec.pkg.Type(f.rec.sigID) }
 func (f Func) Policy() FuncPolicy     { return f.rec.policy }
 func (f Func) TargetFeatures() string { return f.rec.targetFeatures }
+func (f Func) Section() string        { return f.rec.section }
 func (f Func) WasmImportMod() string  { return f.rec.wasmImportMod }
 func (f Func) WasmImportName() string { return f.rec.wasmImportName }
 func (f Func) WasmExportName() string { return f.rec.wasmExportName }
@@ -319,7 +321,7 @@ func (f Func) CloneInto(dst *Package) *FuncBuilder {
 	if !f.Valid() {
 		panic("goir: cannot CloneInto an invalid Func")
 	}
-	return f.cloneInto(dst, f.rec.sym, f.rec.policy, f.rec.targetFeatures,
+	return f.cloneInto(dst, f.rec.sym, f.rec.policy, f.rec.targetFeatures, f.rec.section,
 		f.rec.wasmImportMod, f.rec.wasmImportName, f.rec.wasmExportName)
 }
 
@@ -345,10 +347,10 @@ func (f Func) CloneVariantInto(dst *Package, newSym string, opts CloneVariantOpt
 	if opts.TargetFeatures != "" {
 		tf = opts.TargetFeatures
 	}
-	return f.cloneInto(dst, newSym, pol, tf, wasmMod, wasmName, wasmExp)
+	return f.cloneInto(dst, newSym, pol, tf, f.rec.section, wasmMod, wasmName, wasmExp)
 }
 
-func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatures, wasmImportMod, wasmImportName, wasmExportName string) *FuncBuilder {
+func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatures, section, wasmImportMod, wasmImportName, wasmExportName string) *FuncBuilder {
 	if dst == nil {
 		panic("goir: Func.CloneInto requires a non-nil target Package")
 	}
@@ -380,6 +382,7 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 		sigID:          f.rec.sigID,
 		policy:         policy,
 		targetFeatures: targetFeatures,
+		section:        section,
 		wasmImportMod:  wasmImportMod,
 		wasmImportName: wasmImportName,
 		wasmExportName: wasmExportName,
