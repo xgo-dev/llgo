@@ -300,6 +300,7 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
 	pkgPath      string
+	pkgNames     map[string]string
 	wordSize     int64 // Target Go pointer/word storage width (4 or 8)
 	addrSize     int64 // Target physical C address width (4 or 8, <= wordSize)
 	frozen       atomic.Bool
@@ -403,7 +404,30 @@ func (p *Package) AddrSize() int64 {
 	return as
 }
 
-func (p *Package) PkgPath() string            { return p.pkgPath }
+func (p *Package) PkgPath() string { return p.pkgPath }
+
+// SetPkgShortName records a declared Go package name for pkgPath when it
+// differs from the default import-path basename (e.g. `package p` in
+// `test/embed0`) so RTTI type strings match Go reflect output.
+func (p *Package) SetPkgShortName(pkgPath, name string) {
+	p.requireMutable()
+	if pkgPath == "" || name == "" {
+		return
+	}
+	if p.pkgNames == nil {
+		p.pkgNames = make(map[string]string, 4)
+	}
+	p.pkgNames[pkgPath] = name
+}
+
+// PkgShortName returns the declared Go package name recorded for pkgPath, or
+// the empty string when the default import-path basename applies.
+func (p *Package) PkgShortName(pkgPath string) string {
+	if p == nil || p.pkgNames == nil {
+		return ""
+	}
+	return p.pkgNames[pkgPath]
+}
 func (p *Package) NumTypes() int              { return len(p.types) }
 func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
 func (p *Package) Type(id TypeID) Type {
@@ -535,6 +559,7 @@ func (p *Package) DeriveScratch() *Package {
 	ws, as := p.layoutWidths()
 	return &Package{
 		pkgPath:      p.pkgPath,
+		pkgNames:     maps.Clone(p.pkgNames),
 		wordSize:     ws,
 		addrSize:     as,
 		parent:       p,
