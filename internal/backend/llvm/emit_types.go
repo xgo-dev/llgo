@@ -189,7 +189,7 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) int {
 	if spec.HasAttr(lir.AttrOptSize) || (isDef && (e.opts.OptLevel == backend.OptOs || e.opts.OptLevel == backend.OptOz)) {
 		attrs = append(attrs, "optsize")
 	}
-	if isDef && e.opts.OptLevel == backend.OptOz {
+	if spec.HasAttr(lir.AttrMinSize) || (isDef && e.opts.OptLevel == backend.OptOz) {
 		attrs = append(attrs, "minsize")
 	}
 	if spec.HasAttr(lir.AttrNoUnwind) {

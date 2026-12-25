@@ -243,6 +243,7 @@ func (fl *funcLowerer) emitAssignConvert(val int, srcType, dstType gotypes.Type,
 	if dstT.Kind() == TypeInterface {
 		if srcT.Kind() != TypeInterface && srcType != nil {
 			fl.b.recordBoxedImpl(srcTID, dstTID, srcType)
+			fl.recordBoxedConcrete(srcTID, srcType)
 		}
 		res, _ := fl.emitMemTuple(OpMakeIface, 0, 0, srcTID, 0, []TypeID{dstTID}, pos, val)
 		return res[0]

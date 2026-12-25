@@ -41,9 +41,15 @@ type analyzeState struct {
 	funcReachable    map[string]bool
 	slotCalled       map[string]bool
 	liveBoxedBySlot  map[string]map[string]struct{}
+	pkgMethodsByKey  map[string]map[string][]string
+	liveMethodNames  map[string]bool
+	ifaceMethodSets  map[string][]string
+	qualSlotsByBare  map[string][]string
+	liveRecvSlots    map[string]map[string]string
 
-	allMTActivated  bool
-	anyMissingReach bool
+	allMTActivated      bool
+	methodMetaActivated bool
+	anyMissingReach     bool
 
 	importPkgQueue []string
 	importPkgHead  int
@@ -81,24 +87,30 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 			inlineSummaries: make(map[string]goir.FuncSummary),
 			pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		},
-		pkgByPath:          make(map[string]*goir.RawSummary, len(summaries)),
-		pkgSeedAll:         make(map[string]bool),
-		pkgSkipCrossInline: make(map[string]bool),
-		requestedSharedStd: make(map[string]bool, len(opts.KeepAllSafeStd)),
-		effectiveSharedStd: make(map[string]bool, len(opts.KeepAllSafeStd)),
-		funcBySym:          make(map[string]funcRecord, totalFuncs),
-		defToInitStmt:      make(map[string][]initStmtKey),
-		symRefsPkg:         make(map[string][]string),
-		importersOf:        make(map[string][]string),
-		inImportGraph:      make(map[string]bool, len(summaries)),
-		pkgReachable:       make(map[string]bool, len(summaries)),
-		pkgInitReachable:   make(map[string]bool, len(summaries)),
-		initStmtLive:       make(map[string][]bool, len(summaries)),
-		symReachable:       make(map[string]bool, totalFuncs),
-		funcReachable:      make(map[string]bool, totalFuncs),
-		slotCalled:         make(map[string]bool),
-		liveBoxedBySlot:    make(map[string]map[string]struct{}),
-		allMTActivated:     opts.PluginHostOpenWorld,
+		pkgByPath:           make(map[string]*goir.RawSummary, len(summaries)),
+		pkgSeedAll:          make(map[string]bool),
+		pkgSkipCrossInline:  make(map[string]bool),
+		requestedSharedStd:  make(map[string]bool, len(opts.KeepAllSafeStd)),
+		effectiveSharedStd:  make(map[string]bool, len(opts.KeepAllSafeStd)),
+		funcBySym:           make(map[string]funcRecord, totalFuncs),
+		defToInitStmt:       make(map[string][]initStmtKey),
+		symRefsPkg:          make(map[string][]string),
+		importersOf:         make(map[string][]string),
+		inImportGraph:       make(map[string]bool, len(summaries)),
+		pkgReachable:        make(map[string]bool, len(summaries)),
+		pkgInitReachable:    make(map[string]bool, len(summaries)),
+		initStmtLive:        make(map[string][]bool, len(summaries)),
+		symReachable:        make(map[string]bool, totalFuncs),
+		funcReachable:       make(map[string]bool, totalFuncs),
+		slotCalled:          make(map[string]bool),
+		liveBoxedBySlot:     make(map[string]map[string]struct{}),
+		pkgMethodsByKey:     make(map[string]map[string][]string, len(summaries)),
+		liveMethodNames:     make(map[string]bool),
+		ifaceMethodSets:     make(map[string][]string),
+		qualSlotsByBare:     make(map[string][]string),
+		liveRecvSlots:       make(map[string]map[string]string),
+		allMTActivated:      opts.PluginHostOpenWorld,
+		methodMetaActivated: opts.PluginHostOpenWorld,
 	}
 
 	a.indexSummaries(summaries)
@@ -174,6 +186,7 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 			}
 		}
 
+		a.indexPkgMethodKeys(pkgPath, s)
 		if r := s.Reach; r != nil {
 			if len(r.InitStmts) > 0 {
 				a.initStmtLive[pkgPath] = make([]bool, len(r.InitStmts))
@@ -278,6 +291,7 @@ func (a *analyzeState) seedRoots() {
 			a.anyMissingReach = true
 			a.pf.caps.UsesReflect = true
 			a.pf.caps.UsesDynamicIfaceAssert = true
+			a.pf.caps.UnboundedDynamicIfaceAssert = true
 			a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
 			a.activateAllMethodTables()
 			for _, pkgPath := range a.sortedPkgPaths {
@@ -393,33 +407,21 @@ func (a *analyzeState) markSlotCalled(slot string) {
 
 func (a *analyzeState) includeCaps(u goir.ReachUses) {
 	a.pf.caps.include(u)
+	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
+		a.activateMethodMetadata()
+	}
 	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
 		a.activateAllMethodTables()
 	}
 }
 
-func isMethodFuncSym(sym string) bool {
-	if !strings.HasPrefix(sym, "(") {
-		return false
+func (a *analyzeState) includeFuncCaps(u goir.ReachUses, hasBoundedMethodNames bool) {
+	a.pf.caps.includeFunc(u, hasBoundedMethodNames)
+	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
+		a.activateMethodMetadata()
 	}
-	idx := strings.Index(sym, ").")
-	if idx < 0 {
-		return false
-	}
-	mname := sym[idx+2:]
-	return mname != "" && !strings.ContainsAny(mname, "$./()")
-}
-
-func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
-	s := a.pkgByPath[pkgPath]
-	if s == nil {
-		return
-	}
-	for i := range s.Funcs {
-		fs := &s.Funcs[i]
-		if !fs.IsDecl && isMethodFuncSym(fs.Sym) {
-			a.markFuncReachable(fs.Sym)
-		}
+	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
+		a.activateAllMethodTables()
 	}
 }
 
@@ -468,6 +470,7 @@ func (a *analyzeState) drainWorklists() {
 				a.anyMissingReach = true
 				a.pf.caps.UsesReflect = true
 				a.pf.caps.UsesDynamicIfaceAssert = true
+				a.pf.caps.UnboundedDynamicIfaceAssert = true
 				a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
 				a.activateAllMethodTables()
 				a.markPkgInitReachable(pkgPath)
@@ -511,6 +514,7 @@ func (a *analyzeState) drainWorklists() {
 			if isShared {
 				a.effectiveSharedStd[pkgPath] = true
 			}
+			a.indexPkgMethodKeys(pkgPath, s)
 			if r := s.Reach; r != nil {
 				a.includeCaps(r.ReachUses)
 				for _, asmSym := range r.AsmRefs {
@@ -527,6 +531,7 @@ func (a *analyzeState) drainWorklists() {
 				a.anyMissingReach = true
 				a.pf.caps.UsesReflect = true
 				a.pf.caps.UsesDynamicIfaceAssert = true
+				a.pf.caps.UnboundedDynamicIfaceAssert = true
 				a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
 				a.activateAllMethodTables()
 				a.markPkgInitReachable(pkgPath)
@@ -542,21 +547,13 @@ func (a *analyzeState) drainWorklists() {
 					a.markFuncReachable(fs.Sym)
 				}
 			}
+			if !a.allMTActivated {
+				a.markPkgLiveMethodNames(pkgPath)
+			}
 
-			for _, bi := range s.BoxedImpls {
-				if bi.SlotKey == "" || bi.ConcreteMethod == "" {
-					continue
-				}
-				mset := a.liveBoxedBySlot[bi.SlotKey]
-				if mset == nil {
-					mset = make(map[string]struct{})
-					a.liveBoxedBySlot[bi.SlotKey] = mset
-				}
-				if _, exists := mset[bi.ConcreteMethod]; !exists {
-					mset[bi.ConcreteMethod] = struct{}{}
-					if a.slotCalled[bi.SlotKey] || a.allMTActivated {
-						a.markSymReachable(bi.ConcreteMethod)
-					}
+			if !s.HasFuncBoxedImpls {
+				for _, bi := range s.BoxedImpls {
+					a.recordBoxedImpl(bi)
 				}
 			}
 		}
@@ -629,7 +626,15 @@ func (a *analyzeState) drainWorklists() {
 			}
 			a.markPkgReachable(rec.pkgPath)
 			fs := rec.fs
-			a.includeCaps(fs.ReachUses)
+			a.includeFuncCaps(fs.ReachUses, len(fs.IfaceMethodNames) > 0)
+			for _, mk := range fs.IfaceMethodNames {
+				a.addLiveMethodName(mk)
+			}
+			if s := a.pkgByPath[rec.pkgPath]; s != nil && s.HasFuncBoxedImpls {
+				for _, bi := range fs.BoxedImpls {
+					a.recordBoxedImpl(bi)
+				}
+			}
 			for _, callee := range fs.DirectCalls {
 				a.markSymReachable(callee)
 			}

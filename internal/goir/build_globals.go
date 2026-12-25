@@ -40,15 +40,21 @@ func (b *pkgBuilder) registerGlobals() {
 			Align:    align,
 			Section:  section,
 		}
+		var extraGlobals []Global
 		if !external {
 			if expr, ok := b.varExprs[v]; ok && expr != nil {
-				if data, ok := b.encodeStaticConstInit(expr, v.Type(), true); ok {
+				if data, relocs, backing, ok := b.encodeTopLevelStaticInit(expr, v.Type()); ok {
 					g.SetData(data)
+					g.SetRelocs(relocs)
+					extraGlobals = backing
 					b.staticInitVars[v] = true
 				}
 			}
 		}
 		b.pkg.AddGlobal(g)
+		for _, bg := range extraGlobals {
+			b.pkg.AddGlobal(bg)
+		}
 	}
 }
 

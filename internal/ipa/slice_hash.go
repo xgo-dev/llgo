@@ -52,6 +52,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.reachable)
 		writeBool(ff.maySuspend)
 		writeBool(ff.maySafepoint)
+		writeBool(ff.mayPanic)
 		writeBool(ff.noNormalSafepoint)
 		writeEscape(ff.escape)
 	}
@@ -76,7 +77,12 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	for _, sym := range facts.InitCalls {
 		writeStr(sym)
 	}
-	writeBool(p.NeedsAllMethodTablesForPkg(pkg.PkgPath))
+	needsAllMT := p.NeedsAllMethodTablesForPkg(pkg.PkgPath)
+	writeBool(needsAllMT)
+	if !needsAllMT {
+		writeBool(p.MethodMetadataObservableForPkg(pkg.PkgPath))
+		h.Write(p.liveMethodNamesHash[:])
+	}
 
 	sharedStd := facts.KeepAllSafeStd
 	ownSyms := make([]string, 0, len(pkg.Funcs))
@@ -246,6 +252,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			writeFuncFacts(sf.biTargets[1], p.Func(sf.biTargets[1]))
 		}
 		writeBool(sf.noSuspend)
+		writeBool(sf.noPanic)
 		writeEscape(sf.escape)
 		// Both branches iterate matching factory edges in identical ascending CallSym
 		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
@@ -280,6 +287,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		for _, sk := range sigs {
 			writeStr(sk)
 			writeBool(p.FuncSigMaySuspendForPkg(pkg.PkgPath, sk))
+			writeBool(p.FuncSigMayPanicForPkg(pkg.PkgPath, sk))
 		}
 	}
 
@@ -323,10 +331,11 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 				if !known {
 					cf = p.Func(callee)
 					ff := p.funcs[fs.Sym]
-					origSusp, origSP := ff.maySuspend, ff.maySafepoint
+					origSusp, origSP, origPan := ff.maySuspend, ff.maySafepoint, ff.mayPanic
 					ff.maySuspend = ff.maySuspend || cf.maySuspend
 					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.noNormalSafepoint {
+					ff.mayPanic = ff.mayPanic || cf.mayPanic
+					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.noNormalSafepoint {
 						ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[fs.Sym]
 						p.funcs[fs.Sym] = ff
 						anyChanged = true
@@ -334,29 +343,30 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 					continue
 				}
 				callersOf[callee] = append(callersOf[callee], fs.Sym)
-				if cf.maySuspend || cf.maySafepoint {
+				if cf.maySuspend || cf.maySafepoint || cf.mayPanic {
 					enqueue(callee)
 				}
 			}
-			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint {
+			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic {
 				enqueue(fs.Sym)
 			}
 		}
 	}
 
-	// Each function has two monotone boolean facts (maySuspend, maySafepoint)
-	// that only transition false -> true, so each node is dequeued at most twice
-	// and total edge visits are bounded by 2 * E.
+	// Each function has three monotone boolean facts (maySuspend, maySafepoint,
+	// mayPanic) that only transition false -> true, so each node is dequeued at
+	// most 3 times and total edge visits are bounded by 3 * E.
 	for head := 0; head < len(queue); head++ {
 		callee := queue[head]
 		inQueue[callee] = false
 		cf := p.funcs[callee]
 		for _, caller := range callersOf[callee] {
 			ff := p.funcs[caller]
-			origSusp, origSP := ff.maySuspend, ff.maySafepoint
+			origSusp, origSP, origPan := ff.maySuspend, ff.maySafepoint, ff.mayPanic
 			ff.maySuspend = ff.maySuspend || cf.maySuspend
 			ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-			if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
+			ff.mayPanic = ff.mayPanic || cf.mayPanic
+			if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan {
 				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[caller]
 				p.funcs[caller] = ff
 				anyChanged = true
@@ -386,6 +396,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		inlineSummaries: make(map[string]goir.FuncSummary),
 		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 	}
+	liveMethodSet := make(map[string]bool)
 	for _, s := range summaries {
 		if s == nil {
 			continue
@@ -402,10 +413,11 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 		} else {
 			pf.caps = ProgramCaps{
-				UsesReflect:            true,
-				UsesDynamicIfaceAssert: true,
-				PluginHostOpenWorld:    opts.PluginHostOpenWorld,
-				RuntimeInitFlags:       goir.AllRuntimeInit,
+				UsesReflect:                 true,
+				UsesDynamicIfaceAssert:      true,
+				UnboundedDynamicIfaceAssert: true,
+				PluginHostOpenWorld:         opts.PluginHostOpenWorld,
+				RuntimeInitFlags:            goir.AllRuntimeInit,
 			}
 		}
 		pf.packages[s.PkgPath] = pkg
@@ -414,17 +426,24 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
-			pf.caps.include(fs.ReachUses)
+			pf.caps.includeFunc(fs.ReachUses, len(fs.IfaceMethodNames) > 0)
+			for _, mk := range fs.IfaceMethodNames {
+				if mk != "" {
+					liveMethodSet[mk] = true
+				}
+			}
 			unresolvedIface := len(fs.IfaceCallSlots) > 0 &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
 			unresolvedIndirect := len(fs.IndirectCallSigs) > 0 &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp
+			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect || s.Reach == nil
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
 				maySuspend:        maySusp,
 				maySafepoint:      maySP,
+				mayPanic:          mayPan,
 				noNormalSafepoint: !maySP && fs.IsLocallyPureLeaf(),
 				escape:            escapeSummaryFromLocal(fs.Escape),
 			}
@@ -433,6 +452,8 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				cp.DataRefs = slices.Clone(fs.DataRefs)
 				cp.DirectCalls = slices.Clone(fs.DirectCalls)
 				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+				cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
+				cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
 				cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
 				cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
@@ -440,12 +461,21 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 		}
 	}
+	if !pf.caps.NeedsAllMethodTables() && len(liveMethodSet) > 0 {
+		names := make([]string, 0, len(liveMethodSet))
+		for mk := range liveMethodSet {
+			names = append(names, mk)
+		}
+		slices.Sort(names)
+		pf.liveMethodNames = names
+		pf.liveMethodNamesHash = computeLiveMethodNamesHash(names)
+	}
 	// Retained initializers can allocate. Concurrency and reflection also
 	// require panic setup (and the allocator) even without an explicit panic.
 	if len(pf.packages) != 0 || pf.caps.RuntimeInitFlags&goir.UsesPanic != 0 {
 		pf.caps.RuntimeInitFlags |= goir.UsesAlloc
 	}
-	if pf.caps.UsesReflect || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
+	if pf.caps.UsesReflect || pf.caps.UsesMethodMetadata || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
 		pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
 	}
 	return pf

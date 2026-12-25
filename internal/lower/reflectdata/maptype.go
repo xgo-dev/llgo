@@ -202,6 +202,53 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 	return sym
 }
 
+// emitSyntheticPtrTypeWithMethods synthesizes an authoritative weak_odr *T
+// descriptor for a named value type T that has value-receiver methods even when
+// *T did not appear in T's defining package's GoIR types, so cross-package
+// reflect.TypeOf(&T{}).NumMethod() / reflect.PointerTo(reflect.TypeOf(T{}))
+// observe T's promoted value-receiver method table.
+func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []concreteMethod) string {
+	desc := "*" + e.typeDesc(elem)
+	sym := "rtti.type." + keyFromHintDesc(goir.TypePointer.String(), desc)
+	if e.seenGlobals[sym] {
+		return sym
+	}
+	if _, exists := e.symCanonical[sym]; exists {
+		return sym
+	}
+	e.symCanonical[sym] = desc
+
+	ws, cs := e.wordSize, e.abiTypeSize
+	gcSym := sym + "$gcdata"
+	e.addGlobalIfNew(lir.Global{
+		Sym: gcSym, TypeID: e.cgu.AddArrayType(e.i8T, 1),
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: []byte{1},
+	})
+	kindEnd := e.kindDescriptorSize(goir.TypePointer)
+	uncommonOff := kindEnd
+	methodsOff := uncommonOff + 16
+	fixedEnd := methodsOff + int64(len(methods))*16
+
+	var tflag uint8 = tflagRegularMemory | tflagUncommon
+	kind := goirToABIKind[goir.TypePointer]
+	if e.goMinor >= 26 {
+		tflag |= tflagDirectIface
+	} else {
+		kind |= abiKindDirectIface
+	}
+
+	b := newTypeDescBuilder(e, fixedEnd)
+	b.writeABITypeHeader(
+		ws, ws, typeHash32(desc),
+		tflag, uint8(ws), uint8(ws), kind,
+		e.ensureRegularMemEqFuncVal(ws), gcSym, "*"+formatGoTypeString(elem, nil), false,
+	)
+	b.putPtr(cs, e.typeSym(elem))
+	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff)
+	b.finishWithLinkage(sym, lir.LinkWeakODR, e.symVis())
+	return sym
+}
+
 // ensureMethodMtypDescriptor returns the RTTI symbol for the receiverless
 // abi.FuncType of method signature sigID (dropping Param(0)), synthesizing a
 // LinkOnceODR descriptor if that exact receiverless FuncType is not in pkg.

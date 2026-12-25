@@ -43,6 +43,7 @@ const (
 	AttrPreserveFP
 	AttrNoReturn
 	AttrReadOnly
+	AttrMinSize
 )
 
 type ParamAttr uint16

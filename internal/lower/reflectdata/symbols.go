@@ -42,13 +42,23 @@ func TypeSymbolForReceiver(recv string) string {
 }
 
 // EqSymbol returns the deterministic canonical synthesized equality helper symbol for t.
-func EqSymbol(pkgPath string, t goir.Type) string { return "rtti.eq." + canonicalTypeKey(t) }
+func EqSymbol(pkgPath string, t goir.Type) string {
+	if isRegularMemory(t) {
+		return "rtti.eq.mem" + strconv.FormatInt(t.Size(), 10)
+	}
+	return "rtti.eq." + canonicalTypeKey(t)
+}
 
 // HashSymbol returns the deterministic canonical synthesized hash helper symbol for t.
 func HashSymbol(pkgPath string, t goir.Type) string { return "rtti.hash." + canonicalTypeKey(t) }
 
 // EqValSymbol returns the canonical 1-word *funcval global wrapping EqSymbol(pkgPath, t).
-func EqValSymbol(pkgPath string, t goir.Type) string { return "rtti.eqval." + canonicalTypeKey(t) }
+func EqValSymbol(pkgPath string, t goir.Type) string {
+	if isRegularMemory(t) {
+		return "rtti.eqval.mem" + strconv.FormatInt(t.Size(), 10)
+	}
+	return "rtti.eqval." + canonicalTypeKey(t)
+}
 
 // HashValSymbol returns the canonical 1-word *funcval global wrapping HashSymbol(pkgPath, t).
 func HashValSymbol(pkgPath string, t goir.Type) string {
@@ -279,6 +289,9 @@ func methodKey(name, pkgPath string) string {
 
 func parseRecvPkgPath(recv, fallback string) string {
 	base := strings.TrimPrefix(recv, "*")
+	if strings.HasPrefix(base, "struct{") || strings.HasPrefix(base, "interface{") {
+		return fallback
+	}
 	if pkg, _, _ := parseNamedTypeIdentity(base); pkg != "" {
 		return pkg
 	}

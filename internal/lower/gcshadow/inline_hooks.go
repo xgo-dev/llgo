@@ -1,4 +1,4 @@
-package lower
+package gcshadow
 
 import (
 	"fmt"
@@ -11,18 +11,15 @@ import (
 )
 
 // AttachRuntimeInlineHooks attaches Stage 6 alwaysinline LIR fast-path bodies
-// onto a verified (typically post-shard) CGU for hot externally-defined runtime
-// GC hooks:
-//   - runtime.gcPush*, runtime.gcPop: emitted as LinkAvailableExternally +
-//     AttrAlwaysInline | AttrNoUnwind definitions using the exact runtime symbol
-//     (zero call-site renaming, zero emitted symbol duplicates across shards).
+// onto a verified CGU for hot externally-defined runtime GC/TLS/coro hooks:
+//   - runtime.gcPush*, runtime.gcPop, runtime.tlsPtr, runtime.getClosureCtx,
+//     runtime.setClosureCtx, runtime.coroSuspend: emitted as
+//     LinkAvailableExternally + AttrAlwaysInline | AttrNoUnwind definitions.
 //   - runtime.gcWriteBarrier, runtime.gcWriteBarrierRange: non-invoke calls are
 //     routed through LinkInternal + AttrAlwaysInline | AttrNoUnwind wrappers
-//     that gate the slow runtime call behind a predicted-not-taken load of
-//     runtime.gcPhase == 1.
-//
-// Keeping this lowering in Stage 6 (which owns shadowFrame layout and GC hooks)
-// keeps Stage 7 (internal/backend/llvm) a pure mechanical LIR-to-LLVM emitter.
+//     that gate the slow runtime call behind a load of runtime.gcPhase == 1
+//     (keeping hot loop write barriers inlined while calling the runtime helper
+//     directly on cold/straight-line paths in AttrMinSize or WB-heavy functions).
 func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	if cgu == nil {
 		return nil
@@ -31,7 +28,7 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 		wordSize = cgu.AddrSize
 	}
 	if wordSize != 4 && wordSize != 8 {
-		return fmt.Errorf("lower: AttachRuntimeInlineHooks unsupported wordSize %d", wordSize)
+		return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks unsupported wordSize %d", wordSize)
 	}
 
 	defined := make(map[string]bool, len(cgu.Funcs))
@@ -43,11 +40,15 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 
 	wantHooks := make(map[string]bool)
 	var wbCalls []*lir.Value
+	type pendingWBCall struct {
+		v   *lir.Value
+		blk ssa.BlockID
+	}
+	var fnWBs []pendingWBCall
 	for _, fn := range cgu.Funcs {
 		if fn.NumBlocks() == 0 {
 			continue
 		}
-		// Never rewrite invoke calls (only non-invoke OpCall values).
 		invoked := make(map[ssa.ValueID]bool)
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
@@ -55,8 +56,11 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 				invoked[b.Control(0)] = true
 			}
 		}
+		skipAllWB := skipInlineWBForFunc(fn)
+		fnWBs = fnWBs[:0]
 		for bi := range fn.NumBlocks() {
-			b := fn.Block(ssa.BlockID(bi))
+			bid := ssa.BlockID(bi)
+			b := fn.Block(bid)
 			for vi := range b.NumValues() {
 				v := fn.Value(b.ValueID(vi))
 				if v.Op != lir.OpCall || invoked[v.ID] || defined[v.AuxSym] {
@@ -66,12 +70,24 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 					continue
 				}
 				if v.AuxSym == "runtime.gcWriteBarrier" || v.AuxSym == "runtime.gcWriteBarrierRange" {
-					if skipInlineWBForFunc(fn) {
-						continue
+					if !skipAllWB {
+						fnWBs = append(fnWBs, pendingWBCall{v: v, blk: bid})
 					}
-					wbCalls = append(wbCalls, v)
+					continue
 				}
 				wantHooks[v.AuxSym] = true
+			}
+		}
+		if len(fnWBs) > 0 {
+			var inLoop []bool
+			if fn.Spec.Attr&lir.AttrMinSize != 0 || len(fnWBs) > 4 {
+				inLoop = computeLIRLoopBlocks(fn)
+			}
+			for _, pw := range fnWBs {
+				if inLoop == nil || inLoop[pw.blk] {
+					wbCalls = append(wbCalls, pw.v)
+					wantHooks[pw.v.AuxSym] = true
+				}
 			}
 		}
 	}
@@ -79,8 +95,6 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 		return nil
 	}
 
-	// Route write-barrier call sites through module-local inline wrappers so the
-	// slow path can still tail-call the external runtime.gcWriteBarrier* symbol.
 	for _, v := range wbCalls {
 		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
 	}
@@ -188,15 +202,48 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			tls := fn.AddValue(b0, lir.OpParam, ptrT, 0, "tls")
 			frame := fn.AddValue(b0, lir.OpParam, ptrT, 1, "frame")
 			nsPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, sfLayout.NSlotsOffset, "", frame)
-			nsVal := fn.AddValue(b0, lir.OpConstInt, i32T, nslots, "")
-			_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nsPtr, nsVal)
-			nrPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, sfLayout.NRangesOffset, "", frame)
-			z32 := fn.AddValue(b0, lir.OpConstInt, i32T, 0, "")
-			_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nrPtr, z32)
+			if wordSize == 8 && sfLayout.NRangesOffset == sfLayout.NSlotsOffset+4 {
+				// Combine NSlots (uint32) and NRanges (uint32, 0) into one
+				// 64-bit store of int64(nslots) on little-endian LP64.
+				hdrVal := fn.AddValue(b0, lir.OpConstInt, wordT, nslots, "")
+				_ = fn.AddValue(b0, lir.OpStore, voidT, 8, "", nsPtr, hdrVal)
+			} else {
+				nsVal := fn.AddValue(b0, lir.OpConstInt, i32T, nslots, "")
+				_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nsPtr, nsVal)
+				nrPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, sfLayout.NRangesOffset, "", frame)
+				z32 := fn.AddValue(b0, lir.OpConstInt, i32T, 0, "")
+				_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nrPtr, z32)
+			}
 			prev := fn.AddValue(b0, lir.OpLoad, ptrT, ptrAlign, "", tls)
 			_ = fn.AddValue(b0, lir.OpStore, voidT, ptrAlign, "", frame, prev)
 			_ = fn.AddValue(b0, lir.OpStore, voidT, ptrAlign, "", tls, frame)
 			fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+		case "runtime.coroSuspend":
+			fn := getOrAddHookFunc(lir.FuncSpec{
+				Sym:     sym,
+				Linkage: lir.LinkAvailableExternally,
+				Vis:     lir.VisDefault,
+				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
+				Sig: lir.FuncSig{
+					Params: []lir.ParamSpec{{TypeID: i32T}, {TypeID: ptrT}},
+				},
+			})
+			b0 := fn.AddBlock()
+			bSet := fn.AddBlock()
+			bDone := fn.AddBlock()
+			stateVal := fn.AddValue(b0, lir.OpParam, i32T, 0, "state")
+			frameVal := fn.AddValue(b0, lir.OpParam, ptrT, 1, "frame")
+			nullP := fn.AddValue(b0, lir.OpConstNull, ptrT, 0, "")
+			nonNil := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpNE, "", frameVal, nullP)
+			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bSet, bDone})
+			statePtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, 2*wordSize, "", frameVal)
+			_ = fn.AddValue(bSet, lir.OpStore, voidT, 4, "", statePtr, stateVal)
+			tlsAddr := fn.AddValue(bSet, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
+			suspPtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, wordSize, "", tlsAddr)
+			_ = fn.AddValue(bSet, lir.OpStore, voidT, ptrAlign, "", suspPtr, frameVal)
+			fn.SetBlock(bSet, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+			fn.SetBlock(bDone, lir.BlockRet, nil, nil)
 
 		case "runtime.gcPop":
 			fn := getOrAddHookFunc(lir.FuncSpec{
@@ -278,7 +325,7 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	}
 
 	if err := cgu.Verify(); err != nil {
-		return fmt.Errorf("lower: AttachRuntimeInlineHooks verify failed: %w", err)
+		return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks verify failed: %w", err)
 	}
 	cgu.Hash = cgu.ComputeHash()
 	return nil
@@ -290,6 +337,10 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 		return v.Type().Kind() == lir.PhysPtr && v.NumArgs() == 0
 	case "runtime.setClosureCtx":
 		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 1 && v.Arg(0).Type().Kind() == lir.PhysPtr
+	case "runtime.coroSuspend":
+		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 2 &&
+			v.Arg(0).Type().Kind() == lir.PhysI32 &&
+			v.Arg(1).Type().Kind() == lir.PhysPtr
 	case "runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop":
 		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 2 &&
 			v.Arg(0).Type().Kind() == lir.PhysPtr &&
@@ -319,4 +370,43 @@ func skipInlineWBForFunc(fn *lir.Func) bool {
 	sym := fn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
 		strings.HasSuffix(sym, "$resumeUnwind")
+}
+
+// computeLIRLoopBlocks marks every block belonging to any natural loop in fn
+// (discovered via back-edges u -> h where h dominates u).
+func computeLIRLoopBlocks(fn *lir.Func) []bool {
+	n := fn.NumBlocks()
+	inLoop := make([]bool, n)
+	if n <= 1 {
+		return inLoop
+	}
+	dt := ssa.BuildDomTree(fn)
+	var work []ssa.BlockID
+	for _, u := range dt.RPO() {
+		bu := fn.Block(u)
+		for si := range bu.NumSuccs() {
+			h := bu.Succ(si)
+			if !dt.Dominates(h, u) {
+				continue
+			}
+			inLoop[h] = true
+			if !inLoop[u] {
+				inLoop[u] = true
+				work = append(work, u)
+			}
+			for len(work) > 0 {
+				cur := work[len(work)-1]
+				work = work[:len(work)-1]
+				bc := fn.Block(cur)
+				for pi := range bc.NumPreds() {
+					p := bc.Pred(pi)
+					if !inLoop[p] && dt.Dominates(h, p) {
+						inLoop[p] = true
+						work = append(work, p)
+					}
+				}
+			}
+		}
+	}
+	return inLoop
 }

@@ -16,37 +16,25 @@ func (e *resumeEmitter) emitResumeEntry(n *resumeNode) {
 	m := e.mDispatch
 	h := e.h
 
-	// Load child pointer from frame.Child and resume PC from child.Resume.
-	childRes, m1 := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{h.uptrTID}, e.childField)
-	m = m1.ID()
-	childVal := childRes[0].ID()
+	// Reuse child pointer and child.Resume PC hoisted into b0 dispatch.
+	childVal := e.entryChildVal
 	e.siteChildVal[si] = childVal
+	childResumeFn := e.entryChildResumeFn
 
-	childHdr := b.AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, childVal)
-	childResumePtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
-	childPCRes, m2 := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
-	m = m2.ID()
-	childResumeFn := b.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
-
-	// Allocate lexical stack &retSlot iff the call returns used results;
-	// otherwise pass nil (explicit discarded-result contract, Proposal 03, section 3.1).
+	// Reuse shared stack &retSlot per distinct return type iff the call returns
+	// used results; otherwise pass nil (explicit discarded-result contract, Proposal 03, section 3.1).
 	var retSlotArg ssa.ValueID
 	if !s.resultsUsed || len(s.resultTypes) == 0 {
 		retSlotArg = e.fb.AddConstNil(blk, h.uptrTID)
-	} else if len(s.resultTypes) == 1 {
-		rTID := s.resultTypes[0]
-		rPtrTID := h.ptrTo(rTID)
-		slotRes, mSlot := b.AddMemOp(goir.OpAlloc, m, 0, 0, rTID, []goir.TypeID{rPtrTID})
-		m = mSlot.ID()
-		e.siteRetSlotPtr[si] = slotRes[0].ID()
-		retSlotArg = b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotRes[0].ID()).ID()
 	} else {
-		stTID := h.multiRetStructType(s.resultTypes)
-		stPtrTID := h.ptrTo(stTID)
-		slotRes, mSlot := b.AddMemOp(goir.OpAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
-		m = mSlot.ID()
-		e.siteRetSlotPtr[si] = slotRes[0].ID()
-		retSlotArg = b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotRes[0].ID()).ID()
+		var rTID goir.TypeID
+		if len(s.resultTypes) == 1 {
+			rTID = s.resultTypes[0]
+		} else {
+			rTID = h.multiRetStructType(s.resultTypes)
+		}
+		e.siteRetSlotPtr[si] = e.retSlotByType[rTID]
+		retSlotArg = e.retSlotRawByType[rTID]
 	}
 
 	// Drive child.ResumeFn(tls, child, retSlotArg) -> int32.
@@ -54,7 +42,7 @@ func (e *resumeEmitter) emitResumeEntry(n *resumeNode) {
 	// FlagDirectCall tells Stage 6 lowerCallIndirect to call it directly without
 	// closure context setup or a *funcval offset-0 code pointer load.
 	statusRes, mInv := b.AddMemOp(goir.OpCallIndirect, m, 0, 0, 0, []goir.TypeID{h.i32TID},
-		childResumeFn.ID(), e.pTLS, childVal, retSlotArg)
+		childResumeFn, e.pTLS, childVal, retSlotArg)
 	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
 	m = mInv.ID()
 	cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
@@ -113,16 +101,22 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		}
 	}
 
-	// 4. Reload ONLY values live across this suspend site from frame.
+	// 4. Reload ONLY demanded values live across this suspend site from frame.
 	for _, origV := range site.LiveAcross {
+		if !e.ssa.isValDemanded(nid, origV) {
+			continue
+		}
 		slotIdx := e.plan.valToSlot[origV]
 		loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID())
 		m = mLoad
 		e.bindLocal(nid, origV, loaded)
 	}
 
-	// 5. Rematerialize conditionally-pruned pure offsets/projections in topological order.
+	// 5. Rematerialize ONLY demanded conditionally-pruned pure offsets/projections in topological order.
 	for _, rv := range s.rematValues {
+		if !e.ssa.isValDemanded(nid, rv) {
+			continue
+		}
 		newID, mNext, err := cloneInstruction(e.work, e.fb, blk, e.fn.Value(rv), m, false, func(old ssa.ValueID) (ssa.ValueID, error) {
 			return e.lookupAt(nid, nil, old)
 		})
@@ -318,11 +312,17 @@ func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChil
 	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, e.stateField, stateConst)
 	m = mState.ID()
 
-	// 4 & 5. Spill live values and zero dead pointer slots before re-suspending.
+	// 4 & 5. Spill only newly-computed/modified live values and zero only
+	// potentially non-nil dead pointer slots before re-suspending.
 	var err error
-	m, err = emitSpillAndZeroDead(h, e.fb, bResusp, m, e.framePtr, site, e.plan, e.slotTIDs, func(origV ssa.ValueID) (ssa.ValueID, error) {
-		return e.lookupAt(nid, segTuples, origV)
-	})
+	m, err = emitSpillAndZeroDead(
+		h, e.fb, bResusp, m, e.framePtr, site, e.plan, e.slotTIDs,
+		func(origV ssa.ValueID) bool { return e.ssa.alreadyInFrame(nid, origV) },
+		func(slotIdx int32) bool { return e.ssa.alreadyZeroSlot(nid, slotIdx) },
+		func(origV ssa.ValueID) (ssa.ValueID, error) {
+			return e.lookupAt(nid, segTuples, origV)
+		},
+	)
 	if err != nil {
 		return err
 	}

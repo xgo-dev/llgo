@@ -20,10 +20,16 @@ const (
 )
 
 // ReachUses is recorded on functions and init statements so the fixed point
-// can combine capabilities from reachable code only.
+// can combine capabilities from reachable code only:
+//   - UsesMethodMetadata (Level 1): observes concrete method-table metadata
+//     (e.g. reflect.Type.NumMethod, reflect.Value.NumMethod) without requiring
+//     uncalled method bodies to remain callable.
+//   - UsesReflect (Level 2): dynamically looks up/invokes methods via
+//     Method / MethodByName / Methods, requiring callable method bodies.
+//   - UsesDynamicIfaceAssert: performs dynamic interface assertions.
 type ReachUses struct {
-	UsesReflect, UsesDynamicIfaceAssert bool
-	RuntimeInit                         RuntimeInitFlags
+	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert bool
+	RuntimeInit                                             RuntimeInitFlags
 }
 
 // InitStmtSummary describes one initializer in canonical source order.
@@ -101,6 +107,7 @@ func (s *RawSummary) Digest() [32]byte {
 	}
 	writeReachUses := func(u ReachUses) {
 		writeBool(u.UsesReflect)
+		writeBool(u.UsesMethodMetadata)
 		writeBool(u.UsesDynamicIfaceAssert)
 		writeU8(uint8(u.RuntimeInit))
 	}
@@ -119,9 +126,32 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v3\x00"))
+	writeBoxedImpls := func(rawImpls []IfaceImpl) {
+		if len(rawImpls) == 0 {
+			writeU64(0)
+			return
+		}
+		impls := slices.Clone(rawImpls)
+		slices.SortFunc(impls, func(a, b IfaceImpl) int {
+			return cmp.Or(
+				cmp.Compare(a.SlotKey, b.SlotKey),
+				cmp.Compare(a.ConcreteMethod, b.ConcreteMethod),
+				cmp.Compare(a.Receiver, b.Receiver),
+			)
+		})
+		impls = slices.Compact(impls)
+		writeU64(uint64(len(impls)))
+		for _, bi := range impls {
+			writeStr(bi.SlotKey)
+			writeStr(bi.ConcreteMethod)
+			writeStr(bi.Receiver)
+		}
+	}
+
+	h.Write([]byte("llgo-goir-raw-summary-v6\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
+	writeBool(s.HasFuncBoxedImpls)
 
 	if r := s.Reach; r == nil {
 		writeU8(0)
@@ -167,9 +197,12 @@ func (s *RawSummary) Digest() [32]byte {
 		f := &s.Funcs[idx]
 		writeReachUses(f.ReachUses)
 		writeStr(f.Sym)
+		writeStr(f.MethodSlotKey)
 		writeStrSet(f.DataRefs)
 		writeStrSet(f.DirectCalls)
 		writeStrSet(f.IfaceCallSlots)
+		writeStrSet(f.IfaceMethodNames)
+		writeBoxedImpls(f.BoxedImpls)
 		if len(f.FuncValSigs) == 0 {
 			writeU64(0)
 		} else {
@@ -188,6 +221,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
+		writeBool(f.LocalMayPanic)
 		writeBool(f.HasLoop)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)
@@ -240,18 +274,20 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	if len(s.BoxedImpls) == 0 {
+	writeBoxedImpls(s.BoxedImpls)
+
+	if len(s.IfaceMethodSets) == 0 {
 		writeU64(0)
 	} else {
-		impls := slices.Clone(s.BoxedImpls)
-		slices.SortFunc(impls, func(a, b IfaceImpl) int {
-			return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
-		})
-		impls = slices.Compact(impls)
-		writeU64(uint64(len(impls)))
-		for _, bi := range impls {
-			writeStr(bi.SlotKey)
-			writeStr(bi.ConcreteMethod)
+		keys := make([]string, 0, len(s.IfaceMethodSets))
+		for k := range s.IfaceMethodSets {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		writeU64(uint64(len(keys)))
+		for _, k := range keys {
+			writeStr(k)
+			writeStrSet(s.IfaceMethodSets[k])
 		}
 	}
 

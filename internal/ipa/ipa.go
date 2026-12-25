@@ -161,6 +161,7 @@ type FuncFacts struct {
 	reachable         bool
 	maySuspend        bool
 	maySafepoint      bool
+	mayPanic          bool
 	noNormalSafepoint bool
 	escape            EscapeSummary
 }
@@ -168,23 +169,26 @@ type FuncFacts struct {
 func (f FuncFacts) Reachable() bool       { return f.reachable }
 func (f FuncFacts) MaySuspend() bool      { return f.maySuspend }
 func (f FuncFacts) MaySafepoint() bool    { return f.maySafepoint }
+func (f FuncFacts) MayPanic() bool        { return f.mayPanic }
 func (f FuncFacts) IsPureLeaf() bool      { return f.noNormalSafepoint }
 func (f FuncFacts) Escape() EscapeSummary { return f.escape }
 
 // IfaceSlotFacts is the frozen closed-world RTA/WPD view of one interface method slot.
-// Zero value conservatively reports MaySuspend() == true for open-world,
-// shared-stdlib, or unindexed interface slots.
+// Zero value conservatively reports MaySuspend() == true and MayPanic() == true
+// for open-world, shared-stdlib, or unindexed interface slots.
 type IfaceSlotFacts struct {
 	monoTarget string
 	biTargets  [2]string
 	hasBi      bool
 	noSuspend  bool
+	noPanic    bool
 	escape     EscapeSummary
 }
 
 func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarget, s.monoTarget != "" }
 func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
 func (s IfaceSlotFacts) MaySuspend() bool                    { return !s.noSuspend }
+func (s IfaceSlotFacts) MayPanic() bool                      { return !s.noPanic }
 func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
 
 // FactoryKey uniquely identifies one (factory callee, interface method slot) devirtualization edge
@@ -206,18 +210,21 @@ type factoryCallEdge struct {
 
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
-	packages         map[string]PkgFacts
-	caps             ProgramCaps
-	funcs            map[string]FuncFacts
-	ifaceSlots       map[string]IfaceSlotFacts
-	funcSigNoSuspend map[string]bool // Closed-world canonical Go func signatures proven non-suspending
-	factoryMethods   map[FactoryKey]string
-	factoryIdxOnce   sync.Once
-	factoryByCall    map[string][]factorySlotEdge
-	factoryBySlot    map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
-	inlineSummaries  map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
-	pkgSliceHash     map[string][32]byte
-	hasCCallback     bool
+	packages            map[string]PkgFacts
+	caps                ProgramCaps
+	funcs               map[string]FuncFacts
+	ifaceSlots          map[string]IfaceSlotFacts
+	funcSigNoSuspend    map[string]bool // Closed-world canonical Go func signatures proven non-suspending
+	funcSigNoPanic      map[string]bool // Closed-world canonical Go func signatures proven non-panicking
+	liveMethodNames     []string        // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
+	liveMethodNamesHash [32]byte        // Canonical digest of liveMethodNames for SliceHash invalidation
+	factoryMethods      map[FactoryKey]string
+	factoryIdxOnce      sync.Once
+	factoryByCall       map[string][]factorySlotEdge
+	factoryBySlot       map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
+	inlineSummaries     map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
+	pkgSliceHash        map[string][32]byte
+	hasCCallback        bool
 }
 
 // unknownFuncFacts is the conservative fallback returned for any symbol
@@ -228,6 +235,7 @@ type ProgramFacts struct {
 var unknownFuncFacts = FuncFacts{
 	maySuspend:   true,
 	maySafepoint: true,
+	mayPanic:     true,
 }
 
 // Func returns the resolved FuncFacts for sym. If p is nil, sym is missing
@@ -297,6 +305,16 @@ func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
 	return !p.funcSigNoSuspend[sigKey]
 }
 
+// FuncSigMayPanicForPkg reports whether a typed Go OpCallIndirect with
+// canonical signature sigKey inside pkgPath may panic / unwind. Shared stdlib
+// packages, open-world hosts, and unknown signatures conservatively return true.
+func (p *ProgramFacts) FuncSigMayPanicForPkg(pkgPath, sigKey string) bool {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return !p.funcSigNoPanic[sigKey]
+}
+
 // FactoryMethodForPkg returns the factory-devirtualized target permitted when
 // compiling pkgPath (always false for shared stdlib packages).
 func (p *ProgramFacts) FactoryMethodForPkg(pkgPath, callSym, slotKey string) (string, bool) {
@@ -306,14 +324,49 @@ func (p *ProgramFacts) FactoryMethodForPkg(pkgPath, callSym, slotKey string) (st
 	return p.FactoryMethod(callSym, slotKey)
 }
 
-// NeedsAllMethodTablesForPkg reports whether pkgPath must retain full method
-// tables. Shared stdlib packages conservatively return true so one cached `.o`
-// works for both reflect-using and reflect-free entries.
+// MethodMetadataObservableForPkg reports Level 1 IPA reachability: whether
+// pkgPath must retain full concrete UncommonType method metadata (Mcount,
+// Xcount, Name, Mtyp) so reflect.Type.NumMethod / reflect.Value.NumMethod
+// return exact Go counts without retaining uncalled method bodies. Shared
+// stdlib packages conservatively return true.
+func (p *ProgramFacts) MethodMetadataObservableForPkg(pkgPath string) bool {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return p.caps.MethodMetadataObservable()
+}
+
+// MethodBodyCallable reports Level 2 IPA reachability: whether sym's body may
+// be invoked directly, via interface dispatch, or via dynamic reflection
+// lookup (Method / MethodByName / Methods).
+func (p *ProgramFacts) MethodBodyCallable(sym string) bool {
+	return p.Func(sym).Reachable()
+}
+
+// NeedsAllMethodTablesForPkg reports Level 2 full-table reachability: whether
+// pkgPath must retain all concrete method bodies and callable method tables.
+// Shared stdlib packages conservatively return true so one cached `.o` works
+// for both reflect-using and reflect-free entries.
 func (p *ProgramFacts) NeedsAllMethodTablesForPkg(pkgPath string) bool {
 	if p == nil || p.IsSharedStdPkg(pkgPath) {
 		return true
 	}
 	return p.caps.NeedsAllMethodTables()
+}
+
+// LiveMethodNamesForPkg returns the sorted set of canonical interface method
+// keys that pkgPath must retain in UncommonType method tables, or nil when
+// pkgPath must retain all method tables (NeedsAllMethodTablesForPkg == true).
+// An empty non-nil slice indicates that no interface methods are live and all
+// concrete UncommonType tables may be omitted.
+func (p *ProgramFacts) LiveMethodNamesForPkg(pkgPath string) []string {
+	if p == nil || p.NeedsAllMethodTablesForPkg(pkgPath) {
+		return nil
+	}
+	if len(p.liveMethodNames) == 0 {
+		return []string{}
+	}
+	return slices.Clone(p.liveMethodNames)
 }
 
 // InlineCandidate returns a cloned FuncSummary for sym if and only if Stage 3
@@ -331,6 +384,8 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
+	fs.BoxedImpls = slices.Clone(fs.BoxedImpls)
 	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
 	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)

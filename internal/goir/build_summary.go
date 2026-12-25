@@ -2,7 +2,6 @@ package goir
 
 import (
 	"cmp"
-	"fmt"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
@@ -20,32 +19,47 @@ func ComputeSummary(p *Package) *RawSummary {
 	}
 	var existingReach *ReachSummary
 	var existingBoxed []IfaceImpl
+	var existingFuncBoxed map[string][]IfaceImpl
+	hasFuncBoxed := false
 	if prev := p.summary; prev != nil {
 		existingReach = prev.Reach.clone()
 		existingBoxed = slices.Clone(prev.BoxedImpls)
+		if prev.HasFuncBoxedImpls {
+			hasFuncBoxed = true
+			existingFuncBoxed = make(map[string][]IfaceImpl, len(prev.Funcs))
+			for i := range prev.Funcs {
+				if len(prev.Funcs[i].BoxedImpls) > 0 {
+					existingFuncBoxed[prev.Funcs[i].Sym] = slices.Clone(prev.Funcs[i].BoxedImpls)
+				}
+			}
+		}
 	}
 	if existingReach == nil {
 		existingReach = &ReachSummary{InitPure: true}
 	}
 
 	raw := &RawSummary{
-		PkgPath:    p.PkgPath(),
-		Reach:      existingReach,
-		Funcs:      make([]FuncSummary, 0, p.NumFuncs()),
-		BoxedImpls: existingBoxed,
+		PkgPath:           p.PkgPath(),
+		Reach:             existingReach,
+		Funcs:             make([]FuncSummary, 0, p.NumFuncs()),
+		BoxedImpls:        existingBoxed,
+		HasFuncBoxedImpls: hasFuncBoxed,
 	}
 
-	importsReflect := slices.Contains(existingReach.Imports, "reflect")
 	boxedMethods := boxedMethodSet(existingBoxed)
+	var ifaceMethodSets map[string][]string
 	for i := range p.NumFuncs() {
 		f := p.FuncAt(i)
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(p, f, defaultInlineCostLimit, importsReflect, boxedMethods)
+		fs := summarizeFunc(p, f, defaultInlineCostLimit, boxedMethods, &ifaceMethodSets)
+		if hasFuncBoxed {
+			fs.BoxedImpls = existingFuncBoxed[fs.Sym]
+		}
 		raw.Funcs = append(raw.Funcs, fs)
-		raw.Reach.ReachUses = mergeReachUses(raw.Reach.ReachUses, fs.ReachUses)
 	}
+	raw.IfaceMethodSets = ifaceMethodSets
 	refinePkgLocalEscapes(p, raw.Funcs)
 
 	raw.Hash = raw.Digest()
@@ -54,15 +68,11 @@ func ComputeSummary(p *Package) *RawSummary {
 
 func (b *pkgBuilder) buildRawSummary() *RawSummary {
 	imports := make([]string, 0, len(b.rawPkg.Imports()))
-	importsReflect := false
 	for _, imp := range b.rawPkg.Imports() {
 		if imp == nil {
 			continue
 		}
 		imports = append(imports, imp.Path())
-		if imp.Path() == "reflect" {
-			importsReflect = true
-		}
 	}
 	slices.Sort(imports)
 	imports = slices.Compact(imports)
@@ -85,30 +95,34 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		if !st.Pure {
 			reach.InitPure = false
 		}
-		reach.ReachUses = mergeReachUses(reach.ReachUses, st.ReachUses)
 	}
 	if len(reach.SymbolRefs) == 0 {
 		reach.SymbolRefs = nil
 	}
 
 	raw := &RawSummary{
-		PkgPath:      b.pkg.PkgPath(),
-		Reach:        reach,
-		Funcs:        make([]FuncSummary, 0, b.pkg.NumFuncs()),
-		BoxedImpls:   b.collectBoxedImpls(),
-		HasCCallback: b.hasCCallback,
+		PkgPath:           b.pkg.PkgPath(),
+		Reach:             reach,
+		Funcs:             make([]FuncSummary, 0, b.pkg.NumFuncs()),
+		BoxedImpls:        b.collectBoxedImpls(),
+		HasFuncBoxedImpls: true,
+		HasCCallback:      b.hasCCallback,
 	}
 
 	boxedMethods := boxedMethodSet(raw.BoxedImpls)
+	directImplCache := make(map[gotypes.Type][]IfaceImpl)
+	compImplCache := make(map[gotypes.Type][]IfaceImpl)
+	var ifaceMethodSets map[string][]string
 	for i := range b.pkg.NumFuncs() {
 		f := b.pkg.FuncAt(i)
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, importsReflect, boxedMethods)
+		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, boxedMethods, &ifaceMethodSets)
+		fs.BoxedImpls = b.collectFuncBoxedImpls(f.Sym(), directImplCache, compImplCache)
 		raw.Funcs = append(raw.Funcs, fs)
-		reach.ReachUses = mergeReachUses(reach.ReachUses, fs.ReachUses)
 	}
+	raw.IfaceMethodSets = ifaceMethodSets
 	refinePkgLocalEscapes(b.pkg, raw.Funcs)
 
 	raw.Hash = raw.Digest()
@@ -204,6 +218,7 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 		// ANY interface (empty or non-empty) so downstream dynamic assertions such
 		// as `w.(io.StringWriter)` or `r.(flate.Reader)` never miss implementations
 		// during Stage 3 IPA RTA / devirtualization.
+		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
 		for i := range mset.Len() {
 			sel := mset.At(i)
 			fn, ok := sel.Obj().(*gotypes.Func)
@@ -220,11 +235,16 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 			out = append(out, IfaceImpl{
 				SlotKey:        slotKey,
 				ConcreteMethod: concreteSym,
+				Receiver:       recvName,
 			})
 		}
 	}
 	slices.SortFunc(out, func(a, c IfaceImpl) int {
-		return cmp.Or(cmp.Compare(a.SlotKey, c.SlotKey), cmp.Compare(a.ConcreteMethod, c.ConcreteMethod))
+		return cmp.Or(
+			cmp.Compare(a.SlotKey, c.SlotKey),
+			cmp.Compare(a.ConcreteMethod, c.ConcreteMethod),
+			cmp.Compare(a.Receiver, c.Receiver),
+		)
 	})
 	return slices.Compact(out)
 }
@@ -232,6 +252,7 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 func mergeReachUses(a, b ReachUses) ReachUses {
 	return ReachUses{
 		UsesReflect:            a.UsesReflect || b.UsesReflect,
+		UsesMethodMetadata:     a.UsesMethodMetadata || b.UsesMethodMetadata,
 		UsesDynamicIfaceAssert: a.UsesDynamicIfaceAssert || b.UsesDynamicIfaceAssert,
 		RuntimeInit:            a.RuntimeInit | b.RuntimeInit,
 	}
@@ -250,7 +271,7 @@ func boxedMethodSet(impls []IfaceImpl) map[string]bool {
 	return out
 }
 
-func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bool, boxedMethods map[string]bool) FuncSummary {
+func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[string]bool, ifaceMethodSets *map[string][]string) FuncSummary {
 	sym := f.Sym()
 	pkgPath := p.PkgPath()
 	isInit := sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
@@ -267,8 +288,22 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 		Sym:    sym,
 		IsRoot: isMain || f.IsExported() || p.Policy().SeedAllFuncsInReach(),
 	}
-	if pkgImportsReflect {
-		fs.UsesReflect = true
+	if !f.IsDecl() {
+		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
+	}
+	switch sym {
+	case "runtime.GC", "runtime.rtRunGC", "runtime.gcCollect",
+		"runtime.gcAlloc", "runtime.gcAllocNoScan":
+		fs.LocalSafepoint = true
+	case "runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0", "runtime.rtCallResume":
+		fs.LocalSafepoint = true
+		fs.LocalMayPanic = true
+	}
+	isReflectImpl := isReflectInternalMethodImpl(sym)
+	isReflectMetaImpl := isReflectInternalMethodMetaImpl(sym)
+	if isAnyReflectPkgSym(sym) {
+		fs.RuntimeInit |= UsesPanic | UsesAlloc
 	}
 
 	if f.IsDecl() {
@@ -277,6 +312,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 		// Blocking external C declarations without //llgo:nonblocking act as safepoints.
 		if f.Sig().IsNativeFunc() && f.Policy()&PolicyNonBlocking == 0 {
 			fs.LocalSafepoint = true
+			fs.LocalMayPanic = true
+		} else if !f.Sig().IsNativeFunc() && !isNonPanicRuntimeSym(sym) {
+			fs.LocalMayPanic = true
 		}
 		return fs
 	}
@@ -284,18 +322,27 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	if p.PkgPath() == "runtime" && f.Sym() == "runtime.rtPublishLeafFrame" {
 		fs.LocalSuspend = true
 	}
+	if isDirectPanicSym(sym) {
+		fs.LocalMayPanic = true
+	}
 
 	directCalls := make(map[string]struct{})
 	ifaceSlots := make(map[string]struct{})
+	ifaceMethodNames := make(map[string]struct{})
 	dataRefs := make(map[string]struct{})
 	funcValSigs := make(map[FuncSigTarget]struct{})
 	indirectCallSigs := make(map[string]struct{})
+	nonEscSpawnDefer := collectNonEscapingSpawnOrDeferVals(f)
 
 	var inlineCost int32
 	disallowInline := false
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
+		if blk.Kind() == BlockExit {
+			fs.LocalMayPanic = true
+			fs.RuntimeInit |= UsesPanic
+		}
 		for vi := range blk.NumValues() {
 			v := f.Value(blk.ValueID(vi))
 			op := v.Op()
@@ -311,6 +358,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			if IsLocalPanicValue(v) {
 				fs.RuntimeInit |= UsesPanic
 			}
+			if !fs.LocalMayPanic && valueLocalMayPanic(p, f, v) {
+				fs.LocalMayPanic = true
+			}
 			switch op {
 			case OpCall:
 				if name := v.SymName(); name != "" {
@@ -318,12 +368,18 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
-					if strings.HasPrefix(name, "reflect.") || strings.Contains(name, "reflect.") {
+					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
+						fs.UsesMethodMetadata = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					} else if isAnyReflectPkgSym(name) {
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
 					}
 				}
 			case OpCallIndirect:
-				if !isNonSuspendingRuntimeIndirect(pkgPath, sym) {
+				if !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					if !v.HasFlag(FlagDirectCall) && v.NumArgs() > 0 {
 						if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
 							indirectCallSigs[sk] = struct{}{}
@@ -335,8 +391,27 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					}
 				}
 			case OpIfaceCall:
-				if slot := v.SymName(); slot != "" {
+				slot, reqSlots := ifaceCallSlotInfo(v)
+				if slot != "" {
 					ifaceSlots[slot] = struct{}{}
+					if len(reqSlots) > 1 {
+						if *ifaceMethodSets == nil {
+							*ifaceMethodSets = make(map[string][]string)
+						}
+						if _, ok := (*ifaceMethodSets)[slot]; !ok {
+							(*ifaceMethodSets)[slot] = reqSlots
+						}
+					}
+				}
+				if mk := ifaceCallMethodKey(v); mk != "" {
+					ifaceMethodNames[mk] = struct{}{}
+				}
+				if !isReflectImpl && isReflectMethodLookupSlot(v.SymName()) {
+					fs.UsesReflect = true
+					fs.RuntimeInit |= UsesPanic | UsesAlloc
+				} else if !isReflectMetaImpl && isReflectMethodMetadataSlot(v.SymName()) {
+					fs.UsesMethodMetadata = true
+					fs.RuntimeInit |= UsesPanic | UsesAlloc
 				}
 			case OpGlobalAddr:
 				if name := v.SymName(); name != "" {
@@ -348,20 +423,38 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			case OpFuncAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
-					if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
-						funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+					if !isReflectImpl && isReflectMethodLookupSym(name) {
+						fs.UsesReflect = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
+						fs.UsesMethodMetadata = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
+					if !nonEscSpawnDefer[v.ID()] {
+						if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
+							funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+						}
 					}
 				}
 			case OpMakeClosure:
 				fs.RuntimeInit |= UsesAlloc
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
-					ft := v.Type()
-					if ft.IsTuple() && ft.NumTupleElems() > 0 {
-						ft = ft.TupleElem(0)
+					if !isReflectImpl && isReflectMethodLookupSym(name) {
+						fs.UsesReflect = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
+						fs.UsesMethodMetadata = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
 					}
-					if sk := CanonicalFuncSigKey(ft); sk != "" {
-						funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+					if !nonEscSpawnDefer[v.ID()] {
+						ft := v.Type()
+						if ft.IsTuple() && ft.NumTupleElems() > 0 {
+							ft = ft.TupleElem(0)
+						}
+						if sk := CanonicalFuncSigKey(ft); sk != "" {
+							funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+						}
 					}
 				}
 			case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat, OpMapMake:
@@ -382,6 +475,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					if srcT.Kind() == TypeInterface && dstT.Kind() == TypeInterface &&
 						!dstT.IsEmptyInterface() && !srcT.Identical(dstT) {
 						fs.UsesDynamicIfaceAssert = true
+						collectDirectIfaceMethodNames(dstT, ifaceMethodNames)
+					} else if dstT.Kind() == TypeInterface && dstT.IsEmptyInterface() &&
+						srcT.Kind() == TypePointer && srcT.Elem().Kind() == TypeInterface && !srcT.Elem().IsEmptyInterface() {
+						// reflect.TypeFor[I]() / reflect.TypeOf((*I)(nil)) for Type.Implements(I).
+						collectDirectIfaceMethodNames(srcT.Elem(), ifaceMethodNames)
 					}
 				}
 			case OpConvert:
@@ -401,9 +499,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 				fs.RuntimeInit |= UsesConcurrency
 				disallowInline = true
 				if name := v.SymName(); name != "" {
-					directCalls[name] = struct{}{}
-				} else {
-					fs.HasIndirectCall = true
+					dataRefs[name] = struct{}{}
 				}
 			case OpDeferPush:
 				fs.RuntimeInit |= UsesPanic
@@ -436,6 +532,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					at := p.Type(v.AuxType())
 					if at.Kind() == TypeInterface && !at.IsEmptyInterface() {
 						fs.UsesDynamicIfaceAssert = true
+						collectDirectIfaceMethodNames(at, ifaceMethodNames)
 					}
 				}
 			case OpCoroSuspend:
@@ -455,6 +552,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 
 	fs.DirectCalls = sortedKeys(directCalls)
 	fs.IfaceCallSlots = sortedKeys(ifaceSlots)
+	fs.IfaceMethodNames = sortedKeys(ifaceMethodNames)
 	fs.DataRefs = sortedKeys(dataRefs)
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
@@ -470,215 +568,4 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	}
 
 	return fs
-}
-
-func sortedKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
-func sortedFuncSigTargets(m map[FuncSigTarget]struct{}) []FuncSigTarget {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]FuncSigTarget, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.SortFunc(out, func(a, b FuncSigTarget) int {
-		return cmp.Or(cmp.Compare(a.SigKey, b.SigKey), cmp.Compare(a.TargetSym, b.TargetSym))
-	})
-	return out
-}
-
-// CanonicalFuncSigKey returns a package-independent canonical signature key
-// for a Go function type, ignoring any outer named function type so Go
-// conversions (e.g. http.HandlerFunc <-> func(ResponseWriter, *Request)) share
-// one indirect-call partition. Returns "" for invalid or non-Go-function types.
-func CanonicalFuncSigKey(t Type) string {
-	if !t.Valid() || t.Kind() != TypeFunc || t.IsNativeFunc() {
-		return ""
-	}
-	var sb strings.Builder
-	var active []TypeID
-	var writeType func(ct Type)
-	writeFuncBody := func(ft Type) {
-		sb.WriteString("func(")
-		for i := range ft.NumParams() {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			if ft.IsVariadic() && i == ft.NumParams()-1 {
-				sb.WriteString("...")
-			}
-			writeType(ft.Param(i))
-		}
-		sb.WriteString(")->(")
-		for i := range ft.NumResults() {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			writeType(ft.Result(i))
-		}
-		sb.WriteByte(')')
-	}
-	writeType = func(ct Type) {
-		if !ct.Valid() {
-			sb.WriteString("<invalid>")
-			return
-		}
-		if name := ct.Name(); name != "" {
-			sb.WriteString(name)
-			return
-		}
-		for i := len(active) - 1; i >= 0; i-- {
-			if active[i] == ct.ID() {
-				fmt.Fprintf(&sb, "@%d", len(active)-i)
-				return
-			}
-		}
-		active = append(active, ct.ID())
-		defer func() { active = active[:len(active)-1] }()
-		switch ct.Kind() {
-		case TypePointer:
-			sb.WriteByte('*')
-			writeType(ct.Elem())
-		case TypeSlice:
-			sb.WriteString("[]")
-			writeType(ct.Elem())
-		case TypeArray:
-			fmt.Fprintf(&sb, "[%d]", ct.ArrayLen())
-			writeType(ct.Elem())
-		case TypeMap:
-			sb.WriteString("map[")
-			writeType(ct.Key())
-			sb.WriteByte(']')
-			writeType(ct.Elem())
-		case TypeChan:
-			switch ct.ChanDir() {
-			case 1:
-				sb.WriteString("<-chan ")
-			case 2:
-				sb.WriteString("chan<- ")
-			default:
-				sb.WriteString("chan ")
-			}
-			writeType(ct.Elem())
-		case TypeStruct:
-			sb.WriteString("struct{")
-			pkgPath := ""
-			if ct.pkg != nil {
-				pkgPath = ct.pkg.pkgPath
-			}
-			for i := range ct.NumFields() {
-				if i > 0 {
-					sb.WriteByte(';')
-				}
-				fld := ct.Field(i)
-				if fld.Embedded {
-					sb.WriteByte('!')
-				}
-				if np := normalizeIdentPkg(fld.Name, fld.PkgPath, pkgPath); np != "" {
-					sb.WriteString(np)
-					sb.WriteByte('.')
-				}
-				sb.WriteString(fld.Name)
-				sb.WriteByte(' ')
-				writeType(ct.FieldType(i))
-				if fld.Tag != "" {
-					fmt.Fprintf(&sb, " %q", fld.Tag)
-				}
-			}
-			sb.WriteByte('}')
-		case TypeInterface:
-			if ct.IsEmptyInterface() {
-				sb.WriteString("any")
-				return
-			}
-			sb.WriteString("interface{")
-			pkgPath := ""
-			if ct.pkg != nil {
-				pkgPath = ct.pkg.pkgPath
-			}
-			for i := range ct.NumMethods() {
-				if i > 0 {
-					sb.WriteByte(';')
-				}
-				m := ct.Method(i)
-				if np := normalizeIdentPkg(m.Name, m.PkgPath, pkgPath); np != "" {
-					sb.WriteString(np)
-					sb.WriteByte('.')
-				}
-				sb.WriteString(m.Name)
-				writeFuncBody(ct.MethodSig(i))
-			}
-			sb.WriteByte('}')
-		case TypeFunc:
-			if ct.IsNativeFunc() {
-				fmt.Fprintf(&sb, "cfunc(%d)", ct.CallConv())
-			}
-			writeFuncBody(ct)
-		case TypeVector:
-			fmt.Fprintf(&sb, "vec<%d,", ct.ArrayLen())
-			writeType(ct.Elem())
-			sb.WriteByte('>')
-		default:
-			sb.WriteString(ct.Kind().String())
-		}
-	}
-	writeFuncBody(t)
-	return sb.String()
-}
-
-// detectFactoryReturnType checks whether every BlockRet of f returns a single
-// concrete type boxed via OpMakeIface into return slot 0 (e.g. `New() Reader` -> `*pkg.Impl`).
-func detectFactoryReturnType(p *Package, f Func) string {
-	sig := f.Sig()
-	if sig.NumResults() == 0 || sig.Result(0).Kind() != TypeInterface {
-		return ""
-	}
-	var common string
-	foundRet := false
-	for bi := range f.NumBlocks() {
-		blk := f.BlockAt(bi)
-		if blk.Kind() != BlockRet || blk.NumControls() == 0 {
-			continue
-		}
-		foundRet = true
-		rv := f.Value(blk.Control(0))
-		if rv.Op() == OpSelectN && rv.AuxInt() == 0 {
-			rv = rv.Arg(0)
-		}
-		if rv.Op() != OpMakeIface || !p.validTypeID(rv.AuxType()) {
-			return ""
-		}
-		ct := p.Type(rv.AuxType())
-		if ct.Kind() == TypeInterface {
-			return ""
-		}
-		name := ct.String()
-		if name == "" {
-			return ""
-		}
-		if common == "" {
-			common = name
-		} else if common != name {
-			return ""
-		}
-	}
-	if !foundRet {
-		return ""
-	}
-	return common
-}
-
-func isNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
-	return rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym)
 }

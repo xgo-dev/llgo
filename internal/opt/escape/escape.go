@@ -371,7 +371,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, addFlow)
 
 			case goir.OpIfaceCall:
-				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName())
+				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v))
 				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addFlow)
 
 			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall,

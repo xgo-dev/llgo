@@ -440,7 +440,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		bTrap := fl.lirFn.AddBlock()
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
-		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", ptr)
+		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", nilPtr)
 		fl.finishPanicBlock(bTrap, pCall, v.Pos())
 		fl.curBlk = bOK
 		return nil
@@ -687,7 +687,6 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(callID, nil)
 		fl.noWBSet[callID] = true
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {
@@ -703,7 +702,6 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		args = append(args, fl.resolveArgs(v)...)
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.coroSuspend", args...)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(callID, nil)
 		return nil
 
 	default:

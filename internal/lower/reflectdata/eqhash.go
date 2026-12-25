@@ -1,6 +1,8 @@
 package reflectdata
 
 import (
+	"strconv"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
@@ -18,6 +20,27 @@ func addCall(blk *lir.Block, resT lir.TypeID, sym string, noUnwind bool, args ..
 func (e *emitter) ensureEqFuncVal(t goir.Type) string {
 	fnSym := e.synthesizeEq(t)
 	return e.emitFuncValGlobal(e.eqValSym(t), fnSym)
+}
+
+func (e *emitter) ensureRegularMemEqFuncVal(size int64) string {
+	szStr := strconv.FormatInt(size, 10)
+	fnSym := "rtti.eq.mem" + szStr
+	if !e.seenFuncs[fnSym] {
+		e.seenFuncs[fnSym] = true
+		e.ensureTypes()
+		roPtr := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}
+		fn := e.cgu.AddFunc(lir.FuncSpec{
+			Sym:     fnSym,
+			Sig:     lir.FuncSig{CallConv: e.callConv, Params: []lir.ParamSpec{roPtr, roPtr}, Results: []lir.TypeID{e.i1T}},
+			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: lir.AttrNoUnwind,
+		})
+		b0 := fn.NewBlock()
+		pa := b0.AddValue(lir.OpParam, e.ptrT, 0, "a").ID
+		pb := b0.AddValue(lir.OpParam, e.ptrT, 1, "b").ID
+		sz := b0.AddValue(lir.OpConstInt, e.wordT, size, "").ID
+		b0.Set(lir.BlockRet, []lir.ValueID{addCall(b0, e.i1T, "runtime.memequal", true, pa, pb, sz)}, nil)
+	}
+	return e.emitFuncValGlobal("rtti.eqval.mem"+szStr, fnSym)
 }
 
 // ensureHashFuncVal synthesizes rtti.hash.<key> and wraps it in the static

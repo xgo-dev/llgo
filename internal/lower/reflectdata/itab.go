@@ -232,6 +232,49 @@ type indexedConcrete struct {
 	methods map[string]concreteMethod // keyed by methodKey(name, pkgPath)
 }
 
+func (e *emitter) isCallableUncommonMethod(m concreteMethod) bool {
+	if !e.opts.PruneMethodTables {
+		return true
+	}
+	if len(e.opts.LiveMethodNames) == 0 {
+		return false
+	}
+	return e.isLiveConcreteMethod(m)
+}
+
+func (e *emitter) isLiveConcreteMethod(m concreteMethod) bool {
+	if !e.opts.PruneMethodTables || e.opts.LiveMethodNames == nil {
+		return true
+	}
+	if e.opts.LiveMethodNames[methodKey(m.name, m.pkgPath)] {
+		return true
+	}
+	if m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
+		if sk := goir.MethodSlotKey(m.name, m.pkgPath, e.pkg.PkgPath(), e.pkg.Type(m.sig), true); sk != "" && e.opts.LiveMethodNames[sk] {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *emitter) isLiveIfaceMethod(iface goir.Type, mi int) bool {
+	if !e.opts.PruneMethodTables || e.opts.LiveMethodNames == nil {
+		return true
+	}
+	m := iface.Method(mi)
+	mPkg := m.PkgPath
+	if mPkg == "" {
+		mPkg = e.pkg.PkgPath()
+	}
+	if e.opts.LiveMethodNames[methodKey(m.Name, mPkg)] {
+		return true
+	}
+	if sk := goir.MethodSlotKey(m.Name, mPkg, e.pkg.PkgPath(), iface.MethodSig(mi), false); sk != "" && e.opts.LiveMethodNames[sk] {
+		return true
+	}
+	return false
+}
+
 func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) (ifnSyms []string, rawSyms []string) {
 	n := iface.NumMethods()
 	if len(ic.methods) < n {
@@ -252,7 +295,11 @@ func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) (i
 		if !methodSigMatches(e.pkg.Type(cm.sig), iface.MethodSig(mi)) {
 			return nil, nil
 		}
-		ifnSyms = append(ifnSyms, e.methodIfaceCallSym(ic.typ, cm))
+		if e.isLiveIfaceMethod(iface, mi) {
+			ifnSyms = append(ifnSyms, e.methodIfaceCallSym(ic.typ, cm))
+		} else {
+			ifnSyms = append(ifnSyms, "")
+		}
 		rawSyms = append(rawSyms, cm.sym)
 	}
 	return ifnSyms, rawSyms
@@ -427,6 +474,10 @@ func (e *emitter) emitItables() {
 					okAll := true
 					for mi := range dstT.NumMethods() {
 						m := dstT.Method(mi)
+						if !e.isLiveIfaceMethod(dstT, mi) {
+							cand = append(cand, "")
+							continue
+						}
 						rawSym := boxedMethodsByRecv[recvKey][m.Name]
 						promotedFromVal := false
 						if rawSym == "" && strings.HasPrefix(recvKey, "*") {
@@ -464,6 +515,10 @@ func (e *emitter) emitItables() {
 					okAll := true
 					for mi := range dstT.NumMethods() {
 						m := dstT.Method(mi)
+						if !e.isLiveIfaceMethod(dstT, mi) {
+							cand = append(cand, "")
+							continue
+						}
 						mSig := dstT.MethodSig(mi)
 						var rawSym string
 						for fi2 := range e.pkg.NumFuncs() {
@@ -542,7 +597,9 @@ func (e *emitter) emitItables() {
 			lir.Reloc{Offset: ws, Sym: r.concreteSym, Kind: lir.RelocAbsPtr},
 		)
 		for i, mSym := range r.methods {
-			relocs = append(relocs, lir.Reloc{Offset: funOff + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsPtr})
+			if mSym != "" {
+				relocs = append(relocs, lir.Reloc{Offset: funOff + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsPtr})
+			}
 		}
 		e.addGlobalIfNew(lir.Global{
 			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR,

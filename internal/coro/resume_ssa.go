@@ -23,15 +23,215 @@ type absPhi struct {
 }
 
 type resumeSSAPlan struct {
-	numVals    absVal
-	curDef     []map[ssa.ValueID]absVal // per-node resolved absVal (seeded with local defs)
-	memIn      []absVal                 // per-node incoming memory absVal
-	memOut     []absVal                 // per-node locally produced outgoing memory absVal (0 if pure)
-	memPhi     []*absPhi                // surviving non-trivial memory Phi per node (nil if none)
-	phisByID   map[absVal]*absPhi
-	activePhis [][]*absPhi // surviving non-trivial data Phis per node, sorted by origVal
-	globalIDs  map[ssa.ValueID]absVal
-	globalOrig map[absVal]ssa.ValueID
+	numVals          absVal
+	curDef           []map[ssa.ValueID]absVal // per-node resolved absVal (seeded with local defs)
+	memIn            []absVal                 // per-node incoming memory absVal
+	memOut           []absVal                 // per-node locally produced outgoing memory absVal (0 if pure)
+	memPhi           []*absPhi                // surviving non-trivial memory Phi per node (nil if none)
+	phisByID         map[absVal]*absPhi
+	activePhis       [][]*absPhi // surviving non-trivial data Phis per node, sorted by origVal
+	globalIDs        map[ssa.ValueID]absVal
+	globalOrig       map[absVal]ssa.ValueID
+	valIdx           map[ssa.ValueID]int // origVal -> compact index in inFrame bitset
+	resuspendInFrame [][]uint64          // per-node bitset of origVals guaranteed already in frame[valToSlot[v]]
+	resuspendZero    [][]uint64          // per-node bitset of ptr slots guaranteed already nil in frame
+	demandedAbs      []bool              // deref'd absVal -> true iff actually needed in $resume
+}
+
+func (p *resumeSSAPlan) alreadyInFrame(nid int, origVal ssa.ValueID) bool {
+	if nid < 0 || nid >= len(p.resuspendInFrame) || len(p.resuspendInFrame[nid]) == 0 {
+		return false
+	}
+	idx, ok := p.valIdx[origVal]
+	if !ok {
+		return false
+	}
+	return (p.resuspendInFrame[nid][idx>>6] & (1 << uint(idx&63))) != 0
+}
+
+func (p *resumeSSAPlan) alreadyZeroSlot(nid int, slotIdx int32) bool {
+	if nid < 0 || nid >= len(p.resuspendZero) || slotIdx < 0 {
+		return false
+	}
+	w := int(slotIdx >> 6)
+	if w >= len(p.resuspendZero[nid]) {
+		return false
+	}
+	return (p.resuspendZero[nid][w] & (1 << uint(slotIdx&63))) != 0
+}
+
+func (p *resumeSSAPlan) isValDemanded(nid int, origVal ssa.ValueID) bool {
+	av, ok := p.curDef[nid][origVal]
+	if !ok {
+		return false
+	}
+	av = p.deref(av)
+	return int(av) < len(p.demandedAbs) && p.demandedAbs[av]
+}
+
+// computeFrameResident runs a forward must-dataflow intersection over g to find,
+// at the end of every reachable rnSeg node:
+//   - resuspendInFrame[nid]: original SSA values guaranteed to already reside
+//     unchanged in their assigned frame[valToSlot[v]] slot on every path from b0;
+//   - resuspendZero[nid]: pointer frame slots guaranteed to already be nil on
+//     every path from b0.
+//
+// Because pkg.F$resume never mutates frame payload slots before returning
+// CoroSuspended, re-spilling frame-resident values or re-zeroing already-nil
+// dead slots is completely redundant.
+func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resumeSSAPlan) {
+	fl := plan.layout
+	nNodes := len(g.nodes)
+	nVals := len(plan.valToSlot)
+	nSlots := len(fl.Slots)
+	if nVals == 0 && nSlots == 0 {
+		return
+	}
+
+	valIdx := make(map[ssa.ValueID]int, nVals)
+	vals := make([]ssa.ValueID, 0, nVals)
+	for v := range plan.valToSlot {
+		vals = append(vals, v)
+	}
+	slices.Sort(vals)
+	for i, v := range vals {
+		valIdx[v] = i
+	}
+	p.valIdx = valIdx
+
+	valWords := (nVals + 63) / 64
+	slotWords := (nSlots + 63) / 64
+	outFrame := make([][]uint64, nNodes)
+	outZero := make([][]uint64, nNodes)
+	hasData := make([]bool, nNodes)
+
+	// Precompute pointer-slot mask for all frame slots containing pointers.
+	allPtrSlots := make([]uint64, slotWords)
+	for si := range nSlots {
+		if fl.Slots[si].hasPtr {
+			allPtrSlots[si>>6] |= 1 << uint(si&63)
+		}
+	}
+
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind != rnChildDone {
+			continue
+		}
+		fBits := make([]uint64, valWords)
+		zBits := make([]uint64, slotWords)
+		copy(zBits, allPtrSlots)
+		for _, lv := range fl.Sites[n.siteIdx].LiveAcross {
+			if idx, ok := valIdx[lv]; ok {
+				fBits[idx>>6] |= 1 << uint(idx&63)
+			}
+			if slot, ok := plan.valToSlot[lv]; ok && slot >= 0 && slot < nSlots {
+				zBits[slot>>6] &^= 1 << uint(slot&63)
+			}
+		}
+		outFrame[nid] = fBits
+		outZero[nid] = zBits
+		hasData[nid] = true
+	}
+
+	// Precompute per-rnSeg kill masks for any tracked SSA value redefined in that
+	// segment (including entry OpPhis when segIdx == 0).
+	segKills := make([][]uint64, nNodes)
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind != rnSeg {
+			continue
+		}
+		ob := fn.Block(n.origB)
+		var kill []uint64
+		markKill := func(vid ssa.ValueID) {
+			if idx, ok := valIdx[vid]; ok {
+				if kill == nil {
+					kill = make([]uint64, valWords)
+				}
+				kill[idx>>6] |= 1 << uint(idx&63)
+			}
+		}
+		if n.segIdx == 0 {
+			for vi := range ob.NumValues() {
+				v := ob.Value(vi)
+				if v.Op() != goir.OpPhi {
+					break
+				}
+				markKill(v.ID())
+			}
+		}
+		for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
+			v := ob.Value(pos)
+			if v.Op() != goir.OpInitMem && v.Op() != goir.OpParam && v.Op() != goir.OpPhi {
+				markKill(v.ID())
+			}
+		}
+		segKills[nid] = kill
+	}
+
+	tmpF := make([]uint64, valWords)
+	tmpZ := make([]uint64, slotWords)
+	for changed := true; changed; {
+		changed = false
+		for _, nid := range g.rpoNodes {
+			n := g.nodes[nid]
+			if n.kind != rnSeg {
+				continue
+			}
+			first := true
+			for _, pe := range n.preds {
+				if !hasData[pe.to] {
+					continue
+				}
+				if first {
+					copy(tmpF, outFrame[pe.to])
+					copy(tmpZ, outZero[pe.to])
+					first = false
+				} else {
+					pf := outFrame[pe.to]
+					for w := range valWords {
+						tmpF[w] &= pf[w]
+					}
+					pz := outZero[pe.to]
+					for w := range slotWords {
+						tmpZ[w] &= pz[w]
+					}
+				}
+			}
+			if first {
+				continue
+			}
+			if kill := segKills[nid]; kill != nil {
+				for w := range valWords {
+					tmpF[w] &^= kill[w]
+				}
+			}
+			if !hasData[nid] {
+				outFrame[nid] = slices.Clone(tmpF)
+				outZero[nid] = slices.Clone(tmpZ)
+				hasData[nid] = true
+				changed = true
+				continue
+			}
+			curF := outFrame[nid]
+			curZ := outZero[nid]
+			for w := range valWords {
+				if curF[w] != tmpF[w] {
+					curF[w] = tmpF[w]
+					changed = true
+				}
+			}
+			for w := range slotWords {
+				if curZ[w] != tmpZ[w] {
+					curZ[w] = tmpZ[w]
+					changed = true
+				}
+			}
+		}
+	}
+	p.resuspendInFrame = outFrame
+	p.resuspendZero = outZero
 }
 
 func (p *resumeSSAPlan) deref(v absVal) absVal {
@@ -231,10 +431,26 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 		return p.deref(phi.id), nil
 	}
 
+	// 2.5. Compute exact frame-resident values and already-nil pointer slots
+	// across the post-suspend CFG so Step 3 avoids demanding or creating Phis
+	// solely for redundant re-spills at re-suspend sites.
+	computeFrameResident(fn, plan, g, p)
+
 	// 3. Demand every value actually used by reachable nodes in RPO order.
+	var rootDemanded []absVal
+	demandVal := func(origVal ssa.ValueID, nid int) error {
+		av, err := resolve(origVal, nid)
+		if err != nil {
+			return err
+		}
+		if av != 0 {
+			rootDemanded = append(rootDemanded, av)
+		}
+		return nil
+	}
 	demandArgs := func(v goir.Value, nid int) error {
 		for ai := range v.NumArgs() {
-			if _, err := resolve(v.ArgID(ai), nid); err != nil {
+			if err := demandVal(v.ArgID(ai), nid); err != nil {
 				return err
 			}
 		}
@@ -242,36 +458,33 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 	}
 	for _, nid := range g.rpoNodes {
 		n := nodes[nid]
-		switch n.kind {
-		case rnChildDone:
-			for _, rv := range plan.sites[n.siteIdx].rematValues {
-				if err := demandArgs(fn.Value(rv), nid); err != nil {
-					return nil, err
-				}
+		if n.kind != rnSeg {
+			continue
+		}
+		resolveMemIn(nid)
+		ob := fn.Block(n.origB)
+		for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
+			v := fn.Value(ob.ValueID(pos))
+			if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
+				continue
 			}
-		case rnSeg:
-			resolveMemIn(nid)
-			ob := fn.Block(n.origB)
-			for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
-				v := fn.Value(ob.ValueID(pos))
-				if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
+			if err := demandArgs(v, nid); err != nil {
+				return nil, err
+			}
+		}
+		if n.endSiteIdx >= 0 {
+			for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
+				if p.alreadyInFrame(nid, lv) {
 					continue
 				}
-				if err := demandArgs(v, nid); err != nil {
+				if err := demandVal(lv, nid); err != nil {
 					return nil, err
 				}
 			}
-			if n.endSiteIdx >= 0 {
-				for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
-					if _, err := resolve(lv, nid); err != nil {
-						return nil, err
-					}
-				}
-			} else {
-				for ci := range ob.NumControls() {
-					if _, err := resolve(ob.Control(ci), nid); err != nil {
-						return nil, err
-					}
+		} else {
+			for ci := range ob.NumControls() {
+				if err := demandVal(ob.Control(ci), nid); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -325,5 +538,51 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 			})
 		}
 	}
+
+	// 6. Compute exact demanded abstract values (propagating backward through
+	// surviving Phis and rnChildDone rematValues) so emitChildDone skips loading
+	// frame slots that are never consumed before returning or re-suspending.
+	demanded := make([]bool, p.numVals+1)
+	var work []absVal
+	markDemanded := func(av absVal) {
+		av = p.deref(av)
+		if av != 0 && !demanded[av] {
+			demanded[av] = true
+			work = append(work, av)
+		}
+	}
+	for _, av := range rootDemanded {
+		markDemanded(av)
+	}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		if phi := p.phisByID[cur]; phi != nil && phi.replacedBy == 0 {
+			for _, arg := range phi.args {
+				markDemanded(arg)
+			}
+		}
+	}
+	for _, nid := range g.rpoNodes {
+		n := nodes[nid]
+		if n.kind != rnChildDone {
+			continue
+		}
+		remats := plan.sites[n.siteIdx].rematValues
+		for i := len(remats) - 1; i >= 0; i-- {
+			rv := remats[i]
+			av, ok := p.curDef[nid][rv]
+			if !ok || !demanded[p.deref(av)] {
+				continue
+			}
+			v := fn.Value(rv)
+			for ai := range v.NumArgs() {
+				if argAv, ok := p.curDef[nid][v.ArgID(ai)]; ok {
+					demanded[p.deref(argAv)] = true
+				}
+			}
+		}
+	}
+	p.demandedAbs = demanded
 	return p, nil
 }

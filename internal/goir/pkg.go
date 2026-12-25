@@ -21,26 +21,44 @@ func (p PkgPolicy) SuppressLoopPreempt() bool {
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
 func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 
+// GlobalReloc records one static pointer relocation inside Global.data.
+type GlobalReloc struct {
+	Offset int64
+	Sym    string
+	Addend int64
+}
+
 // Global describes a package-level variable in Layer-1 GoIR.
-// Initializer bytes are unexported so Derive() shares immutable payloads while
-// SetData allocates a fresh copy.
+// Initializer bytes and relocations are unexported so Derive() shares immutable
+// payloads while setters allocate fresh copies.
 type Global struct {
 	Sym      string
 	TypeID   TypeID
 	Storage  types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
 	Const    bool
 	External bool // True for foreign C./stdcall. linked variables (declared externally, not defined here)
+	Internal bool // Synthetic static backing global (LinkInternal, VisHidden)
 	Align    int32
 	Section  string // Optional custom object section (//llgo:section <name>)
 	data     []byte
+	relocs   []GlobalReloc
 }
 
-func (g Global) IsTLS() bool         { return g.Storage == types.StorageTLS }
-func (g Global) IsGLS() bool         { return g.Storage == types.StorageGLS }
-func (g Global) DataLen() int        { return len(g.data) }
-func (g Global) DataByte(i int) byte { return g.data[i] }
-func (g Global) DataCopy() []byte    { return slices.Clone(g.data) }
-func (g *Global) SetData(b []byte)   { g.data = slices.Clone(b) }
+func (g Global) IsTLS() bool               { return g.Storage == types.StorageTLS }
+func (g Global) IsGLS() bool               { return g.Storage == types.StorageGLS }
+func (g Global) DataLen() int              { return len(g.data) }
+func (g Global) DataByte(i int) byte       { return g.data[i] }
+func (g Global) DataCopy() []byte          { return slices.Clone(g.data) }
+func (g *Global) SetData(b []byte)         { g.data = slices.Clone(b) }
+func (g Global) RelocsLen() int            { return len(g.relocs) }
+func (g Global) RelocsCopy() []GlobalReloc { return slices.Clone(g.relocs) }
+func (g *Global) SetRelocs(r []GlobalReloc) {
+	if len(r) == 0 {
+		g.relocs = nil
+		return
+	}
+	g.relocs = slices.Clone(r)
+}
 
 // EmbedBlob represents a static //go:embed file payload.
 // Payload bytes and SHA-256 digest are updated together by SetData during
@@ -124,14 +142,18 @@ type FuncSigTarget struct {
 type FuncSummary struct {
 	ReachUses
 	Sym               string
+	MethodSlotKey     string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
 	DataRefs          []string        // Referenced global, method-table and address-taken symbols
 	DirectCalls       []string        // Direct static call targets
 	IfaceCallSlots    []string        // Canonical interface slot keys invoked dynamically
+	IfaceMethodNames  []string        // Canonical interface method keys from calls, type asserts, and conversions
+	BoxedImpls        []IfaceImpl     // Concrete types boxed into interfaces inside this function
 	FuncValSigs       []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
 	IndirectCallSigs  []string        // Canonical Go function signatures invoked via typed OpCallIndirect
 	HasIndirectCall   bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
 	LocalSuspend      bool            // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint    bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	LocalMayPanic     bool            // Function body can locally initiate a Go panic / runtime unwind
 	HasLoop           bool            // Contains a CFG cycle
 	IsRoot            bool            // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl            bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
@@ -152,22 +174,27 @@ func (f FuncSummary) IsLocallyPureLeaf() bool {
 type IfaceImpl struct {
 	SlotKey        string // Canonical structural interface method slot key
 	ConcreteMethod string // Concrete implementing method symbol
+	Receiver       string // Optional canonical concrete boxed receiver type name
 }
 
 // RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
 type RawSummary struct {
-	PkgPath      string
-	Hash         [32]byte
-	Reach        *ReachSummary
-	Funcs        []FuncSummary
-	BoxedImpls   []IfaceImpl // Concrete types converted to interfaces in this package
-	HasCCallback bool        // True if package exports C->Go callbacks
+	PkgPath           string
+	Hash              [32]byte
+	Reach             *ReachSummary
+	Funcs             []FuncSummary
+	BoxedImpls        []IfaceImpl         // Concrete types converted to interfaces in this package
+	HasFuncBoxedImpls bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
+	IfaceMethodSets   map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
+	HasCCallback      bool                // True if package exports C->Go callbacks
 }
 
 func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
+	fs.BoxedImpls = slices.Clone(fs.BoxedImpls)
 	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
 	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape = cloneLocalEscape(fs.Escape)
@@ -178,13 +205,22 @@ func cloneRawSummary(s *RawSummary) *RawSummary {
 	if s == nil {
 		return nil
 	}
+	var ims map[string][]string
+	if len(s.IfaceMethodSets) > 0 {
+		ims = make(map[string][]string, len(s.IfaceMethodSets))
+		for k, v := range s.IfaceMethodSets {
+			ims[k] = slices.Clone(v)
+		}
+	}
 	cp := &RawSummary{
-		PkgPath:      s.PkgPath,
-		Hash:         s.Hash,
-		Reach:        s.Reach.clone(),
-		Funcs:        make([]FuncSummary, len(s.Funcs)),
-		BoxedImpls:   slices.Clone(s.BoxedImpls),
-		HasCCallback: s.HasCCallback,
+		PkgPath:           s.PkgPath,
+		Hash:              s.Hash,
+		Reach:             s.Reach.clone(),
+		Funcs:             make([]FuncSummary, len(s.Funcs)),
+		BoxedImpls:        slices.Clone(s.BoxedImpls),
+		HasFuncBoxedImpls: s.HasFuncBoxedImpls,
+		IfaceMethodSets:   ims,
+		HasCCallback:      s.HasCCallback,
 	}
 	for i := range s.Funcs {
 		cp.Funcs[i] = cloneFuncSummary(s.Funcs[i])

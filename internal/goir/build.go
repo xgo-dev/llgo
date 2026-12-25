@@ -82,34 +82,35 @@ func BuildPackage(
 	}
 
 	b := &pkgBuilder{
-		cfg:               cfg,
-		tpkg:              tpkg,
-		rawPkg:            tpkg.GoPackage(),
-		fset:              fset,
-		files:             files,
-		dirs:              dirs,
-		info:              info,
-		pkg:               pkg,
-		symCache:          make(map[string]SymID),
-		funcDecls:         make(map[*gotypes.Func]*ast.FuncDecl),
-		funcPolicy:        make(map[*gotypes.Func]FuncPolicy),
-		varExprs:          make(map[*gotypes.Var]ast.Expr),
-		staticInitVars:    make(map[*gotypes.Var]bool),
-		funcSyms:          make(map[*gotypes.Func]string),
-		globalSyms:        make(map[*gotypes.Var]string),
-		instQueued:        make(map[string]bool),
-		thunkEmitted:      make(map[string]bool),
-		boxedConcrete:     make(map[TypeID]gotypes.Type),
-		boxedTargets:      make(map[boxedPair]struct{}),
-		globalInitRefs:    make(map[string][]string),
-		maxInlineCost:     cfg.MaxInlineCost,
-		genericDecls:      make(map[*gotypes.Func]*ast.FuncDecl),
-		extGenericUnits:   make(map[string]*extGenericUnit),
-		extGenericFailed:  make(map[string]bool),
-		localNamedScope:   make(map[*gotypes.TypeName]string),
-		localSubstNamed:   make(map[localSubstKey]*gotypes.Named),
-		indexedLocalTypes: make(map[*ast.BlockStmt]bool),
-		fileByTokFile:     make(map[*token.File]*ast.File, len(files)),
+		cfg:                cfg,
+		tpkg:               tpkg,
+		rawPkg:             tpkg.GoPackage(),
+		fset:               fset,
+		files:              files,
+		dirs:               dirs,
+		info:               info,
+		pkg:                pkg,
+		symCache:           make(map[string]SymID),
+		funcDecls:          make(map[*gotypes.Func]*ast.FuncDecl),
+		funcPolicy:         make(map[*gotypes.Func]FuncPolicy),
+		varExprs:           make(map[*gotypes.Var]ast.Expr),
+		staticInitVars:     make(map[*gotypes.Var]bool),
+		funcSyms:           make(map[*gotypes.Func]string),
+		globalSyms:         make(map[*gotypes.Var]string),
+		instQueued:         make(map[string]bool),
+		thunkEmitted:       make(map[string]bool),
+		boxedConcrete:      make(map[TypeID]gotypes.Type),
+		boxedTargets:       make(map[boxedPair]struct{}),
+		funcBoxedConcretes: make(map[string][]gotypes.Type),
+		globalInitRefs:     make(map[string][]string),
+		maxInlineCost:      cfg.MaxInlineCost,
+		genericDecls:       make(map[*gotypes.Func]*ast.FuncDecl),
+		extGenericUnits:    make(map[string]*extGenericUnit),
+		extGenericFailed:   make(map[string]bool),
+		localNamedScope:    make(map[*gotypes.TypeName]string),
+		localSubstNamed:    make(map[localSubstKey]*gotypes.Named),
+		indexedLocalTypes:  make(map[*ast.BlockStmt]bool),
+		fileByTokFile:      make(map[*token.File]*ast.File, len(files)),
 	}
 	for _, f := range files {
 		if f != nil && f.Pos().IsValid() {
@@ -189,11 +190,12 @@ type pkgBuilder struct {
 	funcPolicy   map[*gotypes.Func]FuncPolicy
 	genericDecls map[*gotypes.Func]*ast.FuncDecl
 
-	varExprs       map[*gotypes.Var]ast.Expr
-	staticInitVars map[*gotypes.Var]bool
-	varOrder       []*gotypes.Var
-	funcSyms       map[*gotypes.Func]string
-	globalSyms     map[*gotypes.Var]string
+	varExprs        map[*gotypes.Var]ast.Expr
+	staticInitVars  map[*gotypes.Var]bool
+	staticInitCount int
+	varOrder        []*gotypes.Var
+	funcSyms        map[*gotypes.Func]string
+	globalSyms      map[*gotypes.Var]string
 
 	// Generic instantiations discovered while lowering (local and cross-package).
 	instQueue        []pendingInst
@@ -216,12 +218,13 @@ type pkgBuilder struct {
 	mapIterBufTID     TypeID
 
 	// Summary tracking collected during AST->GoIR lowering.
-	boxedConcrete  map[TypeID]gotypes.Type
-	boxedTargets   map[boxedPair]struct{}
-	globalInitRefs map[string][]string
-	initStmts      []InitStmtSummary
-	hasCCallback   bool
-	maxInlineCost  int32
+	boxedConcrete      map[TypeID]gotypes.Type
+	boxedTargets       map[boxedPair]struct{}
+	funcBoxedConcretes map[string][]gotypes.Type
+	globalInitRefs     map[string][]string
+	initStmts          []InitStmtSummary
+	hasCCallback       bool
+	maxInlineCost      int32
 }
 
 func (b *pkgBuilder) internSym(s string) SymID {
