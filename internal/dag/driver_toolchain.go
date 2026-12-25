@@ -355,11 +355,12 @@ func makeLowerOptions(
 	debugInfo bool,
 	overrides map[string]string,
 ) lower.Options {
+	emitDebugMeta := debugInfo || (spec != nil && !spec.IsBareMetal() && !spec.IsWasm())
 	return lower.Options{
 		Target:          spec,
 		GoVersion:       goVersion,
 		GCCaps:          gcProf.Caps(),
-		DebugInfo:       debugInfo,
+		DebugInfo:       emitDebugMeta,
 		StringOverrides: overrides,
 	}
 }

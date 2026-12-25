@@ -386,12 +386,18 @@ func (b *pkgBuilder) buildPkgInit() error {
 			if b.staticInitVars[v] {
 				continue
 			}
+			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
+				fl.funcPos = initItem.Rhs.Pos()
+			}
 			val := fl.lowerExprAs(initItem.Rhs, v.Type())
 			if v.Name() != "_" {
 				gPtr := fl.emitGlobalAddr(v)
 				fl.emitStore(gPtr, val, initItem.Rhs.Pos())
 			}
 		} else {
+			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
+				fl.funcPos = initItem.Rhs.Pos()
+			}
 			vals := fl.lowerMultiExpr(initItem.Rhs, len(lhsVars))
 			for i, v := range lhsVars {
 				if v.Name() == "_" || i >= len(vals) {

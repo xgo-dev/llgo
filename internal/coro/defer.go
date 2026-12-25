@@ -380,7 +380,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			}
 
 			if v.Op() == goir.OpDeferRun {
-				curBlk, curMem = emitDeferDrainFromState(work, fb, h, dl, curBlk, curMem, stVal, func(d deferPushDesc) bool {
+				curBlk, curMem = emitDeferDrainFromState(work, fb, h, dl, curBlk, curMem, stVal, v.Loc(), v.InlSite(), func(d deferPushDesc) bool {
 					return deferCanReach(d, origB, pos)
 				})
 				if v.IsMemory() {

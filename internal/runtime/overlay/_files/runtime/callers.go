@@ -36,14 +36,19 @@ func (f *Func) Entry() uintptr {
 }
 
 func (f *Func) FileLine(pc uintptr) (file string, line int) {
-	_, _ = f, pc
-	return "", 0
+	if f == nil {
+		return "", 0
+	}
+	return rtPCLNFileLineForPC(pc)
 }
 
 // Frames may be used to get function/file/line information for a slice of PCs.
 type Frames struct {
-	pcs []uintptr
-	idx int
+	pcs       []uintptr
+	idx       int
+	pending   [rtMaxInlineDepth]Frame
+	pendIdx   int
+	pendCount int
 }
 
 const (
@@ -55,6 +60,8 @@ type pcCacheEntry struct {
 	pc       uintptr
 	entry    uintptr
 	fn       *Func
+	file     string
+	line     int
 	resolved bool
 }
 
@@ -122,6 +129,21 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 		}
 	}
 
+	if vf := rtLookupVirtFrame(queryPC); vf != nil {
+		var name string
+		if vf.fn != nil {
+			name = vf.fn.name
+		}
+		return Frame{
+			PC:       queryPC,
+			Func:     vf.fn,
+			Function: name,
+			File:     vf.file,
+			Line:     vf.line,
+			Entry:    vf.entry,
+		}
+	}
+
 	h := rtPCHash(queryPC)
 	var cachedEntry uintptr
 	rtPCLock()
@@ -131,6 +153,8 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 			if e.resolved {
 				fn := e.fn
 				entry := e.entry
+				file := e.file
+				line := e.line
 				rtPCUnlock()
 				var name string
 				if fn != nil {
@@ -140,6 +164,8 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 					PC:       queryPC,
 					Func:     fn,
 					Function: name,
+					File:     file,
+					Line:     line,
 					Entry:    entry,
 				}
 			}
@@ -149,17 +175,37 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 	}
 	rtPCUnlock()
 
-	symName, symEntry := osSymbolForPC(queryPC)
-	entry := cachedEntry
-	if symEntry != 0 {
-		if entry == 0 || (symEntry >= entry && symEntry <= queryPC) {
-			entry = symEntry
+	var symName string
+	var entry uintptr
+	var file string
+	var line int
+
+	if pe := rtPCLNFindEntry(queryPC); pe != nil {
+		var logical [rtMaxInlineDepth]rtLogicalFrame
+		if n := rtPCLNExpandAt(pe, queryPC, &logical); n > 0 {
+			symName = logical[0].name
+			file = logical[0].file
+			line = logical[0].line
+			entry = pe.fnAddr
 		} else {
-			// dladdr matched an unrelated preceding global symbol rather than
-			// this function's closer unwind region start; drop the mismatched name.
-			symName = ""
+			symName = rtPCLNEntryName(pe)
+			entry = pe.fnAddr
+		}
+	} else {
+		var symEntry uintptr
+		symName, symEntry = osSymbolForPC(queryPC)
+		entry = cachedEntry
+		if symEntry != 0 {
+			if entry == 0 || (symEntry >= entry && symEntry <= queryPC) {
+				entry = symEntry
+			} else {
+				// dladdr matched an unrelated preceding global symbol rather than
+				// this function's closer unwind region start; drop the mismatched name.
+				symName = ""
+			}
 		}
 	}
+
 	var fn *Func
 	if symName != "" || entry != 0 {
 		fn = &Func{name: symName, entry: entry}
@@ -174,19 +220,30 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 			if e.resolved {
 				fn = e.fn
 				entry = e.entry
+				file = e.file
+				line = e.line
 				if fn != nil {
 					symName = fn.name
 				} else {
 					symName = ""
 				}
 			} else {
-				*e = pcCacheEntry{pc: queryPC, entry: entry, fn: fn, resolved: true}
+				*e = pcCacheEntry{
+					pc:       queryPC,
+					entry:    entry,
+					fn:       fn,
+					file:     file,
+					line:     line,
+					resolved: true,
+				}
 			}
 			rtPCUnlock()
 			return Frame{
 				PC:       queryPC,
 				Func:     fn,
 				Function: symName,
+				File:     file,
+				Line:     line,
 				Entry:    entry,
 			}
 		}
@@ -198,13 +255,22 @@ func rtResolveFrame(rawPC uintptr, isReturnPC bool) Frame {
 	if emptyIdx >= 0 {
 		target = emptyIdx
 	}
-	rtPCCache[target] = pcCacheEntry{pc: queryPC, entry: entry, fn: fn, resolved: true}
+	rtPCCache[target] = pcCacheEntry{
+		pc:       queryPC,
+		entry:    entry,
+		fn:       fn,
+		file:     file,
+		line:     line,
+		resolved: true,
+	}
 	rtPCUnlock()
 
 	return Frame{
 		PC:       queryPC,
 		Func:     fn,
 		Function: symName,
+		File:     file,
+		Line:     line,
 		Entry:    entry,
 	}
 }
@@ -214,12 +280,75 @@ func CallersFrames(callers []uintptr) *Frames {
 }
 
 func (ci *Frames) Next() (frame Frame, more bool) {
-	if ci == nil || ci.idx >= len(ci.pcs) {
+	if ci == nil {
 		return Frame{}, false
 	}
-	pc := ci.pcs[ci.idx]
+	if ci.pendIdx < ci.pendCount {
+		fr := ci.pending[ci.pendIdx]
+		ci.pendIdx++
+		return fr, ci.pendIdx < ci.pendCount || ci.idx < len(ci.pcs)
+	}
+	if ci.idx >= len(ci.pcs) {
+		return Frame{}, false
+	}
+	rawPC := ci.pcs[ci.idx]
 	ci.idx++
-	return rtResolveFrame(pc, true), ci.idx < len(ci.pcs)
+
+	queryPC := rawPC
+	if queryPC > 1 {
+		queryPC--
+	}
+	if vf := rtLookupVirtFrame(queryPC); vf != nil {
+		var name string
+		if vf.fn != nil {
+			name = vf.fn.name
+		}
+		return Frame{
+			PC:       queryPC,
+			Func:     vf.fn,
+			Function: name,
+			File:     vf.file,
+			Line:     vf.line,
+			Entry:    vf.entry,
+		}, ci.idx < len(ci.pcs)
+	}
+	if pe := rtPCLNFindEntry(queryPC); pe != nil {
+		var logical [rtMaxInlineDepth]rtLogicalFrame
+		n := rtPCLNExpandAt(pe, queryPC, &logical)
+		if n > 1 {
+			ci.pendIdx = 1
+			ci.pendCount = n
+			for i := 0; i < n; i++ {
+				lf := logical[i]
+				ci.pending[i] = Frame{
+					PC:       queryPC,
+					Func:     &Func{name: lf.name, entry: lf.entry},
+					Function: lf.name,
+					File:     lf.file,
+					Line:     lf.line,
+					Entry:    lf.entry,
+				}
+			}
+			return ci.pending[0], true
+		}
+	}
+	return rtResolveFrame(rawPC, true), ci.idx < len(ci.pcs)
+}
+
+func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr) bool {
+	if *remSkip > 0 {
+		*remSkip--
+		return true
+	}
+	if *written >= len(pc) {
+		return false
+	}
+	pc[*written] = retPC
+	if entry != 0 {
+		rtRecordPCEntry(retPC, entry)
+	}
+	*written++
+	return *written < len(pc)
 }
 
 //go:noinline
@@ -230,17 +359,61 @@ func Callers(skip int, pc []uintptr) int {
 	if skip < 0 {
 		skip = 0
 	}
-	var entriesBuf [64]uintptr
-	// Skip 1 frame for ehBacktrace itself so skip=0 begins at runtime.Callers.
-	n := ehBacktrace(skip+1, &pc[0], &entriesBuf[0], len(pc), len(entriesBuf))
-	recN := n
-	if recN > len(entriesBuf) {
-		recN = len(entriesBuf)
+	var rawPCs [rtPanicMaxFrames]uintptr
+	var rawEntries [rtPanicMaxFrames]uintptr
+	// Skip 1 frame for ehBacktrace itself so rawPCs[0] begins at runtime.Callers.
+	rawN := ehBacktrace(1, &rawPCs[0], &rawEntries[0], rtPanicMaxFrames, rtPanicMaxFrames)
+	if rawN == 0 {
+		return 0
 	}
-	for i := 0; i < recN; i++ {
-		rtRecordPCEntry(pc[i], entriesBuf[i])
+
+	var physPCs [rtPanicMaxFrames * 2]uintptr
+	var physEntries [rtPanicMaxFrames * 2]uintptr
+	physN := rtSplicePanicStack(rawPCs[:rawN], rawEntries[:rawN], &physPCs, &physEntries)
+
+	remSkip := skip
+	written := 0
+
+	var logical [rtMaxInlineDepth]rtLogicalFrame
+	for i := 0; i < physN && written < len(pc); i++ {
+		retPC := physPCs[i]
+		entry := physEntries[i]
+		if retPC == 0 {
+			continue
+		}
+		queryPC := retPC
+		if queryPC > 1 {
+			queryPC--
+		}
+		pe := rtPCLNFindEntry(queryPC)
+		if pe != nil {
+			nLog := rtPCLNExpandAt(pe, queryPC, &logical)
+			if nLog > 1 {
+				for k := 0; k < nLog; k++ {
+					if rtIsSkipLogicalFunc(logical[k].name) {
+						continue
+					}
+					vPC := rtInternVirtFrame(queryPC, uint32(k), logical[k])
+					if !rtAppendCallerPC(pc, &remSkip, &written, vPC+1, 0) {
+						return written
+					}
+				}
+			} else if pe.flags&pclnFlagSkip == 0 {
+				if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
+					return written
+				}
+			}
+			if pe.flags&pclnFlagMainEntry != 0 {
+				_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+				break
+			}
+			continue
+		}
+		if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {
+			return written
+		}
 	}
-	return n
+	return written
 }
 
 //go:noinline
@@ -257,14 +430,16 @@ func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
 	if callPC > 1 {
 		callPC--
 	}
-	// DWARF file/line decoding is not yet wired; return the real call-site PC
-	// directly without allocating a *Func or invoking dladdr on this hot path.
-	return callPC, "", 0, true
+	file, line = rtPCLNFileLineForPC(callPC)
+	return callPC, file, line, true
 }
 
 func FuncForPC(pc uintptr) *Func {
 	if pc == 0 {
 		return nil
+	}
+	if vf := rtLookupVirtFrame(pc); vf != nil {
+		return vf.fn
 	}
 	f := rtResolveFrame(pc, false)
 	return f.Func
@@ -332,8 +507,7 @@ func rtAppendHex(dst []byte, v uintptr) []byte {
 // the number of bytes written (strictly bounded by len(buf)).
 //
 // Current limitations: all=true currently captures only the calling goroutine
-// (multi-goroutine suspension/traceback is not yet implemented), and source
-// file/line entries are emitted as "???:0" until DWARF line tables are wired.
+// (multi-goroutine suspension/traceback is not yet implemented).
 //
 //go:noinline
 func Stack(buf []byte, all bool) int {
@@ -368,11 +542,21 @@ func Stack(buf []byte, all bool) int {
 		} else {
 			out = rtAppendStr(out, "???")
 		}
-		out = rtAppendStr(out, ":0 +")
-		if fr.Entry != 0 && fr.PC >= fr.Entry {
-			out = rtAppendHex(out, fr.PC-fr.Entry)
+		out = rtAppendStr(out, ":")
+		if fr.Line > 0 {
+			out = rtAppendUint(out, uint64(fr.Line))
 		} else {
-			out = rtAppendHex(out, fr.PC)
+			out = rtAppendStr(out, "0")
+		}
+		out = rtAppendStr(out, " +")
+		dispPC := fr.PC
+		if vf := rtLookupVirtFrame(fr.PC); vf != nil {
+			dispPC = vf.physPC
+		}
+		if fr.Entry != 0 && dispPC >= fr.Entry {
+			out = rtAppendHex(out, dispPC-fr.Entry)
+		} else {
+			out = rtAppendHex(out, dispPC)
 		}
 		out = rtAppendStr(out, "\n")
 		if !more || len(out) >= len(buf) {

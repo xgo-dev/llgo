@@ -72,13 +72,26 @@ type emitter struct {
 
 	ctors []ctorEntry
 
-	dbg    *debugState
-	dbgBuf strings.Builder
+	dbg              *debugState
+	dbgBuf           strings.Builder
+	lineTableOnly    bool
+	pclnNeedELFStart bool
+	pclnNeedELFEnd   bool
+	pclnNeedCOFFA    bool
+	pclnNeedCOFFZ    bool
 
 	out strings.Builder
 }
 
 func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool, cabiReg *cabi.Registry) (string, error) {
+	return emitModuleIRMode(cgu, rt, opts, legacyNoCapture, false, cabiReg)
+}
+
+func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool) (string, error) {
+	return emitModuleIRMode(cgu, rt, opts, legacyNoCapture, true, nil)
+}
+
+func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
 	if cabiReg == nil {
 		cabiReg = cabi.DefaultRegistry()
 	}
@@ -89,6 +102,7 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 		cabiReg:         cabiReg,
 		opts:            opts,
 		legacyNoCapture: legacyNoCapture,
+		lineTableOnly:   lineTableOnly,
 		typeCache:       make([]string, cgu.NumTypes()),
 		definedGlobals:  make(map[string]bool, len(cgu.Globals)),
 		definedFuncs:    make(map[string]*lir.Func, len(cgu.Funcs)),
@@ -157,12 +171,13 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 	// Emit unsized `[0 x i8]` rather than 1-byte `i8` so LLVM AA / InstCombine
 	// never treats GEP inbounds offsets >= 1 on cross-module globals as poison.
 	extGlobals := e.collectExternalGlobals()
-	if len(extGlobals) > 0 {
+	if len(extGlobals) > 0 || e.pclnNeedELFStart || e.pclnNeedELFEnd || e.pclnNeedCOFFA || e.pclnNeedCOFFZ {
 		e.out.WriteByte('\n')
 		for _, sym := range extGlobals {
 			e.out.WriteString(quoteSym(sym))
 			e.out.WriteString(" = external global [0 x i8]\n")
 		}
+		e.emitPCLNSectionDecls()
 	}
 
 	// Auto-declared external functions & LLVM intrinsics (deterministic sorted order).
@@ -604,6 +619,26 @@ func (e *emitter) emitCOFFComdats() {
 	for _, sym := range syms {
 		e.out.WriteString(quoteComdat(sym))
 		e.out.WriteString(" = comdat any\n")
+	}
+}
+
+func (e *emitter) funcSection(sec lir.SectionAttr) string {
+	switch sec.Kind {
+	case 1: // Startup
+		switch {
+		case e.rt.isMachO:
+			return "__TEXT,__text"
+		case e.rt.isCOFF:
+			return ".text$startup"
+		case e.rt.isELF:
+			return ".text.startup"
+		default:
+			return ""
+		}
+	case 3: // Named
+		return sec.Name
+	default:
+		return ""
 	}
 }
 

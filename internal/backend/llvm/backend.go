@@ -24,7 +24,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v4"
+	emitterRevision = "llvm22-textual-ir-v5"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -458,9 +458,14 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	}
 
 	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
-	irText, err := emitModuleIR(cgu, rt, opts, legacyNoCapture, nil)
-	if err != nil {
-		return nil, err
+	wantPCLN := opts.EmitObject && shouldEmitPCLN(rt, cgu)
+
+	var irText string
+	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil)) {
+		irText, err = emitModuleIR(cgu, rt, opts, legacyNoCapture, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	out := &backend.CompileOutput{}
@@ -468,7 +473,35 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 		out.IR = irText
 	}
 
-	if opts.EmitObject || opts.EmitBitcode {
+	if wantPCLN {
+		objIR := irText
+		if !opts.DebugInfo && cgu.Debug != nil {
+			objIR, err = emitModuleIRLineTables(cgu, rt, opts, legacyNoCapture)
+			if err != nil {
+				return nil, err
+			}
+		}
+		obj, err := b.compileObjectWithPCLN(objIR, cgu, rt, opts)
+		if err != nil {
+			return nil, err
+		}
+		out.Object = obj
+		if opts.EmitBitcode {
+			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
+				Target:      opts.Target,
+				OptLevel:    opts.OptLevel,
+				EmitBitcode: true,
+				DebugInfo:   opts.DebugInfo,
+				Race:        opts.Race,
+				ASan:        opts.ASan,
+				LLVMPGO:     opts.LLVMPGO,
+			})
+			if err != nil {
+				return nil, err
+			}
+			out.Bitcode = bc
+		}
+	} else if opts.EmitObject || opts.EmitBitcode {
 		obj, bc, err := b.compileWithClang(irText, rt, opts)
 		if err != nil {
 			return nil, err

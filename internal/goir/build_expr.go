@@ -425,36 +425,40 @@ func (fl *funcLowerer) lowerFieldAddr(baseExpr ast.Expr, sel *gotypes.Selection,
 func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 	baseT := fl.exprConcreteType(x.X)
 	intTID := fl.b.types.basic(TypeInt)
+	checkPos := x.Lbrack
+	if !checkPos.IsValid() {
+		checkPos = x.Pos()
+	}
 	switch u := gotypes.Unalias(baseT).Underlying().(type) {
 	case *gotypes.Slice:
 		sVal := fl.lowerExpr(x.X)
 		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
-		sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, sLen)
+		sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, sLen)
 		elemTID := fl.b.types.lower(u.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
-		basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: elemPtrTID, args: []int{sVal}, pos: x.Pos(), slotID: -1})
-		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxVal}, pos: x.Pos(), slotID: -1})
+		basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: elemPtrTID, args: []int{sVal}, pos: checkPos, slotID: -1})
+		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxVal}, pos: checkPos, slotID: -1})
 
 	case *gotypes.Array:
 		arrPtr := fl.lowerAddr(x.X)
 		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 		arrLen := fl.emitConstInt(intTID, u.Len())
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, arrLen)
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, arrLen)
 		elemTID := fl.b.types.lower(u.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
-		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: x.Pos(), slotID: -1})
+		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: checkPos, slotID: -1})
 
 	case *gotypes.Pointer:
 		arrT := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 		arrPtr := fl.lowerExpr(x.X)
-		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, x.Pos(), arrPtr)
+		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, checkPos, arrPtr)
 		idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
 		arrLen := fl.emitConstInt(intTID, arrT.Len())
-		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, x.Pos(), idxVal, arrLen)
+		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, arrLen)
 		elemTID := fl.b.types.lower(arrT.Elem())
 		elemPtrTID := fl.b.types.ptrTo(elemTID)
-		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: x.Pos(), slotID: -1})
+		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{arrPtr, idxVal}, pos: checkPos, slotID: -1})
 	}
 	return fl.emitZeroValue(fl.b.types.ptrTo(fl.b.types.lower(fl.exprConcreteType(x))))
 }

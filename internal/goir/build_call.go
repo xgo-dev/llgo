@@ -173,7 +173,11 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 			allArgs := append([]int{recv}, args...)
 			slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
 			resTIDs := fl.sigResultTIDs(sig)
-			res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, call.Pos(), allArgs...)
+			callPos := call.Pos()
+			if selExpr != nil && selExpr.Sel != nil && selExpr.Sel.Pos().IsValid() {
+				callPos = selExpr.Sel.Pos()
+			}
+			res, _ := fl.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, callPos, allArgs...)
 			return res, true
 		}
 		recvVal, recvGoT := fl.lowerMethodReceiver(selExpr.X, sel, selExpr.Pos())

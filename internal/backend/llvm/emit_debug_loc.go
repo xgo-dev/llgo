@@ -99,9 +99,11 @@ func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int 
 	}
 	fds := fs.dbg
 	scope := fds.spID
+	baseFileID := fds.fileID
 	inlinedAt := -1
 	if inlSite > 0 && int(inlSite) <= len(fds.inlScopeIDs) {
 		scope = fds.inlScopeIDs[inlSite-1]
+		baseFileID = fds.inlFileIDs[inlSite-1]
 		inlinedAt = fds.inlCallLocIDs[inlSite-1]
 	}
 	if !loc.IsValid() {
@@ -110,6 +112,7 @@ func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int 
 		}
 		return fds.line0LocID
 	}
+	scope = e.dbg.internFileScope(scope, loc.FileIdx, baseFileID)
 	return e.dbg.internLoc(loc.Line, loc.Col, scope, inlinedAt)
 }
 
