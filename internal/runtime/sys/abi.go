@@ -41,7 +41,7 @@ const (
 // address width physAddrSize (4 or 8).
 //
 // Canonical hot prefix shared across Stage 5 (internal/coro), Stage 6
-// (internal/lower/cabi.go), and runtime/overlay (files/runtime/sched.go):
+// (internal/lower/cabi.go), and runtime/overlay (_files/runtime/sched.go):
 //
 //	GCFrame    @ 0
 //	SuspFrame  @ 1 * goWordSize

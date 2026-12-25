@@ -10,7 +10,7 @@ import (
 )
 
 // Select case direction tags and struct field indices matching runtime.rtSelectCase
-// (internal/runtime/overlay/files/runtime/chan_sync_time.go).
+// (internal/runtime/overlay/_files/runtime/chan_sync_time.go).
 const (
 	selectDirSend    int64 = 1
 	selectDirRecv    int64 = 2

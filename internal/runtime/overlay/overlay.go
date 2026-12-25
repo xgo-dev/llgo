@@ -36,7 +36,7 @@ var OverlaidPackages = []string{
 	"runtime/cgo",
 }
 
-//go:embed files/runtime/*.go files/plugin/*.go files/runtime_cgo/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
@@ -93,11 +93,11 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 	var embedDir string
 	switch pkgPath {
 	case "runtime":
-		embedDir = "files/runtime"
+		embedDir = "_files/runtime"
 	case "plugin":
-		embedDir = "files/plugin"
+		embedDir = "_files/plugin"
 	case "runtime/cgo":
-		embedDir = "files/runtime_cgo"
+		embedDir = "_files/runtime_cgo"
 	}
 
 	entries, err := fs.ReadDir(embeddedFS, embedDir)
