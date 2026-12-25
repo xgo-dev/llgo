@@ -85,18 +85,23 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 	}
 
 	assignKV := func(kVal int, kType gotypes.Type, hasVal bool, vVal int, vType gotypes.Type) {
+		var kt, vt lhsTarget
 		if s.Key != nil {
-			kt := preKeyTarget
+			kt = preKeyTarget
 			if !preAllocKV {
 				kt = fl.prepareLHSTarget(s.Key, isDefine)
 			}
-			fl.storeTarget(kt, kVal, kType, s.Pos())
 		}
 		if hasVal && s.Value != nil {
-			vt := preValTarget
+			vt = preValTarget
 			if !preAllocKV {
 				vt = fl.prepareLHSTarget(s.Value, isDefine)
 			}
+		}
+		if s.Key != nil {
+			fl.storeTarget(kt, kVal, kType, s.Pos())
+		}
+		if hasVal && s.Value != nil {
 			fl.storeTarget(vt, vVal, vType, s.Pos())
 		}
 	}

@@ -1,0 +1,235 @@
+package goir_test
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
+
+func TestEvalOrderReturnCallBeforePlainVarLoad(t *testing.T) {
+	src := `package evalorder
+
+type OID struct {
+	der []byte
+}
+
+func (o *OID) unmarshal(s string) bool {
+	o.der = []byte(s)
+	return true
+}
+
+func ParseOID(s string) (OID, bool) {
+	var o OID
+	return o, o.unmarshal(s)
+}
+
+func MultiAssign(s string) (OID, bool) {
+	var o OID
+	var res OID
+	var ok bool
+	res, ok = o, o.unmarshal(s)
+	return res, ok
+}
+`
+	pkg := buildWave4GoIR(t, "example.com/evalorder", src, nil)
+
+	for _, fnName := range []string{"example.com/evalorder.ParseOID", "example.com/evalorder.MultiAssign"} {
+		fn := pkg.Func(fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing %s", fnName)
+		}
+		callPos := -1
+		loadAfterCall := false
+		loadBeforeCall := false
+		idx := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpCall && v.SymName() == "(*example.com/evalorder.OID).unmarshal" {
+					callPos = idx
+				}
+				if v.Op() == goir.OpLoad && v.Type().Name() == "example.com/evalorder.OID" {
+					if callPos < 0 {
+						loadBeforeCall = true
+					} else {
+						loadAfterCall = true
+					}
+				}
+				idx++
+			}
+		}
+		if callPos < 0 {
+			t.Fatalf("%s: missing call to (*OID).unmarshal", fnName)
+		}
+		if loadBeforeCall || !loadAfterCall {
+			t.Fatalf("%s: OID must be loaded AFTER (*OID).unmarshal call (loadBefore=%v, loadAfter=%v)\n%s",
+				fnName, loadBeforeCall, loadAfterCall, fn.String())
+		}
+	}
+}
+
+func TestEvalOrderRangeParallelAssignPreparesBothLHSBeforeStore(t *testing.T) {
+	src := `package rangeparallel
+
+func RangeAssign(x []int, y []int) int {
+	i := 1
+	for i, x[i] = range y {
+		break
+	}
+	return i + x[1]
+}
+`
+	pkg := buildWave4GoIR(t, "example.com/rangeparallel", src, nil)
+	fn := pkg.Func("example.com/rangeparallel.RangeAssign")
+	if !fn.Valid() {
+		t.Fatal("missing RangeAssign")
+	}
+
+	// In the loop body block (b2), OpBoundsCheck for x[i] must index using the
+	// pre-store value of i (ConstInt 1), NOT the post-store range key (ConstInt 0).
+	foundBodyBounds := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		hasStore := false
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpStore {
+				hasStore = true
+				break
+			}
+		}
+		if !hasStore {
+			continue
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpBoundsCheck {
+				foundBodyBounds = true
+				idxArg := v.Arg(0)
+				if idxArg.Op() != goir.OpConstInt || idxArg.AuxInt() != 1 {
+					t.Fatalf("for i, x[i] = range y indexed x with %s (want pre-store ConstInt 1)\n%s",
+						idxArg.String(), fn.String())
+				}
+			}
+		}
+	}
+	if !foundBodyBounds {
+		t.Fatalf("expected OpBoundsCheck for x[i] in loop body\n%s", fn.String())
+	}
+}
+
+func TestEvalOrderMultiAssignDefersLHSChecksToStorePhase(t *testing.T) {
+	src := `package multiassign
+
+type S struct{ i int }
+
+func MapThenDeref(m map[int]int, p *int) {
+	m[2], *p = 42, 2
+}
+
+func MapThenSlice(m map[int]int, s []int) {
+	m[2], s[1] = 2, 2
+}
+
+func MapThenField(m map[int]int, p *S) {
+	m[2], p.i = 3, 2
+}
+`
+	pkg := buildWave4GoIR(t, "example.com/multiassign", src, nil)
+
+	checkOrder := func(fnName string, secondOp goir.Op) {
+		t.Helper()
+		fn := pkg.Func(fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing %s", fnName)
+		}
+		mapAssignPos := -1
+		checkPos := -1
+		idx := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpMapAssign && mapAssignPos < 0 {
+					mapAssignPos = idx
+				}
+				if v.Op() == secondOp && checkPos < 0 {
+					checkPos = idx
+				}
+				idx++
+			}
+		}
+		if mapAssignPos < 0 || checkPos < 0 {
+			t.Fatalf("%s: expected OpMapAssign (%d) and %s (%d)\n%s", fnName, mapAssignPos, secondOp, checkPos, fn.String())
+		}
+		if mapAssignPos > checkPos {
+			t.Fatalf("%s: %s (%d) emitted before OpMapAssign (%d): LHS panics must be deferred to Phase 2\n%s",
+				fnName, secondOp, checkPos, mapAssignPos, fn.String())
+		}
+	}
+
+	checkOrder("example.com/multiassign.MapThenDeref", goir.OpNilCheck)
+	checkOrder("example.com/multiassign.MapThenSlice", goir.OpBoundsCheck)
+	checkOrder("example.com/multiassign.MapThenField", goir.OpNilCheck)
+}
+
+func TestEvalOrderAdditionalLHSAndRHSForms(t *testing.T) {
+	src := `package evalextra
+
+type Inner struct{ Y int }
+type Outer struct {
+	*Inner
+	Arr [4]int
+}
+
+var glob int
+
+func (o *Outer) Mut() int {
+	o.Arr[0] = 77
+	return 1
+}
+
+func VarDeclOrder(o *Outer) (int, int) {
+	var a, b = o.Arr[0], o.Mut()
+	return a, b
+}
+
+func ReturnWithPureConvAndRecv(ch chan int, x int) (int, int, int) {
+	return int(x), len([]int{1, 2}), <-ch
+}
+
+func ReturnWithMapAndAssert(m map[int]int, iface any) (int, int, int) {
+	var v int
+	return v, m[1], iface.(int)
+}
+
+func ReturnWithClosure(x int) (func() int, int) {
+	return func() int { return x }, x
+}
+
+func MultiAssignAllTargets(m map[int]int, o *Outer, pa *[4]int, s []int, idx int) {
+	var arr [4]int
+	m[1], o.Y = 1, 2
+	m[2], o.Arr[idx] = 3, 4
+	m[3], pa[idx] = 5, 6
+	m[4], arr[idx] = 7, 8
+	m[5], glob = 9, 10
+	o.Arr[0] += 1
+	s[0]++
+	m[1] += 2
+	m[1]++
+}
+`
+	pkg := buildWave4GoIR(t, "example.com/evalextra", src, nil)
+	for _, name := range []string{
+		"example.com/evalextra.VarDeclOrder",
+		"example.com/evalextra.ReturnWithPureConvAndRecv",
+		"example.com/evalextra.ReturnWithMapAndAssert",
+		"example.com/evalextra.ReturnWithClosure",
+		"example.com/evalextra.MultiAssignAllTargets",
+	} {
+		if !pkg.Func(name).Valid() {
+			t.Fatalf("missing %s", name)
+		}
+	}
+}

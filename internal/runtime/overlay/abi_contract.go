@@ -302,5 +302,7 @@ func CoreStdlibPushes() []string {
 		"runtime/debug.WriteHeapDump",
 		"runtime/debug.SetTraceback",
 		"runtime/debug.modinfo",
+		"internal/coverage/cfile.getCovCounterList",
+		"runtime/metrics.runtime_readMetrics",
 	}
 }

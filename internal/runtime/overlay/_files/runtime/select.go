@@ -83,8 +83,8 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 	selectCleanup(st, winner)
 	f.st = nil
 	if wasClosed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
+		rtPanicSendClosed()
+		return coroDone
 	}
 	if retOut != nil {
 		res := (*rtSelectResult)(retOut)
@@ -303,8 +303,8 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 				selectUnlockOrder(locksPtr, nLocks)
 				selectReleaseUnusedSudogs(st)
 				if closed {
-					rtFatalWrite("panic: send on closed channel\n")
-					osExit(2)
+					rtPanicSendClosed()
+					return -1, false
 				}
 				if wakeG != nil {
 					goready(wakeG)
@@ -361,8 +361,8 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 	selectCleanup(st, winner)
 	if wasClosed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
+		rtPanicSendClosed()
+		return -1, false
 	}
 	return chosen, recvOK
 }

@@ -244,6 +244,7 @@ func isDirectPanicSym(sym string) bool {
 	case "runtime.gopanic",
 		"runtime.Goexit",
 		"runtime.ehRaiseGoexit",
+		"runtime.ehRaisePanicVal",
 		"runtime.ehBacktrace",
 		"runtime.unwindForcedUnwind",
 		"runtime.unwindBacktrace",

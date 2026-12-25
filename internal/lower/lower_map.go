@@ -32,7 +32,17 @@ const (
 	mapKeyFast32
 )
 
-func classifyMapKey(kt goir.Type, wordSize int64) mapFastKeyKind {
+const mapMaxDirectBytes int64 = 128
+
+func classifyMapKey(mapT, kt goir.Type, wordSize int64) mapFastKeyKind {
+	if kt.Size() > mapMaxDirectBytes {
+		return mapKeyGeneric
+	}
+	if mapT.Valid() && mapT.Kind() == goir.TypeMap {
+		if mapT.Key().Size() > mapMaxDirectBytes || mapT.Elem().Size() > mapMaxDirectBytes {
+			return mapKeyGeneric
+		}
+	}
 	switch kt.Kind() {
 	case goir.TypeString:
 		return mapKeyFastStr
@@ -117,7 +127,7 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	case goir.OpMapLookup:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
+			if classifyMapKey(fl.mapTypeOf(v), kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
 				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
@@ -129,7 +139,7 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	case goir.OpMapAssign, goir.OpMapDelete:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			if classifyMapKey(kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
+			if classifyMapKey(fl.mapTypeOf(v), kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
 				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
@@ -367,10 +377,11 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 	if v.NumArgs() < 2 {
 		return fmt.Errorf("lower %s: OpMapLookup requires (map, key), got %d args", fl.goFn.Sym(), v.NumArgs())
 	}
-	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
+	mapT := fl.mapTypeOf(v)
+	rttiPtr := fl.mapTypeDescPtr(mapT)
 	mVal := fl.getVal(v.ArgID(0))
 	keyGo := v.Arg(1)
-	fastKind := classifyMapKey(keyGo.Type(), fl.tl.wordSize)
+	fastKind := classifyMapKey(mapT, keyGo.Type(), fl.tl.wordSize)
 	var keyArg ssa.ValueID
 	if fastKind != mapKeyGeneric {
 		keyArg = fl.getVal(keyGo.ID())
@@ -424,11 +435,12 @@ func (fl *funcLowerer) lowerMapAssign(v goir.Value) error {
 	if v.NumArgs() < 3 {
 		return fmt.Errorf("lower %s: OpMapAssign requires (map, key, val), got %d args", fl.goFn.Sym(), v.NumArgs())
 	}
-	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
+	mapT := fl.mapTypeOf(v)
+	rttiPtr := fl.mapTypeDescPtr(mapT)
 	mVal := fl.getVal(v.ArgID(0))
 	keyGo := v.Arg(1)
 	keyVal := fl.getVal(keyGo.ID())
-	fastKind := classifyMapKey(keyGo.Type(), fl.tl.wordSize)
+	fastKind := classifyMapKey(mapT, keyGo.Type(), fl.tl.wordSize)
 
 	// Keep pointer-bearing keys rooted across runtime.mapassign in case map growth triggers GC.
 	var ka []ssa.ValueID
@@ -457,10 +469,11 @@ func (fl *funcLowerer) lowerMapDelete(v goir.Value) error {
 	if v.NumArgs() < 2 {
 		return fmt.Errorf("lower %s: OpMapDelete requires (map, key), got %d args", fl.goFn.Sym(), v.NumArgs())
 	}
-	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
+	mapT := fl.mapTypeOf(v)
+	rttiPtr := fl.mapTypeDescPtr(mapT)
 	mVal := fl.getVal(v.ArgID(0))
 	keyGo := v.Arg(1)
-	fastKind := classifyMapKey(keyGo.Type(), fl.tl.wordSize)
+	fastKind := classifyMapKey(mapT, keyGo.Type(), fl.tl.wordSize)
 	noUnwind := fastKind != mapKeyGeneric || !mapKeyMayPanicAlg(keyGo.Type())
 	if fastKind != mapKeyGeneric {
 		_ = fl.emitMapCall(v, "runtime.mapdelete"+fastKind.suffix(), fl.tl.voidT, true, noUnwind, nil, rttiPtr, mVal, fl.getVal(keyGo.ID()))

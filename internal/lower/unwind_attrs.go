@@ -124,7 +124,7 @@ func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
 		return
 	}
 	switch goFn.Sym() {
-	case "runtime.gopanic", "runtime.Goexit", "runtime.ehRaiseGoexit",
+	case "runtime.gopanic", "runtime.Goexit", "runtime.ehRaiseGoexit", "runtime.ehRaisePanicVal",
 		"runtime.ehBacktrace", "runtime.Callers", "runtime.Caller", "runtime.Stack":
 		return
 	}

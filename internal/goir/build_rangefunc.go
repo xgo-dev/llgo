@@ -220,12 +220,17 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	}
 
 	isDefine := s.Tok == token.DEFINE
+	var kt, vt lhsTarget
 	if s.Key != nil && len(yParams) >= 1 {
-		kt := sub.prepareLHSTarget(s.Key, isDefine)
+		kt = sub.prepareLHSTarget(s.Key, isDefine)
+	}
+	if s.Value != nil && len(yParams) >= 2 {
+		vt = sub.prepareLHSTarget(s.Value, isDefine)
+	}
+	if s.Key != nil && len(yParams) >= 1 {
 		sub.storeTarget(kt, yParams[0], fl.substType(yieldSig.Params().At(0).Type()), s.Pos())
 	}
 	if s.Value != nil && len(yParams) >= 2 {
-		vt := sub.prepareLHSTarget(s.Value, isDefine)
 		sub.storeTarget(vt, yParams[1], fl.substType(yieldSig.Params().At(1).Type()), s.Pos())
 	}
 

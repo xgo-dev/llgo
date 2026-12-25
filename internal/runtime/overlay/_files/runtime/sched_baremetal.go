@@ -227,17 +227,18 @@ func newprocFunc(f func()) {
 	osExit(2)
 }
 
-func Goexit()              { osExit(0) }
-func Gosched()             {}
-func GC()                  { rtRunGC() }
-func Breakpoint()          {}
-func LockOSThread()        {}
-func UnlockOSThread()      {}
-func NumCPU() int          { return 1 }
-func GOMAXPROCS(n int) int { _ = n; return 1 }
-func NumGoroutine() int    { return 1 }
-func KeepAlive(x any)      { _ = x }
-func rtScheduleLoop()      {}
+func Goexit()               { osExit(0) }
+func Gosched()              {}
+func GC()                   { rtRunGC() }
+func Breakpoint()           {}
+func LockOSThread()         {}
+func UnlockOSThread()       {}
+func NumCPU() int           { return 1 }
+func GOMAXPROCS(n int) int  { _ = n; return 1 }
+func SetDefaultGOMAXPROCS() {}
+func NumGoroutine() int     { return 1 }
+func KeepAlive(x any)       { _ = x }
+func rtScheduleLoop()       {}
 
 // Minimal buffered single-goroutine channel support.
 
@@ -253,8 +254,7 @@ type bmChan struct {
 
 func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	if size < 0 {
-		rtFatalWrite("panic: makechan: size out of range\n")
-		osExit(2)
+		rtPanicMakeChanSize()
 	}
 	elemSize := unsafe.Sizeof(uintptr(0))
 	if chanRTTI != nil {
@@ -269,8 +269,7 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	if size > 0 && elemSize > 0 {
 		const maxAlloc = ^uintptr(0) >> 1
 		if bmMulExceeds(uintptr(size), elemSize, maxAlloc) {
-			rtFatalWrite("panic: makechan: size out of range\n")
-			osExit(2)
+			rtPanicMakeChanSize()
 		}
 		ch.buf = rtAllocZeroed(elemSize * uintptr(size))
 	}
@@ -287,8 +286,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	}
 	ch := (*bmChan)(chRaw)
 	if ch.closed {
-		rtFatalWrite("panic: send on closed channel\n")
-		osExit(2)
+		rtPanicSendClosed()
 	}
 	if ch.count < ch.cap {
 		if ch.elemSize > 0 && val != nil && ch.buf != nil {
@@ -353,13 +351,13 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 
 func closechan(chRaw unsafe.Pointer) {
 	if chRaw == nil {
-		rtFatalWrite("panic: close of nil channel\n")
-		osExit(2)
+		rtPanicCloseNil()
+		return
 	}
 	ch := (*bmChan)(chRaw)
 	if ch.closed {
-		rtFatalWrite("panic: close of closed channel\n")
-		osExit(2)
+		rtPanicCloseClosed()
+		return
 	}
 	ch.closed = true
 }

@@ -638,13 +638,12 @@ func ehRaiseGoexit() bool {
 	return true
 }
 
-func gopanic(e any) {
-	if e == nil {
-		e = new(PanicNilError)
-	}
+//go:noinline
+//go:nosplit
+func ehRaisePanicVal(ef efaceWord) {
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
-	ex.panicVal = *(*efaceWord)(unsafe.Pointer(&e))
+	ex.panicVal = ef
 	ehLinkInFlight(ex)
 
 	// Single-pass forced unwind: avoids Phase 1 full-stack search (and Pass 0
@@ -654,6 +653,13 @@ func gopanic(e any) {
 	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
 	ehUnlinkInFlight(ex)
 	ehPrintUncaughtAndExit(ex)
+}
+
+func gopanic(e any) {
+	if e == nil {
+		e = new(PanicNilError)
+	}
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
 func gorecover() any {

@@ -215,6 +215,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"pthread_attr_init": true, "pthread_attr_setstacksize": true,
 		"pthread_attr_setdetachstate": true, "pthread_attr_destroy": true,
 		"dlopen": true, "dlsym": true, "dlerror": true, "dladdr": true,
+		"_NSGetExecutablePath": true,
 	}
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,

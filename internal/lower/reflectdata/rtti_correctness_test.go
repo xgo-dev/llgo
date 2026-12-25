@@ -252,7 +252,7 @@ func TestReflectdataAnonStructEmbeddedInterfaceUncommonMethods(t *testing.T) {
 	}
 
 	ws, cs := int64(8), int64(48)
-	checkUncommon := func(label string, tid goir.TypeID, uncommonOff int64) {
+	checkUncommon := func(label string, tid goir.TypeID, uncommonOff int64, isPtr bool) {
 		sym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(tid))
 		g := findGlobal(cgu, sym)
 		if g == nil {
@@ -267,11 +267,17 @@ func TestReflectdataAnonStructEmbeddedInterfaceUncommonMethods(t *testing.T) {
 			t.Fatalf("%s UncommonType Mcount/Xcount = %d/%d, want 2/2", label, mcount, xcount)
 		}
 		moff := int64(binary.LittleEndian.Uint32(g.Data[uncommonOff+8 : uncommonOff+12]))
+		wantStringTfn := stringWrapSym
+		wantWriteTfn := writeWrapSym
+		if isPtr {
+			wantStringTfn = reflectdata.ThunkSymbol(stringWrapSym)
+			wantWriteTfn = reflectdata.ThunkSymbol(writeWrapSym)
+		}
 		wantMethods := []struct {
 			name, ifn, tfn string
 		}{
-			{"String", reflectdata.ThunkSymbol(stringWrapSym), stringWrapSym},
-			{"Write", reflectdata.ThunkSymbol(writeWrapSym), writeWrapSym},
+			{"String", reflectdata.ThunkSymbol(stringWrapSym), wantStringTfn},
+			{"Write", reflectdata.ThunkSymbol(writeWrapSym), wantWriteTfn},
 		}
 		for i, want := range wantMethods {
 			mBase := uncommonOff + moff + int64(i)*16
@@ -296,8 +302,90 @@ func TestReflectdataAnonStructEmbeddedInterfaceUncommonMethods(t *testing.T) {
 		}
 	}
 
-	checkUncommon("anonStruct", anonStruct, cs+4*ws)
-	checkUncommon("*anonStruct", ptrAnonStruct, cs+ws)
+	checkUncommon("anonStruct", anonStruct, cs+4*ws, false)
+	checkUncommon("*anonStruct", ptrAnonStruct, cs+ws, true)
+}
+
+func TestReflectdataPtrTypePromotedValMethodTfnUsesThunk(t *testing.T) {
+	pkg := goir.NewPackage("example.com/rpctfn", 8, 8)
+	intT := pkg.AddBasicType(goir.TypeInt)
+	ptrIntT := pkg.AddPointerType(intT)
+	arithT := pkg.AddStructType("example.com/rpctfn.Arith", nil)
+	ptrArithT := pkg.AddPointerType(arithT)
+	soloT := pkg.AddStructType("example.com/rpctfn.SoloVal", nil) // No explicit *SoloVal in pkg -> tests synthetic *SoloVal
+
+	mulSym := "(example.com/rpctfn.Arith).Mul"
+	mulSig := pkg.AddFuncType([]goir.TypeID{arithT, intT, ptrIntT}, nil, directive.CallConvGo, false)
+	pkg.NewFunc(mulSym, mulSig)
+
+	ptrMethodSym := "(*example.com/rpctfn.Arith).PtrOnly"
+	ptrMethodSig := pkg.AddFuncType([]goir.TypeID{ptrArithT, intT}, nil, directive.CallConvGo, false)
+	pkg.NewFunc(ptrMethodSym, ptrMethodSig)
+
+	soloSym := "(example.com/rpctfn.SoloVal).Ping"
+	soloSig := pkg.AddFuncType([]goir.TypeID{soloT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+	pkg.NewFunc(soloSym, soloSig)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("example.com/rpctfn", 8)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{PruneMethodTables: false}); err != nil {
+		t.Fatalf("Lower: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	ws, cs := int64(8), int64(48)
+	readMethod := func(g *lir.Global, uncommonOff int64, idx int) (name, ifn, tfn string) {
+		moff := int64(binary.LittleEndian.Uint32(g.Data[uncommonOff+8 : uncommonOff+12]))
+		mBase := uncommonOff + moff + int64(idx)*16
+		nameOff := int32(binary.LittleEndian.Uint32(g.Data[mBase : mBase+4]))
+		ifnOff := int32(binary.LittleEndian.Uint32(g.Data[mBase+8 : mBase+12]))
+		tfnOff := int32(binary.LittleEndian.Uint32(g.Data[mBase+12 : mBase+16]))
+		name, _ = decodeABINameAt(g.Data, nameOff)
+		return name, resolveIndirTarget(g, ifnOff), resolveIndirTarget(g, tfnOff)
+	}
+
+	// 1. Value type Arith: Mul.Ifn = thunk, Mul.Tfn = raw value-receiver method.
+	valDesc := findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(arithT)))
+	if valDesc == nil {
+		t.Fatal("missing Arith descriptor")
+	}
+	name, ifn, tfn := readMethod(valDesc, cs+4*ws, 0)
+	if name != "Mul" || ifn != reflectdata.ThunkSymbol(mulSym) || tfn != mulSym {
+		t.Fatalf("Arith Method[0] = (%q, ifn=%q, tfn=%q), want (Mul, %q, %q)", name, ifn, tfn, reflectdata.ThunkSymbol(mulSym), mulSym)
+	}
+
+	// 2. Explicit pointer type *Arith: promoted value-receiver Mul MUST use thunk for BOTH Ifn and Tfn;
+	// pointer-receiver PtrOnly uses raw ptrMethodSym for both.
+	ptrDesc := findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(ptrArithT)))
+	if ptrDesc == nil {
+		t.Fatal("missing *Arith descriptor")
+	}
+	name0, ifn0, tfn0 := readMethod(ptrDesc, cs+ws, 0)
+	if name0 != "Mul" || ifn0 != reflectdata.ThunkSymbol(mulSym) || tfn0 != reflectdata.ThunkSymbol(mulSym) {
+		t.Fatalf("*Arith Method[0] = (%q, ifn=%q, tfn=%q), want (Mul, thunk, thunk)", name0, ifn0, tfn0)
+	}
+	name1, ifn1, tfn1 := readMethod(ptrDesc, cs+ws, 1)
+	if name1 != "PtrOnly" || ifn1 != ptrMethodSym || tfn1 != ptrMethodSym {
+		t.Fatalf("*Arith Method[1] = (%q, ifn=%q, tfn=%q), want (PtrOnly, %q, %q)", name1, ifn1, tfn1, ptrMethodSym, ptrMethodSym)
+	}
+
+	// 3. Synthetic pointer type *SoloVal (not in pkg.Types): promoted value-receiver Ping MUST also use thunk for Tfn.
+	soloDesc := findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(soloT)))
+	if soloDesc == nil {
+		t.Fatal("missing SoloVal descriptor")
+	}
+	ptrToThisOff := int32(binary.LittleEndian.Uint32(soloDesc.Data[4*ws+12 : 4*ws+16]))
+	synPtrSym := resolveIndirTarget(soloDesc, ptrToThisOff)
+	synPtrDesc := findGlobal(cgu, synPtrSym)
+	if synPtrDesc == nil {
+		t.Fatalf("missing synthetic *SoloVal descriptor %q", synPtrSym)
+	}
+	sname, sifn, stfn := readMethod(synPtrDesc, cs+ws, 0)
+	if sname != "Ping" || sifn != reflectdata.ThunkSymbol(soloSym) || stfn != reflectdata.ThunkSymbol(soloSym) {
+		t.Fatalf("synthetic *SoloVal Method[0] = (%q, ifn=%q, tfn=%q), want (Ping, thunk, thunk)", sname, sifn, stfn)
+	}
 }
 
 func TestReflectdataSkipsSyntheticCoroFrameStructs(t *testing.T) {

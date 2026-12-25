@@ -201,6 +201,7 @@ type g struct {
 	isFuncVal        bool
 	inlineSudogInUse bool
 	inlineLeafInUse  bool
+	panicOnFault     bool
 	fn               unsafe.Pointer
 	arg              unsafe.Pointer
 	schedNext        *g
