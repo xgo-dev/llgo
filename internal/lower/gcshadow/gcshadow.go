@@ -38,14 +38,15 @@ type Types struct {
 // Input carries per-function GC root, safepoint, TLS, and defer/EH metadata
 // from Stage 6.2/6.3 into Stage 6.4 shadow-stack lowering.
 type Input struct {
-	RootInput       liveness.RootInput
-	TLSCalls        []ssa.ValueID
-	StackRanges     []StackRange
-	HasDefer        bool
-	EHSlot          ssa.ValueID
-	DeferDrainBlk   ssa.BlockID
-	DeferDrainExPhi ssa.ValueID
-	ExtractPaths    func(val ssa.ValueID) [][]int
+	RootInput              liveness.RootInput
+	TLSCalls               []ssa.ValueID
+	StackRanges            []StackRange
+	HasDefer               bool
+	RestoreShadowTopOnLPad bool
+	EHSlot                 ssa.ValueID
+	DeferDrainBlk          ssa.BlockID
+	DeferDrainExPhi        ssa.ValueID
+	ExtractPaths           func(val ssa.ValueID) [][]int
 }
 
 // IsNoHeapArgTrapCall reports whether v is a non-returning runtime trap call
@@ -94,9 +95,14 @@ func PushHelperName(physSlots int32) string {
 //  3. Hoists at most one dominating runtime.tlsPtr() call per function needing
 //     TLS (reusing Param(0) directly for $resume functions).
 //  4. Emits 2-operand runtime.gcPush*(tls, frame) and balanced LIFO
-//     runtime.gcPop(tls, frame) on EVERY exit path (BlockRet, OpResume,
+//     runtime.gcPop(tls, frame) on normal exit paths (BlockRet, OpResume,
 //     pre-popped unreachable traps, and cold-region exit edges) while spilling
-//     exact live base GC roots before every safepoint.
+//     exact live base GC roots before every safepoint. Non-deferring functions
+//     never synthesize cleanup BlockInvoke/OpLandingPad/OpResume wrappers:
+//     DWARF stack walking never triggers GC, and every reachable OpLandingPad
+//     immediately restores tls.gcFrame (to frameVal when active, or to the
+//     entry-saved caller shadowTop otherwise), atomically dropping all unwound
+//     non-deferring callee frames in a single store.
 func Apply(
 	cgu *lir.CGU,
 	fnIdx int,
@@ -123,6 +129,8 @@ func Apply(
 
 	needSlots := plan != nil && plan.ShadowSlots > 0
 	maybeRanges := caps.NeedsShadowRoots && len(in.RootInput.Safepoints) > 0 && len(in.StackRanges) > 0
+	restoreLPad := caps.NeedsShadowRoots || in.RestoreShadowTopOnLPad
+	maybeLPad := restoreLPad && hasAnyLandingPad(preFn)
 
 	// Stackless coroutine $resume functions receive tls directly as Param(0),
 	// so reuse Param(0) (materializing it in postFn b0 if unused) instead of
@@ -142,9 +150,10 @@ func Apply(
 		}
 	}
 
-	// Early fast exit before DomTree construction: no shadow roots/ranges AND
-	// no TLS hoisting or $resume Param(0) replacement is required.
-	if !needSlots && !maybeRanges && ((!isResumeTLS && len(in.TLSCalls) <= 1) ||
+	// Early fast exit before DomTree construction: no shadow roots/ranges, no
+	// landingpad shadowTop restore, and no TLS hoisting or $resume Param(0)
+	// replacement is required.
+	if !needSlots && !maybeRanges && !maybeLPad && ((!isResumeTLS && len(in.TLSCalls) <= 1) ||
 		(isResumeTLS && len(in.TLSCalls) == 0)) {
 		return nil
 	}
@@ -167,6 +176,12 @@ func Apply(
 	}
 	needShadow := needSlots || len(activeRanges) > 0
 
+	var reachableLPads []ssa.BlockID
+	if maybeLPad {
+		reachableLPads = collectReachableLandingPads(preFn, rpo)
+	}
+	hasReachableLPad := len(reachableLPads) > 0
+
 	// Collect reachable existing runtime.tlsPtr() calls.
 	var existingTLSBlocks []ssa.BlockID
 	var existingTLSSet map[ssa.ValueID]bool
@@ -182,8 +197,9 @@ func Apply(
 		}
 	}
 
-	// Fast exit: no shadow roots/ranges needed AND no reachable TLS hoisting/replacement.
-	if !needShadow && ((!isResumeTLS && len(existingTLSBlocks) <= 1) ||
+	// Fast exit: no shadow roots/ranges, no reachable landingpad restore, AND no
+	// reachable TLS hoisting/replacement.
+	if !needShadow && !hasReachableLPad && ((!isResumeTLS && len(existingTLSBlocks) <= 1) ||
 		(isResumeTLS && len(existingTLSBlocks) == 0)) {
 		return nil
 	}
@@ -248,44 +264,31 @@ func Apply(
 			physSlots = 0
 			activeRanges = nil
 			zeroRangeSlots = nil
-			if (!isResumeTLS && len(existingTLSBlocks) <= 1) ||
-				(isResumeTLS && len(existingTLSBlocks) == 0) {
+			if !hasReachableLPad && ((!isResumeTLS && len(existingTLSBlocks) <= 1) ||
+				(isResumeTLS && len(existingTLSBlocks) == 0)) {
 				return nil
 			}
 		}
 	}
 
-	// Compute shared TLS block when needed (for pre-existing tlsPtr calls or
-	// single-region functions); disjoint cold regions without pre-existing TLS
-	// calls emit region-local runtime.tlsPtr() calls strictly inside each cold
-	// region so the hot fast path executes zero TLS lookups.
-	tlsBlock := ssa.NoBlock
-	if !isResumeTLS {
-		switch {
-		case len(existingTLSBlocks) > 0 && needShadow && len(sp.regions) == 1 && sp.regions[0].preheaderSrc == ssa.NoBlock:
-			tlsBlocks := make([]ssa.BlockID, 0, len(existingTLSBlocks)+1)
-			tlsBlocks = append(tlsBlocks, sp.regions[0].pushBlock)
-			tlsBlocks = append(tlsBlocks, existingTLSBlocks...)
-			tlsBlock = domLCA(dt, tlsBlocks)
-			sp.regions[0].useSharedTLS = true
-		case len(existingTLSBlocks) > 0:
-			tlsBlock = domLCA(dt, existingTLSBlocks)
-			for i := range sp.regions {
-				r := &sp.regions[i]
-				domTarget := r.pushBlock
-				if r.preheaderSrc != ssa.NoBlock {
-					domTarget = r.preheaderSrc
-				}
-				if dt.Dominates(tlsBlock, domTarget) {
-					r.useSharedTLS = true
-				}
+	// Any reachable OpLandingPad whose entry does not already have this
+	// function's own shadow frame pushed must restore the entry-saved caller
+	// tls.gcFrame top immediately upon landing.
+	needSavedTop := false
+	if hasReachableLPad {
+		for _, lpadBID := range reachableLPads {
+			if !lpadHasActiveShadowFrame(needShadow, &sp, lpadBID) {
+				needSavedTop = true
+				break
 			}
 		}
-	} else {
-		for i := range sp.regions {
-			sp.regions[i].useSharedTLS = true
-		}
 	}
+
+	// Compute shared TLS block when needed (for entry savedTop, pre-existing
+	// tlsPtr calls, or single-region functions); disjoint cold regions without
+	// pre-existing TLS calls emit region-local runtime.tlsPtr() calls strictly
+	// inside each cold region so the hot fast path executes zero TLS lookups.
+	tlsBlock := selectSharedTLSBlock(dt, isResumeTLS, needSavedTop, needShadow, existingTLSBlocks, &sp)
 
 	// Rebuild postFn cleanly in one pass with hoisted TLS, shadow frame, slot spills,
 	// and balanced 2-operand gcPush*(tls, frame) / gcPop(tls, frame).
@@ -304,6 +307,7 @@ func Apply(
 	valMap := make([]ssa.ValueID, preFn.NumValues())
 	var frameVal ssa.ValueID
 	var tlsVal ssa.ValueID
+	var savedTopVal ssa.ValueID
 	var pendingPhis []struct {
 		prePhi  ssa.ValueID
 		postPhi ssa.ValueID
@@ -434,19 +438,6 @@ func Apply(
 		}
 	}
 
-	getCleanupBlk := func(r *shadowRegion) ssa.BlockID {
-		if r.cleanupBlk != 0 {
-			return r.cleanupBlk
-		}
-		r.cleanupBlk = postFn.AddBlock()
-		lp := postFn.AddValue(r.cleanupBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
-		postFn.Value(lp).AddFlags(lir.FlagCleanup)
-		shadowEmit.tlsVal = r.tlsVal
-		shadowEmit.emitPop(r.cleanupBlk)
-		_ = postFn.AddValue(r.cleanupBlk, lir.OpResume, types.VoidT, 0, "", lp)
-		postFn.SetBlock(r.cleanupBlk, lir.BlockUnreachable, nil, nil)
-		return r.cleanupBlk
-	}
 	var deferLPadBlk ssa.BlockID
 	getDeferLPadBlk := func(r *shadowRegion) ssa.BlockID {
 		if deferLPadBlk != 0 {
@@ -454,12 +445,14 @@ func Apply(
 		}
 		deferLPadBlk = postFn.AddBlock()
 		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
-		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, types.VoidT, 0, "__llgo_eh_enter_lpad", valMap[in.EHSlot], ex)
-		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
 		if sp.regionOf[in.DeferDrainBlk] != r.id {
 			shadowEmit.tlsVal = r.tlsVal
 			shadowEmit.emitPop(deferLPadBlk)
+		} else {
+			_ = postFn.AddValue(deferLPadBlk, lir.OpStore, types.VoidT, types.AddrSize, "", r.tlsVal, frameVal)
 		}
+		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, types.VoidT, 0, "__llgo_eh_enter_lpad", valMap[in.EHSlot], ex)
+		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
 		postPredSources[in.DeferDrainBlk] = append(postPredSources[in.DeferDrainBlk], phiPredSource{
 			prePredIdx: -1,
 			directVal:  ex,
@@ -535,13 +528,25 @@ func Apply(
 			copyValDebug(postFn.Value(nv), pv)
 			valMap[pv.ID] = nv
 			vi++
+			if restoreLPad && reachable[origBID] {
+				if lpadHasActiveShadowFrame(needShadow, &sp, origBID) {
+					reg := &sp.regions[sp.regionOf[origBID]-1]
+					_ = postFn.AddValue(nb, lir.OpStore, types.VoidT, types.AddrSize, "", reg.tlsVal, frameVal)
+				} else if needSavedTop {
+					_ = postFn.AddValue(nb, lir.OpStore, types.VoidT, types.AddrSize, "", tlsVal, savedTopVal)
+				}
+			}
 		}
 
-		// Phase 3: Hoisted dominating runtime.tlsPtr() in shared tlsBlock (when present).
+		// Phase 3: Hoisted dominating runtime.tlsPtr() in shared tlsBlock (when present),
+		// plus entry-block snapshot of caller tls.gcFrame when needed by landingpads.
 		if tlsBlock != ssa.NoBlock && origBID == tlsBlock && !isResumeTLS {
 			tlsVal = postFn.AddValue(nb, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
 			postFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
 			shadowEmit.tlsVal = tlsVal
+		}
+		if origBID == 0 && needSavedTop {
+			savedTopVal = postFn.AddValue(nb, lir.OpLoad, types.PtrT, types.AddrSize, "", tlsVal)
 		}
 
 		// Phase 4: Shrink-wrapped runtime.gcPush*(tls, frame) at pushBlock entry.
@@ -606,16 +611,12 @@ func Apply(
 			}
 			valMap[pv.ID] = nv
 
-			if curReg != nil && !prePopTrap && pv.ID != invokeCtrlID &&
+			if curReg != nil && in.HasDefer && in.DeferDrainBlk != 0 && reachable[in.DeferDrainBlk] &&
+				pv.ID != invokeCtrlID &&
 				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				!pv.HasFlag(lir.FlagNoUnwind) {
 				bCont := postFn.AddBlock()
-				var unwBlk ssa.BlockID
-				if in.HasDefer && in.DeferDrainBlk != 0 && reachable[in.DeferDrainBlk] {
-					unwBlk = getDeferLPadBlk(curReg)
-				} else {
-					unwBlk = getCleanupBlk(curReg)
-				}
+				unwBlk := getDeferLPadBlk(curReg)
 				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, unwBlk})
 				curBlk = bCont
 			}

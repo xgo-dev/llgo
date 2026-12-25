@@ -499,13 +499,15 @@ func TestLowerPreciseShadowGC_ColdBranchShrinkWrap(t *testing.T) {
 		if !blockHasCallPrefix(coldOnly, bCold, "runtime.gcPush1") || !blockHasCallPrefix(coldOnly, bCold, "runtime.tlsPtr") {
 			t.Fatal("ColdOnly cold branch bCold must hold shrink-wrapped tlsPtr + gcPush1")
 		}
-		if coldOnly.Block(bCold).Kind() != lir.BlockInvoke {
-			t.Fatalf("ColdOnly cold branch unwinding call must use BlockInvoke for cleanup unwind, got %v", coldOnly.Block(bCold).Kind())
+		if coldOnly.Block(bCold).Kind() != lir.BlockPlain {
+			t.Fatalf("ColdOnly cold branch unwinding call in !HasDefer func must stay plain OpCall (BlockPlain), got %v", coldOnly.Block(bCold).Kind())
 		}
-		bCont := coldOnly.Block(bCold).Succ(0)
-		bClean := coldOnly.Block(bCold).Succ(1)
-		if !blockHasCallPrefix(coldOnly, bCont, "runtime.gcPop") || !blockHasCallPrefix(coldOnly, bClean, "runtime.gcPop") {
-			t.Fatal("ColdOnly cold branch invoke must pop shadow frame on both normal continuation and unwind cleanup")
+		if countBlockKind(coldOnly, lir.BlockInvoke) != 0 || countOp(coldOnly, lir.OpLandingPad) != 0 || countOp(coldOnly, lir.OpResume) != 0 {
+			t.Fatalf("ColdOnly !HasDefer func must emit 0 BlockInvoke/OpLandingPad/OpResume, got invoke=%d lpad=%d resume=%d",
+				countBlockKind(coldOnly, lir.BlockInvoke), countOp(coldOnly, lir.OpLandingPad), countOp(coldOnly, lir.OpResume))
+		}
+		if !blockHasCallPrefix(coldOnly, bCold, "runtime.gcPop") {
+			t.Fatal("ColdOnly cold branch must pop shadow frame before exiting to bJoin")
 		}
 
 		// Negative case: BothBranches MUST push in entry b0 (1 push total, 1 tlsPtr total).

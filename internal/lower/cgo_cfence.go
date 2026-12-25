@@ -59,6 +59,10 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 
 	tlsVal := fn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
 	fn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+	var savedGCFrame ssa.ValueID
+	if pl.opts.GCCaps.NeedsShadowRoots {
+		savedGCFrame = fn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", tlsVal)
+	}
 	mFieldPtr := fn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.CurMOffset, "tls.m", tlsVal)
 	mPtr := fn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", mFieldPtr)
 	cStatePtr := fn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.MCStateOffset, "m.cState", mPtr)
@@ -124,6 +128,9 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 	}
 
 	ex := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+	if savedGCFrame != ssa.NoValue {
+		_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", tlsVal, savedGCFrame)
+	}
 	bUnwDone := fn.AddBlock()
 	if needExit {
 		bUnwSlow := fn.AddBlock()

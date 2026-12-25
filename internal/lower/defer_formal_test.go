@@ -6,7 +6,7 @@
 //     AND unwind edges, `OpStackAlloc` frame handles, 2-operand `OpCall`
 //     (`runtime.gcPush*(tls, frame)` / `runtime.gcPop(tls, frame)`, matching
 //     Proposal 02's LIR calling convention), `OpLandingPad`, `BlockRet`, and
-//     `OpResume` — verifying exact LIFO frame-handle identity (`ArgID(1)`) at
+//     `OpResume` -- verifying exact LIFO frame-handle identity (`ArgID(1)`) at
 //     every pop and CFG merge!
 //  3. Negative mutants on BOTH open-coded defer runner and real `*lir.CGU` CFGs:
 //     - Mutant 1: Clear defer bit AFTER invoking defer -> infinite loop on nested panic.
@@ -29,262 +29,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
-
-type deferAction uint8
-
-const (
-	deferNormal deferAction = iota
-	deferPanics
-	deferGoexit
-	deferRecovers
-	deferCallHelper
-	deferCallHelperThenRecover
-)
-
-type deferOutcome uint8
-
-const (
-	outNormalReturn deferOutcome = iota
-	outUncaughtPanic
-	outGoexit
-)
-
-type deferSite struct {
-	bit       uint
-	action    deferAction
-	panicVal  string      // non-empty for deferPanics (optional; defaults to "panic")
-	incResult bool        // models mutating a named return slot (e.g., result++)
-	helper    *helperSpec // nested normal call invoked by deferCallHelper*
-}
-
-type helperSpec struct {
-	initialExit  deferOutcome
-	initialPanic string
-	initResult   int
-	sites        []deferSite
-}
-
-// exitRecord models one entry on Go's unified per-goroutine runtime._panic
-// stack, where both panic(v) and runtime.Goexit() push ordered records onto
-// the same LIFO stack so their exact causal order is preserved across nested
-// frames and defers.
-type exitRecord struct {
-	goexit    bool
-	recovered bool
-	val       string
-}
-
-// goroutineExitState models G's unified ordered abnormal-exit stack (matching
-// Go's runtime.g._panic linked list), shared across nested frames on G.
-type goroutineExitState struct {
-	exitStack []exitRecord
-}
-
-// recoverPanic runs inside the owner's directly deferred call. Its string
-// result uses the model's non-empty panic labels, with "" denoting nil.
-func (g *goroutineExitState) recoverPanic(ownerDepth int) string {
-	if len(g.exitStack) <= ownerDepth {
-		return ""
-	}
-	top := &g.exitStack[len(g.exitStack)-1]
-	if top.goexit || top.recovered {
-		return ""
-	}
-	top.recovered = true
-	return top.val
-}
-
-// finishDefer runs when the deferred call has returned normally to its owner.
-// The call can suspend between marking a panic recovered and returning here.
-func (g *goroutineExitState) finishDefer(ownerDepth int) {
-	i := len(g.exitStack)
-	if i <= ownerDepth || !g.exitStack[i-1].recovered {
-		return
-	}
-	for i > ownerDepth && !g.exitStack[i-1].goexit {
-		i--
-	}
-	g.exitStack = g.exitStack[:i]
-}
-
-type frameDeferResult struct {
-	executed        []uint
-	recovered       []string
-	finalOutcome    deferOutcome
-	finalPanic      string
-	committedRetOut bool
-	retOutVal       int
-	helperRetVal    int
-	helperRecovered []string
-}
-
-// runFrameDefer models Go's per-frame open-coded defer execution on goroutine g:
-//   - Each frame records its own entry depth `baseDepth := len(g.exitStack)` on
-//     G's unified ordered exitStack (matching Go's runtime._panic stack where
-//     both panic(v) and runtime.Goexit() push ordered records). A normal helper
-//     called from an outer defer enters with len(g.exitStack) == baseDepth
-//     (not unwinding), regardless of outer panics or Goexit records below baseDepth.
-//   - When frameScoped == true (the sound Go runtime.gopanic / gorecover /
-//     recovery spec):
-//     1. recover() succeeds iff len(g.exitStack) > baseDepth AND the top
-//     record is an unrecovered panic. A later Goexit hides an earlier panic,
-//     while a panic raised after Goexit is recoverable.
-//     2. Recovery marks the active panic. When the deferred call returns,
-//     the owner removes it and any superseded panics, stopping at the
-//     nearest Goexit record or baseDepth — NEVER clearing a prior Goexit
-//     record and NEVER touching outer frames' records (< baseDepth).
-//     3. *retOut is committed iff len(g.exitStack) == baseDepth after all of
-//     THIS frame's defers finish (so a normal helper returns its value
-//     while any unrecovered panic or pending Goexit above baseDepth
-//     suppresses *retOut and continues unwinding into the caller).
-//   - When frameScoped == false (negative mutant modeling the rejected G-global
-//     design), recover() and *retOut consult G's raw global exitStack depth (0)
-//     instead of baseDepth, falsely stealing outer panics or suppressing a
-//     normal helper's *retOut.
-func runFrameDefer(
-	g *goroutineExitState,
-	sites []deferSite,
-	initialExit deferOutcome,
-	initialPanic string,
-	initResult int,
-	hasRetOut bool,
-	clearBeforeCall bool,
-	frameScoped bool,
-) (res frameDeferResult, err error) {
-	var mask uint64
-	byBit := make(map[uint]deferSite, len(sites))
-	maxBit := uint(0)
-	for _, s := range sites {
-		mask |= 1 << s.bit
-		byBit[s.bit] = s
-		if s.bit >= maxBit {
-			maxBit = s.bit + 1
-		}
-	}
-
-	baseDepth := len(g.exitStack)
-	switch initialExit {
-	case outUncaughtPanic:
-		pv := initialPanic
-		if pv == "" {
-			pv = "initial"
-		}
-		g.exitStack = append(g.exitStack, exitRecord{val: pv})
-	case outGoexit:
-		g.exitStack = append(g.exitStack, exitRecord{goexit: true})
-	}
-
-	namedResult := initResult
-	frameOutcome := func() (deferOutcome, string) {
-		if len(g.exitStack) > baseDepth {
-			top := g.exitStack[len(g.exitStack)-1]
-			if top.goexit {
-				return outGoexit, ""
-			}
-			return outUncaughtPanic, top.val
-		}
-		return outNormalReturn, ""
-	}
-
-	ownerDepth := baseDepth
-	if !frameScoped {
-		ownerDepth = 0
-	}
-	for mask != 0 {
-		pending := mask
-		for b := int(maxBit) - 1; b >= 0; b-- {
-			bit := uint(b)
-			if (mask & (1 << bit)) == 0 {
-				continue
-			}
-			if clearBeforeCall {
-				mask &^= 1 << bit
-			}
-			res.executed = append(res.executed, bit)
-			site := byBit[bit]
-			switch site.action {
-			case deferNormal:
-				if !clearBeforeCall {
-					mask &^= 1 << bit
-				}
-				if site.incResult {
-					namedResult++
-				}
-			case deferPanics:
-				pv := site.panicVal
-				if pv == "" {
-					pv = "panic"
-				}
-				g.exitStack = append(g.exitStack, exitRecord{val: pv})
-				goto reenter
-			case deferGoexit:
-				g.exitStack = append(g.exitStack, exitRecord{goexit: true})
-				goto reenter
-			case deferRecovers:
-				if !clearBeforeCall {
-					mask &^= 1 << bit
-				}
-				res.recovered = append(res.recovered, g.recoverPanic(ownerDepth))
-				if site.incResult {
-					namedResult++
-				}
-			case deferCallHelper, deferCallHelperThenRecover:
-				if !clearBeforeCall {
-					mask &^= 1 << bit
-				}
-				if site.helper != nil {
-					hRes, hErr := runFrameDefer(g, site.helper.sites, site.helper.initialExit, site.helper.initialPanic, site.helper.initResult, true, clearBeforeCall, frameScoped)
-					if hErr != nil {
-						return res, hErr
-					}
-					res.helperRecovered = append(res.helperRecovered, hRes.recovered...)
-					if hRes.finalOutcome != outNormalReturn {
-						// Helper unwound via panic and/or Goexit, leaving its exact
-						// causal exitStack entries above baseDepth. Abort this defer
-						// body and continue draining remaining parent defers.
-						goto reenter
-					}
-					if !hRes.committedRetOut {
-						return res, fmt.Errorf("normal helper failed to commit retOut while outer frame was unwinding")
-					}
-					res.helperRetVal = hRes.retOutVal
-				}
-				if site.action == deferCallHelperThenRecover {
-					res.recovered = append(res.recovered, g.recoverPanic(ownerDepth))
-				}
-			}
-			g.finishDefer(ownerDepth)
-		}
-	reenter:
-		if mask == pending {
-			return res, fmt.Errorf("defer runner made no progress (mask=0x%x, executed=%v)", mask, res.executed)
-		}
-	}
-
-	res.finalOutcome, res.finalPanic = frameOutcome()
-	shouldCommit := len(g.exitStack) == baseDepth
-	if !frameScoped {
-		shouldCommit = len(g.exitStack) == 0
-	}
-	if shouldCommit && hasRetOut {
-		res.committedRetOut = true
-		res.retOutVal = namedResult
-	}
-	return res, nil
-}
-
-func runOpenCodedDefer(
-	sites []deferSite,
-	initialExit deferOutcome,
-	clearBeforeCall bool,
-) (executed []uint, recovered []string, finalOutcome deferOutcome, finalPanic string, err error) {
-	g := &goroutineExitState{}
-	res, err := runFrameDefer(g, sites, initialExit, "", 0, false, clearBeforeCall, true)
-	return res.executed, res.recovered, res.finalOutcome, res.finalPanic, err
-}
 
 // verifyLIRShadowFrameBalance walks a REAL `*lir.Func` CFG from EntryBlock along
 // EVERY normal and unwind edge, enforcing Proposal 02's documented 2-operand
@@ -501,281 +252,7 @@ func buildDeferCleanupLIR(t *testing.T, mut deferLIRMutant) (*lir.CGU, *lir.Func
 // LIFO once-only semantics AND runs the real *lir.CGU CFG LIFO shadow-stack
 // identity checker (2-arg `(tls, frame)` ABI) on valid and mutated LIR functions.
 func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
-	t.Run("NormalAndNestedPanicAndRecoverAndGoexit", func(t *testing.T) {
-		got, rec, out, fp, err := runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal}, {bit: 1, action: deferNormal}, {bit: 2, action: deferNormal},
-		}, outNormalReturn, true)
-		if err != nil || out != outNormalReturn || fp != "" || len(rec) != 0 || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("normal defer got (%v, %v, %v, %q, %v), want ([2 1 0], [], normal, \"\", nil)", got, rec, out, fp, err)
-		}
-
-		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal}, {bit: 1, action: deferRecovers}, {bit: 2, action: deferPanics, panicVal: "inner"},
-		}, outUncaughtPanic, true)
-		if err != nil || out != outNormalReturn || fp != "" || !slices.Equal(rec, []string{"inner"}) || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("nested panic+recover got (%v, %v, %v, %q, %v), want ([2 1 0], [inner], normal, \"\", nil)", got, rec, out, fp, err)
-		}
-
-		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal}, {bit: 1, action: deferRecovers}, {bit: 2, action: deferNormal},
-		}, outGoexit, true)
-		if err != nil || out != outGoexit || fp != "" || !slices.Equal(rec, []string{""}) || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("Goexit defer recover got (%v, %v, %v, %q, %v), want ([2 1 0], [\"\"], Goexit, \"\", nil)", got, rec, out, fp, err)
-		}
-	})
-
-	t.Run("GoexitDeferRaisesInnerPanic_RecoveredAndUncaught", func(t *testing.T) {
-		// Case A: during runtime.Goexit(), inner defer panics("inner") and an outer
-		// defer calls recover() -> observes "inner", then continues original Goexit
-		// (NEVER outNormalReturn!).
-		got, rec, out, fp, err := runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal},
-			{bit: 1, action: deferRecovers},
-			{bit: 2, action: deferPanics, panicVal: "inner"},
-		}, outGoexit, true)
-		if err != nil || out != outGoexit || fp != "" || !slices.Equal(rec, []string{"inner"}) || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("Goexit+innerPanic+outerRecover got (%v, %v, %v, %q, %v), want ([2 1 0], [inner], Goexit, \"\", nil)", got, rec, out, fp, err)
-		}
-
-		// Case B: during runtime.Goexit(), inner defer panics("inner") and NO outer
-		// defer recovers -> uncaught panic "inner" supersedes Goexit (exit code 2).
-		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal},
-			{bit: 1, action: deferNormal},
-			{bit: 2, action: deferPanics, panicVal: "inner"},
-		}, outGoexit, true)
-		if err != nil || out != outUncaughtPanic || fp != "inner" || len(rec) != 0 || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("Goexit+innerPanic+noRecover got (%v, %v, %v, %q, %v), want ([2 1 0], [], uncaughtPanic, \"inner\", nil)", got, rec, out, fp, err)
-		}
-	})
-
-	t.Run("OuterUnwindCallsNormalHelperWithOwnDefer_PanicAndGoexit", func(t *testing.T) {
-		// Go 1.27.4 verified contract: an outer defer calls a normal helper returning
-		// named result 41 whose own defer suspends, calls recover(), and increments
-		// result to 42. Because the helper frame itself is NOT unwinding, helper's
-		// recover() MUST observe nil and helper MUST commit 42 to its own *retOut!
-		helper := &helperSpec{
-			initialExit: outNormalReturn,
-			initResult:  41,
-			sites: []deferSite{
-				{bit: 0, action: deferRecovers, incResult: true},
-			},
-		}
-		// Helper that raises and recovers its own panic while outer unwind is active:
-		// must recover "helper_inner", commit 42, and preserve outer panic / Goexit.
-		helperSelfPanic := &helperSpec{
-			initialExit:  outUncaughtPanic,
-			initialPanic: "helper_inner",
-			initResult:   41,
-			sites: []deferSite{
-				{bit: 0, action: deferRecovers, incResult: true},
-			},
-		}
-
-		// Row 1: outer frame unwinding panic("outer") -> helper's defer sees nil &
-		// returns 42, and outer defer still recovers "outer"!
-		g1 := &goroutineExitState{}
-		res1, err := runFrameDefer(g1, []deferSite{
-			{bit: 0, action: deferCallHelperThenRecover, helper: helper},
-		}, outUncaughtPanic, "outer", 0, true, true, true)
-		if err != nil {
-			t.Fatalf("outer panic + helper failed: %v", err)
-		}
-		if !slices.Equal(res1.helperRecovered, []string{""}) || res1.helperRetVal != 42 {
-			t.Fatalf("outer panic: helper got (recovered=%v, ret=%d), want ([\"\"], 42)", res1.helperRecovered, res1.helperRetVal)
-		}
-		if !slices.Equal(res1.recovered, []string{"outer"}) || res1.finalOutcome != outNormalReturn || !res1.committedRetOut {
-			t.Fatalf("outer panic: outer frame got (recovered=%v, outcome=%v, committed=%v), want ([outer], normal, true)",
-				res1.recovered, res1.finalOutcome, res1.committedRetOut)
-		}
-
-		// Row 1b: helper raises and recovers its own "helper_inner" during outer panic("outer") ->
-		// helper commits 42 and outer defer still recovers "outer"!
-		g1b := &goroutineExitState{}
-		res1b, err := runFrameDefer(g1b, []deferSite{
-			{bit: 0, action: deferCallHelperThenRecover, helper: helperSelfPanic},
-		}, outUncaughtPanic, "outer", 0, true, true, true)
-		if err != nil {
-			t.Fatalf("outer panic + self-recovering helper failed: %v", err)
-		}
-		if !slices.Equal(res1b.helperRecovered, []string{"helper_inner"}) || res1b.helperRetVal != 42 {
-			t.Fatalf("outer panic + self-recovering helper: got (%v, %d), want ([helper_inner], 42)", res1b.helperRecovered, res1b.helperRetVal)
-		}
-		if !slices.Equal(res1b.recovered, []string{"outer"}) || res1b.finalOutcome != outNormalReturn || !res1b.committedRetOut {
-			t.Fatalf("outer panic + self-recovering helper: outer got (%v, %v, %v), want ([outer], normal, true)",
-				res1b.recovered, res1b.finalOutcome, res1b.committedRetOut)
-		}
-
-		// Row 2: outer frame unwinding runtime.Goexit() -> helper's defer sees nil &
-		// returns 42 to outer defer, then outer frame continues Goexit without committing outer retOut!
-		g2 := &goroutineExitState{}
-		res2, err := runFrameDefer(g2, []deferSite{
-			{bit: 0, action: deferCallHelper, helper: helper},
-		}, outGoexit, "", 0, true, true, true)
-		if err != nil {
-			t.Fatalf("outer Goexit + helper failed: %v", err)
-		}
-		if !slices.Equal(res2.helperRecovered, []string{""}) || res2.helperRetVal != 42 {
-			t.Fatalf("outer Goexit: helper got (recovered=%v, ret=%d), want ([\"\"], 42)", res2.helperRecovered, res2.helperRetVal)
-		}
-		if res2.finalOutcome != outGoexit || res2.committedRetOut {
-			t.Fatalf("outer Goexit: outer frame got (outcome=%v, committed=%v), want (Goexit, false)",
-				res2.finalOutcome, res2.committedRetOut)
-		}
-
-		// The frameScoped=false mutant checks g.exitStack from depth zero for
-		// both recover() and *retOut, ignoring the helper's entry depth.
-		//  - Under panic("outer"): helper's defer falsely steals "outer" (outer sees nil)!
-		//  - Under Goexit: helper refuses to commit *retOut (returns error)!
-		gm1 := &goroutineExitState{}
-		resM1, errM1 := runFrameDefer(gm1, []deferSite{
-			{bit: 0, action: deferCallHelperThenRecover, helper: helper},
-		}, outUncaughtPanic, "outer", 0, true, true, false)
-		if errM1 == nil && slices.Equal(resM1.helperRecovered, []string{""}) && slices.Equal(resM1.recovered, []string{"outer"}) {
-			t.Fatalf("Global-G mutant unexpectedly preserved panic isolation: helperRec=%v outerRec=%v", resM1.helperRecovered, resM1.recovered)
-		}
-		gm2 := &goroutineExitState{}
-		if _, errM2 := runFrameDefer(gm2, []deferSite{
-			{bit: 0, action: deferCallHelper, helper: helper},
-		}, outGoexit, "", 0, true, true, false); errM2 == nil {
-			t.Fatal("Global-G mutant unexpectedly allowed helper to commit *retOut under outer Goexit")
-		}
-	})
-
-	t.Run("HelperGoexitOrdering_PanicThenGoexitAndGoexitThenInnerPanic", func(t *testing.T) {
-		// Go 1.27.4 verified causal ordering between panic and runtime.Goexit()
-		// across helper unwinds (matching Go's unified g._panic LIFO stack):
-		//
-		// Row A: parent panic("outer") -> defer calls helper -> helper calls Goexit() ->
-		// parent's remaining defer calls recover(). Goexit supersedes "outer", so
-		// remaining defer MUST observe recover() == nil, parent exits via outGoexit,
-		// and parent MUST NOT commit *retOut.
-		helperGoexit := &helperSpec{
-			initialExit: outGoexit,
-		}
-		gA := &goroutineExitState{}
-		resA, err := runFrameDefer(gA, []deferSite{
-			{bit: 0, action: deferRecovers},
-			{bit: 1, action: deferCallHelper, helper: helperGoexit},
-		}, outUncaughtPanic, "outer", 10, true, true, true)
-		if err != nil {
-			t.Fatalf("Row A (outer panic -> helper Goexit -> recover) failed: %v", err)
-		}
-		if !slices.Equal(resA.recovered, []string{""}) || resA.finalOutcome != outGoexit || resA.committedRetOut {
-			t.Fatalf("Row A got (recovered=%v, outcome=%v, committed=%v), want ([\"\"], Goexit, false)",
-				resA.recovered, resA.finalOutcome, resA.committedRetOut)
-		}
-
-		// Row B: parent normal return -> defer calls helper -> helper calls Goexit() ->
-		// helper's defer panics("inner") -> parent's remaining defer calls recover().
-		// Parent MUST recover "inner" AND continue the pending Goexit (NOT outNormalReturn,
-		// and MUST NOT commit parent *retOut!).
-		helperGoexitThenInnerPanic := &helperSpec{
-			initialExit: outGoexit,
-			sites: []deferSite{
-				{bit: 0, action: deferPanics, panicVal: "inner"},
-			},
-		}
-		gB := &goroutineExitState{}
-		resB, err := runFrameDefer(gB, []deferSite{
-			{bit: 0, action: deferRecovers},
-			{bit: 1, action: deferCallHelper, helper: helperGoexitThenInnerPanic},
-		}, outNormalReturn, "", 42, true, true, true)
-		if err != nil {
-			t.Fatalf("Row B (outer normal -> helper Goexit + inner panic -> recover) failed: %v", err)
-		}
-		if !slices.Equal(resB.recovered, []string{"inner"}) || resB.finalOutcome != outGoexit || resB.committedRetOut {
-			t.Fatalf("Row B got (recovered=%v, outcome=%v, committed=%v), want ([inner], Goexit, false)",
-				resB.recovered, resB.finalOutcome, resB.committedRetOut)
-		}
-
-		// Row C: parent panic("outer") -> defer calls helper -> helper calls Goexit() ->
-		// helper's defer panics("inner") -> parent defer1 recovers("inner"), parent defer2
-		// calls recover() -> observes ["inner", ""] (outer panic stays superseded by Goexit),
-		// finalOutcome == outGoexit, committedRetOut == false.
-		gC := &goroutineExitState{}
-		resC, err := runFrameDefer(gC, []deferSite{
-			{bit: 0, action: deferRecovers},
-			{bit: 1, action: deferRecovers},
-			{bit: 2, action: deferCallHelper, helper: helperGoexitThenInnerPanic},
-		}, outUncaughtPanic, "outer", 10, true, true, true)
-		if err != nil {
-			t.Fatalf("Row C (outer panic -> helper Goexit + inner panic -> recover twice) failed: %v", err)
-		}
-		if !slices.Equal(resC.recovered, []string{"inner", ""}) || resC.finalOutcome != outGoexit || resC.committedRetOut {
-			t.Fatalf("Row C got (recovered=%v, outcome=%v, committed=%v), want ([inner \"\"], Goexit, false)",
-				resC.recovered, resC.finalOutcome, resC.committedRetOut)
-		}
-	})
-
-	t.Run("RecoverThenSuspendBeforeDeferredCallReturns", func(t *testing.T) {
-		// Stock Go: the same deferred invocation continues after recover and a wait.
-		first := make(chan any)
-		resume := make(chan struct{})
-		second := make(chan any, 1)
-		result := make(chan int, 1)
-		go func() {
-			result <- func() (n int) {
-				n = 41
-				defer func() {
-					first <- recover()
-					<-resume
-					second <- recover()
-					n++
-				}()
-				panic("outer")
-			}()
-		}()
-		firstValue := <-first
-		close(resume)
-		secondValue := <-second
-		if n := <-result; firstValue != "outer" || secondValue != nil || n != 42 {
-			t.Fatalf("stock Go recover calls = (%v, %v), result = %d", firstValue, secondValue, n)
-		}
-
-		// F is unwinding. Its deferred call D has entered at depth 1 and may
-		// suspend after recovering F's panic, before control returns to F.
-		g := goroutineExitState{exitStack: []exitRecord{{val: "outer"}}}
-		const ownerDepth, deferredCallDepth = 0, 1
-		if got := g.recoverPanic(ownerDepth); got != firstValue {
-			t.Fatalf("first recover = %q, want %v", got, firstValue)
-		}
-		if depth := len(g.exitStack); depth != deferredCallDepth {
-			t.Fatalf("exit depth while D is suspended = %d, want %d", depth, deferredCallDepth)
-		}
-		if got := g.recoverPanic(ownerDepth); got != "" {
-			t.Fatalf("second recover = %q, want no active panic", got)
-		}
-		g.finishDefer(ownerDepth)
-		if depth := len(g.exitStack); depth != ownerDepth {
-			t.Fatalf("exit depth after D returned to F = %d, want %d", depth, ownerDepth)
-		}
-	})
-
-	t.Run("AllMaskBitsMayReenter", func(t *testing.T) {
-		sites := make([]deferSite, 64)
-		for i := range sites {
-			sites[i] = deferSite{bit: uint(i), action: deferPanics, panicVal: "nested"}
-		}
-		sites[0].action = deferRecovers
-		got, rec, out, _, err := runOpenCodedDefer(sites, outNormalReturn, true)
-		if err != nil || out != outNormalReturn || !slices.Equal(rec, []string{"nested"}) || len(got) != len(sites) {
-			t.Fatalf("64-site drain: executed=%v recover=%v outcome=%v err=%v", got, rec, out, err)
-		}
-		for i, bit := range got {
-			if bit != uint(len(sites)-1-i) {
-				t.Fatalf("executed[%d] = %d, want %d", i, bit, len(sites)-1-i)
-			}
-		}
-	})
-
-	t.Run("Mutant1_ClearBitAfterCallLoopsOnNestedPanic", func(t *testing.T) {
-		if _, _, _, _, err := runOpenCodedDefer([]deferSite{
-			{bit: 0, action: deferNormal}, {bit: 1, action: deferPanics, panicVal: "loop"},
-		}, outNormalReturn, false); err == nil {
-			t.Fatal("Mutant 1 (clear bit after call) failed to be caught on nested panic")
-		}
-	})
+	runFormalDeferModelSubtests(t)
 
 	rootedCalls := map[string]bool{
 		"callee.MayPanic": true,
@@ -832,5 +309,359 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 			t.Fatal("Mutant 6 (1-operand gcPush1 missing tls) was not rejected")
 		}
 		t.Logf("Mutant 6 rejected cleanly on real *lir.Func: %v", err)
+	})
+}
+
+// verifyLIRShadowTopRestore enforces the PR-1b non-defer EH-elision soundness
+// invariant over a real *lir.Func:
+//   - Every reachable OpLandingPad MUST restore tls.gcFrame BEFORE any call or
+//     OpResume (atomically dropping any unwound non-deferring callee frames):
+//   - If this function has an active shadow frame F on entry to the landingpad,
+//     the landingpad MUST emit either OpStore(tls, F) (keeping F active) or
+//     runtime.gcPop(tls, F) (exiting F's region) before any call.
+//   - If this function has NO active shadow frame on entry to the landingpad,
+//     entry block b0 MUST save savedTop = OpLoad(tls) before any push/invoke,
+//     and the landingpad MUST emit OpStore(tls, savedTop) before any call.
+func verifyLIRShadowTopRestore(f *lir.Func, isResumeTLS bool) error {
+	if f == nil || f.NumBlocks() == 0 {
+		return nil
+	}
+	if err := verifyLIRShadowFrameBalance(f, nil); err != nil {
+		return err
+	}
+
+	tlsVals := make(map[ssa.ValueID]bool)
+	savedTops := make(map[ssa.ValueID]bool)
+	entry := f.EntryBlock()
+	b0 := f.Block(entry)
+	entryHasPushed := false
+	for vi := range b0.NumValues() {
+		v := f.Value(b0.ValueID(vi))
+		if isResumeTLS && v.Op == lir.OpParam && v.AuxInt == 0 {
+			tlsVals[v.ID] = true
+		}
+		if v.Op == lir.OpCall && v.AuxSym == "runtime.tlsPtr" {
+			tlsVals[v.ID] = true
+		}
+		if v.Op == lir.OpCall && strings.HasPrefix(v.AuxSym, "runtime.gcPush") {
+			entryHasPushed = true
+		}
+		if !entryHasPushed && v.Op == lir.OpLoad && v.NumArgs() == 1 && tlsVals[v.ArgID(0)] {
+			savedTops[v.ID] = true
+		}
+	}
+
+	// Collect per-block shadow frame stack and non-entry tlsPtr definitions.
+	inStack := make([][]ssa.ValueID, f.NumBlocks())
+	visited := make([]bool, f.NumBlocks())
+	visited[entry] = true
+	queue := []ssa.BlockID{entry}
+	for head := 0; head < len(queue); head++ {
+		bid := queue[head]
+		b := f.Block(bid)
+		stack := slices.Clone(inStack[bid])
+		for vi := range b.NumValues() {
+			v := f.Value(b.ValueID(vi))
+			if v.Op == lir.OpCall {
+				switch {
+				case v.AuxSym == "runtime.tlsPtr":
+					tlsVals[v.ID] = true
+				case strings.HasPrefix(v.AuxSym, "runtime.gcPush"):
+					stack = append(stack, v.ArgID(1))
+				case v.AuxSym == "runtime.gcPop":
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if !visited[succ] {
+				visited[succ] = true
+				inStack[succ] = slices.Clone(stack)
+				queue = append(queue, succ)
+			}
+		}
+	}
+
+	for bi := range f.NumBlocks() {
+		bid := ssa.BlockID(bi)
+		if !visited[bid] {
+			continue
+		}
+		b := f.Block(bid)
+		lpadIdx := -1
+		for vi := range b.NumValues() {
+			op := f.Value(b.ValueID(vi)).Op
+			if op == lir.OpPhi {
+				continue
+			}
+			if op == lir.OpLandingPad {
+				lpadIdx = vi
+			}
+			break
+		}
+		if lpadIdx < 0 {
+			continue
+		}
+		active := inStack[bid]
+		restored := false
+		for vi := lpadIdx + 1; vi < b.NumValues(); vi++ {
+			v := f.Value(b.ValueID(vi))
+			if len(active) > 0 {
+				topFrame := active[len(active)-1]
+				if v.Op == lir.OpStore && v.NumArgs() == 2 && tlsVals[v.ArgID(0)] && v.ArgID(1) == topFrame {
+					restored = true
+					break
+				}
+				if v.Op == lir.OpCall && v.AuxSym == "runtime.gcPop" && v.NumArgs() == 2 && tlsVals[v.ArgID(0)] && v.ArgID(1) == topFrame {
+					restored = true
+					break
+				}
+			} else {
+				if v.Op == lir.OpStore && v.NumArgs() == 2 && tlsVals[v.ArgID(0)] && savedTops[v.ArgID(1)] {
+					restored = true
+					break
+				}
+			}
+			if v.Op == lir.OpCall || v.Op == lir.OpCallIndirect || v.Op == lir.OpResume {
+				break
+			}
+		}
+		if !restored {
+			if len(active) > 0 {
+				return fmt.Errorf("%s %s: OpLandingPad with active shadow frame %s missing tls.gcFrame restore before call/resume",
+					f.Spec.Sym, bid, active[len(active)-1])
+			}
+			return fmt.Errorf("%s %s: OpLandingPad without own shadow frame missing entry savedTop save + tls.gcFrame restore before call/resume",
+				f.Spec.Sym, bid)
+		}
+	}
+	return nil
+}
+
+// TestFormalDeferAndGCShadow verifies the PR-1b non-defer EH-elision + catch-site
+// shadowTop restoration soundness contract on real lower.Run output and catches
+// negative mutants that omit entry save or landingpad restore.
+func TestFormalDeferAndGCShadow(t *testing.T) {
+	pkg := goir.NewPackage("formal.p1b.gcshadow", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64T)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	pkg.NewFunc("callee.MayPanic", voidSig)
+	pkg.NewFunc("demo.defer0", voidSig)
+	symMayPanic := pkg.AddSymbol("callee.MayPanic")
+	symDefer0 := pkg.AddSymbol("demo.defer0")
+
+	// 1. Non-deferring function WITH live shadow root -> 0 BlockInvoke, 0 OpLandingPad, 0 OpResume.
+	nonDeferSig := pkg.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fbND := pkg.NewFuncBuilder("formal.p1b.gcshadow.NonDeferWithRoot", nonDeferSig)
+	nd0 := fbND.NewBlock()
+	ndm0 := fbND.InitMem()
+	ndP := fbND.Param(0)
+	_, ndm1 := nd0.AddCall(ndm0, symMayPanic, nil)
+	ndV, _ := nd0.AddMemOp(goir.OpLoad, ndm1.ID(), 0, 0, 0, []goir.TypeID{i64T}, ndP)
+	nd0.Set(goir.Ret(ndV[0].ID()))
+	pkg.AddFunc(fbND)
+
+	// 2. Deferring function WITH its own shadow frame (Case A).
+	fbWith := pkg.NewFuncBuilder("formal.p1b.gcshadow.DeferWithShadowFrame", nonDeferSig)
+	w0 := fbWith.NewBlock()
+	wm0 := fbWith.InitMem()
+	wP := fbWith.Param(0)
+	_, wm1 := w0.AddMemOp(goir.OpDeferPush, wm0, 0, symDefer0, 0, nil)
+	_, wm2 := w0.AddCall(wm1.ID(), symMayPanic, nil)
+	_, wm3 := w0.AddMemOp(goir.OpDeferRun, wm2.ID(), 0, 0, 0, nil)
+	wV, _ := w0.AddMemOp(goir.OpLoad, wm3.ID(), 0, 0, 0, []goir.TypeID{i64T}, wP)
+	w0.Set(goir.Ret(wV[0].ID()))
+	pkg.AddFunc(fbWith)
+
+	// 3. Deferring function WITHOUT its own shadow frame (Case B: pure scalar int64).
+	scalarSig := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fbNoFrame := pkg.NewFuncBuilder("formal.p1b.gcshadow.DeferNoShadowFrame", scalarSig)
+	nf0 := fbNoFrame.NewBlock()
+	nfm0 := fbNoFrame.InitMem()
+	nfX := fbNoFrame.Param(0)
+	_, nfm1 := nf0.AddMemOp(goir.OpDeferPush, nfm0, 0, symDefer0, 0, nil)
+	_, nfm2 := nf0.AddCall(nfm1.ID(), symMayPanic, nil)
+	_, _ = nf0.AddMemOp(goir.OpDeferRun, nfm2.ID(), 0, 0, 0, nil)
+	nf0.Set(goir.Ret(nfX))
+	pkg.AddFunc(fbNoFrame)
+
+	pkg.Freeze()
+
+	cgu, err := lower.Run(pkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	t.Run("NonDeferEmitsZeroEHAndBalancedLIFO", func(t *testing.T) {
+		fn := cgu.Func("formal.p1b.gcshadow.NonDeferWithRoot")
+		if countBlockKind(fn, lir.BlockInvoke) != 0 || countOp(fn, lir.OpLandingPad) != 0 || countOp(fn, lir.OpResume) != 0 {
+			t.Fatalf("NonDeferWithRoot emitted EH ops: invoke=%d lpad=%d resume=%d, want 0 0 0",
+				countBlockKind(fn, lir.BlockInvoke), countOp(fn, lir.OpLandingPad), countOp(fn, lir.OpResume))
+		}
+		if countCallSym(fn, "runtime.gcPush1") != 1 || countCallSym(fn, "runtime.gcPop") != 1 {
+			t.Fatalf("NonDeferWithRoot expected 1 gcPush1 and 1 gcPop, got push=%d pop=%d",
+				countCallSym(fn, "runtime.gcPush1"), countCallSym(fn, "runtime.gcPop"))
+		}
+		if err := verifyLIRShadowFrameBalance(fn, map[string]bool{"callee.MayPanic": true}); err != nil {
+			t.Fatalf("NonDeferWithRoot LIFO balance failed: %v", err)
+		}
+	})
+
+	t.Run("DeferWithAndWithoutOwnShadowFrameRestoreShadowTop", func(t *testing.T) {
+		fnWith := cgu.Func("formal.p1b.gcshadow.DeferWithShadowFrame")
+		if countCallSym(fnWith, "runtime.gcPush1") != 1 || countOp(fnWith, lir.OpLandingPad) < 1 {
+			t.Fatalf("DeferWithShadowFrame unexpected shape: push=%d lpad=%d",
+				countCallSym(fnWith, "runtime.gcPush1"), countOp(fnWith, lir.OpLandingPad))
+		}
+		if err := verifyLIRShadowTopRestore(fnWith, false); err != nil {
+			t.Fatalf("DeferWithShadowFrame failed shadowTop restore check: %v", err)
+		}
+
+		fnNo := cgu.Func("formal.p1b.gcshadow.DeferNoShadowFrame")
+		if countCallPrefix(fnNo, "runtime.gcPush") != 0 || countCallSym(fnNo, "runtime.gcPop") != 0 || countOp(fnNo, lir.OpLandingPad) < 1 {
+			t.Fatalf("DeferNoShadowFrame unexpected shape: push=%d pop=%d lpad=%d",
+				countCallPrefix(fnNo, "runtime.gcPush"), countCallSym(fnNo, "runtime.gcPop"), countOp(fnNo, lir.OpLandingPad))
+		}
+		if err := verifyLIRShadowTopRestore(fnNo, false); err != nil {
+			t.Fatalf("DeferNoShadowFrame failed shadowTop restore check: %v", err)
+		}
+	})
+
+	t.Run("MutantA_DeferNoShadowFrameOmitsEntrySaveAndLPadRestore", func(t *testing.T) {
+		mcgu := lir.NewCGU("formal.mutant.a", 8)
+		voidT := mcgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := mcgu.AddType(lir.PhysPtr, 8, 8)
+		mf := mcgu.AddFunc(lir.FuncSpec{Sym: "formal.mutant.a.NoSaveNoRestore"})
+		b0, bNorm, bLP := mf.AddBlock(), mf.AddBlock(), mf.AddBlock()
+		inv := mf.AddValue(b0, lir.OpCall, voidT, 0, "callee.NonDeferPanic")
+		mf.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bLP})
+		mf.SetBlock(bNorm, lir.BlockRet, nil, nil)
+		lp := mf.AddValue(bLP, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		_ = mf.AddValue(bLP, lir.OpCall, voidT, 0, "demo.defer0")
+		_ = mf.AddValue(bLP, lir.OpResume, voidT, 0, "", lp)
+		mf.SetBlock(bLP, lir.BlockUnreachable, nil, nil)
+		if err := mcgu.Verify(); err != nil {
+			t.Fatalf("mutant A LIR invalid: %v", err)
+		}
+		if err := verifyLIRShadowTopRestore(mf, false); err == nil {
+			t.Fatal("Mutant A (deferring func with no shadow frame omitting entry save + lpad restore) was NOT caught")
+		}
+	})
+
+	t.Run("MutantB_DeferWithShadowFrameOmitsLPadRestoreBeforeDefer", func(t *testing.T) {
+		mcgu := lir.NewCGU("formal.mutant.b", 8)
+		voidT := mcgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := mcgu.AddType(lir.PhysPtr, 8, 8)
+		mf := mcgu.AddFunc(lir.FuncSpec{Sym: "formal.mutant.b.OmitLPadRestore"})
+		b0, bNorm, bLP := mf.AddBlock(), mf.AddBlock(), mf.AddBlock()
+		frame := mf.AddValue(b0, lir.OpStackAlloc, ptrT, 24, "gc_shadow_frame")
+		tls := mf.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
+		_ = mf.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush1", tls, frame)
+		inv := mf.AddValue(b0, lir.OpCall, voidT, 0, "callee.NonDeferPanic")
+		mf.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bLP})
+		_ = mf.AddValue(bNorm, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
+		mf.SetBlock(bNorm, lir.BlockRet, nil, nil)
+		// Mutant B: enters OpLandingPad and calls demo.defer0 WITHOUT restoring *tls = frame first!
+		lp := mf.AddValue(bLP, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		_ = mf.AddValue(bLP, lir.OpCall, voidT, 0, "demo.defer0")
+		_ = mf.AddValue(bLP, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
+		_ = mf.AddValue(bLP, lir.OpResume, voidT, 0, "", lp)
+		mf.SetBlock(bLP, lir.BlockUnreachable, nil, nil)
+		if err := mcgu.Verify(); err != nil {
+			t.Fatalf("mutant B LIR invalid: %v", err)
+		}
+		if err := verifyLIRShadowTopRestore(mf, false); err == nil {
+			t.Fatal("Mutant B (deferring func with own shadow frame omitting lpad restore before defer call) was NOT caught")
+		}
+	})
+
+	t.Run("CFenceAndCGOCallbackLandingPadsRestoreShadowTop", func(t *testing.T) {
+		cfPkg := goir.NewPackage("formal.p1b.cgo", 8, 8)
+		i64T := cfPkg.AddBasicType(goir.TypeInt64)
+		ptrI64 := cfPkg.AddPointerType(i64T)
+		symBsearch := cfPkg.AddSymbol("C.bsearch")
+
+		// 1. CFence blocking C call -> verifies both caller AND cold $cfence wrapper restore shadowTop.
+		sigBS := cfPkg.AddFuncType([]goir.TypeID{ptrI64, ptrI64}, []goir.TypeID{ptrI64}, directive.CallConvGo, false)
+		fbBS := cfPkg.NewFuncBuilder("formal.p1b.cgo.CallBsearch", sigBS)
+		bs0 := fbBS.NewBlock()
+		bsm0 := fbBS.InitMem()
+		resBS, _ := bs0.AddMemOp(goir.OpForeignCall, bsm0, 0, symBsearch, 0, []goir.TypeID{ptrI64}, fbBS.Param(0), fbBS.Param(1))
+		fbBS.Value(resBS[0].ArgID(0)).AddFlags(goir.FlagCWrapSafe)
+		bs0.Set(goir.Ret(resBS[0].ID()))
+		cfPkg.AddFunc(fbBS)
+
+		// 2. Native C-to-Go exported callback with NO pointer params/results (exRootSlot branch).
+		sigCb := cfPkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvCdecl, false)
+		fbCb := cfPkg.NewFuncBuilder("formal_p1b_scalar_cb", sigCb)
+		fbCb.SetPolicy(goir.PolicyExported)
+		cb0 := fbCb.NewBlock()
+		cb0.Set(goir.Ret(fbCb.Param(0)))
+		cfPkg.AddFunc(fbCb)
+
+		cfPkg.Freeze()
+		cfCGU, err := lower.Run(cfPkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+		if err != nil {
+			t.Fatalf("lower.Run(cgo): %v", err)
+		}
+		if err := cfCGU.Verify(); err != nil {
+			t.Fatalf("cfCGU.Verify: %v", err)
+		}
+		foundCFence := false
+		for _, f := range cfCGU.Funcs {
+			if strings.HasSuffix(f.Spec.Sym, "$cfence") {
+				foundCFence = true
+			}
+			if err := verifyLIRShadowTopRestore(f, false); err != nil {
+				t.Fatalf("CGO/CFence func %s failed shadowTop restore check: %v", f.Spec.Sym, err)
+			}
+		}
+		if !foundCFence {
+			t.Fatal("expected synthesized $cfence wrapper")
+		}
+	})
+
+	t.Run("RuntimeNoSplitCatchBoundaryRestoresShadowTopWithoutShadowFrame", func(t *testing.T) {
+		rtPkg := goir.NewPackage("runtime", 8, 8)
+		ptrI64 := rtPkg.AddPointerType(rtPkg.AddBasicType(goir.TypeInt64))
+		voidSig := rtPkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+		rtPkg.NewFunc("runtime.ehCatchStepResume", voidSig)
+		rtPkg.NewFunc("runtime.rtCallResume", rtPkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false))
+		symCatch := rtPkg.AddSymbol("runtime.ehCatchStepResume")
+		symCall := rtPkg.AddSymbol("runtime.rtCallResume")
+
+		sig := rtPkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+		fb := rtPkg.NewFuncBuilder("runtime.rtStepGResumeMock", sig)
+		fb.AddPolicy(goir.PolicyNoSplit)
+		b0 := fb.NewBlock()
+		m0 := fb.InitMem()
+		p := fb.Param(0)
+		_, m1 := b0.AddMemOp(goir.OpDeferPush, m0, 0, symCatch, 0, nil)
+		_, m2 := b0.AddCall(m1.ID(), symCall, nil, p)
+		_, _ = b0.AddMemOp(goir.OpDeferRun, m2.ID(), 0, 0, 0, nil)
+		b0.Set(goir.Ret())
+		rtPkg.AddFunc(fb)
+		rtPkg.Freeze()
+
+		rtCGU, err := lower.Run(rtPkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+		if err != nil {
+			t.Fatalf("lower.Run(runtime): %v", err)
+		}
+		if err := rtCGU.Verify(); err != nil {
+			t.Fatalf("rtCGU.Verify: %v", err)
+		}
+		f := rtCGU.Func("runtime.rtStepGResumeMock")
+		if countCallPrefix(f, "runtime.gcPush") != 0 || countCallSym(f, "runtime.gcPop") != 0 {
+			t.Fatalf("runtime //go:nosplit catch boundary must not emit gcPush/gcPop, got push=%d pop=%d",
+				countCallPrefix(f, "runtime.gcPush"), countCallSym(f, "runtime.gcPop"))
+		}
+		if err := verifyLIRShadowTopRestore(f, false); err != nil {
+			t.Fatalf("runtime //go:nosplit catch boundary failed shadowTop restore check: %v", err)
+		}
 	})
 }

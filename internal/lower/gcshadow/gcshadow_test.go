@@ -132,25 +132,22 @@ func TestApplyNormalAndUnwindCFGWithEntryShrinkWrap(t *testing.T) {
 	if countCallSym(got, "runtime.gcPush1") != 1 {
 		t.Fatalf("gcPush1 count = %d, want 1", countCallSym(got, "runtime.gcPush1"))
 	}
-	// Normal return pop + cleanup landingpad pop = 2 gcPop calls, 1 BlockInvoke.
-	if countInvokes(got) != 1 {
-		t.Fatalf("BlockInvoke count = %d, want 1", countInvokes(got))
+	// Non-deferring function emits plain OpCall with ZERO BlockInvoke, ZERO
+	// OpLandingPad, ZERO OpResume, and exact normal-return gcPop (1 total).
+	if countInvokes(got) != 0 {
+		t.Fatalf("BlockInvoke count = %d, want 0 (non-deferring function must elide cleanup EH)", countInvokes(got))
 	}
-	if countCallSym(got, "runtime.gcPop") != 2 {
-		t.Fatalf("gcPop count = %d, want 2 (normal + cleanup landingpad)", countCallSym(got, "runtime.gcPop"))
+	if countCallSym(got, "runtime.gcPop") != 1 {
+		t.Fatalf("gcPop count = %d, want 1 (normal return only)", countCallSym(got, "runtime.gcPop"))
 	}
-	foundCleanupLPad := false
 	for bi := range got.NumBlocks() {
 		b := got.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			if v.Op == lir.OpLandingPad && v.HasFlag(lir.FlagCleanup) {
-				foundCleanupLPad = true
+			if v.Op == lir.OpLandingPad || v.Op == lir.OpResume {
+				t.Fatalf("non-deferring function unexpectedly emitted %v", v.Op)
 			}
 		}
-	}
-	if !foundCleanupLPad {
-		t.Fatal("missing FlagCleanup OpLandingPad for unwinding call inside shadow region")
 	}
 }
 

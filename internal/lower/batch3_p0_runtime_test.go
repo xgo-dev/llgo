@@ -59,12 +59,15 @@ func TestLowerShadowStackUnwindCleanupWithoutDefer(t *testing.T) {
 			}
 		}
 	}
-	if !foundInvoke || !foundCleanupLP || !foundResume {
-		t.Fatalf("expected BlockInvoke + cleanup OpLandingPad + OpResume, got invoke=%v cleanup=%v resume=%v",
+	if foundInvoke || foundCleanupLP || foundResume {
+		t.Fatalf("non-deferring function must elide BlockInvoke/cleanup OpLandingPad/OpResume, got invoke=%v cleanup=%v resume=%v",
 			foundInvoke, foundCleanupLP, foundResume)
 	}
-	if got := countCallSym(fn, "runtime.gcPop"); got != 2 {
-		t.Fatalf("expected 2 runtime.gcPop (normal return + cleanup unwind), got %d", got)
+	if got := countCallSym(fn, "runtime.gcPush1"); got != 1 {
+		t.Fatalf("expected 1 runtime.gcPush1, got %d", got)
+	}
+	if got := countCallSym(fn, "runtime.gcPop"); got != 1 {
+		t.Fatalf("expected 1 runtime.gcPop (normal return only), got %d", got)
 	}
 }
 
