@@ -8,6 +8,7 @@ const (
 	sysNrMmap             uintptr = 9
 	sysNrMunmap           uintptr = 11
 	sysNrSchedYield       uintptr = 24
+	sysNrMadvise          uintptr = 28
 	sysNrNanosleep        uintptr = 35
 	sysNrClone            uintptr = 56
 	sysNrExit             uintptr = 60

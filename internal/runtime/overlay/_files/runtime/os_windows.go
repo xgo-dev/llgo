@@ -10,6 +10,7 @@ const (
 	winMemCommit        = 0x00001000
 	winMemReserve       = 0x00002000
 	winMemRelease       = 0x00008000
+	winMemReset         = 0x00080000
 	winPageReadWrite    = 0x04
 	winStdOutputHandle  = ^uint32(10) // -11
 	winStdErrorHandle   = ^uint32(11) // -12
@@ -123,6 +124,13 @@ func osFreePages(p unsafe.Pointer, size uintptr) {
 	_ = size
 	if p != nil {
 		winVirtualFree(p, 0, winMemRelease)
+	}
+}
+
+//go:nosplit
+func osScavengePages(p unsafe.Pointer, size uintptr) {
+	if p != nil && size > 0 {
+		winVirtualAlloc(p, size, winMemReset, winPageReadWrite)
 	}
 }
 

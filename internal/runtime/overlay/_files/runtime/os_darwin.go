@@ -8,10 +8,12 @@ import "unsafe"
 // directly via //go:linkname C.<sym> with //llgo:nonblocking (zero custom C glue).
 
 const (
-	darwinProtRead  = 1
-	darwinProtWrite = 2
-	darwinMapPriv   = 0x0002
-	darwinMapAnon   = 0x1000
+	darwinProtRead         = 1
+	darwinProtWrite        = 2
+	darwinMapPriv          = 0x0002
+	darwinMapAnon          = 0x1000
+	darwinMadvFree         = 5
+	darwinMadvFreeReusable = 7
 
 	darwinClockRealtime  = 0
 	darwinClockMonotonic = 6
@@ -58,6 +60,10 @@ func darwinMmap(addr unsafe.Pointer, length uintptr, prot, flags, fd int32, offs
 //llgo:nonblocking
 //go:linkname darwinMunmap C.munmap
 func darwinMunmap(addr unsafe.Pointer, length uintptr) int32
+
+//llgo:nonblocking
+//go:linkname darwinMadvise C.madvise
+func darwinMadvise(addr unsafe.Pointer, length uintptr, advice int32) int32
 
 //go:noescape
 //llgo:nonblocking
@@ -172,6 +178,15 @@ func osAllocChunkSize() uintptr { return 1 << 20 }
 func osFreePages(p unsafe.Pointer, size uintptr) {
 	if p != nil && size > 0 {
 		darwinMunmap(p, size)
+	}
+}
+
+//go:nosplit
+func osScavengePages(p unsafe.Pointer, size uintptr) {
+	if p != nil && size > 0 {
+		if darwinMadvise(p, size, darwinMadvFreeReusable) < 0 {
+			darwinMadvise(p, size, darwinMadvFree)
+		}
 	}
 }
 

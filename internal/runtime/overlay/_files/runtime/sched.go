@@ -44,8 +44,10 @@ type mState struct {
 	goidCache        uint64
 	goidCacheEnd     uint64
 
-	// Per-M GC small-object allocation cache ([24][2]*gcSpan) and local counters.
-	mcache          [24][2]unsafe.Pointer
+	// Per-M lock-free GC TLAB bump bins ([48][2]unsafe.Pointer: [0]=cur, [1]=end),
+	// owning small-span mcache ([48]*gcSpan), and batched local counters.
+	tlab            [48][2]unsafe.Pointer
+	mcache          [48]unsafe.Pointer
 	localLiveBytes  uint64
 	localTotalAlloc uint64
 	localAllocs     uint64
@@ -74,6 +76,9 @@ type mState struct {
 	activePanic  unsafe.Pointer
 	cbUnwindRoot unsafe.Pointer
 	mainWaitRoot unsafe.Pointer
+
+	// Prevent cross-M false sharing in rtWorkerMs across 64B and 128B cache lines.
+	_padEnd [128]byte
 }
 
 // tlsState matches runtime.tlsState hot prefix:

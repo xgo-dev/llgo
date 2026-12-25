@@ -184,6 +184,9 @@ func cgocallbackExit(saved int32) {
 		mp.activePanic = ehActivePanicPtr()
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 	} else if restore == mCStateIdle {
+		if mp.id < 0 && mp.locks == 0 {
+			gcFlushAndReleaseMCache(mp)
+		}
 		mp.activePanic = nil
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
@@ -206,6 +209,9 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		mp.activePanic = ehActivePanicPtr()
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 	} else if restore == mCStateIdle {
+		if mp.id < 0 && mp.locks == 0 {
+			gcFlushAndReleaseMCache(mp)
+		}
 		mp.activePanic = nil
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
@@ -531,6 +537,7 @@ func rtWorkerLoop(mp *mState) {
 
 		if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) {
 			pRunqDrainToGlobal((*pState)(mp.p))
+			gcFlushAndReleaseMCache(mp)
 			if rtAtomicLoad32(&rtSched.globLen) > 0 {
 				rtWakeP()
 			}

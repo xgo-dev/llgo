@@ -145,27 +145,8 @@ func gcMarkPop() (sp *gcSpan, slot uint16, ok bool) {
 	return e.sp, uint16(e.slot), true
 }
 
-//go:nosplit
-func gcMarkReleaseExtraChunks() {
-	chunkBytes, ok := gcAlignPage(unsafe.Sizeof(gcMarkChunk{}))
-	if !ok {
-		return
-	}
-	c := gcMarkBoot.next
-	gcMarkBoot.next = nil
-	gcMarkBoot.count = 0
-	gcMarkCur = &gcMarkBoot
-	if !gcIsNativeOS() {
-		// Retain allocated overflow chunks on freestanding targets.
-		gcMarkBoot.next = c
-		return
-	}
-	for c != nil {
-		next := c.next
-		osFreePages(unsafe.Pointer(c), chunkBytes)
-		c = next
-	}
-}
+// gcMarkDetachExtraChunks detaches overflow mark chunks during STW so their
+// OS mappings can be freed outside STW and locks (implemented in gc_heap.go).
 
 // --- Shading & hybrid Yuasa + Dijkstra write barriers ---
 
@@ -295,6 +276,24 @@ func gcRegisterRootTable(nodeRaw unsafe.Pointer) {
 }
 
 //go:nosplit
+func gcGrowUnmanagedTable(curPtr unsafe.Pointer, curLen, curCap, curOSB, entrySz uintptr) (newPtr unsafe.Pointer, newCap, newOSB uintptr, oldPtr unsafe.Pointer, oldOSB uintptr) {
+	newBytes, ok := gcAlignPage((curCap * 2) * entrySz)
+	if !ok {
+		rtOOM()
+	}
+	newPtr = osAllocPages(newBytes)
+	if newPtr == nil {
+		rtOOM()
+	}
+	memmove(newPtr, curPtr, curLen*entrySz)
+	if curOSB > 0 {
+		oldPtr = curPtr
+		oldOSB = curOSB
+	}
+	return newPtr, newBytes / entrySz, newBytes, oldPtr, oldOSB
+}
+
+//go:nosplit
 func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 	if addr == nil || size == 0 {
 		return
@@ -313,24 +312,13 @@ func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 			return
 		}
 	}
+	var oldBuf unsafe.Pointer
+	var oldBytes uintptr
 	if gcRootsLen >= gcRootsCap {
-		entrySz := unsafe.Sizeof(gcRootEntry{})
-		newCap := gcRootsCap * 2
-		newBytes, ok := gcAlignPage(newCap * entrySz)
-		if !ok {
-			rtOOM()
-		}
-		newBuf := osAllocPages(newBytes)
-		if newBuf == nil {
-			rtOOM()
-		}
-		memmove(newBuf, unsafe.Pointer(gcRootsPtr), gcRootsLen*entrySz)
-		if gcRootsOSB > 0 {
-			osFreePages(unsafe.Pointer(gcRootsPtr), gcRootsOSB)
-		}
-		gcRootsPtr = (*gcRootEntry)(newBuf)
-		gcRootsCap = newBytes / entrySz
-		gcRootsOSB = newBytes
+		var nb unsafe.Pointer
+		nb, gcRootsCap, gcRootsOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
+			unsafe.Pointer(gcRootsPtr), gcRootsLen, gcRootsCap, gcRootsOSB, unsafe.Sizeof(gcRootEntry{}))
+		gcRootsPtr = (*gcRootEntry)(nb)
 	}
 	e := gcRootEntryAt(gcRootsLen)
 	e.addr = addr
@@ -338,6 +326,9 @@ func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 	e.ptrMask = ptrMask
 	gcRootsLen++
 	gcRootRegLock.unlock()
+	if oldBuf != nil {
+		osFreePages(oldBuf, oldBytes)
+	}
 }
 
 //go:nosplit
@@ -390,24 +381,13 @@ func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte,
 			return
 		}
 	}
+	var oldBuf unsafe.Pointer
+	var oldBytes uintptr
 	if gcCoroDescsLen >= gcCoroDescsCap {
-		entrySz := unsafe.Sizeof(gcCoroFrameDesc{})
-		newCap := gcCoroDescsCap * 2
-		newBytes, ok := gcAlignPage(newCap * entrySz)
-		if !ok {
-			rtOOM()
-		}
-		newBuf := osAllocPages(newBytes)
-		if newBuf == nil {
-			rtOOM()
-		}
-		memmove(newBuf, unsafe.Pointer(gcCoroDescsPtr), gcCoroDescsLen*entrySz)
-		if gcCoroDescsOSB > 0 {
-			osFreePages(unsafe.Pointer(gcCoroDescsPtr), gcCoroDescsOSB)
-		}
-		gcCoroDescsPtr = (*gcCoroFrameDesc)(newBuf)
-		gcCoroDescsCap = newBytes / entrySz
-		gcCoroDescsOSB = newBytes
+		var nb unsafe.Pointer
+		nb, gcCoroDescsCap, gcCoroDescsOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
+			unsafe.Pointer(gcCoroDescsPtr), gcCoroDescsLen, gcCoroDescsCap, gcCoroDescsOSB, unsafe.Sizeof(gcCoroFrameDesc{}))
+		gcCoroDescsPtr = (*gcCoroFrameDesc)(nb)
 	}
 	d := gcCoroDescAt(gcCoroDescsLen)
 	d.resumePC = resumePC
@@ -416,6 +396,9 @@ func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte,
 	d.bitmapLen = bitmapLen
 	gcCoroDescsLen++
 	gcRootRegLock.unlock()
+	if oldBuf != nil {
+		osFreePages(oldBuf, oldBytes)
+	}
 }
 
 //go:nosplit

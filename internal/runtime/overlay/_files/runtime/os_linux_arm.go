@@ -10,6 +10,7 @@ const (
 	sysNrSchedYield       uintptr = 158
 	sysNrNanosleep        uintptr = 162
 	sysNrMmap             uintptr = 192
+	sysNrMadvise          uintptr = 220
 	sysNrFutex            uintptr = 240
 	sysNrSchedGetaffinity uintptr = 242
 	sysNrExitGroup        uintptr = 248
