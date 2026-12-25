@@ -229,6 +229,8 @@ type funcLowerer struct {
 	isResumeUnwindFn  bool
 	resumeTLSGoParam  ssa.ValueID
 	resumeFrmGoParam  ssa.ValueID
+	resumeFrameLIR    ssa.ValueID
+	resumeRetOutLIR   ssa.ValueID
 	transientRetSlots map[ssa.ValueID]bool
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
@@ -383,7 +385,9 @@ func (fl *funcLowerer) run() error {
 			if goIdx == 0 {
 				fl.resumeTLSGoParam = v.ID()
 			} else if goIdx == 1 {
-				fl.resumeFrmGoParam = v.ID()
+				fl.resumeFrmGoParam, fl.resumeFrameLIR = v.ID(), lid
+			} else if fl.isResumeFn && goIdx == 2 {
+				fl.resumeRetOutLIR = lid
 			}
 		}
 		if !isUnmanagedResumeParam && v.Type().HasPointers() && !isLargeAggregate(v.Type()) && (fl.forceGoBody || !fl.goFn.Sig().IsNativeFunc()) {

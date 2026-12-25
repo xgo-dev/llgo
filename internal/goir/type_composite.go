@@ -178,6 +178,38 @@ func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fiel
 	}
 }
 
+// MultiResultLayout computes the canonical Go struct payload size and per-result
+// byte offsets used by coroutine *retOut buffers for a function signature sig.
+// Its alignment and trailing zero-sized field padding match buildStructRecord
+// byte-for-byte (e.g. func() (int64, struct{}) -> totalSize=16, offsets=[0, 8]).
+func MultiResultLayout(sig Type) (totalSize int64, offsets []int64) {
+	if !sig.Valid() || sig.Kind() != TypeFunc {
+		return 0, nil
+	}
+	nRes := sig.NumResults()
+	if nRes == 0 {
+		return 0, nil
+	}
+	if nRes == 1 {
+		return sig.Result(0).Size(), []int64{0}
+	}
+	offsets = make([]int64, nRes)
+	var offset int64
+	var maxAlign int64 = 1
+	for i := range nRes {
+		rt := sig.Result(i)
+		fa := max(rt.Align(), 1)
+		maxAlign = max(maxAlign, fa)
+		offset = alignUpChecked(offset, fa)
+		offsets[i] = offset
+		offset += rt.Size()
+		if i == nRes-1 && rt.Size() == 0 && offset > 0 {
+			offset++ // Match buildStructRecord trailing zero-sized field padding.
+		}
+	}
+	return alignUpChecked(offset, maxAlign), offsets
+}
+
 func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int64, fields []FieldDesc) typeRecord {
 	if size < 0 {
 		panic("goir: AddHostStructType size must be non-negative")

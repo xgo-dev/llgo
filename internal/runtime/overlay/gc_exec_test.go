@@ -236,6 +236,8 @@ extern void   *rt_gcAlloc(uintptr_t size, void *rtti) __asm__("__SYM__runtime.gc
 extern void   *rt_gcAllocNoScan(uintptr_t size) __asm__("__SYM__runtime.gcAllocNoScan");
 extern void   *rt_coroAllocFrame(uintptr_t size) __asm__("__SYM__runtime.coroAllocFrame");
 extern void    rt_coroFreeFrame(void *frame) __asm__("__SYM__runtime.coroFreeFrame");
+extern void   *rt_coroPoolAlloc(uintptr_t size) __asm__("__SYM__runtime.coroPoolAlloc");
+extern void    rt_coroPoolFree(void *frame) __asm__("__SYM__runtime.coroPoolFree");
 extern void    rt_runGC(void) __asm__("__SYM__runtime.rtRunGC");
 extern void    rt_gcBeginMark(void) __asm__("__SYM__runtime.rtGCBeginMark");
 extern void    rt_gcEndMarkAndSweep(void) __asm__("__SYM__runtime.rtGCEndMarkAndSweep");
@@ -620,6 +622,21 @@ static void test_cframe_100k(void) {
 		*(uint64_t *)big = 0x12345678ULL;
 		rt_coroFreeFrame(big);
 	}
+	// Provenance safety: coroFreeFrame / coroPoolFree must safely ignore stack
+	// pointers, GC-heap pointers, and oversized (>4096B) GC-backed coroPoolAlloc
+	// frames without reading before the pointer or changing cframe OS bytes.
+	uint64_t stackObj[8];
+	memset(stackObj, 0xCC, sizeof(stackObj));
+	rt_coroFreeFrame(&stackObj[2]);
+	void *gcObj = rt_gcAlloc(64, NULL);
+	if (!gcObj) die("gcAlloc failed");
+	rt_coroFreeFrame(gcObj);
+	void *bigLeaf = rt_coroPoolAlloc(8192);
+	if (!bigLeaf) die("oversized coroPoolAlloc failed");
+	uint64_t *bw = (uint64_t *)bigLeaf;
+	if (bw[0] != 0 || bw[1023] != 0) die("oversized coroPoolAlloc not zeroed");
+	bw[0] = 0xCAFEBABEULL;
+	rt_coroPoolFree(bigLeaf);
 	rt_readCFrameStats(&inUse, &freeSl, &reused, &osBytes);
 
 	if (inUse != 0 || reused < 99000 || osBytes != osBeforeLarge || osBytes > 128ULL * 1024ULL) {

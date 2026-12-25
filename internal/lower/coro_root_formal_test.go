@@ -542,3 +542,114 @@ func TestFormalCoroRootChain_RetOutNoPostWriteSafepointAndMutants(t *testing.T) 
 		}
 	})
 }
+
+// TestLowerCoroRecoverLayoutAndOver64KRetSlot verifies:
+//  1. Trailing zero-sized multi-result (int64, struct{}) emits a 16-byte recovery
+//     OpMemset (matching goir.MultiResultLayout / buildStructRecord) rather than 8.
+//  2. Non-pointer transient retSlot of 65536 bytes (> goir.CoroMaxEncodedRetBytes)
+//     does NOT elide entry OpMemset.
+//  3. Named result recovery in $resume emits rtWrapRecoveredSuspend,
+//     rtWrapAddNamedResult, and OpMemmove from the frame's named slot into retOut.
+func TestLowerCoroRecoverLayoutAndOver64KRetSlot(t *testing.T) {
+	pkg := goir.NewPackage("formal.coro.layout", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	emptyStruct := pkg.AddStructType("formal.coro.layout.Empty", nil)
+	arr8K := pkg.AddArrayType(i64, 8192) // 65536B > CoroMaxEncodedRetBytes (65535)
+
+	cleanSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	pkg.NewFunc("formal.coro.layout.clean", cleanSig)
+	symClean := pkg.InternSymbol("formal.coro.layout.clean")
+
+	bigCalleeSig := pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{arr8K}, directive.CallConvGo, false)
+	pkg.NewFunc("formal.coro.layout.bigCallee", bigCalleeSig)
+	symBigCallee := pkg.InternSymbol("formal.coro.layout.bigCallee")
+
+	// 1. Named + trailing zero-sized result: (res int64, _ struct{}) with defer.
+	trailSig := pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{i64, emptyStruct}, directive.CallConvGo, false)
+	fb1 := pkg.NewFuncBuilder("formal.coro.layout.TrailNamed", trailSig)
+	b0 := fb1.NewBlock()
+	rSlot, m0 := b0.AddMemOp(goir.OpAlloc, fb1.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	fb1.SetResultSlots([]ssa.ValueID{rSlot[0].ID(), ssa.NoValue})
+	_, m1 := b0.AddMemOp(goir.OpDeferPush, m0.ID(), 0, symClean, 0, nil)
+	r, m2 := b0.AddMemOp(goir.OpChanRecv, m1.ID(), 0, 0, 0, []goir.TypeID{i64}, fb1.Param(0))
+	_, m3 := b0.AddMemOp(goir.OpStore, m2.ID(), 0, 0, 0, nil, rSlot[0].ID(), r[0].ID())
+	_, m4 := b0.AddMemOp(goir.OpDeferRun, m3.ID(), 0, 0, 0, nil)
+	rv, _ := b0.AddMemOp(goir.OpLoad, m4.ID(), 0, 0, 0, []goir.TypeID{i64}, rSlot[0].ID())
+	z := b0.AddOp(goir.OpConstZero, emptyStruct, ssa.NoValue, 0, 0, 0)
+	b0.Set(goir.Ret(rv[0].ID(), z.ID()))
+	pkg.AddFunc(fb1)
+
+	// 2. Caller receiving a 65536-byte non-pointer transient retSlot.
+	callerSig := pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{arr8K}, directive.CallConvGo, false)
+	fb2 := pkg.NewFuncBuilder("formal.coro.layout.CallBig64K", callerSig)
+	cb0 := fb2.NewBlock()
+	bigRes, _ := cb0.AddCall(fb2.InitMem(), symBigCallee, []goir.TypeID{arr8K}, fb2.Param(0))
+	cb0.Set(goir.Ret(bigRes[0].ID()))
+	pkg.AddFunc(fb2)
+
+	cgu := lowerCoroTestPkg(t, pkg, []goir.FuncSummary{
+		{Sym: "formal.coro.layout.clean", LocalSafepoint: true},
+		{Sym: "formal.coro.layout.bigCallee", LocalSuspend: true, LocalSafepoint: true},
+		{Sym: "formal.coro.layout.TrailNamed", LocalSuspend: true, LocalSafepoint: true},
+		{Sym: "formal.coro.layout.CallBig64K", LocalSuspend: true, LocalSafepoint: true},
+	})
+
+	trailFn := cgu.Func("formal.coro.layout.TrailNamed$resume")
+	if trailFn == nil {
+		t.Fatal("missing TrailNamed$resume")
+	}
+	foundMemset16 := false
+	foundWrap := false
+	foundAddNamed := false
+	foundMemmove8 := false
+	for bi := range trailFn.NumBlocks() {
+		b := trailFn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := trailFn.Value(b.ValueID(vi))
+			switch v.Op {
+			case lir.OpCall:
+				if v.AuxSym == "runtime.rtWrapRecoveredSuspend" {
+					foundWrap = true
+				}
+				if v.AuxSym == "runtime.rtWrapAddNamedResult" {
+					foundAddNamed = true
+				}
+			case lir.OpMemset:
+				if v.NumArgs() >= 3 && trailFn.Value(v.ArgID(2)).Op == lir.OpConstInt && trailFn.Value(v.ArgID(2)).AuxInt == 16 {
+					foundMemset16 = true
+				}
+			case lir.OpMemmove:
+				if v.NumArgs() >= 3 && trailFn.Value(v.ArgID(2)).Op == lir.OpConstInt && trailFn.Value(v.ArgID(2)).AuxInt == 8 {
+					foundMemmove8 = true
+				}
+			}
+		}
+	}
+	if !foundMemset16 || !foundWrap || !foundAddNamed || !foundMemmove8 {
+		t.Fatalf("TrailNamed$resume missing expected recover lowering: memset16=%v wrap=%v addNamed=%v memmove8=%v",
+			foundMemset16, foundWrap, foundAddNamed, foundMemmove8)
+	}
+	if err := verifyResumeRetOutNoPostWriteSafepoint(trailFn); err != nil {
+		t.Fatalf("TrailNamed$resume post-write safepoint check failed: %v", err)
+	}
+
+	callBigFn := cgu.Func("formal.coro.layout.CallBig64K$resume")
+	if callBigFn == nil {
+		t.Fatal("missing CallBig64K$resume")
+	}
+	foundMemset64K := false
+	for bi := range callBigFn.NumBlocks() {
+		b := callBigFn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := callBigFn.Value(b.ValueID(vi))
+			if v.Op == lir.OpMemset && v.NumArgs() >= 3 && callBigFn.Value(v.ArgID(2)).Op == lir.OpConstInt && callBigFn.Value(v.ArgID(2)).AuxInt == 65536 {
+				foundMemset64K = true
+			}
+		}
+	}
+	if !foundMemset64K {
+		t.Fatal("CallBig64K$resume wrongly elided entry OpMemset for 65536-byte (>65535) transient retSlot")
+	}
+}

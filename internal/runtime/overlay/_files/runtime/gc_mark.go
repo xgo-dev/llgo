@@ -480,9 +480,6 @@ func gcScanShadowStack(top *shadowFrame) {
 
 //go:nosplit
 func gcFrameAllocSize(frame unsafe.Pointer) uintptr {
-	if sz := cframePoolLookupSize(frame); sz > 0 {
-		return sz
-	}
 	if sz := cframeLookupSize(frame); sz > 0 {
 		return sz
 	}

@@ -81,9 +81,20 @@ const (
 	CFrameMaxPtrData int64 = 512
 	CFrameMaxAlign   int64 = 16
 
-	// FrameHeaderFlagCFrame is stored in CoroFrameHeader.Flags when the frame is
-	// eligible for Per-G cframe side-stack allocation.
-	FrameHeaderFlagCFrame uint32 = 1 << 0
+	// CoroFrameHeader.Flags bit layout (shared with runtime/overlay/sched.go):
+	//   bit 0:    FrameHeaderFlagCFrame   - eligible for small cframe pool
+	//   bit 1:    FrameHeaderFlagHasDefer - $resume registers $resumeUnwind defer
+	//   bit 2:    FrameHeaderFlagCursorOK - eligible for O(1) activeFrame cursor (retSize <= 64B)
+	//   bit 3:    FrameHeaderFlagLeaf     - runtime leaf suspend frame
+	//   bits 16..31: return payload byte size (0..65535) for completion/zero-recover handoff.
+	FrameHeaderFlagCFrame   uint32 = 1 << 0
+	FrameHeaderFlagHasDefer uint32 = 1 << 1
+	FrameHeaderFlagCursorOK uint32 = 1 << 2
+	FrameHeaderFlagLeaf     uint32 = 1 << 3
+	FrameHeaderRetSizeShift        = 16
+	FrameHeaderRetSizeMask  uint32 = 0xFFFF << FrameHeaderRetSizeShift
+	CoroCursorMaxRetBytes   int64  = 64
+	CoroMaxEncodedRetBytes  int64  = goir.CoroMaxEncodedRetBytes
 
 	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
 	// instructions allowed for an acyclic pkg.F$resume to be classified as
@@ -168,6 +179,7 @@ type FrameLayout struct {
 
 	resumeSym          string
 	frameTypeID        goir.TypeID
+	resultSlotOffsets  []int64
 	resumeOpt          ResumeOpt
 	postSuspendHasLoop bool
 	postSuspendInsts   int
@@ -262,6 +274,7 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		Align:              fl.Align,
 		PtrData:            fl.PtrData,
 		PtrBitmap:          fl.PtrBitmap,
+		ResultSlotOffsets:  fl.resultSlotOffsets,
 		UseCFrame:          fl.useCFrame,
 		ResumeCold:         fl.ResumeCold(),
 		ResumeMinSize:      fl.ResumeMinSize(),

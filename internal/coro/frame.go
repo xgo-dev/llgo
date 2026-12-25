@@ -224,6 +224,33 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	// When defers are desugared for panic/recover unwind, keep every non-zero-sized
+	// named result slot live across all dominated suspend sites so findPromotedAllocs
+	// promotes it to heap and assigns it a dedicated frame slot readable from $resume's
+	// recover return block.
+	var trackedNamedRes []ssa.ValueID
+	if deferUnwindSym != "" && fn.NumResultSlots() > 0 {
+		sig := fn.Sig()
+		nRes := min(fn.NumResultSlots(), sig.NumResults())
+		trackedNamedRes = make([]ssa.ValueID, sig.NumResults())
+		for i := range trackedNamedRes {
+			trackedNamedRes[i] = ssa.NoValue
+		}
+		for ri := range nRes {
+			rs := fn.ResultSlot(ri)
+			if rs == ssa.NoValue || sig.Result(ri).Size() == 0 || !isTracked(rs) {
+				continue
+			}
+			rsBlk := fn.Value(rs).BlockID()
+			trackedNamedRes[ri] = rs
+			for si := range sites {
+				if dt.Dominates(rsBlk, sites[si].block) {
+					rawLive[si].Set(int32(rs))
+				}
+			}
+		}
+	}
+
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
@@ -312,6 +339,24 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		fn, fl, allSpilled, siteLiveLists, maxInterf,
 	)
 	fl.linearSlotFallback = usedLinear
+
+	if len(trackedNamedRes) > 0 {
+		offs := make([]int64, len(trackedNamedRes))
+		hasAny := false
+		for ri, rs := range trackedNamedRes {
+			offs[ri] = -1
+			if rs == ssa.NoValue {
+				continue
+			}
+			if slotIdx, ok := valToSlot[rs]; ok {
+				offs[ri] = fl.Slots[slotIdx].Offset
+				hasAny = true
+			}
+		}
+		if hasAny {
+			fl.resultSlotOffsets = offs
+		}
+	}
 
 	// Compute per-site DeadPtrSlot lists (every pointer slot not live at site si).
 	nPtrSlots := len(fl.PtrSlots())

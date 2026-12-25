@@ -206,6 +206,17 @@ func coroSuspend(state int32, frame unsafe.Pointer) {
 	osExit(2)
 }
 
+//go:nosplit
+func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.Pointer) unsafe.Pointer {
+	_, _, _ = frame, retSz, retOut
+	return nil
+}
+
+//go:nosplit
+func rtWrapAddNamedResult(wrap unsafe.Pointer, dstOff uintptr, srcPtr unsafe.Pointer, sz uintptr, copyNow int32) {
+	_, _, _, _, _ = wrap, dstOff, srcPtr, sz, copyNow
+}
+
 func newproc(fn, args unsafe.Pointer) {
 	_, _ = fn, args
 	rtFatalWrite("llgo runtime: goroutines require -scheduler=cooperative\n")

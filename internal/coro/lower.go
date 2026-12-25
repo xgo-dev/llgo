@@ -535,8 +535,9 @@ func emitInitialColdSuspend(
 	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, stateField.ID(), stateConst)
 	m = mState.ID()
 
-	if fl.UsesCFrame() {
-		flagsConst := fb.AddConstInt(bSusp, h.u32TID, int64(FrameHeaderFlagCFrame))
+	frameFlags := computeInitialFrameFlags(fn, plan, h)
+	if frameFlags != 0 {
+		flagsConst := fb.AddConstInt(bSusp, h.u32TID, int64(frameFlags))
 		flagsField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
 		_, mFlags := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, flagsField.ID(), flagsConst)
 		m = mFlags.ID()
@@ -602,4 +603,26 @@ func emitInitialColdSuspend(
 	}
 	fb.SetBlock(bSusp, goir.Ret(rets...))
 	return nil
+}
+
+// computeInitialFrameFlags packs static frame metadata into CoroFrameHeader.Flags
+// (cframe pool eligibility, active defer presence, O(1) activeFrame cursor
+// eligibility, and return payload byte size for completion/zero-recover handoff).
+func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint32 {
+	var flags uint32
+	if plan.layout.UsesCFrame() {
+		flags |= FrameHeaderFlagCFrame
+	}
+	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
+		if _, ok := plan.valToSlot[plan.deferStateVal]; ok {
+			flags |= FrameHeaderFlagHasDefer
+		}
+	}
+	retSize, _ := goir.MultiResultLayout(fn.Sig())
+	if retSize >= 0 && retSize <= CoroCursorMaxRetBytes {
+		flags |= FrameHeaderFlagCursorOK | (uint32(retSize) << FrameHeaderRetSizeShift)
+	} else if retSize > CoroCursorMaxRetBytes && retSize <= CoroMaxEncodedRetBytes {
+		flags |= uint32(retSize) << FrameHeaderRetSizeShift
+	}
+	return flags
 }

@@ -238,3 +238,184 @@ func coroswitch(c *coro) {
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp
 }
+
+// --- Recovery wrapper preserving named results across suspending defers ---
+
+type rtNamedCopy struct {
+	dstOff uintptr
+	srcPtr unsafe.Pointer
+	sz     uintptr
+}
+
+type rtRecoverWrapFrame struct {
+	hdr      coroFrameHeader
+	retSz    uintptr
+	extra    *rtNamedCopy
+	nNamed   int32
+	extraCap int32
+	named    [4]rtNamedCopy
+}
+
+// rtRecoverWrapResume drives an optional suspended post-recover defer chain
+// (hdr.child), then zeroes *retOut (wrap.retSz bytes) and copies every live
+// named result into *retOut before returning coroDone.
+//
+//go:nosplit
+func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
+	wrap := (*rtRecoverWrapFrame)(frame)
+	if wrap.hdr.child != nil {
+		chdr := (*coroFrameHeader)(wrap.hdr.child)
+		status := rtCallResume(chdr.resume, tls, wrap.hdr.child, nil)
+		if status != coroDone {
+			return coroSuspended
+		}
+		child := wrap.hdr.child
+		wrap.hdr.child = nil
+		rtFreeCoroChain(child)
+	}
+	if retOut != nil && wrap.retSz > 0 {
+		memclrNoHeapPointers(retOut, wrap.retSz)
+		for i := int32(0); i < wrap.nNamed; i++ {
+			var nc *rtNamedCopy
+			if i < 4 {
+				nc = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(&wrap.named[0]), uintptr(i)*unsafe.Sizeof(rtNamedCopy{})))
+			} else if wrap.extra != nil {
+				nc = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(wrap.extra), uintptr(i-4)*unsafe.Sizeof(rtNamedCopy{})))
+			}
+			if nc != nil && nc.srcPtr != nil && nc.sz > 0 && nc.dstOff <= wrap.retSz && nc.sz <= wrap.retSz-nc.dstOff {
+				memmove(unsafe.Add(retOut, nc.dstOff), nc.srcPtr, nc.sz)
+			}
+		}
+	}
+	return coroDone
+}
+
+// rtForwardWrapResume is installed on a recovered $resume frame whose result
+// is delivered by an inner rtRecoverWrapFrame child, forwarding parent's exact
+// retOut pointer directly to the wrapper.
+//
+//go:nosplit
+func rtForwardWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
+	hdr := (*coroFrameHeader)(frame)
+	if hdr.child != nil {
+		chdr := (*coroFrameHeader)(hdr.child)
+		status := rtCallResume(chdr.resume, tls, hdr.child, retOut)
+		if status != coroDone {
+			return coroSuspended
+		}
+		child := hdr.child
+		hdr.child = nil
+		rtFreeCoroChain(child)
+	}
+	return coroDone
+}
+
+// rtWrapRecoveredSuspend wraps a suspended post-recover defer chain (or a
+// direct non-root !CursorOK recovery with retOut==nil) in rtRecoverWrapFrame
+// so parent's retSlot receives zeroed unnamed results and exact named results.
+//
+//go:nosplit
+func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.Pointer) unsafe.Pointer {
+	if !cframeHasHeader() {
+		return nil
+	}
+	if frame == nil {
+		if retSz == 0 || gTLS.suspFrame == nil {
+			return nil
+		}
+		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
+		wrap.hdr.child = gTLS.suspFrame
+		wrap.hdr.resume = rtRecoverWrapResumePC
+		wrap.hdr.state = coroSuspended
+		wrap.hdr.flags = cframeFlagCFrame
+		wrap.retSz = retSz
+		cframeSetParent(gTLS.suspFrame, unsafe.Pointer(wrap))
+		gTLS.suspFrame = unsafe.Pointer(wrap)
+		return unsafe.Pointer(wrap)
+	}
+	if gTLS.suspFrame != nil {
+		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
+		wrap.hdr.child = gTLS.suspFrame
+		wrap.hdr.resume = rtRecoverWrapResumePC
+		wrap.hdr.state = coroSuspended
+		wrap.hdr.flags = cframeFlagCFrame
+		wrap.retSz = retSz
+		cframeSetParent(gTLS.suspFrame, unsafe.Pointer(wrap))
+		fhdr := (*coroFrameHeader)(frame)
+		if old := fhdr.child; old != nil {
+			fhdr.child = nil
+			rtFreeCoroChain(old)
+		}
+		fhdr.child = unsafe.Pointer(wrap)
+		cframeSetParent(unsafe.Pointer(wrap), frame)
+		fhdr.resume = rtForwardWrapResumePC
+		fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
+		gTLS.suspFrame = nil
+		return unsafe.Pointer(wrap)
+	}
+	if retOut == nil && retSz > 0 {
+		mp := gTLS.m
+		if mp != nil && mp.scratchDirectNoRetFrame == frame {
+			wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
+			wrap.hdr.child = nil
+			wrap.hdr.resume = rtRecoverWrapResumePC
+			wrap.hdr.state = coroDone
+			wrap.hdr.flags = cframeFlagCFrame
+			wrap.retSz = retSz
+			fhdr := (*coroFrameHeader)(frame)
+			if old := fhdr.child; old != nil {
+				fhdr.child = nil
+				rtFreeCoroChain(old)
+			}
+			fhdr.child = unsafe.Pointer(wrap)
+			cframeSetParent(unsafe.Pointer(wrap), frame)
+			fhdr.resume = rtForwardWrapResumePC
+			fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
+			return unsafe.Pointer(wrap)
+		}
+	}
+	return nil
+}
+
+// rtWrapAddNamedResult appends a named return slot onto wrap (no-op when wrap
+// is nil). When copyNow != 0 (stack-allocated non-captured named result on an
+// initial call stack), its current bytes are snapshotted into a GC-managed
+// buffer immediately before the returning stack frame is popped.
+//
+//go:nosplit
+func rtWrapAddNamedResult(wrapRaw unsafe.Pointer, dstOff uintptr, srcPtr unsafe.Pointer, sz uintptr, copyNow int32) {
+	if wrapRaw == nil || srcPtr == nil || sz == 0 {
+		return
+	}
+	wrap := (*rtRecoverWrapFrame)(wrapRaw)
+	ptr := srcPtr
+	if copyNow != 0 {
+		buf := rtAllocZeroed(sz)
+		memmove(buf, srcPtr, sz)
+		ptr = buf
+	}
+	idx := wrap.nNamed
+	var dst *rtNamedCopy
+	if idx < 4 {
+		dst = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(&wrap.named[0]), uintptr(idx)*unsafe.Sizeof(rtNamedCopy{})))
+	} else {
+		extraIdx := idx - 4
+		if extraIdx >= wrap.extraCap {
+			newCap := int32(8)
+			if wrap.extraCap > 0 {
+				newCap = wrap.extraCap * 2
+			}
+			nb := (*rtNamedCopy)(rtAllocZeroed(uintptr(newCap) * unsafe.Sizeof(rtNamedCopy{})))
+			if wrap.extra != nil && extraIdx > 0 {
+				memmove(unsafe.Pointer(nb), unsafe.Pointer(wrap.extra), uintptr(extraIdx)*unsafe.Sizeof(rtNamedCopy{}))
+			}
+			wrap.extra = nb
+			wrap.extraCap = newCap
+		}
+		dst = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(wrap.extra), uintptr(extraIdx)*unsafe.Sizeof(rtNamedCopy{})))
+	}
+	dst.dstOff = dstOff
+	dst.srcPtr = ptr
+	dst.sz = sz
+	wrap.nNamed = idx + 1
+}

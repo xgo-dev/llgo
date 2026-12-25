@@ -154,7 +154,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		slot, ok := fl.preAllocSlot[v.ID()]
 		if !ok {
 			slot = fl.emitHeapTempAlloc(fl.curBlk, allocT, v)
-		} else if allocT.Size() > 0 && !(fl.transientRetSlots[v.ID()] && !allocT.HasPointers()) {
+		} else if allocT.Size() > 0 && !(fl.transientRetSlots[v.ID()] && !allocT.HasPointers() && allocT.Size() <= goir.CoroMaxEncodedRetBytes) {
 			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, allocT.Size(), "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(allocT.Align(), 1), "", slot, zeroB, sz)

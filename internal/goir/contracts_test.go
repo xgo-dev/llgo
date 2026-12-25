@@ -216,3 +216,53 @@ func RecoverNamed() (n int) {
 		t.Fatal("expected Verify() to reject half-populated WasmImport")
 	}
 }
+
+func TestMultiResultLayoutMatchesStructRecord(t *testing.T) {
+	p := goir.NewPackage("example.com/mret", 8, 8)
+	i8 := p.AddBasicType(goir.TypeInt8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	empty := p.AddStructType("example.com/mret.Empty", nil)
+
+	if sz, offs := goir.MultiResultLayout(goir.Type{}); sz != 0 || offs != nil {
+		t.Fatalf("invalid Type = (%d, %v), want (0, nil)", sz, offs)
+	}
+	if sz, offs := goir.MultiResultLayout(p.Type(i64)); sz != 0 || offs != nil {
+		t.Fatalf("non-func Type = (%d, %v), want (0, nil)", sz, offs)
+	}
+
+	cases := []struct {
+		name     string
+		results  []goir.TypeID
+		wantSize int64
+		wantOffs []int64
+	}{
+		{"void", nil, 0, nil},
+		{"single_i64", []goir.TypeID{i64}, 8, []int64{0}},
+		{"trailing_zero", []goir.TypeID{i64, empty}, 16, []int64{0, 8}},
+		{"leading_zero", []goir.TypeID{empty, i64}, 8, []int64{0, 0}},
+		{"all_zero", []goir.TypeID{empty, empty}, 0, []int64{0, 0}},
+		{"mixed_align", []goir.TypeID{i8, i64, i8}, 24, []int64{0, 8, 16}},
+	}
+	for _, tc := range cases {
+		sigID := p.AddFuncType(nil, tc.results, directive.CallConvGo, false)
+		sz, offs := goir.MultiResultLayout(p.Type(sigID))
+		if sz != tc.wantSize || len(offs) != len(tc.wantOffs) {
+			t.Fatalf("%s: MultiResultLayout = (%d, %v), want (%d, %v)", tc.name, sz, offs, tc.wantSize, tc.wantOffs)
+		}
+		for i := range offs {
+			if offs[i] != tc.wantOffs[i] {
+				t.Fatalf("%s: offset[%d] = %d, want %d", tc.name, i, offs[i], tc.wantOffs[i])
+			}
+		}
+		if len(tc.results) > 1 {
+			fields := make([]goir.FieldDesc, len(tc.results))
+			for i, r := range tc.results {
+				fields[i] = goir.FieldDesc{TypeID: r}
+			}
+			st := p.Type(p.AddStructType("example.com/mret."+tc.name, fields))
+			if st.Size() != sz {
+				t.Fatalf("%s: struct size %d != MultiResultLayout %d", tc.name, st.Size(), sz)
+			}
+		}
+	}
+}

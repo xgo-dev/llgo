@@ -135,6 +135,18 @@ func coroPoolAlloc(size uintptr) unsafe.Pointer {
 func coroPoolFree(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
+func cframeHasHeader() bool { return false }
+
+//go:nosplit
+func cframeSetParent(frame, parent unsafe.Pointer) { _, _ = frame, parent }
+
+//go:nosplit
+func cframeGetParent(frame unsafe.Pointer) unsafe.Pointer { _ = frame; return nil }
+
+//go:nosplit
+func rtFlushMCFrameCache(mp *mState) { _ = mp }
+
+//go:nosplit
 func memmove(to, from unsafe.Pointer, n uintptr) {
 	if n == 0 || to == from || to == nil || from == nil {
 		return

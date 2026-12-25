@@ -494,6 +494,7 @@ func rtFreeG(gp *g) {
 	gp.status = gDead
 	gp.parkState = gParkNone
 	gp.rootFrame = nil
+	gp.activeFrame = nil
 	gp.fn = nil
 	gp.arg = nil
 	gp.param = nil

@@ -78,6 +78,15 @@ func ehRaiseGoexit() bool { return false }
 func ehCatchGoexit() {}
 
 //go:nosplit
+func ehCatchStepResume() {}
+
+//go:nosplit
+func ehRethrow(exRaw unsafe.Pointer) { _ = exRaw }
+
+//go:nosplit
+func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) { _ = exRaw }
+
+//go:nosplit
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
 //go:nosplit

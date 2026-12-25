@@ -52,25 +52,36 @@ type mState struct {
 	localTotalAlloc uint64
 	localAllocs     uint64
 
-	// Per-M lock-free object caches (capped at 32 entries per bucket).
+	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer
 	cframeCacheCnt [8]uint16
+	cframeAllocs   uint64
+	cframeFrees    uint64
+	cframeReuses   uint64
 	sudogCache     unsafe.Pointer // *sudog
 	sudogCacheCnt  uint16
 	gFreeCache     unsafe.Pointer // *g
 	gFreeCacheCnt  uint16
 
 	// Per-M scratch slots (zero heap allocation, zero cross-thread races).
-	scratchFV           uintptr
-	scratchPtr          unsafe.Pointer
-	scratchFn0          func()
-	scratchResumeFn     func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
-	scratchResumeStatus int32
-	scratchPollFn1      func(unsafe.Pointer)
-	scratchWorkerFn     func(unsafe.Pointer) unsafe.Pointer
-	scratchTS           [2]int64
-	scratchEv           [2][4]uint64
-	scratchOut          [2][4]uint64
+	scratchFV               uintptr
+	scratchPtr              unsafe.Pointer
+	scratchFn0              func()
+	scratchResumeFn         func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
+	scratchResumeStatus     int32
+	scratchResumeIsRoot     bool
+	scratchDirectNoRetFrame unsafe.Pointer
+	scratchPollFn1          func(unsafe.Pointer)
+	scratchWorkerFn         func(unsafe.Pointer) unsafe.Pointer
+	scratchTS               [2]int64
+	scratchEv               [2][4]uint64
+	scratchOut              [2][4]uint64
+
+	// O(1) activeFrame completion-latch return buffer (64B, 8B-aligned) and
+	// paused non-root exception anchor (both scanned by STW GC in gcScanOneM).
+	completedRetSize uintptr
+	coroRetBuf       [8]uint64
+	pendingUnwindEx  unsafe.Pointer
 
 	// Published EH active-panic, C-callback unwind, and main-wait roots scanned by STW GC.
 	activePanic  unsafe.Pointer
@@ -119,6 +130,15 @@ type rtFuncVal struct {
 const (
 	coroDone      int32 = 0
 	coroSuspended int32 = 1
+	coroUnwind    int32 = 2
+
+	// CoroFrameHeader.Flags bits matching internal/coro/coro.go.
+	cframeFlagHasDefer uint32  = 1 << 1
+	cframeFlagCursorOK uint32  = 1 << 2
+	cframeFlagLeaf     uint32  = 1 << 3
+	cframeRetSizeShift         = 16
+	cframeRetSizeMask  uint32  = 0xFFFF << cframeRetSizeShift
+	cframeRetBufBytes  uintptr = 64
 
 	gIdle     uint32 = 0
 	gRunnable uint32 = 1
@@ -154,6 +174,7 @@ const (
 type g struct {
 	gcFrame         *shadowFrame
 	rootFrame       unsafe.Pointer
+	activeFrame     unsafe.Pointer
 	m               *mState
 	goid            uint64
 	status          uint32
@@ -501,7 +522,7 @@ func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
 	hdr.child = nil
 	hdr.resume = resumePC
 	hdr.state = 1
-	hdr.flags = cframeFlagCFrame
+	hdr.flags = cframeFlagCFrame | cframeFlagLeaf
 	t := (*tlsState)(tlsPtr())
 	t.suspFrame = frame
 }
