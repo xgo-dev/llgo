@@ -40,12 +40,6 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          BUILD_PKGS=()
-          while IFS= read -r line; do
-            line="${line%$'\r'}"
-            [[ -n "$line" ]] && BUILD_PKGS+=("$line")
-          done < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
-
           FMT_DIRS=()
           while IFS= read -r line; do
             line="${line%$'\r'}"
@@ -59,7 +53,7 @@ jobs:
           fi
 
           go test -race -count=1 "${PKGS[@]}"
-          go vet "${PKGS[@]}"
+          go vet ./...
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -90,11 +84,11 @@ jobs:
             fi
           )
 
-          GOOS=linux GOARCH=amd64 go build "${BUILD_PKGS[@]}"
-          GOOS=linux GOARCH=386 go build "${BUILD_PKGS[@]}"
-          GOOS=darwin GOARCH=arm64 go build "${BUILD_PKGS[@]}"
-          GOOS=windows GOARCH=amd64 go build "${BUILD_PKGS[@]}"
-          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${BUILD_PKGS[@]}"
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=386 go build ./...
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./...
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
