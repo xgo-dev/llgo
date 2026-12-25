@@ -41,13 +41,21 @@ func gcSTWPark() {
 		return
 	}
 	mp.activePanic = ehActivePanicPtr()
-	seq := rtAtomicLoad32(&gcSTWSeq)
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
-	for rtAtomicLoad32(&gcSTWRequested) != 0 {
-		osFutexWait(&gcSTWSeq, seq, 1_000_000)
-		seq = rtAtomicLoad32(&gcSTWSeq)
+	for {
+		seq := rtAtomicLoad32(&gcSTWSeq)
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
+		for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			seq = rtAtomicLoad32(&gcSTWSeq)
+		}
+		// Dekker re-check (SeqCst store + SeqCst load = STLR + LDAR on arm64):
+		// publish mCStateGo before re-reading gcSTWRequested so back-to-back
+		// STW #2 cannot observe mCStateSTWParked while this M returns to Go.
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			break
+		}
 	}
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
 	mp.activePanic = nil
 }
 
@@ -69,7 +77,7 @@ func gcStopTheWorld(self *mState) {
 			if mp == self {
 				continue
 			}
-			st := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&mp.cState))))
+			st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 			switch st {
 			case mCStateSTWParked, mCStateDetachedSTW:
 				continue
@@ -144,6 +152,9 @@ func gcScanOneM(mp *mState) {
 	}
 	if mp.cbUnwindRoot != nil {
 		gcShade(mp.cbUnwindRoot)
+	}
+	if mp.mainWaitRoot != nil {
+		gcShade(mp.mainWaitRoot)
 	}
 	if mp.sudogCache != nil {
 		gcShade(mp.sudogCache)

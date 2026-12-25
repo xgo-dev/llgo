@@ -62,9 +62,9 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 
 	// Runtime hardware atomic & pause intrinsics: native only, not Wasm.
 	for _, sym := range []string{
-		"runtime.rtAtomicLoad32", "runtime.rtAtomicCas32", "runtime.rtAtomicXadd64",
-		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicCasPtr", "runtime.rtAtomicFence",
-		"runtime.rtProcPause",
+		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicCas32",
+		"runtime.rtAtomicXadd64", "runtime.rtAtomicLoadPtr", "runtime.rtAtomicCasPtr",
+		"runtime.rtAtomicFence", "runtime.rtProcPause",
 	} {
 		if !rtcontract.HasStage6HardwareIntrinsic(sym, amd64) ||
 			!rtcontract.HasStage6HardwareIntrinsic(sym, arm64) ||
@@ -102,8 +102,16 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 		rtcontract.IsStage6LoweredBuiltin("example.com/pkg.Foo", arm64) {
 		t.Error("unexpected IsStage6LoweredBuiltin result")
 	}
-	if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", "runtime.gcCollectImpl") ||
-		!rtcontract.IsNonSuspendingRuntimeIndirect("runtime", "runtime.gcCollect") {
-		t.Error("expected runtime.gcCollect and runtime.gcCollectImpl to be non-suspending runtime indirect")
+	for _, sym := range []string{
+		"runtime.gcCollect", "runtime.gcCollectImpl",
+		"runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0", "runtime.rtCallResume",
+		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll",
+		"runtime.rtTypeHash", "runtime.ifaceHashValue",
+		"runtime.fsKeyEqual", "runtime.godebugNotify",
+	} {
+		if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", sym) {
+			t.Errorf("expected %q to be non-suspending runtime indirect", sym)
+		}
 	}
 }

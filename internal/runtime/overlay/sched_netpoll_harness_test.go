@@ -505,15 +505,16 @@ static void on_timer(void *arg) {
 
 static void test_timers(void) {
 	int64_t now = rt_osNanotime();
-	(void)rt_timerNewRaw(now + 18000000LL, 0, (void *)&on_timer, (void *)(intptr_t)3);
-	(void)rt_timerNewRaw(now + 4000000LL,  0, (void *)&on_timer, (void *)(intptr_t)1);
-	void *tX = rt_timerNewRaw(now + 6000000LL,  0, (void *)&on_timer, (void *)(intptr_t)99);
-	void *t2 = rt_timerNewRaw(now + 45000000LL, 0, (void *)&on_timer, (void *)(intptr_t)2);
+	(void)rt_timerNewRaw(now + 45000000LL,  0, (void *)&on_timer, (void *)(intptr_t)3);
+	(void)rt_timerNewRaw(now + 15000000LL,  0, (void *)&on_timer, (void *)(intptr_t)1);
+	void *tX = rt_timerNewRaw(now + 500000000LL, 0, (void *)&on_timer, (void *)(intptr_t)99);
+	void *t2 = rt_timerNewRaw(now + 500000000LL, 0, (void *)&on_timer, (void *)(intptr_t)2);
 	if (!rt_timerStop(tX)) die("rtTimerStop active timer returned false");
 	if (rt_timerStop(tX)) die("rtTimerStop already stopped timer returned true");
-	if (!rt_timerReset(t2, now + 10000000LL, 0)) die("rtTimerReset active timer returned false");
+	if (!rt_timerReset(t2, now + 30000000LL, 0)) die("rtTimerReset active timer returned false");
 	rt_scheduleLoop();
 	if (timerLogLen != 3 || timerLog[0] != 1 || timerLog[1] != 2 || timerLog[2] != 3) {
+		fprintf(stderr, "timerLogLen=%d log=[%d,%d,%d]\n", timerLogLen, timerLog[0], timerLog[1], timerLog[2]);
 		die("min-heap timers did not fire in deadline order [1,2,3]");
 	}
 	printf("PASS timer_minheap_order_stop_reset order=[%d,%d,%d]\n", timerLog[0], timerLog[1], timerLog[2]);

@@ -8,17 +8,20 @@ import "unsafe"
 // Itanium libunwind DWARF personality support.
 
 //go:linkname ehPersonality __llgo_eh_personality
+//go:nosplit
 func ehPersonality(version int32) int32 {
 	_ = version
 	return 0
 }
 
 //go:linkname ehEnterLpad __llgo_eh_enter_lpad
+//go:nosplit
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	_, _ = slot, ex
 }
 
 //go:linkname ehEndCatch __llgo_eh_end_catch
+//go:nosplit
 func ehEndCatch(slot unsafe.Pointer) bool {
 	_ = slot
 	return false

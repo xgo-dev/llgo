@@ -222,6 +222,7 @@ func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 	return reflectOffDynamicTag | id
 }
 
+//go:nosplit
 func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
 	if off == 0 {
 		return nil
@@ -285,6 +286,7 @@ func rtNameIsExported(n rtABIName) bool {
 	return n.bytes != nil && ((*n.bytes)&(1<<0)) != 0
 }
 
+//go:nosplit
 func rtTypeName(t *rtABIType) string {
 	if t == nil || t.str == 0 {
 		return ""

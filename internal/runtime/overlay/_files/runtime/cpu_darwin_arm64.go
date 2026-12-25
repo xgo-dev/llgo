@@ -3,7 +3,7 @@
 package runtime
 
 import (
-	"internal/cpu"
+	_ "internal/cpu"
 	"unsafe"
 )
 
@@ -12,6 +12,7 @@ import (
 // flags during runtime.init (before stdlib crypto/bytealg initializers run),
 // enabling hardware SHA2/AES/CRC32/ATOMICS instructions.
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname darwinSysctlbyname C.sysctlbyname
 func darwinSysctlbyname(name *byte, oldp unsafe.Pointer, oldlenp *uintptr, newp unsafe.Pointer, newlen uintptr) int32
@@ -36,6 +37,9 @@ func cpuSysctlbynameBytes(name, out []byte) int32 {
 	return darwinSysctlbyname(&name[0], unsafe.Pointer(&out[0]), &outLen, nil, 0)
 }
 
+//go:linkname cpuDoinit internal/cpu.doinit
+func cpuDoinit()
+
 func init() {
-	cpu.Initialize("")
+	cpuDoinit()
 }

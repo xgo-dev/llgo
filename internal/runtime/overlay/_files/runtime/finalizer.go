@@ -478,7 +478,9 @@ func SetFinalizer(obj any, finalizer any) {
 		rtRuntimeErrorPanic("runtime.SetFinalizer: cannot pass nil to SetFinalizer")
 		return
 	}
+	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(objPtr)
+	gcHeapLock.unlock()
 	if !ok {
 		// Non-heap object (e.g. static global or zero-sized allocation):
 		// match Go runtime by ignoring quietly rather than crashing.
@@ -568,7 +570,9 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 	if ptr == nil || cb == nil {
 		return 0
 	}
+	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(ptr)
+	gcHeapLock.unlock()
 	if !ok {
 		return 0
 	}

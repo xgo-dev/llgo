@@ -78,7 +78,7 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 		return spec == nil || IsARM64(spec)
 
 	// Non-Wasm hardware atomic and pause intrinsics for pure-Go M:N runtime.
-	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadRelaxed32",
+	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
 		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32",
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
@@ -108,6 +108,17 @@ func IsNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
 	case "runtime.gcCollect",
 		"runtime.gcCollectImpl",
 		"runtime.ifaceEq",
+		"runtime.rtTypeHash",
+		"runtime.ifaceHashValue",
+		"runtime.fsKeyEqual",
+		"runtime.godebugNotify",
+		"runtime.rtCallRawFn0",
+		"runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0",
+		"runtime.rtCallResume",
+		"runtime.rtCallCoroFn",
+		"runtime.rtCallTimerFunc",
+		"runtime.rtTimersPoll",
 		"runtime.darwinRawCall9",
 		"runtime.mapaccess1",
 		"runtime.mapaccess2",

@@ -29,6 +29,12 @@ func markCrossSuspendAllocs(
 	if facts == nil {
 		return nil
 	}
+	if fn.Interrupt() != "" || (pkg != nil && pkg.PkgPath() == "runtime" && fn.IsNoSplit()) {
+		// Mirror Stage 5 (coro/lower.go): interrupt handlers and //go:nosplit
+		// runtime primitives are never coroutine-split, so their stack locals
+		// never cross a coroutine frame suspension.
+		return nil
+	}
 	if !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
 		return nil
 	}

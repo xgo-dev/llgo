@@ -268,8 +268,8 @@ func TestCallersAndEHDwarfReviewFixes(t *testing.T) {
 	if strings.Contains(callersSrc, `"goroutine 1 [running]:`) {
 		t.Fatal("callers.go Stack must not hardcode goroutine 1")
 	}
-	if !strings.Contains(callersSrc, `"internal/runtime/atomic"`) {
-		t.Fatal("callers.go must synchronize PC cache accesses with internal/runtime/atomic")
+	if !strings.Contains(callersSrc, "rtPCCacheLock rtMutex") {
+		t.Fatal("callers.go must synchronize PC cache accesses with rtMutex")
 	}
 	if strings.Contains(callersSrc, "rtPCNext") {
 		t.Fatal("callers.go must replace racy linear rtPCNext ring with O(1) memoized PC cache")
@@ -343,5 +343,264 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 	slices.Sort(missing)
 	if len(missing) > 0 {
 		t.Fatalf("compiler-emitted panic symbols missing from CompilerABISymbols(): %v", missing)
+	}
+}
+
+// TestRuntimeMutexSTWAndLockNestingAudit statically audits the pure-Go runtime
+// overlay to guard against regressions of the multi-core STW/mutex deadlock,
+// nosplit GC-root loss, back-to-back STW exit race, and concurrent timer-poll
+// ordering bugs:
+//  1. rtMutex.lockSlow never transitions to mCStateIdle or calls rtExitIdleM / gcSTWPark.
+//  2. gcSTWPark re-checks gcSTWRequested after publishing mCStateGo (Dekker loop).
+//  3. rtPollWait, rtSemaAcquire, rtNotifyWait, chansend, chanrecv, chanrecvGo,
+//     selectgo, and rtTimerHeapPushLocked never call coroPoolAlloc, acquireSudog,
+//     or rtAllocZeroed while holding an rtMutex.
+//  4. rtTimersPoll serializes multi-M firing with rtTimersRunning and rtTimerCount
+//     accounts for in-flight callbacks.
+func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
+	ps, err := overlay.Resolve("runtime", overlay.Config{
+		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+		GoMinor: 27,
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	byName := make(map[string]string, len(ps.Sources))
+	for _, sf := range ps.Sources {
+		byName[sf.Name] = string(sf.Src)
+	}
+
+	parseFunc := func(fileName, funcName string) *ast.FuncDecl {
+		t.Helper()
+		src := byName[fileName]
+		if src == "" {
+			t.Fatalf("missing overlay source %s", fileName)
+		}
+		fset := token.NewFileSet()
+		f, perr := parser.ParseFile(fset, fileName, src, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", fileName, perr)
+		}
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == funcName {
+				return fn
+			}
+		}
+		t.Fatalf("%s missing func %s", fileName, funcName)
+		return nil
+	}
+
+	// 1. rtMutex.lockSlow must never enter mCStateIdle or park for STW.
+	lockSlow := parseFunc("atomic.go", "lockSlow")
+	ast.Inspect(lockSlow.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			switch id.Name {
+			case "mCStateIdle", "rtExitIdleM", "gcSTWPark", "gcSTWCheck":
+				t.Fatalf("atomic.go:lockSlow must not reference %s (deadlocks co-waiters with STW and exposes nosplit roots)", id.Name)
+			}
+		}
+		return true
+	})
+
+	// 2. gcSTWPark must publish mCStateGo inside an outer Dekker re-check loop.
+	stwPark := parseFunc("gc_stw.go", "gcSTWPark")
+	hasOuterDekker := false
+	for _, st := range stwPark.Body.List {
+		fl, ok := st.(*ast.ForStmt)
+		if !ok || fl.Cond != nil {
+			continue
+		}
+		var sawGo, sawCheckAfterGo bool
+		for _, inner := range fl.Body.List {
+			ast.Inspect(inner, func(n ast.Node) bool {
+				id, ok := n.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if id.Name == "mCStateGo" {
+					sawGo = true
+				} else if sawGo && id.Name == "gcSTWRequested" {
+					sawCheckAfterGo = true
+				}
+				return true
+			})
+		}
+		if sawGo && sawCheckAfterGo {
+			hasOuterDekker = true
+		}
+	}
+	if !hasOuterDekker {
+		t.Fatal("gc_stw.go:gcSTWPark missing Dekker re-check of gcSTWRequested after mCStateGo")
+	}
+
+	// 3. Forbidden nested lock/alloc calls inside rtMutex critical sections.
+	forbiddenCalls := map[string]bool{
+		"coroPoolAlloc": true,
+		"acquireSudog":  true,
+		"rtAllocZeroed": true,
+	}
+	callName := func(expr ast.Expr) string {
+		switch x := expr.(type) {
+		case *ast.Ident:
+			return x.Name
+		case *ast.SelectorExpr:
+			return x.Sel.Name
+		}
+		return ""
+	}
+	var auditBlock func(file, fn string, stmts []ast.Stmt, held int) int
+	auditBlock = func(file, fn string, stmts []ast.Stmt, held int) int {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ast.ExprStmt:
+				if ce, ok := s.X.(*ast.CallExpr); ok {
+					switch callName(ce.Fun) {
+					case "lock", "rtTimerLockForPush":
+						held++
+						continue
+					case "unlock", "selectUnlockOrder":
+						if held > 0 {
+							held--
+						}
+						continue
+					}
+				}
+			case *ast.IfStmt:
+				before := held
+				if held > 0 {
+					ast.Inspect(s.Cond, func(n ast.Node) bool {
+						if ce, ok := n.(*ast.CallExpr); ok && forbiddenCalls[callName(ce.Fun)] {
+							t.Errorf("%s:%s calls %s while holding rtMutex", file, fn, callName(ce.Fun))
+						}
+						return true
+					})
+				}
+				bodyHeld := auditBlock(file, fn, s.Body.List, before)
+				if s.Else != nil {
+					if eb, ok := s.Else.(*ast.BlockStmt); ok {
+						auditBlock(file, fn, eb.List, before)
+					} else if ei, ok := s.Else.(*ast.IfStmt); ok {
+						auditBlock(file, fn, []ast.Stmt{ei}, before)
+					}
+				}
+				// If body ends with return, fallthrough inherits lock depth before if.
+				if len(s.Body.List) > 0 {
+					if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+						held = before
+						continue
+					}
+				}
+				held = bodyHeld
+				continue
+			case *ast.ForStmt:
+				auditBlock(file, fn, s.Body.List, held)
+				continue
+			}
+			if held > 0 {
+				ast.Inspect(st, func(n ast.Node) bool {
+					if ce, ok := n.(*ast.CallExpr); ok && forbiddenCalls[callName(ce.Fun)] {
+						t.Errorf("%s:%s calls %s while holding rtMutex (depth=%d)", file, fn, callName(ce.Fun), held)
+					}
+					return true
+				})
+			}
+		}
+		return held
+	}
+
+	for _, tc := range []struct {
+		file, fn string
+		initHeld int
+	}{
+		{"netpoll.go", "rtPollWait", 0},
+		{"sync_time.go", "rtSemaAcquire", 0},
+		{"sync_time.go", "rtNotifyWait", 0},
+		{"sync_time.go", "rtTimerHeapPushLocked", 1},
+		{"chan_sync_time.go", "chansend", 0},
+		{"chan_sync_time.go", "chanrecv", 0},
+		{"chan_sync_time.go", "chanrecvGo", 0},
+		{"select.go", "selectgo", 0},
+	} {
+		fn := parseFunc(tc.file, tc.fn)
+		auditBlock(tc.file, tc.fn, fn.Body.List, tc.initHeld)
+	}
+
+	// 4. Multi-M timer poll serialization and in-flight count accounting.
+	for _, fnName := range []string{"rtTimersPoll", "rtTimerCount"} {
+		fn := parseFunc("sync_time.go", fnName)
+		found := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "rtTimersRunning" {
+				found = true
+			}
+			return true
+		})
+		if !found {
+			t.Fatalf("sync_time.go:%s must reference rtTimersRunning to serialize multi-M timer firing", fnName)
+		}
+	}
+
+	// 5. RCsc Dekker loads: STW handshake functions must use rtAtomicLoadSeq32
+	// (LDAR on ARM64) instead of rtAtomicLoad32 (LDAPR, which permits STLR->LDAPR
+	// Store-Load reordering on ARMv8.3-A / Apple Silicon).
+	for _, tc := range []struct{ file, fn string }{
+		{"gc_stw.go", "gcStopTheWorld"},
+		{"gc_stw.go", "gcSTWPark"},
+		{"sched.go", "exitsyscall"},
+		{"sched_m.go", "rtExitIdleM"},
+	} {
+		fn := parseFunc(tc.file, tc.fn)
+		foundSeq := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "rtAtomicLoadSeq32" {
+				foundSeq = true
+			}
+			return true
+		})
+		if !foundSeq {
+			t.Fatalf("%s:%s must use rtAtomicLoadSeq32 for RCsc Dekker ordering against STW", tc.file, tc.fn)
+		}
+	}
+
+	// 6. //go:nosplit rtStepGResume (with defer ehCatchGoexit) must have zero
+	// return results so Go SSA never heap-allocates an unrooted return cell.
+	stepRes := parseFunc("sched_loop.go", "rtStepGResume")
+	if stepRes.Type.Results != nil && len(stepRes.Type.Results.List) > 0 {
+		t.Fatalf("sched_loop.go:rtStepGResume must not declare return values alongside defer (causes unrooted gcAllocNoScan under //go:nosplit)")
+	}
+
+	// 7. rtMainWaitFlag must anchor done on mp.mainWaitRoot and gcScanOneM must scan it.
+	for _, tc := range []struct{ file, fn string }{
+		{"sched_loop.go", "rtMainWaitFlag"},
+		{"gc_stw.go", "gcScanOneM"},
+	} {
+		fn := parseFunc(tc.file, tc.fn)
+		foundRoot := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "mainWaitRoot" {
+				foundRoot = true
+			}
+			return true
+		})
+		if !foundRoot {
+			t.Fatalf("%s:%s must maintain/scan mp.mainWaitRoot to keep non-suspendable waiters rooted across STW GC", tc.file, tc.fn)
+		}
+	}
+
+	// 8. rtCommitParkedG must store gp.status = gWaiting before rtAtomicCas32(parkState).
+	commitG := parseFunc("sched_loop.go", "rtCommitParkedG")
+	var waitingPos, casPos token.Pos
+	ast.Inspect(commitG.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if id.Name == "gWaiting" {
+				waitingPos = id.Pos()
+			} else if id.Name == "rtAtomicCas32" && casPos == 0 {
+				casPos = id.Pos()
+			}
+		}
+		return true
+	})
+	if waitingPos == 0 || casPos == 0 || waitingPos > casPos {
+		t.Fatalf("sched_loop.go:rtCommitParkedG must set gp.status = gWaiting before rtAtomicCas32 to gParkWaiting")
 	}
 }

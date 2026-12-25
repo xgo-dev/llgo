@@ -379,12 +379,12 @@ func rtPollWait(ctx uintptr, mode int) int {
 	seq := pd.seq
 	rtPollSetWaiterLocked(pd, mode, gp)
 	if rtCanSuspend() {
+		gopark(waitReasonNetpoll)
+		rtPollLock.unlock()
 		frame := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
 		frame.pd = pd
 		frame.seq = seq
 		frame.mode = mode
-		gopark(waitReasonNetpoll)
-		rtPollLock.unlock()
 		netpollArm(pd, mode)
 		if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 			rtWakeP()

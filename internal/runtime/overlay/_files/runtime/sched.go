@@ -59,19 +59,21 @@ type mState struct {
 	gFreeCacheCnt  uint16
 
 	// Per-M scratch slots (zero heap allocation, zero cross-thread races).
-	scratchFV       uintptr
-	scratchPtr      unsafe.Pointer
-	scratchFn0      func()
-	scratchResumeFn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
-	scratchPollFn1  func(unsafe.Pointer)
-	scratchWorkerFn func(unsafe.Pointer) unsafe.Pointer
-	scratchTS       [2]int64
-	scratchEv       [2][4]uint64
-	scratchOut      [2][4]uint64
+	scratchFV           uintptr
+	scratchPtr          unsafe.Pointer
+	scratchFn0          func()
+	scratchResumeFn     func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
+	scratchResumeStatus int32
+	scratchPollFn1      func(unsafe.Pointer)
+	scratchWorkerFn     func(unsafe.Pointer) unsafe.Pointer
+	scratchTS           [2]int64
+	scratchEv           [2][4]uint64
+	scratchOut          [2][4]uint64
 
-	// Published EH active-panic and C-callback unwind roots scanned by STW GC.
+	// Published EH active-panic, C-callback unwind, and main-wait roots scanned by STW GC.
 	activePanic  unsafe.Pointer
 	cbUnwindRoot unsafe.Pointer
+	mainWaitRoot unsafe.Pointer
 }
 
 // tlsState matches runtime.tlsState hot prefix:
@@ -376,9 +378,9 @@ func exitsyscall(tls, m unsafe.Pointer) {
 	}
 	mp := (*mState)(m)
 	for {
-		if rtAtomicLoad32(&gcSTWRequested) == 0 {
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
-			if rtAtomicLoad32(&gcSTWRequested) == 0 {
+			if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 				mp.activePanic = nil
 				mp.cbUnwindRoot = nil
 				return
@@ -389,7 +391,7 @@ func exitsyscall(tls, m unsafe.Pointer) {
 			return
 		}
 		seq := rtAtomicLoad32(&gcSTWSeq)
-		if rtAtomicLoad32(&gcSTWRequested) != 0 {
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			osFutexWait(&gcSTWSeq, seq, 1_000_000)
 		}
 	}

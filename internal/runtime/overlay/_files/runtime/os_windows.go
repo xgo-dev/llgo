@@ -47,18 +47,22 @@ func winVirtualFree(addr unsafe.Pointer, size uintptr, freeType uint32) int32
 //go:linkname winGetStdHandle stdcall.GetStdHandle
 func winGetStdHandle(stdHandle uint32) uintptr
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winWriteFile stdcall.WriteFile
 func winWriteFile(h uintptr, buf unsafe.Pointer, n uint32, written *uint32, overlapped unsafe.Pointer) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winQueryPerfCounter stdcall.QueryPerformanceCounter
 func winQueryPerfCounter(counter *int64) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winQueryPerfFreq stdcall.QueryPerformanceFrequency
 func winQueryPerfFreq(freq *int64) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winGetSystemTimeAsFileTime stdcall.GetSystemTimeAsFileTime
 func winGetSystemTimeAsFileTime(ft *winFiletime)
@@ -75,10 +79,12 @@ func winSwitchToThread() int32
 //go:linkname winExitProcess stdcall.ExitProcess
 func winExitProcess(code uint32)
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winGetSystemInfo stdcall.GetSystemInfo
 func winGetSystemInfo(info *winSystemInfo)
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname winBCryptGenRandom stdcall.BCryptGenRandom
 func winBCryptGenRandom(alg unsafe.Pointer, buf unsafe.Pointer, cb uint32, flags uint32) int32
@@ -149,6 +155,7 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:nosplit
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -160,11 +167,13 @@ func osSleepNs(ns int64) {
 	winSleep(ms)
 }
 
+//go:nosplit
 func osYield() { winSwitchToThread() }
 
 //go:nosplit
 func osExit(code int32) { winExitProcess(uint32(code)) }
 
+//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) {
 	_, _, _ = fd, cmd, arg
 	return -1, 1
@@ -179,6 +188,7 @@ func osPageSize() int {
 	return 4096
 }
 
+//go:nosplit
 func osNumCPU() int {
 	var info winSystemInfo
 	winGetSystemInfo(&info)

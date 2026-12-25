@@ -153,7 +153,7 @@ var zeroVal [abi.ZeroValSize]byte
 var staticuint64s [256]uint64
 
 func init() {
-	for i := range staticuint64s {
+	for i := 0; i < len(staticuint64s); i++ {
 		staticuint64s[i] = uint64(i)
 	}
 }
@@ -202,15 +202,15 @@ func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 var (
 	rtRandLock rtMutex
 	randState  chacha8rand.State
+	randSeed   [32]byte
 	randInited bool
 )
 
 func rand() uint64 {
 	rtRandLock.lock()
 	if !randInited {
-		var seed [32]byte
-		osGetRandom(&seed[0], 32)
-		randState.Init(seed)
+		osGetRandom(&randSeed[0], 32)
+		randState.Init(randSeed)
 		randInited = true
 	}
 	v, ok := randState.Next()

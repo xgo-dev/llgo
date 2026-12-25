@@ -4,47 +4,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func summarizeDeclEscape(f Func) LocalEscape {
-	sig := f.Sig()
-	nParams := min(sig.NumParams(), 64)
-	if nParams == 0 {
-		return LocalEscape{}
-	}
-	allMask := paramBitMask(nParams)
-	var le LocalEscape
-	if f.Policy()&PolicyNoEscape != 0 {
-		le.NoEscapeParamMask = allMask
-	}
-	if isReadOnlyNoEscapeDecl(f.Sym()) {
-		le.NoEscapeParamMask = allMask
-		le.ReadOnlyParamMask = allMask
-	}
-	// Mark non-pointer parameters as trivially non-escaping & read-only.
-	var nonPtrMask uint64
-	for i := range nParams {
-		if !sig.Param(i).HasPointers() {
-			nonPtrMask |= 1 << i
-		}
-	}
-	le.NoEscapeParamMask |= nonPtrMask
-	le.ReadOnlyParamMask |= nonPtrMask
-	if f.Policy()&PolicyUintptrEscapes != 0 {
-		le.NoEscapeParamMask = 0
-		le.ReadOnlyParamMask = 0
-	}
-	return le
-}
-
-func paramBitMask(n int) uint64 {
-	if n <= 0 {
-		return 0
-	}
-	if n >= 64 {
-		return ^uint64(0)
-	}
-	return (uint64(1) << n) - 1
-}
-
 type escapeProvenance struct {
 	paramOrigin     []uint64
 	envOrigin       []uint64
@@ -531,8 +490,12 @@ func collectEscapeSinks(
 					}
 					if !IsPureAddressCompareUintptr(f, vid, users) {
 						a := v.ArgID(0)
-						res.escapes |= ep.valParamOrigin(a)
-						res.envEscapes |= ep.valEnvOrigin(a)
+						if IsNoEscapeCallOnlyUintptr(p, f, vid, users) {
+							res.mutated |= ep.paramOrigin[a]
+						} else {
+							res.escapes |= ep.valParamOrigin(a)
+							res.envEscapes |= ep.valEnvOrigin(a)
+						}
 					}
 				}
 			case OpMakeIface, OpMakeClosure, OpChanSend, OpPanic:
@@ -541,19 +504,20 @@ func collectEscapeSinks(
 					res.escapes |= ep.valParamOrigin(a)
 					res.envEscapes |= ep.valEnvOrigin(a)
 				}
-			case OpIntrinsic:
-				name := v.SymName()
-				if isPureReadOnlyIntrinsic(name) || name == "unsafe.String" {
+			case OpIntrinsic, OpForeignCall:
+				if v.Op() == OpIntrinsic && (isPureReadOnlyIntrinsic(v.SymName()) || v.SymName() == "unsafe.String") {
 					break
 				}
+				noEsc := v.HasFlag(FlagNoEscape)
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
-					res.mutated |= ep.valParamOrigin(a)
-					res.escapes |= ep.valParamOrigin(a)
-					res.envEscapes |= ep.valEnvOrigin(a)
+					res.mutated |= ep.paramOrigin[a]
+					if !noEsc {
+						res.escapes |= ep.valParamOrigin(a)
+						res.envEscapes |= ep.valEnvOrigin(a)
+					}
 				}
-			case OpChanSelect, OpAtomic, OpLLVMIntrinsic,
-				OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall, OpGoSpawn, OpDeferPush:
+			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpCallIndirect, OpIfaceCall, OpPyCall, OpGoSpawn, OpDeferPush:
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
 					res.mutated |= ep.valParamOrigin(a)

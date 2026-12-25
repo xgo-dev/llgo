@@ -24,14 +24,16 @@ func rtStepGRunInitial(gp *g) {
 
 // rtStepGResume drives gp's coroutine $resume inside a DWARF EH catch boundary
 // so runtime.Goexit() raised after a resume unwinds all defers and terminates
-// only gp cleanly, returning coroDone.
+// only gp cleanly, leaving mp.scratchResumeStatus == coroDone.
+// Uses mp.scratchResumeStatus instead of a named return value so the defer
+// does not cause SSA to heap-allocate an unrooted return cell inside //go:nosplit.
 //
 //go:noinline
 //go:nosplit
-func rtStepGResume(resumePC uintptr, tls, frame unsafe.Pointer) (status int32) {
-	status = coroDone
+func rtStepGResume(mp *mState, resumePC uintptr, tls, frame unsafe.Pointer) {
+	mp.scratchResumeStatus = coroDone
 	defer ehCatchGoexit()
-	return rtCallResume(resumePC, tls, frame, nil)
+	mp.scratchResumeStatus = rtCallResume(resumePC, tls, frame, nil)
 }
 
 // rtCommitParkedG finalizes a suspended goroutine's transition after rtStepG
@@ -51,8 +53,8 @@ func rtCommitParkedG(gp *g) {
 		gp.parkState = gParkWaiting
 		return
 	}
+	gp.status = gWaiting
 	if rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting) {
-		gp.status = gWaiting
 		return
 	}
 	// Concurrent goready transitioned gParkParking -> gParkWoken while gp unwound.
@@ -121,7 +123,10 @@ func rtStepG(gp *g) {
 		}
 	} else if gp.rootFrame != nil {
 		hdr := (*coroFrameHeader)(gp.rootFrame)
-		status := rtStepGResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame)
+		prevStatus := mp.scratchResumeStatus
+		rtStepGResume(mp, hdr.resume, unsafe.Pointer(t), gp.rootFrame)
+		status := mp.scratchResumeStatus
+		mp.scratchResumeStatus = prevStatus
 		susp := t.suspFrame
 		t.suspFrame = nil
 		if gp.goexitForceKill {
@@ -301,6 +306,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		}
 	}
 	if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
+		rtAtomicFence()
 		nextDeadline = rtNextTimerDeadlineNs()
 		var delayNs int64 = -1
 		if nextDeadline > 0 {
@@ -341,6 +347,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 	seq := rtAtomicLoad32(&gMainM.parkFutex)
 	mp.activePanic = ehActivePanicPtr()
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtAtomicFence()
 	nextDeadline = rtNextTimerDeadlineNs()
 	var waitNs int64 = -1
 	if nextDeadline > 0 {
@@ -355,7 +362,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		rtAtomicLoad32(&rtNetpollOwner) != 0 || nextDeadline > 0 || rtPollWaiterCount() > 0
 	if waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
 		rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-		rtAtomicLoad32(&gcSTWRequested) == 0 {
+		rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 		osFutexWait(&gMainM.parkFutex, seq, waitNs)
 	}
 	rtExitIdleM(mp)
@@ -367,16 +374,23 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 }
 
 // rtMainWaitFlag drives the scheduler on M0 while waiting for *done != 0,
-// preventing premature deadlock checks while worker Ms are actively running.
+// anchoring done (an interior pointer into the heap-allocated waiter) on
+// mp.mainWaitRoot so STW GC never sweeps the waiter after a concurrent wakeup
+// unlinks it from its sync/chan/timer queue before M0 observes *done != 0.
 //
 //go:nosplit
 func rtMainWaitFlag(done *uint32) {
+	mp := rtCurrentM()
+	prev := mp.mainWaitRoot
+	mp.mainWaitRoot = unsafe.Pointer(done)
 	for rtAtomicLoad32(done) == 0 {
 		if !rtScheduleStepWait(true, done) && rtAtomicLoad32(done) == 0 {
+			mp.mainWaitRoot = prev
 			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 			osExit(2)
 		}
 	}
+	mp.mainWaitRoot = prev
 }
 
 // rtScheduleLoop drives all runnable goroutines, timers, and netpoll waiters

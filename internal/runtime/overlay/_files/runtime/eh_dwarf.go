@@ -145,6 +145,7 @@ func ehScanRoots() {
 //go:linkname unwindForcedUnwind C._Unwind_ForcedUnwind
 func unwindForcedUnwind(ex, stopFn, stopParam unsafe.Pointer) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname unwindBacktrace C._Unwind_Backtrace
 func unwindBacktrace(traceFn, traceArg unsafe.Pointer) int32

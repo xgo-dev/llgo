@@ -397,6 +397,8 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 	switch sym {
 	case "runtime.rtAtomicLoad32":
 		return emitLoad(e.I32T, lir.AtomicAcquire, false)
+	case "runtime.rtAtomicLoadSeq32":
+		return emitLoad(e.I32T, lir.AtomicSeqCst, false)
 	case "runtime.rtAtomicLoadRelaxed32":
 		return emitLoad(e.I32T, lir.AtomicMonotonic, false)
 	case "runtime.rtAtomicStore32":
