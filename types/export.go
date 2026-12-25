@@ -20,6 +20,9 @@ const (
 	exportVersion = uint64(4)
 )
 
+// ExportVersion returns the canonical L1 ExportData binary format version.
+func ExportVersion() uint64 { return exportVersion }
+
 const (
 	encTypeBasic uint8 = iota + 1
 	encTypePointer

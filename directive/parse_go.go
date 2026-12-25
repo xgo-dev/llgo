@@ -190,16 +190,20 @@ func parseGoDirective(
 				})
 			}
 		} else {
+			msg := "//go:embed is only allowed on package-level var declarations"
+			if inBody {
+				msg = "go:embed cannot apply to var inside func"
+			}
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0102",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  "//go:embed is only allowed on package-level var declarations",
+				Message:  msg,
 			})
 		}
 		add(d)
 
-	case "noinline", "noescape", "nosplit", "uintptrescapes":
+	case "noinline", "noescape", "nosplit", "uintptrescapes", "uintptrkeepalive":
 		var kind Kind
 		switch name {
 		case "noinline":
@@ -210,6 +214,8 @@ func parseGoDirective(
 			kind = KindGoNoSplit
 		case "uintptrescapes":
 			kind = KindGoUintptrEscapes
+		case "uintptrkeepalive":
+			kind = KindGoUintptrKeepAlive
 		}
 		d := Directive{
 			Kind:   kind,

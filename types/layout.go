@@ -335,19 +335,10 @@ func (s *targetSizes) hasHostLayoutFields(fields []*gotypes.Var) bool {
 }
 
 // structLayout computes Size, Align, HostLayout, and FieldOffsets for st in a single pass,
-// memoizing non-cyclic results in s.structMemo.
+// memoizing acyclic results in s.structMemo across recursive calls.
 func (s *targetSizes) structLayout(st *gotypes.Struct, seen map[gotypes.Type]bool, cyclic *bool) LayoutInfo {
 	if st == nil || st.NumFields() == 0 {
 		return LayoutInfo{Size: 0, Align: 1}
-	}
-	if len(seen) == 0 {
-		if v, ok := s.structMemo.Load(st); ok {
-			return v.(LayoutInfo)
-		}
-	}
-
-	if seen == nil {
-		seen = make(map[gotypes.Type]bool)
 	}
 	if seen[st] {
 		if cyclic != nil {
@@ -355,14 +346,18 @@ func (s *targetSizes) structLayout(st *gotypes.Struct, seen map[gotypes.Type]boo
 		}
 		return LayoutInfo{Size: 0, Align: 1}
 	}
+	if v, ok := s.structMemo.Load(st); ok {
+		return v.(LayoutInfo)
+	}
+
+	if seen == nil {
+		seen = make(map[gotypes.Type]bool)
+	}
 	seen[st] = true
 	defer delete(seen, st)
 
 	localCyclic := false
-	cPtr := cyclic
-	if cPtr == nil {
-		cPtr = &localCyclic
-	}
+	cPtr := &localCyclic
 
 	n := st.NumFields()
 	host := s.hasHostLayoutStruct(st)
@@ -424,7 +419,11 @@ func (s *targetSizes) structLayout(st *gotypes.Struct, seen map[gotypes.Type]boo
 		HostLayout:   host,
 		FieldOffsets: offsets,
 	}
-	if !*cPtr && len(seen) == 1 {
+	if localCyclic {
+		if cyclic != nil {
+			*cyclic = true
+		}
+	} else {
 		s.structMemo.Store(st, li)
 	}
 	return li
