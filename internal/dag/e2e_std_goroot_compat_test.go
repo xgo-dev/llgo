@@ -137,7 +137,52 @@ func testCallersAndMultiFlatten() string {
 	}
 	buf, err := io.ReadAll(mr)
 	stk := debug.Stack()
-	return fmt.Sprintf("depth_delta=%d multi=%q:%v has_stack=%t", d2-d1, string(buf), err, len(stk) > 0)
+
+	// Verify runtime.Stack strictly bounds writes to len(buf) even when cap(buf) >> len(buf).
+	rawBuf := make([]byte, 4096)
+	for i := range rawBuf {
+		rawBuf[i] = 0xAA
+	}
+	nShort := runtime.Stack(rawBuf[:4], false)
+	if nShort <= 0 || nShort > 4 {
+		panic(fmt.Sprintf("Stack(buf[:4]) returned %d, want 1..4", nShort))
+	}
+	for i := 4; i < len(rawBuf); i++ {
+		if rawBuf[i] != 0xAA {
+			panic(fmt.Sprintf("Stack wrote past len(buf) at index %d: got 0x%x", i, rawBuf[i]))
+		}
+	}
+	if runtime.Stack(nil, false) != 0 || runtime.Stack(rawBuf[:0], false) != 0 {
+		panic("Stack on zero-len buffer returned non-zero")
+	}
+
+	// Verify runtime.Stack reports the spawned goroutine's ID (not hardcoded "goroutine 1").
+	gStackCh := make(chan string, 1)
+	go func() {
+		b := make([]byte, 256)
+		n := runtime.Stack(b, false)
+		gStackCh <- string(b[:n])
+	}()
+	gStack := <-gStackCh
+	if !strings.HasPrefix(gStack, "goroutine ") || strings.HasPrefix(gStack, "goroutine 1 ") {
+		panic(fmt.Sprintf("spawned goroutine Stack header invalid: %q", gStack))
+	}
+
+	// Verify runtime.Caller returns valid PC + memoized FuncForPC and false on excessive skip.
+	cpc, _, _, cok := runtime.Caller(0)
+	if !cok || cpc == 0 {
+		panic(fmt.Sprintf("Caller(0) failed: pc=%x ok=%v", cpc, cok))
+	}
+	fn1 := runtime.FuncForPC(cpc)
+	fn2 := runtime.FuncForPC(cpc)
+	if fn1 == nil || fn1.Entry() == 0 || fn1 != fn2 {
+		panic(fmt.Sprintf("FuncForPC not memoized or empty: fn1=%v fn2=%v", fn1, fn2))
+	}
+	if badPC, _, _, badOK := runtime.Caller(10000); badOK || badPC != 0 {
+		panic(fmt.Sprintf("Caller(10000) = (%x, %v), want (0, false)", badPC, badOK))
+	}
+
+	return fmt.Sprintf("depth_delta=%d multi=%q:%v has_stack=%t short=%d", d2-d1, string(buf), err, len(stk) > 0, nShort)
 }
 
 func catchPanicMsg(fn func()) (msg string) {
@@ -166,10 +211,40 @@ func testLanguageEdgeCases() string {
 		sw = "good"
 	}
 
-	// NaN propagation in slices.Min/Max.
+	// NaN propagation and signed-zero semantics in builtin min/max (float64 & float32).
 	nan := math.NaN()
 	mn := slices.Min([]float64{1.0, nan, -2.0})
 	mx := slices.Max([]float64{-2.0, nan, 1.0})
+	pz64 := math.Copysign(0, 1)
+	nz64 := math.Copysign(0, -1)
+	pz32 := float32(pz64)
+	nz32 := float32(nz64)
+	nan32 := float32(nan)
+	inf64 := math.Inf(1)
+	ninf64 := math.Inf(-1)
+	szSummary := fmt.Sprintf("f64min=%t/%t/%t/%t f64max=%t/%t/%t/%t f32min=%t/%t f32max=%t/%t f64tri=%t/%t f64nan=%t/%t/%t f32nan=%t/%t f64inf=%v/%v",
+		math.Signbit(min(pz64, nz64)),
+		math.Signbit(min(nz64, pz64)),
+		math.Signbit(min(pz64, pz64)),
+		math.Signbit(min(nz64, nz64)),
+		math.Signbit(max(nz64, pz64)),
+		math.Signbit(max(pz64, nz64)),
+		math.Signbit(max(pz64, pz64)),
+		math.Signbit(max(nz64, nz64)),
+		math.Signbit(float64(min(pz32, nz32))),
+		math.Signbit(float64(min(nz32, pz32))),
+		math.Signbit(float64(max(nz32, pz32))),
+		math.Signbit(float64(max(pz32, nz32))),
+		math.Signbit(min(pz64, 5.0, nz64)),
+		math.Signbit(max(nz64, -5.0, pz64)),
+		math.IsNaN(min(nan, pz64, nz64)),
+		math.IsNaN(min(pz64, nz64, nan)),
+		math.IsNaN(max(nan, nz64, pz64)),
+		math.IsNaN(float64(min(pz32, nan32))),
+		math.IsNaN(float64(max(nan32, nz32))),
+		min(ninf64, inf64, pz64),
+		max(ninf64, inf64, nz64),
+	)
 
 	// Runtime checks: unsafe.Slice, slice->array, makechan, makeslice, panic(nil).
 	neg := -1
@@ -181,20 +256,22 @@ func testLanguageEdgeCases() string {
 	pChan := catchPanicMsg(func() { _ = make(chan int, neg) })
 	pSlice := catchPanicMsg(func() { _ = make([]int, 0, neg) })
 	var nilPanicOK bool
+	var nilPanicMsg string
 	func() {
 		defer func() {
 			var pne *runtime.PanicNilError
 			if r := recover(); r != nil {
 				if e, ok := r.(error); ok && errors.As(e, &pne) {
 					nilPanicOK = true
+					nilPanicMsg = pne.Error()
 				}
 			}
 		}()
 		panic(nil)
 	}()
 
-	return fmt.Sprintf("sh=%d sw=%s nan=%t/%t p1=%q p2=%q p3=%q p4=%q pnil=%t",
-		sh, sw, math.IsNaN(mn), math.IsNaN(mx), pUnsafe, pConv, pChan, pSlice, nilPanicOK)
+	return fmt.Sprintf("sh=%d sw=%s nan=%t/%t %s p1=%q p2=%q p3=%q p4=%q pnil=%t:%q",
+		sh, sw, math.IsNaN(mn), math.IsNaN(mx), szSummary, pUnsafe, pConv, pChan, pSlice, nilPanicOK, nilPanicMsg)
 }
 
 func main() {

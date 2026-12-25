@@ -562,20 +562,58 @@ func (fl *funcLowerer) lowerMinMax(isMin bool, call *ast.CallExpr) int {
 	resKind := fl.b.pkg.Type(resTID).Kind()
 	isFloat := resKind == TypeFloat32 || resKind == TypeFloat64
 	for _, argExpr := range call.Args[1:] {
+		pos := argExpr.Pos()
 		cand := fl.lowerExprAs(argExpr, resGoT)
-		cur := fl.emitLoad(resTID, accSlot.ptrVal, argExpr.Pos())
-		cond := fl.emit(irVal{op: cmpOp, typeID: boolTID, args: []int{cand, cur}, pos: argExpr.Pos(), slotID: -1})
-		if isFloat {
-			// Per Go spec, min/max propagate NaN whenever any floating-point argument is NaN.
-			candNaN := fl.emit(irVal{op: OpCmpNE, typeID: boolTID, args: []int{cand, cand}, pos: argExpr.Pos(), slotID: -1})
-			cond = fl.emit(irVal{op: OpOr, typeID: boolTID, args: []int{cond, candNaN}, pos: argExpr.Pos(), slotID: -1})
+		cur := fl.emitLoad(resTID, accSlot.ptrVal, pos)
+		cond := fl.emit(irVal{op: cmpOp, typeID: boolTID, args: []int{cand, cur}, pos: pos, slotID: -1})
+		if !isFloat {
+			thenBlk := fl.newBlock()
+			joinBlk := fl.newBlock()
+			fl.termIf(cond, thenBlk, joinBlk)
+
+			fl.curBlk = thenBlk
+			fl.emitStore(accSlot.ptrVal, cand, pos)
+			fl.termPlain(joinBlk)
+
+			fl.curBlk = joinBlk
+			continue
 		}
+		// Per Go spec:
+		//  1. NaN propagates whenever any floating-point argument is NaN.
+		//  2. Among signed zeros, min returns -0.0 if either is -0.0, and
+		//     max returns +0.0 if either is +0.0.
+		candNaN := fl.emit(irVal{op: OpCmpNE, typeID: boolTID, args: []int{cand, cand}, pos: pos, slotID: -1})
+		takeCand := fl.emit(irVal{op: OpOr, typeID: boolTID, args: []int{cond, candNaN}, pos: pos, slotID: -1})
 		thenBlk := fl.newBlock()
+		elseBlk := fl.newBlock()
+		zeroBlk := fl.newBlock()
 		joinBlk := fl.newBlock()
-		fl.termIf(cond, thenBlk, joinBlk)
+		fl.termIf(takeCand, thenBlk, elseBlk)
 
 		fl.curBlk = thenBlk
-		fl.emitStore(accSlot.ptrVal, cand, argExpr.Pos())
+		fl.emitStore(accSlot.ptrVal, cand, pos)
+		fl.termPlain(joinBlk)
+
+		fl.curBlk = elseBlk
+		zero := fl.emit(irVal{op: OpConstFloat, typeID: resTID, auxInt: 0, pos: pos, slotID: -1})
+		curZero := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{cur, zero}, pos: pos, slotID: -1})
+		candZero := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{cand, zero}, pos: pos, slotID: -1})
+		bothZero := fl.emit(irVal{op: OpAnd, typeID: boolTID, args: []int{curZero, candZero}, pos: pos, slotID: -1})
+		fl.termIf(bothZero, zeroBlk, joinBlk)
+
+		fl.curBlk = zeroBlk
+		var signedZero int
+		if isMin {
+			// IEEE-754: (-cur) - cand yields -0.0 iff cur==+0.0 && cand==+0.0,
+			// else +0.0; negating yields +0.0 iff both are +0.0, else -0.0.
+			negCur := fl.emit(irVal{op: OpNeg, typeID: resTID, args: []int{cur}, pos: pos, slotID: -1})
+			diff := fl.emit(irVal{op: OpSub, typeID: resTID, args: []int{negCur, cand}, pos: pos, slotID: -1})
+			signedZero = fl.emit(irVal{op: OpNeg, typeID: resTID, args: []int{diff}, pos: pos, slotID: -1})
+		} else {
+			// IEEE-754: cur + cand yields -0.0 iff both are -0.0, else +0.0.
+			signedZero = fl.emit(irVal{op: OpAdd, typeID: resTID, args: []int{cur, cand}, pos: pos, slotID: -1})
+		}
+		fl.emitStore(accSlot.ptrVal, signedZero, pos)
 		fl.termPlain(joinBlk)
 
 		fl.curBlk = joinBlk

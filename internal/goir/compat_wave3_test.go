@@ -315,4 +315,52 @@ func UseMultiLocal(a int, b string) (int, string) {
 			t.Fatalf("expected 4 distinct instantiated holder structs (2 per instantiation), got %d", holderCount)
 		}
 	})
+
+	t.Run("FloatMinMaxSignedZeroAndNaN", func(t *testing.T) {
+		src := `package minmaxf
+
+func MinF64(a, b float64) float64 { return min(a, b) }
+func MaxF64(a, b float64) float64 { return max(a, b) }
+func MinF32(a, b float32) float32 { return min(a, b) }
+func MaxF32(a, b float32) float32 { return max(a, b) }
+`
+		pkg := buildCompatTestPkg(t, "example.com/minmaxf", "go1.24", src)
+		for _, tc := range []struct {
+			sym    string
+			isMin  bool
+			wantOp goir.Op
+		}{
+			{"example.com/minmaxf.MinF64", true, goir.OpSub},
+			{"example.com/minmaxf.MaxF64", false, goir.OpAdd},
+			{"example.com/minmaxf.MinF32", true, goir.OpSub},
+			{"example.com/minmaxf.MaxF32", false, goir.OpAdd},
+		} {
+			fn := pkg.Func(tc.sym)
+			if !fn.IsDefined() {
+				t.Fatalf("missing %s", tc.sym)
+			}
+			var hasNaNCheck, hasZeroCmp, hasSignedZeroOp, hasNeg bool
+			for bi := range fn.NumBlocks() {
+				b := fn.BlockAt(bi)
+				for vi := range b.NumValues() {
+					op := b.Value(vi).Op()
+					switch op {
+					case goir.OpCmpNE:
+						hasNaNCheck = true
+					case goir.OpCmpEQ:
+						hasZeroCmp = true
+					case goir.OpNeg:
+						hasNeg = true
+					}
+					if op == tc.wantOp {
+						hasSignedZeroOp = true
+					}
+				}
+			}
+			if !hasNaNCheck || !hasZeroCmp || !hasSignedZeroOp || (tc.isMin && !hasNeg) {
+				t.Fatalf("%s missing float min/max semantics: nan=%v zeroCmp=%v signedZeroOp(%s)=%v neg=%v\n%s",
+					tc.sym, hasNaNCheck, hasZeroCmp, tc.wantOp, hasSignedZeroOp, hasNeg, fn.String())
+			}
+		}
+	})
 }

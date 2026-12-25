@@ -82,33 +82,34 @@ func BuildPackage(
 	}
 
 	b := &pkgBuilder{
-		cfg:              cfg,
-		tpkg:             tpkg,
-		rawPkg:           tpkg.GoPackage(),
-		fset:             fset,
-		files:            files,
-		dirs:             dirs,
-		info:             info,
-		pkg:              pkg,
-		symCache:         make(map[string]SymID),
-		funcDecls:        make(map[*gotypes.Func]*ast.FuncDecl),
-		funcPolicy:       make(map[*gotypes.Func]FuncPolicy),
-		varExprs:         make(map[*gotypes.Var]ast.Expr),
-		staticInitVars:   make(map[*gotypes.Var]bool),
-		funcSyms:         make(map[*gotypes.Func]string),
-		globalSyms:       make(map[*gotypes.Var]string),
-		instQueued:       make(map[string]bool),
-		thunkEmitted:     make(map[string]bool),
-		boxedConcrete:    make(map[TypeID]gotypes.Type),
-		boxedTargets:     make(map[boxedPair]struct{}),
-		globalInitRefs:   make(map[string][]string),
-		maxInlineCost:    cfg.MaxInlineCost,
-		genericDecls:     make(map[*gotypes.Func]*ast.FuncDecl),
-		extGenericUnits:  make(map[string]*extGenericUnit),
-		extGenericFailed: make(map[string]bool),
-		localNamedScope:  make(map[*gotypes.TypeName]string),
-		localSubstNamed:  make(map[localSubstKey]*gotypes.Named),
-		fileByTokFile:    make(map[*token.File]*ast.File, len(files)),
+		cfg:               cfg,
+		tpkg:              tpkg,
+		rawPkg:            tpkg.GoPackage(),
+		fset:              fset,
+		files:             files,
+		dirs:              dirs,
+		info:              info,
+		pkg:               pkg,
+		symCache:          make(map[string]SymID),
+		funcDecls:         make(map[*gotypes.Func]*ast.FuncDecl),
+		funcPolicy:        make(map[*gotypes.Func]FuncPolicy),
+		varExprs:          make(map[*gotypes.Var]ast.Expr),
+		staticInitVars:    make(map[*gotypes.Var]bool),
+		funcSyms:          make(map[*gotypes.Func]string),
+		globalSyms:        make(map[*gotypes.Var]string),
+		instQueued:        make(map[string]bool),
+		thunkEmitted:      make(map[string]bool),
+		boxedConcrete:     make(map[TypeID]gotypes.Type),
+		boxedTargets:      make(map[boxedPair]struct{}),
+		globalInitRefs:    make(map[string][]string),
+		maxInlineCost:     cfg.MaxInlineCost,
+		genericDecls:      make(map[*gotypes.Func]*ast.FuncDecl),
+		extGenericUnits:   make(map[string]*extGenericUnit),
+		extGenericFailed:  make(map[string]bool),
+		localNamedScope:   make(map[*gotypes.TypeName]string),
+		localSubstNamed:   make(map[localSubstKey]*gotypes.Named),
+		indexedLocalTypes: make(map[*ast.BlockStmt]bool),
+		fileByTokFile:     make(map[*token.File]*ast.File, len(files)),
 	}
 	for _, f := range files {
 		if f != nil && f.Pos().IsValid() {
@@ -206,11 +207,13 @@ type pkgBuilder struct {
 	thunkEmitted map[string]bool
 
 	// Local named types declared inside functions (keyed to enclosing function symbol).
-	localNamedScope map[*gotypes.TypeName]string
-	localSubstNamed map[localSubstKey]*gotypes.Named
-	fileByTokFile   map[*token.File]*ast.File
-	selectCaseTID   TypeID
-	mapIterBufTID   TypeID
+	localNamedScope   map[*gotypes.TypeName]string
+	localSubstNamed   map[localSubstKey]*gotypes.Named
+	indexedLocalTypes map[*ast.BlockStmt]bool
+	localTypeInspects int
+	fileByTokFile     map[*token.File]*ast.File
+	selectCaseTID     TypeID
+	mapIterBufTID     TypeID
 
 	// Summary tracking collected during AST->GoIR lowering.
 	boxedConcrete  map[TypeID]gotypes.Type
@@ -444,9 +447,10 @@ func (b *pkgBuilder) indexDeclarations() {
 }
 
 func (b *pkgBuilder) indexLocalNamedTypes(body *ast.BlockStmt, funcSym string) {
-	if body == nil {
+	if body == nil || b.indexedLocalTypes[body] {
 		return
 	}
+	b.indexedLocalTypes[body] = true
 	b.indexLocalNamedTypesNode(body, funcSym, make(map[string]int))
 }
 
@@ -454,7 +458,12 @@ func (b *pkgBuilder) indexLocalNamedTypesNode(root ast.Node, funcSym string, see
 	if root == nil {
 		return
 	}
+	b.localTypeInspects++
 	ast.Inspect(root, func(n ast.Node) bool {
+		if fl, ok := n.(*ast.FuncLit); ok && fl.Body != nil {
+			b.indexedLocalTypes[fl.Body] = true
+			return true
+		}
 		ts, ok := n.(*ast.TypeSpec)
 		if !ok || ts.Name == nil || ts.Assign.IsValid() {
 			return true

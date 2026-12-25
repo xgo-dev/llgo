@@ -19,6 +19,16 @@ func isMajorVersionSegment(s string) bool {
 	return true
 }
 
+// shortPkgName derives the short package qualifier from a canonical import path
+// by taking its last non-version segment (handling both /vN and .vN major
+// version suffixes).
+//
+// Stage 6 reflectdata operates solely on frozen goir.Type descriptors, which
+// carry canonical import-path-qualified names and MethodDesc.PkgPath rather
+// than go/types.Package.Name(). When a package's declared package name differs
+// from its import path directory (e.g. `package api` in `.../handlers`), Go's
+// reflect.Type.String prints `api.T` whereas this helper approximates it using
+// the import path's last segment (`handlers.T`).
 func shortPkgName(pkgPath string) string {
 	if pkgPath == "" {
 		return ""
