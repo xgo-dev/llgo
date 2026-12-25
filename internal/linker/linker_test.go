@@ -393,17 +393,30 @@ func TestLinkHostEndToEnd(t *testing.T) {
 		if err := os.WriteFile(cPath, []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command(ccPath, "-c", cPath, "-o", oPath).CombinedOutput(); err != nil {
+		args := []string{"-c"}
+		if runtime.GOOS == "windows" {
+			args = append(args, "-O2", "-fno-stack-protector")
+		}
+		args = append(args, cPath, "-o", oPath)
+		if out, err := exec.Command(ccPath, args...).CombinedOutput(); err != nil {
 			t.Fatalf("compile %s: %v\n%s", cPath, err, out)
 		}
 		return oPath
 	}
 
-	obj42 := compileObj("ret42", "int main(void) { return 42; }\n")
-	obj7 := compileObj("ret7", "int main(void) { return 7; }\n")
+	entrySrc := func(code int) string {
+		if runtime.GOOS == "windows" {
+			return fmt.Sprintf("int llgo_win_entry(void) { return %d; }\n", code)
+		}
+		return fmt.Sprintf("int main(void) { return %d; }\n", code)
+	}
+	obj42 := compileObj("ret42", entrySrc(42))
+	obj7 := compileObj("ret7", entrySrc(7))
 
 	hostTarget := &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
 	hostTools := &toolchain.NativeToolchain{Clang: ccPath}
+	var noDefaultLibs bool
+	var extraFlags []string
 	if runtime.GOOS == "linux" {
 		if _, err := exec.LookPath("ld.lld"); err != nil {
 			hostTools.Linker = "bfd"
@@ -413,6 +426,12 @@ func TestLinkHostEndToEnd(t *testing.T) {
 		if _, err := exec.LookPath("lld-link"); err != nil {
 			t.Skip("lld-link not available on Windows host")
 		}
+		entrySym := "llgo_win_entry"
+		if runtime.GOARCH == "386" {
+			entrySym = "_llgo_win_entry"
+		}
+		noDefaultLibs = true
+		extraFlags = []string{"/SUBSYSTEM:CONSOLE", "/ENTRY:" + entrySym, "/NODEFAULTLIB"}
 	}
 
 	outBin := filepath.Join(dir, "app")
@@ -422,6 +441,7 @@ func TestLinkHostEndToEnd(t *testing.T) {
 
 	res1, err := Link(context.Background(), Config{
 		Target: hostTarget, Tools: hostTools, Output: outBin, Inputs: []Input{{Path: obj42}},
+		NoDefaultLibs: noDefaultLibs, ExtraFlags: extraFlags,
 	})
 	if err != nil {
 		t.Fatalf("Link(42): %v", err)
@@ -436,6 +456,7 @@ func TestLinkHostEndToEnd(t *testing.T) {
 	// Atomic replacement updates existing binary cleanly.
 	res2, err := Link(context.Background(), Config{
 		Target: hostTarget, Tools: hostTools, Output: outBin, Inputs: []Input{{Path: obj7}},
+		NoDefaultLibs: noDefaultLibs, ExtraFlags: extraFlags,
 	})
 	if err != nil {
 		t.Fatalf("Link(7) atomic replace: %v", err)
@@ -447,6 +468,7 @@ func TestLinkHostEndToEnd(t *testing.T) {
 	// Failed link preserves existing output and cleans up temporary directory.
 	if _, err := Link(context.Background(), Config{
 		Target: hostTarget, Tools: hostTools, Output: outBin, Inputs: []Input{{Path: filepath.Join(dir, "nonexistent.o")}},
+		NoDefaultLibs: noDefaultLibs, ExtraFlags: extraFlags,
 	}); err == nil {
 		t.Fatal("expected Link failure on missing object")
 	}
@@ -480,7 +502,11 @@ func TestLinkHostEndToEnd(t *testing.T) {
 	}
 
 	// BuildModeCArchive + pure-Go InspectArchiveMembers round-trip.
-	if _, err := exec.LookPath("ar"); err == nil {
+	archiverTool := "ar"
+	if runtime.GOOS == "windows" {
+		archiverTool = "llvm-ar"
+	}
+	if _, err := exec.LookPath(archiverTool); err == nil {
 		longObj := compileObj("long_member_name_for_archive_check", "int helper(void) { return 1; }\n")
 		arOut := filepath.Join(dir, "libtest.a")
 		if _, err := Link(context.Background(), Config{

@@ -1,6 +1,7 @@
 package dag_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,7 @@ func TestHTTPJSONCheckFixture(t *testing.T) {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	workFile := filepath.Join(t.TempDir(), "go.work")
-	if err := os.WriteFile(workFile, []byte("go 1.24\n\nuse "+repoRoot+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(workFile, []byte(fmt.Sprintf("go 1.24\n\nuse %q\n", filepath.ToSlash(repoRoot))), 0o644); err != nil {
 		t.Fatalf("write ambient go.work: %v", err)
 	}
 	t.Setenv("GOWORK", workFile)
@@ -60,7 +61,7 @@ func TestHTTPJSONCheckFixture(t *testing.T) {
 		if err != nil {
 			t.Fatalf("go run fixture failed: %v\n%s", err, out)
 		}
-		return strings.TrimSpace(string(out))
+		return strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n")
 	}
 
 	out1 := runInPlace(src1)
@@ -103,6 +104,9 @@ func TestLDFlagsXStockGoBaseline(t *testing.T) {
 	buildAndRun := func(val string) string {
 		t.Helper()
 		binPath := filepath.Join(t.TempDir(), "xcheck")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
 		buildCmd := exec.Command("go", "build", "-ldflags", "-X example.com/xcheck/dep.Version="+val, "-o", binPath, ".")
 		buildCmd.Dir = dir
 		buildCmd.Env = append(os.Environ(), "GOWORK=off", "GOCACHE="+cacheDir)
@@ -113,7 +117,7 @@ func TestLDFlagsXStockGoBaseline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("run binary (%s) failed: %v\n%s", val, err, runOut)
 		}
-		return strings.TrimSpace(string(runOut))
+		return strings.ReplaceAll(strings.TrimSpace(string(runOut)), "\r\n", "\n")
 	}
 
 	for _, want := range []string{"A", "B", "A"} {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,6 +88,11 @@ func New(cfg Config) (*Backend, error) {
 	return b, nil
 }
 
+// probeWellKnownWindowsClang controls whether discoverClang falls back to
+// well-known Windows LLVM installation directories when clang is absent from
+// PATH. Tests may temporarily disable it via SetProbeWellKnownWindowsClangForTest.
+var probeWellKnownWindowsClang = true
+
 func discoverClang(explicit string) (string, error) {
 	if explicit != "" {
 		resolved, err := exec.LookPath(explicit)
@@ -105,7 +111,61 @@ func discoverClang(explicit string) (string, error) {
 	if resolved, err := exec.LookPath("clang"); err == nil {
 		return resolved, nil
 	}
+	if runtime.GOOS == "windows" && probeWellKnownWindowsClang {
+		for _, cand := range wellKnownWindowsClangPaths(os.Getenv) {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand, nil
+			}
+		}
+	}
 	return "", nil
+}
+
+func wellKnownWindowsClangPaths(getenv func(string) string) []string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	joinWin := func(elems ...string) string {
+		parts := make([]string, 0, len(elems))
+		for i, e := range elems {
+			e = strings.ReplaceAll(e, "/", `\`)
+			if i == 0 {
+				e = strings.TrimRight(e, `\`)
+			} else {
+				e = strings.Trim(e, `\`)
+			}
+			if e != "" {
+				parts = append(parts, e)
+			}
+		}
+		return strings.Join(parts, `\`)
+	}
+	var out []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	pf := strings.TrimSpace(getenv("ProgramFiles"))
+	if pf == "" {
+		pf = `C:\Program Files`
+	}
+	add(joinWin(pf, "LLVM", "bin", "clang.exe"))
+	if pf86 := strings.TrimSpace(getenv("ProgramFiles(x86)")); pf86 != "" {
+		add(joinWin(pf86, "LLVM", "bin", "clang.exe"))
+	}
+	if home := strings.TrimSpace(getenv("USERPROFILE")); home != "" {
+		add(joinWin(home, "scoop", "apps", "llvm", "current", "bin", "clang.exe"))
+		add(joinWin(home, "scoop", "shims", "clang.exe"))
+	}
+	if pd := strings.TrimSpace(getenv("ProgramData")); pd != "" {
+		add(joinWin(pd, "chocolatey", "bin", "clang.exe"))
+	}
+	if msys := strings.TrimSpace(getenv("MSYS2_ROOT")); msys != "" {
+		add(joinWin(msys, "clang64", "bin", "clang.exe"))
+		add(joinWin(msys, "clangarm64", "bin", "clang.exe"))
+	}
+	return out
 }
 
 func parseClangMajorVersion(verLine string) (major int, isApple bool) {

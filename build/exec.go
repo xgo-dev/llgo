@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -24,15 +25,28 @@ func ExecDriver(llgoBin string) Driver {
 }
 
 func (d *execDriver) resolveBin() (string, error) {
-	bin := d.llgoBin
+	return resolveBinForOS(runtime.GOOS, d.llgoBin)
+}
+
+func resolveBinForOS(goos, bin string) (string, error) {
 	if bin == "" {
 		bin = "llgo"
 	}
-	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
-		if _, err := os.Stat(bin); err != nil {
-			return "", fmt.Errorf("build: llgo binary %q: %w", bin, err)
+	if filepath.IsAbs(bin) || strings.ContainsAny(bin, `/\`) {
+		st, err := os.Stat(bin)
+		if err == nil {
+			if !st.IsDir() {
+				return bin, nil
+			}
+			err = fmt.Errorf("%q is a directory", bin)
 		}
-		return bin, nil
+		if goos == "windows" && !strings.HasSuffix(strings.ToLower(bin), ".exe") {
+			withExe := bin + ".exe"
+			if st2, err2 := os.Stat(withExe); err2 == nil && !st2.IsDir() {
+				return withExe, nil
+			}
+		}
+		return "", fmt.Errorf("build: llgo binary %q not usable: %w", bin, err)
 	}
 	resolved, err := exec.LookPath(bin)
 	if err != nil {
@@ -227,14 +241,22 @@ func buildExecEnv(cfg Config) []string {
 }
 
 func setEnvVar(env []string, key, val string) []string {
-	prefix := key + "="
+	return setEnvVarForOS(runtime.GOOS, env, key, val)
+}
+
+func setEnvVarForOS(goos string, env []string, key, val string) []string {
+	fold := goos == "windows"
 	for i, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
-			env[i] = prefix + val
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if (fold && strings.EqualFold(k, key)) || (!fold && k == key) {
+			env[i] = key + "=" + val
 			return env
 		}
 	}
-	return append(env, prefix+val)
+	return append(env, key+"="+val)
 }
 
 func (d *execDriver) Build(ctx context.Context, cfg Config, patterns ...string) (*Result, error) {

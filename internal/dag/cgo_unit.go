@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -539,6 +540,13 @@ func resolveClangFromConfig(configured string, native *toolchain.NativeToolchain
 	}
 	if p, err := exec.LookPath("clang"); err == nil {
 		return p, nil
+	}
+	if runtime.GOOS == "windows" {
+		for _, cand := range toolchain.WellKnownWindowsLLVMPaths("clang", os.Getenv) {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, nil
+			}
+		}
 	}
 	return "", errors.New("dag: clang executable not found on PATH")
 }

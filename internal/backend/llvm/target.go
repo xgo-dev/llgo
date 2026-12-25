@@ -95,11 +95,11 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 	}
 
 	rt.isBigEndian = strings.HasPrefix(rt.dataLayout, "E-")
-	if rt.isCOFF && strings.Contains(lt, "msvc") {
-		rt.defaultPersonality = "__C_specific_handler"
-	} else {
-		rt.defaultPersonality = "__gxx_personality_v0"
-	}
+	// The emitter lowers EH using Itanium landingpad/resume instructions rather
+	// than WinEH funclet pads (catchswitch/cleanuppad). Pairing landingpad with
+	// MSVC's __C_specific_handler crashes LLVM SelectionDAGISel at -O0 on
+	// Windows targets, so keep the matching Itanium personality as the default.
+	rt.defaultPersonality = "__gxx_personality_v0"
 
 	return rt, nil
 }
