@@ -1,7 +1,9 @@
 package reflectdata
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -313,6 +315,49 @@ func (b *typeDescBuilder) finishWithLinkage(sym string, linkage lir.Linkage, vis
 	})
 }
 
+func (e *emitter) internGCData(bitmap []byte) string {
+	if len(bitmap) == 0 {
+		return ""
+	}
+	var sym string
+	if len(bitmap) <= 16 {
+		sym = "rtti.gcdata." + hex.EncodeToString(bitmap)
+	} else {
+		sum := sha256.Sum256(bitmap)
+		sym = "rtti.gcdata.sha." + hex.EncodeToString(sum[:12])
+	}
+	if !e.seenGlobals[sym] {
+		e.addGlobalIfNew(lir.Global{
+			Sym:         sym,
+			TypeID:      e.cgu.AddArrayType(e.i8T, int64(len(bitmap))),
+			Linkage:     lir.LinkOnceODR,
+			Vis:         lir.VisHidden,
+			Const:       true,
+			UnnamedAddr: true,
+			Align:       1,
+			Data:        bitmap,
+		})
+	}
+	return sym
+}
+
+// isTypeReflectObservable reports whether t's descriptor metadata (concrete
+// methods, PtrToThis, ArrayType.Slice) can be observed by reflect under
+// closed-world typelinks mode. When SkipTypelinks is true, SliceHash does not
+// key on TypelinkVisible, so this conservatively returns true for cache soundness.
+func (e *emitter) isTypeReflectObservable(t goir.Type) bool {
+	if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil {
+		return true
+	}
+	if !t.Valid() {
+		return false
+	}
+	if e.isLeafOrSummaryVisible(t) {
+		return true
+	}
+	return t.Kind() == goir.TypePointer && e.isLeafOrSummaryVisible(t.Elem())
+}
+
 func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.ensureTypes()
 	desc := e.typeDesc(t)
@@ -339,11 +384,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		nBytes := max(((ptrData+ws-1)/ws+7)/8, 1)
 		bitmap := make([]byte, nBytes)
 		e.markGCBitmap(t, 0, bitmap)
-		gcDataSym = sym + "$gcdata"
-		e.addGlobalIfNew(lir.Global{
-			Sym: gcDataSym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(bitmap))),
-			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: bitmap,
-		})
+		gcDataSym = e.internGCData(bitmap)
 	}
 
 	var eqValSym string
@@ -363,8 +404,10 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		tflag |= tflagDirectIface
 	}
 
+	typeObservable := e.isTypeReflectObservable(t)
+	keepMethods := typeObservable || (t.Name() == "" && t.Kind() != goir.TypePointer && !e.shouldDropStructFields(t))
 	var methods []concreteMethod
-	if t.Kind() != goir.TypeInterface {
+	if t.Kind() != goir.TypeInterface && keepMethods {
 		if !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata {
 			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
 				methods = ms
@@ -403,12 +446,16 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		fixedEnd += int64(len(methods)) * 16 // sizeof(abi.Method)
 	}
 
-	isAuthoritativeMethods := e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
+	isAuthoritativeMethods := typeObservable && e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
 		len(methods) > 0 && typeDeclPkgPath(t) == e.pkg.PkgPath()
 	var ptrToThisSym string
 	if pt, ok := e.ptrToType[t.ID()]; ok {
-		ptrToThisSym = e.typeSym(pt)
-	} else if t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface &&
+		if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
+			e.isLeafOrSummaryVisible(pt) ||
+			(len(e.concreteMethodsFor(pt)) > 0 && e.isLeafOrSummaryVisible(t)) {
+			ptrToThisSym = e.typeSym(pt)
+		}
+	} else if typeObservable && t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface &&
 		(isAuthoritativeMethods || !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata) {
 		var ptrMethods []concreteMethod
 		if mk := typeMethodSetKey(t); mk != "" {
@@ -444,11 +491,15 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	case goir.TypeArray:
 		elem := t.Elem()
 		b.putPtr(cs, e.typeSym(elem))
+		arrTypelink := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)
 		var sliceSym string
 		if st, ok := e.sliceToElem[elem.ID()]; ok {
 			sliceSym = e.typeSym(st)
+			if arrTypelink && !e.opts.SkipTypelinks {
+				e.recordEmittedTypeSym(sliceSym, formatGoTypeString(st, nil))
+			}
 		} else if isDataType(elem) {
-			sliceSym = e.emitSyntheticSliceType(elem)
+			sliceSym = e.emitSyntheticSliceType(elem, arrTypelink)
 		}
 		b.putPtr(cs+ws, sliceSym)
 		e.putWord(b.buf[cs+2*ws:cs+3*ws], uint64(t.ArrayLen()))
@@ -503,7 +554,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
 	if hasUncommon {
-		e.writeUncommonMethods(b, t, declPkgPath, methods, uncommonOff, methodsOff)
+		e.writeUncommonMethods(b, t, declPkgPath, methods, uncommonOff, methodsOff, typeObservable)
 	}
 	b.writePtrToThis(ptrToThisSym)
 	linkage := lir.LinkOnceODR
@@ -518,7 +569,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	return nil
 }
 
-func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64) {
+func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64, ownerVisible bool) {
 	if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
 		pkgPath = methods[0].pkgPath
 	}
@@ -541,7 +592,9 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 	for i, m := range methods {
 		mOff := methodsOff + int64(i)*16
 		nameOff := b.addNameOff(m.name, "", isExportedName(m.name), false)
-		mtypSym := e.ensureMethodMtypDescriptor(m.sig)
+		recordMtyp := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
+			(!e.opts.PruneMethodTables && ownerVisible && isExportedName(m.name))
+		mtypSym := e.ensureMethodMtypDescriptor(m.sig, recordMtyp)
 		mtypOff := b.addIndirOff(mtypSym)
 		var ifnOff, tfnOff int32
 		if e.isCallableUncommonMethod(m) {

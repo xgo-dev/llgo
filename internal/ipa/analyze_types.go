@@ -121,8 +121,11 @@ func (a *analyzeState) analyzeTypeDomain() {
 		}
 		if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
 			ptrKey := "*" + tk
-			if len(methodEdgesByRecv[ptrKey]) > 0 || len(typeChildren[ptrKey]) > 0 {
-				enqueue(ptrKey)
+			for _, edge := range methodEdgesByRecv[ptrKey] {
+				if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+					enqueue(ptrKey)
+					break
+				}
 			}
 		}
 	}

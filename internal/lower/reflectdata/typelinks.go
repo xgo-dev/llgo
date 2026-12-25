@@ -56,9 +56,38 @@ func isTypelinkCompositeKind(t goir.Type) bool {
 	}
 }
 
+// inSummaryTypeChildren reports whether composite key tk is indexed as a parent
+// key in pkg's RawSummary.TypeChildren (guaranteed to be hashed by SliceHash).
+// Standalone unit tests without an attached RawSummary return true.
+func (e *emitter) inSummaryTypeChildren(tk string) bool {
+	if e.summary == nil {
+		return true
+	}
+	_, ok := e.summary.TypeChildren[tk]
+	return ok
+}
+
+// isLeafOrSummaryVisible queries TypelinkVisible only on keys guaranteed to be
+// hashed by ProgramFacts.ComputeSliceHash (basic types, empty interface,
+// TypelinkLeafTypes, and RawSummary.TypeChildren keys).
+func (e *emitter) isLeafOrSummaryVisible(t goir.Type) bool {
+	if !isDataType(t) {
+		return false
+	}
+	if e.opts.TypelinkVisible == nil {
+		return true
+	}
+	tk := e.typeDesc(t)
+	if !isTypelinkCompositeKind(t) {
+		return e.opts.TypelinkVisible(tk)
+	}
+	return e.inSummaryTypeChildren(tk) && e.opts.TypelinkVisible(tk)
+}
+
 // isReflectConstructible reports whether t can be obtained or dynamically
-// constructed by reflect (either directly in the reflect-visible closure, or
-// an unnamed composite whose component types are all reflect-constructible).
+// constructed by reflect from reflect-visible leaf types. It queries
+// TypelinkVisible strictly on leaf (non-composite) types so SliceHash soundness
+// holds even for local OpTypeAssert composites absent from TypeChildren.
 func (e *emitter) isReflectConstructible(t goir.Type, active map[goir.TypeID]bool) bool {
 	if !isDataType(t) {
 		return false
@@ -66,11 +95,8 @@ func (e *emitter) isReflectConstructible(t goir.Type, active map[goir.TypeID]boo
 	if e.opts.TypelinkVisible == nil {
 		return true
 	}
-	if e.opts.TypelinkVisible(e.typeDesc(t)) {
-		return true
-	}
 	if !isTypelinkCompositeKind(t) {
-		return false
+		return e.opts.TypelinkVisible(e.typeDesc(t))
 	}
 	if active[t.ID()] {
 		return false
@@ -110,6 +136,17 @@ func (e *emitter) isReflectConstructible(t goir.Type, active map[goir.TypeID]boo
 	}
 }
 
+func isZeroChildUnnamedComposite(t goir.Type) bool {
+	switch t.Kind() {
+	case goir.TypeFunc:
+		return t.NumParams() == 0 && t.NumResults() == 0
+	case goir.TypeStruct:
+		return t.NumFields() == 0
+	default:
+		return false
+	}
+}
+
 func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 	if e.opts.SkipTypelinks || sym == "" {
 		return
@@ -121,7 +158,15 @@ func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 	if !isTypelinkCompositeKind(t) {
 		return
 	}
-	if e.isReflectConstructible(t, nil) {
+	if e.opts.TypelinkVisible == nil || isZeroChildUnnamedComposite(t) {
+		e.recordEmittedTypeSym(sym, str)
+		return
+	}
+	if e.isLeafOrSummaryVisible(t) {
+		e.recordEmittedTypeSym(sym, str)
+		return
+	}
+	if t.Kind() == goir.TypePointer && len(e.concreteMethodsFor(t)) > 0 && e.isLeafOrSummaryVisible(t.Elem()) {
 		e.recordEmittedTypeSym(sym, str)
 	}
 }
@@ -130,28 +175,73 @@ func (e *emitter) recordSyntheticElemTypelink(elem goir.Type, sym, str string) {
 	if e.opts.SkipTypelinks || sym == "" {
 		return
 	}
-	if e.opts.OpenWorldTypelinks || e.isReflectConstructible(elem, nil) {
+	if e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem) {
 		e.recordEmittedTypeSym(sym, str)
 	}
 }
 
-func (e *emitter) recordSyntheticFuncTypelink(params, results []goir.Type, sym, str string) {
-	if e.opts.SkipTypelinks || sym == "" {
+// recordLocalTypeAssertTypelinks scans defined functions in pkg for both
+// comma-ok and non-comma-ok OpTypeAssert targets and registers any unnamed
+// composite target (and its structural composite children) constructible from
+// reflect-visible types so reflect.{Slice,Array,Map,Chan,Func,Struct}Of and
+// PointerTo always match compiled OpTypeAssert descriptors.
+func (e *emitter) recordLocalTypeAssertTypelinks() {
+	if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil {
 		return
 	}
-	if !e.opts.OpenWorldTypelinks && e.opts.TypelinkVisible != nil {
-		for _, pt := range params {
-			if !e.isReflectConstructible(pt, nil) {
-				return
-			}
+	localAsserts := make(map[goir.TypeID]bool)
+	var mark func(t goir.Type)
+	mark = func(t goir.Type) {
+		if !isDataType(t) || localAsserts[t.ID()] {
+			return
 		}
-		for _, rt := range results {
-			if !e.isReflectConstructible(rt, nil) {
-				return
+		localAsserts[t.ID()] = true
+		switch t.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
+			mark(t.Elem())
+		case goir.TypeMap:
+			mark(t.Key())
+			mark(t.Elem())
+		case goir.TypeStruct:
+			for i := range t.NumFields() {
+				mark(t.FieldType(i))
+			}
+		case goir.TypeInterface:
+			for i := range t.NumMethods() {
+				mark(t.MethodSig(i))
+			}
+		case goir.TypeFunc:
+			for i := range t.NumParams() {
+				mark(t.Param(i))
+			}
+			for i := range t.NumResults() {
+				mark(t.Result(i))
 			}
 		}
 	}
-	e.recordEmittedTypeSym(sym, str)
+	for fi := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				if v.Op() == goir.OpTypeAssert && v.AuxType() != 0 && uint64(v.AuxType()) < uint64(e.pkg.NumTypes()) {
+					mark(e.pkg.Type(v.AuxType()))
+				}
+			}
+		}
+	}
+	if len(localAsserts) == 0 {
+		return
+	}
+	for _, t := range e.emittedTypes {
+		if localAsserts[t.ID()] && isTypelinkCompositeKind(t) && e.isReflectConstructible(t, nil) {
+			e.recordEmittedTypeSym(e.typeSym(t), formatGoTypeString(t, nil))
+		}
+	}
 }
 
 // emitTypelinks emits a static read-only table of eligible RTTI *abi.Type
@@ -167,6 +257,7 @@ func (e *emitter) emitTypelinks() {
 		return
 	}
 	e.ensureTypes()
+	e.recordLocalTypeAssertTypelinks()
 
 	refs := make([]emittedTypeRef, 0, len(e.emittedTypeSyms))
 	seen := make(map[string]bool, len(e.emittedTypeSyms))

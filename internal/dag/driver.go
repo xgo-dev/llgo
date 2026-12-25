@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/testrun"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -423,10 +421,11 @@ func (d *Driver) buildWithGraph(
 	inputs := make([]linker.Input, 0, len(prepared.reachableOrder)*2+2)
 	inputDigests := make([][32]byte, 0, len(prepared.reachableOrder)*2+2)
 	var (
-		cgoFrameworks []string
-		cgoLibDirs    []string
-		cgoLibs       []string
-		cgoExtraFlags []string
+		cgoFrameworks  []string
+		cgoLibDirs     []string
+		cgoLibs        []string
+		cgoExtraFlags  []string
+		hasNativeOrCgo bool
 	)
 	for _, pkgPath := range prepared.reachableOrder {
 		for _, ref := range pkgRefs[pkgPath] {
@@ -439,6 +438,7 @@ func (d *Driver) buildWithGraph(
 		l2 := prepared.l2ByPkg[pkgPath]
 		var cm *cgoPkgMeta
 		if l2 != nil && l2.cgoMeta != nil {
+			hasNativeOrCgo = true
 			cm = l2.cgoMeta
 			cgoFrameworks = appendUniqueStrings(cgoFrameworks, cm.darwinFrameworks...)
 			fw, ldDirs, ldLibs, ldExtra := splitCgoLDFlags(cm.ldFlags)
@@ -456,6 +456,7 @@ func (d *Driver) buildWithGraph(
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
+			hasNativeOrCgo = true
 			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, cfg.DebugInfo)
 			if nerr != nil {
 				return nil, metrics, nerr
@@ -477,62 +478,8 @@ func (d *Driver) buildWithGraph(
 	}
 
 	if cfg.Mode == build.ModeExe {
-		var initSyms []string
-		if synthRuntimeHasInit {
-			initSyms = append(initSyms, "runtime.init")
-		}
-		// Register all reachable packages' mutable pointer-bearing globals with
-		// the precise GC before running any package initializer so an early GC
-		// cycle during init() can never sweep live package globals.
-		if gcProf.Caps().NeedsShadowRoots {
-			for _, pkgPath := range prepared.reachableOrder {
-				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
-					initSyms = append(initSyms, lower.GCRootRegisterSym(pkgPath))
-				}
-			}
-		}
-		// Register compiled RTTI descriptors with runtime typelinks only when
-		// IPA proves typelinks are queried (e.g. PointerTo/SliceOf/StructOf/
-		// reflect.typelinks) so non-typelinks binaries dead-strip them completely.
-		if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && slices.Contains(prepared.reachableOrder, "runtime") {
-			for _, pkgPath := range prepared.reachableOrder {
-				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
-					initSyms = append(initSyms, lower.TypelinkRegisterSym(pkgPath))
-				}
-			}
-		}
-		// Always run runtime.init before all other package initializers (matching
-		// Go startup ordering so runtime CPU feature detection, map algorithms,
-		// and static tables are initialized before crypto/bytealg/stdlib inits).
-		emittedRuntimeInit := synthRuntimeHasInit
-		if !emittedRuntimeInit {
-			if l2 := prepared.l2ByPkg["runtime"]; l2 != nil && l2.hasPkgInit {
-				pf, ok := prepared.facts.PkgFacts("runtime")
-				if !ok || pf.ReachableInit {
-					initSyms = append(initSyms, "runtime.init")
-					emittedRuntimeInit = true
-				}
-			}
-		}
-		for _, pkgPath := range prepared.reachableOrder {
-			if pkgPath == "runtime" && emittedRuntimeInit {
-				continue
-			}
-			l2 := prepared.l2ByPkg[pkgPath]
-			if !l2.hasPkgInit {
-				continue
-			}
-			pf, ok := prepared.facts.PkgFacts(pkgPath)
-			if !ok || pf.ReachableInit {
-				initSyms = append(initSyms, pkgPath+".init")
-			}
-		}
-		initArgsEnvSym := ""
-		if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && slices.Contains(prepared.reachableOrder, "runtime") {
-			if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
-				initArgsEnvSym = "runtime.initArgsEnv"
-			}
-		}
+		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
+		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
 		entryDefinesCMain := false
 		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 != nil {
@@ -540,7 +487,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if !entryDefinesCMain {
 			entryRef, err := d.getOrBuildEntryMain(
-				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", initArgsEnvSym, baseCodegenCfg, backendOpts,
+				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
 			if err != nil {
 				return nil, metrics, err
