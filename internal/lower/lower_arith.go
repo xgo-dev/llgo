@@ -31,19 +31,30 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	switch v.Op() {
 	case goir.OpAdd:
 		if isFloat {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFAdd, physT, 0, "", x, y)
+			if fused, ok := fl.tryLowerFMA(v, physT, k, false); ok {
+				lid = fused
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFAdd, physT, 0, "", x, y)
+				fl.lirFn.Value(lid).AddFlags(lir.FlagContract)
+			}
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, physT, 0, "", x, y)
 		}
 	case goir.OpSub:
 		if isFloat {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFSub, physT, 0, "", x, y)
+			if fused, ok := fl.tryLowerFMA(v, physT, k, true); ok {
+				lid = fused
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFSub, physT, 0, "", x, y)
+				fl.lirFn.Value(lid).AddFlags(lir.FlagContract)
+			}
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpISub, physT, 0, "", x, y)
 		}
 	case goir.OpMul:
 		if isFloat {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFMul, physT, 0, "", x, y)
+			fl.lirFn.Value(lid).AddFlags(lir.FlagContract)
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpIMul, physT, 0, "", x, y)
 		}
@@ -72,6 +83,83 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	}
 	fl.valMap[v.ID()] = lid
 	return nil
+}
+
+func (fl *funcLowerer) goirUseCount(id ssa.ValueID) int {
+	if fl.goUseCounts == nil {
+		counts := make([]int, fl.goFn.NumValues())
+		for bi := range fl.goFn.NumBlocks() {
+			b := fl.goFn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				val := b.Value(vi)
+				for ai := range val.NumArgs() {
+					if aid := int(val.ArgID(ai)); aid >= 0 && aid < len(counts) {
+						counts[aid]++
+					}
+				}
+			}
+			for ci := range b.NumControls() {
+				if cid := int(b.Control(ci)); cid >= 0 && cid < len(counts) {
+					counts[cid]++
+				}
+			}
+		}
+		fl.goUseCounts = counts
+	}
+	if int(id) < 0 || int(id) >= len(fl.goUseCounts) {
+		return 0
+	}
+	return fl.goUseCounts[id]
+}
+
+// tryLowerFMA contracts a single-use same-block float OpMul directly feeding
+// OpAdd or OpSub into llvm.fmuladd.{f32,f64} per Go 1.20+ FP contraction rules.
+// Explicit float64(...)/float32(...) conversions remain OpConvert (lowered to
+// llvm.arithmetic.fence), so they never match OpMul and never contract.
+func (fl *funcLowerer) tryLowerFMA(v goir.Value, physT lir.TypeID, k goir.TypeKind, isSub bool) (ssa.ValueID, bool) {
+	intrName := "llvm.fmuladd.f64"
+	if k == goir.TypeFloat32 {
+		intrName = "llvm.fmuladd.f32"
+	} else if k != goir.TypeFloat64 {
+		return ssa.NoValue, false
+	}
+	matchMul := func(argID ssa.ValueID) (ssa.ValueID, ssa.ValueID, bool) {
+		mv := fl.goFn.Value(argID)
+		if mv.Op() != goir.OpMul || mv.Type().Kind() != k || mv.BlockID() != v.BlockID() || mv.NumArgs() != 2 {
+			return ssa.NoValue, ssa.NoValue, false
+		}
+		if fl.goirUseCount(argID) != 1 {
+			return ssa.NoValue, ssa.NoValue, false
+		}
+		a, okA := fl.valMap[mv.ArgID(0)]
+		b, okB := fl.valMap[mv.ArgID(1)]
+		if !okA || !okB {
+			return ssa.NoValue, ssa.NoValue, false
+		}
+		return a, b, true
+	}
+
+	if !isSub {
+		if a, b, ok := matchMul(v.ArgID(1)); ok {
+			c := fl.getVal(v.ArgID(0))
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, intrName, a, b, c), true
+		}
+		if a, b, ok := matchMul(v.ArgID(0)); ok {
+			c := fl.getVal(v.ArgID(1))
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, intrName, a, b, c), true
+		}
+		return ssa.NoValue, false
+	}
+	if a, b, ok := matchMul(v.ArgID(1)); ok {
+		negA := fl.lirFn.AddValue(fl.curBlk, lir.OpFNeg, physT, 0, "", a)
+		c := fl.getVal(v.ArgID(0))
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, intrName, negA, b, c), true
+	}
+	if a, b, ok := matchMul(v.ArgID(0)); ok {
+		negC := fl.lirFn.AddValue(fl.curBlk, lir.OpFNeg, physT, 0, "", fl.getVal(v.ArgID(1)))
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, intrName, a, b, negC), true
+	}
+	return ssa.NoValue, false
 }
 
 func signExtendConst(val int64, width int64) int64 {
@@ -536,11 +624,21 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	}
 
 	// Float <-> Float.
+	// Same-kind float OpConvert covers explicit Go float32(x)/float64(x)
+	// conversions as well as conversions to/from named float types; emit
+	// llvm.arithmetic.fence conservatively so LLVM obeys Go 1.20+
+	// non-contraction across every explicit conversion.
 	if isFloatTypeKind(sk) && isFloatTypeKind(dk) {
 		var lid ssa.ValueID
 		switch {
 		case sk == dk:
-			lid = src
+			if srcGo.Op() == goir.OpConstFloat {
+				lid = src
+			} else if sk == goir.TypeFloat64 {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, dstPhys, 0, "llvm.arithmetic.fence.f64", src)
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, dstPhys, 0, "llvm.arithmetic.fence.f32", src)
+			}
 		case sk == goir.TypeFloat32 && dk == goir.TypeFloat64:
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFPExt, dstPhys, 0, "", src)
 		default:

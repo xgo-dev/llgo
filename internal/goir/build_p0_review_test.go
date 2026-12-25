@@ -190,3 +190,30 @@ func SelectLoop(n int, a, b <-chan int, c chan<- int) int {
 	}
 	verifyLowerClean(t, optPkg, nil)
 }
+
+func TestExplicitFloatConvertPreservesOpConvert(t *testing.T) {
+	src := `package fpconv
+
+func Explicit64(a, b, c float64) float64 {
+	return float64(a*b) + c
+}
+
+func Explicit32(a, b, c float32) float32 {
+	return float32(a*b) + c
+}
+
+func Implicit64(a, b, c float64) float64 {
+	return a*b + c
+}
+`
+	pkg := buildFromSource(t, "example.com/fpconv", src, nil, directive.ScopeUser, nil, nil)
+	if got := countOp(pkg.Func("example.com/fpconv.Explicit64"), goir.OpConvert); got != 1 {
+		t.Fatalf("expected 1 OpConvert for explicit float64(a*b), got %d", got)
+	}
+	if got := countOp(pkg.Func("example.com/fpconv.Explicit32"), goir.OpConvert); got != 1 {
+		t.Fatalf("expected 1 OpConvert for explicit float32(a*b), got %d", got)
+	}
+	if got := countOp(pkg.Func("example.com/fpconv.Implicit64"), goir.OpConvert); got != 0 {
+		t.Fatalf("expected 0 OpConvert for implicit a*b+c, got %d", got)
+	}
+}

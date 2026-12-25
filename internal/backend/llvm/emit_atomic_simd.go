@@ -391,6 +391,8 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 	}
 
 	switch base {
+	case "umul.full":
+		return e.emitUMulFull(fs, v, retTy)
 	case "trap", "debugtrap":
 		sym = "llvm." + base
 		if err := appendArgs(); err != nil {
@@ -507,5 +509,42 @@ func (e *emitter) emitLLVMIntrinsic(fs *funcState, v *lir.Value) error {
 	e.out.WriteByte('(')
 	e.out.WriteString(strings.Join(argStrs, ", "))
 	e.out.WriteString(")\n")
+	return nil
+}
+
+func (e *emitter) emitUMulFull(fs *funcState, v *lir.Value, retTy string) error {
+	if v.NumArgs() != 2 {
+		return fmt.Errorf("llvm: %s %s umul.full requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	}
+	a, b := v.Arg(0), v.Arg(1)
+	if a.TypeID != b.TypeID {
+		return fmt.Errorf("llvm: %s %s umul.full operand type mismatch", fs.fn.Spec.Sym, v)
+	}
+	var opTy, wideTy string
+	var shiftBits int
+	switch a.Type().Kind() {
+	case lir.PhysI32:
+		opTy, wideTy, shiftBits = "i32", "i64", 32
+	case lir.PhysI64:
+		opTy, wideTy, shiftBits = "i64", "i128", 64
+	default:
+		return fmt.Errorf("llvm: %s %s umul.full unsupported operand kind %s", fs.fn.Spec.Sym, v, a.Type().Kind())
+	}
+	aWide := fs.nextTmp("umul.a")
+	bWide := fs.nextTmp("umul.b")
+	prod := fs.nextTmp("umul.p")
+	hiWide := fs.nextTmp("umul.hiw")
+	hiVal := fs.nextTmp("umul.hi")
+	loVal := fs.nextTmp("umul.lo")
+	s0 := fs.nextTmp("umul.s0")
+
+	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", aWide, opTy, fs.valExpr[int(a.ID)], wideTy)
+	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", bWide, opTy, fs.valExpr[int(b.ID)], wideTy)
+	fmt.Fprintf(&e.out, "  %s = mul nuw %s %s, %s\n", prod, wideTy, aWide, bWide)
+	fmt.Fprintf(&e.out, "  %s = lshr %s %s, %d\n", hiWide, wideTy, prod, shiftBits)
+	fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", hiVal, wideTy, hiWide, opTy)
+	fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", loVal, wideTy, prod, opTy)
+	fmt.Fprintf(&e.out, "  %s = insertvalue %s poison, %s %s, 0\n", s0, retTy, opTy, hiVal)
+	fmt.Fprintf(&e.out, "  %s = insertvalue %s %s, %s %s, 1\n", fs.valExpr[int(v.ID)], retTy, s0, opTy, loVal)
 	return nil
 }

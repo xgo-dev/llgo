@@ -40,6 +40,12 @@ type typeLowerer struct {
 	complex128T    lir.TypeID
 	mapAccess2RetT lir.TypeID
 
+	v16i8T   lir.TypeID
+	v8i16T   lir.TypeID
+	v4i32T   lir.TypeID
+	v2i64T   lir.TypeID
+	u64PairT lir.TypeID
+
 	ifaceDataFieldIdx int
 }
 
@@ -75,6 +81,41 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typ
 
 func alignUp(v, align int64) int64 {
 	return typelayout.AlignUp(v, align)
+}
+
+func (tl *typeLowerer) v16i8() lir.TypeID {
+	if tl.v16i8T == 0 {
+		tl.v16i8T = tl.cgu.AddVecType(tl.i8T, 16)
+	}
+	return tl.v16i8T
+}
+
+func (tl *typeLowerer) v8i16() lir.TypeID {
+	if tl.v8i16T == 0 {
+		tl.v8i16T = tl.cgu.AddVecType(tl.i16T, 8)
+	}
+	return tl.v8i16T
+}
+
+func (tl *typeLowerer) v4i32() lir.TypeID {
+	if tl.v4i32T == 0 {
+		tl.v4i32T = tl.cgu.AddVecType(tl.i32T, 4)
+	}
+	return tl.v4i32T
+}
+
+func (tl *typeLowerer) v2i64() lir.TypeID {
+	if tl.v2i64T == 0 {
+		tl.v2i64T = tl.cgu.AddVecType(tl.i64T, 2)
+	}
+	return tl.v2i64T
+}
+
+func (tl *typeLowerer) u64Pair() lir.TypeID {
+	if tl.u64PairT == 0 {
+		tl.u64PairT = tl.cgu.AddStructType(16, tl.i64Align, false, tl.i64T, tl.i64T)
+	}
+	return tl.u64PairT
 }
 
 func lowerCallConv(cc directive.CallConv) lir.CallConv {

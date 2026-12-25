@@ -172,20 +172,24 @@ func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error 
 	yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
 	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
 	if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
-		// Fast path: skip byte comparison when lengths differ, pointers match, or length is 0.
-		sameLen := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, yLen)
-		samePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xPtr, yPtr)
+		// Short-circuit string equality:
+		//   1. xLen != yLen -> false
+		//   2. xPtr == yPtr || xLen == 0 -> true
+		//   3. byte comparison (inline 1..16B const or runtime.memequal)
+		cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+		cTrue := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
 		zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
-		isEmpty := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, zeroW)
-		trivialEq := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", samePtr, isEmpty)
-		fastEq := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameLen, trivialEq)
-		one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-		notTrivial := fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", trivialEq, one)
-		needCall := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameLen, notTrivial)
+		sameLen := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, yLen)
 
+		bSameLen := fl.lirFn.AddBlock()
 		bCall := fl.lirFn.AddBlock()
 		bMerge := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needCall}, []ssa.BlockID{bCall, bMerge})
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{sameLen}, []ssa.BlockID{bSameLen, bMerge})
+
+		samePtr := fl.lirFn.AddValue(bSameLen, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xPtr, yPtr)
+		isEmpty := fl.lirFn.AddValue(bSameLen, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, zeroW)
+		trivialEq := fl.lirFn.AddValue(bSameLen, lir.OpOr, fl.tl.i1T, 0, "", samePtr, isEmpty)
+		fl.lirFn.SetBlock(bSameLen, lir.BlockIf, []ssa.ValueID{trivialEq}, []ssa.BlockID{bMerge, bCall})
 
 		// When either operand is a constant short string (1..16 bytes), compare
 		// directly via 1-2 overlapping endianness-agnostic loads instead of a call.
@@ -201,7 +205,13 @@ func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error 
 				px, py := xPtr, yPtr
 				if off > 0 {
 					px = fl.lirFn.AddValue(bCall, lir.OpFieldPtr, fl.tl.ptrT, off, "", xPtr)
+					if fl.canMarkInBounds(v.ArgID(0)) {
+						fl.lirFn.Value(px).AddFlags(lir.FlagInBounds)
+					}
 					py = fl.lirFn.AddValue(bCall, lir.OpFieldPtr, fl.tl.ptrT, off, "", yPtr)
+					if fl.canMarkInBounds(v.ArgID(1)) {
+						fl.lirFn.Value(py).AddFlags(lir.FlagInBounds)
+					}
 				}
 				lx := fl.lirFn.AddValue(bCall, lir.OpLoad, ty, 1, "", px)
 				ly := fl.lirFn.AddValue(bCall, lir.OpLoad, ty, 1, "", py)
@@ -237,7 +247,8 @@ func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error 
 		}
 		fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
 
-		eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, slowEq)
+		// Predecessors of bMerge in exact SetBlock order: [fl.curBlk, bSameLen, bCall].
+		eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", cFalse, cTrue, slowEq)
 		fl.curBlk = bMerge
 		if v.Op() == goir.OpCmpNE {
 			oneM := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")

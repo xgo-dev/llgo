@@ -200,6 +200,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) int {
 	if spec.HasAttr(lir.AttrNoReturn) {
 		attrs = append(attrs, "noreturn")
 	}
+	if spec.HasAttr(lir.AttrReadOnly) {
+		attrs = append(attrs, "memory(read)")
+	}
 	if isDef && e.opts.Race {
 		attrs = append(attrs, "sanitize_thread")
 	}

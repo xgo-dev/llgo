@@ -43,11 +43,15 @@ func HasBaselineRoundFP(spec *target.Spec) bool {
 // Emitter carries the narrow physical LIR emission context needed by target
 // intrinsic and inline-syscall lowerers without importing internal/lower.
 type Emitter struct {
-	Target   *target.Spec
-	WordSize int64
-	GoFnSym  string
-	LIRFn    *lir.Func
-	CurBlk   ssa.BlockID
+	Target    *target.Spec
+	PkgPath   string
+	WordSize  int64
+	AddrSize  int64
+	GoFnSym   string
+	CGU       *lir.CGU
+	SeenFuncs map[string]bool
+	LIRFn     *lir.Func
+	CurBlk    ssa.BlockID
 
 	I1T   lir.TypeID
 	I8T   lir.TypeID
@@ -55,12 +59,19 @@ type Emitter struct {
 	I32T  lir.TypeID
 	I64T  lir.TypeID
 	WordT lir.TypeID
+	PtrT  lir.TypeID
 	F32T  lir.TypeID
 	F64T  lir.TypeID
 
 	GetVal         func(ssa.ValueID) ssa.ValueID
 	Bind           func(goir.Value, ssa.ValueID)
+	BindTuple      func(goir.Value, []ssa.ValueID)
 	CoerceToWord   func(goir.Value, ssa.ValueID) ssa.ValueID
 	DataResultType func(goir.Value) []goir.Type
 	LowerSSAType   func(goir.TypeID) (lir.TypeID, error)
+	V16I8          func() lir.TypeID
+	V8I16          func() lir.TypeID
+	V4I32          func() lir.TypeID
+	V2I64          func() lir.TypeID
+	U64Pair        func() lir.TypeID
 }

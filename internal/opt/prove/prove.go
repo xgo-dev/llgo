@@ -95,6 +95,27 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 		for _, ivf := range ivFacts[bid] {
 			if ivf.hasMin {
 				ft.tightenRange(ivf.iv, ivf.minVal, math.MaxInt64)
+			} else if len(ivf.initVals) > 0 {
+				minInit := int64(math.MaxInt64)
+				allKnown := true
+				for _, iv0 := range ivf.initVals {
+					v0 := fn.Value(iv0)
+					if v0.Op() != goir.OpConstInt && (v0.BlockID() == bid || !dt.Dominates(v0.BlockID(), bid)) {
+						allKnown = false
+						break
+					}
+					r, ok := ft.getRange(iv0)
+					if !ok {
+						allKnown = false
+						break
+					}
+					if r.min < minInit {
+						minInit = r.min
+					}
+				}
+				if allKnown {
+					ft.tightenRange(ivf.iv, minInit, math.MaxInt64)
+				}
 			}
 			if ivf.hasMaxRel {
 				ft.addRel(ivf.iv, ivf.maxRelVal, true, false)

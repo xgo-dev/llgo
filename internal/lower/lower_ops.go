@@ -8,6 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -240,6 +241,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			}
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, offset, fieldName, basePtr)
+		if fl.canMarkInBounds(v.ArgID(0)) {
+			fl.lirFn.Value(lid).AddFlags(lir.FlagInBounds)
+		}
 		fl.registerBaseOf(lid, basePtr)
 		if fl.stackAllocSet[basePtr] {
 			fl.stackAllocSet[lid] = true
@@ -281,6 +285,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			lid = basePtr
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, idxVal)
+			if fl.canMarkInBounds(v.ArgID(0)) {
+				fl.lirFn.Value(lid).AddFlags(lir.FlagInBounds)
+			}
 			fl.registerBaseOf(lid, baseVal)
 			if argT.Kind() == goir.TypePointer {
 				if fl.stackAllocSet[baseVal] {
@@ -422,7 +429,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpNilCheck:
-		if v.HasFlag(goir.FlagNonNil) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
+		if v.HasFlag(goir.FlagNonNil) ||
+			(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) ||
+			(fl.pl.pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fl.goFn.Sym())) {
 			return nil
 		}
 		ptr := fl.getVal(v.ArgID(0))
@@ -485,6 +494,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		idx := fl.getVal(v.ArgID(1))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", s)
 		ep := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", p, idx)
+		if fl.canMarkInBounds(v.ArgID(0)) {
+			fl.lirFn.Value(ep).AddFlags(lir.FlagInBounds)
+		}
 		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i8T, 1, "", ep)
 		return nil
 
@@ -522,6 +534,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			if off != 0 {
 				offV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, off, "")
 				fp = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", src, offV)
+				if fl.canMarkInBounds(v.ArgID(0)) {
+					fl.lirFn.Value(fp).AddFlags(lir.FlagInBounds)
+				}
 				fl.registerBaseOf(fp, src)
 			}
 			var lid ssa.ValueID

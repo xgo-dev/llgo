@@ -42,6 +42,7 @@ const (
 	AttrNoUnwind
 	AttrPreserveFP
 	AttrNoReturn
+	AttrReadOnly
 )
 
 type ParamAttr uint16

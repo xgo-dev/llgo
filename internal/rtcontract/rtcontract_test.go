@@ -22,7 +22,11 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 	}
 
 	// Portable intrinsics are available across all targets.
-	for _, sym := range []string{"math.Sqrt", "math.Abs", "math/bits.TrailingZeros64", "math/bits.RotateLeft32"} {
+	for _, sym := range []string{
+		"math.Sqrt", "math.Abs",
+		"math/bits.TrailingZeros64", "math/bits.RotateLeft32",
+		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32",
+	} {
 		for _, spec := range []*target.Spec{amd64, arm64, wasm, nil} {
 			if !rtcontract.HasStage6HardwareIntrinsic(sym, spec) {
 				t.Errorf("expected %q to be a Stage 6 intrinsic on %v", sym, spec)

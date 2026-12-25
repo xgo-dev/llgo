@@ -63,6 +63,9 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 	if argT.Kind() == goir.TypeString {
 		basePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", s)
 		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", basePtr, low)
+		if fl.canMarkInBounds(v.ArgID(0)) {
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagInBounds)
+		}
 		fl.registerBaseOf(newPtr, s)
 		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
@@ -93,7 +96,15 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 		}
 	}
 
-	newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, low)
+	var newPtr ssa.ValueID
+	if stride == 0 {
+		newPtr = basePtr
+	} else {
+		newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, low)
+		if fl.canMarkInBounds(v.ArgID(0)) {
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagInBounds)
+		}
+	}
 	fl.registerBaseOf(newPtr, s)
 	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
 	newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", maxIdx, low)
@@ -155,6 +166,9 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 			otherPtr := fl.lirFn.AddValue(bCopy, lir.OpSelectN, fl.tl.ptrT, 0, "", other)
 			fl.registerBaseOf(otherPtr, other)
 			dstPtr := fl.lirFn.AddValue(bCopy, lir.OpGEP, fl.tl.ptrT, elemSz, "", newPtr, oldLen)
+			if fl.canMarkInBounds(v.ArgID(0)) {
+				fl.lirFn.Value(dstPtr).AddFlags(lir.FlagInBounds)
+			}
 			fl.registerBaseOf(dstPtr, newPtr)
 			byteLen := otherLen
 			if elemSz != 1 {
@@ -218,6 +232,9 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 			idx = fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, off)
 		}
 		ep := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, elemSz, "", newPtr, idx)
+		if fl.canMarkInBounds(v.ArgID(0)) {
+			fl.lirFn.Value(ep).AddFlags(lir.FlagInBounds)
+		}
 		fl.registerBaseOf(ep, newPtr)
 		ev := fl.getVal(v.ArgID(i))
 		fl.emitHeapStoreWithBarrier(ep, ev, elemT, elemAlign)

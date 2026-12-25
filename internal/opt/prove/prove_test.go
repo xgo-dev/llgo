@@ -620,3 +620,111 @@ func TestProveUint64RangeNoClampingRegression(t *testing.T) {
 			work.Func("example.com/u64reg.MaskedAndRem").String())
 	}
 }
+
+func TestProveTriangularLoopBoundsCheckElimination(t *testing.T) {
+	p := goir.NewPackage("example.com/tri", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sig := p.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/tri.Nested", sig)
+
+	// for i := 0; i < 5; i++ { for j := i + 1; j < 5; j++ { check(i, 5); check(j, 5) } }
+	bEntry := fb.NewBlock()
+	bOuterHdr := fb.NewBlock()
+	bOuterBody := fb.NewBlock()
+	bInnerHdr := fb.NewBlock()
+	bInnerBody := fb.NewBlock()
+	bOuterLatch := fb.NewBlock()
+	bExit := fb.NewBlock()
+
+	c0 := bEntry.AddConstInt(i64, 0)
+	c1 := bEntry.AddConstInt(i64, 1)
+	c5 := bEntry.AddConstInt(i64, 5)
+	bEntry.Set(goir.Plain(bOuterHdr.BlockID()))
+
+	iPhi := bOuterHdr.AddPhi(i64, c0.ID())
+	mOuter := bOuterHdr.AddPhi(p.MemType(), fb.InitMem())
+	iCond := bOuterHdr.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, iPhi.ID(), c5.ID())
+	bOuterHdr.Set(goir.If(iCond.ID(), bOuterBody.BlockID(), bExit.BlockID()))
+
+	jInit := bOuterBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, iPhi.ID(), c1.ID())
+	bOuterBody.Set(goir.Plain(bInnerHdr.BlockID()))
+
+	jPhi := bInnerHdr.AddPhi(i64, jInit.ID())
+	mInner := bInnerHdr.AddPhi(p.MemType(), mOuter.ID())
+	jCond := bInnerHdr.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, jPhi.ID(), c5.ID())
+	bInnerHdr.Set(goir.If(jCond.ID(), bInnerBody.BlockID(), bOuterLatch.BlockID()))
+
+	_, m1 := bInnerBody.AddMemOp(goir.OpBoundsCheck, mInner.ID(), 0, 0, 0, nil, iPhi.ID(), c5.ID())
+	_, m2 := bInnerBody.AddMemOp(goir.OpBoundsCheck, m1.ID(), 0, 0, 0, nil, jPhi.ID(), c5.ID())
+	jNext := bInnerBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, jPhi.ID(), c1.ID())
+	bInnerBody.Set(goir.Plain(bInnerHdr.BlockID(),
+		goir.PhiIncoming{Phi: jPhi.ID(), Value: jNext.ID()},
+		goir.PhiIncoming{Phi: mInner.ID(), Value: m2.ID()},
+	))
+
+	iNext := bOuterLatch.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, iPhi.ID(), c1.ID())
+	bOuterLatch.Set(goir.Plain(bOuterHdr.BlockID(),
+		goir.PhiIncoming{Phi: iPhi.ID(), Value: iNext.ID()},
+		goir.PhiIncoming{Phi: mOuter.ID(), Value: mInner.ID()},
+	))
+
+	bExit.Set(goir.Ret(iPhi.ID()))
+	_ = p.AddFunc(fb)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	if strings.Contains(work.Func("example.com/tri.Nested").String(), "BoundsCheck") {
+		t.Fatalf("expected 0 remaining bounds checks in triangular loop:\n%s",
+			work.Func("example.com/tri.Nested").String())
+	}
+}
+
+func TestProveNonDominatingLoopInitPreservesBoundsCheck(t *testing.T) {
+	p := goir.NewPackage("example.com/ndinit", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sig := p.AddFuncType([]goir.TypeID{i64, boolT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/ndinit.Loop", sig)
+
+	// Two loop-entry edges define separate non-dominating init values before bHdr.
+	bEntry, bThen, bElse, bHdr, bBody, bExit := fb.NewBlock(), fb.NewBlock(), fb.NewBlock(), fb.NewBlock(), fb.NewBlock(), fb.NewBlock()
+	c1 := bEntry.AddConstInt(i64, 1)
+	c5 := bEntry.AddConstInt(i64, 5)
+	bEntry.Set(goir.If(fb.Param(1), bThen.BlockID(), bElse.BlockID()))
+
+	initA := bThen.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, fb.Param(0), c1.ID())
+	bThen.Set(goir.Plain(bHdr.BlockID()))
+	initB := bElse.AddOp(goir.OpSub, i64, 0, 0, 0, 0, fb.Param(0), c1.ID())
+	bElse.Set(goir.Plain(bHdr.BlockID()))
+
+	jPhi := bHdr.AddPhi(i64, initA.ID(), initB.ID())
+	mPhi := bHdr.AddPhi(p.MemType(), fb.InitMem(), fb.InitMem())
+	cond := bHdr.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, jPhi.ID(), c5.ID())
+	bHdr.Set(goir.If(cond.ID(), bBody.BlockID(), bExit.BlockID()))
+
+	_, m1 := bBody.AddMemOp(goir.OpBoundsCheck, mPhi.ID(), 0, 0, 0, nil, jPhi.ID(), c5.ID())
+	jNext := bBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, jPhi.ID(), c1.ID())
+	bBody.Set(goir.Plain(bHdr.BlockID(),
+		goir.PhiIncoming{Phi: jPhi.ID(), Value: jNext.ID()},
+		goir.PhiIncoming{Phi: mPhi.ID(), Value: m1.ID()},
+	))
+	bExit.Set(goir.Ret(jPhi.ID()))
+	_ = p.AddFunc(fb)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run: %v", err)
+	}
+	if !strings.Contains(work.Func("example.com/ndinit.Loop").String(), "BoundsCheck") {
+		t.Fatalf("non-dominating init must NOT eliminate BoundsCheck:\n%s",
+			work.Func("example.com/ndinit.Loop").String())
+	}
+}
