@@ -161,6 +161,9 @@ type Object struct {
 	uintptrEscapes bool
 	section        string
 	align          int32
+	interrupt      string
+	weak           bool
+	volatile       bool
 }
 
 func (o *Object) GoObject() gotypes.Object {
@@ -223,6 +226,14 @@ func (o *Object) Align() int32 {
 	}
 	return o.align
 }
+func (o *Object) Interrupt() string {
+	if o == nil {
+		return ""
+	}
+	return o.interrupt
+}
+func (o *Object) IsWeak() bool     { return o != nil && o.weak }
+func (o *Object) IsVolatile() bool { return o != nil && o.volatile }
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {

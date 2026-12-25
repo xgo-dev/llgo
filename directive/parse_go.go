@@ -352,6 +352,8 @@ func parseGoDirective(
 	}
 }
 
+// parseEmbedPatterns parses Go //go:embed arguments supporting unquoted tokens,
+// double-quoted Go strings, and raw backtick strings.
 func parseEmbedPatterns(s string) ([]string, error) {
 	var out []string
 	i := 0

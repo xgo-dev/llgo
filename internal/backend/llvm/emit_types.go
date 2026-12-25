@@ -172,7 +172,7 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	return strings.Join(parts, " ")
 }
 
-func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) int {
+func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, error) {
 	var attrs []string
 	if spec.HasAttr(lir.AttrNoInline) {
 		attrs = append(attrs, "noinline")
@@ -228,18 +228,91 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) int {
 	if spec.Platform.WasmExportName != "" {
 		attrs = append(attrs, fmt.Sprintf(`"wasm-export-name"="%s"`, escapeLLVMString(spec.Platform.WasmExportName)))
 	}
+	if isDef && e.rt.isEmbedded {
+		switch spec.Sym {
+		case "memcpy", "memmove", "memset", "bcmp", "memcmp":
+			attrs = append(attrs, `"no-builtins"`)
+		}
+	}
+	if isDef && spec.Platform.Interrupt != "" {
+		ia, err := llvmInterruptAttr(e.rt.triple, spec.Platform.Interrupt)
+		if err != nil {
+			return -1, err
+		}
+		if ia != "" {
+			attrs = append(attrs, ia)
+		}
+	}
 
 	if len(attrs) == 0 {
-		return -1
+		return -1, nil
 	}
 	key := strings.Join(attrs, " ")
 	if id, ok := e.attrGroupID[key]; ok {
-		return id
+		return id, nil
 	}
 	id := len(e.attrGroups)
 	e.attrGroups = append(e.attrGroups, key)
 	e.attrGroupID[key] = id
-	return id
+	return id, nil
+}
+
+func llvmInterruptAttr(triple, mode string) (string, error) {
+	lt := strings.ToLower(triple)
+	arch, _, _ := strings.Cut(lt, "-")
+	m := strings.TrimSpace(mode)
+	lm := strings.ToLower(m)
+	switch {
+	case strings.HasPrefix(arch, "riscv"):
+		switch lm {
+		case "", "default", "irq", "machine":
+			return `"interrupt"="machine"`, nil
+		case "supervisor", "user":
+			return fmt.Sprintf(`"interrupt"="%s"`, lm), nil
+		default:
+			return "", fmt.Errorf("unsupported RISC-V interrupt mode %q for target %q", m, triple)
+		}
+	case arch == "aarch64" || arch == "arm64":
+		switch lm {
+		case "", "default", "irq":
+			return `"interrupt"="IRQ"`, nil
+		case "fiq":
+			return `"interrupt"="FIQ"`, nil
+		case "serror":
+			return `"interrupt"="SError"`, nil
+		case "debug":
+			return `"interrupt"="Debug"`, nil
+		default:
+			return "", fmt.Errorf("unsupported AArch64 interrupt mode %q for target %q", m, triple)
+		}
+	case strings.HasPrefix(arch, "thumb"), strings.HasPrefix(arch, "arm"):
+		switch lm {
+		case "", "default", "irq":
+			return `"interrupt"="IRQ"`, nil
+		case "fiq", "swi", "abort", "undef":
+			return fmt.Sprintf(`"interrupt"="%s"`, strings.ToUpper(lm)), nil
+		default:
+			return "", fmt.Errorf("unsupported ARM/Thumb interrupt mode %q for target %q", m, triple)
+		}
+	case arch == "avr":
+		switch lm {
+		case "", "default", "irq":
+			return `"interrupt"`, nil
+		case "signal":
+			return `"signal"`, nil
+		default:
+			return "", fmt.Errorf("unsupported AVR interrupt mode %q for target %q", m, triple)
+		}
+	case arch == "msp430":
+		switch lm {
+		case "", "default", "irq":
+			return `"interrupt"`, nil
+		default:
+			return "", fmt.Errorf("unsupported MSP430 interrupt mode %q for target %q", m, triple)
+		}
+	default:
+		return "", fmt.Errorf("unsupported interrupt attribute (mode %q) for target %q", m, triple)
+	}
 }
 
 func mergeTargetFeatures(base, extra string) string {
@@ -270,6 +343,8 @@ func llvmDefLinkage(l lir.Linkage) (string, error) {
 		return "weak_odr", nil
 	case lir.LinkAvailableExternally:
 		return "available_externally", nil
+	case lir.LinkExternWeak:
+		return "", fmt.Errorf("extern_weak linkage is only valid on declarations")
 	default:
 		return "", fmt.Errorf("unknown lir.Linkage %d", l)
 	}

@@ -21,16 +21,21 @@ func (b *pkgBuilder) registerGlobals() error {
 		align := int32(max(lt.Align(), 1))
 		var storage types.StorageClass
 		var section string
-		var external bool
+		var external, weak, volatile bool
 		if obj := b.tpkg.Object(v); obj != nil {
 			storage = obj.StorageClass()
 			section = obj.Section()
+			weak = obj.IsWeak()
+			volatile = obj.IsVolatile()
 			if oa := obj.Align(); oa > align {
 				align = oa
 			}
 			if ls, ok := obj.LinkSpec(); ok && ls.IsForeign() {
 				external = true
 			}
+		}
+		if volatile {
+			b.volatileSyms[sym] = true
 		}
 		g := Global{
 			Sym:      sym,
@@ -39,6 +44,8 @@ func (b *pkgBuilder) registerGlobals() error {
 			External: external,
 			Align:    align,
 			Section:  section,
+			Weak:     weak,
+			Volatile: volatile,
 		}
 		var extraGlobals []Global
 		if !external {
@@ -52,6 +59,16 @@ func (b *pkgBuilder) registerGlobals() error {
 					g.SetData(data)
 					g.SetRelocs(relocs)
 					extraGlobals = backing
+					if len(relocs) > 0 {
+						refs := make([]string, 0, len(relocs))
+						for _, rel := range relocs {
+							refs = append(refs, rel.Sym)
+							if section != "" {
+								b.sectionRelocRoots[rel.Sym] = true
+							}
+						}
+						b.globalInitRefs[sym] = append(b.globalInitRefs[sym], refs...)
+					}
 					b.staticInitVars[v] = true
 				}
 			}
@@ -90,6 +107,8 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 	isPullOnly := false
 	cVariadic := false
 	var wasmImportMod, wasmImportName string
+	section := b.funcSection[fn]
+	interrupt := b.funcInterrupt[fn]
 
 	if obj := b.lookupObject(fn); obj != nil {
 		if obj.IsNonBlocking() {
@@ -100,6 +119,18 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		}
 		if obj.IsUintptrEscapes() {
 			pol |= PolicyUintptrEscapes
+		}
+		if obj.IsWeak() {
+			pol |= PolicyWeak
+		}
+		if obj.IsVolatile() {
+			pol |= PolicyVolatile
+		}
+		if section == "" {
+			section = obj.Section()
+		}
+		if interrupt == "" {
+			interrupt = obj.Interrupt()
 		}
 		if ls, ok := obj.LinkSpec(); ok {
 			isPullOnly = ls.IsPullOnly
@@ -117,6 +148,10 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 			}
 		}
 	}
+	if interrupt != "" {
+		cc = directive.CallConvCdecl
+		pol |= PolicyNoSplit | PolicyNoLoopPreempt | PolicyExported
+	}
 	if linkOnce {
 		pol |= PolicyLinkOnce
 	}
@@ -132,6 +167,12 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		fb.SetPolicy(pol)
 		if wasmImportMod != "" && wasmImportName != "" {
 			fb.SetWasmImport(wasmImportMod, wasmImportName)
+		}
+		if section != "" {
+			fb.SetSection(section)
+		}
+		if interrupt != "" {
+			fb.SetInterrupt(interrupt)
 		}
 		b.pkg.AddFunc(fb)
 		return nil

@@ -120,6 +120,10 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 			writeLenStr(h, spec.GOARCH)
 			writeLenStr(h, spec.CPU)
 			writeLenStr(h, spec.Features)
+			writeLenStr(h, spec.TargetABI)
+			for _, f := range spec.CFlags {
+				writeLenStr(h, f)
+			}
 		}
 		writeLenStr(h, node.Dir)
 		writeLenStr(h, filepath.Base(srcPath))
@@ -196,6 +200,13 @@ func compileNativeUnitToObject(
 	}
 	if spec != nil && spec.Triple != "" {
 		args = append(args, "--target="+spec.Triple)
+	}
+	if spec != nil && spec.IsBareMetal() {
+		args = append(args, "-ffunction-sections", "-fdata-sections")
+		if abi := strings.TrimSpace(spec.TargetABI); abi != "" {
+			args = append(args, "-mabi="+abi)
+		}
+		args = append(args, spec.CFlags...)
 	}
 	if native != nil && native.SDKPath != "" {
 		if spec != nil && spec.IsDarwin() {

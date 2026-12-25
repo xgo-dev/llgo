@@ -41,7 +41,7 @@ type AuditReport struct {
 
 // AuditLinknames resolves the runtime overlay for cfg, parses every resolved
 // Go source file, verifies 100% coverage of CompilerABISymbols and
-// CoreStdlibPushes (on native targets), and—when cfg.GOROOT is set—scans
+// CoreStdlibPushes (on native targets), and - when cfg.GOROOT is set - scans
 // unmodified GOROOT stdlib packages for cross-package //go:linkname ... runtime.*
 // pulls to detect missing runtime symbols across Go version upgrades.
 func AuditLinknames(cfg Config) (*AuditReport, error) {
@@ -234,7 +234,7 @@ func scanGOROOTRuntimeLinknames(cfg Config, goMinor int) (pulls, pushes []Linkna
 		return nil, nil, fmt.Errorf("overlay: stat GOROOT src %s: %w", srcRoot, serr)
 	}
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, isFreestandingTarget(cfg.Target))
+	eval := makeTagEvaluator(cfg.Target, goMinor, cfg.Freestanding || isFreestandingTarget(cfg.Target), cfg.GCProfile, cfg.Scheduler)
 	fset := token.NewFileSet()
 	asmRuntimeDefs := make(map[string]map[string]bool)
 
@@ -369,7 +369,7 @@ func matchFilenameOSArch(filename, goos, goarch string) bool {
 
 // scanDirAsmRuntimeDefs discovers Plan 9 TEXT definitions targeting runtime.*
 // inside build-matching .s files of dir (for example internal/bytealg's
-// TEXT runtime·memequal(SB) and TEXT runtime·cmpstring(SB)).
+// TEXT runtime.<middot>memequal(SB) and TEXT runtime.<middot>cmpstring(SB)).
 func scanDirAsmRuntimeDefs(dir, goos, goarch string, eval func(string) bool) map[string]bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

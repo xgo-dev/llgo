@@ -45,6 +45,7 @@ type l2Entry struct {
 	rawSummaryBytes []byte
 	summaryDigest   [32]byte
 	hasPkgInit      bool
+	definesMain     bool
 	hasGCRoots      bool
 	hasTypelinks    bool
 	goVersion       string
@@ -136,7 +137,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMap(spec, goTC, cfg.Overlay)
+	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.Overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +298,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 							l2Key:         l2Key,
 							summaryDigest: diskL2.SummaryDigest,
 							hasPkgInit:    diskL2.HasPkgInit,
+							definesMain:   diskL2.DefinesMain,
 							hasGCRoots:    diskL2.HasGCRoots,
 							hasTypelinks:  diskL2.HasTypelinks,
 							goVersion:     diskL2.GoVersion,
@@ -615,6 +617,7 @@ func (d *Driver) compileStage12Package(
 		rawSummaryBytes: rawSumBytes,
 		summaryDigest:   sumDigest,
 		hasPkgInit:      gpkg.Func(pkgPath + ".init").IsDefined(),
+		definesMain:     gpkg.Func("main").IsDefined(),
 		hasGCRoots:      lower.HasGlobalGCRoots(gpkg),
 		hasTypelinks:    lower.HasTypelinks(gpkg),
 		goVersion:       node.GoVersion,

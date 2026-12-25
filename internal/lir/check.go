@@ -184,6 +184,9 @@ func (c *CGU) Verify() error {
 			continue
 		}
 		objSize := c.types[g.TypeID].size
+		if g.Linkage == LinkExternWeak && (len(g.Data) > 0 || len(g.Relocs) > 0) {
+			return fmt.Errorf("lir: extern_weak global %q cannot carry initializer data or relocations", g.Sym)
+		}
 		if len(g.Data) > 0 && int64(len(g.Data)) > objSize {
 			return fmt.Errorf("lir: global %q initializer len %d exceeds type size %d", g.Sym, len(g.Data), objSize)
 		}

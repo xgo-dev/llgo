@@ -1,0 +1,231 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/target"
+)
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, " ") }
+func (m *multiStringFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+type cliFlags struct {
+	output       string
+	optO0        bool
+	optO1        bool
+	optO2        bool
+	optO3        bool
+	optOs        bool
+	optOz        bool
+	ldflags      multiStringFlag
+	debugTrace   string
+	cacheDir     string
+	gcProfile    string
+	coroMode     string
+	scheduler    string
+	tags         string
+	buildMode    string
+	lto          string
+	debugInfo    bool
+	race         bool
+	asan         bool
+	cover        bool
+	pgo          string
+	llvmPGO      string
+	jobs         int
+	verbose      bool
+	targetName   string
+	triple       string
+	cpu          string
+	mcpu         string
+	features     string
+	mattr        string
+	linkerScript string
+	wasmProfile  string
+}
+
+func (f *cliFlags) optLevel() build.OptLevel {
+	switch {
+	case f.optO3:
+		return build.OptO3
+	case f.optO2:
+		return build.OptO2
+	case f.optO1:
+		return build.OptO1
+	case f.optOs:
+		return build.OptOs
+	case f.optOz:
+		return build.OptOz
+	default:
+		return build.OptO0
+	}
+}
+
+func (f *cliFlags) parseBuildMode() (build.BuildMode, error) {
+	switch strings.ToLower(strings.TrimSpace(f.buildMode)) {
+	case "", "exe", "default":
+		return build.ModeExe, nil
+	case "c-archive":
+		return build.ModeCArchive, nil
+	case "c-shared":
+		return build.ModeCShared, nil
+	case "plugin":
+		return build.ModePlugin, nil
+	default:
+		return build.ModeExe, fmt.Errorf("unsupported -buildmode %q", f.buildMode)
+	}
+}
+
+func (f *cliFlags) bind(fs *flag.FlagSet) {
+	f.bindWithOutput(fs, true)
+}
+
+func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
+	f.bindFlags(fs, allowOutput, true)
+}
+
+func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
+	if allowOutput {
+		fs.StringVar(&f.output, "o", "", "output file path")
+	}
+	fs.BoolVar(&f.optO0, "O0", false, "optimization level O0")
+	fs.BoolVar(&f.optO1, "O1", false, "optimization level O1")
+	fs.BoolVar(&f.optO2, "O2", false, "optimization level O2")
+	fs.BoolVar(&f.optO3, "O3", false, "optimization level O3")
+	fs.BoolVar(&f.optOs, "Os", false, "optimization level Os")
+	fs.BoolVar(&f.optOz, "Oz", false, "optimization level Oz")
+	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
+	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
+	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
+	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear|bdwgc|arena)")
+	fs.StringVar(&f.coroMode, "coro", "", "coroutine mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")
+	fs.StringVar(&f.scheduler, "scheduler", "", "scheduler mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")
+	fs.StringVar(&f.tags, "tags", "", "comma- or space-separated build tags")
+	fs.StringVar(&f.buildMode, "buildmode", "exe", "build mode (exe|c-archive|c-shared|plugin)")
+	fs.StringVar(&f.lto, "lto", "", "LTO mode (off|thin|full)")
+	fs.BoolVar(&f.debugInfo, "g", false, "emit DWARF debug information")
+	fs.BoolVar(&f.race, "race", false, "enable thread sanitizer instrumentation")
+	fs.BoolVar(&f.asan, "asan", false, "enable address sanitizer instrumentation")
+	fs.BoolVar(&f.cover, "cover", false, "enable coverage instrumentation (not yet supported)")
+	fs.StringVar(&f.pgo, "pgo", "", "Go CPU pprof profile path (not yet supported)")
+	fs.StringVar(&f.llvmPGO, "llvmpgo", "", "LLVM IR PGO mode or .profdata path")
+	fs.IntVar(&f.jobs, "j", 0, "parallel build jobs")
+	if includeVerbose {
+		fs.BoolVar(&f.verbose, "v", false, "print structured stage timings and cache metrics")
+	}
+	fs.StringVar(&f.targetName, "target", "", "named target preset or target JSON path")
+	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
+	fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
+	fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	fs.StringVar(&f.features, "features", "", "override target CPU features")
+	fs.StringVar(&f.mattr, "mattr", "", "override target CPU features (alias for -features)")
+	fs.StringVar(&f.linkerScript, "T", "", "linker script path for embedded/bare-metal targets (forwarded to ld.lld)")
+	fs.StringVar(&f.wasmProfile, "wasm-profile", "", "override Wasm profile (wasi|j32|j64)")
+}
+
+func (f *cliFlags) validate() error {
+	if f.cover {
+		return errors.New("-cover coverage instrumentation is not yet supported")
+	}
+	if pgo := strings.TrimSpace(f.pgo); pgo != "" && !strings.EqualFold(pgo, "off") {
+		return fmt.Errorf("-pgo=%q is not yet supported (omit -pgo or pass -pgo=off)", f.pgo)
+	}
+	if lto := strings.ToLower(strings.TrimSpace(f.lto)); lto != "" && lto != "off" && lto != "thin" && lto != "full" {
+		return fmt.Errorf("unsupported -lto %q (expected off|thin|full)", f.lto)
+	}
+	if _, err := build.ParseLDFlags([]string(f.ldflags)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
+	if err := f.validate(); err != nil {
+		return build.Config{}, err
+	}
+	mode, err := f.parseBuildMode()
+	if err != nil {
+		return build.Config{}, err
+	}
+	goos := os.Getenv("GOOS")
+	goarch := os.Getenv("GOARCH")
+	spec, err := target.Resolve(goos, goarch, f.targetName)
+	if err != nil {
+		return build.Config{}, err
+	}
+	if s := strings.TrimSpace(f.triple); s != "" {
+		spec.Triple = s
+	}
+	if s := strings.TrimSpace(f.mcpu); s != "" {
+		spec.CPU = s
+	}
+	if s := strings.TrimSpace(f.cpu); s != "" {
+		spec.CPU = s
+	}
+	if s := strings.TrimSpace(f.mattr); s != "" {
+		spec.Features = s
+	}
+	if s := strings.TrimSpace(f.features); s != "" {
+		spec.Features = s
+	}
+	if s := strings.TrimSpace(f.linkerScript); s != "" {
+		spec.LinkerScript = s
+	}
+	if s := strings.TrimSpace(f.wasmProfile); s != "" {
+		spec.WasmProfile = s
+	}
+	if s := strings.TrimSpace(f.gcProfile); s != "" {
+		spec.GC = s
+	}
+	coroMode := strings.TrimSpace(f.coroMode)
+	if coroMode == "" {
+		coroMode = strings.TrimSpace(f.scheduler)
+	}
+	if coroMode != "" {
+		spec.Scheduler = coroMode
+	}
+	spec.Finalize()
+
+	var tags []string
+	if strings.TrimSpace(f.tags) != "" {
+		for _, tok := range strings.FieldsFunc(f.tags, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			if tok != "" {
+				tags = append(tags, tok)
+			}
+		}
+	}
+	cacheDir := strings.TrimSpace(f.cacheDir)
+	if cacheDir == "" {
+		cacheDir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
+	}
+	return build.Config{
+		Dir:        dir,
+		OutputPath: f.output,
+		Target:     spec,
+		Mode:       mode,
+		OptLevel:   f.optLevel(),
+		LTO:        f.lto,
+		CoroMode:   coroMode,
+		GCProfile:  f.gcProfile,
+		BuildTags:  tags,
+		LDFlags:    slices.Clone([]string(f.ldflags)),
+		CacheDir:   cacheDir,
+		DebugInfo:  f.debugInfo,
+		Race:       f.race,
+		ASan:       f.asan,
+		LLVMPGO:    f.llvmPGO,
+		DebugTrace: f.debugTrace,
+		Jobs:       f.jobs,
+	}, nil
+}

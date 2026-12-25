@@ -72,7 +72,8 @@ func hasObjectLLGoMeta(o *types.Object) bool {
 		return true
 	}
 	return o.StorageClass() != types.StorageDefault ||
-		o.IsNonBlocking() || o.IsNoEscape() || o.IsNoCallback() || o.IsUintptrEscapes()
+		o.IsNonBlocking() || o.IsNoEscape() || o.IsNoCallback() || o.IsUintptrEscapes() ||
+		o.Section() != "" || o.Align() != 0 || o.Interrupt() != "" || o.IsWeak() || o.IsVolatile()
 }
 
 // lookupObject resolves LLGo object metadata for obj, falling back to the

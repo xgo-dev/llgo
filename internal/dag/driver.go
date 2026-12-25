@@ -523,19 +523,26 @@ func (d *Driver) buildWithGraph(
 			}
 		}
 		initArgsEnvSym := ""
-		if !prepared.spec.IsWasm() && slices.Contains(prepared.reachableOrder, "runtime") {
+		if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && slices.Contains(prepared.reachableOrder, "runtime") {
 			if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
 				initArgsEnvSym = "runtime.initArgsEnv"
 			}
 		}
-		entryRef, err := d.getOrBuildEntryMain(
-			diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", initArgsEnvSym, baseCodegenCfg, backendOpts,
-		)
-		if err != nil {
-			return nil, metrics, err
+		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
+		entryDefinesCMain := false
+		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 != nil {
+			entryDefinesCMain = entryL2.definesMain
 		}
-		inputs = append(inputs, linker.Input{Path: entryRef.Path, Kind: artifactKind})
-		inputDigests = append(inputDigests, entryRef.Digest)
+		if !entryDefinesCMain {
+			entryRef, err := d.getOrBuildEntryMain(
+				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", initArgsEnvSym, baseCodegenCfg, backendOpts,
+			)
+			if err != nil {
+				return nil, metrics, err
+			}
+			inputs = append(inputs, linker.Input{Path: entryRef.Path, Kind: artifactKind})
+			inputDigests = append(inputDigests, entryRef.Digest)
+		}
 	}
 
 	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.Extra)+len(cgoExtraFlags))
@@ -548,23 +555,25 @@ func (d *Driver) buildWithGraph(
 	}
 
 	linkCfg := linker.Config{
-		Target:      prepared.spec,
-		Tools:       nativeTC,
-		Output:      outPath,
-		WorkDir:     cfg.Dir,
-		BuildMode:   toLinkerBuildMode(cfg.Mode),
-		LTOMode:     toLinkerLTOMode(cfg.LTO),
-		LTOCacheDir: ltoCacheDir,
-		Inputs:      inputs,
-		Frameworks:  cgoFrameworks,
-		LibDirs:     cgoLibDirs,
-		Libs:        cgoLibs,
-		Strip:       prepared.ldSpec.Strip,
-		StripDebug:  prepared.ldSpec.StripDebug,
-		FastLink:    cfg.OptLevel == build.OptO0,
-		Race:        cfg.Race,
-		ASan:        cfg.ASan,
-		ExtraFlags:  extraLinkFlags,
+		Target:        prepared.spec,
+		Tools:         nativeTC,
+		Output:        outPath,
+		WorkDir:       cfg.Dir,
+		BuildMode:     toLinkerBuildMode(cfg.Mode),
+		LTOMode:       toLinkerLTOMode(cfg.LTO),
+		LTOCacheDir:   ltoCacheDir,
+		Inputs:        inputs,
+		Frameworks:    cgoFrameworks,
+		LibDirs:       cgoLibDirs,
+		Libs:          cgoLibs,
+		LinkerScript:  prepared.spec.LinkerScript,
+		Strip:         prepared.ldSpec.Strip,
+		StripDebug:    prepared.ldSpec.StripDebug,
+		FastLink:      cfg.OptLevel == build.OptO0,
+		Race:          cfg.Race,
+		ASan:          cfg.ASan,
+		ExtraFlags:    extraLinkFlags,
+		NoDefaultLibs: prepared.spec.IsBareMetal(),
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
 	if err != nil {

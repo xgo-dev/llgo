@@ -21,7 +21,7 @@ func IsFreestandingOrWasm(spec *target.Spec) bool {
 	if IsWasm(spec) {
 		return true
 	}
-	return spec != nil && (spec.GOOS == "none" || spec.GOOS == "baremetal")
+	return spec != nil && (spec.IsBareMetal() || spec.GOOS == "none" || spec.GOOS == "baremetal")
 }
 
 // IsARM64 reports whether spec targets 64-bit ARM.

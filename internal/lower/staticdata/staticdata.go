@@ -186,10 +186,14 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		if align == 0 {
 			align = int32(pt.Align())
 		}
+		linkage := lir.LinkExternal
+		if g.Weak {
+			linkage = lir.LinkExternWeak
+		}
 		return b.addGlobal(lir.Global{
 			Sym:        g.Sym,
 			TypeID:     physTID,
-			Linkage:    lir.LinkExternal,
+			Linkage:    linkage,
 			Vis:        lir.VisDefault,
 			TLSModel:   tlsModel,
 			ExternDecl: true,
@@ -203,11 +207,11 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		if goType.Kind() != goir.TypeString {
 			return fmt.Errorf("staticdata: -X string override for %q requires string global, got %s", g.Sym, goType.Kind())
 		}
-		return b.emitStringGlobal(g.Sym, []byte(overrideVal), g.Const, g.Align, tlsModel, section)
+		return b.emitStringGlobal(g.Sym, []byte(overrideVal), g.Const, g.Weak, g.Align, tlsModel, section)
 	}
 	switch goType.Kind() {
 	case goir.TypeString:
-		return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Align, tlsModel, section)
+		return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
 	case goir.TypeSlice:
 		return b.emitSliceGlobal(g, goType, tlsModel, section)
 	case goir.TypeStruct:
@@ -233,17 +237,25 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	if align == 0 {
 		align = int32(pt.Align())
 	}
+	linkage := b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal)
 	vis := b.symVis()
 	if g.Internal {
 		vis = lir.VisHidden
 	}
+	if g.Weak {
+		linkage = lir.LinkWeak
+		vis = lir.VisDefault
+	}
+	if section != "" {
+		vis = lir.VisDefault
+	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal), Vis: vis,
+		Sym: g.Sym, TypeID: physTID, Linkage: linkage, Vis: vis,
 		TLSModel: tlsModel, Const: g.Const, Align: align, Section: section, Data: data, Relocs: relocs,
 	})
 }
 
-func (b *builder) emitStringGlobal(sym string, content []byte, isConst bool, align int32, tls lir.TLSModel, section string) error {
+func (b *builder) emitStringGlobal(sym string, content []byte, isConst, isWeak bool, align int32, tls lir.TLSModel, section string) error {
 	tm := b.ensureTypes()
 	if align == 0 {
 		align = int32(b.wordSize)
@@ -262,8 +274,17 @@ func (b *builder) emitStringGlobal(sym string, content []byte, isConst bool, ali
 		b.putWord(hdr[b.wordSize:], uint64(len(content)))
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
+	linkage := b.globalLinkage(sym, len(content) > 0, isConst, false)
+	vis := b.symVis()
+	if isWeak {
+		linkage = lir.LinkWeak
+		vis = lir.VisDefault
+	}
+	if section != "" {
+		vis = lir.VisDefault
+	}
 	return b.addGlobal(lir.Global{
-		Sym: sym, TypeID: tm.StrHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst, false), Vis: b.symVis(),
+		Sym: sym, TypeID: tm.StrHdrT, Linkage: linkage, Vis: vis,
 		TLSModel: tls, Const: isConst, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }
@@ -301,12 +322,20 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		b.putWord(hdr[2*b.wordSize:3*b.wordSize], elemCount)
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
+	linkage := b.globalLinkage(g.Sym, len(content) > 0, g.Const, g.Internal)
 	vis := b.symVis()
 	if g.Internal {
 		vis = lir.VisHidden
 	}
+	if g.Weak {
+		linkage = lir.LinkWeak
+		vis = lir.VisDefault
+	}
+	if section != "" {
+		vis = lir.VisDefault
+	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: tm.SliceHdrT, Linkage: b.globalLinkage(g.Sym, len(content) > 0, g.Const, g.Internal), Vis: vis,
+		Sym: g.Sym, TypeID: tm.SliceHdrT, Linkage: linkage, Vis: vis,
 		TLSModel: tls, Const: g.Const, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }

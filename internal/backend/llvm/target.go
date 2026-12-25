@@ -39,12 +39,14 @@ type resolvedTarget struct {
 	isELF              bool
 	isCOFF             bool
 	isWasm             bool
+	isEmbedded         bool
 	isBigEndian        bool
 	defaultPersonality string
 	cpu                string
 	features           string
 	relocModel         string
 	codeModel          string
+	targetABI          string
 }
 
 func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
@@ -77,6 +79,8 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 		rt.features = spec.Features
 		rt.relocModel = spec.RelocationModel
 		rt.codeModel = spec.CodeModel
+		rt.isEmbedded = spec.IsBareMetal()
+		rt.targetABI = spec.TargetABI
 	}
 
 	rt.dataLayout = resolveDataLayout(triple, addrSize)

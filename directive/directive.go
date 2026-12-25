@@ -76,6 +76,9 @@ const (
 	KindLLGoNonBlocking // //llgo:nonblocking
 	KindLLGoSection     // //llgo:section <name> (top-level func or single package-level var)
 	KindLLGoAlign       // //llgo:align <N>      (single package-level var, power-of-two bytes)
+	KindLLGoInterrupt   // //llgo:interrupt [mode] (bare-metal hardware ISR handler func)
+	KindLLGoWeak        // //llgo:weak (weak symbol definition / extern_weak linker symbol)
+	KindLLGoVolatile    // //llgo:volatile (volatile MMIO loads/stores on func or var)
 
 	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
 	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib only)
@@ -120,8 +123,20 @@ const (
 	BuiltinNone BuiltinOp = iota
 
 	// Public llgo.* builtins (allowed in all packages)
-	BuiltinAsm     // llgo.asm
-	BuiltinSyscall // llgo.syscall
+	BuiltinAsm                  // llgo.asm
+	BuiltinSyscall              // llgo.syscall
+	BuiltinVolatileLoadUint8    // llgo.volatileLoadUint8
+	BuiltinVolatileLoadUint16   // llgo.volatileLoadUint16
+	BuiltinVolatileLoadUint32   // llgo.volatileLoadUint32
+	BuiltinVolatileLoadUint64   // llgo.volatileLoadUint64
+	BuiltinVolatileLoadUintptr  // llgo.volatileLoadUintptr
+	BuiltinVolatileLoad         // llgo.volatileLoad
+	BuiltinVolatileStoreUint8   // llgo.volatileStoreUint8
+	BuiltinVolatileStoreUint16  // llgo.volatileStoreUint16
+	BuiltinVolatileStoreUint32  // llgo.volatileStoreUint32
+	BuiltinVolatileStoreUint64  // llgo.volatileStoreUint64
+	BuiltinVolatileStoreUintptr // llgo.volatileStoreUintptr
+	BuiltinVolatileStore        // llgo.volatileStore
 
 	// Internal llgointernal.* builtins (allowed ONLY in ScopeRuntime & ScopeStdPatch)
 	BuiltinFuncAddr   // llgointernal.funcAddr
@@ -133,7 +148,11 @@ const (
 
 func (op BuiltinOp) Prefix() Prefix {
 	switch op {
-	case BuiltinAsm, BuiltinSyscall:
+	case BuiltinAsm, BuiltinSyscall,
+		BuiltinVolatileLoadUint8, BuiltinVolatileLoadUint16, BuiltinVolatileLoadUint32,
+		BuiltinVolatileLoadUint64, BuiltinVolatileLoadUintptr, BuiltinVolatileLoad,
+		BuiltinVolatileStoreUint8, BuiltinVolatileStoreUint16, BuiltinVolatileStoreUint32,
+		BuiltinVolatileStoreUint64, BuiltinVolatileStoreUintptr, BuiltinVolatileStore:
 		return PrefixLLGo
 	case BuiltinFuncAddr, BuiltinFuncPCABI0:
 		return PrefixLLGoInternal
@@ -169,6 +188,7 @@ type Directive struct {
 	Patterns      []string           // Valid for KindGoEmbed
 	Section       string             // Valid for KindLLGoSection
 	Align         int32              // Valid for KindLLGoAlign
+	Interrupt     string             // Valid for KindLLGoInterrupt ("default", "IRQ", "machine", ...)
 }
 
 func (d *Directive) Prefix() Prefix { return d.prefix }

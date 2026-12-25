@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -130,6 +131,63 @@ func (s *Spec) IsWindows() bool   { return s.info.Caps.Has(CapWindows) }
 func (s *Spec) IsDarwin() bool    { return s.info.Caps.Has(CapDarwin) }
 func (s *Spec) IsLinux() bool     { return s.info.Caps.Has(CapLinux) }
 func (s *Spec) UsesDwarfEH() bool { return s.info.Caps.Has(CapDwarfEH) }
+
+// IsBareMetal reports whether s targets a bare-metal embedded environment
+// without a host OS or WebAssembly runtime. Works reliably even on manually
+// constructed Spec values before Finalize() is called.
+func (s *Spec) IsBareMetal() bool {
+	if s == nil {
+		return false
+	}
+	if isWasmSpec(s) {
+		return false
+	}
+	return s.IsEmbedded() || isBareMetalSpec(s.Triple, s.GOOS, s.BuildTags)
+}
+
+// IsFreestanding reports whether s targets a freestanding environment without
+// a host OS runtime (bare-metal embedded MCUs or WebAssembly).
+func (s *Spec) IsFreestanding() bool {
+	if s == nil {
+		return false
+	}
+	return s.IsBareMetal() || isWasmSpec(s)
+}
+
+func isWasmSpec(s *Spec) bool {
+	if s.IsWasm() {
+		return true
+	}
+	goos := strings.ToLower(s.GOOS)
+	goarch := strings.ToLower(s.GOARCH)
+	triple := strings.ToLower(s.Triple)
+	return goos == "wasip1" || goos == "js" ||
+		goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" ||
+		strings.HasPrefix(triple, "wasm")
+}
+
+func isBareMetalSpec(triple, goos string, buildTags []string) bool {
+	goosLower := strings.ToLower(goos)
+	if goosLower == "none" || goosLower == "baremetal" {
+		return true
+	}
+	tripleLower := strings.ToLower(triple)
+	return strings.Contains(tripleLower, "none") ||
+		strings.Contains(tripleLower, "unknown-elf") ||
+		strings.HasPrefix(tripleLower, "thumb") ||
+		strings.HasPrefix(tripleLower, "avr") ||
+		strings.HasPrefix(tripleLower, "xtensa") ||
+		slices.Contains(buildTags, "baremetal")
+}
+
+// Finalize recomputes s's derived ABI widths and capability bitmask after
+// direct field overrides (such as CLI -triple, -cpu, -features, or -T flags).
+func (s *Spec) Finalize() {
+	if s == nil {
+		return
+	}
+	finalizeSpec(s)
+}
 
 // JSONTargetSpec mirrors the multi-inheritance target JSON schema (targets/*.json).
 // Pointer *FlexBool fields distinguish an explicit false override in a child

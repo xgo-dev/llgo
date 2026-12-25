@@ -15,9 +15,10 @@ import (
 type Mode uint8
 
 const (
-	ModeStackless Mode = iota // Default Native, Wasm, Embedded
+	ModeStackless Mode = iota // Default Native & Wasm (bare-metal defaults to ModeNone)
 	ModeStackful              // Pooled goroutine stacks on shared G/M/P
 	ModePthread               // 1:1 OS thread per goroutine
+	ModeNone                  // Single-goroutine bare-metal pass-through (zero splitting)
 )
 
 func (m Mode) NeedsSplitting() bool { return m == ModeStackless }
@@ -30,6 +31,8 @@ func (m Mode) String() string {
 		return "stackful"
 	case ModePthread:
 		return "pthread"
+	case ModeNone:
+		return "none"
 	default:
 		return "unknown"
 	}

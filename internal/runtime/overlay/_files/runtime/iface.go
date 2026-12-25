@@ -172,9 +172,15 @@ const (
 	reflectOffIndirMask  int32 = reflectOffIndirTag - 1
 )
 
+const (
+	reflectOffInitCap = 16
+	reflectOffCap     = 4096
+)
+
 var (
 	reflectOffLock rtMutex
-	reflectOffPtrs [4096]unsafe.Pointer
+	reflectOffPtrs unsafe.Pointer // *unsafe.Pointer, atomically published on grow
+	reflectOffCapN int32
 	reflectOffNext uint32 = 1
 )
 
@@ -184,11 +190,33 @@ func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 	}
 	reflectOffLock.lock()
 	id := int32(reflectOffNext)
-	if int(id) >= len(reflectOffPtrs) {
+	if int(id) >= reflectOffCap {
 		reflectOffLock.unlock()
 		return 0
 	}
-	reflectOffPtrs[id] = ptr
+	table := reflectOffPtrs
+	if int(id) >= int(reflectOffCapN) {
+		newCap := reflectOffCapN * 2
+		if newCap < reflectOffInitCap {
+			newCap = reflectOffInitCap
+		}
+		if newCap > reflectOffCap {
+			newCap = reflectOffCap
+		}
+		ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
+		newBuf := rtAllocZeroed(uintptr(newCap) * ptrSz)
+		if newBuf == nil {
+			reflectOffLock.unlock()
+			return 0
+		}
+		if table != nil && reflectOffNext > 1 {
+			memmove(newBuf, table, uintptr(reflectOffNext)*ptrSz)
+		}
+		rtAtomicStorePtr(&reflectOffPtrs, newBuf)
+		reflectOffCapN = newCap
+		table = newBuf
+	}
+	*(*unsafe.Pointer)(unsafe.Add(table, uintptr(id)*unsafe.Sizeof(unsafe.Pointer(nil)))) = ptr
 	rtAtomicStore32(&reflectOffNext, uint32(id+1))
 	reflectOffLock.unlock()
 	return reflectOffDynamicTag | id
@@ -200,8 +228,10 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
 	}
 	if off > 0 && (off&reflectOffDynamicTag) != 0 {
 		id := off & reflectOffIndexMask
-		if id > 0 && uint32(id) < rtAtomicLoad32(&reflectOffNext) {
-			return reflectOffPtrs[id]
+		limit := rtAtomicLoad32(&reflectOffNext)
+		table := rtAtomicLoadPtr(&reflectOffPtrs)
+		if table != nil && id > 0 && uint32(id) < limit {
+			return *(*unsafe.Pointer)(unsafe.Add(table, uintptr(id)*unsafe.Sizeof(unsafe.Pointer(nil))))
 		}
 		return nil
 	}

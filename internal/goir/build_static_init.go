@@ -58,35 +58,35 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 
 	// &CompositeLit -> pointer to synthetic static backing global (e.g. unicode.RangeTable).
 	if ue, ok := expr.(*ast.UnaryExpr); ok && ue.Op == token.AND && t.Kind() == TypePointer {
-		ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer)
-		if !ok {
-			return nil, nil, false
+		if ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer); ok {
+			if cl, ok := ast.Unparen(ue.X).(*ast.CompositeLit); ok {
+				elemGoT := ptrU.Elem()
+				elemTID := b.types.lower(elemGoT)
+				elemT := b.pkg.Type(elemTID)
+				if elemT.Size() <= 0 {
+					return nil, nil, false
+				}
+				elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
+				if !ok || int64(len(elemData)) != elemT.Size() {
+					return nil, nil, false
+				}
+				sym := e.allocSym()
+				bg := Global{
+					Sym:      sym,
+					TypeID:   elemTID,
+					Internal: true,
+					Align:    int32(max(elemT.Align(), 1)),
+				}
+				bg.SetData(elemData)
+				bg.SetRelocs(elemRelocs)
+				e.pending = append(e.pending, bg)
+				return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+			}
 		}
-		cl, ok := ast.Unparen(ue.X).(*ast.CompositeLit)
-		if !ok {
-			return nil, nil, false
-		}
-		elemGoT := ptrU.Elem()
-		elemTID := b.types.lower(elemGoT)
-		elemT := b.pkg.Type(elemTID)
-		if elemT.Size() <= 0 {
-			return nil, nil, false
-		}
-		elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
-		if !ok || int64(len(elemData)) != elemT.Size() {
-			return nil, nil, false
-		}
-		sym := e.allocSym()
-		bg := Global{
-			Sym:      sym,
-			TypeID:   elemTID,
-			Internal: true,
-			Align:    int32(max(elemT.Align(), 1)),
-		}
-		bg.SetData(elemData)
-		bg.SetRelocs(elemRelocs)
-		e.pending = append(e.pending, bg)
-		return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+	}
+
+	if data, relocs, ok := e.encodeAddrOrFunc(expr, t); ok {
+		return data, relocs, true
 	}
 
 	tv, ok := b.info.Types[expr]
@@ -211,10 +211,103 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 	return nil, nil, false
 }
 
+// encodeAddrOrFunc folds nil pointers, native C function references
+// (//llgo:cdecl types), &globalVar addresses, and constant address casts
+// (e.g., unsafe.Pointer(uintptr(0x20010000))) into static initializer bytes
+// and GlobalReloc entries so flash-resident vector tables require zero init().
+func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []GlobalReloc, bool) {
+	b := e.b
+	k := t.Kind()
+	if k != TypePointer && k != TypeUnsafePtr && k != TypeUintptr && !(k == TypeFunc && t.IsNativeFunc()) {
+		return nil, nil, false
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		if _, isNil := b.info.Uses[id].(*gotypes.Nil); isNil {
+			return make([]byte, t.Size()), nil, true
+		}
+	}
+
+	// Unwrap nested pointer / uintptr / unsafe.Pointer / native-func type conversions.
+	inner := expr
+	for {
+		call, ok := inner.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			break
+		}
+		ftv, ok := b.info.Types[ast.Unparen(call.Fun)]
+		if !ok || !ftv.IsType() {
+			break
+		}
+		inner = ast.Unparen(call.Args[0])
+	}
+
+	if id, ok := inner.(*ast.Ident); ok {
+		if _, isNil := b.info.Uses[id].(*gotypes.Nil); isNil {
+			return make([]byte, t.Size()), nil, true
+		}
+	}
+
+	// Native C function pointer (//llgo:cdecl func() / ISR handler).
+	if k == TypeFunc && t.IsNativeFunc() {
+		var fn *gotypes.Func
+		switch x := inner.(type) {
+		case *ast.Ident:
+			fn, _ = b.info.Uses[x].(*gotypes.Func)
+		case *ast.SelectorExpr:
+			fn, _ = b.info.Uses[x.Sel].(*gotypes.Func)
+		}
+		if fn != nil {
+			sym := b.funcSym(fn)
+			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+		}
+		return nil, nil, false
+	}
+
+	// Address of package-level global variable (&g, unsafe.Pointer(&g), uintptr(unsafe.Pointer(&g))).
+	if un, ok := inner.(*ast.UnaryExpr); ok && un.Op == token.AND {
+		if k == TypeUintptr && b.pkg.WordSize() != b.pkg.AddrSize() {
+			return nil, nil, false
+		}
+		var v *gotypes.Var
+		switch x := ast.Unparen(un.X).(type) {
+		case *ast.Ident:
+			v, _ = b.info.Uses[x].(*gotypes.Var)
+		case *ast.SelectorExpr:
+			v, _ = b.info.Uses[x.Sel].(*gotypes.Var)
+		}
+		if v != nil && isPackageVar(v) {
+			sym := b.globalSym(v)
+			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+		}
+	}
+
+	// Constant integer converted to pointer/unsafe.Pointer (e.g. MMIO base address).
+	if k == TypePointer || k == TypeUnsafePtr {
+		if tv, ok := b.info.Types[inner]; ok && tv.Value != nil {
+			if uv, ok := constant.Uint64Val(constant.ToInt(tv.Value)); ok {
+				buf := make([]byte, t.Size())
+				switch len(buf) {
+				case 2:
+					binary.LittleEndian.PutUint16(buf[:2], uint16(uv))
+				case 4:
+					binary.LittleEndian.PutUint32(buf[:4], uint32(uv))
+				case 8:
+					binary.LittleEndian.PutUint64(buf[:8], uv)
+				default:
+					return nil, nil, false
+				}
+				return buf, nil, true
+			}
+		}
+	}
+
+	return nil, nil, false
+}
+
 // encodeComposite folds pure-constant array, slice, and struct composite
-// literals (including nested static slices, strings, and &CompositeLit tables
-// such as unicode.RangeTable and hpack.staticTable) directly into static global
-// byte payloads and relocations, eliminating giant runtime init() functions.
+// literals (including nested static slices, strings, &CompositeLit tables,
+// and embedded interrupt vector tables) directly into static global byte
+// payloads and relocations, eliminating giant runtime init() functions.
 func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	if cl == nil {
 		return nil, nil, false

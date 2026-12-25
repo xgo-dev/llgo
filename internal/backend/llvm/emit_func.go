@@ -55,7 +55,6 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 
 	isDef := fn.NumBlocks() > 0
-	attrID := e.internFuncAttrGroup(&fn.Spec, isDef)
 
 	vis, err := llvmVisibility(fn.Spec.Vis)
 	if err != nil {
@@ -63,8 +62,12 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 
 	if !isDef {
+		attrID, err := e.internFuncAttrGroup(&fn.Spec, false)
+		if err != nil {
+			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+		}
 		e.out.WriteString("declare ")
-		if fn.Spec.Linkage == lir.LinkWeak {
+		if fn.Spec.Linkage == lir.LinkWeak || fn.Spec.Linkage == lir.LinkExternWeak {
 			e.out.WriteString("extern_weak ")
 		} else if _, err := llvmDefLinkage(fn.Spec.Linkage); err != nil {
 			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
@@ -98,6 +101,19 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	fs, err := e.prepareFuncState(fn, cabiPlan)
 	if err != nil {
 		return err
+	}
+	defSpec := fn.Spec
+	if fs.hasEH {
+		// Functions using invoke/landingpad must not simultaneously carry nounwind.
+		defSpec.Attr &^= lir.AttrNoUnwind
+	} else if e.rt.isEmbedded {
+		// Bare-metal targets have no unwind runtime (__aeabi_unwind_cpp_pr0);
+		// mark every non-EH definition (including reflectdata thunks) nounwind.
+		defSpec.Attr |= lir.AttrNoUnwind
+	}
+	attrID, err := e.internFuncAttrGroup(&defSpec, true)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}
 
 	// Definition header.

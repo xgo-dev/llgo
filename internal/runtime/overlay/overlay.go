@@ -51,6 +51,8 @@ type Config struct {
 	GoVersion    string // Optional version string (e.g. "go1.27.4" or "1.24")
 	GoMinor      int    // Optional explicit minor version override (>= 24); 0 auto-detects
 	Freestanding bool   // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
+	GCProfile    string // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
+	Scheduler    string // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
 }
 
 // SourceFile represents one resolved Go source file in an overlaid package.
@@ -68,6 +70,8 @@ type PackageSet struct {
 	GoVersion    string
 	GoMinor      int
 	Freestanding bool
+	GCProfile    string
+	Scheduler    string
 	Sources      []SourceFile
 	ReusedGOROOT []string
 	Hash         [32]byte
@@ -89,6 +93,14 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		return nil, err
 	}
 	freestanding := cfg.Freestanding || isFreestandingTarget(cfg.Target)
+	gcProfile := strings.ToLower(strings.TrimSpace(cfg.GCProfile))
+	if gcProfile == "" {
+		gcProfile = strings.ToLower(strings.TrimSpace(cfg.Target.GC))
+	}
+	scheduler := strings.ToLower(strings.TrimSpace(cfg.Scheduler))
+	if scheduler == "" {
+		scheduler = strings.ToLower(strings.TrimSpace(cfg.Target.Scheduler))
+	}
 
 	var embedDir string
 	switch pkgPath {
@@ -108,7 +120,7 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		return strings.Compare(a.Name(), b.Name())
 	})
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler)
 
 	ps := &PackageSet{
 		ImportPath:   pkgPath,
@@ -116,6 +128,8 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		GoVersion:    goVer,
 		GoMinor:      goMinor,
 		Freestanding: freestanding,
+		GCProfile:    gcProfile,
+		Scheduler:    scheduler,
 	}
 
 	if pkgPath == "runtime" {
@@ -239,10 +253,10 @@ func isFreestandingTarget(spec *target.Spec) bool {
 	if spec == nil {
 		return false
 	}
-	if spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.GOARCH == "wasm" {
+	if spec.IsWasm() || spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.GOARCH == "wasm" {
 		return true
 	}
-	return spec.GOOS == "none" || spec.GOOS == "baremetal"
+	return spec.IsEmbedded() || spec.IsFreestanding() || spec.GOOS == "none" || spec.GOOS == "baremetal"
 }
 
 func gorootReuseFiles() []string {
@@ -318,8 +332,19 @@ func parseGoMinor(ver string) int {
 	return v
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string) func(string) bool {
+	isWasm := spec.IsWasm() || spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
+		spec.GOOS == "wasip1" || spec.GOOS == "js"
+	isEmbedded := spec.IsBareMetal()
+	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
+	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
 	return func(tag string) bool {
+		if isEmbedded {
+			switch tag {
+			case "darwin", "linux", "windows", "unix", "wasip1", "js":
+				return false
+			}
+		}
 		switch tag {
 		case "llgo":
 			return true
@@ -332,11 +357,15 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool) func(st
 			}
 			return false
 		case "wasm":
-			return spec.GOARCH == "wasm" || spec.GOOS == "wasip1" || spec.GOOS == "js"
-		case "embedded":
-			return freestanding && spec.GOARCH != "wasm" && spec.GOOS != "wasip1" && spec.GOOS != "js"
+			return isWasm
+		case "embedded", "baremetal":
+			return isEmbedded
 		case "freestanding":
 			return freestanding
+		case "gc_nogc":
+			return isNoGC
+		case "sched_none":
+			return isSchedNone
 		case "32bit":
 			return is32BitTarget(spec)
 		case "64bit":
@@ -412,6 +441,8 @@ func computePackageHash(ps *PackageSet) [32]byte {
 	} else {
 		h.Write([]byte{0})
 	}
+	writeStr(ps.GCProfile)
+	writeStr(ps.Scheduler)
 	binary.LittleEndian.PutUint64(buf[:], uint64(len(ps.Sources)))
 	h.Write(buf[:])
 	for _, sf := range ps.Sources {

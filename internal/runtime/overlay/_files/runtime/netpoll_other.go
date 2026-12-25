@@ -1,4 +1,4 @@
-//go:build llgo && !darwin && !linux
+//go:build llgo && !darwin && !linux && !(embedded && sched_none)
 
 package runtime
 

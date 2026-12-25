@@ -91,29 +91,14 @@ type rawShard struct {
 
 // ShardCGU deterministically partitions a verified package-level CGU into
 // standalone, independently verified shard CGUs using hybrid sharding:
-//  1. Coroutine pairs (pkg.F and pkg.F$resume) are co-located in one atomic
-//     unit so F$resume keeps LinkInternal + VisHidden with zero cross-shard overhead.
-//  2. Oversized units (weight >= SoloFuncWeight) are isolated into dedicated
-//     solo shards (<id>#solo.<baseSym>) so giant functions never block or
-//     invalidate neighboring small functions and schedule at top priority.
-//  3. Ordinary units map deterministically via FNV-1a(baseSym) % K into stable
-//     hash-bucket shards (<id>#s0..#s{K-1}), where K depends only on coarse
-//     power-of-2 tiers of ordinary unit count so body edits never reshuffle buckets.
-//  4. Single-shard private/internal globals (such as string literals or a
-//     single-owner TLS global) co-locate with their sole referencing code shard;
-//     shared/exported/reloc-referenced globals reside in <id>#data.
-//  5. Cross-shard references to LinkInternal/LinkPrivate definitions promote
-//     cleanly to LinkExternal + VisHidden, and cross-shard references to
-//     LinkOnceODR definitions promote to LinkWeakODR (preserving ODR
-//     deduplication and source visibility while preventing LLVM GlobalDCE
-//     from discarding unreferenced-in-shard definitions), with matching
-//     LinkExternal Func declarations materialized in referencing shards.
-//  6. Optional DWARF DebugInfo is filtered per shard: defined subprograms move
-//     exclusively to their owning shard, replicated inline helpers retain their
-//     defined subprogram in every shard that includes them, external declaration
-//     subprograms are retained in each referencing shard that declares them,
-//     DebugVar TypeIDs are remapped, UnitName is rewritten to the shard ID, and
-//     shards with no retained subprograms (such as #data) receive nil DebugInfo.
+//  1. Coroutine pairs (F and F$resume) co-locate in one atomic unit.
+//  2. Oversized units (weight >= SoloFuncWeight) isolate into solo shards.
+//  3. Ordinary units map via FNV-1a(baseSym) % K into hash-bucket shards.
+//  4. Single-shard private/internal globals co-locate with their sole code
+//     shard; shared/exported/reloc-referenced globals reside in <id>#data.
+//  5. Cross-shard local defs promote to LinkExternal+VisHidden (LinkOnceODR
+//     to LinkWeakODR) with matching Func declarations in referencing shards.
+//  6. Optional DWARF DebugInfo is filtered per shard (nil when empty).
 //
 // Small packages below threshold return []*CGU{cgu} zero-copy.
 func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
@@ -254,7 +239,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	extDeclGlobalBySym := make(map[string]int)
 	for gi := range cgu.Globals {
 		g := &cgu.Globals[gi]
-		if g.ExternDecl {
+		if g.ExternDecl || g.Linkage == LinkExternWeak {
 			extDeclGlobalBySym[g.Sym] = gi
 		} else {
 			globalIdxBySym[g.Sym] = gi
@@ -276,7 +261,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 	referencedByGlobal := make([]bool, len(cgu.Globals))
 	for gi := range cgu.Globals {
-		if cgu.Globals[gi].ExternDecl {
+		if cgu.Globals[gi].ExternDecl || cgu.Globals[gi].Linkage == LinkExternWeak {
 			continue
 		}
 		for _, rel := range cgu.Globals[gi].Relocs {
@@ -290,7 +275,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	globalToShard := make(map[string]int, len(cgu.Globals))
 	for gi := range cgu.Globals {
 		g := &cgu.Globals[gi]
-		if g.ExternDecl {
+		if g.ExternDecl || g.Linkage == LinkExternWeak {
 			continue
 		}
 		localLink := g.Linkage == LinkPrivate || g.Linkage == LinkInternal
@@ -424,7 +409,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			sc.Globals = append(sc.Globals, g)
 		}
 
-		// Copy referenced external global declarations in deterministic order.
+		// Copy referenced external global declarations (including extern_weak) in deterministic order.
 		if len(shardNeedExtGlobal[sIdx]) > 0 {
 			extSyms := make([]string, 0, len(shardNeedExtGlobal[sIdx]))
 			for sym := range shardNeedExtGlobal[sIdx] {
@@ -434,6 +419,8 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			for _, sym := range extSyms {
 				g := cgu.Globals[extDeclGlobalBySym[sym]]
 				g.TypeID = tr.remap(g.TypeID)
+				g.Data = nil
+				g.Relocs = nil
 				sc.Globals = append(sc.Globals, g)
 			}
 		}

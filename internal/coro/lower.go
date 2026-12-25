@@ -18,7 +18,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 	switch opts.Mode {
 	case ModeStackless:
 		// Full converged 2-symbol lowering below.
-	case ModeStackful, ModePthread:
+	case ModeStackful, ModePthread, ModeNone:
 		// Clean pass-through: zero splitting, zero cloning!
 		return nil
 	default:
@@ -37,6 +37,10 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 		if liveSet != nil && !liveSet[fn.Sym()] {
 			// Provably dead unreachable function: skip Stage 5 splitting completely.
+			continue
+		}
+		if fn.Interrupt() != "" {
+			// Hardware interrupt handlers execute on an exception frame and must never be coroutine-split.
 			continue
 		}
 		if work.PkgPath() == "runtime" && fn.IsNoSplit() {

@@ -269,7 +269,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.facts != nil {
 		esc = pl.facts.Func(fn.Sym()).Escape()
 	}
-	if fn.IsDefined() && fn.Sig().IsNativeFunc() {
+	noWrapNative := fn.Interrupt() != "" ||
+		(fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"))
+	if fn.IsDefined() && fn.Sig().IsNativeFunc() && !noWrapNative {
 		return pl.lowerNativeDefinedFunc(fn, esc)
 	}
 	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
@@ -320,6 +322,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 			spec.Platform.WasmImportName = fn.WasmImportName()
 		}
 	}
+	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 
 	lirFn := pl.cgu.AddFunc(spec)
 	pl.seenFuncs[fn.Sym()] = true

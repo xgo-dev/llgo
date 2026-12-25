@@ -325,7 +325,7 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 }
 
 func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool {
-	if IsWasm(e.Target) {
+	if IsFreestandingOrWasm(e.Target) {
 		return false
 	}
 	emitLoad := func(ty lir.TypeID, ord int64, isPtr bool) bool {

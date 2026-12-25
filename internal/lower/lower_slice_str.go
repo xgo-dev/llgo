@@ -537,6 +537,10 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		return e.LowerLinuxSyscall(v)
 	}
 
+	if handled, err := fl.tryLowerEmbeddedIntrinsic(v); handled || err != nil {
+		return err
+	}
+
 	if v.IsMemory() {
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.voidT, v.AuxInt(), sym, fl.resolveArgs(v)...)
 		return nil

@@ -315,6 +315,7 @@ const (
 	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
 	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
 	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
+	FlagVolatile                          // Volatile MMIO load/store (//llgo:volatile, llgo.volatile*, runtime/volatile)
 )
 
 const (
@@ -371,6 +372,8 @@ const (
 	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
 	PolicyNonBlocking
 	PolicyLinkOnce // Deduplicated generic/cross-package instantiation (LinkOnceODR)
+	PolicyWeak     // Weak symbol linkage (//llgo:weak)
+	PolicyVolatile // Non-local pointer loads/stores emit FlagVolatile (//llgo:volatile)
 )
 
 // IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so

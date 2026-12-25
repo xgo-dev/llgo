@@ -57,7 +57,19 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 		var err error
 		baseDir, err = findTargetsDir()
 		if err != nil {
+			if preset, ok := BuiltinPreset(name); ok {
+				return preset, nil
+			}
 			return nil, err
+		}
+	}
+
+	if !isFile {
+		cand := filepath.Join(baseDir, name+".json")
+		if _, err := os.Stat(cand); os.IsNotExist(err) {
+			if preset, ok := BuiltinPreset(name); ok {
+				return preset, nil
+			}
 		}
 	}
 
@@ -253,6 +265,8 @@ func (s *Spec) EffectiveTriple() string {
 			return "arm-none-eabi"
 		case "thumb":
 			return "thumbv7em-none-eabihf"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-none-elf"
 		case "riscv32":
 			return "riscv32-unknown-none-elf"
 		case "riscv64":
@@ -318,6 +332,23 @@ func defaultTriple(goos, goarch string) string {
 		case "arm64":
 			return "aarch64-unknown-freebsd"
 		}
+	case "none", "baremetal":
+		switch goarch {
+		case "arm":
+			return "arm-none-eabi"
+		case "thumb":
+			return "thumbv7em-none-eabihf"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-none-elf"
+		case "riscv32":
+			return "riscv32-unknown-none-elf"
+		case "riscv64":
+			return "riscv64-unknown-none-elf"
+		case "avr":
+			return "avr-unknown-unknown"
+		case "xtensa":
+			return "xtensa-esp32-elf"
+		}
 	}
 	return ""
 }
@@ -325,9 +356,11 @@ func defaultTriple(goos, goarch string) string {
 func finalizeSpec(spec *Spec) {
 	var caps Caps
 	tripleLower := strings.ToLower(spec.Triple)
+	goosLower := strings.ToLower(spec.GOOS)
+	goarchLower := strings.ToLower(spec.GOARCH)
 
 	// OS / platform classification.
-	switch spec.GOOS {
+	switch goosLower {
 	case "darwin", "ios":
 		caps |= CapDarwin | CapMachO | CapDwarfEH | CapNativeGoGC
 	case "linux":
@@ -338,31 +371,43 @@ func finalizeSpec(spec *Spec) {
 		caps |= CapWindows | CapCOFF | CapNativeGoGC
 	case "wasip1", "js":
 		caps |= CapWasm
+	case "none", "baremetal":
+		caps |= CapEmbedded | CapELF
 	}
-	if spec.GOARCH == "wasm" || strings.HasPrefix(tripleLower, "wasm") {
+	if goarchLower == "wasm" || goarchLower == "wasm32" || goarchLower == "wasm64" || strings.HasPrefix(tripleLower, "wasm") {
 		caps |= CapWasm
 	}
-	if strings.Contains(tripleLower, "none") || strings.Contains(tripleLower, "unknown-elf") ||
-		slices.Contains(spec.BuildTags, "baremetal") {
+	if isBareMetalSpec(spec.Triple, spec.GOOS, spec.BuildTags) {
 		caps |= CapEmbedded | CapELF
+	}
+	// Bare-metal embedded targets never use host OS syscalls or DWARF libunwind EH,
+	// even when legacy TinyGo board JSONs carry "goos": "linux" alongside "baremetal".
+	if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {
+		caps &^= CapLinux | CapDarwin | CapWindows | CapMachO | CapCOFF | CapDwarfEH | CapNativeGoGC
 	}
 
 	// Architecture classification.
 	switch {
-	case spec.GOARCH == "arm64" || strings.HasPrefix(tripleLower, "aarch64") || strings.HasPrefix(tripleLower, "arm64"):
-		caps |= CapAArch64 | CapPreserveMostCC
-	case spec.GOARCH == "amd64" || strings.HasPrefix(tripleLower, "x86_64"):
-		caps |= CapX86_64 | CapPreserveMostCC
+	case goarchLower == "arm64" || goarchLower == "aarch64" || strings.HasPrefix(tripleLower, "aarch64") || strings.HasPrefix(tripleLower, "arm64"):
+		caps |= CapAArch64
+		if !caps.Has(CapEmbedded) {
+			caps |= CapPreserveMostCC
+		}
+	case goarchLower == "amd64" || goarchLower == "x86_64" || strings.HasPrefix(tripleLower, "x86_64"):
+		caps |= CapX86_64
+		if !caps.Has(CapEmbedded) {
+			caps |= CapPreserveMostCC
+		}
 		if !caps.Has(CapWindows) {
 			caps |= CapSysVAmd64
 		}
-	case spec.GOARCH == "386" || strings.HasPrefix(tripleLower, "i386") || strings.HasPrefix(tripleLower, "i686"):
+	case goarchLower == "386" || goarchLower == "x86" || strings.HasPrefix(tripleLower, "i386") || strings.HasPrefix(tripleLower, "i686"):
 		caps |= CapX86_32
-	case strings.HasPrefix(tripleLower, "riscv32"):
+	case goarchLower == "riscv32" || strings.HasPrefix(tripleLower, "riscv32"):
 		caps |= CapRISCV32
-	case strings.HasPrefix(tripleLower, "thumb"):
+	case goarchLower == "thumb" || strings.HasPrefix(tripleLower, "thumb"):
 		caps |= CapThumb
-	case strings.HasPrefix(tripleLower, "xtensa"):
+	case goarchLower == "xtensa" || strings.HasPrefix(tripleLower, "xtensa"):
 		caps |= CapXtensa
 	}
 
@@ -379,16 +424,16 @@ func finalizeSpec(spec *Spec) {
 		} else {
 			ptrSize, wordSize, i64Align = 4, 8, 8
 		}
-	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || spec.GOARCH == "arm":
+	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || goarchLower == "arm":
 		ptrSize, wordSize, i64Align = 4, 4, 4
-	case strings.HasPrefix(tripleLower, "avr"):
+	case goarchLower == "avr" || strings.HasPrefix(tripleLower, "avr"):
 		ptrSize, wordSize, i64Align = 2, 2, 1
 	}
 
 	if spec.GC == "" {
 		switch {
-		case caps.Has(CapEmbedded):
-			spec.GC = "tiny"
+		case caps.Has(CapEmbedded) && !caps.Has(CapWasm):
+			spec.GC = "none"
 		case caps.Has(CapWasm):
 			spec.GC = "linear"
 		default:
@@ -396,7 +441,11 @@ func finalizeSpec(spec *Spec) {
 		}
 	}
 	if spec.Scheduler == "" {
-		spec.Scheduler = "stackless"
+		if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {
+			spec.Scheduler = "none"
+		} else {
+			spec.Scheduler = "stackless"
+		}
 	}
 
 	spec.info = Info{

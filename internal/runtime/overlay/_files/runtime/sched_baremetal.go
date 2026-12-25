@@ -1,0 +1,508 @@
+//go:build llgo && embedded && sched_none
+
+package runtime
+
+import "unsafe"
+
+// Minimal single-goroutine bare-metal substrate for -scheduler=none.
+// Uses plain static globals (zero TLS relocations / zero __aeabi_read_tp),
+// zero runqueues, zero timer heaps, and zero netpoll descriptors.
+
+type shadowFrame struct {
+	prev    *shadowFrame
+	nslots  uint32
+	nranges uint32
+}
+
+type mState struct {
+	cState int32
+}
+
+// tlsState matches runtime.tlsState hot prefix:
+// gcFrame @0, suspFrame @wordSize, m @2*wordSize, curG @3*wordSize, closureCtx @4*wordSize.
+type tlsState struct {
+	gcFrame    *shadowFrame
+	suspFrame  unsafe.Pointer
+	m          *mState
+	curG       unsafe.Pointer
+	closureCtx unsafe.Pointer
+}
+
+type coroFrameHeader struct {
+	child  unsafe.Pointer
+	resume uintptr
+	state  int32
+	flags  uint32
+}
+
+type rtFuncVal struct {
+	fn uintptr
+}
+
+var (
+	gMainM mState
+	gTLS   tlsState
+)
+
+//go:nosplit
+func tlsPtr() unsafe.Pointer {
+	if gTLS.m == nil {
+		gTLS.m = &gMainM
+	}
+	return unsafe.Pointer(&gTLS)
+}
+
+//go:nosplit
+func gcPush(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	f.prev = t.gcFrame
+	t.gcFrame = f
+}
+
+//go:nosplit
+func gcPush1(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	f.nslots = 1
+	f.nranges = 0
+	f.prev = t.gcFrame
+	t.gcFrame = f
+}
+
+//go:nosplit
+func gcPush2(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	f.nslots = 2
+	f.nranges = 0
+	f.prev = t.gcFrame
+	t.gcFrame = f
+}
+
+//go:nosplit
+func gcPush3(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	f.nslots = 3
+	f.nranges = 0
+	f.prev = t.gcFrame
+	t.gcFrame = f
+}
+
+//go:nosplit
+func gcPush4(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	f.nslots = 4
+	f.nranges = 0
+	f.prev = t.gcFrame
+	t.gcFrame = f
+}
+
+//go:nosplit
+func gcPushN(tls, frame unsafe.Pointer) {
+	gcPush(tls, frame)
+}
+
+//go:nosplit
+func gcPop(tls, frame unsafe.Pointer) {
+	t := (*tlsState)(tls)
+	f := (*shadowFrame)(frame)
+	t.gcFrame = f.prev
+}
+
+//go:nosplit
+func gcWriteBarrier(tls, dst, val unsafe.Pointer) {
+	_ = tls
+	if gcPhase != gcPhaseMark || dst == nil {
+		return
+	}
+	if oldVal := *(*unsafe.Pointer)(dst); oldVal != nil {
+		gcShade(oldVal)
+	}
+	if val != nil {
+		gcShade(val)
+	}
+}
+
+//go:nosplit
+func gcWriteBarrierRange(tls, dst unsafe.Pointer, size uintptr) {
+	_ = tls
+	if gcPhase != gcPhaseMark || dst == nil || size == 0 {
+		return
+	}
+	gcShadeRangeWords(dst, size)
+}
+
+//go:nosplit
+func gcScanSchedRoots() {}
+
+//go:nosplit
+func keepAlive(p unsafe.Pointer) { _ = p }
+
+func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	if envSize < ptrSize {
+		envSize = ptrSize
+	}
+	p := gcAlloc(envSize, nil)
+	*(*uintptr)(p) = uintptr(fnAddr)
+	return p
+}
+
+//go:nosplit
+func setClosureCtx(fnVal unsafe.Pointer) {
+	gTLS.closureCtx = fnVal
+}
+
+//go:nosplit
+func getClosureCtx() unsafe.Pointer {
+	return gTLS.closureCtx
+}
+
+//go:nosplit
+func exitsyscall(tls, m unsafe.Pointer) { _, _ = tls, m }
+
+//go:nosplit
+func cgocallbackEnter() int32 {
+	if gTLS.m == nil {
+		gTLS.m = &gMainM
+	}
+	prev := gTLS.m.cState
+	gTLS.m.cState = 0
+	return prev
+}
+
+//go:nosplit
+func cgocallbackExit(saved int32) {
+	if saved != 0 {
+		if gTLS.m == nil {
+			gTLS.m = &gMainM
+		}
+		gTLS.m.cState = 1
+	}
+}
+
+//go:nosplit
+func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
+	_ = exData
+	gTLS.suspFrame = nil
+	if saved != 0 {
+		if gTLS.m == nil {
+			gTLS.m = &gMainM
+		}
+		gTLS.m.cState = 1
+	}
+}
+
+//go:nosplit
+func preemptCheck() {}
+
+//go:nosplit
+func coroSuspend(state int32, frame unsafe.Pointer) {
+	_, _ = state, frame
+	rtFatalWrite("llgo runtime: suspend requires -scheduler=cooperative\n")
+	osExit(2)
+}
+
+func newproc(fn, args unsafe.Pointer) {
+	_, _ = fn, args
+	rtFatalWrite("llgo runtime: goroutines require -scheduler=cooperative\n")
+	osExit(2)
+}
+
+func newprocFunc(f func()) {
+	_ = f
+	rtFatalWrite("llgo runtime: goroutines require -scheduler=cooperative\n")
+	osExit(2)
+}
+
+func Goexit()              { osExit(0) }
+func Gosched()             {}
+func GC()                  { rtRunGC() }
+func Breakpoint()          {}
+func LockOSThread()        {}
+func UnlockOSThread()      {}
+func NumCPU() int          { return 1 }
+func GOMAXPROCS(n int) int { _ = n; return 1 }
+func NumGoroutine() int    { return 1 }
+func KeepAlive(x any)      { _ = x }
+func rtScheduleLoop()      {}
+
+// Minimal buffered single-goroutine channel support.
+
+type bmChan struct {
+	elemSize uintptr
+	cap      int
+	count    int
+	sendx    int
+	recvx    int
+	closed   bool
+	buf      unsafe.Pointer
+}
+
+func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
+	if size < 0 {
+		rtFatalWrite("panic: makechan: size out of range\n")
+		osExit(2)
+	}
+	elemSize := unsafe.Sizeof(uintptr(0))
+	if chanRTTI != nil {
+		ct := (*rtABIChanType)(chanRTTI)
+		if (ct.kind&abiKindMask) == abiKindChan && ct.elem != nil {
+			elemSize = ct.elem.size
+		}
+	}
+	ch := (*bmChan)(rtAllocZeroed(unsafe.Sizeof(bmChan{})))
+	ch.elemSize = elemSize
+	ch.cap = size
+	if size > 0 && elemSize > 0 {
+		const maxAlloc = ^uintptr(0) >> 1
+		if bmMulExceeds(uintptr(size), elemSize, maxAlloc) {
+			rtFatalWrite("panic: makechan: size out of range\n")
+			osExit(2)
+		}
+		ch.buf = rtAllocZeroed(elemSize * uintptr(size))
+	}
+	return unsafe.Pointer(ch)
+}
+
+func chansend(chRaw, val unsafe.Pointer, block bool) bool {
+	if chRaw == nil {
+		if !block {
+			return false
+		}
+		rtFatalWrite("fatal error: send on nil channel\n")
+		osExit(2)
+	}
+	ch := (*bmChan)(chRaw)
+	if ch.closed {
+		rtFatalWrite("panic: send on closed channel\n")
+		osExit(2)
+	}
+	if ch.count < ch.cap {
+		if ch.elemSize > 0 && val != nil && ch.buf != nil {
+			dst := unsafe.Add(ch.buf, uintptr(ch.sendx)*ch.elemSize)
+			memmove(dst, val, ch.elemSize)
+		}
+		ch.sendx++
+		if ch.sendx >= ch.cap {
+			ch.sendx = 0
+		}
+		ch.count++
+		return true
+	}
+	if !block {
+		return false
+	}
+	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+	osExit(2)
+	return false
+}
+
+func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
+	if chRaw == nil {
+		if !block {
+			return false, false
+		}
+		rtFatalWrite("fatal error: receive on nil channel\n")
+		osExit(2)
+	}
+	ch := (*bmChan)(chRaw)
+	if ch.count > 0 {
+		if ch.elemSize > 0 && val != nil && ch.buf != nil {
+			src := unsafe.Add(ch.buf, uintptr(ch.recvx)*ch.elemSize)
+			memmove(val, src, ch.elemSize)
+		}
+		ch.recvx++
+		if ch.recvx >= ch.cap {
+			ch.recvx = 0
+		}
+		ch.count--
+		return true, true
+	}
+	if ch.closed {
+		if ch.elemSize > 0 && val != nil {
+			memclrNoHeapPointers(val, ch.elemSize)
+		}
+		return true, false
+	}
+	if !block {
+		return false, false
+	}
+	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+	osExit(2)
+	return false, false
+}
+
+func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
+	_ = hasOk
+	_, ok := chanrecv(chRaw, dst, true)
+	return ok
+}
+
+func closechan(chRaw unsafe.Pointer) {
+	if chRaw == nil {
+		rtFatalWrite("panic: close of nil channel\n")
+		osExit(2)
+	}
+	ch := (*bmChan)(chRaw)
+	if ch.closed {
+		rtFatalWrite("panic: close of closed channel\n")
+		osExit(2)
+	}
+	ch.closed = true
+}
+
+func chanlen(chRaw unsafe.Pointer) int {
+	if chRaw == nil {
+		return 0
+	}
+	return (*bmChan)(chRaw).count
+}
+
+func chancap(chRaw unsafe.Pointer) int {
+	if chRaw == nil {
+		return 0
+	}
+	return (*bmChan)(chRaw).cap
+}
+
+// bmSelectCase mirrors the compiler's 4-word rtSelectCase layout
+// (dir, typ, ch, val) emitted by Stage 2 build_async.go.
+type bmSelectCase struct {
+	dir int
+	typ unsafe.Pointer
+	ch  unsafe.Pointer
+	val unsafe.Pointer
+}
+
+// bmMulExceeds reports whether a*b > limit without using hardware division or
+// 64-bit multiply libcalls (safe on thumbv6m / riscv32 without libgcc).
+//
+//go:nosplit
+func bmMulExceeds(a, b, limit uintptr) bool {
+	if a == 0 || b == 0 {
+		return false
+	}
+	if a > limit || b > limit {
+		return true
+	}
+	var prod uintptr
+	for b > 0 {
+		if b&1 != 0 {
+			if a > limit-prod {
+				return true
+			}
+			prod += a
+		}
+		b >>= 1
+		if b > 0 {
+			if a > limit-a {
+				return true
+			}
+			a += a
+		}
+	}
+	return false
+}
+
+//go:nosplit
+func bmSelectRandNext() uint32 {
+	s := bmRandState
+	if s == 0 {
+		s = 0x9e3779b97f4a7c15
+	}
+	s ^= s << 13
+	s ^= s >> 7
+	s ^= s << 17
+	bmRandState = s
+	return uint32(s >> 32)
+}
+
+//go:nosplit
+func rtFastrand() uint32 {
+	return bmSelectRandNext()
+}
+
+//go:nosplit
+func rtFastrandn(n uint32) uint32 {
+	if n <= 1 {
+		return 0
+	}
+	mask := n - 1
+	mask |= mask >> 1
+	mask |= mask >> 2
+	mask |= mask >> 4
+	mask |= mask >> 8
+	mask |= mask >> 16
+	for {
+		v := bmSelectRandNext() & mask
+		if v < n {
+			return v
+		}
+	}
+}
+
+// bmSelectRandIntn returns a uniform unbiased integer in [0, n) using pure
+// bitmask rejection sampling (zero division/modulo libcalls on thumbv6m/rv32).
+func bmSelectRandIntn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return int(rtFastrandn(uint32(n)))
+}
+
+func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
+	if ncases <= 0 || cas0 == nil {
+		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+		osExit(2)
+	}
+	caseSz := unsafe.Sizeof(bmSelectCase{})
+	defIdx := -1
+	var order [16]int
+	useShuffle := ncases <= len(order)
+	start := 0
+	if useShuffle {
+		for i := 0; i < ncases; i++ {
+			order[i] = i
+		}
+		for i := ncases - 1; i > 0; i-- {
+			j := bmSelectRandIntn(i + 1)
+			order[i], order[j] = order[j], order[i]
+		}
+	} else {
+		start = bmSelectRandIntn(ncases)
+	}
+	for step := 0; step < ncases; step++ {
+		i := step
+		if useShuffle {
+			i = order[step]
+		} else {
+			i = start + step
+			if i >= ncases {
+				i -= ncases
+			}
+		}
+		c := (*bmSelectCase)(unsafe.Add(cas0, uintptr(i)*caseSz))
+		switch c.dir {
+		case 0, 3:
+			defIdx = i
+		case 1:
+			if chansend(c.ch, c.val, false) {
+				return i, true
+			}
+		case 2:
+			if sel, ok := chanrecv(c.ch, c.val, false); sel {
+				return i, ok
+			}
+		}
+	}
+	if defIdx >= 0 {
+		return defIdx, false
+	}
+	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+	osExit(2)
+	return -1, false
+}

@@ -112,6 +112,9 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 		if wp := strings.TrimSpace(cfg.Target.WasmProfile); wp != "" {
 			args = append(args, "-wasm-profile="+wp)
 		}
+		if ls := strings.TrimSpace(cfg.Target.LinkerScript); ls != "" {
+			args = append(args, "-T="+ls)
+		}
 	}
 
 	if bm := buildModeFlag(cfg.Mode); bm != "" {

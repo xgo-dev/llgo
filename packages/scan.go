@@ -41,6 +41,12 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 		if spec.GOARCH != "" {
 			goarch = spec.GOARCH
 		}
+		if spec.IsBareMetal() {
+			// Legacy TinyGo board JSONs may carry "goos": "linux" alongside
+			// "baremetal"; normalize effective GOOS so host *_linux.go files
+			// and //go:build linux / unix tags are never selected.
+			goos = "none"
+		}
 	}
 
 	tags := make(map[string]bool, 48)
@@ -51,6 +57,11 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 	if isUnixOS(goos) {
 		tags["unix"] = true
 	}
+	if spec != nil && spec.IsBareMetal() {
+		tags["baremetal"] = true
+		tags["embedded"] = true
+		tags["freestanding"] = true
+	}
 
 	cgoEnv := strings.TrimSpace(os.Getenv("CGO_ENABLED"))
 	switch cgoEnv {
@@ -59,7 +70,7 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 		tags["cgobindings"] = true
 	default:
 		isWasm := (spec != nil && spec.IsWasm()) || goarch == "wasm"
-		isEmb := spec != nil && spec.IsEmbedded()
+		isEmb := spec != nil && spec.IsBareMetal()
 		if !isWasm && !isEmb {
 			tags["cgo"] = true
 		}
@@ -578,7 +589,7 @@ func extractAsmGlobalDefs(src []byte) []string {
 	seen := make(map[string]bool, len(matches))
 	for _, m := range matches {
 		sym := strings.TrimSpace(string(m[1]))
-		sym = strings.TrimPrefix(sym, "·")
+		sym = strings.TrimPrefix(sym, "\u00b7")
 		if sym != "" {
 			seen[sym] = true
 		}
