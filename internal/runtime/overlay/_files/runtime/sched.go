@@ -76,7 +76,8 @@ const (
 	waitReasonCoroutine  uint8 = 8
 	waitReasonGosched    uint8 = 9
 
-	runnextStreakCap = 4
+	runnextStreakCap      = 4
+	rtMaxInlineSpawnDepth = 8
 )
 
 // g represents a stackless goroutine scheduled by the pure-Go runtime.
@@ -120,10 +121,11 @@ type schedState struct {
 }
 
 var (
-	rtSched        schedState
-	rtMaxProcs     int = 1
-	rtNumG         int = 1
-	rtLockedThread int
+	rtSched            schedState
+	rtMaxProcs         int = 1
+	rtNumG             int = 1
+	rtLockedThread     int
+	rtInlineSpawnDepth int
 )
 
 //go:nosplit
@@ -575,15 +577,48 @@ func gopark(reason uint8) {
 
 //go:nosplit
 func goready(gp *g) {
+	goreadyMode(gp, true)
+}
+
+//go:nosplit
+func goreadyTail(gp *g) {
+	goreadyMode(gp, false)
+}
+
+//go:nosplit
+func goreadyMode(gp *g, next bool) {
 	if gp == nil || gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
 		return
 	}
 	gp.parked = false
 	gp.waitReason = waitReasonZero
 	gp.status = gRunnable
-	runqPut(gp, true)
+	runqPut(gp, next)
 }
 
+// rtMaybeStepNewG gives a newly spawned goroutine an immediate cooperative step
+// (bounded by rtMaxInlineSpawnDepth so recursive goroutine chains cannot blow
+// the C stack). On a single-M cooperative scheduler this lets short workers
+// such as `go cancel()` run before a caller enters an unyielding atomic poll
+// loop (e.g. context.TestContextErrDoneRace), while blocking workers park on
+// their first channel/mutex/timer operation and immediately return control.
+//
+//go:nosplit
+func rtMaybeStepNewG(gp *g) {
+	if gcInProgress != 0 || rtInlineSpawnDepth >= rtMaxInlineSpawnDepth {
+		runqPut(gp, true)
+		return
+	}
+	rtInlineSpawnDepth++
+	rtStepG(gp)
+	rtInlineSpawnDepth--
+}
+
+// newproc spawns a raw function pointer goroutine. Like newprocFunc, it uses
+// bounded inline spawn stepping (rtMaybeStepNewG) consistently regardless of
+// whether the caller is mainG or inside rtScheduleLoop so short workers (e.g.
+// `go cancel()`) can make progress before an unyielding atomic poll loop.
+//
 //go:nosplit
 func newproc(fn, args unsafe.Pointer) {
 	if fn == nil {
@@ -597,7 +632,7 @@ func newproc(fn, args unsafe.Pointer) {
 	gp.isFuncVal = false
 	gp.status = gRunnable
 	rtNumG++
-	runqPut(gp, true)
+	rtMaybeStepNewG(gp)
 }
 
 //go:nosplit
@@ -614,7 +649,7 @@ func newprocFunc(f func()) {
 	gp.isFuncVal = true
 	gp.status = gRunnable
 	rtNumG++
-	runqPut(gp, true)
+	rtMaybeStepNewG(gp)
 }
 
 //go:nosplit

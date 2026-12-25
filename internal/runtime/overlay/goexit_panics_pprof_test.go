@@ -331,6 +331,9 @@ func RunGoexitPanicMemStatsTests() int32 {
 	if rc := testReadMemStatsLive(); rc != 0 {
 		return rc
 	}
+	for i := 0; i < 8 && rtNumGoroutine() > 1; i++ {
+		rtGosched()
+	}
 	if rtNumGoroutine() != 1 {
 		return 401
 	}

@@ -45,7 +45,7 @@ NewGen pushes all high-level runtime logic into pure Go and shrinks platform glu
   - Lazy-seeded `runtime.rand` / `bootstrapRand` / `fastrand64` backed by unmodified GOROOT `internal/chacha8rand` (NEON/AVX2 assembly where available; dead-stripped cleanly when unused);
   - `crypto/fips140` indicator/bypass hooks, `crypto/internal/sysrand.fatal`, `crypto/subtle` hooks, and `runtime.getAuxv` / CPU HWCap detection feeding `internal/cpu` and Stage 4 FMV.
 - **Zero-`libffi` `reflect.Value.Call`, `reflect.MakeFunc`, `reflect.Value.Method` & Dynamic Types**:
-  - Because `swiftself` (`X20` on arm64, `R13` on amd64) is disjoint from all C ABI argument registers, `runtime.reflectcall` and `__llgo_dispatch_makefunc` invoke Go closures, top-level functions, `MakeFunc` closures, bound methods, and raw C funcvals uniformly with **zero `libffi` dependency** and full stackless suspension support;
+  - `runtime.reflectcall` is implemented in pure Go (`reflectcall.go` + per-ABI dispatchers `reflectcall_arm64.go`, `reflectcall_amd64.go`, `reflectcall_windows_amd64.go`, `reflectcall_generic.go`), invoking Go closures, top-level functions, and bound methods through normal indirect Go calls that populate `gTLS.closureCtx` via `runtime.setClosureCtx` with **zero `libffi` dependency** and full stackless coroutine suspension support;
   - Complete `reflect.typelinks`/`compiledTypelinks`/`addReflectOff` supporting dynamic type construction (`StructOf`, `SliceOf`, `MapOf`, `FuncOf`, `ChanOf`, `ArrayOf`) and `reflect.Select`.
 
 ---

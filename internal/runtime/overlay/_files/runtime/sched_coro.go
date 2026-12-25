@@ -103,10 +103,6 @@ func KeepAlive(x any) {
 	}
 }
 
-func SetFinalizer(obj any, finalizer any) {
-	_, _ = obj, finalizer
-}
-
 // --- Coroutine primitives pulled by Go 1.23+ stdlib iter.Pull ---
 
 type coro struct {

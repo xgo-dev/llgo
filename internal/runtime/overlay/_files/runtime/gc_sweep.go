@@ -328,8 +328,9 @@ func rtGCBeginMark() {
 }
 
 // rtGCEndMarkAndSweep drains any objects shaded by write barriers during the
-// mark window, sweeps all spans, releases overflow mark chunks, and updates
-// pacer thresholds.
+// mark window, processes unreachable SetFinalizer/AddCleanup registrations via
+// gcProcessFinalizers (resurrecting SetFinalizer targets before sweep), sweeps
+// all spans, releases overflow mark chunks, and updates pacer thresholds.
 //
 //go:nosplit
 func rtGCEndMarkAndSweep() {
@@ -337,6 +338,7 @@ func rtGCEndMarkAndSweep() {
 		return
 	}
 	gcDrainMarkStack()
+	gcProcessFinalizers()
 	gcPhase = gcPhaseSweep
 	gcSweepAll()
 	gcPhase = gcPhaseOff
@@ -352,7 +354,7 @@ var (
 )
 
 //go:nosplit
-func gcCollect() {
+func gcCollectImpl(fromExplicit bool) {
 	if gcInProgress != 0 {
 		return
 	}
@@ -369,11 +371,18 @@ func gcCollect() {
 	}
 	rtGCBeginMark()
 	rtGCEndMarkAndSweep()
+	_ = fromExplicit
+	gcScheduleFinalizers()
+}
+
+//go:nosplit
+func gcCollect() {
+	gcCollectImpl(false)
 }
 
 //go:nosplit
 func rtRunGC() {
-	gcCollect()
+	gcCollectImpl(true)
 }
 
 //go:linkname debugSetGCPercent runtime/debug.setGCPercent

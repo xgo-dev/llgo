@@ -630,6 +630,7 @@ func gcScanAllRoots() {
 		}
 	}
 	ehScanRoots()
+	gcScanFinRoots()
 }
 
 // --- Mark-bit clear & iterative tri-color worklist drain ---

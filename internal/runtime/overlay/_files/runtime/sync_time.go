@@ -87,7 +87,6 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 
 //go:nosplit
 func rtSemaRelease(s *uint32, handoff bool) {
-	_ = handoff
 	if s == nil {
 		return
 	}
@@ -106,7 +105,11 @@ func rtSemaRelease(s *uint32, handoff bool) {
 			}
 			cur.next = nil
 			cur.woken = true
-			goready(cur.g)
+			if handoff {
+				goready(cur.g)
+			} else {
+				goreadyTail(cur.g)
+			}
 			return
 		}
 		prev = cur
