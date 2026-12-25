@@ -63,7 +63,8 @@ func IsNoHeapArgTrapCall(v *lir.Value) bool {
 		"runtime.checkNil",
 		"runtime.panicdivide",
 		"runtime.panicshift",
-		"runtime.panicAssert":
+		"runtime.panicAssert",
+		"runtime.rtPanicWrap":
 		return true
 	}
 	return false

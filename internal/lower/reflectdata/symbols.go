@@ -213,6 +213,13 @@ func isLargeAggregate(t goir.Type) bool {
 // encodeABIName encodes an internal/abi.Name payload (flags byte + varint len +
 // name bytes + optional varint len + tag bytes).
 func encodeABIName(name, tag string, exported, embedded bool) []byte {
+	return encodeABINameWithPkg(name, tag, "", exported, embedded)
+}
+
+// encodeABINameWithPkg encodes an internal/abi.Name payload with optional
+// trailing pkgPath offset (flag bit 1<<2) pointing immediately to an embedded
+// abi.Name for pkgPath, matching Go's runtime.pkgPath and reflect.pkgPath.
+func encodeABINameWithPkg(name, tag, pkgPath string, exported, embedded bool) []byte {
 	var nameLen [binary.MaxVarintLen64]byte
 	var tagLen [binary.MaxVarintLen64]byte
 	nLen := binary.PutUvarint(nameLen[:], uint64(len(name)))
@@ -225,16 +232,32 @@ func encodeABIName(name, tag string, exported, embedded bool) []byte {
 		bits |= 1 << 1
 		tLen = binary.PutUvarint(tagLen[:], uint64(len(tag)))
 	}
+	if len(pkgPath) > 0 {
+		bits |= 1 << 2
+	}
 	if embedded {
 		bits |= 1 << 3
 	}
-	out := make([]byte, 0, 1+nLen+len(name)+tLen+len(tag))
+	headLen := 1 + nLen + len(name) + tLen + len(tag)
+	var pkgRaw []byte
+	extra := 0
+	if len(pkgPath) > 0 {
+		pkgRaw = encodeABINameWithPkg(pkgPath, "", "", false, false)
+		extra = 4 + len(pkgRaw)
+	}
+	out := make([]byte, 0, headLen+extra)
 	out = append(out, bits)
 	out = append(out, nameLen[:nLen]...)
 	out = append(out, name...)
 	if len(tag) > 0 {
 		out = append(out, tagLen[:tLen]...)
 		out = append(out, tag...)
+	}
+	if len(pkgPath) > 0 {
+		var offBuf [4]byte
+		binary.LittleEndian.PutUint32(offBuf[:], uint32(int32(headLen+4)))
+		out = append(out, offBuf[:]...)
+		out = append(out, pkgRaw...)
 	}
 	return out
 }
