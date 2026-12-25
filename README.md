@@ -39,7 +39,7 @@ validation details and recorded differences from the standard Go compiler.
 
 LLGo uses a different runtime from the standard Go toolchain. Native goroutines map 1:1 to OS threads with fixed native stacks, so direct C calls require no Go-to-C stack or scheduler transition, avoiding the cgo overhead that makes frequent C calls costly in standard Go.
 
-The default garbage collector is conservative [BDWGC](https://www.hboehm.info/gc/) (also known as libgc). Bare-metal embedded targets instead use a TinyGo-derived conservative mark-and-sweep collector.
+The default garbage collector is conservative [BDWGC](https://www.hboehm.info/gc/) (also known as libgc). Bare-metal embedded targets support zero-libc freestanding builds (`-target=cortex-m0|cortex-m4|riscv32-none|aarch64-none-elf`, `-T <linker.ld>`, `-gc=none|compact`, `-scheduler=none|cooperative`) with weak board hooks (`llgo_baremetal_write`, `llgo_baremetal_abort`, `llgo_baremetal_nanotime`, `llgo_baremetal_sleep_ns`).
 
 Garbage collection can be disabled with the `nogc` build tag. For example:
 

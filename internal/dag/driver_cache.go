@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v38"
-	diskFrontendCacheVersion = 14
+	driverConfigRevision     = "llgo-driver-v39"
+	diskFrontendCacheVersion = 15
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
@@ -328,13 +328,14 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v3")
+	writeLenStr(h, "llgo-codegen-cfg-v4")
 	writeLenStr(h, driverConfigRevision)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
 	writeLenStr(h, spec.GOARCH)
 	writeLenStr(h, spec.CPU)
 	writeLenStr(h, spec.Features)
+	writeLenStr(h, spec.TargetABI)
 	writeLenStr(h, gcName)
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
@@ -345,6 +346,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 		boolByte(cfg.DebugInfo),
 		boolByte(cfg.Race),
 		boolByte(cfg.ASan),
+		boolByte(spec.IsBareMetal()),
 	})
 	var out [32]byte
 	h.Sum(out[:0])
@@ -466,6 +468,7 @@ type diskL2Index struct {
 	Version       int                         `json:"v"`
 	SummaryDigest [32]byte                    `json:"summary_digest"`
 	HasPkgInit    bool                        `json:"has_pkg_init"`
+	DefinesMain   bool                        `json:"defines_main,omitempty"`
 	HasGCRoots    bool                        `json:"has_gc_roots,omitempty"`
 	GoVersion     string                      `json:"go_version"`
 	CgoMeta       *diskCgoMeta                `json:"cgo_meta,omitempty"`
@@ -502,6 +505,7 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 		Version:       diskFrontendCacheVersion,
 		SummaryDigest: e.summaryDigest,
 		HasPkgInit:    e.hasPkgInit,
+		DefinesMain:   e.definesMain,
 		HasGCRoots:    e.hasGCRoots,
 		GoVersion:     e.goVersion,
 		CgoMeta:       toDiskCgoMeta(e.cgoMeta),

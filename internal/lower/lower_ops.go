@@ -199,6 +199,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
 		fl.setValDebug(lid, v)
+		if v.HasFlag(goir.FlagVolatile) {
+			fl.lirFn.Value(lid).AddFlags(lir.FlagVolatile)
+		}
 		if elemT.HasPointers() {
 			fl.registerGCRoot(lid, elemT.ID())
 		}
@@ -222,6 +225,23 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		srcVal := fl.getVal(v.ArgID(1))
 		valT := srcGo.Type()
 		if valT.Size() == 0 {
+			return nil
+		}
+		if v.HasFlag(goir.FlagVolatile) && !isLargeAggregate(valT) && (!valT.HasPointers() || !fl.pl.opts.GCCaps.NeedsWriteBarrier) {
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(valT.Align(), 1), "", dstPtr, srcVal)
+			fl.lirFn.Value(st).AddFlags(lir.FlagVolatile)
+			fl.setValDebug(st, v)
+			return nil
+		}
+		if v.HasFlag(goir.FlagVolatile) && !isLargeAggregate(valT) {
+			before := fl.lirFn.NumValues()
+			fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
+			for id := ssa.ValueID(before); int(id) < fl.lirFn.NumValues(); id++ {
+				if lv := fl.lirFn.Value(id); lv.Op == lir.OpStore {
+					lv.AddFlags(lir.FlagVolatile)
+					fl.setValDebug(id, v)
+				}
+			}
 			return nil
 		}
 		fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))

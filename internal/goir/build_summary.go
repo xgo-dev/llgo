@@ -120,6 +120,9 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		}
 		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, boxedMethods, &ifaceMethodSets)
 		fs.BoxedImpls = b.collectFuncBoxedImpls(f.Sym(), directImplCache, compImplCache)
+		if b.sectionRelocRoots[f.Sym()] {
+			fs.IsRoot = true
+		}
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
@@ -286,7 +289,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	fs := FuncSummary{
 		Sym:    sym,
-		IsRoot: isMain || f.IsExported() || p.Policy().SeedAllFuncsInReach(),
+		IsRoot: isMain || f.IsExported() || f.Section() != "" || f.Interrupt() != "" || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
 	}
 	if !f.IsDecl() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
@@ -562,7 +565,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	if !isInit && !isMain && !unimportableMain && !disallowInline &&
 		!f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
-		f.Section() == "" && inlineCost <= maxInlineCost {
+		f.Section() == "" && f.Interrupt() == "" && !f.IsWeak() &&
+		inlineCost <= maxInlineCost {
 		fs.InlineCandidate = true
 		fs.InlineBodyHash = FuncBodyHash(f)
 	}

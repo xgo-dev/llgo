@@ -151,7 +151,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		// shrink-wrapping) and single-dominating TLS hoisting.
 		if fnIdx >= 0 && meta != nil {
 			fnCaps := opts.GCCaps
-			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
+			if fn.Interrupt() != "" {
+				// Hardware interrupt handlers run on exception frames and must never push GC shadow frames.
+				fnCaps.NeedsShadowRoots = false
+			} else if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
 				// gcPop, gcAlloc*) must never recursively push shadow frames.
 				fnCaps.NeedsShadowRoots = false
@@ -388,7 +391,7 @@ func lirTypesEqual(cgu *lir.CGU, a, b lir.TypeID) bool {
 // (initialexec) storage. WebAssembly and baremetal/embedded targets use plain
 // single-thread globals instead.
 func targetSupportsNativeTLS(spec *target.Spec) bool {
-	if spec == nil || spec.IsWasm() || spec.IsEmbedded() {
+	if spec == nil || spec.IsWasm() || spec.IsEmbedded() || spec.IsBareMetal() {
 		return false
 	}
 	switch spec.GOOS {
@@ -411,7 +414,7 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 func AttachRuntimeInlineHooksForTarget(cgu *lir.CGU, wordSize int64, spec *target.Spec) error {
 	return gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, wordSize, gcshadow.InlineHookOptions{
 		UseNativeTLS:   targetSupportsNativeTLS(spec),
-		UseAtomicPhase: spec == nil || !spec.IsWasm(),
+		UseAtomicPhase: spec == nil || (!spec.IsWasm() && !spec.IsBareMetal()),
 	})
 }
 

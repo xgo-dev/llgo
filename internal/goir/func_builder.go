@@ -51,6 +51,8 @@ func (f *FuncBuilder) SigID() TypeID          { return f.rec.sigID }
 func (f *FuncBuilder) Sig() Type              { return f.rec.pkg.Type(f.rec.sigID) }
 func (f *FuncBuilder) Policy() FuncPolicy     { return f.rec.policy }
 func (f *FuncBuilder) TargetFeatures() string { return f.rec.targetFeatures }
+func (f *FuncBuilder) Section() string        { return f.rec.section }
+func (f *FuncBuilder) Interrupt() string      { return f.rec.interrupt }
 func (f *FuncBuilder) NumBlocks() int         { return len(f.rec.blocks) }
 func (f *FuncBuilder) NumValues() int         { return len(f.rec.values) }
 
@@ -82,11 +84,6 @@ func (f *FuncBuilder) SetTargetFeatures(features string) {
 	f.rec.targetFeatures = features
 }
 
-func (f *FuncBuilder) SetSection(section string) {
-	f.requireOpen()
-	f.rec.section = section
-}
-
 func (f *FuncBuilder) SetWasmImport(mod, name string) {
 	f.requireOpen()
 	f.rec.wasmImportMod = mod
@@ -96,6 +93,16 @@ func (f *FuncBuilder) SetWasmImport(mod, name string) {
 func (f *FuncBuilder) SetWasmExport(name string) {
 	f.requireOpen()
 	f.rec.wasmExportName = name
+}
+
+func (f *FuncBuilder) SetSection(sec string) {
+	f.requireOpen()
+	f.rec.section = sec
+}
+
+func (f *FuncBuilder) SetInterrupt(mode string) {
+	f.requireOpen()
+	f.rec.interrupt = mode
 }
 
 func (f *FuncBuilder) SetResultSlots(slots []ssa.ValueID) {

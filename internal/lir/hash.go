@@ -109,6 +109,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		writeStr(f.Spec.Platform.WasmImportName)
 		writeStr(f.Spec.Platform.WasmExportName)
 		writeStr(f.Spec.Platform.TargetFeatures)
+		writeStr(f.Spec.Platform.Interrupt)
 		writeFuncSig(f.Spec.Sig)
 		writeU64(uint64(f.NumBlocks()))
 		for bi := range f.NumBlocks() {

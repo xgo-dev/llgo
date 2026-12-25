@@ -161,9 +161,10 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		return cid
 	}
 
-	// Fast path 1: Allowlisted or explicitly //llgo:nonblocking C call -> direct
-	// zero-overhead call (no inCSince, no TLS, no CFence, no GC safepoint).
-	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && isAllowlistedNonBlockingC(cSym)) {
+	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or bare-metal
+	// freestanding C call -> direct zero-overhead call (no inCSince, no TLS,
+	// no CFence, no DWARF EH landingpad, no GC safepoint).
+	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && isAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
 		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		return fl.bindCallResults(v, ls, callID, sretSlot)

@@ -23,11 +23,17 @@ type objectMeta struct {
 	noEscape       bool
 	noCallback     bool
 	uintptrEscapes bool
+	section        string
+	align          int32
+	interrupt      string
+	weak           bool
+	volatile       bool
 }
 
 func (m objectMeta) hasAny() bool {
 	return m.hasLink || m.storage != StorageDefault ||
-		m.nonBlocking || m.noEscape || m.noCallback || m.uintptrEscapes
+		m.nonBlocking || m.noEscape || m.noCallback || m.uintptrEscapes ||
+		m.section != "" || m.align != 0 || m.interrupt != "" || m.weak || m.volatile
 }
 
 func (m objectMeta) clone() objectMeta {
@@ -58,6 +64,11 @@ func (m objectMeta) toObject(raw gotypes.Object) *Object {
 		noEscape:       cp.noEscape,
 		noCallback:     cp.noCallback,
 		uintptrEscapes: cp.uintptrEscapes,
+		section:        cp.section,
+		align:          cp.align,
+		interrupt:      cp.interrupt,
+		weak:           cp.weak,
+		volatile:       cp.volatile,
 	}
 }
 
@@ -126,6 +137,10 @@ func writeFuncMeta(buf *bytes.Buffer, oh *Object) {
 		writeBool(buf, false)
 		writeBool(buf, false)
 		writeBool(buf, false)
+		writeString(buf, "")
+		writeString(buf, "")
+		writeBool(buf, false)
+		writeBool(buf, false)
 		return
 	}
 	writeOptLinkSpec(buf, oh.hasLink, oh.link)
@@ -133,6 +148,10 @@ func writeFuncMeta(buf *bytes.Buffer, oh *Object) {
 	writeBool(buf, oh.noEscape)
 	writeBool(buf, oh.noCallback)
 	writeBool(buf, oh.uintptrEscapes)
+	writeString(buf, oh.section)
+	writeString(buf, oh.interrupt)
+	writeBool(buf, oh.weak)
+	writeBool(buf, oh.volatile)
 }
 
 func writeOptLinkSpec(buf *bytes.Buffer, has bool, ls LinkSpec) {
@@ -418,11 +437,31 @@ func (r *binReader) readFuncMeta() (objectMeta, error) {
 	if err != nil {
 		return objectMeta{}, err
 	}
+	sec, err := r.readString()
+	if err != nil {
+		return objectMeta{}, err
+	}
+	intr, err := r.readString()
+	if err != nil {
+		return objectMeta{}, err
+	}
+	weak, err := r.readBool()
+	if err != nil {
+		return objectMeta{}, err
+	}
+	vol, err := r.readBool()
+	if err != nil {
+		return objectMeta{}, err
+	}
 	m := objectMeta{
 		nonBlocking:    nb,
 		noEscape:       ne,
 		noCallback:     nc,
 		uintptrEscapes: ue,
+		section:        sec,
+		interrupt:      intr,
+		weak:           weak,
+		volatile:       vol,
 	}
 	if ls != nil {
 		m.hasLink = true

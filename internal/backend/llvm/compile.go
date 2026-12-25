@@ -76,6 +76,12 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if cm := strings.TrimSpace(rt.codeModel); cm != "" {
 		args = append(args, "-mcmodel="+cm)
 	}
+	if rt.isEmbedded && !rt.isELF {
+		args = append(args, "-ffunction-sections", "-fdata-sections")
+	}
+	if abi := strings.TrimSpace(rt.targetABI); abi != "" {
+		args = append(args, "-mabi="+abi)
+	}
 
 	args = append(args, b.extraArgs...)
 	return args, nil

@@ -218,7 +218,8 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		t.Fatalf("expected pause inline asm on amd64, got %v %q", vPause.Op, vPause.AuxSym)
 	}
 
-	// On Wasm, runtime atomics must NOT lower.
+	// On Wasm and bare-metal targets, runtime atomics must NOT lower to hardware
+	// atomic libcalls (pure-Go fallback executes directly).
 	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {
 		t.Fatal(err)
@@ -226,6 +227,14 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 	_, _, _, _, wasmEm, _, _ := buildRuntimeIntrinsicTestEmitter(t, wasmSpec)
 	if wasmEm.TryLowerStdIntrinsic(fn.Value(callIDs[0]), "runtime.rtAtomicLoad32") {
 		t.Fatal("rtAtomicLoad32 must not lower on wasm")
+	}
+	bmSpec, err := target.Resolve("", "", "cortex-m0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, bmEm, _, _ := buildRuntimeIntrinsicTestEmitter(t, bmSpec)
+	if bmEm.TryLowerStdIntrinsic(fn.Value(callIDs[0]), "runtime.rtAtomicLoad32") {
+		t.Fatal("rtAtomicLoad32 must not lower on bare-metal cortex-m0")
 	}
 }
 

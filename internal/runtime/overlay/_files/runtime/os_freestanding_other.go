@@ -1,4 +1,4 @@
-//go:build llgo && !darwin && !linux && !windows && !wasip1
+//go:build llgo && !darwin && !linux && !windows && !wasip1 && !embedded
 
 package runtime
 

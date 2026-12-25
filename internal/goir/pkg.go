@@ -21,7 +21,9 @@ func (p PkgPolicy) SuppressLoopPreempt() bool {
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
 func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 
-// GlobalReloc records one static pointer relocation inside Global.data.
+// GlobalReloc records one static pointer relocation inside Global.data
+// (e.g., nested static tables or flash-resident vector tables referencing
+// //llgo:cdecl handlers or global symbols without runtime init).
 type GlobalReloc struct {
 	Offset int64
 	Sym    string
@@ -36,10 +38,12 @@ type Global struct {
 	TypeID   TypeID
 	Storage  types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
 	Const    bool
-	External bool // True for foreign C./stdcall. linked variables (declared externally, not defined here)
+	External bool // True for foreign C./stdcall. or linker-script variables (declared externally)
 	Internal bool // Synthetic static backing global (LinkInternal, VisHidden)
 	Align    int32
 	Section  string // Optional custom object section (//llgo:section <name>)
+	Weak     bool   // Weak linkage (//llgo:weak)
+	Volatile bool   // Default volatile MMIO accesses (//llgo:volatile)
 	data     []byte
 	relocs   []GlobalReloc
 }

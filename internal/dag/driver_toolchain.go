@@ -84,14 +84,19 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 
 	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cleanCacheDir})
 	if err != nil {
-		// Allow an uncached clang-only fallback only for host native builds
-		// when llvm-config is absent (e.g. minimal CI environments with clang
-		// on PATH). Never cache degraded fallbacks so subsequent builds retry
-		// full native toolchain resolution.
-		if spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH {
+		// Allow an uncached clang/ld.lld fallback for host native builds and
+		// bare-metal embedded targets when llvm-config is absent (e.g. minimal
+		// environments with clang/ld.lld on PATH). Never cache degraded fallbacks
+		// so subsequent builds retry full native toolchain resolution.
+		isEmbedded := spec.IsBareMetal()
+		if isEmbedded || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {
 			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
 				fallback := &toolchain.NativeToolchain{Clang: clang}
-				if spec.IsDarwin() {
+				if isEmbedded {
+					if lld, lerr := exec.LookPath("ld.lld"); lerr == nil {
+						fallback.Linker = lld
+					}
+				} else if spec.IsDarwin() {
 					if out, xerr := exec.Command("xcrun", "--show-sdk-path").Output(); xerr == nil {
 						fallback.SDKPath = strings.TrimSpace(string(out))
 					}
@@ -237,14 +242,17 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 	if name == "" && spec != nil {
 		name = strings.ToLower(strings.TrimSpace(spec.GC))
 	}
+	if name == "" && spec != nil && spec.IsBareMetal() {
+		return gc.ProfileNoGC, "nogc", nil
+	}
 	switch name {
 	case "", "precise":
 		return gc.ProfilePrecise, "precise", nil
 	case "linear":
 		return gc.ProfileLinear, "linear", nil
-	case "tiny":
+	case "tiny", "compact", "conservative":
 		return gc.ProfileTiny, "tiny", nil
-	case "nogc":
+	case "nogc", "none", "bump", "leaking":
 		return gc.ProfileNoGC, "nogc", nil
 	case "bdwgc":
 		return gc.ProfileBDWGC, "bdwgc", nil
@@ -276,9 +284,14 @@ func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
 	if m == "" && spec != nil {
 		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
 	}
+	if m == "" && spec != nil && spec.IsBareMetal() {
+		return coro.ModeNone, nil
+	}
 	switch m {
-	case "", "stackless":
+	case "", "stackless", "cooperative", "tasks", "cores":
 		return coro.ModeStackless, nil
+	case "none", "single":
+		return coro.ModeNone, nil
 	case "stackful":
 		return coro.ModeStackful, nil
 	case "pthread":

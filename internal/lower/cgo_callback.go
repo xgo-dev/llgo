@@ -44,6 +44,10 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 	if fn.IsNoInline() {
 		implSpec.Attr |= lir.AttrNoInline
 	}
+	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
+		implSpec.Attr &^= lir.AttrPreserveFP
+		implSpec.Attr |= lir.AttrNoUnwind
+	}
 
 	implFn := pl.cgu.AddFunc(implSpec)
 	pl.seenFuncs[implSym] = true
@@ -56,6 +60,7 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 		return -1, nil, fmt.Errorf("lower %s impl: %w", cSym, err)
 	}
 
+	linkage := lir.LinkExternal
 	vis := lir.VisDefault
 	if pl.opts.HideInternalSymbols && !fn.IsExported() {
 		vis = lir.VisHidden
@@ -63,12 +68,19 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 	var sec lir.SectionAttr
 	if fn.Section() != "" {
 		sec = lir.SectionAttr{Kind: 3, Name: fn.Section()}
+		vis = lir.VisDefault
+	}
+	var extraAttr lir.FuncAttr
+	if fn.IsWeak() {
+		linkage = lir.LinkWeak
+		vis = lir.VisDefault
+		extraAttr |= lir.AttrNoInline
 	}
 	// Never skip the C-to-Go runtime guard for user packages (even when marked
 	// //go:nosplit or //llgo:nonblocking): only compiler-owned runtime wrappers
 	// or freestanding/Wasm/non-shadow-GC targets omit the entry guard.
 	noGuard := targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
-	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), lir.LinkExternal, vis, sec, noGuard); err != nil {
+	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, sec, extraAttr, noGuard); err != nil {
 		return -1, nil, fmt.Errorf("lower %s C export wrapper: %w", cSym, err)
 	}
 	return implIdx, meta, nil
@@ -88,7 +100,7 @@ func (pl *pkgLowerer) internCCallbackTrampoline(targetSym string, goSigType goir
 		sym = fmt.Sprintf("%s.%d", base, n)
 	}
 	noGuard := targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
-	if err := pl.emitCToGoWrapper(sym, targetSym, nil, goSigType, cc, lir.LinkInternal, lir.VisHidden, lir.SectionAttr{}, noGuard); err != nil {
+	if err := pl.emitCToGoWrapper(sym, targetSym, nil, goSigType, cc, lir.LinkInternal, lir.VisHidden, lir.SectionAttr{}, 0, noGuard); err != nil {
 		return "", err
 	}
 	pl.trampolineSyms[key] = sym
@@ -134,6 +146,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	linkage lir.Linkage,
 	vis lir.Visibility,
 	section lir.SectionAttr,
+	extraAttr lir.FuncAttr,
 	noGuard bool,
 ) error {
 	if pl.seenFuncs[wrapSym] {
@@ -157,12 +170,17 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		return err
 	}
 
+	wrapAttr := lir.AttrPreserveFP | extraAttr
+	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
+		wrapAttr &^= lir.AttrPreserveFP
+		wrapAttr |= lir.AttrNoUnwind
+	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{
 		Sym:     wrapSym,
 		Sig:     cSig.sig,
 		Linkage: linkage,
 		Vis:     vis,
-		Attr:    lir.AttrPreserveFP,
+		Attr:    wrapAttr,
 		Section: section,
 	})
 	pl.seenFuncs[wrapSym] = true
@@ -382,7 +400,7 @@ func (fl *funcLowerer) lowerFuncToNativeCallback(v goir.Value, srcGo goir.Value,
 			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
 			return nil
 		}
-		if callee.IsDefined() {
+		if callee.IsDefined() && !callee.IsWeak() && callee.Interrupt() == "" {
 			targetSym = sym + "$go"
 		} else {
 			return fmt.Errorf("lower %s: cannot convert external %s symbol %q to %s callback", fl.goFn.Sym(), callee.Sig().CallConv(), sym, dstCC)

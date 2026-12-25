@@ -125,6 +125,15 @@ func bindAndValidateDirectives(
 						ensureObj(fn).uintptrEscapes = true
 					}
 				}
+
+			case directive.KindLLGoInterrupt:
+				bindInterruptDirective(fset, d, idx, ensureObj, bag)
+
+			case directive.KindLLGoWeak:
+				bindFlagDirective(d, idx, ensureObj, func(o *Object) { o.weak = true })
+
+			case directive.KindLLGoVolatile:
+				bindFlagDirective(d, idx, ensureObj, func(o *Object) { o.volatile = true })
 			}
 		}
 	}
@@ -244,7 +253,18 @@ func bindSectionDirective(
 	var rawObj gotypes.Object
 	switch n := d.Target.(type) {
 	case *ast.FuncDecl:
-		rawObj = idx.funcObjByDecl[n]
+		if fn := idx.funcObjByDecl[n]; fn != nil {
+			if n.Body == nil {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0207",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, d.Pos),
+					Message:  fmt.Sprintf("//llgo:section function %q must have a body", fn.Name()),
+				})
+				return
+			}
+			rawObj = fn
+		}
 	case *ast.ValueSpec:
 		if vars := idx.varObjBySpec[n]; len(vars) == 1 {
 			rawObj = vars[0]
@@ -293,6 +313,62 @@ func bindAlignDirective(
 		return
 	}
 	o.align = d.Align
+}
+
+func bindInterruptDirective(
+	fset *token.FileSet,
+	d directive.Directive,
+	idx *declIndex,
+	ensureObj func(gotypes.Object) *Object,
+	bag *diag.Bag,
+) {
+	fnDecl, ok := d.Target.(*ast.FuncDecl)
+	if !ok || fnDecl == nil || fnDecl.Recv != nil {
+		return
+	}
+	fn := idx.funcObjByDecl[fnDecl]
+	if fn == nil {
+		return
+	}
+	if fnDecl.Body == nil {
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0207",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  fmt.Sprintf("//llgo:interrupt function %q must have a body", fn.Name()),
+		})
+		return
+	}
+	if sig, ok := fn.Type().(*gotypes.Signature); ok {
+		if sig.Params().Len() != 0 || sig.Results().Len() != 0 {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0207",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, d.Pos),
+				Message:  fmt.Sprintf("//llgo:interrupt function %q must have signature func() (no parameters or return values)", fn.Name()),
+			})
+			return
+		}
+	}
+	ensureObj(fn).interrupt = d.Interrupt
+}
+
+func bindFlagDirective(
+	d directive.Directive,
+	idx *declIndex,
+	ensureObj func(gotypes.Object) *Object,
+	set func(*Object),
+) {
+	switch t := d.Target.(type) {
+	case *ast.FuncDecl:
+		if fn := idx.funcObjByDecl[t]; fn != nil {
+			set(ensureObj(fn))
+		}
+	case *ast.ValueSpec:
+		if vars := idx.varObjBySpec[t]; len(vars) == 1 {
+			set(ensureObj(vars[0]))
+		}
+	}
 }
 
 func bindStorageDirective(

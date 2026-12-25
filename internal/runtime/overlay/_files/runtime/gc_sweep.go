@@ -1,4 +1,4 @@
-//go:build llgo
+//go:build llgo && !(embedded && gc_nogc)
 
 package runtime
 

@@ -313,6 +313,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 		if !p.HasFunc(sym) || p.Func(sym).Reachable() ||
 			extraLive[sym] ||
 			fn.IsExported() || fn.WasmExportName() != "" ||
+			fn.Section() != "" || fn.Interrupt() != "" || fn.IsWeak() ||
 			isInitFuncSym(pkgPath, sym) ||
 			sym == "main.main" || sym == pkgPath+".main" ||
 			(needsAllMT && isMethodFuncSym(sym)) {

@@ -43,7 +43,8 @@ func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym str
 			Vis:     lir.VisDefault,
 		})
 	}
-	if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
+	isEmbedded := spec != nil && spec.IsBareMetal()
+	if initArgsEnvSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		declared[initArgsEnvSym] = true
 		cgu.AddFunc(lir.FuncSpec{
 			Sym: initArgsEnvSym,
@@ -65,12 +66,16 @@ func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym str
 	declareVoidGoFunc(mainSym)
 
 	var params []lir.ParamSpec
-	if spec != nil && spec.IsWasm() {
+	var mainAttr lir.FuncAttr
+	switch {
+	case isEmbedded:
+		mainAttr = lir.AttrNoUnwind
+	case spec != nil && spec.IsWasm():
 		params = []lir.ParamSpec{
 			{TypeID: tyI32},
 			{TypeID: tyPtr},
 		}
-	} else {
+	default:
 		params = []lir.ParamSpec{
 			{TypeID: tyI32},
 			{TypeID: tyPtr},
@@ -87,9 +92,10 @@ func buildEntryMainCGUWithArgs(spec *target.Spec, initSyms []string, mainSym str
 		},
 		Linkage: lir.LinkExternal,
 		Vis:     lir.VisDefault,
+		Attr:    mainAttr,
 	})
 	blk := mainFn.NewBlock()
-	if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
+	if initArgsEnvSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		pArgc := blk.AddValue(lir.OpParam, tyI32, 0, "")
 		pArgv := blk.AddValue(lir.OpParam, tyPtr, 1, "")
 		pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")

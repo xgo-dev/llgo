@@ -1,4 +1,4 @@
-//go:build llgo
+//go:build llgo && !(embedded && gc_nogc)
 
 package runtime
 
@@ -624,13 +624,16 @@ func gcScanAllRoots() {
 			gcShade(p)
 		}
 	}
-	limit := int(rtAtomicLoad32(&reflectOffNext))
-	if limit > len(reflectOffPtrs) {
-		limit = len(reflectOffPtrs)
-	}
-	for i := 1; i < limit; i++ {
-		if p := reflectOffPtrs[i]; p != nil {
-			gcShade(p)
+	if table := rtAtomicLoadPtr(&reflectOffPtrs); table != nil {
+		gcShade(table)
+		limit := int(rtAtomicLoad32(&reflectOffNext))
+		if limit > reflectOffCap {
+			limit = reflectOffCap
+		}
+		for i := 1; i < limit; i++ {
+			if p := *(*unsafe.Pointer)(unsafe.Add(table, uintptr(i)*unsafe.Sizeof(unsafe.Pointer(nil)))); p != nil {
+				gcShade(p)
+			}
 		}
 	}
 	if rtTimerHeapBuf != nil {
