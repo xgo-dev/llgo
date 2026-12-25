@@ -416,7 +416,7 @@ func TestFreestandingChunkSizeFitsLinearHeap(t *testing.T) {
 
 // TestTLSLayoutMatchesSchedGo cross-checks internal/runtime/sys.TLSLayoutForTarget
 // against the actual tlsState and mState structs defined in
-// overlay/files/runtime/sched.go on both 64-bit and 32-bit targets.
+// overlay/_files/runtime/sched.go on both 64-bit and 32-bit targets.
 func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       &target.Spec{GOOS: "linux", GOARCH: "amd64"},
