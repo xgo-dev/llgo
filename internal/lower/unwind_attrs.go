@@ -41,19 +41,20 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	}
 	spec.Vis = lir.VisHidden
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
-		if !meta.HasLoopSuspend || meta.NumSites >= 3 ||
-			(pkg.PkgPath() != "main" && !pkg.Policy().SuppressLoopPreempt() && fn.NumBlocks() >= 10) {
-			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+		if pkg.PkgPath() != "main" && !pkg.Policy().SuppressLoopPreempt() &&
+			(!meta.HasLoopSuspend && meta.NumSites >= 3 && fn.NumBlocks() >= 10) {
+			spec.Attr |= lir.AttrNoInline
 		}
 	} else if fn.IsNoInline() {
-		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
+		spec.Attr |= lir.AttrNoInline
 	}
 }
 
-// classifyNormalFuncSizeAttr selects size-optimization attributes for
-// non-kernel, cold, loop-free, or call-heavy control-flow functions while
-// keeping tight arithmetic loops, runtime internals, and entry-package hot
-// paths at full -O2 speed.
+// classifyNormalFuncSizeAttr marks only genuinely cold functions (such as
+// Error() formatters) with AttrCold | AttrOptSize | AttrMinSize, keeping normal
+// runtime and stdlib functions at full -O2 speed (avoiding AttrMinSize's
+// MachineOutliner and AttrOptSize's reduced inline threshold). Whole-program
+// -Os/-Oz builds apply optsize/minsize uniformly in the LLVM backend.
 func classifyNormalFuncSizeAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 	if !fn.IsDefined() || fn.NumBlocks() == 0 {
 		return 0
@@ -66,47 +67,6 @@ func classifyNormalFuncSizeAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 	sym := fn.Sym()
 	if strings.HasSuffix(sym, ").Error") {
 		return lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
-	}
-	nBlocks := fn.NumBlocks()
-	var nCalls, nArith int
-	for bi := range nBlocks {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			switch v.Op() {
-			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall,
-				goir.OpHeapAlloc, goir.OpMakeIface,
-				goir.OpSliceMake, goir.OpSliceAppend, goir.OpMapMake, goir.OpMapAssign:
-				nCalls++
-			case goir.OpMakeClosure:
-				if !goir.IsZeroAllocClosure(v) {
-					nCalls++
-				}
-			case goir.OpAdd, goir.OpSub, goir.OpMul, goir.OpDiv, goir.OpRem,
-				goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpShl, goir.OpShr:
-				nArith++
-			}
-		}
-	}
-	if !goFuncHasLoop(fn) {
-		if nBlocks >= 8 || nCalls >= 4 || fn.NumValues() >= 96 {
-			return lir.AttrOptSize | lir.AttrMinSize
-		}
-		if nBlocks >= 4 || nCalls >= 2 || fn.NumValues() >= 48 {
-			return lir.AttrOptSize
-		}
-		return 0
-	}
-	if meta, ok := pkg.CoroFrameMeta(sym); ok {
-		if (meta.NumSites >= 2 && nBlocks >= 6) || nBlocks >= 8 {
-			return lir.AttrOptSize | lir.AttrMinSize
-		}
-	}
-	if (nBlocks >= 16 && nCalls >= 6) || (nBlocks >= 24 && nCalls >= 3) {
-		return lir.AttrOptSize | lir.AttrMinSize
-	}
-	if fn.NumValues() >= 400 && nArith < fn.NumValues()/2 {
-		return lir.AttrOptSize | lir.AttrMinSize
 	}
 	return 0
 }

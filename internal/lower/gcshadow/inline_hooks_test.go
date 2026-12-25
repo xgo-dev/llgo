@@ -45,8 +45,8 @@ func TestAttachRuntimeInlineHooksAllHooksAndWBGating(t *testing.T) {
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPushN", tls, frame)
 	c1 := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.coroSuspend", c1, frame)
-	wb1 := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", tls, dst, val)
-	wbRange := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", tls, dst, sz)
+	wb1 := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
+	wbRange := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
 	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
@@ -54,34 +54,32 @@ func TestAttachRuntimeInlineHooksAllHooksAndWBGating(t *testing.T) {
 	initFn := cgu.AddFunc(lir.FuncSpec{
 		Sym:     "example.com/hooks_all.init",
 		Linkage: lir.LinkExternal,
-		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}}},
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}},
 	})
 	ib0 := initFn.AddBlock()
-	itls := initFn.AddValue(ib0, lir.OpParam, ptrT, 0, "tls")
-	idst := initFn.AddValue(ib0, lir.OpParam, ptrT, 1, "dst")
-	ival := initFn.AddValue(ib0, lir.OpParam, ptrT, 2, "val")
-	initWB := initFn.AddValue(ib0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", itls, idst, ival)
+	idst := initFn.AddValue(ib0, lir.OpParam, ptrT, 0, "dst")
+	ival := initFn.AddValue(ib0, lir.OpParam, ptrT, 1, "val")
+	initWB := initFn.AddValue(ib0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", idst, ival)
 	initFn.SetBlock(ib0, lir.BlockRet, nil, nil)
 
-	// AttrMinSize function with straight-line WB (stays direct) and loop WB (inlined).
+	// Non-cold function with straight-line and loop WBs: both inline the relaxed gcPhase guard.
 	minFn := cgu.AddFunc(lir.FuncSpec{
 		Sym:     "example.com/hooks_all.MinSize",
 		Linkage: lir.LinkExternal,
 		Attr:    lir.AttrOptSize | lir.AttrMinSize,
 		Sig: lir.FuncSig{
-			Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}, {TypeID: i1T}},
+			Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: i1T}},
 		},
 	})
 	mb0 := minFn.AddBlock()
 	mbLoop := minFn.AddBlock()
 	mbExit := minFn.AddBlock()
-	mtls := minFn.AddValue(mb0, lir.OpParam, ptrT, 0, "tls")
-	mdst := minFn.AddValue(mb0, lir.OpParam, ptrT, 1, "dst")
-	mval := minFn.AddValue(mb0, lir.OpParam, ptrT, 2, "val")
-	mcond := minFn.AddValue(mb0, lir.OpParam, i1T, 3, "cond")
-	minStraightWB := minFn.AddValue(mb0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", mtls, mdst, mval)
+	mdst := minFn.AddValue(mb0, lir.OpParam, ptrT, 0, "dst")
+	mval := minFn.AddValue(mb0, lir.OpParam, ptrT, 1, "val")
+	mcond := minFn.AddValue(mb0, lir.OpParam, i1T, 2, "cond")
+	minStraightWB := minFn.AddValue(mb0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", mdst, mval)
 	minFn.SetBlock(mb0, lir.BlockPlain, nil, []ssa.BlockID{mbLoop})
-	minLoopWB := minFn.AddValue(mbLoop, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", mtls, mdst, mval)
+	minLoopWB := minFn.AddValue(mbLoop, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", mdst, mval)
 	minFn.SetBlock(mbLoop, lir.BlockIf, []ssa.ValueID{mcond}, []ssa.BlockID{mbLoop, mbExit})
 	minFn.SetBlock(mbExit, lir.BlockRet, nil, nil)
 
@@ -114,8 +112,8 @@ func TestAttachRuntimeInlineHooksAllHooksAndWBGating(t *testing.T) {
 	if initFn.Value(initWB).AuxSym != "runtime.gcWriteBarrier" {
 		t.Fatalf("init WB = %q, want direct runtime call", initFn.Value(initWB).AuxSym)
 	}
-	if minFn.Value(minStraightWB).AuxSym != "runtime.gcWriteBarrier" {
-		t.Fatalf("MinSize straight-line WB = %q, want direct call", minFn.Value(minStraightWB).AuxSym)
+	if minFn.Value(minStraightWB).AuxSym != "__llgo.inline.gcWriteBarrier" {
+		t.Fatalf("MinSize straight-line WB = %q, want inline wrapper", minFn.Value(minStraightWB).AuxSym)
 	}
 	if minFn.Value(minLoopWB).AuxSym != "__llgo.inline.gcWriteBarrier" {
 		t.Fatalf("MinSize loop WB = %q, want inline wrapper", minFn.Value(minLoopWB).AuxSym)

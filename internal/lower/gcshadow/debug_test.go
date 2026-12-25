@@ -151,9 +151,9 @@ func TestAttachRuntimeInlineHooksMarksIsGlue(t *testing.T) {
 	sz := fn.AddValue(b0, lir.OpParam, i64T, 2, "sz")
 	tls := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
 	fn.Value(tls).AddFlags(lir.FlagNoUnwind)
-	wb := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", tls, dst, val)
+	wb := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
 	fn.Value(wb).AddFlags(lir.FlagNoUnwind)
-	wbr := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", tls, dst, sz)
+	wbr := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
 	fn.Value(wbr).AddFlags(lir.FlagNoUnwind)
 	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 

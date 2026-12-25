@@ -32,8 +32,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 		if dstT.Valid() && dstT.Kind() == goir.TypeInterface {
 			switch {
 			case dstT.IsEmptyInterface() && !srcT.IsEmptyInterface():
-				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", srcTab)
-				fl.lirFn.Value(tabPtr).AddFlags(lir.FlagNoUnwind)
+				tabPtr = fl.emitItabType(srcTab)
 			case !dstT.IsEmptyInterface() && !srcT.Identical(dstT):
 				isEfaceVal := int64(0)
 				if srcT.IsEmptyInterface() {
@@ -128,13 +127,30 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	return nil
 }
 
+// emitItabType lowers non-empty interface itab -> *abi.Type inline as
+// `tab == nil ? nil : *(tab + wordSize)`, avoiding an out-of-line call to
+// runtime.itabType and caller-saved register spills on hot interface paths.
+func (fl *funcLowerer) emitItabType(tab ssa.ValueID) ssa.ValueID {
+	nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	nonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", tab, nullPtr)
+	bLoad := fl.lirFn.AddBlock()
+	bDone := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bLoad, bDone})
+
+	typSlot := fl.lirFn.AddValue(bLoad, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "itab.typ", tab)
+	typPtr := fl.lirFn.AddValue(bLoad, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", typSlot)
+	fl.lirFn.SetBlock(bLoad, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	fl.curBlk = bDone
+	// Predecessor order of bDone is strictly [origBlk (nil), bLoad (non-nil)].
+	return fl.lirFn.AddValue(bDone, lir.OpPhi, fl.tl.ptrT, 0, "", nullPtr, typPtr)
+}
+
 func (fl *funcLowerer) lowerIfaceType(v goir.Value) error {
 	ifc := fl.getVal(v.ArgID(0))
 	tab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
 	if it := v.Arg(0).Type(); it.Kind() == goir.TypeInterface && !it.IsEmptyInterface() {
-		rtti := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", tab)
-		fl.lirFn.Value(rtti).AddFlags(lir.FlagNoUnwind)
-		fl.valMap[v.ID()] = rtti
+		fl.valMap[v.ID()] = fl.emitItabType(tab)
 		return nil
 	}
 	fl.valMap[v.ID()] = tab
@@ -168,8 +184,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", tab, nullPtr)
 			outTab := tab
 			if isEfaceVal == 0 {
-				outTab = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.itabType", tab)
-				fl.lirFn.Value(outTab).AddFlags(lir.FlagNoUnwind)
+				outTab = fl.emitItabType(tab)
 			}
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
 			i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, outTab)
@@ -220,13 +235,20 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 	nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	hashOff := 2 * fl.tl.wordSize
 	if isEfaceVal != 0 {
+		// Fast path: exact RTTI pointer match falls straight through to bFastDone
+		// with ok=true (zero taken branches and zero cset/ccmp on hit).
 		fastHit := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tab, rttiPtr)
-		isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tab, nullPtr)
-		resolved := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", fastHit, isNil)
+		cTrue := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+		expectHit := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", fastHit, cTrue)
+		bFastDone := fl.lirFn.AddBlock()
+		bNotEq := fl.lirFn.AddBlock()
 		bHash := fl.lirFn.AddBlock()
 		bSlow := fl.lirFn.AddBlock()
-		bFastDone := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{resolved}, []ssa.BlockID{bFastDone, bHash})
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{expectHit}, []ssa.BlockID{bFastDone, bNotEq})
+
+		isNil := fl.lirFn.AddValue(bNotEq, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tab, nullPtr)
+		cNilFalse := fl.lirFn.AddValue(bNotEq, lir.OpConstInt, fl.tl.i1T, 0, "")
+		fl.lirFn.SetBlock(bNotEq, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bFastDone, bHash})
 
 		actHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", tab)
 		wantHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", rttiPtr)
@@ -241,22 +263,28 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bFastDone})
 
 		fl.curBlk = bFastDone
-		ok = fl.lirFn.AddValue(bFastDone, lir.OpPhi, fl.tl.i1T, 0, "", fastHit, cHashFalse, slowOK)
+		// Predecessor order of bFastDone: [origBlk, bNotEq, bHash, bSlow].
+		ok = fl.lirFn.AddValue(bFastDone, lir.OpPhi, fl.tl.i1T, 0, "", cTrue, cNilFalse, cHashFalse, slowOK)
 	} else {
 		nonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", tab, nullPtr)
 		cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
 		bCheck := fl.lirFn.AddBlock()
+		bMergeOK := fl.lirFn.AddBlock()
+		bTypNotEq := fl.lirFn.AddBlock()
 		bHash := fl.lirFn.AddBlock()
 		bSlow := fl.lirFn.AddBlock()
-		bMergeOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bCheck, bMergeOK})
 
 		typSlot := fl.lirFn.AddValue(bCheck, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "itab.typ", tab)
 		actualTyp := fl.lirFn.AddValue(bCheck, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", typSlot)
 		fastHit := fl.lirFn.AddValue(bCheck, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actualTyp, rttiPtr)
-		typNil := fl.lirFn.AddValue(bCheck, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actualTyp, nullPtr)
-		resolved := fl.lirFn.AddValue(bCheck, lir.OpOr, fl.tl.i1T, 0, "", fastHit, typNil)
-		fl.lirFn.SetBlock(bCheck, lir.BlockIf, []ssa.ValueID{resolved}, []ssa.BlockID{bMergeOK, bHash})
+		cTrue := fl.lirFn.AddValue(bCheck, lir.OpConstInt, fl.tl.i1T, 1, "")
+		expectHit := fl.lirFn.AddValue(bCheck, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", fastHit, cTrue)
+		fl.lirFn.SetBlock(bCheck, lir.BlockIf, []ssa.ValueID{expectHit}, []ssa.BlockID{bMergeOK, bTypNotEq})
+
+		typNil := fl.lirFn.AddValue(bTypNotEq, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actualTyp, nullPtr)
+		cTypNilFalse := fl.lirFn.AddValue(bTypNotEq, lir.OpConstInt, fl.tl.i1T, 0, "")
+		fl.lirFn.SetBlock(bTypNotEq, lir.BlockIf, []ssa.ValueID{typNil}, []ssa.BlockID{bMergeOK, bHash})
 
 		actHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", actualTyp)
 		wantHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", rttiPtr)
@@ -271,7 +299,8 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bMergeOK})
 
 		fl.curBlk = bMergeOK
-		ok = fl.lirFn.AddValue(bMergeOK, lir.OpPhi, fl.tl.i1T, 0, "", cFalse, fastHit, cHashFalse, slowOK)
+		// Predecessor order of bMergeOK: [origBlk, bCheck, bTypNotEq, bHash, bSlow].
+		ok = fl.lirFn.AddValue(bMergeOK, lir.OpPhi, fl.tl.i1T, 0, "", cFalse, cTrue, cTypNilFalse, cHashFalse, slowOK)
 	}
 
 	dstPhys, err := fl.tl.lowerSSAType(targetT.ID())

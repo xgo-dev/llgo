@@ -120,8 +120,8 @@ func (fl *funcLowerer) extractPtrLeaf(srcVal ssa.ValueID, path []int) (ssa.Value
 //   - Known non-heap destinations (local OpStackAlloc slots, runtime TLS,
 //     unmanaged coroutine frames, and $resume stack retOut) skip write barriers.
 //   - Single Go pointer or single-pointer-leaf aggregate (string, slice,
-//     interface, or 1-pointer small struct): one runtime.gcWriteBarrier(tls,
-//     leafDst, leafPtr) before OpStore shades both old and new pointers.
+//     interface, or 1-pointer small struct): one runtime.gcWriteBarrier(leafDst,
+//     leafPtr) before OpStore shades both old and new pointers.
 //   - Multi-pointer or large pointer-bearing aggregate: runtime.gcWriteBarrierRange
 //     before the write (Yuasa) AND after the write (Dijkstra).
 func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
@@ -131,14 +131,12 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 	if isLargeAggregate(valT) {
 		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
 		if needWB {
-			tls := fl.emitTLSLoad(fl.curBlk)
-			wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+			wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
 			fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 		}
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
 		if needWB {
-			tls := fl.emitTLSLoad(fl.curBlk)
-			wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+			wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
 			fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
 		}
 		return
@@ -147,9 +145,8 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
 		return
 	}
-	tls := fl.emitTLSLoad(fl.curBlk)
 	if isSingleGoPtrKind(valT) {
-		wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", tls, dstPtr, srcVal)
+		wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", dstPtr, srcVal)
 		fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
 		return
@@ -160,16 +157,16 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 			if byteOff > 0 {
 				leafDst = fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, byteOff, "", dstPtr)
 			}
-			wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", tls, leafDst, leafVal)
+			wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", leafDst, leafVal)
 			fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
 			return
 		}
 	}
 	sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-	wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+	wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
 	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
 	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
 	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
 }

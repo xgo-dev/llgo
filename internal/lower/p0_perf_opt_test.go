@@ -124,15 +124,14 @@ func TestAttachRuntimeInlineHooksSkipsColdAndInitWB(t *testing.T) {
 	cgu := lir.NewCGU("example.com/hookcold", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
-	sig := lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}}}
+	sig := lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}}
 
 	addWB := func(sym string, attr lir.FuncAttr) {
 		fn := cgu.AddFunc(lir.FuncSpec{Sym: sym, Linkage: lir.LinkExternal, Attr: attr, Sig: sig})
 		b0 := fn.AddBlock()
-		p0 := fn.AddValue(b0, lir.OpParam, ptrT, 0, "tls")
-		p1 := fn.AddValue(b0, lir.OpParam, ptrT, 1, "dst")
-		p2 := fn.AddValue(b0, lir.OpParam, ptrT, 2, "val")
-		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", p0, p1, p2)
+		p0 := fn.AddValue(b0, lir.OpParam, ptrT, 0, "dst")
+		p1 := fn.AddValue(b0, lir.OpParam, ptrT, 1, "val")
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", p0, p1)
 		fn.SetBlock(b0, lir.BlockRet, nil, nil)
 	}
 	addWB("example.com/hookcold.init", 0)
