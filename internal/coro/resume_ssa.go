@@ -35,7 +35,12 @@ type resumeSSAPlan struct {
 	valIdx           map[ssa.ValueID]int // origVal -> compact index in inFrame bitset
 	resuspendInFrame [][]uint64          // per-node bitset of origVals guaranteed already in frame[valToSlot[v]]
 	resuspendZero    [][]uint64          // per-node bitset of ptr slots guaranteed already nil in frame
+	resuspendState   []int32             // per-node must-equal frame.State (>0), 0=unvisited, -1=unknown
 	demandedAbs      []bool              // deref'd absVal -> true iff actually needed in $resume
+}
+
+func (p *resumeSSAPlan) alreadyAtState(nid int, stateID int32) bool {
+	return nid >= 0 && nid < len(p.resuspendState) && p.resuspendState[nid] == stateID
 }
 
 func (p *resumeSSAPlan) alreadyInFrame(nid int, origVal ssa.ValueID) bool {
@@ -71,17 +76,55 @@ func (p *resumeSSAPlan) isValDemanded(nid int, origVal ssa.ValueID) bool {
 
 // computeFrameResident runs a forward must-dataflow intersection over g to find,
 // at the end of every reachable rnSeg node:
+//   - resuspendState[nid]: exact frame.State (>0) guaranteed already stored in
+//     frame.State on every path from b0 (-1 when multiple states can merge);
 //   - resuspendInFrame[nid]: original SSA values guaranteed to already reside
 //     unchanged in their assigned frame[valToSlot[v]] slot on every path from b0;
 //   - resuspendZero[nid]: pointer frame slots guaranteed to already be nil on
 //     every path from b0.
 //
-// Because pkg.F$resume never mutates frame payload slots before returning
-// CoroSuspended, re-spilling frame-resident values or re-zeroing already-nil
-// dead slots is completely redundant.
+// Because pkg.F$resume never mutates frame.State or frame payload slots before
+// returning CoroSuspended, re-storing an identical state, re-spilling
+// frame-resident values, or re-zeroing already-nil dead slots is redundant.
 func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resumeSSAPlan) {
 	fl := plan.layout
 	nNodes := len(g.nodes)
+
+	outState := make([]int32, nNodes)
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind == rnChildDone {
+			outState[nid] = fl.Sites[n.siteIdx].StateID
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, nid := range g.rpoNodes {
+			n := g.nodes[nid]
+			if n.kind != rnSeg {
+				continue
+			}
+			var merged int32
+			for _, pe := range n.preds {
+				ps := outState[pe.to]
+				if ps == 0 {
+					continue
+				}
+				if merged == 0 {
+					merged = ps
+				} else if merged != ps {
+					merged = -1
+					break
+				}
+			}
+			if merged != 0 && merged != outState[nid] {
+				outState[nid] = merged
+				changed = true
+			}
+		}
+	}
+	p.resuspendState = outState
+
 	nVals := len(plan.valToSlot)
 	nSlots := len(fl.Slots)
 	if nVals == 0 && nSlots == 0 {

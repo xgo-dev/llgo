@@ -20,9 +20,14 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 
 	// 1. Read retSlot (its sole valid read window, iff non-nil).
 	if s.resultsUsed && e.siteRetSlotPtr[si] != ssa.NoValue {
+		slotPtr := e.siteRetSlotPtr[si]
+		if e.siteRetSlotAllocType[si] != e.siteRetSlotType[si] {
+			rawPtr := b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotPtr).ID()
+			slotPtr = b.AddOp(goir.OpConvert, h.ptrTo(e.siteRetSlotType[si]), ssa.NoValue, 0, 0, h.ptrTo(e.siteRetSlotType[si]), rawPtr).ID()
+		}
 		if len(s.resultTypes) == 1 {
 			if proj := s.resultProjs[0]; proj != ssa.NoValue && e.ssa.isValDemanded(nid, proj) {
-				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, e.siteRetSlotPtr[si])
+				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, slotPtr)
 				m = mRead.ID()
 				e.bindLocal(nid, proj, rRes[0].ID())
 			}
@@ -32,16 +37,16 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 				if proj == ssa.NoValue || !e.ssa.isValDemanded(nid, proj) {
 					continue
 				}
-				rfPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(rTID), ssa.NoValue, int64(ri), 0, 0, e.siteRetSlotPtr[si])
+				rfPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(rTID), ssa.NoValue, int64(ri), 0, 0, slotPtr)
 				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{rTID}, rfPtr.ID())
 				m = mRead.ID()
 				e.bindLocal(nid, proj, rRes[0].ID())
 			}
 		}
 		// Large-aggregate retSlots (>64B) are registered in ShadowFrame.Ranges
-		// by Stage 6; zero pointer-bearing large retSlots right after reading so
-		// stale pointers are never retained across post-suspend calls. Small
-		// retSlots are excluded as transient by Stage 6 collectTransientResumeRetSlots.
+		// during LIR lowering; zero pointer-bearing large retSlots right after
+		// reading so stale pointers are never retained across post-suspend calls.
+		// Small retSlots are excluded as transient by collectTransientResumeRetSlots.
 		if slotTID := e.siteRetSlotType[si]; slotTID != 0 {
 			if st := e.work.Type(slotTID); st.Valid() && st.HasPointers() && st.Size() > 64 {
 				_, mClr := b.AddMemOp(goir.OpMemZero, m, st.Size(), 0, 0, nil, e.siteRetSlotPtr[si])
@@ -258,10 +263,13 @@ func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChil
 	_, mClear := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, e.suspSlot, nilUptr)
 	m = mClear.ID()
 
-	// 3. Store updated frame.State = site.StateID.
-	stateConst := e.fb.AddConstInt(bResusp, h.i32TID, int64(site.StateID))
-	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, e.stateField, stateConst)
-	m = mState.ID()
+	// 3. Store updated frame.State = site.StateID unless frame.State is already
+	//    proven equal to site.StateID along every incoming path from b0.
+	if !e.ssa.alreadyAtState(nid, site.StateID) {
+		stateConst := e.fb.AddConstInt(bResusp, h.i32TID, int64(site.StateID))
+		_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, e.stateField, stateConst)
+		m = mState.ID()
+	}
 
 	// 4 & 5. Spill only newly-computed/modified live values and zero only
 	// potentially non-nil dead pointer slots before re-suspending.
