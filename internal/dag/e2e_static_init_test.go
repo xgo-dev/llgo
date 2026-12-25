@@ -202,14 +202,40 @@ func main() {
 func TestAsmReferencedGoFuncsRetainedOnAMD64(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/asmref\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "asmdep/asmdep.go", `package asmdep
+
+// Entry is implemented in asmdep_amd64.s and tail-jumps to goTarget.
+func Entry() uint64
+
+//go:noinline
+func goTarget() uint64 {
+	return 42
+}
+
+//go:noinline
+func deadHelper() uint64 {
+	return 99
+}
+`)
+	writeTestFile(t, modDir, "asmdep/asmdep_amd64.s", `TEXT ·Entry(SB), 4, $0-8
+	JMP ·goTarget(SB)
+`)
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
+	"example.com/asmref/asmdep"
 	"runtime"
+	"sync"
 	"unicode"
 )
 
 func main() {
+	var p sync.Pool
+	p.Put(1)
+	_ = p.Get()
+	if asmdep.Entry() != 42 {
+		panic("bad asmdep")
+	}
 	runtime.GC()
 	if !unicode.IsLetter('A') {
 		panic("not letter")
@@ -250,6 +276,20 @@ func main() {
 			if err != nil {
 				t.Fatalf("InspectPackages(.): %v", err)
 			}
+
+			// 1. Self-contained local .s -> Go reference check (independent of GOROOT layout).
+			asmPkg := inspected["example.com/asmref/asmdep"]
+			if asmPkg == nil || asmPkg.CGU == nil {
+				t.Fatal("missing inspected example.com/asmref/asmdep CGU")
+			}
+			if fn := asmPkg.CGU.Func("example.com/asmref/asmdep.goTarget"); fn == nil || fn.NumBlocks() == 0 {
+				t.Fatalf("%s/%s: goTarget was pruned despite asmdep_amd64.s JMP reference", tc.goos, tc.goarch)
+			}
+			if fn := asmPkg.CGU.Func("example.com/asmref/asmdep.deadHelper"); fn != nil && fn.NumBlocks() > 0 {
+				t.Fatalf("%s/%s: unreferenced deadHelper should remain pruned", tc.goos, tc.goarch)
+			}
+
+			// 2. Real GOROOT internal/runtime/atomic check.
 			pkg := inspected["internal/runtime/atomic"]
 			if pkg == nil || pkg.CGU == nil {
 				t.Fatal("missing inspected internal/runtime/atomic CGU")
