@@ -187,3 +187,25 @@ func osNumCPU() int {
 	}
 	return 1
 }
+
+//go:nosplit
+func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
+	_, _ = addr, val
+	if timeoutNs > 0 {
+		osSleepNs(timeoutNs)
+	} else {
+		osYield()
+	}
+}
+
+//go:nosplit
+func osFutexWake(addr *uint32, count int32) { _, _ = addr, count }
+
+//go:nosplit
+func osSupportsThreads() bool { return false }
+
+//go:nosplit
+func osThreadStart(fn, arg unsafe.Pointer) bool {
+	_, _ = fn, arg
+	return false
+}

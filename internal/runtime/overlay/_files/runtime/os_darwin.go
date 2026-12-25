@@ -18,6 +18,13 @@ const (
 
 	darwinSCPagesize      = 29
 	darwinSCNProcessorsOn = 58
+
+	darwinULCompareAndWait uint32 = 1
+	darwinULFWakeAll       uint32 = 0x00000100
+	darwinULFNoErrno       uint32 = 0x01000000
+
+	darwinPthreadCreateDetached int32   = 2
+	darwinWorkerStackSize       uintptr = 2 << 20
 )
 
 type darwinTimespec struct {
@@ -25,10 +32,18 @@ type darwinTimespec struct {
 	nsec int64
 }
 
+type darwinPthreadAttr struct {
+	sig    int64
+	opaque [56]byte
+}
+
 var (
-	darwinScratchTS  darwinTimespec
-	darwinScratchFV  rtFuncVal
-	darwinScratchPtr unsafe.Pointer
+	darwinBootTS    darwinTimespec
+	darwinBootFV    rtFuncVal
+	darwinBootPtr   unsafe.Pointer
+	darwinSpawnLock rtMutex
+	darwinSpawnAttr darwinPthreadAttr
+	darwinSpawnTID  uintptr
 )
 
 //llgo:nonblocking
@@ -83,6 +98,46 @@ func darwinKevent(kq int32, changelist unsafe.Pointer, nchanges int32, eventlist
 //go:linkname darwinErrnoPtr C.__error
 func darwinErrnoPtr() *int32
 
+//llgo:nonblocking
+//go:linkname darwinUlockWait C.__ulock_wait
+func darwinUlockWait(op uint32, addr unsafe.Pointer, value uint64, timeoutUS uint32) int32
+
+//llgo:nonblocking
+//go:linkname darwinUlockWake C.__ulock_wake
+func darwinUlockWake(op uint32, addr unsafe.Pointer, wakeValue uint64) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadCreate C.pthread_create
+func darwinPthreadCreate(thread *uintptr, attr unsafe.Pointer, startRoutine, arg unsafe.Pointer) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadDetach C.pthread_detach
+func darwinPthreadDetach(thread uintptr) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadAttrInit C.pthread_attr_init
+func darwinPthreadAttrInit(attr *darwinPthreadAttr) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadAttrSetStackSize C.pthread_attr_setstacksize
+func darwinPthreadAttrSetStackSize(attr *darwinPthreadAttr, stacksize uintptr) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadAttrSetDetachState C.pthread_attr_setdetachstate
+func darwinPthreadAttrSetDetachState(attr *darwinPthreadAttr, detachstate int32) int32
+
+//llgo:nonblocking
+//go:linkname darwinPthreadAttrDestroy C.pthread_attr_destroy
+func darwinPthreadAttrDestroy(attr *darwinPthreadAttr) int32
+
+//go:nosplit
+func darwinTSPtr() *darwinTimespec {
+	if mp := gTLS.m; mp != nil {
+		return (*darwinTimespec)(unsafe.Pointer(&mp.scratchTS[0]))
+	}
+	return &darwinBootTS
+}
+
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
@@ -115,14 +170,16 @@ func osFreePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
-	darwinClockGettime(darwinClockMonotonic, &darwinScratchTS)
-	return darwinScratchTS.sec*1_000_000_000 + darwinScratchTS.nsec
+	ts := darwinTSPtr()
+	darwinClockGettime(darwinClockMonotonic, ts)
+	return ts.sec*1_000_000_000 + ts.nsec
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
-	darwinClockGettime(darwinClockRealtime, &darwinScratchTS)
-	return darwinScratchTS.sec*1_000_000_000 + darwinScratchTS.nsec
+	ts := darwinTSPtr()
+	darwinClockGettime(darwinClockRealtime, ts)
+	return ts.sec*1_000_000_000 + ts.nsec
 }
 
 func osGetRandom(dst *byte, n uintptr) {
@@ -137,15 +194,18 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:nosplit
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	darwinScratchTS.sec = ns / 1_000_000_000
-	darwinScratchTS.nsec = ns % 1_000_000_000
-	darwinNanosleep(&darwinScratchTS, nil)
+	ts := darwinTSPtr()
+	ts.sec = ns / 1_000_000_000
+	ts.nsec = ns % 1_000_000_000
+	darwinNanosleep(ts, nil)
 }
 
+//go:nosplit
 func osYield() { darwinSchedYield() }
 
 //go:nosplit
@@ -173,14 +233,77 @@ func osNumCPU() int {
 	return 1
 }
 
+//go:nosplit
+func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
+	if addr == nil || timeoutNs == 0 {
+		return
+	}
+	var timeoutUS uint32
+	if timeoutNs > 0 {
+		us := uint64(timeoutNs+999) / 1000
+		if us == 0 {
+			us = 1
+		}
+		if us > 0xFFFFFFFF {
+			us = 0xFFFFFFFF
+		}
+		timeoutUS = uint32(us)
+	}
+	darwinUlockWait(darwinULCompareAndWait|darwinULFNoErrno, unsafe.Pointer(addr), uint64(val), timeoutUS)
+}
+
+//go:nosplit
+func osFutexWake(addr *uint32, count int32) {
+	if addr == nil || count <= 0 {
+		return
+	}
+	op := darwinULCompareAndWait | darwinULFNoErrno
+	if count > 1 {
+		op |= darwinULFWakeAll
+	}
+	darwinUlockWake(op, unsafe.Pointer(addr), 0)
+}
+
+//go:nosplit
+func osSupportsThreads() bool { return true }
+
+//go:nosplit
+func osThreadStart(fn, arg unsafe.Pointer) bool {
+	if fn == nil {
+		return false
+	}
+	darwinSpawnLock.lock()
+	var attrPtr unsafe.Pointer
+	if darwinPthreadAttrInit(&darwinSpawnAttr) == 0 {
+		_ = darwinPthreadAttrSetStackSize(&darwinSpawnAttr, darwinWorkerStackSize)
+		_ = darwinPthreadAttrSetDetachState(&darwinSpawnAttr, darwinPthreadCreateDetached)
+		attrPtr = unsafe.Pointer(&darwinSpawnAttr)
+	}
+	darwinSpawnTID = 0
+	rc := darwinPthreadCreate(&darwinSpawnTID, attrPtr, fn, arg)
+	if attrPtr != nil {
+		_ = darwinPthreadAttrDestroy(&darwinSpawnAttr)
+	} else if rc == 0 && darwinSpawnTID != 0 {
+		_ = darwinPthreadDetach(darwinSpawnTID)
+	}
+	darwinSpawnLock.unlock()
+	return rc == 0
+}
+
 // --- Unmodified GOROOT syscall Darwin libSystem dispatchers ---
 
 //go:nosplit
 func darwinRawCall9(fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr {
-	darwinScratchFV.fn = fn
-	darwinScratchPtr = unsafe.Pointer(&darwinScratchFV)
-	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(&darwinScratchPtr))
-	darwinScratchPtr = nil
+	fv := &darwinBootFV.fn
+	pp := &darwinBootPtr
+	if mp := gTLS.m; mp != nil {
+		fv = &mp.scratchFV
+		pp = &mp.scratchPtr
+	}
+	*fv = fn
+	*pp = unsafe.Pointer(fv)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(pp))
+	*pp = nil
 	return f(a0, a1, a2, a3, a4, a5, a6, a7, stack0)
 }
 
@@ -222,7 +345,10 @@ func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 func darwinSyscallN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	entersyscall()
 	r1, r2, err = darwinSyscallRawN(fn, args...)
-	exitsyscall(tlsPtr(), unsafe.Pointer(gTLS.m))
+	t := (*tlsState)(tlsPtr())
+	if t.m != nil && !rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+		exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+	}
 	return r1, r2, err
 }
 
@@ -233,11 +359,20 @@ func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
 		return 0
 	}
 	entersyscall()
-	darwinScratchFV.fn = fn
-	darwinScratchPtr = unsafe.Pointer(&darwinScratchFV)
-	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(&darwinScratchPtr))
-	darwinScratchPtr = nil
+	fv := &darwinBootFV.fn
+	pp := &darwinBootPtr
+	if mp := gTLS.m; mp != nil {
+		fv = &mp.scratchFV
+		pp = &mp.scratchPtr
+	}
+	*fv = fn
+	*pp = unsafe.Pointer(fv)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(pp))
+	*pp = nil
 	r := f(a1, a2, a3, a4, a5, f1)
-	exitsyscall(tlsPtr(), unsafe.Pointer(gTLS.m))
+	t := (*tlsState)(tlsPtr())
+	if t.m != nil && !rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+		exitsyscall(unsafe.Pointer(t), unsafe.Pointer(t.m))
+	}
 	return r
 }

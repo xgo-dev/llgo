@@ -92,6 +92,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		StringOverrides:     opts.StringOverrides,
 		HideInternalSymbols: opts.HideInternalSymbols,
 		Types:               tm,
+		DisableTLS:          opts.Target != nil && !targetSupportsNativeTLS(opts.Target),
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
@@ -184,7 +185,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// finalizing and freezing the package CGU (lir.ShardCGU replicates them on
 	// demand into each referencing shard without mutating frozen CGUs).
 	if opts.InlineRuntimeHooks && pkg.PkgPath() != "runtime" {
-		if err := AttachRuntimeInlineHooks(cgu, pkg.WordSize()); err != nil {
+		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
 	}
@@ -383,10 +384,35 @@ func lirTypesEqual(cgu *lir.CGU, a, b lir.TypeID) bool {
 	return true
 }
 
+// targetSupportsNativeTLS reports whether spec supports OS-backed thread_local
+// (initialexec) storage. WebAssembly and baremetal/embedded targets use plain
+// single-thread globals instead.
+func targetSupportsNativeTLS(spec *target.Spec) bool {
+	if spec == nil || spec.IsWasm() || spec.IsEmbedded() {
+		return false
+	}
+	switch spec.GOOS {
+	case "", "none", "baremetal", "wasip1", "js":
+		return false
+	default:
+		return true
+	}
+}
+
 // AttachRuntimeInlineHooks delegates to gcshadow.AttachRuntimeInlineHooks to
 // attach Stage 6 alwaysinline LIR fast-path bodies for runtime GC/TLS hooks.
 func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	return gcshadow.AttachRuntimeInlineHooks(cgu, wordSize)
+}
+
+// AttachRuntimeInlineHooksForTarget attaches Stage 6 alwaysinline LIR fast-path
+// bodies configured for spec (native TLS on OS targets, atomic gcPhase loads on
+// non-Wasm targets).
+func AttachRuntimeInlineHooksForTarget(cgu *lir.CGU, wordSize int64, spec *target.Spec) error {
+	return gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, wordSize, gcshadow.InlineHookOptions{
+		UseNativeTLS:   targetSupportsNativeTLS(spec),
+		UseAtomicPhase: spec == nil || !spec.IsWasm(),
+	})
 }
 
 func applyShadowAndTLS(

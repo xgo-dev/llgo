@@ -1,0 +1,276 @@
+//go:build llgo
+
+package runtime
+
+import "unsafe"
+
+// Pure-Go hardware atomic primitives and futex-backed runtime mutex.
+// On non-Wasm targets, Stage 6 (internal/lower/lower_intrinsics.go) lowers
+// every rtAtomic* and rtProcPause call directly to inline LLVM hardware atomic
+// instructions (load/store atomic, cmpxchg, atomicrmw, fence, pause/yield).
+// On single-threaded Wasm/freestanding targets, the pure-Go bodies execute directly.
+
+//go:noinline
+//go:nosplit
+func rtAtomicLoad32(p *uint32) uint32 { return *p }
+
+//go:noinline
+//go:nosplit
+func rtAtomicLoadRelaxed32(p *uint32) uint32 { return *p }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStore32(p *uint32, v uint32) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStoreSeq32(p *uint32, v uint32) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicCas32(p *uint32, oldVal, newVal uint32) bool {
+	if *p != oldVal {
+		return false
+	}
+	*p = newVal
+	return true
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicXadd32(p *uint32, delta int32) int32 {
+	v := int32(*p) + delta
+	*p = uint32(v)
+	return v
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicXchg32(p *uint32, newVal uint32) uint32 {
+	old := *p
+	*p = newVal
+	return old
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicLoad64(p *uint64) uint64 { return *p }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStore64(p *uint64, v uint64) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicCas64(p *uint64, oldVal, newVal uint64) bool {
+	if *p != oldVal {
+		return false
+	}
+	*p = newVal
+	return true
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicXadd64(p *uint64, delta int64) int64 {
+	v := int64(*p) + delta
+	*p = uint64(v)
+	return v
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicXchg64(p *uint64, newVal uint64) uint64 {
+	old := *p
+	*p = newVal
+	return old
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicCasPtr(p *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
+	if *p != oldVal {
+		return false
+	}
+	*p = newVal
+	return true
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicXchgPtr(p *unsafe.Pointer, newVal unsafe.Pointer) unsafe.Pointer {
+	old := *p
+	*p = newVal
+	return old
+}
+
+//go:noinline
+//go:nosplit
+func rtAtomicFence() {}
+
+//go:noinline
+//go:nosplit
+func rtProcPause() {}
+
+//go:nosplit
+func rtSpinPause(n int) {
+	for i := 0; i < n; i++ {
+		rtProcPause()
+	}
+}
+
+// rtMultiM is 0 while the process executes on a single OS thread (zero-lock
+// single-M fast path) and transitions monotonically to 1 strictly outside all
+// runtime locks before spawning the first worker OS thread.
+var rtMultiM uint32
+
+// rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,
+// 2=locked contended) with a zero-overhead bypass when rtMultiM == 0.
+// Callers MUST NOT trigger STW GC or park for STW while holding an rtMutex.
+type rtMutex struct {
+	state uint32
+}
+
+//go:nosplit
+func (mu *rtMutex) lock() {
+	if rtMultiM == 0 {
+		return
+	}
+	if rtAtomicCas32(&mu.state, 0, 1) {
+		if mp := gTLS.m; mp != nil {
+			mp.locks++
+		}
+		return
+	}
+	mu.lockSlow()
+}
+
+//go:noinline
+//go:nosplit
+func (mu *rtMutex) lockSlow() {
+	mp := gTLS.m
+	for spin := 0; spin < 40; spin++ {
+		if rtAtomicLoadRelaxed32(&mu.state) == 0 && rtAtomicCas32(&mu.state, 0, 1) {
+			if mp != nil {
+				mp.locks++
+			}
+			return
+		}
+		rtProcPause()
+	}
+	for {
+		if rtAtomicXchg32(&mu.state, 2) == 0 {
+			if mp != nil {
+				mp.locks++
+			}
+			return
+		}
+		if mp != nil && mp.locks == 0 {
+			mp.activePanic = ehActivePanicPtr()
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+			osFutexWait(&mu.state, 2, -1)
+			rtExitIdleM(mp)
+			mp.activePanic = nil
+		} else {
+			osFutexWait(&mu.state, 2, -1)
+		}
+	}
+}
+
+//go:nosplit
+func (mu *rtMutex) unlock() {
+	if rtMultiM == 0 {
+		return
+	}
+	if rtAtomicXchg32(&mu.state, 0) == 2 {
+		osFutexWake(&mu.state, 1)
+	}
+	if mp := gTLS.m; mp != nil {
+		mp.locks--
+	}
+}
+
+// --- sync/atomic & internal/runtime/atomic pointer hooks ---
+
+//go:linkname atomicStorePointer sync/atomic.StorePointer
+//go:nosplit
+func atomicStorePointer(addr *unsafe.Pointer, val unsafe.Pointer) {
+	if addr == nil {
+		return
+	}
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
+		if old := rtAtomicLoadPtr(addr); old != nil {
+			gcShade(old)
+		}
+		if val != nil {
+			gcShade(val)
+		}
+	}
+	rtAtomicStorePtr(addr, val)
+}
+
+//go:linkname atomicSwapPointer sync/atomic.SwapPointer
+//go:nosplit
+func atomicSwapPointer(addr *unsafe.Pointer, newVal unsafe.Pointer) unsafe.Pointer {
+	if addr == nil {
+		return nil
+	}
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark && newVal != nil {
+		gcShade(newVal)
+	}
+	old := rtAtomicXchgPtr(addr, newVal)
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark && old != nil {
+		gcShade(old)
+	}
+	return old
+}
+
+//go:linkname atomicCompareAndSwapPointer sync/atomic.CompareAndSwapPointer
+//go:nosplit
+func atomicCompareAndSwapPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
+	if addr == nil {
+		return false
+	}
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
+		if oldVal != nil {
+			gcShade(oldVal)
+		}
+		if newVal != nil {
+			gcShade(newVal)
+		}
+	}
+	return rtAtomicCasPtr(addr, oldVal, newVal)
+}
+
+//go:linkname internalAtomicStorePointer internal/runtime/atomic.storePointer
+//go:nosplit
+func internalAtomicStorePointer(addr *unsafe.Pointer, val unsafe.Pointer) {
+	atomicStorePointer(addr, val)
+}
+
+//go:linkname internalAtomicCasPointer internal/runtime/atomic.casPointer
+//go:nosplit
+func internalAtomicCasPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
+	return atomicCompareAndSwapPointer(addr, oldVal, newVal)
+}
+
+//go:linkname atomicProcPin sync/atomic.runtime_procPin
+//go:nosplit
+func atomicProcPin() int {
+	if mp := gTLS.m; mp != nil && mp.p != nil {
+		return int((*pState)(mp.p).id)
+	}
+	return 0
+}
+
+//go:linkname atomicProcUnpin sync/atomic.runtime_procUnpin
+//go:nosplit
+func atomicProcUnpin() {}

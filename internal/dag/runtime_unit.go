@@ -28,7 +28,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const runtimeUnitRevision = "llgo-purego-runtime-unit-v6"
+const runtimeUnitRevision = "llgo-purego-runtime-unit-v7"
 
 type cachedOverlay struct {
 	files  map[string][]byte

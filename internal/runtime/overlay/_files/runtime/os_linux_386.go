@@ -12,11 +12,13 @@ const (
 	sysNrMunmap           uintptr = 91
 	sysNrSchedYield       uintptr = 158
 	sysNrNanosleep        uintptr = 162
+	sysNrFutex            uintptr = 240
 	sysNrSchedGetaffinity uintptr = 242
 	sysNrExitGroup        uintptr = 252
 	sysNrEpollCtl         uintptr = 255
 	sysNrClockGettime     uintptr = 265
 	sysNrEpollPwait       uintptr = 319
+	sysNrEventfd2         uintptr = 328
 	sysNrEpollCreate1     uintptr = 329
 	sysNrGetrandom        uintptr = 355
 )

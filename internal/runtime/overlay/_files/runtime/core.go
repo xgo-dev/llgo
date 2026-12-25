@@ -200,11 +200,13 @@ func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 // --- Randomness backed by unmodified GOROOT internal/chacha8rand ---
 
 var (
+	rtRandLock rtMutex
 	randState  chacha8rand.State
 	randInited bool
 )
 
 func rand() uint64 {
+	rtRandLock.lock()
 	if !randInited {
 		var seed [32]byte
 		osGetRandom(&seed[0], 32)
@@ -216,6 +218,7 @@ func rand() uint64 {
 		randState.Refill()
 		v, _ = randState.Next()
 	}
+	rtRandLock.unlock()
 	return v
 }
 
@@ -296,21 +299,32 @@ func ReadMemStats(m *MemStats) {
 		return
 	}
 	memclrNoHeapPointers(unsafe.Pointer(m), unsafe.Sizeof(*m))
-	m.Alloc = gcLiveBytes
-	m.TotalAlloc = gcTotalAlloc
-	m.HeapAlloc = gcLiveBytes
-	m.Mallocs = gcTotalAllocs
-	m.Frees = gcFreedObjects
-	if gcTotalAllocs >= gcFreedObjects {
-		m.HeapObjects = gcTotalAllocs - gcFreedObjects
+	var live, totalAlloc, cycles, freed, osHeap, nextT, cframeOS uint64
+	rtReadGCStats(&live, &totalAlloc, &cycles, &freed)
+	rtReadGCExtraStats(&osHeap, nil, nil, &nextT)
+	rtReadCFrameStats(nil, nil, nil, &cframeOS)
+	var totalAllocs uint64
+	gcHeapLock.lock()
+	totalAllocs = rtAtomicLoad64(&gcTotalAllocs)
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		totalAllocs += mp.localAllocs
 	}
-	m.NumGC = uint32(gcNumCycles)
-	m.HeapSys = gcOSHeapBytes
-	m.HeapInuse = gcLiveBytes
-	if gcOSHeapBytes >= gcLiveBytes {
-		m.HeapIdle = gcOSHeapBytes - gcLiveBytes
+	gcHeapLock.unlock()
+	m.Alloc = live
+	m.TotalAlloc = totalAlloc
+	m.HeapAlloc = live
+	m.Mallocs = totalAllocs
+	m.Frees = freed
+	if totalAllocs >= freed {
+		m.HeapObjects = totalAllocs - freed
 	}
-	m.Sys = gcOSHeapBytes + cframeOSBytes
-	m.NextGC = gcNextTarget
+	m.NumGC = uint32(cycles)
+	m.HeapSys = osHeap
+	m.HeapInuse = live
+	if osHeap >= live {
+		m.HeapIdle = osHeap - live
+	}
+	m.Sys = osHeap + cframeOS
+	m.NextGC = nextT
 	m.EnableGC = true
 }

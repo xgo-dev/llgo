@@ -4,8 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go randomized multi-case selectgo with sudog cleanup and stackless
-// coroutine suspension support.
+// Pure-Go thread-safe randomized multi-case selectgo with deterministic
+// ascending-address channel lock ordering (ABBA deadlock-free), locked
+// re-probe before parking, and stackless coroutine suspension support.
 
 type rtSelectCase struct {
 	dir int // 1=Send, 2=Recv, 0 or 3=Default
@@ -20,7 +21,8 @@ type rtSelectResult struct {
 }
 
 type selectWaitState struct {
-	won    bool
+	won    uint32 // Atomic claim guard (0 -> 1 in claimSudog)
+	done   uint32 // Atomic publish flag (0 -> 1 AFTER memmove/success/param)
 	count  int
 	inline [8]*sudog
 	extra  unsafe.Pointer // *sudog array when count > 8
@@ -45,11 +47,14 @@ func selectCleanup(st *selectWaitState, winner *sudog) {
 			continue
 		}
 		if sg != winner && sg.ch != nil {
+			ch := sg.ch
+			ch.lock.lock()
 			if sg.isSend {
-				sg.ch.sendq.remove(sg)
+				ch.sendq.remove(sg)
 			} else {
-				sg.ch.recvq.remove(sg)
+				ch.recvq.remove(sg)
 			}
+			ch.lock.unlock()
 		}
 		releaseSudog(sg)
 	}
@@ -60,13 +65,13 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafSelectFrame)(frame)
 	st := f.st
-	if st == nil || !st.won {
+	if st == nil || rtAtomicLoad32(&st.done) == 0 {
 		gopark(waitReasonSelect)
 		return coroSuspended
 	}
 	gp := rtCurrentG()
-	winner := (*sudog)(gp.param)
-	gp.param = nil
+	winner := (*sudog)(rtAtomicLoadPtr(&gp.param))
+	rtAtomicStorePtr(&gp.param, nil)
 	chosen := -1
 	recvOK := false
 	wasClosed := false
@@ -90,6 +95,17 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 }
 
 //go:nosplit
+func selectUnlockOrder(chans unsafe.Pointer, n int) {
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	for i := n - 1; i >= 0; i-- {
+		ch := *(**rtChan)(unsafe.Add(chans, uintptr(i)*ptrSz))
+		if ch != nil {
+			ch.lock.unlock()
+		}
+	}
+}
+
+//go:nosplit
 func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if cas0 == nil || ncases <= 0 {
 		if rtCanSuspend() {
@@ -105,9 +121,6 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	caseSz := unsafe.Sizeof(rtSelectCase{})
 	defIdx := -1
 
-	// Build uniformly shuffled case permutation via Fisher-Yates using a
-	// stack-local buffer for <= 16 cases (no shared global scratch, zero
-	// heap escape) and gcAllocObjectNoTrigger for larger selects.
 	var inlineOrder [16]int
 	var heapOrder unsafe.Pointer
 	intSz := unsafe.Sizeof(int(0))
@@ -136,7 +149,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		}
 	}
 
-	// Pass 1: non-blocking probe in randomized order.
+	// Pass 1: non-blocking probe in randomized order (locks 1 channel at a time).
 	for k := 0; k < ncases; k++ {
 		var idx int
 		if heapOrder == nil {
@@ -164,10 +177,103 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		return defIdx, false
 	}
 
-	// Pass 2: register sudogs on all non-nil channel cases and park.
+	// Build sorted unique channel lock order (ascending address prevents ABBA deadlock).
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	var inlineLocks [16]*rtChan
+	locksPtr := unsafe.Pointer(&inlineLocks[0])
+	if ncases > len(inlineLocks) {
+		locksPtr = gcAllocObjectNoTrigger(uintptr(ncases)*ptrSz, false)
+	}
+	nLocks := 0
+	for i := 0; i < ncases; i++ {
+		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(i)*caseSz))
+		if c.ch == nil || (c.dir != 1 && c.dir != 2) {
+			continue
+		}
+		ch := (*rtChan)(c.ch)
+		addr := uintptr(c.ch)
+		pos := 0
+		dup := false
+		for pos < nLocks {
+			cur := *(**rtChan)(unsafe.Add(locksPtr, uintptr(pos)*ptrSz))
+			curAddr := uintptr(unsafe.Pointer(cur))
+			if curAddr == addr {
+				dup = true
+				break
+			}
+			if curAddr > addr {
+				break
+			}
+			pos++
+		}
+		if dup {
+			continue
+		}
+		for m := nLocks; m > pos; m-- {
+			prev := *(**rtChan)(unsafe.Add(locksPtr, uintptr(m-1)*ptrSz))
+			*(**rtChan)(unsafe.Add(locksPtr, uintptr(m)*ptrSz)) = prev
+		}
+		*(**rtChan)(unsafe.Add(locksPtr, uintptr(pos)*ptrSz)) = ch
+		nLocks++
+	}
+
+	if nLocks == 0 {
+		if rtCanSuspend() {
+			gopark(waitReasonSelect)
+			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
+			return -1, false
+		}
+		rtBlockForeverDeadlock()
+		return -1, false
+	}
+
+	// Acquire all unique channel locks in ascending address order.
+	for i := 0; i < nLocks; i++ {
+		ch := *(**rtChan)(unsafe.Add(locksPtr, uintptr(i)*ptrSz))
+		ch.lock.lock()
+	}
+
+	// Pass 2a: locked re-probe in randomized order to eliminate missed readiness.
+	for k := 0; k < ncases; k++ {
+		var idx int
+		if heapOrder == nil {
+			idx = inlineOrder[k]
+		} else {
+			idx = *(*int)(unsafe.Add(heapOrder, uintptr(k)*intSz))
+		}
+		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(idx)*caseSz))
+		if c.ch == nil {
+			continue
+		}
+		ch := (*rtChan)(c.ch)
+		switch c.dir {
+		case 1:
+			if sent, closed, wakeG := chansendTryLocked(ch, c.val); sent || closed {
+				selectUnlockOrder(locksPtr, nLocks)
+				if closed {
+					rtFatalWrite("panic: send on closed channel\n")
+					osExit(2)
+				}
+				if wakeG != nil {
+					goready(wakeG)
+				}
+				return idx, false
+			}
+		case 2:
+			if sel, ok, wakeG := chanrecvTryLocked(ch, c.val); sel {
+				selectUnlockOrder(locksPtr, nLocks)
+				if wakeG != nil {
+					goready(wakeG)
+				}
+				return idx, ok
+			}
+		}
+	}
+
+	// Pass 2b: enqueue sudogs on all non-nil channels while holding all locks.
 	gp := rtCurrentG()
 	st := (*selectWaitState)(rtAllocZeroed(unsafe.Sizeof(selectWaitState{})))
-	ptrSz := unsafe.Sizeof(uintptr(0))
 	if ncases > len(st.inline) {
 		st.extra = rtAllocZeroed(uintptr(ncases-len(st.inline)) * ptrSz)
 	}
@@ -190,6 +296,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		sg.isSelect = true
 		sg.isSend = c.dir == 1
 		sg.selectWon = &st.won
+		sg.selectDone = &st.done
 		sg.caseIdx = idx
 		if sg.isSend {
 			ch.sendq.enqueue(sg)
@@ -205,21 +312,18 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 
 	if rtCanSuspend() {
-		gopark(waitReasonSelect)
 		frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
 		frame.st = st
+		gopark(waitReasonSelect)
+		selectUnlockOrder(locksPtr, nLocks)
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSelectResume))
 		return -1, false
 	}
 
-	for !st.won {
-		if !rtScheduleStep(true) && !st.won {
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
-	winner := (*sudog)(gp.param)
-	gp.param = nil
+	selectUnlockOrder(locksPtr, nLocks)
+	rtMainWaitFlag(&st.done)
+	winner := (*sudog)(rtAtomicLoadPtr(&gp.param))
+	rtAtomicStorePtr(&gp.param, nil)
 	chosen := -1
 	recvOK := false
 	wasClosed := false

@@ -10,17 +10,36 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+// InlineHookOptions configures target-dependent inline runtime hooks.
+type InlineHookOptions struct {
+	UseNativeTLS   bool // Emit TLSInitialExec on external runtime.gTLS decl.
+	UseAtomicPhase bool // Emit OpAtomicLoad(Acquire) for runtime.gcPhase.
+}
+
 // AttachRuntimeInlineHooks attaches Stage 6 alwaysinline LIR fast-path bodies
-// onto a verified CGU for hot externally-defined runtime GC/TLS/coro hooks:
+// onto a verified CGU for hot externally-defined runtime GC/TLS/coro hooks
+// using default non-TLS, atomic-phase settings.
+func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
+	return AttachRuntimeInlineHooksWithOptions(cgu, wordSize, InlineHookOptions{
+		UseAtomicPhase: true,
+	})
+}
+
+// AttachRuntimeInlineHooksWithOptions attaches Stage 6 alwaysinline LIR
+// fast-path bodies onto a verified CGU for hot externally-defined runtime
+// GC/TLS/coro hooks:
 //   - runtime.gcPush*, runtime.gcPop, runtime.tlsPtr, runtime.getClosureCtx,
 //     runtime.setClosureCtx, runtime.coroSuspend: emitted as
 //     LinkAvailableExternally + AttrAlwaysInline | AttrNoUnwind definitions.
+//     When any hook references runtime.gTLS, an explicit external decl is
+//     emitted with TLSInitialExec iff opts.UseNativeTLS is true.
 //   - runtime.gcWriteBarrier, runtime.gcWriteBarrierRange: non-invoke calls are
 //     routed through LinkInternal + AttrAlwaysInline | AttrNoUnwind wrappers
-//     that gate the slow runtime call behind a load of runtime.gcPhase == 1
-//     (keeping hot loop write barriers inlined while calling the runtime helper
-//     directly on cold/straight-line paths in AttrMinSize or WB-heavy functions).
-func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
+//     that gate the slow runtime call behind an acquire-atomic (or plain when
+//     !opts.UseAtomicPhase) load of runtime.gcPhase == 1 (keeping hot loop write
+//     barriers inlined while calling the runtime helper directly on cold or
+//     straight-line paths in AttrMinSize or WB-heavy functions).
+func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts InlineHookOptions) error {
 	if cgu == nil {
 		return nil
 	}
@@ -102,12 +121,40 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, cgu.AddrSize, cgu.AddrSize)
 	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
 	i32T := cgu.AddType(lir.PhysI32, 4, 4)
 	wordT := cgu.AddType(lir.PhysI64, 8, 8)
 	if wordSize == 4 {
 		wordT = i32T
 	}
 	ptrAlign := cgu.AddrSize
+
+	// When any attached inline hook directly references runtime.gTLS, emit an
+	// explicit external global declaration whose TLSModel matches staticdata
+	// (TLSInitialExec on native OS targets, plain global on Wasm/baremetal).
+	if wantHooks["runtime.tlsPtr"] || wantHooks["runtime.getClosureCtx"] || wantHooks["runtime.setClosureCtx"] || wantHooks["runtime.coroSuspend"] {
+		hasGTLS := false
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == "runtime.gTLS" {
+				hasGTLS = true
+				break
+			}
+		}
+		if !hasGTLS {
+			tlsModel := lir.TLSNone
+			if opts.UseNativeTLS {
+				tlsModel = lir.TLSInitialExec
+			}
+			cgu.Globals = append(cgu.Globals, lir.Global{
+				Sym:        "runtime.gTLS",
+				TypeID:     i8T,
+				Linkage:    lir.LinkExternal,
+				TLSModel:   tlsModel,
+				ExternDecl: true,
+			})
+		}
+	}
+	useAtomicPhase := opts.UseAtomicPhase
 
 	syms := make([]string, 0, len(wantHooks))
 	for sym := range wantHooks {
@@ -283,7 +330,12 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			dst := fn.AddValue(b0, lir.OpParam, ptrT, 1, "dst")
 			val := fn.AddValue(b0, lir.OpParam, ptrT, 2, "val")
 			phaseAddr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
-			phase := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
+			var phase ssa.ValueID
+			if useAtomicPhase {
+				phase = fn.AddValue(b0, lir.OpAtomicLoad, i32T, lir.AtomicAcquire, "", phaseAddr)
+			} else {
+				phase = fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
+			}
 			c1 := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
 			on := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", phase, c1)
 			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{on}, []ssa.BlockID{bSlow, bDone})
@@ -313,7 +365,12 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			dst := fn.AddValue(b0, lir.OpParam, ptrT, 1, "dst")
 			sz := fn.AddValue(b0, lir.OpParam, wordT, 2, "sz")
 			phaseAddr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
-			phase := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
+			var phase ssa.ValueID
+			if useAtomicPhase {
+				phase = fn.AddValue(b0, lir.OpAtomicLoad, i32T, lir.AtomicAcquire, "", phaseAddr)
+			} else {
+				phase = fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
+			}
 			c1 := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
 			on := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", phase, c1)
 			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{on}, []ssa.BlockID{bSlow, bDone})

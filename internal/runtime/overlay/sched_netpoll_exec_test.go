@@ -615,6 +615,7 @@ extern void rt_newproc(void *fn, void *arg) __asm__("__SYM__runtime.newproc");
 extern void rt_semaAcquire(uint32_t *s, int8_t lifo) __asm__("__SYM__runtime.rtSemaAcquire");
 extern void rt_semaRelease(uint32_t *s, int8_t handoff) __asm__("__SYM__runtime.rtSemaRelease");
 extern void rt_scheduleLoop(void) __asm__("__SYM__runtime.rtScheduleLoop");
+extern intptr_t rt_gomaxprocs(intptr_t n) __asm__("__SYM__runtime.GOMAXPROCS");
 
 static uint32_t sem = 0;
 static int order[4];
@@ -659,6 +660,7 @@ static void releaser(void *arg) {
 }
 
 int main(void) {
+	rt_gomaxprocs(1);
 	for (int i = 1; i <= 4; i++) {
 		rt_newproc((void *)&waiter, (void *)(intptr_t)i);
 	}

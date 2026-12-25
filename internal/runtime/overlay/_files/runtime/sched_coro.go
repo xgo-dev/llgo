@@ -17,6 +17,7 @@ func GC() { rtRunGC() }
 
 //go:nosplit
 func Gosched() {
+	gcSTWCheck()
 	if rtCanSuspend() {
 		gp := rtCurrentG()
 		gp.parked = false
@@ -33,7 +34,8 @@ func Gosched() {
 //go:nosplit
 func Goexit() {
 	gp := rtCurrentG()
-	if gp != nil && rtSched.activeLoop && !gp.isMain {
+	mp := rtCurrentM()
+	if gp != nil && mp != nil && mp.activeLoop && !gp.isMain {
 		gp.goexitPending = true
 		gp.parked = false
 		if ehRaiseGoexit() {
@@ -50,19 +52,25 @@ func Goexit() {
 	if ehRaiseGoexit() {
 		return
 	}
-	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
+	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 || rtAtomicLoad64(&rtNumG) > 1 {
 		rtScheduleLoop()
 	}
-	if rtNumG <= 1 {
+	if rtAtomicLoad64(&rtNumG) <= 1 {
 		osExit(0)
 	}
 }
 
-func Breakpoint()   {}
-func LockOSThread() { rtLockedThread++ }
+func Breakpoint() {}
+
+func LockOSThread() {
+	if mp := rtCurrentM(); mp != nil {
+		mp.lockedThread++
+	}
+}
+
 func UnlockOSThread() {
-	if rtLockedThread > 0 {
-		rtLockedThread--
+	if mp := rtCurrentM(); mp != nil && mp.lockedThread > 0 {
+		mp.lockedThread--
 	}
 }
 
@@ -74,25 +82,39 @@ func NumCPU() int {
 }
 
 func GOMAXPROCS(n int) int {
-	prev := rtMaxProcs
+	rtInitMainThread()
+	prev := int(rtAtomicLoad32(&rtMaxProcsVal))
 	if prev < 1 {
 		prev = osNumCPU()
 		if prev < 1 {
 			prev = 1
 		}
-		rtMaxProcs = prev
+		if prev > rtMaxP {
+			prev = rtMaxP
+		}
+		rtAtomicStore32(&rtMaxProcsVal, uint32(prev))
 	}
 	if n >= 1 {
-		rtMaxProcs = n
+		if n > rtMaxP {
+			n = rtMaxP
+		}
+		rtAtomicStore32(&rtMaxProcsVal, uint32(n))
+		if n > 1 && rtAtomicLoad64(&rtNumG) > 1 {
+			rtEnableMultiM()
+		}
+		if rtMultiM != 0 {
+			rtWakeAllWorkers()
+		}
 	}
 	return prev
 }
 
 func NumGoroutine() int {
-	if rtNumG < 1 {
+	n := int(rtAtomicLoad64(&rtNumG))
+	if n < 1 {
 		return 1
 	}
-	return rtNumG
+	return n
 }
 
 //go:noinline
@@ -137,6 +159,7 @@ func coroswitch(c *coro) {
 		return
 	}
 	t := (*tlsState)(tlsPtr())
+	mp := t.m
 	cur := rtCurrentG()
 
 	// Producer (inside c.gp) yielding back to caller.
@@ -155,12 +178,12 @@ func coroswitch(c *coro) {
 	prevG := t.curG
 	prevGC := t.gcFrame
 	prevSusp := t.suspFrame
-	prevActive := rtSched.activeLoop
+	prevActive := mp.activeLoop
 
 	t.curG = unsafe.Pointer(c.gp)
 	t.gcFrame = c.gp.gcFrame
 	t.suspFrame = nil
-	rtSched.activeLoop = true
+	mp.activeLoop = true
 	c.gp.status = gRunning
 	c.gp.parked = false
 
@@ -200,7 +223,7 @@ func coroswitch(c *coro) {
 		c.gp.status = gDead
 	}
 
-	rtSched.activeLoop = prevActive
+	mp.activeLoop = prevActive
 	t.curG = prevG
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp

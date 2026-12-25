@@ -173,20 +173,24 @@ const (
 )
 
 var (
+	reflectOffLock rtMutex
 	reflectOffPtrs [4096]unsafe.Pointer
-	reflectOffNext int32 = 1
+	reflectOffNext uint32 = 1
 )
 
 func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 	if ptr == nil {
 		return 0
 	}
-	id := reflectOffNext
+	reflectOffLock.lock()
+	id := int32(reflectOffNext)
 	if int(id) >= len(reflectOffPtrs) {
+		reflectOffLock.unlock()
 		return 0
 	}
 	reflectOffPtrs[id] = ptr
-	reflectOffNext++
+	rtAtomicStore32(&reflectOffNext, uint32(id+1))
+	reflectOffLock.unlock()
 	return reflectOffDynamicTag | id
 }
 
@@ -196,7 +200,7 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
 	}
 	if off > 0 && (off&reflectOffDynamicTag) != 0 {
 		id := off & reflectOffIndexMask
-		if id > 0 && int(id) < int(reflectOffNext) {
+		if id > 0 && uint32(id) < rtAtomicLoad32(&reflectOffNext) {
 			return reflectOffPtrs[id]
 		}
 		return nil
@@ -339,12 +343,15 @@ func assertI2TCheck(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) b
 const itabCacheSize = 1024 // power of two
 
 type itabCacheEntry struct {
-	inter *rtABIInterfaceType
+	inter unsafe.Pointer // Atomic *rtABIInterfaceType (write-once publish for lock-free reads)
 	typ   *rtABIType
 	tab   unsafe.Pointer // nil caches confirmed negative assertion
 }
 
-var itabCache [itabCacheSize]itabCacheEntry
+var (
+	itabCacheLock rtMutex
+	itabCache     [itabCacheSize]itabCacheEntry
+)
 
 //go:nosplit
 func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
@@ -361,12 +368,19 @@ func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
 //go:nosplit
 func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) (unsafe.Pointer, bool) {
 	h := itabCacheSlot(wantInter, actual)
-	for probe := uintptr(0); probe < 8; probe++ {
+	wantPtr := unsafe.Pointer(wantInter)
+	for probe := uintptr(0); probe < 16; probe++ {
 		e := &itabCache[(h+probe)&(itabCacheSize-1)]
-		if e.inter == nil {
+		var inter unsafe.Pointer
+		if rtMultiM == 0 {
+			inter = e.inter
+		} else {
+			inter = rtAtomicLoadPtr(&e.inter)
+		}
+		if inter == nil {
 			return nil, false
 		}
-		if e.inter == wantInter && e.typ == actual {
+		if inter == wantPtr && e.typ == actual {
 			return e.tab, true
 		}
 	}
@@ -376,19 +390,27 @@ func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) (unsafe.P
 //go:nosplit
 func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) {
 	h := itabCacheSlot(wantInter, actual)
-	for probe := uintptr(0); probe < 8; probe++ {
+	wantPtr := unsafe.Pointer(wantInter)
+	itabCacheLock.lock()
+	for probe := uintptr(0); probe < 16; probe++ {
 		e := &itabCache[(h+probe)&(itabCacheSize-1)]
-		if e.inter == nil || (e.inter == wantInter && e.typ == actual) {
-			e.inter = wantInter
+		if e.inter == nil {
 			e.typ = actual
 			e.tab = tab
+			if rtMultiM == 0 {
+				e.inter = wantPtr
+			} else {
+				rtAtomicStorePtr(&e.inter, wantPtr)
+			}
+			itabCacheLock.unlock()
+			return
+		}
+		if e.inter == wantPtr && e.typ == actual {
+			itabCacheLock.unlock()
 			return
 		}
 	}
-	e := &itabCache[h]
-	e.inter = wantInter
-	e.typ = actual
-	e.tab = tab
+	itabCacheLock.unlock()
 }
 
 func stripConcreteRecvSigStr(cmStr, imStr string) bool {

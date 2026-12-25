@@ -37,6 +37,8 @@ const (
 )
 
 var (
+	gcFinLock rtMutex
+
 	gcFinBoot [64]gcFinEntry
 	gcFinPtr  *gcFinEntry
 	gcFinLen  uintptr
@@ -153,8 +155,10 @@ func gcFinPendPush(e gcFinEntry) {
 	gcFinPendLen++
 }
 
+// Caller holds gcFinLock.
+//
 //go:nosplit
-func gcPopPendingFinalizer() (gcFinEntry, bool) {
+func gcPopPendingFinalizerLocked() (gcFinEntry, bool) {
 	if gcFinPendLen == 0 || gcFinPendPtr == nil {
 		return gcFinEntry{}, false
 	}
@@ -357,15 +361,14 @@ func gcInvokeFinalizer(e gcFinEntry) {
 
 func gcFinalizerLoop() {
 	for {
-		e, ok := gcPopPendingFinalizer()
+		gcFinLock.lock()
+		e, ok := gcPopPendingFinalizerLocked()
 		if !ok {
 			gcFinScheduled = false
-			if gcFinPendLen == 0 {
-				return
-			}
-			gcFinScheduled = true
-			continue
+			gcFinLock.unlock()
+			return
 		}
+		gcFinLock.unlock()
 		gcInvokeFinalizer(e)
 	}
 }
@@ -377,20 +380,30 @@ func gcFinalizerLoop() {
 //
 //go:nosplit
 func gcScheduleFinalizers() {
+	gcFinLock.lock()
 	if gcFinPendLen == 0 || gcFinScheduled {
+		gcFinLock.unlock()
 		return
 	}
 	gcFinScheduled = true
+	gcFinLock.unlock()
 	_ = rtCurrentG()
-	rtScratchFn0 = gcFinalizerLoop
-	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&rtScratchFn0))
-	rtScratchFn0 = nil
+	rtEnableMultiM()
+	mp := rtCurrentM()
+	mp.scratchFn0 = gcFinalizerLoop
+	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
+	mp.scratchFn0 = nil
 	gp := rtAllocG()
 	gp.fn = fnPtr
 	gp.isFuncVal = true
 	gp.status = gRunnable
-	rtNumG++
+	if rtMultiM == 0 {
+		rtNumG++
+	} else {
+		rtAtomicXadd64(&rtNumG, 1)
+	}
 	runqPut(gp, false)
+	rtWakeP()
 }
 
 func rtFuncTypeParam0(ft *rtABIFuncType) *rtABIType {
@@ -474,13 +487,16 @@ func SetFinalizer(obj any, finalizer any) {
 
 	ff := *(*efaceWord)(unsafe.Pointer(&finalizer))
 	if ff.typ == nil || ff.data == nil {
+		gcFinLock.lock()
 		for i := uintptr(0); i < gcFinLen; i++ {
 			e := gcFinEntryAt(gcFinPtr, i)
 			if e.kind == gcFinKindFinalizer && e.objBase == base {
 				gcFinRemoveAt(i)
+				gcFinLock.unlock()
 				return
 			}
 		}
+		gcFinLock.unlock()
 		return
 	}
 	ft := (*rtABIType)(ff.typ)
@@ -535,14 +551,17 @@ func SetFinalizer(obj any, finalizer any) {
 		argMode:    argMode,
 		outSRet:    outSRet,
 	}
+	gcFinLock.lock()
 	for i := uintptr(0); i < gcFinLen; i++ {
 		e := gcFinEntryAt(gcFinPtr, i)
 		if e.kind == gcFinKindFinalizer && e.objBase == base {
 			*e = entry
+			gcFinLock.unlock()
 			return
 		}
 	}
 	gcFinPush(entry)
+	gcFinLock.unlock()
 }
 
 func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
@@ -557,6 +576,7 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 	if fnPtr == nil {
 		return 0
 	}
+	gcFinLock.lock()
 	gcFinNextID++
 	id := gcFinNextID
 	gcFinPush(gcFinEntry{
@@ -565,6 +585,7 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 		id:      id,
 		kind:    gcFinKindCleanup,
 	})
+	gcFinLock.unlock()
 	return id
 }
 
@@ -575,11 +596,14 @@ func gcStopCleanup(id uint64) {
 	if id == 0 {
 		return
 	}
+	gcFinLock.lock()
 	for i := uintptr(0); i < gcFinLen; i++ {
 		e := gcFinEntryAt(gcFinPtr, i)
 		if e.kind == gcFinKindCleanup && e.id == id {
 			gcFinRemoveAt(i)
+			gcFinLock.unlock()
 			return
 		}
 	}
+	gcFinLock.unlock()
 }

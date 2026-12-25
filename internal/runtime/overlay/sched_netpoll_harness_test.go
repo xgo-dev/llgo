@@ -85,6 +85,8 @@ extern void rt_coroPoolStats(uint64_t *a, uint64_t *f, uint64_t *r, uint64_t *c)
 extern void rt_coroSuspend(int32_t state, void *frame) __asm__("__SYM__runtime.coroSuspend");
 extern void rt_newproc(void *fn, void *arg) __asm__("__SYM__runtime.newproc");
 extern void rt_scheduleLoop(void) __asm__("__SYM__runtime.rtScheduleLoop");
+extern uint8_t rt_scheduleStep(uint8_t allowBlock) __asm__("__SYM__runtime.rtScheduleStep");
+static void wait_parked(int *p) { while (!__atomic_load_n(p, __ATOMIC_ACQUIRE)) rt_scheduleStep(0); }
 extern void rt_Gosched(void) __asm__("__SYM__runtime.Gosched");
 extern void rt_Goexit(void) __asm__("__SYM__runtime.Goexit");
 extern intptr_t rt_NumGoroutine(void) __asm__("__SYM__runtime.NumGoroutine");
@@ -424,7 +426,7 @@ static void block_sel_entry(void *arg) {
 	};
 	selectRes sr = rt_selectgo(cases, 2);
 	if (tls->suspFrame != NULL) {
-		ctx->parked = 1;
+		__atomic_store_n(&ctx->parked, 1, __ATOMIC_RELEASE);
 		blockSelFrame *f = (blockSelFrame *)rt_coroPoolAlloc(sizeof(blockSelFrame));
 		f->hdr.child = tls->suspFrame;
 		f->hdr.resume = (uintptr_t)&block_sel_resume;
@@ -480,6 +482,7 @@ static void test_select_random_and_blocking(void) {
 	void *chB = rt_makechan(&i64Type, 0);
 	blockSelCtx sctx = {.chA = chA, .chB = chB};
 	rt_newproc((void *)&block_sel_entry, &sctx);
+	wait_parked(&sctx.parked);
 	rt_newproc((void *)&send_b_entry, chB);
 	rt_scheduleLoop();
 	if (!sctx.done || !sctx.parked || sctx.chosen != 1 || !(sctx.ok & 1) || sctx.valB != 9876) {
@@ -552,7 +555,7 @@ static void poll_reader_entry(void *arg) {
 	tlsState *tls = rt_tlsPtr();
 	intptr_t perr = rt_pollWait(ctx->ctx, 'r');
 	if (tls->suspFrame != NULL) {
-		ctx->parked = 1;
+		__atomic_store_n(&ctx->parked, 1, __ATOMIC_RELEASE);
 		pollReaderFrame *f = (pollReaderFrame *)rt_coroPoolAlloc(sizeof(pollReaderFrame));
 		f->hdr.child = tls->suspFrame;
 		f->hdr.resume = (uintptr_t)&poll_reader_resume;
@@ -585,6 +588,7 @@ static void test_netpoll_pipes(void) {
 	if (po.err != 0 || po.ctx == 0) die("rtPollOpen pipe A failed");
 	pollReaderCtx rctx = {.ctx = po.ctx, .fd = fds[0], .pollErr = -1};
 	rt_newproc((void *)&poll_reader_entry, &rctx);
+	wait_parked(&rctx.parked);
 	rt_newproc((void *)&pipe_writer_entry, (void *)(intptr_t)fds[1]);
 	rt_scheduleLoop();
 	if (!rctx.done || !rctx.parked || rctx.pollErr != 0 || rctx.nread != 9 || memcmp(rctx.buf, "KQUEUE-OK", 9) != 0) {
@@ -615,6 +619,7 @@ static void test_netpoll_pipes(void) {
 	if (po3.err != 0 || po3.ctx == 0) die("rtPollOpen pipe C failed");
 	pollReaderCtx uctx = {.ctx = po3.ctx, .fd = -1, .pollErr = -1};
 	rt_newproc((void *)&poll_reader_entry, &uctx);
+	wait_parked(&uctx.parked);
 	rt_newproc((void *)&pipe_unblocker_entry, (void *)po3.ctx);
 	rt_scheduleLoop();
 	if (!uctx.done || !uctx.parked || uctx.pollErr != 1) die("pollUnblock did not return pollErrClosing (1)");

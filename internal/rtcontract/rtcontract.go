@@ -69,6 +69,21 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 	// ARM64-baseline rounding and fused multiply-add (FRINTA/FRINTN/FMADD).
 	case "math.Round", "math.RoundToEven", "math.FMA":
 		return spec == nil || IsARM64(spec)
+
+	// Non-Wasm hardware atomic and pause intrinsics for pure-Go M:N runtime.
+	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadRelaxed32",
+		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32",
+		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
+		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
+		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
+		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr",
+		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr",
+		"runtime.rtAtomicFence", "runtime.rtProcPause":
+		return spec == nil || !IsWasm(spec)
+
+	// Zero-libc Linux 64-bit clone syscall trampoline.
+	case "runtime.linuxCloneThread":
+		return spec != nil && spec.GOOS == "linux" && (spec.GOARCH == "amd64" || spec.GOARCH == "arm64")
 	}
 	return false
 }

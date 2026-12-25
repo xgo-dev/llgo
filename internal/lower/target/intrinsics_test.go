@@ -1,0 +1,282 @@
+package targetlower_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
+	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
+)
+
+func buildRuntimeIntrinsicTestEmitter(t *testing.T, spec *target.Spec) (
+	*goir.Package, *lir.CGU, *lir.Func, ssa.BlockID, *targetlower.Emitter,
+	map[ssa.ValueID]ssa.ValueID, *int,
+) {
+	t.Helper()
+	addrSize := spec.PtrSize()
+	wordSize := spec.WordSize()
+	pkg := goir.NewPackage("runtime", wordSize, addrSize)
+	cgu := lir.NewCGU("runtime", addrSize)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	i16T := cgu.AddType(lir.PhysI16, 2, 2)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	wordT := i64T
+	if wordSize == 4 {
+		wordT = i32T
+	}
+	f32T := cgu.AddType(lir.PhysF32, 4, 4)
+	f64T := cgu.AddType(lir.PhysF64, 8, 8)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.testCaller",
+		Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{
+			Params: []lir.ParamSpec{
+				{TypeID: ptrT},
+				{TypeID: i32T},
+				{TypeID: i32T},
+				{TypeID: i64T},
+				{TypeID: i64T},
+				{TypeID: ptrT},
+				{TypeID: ptrT},
+				{TypeID: wordT},
+			},
+		},
+	})
+	b0 := fn.AddBlock()
+	valMap := make(map[ssa.ValueID]ssa.ValueID)
+	gcRoots := 0
+
+	em := &targetlower.Emitter{
+		Target:   spec,
+		WordSize: wordSize,
+		GoFnSym:  "runtime.testCaller",
+		LIRFn:    fn,
+		CurBlk:   b0,
+		VoidT:    voidT,
+		PtrT:     ptrT,
+		I1T:      i1T,
+		I8T:      i8T,
+		I16T:     i16T,
+		I32T:     i32T,
+		I64T:     i64T,
+		WordT:    wordT,
+		F32T:     f32T,
+		F64T:     f64T,
+		GetVal: func(id ssa.ValueID) ssa.ValueID {
+			return valMap[id]
+		},
+		Bind: func(v goir.Value, lid ssa.ValueID) {
+			valMap[v.ID()] = lid
+		},
+		CoerceToWord: func(_ goir.Value, lid ssa.ValueID) ssa.ValueID {
+			return lid
+		},
+		DataResultType: func(v goir.Value) []goir.Type {
+			rt := v.Type()
+			if rt.IsMemory() || rt.Kind() == goir.TypeVoid {
+				return nil
+			}
+			if rt.IsTuple() {
+				out := make([]goir.Type, 0, rt.NumTupleElems())
+				for i := range rt.NumTupleElems() {
+					et := rt.TupleElem(i)
+					if !et.IsMemory() {
+						out = append(out, et)
+					}
+				}
+				return out
+			}
+			return []goir.Type{rt}
+		},
+		RegisterGCRoot: func(_ ssa.ValueID, _ goir.TypeID) {
+			gcRoots++
+		},
+	}
+	return pkg, cgu, fn, b0, em, valMap, &gcRoots
+}
+
+func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, _, lirFn, b0, em, valMap, gcRoots := buildRuntimeIntrinsicTestEmitter(t, spec)
+
+	ptrGoT := pkg.AddPointerType(pkg.AddBasicType(goir.TypeUint8))
+	u32T := pkg.AddBasicType(goir.TypeUint32)
+	u64T := pkg.AddBasicType(goir.TypeUint64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	sigT := pkg.AddFuncType([]goir.TypeID{ptrGoT, u32T, u32T, u64T, u64T, ptrGoT, ptrGoT}, nil, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("runtime.testCaller", sigT)
+	gb0 := fb.NewBlock()
+
+	// Map GoIR params 0..6 onto LIR params 0..6.
+	for i := range 7 {
+		ps := lirFn.Spec.Sig.Params[i]
+		valMap[fb.Param(i)] = lirFn.AddValue(b0, lir.OpParam, ps.TypeID, int64(i), "")
+	}
+	mem := fb.InitMem()
+	callOp := func(sym string, res []goir.TypeID, args ...ssa.ValueID) ssa.ValueID {
+		s := pkg.AddSymbol(sym)
+		_, m2 := gb0.AddCall(mem, s, res, args...)
+		mem = m2.ID()
+		if m2.Op() == goir.OpCall {
+			return m2.ID()
+		}
+		return m2.ArgID(0)
+	}
+
+	p, i32a, i32b, i64a, i64b, pa, pb := fb.Param(0), fb.Param(1), fb.Param(2), fb.Param(3), fb.Param(4), fb.Param(5), fb.Param(6)
+	calls := []struct {
+		sym  string
+		res  []goir.TypeID
+		args []ssa.ValueID
+	}{
+		{"runtime.rtAtomicLoad32", []goir.TypeID{u32T}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicLoadRelaxed32", []goir.TypeID{u32T}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicStore32", nil, []ssa.ValueID{p, i32a}},
+		{"runtime.rtAtomicStoreSeq32", nil, []ssa.ValueID{p, i32a}},
+		{"runtime.rtAtomicCas32", []goir.TypeID{boolT}, []ssa.ValueID{p, i32a, i32b}},
+		{"runtime.rtAtomicXadd32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
+		{"runtime.rtAtomicXchg32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
+		{"runtime.rtAtomicLoad64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicStore64", nil, []ssa.ValueID{p, i64a}},
+		{"runtime.rtAtomicCas64", []goir.TypeID{boolT}, []ssa.ValueID{p, i64a, i64b}},
+		{"runtime.rtAtomicXadd64", []goir.TypeID{u64T}, []ssa.ValueID{p, i64a}},
+		{"runtime.rtAtomicXchg64", []goir.TypeID{u64T}, []ssa.ValueID{p, i64a}},
+		{"runtime.rtAtomicLoadPtr", []goir.TypeID{ptrGoT}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicStorePtr", nil, []ssa.ValueID{p, pa}},
+		{"runtime.rtAtomicCasPtr", []goir.TypeID{boolT}, []ssa.ValueID{p, pa, pb}},
+		{"runtime.rtAtomicXchgPtr", []goir.TypeID{ptrGoT}, []ssa.ValueID{p, pa}},
+		{"runtime.rtAtomicFence", nil, nil},
+		{"runtime.rtProcPause", nil, nil},
+	}
+
+	callIDs := make([]ssa.ValueID, len(calls))
+	for i, c := range calls {
+		callIDs[i] = callOp(c.sym, c.res, c.args...)
+	}
+	badID := callOp("runtime.rtAtomicLoad32", []goir.TypeID{u32T}, p, i32a)
+	gb0.Set(goir.Ret())
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	fn := pkg.Func("runtime.testCaller")
+	for i, c := range calls {
+		v := fn.Value(callIDs[i])
+		if v.Op() != goir.OpCall {
+			t.Fatalf("expected OpCall for %s, got %s", c.sym, v.Op())
+		}
+		if !em.TryLowerStdIntrinsic(v, c.sym) {
+			t.Fatalf("TryLowerStdIntrinsic(%s) returned false", c.sym)
+		}
+	}
+	if em.TryLowerStdIntrinsic(fn.Value(badID), "runtime.rtAtomicLoad32") {
+		t.Fatal("wrong-arity rtAtomicLoad32 unexpectedly lowered")
+	}
+	if *gcRoots != 2 {
+		t.Fatalf("expected 2 GC roots registered (rtAtomicLoadPtr + rtAtomicXchgPtr), got %d", *gcRoots)
+	}
+
+	// Verify expected LIR ops were emitted.
+	counts := make(map[lir.Op]int)
+	blk := lirFn.Block(b0)
+	var sawYield bool
+	for i := range blk.NumValues() {
+		v := lirFn.Value(blk.ValueID(i))
+		counts[v.Op]++
+		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "yield\x00") {
+			sawYield = true
+		}
+	}
+	if counts[lir.OpAtomicLoad] != 4 || counts[lir.OpAtomicStore] != 4 ||
+		counts[lir.OpAtomicCmpXchg] != 3 || counts[lir.OpAtomicRMW] != 5 ||
+		counts[lir.OpFence] != 1 || !sawYield {
+		t.Fatalf("unexpected LIR atomic op counts: %+v sawYield=%v", counts, sawYield)
+	}
+
+	// On amd64, rtProcPause must emit "pause".
+	amdSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, amdFn, amdB0, amdEm, _, _ := buildRuntimeIntrinsicTestEmitter(t, amdSpec)
+	if !amdEm.TryLowerStdIntrinsic(fn.Value(callIDs[len(callIDs)-1]), "runtime.rtProcPause") {
+		t.Fatal("rtProcPause failed on linux/amd64")
+	}
+	vPause := amdFn.Value(amdFn.Block(amdB0).ValueID(0))
+	if vPause.Op != lir.OpInlineAsm || !strings.HasPrefix(vPause.AuxSym, "pause\x00") {
+		t.Fatalf("expected pause inline asm on amd64, got %v %q", vPause.Op, vPause.AuxSym)
+	}
+
+	// On Wasm, runtime atomics must NOT lower.
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, wasmEm, _, _ := buildRuntimeIntrinsicTestEmitter(t, wasmSpec)
+	if wasmEm.TryLowerStdIntrinsic(fn.Value(callIDs[0]), "runtime.rtAtomicLoad32") {
+		t.Fatal("rtAtomicLoad32 must not lower on wasm")
+	}
+}
+
+func TestTryLowerLinuxCloneThread(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch string
+		wantOK       bool
+		wantSubstr   string
+	}{
+		{"linux", "amd64", true, "syscall\n\ttestq %rax, %rax"},
+		{"linux", "arm64", true, "svc #0\n\tcbnz x0, 1f"},
+		{"linux", "386", false, ""},
+		{"darwin", "arm64", false, ""},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatalf("resolve %s/%s: %v", tc.goos, tc.goarch, err)
+		}
+		pkg, _, lirFn, b0, em, valMap, _ := buildRuntimeIntrinsicTestEmitter(t, spec)
+		uptrT := pkg.AddBasicType(goir.TypeUintptr)
+		sigT := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{uptrT}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("runtime.testCaller", sigT)
+		gb0 := fb.NewBlock()
+		for i := range 3 {
+			valMap[fb.Param(i)] = lirFn.AddValue(b0, lir.OpParam, em.WordT, int64(i), "")
+		}
+		sym := pkg.AddSymbol("runtime.linuxCloneThread")
+		vals, m1 := gb0.AddCall(fb.InitMem(), sym, []goir.TypeID{uptrT}, fb.Param(0), fb.Param(1), fb.Param(2))
+		callID := m1.ArgID(0)
+		gb0.Set(goir.Ret(vals[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		vCall := pkg.Func("runtime.testCaller").Value(callID)
+		gotOK := em.TryLowerStdIntrinsic(vCall, "runtime.linuxCloneThread")
+		if gotOK != tc.wantOK {
+			t.Fatalf("%s/%s: TryLowerStdIntrinsic(linuxCloneThread) = %v, want %v", tc.goos, tc.goarch, gotOK, tc.wantOK)
+		}
+		if !tc.wantOK {
+			continue
+		}
+		blk := lirFn.Block(b0)
+		found := false
+		for i := range blk.NumValues() {
+			v := lirFn.Value(blk.ValueID(i))
+			if v.Op == lir.OpInlineAsm && strings.Contains(v.AuxSym, tc.wantSubstr) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s/%s: missing expected inline asm %q", tc.goos, tc.goarch, tc.wantSubstr)
+		}
+	}
+}
