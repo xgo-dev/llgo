@@ -178,6 +178,23 @@ func shouldUseMinimalDirectMain(
 	return reachableSummariesHaveZeroRuntimeInit(prepared, diskCache)
 }
 
+// decodeDiskL2Summary loads and decodes a disk-cached binary L2 RawSummary.
+// It returns (nil, false, nil) on cache miss and (nil, true, err) on decode failure.
+func decodeDiskL2Summary(dc *DiskCache, l2Key [32]byte) (*goir.RawSummary, bool, error) {
+	raw, ok := loadDiskL2Summary(dc, l2Key)
+	if !ok || len(raw) == 0 {
+		return nil, false, nil
+	}
+	decoded, err := goir.DecodeRawSummary(raw)
+	if err != nil {
+		return nil, true, err
+	}
+	return decoded, true, nil
+}
+
+// loadL2RawSummary returns a read-only *goir.RawSummary for l2, checking the
+// in-memory GoIR package snapshot, cached l2.rawSummary, and disk cache in
+// order. The returned pointer may alias l2.rawSummary and must not be mutated.
 func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 	if l2 == nil {
 		return nil
@@ -194,15 +211,8 @@ func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 	if rs != nil {
 		return rs
 	}
-	if diskCache == nil {
-		return nil
-	}
-	raw, ok := loadDiskL2Summary(diskCache, l2Key)
-	if !ok || len(raw) == 0 {
-		return nil
-	}
-	decoded, err := goir.DecodeRawSummary(raw)
-	if err != nil {
+	decoded, ok, err := decodeDiskL2Summary(diskCache, l2Key)
+	if !ok || err != nil {
 		return nil
 	}
 	return decoded

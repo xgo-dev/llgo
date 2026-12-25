@@ -280,8 +280,14 @@ func TestMinimalDirectMainEntryPlanning(t *testing.T) {
 	}
 	corruptKey := [32]byte{2}
 	saveDiskL2Summary(dc, corruptKey, []byte("{bad binary"))
+	if got, ok, err := decodeDiskL2Summary(dc, corruptKey); got != nil || !ok || err == nil {
+		t.Fatalf("corrupt decodeDiskL2Summary = (%v, %v, %v), want (nil, true, err)", got, ok, err)
+	}
 	if loadL2RawSummary(&l2Entry{pkgPath: "main", l2Key: corruptKey}, dc) != nil {
 		t.Fatal("corrupt disk summary must return nil")
+	}
+	if got, ok, err := decodeDiskL2Summary(dc, [32]byte{3}); got != nil || ok || err != nil {
+		t.Fatalf("missing decodeDiskL2Summary = (%v, %v, %v), want (nil, false, nil)", got, ok, err)
 	}
 	if loadL2RawSummary(&l2Entry{pkgPath: "main", l2Key: [32]byte{3}}, dc) != nil {
 		t.Fatal("missing disk summary must return nil")

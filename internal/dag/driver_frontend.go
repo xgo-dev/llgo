@@ -724,8 +724,7 @@ func (d *Driver) loadRawSummary(ctx context.Context, cfg build.Config, prep *pre
 	if rs != nil {
 		return rs, nil
 	}
-	if diskRaw, ok := loadDiskL2Summary(diskCache, l2.l2Key); ok {
-		decoded, err := goir.DecodeRawSummary(diskRaw)
+	if decoded, ok, err := decodeDiskL2Summary(diskCache, l2.l2Key); ok {
 		if err != nil {
 			return nil, fmt.Errorf("dag: decode raw summary %s: %w", pkgPath, err)
 		}
