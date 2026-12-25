@@ -350,7 +350,7 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		}
 		natOff = aligned + ft.Size()
 	}
-	if naturalOK && align >= maxFA && AlignUp(natOff, align) <= t.Size() && t.Size()%align == 0 {
+	if naturalOK && align >= maxFA && AlignUp(natOff, align) == t.Size() && t.Size()%align == 0 {
 		m.structPhysFieldIdx[t.ID()] = physIdx
 		return m.InternStructType(t.Size(), align, false, fields...), nil
 	}

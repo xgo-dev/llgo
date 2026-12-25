@@ -33,40 +33,6 @@ func (e errorString) Error() string { return "runtime error: " + string(e) }
 
 func rtRuntimeErrorPanic(msg string) { gopanic(errorString(msg)) }
 
-func rtPanicTypeAssertion(interRaw, actualRaw, assertedRaw unsafe.Pointer) {
-	gopanic(&TypeAssertionError{
-		_interface: (*_type)(interRaw),
-		concrete:   (*_type)(actualRaw),
-		asserted:   (*_type)(assertedRaw),
-	})
-}
-
-// TypeAssertionError explains a failed type assertion.
-type TypeAssertionError struct {
-	_interface    *_type
-	concrete      *_type
-	asserted      *_type
-	missingMethod string
-}
-
-func (*TypeAssertionError) RuntimeError() {}
-
-func (e *TypeAssertionError) Error() string {
-	inter := "interface"
-	if e._interface != nil {
-		inter = toRType(e._interface).string()
-	}
-	as := toRType(e.asserted).string()
-	if e.concrete == nil {
-		return "interface conversion: " + inter + " is nil, not " + as
-	}
-	cs := toRType(e.concrete).string()
-	if e.missingMethod == "" {
-		return "interface conversion: " + inter + " is " + cs + ", not " + as
-	}
-	return "interface conversion: " + cs + " is not " + as + ": missing method " + e.missingMethod
-}
-
 type _type = abi.Type
 
 type rtype struct {

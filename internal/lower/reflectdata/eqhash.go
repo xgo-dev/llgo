@@ -90,23 +90,66 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 
 	switch t.Kind() {
 	case goir.TypeStruct:
+		type pendingStr struct {
+			off  int64
+			lenA lir.ValueID
+		}
 		var bFalse *lir.Block
+		getFalse := func() *lir.Block {
+			if bFalse == nil {
+				bFalse = fn.NewBlock()
+				bFalse.Set(lir.BlockRet, []lir.ValueID{bFalse.AddValue(lir.OpConstInt, e.i1T, 0, "").ID}, nil)
+			}
+			return bFalse
+		}
 		cur := b0
+		var pending []pendingStr
+		flushStrings := func() {
+			for _, ps := range pending {
+				ptrA := cur.AddValue(lir.OpLoad, e.ptrT, e.addrSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, ps.off, "", pa).ID).ID
+				ptrB := cur.AddValue(lir.OpLoad, e.ptrT, e.addrSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, ps.off, "", pb).ID).ID
+				samePtr := cur.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", ptrA, ptrB).ID
+				zeroLen := cur.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", ps.lenA, cur.AddValue(lir.OpConstInt, e.wordT, 0, "").ID).ID
+				skipBytes := cur.AddValue(lir.OpOr, e.i1T, 0, "", samePtr, zeroLen).ID
+				bMem := fn.NewBlock()
+				bNext := fn.NewBlock()
+				cur.Set(lir.BlockIf, []lir.ValueID{skipBytes}, []lir.BlockID{bNext.BlockID(), bMem.BlockID()})
+				eqBytes := addCall(bMem, e.i1T, "runtime.memequal", true, ptrA, ptrB, ps.lenA)
+				bMem.Set(lir.BlockIf, []lir.ValueID{eqBytes}, []lir.BlockID{bNext.BlockID(), getFalse().BlockID()})
+				cur = bNext
+			}
+			pending = pending[:0]
+		}
 		for i := range t.NumFields() {
 			f, ft := t.Field(i), t.FieldType(i)
 			if f.Name == "_" || ft.Size() == 0 {
 				continue
 			}
-			if bFalse == nil {
-				bFalse = fn.NewBlock()
-				bFalse.Set(lir.BlockRet, []lir.ValueID{bFalse.AddValue(lir.OpConstInt, e.i1T, 0, "").ID}, nil)
+			if ft.Kind() == goir.TypeString {
+				// Compare string lengths immediately and defer backing memory
+				// comparison until scalars and subsequent string lengths pass.
+				lenOff := f.Offset + e.wordSize
+				lenA := cur.AddValue(lir.OpLoad, e.wordT, e.wordSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pa).ID).ID
+				lenB := cur.AddValue(lir.OpLoad, e.wordT, e.wordSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pb).ID).ID
+				sameLen := cur.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", lenA, lenB).ID
+				next := fn.NewBlock()
+				cur.Set(lir.BlockIf, []lir.ValueID{sameLen}, []lir.BlockID{next.BlockID(), getFalse().BlockID()})
+				cur = next
+				pending = append(pending, pendingStr{off: f.Offset, lenA: lenA})
+				continue
+			}
+			if algMayPanic(ft) {
+				// Flush deferred string byte comparisons before any field whose
+				// equality check can panic (e.g. interface fields).
+				flushStrings()
 			}
 			fa := cur.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", pa).ID
 			fb := cur.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", pb).ID
 			next := fn.NewBlock()
-			cur.Set(lir.BlockIf, []lir.ValueID{e.emitValueEq(cur, ft, fa, fb)}, []lir.BlockID{next.BlockID(), bFalse.BlockID()})
+			cur.Set(lir.BlockIf, []lir.ValueID{e.emitValueEq(cur, ft, fa, fb)}, []lir.BlockID{next.BlockID(), getFalse().BlockID()})
 			cur = next
 		}
+		flushStrings()
 		cur.Set(lir.BlockRet, []lir.ValueID{cur.AddValue(lir.OpConstInt, e.i1T, 1, "").ID}, nil)
 
 	case goir.TypeArray, goir.TypeVector:

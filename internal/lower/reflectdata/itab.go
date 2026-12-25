@@ -2,7 +2,9 @@ package reflectdata
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +13,28 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 )
+
+// emitMethodNameGlobal interns a short deduplicated method-name byte array
+// (`rtti.mname.<hash>`) shared across all value-receiver nil-pointer thunks
+// with the same method name, keeping binary size minimal.
+func (e *emitter) emitMethodNameGlobal(meth string) string {
+	e.ensureTypes()
+	sum := sha256.Sum256([]byte(meth))
+	sym := "rtti.mname." + hex.EncodeToString(sum[:12])
+	if !e.seenGlobals[sym] {
+		e.addGlobalIfNew(lir.Global{
+			Sym:         sym,
+			TypeID:      e.cgu.AddArrayType(e.i8T, int64(len(meth))),
+			Linkage:     lir.LinkOnceODR,
+			Vis:         lir.VisHidden,
+			Const:       true,
+			UnnamedAddr: true,
+			Align:       1,
+			Data:        []byte(meth),
+		})
+	}
+	return sym
+}
 
 // methodSigMatches reports whether concrete method function signature fnSig
 // (whose Param(0) is the receiver) matches interface method signature ifaceSig.
@@ -60,6 +84,9 @@ func (e *emitter) lowerSSAType(t goir.Type) lir.TypeID {
 // wrapper thunk `rtti.thunk.<methodSym>` that adapts the 1-word *T interface
 // receiver to the by-value (scalar/small OpLoad or >64B ByVal) method ABI.
 func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) string {
+	if m.promoted != nil {
+		e.ensurePromotedMethodWrapper(m)
+	}
 	if !m.isValRecv {
 		return m.sym
 	}
@@ -67,7 +94,8 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 		return m.sym
 	}
 	fnSig := e.pkg.Type(m.sig)
-	if !fnSig.Valid() || fnSig.Kind() != goir.TypeFunc || fnSig.NumParams() < 1 {
+	sigHasRecv := !m.sigNoRecv
+	if !fnSig.Valid() || fnSig.Kind() != goir.TypeFunc || (sigHasRecv && fnSig.NumParams() < 1) {
 		return m.sym
 	}
 	// When concreteT is itself a direct-interface single-pointer value type
@@ -77,7 +105,19 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	if concreteT.Valid() && concreteT.Kind() != goir.TypePointer && e.isDirectIface(concreteT) {
 		return m.sym
 	}
-	return e.ensureValueRecvThunk(m.sym, fnSig.Param(0), fnSig, true)
+	recvT := concreteT
+	if recvT.Valid() && recvT.Kind() == goir.TypePointer && recvT.Elem().Valid() {
+		recvT = recvT.Elem()
+	}
+	if m.promoted != nil && m.promoted.recvT.Valid() {
+		recvT = m.promoted.recvT
+	} else if sigHasRecv {
+		recvT = fnSig.Param(0)
+	}
+	if !recvT.Valid() {
+		return m.sym
+	}
+	return e.ensureValueRecvThunk(m.sym, recvT, fnSig, sigHasRecv)
 }
 
 // ensureValueRecvThunk synthesizes `rtti.thunk.<methodSym>` taking
@@ -181,13 +221,22 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 	}
 
 	// Guard against calling a value-receiver method through a (*T)(nil) interface
-	// value (including zero-sized and >64B value receivers per Go spec).
+	// value (including zero-sized and >64B value receivers per Go spec), panicking
+	// with Go's exact panicwrap message.
 	nullPtr := b0.AddValue(lir.OpConstNull, e.ptrT, 0, "").ID
 	isNil := b0.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", recvPtr, nullPtr).ID
 	bTrap := fn.NewBlock()
 	bOK := fn.NewBlock()
 	b0.Set(lir.BlockIf, []lir.ValueID{isNil}, []lir.BlockID{bTrap.BlockID(), bOK.BlockID()})
-	bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.checkNil", recvPtr)
+	_, methName, ok := parseMethodSym(methodSym)
+	if !ok {
+		methName = methodSym
+	}
+	methSym := e.emitMethodNameGlobal(methName)
+	recvRTTI := bTrap.AddValue(lir.OpSymAddr, e.ptrT, 0, e.typeSym(recvT)).ID
+	methPtr := bTrap.AddValue(lir.OpSymAddr, e.ptrT, 0, methSym).ID
+	methLen := bTrap.AddValue(lir.OpConstInt, e.wordT, int64(len(methName)), "").ID
+	bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.rtPanicWrap", recvRTTI, methPtr, methLen)
 	bTrap.Set(lir.BlockUnreachable, nil, nil)
 
 	callArgs := make([]lir.ValueID, 0, len(thunkParams))
@@ -266,7 +315,7 @@ func (e *emitter) isLiveConcreteMethod(m concreteMethod) bool {
 		return true
 	}
 	if m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
-		if sk := goir.MethodSlotKey(m.name, m.pkgPath, e.pkg.PkgPath(), e.pkg.Type(m.sig), true); sk != "" && e.opts.LiveMethodNames[sk] {
+		if sk := goir.MethodSlotKey(m.name, m.pkgPath, e.pkg.PkgPath(), e.pkg.Type(m.sig), !m.sigNoRecv); sk != "" && e.opts.LiveMethodNames[sk] {
 			return true
 		}
 	}
@@ -308,7 +357,11 @@ func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) (i
 		if !ok || cm.sig == 0 || uint64(cm.sig) >= uint64(e.pkg.NumTypes()) {
 			return nil, nil
 		}
-		if !methodSigMatches(e.pkg.Type(cm.sig), iface.MethodSig(mi)) {
+		if cm.sigNoRecv {
+			if !e.pkg.Type(cm.sig).Identical(iface.MethodSig(mi)) {
+				return nil, nil
+			}
+		} else if !methodSigMatches(e.pkg.Type(cm.sig), iface.MethodSig(mi)) {
 			return nil, nil
 		}
 		if e.isLiveIfaceMethod(iface, mi) {
