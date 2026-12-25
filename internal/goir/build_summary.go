@@ -266,11 +266,6 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 			if !ok || fn == nil {
 				continue
 			}
-			// Skip unexported promoted methods owned by a foreign package (which
-			// cannot be wrapped or satisfied outside their declaring package).
-			if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
-				continue
-			}
 			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
 			concreteSym := b.boxedMethodSym(concreteGoT, sel, fn)
 			out = append(out, IfaceImpl{

@@ -605,9 +605,6 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 		if !ok || fn == nil {
 			continue
 		}
-		if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
-			continue
-		}
 		slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
 		var concreteSym string
 		if isDirect {

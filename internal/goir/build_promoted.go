@@ -53,10 +53,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			if !ok || fn == nil {
 				continue
 			}
-			// Never synthesize an unexported promoted method owned by a foreign package.
-			if !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
-				continue
-			}
 			wrapSym := "(" + recvName + ")." + fn.Name()
 			if b.pkg.Func(wrapSym).IsDefined() || b.thunkEmitted[wrapSym] {
 				continue
