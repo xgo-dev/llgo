@@ -1,0 +1,53 @@
+package ipa
+
+import "github.com/xgo-dev/llgo/internal/goir"
+
+// ValueMaySuspend reports whether instruction v in fn (inside pkg) may suspend
+// a stackless coroutine. Shared by Stage 4 escape cross-suspend promotion and
+// Stage 5 stackless coroutine splitting so both stages classify suspend sites
+// identically.
+func ValueMaySuspend(
+	pkg *goir.Package,
+	fn goir.Func,
+	v goir.Value,
+	facts *ProgramFacts,
+	funcMaySuspend func(sym string) bool,
+	anyDeferMaySuspend bool,
+) bool {
+	pkgPath := ""
+	if pkg != nil {
+		pkgPath = pkg.PkgPath()
+	}
+	switch v.Op() {
+	case goir.OpCall:
+		sym := v.SymName()
+		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" {
+			return false
+		}
+		if funcMaySuspend != nil {
+			return funcMaySuspend(sym)
+		}
+		if facts == nil {
+			return true
+		}
+		return facts.Func(sym).MaySuspend()
+	case goir.OpIfaceCall:
+		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.ProgramCaps().PluginHostOpenWorld {
+			return true
+		}
+		return facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend()
+	case goir.OpCallIndirect:
+		if facts == nil || v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
+			return true
+		}
+		return facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))
+	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+		return true
+	case goir.OpPreemptCheck:
+		return !fn.SuppressLoopPreempt()
+	case goir.OpDeferRun:
+		return anyDeferMaySuspend
+	default:
+		return false
+	}
+}

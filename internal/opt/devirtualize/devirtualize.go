@@ -125,7 +125,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	// specialization so their L3 cache artifacts stay reusable across entries.
 	sharedStd := facts.IsSharedStdPkg(pkg.PkgPath())
 	origNumFuncs := pkg.NumFuncs()
-	tIdx := newPkgTypeIndex(pkg)
+	tIdx := goir.NewTypeMapper(pkg)
 
 	for fi := range origNumFuncs {
 		fn := pkg.FuncAt(fi)
@@ -319,7 +319,7 @@ func (p *funcDevirtPlan) empty() bool {
 	return len(p.monoSites) == 0 && len(p.biSites) == 0 && len(p.specSites) == 0
 }
 
-func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, sharedStd bool, tIdx *pkgTypeIndex) funcDevirtPlan {
+func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, sharedStd bool, tIdx *goir.TypeMapper) funcDevirtPlan {
 	var plan funcDevirtPlan
 	pkgPath := pkg.PkgPath()
 
@@ -434,7 +434,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if !sigMatchesDirectCall(callee, v) {
 					continue
 				}
-				if crossPkg && !tIdx.canMapFuncTypesIntoPkg(callee) {
+				if crossPkg && !canMapFuncTypesIntoPkg(tIdx, callee) {
 					continue
 				}
 				plan.specSites = append(plan.specSites, specCandidate{

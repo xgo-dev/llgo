@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -108,6 +109,9 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 		return cgu.AddFunc(spec)
 	}
 
+	tlsLayout := gc.TLSLayoutForTarget(wordSize, cgu.AddrSize)
+	sfLayout := gc.ShadowFrameLayoutForTarget(wordSize)
+
 	for _, sym := range syms {
 		switch sym {
 		case "runtime.tlsPtr":
@@ -132,7 +136,7 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			})
 			b0 := fn.AddBlock()
 			addr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
-			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 4*wordSize, "", addr)
+			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "", addr)
 			val := fn.AddValue(b0, lir.OpLoad, ptrT, ptrAlign, "", slot)
 			fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{val}, nil)
 
@@ -147,7 +151,7 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			b0 := fn.AddBlock()
 			ctxVal := fn.AddValue(b0, lir.OpParam, ptrT, 0, "fnVal")
 			addr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
-			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 4*wordSize, "", addr)
+			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "", addr)
 			_ = fn.AddValue(b0, lir.OpStore, voidT, ptrAlign, "", slot, ctxVal)
 			fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
@@ -183,10 +187,10 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 			b0 := fn.AddBlock()
 			tls := fn.AddValue(b0, lir.OpParam, ptrT, 0, "tls")
 			frame := fn.AddValue(b0, lir.OpParam, ptrT, 1, "frame")
-			nsPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, wordSize, "", frame)
+			nsPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, sfLayout.NSlotsOffset, "", frame)
 			nsVal := fn.AddValue(b0, lir.OpConstInt, i32T, nslots, "")
 			_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nsPtr, nsVal)
-			nrPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, wordSize+4, "", frame)
+			nrPtr := fn.AddValue(b0, lir.OpFieldPtr, ptrT, sfLayout.NRangesOffset, "", frame)
 			z32 := fn.AddValue(b0, lir.OpConstInt, i32T, 0, "")
 			_ = fn.AddValue(b0, lir.OpStore, voidT, 4, "", nrPtr, z32)
 			prev := fn.AddValue(b0, lir.OpLoad, ptrT, ptrAlign, "", tls)

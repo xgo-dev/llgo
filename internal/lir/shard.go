@@ -129,10 +129,13 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 
 	defFuncBySym := make(map[string]*Func, len(cgu.Funcs))
 	declFuncBySym := make(map[string]*Func)
+	replicatedFuncBySym := make(map[string]*Func)
 	var defFuncs []*Func
 	for _, f := range cgu.Funcs {
 		if f.NumBlocks() == 0 {
 			declFuncBySym[f.Spec.Sym] = f
+		} else if isShardReplicatedHelper(f) {
+			replicatedFuncBySym[f.Spec.Sym] = f
 		} else {
 			defFuncBySym[f.Spec.Sym] = f
 			defFuncs = append(defFuncs, f)
@@ -242,11 +245,19 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 		}
 	}
 
-	// 4. Assign globals: co-locate private/internal globals used by ONLY one code
-	//    shard (and not referenced by another global's reloc); place all others in #data.
+	// 4. Assign globals: external global declarations replicate on demand into
+	//    every referencing shard; co-locate private/internal globals used by ONLY
+	//    one code shard (and not referenced by another global's reloc); place all
+	//    others in #data.
 	globalIdxBySym := make(map[string]int, len(cgu.Globals))
+	extDeclGlobalBySym := make(map[string]int)
 	for gi := range cgu.Globals {
-		globalIdxBySym[cgu.Globals[gi].Sym] = gi
+		g := &cgu.Globals[gi]
+		if g.ExternDecl {
+			extDeclGlobalBySym[g.Sym] = gi
+		} else {
+			globalIdxBySym[g.Sym] = gi
+		}
 	}
 
 	globalRefShards := make([]map[int]bool, len(cgu.Globals))
@@ -264,6 +275,9 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 	referencedByGlobal := make([]bool, len(cgu.Globals))
 	for gi := range cgu.Globals {
+		if cgu.Globals[gi].ExternDecl {
+			continue
+		}
 		for _, rel := range cgu.Globals[gi].Relocs {
 			if targetGI, ok := globalIdxBySym[rel.Sym]; ok {
 				referencedByGlobal[targetGI] = true
@@ -275,6 +289,9 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	globalToShard := make(map[string]int, len(cgu.Globals))
 	for gi := range cgu.Globals {
 		g := &cgu.Globals[gi]
+		if g.ExternDecl {
+			continue
+		}
 		localLink := g.Linkage == LinkPrivate || g.Linkage == LinkInternal
 		refs := globalRefShards[gi]
 
@@ -324,11 +341,17 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 
 	// 5. Discover cross-shard references to promote internal/private definitions
 	//    to LinkExternal + VisHidden and LinkOnceODR definitions to LinkWeakODR,
-	//    and collect per-shard required Func decls.
+	//    and collect per-shard required Func decls, replicated inline helpers,
+	//    and ExternDecl globals.
 	promotedSym := make(map[string]bool)
 	shardNeedDecl := make([]map[string]bool, len(shards))
+	shardNeedHelper := make([]map[string]bool, len(shards))
+	shardNeedExtGlobal := make([]map[string]bool, len(shards))
 	for sIdx := range shards {
 		shardNeedDecl[sIdx] = make(map[string]bool)
+		shardNeedHelper[sIdx] = make(map[string]bool)
+		shardNeedExtGlobal[sIdx] = make(map[string]bool)
+		var helperQueue []*Func
 		recordRef := func(sym string) {
 			if owner, ok := funcToShard[sym]; ok {
 				if owner != sIdx {
@@ -337,10 +360,21 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 				}
 				return
 			}
+			if hf, ok := replicatedFuncBySym[sym]; ok {
+				if !shardNeedHelper[sIdx][sym] {
+					shardNeedHelper[sIdx][sym] = true
+					helperQueue = append(helperQueue, hf)
+				}
+				return
+			}
 			if owner, ok := globalToShard[sym]; ok {
 				if owner != sIdx {
 					promotedSym[sym] = true
 				}
+				return
+			}
+			if _, ok := extDeclGlobalBySym[sym]; ok {
+				shardNeedExtGlobal[sIdx][sym] = true
 				return
 			}
 			if _, isExtDecl := declFuncBySym[sym]; isExtDecl {
@@ -354,6 +388,9 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			for _, rel := range cgu.Globals[gi].Relocs {
 				recordRef(rel.Sym)
 			}
+		}
+		for head := 0; head < len(helperQueue); head++ {
+			forEachFuncSymRef(helperQueue[head], recordRef)
 		}
 	}
 
@@ -386,6 +423,20 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			sc.Globals = append(sc.Globals, g)
 		}
 
+		// Copy referenced external global declarations in deterministic order.
+		if len(shardNeedExtGlobal[sIdx]) > 0 {
+			extSyms := make([]string, 0, len(shardNeedExtGlobal[sIdx]))
+			for sym := range shardNeedExtGlobal[sIdx] {
+				extSyms = append(extSyms, sym)
+			}
+			slices.Sort(extSyms)
+			for _, sym := range extSyms {
+				g := cgu.Globals[extDeclGlobalBySym[sym]]
+				g.TypeID = tr.remap(g.TypeID)
+				sc.Globals = append(sc.Globals, g)
+			}
+		}
+
 		// Copy defined functions owned by this shard.
 		for _, srcF := range rs.funcs {
 			spec := remapFuncSpec(srcF.Spec, tr)
@@ -401,10 +452,27 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			cloneFuncBody(sc, srcF, spec, tr)
 		}
 
+		// Replicate referenced alwaysinline runtime helpers into this shard.
+		if len(shardNeedHelper[sIdx]) > 0 {
+			hSyms := make([]string, 0, len(shardNeedHelper[sIdx]))
+			for sym := range shardNeedHelper[sIdx] {
+				hSyms = append(hSyms, sym)
+			}
+			slices.Sort(hSyms)
+			for _, sym := range hSyms {
+				hf := replicatedFuncBySym[sym]
+				spec := remapFuncSpec(hf.Spec, tr)
+				cloneFuncBody(sc, hf, spec, tr)
+			}
+		}
+
 		// Emit required external declarations in deterministic symbol order.
 		if len(shardNeedDecl[sIdx]) > 0 {
 			declSyms := make([]string, 0, len(shardNeedDecl[sIdx]))
 			for sym := range shardNeedDecl[sIdx] {
+				if shardNeedHelper[sIdx][sym] {
+					continue
+				}
 				declSyms = append(declSyms, sym)
 			}
 			slices.Sort(declSyms)
@@ -474,6 +542,18 @@ func chooseBucketCount(nOrdinary int, opts ShardOptions) int {
 		k = 1
 	}
 	return k
+}
+
+func isShardReplicatedHelper(f *Func) bool {
+	if f == nil || f.NumBlocks() == 0 {
+		return false
+	}
+	if f.Spec.Linkage == LinkAvailableExternally {
+		return true
+	}
+	return f.Spec.Linkage == LinkInternal &&
+		f.Spec.Attr&AttrAlwaysInline != 0 &&
+		strings.HasPrefix(f.Spec.Sym, "__llgo.inline.")
 }
 
 func fnv64a(s string) uint64 {

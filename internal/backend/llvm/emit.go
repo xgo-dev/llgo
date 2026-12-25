@@ -125,12 +125,14 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 	}
 
 	// Auto-declared external globals (deterministic sorted order).
+	// Emit unsized `[0 x i8]` rather than 1-byte `i8` so LLVM AA / InstCombine
+	// never treats GEP inbounds offsets >= 1 on cross-module globals as poison.
 	extGlobals := e.collectExternalGlobals()
 	if len(extGlobals) > 0 {
 		e.out.WriteByte('\n')
 		for _, sym := range extGlobals {
 			e.out.WriteString(quoteSym(sym))
-			e.out.WriteString(" = external global i8\n")
+			e.out.WriteString(" = external global [0 x i8]\n")
 		}
 	}
 

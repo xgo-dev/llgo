@@ -464,44 +464,6 @@ func isSingleWordGCPtr(t goir.Type, wordSize int64) bool {
 // markTypePtrWords marks every word index (relative to frame offset 0, stride
 // wordSize) that holds a GC-scannable pointer inside a value of type t placed
 // at byte offset baseOffset.
-func markTypePtrWords(t goir.Type, baseOffset, wordSize int64, setWord func(wordIdx int64)) {
-	if !t.Valid() || !t.HasPointers() {
-		return
-	}
-	switch t.Kind() {
-	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan:
-		setWord(baseOffset / wordSize)
-	case goir.TypeFunc:
-		if !t.IsNativeFunc() {
-			setWord(baseOffset / wordSize)
-		}
-	case goir.TypeString, goir.TypeSlice:
-		// Word 0 is the backing data pointer; len (and cap) are scalars.
-		setWord(baseOffset / wordSize)
-	case goir.TypeInterface:
-		// Both type/itab word 0 and data pointer word 1 are marked (matching Go's typebits).
-		setWord(baseOffset / wordSize)
-		setWord(baseOffset/wordSize + 1)
-	case goir.TypeArray:
-		elem := t.Elem()
-		if !elem.HasPointers() {
-			return
-		}
-		elemSize := elem.Size()
-		for i := int64(0); i < t.ArrayLen(); i++ {
-			markTypePtrWords(elem, baseOffset+i*elemSize, wordSize, setWord)
-		}
-	case goir.TypeStruct:
-		for i := range t.NumFields() {
-			ft := t.FieldType(i)
-			if !ft.HasPointers() {
-				continue
-			}
-			markTypePtrWords(ft, baseOffset+t.Field(i).Offset, wordSize, setWord)
-		}
-	}
-}
-
 func alignUp(offset, align int64) int64 {
 	if align <= 1 {
 		return offset
@@ -703,7 +665,7 @@ func colorAndPackSlots(
 						maxPtrWord = w
 					}
 				} else {
-					markTypePtrWords(rs.typ, offset, wordSize, func(w int64) {
+					goir.VisitPtrWords(rs.typ, offset, wordSize, func(w int64) {
 						ptrWordList = append(ptrWordList, w)
 						if w > maxPtrWord {
 							maxPtrWord = w

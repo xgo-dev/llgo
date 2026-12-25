@@ -16,6 +16,8 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/lower/staticdata"
+	"github.com/xgo-dev/llgo/internal/lower/typelayout"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
@@ -34,6 +36,7 @@ type Options struct {
 	DebugInfo           bool
 	StringOverrides     map[string]string
 	HideInternalSymbols bool
+	InlineRuntimeHooks  bool // Attach Stage 6 alwaysinline GC/TLS hooks before Verify/ShardCGU
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
@@ -77,12 +80,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 
 	cgu := lir.NewCGU(pkg.PkgPath(), addrSize)
+	tm := typelayout.NewMapper(pkg, cgu, opts.Target)
 
 	// Stage 6.1a: Lower globals, //go:embed payloads, -ldflags -X string overrides,
 	// and package init tasks without mutating the frozen Stage 2/5 goir.Package.
 	staticOpts := staticdata.Options{
 		StringOverrides:     opts.StringOverrides,
 		HideInternalSymbols: opts.HideInternalSymbols,
+		Types:               tm,
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
@@ -102,6 +107,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		GoVersion:           opts.GoVersion,
 		CallConv:            opts.CallConv,
 		HideInternalSymbols: opts.HideInternalSymbols,
+		Types:               tm,
 	}
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
@@ -109,7 +115,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Stage 6.2 & 6.3: Physical type & function lowering, large-aggregate by-address
 	// lowering, write barriers, open-coded defer/EH, and C-call boundary + unwind cleanup.
-	tl := newTypeLowerer(pkg, cgu, opts.Target)
+	tl := newTypeLowerer(pkg, cgu, tm)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	for fi := range pkg.NumFuncs() {
@@ -129,7 +135,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
 				// gcPop, gcAlloc*) must never recursively push shadow frames.
 				fnCaps.NeedsShadowRoots = false
-			} else if pkg.PkgPath() == "internal/runtime/maps" && isNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+			} else if pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
 				// Read-only fast{str,64,32} SwissMap lookup routines proven free of
 				// allocation calls never trigger GC; skipping shadow frames eliminates
 				// nested gcPush/gcPop and DWARF cleanup landingpads on hot map lookups.
@@ -145,6 +151,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// for packages with mutable pointer-bearing globals under precise-shadow GC.
 	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
+	}
+
+	// Stage 6.4c: Attach Stage 6 alwaysinline runtime GC/TLS hooks before
+	// finalizing and freezing the package CGU (lir.ShardCGU replicates them on
+	// demand into each referencing shard without mutating frozen CGUs).
+	if opts.InlineRuntimeHooks && pkg.PkgPath() != "runtime" {
+		if err := AttachRuntimeInlineHooks(cgu, pkg.WordSize()); err != nil {
+			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
+		}
 	}
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
@@ -166,31 +181,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	return cgu, nil
 }
 
-func isNoAllocMapsLookupSym(sym string) bool {
-	switch sym {
-	case "runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-		"(*internal/runtime/maps.Map).getWithoutKeySmallFastStr",
-		"internal/runtime/maps.longStringQuickEqualityTest":
-		return true
-	}
-	return false
-}
-
 func lirFuncCallsAlloc(fn *lir.Func) bool {
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := fn.Value(b.ValueID(vi))
-			if v.Op != lir.OpCall {
-				continue
-			}
-			switch v.AuxSym {
-			case "runtime.gcAlloc", "runtime.gcAllocNoScan",
-				"runtime.growslice", "runtime.growsliceNoScan",
-				"runtime.makemap", "runtime.makeClosure",
-				"internal/runtime/maps.newobject", "internal/runtime/maps.newarray":
+			if v.Op == lir.OpCall && rtcontract.IsAllocRuntimeSym(v.AuxSym) {
 				return true
 			}
 		}

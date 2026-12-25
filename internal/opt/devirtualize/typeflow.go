@@ -168,7 +168,7 @@ func resolveMethodTarget(
 	call goir.Value,
 	targetSym string,
 	readBody func(string) (goir.Func, bool),
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 ) (recvType goir.Type, crossPkg bool, ok bool) {
 	if call.NumArgs() < 1 {
 		return goir.Type{}, false, false
@@ -208,7 +208,7 @@ func resolveMethodTarget(
 		}
 	}
 	recvT := sig.Param(0)
-	if crossPkg && !tIdx.canMapType(recvT) && recvT.Kind() != goir.TypePointer {
+	if crossPkg && !tIdx.CanMap(recvT) && recvT.Kind() != goir.TypePointer {
 		return goir.Type{}, false, false
 	}
 	return recvT, crossPkg, true
@@ -255,101 +255,17 @@ func isProvenNonNilIface(ifc goir.Value) bool {
 	return false
 }
 
-type typeBucketKey struct {
-	kind goir.TypeKind
-	name string
+func mapTypeForSpec(idx *goir.TypeMapper, want goir.Type, crossPkg bool) (goir.TypeID, bool) {
+	tid, err := idx.MapType(want, crossPkg, nil)
+	return tid, err == nil
 }
 
-// pkgTypeIndex indexes pkg's types by (TypeKind, Name) bucket plus unnamed
-// basic and pointer tables so repeated cross-package type queries avoid
-// O(V * T) linear scans across pkg.NumTypes().
-type pkgTypeIndex struct {
-	pkg     *goir.Package
-	indexed int
-	buckets map[typeBucketKey][]goir.TypeID
-	basic   map[goir.TypeKind]goir.TypeID
-	ptrOf   map[goir.TypeID]goir.TypeID
-}
-
-func newPkgTypeIndex(pkg *goir.Package) *pkgTypeIndex {
-	idx := &pkgTypeIndex{
-		pkg:     pkg,
-		buckets: make(map[typeBucketKey][]goir.TypeID, pkg.NumTypes()),
-		basic:   make(map[goir.TypeKind]goir.TypeID, 16),
-		ptrOf:   make(map[goir.TypeID]goir.TypeID, 16),
-	}
-	idx.sync()
-	return idx
-}
-
-func (idx *pkgTypeIndex) sync() {
-	n := idx.pkg.NumTypes()
-	for id := goir.TypeID(idx.indexed); int(id) < n; id++ {
-		t := idx.pkg.Type(id)
-		k := typeBucketKey{kind: t.Kind(), name: t.Name()}
-		idx.buckets[k] = append(idx.buckets[k], id)
-		if t.Name() == "" {
-			switch t.Kind() {
-			case goir.TypePointer:
-				elemID := t.Elem().ID()
-				if _, ok := idx.ptrOf[elemID]; !ok {
-					idx.ptrOf[elemID] = id
-				}
-			case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
-				goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
-				goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
-				goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
-				if _, ok := idx.basic[t.Kind()]; !ok {
-					idx.basic[t.Kind()] = id
-				}
-			}
-		}
-	}
-	idx.indexed = n
-}
-
-func (idx *pkgTypeIndex) lookup(want goir.Type) (goir.TypeID, bool) {
-	idx.sync()
-	if want.Name() == "" {
-		if id, ok := idx.basic[want.Kind()]; ok {
-			return id, true
-		}
-	}
-	k := typeBucketKey{kind: want.Kind(), name: want.Name()}
-	for _, id := range idx.buckets[k] {
-		if idx.pkg.Type(id).Identical(want) {
-			return id, true
-		}
-	}
-	return 0, false
-}
-
-func (idx *pkgTypeIndex) findOrAddBasicType(kind goir.TypeKind) goir.TypeID {
-	idx.sync()
-	if id, ok := idx.basic[kind]; ok {
-		return id
-	}
-	id := idx.pkg.AddBasicType(kind)
-	idx.sync()
-	return id
-}
-
-func (idx *pkgTypeIndex) findOrAddPointerType(elemTID goir.TypeID) goir.TypeID {
-	idx.sync()
-	if id, ok := idx.ptrOf[elemTID]; ok {
-		return id
-	}
-	id := idx.pkg.AddPointerType(elemTID)
-	idx.sync()
-	return id
-}
-
-func (idx *pkgTypeIndex) mapReceiverTypeID(recvType goir.Type, crossPkg bool) goir.TypeID {
-	if tid, ok := idx.mapTypeForSpec(recvType, crossPkg); ok {
+func mapReceiverTypeID(idx *goir.TypeMapper, recvType goir.Type, crossPkg bool) goir.TypeID {
+	if tid, ok := mapTypeForSpec(idx, recvType, crossPkg); ok {
 		return tid
 	}
 	if crossPkg && recvType.Kind() == goir.TypePointer {
-		return idx.findOrAddBasicType(goir.TypeUnsafePtr)
+		return idx.FindOrAddBasicType(goir.TypeUnsafePtr)
 	}
 	panic("devirtualize: pre-verified receiver type failed to map into package")
 }
@@ -396,7 +312,7 @@ func hasNamedTypeDesc(recvType goir.Type, methodSym string) bool {
 	return false
 }
 
-func (idx *pkgTypeIndex) canMapFuncTypesIntoPkg(fn goir.Func) bool {
+func canMapFuncTypesIntoPkg(idx *goir.TypeMapper, fn goir.Func) bool {
 	memo := make(map[goir.TypeID]bool, 16)
 	check := func(want goir.Type) bool {
 		if !want.Valid() {
@@ -405,7 +321,7 @@ func (idx *pkgTypeIndex) canMapFuncTypesIntoPkg(fn goir.Func) bool {
 		if res, ok := memo[want.ID()]; ok {
 			return res
 		}
-		res := idx.canMapType(want)
+		res := idx.CanMap(want)
 		memo[want.ID()] = res
 		return res
 	}
@@ -442,120 +358,4 @@ func (idx *pkgTypeIndex) canMapFuncTypesIntoPkg(fn goir.Func) bool {
 		}
 	}
 	return true
-}
-
-func (idx *pkgTypeIndex) canMapType(want goir.Type) bool {
-	if !want.Valid() {
-		return false
-	}
-	if want.IsMemory() {
-		return true
-	}
-	if _, ok := idx.lookup(want); ok {
-		return true
-	}
-	if want.Name() != "" {
-		return false
-	}
-	switch want.Kind() {
-	case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
-		goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
-		goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
-		goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
-		return true
-	case goir.TypePointer, goir.TypeSlice, goir.TypeArray:
-		return idx.canMapType(want.Elem())
-	case goir.TypeMap:
-		return idx.canMapType(want.Key()) && idx.canMapType(want.Elem())
-	case goir.TypeFunc:
-		for i := range want.NumParams() {
-			if !idx.canMapType(want.Param(i)) {
-				return false
-			}
-		}
-		for i := range want.NumResults() {
-			if !idx.canMapType(want.Result(i)) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func (idx *pkgTypeIndex) mapTypeForSpec(want goir.Type, crossPkg bool) (goir.TypeID, bool) {
-	if !crossPkg {
-		return want.ID(), true
-	}
-	if want.IsMemory() {
-		return idx.pkg.MemType(), true
-	}
-	if id, ok := idx.lookup(want); ok {
-		return id, true
-	}
-	if want.Name() != "" {
-		return 0, false
-	}
-	switch want.Kind() {
-	case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
-		goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
-		goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
-		goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
-		return idx.findOrAddBasicType(want.Kind()), true
-	case goir.TypePointer:
-		et, ok := idx.mapTypeForSpec(want.Elem(), true)
-		if !ok {
-			return 0, false
-		}
-		return idx.findOrAddPointerType(et), true
-	case goir.TypeSlice:
-		et, ok := idx.mapTypeForSpec(want.Elem(), true)
-		if !ok {
-			return 0, false
-		}
-		id := idx.pkg.AddSliceType(et)
-		idx.sync()
-		return id, true
-	case goir.TypeArray:
-		et, ok := idx.mapTypeForSpec(want.Elem(), true)
-		if !ok {
-			return 0, false
-		}
-		id := idx.pkg.AddArrayType(et, want.ArrayLen())
-		idx.sync()
-		return id, true
-	case goir.TypeMap:
-		kt, ok := idx.mapTypeForSpec(want.Key(), true)
-		if !ok {
-			return 0, false
-		}
-		et, ok := idx.mapTypeForSpec(want.Elem(), true)
-		if !ok {
-			return 0, false
-		}
-		id := idx.pkg.AddMapType(kt, et)
-		idx.sync()
-		return id, true
-	case goir.TypeFunc:
-		params := make([]goir.TypeID, want.NumParams())
-		for i := range want.NumParams() {
-			pt, ok := idx.mapTypeForSpec(want.Param(i), true)
-			if !ok {
-				return 0, false
-			}
-			params[i] = pt
-		}
-		results := make([]goir.TypeID, want.NumResults())
-		for i := range want.NumResults() {
-			rt, ok := idx.mapTypeForSpec(want.Result(i), true)
-			if !ok {
-				return 0, false
-			}
-			results[i] = rt
-		}
-		id := idx.pkg.AddFuncType(params, results, want.CallConv(), want.IsVariadic())
-		idx.sync()
-		return id, true
-	}
-	return 0, false
 }

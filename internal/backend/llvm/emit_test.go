@@ -471,7 +471,7 @@ func TestGlobalsDataRelocsTLSAndCtors(t *testing.T) {
 		`@"pkg.magic32" = linkonce_odr constant i32 287454020, align 4`,
 		`@"pkg.relocTable" = weak constant <{ [4 x i8], i32, ptr }> <{ [4 x i8] c"HDR!", i32 trunc (i64 sub (i64 ptrtoint (ptr @"pkg.zeroCounter" to i64), i64 ptrtoint (ptr getelementptr (i8, ptr @"pkg.relocTable", i64 4) to i64)) to i32), ptr getelementptr (i8, ptr @"pkg.helloStr", i64 2) }>, align 8`,
 		`@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @"pkg.initCtor", ptr null }]`,
-		`@"ext.ExternalGlobal" = external global i8`,
+		`@"ext.ExternalGlobal" = external global [0 x i8]`,
 	)
 }
 
@@ -694,4 +694,40 @@ func TestAtomicsFencesIntrinsicsAndInlineAsm(t *testing.T) {
 		`call void asm sideeffect "nop", ""()`,
 		`declare i64 @"llvm.ctlz.i64"(i64, i1 immarg)`,
 	)
+}
+
+func TestExternGlobalDeclEmission(t *testing.T) {
+	cgu := lir.NewCGU("example.com/extglob", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{
+			Sym:        "runtime.gTLS",
+			TypeID:     cgu.AddArrayType(ptrT, 5),
+			Linkage:    lir.LinkExternal,
+			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+			Align:      8,
+		},
+		lir.Global{
+			Sym:        "runtime.gcPhase",
+			TypeID:     i32T,
+			Linkage:    lir.LinkExternal,
+			ExternDecl: true,
+			Align:      4,
+		},
+	)
+	ir, err := llvm.EmitIR(cgu, backend.Options{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+	})
+	if err != nil {
+		t.Fatalf("EmitIR failed: %v", err)
+	}
+	assertContainsAll(t, ir,
+		`@"runtime.gTLS" = external thread_local(initialexec) global [5 x ptr], align 8`,
+		`@"runtime.gcPhase" = external global i32, align 4`,
+	)
+	if strings.Contains(ir, "zeroinitializer") {
+		t.Fatalf("ExternDecl globals must not emit initializers:\n%s", ir)
+	}
 }

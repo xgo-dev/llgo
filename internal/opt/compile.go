@@ -67,6 +67,7 @@ func DefaultPasses() []Pass {
 			Name: "inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return inline.Run(work, facts, inline.Options{
+					Target:     opts.Target,
 					MaxCost:    inline.DefaultMaxCost,
 					ReadBody:   opts.ReadBody,
 					Cache:      opts.Cache,

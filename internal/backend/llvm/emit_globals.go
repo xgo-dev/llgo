@@ -31,6 +31,47 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 	e.out.WriteString(quoteSym(g.Sym))
 	e.out.WriteString(" = ")
 
+	if g.ExternDecl {
+		e.out.WriteString("external ")
+		vis, err := llvmVisibility(g.Vis)
+		if err != nil {
+			return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
+		}
+		if vis != "" {
+			e.out.WriteString(vis)
+			e.out.WriteByte(' ')
+		}
+		if tls := llvmTLSModel(g.TLSModel); tls != "" {
+			e.out.WriteString(tls)
+			e.out.WriteByte(' ')
+		}
+		if g.Const {
+			e.out.WriteString("constant ")
+		} else {
+			e.out.WriteString("global ")
+		}
+		tyStr, err := e.llvmType(g.TypeID)
+		if err != nil {
+			return err
+		}
+		e.out.WriteString(tyStr)
+		if g.Section != "" {
+			e.out.WriteString(", section \"")
+			e.out.WriteString(escapeLLVMString(g.Section))
+			e.out.WriteByte('"')
+		}
+		align := int64(g.Align)
+		if align == 0 {
+			align = e.cgu.Type(g.TypeID).Align()
+		}
+		if align > 0 {
+			e.out.WriteString(", align ")
+			e.out.WriteString(strconv.FormatInt(align, 10))
+		}
+		e.out.WriteByte('\n')
+		return nil
+	}
+
 	link, err := llvmDefLinkage(g.Linkage)
 	if err != nil {
 		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)

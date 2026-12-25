@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
 
 // ExtractSigs inspects Go function and method declarations in files
@@ -93,14 +94,15 @@ func extractPlan9LinkTargets(fileDirs []*directive.FileDirectives) map[string][]
 }
 
 func sigSlotCountExceeds(sig *gotypes.Signature, spec *target.Spec, limit int) bool {
-	wordSize, maxAlign := plan9TargetWidths(spec)
+	wordSize, _ := plan9TargetWidths(spec)
+	sizes := types.SizesFor(spec)
 	var total int64
 	checkTuple := func(t *gotypes.Tuple) bool {
 		if t == nil {
 			return false
 		}
 		for i := range t.Len() {
-			sz, _ := abiLayout(t.At(i).Type(), wordSize, maxAlign)
+			sz := sizes.Sizeof(t.At(i).Type())
 			if sz > int64(limit)*wordSize {
 				return true
 			}
@@ -112,7 +114,7 @@ func sigSlotCountExceeds(sig *gotypes.Signature, spec *target.Spec, limit int) b
 		return false
 	}
 	if recv := sig.Recv(); recv != nil {
-		if sz, _ := abiLayout(recv.Type(), wordSize, maxAlign); sz > int64(limit)*wordSize {
+		if sizes.Sizeof(recv.Type()) > int64(limit)*wordSize {
 			return true
 		}
 	}
@@ -191,76 +193,17 @@ func alignUp64(off, align int64) int64 {
 	return off + (align - rem)
 }
 
-// abiLayout computes exact Go gc-ABI (size, align) including trailing struct
-// padding and trailing zero-sized field padding (which go/types.StdSizes omits).
-func abiLayout(t gotypes.Type, wordSize, maxAlign int64) (size, align int64) {
-	u := gotypes.Unalias(t).Underlying()
-	switch x := u.(type) {
-	case *gotypes.Basic:
-		switch x.Kind() {
-		case gotypes.Bool, gotypes.Int8, gotypes.Uint8:
-			return 1, 1
-		case gotypes.Int16, gotypes.Uint16:
-			return 2, min(2, maxAlign)
-		case gotypes.Int32, gotypes.Uint32, gotypes.Float32:
-			return 4, min(4, maxAlign)
-		case gotypes.Int64, gotypes.Uint64, gotypes.Float64:
-			return 8, min(8, maxAlign)
-		case gotypes.Complex64:
-			return 8, min(4, maxAlign)
-		case gotypes.Complex128:
-			return 16, min(8, maxAlign)
-		case gotypes.Int, gotypes.Uint, gotypes.Uintptr, gotypes.UnsafePointer:
-			return wordSize, min(wordSize, maxAlign)
-		case gotypes.String:
-			return 2 * wordSize, min(wordSize, maxAlign)
-		default:
-			return wordSize, min(wordSize, maxAlign)
-		}
-	case *gotypes.Pointer, *gotypes.Map, *gotypes.Chan, *gotypes.Signature:
-		return wordSize, min(wordSize, maxAlign)
-	case *gotypes.Slice:
-		return 3 * wordSize, min(wordSize, maxAlign)
-	case *gotypes.Interface:
-		return 2 * wordSize, min(wordSize, maxAlign)
-	case *gotypes.Array:
-		elemSz, elemAl := abiLayout(x.Elem(), wordSize, maxAlign)
-		return x.Len() * elemSz, max(elemAl, 1)
-	case *gotypes.Struct:
-		n := x.NumFields()
-		if n == 0 {
-			return 0, 1
-		}
-		var off int64
-		var maxA int64 = 1
-		var lastSz int64
-		for i := range n {
-			fsz, fal := abiLayout(x.Field(i).Type(), wordSize, maxAlign)
-			off = alignUp64(off, fal)
-			off += fsz
-			maxA = max(maxA, fal)
-			lastSz = fsz
-		}
-		// Go ABI pads a trailing zero-sized field inside a non-empty struct so
-		// its address remains strictly inside the struct allocation.
-		if off > 0 && lastSz == 0 {
-			off++
-		}
-		return alignUp64(off, maxA), maxA
-	default:
-		return wordSize, min(wordSize, maxAlign)
-	}
-}
-
 func goSigToPlan9AsmSig(sig *gotypes.Signature, spec *target.Spec) FuncSig {
-	wordSize, maxAlign := plan9TargetWidths(spec)
+	wordSize, _ := plan9TargetWidths(spec)
+	sizes := types.SizesFor(spec)
 	var fsig FuncSig
 	var off int64
 
 	appendItem := func(dst *[]Slot, name string, t gotypes.Type) {
-		sz, al := abiLayout(t, wordSize, maxAlign)
+		sz := sizes.Sizeof(t)
+		al := max(sizes.Alignof(t), 1)
 		off = alignUp64(off, al)
-		appendFlattenedTypeSlots(dst, name, t, off, wordSize, maxAlign)
+		appendFlattenedTypeSlots(dst, name, t, off, wordSize, sizes)
 		off += sz
 	}
 
@@ -303,7 +246,8 @@ func appendFlattenedTypeSlots(
 	name string,
 	t gotypes.Type,
 	baseOff int64,
-	wordSize, maxAlign int64,
+	wordSize int64,
+	sizes gotypes.Sizes,
 ) {
 	wordKind := SlotI64
 	if wordSize == 4 {
@@ -362,22 +306,23 @@ func appendFlattenedTypeSlots(
 		add(name+"_tab", SlotPtr, baseOff)
 		add(name+"_data", SlotPtr, baseOff+wordSize)
 	case *gotypes.Struct:
-		var fieldOff int64
-		for i := range x.NumFields() {
-			f := x.Field(i)
-			fsz, fal := abiLayout(f.Type(), wordSize, maxAlign)
-			fieldOff = alignUp64(fieldOff, fal)
-			appendFlattenedTypeSlots(dst, name+"_"+f.Name(), f.Type(), baseOff+fieldOff, wordSize, maxAlign)
-			fieldOff += fsz
+		n := x.NumFields()
+		fields := make([]*gotypes.Var, n)
+		for i := range n {
+			fields[i] = x.Field(i)
+		}
+		offs := sizes.Offsetsof(fields)
+		for i, f := range fields {
+			appendFlattenedTypeSlots(dst, name+"_"+f.Name(), f.Type(), baseOff+offs[i], wordSize, sizes)
 		}
 	case *gotypes.Array:
 		n := x.Len()
 		if n <= 0 {
 			return
 		}
-		elemSz, _ := abiLayout(x.Elem(), wordSize, maxAlign)
+		elemSz := sizes.Sizeof(x.Elem())
 		for i := range n {
-			appendFlattenedTypeSlots(dst, fmt.Sprintf("%s_%d", name, i), x.Elem(), baseOff+i*elemSz, wordSize, maxAlign)
+			appendFlattenedTypeSlots(dst, fmt.Sprintf("%s_%d", name, i), x.Elem(), baseOff+i*elemSz, wordSize, sizes)
 		}
 	default:
 		add(name, wordKind, baseOff)

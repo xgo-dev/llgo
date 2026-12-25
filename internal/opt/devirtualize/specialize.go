@@ -17,7 +17,7 @@ func ensureSpecializedClone(
 	callee goir.Func,
 	staticParams map[int]string,
 	crossPkg bool,
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 ) (specSym string, paramRemap map[int]int, created bool, ok bool) {
 	specSym = specializedSymName(pkg.PkgPath(), callee.Sym(), staticParams)
 	origSig := callee.Sig()
@@ -27,7 +27,7 @@ func ensureSpecializedClone(
 		if _, bound := staticParams[pi]; bound {
 			continue
 		}
-		tid, mapped := tIdx.mapTypeForSpec(origSig.Param(pi), crossPkg)
+		tid, mapped := mapTypeForSpec(tIdx, origSig.Param(pi), crossPkg)
 		if !mapped {
 			return "", nil, false, false
 		}
@@ -50,7 +50,7 @@ func ensureSpecializedClone(
 
 	var newResultTypes []goir.TypeID
 	for ri := range origSig.NumResults() {
-		tid, mapped := tIdx.mapTypeForSpec(origSig.Result(ri), crossPkg)
+		tid, mapped := mapTypeForSpec(tIdx, origSig.Result(ri), crossPkg)
 		if !mapped {
 			return "", nil, false, false
 		}
@@ -99,7 +99,7 @@ func ensureSpecializedClone(
 			if v.Op() != goir.OpPhi {
 				break
 			}
-			tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+			tid, mapped := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 			if !mapped {
 				return "", nil, false, false
 			}
@@ -127,7 +127,7 @@ func ensureSpecializedClone(
 			case goir.OpParam:
 				origIdx := int(v.AuxInt())
 				if cbSym, bound := staticParams[origIdx]; bound {
-					tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+					tid, mapped := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 					if !mapped {
 						return "", nil, false, false
 					}
@@ -140,7 +140,7 @@ func ensureSpecializedClone(
 					valMap[vkey] = elems[int(v.AuxInt())]
 					continue
 				}
-				tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+				tid, mapped := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 				if !mapped {
 					return "", nil, false, false
 				}
@@ -161,7 +161,7 @@ func ensureSpecializedClone(
 							nRes := v.Type().NumTupleElems() - 1
 							resTypes = make([]goir.TypeID, nRes)
 							for ri := range nRes {
-								rt, mapped := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
+								rt, mapped := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
 								if !mapped {
 									return "", nil, false, false
 								}
@@ -203,7 +203,7 @@ func ensureSpecializedClone(
 						nRes := v.Type().NumTupleElems() - 1
 						resTypes = make([]goir.TypeID, nRes)
 						for ri := range nRes {
-							rt, mapped := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
+							rt, mapped := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
 							if !mapped {
 								return "", nil, false, false
 							}
@@ -309,11 +309,11 @@ func cloneValueGeneral(
 	v goir.Value,
 	valMap map[uint32]goir.Value,
 	crossPkg bool,
-	tIdx *pkgTypeIndex,
+	tIdx *goir.TypeMapper,
 ) (goir.Value, []goir.Value, bool) {
 	switch v.Op() {
 	case goir.OpConstInt:
-		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -321,7 +321,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpConstNil:
-		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -329,7 +329,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpConstString:
-		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -337,7 +337,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpUndef:
-		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -365,7 +365,7 @@ func cloneValueGeneral(
 			if !ok {
 				return goir.Value{}, nil, false
 			}
-			tid, ok := tIdx.mapTypeForSpec(t, true)
+			tid, ok := mapTypeForSpec(tIdx, t, true)
 			if !ok {
 				return goir.Value{}, nil, false
 			}
@@ -380,7 +380,7 @@ func cloneValueGeneral(
 		nRes := v.Type().NumTupleElems() - 1
 		resTypes := make([]goir.TypeID, nRes)
 		for ri := range nRes {
-			rt, ok := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
+			rt, ok := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
 			if !ok {
 				return goir.Value{}, nil, false
 			}
@@ -392,7 +392,7 @@ func cloneValueGeneral(
 		return goir.Value{}, append(res, nextMem), true
 	}
 
-	tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+	tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
 	if !ok {
 		return goir.Value{}, nil, false
 	}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 )
 
 // methodSigMatches reports whether concrete method function signature fnSig
@@ -39,127 +40,16 @@ func methodSigMatches(fnSig, ifaceSig goir.Type) bool {
 	return true
 }
 
-func (e *emitter) lowerMemType(t goir.Type) lir.TypeID {
-	e.ensureTypes()
-	if !t.Valid() {
-		return e.voidT
-	}
-	if phys, ok := e.memTypeCache[t.ID()]; ok {
-		return phys
-	}
-	var phys lir.TypeID
-	switch t.Kind() {
-	case goir.TypeVoid:
-		phys = e.voidT
-	case goir.TypeBool:
-		phys = e.i1T
-	case goir.TypeInt8, goir.TypeUint8:
-		phys = e.i8T
-	case goir.TypeInt16, goir.TypeUint16:
-		phys = e.i16T
-	case goir.TypeInt32, goir.TypeUint32:
-		phys = e.i32T
-	case goir.TypeInt64, goir.TypeUint64:
-		phys = e.i64T
-	case goir.TypeInt, goir.TypeUint, goir.TypeUintptr:
-		phys = e.wordT
-	case goir.TypeFloat32:
-		phys = e.f32T
-	case goir.TypeFloat64:
-		phys = e.f64T
-	case goir.TypeComplex64:
-		phys = e.complex64T
-	case goir.TypeComplex128:
-		phys = e.complex128T
-	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan:
-		phys = e.goPtrMemT
-	case goir.TypeFunc:
-		if t.IsNativeFunc() {
-			phys = e.ptrT
-		} else {
-			phys = e.goPtrMemT
-		}
-	case goir.TypeString:
-		phys = e.strHdrT
-	case goir.TypeSlice:
-		phys = e.sliceHdrT
-	case goir.TypeInterface:
-		phys = e.ifaceHdrT
-	case goir.TypeArray:
-		phys = e.cgu.AddArrayType(e.lowerMemType(t.Elem()), t.ArrayLen())
-	case goir.TypeVector:
-		phys = e.cgu.AddVecType(e.lowerSSAType(t.Elem()), t.ArrayLen())
-	case goir.TypeStruct:
-		phys = e.lowerStructMemType(t)
-	default:
-		phys = e.ptrT
-	}
-	e.memTypeCache[t.ID()] = phys
-	return phys
-}
-
 func (e *emitter) lowerSSAType(t goir.Type) lir.TypeID {
 	e.ensureTypes()
 	if !t.Valid() {
 		return e.voidT
 	}
-	if phys, ok := e.ssaTypeCache[t.ID()]; ok {
-		return phys
+	phys, err := e.tm.LowerSSAType(t.ID())
+	if err != nil {
+		return e.ptrT
 	}
-	var phys lir.TypeID
-	switch t.Kind() {
-	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan, goir.TypeFunc:
-		phys = e.ptrT
-	default:
-		if isLargeAggregate(t) {
-			phys = e.ptrT
-		} else {
-			phys = e.lowerMemType(t)
-		}
-	}
-	e.ssaTypeCache[t.ID()] = phys
 	return phys
-}
-
-func (e *emitter) lowerStructMemType(t goir.Type) lir.TypeID {
-	align := max(t.Align(), 1)
-	if t.NumFields() == 0 {
-		return e.cgu.AddStructType(t.Size(), align, false)
-	}
-	fields := make([]lir.TypeID, t.NumFields())
-	naturalOK := !t.HasHostLayout()
-	var natOff, maxFA int64 = 0, 1
-	for i := range t.NumFields() {
-		f := t.Field(i)
-		ftID := e.lowerMemType(t.FieldType(i))
-		fields[i] = ftID
-		ft := e.cgu.Type(ftID)
-		fa := max(ft.Align(), 1)
-		maxFA = max(maxFA, fa)
-		aligned := alignUp(natOff, fa)
-		if aligned != f.Offset {
-			naturalOK = false
-		}
-		natOff = aligned + ft.Size()
-	}
-	if naturalOK && align >= maxFA && alignUp(natOff, align) <= t.Size() && t.Size()%align == 0 {
-		return e.cgu.AddStructType(t.Size(), align, false, fields...)
-	}
-	packed := make([]lir.TypeID, 0, len(fields)*2)
-	var curOff int64
-	for i := range t.NumFields() {
-		f := t.Field(i)
-		if f.Offset > curOff {
-			packed = append(packed, e.cgu.AddArrayType(e.i8T, f.Offset-curOff))
-			curOff = f.Offset
-		}
-		packed = append(packed, fields[i])
-		curOff += e.cgu.Type(fields[i]).Size()
-	}
-	if t.Size() > curOff {
-		packed = append(packed, e.cgu.AddArrayType(e.i8T, t.Size()-curOff))
-	}
-	return e.cgu.AddStructType(t.Size(), align, true, packed...)
 }
 
 // methodIfaceCallSym returns the function symbol installed into itab.Fun[i]
@@ -216,7 +106,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 		resTypes[i] = sig.Result(i)
 	}
 
-	cc := lowerCallConv(sig.CallConv())
+	cc := typelayout.LowerCallConv(sig.CallConv())
 	if cc == lir.CCGo && e.callConv != lir.CCGo {
 		cc = e.callConv
 	}
@@ -226,68 +116,34 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 
 	// Param 0: thunk always receives boxed *T (plain PhysPtr matching lowerIfaceCall).
 	thunkParams = append(thunkParams, lir.ParamSpec{TypeID: e.ptrT})
-	if isLargeAggregate(recvT) {
-		calleeParams = append(calleeParams, lir.ParamSpec{
-			TypeID:    e.ptrT,
-			Attr:      lir.ParamByVal,
-			ByValSize: recvT.Size(),
-		})
-	} else {
-		calleeParams = append(calleeParams, lir.ParamSpec{TypeID: e.lowerSSAType(recvT)})
+	recvSpec, _, err := e.tm.ParamSpecFor(recvT)
+	if err != nil {
+		recvSpec = lir.ParamSpec{TypeID: e.lowerSSAType(recvT)}
 	}
+	calleeParams = append(calleeParams, recvSpec)
 
 	for _, pt := range explicitTypes {
-		if isLargeAggregate(pt) {
-			ps := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamByVal, ByValSize: pt.Size()}
-			thunkParams = append(thunkParams, ps)
-			calleeParams = append(calleeParams, ps)
-		} else {
-			ps := lir.ParamSpec{TypeID: e.lowerSSAType(pt)}
-			thunkParams = append(thunkParams, ps)
-			calleeParams = append(calleeParams, ps)
+		ps, _, err := e.tm.ParamSpecFor(pt)
+		if err != nil {
+			ps = lir.ParamSpec{TypeID: e.lowerSSAType(pt)}
 		}
+		thunkParams = append(thunkParams, ps)
+		calleeParams = append(calleeParams, ps)
 	}
 
-	// Results: mirror internal/lower/types.go lowerCallSig single-SRet-at-index-0
-	// rules exactly so VerifyAggregateLimit(64) and LLVM sret rules always pass.
-	var results []lir.TypeID
-	var retTupleOff int64
-	var retTupleMaxAlign int64 = 1
-	hasSRet := false
-	for _, rt := range resTypes {
-		if isLargeAggregate(rt) {
-			hasSRet = true
-			break
-		}
-		physT := e.lowerSSAType(rt)
-		pt := e.cgu.Type(physT)
-		fa := max(pt.Align(), 1)
-		retTupleMaxAlign = max(retTupleMaxAlign, fa)
-		retTupleOff = alignUp(retTupleOff, fa) + pt.Size()
-		results = append(results, physT)
+	// Results: share canonical Stage 6 typelayout SRet / multi-return ABI rules.
+	rl, err := e.tm.PlanResultLayout(resTypes)
+	if err != nil {
+		rl = typelayout.ResultLayout{}
 	}
-	if !hasSRet && len(results) >= 2 && alignUp(retTupleOff, retTupleMaxAlign) > maxScalarAggregateBytes {
-		hasSRet = true
-	}
-
-	var multiRetStruct lir.TypeID
+	hasSRet := rl.HasSRet
+	results := rl.Results
+	multiRetStruct := rl.MultiRetStruct
 	paramOffset := 0
 	if hasSRet {
-		var sretOff int64
-		var sretMaxAlign int64 = 1
-		for _, rt := range resTypes {
-			fa := max(rt.Align(), 1)
-			sretMaxAlign = max(sretMaxAlign, fa)
-			sretOff = alignUp(sretOff, fa) + rt.Size()
-		}
-		sretSize := max(alignUp(sretOff, sretMaxAlign), 1)
-		sretSpec := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamSRet, ByValSize: sretSize}
-		thunkParams = append([]lir.ParamSpec{sretSpec}, thunkParams...)
-		calleeParams = append([]lir.ParamSpec{sretSpec}, calleeParams...)
-		results = nil
+		thunkParams = append([]lir.ParamSpec{rl.SRetSpec}, thunkParams...)
+		calleeParams = append([]lir.ParamSpec{rl.SRetSpec}, calleeParams...)
 		paramOffset = 1
-	} else if len(results) >= 2 {
-		multiRetStruct = e.cgu.AddStructType(alignUp(retTupleOff, retTupleMaxAlign), retTupleMaxAlign, false, results...)
 	}
 
 	calleeSig := lir.FuncSig{CallConv: cc, Params: calleeParams, Results: results}

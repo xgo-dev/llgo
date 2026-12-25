@@ -96,35 +96,11 @@ func (e *emitter) ptrBytes(t goir.Type) int64 {
 }
 
 func (e *emitter) markGCBitmap(t goir.Type, baseOff int64, bits []byte) {
-	if !t.Valid() || !t.HasPointers() {
-		return
-	}
-	setWord := func(off int64) {
-		if w := off / e.wordSize; w >= 0 && int(w/8) < len(bits) {
+	goir.VisitPtrWords(t, baseOff, e.wordSize, func(w int64) {
+		if w >= 0 && int(w/8) < len(bits) {
 			bits[w/8] |= 1 << (w % 8)
 		}
-	}
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan, goir.TypeString, goir.TypeSlice:
-		setWord(baseOff)
-	case goir.TypeFunc:
-		if !t.IsNativeFunc() {
-			setWord(baseOff)
-		}
-	case goir.TypeInterface:
-		setWord(baseOff)
-		setWord(baseOff + e.wordSize)
-	case goir.TypeArray:
-		if elem := t.Elem(); elem.HasPointers() {
-			for i := range t.ArrayLen() {
-				e.markGCBitmap(elem, baseOff+i*elem.Size(), bits)
-			}
-		}
-	case goir.TypeStruct:
-		for i := range t.NumFields() {
-			e.markGCBitmap(t.FieldType(i), baseOff+t.Field(i).Offset, bits)
-		}
-	}
+	})
 }
 
 func isComparable(t goir.Type) bool {

@@ -9,7 +9,7 @@ import (
 
 func inlineCallerCFG(
 	pkg *goir.Package,
-	typeIdx *pkgTypeIndex,
+	typeIdx *goir.TypeMapper,
 	caller goir.Func,
 	callerDT *ssa.DomTree,
 	lookupSite func(ssa.ValueID) (goir.Func, bool, bool),
@@ -167,7 +167,7 @@ func inlineCallerCFG(
 // result ValueIDs, and the outgoing post-call TypeMem token.
 func spliceCallee(
 	pkg *goir.Package,
-	typeIdx *pkgTypeIndex,
+	typeIdx *goir.TypeMapper,
 	fb *goir.FuncBuilder,
 	entryBlk ssa.BlockID,
 	callMem ssa.ValueID,
@@ -183,7 +183,7 @@ func spliceCallee(
 	nRes := sig.NumResults()
 	resTypes := make([]goir.TypeID, nRes)
 	for ri := range nRes {
-		rt, terr := typeIdx.mapType(sig.Result(ri), crossPkg, typeMemo)
+		rt, terr := typeIdx.MapType(sig.Result(ri), crossPkg, typeMemo)
 		if terr != nil {
 			return 0, nil, ssa.NoValue, terr
 		}
@@ -374,7 +374,7 @@ func spliceCallee(
 			if cv.Op() != goir.OpPhi {
 				break
 			}
-			tid, terr := typeIdx.mapType(cv.Type(), crossPkg, typeMemo)
+			tid, terr := typeIdx.MapType(cv.Type(), crossPkg, typeMemo)
 			if terr != nil {
 				return 0, nil, ssa.NoValue, terr
 			}
@@ -545,7 +545,7 @@ func spliceCallee(
 
 func cloneInst(
 	pkg *goir.Package,
-	typeIdx *pkgTypeIndex,
+	typeIdx *goir.TypeMapper,
 	typeMemo map[goir.TypeID]goir.TypeID,
 	fb *goir.FuncBuilder,
 	blk ssa.BlockID,
@@ -560,7 +560,7 @@ func cloneInst(
 	case goir.OpParam:
 		return fb.Param(int(v.AuxInt())), nil, nil
 	case goir.OpConstInt:
-		tid, err := typeIdx.mapType(v.Type(), crossPkg, typeMemo)
+		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -568,7 +568,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpConstNil:
-		tid, err := typeIdx.mapType(v.Type(), crossPkg, typeMemo)
+		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -576,7 +576,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpConstString:
-		tid, err := typeIdx.mapType(v.Type(), crossPkg, typeMemo)
+		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -584,7 +584,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpUndef:
-		tid, err := typeIdx.mapType(v.Type(), crossPkg, typeMemo)
+		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -612,7 +612,7 @@ func cloneInst(
 			if !ok {
 				return ssa.NoValue, nil, fmt.Errorf("inline: cannot resolve auxType %d for %s", v.AuxType(), v.Op())
 			}
-			tid, err := typeIdx.mapType(t, true, typeMemo)
+			tid, err := typeIdx.MapType(t, true, typeMemo)
 			if err != nil {
 				return ssa.NoValue, nil, err
 			}
@@ -628,7 +628,7 @@ func cloneInst(
 			nRes := v.Type().NumTupleElems() - 1
 			resTypes = make([]goir.TypeID, nRes)
 			for ri := range nRes {
-				tid, err := typeIdx.mapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
+				tid, err := typeIdx.MapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
 				if err != nil {
 					return ssa.NoValue, nil, err
 				}
@@ -644,11 +644,11 @@ func cloneInst(
 		return ssa.NoValue, append(res, nextMem), nil
 	}
 
-	if isTupleWithTrailingMem(v.Type()) {
+	if goir.IsTupleWithTrailingMem(v.Type()) {
 		nRes := v.Type().NumTupleElems() - 1
 		resTypes := make([]goir.TypeID, nRes)
 		for ri := range nRes {
-			tid, err := typeIdx.mapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
+			tid, err := typeIdx.MapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
 			if err != nil {
 				return ssa.NoValue, nil, err
 			}
@@ -664,7 +664,7 @@ func cloneInst(
 		return ssa.NoValue, elems, nil
 	}
 
-	tid, err := typeIdx.mapType(v.Type(), crossPkg, typeMemo)
+	tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
 	if err != nil {
 		return ssa.NoValue, nil, err
 	}

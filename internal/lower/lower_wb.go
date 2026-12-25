@@ -29,7 +29,7 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 		if _, err := tl.lowerMemType(t.ID()); err != nil {
 			return 0, nil, false
 		}
-		physIdx := tl.structPhysFieldIdx[t.ID()]
+		physIdx := tl.tm.StructPhysFieldIndices(t.ID())
 		found := false
 		var outOff int64
 		var outPath []int

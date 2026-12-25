@@ -98,6 +98,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
+	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
 	if err != nil {
 		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)
@@ -248,13 +249,6 @@ func (d *Driver) buildReachableCodegenActions(
 					shards, err := lir.ShardCGU(cgu, d.shardOpts)
 					if err != nil {
 						return fmt.Errorf("dag: stage 7 shard %s: %w", pPath, err)
-					}
-					if cfg.OptLevel != build.OptO0 && pPath != "runtime" {
-						for _, sc := range shards {
-							if err := lower.AttachRuntimeInlineHooks(sc, prep.spec.WordSize()); err != nil {
-								return fmt.Errorf("dag: attach runtime inline hooks %s: %w", sc.ID, err)
-							}
-						}
 					}
 					pl.goShards = shards
 					pl.goShardKeys = make([][32]byte, len(shards))

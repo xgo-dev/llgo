@@ -578,30 +578,9 @@ func scanFuncSuspendInfo(
 }
 
 func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
-	switch v.Op() {
-	case goir.OpCall:
-		sym := v.SymName()
-		if sym == SymRuntimeTLSPtr || sym == SymRuntimeCoroFreeFrame {
-			return false
-		}
+	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
 		return lookupFuncMaySuspend(pkg, facts, sym)
-	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkgPath) {
-			return true
-		}
-		return facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend()
-	case goir.OpCallIndirect:
-		if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
-			return true
-		}
-		return facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))
-	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
-		return true
-	case goir.OpPreemptCheck:
-		return !fn.SuppressLoopPreempt()
-	default:
-		return false
-	}
+	}, false)
 }
 
 func computePostSuspendBlocks(fn goir.Func, sites []siteInfo, reachable []bool) map[ssa.BlockID]bool {

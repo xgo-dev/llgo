@@ -86,7 +86,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	dt := fn.DomTree()
-	rpo := constReachableRPO(fn, dt.RPO())
+	rpo := goir.ConstReachableRPO(fn, dt.RPO())
 
 	var allocSites []ssa.ValueID
 	for _, bid := range rpo {
@@ -545,52 +545,4 @@ func propagateBackward(marked []bool, flowsFrom [][]ssa.ValueID) {
 			}
 		}
 	}
-}
-
-// constReachableRPO filters rpo to blocks reachable from b0 when statically
-// constant BlockIf branches (e.g. `if race.Enabled`, `if goexperiment.*`) are
-// folded, preventing unreachable diagnostic branches from tainting live allocs.
-func constReachableRPO(fn goir.Func, rpo []ssa.BlockID) []ssa.BlockID {
-	n := fn.NumBlocks()
-	if n == 0 {
-		return rpo
-	}
-	live := make([]bool, n)
-	live[0] = true
-	queue := make([]ssa.BlockID, 1, len(rpo))
-	queue[0] = 0
-	for head := 0; head < len(queue); head++ {
-		b := fn.Block(queue[head])
-		if b.Kind() == goir.BlockIf && b.NumControls() == 1 && b.NumSuccs() == 2 {
-			cond := fn.Value(b.Control(0))
-			if cond.Op() == goir.OpConstInt {
-				target := b.Succ(1)
-				if cond.AuxInt() != 0 {
-					target = b.Succ(0)
-				}
-				if !live[target] {
-					live[target] = true
-					queue = append(queue, target)
-				}
-				continue
-			}
-		}
-		for i := range b.NumSuccs() {
-			s := b.Succ(i)
-			if !live[s] {
-				live[s] = true
-				queue = append(queue, s)
-			}
-		}
-	}
-	if len(queue) == len(rpo) {
-		return rpo
-	}
-	out := make([]ssa.BlockID, 0, len(queue))
-	for _, bid := range rpo {
-		if live[bid] {
-			out = append(out, bid)
-		}
-	}
-	return out
 }
