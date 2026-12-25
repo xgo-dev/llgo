@@ -703,6 +703,9 @@ func newproc(fn, args unsafe.Pointer) {
 	gp.isFuncVal = false
 	gp.status = gRunnable
 	rtIncNumG()
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnNewG(gp)
+	}
 	rtMaybeStepNewG(gp)
 }
 
@@ -722,6 +725,9 @@ func newprocFunc(f func()) {
 	gp.isFuncVal = true
 	gp.status = gRunnable
 	rtIncNumG()
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnNewG(gp)
+	}
 	rtMaybeStepNewG(gp)
 }
 
@@ -734,6 +740,9 @@ func rtFinishG(gp *g) {
 		rtNumG--
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnExitG(gp)
 	}
 	rtFreeG(gp)
 }
