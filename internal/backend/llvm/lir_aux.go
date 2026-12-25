@@ -28,6 +28,7 @@ const (
 	FlagWeakCmpXchg  uint32 = lir.FlagWeakCmpXchg
 	FlagCleanup      uint32 = lir.FlagCleanup
 	FlagTypedGEP     uint32 = lir.FlagTypedGEP
+	FlagContract     uint32 = lir.FlagContract
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment into lir.Value.Flags.
@@ -312,6 +313,7 @@ const (
 	HWUSubOverflow HWIntrinsic = lir.HWUSubOverflow
 	HWSMulOverflow HWIntrinsic = lir.HWSMulOverflow
 	HWUMulOverflow HWIntrinsic = lir.HWUMulOverflow
+	HWUMulFull     HWIntrinsic = lir.HWUMulFull
 )
 
 func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
@@ -386,6 +388,8 @@ func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 		return "smul.with.overflow", nil
 	case HWUMulOverflow:
 		return "umul.with.overflow", nil
+	case HWUMulFull:
+		return "umul.full", nil
 	default:
 		return "", fmt.Errorf("llvm: unknown HWIntrinsic %d", h)
 	}

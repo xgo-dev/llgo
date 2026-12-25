@@ -54,6 +54,7 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 		"math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8",
 		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
 		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
+		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32",
 		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8",
 		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32", "internal/runtime/sys.LeadingZeros8",
 		"internal/runtime/sys.OnesCount64", "internal/runtime/sys.OnesCount32", "internal/runtime/sys.OnesCount8",

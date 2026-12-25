@@ -7,8 +7,43 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
+	return targetlower.Emitter{
+		Target:         fl.pl.opts.Target,
+		PkgPath:        fl.pl.pkg.PkgPath(),
+		WordSize:       fl.tl.wordSize,
+		AddrSize:       fl.tl.addrSize,
+		GoFnSym:        fl.goFn.Sym(),
+		CGU:            fl.pl.cgu,
+		SeenFuncs:      fl.pl.seenFuncs,
+		LIRFn:          fl.lirFn,
+		CurBlk:         fl.curBlk,
+		I1T:            fl.tl.i1T,
+		I8T:            fl.tl.i8T,
+		I16T:           fl.tl.i16T,
+		I32T:           fl.tl.i32T,
+		I64T:           fl.tl.i64T,
+		WordT:          fl.tl.wordT,
+		PtrT:           fl.tl.ptrT,
+		F32T:           fl.tl.f32T,
+		F64T:           fl.tl.f64T,
+		GetVal:         fl.getVal,
+		Bind:           fl.bindSingleOrTuple,
+		BindTuple:      func(v goir.Value, vals []ssa.ValueID) { fl.tupleResults[v.ID()] = vals },
+		CoerceToWord:   fl.coerceToWord,
+		DataResultType: fl.dataResultTypes,
+		LowerSSAType:   fl.tl.lowerSSAType,
+		V16I8:          fl.tl.v16i8,
+		V8I16:          fl.tl.v8i16,
+		V4I32:          fl.tl.v4i32,
+		V2I64:          fl.tl.v2i64,
+		U64Pair:        fl.tl.u64Pair,
+	}
+}
 
 func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 	if sym == "runtime.tlsPtr" || sym == "runtime.keepAlive" || sym == "runtime.ehPayloadData" ||
@@ -237,6 +272,7 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	}
 	e := fl.targetEmitter()
 	if e.TryLowerStdIntrinsic(v, sym) {
+		fl.curBlk = e.CurBlk
 		return nil
 	}
 	origSym := sym

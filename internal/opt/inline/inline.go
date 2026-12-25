@@ -18,10 +18,14 @@ import (
 const DefaultMaxCost int32 = 80
 
 const (
-	maxInlinesPerCaller = 64
-	maxCallerValueLimit = 4096
-	loopDepthBonusStep  = 20
-	maxLoopDepthBonus   = 60
+	maxInlinesPerCaller     = 64
+	maxCallerValueLimit     = 4096
+	loopDepthBonusStep      = 20
+	maxLoopDepthBonus       = 60
+	thinWrapperMaxOps       = 10
+	thinWrapperBudgetFactor = 15
+	thinWrapperMaxBudget    = 1200
+	thinWrapperMaxCallSites = 2
 )
 
 // BodyReader resolves a frozen cross-package callee function body by canonical
@@ -96,10 +100,136 @@ func canMapCalleeTypes(typeIdx *goir.TypeMapper, callee goir.Func) bool {
 	return true
 }
 
+// thinWrapperCallTarget reports whether caller is a single-block tail-forwarding
+// wrapper: <= thinWrapperMaxOps pure/read-only setup ops ending in BlockRet,
+// containing exactly one direct OpCall (no allocations, stores, other calls, or
+// post-call computation), forwarding caller parameters when caller has any, and
+// returning only call results, constants, or parameters. Flattening an
+// intra-package callee into a thin forwarding wrapper eliminates an extra call
+// hop and lets downstream passes specialize discarded results (e.g.
+// single-result map lookup wrappers delegating to comma-ok implementations)
+// without symbol hardcoding.
+func thinWrapperCallTarget(caller goir.Func, liveBlks []bool) (ssa.ValueID, bool) {
+	liveCount := 0
+	for _, live := range liveBlks {
+		if live {
+			liveCount++
+		}
+	}
+	if liveCount != 1 || caller.NumBlocks() == 0 {
+		return ssa.NoValue, false
+	}
+	b0 := caller.Block(0)
+	if b0.Kind() != goir.BlockRet {
+		return ssa.NoValue, false
+	}
+
+	callID := ssa.NoValue
+	nonPlumbing := 0
+	for vi := range b0.NumValues() {
+		v := caller.Value(b0.ValueID(vi))
+		op := v.Op()
+		cost := goir.OpInlineCost(op)
+		if cost < 0 {
+			return ssa.NoValue, false
+		}
+		if callID == ssa.NoValue {
+			switch op {
+			case goir.OpInitMem, goir.OpParam, goir.OpSelectN, goir.OpUndef,
+				goir.OpConstInt, goir.OpConstFloat, goir.OpConstString, goir.OpConstNil,
+				goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpConvert,
+				goir.OpFieldAddr, goir.OpIndexAddr,
+				goir.OpSlicePtr, goir.OpSliceLen, goir.OpSliceCap,
+				goir.OpStringPtr, goir.OpStringLen,
+				goir.OpLoad, goir.OpNilCheck:
+			case goir.OpCall:
+				callID = v.ID()
+			default:
+				return ssa.NoValue, false
+			}
+		} else {
+			// After the single direct call, only result extraction and constant
+			// return values (e.g. returning (res, nil)) are allowed.
+			switch op {
+			case goir.OpSelectN:
+				if v.NumArgs() == 0 || v.ArgID(0) != callID {
+					return ssa.NoValue, false
+				}
+			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString, goir.OpConstNil, goir.OpUndef:
+			default:
+				return ssa.NoValue, false
+			}
+		}
+		if cost > 0 {
+			nonPlumbing++
+			if nonPlumbing > thinWrapperMaxOps {
+				return ssa.NoValue, false
+			}
+		}
+	}
+	if callID == ssa.NoValue {
+		return ssa.NoValue, false
+	}
+	for ci := range b0.NumControls() {
+		rid := b0.Control(ci)
+		if rid == callID {
+			continue
+		}
+		rv := caller.Value(rid)
+		switch rv.Op() {
+		case goir.OpSelectN:
+			if rv.NumArgs() == 0 || rv.ArgID(0) != callID {
+				return ssa.NoValue, false
+			}
+		case goir.OpParam, goir.OpConstInt, goir.OpConstFloat, goir.OpConstString, goir.OpConstNil, goir.OpUndef:
+		default:
+			return ssa.NoValue, false
+		}
+	}
+	if caller.Sig().NumParams() > 0 && !callForwardsParam(caller, caller.Value(callID)) {
+		return ssa.NoValue, false
+	}
+	return callID, true
+}
+
+func callForwardsParam(fn goir.Func, callVal goir.Value) bool {
+	if callVal.NumArgs() == 0 {
+		return false
+	}
+	// Walk backward through single-block value arguments (bounded by the tiny
+	// wrapper size) to verify at least one caller OpParam flows into the call.
+	visited := make([]bool, fn.NumValues())
+	stack := make([]ssa.ValueID, 0, callVal.NumArgs()+thinWrapperMaxOps)
+	for i := range callVal.NumArgs() {
+		aid := callVal.ArgID(i)
+		if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
+			visited[aid] = true
+			stack = append(stack, aid)
+		}
+	}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		v := fn.Value(id)
+		if v.Op() == goir.OpParam {
+			return true
+		}
+		for i := range v.NumArgs() {
+			aid := v.ArgID(i)
+			if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
+				visited[aid] = true
+				stack = append(stack, aid)
+			}
+		}
+	}
+	return false
+}
+
 // bottomUpFuncOrder returns defined function indices in pkg ordered callees
 // before callers (postorder DFS over intra-package direct call edges) so
-// transitive local inlining completes in a single forward pass.
-func bottomUpFuncOrder(pkg *goir.Package) []int {
+// transitive local inlining completes in a single forward pass, together with
+// the intra-package direct call-site count for each local callee symbol.
+func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 	n := pkg.NumFuncs()
 	idxBySym := make(map[string]int, n)
 	for i := range n {
@@ -109,20 +239,29 @@ func bottomUpFuncOrder(pkg *goir.Package) []int {
 		}
 	}
 	adj := make([][]int, n)
+	localCalls := make(map[string]int, n)
 	for i := range n {
 		f := pkg.FuncAt(i)
 		if !f.IsDefined() {
 			continue
 		}
 		seen := make(map[int]bool)
+		liveBlks := goir.ConstReachableBlocks(f)
 		for bi := range f.NumBlocks() {
+			if !liveBlks[bi] {
+				continue
+			}
 			b := f.BlockAt(bi)
 			for vi := range b.NumValues() {
 				v := b.Value(vi)
 				if v.Op() == goir.OpCall {
-					if targetIdx, ok := idxBySym[v.SymName()]; ok && targetIdx != i && !seen[targetIdx] {
-						seen[targetIdx] = true
-						adj[i] = append(adj[i], targetIdx)
+					sym := v.SymName()
+					if targetIdx, ok := idxBySym[sym]; ok {
+						localCalls[sym]++
+						if targetIdx != i && !seen[targetIdx] {
+							seen[targetIdx] = true
+							adj[i] = append(adj[i], targetIdx)
+						}
 					}
 				}
 			}
@@ -158,7 +297,7 @@ func bottomUpFuncOrder(pkg *goir.Package) []int {
 			stack = stack[:tos]
 		}
 	}
-	return order
+	return order, localCalls
 }
 
 // Run performs single-pass intra- and cross-package inlining (supporting both
@@ -233,7 +372,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return ent.fn, ent.cost, true, ent.eligible
 	}
 
-	budgetForSite := func(callerSym, calleeSym string, loopDepth int) int32 {
+	order, localCallCount := bottomUpFuncOrder(pkg)
+
+	budgetForSite := func(callerSym, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
 		budget := maxCost
 		if loopDepth > 0 {
 			bonus := int32(loopDepth) * loopDepthBonusStep
@@ -249,14 +390,20 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				}
 			}
 		}
+		if isThinWrapperCall && !crossPkg && localCallCount[calleeSym] <= thinWrapperMaxCallSites {
+			wrapperBudget := min(maxCost*thinWrapperBudgetFactor, thinWrapperMaxBudget)
+			if wrapperBudget > budget {
+				budget = wrapperBudget
+			}
+		}
 		return budget
 	}
 
-	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int) bool {
+	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int, crossPkg, isThinWrapperCall bool) bool {
 		if callee.Sym() == caller.Sym() {
 			return false
 		}
-		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth) {
+		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {
 			return false
 		}
 		sig := callee.Sig()
@@ -283,7 +430,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return true
 	}
 
-	order := bottomUpFuncOrder(pkg)
 	for _, fi := range order {
 		caller := pkg.FuncAt(fi)
 		if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
@@ -306,6 +452,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			crossPkg bool
 		}
 		liveBlks := goir.ConstReachableBlocks(caller)
+		wrapperCallID, isThinWrapper := thinWrapperCallTarget(caller, liveBlks)
 		sites := make(map[ssa.ValueID]inlineTarget)
 		estValues := caller.NumValues()
 		for _, bid := range dt.RPO() {
@@ -326,7 +473,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if !ok {
 					continue
 				}
-				if canInlineSite(caller, v, callee, cost, depth) {
+				isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
+				if canInlineSite(caller, v, callee, cost, depth, crossPkg, isWrapperSite) {
 					sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg}
 					estValues += callee.NumValues()
 					if opts.Debug > 0 && opts.DiagWriter != nil {

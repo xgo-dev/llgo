@@ -497,3 +497,142 @@ func TestInlineMemoizesCrossPkgCalleeLookup(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineThinForwardingWrapper(t *testing.T) {
+	p := goir.NewPackage("example.com/wrap", 8, 8)
+	ptrT := p.AddBasicType(goir.TypeUnsafePtr)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+
+	// Build a medium-sized (> DefaultMaxCost=80) intra-package helper.
+	sig2 := p.AddFuncType([]goir.TypeID{ptrT, ptrT, i64}, []goir.TypeID{ptrT, boolT}, directive.CallConvGo, false)
+	fb2 := p.NewFuncBuilder("example.com/wrap.lookupImpl", sig2)
+	b2 := fb2.NewBlock()
+	acc := fb2.Param(2)
+	c1 := b2.AddConstInt(i64, 1)
+	for range 120 {
+		acc = b2.AddOp(goir.OpXor, i64, 0, 0, 0, 0, acc, c1.ID()).ID()
+	}
+	ok := b2.AddOp(goir.OpCmpNE, boolT, 0, 0, 0, 0, acc, c1.ID())
+	b2.Set(goir.Ret(fb2.Param(0), ok.ID()))
+	_ = p.AddFunc(fb2)
+
+	// Thin forwarding wrapper (arbitrary Go symbol name, zero hardcoding):
+	// single block, 1 direct call forwarding params, returns first result.
+	sig1 := p.AddFuncType([]goir.TypeID{ptrT, ptrT, i64}, []goir.TypeID{ptrT}, directive.CallConvGo, false)
+	fb1 := p.NewFuncBuilder("example.com/wrap.PublicLookup", sig1)
+	b1 := fb1.NewBlock()
+	sImpl := p.AddSymbol("example.com/wrap.lookupImpl")
+	res, _ := b1.AddCall(fb1.InitMem(), sImpl, []goir.TypeID{ptrT, boolT}, fb1.Param(0), fb1.Param(1), fb1.Param(2))
+	b1.Set(goir.Ret(res[0].ID()))
+	_ = p.AddFunc(fb1)
+
+	// Non-wrapper caller (>10 non-plumbing ops before calling lookupImpl) must
+	// NOT get the thin-wrapper budget boost under DefaultMaxCost.
+	fbNonWrap := p.NewFuncBuilder("example.com/wrap.HeavyCaller", sig1)
+	bn := fbNonWrap.NewBlock()
+	k := fbNonWrap.Param(2)
+	nc1 := bn.AddConstInt(i64, 1)
+	for range 12 {
+		k = bn.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, k, nc1.ID()).ID()
+	}
+	nRes, _ := bn.AddCall(fbNonWrap.InitMem(), sImpl, []goir.TypeID{ptrT, boolT}, fbNonWrap.Param(0), fbNonWrap.Param(1), k)
+	bn.Set(goir.Ret(nRes[0].ID()))
+	_ = p.AddFunc(fbNonWrap)
+
+	// Non-wrapper caller with local allocation/store must NOT qualify as a thin
+	// forwarding wrapper even when it is the sole caller of its medium callee.
+	fbAllocCallee := p.NewFuncBuilder("example.com/wrap.allocCalleeImpl", sig2)
+	bac := fbAllocCallee.NewBlock()
+	aacc := fbAllocCallee.Param(2)
+	ac1 := bac.AddConstInt(i64, 1)
+	for range 120 {
+		aacc = bac.AddOp(goir.OpXor, i64, 0, 0, 0, 0, aacc, ac1.ID()).ID()
+	}
+	aok := bac.AddOp(goir.OpCmpNE, boolT, 0, 0, 0, 0, aacc, ac1.ID())
+	bac.Set(goir.Ret(fbAllocCallee.Param(0), aok.ID()))
+	_ = p.AddFunc(fbAllocCallee)
+
+	sAllocCallee := p.AddSymbol("example.com/wrap.allocCalleeImpl")
+	fbAllocCaller := p.NewFuncBuilder("example.com/wrap.AllocAndComputeCaller", sig1)
+	ba := fbAllocCaller.NewBlock()
+	loc, m1 := ba.AddMemOp(goir.OpHeapAlloc, fbAllocCaller.InitMem(), 0, 0, i64, []goir.TypeID{ptrT})
+	_, m2 := ba.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, loc[0].ID(), fbAllocCaller.Param(2))
+	aRes, _ := ba.AddCall(m2.ID(), sAllocCallee, []goir.TypeID{ptrT, boolT}, fbAllocCaller.Param(0), fbAllocCaller.Param(1), fbAllocCaller.Param(2))
+	ba.Set(goir.Ret(aRes[0].ID()))
+	_ = p.AddFunc(fbAllocCaller)
+
+	// Shared medium helper called by 3 thin wrappers must stay capped at
+	// DefaultMaxCost to avoid multi-caller code-size bloat.
+	fbShared := p.NewFuncBuilder("example.com/wrap.sharedImpl", sig2)
+	bs := fbShared.NewBlock()
+	sacc := fbShared.Param(2)
+	sc1 := bs.AddConstInt(i64, 1)
+	for range 120 {
+		sacc = bs.AddOp(goir.OpXor, i64, 0, 0, 0, 0, sacc, sc1.ID()).ID()
+	}
+	sok := bs.AddOp(goir.OpCmpNE, boolT, 0, 0, 0, 0, sacc, sc1.ID())
+	bs.Set(goir.Ret(fbShared.Param(0), sok.ID()))
+	_ = p.AddFunc(fbShared)
+
+	sShared := p.AddSymbol("example.com/wrap.sharedImpl")
+	for _, wName := range []string{"example.com/wrap.WrapA", "example.com/wrap.WrapB", "example.com/wrap.WrapC"} {
+		wfb := p.NewFuncBuilder(wName, sig1)
+		wb := wfb.NewBlock()
+		wRes, _ := wb.AddCall(wfb.InitMem(), sShared, []goir.TypeID{ptrT, boolT}, wfb.Param(0), wfb.Param(1), wfb.Param(2))
+		wb.Set(goir.Ret(wRes[0].ID()))
+		_ = p.AddFunc(wfb)
+	}
+	p.Freeze()
+
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{p.Summary()}, [32]byte{1})
+
+	// Must fire in production configuration (MaxCost == DefaultMaxCost, matching
+	// opt.DefaultPasses()) as well as zero-value Options{}.
+	for _, tc := range []struct {
+		name    string
+		maxCost int32
+	}{
+		{"DefaultMaxCost", inline.DefaultMaxCost},
+		{"ZeroOptions", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := p.Derive()
+			if err := inline.Run(work, facts, inline.Options{MaxCost: tc.maxCost}); err != nil {
+				t.Fatalf("inline.Run: %v", err)
+			}
+			if err := work.Verify(); err != nil {
+				t.Fatalf("work.Verify: %v", err)
+			}
+			if strings.Contains(work.Func("example.com/wrap.PublicLookup").String(), "example.com/wrap.lookupImpl") {
+				t.Fatalf("expected thin wrapper PublicLookup to inline lookupImpl under MaxCost=%d:\n%s",
+					tc.maxCost, work.Func("example.com/wrap.PublicLookup").String())
+			}
+			if !strings.Contains(work.Func("example.com/wrap.HeavyCaller").String(), "example.com/wrap.lookupImpl") {
+				t.Fatalf("non-wrapper HeavyCaller must NOT inline 120-cost lookupImpl under MaxCost=%d:\n%s",
+					tc.maxCost, work.Func("example.com/wrap.HeavyCaller").String())
+			}
+			if !strings.Contains(work.Func("example.com/wrap.AllocAndComputeCaller").String(), "example.com/wrap.allocCalleeImpl") {
+				t.Fatalf("allocating caller must NOT qualify as thin forwarding wrapper under MaxCost=%d:\n%s",
+					tc.maxCost, work.Func("example.com/wrap.AllocAndComputeCaller").String())
+			}
+			if !strings.Contains(work.Func("example.com/wrap.WrapA").String(), "example.com/wrap.sharedImpl") {
+				t.Fatalf("multi-caller (>2) sharedImpl must NOT be duplicated across thin wrappers:\n%s",
+					work.Func("example.com/wrap.WrapA").String())
+			}
+		})
+	}
+
+	// Very tight explicit MaxCost scales the wrapper budget (4*15=60 < 120).
+	tight := p.Derive()
+	if err := inline.Run(tight, facts, inline.Options{MaxCost: 4}); err != nil {
+		t.Fatalf("inline.Run tight: %v", err)
+	}
+	if err := tight.Verify(); err != nil {
+		t.Fatalf("tight.Verify: %v", err)
+	}
+	if !strings.Contains(tight.Func("example.com/wrap.PublicLookup").String(), "example.com/wrap.lookupImpl") {
+		t.Fatalf("tight MaxCost=4 must prevent inlining 120-cost lookupImpl:\n%s",
+			tight.Func("example.com/wrap.PublicLookup").String())
+	}
+}

@@ -94,6 +94,14 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 		rt.isELF = true
 	}
 
+	if rt.cpu == "" && rt.isMachO &&
+		(strings.HasPrefix(lt, "arm64-") || strings.HasPrefix(lt, "aarch64-")) &&
+		(strings.Contains(lt, "macosx") || strings.Contains(lt, "darwin")) {
+		// Every Apple Silicon macOS host implements at least Apple M1; matching
+		// clang's default arm64-apple-macosx CPU enables M1 scheduling and ISA.
+		rt.cpu = "apple-m1"
+	}
+
 	rt.isBigEndian = strings.HasPrefix(rt.dataLayout, "E-")
 	// The emitter lowers EH using Itanium landingpad/resume instructions rather
 	// than WinEH funclet pads (catchswitch/cleanuppad). Pairing landingpad with

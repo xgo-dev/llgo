@@ -25,6 +25,36 @@ func (fl *funcLowerer) lowerTypeAssert(x *ast.TypeAssertExpr, commaOK bool) []in
 // Call, Conversion, and Builtin Lowering
 // ---------------------------------------------------------------------------
 
+// lowerExplicitConvert lowers an explicit Go type conversion T(arg). For
+// floating-point targets (float32/float64 and named float types), Go 1.20+
+// forbids fusing operations across an explicit conversion boundary. When arg
+// already has the same float kind and emitAssignConvert would elide the
+// conversion, emit an explicit same-type OpConvert so Stage 6 inserts an
+// llvm.arithmetic.fence barrier.
+func (fl *funcLowerer) lowerExplicitConvert(arg ast.Expr, dstType gotypes.Type, pos token.Pos) int {
+	arg = ast.Unparen(arg)
+	dstType = fl.substType(dstType)
+	if tv, ok := fl.b.info.Types[arg]; ok && tv.Value != nil {
+		return fl.lowerExprAs(arg, dstType)
+	}
+	val := fl.lowerExprAs(arg, dstType)
+	dstTID := fl.b.types.lower(dstType)
+	dk := fl.b.pkg.Type(dstTID).Kind()
+	if dk == TypeFloat32 || dk == TypeFloat64 {
+		if fl.vals[val].op != OpConvert || fl.vals[val].typeID != dstTID {
+			return fl.emit(irVal{
+				op:      OpConvert,
+				typeID:  dstTID,
+				auxType: dstTID,
+				args:    []int{val},
+				pos:     pos,
+				slotID:  -1,
+			})
+		}
+	}
+	return val
+}
+
 func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	funExpr := ast.Unparen(call.Fun)
 
@@ -32,7 +62,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	if ftv, ok := fl.b.info.Types[funExpr]; ok && ftv.IsType() {
 		dstT := fl.substType(ftv.Type)
 		if len(call.Args) == 1 {
-			return []int{fl.lowerExprAs(call.Args[0], dstT)}
+			return []int{fl.lowerExplicitConvert(call.Args[0], dstT, call.Pos())}
 		}
 		return []int{fl.emitZeroValue(fl.b.types.lower(dstT))}
 	}

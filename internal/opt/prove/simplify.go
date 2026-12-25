@@ -12,6 +12,7 @@ type indVarFact struct {
 	iv        ssa.ValueID
 	hasMin    bool
 	minVal    int64
+	initVals  []ssa.ValueID // deferred outside-loop inits resolved from dominating facts
 	hasMaxRel bool
 	maxRelVal ssa.ValueID // iv < maxRelVal
 }
@@ -82,16 +83,20 @@ func findLoopIndVars(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop) map[ssa.B
 						allKnown = false
 					}
 				}
-				if !allKnown {
-					continue
-				}
 				// Verify every latch is guarded against signed overflow on iv + step.
 				if latchesGuardedAscending(fn, dt, L, vid, step) {
-					result[L.Header] = append(result[L.Header], indVarFact{
-						iv:     vid,
-						hasMin: true,
-						minVal: minInit,
-					})
+					if allKnown {
+						result[L.Header] = append(result[L.Header], indVarFact{
+							iv:     vid,
+							hasMin: true,
+							minVal: minInit,
+						})
+					} else {
+						result[L.Header] = append(result[L.Header], indVarFact{
+							iv:       vid,
+							initVals: initVals,
+						})
+					}
 				}
 			} else {
 				// Descending IV (step == -1): e.g., `for i := n - 1; i >= 0; i--`.

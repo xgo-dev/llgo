@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Extended instruction flags occupying bits [8..14] (strictly above FlagVolatile..FlagInlined
+// Extended instruction flags occupying bits [8..15] (strictly above FlagVolatile..FlagInlined
 // in bits [0..7] and strictly below the [16..23] explicit alignment field).
 // Shared between Stage 6 (internal/lower) and Stage 7 backends (internal/backend/llvm).
 const (
@@ -16,6 +16,7 @@ const (
 	FlagWeakCmpXchg                           // Weak atomic cmpxchg (bit 12)
 	FlagCleanup                               // Landingpad cleanup clause only (no catch-all) (bit 13)
 	FlagTypedGEP                              // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP (bit 14)
+	FlagContract                              // Allow IEEE-754 FP contraction (FMA) per Go 1.20+ spec (bit 15)
 )
 
 const (
@@ -223,6 +224,7 @@ const (
 	HWUSubOverflow
 	HWSMulOverflow
 	HWUMulOverflow
+	HWUMulFull
 )
 
 // SIMDOp encodes fixed-vector operations carried in OpSIMD.AuxInt.

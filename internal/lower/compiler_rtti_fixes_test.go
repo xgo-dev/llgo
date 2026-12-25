@@ -138,7 +138,7 @@ func IndexZeroSized(s []struct{}, i int) struct{} {
 	if err != nil {
 		t.Fatalf("llvm.EmitIR: %v", err)
 	}
-	if !strings.Contains(ir, "getelementptr i32, ptr") {
+	if !strings.Contains(ir, "getelementptr inbounds i32, ptr") && !strings.Contains(ir, "getelementptr i32, ptr") {
 		t.Fatalf("expected 4-byte stride GEP (i32) in LLVM IR for [][2]uint16")
 	}
 }

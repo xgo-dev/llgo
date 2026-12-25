@@ -113,11 +113,55 @@ func (e *Emitter) emitUnaryF64Intrinsic(v goir.Value, llvmSym string) bool {
 	return true
 }
 
+func (e *Emitter) emitUMulFull(v goir.Value, bits int) bool {
+	if v.NumArgs() != 2 || !v.Type().IsTuple() {
+		return false
+	}
+	resTypes := e.DataResultType(v)
+	if len(resTypes) != 2 {
+		return false
+	}
+	ty, _, ok := e.intTypeForBits(bits)
+	if !ok {
+		return false
+	}
+	x := e.GetVal(v.ArgID(0))
+	y := e.GetVal(v.ArgID(1))
+	if e.LIRFn.Value(x).TypeID != ty || e.LIRFn.Value(y).TypeID != ty {
+		return false
+	}
+	if bits == 32 {
+		x64 := e.LIRFn.AddValue(e.CurBlk, lir.OpZExt, e.I64T, 0, "", x)
+		y64 := e.LIRFn.AddValue(e.CurBlk, lir.OpZExt, e.I64T, 0, "", y)
+		prod := e.LIRFn.AddValue(e.CurBlk, lir.OpIMul, e.I64T, 0, "", x64, y64)
+		sh32 := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I64T, 32, "")
+		hi64 := e.LIRFn.AddValue(e.CurBlk, lir.OpLShr, e.I64T, 0, "", prod, sh32)
+		hi := e.LIRFn.AddValue(e.CurBlk, lir.OpTrunc, e.I32T, 0, "", hi64)
+		lo := e.LIRFn.AddValue(e.CurBlk, lir.OpTrunc, e.I32T, 0, "", prod)
+		e.BindTuple(v, []ssa.ValueID{hi, lo})
+		return true
+	}
+	if bits == 64 {
+		pairT := e.U64Pair()
+		pair := e.LIRFn.AddValue(e.CurBlk, lir.OpHWIntrinsic, pairT, int64(lir.HWUMulFull), "", x, y)
+		hi := e.LIRFn.AddValue(e.CurBlk, lir.OpSelectN, e.I64T, 0, "", pair)
+		lo := e.LIRFn.AddValue(e.CurBlk, lir.OpSelectN, e.I64T, 1, "", pair)
+		e.BindTuple(v, []ssa.ValueID{hi, lo})
+		return true
+	}
+	return false
+}
+
 // TryLowerStdIntrinsic lowers hot math, math/bits, and internal/runtime/sys
 // calls directly to portable target-baseline LLVM hardware intrinsics.
 func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 	if e.GoFnSym == sym {
 		return false
+	}
+	if e.PkgPath == "internal/runtime/maps" {
+		if e.tryLowerMapsAESIntrinsic(v, sym) {
+			return true
+		}
 	}
 	wordBits := int(e.WordSize * 8)
 
@@ -268,6 +312,14 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 		return e.emitRotateLeft(v, 16)
 	case "math/bits.RotateLeft8":
 		return e.emitRotateLeft(v, 8)
+
+	// Widening unsigned multiply intrinsics (hi, lo = x * y).
+	case "math/bits.Mul":
+		return e.emitUMulFull(v, wordBits)
+	case "math/bits.Mul64":
+		return e.emitUMulFull(v, 64)
+	case "math/bits.Mul32":
+		return e.emitUMulFull(v, 32)
 	}
 	return false
 }

@@ -182,5 +182,112 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	if fl.hasBlockingC && fl.pl.opts.GCCaps.NeedsShadowRoots {
 		fl.exRootSlot = allocSlot(fl.tl.shadowHeaderSize()+fl.tl.wordSize, "ex_root_slot")
 	}
+	fl.computeNoInBounds(rpo)
 	return nil
+}
+
+// canMarkInBounds reports whether a GEP derived from goVal may soundly carry
+// LLVM `inbounds`. Values derived from OpConvert int->ptr (uintptr round-trip)
+// or OpPtrAdd (unsafe.Add, which may produce negative or out-of-object offsets)
+// return false. Globals and string constants are emitted with their exact size
+// or as unsized `external global [0 x i8]` across modules/shards, so bounds-
+// checked Go accesses on them remain safe for `inbounds`.
+func (fl *funcLowerer) canMarkInBounds(goVal ssa.ValueID) bool {
+	if fl.goNoInBounds == nil || int(goVal) < 0 || int(goVal) >= len(fl.goNoInBounds) {
+		return true
+	}
+	return !fl.goNoInBounds[goVal]
+}
+
+func (fl *funcLowerer) computeNoInBounds(rpo []ssa.BlockID) {
+	nVals := fl.goFn.NumValues()
+	if nVals == 0 {
+		return
+	}
+	var tainted []bool
+	mark := func(id ssa.ValueID) bool {
+		if tainted == nil {
+			tainted = make([]bool, nVals)
+		}
+		if tainted[id] {
+			return false
+		}
+		tainted[id] = true
+		return true
+	}
+	// Seed values whose pointer provenance cannot safely support LLVM inbounds.
+	for _, bid := range rpo {
+		gb := fl.goFn.BlockAt(int(bid))
+		for vi := range gb.NumValues() {
+			v := gb.Value(vi)
+			switch v.Op() {
+			case goir.OpPtrAdd:
+				mark(v.ID())
+			case goir.OpConvert:
+				if v.NumArgs() >= 1 {
+					sk := v.Arg(0).Type().Kind()
+					dk := v.Type().Kind()
+					if isIntTypeKind(sk) && (dk == goir.TypePointer || dk == goir.TypeUnsafePtr) {
+						mark(v.ID())
+					}
+				}
+			}
+		}
+	}
+	if tainted == nil {
+		return
+	}
+	// Propagate taint through pointer/slice/string-carrying SSA ops to a fixed point.
+	changed := true
+	for changed {
+		changed = false
+		for _, bid := range rpo {
+			gb := fl.goFn.BlockAt(int(bid))
+			for vi := range gb.NumValues() {
+				v := gb.Value(vi)
+				if tainted[v.ID()] {
+					continue
+				}
+				switch v.Op() {
+				case goir.OpPhi:
+					for ai := range v.NumArgs() {
+						if tainted[v.ArgID(ai)] {
+							changed = mark(v.ID()) || changed
+							break
+						}
+					}
+				case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpSliceSub,
+					goir.OpSlicePtr, goir.OpStringPtr, goir.OpSelectN:
+					if v.NumArgs() >= 1 && tainted[v.ArgID(0)] {
+						changed = mark(v.ID()) || changed
+					}
+				case goir.OpSliceMake:
+					if v.NumArgs() == 3 && tainted[v.ArgID(0)] {
+						changed = mark(v.ID()) || changed
+					}
+				case goir.OpSliceAppend:
+					if v.NumArgs() >= 1 && tainted[v.ArgID(0)] {
+						changed = mark(v.ID()) || changed
+					}
+				case goir.OpConvert:
+					if v.NumArgs() >= 1 && tainted[v.ArgID(0)] {
+						sk := v.Arg(0).Type().Kind()
+						dk := v.Type().Kind()
+						if (sk == goir.TypePointer || sk == goir.TypeUnsafePtr || sk == goir.TypeSlice || sk == goir.TypeString) &&
+							(dk == goir.TypePointer || dk == goir.TypeUnsafePtr || dk == goir.TypeSlice || dk == goir.TypeString) {
+							changed = mark(v.ID()) || changed
+						}
+					}
+				case goir.OpIntrinsic:
+					switch v.SymName() {
+					case "unsafe.Slice", "unsafe.String":
+						if v.NumArgs() >= 1 && tainted[v.ArgID(0)] {
+							changed = mark(v.ID()) || changed
+						}
+					}
+				}
+			}
+		}
+	}
+	fl.goNoInBounds = tainted
 }

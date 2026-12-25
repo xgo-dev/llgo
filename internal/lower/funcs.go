@@ -234,6 +234,8 @@ type funcLowerer struct {
 	nextGoWrap    int
 	blockTLS      map[ssa.BlockID]ssa.ValueID
 	uintptrBaseOf map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+	goUseCounts   []int                       // Lazy per-value use counts for single-use FMA contraction
+	goNoInBounds  []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
 
 	// Defer / EH state
 	hasDefer        bool
@@ -283,6 +285,13 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.Section() != "" {
 		spec.Section = lir.SectionAttr{Kind: 3, Name: fn.Section()}
+	}
+	if fn.IsDecl() {
+		if attr, ok := runtimeDeclAttrs(fn.Sym(), pl.opts.Target); ok {
+			spec.Attr = attr
+		}
+	} else if isReadOnlyNoUnwindSym(fn.Sym()) {
+		spec.Attr |= lir.AttrReadOnly | lir.AttrNoUnwind
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
@@ -556,29 +565,6 @@ func (fl *funcLowerer) emitTLSLoad(blk ssa.BlockID) ssa.ValueID {
 	fl.blockTLS[blk] = id
 	fl.meta.tlsCalls = append(fl.meta.tlsCalls, id)
 	return id
-}
-
-func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
-	return targetlower.Emitter{
-		Target:         fl.pl.opts.Target,
-		WordSize:       fl.tl.wordSize,
-		GoFnSym:        fl.goFn.Sym(),
-		LIRFn:          fl.lirFn,
-		CurBlk:         fl.curBlk,
-		I1T:            fl.tl.i1T,
-		I8T:            fl.tl.i8T,
-		I16T:           fl.tl.i16T,
-		I32T:           fl.tl.i32T,
-		I64T:           fl.tl.i64T,
-		WordT:          fl.tl.wordT,
-		F32T:           fl.tl.f32T,
-		F64T:           fl.tl.f64T,
-		GetVal:         fl.getVal,
-		Bind:           fl.bindSingleOrTuple,
-		CoerceToWord:   fl.coerceToWord,
-		DataResultType: fl.dataResultTypes,
-		LowerSSAType:   fl.tl.lowerSSAType,
-	}
 }
 
 func (fl *funcLowerer) getVal(goID ssa.ValueID) ssa.ValueID {

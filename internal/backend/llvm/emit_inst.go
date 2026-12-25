@@ -417,6 +417,9 @@ func (e *emitter) emitBinOp(fs *funcState, v *lir.Value, mnem string) error {
 	e.out.WriteString(fs.valExpr[int(v.ID)])
 	e.out.WriteString(" = ")
 	e.out.WriteString(mnem)
+	if v.Flags&FlagContract != 0 && (v.Op == lir.OpFAdd || v.Op == lir.OpFSub || v.Op == lir.OpFMul) {
+		e.out.WriteString(" contract")
+	}
 	e.out.WriteByte(' ')
 	e.out.WriteString(tyStr)
 	e.out.WriteByte(' ')
