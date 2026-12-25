@@ -1,6 +1,7 @@
 package llvm
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -76,21 +77,27 @@ func TestEmitTLSSymAddrUsesThreadLocalAddressIntrinsic(t *testing.T) {
 		}
 	}
 
-	// Verify real LLVM compilation succeeds on host target.
+	// Verify real LLVM object compilation succeeds when clang >= 16 is available.
 	b, err := New(Config{})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
 	defer b.Close()
-	hostSpec, err := target.Resolve("darwin", "arm64", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := b.CompileCGU(cgu, backend.Options{Target: hostSpec, OptLevel: backend.OptO2, EmitObject: true})
-	if err != nil {
-		t.Fatalf("CompileCGU: %v", err)
-	}
-	if len(res.Object) == 0 {
-		t.Fatal("CompileCGU returned empty object")
+	if b.ClangPath() != "" && (b.ClangMajorVersion() == 0 || b.ClangMajorVersion() >= 16) {
+		hostGOOS, hostGOARCH := runtime.GOOS, runtime.GOARCH
+		if ^uintptr(0)>>63 == 0 {
+			hostGOOS, hostGOARCH = "linux", "amd64"
+		}
+		hostSpec, err := target.Resolve(hostGOOS, hostGOARCH, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := b.CompileCGU(cgu, backend.Options{Target: hostSpec, OptLevel: backend.OptO2, EmitObject: true})
+		if err != nil {
+			t.Fatalf("CompileCGU: %v", err)
+		}
+		if len(res.Object) == 0 {
+			t.Fatal("CompileCGU returned empty object")
+		}
 	}
 }
