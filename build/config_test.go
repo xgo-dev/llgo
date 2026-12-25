@@ -2,7 +2,10 @@ package build
 
 import (
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/target"
 )
 
 func TestCRTModeParsingAndStrings(t *testing.T) {
@@ -86,5 +89,35 @@ func TestParseWindowsCRT(t *testing.T) {
 		if _, err := ParseWindowsCRT(bad); err == nil {
 			t.Errorf("ParseWindowsCRT(%q): expected error, got nil", bad)
 		}
+	}
+}
+
+func TestExecDriverRejectsUnsupportedCRTOptions(t *testing.T) {
+	drv := ExecDriver("llgo")
+	for _, tc := range []struct {
+		name       string
+		cfg        Config
+		wantSubstr string
+	}{
+		{"crt_system", Config{CRTMode: CRTSystem}, "Config.CRTMode"},
+		{"crt_none", Config{CRTMode: CRTNone}, "Config.CRTMode"},
+		{"crt_host_owned", Config{CRTMode: CRTHostOwned}, "Config.CRTMode"},
+		{"windows_crt_static", Config{WindowsCRT: WindowsCRTStatic}, "Config.WindowsCRT"},
+		{"windows_crt_dynamic", Config{WindowsCRT: "/MD"}, "Config.WindowsCRT"},
+		{"target_crt_mode", Config{Target: &target.Spec{CRTMode: "none"}}, "Target.CRTMode"},
+		{"target_windows_crt", Config{Target: &target.Spec{WindowsCRT: "dynamic"}}, "Target.WindowsCRT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := drv.Build(t.Context(), tc.cfg, "."); err == nil {
+				t.Fatalf("ExecDriver.Build(%s): expected fail-closed error, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("ExecDriver.Build(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+			}
+			if _, err := drv.Test(t.Context(), tc.cfg, "."); err == nil {
+				t.Fatalf("ExecDriver.Test(%s): expected fail-closed error, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("ExecDriver.Test(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+			}
+		})
 	}
 }
