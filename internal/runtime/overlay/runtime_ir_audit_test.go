@@ -316,7 +316,9 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 	t.Helper()
 	for _, name := range []string{
 		"rtInitMainThread", "rtAttachForeignM", "rtWorkerEntry",
-		"gcSTWPark", "gcAllocObjectSlow", "(*rtMutex).lockSlow",
+		"gcSTWPark", "gcAllocObjectSlow", "gcAllocSmallRefill",
+		"gcAcquireSmallSpan", "gcFreeDetachedSpansUnlocked",
+		"gcScavengeDetachedSpansUnlocked", "(*rtMutex).lockSlow",
 		"pRunqPutSlow", "rtStepGRunInitial", "rtStepGResume",
 	} {
 		info, ok := idx.byName[name]

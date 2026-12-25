@@ -28,6 +28,9 @@ func gcSTWCheck() {}
 func gcSTWPark() {}
 
 //go:nosplit
+func gcFlushAndReleaseMCache(mp *mState) { _ = mp }
+
+//go:nosplit
 func gcSizeToClass(size uintptr) int {
 	_ = size
 	return 0

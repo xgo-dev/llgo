@@ -363,8 +363,7 @@ func debugReadGCStats(pauses *[]uint64) {
 func debugFreeOSMemory() {
 	rtRunGC()
 	if gcIsNativeOS() {
-		gcDrainNativeIdleSpans()
-		gcFreeDeadSpans()
+		gcScavengeAllIdleUnlocked()
 	}
 }
 

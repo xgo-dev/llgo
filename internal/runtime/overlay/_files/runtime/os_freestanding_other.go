@@ -36,6 +36,9 @@ func osAllocChunkSize() uintptr { return 1 << 16 }
 func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
 //go:nosplit
+func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
+
+//go:nosplit
 func osNanotime() int64 { return 0 }
 
 //go:nosplit

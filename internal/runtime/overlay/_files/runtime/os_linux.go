@@ -8,10 +8,11 @@ import "unsafe"
 // (zero glibc/musl dependency, zero C.* calls).
 
 const (
-	linuxProtRead  = 1
-	linuxProtWrite = 2
-	linuxMapPriv   = 0x02
-	linuxMapAnon   = 0x20
+	linuxProtRead     = 1
+	linuxProtWrite    = 2
+	linuxMapPriv      = 0x02
+	linuxMapAnon      = 0x20
+	linuxMadvDontNeed = 4
 
 	linuxClockRealtime  = 0
 	linuxClockMonotonic = 1
@@ -76,6 +77,13 @@ func osAllocChunkSize() uintptr { return 1 << 20 }
 func osFreePages(p unsafe.Pointer, size uintptr) {
 	if p != nil && size > 0 {
 		rawSyscall5(sysNrMunmap, uintptr(p), size, 0, 0, 0)
+	}
+}
+
+//go:nosplit
+func osScavengePages(p unsafe.Pointer, size uintptr) {
+	if p != nil && size > 0 {
+		rawSyscall5(sysNrMadvise, uintptr(p), size, linuxMadvDontNeed, 0, 0)
 	}
 }
 

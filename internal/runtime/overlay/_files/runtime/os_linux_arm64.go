@@ -20,6 +20,7 @@ const (
 	sysNrMunmap           uintptr = 215
 	sysNrClone            uintptr = 220
 	sysNrMmap             uintptr = 222
+	sysNrMadvise          uintptr = 233
 	sysNrGetrandom        uintptr = 278
 )
 

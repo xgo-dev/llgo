@@ -68,6 +68,9 @@ func osAllocChunkSize() uintptr { return wasiPageSize }
 func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
 //go:nosplit
+func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
+
+//go:nosplit
 func osNanotime() int64 {
 	var t uint64
 	wasiClockTimeGet(1, 1, &t)

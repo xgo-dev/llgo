@@ -303,13 +303,20 @@ func ReadMemStats(m *MemStats) {
 	rtReadGCStats(&live, &totalAlloc, &cycles, &freed)
 	rtReadGCExtraStats(&osHeap, nil, nil, &nextT)
 	rtReadCFrameStats(nil, nil, nil, &cframeOS)
-	var totalAllocs uint64
+	var totalAllocs, unusedObjs uint64
 	gcHeapLock.lock()
 	totalAllocs = rtAtomicLoad64(&gcTotalAllocs)
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		totalAllocs += mp.localAllocs
+		_, uo := gcEstimateUnusedTLAB(mp)
+		unusedObjs += uo
 	}
 	gcHeapLock.unlock()
+	if totalAllocs >= unusedObjs {
+		totalAllocs -= unusedObjs
+	} else {
+		totalAllocs = 0
+	}
 	m.Alloc = live
 	m.TotalAlloc = totalAlloc
 	m.HeapAlloc = live
