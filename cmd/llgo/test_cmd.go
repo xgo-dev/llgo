@@ -33,8 +33,9 @@ type testCLIFlags struct {
 }
 
 type testCLIExtras struct {
-	metrics   bool
-	printCmds bool
+	compilerMode compilerMode
+	metrics      bool
+	printCmds    bool
 }
 
 func (f *testCLIFlags) bind(fs *flag.FlagSet) {
@@ -195,8 +196,9 @@ func parseTestCLIArgs(args []string, wd string, errOut io.Writer) (build.Config,
 		Args:        binArgs,
 	}
 	extras := testCLIExtras{
-		metrics:   fl.metrics,
-		printCmds: fl.printCmds,
+		compilerMode: fl.build.compilerMode,
+		metrics:      fl.metrics,
+		printCmds:    fl.printCmds,
 	}
 	return cfg, patterns, extras, nil
 }
@@ -217,7 +219,7 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 	cfg.Test.Stdout = stdout
 	cfg.Test.Stderr = stderr
 
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForCLI(cfg.CacheDir, extras.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo test: %v\n", err)
 		return 1

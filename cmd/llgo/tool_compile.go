@@ -73,6 +73,8 @@ type toolCompileFlags struct {
 	noColumns       bool
 	showRawFilename bool
 	output          string
+	emit            string
+	compilerMode    compilerMode
 	pkgPath         string
 	includeDirs     multiStringFlag
 	localImportDir  string
@@ -151,7 +153,9 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.unlimitedErrs, "e", false, "no limit on number of errors reported")
 	fs.BoolVar(&f.noColumns, "C", false, "disable printing of columns in error messages")
 	fs.BoolVar(&f.showRawFilename, "L", false, "also show actual file names for //line positions")
-	fs.StringVar(&f.output, "o", "", "write export/object output to file")
+	fs.StringVar(&f.output, "o", "", "write L1 export data or the requested artifact to file")
+	f.compilerMode.bind(fs)
+	fs.StringVar(&f.emit, "emit", "", "export for L1 data or package for frozen GoIR (requires -p, -o and explicit -importcfg for dependencies)")
 	fs.StringVar(&f.pkgPath, "p", "", "set expected package import path")
 	fs.Var(&f.includeDirs, "I", "add directory to import search path")
 	fs.StringVar(&f.localImportDir, "D", "", "set relative path for local imports")
@@ -235,7 +239,7 @@ func runTool(args []string, stdout, stderr io.Writer) int {
 	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
 		fmt.Fprintln(stdout, "available tools:")
-		fmt.Fprintln(stdout, "  compile  parse, typecheck, and emit LLGo export data for Go source files")
+		fmt.Fprintln(stdout, "  compile  parse, typecheck, and emit LLGo export data or a GoIR package")
 		return 0
 	case "compile":
 		return runToolCompile(args[1:], stdout, stderr)
@@ -246,6 +250,9 @@ func runTool(args []string, stdout, stderr io.Writer) int {
 }
 
 func runToolCompile(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == "-action" {
+		return serveCompilerAction(stderr)
+	}
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl toolCompileFlags
@@ -262,6 +269,19 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 	}
 	if fl.disableInline < 0 || fl.disableInline > 1 {
 		fmt.Fprintf(stderr, "llgo tool compile: invalid -l value %d: only 0 and 1 are supported\n", fl.disableInline)
+		return 2
+	}
+
+	if fl.emit != "" && fl.emit != "package" && fl.emit != "export" {
+		fmt.Fprintf(stderr, "llgo tool compile: unsupported -emit=%s\n", fl.emit)
+		return 2
+	}
+	if fl.compilerMode == modeExec && fl.emit == "" {
+		fmt.Fprintln(stderr, "llgo tool compile: -compiler-mode=exec requires -emit=package or -emit=export")
+		return 2
+	}
+	if fl.emit != "" && (fl.embedcfg != "" || fl.symabis != "" || fl.pack) {
+		fmt.Fprintf(stderr, "llgo tool compile: -emit=%s does not support -embedcfg, -symabis or -pack\n", fl.emit)
 		return 2
 	}
 
@@ -287,11 +307,21 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	client, err := fl.compilerMode.client()
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
+		return 1
+	}
+	if client != nil {
+		defer client.Close()
+	}
 	res, err := dag.ToolCompile(context.Background(), dag.ToolCompileOptions{
+		Compiler:        client,
 		Dir:             wd,
 		Files:           files,
 		PkgPath:         fl.pkgPath,
 		OutputPath:      fl.output,
+		Emit:            fl.emit,
 		IncludeDirs:     []string(fl.includeDirs),
 		LocalImportDir:  fl.localImportDir,
 		ImportCfg:       fl.importCfg,

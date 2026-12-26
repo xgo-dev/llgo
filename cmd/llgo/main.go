@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
@@ -26,6 +27,9 @@ func main() {
 func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 	if m == nil {
 		return
+	}
+	if stats := m.CompilerStats; stats != nil {
+		fmt.Fprintf(w, "llgo: compiler_execs=%d compiler_sent=%d compiler_received=%d compiler_start=%s\n", stats.Processes.Load(), stats.BytesSent.Load(), stats.BytesReceived.Load(), time.Duration(stats.StartNanos.Load()))
 	}
 	d := m.StageDurations
 	fmt.Fprintf(
@@ -129,7 +133,7 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
+func newDriverForCLI(cacheDir string, mode compilerMode) (*dag.Driver, error) {
 	effCacheDir := strings.TrimSpace(cacheDir)
 	if effCacheDir == "" {
 		effCacheDir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
@@ -145,12 +149,21 @@ func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	client, err := mode.client()
+	if err != nil {
+		_ = be.Close()
+		return nil, err
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
+		Compiler:  client,
 		Backend:   be,
 		CacheDir:  effCacheDir,
 		ClangPath: be.ClangPath(),
 	})
 	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
 		_ = be.Close()
 		return nil, err
 	}
@@ -350,7 +363,7 @@ func runBuild(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -430,7 +443,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	cfg.OutputPath = binPath
 
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -485,7 +498,7 @@ func runIR(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
