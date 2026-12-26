@@ -104,6 +104,9 @@ func GOMAXPROCS(n int) int {
 		}
 		if rtMultiM != 0 {
 			rtWakeAllWorkers()
+			if n == 1 {
+				rtWakeMainM()
+			}
 		}
 	}
 	return prev

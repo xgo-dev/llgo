@@ -2,10 +2,15 @@ package dag
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/xgo-dev/llgo/target"
 )
 
 func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
@@ -343,4 +348,144 @@ func joinDiagMessages(ds []ToolCompileDiagnostic) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	// 1. Relative cycle: a -> ../b -> ../a, plus module root cycle: root -> sub -> root.
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aFile := filepath.Join(dirA, "a.go")
+	if err := os.WriteFile(aFile, []byte("package a\nimport _ \"../b\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "b.go"), []byte("package b\nimport _ \"../a\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dirA, Files: []string{aFile}, CacheDir: cacheDir})
+	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "import cycle not allowed") {
+		t.Fatalf("expected relative import cycle diagnostic, got res=%+v err=%v", res, err)
+	}
+
+	ws, sub := filepath.Join(root, "ws"), filepath.Join(root, "ws", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/cyc\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootFile := filepath.Join(ws, "root.go")
+	if err := os.WriteFile(rootFile, []byte("package root\nimport _ \"example.com/cyc/sub\"\nconst RootVal = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "sub.go"), []byte("package sub\nimport _ \"example.com/cyc\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: ws, Files: []string{rootFile}, PkgPath: "example.com/cyc", CacheDir: cacheDir})
+	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "import cycle not allowed") {
+		t.Fatalf("expected root import cycle diagnostic, got res=%+v err=%v", res, err)
+	}
+
+	// 2. LocalImportDir (-D) precedence over source dir.
+	srcDir, altDir := filepath.Join(root, "src"), filepath.Join(root, "alt")
+	for _, d := range []string{filepath.Join(srcDir, "dep"), filepath.Join(altDir, "dep")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "dep", "dep.go"), []byte("package dep\nconst FromSrc = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(altDir, "dep", "dep.go"), []byte("package dep\nconst FromAlt = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainFile := filepath.Join(srcDir, "main.go")
+	if err := os.WriteFile(mainFile, []byte("package main\nimport \"./dep\"\nvar _ = dep.FromAlt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = ToolCompile(context.Background(), ToolCompileOptions{
+		Dir: srcDir, LocalImportDir: altDir, Files: []string{mainFile}, CacheDir: cacheDir,
+	}); err != nil || res.Failed {
+		t.Fatalf("expected -D (%s) to win over srcDir (%s), got res=%+v err=%v", altDir, srcDir, res, err)
+	}
+
+	// 3. Per-arch MaxWidth table, 386 2GiB/4GiB boundary, and exponential DAG memoization.
+	if archMaxWidth(&target.Spec{GOARCH: "amd64"}) != 1<<50 ||
+		archMaxWidth(&target.Spec{GOARCH: "wasm"}) != 1<<50 ||
+		archMaxWidth(&target.Spec{GOARCH: "386"}) != (1<<32)-1 ||
+		archMaxWidth(&target.Spec{GOARCH: "mips"}) != (1<<31)-1 ||
+		archMaxWidth(nil) != 1<<50 {
+		t.Fatal("archMaxWidth table mismatch")
+	}
+	ok2GiB := filepath.Join(root, "ok2gib.go")
+	bad4GiB := filepath.Join(root, "bad4gib.go")
+	if err := os.WriteFile(ok2GiB, []byte("package p\ntype A [1 << 30][2]byte\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad4GiB, []byte("package p\ntype A [1 << 30][4]byte\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{ok2GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || res.Failed {
+		t.Fatalf("expected [1<<30][2]byte to pass on 386, got res=%+v err=%v", res, err)
+	}
+	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{bad4GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "larger than address space") {
+		t.Fatalf("expected [1<<30][4]byte to fail on 386, got res=%+v err=%v", res, err)
+	}
+	var dagSrc strings.Builder
+	dagSrc.WriteString("package p\ntype T0 = struct { x byte }\n")
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&dagSrc, "type T%d = struct { a, b T%d }\n", i, i-1)
+	}
+	dagSrc.WriteString("var c chan T40\n")
+	dagFile := filepath.Join(root, "dag40.go")
+	if err := os.WriteFile(dagFile, []byte(dagSrc.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{dagFile}, GOOS: "linux", GOARCH: "amd64", CacheDir: cacheDir})
+	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "channel element type too large") {
+		t.Fatalf("expected chan T40 too large, got res=%+v err=%v", res, err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("DAG type size check took too long (%v), missing memoization", time.Since(start))
+	}
+
+	// 4. Valid //go:uintptrkeepalive forms (bodyless, uintptrescapes, detached, nosplit).
+	kaFile := filepath.Join(root, "keepalive.go")
+	kaSrc := "package p\n//go:uintptrkeepalive\nfunc extKA(uintptr)\n//go:uintptrkeepalive\n//go:uintptrescapes\nfunc escKA(uintptr) {}\n//go:uintptrkeepalive\n\nfunc detKA(uintptr) {}\n//go:uintptrkeepalive\n//go:nosplit\nfunc nsKA(uintptr) {}\n"
+	if err := os.WriteFile(kaFile, []byte(kaSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{kaFile}, Std: true, CacheDir: cacheDir}); err != nil || res.Failed {
+		t.Fatalf("expected valid uintptrkeepalive cases to pass, got res=%+v err=%v", res, err)
+	}
+
+	// 5. Cache hardening (symlink rejection + 0700) and cache-key separation.
+	if runtime.GOOS != "windows" {
+		realDir := filepath.Join(root, "real-cache")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(root, "link-cache")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{kaFile}, CacheDir: linkDir}); err == nil {
+			t.Fatal("expected symlinked CacheDir to be rejected")
+		}
+	}
+	k1 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})
+	k2 := computeGorootL1ActionID("errors", 1, 4, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})
+	k3 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, []string{"goexperiment.foo"}, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})
+	k4 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v2")})
+	if k1 == k2 || k1 == k3 || k1 == k4 {
+		t.Fatalf("expected distinct cache keys across PtrSize/tags/content: k1=%x k2=%x k3=%x k4=%x", k1, k2, k3, k4)
+	}
 }
