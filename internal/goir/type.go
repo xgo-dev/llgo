@@ -133,8 +133,14 @@ type Type struct {
 	id  TypeID
 }
 
-func (t Type) rec() *typeRecord             { return &t.pkg.types[t.id] }
-func (t Type) Valid() bool                  { return t.pkg != nil && t.pkg.validTypeID(t.id) }
+func (t Type) rec() *typeRecord { return &t.pkg.types[t.id] }
+func (t Type) Valid() bool      { return t.pkg != nil && t.pkg.validTypeID(t.id) }
+func (t Type) PkgShortName(pkgPath string) string {
+	if t.pkg == nil {
+		return ""
+	}
+	return t.pkg.PkgShortName(pkgPath)
+}
 func (t Type) ID() TypeID                   { return t.id }
 func (t Type) Kind() TypeKind               { return t.rec().kind }
 func (t Type) Name() string                 { return t.rec().name }
