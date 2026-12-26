@@ -1,14 +1,15 @@
 package dag
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -268,6 +269,7 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 }
 
 func (d *Driver) getOrBuildLibraryInit(
+	ctx context.Context,
 	diskCache *DiskCache,
 	spec *target.Spec,
 	mode build.BuildMode,
@@ -291,7 +293,7 @@ func (d *Driver) getOrBuildLibraryInit(
 		if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
 			return ref, nil
 		}
-		out, cerr := d.backend.CompileCGU(cgu, backendOpts)
+		out, cerr := d.emitCGU(ctx, cgu, backendOpts)
 		if cerr != nil {
 			return ArtifactRef{}, fmt.Errorf("dag: compile synthesized library init CGU: %w", cerr)
 		}
@@ -318,7 +320,7 @@ func collectInitSyms(prepared *preparedBuild, gcProf gc.Profile, synthRuntimeHas
 	if gcProf.Caps().NeedsShadowRoots {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
-				initSyms = append(initSyms, lower.GCRootRegisterSym(pkgPath))
+				initSyms = append(initSyms, compiler.GCRootRegisterSym(pkgPath))
 			}
 		}
 	}
@@ -329,7 +331,7 @@ func collectInitSyms(prepared *preparedBuild, gcProf gc.Profile, synthRuntimeHas
 	if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && slices.Contains(prepared.reachableOrder, "runtime") {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
-				initSyms = append(initSyms, lower.TypelinkRegisterSym(pkgPath))
+				initSyms = append(initSyms, compiler.TypelinkRegisterSym(pkgPath))
 			}
 		}
 	}

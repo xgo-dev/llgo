@@ -65,8 +65,8 @@ var newGenLayerRules = map[string]layerRule{
 		allowLLVM:            true,
 	},
 
-	"cmd/compile":       {allowedModuleImports: []string{"internal/compiler"}},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/plan9asm"}},
+	"cmd/compile":       {allowedModuleImports: []string{"internal/compiler", "internal/backend", "internal/backend/llvm"}, allowLLVM: true},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/lower", "internal/runtime/gc"}},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/bitvec":            {stdlibOnly: true},
@@ -102,7 +102,7 @@ var newGenLayerRules = map[string]layerRule{
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain"}},
-	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
 }

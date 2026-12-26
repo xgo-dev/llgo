@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 )
@@ -15,11 +16,19 @@ import (
 type Compiler interface {
 	CompilePackage(context.Context, *CompileRequest) (*CompileResult, error)
 	AnalyzeProgram(context.Context, *AnalyzeRequest) (*AnalyzeResult, error)
+	GenerateCode(context.Context, *CodegenRequest) (*CodegenResult, error)
 	Close() error
 }
 
 // Local runs the production passes directly on frozen inputs.
-type Local struct{}
+type Local struct {
+	// The driver owns the injected backend and closes it after all actions.
+	Backend backend.Backend
+}
+
+// BackendFactory binds the concrete backend at the executable entry point.
+// Only emission requests need to discover the native toolchain.
+type BackendFactory func() (backend.Backend, error)
 
 func (*Local) Close() error { return nil }
 

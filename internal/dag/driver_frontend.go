@@ -16,7 +16,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
@@ -569,8 +568,8 @@ func (d *Driver) compileStage12Package(
 		summaryDigest: sumDigest,
 		hasPkgInit:    gpkg.Func(pkgPath + ".init").IsDefined(),
 		definesMain:   gpkg.Func("main").IsDefined(),
-		hasGCRoots:    lower.HasGlobalGCRoots(gpkg),
-		hasTypelinks:  lower.HasTypelinks(gpkg),
+		hasGCRoots:    out.HasGCRoots,
+		hasTypelinks:  out.HasTypelinks,
 		goVersion:     node.GoVersion,
 		cgoMeta:       cgoMeta,
 		hasAsm:        len(node.AsmFiles) > 0,

@@ -1,15 +1,16 @@
 package dag
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -263,7 +264,7 @@ func planExeEntryMain(
 	if gcProf.Caps().NeedsShadowRoots {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
-				gcRootInits = append(gcRootInits, lower.GCRootRegisterSym(pkgPath))
+				gcRootInits = append(gcRootInits, compiler.GCRootRegisterSym(pkgPath))
 			}
 		}
 	}
@@ -272,7 +273,7 @@ func planExeEntryMain(
 	if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && hasRuntimePkg {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
-				typelinkInits = append(typelinkInits, lower.TypelinkRegisterSym(pkgPath))
+				typelinkInits = append(typelinkInits, compiler.TypelinkRegisterSym(pkgPath))
 			}
 		}
 	}
@@ -329,6 +330,7 @@ func planExeEntryMain(
 }
 
 func (d *Driver) getOrBuildEntryMain(
+	ctx context.Context,
 	diskCache *DiskCache,
 	spec *target.Spec,
 	initSyms []string,
@@ -353,7 +355,7 @@ func (d *Driver) getOrBuildEntryMain(
 		if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
 			return ref, nil
 		}
-		out, cerr := d.backend.CompileCGU(cgu, backendOpts)
+		out, cerr := d.emitCGU(ctx, cgu, backendOpts)
 		if cerr != nil {
 			return ArtifactRef{}, fmt.Errorf("dag: compile synthesized entry main CGU: %w", cerr)
 		}

@@ -81,7 +81,7 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 		if err := gob.NewEncoder(&buf).Encode(frame{Ref: artifactRef{Version: tc.version}, Data: []byte("bad")}); err != nil {
 			t.Fatal(err)
 		}
-		if err := Serve(t.Context(), &buf, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := Serve(t.Context(), &buf, io.Discard, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("wanted %q, got %v", tc.want, err)
 		}
 	}
@@ -89,7 +89,7 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 	if err := send(gob.NewEncoder(&buf), "analyze", analysisInput{Summaries: [][]byte{[]byte("truncated")}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Serve(t.Context(), &buf, io.Discard); err == nil {
+	if err := Serve(t.Context(), &buf, io.Discard, nil); err == nil {
 		t.Fatal("accepted corrupt package summary")
 	}
 }

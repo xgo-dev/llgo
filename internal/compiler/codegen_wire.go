@@ -1,0 +1,190 @@
+package compiler
+
+import (
+	"context"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+type lowerInput struct {
+	Package, Facts []byte
+	Options        LowerOptions
+	Paths          []string
+}
+
+type lowerReply struct {
+	CGU           []byte
+	MidEnd, Lower time.Duration
+}
+
+type emitInput struct {
+	CGU         []byte
+	IR          string
+	Options     backend.Options
+	BackendID   string
+	Fingerprint [32]byte
+}
+
+func lowerPayload(req *CodegenRequest) (*lowerInput, error) {
+	pkg, err := goir.EncodePackage(req.Package)
+	if err != nil {
+		return nil, err
+	}
+	facts, err := req.Facts.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	in := &lowerInput{Package: pkg, Facts: facts, Options: req.Options}
+	if req.Bodies != nil {
+		in.Paths = req.Bodies.Paths
+	}
+	return in, nil
+}
+
+func (in *lowerInput) request(load func(string) (*goir.Package, error)) (*CodegenRequest, error) {
+	pkg, err := goir.DecodePackage(in.Package)
+	if err != nil {
+		return nil, err
+	}
+	facts, err := ipa.UnmarshalProgramFacts(in.Facts)
+	if err != nil {
+		return nil, err
+	}
+	in.Options.Target.Finalize()
+	req := &CodegenRequest{Package: pkg, Facts: facts, Options: in.Options}
+	if len(in.Paths) > 0 {
+		req.Bodies = &BodySource{Paths: in.Paths, Load: load}
+	}
+	return req, nil
+}
+
+func (e *Exec) GenerateCode(ctx context.Context, req *CodegenRequest) (*CodegenResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := req.validate(); err != nil {
+		return nil, err
+	}
+	if v := req.Emit; v != nil {
+		in := emitInput{Options: v.Options, IR: v.IR, BackendID: v.BackendID, Fingerprint: v.Fingerprint}
+		if v.CGU != nil {
+			data, err := lir.EncodeCGU(v.CGU)
+			if err != nil {
+				return nil, err
+			}
+			in.CGU = data
+		}
+		var out backend.CompileOutput
+		if err := e.invoke(ctx, "emit", in, &out); err != nil {
+			return nil, err
+		}
+		return &CodegenResult{Output: &out}, nil
+	}
+	in, err := lowerPayload(req)
+	if err != nil {
+		return nil, err
+	}
+	var reply lowerReply
+	if err := e.exchange(ctx, "lower", in, &reply, req.Bodies); err != nil {
+		return nil, err
+	}
+	cgu, err := lir.DecodeCGU(reply.CGU)
+	if err != nil {
+		return nil, err
+	}
+	return &CodegenResult{CGU: cgu, MidEnd: reply.MidEnd, Lower: reply.Lower}, nil
+}
+
+// Only the bodies actually consulted by optimization cross the pipe. A child
+// cannot ask the parent to open arbitrary files or resolve a new package.
+func (s *BodySource) respond(msg *frame, enc *gob.Encoder) error {
+	var path string
+	if err := msg.decode(&path); err != nil {
+		return err
+	}
+	if s == nil || !slices.Contains(s.Paths, path) {
+		return fmt.Errorf("compiler: unexpected body request for %q", path)
+	}
+	p, err := s.Load(path)
+	if err != nil {
+		return fmt.Errorf("materialize body %s: %w", path, err)
+	}
+	raw, err := goir.EncodeImport(p)
+	if err != nil {
+		return err
+	}
+	return send(enc, "body.result", raw)
+}
+
+func serveLower(ctx context.Context, msg *frame, dec *gob.Decoder, enc *gob.Encoder) error {
+	var in lowerInput
+	if err := msg.decode(&in); err != nil {
+		return err
+	}
+	req, err := in.request(func(path string) (*goir.Package, error) {
+		if err := send(enc, "body", path); err != nil {
+			return nil, err
+		}
+		resp, err := receive(dec)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Ref.Kind != "body.result" {
+			return nil, errors.New("compiler: missing imported body response")
+		}
+		var raw []byte
+		if err := resp.decode(&raw); err != nil {
+			return nil, err
+		}
+		return goir.DecodeImport(raw)
+	})
+	if err != nil {
+		return err
+	}
+	r, err := new(Local).GenerateCode(ctx, req)
+	if err != nil {
+		return err
+	}
+	data, err := lir.EncodeCGU(r.CGU)
+	if err != nil {
+		return err
+	}
+	return send(enc, "lower.result", lowerReply{CGU: data, MidEnd: r.MidEnd, Lower: r.Lower})
+}
+
+func serveEmit(ctx context.Context, msg *frame, enc *gob.Encoder, open BackendFactory) error {
+	var in emitInput
+	if err := msg.decode(&in); err != nil {
+		return err
+	}
+	in.Options.Target.Finalize()
+	v := &EmitRequest{Options: in.Options, IR: in.IR, BackendID: in.BackendID, Fingerprint: in.Fingerprint}
+	if in.CGU != nil {
+		unit, err := lir.DecodeCGU(in.CGU)
+		if err != nil {
+			return err
+		}
+		v.CGU = unit
+	}
+	if open == nil {
+		return errors.New("compiler: missing backend factory")
+	}
+	be, err := open()
+	if err != nil {
+		return err
+	}
+	defer be.Close()
+	res, err := (&Local{Backend: be}).GenerateCode(ctx, &CodegenRequest{Emit: v})
+	if err != nil {
+		return err
+	}
+	return send(enc, "emit.result", res.Output)
+}

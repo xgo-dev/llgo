@@ -540,11 +540,11 @@ func TestDriverCRTHelpersAndCaching(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := backend.Options{Target: spec, EmitObject: true}
-	ref1, err := drv.getOrBuildLibraryInit(nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
+	ref1, err := drv.getOrBuildLibraryInit(t.Context(), nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
 	if err != nil {
 		t.Fatalf("first getOrBuildLibraryInit: %v", err)
 	}
-	ref2, err := drv.getOrBuildLibraryInit(nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
+	ref2, err := drv.getOrBuildLibraryInit(t.Context(), nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
 	if err != nil {
 		t.Fatalf("second getOrBuildLibraryInit: %v", err)
 	}
