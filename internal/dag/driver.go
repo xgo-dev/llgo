@@ -15,6 +15,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -28,6 +29,7 @@ import (
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
 // through Backend so internal/dag stays cleanly decoupled from LLVM/CGo.
 type DriverConfig struct {
+	Compiler        compiler.Compiler // nil selects direct calls. The driver owns Close.
 	Backend         backend.Backend
 	CacheDir        string
 	Memory          MemoryBudget
@@ -82,6 +84,7 @@ type PackageArtifact struct {
 // StatIndex, L1/L2 in-memory caches, Stage 3 PlanCache, L3/L4 DiskCache,
 // ArtifactFlight single-flight deduplication, and bounded DAG scheduling.
 type Driver struct {
+	compiler  compiler.Compiler
 	backend   backend.Backend
 	memory    MemoryBudget
 	diskCache *DiskCache
@@ -112,6 +115,13 @@ type Driver struct {
 	lastMetrics *BuildMetrics
 
 	closed atomic.Bool
+}
+
+func (d *Driver) compilerAPI() compiler.Compiler {
+	if d.compiler != nil {
+		return d.compiler
+	}
+	return new(compiler.Local)
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -157,6 +167,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	}
 
 	d := &Driver{
+		compiler:    cfg.Compiler,
 		backend:     cfg.Backend,
 		memory:      mem,
 		diskCache:   dc,
@@ -301,10 +312,11 @@ func (d *Driver) Close() error {
 		return nil
 	}
 	d.trimWG.Wait()
+	err := d.compilerAPI().Close()
 	if d.backend != nil {
-		return d.backend.Close()
+		return errors.Join(err, d.backend.Close())
 	}
-	return nil
+	return err
 }
 
 func validateBuildConfig(cfg build.Config) error {
