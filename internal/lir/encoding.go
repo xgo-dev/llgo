@@ -17,12 +17,17 @@ const (
 	FlagCleanup                               // Landingpad cleanup clause only (no catch-all) (bit 13)
 	FlagTypedGEP                              // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP (bit 14)
 	FlagContract                              // Allow IEEE-754 FP contraction (FMA) per Go 1.20+ spec (bit 15)
-	FlagNoInline     uint32 = 1 << 24         // Prevent LLVM inlining at this call/invoke site (bit 24)
 )
 
 const (
 	alignFlagShift = 16
 	alignFlagMask  = uint32(0xFF) << alignFlagShift
+)
+
+// High instruction flags occupying bits [24..31] (strictly above the [16..23]
+// explicit alignment field).
+const (
+	FlagNoInline uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

@@ -1,3 +1,5 @@
+//go:build !baremetal && !wasm
+
 package faultrecover
 
 import (

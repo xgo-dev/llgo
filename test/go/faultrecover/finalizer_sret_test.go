@@ -1,3 +1,5 @@
+//go:build !baremetal && !nogc && !wasm
+
 package faultrecover
 
 import (
@@ -26,13 +28,24 @@ type finTag interface{ FinID() int }
 
 func (o *finIfaceObj) FinID() int { return o.id }
 
+type finPtrPayload struct {
+	magic int
+	pad   [32]byte
+}
+
+type finPtrOwner struct{ id int }
+
+type finOver16M struct{ id int }
+
 var (
-	finState    [64]atomic.Int32
-	finBCount   atomic.Int32
-	finHugeDone atomic.Int32
-	finAnyDone  atomic.Int32
-	finIfcDone  atomic.Int32
-	finNamDone  atomic.Int32
+	finState       [64]atomic.Int32
+	finBCount      atomic.Int32
+	finHugeDone    atomic.Int32
+	finAnyDone     atomic.Int32
+	finIfcDone     atomic.Int32
+	finNamDone     atomic.Int32
+	finPtrSRetDone atomic.Int32
+	finOver16MDone atomic.Int32
 )
 
 func finalLargeA(a *finA) (unused [250]int) {
@@ -76,6 +89,35 @@ func finalNamedToUnnamedSRet(o *finPlain) (unused [300]int) {
 	return
 }
 
+// finalPtrBearingSRet returns a pointer-bearing sret aggregate (> 64 B),
+// triggers multiple GCs inside the finalizer after storing fresh heap objects
+// into the named sret return array, and reads them back to ensure the GC scans
+// the sret buffer rather than prematurely collecting stored pointers.
+func finalPtrBearingSRet(o *finPtrOwner) (res [128]*finPtrPayload) {
+	for i := range res {
+		res[i] = &finPtrPayload{magic: o.id*1000 + i}
+	}
+	for range 4 {
+		runtime.GC()
+	}
+	for i, p := range res {
+		if p == nil || p.magic != o.id*1000+i {
+			panic("pointer-bearing sret entry corrupted or collected during finalizer GC")
+		}
+	}
+	finPtrSRetDone.Add(1)
+	return
+}
+
+func finalOver16MiBSRet(o *finOver16M) (unused [2200000]uint64) {
+	if o.id == 99 {
+		unused[0] = 1
+		unused[len(unused)-1] = 2
+		finOver16MDone.Add(1)
+	}
+	return
+}
+
 func nofinalCancel(b *finB) {
 	panic("cleared finalizer ran")
 }
@@ -99,6 +141,10 @@ func allocFinalizerTargets() {
 	runtime.SetFinalizer(o2, finalIfaceSRet)
 	o3 := finNamedPtr(&finPlain{id: 88})
 	runtime.SetFinalizer(o3, finalNamedToUnnamedSRet)
+	o4 := &finPtrOwner{id: 42}
+	runtime.SetFinalizer(o4, finalPtrBearingSRet)
+	o5 := &finOver16M{id: 99}
+	runtime.SetFinalizer(o5, finalOver16MiBSRet)
 }
 
 func TestSetFinalizerLargeReturnAndOrdering(t *testing.T) {
@@ -110,6 +156,8 @@ func TestSetFinalizerLargeReturnAndOrdering(t *testing.T) {
 	finAnyDone.Store(0)
 	finIfcDone.Store(0)
 	finNamDone.Store(0)
+	finPtrSRetDone.Store(0)
+	finOver16MDone.Store(0)
 
 	allocFinalizerTargets()
 	for i := 0; i < 200; i++ {
@@ -120,10 +168,13 @@ func TestSetFinalizerLargeReturnAndOrdering(t *testing.T) {
 			finHugeDone.Load() == 1 &&
 			finAnyDone.Load() == 1 &&
 			finIfcDone.Load() == 1 &&
-			finNamDone.Load() == 1 {
+			finNamDone.Load() == 1 &&
+			finPtrSRetDone.Load() == 1 &&
+			finOver16MDone.Load() == 1 {
 			return
 		}
 	}
-	t.Fatalf("finalizers incomplete: B=%d huge=%d any=%d iface=%d named=%d",
-		finBCount.Load(), finHugeDone.Load(), finAnyDone.Load(), finIfcDone.Load(), finNamDone.Load())
+	t.Fatalf("finalizers incomplete: B=%d huge=%d any=%d iface=%d named=%d ptrSRet=%d over16M=%d",
+		finBCount.Load(), finHugeDone.Load(), finAnyDone.Load(), finIfcDone.Load(), finNamDone.Load(),
+		finPtrSRetDone.Load(), finOver16MDone.Load())
 }

@@ -35,6 +35,7 @@ type pkgLowerer struct {
 	srcFileMap      map[uint32]uint32
 	debugTypeMap    map[goir.TypeID]lir.DebugTypeID
 	synthDebugTypes map[string]lir.DebugTypeID
+	mayRecover      map[string]bool
 	cfenceSiteCount int
 }
 
@@ -178,6 +179,7 @@ type funcLowerMeta struct {
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
+	deferMaskSlot   ssa.ValueID
 	deferLiveSlots  []ssa.ValueID
 }
 
@@ -321,6 +323,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		spec.Linkage = lir.LinkWeakODR
 	}
 	applyResumeFuncAttrs(pl.pkg, fn, &spec)
+	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
 	if targetlower.IsWasm(pl.opts.Target) {
 		if fn.IsDefined() && fn.WasmExportName() != "" {
 			spec.Platform.WasmExportName = fn.WasmExportName()

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 type concurrentFinalizerValue struct {
@@ -222,6 +223,93 @@ func TestRuntimeConcurrentGCFinalizers(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("only %d/%d concurrent finalizers ran", len(seen), objects)
 		default:
+		}
+	}
+}
+
+type interiorAlignedHolder struct {
+	head  [64]byte
+	inner [37]byte
+	tail  [64]byte
+}
+
+func TestRuntimeInteriorFinalizerAndCleanup(t *testing.T) {
+	for _, asInterface := range []bool{false, true} {
+		done := make(chan uintptr, 1)
+		wantCh := make(chan uintptr, 1)
+		created := make(chan struct{})
+		mode := asInterface
+		go func() {
+			defer close(created)
+			h := &interiorAlignedHolder{}
+			h.inner[0] = 93
+			p := &h.inner
+			// Invert pointer bits when passing addresses out of the producer so
+			// conservative stack scanning on the waiting test goroutine cannot
+			// retain h via the expected uintptr value.
+			if mode {
+				runtime.SetFinalizer(p, func(v any) {
+					q := v.(*[37]byte)
+					if q[0] != 93 {
+						done <- 0
+						return
+					}
+					done <- ^uintptr(unsafe.Pointer(q))
+				})
+			} else {
+				runtime.SetFinalizer(p, func(q *[37]byte) {
+					if q[0] != 93 {
+						done <- 0
+						return
+					}
+					done <- ^uintptr(unsafe.Pointer(q))
+				})
+			}
+			wantCh <- ^uintptr(unsafe.Pointer(p))
+		}()
+		want := <-wantCh
+		<-created
+		deadline := time.After(3 * time.Second)
+		for {
+			runGCWithTimeout(t)
+			select {
+			case got := <-done:
+				if got != want {
+					t.Fatalf("asInterface=%v interior finalizer pointer = %#x, want %#x", mode, ^got, ^want)
+				}
+				goto nextMode
+			case <-deadline:
+				t.Fatalf("asInterface=%v interior finalizer did not run", mode)
+			default:
+				runtime.Gosched()
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	nextMode:
+	}
+
+	cleanupDone := make(chan int, 1)
+	created := make(chan struct{})
+	go func() {
+		defer close(created)
+		h := &interiorAlignedHolder{}
+		runtime.AddCleanup(&h.inner, func(v int) { cleanupDone <- v }, 93)
+	}()
+	<-created
+	deadline := time.After(3 * time.Second)
+	for {
+		runGCWithTimeout(t)
+		select {
+		case got := <-cleanupDone:
+			if got != 93 {
+				t.Fatalf("interior cleanup arg = %d, want 93", got)
+			}
+			return
+		case <-deadline:
+			t.Fatal("interior cleanup did not run")
+		default:
+			runtime.Gosched()
+			time.Sleep(2 * time.Millisecond)
 		}
 	}
 }

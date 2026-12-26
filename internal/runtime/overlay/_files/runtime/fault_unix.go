@@ -96,27 +96,45 @@ func rtFaultCurrentGPanicOnFault() bool {
 
 // rtArm64IsLeafFrame reports whether faultPC is executing inside a shrink-wrapped
 // arm64 leaf function that has not pushed (x29, x30) onto the stack.
+// Bounds fp strictly against sp (matching pprof_sampling_unix.go) and prefers
+// the lock-free .llgo_pcln entry address before touching caller lr-4 so bogus
+// registers cannot fault recursively inside the signal handler.
 //
 //go:nosplit
-func rtArm64IsLeafFrame(faultPC, lr, fp uintptr) bool {
-	if fp != 0 && (fp&7) == 0 {
+func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr) bool {
+	if faultPC < ehMinValidAddr || (faultPC&3) != 0 {
+		return false
+	}
+	if sp != 0 && fp >= sp && fp-sp < ehMaxLeafFPDelta && (fp&7) == 0 {
 		if *(*uintptr)(unsafe.Pointer(fp + 8)) == lr {
 			return false
 		}
 	}
-	if lr < 4 || (lr&3) != 0 {
-		return false
+	target := rtPCLNEntryAddrNoAlloc(faultPC)
+	if target == 0 {
+		if lr < ehMinValidAddr || (lr&3) != 0 {
+			return false
+		}
+		var dist uintptr
+		if lr >= faultPC {
+			dist = lr - faultPC
+		} else {
+			dist = faultPC - lr
+		}
+		if dist >= ehMaxArm64BLDist {
+			return false
+		}
+		callInsn := *(*uint32)(unsafe.Pointer(lr - 4))
+		if (callInsn & 0xfc000000) != 0x94000000 {
+			return false
+		}
+		imm26 := int32(callInsn & 0x03ffffff)
+		if (imm26 & 0x02000000) != 0 {
+			imm26 |= ^int32(0x03ffffff)
+		}
+		target = uintptr(int64(lr-4) + int64(imm26)*4)
 	}
-	callInsn := *(*uint32)(unsafe.Pointer(lr - 4))
-	if (callInsn & 0xfc000000) != 0x94000000 {
-		return false
-	}
-	imm26 := int32(callInsn & 0x03ffffff)
-	if (imm26 & 0x02000000) != 0 {
-		imm26 |= ^int32(0x03ffffff)
-	}
-	target := uintptr(int64(lr-4) + int64(imm26)*4)
-	if target > faultPC || faultPC-target >= 4096 {
+	if target < ehMinValidAddr || target > faultPC || faultPC-target >= ehMaxLeafFuncScanBytes {
 		return false
 	}
 	// Scan instructions between function entry and faultPC for any 64-bit
@@ -132,7 +150,16 @@ func rtArm64IsLeafFrame(faultPC, lr, fp uintptr) bool {
 
 // --- Direct-defer recover() frame depth enforcement ---
 
-const ehMaxRecoverFrames = 24
+const (
+	ehMaxRecoverFrames     = 24
+	ehMinValidAddr         = uintptr(4096)      // Reject low/null page pointers before dereferencing
+	ehMaxLeafFPDelta       = uintptr(512 << 10) // 512 KiB max SP->FP delta for leaf check (matches pprof_sampling_unix)
+	ehMaxLeafFuncScanBytes = uintptr(4096)      // Max arm64 leaf function prologue scan distance
+	ehMaxArm64BLDist       = uintptr(64 << 20)  // Conservative text-segment distance for direct arm64 `bl` caller
+	ehMaxFPDelta           = uintptr(16 << 20)  // 16 MiB max stack frame walk span (supports large stack frames)
+	ehMaxGorecoverCodeSize = uintptr(256)       // Upper bound on runtime.gorecover wrapper code size
+	ehMaxSymCStrLen        = 512                // Cap for C-string symbol scans from dladdr
+)
 
 type ehRecoverFrame struct {
 	ip uintptr
@@ -160,7 +187,7 @@ func ehCStrLen(p *byte) int {
 		return 0
 	}
 	n := 0
-	for n < 512 && *(*byte)(unsafe.Add(unsafe.Pointer(p), uintptr(n))) != 0 {
+	for n < ehMaxSymCStrLen && *(*byte)(unsafe.Add(unsafe.Pointer(p), uintptr(n))) != 0 {
 		n++
 	}
 	return n
@@ -432,8 +459,10 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 }
 
 // ehFrameSymCStr resolves the symbol name for f.ip, preferring .llgo_pcln
-// (which has exact [fnAddr, fnAddr+fnSize) bounds and survives -s -w stripping)
-// before falling back to dladdr.
+// (which has exact [fnAddr, fnAddr+fnSize) bounds and survives -s -w stripping).
+// On Darwin it falls back to dladdr via ehSymbolCStr; on Linux ehSymbolCStr is
+// a zero-libc stub returning nil, so recover frame-depth classification relies
+// on .llgo_pcln names being present.
 func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	qpc := f.ip
 	if qpc > 1 {
@@ -480,21 +509,38 @@ func ehRecoverDirect() any {
 	}
 
 	ptrSz := unsafe.Sizeof(uintptr(0))
+	var st ehRecoverWalkState
+	sp := uintptr(unsafe.Pointer(&st))
 	curFP := uintptr(ehLLVMFrameAddress(0))
-	if curFP == 0 || (curFP&(ptrSz-1)) != 0 {
+	if curFP < sp || curFP-sp > ehMaxFPDelta || (curFP&(ptrSz-1)) != 0 {
 		return nil
 	}
 
-	var st ehRecoverWalkState
+	// Bound the walk strictly to the live Go stack range [curFP, stopFP] where
+	// stopFP is the highest active ownerFP (slot or slot.prevSlot) within the
+	// current stack span. Stopping at stopFP avoids ever dereferencing past the
+	// Go panic owner into C/pthread frames whose x29/rbp may not be a valid FP.
+	stopFP := uintptr(0)
+	if slot.ownerFP > curFP && slot.ownerFP-sp <= ehMaxFPDelta && (slot.ownerFP&(ptrSz-1)) == 0 {
+		stopFP = slot.ownerFP
+	}
+	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP && slot.prevSlot.ownerFP > curFP &&
+		slot.prevSlot.ownerFP-sp <= ehMaxFPDelta && (slot.prevSlot.ownerFP&(ptrSz-1)) == 0 {
+		stopFP = slot.prevSlot.ownerFP
+	}
+	if stopFP == 0 {
+		return nil
+	}
+
 	st.frames[0] = ehRecoverFrame{fp: curFP}
 	st.count = 1
-	for st.count < ehMaxRecoverFrames {
+	for st.count < ehMaxRecoverFrames && curFP < stopFP {
 		nextFP := *(*uintptr)(unsafe.Pointer(curFP))
 		retPC := *(*uintptr)(unsafe.Pointer(curFP + ptrSz))
 		if nextFP == 0 || retPC == 0 {
 			break
 		}
-		if nextFP <= curFP || (nextFP-curFP) > (16<<20) || (nextFP&(ptrSz-1)) != 0 {
+		if nextFP <= curFP || nextFP > stopFP || (nextFP-sp) > ehMaxFPDelta || (nextFP&(ptrSz-1)) != 0 {
 			break
 		}
 		st.frames[st.count] = ehRecoverFrame{ip: retPC, fp: nextFP}
@@ -507,7 +553,7 @@ func ehRecoverDirect() any {
 
 	callerIdx := 1
 	gorecEntry := ehGorecoverCodePtr()
-	if gorecEntry != 0 && st.frames[1].ip > gorecEntry && st.frames[1].ip-gorecEntry < 256 {
+	if gorecEntry != 0 && st.frames[1].ip > gorecEntry && st.frames[1].ip-gorecEntry < ehMaxGorecoverCodeSize {
 		callerIdx = 2
 	}
 	if callerIdx >= st.count {

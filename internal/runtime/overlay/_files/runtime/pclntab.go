@@ -628,6 +628,49 @@ func rtIsSkipLogicalFunc(name string) bool {
 	return false
 }
 
+// rtPCLNEntryAddrNoAlloc performs a strictly async-signal-safe, lock-free,
+// zero-allocation lookup of the function entry PC in an already-published
+// .llgo_pcln table. Returns 0 if the table is not yet published or pc is absent.
+//
+//go:nosplit
+func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
+	if pc == 0 || rtAtomicLoad32(&rtPCLNInitState) != 2 {
+		return 0
+	}
+	raw := rtAtomicLoadPtr(&rtPCLNTablePtr)
+	if raw == nil {
+		return 0
+	}
+	entries := (*rtPCLNTable)(raw).entries
+	if len(entries) == 0 {
+		return 0
+	}
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].fnAddr <= pc {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	idx := lo - 1
+	if idx < 0 {
+		return 0
+	}
+	e := &entries[idx]
+	if e.fnSize == 0 {
+		if pc == e.fnAddr {
+			return e.fnAddr
+		}
+		return 0
+	}
+	if pc >= e.fnAddr && pc < e.fnAddr+uintptr(e.fnSize) {
+		return e.fnAddr
+	}
+	return 0
+}
+
 // rtPCLNFileLineForPC resolves (file, line) for callPC without allocating *Func
 // or calling dladdr. Used by runtime.Caller and (*Func).FileLine.
 func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {

@@ -8,9 +8,14 @@ import "unsafe"
 // zero-allocation dladdr symbol lookup for direct-defer recover().
 
 const (
-	darwinSIGBUS    int32 = 10
-	darwinSIGSEGV   int32 = 11
-	darwinSASiginfo int32 = 0x40
+	darwinSIGBUS            int32  = 10
+	darwinSIGSEGV           int32  = 11
+	darwinSASiginfo         int32  = 0x40
+	darwinFaultSigUnblock   int32  = 2
+	darwinSIUserThreshold   int32  = 0x10000
+	rtFaultStateUninstalled uint32 = 0
+	rtFaultStateInstalling  uint32 = 1
+	rtFaultStateInstalled   uint32 = 2
 )
 
 type darwinFaultSigactionT struct {
@@ -39,6 +44,15 @@ func darwinFaultSigaction(sig int32, act, oldact *darwinFaultSigactionT) int32
 
 //go:noescape
 //llgo:nonblocking
+//go:linkname darwinFaultPthreadSigmask C.pthread_sigmask
+func darwinFaultPthreadSigmask(how int32, set, oset *uint32) int32
+
+//llgo:nonblocking
+//go:linkname darwinFaultRaise C.raise
+func darwinFaultRaise(sig int32) int32
+
+//go:noescape
+//llgo:nonblocking
 //go:linkname darwinFaultDladdr C.dladdr
 func darwinFaultDladdr(addr unsafe.Pointer, info *darwinFaultDlInfo) int32
 
@@ -64,6 +78,20 @@ func rtFaultSigHandlerCodePtr() uintptr {
 	return *(*uintptr)(fv)
 }
 
+// rtDarwinIsSyncFault reports whether info describes a synchronous hardware
+// fault (SEGV_MAPERR/SEGV_ACCERR/BUS_* where 0 < si_code < 0x10000) rather
+// than a user-sent kill/raise signal (si_code == 0 or SI_USER == 0x10001).
+//
+//go:nosplit
+func rtDarwinIsSyncFault(info unsafe.Pointer) bool {
+	if info == nil {
+		return true
+	}
+	// Darwin siginfo_t: si_signo@0 (int32), si_errno@4 (int32), si_code@8 (int32).
+	siCode := *(*int32)(unsafe.Add(info, 8))
+	return siCode > 0 && siCode < darwinSIUserThreshold
+}
+
 //go:nosplit
 func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinFaultSigactionT) {
 	if prev.handler != 0 && prev.handler != 1 {
@@ -77,17 +105,43 @@ func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinF
 		}
 		return
 	}
-	_ = darwinFaultSigaction(sig, prev, nil)
+	isSync := rtDarwinIsSyncFault(info)
+	// For asynchronous kill/raise with prior SIG_IGN, ignore without uninstalling
+	// our handler so SetPanicOnFault remains armed.
+	if prev.handler == 1 && !isSync {
+		return
+	}
+	// Mark uninstalled before restoring SIG_DFL so any future SetPanicOnFault(true)
+	// can cleanly re-arm the handler. For synchronous faults, always restore
+	// SIG_DFL (never SIG_IGN, which would re-execute the faulting instruction).
+	rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+	var dfl darwinFaultSigactionT
+	if darwinFaultSigaction(sig, &dfl, nil) != 0 {
+		osExit(128 + sig)
+		return
+	}
+	if !isSync {
+		if sig >= 1 && sig <= 32 {
+			mask := uint32(1) << uint(sig-1)
+			_ = darwinFaultPthreadSigmask(darwinFaultSigUnblock, &mask, nil)
+		}
+		_ = darwinFaultRaise(sig)
+	}
+}
+
+//go:nosplit
+func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
+	if sig == darwinSIGBUS {
+		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
+	} else {
+		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
+	}
 }
 
 //go:nosplit
 func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
-		if sig == darwinSIGBUS {
-			rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
-		} else {
-			rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
-		}
+		rtDarwinFallbackFatal(sig, info, uctx)
 		return
 	}
 
@@ -97,10 +151,12 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	}
 	mctx := *(*unsafe.Pointer)(unsafe.Add(uctx, 48))
 	if mctx == nil {
+		rtDarwinFallbackFatal(sig, info, uctx)
 		return
 	}
 	panicPC := rtFaultPanicCodePtr()
 	if panicPC == 0 {
+		rtDarwinFallbackFatal(sig, info, uctx)
 		return
 	}
 
@@ -111,9 +167,10 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		}
 		fp := uintptr(*(*uint64)(unsafe.Add(mctx, 248)))
 		lr := uintptr(*(*uint64)(unsafe.Add(mctx, 256)))
+		sp := uintptr(*(*uint64)(unsafe.Add(mctx, 264)))
 		pc := uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
 		*(*uint64)(unsafe.Add(mctx, 16)) = uint64(faultAddr) // x0 = faultAddr
-		if !rtArm64IsLeafFrame(pc, lr, fp) {
+		if !rtArm64IsLeafFrame(pc, lr, fp, sp) {
 			*(*uint64)(unsafe.Add(mctx, 256)) = uint64(pc + 4) // lr = next insn after fault
 		}
 		*(*uint64)(unsafe.Add(mctx, 272)) = uint64(panicPC) // pc = rtPanicFault
@@ -129,24 +186,42 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		*(*uint64)(unsafe.Add(mctx, 48)) = uint64(faultAddr) // rdi = faultAddr
 		*(*uint64)(unsafe.Add(mctx, 72)) = uint64(rsp)
 		*(*uint64)(unsafe.Add(mctx, 144)) = uint64(panicPC) // rip = rtPanicFault
+		return
 	}
+
+	// Unsupported GOARCH: never return to re-execute the faulting instruction.
+	rtDarwinFallbackFatal(sig, info, uctx)
 }
 
 //go:nosplit
 func rtFaultInstall() {
-	if !rtAtomicCas32(&rtFaultInstalled, 0, 1) {
+	if GOARCH != "arm64" && GOARCH != "amd64" {
+		return
+	}
+	if rtAtomicLoad32(&rtFaultInstalled) == rtFaultStateInstalled {
 		return
 	}
 	handler := rtFaultSigHandlerCodePtr()
 	if handler == 0 {
 		return
 	}
+	if !rtAtomicCas32(&rtFaultInstalled, rtFaultStateUninstalled, rtFaultStateInstalling) {
+		return
+	}
 	act := darwinFaultSigactionT{
 		handler: handler,
 		flags:   darwinSASiginfo,
 	}
-	_ = darwinFaultSigaction(darwinSIGSEGV, &act, &rtFaultPrevSEGV)
-	_ = darwinFaultSigaction(darwinSIGBUS, &act, &rtFaultPrevBUS)
+	if darwinFaultSigaction(darwinSIGSEGV, &act, &rtFaultPrevSEGV) != 0 {
+		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+		return
+	}
+	if darwinFaultSigaction(darwinSIGBUS, &act, &rtFaultPrevBUS) != 0 {
+		_ = darwinFaultSigaction(darwinSIGSEGV, &rtFaultPrevSEGV, nil)
+		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+		return
+	}
+	rtAtomicStore32(&rtFaultInstalled, rtFaultStateInstalled)
 }
 
 func init() {

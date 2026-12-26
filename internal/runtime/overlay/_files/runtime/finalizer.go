@@ -27,6 +27,7 @@ type gcFinEntry struct {
 	id           uint64         // Unique ID for AddCleanup / Cleanup.Stop (0 for SetFinalizer)
 	kind         uint8          // gcFinKindFinalizer or gcFinKindCleanup
 	argMode      uint8          // 0 = direct pointer arg, 1 = empty interface (any), 2 = non-empty interface
+	outHasPtrs   bool           // true when finalizer sret return layout contains GC pointers
 	outSRetBytes uintptr        // aligned sret return size in bytes (0 if finalizer does not use sret)
 }
 
@@ -34,11 +35,6 @@ const (
 	gcFinArgPtr   uint8 = 0
 	gcFinArgEface uint8 = 1
 	gcFinArgIface uint8 = 2
-
-	gcFinSRetSmallBytes  uintptr = 256
-	gcFinSRetMediumBytes uintptr = 65544   // > 64 KiB maxStackSlotBytes: heap-allocated on demand
-	gcFinSRetLargeBytes  uintptr = 1 << 20 // 1 MiB: heap-allocated on demand
-	gcFinSRetHugeBytes   uintptr = 16 << 20
 )
 
 var (
@@ -314,6 +310,34 @@ func gcProcessFinalizers() {
 	}
 }
 
+// gcCallFinalizerSRetPtr invokes Go closure fnVal with an explicit
+// caller-allocated sret return buffer and a single pointer argument.
+// LIR lowering replaces calls to this helper in runtime with
+// runtime.setClosureCtx + OpCallIndirect carrying ParamSRet so every target ABI
+// (amd64 rdi, arm64 x8, Win64 rcx, 32-bit, Wasm) passes sretBuf in its native
+// sret register/slot for any return size while preserving IPA
+// MaySuspend/MayPanic/safepoint facts.
+//
+//go:noinline
+//go:nosplit
+func gcCallFinalizerSRetPtr(fnVal, sretBuf, arg unsafe.Pointer) {
+	var f func(unsafe.Pointer, unsafe.Pointer)
+	*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fnVal
+	f(sretBuf, arg)
+}
+
+// gcCallFinalizerSRetIface invokes Go closure fnVal with an explicit
+// caller-allocated sret return buffer and a 2-word interface argument (any or
+// non-empty ifaceWord), lowered in LIR with ParamSRet on sretBuf.
+//
+//go:noinline
+//go:nosplit
+func gcCallFinalizerSRetIface(fnVal, sretBuf unsafe.Pointer, arg any) {
+	var f func(unsafe.Pointer, any)
+	*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fnVal
+	f(sretBuf, arg)
+}
+
 func gcInvokeFinalizer(e gcFinEntry) {
 	if e.fn == nil {
 		return
@@ -324,6 +348,32 @@ func gcInvokeFinalizer(e gcFinEntry) {
 		f()
 		return
 	}
+	if e.outSRetBytes > 0 {
+		// Allocate exact-size GC-managed sret buffer: scannable (noscan=false)
+		// whenever any return type contains pointers so objects stored into
+		// the result area survive GC triggered inside the finalizer.
+		buf := gcAllocObject(e.outSRetBytes, !e.outHasPtrs)
+		switch e.argMode {
+		case gcFinArgEface:
+			var arg any
+			*(*efaceWord)(unsafe.Pointer(&arg)) = efaceWord{
+				typ:  unsafe.Pointer(e.objTyp),
+				data: e.objPtr,
+			}
+			gcCallFinalizerSRetIface(e.fn, buf, arg)
+		case gcFinArgIface:
+			var arg any
+			*(*ifaceWord)(unsafe.Pointer(&arg)) = ifaceWord{
+				tab:  e.fnArgIface,
+				data: e.objPtr,
+			}
+			gcCallFinalizerSRetIface(e.fn, buf, arg)
+		default:
+			gcCallFinalizerSRetPtr(e.fn, buf, e.objPtr)
+		}
+		KeepAlive(buf)
+		return
+	}
 	switch e.argMode {
 	case gcFinArgEface:
 		var arg any
@@ -331,93 +381,15 @@ func gcInvokeFinalizer(e gcFinEntry) {
 			typ:  unsafe.Pointer(e.objTyp),
 			data: e.objPtr,
 		}
-		if e.outSRetBytes > 0 {
-			switch {
-			case e.outSRetBytes <= gcFinSRetSmallBytes:
-				var f func(any) [32]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(arg)
-			case e.outSRetBytes <= gcFinSRetMediumBytes:
-				var f func(any) [8193]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(arg)
-			case e.outSRetBytes <= gcFinSRetLargeBytes:
-				var f func(any) [131072]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(arg)
-			case e.outSRetBytes <= gcFinSRetHugeBytes:
-				var f func(any) [2097152]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(arg)
-			default:
-				buf := gcAllocNoScan(e.outSRetBytes)
-				var f func(unsafe.Pointer, any)
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				f(buf, arg)
-			}
-			return
-		}
 		var f func(any)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
 		f(arg)
 	case gcFinArgIface:
 		iv := ifaceWord{tab: e.fnArgIface, data: e.objPtr}
-		if e.outSRetBytes > 0 {
-			switch {
-			case e.outSRetBytes <= gcFinSRetSmallBytes:
-				var f func(ifaceWord) [32]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(iv)
-			case e.outSRetBytes <= gcFinSRetMediumBytes:
-				var f func(ifaceWord) [8193]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(iv)
-			case e.outSRetBytes <= gcFinSRetLargeBytes:
-				var f func(ifaceWord) [131072]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(iv)
-			case e.outSRetBytes <= gcFinSRetHugeBytes:
-				var f func(ifaceWord) [2097152]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(iv)
-			default:
-				buf := gcAllocNoScan(e.outSRetBytes)
-				var f func(unsafe.Pointer, ifaceWord)
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				f(buf, iv)
-			}
-			return
-		}
 		var f func(ifaceWord)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
 		f(iv)
 	default:
-		if e.outSRetBytes > 0 {
-			switch {
-			case e.outSRetBytes <= gcFinSRetSmallBytes:
-				var f func(unsafe.Pointer) [32]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(e.objPtr)
-			case e.outSRetBytes <= gcFinSRetMediumBytes:
-				var f func(unsafe.Pointer) [8193]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(e.objPtr)
-			case e.outSRetBytes <= gcFinSRetLargeBytes:
-				var f func(unsafe.Pointer) [131072]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(e.objPtr)
-			case e.outSRetBytes <= gcFinSRetHugeBytes:
-				var f func(unsafe.Pointer) [2097152]uint64
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				_ = f(e.objPtr)
-			default:
-				buf := gcAllocNoScan(e.outSRetBytes)
-				var f func(unsafe.Pointer, unsafe.Pointer)
-				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-				f(buf, e.objPtr)
-			}
-			return
-		}
 		var f func(unsafe.Pointer)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
 		f(e.objPtr)
@@ -480,14 +452,15 @@ func rtFuncTypeParam0(ft *rtABIFuncType) *rtABIType {
 
 // rtFuncTypeResultInfo computes whether ft's return values require an LLVM sret
 // pointer buffer (matching lowerCallSig: any single aggregate > 64 B or
-// multi-return tuple > 64 B) and the total aligned return buffer size.
-func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr) {
+// multi-return tuple > 64 B), the total aligned return buffer size, and whether
+// any return value contains GC pointers.
+func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr, hasPtrs bool) {
 	if ft == nil {
-		return false, 0
+		return false, 0, false
 	}
 	nOut := int(ft.outCount &^ (1 << 15))
 	if nOut == 0 {
-		return false, 0
+		return false, 0, false
 	}
 	off := unsafe.Sizeof(rtABIFuncType{})
 	if (ft.tflag & abiTFlagUncommon) != 0 {
@@ -501,6 +474,9 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr) 
 		rt := *(**rtABIType)(unsafe.Add(unsafe.Pointer(ft), off+uintptr(i)*unsafe.Sizeof(uintptr(0))))
 		if rt == nil {
 			continue
+		}
+		if rt.ptrBytes > 0 {
+			hasPtrs = true
 		}
 		k := rt.kind & abiKindMask
 		if (k == abiKindStruct || k == abiKindArray) && rt.size > maxScalarAggBytes {
@@ -520,7 +496,7 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr) 
 	if nOut >= 2 && totalBytes > maxScalarAggBytes {
 		useSRet = true
 	}
-	return useSRet, totalBytes
+	return useSRet, totalBytes, hasPtrs
 }
 
 func SetFinalizer(obj any, finalizer any) {
@@ -608,13 +584,9 @@ func SetFinalizer(obj any, finalizer any) {
 		}
 	}
 
-	outSRet, outBytes := rtFuncTypeResultInfo(funcT)
+	outSRet, outBytes, outHasPtrs := rtFuncTypeResultInfo(funcT)
 	var outSRetBytes uintptr
 	if outSRet {
-		if outBytes > gcFinSRetHugeBytes && GOARCH != "amd64" {
-			rtRuntimeErrorPanic("runtime.SetFinalizer: finalizer return type exceeds sret buffer")
-			return
-		}
 		outSRetBytes = outBytes
 		if outSRetBytes == 0 {
 			outSRetBytes = 1
@@ -629,6 +601,7 @@ func SetFinalizer(obj any, finalizer any) {
 		fnArgIface:   argTab,
 		kind:         gcFinKindFinalizer,
 		argMode:      argMode,
+		outHasPtrs:   outHasPtrs,
 		outSRetBytes: outSRetBytes,
 	}
 	gcFinLock.lock()

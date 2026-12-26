@@ -346,6 +346,9 @@ func debugSetMaxStack(in int) int {
 //
 //go:linkname debugSetPanicOnFault runtime/debug.setPanicOnFault
 func debugSetPanicOnFault(enabled bool) bool {
+	if enabled {
+		rtFaultInstall()
+	}
 	if gp := rtCurrentG(); gp != nil {
 		prev := gp.panicOnFault
 		gp.panicOnFault = enabled

@@ -9,11 +9,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+// maxSlotDeriveDepth bounds the OpFieldPtr/OpGEP/OpBitCast pointer-provenance
+// chain walked when checking whether a memory op targets a defer-live slot.
+const maxSlotDeriveDepth = 8
+
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size
-// optimization attributes on synthesized coroutine helpers
-// ($resume, $deferUnwind, $resumeUnwind).
+// optimization attributes for init functions, synthesized coroutine helpers
+// ($resume, $deferUnwind, $resumeUnwind), and cold normal functions.
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
-	applyRecoverDeferFuncAttrs(fn, spec)
 	sym := fn.Sym()
 	if isLowerInitSym(pkg.PkgPath(), sym) {
 		if pkg.PkgPath() != "runtime" && !pkg.Policy().SuppressLoopPreempt() {
@@ -116,21 +119,172 @@ func markNoUnwindCalls(fn *lir.Func, facts *ipa.ProgramFacts) {
 	}
 }
 
-// applyRecoverDeferFuncAttrs prevents LLVM from inlining functions that execute
-// recover() or own defer frames (mirroring GoIR disallowInline) so
-// direct-defer recover() observes exact Go frame boundaries at -O2.
-func applyRecoverDeferFuncAttrs(fn goir.Func, spec *lir.FuncSpec) {
+func isDeferThunkSym(sym string) bool {
+	i := len(sym) - 1
+	if i < 6 || sym[i] < '0' || sym[i] > '9' {
+		return false
+	}
+	for i >= 0 && sym[i] >= '0' && sym[i] <= '9' {
+		i--
+	}
+	return strings.HasSuffix(sym[:i+1], "$defer")
+}
+
+func isRuntimeRecoverFrameSym(sym string) bool {
+	switch sym {
+	case "runtime.gorecover", "runtime.ehRecoverDirect",
+		"runtime.reflectcall", "runtime.reflectcall$resume",
+		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
+		"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
+		"runtime.rtCallRawFn4":
+		return true
+	}
+	return false
+}
+
+// isKnownNoRecoverCall reports whether sym is a runtime/stdlib primitive that
+// can never call recover() (directly or transitively), so callers invoking only
+// such helpers do not require disable-tail-calls or noinline frame guards.
+func isKnownNoRecoverCall(sym string) bool {
+	if sym == "" || strings.HasPrefix(sym, "__llgo_") || strings.HasPrefix(sym, "C.") {
+		return true
+	}
+	if isNoUnwindRuntimeCall(sym) || isNoReturnTrapSym(sym) || isColdCheckSym(sym) || isReadOnlyNoUnwindSym(sym) {
+		return true
+	}
+	if strings.HasPrefix(sym, "runtime.") {
+		return !isRuntimeRecoverFrameSym(sym)
+	}
+	if strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") {
+		return strings.HasSuffix(sym, ").Lock") || strings.HasSuffix(sym, ").Unlock") ||
+			strings.HasSuffix(sym, ").RLock") || strings.HasSuffix(sym, ").RUnlock")
+	}
+	return false
+}
+
+// computePkgMayRecover computes the set of defined functions in pkg that may
+// execute recover() directly or invoke a callee that may reach recover().
+// Pure computational and self-tail-recursive functions (and sibling calls among
+// non-recover package functions) are excluded so LLVM -O2 retains O(1)-stack
+// tail-recursion and sibling-call optimization.
+func computePkgMayRecover(pkg *goir.Package) map[string]bool {
+	if pkg == nil {
+		return nil
+	}
+	defined := make(map[string]bool, pkg.NumFuncs())
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if fn.IsDefined() {
+			defined[fn.Sym()] = true
+		}
+	}
+	isRuntimePkg := pkg.PkgPath() == "runtime"
+	may := make(map[string]bool)
+	callers := make(map[string][]string)
+	var queue []string
+	mark := func(sym string) {
+		if !may[sym] {
+			may[sym] = true
+			queue = append(queue, sym)
+		}
+	}
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		sym := fn.Sym()
+		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
+			mark(sym)
+		}
+		for bi := range fn.NumBlocks() {
+			gb := fn.Block(ssa.BlockID(bi))
+			for vi := range gb.NumValues() {
+				v := gb.Value(vi)
+				switch v.Op() {
+				case goir.OpRecover:
+					mark(sym)
+				case goir.OpDeferPush:
+					if isRuntimePkg {
+						mark(sym)
+						continue
+					}
+					callee := v.SymName()
+					if callee == "" {
+						mark(sym)
+					} else if defined[callee] {
+						if callee != sym {
+							callers[callee] = append(callers[callee], sym)
+						}
+					} else if !isKnownNoRecoverCall(callee) {
+						mark(sym)
+					}
+				case goir.OpCallIndirect, goir.OpIfaceCall:
+					if !isRuntimePkg {
+						mark(sym)
+					}
+				case goir.OpCall:
+					if isRuntimePkg {
+						continue
+					}
+					callee := v.SymName()
+					if callee == "" || callee == sym {
+						continue
+					}
+					if defined[callee] {
+						callers[callee] = append(callers[callee], sym)
+					} else if !isKnownNoRecoverCall(callee) {
+						mark(sym)
+					}
+				}
+			}
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, caller := range callers[cur] {
+			mark(caller)
+		}
+	}
+	return may
+}
+
+// applyRecoverDeferFuncAttrs applies function-level frame-preservation
+// attributes for Go's direct-defer recover() frame-depth check at -O2:
+//   - Functions containing OpRecover always receive AttrNoInline | AttrNoTailCalls.
+//   - Functions containing OpDeferPush/OpDeferRun that can reach recover()
+//     (mayRecover[sym]) receive AttrNoInline | AttrNoTailCalls (avoiding
+//     blocking inlining on plain non-recovering `defer mu.Unlock()` helpers).
+//   - Other functions in mayRecover that preserve frame pointers receive
+//     AttrNoTailCalls so LLVM cannot drop an intermediate caller frame via
+//     sibling tail-call optimization before a recover() helper, while leaving
+//     tail-recursion and sibling-call optimization enabled on non-recover code.
+func applyRecoverDeferFuncAttrs(fn goir.Func, spec *lir.FuncSpec, mayRecover map[string]bool) {
 	if !fn.IsDefined() {
 		return
 	}
+	var hasRecover, hasDefer bool
 	for bi := range fn.NumBlocks() {
 		gb := fn.Block(ssa.BlockID(bi))
 		for vi := range gb.NumValues() {
 			switch gb.Value(vi).Op() {
-			case goir.OpRecover, goir.OpDeferPush, goir.OpDeferRun:
-				spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
-				return
+			case goir.OpRecover:
+				hasRecover = true
+			case goir.OpDeferPush, goir.OpDeferRun:
+				hasDefer = true
 			}
+		}
+	}
+	if hasRecover {
+		spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
+		return
+	}
+	if mayRecover[fn.Sym()] {
+		if hasDefer {
+			spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
+		} else if spec.HasAttr(lir.AttrPreserveFP) {
+			spec.Attr |= lir.AttrNoTailCalls
 		}
 	}
 }
@@ -150,7 +304,7 @@ func isInternalDeferRuntimeHelper(sym string) bool {
 }
 
 func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool) bool {
-	for depth := 0; depth < 8 && id != ssa.NoValue; depth++ {
+	for depth := 0; depth < maxSlotDeriveDepth && id != ssa.NoValue; depth++ {
 		if slots[id] {
 			return true
 		}
@@ -168,24 +322,20 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 	return false
 }
 
-// applyDeferRecoverCallAttrs enforces call-frame and fault-recovery preservation at -O2:
-//   - Any defined function preserving frame pointers gets AttrNoTailCalls
-//     ("disable-tail-calls"="true") so LLVM cannot drop frames via sibling
-//     tail calls or tail-recursion elimination.
-//   - Deferred calls inside defer-bearing functions, $deferUnwind/$resumeUnwind
-//     helpers, and $expr method-expression wrappers receive lir.FlagNoInline so
-//     LLVM cannot collapse a deferred callee into its panicking caller or
-//     inline a target method into a transparent wrapper.
-//   - Loads and stores touching defer control/argument/named-return stack slots
-//     in defer-bearing functions receive lir.FlagVolatile so LLVM cannot
-//     constant-fold defer_mask across unwind edges or delay named-return
-//     updates across a faulting memory access under SetPanicOnFault.
-func applyDeferRecoverCallAttrs(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
+// applyDeferRecoverCallAttrs enforces call-site frame and fault-recovery
+// preservation at -O2 (called explicitly from shadowJobs in lower.go):
+//   - Deferred invokes inside defer-bearing functions, non-runtime calls in
+//     $deferUnwind/$resumeUnwind helpers, and recover-reaching target calls in
+//     $expr method-expression wrappers receive lir.FlagNoInline so LLVM cannot
+//     collapse a deferred callee into its panicking caller or inline a
+//     recover-capable target method into a transparent wrapper.
+//   - Loads and stores touching defer_mask always receive lir.FlagVolatile;
+//     named-return and defer-arg stack slots receive lir.FlagVolatile only when
+//     fault recovery (runtime/debug.SetPanicOnFault) is reachable in facts so
+//     normal hot loops keep full register promotion, forwarding, and LICM.
+func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
-	}
-	if fn.Spec.HasAttr(lir.AttrPreserveFP) {
-		fn.Spec.Attr |= lir.AttrNoTailCalls
 	}
 	if meta != nil && meta.hasDefer {
 		var deferSyms map[string]bool
@@ -204,10 +354,19 @@ func applyDeferRecoverCallAttrs(fn *lir.Func, goFn goir.Func, meta *funcLowerMet
 			}
 		}
 		var liveSlots map[ssa.ValueID]bool
-		if len(meta.deferLiveSlots) > 0 {
-			liveSlots = make(map[ssa.ValueID]bool, len(meta.deferLiveSlots))
+		addSlot := func(slot ssa.ValueID) {
+			if slot == ssa.NoValue {
+				return
+			}
+			if liveSlots == nil {
+				liveSlots = make(map[ssa.ValueID]bool, 1+len(meta.deferLiveSlots))
+			}
+			liveSlots[slot] = true
+		}
+		addSlot(meta.deferMaskSlot)
+		if facts == nil || facts.HasPanicOnFault() {
 			for _, slot := range meta.deferLiveSlots {
-				liveSlots[slot] = true
+				addSlot(slot)
 			}
 		}
 		for bi := range fn.NumBlocks() {
@@ -241,12 +400,28 @@ func applyDeferRecoverCallAttrs(fn *lir.Func, goFn goir.Func, meta *funcLowerMet
 		}
 	}
 	sym := goFn.Sym()
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") || strings.HasSuffix(sym, "$expr") {
+	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind")
+	isExprWrapper := strings.HasSuffix(sym, "$expr")
+	if isUnwindHelper || isExprWrapper {
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
 				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpCallIndirect || (v.Op == lir.OpCall && !isInternalDeferRuntimeHelper(v.AuxSym)) {
+				if v.Op == lir.OpCallIndirect {
+					v.AddFlags(lir.FlagNoInline)
+					continue
+				}
+				if v.Op != lir.OpCall || isInternalDeferRuntimeHelper(v.AuxSym) {
+					continue
+				}
+				if isUnwindHelper {
+					v.AddFlags(lir.FlagNoInline)
+					continue
+				}
+				// In $expr method-expression wrappers, only block inlining when
+				// the target method can reach recover() (in pkg or externally).
+				if mayRecover[v.AuxSym] ||
+					(pkg != nil && !pkg.Func(v.AuxSym).IsDefined() && !isKnownNoRecoverCall(v.AuxSym)) {
 					v.AddFlags(lir.FlagNoInline)
 				}
 			}
@@ -259,7 +434,6 @@ func applyDeferRecoverCallAttrs(fn *lir.Func, goFn goir.Func, meta *funcLowerMet
 // BlockInvoke, zero OpLandingPad/OpResume, zero non-FlagNoUnwind calls),
 // letting LLVM omit uwtable(sync) and .eh_frame unwind metadata soundly.
 func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
-	applyDeferRecoverCallAttrs(fn, goFn, meta)
 	if fn == nil || fn.NumBlocks() == 0 || meta == nil || meta.hasDefer {
 		return
 	}

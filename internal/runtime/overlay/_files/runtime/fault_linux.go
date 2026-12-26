@@ -5,47 +5,28 @@ package runtime
 import "unsafe"
 
 // Linux synchronous SIGSEGV/SIGBUS fault handler (SetPanicOnFault) via direct
-// kernel SYS_rt_sigaction (zero libc / zero C.* calls).
+// kernel SYS_rt_sigaction (zero libc / zero C.* calls), sharing sigaction
+// types and syscall numbers with os_linux.go / signal_linux.go.
 
 const (
-	linuxSIGBUS     uintptr = 7
-	linuxSIGSEGV    uintptr = 11
-	linuxSASiginfo  uint64  = 0x00000004
-	linuxSARestorer uint64  = 0x04000000
-	linuxSigsetSize uintptr = 8
-)
+	linuxSIGBUS  uintptr = 7
+	linuxSIGSEGV uintptr = 11
 
-type linuxRtSigaction struct {
-	handler  uintptr
-	flags    uint64
-	restorer uintptr
-	mask     uint64
-}
+	rtFaultStateUninstalled uint32 = 0
+	rtFaultStateInstalling  uint32 = 1
+	rtFaultStateInstalled   uint32 = 2
+)
 
 var (
 	rtFaultInstalled uint32
-	rtFaultPrevSEGV  linuxRtSigaction
-	rtFaultPrevBUS   linuxRtSigaction
+	rtFaultPrevSEGV  linuxKernelSigactionT
+	rtFaultPrevBUS   linuxKernelSigactionT
 )
 
 //go:nosplit
 func ehSymbolCStr(pc uintptr) *byte {
 	_ = pc
 	return nil
-}
-
-//go:nosplit
-func rtLinuxSigactionNr() uintptr {
-	switch GOARCH {
-	case "amd64":
-		return 13
-	case "arm64":
-		return 134
-	case "386", "arm":
-		return 174
-	default:
-		return 0
-	}
 }
 
 //go:nosplit
@@ -58,11 +39,25 @@ func rtLinuxFaultSigHandlerCodePtr() uintptr {
 	return *(*uintptr)(fv)
 }
 
+// rtLinuxIsSyncFault reports whether info describes a kernel-generated
+// synchronous hardware fault (si_code > 0 on Linux) rather than an
+// asynchronous signal delivered via kill/tgkill/sigqueue (si_code <= 0).
+//
 //go:nosplit
-func rtLinuxChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *linuxRtSigaction) {
+func rtLinuxIsSyncFault(info unsafe.Pointer) bool {
+	if info == nil {
+		return true
+	}
+	// Linux siginfo_t: si_signo@0 (int32), si_errno@4 (int32), si_code@8 (int32).
+	siCode := *(*int32)(unsafe.Add(info, 8))
+	return siCode > 0
+}
+
+//go:nosplit
+func rtLinuxChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *linuxKernelSigactionT) {
 	if prev.handler != 0 && prev.handler != 1 {
 		p := unsafe.Pointer(&prev.handler)
-		if (prev.flags & linuxSASiginfo) != 0 {
+		if (prev.flags & uintptr(uint32(osSigSASiginfo))) != 0 {
 			f := *(*func(int32, unsafe.Pointer, unsafe.Pointer))(unsafe.Pointer(&p))
 			f(sig, info, uctx)
 		} else {
@@ -71,20 +66,40 @@ func rtLinuxChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *linuxRtS
 		}
 		return
 	}
-	nr := rtLinuxSigactionNr()
-	if nr != 0 {
-		rawSyscall5(nr, uintptr(sig), uintptr(unsafe.Pointer(prev)), 0, linuxSigsetSize, 0)
+	isSync := rtLinuxIsSyncFault(info)
+	// For asynchronous kill/raise with prior SIG_IGN, ignore without uninstalling
+	// our handler so SetPanicOnFault remains armed.
+	if prev.handler == 1 && !isSync {
+		return
+	}
+	// Mark uninstalled before restoring SIG_DFL so any future SetPanicOnFault(true)
+	// can cleanly re-arm the handler. For synchronous faults, always restore
+	// SIG_DFL (never SIG_IGN, which would re-execute the faulting instruction).
+	rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+	var dfl linuxKernelSigactionT
+	nr := linuxSigNrRtSigaction()
+	if nr == 0 || linuxSyscallErr(rawSyscall5(nr, uintptr(sig), uintptr(unsafe.Pointer(&dfl)), 0, linuxSigsetSize, 0)) {
+		osExit(128 + sig)
+		return
+	}
+	if !isSync {
+		linuxUnblockAndRaise(sig)
+	}
+}
+
+//go:nosplit
+func rtLinuxFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
+	if uintptr(sig) == linuxSIGBUS {
+		rtLinuxChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
+	} else {
+		rtLinuxChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
 	}
 }
 
 //go:nosplit
 func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
-		if uintptr(sig) == linuxSIGBUS {
-			rtLinuxChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
-		} else {
-			rtLinuxChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
-		}
+		rtLinuxFallbackFatal(sig, info, uctx)
 		return
 	}
 
@@ -94,6 +109,7 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	}
 	panicPC := rtFaultPanicCodePtr()
 	if panicPC == 0 {
+		rtLinuxFallbackFatal(sig, info, uctx)
 		return
 	}
 
@@ -105,9 +121,10 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		}
 		fp := uintptr(*(*uint64)(unsafe.Add(uctx, 416)))
 		lr := uintptr(*(*uint64)(unsafe.Add(uctx, 424)))
+		sp := uintptr(*(*uint64)(unsafe.Add(uctx, 432)))
 		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr
-		if !rtArm64IsLeafFrame(pc, lr, fp) {
+		if !rtArm64IsLeafFrame(pc, lr, fp, sp) {
 			*(*uint64)(unsafe.Add(uctx, 424)) = uint64(pc + 4) // lr = next insn after fault
 		}
 		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(panicPC) // pc = rtPanicFault
@@ -124,7 +141,11 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		*(*uint64)(unsafe.Add(uctx, 104)) = uint64(faultAddr) // rdi = faultAddr
 		*(*uint64)(unsafe.Add(uctx, 160)) = uint64(rsp)
 		*(*uint64)(unsafe.Add(uctx, 168)) = uint64(panicPC) // rip = rtPanicFault
+		return
 	}
+
+	// Unsupported GOARCH: never return to re-execute the faulting instruction.
+	rtLinuxFallbackFatal(sig, info, uctx)
 }
 
 //go:nosplit
@@ -132,24 +153,37 @@ func rtFaultInstall() {
 	if GOARCH != "arm64" && GOARCH != "amd64" {
 		return
 	}
-	if !rtAtomicCas32(&rtFaultInstalled, 0, 1) {
+	if rtAtomicLoad32(&rtFaultInstalled) == rtFaultStateInstalled {
 		return
 	}
-	nr := rtLinuxSigactionNr()
+	nr := linuxSigNrRtSigaction()
 	handler := rtLinuxFaultSigHandlerCodePtr()
 	if nr == 0 || handler == 0 {
 		return
 	}
-	act := linuxRtSigaction{
+	if !rtAtomicCas32(&rtFaultInstalled, rtFaultStateUninstalled, rtFaultStateInstalling) {
+		return
+	}
+	act := linuxKernelSigactionT{
 		handler: handler,
-		flags:   linuxSASiginfo,
+		flags:   uintptr(uint32(osSigSASiginfo)),
 	}
 	if restorer := linuxSigreturnPtr(); restorer != 0 {
-		act.flags |= linuxSARestorer
+		act.flags |= uintptr(uint32(osSigSARestorer))
 		act.restorer = restorer
 	}
-	rawSyscall5(nr, linuxSIGSEGV, uintptr(unsafe.Pointer(&act)), uintptr(unsafe.Pointer(&rtFaultPrevSEGV)), linuxSigsetSize, 0)
-	rawSyscall5(nr, linuxSIGBUS, uintptr(unsafe.Pointer(&act)), uintptr(unsafe.Pointer(&rtFaultPrevBUS)), linuxSigsetSize, 0)
+	r1 := rawSyscall5(nr, linuxSIGSEGV, uintptr(unsafe.Pointer(&act)), uintptr(unsafe.Pointer(&rtFaultPrevSEGV)), linuxSigsetSize, 0)
+	if linuxSyscallErr(r1) {
+		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+		return
+	}
+	r2 := rawSyscall5(nr, linuxSIGBUS, uintptr(unsafe.Pointer(&act)), uintptr(unsafe.Pointer(&rtFaultPrevBUS)), linuxSigsetSize, 0)
+	if linuxSyscallErr(r2) {
+		_ = rawSyscall5(nr, linuxSIGSEGV, uintptr(unsafe.Pointer(&rtFaultPrevSEGV)), 0, linuxSigsetSize, 0)
+		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+		return
+	}
+	rtAtomicStore32(&rtFaultInstalled, rtFaultStateInstalled)
 }
 
 func init() {
