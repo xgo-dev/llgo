@@ -1,0 +1,43 @@
+//go:build llgo && baremetal && esp32s31
+
+package radio
+
+import (
+	_ "unsafe" // for go:linkname
+
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
+)
+
+// LLGoFiles compiles the S31 WiFi 6 driver glue and lwIP OSAL bridge.
+const LLGoFiles = "-Os " +
+	"-I${LLGO_PKG_DIR}/../bluedroid/_inc " +
+	"-I${LLGO_PKG_DIR}/../bluedroid/_inc/freertos " +
+	"-I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include/private " +
+	"-include string.h -include stdlib.h -include esp_misc_shims.h " +
+	"-Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: " +
+	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_txchain.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_trace.c"
+
+// LLGoPackage links ESP-IDF v6.1.1 S31 WiFi 6 closed-source archives plus the
+// pure-software RV32IMC WPA supplicant archive. PHY, Coex, and ROM linker
+// scripts are already linked by pkg/esp/internal/bluedroid.
+const LLGoPackage = "link: --wrap=puts --wrap=printf --wrap=_printf_float " +
+	"--wrap=ieee80211_send_mgmt --wrap=ieee80211_getmgtframe --wrap=ic_tx_pkt " +
+	"--wrap=ieee80211_auth_construct --start-group " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libnet80211.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libpp.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcore.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libespnow.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32c3/_lib/libregulatory.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32c3/_lib/libwpa_supplicant.a " +
+	"--end-group"
+
+//go:linkname cS31WiFiInit C.espradio_s31_wifi_init
+func cS31WiFiInit() int32
+
+//go:linkname cTxqPumpPoll C.llgo_txq_pump_poll
+func cTxqPumpPoll() int32
+
+//go:linkname cCnt23 C.llgo_cnt23_get
+func cCnt23() uint32
+
+var lastCnt23 uint32 = 0xffffffff

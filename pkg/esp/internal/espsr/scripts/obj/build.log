@@ -1,0 +1,625 @@
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_pad.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_pad.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_elemwise.hpp:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_elemwise.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_shape.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_shape.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_add.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_add2d.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_add2d.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_pool2d.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_avg_pool2d.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_avg_pool2d.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_loop.cpp:2:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_depthwise_conv2d.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dwconv_loop.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_select.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_select.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/isa/c/dl_c_conv.cpp:2:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/isa/c/dl_c_dwconv.cpp:2:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_conv_args.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/isa/c/dl_c_conv_tail.cpp:2:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_lut.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_lut.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_reduce.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_reduce.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_mul.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_mul2d.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_mul2d.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_norm.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_norm.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_requantize_linear.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_requantize_linear.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/src/dl_tool.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/src/dl_tensor_base.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/math/include/dl_math_matrix.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/math/src/dl_math_matrix.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/math/include/dl_math.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/math/src/dl_math.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_model_context.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_memory_manager.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_memory_manager_greedy.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/src/dl_memory_manager_greedy.cpp:3:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_model_context.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_memory_manager.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/src/dl_memory_manager.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_model_context.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_memory_manager.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_memory_manager_greedy.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/src/dl_model_base.cpp:5:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/include/dl_model_context.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/model/src/dl_model_context.cpp:3:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/module/include/dl_module_base.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/module/src/dl_module_base.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/module/include/dl_module_base.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/module/include/dl_module_creator.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/module/src/dl_module_creator.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_wav.hpp:1,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_wav.cpp:2:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_speech_features.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_fbank.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_fbank.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_speech_features.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_mfcc.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_mfcc.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_speech_features.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_spectrogram.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_spectrogram.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tool/include/dl_tool.hpp:13,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/tensor/include/dl_tensor_base.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/dl/base/dl_base_dotprod.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/common/dl_audio_common.hpp:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_speech_features.hpp:3,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/audio/speech_features/dl_speech_features.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/fbs_loader/include/fbs_loader.hpp:4,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__esp-dl/fbs_loader/src/fbs_loader.cpp:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/esp/esp-idf/components/heap/include/esp_heap_caps.h:13,
+                 from <command-line>:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft_f32.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft_s16.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft_s32.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft_f32.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft_s16.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_fft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft.h:2,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/dl_rfft_s32.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_table.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft2r_fc32_ansi.c:15:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft2r_sc16_ansi.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft2r_sc16_dif_ansi.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft2r_sc32_ansi.c:1:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:8,
+                 from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft4r_fc32_ansi.c:14:
+/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-wt/pkg/esp/internal/espsr/scripts/gen/esp_log.h:16:9: warning: "ESP_ERROR_CHECK" redefined
+   16 | #define ESP_ERROR_CHECK(x) do { (x); } while (0)
+      |         ^~~~~~~~~~~~~~~
+In file included from /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components/espressif__dl_fft/base/dl_fft_base.h:5:
+/Users/ma6174/esp/esp-idf/components/esp_common/include/esp_err.h:115:9: note: this is the location of the previous definition
+  115 | #define ESP_ERROR_CHECK(x) do {                                         \
+      |         ^~~~~~~~~~~~~~~
+cc1: warning: command-line option '-Wno-deprecated-copy' is valid for C++/ObjC++ but not for C
+cc1: warning: command-line option '-Wno-overloaded-virtual=0' is valid for C++/ObjC++ but not for C

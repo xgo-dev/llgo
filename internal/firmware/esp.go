@@ -83,6 +83,38 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	// Sort the segments by address. This is what esptool does too.
 	sort.SliceStable(segments, func(i, j int) bool { return segments[i].addr < segments[j].addr })
 
+	// esp32s31: the second-stage bootloader verifies every flash-mapped (XIP)
+	// segment with `data_offset % mmu_page_size == load_addr % mmu_page_size`
+	// (bootloader_support/esp_image_format.c). Sequential packing only
+	// preserves that invariant by luck; one drifting section misaligns every
+	// later segment and the app fails to boot with "Segment N load address
+	// ... doesn't match data". Two esptool-compatible fixes:
+	//   1. merge exactly-contiguous flash segments (bin_image.py
+	//      merge_adjacent_segments: never pad gaps, just concatenate),
+	//   2. before writing a mapped segment's 8-byte header, pad so its data
+	//      starts at the same offset within the 64 KiB MMU page as its load
+	//      address (bin_image.py get_alignment_data_needed). The flash data
+	//      offset equals outf.Len() because the app partition base (0x10000)
+	//      is itself page-aligned. Already-aligned images are untouched.
+	isFlashMappedSeg := func(s *espImageSegment) bool {
+		return s.addr >= 0x40000000 && s.addr < 0x40000000+espFlashImageSize
+	}
+	if chip == "esp32s31" {
+		merged := make([]*espImageSegment, 0, len(segments))
+		for _, segment := range segments {
+			if n := len(merged); n > 0 {
+				last := merged[n-1]
+				if isFlashMappedSeg(last) && isFlashMappedSeg(segment) &&
+					segment.addr == last.addr+uint32(len(last.data)) {
+					last.data = append(last.data, segment.data...)
+					continue
+				}
+			}
+			merged = append(merged, segment)
+		}
+		segments = merged
+	}
+
 	// Calculate checksum over the segment data. This is used in the image
 	// footer.
 	checksum := uint8(0xef)
@@ -101,21 +133,26 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 		// For QEMU emulation, we need to place the image at the correct offset.
 		// ESP32 (Xtensa): bootloader starts at 0x1000, so we pad 4KB of zeros.
 		// ESP32-C3 (RISC-V): bootloader starts at 0x0, so no padding needed.
+		// ESP32-S31 (RISC-V): bootloader starts at 0x2000 (the first two flash
+		// sectors are reserved), so we pad 8KB of zeros.
 		if chip == "esp32" {
 			outf.Write(make([]byte, 4096))
+		} else if chip == "esp32s31" {
+			outf.Write(make([]byte, 8192))
 		}
 	}
 
 	// Chip IDs. Source:
-	// https://github.com/espressif/esp-idf/blob/v4.3/components/bootloader_support/include/esp_app_format.h#L22
+	// https://github.com/espressif/esp-idf/blob/master/components/bootloader_support/include/esp_app_format.h
 	chip_id := map[string]uint16{
-		"esp32":   0x0000,
-		"esp32c3": 0x0005,
+		"esp32":    0x0000,
+		"esp32c3":  0x0005,
+		"esp32s31": 0x0020,
 	}[chip]
 
 	// Image header.
 	switch chip {
-	case "esp32", "esp32c3":
+	case "esp32", "esp32c3", "esp32s31":
 		// Header format:
 		// https://github.com/espressif/esp-idf/blob/v4.3/components/bootloader_support/include/esp_app_format.h#L71
 		// Note: not adding a SHA256 hash as the binary is modified by
@@ -171,6 +208,10 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	// Write all segments to the image.
 	// https://github.com/espressif/esptool/wiki/Firmware-Image-Format#segment
 	for _, segment := range segments {
+		if chip == "esp32s31" && isFlashMappedSeg(segment) {
+			pad := (int(segment.addr)%0x10000 - (outf.Len()+8)%0x10000 + 0x10000) % 0x10000
+			outf.Write(make([]byte, pad))
+		}
 		binary.Write(outf, binary.LittleEndian, struct {
 			addr   uint32
 			length uint32
@@ -218,7 +259,7 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 }
 
 // The boot code maps the same SPI flash offsets into the instruction and data
-// windows. Keep these windows in sync with targets/esp32c3-flash.ld.
+// windows. Keep these windows in sync with targets/esp32c3-flash.memory.ld.
 func esp32c3FlashOffset(addr uint32) (uint32, bool) {
 	for _, base := range [...]uint32{0x42000000, 0x3c000000} {
 		if addr >= base && addr < base+espFlashImageSize {

@@ -1,0 +1,61 @@
+# pkg/esp — Bare-Metal ESP32 Packages for llgo
+
+Pure bare-metal Go packages for ESP32 RISC-V targets (`esp32c3-flash`,
+`esp32s31-flash`) running directly on the llgo cooperative fiber runtime —
+**no FreeRTOS, no ESP-IDF project scaffolding, and no external glue copy steps**.
+Standard `llgo build -target esp32c3-flash -obin -o app.bin .` compiles and
+links everything automatically via `LLGoFiles` / `LLGoPackage` directives.
+
+## Wireless & Networking Architecture
+
+All vendor binary blobs and protocol stacks are pinned to **ESP-IDF `v6.1.1`**
+and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
+
+| Package | Bare-Metal Targets | Underlying Stack | Notes |
+|---|---|---|---|
+| `pkg/esp/wifi` | ESP32-C3 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, true `libcoexist.a` software coex with BLE |
+| Go stdlib `net` / `pkg/esp/net` | ESP32-C3 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
+| `pkg/esp/tls` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/mbedtls` (Mbed TLS 4.1.1, `v6.1.1`) | Client TLS 1.2/1.3, X.509 PEM/DER & SNI/SAN verification, hardware TRNG, `DialNetConn` stdlib `net.Conn` adapter (~1.3 KiB BSS) |
+| `pkg/esp/espnow` | ESP32-C3 | `pkg/esp/internal/radio` (`esp_now.h`) | Connectionless MAC-layer TX/RX over WiFi radio, peer table, broadcast, channel switch |
+| `pkg/esp/ble` | ESP32-C3 (NimBLE)<br>ESP32-S31 (Bluedroid) | C3: `pkg/esp/internal/nimble` (NimBLE)<br>S31: `pkg/esp/internal/bluedroid` (shared BTDM) | BLE GAP scan/adv + GATT client/server. Pure-BLE chips use lightweight NimBLE; dual-mode S31 shares Bluedroid with Classic BT (zero NimBLE linked) |
+| `pkg/esp/bt` | ESP32-S31 | `pkg/esp/internal/bluedroid` (`libbluedroid_btdm.a`, `v6.1.1`) | Classic Bluetooth (BR/EDR) GAP + SPP server/stream; shares one BTDM controller & Bluedroid Host with `pkg/esp/ble` via refcounted lifecycle coordinator |
+| `pkg/esp/ws` | All | Pure Go RFC 6455 | Client/server WebSocket over caller-supplied `net.Conn` |
+
+## Peripherals & Other Packages
+
+- **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
+  `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
+  `pkg/esp/touch`, `pkg/esp/bmperf`.
+- **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
+  sentinels preserving raw ESP/lwIP codes).
+
+## Package Layout
+
+```
+pkg/esp/<name>/
+├── <name>.go                 Public Go API (no build tags)
+├── <name>_baremetal.go       //go:build llgo && baremetal (and chip tags where needed)
+├── <name>_baremetal_<chip>.go  Target-specific LLGoFiles / LLGoPackage wiring
+├── _wrap/                    Thin C adapter compiled automatically by llgo
+└── <name>_stub.go            Host / unsupported-chip stubs returning errUnsupported
+```
+
+## Internal Runtime & Blob Packages
+
+- `pkg/esp/internal/blobs/esp32c3`: ESP-IDF `v6.1.1` ESP32-C3 WiFi/PHY/Coex/BT blobs + `MANIFEST.sha256`.
+- `pkg/esp/internal/blobs/esp32s31`: ESP-IDF `v6.1.1` ESP32-S31 BTDM blobs + prebuilt `libbluedroid_btdm.a` + reproducible `//go:generate` build script (`build-bluedroid-v611.sh`) + `llgo_bluedroid_cfg_hash` link-time guard.
+- `pkg/esp/internal/radio`: Bare-metal WiFi/Coex OSAL & ISR framework for ESP32-C3.
+- `pkg/esp/internal/nimble`: Bare-metal NimBLE NPL & BTDM VHCI bridge for ESP32-C3.
+- `pkg/esp/internal/bluedroid`: Shared bare-metal BTDM/Bluedroid OSAL & refcounted lifecycle coordinator for ESP32-S31.
+
+## Demos
+
+- `_demo/esp-wifi-c3`: ESP32-C3 WiFi STA + DHCP + Go stdlib `net` (DNS/TCP/UDP)
+- `_demo/esp-espnow-c3`: ESP32-C3 bare-metal ESP-NOW
+- `_demo/esp-ble-c3`: ESP32-C3 bare-metal BLE (NimBLE scan + GATT + advertising)
+- `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
+- `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
+- `_demo/esp-tls-c3`: ESP32-C3 bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + MITM check + `net.Conn`)
+- `_demo/esp-softap-c3`: ESP32-C3 bare-metal hardware WDT + SoftAP/DHCP Server + AutoReconnect probe
+- `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
+- `_demo/esp-baremetal-periph`: Bare-metal peripheral probes

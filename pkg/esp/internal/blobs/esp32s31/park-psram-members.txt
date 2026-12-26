@@ -1,0 +1,49 @@
+# Members whose .bss parks in the PSRAM NOLOAD section (.psram_bss.prof),
+# matched by object basename suffix, one per line, '#' comments allowed.
+# Classification: the profile/BLE layer's session-time control blocks -
+# A2DP/AVDTP/AVCTP/AVRCP/SBC, SPP/JV/SDP, RFCOMM, and the whole BLE
+# (GATT/SMP/GAP-BLE) stack - none of which the radio touches during BT
+# inquiry windows (the PSRAM load-fault class; see B4-FAULT-REPORT).
+# SRAM-kept: BTM/L2CAP/RFCOMM-FSM/DM/alarm/HCI/controller/btu (the
+# always-live core the inquiry path itself runs through).
+# Zero-init: crt0 zeroes only the SRAM .bss, so the PSRAM bring-up
+# (targets/device/esp/esp32s31-psram.c) zeroes the whole section after
+# the chip comes up - these blocks observe .bss semantics.
+bta_jv_cfg
+btc_a2dp_source
+avdt_api
+gatt_main
+bta_sdp_cfg
+bta_gattc_main
+sbc_analysis
+smp_main
+btm_ble_5_gap
+bta_jv_main
+bta_gatts_main
+sbc_encoder
+btc_gap_ble
+avct_api
+smp_keys
+btc_avrc
+btc_gatts
+avrc_sdp
+bta_av_co
+bta_av_main
+a2d_api
+gatt_utils
+bta_gattc_co
+bta_av_sbc
+bta_ar
+btc_spp
+bta_sdp_act
+bta_jv_act
+bta_sdp
+bta_avrc_co
+btm_ble_gap
+bta_gattc_cache
+btc_a2dp_control
+btm_ble
+gap_api
+sdp_main
+rfc_port_if
+btc_av

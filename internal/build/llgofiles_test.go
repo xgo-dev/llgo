@@ -77,6 +77,23 @@ func TestLLGoFileInputsResolvePathsAndFlags(t *testing.T) {
 	}
 }
 
+func TestLLGoFileInputsExpandPkgDir(t *testing.T) {
+	dir := t.TempDir()
+	pkg := llgoFilesTestPackage(t, dir, "-I${LLGO_PKG_DIR}/inc -I$LLGO_PKG_DIR/inc2 -DTEST=1: wrap.c")
+	inputs, err := llgoPkgFileInputs(&context{}, pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inputs) != 1 {
+		t.Fatalf("LLGoFiles inputs = %#v, want one file", inputs)
+	}
+	wantDir := filepath.ToSlash(dir)
+	wantArgs := []string{"-I" + wantDir + "/inc", "-I" + wantDir + "/inc2", "-DTEST=1"}
+	if !reflect.DeepEqual(inputs[0].compilerArgs, wantArgs) {
+		t.Fatalf("compilerArgs = %#v, want %#v", inputs[0].compilerArgs, wantArgs)
+	}
+}
+
 func TestLLGoFileInputsFrozenCache(t *testing.T) {
 	pkg := llgoFilesTestPackage(t, t.TempDir(), "wrap.c")
 	ctx := &context{llgoFilesFrozen: true}

@@ -148,6 +148,66 @@ func gcPanic(s *c.Char) {
 	c.Exit(2)
 }
 
+// size-class histogram counters (see Alloc)
+var oomHist [7]uint64
+var oomHistBytes [7]uint64
+
+// gcOOMDiag prints the failing request and the fixed-window heap state.
+// Baremetal heaps cannot grow, so an exhaustion here is a budget problem:
+// the console line answers "who asked, and how full was the window" without
+// a debugger. Plain console writes (no Go allocations) - this runs inside
+// the allocator with the world stopped.
+//
+//go:linkname arenaUsedGet C.llgo_osal_arena_used_get
+func arenaUsedGet() uint32
+
+func gcOOMDiag(neededBytes uintptr) {
+	var buf [256]byte
+	// manual formatting: request, window, live blocks, total allocs
+	p := buf[:0]
+	p = append(p, "\n[gc] oom need="...)
+	p = appendUint(p, uint64(neededBytes))
+	p = append(p, " window="...)
+	p = appendUint(p, uint64(heapEnd-heapStart))
+	if au := arenaUsedGet(); au != 0xffffffff {
+		p = append(p, " arenaUsed="...)
+		p = appendUint(p, uint64(au))
+	}
+	p = append(p, " liveBlocks="...)
+	p = appendUint(p, uint64(gcTotalBlocks-gcFreedBlocks))
+	p = append(p, " mallocs="...)
+	p = appendUint(p, gcMallocs)
+	p = append(p, ']')
+	// per-bucket: <count>x<bytes> for >64B classes
+	for i := 2; i < len(oomHist); i++ {
+		if oomHist[i] == 0 {
+			continue
+		}
+		p = append(p, ' ', 'b')
+		p = append(p, '0'+byte(i-2))
+		p = append(p, '=')
+		p = appendUint(p, oomHist[i])
+		p = append(p, '/')
+		p = appendUint(p, oomHistBytes[i])
+	}
+	p = append(p, '\n')
+	c.Fputs((*c.Char)(unsafe.Pointer(&buf[0])), c.Stdout)
+}
+
+func appendUint(p []byte, v uint64) []byte {
+	var tmp [20]byte
+	i := len(tmp)
+	for {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	return append(p, tmp[i:]...)
+}
+
 // blockFromAddr returns a block given an address somewhere in the heap (which
 // might not be heap-aligned).
 func blockFromAddr(addr uintptr) uintptr {
@@ -305,6 +365,16 @@ func gcSetStateIn(segment *heapSegment, blockAddr uintptr, newState uint8) {
 	stateBytePtr := (*uint8)(unsafe.Pointer(segment.metadata + (blockAddr-segment.first)/blocksPerStateByte))
 	*stateBytePtr |= uint8(newState << (((blockAddr - segment.first) % blocksPerStateByte) * stateBits))
 	if gcStateOfIn(segment, blockAddr) != newState {
+		byteAddr := segment.metadata + (blockAddr-segment.first)/blocksPerStateByte
+		var r [6]byte
+		for i := 0; i < 6; i++ {
+			r[i] = *(*uint8)(unsafe.Pointer(byteAddr))
+			for d := 0; d < 200; d++ {
+			}
+		}
+		println("gc: setState failed block=", blockAddr, "new=", newState,
+			"bytes=", r[0], r[1], r[2], r[3], r[4], r[5],
+			"isrNest=", gcIsrNest())
 		gcPanic(c.Str("gc: setState() was not successful"))
 	}
 }
@@ -353,7 +423,27 @@ func isPointer(ptr uintptr) bool {
 // alloc tries to find some free space on the heap, possibly doing a garbage
 // collection cycle if needed. If no space is free, it panics.
 //
+// growTrace prints one grow/alloc-path breadcrumb; the panic-park freezes
+// the machine, so the last lines name the failing branch.
+//
+// GCDisabled turns collections off for the whole session: baremetal
+// BT sessions run with the radio holding Go-heap references from C
+// contexts the conservative stack scan cannot see, so a mid-session
+// collection frees live objects (heap torn, map iterators spinning).
+// The heap window (SRAM + the whole PSRAM chip) is sized for the
+// session's allocations; exhaustion still reports OOM honestly.
+var GCDisabled bool
+
+func SetDisabled(v bool) {
+	GCDisabled = v
+}
+
 //go:noinline
+func growTrace(tag string, a, b, cc uintptr) {
+	// println takes ints directly and allocates nothing.
+	println("[gt]", tag, int(a), int(b), int(cc))
+}
+
 func Alloc(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zeroSizedAlloc)
@@ -363,6 +453,27 @@ func Alloc(size uintptr) unsafe.Pointer {
 
 	gcTotalAlloc += uint64(size)
 	gcMallocs++
+	// size-class histogram for the OOM diagnostic (bucket boundaries in
+	// bytes; last bucket is open-ended)
+	{
+		b := 0
+		switch {
+		case size > 16384:
+			b = 6
+		case size > 4096:
+			b = 5
+		case size > 1024:
+			b = 4
+		case size > 256:
+			b = 3
+		case size > 64:
+			b = 2
+		case size > 16:
+			b = 1
+		}
+		oomHist[b]++
+		oomHistBytes[b] += uint64(size)
+	}
 
 	neededBlocks := (size + (bytesPerBlock - 1)) / bytesPerBlock
 	gcTotalBlocks += uint64(neededBlocks)
@@ -382,7 +493,10 @@ func Alloc(size uintptr) unsafe.Pointer {
 				// could be found. Run a garbage collection cycle to reclaim
 				// free memory and try again.
 				heapScanCount = 2
-				freeBytes := gc()
+				var freeBytes uintptr
+				if !GCDisabled {
+					freeBytes = gc()
+				}
 				heapSize := heapUsableSize()
 				if freeBytes < heapSize/3 {
 					// Ensure there is at least 33% headroom.
@@ -403,6 +517,10 @@ func Alloc(size uintptr) unsafe.Pointer {
 					// Unfortunately the heap could not be increased. This
 					// happens on baremetal systems for example (where all
 					// available RAM has already been dedicated to the heap).
+					// Diagnostic: report the request and the fixed-window heap
+					// state so an exhaustion root cause is visible on the
+					// console (baremetal has no other heap-growth source).
+					gcOOMDiag(neededBlocks * bytesPerBlock)
 					gcPanic(c.Str("out of memory"))
 				}
 			}
@@ -493,7 +611,9 @@ func Realloc(ptr unsafe.Pointer, size uintptr) unsafe.Pointer {
 	}
 
 	newAlloc := Alloc(size)
-	c.Memcpy(newAlloc, ptr, oldSize)
+	// newAlloc is a fresh allocation and cannot overlap ptr, so the
+	// word-block memcpy is safe here.
+	llgoMemcpy(newAlloc, ptr, oldSize)
 	freeObject(ptr)
 
 	return newAlloc
@@ -552,6 +672,9 @@ func GC() uintptr {
 // of the runtime.GC() function. The difference is that it returns the number of
 // free bytes in the heap after the GC is finished.
 func gc() (freeBytes uintptr) {
+	if gcDeferred {
+		return 0
+	}
 	lazyInit()
 	if !gcStopWorld() {
 		// In WASI threads, a pthread may be blocked in uninstrumented C code.
@@ -559,6 +682,8 @@ func gc() (freeBytes uintptr) {
 		// libc arena until the host's shared-memory limit is reached.
 		return 0
 	}
+
+	gcWorldSuspend()
 
 	if gcDebug {
 		println("running collection cycle...")
@@ -578,6 +703,7 @@ func gc() (freeBytes uintptr) {
 	// the next collection cycle.
 	freeBytes = sweep()
 	gcNumGC++
+	gcWorldResume()
 	gcResumeWorld()
 
 	return
@@ -828,7 +954,10 @@ func growHeap(minimum uintptr) bool {
 	if newMetadataSize < oldMetadataSize {
 		gcPanic(c.Str("gc: metadata shrank while growing heap"))
 	}
-	c.Memmove(metadataStart, oldMetadataStart, oldMetadataSize)
+	// The old and new metadata ranges can overlap when the heap grows in
+	// place, so this must stay a memmove. The word-block memmove allocates
+	// nothing and never yields, which the heap-growth path requires.
+	llgoMemmove(metadataStart, oldMetadataStart, oldMetadataSize)
 	c.Memset(unsafe.Add(metadataStart, oldMetadataSize), 0, newMetadataSize-oldMetadataSize)
 	return true
 }
@@ -853,6 +982,9 @@ func growHeapWithWorldStopped(minimum uintptr) bool {
 	gcResumeWorld()
 	return grew
 }
+
+//go:linkname gcIsrNest C.llgo_osal_isr_nest_get
+func gcIsrNest() uintptr
 
 //go:linkname getsp llgo.stackSave
 func getsp() unsafe.Pointer

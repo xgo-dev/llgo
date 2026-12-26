@@ -33,6 +33,7 @@ func main() {
 	if r != "abcabc" {
 		panic("error")
 	}
+	println("reflectmkfn ok")
 }
 
 // CHECK-LABEL: define %"g{{.*}}/runtime/internal/runtime.Slice" @"main.main$1"(%"g{{.*}}/runtime/internal/runtime.Slice" %0){{.*}} {

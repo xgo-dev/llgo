@@ -1,0 +1,50 @@
+esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch + temp, no esp-idf
+gpio loopback ok
+i2c scan found=1
+i2c scan addr=0x50
+i2c register read reg=0x00 val=0xff
+i2c bulk write len=41 ok
+i2c bulk read len=40 ok
+i2c bulk verify ok
+spi init ok khz=10000
+spi transfer n=8 ok rx0=0xff
+spi write-read ok
+spi bulk n=128 ok
+spi deinit ok
+bm-bench spi fd64 cyc/byte=66
+bm-bench spi fd2048 cyc/byte=60
+uart init ok
+uart write-drain n=128 ok
+uart rx timeout ok
+bm-bench uart tx128 cyc/byte=12
+bm-bench uart poll cyc=179
+uart deinit ok
+adc efuse version=0
+adc init config ok
+adc read raw=67729 mv=0
+bm-bench adc conv cyc=315
+adc deinit ok
+i2s tx init ok
+i2s tx write n=0 err=esp error 263
+i2s tx close ok
+i2s rx read n=1024
+i2s rx head=255,255,255,255
+bm-bench i2s read stalled
+i2s rx close ok
+touch init ok
+touch filter ok
+touch config ch2 ok
+touch start ok
+touch read ch2 smooth=0 bench=0
+bm-bench touch read cyc=141
+bm-bench touch poll cyc=61
+touch poll none
+touch stop ok
+touch deinit ok
+temp install ok
+temp start ok
+temp read milli=32000
+bm-bench temp read cyc=148
+temp stop ok
+temp uninstall ok
+esp-baremetal-periph: done
