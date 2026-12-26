@@ -85,6 +85,7 @@ func cguMainCallOrder(cgu *lir.CGU) []string {
 // materialization for the cached dependency (e.g. changing -ldflags -X on dep),
 // Build 3 succeeds cleanly without ever observing ctx2's cancellation.
 func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	modDir := t.TempDir()
@@ -167,6 +168,7 @@ func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
 // a sibling .h header in a package directory invalidates computeNodeSourceDigest
 // and forces CGo + Stage 2 + L3 recompilation with the updated header constant.
 func TestRegression_SiblingHeaderEditInvalidatesSourceDigest(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 	modDir := t.TempDir()
@@ -436,6 +438,7 @@ func TestRegression_RelativeDirAndOutputPathHitsL4Cache(t *testing.T) {
 // defines runtime.init, entry main prepends "runtime.init" before user package
 // inits on both cold and warm-runtime-cache builds.
 func TestRegression_SynthesizedRuntimeInitCalledByEntryMain(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	modDir := t.TempDir()

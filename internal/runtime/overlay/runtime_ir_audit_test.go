@@ -128,6 +128,7 @@ func compileNonFreestandingRuntimeCGU(t *testing.T, spec *target.Spec) *lir.CGU 
 //  7. Shadow-stack switch anchoring, gcHeapLock around gcFindObject/gcFindSpan,
 //     activePanic fast-path clear, and zero custom atomic.Cas spinlocks (AST).
 func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
+	t.Parallel()
 	lirTargets := []struct{ goos, goarch string }{
 		{"darwin", "arm64"},
 		{"linux", "arm64"},
@@ -138,6 +139,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 
 	for _, tc := range lirTargets {
 		t.Run("target_"+tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			fsAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: true})
 			fullAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: false})
@@ -158,6 +160,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 	}
 
 	t.Run("non_freestanding_darwin_arm64", func(t *testing.T) {
+		t.Parallel()
 		spec := resolveSpec(t, "darwin", "arm64")
 		fullAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: false})
 		cgu := compileNonFreestandingRuntimeCGU(t, spec)
@@ -166,6 +169,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 	})
 
 	t.Run("ast_extra_targets", func(t *testing.T) {
+		t.Parallel()
 		jsAST := parseRuntimeOverlayAST(t, overlay.Config{
 			Target: resolveSpec(t, "js", "wasm"), GoMinor: 27, Freestanding: true,
 		})

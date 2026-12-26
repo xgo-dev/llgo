@@ -253,6 +253,7 @@ func parseVerboseCompiledPkgs(t *testing.T, stderr string) int {
 //  4. Callback panic/unwind line fidelity: C-to-Go callback panics and unwinds; verifies lldb `bt`
 //     points to exact real Go source lines (panic + caller) and callback glue carries no fake lines.
 func TestE2E_DWARFDebugInfoColdAndWarmL2Cache(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 	dwarfdump := findLLVMDwarfDump()
 	if dwarfdump == "" {

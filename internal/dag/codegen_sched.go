@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"maps"
 	"math"
 	"os"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/packages"
 )
 
@@ -224,6 +226,23 @@ func (e *l2Entry) releasePkg() {
 	e.pkg = nil
 	e.exportPkg = nil
 	e.pkgMu.Unlock()
+}
+
+func (e *l2Entry) asmMetaSnapshot() (map[string]plan9asm.FuncSig, string, map[string]string) {
+	if e == nil {
+		return nil, "", nil
+	}
+	e.pkgMu.Lock()
+	defer e.pkgMu.Unlock()
+	var sigs map[string]plan9asm.FuncSig
+	if len(e.asmSigs) > 0 {
+		sigs = maps.Clone(e.asmSigs)
+	}
+	var aliases map[string]string
+	if len(e.asmSymAliases) > 0 {
+		aliases = maps.Clone(e.asmSymAliases)
+	}
+	return sigs, e.asmGoAsmH, aliases
 }
 
 func maybeReclaimGiantPkgMemory(estBytes int64) {

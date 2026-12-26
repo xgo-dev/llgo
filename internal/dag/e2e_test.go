@@ -21,12 +21,21 @@ import (
 var e2eSharedCacheDir string
 
 func TestMain(m *testing.M) {
-	if dir, err := os.MkdirTemp("", "llgo-dag-e2e-cache-*"); err == nil {
+	var tempCacheDir string
+	if envCache := strings.TrimSpace(os.Getenv("LLGO_CACHE")); envCache != "" {
+		if absCache, err := filepath.Abs(envCache); err == nil {
+			e2eSharedCacheDir = absCache
+		} else {
+			e2eSharedCacheDir = envCache
+		}
+		_ = os.MkdirAll(e2eSharedCacheDir, 0o700)
+	} else if dir, err := os.MkdirTemp("", "llgo-dag-e2e-cache-*"); err == nil {
+		tempCacheDir = dir
 		e2eSharedCacheDir = dir
 	}
 	code := m.Run()
-	if e2eSharedCacheDir != "" {
-		_ = os.RemoveAll(e2eSharedCacheDir)
+	if tempCacheDir != "" {
+		_ = os.RemoveAll(tempCacheDir)
 	}
 	os.Exit(code)
 }
@@ -159,6 +168,7 @@ func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 // TestE2E_LDFlagsX_ConsecutiveWarmBuilds builds a 3-package Go module
 // consecutively with `-ldflags -X` values A -> B -> A against one warm cache.
 func TestE2E_LDFlagsX_ConsecutiveWarmBuilds(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
@@ -220,6 +230,7 @@ func main() {
 // TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings verifies cold, warm no-edit,
 // and warm in-place entry edit builds plus Chrome trace build timings.
 func TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
@@ -448,6 +459,7 @@ func measureObjectTextBytes(t *testing.T, objBytes []byte) (totalObj int, textBy
 // TestE2E_PreciseShadowGC_And_Coro2Symbol_Measurements verifies cold-branch
 // shrink-wrapped shadow GC, small-callee inlining, and 2-symbol stackless coro.
 func TestE2E_PreciseShadowGC_And_Coro2Symbol_Measurements(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 

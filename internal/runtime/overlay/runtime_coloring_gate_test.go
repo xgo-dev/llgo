@@ -251,6 +251,7 @@ func compileFullRuntimePipeline(t *testing.T, spec *target.Spec, optLevel backen
 //     initiators + exact $resume allowlist (both upper and lower bounds).
 //   - Color 4 (Alloc/MaySafepoint): BOTH MaySuspend==false AND MaySafepoint==true.
 func TestRuntimeFiveColorEffectGate(t *testing.T) {
+	t.Parallel()
 	multiTargets := []struct{ goos, goarch string }{
 		{"darwin", "arm64"},
 		{"linux", "arm64"},
@@ -278,6 +279,7 @@ func TestRuntimeFiveColorEffectGate(t *testing.T) {
 
 		for _, ol := range optLevels {
 			t.Run(tc.goos+"_"+tc.goarch+"_"+ol.name, func(t *testing.T) {
+				t.Parallel()
 				out := compileFreestandingRuntimePipeline(t, spec, ol.opt)
 				auditFiveColorsPipeline(t, tc.goos+"/"+tc.goarch+"/fs/"+ol.name, out, false)
 			})
@@ -291,10 +293,11 @@ func TestRuntimeFiveColorEffectGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
-	defer be.Close()
+	t.Cleanup(func() { _ = be.Close() })
 
 	for _, ol := range optLevels {
 		t.Run("full_host_"+ol.name, func(t *testing.T) {
+			t.Parallel()
 			out := compileFullRuntimePipeline(t, hostSpec, ol.opt)
 			auditFiveColorsPipeline(t, hostSpec.GOOS+"/"+hostSpec.GOARCH+"/full/"+ol.name, out, true)
 

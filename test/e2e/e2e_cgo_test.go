@@ -11,6 +11,7 @@ import (
 //   - os.Setenv / os.Unsetenv synced to libc C.getenv
 //   - defer C.bump_c(&x) both directly and inside a spawned goroutine
 func TestE2E_CGoEdgeCases(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()

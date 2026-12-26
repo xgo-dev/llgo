@@ -136,6 +136,10 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		}
 	}
 	multiPkg := testableCount > 1
+	harness := newTestHarnessCache()
+	if workers, perPkgJobs := testPackageConcurrency(cfg, testableCount); workers > 1 {
+		return runTargetsParallel(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, targets, multiPkg, harness, workers, perPkgJobs)
+	}
 
 	results := make([]*build.TestResult, 0, len(targets))
 	for _, tgt := range targets {
@@ -154,7 +158,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 			continue
 		}
 
-		res, err := runSinglePackageTest(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, tgt, multiPkg)
+		res, err := runSinglePackageTest(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, tgt, multiPkg, harness)
 		if res != nil {
 			results = append(results, res)
 		}
@@ -178,6 +182,7 @@ func runSinglePackageTest(
 	testsGraph *packages.Graph,
 	tgt *testTarget,
 	multiPkg bool,
+	harness *testHarnessCache,
 ) (*build.TestResult, error) {
 	dt, err := discoverPackageTests(tgt, effectiveOverlay)
 	if err != nil {
@@ -189,7 +194,7 @@ func runSinglePackageTest(
 	}
 
 	virtualDir := filepath.Join(tgt.dir, testMainVirtualDirName)
-	harnessGraph, err := loadTestHarnessGraph(cfg, spec, goTC, effectiveOverlay, virtualDir, dt.TestMain != nil)
+	harnessGraph, err := harness.get(cfg, spec, goTC, effectiveOverlay, virtualDir, tgt.goVersion, dt.TestMain != nil)
 	if err != nil {
 		return nil, fmt.Errorf("dag: load test harness for %s: %w", tgt.pkgPath, err)
 	}
