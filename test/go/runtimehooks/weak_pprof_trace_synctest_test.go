@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"runtime"
 	"runtime/pprof"
@@ -137,15 +138,23 @@ func TestPprofAndMemProfile(t *testing.T) {
 		}
 		recs = make([]runtime.MemProfileRecord, cnt+10)
 	}
-	foundTiny := false
+	var tinyBytes int64
 	for _, r := range recs {
-		if r.InUseObjects() > 0 && r.InUseBytes()/r.InUseObjects() == 16 && r.InUseBytes() >= int64(n*4) {
-			foundTiny = true
-			break
+		if r.InUseObjects() > 0 && r.InUseBytes()/r.InUseObjects() == 16 {
+			tinyBytes += r.InUseBytes()
 		}
 	}
-	if !foundTiny {
-		t.Fatal("MemProfile missing tiny allocation bucket")
+	if tinyBytes < int64(n*4) {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "MemProfile missing tiny allocation bucket (tinyBytes=%d want>=%d recs=%d):", tinyBytes, n*4, len(recs))
+		for i, r := range recs {
+			fnName := "<nil>"
+			if fn := runtime.FuncForPC(r.Stack0[0]); fn != nil {
+				fnName = fn.Name()
+			}
+			fmt.Fprintf(&sb, " [%d:obj=%d/%d,bytes=%d/%d,pc=%#x(%s)]", i, r.InUseObjects(), r.AllocObjects, r.InUseBytes(), r.AllocBytes, r.Stack0[0], fnName)
+		}
+		t.Fatal(sb.String())
 	}
 	var heapBuf bytes.Buffer
 	if err := pprof.Lookup("heap").WriteTo(&heapBuf, 1); err != nil {

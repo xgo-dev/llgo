@@ -226,13 +226,18 @@ func (d *Driver) buildReachableCodegenActions(
 					// Entry packages are edited on incremental builds; shard medium-sized
 					// entry packages into 4 stable buckets so single-function edits reuse
 					// sibling shards from the L3 disk cache while tiny entry packages still
-					// hit the small-package bypass.
+					// hit the small-package bypass. Giant generated entry packages use
+					// adaptive sharding (FixedBuckets=0) to bound per-shard clang RSS.
+					fixedBuckets := 4
+					if entrySourceBytes(prep.nodeByPkg[pPath], prep.effectiveOverlay) >= giantEntrySourceThreshold {
+						fixedBuckets = 0
+					}
 					pkgShardOpts = lir.ShardOptions{
 						TargetShardWeight: 8192,
 						SoloFuncWeight:    lir.DefaultSoloFuncWeight,
 						MaxShards:         lir.DefaultMaxShards,
 						MinFuncsToShard:   lir.DefaultMinFuncsToShard,
-						FixedBuckets:      4,
+						FixedBuckets:      fixedBuckets,
 					}
 				}
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
@@ -260,10 +265,21 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.midEndNS.Add(midDur.Nanoseconds())
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
+					// Entry packages are never imported or cross-package inlined
+					// by other packages; release their GoIR before sharding and
+					// native clang codegen to cut peak RSS on giant files.
+					if pPath == prep.entryPkgPath {
+						l2.releasePkg()
+					}
+
 					shards, err := lir.ShardCGU(cgu, pkgShardOpts)
+					cgu = nil
 					releaseMid()
 					if err != nil {
 						return fmt.Errorf("dag: stage 7 shard %s: %w", pPath, err)
+					}
+					if pPath == prep.entryPkgPath {
+						maybeReclaimGiantPkgMemory(estBytes)
 					}
 					pl.goShards = shards
 					pl.goShardKeys = make([][32]byte, len(shards))
@@ -344,14 +360,15 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(pl.goShards) == 1 {
-					cgu := pl.goShards[0]
 					preKey := pl.preObjKey
 					cguKey := pl.goShardKeys[0]
-					taskWeight := max(int64(lir.ShardWeight(cgu)), 1)
+					taskWeight := max(int64(lir.ShardWeight(pl.goShards[0])), 1)
 					addTask(taskWeight, func(tCtx context.Context) error {
 						if err := tCtx.Err(); err != nil {
 							return err
 						}
+						cgu := pl.goShards[0]
+						pl.goShards[0] = nil
 						ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
 							if ref, hit, gerr := diskCache.Get(preKey); gerr == nil && hit {
 								counters.cacheHitCnt.Add(1)
@@ -402,13 +419,14 @@ func (d *Driver) buildReachableCodegenActions(
 				} else if len(pl.goShards) > 1 {
 					for si, sc := range pl.goShards {
 						shardIdx := si
-						shardCGU := sc
 						shardKey := pl.goShardKeys[si]
-						taskWeight := max(int64(lir.ShardWeight(shardCGU)), 1)
+						taskWeight := max(int64(lir.ShardWeight(sc)), 1)
 						addTask(taskWeight, func(tCtx context.Context) error {
 							if err := tCtx.Err(); err != nil {
 								return err
 							}
+							shardCGU := pl.goShards[shardIdx]
+							pl.goShards[shardIdx] = nil
 							if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
 								counters.cacheHitCnt.Add(1)
 								pl.goShardRefs[shardIdx] = ref
@@ -516,7 +534,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
-					if err := runBoundedTasks(sCtx, workerCap, sortWeightedTasks(tasks)); err != nil {
+					if err := runBoundedTasks(sCtx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks)); err != nil {
 						return err
 					}
 				}

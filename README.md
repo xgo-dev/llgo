@@ -1,9 +1,8 @@
 LLGo - A Go compiler based on LLVM
 =====
 
-[![Build Status](https://github.com/xgo-dev/llgo/actions/workflows/newgen.yml/badge.svg)](https://github.com/xgo-dev/llgo/actions/workflows/newgen.yml)
+[![Build Status](https://github.com/xgo-dev/llgo/actions/workflows/ci.yml/badge.svg)](https://github.com/xgo-dev/llgo/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/tag/xgo-dev/llgo.svg?label=release)](https://github.com/xgo-dev/llgo/releases)
-[![Coverage Status](https://codecov.io/gh/xgo-dev/llgo/branch/dev/graph/badge.svg)](https://app.codecov.io/gh/xgo-dev/llgo/tree/dev)
 [![LLGo bindings](https://img.shields.io/badge/llarhub-LLGo_Bindings-brightgreen.svg)](doc/LLGo-Bindings.md)
 [![Benchmark](https://img.shields.io/badge/benchmark-LLGo_vs_Go-yellowgreen.svg)](https://llgo-test.github.io/benchmarks/)
 [![GoDoc](https://pkg.go.dev/badge/github.com/xgo-dev/llgo.svg)](https://pkg.go.dev/github.com/xgo-dev/llgo)
@@ -66,7 +65,7 @@ The supported WebAssembly profiles combine a memory ABI with a host ABI.
 `-target wasi` emits a Memory32 WASI Preview 1 module. Raw
 `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` select the Go-compatible
 JavaScript and WASI host contracts. See the [target & WebAssembly design](doc/design/06-backend-llvm-targets-debug.md)
-for the NewGen WebAssembly profile and target architecture.
+for the LLGo WebAssembly profile and target architecture.
 
 WebAssembly goroutine stacks have fixed sizes. For deeply recursive workloads,
 set `-goroutine-stack-size=2MB` when building (the existing `-pthread-stack-size`
@@ -183,7 +182,7 @@ type Handler func(data unsafe.Pointer) c.Int
 type WinProc func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 ```
 
-The older `//llgo:type C` and `//llgo:type stdcall` spellings are **retired** in LLGo NewGen (`LLGO0105` error with fix-it pointing to `//llgo:cdecl` / `//llgo:stdcall`). Use `//llgo:cdecl` and `//llgo:stdcall` on standalone named function types. A type may carry only one calling-convention directive; combining them (for example `//llgo:cdecl` together with `//llgo:stdcall`) is reported as an error.
+The older `//llgo:type C` and `//llgo:type stdcall` spellings are **retired** in LLGo (`LLGO0105` error with fix-it pointing to `//llgo:cdecl` / `//llgo:stdcall`). Use `//llgo:cdecl` and `//llgo:stdcall` on standalone named function types. A type may carry only one calling-convention directive; combining them (for example `//llgo:cdecl` together with `//llgo:stdcall`) is reported as an error.
 
 #### Host-layout structs
 
@@ -483,7 +482,7 @@ For source builds and Pixi, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Go environment
 
-> **Current NewGen `dev` CLI subset**: The in-tree `cmd/llgo` currently implements `build`, `run`, `test`, `tool compile`, `ir`, `env` (printing `GOOS`, `GOARCH`, `GOROOT`, `LLGO_ROOT`, `LLGO_CACHE`, `LLGO_CLANG`), `clean` (`-cache`, `-cache-dir`), `version`, and `help`. The broader `env` flags (`-json`, `-target`, `-changed`, `-w`, `-u`) and Go-toolchain subcommands (`mod`, `list`, `get`, `fix`, `generate`, `vet`, `fmt`, `work`, `install`) described below track the full CLI parity target.
+> **Current LLGo `dev` CLI subset**: The in-tree `cmd/llgo` currently implements `build`, `run`, `test`, `tool compile`, `ir`, `env` (printing `GOOS`, `GOARCH`, `GOROOT`, `LLGO_ROOT`, `LLGO_CACHE`, `LLGO_CLANG`), `clean` (`-cache`, `-cache-dir`), `version`, and `help`. The broader `env` flags (`-json`, `-target`, `-changed`, `-w`, `-u`) and Go-toolchain subcommands (`mod`, `list`, `get`, `fix`, `generate`, `vet`, `fmt`, `work`, `install`) described below track the full CLI parity target.
 
 Use `llgo env GOOS GOARCH` to query Go environment values and `llgo env LLGO_ROOT LLGO_RUNTIME_DIR LLGO_LLVM_VERSION` to inspect the LLGo installation and selected LLVM toolchain. With no variable names it prints both sets. `-json` provides machine-readable output, and `-target name` adds the resolved `LLGO_TARGET_*` fields for an embedded target without downloading tools or building libraries. For `LLGO_*` fields, `-changed` includes only values explicitly set in the process environment and omits derived values; Go fields retain the underlying `go env -changed` behavior. Paths for optional packaged tools are empty when the payload is not installed.
 
@@ -504,6 +503,10 @@ Module maintenance does not inject LLGo-specific build tags. Go's `tidy` and `ve
 `llgo get`, `llgo fix`, `llgo generate`, and `llgo vet` use the Go toolchain with LLGo's build tags and accept `-target` to select the target GOOS, GOARCH, and tags. `llgo fmt` and `llgo work` forward arguments unchanged; `go fmt` already includes files excluded by build constraints.
 
 `build`, `clean`, `install`, `run`, `test`, `version`, and `tool compile` remain LLGo-specific. The Go `bug`, `doc`, and `telemetry` commands are not exposed: the first and last operate Go services, while `go doc` cannot select LLGo-only sources because it has no build-tag option.
+
+## Roadmap & Progress
+
+Live feature status, priorities, and the two-level implementation checklist for `dev` are tracked in [Issue #3465 (LLGo Feature Roadmap & Progress Checklist)](https://github.com/xgo-dev/llgo/issues/3465).
 
 ## Contributing
 

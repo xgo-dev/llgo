@@ -1,7 +1,7 @@
 $script:LLGoRepository = 'xgo-dev/llgo'
 $script:LLGoGoVersion = '1.27.0'
 $script:LLGoLLVMMinMajor = 16
-$script:LLGoLLVMDefaultVersion = '22.1.8'
+$script:LLGoLLVMDefaultVersion = '23.1.6'
 
 function ConvertTo-LLGoArchitecture {
   param([Parameter(Mandatory = $true)][string]$Architecture)

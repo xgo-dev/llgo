@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Fast, deterministic cross-platform regression gate for LLGo CI.
+#
+# Usage:
+#   chore/ci_curated_gate.sh --llgo <path> [--cache-dir <dir>] [--mode auto|unix|windows]
+#
+# Stages:
+#   1. All platforms (Linux, macOS, Windows):
+#      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
+#      - test/goroot compile + errorcheck smoke via `llgo tool compile`
+#   2. Unix platforms (macOS and Linux when clang is installed):
+#      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
+#   3. Windows platform:
+#      - Keeps CI Windows-safe while runtime.Pinner (needed by Go 1.27
+#        internal/poll/fd_windows.go -> os/testing) is tracked separately;
+#        real multi-feature + Win32/C //llgo:link .exe execution runs in
+#        the Windows workflow smoke step.
+
+set -euo pipefail
+
+LLGO_BIN="${LLGO:-}"
+CACHE_DIR="${LLGO_CACHE:-}"
+MODE="auto"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --llgo)
+      LLGO_BIN="$2"
+      shift 2
+      ;;
+    --cache-dir)
+      CACHE_DIR="$2"
+      shift 2
+      ;;
+    --mode)
+      MODE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,18p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "ci_curated_gate.sh: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "$LLGO_BIN" ]]; then
+  echo "ci_curated_gate.sh: --llgo <path> (or LLGO env var) is required" >&2
+  exit 2
+fi
+if [[ ! -x "$LLGO_BIN" && ! -f "$LLGO_BIN" ]]; then
+  echo "ci_curated_gate.sh: llgo binary not found: $LLGO_BIN" >&2
+  exit 2
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export GOMEMLIMIT="${GOMEMLIMIT:-2GiB}"
+export GOGC="${GOGC:-50}"
+export GOWORK=off
+
+if [[ "$MODE" == "auto" ]]; then
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) MODE="windows" ;;
+    *) MODE="unix" ;;
+  esac
+fi
+
+OWN_CACHE=0
+if [[ -z "$CACHE_DIR" ]]; then
+  CACHE_DIR="$(mktemp -d)"
+  OWN_CACHE=1
+  trap 'rm -rf "$CACHE_DIR"' EXIT
+else
+  mkdir -p "$CACHE_DIR"
+fi
+
+to_native_path() {
+  local p="$1"
+  if [[ "$MODE" == "windows" ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+LLGO_ABS="$(cd "$(dirname "$LLGO_BIN")" && pwd)/$(basename "$LLGO_BIN")"
+CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
+LLGO_NATIVE="$(to_native_path "$LLGO_ABS")"
+CACHE_NATIVE="$(to_native_path "$CACHE_ABS")"
+GOROOT_NATIVE="$(go env GOROOT)"
+
+START_TS="$(date +%s)"
+echo "==> [gate] mode=${MODE} llgo=${LLGO_NATIVE}"
+
+# Stage 1A: llgo tool compile CLI flag & frontend diagnostic compatibility.
+T0="$(date +%s)"
+echo "==> [gate] Stage 1A: test/cmd/llgo (-tags llgo TestToolCompile)"
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_NATIVE" go test -tags llgo -count=1 -run '^TestToolCompile' ./cmd/llgo
+)
+echo "==> [gate] Stage 1A passed ($(( $(date +%s) - T0 ))s)"
+
+# Stage 1B: Upstream GOROOT/test compile + errorcheck smoke via llgo tool compile.
+T0="$(date +%s)"
+echo "==> [gate] Stage 1B: test/goroot compile/errorcheck smoke (6 cases)"
+(
+  cd "$REPO_ROOT/test"
+  go test -count=1 -run '^TestGoRootRunCases$' ./goroot -args \
+    -goroot "$GOROOT_NATIVE" \
+    -llgo "$LLGO_NATIVE" \
+    -dirs . \
+    -directive-mode coverage \
+    -directives compile,errorcheck \
+    -case '^(append1|assign|assign1|blank1|cannotassign|empty)\.go$'
+)
+echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
+
+if [[ "$MODE" == "windows" ]]; then
+  echo "==> [gate] Windows curated gate complete ($(( $(date +%s) - START_TS ))s)"
+  exit 0
+fi
+
+# Stage 2 (Unix): Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
+if ! command -v clang >/dev/null 2>&1; then
+  echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
+  echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"
+  exit 0
+fi
+
+CURATED_PKGS=(
+  ./std/bytes
+  ./std/strings
+  ./std/fmt
+  ./std/sort
+  ./std/slices
+  ./std/maps
+  ./std/strconv
+  ./std/errors
+  ./std/sync/atomic
+  ./std/encoding/json
+  ./std/regexp
+  ./std/text/template
+  ./go/linkname
+  ./go/reflectmethod
+  ./go/coro
+  ./go/defersemantics
+  ./go/multicore
+  ./go/reflectabi
+  ./go/runtimeabi
+  ./go/runtimehooks
+  ./go/semantics
+  ./escape/allocs
+  ./escape/noescape_alloc
+)
+
+T0="$(date +%s)"
+echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_PKGS[@]} packages)"
+(
+  cd "$REPO_ROOT/test"
+  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
+)
+echo "==> [gate] Stage 2 passed ($(( $(date +%s) - T0 ))s)"
+
+T0="$(date +%s)"
+echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 ./e2e/...
+)
+echo "==> [gate] Stage 3 passed ($(( $(date +%s) - T0 ))s)"
+echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"
