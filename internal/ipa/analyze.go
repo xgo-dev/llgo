@@ -46,7 +46,8 @@ type analyzeState struct {
 	liveMethodNames      map[string]bool
 	ifaceMethodSets      map[string][]string
 	qualSlotsByBare      map[string][]string
-	liveRecvSlots        map[string]map[string]string
+	liveRecvSlots        map[string]map[string]recvSlotTarget
+	slotNoDevirt         map[string]bool
 
 	allMTActivated      bool
 	methodMetaActivated bool
@@ -110,7 +111,8 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		liveMethodNames:      make(map[string]bool),
 		ifaceMethodSets:      make(map[string][]string),
 		qualSlotsByBare:      make(map[string][]string),
-		liveRecvSlots:        make(map[string]map[string]string),
+		liveRecvSlots:        make(map[string]map[string]recvSlotTarget),
+		slotNoDevirt:         make(map[string]bool),
 		allMTActivated:       opts.PluginHostOpenWorld,
 		methodMetaActivated:  opts.PluginHostOpenWorld,
 	}
