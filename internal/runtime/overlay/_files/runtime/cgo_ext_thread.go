@@ -224,6 +224,7 @@ func gcExtEnableMultiM() {
 	rtAtomicStoreSeq32(&rtMultiM, 1)
 	rtAtomicFence()
 	rtAtomicStoreSeq32(&gcInProgress, 0)
+	rtSysmonEnsureStarted()
 }
 
 // rtAttachForeignM binds an OS thread not created by the Go runtime (e.g. a
@@ -367,13 +368,12 @@ func cgocallbackEnter() int32 {
 				exitsyscall()
 			}
 			restoreState = mCStateInC
-		} else {
+		} else if mp.id < 0 {
 			rtExitIdleM(mp)
-			if mp.id < 0 {
-				restoreState = mCStateIdle
-			} else {
-				restoreState = mCStateInC
-			}
+			restoreState = mCStateIdle
+		} else {
+			exitsyscall()
+			restoreState = mCStateInC
 		}
 		mp.activePanic = nil
 	}
@@ -431,7 +431,11 @@ func cgocallbackExit(saved int32) {
 	mp.activeLoop = activeLoop
 	if restore == mCStateInC {
 		mp.activePanic = ehActivePanicPtr()
+		mp.syscallTick++
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 	} else if restore == mCStateIdle {
 		if mp.extNode != nil {
 			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
@@ -489,7 +493,11 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	}
 	if restore == mCStateInC {
 		mp.activePanic = ehActivePanicPtr()
+		mp.syscallTick++
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 	} else if restore == mCStateIdle {
 		if mp.extNode != nil {
 			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle

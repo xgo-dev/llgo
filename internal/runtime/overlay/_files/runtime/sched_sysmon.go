@@ -1,0 +1,354 @@
+//go:build llgo && !(embedded && sched_none)
+
+package runtime
+
+import "unsafe"
+
+// Lazy sysmon OS thread, blocking syscall P handoff (entersyscallblock),
+// and single-word atomic syscall exit slow path (exitsyscallSlow).
+//
+// sysmon starts lazily only after rtMultiM transitions to 1 on a thread-capable
+// OS, backs off to 10ms while Ps are active, parks at 0 Hz when all Ps are
+// idle, and retakes Ps from Ms blocked in mCStateInC for >= 5ms whenever
+// runnable work, netpoll waiters, timers, or P waiters require progress.
+// Modular rtSysmonTick also provides the hook point for cooperative preemption.
+
+const (
+	rtSysmonMinSleepNs int64 = 2_000_000  // 2ms active polling quantum
+	rtSysmonMaxSleepNs int64 = 10_000_000 // 10ms idle-active backoff cap
+	rtSysmonRetakeNs   int64 = 5_000_000  // 5ms (>= 2 ticks) syscall retake threshold
+)
+
+var (
+	rtSysmonStarted  uint32 // Atomic: 0=not started, 1=started
+	rtSysmonParked   uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
+	rtSysmonFutex    uint32 // Atomic futex wake sequence for sysmon
+	rtSysmonInRetake uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
+	rtSysmonTickCnt  uint64 // Monotonic sysmon tick counter
+)
+
+//go:nosplit
+func rtSysmonEnsureStarted() {
+	if rtMultiM == 0 || !osSupportsThreads() {
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
+		return
+	}
+	if rtAtomicCas32(&rtSysmonStarted, 0, 1) {
+		entry := rtSysmonEntryPC
+		if entry == nil || !osThreadStart(entry, nil) {
+			rtAtomicStoreSeq32(&rtSysmonStarted, 0)
+		}
+	}
+}
+
+//go:nosplit
+func rtSysmonWake() {
+	if rtAtomicLoadRelaxed32(&rtSysmonParked) == 0 {
+		return
+	}
+	rtAtomicXadd32(&rtSysmonFutex, 1)
+	osFutexWake(&rtSysmonFutex, 1)
+}
+
+//go:nosplit
+func rtSysmonCanParkIdle() bool {
+	return rtAtomicLoad64(&rtRunningPMask) == 0 &&
+		rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
+		!rtAnyPNonEmpty() &&
+		rtAtomicLoadRelaxed32(&rtPWaiters) == 0
+}
+
+// rtSysmonEntry is the OS thread start routine for the background sysmon thread.
+// It intentionally runs without a Go mState (gTLS.m == nil) so it never blocks
+// STW GC and never returns on Linux raw-clone threads.
+//
+//go:noinline
+//go:nosplit
+func rtSysmonEntry(arg unsafe.Pointer) unsafe.Pointer {
+	_ = arg
+	gTLS.m = nil
+	gTLS.curG = nil
+	gTLS.gcFrame = nil
+	gTLS.suspFrame = nil
+	gTLS.closureCtx = nil
+	rtSysmonLoop()
+	return nil
+}
+
+//go:nosplit
+func rtSysmonLoop() {
+	sleepNs := rtSysmonMinSleepNs
+	for {
+		if rtSysmonCanParkIdle() {
+			seq := rtAtomicLoad32(&rtSysmonFutex)
+			rtAtomicStoreSeq32(&rtSysmonParked, 1)
+			rtAtomicFence()
+			if rtSysmonCanParkIdle() && rtAtomicLoad32(&rtSysmonFutex) == seq {
+				osFutexWait(&rtSysmonFutex, seq, -1)
+			}
+			rtAtomicStoreSeq32(&rtSysmonParked, 0)
+			sleepNs = rtSysmonMinSleepNs
+			continue
+		}
+
+		seq := rtAtomicLoad32(&rtSysmonFutex)
+		osFutexWait(&rtSysmonFutex, seq, sleepNs)
+		rtAtomicXadd64(&rtSysmonTickCnt, 1)
+
+		now := osNanotime()
+		anyInC, hasWork := rtSysmonTick(now)
+		if anyInC || hasWork {
+			sleepNs = rtSysmonMinSleepNs
+		} else if sleepNs < rtSysmonMaxSleepNs {
+			sleepNs *= 2
+			if sleepNs > rtSysmonMaxSleepNs {
+				sleepNs = rtSysmonMaxSleepNs
+			}
+		}
+	}
+}
+
+// rtSysmonTick executes one sysmon pass: retakes Ps from long-blocked syscall
+// Ms and kicks idle Ps if stranded work or overdue timers exist.
+//
+//go:nosplit
+func rtSysmonTick(now int64) (anyInC, hasWork bool) {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		return true, false
+	}
+	rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
+		return true, false
+	}
+	var retook bool
+	anyInC, retook = rtSysmonScanMs(now)
+	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
+
+	if retook {
+		rtWakeP()
+		hasWork = true
+	}
+	if rtSysmonKickIdle(now) {
+		hasWork = true
+	}
+	return anyInC, hasWork
+}
+
+//go:nosplit
+func rtSysmonScanMs(now int64) (anyInC, retook bool) {
+	np := rtNumProcs()
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp.id < 0 {
+			continue
+		}
+		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+		if (st != mCStateInC && st != mCStateDetachedSTW) || pp == nil {
+			mp.sysmonInCSince = 0
+			continue
+		}
+		anyInC = true
+		tick := rtAtomicLoadRelaxed32(&mp.syscallTick)
+		if mp.sysmonInCSince == 0 || mp.sysmonSyscallTick != tick {
+			mp.sysmonInCSince = now
+			mp.sysmonSyscallTick = tick
+			continue
+		}
+		if now-mp.sysmonInCSince < rtSysmonRetakeNs {
+			continue
+		}
+		needRetake := !pRunqEmpty(pp) ||
+			rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
+			rtAnyPNonEmpty() ||
+			rtPollWaiterCount() > 0 ||
+			rtTimerCount() > 0 ||
+			rtAtomicLoadRelaxed32(&rtPWaiters) > 0 ||
+			pp.id >= np
+		if needRetake && rtSysmonRetakeOne(mp, st) {
+			retook = true
+		}
+	}
+	return anyInC, retook
+}
+
+// rtSysmonRetakeOne atomically transitions mp from mCStateInC (or post-STW
+// mCStateDetachedSTW) to mCStateDetachedSysmon BEFORE detaching mp.p
+// (single-word atomic protocol), then releases P to idle without blocking on
+// STW or thread spawns.
+//
+//go:nosplit
+func rtSysmonRetakeOne(mp *mState, expected int32) bool {
+	if expected != mCStateInC && expected != mCStateDetachedSTW {
+		return false
+	}
+	rtAtomicXadd32(&mp.retakePending, 1)
+	if !rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(expected), uint32(mCStateDetachedSysmon)) {
+		rtAtomicXadd32(&mp.retakePending, -1)
+		return false
+	}
+	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	mp.sysmonInCSince = 0
+	if pp != nil {
+		rtAtomicStore32(&mp.inSyscallDetached, 1)
+		rtAtomicXadd32(&rtDetachedMs, 1)
+		rtReleasePCommon(mp, pp, true, false)
+	}
+	rtAtomicXadd32(&mp.retakePending, -1)
+	return pp != nil
+}
+
+// rtSysmonKickIdle wakes idle Ps when runnable work or overdue timers exist
+// so zero wakeups can be permanently stranded.
+//
+//go:nosplit
+func rtSysmonKickIdle(now int64) bool {
+	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()
+	overdueTimer := false
+	if rtTimerCount() > 0 {
+		if next := rtNextTimerDeadlineNs(); next > 0 && next <= now {
+			overdueTimer = true
+		}
+	}
+	if !hasWork && !overdueTimer {
+		return false
+	}
+	if rtIdlePCount() > 0 {
+		am := rtAtomicLoad64(&rtActivePMask)
+		for am != 0 {
+			i := rtTrailingZeros64(am)
+			am &= am - 1
+			if i >= rtMaxP {
+				break
+			}
+			if rtAtomicLoadRelaxed32(&rtAllP[i].directHandoffs) != 0 {
+				rtAtomicStore32(&rtAllP[i].directHandoffs, 0)
+			}
+		}
+		// Reset stale wake tokens without losing waiters so rtWakeP can issue a fresh wakeup.
+		rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
+		rtWakeP()
+		if overdueTimer && rtAtomicLoad32(&rtNetpollOwner) != 0 {
+			netpollBreak()
+		}
+	}
+	return true
+}
+
+// entersyscallblock eagerly detaches mp's P before a known blocking OS wait
+// using the single-word atomic mCStateDetachedSysmon + retakePending protocol,
+// immediately waking/spawning a replacement M to take over P.
+//
+//go:nosplit
+func entersyscallblock() {
+	mp := rtCurrentM()
+	if mp == nil {
+		return
+	}
+	mp.activePanic = ehActivePanicPtr()
+	mp.syscallTick++
+	if rtMultiM == 0 || mp.id < 0 {
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+		return
+	}
+	rtAtomicXadd32(&mp.retakePending, 1)
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
+	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	if pp != nil {
+		rtAtomicStore32(&mp.inSyscallDetached, 1)
+		rtAtomicXadd32(&rtDetachedMs, 1)
+		rtReleasePCommon(mp, pp, true, true)
+	}
+	rtAtomicXadd32(&mp.retakePending, -1)
+}
+
+// exitsyscallSlow handles slow exits from C/syscalls when fast-path
+// CAS(mCStateInC -> mCStateGo) failed due to STW GC or sysmon P retake.
+//
+//go:noinline
+//go:nosplit
+func exitsyscallSlow(mp *mState) {
+	for {
+		for rtAtomicLoadSeq32(&mp.retakePending) != 0 {
+			rtProcPause()
+		}
+		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+		if st == mCStateInC {
+			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+					gcSTWPark()
+				}
+				break
+			}
+			continue
+		}
+		if st == mCStateGo {
+			gcSTWCheck()
+			break
+		}
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			seq := rtAtomicLoad32(&gcSTWSeq)
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			}
+			continue
+		}
+		switch st {
+		case mCStateDetachedSTW:
+			if mp.id < 0 || rtAtomicLoadPtr(&mp.p) != nil {
+				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
+					if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+						gcSTWPark()
+					}
+					goto haveStateGo
+				}
+				continue
+			}
+			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateIdle)) {
+				if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
+					rtAtomicXadd32(&rtDetachedMs, -1)
+				}
+				rtReacquirePFromSyscall(mp)
+				goto haveStateGo
+			}
+		case mCStateDetachedSysmon, mCStateDetachedBoth:
+			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(st), uint32(mCStateIdle)) {
+				if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
+					rtAtomicXadd32(&rtDetachedMs, -1)
+				}
+				if mp.id >= 0 && rtMultiM != 0 {
+					rtReacquirePFromSyscall(mp)
+				} else {
+					rtExitIdleM(mp)
+				}
+				goto haveStateGo
+			}
+		case mCStateIdle:
+			if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
+				rtAtomicXadd32(&rtDetachedMs, -1)
+			}
+			if mp.id >= 0 && rtMultiM != 0 {
+				rtReacquirePFromSyscall(mp)
+			} else {
+				rtExitIdleM(mp)
+			}
+			goto haveStateGo
+		case mCStateSTWParked:
+			seq := rtAtomicLoad32(&gcSTWSeq)
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			}
+		}
+	}
+haveStateGo:
+	if mp.id >= 0 && rtMultiM != 0 {
+		rtEnsurePForGo(mp)
+	}
+	mp.activePanic = nil
+	mp.cbUnwindRoot = nil
+}

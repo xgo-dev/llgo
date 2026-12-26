@@ -196,7 +196,7 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 		}
 		seq := rtAtomicLoad32(&rtProfWakeSeq)
 		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtProfDataLen == 0 {
-			entersyscall()
+			entersyscallblock()
 			osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
 			exitsyscall()
 		}

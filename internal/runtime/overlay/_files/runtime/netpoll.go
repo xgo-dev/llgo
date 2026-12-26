@@ -399,6 +399,10 @@ func rtPollWait(ctx uintptr, mode int) int {
 	netpollPoll(0)
 
 	for {
+		var parkSeq uint32
+		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
+		}
 		rtPollLock.lock()
 		if pd.seq != seq {
 			rtPollLock.unlock()
@@ -421,9 +425,14 @@ func rtPollWait(ctx uintptr, mode int) int {
 			rtPollLock.unlock()
 			return pollNoError
 		}
+		rtPollSetWaiterLocked(pd, mode, gp)
 		rtPollLock.unlock()
 
-		rtScheduleStep(true)
+		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+			rtLockedMParkPoll(rtCurrentM(), gp, parkSeq)
+		} else {
+			rtScheduleStep(true)
+		}
 	}
 }
 

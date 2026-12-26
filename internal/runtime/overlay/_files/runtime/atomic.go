@@ -265,8 +265,10 @@ func internalAtomicCasPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointe
 //go:linkname atomicProcPin sync/atomic.runtime_procPin
 //go:nosplit
 func atomicProcPin() int {
-	if mp := gTLS.m; mp != nil && mp.p != nil {
-		return int((*pState)(mp.p).id)
+	if mp := gTLS.m; mp != nil {
+		if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil {
+			return int(pp.id)
+		}
 	}
 	return 0
 }

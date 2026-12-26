@@ -72,27 +72,35 @@ func gcStopTheWorld(self *mState) {
 
 	spins := 0
 	for {
-		allStopped := true
-		for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-			if mp == self {
-				continue
-			}
-			st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
-			switch st {
-			case mCStateSTWParked, mCStateDetachedSTW:
-				continue
-			case mCStateIdle:
-				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle), uint32(mCStateDetachedSTW)) {
+		allStopped := rtAtomicLoadSeq32(&rtSysmonInRetake) == 0
+		if allStopped {
+			for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+				if mp == self {
 					continue
 				}
-				allStopped = false
-			case mCStateInC:
-				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateDetachedSTW)) {
+				st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+				switch st {
+				case mCStateSTWParked, mCStateDetachedSTW, mCStateDetachedBoth:
 					continue
+				case mCStateIdle:
+					if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle), uint32(mCStateDetachedSTW)) {
+						continue
+					}
+					allStopped = false
+				case mCStateInC:
+					if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateDetachedSTW)) {
+						continue
+					}
+					allStopped = false
+				case mCStateDetachedSysmon:
+					if rtAtomicLoadSeq32(&mp.retakePending) == 0 &&
+						rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon), uint32(mCStateDetachedBoth)) {
+						continue
+					}
+					allStopped = false
+				default:
+					allStopped = false
 				}
-				allStopped = false
-			default:
-				allStopped = false
 			}
 		}
 		if allStopped {

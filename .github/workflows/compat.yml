@@ -310,8 +310,8 @@ jobs:
 
           # Stage-2 built by Stage-1 llgo.
           GOWORK=off "$TMP_DIR/llgo1" build -O0 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/llgo2" ./cmd/llgo
-          "$TMP_DIR/llgo2" version
-          "$TMP_DIR/llgo2" env GOOS GOARCH GOROOT LLGO_CACHE
+          timeout --kill-after=30s 10m "$TMP_DIR/llgo2" version
+          timeout --kill-after=30s 10m "$TMP_DIR/llgo2" env GOOS GOARCH GOROOT LLGO_CACHE
 
           mkdir -p "$TMP_DIR/smoke"
           cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
@@ -328,10 +328,10 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            "$TMP_DIR/llgo2" tool compile main.go
-            GOWORK=off "$TMP_DIR/llgo2" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke2.ll"
+            timeout --kill-after=30s 10m "$TMP_DIR/llgo2" tool compile main.go
+            GOWORK=off timeout --kill-after=30s 10m "$TMP_DIR/llgo2" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke2.ll"
             grep -q '@"main.main"' "$TMP_DIR/smoke2.ll"
-            GOWORK=off "$TMP_DIR/llgo2" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
-            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            GOWORK=off timeout --kill-after=30s 10m "$TMP_DIR/llgo2" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$(timeout --kill-after=30s 10m "$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-selfhost-ok" ]]
           )
