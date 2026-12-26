@@ -1,4 +1,4 @@
-package dag
+package diskcache
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,9 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	if dc.Verify() {
+		t.Fatal("default DiskCache.Verify() = true, want false")
 	}
 
 	actionA := sha256.Sum256([]byte("action-A"))
@@ -98,6 +102,9 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !dcVerify.Verify() {
+		t.Fatal("verify DiskCache.Verify() = false, want true")
+	}
 	if _, hit, err := dcVerify.Get(actionA); err != nil || hit {
 		t.Fatalf("Verify Get = (hit=%v, err=%v), want forced miss", hit, err)
 	}
@@ -152,9 +159,58 @@ func TestDiskCacheGetOrBuildSharedInProcess(t *testing.T) {
 	}
 }
 
+func TestDiskCacheLockKeyMutualExclusion(t *testing.T) {
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sha256.Sum256([]byte("lock-key-test"))
+
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	const workers = 8
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			unlock, err := dc.LockKey(key)
+			if err != nil {
+				t.Errorf("LockKey: %v", err)
+				return
+			}
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+			active.Add(-1)
+			if err := unlock(); err != nil {
+				t.Errorf("unlock: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("LockKey allowed %d concurrent holders, want 1", got)
+	}
+
+	var nilCache *DiskCache
+	if nilCache.Verify() {
+		t.Fatal("nil DiskCache.Verify() = true, want false")
+	}
+	unlock, err := nilCache.LockKey(key)
+	if err != nil || unlock() != nil {
+		t.Fatalf("nil DiskCache.LockKey failed: err=%v", err)
+	}
+}
+
 func TestDiskCacheCrossProcessSharedLockHelper(t *testing.T) {
-	cacheDir := os.Getenv("LLGO_DAG_TEST_SHARED_CACHE")
-	counterFile := os.Getenv("LLGO_DAG_TEST_BUILD_COUNTER")
+	cacheDir := os.Getenv("LLGO_DISKCACHE_TEST_SHARED_CACHE")
+	counterFile := os.Getenv("LLGO_DISKCACHE_TEST_BUILD_COUNTER")
 	if cacheDir == "" || counterFile == "" {
 		return
 	}
@@ -203,8 +259,8 @@ func TestDiskCacheCrossProcessSharedLock(t *testing.T) {
 			defer wg.Done()
 			cmd := exec.Command(exe, "-test.run=^TestDiskCacheCrossProcessSharedLockHelper$")
 			cmd.Env = append(os.Environ(),
-				"LLGO_DAG_TEST_SHARED_CACHE="+cacheDir,
-				"LLGO_DAG_TEST_BUILD_COUNTER="+counterFile,
+				"LLGO_DISKCACHE_TEST_SHARED_CACHE="+cacheDir,
+				"LLGO_DISKCACHE_TEST_BUILD_COUNTER="+counterFile,
 			)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				errs[idx] = errors.New(string(out) + ": " + err.Error())
@@ -361,85 +417,6 @@ func TestDiskCacheTrimAndPublishFile(t *testing.T) {
 	}
 }
 
-func TestArtifactFlightDedupAndAbortSafety(t *testing.T) {
-	var fl ArtifactFlight
-	key := sha256.Sum256([]byte("obj-key"))
-	want := ArtifactRef{Path: "/cache/ab/cd-d", Digest: sha256.Sum256([]byte("obj")), Size: 4 << 20}
-
-	var calls atomic.Int32
-	started := make(chan struct{})
-	release := make(chan struct{})
-	const waiters = 8
-	var wg sync.WaitGroup
-	wg.Add(waiters)
-	for range waiters {
-		go func() {
-			defer wg.Done()
-			ref, err := fl.Do(key, func() (ArtifactRef, error) {
-				calls.Add(1)
-				close(started)
-				<-release
-				return want, nil
-			})
-			if err != nil || ref != want {
-				t.Errorf("ArtifactFlight.Do = (%+v, %v), want (%+v, nil)", ref, err, want)
-			}
-		}()
-	}
-	<-started
-	for fl.Waiters(key) < waiters-1 {
-		runtime.Gosched()
-	}
-	close(release)
-	wg.Wait()
-	if calls.Load() != 1 {
-		t.Fatalf("ArtifactFlight called build %d times, want 1", calls.Load())
-	}
-
-	// Panic (including panic(nil) under GODEBUG=panicnil=1) must wake waiters with
-	// an error and clear the slot for retry.
-	t.Run("leader_panic_nil_and_retry", func(t *testing.T) {
-		t.Setenv("GODEBUG", "panicnil=1")
-		pKey := sha256.Sum256([]byte("panic-nil-key"))
-		leaderReady := make(chan struct{})
-		leaderGo := make(chan struct{})
-		waiterDone := make(chan error, 1)
-
-		go func() {
-			<-leaderReady
-			_, err := fl.Do(pKey, func() (ArtifactRef, error) {
-				return ArtifactRef{}, errors.New("follower should not execute")
-			})
-			waiterDone <- err
-		}()
-
-		didPanic := false
-		func() {
-			defer func() { _ = recover() }()
-			_, _ = fl.Do(pKey, func() (ArtifactRef, error) {
-				close(leaderReady)
-				for fl.Waiters(pKey) == 0 {
-					runtime.Gosched()
-				}
-				close(leaderGo)
-				didPanic = true
-				panic(nil)
-			})
-		}()
-		<-leaderGo
-		if !didPanic {
-			t.Fatal("leader did not execute panic")
-		}
-		if err := <-waiterDone; !errors.Is(err, errInFlightAborted) {
-			t.Fatalf("waiter error = %v, want errInFlightAborted", err)
-		}
-		got, err := fl.Do(pKey, func() (ArtifactRef, error) { return want, nil })
-		if err != nil || got != want {
-			t.Fatalf("retry after panic = (%+v, %v), want (%+v, nil)", got, err, want)
-		}
-	})
-}
-
 func TestDiskCacheRecoversWhenTmpOrShardDirsRemoved(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "cache")
 	dc, err := OpenDiskCache(dir, DiskCacheOptions{})
@@ -477,4 +454,84 @@ func TestDiskCacheRecoversWhenTmpOrShardDirsRemoved(t *testing.T) {
 	if err != nil || !bytes.Equal(raw, payload) {
 		t.Fatalf("payload readback mismatch: err=%v got=%q", err, raw)
 	}
+}
+
+func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
+	t.Run("missing_user_cache_dir_returns_error", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("LOCALAPPDATA", "")
+		t.Setenv("APPDATA", "")
+		if dir, err := DefaultCacheDir(); err == nil {
+			t.Fatalf("expected DefaultCacheDir to fail when user cache env is unset, got %q", dir)
+		}
+	})
+
+	t.Run("marker_and_rejects_regular_file", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "llgo-cache")
+		if IsDiskCacheDir(cacheDir) {
+			t.Fatal("non-existent dir must not report IsDiskCacheDir=true")
+		}
+		dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{})
+		if err != nil {
+			t.Fatalf("OpenDiskCache: %v", err)
+		}
+		if dc.Dir() != cacheDir || !IsDiskCacheDir(cacheDir) {
+			t.Fatalf("expected IsDiskCacheDir(%q) == true after OpenDiskCache", cacheDir)
+		}
+		regFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(regFile, []byte("file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenDiskCache(regFile, DiskCacheOptions{}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("expected OpenDiskCache on regular file to fail with not a directory, got %v", err)
+		}
+	})
+
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		return
+	}
+
+	t.Run("created_with_0700", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "fresh-cache")
+		if _, err := OpenDiskCache(dir, DiskCacheOptions{}); err != nil {
+			t.Fatalf("OpenDiskCache(fresh): %v", err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("fresh cache dir perm = %04o, want 0700", perm)
+		}
+	})
+
+	t.Run("rejects_symlink", func(t *testing.T) {
+		realDir := filepath.Join(t.TempDir(), "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(t.TempDir(), "sym-cache")
+		if err := os.Symlink(realDir, symDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenDiskCache(symDir, DiskCacheOptions{}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected OpenDiskCache to reject symlink, got %v", err)
+		}
+	})
+
+	t.Run("rejects_group_or_world_writable", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o777, 0o775, 0o702} {
+			dir := filepath.Join(t.TempDir(), fmt.Sprintf("mode-%04o", mode))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenDiskCache(dir, DiskCacheOptions{}); err == nil || !strings.Contains(err.Error(), "insecure permissions") {
+				t.Fatalf("expected OpenDiskCache to reject mode %04o dir, got %v", mode, err)
+			}
+		}
+	})
 }

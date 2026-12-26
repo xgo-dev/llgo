@@ -15,7 +15,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/diskcache"
 	"github.com/xgo-dev/llgo/types"
 )
 
@@ -246,5 +246,5 @@ func writeFileAtomic(dst string, data []byte) error {
 			return err
 		}
 	}
-	return dag.PublishFile(dst, data, 0o644)
+	return diskcache.PublishFile(dst, data, 0o644)
 }

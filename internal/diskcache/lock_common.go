@@ -1,4 +1,4 @@
-package dag
+package diskcache
 
 import "sync"
 

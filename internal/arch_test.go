@@ -67,6 +67,7 @@ var packageLayerRules = map[string]layerRule{
 
 	// Internal strictly one-way compiler pipeline
 	"internal/bitvec":            {stdlibOnly: true},
+	"internal/diskcache":         {stdlibOnly: true},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
@@ -99,8 +100,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain"}},
-	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
-	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/dag"}},
+	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
 }
@@ -436,6 +437,24 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
 			t.Fatal("expected guardrail to reject internal/dag importing internal/toolcompile, got 0 violations")
+		}
+	})
+
+	t.Run("toolcompile_import_dag", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/toolcompile/bad.go", "package toolcompile\nimport _ \"github.com/xgo-dev/llgo/internal/dag\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/toolcompile importing internal/dag, got 0 violations")
+		}
+	})
+
+	t.Run("diskcache_import_module", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/diskcache/bad.go", "package diskcache\nimport _ \"github.com/xgo-dev/llgo/target\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/diskcache importing non-stdlib package, got 0 violations")
 		}
 	})
 

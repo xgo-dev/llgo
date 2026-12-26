@@ -157,16 +157,6 @@ func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte,
 	return slices.Clone(c.val), c.err
 }
 
-// ArtifactRef is an immutable handle to a verified, content-addressed on-disk
-// artifact (matching cmd/go's cache.GetFile and llgo2's DoObj). Sharing
-// ArtifactRef across concurrent waiters avoids O(waiters * objSize) buffer
-// cloning under cold builds.
-type ArtifactRef struct {
-	Path   string
-	Digest [32]byte
-	Size   int64
-}
-
 type artifactFlightCall struct {
 	done    chan struct{}
 	waiters int

@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/diskcache"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
@@ -34,7 +34,7 @@ type importer struct {
 	gopaths        []string
 	modRoot        string
 	modPath        string
-	diskCache      *dag.DiskCache
+	diskCache      *diskcache.DiskCache
 	buildCtx       gobuild.Context
 	goExperiment   string
 	pkgs           map[string]*gotypes.Package
@@ -82,9 +82,9 @@ func newImporter(
 		}
 	}
 
-	var dc *dag.DiskCache
+	var dc *diskcache.DiskCache
 	if cacheDir != "" {
-		opened, err := dag.OpenDiskCache(cacheDir, dag.DiskCacheOptions{})
+		opened, err := diskcache.OpenDiskCache(cacheDir, diskcache.DiskCacheOptions{})
 		if err != nil {
 			if explicitCacheDir {
 				return nil, fmt.Errorf("compile: open cache dir %s: %w", cacheDir, err)

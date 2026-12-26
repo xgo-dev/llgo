@@ -16,7 +16,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/diskcache"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
@@ -121,7 +121,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		cacheDir = strings.TrimSpace(envGet("LLGO_CACHE"))
 	}
 	if cacheDir == "" {
-		if defDir, derr := dag.DefaultCacheDir(); derr == nil {
+		if defDir, derr := diskcache.DefaultCacheDir(); derr == nil {
 			cacheDir = defDir
 		}
 	}

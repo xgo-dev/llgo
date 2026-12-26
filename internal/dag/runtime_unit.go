@@ -249,7 +249,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	// Coordinate concurrent drivers/processes sharing diskCache so only one
 	// builder runs the pure-Go runtime pipeline and compiles its shards.
 	if diskCache != nil {
-		unlock, lerr := lockFile(diskCache.lockPath(manifestKey))
+		unlock, lerr := diskCache.LockKey(manifestKey)
 		if lerr != nil {
 			return nil, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
 		}

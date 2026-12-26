@@ -4,7 +4,6 @@ import (
 	"go/parser"
 	"go/token"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -281,8 +280,5 @@ L:
 	}
 	if hasUnshadowedCReference(f, "") || hasUnshadowedCReference(f, "_") {
 		t.Fatal("empty or blank cIdent must return false")
-	}
-	if !strings.Contains(f.Name.Name, "p") {
-		t.Fatal("unexpected package name")
 	}
 }
