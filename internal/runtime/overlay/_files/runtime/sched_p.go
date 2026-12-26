@@ -99,7 +99,7 @@ func rtAtomicAnd64(p *uint64, mask uint64) {
 
 //go:nosplit
 func rtNumProcs() int32 {
-	np := int32(rtAtomicLoad32(&rtMaxProcsVal))
+	np := int32(rtAtomicLoadRelaxed32(&rtMaxProcsVal))
 	if np < 1 {
 		return 1
 	}
@@ -118,6 +118,15 @@ func rtValidPMask(np int32) uint64 {
 		return ^uint64(0)
 	}
 	return (uint64(1) << uint32(np)) - 1
+}
+
+// rtHasIdleP reports in O(1) without popcount whether at least one P in
+// [0, GOMAXPROCS) is currently idle.
+//
+//go:nosplit
+func rtHasIdleP() bool {
+	valid := rtValidPMask(rtNumProcs())
+	return (rtAtomicLoad64(&rtRunningPMask) & valid) != valid
 }
 
 // rtIdlePCount returns the exact count of idle Ps with id < GOMAXPROCS derived
@@ -144,7 +153,6 @@ func rtTryAcquirePSlot(idx int32) *pState {
 		if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
 			pp := &rtAllP[idx]
 			pp.id = idx
-			rtAtomicStore32(&pp.status, pStatusRunning)
 			rtAtomicOr64(&rtActivePMask, bit)
 			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 				rtSysmonWake()
@@ -257,7 +265,6 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 	} else {
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
-	rtAtomicStore32(&pp.status, pStatusIdle)
 	rtAtomicAnd64(&rtRunningPMask, ^bit)
 	if pp.id < np {
 		rtAtomicFence()
@@ -286,9 +293,84 @@ func rtReleasePIdle(mp *mState) {
 	}
 }
 
+// rtEnsurePYieldTicket posts at most one yield ticket per active P waiter so
+// returning syscall/main Ms make progress without triggering a yield storm
+// across all GOMAXPROCS-1 running Ms.
+//
+//go:nosplit
+func rtEnsurePYieldTicket() {
+	for {
+		w := rtAtomicLoadRelaxed32(&rtPWaiters)
+		t := rtAtomicLoadRelaxed32(&rtPYieldTickets)
+		if t >= w {
+			return
+		}
+		if rtAtomicCas32(&rtPYieldTickets, t, t+1) {
+			return
+		}
+	}
+}
+
+//go:nosplit
+func rtTrimPYieldTickets() {
+	for {
+		w := rtAtomicLoadRelaxed32(&rtPWaiters)
+		t := rtAtomicLoadRelaxed32(&rtPYieldTickets)
+		if t <= w {
+			return
+		}
+		if rtAtomicCas32(&rtPYieldTickets, t, w) {
+			return
+		}
+	}
+}
+
+//go:nosplit
+func rtTryClaimPYieldTicket() bool {
+	for {
+		t := rtAtomicLoadRelaxed32(&rtPYieldTickets)
+		if t == 0 {
+			return false
+		}
+		if rtAtomicCas32(&rtPYieldTickets, t, t-1) {
+			return true
+		}
+	}
+}
+
+// rtTryYieldPForWaiter yields mp's P when a P waiter has posted a yield ticket,
+// letting at most one P-holding M yield per waiter and waiting briefly in
+// mCStateIdle for the waiter to claim the released P.
+//
+//go:nosplit
+func rtTryYieldPForWaiter(mp *mState) bool {
+	if rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0 || !rtTryClaimPYieldTicket() {
+		return false
+	}
+	wseq := rtAtomicLoad32(&rtPWaitersSeq)
+	rtReleasePIdle(mp)
+	if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+		prevPanic := mp.activePanic
+		if prevPanic == nil {
+			mp.activePanic = ehActivePanicPtr()
+		}
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		rtAtomicFence()
+		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			osFutexWait(&rtPWaitersSeq, wseq, 250_000)
+		}
+		rtExitIdleM(mp)
+		mp.activePanic = prevPanic
+	} else {
+		osYield()
+	}
+	return true
+}
+
 // rtReacquirePFromSyscall reacquires a P for an M currently in mCStateIdle (or
-// mCStateDetachedSTW) with mp.p == nil, cooperating with STW GC and notifying
-// active workers via rtPWaiters / rtPWaitersSeq to prevent reacquire livelock.
+// mCStateDetachedSTW) with mp.p == nil, cooperating with STW GC and posting a
+// single yield ticket per waiter via rtPYieldTickets / rtPWaitersSeq to prevent
+// both reacquire livelock and yield storms.
 // On return, mp holds a valid P in [0, GOMAXPROCS) and is in mCStateGo.
 //
 //go:noinline
@@ -321,6 +403,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 		}
 
 		rtAtomicXadd32(&rtPWaiters, 1)
+		rtEnsurePYieldTicket()
 		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
 		}
@@ -342,10 +425,12 @@ func rtReacquirePFromSyscall(mp *mState) {
 			if spins < 16 {
 				rtProcPause()
 			} else {
+				rtEnsurePYieldTicket()
 				osFutexWait(&rtPIdleSeq, seq, 250_000)
 			}
 		}
 		rtAtomicXadd32(&rtPWaiters, -1)
+		rtTrimPYieldTickets()
 		rtAtomicXadd32(&rtPWaitersSeq, 1)
 		osFutexWake(&rtPWaitersSeq, 2)
 		rtExitIdleM(mp)
@@ -421,7 +506,6 @@ func rtOnSetGOMAXPROCS(prev, n int) {
 						drained = true
 					}
 					rtAtomicAnd64(&rtActivePMask, ^bit)
-					rtAtomicStore32(&pp.status, pStatusIdle)
 					rtAtomicAnd64(&rtRunningPMask, ^bit)
 					break
 				}

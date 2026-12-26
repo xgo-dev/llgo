@@ -118,21 +118,24 @@ All three concurrency modes share one Go-first `G/M/P` scheduler implementing th
 - **Global Overflow Fairness & Batching**: Every 61st local schedule polls the global overflow runqueue (preventing global starvation); overflow spills and refills move half-queue batches under a dedicated `rqMu`; `select` wakeups flush in 32-coro batches.
 - **Per-P Coroutine Object Pools & Lean Context-Switch Hot Path**: L1-local `G` freelist with O(1) half-return (32 entries) to the global pool eliminates allocation and lock contention on short-lived goroutines. Per-G `dstack` and `cframe` chunks attach lazily so short-lived goroutines that never allocate a side-stack or coroutine frame pay only a single null check on step entry/exit instead of saving and restoring 8 TLS fields on every resume.
 
-### 4.2 Three-Layer Preemption
-1. **10 ms `sysmon` Preemption Quantum**: Background `sysmon` sets the global/per-P preemption flag every 10 ms (matching Go's `forcePreemptNS`).
-2. **Compiler `Loop Strip-Mining`** (Stage 4): Hoists safepoint/preemption checks out of hot loops to stride boundaries while leaving proven pure-leaf inner loops check-free.
-3. **Busy-Poll Loop Promotion** (Stage 5): Guarantees cooperative preemption inside tight polling loops under `GOMAXPROCS=1`.
+### 4.2 Cooperative Preemption & Polling
+1. **Compiler Loop Preemption / Safepoints**: Hoists safepoint checks (`gcSTWCheck` / `preemptCheck`) out of hot loops to stride boundaries while leaving proven pure-leaf inner loops check-free.
+2. **Modular `sysmon` Hook Point**: Background `sysmon` runs an adaptive-backoff tick loop (`rtSysmonTick`, 2 ms -> 10 ms backoff, 0 Hz futex park when all `P`s are idle) ready to arm cooperative loop preemption flags alongside syscall `P` retake.
+3. **Busy-Poll Cooperative Yielding**: Cooperative yield points guarantee fairness inside tight polling loops under `GOMAXPROCS=1`.
 
-### 4.3 Anti-Blocking (Dual-Mode I/O + Lazy `Detach-M` + `sysmon` Retake)
+### 4.3 Anti-Blocking (Dual-Mode I/O + Lazy/Eager `Detach-M` + `sysmon` Retake)
 - **Mode 1 — Event-Driven Netpoller**: Edge-triggered `kqueue` (`EV_CLEAR` on Darwin/BSD), `epoll` (`EPOLLET` on Linux), and `IOCP` (Windows), synchronized with full `seq_cst` Dekker memory barriers (safe on ARMv8.3+ `+rcpc`) for microsecond wakeup latency and instant `pollUnblock`/`pollClose`/deadline delivery.
-- **Mode 2 — Explicit `entersyscall`/`exitsyscall` `Detach-M`**: Blocking syscalls and non-pollable fds proactively hand off their `P` so runnable goroutines never stall.
-- **Zero-Overhead Lazy CGo `Detach-M` + `sysmon` Retake**: Entering C writes a single per-`M` timestamp/flag (`m.inCSince = 1`, ~1.5 ns). If a C call remains blocked past the retake threshold, `sysmon` asynchronously detaches `M` and hands its `P` to another idle/new worker `M` — blocking C calls can never starve `GOMAXPROCS`.
+- **Mode 2 — Lazy `entersyscall` + `sysmon` Retake & Eager `entersyscallblock`**:
+  - **`entersyscall` (Lazy Fast Path)**: Bumps per-`M` `mp.syscallTick` atomically and stores `mCStateInC` (zero locks, zero heap allocations); under `GOMAXPROCS=1`, lazily activates multi-M when another live goroutine exists (`rtNumG > 1`) so pure-Go single-P programs keep the `rtMultiM == 0` fast path.
+  - **`entersyscallblock` (Eager Handoff)**: Known long-blocking OS waits immediately transition `mp.cState` to `mCStateDetachedSysmon` under `mp.retakePending`, detach `mp.p`, and wake/spawn a replacement `M`.
+  - **Lazy `sysmon` Retake**: When an `M` stays in `mCStateInC` (or post-STW `mCStateDetachedSTW`) with unchanged `syscallTick` past the 5 ms retake threshold and runnable work, netpoll waiters, timers, `rtPWaiters`, or a retired `P` require progress, `sysmon` atomically CASes `mp.cState -> mCStateDetachedSysmon` under `mp.retakePending` **before** detaching `mp.p` and releasing the `P` to idle.
 
 ### 4.4 Anti-Thread-Pool Explosion & Idle Efficiency
-- **Hard Worker `M` Cap**: Active + parked worker threads are strictly bounded by `GOMAXPROCS + detached/syscall Ms`, and **in-flight OS thread spawns are capped at `<= idle Ps`** — preventing goroutine bursts or thundering herds from spawning runaway OS thread pools.
+- **Hard Worker `M` Cap**: Active + parked worker threads are strictly bounded by `min(rtMaxM-1, GOMAXPROCS + detached + locked + needWorker)` (`rtMaxM = 512`, lazily allocated from 16 KiB OS page slabs with zero upfront BSS cost), and **in-flight OS thread spawns are capped at `<= idle Ps`** — preventing goroutine bursts or thundering herds from spawning runaway OS thread pools.
+- **Single-Yield P-Waiter Tickets (`rtPWaiters` / `rtPYieldTickets`)**: Returning syscall/main `M`s waiting to reacquire a `P` post at most one yield ticket per waiter so at most one P-holding `M` yields per waiter (preventing both reacquire livelock and yield storms across `GOMAXPROCS`).
 - **Packed 64-Bit `parkState` (`(waiters << 32) | tokens`, `tokens <= waiters`)**: Follows `llgo2`'s waiter-first parking protocol (`m_park_enter()` increments `waiters` before rechecking work queues and calling `futex_wait`/`m_park_exit()`, while `wakep` issues a wake token strictly when `waiters > tokens`, then increments `futexSeq`, then calls `futex_wake`), preserving `tokens <= waiters` on every reachable state with zero lost-wakeup deadlocks within the bounded model (2 workers, 2 items, without injected kernel spurious wakeups; exhaustively verified in [internal/coro/sched_model_test.go](../../internal/coro/sched_model_test.go)).
 - **Bounded Adaptive Spinning (`<= 2` Spinning Ms)**: At most 2 `M`s may spin searching for work simultaneously; `wakep` suppresses redundant OS thread wakeups whenever `spinning > 0`, cutting `futex`/`ulock` thrashing under bursty RPC loads.
-- **Adaptive Backoff `sysmon` & `0 Hz` `os/signal`**: `sysmon` backs off exponentially when no `M` is blocked in C/syscall; `os/signal` blocks via self-pipe on netpoll (`0 Hz` idle CPU).
+- **Adaptive Backoff `sysmon` & `0 Hz` `os/signal`**: `sysmon` backs off exponentially from 2 ms to 10 ms whenever nothing is retaken and no stranded work exists (including while `M`s sit in long syscalls) and parks at 0 Hz via futex when all `P`s are idle; `os/signal` blocks via self-pipe on netpoll (`0 Hz` idle CPU).
 - **Deadlock Detection**: Detects `all goroutines are asleep - deadlock!` accurately across netpoll, timers, channels, and `runtime.Goexit` on `main`.
 
 ### 4.5 Channels, `select`, `iter.Pull`, Sharded Timers, `sync`, and `synctest`

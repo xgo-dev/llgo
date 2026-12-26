@@ -20,11 +20,12 @@ const (
 )
 
 var (
-	rtSysmonStarted  uint32 // Atomic: 0=not started, 1=started
-	rtSysmonParked   uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
-	rtSysmonFutex    uint32 // Atomic futex wake sequence for sysmon
-	rtSysmonInRetake uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
-	rtSysmonTickCnt  uint64 // Monotonic sysmon tick counter
+	rtSysmonStarted        uint32 // Atomic: 0=not started, 1=started
+	rtSysmonParked         uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
+	rtSysmonFutex          uint32 // Atomic futex wake sequence for sysmon
+	rtSysmonInRetake       uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
+	rtSysmonLastRunnext    [rtMaxP]unsafe.Pointer
+	rtSysmonLastRunnextGen [rtMaxP]uint32
 )
 
 //go:nosplit
@@ -98,11 +99,10 @@ func rtSysmonLoop() {
 
 		seq := rtAtomicLoad32(&rtSysmonFutex)
 		osFutexWait(&rtSysmonFutex, seq, sleepNs)
-		rtAtomicXadd64(&rtSysmonTickCnt, 1)
 
 		now := osNanotime()
-		anyInC, hasWork := rtSysmonTick(now)
-		if anyInC || hasWork {
+		retook, hasWork := rtSysmonTick(now)
+		if retook || hasWork {
 			sleepNs = rtSysmonMinSleepNs
 		} else if sleepNs < rtSysmonMaxSleepNs {
 			sleepNs *= 2
@@ -117,17 +117,16 @@ func rtSysmonLoop() {
 // Ms and kicks idle Ps if stranded work or overdue timers exist.
 //
 //go:nosplit
-func rtSysmonTick(now int64) (anyInC, hasWork bool) {
+func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-		return true, false
+		return false, false
 	}
 	rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
 	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 		rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
-		return true, false
+		return false, false
 	}
-	var retook bool
-	anyInC, retook = rtSysmonScanMs(now)
+	retook = rtSysmonScanMs(now)
 	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
 
 	if retook {
@@ -137,12 +136,13 @@ func rtSysmonTick(now int64) (anyInC, hasWork bool) {
 	if rtSysmonKickIdle(now) {
 		hasWork = true
 	}
-	return anyInC, hasWork
+	return retook, hasWork
 }
 
 //go:nosplit
-func rtSysmonScanMs(now int64) (anyInC, retook bool) {
+func rtSysmonScanMs(now int64) bool {
 	np := rtNumProcs()
+	retook := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.id < 0 {
 			continue
@@ -153,7 +153,6 @@ func rtSysmonScanMs(now int64) (anyInC, retook bool) {
 			mp.sysmonInCSince = 0
 			continue
 		}
-		anyInC = true
 		tick := rtAtomicLoadRelaxed32(&mp.syscallTick)
 		if mp.sysmonInCSince == 0 || mp.sysmonSyscallTick != tick {
 			mp.sysmonInCSince = now
@@ -174,7 +173,7 @@ func rtSysmonScanMs(now int64) (anyInC, retook bool) {
 			retook = true
 		}
 	}
-	return anyInC, retook
+	return retook
 }
 
 // rtSysmonRetakeOne atomically transitions mp from mCStateInC (or post-STW
@@ -203,39 +202,52 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	return pp != nil
 }
 
-// rtSysmonKickIdle wakes idle Ps when runnable work or overdue timers exist
-// so zero wakeups can be permanently stranded.
+// rtSysmonKickIdle wakes idle Ps when global/idle-P work, stalled running-P
+// work, or overdue timers exist, without breaking direct-handoff locality for
+// actively progressing channel ping-pong on a running P's runnext.
 //
 //go:nosplit
 func rtSysmonKickIdle(now int64) bool {
-	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()
+	if !rtHasIdleP() {
+		return false
+	}
 	overdueTimer := false
 	if rtTimerCount() > 0 {
 		if next := rtNextTimerDeadlineNs(); next > 0 && next <= now {
 			overdueTimer = true
 		}
 	}
+	staleRunning := false
+	rm := rtAtomicLoad64(&rtRunningPMask)
+	for m := rm; m != 0; {
+		i := rtTrailingZeros64(m)
+		m &= m - 1
+		if i >= rtMaxP {
+			break
+		}
+		pp := &rtAllP[i]
+		rn := rtAtomicLoadPtr(&pp.runnext)
+		gen := rtAtomicLoadRelaxed32(&pp.runnextGen)
+		qLen := rtAtomicLoad32(&pp.runqTail) - rtAtomicLoad32(&pp.runqHead)
+		stuckRunnext := rn != nil && rn == rtSysmonLastRunnext[i] && gen == rtSysmonLastRunnextGen[i]
+		rtSysmonLastRunnext[i] = rn
+		rtSysmonLastRunnextGen[i] = gen
+		if qLen > 0 || stuckRunnext {
+			staleRunning = true
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+				rtAtomicStore32(&pp.directHandoffs, 0)
+			}
+		}
+	}
+	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() || staleRunning
 	if !hasWork && !overdueTimer {
 		return false
 	}
-	if rtIdlePCount() > 0 {
-		am := rtAtomicLoad64(&rtActivePMask)
-		for am != 0 {
-			i := rtTrailingZeros64(am)
-			am &= am - 1
-			if i >= rtMaxP {
-				break
-			}
-			if rtAtomicLoadRelaxed32(&rtAllP[i].directHandoffs) != 0 {
-				rtAtomicStore32(&rtAllP[i].directHandoffs, 0)
-			}
-		}
-		// Reset stale wake tokens without losing waiters so rtWakeP can issue a fresh wakeup.
-		rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
-		rtWakeP()
-		if overdueTimer && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-			netpollBreak()
-		}
+	// Reset stale wake tokens without losing waiters so rtWakeP can issue a fresh wakeup.
+	rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
+	rtWakeP()
+	if overdueTimer && rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		netpollBreak()
 	}
 	return true
 }
@@ -250,8 +262,11 @@ func entersyscallblock() {
 	if mp == nil {
 		return
 	}
+	if rtMultiM == 0 && rtNumG > 1 {
+		rtEnableMultiMForce()
+	}
 	mp.activePanic = ehActivePanicPtr()
-	mp.syscallTick++
+	rtAtomicXadd32(&mp.syscallTick, 1)
 	if rtMultiM == 0 || mp.id < 0 {
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 		return

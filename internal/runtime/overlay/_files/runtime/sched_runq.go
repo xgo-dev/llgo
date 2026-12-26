@@ -97,7 +97,7 @@ func runqPut(gp *g, next bool) bool {
 	mp := rtCurrentM()
 	var pp *pState
 	if mp != nil {
-		pp = (*pState)(rtAtomicLoadPtr(&mp.p))
+		pp = (*pState)(mp.p)
 	}
 	if pp == nil {
 		globRunqPush(gp)
@@ -289,7 +289,7 @@ func runqEmpty() bool {
 		return false
 	}
 	mp := rtCurrentM()
-	if mp != nil && !pRunqEmpty((*pState)(rtAtomicLoadPtr(&mp.p))) {
+	if mp != nil && !pRunqEmpty((*pState)(mp.p)) {
 		return false
 	}
 	if rtMultiM != 0 {
@@ -447,7 +447,7 @@ func rtStealWork(mp *mState, stealRunNext bool) *g {
 //
 //go:nosplit
 func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG *unsafe.Pointer, seenGen *uint32) *g {
-	pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+	pp := (*pState)(mp.p)
 	if pp == nil {
 		return nil
 	}

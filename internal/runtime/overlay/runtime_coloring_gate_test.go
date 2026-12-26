@@ -424,7 +424,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
 		"runtime.exitsyscallSlow", "runtime.rtSysmonRetakeOne", "runtime.rtSysmonLoop",
 		"runtime.rtReacquirePFromSyscall", "runtime.rtEnsurePForGo",
-		"runtime.rtLockedMParkWaitFlag",
+		"runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
 	}
 	for _, sym := range color2 {
 		fn := out.cgu.Func(sym)
@@ -588,8 +588,9 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"entersyscall": true, "entersyscallblock": true,
 		"exitsyscall": true, "exitsyscallSlow": true,
 		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,
-		"rtEnsurePForGo": true, "rtLockedMParkWaitFlag": true,
-		"rtLockedMParkPoll": true, "rtLockedMYield": true,
+		"rtEnsurePForGo": true, "rtTryYieldPForWaiter": true,
+		"rtLockedMParkWaitFlag": true,
+		"rtLockedMParkPoll":     true, "rtLockedMYield": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 		"darwinSyscallN": true, "darwinX509Syscall": true,
 	}

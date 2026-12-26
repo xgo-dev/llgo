@@ -328,7 +328,6 @@ func rtFinishG(gp *g) {
 	if gp.lockedCount > 0 {
 		if mp := gp.lockedM; mp != nil {
 			mp.lockedThread = 0
-			mp.lockedG = nil
 		}
 		gp.lockedCount = 0
 		gp.lockedM = nil

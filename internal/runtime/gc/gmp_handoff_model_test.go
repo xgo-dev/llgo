@@ -118,6 +118,7 @@ type gmpState struct {
 	pOwner          int8 // -1=none, 0=M0, 1=M1
 	runningPMask    bool
 	pWaiters        uint8
+	pYieldTickets   uint8
 	workerWoken     bool
 	g1Queued        bool
 	g1Done          bool
@@ -145,6 +146,9 @@ func (s gmpState) checkInvariants() string {
 	}
 	if s.runningPMask != (s.pOwner != -1) {
 		return fmt.Sprintf("Invariant 1 (runningPMask): runningPMask=%v disagrees with pOwner=%d", s.runningPMask, s.pOwner)
+	}
+	if s.pYieldTickets > s.pWaiters {
+		return fmt.Sprintf("Invariant 1 (Yield Ticket Bound): pYieldTickets=%d > pWaiters=%d", s.pYieldTickets, s.pWaiters)
 	}
 	m0ExecGo := s.m0PC == gm0RunPostSyscallGo && s.m0State == gmpGo
 	m1ExecGo := s.m1PC == gm1RunG1 && s.m1State == gmpGo
@@ -293,8 +297,11 @@ func gmpNextStates(s gmpState, mut gmpMutant) []gmpEdge {
 				ns := s
 				ns.m0State = gmpIdle
 				ns.pWaiters++
+				if ns.pYieldTickets < ns.pWaiters {
+					ns.pYieldTickets++
+				}
 				ns.m0PC = gm0ExitReacquireP
-				add("M0:enterReacquireP(cIdle,pWaiters++)", ns)
+				add("M0:enterReacquireP(cIdle,pWaiters++,ticket++)", ns)
 			}
 		}
 
@@ -306,6 +313,9 @@ func gmpNextStates(s gmpState, mut gmpMutant) []gmpEdge {
 			ns.runningPMask = true
 			if ns.pWaiters > 0 {
 				ns.pWaiters--
+			}
+			if ns.pYieldTickets > ns.pWaiters {
+				ns.pYieldTickets = ns.pWaiters
 			}
 			ns.m0State = gmpGo
 			ns.m0PC = gm0RunPostSyscallGo
@@ -473,6 +483,9 @@ func gmpNextStates(s gmpState, mut gmpMutant) []gmpEdge {
 			}
 		} else {
 			ns := s
+			if ns.pYieldTickets > 0 {
+				ns.pYieldTickets--
+			}
 			if ns.m1HasP {
 				ns.m1HasP = false
 				ns.pOwner = -1
@@ -480,7 +493,7 @@ func gmpNextStates(s gmpState, mut gmpMutant) []gmpEdge {
 			}
 			ns.m1State = gmpIdle
 			ns.m1PC = gm1Done
-			add("M1:yieldOrReleaseP0->ParkIdle", ns)
+			add("M1:claimTicketOrIdleReleaseP->ParkIdle", ns)
 		}
 	}
 

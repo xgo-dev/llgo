@@ -132,8 +132,10 @@ func rtSpinPause(n int) {
 }
 
 // rtMultiM is 0 while the process executes on a single OS thread (zero-lock
-// single-M fast path) and transitions monotonically to 1 strictly outside all
-// runtime locks before spawning the first worker OS thread.
+// single-M fast path, including pure-Go GOMAXPROCS=1 workloads) and
+// transitions monotonically to 1 strictly outside all runtime locks before
+// starting sysmon, spawning the first worker OS thread, or attaching a foreign
+// OS thread.
 var rtMultiM uint32
 
 // rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,
@@ -266,7 +268,7 @@ func internalAtomicCasPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointe
 //go:nosplit
 func atomicProcPin() int {
 	if mp := gTLS.m; mp != nil {
-		if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
 			return int(pp.id)
 		}
 	}

@@ -173,7 +173,6 @@ func leafLockOSThreadResume(tls, frame, retOut unsafe.Pointer) int32 {
 	gp.lockedCount++
 	gp.lockedM = mp
 	mp.lockedThread++
-	mp.lockedG = unsafe.Pointer(gp)
 	return coroDone
 }
 
@@ -184,7 +183,7 @@ func LockOSThread() {
 	if mp == nil || gp == nil {
 		return
 	}
-	rtEnableMultiM()
+	rtEnableMultiMForce()
 	// A child goroutine executing on gMainM (with mainG pinned underneath on
 	// gMainM's OS stack) must migrate onto a worker M before locking so
 	// blocking while locked never traps mainG below it on gMainM.
@@ -200,7 +199,6 @@ func LockOSThread() {
 	gp.lockedCount++
 	gp.lockedM = mp
 	mp.lockedThread++
-	mp.lockedG = unsafe.Pointer(gp)
 }
 
 func UnlockOSThread() {
@@ -217,9 +215,6 @@ func UnlockOSThread() {
 	}
 	if gp.lockedCount == 0 {
 		gp.lockedM = nil
-		if mp.lockedThread == 0 {
-			mp.lockedG = nil
-		}
 	}
 }
 
@@ -312,7 +307,7 @@ func rtSyncProcPin() int {
 	}
 	id := 0
 	if mp != nil {
-		if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
 			id = int(pp.id)
 		}
 	}

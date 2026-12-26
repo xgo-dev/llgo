@@ -434,7 +434,7 @@ func cgocallbackExit(saved int32) {
 	mp.activeLoop = activeLoop
 	if restore == mCStateInC {
 		mp.activePanic = ehActivePanicPtr()
-		mp.syscallTick++
+		rtAtomicXadd32(&mp.syscallTick, 1)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
@@ -496,7 +496,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	}
 	if restore == mCStateInC {
 		mp.activePanic = ehActivePanicPtr()
-		mp.syscallTick++
+		rtAtomicXadd32(&mp.syscallTick, 1)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()

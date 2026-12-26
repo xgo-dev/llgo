@@ -5,9 +5,11 @@ package runtime
 import "unsafe"
 
 // Cooperative Stop-The-World (STW) GC handshake for the M:N runtime.
-// Uses the single-state-word CAS(mCStateIdle/mCStateInC -> mCStateDetachedSTW)
-// protocol from Proposal 04 so STW never waits on blocked/idle threads and
-// no mutator can enter Go code while STW is scanning roots or sweeping spans.
+// Uses the single-state-word atomic CAS protocol across mCStateIdle,
+// mCStateInC, mCStateDetachedSTW, mCStateDetachedSysmon, and
+// mCStateDetachedBoth, synchronizing with lazy sysmon via rtSysmonInRetake
+// and per-M retakePending so STW never waits on blocked/idle threads and no
+// mutator can enter Go code while STW is scanning roots or sweeping spans.
 
 var (
 	gcSTWRequested uint32  // Atomic: 0=normal, 1=STW active

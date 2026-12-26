@@ -125,7 +125,7 @@ func rtCommitParkedG(mp *mState, gp *g) {
 			return
 		}
 		if mp != nil {
-			if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil {
+			if pp := (*pState)(mp.p); pp != nil {
 				pRunqPut(pp, gp, false)
 			} else {
 				globRunqPush(gp)
@@ -150,7 +150,7 @@ func rtCommitParkedG(mp *mState, gp *g) {
 	gp.parked, gp.waitReason, gp.status = false, waitReasonZero, gRunnable
 	var pp *pState
 	if mp != nil {
-		pp = (*pState)(rtAtomicLoadPtr(&mp.p))
+		pp = (*pState)(mp.p)
 	}
 	if pp == nil {
 		globRunqPush(gp)
@@ -360,7 +360,7 @@ func rtStepG(gp *g) {
 
 //go:nosplit
 func rtFindRunnableFast(mp *mState) *g {
-	pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+	pp := (*pState)(mp.p)
 	if pp != nil {
 		if rtMultiM != 0 {
 			pp.schedTick++
@@ -413,25 +413,13 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 	gcSTWCheck()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
-		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+		pp := (*pState)(mp.p)
 		if pp != nil && pp.id >= rtNumProcs() {
 			rtReleasePIdle(mp)
 			pp = nil
 		}
-		if pp != nil && rtAtomicLoadSeq32(&rtPWaiters) > 0 && (done == nil || rtAtomicLoad32(done) == 0) {
-			wseq := rtAtomicLoad32(&rtPWaitersSeq)
-			rtReleasePIdle(mp)
+		if pp != nil && (done == nil || rtAtomicLoad32(done) == 0) && rtTryYieldPForWaiter(mp) {
 			pp = nil
-			if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtIdlePCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-				rtAtomicFence()
-				if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtIdlePCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-					osFutexWait(&rtPWaitersSeq, wseq, 250_000)
-				}
-				rtExitIdleM(mp)
-			} else {
-				osYield()
-			}
 		}
 		if pp == nil {
 			if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
@@ -537,18 +525,19 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
 			rtAtomicFence()
 			delayNs := rtDelayUntil(rtNextTimerDeadlineNs())
-			if done == nil || rtAtomicLoad32(done) == 0 {
+			if (done == nil || rtAtomicLoad32(done) == 0) &&
+				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
 			rtAtomicStore32(&rtNetpollOwner, 0)
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
-				if rtAtomicLoadPtr(&mp.p) == nil {
+				if mp.p == nil {
 					if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
 						rtAttachP(mp, gotP)
 					}
 				}
-				if rtAtomicLoadPtr(&mp.p) != nil {
+				if mp.p != nil {
 					rtTimersPoll(osNanotime())
 				}
 			}
@@ -558,7 +547,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 			return true
 		}
 
-		if rtIdlePCount() > 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
+		if rtHasIdleP() && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
 			(rtAtomicLoad32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
 				(rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
 			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {

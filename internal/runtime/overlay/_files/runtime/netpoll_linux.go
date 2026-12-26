@@ -133,7 +133,7 @@ func netpollPoll(delayNs int64) int {
 	hadP := false
 	if delayNs != 0 && rtMultiM != 0 {
 		mp = rtCurrentM()
-		if rtAtomicLoadPtr(&mp.p) != nil {
+		if mp.p != nil {
 			hadP = true
 			rtReleasePIdle(mp)
 		}
@@ -144,11 +144,6 @@ func netpollPoll(delayNs int64) int {
 	if mp != nil {
 		rtExitIdleM(mp)
 		mp.activePanic = nil
-		if rtAtomicLoadPtr(&mp.p) == nil {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-				rtAttachP(mp, gotP)
-			}
-		}
 	}
 	if linuxSyscallErr(r) || r == 0 {
 		if rtMultiM != 0 {
@@ -185,6 +180,11 @@ func netpollPoll(delayNs int64) int {
 	}
 	if rtMultiM != 0 {
 		rtAtomicStore32(&rtNetpollBusy, 0)
+	}
+	if mp != nil && woken > 0 && mp.p == nil {
+		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			rtAttachP(mp, gotP)
+		}
 	}
 	for i := 0; i < woken; i++ {
 		rtPollReady(readyPDs[i], readyModes[i])

@@ -98,9 +98,9 @@ func main() {
 }
 
 // TestE2E_GMP_BlockingCSleepNoStarvation verifies that under GOMAXPROCS=2,
-// 8 concurrent goroutines blocking in C usleep(250ms) hand off their Ps via
-// sysmon so non-blocking Go goroutines continue making rapid progress without
-// waiting for the C sleepers to finish, alongside concurrent STW GC cycles.
+// 8 concurrent goroutines blocking in C usleep(1.5s) hand off their Ps via
+// sysmon so non-blocking Go goroutines finish well before the first C sleeper
+// returns, alongside concurrent STW GC cycles.
 func TestE2E_GMP_BlockingCSleepNoStarvation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX C usleep test")
@@ -130,20 +130,20 @@ func main() {
 	}
 
 	const sleepers = 8
-	var sleeping atomic.Int32
+	var sleepersReturned atomic.Int32
 	var sleepWG sync.WaitGroup
 	start := time.Now()
 	for i := 0; i < sleepers; i++ {
 		sleepWG.Add(1)
 		go func() {
 			defer sleepWG.Done()
-			sleeping.Add(1)
-			cUsleep(300_000) // 300ms blocking C call
+			cUsleep(1_500_000) // 1.5s blocking C call
+			sleepersReturned.Add(1)
 		}()
 	}
 
 	// Wait briefly so sleepers enter C.usleep, then run CPU/channel/GC work that
-	// MUST finish well before the 300ms C sleepers return!
+	// MUST finish before the first 1.5s C sleeper returns!
 	time.Sleep(25 * time.Millisecond)
 
 	const fastWorkers = 4
@@ -171,14 +171,16 @@ func main() {
 	runtime.GC()
 	fastWG.Wait()
 	fastElapsed := time.Since(fastStart)
+	returnedBeforeFastDone := sleepersReturned.Load()
 	sleepWG.Wait()
 	totalElapsed := time.Since(start)
 
 	if fastDone.Load() != fastWorkers {
 		panic("fast workers did not complete")
 	}
-	if fastElapsed >= 220*time.Millisecond {
-		panic(fmt.Sprintf("non-blocking goroutines were starved by C sleepers: fast=%v total=%v", fastElapsed, totalElapsed))
+	if returnedBeforeFastDone != 0 || fastElapsed >= time.Second {
+		panic(fmt.Sprintf("non-blocking goroutines were starved by C sleepers: fast=%v returned=%d total=%v",
+			fastElapsed, returnedBeforeFastDone, totalElapsed))
 	}
 	fmt.Printf("PASS csleep_handoff sleepers=%d fast_ms=%d total_ms=%d\n",
 		sleepers, fastElapsed.Milliseconds(), totalElapsed.Milliseconds())
@@ -206,33 +208,55 @@ func main() {
 
 // TestE2E_GMP_LockOSThreadAndGOMAXPROCSChurn verifies:
 //  1. A goroutine calling runtime.LockOSThread stays pinned to the exact same
-//     OS thread (pthread_self) across blocking channel ops, time.Sleep, and
-//     runtime.Gosched under BOTH GOMAXPROCS=1 and GOMAXPROCS=4, while releasing
-//     P so partner goroutines keep making progress.
+//     OS kernel thread across blocking channel ops, blocking netpoll pipe reads
+//     (rtLockedMParkPoll), time.Sleep, and runtime.Gosched under BOTH
+//     GOMAXPROCS=1 and GOMAXPROCS=4, while releasing P so partner goroutines
+//     keep making progress.
 //  2. Dynamic GOMAXPROCS shrink/grow (4 -> 1 -> 4 -> 2 -> 1 -> 4) drains
 //     retired Ps with zero stranded goroutines or deadlocks.
 func TestE2E_GMP_LockOSThreadAndGOMAXPROCSChurn(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX pthread_self test")
+		t.Skip("POSIX thread ID / pipe test")
 	}
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/lockthread\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "main.go", `package main
+	writeTestFile(t, modDir, "tid_linux.go", `//go:build linux
 
-import (
-	"fmt"
-	"runtime"
-	"sync"
-	"time"
-	_ "unsafe"
-)
+package main
+
+import "syscall"
+
+func currentOSThreadID() uintptr {
+	return uintptr(syscall.Gettid())
+}
+`)
+	writeTestFile(t, modDir, "tid_other.go", `//go:build !linux && !windows
+
+package main
+
+import _ "unsafe"
 
 //llgo:nonblocking
 //go:linkname pthreadSelf C.pthread_self
 func pthreadSelf() uintptr
+
+func currentOSThreadID() uintptr {
+	return pthreadSelf()
+}
+`)
+	writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+)
 
 func testLockOSThread() {
 	ping := make(chan int)
@@ -242,9 +266,9 @@ func testLockOSThread() {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		tid0 := pthreadSelf()
+		tid0 := currentOSThreadID()
 		if tid0 == 0 {
-			panic("pthread_self returned 0")
+			panic("currentOSThreadID returned 0")
 		}
 		for i := 0; i < 16; i++ {
 			ping <- i
@@ -256,7 +280,7 @@ func testLockOSThread() {
 			if i%4 == 0 {
 				time.Sleep(2 * time.Millisecond)
 			}
-			if cur := pthreadSelf(); cur != tid0 {
+			if cur := currentOSThreadID(); cur != tid0 {
 				panic(fmt.Sprintf("LockOSThread migrated OS thread at iter %d: %x -> %x", i, tid0, cur))
 			}
 		}
@@ -269,6 +293,59 @@ func testLockOSThread() {
 	}
 	if <-done == 0 {
 		panic("missing locked tid")
+	}
+}
+
+func testLockOSThreadPipePoll() {
+	r, w, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tid0 := currentOSThreadID()
+		if tid0 == 0 {
+			done <- fmt.Errorf("pipe poll currentOSThreadID returned 0")
+			return
+		}
+		close(ready)
+		var buf [8]byte
+		for round := 0; round < 4; round++ {
+			if _, err := io.ReadFull(r, buf[:]); err != nil {
+				done <- fmt.Errorf("pipe read round %d: %v", round, err)
+				return
+			}
+			want := fmt.Sprintf("msg-%04d", round)
+			if string(buf[:]) != want {
+				done <- fmt.Errorf("pipe read round %d: got %q want %q", round, string(buf[:]), want)
+				return
+			}
+			if cur := currentOSThreadID(); cur != tid0 {
+				done <- fmt.Errorf("LockOSThread migrated across pipe netpoll round %d: %x -> %x", round, tid0, cur)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	<-ready
+	for round := 0; round < 4; round++ {
+		// Pause briefly so the locked goroutine parks in rtLockedMParkPoll
+		// and releases P before we write to the pipe.
+		time.Sleep(5 * time.Millisecond)
+		msg := fmt.Sprintf("msg-%04d", round)
+		if _, err := w.Write([]byte(msg)); err != nil {
+			panic(err)
+		}
+	}
+	if err := <-done; err != nil {
+		panic(err)
 	}
 }
 
@@ -309,6 +386,7 @@ func testGOMAXPROCSChurn() {
 func main() {
 	initProcs := runtime.GOMAXPROCS(0)
 	testLockOSThread()
+	testLockOSThreadPipePoll()
 	testGOMAXPROCSChurn()
 	fmt.Printf("PASS lockthread_gomaxprocs init=%d\n", initProcs)
 }

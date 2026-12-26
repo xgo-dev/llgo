@@ -186,7 +186,7 @@ func netpollPoll(delayNs int64) int {
 	hadP := false
 	if delayNs != 0 && rtMultiM != 0 {
 		mp = rtCurrentM()
-		if rtAtomicLoadPtr(&mp.p) != nil {
+		if mp.p != nil {
 			hadP = true
 			rtReleasePIdle(mp)
 		}
@@ -197,11 +197,6 @@ func netpollPoll(delayNs int64) int {
 	if mp != nil {
 		rtExitIdleM(mp)
 		mp.activePanic = nil
-		if rtAtomicLoadPtr(&mp.p) == nil {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-				rtAttachP(mp, gotP)
-			}
-		}
 	}
 	if n <= 0 {
 		if rtMultiM != 0 {
@@ -241,6 +236,15 @@ func netpollPoll(delayNs int64) int {
 	}
 	if rtMultiM != 0 {
 		rtAtomicStore32(&rtNetpollBusy, 0)
+	}
+	// Opportunistically acquire an idle P before rtPollReady when events are
+	// ready so woken goroutines enqueue directly onto a lock-free local runq
+	// instead of spilling onto rtSchedLock, without incrementing rtPWaiters
+	// for idle scheduler/worker pollers.
+	if mp != nil && woken > 0 && mp.p == nil {
+		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			rtAttachP(mp, gotP)
+		}
 	}
 	for i := 0; i < woken; i++ {
 		rtPollReady(readyPDs[i], readyModes[i])

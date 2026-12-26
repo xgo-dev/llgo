@@ -14,15 +14,11 @@ const (
 	rtLocalQMask        = rtLocalQSize - 1
 	rtMaxSpinningM      = 2
 	rtWatchdogTimeoutNs = 1_000_000
-
-	pStatusIdle    uint32 = 0
-	pStatusRunning uint32 = 1
 )
 
 type pState struct {
 	id             int32
-	status         uint32 // Auxiliary mirror of rtRunningPMask bit
-	_pad0          [56]byte
+	_pad0          [60]byte
 	runqHead       uint32
 	runqTail       uint32
 	runnext        unsafe.Pointer
@@ -40,7 +36,7 @@ var (
 	rtAllP           [rtMaxP]pState
 	rtAllM           unsafe.Pointer // Lock-free append-only *mState list head
 	rtMainInited     uint32
-	rtSingleMainM    uint32 // 1 while only gMainM exists (no workers, no foreign Ms)
+	rtSingleMainM    uint32 // 1 while single-M fast path is active (no sysmon, workers, or foreign Ms)
 	rtMaxProcsVal    uint32
 	rtProcsShrinking uint32 // Non-zero while GOMAXPROCS shrink drains active sync.Pool pins
 	rtActiveWorkers  uint32 // Total spawned worker Ms (excluding gMainM and sysmon)
@@ -51,6 +47,7 @@ var (
 	rtRunningPMask   uint64 // Authoritative atomic bitmask of currently owned Ps
 	rtActivePMask    uint64 // Bitmask of running Ps and idle Ps with local runnable work
 	rtPWaiters       uint32 // Syscall/main Ms waiting to reacquire a P
+	rtPYieldTickets  uint32 // Yield tickets bounding yields to <= 1 P-holding M per waiter
 	rtPIdleSeq       uint32 // Futex incremented when a P is released while rtPWaiters > 0
 	rtPWaitersSeq    uint32 // Futex incremented when a P waiter acquires a P
 	rtMainParked     uint32 // 1 while gMainM is parked on gMainM.parkFutex
@@ -136,7 +133,6 @@ func rtInitMainThread() {
 	gMainM.oldP = unsafe.Pointer(&rtAllP[0])
 	gMainM.randState = 0x9e3779b97f4a7c15
 	rtAllP[0].id = 0
-	rtAllP[0].status = pStatusRunning
 	rtAllP[0].m = unsafe.Pointer(&gMainM)
 	gTLS.m = &gMainM
 
@@ -221,12 +217,27 @@ func rtInitProcsFromEnv(envs []string) {
 	}
 }
 
-// rtEnableMultiM transitions rtMultiM from 0 to 1 atomically with single-M GC
-// on any thread-capable OS (including GOMAXPROCS=1 so blocking syscalls can
-// hand off its P to a replacement M) and starts sysmon lazily.
+// rtEnableMultiM enables multi-M scheduling when GOMAXPROCS > 1. Under
+// GOMAXPROCS == 1, pure-Go programs remain on the single-M fast path
+// (rtMultiM == 0, rtSingleMainM == 1) until a blocking syscall with another
+// live goroutine, LockOSThread, external C callback, or GOMAXPROCS(>1) calls
+// rtEnableMultiMForce.
 //
 //go:nosplit
 func rtEnableMultiM() {
+	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 {
+		return
+	}
+	rtEnableMultiMForce()
+}
+
+// rtEnableMultiMForce transitions rtMultiM from 0 to 1 atomically with
+// single-M GC on any thread-capable OS (including GOMAXPROCS=1 so blocking
+// syscalls or LockOSThread can hand off P to a replacement M) and starts
+// sysmon lazily.
+//
+//go:nosplit
+func rtEnableMultiMForce() {
 	if !osSupportsThreads() {
 		return
 	}
@@ -276,22 +287,24 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 		return
 	}
 	np := rtNumProcs()
-	detached := int32(rtAtomicLoad32(&rtDetachedMs))
-	locked := int32(rtAtomicLoad32(&rtLockedMs))
-	needWorker := int32(rtAtomicLoad32(&rtNeedWorkerMs))
-	maxWorkers := np + detached + locked + needWorker
+	detached := int32(rtAtomicLoadRelaxed32(&rtDetachedMs))
+	locked := int32(rtAtomicLoadRelaxed32(&rtLockedMs))
+	needWorker := int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs))
+	// gMainM is thread #1, so worker Ms are bounded by (GOMAXPROCS-1) plus any
+	// detached, locked, or migrating Ms (preventing N+1 oversubscription).
+	maxWorkers := (np - 1) + detached + locked + needWorker
 	if detached == 0 && locked == 0 && needWorker == 0 {
-		if numG := rtAtomicLoad64(&rtNumG); numG >= 1 && numG < uint64(maxWorkers) {
-			maxWorkers = int32(numG)
+		if numG := rtAtomicLoad64(&rtNumG); numG >= 1 && numG-1 < uint64(maxWorkers) {
+			maxWorkers = int32(numG - 1)
 		}
 	}
-	if maxWorkers < 1 {
-		maxWorkers = 1
+	if maxWorkers <= 0 {
+		return
 	}
 	if maxWorkers > rtMaxM-1 {
 		maxWorkers = rtMaxM - 1
 	}
-	if int32(rtAtomicLoad32(&rtActiveWorkers)) >= maxWorkers {
+	if int32(rtAtomicLoadRelaxed32(&rtActiveWorkers)) >= maxWorkers {
 		return
 	}
 	for {
@@ -326,17 +339,19 @@ func rtWakeP() {
 		return
 	}
 	rtAtomicFence()
+	np := rtNumProcs()
+	valid := rtValidPMask(np)
+	running := rtAtomicLoad64(&rtRunningPMask) & valid
+	if running == valid {
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtSpinningMs) > 0 {
+		return
+	}
 	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
-	idle := rtIdlePCount()
-	if idle <= 0 {
-		return
-	}
-	if rtAtomicLoad32(&rtSpinningMs) > 0 {
-		return
-	}
-	if rtNumProcs() == 1 && rtAtomicLoad32(&rtActiveWorkers) == 0 &&
+	if np == 1 && rtAtomicLoadRelaxed32(&rtActiveWorkers) == 0 &&
 		rtAtomicLoadSeq32(&rtMainParked) != 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
 		rtWakeMainM()
 		return
@@ -354,7 +369,11 @@ func rtWakeP() {
 			return
 		}
 	}
-	rtSpawnWorkerMIfAllowed(idle)
+	rtSpawnWorkerMIfAllowed(np - rtPopcount64(running))
+	if rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
+		(rtAtomicLoadSeq32(&rtMainParked) != 0 || rtAtomicLoad32(&rtNetpollOwner) == 2) {
+		rtWakeMainM()
+	}
 	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
 		netpollBreak()
 	}
@@ -456,7 +475,7 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 
 //go:nosplit
 func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
-	pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+	pp := (*pState)(mp.p)
 	if pp == nil {
 		return nil
 	}
@@ -507,31 +526,23 @@ func rtStopSpinning(mp *mState, foundWork bool) {
 func rtWorkerLoop(mp *mState) {
 	rechecked := false
 	wokenFromPark := false
+	cachesFlushed := false
 	for {
 		gcSTWCheck()
 
-		curP := (*pState)(rtAtomicLoadPtr(&mp.p))
+		curP := (*pState)(mp.p)
 		if curP != nil && curP.id >= rtNumProcs() {
 			rtReleasePIdle(mp)
-			gcFlushAndReleaseMCache(mp)
-			rtFlushMCFrameCache(mp)
+			if !cachesFlushed {
+				gcFlushAndReleaseMCache(mp)
+				rtFlushMCFrameCache(mp)
+				cachesFlushed = true
+			}
 			curP = nil
 		}
 
-		if curP != nil && rtAtomicLoadSeq32(&rtPWaiters) > 0 {
-			wseq := rtAtomicLoad32(&rtPWaitersSeq)
-			rtReleasePIdle(mp)
+		if curP != nil && rtTryYieldPForWaiter(mp) {
 			curP = nil
-			if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtIdlePCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-				rtAtomicFence()
-				if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtIdlePCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-					osFutexWait(&rtPWaitersSeq, wseq, 250_000)
-				}
-				rtExitIdleM(mp)
-			} else {
-				osYield()
-			}
 			continue
 		}
 
@@ -546,6 +557,7 @@ func rtWorkerLoop(mp *mState) {
 			gp := rtFindRunnableWorker(mp, true, false)
 			if gp != nil {
 				rechecked = false
+				cachesFlushed = false
 				rtStopSpinning(mp, true)
 				if wokenFromPark {
 					wokenFromPark = false
@@ -577,16 +589,18 @@ func rtWorkerLoop(mp *mState) {
 				var seenGen uint32
 				for spin := 0; spin < 48; spin++ {
 					gcSTWCheck()
-					if rtAtomicLoadSeq32(&rtPWaiters) > 0 || curP.id >= rtNumProcs() {
+					if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
 						break
 					}
 					if gp = pRunqGet(curP); gp != nil {
+						cachesFlushed = false
 						rtStopSpinning(mp, true)
 						rtStepG(gp)
 						break
 					}
 					if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 {
 						if gp = globRunqPop(curP, rtLocalQSize/2); gp != nil {
+							cachesFlushed = false
 							rtStopSpinning(mp, true)
 							rtStepG(gp)
 							break
@@ -596,6 +610,7 @@ func rtWorkerLoop(mp *mState) {
 						if rtTimerCount() > 0 {
 							rtTimersPoll(osNanotime())
 							if gp = pRunqGet(curP); gp != nil {
+								cachesFlushed = false
 								rtStopSpinning(mp, true)
 								rtStepG(gp)
 								break
@@ -604,12 +619,14 @@ func rtWorkerLoop(mp *mState) {
 						if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 							netpollPoll(0)
 							if gp = pRunqGet(curP); gp != nil {
+								cachesFlushed = false
 								rtStopSpinning(mp, true)
 								rtStepG(gp)
 								break
 							}
 						}
 						if gp = rtStealWorkHysteresis(mp, spin == 47, &seenP, &seenG, &seenGen); gp != nil {
+							cachesFlushed = false
 							rtStopSpinning(mp, true)
 							rtStepG(gp)
 							break
@@ -623,7 +640,7 @@ func rtWorkerLoop(mp *mState) {
 					continue
 				}
 				rtStopSpinning(mp, false)
-				if rtAtomicLoadSeq32(&rtPWaiters) > 0 || curP.id >= rtNumProcs() {
+				if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
 					continue
 				}
 			}
@@ -632,7 +649,7 @@ func rtWorkerLoop(mp *mState) {
 			rtReleasePIdle(mp)
 			curP = nil
 			rtAtomicFence()
-			if rtIdlePCount() > 0 && (rtAtomicLoad32(&rtSched.globLen) > 0 ||
+			if rtHasIdleP() && (rtAtomicLoad32(&rtSched.globLen) > 0 ||
 				rtAnyIdlePHasWork() ||
 				(!rechecked && rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
 				if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
@@ -641,11 +658,13 @@ func rtWorkerLoop(mp *mState) {
 					continue
 				}
 			}
-		} else {
-			// Excess worker without a P: flush local caches so idle extra Ms
-			// hold zero Go heap spans or cframes.
+		} else if !cachesFlushed {
+			// Excess worker without a P: flush local caches once so idle extra
+			// Ms hold zero Go heap spans or cframes without repeating work on
+			// spurious wakes.
 			gcFlushAndReleaseMCache(mp)
 			rtFlushMCFrameCache(mp)
+			cachesFlushed = true
 		}
 
 		rechecked = false
@@ -654,7 +673,7 @@ func rtWorkerLoop(mp *mState) {
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 1) {
 			rtAtomicFence()
 			delayNs := rtDelayUntil(rtNextTimerDeadlineNs())
-			hasIdleP := rtIdlePCount() > 0
+			hasIdleP := rtHasIdleP()
 			if rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 				(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty())) {
 				netpollPoll(delayNs)
@@ -662,12 +681,12 @@ func rtWorkerLoop(mp *mState) {
 			rtAtomicStore32(&rtNetpollOwner, 0)
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
-				if rtAtomicLoadPtr(&mp.p) == nil {
+				if mp.p == nil {
 					if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
 						rtAttachP(mp, gotP)
 					}
 				}
-				if rtAtomicLoadPtr(&mp.p) != nil {
+				if mp.p != nil {
 					rtTimersPoll(osNanotime())
 				}
 			}
@@ -682,7 +701,7 @@ func rtWorkerLoop(mp *mState) {
 		rtAtomicFence()
 		rtNotifyMainIfAllIdle()
 
-		hasIdleP := rtIdlePCount() > 0
+		hasIdleP := rtHasIdleP()
 		var waitNs int64 = -1
 		if hasIdleP {
 			waitNs = rtDelayUntil(rtNextTimerDeadlineNs())

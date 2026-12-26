@@ -40,7 +40,6 @@ type mState struct {
 	tls               *tlsState
 	p                 unsafe.Pointer // *pState (atomic)
 	oldP              unsafe.Pointer // *pState (affinity hint)
-	lockedG           unsafe.Pointer // *g (LockOSThread owner)
 	allNext           *mState
 	parkFutex         uint32
 	schedPollTicks    uint32
@@ -451,8 +450,11 @@ func entersyscall() {
 	if mp == nil {
 		return
 	}
+	if rtMultiM == 0 && rtNumG > 1 {
+		rtEnableMultiMForce()
+	}
 	mp.activePanic = ehActivePanicPtr()
-	mp.syscallTick++
+	rtAtomicXadd32(&mp.syscallTick, 1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 	if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
@@ -472,7 +474,7 @@ func exitsyscall() {
 		mp.activePanic = nil
 		mp.cbUnwindRoot = nil
 		if mp.id >= 0 && rtMultiM != 0 {
-			if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil && pp.id >= rtNumProcs() {
+			if pp := (*pState)(mp.p); pp != nil && pp.id >= rtNumProcs() {
 				rtReleasePIdle(mp)
 				rtEnsurePForGo(mp)
 			}
@@ -589,7 +591,7 @@ func goreadyMode(gp *g, next bool) {
 				mp := rtCurrentM()
 				var pp *pState
 				if mp != nil {
-					pp = (*pState)(rtAtomicLoadPtr(&mp.p))
+					pp = (*pState)(mp.p)
 				}
 				if pp == nil {
 					globRunqPush(gp)
@@ -615,7 +617,7 @@ func rtMaybeStepNewG(gp *g) {
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
-			if pp := (*pState)(rtAtomicLoadPtr(&mp.p)); pp != nil && pp.directHandoffs != 0 {
+			if pp := (*pState)(mp.p); pp != nil && pp.directHandoffs != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 		}

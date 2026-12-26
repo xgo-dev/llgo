@@ -115,7 +115,9 @@ func TestE2E_MinimalDirectMainStripsRuntimeStartup(t *testing.T) {
 				t.Fatalf("%s output = %q, want %q", tc.name, got, tc.wantOut)
 			}
 			assertSymbolsAbsent(t, binarySymbolNames(t, bin),
-				"runtime.init", "runtime.rtInitMainThread", "runtime.rtAllP", "runtime.rtWorkerMs", "runtime.gcScanAllRoots")
+				"runtime.init", "runtime.rtInitMainThread", "runtime.rtAllP",
+				"runtime.rtAllocWorkerM", "runtime.rtSysmonEntry", "runtime.rtWorkerEntryPC",
+				"runtime.gcScanAllRoots")
 		})
 	}
 
