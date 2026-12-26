@@ -33,19 +33,20 @@ type analyzeState struct {
 	importersOf   map[string][]string
 
 	// Monotone reachability sets and iterative worklist queues.
-	inImportGraph    map[string]bool
-	pkgReachable     map[string]bool
-	pkgInitReachable map[string]bool
-	initStmtLive     map[string][]bool
-	symReachable     map[string]bool
-	funcReachable    map[string]bool
-	slotCalled       map[string]bool
-	liveBoxedBySlot  map[string]map[string]struct{}
-	pkgMethodsByKey  map[string]map[string][]string
-	liveMethodNames  map[string]bool
-	ifaceMethodSets  map[string][]string
-	qualSlotsByBare  map[string][]string
-	liveRecvSlots    map[string]map[string]string
+	inImportGraph        map[string]bool
+	pkgReachable         map[string]bool
+	pkgInitReachable     map[string]bool
+	initStmtLive         map[string][]bool
+	symReachable         map[string]bool
+	funcReachable        map[string]bool
+	slotCalled           map[string]bool
+	liveBoxedBySlot      map[string]map[string]struct{}
+	liveBoxedByMethodKey map[string]map[string]struct{}
+	pkgMethodsByKey      map[string]map[string][]string
+	liveMethodNames      map[string]bool
+	ifaceMethodSets      map[string][]string
+	qualSlotsByBare      map[string][]string
+	liveRecvSlots        map[string]map[string]string
 
 	allMTActivated      bool
 	methodMetaActivated bool
@@ -87,30 +88,31 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 			inlineSummaries: make(map[string]goir.FuncSummary),
 			pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		},
-		pkgByPath:           make(map[string]*goir.RawSummary, len(summaries)),
-		pkgSeedAll:          make(map[string]bool),
-		pkgSkipCrossInline:  make(map[string]bool),
-		requestedSharedStd:  make(map[string]bool, len(opts.KeepAllSafeStd)),
-		effectiveSharedStd:  make(map[string]bool, len(opts.KeepAllSafeStd)),
-		funcBySym:           make(map[string]funcRecord, totalFuncs),
-		defToInitStmt:       make(map[string][]initStmtKey),
-		symRefsPkg:          make(map[string][]string),
-		importersOf:         make(map[string][]string),
-		inImportGraph:       make(map[string]bool, len(summaries)),
-		pkgReachable:        make(map[string]bool, len(summaries)),
-		pkgInitReachable:    make(map[string]bool, len(summaries)),
-		initStmtLive:        make(map[string][]bool, len(summaries)),
-		symReachable:        make(map[string]bool, totalFuncs),
-		funcReachable:       make(map[string]bool, totalFuncs),
-		slotCalled:          make(map[string]bool),
-		liveBoxedBySlot:     make(map[string]map[string]struct{}),
-		pkgMethodsByKey:     make(map[string]map[string][]string, len(summaries)),
-		liveMethodNames:     make(map[string]bool),
-		ifaceMethodSets:     make(map[string][]string),
-		qualSlotsByBare:     make(map[string][]string),
-		liveRecvSlots:       make(map[string]map[string]string),
-		allMTActivated:      opts.PluginHostOpenWorld,
-		methodMetaActivated: opts.PluginHostOpenWorld,
+		pkgByPath:            make(map[string]*goir.RawSummary, len(summaries)),
+		pkgSeedAll:           make(map[string]bool),
+		pkgSkipCrossInline:   make(map[string]bool),
+		requestedSharedStd:   make(map[string]bool, len(opts.KeepAllSafeStd)),
+		effectiveSharedStd:   make(map[string]bool, len(opts.KeepAllSafeStd)),
+		funcBySym:            make(map[string]funcRecord, totalFuncs),
+		defToInitStmt:        make(map[string][]initStmtKey),
+		symRefsPkg:           make(map[string][]string),
+		importersOf:          make(map[string][]string),
+		inImportGraph:        make(map[string]bool, len(summaries)),
+		pkgReachable:         make(map[string]bool, len(summaries)),
+		pkgInitReachable:     make(map[string]bool, len(summaries)),
+		initStmtLive:         make(map[string][]bool, len(summaries)),
+		symReachable:         make(map[string]bool, totalFuncs),
+		funcReachable:        make(map[string]bool, totalFuncs),
+		slotCalled:           make(map[string]bool),
+		liveBoxedBySlot:      make(map[string]map[string]struct{}),
+		liveBoxedByMethodKey: make(map[string]map[string]struct{}),
+		pkgMethodsByKey:      make(map[string]map[string][]string, len(summaries)),
+		liveMethodNames:      make(map[string]bool),
+		ifaceMethodSets:      make(map[string][]string),
+		qualSlotsByBare:      make(map[string][]string),
+		liveRecvSlots:        make(map[string]map[string]string),
+		allMTActivated:       opts.PluginHostOpenWorld,
+		methodMetaActivated:  opts.PluginHostOpenWorld,
 	}
 
 	a.indexSummaries(summaries)

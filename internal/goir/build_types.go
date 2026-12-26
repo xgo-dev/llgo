@@ -102,7 +102,8 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 			for i := range targs.Len() {
 				parts[i] = canonicalTypeName(targs.At(i), localNames)
 			}
-			return base + "[" + strings.Join(parts, ",") + "]"
+			baseNoGen, genSuffix := splitLocalVargenSuffix(base)
+			return baseNoGen + "[" + strings.Join(parts, ",") + "]" + genSuffix
 		}
 		return base
 	case *gotypes.Pointer:

@@ -60,21 +60,40 @@ func pkgQualifier(pkgPath string, pkgNames map[string]string) string {
 	return shortPkgName(pkgPath)
 }
 
-func stripLocalDisambig(name string) string {
-	hash := strings.LastIndexByte(name, '#')
-	if hash <= 0 || hash == len(name)-1 {
+func stripTrailingDigitsSuffix(name, sep string) string {
+	idx := strings.LastIndex(name, sep)
+	if idx <= 0 || idx+len(sep) >= len(name) {
 		return name
 	}
-	// Only strip trailing #<digits> outside generic [...] brackets.
-	if strings.IndexByte(name[hash+1:], ']') >= 0 {
+	rest := name[idx+len(sep):]
+	// Only strip trailing <sep><digits> outside generic [...] brackets.
+	if strings.IndexByte(rest, ']') >= 0 {
 		return name
 	}
-	for i := hash + 1; i < len(name); i++ {
-		if name[i] < '0' || name[i] > '9' {
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
 			return name
 		}
 	}
-	return name[:hash]
+	return name[:idx]
+}
+
+func stripLocalDisambig(name string) string {
+	name = stripTrailingDigitsSuffix(name, "\u00b7")
+	return stripTrailingDigitsSuffix(name, "#")
+}
+
+func shortPkgNameForType(t goir.Type, pkgPath string, pkgNames map[string]string) string {
+	if pkgPath == "" {
+		return ""
+	}
+	if name := pkgNames[pkgPath]; name != "" {
+		return name
+	}
+	if name := t.PkgShortName(pkgPath); name != "" {
+		return name
+	}
+	return shortPkgName(pkgPath)
 }
 
 // parseNamedTypeIdentity splits a canonical goir named-type string (including
@@ -187,6 +206,15 @@ func formatNamedTypeStr(fullName string, pkgNames map[string]string) string {
 	return shortPkg + "." + typeName
 }
 
+func formatNamedTypeStrForType(t goir.Type, fullName string, pkgNames map[string]string) string {
+	pkgPath, typeName := parseNamedTypeIdentity(fullName)
+	shortPkg := shortPkgNameForType(t, pkgPath, pkgNames)
+	if shortPkg == "" {
+		return typeName
+	}
+	return shortPkg + "." + typeName
+}
+
 func formatGoFuncSigBody(params, results []goir.Type, variadic bool, pkgNames map[string]string, active map[goir.TypeID]int) string {
 	var sb strings.Builder
 	sb.WriteByte('(')
@@ -232,7 +260,7 @@ func formatGoTypeString(t goir.Type, pkgNames map[string]string, active map[goir
 		return "invalid"
 	}
 	if name := t.Name(); name != "" {
-		return formatNamedTypeStr(name, pkgNames)
+		return formatNamedTypeStrForType(t, name, pkgNames)
 	}
 	if d, ok := active[t.ID()]; ok {
 		return "@" + strconv.Itoa(d)
@@ -307,7 +335,7 @@ func formatGoTypeString(t goir.Type, pkgNames map[string]string, active map[goir
 			if isExportedName(m.Name) || m.PkgPath == "" {
 				sb.WriteString(m.Name)
 			} else {
-				sb.WriteString(pkgQualifier(m.PkgPath, pkgNames))
+				sb.WriteString(shortPkgNameForType(t, m.PkgPath, pkgNames))
 				sb.WriteByte('.')
 				sb.WriteString(m.Name)
 			}
