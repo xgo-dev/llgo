@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 )
 
 func TestModeNonePureGoPackage(t *testing.T) {
@@ -114,10 +113,11 @@ func Sqrt(x float64) float64
 	}
 	assertValidGoAndDirectives(t, spec, res.RewrittenFiles[0])
 
-	// Security sanitizer must reject dangerous flags.
+	// Security sanitizer must reject dangerous and driver passthrough flags while preserving safe ones.
 	badSrc := `package badflags
 
-// #cgo CFLAGS: -fplugin=evil.so @resp.txt -DGOOD=1
+// #cgo CFLAGS: -fplugin=evil.so @resp.txt -Wl,--dynamic-linker=/x -Wp,-MD,out.d -Wa,--execstack -DGOOD=1 -Wall -Wextra
+// #cgo CPPFLAGS: -Wp,-imacros,evil.h -DGOOD=1
 // #cgo LDFLAGS: -Wl,--plugin=bad.so -lm
 import "C"
 `
@@ -138,11 +138,14 @@ import "C"
 			errCodes++
 		}
 	}
-	if errCodes < 3 {
-		t.Fatalf("expected >= 3 LLGO0150 security diagnostics, got %d: %+v", errCodes, resBad.Diagnostics)
+	if errCodes < 7 {
+		t.Fatalf("expected >= 7 LLGO0150 security diagnostics, got %d: %+v", errCodes, resBad.Diagnostics)
 	}
-	if !slices.Equal(resBad.Flags.CFLAGS, []string{"-DGOOD=1"}) {
-		t.Fatalf("expected unsafe CFLAGS stripped leaving [-DGOOD=1], got %v", resBad.Flags.CFLAGS)
+	if !slices.Equal(resBad.Flags.CFLAGS, []string{"-DGOOD=1", "-Wall", "-Wextra"}) {
+		t.Fatalf("expected unsafe CFLAGS stripped leaving [-DGOOD=1 -Wall -Wextra], got %v", resBad.Flags.CFLAGS)
+	}
+	if !slices.Equal(resBad.Flags.CPPFLAGS, []string{"-DGOOD=1"}) {
+		t.Fatalf("expected unsafe CPPFLAGS stripped leaving [-DGOOD=1], got %v", resBad.Flags.CPPFLAGS)
 	}
 	if !slices.Equal(resBad.Flags.LDFLAGS, []string{"-lm"}) {
 		t.Fatalf("expected unsafe LDFLAGS stripped leaving [-lm], got %v", resBad.Flags.LDFLAGS)
@@ -212,7 +215,7 @@ import "C"
 	}
 }
 
-func TestVariadicNoCFenceAndRunnerWrappers(t *testing.T) {
+func TestVariadicAndNoCFenceBindings(t *testing.T) {
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)
@@ -232,26 +235,10 @@ func UseVariadicAndSetjmp(fmtStr *C.char, env *C.void) C.int {
 	return C.setjmp(env)
 }
 `
-	runner := &mockCommandRunner{
-		fn: func(name string, args []string) ([]byte, []byte, error) {
-			switch {
-			case strings.Contains(name, "pkg-config"):
-				return []byte("-I/opt/zlib/include"), nil, nil
-			case strings.Contains(name, "clang"):
-				return []byte("extern int probed_fn(int x);\n"), nil, nil
-			default:
-				return []byte("-L/opt/llvm/lib"), nil, nil
-			}
+	resolver := &mockFlagResolver{
+		pkgHandler: func(args []string) ([]string, error) {
+			return []string{"-I/opt/zlib/include"}, nil
 		},
-	}
-
-	execFlags := &ExecFlagResolver{
-		Native: &toolchain.NativeToolchain{LLVMConfig: "/opt/llvm/bin/llvm-config", Clang: "/opt/llvm/bin/clang", SDKPath: "/SDK"},
-		Runner: runner,
-	}
-	clangProbe := &ClangHeaderProbe{
-		Native: execFlags.Native,
-		Runner: runner,
 	}
 
 	fset, files, sources := parsePackageForTest(t, spec, map[string]string{"extra.go": src})
@@ -260,8 +247,7 @@ func UseVariadicAndSetjmp(fmtStr *C.char, env *C.void) C.int {
 		Target:       spec,
 		Fset:         fset,
 		Sources:      sources,
-		FlagResolver: execFlags,
-		HeaderProbe:  clangProbe,
+		FlagResolver: resolver,
 	})
 	if err != nil {
 		t.Fatalf("Process failed: %v", err)
@@ -346,7 +332,23 @@ func TestExecCommandRunnerPreservesEnv(t *testing.T) {
 	}
 }
 
-func TestCgoEnvQuotingAndFlagSmugglingRejection(t *testing.T) {
+func TestMergeEnvWindowsCaseInsensitive(t *testing.T) {
+	base := []string{"Path=C:\\Windows", "cgo_enabled=0", "HOME=/u"}
+	overrides := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "GOOS=windows"}
+
+	winMerged := mergeEnvForOS("windows", base, overrides)
+	wantWin := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "HOME=/u", "GOOS=windows"}
+	if !slices.Equal(winMerged, wantWin) {
+		t.Fatalf("mergeEnvForOS(windows) = %v, want %v", winMerged, wantWin)
+	}
+
+	linuxMerged := mergeEnvForOS("linux", base, overrides)
+	if len(linuxMerged) != 6 {
+		t.Fatalf("mergeEnvForOS(linux) should keep distinct-case keys separate, got %v", linuxMerged)
+	}
+}
+
+func TestCgoFlagSmugglingRejection(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)
@@ -421,44 +423,6 @@ import "C"
 	}
 }
 
-func TestCompilerFlagsRejectDriverPassthrough(t *testing.T) {
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	src := `package wflags
-
-// #cgo CFLAGS: -Wl,--dynamic-linker=/x -Wp,-MD,out.d -Wa,--execstack -Wall -Wextra
-// #cgo CPPFLAGS: -Wp,-imacros,evil.h -DGOOD=1
-import "C"
-`
-	fset, files, sources := parsePackageForTest(t, spec, map[string]string{"wflags.go": src})
-	res, err := Process(context.Background(), files, Options{
-		PkgPath: "example.com/wflags",
-		Target:  spec,
-		Fset:    fset,
-		Sources: sources,
-	})
-	if err != nil {
-		t.Fatalf("Process failed: %v", err)
-	}
-	if !slices.Equal(res.Flags.CFLAGS, []string{"-Wall", "-Wextra"}) {
-		t.Fatalf("expected only [-Wall -Wextra] in CFLAGS, got %v", res.Flags.CFLAGS)
-	}
-	if !slices.Equal(res.Flags.CPPFLAGS, []string{"-DGOOD=1"}) {
-		t.Fatalf("expected only [-DGOOD=1] in CPPFLAGS, got %v", res.Flags.CPPFLAGS)
-	}
-	rejected := 0
-	for _, d := range res.Diagnostics {
-		if d.Code == "LLGO0150" && d.IsError() {
-			rejected++
-		}
-	}
-	if rejected != 4 {
-		t.Fatalf("expected 4 LLGO0150 diagnostics for -Wl,/-Wp,/-Wa,, got %d: %+v", rejected, res.Diagnostics)
-	}
-}
-
 func TestFlagDiagnosticsSourceSpansAndInlinePkgConfigSanitization(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
@@ -515,21 +479,5 @@ func TestFlagDiagnosticsSourceSpansAndInlinePkgConfigSanitization(t *testing.T) 
 		if slices.Contains(call, "--bad-opt") || slices.Contains(call, "zlib") {
 			t.Fatalf("unsafe inline ${pkg-config} reached resolver: %v", call)
 		}
-	}
-}
-
-func TestMergeEnvWindowsCaseInsensitive(t *testing.T) {
-	base := []string{"Path=C:\\Windows", "cgo_enabled=0", "HOME=/u"}
-	overrides := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "GOOS=windows"}
-
-	winMerged := mergeEnvForOS("windows", base, overrides)
-	wantWin := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "HOME=/u", "GOOS=windows"}
-	if !slices.Equal(winMerged, wantWin) {
-		t.Fatalf("mergeEnvForOS(windows) = %v, want %v", winMerged, wantWin)
-	}
-
-	linuxMerged := mergeEnvForOS("linux", base, overrides)
-	if len(linuxMerged) != 6 {
-		t.Fatalf("mergeEnvForOS(linux) should keep distinct-case keys separate, got %v", linuxMerged)
 	}
 }

@@ -674,3 +674,74 @@ func TestApplyStackRangesResumeTLSAndStructExtractPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestAttachRuntimeInlineHooksConsolidated(t *testing.T) {
+	if err := gcshadow.AttachRuntimeInlineHooks(nil, 8); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooks(nil): %v", err)
+	}
+	if err := gcshadow.AttachRuntimeInlineHooks(lir.NewCGU("bad", 8), 16); err == nil {
+		t.Fatal("expected error for unsupported wordSize 16")
+	}
+
+	cgu := lir.NewCGU("example.com/hooks_all", 8)
+	voidT, ptrT := cgu.AddType(lir.PhysVoid, 0, 1), cgu.AddType(lir.PhysPtr, 8, 8)
+	i32T, i64T := cgu.AddType(lir.PhysI32, 4, 4), cgu.AddType(lir.PhysI64, 8, 8)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "example.com/hooks_all.Hot", Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: i64T}}},
+	})
+	b0 := fn.AddBlock()
+	dst, val, sz := fn.AddValue(b0, lir.OpParam, ptrT, 0, "dst"), fn.AddValue(b0, lir.OpParam, ptrT, 1, "val"), fn.AddValue(b0, lir.OpParam, i64T, 2, "sz")
+	frame := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 64, "sf")
+	tls := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
+	ctx := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.getClosureCtx")
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.setClosureCtx", ctx)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush", tls, frame)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPushN", tls, frame)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.coroSuspend", fn.AddValue(b0, lir.OpConstInt, i32T, 1, ""), frame)
+	var wbs []ssa.ValueID
+	for range 6 {
+		wbs = append(wbs, fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val))
+	}
+	wbRange := fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
+	_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPop", tls, frame)
+	fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+	initFn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "example.com/hooks_all.init", Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}},
+	})
+	ib0 := initFn.AddBlock()
+	initWB := initFn.AddValue(ib0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier",
+		initFn.AddValue(ib0, lir.OpParam, ptrT, 0, "dst"), initFn.AddValue(ib0, lir.OpParam, ptrT, 1, "val"))
+	initFn.SetBlock(ib0, lir.BlockRet, nil, nil)
+
+	if err := gcshadow.AttachRuntimeInlineHooks(cgu, 0); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
+	}
+	for _, sym := range []string{"runtime.tlsPtr", "runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gcPush", "runtime.gcPushN", "runtime.gcPop", "runtime.coroSuspend", "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierRange"} {
+		if hf := cgu.Func(sym); hf == nil || hf.NumBlocks() == 0 {
+			t.Fatalf("missing attached inline hook %q", sym)
+		}
+	}
+	for i, id := range wbs {
+		if fn.Value(id).AuxSym != "__llgo.inline.gcWriteBarrier" {
+			t.Fatalf("wb[%d] = %q, want inline wrapper", i, fn.Value(id).AuxSym)
+		}
+	}
+	if fn.Value(wbRange).AuxSym != "__llgo.inline.gcWriteBarrierRange" || initFn.Value(initWB).AuxSym != "runtime.gcWriteBarrier" {
+		t.Fatalf("unexpected WB rewrite: range=%q init=%q", fn.Value(wbRange).AuxSym, initFn.Value(initWB).AuxSym)
+	}
+	wbFn := cgu.Func("__llgo.inline.gcWriteBarrier")
+	sawPlain, sawAtomic, sawExpect := false, false, false
+	for vi := range wbFn.Block(0).NumValues() {
+		v := wbFn.Block(0).Value(vi)
+		sawPlain = sawPlain || v.Op == lir.OpLoad
+		sawAtomic = sawAtomic || v.Op == lir.OpAtomicLoad
+		sawExpect = sawExpect || (v.Op == lir.OpLLVMIntrinsic && v.AuxSym == "llvm.expect.i1")
+	}
+	if !sawPlain || sawAtomic || !sawExpect {
+		t.Fatalf("inline gcWriteBarrier ops: plain=%v atomic=%v expect=%v", sawPlain, sawAtomic, sawExpect)
+	}
+}

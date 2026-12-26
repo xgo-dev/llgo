@@ -544,3 +544,167 @@ func SliceAndStringOps(s string, xs []int64, p unsafe.Pointer, n int, big Big) (
 		t.Fatalf("expected inbounds GEP for large-aggregate OpSelectN:\n%s", irSel)
 	}
 }
+
+func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := goir.NewPackage("example.com/wbopt", spec.WordSize(), spec.PtrSize())
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	i32T := pkg.AddBasicType(goir.TypeInt32)
+	uptrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+	strT := pkg.AddBasicType(goir.TypeString)
+	ptrI64 := pkg.AddPointerType(i64T)
+	ptrPtrI64 := pkg.AddPointerType(ptrI64)
+	sliceT := pkg.AddSliceType(ptrI64)
+	anyT := pkg.AddInterfaceType("", nil)
+	onePtrT := pkg.AddStructType("example.com/wbopt.One", []goir.FieldDesc{{Name: "W", TypeID: i64T}, {Name: "P", TypeID: ptrI64}})
+	twoPtrT := pkg.AddStructType("example.com/wbopt.Pair", []goir.FieldDesc{{Name: "A", TypeID: ptrI64}, {Name: "B", TypeID: ptrI64}})
+
+	// 1. Single-pointer aggregates emit 1 gcWriteBarrier each (0 gcWriteBarrierRange).
+	sigH := pkg.AddFuncType([]goir.TypeID{
+		pkg.AddPointerType(strT), strT, pkg.AddPointerType(sliceT), sliceT,
+		pkg.AddPointerType(anyT), anyT, pkg.AddPointerType(onePtrT), onePtrT,
+	}, nil, directive.CallConvGo, false)
+	fbH := pkg.NewFuncBuilder("example.com/wbopt.HeapSinglePtr", sigH)
+	hb := fbH.NewBlock()
+	_, m1 := hb.AddMemOp(goir.OpStore, fbH.InitMem(), 0, 0, 0, nil, fbH.Param(0), fbH.Param(1))
+	_, m2 := hb.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, fbH.Param(2), fbH.Param(3))
+	_, m3 := hb.AddMemOp(goir.OpStore, m2.ID(), 0, 0, 0, nil, fbH.Param(4), fbH.Param(5))
+	_, _ = hb.AddMemOp(goir.OpStore, m3.ID(), 0, 0, 0, nil, fbH.Param(6), fbH.Param(7))
+	hb.Set(goir.Ret())
+	pkg.AddFunc(fbH)
+
+	// 2. Leaf WB-only function drops dead TLS arg (2-arg WB hooks) and emits 0 runtime.tlsPtr.
+	sigL := pkg.AddFuncType([]goir.TypeID{ptrPtrI64, ptrI64, pkg.AddPointerType(twoPtrT), twoPtrT, sliceT, sliceT}, nil, directive.CallConvGo, false)
+	fbL := pkg.NewFuncBuilder("example.com/wbopt.LeafWB", sigL)
+	lb := fbL.NewBlock()
+	_, lm1 := lb.AddMemOp(goir.OpStore, fbL.InitMem(), 0, 0, 0, nil, fbL.Param(0), fbL.Param(1))
+	_, lm2 := lb.AddMemOp(goir.OpStore, lm1.ID(), 0, 0, 0, nil, fbL.Param(2), fbL.Param(3))
+	_, lm3 := lb.AddMemOp(goir.OpSliceCopy, lm2.ID(), 0, 0, 0, []goir.TypeID{i64T}, fbL.Param(4), fbL.Param(5))
+	_, _ = lb.AddMemOp(goir.OpMemZero, lm3.ID(), 0, 0, 0, nil, fbL.Param(4))
+	lb.Set(goir.Ret())
+	pkg.AddFunc(fbL)
+
+	// 3. Coroutine frame + $resume spills emit 0 write barriers.
+	frameT := pkg.AddStructType("example.com/wbopt.Frame", []goir.FieldDesc{{Name: "C", TypeID: uptrT}, {Name: "S", TypeID: strT}})
+	ptrFrame := pkg.AddPointerType(frameT)
+	fbP := pkg.NewFuncBuilder("example.com/wbopt.CoroParent", pkg.AddFuncType([]goir.TypeID{strT}, nil, directive.CallConvGo, false))
+	pb := fbP.NewBlock()
+	cf, pm1 := pb.AddMemOp(goir.OpCoroAllocFrame, fbP.InitMem(), 64, 0, 0, []goir.TypeID{ptrFrame})
+	fS := pb.AddOp(goir.OpFieldAddr, pkg.AddPointerType(strT), 0, 1, 0, 0, cf[0].ID())
+	_, _ = pb.AddMemOp(goir.OpStore, pm1.ID(), 0, 0, 0, nil, fS.ID(), fbP.Param(0))
+	pb.Set(goir.Ret())
+	pkg.AddFunc(fbP)
+
+	fbR := pkg.NewFuncBuilder("example.com/wbopt.CoroParent$resume", pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false))
+	rb := fbR.NewBlock()
+	fPtr := rb.AddOp(goir.OpConvert, ptrFrame, 0, 0, 0, ptrFrame, fbR.Param(1))
+	rfS := rb.AddOp(goir.OpFieldAddr, pkg.AddPointerType(strT), 0, 1, 0, 0, fPtr.ID())
+	zStr := rb.AddOp(goir.OpConstZero, strT, 0, 0, 0, 0)
+	_, rm1 := rb.AddMemOp(goir.OpStore, fbR.InitMem(), 0, 0, 0, nil, rfS.ID(), zStr.ID())
+	_, _ = rb.AddMemOp(goir.OpStore, rm1.ID(), 0, 0, 0, nil, rb.AddOp(goir.OpConvert, pkg.AddPointerType(strT), 0, 0, 0, pkg.AddPointerType(strT), fbR.Param(2)).ID(), zStr.ID())
+	rb.Set(goir.Ret(rb.AddConstInt(i32T, 0).ID()))
+	pkg.AddFunc(fbR)
+	pkg.Freeze()
+
+	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps(), InlineRuntimeHooks: true})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	fnH := cgu.Func("example.com/wbopt.HeapSinglePtr")
+	if countCallSym(fnH, "__llgo.inline.gcWriteBarrier") != 4 || countCallSym(fnH, "__llgo.inline.gcWriteBarrierRange") != 0 {
+		t.Fatalf("HeapSinglePtr WB counts = (%d, %d), want (4, 0)",
+			countCallSym(fnH, "__llgo.inline.gcWriteBarrier"), countCallSym(fnH, "__llgo.inline.gcWriteBarrierRange"))
+	}
+	fnL := cgu.Func("example.com/wbopt.LeafWB")
+	if countCallSym(fnL, "runtime.tlsPtr") != 0 {
+		t.Fatalf("LeafWB emitted unexpected runtime.tlsPtr")
+	}
+	for bi := range fnL.NumBlocks() {
+		b := fnL.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := fnL.Value(b.ValueID(vi))
+			if v.Op == lir.OpCall && (v.AuxSym == "__llgo.inline.gcWriteBarrier" || v.AuxSym == "__llgo.inline.gcWriteBarrierRange") && v.NumArgs() != 2 {
+				t.Fatalf("%s arity = %d, want 2", v.AuxSym, v.NumArgs())
+			}
+		}
+	}
+	for _, sym := range []string{"example.com/wbopt.CoroParent", "example.com/wbopt.CoroParent$resume"} {
+		fn := cgu.Func(sym)
+		if countCallSym(fn, "__llgo.inline.gcWriteBarrier")+countCallSym(fn, "__llgo.inline.gcWriteBarrierRange") != 0 {
+			t.Fatalf("%s emitted unexpected WB on coro frame/retOut store", sym)
+		}
+	}
+}
+
+func TestLowerMathBitsIntrinsicsAndFastMapLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch            string
+		wantRoundFP, wantARM64F bool
+	}{
+		{"darwin", "arm64", true, true},
+		{"linux", "amd64", false, false},
+		{"wasip1", "wasm", true, false},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkg := goir.NewPackage("example.com/intr", spec.WordSize(), spec.PtrSize())
+		f64T, u64T, u32T, intT := pkg.AddBasicType(goir.TypeFloat64), pkg.AddBasicType(goir.TypeUint64), pkg.AddBasicType(goir.TypeUint32), pkg.AddBasicType(goir.TypeInt)
+		fb := pkg.NewFuncBuilder("example.com/intr.All", pkg.AddFuncType([]goir.TypeID{f64T, u64T, u32T, intT}, []goir.TypeID{f64T}, directive.CallConvGo, false))
+		b, m := fb.NewBlock(), fb.InitMem()
+		call1 := func(sym string, resT goir.TypeID, arg ssa.ValueID) ssa.ValueID {
+			res, nm := b.AddCall(m, pkg.AddSymbol(sym), []goir.TypeID{resT}, arg)
+			m = nm.ID()
+			return res[0].ID()
+		}
+		r1 := call1("math.Sqrt", f64T, fb.Param(0))
+		r2 := call1("math.Abs", f64T, r1)
+		r3 := call1("math.Floor", f64T, r2)
+		_ = call1("math.Float64frombits", f64T, call1("math.Float64bits", u64T, r3))
+		_ = call1("math/bits.TrailingZeros32", intT, fb.Param(2))
+		_ = call1("math/bits.LeadingZeros64", intT, fb.Param(1))
+		_ = call1("math/bits.OnesCount32", intT, fb.Param(2))
+		_ = call1("math/bits.ReverseBytes64", u64T, fb.Param(1))
+		_ = call1("math/bits.Reverse32", u32T, fb.Param(2))
+		_, mRot := b.AddCall(m, pkg.AddSymbol("math/bits.RotateLeft32"), []goir.TypeID{u32T}, fb.Param(2), fb.Param(3))
+		fmaRes, _ := b.AddCall(mRot.ID(), pkg.AddSymbol("math.FMA"), []goir.TypeID{f64T}, r3, fb.Param(0), r1)
+		b.Set(goir.Ret(fmaRes[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec})
+		if err != nil {
+			t.Fatalf("EmitIR: %v", err)
+		}
+		for _, want := range []string{`@"llvm.sqrt.f64"`, `@"llvm.fabs.f64"`, `bitcast double`, `@"llvm.cttz.i32"`, `@"llvm.ctlz.i64"`, `@"llvm.ctpop.i32"`, `@"llvm.bswap.i64"`, `@"llvm.bitreverse.i32"`, `@"llvm.fshl.i32"`} {
+			if !strings.Contains(ir, want) {
+				t.Errorf("%s/%s missing %s", tc.goos, tc.goarch, want)
+			}
+		}
+		if strings.Contains(ir, `@"llvm.floor.f64"`) != tc.wantRoundFP || strings.Contains(ir, `@"llvm.fma.f64"`) != tc.wantARM64F {
+			t.Errorf("%s/%s unexpected floor/fma target gating", tc.goos, tc.goarch)
+		}
+	}
+
+	// Read-only fast map lookup needs no shadow frame.
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := buildMapPkg(t, spec, "example.com/mapleaf", `package mapleaf
+func LookupOnly(ms map[string]int, mi map[int]int, k string, id int) int { return ms[k] + mi[id] }`)
+	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run mapleaf: %v", err)
+	}
+	fn := cgu.Func("example.com/mapleaf.LookupOnly")
+	if countCallPrefix(fn, "runtime.gcPush") != 0 || countCallSym(fn, "runtime.mapaccess1_faststr") != 1 || countCallSym(fn, "runtime.mapaccess1_fast64") != 1 {
+		t.Fatalf("LookupOnly unexpected shadow/fastmap counts: gcPush=%d faststr=%d fast64=%d",
+			countCallPrefix(fn, "runtime.gcPush"), countCallSym(fn, "runtime.mapaccess1_faststr"), countCallSym(fn, "runtime.mapaccess1_fast64"))
+	}
+}
