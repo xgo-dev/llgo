@@ -33,6 +33,7 @@ type cliFlags struct {
 	ldflags      multiStringFlag
 	debugTrace   string
 	cacheDir     string
+	compilerMode compilerMode
 	gcProfile    string
 	coroMode     string
 	scheduler    string
@@ -172,6 +173,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
+	f.compilerMode.bind(fs)
 	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear|bdwgc|arena)")
 	fs.StringVar(&f.coroMode, "coro", "", "coroutine mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")
 	fs.StringVar(&f.scheduler, "scheduler", "", "scheduler mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")

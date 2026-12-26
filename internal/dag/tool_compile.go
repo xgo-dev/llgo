@@ -14,18 +14,21 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
 )
 
 // ToolCompileOptions configures the standalone `llgo tool compile` frontend
-// and export-data compilation mode.
+// and its output format.
 type ToolCompileOptions struct {
 	Dir             string
 	Files           []string
 	PkgPath         string
 	OutputPath      string
+	Emit            string            // Empty uses the Go-compatible diagnostic path.
+	Compiler        compiler.Compiler // Optional package compiler. The caller owns Close.
 	IncludeDirs     []string
 	LocalImportDir  string
 	ImportCfg       string
@@ -65,11 +68,13 @@ type ToolCompileResult struct {
 // ToolCompile runs LLGo's Go parser, directive checker, typechecker (with full
 // multi-file package and import resolution via -I, -importcfg, workspace go.mod,
 // and cached GOROOT L1 export data), and emits L1 ExportData when -o is set.
+// Explicit export and package actions use the production frontend.
 func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResult, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if len(opts.Files) == 0 {
 		return nil, errors.New("compile: no source files specified")
@@ -110,6 +115,16 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
 	if err != nil {
 		return nil, fmt.Errorf("compile: resolve Go toolchain: %w", err)
+	}
+
+	explicitLang := strings.TrimSpace(opts.Lang)
+	effGoVersion := explicitLang
+	if effGoVersion == "" && goTC.Minor > 0 {
+		effGoVersion = fmt.Sprintf("go1.%d", goTC.Minor)
+	}
+
+	if opts.Emit != "" {
+		return emitToolPackage(ctx, opts, spec, effGoVersion)
 	}
 
 	explicitCacheDir := strings.TrimSpace(opts.CacheDir) != "" || strings.TrimSpace(envGet("LLGO_CACHE")) != ""
@@ -204,12 +219,6 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
 		Scopes:       make(map[ast.Node]*gotypes.Scope),
 		FileVersions: make(map[*ast.File]string, len(astFiles)),
-	}
-
-	explicitLang := strings.TrimSpace(opts.Lang)
-	effGoVersion := explicitLang
-	if effGoVersion == "" && goTC.Minor > 0 {
-		effGoVersion = fmt.Sprintf("go1.%d", goTC.Minor)
 	}
 
 	tcfg := &types.Config{

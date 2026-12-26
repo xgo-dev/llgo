@@ -61,7 +61,7 @@ var newGenLayerRules = map[string]layerRule{
 
 	// CLI entrypoint (wires internal/dag and internal/backend/llvm)
 	"cmd/llgo": {
-		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/backend/llvm"},
+		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/backend/llvm", "internal/compiler", "internal/backend"},
 		allowLLVM:            true,
 	},
 
