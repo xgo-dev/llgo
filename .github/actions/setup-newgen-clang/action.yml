@@ -23,6 +23,9 @@ runs:
         LLVM_MAJOR: ${{ inputs.llvm-major }}
       run: |
         set -euo pipefail
+        if [[ -f /etc/os-release ]] && grep -qi '^ID=ubuntu' /etc/os-release; then
+          sudo python3 "$GITHUB_ACTION_PATH/ubuntu_apt.py" /etc/apt "$(dpkg --print-architecture)"
+        fi
         if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" || ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" ]]; then
           codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
           llvm_key="$(mktemp)"
