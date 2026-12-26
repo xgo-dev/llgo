@@ -462,10 +462,14 @@ func readInto(dst *int64) { *dst += sharedCounter }
 
 func main() {
 	runtime.GOMAXPROCS(2)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		workerReady.Store(1)
 		for i := int64(1); ; i++ {
 			writeShared(i)
@@ -474,11 +478,10 @@ func main() {
 			}
 		}
 	}()
-	// Spin on M0 without suspending until a worker OS thread (M1) starts
-	// executing the goroutine. M1 executes writeShared(1) after
-	// workerReady.Store(1) and before observing stop.Load() != 0, while M0
-	// reads sharedCounter after workerReady.Load() == 1 and before
-	// stop.Store(1), guaranteeing concurrent accesses on distinct OS threads.
+	// Lock both main and the worker goroutine to distinct OS threads (M0 vs M1)
+	// so even if cooperative loop preemption suspends the spin loop, M0 cannot
+	// run the worker goroutine and TSan always sees concurrent cross-thread
+	// accesses to sharedCounter.
 	for workerReady.Load() == 0 {
 	}
 	for i := int64(0); i < 10000; i++ {
