@@ -53,7 +53,7 @@ included in a firmware image.
 
 ## Go modules compiled into the llgo executable
 
-The pure-Go NewGen `llgo` executable (`CGO_ENABLED=0`) is built directly from
+The pure-Go `llgo` executable (`CGO_ENABLED=0`) is built directly from
 `cmd/llgo`. This list covers the third-party Go modules compiled into the
 shipped Darwin, Linux, and Windows executables; the authoritative dependency
 versions are recorded in `go.mod`.
@@ -65,7 +65,7 @@ versions are recorded in `go.mod`.
 
 ## LLVM/Clang
 
-Pure-Go NewGen LLGo release archives (`llgo<VERSION>.<OS>-<ARCH>.tar.gz` /
+LLGo release archives (`llgo<VERSION>.<OS>-<ARCH>.tar.gz` /
 `.zip`), Linux `.deb`/`.rpm` packages, and container images distribute only the
 statically compiled Go `llgo` binary (`CGO_ENABLED=0`), `targets/`,
 documentation, and license texts. They do **not** bundle an LLVM/Clang payload

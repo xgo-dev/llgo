@@ -44,13 +44,14 @@ type mState struct {
 	goidCache        uint64
 	goidCacheEnd     uint64
 
-	// Per-M lock-free GC TLAB bump bins ([48][2]unsafe.Pointer: [0]=cur, [1]=end),
-	// owning small-span mcache ([48]*gcSpan), and batched local counters.
+	// Per-M lock-free GC TLAB bins, mcache spans, and batched local counters.
 	tlab            [48][2]unsafe.Pointer
 	mcache          [48]unsafe.Pointer
 	localLiveBytes  uint64
 	localTotalAlloc uint64
 	localAllocs     uint64
+	poolPinP        int32
+	poolPinDepth    uint32
 
 	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer

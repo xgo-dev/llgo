@@ -229,13 +229,18 @@ func (d *Driver) buildReachableCodegenActions(
 					// Entry packages are edited on incremental builds; shard medium-sized
 					// entry packages into 4 stable buckets so single-function edits reuse
 					// sibling shards from the L3 disk cache while tiny entry packages still
-					// hit the small-package bypass.
+					// hit the small-package bypass. Giant generated entry packages use
+					// adaptive sharding (FixedBuckets=0) to bound per-shard clang RSS.
+					fixedBuckets := 4
+					if entrySourceBytes(prep.nodeByPkg[pPath], prep.effectiveOverlay) >= giantEntrySourceThreshold {
+						fixedBuckets = 0
+					}
 					pkgShardOpts = lir.ShardOptions{
 						TargetShardWeight: 8192,
 						SoloFuncWeight:    lir.DefaultSoloFuncWeight,
 						MaxShards:         lir.DefaultMaxShards,
 						MinFuncsToShard:   lir.DefaultMinFuncsToShard,
-						FixedBuckets:      4,
+						FixedBuckets:      fixedBuckets,
 					}
 				}
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
@@ -263,10 +268,21 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.midEndNS.Add(midDur.Nanoseconds())
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
+					// Entry packages are never imported or cross-package inlined
+					// by other packages; release their GoIR before shard planning
+					// and native clang codegen to cut peak RSS on giant files.
+					if pPath == prep.entryPkgPath {
+						l2.releasePkg()
+					}
+
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, counters)
+					cgu = nil
 					releaseMid()
 					if err != nil {
 						return err
+					}
+					if pPath == prep.entryPkgPath {
+						maybeReclaimGiantPkgMemory(estBytes)
 					}
 				}
 
@@ -401,7 +417,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
-					if err := runBoundedTasks(sCtx, workerCap, sortWeightedTasks(tasks)); err != nil {
+					if err := runBoundedTasks(sCtx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks)); err != nil {
 						return err
 					}
 				}
