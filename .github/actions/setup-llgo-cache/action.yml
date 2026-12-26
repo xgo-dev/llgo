@@ -30,7 +30,7 @@ runs:
         go_ver="$(tr -d '[:space:]' < .go-version)"
         cver="${{ inputs.clang-version }}"
         [[ -z "$cver" ]] && command -v clang >/dev/null 2>&1 && cver="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
-        echo "prefix=llgo-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${go_ver}-${cver:-noclang}" >> "$GITHUB_OUTPUT"
+        echo "prefix=llgo-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${go_ver}-${cver:-noclang}" >> "$GITHUB_OUTPUT"
         echo "base-sha=${{ github.event.pull_request.base.sha || github.sha }}" >> "$GITHUB_OUTPUT"
     - if: inputs.mode != 'restore'
       uses: actions/cache@v4

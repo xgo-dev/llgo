@@ -86,7 +86,7 @@ jobs:
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           bash ./chore/ci_full_compat.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE"
 
@@ -129,7 +129,7 @@ jobs:
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           mkdir -p "$TMP_DIR/smoke"
           cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
@@ -250,7 +250,7 @@ jobs:
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           mkdir -p "$TMP_DIR/wasi"
           cat > "$TMP_DIR/wasi/go.mod" <<'EOF'
           module example.com/wasismoke
@@ -305,7 +305,7 @@ jobs:
           trap 'rm -rf "$TMP_DIR"' EXIT
 
           # Stage-1 built by stock Go.
-          go build -o "$TMP_DIR/llgo1" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo1" ./cmd/llgo
           "$TMP_DIR/llgo1" version
 
           # Stage-2 built by Stage-1 llgo.

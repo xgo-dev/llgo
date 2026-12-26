@@ -9,7 +9,7 @@
 #      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. Unix platforms (macOS and Linux when clang is installed):
-#      - Curated 12 test/std + 2 test/go packages via `llgo test`
+#      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
 #   3. Windows platform:
 #      - Keeps CI Windows-safe while runtime.Pinner (needed by Go 1.27
 #        internal/poll/fd_windows.go -> os/testing) is tracked separately;
@@ -124,9 +124,9 @@ if [[ "$MODE" == "windows" ]]; then
   exit 0
 fi
 
-# Stage 2 (Unix): Curated test/std (12 pkgs) + test/go (2 pkgs) via llgo test.
+# Stage 2 (Unix): Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
 if ! command -v clang >/dev/null 2>&1; then
-  echo "==> [gate] clang not found in PATH; skipping native test/std + test/go execution"
+  echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
   echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"
   exit 0
 fi
@@ -146,10 +146,18 @@ CURATED_PKGS=(
   ./std/text/template
   ./go/linkname
   ./go/reflectmethod
+  ./go/coro
+  ./go/defersemantics
+  ./go/multicore
+  ./go/reflectabi
+  ./go/runtimeabi
+  ./go/semantics
+  ./escape/allocs
+  ./escape/noescape_alloc
 )
 
 T0="$(date +%s)"
-echo "==> [gate] Stage 2: curated test/std + test/go (${#CURATED_PKGS[@]} packages)"
+echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_PKGS[@]} packages)"
 (
   cd "$REPO_ROOT/test"
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"

@@ -119,7 +119,7 @@ jobs:
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
-          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
           mkdir -p "$TMP_DIR/smoke"
@@ -197,7 +197,7 @@ jobs:
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
-          go build -o "$TMP_DIR/llgo" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
           mkdir -p "$TMP_DIR/smoke"
@@ -288,7 +288,7 @@ jobs:
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
-          go build -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
           "$TMP_DIR/llgo.exe" env GOOS GOARCH GOROOT LLGO_CACHE
           mkdir -p "$TMP_DIR/smoke"
