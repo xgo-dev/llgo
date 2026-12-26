@@ -665,6 +665,10 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 
 	case goir.BlockIf:
 		cond := fl.getVal(gb.Control(0))
+		if fl.goFn.Value(gb.Control(0)).HasFlag(goir.FlagUnlikely) {
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			cond = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", cond, cFalse)
+		}
 		succs := fl.recordOutgoingEdges(gb)
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
 

@@ -276,9 +276,6 @@ func pRunqEmpty(pp *pState) bool {
 	if pp == nil {
 		return true
 	}
-	if rtMultiM == 0 {
-		return pp.runnext == nil && pp.runqHead == pp.runqTail
-	}
 	return rtAtomicLoadPtr(&pp.runnext) == nil &&
 		rtAtomicLoad32(&pp.runqHead) == rtAtomicLoad32(&pp.runqTail)
 }

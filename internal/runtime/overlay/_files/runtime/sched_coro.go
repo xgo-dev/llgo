@@ -101,7 +101,10 @@ func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
-func GC() { rtRunGC() }
+func GC() {
+	rtRunGC()
+	rtPreemptAfterGC()
+}
 
 //go:nosplit
 func Gosched() {
@@ -276,6 +279,45 @@ func SetDefaultGOMAXPROCS() {
 		n = rtMaxP
 	}
 	GOMAXPROCS(n)
+}
+
+func rtInitProcsFromEnv(envs []string) {
+	rtInitMainThread()
+	const prefix = "GOMAXPROCS="
+	for i := 0; i < len(envs); i++ {
+		s := envs[i]
+		if len(s) <= len(prefix) {
+			continue
+		}
+		match := true
+		for j := 0; j < len(prefix); j++ {
+			if s[j] != prefix[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		val := 0
+		valid := true
+		for j := len(prefix); j < len(s); j++ {
+			c := s[j]
+			if c < '0' || c > '9' {
+				valid = false
+				break
+			}
+			if val < 1000000 {
+				val = val*10 + int(c-'0')
+			}
+		}
+		if valid && val >= 1 {
+			if val > rtMaxP {
+				val = rtMaxP
+			}
+			rtAtomicStore32(&rtMaxProcsVal, uint32(val))
+		}
+	}
 }
 
 // rtSyncProcPin pins the calling M to an active P index strictly in

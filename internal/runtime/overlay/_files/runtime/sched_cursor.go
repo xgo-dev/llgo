@@ -153,4 +153,5 @@ func rtInitCursorTrampolines() {
 	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)
 	rtLeafChanRecvResumePC = rtResumeCodePtr(leafChanRecvResume)
 	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
+	rtPreemptInitTrampoline()
 }

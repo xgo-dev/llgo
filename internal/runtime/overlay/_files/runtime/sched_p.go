@@ -413,7 +413,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				stwSeq := rtAtomicLoad32(&gcSTWSeq)
 				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-					osFutexWait(&gcSTWSeq, stwSeq, 1_000_000)
+					gcSTWWait(stwSeq)
 				}
 				continue
 			}

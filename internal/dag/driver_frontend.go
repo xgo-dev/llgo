@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
@@ -398,13 +399,17 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 			depDigests[p] = l2ByPkg[p].summaryDigest
 		}
 	}
+	coroMode, err := parseCoroMode(cfg.CoroMode, spec)
+	if err != nil {
+		return nil, err
+	}
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
+		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
-
 	facts, planHit := d.planCache.Get(planKey)
 	if !planHit {
 		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {

@@ -66,6 +66,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	writeStr(pkg.PkgPath)
 	writeBool(p.hasCCallback)
 	writeBool(p.hasPanicOnFault)
+	writeBool(p.loopPreemptActive)
 	facts, present := p.packages[pkg.PkgPath]
 	writeBool(present)
 	writeBool(facts.Reachable)

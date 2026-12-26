@@ -524,10 +524,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	// Pass 2.5: Cross-suspend allocation promotion.
-	// Any allocation whose address (or forward-reachable derived value) crosses
-	// a coroutine suspend point, is passed to a suspending call, or lives in a
-	// loop containing a suspend site cannot safely reside on the native OS stack.
-	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
+	// Any allocation whose address (or forward-reachable derived value) is live
+	// across a coroutine suspend site or passed into a suspending call cannot
+	// safely reside on the native OS stack.
+	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
 
 	// Pass 3: Backward fixed-point propagation for escapes and mutated.
 	propagateBackward(escapes, flowsFrom)

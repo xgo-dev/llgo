@@ -14,8 +14,22 @@ import "unsafe"
 var (
 	gcSTWRequested uint32  // Atomic: 0=normal, 1=STW active
 	gcSTWSeq       uint32  // Atomic futex sequence incremented on STW exit
+	gcSTWWaiters   uint32  // Atomic count of Ms currently sleeping on gcSTWSeq
 	gcCollectorM   *mState // Exclusive M running the active STW cycle
 )
+
+// gcSTWWait sleeps on gcSTWSeq while STW is active and tracks active STW
+// waiters so back-to-back STW cycles yield briefly until waking mutators from
+// gcSTWPark, exitsyscall, and rtExitIdleM resume.
+//
+//go:nosplit
+func gcSTWWait(seq uint32) {
+	rtAtomicXadd32(&gcSTWWaiters, 1)
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		osFutexWait(&gcSTWSeq, seq, 1_000_000)
+	}
+	rtAtomicXadd32(&gcSTWWaiters, -1)
+}
 
 // gcSTWCheck is the fast-path mutator safepoint poll. Zero overhead when
 // rtMultiM == 0 or no STW is requested.
@@ -47,7 +61,7 @@ func gcSTWPark() {
 		seq := rtAtomicLoad32(&gcSTWSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
 		for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			gcSTWWait(seq)
 			seq = rtAtomicLoad32(&gcSTWSeq)
 		}
 		// Dekker re-check (SeqCst store + SeqCst load = STLR + LDAR on arm64):
@@ -61,6 +75,25 @@ func gcSTWPark() {
 	mp.activePanic = nil
 }
 
+// gcHasWakingMutators reports whether any M other than self is still waking
+// from a prior STW cycle (sleeping on gcSTWSeq or still in mCStateSTWParked).
+//
+//go:nosplit
+func gcHasWakingMutators(self *mState) bool {
+	if rtAtomicLoad32(&gcSTWWaiters) != 0 {
+		return true
+	}
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp == self {
+			continue
+		}
+		if int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateSTWParked {
+			return true
+		}
+	}
+	return false
+}
+
 // gcStopTheWorld requests STW and waits until every other registered M is
 // either parked at mCStateSTWParked or atomically detached at mCStateDetachedSTW.
 //
@@ -69,7 +102,20 @@ func gcStopTheWorld(self *mState) {
 	if rtMultiM == 0 {
 		return
 	}
+	// If other Ms are still waking from the previous STW wakeup (in gcSTWPark,
+	// exitsyscall, or rtExitIdleM), yield briefly before arming the next STW
+	// so back-to-back runtime.GC() storms cannot trap mutators across cycles.
+	if gcHasWakingMutators(self) {
+		deadline := osNanotime() + 200_000
+		for i := 0; i < 256 && gcHasWakingMutators(self); i++ {
+			osYield()
+			if (i&7) == 7 && osNanotime() >= deadline {
+				break
+			}
+		}
+	}
 	gcCollectorM = self
+	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
 
 	spins := 0
@@ -130,6 +176,7 @@ func gcStartTheWorld(self *mState) {
 	}
 	gcCollectorM = nil
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
+	rtPreemptClearSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
 	osFutexWake(&gcSTWSeq, 0x7fffffff)
 }

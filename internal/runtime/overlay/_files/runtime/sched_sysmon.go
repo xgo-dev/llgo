@@ -30,7 +30,10 @@ var (
 
 //go:nosplit
 func rtSysmonEnsureStarted() {
-	if rtMultiM == 0 || !osSupportsThreads() {
+	if !osSupportsThreads() {
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && rtAtomicLoad64(&rtNumG) <= 1 {
 		return
 	}
 	if rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
@@ -58,6 +61,16 @@ func rtSysmonWake() {
 
 //go:nosplit
 func rtSysmonCanParkIdle() bool {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		return false
+	}
+	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+		if rtAtomicLoad64(&rtNumG) <= 1 {
+			return true
+		}
+		return !rtPreemptAnyInStepG() && !rtPreemptAnyRunnable() &&
+			rtTimerCount() == 0 && rtPollWaiterCount() == 0
+	}
 	return rtAtomicLoad64(&rtRunningPMask) == 0 &&
 		rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 		!rtAnyPNonEmpty() &&
@@ -84,18 +97,37 @@ func rtSysmonEntry(arg unsafe.Pointer) unsafe.Pointer {
 //go:nosplit
 func rtSysmonLoop() {
 	sleepNs := rtSysmonMinSleepNs
+	idleTicks := 0
 	for {
 		if rtSysmonCanParkIdle() {
+			if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && idleTicks < 2 {
+				idleTicks++
+				seq := rtAtomicLoad32(&rtSysmonFutex)
+				osFutexWait(&rtSysmonFutex, seq, rtSysmonMinSleepNs)
+				continue
+			}
+			rtPreemptClearAllMs()
 			seq := rtAtomicLoad32(&rtSysmonFutex)
 			rtAtomicStoreSeq32(&rtSysmonParked, 1)
 			rtAtomicFence()
 			if rtSysmonCanParkIdle() && rtAtomicLoad32(&rtSysmonFutex) == seq {
+				if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+					osFutexWait(&rtSysmonFutex, seq, rtSysmonMinSleepNs)
+					if !rtSysmonCanParkIdle() || rtAtomicLoad32(&rtSysmonFutex) != seq {
+						rtAtomicStoreSeq32(&rtSysmonParked, 0)
+						idleTicks = 0
+						sleepNs = rtSysmonMinSleepNs
+						continue
+					}
+				}
 				osFutexWait(&rtSysmonFutex, seq, -1)
 			}
 			rtAtomicStoreSeq32(&rtSysmonParked, 0)
+			idleTicks = 0
 			sleepNs = rtSysmonMinSleepNs
 			continue
 		}
+		idleTicks = 0
 
 		seq := rtAtomicLoad32(&rtSysmonFutex)
 		osFutexWait(&rtSysmonFutex, seq, sleepNs)
@@ -114,26 +146,32 @@ func rtSysmonLoop() {
 }
 
 // rtSysmonTick executes one sysmon pass: retakes Ps from long-blocked syscall
-// Ms and kicks idle Ps if stranded work or overdue timers exist.
+// Ms, kicks idle Ps if stranded work or overdue timers exist, and arms
+// cooperative loop preemption on Ms stalled in mCStateGo.
 //
 //go:nosplit
 func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 		return false, false
 	}
-	rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
-	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+		rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
+			return false, false
+		}
+		retook = rtSysmonScanMs(now)
 		rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
-		return false, false
-	}
-	retook = rtSysmonScanMs(now)
-	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
 
-	if retook {
-		rtWakeP()
-		hasWork = true
+		if retook {
+			rtWakeP()
+			hasWork = true
+		}
+		if rtSysmonKickIdle(now) {
+			hasWork = true
+		}
 	}
-	if rtSysmonKickIdle(now) {
+	if rtPreemptSysmonTick(now) {
 		hasWork = true
 	}
 	return retook, hasWork
@@ -309,7 +347,7 @@ func exitsyscallSlow(mp *mState) {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			seq := rtAtomicLoad32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-				osFutexWait(&gcSTWSeq, seq, 1_000_000)
+				gcSTWWait(seq)
 			}
 			continue
 		}
@@ -356,7 +394,7 @@ func exitsyscallSlow(mp *mState) {
 		case mCStateSTWParked:
 			seq := rtAtomicLoad32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-				osFutexWait(&gcSTWSeq, seq, 1_000_000)
+				gcSTWWait(seq)
 			}
 		}
 	}

@@ -44,7 +44,7 @@ func ValueMaySuspend(
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 		return true
 	case goir.OpPreemptCheck:
-		return !fn.SuppressLoopPreempt()
+		return !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock)
 	case goir.OpDeferRun:
 		return anyDeferMaySuspend
 	default:
