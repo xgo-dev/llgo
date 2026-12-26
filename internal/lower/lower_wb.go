@@ -46,7 +46,7 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 				fPhys = physIdx[i]
 			}
 			fOff := t.Field(i).Offset
-			if tl.wordSize == 8 && tl.addrSize == 4 && isSingleGoPtrKind(ft) {
+			if tl.isWrappedGoPtrField(ft) {
 				outOff = fOff
 				outPath = []int{fPhys, 0}
 				found = true
@@ -71,7 +71,7 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 		if !elem.HasPointers() {
 			return 0, nil, false
 		}
-		if tl.wordSize == 8 && tl.addrSize == 4 && isSingleGoPtrKind(elem) {
+		if tl.isWrappedGoPtrField(elem) {
 			return 0, []int{0, 0}, true
 		}
 		subOff, subPath, ok := tl.singlePtrLeaf(elem)
@@ -112,6 +112,20 @@ func (fl *funcLowerer) extractPtrLeaf(srcVal ssa.ValueID, path []int) (ssa.Value
 		return ssa.NoValue, false
 	}
 	return cur, true
+}
+
+// emitSelectField extracts physical field physFieldIdx from src as wantTID.
+// When wantTID is a bare PhysPtr and src stores that field as a wrapped
+// GoPtrMemT ({ptr, i32} on Wasm32), it delegates to extractPtrLeaf so the
+// intermediate GoPtrMemT type is computed up front and unwrapped via OpSelectN
+// index 0 without mutating any arena value in place.
+func (fl *funcLowerer) emitSelectField(src ssa.ValueID, physFieldIdx int64, wantTID lir.TypeID) ssa.ValueID {
+	if wantTID == fl.tl.ptrT && fl.tl.fieldIsWrappedGoPtr(fl.lirFn.Value(src).TypeID, int(physFieldIdx)) {
+		if unwrapped, ok := fl.extractPtrLeaf(src, []int{int(physFieldIdx), 0}); ok {
+			return unwrapped
+		}
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, wantTID, physFieldIdx, "", src)
 }
 
 // emitHeapStoreWithBarrier stores srcVal of Go type valT into dstPtr with a

@@ -42,12 +42,14 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 			goarch = spec.GOARCH
 		}
 		if spec.IsBareMetal() {
-			// Legacy TinyGo board JSONs may carry "goos": "linux" alongside
-			// "baremetal"; normalize effective GOOS so host *_linux.go files
-			// and //go:build linux / unix tags are never selected.
+			// Legacy TinyGo board JSONs may carry a host "goos" (e.g. "linux")
+			// alongside bare-metal/freestanding metadata (baremetal tag, none/elf
+			// triple, or embedded libc like picolibc/newlib); normalize effective
+			// GOOS so host *_<os>.go files and host OS/unix tags are never selected.
 			goos = "none"
 		}
 	}
+	isBareMetal := goos == "none"
 
 	tags := make(map[string]bool, 48)
 	tags[goos] = true
@@ -57,7 +59,7 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 	if isUnixOS(goos) {
 		tags["unix"] = true
 	}
-	if spec != nil && spec.IsBareMetal() {
+	if isBareMetal {
 		tags["baremetal"] = true
 		tags["embedded"] = true
 		tags["freestanding"] = true
@@ -70,8 +72,7 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 		tags["cgobindings"] = true
 	default:
 		isWasm := (spec != nil && spec.IsWasm()) || goarch == "wasm"
-		isEmb := spec != nil && spec.IsBareMetal()
-		if !isWasm && !isEmb {
+		if !isWasm && !isBareMetal {
 			tags["cgo"] = true
 		}
 	}
@@ -118,9 +119,10 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 
 	if spec != nil {
 		for _, bt := range spec.BuildTags {
-			if bt != "" {
-				tags[bt] = true
+			if bt == "" || (isBareMetal && isMaskedBareMetalTag(bt)) {
+				continue
 			}
+			tags[bt] = true
 		}
 	}
 	if cfg != nil {
@@ -720,6 +722,12 @@ func isUnixOS(goos string) bool {
 		return true
 	}
 	return false
+}
+
+// isMaskedBareMetalTag reports whether tag is a known GOOS or the derived
+// "unix" tag that must not leak from board JSON build-tags when GOOS is "none".
+func isMaskedBareMetalTag(tag string) bool {
+	return knownOS[tag] || tag == "unix"
 }
 
 var knownOS = map[string]bool{

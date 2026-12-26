@@ -1,29 +1,90 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
-	"context"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/target"
 )
 
-// TestE2E_WinStdcallDirectIndirectCallbackAndWin64Parity compiles a single Go
-// package using //llgo:link stdcall.*, //llgo:stdcall function pointer types,
-// Go-to-stdcall callback trampolines, and //llgo:stdcall //export sret/aggregate
-// functions through the full Go -> GoIR -> Lower -> LIR -> LLVM IR pipeline
-// for both windows/386 (i386-pc-windows-msvc) and windows/amd64
-// (x86_64-pc-windows-msvc). When host clang supports i386-pc-windows-msvc, it
-// also compiles the captured IR to assembly and verifies Win32 callee-cleanup
-// `ret <N>` instructions.
+// TestE2E_Win32StdcallDirectiveEndToEndIRAndASM compiles //llgo:stdcall and
+// //export for windows/386 (i686-pc-windows-msvc) via the llgo ir CLI and
+// verifies x86_stdcallcc LLVM IR and Clang Win32 mangled assembly.
+func TestE2E_Win32StdcallDirectiveEndToEndIRAndASM(t *testing.T) {
+	clangPath := requireClangAnyHost(t)
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/win32std\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+import "structs"
+
+type S8 struct { _ structs.HostLayout; A, B int32 }
+type S24 struct { _ structs.HostLayout; A, B, C int64 }
+
+//llgo:stdcall
+//export WinAdd
+func WinAdd(a, b int32) int32 { return a + b }
+
+//llgo:stdcall
+//export WinEchoS8
+func WinEchoS8(k int32, v S8) S8 { return S8{A: v.A + k, B: v.B + k} }
+
+//llgo:stdcall
+//export WinEchoS24
+func WinEchoS24(v S24) S24 { return v }
+
+func main() {}
+`)
+
+	irDump := llgoIR(t, buildOpts{
+		Dir:    modDir,
+		Opt:    "-O0",
+		GC:     "precise",
+		Coro:   "stackless",
+		Triple: "i686-pc-windows-msvc",
+		Env:    []string{"GOOS=windows", "GOARCH=386"},
+	})
+	ir := extractPackageIR(irDump, "main")
+	if ir == "" {
+		t.Fatalf("failed to extract main package IR from llgo ir output:\n%s", irDump)
+	}
+
+	wantPatterns := []*regexp.Regexp{
+		regexp.MustCompile(`define x86_stdcallcc i32 @WinAdd\(i32 %[^,]+, i32 %[^)]+\)`),
+		regexp.MustCompile(`define x86_stdcallcc i64 @WinEchoS8\(i32 %[^,]+, ptr byval\(\[8 x i8\]\) align 4 %[^)]+\)`),
+		regexp.MustCompile(`define x86_stdcallcc void @WinEchoS24\(ptr sret\(\[24 x i8\]\) align 8 %[^,]+, ptr byval\(\[24 x i8\]\) align 4 %[^)]+\)`),
+	}
+	for _, re := range wantPatterns {
+		if !re.MatchString(ir) {
+			t.Fatalf("Win32 stdcall IR missing pattern %q:\n%s", re.String(), ir)
+		}
+	}
+
+	cmd := exec.Command(clangPath, "--target=i686-pc-windows-msvc", "-O2", "-x", "ir", "-", "-S", "-o", "-")
+	cmd.Stdin = strings.NewReader(ir)
+	var asmBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &asmBuf, &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("clang i686-pc-windows-msvc -S failed: %v\n%s", err, errBuf.String())
+	}
+	for _, want := range []string{`_WinAdd@8:`, `_WinEchoS8@12:`, `_WinEchoS24@24:`} {
+		if !strings.Contains(asmBuf.String(), want) {
+			t.Fatalf("Win32 stdcall ASM missing %q:\n%s", want, asmBuf.String())
+		}
+	}
+}
+
+// TestE2E_WinStdcallDirectIndirectCallbackAndWin64Parity verifies //llgo:link
+// stdcall.*, //llgo:stdcall function pointers, C-to-Go callback trampolines,
+// and //llgo:stdcall //export sret functions for windows/386 and windows/amd64
+// via the llgo ir CLI plus optional Clang Win32 callee-cleanup assembly checks.
 func TestE2E_WinStdcallDirectIndirectCallbackAndWin64Parity(t *testing.T) {
-	clangPath, _ := exec.LookPath("clang")
+	clangPath, err := discoverClangPath()
+	if err != nil {
+		t.Fatalf("e2e: %v", err)
+	}
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/winstdcallfull\n\ngo 1.24\n")
@@ -72,39 +133,14 @@ func main() {
 }
 `)
 
-	captureMainIR := func(spec *target.Spec) string {
-		t.Helper()
-		capBE := &captureIRBackend{}
-		drv, err := dag.NewDriver(dag.DriverConfig{
-			Backend:   capBE,
-			CacheDir:  filepath.Join(t.TempDir(), "cache"),
-			ClangPath: clangPath,
-		})
-		if err != nil {
-			t.Fatalf("NewDriver(%s): %v", spec.Triple, err)
-		}
-		_, buildErr := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: filepath.Join(t.TempDir(), "out.exe"),
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO0,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-		}, ".")
-		for id, text := range capBE.irByCGU {
-			if strings.Contains(id, "winstdcallfull") || strings.Contains(text, "@WinExportSRet") {
-				return text
-			}
-		}
-		t.Fatalf("failed to capture main LLVM IR for %s (buildErr=%v)", spec.Triple, buildErr)
-		return ""
-	}
-
-	// 1. windows/386: direct call, indirect function-pointer call, C-to-Go
-	// callback trampoline, and exported sret function all use x86_stdcallcc.
-	win32 := &target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i386-pc-windows-msvc"}
-	ir32 := captureMainIR(win32)
+	ir32 := extractPackageIR(llgoIR(t, buildOpts{
+		Dir:    modDir,
+		Opt:    "-O0",
+		GC:     "precise",
+		Coro:   "stackless",
+		Triple: "i386-pc-windows-msvc",
+		Env:    []string{"GOOS=windows", "GOARCH=386"},
+	}), "main")
 	for _, want := range []string{
 		`declare x86_stdcallcc i32 @WinRegisterCb(ptr, i32)`,
 		`call x86_stdcallcc i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
@@ -117,9 +153,14 @@ func main() {
 		}
 	}
 
-	// 2. windows/amd64: ignores x86_stdcallcc and uses Win64 ABI throughout.
-	win64 := &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-pc-windows-msvc"}
-	ir64 := captureMainIR(win64)
+	ir64 := extractPackageIR(llgoIR(t, buildOpts{
+		Dir:    modDir,
+		Opt:    "-O0",
+		GC:     "precise",
+		Coro:   "stackless",
+		Triple: "x86_64-pc-windows-msvc",
+		Env:    []string{"GOOS=windows", "GOARCH=amd64"},
+	}), "main")
 	if strings.Contains(ir64, "x86_stdcallcc") {
 		t.Fatalf("windows/amd64 IR must not contain x86_stdcallcc:\n%s", ir64)
 	}
@@ -135,17 +176,15 @@ func main() {
 		}
 	}
 
-	// 3. Optional live Clang assembly check for i386-pc-windows-msvc callee cleanup.
 	if clangPath == "" {
-		t.Log("clang not found in PATH; skipping i386-pc-windows-msvc assembly verification")
+		t.Log("clang not found (LLGO_CLANG unset and clang not on PATH); skipping i386-pc-windows-msvc assembly verification")
 		return
 	}
 	runClangWin32ASM := func(src string) (string, string, error) {
 		cmd := exec.Command(clangPath, "--target=i386-pc-windows-msvc", "-O2", "-x", "ir", "-", "-S", "-o", "-")
 		cmd.Stdin = strings.NewReader(src)
 		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
+		cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
 		err := cmd.Run()
 		return outBuf.String(), errBuf.String(), err
 	}
