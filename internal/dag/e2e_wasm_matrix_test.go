@@ -323,8 +323,11 @@ WebAssembly.instantiate(bytes).then(({instance}) => {
 			cmd := exec.CommandContext(nctx, nodePath, "-e", jsScript, wasmPath)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
-				if tc.wantWasm64 && strings.Contains(string(out), "memory64") {
-					t.Logf("node lacks memory64 runtime support; IR+object+wasm-ld checks passed: %s", strings.TrimSpace(string(out)))
+				outStr := string(out)
+				if tc.wantWasm64 && (strings.Contains(outStr, "memory64") ||
+					strings.Contains(outStr, "invalid table elements limits flags") ||
+					strings.Contains(outStr, "invalid memory limits flags")) {
+					t.Logf("node lacks memory64/table64 runtime support; IR+object+wasm-ld checks passed: %s", strings.TrimSpace(outStr))
 					return
 				}
 				t.Fatalf("node %s failed: %v\n%s", tc.name, err, out)
