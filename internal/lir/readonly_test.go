@@ -49,6 +49,9 @@ func buildSampleValidCGU(id string) *lir.CGU {
 		Sym:     id + ".Compute",
 		Linkage: lir.LinkExternal,
 		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64}}, Results: []lir.TypeID{i64}},
+		Platform: lir.PlatformAttr{
+			TargetFeatures: "+avx2",
+		},
 	})
 	b0 := fn.AddBlock()
 	param0 := fn.AddValue(b0, lir.OpParam, i64, 0, "")
@@ -247,7 +250,7 @@ func TestCGUVerifyAndFreezeImmutabilityAndViews(t *testing.T) {
 		t.Fatal("missing func lookup must return false")
 	}
 	ff, ok := fc.Func(cgu.ID + ".Compute")
-	if !ok || !ff.Valid() || ff.IsDecl() || ff.Sym() != cgu.ID+".Compute" || ff.Linkage() != lir.LinkExternal || ff.Vis() != lir.VisDefault || ff.Attr() != 0 || ff.Section().Kind != 0 || ff.Platform().TargetFeatures != "" || ff.Weight() <= 0 {
+	if !ok || !ff.Valid() || ff.IsDecl() || ff.Sym() != cgu.ID+".Compute" || ff.Linkage() != lir.LinkExternal || ff.Vis() != lir.VisDefault || ff.Attr() != 0 || ff.Section().Kind != 0 || ff.Platform().TargetFeatures != "+avx2" || ff.Weight() <= 0 {
 		t.Fatalf("FrozenFunc mismatch")
 	}
 	specCopy := ff.SpecCopy()

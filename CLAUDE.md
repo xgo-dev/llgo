@@ -47,10 +47,11 @@ GOMEMLIMIT=2GiB GOGC=50 go test -race -count=1 $(go list ./... | grep -v '^githu
 # Architecture boundary guardrail
 GOMEMLIMIT=2GiB GOGC=50 go test -count=1 ./internal -run TestNewGenImportLayerBoundaries
 
-# Formal verification (8-group Go checkers & BFS models, zero skips allowed)
+# Formal verification (Go checkers & BFS models, zero skips allowed)
 GOMEMLIMIT=2GiB GOGC=50 go test -race -count=1 -v -run '^TestFormal' \
   ./internal/goir ./internal/lir ./internal/lower/liveness ./internal/ipa \
-  ./internal/dag ./internal/lower ./internal/coro ./internal/runtime/gc
+  ./internal/dag ./internal/lower ./internal/coro ./internal/runtime/gc \
+  ./internal/runtime/overlay
 
 # Static analysis & cross-builds
 GOMEMLIMIT=2GiB GOGC=50 go vet ./...

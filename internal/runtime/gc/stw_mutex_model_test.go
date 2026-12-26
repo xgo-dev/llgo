@@ -476,6 +476,7 @@ func TestFormalModelGroup4_RTMutexLockSlowAndSTWComposition(t *testing.T) {
 			t.Fatalf("fixed protocol failed (%d states, viol=%q, dl=%v)\ntrace: %s",
 				rep.states, rep.violation, rep.deadlockState, strings.Join(append(rep.violationTrace, rep.deadlockTrace...), " -> "))
 		}
+		assertRTMutexSCCLiveness(t, rmFixedNoNesting)
 		t.Logf("Fixed (no idle + no nesting) PASSED: %d states, 0 violations, 0 deadlocks", rep.states)
 	})
 
@@ -485,6 +486,7 @@ func TestFormalModelGroup4_RTMutexLockSlowAndSTWComposition(t *testing.T) {
 			t.Fatalf("strict-DAG fixed protocol failed (%d states, viol=%q, dl=%v)\ntrace: %s",
 				rep.states, rep.violation, rep.deadlockState, strings.Join(append(rep.violationTrace, rep.deadlockTrace...), " -> "))
 		}
+		assertRTMutexSCCLiveness(t, rmFixedStrictDAGNesting)
 		t.Logf("Fixed (no idle + strict DAG L1->L2) PASSED: %d states, 0 violations, 0 deadlocks", rep.states)
 	})
 

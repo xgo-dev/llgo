@@ -592,6 +592,7 @@ jobs:
             ./internal/lower
             ./internal/coro
             ./internal/runtime/gc
+            ./internal/runtime/overlay
           )
 
           STATUS=0

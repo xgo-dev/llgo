@@ -738,4 +738,5 @@ func TestFormalModel_GMPSyscallHandoffAndSysmon(t *testing.T) {
 				tc.name, mrep.violation, len(mrep.violationTrace), strings.Join(mrep.violationTrace, " -> "))
 		})
 	}
+	t.Run("MainM_ChildBlockingC_NoMainGTrap", runGMPMainMChildBlockingCModel)
 }
