@@ -250,6 +250,7 @@ func rtWakeP() {
 	}
 	maxP := rtAtomicLoad32(&rtMaxProcsVal)
 	if maxP <= 1 {
+		rtWakeMainM()
 		return
 	}
 	// Bound worker count by min(GOMAXPROCS-1, rtNumG-1) so a 2-goroutine
@@ -432,12 +433,17 @@ func rtWorkerLoop(mp *mState) {
 			rtFlushMCFrameCache(mp)
 			if rtAtomicLoad32(&rtSched.globLen) > 0 || rtAnyPNonEmpty() {
 				rtWakeP()
+				rtWakeMainM()
 			}
 			seq := rtAtomicLoad32(&rtRetiredSeq)
 			rtAtomicXadd32(&rtRetiredWorkers, 1)
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 			rtAtomicFence()
-			rtNotifyMainIfAllIdle()
+			if rtAtomicLoad32(&rtRetiredWorkers) >= rtAtomicLoad32(&rtActiveWorkers) {
+				rtWakeMainM()
+			} else {
+				rtNotifyMainIfAllIdle()
+			}
 			if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 				osFutexWait(&rtRetiredSeq, seq, -1)
 			}

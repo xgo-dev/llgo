@@ -54,7 +54,7 @@ func hasOpInLoop(fn goir.Func, op goir.Op) bool {
 	return false
 }
 
-func TestP0LoopScopedAndGo122PerIterVars(t *testing.T) {
+func TestLoopScopedAndGo122PerIterVars(t *testing.T) {
 	src := `package loopvar
 
 func LoopLocalAddr(n int) []*int {
@@ -131,7 +131,7 @@ func RangePerIterClosure(xs []int) []func() int {
 		t.Fatalf("RangePerIterClosure must allocate per-iteration OpHeapAlloc inside loop:\n%s", fnRngClos.String())
 	}
 
-	// Run Stage 4 opt (escape analysis) and verify LoopLocalAddr & ForInitPerIterAddr
+	// Run escape analysis pass and verify LoopLocalAddr & ForInitPerIterAddr
 	// promote their loop-local OpAlloc to OpHeapAlloc inside the loop!
 	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{pkg.Summary()}, [32]byte{2})
 	optPkg, err := opt.Run(pkg, facts, opt.Options{})
@@ -139,15 +139,15 @@ func RangePerIterClosure(xs []int) []func() int {
 		t.Fatalf("opt.Run failed: %v", err)
 	}
 	if !hasOpInLoop(optPkg.Func("example.com/loopvar.LoopLocalAddr"), goir.OpHeapAlloc) {
-		t.Fatalf("Stage 4 escape must promote LoopLocalAddr loop OpAlloc to OpHeapAlloc:\n%s", optPkg.Func("example.com/loopvar.LoopLocalAddr").String())
+		t.Fatalf("escape analysis must promote LoopLocalAddr loop OpAlloc to OpHeapAlloc:\n%s", optPkg.Func("example.com/loopvar.LoopLocalAddr").String())
 	}
 	if !hasOpInLoop(optPkg.Func("example.com/loopvar.ForInitPerIterAddr"), goir.OpHeapAlloc) {
-		t.Fatalf("Stage 4 escape must promote ForInitPerIterAddr loop OpAlloc to OpHeapAlloc:\n%s", optPkg.Func("example.com/loopvar.ForInitPerIterAddr").String())
+		t.Fatalf("escape analysis must promote ForInitPerIterAddr loop OpAlloc to OpHeapAlloc:\n%s", optPkg.Func("example.com/loopvar.ForInitPerIterAddr").String())
 	}
 	verifyLowerClean(t, optPkg, nil)
 }
 
-func TestP0SelectNoDoubleRecvAndLowerAgreement(t *testing.T) {
+func TestSelectNoDoubleRecvAndLowerAgreement(t *testing.T) {
 	src := `package seltest
 
 func SelectAll(a, b, c <-chan int, d chan<- int) int {
@@ -228,7 +228,7 @@ func SelectForever() {
 	verifyLowerClean(t, pkg, nil)
 }
 
-func TestP0RangeOverFuncAndArrayCopy(t *testing.T) {
+func TestRangeOverFuncAndArrayCopy(t *testing.T) {
 	src := `package rfunc
 
 func Range0(seq func(func() bool)) int {
@@ -347,7 +347,7 @@ func RangeArrayValueCopies(a [3]int) int {
 	verifyLowerClean(t, pkg, nil)
 }
 
-func TestP0ThreeIndexSliceBoundsCheck(t *testing.T) {
+func TestThreeIndexSliceBoundsCheck(t *testing.T) {
 	src := `package slice3
 
 func TwoIdx(s []int, lo, hi int) []int {
@@ -380,7 +380,7 @@ func ThreeIdxPtrArray(p *[8]int, lo, hi, mx int) []int {
 	verifyLowerClean(t, pkg, nil)
 }
 
-func TestP0EmbeddedInterfaceMethodCalls(t *testing.T) {
+func TestEmbeddedInterfaceMethodCalls(t *testing.T) {
 	src := `package embiface
 
 type Reader interface {
@@ -446,7 +446,7 @@ func CallEmbedded(w Wrap, pw *Wrap, wrc WrapRC, o Outer, p []byte) int {
 	verifyLowerClean(t, pkg, nil)
 }
 
-func TestP0GenericInterfaceSubstitution(t *testing.T) {
+func TestGenericInterfaceSubstitution(t *testing.T) {
 	src := `package geniface
 
 type Getter[T any] interface {
@@ -492,7 +492,7 @@ func Use(gi interface {
 	verifyLowerClean(t, pkg, nil)
 }
 
-func TestP0NonIntIndices64And32Bit(t *testing.T) {
+func TestNonIntIndices64And32Bit(t *testing.T) {
 	src := `package idxtest
 
 type MyIdx uint16
@@ -544,7 +544,7 @@ func IndexAll(s []int, a [4]int, p *[4]int, str string, u8 uint8, i8 int8, u32 u
 	}
 }
 
-func TestP0NestedFallthrough(t *testing.T) {
+func TestNestedFallthrough(t *testing.T) {
 	src := `package falltest
 
 func Nested(x int, cond bool) int {

@@ -1,13 +1,44 @@
 package dag_test
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 )
+
+func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
+	env := make([]string, 0, len(os.Environ())+len(extraEnv))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOMAXPROCS=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, extraEnv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("native binary %s (env=%v) failed: %v\nstdout:\n%s\nstderr:\n%s",
+			binPath, extraEnv, err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("native binary %s (env=%v) produced unexpected stderr:\n%s",
+			binPath, extraEnv, stderr.String())
+	}
+	return stdout.Bytes()
+}
 
 // TestE2E_Multicore_MCacheTLABAndUnlockedScavengeStress compiles and executes a
 // GOMAXPROCS=4 stress workload covering:
