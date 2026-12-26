@@ -11,11 +11,12 @@ type typeBucketKey struct {
 // and caches unnamed basic/pointer lookups so cross-package passes (Stage 4
 // devirtualize, inline) map foreign types in amortized O(1) without O(N) scans.
 type TypeMapper struct {
-	pkg     *Package
-	indexed int
-	buckets map[typeBucketKey][]TypeID
-	basic   map[TypeKind]TypeID
-	ptrOf   map[TypeID]TypeID
+	pkg        *Package
+	indexed    int
+	buckets    map[typeBucketKey][]TypeID
+	basic      map[TypeKind]TypeID
+	ptrOf      map[TypeID]TypeID
+	mergedPkgs map[*Package]bool
 }
 
 // NewTypeMapper creates a TypeMapper bound to pkg.
@@ -169,10 +170,29 @@ func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (
 	return m.mapTypeRec(want, crossPkg, memo, nil)
 }
 
+func (m *TypeMapper) mergePkgNames(src *Package) {
+	if src == nil || src == m.pkg || len(src.pkgNames) == 0 || m.pkg.IsFrozen() {
+		return
+	}
+	if m.mergedPkgs[src] {
+		return
+	}
+	if m.mergedPkgs == nil {
+		m.mergedPkgs = make(map[*Package]bool, 4)
+	}
+	m.mergedPkgs[src] = true
+	for path, name := range src.pkgNames {
+		if _, exists := m.pkg.pkgNames[path]; !exists {
+			m.pkg.SetPkgName(path, name)
+		}
+	}
+}
+
 func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID, visiting map[TypeID]bool) (TypeID, error) {
 	if !crossPkg {
 		return want.ID(), nil
 	}
+	m.mergePkgNames(want.pkg)
 	if want.IsMemory() {
 		return m.pkg.MemType(), nil
 	}

@@ -184,7 +184,7 @@ func parseRecvPkgPath(recv, fallback string) string {
 	if strings.HasPrefix(base, "struct{") || strings.HasPrefix(base, "interface{") {
 		return fallback
 	}
-	if pkg, _, _ := parseNamedTypeIdentity(base); pkg != "" {
+	if pkg, _ := parseNamedTypeIdentity(base); pkg != "" {
 		return pkg
 	}
 	return fallback

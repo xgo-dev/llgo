@@ -319,6 +319,7 @@ type Package struct {
 	initSyms     []SymID
 	embeds       []EmbedBlob
 	summary      *RawSummary
+	pkgNames     map[string]string // import path -> declared Go package name (pkg.Name())
 	coroFrames   map[string]CoroFrameMeta
 	derivedFacts map[string]DerivedFuncFacts
 }
@@ -491,6 +492,38 @@ func (p *Package) SetSummary(s *RawSummary) {
 	p.summary = cloneRawSummary(s)
 }
 
+// SetPkgName records the declared Go package name (go/types.Package.Name) for
+// import path pkgPath so downstream RTTI formatting uses the exact declared
+// package qualifier rather than approximating from the import path.
+func (p *Package) SetPkgName(pkgPath, name string) {
+	p.requireMutable()
+	if pkgPath == "" || name == "" {
+		return
+	}
+	if p.pkgNames == nil {
+		p.pkgNames = make(map[string]string, 4)
+	}
+	p.pkgNames[pkgPath] = name
+}
+
+// PkgName returns the declared Go package name recorded for pkgPath, if present.
+func (p *Package) PkgName(pkgPath string) (string, bool) {
+	if p == nil || len(p.pkgNames) == 0 {
+		return "", false
+	}
+	name, ok := p.pkgNames[pkgPath]
+	return name, ok
+}
+
+// PkgNames returns a defensive copy of the pkgPath -> declared package name
+// mapping (or nil when empty).
+func (p *Package) PkgNames() map[string]string {
+	if p == nil || len(p.pkgNames) == 0 {
+		return nil
+	}
+	return maps.Clone(p.pkgNames)
+}
+
 func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 	if p == nil || anc == nil {
 		return false
@@ -553,6 +586,7 @@ func (p *Package) DeriveScratch() *Package {
 		initSyms:     slices.Clone(p.initSyms),
 		embeds:       slices.Clone(p.embeds),
 		summary:      cloneRawSummary(p.summary),
+		pkgNames:     maps.Clone(p.pkgNames),
 		coroFrames:   cloneCoroFramesMap(p.coroFrames),
 		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),
 	}

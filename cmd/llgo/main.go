@@ -56,18 +56,112 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 	)
 }
 
+type cleanFlags struct {
+	cache    bool
+	cacheDir string
+}
+
+func bindCleanFlags(fs *flag.FlagSet, f *cleanFlags) {
+	fs.BoolVar(&f.cache, "cache", false, "remove the LLGo build artifact cache (required to delete cached artifacts)")
+	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory to clean (used with -cache)")
+}
+
+type cliCommand struct {
+	name       string
+	usage      string
+	summary    string
+	long       string
+	bindFlags  func(*flag.FlagSet)
+	extraFlags string
+}
+
+var cliCommands = []cliCommand{
+	{
+		name:    "build",
+		usage:   "llgo build [flags] [packages]",
+		summary: "compile and link Go packages into a native executable or library",
+		long:    "Compile and link Go packages into a native executable or library.",
+		bindFlags: func(fs *flag.FlagSet) {
+			var fl cliFlags
+			fl.bind(fs)
+		},
+	},
+	{
+		name:    "run",
+		usage:   "llgo run [flags] [package] [arguments...]",
+		summary: "compile and execute a Go program",
+		long:    "Compile and execute a Go program.",
+		bindFlags: func(fs *flag.FlagSet) {
+			var fl cliFlags
+			fl.bindWithOutput(fs, false)
+		},
+	},
+	{
+		name:    "test",
+		usage:   "llgo test [flags] [packages] [-args ...]",
+		summary: "compile and run Go package tests",
+		long:    "Compile and run Go package tests.",
+		bindFlags: func(fs *flag.FlagSet) {
+			var fl testCLIFlags
+			fl.bind(fs)
+		},
+		extraFlags: "  -args\n        pass the remainder of the command line to the test binary\n",
+	},
+	{
+		name:    "tool",
+		usage:   "llgo tool <tool> [args...]",
+		summary: "run specified llgo tool (e.g. compile)",
+		long:    "Run an LLGo compiler tool (currently supported: compile).",
+	},
+	{
+		name:    "ir",
+		usage:   "llgo ir [flags] [packages]",
+		summary: "emit LLVM textual IR for Go packages",
+		long:    "Emit LLVM textual IR for Go packages.",
+		bindFlags: func(fs *flag.FlagSet) {
+			var fl cliFlags
+			fl.bind(fs)
+		},
+	},
+	{
+		name:    "env",
+		usage:   "llgo env [var ...]",
+		summary: "print LLGo environment configuration",
+		long:    "Print LLGo environment configuration.",
+	},
+	{
+		name:    "clean",
+		usage:   "llgo clean -cache [-cache-dir dir]",
+		summary: "remove cached build artifacts",
+		long:    "Remove cached build artifacts. Pass -cache to remove the build artifact cache; without -cache, clean exits without deleting anything.",
+		bindFlags: func(fs *flag.FlagSet) {
+			var fl cleanFlags
+			bindCleanFlags(fs, &fl)
+		},
+	},
+	{
+		name:    "version",
+		usage:   "llgo version",
+		summary: "print llgo version and LLVM toolchain info",
+		long:    "Print llgo version and LLVM toolchain info.",
+	},
+	{
+		name:    "help",
+		usage:   "llgo help [command]",
+		summary: "show help for a command",
+		long:    "Show usage information for llgo or a specific subcommand.",
+	},
+}
+
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: llgo <command> [flags] [packages]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "commands:")
-	fmt.Fprintln(w, "  build    compile and link Go packages into a native executable or library")
-	fmt.Fprintln(w, "  run      compile and execute a Go program")
-	fmt.Fprintln(w, "  test     compile and run Go package tests")
-	fmt.Fprintln(w, "  tool     run specified llgo tool (e.g. compile)")
-	fmt.Fprintln(w, "  ir       emit LLVM textual IR for Go packages")
-	fmt.Fprintln(w, "  env      print LLGo environment configuration")
-	fmt.Fprintln(w, "  clean    remove cached build artifacts")
-	fmt.Fprintln(w, "  version  print llgo version and LLVM toolchain info")
+	for _, c := range cliCommands {
+		fmt.Fprintf(w, "  %-7s  %s\n", c.name, c.summary)
+	}
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, `Use "llgo help <command>" for more information.`)
 }
 
 func runHelp(args []string, stdout, stderr io.Writer) int {
@@ -75,58 +169,40 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		usage(stdout)
 		return 0
 	}
-	switch args[0] {
-	case "build":
-		fmt.Fprintln(stdout, "usage: llgo build [flags] [packages]")
-		fmt.Fprintln(stdout, "\nCompile and link Go packages into a native executable or library.\n\nflags:")
-		fs := flag.NewFlagSet("build", flag.ContinueOnError)
-		fs.SetOutput(stdout)
-		var fl cliFlags
-		fl.bind(fs)
-		fs.PrintDefaults()
-		return 0
-	case "run":
-		fmt.Fprintln(stdout, "usage: llgo run [flags] [package] [arguments...]")
-		fmt.Fprintln(stdout, "\nCompile and execute a Go program.\n\nflags:")
-		fs := flag.NewFlagSet("run", flag.ContinueOnError)
-		fs.SetOutput(stdout)
-		var fl cliFlags
-		fl.bind(fs)
-		fs.PrintDefaults()
-		return 0
-	case "test":
-		printTestHelp(stdout)
-		return 0
-	case "tool":
-		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
-		fmt.Fprintln(stdout, "\nRun an LLGo compiler tool (currently supported: compile).")
-		return 0
-	case "ir":
-		fmt.Fprintln(stdout, "usage: llgo ir [flags] [packages]")
-		fmt.Fprintln(stdout, "\nEmit LLVM textual IR for Go packages.\n\nflags:")
-		fs := flag.NewFlagSet("ir", flag.ContinueOnError)
-		fs.SetOutput(stdout)
-		var fl cliFlags
-		fl.bind(fs)
-		fs.PrintDefaults()
-		return 0
-	case "clean":
-		fmt.Fprintln(stdout, "usage: llgo clean [-cache] [-cache-dir dir]")
-		fmt.Fprintln(stdout, "\nRemove cached build artifacts.")
-		return 0
-	case "env":
-		fmt.Fprintln(stdout, "usage: llgo env [var ...]")
-		fmt.Fprintln(stdout, "\nPrint LLGo environment configuration.")
-		return 0
-	case "version":
-		fmt.Fprintln(stdout, "usage: llgo version")
-		fmt.Fprintln(stdout, "\nPrint llgo version and LLVM toolchain info.")
-		return 0
-	default:
-		fmt.Fprintf(stderr, "llgo help: unknown help topic %q\n", args[0])
+	if len(args) == 1 {
+		switch args[0] {
+		case "-h", "-help", "--help":
+			usage(stdout)
+			return 0
+		}
+	}
+	if len(args) > 1 {
+		fmt.Fprintln(stderr, "llgo help: too many arguments")
 		usage(stderr)
 		return 2
 	}
+	topic := args[0]
+	for _, c := range cliCommands {
+		if c.name != topic {
+			continue
+		}
+		fmt.Fprintf(stdout, "usage: %s\n", c.usage)
+		fmt.Fprintf(stdout, "\n%s\n", c.long)
+		if c.bindFlags != nil {
+			fmt.Fprintln(stdout, "\nflags:")
+			fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
+			fs.SetOutput(stdout)
+			c.bindFlags(fs)
+			fs.PrintDefaults()
+			if c.extraFlags != "" {
+				fmt.Fprint(stdout, c.extraFlags)
+			}
+		}
+		return 0
+	}
+	fmt.Fprintf(stderr, "llgo help: unknown help topic %q\n", topic)
+	usage(stderr)
+	return 2
 }
 
 func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
@@ -278,17 +354,15 @@ func runEnv(args []string, stdout, stderr io.Writer) int {
 func runClean(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var cleanCache bool
-	var cacheDir string
-	fs.BoolVar(&cleanCache, "cache", false, "remove the LLGo build artifact cache")
-	fs.StringVar(&cacheDir, "cache-dir", "", "on-disk artifact cache directory to clean")
+	var fl cleanFlags
+	bindCleanFlags(fs, &fl)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if !cleanCache {
+	if !fl.cache {
 		return 0
 	}
-	dir := strings.TrimSpace(cacheDir)
+	dir := strings.TrimSpace(fl.cacheDir)
 	if dir == "" {
 		dir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
 	}
