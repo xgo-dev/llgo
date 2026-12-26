@@ -300,7 +300,6 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
 	pkgPath      string
-	pkgNames     map[string]string
 	wordSize     int64 // Target Go pointer/word storage width (4 or 8)
 	addrSize     int64 // Target physical C address width (4 or 8, <= wordSize)
 	frozen       atomic.Bool
@@ -320,6 +319,7 @@ type Package struct {
 	initSyms     []SymID
 	embeds       []EmbedBlob
 	summary      *RawSummary
+	pkgNames     map[string]string // import path -> declared Go package name (pkg.Name())
 	coroFrames   map[string]CoroFrameMeta
 	derivedFacts map[string]DerivedFuncFacts
 }
@@ -515,6 +515,38 @@ func (p *Package) SetSummary(s *RawSummary) {
 	p.summary = cloneRawSummary(s)
 }
 
+// SetPkgName records the declared Go package name (go/types.Package.Name) for
+// import path pkgPath so downstream RTTI formatting uses the exact declared
+// package qualifier rather than approximating from the import path.
+func (p *Package) SetPkgName(pkgPath, name string) {
+	p.requireMutable()
+	if pkgPath == "" || name == "" {
+		return
+	}
+	if p.pkgNames == nil {
+		p.pkgNames = make(map[string]string, 4)
+	}
+	p.pkgNames[pkgPath] = name
+}
+
+// PkgName returns the declared Go package name recorded for pkgPath, if present.
+func (p *Package) PkgName(pkgPath string) (string, bool) {
+	if p == nil || len(p.pkgNames) == 0 {
+		return "", false
+	}
+	name, ok := p.pkgNames[pkgPath]
+	return name, ok
+}
+
+// PkgNames returns a defensive copy of the pkgPath -> declared package name
+// mapping (or nil when empty).
+func (p *Package) PkgNames() map[string]string {
+	if p == nil || len(p.pkgNames) == 0 {
+		return nil
+	}
+	return maps.Clone(p.pkgNames)
+}
+
 func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 	if p == nil || anc == nil {
 		return false
@@ -540,7 +572,8 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 
 // Derive freezes p and returns a new mutable output Package for Stage 4/5
 // transformations retaining unmodified functions zero-clone alongside isolated
-// copies of p's type, symbol, function-index, global, embed, and summary tables.
+// copies of p's type, symbol, function-index, global, embed, pkgNames, and
+// summary tables.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}
@@ -559,7 +592,6 @@ func (p *Package) DeriveScratch() *Package {
 	ws, as := p.layoutWidths()
 	return &Package{
 		pkgPath:      p.pkgPath,
-		pkgNames:     maps.Clone(p.pkgNames),
 		wordSize:     ws,
 		addrSize:     as,
 		parent:       p,
@@ -578,6 +610,7 @@ func (p *Package) DeriveScratch() *Package {
 		initSyms:     slices.Clone(p.initSyms),
 		embeds:       slices.Clone(p.embeds),
 		summary:      cloneRawSummary(p.summary),
+		pkgNames:     maps.Clone(p.pkgNames),
 		coroFrames:   cloneCoroFramesMap(p.coroFrames),
 		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),
 	}

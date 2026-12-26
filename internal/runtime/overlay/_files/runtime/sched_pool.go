@@ -304,3 +304,42 @@ func chanZeroElem(dst unsafe.Pointer, size uintptr) {
 	}
 	memclrNoHeapPointers(dst, size)
 }
+
+//go:nosplit
+func rtIncNumG() {
+	if rtMultiM == 0 {
+		rtNumG++
+		rtGoroutinesCreated++
+	} else {
+		rtAtomicXadd64(&rtNumG, 1)
+		rtAtomicXadd64(&rtGoroutinesCreated, 1)
+	}
+}
+
+//go:nosplit
+func rtFinishG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	if gp.needWorkerM {
+		gp.needWorkerM = false
+		rtAtomicXadd32(&rtNeedWorkerMs, -1)
+	}
+	if gp.lockedCount > 0 {
+		if mp := gp.lockedM; mp != nil {
+			mp.lockedThread = 0
+			mp.lockedG = nil
+		}
+		gp.lockedCount = 0
+		gp.lockedM = nil
+	}
+	if rtMultiM == 0 {
+		rtNumG--
+	} else {
+		rtAtomicXadd64(&rtNumG, -1)
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnExitG(gp)
+	}
+	rtFreeG(gp)
+}

@@ -3,7 +3,6 @@ package dag
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -53,6 +52,7 @@ func (d *Driver) lowerPackageToCGU(
 	coroMode coro.Mode,
 	gcProf gc.Profile,
 	br *bodyReader,
+	isIR bool,
 	tid int,
 	trace *traceRecorder,
 ) (*lir.CGU, time.Duration, time.Duration, error) {
@@ -96,7 +96,8 @@ func (d *Driver) lowerPackageToCGU(
 	if prep.goTC != nil && prep.goTC.Version != "" {
 		abiGoVersion = prep.goTC.Version
 	}
-	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
+	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
+	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
@@ -196,6 +197,7 @@ func (d *Driver) buildReachableCodegenActions(
 		codegenSem = newPrioritySem(workerCap)
 	}
 	midSem := newPrioritySem(max(workerCap/2, 1))
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i
@@ -243,10 +245,10 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
-				if ref, hit, gerr := diskCache.Get(pl.preObjKey); gerr == nil && hit {
+				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
-				} else if refs, hit := loadKeyManifestRefs(diskCache, pl.manifestKey, false); hit {
+				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
 				} else {
@@ -256,7 +258,7 @@ func (d *Driver) buildReachableCodegenActions(
 					}
 					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, midTID, trace,
+						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midTID, trace,
 					)
 					if err != nil {
 						releaseMid()
@@ -370,16 +372,15 @@ func (d *Driver) buildReachableCodegenActions(
 						cgu := pl.goShards[0]
 						pl.goShards[0] = nil
 						ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
-							if ref, hit, gerr := diskCache.Get(preKey); gerr == nil && hit {
+							if ref, hit := getCachedObjectRef(diskCache, preKey, needPCLN); hit {
 								counters.cacheHitCnt.Add(1)
 								return ref, nil
 							}
-							if ref, hit, gerr := diskCache.Get(cguKey); gerr == nil && hit {
-								if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
-									_, _ = diskCache.PutBytes(preKey, raw)
+							if ref, hit := getCachedObjectRef(diskCache, cguKey, needPCLN); hit {
+								if copyCachedObjectAlias(diskCache, preKey, ref, needPCLN) {
+									counters.cacheHitCnt.Add(1)
+									return ref, nil
 								}
-								counters.cacheHitCnt.Add(1)
-								return ref, nil
 							}
 							release, aerr := codegenSem.Acquire(tCtx, taskWeight)
 							if aerr != nil {
@@ -402,11 +403,11 @@ func (d *Driver) buildReachableCodegenActions(
 								"pkg":   pPath,
 								"bytes": len(payload),
 							})
-							ref, serr := diskCache.PutBytes(preKey, payload)
+							ref, serr := putCachedObjectRef(diskCache, preKey, payload, out.PCLN, needPCLN)
 							if serr != nil {
 								return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
 							}
-							_, _ = diskCache.PutBytes(cguKey, payload)
+							_, _ = putCachedObjectRef(diskCache, cguKey, payload, out.PCLN, needPCLN)
 							counters.rebuiltCnt.Add(1)
 							return ref, nil
 						})
@@ -427,13 +428,13 @@ func (d *Driver) buildReachableCodegenActions(
 							}
 							shardCGU := pl.goShards[shardIdx]
 							pl.goShards[shardIdx] = nil
-							if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
+							if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
 								counters.cacheHitCnt.Add(1)
 								pl.goShardRefs[shardIdx] = ref
 								return nil
 							}
 							ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
-								if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
+								if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
 									counters.cacheHitCnt.Add(1)
 									return ref, nil
 								}
@@ -459,7 +460,7 @@ func (d *Driver) buildReachableCodegenActions(
 									"shard": shardCGU.ID,
 									"bytes": len(payload),
 								})
-								ref, serr := diskCache.PutBytes(shardKey, payload)
+								ref, serr := putCachedObjectRef(diskCache, shardKey, payload, out.PCLN, needPCLN)
 								if serr != nil {
 									return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
 								}

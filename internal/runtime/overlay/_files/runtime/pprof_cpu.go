@@ -1,0 +1,192 @@
+//go:build llgo && !freestanding
+
+package runtime
+
+import "unsafe"
+
+// CPU profile sample ring buffer and reader (SetCPUProfileRate / ReadProfile).
+
+const (
+	rtProfMaxStack = 32
+	rtProfDataCap  = 16384 // uint64 words in CPU sample ring buffer
+	rtProfTagsCap  = 2048  // tags/records cap per flush window
+)
+
+var (
+	rtProfLock        rtMutex
+	rtProfBufBusy     uint32 // try-lock guard (1 while signal handler or reader touches ring)
+	rtProfInHandler   uint32 // active SIGPROF handler count
+	rtProfActive      uint32 // 1 while profiling is enabled
+	rtProfStopped     uint32 // 1 after SetCPUProfileRate(0) until EOF returned
+	rtProfHeaderSent  uint32 // 1 once period header {3, 0, hz} was emitted
+	rtProfSessionHz   uint32
+	rtProfWakeSeq     uint32
+	rtProfLostSamples uint32
+
+	rtProfDataBuf [rtProfDataCap]uint64
+	rtProfDataLen int
+	rtProfTagsBuf [rtProfTagsCap]unsafe.Pointer
+	rtProfTagsLen int
+
+	// Drain scratch buffers (owned exclusively by rtPprofReadProfile under rtProfLock).
+	rtProfDrainData [rtProfDataCap]uint64
+	rtProfDrainTags [rtProfTagsCap]unsafe.Pointer
+)
+
+// rtProfRecordSample is invoked from the async-signal-safe SIGPROF handler
+// (Color 0). It uses a non-blocking CAS try-lock so it can never deadlock
+// against a thread interrupted inside rtPprofReadProfile.
+//
+//go:nosplit
+func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
+	if pcs == nil || n <= 0 || rtAtomicLoadRelaxed32(&rtProfActive) == 0 {
+		return
+	}
+	if n > rtProfMaxStack {
+		n = rtProfMaxStack
+	}
+	if !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
+		rtAtomicXadd32(&rtProfLostSamples, 1)
+		return
+	}
+	need := 3 + n
+	if rtProfDataLen+need <= rtProfDataCap && rtProfTagsLen < rtProfTagsCap {
+		base := unsafe.Pointer(&rtProfDataBuf[0])
+		off := uintptr(rtProfDataLen)
+		*(*uint64)(unsafe.Add(base, off*8)) = uint64(need)
+		*(*uint64)(unsafe.Add(base, (off+1)*8)) = uint64(osNanotime())
+		*(*uint64)(unsafe.Add(base, (off+2)*8)) = 1
+		ptrSz := unsafe.Sizeof(uintptr(0))
+		for i := 0; i < n; i++ {
+			pc := *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), uintptr(i)*ptrSz))
+			*(*uint64)(unsafe.Add(base, (off+3+uintptr(i))*8)) = uint64(pc)
+		}
+		rtProfDataLen += need
+		*(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(rtProfTagsLen)*ptrSz)) = tag
+		rtProfTagsLen++
+	} else {
+		rtAtomicXadd32(&rtProfLostSamples, 1)
+	}
+	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
+}
+
+func rtSetCPUProfileRate(hz int) {
+	if hz < 0 {
+		hz = 0
+	}
+	if hz > 1000 {
+		hz = 1000
+	}
+	rtProfLock.lock()
+	if hz == 0 {
+		rtProfStopTimer()
+		rtAtomicStoreSeq32(&rtProfActive, 0)
+		for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
+			osYield()
+		}
+		rtCPUProfileRate = 0
+		rtAtomicStoreSeq32(&rtProfStopped, 1)
+		rtAtomicXadd32(&rtProfWakeSeq, 1)
+		osFutexWake(&rtProfWakeSeq, 1)
+		rtProfLock.unlock()
+		return
+	}
+
+	// Start a new profiling session.
+	rtProfStopTimer()
+	rtAtomicStoreSeq32(&rtProfActive, 0)
+	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
+		osYield()
+	}
+	for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
+		osYield()
+	}
+	rtProfDataLen = 0
+	rtProfTagsLen = 0
+	rtAtomicStore32(&rtProfLostSamples, 0)
+	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
+
+	rtCPUProfileRate = hz
+	rtAtomicStore32(&rtProfSessionHz, uint32(hz))
+	rtAtomicStore32(&rtProfHeaderSent, 0)
+	rtAtomicStoreSeq32(&rtProfStopped, 0)
+	rtAtomicStoreSeq32(&rtProfActive, 1)
+	rtProfStartTimer(hz)
+	rtProfLock.unlock()
+}
+
+func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
+	for {
+		rtProfLock.lock()
+		needHeader := rtAtomicLoad32(&rtProfHeaderSent) == 0
+		hz := uint64(rtAtomicLoad32(&rtProfSessionHz))
+		if hz == 0 {
+			hz = 100
+		}
+
+		// Snapshot buffered samples under the try-lock spin (bounded because
+		// SIGPROF handler executes in <1us and never blocks).
+		for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
+			osYield()
+		}
+		dLen := rtProfDataLen
+		tLen := rtProfTagsLen
+		if dLen > 0 {
+			memmove(unsafe.Pointer(&rtProfDrainData[0]), unsafe.Pointer(&rtProfDataBuf[0]), uintptr(dLen)*8)
+			rtProfDataLen = 0
+		}
+		if tLen > 0 {
+			memmove(unsafe.Pointer(&rtProfDrainTags[0]), unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(tLen)*unsafe.Sizeof(unsafe.Pointer(nil)))
+			rtProfTagsLen = 0
+		}
+		rtAtomicStoreSeq32(&rtProfBufBusy, 0)
+
+		stopped := rtAtomicLoadSeq32(&rtProfStopped) != 0
+		if needHeader {
+			rtAtomicStore32(&rtProfHeaderSent, 1)
+		}
+		rtProfLock.unlock()
+
+		if needHeader || dLen > 0 || stopped {
+			extraData := 0
+			extraTags := 0
+			if needHeader {
+				extraData = 3
+				extraTags = 1
+			}
+			totalData := extraData + dLen
+			totalTags := extraTags + tLen
+			var outData []uint64
+			var outTags []unsafe.Pointer
+			if totalData > 0 {
+				outData = make([]uint64, totalData)
+				outTags = make([]unsafe.Pointer, totalTags)
+				if needHeader {
+					outData[0] = 3
+					outData[1] = 0
+					outData[2] = hz
+					outTags[0] = nil
+				}
+				for i := 0; i < dLen; i++ {
+					outData[extraData+i] = rtProfDrainData[i]
+				}
+				for i := 0; i < tLen; i++ {
+					outTags[extraTags+i] = rtProfDrainTags[i]
+				}
+			}
+			return outData, outTags, stopped
+		}
+
+		// On Darwin, runtime/pprof.profileWriter already sleeps 100ms between
+		// calls. On single-M mode, never block the OS thread.
+		if GOOS == "darwin" || rtMultiM == 0 {
+			return nil, nil, false
+		}
+		seq := rtAtomicLoad32(&rtProfWakeSeq)
+		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtProfDataLen == 0 {
+			entersyscallblock()
+			osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
+			exitsyscall()
+		}
+	}
+}
