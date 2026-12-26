@@ -124,9 +124,15 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if cas0 == nil || ncases <= 0 {
 		if rtCanSuspend() {
 			gopark(waitReasonSelect)
+			if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+				rtSynctestChanBlock(nil, rtCurrentG(), nil)
+			}
 			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return -1, false
+		}
+		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+			rtSynctestChanBlock(nil, rtCurrentG(), nil)
 		}
 		rtBlockForeverDeadlock()
 		return -1, false
@@ -234,9 +240,15 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if nLocks == 0 {
 		if rtCanSuspend() {
 			gopark(waitReasonSelect)
+			if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+				rtSynctestChanBlock(nil, rtCurrentG(), nil)
+			}
 			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return -1, false
+		}
+		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+			rtSynctestChanBlock(nil, rtCurrentG(), nil)
 		}
 		rtBlockForeverDeadlock()
 		return -1, false
@@ -307,7 +319,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 					return -1, false
 				}
 				if wakeG != nil {
-					goready(wakeG)
+					rtSynctestWakeAndReady(wakeG)
 				}
 				return idx, false
 			}
@@ -316,7 +328,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 				selectUnlockOrder(locksPtr, nLocks)
 				selectReleaseUnusedSudogs(st)
 				if wakeG != nil {
-					goready(wakeG)
+					rtSynctestWakeAndReady(wakeG)
 				}
 				return idx, ok
 			}
@@ -341,6 +353,9 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if rtCanSuspend() {
 		gopark(waitReasonSelect)
 		selectUnlockOrder(locksPtr, nLocks)
+		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+			rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
+		}
 		frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
 		frame.st = st
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSelectResume))
@@ -348,6 +363,9 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 
 	selectUnlockOrder(locksPtr, nLocks)
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
+	}
 	rtMainWaitFlag(&st.done)
 	winner := (*sudog)(rtAtomicLoadPtr(&gp.param))
 	rtAtomicStorePtr(&gp.param, nil)

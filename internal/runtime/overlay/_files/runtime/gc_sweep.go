@@ -532,6 +532,7 @@ func rtGCEndMarkAndSweepImpl(forced bool) {
 		return
 	}
 	gcDrainMarkStack()
+	weakSweepClear()
 	gcProcessFinalizers()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
@@ -614,6 +615,7 @@ func gcCollectImpl(fromExplicit bool) {
 	gcMarkReset()
 	gcScanAllRoots()
 	gcDrainMarkStack()
+	weakSweepClear()
 	gcProcessFinalizers()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()

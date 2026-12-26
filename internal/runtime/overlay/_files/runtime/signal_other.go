@@ -1,0 +1,40 @@
+//go:build llgo && !freestanding && !darwin && !linux
+
+package runtime
+
+import "unsafe"
+
+// Non-Unix stub signal delivery (Windows and other non-POSIX targets).
+
+//go:nosplit
+func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	gopark(waitReasonSema)
+	return coroSuspended
+}
+
+//go:nosplit
+func rtSignalWaitUntilIdle() {}
+
+func rtSignalEnable(sig uint32) { _ = sig }
+
+func rtSignalDisable(sig uint32) { _ = sig }
+
+func rtSignalIgnore(sig uint32) { _ = sig }
+
+func rtSignalIgnored(sig uint32) bool {
+	_ = sig
+	return false
+}
+
+//go:nosplit
+func rtSignalRecv() uint32 {
+	if rtCanSuspend() {
+		gopark(waitReasonSema)
+		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+		rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
+		return 0
+	}
+	rtBlockForeverDeadlock()
+	return 0
+}

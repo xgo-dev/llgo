@@ -90,10 +90,7 @@ func SetMutexProfileFraction(rate int) int {
 }
 
 func SetCPUProfileRate(hz int) {
-	if hz < 0 {
-		hz = 0
-	}
-	rtCPUProfileRate = hz
+	rtSetCPUProfileRate(hz)
 }
 
 func CPUProfile() []byte {
@@ -101,8 +98,7 @@ func CPUProfile() []byte {
 }
 
 func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
-	_, _ = p, inuseZero
-	return 0, true
+	return rtMemProfile(p, inuseZero)
 }
 
 func BlockProfile(p []BlockProfileRecord) (n int, ok bool) {
@@ -128,30 +124,22 @@ func GoroutineProfile(p []StackRecord) (n int, ok bool) {
 // --- Execution tracer (runtime + runtime/trace hooks) ---
 
 func StartTrace() error {
-	if rtTraceActive {
-		return plainError("tracing is already enabled")
-	}
-	rtTraceActive = true
-	rtTraceHeaderSent = false
-	return nil
+	return rtStartTrace()
 }
 
+//go:nosplit
 func StopTrace() {
-	rtTraceActive = false
+	rtStopTrace()
 }
 
+//go:nosplit
 func ReadTrace() []byte {
-	if rtTraceActive && !rtTraceHeaderSent {
-		rtTraceHeaderSent = true
-		return []byte("go 1.27 trace\x00\x00\x00")
-	}
-	return nil
+	return rtReadTrace()
 }
 
+//go:nosplit
 func traceAdvance(stopTrace bool) {
-	if stopTrace {
-		rtTraceActive = false
-	}
+	rtTraceAdvance(stopTrace)
 }
 
 func traceClockNow() uint64 {
@@ -165,29 +153,28 @@ func traceClockUnitsPerSecond() uint64 {
 
 //go:linkname traceUserTaskCreate runtime/trace.userTaskCreate
 func traceUserTaskCreate(id, parentID uint64, taskType string) {
-	_, _, _ = id, parentID, taskType
+	rtTraceUserTaskCreate(id, parentID, taskType)
 }
 
 //go:linkname traceUserTaskEnd runtime/trace.userTaskEnd
 func traceUserTaskEnd(id uint64) {
-	_ = id
+	rtTraceUserTaskEnd(id)
 }
 
 //go:linkname traceUserRegion runtime/trace.userRegion
 func traceUserRegion(id, mode uint64, regionType string) {
-	_, _, _ = id, mode, regionType
+	rtTraceUserRegion(id, mode, regionType)
 }
 
 //go:linkname traceUserLog runtime/trace.userLog
 func traceUserLog(id uint64, category, message string) {
-	_, _, _ = id, category, message
+	rtTraceUserLog(id, category, message)
 }
 
 // --- runtime/pprof hooks ---
 
 func pprof_goroutineProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
-	_, _ = p, labels
-	return 0, true
+	return rtPprofGoroutineProfile(p, labels)
 }
 
 func pprof_goroutineLeakProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
@@ -196,8 +183,7 @@ func pprof_goroutineLeakProfileWithLabels(p []profilerecord.StackRecord, labels 
 }
 
 func pprof_memProfileInternal(p []profilerecord.MemProfileRecord, inuseZero bool) (n int, ok bool) {
-	_, _ = p, inuseZero
-	return 0, true
+	return rtPprofMemProfileInternal(p, inuseZero)
 }
 
 func pprof_blockProfileInternal(p []profilerecord.BlockProfileRecord) (n int, ok bool) {
@@ -230,11 +216,7 @@ func pprofCyclesPerSecond() int64 {
 
 //go:linkname pprofReadProfile runtime/pprof.readProfile
 func pprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
-	hz := uint64(rtCPUProfileRate)
-	if hz == 0 {
-		hz = 100
-	}
-	return []uint64{3, 0, hz}, []unsafe.Pointer{nil}, true
+	return rtPprofReadProfile()
 }
 
 //go:linkname pprofFrameStartLine runtime/pprof.runtime_FrameStartLine
@@ -297,43 +279,25 @@ func pprofProcRegionFilename(pid int, address uint64, buf *byte, buflen int64) i
 
 // --- os/signal hooks ---
 
-//go:nosplit
-func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_, _, _ = tls, frame, retOut
-	gopark(waitReasonSema)
-	return coroSuspended
-}
-
 //go:linkname signalWaitUntilIdle os/signal.signalWaitUntilIdle
-func signalWaitUntilIdle() {}
+//go:nosplit
+func signalWaitUntilIdle() { rtSignalWaitUntilIdle() }
 
 //go:linkname signalEnable os/signal.signal_enable
-func signalEnable(sig uint32) { _ = sig }
+func signalEnable(sig uint32) { rtSignalEnable(sig) }
 
 //go:linkname signalDisable os/signal.signal_disable
-func signalDisable(sig uint32) { _ = sig }
+func signalDisable(sig uint32) { rtSignalDisable(sig) }
 
 //go:linkname signalIgnore os/signal.signal_ignore
-func signalIgnore(sig uint32) { _ = sig }
+func signalIgnore(sig uint32) { rtSignalIgnore(sig) }
 
 //go:linkname signalIgnored os/signal.signal_ignored
-func signalIgnored(sig uint32) bool {
-	_ = sig
-	return false
-}
+func signalIgnored(sig uint32) bool { return rtSignalIgnored(sig) }
 
 //go:linkname signalRecv os/signal.signal_recv
 //go:nosplit
-func signalRecv() uint32 {
-	if rtCanSuspend() {
-		gopark(waitReasonSema)
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
-		return 0
-	}
-	rtBlockForeverDeadlock()
-	return 0
-}
+func signalRecv() uint32 { return rtSignalRecv() }
 
 // --- runtime/debug hooks ---
 
