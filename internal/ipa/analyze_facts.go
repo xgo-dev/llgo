@@ -506,15 +506,17 @@ func (a *analyzeState) buildIfaceSlots() {
 			continue
 		}
 		var sf IfaceSlotFacts
-		switch len(targets) {
-		case 1:
-			sf.monoTarget = targets[0]
-		case 2:
-			sf.hasBi = true
-			sf.biTargets = [2]string{targets[0], targets[1]}
+		if !a.slotNoDevirt[sl] {
+			switch len(targets) {
+			case 1:
+				sf.monoTarget = targets[0]
+			case 2:
+				sf.hasBi = true
+				sf.biTargets = [2]string{targets[0], targets[1]}
+			}
 		}
 		anySusp := false
-		anyPanic := false
+		anyPanic := a.slotNoDevirt[sl]
 		for _, tgt := range targets {
 			tf := a.pf.Func(tgt)
 			if tf.MaySuspend() {
