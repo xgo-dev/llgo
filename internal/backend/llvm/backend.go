@@ -24,7 +24,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v6"
+	emitterRevision = "llvm22-textual-ir-v7"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -460,7 +460,7 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	}
 
 	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
-	wantPCLN := opts.EmitObject && shouldEmitPCLN(rt, cgu)
+	wantPCLN := opts.EmitObject && shouldProcessPCLN(rt, cgu, opts.PCLNMode)
 
 	var irText string
 	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil)) {
@@ -483,11 +483,12 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 				return nil, err
 			}
 		}
-		obj, err := b.compileObjectWithPCLN(objIR, cgu, rt, opts)
+		obj, pclnUnit, err := b.compileObjectWithPCLN(objIR, cgu, rt, opts)
 		if err != nil {
 			return nil, err
 		}
 		out.Object = obj
+		out.PCLN = pclnUnit
 		if opts.EmitBitcode {
 			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
 				Target:      opts.Target,

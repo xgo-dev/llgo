@@ -20,6 +20,7 @@ func (d *Driver) planPackageShards(
 	pkgShardOpts lir.ShardOptions,
 	pl *pkgCodegenPlan,
 	diskCache *DiskCache,
+	needPCLN bool,
 	counters *codegenCounters,
 ) error {
 	plan, err := lir.PlanShards(cgu, pkgShardOpts)
@@ -36,13 +37,14 @@ func (d *Driver) planPackageShards(
 	}
 
 	if n == 1 {
-		if ref, hit, gerr := diskCache.Get(pl.goShardKeys[0]); gerr == nil && hit {
-			_, _ = diskCache.Alias(pl.preObjKey, ref)
-			counters.cacheHitCnt.Add(1)
-			pl.goShardRefs[0] = ref
-			pl.goShardHits[0] = true
-			pl.goShardPlan = nil
-			return nil
+		if ref, hit := getCachedObjectRef(diskCache, pl.goShardKeys[0], needPCLN); hit {
+			if copyCachedObjectAlias(diskCache, pl.preObjKey, ref, needPCLN) {
+				counters.cacheHitCnt.Add(1)
+				pl.goShardRefs[0] = ref
+				pl.goShardHits[0] = true
+				pl.goShardPlan = nil
+				return nil
+			}
 		}
 		pl.goShardPlan = plan
 		return nil
@@ -50,7 +52,7 @@ func (d *Driver) planPackageShards(
 
 	misses := 0
 	for si := range n {
-		if ref, hit, gerr := diskCache.Get(pl.goShardKeys[si]); gerr == nil && hit {
+		if ref, hit := getCachedObjectRef(diskCache, pl.goShardKeys[si], needPCLN); hit {
 			counters.cacheHitCnt.Add(1)
 			pl.goShardRefs[si] = ref
 			pl.goShardHits[si] = true
@@ -132,7 +134,8 @@ func (d *Driver) compileAndCachePlannedShard(
 			"bytes": len(payload),
 		})
 	}
-	ref, serr := diskCache.PutBytes(storeKey, payload)
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	ref, serr := putCachedObjectRef(diskCache, storeKey, payload, out.PCLN, needPCLN)
 	if serr != nil {
 		if singleShard {
 			return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
@@ -140,7 +143,7 @@ func (d *Driver) compileAndCachePlannedShard(
 		return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
 	}
 	if aliasKey != nil {
-		_, _ = diskCache.Alias(*aliasKey, ref)
+		_ = copyCachedObjectAlias(diskCache, *aliasKey, ref, needPCLN)
 	}
 	counters.rebuiltCnt.Add(1)
 	return ref, nil
@@ -164,6 +167,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	if plan == nil {
 		return
 	}
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
 	pPath := pl.pkgPath
 	if plan.NumShards() == 1 {
 		if len(pl.goShardHits) > 0 && pl.goShardHits[0] {
@@ -177,14 +181,15 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				return err
 			}
 			ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
-				if ref, hit, gerr := diskCache.Get(preKey); gerr == nil && hit {
+				if ref, hit := getCachedObjectRef(diskCache, preKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					return ref, nil
 				}
-				if ref, hit, gerr := diskCache.Get(cguKey); gerr == nil && hit {
-					_, _ = diskCache.Alias(preKey, ref)
-					counters.cacheHitCnt.Add(1)
-					return ref, nil
+				if ref, hit := getCachedObjectRef(diskCache, cguKey, needPCLN); hit {
+					if copyCachedObjectAlias(diskCache, preKey, ref, needPCLN) {
+						counters.cacheHitCnt.Add(1)
+						return ref, nil
+					}
 				}
 				return d.compileAndCachePlannedShard(
 					tCtx, plan, 0, pPath, true, preKey, &cguKey, taskWeight,
@@ -212,7 +217,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				return err
 			}
 			ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
-				if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
+				if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					return ref, nil
 				}

@@ -191,13 +191,15 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject": true, "runtime.gcAllocObjectSlow": true,
-		"runtime.rtGCWriteBarrier": true, "runtime.rtGCWriteBarrierRange": true,
+		"runtime.gcAllocObject": true, "runtime.gcAllocObjectMultiM": true,
+		"runtime.gcAllocObjectSlow": true,
+		"runtime.rtGCWriteBarrier":  true, "runtime.rtGCWriteBarrierRange": true,
 	}
 	forbiddenCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject": true, "runtime.gcAllocObjectSlow": true,
-		"runtime.gcPush": true, "runtime.gcPush1": true, "runtime.gcPush2": true,
+		"runtime.gcAllocObject": true, "runtime.gcAllocObjectMultiM": true,
+		"runtime.gcAllocObjectSlow": true,
+		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.gcWriteBarrier": true,
 		"runtime.gcWriteBarrierRange": true, "runtime.checkNil": true,
@@ -316,7 +318,7 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 	t.Helper()
 	for _, name := range []string{
 		"rtInitMainThread", "rtAttachForeignM", "rtWorkerEntry",
-		"gcSTWPark", "gcAllocObjectSlow", "gcAllocSmallRefill",
+		"gcSTWPark", "gcAllocObjectMultiM", "gcAllocObjectSlow", "gcAllocSmallRefill",
 		"gcAcquireSmallSpan", "gcFreeDetachedSpansUnlocked",
 		"gcScavengeDetachedSpansUnlocked", "(*rtMutex).lockSlow",
 		"pRunqPutSlow", "rtStepGRunInitial", "rtStepGResume",

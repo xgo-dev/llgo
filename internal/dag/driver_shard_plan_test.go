@@ -124,7 +124,8 @@ func runLazyPlanPipeline(
 		preObjKey:   ObjectKey(drv.backend, l2Key, sliceHash, pkgCfg),
 		manifestKey: ObjectKey(drv.backend, l2Key, sliceHash, shardManifestConfig(pkgCfg, opts)),
 	}
-	if err := drv.planPackageShards(cgu, opts, pl, dc, &counters); err != nil {
+	needPCLN := beOpts.PCLNMode == backend.PCLNExternal && beOpts.EmitObject
+	if err := drv.planPackageShards(cgu, opts, pl, dc, needPCLN, &counters); err != nil {
 		t.Fatalf("planPackageShards(%s): %v", l2Tag, err)
 	}
 	var tasks []weightedCodegenTask
@@ -273,7 +274,7 @@ func TestLazyShardPlanDriverErrorsAndFullCompileReachable(t *testing.T) {
 	badCGU := lir.NewCGU("example.com/badplan", testHostAddrSize())
 	badCGU.Globals = append(badCGU.Globals, lir.Global{Sym: "bad.g", TypeID: lir.TypeID(99)})
 	var counters codegenCounters
-	if err := drv.planPackageShards(badCGU, lir.ShardOptions{}, &pkgCodegenPlan{pkgPath: badCGU.ID}, drv.diskCache, &counters); err == nil {
+	if err := drv.planPackageShards(badCGU, lir.ShardOptions{}, &pkgCodegenPlan{pkgPath: badCGU.ID}, drv.diskCache, false, &counters); err == nil {
 		t.Fatal("expected planPackageShards to fail on invalid CGU")
 	}
 
@@ -312,7 +313,7 @@ func TestLazyShardPlanDriverErrorsAndFullCompileReachable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pl := &pkgCodegenPlan{pkgPath: tc.cgu.ID}
-			if err := drvFail.planPackageShards(tc.cgu, tc.opts, pl, drvFail.diskCache, &counters); err != nil {
+			if err := drvFail.planPackageShards(tc.cgu, tc.opts, pl, drvFail.diskCache, false, &counters); err != nil {
 				t.Fatalf("planPackageShards: %v", err)
 			}
 			var tasks []weightedCodegenTask

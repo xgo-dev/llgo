@@ -135,7 +135,7 @@ func TestExportedBodiesRejectsHugeCountInSmallBuffer(t *testing.T) {
 	// Construct a tiny snapshot with valid magic, empty pkgPath, widths (8, 8),
 	// and nTypes = 1<<20 to ensure DecodeExportedBodies rejects it against
 	// remaining input bytes before allocating slice backing storage.
-	buf := []byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 2}
+	buf := []byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 3}
 	buf = append(buf, 0, 8, 8) // empty pkgPath, wordSize=8, align=8
 	buf = binary.AppendUvarint(buf, 1<<20)
 	_, err := goir.DecodeExportedBodies(buf)
@@ -144,5 +144,66 @@ func TestExportedBodiesRejectsHugeCountInSmallBuffer(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "exceeds remaining input") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestExportedBodiesRoundTripPreservesDeclaredPkgNames(t *testing.T) {
+	// Declared package name ("gotest") intentionally differs from the import path
+	// directory ("go").
+	src := `package gotest
+
+type Box struct {
+	V int
+}
+
+func Make(v int) Box {
+	return Box{V: v}
+}
+`
+	pkg := buildFromSource(t, "example.com/test/go", src, nil, directive.ScopeUser, nil, nil)
+	if got, ok := pkg.PkgName("example.com/test/go"); !ok || got != "gotest" {
+		t.Fatalf("BuildPackage PkgName = (%q, %v), want (%q, true)", got, ok, "gotest")
+	}
+
+	derived := pkg.Derive()
+	derived.SetPkgName("example.com/weird", "other")
+	fb := pkg.Func("example.com/test/go.Make").CloneInto(derived)
+	derived.ReplaceFunc(fb)
+	derived.Freeze()
+	if got, ok := derived.PkgName("example.com/test/go"); !ok || got != "gotest" {
+		t.Fatalf("Derive PkgName = (%q, %v), want (%q, true)", got, ok, "gotest")
+	}
+
+	raw, err := goir.EncodeExportedBodies(derived, map[string]bool{"example.com/test/go.Make": true})
+	if err != nil {
+		t.Fatalf("EncodeExportedBodies: %v", err)
+	}
+	dec, err := goir.DecodeExportedBodies(raw)
+	if err != nil {
+		t.Fatalf("DecodeExportedBodies: %v", err)
+	}
+	for path, want := range map[string]string{
+		"example.com/test/go": "gotest",
+		"example.com/weird":   "other",
+	} {
+		if got, ok := dec.PkgName(path); !ok || got != want {
+			t.Fatalf("decoded PkgName(%q) = (%q, %v), want (%q, true)", path, got, ok, want)
+		}
+	}
+
+	// Cross-package TypeMapper.MapType propagates declared package names for
+	// types actually mapped from decoded dependency packages without copying
+	// unrelated entries from the source package's pkgNames table.
+	dst := goir.NewPackage("example.com/consumer", 8, 8)
+	tm := goir.NewTypeMapper(dst)
+	makeSig := dec.Func("example.com/test/go.Make").Sig()
+	if _, err := tm.MapType(makeSig.Result(0), true, nil); err != nil {
+		t.Fatalf("TypeMapper.MapType: %v", err)
+	}
+	if got, ok := dst.PkgName("example.com/test/go"); !ok || got != "gotest" {
+		t.Fatalf("TypeMapper propagated PkgName = (%q, %v), want (%q, true)", got, ok, "gotest")
+	}
+	if got, ok := dst.PkgName("example.com/weird"); ok {
+		t.Fatalf("TypeMapper unexpectedly copied unrelated PkgName(%q) = %q", "example.com/weird", got)
 	}
 }

@@ -1,7 +1,12 @@
 package linker
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -31,7 +36,7 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	} else {
 		direct = append(direct, "/OPT:REF", "/OPT:ICF")
 	}
-	if cfg.Strip || cfg.StripDebug {
+	if (cfg.Strip || cfg.StripDebug) && !cfg.PreserveDebug {
 		direct = append(direct, "/DEBUG:NONE")
 	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -116,7 +121,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 			args = append(args, "--no-entry")
 		}
 	}
-	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", false)
+	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", "", false)
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 	}
@@ -165,7 +170,12 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	}
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, true)
-	return newDirectPlan(tool, args, outIdx, "")
+	plan := newDirectPlan(tool, args, outIdx, "")
+	// wasm-ld has no flag that strips only the custom "name" section while
+	// preserving DWARF; LinkWithPlan strips the "name" section post-link when
+	// Strip && PreserveDebug is requested (e.g. -ldflags="-s -w=false").
+	plan.stripWasmNames = cfg.Strip && cfg.PreserveDebug
+	return plan
 }
 
 func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
@@ -194,7 +204,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = append(args, "-T", script)
 	}
-	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), false)
+	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
 	if useClang {
 		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
 	} else if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -371,4 +381,72 @@ func hasWindowsEntryFlag(cfg Config) bool {
 		return true
 	}
 	return slices.ContainsFunc(cfg.ExtraFlags, isEntry)
+}
+
+var wasmBinaryHeader = []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+
+// stripWasmNameSection removes WebAssembly custom "name" sections from raw
+// while leaving all code, data, DWARF (.debug_*), sourceMappingURL, producers,
+// target_features, and unknown custom sections intact.
+func stripWasmNameSection(raw []byte) ([]byte, bool, error) {
+	if len(raw) < len(wasmBinaryHeader) || !bytes.Equal(raw[:len(wasmBinaryHeader)], wasmBinaryHeader) {
+		return nil, false, errors.New("linker: invalid WebAssembly binary header")
+	}
+	out := make([]byte, 0, len(raw))
+	out = append(out, raw[:len(wasmBinaryHeader)]...)
+	pos := len(wasmBinaryHeader)
+	stripped := false
+	for pos < len(raw) {
+		secStart := pos
+		secID := raw[pos]
+		pos++
+		secLen, n := binary.Uvarint(raw[pos:])
+		if n <= 0 || secLen > uint64(len(raw)-pos-n) {
+			return nil, false, fmt.Errorf("linker: invalid WebAssembly section length at offset %d", secStart)
+		}
+		pos += n
+		payloadStart := pos
+		secEnd := pos + int(secLen)
+		pos = secEnd
+
+		if secID == 0 {
+			nameLen, nn := binary.Uvarint(raw[payloadStart:secEnd])
+			if nn <= 0 || nameLen > uint64(secEnd-payloadStart-nn) {
+				return nil, false, fmt.Errorf("linker: invalid WebAssembly custom section name at offset %d", secStart)
+			}
+			name := string(raw[payloadStart+nn : payloadStart+nn+int(nameLen)])
+			if name == "name" {
+				stripped = true
+				continue
+			}
+		}
+		out = append(out, raw[secStart:secEnd]...)
+	}
+	if !stripped {
+		return raw, false, nil
+	}
+	return out, true, nil
+}
+
+func stripWasmNameSectionFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("linker: read wasm output for name strip: %w", err)
+	}
+	strippedBytes, changed, err := stripWasmNameSection(raw)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	info, err := os.Stat(path)
+	mode := os.FileMode(0o644)
+	if err == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := os.WriteFile(path, strippedBytes, mode); err != nil {
+		return fmt.Errorf("linker: write name-stripped wasm output: %w", err)
+	}
+	return nil
 }

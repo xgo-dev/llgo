@@ -54,6 +54,7 @@ func (d *Driver) lowerPackageToCGU(
 	coroMode coro.Mode,
 	gcProf gc.Profile,
 	br *bodyReader,
+	isIR bool,
 	tid int,
 	trace *traceRecorder,
 ) (*lir.CGU, time.Duration, time.Duration, error) {
@@ -97,7 +98,8 @@ func (d *Driver) lowerPackageToCGU(
 	if prep.goTC != nil && prep.goTC.Version != "" {
 		abiGoVersion = prep.goTC.Version
 	}
-	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
+	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
+	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
@@ -200,6 +202,7 @@ func (d *Driver) buildReachableCodegenActions(
 		codegenSem = newPrioritySem(workerCap)
 	}
 	midSem := newPrioritySem(max(workerCap/2, 1))
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i
@@ -247,10 +250,10 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
-				if ref, hit, gerr := diskCache.Get(pl.preObjKey); gerr == nil && hit {
+				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
-				} else if refs, hit := loadKeyManifestRefs(diskCache, pl.manifestKey, false); hit {
+				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
 				} else {
@@ -260,7 +263,7 @@ func (d *Driver) buildReachableCodegenActions(
 					}
 					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, midTID, trace,
+						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midTID, trace,
 					)
 					if err != nil {
 						releaseMid()
@@ -276,7 +279,7 @@ func (d *Driver) buildReachableCodegenActions(
 						l2.releasePkg()
 					}
 
-					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, counters)
+					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
 					if err != nil {

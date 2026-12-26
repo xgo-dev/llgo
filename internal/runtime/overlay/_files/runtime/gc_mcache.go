@@ -31,49 +31,33 @@ const (
 )
 
 //go:nosplit
-func gcSetBitRange(bits *[gcBitmapWords]uint64, start, count uint16) {
-	s := start
-	rem := count
-	for rem > 0 {
+func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool) {
+	for s, rem := start, count; rem > 0; {
 		w := s >> 6
 		lo := s & 63
-		take := 64 - lo
-		if rem < take {
-			take = rem
-		}
-		var mask uint64
-		if take == 64 {
-			mask = ^uint64(0)
-		} else {
+		take := min(rem, 64-lo)
+		mask := ^uint64(0)
+		if take < 64 {
 			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
 		}
-		bits[w] |= mask
+		if set {
+			bits[w] |= mask
+		} else {
+			bits[w] &^= mask
+		}
 		s += take
 		rem -= take
 	}
 }
 
 //go:nosplit
+func gcSetBitRange(bits *[gcBitmapWords]uint64, start, count uint16) {
+	gcUpdateBitRange(bits, start, count, true)
+}
+
+//go:nosplit
 func gcClearBitRange(bits *[gcBitmapWords]uint64, start, count uint16) {
-	s := start
-	rem := count
-	for rem > 0 {
-		w := s >> 6
-		lo := s & 63
-		take := 64 - lo
-		if rem < take {
-			take = rem
-		}
-		var mask uint64
-		if take == 64 {
-			mask = ^uint64(0)
-		} else {
-			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
-		}
-		bits[w] &^= mask
-		s += take
-		rem -= take
-	}
+	gcUpdateBitRange(bits, start, count, false)
 }
 
 //go:nosplit
@@ -432,6 +416,12 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 			}
 		}
 	}
+	if !canCollect && gcMProfRate() > 0 {
+		// Internal no-trigger refills (rtAllocZeroed/select) do not charge
+		// MemProfile; keep them single-slot so gcAllocObject never consumes an
+		// uncharged TLAB and gcFlushTLABBin never credits uncharged tails.
+		tlabBytes = elemSize
+	}
 	maxRun := uint16(tlabBytes / elemSize)
 	if maxRun == 0 {
 		maxRun = 1
@@ -442,6 +432,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 	bin := (cls << 1) | int(ns)
 	mp.tlab[bin][0] = nil
 	mp.tlab[bin][1] = nil
+	mp.tlabCharged &^= uint64(1) << uint(bin)
 	sp := (*gcSpan)(mp.mcache[bin])
 	if sp == nil || sp.nalloc >= sp.nelems {
 		sp = gcAcquireSmallSpan(cls, ns)
@@ -501,16 +492,37 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	canCollect := mp == nil || mp.locks == 0
 	if size <= gcMaxSmallSize {
 		cls := gcSizeToClass(size)
+		elemSize := gcClassSize(cls)
 		bin := (cls << 1) | int(ns)
 		p := mp.tlab[bin][0]
 		end := mp.tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
-			mp.tlab[bin][0] = unsafe.Add(p, gcClassSize(cls))
-			gcMProfAlloc(p, size, gcClassSize(cls), noscan)
+			mp.tlab[bin][0] = unsafe.Add(p, elemSize)
+			if rate := gcMProfRate(); rate > 0 && (rate <= gcMProfDirectMaxRate || size > 512) {
+				mp.tlabCharged &^= uint64(1) << uint(bin)
+				if gcMProfCharge(mp, elemSize, rate, false) {
+					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				}
+			}
 			return p
 		}
 		p = gcAllocSmallRefill(mp, cls, ns, canCollect)
-		gcMProfAlloc(p, size, gcClassSize(cls), noscan)
+		if rate := gcMProfRate(); rate > 0 {
+			if rate <= gcMProfDirectMaxRate || size > 512 {
+				if gcMProfCharge(mp, elemSize, rate, false) {
+					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				}
+			} else {
+				refillBytes := elemSize
+				if cur, end := mp.tlab[bin][0], mp.tlab[bin][1]; uintptr(cur) < uintptr(end) {
+					refillBytes += uintptr(end) - uintptr(cur)
+					mp.tlabCharged |= uint64(1) << uint(bin)
+				}
+				if gcMProfCharge(mp, refillBytes, rate, refillBytes > elemSize) {
+					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				}
+			}
+		}
 		return p
 	}
 	if canCollect {
@@ -527,21 +539,23 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 		gcMaybeTrigger(spanBytes)
 	}
 	p := gcAllocLarge(mp, size, ns)
-	gcMProfAlloc(p, size, spanBytes, noscan)
+	if rate := gcMProfRate(); rate > 0 {
+		if gcMProfCharge(mp, spanBytes, rate, false) {
+			gcMProfSample(mp, p, size, spanBytes, noscan, rate)
+		}
+	}
 	return p
 }
 
-// gcAllocObject is the lock-free per-M TLAB fast path for small allocations
-// (<= 512 B, both scan and noscan): zero locks, zero atomics, zero global
-// counter touches, straight-line bump pointer on mp.tlab[bin].
+// gcAllocObjectMultiM is the multi-M per-thread TLAB fast path. Kept
+// //go:noinline so LLVM SimplifyCFG cannot speculatively hoist Darwin TLV
+// calls (gTLS.m) onto gcAllocObject's single-M fast path.
 //
+//go:noinline
 //go:nosplit
-func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
-	if size == 0 {
-		return unsafe.Pointer(&gcZeroBase)
-	}
+func gcAllocObjectMultiM(size uintptr, noscan bool) unsafe.Pointer {
 	mp := gTLS.m
-	if mp != nil && size <= 512 && !gcMProfSampleEvery() {
+	if mp != nil && size <= 512 && !gcMProfDirect() {
 		cls := int(gcSmallClassTable[((size-1)>>3)&63])
 		bin := cls << 1
 		if noscan {
@@ -557,10 +571,43 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	return gcAllocObjectSlow(mp, size, noscan)
 }
 
+// gcAllocObject is the lock-free per-M TLAB fast path for small allocations
+// (<= 512 B, both scan and noscan): zero locks, zero atomics, zero global
+// counter touches, straight-line bump pointer on gMainM.tlab[bin] in single-M
+// mode (zero Darwin TLV call) and tail-call dispatch to gcAllocObjectMultiM
+// once multi-M is enabled.
+//
+//go:nosplit
+func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	if rtSingleMainM == 0 {
+		return gcAllocObjectMultiM(size, noscan)
+	}
+	if size <= 512 && !gcMProfDirect() {
+		cls := int(gcSmallClassTable[((size-1)>>3)&63])
+		bin := cls << 1
+		if noscan {
+			bin |= 1
+		}
+		p := gMainM.tlab[bin][0]
+		end := gMainM.tlab[bin][1]
+		if uintptr(p) < uintptr(end) {
+			gMainM.tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
+			return p
+		}
+	}
+	return gcAllocObjectSlow(&gMainM, size, noscan)
+}
+
 // --- Exact TLAB Tail Rollback & Worker Retirement Flush ---
 
 //go:nosplit
 func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
+	bit := uint64(1) << uint(bin)
+	charged := (mp.tlabCharged & bit) != 0
+	mp.tlabCharged &^= bit
 	cur := mp.tlab[bin][0]
 	end := mp.tlab[bin][1]
 	mp.tlab[bin][0] = nil
@@ -592,7 +639,11 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	} else if curSlot < sp.freeCur {
 		sp.freeCur = curSlot
 	}
-	gcRollbackCounters(mp, uint64(unused)*uint64(elemSize), uint64(unused), directGlobal)
+	unusedBytes := uint64(unused) * uint64(elemSize)
+	if charged && mp.mprofRate > gcMProfDirectMaxRate && mp.mprofRate == gcMProfRate() {
+		mp.mprofNextSample += int64(unusedBytes)
+	}
+	gcRollbackCounters(mp, unusedBytes, uint64(unused), directGlobal)
 }
 
 // gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB
