@@ -128,9 +128,9 @@ jobs:
           # while running heavy full-compiler TestE2E_* and overlay IR audits in
           # parallel without -race overhead.
           go test -race -count=1 -timeout 20m "${RACE_PKGS[@]}"
-          go test -race -trimpath -buildvcs=false -count=1 -parallel 4 -timeout 20m -skip '^TestE2E_' ./internal/dag
+          go test -race -buildvcs=false -count=1 -parallel 4 -timeout 20m -skip '^TestE2E_' ./internal/dag
           go test -count=1 -parallel 4 -timeout 20m ./internal/runtime/overlay
-          go test -trimpath -buildvcs=false -count=1 -parallel 4 -timeout 20m -run '^TestE2E_' ./internal/dag
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m -run '^TestE2E_' ./internal/dag
           go vet ./...
 
           TMP_DIR="$(mktemp -d)"
@@ -243,7 +243,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
-          go test -trimpath -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -334,7 +334,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the Windows runner on host-native windows/amd64 execution.
-          go test -trimpath -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
