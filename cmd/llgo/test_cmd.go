@@ -58,18 +58,6 @@ func (f *testCLIFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.compileOnly, "c", false, "compile the test binary to pkg.test but do not run it")
 }
 
-func printTestHelp(w io.Writer) {
-	fmt.Fprintln(w, "usage: llgo test [flags] [packages] [-args ...]")
-	fmt.Fprintln(w, "\nCompile and run Go package tests.\n\nflags:")
-	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	fs.SetOutput(w)
-	var fl testCLIFlags
-	fl.bind(fs)
-	fs.PrintDefaults()
-	fmt.Fprintln(w, "  -args")
-	fmt.Fprintln(w, "        pass the remainder of the command line to the test binary")
-}
-
 func isBoolFlag(f *flag.Flag) bool {
 	if f == nil {
 		return false
