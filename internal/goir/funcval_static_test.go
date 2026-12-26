@@ -300,7 +300,7 @@ func BoundEmpty() func() int {
 	return e.Ping
 }
 `
-	w4Pkg := buildWave4GoIR(t, "example.com/fvalw4", w4Src, nil)
+	w4Pkg := buildGoIRPkg(t, "example.com/fvalw4", w4Src, nil)
 	for _, sym := range []string{
 		"example.com/fvalw4.ImpAbs",
 		"example.com/fvalw4.ImpLess",

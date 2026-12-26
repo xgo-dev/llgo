@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/opt"
@@ -374,5 +375,160 @@ func TestOptEndToEndStage4Pipeline(t *testing.T) {
 	}
 	if out.OwnsFunc(out.Func("example.com/e2e.Untouched")) {
 		t.Fatal("untouched sibling function must remain zero-cloned across all Stage 4 passes")
+	}
+}
+
+// TestOptPostInlineDevirtualizeThroughConstDeadPhi verifies devirtualize ->
+// inline -> post-inline devirtualize ignoring dead `if false` Phi branches ->
+// escape stack promotion.
+func TestOptPostInlineDevirtualizeThroughConstDeadPhi(t *testing.T) {
+	pkg := goir.NewPackage("example.com/sha", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	digestT := pkg.AddStructType("example.com/sha.Digest", []goir.FieldDesc{{Name: "State", TypeID: i64}})
+	ptrDigest := pkg.AddPointerType(digestT)
+	hashIface := pkg.AddInterfaceType("example.com/sha.Hasher", []goir.MethodDesc{
+		{Name: "Sum", SigID: pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)},
+	})
+
+	fbSig := pkg.AddFuncType(nil, []goir.TypeID{hashIface}, directive.CallConvGo, false)
+	pkg.NewFunc("example.com/sha.BoringNew", fbSig)
+	symBoring := pkg.InternSymbol("example.com/sha.BoringNew")
+
+	sumSig := pkg.AddFuncType([]goir.TypeID{ptrDigest}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fbSum := pkg.NewFuncBuilder("(*example.com/sha.Digest).Sum", sumSig)
+	fbSum.SetPolicy(goir.PolicyNoInline)
+	sb0 := fbSum.NewBlock()
+	fPtr := sb0.AddOp(goir.OpFieldAddr, pkg.AddPointerType(i64), 0, 0, 0, 0, fbSum.Param(0))
+	ld, _ := sb0.AddMemOp(goir.OpLoad, fbSum.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fPtr.ID())
+	sb0.Set(goir.Ret(ld[0].ID()))
+	pkg.AddFunc(fbSum)
+
+	leafSig := pkg.AddFuncType(nil, []goir.TypeID{ptrDigest}, directive.CallConvGo, false)
+	fbLeaf := pkg.NewFuncBuilder("example.com/sha.NewDigest", leafSig)
+	lb0 := fbLeaf.NewBlock()
+	dRes, _ := lb0.AddMemOp(goir.OpHeapAlloc, fbLeaf.InitMem(), 0, 0, digestT, []goir.TypeID{ptrDigest})
+	lb0.Set(goir.Ret(dRes[0].ID()))
+	pkg.AddFunc(fbLeaf)
+	symLeaf := pkg.InternSymbol("example.com/sha.NewDigest")
+
+	fbNew := pkg.NewFuncBuilder("example.com/sha.New", fbSig)
+	nb0, nbDead, nbLive, nbJoin := fbNew.NewBlock(), fbNew.NewBlock(), fbNew.NewBlock(), fbNew.NewBlock()
+	nb0.Set(goir.If(nb0.AddConstInt(boolT, 0).ID(), nbDead.BlockID(), nbLive.BlockID()))
+	bRes, bm1 := nbDead.AddCall(fbNew.InitMem(), symBoring, []goir.TypeID{hashIface})
+	nbDead.Set(goir.Plain(nbJoin.BlockID()))
+	lRes, lm1 := nbLive.AddCall(fbNew.InitMem(), symLeaf, []goir.TypeID{ptrDigest})
+	ifaceRes, lm2 := nbLive.AddMemOp(goir.OpMakeIface, lm1.ID(), 0, 0, ptrDigest, []goir.TypeID{hashIface}, lRes[0].ID())
+	nbLive.Set(goir.Plain(nbJoin.BlockID()))
+	_ = nbJoin.AddPhi(pkg.MemType(), bm1.ID(), lm2.ID())
+	nbJoin.Set(goir.Ret(nbJoin.AddPhi(hashIface, bRes[0].ID(), ifaceRes[0].ID()).ID()))
+	pkg.AddFunc(fbNew)
+	symNew := pkg.InternSymbol("example.com/sha.New")
+
+	compSig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fbComp := pkg.NewFuncBuilder("example.com/sha.Compute", compSig)
+	cb0 := fbComp.NewBlock()
+	hRes, cm1 := cb0.AddCall(fbComp.InitMem(), symNew, []goir.TypeID{hashIface})
+	sRes, _ := cb0.AddMemOp(goir.OpIfaceCall, cm1.ID(), 0, pkg.InternSymbol("Sum()int64"), 0, []goir.TypeID{i64}, hRes[0].ID())
+	cb0.Set(goir.Ret(sRes[0].ID()))
+	pkg.AddFunc(fbComp)
+	pkg.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "example.com/sha",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/sha.Compute", IsRoot: true, DirectCalls: []string{"example.com/sha.New"}, IfaceCallSlots: []string{"Sum()int64"}},
+			{Sym: "example.com/sha.New", DirectCalls: []string{"example.com/sha.NewDigest"}},
+			{Sym: "example.com/sha.NewDigest"},
+			{Sym: "(*example.com/sha.Digest).Sum", Escape: goir.LocalEscape{NoEscapeParamMask: 1, ReadOnlyParamMask: 1}},
+		},
+		BoxedImpls: []goir.IfaceImpl{{SlotKey: "Sum()int64", ConcreteMethod: "(*example.com/sha.Digest).Sum"}},
+	}}, ipa.PlanOptions{EntryID: "example.com/sha"})
+
+	out, err := opt.Run(pkg, facts, opt.Options{CheckIR: true})
+	if err != nil {
+		t.Fatalf("opt.Run: %v", err)
+	}
+	dump := out.Func("example.com/sha.Compute").String()
+	if strings.Contains(dump, "IfaceCall") || !strings.Contains(dump, "[(*example.com/sha.Digest).Sum]") {
+		t.Fatalf("expected Compute to devirtualize Sum() directly:\n%s", dump)
+	}
+	if !strings.Contains(dump, "Alloc <(*example.com/sha.Digest,mem)>") || strings.Contains(dump, "HeapAlloc") {
+		t.Fatalf("expected Digest in Compute to be stack OpAlloc:\n%s", dump)
+	}
+}
+
+// TestOptSpecFactsPropagationToEscapeAndCoro verifies that non-suspending
+// $spec.* facts synthesized by devirtualize propagate into both escape
+// (stack promotion across $spec call) and coro (no $resume split).
+func TestOptSpecFactsPropagationToEscapeAndCoro(t *testing.T) {
+	p := goir.NewPackage("example.com/specflow", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	cbT := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	pfb := p.NewFuncBuilder("example.com/specflow.PureCB", cbT)
+	pb0 := pfb.NewBlock()
+	pb0.Set(goir.Ret(pb0.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, pfb.Param(0), pb0.AddConstInt(i64, 1).ID()).ID()))
+	_ = p.AddFunc(pfb)
+
+	applySig := p.AddFuncType([]goir.TypeID{i64, cbT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	afb := p.NewFuncBuilder("example.com/specflow.ApplyLarge", applySig)
+	ab0 := afb.NewBlock()
+	cur := afb.Param(0)
+	ac1 := ab0.AddConstInt(i64, 1)
+	for range 90 {
+		cur = ab0.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, cur, ac1.ID()).ID()
+	}
+	aRes, _ := ab0.AddMemOp(goir.OpCallIndirect, afb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, afb.Param(1), cur)
+	ab0.Set(goir.Ret(aRes[0].ID()))
+	_ = p.AddFunc(afb)
+
+	symApply := p.AddSymbol("example.com/specflow.ApplyLarge")
+	symPure := p.AddSymbol("example.com/specflow.PureCB")
+
+	cfb := p.NewFuncBuilder("example.com/specflow.Caller", cbT)
+	cb0 := cfb.NewBlock()
+	loc, m1 := cb0.AddMemOp(goir.OpHeapAlloc, cfb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	locAllocID := loc[0].Arg(0).ID()
+	_, m2 := cb0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, loc[0].ID(), cfb.Param(0))
+	cbRef := cb0.AddOp(goir.OpFuncAddr, cbT, 0, 0, symPure, 0)
+	rRes, m3 := cb0.AddCall(m2.ID(), symApply, []goir.TypeID{i64}, cfb.Param(0), cbRef.ID())
+	ld, _ := cb0.AddMemOp(goir.OpLoad, m3.ID(), 0, 0, 0, []goir.TypeID{i64}, loc[0].ID())
+	cb0.Set(goir.Ret(cb0.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, ld[0].ID(), rRes[0].ID()).ID()))
+	_ = p.AddFunc(cfb)
+	p.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "example.com/specflow",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/specflow.Caller", IsRoot: true, DirectCalls: []string{"example.com/specflow.ApplyLarge"}, DataRefs: []string{"example.com/specflow.PureCB"}},
+			{Sym: "example.com/specflow.ApplyLarge", HasIndirectCall: true},
+			{Sym: "example.com/specflow.PureCB"},
+		},
+	}}, ipa.PlanOptions{EntryID: "example.com/specflow"})
+
+	specFacts := make(map[string]ipa.FuncFacts)
+	optPkg, err := opt.Run(p, facts, opt.Options{CheckIR: true, Cache: &ssa.Cache{}, SpecFacts: specFacts})
+	if err != nil {
+		t.Fatalf("opt.Run failed: %v", err)
+	}
+	specSym := "example.com/specflow.$spec.example.com/specflow.ApplyLarge$p1=example.com/specflow.PureCB"
+	if ff, ok := specFacts[specSym]; !ok || ff.MaySuspend() {
+		t.Fatalf("expected non-suspending SpecFacts for %s, got ok=%v ff=%+v", specSym, ok, ff)
+	}
+	if df, ok := optPkg.DerivedFuncFacts(specSym); !ok || df.MaySuspend {
+		t.Fatalf("expected DerivedFuncFacts(MaySuspend=false) for %s, got ok=%v df=%+v", specSym, ok, df)
+	}
+	callerOpt := optPkg.Func("example.com/specflow.Caller")
+	if got := callerOpt.Value(locAllocID); got.Op() != goir.OpAlloc {
+		t.Fatalf("loc live across non-suspending $spec call must promote to OpAlloc, got %s", got.Op())
+	}
+	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower failed: %v", err)
+	}
+	if coroPkg.Func("example.com/specflow.Caller$resume").Valid() || coroPkg.Func(specSym+coro.ResumeSymSuffix).Valid() {
+		t.Fatal("non-suspending $spec call must not split Caller or $spec into $resume")
 	}
 }

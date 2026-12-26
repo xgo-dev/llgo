@@ -9,7 +9,10 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // TestCoroGCFrameHeaderABI verifies that Stage 5 coroutine frame generation and
@@ -129,5 +132,55 @@ func TestHostCoroFrameABIBuildTagSelection(t *testing.T) {
 				t.Fatalf("selected GoFiles=%v, want %q and not %q", files, tc.wantFile, tc.forbid)
 			}
 		})
+	}
+}
+
+// TestROILivenessNegativeMutant verifies exact equivalence between
+// buildPostSuspendLiveness and full-CFG ssa.BuildLiveness, and confirms that
+// dropping a post-suspend block from postSuspendBlocks is caught immediately.
+func TestROILivenessNegativeMutant(t *testing.T) {
+	pkg := goir.NewPackage("roimut", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	sig := pkg.AddFuncType([]goir.TypeID{uptr, i64, i64, boolT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("roimut.DiamondPost", sig)
+	b0, bThen, bElse, bJoin := fb.NewBlock(), fb.NewBlock(), fb.NewBlock(), fb.NewBlock()
+	r, _ := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+	b0.Set(goir.If(fb.Param(3), bThen.BlockID(), bElse.BlockID()))
+	tVal := bThen.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, r[0].ID(), fb.Param(1)).ID()
+	bThen.Set(goir.Plain(bJoin.BlockID()))
+	eVal := bElse.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, r[0].ID(), fb.Param(2)).ID()
+	bElse.Set(goir.Plain(bJoin.BlockID()))
+	bJoin.Set(goir.Ret(bJoin.AddPhi(i64, tVal, eVal).ID()))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	fn := pkg.Func("roimut.DiamondPost")
+	rpo := fn.DomTree().RPO()
+	reachable := make([]bool, fn.NumBlocks())
+	for _, b := range rpo {
+		reachable[b] = true
+	}
+	scan := scanFuncSuspendInfo(pkg, fn, rpo, nil)
+	post := computePostSuspendBlocks(fn, scan.sites, reachable)
+	isTracked := func(vid ssa.ValueID) bool { return isSpillTrackedValue(fn, vid, scan.uncondRemat) }
+
+	var want, got, mutGot []ssa.ValueID
+	ssa.BuildLiveness(fn, isTracked).ForEachLiveOut(b0.BlockID(), func(v ssa.ValueID) { want = append(want, v) })
+	buildPostSuspendLiveness(fn, rpo, scan.sites, scan.sitesByBlock, post, isTracked).ForEachLiveOut(b0.BlockID(), func(v ssa.ValueID) { got = append(got, v) })
+	if !slices.Equal(got, want) {
+		t.Fatalf("ROI liveOut mismatch: got %v, want %v", got, want)
+	}
+	mutPost := make(map[ssa.BlockID]bool, len(post))
+	for k, v := range post {
+		if k != bElse.BlockID() {
+			mutPost[k] = v
+		}
+	}
+	buildPostSuspendLiveness(fn, rpo, scan.sites, scan.sitesByBlock, mutPost, isTracked).ForEachLiveOut(b0.BlockID(), func(v ssa.ValueID) { mutGot = append(mutGot, v) })
+	if slices.Equal(mutGot, want) {
+		t.Fatalf("negative mutant failed: dropping bElse still matched full liveOut %v", want)
 	}
 }
