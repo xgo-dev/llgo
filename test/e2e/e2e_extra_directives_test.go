@@ -1,44 +1,12 @@
-package dag_test
+package e2e
 
 import (
-	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/target"
 )
-
-func newIRTestDriver(t *testing.T) *dag.Driver {
-	t.Helper()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	return newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
-}
-
-func emitMainIR(t *testing.T, drv *dag.Driver, modDir string, spec *target.Spec) string {
-	t.Helper()
-	arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir:    modDir,
-		Target: spec,
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(%s): %v", spec.Triple, err)
-	}
-	art, ok := arts["main"]
-	if !ok || art == nil {
-		t.Fatalf("missing main package artifact for %s", spec.Triple)
-	}
-	return art.IR
-}
 
 // TestE2E_ExtraDirectives_LLVMIntrinsics verifies LinkOriginLLVM dynamic
 // intrinsics (ctpop, bitreverse, fshl via both //go:linkname and //llgo:link,
@@ -95,12 +63,14 @@ func main() {
 
 	t.Run("IR", func(t *testing.T) {
 		t.Parallel()
-		drv := newIRTestDriver(t)
-		spec, err := target.Resolve("linux", "amd64", "")
-		if err != nil {
-			t.Fatal(err)
+		irDump := llgoIR(t, buildOpts{
+			Dir: modDir,
+			Env: []string{"GOOS=linux", "GOARCH=amd64"},
+		})
+		ir := extractPackageIR(irDump, "main")
+		if ir == "" {
+			t.Fatalf("missing main package IR:\n%s", irDump)
 		}
-		ir := emitMainIR(t, drv, modDir, spec)
 		for _, want := range []string{
 			`call i32 @"llvm.ctpop.i32"(`,
 			`call i32 @"llvm.bitreverse.i32"(`,
@@ -117,24 +87,19 @@ func main() {
 
 	t.Run("NativeExecAndImmArgReject", func(t *testing.T) {
 		t.Parallel()
-		spec, be := requireNativeToolchain(t)
+		requireClang(t)
 		// 0x12345678 bitreversed = 0x1E6A2C48 = 510274632
 		// fshl(0x12345678, 0x9ABCDEF0, 8) = 0x3456789A = 878082202
 		want := "13 510274632 878082202 878082202 42 99 32 -2147483648 true"
-		for _, opt := range []build.OptLevel{build.OptO0, build.OptO2} {
-			drv := newTestDriver(t, be, sharedE2ECache(t))
-			bin := filepath.Join(t.TempDir(), fmt.Sprintf("intr_%v", opt))
-			res, err := drv.Build(context.Background(), build.Config{
-				Dir:        modDir,
-				OutputPath: bin,
-				Target:     spec,
-				OptLevel:   opt,
-			}, ".")
-			if err != nil {
-				t.Fatalf("Build(%v): %v", opt, err)
-			}
-			if got := runNativeBinary(t, res.OutputPath); got != want {
-				t.Fatalf("Opt=%v output = %q, want %q", opt, got, want)
+		for _, opt := range []string{"-O0", "-O2"} {
+			bin := filepath.Join(t.TempDir(), fmt.Sprintf("intr_%s", strings.TrimPrefix(opt, "-")))
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:    modDir,
+				Output: bin,
+				Opt:    opt,
+			})
+			if got := runNativeBinary(t, binPath); got != want {
+				t.Fatalf("Opt=%s output = %q, want %q", opt, got, want)
 			}
 		}
 
@@ -154,15 +119,13 @@ func main() {
 	println(abs32(-42, runtimeFlag))
 }
 `)
-		drv := newTestDriver(t, be, sharedE2ECache(t))
-		_, err := drv.Build(context.Background(), build.Config{
-			Dir:        badDir,
-			OutputPath: filepath.Join(t.TempDir(), "badimm"),
-			Target:     spec,
-			OptLevel:   build.OptO0,
-		}, ".")
-		if err == nil || !strings.Contains(err.Error(), "immarg") {
-			t.Fatalf("expected immarg verification failure for non-constant llvm.abs.i32 arg, got %v", err)
+		_, out, err := llgoBuildErr(t, buildOpts{
+			Dir:    badDir,
+			Output: filepath.Join(t.TempDir(), "badimm"),
+			Opt:    "-O0",
+		})
+		if err == nil || !strings.Contains(out, "immarg") {
+			t.Fatalf("expected immarg verification failure for non-constant llvm.abs.i32 arg, got err=%v out=%q", err, out)
 		}
 	})
 }
@@ -267,12 +230,14 @@ func main() {
 
 	t.Run("IR", func(t *testing.T) {
 		t.Parallel()
-		drv := newIRTestDriver(t)
-		spec, err := target.Resolve("linux", "amd64", "")
-		if err != nil {
-			t.Fatal(err)
+		irDump := llgoIR(t, buildOpts{
+			Dir: modDir,
+			Env: []string{"GOOS=linux", "GOARCH=amd64"},
+		})
+		ir := extractPackageIR(irDump, "main")
+		if ir == "" {
+			t.Fatalf("missing main package IR:\n%s", irDump)
 		}
-		ir := emitMainIR(t, drv, modDir, spec)
 		for _, want := range []string{
 			"@Py_IsInitialized",
 			"@Py_Initialize",
@@ -291,28 +256,23 @@ func main() {
 
 	t.Run("NativeCPythonExec", func(t *testing.T) {
 		t.Parallel()
-		spec, be := requireNativeToolchain(t)
+		requireClang(t)
 		pyLDFlags, ok := detectPythonEmbedLDFlags()
 		if !ok {
 			t.Skip("python3-config --ldflags --embed not available; skipping native CPython execution")
 		}
 
 		want := "true 4 1024 alpha/beta"
-		for _, opt := range []build.OptLevel{build.OptO0, build.OptO2} {
-			drv := newTestDriver(t, be, sharedE2ECache(t))
-			bin := filepath.Join(t.TempDir(), fmt.Sprintf("cpy_%v", opt))
-			res, err := drv.Build(context.Background(), build.Config{
-				Dir:        modDir,
-				OutputPath: bin,
-				Target:     spec,
-				OptLevel:   opt,
-				LDFlags:    pyLDFlags,
-			}, ".")
-			if err != nil {
-				t.Fatalf("Build(%v): %v", opt, err)
-			}
-			if got := runNativeBinary(t, res.OutputPath); got != want {
-				t.Fatalf("Opt=%v output = %q, want %q", opt, got, want)
+		for _, opt := range []string{"-O0", "-O2"} {
+			bin := filepath.Join(t.TempDir(), fmt.Sprintf("cpy_%s", strings.TrimPrefix(opt, "-")))
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:     modDir,
+				Output:  bin,
+				Opt:     opt,
+				LDFlags: pyLDFlags,
+			})
+			if got := runNativeBinary(t, binPath); got != want {
+				t.Fatalf("Opt=%s output = %q, want %q", opt, got, want)
 			}
 		}
 	})

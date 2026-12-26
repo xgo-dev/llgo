@@ -1,7 +1,10 @@
 package e2e
 
 import (
+	"bytes"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -379,4 +382,119 @@ func main() {
 			t.Fatal("expected deduplicated rtti.gcdata.01 symbol in binary")
 		}
 	})
+}
+
+func parseVerboseMetricInt(t *testing.T, stderr, key string) int {
+	t.Helper()
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(key) + `=(\d+)\b`)
+	m := re.FindStringSubmatch(stderr)
+	if len(m) != 2 {
+		t.Fatalf("missing %s in llgo -v stderr:\n%s", key, stderr)
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("parse %s=%q: %v", key, m[1], err)
+	}
+	return n
+}
+
+func TestE2E_SpecializeFmtBinaryJSONPrunesSubgraph(t *testing.T) {
+	t.Parallel()
+	requireClang(t)
+
+	cases := []struct {
+		name      string
+		minRew    int
+		checkWarm bool
+		mainSrc   string
+	}{
+		{
+			name:      "fmt_binary",
+			minRew:    4,
+			checkWarm: true,
+			mainSrc: `package main
+
+import ("encoding/binary"; "fmt")
+
+func main() {
+	buf := make([]byte, 8)
+	binary.LittleEndian.PutUint64(buf, 0x0102030405060708)
+	fmt.Printf("hi=%d lo=%d ok=%t\n", binary.BigEndian.Uint32(buf[0:4]), binary.BigEndian.Uint32(buf[4:8]), true)
+}
+`,
+		},
+		{
+			name:   "json_marshal_unmarshal",
+			minRew: 2,
+			mainSrc: `package main
+
+import ("encoding/json"; "fmt")
+
+type Meta struct {
+	Note string ` + "`json:\"note,omitempty\"`" + `
+	Rev  uint32 ` + "`json:\"rev\"`" + `
+}
+type Item struct {
+	ID    int64    ` + "`json:\"id\"`" + `
+	Name  string   ` + "`json:\"name\"`" + `
+	Score float64  ` + "`json:\"score\"`" + `
+	Tags  []string ` + "`json:\"tags\"`" + `
+	OK    bool     ` + "`json:\"ok\"`" + `
+	Meta  Meta     ` + "`json:\"meta\"`" + `
+}
+
+func main() {
+	in := Item{ID: 42, Name: "a<b>&\"c\"", Score: 98.75, Tags: []string{"compiler", "goir", "coro", "gc"}, OK: true, Meta: Meta{Rev: 3}}
+	b, err := json.Marshal(&in)
+	if err != nil { panic(err) }
+	var out Item
+	if err := json.Unmarshal(b, &out); err != nil { panic(err) }
+	fmt.Printf("%s\nid=%d name=%s score=%.2f tags=%d ok=%t rev=%d note=%q\n",
+		string(b), out.ID, out.Name, out.Score, len(out.Tags), out.OK, out.Meta.Rev, out.Meta.Note)
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			modDir := t.TempDir()
+			writeTestFile(t, modDir, "go.mod", "module example.com/spec_"+tc.name+"\n\ngo 1.24\n")
+			writeTestFile(t, modDir, "main.go", tc.mainSrc)
+
+			want := runStockGoRunRaw(t, modDir)
+			cacheDir := ""
+			if tc.checkWarm {
+				cacheDir = filepath.Join(t.TempDir(), "cache")
+			}
+			opts := buildOpts{
+				Dir:      modDir,
+				Output:   filepath.Join(t.TempDir(), tc.name),
+				CacheDir: cacheDir,
+				Opt:      "-O2",
+				GC:       "precise",
+				Coro:     "stackless",
+				Verbose:  true,
+			}
+			binPath, coldStderr := llgoBuild(t, opts)
+			if rewrites := parseVerboseMetricInt(t, coldStderr, "spec_rewrites"); rewrites < tc.minRew {
+				t.Fatalf("%s: spec_rewrites = %d, want >= %d\n%s", tc.name, rewrites, tc.minRew, coldStderr)
+			}
+			if pruned := parseVerboseMetricInt(t, coldStderr, "spec_pruned"); pruned == 0 {
+				t.Fatalf("%s: expected stdlib subgraph pruning (spec_pruned > 0)\n%s", tc.name, coldStderr)
+			}
+			if got := runNativeBinaryRaw(t, binPath); !bytes.Equal(got, want) {
+				t.Fatalf("%s output mismatch vs stock Go:\ngot:\n%s\nwant:\n%s", tc.name, got, want)
+			}
+			if tc.checkWarm {
+				_, warmStderr := llgoBuild(t, opts)
+				if !strings.Contains(warmStderr, "plan_cache_hit=true") ||
+					parseVerboseMetricInt(t, warmStderr, "cgus_rebuilt") != 0 ||
+					!strings.Contains(warmStderr, "relinked=false") {
+					t.Fatalf("%s: warm rebuild expected cache hit, got:\n%s", tc.name, warmStderr)
+				}
+			}
+		})
+	}
 }

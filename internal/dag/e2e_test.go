@@ -3,7 +3,6 @@ package dag_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,16 +72,6 @@ func requireNativeToolchain(t *testing.T) (*target.Spec, *llvm.Backend) {
 	return spec, be
 }
 
-func clangSupportsTarget(clangPath, triple string) (bool, string) {
-	probe := exec.Command(clangPath, "-x", "ir", "-target", triple, "-c", "-o", os.DevNull, "-")
-	probe.Stdin = strings.NewReader(fmt.Sprintf("target triple = %q\ndefine void @f() { ret void }\n", triple))
-	out, err := probe.CombinedOutput()
-	if err != nil {
-		return false, strings.TrimSpace(string(out))
-	}
-	return true, ""
-}
-
 func newTestDriver(t *testing.T, be *llvm.Backend, cacheDir string) *dag.Driver {
 	t.Helper()
 	drv, err := dag.NewDriver(dag.DriverConfig{
@@ -93,6 +82,24 @@ func newTestDriver(t *testing.T, be *llvm.Backend, cacheDir string) *dag.Driver 
 	if err != nil {
 		t.Fatalf("dag.NewDriver: %v", err)
 	}
+	return drv
+}
+
+func newIRInspectDriver(t *testing.T) *dag.Driver {
+	t.Helper()
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	drv, err := dag.NewDriver(dag.DriverConfig{
+		Backend:  be,
+		CacheDir: sharedE2ECache(t),
+	})
+	if err != nil {
+		t.Fatalf("dag.NewDriver: %v", err)
+	}
+	t.Cleanup(func() { _ = drv.Close() })
 	return drv
 }
 
@@ -147,48 +154,6 @@ func runNativeBinary(t *testing.T, binPath string) string {
 		t.Fatalf("expected empty stdout for builtin println binary %s, got stdout=%q stderr=%q", binPath, stdout, stderr)
 	}
 	return stderr
-}
-
-func runNativeBinaryRaw(t *testing.T, binPath string) []byte {
-	t.Helper()
-	var stdout, stderr bytes.Buffer
-	err := testrun.RunWithETXTBSYRetry(context.Background(), func() error {
-		stdout.Reset()
-		stderr.Reset()
-		cmd := exec.Command(binPath)
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		return cmd.Run()
-	})
-	if err != nil {
-		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
-	}
-	if stderr.Len() != 0 {
-		t.Fatalf("expected empty stderr for stdout binary %s, got stderr=%q", binPath, stderr.String())
-	}
-	return stdout.Bytes()
-}
-
-func runStockGoRunRaw(t *testing.T, modDir string) []byte {
-	t.Helper()
-	cmd := exec.Command("go", "run", ".")
-	cmd.Dir = modDir
-	env := append(os.Environ(), "GOWORK=off")
-	if os.Getenv("CC") == "" {
-		if _, err := exec.LookPath("gcc"); err != nil {
-			if clang, cerr := exec.LookPath("clang"); cerr == nil {
-				env = append(env, "CGO_ENABLED=1", "CC="+clang)
-			}
-		}
-	}
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("stock `go run .` in %s failed: %v\nstdout:\n%s\nstderr:\n%s", modDir, err, stdout.String(), stderr.String())
-	}
-	return stdout.Bytes()
 }
 
 // TestE2E_LDFlagsX_ConsecutiveWarmBuilds builds a 3-package Go module

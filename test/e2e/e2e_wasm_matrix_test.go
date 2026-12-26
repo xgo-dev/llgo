@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -13,11 +13,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 )
 
 // TestE2E_EmbeddedWasmMatrix_WASIExecute compiles and links real wasip1/wasm
@@ -26,15 +21,11 @@ import (
 // them inside wasmtime asserting exact output.
 func TestE2E_EmbeddedWasmMatrix_WASIExecute(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	spec, err := target.Resolve("wasip1", "wasm", "")
-	if err != nil {
-		t.Fatalf("target.Resolve(wasip1/wasm): %v", err)
-	}
 
-	canWasmObj := probeClangForTriple(t, be, spec.EffectiveTriple())
+	clangPath, canWasmObj := probeClangForTriple(t, "wasm32-unknown-wasip1")
 	wasmLD, _ := exec.LookPath("wasm-ld")
 	wasmtime, _ := exec.LookPath("wasmtime")
+	wasiEnv := []string{"GOOS=wasip1", "GOARCH=wasm"}
 
 	cases := []struct {
 		name string
@@ -153,18 +144,23 @@ func main() {
 			writeTestFile(t, modDir, "go.mod", "module example.com/wasitest\n\ngo 1.24\n")
 			writeTestFile(t, modDir, "main.go", tc.src)
 
-			cfg := build.Config{
-				Dir: modDir, Target: spec, CRTMode: build.CRTNone, OptLevel: build.OptO2,
+			opts := buildOpts{
+				Dir: modDir,
+				Opt: "-O2",
+				Env: wasiEnv,
 			}
 
-			arts, _, err := drv.InspectPackages(context.Background(), cfg, canWasmObj, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(wasip1/%s): %v", tc.name, err)
-			}
-			mainArt := mainPkgArtifact(t, arts, "example.com/wasitest")
-			assertNoHostOSLeaksInIR(t, "wasip1/"+tc.name, mainArt.IR)
-			if !strings.Contains(mainArt.IR, `target triple = "wasm32-unknown-wasip1"`) {
+			irDump := llgoIR(t, opts)
+			mainIR := extractMainPackageIR(t, irDump, "example.com/wasitest")
+			assertNoHostOSLeaksInIR(t, "wasip1/"+tc.name, mainIR)
+			if !strings.Contains(mainIR, `target triple = "wasm32-unknown-wasip1"`) {
 				t.Fatalf("wasip1/%s IR missing wasm32-unknown-wasip1 triple", tc.name)
+			}
+			if canWasmObj {
+				obj := compileCrossIRToObject(t, clangPath, "wasm32-unknown-wasip1", "-O2", "", mainIR)
+				if len(obj) < 4 || string(obj[:4]) != "\x00asm" {
+					t.Fatalf("wasip1/%s object missing Wasm magic (%d bytes)", tc.name, len(obj))
+				}
 			}
 
 			if !canWasmObj || wasmLD == "" || wasmtime == "" {
@@ -172,10 +168,8 @@ func main() {
 			}
 
 			wasmPath := filepath.Join(modDir, tc.name+".wasm")
-			cfg.OutputPath = wasmPath
-			if _, _, err := drv.BuildWithMetrics(context.Background(), cfg, "."); err != nil {
-				t.Fatalf("BuildWithMetrics(wasip1/%s): %v", tc.name, err)
-			}
+			opts.Output = wasmPath
+			llgoBuild(t, opts)
 			wasmBytes, err := os.ReadFile(wasmPath)
 			if err != nil || len(wasmBytes) < 8 || string(wasmBytes[:4]) != "\x00asm" {
 				t.Fatalf("invalid .wasm artifact %s (%d bytes, err=%v)", wasmPath, len(wasmBytes), err)
@@ -202,13 +196,11 @@ func main() {
 
 // TestE2E_EmbeddedWasmMatrix_JSWasmAndMemory64 verifies js/wasm Emscripten
 // (j32 PtrSize=4) and Emscripten memory64 (j64 PtrSize=8) across full-pipeline
-// IR emission, clang Wasm object emission, wasm-ld linker planning, linked Wasm
-// table/memory limits inspection (whenever wasm-ld exists), and real Node.js
-// WebAssembly execution of exported functions when Node is also available.
+// IR emission, clang Wasm object emission, linked Wasm table/memory limits
+// inspection (whenever wasm-ld exists), and real Node.js WebAssembly execution
+// of exported functions when Node is also available.
 func TestE2E_EmbeddedWasmMatrix_JSWasmAndMemory64(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	targetsDir := filepath.Join("..", "..", "targets")
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/jswasm\n\ngo 1.24\n")
@@ -242,68 +234,43 @@ func main() {}
 	nodePath, _ := exec.LookPath("node")
 
 	cases := []struct {
-		name        string
-		board       string
-		wantTriple  string
-		wantDLPart  string
-		wantPtrSize int64
-		wantWasm64  bool
+		name       string
+		board      string
+		wantTriple string
+		wantDLPart string
+		wantWasm64 bool
 	}{
-		{"emscripten_j32", "emscripten", "wasm32-unknown-emscripten", "p:32:32", 4, false},
-		{"emscripten_memory64_j64", "emscripten-memory64", "wasm64-unknown-emscripten", "p:64:64", 8, true},
+		{"emscripten_j32", "emscripten", "wasm32-unknown-emscripten", "p:32:32", false},
+		{"emscripten_memory64_j64", "emscripten-memory64", "wasm64-unknown-emscripten", "p:64:64", true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			spec, err := target.ResolveWithTargetsDir("", "", tc.board, targetsDir)
-			if err != nil {
-				t.Fatalf("Resolve(%s): %v", tc.board, err)
-			}
-			if spec.PtrSize() != tc.wantPtrSize || spec.WordSize() != 8 {
-				t.Fatalf("%s ptr/word = %d/%d, want %d/8", tc.name, spec.PtrSize(), spec.WordSize(), tc.wantPtrSize)
-			}
-			spec.WasmInitialMemory = 2 << 20
-			spec.WasmMaxMemory = 16 << 20
-			spec.WasmStackSize = 65536
 
-			plan, err := linker.PlanLink(linker.Config{
-				Target: spec, Tools: &toolchain.NativeToolchain{Linker: "wasm-ld"},
-				Output: filepath.Join(t.TempDir(), tc.name+".wasm"), CRTMode: linker.CRTNone,
-				Inputs: []linker.Input{{Path: "main.o", Kind: linker.InputObject}},
+			irDump := llgoIR(t, buildOpts{
+				Dir:    modDir,
+				Target: tc.board,
+				Opt:    "-O2",
 			})
-			if err != nil {
-				t.Fatalf("PlanLink(%s): %v", tc.name, err)
-			}
-			if slices.Contains(plan.Args, "-mwasm64") != tc.wantWasm64 {
-				t.Fatalf("%s -mwasm64 mismatch: args=%v", tc.name, plan.Args)
-			}
-			for _, wantArg := range []string{"--gc-sections", "--initial-memory=2097152", "--max-memory=16777216", "stack-size=65536"} {
-				if !slices.Contains(plan.Args, wantArg) {
-					t.Fatalf("%s linker plan missing %q: %v", tc.name, wantArg, plan.Args)
-				}
-			}
-
-			canObj := probeClangForTriple(t, be, tc.wantTriple)
-			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir: modDir, Target: spec, CRTMode: build.CRTNone, OptLevel: build.OptO2,
-			}, canObj, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s): %v", tc.name, err)
-			}
-			mainArt := mainPkgArtifact(t, arts, "example.com/jswasm")
-			assertNoHostOSLeaksInIR(t, tc.name, mainArt.IR)
-			if !strings.Contains(mainArt.IR, fmt.Sprintf(`target triple = %q`, tc.wantTriple)) {
+			mainIR := extractMainPackageIR(t, irDump, "example.com/jswasm")
+			assertNoHostOSLeaksInIR(t, tc.name, mainIR)
+			if !strings.Contains(mainIR, fmt.Sprintf(`target triple = %q`, tc.wantTriple)) {
 				t.Fatalf("%s IR missing triple %q", tc.name, tc.wantTriple)
 			}
-			if !strings.Contains(mainArt.IR, tc.wantDLPart) {
+			if !strings.Contains(mainIR, tc.wantDLPart) {
 				t.Fatalf("%s IR missing data layout %q", tc.name, tc.wantDLPart)
 			}
-			if !strings.Contains(mainArt.IR, `"wasm-export-name"="word_width"`) {
+			if !strings.Contains(mainIR, `"wasm-export-name"="word_width"`) {
 				t.Fatalf("%s IR missing wasm-export-name", tc.name)
 			}
-			if canObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x00asm") {
-				t.Fatalf("%s object missing Wasm magic (%d bytes)", tc.name, len(mainArt.Object))
+
+			clangPath, canObj := probeClangForTriple(t, tc.wantTriple)
+			if canObj {
+				obj := compileCrossIRToObject(t, clangPath, tc.wantTriple, "-O2", "", mainIR)
+				if len(obj) < 4 || string(obj[:4]) != "\x00asm" {
+					t.Fatalf("%s object missing Wasm magic (%d bytes)", tc.name, len(obj))
+				}
 			}
 
 			// Link freestanding CShared Wasm reactor, verify Wasm table/memory limits,
@@ -312,13 +279,13 @@ func main() {}
 				return
 			}
 			wasmPath := filepath.Join(t.TempDir(), tc.name+".wasm")
-			_, _, err = drv.BuildWithMetrics(context.Background(), build.Config{
-				Dir: modDir, OutputPath: wasmPath, Target: spec,
-				Mode: build.ModeCShared, CRTMode: build.CRTNone, OptLevel: build.OptO2,
-			}, ".")
-			if err != nil {
-				t.Fatalf("BuildWithMetrics(%s reactor): %v", tc.name, err)
-			}
+			llgoBuild(t, buildOpts{
+				Dir:       modDir,
+				Output:    wasmPath,
+				Target:    tc.board,
+				BuildMode: "c-shared",
+				Opt:       "-O2",
+			})
 			wasmBytes, err := os.ReadFile(wasmPath)
 			if err != nil {
 				t.Fatalf("ReadFile(%s): %v", wasmPath, err)
@@ -394,14 +361,6 @@ WebAssembly.instantiate(bytes).then(({instance}) => {
 // optional clang object compilation.
 func TestE2E_EmbeddedWasmMatrix_WASIThreads(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	spec, err := target.Resolve("wasip1", "wasm", "")
-	if err != nil {
-		t.Fatalf("target.Resolve(wasip1/wasm): %v", err)
-	}
-	spec.Features = "+atomics,+bulk-memory,+mutable-globals"
-	spec.BuildTags = append(spec.BuildTags, "wasi_threads")
-	spec.Finalize()
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/wasithreads\n\ngo 1.24\n")
@@ -424,25 +383,28 @@ func main() {
 }
 `)
 
-	canObj := probeClangForTriple(t, be, spec.EffectiveTriple())
-	arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir: modDir, Target: spec, CRTMode: build.CRTNone, OptLevel: build.OptO2,
-	}, canObj, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(wasi_threads): %v", err)
-	}
-	mainArt := mainPkgArtifact(t, arts, "example.com/wasithreads")
-	if !strings.Contains(mainArt.IR, `target triple = "wasm32-unknown-wasip1"`) {
+	irDump := llgoIR(t, buildOpts{
+		Dir:      modDir,
+		Opt:      "-O2",
+		Features: "+atomics,+bulk-memory,+mutable-globals",
+		Tags:     "wasi_threads",
+		Env:      []string{"GOOS=wasip1", "GOARCH=wasm"},
+	})
+	mainIR := extractMainPackageIR(t, irDump, "example.com/wasithreads")
+	if !strings.Contains(mainIR, `target triple = "wasm32-unknown-wasip1"`) {
 		t.Fatalf("wasi_threads IR missing wasm32-unknown-wasip1 triple")
 	}
-	if !strings.Contains(mainArt.IR, `"target-features"="+atomics,+bulk-memory,+mutable-globals"`) {
-		t.Fatalf("wasi_threads IR missing target-features:\n%s", mainArt.IR)
+	if !strings.Contains(mainIR, `"target-features"="+atomics,+bulk-memory,+mutable-globals"`) {
+		t.Fatalf("wasi_threads IR missing target-features:\n%s", mainIR)
 	}
-	if strings.Contains(mainArt.IR, "thread_local") {
+	if strings.Contains(mainIR, "thread_local") {
 		t.Fatalf("wasi_threads IR unexpectedly emitted native ELF/Mach-O thread_local")
 	}
-	if canObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x00asm") {
-		t.Fatalf("wasi_threads object missing Wasm magic (%d bytes)", len(mainArt.Object))
+	if clangPath, ok := probeClangForTriple(t, "wasm32-unknown-wasip1"); ok {
+		obj := compileCrossIRToObject(t, clangPath, "wasm32-unknown-wasip1", "-O2", "", mainIR)
+		if len(obj) < 4 || string(obj[:4]) != "\x00asm" {
+			t.Fatalf("wasi_threads object missing Wasm magic (%d bytes)", len(obj))
+		}
 	}
 }
 
@@ -522,6 +484,7 @@ func wasmTable0AndMem0Flags(wasmBytes []byte) (tableFlags, memFlags byte, hasTab
 }
 
 func TestWasmTable0AndMem0FlagsAndProbe(t *testing.T) {
+	t.Parallel()
 	tableFlags, memFlags, hasTable, hasMem, err := wasmTable0AndMem0Flags(wasmTable64ProbeBytes)
 	if err != nil {
 		t.Fatalf("wasmTable0AndMem0Flags(probe): %v", err)

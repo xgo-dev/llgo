@@ -6,16 +6,57 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+const (
+	etxtbsyMaxAttempts = 8
+	etxtbsyBaseBackoff = 2 * time.Millisecond
+)
+
+func runWithETXTBSYRetry(ctx context.Context, fn func() error) error {
+	backoff := etxtbsyBaseBackoff
+	var err error
+	for attempt := 0; attempt < etxtbsyMaxAttempts; attempt++ {
+		err = fn()
+		if err == nil {
+			return nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) || !isETXTBSY(err) {
+			return err
+		}
+		if attempt == etxtbsyMaxAttempts-1 {
+			break
+		}
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return errors.Join(err, cerr)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return errors.Join(err, ctx.Err())
+			case <-timer.C:
+			}
+		} else {
+			time.Sleep(backoff)
+		}
+		backoff *= 2
+	}
+	return err
+}
 
 var (
 	llgoOnce         sync.Once
@@ -180,6 +221,16 @@ func requireClangAnyHost(t *testing.T) string {
 	return clangPath
 }
 
+func clangSupportsTarget(clangPath, triple string) (bool, string) {
+	probe := exec.Command(clangPath, "-x", "ir", "-target", triple, "-c", "-o", os.DevNull, "-")
+	probe.Stdin = strings.NewReader(fmt.Sprintf("target triple = %q\ndefine void @f() { ret void }\n", triple))
+	out, err := probe.CombinedOutput()
+	if err != nil {
+		return false, strings.TrimSpace(string(out))
+	}
+	return true, ""
+}
+
 func writeTestFile(t *testing.T, root, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -202,10 +253,18 @@ type buildOpts struct {
 	BuildMode    string
 	Target       string
 	Triple       string
+	Features     string
+	Tags         string
 	LinkerScript string
+	PCLNTab      string
 	LDFlags      []string
+	RawLDFlags   []string
+	TrimPath     bool
 	DebugInfo    bool
+	ASan         bool
+	Race         bool
 	Verbose      bool
+	Jobs         int
 	Env          []string
 	Patterns     []string
 }
@@ -243,17 +302,41 @@ func (o buildOpts) commonArgs(t *testing.T, subcmd string) []string {
 	if o.Triple != "" {
 		args = append(args, "-triple="+o.Triple)
 	}
+	if o.Features != "" {
+		args = append(args, "-features="+o.Features)
+	}
+	if o.Tags != "" {
+		args = append(args, "-tags="+o.Tags)
+	}
 	if o.LinkerScript != "" {
 		args = append(args, "-T="+o.LinkerScript)
+	}
+	if o.PCLNTab != "" {
+		args = append(args, "-pclntab="+o.PCLNTab)
+	}
+	if o.TrimPath {
+		args = append(args, "-trimpath")
 	}
 	if o.DebugInfo {
 		args = append(args, "-g")
 	}
+	if o.ASan {
+		args = append(args, "-asan")
+	}
+	if o.Race {
+		args = append(args, "-race")
+	}
 	if o.Verbose {
 		args = append(args, "-v")
 	}
+	if o.Jobs > 0 {
+		args = append(args, "-j="+strconv.Itoa(o.Jobs))
+	}
 	for _, lf := range o.LDFlags {
 		args = append(args, "-ldflags="+quoteLDFlagToken(lf))
+	}
+	for _, lf := range o.RawLDFlags {
+		args = append(args, "-ldflags="+lf)
 	}
 	if len(o.Patterns) > 0 {
 		args = append(args, o.Patterns...)
@@ -284,17 +367,23 @@ func buildLLGOEnv(extra []string) []string {
 
 func runLLGOCommand(t *testing.T, dir string, extraEnv []string, args ...string) (string, string, error) {
 	t.Helper()
-	cmd := exec.Command(llgoBin(t), args...)
-	cmd.Dir = dir
-	cmd.Env = buildLLGOEnv(extraEnv)
+	bin := llgoBin(t)
+	env := buildLLGOEnv(extraEnv)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := runWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
 	return stdout.String(), stderr.String(), err
 }
 
-func llgoBuild(t *testing.T, opts buildOpts) (string, string) {
+func llgoBuildErr(t *testing.T, opts buildOpts) (string, string, error) {
 	t.Helper()
 	if opts.Output == "" {
 		opts.Output = filepath.Join(t.TempDir(), "e2e-app")
@@ -305,17 +394,31 @@ func llgoBuild(t *testing.T, opts buildOpts) (string, string) {
 	args := opts.commonArgs(t, "build")
 	stdout, stderr, err := runLLGOCommand(t, opts.Dir, opts.Env, args...)
 	if err != nil {
-		t.Fatalf("llgo %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, stdout, stderr)
+		return opts.Output, stdout + stderr, err
 	}
-	return opts.Output, stderr
+	return opts.Output, stderr, nil
+}
+
+func llgoBuild(t *testing.T, opts buildOpts) (string, string) {
+	t.Helper()
+	outPath, output, err := llgoBuildErr(t, opts)
+	if err != nil {
+		t.Fatalf("llgo build failed: %v\noutput:\n%s", err, output)
+	}
+	return outPath, output
+}
+
+func llgoIRErr(t *testing.T, opts buildOpts) (string, string, error) {
+	t.Helper()
+	args := opts.commonArgs(t, "ir")
+	return runLLGOCommand(t, opts.Dir, opts.Env, args...)
 }
 
 func llgoIR(t *testing.T, opts buildOpts) string {
 	t.Helper()
-	args := opts.commonArgs(t, "ir")
-	stdout, stderr, err := runLLGOCommand(t, opts.Dir, opts.Env, args...)
+	stdout, stderr, err := llgoIRErr(t, opts)
 	if err != nil {
-		t.Fatalf("llgo %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, stdout, stderr)
+		t.Fatalf("llgo ir failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
 	if opts.Output != "" {
 		outPath := opts.Output
@@ -354,13 +457,33 @@ func buildAndCompareWithGo(t *testing.T, opts buildOpts) {
 	}
 }
 
+func runBuiltBinaryCombinedOutput(ctx context.Context, binPath string, extraEnv ...string) ([]byte, error) {
+	var out bytes.Buffer
+	err := runWithETXTBSYRetry(ctx, func() error {
+		out.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		return cmd.Run()
+	})
+	return out.Bytes(), err
+}
+
 func runNativeBinaryStreams(t *testing.T, binPath string) (string, string) {
 	t.Helper()
-	cmd := exec.Command(binPath)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(binPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
 	}
 	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
@@ -377,11 +500,16 @@ func runNativeBinary(t *testing.T, binPath string) string {
 
 func runNativeBinaryRaw(t *testing.T, binPath string) []byte {
 	t.Helper()
-	cmd := exec.Command(binPath)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(binPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
 	}
 	if stderr.Len() != 0 {
@@ -394,14 +522,19 @@ func runNativeBinaryWithEnv(t *testing.T, binPath string, extraEnv []string, tim
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
 	}
 	if stderr.Len() != 0 {
@@ -434,11 +567,16 @@ func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 
 func runCommandOutput(t *testing.T, name string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(name, args...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(context.Background(), func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.Command(name, args...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("command %s %v failed: %v\nstdout:\n%s\nstderr:\n%s",
 			name, args, err, stdout.String(), stderr.String())
 	}
