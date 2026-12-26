@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
 )
 
 func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byte {
@@ -41,7 +39,7 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 }
 
 // TestE2E_Multicore_MCacheTLABAndUnlockedScavengeStress compiles and executes a
-// GOMAXPROCS=4 stress workload covering:
+// GOMAXPROCS=4 stress workload across 3 isolated subprocess runs covering:
 //  1. Concurrent small (16B..4096B) and large (64KiB..256KiB) scan & noscan
 //     allocations across 8 goroutines under continuous STW GC cycles, verifying
 //     zero-initialization of freshly allocated slots and full live-graph
@@ -53,8 +51,7 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 //     on GC #1, ages down further by GC #3, and debug.FreeOSMemory drops idle
 //     spans cleanly without disturbing live objects).
 func TestE2E_Multicore_MCacheTLABAndUnlockedScavengeStress(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/mcachestress\n\ngo 1.24\n")
@@ -201,7 +198,6 @@ func runConcurrentAllocAndWorkerChurn() uint64 {
 						if len(ms.buf) == 0 || ms.buf[0] != byte(id) || ms.buf[len(ms.buf)-1] != byte(ss.seq) {
 							panic("live noscan buffer corrupted under concurrent mcache/STW")
 						}
-						// Trim deep chain so working set stays bounded.
 						if ss.next != nil && ss.next.next != nil {
 							ss.next.next = nil
 						}
@@ -317,17 +313,13 @@ func main() {
 }
 `)
 
-	binPath := filepath.Join(t.TempDir(), "mcachestress")
-	if _, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("llgo build mcachestress: %v", err)
-	}
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "mcachestress"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 
 	for run := 0; run < 3; run++ {
 		out := strings.TrimSpace(string(runMulticoreBinaryWithEnv(t, binPath, "GOMAXPROCS=4")))

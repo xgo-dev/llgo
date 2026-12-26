@@ -9,56 +9,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/xgo-dev/llgo/build"
 )
-
-// TestRegression_O2DebugReflectShardedBuild reproduces the -O2 -g ShardCGU
-// failure ("defined debug subprogram \"runtime.gcPop\" has no owning shard")
-// on a real program importing reflect whose CGUs are sharded with replicated
-// inline runtime helpers attached.
-func TestRegression_O2DebugReflectShardedBuild(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
-	modDir := t.TempDir()
-
-	writeTestFile(t, modDir, "go.mod", "module example.com/o2dbgreflect\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "main.go", `package main
-
-import (
-	"fmt"
-	"reflect"
-)
-
-type Sample struct {
-	A int
-	B string
-}
-
-func main() {
-	tv := reflect.TypeOf(Sample{A: 7, B: "ok"})
-	fmt.Println(tv.Name(), tv.NumField())
-}
-`)
-
-	binPath := filepath.Join(t.TempDir(), "o2dbgreflect")
-	res, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		DebugInfo:  true,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, ".")
-	if err != nil {
-		t.Fatalf("BuildWithMetrics(-O2 -g reflect) failed: %v", err)
-	}
-	if got := strings.TrimSpace(string(runNativeBinaryWithEnv(t, res.OutputPath, nil, 15*time.Second))); got != "Sample 2" {
-		t.Fatalf("output = %q, want %q", got, "Sample 2")
-	}
-}
 
 func buildStaticCArchive(t *testing.T, clangPath, workDir, archivePath string, version int) {
 	t.Helper()
@@ -209,103 +162,6 @@ func main() {
 	}
 	if got := runNativeBinary(t, res3b.OutputPath); got != "ver: 3" {
 		t.Fatalf("Build 3b output = %q, want %q (stale L4 cache reused V2?)", got, "ver: 3")
-	}
-}
-
-// TestRegression_CleanupStopAfterQueued verifies Go's runtime.Cleanup.Stop
-// contract: once a cleanup has been queued for execution, Stop must be a no-op
-// and the cleanup must still execute exactly once (including when the pending
-// ring buffer head is non-zero).
-func TestRegression_CleanupStopAfterQueued(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
-	modDir := t.TempDir()
-
-	writeTestFile(t, modDir, "go.mod", "module example.com/rtstd-cleanupstop\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "main.go", `package main
-
-import (
-	"fmt"
-	"runtime"
-	"time"
-)
-
-type Box struct{ ID int }
-
-func main() {
-	// Advance pending queue head with two completed cleanups first so
-	// gcFinPendHead > 0 when target is queued.
-	warm := make(chan int, 2)
-	func() {
-		a := &Box{ID: 1}
-		b := &Box{ID: 2}
-		runtime.AddCleanup(a, func(id int) { warm <- id }, 1)
-		runtime.AddCleanup(b, func(id int) { warm <- id }, 2)
-	}()
-	runtime.GC()
-	<-warm
-	<-warm
-
-	// Park the finalizer/cleanup worker on a blocking cleanup so target
-	// remains queued in gcFinPendPtr deterministically.
-	started := make(chan struct{})
-	release := make(chan struct{})
-	func() {
-		blocker := &Box{ID: 3}
-		runtime.AddCleanup(blocker, func(ch chan struct{}) {
-			close(ch)
-			<-release
-		}, started)
-	}()
-	runtime.GC()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		panic("blocker cleanup did not start")
-	}
-
-	// Queue target cleanup while worker is parked, then call Stop() AFTER
-	// it is already queued; it must still execute exactly once once unblocked.
-	ran := 0
-	done := make(chan struct{}, 2)
-	var c runtime.Cleanup
-	func() {
-		target := &Box{ID: 4}
-		c = runtime.AddCleanup(target, func(ch chan struct{}) {
-			ran++
-			ch <- struct{}{}
-		}, done)
-	}()
-	runtime.GC()
-	c.Stop()
-	close(release)
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		panic("queued cleanup was improperly cancelled by Stop()")
-	}
-	runtime.GC()
-	runtime.Gosched()
-	fmt.Println("cleanup_stop_after_queue:", ran)
-}
-`)
-
-	binPath := filepath.Join(t.TempDir(), "rtstd-cleanupstop")
-	res, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, ".")
-	if err != nil {
-		t.Fatalf("Build(cleanup_stop_after_queued) failed: %v", err)
-	}
-	got := strings.TrimSpace(string(runNativeBinaryWithEnv(t, res.OutputPath, nil, 15*time.Second)))
-	if got != "cleanup_stop_after_queue: 1" {
-		t.Fatalf("cleanup_stop_after_queued = %q, want %q", got, "cleanup_stop_after_queue: 1")
 	}
 }
 

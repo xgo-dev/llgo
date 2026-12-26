@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -8,15 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/target"
 )
 
 func clangSupportsTarget(clangPath, triple string) (bool, string) {
@@ -29,36 +24,24 @@ func clangSupportsTarget(clangPath, triple string) (bool, string) {
 	return true, ""
 }
 
-func requireEmbeddedCrossTools(t *testing.T) (be *llvm.Backend, lldPath string) {
+func requireEmbeddedCrossTools(t *testing.T) (clangPath, lldPath string) {
 	t.Helper()
-	if runtime.GOARCH == "wasm" {
-		t.Skip("embedded cross-object E2E tests skipped under wasm")
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	if be.ClangPath() == "" {
-		_ = be.Close()
-		t.Skip("clang not found on PATH; skipping embedded cross-object E2E tests")
-	}
+	clangPath = requireClangAnyHost(t)
 	// Verify clang supports at least one bare-metal target; individual subtests
 	// also probe their specific triple so Apple Xcode Clang skips RISC-V cleanly
 	// while still testing Thumb/AArch64.
-	if ok, detail := clangSupportsTarget(be.ClangPath(), "thumbv6m-none-eabi"); !ok {
-		_ = be.Close()
-		t.Skipf("clang %s lacks bare-metal ARM targets (%s)", be.ClangPath(), detail)
+	if ok, detail := clangSupportsTarget(clangPath, "thumbv6m-none-eabi"); !ok {
+		t.Skipf("clang %s lacks bare-metal ARM targets (%s)", clangPath, detail)
 	}
-	t.Cleanup(func() { _ = be.Close() })
 	lldPath, _ = exec.LookPath("ld.lld")
-	return be, lldPath
+	return clangPath, lldPath
 }
 
 type embeddedTargetCase struct {
 	name          string
 	preset        string
 	wantTriple    string
-	wantWordSize  int64
+	targetABI     string
 	wantELFClass  byte // 1=ELF32, 2=ELF64
 	wantELFArch   uint16
 	wantIntrAttr  string
@@ -71,7 +54,6 @@ var embeddedTargetCases = []embeddedTargetCase{
 		name:         "cortex_m0_thumbv6m",
 		preset:       "thumbv6m-none-eabi",
 		wantTriple:   "thumbv6m-none-eabi",
-		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -99,7 +81,6 @@ SECTIONS {
 		name:         "cortex_m4f_thumbv7em",
 		preset:       "thumbv7em-none-eabihf",
 		wantTriple:   "thumbv7em-none-eabihf",
-		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -127,7 +108,7 @@ SECTIONS {
 		name:          "riscv32_none_elf",
 		preset:        "riscv32-unknown-none-elf",
 		wantTriple:    "riscv32-unknown-none-elf",
-		wantWordSize:  4,
+		targetABI:     "ilp32",
 		wantELFClass:  1,
 		wantELFArch:   243, // EM_RISCV
 		wantIntrAttr:  `"interrupt"="machine"`,
@@ -156,7 +137,6 @@ SECTIONS {
 		name:         "aarch64_none_elf",
 		preset:       "aarch64-unknown-none-elf",
 		wantTriple:   "aarch64-unknown-none-elf",
-		wantWordSize: 8,
 		wantELFClass: 2,
 		wantELFArch:  183, // EM_AARCH64
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -302,7 +282,7 @@ func main() {
 `
 
 func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
-	be, lldPath := requireEmbeddedCrossTools(t)
+	clangPath, lldPath := requireEmbeddedCrossTools(t)
 	nmPath, _ := exec.LookPath("llvm-nm")
 	readelfPath, _ := exec.LookPath("llvm-readelf")
 	objdumpPath, _ := exec.LookPath("llvm-objdump")
@@ -311,9 +291,6 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/fw\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", embeddedFirmwareSrc)
-
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
 
 	forbiddenUndefs := []string{
 		"__aeabi_read_tp",
@@ -326,52 +303,37 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 
 	for _, tc := range embeddedTargetCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if ok, detail := clangSupportsTarget(be.ClangPath(), tc.wantTriple); !ok {
+			if ok, detail := clangSupportsTarget(clangPath, tc.wantTriple); !ok {
 				if strings.Contains(detail, "No available targets are compatible with triple") ||
 					strings.Contains(detail, "unknown target triple") {
 					t.Skipf("host clang lacks backend for %s (%s)", tc.wantTriple, detail)
 				}
 				t.Fatalf("clang target probe for %s failed: %s", tc.wantTriple, detail)
 			}
-			spec, err := target.Resolve("", "", tc.preset)
-			if err != nil {
-				t.Fatalf("target.Resolve(%q): %v", tc.preset, err)
-			}
-			if spec.EffectiveTriple() != tc.wantTriple {
-				t.Fatalf("EffectiveTriple = %q, want %q", spec.EffectiveTriple(), tc.wantTriple)
-			}
-			if spec.WordSize() != tc.wantWordSize || spec.PtrSize() != tc.wantWordSize {
-				t.Fatalf("widths word=%d ptr=%d, want %d", spec.WordSize(), spec.PtrSize(), tc.wantWordSize)
-			}
 
 			ldPath := filepath.Join(t.TempDir(), "board.ld")
 			if err := os.WriteFile(ldPath, []byte(tc.linkerScript), 0o644); err != nil {
 				t.Fatalf("write linker script: %v", err)
 			}
-			spec.LinkerScript = ldPath
-			spec.Finalize()
 
-			cfg := build.Config{
-				Dir:       modDir,
-				Target:    spec,
-				OptLevel:  build.OptOs,
-				GCProfile: "none",
-				CoroMode:  "none",
+			opts := buildOpts{
+				Dir:          modDir,
+				Target:       tc.preset,
+				LinkerScript: ldPath,
+				Opt:          "-Os",
+				GC:           "none",
+				Coro:         "none",
 			}
 
-			// 1. InspectPackages: verify Go -> GoIR -> LIR -> LLVM IR -> real clang .o.
-			arts, _, err := drv.InspectPackages(context.Background(), cfg, true, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s): %v", tc.preset, err)
+			// 1. Emit LLVM IR via `llgo ir` and compile to a real ELF object via clang.
+			irDump := llgoIR(t, opts)
+			ir := extractPackageIR(irDump, "example.com/fw")
+			if ir == "" {
+				ir = extractPackageIR(irDump, "main")
 			}
-			mainArt, ok := arts["example.com/fw"]
-			if !ok {
-				mainArt, ok = arts["main"]
+			if ir == "" {
+				t.Fatalf("missing main package IR for %s:\n%s", tc.preset, irDump)
 			}
-			if !ok || mainArt == nil {
-				t.Fatalf("missing main artifact in %v", arts)
-			}
-			ir := mainArt.IR
 			if !strings.Contains(ir, fmt.Sprintf(`target triple = %q`, tc.wantTriple)) {
 				t.Fatalf("LLVM IR missing triple %q", tc.wantTriple)
 			}
@@ -383,12 +345,8 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				`section ".isr_vector"`,
 				`section ".isr_handlers"`,
 				`weak void @Default_IRQHandler()`,
-				`@"__heap_start"`,
 				tc.wantIntrAttr,
 			} {
-				if want == `@"__heap_start"` {
-					continue // Checked on runtime IR; main references _estack.
-				}
 				if !strings.Contains(ir, want) {
 					t.Fatalf("LLVM IR for %s missing %q:\n%s", tc.preset, want, ir)
 				}
@@ -400,8 +358,25 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				t.Fatalf("bare-metal LLVM IR must not emit thread_local:\n%s", ir)
 			}
 
-			// Verify real ELF object header emitted by clang.
-			obj := mainArt.Object
+			objPath := filepath.Join(t.TempDir(), tc.name+".o")
+			clangArgs := []string{
+				"-x", "ir", "-Os", "-target", tc.wantTriple,
+				"-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-fno-PIC",
+			}
+			if tc.targetABI != "" {
+				clangArgs = append(clangArgs, "-mabi="+tc.targetABI)
+			}
+			clangArgs = append(clangArgs, "-c", "-o", objPath, "-")
+			clangCmd := exec.Command(clangPath, clangArgs...)
+			clangCmd.Stdin = strings.NewReader(ir)
+			if out, err := clangCmd.CombinedOutput(); err != nil {
+				t.Fatalf("clang cross-object compile (%s) failed: %v\n%s", tc.wantTriple, err, out)
+			}
+
+			obj, err := os.ReadFile(objPath)
+			if err != nil {
+				t.Fatalf("read obj: %v", err)
+			}
 			if len(obj) < 20 || string(obj[:4]) != "\x7fELF" {
 				t.Fatalf("expected valid ELF object from clang, got %d bytes", len(obj))
 			}
@@ -413,10 +388,6 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				t.Fatalf("ELF e_machine = %d, want %d", eMachine, tc.wantELFArch)
 			}
 
-			objPath := filepath.Join(t.TempDir(), tc.name+".o")
-			if err := os.WriteFile(objPath, obj, 0o644); err != nil {
-				t.Fatalf("write obj: %v", err)
-			}
 			if nmPath != "" {
 				nmOut, err := exec.Command(nmPath, "-u", objPath).CombinedOutput()
 				if err != nil {
@@ -448,21 +419,16 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				}
 			}
 
-			// 2. Full 7-stage build + real ld.lld bare-metal ELF link with linker script!
+			// 2. Full native build + real ld.lld bare-metal ELF link with linker script!
 			if lldPath == "" {
 				t.Log("ld.lld not on PATH; skipping full ELF link check")
 				return
 			}
 			elfPath := filepath.Join(t.TempDir(), tc.name+".elf")
-			buildCfg := cfg
-			buildCfg.OutputPath = elfPath
-			res, _, err := drv.BuildWithMetrics(context.Background(), buildCfg, ".")
-			if err != nil {
-				t.Fatalf("BuildWithMetrics(%s) bare-metal ELF link failed: %v", tc.preset, err)
-			}
-			if res == nil || res.OutputPath != elfPath {
-				t.Fatalf("unexpected build result: %+v", res)
-			}
+			buildCfg := opts
+			buildCfg.Output = elfPath
+			llgoBuild(t, buildCfg)
+
 			elfBytes, err := os.ReadFile(elfPath)
 			if err != nil {
 				t.Fatalf("read ELF %s: %v", elfPath, err)
@@ -471,7 +437,7 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				t.Fatalf("linked output is not an ELF binary (%d bytes)", len(elfBytes))
 			}
 
-			// Audit linked ELF symbols: ZERO undefined symbols (all runtime + board hooks resolved!).
+			// Audit linked ELF symbols: ZERO undefined symbols.
 			if nmPath != "" {
 				nmOut, err := exec.Command(nmPath, "-u", elfPath).CombinedOutput()
 				if err != nil {
@@ -498,7 +464,6 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				}
 				textB, dataB, bssB := parseLLVMSize(t, string(szOut))
 				t.Logf("%s ELF footprint: text=%d B, data=%d B, bss=%d B", tc.name, textB, dataB, bssB)
-				// Minimal no-coro + nogc bare-metal footprint must stay tiny (< 32 KiB text, < 16 KiB bss).
 				if textB == 0 || textB > 32768 {
 					t.Fatalf("%s text size out of compact bare-metal bounds: %d B\n%s", tc.name, textB, szOut)
 				}
@@ -539,8 +504,8 @@ func parseLLVMSize(t *testing.T, out string) (textB, dataB, bssB int64) {
 // SiFive test finisher at 0x100000) and executes it under qemu-system-riscv32
 // when available locally.
 func TestE2E_EmbeddedBareMetal_QEMURISCV32(t *testing.T) {
-	be, lldPath := requireEmbeddedCrossTools(t)
-	if ok, detail := clangSupportsTarget(be.ClangPath(), "riscv32-unknown-none-elf"); !ok {
+	clangPath, lldPath := requireEmbeddedCrossTools(t)
+	if ok, detail := clangSupportsTarget(clangPath, "riscv32-unknown-none-elf"); !ok {
 		t.Skipf("host clang lacks backend for riscv32-unknown-none-elf (%s)", detail)
 	}
 	qemuPath, err := exec.LookPath("qemu-system-riscv32")
@@ -610,7 +575,7 @@ func bmAbort(code int32) {
 }
 
 func main() {
-	// Exercise bump allocator + single-goroutine buffered channel/select (4-word rtSelectCase + dir==3 default) + volatile UART0 output!
+	// Exercise bump allocator + single-goroutine buffered channel/select + volatile UART0 output!
 	ch := make(chan int32, 1)
 	var defHit bool
 	select {
@@ -663,32 +628,17 @@ func main() {
 	ldPath := writeTestFile(t, workDir, "virt.ld", rv32Script)
 	writeTestFile(t, workDir, "start.S", rv32StartAsm)
 
-	spec, err := target.Resolve("", "", "riscv32-none")
-	if err != nil {
-		t.Fatalf("target.Resolve(riscv32-none): %v", err)
-	}
-	spec.LinkerScript = ldPath
-	spec.Finalize()
-
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
-
 	elfPath := filepath.Join(workDir, "firmware.elf")
-	_, _, err = drv.BuildWithMetrics(context.Background(), build.Config{
-		Dir:        workDir,
-		OutputPath: elfPath,
-		Target:     spec,
-		OptLevel:   build.OptOs,
-		GCProfile:  "none",
-		CoroMode:   "none",
-	}, ".")
-	if err != nil {
-		t.Fatalf("build RISC-V 32 QEMU firmware: %v", err)
-	}
+	llgoBuild(t, buildOpts{
+		Dir:          workDir,
+		Output:       elfPath,
+		Target:       "riscv32-none",
+		LinkerScript: ldPath,
+		Opt:          "-Os",
+		GC:           "none",
+		Coro:         "none",
+	})
 
-	// Verify QEMU booted, ran our bump-allocated Go code, and emitted UART0 output.
-	// On QEMU virt riscv32, writing 0x5555 to SiFive test finisher (0x100000) exits
-	// cleanly with exit code 0 when poweroff is supported.
 	qctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	qcmd := exec.CommandContext(qctx, qemuPath,

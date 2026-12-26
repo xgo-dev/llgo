@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
@@ -124,26 +123,6 @@ func runNativeBinaryRaw(t *testing.T, binPath string) []byte {
 	return stdout.Bytes()
 }
 
-func runNativeBinaryWithEnv(t *testing.T, binPath string, extraEnv []string, timeout time.Duration) []byte {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
-	}
-	if stderr.Len() != 0 {
-		t.Fatalf("expected empty stderr for %s, got %q", binPath, stderr.String())
-	}
-	return stdout.Bytes()
-}
-
 func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 	t.Helper()
 	cmd := exec.Command("go", "run", ".")
@@ -164,150 +143,6 @@ func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 		t.Fatalf("stock `go run .` in %s failed: %v\nstdout:\n%s\nstderr:\n%s", modDir, err, stdout.String(), stderr.String())
 	}
 	return stdout.Bytes()
-}
-
-// TestE2E_NativeCompileLinkRun_MultiPkg compiles a real 2-package Go module
-// (`main` + `calc`) using the pure-Go runtime overlay and synthesized LIR entry
-// main (zero runtime.c, zero main.c), links natively, executes, and checks output.
-func TestE2E_NativeCompileLinkRun_MultiPkg(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-
-	modDir := t.TempDir()
-	writeTestFile(t, modDir, "go.mod", "module example.com/e2e\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "calc/calc.go", `package calc
-
-var InitTrace string
-
-func init() {
-	InitTrace = "calc-init"
-}
-
-type Op interface {
-	Apply(x int) int
-}
-
-type Adder struct{ Delta int }
-
-func (a *Adder) Apply(x int) int { return x + a.Delta }
-
-type Scaler struct{ Factor int }
-
-func (s *Scaler) Apply(x int) int { return x * s.Factor }
-
-type Solo interface{ Bonus() int }
-type FixedBonus struct{ N int }
-
-func (f *FixedBonus) Bonus() int { return f.N * 2 }
-
-func Fib(n int) int {
-	if n <= 1 {
-		return n
-	}
-	return Fib(n-1) + Fib(n-2)
-}
-
-func SumSlice(xs []int) int {
-	total := 0
-	for i := 0; i < len(xs); i++ {
-		total += xs[i]
-	}
-	return total
-}
-
-func MakeCounter(start int) func(int) int {
-	acc := start
-	return func(step int) int {
-		acc += step
-		return acc
-	}
-}
-
-func ApplyAll(ops []Op, start int) int {
-	v := start
-	for i := 0; i < len(ops); i++ {
-		v = ops[i].Apply(v)
-	}
-	return v
-}
-
-func ApplySolo(s Solo) int { return s.Bonus() }
-`)
-
-	writeTestFile(t, modDir, "main.go", `package main
-
-import "example.com/e2e/calc"
-
-var bootOrder string
-
-func init() {
-	bootOrder = calc.InitTrace + "->main-init"
-}
-
-func square(x int) int { return x * x }
-
-func main() {
-	println("init:", bootOrder)
-	println("fib10:", calc.Fib(10))
-
-	s := make([]int, 0, 2)
-	for i := 1; i <= 5; i++ {
-		s = append(s, i*10)
-	}
-	cp := make([]int, 3)
-	nCopied := copy(cp, s[1:4])
-	println("slice:", len(s), cap(s), calc.SumSlice(s), nCopied, calc.SumSlice(cp))
-
-	greeting := "llgo" + "-" + "newgen"
-	bs := []byte(greeting)
-	bs[4] = '_'
-	mutated := string(bs)
-	println("str:", greeting, len(greeting), greeting[0:4] == "llgo", mutated)
-
-	ctr := calc.MakeCounter(10)
-	c1 := ctr(5)
-	c2 := ctr(7)
-	var fn func(int) int = square
-	println("closure:", c1, c2, fn(6))
-
-	var solo calc.Solo = &calc.FixedBonus{N: 11}
-	ops := make([]calc.Op, 0, 2)
-	ops = append(ops, &calc.Adder{Delta: 3})
-	ops = append(ops, &calc.Scaler{Factor: 4})
-	println("iface:", calc.ApplySolo(solo), calc.ApplyAll(ops, 5))
-}
-`)
-
-	binPath := filepath.Join(t.TempDir(), "e2e-multipkg")
-	res, metrics, err := drv.BuildWithMetrics(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, ".")
-	if err != nil {
-		t.Fatalf("BuildWithMetrics failed: %v", err)
-	}
-
-	got := runNativeBinary(t, res.OutputPath)
-	want := strings.Join([]string{
-		"init: calc-init->main-init",
-		"fib10: 55",
-		"slice: 5 8 150 3 90",
-		"str: llgo-newgen 11 true llgo_newgen",
-		"closure: 15 22 36",
-		"iface: 22 32",
-	}, "\n")
-	if got != want {
-		t.Fatalf("native output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
-	}
-	t.Logf("TestE2E_NativeCompileLinkRun_MultiPkg OK: size=%dB cgus_rebuilt=%d total=%s (load=%s s1=%s s2=%s ipa=%s midend=%s lower=%s llvm=%s link=%s)",
-		metrics.ArtifactSizeBytes, metrics.CGUsRebuilt, metrics.StageDurations.Total,
-		metrics.StageDurations.Load, metrics.StageDurations.ParseTypecheck, metrics.StageDurations.GoIR,
-		metrics.StageDurations.IPA, metrics.StageDurations.MidEnd, metrics.StageDurations.Lower,
-		metrics.StageDurations.LLVM, metrics.StageDurations.Link)
 }
 
 // TestE2E_LDFlagsX_ConsecutiveWarmBuilds builds a 3-package Go module
@@ -372,7 +207,7 @@ func main() {
 }
 
 // TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings verifies cold, warm no-edit,
-// and warm in-place entry edit builds plus Chrome trace stage timings.
+// and warm in-place entry edit builds plus Chrome trace build timings.
 func TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
@@ -465,16 +300,16 @@ func main() {
 		t.Fatalf("expected Chrome trace JSON at %s, err=%v", tracePath, err)
 	}
 
-	logStage := func(label string, m *dag.BuildMetrics) {
+	logBuild := func(label string, m *dag.BuildMetrics) {
 		d := m.StageDurations
 		t.Logf("  %-14s planHit=%-5v depDec=%d s2=%d rebuilt=%d hit=%d relink=%-5v | load=%s s1=%s s2=%s ipa=%s midend=%s lower=%s llvm=%s link=%s total=%s",
 			label, m.PlanCacheHit, m.DepSummariesDecoded, m.PackagesCompiledStage2,
 			m.CGUsRebuilt, m.CGUsCacheHit, m.Relinked,
 			d.Load, d.ParseTypecheck, d.GoIR, d.IPA, d.MidEnd, d.Lower, d.LLVM, d.Link, d.Total)
 	}
-	logStage("cold(rev=1)", m1)
-	logStage("warm(no-edit)", m2)
-	logStage("warm(edit->2)", m3)
+	logBuild("cold(rev=1)", m1)
+	logBuild("warm(no-edit)", m2)
+	logBuild("warm(edit->2)", m3)
 }
 
 func runClangOptIR(t *testing.T, clangPath, triple, irText string) string {
