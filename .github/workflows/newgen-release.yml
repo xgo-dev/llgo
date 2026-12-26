@@ -23,6 +23,8 @@ on:
       - ".github/workflows/newgen-release.yml"
       - "cmd/llgo/version.go"
       - "target/resolve.go"
+      - "toolchain/go.go"
+      - "test/installer/**"
 
 permissions:
   contents: read
@@ -47,12 +49,13 @@ jobs:
         shell: bash
         env:
           DRY_RUN_VERSION: ${{ inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           if [[ -n "${DRY_RUN_VERSION:-}" ]]; then
             echo "Dry-run version label: ${DRY_RUN_VERSION}"
           fi
-          if [[ "${{ github.repository_owner }}" == "xgo-dev" ]]; then
+          if [[ "${REPO_OWNER}" == "xgo-dev" ]]; then
             echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
             echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
           else
@@ -62,9 +65,9 @@ jobs:
 
           is_tag=false
           is_stable=false
-          if [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             is_tag=true
-            if [[ "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               is_stable=true
             fi
           fi
@@ -123,6 +126,52 @@ jobs:
           done
           (cd .dist && sha256sum -c "llgo${ver}.checksums.txt")
 
+          inspect_root="$(mktemp -d)"
+          trap 'rm -rf "$inspect_root"' EXIT
+
+          # Verify layout, binary format/architecture, and required files across all 7 archives.
+          verify_archive() {
+            local file="$1" bin_rel="$2" file_regex="$3"
+            local dst="$inspect_root/$file"
+            mkdir -p "$dst"
+            case "$file" in
+              *.tar.gz) tar -xzf ".dist/$file" -C "$dst" ;;
+              *.zip) unzip -q ".dist/$file" -d "$dst" ;;
+              *) echo "unexpected archive format: $file" >&2; exit 1 ;;
+            esac
+            test -s "$dst/$bin_rel"
+            if [[ "$file" == *.tar.gz ]]; then
+              test -x "$dst/$bin_rel"
+            fi
+            test -f "$dst/targets/wasi.json"
+            test -f "$dst/LICENSE"
+            test -f "$dst/THIRD_PARTY_NOTICES.md"
+            test -f "$dst/README.md"
+            test -d "$dst/LICENSES"
+            local info
+            info="$(file "$dst/$bin_rel")"
+            printf '%s: %s\n' "$file" "$info"
+            if ! grep -Eq "$file_regex" <<<"$info"; then
+              echo "unexpected binary format for $file: $info (want /$file_regex/)" >&2
+              exit 1
+            fi
+          }
+
+          verify_archive "llgo${ver}.linux-amd64.tar.gz" "bin/llgo" 'ELF 64-bit.*x86-64'
+          verify_archive "llgo${ver}.linux-arm64.tar.gz" "bin/llgo" 'ELF 64-bit.*aarch64'
+          verify_archive "llgo${ver}.darwin-amd64.tar.gz" "bin/llgo" 'Mach-O 64-bit.*x86_64'
+          verify_archive "llgo${ver}.darwin-arm64.tar.gz" "bin/llgo" 'Mach-O 64-bit.*arm64'
+          verify_archive "llgo${ver}.windows-amd64.zip" "bin/llgo.exe" 'PE32\+.*x86-64'
+          verify_archive "llgo${ver}.windows-arm64.zip" "bin/llgo.exe" 'PE32\+.*Aarch64'
+          verify_archive "llgo${ver}.windows-386.zip" "bin/llgo.exe" 'PE32 executable.*Intel 80386'
+
+      - name: Run Unix installer unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash test/installer/install_sh_test.sh
+          bash test/installer/install_local_test.sh
+
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -141,15 +190,12 @@ jobs:
         include:
           - os: linux
             arch: amd64
-            ext: tar.gz
             runs_on: ${{ needs.prepare.outputs.linux_large_runner }}
           - os: darwin
             arch: arm64
-            ext: tar.gz
             runs_on: '["macos-latest"]'
           - os: windows
             arch: amd64
-            ext: zip
             runs_on: '["windows-2022"]'
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     timeout-minutes: 20
@@ -165,16 +211,24 @@ jobs:
           name: llgo-release-dist
           path: .dist
 
-      - name: Ensure stock Clang and LLD on Linux
+      - name: Ensure stock Clang, LLD, and pkg-config on Linux
         if: matrix.os == 'linux'
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld
+            sudo apt-get install -y --no-install-recommends clang lld pkg-config
           fi
           clang --version
+
+      - name: Run macOS installer unit tests
+        if: matrix.os == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash test/installer/install_sh_test.sh
+          bash test/installer/install_local_test.sh
 
       - name: Install and smoke-test Unix archive
         if: matrix.os != 'windows'
@@ -257,7 +311,14 @@ jobs:
           }
           Add-Content -Encoding utf8 $env:GITHUB_PATH $llvmBin
 
-      - name: Install and smoke-test Windows archive
+      - name: Run Windows installer unit tests
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & (Join-Path $PWD "test\installer\install_ps1_test.ps1")
+
+      - name: Install and smoke-test Windows archives (amd64 and 386)
         if: matrix.os == 'windows'
         shell: pwsh
         env:
@@ -336,6 +397,54 @@ jobs:
               $wasiIR = (& $llgo ir -target=wasi "-cache-dir=$cache" . | Out-String)
               if ($LASTEXITCODE -ne 0 -or $wasiIR -notmatch 'wasm32-unknown-wasip1') {
                 throw "llgo ir -target=wasi failed to resolve targets\wasi.json"
+              }
+
+              # Smoke-test windows/386 archive natively under WOW64.
+              $asset386 = "llgo$ver.windows-386.zip"
+              $archive386 = Join-Path $env:GITHUB_WORKSPACE ".dist\$asset386"
+              $row386 = @($checksums | Where-Object { $_ -match "^[0-9a-f]{64}\s+$([regex]::Escape($asset386))$" })
+              if ($row386.Count -ne 1) { throw "Checksum missing for $asset386" }
+              $expected386 = ($row386[0] -split '\s+')[0]
+              $actual386 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive386).Hash.ToLowerInvariant()
+              if ($actual386 -ne $expected386) { throw "SHA-256 mismatch for $asset386" }
+
+              $tmpRoot386 = Join-Path ([IO.Path]::GetTempPath()) "llgo-install-386-$([Guid]::NewGuid())"
+              try {
+                $env:LLGO_ARCHIVE_PATH = $archive386
+                $env:LLGO_ARCH = "386"
+                $env:LLGO_VERSION = $ver
+                $env:LLGO_INSTALL_DEPS = "0"
+                $env:LLGO_UPDATE_PATH = "0"
+                $env:LLGO_INSTALL_ROOT = $tmpRoot386
+                & (Join-Path $env:GITHUB_WORKSPACE "install.ps1")
+                if ($LASTEXITCODE -ne 0) { throw "install.ps1 (386) failed with exit code $LASTEXITCODE" }
+
+                $env:LLGO_ROOT = $null
+                $llgo386 = Join-Path $tmpRoot386 "bin\llgo.exe"
+                $ver386 = (& $llgo386 version | Out-String).Trim()
+                Write-Host $ver386
+                if ($ver386 -notlike "*llgo version v$ver*windows/386*") {
+                  throw "Unexpected windows/386 version output: $ver386"
+                }
+                $root386 = (& $llgo386 env LLGO_ROOT | Out-String).Trim()
+                if (-not $root386 -or -not (Test-Path -LiteralPath (Join-Path $root386 "targets\wasi.json"))) {
+                  throw "windows/386 LLGO_ROOT missing targets\wasi.json: $root386"
+                }
+                $wasiIR386 = (& $llgo386 ir -target=wasi "-cache-dir=$cache-386" . | Out-String)
+                if ($LASTEXITCODE -ne 0 -or $wasiIR386 -notmatch 'wasm32-unknown-wasip1') {
+                  throw "windows/386 llgo ir -target=wasi failed"
+                }
+              } finally {
+                $env:LLGO_ARCH = $null
+                if (Test-Path -LiteralPath $tmpRoot386) {
+                  foreach ($link in @('runtime', 'targets', 'crosscompile', 'current')) {
+                    $linkPath = Join-Path $tmpRoot386 $link
+                    if (Get-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue) {
+                      Remove-Item -Force -LiteralPath $linkPath
+                    }
+                  }
+                  Remove-Item -Recurse -Force -LiteralPath $tmpRoot386
+                }
               }
             } finally {
               Pop-Location
@@ -499,12 +608,19 @@ jobs:
             echo "FURY_TOKEN secret is not configured; skipping Gemfury upload."
             exit 0
           fi
+          curl_cfg="$(mktemp)"
+          trap 'rm -f "$curl_cfg"' EXIT
+          chmod 600 "$curl_cfg"
+          escaped_token="${FURY_TOKEN//\\/\\\\}"
+          escaped_token="${escaped_token//\"/\\\"}"
+          printf 'user = "%s:"\n' "$escaped_token" > "$curl_cfg"
           for pkg in \
             ".dist/llgo${VER}.linux-amd64.deb" \
             ".dist/llgo${VER}.linux-arm64.deb" \
             ".dist/llgo${VER}.linux-amd64.rpm" \
             ".dist/llgo${VER}.linux-arm64.rpm"; do
             curl --fail-with-body --silent --show-error \
+              --config "$curl_cfg" \
               -F "package=@${pkg}" \
-              "https://${FURY_TOKEN}@push.fury.io/${FURY_ACCOUNT}/"
+              "https://push.fury.io/${FURY_ACCOUNT}/"
           done

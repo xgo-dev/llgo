@@ -4,6 +4,7 @@ set -euo pipefail
 
 readonly LLGO_REPOSITORY="xgo-dev/llgo"
 readonly LLGO_GO_VERSION_DEFAULT="1.27.0"
+readonly LLGO_LLVM_MIN_MAJOR=16
 
 die() {
     printf 'llgo installer: %s\n' "$*" >&2
@@ -194,29 +195,169 @@ linux_distribution() {
     printf '%s %s\n' "${ID:-}" "${ID_LIKE:-}"
 }
 
+clang_major_version() {
+    local bin="${1:-clang}"
+    local out line
+    out="$("$bin" --version 2>/dev/null || true)"
+    line="${out%%$'\n'*}"
+    [[ -n "$line" ]] || {
+        printf '0\n'
+        return
+    }
+    if [[ "$line" == *[Aa]pple\ [Cc]lang* ]]; then
+        printf 'apple\n'
+        return
+    fi
+    if [[ "$line" =~ clang[[:space:]]+version[[:space:]]+([0-9]+)\. ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return
+    fi
+    printf '0\n'
+}
+
+clang_meets_min_version() {
+    local bin="${1:-clang}"
+    command_exists "$bin" || return 1
+    local ver
+    ver="$(clang_major_version "$bin")"
+    [[ "$ver" == apple ]] && return 0
+    [[ "$ver" =~ ^[0-9]+$ ]] && ((ver >= LLGO_LLVM_MIN_MAJOR))
+}
+
+has_lld() {
+    command_exists ld.lld || command_exists lld
+}
+
+find_versioned_clang_major() {
+    local v
+    for v in 23 22 21 20 19 18 17 16; do
+        if command_exists "clang-$v" &&
+            (command_exists "ld.lld-$v" || command_exists "lld-$v"); then
+            printf '%s\n' "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+link_versioned_llvm_tools() {
+    local root="$1"
+    local major="$2"
+    [[ -n "$root" ]] || return 0
+    mkdir -p "$root/bin"
+    local tool
+    for tool in clang clang++ ld.lld lld; do
+        if command_exists "$tool-$major"; then
+            ln -sfn "$(command -v "$tool-$major")" "$root/bin/$tool"
+        fi
+    done
+    export PATH="$root/bin:$PATH"
+    hash -r 2>/dev/null || true
+}
+
+apt_candidate_major() {
+    local pkg="$1"
+    local policy cand ver
+    policy="$(apt-cache policy "$pkg" 2>/dev/null || true)"
+    cand="$(awk '/Candidate:/ { print $2; exit }' <<<"$policy")"
+    [[ -n "$cand" && "$cand" != "(none)" ]] || {
+        printf '0\n'
+        return
+    }
+    ver="${cand#*:}"
+    ver="${ver%%[^0-9]*}"
+    printf '%s\n' "${ver:-0}"
+}
+
+apt_pick_llvm_packages() {
+    local major
+    major="$(apt_candidate_major clang)"
+    if [[ "$major" =~ ^[0-9]+$ ]] && ((major >= LLGO_LLVM_MIN_MAJOR)); then
+        printf 'clang lld\n'
+        return 0
+    fi
+    local v cmaj lmaj
+    for v in 23 22 21 20 19 18 17 16; do
+        cmaj="$(apt_candidate_major "clang-$v")"
+        lmaj="$(apt_candidate_major "lld-$v")"
+        if [[ "$cmaj" =~ ^[0-9]+$ && "$lmaj" =~ ^[0-9]+$ ]] &&
+            ((cmaj >= LLGO_LLVM_MIN_MAJOR && lmaj >= LLGO_LLVM_MIN_MAJOR)); then
+            printf 'clang-%s lld-%s\n' "$v" "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+native_dependencies_ready() {
+    local os="$1"
+    case "$os" in
+        darwin)
+            clang_meets_min_version clang
+            ;;
+        linux)
+            clang_meets_min_version clang && has_lld && command_exists pkg-config
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_native_dependencies() {
+    local os="$1"
+    local root="${2:-}"
+    if [[ "$os" == linux ]]; then
+        if ! clang_meets_min_version clang || ! has_lld; then
+            local ver
+            ver="$(find_versioned_clang_major || true)"
+            if [[ -n "$ver" && -n "$root" ]]; then
+                link_versioned_llvm_tools "$root" "$ver"
+            fi
+        fi
+        if ! clang_meets_min_version clang; then
+            local found
+            found="$(clang --version 2>/dev/null || true)"
+            found="${found%%$'\n'*}"
+            die "clang >= $LLGO_LLVM_MIN_MAJOR is required (found: ${found:-none}); install LLVM >= $LLGO_LLVM_MIN_MAJOR (for example from https://apt.llvm.org/) and rerun with --no-deps"
+        fi
+        has_lld || die "lld (ld.lld) is required; install lld >= $LLGO_LLVM_MIN_MAJOR and rerun with --no-deps"
+        command_exists pkg-config || die "pkg-config is required for #cgo pkg-config directives; install pkg-config/pkgconf and rerun with --no-deps"
+        return 0
+    fi
+    clang_meets_min_version clang || die "clang (Xcode Command Line Tools or LLVM >= $LLGO_LLVM_MIN_MAJOR) is required"
+}
+
 install_linux_dependencies() {
+    local root="${1:-}"
     local distribution
     distribution="$(linux_distribution || true)"
     case " $distribution " in
         *" debian "* | *" ubuntu "*)
             run_as_root apt-get update
-            run_as_root apt-get install -y clang lld ca-certificates curl
+            local llvm_pkgs clang_pkg lld_pkg
+            if ! llvm_pkgs="$(apt_pick_llvm_packages)"; then
+                die "no clang/lld >= $LLGO_LLVM_MIN_MAJOR package found in configured apt repositories; enable https://apt.llvm.org/ or install clang >= $LLGO_LLVM_MIN_MAJOR, lld, and pkg-config, then rerun with --no-deps"
+            fi
+            read -r clang_pkg lld_pkg <<<"$llvm_pkgs"
+            run_as_root apt-get install -y "$clang_pkg" "$lld_pkg" pkg-config ca-certificates curl
+            if [[ "$clang_pkg" == clang-* && -n "$root" ]]; then
+                link_versioned_llvm_tools "$root" "${clang_pkg#clang-}"
+            fi
             ;;
         *" fedora "* | *" rhel "*)
-            run_as_root dnf install -y clang lld ca-certificates curl
+            run_as_root dnf install -y clang lld pkgconf-pkg-config ca-certificates curl
             ;;
         *" alpine "*)
-            run_as_root apk add clang lld ca-certificates curl
+            run_as_root apk add clang lld pkgconf ca-certificates curl
             ;;
         *" arch "*)
             printf 'Installing Arch dependencies performs a full unattended system upgrade (pacman -Syu --noconfirm).\n' >&2
-            run_as_root pacman -Syu --needed --noconfirm clang lld ca-certificates curl
+            run_as_root pacman -Syu --needed --noconfirm clang lld pkgconf ca-certificates curl
             ;;
         *" suse "* | *" opensuse "*)
-            run_as_root zypper --non-interactive install clang lld ca-certificates curl
+            run_as_root zypper --non-interactive install clang lld pkg-config ca-certificates curl
             ;;
         *)
-            die "unsupported Linux distribution; install clang (>= 16), lld, curl, ca-certificates, and Go >= $LLGO_GO_VERSION, then rerun with --no-deps"
+            die "unsupported Linux distribution; install clang (>= $LLGO_LLVM_MIN_MAJOR), lld, pkg-config, curl, ca-certificates, and Go >= $LLGO_GO_VERSION, then rerun with --no-deps"
             ;;
     esac
 }
@@ -318,14 +459,15 @@ install_dependencies() {
     local os="$2"
     local arch="$3"
     export PATH="$root/bin:$PATH"
-    local marker="$root/dependencies/unix-v3-$os-$arch-go-$LLGO_GO_VERSION.complete"
-    if [[ -f "$marker" ]] && system_go_is_compatible && command_exists clang; then
+    local marker="$root/dependencies/unix-v4-$os-$arch-go-$LLGO_GO_VERSION.complete"
+    if [[ -f "$marker" ]] && system_go_is_compatible && native_dependencies_ready "$os"; then
         return
     fi
     case "$os" in
         darwin) install_macos_dependencies ;;
-        linux) install_linux_dependencies ;;
+        linux) install_linux_dependencies "$root" ;;
     esac
+    verify_native_dependencies "$os" "$root"
     ensure_go "$root" "$os" "$arch"
     mkdir -p "$(dirname "$marker")"
     : >"$marker"

@@ -1,6 +1,7 @@
 $script:LLGoRepository = 'xgo-dev/llgo'
 $script:LLGoGoVersion = '1.27.0'
 $script:LLGoLLVMMinMajor = 16
+$script:LLGoLLVMDefaultVersion = '22.1.8'
 
 function ConvertTo-LLGoArchitecture {
   param([Parameter(Mandatory = $true)][string]$Architecture)
@@ -89,17 +90,23 @@ function Get-LLGoClangTarget {
   }
 }
 
+function Get-LLGoClangVersionLine {
+  param([string]$Clang)
+
+  if (-not $Clang -or -not (Test-Path -LiteralPath $Clang)) { return '' }
+  try {
+    return (& $Clang --version 2>$null | Select-Object -First 1).Trim()
+  } catch {
+    return ''
+  }
+}
+
 function Get-LLGoClangMajorVersion {
   param([string]$Clang)
 
-  if (-not $Clang -or -not (Test-Path -LiteralPath $Clang)) { return 0 }
-  try {
-    $line = (& $Clang --version 2>$null | Select-Object -First 1)
-    if ($line -match 'clang version (\d+)\.') {
-      return [int]$Matches[1]
-    }
-  } catch {
-    return 0
+  $line = Get-LLGoClangVersionLine $Clang
+  if ($line -match 'clang version (\d+)\.') {
+    return [int]$Matches[1]
   }
   return 0
 }
@@ -285,6 +292,13 @@ function Install-LLGoVisualStudio {
 }
 
 function Install-LLGoLLVM {
+  $requestedVersion = if ($env:LLGO_LLVM_VERSION) {
+    $env:LLGO_LLVM_VERSION.Trim()
+  } else {
+    $script:LLGoLLVMDefaultVersion
+  }
+  $explicitOverride = [bool]($env:LLGO_LLVM_VERSION -and $env:LLGO_LLVM_VERSION.Trim())
+
   $candidates = [Collections.Generic.List[string]]::new()
   $defaultBin = Join-Path $env:ProgramFiles 'LLVM\bin'
   $candidates.Add($defaultBin)
@@ -295,22 +309,38 @@ function Install-LLGoLLVM {
   foreach ($binDir in ($candidates | Select-Object -Unique)) {
     $clang = Join-Path $binDir 'clang.exe'
     $lld = Join-Path $binDir 'lld-link.exe'
-    if ((Test-Path -LiteralPath $clang) -and (Test-Path -LiteralPath $lld) -and
-        (Get-LLGoClangMajorVersion $clang) -ge $script:LLGoLLVMMinMajor) {
-      return $binDir
+    if ((Test-Path -LiteralPath $clang) -and (Test-Path -LiteralPath $lld)) {
+      $versionLine = Get-LLGoClangVersionLine $clang
+      $major = Get-LLGoClangMajorVersion $clang
+      if ($major -ge $script:LLGoLLVMMinMajor) {
+        if (-not $explicitOverride -or
+            $versionLine -match "clang version $([regex]::Escape($requestedVersion))(?:\s|$)") {
+          Write-Host "Using existing LLVM at ${binDir}: $versionLine"
+          return $binDir
+        }
+      }
     }
   }
 
-  Install-LLGoWinGetPackage -Identifier 'LLVM.LLVM'
+  try {
+    Install-LLGoWinGetPackage -Identifier 'LLVM.LLVM' -Version $requestedVersion
+  } catch {
+    if ($explicitOverride) { throw }
+    Write-Warning "Pinned LLVM.LLVM $requestedVersion unavailable via WinGet; falling back to latest LLVM.LLVM"
+    Install-LLGoWinGetPackage -Identifier 'LLVM.LLVM'
+  }
+
   $clang = Join-Path $defaultBin 'clang.exe'
   $lld = Join-Path $defaultBin 'lld-link.exe'
   if (-not (Test-Path -LiteralPath $clang) -or -not (Test-Path -LiteralPath $lld)) {
     throw "LLVM was installed but clang.exe or lld-link.exe is missing in $defaultBin"
   }
+  $versionLine = Get-LLGoClangVersionLine $clang
   $major = Get-LLGoClangMajorVersion $clang
   if ($major -lt $script:LLGoLLVMMinMajor) {
-    throw "LLVM >= $script:LLGoLLVMMinMajor is required, found major version $major at $clang"
+    throw "LLVM >= $script:LLGoLLVMMinMajor is required, found major version $major ($versionLine) at $clang"
   }
+  Write-Host "Installed LLVM at ${defaultBin}: $versionLine"
   return $defaultBin
 }
 
@@ -327,6 +357,9 @@ function Install-LLGoMSVCDependencies {
 
   $paths = @($llvmBin) + $goPaths
   Add-LLGoProcessPath $paths
+  if (-not (Get-Command pkg-config -ErrorAction SilentlyContinue)) {
+    Write-Host 'Note: MSVC dependency setup omits vcpkg/pkg-config by default; install pkgconf/vcpkg separately if you use #cgo pkg-config: directives (see WINDOWS.md).'
+  }
   return $paths
 }
 
@@ -389,7 +422,7 @@ case "$LLGO_INSTALL_MINGW_ARCH" in
 esac
 
 pacman_retry -Sy --noconfirm
-pacman_retry -S --needed --noconfirm "$prefix-clang" "$prefix-lld"
+pacman_retry -S --needed --noconfirm "$prefix-clang" "$prefix-lld" "$prefix-pkgconf"
 '@
   & $bash -lc $setup | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'Installing MSYS2 MinGW dependencies failed' }
@@ -397,11 +430,26 @@ pacman_retry -S --needed --noconfirm "$prefix-clang" "$prefix-lld"
   $mingwRoot = Join-Path $msysRoot $mingwSubdirectory
   $mingwBin = Join-Path $mingwRoot 'bin'
   $clang = Join-Path $mingwBin 'clang.exe'
-  if (-not (Test-Path -LiteralPath $clang)) {
-    throw "The MSYS2 $mingwSubdirectory profile is missing clang.exe"
+  $pkgconf = Join-Path $mingwBin 'pkgconf.exe'
+  if (-not (Test-Path -LiteralPath $clang) -or -not (Test-Path -LiteralPath $pkgconf)) {
+    throw "The MSYS2 $mingwSubdirectory profile is missing clang.exe or pkgconf.exe"
   }
+  $versionLine = Get-LLGoClangVersionLine $clang
+  $major = Get-LLGoClangMajorVersion $clang
+  if ($major -lt $script:LLGoLLVMMinMajor) {
+    throw "LLVM >= $script:LLGoLLVMMinMajor is required, found major version $major ($versionLine) at $clang"
+  }
+  Write-Host "Resolved MSYS2 MinGW LLVM at ${mingwBin}: $versionLine"
 
-  $paths = @($mingwBin) + $goPaths
+  $profileTools = Join-Path $Root "profiles\windows-$Architecture-mingw\bin"
+  New-Item -ItemType Directory -Force $profileTools | Out-Null
+  $pkgConfig = Join-Path $profileTools 'pkg-config.cmd'
+  @"
+@echo off
+"$pkgconf" --define-prefix "--with-path=$mingwRoot\lib\pkgconfig" %*
+"@ | Set-Content -Encoding ascii -LiteralPath $pkgConfig
+
+  $paths = @($profileTools, $mingwBin) + $goPaths
   Add-LLGoProcessPath $paths
   return $paths
 }
@@ -415,7 +463,7 @@ function Install-LLGoWindowsDependencies {
   )
 
   $stateRoot = Join-Path $Root "dependencies\$Version\windows-$Architecture-$ABI"
-  $marker = Join-Path $stateRoot 'installer-v2-paths.txt'
+  $marker = Join-Path $stateRoot 'installer-v3-paths.txt'
   if ((Test-Path -LiteralPath $marker) -and (Test-LLGoGoVersion)) {
     $savedPaths = @(Get-Content -LiteralPath $marker | Where-Object { $_ })
     $validPaths = @($savedPaths | Where-Object { Test-Path -LiteralPath $_ })

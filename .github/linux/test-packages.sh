@@ -28,12 +28,12 @@ for format in deb rpm; do
             if [[ "$1" == deb ]]; then
                 apt-get update
                 apt-get install -y --no-install-recommends /packages/llgo.deb
-                # Ubuntu 24.04 defaults golang-go to Go 1.22; install stock
-                # golang-1.24-go when the distro default is older than Go 1.24.
-                go_ver="$(go env GOVERSION 2>/dev/null || true)"
-                if [[ ! "$go_ver" =~ ^go1\.(2[4-9]|[3-9][0-9]) ]]; then
-                    apt-get install -y --no-install-recommends golang-1.24-go
-                    export PATH="/usr/lib/go-1.24/bin:$PATH"
+                # Ensure the DEB dependency itself selected Go >= 1.24 rather than
+                # silently pulling Ubuntu 24.04 epoch-2 Go 1.22.
+                dpkg_go="$(dpkg-query -W -f="\${Status} \${Version}\n" golang-go 2>/dev/null || true)"
+                if grep -q "^install ok installed 2:1\.2[0-3]" <<<"$dpkg_go"; then
+                    echo "DEB erroneously installed unsupported Go < 1.24 via golang-go" >&2
+                    exit 1
                 fi
             else
                 dnf install -y /packages/llgo.rpm

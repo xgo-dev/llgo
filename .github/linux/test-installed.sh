@@ -12,12 +12,16 @@ test "$root" = /usr/lib/llgo
 test "$(readlink /usr/bin/llgo)" = /usr/lib/llgo/bin/llgo
 test -x /usr/lib/llgo/bin/llgo
 test -f "$root/targets/wasi.json"
+goroot=$(llgo env GOROOT)
+test -n "$goroot"
+test -d "$goroot/src/runtime"
+command -v pkg-config >/dev/null
 llgo version
 
 # Verify the released pure-Go binary has no dynamic libLLVM dependency.
 ldd_out="$(ldd "$root/bin/llgo" 2>&1 || true)"
 printf '%s\n' "$ldd_out"
-if printf '%s\n' "$ldd_out" | grep -qiE 'libLLVM|not found'; then
+if grep -qiE 'libLLVM|not found' <<<"$ldd_out"; then
     echo "unexpected dynamic library dependency in pure-Go llgo binary" >&2
     exit 1
 fi

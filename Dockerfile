@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG BASE_IMAGE=golang:1.27-bookworm
+ARG BASE_IMAGE=golang:1.27.0-bookworm
 FROM ${BASE_IMAGE} AS unpack
 
 ARG DIST_DIR=.dist
@@ -16,10 +16,11 @@ RUN set -eux; \
 
 FROM ${BASE_IMAGE}
 
-# Install stock Debian Clang (>= 16) and LLD without third-party apt repos.
+# Install stock Debian Clang (>= 16), LLD, and pkg-config without third-party apt repos.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         clang-16 \
         lld-16 \
+        pkg-config \
         ca-certificates \
     && ln -sfn /usr/bin/clang-16 /usr/bin/clang \
     && ln -sfn /usr/bin/clang++-16 /usr/bin/clang++ \

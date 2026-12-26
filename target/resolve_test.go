@@ -369,7 +369,54 @@ func TestFindTargetsDirResolution(t *testing.T) {
 		}
 	})
 
-	// 5. Clear error message when targets/ cannot be located anywhere.
+	// 5. Invalid LLGO_ROOT env values (empty dir, missing wasi.json, or wasi.json as a dir)
+	//    are ignored consistently by IsValidLLGORoot, ResolveLLGORoot, and FindTargetsDir.
+	t.Run("invalid_env_falls_back_consistently", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		exeRoot := filepath.Join(t.TempDir(), "exe-fallback")
+		wantTargets := writeTargetsDir(exeRoot, nil)
+		binPath := filepath.Join(exeRoot, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		restore := target.SetExecutablePathForTest(func() (string, error) { return binPath, nil })
+		defer restore()
+
+		emptyRoot := t.TempDir()
+		noMarkerRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(noMarkerRoot, "targets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirMarkerRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dirMarkerRoot, "targets", "wasi.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, badRoot := range []string{"", "   ", emptyRoot, noMarkerRoot, dirMarkerRoot} {
+			if target.IsValidLLGORoot(badRoot) {
+				t.Fatalf("IsValidLLGORoot(%q) = true, want false", badRoot)
+			}
+			t.Setenv("LLGO_ROOT", badRoot)
+			if gotRoot := target.ResolveLLGORoot(); gotRoot != exeRoot {
+				t.Fatalf("ResolveLLGORoot() with LLGO_ROOT=%q = %q, want %q", badRoot, gotRoot, exeRoot)
+			}
+			gotDir, err := target.FindTargetsDirForTest()
+			if err != nil || gotDir != wantTargets {
+				t.Fatalf("FindTargetsDir with LLGO_ROOT=%q = (%q, %v), want (%q, nil)", badRoot, gotDir, err, wantTargets)
+			}
+		}
+		// Nil exePath callback in ResolveLLGORootWith defaults cleanly to os.Executable.
+		t.Setenv("LLGO_ROOT", exeRoot)
+		if got := target.ResolveLLGORootWith(nil); got != exeRoot {
+			t.Fatalf("ResolveLLGORootWith(nil) with valid LLGO_ROOT = %q, want %q", got, exeRoot)
+		}
+		t.Setenv("LLGO_ROOT", "")
+		_ = target.ResolveLLGORootWith(nil)
+	})
+
+	// 6. Clear error message when targets/ cannot be located anywhere.
 	t.Run("not_found_error", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
 		t.Chdir(t.TempDir())
@@ -378,6 +425,9 @@ func TestFindTargetsDirResolution(t *testing.T) {
 		})
 		defer restore()
 
+		if got := target.ResolveLLGORoot(); got != "" {
+			t.Fatalf("ResolveLLGORoot() = %q, want empty", got)
+		}
 		_, err := target.FindTargetsDirForTest()
 		if err == nil || !strings.Contains(err.Error(), "could not locate targets/ directory") || !strings.Contains(err.Error(), "LLGO_ROOT") {
 			t.Fatalf("unexpected error = %v", err)

@@ -529,19 +529,52 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 		return strings.TrimSpace(out.String())
 	}
 
-	// 1. Explicit LLGO_ROOT env var wins over executable and cwd.
+	// 1. Valid explicit LLGO_ROOT env var wins over executable and cwd.
 	t.Run("env_override", func(t *testing.T) {
-		t.Setenv("LLGO_ROOT", "/custom/llgo/root")
+		customRoot := filepath.Join(t.TempDir(), "custom-llgo-root")
+		writeTargetsMarker(customRoot)
+		t.Setenv("LLGO_ROOT", customRoot)
 		executablePath = func() (string, error) { return "/nonexistent/bin/llgo", nil }
-		if got := runEnvRoot(); got != "/custom/llgo/root" {
-			t.Fatalf("LLGO_ROOT = %q, want %q", got, "/custom/llgo/root")
+		if got := runEnvRoot(); got != customRoot {
+			t.Fatalf("LLGO_ROOT = %q, want %q", got, customRoot)
 		}
 		var out, errBuf bytes.Buffer
 		if code := runCLI([]string{"env"}, nil, &out, &errBuf); code != 0 {
 			t.Fatalf("llgo env exited %d: %s", code, errBuf.String())
 		}
-		if !strings.Contains(out.String(), `LLGO_ROOT="/custom/llgo/root"`) {
-			t.Fatalf("llgo env output missing LLGO_ROOT:\n%s", out.String())
+		wantLine := "LLGO_ROOT=" + `"` + strings.ReplaceAll(customRoot, `\`, `\\`) + `"`
+		if !strings.Contains(out.String(), wantLine) {
+			t.Fatalf("llgo env output missing %s:\n%s", wantLine, out.String())
+		}
+	})
+
+	// 1b. Invalid LLGO_ROOT env var (empty dir or targets/wasi.json directory) is ignored
+	//     consistently by both `llgo env LLGO_ROOT` and `target.ResolveLLGORootWith`.
+	t.Run("invalid_env_ignored", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		installRoot := filepath.Join(t.TempDir(), "llgo-fallback")
+		writeTargetsMarker(installRoot)
+		binPath := filepath.Join(installRoot, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		executablePath = func() (string, error) { return binPath, nil }
+
+		badDirMarker := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(badDirMarker, "targets", "wasi.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{t.TempDir(), badDirMarker} {
+			t.Setenv("LLGO_ROOT", bad)
+			if got := runEnvRoot(); got != installRoot {
+				t.Fatalf("llgo env LLGO_ROOT with invalid %q = %q, want %q", bad, got, installRoot)
+			}
+			if got := target.ResolveLLGORootWith(executablePath); got != installRoot {
+				t.Fatalf("target.ResolveLLGORootWith with invalid %q = %q, want %q", bad, got, installRoot)
+			}
 		}
 	})
 
