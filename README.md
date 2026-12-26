@@ -3,7 +3,6 @@ LLGo - A Go compiler based on LLVM
 
 [![Build Status](https://github.com/xgo-dev/llgo/actions/workflows/ci.yml/badge.svg)](https://github.com/xgo-dev/llgo/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/tag/xgo-dev/llgo.svg?label=release)](https://github.com/xgo-dev/llgo/releases)
-[![Coverage Status](https://codecov.io/gh/xgo-dev/llgo/branch/dev/graph/badge.svg)](https://app.codecov.io/gh/xgo-dev/llgo/tree/dev)
 [![LLGo bindings](https://img.shields.io/badge/llarhub-LLGo_Bindings-brightgreen.svg)](doc/LLGo-Bindings.md)
 [![Benchmark](https://img.shields.io/badge/benchmark-LLGo_vs_Go-yellowgreen.svg)](https://llgo-test.github.io/benchmarks/)
 [![GoDoc](https://pkg.go.dev/badge/github.com/xgo-dev/llgo.svg)](https://pkg.go.dev/github.com/xgo-dev/llgo)

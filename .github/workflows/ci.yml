@@ -11,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: ci.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -109,7 +108,7 @@ jobs:
             exit 1
           fi
 
-          go test -race -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-linux.txt "${PKGS[@]}"
+          go test -race -count=1 -timeout 20m "${PKGS[@]}"
           go vet ./...
 
           TMP_DIR="$(mktemp -d)"
@@ -149,19 +148,6 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
-      - name: Upload Linux coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-linux.txt') != '' }}
-        continue-on-error: true
-        uses: codecov/codecov-action@v7
-        with:
-          use_pypi: true
-          version: "11.3.1"
-          token: ${{ secrets.CODECOV_TOKEN }}
-          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-linux.txt
-          flags: linux
-          disable_search: true
-
   macos:
     name: Packages (macOS arm64)
     needs: prepare
@@ -200,7 +186,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
-          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-macos.txt "${PKGS[@]}"
+          go test -count=1 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -232,44 +218,6 @@ jobs:
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
-
-      - name: Select supported Python for Codecov on macOS
-        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' }}
-        id: macos_codecov_python
-        continue-on-error: true
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          update-environment: false
-
-      - name: Install Codecov CLI with isolated macOS Python
-        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' && steps.macos_codecov_python.outputs.python-path != '' }}
-        id: macos_codecov
-        continue-on-error: true
-        shell: bash
-        env:
-          CODECOV_PYTHON: ${{ steps.macos_codecov_python.outputs.python-path }}
-        run: |
-          set -euo pipefail
-          venv="$RUNNER_TEMP/llgo-codecov"
-          "$CODECOV_PYTHON" -m venv "$venv"
-          "$venv/bin/python" -m pip install --only-binary=:all: codecov-cli==11.3.1
-          "$venv/bin/codecovcli" --version
-          echo "binary=$venv/bin/codecovcli" >> "$GITHUB_OUTPUT"
-
-      - name: Upload macOS coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' && steps.macos_codecov.outputs.binary != '' }}
-        continue-on-error: true
-        uses: codecov/codecov-action@v7
-        with:
-          binary: ${{ steps.macos_codecov.outputs.binary }}
-          use_pypi: true
-          version: "11.3.1"
-          token: ${{ secrets.CODECOV_TOKEN }}
-          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-macos.txt
-          flags: macos
-          disable_search: true
 
   windows:
     name: Packages (Windows amd64)
@@ -328,7 +276,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the Windows runner on host-native windows/amd64 execution.
-          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-windows.txt "${PKGS[@]}"
+          go test -count=1 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -525,49 +473,6 @@ jobs:
             fi
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
-
-      - name: Select supported Python for Codecov on Windows
-        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' }}
-        id: windows_codecov_python
-        continue-on-error: true
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          update-environment: false
-
-      - name: Install Codecov CLI with isolated Windows Python
-        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' && steps.windows_codecov_python.outputs.python-path != '' }}
-        id: windows_codecov
-        continue-on-error: true
-        shell: pwsh
-        env:
-          CODECOV_PYTHON: ${{ steps.windows_codecov_python.outputs.python-path }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $venv = Join-Path $env:RUNNER_TEMP "llgo-codecov"
-          & $env:CODECOV_PYTHON -m venv $venv
-          if ($LASTEXITCODE -ne 0) { throw "Creating Codecov venv failed: $LASTEXITCODE" }
-          $venvPython = Join-Path $venv "Scripts\python.exe"
-          & $venvPython -m pip install --only-binary=:all: codecov-cli==11.3.1
-          if ($LASTEXITCODE -ne 0) { throw "Installing Codecov CLI failed: $LASTEXITCODE" }
-          $binary = Join-Path $venv "Scripts\codecovcli.exe"
-          & $binary --version
-          if ($LASTEXITCODE -ne 0) { throw "Codecov CLI version probe failed: $LASTEXITCODE" }
-          "binary=$binary" >> $env:GITHUB_OUTPUT
-
-      - name: Upload Windows coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' && steps.windows_codecov.outputs.binary != '' }}
-        continue-on-error: true
-        uses: codecov/codecov-action@v7
-        with:
-          binary: ${{ steps.windows_codecov.outputs.binary }}
-          use_pypi: true
-          version: "11.3.1"
-          token: ${{ secrets.CODECOV_TOKEN }}
-          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-windows.txt
-          flags: windows
-          disable_search: true
 
   formal-models:
     name: Formal verification (Go checkers & BFS models)
