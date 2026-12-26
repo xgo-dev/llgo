@@ -21,7 +21,11 @@ runs:
         set -euo pipefail
         cache_dir="${RUNNER_TEMP}/llgo-cache"
         mkdir -p "$cache_dir"
-        [[ "${{ runner.os }}" == "Windows" ]] && command -v cygpath >/dev/null 2>&1 && cache_dir="$(cygpath -w "$cache_dir")"
+        if [[ "${{ runner.os }}" != "Windows" ]]; then
+          chmod 0700 "$cache_dir"
+        elif command -v cygpath >/dev/null 2>&1; then
+          cache_dir="$(cygpath -w "$cache_dir")"
+        fi
         echo "LLGO_CACHE=${cache_dir}" >> "$GITHUB_ENV"
         go_ver="$(tr -d '[:space:]' < .go-version)"
         cver="${{ inputs.clang-version }}"
@@ -44,3 +48,6 @@ runs:
         restore-keys: |
           ${{ steps.meta.outputs.prefix }}-${{ steps.meta.outputs.base-sha }}
           ${{ steps.meta.outputs.prefix }}-
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: chmod 0700 "${{ env.LLGO_CACHE }}"
