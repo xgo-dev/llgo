@@ -12,7 +12,7 @@ const (
 	gcMinTargetFreestanding uint64 = 64 << 10 // 64 KiB minimum trigger on Wasm/freestanding
 
 	gcIdleWarmMinBytes  uint64 = 4 << 20   // 4 MiB hot churn headroom on native OS
-	gcIdleWarmMaxBytes  uint64 = 8 << 20   // 8 MiB warm cap so post-burst RSS drops on GC #1
+	gcIdleWarmMaxBytes  uint64 = 64 << 20  // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
 	gcIdleAgedFloorByte uint64 = 512 << 10 // 512 KiB steady-state floor after >=2 idle cycles
 	gcScavBatchCap      uint32 = 32        // Cap per-cycle madvise batch so STW #2 never stalls
 )
@@ -234,7 +234,10 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 	gcHeapLock.lock()
 	for sp := scavList; sp != nil; {
 		next := sp.poolNext
-		if sp.spanBytes == gcSmallSpan16K {
+		sp.poolNext = nil
+		if sp.kind == gcSpanLarge {
+			gcPushIdleLargeLocked(sp)
+		} else if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
 			gcIdleSmall16KCount++
@@ -257,6 +260,7 @@ func gcDrainNativeIdleSpans() {
 	gcIdleSmall16KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall64K)
 	gcIdleSmall64KCount = 0
+	gcDrainIdleLargeLocked()
 }
 
 // gcScavengeAllIdleUnlocked drains all idle spans under gcHeapLock and returns
@@ -279,7 +283,7 @@ func gcScavengeAllIdleUnlocked() {
 // zero stack variables escape inside //go:nosplit gcSweepAll.
 //
 //go:nosplit
-func gcTrimIdlePoolLocked(head **gcSpan, count *uint32, warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint64, uint64, *gcSpan, uint32) {
+func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint32, uint64, uint64, *gcSpan, uint32) {
 	var keepHead, keepTail *gcSpan
 	var kept uint32
 	for sp := *head; sp != nil; {
@@ -330,8 +334,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, count *uint32, warmBudget, agedFloor ui
 		sp = next
 	}
 	*head = keepHead
-	*count = kept
-	return warmBudget, agedFloor, scavOut, scavCount
+	return kept, warmBudget, agedFloor, scavOut, scavCount
 }
 
 // gcSweepAll sweeps all small and large spans during STW without performing
@@ -444,7 +447,8 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 		sp = next
 	}
 
-	// 2. Sweep all large spans: queue unmarked large spans for batch unregistration.
+	// 2. Sweep all large spans: recycle eligible dead spans into gcIdleLarge
+	//    and queue oversized/overflow spans for batch unregistration.
 	for sp := gcLargeSpans; sp != nil; {
 		next := sp.allNext
 		marked := (sp.markBits[0] & 1) != 0
@@ -460,7 +464,7 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 				gcLiveBytes = 0
 			}
 			gcUnlinkSpan(&gcLargeSpans, sp)
-			gcQueueDeadSpan(sp)
+			gcReleaseLargeSpan(sp)
 			if gcLiveSpans > 0 {
 				gcLiveSpans--
 			}
@@ -474,17 +478,12 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 		if gcLiveBytes == 0 {
 			gcDrainNativeIdleSpans()
 		} else {
-			warmBudget := gcLiveBytes >> 1
-			if warmBudget < gcIdleWarmMinBytes {
-				warmBudget = gcIdleWarmMinBytes
-			}
-			if warmBudget > gcIdleWarmMaxBytes {
-				warmBudget = gcIdleWarmMaxBytes
-			}
+			warmBudget := gcIdleWarmBudget()
 			agedFloor := gcIdleAgedFloorByte
 			var scavCount uint32
-			warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, &gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount)
-			_, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, &gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount)
+			warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount)
+			gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount)
+			gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
 		}
 	}
 	return gcDetachDeadSpansLocked(), scavList
