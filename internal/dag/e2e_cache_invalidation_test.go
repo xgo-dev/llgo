@@ -308,3 +308,99 @@ func main() {
 		t.Fatalf("cleanup_stop_after_queued = %q, want %q", got, "cleanup_stop_after_queue: 1")
 	}
 }
+
+// TestE2E_Plan9Asm_NativeRunAndCache compiles a Go package backed by Plan 9
+// assembly (.s), executes it natively, and verifies that the warm rebuild hits
+// the pre-assembled Plan9Asm cache (StageDurations.Plan9Asm == 0).
+func TestE2E_Plan9Asm_NativeRunAndCache(t *testing.T) {
+	spec, be := requireNativeToolchain(t)
+	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
+		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)
+	}
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/asmdemo\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+func addMulAsm(a, b int64) int64
+func sumToAsm(n int64) int64
+
+func main() {
+	println("addMulAsm:", addMulAsm(7, 28), addMulAsm(10, 5), "sumToAsm:", sumToAsm(10))
+}
+`)
+	const midDot = "\u00b7"
+	writeTestFile(t, modDir, "addmul_arm64.s", strings.ReplaceAll(`#include "textflag.h"
+
+TEXT MIDDOTaddMulAsm(SB), NOSPLIT, $0-24
+	MOVD a+0(FP), R0
+	MOVD b+8(FP), R1
+	ADD  R0, R0, R0
+	ADD  R1, R0, R0
+	MOVD R0, ret+16(FP)
+	RET
+
+TEXT MIDDOTsumToAsm(SB), NOSPLIT, $0-16
+	MOVD n+0(FP), R0
+	MOVD $0, R1
+loop:
+	CBZ  R0, done
+	ADD  R0, R1, R1
+	SUB  $1, R0, R0
+	B    loop
+done:
+	MOVD R1, ret+8(FP)
+	RET
+`, "MIDDOT", midDot))
+	writeTestFile(t, modDir, "addmul_amd64.s", strings.ReplaceAll(`#include "textflag.h"
+
+TEXT MIDDOTaddMulAsm(SB), NOSPLIT, $0-24
+	MOVQ a+0(FP), AX
+	MOVQ b+8(FP), BX
+	ADDQ AX, AX
+	ADDQ BX, AX
+	MOVQ AX, ret+16(FP)
+	RET
+
+TEXT MIDDOTsumToAsm(SB), NOSPLIT, $0-16
+	MOVQ n+0(FP), CX
+	XORQ AX, AX
+loop:
+	CMPQ CX, $0
+	JLE  done
+	ADDQ CX, AX
+	DECQ CX
+	JMP  loop
+done:
+	MOVQ AX, ret+8(FP)
+	RET
+`, "MIDDOT", midDot))
+
+	cfg := build.Config{
+		Dir:        modDir,
+		OutputPath: filepath.Join(t.TempDir(), "asmdemo"),
+		Target:     spec,
+		OptLevel:   build.OptO2,
+		GCProfile:  "precise",
+		CoroMode:   "stackless",
+	}
+	resCold, _, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
+	if err != nil {
+		t.Fatalf("cold Plan9Asm BuildWithMetrics failed: %v", err)
+	}
+	const want = "addMulAsm: 42 25 sumToAsm: 55"
+	if got := runNativeBinary(t, resCold.OutputPath); got != want {
+		t.Fatalf("Plan9Asm output = %q, want %q", got, want)
+	}
+	resWarm, mWarm, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
+	if err != nil {
+		t.Fatalf("warm Plan9Asm BuildWithMetrics failed: %v", err)
+	}
+	if !mWarm.PlanCacheHit || mWarm.CGUsRebuilt != 0 || mWarm.Relinked || mWarm.StageDurations.Plan9Asm != 0 {
+		t.Fatalf("warm Plan9Asm rebuild expected full cache hit with Plan9Asm=0, got %+v", mWarm)
+	}
+	if got := runNativeBinary(t, resWarm.OutputPath); got != want {
+		t.Fatalf("warm Plan9Asm output = %q, want %q", got, want)
+	}
+}

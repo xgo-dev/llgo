@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
@@ -106,6 +107,63 @@ func runNativeBinary(t *testing.T, binPath string) string {
 		t.Fatalf("expected empty stdout for builtin println binary %s, got stdout=%q stderr=%q", binPath, stdout, stderr)
 	}
 	return stderr
+}
+
+func runNativeBinaryRaw(t *testing.T, binPath string) []byte {
+	t.Helper()
+	cmd := exec.Command(binPath)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr for stdout binary %s, got stderr=%q", binPath, stderr.String())
+	}
+	return stdout.Bytes()
+}
+
+func runNativeBinaryWithEnv(t *testing.T, binPath string, extraEnv []string, timeout time.Duration) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s", binPath, err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr for %s, got %q", binPath, stderr.String())
+	}
+	return stdout.Bytes()
+}
+
+func runStockGoRunRaw(t *testing.T, modDir string) []byte {
+	t.Helper()
+	cmd := exec.Command("go", "run", ".")
+	cmd.Dir = modDir
+	env := append(os.Environ(), "GOWORK=off")
+	if os.Getenv("CC") == "" {
+		if _, err := exec.LookPath("gcc"); err != nil {
+			if clang, cerr := exec.LookPath("clang"); cerr == nil {
+				env = append(env, "CGO_ENABLED=1", "CC="+clang)
+			}
+		}
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("stock `go run .` in %s failed: %v\nstdout:\n%s\nstderr:\n%s", modDir, err, stdout.String(), stderr.String())
+	}
+	return stdout.Bytes()
 }
 
 // TestE2E_NativeCompileLinkRun_MultiPkg compiles a real 2-package Go module
