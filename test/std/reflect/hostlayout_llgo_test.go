@@ -43,7 +43,7 @@ func TestHostLayoutCallbackStorage(t *testing.T) {
 	if typ.Size() != unsafe.Sizeof(*h) || typ.Field(2).Offset != unsafe.Offsetof(h.Items) || typ.Field(3).Offset != unsafe.Offsetof(h.Tail) {
 		t.Fatal("HostLayout metadata disagrees with callback storage")
 	}
-	add := func(x int32) int32 { return x + 1 }
+	var add hostLayoutCallback = func(x int32) int32 { return x + 1 }
 	*h = hostLayoutCallbacks{Fn: add, Items: [2]hostLayoutCallback{add, add}, Tail: 0xdeadbeef}
 	clearHostLayoutCallback(&h.Fn)
 	clearHostLayoutCallback(&h.Items[0])

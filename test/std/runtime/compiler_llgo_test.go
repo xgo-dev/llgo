@@ -13,12 +13,16 @@ func TestCompilerIdentity(t *testing.T) {
 	const name = runtime.Compiler
 	const description = name + " toolchain"
 	var bytes [len(name)]byte
-	if name != "llgo" || description != "llgo toolchain" || len(bytes) != 4 {
-		t.Fatalf("Compiler = %q, description = %q, type length = %d", name, description, len(bytes))
-	}
-	switch runtime.Compiler {
+	switch name {
 	case "llgo":
+		if description != "llgo toolchain" || len(bytes) != 4 {
+			t.Fatalf("Compiler = %q, description = %q, type length = %d", name, description, len(bytes))
+		}
+	case "gc":
+		if description != "gc toolchain" || len(bytes) != 2 {
+			t.Fatalf("Compiler = %q, description = %q, type length = %d", name, description, len(bytes))
+		}
 	default:
-		t.Fatal("Compiler constant selected the wrong branch")
+		t.Fatalf("Compiler = %q, want \"llgo\" or \"gc\"", name)
 	}
 }

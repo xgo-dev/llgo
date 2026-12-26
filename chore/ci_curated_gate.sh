@@ -151,6 +151,7 @@ CURATED_PKGS=(
   ./go/multicore
   ./go/reflectabi
   ./go/runtimeabi
+  ./go/runtimehooks
   ./go/semantics
   ./escape/allocs
   ./escape/noescape_alloc
@@ -163,4 +164,12 @@ echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_P
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
 )
 echo "==> [gate] Stage 2 passed ($(( $(date +%s) - T0 ))s)"
+
+T0="$(date +%s)"
+echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 ./e2e/...
+)
+echo "==> [gate] Stage 3 passed ($(( $(date +%s) - T0 ))s)"
 echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"

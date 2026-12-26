@@ -246,6 +246,19 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	fl.meta.ehSlot = fl.ehSlot
 	fl.meta.deferDrainBlk = bDrain
 	fl.meta.deferDrainExPhi = exPhi
+	fl.meta.deferMaskSlot = fl.deferMask
+	for _, slot := range fl.deferRetSlots {
+		if slot != ssa.NoValue && fl.stackAllocSet[slot] {
+			fl.meta.deferLiveSlots = append(fl.meta.deferLiveSlots, slot)
+		}
+	}
+	for _, d := range fl.defers {
+		for _, slot := range d.argSlots {
+			if slot != ssa.NoValue && fl.stackAllocSet[slot] {
+				fl.meta.deferLiveSlots = append(fl.meta.deferLiveSlots, slot)
+			}
+		}
+	}
 
 	afterDrain, finalEx, err := fl.emitDeferDrain(bDrain, exPhi)
 	if err != nil {

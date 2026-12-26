@@ -100,6 +100,9 @@ func TestProgramFactsBinaryRoundTrip(t *testing.T) {
 	if decoded.HasCCallback() != orig.HasCCallback() {
 		t.Fatalf("HasCCallback mismatch")
 	}
+	if decoded.HasPanicOnFault() != orig.HasPanicOnFault() {
+		t.Fatalf("HasPanicOnFault mismatch")
+	}
 	for _, pkg := range []string{"main", "example.com/dep"} {
 		pf1, ok1 := orig.PkgFacts(pkg)
 		pf2, ok2 := decoded.PkgFacts(pkg)
@@ -256,5 +259,72 @@ func TestProgramFactsStringInternDeduplication(t *testing.T) {
 	}
 	if !bytes.Equal(bin, bin2) {
 		t.Fatalf("round-trip binary mismatch on interned plan")
+	}
+}
+
+func TestHasPanicOnFaultRoundTripAndSliceHash(t *testing.T) {
+	dep := &goir.RawSummary{
+		PkgPath: "example.com/dep",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/dep.Helper"},
+		},
+		Reach: &goir.ReachSummary{},
+	}
+	plainMain := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs: []goir.FuncSummary{{
+			Sym:         "main.main",
+			IsRoot:      true,
+			DirectCalls: []string{"example.com/dep.Helper"},
+		}},
+		Reach: &goir.ReachSummary{Imports: []string{"example.com/dep"}},
+	}
+	faultMain := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs: []goir.FuncSummary{{
+			Sym:         "main.main",
+			IsRoot:      true,
+			DirectCalls: []string{"example.com/dep.Helper", "runtime/debug.SetPanicOnFault"},
+		}},
+		Reach: &goir.ReachSummary{Imports: []string{"example.com/dep"}},
+	}
+	salt := sha256.Sum256([]byte("salt"))
+	opts := PlanOptions{EntryID: "main", BuildConfigSalt: salt}
+
+	plain := Analyze([]*goir.RawSummary{dep, plainMain}, opts)
+	if plain.HasPanicOnFault() {
+		t.Fatalf("plain program unexpectedly has HasPanicOnFault=true")
+	}
+
+	// Missing reach summary must stay conservative.
+	depNoReach := &goir.RawSummary{
+		PkgPath: "example.com/dep",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/dep.Helper"}},
+	}
+	if !Analyze([]*goir.RawSummary{depNoReach, plainMain}, opts).HasPanicOnFault() {
+		t.Fatalf("missing ReachSummary must conservatively set HasPanicOnFault=true")
+	}
+
+	withFault := Analyze([]*goir.RawSummary{dep, faultMain}, opts)
+	if !withFault.HasPanicOnFault() {
+		t.Fatalf("program calling runtime/debug.SetPanicOnFault must have HasPanicOnFault=true")
+	}
+	if plain.ComputeSliceHash(dep, salt) == withFault.ComputeSliceHash(dep, salt) {
+		t.Fatalf("dep SliceHash must change when HasPanicOnFault flips")
+	}
+
+	bin, err := withFault.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	dec, err := UnmarshalProgramFacts(bin)
+	if err != nil {
+		t.Fatalf("UnmarshalProgramFacts: %v", err)
+	}
+	if !dec.HasPanicOnFault() {
+		t.Fatalf("UnmarshalProgramFacts lost HasPanicOnFault=true")
+	}
+	if dec.ComputeSliceHash(dep, salt) != withFault.ComputeSliceHash(dep, salt) {
+		t.Fatalf("decoded SliceHash mismatch for HasPanicOnFault=true")
 	}
 }

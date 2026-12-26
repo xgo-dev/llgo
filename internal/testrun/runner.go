@@ -108,6 +108,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		return nil, err
 	}
 
+	effectiveTags := effectiveTestBuildTags(cfg.BuildTags, cfg.GCProfile, spec)
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
@@ -115,7 +116,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		Dir:         cfg.Dir,
 		Target:      spec,
 		GoToolchain: goTC,
-		BuildTags:   cfg.BuildTags,
+		BuildTags:   effectiveTags,
 		Overlay:     effectiveOverlay,
 		Tests:       true,
 	}
@@ -411,10 +412,25 @@ func loadTestHarnessGraph(
 		Dir:         cfg.Dir,
 		Target:      spec,
 		GoToolchain: goTC,
-		BuildTags:   cfg.BuildTags,
+		BuildTags:   effectiveTestBuildTags(cfg.BuildTags, cfg.GCProfile, spec),
 		Overlay:     ov,
 	}
 	return pkgCfg.LoadGraph(virtualDir)
+}
+
+func effectiveTestBuildTags(tags []string, gcProfile string, spec *target.Spec) []string {
+	effGC := strings.TrimSpace(gcProfile)
+	if effGC == "" && spec != nil {
+		effGC = strings.TrimSpace(spec.GC)
+	}
+	if !strings.EqualFold(effGC, "bdwgc") || slices.Contains(tags, "llgo_bdwgc") ||
+		(spec != nil && slices.Contains(spec.BuildTags, "llgo_bdwgc")) {
+		return tags
+	}
+	out := make([]string, len(tags)+1)
+	copy(out, tags)
+	out[len(tags)] = "llgo_bdwgc"
+	return out
 }
 
 func cloneGraphNodeCopy(n *packages.GraphNode) *packages.GraphNode {

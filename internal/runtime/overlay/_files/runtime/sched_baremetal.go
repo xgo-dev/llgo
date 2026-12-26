@@ -160,6 +160,12 @@ func getClosureCtx() unsafe.Pointer {
 }
 
 //go:nosplit
+func entersyscall() {}
+
+//go:nosplit
+func entersyscallblock() {}
+
+//go:nosplit
 func exitsyscall() {}
 
 //go:nosplit

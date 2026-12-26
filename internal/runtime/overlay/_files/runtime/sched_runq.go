@@ -83,7 +83,7 @@ func globRunqPop(pp *pState, maxBatch uint32) *g {
 		}
 	}
 	rtSchedLock.unlock()
-	if pp != nil && pp.directHandoffs != 0 {
+	if pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	return gp
@@ -95,7 +95,10 @@ func runqPut(gp *g, next bool) bool {
 		return false
 	}
 	mp := rtCurrentM()
-	pp := (*pState)(mp.p)
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
+	}
 	if pp == nil {
 		globRunqPush(gp)
 		return false
@@ -108,6 +111,10 @@ func runqPut(gp *g, next bool) bool {
 //
 //go:nosplit
 func pRunqPut(pp *pState, gp *g, next bool) bool {
+	if pp == nil {
+		globRunqPush(gp)
+		return false
+	}
 	if rtMultiM == 0 {
 		if next {
 			old := (*g)(pp.runnext)
@@ -127,6 +134,10 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		pRunqPutSlow(pp, gp, h, t)
 		return false
 	}
+	if pp.id >= rtNumProcs() {
+		globRunqPush(gp)
+		return false
+	}
 	if next {
 		rtAtomicStore32(&pp.runnextGen, pp.runnextGen+1)
 		old := (*g)(rtAtomicXchgPtr(&pp.runnext, unsafe.Pointer(gp)))
@@ -136,14 +147,14 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 			if h == t {
 				return true
 			}
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return false
 		}
 		gp = old
 	}
-	if pp.directHandoffs != 0 {
+	if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	for {
@@ -218,12 +229,12 @@ func pRunqGet(pp *pState) *g {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			if h != t {
 				pp.runnextStreak++
-				if pp.directHandoffs != 0 {
+				if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 					rtAtomicStore32(&pp.directHandoffs, 0)
 				}
 			} else {
 				pp.runnextStreak = 0
-				if dh := pp.directHandoffs; dh < 64 {
+				if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 					rtAtomicStore32(&pp.directHandoffs, dh+1)
 				}
 			}
@@ -239,7 +250,7 @@ func pRunqGet(pp *pState) *g {
 		gp := pp.runq[h&rtLocalQMask]
 		if rtAtomicCas32(&pp.runqHead, h, h+1) {
 			pp.runnextStreak = 0
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return gp
@@ -248,13 +259,13 @@ func pRunqGet(pp *pState) *g {
 	if rn := rtAtomicLoadPtr(&pp.runnext); rn != nil {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			pp.runnextStreak = 0
-			if dh := pp.directHandoffs; dh < 64 {
+			if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 				rtAtomicStore32(&pp.directHandoffs, dh+1)
 			}
 			return (*g)(rn)
 		}
 	}
-	if pp.directHandoffs != 0 {
+	if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	return nil
@@ -289,11 +300,30 @@ func runqEmpty() bool {
 
 //go:nosplit
 func rtAnyPNonEmpty() bool {
-	limit := int(rtAtomicLoad32(&rtActiveWorkers)) + 1
-	if limit > rtMaxP {
-		limit = rtMaxP
+	am := rtAtomicLoad64(&rtActivePMask) | 1
+	for am != 0 {
+		i := rtTrailingZeros64(am)
+		am &= am - 1
+		if i >= rtMaxP {
+			break
+		}
+		if !pRunqEmpty(&rtAllP[i]) {
+			return true
+		}
 	}
-	for i := 0; i < limit; i++ {
+	return false
+}
+
+//go:nosplit
+func rtAnyIdlePHasWork() bool {
+	valid := rtValidPMask(rtNumProcs())
+	im := (valid &^ rtAtomicLoad64(&rtRunningPMask)) & rtAtomicLoad64(&rtActivePMask)
+	for im != 0 {
+		i := rtTrailingZeros64(im)
+		im &= im - 1
+		if i >= rtMaxP {
+			break
+		}
 		if !pRunqEmpty(&rtAllP[i]) {
 			return true
 		}
@@ -303,11 +333,13 @@ func rtAnyPNonEmpty() bool {
 
 //go:nosplit
 func rtAnyPDirectHandoff() bool {
-	limit := int(rtAtomicLoad32(&rtActiveWorkers)) + 1
-	if limit > rtMaxP {
-		limit = rtMaxP
-	}
-	for i := 0; i < limit; i++ {
+	am := rtAtomicLoad64(&rtActivePMask)
+	for am != 0 {
+		i := rtTrailingZeros64(am)
+		am &= am - 1
+		if i >= rtMaxP {
+			break
+		}
 		if rtAtomicLoadRelaxed32(&rtAllP[i].directHandoffs) > 0 {
 			return true
 		}
@@ -315,24 +347,28 @@ func rtAnyPDirectHandoff() bool {
 	return false
 }
 
-// rtAnyStealableWork reports whether any P has immediately stealable work
-// (any ring-buffer entries, or a runnext slot on an idle/non-handoff P).
+// rtAnyStealableWork reports whether any active P has immediately stealable
+// work (any ring-buffer entries, or a runnext slot on an idle/non-handoff/in-C P).
 //
 //go:nosplit
 func rtAnyStealableWork() bool {
-	limit := int(rtAtomicLoad32(&rtActiveWorkers)) + 1
-	if limit > rtMaxP {
-		limit = rtMaxP
-	}
-	for i := 0; i < limit; i++ {
+	runMask := rtAtomicLoad64(&rtRunningPMask)
+	am := rtAtomicLoad64(&rtActivePMask) | 1
+	for am != 0 {
+		i := rtTrailingZeros64(am)
+		am &= am - 1
+		if i >= rtMaxP {
+			break
+		}
 		pp := &rtAllP[i]
 		if rtAtomicLoad32(&pp.runqHead) != rtAtomicLoad32(&pp.runqTail) {
 			return true
 		}
 		if rtAtomicLoadPtr(&pp.runnext) != nil {
-			vm := (*mState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&pp.m))))
-			if rtAtomicLoadRelaxed32(&pp.directHandoffs) == 0 ||
-				vm == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState))) != uint32(mCStateGo) {
+			isIdle := (runMask & (uint64(1) << i)) == 0
+			vm := (*mState)(rtAtomicLoadPtr(&pp.m))
+			if isIdle || rtAtomicLoadRelaxed32(&pp.directHandoffs) == 0 ||
+				vm == nil || int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState)))) != mCStateGo {
 				return true
 			}
 		}
@@ -403,10 +439,10 @@ func rtStealWork(mp *mState, stealRunNext bool) *g {
 	return rtStealWorkHysteresis(mp, stealRunNext, &seenP, &seenG, &seenGen)
 }
 
-// rtStealWorkHysteresis steals immediately from any victim's ring buffer or
-// idle/non-handoff runnext. When a busy victim is in direct-handoff mode
-// (directHandoffs > 0), runnext is only stolen if the exact same (seenG, seenGen)
-// pair sat unconsumed until forceHysteresis is true.
+// rtStealWorkHysteresis steals immediately from any active victim's ring buffer
+// or idle/in-C/non-handoff runnext using rtActivePMask. When a busy victim is
+// in direct-handoff mode (directHandoffs > 0), runnext is only stolen if the
+// exact same (seenG, seenGen) pair sat unconsumed until forceHysteresis is true.
 //
 //go:nosplit
 func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG *unsafe.Pointer, seenGen *uint32) *g {
@@ -414,29 +450,30 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	if pp == nil {
 		return nil
 	}
-	nProcs := int(rtAtomicLoad32(&rtActiveWorkers)) + 1
-	if nProcs > rtMaxP {
-		nProcs = rtMaxP
-	}
-	if nProcs <= 1 {
+	mask := (rtAtomicLoad64(&rtActivePMask) | 1) &^ (uint64(1) << uint32(pp.id))
+	if mask == 0 {
 		return nil
 	}
-	start := int(rtFastrandn(uint32(nProcs)))
-	// Pass 1: steal from victims' local ring buffers (and idle/non-handoff Ps' runnext).
-	for i := 0; i < nProcs; i++ {
-		idx := start + i
-		if idx >= nProcs {
-			idx -= nProcs
-		}
-		victim := &rtAllP[idx]
-		if victim == pp {
+	runMask := rtAtomicLoad64(&rtRunningPMask)
+	rot := rtFastrandn(64)
+	rmask := mask
+	if rot != 0 {
+		rmask = (mask >> rot) | (mask << (64 - rot))
+	}
+	for rmask != 0 {
+		bit := rtTrailingZeros64(rmask)
+		rmask &= rmask - 1
+		idx := int32((bit + rot) & 63)
+		if idx >= rtMaxP || idx == pp.id {
 			continue
 		}
-		vm := (*mState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&victim.m))))
-		victimIdle := vm == nil || rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState))) != uint32(mCStateGo)
+		victim := &rtAllP[idx]
+		vm := (*mState)(rtAtomicLoadPtr(&victim.m))
+		victimIdle := (runMask&(uint64(1)<<uint32(idx))) == 0 || vm == nil ||
+			int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState)))) != mCStateGo
 		stealRN := victimIdle || (forceHysteresis && rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0)
 		if gp := pRunqSteal(pp, victim, stealRN); gp != nil {
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return gp
@@ -449,13 +486,13 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 						return (*g)(rn)
 					}
 				}
-				*seenP = int32(idx)
+				*seenP = idx
 				*seenG = rn
 				*seenGen = gen
 			}
 		}
 	}
-	if !forceHysteresis || *seenG == nil || *seenP < 0 || int(*seenP) >= nProcs {
+	if !forceHysteresis || *seenG == nil || *seenP < 0 || *seenP >= rtMaxP {
 		return nil
 	}
 	victim := &rtAllP[*seenP]
@@ -468,7 +505,7 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	curGen := rtAtomicLoad32(&victim.runnextGen)
 	if curG == *seenG && curGen == *seenGen {
 		if rtAtomicCasPtr(&victim.runnext, curG, nil) {
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			*seenP = -1
@@ -479,267 +516,4 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	*seenP = -1
 	*seenG = nil
 	return nil
-}
-
-// --- Goroutine Pool & Root Scanning ---
-
-//go:nosplit
-func rtNextGoid(mp *mState) uint64 {
-	if rtMultiM == 0 {
-		id := rtSched.nextGoid
-		if id < 2 {
-			id = 2
-		}
-		rtSched.nextGoid = id + 1
-		return id
-	}
-	if mp != nil {
-		if mp.goidCache >= mp.goidCacheEnd {
-			end := uint64(rtAtomicXadd64(&rtSched.nextGoid, goidBatchSize))
-			mp.goidCache = end - goidBatchSize
-			mp.goidCacheEnd = end
-		}
-		id := mp.goidCache
-		mp.goidCache++
-		return id
-	}
-	return uint64(rtAtomicXadd64(&rtSched.nextGoid, 1))
-}
-
-//go:nosplit
-func rtAllocG() *g {
-	mp := rtCurrentM()
-	var gp *g
-	if mp != nil && mp.gFreeCache != nil {
-		gp = (*g)(mp.gFreeCache)
-		mp.gFreeCache = unsafe.Pointer(gp.schedNext)
-		mp.gFreeCacheCnt--
-	} else {
-		rtGPoolLock.lock()
-		if rtSched.freeG != nil {
-			gp = rtSched.freeG
-			rtSched.freeG = gp.schedNext
-			if mp != nil {
-				for i := 1; i < gFreeBatchSize && rtSched.freeG != nil; i++ {
-					g2 := rtSched.freeG
-					rtSched.freeG = g2.schedNext
-					g2.schedNext = (*g)(mp.gFreeCache)
-					mp.gFreeCache = unsafe.Pointer(g2)
-					mp.gFreeCacheCnt++
-				}
-			}
-			rtGPoolLock.unlock()
-		} else {
-			rtGPoolLock.unlock()
-			gp = (*g)(rtAllocZeroed(unsafe.Sizeof(g{})))
-			rtGPoolLock.lock()
-			gp.allNext = rtSched.allG
-			rtSched.allG = gp
-			rtGPoolLock.unlock()
-			gp.goid = rtNextGoid(mp)
-			return gp
-		}
-	}
-	allNext := gp.allNext
-	memclrNoHeapPointers(unsafe.Pointer(gp), unsafe.Sizeof(g{}))
-	gp.allNext = allNext
-	gp.goid = rtNextGoid(mp)
-	return gp
-}
-
-//go:nosplit
-func gcScanOneG(gp *g) {
-	if gp == nil {
-		return
-	}
-	if !gp.isMain {
-		gcShade(unsafe.Pointer(gp))
-	}
-	if gp.status == gDead || gp.status == gIdle {
-		return
-	}
-	if gp.gcFrame != nil {
-		gcScanShadowStack(gp.gcFrame)
-	}
-	if gp.rootFrame != nil {
-		gcScanCoroFrameChain(gp.rootFrame)
-	}
-	if gp.fn != nil {
-		gcShade(gp.fn)
-	}
-	if gp.arg != nil {
-		gcShade(gp.arg)
-	}
-	if gp.param != nil {
-		gcShade(gp.param)
-	}
-	if gp.coroArg != nil {
-		gcShade(unsafe.Pointer(gp.coroArg))
-	}
-	if gp.profLabels != nil {
-		gcShade(gp.profLabels)
-	}
-	if gp.inlineSudogInUse {
-		if gp.inlineSudog.elem != nil {
-			gcShade(gp.inlineSudog.elem)
-		}
-		if gp.inlineSudog.ch != nil {
-			gcShade(unsafe.Pointer(gp.inlineSudog.ch))
-		}
-	}
-	if gp.inlineLeafInUse {
-		if gp.inlineLeaf.frame.sg != nil {
-			gcShade(unsafe.Pointer(gp.inlineLeaf.frame.sg))
-		}
-		gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-	}
-}
-
-// gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
-// mainG, and pooled) and their exact shadow stacks / coroutine frame chains.
-//
-//go:nosplit
-func gcScanSchedRoots() {
-	if rtSched.mainInited {
-		gcScanOneG(&rtSched.mainG)
-	}
-	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
-		gcScanOneG(gp)
-	}
-}
-
-//go:nosplit
-func rtFreeG(gp *g) {
-	if gp == nil || gp.isMain {
-		return
-	}
-	gp.status = gDead
-	gp.parkState = gParkNone
-	gp.rootFrame = nil
-	gp.activeFrame = nil
-	gp.fn = nil
-	gp.arg = nil
-	gp.param = nil
-	gp.coroArg = nil
-	gp.profLabels = nil
-	gp.inlineSudogInUse = false
-	gp.inlineLeafInUse = false
-	gp.inlineSudog.g = nil
-	gp.inlineSudog.elem = nil
-	gp.inlineSudog.ch = nil
-	gp.inlineLeaf.frame.sg = nil
-	mp := rtCurrentM()
-	if mp != nil {
-		gp.schedNext = (*g)(mp.gFreeCache)
-		mp.gFreeCache = unsafe.Pointer(gp)
-		mp.gFreeCacheCnt++
-		if mp.gFreeCacheCnt < gFreeCacheCap {
-			return
-		}
-		var batchHead, batchTail *g
-		for i := 0; i < gFreeBatchSize && mp.gFreeCache != nil; i++ {
-			node := (*g)(mp.gFreeCache)
-			mp.gFreeCache = unsafe.Pointer(node.schedNext)
-			mp.gFreeCacheCnt--
-			if batchHead == nil {
-				batchHead = node
-			} else {
-				batchTail.schedNext = node
-			}
-			batchTail = node
-		}
-		if batchHead != nil {
-			rtGPoolLock.lock()
-			batchTail.schedNext = rtSched.freeG
-			rtSched.freeG = batchHead
-			rtGPoolLock.unlock()
-		}
-		return
-	}
-	rtGPoolLock.lock()
-	gp.schedNext = rtSched.freeG
-	rtSched.freeG = gp
-	rtGPoolLock.unlock()
-}
-
-// --- Sudog Pool & Inline Leaf Channel Helpers ---
-
-//go:nosplit
-func acquireSudog() *sudog {
-	if mp := rtCurrentM(); mp != nil && mp.sudogCache != nil {
-		sg := (*sudog)(mp.sudogCache)
-		mp.sudogCache = unsafe.Pointer(sg.next)
-		mp.sudogCacheCnt--
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-		return sg
-	}
-	rtSudogLock.lock()
-	if sg := rtSudogPool; sg != nil {
-		rtSudogPool = sg.next
-		rtSudogLock.unlock()
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-		return sg
-	}
-	rtSudogLock.unlock()
-	return (*sudog)(rtAllocZeroed(unsafe.Sizeof(sudog{})))
-}
-
-//go:noinline
-//go:nosplit
-func releaseSudogPool(sg *sudog) {
-	memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-	if mp := rtCurrentM(); mp != nil && mp.sudogCacheCnt < sudogCacheCap {
-		sg.next, mp.sudogCache = (*sudog)(mp.sudogCache), unsafe.Pointer(sg)
-		mp.sudogCacheCnt++
-		return
-	}
-	rtSudogLock.lock()
-	sg.next, rtSudogPool = rtSudogPool, sg
-	rtSudogLock.unlock()
-}
-
-//go:nosplit
-func releaseSudog(sg *sudog) {
-	if sg == nil {
-		return
-	}
-	if sg.isInline {
-		gp := sg.g
-		sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
-		if gp != nil {
-			gp.inlineSudogInUse = false
-		}
-		return
-	}
-	releaseSudogPool(sg)
-}
-
-//go:nosplit
-func rtChanCurG() (*g, bool) {
-	t := rtCurTLS()
-	mp, gp := t.m, (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain {
-		gp = &rtSched.mainG
-	}
-	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro)
-}
-
-//go:nosplit
-func initInlineSudog(gp *g, ch *rtChan, elem unsafe.Pointer, isSend bool) *sudog {
-	gp.inlineSudogInUse = true
-	sg := &gp.inlineSudog
-	sg.g, sg.next, sg.prev, sg.elem, sg.ch = gp, nil, nil, elem, ch
-	sg.selectWon, sg.selectDone, sg.caseIdx = nil, nil, 0
-	sg.isSelect, sg.isSend, sg.isInline = false, isSend, true
-	sg.completed, sg.success, sg.closed = 0, false, false
-	return sg
-}
-
-//go:nosplit
-func initInlineLeafFrame(gp *g, sg *sudog, elemSize uintptr, hasOk bool) unsafe.Pointer {
-	gp.inlineLeafInUse = true
-	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
-	gp.inlineLeaf.frame.sg, gp.inlineLeaf.frame.elemSize, gp.inlineLeaf.frame.hasOk = sg, elemSize, hasOk
-	return unsafe.Pointer(&gp.inlineLeaf.frame.hdr)
 }

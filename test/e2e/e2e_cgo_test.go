@@ -1,13 +1,8 @@
-package dag_test
+package e2e
 
 import (
-	"bytes"
-	"context"
 	"path/filepath"
-	"runtime"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
 )
 
 // TestE2E_CGoEdgeCases verifies CGo edge cases end-to-end against stock Go:
@@ -16,11 +11,7 @@ import (
 //   - os.Setenv / os.Unsetenv synced to libc C.getenv
 //   - defer C.bump_c(&x) both directly and inside a spawned goroutine
 func TestE2E_CGoEdgeCases(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX setenv/unsetenv CGo test skipped on windows")
-	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cgoedge\n\ngo 1.27\n")
@@ -88,20 +79,12 @@ func main() {
 	fmt.Printf("cgo=%d,%s,%t,%d,%d\n", local.Tag, v1, v2, r, g)
 }
 `)
-	wantOut := runStockGoRunRaw(t, modDir)
-	binPath := filepath.Join(t.TempDir(), "cgoedge")
-	if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("BuildWithMetrics failed: %v", err)
-	}
-	gotOut := runNativeBinaryRaw(t, binPath)
-	if !bytes.Equal(gotOut, wantOut) {
-		t.Fatalf("native output mismatch vs stock Go:\ngot:\n%s\nwant:\n%s", string(gotOut), string(wantOut))
-	}
+
+	buildAndCompareWithGo(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "cgoedge"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 }

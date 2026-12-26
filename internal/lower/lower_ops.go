@@ -587,7 +587,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				physFieldIdx = int64(physMap[idx])
 			}
 		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, physT, physFieldIdx, "", src)
+		lid := fl.emitSelectField(src, physFieldIdx, physT)
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}

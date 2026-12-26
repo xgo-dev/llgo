@@ -21,7 +21,92 @@ const (
 	linuxFutexWakePrivate = 129
 
 	linuxWorkerStackSize uintptr = 2 << 20
+
+	osSigSARestorer int32   = 0x04000000
+	osSigSASiginfo  int32   = 0x00000004
+	linuxSigUnblock uintptr = 1
+	linuxSigsetSize uintptr = 8
 )
+
+type linuxKernelSigactionT struct {
+	handler  uintptr
+	flags    uintptr
+	restorer uintptr
+	mask     uint64
+}
+
+//go:nosplit
+func linuxSigNrRtSigaction() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 13
+	case "arm64":
+		return 134
+	default:
+		return 174 // 386, arm
+	}
+}
+
+//go:nosplit
+func linuxSigNrRtSigprocmask() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 14
+	case "arm64":
+		return 135
+	default:
+		return 175 // 386, arm
+	}
+}
+
+//go:nosplit
+func linuxSigNrGetpid() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 39
+	case "arm64":
+		return 172
+	default:
+		return 20 // 386, arm
+	}
+}
+
+//go:nosplit
+func linuxSigNrGettid() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 186
+	case "arm64":
+		return 178
+	default:
+		return 224 // 386, arm
+	}
+}
+
+//go:nosplit
+func linuxSigNrTgkill() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 234
+	case "arm64":
+		return 131
+	case "386":
+		return 270
+	default:
+		return 268 // arm
+	}
+}
+
+//go:nosplit
+func linuxUnblockAndRaise(sig int32) {
+	if sig >= 1 && sig <= 64 {
+		mask := uint64(1) << uint(sig-1)
+		_ = rawSyscall5(linuxSigNrRtSigprocmask(), linuxSigUnblock, uintptr(unsafe.Pointer(&mask)), 0, linuxSigsetSize, 0)
+	}
+	pid := rawSyscall5(linuxSigNrGetpid(), 0, 0, 0, 0, 0)
+	tid := rawSyscall5(linuxSigNrGettid(), 0, 0, 0, 0, 0)
+	_ = rawSyscall5(linuxSigNrTgkill(), pid, tid, uintptr(sig), 0, 0)
+}
 
 type linuxTimespec struct {
 	sec  int
