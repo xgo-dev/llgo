@@ -101,4 +101,20 @@ func TestGenerateCodeParity(t *testing.T) {
 			t.Fatalf("lookup error: %v", err)
 		}
 	}
+
+	// A failed exchange must not poison a retry. Account for the new
+	// process and both directions, including the imported body response.
+	req.Bodies.Load = func(string) (*goir.Package, error) { return warm, nil }
+	var stats ExecStats
+	retry, err := child.GenerateCode(WithExecStats(ctx, &stats), req)
+	if err != nil {
+		t.Fatalf("retry after failed body lookup: %v", err)
+	}
+	raw, err := lir.EncodeCGU(retry.CGU)
+	if err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("retry changed LIR: %v", err)
+	}
+	if stats.Processes.Load() != 1 || stats.BytesSent.Load() < int64(len(partial)) || stats.BytesReceived.Load() < int64(len(want)) {
+		t.Fatalf("unexpected retry statistics: %d processes, %d sent, %d received", stats.Processes.Load(), stats.BytesSent.Load(), stats.BytesReceived.Load())
+	}
 }
