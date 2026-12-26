@@ -18,9 +18,9 @@ import (
 // stdcallWin32StackBytes computes the MSVC x86-32 __stdcall stack byte counts
 // for a computed cabi.Plan:
 //   - mangleBytes is the @N suffix emitted on MSVC decorated symbols (each
-//     argument slot rounded up to a 4-byte boundary; hidden sret is excluded
-//     from the MSVC @N symbol suffix when synthesized by the ABI, matching
-//     LLVM's X86 COFF mangler).
+//     argument slot rounded up to a 4-byte boundary; sret-annotated parameters
+//     are excluded from the MSVC @N symbol suffix, matching LLVM's X86 COFF
+//     mangler).
 //   - retPopBytes is the total byte count popped by the callee's `ret N`
 //     instruction (including any 4-byte sret pointer slot).
 func stdcallWin32StackBytes(plan *cabi.Plan) (mangleBytes, retPopBytes int64) {
@@ -32,12 +32,9 @@ func stdcallWin32StackBytes(plan *cabi.Plan) (mangleBytes, retPopBytes int64) {
 	}
 	for _, lp := range plan.LLVMParams {
 		var slotBytes int64
-		switch {
-		case lp.Piece.IsHiddenSRet:
+		if lp.Piece.IsHiddenSRet {
 			slotBytes = 4
-		case strings.Contains(lp.Attrs, "byval("):
-			slotBytes = round4(lp.Piece.BitSize / 8)
-		default:
+		} else {
 			slotBytes = round4(lp.Piece.BitSize / 8)
 			if slotBytes == 0 {
 				slotBytes = 4

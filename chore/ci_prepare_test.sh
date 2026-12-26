@@ -64,7 +64,7 @@ git -C "$R2" commit -q -m "prose docs"
 HEAD="$(git -C "$R2" rev-parse HEAD)"
 assert_classify "pr_all_prose_variants_skip" "false" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R2"
 
-# 3. doc/_readme/** triggers code CI.
+# 3. doc/_readme/** and non-prose code/scripts under doc/ trigger code CI.
 R3="$TMP_DIR/r3"
 BASE="$(new_repo "$R3")"
 printf 'changed\n' >> "$R3/doc/_readme/example.md"
@@ -72,6 +72,22 @@ git -C "$R3" add .
 git -C "$R3" commit -q -m "readme example"
 HEAD="$(git -C "$R3" rev-parse HEAD)"
 assert_classify "pr_doc_readme_runs_ci" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R3"
+
+R3B="$TMP_DIR/r3b"
+BASE="$(new_repo "$R3B")"
+printf 'package doc\n' > "$R3B/doc/foo.go"
+git -C "$R3B" add doc/foo.go
+git -C "$R3B" commit -q -m "doc go file"
+HEAD="$(git -C "$R3B" rev-parse HEAD)"
+assert_classify "pr_doc_go_file_runs_ci" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R3B"
+
+R3C="$TMP_DIR/r3c"
+BASE="$(new_repo "$R3C")"
+printf '#!/usr/bin/env bash\necho ok\n' > "$R3C/doc/x.sh"
+git -C "$R3C" add doc/x.sh
+git -C "$R3C" commit -q -m "doc shell file"
+HEAD="$(git -C "$R3C" rev-parse HEAD)"
+assert_classify "pr_doc_shell_file_runs_ci" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R3C"
 
 # 4. testdata/**/*.md triggers code CI.
 R4="$TMP_DIR/r4"

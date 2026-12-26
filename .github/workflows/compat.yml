@@ -181,8 +181,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-riscv qemu-system-arm nodejs \
-            || sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
+          sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
           qemu-system-riscv32 --version | head -n 1
           qemu-system-arm --version | head -n 1
           node --version
@@ -202,14 +201,17 @@ jobs:
           ARCH="$(uname -m)"
           if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
             PLAT="aarch64-linux"
+            SHA256="e869fea0b7011fe4f7bd226306891895ecdd226a01bfd0f2db56364b673b94b0"
           else
             PLAT="x86_64-linux"
+            SHA256="677ce3ba138fff0ed6a03564ca7ac43a255d947973ac76e57a67a993d41246c8"
           fi
           DIR="$HOME/.cache/llgo-wasmtime/wasmtime-${VER}-${PLAT}"
           if [[ ! -x "${DIR}/wasmtime" ]]; then
             mkdir -p "$HOME/.cache/llgo-wasmtime"
             URL="https://github.com/bytecodealliance/wasmtime/releases/download/${VER}/wasmtime-${VER}-${PLAT}.tar.xz"
             curl -fsSL "$URL" -o /tmp/wasmtime.tar.xz
+            printf '%s  %s\n' "$SHA256" /tmp/wasmtime.tar.xz | sha256sum -c -
             tar -xJf /tmp/wasmtime.tar.xz -C "$HOME/.cache/llgo-wasmtime"
             rm -f /tmp/wasmtime.tar.xz
           fi

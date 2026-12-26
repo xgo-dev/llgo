@@ -83,7 +83,7 @@ is_prose_doc_path() {
     *.md|*.markdown|*.rst)
       return 0
       ;;
-    doc/*)
+    doc/*.md|doc/*.markdown|doc/*.rst|doc/*.txt|doc/*.png|doc/*.jpg|doc/*.jpeg|doc/*.gif|doc/*.svg|doc/*.webp|doc/*.pdf)
       return 0
       ;;
     LICENSE|LICENSE.*|THIRD_PARTY_NOTICES.md)

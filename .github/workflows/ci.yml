@@ -60,6 +60,10 @@ jobs:
           echo "run_code_ci=${run_ci}" >> "$GITHUB_OUTPUT"
           echo "CI prepare decision: run_code_ci=${run_ci} (event=${EVENT_NAME})"
 
+      - name: Validate CI prepare classifier and workflows
+        shell: bash
+        run: bash ./chore/ci_prepare_test.sh
+
   linux:
     name: Packages (Linux)
     needs: prepare
@@ -81,6 +85,7 @@ jobs:
         with:
           scope: pr-linux
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Check formatting, tests, vet, native build, and cross-builds
         shell: bash
@@ -169,6 +174,7 @@ jobs:
         with:
           scope: pr-macos
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Run macOS package tests and native smoke build
         shell: bash
@@ -259,6 +265,7 @@ jobs:
         with:
           scope: pr-windows
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Run Windows package tests and native smoke build
         shell: bash
