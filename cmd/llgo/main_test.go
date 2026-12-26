@@ -463,15 +463,15 @@ func TestCLIVersionFormatting(t *testing.T) {
 
 	plat := runtime.GOOS + "/" + runtime.GOARCH
 
-	// Default dev build keeps the exact legacy format without commit/built fields.
-	llgoVersion, llgoCommit, llgoBuildTime = "newgen-dev", "", ""
-	if got, want := formatVersion("20.1.0"), "llgo version newgen-dev ("+plat+", clang=20.1.0)"; got != want {
+	// Default dev build keeps the exact format without commit/built fields.
+	llgoVersion, llgoCommit, llgoBuildTime = "dev", "", ""
+	if got, want := formatVersion("20.1.0"), "llgo version dev ("+plat+", clang=20.1.0)"; got != want {
 		t.Fatalf("dev formatVersion = %q, want %q", got, want)
 	}
 
-	// Empty version falls back to newgen-dev.
+	// Empty version falls back to dev.
 	llgoVersion, llgoCommit, llgoBuildTime = "   ", "", ""
-	if got, want := formatVersion("none"), "llgo version newgen-dev ("+plat+", clang=none)"; got != want {
+	if got, want := formatVersion("none"), "llgo version dev ("+plat+", clang=none)"; got != want {
 		t.Fatalf("empty formatVersion = %q, want %q", got, want)
 	}
 

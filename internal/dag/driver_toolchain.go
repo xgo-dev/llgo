@@ -92,8 +92,8 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 		if isEmbedded || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {
 			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
 				fallback := &toolchain.NativeToolchain{Clang: clang}
-				if isEmbedded {
-					if lld, lerr := exec.LookPath("ld.lld"); lerr == nil {
+				if isEmbedded || spec.IsLinux() {
+					if lld := findFallbackLinker(clang, "ld.lld"); lld != "" {
 						fallback.Linker = lld
 					}
 				} else if spec.IsDarwin() {
@@ -125,7 +125,18 @@ func findWindowsFallbackLinker(clangPath string) string {
 	}, exec.LookPath)
 }
 
+func findFallbackLinker(clangPath string, names ...string) string {
+	return findFallbackLinkerWith(clangPath, names, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && !info.IsDir()
+	}, exec.LookPath)
+}
+
 func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, lookPath func(string) (string, error)) string {
+	return findFallbackLinkerWith(clangPath, []string{"lld-link.exe", "lld-link"}, isFile, lookPath)
+}
+
+func findFallbackLinkerWith(clangPath string, names []string, isFile func(string) bool, lookPath func(string) (string, error)) string {
 	if clangPath != "" {
 		dir := dirWithAnySep(clangPath)
 		if dir != "" {
@@ -135,7 +146,7 @@ func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, l
 			} else if strings.Contains(clangPath, "/") && !strings.Contains(clangPath, `\`) {
 				sep = "/"
 			}
-			for _, name := range []string{"lld-link.exe", "lld-link"} {
+			for _, name := range names {
 				cand := strings.TrimRight(dir, `/\`) + sep + name
 				if isFile(cand) {
 					return cand
@@ -144,8 +155,10 @@ func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, l
 		}
 	}
 	if lookPath != nil {
-		if p, err := lookPath("lld-link"); err == nil && p != "" {
-			return p
+		for _, name := range names {
+			if p, err := lookPath(name); err == nil && p != "" {
+				return p
+			}
 		}
 	}
 	return ""
