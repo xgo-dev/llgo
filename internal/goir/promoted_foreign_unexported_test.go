@@ -8,9 +8,11 @@ import (
 )
 
 // TestPromotedForeignUnexportedMethodWrapper verifies that embedding a type
-// from another package promotes its unexported methods into synthesized
-// wrappers and BoxedImpls so the outer struct satisfies foreign interfaces
-// with unexported methods (e.g. go/types.Object in _demo/go/gobuild).
+// from another package emits a wrapper for exported promoted methods, emits
+// an external declaration for foreign unexported promoted methods (whose
+// forwarding thunk is synthesized lazily in reflectdata without colliding with
+// local unexported methods), and records the delegated ConcreteMethod and
+// outer Receiver in BoxedImpls.
 func TestPromotedForeignUnexportedMethodWrapper(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
@@ -51,11 +53,9 @@ func Box(b *foreign.Base) foreign.Object {
 	uTPkg, uFset, uFiles, uDirs, uInfo := checkPkgForGenericsTest(t, spec, "example.com/user", userSrc, imp)
 	uPkg, uCGU, uIR := buildPkgForGenericsTest(t, spec, uTPkg, uFset, uFiles, uDirs, uInfo, nil)
 
-	for _, sym := range []string{
-		"(*example.com/user.Wrapped).Name",
-		"(*example.com/user.Wrapped).secret",
-	} {
-		assertLinkOnceDefined(t, uPkg, uCGU, uIR, sym)
+	assertLinkOnceDefined(t, uPkg, uCGU, uIR, "(*example.com/user.Wrapped).Name")
+	if decl := uPkg.Func("(*example.com/foreign.Base).secret"); !decl.Valid() {
+		t.Fatal("missing external GoIR declaration for (*example.com/foreign.Base).secret")
 	}
 
 	sum := uPkg.Summary()
@@ -64,13 +64,13 @@ func Box(b *foreign.Base) foreign.Object {
 	}
 	foundSecret := false
 	for _, bi := range sum.BoxedImpls {
-		if bi.ConcreteMethod == "(*example.com/user.Wrapped).secret" {
+		if bi.ConcreteMethod == "(*example.com/foreign.Base).secret" && bi.Receiver == "*example.com/user.Wrapped" {
 			foundSecret = true
 			break
 		}
 	}
 	if !foundSecret {
-		t.Fatalf("BoxedImpls missing promoted foreign unexported method (*example.com/user.Wrapped).secret; got %+v", sum.BoxedImpls)
+		t.Fatalf("BoxedImpls missing delegated foreign unexported method (*example.com/foreign.Base).secret for *example.com/user.Wrapped; got %+v", sum.BoxedImpls)
 	}
 	boxFS, ok := sum.Func("example.com/user.Box")
 	if !ok {
@@ -78,12 +78,12 @@ func Box(b *foreign.Base) foreign.Object {
 	}
 	foundFuncSecret := false
 	for _, bi := range boxFS.BoxedImpls {
-		if bi.ConcreteMethod == "(*example.com/user.Wrapped).secret" {
+		if bi.ConcreteMethod == "(*example.com/foreign.Base).secret" && bi.Receiver == "*example.com/user.Wrapped" {
 			foundFuncSecret = true
 			break
 		}
 	}
 	if !foundFuncSecret {
-		t.Fatalf("FuncSummary(Box).BoxedImpls missing promoted foreign unexported method (*example.com/user.Wrapped).secret; got %+v", boxFS.BoxedImpls)
+		t.Fatalf("FuncSummary(Box).BoxedImpls missing delegated foreign unexported method (*example.com/foreign.Base).secret for *example.com/user.Wrapped; got %+v", boxFS.BoxedImpls)
 	}
 }
