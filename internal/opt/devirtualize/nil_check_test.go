@@ -1,6 +1,7 @@
 package devirtualize_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -80,5 +81,59 @@ func TestDevirtualizeValueRecvEmitsNilCheckBeforeUnbox(t *testing.T) {
 	if !sawNilCheck || !sawLoad || !nilCheckBeforeLoad {
 		t.Fatalf("expected OpNilCheck before OpLoad in devirtualized value-receiver unbox (nilCheck=%v, load=%v, ordered=%v)\n%s",
 			sawNilCheck, sawLoad, nilCheckBeforeLoad, fn.String())
+	}
+}
+
+func TestDevirtualizeProvenNonNilMakeIfaceSkipsNilCheck(t *testing.T) {
+	p := goir.NewPackage("example.com/nonnil", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	ifaceT := p.AddInterfaceType("example.com/nonnil.R", nil)
+
+	mSig := p.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	p.NewFunc("(*example.com/nonnil.A).Get", mSig)
+	symSlot := p.AddSymbol("R.Get")
+
+	// Concrete OpMakeIface -> proven non-nil, skips OpNilCheck.
+	cSig := p.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/nonnil.FromMakeIface", cSig)
+	b0 := fb.NewBlock()
+	ifc, m1 := b0.AddMemOp(goir.OpMakeIface, fb.InitMem(), 0, 0, ptrI64, []goir.TypeID{ifaceT}, fb.Param(0))
+	res, _ := b0.AddMemOp(goir.OpIfaceCall, m1.ID(), 0, symSlot, 0, []goir.TypeID{i64}, ifc[0].ID())
+	b0.Set(goir.Ret(res[0].ID()))
+	_ = p.AddFunc(fb)
+
+	// Interface-to-interface OpMakeIface -> not proven non-nil, keeps OpNilCheck.
+	i2iSig := p.AddFuncType([]goir.TypeID{ifaceT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb2 := p.NewFuncBuilder("example.com/nonnil.FromI2I", i2iSig)
+	b2 := fb2.NewBlock()
+	ifc2, m2 := b2.AddMemOp(goir.OpMakeIface, fb2.InitMem(), 0, 0, ifaceT, []goir.TypeID{ifaceT}, fb2.Param(0))
+	res2, _ := b2.AddMemOp(goir.OpIfaceCall, m2.ID(), 0, symSlot, 0, []goir.TypeID{i64}, ifc2[0].ID())
+	b2.Set(goir.Ret(res2[0].ID()))
+	_ = p.AddFunc(fb2)
+	p.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "example.com/nonnil",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/nonnil.FromMakeIface", IsRoot: true, IfaceCallSlots: []string{"R.Get"}},
+			{Sym: "example.com/nonnil.FromI2I", IsRoot: true, IfaceCallSlots: []string{"R.Get"}},
+			{Sym: "(*example.com/nonnil.A).Get"},
+		},
+		BoxedImpls: []goir.IfaceImpl{{SlotKey: "R.Get", ConcreteMethod: "(*example.com/nonnil.A).Get"}},
+	}}, ipa.PlanOptions{EntryID: "example.com/nonnil"})
+
+	work := p.Derive()
+	if err := devirtualize.Run(work, facts, devirtualize.Options{GuardedWPD: true}); err != nil {
+		t.Fatalf("devirtualize.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+	if d1 := work.Func("example.com/nonnil.FromMakeIface").String(); strings.Contains(d1, "NilCheck") || strings.Contains(d1, "IfaceCall") {
+		t.Fatalf("concrete OpMakeIface should skip NilCheck:\n%s", d1)
+	}
+	if d2 := work.Func("example.com/nonnil.FromI2I").String(); !strings.Contains(d2, "NilCheck") || !strings.Contains(d2, "IfaceType") {
+		t.Fatalf("interface-to-interface OpMakeIface must emit NilCheck:\n%s", d2)
 	}
 }

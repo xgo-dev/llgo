@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -177,5 +178,110 @@ func NarrowInterface(rw ReadWriter) Writer {
 	}
 	if !sawAssertI2I {
 		t.Fatal("NarrowInterface (ReadWriter -> Writer) must call runtime.assertI2ITab")
+	}
+}
+
+func TestLowerPostRewritesAndIntToPtrRoot(t *testing.T) {
+	pkg := goir.NewPackage("main", 8, 8)
+	uptrT, unsafePtrT := pkg.AddBasicType(goir.TypeUintptr), pkg.AddBasicType(goir.TypeUnsafePtr)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	valT := pkg.AddStructType("main.T", []goir.FieldDesc{{Name: "X", PkgPath: "main", TypeID: i64T}})
+	ptrValT := pkg.AddPointerType(valT)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	valMethodSig := pkg.AddFuncType([]goir.TypeID{valT}, nil, directive.CallConvGo, false)
+	srcIfaceT := pkg.AddInterfaceType("main.I", []goir.MethodDesc{{Name: "F", PkgPath: "main", SigID: voidSig}})
+	dstIfaceT := pkg.AddInterfaceType("main.J", []goir.MethodDesc{
+		{Name: "F", PkgPath: "main", SigID: voidSig},
+		{Name: "G", PkgPath: "main", SigID: voidSig},
+	})
+	for _, m := range []string{"(main.T).F", "(main.T).Other"} {
+		fb := pkg.NewFuncBuilder(m, valMethodSig)
+		fb.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fb)
+	}
+	pkg.AddFunc(pkg.NewFuncBuilder("runtime.GC", voidSig))
+
+	// 1. OpConvert uintptr -> unsafe.Pointer must be rooted across safepoint.
+	f1 := pkg.NewFuncBuilder("main.intToPtrRoot", pkg.AddFuncType([]goir.TypeID{uptrT}, []goir.TypeID{unsafePtrT}, directive.CallConvGo, false))
+	b1 := f1.NewBlock()
+	ptrVal := b1.AddOp(goir.OpConvert, unsafePtrT, ssa.NoValue, 0, 0, unsafePtrT, f1.Param(0))
+	_, _ = b1.AddCall(f1.InitMem(), pkg.InternSymbol("runtime.GC"), nil)
+	b1.Set(goir.Ret(ptrVal.ID()))
+	pkg.AddFunc(f1)
+
+	// 2. Non-empty OpTypeAssert and OpMakeIface rewrite panicAssert -> rtPanicAssertIface.
+	f2 := pkg.NewFuncBuilder("main.assertIface", pkg.AddFuncType([]goir.TypeID{srcIfaceT}, []goir.TypeID{valT, dstIfaceT}, directive.CallConvGo, false))
+	b2 := f2.NewBlock()
+	asserted, m2 := b2.AddMemOp(goir.OpTypeAssert, f2.InitMem(), 0, 0, valT, []goir.TypeID{valT}, f2.Param(0))
+	convIface, _ := b2.AddMemOp(goir.OpMakeIface, m2.ID(), 0, 0, srcIfaceT, []goir.TypeID{dstIfaceT}, f2.Param(0))
+	b2.Set(goir.Ret(asserted[0].ID(), convIface[0].ID()))
+	pkg.AddFunc(f2)
+
+	// 3. OpNilCheck(OpIfaceData(ifc)) rewrites checkNil -> rtPanicWrap; multi-method matches SSA receiver "F", not unrelated "Other"; FlagNonNil skips rewrite.
+	f3Sig := pkg.AddFuncType([]goir.TypeID{srcIfaceT}, nil, directive.CallConvGo, false)
+	f3 := pkg.NewFuncBuilder("main.devirtFallback", f3Sig)
+	b3 := f3.NewBlock()
+	_, _ = b3.AddMemOp(goir.OpNilCheck, f3.InitMem(), 0, 0, 0, nil, b3.AddOp(goir.OpIfaceData, ptrValT, ssa.NoValue, 0, 0, 0, f3.Param(0)).ID())
+	b3.Set(goir.Ret())
+	pkg.AddFunc(f3)
+
+	f5 := pkg.NewFuncBuilder("main.devirtMultiUnrelated", pkg.AddFuncType([]goir.TypeID{dstIfaceT, valT}, nil, directive.CallConvGo, false))
+	b5 := f5.NewBlock()
+	dp5 := b5.AddOp(goir.OpIfaceData, ptrValT, ssa.NoValue, 0, 0, 0, f5.Param(0))
+	_, m5 := b5.AddMemOp(goir.OpNilCheck, f5.InitMem(), 0, 0, 0, nil, dp5.ID())
+	ld5 := b5.AddOp(goir.OpLoad, valT, m5.ID(), 0, 0, valT, dp5.ID())
+	_, m5b := b5.AddCall(m5.ID(), pkg.InternSymbol("(main.T).Other"), nil, f5.Param(1))
+	_, _ = b5.AddCall(m5b.ID(), pkg.InternSymbol("(main.T).F"), nil, ld5.ID())
+	b5.Set(goir.Ret())
+	pkg.AddFunc(f5)
+
+	f6 := pkg.NewFuncBuilder("main.devirtNonNil", f3Sig)
+	b6 := f6.NewBlock()
+	_, m6 := b6.AddMemOp(goir.OpNilCheck, f6.InitMem(), 0, 0, 0, nil, b6.AddOp(goir.OpIfaceData, ptrValT, ssa.NoValue, 0, 0, 0, f6.Param(0)).ID())
+	m6.SetFlags(goir.FlagNonNil)
+	b6.Set(goir.Ret())
+	pkg.AddFunc(f6)
+	pkg.Freeze()
+
+	cgu, err := lower.Run(pkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if countCallPrefix(cgu.Func("main.intToPtrRoot"), "runtime.gcPush") == 0 {
+		t.Fatal("expected runtime.gcPush* for OpIntToPtr live across safepoint")
+	}
+	if lf2 := cgu.Func("main.assertIface"); countCallSym(lf2, "runtime.rtPanicAssertIface") != 2 || countCallSym(lf2, "runtime.panicAssert") != 0 {
+		t.Fatal("main.assertIface expected 2 rtPanicAssertIface and 0 panicAssert")
+	}
+	if lf3 := cgu.Func("main.devirtFallback"); countCallSym(lf3, "runtime.rtPanicWrap") != 1 || countCallSym(lf3, "runtime.checkNil") != 0 {
+		t.Fatal("main.devirtFallback expected 1 rtPanicWrap and 0 checkNil")
+	}
+	var wrapSym string
+	lf5 := cgu.Func("main.devirtMultiUnrelated")
+	for bi := range lf5.NumBlocks() {
+		blk := lf5.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			if v := blk.Value(vi); v.Op == lir.OpCall && v.AuxSym == "runtime.rtPanicWrap" && v.NumArgs() == 3 {
+				wrapSym = lf5.Value(v.ArgID(1)).AuxSym
+			}
+		}
+	}
+	if g := findGlobal(cgu, wrapSym); g == nil || string(g.Data) != "F" {
+		t.Fatalf("devirtMultiUnrelated wrapped method = %v, want F", g)
+	}
+	if countCallSym(cgu.Func("main.devirtNonNil"), "runtime.rtPanicWrap") != 0 {
+		t.Fatal("devirtNonNil unexpectedly emitted rtPanicWrap")
+	}
+	for _, g := range cgu.Globals {
+		if strings.HasPrefix(g.Sym, "main.$str.") && string(g.Data) == "Other" {
+			t.Fatalf("unexpectedly interned unused method string Other in %s", g.Sym)
+		}
+	}
+	if wd := cgu.Func("runtime.rtPanicWrap"); wd == nil || !wd.Spec.HasAttr(lir.AttrCold) {
+		t.Fatal("runtime.rtPanicWrap missing AttrCold")
+	}
+	if !gcshadow.IsNoHeapArgTrapCall(&lir.Value{Op: lir.OpCall, AuxSym: "runtime.rtPanicWrap"}) ||
+		gcshadow.IsNoHeapArgTrapCall(&lir.Value{Op: lir.OpCall, AuxSym: "runtime.rtPanicAssertIface"}) {
+		t.Fatal("unexpected gcshadow.IsNoHeapArgTrapCall classification for rtPanicWrap/rtPanicAssertIface")
 	}
 }

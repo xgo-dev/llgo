@@ -167,3 +167,118 @@ func TestCoroPrunesSuspendSitesInConstDeadBranch(t *testing.T) {
 		t.Fatalf("dead-branch suspend must NOT generate $resume:\n%s", out.Func("demo.DeadBranchSuspend$resume").String())
 	}
 }
+
+func TestInitialFrameFlagsMetadata(t *testing.T) {
+	pkg := goir.NewPackage("demo", 8, 8)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64)
+	arr8 := pkg.AddArrayType(i64, 8)     // 64B (CursorOK boundary)
+	arr10 := pkg.AddArrayType(i64, 10)   // 80B (>64B, !CursorOK)
+	arr8K := pkg.AddArrayType(i64, 8192) // 65536B (>CoroMaxEncodedRetBytes)
+	emptyStruct := pkg.AddStructType("demo.Empty", nil)
+
+	pkg.NewFunc("demo.Clean", pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false))
+	symClean := pkg.AddSymbol("demo.Clean")
+
+	addRetFn := func(sym string, retT goir.TypeID) {
+		var rets []goir.TypeID
+		if retT != 0 {
+			rets = []goir.TypeID{retT}
+		}
+		fb := pkg.NewFuncBuilder(sym, pkg.AddFuncType([]goir.TypeID{uptr}, rets, directive.CallConvGo, false))
+		b0 := fb.NewBlock()
+		_, _ = b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+		if retT == 0 {
+			b0.Set(goir.Ret())
+		} else {
+			b0.Set(goir.Ret(b0.AddOp(goir.OpConstZero, retT, ssa.NoValue, 0, 0, 0).ID()))
+		}
+		pkg.AddFunc(fb)
+	}
+	addRetFn("demo.VoidFn", 0)
+	addRetFn("demo.Ret64Fn", arr8)
+	addRetFn("demo.Ret80Fn", arr10)
+	addRetFn("demo.Ret64KiBFn", arr8K)
+
+	// Deferred suspending function with named result slot.
+	{
+		fb := pkg.NewFuncBuilder("demo.DeferRet8Fn", pkg.AddFuncType([]goir.TypeID{uptr, ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false))
+		b0 := fb.NewBlock()
+		resSlot, m0 := b0.AddMemOp(goir.OpAlloc, fb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+		fb.SetResultSlots([]ssa.ValueID{resSlot[0].ID()})
+		_, m1 := b0.AddMemOp(goir.OpDeferPush, m0.ID(), 0, symClean, 0, nil, fb.Param(1))
+		r, m2 := b0.AddMemOp(goir.OpChanRecv, m1.ID(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+		_, m3 := b0.AddMemOp(goir.OpStore, m2.ID(), 0, 0, 0, nil, resSlot[0].ID(), r[0].ID())
+		_, m4 := b0.AddMemOp(goir.OpDeferRun, m3.ID(), 0, 0, 0, nil)
+		rv, _ := b0.AddMemOp(goir.OpLoad, m4.ID(), 0, 0, 0, []goir.TypeID{i64}, resSlot[0].ID())
+		b0.Set(goir.Ret(rv[0].ID()))
+		pkg.AddFunc(fb)
+	}
+
+	// Trailing zero-sized multi-return (int64, struct{}) -> 16B.
+	{
+		fb := pkg.NewFuncBuilder("demo.TrailingZeroRetFn", pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{i64, emptyStruct}, directive.CallConvGo, false))
+		b0 := fb.NewBlock()
+		r, _ := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+		b0.Set(goir.Ret(r[0].ID(), b0.AddOp(goir.OpConstZero, emptyStruct, ssa.NoValue, 0, 0, 0).ID()))
+		pkg.AddFunc(fb)
+	}
+
+	facts := makeFacts("demo",
+		goir.FuncSummary{Sym: "demo.Clean", LocalSafepoint: true},
+		goir.FuncSummary{Sym: "demo.VoidFn", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.Ret64Fn", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.Ret80Fn", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.Ret64KiBFn", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.DeferRet8Fn", LocalSuspend: true, DirectCalls: []string{"demo.Clean"}},
+		goir.FuncSummary{Sym: "demo.TrailingZeroRetFn", LocalSuspend: true},
+	)
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+
+	for _, tc := range []struct {
+		sym        string
+		wantDefer  bool
+		wantCursor bool
+		wantRetSz  uint32
+	}{
+		{"demo.VoidFn", false, true, 0},
+		{"demo.Ret64Fn", false, true, 64},
+		{"demo.Ret80Fn", false, false, 80},
+		{"demo.Ret64KiBFn", false, false, 0},
+		{"demo.DeferRet8Fn", true, true, 8},
+		{"demo.TrailingZeroRetFn", false, true, 16},
+	} {
+		fn := out.Func(tc.sym)
+		var flags uint32
+		var found bool
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for pos := range b.NumValues() {
+				v := fn.Value(b.ValueID(pos))
+				if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+					fn.Value(v.ArgID(0)).Op() == goir.OpFieldAddr && fn.Value(v.ArgID(0)).AuxInt() == 3 &&
+					fn.Value(v.ArgID(1)).Op() == goir.OpConstInt {
+					flags, found = uint32(fn.Value(v.ArgID(1)).AuxInt()), true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s did not store frame.Flags", tc.sym)
+		}
+		if ((flags&coro.FrameHeaderFlagHasDefer) != 0) != tc.wantDefer ||
+			((flags&coro.FrameHeaderFlagCursorOK) != 0) != tc.wantCursor ||
+			((flags&coro.FrameHeaderRetSizeMask)>>coro.FrameHeaderRetSizeShift) != tc.wantRetSz {
+			t.Errorf("%s flags=0x%x mismatch", tc.sym, flags)
+		}
+	}
+	if meta, ok := out.CoroFrameMeta("demo.DeferRet8Fn"); !ok || len(meta.ResultSlotOffsets) != 1 || meta.ResultSlotOffsets[0] < meta.HeaderBytes {
+		t.Fatalf("demo.DeferRet8Fn ResultSlotOffsets=%v (ok=%v)", meta.ResultSlotOffsets, ok)
+	}
+	if total, offs := goir.MultiResultLayout(out.Func("demo.TrailingZeroRetFn").Sig()); total != 16 || len(offs) != 2 || offs[0] != 0 || offs[1] != 8 {
+		t.Fatalf("MultiResultLayout(int64, struct{}) = (%d, %v)", total, offs)
+	}
+}
