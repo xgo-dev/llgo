@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -125,6 +126,10 @@ func SamePkg() (*Char, Int) {
 		t.Fatalf("SamePkg file consts = %q, want [/tmp/work/c/c.go\\x00]", cStrs)
 	}
 
+	absOther := "/abs/other.xgo"
+	if runtime.GOOS == "windows" {
+		absOther = "C:/abs/other.xgo"
+	}
 	// Main package importing example.com/c via L1 ExportData.
 	// Line numbers are explicit and checked below:
 	mainSrc := "package main\n" + // line 1
@@ -164,7 +169,7 @@ func SamePkg() (*Char, Int) {
 		"func Overridden() (*c.Char, c.Int) {\n" + // line 100
 		"\treturn c.SRC_FILE, c.SRC_LINE\n" + // line 101
 		"}\n" + // line 102
-		"//line /abs/other.xgo:200\n" + // absolute path outside trim prefix
+		"//line " + absOther + ":200\n" + // absolute path outside trim prefix
 		"func OverriddenAbs() (*c.Char, c.Int) {\n" + // line 200
 		"\treturn c.SRC_FILE, c.SRC_LINE\n" + // line 201
 		"}\n"
@@ -276,8 +281,8 @@ func SamePkg() (*Char, Int) {
 		t.Fatalf("Overridden consts: ints=%v strs=%q hasGlobal=%v", oI, oS, oG)
 	}
 	aI, aS, aG := collectFuncConsts(mPkg.Func("main.OverriddenAbs"))
-	if aG || len(aI) != 1 || aI[0] != 201 || len(aS) != 1 || aS[0] != "/abs/other.xgo\x00" {
-		t.Fatalf("OverriddenAbs consts: ints=%v strs=%q hasGlobal=%v", aI, aS, aG)
+	if aG || len(aI) != 1 || aI[0] != 201 || len(aS) != 1 || aS[0] != absOther+"\x00" {
+		t.Fatalf("OverriddenAbs consts: ints=%v strs=%q hasGlobal=%v (want %q)", aI, aS, aG, absOther+"\x00")
 	}
 }
 
