@@ -34,19 +34,20 @@ type analyzeState struct {
 	importersOf   map[string][]string
 
 	// Monotone reachability sets and iterative worklist queues.
-	inImportGraph    map[string]bool
-	pkgReachable     map[string]bool
-	pkgInitReachable map[string]bool
-	initStmtLive     map[string][]bool
-	symReachable     map[string]bool
-	funcReachable    map[string]bool
-	slotCalled       map[string]bool
-	liveBoxedBySlot  map[string]map[string]struct{}
-	pkgMethodsByKey  map[string]map[string][]string
-	liveMethodNames  map[string]bool
-	ifaceMethodSets  map[string][]string
-	qualSlotsByBare  map[string][]string
-	liveRecvSlots    map[string]map[string]string
+	inImportGraph        map[string]bool
+	pkgReachable         map[string]bool
+	pkgInitReachable     map[string]bool
+	initStmtLive         map[string][]bool
+	symReachable         map[string]bool
+	funcReachable        map[string]bool
+	slotCalled           map[string]bool
+	liveBoxedBySlot      map[string]map[string]struct{}
+	liveBoxedByMethodKey map[string]map[string]struct{}
+	pkgMethodsByKey      map[string]map[string][]string
+	liveMethodNames      map[string]bool
+	ifaceMethodSets      map[string][]string
+	qualSlotsByBare      map[string][]string
+	liveRecvSlots        map[string]map[string]string
 
 	allMTActivated      bool
 	methodMetaActivated bool
@@ -106,6 +107,7 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		funcReachable:          make(map[string]bool, totalFuncs),
 		slotCalled:             make(map[string]bool),
 		liveBoxedBySlot:        make(map[string]map[string]struct{}),
+		liveBoxedByMethodKey:   make(map[string]map[string]struct{}),
 		pkgMethodsByKey:        make(map[string]map[string][]string, len(summaries)),
 		liveMethodNames:        make(map[string]bool),
 		ifaceMethodSets:        make(map[string][]string),

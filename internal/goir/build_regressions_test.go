@@ -202,7 +202,7 @@ func ShiftFloatConst(x int) int           { return x << 1. }
 	var foundSliceBox, foundStringBox bool
 	for i := range pkg.NumTypes() {
 		ty := pkg.Type(goir.TypeID(i))
-		if ty.Kind() == goir.TypeStruct && strings.HasSuffix(ty.Name(), ".box") && ty.NumFields() == 2 {
+		if ty.Kind() == goir.TypeStruct && strings.HasPrefix(ty.Name(), "example.com/reg.box[") && ty.NumFields() == 2 {
 			if ty.FieldType(0).Kind() == goir.TypeSlice {
 				foundSliceBox = true
 			} else if ty.FieldType(0).Kind() == goir.TypeString {

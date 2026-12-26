@@ -266,9 +266,22 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 			if !ok || fn == nil {
 				continue
 			}
-			// Skip unexported promoted methods owned by a foreign package (which
-			// cannot be wrapped or satisfied outside their declaring package).
+			// For unexported promoted methods owned by a foreign package, retain
+			// the underlying embedded concrete method target so IPA keeps
+			// its defining package reachable when boxed against a matching interface.
 			if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+				fnSig, _ := fn.Type().(*gotypes.Signature)
+				if fnSig == nil || fnSig.Recv() == nil {
+					continue
+				}
+				if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
+					continue
+				}
+				out = append(out, IfaceImpl{
+					SlotKey:        canonicalIfaceSlotKey(fn, b.localNamedScope),
+					ConcreteMethod: b.funcSym(fn),
+					Receiver:       recvName,
+				})
 				continue
 			}
 			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
