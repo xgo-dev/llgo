@@ -171,7 +171,7 @@ func computeDeadMethodMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liv
 				case goir.OpCoroSuspend:
 					mark(sym)
 				case goir.OpPreemptCheck:
-					if !fn.SuppressLoopPreempt() {
+					if !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock) {
 						mark(sym)
 					}
 				case goir.OpIfaceCall:

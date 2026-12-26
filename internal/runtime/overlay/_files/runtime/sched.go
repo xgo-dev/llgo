@@ -37,6 +37,7 @@ type mState struct {
 	lockedThread      int32
 	locks             int32
 	inlineSpawnDepth  int32
+	preemptStepDepth  int32
 	tls               *tlsState
 	p                 unsafe.Pointer // *pState (atomic)
 	oldP              unsafe.Pointer // *pState (affinity hint)
@@ -48,6 +49,11 @@ type mState struct {
 	retakePending     uint32
 	inSyscallDetached uint32
 	sysmonInCSince    int64
+	preemptRunSeq     uint32
+	preemptState      uint32
+	preemptInStepG    uint32
+	preemptLastSeq    uint32
+	preemptSinceNs    int64
 	randState         uint64
 	goidCache         uint64
 	goidCacheEnd      uint64
@@ -485,11 +491,6 @@ func exitsyscall() {
 	exitsyscallSlow(mp)
 }
 
-//go:nosplit
-func preemptCheck() {
-	gcSTWCheck()
-}
-
 // --- Coroutine Suspend / Park / Ready / Spawn ---
 
 //go:nosplit
@@ -576,6 +577,9 @@ func goreadyMode(gp *g, next bool) {
 		}
 		gp.parked, gp.parkState, gp.waitReason, gp.status = false, gParkNone, waitReasonZero, gRunnable
 		pRunqPut((*pState)(gMainM.p), gp, next)
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 		return
 	}
 	for {
@@ -599,7 +603,8 @@ func goreadyMode(gp *g, next bool) {
 					rtWakeP()
 					return
 				}
-				if pRunqPut(pp, gp, next) && rtAtomicLoadRelaxed32(&pp.directHandoffs) >= 1 &&
+				directHandoff := pRunqPut(pp, gp, next)
+				if directHandoff && rtAtomicLoadRelaxed32(&pp.directHandoffs) >= 1 &&
 					rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 					(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
 					return
@@ -615,6 +620,7 @@ func goreadyMode(gp *g, next bool) {
 
 //go:nosplit
 func rtMaybeStepNewG(gp *g) {
+	rtSysmonEnsureStarted()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
@@ -628,6 +634,9 @@ func rtMaybeStepNewG(gp *g) {
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
 		runqPut(gp, true)
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 		return
 	}
 	mp.inlineSpawnDepth++
@@ -645,11 +654,7 @@ func newproc(fn, args unsafe.Pointer) {
 	_ = rtCurrentG()
 	rtEnableMultiM()
 	gp := rtAllocG()
-	gp.fn = fn
-	gp.arg = args
-	gp.hasArg = args != nil
-	gp.isFuncVal = false
-	gp.status = gRunnable
+	gp.fn, gp.arg, gp.hasArg, gp.isFuncVal, gp.status = fn, args, args != nil, false, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
@@ -669,9 +674,7 @@ func newprocFunc(f func()) {
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
 	gp := rtAllocG()
-	gp.fn = fnPtr
-	gp.isFuncVal = true
-	gp.status = gRunnable
+	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)

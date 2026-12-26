@@ -158,10 +158,7 @@ func rtStepG(gp *g) {
 
 	t := rtCurTLS()
 	mp := t.m
-	prevG := t.curG
-	prevGC := t.gcFrame
-	prevClosureCtx := t.closureCtx
-	prevActive := mp.activeLoop
+	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	prevEHPanic, prevEHSlot := ehSaveAndClear()
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
@@ -170,16 +167,21 @@ func rtStepG(gp *g) {
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
 	}
-	t.curG = unsafe.Pointer(gp)
-	t.gcFrame = gp.gcFrame
-	t.closureCtx = nil
-	t.suspFrame = nil
+	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 	mp.activeLoop = true
 
-	gp.m = mp
-	gp.status = gRunning
-	gp.parked = false
-	gp.parkState = gParkNone
+	gp.m, gp.status, gp.parked, gp.parkState = mp, gRunning, false, gParkNone
+	preemptTracked := false
+	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
+	if mp.preemptInStepG == 0 {
+		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 1)
+		preemptTracked = true
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+			rtPreemptOnStepStartWakeOrClear(mp)
+		}
+	} else if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		rtPreemptOnStepEndClear(mp)
+	}
 
 	if !gp.started {
 		gp.started = true
@@ -205,9 +207,8 @@ func rtStepG(gp *g) {
 			rtFinishG(gp)
 		}
 	} else if gp.rootFrame != nil {
-		prevStatus := mp.scratchResumeStatus
-		prevIsRoot := mp.scratchResumeIsRoot
-		prevPendingEx := mp.pendingUnwindEx
+		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
+		prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
 		mp.pendingUnwindEx = nil
 
 		for {
@@ -321,19 +322,24 @@ func rtStepG(gp *g) {
 
 		mp.scratchResumeStatus = prevStatus
 		mp.scratchResumeIsRoot = prevIsRoot
+		mp.scratchDirectNoRetFrame = prevDirectNoRet
 		mp.pendingUnwindEx = prevPendingEx
 	} else {
 		gp.gcFrame = nil
 		rtFinishG(gp)
 	}
 
+	if preemptTracked {
+		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
+	}
+	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		rtPreemptOnStepEndClear(mp)
+	}
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
 	}
-	t.curG = prevG
-	t.gcFrame = prevGC
-	t.closureCtx = prevClosureCtx
+	t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
 	ehRestore(prevEHPanic, prevEHSlot)
 
 	gcSTWCheck()
@@ -578,6 +584,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		seq := rtAtomicLoad32(&gMainM.parkFutex)
 		rtAtomicStoreSeq32(&rtMainParked, 1)
 		mp.activePanic = ehActivePanicPtr()
+		savedInStep := rtPreemptPauseDispatch(mp)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 		rtAtomicFence()
 		nextDeadline = rtNextTimerDeadlineNs()
@@ -601,6 +608,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 		}
 		rtAtomicStoreSeq32(&rtMainParked, 0)
 		rtExitIdleM(mp)
+		rtPreemptResumeDispatch(mp, savedInStep)
 		mp.activePanic = nil
 		if rtTimerCount() > 0 {
 			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
@@ -724,12 +732,14 @@ func rtScheduleLoop() {
 	mp := rtCurrentM()
 	prev := mp.activeLoop
 	mp.activeLoop = true
+	dispTracked := rtPreemptEnterDispatch(mp)
 	for !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
 		(rtMultiM != 0 && rtAtomicLoad64(&rtNumG) > 1) {
 		if !rtScheduleStep(true) {
 			break
 		}
 	}
+	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
 }

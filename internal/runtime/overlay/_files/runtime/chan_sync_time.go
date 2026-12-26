@@ -94,19 +94,21 @@ func claimSudog(sg *sudog) bool {
 
 //go:nosplit
 func completeSudog(sg *sudog, success, closed bool) *g {
+	gp := sg.g
+	done := sg.selectDone
 	sg.success, sg.closed = success, closed
 	if rtMultiM == 0 {
 		sg.completed = 1
-		if sg.selectDone != nil {
-			*sg.selectDone = 1
+		if done != nil {
+			*done = 1
 		}
-		return sg.g
+		return gp
 	}
 	rtAtomicStore32(&sg.completed, 1)
-	if sg.selectDone != nil {
-		rtAtomicStore32(sg.selectDone, 1)
+	if done != nil {
+		rtAtomicStore32(done, 1)
 	}
-	return sg.g
+	return gp
 }
 
 //go:nosplit

@@ -17,6 +17,7 @@ type PlanOptions struct {
 	EntryID             string
 	KeepAllSafeStd      []string
 	PluginHostOpenWorld bool // Host loads dynamic plugins; preserves all method tables & disables closed-world devirt/nosuspend on open slots
+	EnableLoopPreempt   bool // Enable cooperative loop-backedge preemption analysis & lowering when UsesGoSpawn, C callbacks, or open-world plugins are reachable
 	BuildConfigSalt     [32]byte
 }
 
@@ -28,9 +29,14 @@ func PlanKey(deps map[string][32]byte, entry [32]byte, opts PlanOptions) [32]byt
 	slices.Sort(keep)
 	keep = slices.Compact(keep)
 	h := sha256.New()
-	h.Write([]byte("llgo-ipa-plan-v2\x00"))
+	h.Write([]byte("llgo-ipa-plan-v3\x00"))
 	h.Write(opts.BuildConfigSalt[:])
 	if opts.PluginHostOpenWorld {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	if opts.EnableLoopPreempt {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})

@@ -72,6 +72,7 @@ type BuildMetrics struct {
 // PackageArtifact holds intermediate Stage 6/7 outputs returned by InspectPackages.
 type PackageArtifact struct {
 	PkgPath string
+	Facts   *ipa.ProgramFacts
 	CGU     *lir.CGU
 	IR      string
 	Object  []byte
@@ -717,6 +718,7 @@ func (d *Driver) InspectPackages(
 
 		out[pkgPath] = &PackageArtifact{
 			PkgPath: pkgPath,
+			Facts:   prepared.facts,
 			CGU:     cgu,
 			IR:      compiled.IR,
 			Object:  compiled.Object,

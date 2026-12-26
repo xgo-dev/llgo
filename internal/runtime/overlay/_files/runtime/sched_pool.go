@@ -308,7 +308,7 @@ func chanZeroElem(dst unsafe.Pointer, size uintptr) {
 //go:nosplit
 func rtIncNumG() {
 	if rtMultiM == 0 {
-		rtNumG++
+		rtAtomicStore64(&rtNumG, rtNumG+1)
 		rtGoroutinesCreated++
 	} else {
 		rtAtomicXadd64(&rtNumG, 1)
@@ -333,7 +333,7 @@ func rtFinishG(gp *g) {
 		gp.lockedM = nil
 	}
 	if rtMultiM == 0 {
-		rtNumG--
+		rtAtomicStore64(&rtNumG, rtNumG-1)
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
 	}

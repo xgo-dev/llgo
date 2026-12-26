@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 1
+const rawSummaryCodecVersion uint32 = 2
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 	return bincodec.PackBits8(
@@ -240,7 +240,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
 	w.WriteUint8(packReachUses(fs.ReachUses, hasBodyHash))
 	w.WriteUint8(uint8(fs.RuntimeInit))
-	w.WriteUint8(bincodec.PackBits8(
+	w.WriteUvarint(bincodec.PackBits(
 		fs.HasIndirectCall,
 		fs.LocalSuspend,
 		fs.LocalSafepoint,
@@ -249,6 +249,8 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.IsRoot,
 		fs.IsDecl,
 		fs.InlineCandidate,
+		fs.SuppressLoopPreempt,
+		fs.LoopsNoSuspend,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -406,7 +408,12 @@ func (r *sumReader) localEscape() LocalEscape {
 }
 
 func (r *sumReader) funcSummary(fs *FuncSummary) {
-	b, rt, flags := r.ReadUint8(), r.ReadUint8(), r.ReadUint8()
+	b, rt := r.ReadUint8(), r.ReadUint8()
+	flags := r.ReadUvarint()
+	if r.Err() == nil && flags & ^uint64(0x3ff) != 0 {
+		r.Failf("invalid func summary flags 0x%x", flags)
+		return
+	}
 	ru, hasBodyHash := unpackReachUses(b, rt)
 	fs.ReachUses = ru
 	fs.HasIndirectCall = flags&(1<<0) != 0
@@ -417,6 +424,8 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.IsRoot = flags&(1<<5) != 0
 	fs.IsDecl = flags&(1<<6) != 0
 	fs.InlineCandidate = flags&(1<<7) != 0
+	fs.SuppressLoopPreempt = flags&(1<<8) != 0
+	fs.LoopsNoSuspend = flags&(1<<9) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

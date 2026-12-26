@@ -29,6 +29,9 @@ func gcSTWCheck() {}
 func gcSTWPark() {}
 
 //go:nosplit
+func gcSTWWait(seq uint32) { _ = seq }
+
+//go:nosplit
 func gcFlushAndReleaseMCache(mp *mState) { _ = mp }
 
 //go:nosplit

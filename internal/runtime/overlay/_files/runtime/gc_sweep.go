@@ -495,6 +495,7 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 //
 //go:nosplit
 func rtGCBeginMarkLocked() {
+	rtSysmonQuiesceForGC()
 	gcFlushAllTLABs()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
 	gcClearAllMarks()

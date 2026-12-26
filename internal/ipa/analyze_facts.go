@@ -107,8 +107,11 @@ func (a *analyzeState) propagateCallFacts() {
 		isShared := a.effectiveSharedStd[rec.pkgPath]
 		s := a.pkgByPath[rec.pkgPath]
 
-		susp := fs.LocalSuspend || fs.HasIndirectCall
-		sp := fs.LocalSafepoint || susp
+		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
+			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
+		loopPreempt := loopPoll && !fs.LoopsNoSuspend
+		susp := fs.LocalSuspend || fs.HasIndirectCall || loopPreempt
+		sp := fs.LocalSafepoint || susp || loopPoll
 		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil
 
 		for _, callee := range fs.DirectCalls {

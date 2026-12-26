@@ -19,7 +19,7 @@ const maxSlotDeriveDepth = 8
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	sym := fn.Sym()
 	if isLowerInitSym(pkg.PkgPath(), sym) {
-		if pkg.PkgPath() != "runtime" && !pkg.Policy().SuppressLoopPreempt() {
+		if !pkg.Policy().IsRuntimePkg() {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		}
 		return
@@ -46,7 +46,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	spec.Vis = lir.VisHidden
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
 		if !meta.HasLoopSuspend || meta.NumSites >= 3 ||
-			(pkg.PkgPath() != "main" && !pkg.Policy().SuppressLoopPreempt() && fn.NumBlocks() >= 10) {
+			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 		}
 	} else if fn.IsNoInline() {
@@ -64,7 +64,7 @@ func classifyNormalFuncSizeAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 		return 0
 	}
 	pkgPath := pkg.PkgPath()
-	if pkgPath == "main" || pkg.Policy().SuppressLoopPreempt() ||
+	if pkgPath == "main" || pkg.Policy().IsRuntimePkg() ||
 		pkgPath == "internal/bytealg" || pkgPath == "internal/stringslite" {
 		return 0
 	}
@@ -195,6 +195,7 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 		}
 		sym := fn.Sym()
 		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+			strings.HasSuffix(sym, ".$deferChain") ||
 			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
@@ -400,7 +401,8 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		}
 	}
 	sym := goFn.Sym()
-	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind")
+	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, ".$deferChain")
 	isExprWrapper := strings.HasSuffix(sym, "$expr")
 	if isUnwindHelper || isExprWrapper {
 		for bi := range fn.NumBlocks() {

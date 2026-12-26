@@ -118,7 +118,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 	if rtMultiM == 0 {
 		if next {
 			old := (*g)(pp.runnext)
-			pp.runnext = unsafe.Pointer(gp)
+			rtAtomicStorePtr(&pp.runnext, unsafe.Pointer(gp))
 			if old == nil {
 				return pp.runqHead == pp.runqTail
 			}
@@ -128,7 +128,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		t := pp.runqTail
 		if t-h < rtLocalQSize {
 			pp.runq[t&rtLocalQMask] = gp
-			pp.runqTail = t + 1
+			rtAtomicStoreRelaxed32(&pp.runqTail, t+1)
 			return false
 		}
 		pRunqPutSlow(pp, gp, h, t)
@@ -187,7 +187,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 			return false
 		}
 	} else {
-		pp.runqHead = h + n
+		rtAtomicStoreRelaxed32(&pp.runqHead, h+n)
 	}
 	batch[n] = gp
 	for i := uint32(0); i < n; i++ {
@@ -201,7 +201,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 func pRunqGet(pp *pState) *g {
 	if rtMultiM == 0 {
 		if rn := (*g)(pp.runnext); rn != nil && (pp.runqHead == pp.runqTail || pp.runnextStreak < runnextStreakCap) {
-			pp.runnext = nil
+			rtAtomicStorePtr(&pp.runnext, nil)
 			if pp.runqHead != pp.runqTail {
 				pp.runnextStreak++
 			} else {
@@ -211,12 +211,12 @@ func pRunqGet(pp *pState) *g {
 		}
 		if pp.runqHead != pp.runqTail {
 			gp := pp.runq[pp.runqHead&rtLocalQMask]
-			pp.runqHead++
+			rtAtomicStoreRelaxed32(&pp.runqHead, pp.runqHead+1)
 			pp.runnextStreak = 0
 			return gp
 		}
 		if rn := (*g)(pp.runnext); rn != nil {
-			pp.runnext = nil
+			rtAtomicStorePtr(&pp.runnext, nil)
 			pp.runnextStreak = 0
 			return rn
 		}
@@ -275,9 +275,6 @@ func pRunqGet(pp *pState) *g {
 func pRunqEmpty(pp *pState) bool {
 	if pp == nil {
 		return true
-	}
-	if rtMultiM == 0 {
-		return pp.runnext == nil && pp.runqHead == pp.runqTail
 	}
 	return rtAtomicLoadPtr(&pp.runnext) == nil &&
 		rtAtomicLoad32(&pp.runqHead) == rtAtomicLoad32(&pp.runqTail)

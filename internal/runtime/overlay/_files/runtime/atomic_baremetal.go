@@ -32,6 +32,9 @@ func rtAtomicStore32(p *uint32, v uint32) { *p = v }
 func rtAtomicStoreSeq32(p *uint32, v uint32) { *p = v }
 
 //go:nosplit
+func rtAtomicStoreRelaxed32(p *uint32, v uint32) { *p = v }
+
+//go:nosplit
 func rtAtomicCas32(p *uint32, oldVal, newVal uint32) bool {
 	if *p != oldVal {
 		return false
