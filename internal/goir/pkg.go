@@ -300,7 +300,6 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
 	pkgPath      string
-	pkgNames     map[string]string
 	wordSize     int64 // Target Go pointer/word storage width (4 or 8)
 	addrSize     int64 // Target physical C address width (4 or 8, <= wordSize)
 	frozen       atomic.Bool
@@ -593,7 +592,6 @@ func (p *Package) DeriveScratch() *Package {
 	ws, as := p.layoutWidths()
 	return &Package{
 		pkgPath:      p.pkgPath,
-		pkgNames:     maps.Clone(p.pkgNames),
 		wordSize:     ws,
 		addrSize:     as,
 		parent:       p,
