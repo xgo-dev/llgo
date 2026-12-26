@@ -458,6 +458,75 @@ func TestResolveNativeAnchoredClangXXMajorFilterAndCacheInvalidation(t *testing.
 	}
 }
 
+func TestResolveNativeAnchoredLinkerMajorFilterAndCacheInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("shell script mock tools require POSIX host")
+	}
+	origProbe := probeWellKnownPaths
+	probeWellKnownPaths = false
+	t.Cleanup(func() { probeWellKnownPaths = origProbe })
+
+	t.Setenv("LLGO_LLVM_CONFIG", "")
+	t.Setenv("LLVM_CONFIG", "")
+
+	llvm19Dir := filepath.Join(t.TempDir(), "llvm-19", "bin")
+	pathDir := filepath.Join(t.TempDir(), "path-bin")
+	for _, dir := range []string{llvm19Dir, pathDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clang19 := filepath.Join(llvm19Dir, "clang")
+	if err := os.WriteFile(clang19, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 19.1.7\" ;;\n  -dumpversion) echo \"19.1.7\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lld23Body := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"Homebrew LLD 23.1.4\"; fi\n"
+	for _, name := range []string{"wasm-ld-23", "wasm-ld"} {
+		if err := os.WriteFile(filepath.Join(pathDir, name), []byte(lld23Body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", llvm19Dir+string(os.PathListSeparator)+pathDir)
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+
+	// 1. Anchored clang-19 must NOT pair with mismatched wasm-ld-23 or bare wasm-ld (LLD 23).
+	if nt, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang19, CacheDir: cacheDir}); err == nil {
+		t.Fatalf("expected linker mismatch rejection for clang-19, got %+v", nt)
+	}
+
+	// 2. Adding a major-matched wasm-ld-19 on PATH succeeds and caches the fallback.
+	wasmLD19 := filepath.Join(pathDir, "wasm-ld-19")
+	lld19Body := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"Ubuntu LLD 19.1.7 (compatible with GNU linkers)\"; fi\n"
+	if err := os.WriteFile(wasmLD19, []byte(lld19Body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nt1, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang19, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(clang19 + wasm-ld-19): %v", err)
+	}
+	if nt1.Linker != wasmLD19 {
+		t.Fatalf("linker = %q, want major-matched %q", nt1.Linker, wasmLD19)
+	}
+
+	// 3. Installing a sibling wasm-ld in anchorDir must invalidate the cache and promote it.
+	anchorWasmLD := filepath.Join(llvm19Dir, "wasm-ld")
+	if err := os.WriteFile(anchorWasmLD, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nt2, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang19, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(clang19 after anchor wasm-ld added): %v", err)
+	}
+	if nt2.Linker != anchorWasmLD {
+		t.Fatalf("expected anchor wasm-ld %q after cache invalidation, got %q", anchorWasmLD, nt2.Linker)
+	}
+}
+
 func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
 	winEnv := map[string]string{
 		"ProgramFiles":      `C:\Program Files`,

@@ -75,11 +75,11 @@ func versionMajor(ver string) string {
 	return ver[:i]
 }
 
-// wellKnownPathMatchesMajor reports whether a well-known LLVM tool path either
-// carries no explicit major suffix (e.g. /opt/homebrew/opt/llvm/bin/llvm-config)
-// or matches wantMajor (e.g. llvm-23 / llvm@23).
+// wellKnownPathMatchesMajor reports whether a well-known LLVM/LLD tool path
+// either carries no explicit major suffix (e.g. /opt/homebrew/opt/llvm/bin/llvm-config)
+// or matches wantMajor (e.g. llvm-23 / llvm@23 / lld@23).
 func wellKnownPathMatchesMajor(cand, wantMajor string) bool {
-	for _, prefix := range []string{"llvm-", "llvm@"} {
+	for _, prefix := range []string{"llvm-", "llvm@", "lld-", "lld@"} {
 		if idx := strings.Index(cand, prefix); idx >= 0 {
 			if m := versionMajor(cand[idx+len(prefix):]); m != "" {
 				return m == wantMajor
@@ -87,6 +87,23 @@ func wellKnownPathMatchesMajor(cand, wantMajor string) bool {
 		}
 	}
 	return true
+}
+
+func probeLLDMajorVersion(linkerPath string) string {
+	out, err := runTrimmed(linkerPath, "--version")
+	if err != nil || out == "" {
+		return ""
+	}
+	firstLine := out
+	if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
+		firstLine = firstLine[:i]
+	}
+	const marker = "LLD "
+	idx := strings.Index(firstLine, marker)
+	if idx < 0 {
+		return ""
+	}
+	return versionMajor(strings.TrimSpace(firstLine[idx+len(marker):]))
 }
 
 // anchoredLLVMConfigCandidates returns the exact ordered, deduplicated list of
@@ -254,6 +271,158 @@ func findToolInDir(dir, name string) string {
 		return p
 	}
 	return ""
+}
+
+func usesNativeDarwinLD64(spec *target.Spec) bool {
+	if spec != nil && spec.Linker != "" {
+		return false
+	}
+	return runtime.GOOS == "darwin" && (spec == nil || spec.IsDarwin())
+}
+
+func isLLDToolName(name string) bool {
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(name), ".exe"))
+	return base == "wasm-ld" || base == "ld.lld" || base == "lld-link" || base == "ld64.lld"
+}
+
+func anchoredLinkerToolNames(spec *target.Spec) (lldNames []string, customName string, allowSystemLD bool) {
+	if spec != nil && spec.Linker != "" {
+		if isLLDToolName(spec.Linker) {
+			return []string{spec.Linker}, "", false
+		}
+		return nil, spec.Linker, false
+	}
+	if spec != nil && spec.IsWasm() {
+		return []string{"wasm-ld"}, "", false
+	}
+	if (spec != nil && spec.IsWindows()) || (spec == nil && runtime.GOOS == "windows") {
+		return []string{"lld-link", "ld.lld"}, "", false
+	}
+	if (spec != nil && spec.IsDarwin()) || (spec == nil && runtime.GOOS == "darwin") {
+		return []string{"ld64.lld", "ld.lld"}, "", false
+	}
+	return []string{"ld.lld"}, "", true
+}
+
+// anchoredLinkerCandidates returns the exact ordered, deduplicated list of
+// existing linker executables considered by clang-anchored discovery:
+// anchorDir siblings first, then matched-llvm-config binDir siblings, then
+// major-compatible well-known prefixes and PATH entries (plus system ld on
+// ELF targets). Both cold discovery and warm-cache revalidation share this list.
+func anchoredLinkerCandidates(anchorDir, binDir, clangMajor string, spec *target.Spec) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(cand string) {
+		p, ok := checkExecutable(cand)
+		if !ok || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	lldNames, customName, allowSystemLD := anchoredLinkerToolNames(spec)
+	if customName != "" {
+		if anchorDir != "" {
+			add(filepath.Join(anchorDir, withExe(customName)))
+		}
+		if binDir != "" && binDir != anchorDir {
+			add(filepath.Join(binDir, withExe(customName)))
+		}
+		for _, cand := range wellKnownLLVMToolPaths(customName) {
+			add(cand)
+		}
+		if p, err := exec.LookPath(customName); err == nil {
+			add(p)
+		}
+		return out
+	}
+	for _, name := range lldNames {
+		if anchorDir != "" {
+			add(filepath.Join(anchorDir, withExe(name)))
+		}
+	}
+	if binDir != "" && binDir != anchorDir {
+		for _, name := range lldNames {
+			add(filepath.Join(binDir, withExe(name)))
+		}
+	}
+	if clangMajor != "" {
+		for _, name := range lldNames {
+			for _, cand := range wellKnownLLVMToolPaths(name) {
+				if !wellKnownPathMatchesMajor(cand, clangMajor) {
+					continue
+				}
+				add(cand)
+			}
+			for _, pn := range []string{name + "-" + clangMajor, name} {
+				if p, err := exec.LookPath(pn); err == nil {
+					add(p)
+				}
+			}
+		}
+	}
+	if allowSystemLD {
+		if p, err := exec.LookPath("ld"); err == nil {
+			add(p)
+		}
+	}
+	return out
+}
+
+// resolveAnchoredLinker resolves the highest-priority linker matching the
+// anchored clang toolchain (native ld64 on macOS host for Darwin targets;
+// otherwise anchorDir and matched-llvm-config binDir siblings directly,
+// major-verified LLD fallbacks, and system ld on ELF targets) and returns the
+// prefix of rejected higher-priority candidates.
+func resolveAnchoredLinker(anchorDir, binDir, clangMajor string, spec *target.Spec) (selected string, rejected []string) {
+	if usesNativeDarwinLD64(spec) {
+		if out, err := runTrimmed("xcrun", "-find", "ld"); err == nil && out != "" {
+			return out, nil
+		}
+		if p, ok := checkExecutable("/usr/bin/ld"); ok {
+			return p, nil
+		}
+		return "", nil
+	}
+	lldNames, customName, allowSystemLD := anchoredLinkerToolNames(spec)
+	cands := anchoredLinkerCandidates(anchorDir, binDir, clangMajor, spec)
+	if customName != "" {
+		if len(cands) > 0 {
+			return cands[0], nil
+		}
+		return "", nil
+	}
+	trusted := make(map[string]bool)
+	for _, name := range lldNames {
+		if p := findToolInDir(anchorDir, name); p != "" {
+			trusted[p] = true
+		}
+		if binDir != "" && binDir != anchorDir {
+			if p := findToolInDir(binDir, name); p != "" {
+				trusted[p] = true
+			}
+		}
+	}
+	var sysLD string
+	if allowSystemLD {
+		if p, err := exec.LookPath("ld"); err == nil {
+			if resolved, ok := checkExecutable(p); ok {
+				sysLD = resolved
+			}
+		}
+	}
+	for i, cand := range cands {
+		if trusted[cand] {
+			return cand, cands[:i]
+		}
+		if sysLD != "" && cand == sysLD {
+			return cand, cands[:i]
+		}
+		if clangMajor != "" && probeLLDMajorVersion(cand) == clangMajor {
+			return cand, cands[:i]
+		}
+	}
+	return "", cands
 }
 
 func findLinkerInDir(dir string, spec *target.Spec) string {

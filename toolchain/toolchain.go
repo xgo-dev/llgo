@@ -24,9 +24,12 @@ type NativeOptions struct {
 	// Clang optionally anchors discovery on a specific clang executable when
 	// neither LLVMConfig nor LLGO_LLVM_CONFIG/LLVM_CONFIG is set. Symlinks on
 	// the clang binary itself are dereferenced via anchorDirForClang to locate
-	// its bin directory, selecting that clang binary, its sibling llvm-config
-	// (or a major-matched llvm-config fallback), and sibling linkers ahead of
-	// generic PATH probes.
+	// its bin directory, and clang's upstream LLVM major version is probed
+	// (empty for Apple clang). Resolution selects that clang binary and, for
+	// llvm-config, clang++, and LLD linkers, prefers anchorDir siblings (plus
+	// matched-llvm-config bindir siblings for clang++ and linkers) before
+	// major-matched well-known prefixes and PATH fallbacks (never pairing a
+	// mismatched LLVM major).
 	Clang    string
 	CacheDir string
 }
