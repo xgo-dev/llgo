@@ -19,10 +19,15 @@ type entryMainOpts struct {
 	noUnwind       bool
 }
 
-// buildEntryMainCGU synthesizes the minimal OS/Wasm startup entry point
-// `main(argc, argv, envp) int32` (or `main(argc, argv) int32` on Wasm) directly
-// as a verified Layer-2 *lir.CGU with zero C source, zero stdio headers, and
-// zero host libc dependency.
+// buildEntryMainCGU synthesizes the minimal executable startup entry CGU
+// directly as a verified Layer-2 *lir.CGU with zero C source, zero stdio
+// headers, and zero host libc dependency:
+//   - Desktop OS targets: `main(argc, argv, envp) int32`
+//   - Bare-metal embedded targets: `main() int32` with AttrNoUnwind
+//   - WebAssembly executables (`wasip1/wasm` and `js/wasm`, wasm32/wasm64):
+//     `main(argc, argv) int32` plus a weak `_start()` trampoline calling
+//     `main(0, nil)` so CRTNone `wasm-ld` links have a default entry point
+//     while CRTSystem links with `crt1-command.o` cleanly override `_start`.
 func buildEntryMainCGU(spec *target.Spec, initSyms []string, mainSym string) (*lir.CGU, error) {
 	return buildEntryMainCGUWithOpts(spec, initSyms, mainSym, entryMainOpts{})
 }
@@ -128,6 +133,30 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	blk.AddValue(lir.OpCall, tyVoid, 0, mainSym)
 	zero := blk.AddValue(lir.OpConstInt, tyI32, 0, "")
 	blk.Set(lir.BlockRet, []lir.ValueID{zero.ID}, nil)
+
+	if spec != nil && spec.IsWasm() {
+		// All Wasm executable targets (`wasip1/wasm` and `js/wasm`, both wasm32
+		// and wasm64) use `wasm-ld`, whose default executable entry symbol is
+		// `_start`. Emitting a weak `_start` trampoline calling `main(0, nil)`
+		// satisfies freestanding CRTNone links without libc/CRT while allowing
+		// CRTSystem links that pass `crt1-command.o` (via wasi-sdk or explicit
+		// input) to override `_start` with a strong definition. Reactor/library
+		// builds (c-shared/c-archive) never invoke buildEntryMainCGU.
+		startFn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "_start",
+			Sig: lir.FuncSig{
+				CallConv: lir.CCC,
+			},
+			Linkage: lir.LinkWeak,
+			Vis:     lir.VisDefault,
+			Attr:    mainAttr,
+		})
+		sblk := startFn.NewBlock()
+		argc := sblk.AddValue(lir.OpConstInt, tyI32, 0, "")
+		argv := sblk.AddValue(lir.OpConstNull, tyPtr, 0, "")
+		sblk.AddValue(lir.OpCall, tyI32, 0, "main", argc.ID, argv.ID)
+		sblk.Set(lir.BlockRet, nil, nil)
+	}
 
 	if err := cgu.Verify(); err != nil {
 		return nil, fmt.Errorf("dag: verify synthesized entry main CGU: %w", err)
