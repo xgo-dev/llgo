@@ -431,7 +431,13 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
-					if pkgPath != "runtime" && (name == "runtime.newproc" || name == "runtime.newprocFunc" || name == "time.AfterFunc") {
+					// Exclude package runtime (always seeded via SeedAllFuncsInReach) so internal
+					// runtime helpers never trigger UsesGoSpawn for single-goroutine programs.
+					// time.AfterFunc, runtime.SetFinalizer, and runtime.AddCleanup can schedule
+					// asynchronous runtime goroutines without a syntactic `go` statement.
+					if pkgPath != "runtime" && (name == "runtime.newproc" || name == "runtime.newprocFunc" ||
+						name == "time.AfterFunc" || name == "runtime.SetFinalizer" ||
+						name == "runtime.gcAddCleanup" || strings.HasPrefix(name, "runtime.AddCleanup[")) {
 						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 					}
 					if !isReflectImpl && isReflectMethodLookupSym(name) {

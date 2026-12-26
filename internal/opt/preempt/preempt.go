@@ -1,17 +1,17 @@
 // Package preempt implements the cooperative loop-backedge preemption poll
 // insertion optimization pass. When IPA proves loop preemption is active for
-// the program (concurrency, C callbacks, or open-world plugins on stackless
-// non-Wasm/non-baremetal targets), Run inserts a single cold-branch atomic
-// flag poll into every eligible loop header so tight non-allocating Go loops
-// yield cooperatively on GOMAXPROCS=1 and respond promptly to GC STW requests
-// with zero fast-path calls, zero fast-path GC shadow-stack frames, and zero
-// coroutine frame allocations unless preemption is actually requested.
+// the program (goroutine spawn via UsesGoSpawn, C callbacks, or open-world
+// plugins on stackless non-Wasm/non-baremetal targets), Run inserts a single
+// cold-branch atomic flag poll into every eligible loop header so tight
+// non-allocating Go loops yield cooperatively on GOMAXPROCS=1 and respond
+// promptly to GC STW requests with zero fast-path calls, zero fast-path GC
+// shadow-stack frames, and zero coroutine frame allocations unless preemption
+// is actually requested.
 package preempt
 
 import (
 	"fmt"
 	"io"
-	"slices"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -154,8 +154,9 @@ func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polle
 	}
 
 	// Build dominance frontier DF[x] for reachable blocks using the Cooper-Harvey-Kennedy
-	// runner algorithm (O(E) total work).
+	// runner algorithm with O(1) per-block stamp deduplication.
 	df := make([][]ssa.BlockID, n)
+	dfSeen := make([]int32, n)
 	for _, b := range rpo {
 		blk := fn.Block(b)
 		reachPreds := 0
@@ -168,13 +169,15 @@ func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polle
 			continue
 		}
 		idomB := dt.IDom(b)
+		stamp := int32(b) + 1
 		for pi := range blk.NumPreds() {
 			runner := blk.Pred(pi)
 			if !reachable[runner] {
 				continue
 			}
 			for runner != ssa.NoBlock && runner != idomB {
-				if !slices.Contains(df[runner], b) {
+				if dfSeen[runner] != stamp {
+					dfSeen[runner] = stamp
 					df[runner] = append(df[runner], b)
 				}
 				next := dt.IDom(runner)

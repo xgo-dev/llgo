@@ -299,3 +299,65 @@ func TestPreemptStripMineVariantsAndRejections(t *testing.T) {
 		})
 	}
 }
+
+// TestPreemptStripMineRejectsMultiEntryGotoLoop verifies that a multi-entry
+// loop (`if c { goto in }; for ; i < n; i++ { in: s++ }`) where the header does
+// not dominate every block in L.Blocks is rejected by strip-mining and passes
+// full SSA dominance verification via direct polling.
+func TestPreemptStripMineRejectsMultiEntryGotoLoop(t *testing.T) {
+	p := goir.NewPackage("example.com/multientry", 8, 8)
+	boolT := p.AddBasicType(goir.TypeBool)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	sig := p.AddFuncType([]goir.TypeID{boolT, i64T}, []goir.TypeID{i64T}, 0, false)
+
+	fb := p.NewFuncBuilder("example.com/multientry.GotoIn", sig)
+	b0 := fb.AddBlock()
+	bPre := fb.AddBlock()
+	bHdr := fb.AddBlock()
+	bIn := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	_ = fb.InitMem()
+	jumpIn := fb.Param(0)
+	lim := fb.Param(1)
+	c0 := fb.AddConstInt(b0, i64T, 0)
+	c1 := fb.AddConstInt(b0, i64T, 1)
+	fb.SetBlock(b0, goir.If(jumpIn, bIn, bPre))
+
+	fb.SetBlock(bPre, goir.Plain(bHdr))
+
+	// Natural loop header bHdr -> {bIn, bExit}, latch bIn -> bHdr, plus extra entry b0 -> bIn.
+	iHdr := fb.AddPhi(bHdr, i64T, c0)
+	sHdr := fb.AddPhi(bHdr, i64T, c0)
+	cond := fb.Block(bHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iHdr, lim)
+	fb.SetBlock(bHdr, goir.If(cond.ID(), bIn, bExit))
+
+	iIn := fb.AddPhi(bIn, i64T, c0, iHdr)
+	sIn := fb.AddPhi(bIn, i64T, c0, sHdr)
+	sNext := fb.Block(bIn).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, sIn, c1)
+	iNext := fb.Block(bIn).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iIn, c1)
+	fb.SetBlock(bIn, goir.Plain(bHdr,
+		goir.PhiIncoming{Phi: iHdr, Value: iNext.ID()},
+		goir.PhiIncoming{Phi: sHdr, Value: sNext.ID()},
+	))
+	fb.SetBlock(bExit, goir.Ret(sHdr))
+	p.AddFunc(fb)
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+
+	facts := buildActiveLoopPreemptFacts(p)
+	w := p.Derive()
+	if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run(multientry): %v", err)
+	}
+	if err := w.Verify(); err != nil {
+		t.Fatalf("Verify(multientry) failed (dominance violation?): %v\n%s", err, w.Func("example.com/multientry.GotoIn"))
+	}
+	fn := w.Func("example.com/multientry.GotoIn")
+	if got := countPreemptChecks(fn); got < 1 {
+		t.Fatalf("expected >= 1 direct OpPreemptCheck, got %d", got)
+	}
+	if got := len(fn.Loops()); got > 1 {
+		t.Fatalf("multi-entry goto loop must NOT be strip-mined into nested loops, got %d loops:\n%s", got, fn)
+	}
+}

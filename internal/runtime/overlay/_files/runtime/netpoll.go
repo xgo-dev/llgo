@@ -346,6 +346,7 @@ func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
 	rtPollSetWaiterLocked(pd, mode, rtCurrentG())
 	gopark(waitReasonNetpoll)
 	rtPollLock.unlock()
+	rtPreemptWakeSysmon()
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 		rtWakeP()
 	}
@@ -381,6 +382,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if rtCanSuspend() {
 		gopark(waitReasonNetpoll)
 		rtPollLock.unlock()
+		rtPreemptWakeSysmon()
 		frame := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
 		frame.pd = pd
 		frame.seq = seq
@@ -393,6 +395,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 		return pollNoError
 	}
 	rtPollLock.unlock()
+	rtPreemptWakeSysmon()
 	netpollArm(pd, mode)
 
 	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G).

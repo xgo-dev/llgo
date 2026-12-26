@@ -15,13 +15,25 @@ type PkgPolicy struct {
 	pkgPath string
 }
 
+// IsRuntimePkg reports whether p is package runtime or an internal/runtime/*
+// runtime-support package.
+func (p PkgPolicy) IsRuntimePkg() bool {
+	return p.pkgPath == "runtime" || strings.HasPrefix(p.pkgPath, "internal/runtime/")
+}
+
+// SuppressLoopPreempt reports whether cooperative loop-backedge preemption
+// polls must be suppressed across all functions in p (package runtime,
+// internal/runtime/*, and low-level packages imported by runtime).
 func (p PkgPolicy) SuppressLoopPreempt() bool {
+	if p.IsRuntimePkg() {
+		return true
+	}
 	switch p.pkgPath {
-	case "runtime", "internal/abi", "internal/bytealg", "internal/chacha8rand",
+	case "internal/abi", "internal/bytealg", "internal/chacha8rand",
 		"internal/cpu", "internal/goarch", "internal/goos", "internal/profilerecord":
 		return true
 	}
-	return strings.HasPrefix(p.pkgPath, "internal/runtime/")
+	return false
 }
 
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }

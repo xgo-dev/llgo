@@ -27,7 +27,9 @@ type Options struct {
 // MaySuspendWithStaticParams reports whether fn may suspend when the parameter
 // positions in staticParams are bound to the given static function symbols.
 // Unbound indirect calls, unresolved interface calls, suspending direct calls,
-// and direct suspension/defer/spawn/foreign ops conservatively return true.
+// direct suspension/defer/spawn/foreign ops, and (when LoopPreemptActive is
+// enabled) functions with loops that require suspending preemption polls
+// conservatively return true.
 func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts *ipa.ProgramFacts) bool {
 	if !fn.Valid() || !fn.IsDefined() || facts == nil {
 		return true

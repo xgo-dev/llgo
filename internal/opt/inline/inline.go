@@ -323,20 +323,21 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	typeIdx := goir.NewTypeMapper(pkg)
 
 	type crossPkgEntry struct {
-		fn       goir.Func
-		cost     int32
-		eligible bool
+		fn                  goir.Func
+		cost                int32
+		eligible            bool
+		suppressLoopPreempt bool
 	}
 	crossCache := make(map[string]crossPkgEntry)
 	localCostCache := make(map[string]int32)
 
-	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg bool, ok bool) {
+	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, ok bool) {
 		if rtcontract.IsStage6LoweredBuiltin(sym, opts.Target) {
-			return goir.Func{}, -1, false, false
+			return goir.Func{}, -1, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
 			if !local.IsDefined() || local.IsNoInline() || local.HasUintptrEscapes() {
-				return goir.Func{}, -1, false, false
+				return goir.Func{}, -1, false, false, false
 			}
 			c, cached := localCostCache[sym]
 			if !cached {
@@ -344,15 +345,16 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				localCostCache[sym] = c
 			}
 			if c < 0 {
-				return goir.Func{}, -1, false, false
+				return goir.Func{}, -1, false, false, false
 			}
-			return local, c, false, true
+			sup := local.SuppressLoopPreempt() || local.IsNoSplit() || local.Interrupt() != ""
+			return local, c, false, sup, true
 		}
 		if opts.ReadBody == nil {
-			return goir.Func{}, -1, true, false
+			return goir.Func{}, -1, true, false, false
 		}
 		if ent, cached := crossCache[sym]; cached {
-			return ent.fn, ent.cost, true, ent.eligible
+			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.eligible
 		}
 		// Cross-package inlining MUST consult the exact IPA InlineCandidate table
 		// hashed into ProgramFacts.SliceHash and verify the body digest matches.
@@ -363,13 +365,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
 					goir.FuncBodyHash(f) == cand.InlineBodyHash {
 					if c := ComputeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
-						ent = crossPkgEntry{fn: f, cost: c, eligible: true}
+						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit() || f.Interrupt() != ""
+						ent = crossPkgEntry{fn: f, cost: c, eligible: true, suppressLoopPreempt: sup}
 					}
 				}
 			}
 		}
 		crossCache[sym] = ent
-		return ent.fn, ent.cost, true, ent.eligible
+		return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.eligible
 	}
 
 	order, localCallCount := bottomUpFuncOrder(pkg)
@@ -399,8 +402,17 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return budget
 	}
 
-	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int, crossPkg, isThinWrapperCall bool) bool {
+	pkgSuppressLoopPreempt := pkg.Policy().SuppressLoopPreempt()
+
+	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
 		if callee.Sym() == caller.Sym() {
+			return false
+		}
+		// Never inline a loop-bearing callee that suppresses loop preemption
+		// (//go:nosplit, //go:nowritebarrier*, //go:systemstack, internal/bytealg,
+		// etc.) into a caller where downstream preempt would insert loop polls.
+		if calleeSuppressLoopPreempt && callee.HasLoops() &&
+			!(pkgSuppressLoopPreempt || caller.SuppressLoopPreempt() || caller.IsNoSplit() || caller.Interrupt() != "") {
 			return false
 		}
 		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {
@@ -474,7 +486,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
 						break
 					}
-					callee, cost, crossPkg, ok := resolveCallee(v.SymName())
+					callee, cost, crossPkg, calleeSuppress, ok := resolveCallee(v.SymName())
 					if !ok {
 						continue
 					}
@@ -484,7 +496,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						continue
 					}
 					isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
-					if canInlineSite(caller, v, callee, cost, depth, crossPkg, isWrapperSite) {
+					if canInlineSite(caller, v, callee, cost, depth, crossPkg, calleeSuppress, isWrapperSite) {
 						sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg}
 						estValues += callee.NumValues()
 						if opts.Debug > 0 && opts.DiagWriter != nil {

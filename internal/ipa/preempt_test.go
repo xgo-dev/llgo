@@ -79,7 +79,7 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 		BuildConfigSalt:   salt,
 	})
 	if factsSingle.LoopPreemptActive() {
-		t.Fatal("expected LoopPreemptActive == false without concurrency")
+		t.Fatal("expected LoopPreemptActive == false without UsesGoSpawn")
 	}
 	if factsSingle.Func("example.com/user.Loop").MaySuspend() {
 		t.Fatal("user.Loop must not be MaySuspend when LoopPreemptActive == false")
@@ -94,7 +94,7 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 		BuildConfigSalt:   salt,
 	})
 	if !factsConc.LoopPreemptActive() {
-		t.Fatal("expected LoopPreemptActive == true with concurrency")
+		t.Fatal("expected LoopPreemptActive == true with UsesGoSpawn")
 	}
 	if !factsConc.Func("example.com/user.Loop").MaySuspend() {
 		t.Fatal("expected user.Loop MaySuspend == true")

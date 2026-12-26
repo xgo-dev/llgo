@@ -480,7 +480,7 @@ func rtCallTimerFunc(f func(any, uintptr, int64), arg any, seq uintptr, delta in
 
 //go:nosplit
 func rtTimerCount() int {
-	if rtMultiM == 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		return int(rtAtomicLoadRelaxed32(&rtTimerCnt))
 	}
 	return int(rtAtomicLoad32(&rtTimerCnt) + rtAtomicLoadSeq32(&rtTimersRunning))
@@ -511,7 +511,7 @@ func rtTimersPoll(now int64) int {
 		if rtTimersRunning != 0 {
 			return 0
 		}
-		rtTimersRunning = 1
+		rtAtomicStore32(&rtTimersRunning, 1)
 	} else if !rtAtomicCas32(&rtTimersRunning, 0, 1) {
 		return 0
 	}
@@ -572,7 +572,7 @@ func rtTimersPoll(now int64) int {
 			now = osNanotime()
 		}
 		if rtMultiM == 0 {
-			rtTimersRunning = 0
+			rtAtomicStore32(&rtTimersRunning, 0)
 			return totalFired
 		}
 		rtAtomicStoreSeq32(&rtTimersRunning, 0)
@@ -591,6 +591,7 @@ func rtTimersPoll(now int64) int {
 
 //go:nosplit
 func rtTimerNotifySched() {
+	rtPreemptWakeSysmon()
 	if rtMultiM == 0 {
 		return
 	}

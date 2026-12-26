@@ -1,16 +1,16 @@
 package overlay
 
-// ABISymbol describes one callable runtime.* symbol emitted by Stage 5
-// (internal/coro) or Stage 6 (internal/lower).
+// ABISymbol describes one runtime.* callable or global data symbol referenced
+// by internal/opt/preempt, internal/coro, or internal/lower.
 type ABISymbol struct {
-	Name     string // Unqualified symbol name inside package runtime (e.g. "gcAlloc")
+	Name     string // Unqualified runtime symbol name (e.g. "gcAlloc", "rtPreemptFlag")
 	Category string // Subsystem category
 }
 
 // CompilerABISymbols returns the complete canonical list of runtime.* callable
-// symbols emitted by LLGo NewGen Stage 5 (internal/coro) and Stage 6
-// (internal/lower). Every resolved runtime overlay (native and freestanding)
-// must provide all symbols in this list.
+// and global data symbols emitted or referenced by internal/opt/preempt,
+// internal/coro, and internal/lower. Every resolved runtime overlay (native
+// and freestanding) must provide all symbols in this list.
 func CompilerABISymbols() []ABISymbol {
 	return []ABISymbol{
 		// TLS, Coroutine Frame & Scheduler

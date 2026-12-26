@@ -369,7 +369,7 @@ const (
 	PolicyNoSplit
 	PolicyNoEscape
 	PolicyUintptrEscapes
-	PolicyNoLoopPreempt // runtime, internal/runtime/maps, internal/runtime/atomic
+	PolicyNoLoopPreempt // runtime, internal/runtime/*, low-level runtime-imported pkgs, //go:nosplit, //go:nowritebarrier*, //go:systemstack
 	PolicySkipCrossInl  // runtime
 	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
 	PolicyNonBlocking

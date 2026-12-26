@@ -82,6 +82,7 @@ func selectPollTargets(
 ) (map[ssa.BlockID]pollMode, map[ssa.BlockID]*stripMinePlan) {
 	dt := fn.DomTree()
 	loops := fn.Loops()
+	constReach := goir.ConstReachableBlocks(fn)
 
 	// Find any irreducible cycle entries via DFS back-edges whose target does
 	// not dominate the source so goto-based irreducible loops cannot starve.
@@ -114,7 +115,7 @@ func selectPollTargets(
 
 	polled := make(map[ssa.BlockID]pollMode)
 	for _, L := range loops {
-		if L.Header == 0 || skipLoop[L] {
+		if L.Header == 0 || !constReach[L.Header] || skipLoop[L] {
 			continue
 		}
 		if loopAlreadyPolled(fn, dt, L) {
@@ -127,7 +128,7 @@ func selectPollTargets(
 		polled[L.Header] = mode
 	}
 	for h := range irred {
-		if h == 0 || headerAlreadyPolled(fn, h) {
+		if h == 0 || !constReach[h] || headerAlreadyPolled(fn, h) {
 			continue
 		}
 		mode := pollSuspend

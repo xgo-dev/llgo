@@ -618,6 +618,7 @@ func goreadyMode(gp *g, next bool) {
 		}
 		gp.parked, gp.parkState, gp.waitReason, gp.status = false, gParkNone, waitReasonZero, gRunnable
 		pRunqPut((*pState)(gMainM.p), gp, next)
+		rtPreemptWakeSysmon()
 		return
 	}
 	for {
@@ -634,10 +635,13 @@ func goreadyMode(gp *g, next bool) {
 				pp := (*pState)(rtCurrentM().p)
 				if pp == nil {
 					globRunqPush(gp)
+					rtPreemptWakeSysmon()
 					rtWakeP()
 					return
 				}
-				if pRunqPut(pp, gp, next) && pp.directHandoffs >= 1 &&
+				directHandoff := pRunqPut(pp, gp, next)
+				rtPreemptWakeSysmon()
+				if directHandoff && pp.directHandoffs >= 1 &&
 					rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 					(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
 					return
@@ -653,7 +657,7 @@ func goreadyMode(gp *g, next bool) {
 
 //go:nosplit
 func rtMaybeStepNewG(gp *g) {
-	rtPreemptNotifyActive()
+	rtPreemptEnsureStarted()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
@@ -662,11 +666,13 @@ func rtMaybeStepNewG(gp *g) {
 			}
 		}
 		runqPut(gp, true)
+		rtPreemptWakeSysmon()
 		rtWakeP()
 		return
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
 		runqPut(gp, true)
+		rtPreemptWakeSysmon()
 		return
 	}
 	mp.inlineSpawnDepth++
@@ -677,7 +683,7 @@ func rtMaybeStepNewG(gp *g) {
 //go:nosplit
 func rtIncNumG() {
 	if rtMultiM == 0 {
-		rtNumG++
+		rtAtomicStore64(&rtNumG, rtNumG+1)
 		rtGoroutinesCreated++
 	} else {
 		rtAtomicXadd64(&rtNumG, 1)
@@ -695,11 +701,7 @@ func newproc(fn, args unsafe.Pointer) {
 	_ = rtCurrentG()
 	rtEnableMultiM()
 	gp := rtAllocG()
-	gp.fn = fn
-	gp.arg = args
-	gp.hasArg = args != nil
-	gp.isFuncVal = false
-	gp.status = gRunnable
+	gp.fn, gp.arg, gp.hasArg, gp.isFuncVal, gp.status = fn, args, args != nil, false, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
@@ -719,9 +721,7 @@ func newprocFunc(f func()) {
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
 	gp := rtAllocG()
-	gp.fn = fnPtr
-	gp.isFuncVal = true
-	gp.status = gRunnable
+	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
@@ -735,7 +735,7 @@ func rtFinishG(gp *g) {
 		return
 	}
 	if rtMultiM == 0 {
-		rtNumG--
+		rtAtomicStore64(&rtNumG, rtNumG-1)
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
 	}

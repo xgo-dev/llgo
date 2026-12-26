@@ -352,25 +352,28 @@ func isStringBytesConvert(v Value) bool {
 	return srcT.Kind() == TypeSlice && srcT.Elem().Kind() == TypeUint8 && dstT.Kind() == TypeString
 }
 
-// FuncLoopsNoSuspend reports whether every loop in fn can be handled without
-// coroutine suspension (either elided as small statically bounded or polled via
-// non-suspending FlagNonBlock STW+step polls because fn has stack-allocation
-// pressure and no spin/blocking loops).
+// FuncLoopsNoSuspend reports whether every reachable loop in fn can be handled
+// without coroutine suspension (either constant-unreachable, elided as small
+// statically bounded, or polled via non-suspending FlagNonBlock STW+step polls
+// because fn has stack-allocation pressure and no spin/blocking loops).
 func FuncLoopsNoSuspend(fn Func, esc LocalEscape, maySuspendCall func(Value) bool) bool {
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasLoops() {
 		return true
 	}
 	dt := fn.DomTree()
+	constReach := ConstReachableBlocks(fn)
 	irred := FindIrreducibleCycleEntries(fn, dt)
-	if len(irred) > 0 {
-		return false
+	for h := range irred {
+		if h != 0 && constReach[h] {
+			return false
+		}
 	}
 	loops := fn.Loops()
 	skip := FindSmallBoundedLoops(fn, loops, irred)
 	hasPressure := false
 	checkedPressure := false
 	for _, L := range loops {
-		if L.Header == 0 || skip[L] {
+		if L.Header == 0 || !constReach[L.Header] || skip[L] {
 			continue
 		}
 		if LoopMaySpinOrBlock(fn, dt, L, loops, irred, maySuspendCall) {

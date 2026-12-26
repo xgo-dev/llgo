@@ -17,7 +17,7 @@ type PlanOptions struct {
 	EntryID             string
 	KeepAllSafeStd      []string
 	PluginHostOpenWorld bool // Host loads dynamic plugins; preserves all method tables & disables closed-world devirt/nosuspend on open slots
-	EnableLoopPreempt   bool // Enable cooperative loop-backedge preemption analysis & lowering when concurrency is reachable
+	EnableLoopPreempt   bool // Enable cooperative loop-backedge preemption analysis & lowering when UsesGoSpawn, C callbacks, or open-world plugins are reachable
 	BuildConfigSalt     [32]byte
 }
 

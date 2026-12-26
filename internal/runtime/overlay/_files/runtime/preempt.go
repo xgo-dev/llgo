@@ -25,7 +25,8 @@ const (
 	rtPreemptStateArming uint32 = 1
 	rtPreemptStateArmed  uint32 = 2
 
-	rtSysmonTickNs int64 = 5_000_000 // 5ms tick; 2 ticks (~5-10ms) arms stuck M
+	rtSysmonTickNs        int64 = 5_000_000   // 5ms tick; 2 ticks (~5-10ms) arms stuck M
+	rtSysmonMaxIdleTickNs int64 = 100_000_000 // 100ms idle backoff cap when all Ms sleep with timers/pollers
 )
 
 type rtPreemptMState struct {
@@ -37,12 +38,21 @@ type rtPreemptMState struct {
 
 // rtPreemptFlag is polled via a single relaxed atomic load at eligible loop
 // headers; the hot path branches over preemptCheck() whenever it is 0.
+// Aligned to 64 bytes and isolated from writable per-M/sysmon state to avoid
+// cache-line false sharing on loop back-edges.
+//
+//llgo:align 64
+var rtPreemptFlag uint32
+
+//llgo:align 64
+var rtPreemptM [rtMaxP]rtPreemptMState
+
+//llgo:align 64
+var rtSysmonState uint32 // 0=unstarted, 1=starting, 2=running, 3=unavailable
+
 var (
-	rtPreemptFlag          uint32
-	rtPreemptM             [rtMaxP]rtPreemptMState
 	rtPreemptYieldResumePC uintptr
 
-	rtSysmonState     uint32 // 0=unstarted, 1=starting, 2=running, 3=unavailable
 	rtSysmonParked    uint32 // 1 while sysmon is parked at 0 Hz on rtSysmonWakeSeq
 	rtSysmonWakeSeq   uint32
 	rtSysmonLastSeq   [rtMaxP]uint32
@@ -120,25 +130,48 @@ func rtPreemptClearM(id int32) bool {
 }
 
 //go:nosplit
-func rtPreemptOnStepStart(mp *mState) {
+func rtPreemptOnStepStart(mp *mState) bool {
 	if mp == nil || mp.id < 0 || mp.id >= rtMaxP {
-		return
+		return false
+	}
+	if rtAtomicLoadRelaxed32(&rtSysmonState) != 2 {
+		if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+			rtPreemptClearM(mp.id)
+		}
+		return false
 	}
 	st := &rtPreemptM[mp.id]
-	rtAtomicXadd32(&st.runSeq, 1)
-	rtAtomicXadd32(&st.inStepG, 1)
+	rtAtomicStore32(&st.runSeq, st.runSeq+1)
+	prev := st.inStepG
+	if prev == 0 {
+		// SeqCst store followed by SeqCst load forms a Dekker barrier with
+		// sysmon's rtSysmonParked=1 -> rtSysmonAnyInStepG() check.
+		rtAtomicStoreSeq32(&st.inStepG, 1)
+		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+			rtPreemptWakeSysmonNow()
+		}
+	} else {
+		rtAtomicStore32(&st.inStepG, prev+1)
+	}
 	rtPreemptClearM(mp.id)
+	return true
 }
 
 //go:nosplit
-func rtPreemptOnStepEnd(mp *mState) {
+func rtPreemptOnStepEnd(mp *mState, tracked bool) {
 	if mp == nil || mp.id < 0 || mp.id >= rtMaxP {
 		return
 	}
-	st := &rtPreemptM[mp.id]
-	rtAtomicXadd32(&st.runSeq, 1)
-	rtAtomicXadd32(&st.inStepG, -1)
-	rtPreemptClearM(mp.id)
+	if tracked {
+		st := &rtPreemptM[mp.id]
+		rtAtomicStore32(&st.runSeq, st.runSeq+1)
+		rtAtomicStore32(&st.inStepG, st.inStepG-1)
+		rtPreemptClearM(mp.id)
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		rtPreemptClearM(mp.id)
+	}
 }
 
 // rtPreemptAfterGC arms cooperative preemption at the end of runtime.GC() when
@@ -160,7 +193,7 @@ func rtPreemptAfterGC() {
 	if gp == nil || gp.isCoro || !rtCanSuspend() {
 		return
 	}
-	if rtSysmonAnyRunnable() || rtAtomicLoadRelaxed32(&rtPreemptM[mp.id].inStepG) != 0 {
+	if rtSysmonAnyRunnable() || mp.activeLoop {
 		rtPreemptArmM(mp.id)
 	}
 }
@@ -179,10 +212,13 @@ func rtPreemptCheck() bool {
 		return false
 	}
 	gp := (*g)(gTLS.curG)
-	if gp == nil || gp.isCoro {
+	if gp == nil {
 		return false
 	}
 	if !rtPreemptClearM(mp.id) {
+		return false
+	}
+	if gp.isCoro {
 		return false
 	}
 	if rtCanSuspend() && !ehInUnwind() {
@@ -215,10 +251,13 @@ func preemptPoll() {
 		return
 	}
 	gp := (*g)(gTLS.curG)
-	if gp == nil || gp.isCoro {
+	if gp == nil {
 		return
 	}
 	if !rtPreemptClearM(mp.id) {
+		return
+	}
+	if gp.isCoro {
 		return
 	}
 	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
@@ -258,23 +297,41 @@ func rtSysmonStart() {
 	rtAtomicStoreSeq32(&rtSysmonState, 2)
 }
 
-// rtPreemptNotifyActive lazily starts sysmon on the first goroutine spawn and
-// wakes sysmon if it is parked at 0 Hz.
-//
 //go:nosplit
-func rtPreemptNotifyActive() {
+func rtPreemptEnsureStarted() {
 	if rtAtomicLoadRelaxed32(&rtSysmonState) == 0 {
 		rtSysmonStart()
 	}
+}
+
+//go:nosplit
+func rtPreemptWakeSysmonNow() {
+	rtAtomicXadd32(&rtSysmonWakeSeq, 1)
+	osFutexWake(&rtSysmonWakeSeq, 1)
+}
+
+// rtPreemptWakeSysmon wakes a 0 Hz parked sysmon thread after publishing new
+// runnable work, active timers, or netpoll waiters.
+//
+//go:nosplit
+func rtPreemptWakeSysmon() {
 	if rtAtomicLoadRelaxed32(&rtSysmonState) != 2 {
 		return
 	}
-	// Dekker barrier: publish prior rtNumG increment before reading rtSysmonParked.
+	// Dekker barrier: publish preceding runq/timer/poll state before reading rtSysmonParked.
 	rtAtomicFence()
 	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-		rtAtomicXadd32(&rtSysmonWakeSeq, 1)
-		osFutexWake(&rtSysmonWakeSeq, 1)
+		rtPreemptWakeSysmonNow()
 	}
+}
+
+// rtPreemptNotifyActive lazily starts sysmon on the first goroutine spawn or
+// finalizer schedule and wakes sysmon if it is parked at 0 Hz.
+//
+//go:nosplit
+func rtPreemptNotifyActive() {
+	rtPreemptEnsureStarted()
+	rtPreemptWakeSysmon()
 }
 
 //go:nosplit
@@ -283,11 +340,39 @@ func rtSysmonAnyRunnable() bool {
 }
 
 //go:nosplit
-func rtSysmonStep() {
-	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-		return
+func rtSysmonAnyInStepG() bool {
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		id := mp.id
+		if id >= 0 && id < rtMaxP && rtAtomicLoadSeq32(&rtPreemptM[id].inStepG) != 0 {
+			return true
+		}
 	}
-	anyWork := rtSysmonAnyRunnable() || rtTimerCount() > 0 || rtPollWaiterCount() > 0
+	return false
+}
+
+//go:nosplit
+func rtSysmonShouldPark() bool {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		return false
+	}
+	if rtAtomicLoad64(&rtNumG) <= 1 {
+		return true
+	}
+	return !rtSysmonAnyRunnable() && !rtSysmonAnyInStepG() &&
+		rtTimerCount() == 0 && rtPollWaiterCount() == 0
+}
+
+// rtSysmonStep performs one monitoring tick and reports whether any M was
+// actively executing Go code (mCStateGo) or runnable work was present.
+//
+//go:nosplit
+func rtSysmonStep() bool {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		return true
+	}
+	anyRunnable := rtSysmonAnyRunnable()
+	anyWork := anyRunnable || rtTimerCount() > 0 || rtPollWaiterCount() > 0
+	anyInGo := anyRunnable
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		id := mp.id
 		if id < 0 || id >= rtMaxP {
@@ -299,6 +384,7 @@ func rtSysmonStep() {
 			rtPreemptClearM(id)
 			continue
 		}
+		anyInGo = true
 		seq := rtAtomicLoadRelaxed32(&rtPreemptM[id].runSeq)
 		if seq != rtSysmonLastSeq[id] {
 			rtSysmonLastSeq[id] = seq
@@ -315,11 +401,13 @@ func rtSysmonStep() {
 			rtPreemptArmM(id)
 		}
 	}
+	return anyInGo
 }
 
 // rtSysmonEntry is the lock-free, TLS-free background monitor thread entry.
-// Never registers in rtAllM, never acquires rtMutex, and parks at 0 Hz when
-// only mainG exists and no STW is active.
+// Never registers in rtAllM, never acquires rtMutex, parks at 0 Hz when no
+// runnable goroutines, stepped goroutines, timers, or netpoll waiters exist,
+// and backs off up to 100 ms while all Ms sleep on timers/netpoll.
 //
 //go:noinline
 //go:nosplit
@@ -331,8 +419,9 @@ func rtSysmonEntry(arg unsafe.Pointer) unsafe.Pointer {
 
 //go:nosplit
 func rtSysmonLoop() {
+	tickNs := rtSysmonTickNs
 	for {
-		if rtAtomicLoad64(&rtNumG) <= 1 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+		if rtSysmonShouldPark() {
 			for i := 0; i < rtMaxP; i++ {
 				rtSysmonSameTicks[i] = 0
 				rtPreemptClearM(int32(i))
@@ -340,15 +429,22 @@ func rtSysmonLoop() {
 			seq := rtAtomicLoad32(&rtSysmonWakeSeq)
 			rtAtomicStoreSeq32(&rtSysmonParked, 1)
 			rtAtomicFence()
-			if rtAtomicLoad64(&rtNumG) <= 1 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
-				rtAtomicLoadSeq32(&rtSysmonWakeSeq) == seq {
+			if rtSysmonShouldPark() && rtAtomicLoadSeq32(&rtSysmonWakeSeq) == seq {
 				rtSysmonFutexWait(&rtSysmonWakeSeq, seq, -1)
 			}
 			rtAtomicStoreSeq32(&rtSysmonParked, 0)
+			tickNs = rtSysmonTickNs
 			continue
 		}
 		seq := rtAtomicLoad32(&rtSysmonWakeSeq)
-		rtSysmonFutexWait(&rtSysmonWakeSeq, seq, rtSysmonTickNs)
-		rtSysmonStep()
+		rtSysmonFutexWait(&rtSysmonWakeSeq, seq, tickNs)
+		if rtSysmonStep() || rtAtomicLoad32(&rtSysmonWakeSeq) != seq {
+			tickNs = rtSysmonTickNs
+		} else if tickNs < rtSysmonMaxIdleTickNs {
+			tickNs *= 2
+			if tickNs > rtSysmonMaxIdleTickNs {
+				tickNs = rtSysmonMaxIdleTickNs
+			}
+		}
 	}
 }

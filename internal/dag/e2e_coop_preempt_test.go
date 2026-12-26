@@ -54,8 +54,12 @@ func main() {
 	if mainArt == nil || mainArt.IR == "" {
 		t.Fatal("missing main package IR")
 	}
+	if mainArt.Facts == nil || mainArt.Facts.LoopPreemptActive() {
+		t.Fatalf("expected ProgramFacts.LoopPreemptActive() == false, got facts=%v active=%v",
+			mainArt.Facts != nil, mainArt.Facts != nil && mainArt.Facts.LoopPreemptActive())
+	}
 	mainIR := mainArt.IR
-	for _, forbid := range []string{"runtime.preemptCheck", "runtime.rtPreemptFlag", "runtime.rtSysmonEntry", "$resume"} {
+	for _, forbid := range []string{"runtime.preemptCheck", "runtime.preemptPoll", "runtime.rtPreemptFlag", "runtime.rtSysmonEntry", "$resume"} {
 		if strings.Contains(mainIR, forbid) {
 			t.Fatalf("single-goroutine minimal binary must not reference %q:\n%s", forbid, mainIR)
 		}

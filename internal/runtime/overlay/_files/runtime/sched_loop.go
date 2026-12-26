@@ -318,7 +318,7 @@ func rtStepG(gp *g) {
 	gp.status = gRunning
 	gp.parked = false
 	gp.parkState = gParkNone
-	rtPreemptOnStepStart(mp)
+	preemptTracked := rtPreemptOnStepStart(mp)
 
 	if !gp.started {
 		gp.started = true
@@ -468,7 +468,7 @@ func rtStepG(gp *g) {
 		rtFinishG(gp)
 	}
 
-	rtPreemptOnStepEnd(mp)
+	rtPreemptOnStepEnd(mp, preemptTracked)
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC

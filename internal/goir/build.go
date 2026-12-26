@@ -549,7 +549,15 @@ func hasNoPreemptComment(doc *ast.CommentGroup) bool {
 	}
 	for _, c := range doc.List {
 		t := strings.TrimSpace(c.Text)
-		if t == "//go:nowritebarrier" || t == "//go:nowritebarrierrec" || t == "//go:systemstack" {
+		if !strings.HasPrefix(t, "//go:") {
+			continue
+		}
+		tok := t
+		if i := strings.IndexAny(t, " \t"); i >= 0 {
+			tok = t[:i]
+		}
+		switch tok {
+		case "//go:nowritebarrier", "//go:nowritebarrierrec", "//go:systemstack":
 			return true
 		}
 	}

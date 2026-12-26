@@ -19,6 +19,13 @@ func TestBuildPackageNoPreemptDirectivesAndPkgPolicy(t *testing.T) {
 		"internal/runtime/atomic",
 		"internal/runtime/maps",
 		"internal/runtime/sys",
+	} {
+		pol := goir.NewPackage(pkgPath, 8, 8).Policy()
+		if !pol.IsRuntimePkg() || !pol.SuppressLoopPreempt() {
+			t.Fatalf("expected IsRuntimePkg()==true and SuppressLoopPreempt()==true for %q", pkgPath)
+		}
+	}
+	for _, pkgPath := range []string{
 		"internal/abi",
 		"internal/bytealg",
 		"internal/chacha8rand",
@@ -27,12 +34,17 @@ func TestBuildPackageNoPreemptDirectivesAndPkgPolicy(t *testing.T) {
 		"internal/goos",
 		"internal/profilerecord",
 	} {
-		if !goir.NewPackage(pkgPath, 8, 8).Policy().SuppressLoopPreempt() {
+		pol := goir.NewPackage(pkgPath, 8, 8).Policy()
+		if pol.IsRuntimePkg() {
+			t.Fatalf("expected IsRuntimePkg()==false for non-runtime pkg %q", pkgPath)
+		}
+		if !pol.SuppressLoopPreempt() {
 			t.Fatalf("expected SuppressLoopPreempt()==true for %q", pkgPath)
 		}
 	}
-	if goir.NewPackage("example.com/app", 8, 8).Policy().SuppressLoopPreempt() {
-		t.Fatal("user package must report SuppressLoopPreempt()==false")
+	userPol := goir.NewPackage("example.com/app", 8, 8).Policy()
+	if userPol.IsRuntimePkg() || userPol.SuppressLoopPreempt() {
+		t.Fatal("user package must report IsRuntimePkg()==false and SuppressLoopPreempt()==false")
 	}
 
 	const src = `package p
@@ -46,7 +58,7 @@ func noSplitLoop(n int) int {
 	return s
 }
 
-//go:nowritebarrier
+//go:nowritebarrier // trailing comment accepted by gc
 func noWBLoop(n int) int {
 	s := 0
 	for i := 0; i < n; i++ {
@@ -55,7 +67,7 @@ func noWBLoop(n int) int {
 	return s
 }
 
-//go:nowritebarrierrec
+//go:nowritebarrierrec // trailing comment accepted by gc
 func noWBRecLoop(n int) int {
 	s := 0
 	for i := 0; i < n; i++ {
@@ -64,7 +76,7 @@ func noWBRecLoop(n int) int {
 	return s
 }
 
-//go:systemstack
+//go:systemstack // trailing comment accepted by gc
 func sysStackLoop(n int) int {
 	s := 0
 	for i := 0; i < n; i++ {
@@ -164,6 +176,14 @@ func normalLoop(n int) int {
 	fb2.SetBlock(nb0, goir.Ret())
 	chkPkg.AddFunc(fb2)
 
+	fb3 := chkPkg.NewFuncBuilder("example.com/chk.FinalizerSpawn", sig)
+	f3b0 := fb3.AddBlock()
+	f3m0 := fb3.InitMem()
+	finSym := chkPkg.InternSymbol("runtime.SetFinalizer")
+	_, _ = fb3.AddCall(f3b0, f3m0, finSym, nil)
+	fb3.SetBlock(f3b0, goir.Ret())
+	chkPkg.AddFunc(fb3)
+
 	chkPkg.Freeze()
 	chkSum := goir.ComputeSummary(chkPkg)
 	fs, ok := chkSum.Func("example.com/chk.Poll")
@@ -173,5 +193,9 @@ func normalLoop(n int) int {
 	nbFS, ok := chkSum.Func("example.com/chk.NonBlockPoll")
 	if !ok || nbFS.LocalSuspend || !nbFS.LocalSafepoint {
 		t.Fatalf("expected FlagNonBlock OpPreemptCheck to set LocalSuspend=false, LocalSafepoint=true; got ok=%v fs=%+v", ok, nbFS)
+	}
+	finFS, ok := chkSum.Func("example.com/chk.FinalizerSpawn")
+	if !ok || finFS.RuntimeInit&goir.UsesGoSpawn == 0 {
+		t.Fatalf("expected runtime.SetFinalizer call to set UsesGoSpawn; got ok=%v fs=%+v", ok, finFS)
 	}
 }

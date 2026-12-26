@@ -131,9 +131,12 @@ func rtSpinPause(n int) {
 	}
 }
 
-// rtMultiM is 0 while the process executes on a single OS thread (zero-lock
-// single-M fast path) and transitions monotonically to 1 strictly outside all
-// runtime locks before spawning the first worker OS thread.
+// rtMultiM is 0 while a single OS thread (gMainM) executes Go code and mutates
+// scheduler locks/queues, and transitions monotonically to 1 strictly outside
+// all runtime locks before spawning the first worker OS thread. When the
+// lock-free sysmon background thread is active, M0 publishes rtNumG and P
+// runqueue head/tail/runnext with single-writer atomic stores (zero RMWs) so
+// sysmon's atomic loads remain race-free even when rtMultiM == 0.
 var rtMultiM uint32
 
 // rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,

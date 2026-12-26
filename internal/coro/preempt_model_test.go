@@ -51,6 +51,7 @@ const (
 	preemptMutTwoStateEarlyConsume
 	preemptMutPollInNoSplit
 	preemptMutSysmonBusySpinIdle
+	preemptMutMissedWakeOnBlockedWorkerPark
 )
 
 // --- Sub-model A: GOMAXPROCS=1 tight loop G1 + runnable sibling G2 + sysmon ---
@@ -532,7 +533,8 @@ func exploreMultiProcPreemptRaceModel(mut preemptMutant) (states int, viol strin
 // TestFormalCoopLoopPreemption exhaustively verifies cooperative tight-loop
 // preemption across GOMAXPROCS=1 fairness, multi-M back-to-back STW + packed-
 // flag 3-state arming races, Color 1/2/3 //go:nosplit non-preemption, and idle
-// quiescence, plus 5 negative mutants that must all be deterministically caught.
+// quiescence (including rtNumG > 1 blocked-worker 0 Hz park + Dekker wakeup),
+// plus 6 negative mutants that must all be deterministically caught.
 func TestFormalCoopLoopPreemption(t *testing.T) {
 	singleStates, singleViol, singleTrace := exploreSingleProcPreemptModel(preemptMutNone)
 	if singleViol != "" {
@@ -544,8 +546,13 @@ func TestFormalCoopLoopPreemption(t *testing.T) {
 		t.Fatalf("GOMAXPROCS=2 packed-flag+STW reference protocol FAILED after %d states: %s\ntrace:\n  %s",
 			multiStates, multiViol, strings.Join(multiTrace, "\n  "))
 	}
-	t.Logf("Reference protocol GREEN: GOMAXPROCS=1 (%d states) + GOMAXPROCS=2 PackedFlag+BackToBackSTW (%d states) = %d total reachable states, 0 violations, 0 deadlocks",
-		singleStates, multiStates, singleStates+multiStates)
+	parkStates, parkViol, parkTrace := exploreBlockedWorkerParkModel(preemptMutNone)
+	if parkViol != "" {
+		t.Fatalf("Blocked-worker 0Hz park reference protocol FAILED after %d states: %s\ntrace:\n  %s",
+			parkStates, parkViol, strings.Join(parkTrace, "\n  "))
+	}
+	t.Logf("Reference protocol GREEN: GOMAXPROCS=1 (%d states) + GOMAXPROCS=2 PackedFlag+BackToBackSTW (%d states) + BlockedWorkerPark (%d states) = %d total reachable states, 0 violations, 0 deadlocks",
+		singleStates, multiStates, parkStates, singleStates+multiStates+parkStates)
 
 	// Negative Mutant 1: no loop preemption poll -> GOMAXPROCS=1 starvation deadlock.
 	if st, v, tr := exploreSingleProcPreemptModel(preemptMutNoLoopPoll); v == "" {
@@ -580,5 +587,12 @@ func TestFormalCoopLoopPreemption(t *testing.T) {
 		t.Fatalf("Mutant 5 (sysmonBusySpinIdle) unexpectedly passed (%d states)", st)
 	} else {
 		t.Logf("Mutant 5 (sysmonBusySpinIdle) caught (%d states): %s [len=%d]", st, v, len(tr))
+	}
+
+	// Negative Mutant 6: omit Dekker wake when unparking worker / entering rtStepG -> deadlock.
+	if st, v, tr := exploreBlockedWorkerParkModel(preemptMutMissedWakeOnBlockedWorkerPark); v == "" {
+		t.Fatalf("Mutant 6 (missedWakeOnBlockedWorkerPark) unexpectedly passed (%d states)", st)
+	} else {
+		t.Logf("Mutant 6 (missedWakeOnBlockedWorkerPark) caught (%d states): %s [len=%d]", st, v, len(tr))
 	}
 }

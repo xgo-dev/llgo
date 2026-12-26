@@ -53,13 +53,19 @@ func selectStripMinedLoops(
 		}
 	}
 
+	reachable := make([]bool, fn.NumBlocks())
+	for _, b := range dt.RPO() {
+		reachable[b] = true
+	}
+
+	var usedOutsideDef []bool
 	var plans map[ssa.BlockID]*stripMinePlan
 	for _, L := range loops {
 		mode := polled[L.Header]
 		if mode == pollNone || irred[L.Header] || hasChild[L] {
 			continue
 		}
-		pl := analyzeStripMineLoop(pkg, fn, dt, L)
+		pl := analyzeStripMineLoop(pkg, fn, dt, L, reachable, &usedOutsideDef)
 		if pl == nil {
 			continue
 		}
@@ -72,7 +78,36 @@ func selectStripMinedLoops(
 	return plans
 }
 
-func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *ssa.Loop) *stripMinePlan {
+func computeUsedOutsideDefBlock(fn goir.Func) []bool {
+	usedOut := make([]bool, fn.NumValues())
+	for bi := range fn.NumBlocks() {
+		bid := ssa.BlockID(bi)
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			for ai := range v.NumArgs() {
+				if aid := v.ArgID(ai); aid != ssa.NoValue && fn.ValueBlock(aid) != bid {
+					usedOut[aid] = true
+				}
+			}
+		}
+		for ci := range b.NumControls() {
+			if cid := b.Control(ci); cid != ssa.NoValue && fn.ValueBlock(cid) != bid {
+				usedOut[cid] = true
+			}
+		}
+	}
+	return usedOut
+}
+
+func analyzeStripMineLoop(
+	pkg *goir.Package,
+	fn goir.Func,
+	dt *ssa.DomTree,
+	L *ssa.Loop,
+	reachable []bool,
+	usedOutsideDef *[]bool,
+) *stripMinePlan {
 	if len(L.Latches) != 1 || len(L.Exits) != 1 || L.Exits[0] != L.Header {
 		return nil
 	}
@@ -90,6 +125,23 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 	inLoop := make(map[ssa.BlockID]bool, len(L.Blocks))
 	for _, b := range L.Blocks {
 		inLoop[b] = true
+	}
+
+	// Verify L is a strictly single-entry natural loop dominated by h so
+	// multi-entry goto cycles cannot cause dominance violations at the latch.
+	for _, bid := range L.Blocks {
+		if !dt.Dominates(h, bid) {
+			return nil
+		}
+		if bid == h {
+			continue
+		}
+		b := fn.Block(bid)
+		for pi := range b.NumPreds() {
+			if p := b.Pred(pi); reachable[p] && !inLoop[p] {
+				return nil
+			}
+		}
 	}
 
 	yesIn := inLoop[hBlk.Succ(0)]
@@ -137,24 +189,13 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 		}
 	}
 	if len(hVariant) > 0 {
-		for bi := range fn.NumBlocks() {
-			bid := ssa.BlockID(bi)
-			if bid == h {
-				continue
-			}
-			b := fn.Block(bid)
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				for ai := range v.NumArgs() {
-					if hVariant[v.ArgID(ai)] {
-						return nil
-					}
-				}
-			}
-			for ci := range b.NumControls() {
-				if hVariant[b.Control(ci)] {
-					return nil
-				}
+		if *usedOutsideDef == nil {
+			*usedOutsideDef = computeUsedOutsideDefBlock(fn)
+		}
+		usedOut := *usedOutsideDef
+		for vid := range hVariant {
+			if usedOut[vid] {
+				return nil
 			}
 		}
 	}
