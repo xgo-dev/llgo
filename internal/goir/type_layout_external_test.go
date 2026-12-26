@@ -76,6 +76,25 @@ func TestHostLayoutStructPreservesTargetABI(t *testing.T) {
 	if !fwdHandle.IsComplete() || !fwdHandle.HasHostLayout() || fwdHandle.Size() != 32 || fwdHandle.Align() != 8 || fwdHandle.Field(2).Offset != 8 {
 		t.Fatalf("CompleteHostStructType mismatch")
 	}
+
+	// Malformed HostLayout specs (bad align, indivisible size, overlapping/overflowing field) panic.
+	assertPanics(t, "non-power-of-two align", func() {
+		_ = pkg.AddHostStructType("bad.Align", 12, 3, nil)
+	})
+	assertPanics(t, "size not multiple of align", func() {
+		_ = pkg.AddHostStructType("bad.Size", 30, 8, recordFields)
+	})
+	assertPanics(t, "overlapping host fields", func() {
+		_ = pkg.AddHostStructType("bad.Overlap", 16, 8, []goir.FieldDesc{
+			{Name: "F1", TypeID: f64T, Offset: 0},
+			{Name: "F2", TypeID: f64T, Offset: 4},
+		})
+	})
+	assertPanics(t, "field exceeds host struct size", func() {
+		_ = pkg.AddHostStructType("bad.Bounds", 8, 8, []goir.FieldDesc{
+			{Name: "F1", TypeID: f64T, Offset: 4},
+		})
+	})
 	pkg.Freeze()
 }
 

@@ -278,17 +278,23 @@ func SetProbeWellKnownWindowsClangForTest(t *testing.T, enabled bool) {
 }
 
 func TestWindowsDefaultPersonalityIsItaniumCompatible(t *testing.T) {
-	for _, tc := range []struct {
+	cases := []struct {
 		spec     *target.Spec
 		addrSize int64
 	}{
 		{&target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-pc-windows-msvc"}, 8},
 		{&target.Spec{GOOS: "windows", GOARCH: "arm64", Triple: "aarch64-pc-windows-msvc"}, 8},
 		{&target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"}, 4},
-	} {
+		{&target.Spec{GOOS: "linux", GOARCH: "amd64"}, 8},
+		{&target.Spec{GOOS: "darwin", GOARCH: "arm64"}, 8},
+	}
+	for _, tc := range cases {
 		rt, err := resolveTarget(tc.spec, tc.addrSize)
 		if err != nil {
 			t.Fatalf("resolveTarget(%+v): %v", tc.spec, err)
+		}
+		if rt.defaultPersonality == "__C_specific_handler" {
+			t.Fatalf("resolveTarget(%+v) chose WinEH personality __C_specific_handler which is incompatible with Itanium landingpad IR", tc.spec)
 		}
 		if rt.defaultPersonality != "__gxx_personality_v0" {
 			t.Fatalf("resolveTarget(%+v) defaultPersonality = %q, want __gxx_personality_v0", tc.spec, rt.defaultPersonality)

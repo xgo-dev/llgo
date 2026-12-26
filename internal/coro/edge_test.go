@@ -508,6 +508,7 @@ func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 	boolT := pkg.AddBasicType(goir.TypeBool)
 	ptrI64 := pkg.AddPointerType(i64)
 	sliceI64 := pkg.AddSliceType(i64)
+	ifaceT := pkg.AddInterfaceType("demo.Any", nil)
 	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
 	symIntr := pkg.AddSymbol("runtime.customIntr")
 
@@ -526,7 +527,28 @@ func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 	b0.Set(goir.Ret(b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, v0[0].ID(), r0[0].ID()).ID()))
 	pkg.AddFunc(fbSlice)
 
-	// 2. OpAlloc passed to OpIntrinsic before suspend -> conservative promotion!
+	// 2. OpAlloc -> OpMakeIface -> OpIfaceData live across suspend -> promoted!
+	fbIface := pkg.NewFuncBuilder("demo.IfaceDataAcrossSuspend", sig)
+	bi0 := fbIface.NewBlock()
+	loci, mi1 := bi0.AddMemOp(goir.OpAlloc, fbIface.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	_, mi2 := bi0.AddMemOp(goir.OpStore, mi1.ID(), 0, 0, 0, nil, loci[0].ID(), fbIface.Param(1))
+	ifc := bi0.AddOp(goir.OpMakeIface, ifaceT, ssa.NoValue, 0, 0, ptrI64, loci[0].ID())
+	dp := bi0.AddOp(goir.OpIfaceData, ptrI64, ssa.NoValue, 0, 0, 0, ifc.ID())
+	ri, mi3 := bi0.AddMemOp(goir.OpChanRecv, mi2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbIface.Param(0))
+	vi, _ := bi0.AddMemOp(goir.OpLoad, mi3.ID(), 0, 0, 0, []goir.TypeID{i64}, dp.ID())
+	bi0.Set(goir.Ret(bi0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, vi[0].ID(), ri[0].ID()).ID()))
+	pkg.AddFunc(fbIface)
+
+	// 3. OpAlloc passed to OpAtomic before suspend -> conservative promotion!
+	fbAtomic := pkg.NewFuncBuilder("demo.AtomicBeforeSuspend", sig)
+	ba0 := fbAtomic.NewBlock()
+	loca, ma1 := ba0.AddMemOp(goir.OpAlloc, fbAtomic.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	_, ma2 := ba0.AddMemOp(goir.OpAtomic, ma1.ID(), 1, 0, 0, []goir.TypeID{i64}, loca[0].ID(), fbAtomic.Param(1))
+	ra, _ := ba0.AddMemOp(goir.OpChanRecv, ma2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbAtomic.Param(0))
+	ba0.Set(goir.Ret(ra[0].ID()))
+	pkg.AddFunc(fbAtomic)
+
+	// 4. OpAlloc passed to OpIntrinsic before suspend -> conservative promotion!
 	fbIntr := pkg.NewFuncBuilder("demo.IntrinsicBeforeSuspend", sig)
 	bn0 := fbIntr.NewBlock()
 	locn, mn1 := bn0.AddMemOp(goir.OpAlloc, fbIntr.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
@@ -535,7 +557,7 @@ func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 	bn0.Set(goir.Ret(rn[0].ID()))
 	pkg.AddFunc(fbIntr)
 
-	// 3. BlockExit (panic) after suspend + OpPreemptCheck preserved in $resume.
+	// 5. BlockExit (panic) after suspend + OpPreemptCheck preserved in $resume.
 	pSig := pkg.AddFuncType([]goir.TypeID{uptr, boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 	fbP := pkg.NewFuncBuilder("demo.MayPanic", pSig)
 	pb0, pbPanic, pbOk := fbP.NewBlock(), fbP.NewBlock(), fbP.NewBlock()
@@ -551,7 +573,12 @@ func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lower failed: %v", err)
 	}
-	for _, sym := range []string{"demo.SlicePtrAcrossSuspend", "demo.IntrinsicBeforeSuspend"} {
+	for _, sym := range []string{
+		"demo.SlicePtrAcrossSuspend",
+		"demo.IfaceDataAcrossSuspend",
+		"demo.AtomicBeforeSuspend",
+		"demo.IntrinsicBeforeSuspend",
+	} {
 		if got := len(layouts[sym].PromotedAllocs()); got != 1 || countOp(out.Func(sym), goir.OpHeapAlloc) != 1 {
 			t.Fatalf("%s must promote unsafe OpAlloc to OpHeapAlloc (promoted=%d)", sym, got)
 		}
@@ -564,7 +591,56 @@ func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 			break
 		}
 	}
-	if len(layouts["demo.MayPanic"].Sites) != 2 || !hasExit {
+	fl := layouts["demo.MayPanic"]
+	if fl == nil || len(fl.Sites) != 2 || !hasExit {
 		t.Fatalf("MayPanic expected 2 sites and preserved BlockExit in $resume:\n%s", fRes.String())
+	}
+	flReadOnly, err := coro.AnalyzeFrame(pkg, pkg.Func("demo.MayPanic"), nil, coro.Options{Mode: coro.ModeStackless})
+	if err != nil || flReadOnly == nil || flReadOnly.Size != fl.Size || len(flReadOnly.Sites) != len(fl.Sites) {
+		t.Fatalf("AnalyzeFrame mismatch: err=%v ro=%+v lower=%+v", err, flReadOnly, fl)
+	}
+}
+
+func TestLowerValidationAndMalformedIRErrors(t *testing.T) {
+	if _, err := coro.Lower(nil, nil, coro.Options{}); err == nil {
+		t.Fatal("Lower(nil) should return an error")
+	}
+	if err := coro.LowerInto(nil, nil, coro.Options{}); err == nil {
+		t.Fatal("LowerInto(nil) should return an error")
+	}
+
+	pkg := goir.NewPackage("demo", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	sig := pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("demo.Recv", sig)
+	b0 := fb.NewBlock()
+	r, _ := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+	b0.Set(goir.Ret(r[0].ID()))
+	pkg.AddFunc(fb)
+
+	// Invalid mode rejected cleanly.
+	workBad := pkg.Derive()
+	if err := coro.LowerInto(workBad, nil, coro.Options{Mode: coro.Mode(99)}); err == nil {
+		t.Fatal("expected error for invalid Mode(99)")
+	}
+	// Frozen package (frozen by Derive above) rejected by LowerInto.
+	if err := coro.LowerInto(pkg, nil, coro.Options{}); err == nil {
+		t.Fatal("expected error calling LowerInto on frozen package")
+	}
+
+	// Malformed unterminated block returns a clean error instead of panicking.
+	badPkg := goir.NewPackage("demo", 8, 8)
+	bi64 := badPkg.AddBasicType(goir.TypeInt64)
+	buptr := badPkg.AddBasicType(goir.TypeUnsafePtr)
+	bSig := badPkg.AddFuncType([]goir.TypeID{buptr}, []goir.TypeID{bi64}, directive.CallConvGo, false)
+	badFB := badPkg.NewFuncBuilder("demo.Malformed", bSig)
+	bb0 := badFB.NewBlock()
+	_, _ = bb0.AddMemOp(goir.OpChanRecv, badFB.InitMem(), 0, 0, 0, []goir.TypeID{bi64}, badFB.Param(0))
+	// Deliberately omit bb0.Set(...) so bb0.Kind() == BlockInvalid.
+	badPkg.AddFunc(badFB)
+
+	if err := coro.LowerInto(badPkg, nil, coro.Options{Mode: coro.ModeStackless}); err == nil {
+		t.Fatal("expected clean error on BlockInvalid terminator, got nil")
 	}
 }

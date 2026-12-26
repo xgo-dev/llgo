@@ -615,3 +615,66 @@ func TestConcurrentCompileAndZeroTempFileLeak(t *testing.T) {
 		t.Fatalf("expected 0 leaked temp entries in %s, found %d", isolatedTmp, len(entries))
 	}
 }
+
+func TestInvalidTargetTripleAndUnknownEnumsRejected(t *testing.T) {
+	cgu := lir.NewCGU("edge.triple", 8)
+	_ = cgu.AddType(lir.PhysVoid, 0, 1)
+	fn := cgu.AddFunc(lir.FuncSpec{Sym: "edge.f"})
+	b0 := fn.AddBlock()
+	fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+	if _, err := llvm.EmitIR(cgu, backend.Options{
+		Target: &target.Spec{Triple: "x86_64-linux-gnu\"\n@evil = global i32 0\n\""},
+	}); err == nil {
+		t.Fatal("expected invalid target triple with quote/newline to fail")
+	}
+
+	// Unknown linkage
+	cguLink := lir.NewCGU("edge.link", 8)
+	fnL := cguLink.AddFunc(lir.FuncSpec{Sym: "edge.badLink", Linkage: lir.Linkage(99)})
+	bL := fnL.AddBlock()
+	fnL.SetBlock(bL, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguLink, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown Linkage enum to fail")
+	}
+
+	// Unknown visibility
+	cguVis := lir.NewCGU("edge.vis", 8)
+	fnV := cguVis.AddFunc(lir.FuncSpec{Sym: "edge.badVis", Vis: lir.Visibility(99)})
+	bV := fnV.AddBlock()
+	fnV.SetBlock(bV, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguVis, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown Visibility enum to fail")
+	}
+
+	// Unknown callconv
+	cguCC := lir.NewCGU("edge.cc", 8)
+	fnC := cguCC.AddFunc(lir.FuncSpec{Sym: "edge.badCC", Sig: lir.FuncSig{CallConv: lir.CallConv(99)}})
+	bC := fnC.AddBlock()
+	fnC.SetBlock(bC, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguCC, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown CallConv enum to fail")
+	}
+
+	// Unrecognized AuxSym on OpICmp / OpFCmp
+	for _, op := range []lir.Op{lir.OpICmp, lir.OpFCmp} {
+		cguCmp := lir.NewCGU("edge.badcmp", 8)
+		i1 := cguCmp.AddType(lir.PhysI1, 1, 1)
+		valT := cguCmp.AddType(lir.PhysI64, 8, 8)
+		if op == lir.OpFCmp {
+			valT = cguCmp.AddType(lir.PhysF64, 8, 8)
+		}
+		fnCmp := cguCmp.AddFunc(lir.FuncSpec{
+			Sym: "edge.cmp",
+			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: valT}, {TypeID: valT}}, Results: []lir.TypeID{i1}},
+		})
+		bc0 := fnCmp.AddBlock()
+		a := fnCmp.AddValue(bc0, lir.OpParam, valT, 0, "")
+		b := fnCmp.AddValue(bc0, lir.OpParam, valT, 1, "")
+		r := fnCmp.AddValue(bc0, op, i1, 0, "sltx", a, b)
+		fnCmp.SetBlock(bc0, lir.BlockRet, []ssa.ValueID{r}, nil)
+		if _, err := llvm.EmitIR(cguCmp, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+			t.Fatalf("expected unrecognized AuxSym on %v to fail EmitIR", op)
+		}
+	}
+}

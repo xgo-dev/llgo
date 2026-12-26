@@ -3,6 +3,8 @@ package cgo
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -111,10 +113,10 @@ func Sqrt(x float64) float64
 	}
 	assertValidGoAndDirectives(t, spec, res.RewrittenFiles[0])
 
-	// Security sanitizer must reject dangerous flags and driver passthrough flags.
+	// Security sanitizer must reject dangerous and driver passthrough flags while preserving safe ones.
 	badSrc := `package badflags
 
-// #cgo CFLAGS: -fplugin=evil.so @resp.txt -Wl,--dynamic-linker=/x -Wp,-MD,out.d -Wa,--execstack -DGOOD=1
+// #cgo CFLAGS: -fplugin=evil.so @resp.txt -Wl,--dynamic-linker=/x -Wp,-MD,out.d -Wa,--execstack -DGOOD=1 -Wall -Wextra
 // #cgo CPPFLAGS: -Wp,-imacros,evil.h -DGOOD=1
 // #cgo LDFLAGS: -Wl,--plugin=bad.so -lm
 import "C"
@@ -139,8 +141,8 @@ import "C"
 	if errCodes < 7 {
 		t.Fatalf("expected >= 7 LLGO0150 security diagnostics, got %d: %+v", errCodes, resBad.Diagnostics)
 	}
-	if !slices.Equal(resBad.Flags.CFLAGS, []string{"-DGOOD=1"}) {
-		t.Fatalf("expected unsafe CFLAGS stripped leaving [-DGOOD=1], got %v", resBad.Flags.CFLAGS)
+	if !slices.Equal(resBad.Flags.CFLAGS, []string{"-DGOOD=1", "-Wall", "-Wextra"}) {
+		t.Fatalf("expected unsafe CFLAGS stripped leaving [-DGOOD=1 -Wall -Wextra], got %v", resBad.Flags.CFLAGS)
 	}
 	if !slices.Equal(resBad.Flags.CPPFLAGS, []string{"-DGOOD=1"}) {
 		t.Fatalf("expected unsafe CPPFLAGS stripped leaving [-DGOOD=1], got %v", resBad.Flags.CPPFLAGS)
@@ -284,6 +286,68 @@ func UseVariadicAndSetjmp(fmtStr *C.char, env *C.void) C.int {
 	assertValidGoAndDirectives(t, spec, *res.GeneratedGoFile)
 }
 
+func TestHelperDumpEnv(t *testing.T) {
+	if os.Getenv("LLGO_TEST_DUMP_ENV") != "1" {
+		return
+	}
+	for _, k := range []string{"PATH", "GOOS", "CGO_ENABLED", "CGO_CFLAGS"} {
+		fmt.Fprintf(os.Stdout, "%s=%s\n", k, os.Getenv(k))
+	}
+}
+
+func TestExecCommandRunnerPreservesEnv(t *testing.T) {
+	merged := mergeEnv(
+		[]string{"PATH=/usr/bin", "HOME=/home/test", "GOOS=darwin"},
+		[]string{"GOOS=linux", "CGO_ENABLED=1"},
+	)
+	if !slices.Contains(merged, "PATH=/usr/bin") || !slices.Contains(merged, "HOME=/home/test") {
+		t.Fatalf("mergeEnv dropped inherited variables: %v", merged)
+	}
+	if !slices.Contains(merged, "GOOS=linux") || slices.Contains(merged, "GOOS=darwin") {
+		t.Fatalf("mergeEnv did not replace overridden GOOS: %v", merged)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	stdout, stderr, err := (ExecCommandRunner{}).Run(
+		context.Background(),
+		"",
+		[]string{"LLGO_TEST_DUMP_ENV=1", "GOOS=linux", "CGO_ENABLED=1", "CGO_CFLAGS=-O2"},
+		exe,
+		"-test.run=^TestHelperDumpEnv$",
+	)
+	if err != nil {
+		t.Fatalf("ExecCommandRunner.Run failed: %v\nstderr=%s", err, stderr)
+	}
+	out := string(stdout)
+	if wantPath := os.Getenv("PATH"); wantPath != "" && !strings.Contains(out, "PATH="+wantPath+"\n") {
+		t.Fatalf("expected inherited PATH=%q in child env, got:\n%s", wantPath, out)
+	}
+	for _, want := range []string{"GOOS=linux\n", "CGO_ENABLED=1\n", "CGO_CFLAGS=-O2\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected override %q in child env, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestMergeEnvWindowsCaseInsensitive(t *testing.T) {
+	base := []string{"Path=C:\\Windows", "cgo_enabled=0", "HOME=/u"}
+	overrides := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "GOOS=windows"}
+
+	winMerged := mergeEnvForOS("windows", base, overrides)
+	wantWin := []string{"PATH=C:\\LLVM\\bin", "CGO_ENABLED=1", "HOME=/u", "GOOS=windows"}
+	if !slices.Equal(winMerged, wantWin) {
+		t.Fatalf("mergeEnvForOS(windows) = %v, want %v", winMerged, wantWin)
+	}
+
+	linuxMerged := mergeEnvForOS("linux", base, overrides)
+	if len(linuxMerged) != 6 {
+		t.Fatalf("mergeEnvForOS(linux) should keep distinct-case keys separate, got %v", linuxMerged)
+	}
+}
+
 func TestCgoFlagSmugglingRejection(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
@@ -351,6 +415,11 @@ import "C"
 	wantEnv := `CGO_CFLAGS='-DMSG="a b"' -O2`
 	if !slices.Contains(env, wantEnv) {
 		t.Fatalf("expected quoted %q in env, got %v", wantEnv, env)
+	}
+
+	// Token containing both single and double quotes cannot be quoted for cmd/go and must fail.
+	if _, err := joinQuotedCgoFlags([]string{`-DBAD='a' "b"`}); err == nil {
+		t.Fatal("expected error when flag contains both single and double quotes")
 	}
 }
 

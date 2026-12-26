@@ -54,7 +54,7 @@ func buildRegressionPkg(t *testing.T, spec *target.Spec, pkgPath, goVer, src str
 	}, tpkg, fset, []*ast.File{file}, info)
 }
 
-func buildWave4GoIR(t *testing.T, pkgPath, src string, embedFiles map[string][]byte) *goir.Package {
+func buildGoIRPkg(t *testing.T, pkgPath, src string, embedFiles map[string][]byte) *goir.Package {
 	t.Helper()
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
@@ -70,16 +70,17 @@ func buildWave4GoIR(t *testing.T, pkgPath, src string, embedFiles map[string][]b
 	return pkg
 }
 
-func TestStage2LoweringCoreRegressions(t *testing.T) {
+func TestGoIRBuildCoreRegressions(t *testing.T) {
 	spec64, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. Promoted ptr method skips OpNilCheck, iface method val emits direct OpNilCheck(iface),
-	//    FieldVal slice/map index calls lower via OpCallIndirect, generic methods + unsafe.Sizeof/Offsetof,
-	//    closure OpClosureEnv precedes entry allocs, explicit float convert preserves OpConvert,
-	//    float min/max emits NaN/signed-zero guards, generic local named struct does not collide.
+	//    FieldVal slice/map index calls lower via OpCallIndirect, generic methods +
+	//    unsafe.Sizeof/Alignof/Offsetof, closure OpClosureEnv precedes entry allocs,
+	//    explicit float convert preserves OpConvert, float32/float64 min/max emits
+	//    NaN/signed-zero guards, generic local named struct does not collide.
 	const src = `package reg
 
 import "unsafe"
@@ -115,11 +116,16 @@ type pair[T any] struct {
 	Tag byte
 	Val T
 }
+func sizeOf[T float32 | float64]() uintptr  { return unsafe.Sizeof(T(0)) }
+func alignOf[T float32 | float64]() uintptr { return unsafe.Alignof(T(0)) }
 func offsetOf[T float32 | float64]() uintptr {
 	var p pair[T]
 	return unsafe.Offsetof(p.Val)
 }
-func UseGenericUnsafe() uintptr { return offsetOf[float64]() + offsetOf[float32]() }
+func UseGenericUnsafe() uintptr {
+	return sizeOf[float64]() + alignOf[float64]() + offsetOf[float64]() +
+		sizeOf[float32]() + alignOf[float32]() + offsetOf[float32]()
+}
 
 func WrapLocal[T any](v T) T {
 	type box struct {
@@ -141,6 +147,9 @@ func MakeClosure(x int) func(p int) int {
 func ExplicitF64(a, b, c float64) float64 { return float64(a*b) + c }
 func ImplicitF64(a, b, c float64) float64 { return a*b + c }
 func MinF64(a, b float64) float64         { return min(a, b) }
+func MaxF64(a, b float64) float64         { return max(a, b) }
+func MinF32(a, b float32) float32         { return min(a, b) }
+func MaxF32(a, b float32) float32         { return max(a, b) }
 func ShiftFloatConst(x int) int           { return x << 1. }
 `
 	pkg, err := buildRegressionPkg(t, spec64, "example.com/reg", "go1.27", src, nil)
@@ -165,19 +174,31 @@ func ShiftFloatConst(x int) int           { return x << 1. }
 	if !pkg.Func("(*example.com/reg.Scale).Mul[int]").IsDefined() || !pkg.Func("(*example.com/reg.Scale).Mul[int64]").IsDefined() {
 		t.Fatal("missing instantiated generic method Mul[int]/Mul[int64]")
 	}
-	fnOff := pkg.Func("example.com/reg.offsetOf[float64]")
-	saw8 := false
-	for bi := range fnOff.NumBlocks() {
-		b := fnOff.BlockAt(bi)
-		for vi := range b.NumValues() {
-			if v := b.Value(vi); v.Op() == goir.OpConstInt && v.AuxInt() == 8 {
-				saw8 = true
+	assertConstRet := func(sym string, want int64) {
+		t.Helper()
+		fn := pkg.Func(sym)
+		if !fn.IsDefined() {
+			t.Fatalf("missing instantiated func %s", sym)
+		}
+		found := false
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				if v := b.Value(vi); v.Op() == goir.OpConstInt && v.AuxInt() == want {
+					found = true
+				}
 			}
 		}
+		if !found {
+			t.Fatalf("%s did not constant-fold to %d:\n%s", sym, want, fn.String())
+		}
 	}
-	if !saw8 {
-		t.Fatalf("offsetOf[float64] did not constant-fold to 8:\n%s", fnOff.String())
-	}
+	assertConstRet("example.com/reg.sizeOf[float64]", 8)
+	assertConstRet("example.com/reg.alignOf[float64]", 8)
+	assertConstRet("example.com/reg.offsetOf[float64]", 8)
+	assertConstRet("example.com/reg.sizeOf[float32]", 4)
+	assertConstRet("example.com/reg.alignOf[float32]", 4)
+	assertConstRet("example.com/reg.offsetOf[float32]", 4)
 	var foundSliceBox, foundStringBox bool
 	for i := range pkg.NumTypes() {
 		ty := pkg.Type(goir.TypeID(i))
@@ -210,8 +231,42 @@ func ShiftFloatConst(x int) int           { return x << 1. }
 	if countOp(pkg.Func("example.com/reg.ExplicitF64"), goir.OpConvert) != 1 || countOp(pkg.Func("example.com/reg.ImplicitF64"), goir.OpConvert) != 0 {
 		t.Fatal("explicit float64(a*b) OpConvert barrier mismatch")
 	}
-	if countOp(pkg.Func("example.com/reg.MinF64"), goir.OpCmpNE) == 0 || countOp(pkg.Func("example.com/reg.MinF64"), goir.OpSub) == 0 {
-		t.Fatal("MinF64 missing NaN/signed-zero guards")
+	for _, tc := range []struct {
+		sym    string
+		isMin  bool
+		wantOp goir.Op
+	}{
+		{"example.com/reg.MinF64", true, goir.OpSub},
+		{"example.com/reg.MaxF64", false, goir.OpAdd},
+		{"example.com/reg.MinF32", true, goir.OpSub},
+		{"example.com/reg.MaxF32", false, goir.OpAdd},
+	} {
+		fn := pkg.Func(tc.sym)
+		if !fn.IsDefined() {
+			t.Fatalf("missing %s", tc.sym)
+		}
+		var hasNaNCheck, hasZeroCmp, hasSignedZeroOp, hasNeg bool
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				op := b.Value(vi).Op()
+				switch op {
+				case goir.OpCmpNE:
+					hasNaNCheck = true
+				case goir.OpCmpEQ:
+					hasZeroCmp = true
+				case goir.OpNeg:
+					hasNeg = true
+				}
+				if op == tc.wantOp {
+					hasSignedZeroOp = true
+				}
+			}
+		}
+		if !hasNaNCheck || !hasZeroCmp || !hasSignedZeroOp || (tc.isMin && !hasNeg) {
+			t.Fatalf("%s missing float min/max semantics: nan=%v zeroCmp=%v signedZeroOp(%s)=%v neg=%v\n%s",
+				tc.sym, hasNaNCheck, hasZeroCmp, tc.wantOp, hasSignedZeroOp, hasNeg, fn.String())
+		}
 	}
 
 	// 2. Non-comma-ok OpTypeAssert (2-elem tuple), I2I UsesDynamicIfaceAssert, full BoxedImpls, and 64/32-bit mapIterBuf layout.
@@ -294,7 +349,7 @@ func RangeMap(m map[int]int) int {
 	}
 
 	// 3. Range-over-func defer guard, go1.21 vs go1.24 loopvar gating, packed select alloc,
-	//    //go:embed all:dir & multi-file error, and summary IsDecl / rtPublishLeafFrame.
+	//    and summary IsDecl / rtPublishLeafFrame. (//go:embed coverage lives in build_embed_test.go.)
 	if _, err := buildRegressionPkg(t, spec64, "example.com/rdefer", "go1.24",
 		"package rdefer\nfunc c(int){}\nfunc Bad(seq func(func(int) bool)) { for v := range seq { defer c(v) } }\n", nil); err == nil || !strings.Contains(err.Error(), "defer inside range-over-func") {
 		t.Fatalf("expected error for defer inside range-over-func, got %v", err)
@@ -314,12 +369,6 @@ func RangeMap(m map[int]int) int {
 	optSel, err := opt.Run(selPkg, ipa.NewFactsFromSummaries([]*goir.RawSummary{selPkg.Summary()}, [32]byte{9}), opt.Options{})
 	if err != nil || countOp(optSel.Func("example.com/sp.Loop"), goir.OpHeapAlloc) != 1 {
 		t.Fatalf("3-case select in loop must pack into 1 OpHeapAlloc (err=%v)", err)
-	}
-
-	if _, err := buildRegressionPkg(t, spec64, "example.com/bademb", "go1.27",
-		"package p\nimport _ \"embed\"\n//go:embed data/*.txt\nvar s string\n",
-		map[string][]byte{"data/a.txt": []byte("a"), "data/b.txt": []byte("b")}); err == nil || !strings.Contains(err.Error(), "multiple files") {
-		t.Fatalf("expected multi-file embed error into string, got %v", err)
 	}
 
 	declPkg := buildFromSource(t, "sync", "package sync\nfunc wait(uintptr)\nfunc Wait(x uintptr){ wait(x) }\n", nil, directive.ScopeUser, nil, nil)

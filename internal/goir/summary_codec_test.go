@@ -249,6 +249,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error decoding bad magic")
 	}
 
+	// Unsupported version.
 	var badVer []byte
 	badVer = append(badVer, rawSummaryCodecMagic[:]...)
 	badVer = binary.LittleEndian.AppendUint32(badVer, 999)
@@ -256,13 +257,19 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error decoding unsupported version")
 	}
 
-	full, err := EncodeRawSummary(buildRichRawSummary())
+	// Truncating at EVERY prefix position must return an error without panicking.
+	orig := buildRichRawSummary()
+	full, err := EncodeRawSummary(orig)
 	if err != nil {
 		t.Fatalf("EncodeRawSummary: %v", err)
 	}
-	if _, err := DecodeRawSummary(full[:len(full)-1]); err == nil {
-		t.Fatal("expected error on truncated payload")
+	for cut := range len(full) {
+		if _, err := DecodeRawSummary(full[:cut]); err == nil {
+			t.Fatalf("expected error on truncated payload at offset %d/%d", cut, len(full))
+		}
 	}
+
+	// Trailing bytes must fail.
 	if _, err := DecodeRawSummary(append(bytes.Clone(full), 0x00)); err == nil {
 		t.Fatal("expected error on trailing bytes")
 	}
@@ -271,18 +278,65 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	var hostile []byte
 	hostile = append(hostile, rawSummaryCodecMagic[:]...)
 	hostile = binary.LittleEndian.AppendUint32(hostile, rawSummaryCodecVersion)
-	hostile = binary.AppendUvarint(hostile, 1<<20)
+	hostile = binary.AppendUvarint(hostile, 1<<20) // 1M strings in tiny buffer
 	if _, err := DecodeRawSummary(hostile); err == nil {
 		t.Fatal("expected error on hostile string table count")
+	}
+
+	// Hostile blob length.
+	var hostileBlob []byte
+	hostileBlob = append(hostileBlob, rawSummaryCodecMagic[:]...)
+	hostileBlob = binary.LittleEndian.AppendUint32(hostileBlob, rawSummaryCodecVersion)
+	hostileBlob = binary.AppendUvarint(hostileBlob, 1)
+	hostileBlob = binary.AppendUvarint(hostileBlob, 1<<30)
+	if _, err := DecodeRawSummary(hostileBlob); err == nil {
+		t.Fatal("expected error on hostile string blob length")
+	}
+
+	// Mismatched string table sum vs blob length.
+	var badSum []byte
+	badSum = append(badSum, rawSummaryCodecMagic[:]...)
+	badSum = binary.LittleEndian.AppendUint32(badSum, rawSummaryCodecVersion)
+	badSum = binary.AppendUvarint(badSum, 1) // 1 string
+	badSum = binary.AppendUvarint(badSum, 5) // blobLen = 5
+	badSum = binary.AppendUvarint(badSum, 3) // entry len = 3 != 5
+	badSum = append(badSum, "abcde"...)
+	if _, err := DecodeRawSummary(badSum); err == nil {
+		t.Fatal("expected error on string table length mismatch")
+	}
+
+	// Invalid zero-length string table entry.
+	var zeroEntry []byte
+	zeroEntry = append(zeroEntry, rawSummaryCodecMagic[:]...)
+	zeroEntry = binary.LittleEndian.AppendUint32(zeroEntry, rawSummaryCodecVersion)
+	zeroEntry = binary.AppendUvarint(zeroEntry, 1)
+	zeroEntry = binary.AppendUvarint(zeroEntry, 1)
+	zeroEntry = binary.AppendUvarint(zeroEntry, 0)
+	zeroEntry = append(zeroEntry, 'a')
+	if _, err := DecodeRawSummary(zeroEntry); err == nil {
+		t.Fatal("expected error on zero-length string table entry")
+	}
+
+	// Invalid top flags bit (bit 7 set).
+	var badTop []byte
+	badTop = append(badTop, rawSummaryCodecMagic[:]...)
+	badTop = binary.LittleEndian.AppendUint32(badTop, rawSummaryCodecVersion)
+	badTop = binary.AppendUvarint(badTop, 0) // 0 strings
+	badTop = binary.AppendUvarint(badTop, 0) // 0 blob bytes
+	badTop = binary.AppendUvarint(badTop, 0) // PkgPath = ""
+	badTop = append(badTop, make([]byte, 32)...)
+	badTop = append(badTop, 0x80) // invalid top flag
+	if _, err := DecodeRawSummary(badTop); err == nil {
+		t.Fatal("expected error on invalid top flags")
 	}
 
 	// Out-of-range string ID in body.
 	var badStrID []byte
 	badStrID = append(badStrID, rawSummaryCodecMagic[:]...)
 	badStrID = binary.LittleEndian.AppendUint32(badStrID, rawSummaryCodecVersion)
-	badStrID = binary.AppendUvarint(badStrID, 0)
-	badStrID = binary.AppendUvarint(badStrID, 0)
-	badStrID = binary.AppendUvarint(badStrID, 5)
+	badStrID = binary.AppendUvarint(badStrID, 0) // 0 strings
+	badStrID = binary.AppendUvarint(badStrID, 0) // 0 blob bytes
+	badStrID = binary.AppendUvarint(badStrID, 5) // string id 5 out of range
 	if _, err := DecodeRawSummary(badStrID); err == nil {
 		t.Fatal("expected error on out-of-range string ID")
 	}
