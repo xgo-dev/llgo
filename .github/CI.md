@@ -113,9 +113,21 @@ native and WASM results before invoking either publisher. A successful docs-only
 run has no benchmark artifacts and is a normal no-op. External benchmark
 notifications run for every upstream main push, including documentation changes.
 
+## Workflows on `dev`
+
+- **CI** (`.github/workflows/ci.yml`): runs `prepare`, native Linux/macOS/Windows
+  package tests and curated smoke gates, Go formal verification models, Lean 4
+  core-lib proofs, and `ci-gate`, using `.github/actions/setup-clang` (pinned
+  LLVM 23) and `.github/actions/setup-llgo-cache`.
+- **Full Compatibility** (`.github/workflows/compat.yml`): runs deep
+  `test/std`, `test/go`, `test/goroot`, `_demo/go`, Linux `arm64`,
+  embedded/Wasm, and self-host suites on pushes to `dev` and nightly schedules.
+- **Release** (`.github/workflows/release.yml`): builds, verifies, and
+  publishes pure-Go LLGo releases.
+
 ## Release publishing
 
-The pure-Go NewGen release workflow is `.github/workflows/newgen-release.yml`.
+The pure-Go LLGo release workflow is `.github/workflows/release.yml`.
 On release-related PRs, `workflow_dispatch`, and `v*` tag pushes, `build-artifacts`
 runs GoReleaser v2 (`CGO_ENABLED=0`) to produce all 7 pure-Go archives
 (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`,

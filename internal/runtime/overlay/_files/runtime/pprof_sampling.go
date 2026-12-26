@@ -523,39 +523,71 @@ func rtPprofMemProfileInternal(p []profilerecord.MemProfileRecord, inuseZero boo
 		gcMProfLock.unlock()
 		return count, false
 	}
-	// Snapshot buckets out before allocating Go slices so gcMProfLock never
-	// nests with gcHeapLock.
-	snapCount := count
+	// Snapshot buckets into unmanaged OS pages before allocating Go slices so
+	// gcMProfLock never nests with gcHeapLock and snapshotting never triggers
+	// self-sampling in gcMProfAlloc.
+	want := uintptr(count)
 	gcMProfLock.unlock()
 
-	if snapCount == 0 {
+	if want == 0 {
 		return 0, true
 	}
-	snap := make([]gcMProfBucket, snapCount)
 
-	gcMProfLock.lock()
-	actual := 0
-	for i := uintptr(0); i < gcMProfBucketLen; i++ {
-		b := gcMProfBucketAt(i)
-		if !inuseZero && b.allocObjects <= b.freeObjects {
-			continue
+	entrySz := unsafe.Sizeof(gcMProfBucket{})
+	var snapBuf unsafe.Pointer
+	var snapBytes uintptr
+	var actual int
+	for {
+		if want > (^uintptr(0))/entrySz {
+			return 0, true
 		}
-		if actual < len(snap) {
-			snap[actual] = *b
+		var aligned bool
+		snapBytes, aligned = gcAlignPage(want * entrySz)
+		if !aligned {
+			return 0, true
 		}
-		actual++
-	}
-	gcMProfLock.unlock()
+		snapBuf = osAllocPages(snapBytes)
+		if snapBuf == nil {
+			return 0, true
+		}
+		snapCap := snapBytes / entrySz
 
-	if actual > len(p) || actual > len(snap) {
-		return actual, false
+		gcMProfLock.lock()
+		actual = 0
+		for i := uintptr(0); i < gcMProfBucketLen; i++ {
+			b := gcMProfBucketAt(i)
+			if !inuseZero && b.allocObjects <= b.freeObjects {
+				continue
+			}
+			if uintptr(actual) < snapCap {
+				dst := (*gcMProfBucket)(unsafe.Add(snapBuf, uintptr(actual)*entrySz))
+				*dst = *b
+			}
+			actual++
+		}
+		gcMProfLock.unlock()
+
+		if actual > len(p) {
+			osFreePages(snapBuf, snapBytes)
+			return actual, false
+		}
+		if uintptr(actual) <= snapCap {
+			break
+		}
+		osFreePages(snapBuf, snapBytes)
+		want = uintptr(actual)
 	}
+
 	for i := 0; i < actual; i++ {
-		b := &snap[i]
+		b := (*gcMProfBucket)(unsafe.Add(snapBuf, uintptr(i)*entrySz))
 		var stk []uintptr
-		if b.stackLen > 0 {
-			stk = make([]uintptr, b.stackLen)
-			for j := int32(0); j < b.stackLen; j++ {
+		nStk := b.stackLen
+		if nStk > gcMProfMaxStack {
+			nStk = gcMProfMaxStack
+		}
+		if nStk > 0 {
+			stk = make([]uintptr, nStk)
+			for j := int32(0); j < nStk; j++ {
 				stk[j] = b.stack[j]
 			}
 		}
@@ -566,6 +598,7 @@ func rtPprofMemProfileInternal(p []profilerecord.MemProfileRecord, inuseZero boo
 			Stack:        stk,
 		}
 	}
+	osFreePages(snapBuf, snapBytes)
 	return actual, true
 }
 

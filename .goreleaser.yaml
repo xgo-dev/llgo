@@ -74,8 +74,8 @@ nfpms:
       deb:
         dependencies:
           - golang-go (>= 2:1.24~) | golang-1.24-go | golang-1.25-go | golang-1.26-go | golang-1.27-go
-          - clang (>= 1:16~) | clang-22 | clang-21 | clang-20 | clang-19 | clang-18 | clang-17 | clang-16
-          - lld (>= 1:16~) | lld-22 | lld-21 | lld-20 | lld-19 | lld-18 | lld-17 | lld-16
+          - clang (>= 1:16~) | clang-23 | clang-22 | clang-21 | clang-20 | clang-19 | clang-18 | clang-17 | clang-16
+          - lld (>= 1:16~) | lld-23 | lld-22 | lld-21 | lld-20 | lld-19 | lld-18 | lld-17 | lld-16
           - pkg-config
           - ca-certificates
       rpm:
