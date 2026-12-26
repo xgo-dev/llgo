@@ -483,7 +483,8 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	isAuthoritativeMethods := typeObservable && e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
 		len(methods) > 0 && isDeclPkg
 	isWeakAuthoritative := isAuthoritativeMethods ||
-		(e.opts.KeepAuthoritativeMethodTypes && isDeclPkg && t.Kind() != goir.TypeInterface && len(e.concreteMethodsFor(t)) > 0)
+		(e.opts.KeepAuthoritativeMethodTypes && e.pkg.PkgPath() != "runtime" && isDeclPkg &&
+			t.Kind() != goir.TypeInterface && len(e.concreteMethodsFor(t)) > 0)
 	var ptrToThisSym string
 	if pt, ok := e.ptrToType[t.ID()]; ok {
 		if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||

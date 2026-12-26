@@ -10,8 +10,8 @@ import (
 // TestPatchELFPCLNCompactsStrippedDebugSymbols verifies that stripping .debug_*
 // sections removes all .symtab (and SHT_SYMTAB_SHNDX) entries defined in the
 // dropped sections, updates SHT_SYMTAB.sh_info, and remaps kept .rela.*,
-// SHT_GROUP, and llgo_pcln symbol indices so GNU ld never rejects the object
-// with "corrupt symbol table".
+// SHT_GROUP, SHT_LLVM_ADDRSIG (.llvm_addrsig), and llgo_pcln symbol indices so
+// GNU ld and ld.lld never reject or mis-fold the object.
 func TestPatchELFPCLNCompactsStrippedDebugSymbols(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

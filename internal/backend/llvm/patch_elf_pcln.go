@@ -41,11 +41,12 @@ func isStrippableELFDebugSection(name string) bool {
 // patchELFPCLN mutates a 32-bit or 64-bit ELF relocatable object in memory:
 // optionally strips .debug_* sections (keeping .debug_frame unwind CFI),
 // compacts dropped-section symbols out of .symtab and SHT_SYMTAB_SHNDX while
-// remapping kept relocations and SHT_GROUP references, allocates a dedicated
-// .shstrtab if e_shstrndx shared .strtab, and appends per-function
-// dead-strippable .rodata.llgo_pcln.<i>, llgo_pcln (SHF_LINK_ORDER, plus
-// SHF_WRITE when writablePCLN is true for PIE/PIC absolute pointer relocs),
-// and relocation sections (preserving SHT_GROUP COMDATs).
+// remapping kept relocations, SHT_GROUP, and SHT_LLVM_ADDRSIG (.llvm_addrsig)
+// symbol references, allocates a dedicated .shstrtab if e_shstrndx shared
+// .strtab, and appends per-function dead-strippable .rodata.llgo_pcln.<i>,
+// llgo_pcln (SHF_LINK_ORDER, plus SHF_WRITE when writablePCLN is true for
+// PIE/PIC absolute pointer relocs), and relocation sections (preserving
+// SHT_GROUP COMDATs).
 func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePCLN bool) ([]byte, error) {
 	ef, err := elf.NewFile(bytes.NewReader(rawObj))
 	if err != nil {

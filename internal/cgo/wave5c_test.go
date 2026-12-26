@@ -208,3 +208,21 @@ func Call(x int) int {
 		})
 	}
 }
+
+func TestParseLeadingGNUQualifiersBeforeStruct(t *testing.T) {
+	header := `
+struct Foo { int x; };
+int take(__const struct Foo *a, __volatile struct Foo *__restrict__ b);
+`
+	decls := ParseCPreamble(header)
+	fn, ok := decls.Funcs["take"]
+	if !ok || len(fn.Params) != 2 {
+		t.Fatalf("expected 2 params for take, got %+v", fn)
+	}
+	if !fn.Params[0].Type.IsStruct || fn.Params[0].Type.Tag != "Foo" || !fn.Params[0].Type.IsConst {
+		t.Fatalf("param 0 = %+v, want const struct Foo*", fn.Params[0].Type)
+	}
+	if !fn.Params[1].Type.IsStruct || fn.Params[1].Type.Tag != "Foo" {
+		t.Fatalf("param 1 = %+v, want struct Foo*", fn.Params[1].Type)
+	}
+}

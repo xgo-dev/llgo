@@ -321,7 +321,7 @@ doneSpec:
 
 	for !p.eof() {
 		ct := base
-		for p.peek() == "*" || p.peek() == "const" || p.peek() == "volatile" || p.peek() == "restrict" || p.peek() == "__restrict" {
+		for p.peek() == "*" || isCTypeQualifier(p.peek()) {
 			if p.next() == "*" {
 				ct.Pointer++
 			}
@@ -390,20 +390,33 @@ doneSpec:
 	}
 }
 
+func isCConstQualifier(tok string) bool {
+	return tok == "const" || tok == "__const" || tok == "__const__"
+}
+
+func isCTypeQualifier(tok string) bool {
+	switch tok {
+	case "const", "__const", "__const__",
+		"volatile", "__volatile", "__volatile__",
+		"restrict", "__restrict", "__restrict__":
+		return true
+	}
+	return false
+}
+
 func (p *cDeclParser) parseBaseType() (CType, bool) {
 	var ct CType
 	for !p.eof() {
-		switch p.peek() {
-		case "const":
+		tok := p.peek()
+		if isCConstQualifier(tok) {
 			ct.IsConst = true
 			p.next()
-		case "volatile", "restrict", "__restrict", "inline", "__inline", "__inline__":
+		} else if isCTypeQualifier(tok) || tok == "inline" || tok == "__inline" || tok == "__inline__" {
 			p.next()
-		default:
-			goto doneQual
+		} else {
+			break
 		}
 	}
-doneQual:
 	if p.eof() {
 		return ct, false
 	}
@@ -463,13 +476,15 @@ doneQual:
 		case "__complex", "__complex__":
 			p.next()
 			words = append(words, "_Complex")
-		case "const", "__const", "__const__":
-			ct.IsConst = true
-			p.next()
-		case "volatile", "__volatile", "__volatile__", "restrict", "__restrict", "__restrict__":
-			p.next()
 		default:
-			goto doneWords
+			if isCConstQualifier(tok) {
+				ct.IsConst = true
+				p.next()
+			} else if isCTypeQualifier(tok) {
+				p.next()
+			} else {
+				goto doneWords
+			}
 		}
 	}
 doneWords:
@@ -480,8 +495,8 @@ doneWords:
 	tok := p.peek()
 	if !p.eof() && isCIdentStart(tok[0]) && !isCStmtKeyword(tok) {
 		ct.Base = p.next()
-		for p.peek() == "const" || p.peek() == "volatile" {
-			if p.next() == "const" {
+		for isCTypeQualifier(p.peek()) {
+			if isCConstQualifier(p.next()) {
 				ct.IsConst = true
 			}
 		}
@@ -519,7 +534,7 @@ func (p *cDeclParser) parseStructFields() []CField {
 		}
 		for !p.eof() && p.peek() != ";" && p.peek() != "}" {
 			ft := base
-			for p.peek() == "*" || p.peek() == "const" || p.peek() == "volatile" {
+			for p.peek() == "*" || isCTypeQualifier(p.peek()) {
 				if p.next() == "*" {
 					ft.Pointer++
 				}
@@ -652,7 +667,7 @@ func (p *cDeclParser) parseParamList() ([]CParam, bool) {
 			}
 			continue
 		}
-		for p.peek() == "*" || p.peek() == "const" || p.peek() == "volatile" || p.peek() == "restrict" || p.peek() == "__restrict" {
+		for p.peek() == "*" || isCTypeQualifier(p.peek()) {
 			if p.next() == "*" {
 				pt.Pointer++
 			}
