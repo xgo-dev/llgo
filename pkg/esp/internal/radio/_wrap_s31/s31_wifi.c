@@ -192,13 +192,17 @@ int32_t llgo_wifi_txdone_counts(void) {
     return (int32_t)((s31_txdone_calls << 8) | (s31_txdone_ok & 0xff));
 }
 
+volatile uint32_t llgo_rxcb_calls, llgo_rxcb_ebs, llgo_rxcb_freed;
 static esp_err_t s31_sta_rxcb(void *buffer, uint16_t len, void *eb) {
     espradio_rx_hook_t hook = s_sta_rx_hook;
+    llgo_rxcb_calls++;
     if (hook && buffer && len > 0) {
         hook(buffer, len);
     }
     if (eb) {
+        llgo_rxcb_ebs++;
         esp_wifi_internal_free_rx_buffer(eb);
+        llgo_rxcb_freed++;
     }
     return ESP_OK;
 }
@@ -2731,6 +2735,15 @@ static int32_t shim_discard(uint32_t desc, int32_t type) {
     llgo_rx_discard_calls++;
     return ((int32_t (*)(uint32_t, int32_t))(uintptr_t)s_orig_tbl115)(desc, type);
 }
+/* wDev_DiscardFrame (ROM) tail-jumps into wdev_funcs[110] (byte 440).
+ * Count those to see whether discarded RX frames go through it and
+ * whether that path recycles the descriptor's eb. */
+static uint32_t s_orig_tbl110;
+volatile uint32_t llgo_discardframe_calls;
+static void shim_discardframe(uint32_t a0, uint32_t a1, uint32_t a2) {
+    llgo_discardframe_calls++;
+    ((void (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)s_orig_tbl110)(a0, a1, a2);
+}
 
 /* lmacProcessTxComplete (pp_wdev_funcs[94], the ppTask sig23 handler
  * target): count entries and record the txq-state word (0x20104cbc)
@@ -2897,11 +2910,15 @@ int32_t llgo_rxpath_arm(void) {
     s_orig_tbl1 = *(volatile uint32_t *)(uintptr_t)(tbl + 4u);
     s_orig_tbl115 = *(volatile uint32_t *)(uintptr_t)(tbl + 460u);
     s_orig_tbl94 = *(volatile uint32_t *)(uintptr_t)(tbl + 376u);
+    s_orig_tbl110 = *(volatile uint32_t *)(uintptr_t)(tbl + 440u);
     if (!s_orig_tbl119 || !s_orig_tbl1 || !s_orig_tbl115 || !s_orig_tbl94) return -2;
     *(volatile uint32_t *)(uintptr_t)(tbl + 476u) = (uint32_t)(uintptr_t)shim_rxdone;
     *(volatile uint32_t *)(uintptr_t)(tbl + 4u) = (uint32_t)(uintptr_t)shim_post;
     *(volatile uint32_t *)(uintptr_t)(tbl + 460u) = (uint32_t)(uintptr_t)shim_discard;
     *(volatile uint32_t *)(uintptr_t)(tbl + 376u) = (uint32_t)(uintptr_t)shim_txcomplete;
+    if (s_orig_tbl110) {
+        *(volatile uint32_t *)(uintptr_t)(tbl + 440u) = (uint32_t)(uintptr_t)shim_discardframe;
+    }
     {
         extern uint32_t net80211_funcs;
         uint32_t nf = *(volatile uint32_t *)(uintptr_t)&net80211_funcs;
@@ -3463,6 +3480,59 @@ int32_t llgo_wifi_fiq_poll(void) {
                    (unsigned)s_post23,
                    (unsigned)g4,
                    (unsigned)*(volatile uint32_t *)(uintptr_t)0x20104cbcu);
+        {
+            extern volatile uint32_t llgo_rxcb_calls, llgo_rxcb_ebs, llgo_rxcb_freed;
+            ets_printf("[rxcb] calls=%u ebs=%u freed=%u\n",
+                       (unsigned)llgo_rxcb_calls, (unsigned)llgo_rxcb_ebs,
+                       (unsigned)llgo_rxcb_freed);
+            {
+                extern volatile uint32_t llgo_discardframe_calls;
+                ets_printf("[df] calls=%u orig=%08x\n", (unsigned)llgo_discardframe_calls,
+                           (unsigned)s_orig_tbl110);
+            }
+            extern volatile uint32_t llgo_sz1848_req, llgo_sz1848_fail,
+                llgo_sz1014_req, llgo_sz1014_fail;
+            ets_printf("[szc] r1848=%u f1848=%u r1014=%u f1014=%u\n",
+                       (unsigned)llgo_sz1848_req, (unsigned)llgo_sz1848_fail,
+                       (unsigned)llgo_sz1014_req, (unsigned)llgo_sz1014_fail);
+            {
+                uint32_t lcp = *(volatile uint32_t *)(uintptr_t)0x2f07ff38u;
+                if (lcp >= 0x2f000000u && lcp < 0x2f080000u) {
+                    volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)lcp;
+                    volatile uint32_t *lc = (volatile uint32_t *)(uintptr_t)lcp;
+                    ets_printf("[lmac] ty7 a=%u r=%u e=%u | ty8 a=%u r=%u e=%u | ty1 a=%u r=%u e=%u\n",
+                               (unsigned)lc[7*3], (unsigned)lc[7*3+1],
+                               (unsigned)*(volatile uint16_t *)(uintptr_t)(b + 7*12 + 10),
+                               (unsigned)lc[8*3], (unsigned)lc[8*3+1],
+                               (unsigned)*(volatile uint16_t *)(uintptr_t)(b + 8*12 + 10),
+                               (unsigned)lc[1*3], (unsigned)lc[1*3+1],
+                               (unsigned)*(volatile uint16_t *)(uintptr_t)(b + 1*12 + 10));
+                    uint32_t ebl = *(volatile uint32_t *)(uintptr_t)0x2f07ff30u;
+                    if (ebl >= 0x2f000000u && ebl < 0x2f080000u) {
+                        volatile uint8_t *eb = (volatile uint8_t *)(uintptr_t)ebl;
+                        ets_printf("[ebl] ty7 d8=%u d10=%u d12=%u d14=%u d16=%u | ty8 d8=%u d10=%u d12=%u d14=%u d16=%u | ty1 d14=%u d16=%u\n",
+                                   (unsigned)eb[7*20+8], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+10),
+                                   (unsigned)eb[7*20+12], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+14),
+                                   (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+16),
+                                   (unsigned)eb[8*20+8], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+8*20+10),
+                                   (unsigned)eb[8*20+12], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+8*20+14),
+                                   (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+8*20+16),
+                                   (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+1*20+14),
+                                   (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+1*20+16));
+                    }
+                }
+            }
+            {
+                extern uint32_t pp_wdev_funcs;
+                uint32_t tb = pp_wdev_funcs;
+                if (tb >= 0x2f000000u && tb < 0x2f080000u) {
+                    volatile uint32_t *tp = (volatile uint32_t *)(uintptr_t)tb;
+                    ets_printf("[wvt] 76=%08x 98=%08x 110=%08x 111=%08x 115=%08x 119=%08x\n",
+                               (unsigned)tp[76], (unsigned)tp[98], (unsigned)tp[110],
+                               (unsigned)tp[111], (unsigned)tp[115], (unsigned)tp[119]);
+                }
+            }
+        }
     }
     return 0;
 }

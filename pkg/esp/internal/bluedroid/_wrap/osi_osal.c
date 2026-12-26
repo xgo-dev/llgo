@@ -1219,6 +1219,16 @@ static void *osal_rec_take(uint32_t size) {
         return 0;
     }
     uint32_t ptr = s_rec_buckets[b].blocks[--s_rec_buckets[b].top];
+    /* Re-arm the free-side note: osal_rec_free clears the ring entry when
+     * it parks the block, so without this the block's next free cannot
+     * find its size and it is dropped - every re-used block then leaks
+     * one bump slot. */
+    for (uint32_t k = 0; k < OSAL_REC_RING_N; k++) {
+        if (s_rec_ring[k].ptr == ptr) {
+            s_rec_ring[k].size = size;
+            break;
+        }
+    }
     return (void *)(uintptr_t)ptr;
 }
 
@@ -1235,7 +1245,10 @@ volatile uint32_t llgo_osal_rec_recycled;
 volatile uint32_t llgo_osal_1004_allocs;
 volatile uint32_t llgo_osal_1004_frees;
 
+volatile uint32_t llgo_sz1848_req, llgo_sz1848_fail, llgo_sz1014_req, llgo_sz1014_fail;
 static void *osal_sram_malloc(size_t req) {
+    if (req == 1848u) llgo_sz1848_req++;
+    if (req == 1014u) llgo_sz1014_req++;
     if (req == 1004u) {
         void *ps = osal_arena_malloc(req);
         if (ps) {
@@ -1270,6 +1283,8 @@ static void *osal_sram_malloc(size_t req) {
     }
     size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
     if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
+        if (req == 1848u) llgo_sz1848_fail++;
+        if (req == 1014u) llgo_sz1014_fail++;
         ets_printf("[sram] EXHAUSTED req=%u off=%u\n", (unsigned)req, s_wifi_sram_off);
         {
             extern volatile uint32_t llgo_osal_alloc_ring_n;
@@ -1846,7 +1861,26 @@ void *llgo_osal_zalloc_internal(size_t size) {
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
 }
+static void bt_probe_1848(size_t size) {
+    static uint32_t n;
+    if (size != 1848u || n >= 3u) return;
+    n++;
+    volatile uint32_t anchor[2];
+    anchor[0] = 0;
+    uint32_t sp0 = (uint32_t)(uintptr_t)&anchor[0];
+    extern int ets_printf(const char *, ...);
+    ets_printf("[bt1848] n=%u sp=%08x\n", (unsigned)n, (unsigned)sp0);
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t w = *(volatile uint32_t *)(uintptr_t)(sp0 + i * 4u);
+        if ((w >= 0x40000000u && w < 0x40400000u) ||
+            (w >= 0x2f800000u && w < 0x2f900000u)) {
+            ets_printf("[bt1848] +%03x %08x\n", (unsigned)(i * 4u), (unsigned)w);
+        }
+    }
+}
+
 void *llgo_osal_wifi_malloc(size_t size) {
+    bt_probe_1848(size);
     void *p = osal_sram_malloc(size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     probe_size_ra(size, __builtin_return_address(0));

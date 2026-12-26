@@ -58,14 +58,10 @@ int esp_ptr_external_ram(const void *p) {
     return a >= 0x50000000u && a < 0x51000000u;
 }
 
-/* fbs_loader's encrypted-model path (psa cipher). The board's models are
- * plaintext; the loader would only reach these on a corrupted/hand-crafted
- * model file. */
-void psa_cipher_encrypt_setup(void) { stub_halt(); }
-void psa_cipher_set_iv(void) { stub_halt(); }
-void psa_cipher_update(void) { stub_halt(); }
-void psa_import_key(void) { stub_halt(); }
-void psa_reset_key_attributes(void) { stub_halt(); }
+/* psa_* must NOT be stubbed here: TF-PSA-Crypto (libmbedtls_llgo.a)
+ * provides the real implementations, and the TLS handshake needs
+ * psa_import_key for certificate keys. A strong stub in this archive
+ * would win the link resolution and halt the handshake. */
 
 /* fbs_model's encrypted-model AES path (psa + esp_aes backends). The
  * board's models are plaintext; the loader would only reach these on a
@@ -74,8 +70,6 @@ void esp_aes_crypt_ctr(void) { stub_halt(); }
 void esp_aes_free(void) { stub_halt(); }
 void esp_aes_init(void) { stub_halt(); }
 void esp_aes_setkey(void) { stub_halt(); }
-void psa_cipher_finish(void) { stub_halt(); }
-void psa_destroy_key(void) { stub_halt(); }
 
 /* esp-sr model_path.c's esp_partition_mmap path: the bare-metal glue maps
  * the model window itself (llgo_wn_map_model) and calls srmodel_load
