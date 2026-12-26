@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -403,7 +403,7 @@ func writeSyntheticMachO(t *testing.T, path string) {
 func writeSyntheticELF64(t *testing.T, path string) {
 	t.Helper()
 	le := binary.LittleEndian
-	// ELF synthetic bases assigned by extractPCLNELF: sec1=0x10000, sec2=0x10040.
+	// ELF synthetic bases assigned by extractELFBytes: sec1=0x10000, sec2=0x10040.
 	dw := buildSyntheticDWARF(0x10000, 0x10040, true)
 
 	var shstr, strtab bytes.Buffer

@@ -31,6 +31,8 @@ type cliFlags struct {
 	optOz        bool
 	gcflags      multiStringFlag
 	ldflags      multiStringFlag
+	pclntab      string
+	pclntabLoad  string
 	debugTrace   string
 	cacheDir     string
 	gcProfile    string
@@ -170,6 +172,8 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.optOz, "Oz", false, "optimization level Oz")
 	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N and -l=1 to disable optimization; ignores other gc-specific flags)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
+	fs.StringVar(&f.pclntab, "pclntab", "embedded", "PCLN metadata mode: embedded, external, or none")
+	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy (required, background, and none are not yet implemented)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
 	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear|bdwgc|arena)")
@@ -211,6 +215,12 @@ func (f *cliFlags) validate() error {
 	if _, err := build.ParseLDFlags([]string(f.ldflags)); err != nil {
 		return err
 	}
+	if _, err := build.ParsePCLNMode(f.pclntab); err != nil {
+		return err
+	}
+	if _, err := build.ParsePCLNLoadPolicy(f.pclntabLoad); err != nil {
+		return err
+	}
 	for _, entry := range f.gcflags {
 		if _, err := build.SplitFlagString(entry); err != nil {
 			return fmt.Errorf("invalid -gcflags %q: %w", entry, err)
@@ -220,10 +230,22 @@ func (f *cliFlags) validate() error {
 }
 
 func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
+	return f.toBuildConfigFor(dir, false)
+}
+
+func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error) {
 	if err := f.validate(); err != nil {
 		return build.Config{}, err
 	}
 	mode, err := f.parseBuildMode()
+	if err != nil {
+		return build.Config{}, err
+	}
+	pclnMode, err := build.ParsePCLNMode(f.pclntab)
+	if err != nil {
+		return build.Config{}, err
+	}
+	pclnLoad, err := build.ParsePCLNLoadPolicy(f.pclntabLoad)
 	if err != nil {
 		return build.Config{}, err
 	}
@@ -265,6 +287,9 @@ func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
 		spec.Scheduler = coroMode
 	}
 	spec.Finalize()
+	if err := build.ValidatePCLNConfig(spec, mode, pclnMode, pclnLoad, f.lto, isIR); err != nil {
+		return build.Config{}, err
+	}
 
 	var tags []string
 	if strings.TrimSpace(f.tags) != "" {
@@ -289,6 +314,8 @@ func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
 		GCProfile:  f.gcProfile,
 		BuildTags:  tags,
 		LDFlags:    slices.Clone([]string(f.ldflags)),
+		PCLNMode:   pclnMode,
+		PCLNLoad:   pclnLoad,
 		CacheDir:   cacheDir,
 		DebugInfo:  f.debugInfo,
 		Race:       f.race,

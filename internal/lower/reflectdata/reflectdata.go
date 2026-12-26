@@ -230,6 +230,7 @@ type emitter struct {
 	tm                *typelayout.Mapper
 	opts              Options
 	summary           *goir.RawSummary
+	pkgNames          map[string]string
 	goMinor           int
 	callConv          lir.CallConv
 	wordSize          int64
@@ -278,6 +279,7 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		tm:                opts.Types,
 		opts:              opts,
 		summary:           pkg.Summary(),
+		pkgNames:          pkg.PkgNames(),
 		goMinor:           resolveGoMinor(opts.GoVersion),
 		callConv:          typelayout.LowerCallConv(opts.CallConv),
 		wordSize:          ws,

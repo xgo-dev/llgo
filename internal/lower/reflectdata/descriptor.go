@@ -175,7 +175,7 @@ func typeDeclPkgPath(t goir.Type) string {
 		return ""
 	}
 	if name := t.Name(); name != "" {
-		pkgPath, _, _ := parseNamedTypeIdentity(name)
+		pkgPath, _ := parseNamedTypeIdentity(name)
 		return pkgPath
 	}
 	if t.Kind() == goir.TypeUnsafePtr {
@@ -183,7 +183,7 @@ func typeDeclPkgPath(t goir.Type) string {
 	}
 	if t.Kind() == goir.TypePointer {
 		if elem := t.Elem(); elem.Valid() && elem.Name() != "" {
-			pkgPath, _, _ := parseNamedTypeIdentity(elem.Name())
+			pkgPath, _ := parseNamedTypeIdentity(elem.Name())
 			return pkgPath
 		}
 	}
@@ -271,7 +271,7 @@ func structPkgPath(t goir.Type) string {
 // (the declaring package of a named non-predeclared interface, empty otherwise).
 func interfacePkgPath(t goir.Type) string {
 	if name := t.Name(); name != "" && name != "error" {
-		pkgPath, _, _ := parseNamedTypeIdentity(name)
+		pkgPath, _ := parseNamedTypeIdentity(name)
 		return pkgPath
 	}
 	return ""
@@ -408,7 +408,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.emittedTypes = append(e.emittedTypes, t)
 
 	ws, cs := e.wordSize, e.abiTypeSize
-	nameText := formatGoTypeString(t, nil)
+	nameText := formatGoTypeString(t, e.pkgNames, nil)
 	e.recordTypeForTypelinks(t, sym, nameText)
 	ptrData := e.ptrBytes(t)
 
@@ -520,7 +520,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		if st, ok := e.sliceToElem[elem.ID()]; ok {
 			sliceSym = e.typeSym(st)
 			if arrTypelink && !e.opts.SkipTypelinks {
-				e.recordEmittedTypeSym(sliceSym, formatGoTypeString(st, nil))
+				e.recordEmittedTypeSym(sliceSym, formatGoTypeString(st, e.pkgNames, nil))
 			}
 		} else if isDataType(elem) {
 			sliceSym = e.emitSyntheticSliceType(elem, arrTypelink)

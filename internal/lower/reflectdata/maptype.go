@@ -202,7 +202,7 @@ func (e *emitter) emitMapGroupType(
 	}
 
 	groupDesc := "group[" + e.typeDesc(keyT) + "]" + e.typeDesc(elemT)
-	groupName := "map.group[" + formatGoTypeString(keyT, nil) + "]" + formatGoTypeString(elemT, nil)
+	groupName := "map.group[" + formatGoTypeString(keyT, e.pkgNames, nil) + "]" + formatGoTypeString(elemT, e.pkgNames, nil)
 	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeStruct))
 	align := uint8(max(groupAlign, 1))
 	b.writeABITypeHeader(
@@ -217,7 +217,7 @@ func (e *emitter) emitMapGroupType(
 func (e *emitter) emitSyntheticSliceType(elem goir.Type, recordTypelink bool) string {
 	desc := "[]" + e.typeDesc(elem)
 	sym := "rtti.type." + keyFromHintDesc(goir.TypeSlice.String(), desc)
-	strText := "[]" + formatGoTypeString(elem, nil)
+	strText := "[]" + formatGoTypeString(elem, e.pkgNames, nil)
 	if e.seenGlobals[sym] {
 		if recordTypelink && !e.opts.SkipTypelinks {
 			e.recordEmittedTypeSym(sym, strText)
@@ -312,7 +312,7 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 		kind |= abiKindDirectIface
 	}
 
-	strText := "*" + formatGoTypeString(elem, nil)
+	strText := "*" + formatGoTypeString(elem, e.pkgNames, nil)
 	b := newTypeDescBuilder(e, fixedEnd)
 	b.writeABITypeHeader(
 		ws, ws, typeHash32(desc),
@@ -341,7 +341,7 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink b
 	if fnSig.NumParams() == 0 {
 		sym := e.typeSym(fnSig)
 		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
-			e.recordEmittedTypeSym(sym, formatGoTypeString(fnSig, nil))
+			e.recordEmittedTypeSym(sym, formatGoTypeString(fnSig, e.pkgNames, nil))
 		}
 		return sym
 	}
@@ -357,12 +357,12 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink b
 	if existing, ok := e.unnamedFuncByDesc[desc]; ok {
 		sym := e.typeSym(existing)
 		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
-			e.recordEmittedTypeSym(sym, formatGoTypeString(existing, nil))
+			e.recordEmittedTypeSym(sym, formatGoTypeString(existing, e.pkgNames, nil))
 		}
 		return sym
 	}
 	sym := "rtti.type." + keyFromHintDesc(goir.TypeFunc.String(), desc)
-	strText := formatGoFuncString(params, results, fnSig.IsVariadic(), nil)
+	strText := formatGoFuncString(params, results, fnSig.IsVariadic(), e.pkgNames, nil)
 	isNative := fnSig.CallConv().IsNative()
 	if e.seenGlobals[sym] {
 		if recordTypelink && !e.opts.SkipTypelinks && !isNative {

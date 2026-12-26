@@ -6,12 +6,23 @@ import "unsafe"
 
 // Zero-overhead MemProfile hooks for freestanding targets (wasm/embedded).
 
-//go:nosplit
-func gcMProfSampleEvery() bool { return false }
+const gcMProfDirectMaxRate = 16384
 
 //go:nosplit
-func gcMProfAlloc(p unsafe.Pointer, reqSize, allocSize uintptr, noscan bool) {
-	_, _, _, _ = p, reqSize, allocSize, noscan
+func gcMProfRate() int { return 0 }
+
+//go:nosplit
+func gcMProfDirect() bool { return false }
+
+//go:nosplit
+func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bool {
+	_, _, _, _ = mp, charge, rate, carryOvershoot
+	return false
+}
+
+//go:nosplit
+func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, noscan bool, rate int) {
+	_, _, _, _, _, _ = mp, p, reqSize, allocSize, noscan, rate
 }
 
 //go:nosplit

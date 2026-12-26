@@ -152,22 +152,139 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		})
 	}
 
-	// 3. gcAllocObject fast path must stay lock-free and free of global counter/phase/STW touches.
+	// 3. gcAllocObject / gcAllocObjectMultiM fast paths must stay lock-free and
+	// free of global counter/phase/STW touches, and gcAllocObject must route
+	// single-M directly through gMainM without referencing gTLS (preventing LLVM
+	// SimplifyCFG from hoisting Darwin TLV calls onto the single-M path).
 	mcacheFuncs := parseFileFuncs("gc_mcache.go")
-	if fn := mcacheFuncs["gcAllocObject"]; fn == nil {
-		t.Fatal("gc_mcache.go missing gcAllocObject")
-	} else {
-		forbid := map[string]bool{
-			"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
-			"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
-			"gcSTWRequested": true, "rtAtomicLoad32": true,
+	forbid := map[string]bool{
+		"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
+		"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
+		"gcSTWRequested": true, "rtAtomicLoad32": true,
+	}
+	for _, fastName := range []string{"gcAllocObject", "gcAllocObjectMultiM"} {
+		fn := mcacheFuncs[fastName]
+		if fn == nil {
+			t.Fatalf("gc_mcache.go missing %s", fastName)
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && forbid[id.Name] {
-				t.Errorf("gc_mcache.go:gcAllocObject fast path must not touch %s", id.Name)
+			if id, ok := n.(*ast.Ident); ok {
+				if forbid[id.Name] {
+					t.Errorf("gc_mcache.go:%s fast path must not touch %s", fastName, id.Name)
+				}
+				if fastName == "gcAllocObject" && id.Name == "gTLS" {
+					t.Errorf("gc_mcache.go:gcAllocObject must not reference gTLS directly (dispatch to //go:noinline gcAllocObjectMultiM)")
+				}
 			}
 			return true
 		})
+	}
+	foundSingleMainM, foundMainM := false, false
+	ast.Inspect(mcacheFuncs["gcAllocObject"].Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if id.Name == "rtSingleMainM" {
+				foundSingleMainM = true
+			}
+			if id.Name == "gMainM" {
+				foundMainM = true
+			}
+		}
+		return true
+	})
+	if !foundSingleMainM || !foundMainM {
+		t.Fatalf("gc_mcache.go:gcAllocObject must check rtSingleMainM and use gMainM (rtSingleMainM=%v gMainM=%v)", foundSingleMainM, foundMainM)
+	}
+
+	// 3b. gcAllocLarge must recycle from gcIdleLarge and zero outside gcHeapLock,
+	// and gcDrainNativeIdleSpans must drain gcIdleLarge for debug.FreeOSMemory.
+	heapFuncs := parseFileFuncs("gc_heap.go")
+	if fn := heapFuncs["gcAllocLarge"]; fn == nil {
+		t.Fatal("gc_heap.go missing gcAllocLarge")
+	} else {
+		sawPop, sawZeroUnlocked := false, false
+		checkCall := func(node ast.Node, held int) {
+			if node == nil {
+				return
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				if ce, ok := n.(*ast.CallExpr); ok {
+					switch callName(ce.Fun) {
+					case "gcPopIdleLargeLocked":
+						sawPop = true
+						if held == 0 {
+							t.Error("gc_heap.go:gcAllocLarge calls gcPopIdleLargeLocked without gcHeapLock")
+						}
+					case "memclrNoHeapPointers":
+						if held > 0 {
+							t.Error("gc_heap.go:gcAllocLarge calls memclrNoHeapPointers while holding gcHeapLock")
+						} else {
+							sawZeroUnlocked = true
+						}
+					}
+				}
+				return true
+			})
+		}
+		var checkLargeLock func(stmts []ast.Stmt, held int) int
+		checkLargeLock = func(stmts []ast.Stmt, held int) int {
+			for _, st := range stmts {
+				switch s := st.(type) {
+				case *ast.ExprStmt:
+					if ce, ok := s.X.(*ast.CallExpr); ok {
+						switch callName(ce.Fun) {
+						case "gcHeapLock.lock":
+							held++
+							continue
+						case "gcHeapLock.unlock":
+							if held > 0 {
+								held--
+							}
+							continue
+						}
+					}
+				case *ast.IfStmt:
+					before := held
+					checkCall(s.Init, before)
+					checkCall(s.Cond, before)
+					bodyHeld := checkLargeLock(s.Body.List, before)
+					if s.Else != nil {
+						if eb, ok := s.Else.(*ast.BlockStmt); ok {
+							checkLargeLock(eb.List, before)
+						} else if ei, ok := s.Else.(*ast.IfStmt); ok {
+							checkLargeLock([]ast.Stmt{ei}, before)
+						}
+					}
+					if len(s.Body.List) > 0 {
+						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+							held = before
+							continue
+						}
+					}
+					held = bodyHeld
+					continue
+				}
+				checkCall(st, held)
+			}
+			return held
+		}
+		checkLargeLock(fn.Body.List, 0)
+		if !sawPop || !sawZeroUnlocked {
+			t.Fatalf("gc_heap.go:gcAllocLarge must recycle via gcPopIdleLargeLocked and zero outside gcHeapLock (pop=%v zero=%v)", sawPop, sawZeroUnlocked)
+		}
+	}
+	if fn := sweepFuncs["gcDrainNativeIdleSpans"]; fn == nil {
+		t.Fatal("gc_sweep.go missing gcDrainNativeIdleSpans")
+	} else {
+		foundDrainLarge := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "gcDrainIdleLargeLocked" {
+				foundDrainLarge = true
+			}
+			return true
+		})
+		if !foundDrainLarge {
+			t.Fatal("gc_sweep.go:gcDrainNativeIdleSpans must call gcDrainIdleLargeLocked")
+		}
 	}
 
 	// 4. Worker retirement must flush & release mp.mcache.
@@ -266,6 +383,153 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		}
 		if hasIdent(fn, "localAllocs") {
 			t.Errorf("core.go:rtCollectMemSnapshot must not read mp.localAllocs directly outside gcReadMStats")
+		}
+	}
+
+	// 7. MemProfile sampling must stay zero-overhead when MemProfileRate==0,
+	// atomic-free on per-M refills (no global sampling counter), and use the
+	// lock-free frame-pointer stack walk before falling back to ehBacktrace.
+	if strings.Contains(byName["pprof_sampling.go"], "gcMProfNextSample") {
+		t.Fatal("pprof_sampling.go must not use a global gcMProfNextSample counter (use per-M mState.mprofNextSample)")
+	}
+	mprofFuncs := parseFileFuncs("pprof_sampling.go")
+	if fn := mprofFuncs["gcMProfCharge"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing gcMProfCharge")
+	} else {
+		forbidCharge := map[string]bool{
+			"rtAtomicXadd64": true, "rtAtomicStore64": true, "rtAtomicCas64": true,
+			"gcMProfLock": true, "ehBacktrace": true, "gcMProfSample": true,
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && forbidCharge[id.Name] {
+				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free and off the sample stack (found %s)", id.Name)
+			}
+			return true
+		})
+	}
+	if fn := mprofFuncs["gcMProfBacktrace"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing gcMProfBacktrace")
+	} else {
+		foundFP, foundBounds, foundText := false, false, false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				switch id.Name {
+				case "rtFrameAddress":
+					foundFP = true
+				case "osThreadStackBounds":
+					foundBounds = true
+				case "gcMProfTextBounds":
+					foundText = true
+				}
+			}
+			return true
+		})
+		if !foundFP || !foundBounds || !foundText {
+			t.Fatalf("pprof_sampling.go:gcMProfBacktrace must validate FP walk with rtFrameAddress, osThreadStackBounds, and gcMProfTextBounds (fp=%v bounds=%v text=%v)", foundFP, foundBounds, foundText)
+		}
+	}
+	if fn := mcacheFuncs["gcFlushTLABBin"]; fn == nil {
+		t.Fatal("gc_mcache.go missing gcFlushTLABBin")
+	} else {
+		foundCharged := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "tlabCharged" {
+				foundCharged = true
+			}
+			return true
+		})
+		if !foundCharged {
+			t.Fatal("gc_mcache.go:gcFlushTLABBin must gate mprofNextSample tail credit on tlabCharged")
+		}
+	}
+	if fn := mprofFuncs["rtPprofMemProfileInternal"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing rtPprofMemProfileInternal")
+	} else {
+		// Snapshot buffer must use unmanaged osAllocPages/osFreePages strictly
+		// outside gcMProfLock (never Go-heap make([]gcMProfBucket, ...), which
+		// self-samples and can livelock runtime/pprof.writeHeapInternal).
+		sawAlloc, sawFree := false, false
+		var checkMProfLock func(stmts []ast.Stmt, held int) int
+		checkMProfLock = func(stmts []ast.Stmt, held int) int {
+			for _, st := range stmts {
+				switch s := st.(type) {
+				case *ast.ExprStmt:
+					if ce, ok := s.X.(*ast.CallExpr); ok {
+						switch callName(ce.Fun) {
+						case "gcMProfLock.lock":
+							held++
+							continue
+						case "gcMProfLock.unlock":
+							if held > 0 {
+								held--
+							}
+							continue
+						}
+					}
+				case *ast.IfStmt:
+					before := held
+					bodyHeld := checkMProfLock(s.Body.List, before)
+					if len(s.Body.List) > 0 {
+						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+							held = before
+							continue
+						}
+					}
+					held = bodyHeld
+					continue
+				case *ast.ForStmt:
+					checkMProfLock(s.Body.List, held)
+					continue
+				}
+				ast.Inspect(st, func(n ast.Node) bool {
+					ce, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					name := callName(ce.Fun)
+					if name == "osAllocPages" {
+						sawAlloc = true
+						if held > 0 {
+							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osAllocPages while holding gcMProfLock")
+						}
+					}
+					if name == "osFreePages" {
+						sawFree = true
+						if held > 0 {
+							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osFreePages while holding gcMProfLock")
+						}
+					}
+					if name == "make" && len(ce.Args) > 0 {
+						if st, ok := ce.Args[0].(*ast.ArrayType); ok {
+							if id, ok := st.Elt.(*ast.Ident); ok && id.Name == "gcMProfBucket" {
+								t.Error("pprof_sampling.go:rtPprofMemProfileInternal must not heap-allocate []gcMProfBucket")
+							}
+						}
+					}
+					return true
+				})
+			}
+			return held
+		}
+		checkMProfLock(fn.Body.List, 0)
+		if !sawAlloc || !sawFree {
+			t.Fatalf("pprof_sampling.go:rtPprofMemProfileInternal must snapshot via osAllocPages/osFreePages (alloc=%v free=%v)", sawAlloc, sawFree)
+		}
+	}
+	if fn := mcacheFuncs["gcAllocObjectSlow"]; fn == nil {
+		t.Fatal("gc_mcache.go missing gcAllocObjectSlow")
+	} else {
+		// Every call to gcMProfCharge or gcMProfSample inside gcAllocObjectSlow
+		// must be guarded inside an if statement (zero calls when MemProfileRate == 0).
+		for _, st := range fn.Body.List {
+			if es, ok := st.(*ast.ExprStmt); ok {
+				if ce, ok := es.X.(*ast.CallExpr); ok {
+					name := callName(ce.Fun)
+					if name == "gcMProfCharge" || name == "gcMProfSample" {
+						t.Errorf("gc_mcache.go:gcAllocObjectSlow must guard %s behind MemProfileRate > 0", name)
+					}
+				}
+			}
 		}
 	}
 }
