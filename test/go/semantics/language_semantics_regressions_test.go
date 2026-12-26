@@ -1,4 +1,4 @@
-package gotest
+package semantics
 
 import (
 	"fmt"
@@ -148,10 +148,14 @@ func rethrowPanicLeaf(ch chan struct{}) {
 //go:noinline
 func rethrowPanicMid(ch chan struct{}) { rethrowPanicLeaf(ch) }
 
+var deepCallersSink int
+
 //go:noinline
 func deepCallersRecurse(depth int) int {
 	if depth > 0 {
-		return deepCallersRecurse(depth - 1)
+		n := deepCallersRecurse(depth - 1)
+		deepCallersSink ^= depth
+		return n
 	}
 	pcs := make([]uintptr, 128)
 	return runtime.Callers(1, pcs)
@@ -200,8 +204,8 @@ type trailingZeroStruct struct {
 }
 
 //go:noinline
-func checkTrailingZeroABI(p0 trailingZeroStruct, p1 uint64, p2 trailingZeroStruct, p3 uint64) uint64 {
-	return p0.A*1000 + p1*100 + p2.A*10 + p3
+func checkTrailingZeroABI(a0 trailingZeroStruct, a1 uint64, a2 trailingZeroStruct, a3 uint64) uint64 {
+	return a0.A*1000 + a1*100 + a2.A*10 + a3
 }
 
 //go:noinline
@@ -280,10 +284,42 @@ func TestDynamicGODEBUGLiveEnvUpdates(t *testing.T) {
 	if exceeds(8) || !exceeds(10) {
 		t.Fatalf("GODEBUG=urlmaxqueryparams=9 failed: exceeds(8)=%v exceeds(10)=%v", exceeds(8), exceeds(10))
 	}
+	if err := os.Setenv("GODEBUG", "urlmaxqueryparams=0"); err != nil {
+		t.Fatal(err)
+	}
+	if exceeds(10001) {
+		t.Fatal("GODEBUG=urlmaxqueryparams=0 did not disable urlmaxqueryparams limit")
+	}
 	if err := os.Unsetenv("GODEBUG"); err != nil {
 		t.Fatal(err)
 	}
-	if exceeds(10) {
-		t.Fatal("Unsetenv(GODEBUG) did not restore default urlmaxqueryparams limit")
+	if exceeds(10000) || !exceeds(10001) {
+		t.Fatalf("Unsetenv(GODEBUG) did not restore default 10000 limit: exceeds(10000)=%v exceeds(10001)=%v", exceeds(10000), exceeds(10001))
+	}
+
+	// Verify os.Clearenv restores the default GODEBUG limit, then restore original env.
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+	if err := os.Setenv("GODEBUG", "urlmaxqueryparams=3"); err != nil {
+		t.Fatal(err)
+	}
+	if !exceeds(3) {
+		t.Fatal("GODEBUG=urlmaxqueryparams=3 did not reject 3 params")
+	}
+	os.Clearenv()
+	if exceeds(10) || !exceeds(10001) {
+		t.Fatalf("Clearenv did not restore default urlmaxqueryparams limit: exceeds(10)=%v exceeds(10001)=%v", exceeds(10), exceeds(10001))
+	}
+	for _, kv := range savedEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			_ = os.Setenv(k, v)
+		}
 	}
 }

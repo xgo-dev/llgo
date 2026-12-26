@@ -1,4 +1,4 @@
-package gotest
+package multicore
 
 import (
 	"fmt"
@@ -135,11 +135,17 @@ func TestMulticoreTimerStopResetAndABBASelect(t *testing.T) {
 	origProcs := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(origProcs)
 
-	// Multi-M timer Stop/Reset under concurrent GC.
+	// Multi-M timer completion, Stop/Reset semantics, and per-timer
+	// non-premature deadlines under concurrent GC.
+	// Note: time.AfterFunc invokes each callback in its own goroutine, so under
+	// GOMAXPROCS=4 + concurrent runtime.GC() two timers expiring during a STW/VM
+	// pause may acquire mu in either order. Assert exact membership, suppression
+	// of the stopped timer past its original deadline, and per-timer non-premature
+	// firing deadlines instead of racing callback goroutine lock acquisition order.
 	for r := range 4 {
 		var mu sync.Mutex
 		fired := make(map[int]time.Duration, 3)
-		done := make(chan struct{}, 3)
+		done := make(chan struct{}, 4)
 		start := time.Now()
 		record := func(id int) {
 			elapsed := time.Since(start)
@@ -152,13 +158,13 @@ func TestMulticoreTimerStopResetAndABBASelect(t *testing.T) {
 			mu.Unlock()
 			done <- struct{}{}
 		}
-		t3 := time.AfterFunc(45*time.Millisecond, func() { record(3) })
-		t1 := time.AfterFunc(15*time.Millisecond, func() { record(1) })
-		tStop := time.AfterFunc(500*time.Millisecond, func() { record(99) })
-		t2 := time.AfterFunc(500*time.Millisecond, func() { record(2) })
+		tStop := time.AfterFunc(20*time.Millisecond, func() { record(99) })
 		if !tStop.Stop() || tStop.Stop() {
 			t.Fatalf("round %d: unexpected Stop result", r)
 		}
+		t3 := time.AfterFunc(45*time.Millisecond, func() { record(3) })
+		t1 := time.AfterFunc(15*time.Millisecond, func() { record(1) })
+		t2 := time.AfterFunc(500*time.Millisecond, func() { record(2) })
 		resetAt := time.Since(start)
 		if !t2.Reset(30 * time.Millisecond) {
 			t.Fatalf("round %d: expected Reset to return true", r)
@@ -168,11 +174,27 @@ func TestMulticoreTimerStopResetAndABBASelect(t *testing.T) {
 			<-done
 		}
 		_, _ = t1, t3
-		if _, bad := fired[99]; bad || len(fired) != 3 {
-			t.Fatalf("round %d: unexpected fired set %v", r, fired)
+		// Ensure tStop's original 20ms deadline has elapsed with margin before
+		// inspecting fired under mu so a regressed Stop() is observable and
+		// cannot race with fired after the round ends.
+		if rem := 30*time.Millisecond - time.Since(start); rem > 0 {
+			time.Sleep(rem)
 		}
-		if fired[1] < 10*time.Millisecond || fired[2] < resetAt+25*time.Millisecond || fired[3] < 40*time.Millisecond {
-			t.Fatalf("round %d: premature timer firing %v (resetAt=%v)", r, fired, resetAt)
+		mu.Lock()
+		nFired := len(fired)
+		_, stopped := fired[99]
+		d1, ok1 := fired[1]
+		d2, ok2 := fired[2]
+		d3, ok3 := fired[3]
+		mu.Unlock()
+		if stopped {
+			t.Fatalf("round %d: stopped timer 99 fired", r)
+		}
+		if nFired != 3 || !ok1 || !ok2 || !ok3 {
+			t.Fatalf("round %d: unexpected fired set count=%d ok=(%v,%v,%v)", r, nFired, ok1, ok2, ok3)
+		}
+		if d1 < 10*time.Millisecond || d2 < resetAt+25*time.Millisecond || d3 < 40*time.Millisecond {
+			t.Fatalf("round %d: premature timer firing d1=%v d2=%v d3=%v (resetAt=%v)", r, d1, d2, d3, resetAt)
 		}
 	}
 

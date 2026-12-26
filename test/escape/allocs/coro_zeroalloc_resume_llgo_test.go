@@ -1,6 +1,6 @@
 //go:build llgo && !wasm && !baremetal && !nogc
 
-package escape
+package allocs
 
 import (
 	"runtime"

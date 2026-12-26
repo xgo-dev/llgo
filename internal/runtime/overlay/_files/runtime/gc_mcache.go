@@ -506,9 +506,12 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 		end := mp.tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
 			mp.tlab[bin][0] = unsafe.Add(p, gcClassSize(cls))
+			gcMProfAlloc(p, size, gcClassSize(cls), noscan)
 			return p
 		}
-		return gcAllocSmallRefill(mp, cls, ns, canCollect)
+		p = gcAllocSmallRefill(mp, cls, ns, canCollect)
+		gcMProfAlloc(p, size, gcClassSize(cls), noscan)
+		return p
 	}
 	if canCollect {
 		gcSTWCheck()
@@ -523,7 +526,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	if canCollect {
 		gcMaybeTrigger(spanBytes)
 	}
-	return gcAllocLarge(mp, size, ns)
+	p := gcAllocLarge(mp, size, ns)
+	gcMProfAlloc(p, size, spanBytes, noscan)
+	return p
 }
 
 // gcAllocObject is the lock-free per-M TLAB fast path for small allocations
@@ -536,7 +541,7 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 		return unsafe.Pointer(&gcZeroBase)
 	}
 	mp := gTLS.m
-	if mp != nil && size <= 512 {
+	if mp != nil && size <= 512 && !gcMProfSampleEvery() {
 		cls := int(gcSmallClassTable[((size-1)>>3)&63])
 		bin := cls << 1
 		if noscan {
