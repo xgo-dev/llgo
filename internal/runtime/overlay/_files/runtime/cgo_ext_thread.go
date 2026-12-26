@@ -441,7 +441,11 @@ func cgocallbackExit(saved int32) {
 		}
 	} else if restore == mCStateIdle {
 		if mp.extNode != nil {
-			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
+			extG := &(*gcExtThreadNode)(mp.extNode).extG
+			extG.status = gIdle
+			if !extG.cachedSelectInUse {
+				extG.cachedSelect = nil
+			}
 		}
 		if mp.id < 0 && mp.locks == 0 {
 			gcFlushAndReleaseMCache(mp)
@@ -503,7 +507,11 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		}
 	} else if restore == mCStateIdle {
 		if mp.extNode != nil {
-			(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
+			extG := &(*gcExtThreadNode)(mp.extNode).extG
+			extG.status = gIdle
+			if !extG.cachedSelectInUse {
+				extG.cachedSelect = nil
+			}
 		}
 		if mp.id < 0 && mp.locks == 0 {
 			gcFlushAndReleaseMCache(mp)
@@ -643,6 +651,8 @@ func gcScanExtThreadRoots() {
 				} else {
 					gcScanOneG(&node.extG)
 				}
+			} else if node.extG.cachedSelect != nil {
+				gcShade(unsafe.Pointer(node.extG.cachedSelect))
 			}
 		}
 		if mp.cbStack == nil {

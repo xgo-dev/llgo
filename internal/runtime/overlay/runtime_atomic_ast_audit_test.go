@@ -75,6 +75,13 @@ var auditedStructFields = []structFieldRule{
 		initAllowedFuncs:    map[string]bool{"rtInitMainThread": true},
 	},
 	{structName: "pState", fieldName: "directHandoffs", mode: atomicWriteOnly, unambiguousField: true},
+	{structName: "rtChan", fieldName: "closedFlag", mode: atomicReadWrite, unambiguousField: true},
+	{
+		structName:         "waitq",
+		fieldName:          "head",
+		mode:               atomicWriteOnly,
+		crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true},
+	},
 }
 
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
@@ -718,6 +725,9 @@ func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
 		{"Mutant_PlainTLABSeqCrossMRead", "package runtime\nfunc bad(mp *mState) uint32 { return mp.tlabSeq }", "mState.tlabSeq"},
 		{"Mutant_PlainTLABSeqWrite", "package runtime\nfunc bad(mp *mState) { mp.tlabSeq = 2 }", "mState.tlabSeq"},
 		{"Mutant_PlainMPWrite", "package runtime\nfunc bad(mp *mState) { mp.p = nil }", "mState.p"},
+		{"Mutant_PlainChanClosedFlagWrite", "package runtime\nfunc bad(ch *rtChan) { ch.closedFlag = 1 }", "rtChan.closedFlag"},
+		{"Mutant_PlainWaitqHeadWrite", "package runtime\nfunc bad(q *waitq, sg *sudog) { q.head = sg }", "waitq.head"},
+		{"Mutant_PlainWaitqHeadHintRead", "package runtime\ntype rtChan struct{ recvq waitq }\nfunc chanCanSendHint(ch *rtChan) bool { return ch.recvq.head != nil }", "waitq.head"},
 	}
 
 	for _, tc := range mutants {

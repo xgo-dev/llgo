@@ -185,6 +185,18 @@ func SelectDefaultOnly() int {
 func SelectForever() {
 	select {}
 }
+
+func SelectInLoop(c1, c2 chan int, n int) int {
+	sum := 0
+	for i := 0; i < n; i++ {
+		select {
+		case v := <-c1:
+			sum += v
+		case c2 <- i:
+		}
+	}
+	return sum
+}
 `
 	pkg := buildFromSource(t, "example.com/seltest", src, nil, directive.ScopeUser, nil, nil)
 	sum := pkg.Summary()
@@ -224,6 +236,35 @@ func SelectForever() {
 	}
 	if s, _ := sum.Func("example.com/seltest.SelectNonBlockDiscard"); s.LocalSuspend {
 		t.Fatal("SelectNonBlockDiscard must have LocalSuspend=false")
+	}
+
+	// Verify loop-local select lazily allocates its descriptor buffer once on
+	// first execution (0 OpAlloc in entry b0, 1 guarded lazy OpAlloc) and
+	// emits post-select OpMemZero in each case arm to release payload pointers.
+	fnLoop := pkg.Func("example.com/seltest.SelectInLoop")
+	allocBlks := 0
+	memZeroCount := 0
+	for bi := range fnLoop.NumBlocks() {
+		b := fnLoop.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := fnLoop.Value(b.ValueID(vi))
+			if v.Op() == goir.OpAlloc {
+				if bi == 0 {
+					t.Fatalf("SelectInLoop eagerly allocated descriptor in entry b0:\n%s", fnLoop.String())
+				}
+				allocBlks++
+			}
+			if v.Op() == goir.OpMemZero {
+				memZeroCount++
+			}
+		}
+	}
+	if allocBlks != 1 {
+		t.Fatalf("SelectInLoop OpAlloc count = %d, want 1 lazy-init block:\n%s", allocBlks, fnLoop.String())
+	}
+	// 1 OpMemZero in lazy alloc block + 2 post-select OpMemZero (one per case arm).
+	if memZeroCount != 3 {
+		t.Fatalf("SelectInLoop OpMemZero count = %d, want 3:\n%s", memZeroCount, fnLoop.String())
 	}
 	verifyLowerClean(t, pkg, nil)
 }
