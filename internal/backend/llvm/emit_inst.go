@@ -150,8 +150,17 @@ func (e *emitter) emitLoad(fs *funcState, v *lir.Value) error {
 		return err
 	}
 	align := validAlign(v.AuxInt, DecodeAlignFlag(v.Flags), v.Type().Align())
+	relaxedTSan := e.opts.Race && v.Flags&FlagVolatile == 0 && tyStr == "i32" && align >= 4 && isTSanRelaxedSyncReadSym(fs.fn.Spec.Sym)
 	e.out.WriteString("  ")
 	e.out.WriteString(fs.valExpr[int(v.ID)])
+	if relaxedTSan {
+		e.out.WriteString(" = load atomic i32, ptr ")
+		e.out.WriteString(fs.valExpr[int(v.Arg(0).ID)])
+		e.out.WriteString(" monotonic, align ")
+		e.out.WriteString(strconv.FormatInt(align, 10))
+		e.out.WriteByte('\n')
+		return nil
+	}
 	e.out.WriteString(" = load ")
 	if v.Flags&FlagVolatile != 0 {
 		e.out.WriteString("volatile ")

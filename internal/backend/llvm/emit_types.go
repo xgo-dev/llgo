@@ -210,7 +210,7 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrReadOnly) {
 		attrs = append(attrs, "memory(read)")
 	}
-	if isDef && e.opts.Race && !isTSanUninstrumentedSyncSym(spec.Sym) {
+	if isDef && e.opts.Race {
 		attrs = append(attrs, "sanitize_thread")
 	}
 	if isDef && e.opts.ASan {
@@ -329,11 +329,15 @@ func llvmInterruptAttr(triple, mode string) (string, error) {
 	}
 }
 
-func isTSanUninstrumentedSyncSym(sym string) bool {
-	// Go stdlib's internal/sync.Mutex slow paths perform benign non-atomic
-	// spin-reads of m.state while delegating all acquire/release edges to
-	// sync/atomic and runtime semaphores (which remain TSan-instrumented).
-	switch sym {
+// isTSanRelaxedSyncReadSym reports Go stdlib internal/sync.Mutex methods that
+// perform benign non-atomic spin-reads of m.state while coordinating all
+// acquire/release edges through atomic CAS/Add and runtime semaphores.
+// Keeping sanitize_thread on these functions preserves TSan happens-before
+// edges on their atomic operations while emitting 32-bit loads as monotonic
+// atomic loads avoids false-positive races on spin-reads of m.state.
+func isTSanRelaxedSyncReadSym(sym string) bool {
+	base := strings.TrimSuffix(sym, "$resume")
+	switch base {
 	case "(*internal/sync.Mutex).TryLock",
 		"(*internal/sync.Mutex).lockSlow",
 		"(*internal/sync.Mutex).unlockSlow":

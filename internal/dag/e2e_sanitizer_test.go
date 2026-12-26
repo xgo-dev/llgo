@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/linker"
@@ -37,21 +38,57 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 		t.Logf("host clang lacks %s runtime (%v): %s", flag, err, strings.TrimSpace(string(out)))
 		return false
 	}
-	if err := exec.Command(bin).Run(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, bin).Run(); err != nil {
 		t.Logf("host %s probe binary failed to run (%v)", flag, err)
 		return false
 	}
 	return true
 }
 
+const sanitizerBinaryTimeout = 60 * time.Second
+
+func runSanitizerBinary(t *testing.T, binPath string, extraEnv ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), sanitizerBinaryTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("sanitizer binary %s timed out after %v (%v)\nstdout:\n%s\nstderr:\n%s",
+				binPath, sanitizerBinaryTimeout, err, stdout.String(), stderr.String())
+		}
+		t.Fatalf("sanitizer binary %s failed: %v\nstdout:\n%s\nstderr:\n%s",
+			binPath, err, stdout.String(), stderr.String())
+	}
+	if out := strings.TrimSpace(stdout.String()); out != "" {
+		t.Fatalf("expected empty stdout for builtin println binary %s, got stdout=%q stderr=%q",
+			binPath, out, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stderr.String())
+}
+
 func runBinaryExpectFailure(t *testing.T, binPath string, extraEnv ...string) (string, string) {
 	t.Helper()
-	cmd := exec.Command(binPath)
+	ctx, cancel := context.WithTimeout(context.Background(), sanitizerBinaryTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
 	cmd.Env = append(os.Environ(), extraEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("sanitizer binary %s timed out after %v waiting for failure (%v)\nstdout:\n%s\nstderr:\n%s",
+			binPath, sanitizerBinaryTimeout, err, stdout.String(), stderr.String())
+	}
 	if err == nil {
 		t.Fatalf("expected non-zero exit from %s, but exited 0\nstdout:\n%s\nstderr:\n%s",
 			binPath, stdout.String(), stderr.String())
@@ -266,7 +303,7 @@ func main() {
 		if err != nil {
 			t.Fatalf("Build(-asan clean): %v", err)
 		}
-		got := runNativeBinary(t, res.OutputPath)
+		got := runSanitizerBinary(t, res.OutputPath)
 		if !strings.Contains(got, "ASAN_CLEAN_OK 62 20 42") {
 			t.Fatalf("unexpected asan clean output: %q", got)
 		}
@@ -459,7 +496,7 @@ func main() {
 		if err != nil {
 			t.Fatalf("Build(-race clean): %v", err)
 		}
-		got := runNativeBinary(t, res.OutputPath)
+		got := runSanitizerBinary(t, res.OutputPath)
 		if strings.Contains(got, "ThreadSanitizer") {
 			t.Fatalf("clean synchronized program triggered ThreadSanitizer:\n%s", got)
 		}

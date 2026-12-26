@@ -234,7 +234,7 @@ func scanGOROOTRuntimeLinknames(cfg Config, goMinor int) (pulls, pushes []Linkna
 		return nil, nil, fmt.Errorf("overlay: stat GOROOT src %s: %w", srcRoot, serr)
 	}
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, cfg.Freestanding || isFreestandingTarget(cfg.Target), cfg.GCProfile, cfg.Scheduler)
+	eval := makeTagEvaluator(cfg.Target, goMinor, cfg.Freestanding || isFreestandingTarget(cfg.Target), cfg.GCProfile, cfg.Scheduler, cfg.Sanitizer)
 	fset := token.NewFileSet()
 	asmRuntimeDefs := make(map[string]map[string]bool)
 
