@@ -13,7 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-func TestP0SoundLocalEscapeAnalysis(t *testing.T) {
+func TestSoundLocalEscapeAnalysis(t *testing.T) {
 	src := `package escsound
 
 type Box struct {
@@ -172,7 +172,7 @@ func SliceElemAddrReturn(p *int) **int {
 	}
 }
 
-func TestP0CrossPackageUintptrEscapesKeepAlive(t *testing.T) {
+func TestCrossPackageUintptrEscapesKeepAlive(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)

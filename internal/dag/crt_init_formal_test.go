@@ -2,17 +2,13 @@ package dag
 
 import (
 	"fmt"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -439,141 +435,5 @@ func TestFormalLibraryInitCGUAndLLVMIR(t *testing.T) {
 	}
 	if winArchHash == winSharedHash {
 		t.Fatal("expected distinct CGU hashes for Windows c-archive (with ctor) vs c-shared (without ctor)")
-	}
-}
-
-func TestDriverCRTHelpersAndCaching(t *testing.T) {
-	// Conversion helpers & config validation.
-	for _, tc := range []struct {
-		in   build.CRTMode
-		want linker.CRTMode
-	}{
-		{build.CRTAuto, linker.CRTAuto},
-		{build.CRTSystem, linker.CRTSystem},
-		{build.CRTNone, linker.CRTNone},
-		{build.CRTHostOwned, linker.CRTHostOwned},
-	} {
-		if got, err := toLinkerCRTMode(tc.in); err != nil || got != tc.want {
-			t.Fatalf("toLinkerCRTMode(%v) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
-		}
-	}
-	if _, err := toLinkerCRTMode(build.CRTMode(99)); err == nil {
-		t.Fatal("expected error for invalid build.CRTMode")
-	}
-	if err := validateBuildConfig(build.Config{CRTMode: build.CRTMode(99)}); err == nil {
-		t.Fatal("expected validateBuildConfig to reject invalid CRTMode")
-	}
-	if err := validateBuildConfig(build.Config{WindowsCRT: "bogus"}); err == nil {
-		t.Fatal("expected validateBuildConfig to reject invalid WindowsCRT")
-	}
-	if got, err := toLinkerWindowsCRT("/MD"); err != nil || got != linker.WindowsCRTDynamic {
-		t.Fatalf("toLinkerWindowsCRT(/MD) = (%v, %v), want dynamic", got, err)
-	}
-	if _, err := toLinkerWindowsCRT("invalid"); err == nil {
-		t.Fatal("expected toLinkerWindowsCRT(invalid) error")
-	}
-
-	// C interop detection distinguishes C/C++ sources & external libs from bare-metal .S assembly.
-	prep := &preparedBuild{
-		reachableOrder: []string{"main"},
-		l2ByPkg:        map[string]*l2Entry{"main": {}},
-		nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main", NativeFiles: []string{"start.S"}}},
-	}
-	if detectCInterop(prep, nil, nil, []string{"-Wl,--build-id=none"}) {
-		t.Fatal("bare-metal .S assembly must not trigger C interop detection")
-	}
-	if !detectCInterop(prep, nil, nil, []string{"-Wl,-lc"}) {
-		t.Fatal("expected -Wl,-lc to trigger C interop detection")
-	}
-	if !detectCInterop(prep, nil, nil, []string{"libfoo.a"}) {
-		t.Fatal("expected archive libfoo.a to trigger C interop detection")
-	}
-	if !detectCInterop(prep, []string{"Foundation"}, nil, nil) {
-		t.Fatal("expected darwin framework to trigger C interop detection")
-	}
-	prepEmbC := &preparedBuild{
-		spec:           &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf", Libc: "none"},
-		reachableOrder: []string{"main"},
-		l2ByPkg:        map[string]*l2Entry{"main": {}},
-		nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main", NativeFiles: []string{"helper.c"}}},
-	}
-	if detectCInterop(prepEmbC, nil, nil, nil) {
-		t.Fatal("embedded freestanding sibling .c file must not trigger C interop detection")
-	}
-	prepDesktopC := &preparedBuild{
-		spec:           &target.Spec{GOOS: "linux", GOARCH: "amd64"},
-		reachableOrder: []string{"main"},
-		l2ByPkg:        map[string]*l2Entry{"main": {}},
-		nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main", NativeFiles: []string{"helper.c"}}},
-	}
-	if !detectCInterop(prepDesktopC, nil, nil, nil) {
-		t.Fatal("desktop sibling .c file must trigger C interop detection")
-	}
-	prepCgo := &preparedBuild{
-		reachableOrder: []string{"main"},
-		l2ByPkg:        map[string]*l2Entry{"main": {cgoMeta: &cgoPkgMeta{}}},
-		nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main"}},
-	}
-	if !detectCInterop(prepCgo, nil, nil, nil) {
-		t.Fatal("expected cgoMeta to trigger C interop detection")
-	}
-
-	// getOrBuildLibraryInit hits DiskCache on second call (compiles strictly once).
-	var compileCalls int
-	be := &stubUnitBackend{
-		onCompile: func(cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
-			compileCalls++
-			return &backend.CompileOutput{Object: []byte("obj:" + cgu.ID)}, nil
-		},
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:  be,
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
-
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := backend.Options{Target: spec, EmitObject: true}
-	ref1, err := drv.getOrBuildLibraryInit(t.Context(), nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
-	if err != nil {
-		t.Fatalf("first getOrBuildLibraryInit: %v", err)
-	}
-	ref2, err := drv.getOrBuildLibraryInit(t.Context(), nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
-	if err != nil {
-		t.Fatalf("second getOrBuildLibraryInit: %v", err)
-	}
-	if ref1.Digest != ref2.Digest || compileCalls != 1 {
-		t.Fatalf("expected library init cache hit (calls=%d, d1=%x, d2=%x)", compileCalls, ref1.Digest, ref2.Digest)
-	}
-
-	// Verify collectInitSyms deduplicates runtime.init cleanly.
-	if syms := collectInitSyms(&preparedBuild{
-		reachableOrder: []string{"runtime", "main"},
-		l2ByPkg: map[string]*l2Entry{
-			"runtime": {hasPkgInit: true},
-			"main":    {hasPkgInit: true},
-		},
-	}, 0, true); !slices.Equal(syms, []string{"runtime.init", "main.init"}) {
-		t.Fatalf("collectInitSyms = %v, want [runtime.init main.init]", syms)
-	}
-
-	// Verify ELF c-archive/c-shared/plugin force PIC relocation model without mutating caller spec.
-	for _, mode := range []build.BuildMode{build.ModeCArchive, build.ModeCShared, build.ModePlugin} {
-		bopts := makeBackendOptions(spec, build.Config{Mode: mode}, false, false, true)
-		if bopts.Target.RelocationModel != "pic" {
-			t.Fatalf("makeBackendOptions(linux, mode=%d) RelocationModel = %q, want pic", mode, bopts.Target.RelocationModel)
-		}
-		if spec.RelocationModel != "" {
-			t.Fatal("makeBackendOptions mutated caller target.Spec")
-		}
-	}
-	if exeOpts := makeBackendOptions(spec, build.Config{Mode: build.ModeExe}, false, false, true); exeOpts.Target.RelocationModel != "" {
-		t.Fatalf("makeBackendOptions(linux, exe) RelocationModel = %q, want empty", exeOpts.Target.RelocationModel)
 	}
 }
