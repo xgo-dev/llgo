@@ -62,7 +62,7 @@ func (fl *funcLowerer) scanFusedAppendMakes(rpo []ssa.BlockID) {
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			posInBlk[v.ID()] = vi
-			if v.Op() != goir.OpSliceAppend || v.NumArgs() != 2 {
+			if v.Op() != goir.OpSliceAppend || v.AuxInt() == 0 || v.NumArgs() != 2 {
 				continue
 			}
 			slT := v.Arg(0).Type()
@@ -137,15 +137,15 @@ func (fl *funcLowerer) scanFusedAppendMakes(rpo []ssa.BlockID) {
 
 func (fl *funcLowerer) maxSliceElems(elemSz int64) int64 {
 	var maxInt int64 = math.MaxInt64
-	var maxUint uint64 = math.MaxUint64
+	var maxAlloc uint64 = 1 << 48
 	if fl.tl.wordSize == 4 {
 		maxInt = math.MaxInt32
-		maxUint = math.MaxUint32
+		maxAlloc = (1 << 31) - 1
 	}
 	if elemSz <= 0 {
 		return maxInt
 	}
-	q := maxUint / uint64(elemSz)
+	q := maxAlloc / uint64(elemSz)
 	if q > uint64(maxInt) {
 		return maxInt
 	}

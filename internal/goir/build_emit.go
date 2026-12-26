@@ -265,57 +265,28 @@ func (fl *funcLowerer) allocLocalVarInEntry(v *gotypes.Var, tid TypeID, goType g
 	return s.ptrVal
 }
 
-// lowerIndexAsInt lowers an integer slice/array/string index expression and
-// converts non-int integer types to TypeInt while preserving signed/unsigned
-// semantics (and guarding 64-bit indices against truncation wraparound on
-// 32-bit targets).
-func (fl *funcLowerer) lowerIndexAsInt(e ast.Expr, pos token.Pos) int {
-	idxVal := fl.lowerExpr(e)
+// indexValToInt converts an already bounds-checked integer index SSA value to
+// TypeInt for pointer arithmetic (OpIndexAddr / OpStringIndex / OpSliceSub).
+func (fl *funcLowerer) indexValToInt(idxVal int, pos token.Pos) int {
 	intTID := fl.b.types.basic(TypeInt)
-	srcTID := fl.vals[idxVal].typeID
-	if srcTID == intTID {
+	if fl.vals[idxVal].typeID == intTID {
 		return idxVal
 	}
-	srcT := fl.b.pkg.Type(srcTID)
-	intT := fl.b.pkg.Type(intTID)
-	if srcT.Size() <= intT.Size() {
-		return fl.emit(irVal{
-			op:      OpConvert,
-			typeID:  intTID,
-			auxType: intTID,
-			args:    []int{idxVal},
-			pos:     pos,
-			slotID:  -1,
-		})
-	}
-	// 64-bit index on 32-bit target: map any value outside [0, MaxInt32] to -1
-	// so OpBoundsCheck/OpSliceBoundsCheck reliably traps instead of truncating.
-	boolTID := fl.b.types.basic(TypeBool)
-	maxInt32 := fl.emitConstInt(srcTID, 0x7fffffff)
-	leMax := fl.emit(irVal{op: OpCmpLE, typeID: boolTID, args: []int{idxVal, maxInt32}, pos: pos, slotID: -1})
-	inRange := leMax
-	if isSignedIntKind(srcT.Kind()) {
-		zero := fl.emitConstInt(srcTID, 0)
-		geZero := fl.emit(irVal{op: OpCmpGE, typeID: boolTID, args: []int{idxVal, zero}, pos: pos, slotID: -1})
-		inRange = fl.emit(irVal{op: OpAnd, typeID: boolTID, args: []int{geZero, leMax}, pos: pos, slotID: -1})
-	}
-	resSlot := fl.emitAllocInEntry(intTID, gotypes.Typ[gotypes.Int])
-	okBlk := fl.newBlock()
-	oobBlk := fl.newBlock()
-	joinBlk := fl.newBlock()
-	fl.termIf(inRange, okBlk, oobBlk)
+	return fl.emit(irVal{
+		op:      OpConvert,
+		typeID:  intTID,
+		auxType: intTID,
+		args:    []int{idxVal},
+		pos:     pos,
+		slotID:  -1,
+	})
+}
 
-	fl.curBlk = okBlk
-	conv := fl.emit(irVal{op: OpConvert, typeID: intTID, auxType: intTID, args: []int{idxVal}, pos: pos, slotID: -1})
-	fl.emitStore(resSlot.ptrVal, conv, pos)
-	fl.termPlain(joinBlk)
-
-	fl.curBlk = oobBlk
-	fl.emitStore(resSlot.ptrVal, fl.emitConstInt(intTID, -1), pos)
-	fl.termPlain(joinBlk)
-
-	fl.curBlk = joinBlk
-	return fl.emitLoad(intTID, resSlot.ptrVal, pos)
+// lowerRawIndex lowers an integer index expression preserving its exact Go
+// signedness and width so OpBoundsCheck/OpSliceBoundsCheck can format Go 1.13+
+// panic messages (including unsigned and >32-bit indices on 32-bit targets).
+func (fl *funcLowerer) lowerRawIndex(e ast.Expr) int {
+	return fl.lowerExpr(e)
 }
 
 type forPerIterVar struct {

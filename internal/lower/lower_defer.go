@@ -3,7 +3,6 @@ package lower
 import (
 	"strings"
 
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -12,6 +11,9 @@ import (
 
 func (fl *funcLowerer) lowerDeferPush(v goir.Value) error {
 	idx := fl.deferByGoIRVal[v.ID()]
+	if fl.useDynamicDefer() {
+		return fl.lowerDeferPushDynamic(v, idx)
+	}
 	d := fl.defers[idx]
 	for ai, at := range d.argTypes {
 		av := fl.getVal(v.ArgID(ai))
@@ -66,6 +68,9 @@ func (fl *funcLowerer) routeUnwindToDeferDrain(fromBlk ssa.BlockID, exVal ssa.Va
 // defer catches the new exception and merges it into curEx before continuing to
 // earlier defers.
 func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ssa.BlockID, ssa.ValueID, error) {
+	if fl.useDynamicDefer() {
+		return fl.emitDeferDrainDynamic(blk, activeEx)
+	}
 	cur := blk
 	curEx := activeEx
 	for i := len(fl.defers) - 1; i >= 0; i-- {
@@ -79,6 +84,20 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 		bRun := fl.lirFn.AddBlock()
 		bNext := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(cur, lir.BlockIf, []ssa.ValueID{active}, []ssa.BlockID{bRun, bNext})
+
+		if isDeferChainEntry(d) {
+			headPtr := fl.lirFn.AddValue(bRun, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", d.argSlots[0])
+			fl.meta.rootInput.GCRoots[headPtr] = true
+			doneEx, err := fl.emitDeferChainDrain(bRun, headPtr, d.bit, bNext, curEx)
+			if err != nil {
+				return 0, ssa.NoValue, err
+			}
+			if curEx != ssa.NoValue {
+				curEx = fl.lirFn.AddValue(bNext, lir.OpPhi, fl.tl.ptrT, 0, "", curEx, doneEx)
+			}
+			cur = bNext
+			continue
+		}
 
 		// Clear defer bit BEFORE calling deferred function (prevents infinite
 		// re-entry loop on nested panics).
@@ -102,81 +121,15 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 				callArgs[ai] = fl.lirFn.AddValue(bRun, lir.OpLoad, physT, max(at.Align(), 1), "", d.argSlots[ai])
 			}
 		}
-		var dc ssa.ValueID
-		var sigArgTypes []goir.Type
-		bCallBlk := bRun
-		var exNil ssa.ValueID
-		hasNilLPad := false
-		if d.sym == "" && len(callArgs) >= 1 {
-			fnVal := callArgs[0]
-			nilPtr := fl.lirFn.AddValue(bRun, lir.OpConstNull, fl.tl.ptrT, 0, "")
-			isNil := fl.lirFn.AddValue(bRun, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", fnVal, nilPtr)
-			bNilTrap := fl.lirFn.AddBlock()
-			bCallBlk = fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bRun, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bNilTrap, bCallBlk})
-
-			nilCall := fl.lirFn.AddValue(bNilTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", fnVal)
-			fl.markSafepoint(nilCall, nil)
-			bNilNorm := fl.lirFn.AddBlock()
-			bLPadNil := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(bNilTrap, lir.BlockInvoke, []ssa.ValueID{nilCall}, []ssa.BlockID{bNilNorm, bLPadNil})
-			fl.lirFn.SetBlock(bNilNorm, lir.BlockUnreachable, nil, nil)
-			exNil = fl.lirFn.AddValue(bLPadNil, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			entNil := fl.lirFn.AddValue(bLPadNil, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, exNil)
-			fl.lirFn.Value(entNil).AddFlags(lir.FlagNoUnwind)
-			if curEx == ssa.NoValue {
-				fl.routeUnwindToDeferDrain(bLPadNil, exNil)
-			} else {
-				fl.lirFn.SetBlock(bLPadNil, lir.BlockPlain, nil, []ssa.BlockID{bNext})
-				hasNilLPad = true
-			}
-
-			codePtr := fl.lirFn.AddValue(bCallBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
-			setCtx := fl.lirFn.AddValue(bCallBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
-			fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
-			indirectArgs := make([]ssa.ValueID, 0, len(callArgs))
-			indirectArgs = append(indirectArgs, codePtr)
-			indirectArgs = append(indirectArgs, callArgs[1:]...)
-			dc = fl.lirFn.AddValue(bCallBlk, lir.OpCallIndirect, fl.tl.voidT, 0, "", indirectArgs...)
-			sigArgTypes = d.argTypes[1:]
-		} else {
-			actualArgs := callArgs
-			sigArgTypes = d.argTypes
-			if len(callArgs) >= 1 && d.argTypes[0].Kind() == goir.TypeFunc {
-				if callee := fl.pl.pkg.Func(d.sym); callee.Valid() && callee.Sig().NumParams() == len(callArgs)-1 {
-					setCtx := fl.lirFn.AddValue(bRun, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", callArgs[0])
-					fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
-					actualArgs = callArgs[1:]
-					sigArgTypes = d.argTypes[1:]
-				}
-			}
-			dc = fl.lirFn.AddValue(bRun, lir.OpCall, fl.tl.voidT, 0, d.sym, actualArgs...)
-		}
-		ls, err := fl.tl.lowerCallSig(sigArgTypes, nil, directive.CallConvGo, false)
+		exIns, err := fl.emitDeferInvoke(bRun, d, callArgs, bNext, curEx)
 		if err != nil {
 			return 0, ssa.NoValue, err
 		}
-		if ls.needsCallSig() {
-			fl.lirFn.SetCallSig(dc, ls.sig)
-		}
-		fl.markSafepoint(dc, nil)
-
-		bLPad := fl.lirFn.AddBlock()
-		fl.lirFn.SetBlock(bCallBlk, lir.BlockInvoke, []ssa.ValueID{dc}, []ssa.BlockID{bNext, bLPad})
-
-		exNew := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, exNew)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		if curEx == ssa.NoValue {
-			fl.routeUnwindToDeferDrain(bLPad, exNew)
-		} else {
-			fl.lirFn.SetBlock(bLPad, lir.BlockPlain, nil, []ssa.BlockID{bNext})
-			// bNext predecessors in SetBlock order: cur (inactive), [bLPadNil], bCallBlk (normal), bLPad (nested panic).
-			if hasNilLPad {
-				curEx = fl.lirFn.AddValue(bNext, lir.OpPhi, fl.tl.ptrT, 0, "", curEx, exNil, curEx, exNew)
-			} else {
-				curEx = fl.lirFn.AddValue(bNext, lir.OpPhi, fl.tl.ptrT, 0, "", curEx, curEx, exNew)
-			}
+		if curEx != ssa.NoValue {
+			phiArgs := make([]ssa.ValueID, 0, 1+len(exIns))
+			phiArgs = append(phiArgs, curEx)
+			phiArgs = append(phiArgs, exIns...)
+			curEx = fl.lirFn.AddValue(bNext, lir.OpPhi, fl.tl.ptrT, 0, "", phiArgs...)
 		}
 		cur = bNext
 	}

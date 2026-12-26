@@ -523,8 +523,9 @@ func IndexAll(s []int, a [4]int, p *[4]int, str string, u8 uint8, i8 int8, u32 u
 					v := fn.Value(b.ValueID(vi))
 					switch v.Op() {
 					case goir.OpBoundsCheck:
-						if v.Arg(0).Type().Kind() != goir.TypeInt {
-							t.Fatalf("%s: OpBoundsCheck index has type %s, want int", tc.goarch, v.Arg(0).Type())
+						k := v.Arg(0).Type().Kind()
+						if k < goir.TypeInt8 || k > goir.TypeUintptr {
+							t.Fatalf("%s: OpBoundsCheck index has non-integer type %s", tc.goarch, v.Arg(0).Type())
 						}
 					case goir.OpIndexAddr, goir.OpStringIndex:
 						if v.Arg(1).Type().Kind() != goir.TypeInt {
@@ -532,8 +533,9 @@ func IndexAll(s []int, a [4]int, p *[4]int, str string, u8 uint8, i8 int8, u32 u
 						}
 					case goir.OpSliceBoundsCheck:
 						for ai := range v.NumArgs() {
-							if v.Arg(ai).Type().Kind() != goir.TypeInt {
-								t.Fatalf("%s: OpSliceBoundsCheck arg %d has type %s, want int", tc.goarch, ai, v.Arg(ai).Type())
+							k := v.Arg(ai).Type().Kind()
+							if k < goir.TypeInt8 || k > goir.TypeUintptr {
+								t.Fatalf("%s: OpSliceBoundsCheck arg %d has non-integer type %s", tc.goarch, ai, v.Arg(ai).Type())
 							}
 						}
 					}

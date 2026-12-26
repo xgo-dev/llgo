@@ -429,6 +429,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					}
 				}
 			case OpCallIndirect:
+				if !v.HasFlag(FlagDirectCall) && !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
+					fs.LocalMayPanic = true
+					fs.RuntimeInit |= UsesPanic
+				}
 				if !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					if !v.HasFlag(FlagDirectCall) && v.NumArgs() > 0 {
 						if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
@@ -441,6 +445,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					}
 				}
 			case OpIfaceCall:
+				if !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
+					fs.LocalMayPanic = true
+					fs.RuntimeInit |= UsesPanic
+				}
 				slot, reqSlots := ifaceCallSlotInfo(v)
 				if slot != "" {
 					ifaceSlots[slot] = struct{}{}

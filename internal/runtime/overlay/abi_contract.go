@@ -53,6 +53,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkBounds", Category: "eh_checks"},
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
+		{Name: "panicBoundsCode", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},
 		{Name: "panicshift", Category: "eh_checks"},
 		{Name: "panicSliceConvert", Category: "eh_checks"},
@@ -121,8 +122,12 @@ func CompilerABISymbols() []ABISymbol {
 
 		// Print Builtins
 		{Name: "printbool", Category: "print"},
+		{Name: "printcomplex64", Category: "print"},
+		{Name: "printcomplex128", Category: "print"},
 		{Name: "printeface", Category: "print"},
 		{Name: "printfloat", Category: "print"},
+		{Name: "printfloat32", Category: "print"},
+		{Name: "printfloat64", Category: "print"},
 		{Name: "printint", Category: "print"},
 		{Name: "printnl", Category: "print"},
 		{Name: "printpointer", Category: "print"},

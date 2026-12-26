@@ -437,8 +437,12 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	for i, sym := range retained {
 		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsPtr}
 	}
+	taskSym := b.pkg.PkgPath() + "..inittask"
+	if b.seenSyms[taskSym] {
+		return nil
+	}
 	return b.addGlobal(lir.Global{
-		Sym: b.pkg.PkgPath() + "..inittask", TypeID: taskT,
+		Sym: taskSym, TypeID: taskT,
 		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(b.wordSize), Data: data, Relocs: relocs,
 	})
 }

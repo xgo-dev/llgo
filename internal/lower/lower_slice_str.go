@@ -79,12 +79,15 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 
 	if argT.Kind() == goir.TypeString {
 		basePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", s)
-		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", basePtr, low)
+		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
+		zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+		isEmpty := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", newLen, zeroW)
+		safeLow := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, fl.tl.wordT, 0, "", isEmpty, zeroW, low)
+		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", basePtr, safeLow)
 		if fl.canMarkInBounds(v.ArgID(0)) {
 			fl.lirFn.Value(newPtr).AddFlags(lir.FlagInBounds)
 		}
 		fl.registerBaseOf(newPtr, s)
-		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, newLen)
@@ -113,18 +116,22 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 		}
 	}
 
+	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
+	newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", maxIdx, low)
 	var newPtr ssa.ValueID
 	if stride == 0 {
 		newPtr = basePtr
 	} else {
-		newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, low)
+		// Clamp offset to 0 when resulting cap == 0 so slice base never points past end of backing array.
+		zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+		capZero := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", newCap, zeroW)
+		safeLow := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, fl.tl.wordT, 0, "", capZero, zeroW, low)
+		newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, safeLow)
 		if fl.canMarkInBounds(v.ArgID(0)) {
 			fl.lirFn.Value(newPtr).AddFlags(lir.FlagInBounds)
 		}
 	}
 	fl.registerBaseOf(newPtr, s)
-	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", high, low)
-	newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", maxIdx, low)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
 	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, newLen)
@@ -156,9 +163,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		growSym = "runtime.growsliceNoScan"
 	}
 
-	isEllipsis := v.AuxInt() != 0 || (v.NumArgs() == 2 && (v.Arg(1).Type().Identical(slT) ||
-		(v.Arg(1).Type().Kind() == goir.TypeSlice && v.Arg(1).Type().Elem().Identical(elemT)) ||
-		(v.Arg(1).Type().Kind() == goir.TypeString && elemT.Kind() == goir.TypeUint8)))
+	isEllipsis := v.AuxInt() != 0
 	if isEllipsis {
 		other := fl.getVal(v.ArgID(1))
 		otherLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", other)
@@ -432,10 +437,17 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 				v64 := fl.coerceToI64(argGo, argVal, false)
 				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printuint", v64)
 			case k == goir.TypeFloat32:
-				f64 := fl.lirFn.AddValue(fl.curBlk, lir.OpFPExt, fl.tl.f64T, 0, "", argVal)
-				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printfloat", f64)
+				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printfloat32", argVal)
 			case k == goir.TypeFloat64:
 				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printfloat", argVal)
+			case k == goir.TypeComplex64:
+				re := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.f32T, 0, "", argVal)
+				im := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.f32T, 1, "", argVal)
+				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printcomplex64", re, im)
+			case k == goir.TypeComplex128:
+				re := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.f64T, 0, "", argVal)
+				im := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.f64T, 1, "", argVal)
+				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printcomplex128", re, im)
 			case k == goir.TypeString:
 				p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", argVal)
 				l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", argVal)
@@ -601,4 +613,131 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 	overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, maxElems)
 	fl.emitPanicGuard(overAddr, panicLenSym, v)
 	return l
+}
+
+func (fl *funcLowerer) lowerBoundsCheck(v goir.Value) error {
+	if v.HasFlag(goir.FlagInBounds) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
+		return nil
+	}
+	idxGo, lenGo := v.Arg(0), v.Arg(1)
+	idxRaw, lenRaw := fl.getVal(v.ArgID(0)), fl.getVal(v.ArgID(1))
+	idxSigned := isSignedIntKind(idxGo.Type().Kind())
+	wideIdx := intBitWidth(idxGo.Type().Kind(), fl.tl.wordSize) > fl.tl.wordSize*8
+	idx64 := fl.coerceToI64(idxGo, idxRaw, idxSigned)
+	len64 := fl.coerceToI64(lenGo, lenRaw, isSignedIntKind(lenGo.Type().Kind()))
+	var oob ssa.ValueID
+	if wideIdx {
+		oob = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGE, "", idx64, len64)
+	} else {
+		idxW := fl.coerceToWord(idxGo, idxRaw)
+		lenW := fl.coerceToWord(lenGo, lenRaw)
+		oob = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGE, "", idxW, lenW)
+	}
+	bTrap := fl.lirFn.AddBlock()
+	bOK := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+	var pCall ssa.ValueID
+	if idxSigned && !wideIdx {
+		idxW := fl.coerceToWord(idxGo, idxRaw)
+		lenW := fl.coerceToWord(lenGo, lenRaw)
+		pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkBounds", idxW, lenW)
+	} else {
+		var code int64
+		if !idxSigned {
+			code = 1
+		}
+		codeV := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.i8T, code, "")
+		pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicBoundsCode", idx64, len64, codeV)
+	}
+	fl.finishPanicBlock(bTrap, pCall, v)
+	fl.curBlk = bOK
+	return nil
+}
+
+func (fl *funcLowerer) lowerSliceBoundsCheck(v goir.Value) error {
+	if v.HasFlag(goir.FlagInBounds) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
+		return nil
+	}
+	nArgs := v.NumArgs()
+	args64 := make([]ssa.ValueID, nArgs)
+	unsigned := make([]int64, nArgs)
+	allSignedWord := true
+	for i := range nArgs {
+		k := v.Arg(i).Type().Kind()
+		sg := isSignedIntKind(k)
+		if !sg {
+			unsigned[i] = 1
+			allSignedWord = false
+		}
+		if intBitWidth(k, fl.tl.wordSize) > fl.tl.wordSize*8 {
+			allSignedWord = false
+		}
+		args64[i] = fl.coerceToI64(v.Arg(i), fl.getVal(v.ArgID(i)), sg)
+	}
+	hiBase, loBase := int64(2), int64(6)
+	switch v.AuxInt() {
+	case 1:
+		hiBase, loBase = 4, 6
+	case 2:
+		hiBase, loBase = 8, 12
+	case 3:
+		hiBase, loBase = 10, 12
+	case 4:
+		hiBase, loBase = 12, 14
+	}
+	if nArgs == 3 {
+		badHi := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[1], args64[2])
+		badLo := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[0], args64[1])
+		oob := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", badHi, badLo)
+		bTrap := fl.lirFn.AddBlock()
+		bOK := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+		var pCall ssa.ValueID
+		if v.AuxInt() == 0 && allSignedWord {
+			loW := fl.coerceToWord(v.Arg(0), fl.getVal(v.ArgID(0)))
+			hiW := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
+			capW := fl.coerceToWord(v.Arg(2), fl.getVal(v.ArgID(2)))
+			pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", loW, hiW, capW)
+		} else {
+			xVal := fl.lirFn.AddValue(bTrap, lir.OpSelect, fl.tl.i64T, 0, "", badHi, args64[1], args64[0])
+			yVal := fl.lirFn.AddValue(bTrap, lir.OpSelect, fl.tl.i64T, 0, "", badHi, args64[2], args64[1])
+			hiCodeV := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.i8T, hiBase|unsigned[1], "")
+			loCodeV := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.i8T, loBase|unsigned[0], "")
+			codeV := fl.lirFn.AddValue(bTrap, lir.OpSelect, fl.tl.i8T, 0, "", badHi, hiCodeV, loCodeV)
+			pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicBoundsCode", xVal, yVal, codeV)
+		}
+		fl.finishPanicBlock(bTrap, pCall, v)
+		fl.curBlk = bOK
+		return nil
+	}
+	if nArgs == 2 {
+		oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[0], args64[1])
+		bTrap := fl.lirFn.AddBlock()
+		bOK := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+		var pCall ssa.ValueID
+		if v.AuxInt() == 0 && allSignedWord {
+			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
+			hiW := fl.coerceToWord(v.Arg(0), fl.getVal(v.ArgID(0)))
+			capW := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
+			pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, hiW, capW)
+		} else {
+			codeV := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.i8T, hiBase|unsigned[0], "")
+			pCall = fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicBoundsCode", args64[0], args64[1], codeV)
+		}
+		fl.finishPanicBlock(bTrap, pCall, v)
+		fl.curBlk = bOK
+		return nil
+	}
+	argsW := make([]ssa.ValueID, nArgs)
+	for i := range argsW {
+		argsW[i] = fl.coerceToWord(v.Arg(i), fl.getVal(v.ArgID(i)))
+	}
+	pCall := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", argsW...)
+	fl.setValDebug(pCall, v)
+	if fl.hasDefer {
+		fl.markSafepoint(pCall, nil)
+	}
+	fl.wrapDeferInvokeIfNeeded(pCall)
+	return nil
 }
