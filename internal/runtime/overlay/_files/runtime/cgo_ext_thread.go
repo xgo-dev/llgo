@@ -363,15 +363,11 @@ func cgocallbackEnter() int32 {
 		mp.activeLoop = false
 	}
 
+	savedUnwindRoot := mp.cbUnwindRoot
 	prev := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 	restoreState := mCStateGo
 	if prev != mCStateGo {
-		if prev == mCStateInC {
-			if !rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-				exitsyscall()
-			}
-			restoreState = mCStateInC
-		} else if mp.id < 0 {
+		if prev != mCStateInC && mp.id < 0 {
 			rtExitIdleM(mp)
 			restoreState = mCStateIdle
 		} else {
@@ -399,7 +395,7 @@ func cgocallbackEnter() int32 {
 		closureCtx:  gTLS.closureCtx,
 		activePanic: prevPanic,
 		ehSlot:      prevSlot,
-		unwindRoot:  mp.cbUnwindRoot,
+		unwindRoot:  savedUnwindRoot,
 	})
 	gTLS.suspFrame = nil
 	gTLS.closureCtx = nil

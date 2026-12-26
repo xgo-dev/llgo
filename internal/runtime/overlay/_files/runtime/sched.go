@@ -483,14 +483,14 @@ func exitsyscall() {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
 		}
-		mp.activePanic = nil
-		mp.cbUnwindRoot = nil
 		if mp.id >= 0 && rtMultiM != 0 {
 			if pp := (*pState)(mp.p); pp != nil && pp.id >= rtNumProcs() {
 				rtReleasePIdle(mp)
 				rtEnsurePForGo(mp)
 			}
 		}
+		mp.activePanic = nil
+		mp.cbUnwindRoot = nil
 		return
 	}
 	exitsyscallSlow(mp)
@@ -558,11 +558,13 @@ func goreadyMode(gp *g, next bool) {
 	}
 	if gp.lockedCount > 0 {
 		if rtMultiM != 0 {
+			// Publish mParkFutex increment BEFORE rtLockedWorkerWake so even
+			// done==nil netpoll waits form a full Dekker pair with
+			// rtLockedWorkerTryCommit, and pass wakeSeq so a delayed wake from
+			// wait #1 ignores any newer wait generation (parkGen >= wakeSeq).
+			wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
 			rtAtomicFence()
-			if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-				rtAtomicXadd32(&rtLockedMs, -1)
-			}
-			rtAtomicXadd32(&gp.mParkFutex, 1)
+			rtLockedWorkerWake(gp, wakeSeq)
 			osFutexWake(&gp.mParkFutex, 1)
 			if gp.isMain {
 				rtWakeMainM()
@@ -645,14 +647,17 @@ func rtMaybeStepNewG(gp *g) {
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
 		runqPut(gp, true)
-		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		rtAtomicFence()
+		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
 		}
 		return
 	}
+	dispTracked := rtPreemptEnsureDispatch(mp)
 	mp.inlineSpawnDepth++
 	rtStepG(gp)
 	mp.inlineSpawnDepth--
+	rtPreemptLeaveDispatch(mp, dispTracked)
 }
 
 // newproc spawns a raw function pointer goroutine.

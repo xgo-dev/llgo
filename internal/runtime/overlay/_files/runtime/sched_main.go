@@ -16,6 +16,148 @@ var (
 	rtMainGoexited uint32
 )
 
+const (
+	gLockedParkNone       uint32 = 0
+	gLockedParkEntering   uint32 = 1 // Worker M checking done/seq before committing to rtLockedWorkerMs
+	gLockedParkCommitting uint32 = 2 // Worker M incrementing rtLockedWorkerMs; concurrent waker pauses briefly
+	gLockedParkParked     uint32 = 3 // Worker M counted in rtLockedWorkerMs
+	gLockedParkWoken      uint32 = 4 // goreadyMode already ran for this wait; abort commit
+	gLockedParkLeaving    uint32 = 5 // Decrementing rtLockedWorkerMs; concurrent waker/leaver pauses briefly
+	gLockedParkStateMask  uint32 = 7 // Low 3 bits hold state; upper 29 bits hold wait seq generation
+	gLockedParkGenShift          = 3
+)
+
+//go:nosplit
+func rtLockedGenAtOrAfter(parkGen, wakeSeq uint32) bool {
+	return int32((parkGen-wakeSeq)<<gLockedParkGenShift) >= 0
+}
+
+// rtLockedParkBegin reserves mp's replacement-worker spawn budget in
+// rtLockedMs (for Go-managed Ms with mp.id >= 0) and, when mp is gMainM,
+// registers gp in rtMainLockedParkG (owned exclusively by gMainM so a delayed
+// waker can never clear a subsequent registration).
+//
+//go:nosplit
+func rtLockedParkBegin(mp *mState, gp *g) (counted bool, prevMainParkG unsafe.Pointer) {
+	if mp == nil || mp.id < 0 {
+		return false, nil
+	}
+	if mp.isMain {
+		prevMainParkG = rtAtomicLoadPtr(&rtMainLockedParkG)
+		rtAtomicStorePtr(&rtMainLockedParkG, unsafe.Pointer(gp))
+	}
+	rtAtomicXadd32(&rtLockedMs, 1)
+	return true, prevMainParkG
+}
+
+//go:nosplit
+func rtLockedParkEnd(mp *mState, counted bool, prevMainParkG unsafe.Pointer) {
+	if mp != nil && mp.isMain {
+		rtAtomicStorePtr(&rtMainLockedParkG, prevMainParkG)
+	}
+	if counted {
+		rtAtomicXadd32(&rtLockedMs, -1)
+	}
+}
+
+// rtLockedWorkerTryCommit counts a runtime-spawned worker M (mp.id > 0) in
+// rtLockedWorkerMs only when neither done nor mParkFutex changed and no
+// concurrent goreadyMode transitioned gp.lockedParked to gLockedParkWoken.
+// Returns true iff mp should proceed to osFutexWait.
+//
+//go:nosplit
+func rtLockedWorkerTryCommit(mp *mState, gp *g, done *uint32, seq uint32) bool {
+	if mp == nil || mp.id <= 0 {
+		rtAtomicFence()
+		return (done == nil || rtAtomicLoadSeq32(done) == 0) &&
+			rtAtomicLoadSeq32(&gp.mParkFutex) == seq
+	}
+	gen := seq << gLockedParkGenShift
+	rtAtomicStoreSeq32(&gp.lockedParked, gen|gLockedParkEntering)
+	rtAtomicFence()
+	if (done != nil && rtAtomicLoadSeq32(done) != 0) || rtAtomicLoadSeq32(&gp.mParkFutex) != seq {
+		rtLockedWorkerLeave(gp)
+		return false
+	}
+	if !rtAtomicCas32(&gp.lockedParked, gen|gLockedParkEntering, gen|gLockedParkCommitting) {
+		rtLockedWorkerLeave(gp)
+		return false
+	}
+	rtAtomicXadd32(&rtLockedWorkerMs, 1)
+	rtAtomicStoreSeq32(&gp.lockedParked, gen|gLockedParkParked)
+	rtAtomicFence()
+	if (done != nil && rtAtomicLoadSeq32(done) != 0) || rtAtomicLoadSeq32(&gp.mParkFutex) != seq {
+		rtLockedWorkerLeave(gp)
+		return false
+	}
+	return true
+}
+
+// rtLockedWorkerLeave clears gp.lockedParked after osFutexWait returns and
+// finishes decrementing rtLockedWorkerMs BEFORE publishing gLockedParkNone so
+// a concurrent goreadyMode never observes None with a stale parked count.
+//
+//go:nosplit
+func rtLockedWorkerLeave(gp *g) {
+	for {
+		v := rtAtomicLoadSeq32(&gp.lockedParked)
+		st := v & gLockedParkStateMask
+		gen := v &^ gLockedParkStateMask
+		switch st {
+		case gLockedParkNone:
+			return
+		case gLockedParkParked:
+			if rtAtomicCas32(&gp.lockedParked, v, gen|gLockedParkLeaving) {
+				rtAtomicXadd32(&rtLockedWorkerMs, -1)
+				rtAtomicStoreSeq32(&gp.lockedParked, gLockedParkNone)
+				return
+			}
+		case gLockedParkLeaving:
+			rtProcPause()
+		case gLockedParkWoken, gLockedParkEntering:
+			if rtAtomicCas32(&gp.lockedParked, v, gLockedParkNone) {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// rtLockedWorkerWake runs from goreadyMode AFTER incrementing gp.mParkFutex to
+// wakeSeq and issuing a full Dekker fence. Ignores any newer wait generation
+// (parkGen >= wakeSeq) so a delayed wake from wait #1 can never strip wait #2
+// from rtLockedWorkerMs.
+//
+//go:nosplit
+func rtLockedWorkerWake(gp *g, wakeSeq uint32) {
+	for {
+		v := rtAtomicLoadSeq32(&gp.lockedParked)
+		st := v & gLockedParkStateMask
+		if st == gLockedParkNone || st == gLockedParkWoken {
+			return
+		}
+		if rtLockedGenAtOrAfter(v>>gLockedParkGenShift, wakeSeq) {
+			return
+		}
+		gen := v &^ gLockedParkStateMask
+		switch st {
+		case gLockedParkEntering:
+			if rtAtomicCas32(&gp.lockedParked, v, gen|gLockedParkWoken) {
+				return
+			}
+		case gLockedParkCommitting, gLockedParkLeaving:
+			rtProcPause()
+		case gLockedParkParked:
+			if rtAtomicCas32(&gp.lockedParked, v, gen|gLockedParkLeaving) {
+				rtAtomicXadd32(&rtLockedWorkerMs, -1)
+				rtAtomicStoreSeq32(&gp.lockedParked, gen|gLockedParkWoken)
+				return
+			}
+		}
+	}
+}
+
 //go:nosplit
 func rtIdleWorkerCount() uint32 {
 	return uint32(rtAtomicLoad64(&rtWorkerPark) >> 32)
@@ -23,7 +165,7 @@ func rtIdleWorkerCount() uint32 {
 
 //go:nosplit
 func rtTotalParkedWorkers() uint32 {
-	return rtIdleWorkerCount() + rtAtomicLoad32(&rtLockedMs)
+	return rtIdleWorkerCount() + rtAtomicLoad32(&rtLockedWorkerMs)
 }
 
 //go:nosplit
@@ -54,6 +196,7 @@ func rtWorkerParkExit() {
 //go:nosplit
 func rtNotifyMainIfAllIdle() {
 	if rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
+		rtAtomicLoad64(&rtRunningPMask) == 0 &&
 		rtAtomicLoad32(&rtSpawningMs) == 0 &&
 		rtAtomicLoad32(&rtDetachedMs) == 0 &&
 		rtAtomicLoad32(&rtPWaiters) == 0 &&

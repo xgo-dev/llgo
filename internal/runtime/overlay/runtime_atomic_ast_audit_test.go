@@ -84,7 +84,7 @@ var auditedGlobals = []string{
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",
-	"rtWorkerPark", "rtAllM",
+	"rtLockedMs", "rtLockedWorkerMs", "rtMainLockedParkG", "rtWorkerPark", "rtAllM",
 }
 
 type runtimeDeclIndex struct {

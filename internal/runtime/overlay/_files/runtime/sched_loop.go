@@ -382,7 +382,11 @@ func rtFindRunnableLocal(mp *mState) *g {
 
 //go:nosplit
 func rtScheduleStep(allowBlock bool) bool {
-	return rtScheduleStepWait(allowBlock, nil, false)
+	mp := rtCurrentM()
+	disp := rtPreemptEnsureDispatch(mp)
+	res := rtScheduleStepWait(allowBlock, nil, false)
+	rtPreemptLeaveDispatch(mp, disp)
+	return res
 }
 
 // rtStepOrDeferMain runs gp on mp, or defers gp to a worker M when gp is a
@@ -707,11 +711,8 @@ func rtDelayUntil(deadline int64) int64 {
 }
 
 // rtMainWaitFlag drives the scheduler on M0 while waiting for *done != 0,
-// anchoring done (an interior pointer into the heap-allocated waiter) on
-// mp.mainWaitRoot so STW GC never sweeps the waiter after a concurrent wakeup
-// unlinks it from its sync/chan/timer queue before M0 observes *done != 0.
-// When the current goroutine is pinned via LockOSThread, parks synchronously
-// on mp while releasing P so no other goroutine runs on mp.
+// anchoring done on mp.mainWaitRoot across STW GC. When pinned via
+// LockOSThread, parks synchronously on mp while releasing P.
 //
 //go:nosplit
 func rtMainWaitFlag(done *uint32) {
@@ -723,6 +724,7 @@ func rtMainWaitFlag(done *uint32) {
 	}
 	prev := mp.mainWaitRoot
 	mp.mainWaitRoot = unsafe.Pointer(done)
+	disp := rtPreemptEnsureDispatch(mp)
 	countedMainWait := false
 	for rtAtomicLoad32(done) == 0 {
 		if !countedMainWait && rtMultiM != 0 && mp.isMain {
@@ -733,6 +735,7 @@ func rtMainWaitFlag(done *uint32) {
 			if countedMainWait {
 				rtAtomicXadd32(&rtMainWaiting, -1)
 			}
+			rtPreemptLeaveDispatch(mp, disp)
 			mp.mainWaitRoot = prev
 			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 			osExit(2)
@@ -741,6 +744,7 @@ func rtMainWaitFlag(done *uint32) {
 	if countedMainWait {
 		rtAtomicXadd32(&rtMainWaiting, -1)
 	}
+	rtPreemptLeaveDispatch(mp, disp)
 	mp.mainWaitRoot = prev
 	rtEnsurePForGo(mp)
 }
