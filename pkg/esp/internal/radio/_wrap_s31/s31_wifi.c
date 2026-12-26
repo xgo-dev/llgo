@@ -473,7 +473,12 @@ int32_t espradio_c3_wifi_stop(void) {
 }
 
 int32_t espradio_c3_wifi_disconnect(void) {
-    return (int32_t)esp_wifi_disconnect();
+    /* The blob's esp_wifi_disconnect is not exported by these archives;
+     * the internal entry is the same path the disconnect event handler
+     * uses. ASSOC_LEAVE (8) is the caller-initiated reason. */
+    extern int esp_wifi_internal_issue_disconnect(unsigned char reason);
+    esp_wifi_internal_issue_disconnect(8);
+    return 0;
 }
 
 int32_t espradio_set_mode(int32_t mode) {
@@ -1742,15 +1747,6 @@ int __wrap_puts(const char *s) {
     return __real_puts(s);
 }
 extern int __wrap_printf(const char *fmt, ...);
-
-int32_t llgo_wifi_disconnect(void) {
-    /* The blob's esp_wifi_disconnect is not exported by these archives;
-     * the internal entry is the same path the disconnect event handler
-     * uses. ASSOC_LEAVE (8) is the caller-initiated reason. */
-    extern int esp_wifi_internal_issue_disconnect(unsigned char reason);
-    esp_wifi_internal_issue_disconnect(8);
-    return 0;
-}
 
 /* ---- auth-phase promiscuous probe ----
  * The connect ladder stalls with no auth/assoc event while beacons flood
