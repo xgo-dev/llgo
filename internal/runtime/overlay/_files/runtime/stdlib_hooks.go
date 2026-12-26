@@ -105,19 +105,11 @@ func syncNotifyListCheck(sz uintptr) { _ = sz }
 
 //go:linkname syncProcPin sync.runtime_procPin
 //go:nosplit
-func syncProcPin() int {
-	rtAtomicXadd32(&syncPinDepth, 1)
-	if mp := gTLS.m; mp != nil && mp.p != nil {
-		return int((*pState)(mp.p).id)
-	}
-	return 0
-}
+func syncProcPin() int { return rtSyncProcPin() }
 
 //go:linkname syncProcUnpin sync.runtime_procUnpin
 //go:nosplit
-func syncProcUnpin() {
-	rtAtomicXadd32(&syncPinDepth, -1)
-}
+func syncProcUnpin() { rtSyncProcUnpin() }
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
 //go:nosplit

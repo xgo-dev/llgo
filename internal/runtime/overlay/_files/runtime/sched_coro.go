@@ -101,7 +101,23 @@ func GOMAXPROCS(n int) int {
 		if n > rtMaxP {
 			n = rtMaxP
 		}
-		rtAtomicStore32(&rtMaxProcsVal, uint32(n))
+		if rtMultiM != 0 && n < prev {
+			// Wait for in-flight sync.Pool.pinSlow sections to unpin before
+			// lowering GOMAXPROCS(0) so local[pid] can never go out of bounds.
+			rtAtomicXadd32(&rtProcsShrinking, 1)
+			var selfPin uint32
+			if mp := rtCurrentM(); mp != nil {
+				selfPin = mp.poolPinDepth
+			}
+			for rtAtomicLoad32(&syncPinDepth) > selfPin {
+				gcSTWCheck()
+				osYield()
+			}
+			rtAtomicStore32(&rtMaxProcsVal, uint32(n))
+			rtAtomicXadd32(&rtProcsShrinking, -1)
+		} else {
+			rtAtomicStore32(&rtMaxProcsVal, uint32(n))
+		}
 		if n > 1 && rtAtomicLoad64(&rtNumG) > 1 {
 			rtEnableMultiM()
 		}
@@ -124,6 +140,75 @@ func SetDefaultGOMAXPROCS() {
 		n = rtMaxP
 	}
 	GOMAXPROCS(n)
+}
+
+// rtSyncProcPin pins the calling M to an active P index strictly in
+// [0, GOMAXPROCS(0)) and coordinates with dynamic GOMAXPROCS shrinks so
+// sync.Pool.pinSlow never observes pid >= runtime.GOMAXPROCS(0).
+//
+//go:nosplit
+func rtSyncProcPin() int {
+	mp := gTLS.m
+	if mp != nil && mp.poolPinDepth > 0 {
+		mp.poolPinDepth++
+		rtAtomicXadd32(&syncPinDepth, 1)
+		return int(mp.poolPinP)
+	}
+	if rtMultiM != 0 {
+		for {
+			for rtAtomicLoadRelaxed32(&rtProcsShrinking) != 0 {
+				gcSTWCheck()
+				rtProcPause()
+			}
+			rtAtomicXadd32(&syncPinDepth, 1)
+			if rtAtomicLoadSeq32(&rtProcsShrinking) == 0 {
+				break
+			}
+			rtAtomicXadd32(&syncPinDepth, -1)
+		}
+	} else {
+		rtAtomicXadd32(&syncPinDepth, 1)
+	}
+	id := 0
+	if mp != nil && mp.p != nil {
+		id = int((*pState)(mp.p).id)
+	}
+	maxP := int(rtAtomicLoad32(&rtMaxProcsVal))
+	if maxP < 1 {
+		maxP = 1
+	}
+	if id < 0 || id >= maxP {
+		id = id % maxP
+		if id < 0 {
+			id = 0
+		}
+	}
+	if mp != nil {
+		if rtMultiM != 0 {
+			pp := &rtAllP[id]
+			for !rtAtomicCas32(&pp.poolPinned, 0, 1) {
+				gcSTWCheck()
+				rtProcPause()
+			}
+		}
+		mp.poolPinP = int32(id)
+		mp.poolPinDepth = 1
+	}
+	return id
+}
+
+//go:nosplit
+func rtSyncProcUnpin() {
+	if mp := gTLS.m; mp != nil && mp.poolPinDepth > 0 {
+		mp.poolPinDepth--
+		if mp.poolPinDepth == 0 {
+			pid := mp.poolPinP
+			if pid >= 0 && pid < rtMaxP {
+				rtAtomicStore32(&rtAllP[pid].poolPinned, 0)
+			}
+		}
+	}
+	rtAtomicXadd32(&syncPinDepth, -1)
 }
 
 func NumGoroutine() int {
