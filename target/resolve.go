@@ -505,6 +505,9 @@ func finalizeSpec(spec *Spec) {
 			spec.GC = "precise"
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(spec.GC), "bdwgc") && !slices.Contains(spec.BuildTags, "llgo_bdwgc") {
+		spec.BuildTags = append(spec.BuildTags, "llgo_bdwgc")
+	}
 	if spec.Scheduler == "" {
 		if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {
 			spec.Scheduler = "none"

@@ -7,7 +7,7 @@ import (
 
 // Extended instruction flags occupying bits [8..15] (strictly above FlagVolatile..FlagInlined
 // in bits [0..7] and strictly below the [16..23] explicit alignment field).
-// Shared between Stage 6 (internal/lower) and Stage 7 backends (internal/backend/llvm).
+// Shared between lowering (internal/lower) and backends (internal/backend/llvm).
 const (
 	FlagTail         uint32 = 1 << (8 + iota) // tail call hint (bit 8)
 	FlagSideEffect                            // Inline asm has observable side effects (bit 9)
@@ -22,6 +22,12 @@ const (
 const (
 	alignFlagShift = 16
 	alignFlagMask  = uint32(0xFF) << alignFlagShift
+)
+
+// High instruction flags occupying bits [24..31] (strictly above the [16..23]
+// explicit alignment field).
+const (
+	FlagNoInline uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

@@ -1,4 +1,4 @@
-//go:build llgo && (amd64 || arm64) && !nogc
+//go:build llgo && llgo_bdwgc && (amd64 || arm64) && !nogc
 
 package gotest
 

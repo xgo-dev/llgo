@@ -54,14 +54,16 @@ type llgoUnwindException struct {
 	targetDepth      uint32
 	atOutermost      uint32
 	coroPause        uint32
+	isFault          uint32 // 1 = raised by synchronous hardware fault (SetPanicOnFault)
 }
 
-// llgoEHSlot fits strictly inside Stage 6's 64-byte stack-allocated eh_slot.
+// llgoEHSlot fits strictly inside the lowered 64-byte stack-allocated eh_slot.
 type llgoEHSlot struct {
 	ex           *llgoUnwindException
 	prevPanic    *llgoUnwindException
 	prevSlot     *llgoEHSlot
 	savedGoexit  *llgoUnwindException
+	ownerFP      uintptr
 	goexitActive uint32
 	_pad         uint32
 }
@@ -287,21 +289,27 @@ func ehPersonality(version int32, actions int32, exClass uint64, ex unsafe.Point
 	csLen, p := ehReadULEB128(p)
 	csEnd := p + csLen
 
-	var lp uintptr
-	var lpAction uintptr
+	var lp, lpAction, faultFallbackLP, faultFallbackAction uintptr
+	matched := false
 	for p < csEnd {
 		var csStart, csSize, csLP, action uintptr
 		csStart, p = ehReadEncoded(p, csEnc)
 		csSize, p = ehReadEncoded(p, csEnc)
 		csLP, p = ehReadEncoded(p, csEnc)
 		action, p = ehReadULEB128(p)
-		if ip >= start+csStart && ip < start+csStart+csSize {
-			if csLP != 0 {
-				lp = lpStart + csLP
-				lpAction = action
-			}
-			break
+		if csLP != 0 && (faultFallbackLP == 0 || (faultFallbackAction == 0 && action != 0)) {
+			faultFallbackLP, faultFallbackAction = lpStart+csLP, action
 		}
+		if !matched && ip >= start+csStart && ip < start+csStart+csSize {
+			matched = true
+			if csLP != 0 {
+				lp, lpAction = lpStart+csLP, action
+				break
+			}
+		}
+	}
+	if lp == 0 {
+		lp, lpAction = ehResolveFaultLP(exClass, ex, actions, faultFallbackLP, faultFallbackAction)
 	}
 	if lp == 0 {
 		return urcContinueUnwind
@@ -362,13 +370,14 @@ func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
 }
 
 //go:linkname ehEnterLpad __llgo_eh_enter_lpad
+//go:noinline
 //go:nosplit
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	s := (*llgoEHSlot)(slot)
 	if !ehIsGoException(ex) {
 		if gActiveEHSlot != s {
 			s.prevSlot, s.prevPanic = gActiveEHSlot, gActivePanic
-			s.ex, s.savedGoexit, s.goexitActive = nil, nil, 0
+			s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, 0, 0
 			gActiveEHSlot, gActivePanic = s, nil
 		}
 		return
@@ -376,17 +385,16 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	e := (*llgoUnwindException)(ex)
 	if gActiveEHSlot != s {
 		// First landingpad entry for this frame: initialize every slot field.
-		s.prevSlot = gActiveEHSlot
-		s.prevPanic = gActivePanic
-		s.ex = e
-		s.savedGoexit = nil
-		s.goexitActive = 0
-		if e != nil && e.isGoexit != 0 {
-			s.goexitActive = 1
-			s.savedGoexit = e
+		var ownerFP uintptr
+		if myFP := uintptr(ehLLVMFrameAddress(0)); myFP != 0 {
+			ownerFP = *(*uintptr)(unsafe.Pointer(myFP))
 		}
-		gActiveEHSlot = s
-		gActivePanic = e
+		s.prevSlot, s.prevPanic = gActiveEHSlot, gActivePanic
+		s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = e, nil, ownerFP, 0
+		if e != nil && e.isGoexit != 0 {
+			s.goexitActive, s.savedGoexit = 1, e
+		}
+		gActiveEHSlot, gActivePanic = s, e
 		return
 	}
 	// Re-entry on the same frame's defer drain (nested panic or Goexit inside a defer).
@@ -439,7 +447,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		gActiveEHSlot = prevSlot
 	}
 	gActivePanic = prevPanic
-	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.goexitActive = nil, nil, nil, nil, 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, nil, nil, 0, 0
 
 	// If a deferred call suspended on a channel/timer/sema during Goexit unwind,
 	// return cleanly from this frame while wrapping tls.suspFrame in
@@ -667,13 +675,9 @@ func gopanic(e any) {
 	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
+//go:noinline
 func gorecover() any {
-	ex := gActivePanic
-	if ex == nil || ex.isGoexit != 0 || ex.recovered != 0 {
-		return nil
-	}
-	ex.recovered = 1
-	return *(*any)(unsafe.Pointer(&ex.panicVal))
+	return ehRecoverDirect()
 }
 
 // --- Stack backtrace via Itanium _Unwind_Backtrace (Darwin + Linux) ---

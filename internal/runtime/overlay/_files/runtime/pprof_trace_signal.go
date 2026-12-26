@@ -22,11 +22,10 @@ var (
 	rtTraceActive     bool
 	rtTraceHeaderSent bool
 
-	rtCrashFD      = ^uintptr(0)
-	rtMaxStack     = 1 << 30
-	rtMaxThreads   = 10000
-	rtPanicOnFault bool
-	rtMemoryLimit  = int64(^uint64(0) >> 1)
+	rtCrashFD     = ^uintptr(0)
+	rtMaxStack    = 1 << 30
+	rtMaxThreads  = 10000
+	rtMemoryLimit = int64(^uint64(0) >> 1)
 )
 
 // StackRecord describes a single execution stack.
@@ -341,13 +340,15 @@ func debugSetMaxStack(in int) int {
 }
 
 // debugSetPanicOnFault implements runtime/debug.SetPanicOnFault per goroutine.
-// Note: gp.panicOnFault (and the early-boot fallback rtPanicOnFault) records
-// the per-G flag for the runtime/debug API contract; the SIGSEGV/VEH
-// fault-to-panic handler that consults this flag is wired in the follow-up
-// fault-to-panic PR.
+// gp.panicOnFault (and the early-boot fallback rtPanicOnFault) is consulted by
+// the Unix SIGSEGV/SIGBUS fault-to-panic handler (fault_unix.go / fault_darwin.go /
+// fault_linux.go) to convert synchronous memory faults into recoverable panics.
 //
 //go:linkname debugSetPanicOnFault runtime/debug.setPanicOnFault
 func debugSetPanicOnFault(enabled bool) bool {
+	if enabled {
+		rtFaultInstall()
+	}
 	if gp := rtCurrentG(); gp != nil {
 		prev := gp.panicOnFault
 		gp.panicOnFault = enabled

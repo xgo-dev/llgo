@@ -141,6 +141,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 		return nil, err
 	}
 
+	effectiveTags := effectiveBuildTagsForConfig(cfg.BuildTags, cfg.GCProfile, spec)
 	// Stage 0: resolve package graph in-process with overlaid stdlib packages.
 	loadStart := time.Now()
 	graph := preloaded
@@ -149,7 +150,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 			Dir:         cfg.Dir,
 			Target:      spec,
 			GoToolchain: goTC,
-			BuildTags:   cfg.BuildTags,
+			BuildTags:   effectiveTags,
 			Overlay:     effectiveOverlay,
 		}
 		graph, err = pkgCfg.LoadGraph(patterns...)
@@ -263,7 +264,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
-				srcDigest, err := d.computeNodeSourceDigest(pkgNode, pkgPath, spec, goTC, cfg.BuildTags, effectiveOverlay)
+				srcDigest, err := d.computeNodeSourceDigest(pkgNode, pkgPath, spec, goTC, effectiveTags, effectiveOverlay)
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
