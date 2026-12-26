@@ -655,40 +655,61 @@ func TestLowerMultiSuspendColoringDeadPtrZeroAndLinearFallback(t *testing.T) {
 		t.Fatalf("expected 2 re-suspend sites inside Multi$resume (site 2 and site 3), got %d",
 			countOp(fRes, goir.OpCoroSuspend))
 	}
+	// Pointer spill slots are cleared eagerly right after reload in each
+	// rnChildDone block so dead heap pointers are never pinned across
+	// post-resume calls (such as runtime.GC()), allowing site 3's re-suspend
+	// block to elide redundant dead-slot zeroes via alreadyZeroSlot.
+	eagerClearBlocks := 0
 	for bi := range fRes.NumBlocks() {
 		b := fRes.Block(ssa.BlockID(bi))
-		if !blockHasOp(fRes, b, goir.OpCoroSuspend) {
+		if blockHasOp(fRes, b, goir.OpCoroSuspend) {
+			childIdx, clearTLSIdx, nilSlotZeroes := -1, -1, 0
+			for i := range b.NumValues() {
+				v := fRes.Value(b.ValueID(i))
+				if v.Op() == goir.OpStore {
+					dst := fRes.Value(v.ArgID(0))
+					val := fRes.Value(v.ArgID(1))
+					if dst.Op() == goir.OpFieldAddr {
+						switch {
+						case dst.AuxInt() == 0 && dst.Arg(0).Type().Elem().Name() == "demo.Multi$frame":
+							childIdx = i
+						case dst.AuxInt() == 1 && dst.Arg(0).Type().Elem().Name() == "runtime.tlsState" && val.Op() == goir.OpConstNil:
+							clearTLSIdx = i
+						case dst.AuxInt() >= 4 && val.Op() == goir.OpConstNil:
+							nilSlotZeroes++
+						}
+					}
+				}
+			}
+			if !(childIdx >= 0 && clearTLSIdx > childIdx) {
+				t.Fatalf("resume re-suspend block %s must store frame.Child BEFORE clearing tls.suspFrame=nil (child=%d clear=%d):\n%s",
+					b, childIdx, clearTLSIdx, fRes.String())
+			}
+			for i := range b.NumValues() {
+				v := fRes.Value(b.ValueID(i))
+				if v.Op() == goir.OpCoroSuspend && v.AuxInt() == 3 && nilSlotZeroes != 0 {
+					t.Fatalf("site 3 re-suspend block should elide redundant dead ptr zeroes (already cleared on reload), got %d:\n%s", nilSlotZeroes, fRes.String())
+				}
+			}
 			continue
 		}
-		childIdx, clearTLSIdx, nilSlotZeroes := -1, -1, 0
+		nilClears := 0
 		for i := range b.NumValues() {
 			v := fRes.Value(b.ValueID(i))
 			if v.Op() == goir.OpStore {
 				dst := fRes.Value(v.ArgID(0))
 				val := fRes.Value(v.ArgID(1))
-				if dst.Op() == goir.OpFieldAddr {
-					switch {
-					case dst.AuxInt() == 0 && dst.Arg(0).Type().Elem().Name() == "demo.Multi$frame":
-						childIdx = i
-					case dst.AuxInt() == 1 && dst.Arg(0).Type().Elem().Name() == "runtime.tlsState" && val.Op() == goir.OpConstNil:
-						clearTLSIdx = i
-					case dst.AuxInt() >= 4 && val.Op() == goir.OpConstNil:
-						nilSlotZeroes++
-					}
+				if dst.Op() == goir.OpFieldAddr && dst.AuxInt() >= 4 && val.Op() == goir.OpConstNil {
+					nilClears++
 				}
 			}
 		}
-		if !(childIdx >= 0 && clearTLSIdx > childIdx) {
-			t.Fatalf("resume re-suspend block %s must store frame.Child BEFORE clearing tls.suspFrame=nil (child=%d clear=%d):\n%s",
-				b, childIdx, clearTLSIdx, fRes.String())
+		if nilClears == 2 {
+			eagerClearBlocks++
 		}
-		// Site 3's resuspend block zeroes both dead pointer slots!
-		for i := range b.NumValues() {
-			v := fRes.Value(b.ValueID(i))
-			if v.Op() == goir.OpCoroSuspend && v.AuxInt() == 3 && nilSlotZeroes != 2 {
-				t.Fatalf("site 3 re-suspend block zeroed %d dead ptr slots, want 2:\n%s", nilSlotZeroes, fRes.String())
-			}
-		}
+	}
+	if eagerClearBlocks != 2 {
+		t.Fatalf("expected 2 resume reload blocks eagerly clearing both pointer slots, got %d:\n%s", eagerClearBlocks, fRes.String())
 	}
 
 	// Verify bounded-memory linear fallback when MaxInterferenceValues is exceeded.

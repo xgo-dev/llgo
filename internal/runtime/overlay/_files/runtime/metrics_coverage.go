@@ -187,7 +187,7 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 		case "/sched/goroutines/not-in-go:goroutines":
 			rtMetricSetUint64(&s.value, 0)
 		case "/sched/goroutines-created:goroutines":
-			rtMetricSetUint64(&s.value, rtAtomicLoad64(&rtGoroutinesCreated))
+			rtMetricSetUint64(&s.value, rtTotalGoroutinesCreated())
 		case "/sched/threads/total:threads":
 			rtMetricSetUint64(&s.value, uint64(rtAtomicLoad32(&rtActiveWorkers))+1)
 

@@ -29,12 +29,12 @@ func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname internalSyncCanSpin internal/sync.runtime_canSpin
-func internalSyncCanSpin(i int) bool {
-	return i < 4 && rtAtomicLoad32(&rtMaxProcsVal) > 1 && NumCPU() > 1
-}
+//go:nosplit
+func internalSyncCanSpin(i int) bool { return rtSyncCanSpin(i) }
 
 //go:linkname internalSyncDoSpin internal/sync.runtime_doSpin
-func internalSyncDoSpin() { osYield() }
+//go:nosplit
+func internalSyncDoSpin() { rtSyncDoSpin() }
 
 //go:linkname internalSyncNanotime internal/sync.runtime_nanotime
 func internalSyncNanotime() int64 { return osNanotime() }
@@ -77,12 +77,12 @@ func syncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname syncCanSpin sync.runtime_canSpin
-func syncCanSpin(i int) bool {
-	return i < 4 && rtAtomicLoad32(&rtMaxProcsVal) > 1 && NumCPU() > 1
-}
+//go:nosplit
+func syncCanSpin(i int) bool { return rtSyncCanSpin(i) }
 
 //go:linkname syncDoSpin sync.runtime_doSpin
-func syncDoSpin() { osYield() }
+//go:nosplit
+func syncDoSpin() { rtSyncDoSpin() }
 
 //go:linkname syncNanotime sync.runtime_nanotime
 func syncNanotime() int64 { return osNanotime() }

@@ -196,11 +196,9 @@ func rtSynctestChanBubble(ch unsafe.Pointer) *rtSynctestBubble {
 	return nil
 }
 
+//go:noinline
 //go:nosplit
-func rtSynctestCheckChan(ch unsafe.Pointer) {
-	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) == 0 {
-		return
-	}
+func rtSynctestCheckChanSlow(ch unsafe.Pointer) {
 	cb := rtSynctestChanBubble(ch)
 	if cb == nil {
 		return
@@ -212,10 +210,15 @@ func rtSynctestCheckChan(ch unsafe.Pointer) {
 }
 
 //go:nosplit
-func rtSynctestChanBlock(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
-	if rtAtomicLoadRelaxed32(&rtSynctestActive) == 0 {
-		return
+func rtSynctestCheckChan(ch unsafe.Pointer) {
+	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) != 0 {
+		rtSynctestCheckChanSlow(ch)
 	}
+}
+
+//go:noinline
+//go:nosplit
+func rtSynctestChanBlockSlow(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		return
@@ -227,11 +230,24 @@ func rtSynctestChanBlock(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
 }
 
 //go:nosplit
+func rtSynctestChanBlock(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestChanBlockSlow(ch, gp, doneFlag)
+	}
+}
+
+//go:noinline
+//go:nosplit
+func rtSynctestWakeAndReadySlow(gp *g) {
+	rtSynctestWakeG(gp)
+	rtSynctestReadyG(gp)
+}
+
+//go:nosplit
 func rtSynctestWakeAndReady(gp *g) {
 	if gp != nil {
 		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-			rtSynctestWakeG(gp)
-			rtSynctestReadyG(gp)
+			rtSynctestWakeAndReadySlow(gp)
 			return
 		}
 		goready(gp)

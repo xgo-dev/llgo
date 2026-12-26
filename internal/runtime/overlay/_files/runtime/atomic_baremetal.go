@@ -61,7 +61,13 @@ func rtAtomicXchg32(p *uint32, newVal uint32) uint32 {
 func rtAtomicLoad64(p *uint64) uint64 { return *p }
 
 //go:nosplit
+func rtAtomicLoadRelaxed64(p *uint64) uint64 { return *p }
+
+//go:nosplit
 func rtAtomicStore64(p *uint64, v uint64) { *p = v }
+
+//go:nosplit
+func rtAtomicStoreRelaxed64(p *uint64, v uint64) { *p = v }
 
 //go:nosplit
 func rtAtomicCas64(p *uint64, oldVal, newVal uint64) bool {

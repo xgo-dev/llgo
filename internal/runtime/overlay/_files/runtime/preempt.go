@@ -205,7 +205,7 @@ func rtPreemptOnStepStartWakeOrClear(mp *mState) {
 //
 //go:nosplit
 func rtPreemptAfterGC() {
-	if rtAtomicLoad64(&rtNumG) <= 1 {
+	if rtLiveGoroutines() <= 1 {
 		return
 	}
 	mp := gTLS.m
@@ -343,7 +343,9 @@ func rtPreemptSysmonTick(now int64) bool {
 			continue
 		}
 		elapsed := now - mp.preemptSinceNs
-		shouldPreempt := anyWork || (mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0)
+		shouldPreempt := anyWork ||
+			(mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 &&
+				(rtAtomicLoadRelaxed32(&rtMultiM) == 0 || !rtSched.mainG.isMainCoro))
 		if !shouldPreempt {
 			continue
 		}

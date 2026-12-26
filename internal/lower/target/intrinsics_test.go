@@ -151,7 +151,9 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		{"runtime.rtAtomicXadd32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicXchg32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicLoad64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicLoadRelaxed64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
 		{"runtime.rtAtomicStore64", nil, []ssa.ValueID{p, i64a}},
+		{"runtime.rtAtomicStoreRelaxed64", nil, []ssa.ValueID{p, i64a}},
 		{"runtime.rtAtomicCas64", []goir.TypeID{boolT}, []ssa.ValueID{p, i64a, i64b}},
 		{"runtime.rtAtomicXadd64", []goir.TypeID{u64T}, []ssa.ValueID{p, i64a}},
 		{"runtime.rtAtomicXchg64", []goir.TypeID{u64T}, []ssa.ValueID{p, i64a}},
@@ -202,11 +204,11 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		if v.Op == lir.OpAtomicStore && v.AuxInt == lir.AtomicMonotonic {
 			sawRelaxedStore = true
 		}
-		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "yield\x00") {
+		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "isb\x00") {
 			sawYield = true
 		}
 	}
-	if counts[lir.OpAtomicLoad] != 5 || counts[lir.OpAtomicStore] != 5 ||
+	if counts[lir.OpAtomicLoad] != 6 || counts[lir.OpAtomicStore] != 6 ||
 		counts[lir.OpAtomicCmpXchg] != 3 || counts[lir.OpAtomicRMW] != 5 ||
 		counts[lir.OpFence] != 1 || !sawYield || !sawSeqLoad || !sawRelaxedStore {
 		t.Fatalf("unexpected LIR atomic op counts: %+v sawYield=%v sawSeqLoad=%v sawRelaxedStore=%v", counts, sawYield, sawSeqLoad, sawRelaxedStore)
@@ -405,5 +407,104 @@ func TestLowerLinuxSigreturnPtrIntrinsic(t *testing.T) {
 		if !found {
 			t.Fatalf("%s/%s: missing expected rt_sigreturn trampoline inline asm and clobbers", tc.goos, tc.goarch)
 		}
+	}
+}
+
+func TestLowerStdAtomicIntrinsics(t *testing.T) {
+	armSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, _, lirFn, b0, em, valMap, _ := buildRuntimeIntrinsicTestEmitter(t, armSpec)
+	u32T := pkg.AddBasicType(goir.TypeUint32)
+	u64T := pkg.AddBasicType(goir.TypeUint64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	ptrGoT := pkg.AddPointerType(pkg.AddBasicType(goir.TypeUint8))
+	sigT := pkg.AddFuncType(
+		[]goir.TypeID{ptrGoT, u32T, u32T, u64T, u64T, ptrGoT, ptrGoT},
+		nil, directive.CallConvGo, false,
+	)
+	fb := pkg.NewFuncBuilder("example.atomicCaller", sigT)
+	gb0 := fb.NewBlock()
+	var paramIDs [7]ssa.ValueID
+	for i := range 7 {
+		paramIDs[i] = fb.Param(i)
+	}
+	bindParams := func(fn *lir.Func, blk ssa.BlockID, vm map[ssa.ValueID]ssa.ValueID) {
+		for i := range 7 {
+			ps := fn.Spec.Sig.Params[i]
+			vm[paramIDs[i]] = fn.AddValue(blk, lir.OpParam, ps.TypeID, int64(i), "")
+		}
+	}
+	bindParams(lirFn, b0, valMap)
+
+	mem := fb.InitMem()
+	callOp := func(sym string, res []goir.TypeID, args ...ssa.ValueID) ssa.ValueID {
+		s := pkg.AddSymbol(sym)
+		_, m2 := gb0.AddCall(mem, s, res, args...)
+		mem = m2.ID()
+		if m2.Op() == goir.OpCall {
+			return m2.ID()
+		}
+		return m2.ArgID(0)
+	}
+	p, a32, b32, a64, b64 := fb.Param(0), fb.Param(1), fb.Param(2), fb.Param(3), fb.Param(4)
+
+	calls := []struct {
+		sym  string
+		res  []goir.TypeID
+		args []ssa.ValueID
+		is64 bool
+	}{
+		{"sync/atomic.LoadInt32", []goir.TypeID{u32T}, []ssa.ValueID{p}, false},
+		{"sync/atomic.StoreInt32", nil, []ssa.ValueID{p, a32}, false},
+		{"sync/atomic.AddInt32", []goir.TypeID{u32T}, []ssa.ValueID{p, a32}, false},
+		{"sync/atomic.SwapInt32", []goir.TypeID{u32T}, []ssa.ValueID{p, a32}, false},
+		{"sync/atomic.CompareAndSwapInt32", []goir.TypeID{boolT}, []ssa.ValueID{p, a32, b32}, false},
+		{"internal/runtime/atomic.Cas", []goir.TypeID{boolT}, []ssa.ValueID{p, a32, b32}, false},
+		{"sync/atomic.AddUint64", []goir.TypeID{u64T}, []ssa.ValueID{p, a64}, true},
+		{"sync/atomic.CompareAndSwapUint64", []goir.TypeID{boolT}, []ssa.ValueID{p, a64, b64}, true},
+	}
+	ids := make([]ssa.ValueID, len(calls))
+	for i, c := range calls {
+		ids[i] = callOp(c.sym, c.res, c.args...)
+	}
+	gb0.Set(goir.Ret())
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+	fn := pkg.Func("example.atomicCaller")
+
+	for i, c := range calls {
+		if !em.TryLowerStdIntrinsic(fn.Value(ids[i]), c.sym) {
+			t.Fatalf("darwin/arm64: TryLowerStdIntrinsic(%s) = false, want true", c.sym)
+		}
+	}
+	if lirFn.Block(b0).NumValues() < len(calls) {
+		t.Fatalf("expected >= %d LIR values, got %d", len(calls), lirFn.Block(b0).NumValues())
+	}
+
+	// 32-bit targets must keep 64-bit stdlib atomics out-of-line for alignment checks.
+	spec386, err := target.Resolve("linux", "386", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, fn386, b386, em386, vm386, _ := buildRuntimeIntrinsicTestEmitter(t, spec386)
+	bindParams(fn386, b386, vm386)
+	for i, c := range calls {
+		got := em386.TryLowerStdIntrinsic(fn.Value(ids[i]), c.sym)
+		if got != !c.is64 {
+			t.Fatalf("linux/386: TryLowerStdIntrinsic(%s) = %v, want %v", c.sym, got, !c.is64)
+		}
+	}
+
+	// Wasm targets must not lower stdlib atomics to hardware ops.
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, fnWasm, bWasm, wasmEm, vmWasm, _ := buildRuntimeIntrinsicTestEmitter(t, wasmSpec)
+	bindParams(fnWasm, bWasm, vmWasm)
+	if wasmEm.TryLowerStdIntrinsic(fn.Value(ids[0]), calls[0].sym) {
+		t.Fatal("wasip1/wasm must not lower sync/atomic.LoadInt32")
 	}
 }

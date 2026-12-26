@@ -66,7 +66,15 @@ func rtAtomicLoad64(p *uint64) uint64 { return *p }
 
 //go:noinline
 //go:nosplit
+func rtAtomicLoadRelaxed64(p *uint64) uint64 { return *p }
+
+//go:noinline
+//go:nosplit
 func rtAtomicStore64(p *uint64, v uint64) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStoreRelaxed64(p *uint64, v uint64) { *p = v }
 
 //go:noinline
 //go:nosplit
@@ -179,7 +187,11 @@ func (mu *rtMutex) lock() {
 //go:noinline
 //go:nosplit
 func (mu *rtMutex) lockSlow() {
-	for spin := 0; spin < 40; spin++ {
+	spinMax := 40
+	if GOARCH == "arm64" {
+		spinMax = 8
+	}
+	for spin := 0; spin < spinMax; spin++ {
 		if rtAtomicLoadRelaxed32(&mu.state) == 0 && rtAtomicCas32(&mu.state, 0, 1) {
 			return
 		}

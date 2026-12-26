@@ -351,7 +351,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
 		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32", "runtime.rtAtomicStoreRelaxed32",
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
-		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
+		"runtime.rtAtomicLoad64", "runtime.rtAtomicLoadRelaxed64",
+		"runtime.rtAtomicStore64", "runtime.rtAtomicStoreRelaxed64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
 		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr",
 		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr", "runtime.rtAtomicFence",
@@ -420,6 +421,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume",
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepWait",
 		"runtime.rtWorkerLoop", "runtime.rtExitIdleM", "runtime.rtMainWaitFlag",
+		"runtime.rtRunMain", "runtime.rtFinishMainG",
 		"runtime.rtTimersPoll", "runtime.netpollPoll",
 		"runtime.preemptPoll",
 		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
@@ -578,7 +580,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 	allowedCurGWriters := map[string]bool{
 		"rtStepG": true, "coroswitch": true, "rtInitMainThread": true,
 		"rtCurrentG": true, "rtWorkerEntry": true, "rtSysmonEntry": true,
-		"rtAttachForeignM": true,
+		"rtRunMain": true, "rtAttachForeignM": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 	}
 	allowedCStateWriters := map[string]bool{
