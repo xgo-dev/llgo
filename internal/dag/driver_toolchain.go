@@ -84,15 +84,21 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 
 	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cleanCacheDir})
 	if err != nil {
-		// Allow an uncached clang/ld.lld fallback for host native builds and
-		// bare-metal embedded targets when llvm-config is absent (e.g. minimal
-		// environments with clang/ld.lld on PATH). Never cache degraded fallbacks
-		// so subsequent builds retry full native toolchain resolution.
+		// Allow an uncached clang/lld fallback for host native builds,
+		// bare-metal embedded targets, and Wasm targets when llvm-config is
+		// absent (e.g. minimal environments with clang/ld.lld/wasm-ld on PATH).
+		// Never cache degraded fallbacks so subsequent builds retry full
+		// native toolchain resolution.
 		isEmbedded := spec.IsBareMetal()
-		if isEmbedded || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {
+		isWasm := spec.IsWasm()
+		if isEmbedded || isWasm || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {
 			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
 				fallback := &toolchain.NativeToolchain{Clang: clang}
-				if isEmbedded || spec.IsLinux() {
+				if isWasm {
+					if lld := findFallbackLinker(clang, "wasm-ld"); lld != "" {
+						fallback.Linker = lld
+					}
+				} else if isEmbedded || spec.IsLinux() {
 					if lld := findFallbackLinker(clang, "ld.lld"); lld != "" {
 						fallback.Linker = lld
 					}
