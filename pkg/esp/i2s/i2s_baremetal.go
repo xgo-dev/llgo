@@ -92,6 +92,10 @@ type bmSlot struct {
 	gd      int  // AHB-GDMA channel pair
 	fill    int  // ring cursor: next descriptor to fill (TX) / drain (RX)
 	readOff int  // RX: drain offset inside the current descriptor
+	// Pins recorded by initStd so enable() can re-route the clock and data
+	// pads to this direction's matrix signals when a half-duplex pair
+	// hands the port over (the OUT_SEL of a pad holds only one signal).
+	mclk, bclk, ws, dout, din int32
 }
 
 var (
@@ -379,6 +383,19 @@ func bmMountRing(s int) {
 	}
 }
 
+// bmMountTXEmpty resets the TX ring for a fresh start: every descriptor is
+// CPU-owned and zero-length, so a re-enabled channel stays idle until
+// write() hands it buffers instead of replaying the previous session's
+// samples (the hardware stops at a CPU-owned descriptor, as observed after
+// a full ring drains).
+func bmMountTXEmpty(s int) {
+	for i := 0; i < bmDescNum; i++ {
+		d := &bmDesc[s][i]
+		d.Set(uintptr(unsafe.Pointer(&bmBuf[s][i][0])), bmBufBytes, 0, true, gdma.OwnCPU)
+		d.Link(uintptr(unsafe.Pointer(&bmDesc[s][(i+1)%bmDescNum])))
+	}
+}
+
 // initStd is the C.llgo_i2s_init_std replacement: slot shape, clock tree,
 // pads, DMA connect - the i2s_channel_init_std_mode sequence.
 func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
@@ -409,9 +426,10 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	if s.tx {
 		other = s.port*2 + 1
 	}
-	if bmSlots[other].used {
+	if bmSlots[other].used && (s.slave || bmSlots[other].slave) {
 		mmio.Set32(bmReg(s.port, i2sRegTxConf), i2sConfSigLoop)
 	}
+	s.mclk, s.bclk, s.ws, s.dout, s.din = mclk, bclk, ws, dout, din
 	bmRoutePins(s, mclk, bclk, ws, dout, din)
 	// DMA: static ring, peripheral trigger select, GDMA destination, RX
 	// end-of-frame count (i2s_common.c:740-812).
@@ -469,10 +487,18 @@ func enable(chan_ uintptr) int32 {
 	conf := bmConf(s.port, s.tx)
 	// Reset the channel FSM/FIFO (i2s_ll_tx_reset / _reset_fifo pulses).
 	mmio.Set32(conf, i2sConfReset|i2sConfFifoRst)
+	// The pad's OUT_SEL holds one matrix signal, so a half-duplex pair
+	// must re-route the clock/data pads to the direction being enabled.
+	bmRoutePins(s, s.mclk, s.bclk, s.ws, s.dout, s.din)
 	if s.tx {
+		bmMountTXEmpty(si)
+		s.fill = 0
 		gdma.ResetTX(s.gd)
 		gdma.StartTX(s.gd, &bmDesc[si][0])
 	} else {
+		bmMountRing(si)
+		s.fill = 0
+		s.readOff = 0
 		gdma.ResetRX(s.gd)
 		gdma.StartRX(s.gd, &bmDesc[si][0])
 	}
