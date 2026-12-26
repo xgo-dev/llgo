@@ -17,83 +17,31 @@ import (
 // coroutine suspension if the reflected callee blocks on channels/mutexes/timers.
 
 func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8) {
-	a0, a1, a2, a3 := regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2], regArgs.Ints[3]
-	a4, a5, a6, a7 := regArgs.Ints[4], regArgs.Ints[5], regArgs.Ints[6], regArgs.Ints[7]
+	var packed rtReflectPackedArgs
+	packed.maxIntRegs = 8
+	packed.maxFloatRegs = 8
+	packed.darwinARM64 = GOOS == "darwin" || GOOS == "ios"
 
-	f0 := rtReflectBitsToFloat64(regArgs.Floats[0])
-	f1 := rtReflectBitsToFloat64(regArgs.Floats[1])
-	f2 := rtReflectBitsToFloat64(regArgs.Floats[2])
-	f3 := rtReflectBitsToFloat64(regArgs.Floats[3])
-	f4 := rtReflectBitsToFloat64(regArgs.Floats[4])
-	f5 := rtReflectBitsToFloat64(regArgs.Floats[5])
-	f6 := rtReflectBitsToFloat64(regArgs.Floats[6])
-	f7 := rtReflectBitsToFloat64(regArgs.Floats[7])
-
-	hasHighInts := info.argIntWords > 8
-	if !hasHighInts {
-		for i := 8; i < len(regArgs.Ints); i++ {
-			if regArgs.Ints[i] != 0 {
-				hasHighInts = true
-				break
-			}
-		}
+	if !rtPackReflectCallArgs(info, regArgs, stackArgs, stackRetOffset, &packed) {
+		rtReflectPackARM64Fallback(regArgs, stackArgs, stackRetOffset, info, &packed)
 	}
-	hasHighFloats := info.argFloatWords > 8
-	if !hasHighFloats {
-		for i := 8; i < len(regArgs.Floats); i++ {
-			if regArgs.Floats[i] != 0 {
-				hasHighFloats = true
-				break
-			}
-		}
-	}
-	if hasHighInts && hasHighFloats {
-		rtRuntimeErrorPanic("runtime.reflectcall: simultaneous int (>8) and float (>8) register overflow unsupported")
+	if packed.overflow {
+		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16-word buffer")
 		return
 	}
 
-	var stk [16]uintptr
-	if hasHighFloats {
-		nFl := len(regArgs.Floats) - 8
-		if info.argFloatWords > 8 && info.argFloatWords-8 < nFl {
-			nFl = info.argFloatWords - 8
-		}
-		for i := 0; i < nFl; i++ {
-			stk[i] = uintptr(regArgs.Floats[8+i])
-		}
-		if stackRetOffset > 0 {
-			var tail [16]uintptr
-			rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
-			tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
-			if nFl+tailWords > len(stk) {
-				rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16-word buffer")
-				return
-			}
-			for i := 0; i < tailWords; i++ {
-				stk[nFl+i] = tail[i]
-			}
-		}
-	} else if stackRetOffset == 0 {
-		for i := 0; i < 8; i++ {
-			stk[i] = regArgs.Ints[8+i]
-		}
-	} else if hasHighInts {
-		for i := 0; i < 8; i++ {
-			stk[i] = regArgs.Ints[8+i]
-		}
-		var tail [16]uintptr
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
-		tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
-		if 8+tailWords > len(stk) {
-			rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16-word buffer")
-			return
-		}
-		for i := 0; i < tailWords; i++ {
-			stk[8+i] = tail[i]
-		}
-	} else {
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &stk)
-	}
+	a0, a1, a2, a3 := packed.ints[0], packed.ints[1], packed.ints[2], packed.ints[3]
+	a4, a5, a6, a7 := packed.ints[4], packed.ints[5], packed.ints[6], packed.ints[7]
+
+	f0 := rtReflectBitsToFloat64(packed.floats[0])
+	f1 := rtReflectBitsToFloat64(packed.floats[1])
+	f2 := rtReflectBitsToFloat64(packed.floats[2])
+	f3 := rtReflectBitsToFloat64(packed.floats[3])
+	f4 := rtReflectBitsToFloat64(packed.floats[4])
+	f5 := rtReflectBitsToFloat64(packed.floats[5])
+	f6 := rtReflectBitsToFloat64(packed.floats[6])
+	f7 := rtReflectBitsToFloat64(packed.floats[7])
+	stk := &packed.stk
 
 	switch shape {
 	case rtRetShapeSRet:
@@ -110,11 +58,13 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
-		if stackArgsSize > stackRetOffset {
-			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
-		} else {
-			for i := 0; i < len(regArgs.Ints); i++ {
-				regArgs.Ints[i] = res[i]
+		if !rtReflectUnpackSRetToGoABI(info.ftyp, unsafe.Pointer(&res[0]), unsafe.Sizeof(res), stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			if stackArgsSize > stackRetOffset {
+				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
+			} else {
+				for i := 0; i < len(regArgs.Ints); i++ {
+					regArgs.Ints[i] = res[i]
+				}
 			}
 		}
 
@@ -197,5 +147,78 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
 			}
 		}
+	}
+}
+
+func rtReflectPackARM64Fallback(regArgs *abi.RegArgs, stackArgs unsafe.Pointer, stackRetOffset uint32, info rtReflectSigInfo, dst *rtReflectPackedArgs) {
+	*dst = rtReflectPackedArgs{maxIntRegs: 8, maxFloatRegs: 8}
+	for i := 0; i < 8; i++ {
+		dst.ints[i] = regArgs.Ints[i]
+		dst.floats[i] = regArgs.Floats[i]
+	}
+	hasHighInts := info.argIntWords > 8
+	if !hasHighInts {
+		for i := 8; i < len(regArgs.Ints); i++ {
+			if regArgs.Ints[i] != 0 {
+				hasHighInts = true
+				break
+			}
+		}
+	}
+	hasHighFloats := info.argFloatWords > 8
+	if !hasHighFloats {
+		for i := 8; i < len(regArgs.Floats); i++ {
+			if regArgs.Floats[i] != 0 {
+				hasHighFloats = true
+				break
+			}
+		}
+	}
+	if hasHighInts && hasHighFloats {
+		rtRuntimeErrorPanic("runtime.reflectcall: simultaneous int (>8) and float (>8) register overflow unsupported")
+		return
+	}
+	if hasHighFloats {
+		nFl := len(regArgs.Floats) - 8
+		if info.argFloatWords > 8 && info.argFloatWords-8 < nFl {
+			nFl = info.argFloatWords - 8
+		}
+		for i := 0; i < nFl; i++ {
+			dst.stk[i] = uintptr(regArgs.Floats[8+i])
+		}
+		if stackRetOffset > 0 {
+			var tail [16]uintptr
+			rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
+			tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
+			if nFl+tailWords > len(dst.stk) {
+				dst.overflow = true
+				return
+			}
+			for i := 0; i < tailWords; i++ {
+				dst.stk[nFl+i] = tail[i]
+			}
+		}
+		return
+	}
+	if stackRetOffset == 0 {
+		for i := 0; i < 8; i++ {
+			dst.stk[i] = regArgs.Ints[8+i]
+		}
+	} else if hasHighInts {
+		for i := 0; i < 8; i++ {
+			dst.stk[i] = regArgs.Ints[8+i]
+		}
+		var tail [16]uintptr
+		rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
+		tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
+		if 8+tailWords > len(dst.stk) {
+			dst.overflow = true
+			return
+		}
+		for i := 0; i < tailWords; i++ {
+			dst.stk[8+i] = tail[i]
+		}
+	} else {
+		rtReflectLoadStackWords(stackArgs, stackRetOffset, &dst.stk)
 	}
 }
