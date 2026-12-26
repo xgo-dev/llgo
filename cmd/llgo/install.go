@@ -116,7 +116,7 @@ func runInstall(preWorkDir string, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo install: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo install: %v\n", err)
 		return 1

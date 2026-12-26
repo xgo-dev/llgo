@@ -81,6 +81,7 @@ var knownGOFlags = map[string]bool{
 	"pclntab-load":   true,
 	"debug-trace":    true,
 	"cache-dir":      true,
+	"compiler-mode":  true,
 	"gc":             true,
 	"coro":           true,
 	"scheduler":      true,

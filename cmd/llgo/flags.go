@@ -72,6 +72,7 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
+	compilerMode        compilerMode
 	dir                 string
 	output              string
 	forceRebuild        bool
@@ -243,6 +244,10 @@ func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
 }
 
 func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
+	switch fs.Name() {
+	case "build", "run", "install", "ir", "test":
+		f.compilerMode.bind(fs)
+	}
 	fs.StringVar(&f.dir, "C", "", "change to dir before running the command (must be first flag)")
 	if allowOutput {
 		fs.StringVar(&f.output, "o", "", "output file path")

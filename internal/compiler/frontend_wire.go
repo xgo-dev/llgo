@@ -32,7 +32,14 @@ func (e *Exec) CompilePackage(ctx context.Context, req *CompileRequest) (*Compil
 	if reply.Failure != "" {
 		return out, errors.New(reply.Failure)
 	}
-	if !req.ExportOnly {
+	if req.SnapshotOnly {
+		// The matching worker encoded the verified snapshot. The frame
+		// checksum covers the exact bytes that the tool will publish.
+		if len(reply.Package) == 0 {
+			return nil, fmt.Errorf("compiler: missing snapshot for %q", req.PkgPath)
+		}
+		out.Snapshot = reply.Package
+	} else if !req.ExportOnly {
 		pkg, err := goir.DecodePackage(reply.Package)
 		if err != nil {
 			return nil, err
@@ -57,6 +64,8 @@ func serveCompile(ctx context.Context, msg *frame, enc io.Writer) error {
 	}
 	if err != nil {
 		reply.Failure = err.Error()
+	} else if req.SnapshotOnly {
+		reply.Package = res.Snapshot
 	} else if res.Package != nil {
 		reply.Package, err = goir.EncodePackage(res.Package)
 		if err != nil {

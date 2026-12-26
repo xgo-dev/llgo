@@ -73,6 +73,8 @@ type toolCompileFlags struct {
 	noColumns       bool
 	showRawFilename bool
 	output          string
+	emit            string
+	compilerMode    compilerMode
 	pkgPath         string
 	includeDirs     multiStringFlag
 	localImportDir  string
@@ -151,7 +153,9 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.unlimitedErrs, "e", false, "no limit on number of errors reported")
 	fs.BoolVar(&f.noColumns, "C", false, "disable printing of columns in error messages")
 	fs.BoolVar(&f.showRawFilename, "L", false, "also show actual file names for //line positions")
-	fs.StringVar(&f.output, "o", "", "write export/object output to file")
+	fs.StringVar(&f.output, "o", "", "write L1 export data or the requested artifact to file")
+	f.compilerMode.bind(fs)
+	fs.StringVar(&f.emit, "emit", "", "export for L1 data or package for frozen GoIR. Use -p, -o and explicit -importcfg packagefiles for dependencies. No -I, -D, -complete, -L, -embedcfg, -symabis, -pack or importmap. Package output rejects //go:embed")
 	fs.StringVar(&f.pkgPath, "p", "", "set expected package import path")
 	fs.Var(&f.includeDirs, "I", "add directory to import search path")
 	fs.StringVar(&f.localImportDir, "D", "", "set relative path for local imports")
@@ -235,10 +239,13 @@ func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.W
 	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
 		fmt.Fprintln(stdout, "available tools:")
-		fmt.Fprintln(stdout, "  compile    parse, typecheck, and emit LLGo export data for Go source files")
+		fmt.Fprintln(stdout, "  compile    parse, typecheck, and emit LLGo export data or a GoIR package")
 		fmt.Fprintln(stdout, "  symbolize  symbolize raw hex PCs or stack traces using .llgo_pcln or .pclntab")
 		return 0
 	case "compile":
+		if len(args) == 2 && args[1] == "-action" {
+			return serveCompilerAction(stdin, stdout, stderr)
+		}
 		return runToolCompile(workDir, args[1:], stdout, stderr)
 	case "symbolize":
 		return runToolSymbolize(workDir, args[1:], stdin, stdout, stderr)
@@ -268,6 +275,19 @@ func runToolCompile(workDir string, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 
+	if fl.emit != "" && fl.emit != "package" && fl.emit != "export" {
+		fmt.Fprintf(stderr, "llgo tool compile: unsupported -emit=%s\n", fl.emit)
+		return 2
+	}
+	if fl.compilerMode == modeExec && fl.emit == "" {
+		fmt.Fprintln(stderr, "llgo tool compile: -compiler-mode=exec requires -emit=package or -emit=export")
+		return 2
+	}
+	if fl.emit != "" && (fl.embedcfg != "" || fl.symabis != "" || fl.pack) {
+		fmt.Fprintf(stderr, "llgo tool compile: -emit=%s does not support -embedcfg, -symabis or -pack\n", fl.emit)
+		return 2
+	}
+
 	files := fs.Args()
 	if len(files) == 0 {
 		fmt.Fprintln(stderr, "usage: llgo tool compile [options] file.go...")
@@ -294,8 +314,19 @@ func runToolCompile(workDir string, args []string, stdout, stderr io.Writer) int
 		}
 	}
 
+	client, err := fl.compilerMode.client()
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
+		return 1
+	}
+	if client != nil {
+		defer client.Close()
+	}
 	res, err := toolcompile.Compile(context.Background(), toolcompile.Options{
+		Emit:            fl.emit,
+		Compiler:        client,
 		Dir:             wd,
+		TrimPath:        fl.trimpath,
 		Files:           files,
 		PkgPath:         fl.pkgPath,
 		OutputPath:      fl.output,

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"go/ast"
+	goparser "go/parser"
 	"go/scanner"
 	"go/token"
 	gotypes "go/types"
@@ -51,9 +52,12 @@ type CompileRequest struct {
 	DepExports    map[string][]byte
 	HasAsm        bool
 	AsmGlobalDefs []string
-	ExportOnly    bool
+	ExportOnly    bool // Stop after type checking and exporting type information.
+	SnapshotOnly  bool // Return the encoded package directly for artifact publication.
+	RejectEmbed   bool // The caller cannot supply embedded assets.
 	MaxInlineCost int32
 	TrimPath      string
+	ToolChecks    *ToolCheckOptions // nil for normal builds
 
 	// These local hints never enter the wire format or replay recordings.
 	fset      *token.FileSet
@@ -153,6 +157,7 @@ type CompileOutput struct {
 	AsmGoAsmH                string
 	AsmSymAliases            map[string]string
 	HasCgoLDFlag             bool
+	ToolChecksPassed         bool // Require confirmation before publishing explicit tool outputs.
 
 	// Report compiler time separately from input preparation and transport.
 	Start                   time.Time
@@ -161,7 +166,8 @@ type CompileOutput struct {
 
 type CompileResult struct {
 	CompileOutput
-	Package *goir.Package // nil for export-only requests
+	Package  *goir.Package // nil on failure and for export-only or snapshot-only requests
+	Snapshot []byte        // Set only for snapshot-only requests
 }
 
 // CompilePackage runs stages 1 and 2. CGo rewriting is a driver step that
@@ -172,6 +178,13 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	}
 	if err := req.validate(); err != nil {
 		return nil, err
+	}
+	var checker ToolChecker
+	if req.ToolChecks != nil {
+		checker, _ = ctx.Value(toolCheckerKey{}).(ToolChecker)
+		if checker == nil {
+			return nil, fmt.Errorf("compile: requested tool checks are unavailable")
+		}
 	}
 	res := &CompileResult{}
 	res.Start = time.Now()
@@ -184,6 +197,11 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	if fset == nil {
 		fset = token.NewFileSet()
 	}
+	var parseMode goparser.Mode
+	if req.ToolChecks != nil && req.ToolChecks.UnlimitedErrs {
+		parseMode = goparser.AllErrors
+	}
+	var parseErr error
 	files := make([]*ast.File, len(req.Files))
 	dirs := make([]*directive.FileDirectives, len(req.Files))
 	for i, src := range req.Files {
@@ -197,7 +215,16 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 		if req.parseHook != nil {
 			req.parseHook(src.Name)
 		}
-		pf, err := parser.ParseFile(fset, src.Name, src.Contents(), spec.GOOS, spec.GOARCH, req.Scope)
+		pf, err := parser.ParseFileWithMode(fset, src.Name, src.Contents(), spec.GOOS, spec.GOARCH, req.Scope, parseMode)
+		if err != nil && parseMode&goparser.AllErrors != 0 {
+			// Match plain tool compile -e, including its scanner diagnostic
+			// refinements. Never type-check a collection of partial ASTs.
+			res.Diagnostics = append(res.Diagnostics, checker.ParseDiagnostics(src.Contents(), err)...)
+			if parseErr == nil {
+				parseErr = fmt.Errorf("parse %s: %w", src.Name, err)
+			}
+			continue
+		}
 		if err != nil {
 			for _, fd := range dirs[:i] {
 				res.Diagnostics = append(res.Diagnostics, fd.Diagnostics()...)
@@ -216,7 +243,25 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 		}
 		files[i], dirs[i] = pf.AST, pf.Directives
 	}
+	if parseErr != nil {
+		return res, parseErr
+	}
 
+	// An empty embed map would silently turn file contents into zero values.
+	if req.RejectEmbed {
+		for i, fd := range dirs {
+			if fd.HasKind(directive.KindGoEmbed) {
+				return res, fmt.Errorf("compile: unsupported //go:embed in %s", req.Files[i].Name)
+			}
+		}
+	}
+
+	if checker != nil {
+		if errs := checker.CheckSource(req, fset, files, dirs); len(errs) != 0 {
+			res.Diagnostics = errs
+			return res, fmt.Errorf("compile: source checks failed for %s", req.PkgPath)
+		}
+	}
 	info := newTypeInfo()
 	cfg := &types.Config{
 		Target:    &spec,
@@ -234,6 +279,13 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if checker != nil {
+		if errs := checker.CheckTypes(fset, files, tpkg, info, cfg, req.ToolChecks.Fieldtrack); len(errs) != 0 {
+			res.Diagnostics = append(res.Diagnostics, errs...)
+			return res, fmt.Errorf("compile: type checks failed for %s", req.PkgPath)
+		}
+		res.ToolChecksPassed = true
 	}
 	if changed, _, err := midway.Rewrite(fset, tpkg.GoPackage(), info, files, spec.GOARCH); err != nil {
 		return res, fmt.Errorf("midway %s: %w", req.PkgPath, err)
@@ -287,6 +339,13 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	res.HasGCRoots = lower.HasGlobalGCRoots(res.Package)
 	res.HasTypelinks = lower.HasTypelinks(res.Package)
 	res.GoIRTime = time.Since(start)
+	if req.SnapshotOnly {
+		res.Snapshot, err = goir.EncodePackage(res.Package)
+		if err != nil {
+			return nil, err
+		}
+		res.Package = nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -308,6 +367,9 @@ func newTypeInfo() *gotypes.Info {
 func (req *CompileRequest) validate() error {
 	if req == nil || req.Target == nil || req.PkgPath == "" || len(req.Files) == 0 {
 		return fmt.Errorf("compile: package path, target and files are required")
+	}
+	if req.ExportOnly && req.SnapshotOnly {
+		return fmt.Errorf("compile: cannot request both export-only and snapshot-only output")
 	}
 	return nil
 }
