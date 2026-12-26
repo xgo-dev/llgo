@@ -215,7 +215,9 @@ func bmSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 	}
 	if !stereo {
 		v |= i2sConfMono
-		v |= i2sConfChanEq // copy-mono: both slots carry the same data
+		if tx {
+			v |= i2sConfChanEq // copy-mono: both slots carry the same data
+		}
 	}
 	v &^= i2sConfBckDivMsk // bck_div programmed by the clock step
 	mmio.Write32(conf, v)
@@ -242,15 +244,11 @@ func bmSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 // full-duplex slave samples with the on-chip master's clock
 // (i2s_std_calculate_clock treats full_duplex_slave like a master); only
 // the mst_clk_sel bind is left with the master.
-func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
-	modCtlOff, modDivOff := i2sClkTxCtlOff, i2sClkTxDivOff
-	if !tx {
-		modCtlOff, modDivOff = i2sClkRxCtlOff, i2sClkRxDivOff
-	}
-	modCtl := bmClk(port, modCtlOff)
-	modDiv := bmClk(port, modDivOff)
-	// Bus clock + pad mclk gate + module clock (i2s_ll_enable_bus_clock /
-	// i2s_ll_tx_enable_clock).
+// bmClockOn turns on the port's bus clock (the register interface) and
+// the direction's module clock, and selects the XTAL source. Register
+// writes issued before the bus clock is on are dropped, so initStd calls
+// this before bmSetSlotShape - otherwise the slot config is lost.
+func bmClockOn(port int8, tx bool) {
 	ctrl0 := bmClk(port, i2sClkCtrl0Off)
 	mmio.Set32(ctrl0, i2sClkApbEn)
 	alive := i2sAliveMclkOff
@@ -258,11 +256,25 @@ func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 		alive = i2sAliveMclk1Off
 	}
 	mmio.Set32(i2sAliveBase+alive, i2sAliveMclkEn)
+	modCtl := bmClk(port, i2sClkTxCtlOff)
+	if !tx {
+		modCtl = bmClk(port, i2sClkRxCtlOff)
+	}
 	mmio.Set32(modCtl, i2sClkModEn)
 	// Source select XTAL (clk_src_sel = 0, the I2S_CLK_SRC_DEFAULT map).
 	v := mmio.Read32(modCtl)
 	v &^= i2sClkSrcMsk
 	mmio.Write32(modCtl, v)
+}
+
+func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
+	modCtlOff, modDivOff := i2sClkTxCtlOff, i2sClkTxDivOff
+	if !tx {
+		modCtlOff, modDivOff = i2sClkRxCtlOff, i2sClkRxDivOff
+	}
+	modCtl := bmClk(port, modCtlOff)
+	modDiv := bmClk(port, modDivOff)
+	bmClockOn(port, tx)
 	// mclk = rate * 256, bclk = rate * 2 * slot_bits (i2s_std.c:39-41).
 	mclkHz := uint32(rateHz) * i2sMclkMultiple
 	if !mclkDivFeasible(i2sClkSrcXTALHz, mclkHz) {
@@ -320,6 +332,15 @@ func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 // signal table in i2s_periph.c).
 func bmRoutePins(s *bmSlot, mclk, bclk, ws, dout, din int32) {
 	mclkSig, bckSig, wsSig, sdSig := bmSigs(s.port)
+	if !s.tx {
+		// RX direction uses the I_BCK/I_WS matrix signals (29/30), TX the
+		// O_BCK/O_WS ones (25/27): i2s_periph.c s_rx_bck_sig/s_rx_ws_sig.
+		if s.port == 0 {
+			bckSig, wsSig = 29, 30
+		} else {
+			bckSig, wsSig = 35, 36 // I2S1_I_BCK_PAD / I2S1_I_WS_PAD
+		}
+	}
 	out := !s.slave
 	if mclk >= 0 && out {
 		bmRouteOut(mclk, mclkSig)
@@ -373,7 +394,10 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 		return erInvalidState
 	}
 	st := stereo != 0
-	// Slot shape + clocks + pads.
+	// Slot shape + clocks + pads. The bus clock must be running before the
+	// slot registers are written: a write issued while it is gated is
+	// dropped (the readback keeps the reset defaults).
+	bmClockOn(s.port, s.tx)
 	bmSetSlotShape(s.port, s.tx, s.slave, st, bits)
 	if e := bmSetClock(s.port, s.tx, s.slave, bits, sampleRateHz); e != 0 {
 		return e
