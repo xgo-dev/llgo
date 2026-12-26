@@ -16,7 +16,7 @@ import (
 )
 
 func TestPCLNCopyCachedObjectAliasAbortsOnMissingUnit(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestPCLNCodegenDigestIgnoresPCLNLoadPolicy(t *testing.T) {
 }
 
 func TestPCLNLinkCacheHitSkipsReadingUnitFiles(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestPCLNLinkCacheHitSkipsReadingUnitFiles(t *testing.T) {
 }
 
 func TestPCLNLinkRejectsLTOAndEnsureLinuxBuildID(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
 	}
