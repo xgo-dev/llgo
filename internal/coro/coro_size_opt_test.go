@@ -275,8 +275,31 @@ func TestInitialFrameFlagsMetadata(t *testing.T) {
 			t.Errorf("%s flags=0x%x mismatch", tc.sym, flags)
 		}
 	}
-	if meta, ok := out.CoroFrameMeta("demo.DeferRet8Fn"); !ok || len(meta.ResultSlotOffsets) != 1 || meta.ResultSlotOffsets[0] < meta.HeaderBytes {
+	meta, ok := out.CoroFrameMeta("demo.DeferRet8Fn")
+	if !ok || len(meta.ResultSlotOffsets) != 1 || meta.ResultSlotOffsets[0] < meta.HeaderBytes {
 		t.Fatalf("demo.DeferRet8Fn ResultSlotOffsets=%v (ok=%v)", meta.ResultSlotOffsets, ok)
+	}
+	// Tracked named-result and defer-state pointer slots MUST NOT be eagerly
+	// zeroed in $resume's reload block so emitResumeRecoverReturn can read them
+	// after panic+recover.
+	if fRes := out.Func("demo.DeferRet8Fn$resume"); fRes.Valid() {
+		resFieldIdx := int64(4) + (meta.ResultSlotOffsets[0]-meta.HeaderBytes)/8
+		for bi := range fRes.NumBlocks() {
+			b := fRes.Block(ssa.BlockID(bi))
+			for pos := range b.NumValues() {
+				v := fRes.Value(b.ValueID(pos))
+				if v.Op() == goir.OpStore && v.NumArgs() >= 2 {
+					dst := fRes.Value(v.ArgID(0))
+					val := fRes.Value(v.ArgID(1))
+					if dst.Op() == goir.OpFieldAddr && (dst.AuxInt() == resFieldIdx || dst.AuxInt() == 4) &&
+						dst.Arg(0).Type().Elem().Name() == "demo.DeferRet8Fn$frame" &&
+						val.Op() == goir.OpConstNil {
+						t.Fatalf("demo.DeferRet8Fn$resume must not nil preserved slot field %d:\n%s",
+							dst.AuxInt(), fRes.String())
+					}
+				}
+			}
+		}
 	}
 	if total, offs := goir.MultiResultLayout(out.Func("demo.TrailingZeroRetFn").Sig()); total != 16 || len(offs) != 2 || offs[0] != 0 || offs[1] != 8 {
 		t.Fatalf("MultiResultLayout(int64, struct{}) = (%d, %v)", total, offs)

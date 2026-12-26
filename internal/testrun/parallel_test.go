@@ -44,7 +44,7 @@ func (h *fakeParallelHost) ResolveGoToolchain(build.Config) (*toolchain.GoToolch
 	return h.goTC, nil
 }
 
-func (h *fakeParallelHost) EffectiveOverlayMap(*target.Spec, *toolchain.GoToolchain, map[string][]byte) (map[string][]byte, error) {
+func (h *fakeParallelHost) EffectiveOverlayMap(*target.Spec, *toolchain.GoToolchain, build.Config) (map[string][]byte, error) {
 	return nil, nil
 }
 

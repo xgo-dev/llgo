@@ -369,3 +369,42 @@ func TestMulticoreSyncPoolDynamicGOMAXPROCSShrink(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestMulticoreChanPingPongAndNumCPU(t *testing.T) {
+	origProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(origProcs)
+
+	ncpu := runtime.NumCPU()
+	if ncpu < 1 || runtime.NumCPU() != ncpu {
+		t.Fatalf("inconsistent cached NumCPU: %d", ncpu)
+	}
+
+	const n = 20000
+	ch1 := make(chan uint64)
+	ch2 := make(chan uint64)
+	done := make(chan uint64, 1)
+	go func() {
+		var acc uint64
+		for i := 0; i < n; i++ {
+			v := <-ch1
+			acc += v
+			ch2 <- v + 1
+		}
+		done <- acc
+	}()
+	start := time.Now()
+	var sum uint64
+	for i := 0; i < n; i++ {
+		ch1 <- uint64(i + 1)
+		sum += <-ch2
+	}
+	got := sum ^ <-done
+	elapsed := time.Since(start)
+	want := (uint64(n) * (uint64(n) + 3) / 2) ^ (uint64(n) * (uint64(n) + 1) / 2)
+	if got != want {
+		t.Fatalf("ping-pong checksum mismatch: got %x want %x", got, want)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("unbuffered ping-pong regressed: %d ops took %v (> 500ms)", n, elapsed)
+	}
+}

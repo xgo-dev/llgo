@@ -671,3 +671,67 @@ func TestBuildEntryMainCGU_WasmTargetsAndCRTModes(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makePrep := func(sp *target.Spec, sum *goir.RawSummary, withOverlay bool) *preparedBuild {
+		prep := &preparedBuild{
+			spec:           sp,
+			entryPkgPath:   "main",
+			reachableOrder: []string{"main"},
+			l2ByPkg:        map[string]*l2Entry{"main": {pkgPath: "main", rawSummary: sum}},
+			facts:          ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "main"}),
+		}
+		if withOverlay {
+			prep.reachableOrder = []string{"runtime", "main"}
+			prep.l2ByPkg["runtime"] = &l2Entry{pkgPath: "runtime", hasPkgInit: true}
+			prep.goTC = &toolchain.GoToolchain{GOROOT: "/fake-goroot"}
+			prep.effectiveOverlay = map[string][]byte{
+				filepath.Join("/fake-goroot", "src", "runtime", "llgo_overlay_stdlib_hooks.go"): {},
+				filepath.Join("/fake-goroot", "src", "runtime", "llgo_overlay_sched_main.go"):   {},
+			}
+		}
+		return prep
+	}
+
+	// Concurrent stackless OS executable with runtime overlay routes main.main via runtime.rtRunMain.
+	concSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main", ReachUses: goir.ReachUses{RuntimeInit: goir.UsesConcurrency}}},
+	}
+	inits, opts := planExeEntryMain(makePrep(spec, concSum, true), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, false, false)
+	if opts.runMainSym != "runtime.rtRunMain" {
+		t.Fatalf("concurrent stackless plan runMainSym = %q, want runtime.rtRunMain", opts.runMainSym)
+	}
+	cgu, err := buildEntryMainCGUWithOpts(spec, inits, "main.main", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ir, `call void @"runtime.rtRunMain"(ptr @"main.main")`) || strings.Contains(ir, `call void @"main.main"()`) {
+		t.Fatalf("expected runtime.rtRunMain dispatch without direct main.main call:\n%s", ir)
+	}
+
+	// No runtime overlay, minimal direct-main, and Wasm builds keep runMainSym empty.
+	if _, o := planExeEntryMain(makePrep(spec, concSum, false), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, false, false); o.runMainSym != "" {
+		t.Fatalf("no-runtime-overlay plan runMainSym = %q, want empty", o.runMainSym)
+	}
+	minSum := &goir.RawSummary{PkgPath: "main", Reach: &goir.ReachSummary{InitPure: true}, Funcs: []goir.FuncSummary{{Sym: "main.main"}}}
+	if _, o := planExeEntryMain(makePrep(spec, minSum, false), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false); o.runMainSym != "" {
+		t.Fatalf("minimal direct-main runMainSym = %q, want empty", o.runMainSym)
+	}
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, o := planExeEntryMain(makePrep(wasmSpec, concSum, true), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false); o.runMainSym != "" {
+		t.Fatalf("wasm plan runMainSym = %q, want empty", o.runMainSym)
+	}
+}

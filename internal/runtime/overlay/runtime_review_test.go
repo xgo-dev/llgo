@@ -652,4 +652,43 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 	if waitingPos == 0 || casPos == 0 || waitingPos > casPos {
 		t.Fatalf("sched_loop.go:rtCommitParkedG must set gp.status = gWaiting before rtAtomicCas32 to gParkWaiting")
 	}
+
+	// 9. Mutex spin hooks must stay strictly in userspace (zero OS yield/sysconf
+	//    syscalls), rtNumCPU must read cached rtNumCPUVal, and rtSemaRelease must
+	//    use RCsc SeqCst load on nwait before skipping the bucket lock.
+	forbiddenSpinCalls := map[string]bool{
+		"osYield": true, "osNumCPU": true, "osFutexWait": true, "osFutexWake": true,
+		"darwinSysconf": true, "darwinSchedYield": true, "rawSyscall5": true,
+		"winSwitchToThread": true, "winGetSystemInfo": true,
+	}
+	for _, tc := range []struct{ file, fn string }{
+		{"stdlib_hooks.go", "internalSyncCanSpin"},
+		{"stdlib_hooks.go", "syncCanSpin"},
+		{"stdlib_hooks.go", "internalSyncDoSpin"},
+		{"stdlib_hooks.go", "syncDoSpin"},
+		{"sync_time.go", "rtSyncCanSpin"},
+		{"sync_time.go", "rtSyncDoSpin"},
+		{"sched_coro.go", "rtNumCPU"},
+	} {
+		fn := parseFunc(tc.file, tc.fn)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if ce, ok := n.(*ast.CallExpr); ok {
+				if name := callName(ce.Fun); forbiddenSpinCalls[name] {
+					t.Errorf("%s:%s must not call OS primitive %s on hot spin/NumCPU path", tc.file, tc.fn, name)
+				}
+			}
+			return true
+		})
+	}
+	semaRel := parseFunc("sync_time.go", "rtSemaRelease")
+	foundSeqNwait := false
+	ast.Inspect(semaRel.Body, func(n ast.Node) bool {
+		if ce, ok := n.(*ast.CallExpr); ok && callName(ce.Fun) == "rtAtomicLoadSeq32" {
+			foundSeqNwait = true
+		}
+		return true
+	})
+	if !foundSeqNwait {
+		t.Fatal("sync_time.go:rtSemaRelease must use rtAtomicLoadSeq32(&lst.nwait) for RCsc Dekker ordering")
+	}
 }
