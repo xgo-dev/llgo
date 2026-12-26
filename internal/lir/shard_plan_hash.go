@@ -300,7 +300,6 @@ func (s *shardHashScratch) writeFunc(f *Func, link Linkage, vis Visibility, incl
 	bh.writeStr(f.Spec.Platform.WasmImportName)
 	bh.writeStr(f.Spec.Platform.WasmExportName)
 	bh.writeStr(f.Spec.Platform.TargetFeatures)
-	bh.writeStr(f.Spec.Platform.Interrupt)
 	s.writeRemappedFuncSig(f.Spec.Sig)
 
 	if !includeBody {

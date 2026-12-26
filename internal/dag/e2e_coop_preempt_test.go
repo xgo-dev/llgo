@@ -14,6 +14,7 @@ import (
 // minimal binary (even with a loop) keeps LoopPreemptActive == false and emits
 // zero preemptCheck or sysmon references.
 func TestE2E_CoopPreemptZeroOverheadMinimalHello(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 

@@ -13,9 +13,11 @@ import (
 // and a binary importing both sync and sync/atomic (verifying zero duplicate
 // symbol conflicts).
 func TestE2E_SyncAtomicStandaloneLink(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	t.Run("sync_atomic_only", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/syncatomiconly\n\ngo 1.27\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -117,6 +119,7 @@ func main() {
 	})
 
 	t.Run("sync_and_sync_atomic_together", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/syncandatomic\n\ngo 1.27\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -198,6 +201,7 @@ func compileIRToObject(t *testing.T, clangPath, ir, label string) []byte {
 // reflect.MakeFunc/Method on native targets) to LLVM IR for all targets and
 // clang object code for native targets using the llgo ir CLI and clang.
 func TestE2E_CrossTargetCompile(t *testing.T) {
+	t.Parallel()
 	clangPath := requireClang(t)
 
 	modDirReflect := t.TempDir()
@@ -263,6 +267,7 @@ func main() {
 
 	for _, tc := range targets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			dir := modDirAtomic
 			if tc.withReflect {
 				dir = modDirReflect

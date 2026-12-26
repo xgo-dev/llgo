@@ -144,6 +144,7 @@ func (m *M) Run() int {
 }
 
 func TestDriverTestEndToEndWithMiniTestingOverlay(t *testing.T) {
+	t.Parallel()
 	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
 		t.Skip("native unix execution required")
 	}
@@ -338,6 +339,7 @@ func TestExternalExport(t *testing.T) {
 }
 
 func TestDriverTestRealGOROOTTestingBoundary(t *testing.T) {
+	t.Parallel()
 	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
 		t.Skip("native unix host required")
 	}

@@ -169,7 +169,7 @@ T0="$(date +%s)"
 echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
 (
   cd "$REPO_ROOT/test"
-  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 ./e2e/...
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 ./e2e/...
 )
 echo "==> [gate] Stage 3 passed ($(( $(date +%s) - T0 ))s)"
 echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"

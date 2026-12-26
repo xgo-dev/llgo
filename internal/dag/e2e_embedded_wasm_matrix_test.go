@@ -73,6 +73,7 @@ func mainPkgArtifact(t *testing.T, arts map[string]*dag.PackageArtifact, modPath
 // __udivdi3, interrupt handler, volatile MMIO, CRTNone) inside
 // qemu-system-riscv32 and asserts exact UART0 output.
 func TestE2E_EmbeddedWasmMatrix_QEMURISCV32(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 
 	const rv32LD = `ENTRY(_start)
@@ -286,6 +287,7 @@ func main() {
 // (mps2-an386 thumbv7em hard-float semihosting) freestanding Go firmware under
 // qemu-system-arm, and validates targets/cortex-m-qemu.json & cortex-m-mps2.json.
 func TestE2E_EmbeddedWasmMatrix_QEMUCortexM(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
 
@@ -498,6 +500,7 @@ func main() {
 
 	for _, b := range boards {
 		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
 			workDir := t.TempDir()
 			writeTestFile(t, workDir, "go.mod", "module example.com/cmfw\n\ngo 1.24\n")
 			writeTestFile(t, workDir, "main.go", cmGoSrc(b.useUART, b.wantTag))
@@ -570,6 +573,7 @@ func main() {
 // object emission, RV32IMC (-a zero atomic instructions), zero host-OS syscall
 // or //go:build linux leaks, and CRTSystem vs CRTNone linker plans.
 func TestE2E_EmbeddedWasmMatrix_ESP32C3(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
 
@@ -668,6 +672,7 @@ func main() {
 // targets/*.json families in parallel, emitting full clang objects only on a
 // representative subset of ISA families (while QEMU/ESP32 tests cover the rest).
 func TestE2E_EmbeddedWasmMatrix_AllEmbeddedPresetsIR(t *testing.T) {
+	t.Parallel()
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
 

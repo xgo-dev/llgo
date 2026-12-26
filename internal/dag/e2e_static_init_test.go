@@ -17,6 +17,7 @@ import (
 )
 
 func TestE2E_StaticCompositeGlobalsUnicodeAndGCMutation(t *testing.T) {
+	t.Parallel()
 	spec, err := target.Resolve("", "", "")
 	if err != nil {
 		t.Skipf("host target resolve failed: %v", err)
@@ -200,6 +201,7 @@ func main() {
 }
 
 func TestAsmReferencedGoFuncsRetainedOnAMD64(t *testing.T) {
+	t.Parallel()
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/asmref\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "asmdep/asmdep.go", `package asmdep
@@ -250,6 +252,7 @@ func main() {
 		{"linux", "amd64"},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec, err := target.Resolve(tc.goos, tc.goarch, "")
 			if err != nil {
 				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)

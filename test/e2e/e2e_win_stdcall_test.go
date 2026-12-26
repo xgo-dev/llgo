@@ -12,6 +12,7 @@ import (
 // //export for windows/386 (i686-pc-windows-msvc) via the llgo ir CLI and
 // verifies x86_stdcallcc LLVM IR and Clang Win32 mangled assembly.
 func TestE2E_Win32StdcallDirectiveEndToEndIRAndASM(t *testing.T) {
+	t.Parallel()
 	clangPath := requireClangAnyHost(t)
 
 	modDir := t.TempDir()
@@ -81,6 +82,7 @@ func main() {}
 // and //llgo:stdcall //export sret functions for windows/386 and windows/amd64
 // via the llgo ir CLI plus optional Clang Win32 callee-cleanup assembly checks.
 func TestE2E_WinStdcallDirectIndirectCallbackAndWin64Parity(t *testing.T) {
+	t.Parallel()
 	clangPath, err := discoverClangPath()
 	if err != nil {
 		t.Fatalf("e2e: %v", err)

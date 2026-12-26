@@ -10,6 +10,7 @@ import (
 )
 
 func TestE2E_NativeSiblingOverlayOverrideAndOverlayOnly(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 
@@ -46,6 +47,7 @@ func main() { println("OV_OK", cFromDisk(10), cOnlyOverlay(5)) }
 // propagation to C.getenv, package-level type C non-shadowing, defer C.f, and
 // warm rebuild cache hit.
 func TestE2E_CGoDirectABIAndWarmCache(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 

@@ -484,6 +484,7 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 	if dc == nil || e == nil {
 		return
 	}
+	asmSigs, asmGoAsmH, asmSymAliases := e.asmMetaSnapshot()
 	raw, err := json.Marshal(diskL2Index{
 		Version:       diskFrontendCacheVersion,
 		SummaryDigest: e.summaryDigest,
@@ -494,9 +495,9 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 		GoVersion:     e.goVersion,
 		CgoMeta:       toDiskCgoMeta(e.cgoMeta),
 		HasAsm:        e.hasAsm,
-		AsmSigs:       e.asmSigsSnapshot(),
-		AsmGoAsmH:     e.asmGoAsmH,
-		AsmSymAliases: e.asmSymAliases,
+		AsmSigs:       asmSigs,
+		AsmGoAsmH:     asmGoAsmH,
+		AsmSymAliases: asmSymAliases,
 	})
 	if err != nil {
 		return

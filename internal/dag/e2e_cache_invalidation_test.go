@@ -40,6 +40,7 @@ func buildStaticCArchive(t *testing.T, clangPath, workDir, archivePath string, v
 // -Wl,--whole-archive (Linux) and -L<dir> -l<name> forms, while leaving the
 // archive unchanged still hits the L4 link cache.
 func TestRegression_L4LinkCacheExternalStaticArchive(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX static archive test runs on darwin/linux")
 	}
@@ -169,6 +170,7 @@ func main() {
 // assembly (.s), executes it natively, and verifies that the warm rebuild hits
 // the pre-assembled Plan9Asm cache (StageDurations.Plan9Asm == 0).
 func TestE2E_Plan9Asm_NativeRunAndCache(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
 		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)

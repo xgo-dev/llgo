@@ -112,6 +112,7 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 // shadow-stack pushes, TLS lookups, or nil/bounds checks across 64-bit, 32-bit,
 // and Wasm targets.
 func TestGCNoSplitSuppressesRecursiveHooks(t *testing.T) {
+	t.Parallel()
 	checkedFuncs := []string{
 		"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcAllocObject",
 		"runtime.gcAllocSmall", "runtime.gcAllocLarge", "runtime.gcFindSpan",
@@ -133,6 +134,7 @@ func TestGCNoSplitSuppressesRecursiveHooks(t *testing.T) {
 		{"wasip1", "wasm"},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			cgu := compileRuntimeOverlayCGU(t, resolveSpec(t, tc.goos, tc.goarch))
 			for _, fnSym := range checkedFuncs {
 				fn := cgu.Func(fnSym)
@@ -384,6 +386,7 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 // dependencies and emit duplicate-free LLVM IR with target-specific hooks across
 // desktop OS/arch targets.
 func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
+	t.Parallel()
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("runtime.GOROOT() is empty")
@@ -398,7 +401,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
-	defer be.Close()
+	t.Cleanup(func() { _ = be.Close() })
 
 	targets := []struct {
 		goos, goarch string
@@ -439,6 +442,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 
 	for _, tc := range targets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			ov, err := overlay.BuildOverlayMap(overlay.Config{
 				Target:       spec,
@@ -597,11 +601,12 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 // non-freestanding windows/amd64 runtime overlays compile to real COFF objects
 // via host clang on any host OS.
 func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
+	t.Parallel()
 	be, err := llvm.New(llvm.Config{})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
-	defer be.Close()
+	t.Cleanup(func() { _ = be.Close() })
 	if be.ClangPath() == "" {
 		t.Skip("clang not available; skipping Windows COFF object codegen check")
 	}
@@ -609,6 +614,7 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 	spec := resolveSpec(t, "windows", "amd64")
 
 	t.Run("freestanding", func(t *testing.T) {
+		t.Parallel()
 		cgu := compileRuntimeOverlayCGU(t, spec)
 		out, err := be.CompileCGU(cgu, backend.Options{
 			Target: spec, OptLevel: backend.OptO2, EmitIR: true, EmitObject: true,
@@ -628,6 +634,7 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 	})
 
 	t.Run("non_freestanding", func(t *testing.T) {
+		t.Parallel()
 		cgu := compileFullRuntimePipeline(t, spec, backend.OptO2).cgu
 		filtered := make([]*lir.Func, 0, len(cgu.Funcs))
 		for _, fn := range cgu.Funcs {

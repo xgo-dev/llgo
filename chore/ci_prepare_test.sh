@@ -157,6 +157,201 @@ for p in paths:
         data = yaml.safe_load(fh)
     assert isinstance(data, dict), f"{p} did not parse to a YAML mapping"
     print(f"PASS [yaml]: {os.path.relpath(p, root)}")
+ci_path = os.path.join(root, ".github/workflows/ci.yml")
+with open(ci_path, "r", encoding="utf-8") as fh:
+    ci_data = yaml.safe_load(fh)
+on_cfg = ci_data.get("on", ci_data.get(True, {}))
+pr_types = set((on_cfg.get("pull_request") or {}).get("types") or [])
+want_pr_types = {"opened", "synchronize", "reopened", "ready_for_review"}
+assert want_pr_types.issubset(pr_types), f"pull_request.types={sorted(pr_types)} missing {sorted(want_pr_types - pr_types)}"
+print(f"PASS [ci.yml pull_request.types]: {sorted(pr_types)}")
+
+jobs = ci_data.get("jobs", {})
+gate_needs = set(jobs.get("ci-gate", {}).get("needs", []))
+expected_needs = set(jobs.keys()) - {"ci-gate"}
+assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
+print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
+
+macos_if = str(jobs.get("macos", {}).get("if", ""))
+assert "github.event.pull_request.draft" in macos_if and "github.event_name != 'pull_request'" in macos_if, (
+    f"macos.if must skip Draft PRs while running on ready PRs and pushes: {macos_if!r}"
+)
+print(f"PASS [macos.if]: {macos_if}")
+
+formal_steps = jobs.get("formal-models", {}).get("steps", [])
+formal_run = "\n".join(str(s.get("run", "")) for s in formal_steps)
+assert "|| STATUS=$?" in formal_run, "formal-models must capture go test exit status before printing $OUT"
+print_pos = formal_run.find('printf \'%s\\n\' "$OUT"')
+exit_pos = formal_run.find('exit "$STATUS"')
+assert print_pos != -1 and exit_pos != -1 and print_pos < exit_pos, (
+    "formal-models must print $OUT before exiting on non-zero $STATUS"
+)
+print("PASS [formal-models]: prints failure output before exiting")
+
+import subprocess
+gate_run = str(jobs["ci-gate"]["steps"][0]["run"])
+gate_cases = [
+    ("draft_pr_macos_skipped_pass", 0, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_macos_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "failure", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_linux_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("ready_pr_macos_skipped_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("ready_pr_all_success_pass", 0, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("push_dev_macos_skipped_fail", 1, {
+        "EVENT_NAME": "push", "PR_DRAFT": "",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("push_dev_all_success_pass", 0, {
+        "EVENT_NAME": "push", "PR_DRAFT": "",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
+        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("doc_only_pr_all_skipped_pass", 0, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
+        "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "skipped",
+        "FORMAL_RESULT": "skipped", "LEAN4_RESULT": "skipped",
+    }),
+]
+for name, want_rc, env_overrides in gate_cases:
+    env = os.environ.copy()
+    env.update(env_overrides)
+    proc = subprocess.run(["bash", "-c", gate_run], env=env, capture_output=True, text=True)
+    assert proc.returncode == want_rc, f"ci-gate [{name}]: rc={proc.returncode} want={want_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    print(f"PASS [ci-gate {name}]: rc={proc.returncode}")
+
+macos_run = "\n".join(str(s.get("run", "")) for s in jobs["macos"]["steps"])
+filter_end = macos_run.find("go test ")
+assert filter_end != -1, "macos step missing go test invocation"
+mock_pkgs = [
+    "github.com/xgo-dev/llgo/build",
+    "github.com/xgo-dev/llgo/cmd/llgo",
+    "github.com/xgo-dev/llgo/dev/scratch",
+    "github.com/xgo-dev/llgo/diag",
+    "github.com/xgo-dev/llgo/directive",
+    "github.com/xgo-dev/llgo/internal",
+    "github.com/xgo-dev/llgo/internal/backend/llvm",
+    "github.com/xgo-dev/llgo/internal/bincodec",
+    "github.com/xgo-dev/llgo/internal/bitvec",
+    "github.com/xgo-dev/llgo/internal/cgo",
+    "github.com/xgo-dev/llgo/internal/coro",
+    "github.com/xgo-dev/llgo/internal/dag",
+    "github.com/xgo-dev/llgo/internal/diskcache",
+    "github.com/xgo-dev/llgo/internal/futurepkg",
+    "github.com/xgo-dev/llgo/internal/goir",
+    "github.com/xgo-dev/llgo/internal/ipa",
+    "github.com/xgo-dev/llgo/internal/linker",
+    "github.com/xgo-dev/llgo/internal/lir",
+    "github.com/xgo-dev/llgo/internal/lower",
+    "github.com/xgo-dev/llgo/internal/lower/liveness",
+    "github.com/xgo-dev/llgo/internal/objpcln",
+    "github.com/xgo-dev/llgo/internal/opt",
+    "github.com/xgo-dev/llgo/internal/opt/escape",
+    "github.com/xgo-dev/llgo/internal/parser",
+    "github.com/xgo-dev/llgo/internal/plan9asm",
+    "github.com/xgo-dev/llgo/internal/rtcontract",
+    "github.com/xgo-dev/llgo/internal/runtime/gc",
+    "github.com/xgo-dev/llgo/internal/runtime/overlay",
+    "github.com/xgo-dev/llgo/internal/specialize",
+    "github.com/xgo-dev/llgo/internal/ssa",
+    "github.com/xgo-dev/llgo/internal/testrun",
+    "github.com/xgo-dev/llgo/internal/toolcompile",
+    "github.com/xgo-dev/llgo/packages",
+    "github.com/xgo-dev/llgo/target",
+    "github.com/xgo-dev/llgo/toolchain",
+    "github.com/xgo-dev/llgo/types",
+]
+src_expr = "<(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')"
+assert src_expr in macos_run[:filter_end], "macos filter missing go list source"
+filter_script = (
+    macos_run[:filter_end].replace(
+        src_expr,
+        "<(printf '%s\\n' \"$MOCK_PKGS\" | grep -v '^github.com/xgo-dev/llgo/dev/')",
+    )
+    + '\nprintf "%s\\n" "${PKGS[@]}"\n'
+)
+env = os.environ.copy()
+env["MOCK_PKGS"] = "\n".join(mock_pkgs)
+proc = subprocess.run(["bash", "-c", filter_script], env=env, capture_output=True, text=True, check=True)
+selected = set(line.strip() for line in proc.stdout.splitlines() if line.strip())
+for must_include in [
+    "github.com/xgo-dev/llgo/build",
+    "github.com/xgo-dev/llgo/cmd/llgo",
+    "github.com/xgo-dev/llgo/internal",
+    "github.com/xgo-dev/llgo/internal/backend/llvm",
+    "github.com/xgo-dev/llgo/internal/cgo",
+    "github.com/xgo-dev/llgo/internal/dag",
+    "github.com/xgo-dev/llgo/internal/diskcache",
+    "github.com/xgo-dev/llgo/internal/futurepkg",
+    "github.com/xgo-dev/llgo/internal/linker",
+    "github.com/xgo-dev/llgo/internal/objpcln",
+    "github.com/xgo-dev/llgo/internal/rtcontract",
+    "github.com/xgo-dev/llgo/internal/runtime/gc",
+    "github.com/xgo-dev/llgo/internal/runtime/overlay",
+    "github.com/xgo-dev/llgo/internal/testrun",
+    "github.com/xgo-dev/llgo/internal/toolcompile",
+    "github.com/xgo-dev/llgo/packages",
+    "github.com/xgo-dev/llgo/target",
+    "github.com/xgo-dev/llgo/toolchain",
+]:
+    assert must_include in selected, f"macos package filter dropped required package {must_include}"
+for must_exclude in [
+    "github.com/xgo-dev/llgo/dev/scratch",
+    "github.com/xgo-dev/llgo/diag",
+    "github.com/xgo-dev/llgo/directive",
+    "github.com/xgo-dev/llgo/types",
+    "github.com/xgo-dev/llgo/internal/bincodec",
+    "github.com/xgo-dev/llgo/internal/bitvec",
+    "github.com/xgo-dev/llgo/internal/coro",
+    "github.com/xgo-dev/llgo/internal/goir",
+    "github.com/xgo-dev/llgo/internal/ipa",
+    "github.com/xgo-dev/llgo/internal/lir",
+    "github.com/xgo-dev/llgo/internal/lower",
+    "github.com/xgo-dev/llgo/internal/lower/liveness",
+    "github.com/xgo-dev/llgo/internal/opt",
+    "github.com/xgo-dev/llgo/internal/opt/escape",
+    "github.com/xgo-dev/llgo/internal/parser",
+    "github.com/xgo-dev/llgo/internal/plan9asm",
+    "github.com/xgo-dev/llgo/internal/specialize",
+    "github.com/xgo-dev/llgo/internal/ssa",
+]:
+    assert must_exclude not in selected, f"macos package filter failed to exclude pure-Go package {must_exclude}"
+print(f"PASS [macos pkg filter]: selected={len(selected)} packages (safe-by-default verified)")
 PYEOF
 fi
 
