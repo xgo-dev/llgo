@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"weak"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -47,10 +46,17 @@ type runtimeOverlayCGUEntry struct {
 	err  error
 }
 
+const runtimeOverlayCGUCacheMax = 2
+
+type runtimeOverlayCGUCached struct {
+	key string
+	cgu *lir.CGU
+}
+
 var (
 	runtimeOverlayCGUMu       sync.Mutex
 	runtimeOverlayCGUInflight = make(map[string]*runtimeOverlayCGUEntry)
-	runtimeOverlayCGUCache    = make(map[string]weak.Pointer[lir.CGU])
+	runtimeOverlayCGULRU      []runtimeOverlayCGUCached // MRU at tail, capped at runtimeOverlayCGUCacheMax
 )
 
 func runtimeOverlayCacheKey(spec *target.Spec) string {
@@ -63,32 +69,30 @@ func runtimeOverlayCacheKey(spec *target.Spec) string {
 		spec.CPU, spec.Features, strings.Join(tags, ","))
 }
 
-// compileRuntimeOverlayCGU compiles and weakly caches the freestanding runtime
-// overlay CGU keyed on the target config fields (avoiding repeated
-// overlay.Resolve hashing on cache hits while letting GC reclaim idle CGUs
-// under memory pressure). Concurrent callers for the same key share one
-// in-flight build. Callers MUST treat the returned *lir.CGU as shared read-only
-// state and must not mutate it.
+// compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
+// CGU in a bounded 2-entry strong LRU cache keyed on target config fields (so
+// reuse is deterministic across sequential and parallel tests while memory
+// stays bounded under GOMEMLIMIT). Concurrent callers for the same key share
+// one in-flight build. Callers MUST treat the returned *lir.CGU as shared
+// read-only state and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
 	cacheKey := runtimeOverlayCacheKey(spec)
 
 	runtimeOverlayCGUMu.Lock()
-	if wp, ok := runtimeOverlayCGUCache[cacheKey]; ok {
-		if cgu := wp.Value(); cgu != nil {
-			runtimeOverlayCGUMu.Unlock()
-			return cgu
+	if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
+		item := runtimeOverlayCGULRU[i]
+		if i != len(runtimeOverlayCGULRU)-1 {
+			runtimeOverlayCGULRU = append(slices.Delete(runtimeOverlayCGULRU, i, i+1), item)
 		}
-		delete(runtimeOverlayCGUCache, cacheKey)
+		runtimeOverlayCGUMu.Unlock()
+		return item.cgu
 	}
 	if ent, ok := runtimeOverlayCGUInflight[cacheKey]; ok {
 		runtimeOverlayCGUMu.Unlock()
 		<-ent.done
 		if ent.err != nil {
 			t.Fatalf("%v", ent.err)
-		}
-		if ent.cgu == nil {
-			t.Fatalf("compileRuntimeOverlayCGU: concurrent build aborted for %s", cacheKey)
 		}
 		return ent.cgu
 	}
@@ -106,7 +110,12 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 		runtimeOverlayCGUMu.Lock()
 		delete(runtimeOverlayCGUInflight, cacheKey)
 		if cerr == nil && cgu != nil {
-			runtimeOverlayCGUCache[cacheKey] = weak.Make(cgu)
+			if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
+				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, i, i+1)
+			} else if len(runtimeOverlayCGULRU) >= runtimeOverlayCGUCacheMax {
+				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, 0, 1)
+			}
+			runtimeOverlayCGULRU = append(runtimeOverlayCGULRU, runtimeOverlayCGUCached{key: cacheKey, cgu: cgu})
 		}
 		runtimeOverlayCGUMu.Unlock()
 		close(ent.done)

@@ -22,7 +22,7 @@ func configureCompileAsmProc(cmd *exec.Cmd) {
 		// reaped-PID guard catches an already-reaped child without racing on
 		// cmd.ProcessState; a tiny window remains before the negative-PGID kill.
 		if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
+			if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
 				return os.ErrProcessDone
 			}
 			return err

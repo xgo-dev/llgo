@@ -524,13 +524,13 @@ func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 
 func clangAsmTimeoutContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
-	const defaultTimeout = 3 * time.Minute
-	const headroom = 15 * time.Second
+	const defaultTimeout, headroom = 3 * time.Minute, 15 * time.Second
 	if dl, ok := t.Deadline(); ok {
-		if rem := time.Until(dl) - headroom; rem > 0 {
-			return context.WithTimeout(t.Context(), rem)
+		rem := time.Until(dl) - headroom
+		if rem <= 0 {
+			t.Fatalf("insufficient test deadline headroom (%v left) to run clang -O2 -S", time.Until(dl))
 		}
-		return context.WithDeadline(t.Context(), dl)
+		return context.WithTimeout(t.Context(), min(rem, defaultTimeout))
 	}
 	return context.WithTimeout(t.Context(), defaultTimeout)
 }
