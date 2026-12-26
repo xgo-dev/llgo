@@ -303,12 +303,28 @@ void llgo_rf_snapshot(void) {
 }
 
 int32_t espradio_s31_wifi_init(void) {
+    {
+        /* S31 reset cause: LP_AONCLKRST_HPCORE0_RESET_CAUSE_REG (0x20701030)
+         * bits [6:1] hold soc_reset_reason_t from the reset that started
+         * this boot (0x01 power-on, 0x07/0x08 MWDT, 0x09/0x0d/0x10 RWDT,
+         * 0x0f brown-out, 0x1a CPU lockup, 0x03 software...). */
+        extern int ets_printf(const char *, ...);
+        uint32_t rc = *(volatile uint32_t *)(uintptr_t)0x20701030u;
+        ets_printf("[rstcause] raw=%08x cause=0x%02x\n", (unsigned)rc,
+                   (unsigned)((rc >> 1) & 0x3fu));
+    }
     printf("s31-wifi: init enter\n");
     llgo_rf_snapshot();
     /* Bring up BBPLL, modem clocks, ICG=0xF, CLIC interrupts, and coex once. */
     llgo_osal_wifi_clock_enable();
     printf("s31-wifi: clocks on\n");
     llgo_osal_intr_init();
+    /* The blob's ic_set_interrupt_handler does the WiFi routing itself:
+     * it calls _set_intr for source 122 (MODEM_WIFI_PWR) and 120
+     * (MODEM_WIFI_MAC) onto CPU line 1, then _set_isr(1, ...) and
+     * _ints_on(2) (verified in its disassembly: li a1,0x7a / 0x78).
+     * Do not route anything else onto line 1: 112 and 114 are
+     * MSPI_PSRAM / PCNT0 on the S31 interrupt map. */
     if (!s_coex_ready) {
         (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
         (void)coex_pre_init();
@@ -667,6 +683,30 @@ extern void llgo_txchain_report(void);
 extern void llgo_authpath_report(void);
 extern int32_t llgo_code_dump(uint32_t addr, uint32_t words);
 
+static void s31_eb_dump(const char *tag, volatile uint32_t *e) {
+    ets_printf("[ebdump] %s eb=%08x\n", tag, (unsigned)(uintptr_t)e);
+    for (uint32_t w = 0; w < 96u; w += 4u) {
+        ets_printf("[ebd+%02u] %08x %08x %08x %08x\n", (unsigned)(w * 4u),
+                   (unsigned)e[w], (unsigned)e[w + 1u], (unsigned)e[w + 2u],
+                   (unsigned)e[w + 3u]);
+    }
+}
+
+static void s31_macstat_dump(const char *tag) {
+    static const uint32_t offs[24] = {
+        0x20, 0x24, 0x28, 0x2c, 0x80, 0x84, 0x88, 0x8c,
+        0xa0, 0xa4, 0xa8, 0xac, 0xc0, 0xc4, 0xc8, 0xcc,
+        0xd0, 0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8, 0xec};
+    ets_printf("[mstat] %s\n", tag);
+    for (uint32_t i = 0; i < 24u; i += 4u) {
+        ets_printf("[mstat] %02x:%08x %02x:%08x %02x:%08x %02x:%08x\n",
+                   (unsigned)offs[i], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i]),
+                   (unsigned)offs[i+1u], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i+1u]),
+                   (unsigned)offs[i+2u], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i+2u]),
+                   (unsigned)offs[i+3u], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i+3u]));
+    }
+}
+
 int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     extern uint8_t g_ic[];
     uint32_t node = *(volatile uint32_t *)(uintptr_t)(g_ic + 16u);
@@ -708,6 +748,44 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     s_bss_snap[slot][171] = (uint8_t)channel;
     s_bss_snap[slot][172] = 0u;
     if (s_bss_snap_used < BSS_SNAP_SLOTS) s_bss_snap_used++;
+    /* The scan record is a different struct from the cnx bss the
+     * connect path consumes. On the normal path scan_parse_beacon ->
+     * cnx_update_bss_more -> ieee80211_setup_rates fills the cnx rates
+     * list at +0x73 (count) / +0x74 (values); that never runs for this
+     * snapshot (probe: rec73=0 on every record). With the count at 0,
+     * ieee80211_add_rates writes nothing and the assoc request the blob
+     * builds carries no Supported Rates IE at all. Fill the 802.11b/g
+     * set the AP advertises so the assoc frame is a valid request. */
+    {
+        static const uint8_t rates8[8] = {0x82, 0x84, 0x8b, 0x96,
+                                          0x0c, 0x12, 0x18, 0x24};
+        s_bss_snap[slot][0x73] = 8u;
+        for (uint32_t i = 0; i < 8u; i++) {
+            s_bss_snap[slot][0x74 + i] = rates8[i];
+        }
+    }
+    {
+        volatile uint8_t *rr = (volatile uint8_t *)(uintptr_t)found;
+        ets_printf("[rates] rec73=%u rec70=%02x%02x%02x%02x snap73=%u\n",
+                   (unsigned)rr[0x73], rr[0x70], rr[0x71], rr[0x72], rr[0x74],
+                   (unsigned)s_bss_snap[slot][0x73]);
+        ets_printf("[rates] rec70w:");
+        for (uint32_t i = 0x70u; i < 0x84u; i++) ets_printf(" %02x", rr[i]);
+        ets_printf("\n");
+        {
+            /* ieee80211_setup_rates copies from the node's list at
+             * +0x155 (count) / +0x156 (rates) - probe it to tell an
+             * empty source table from a never-called setup. */
+            uint32_t nd = *(volatile uint32_t *)(uintptr_t)found;
+            if (bss_addr_ok(nd)) {
+                volatile uint8_t *nb = (volatile uint8_t *)(uintptr_t)nd;
+                ets_printf("[nodert] node=%08x cnt155=%u r156:",
+                           (unsigned)nd, (unsigned)nb[0x155]);
+                for (uint32_t i = 0; i < 8u; i++) ets_printf(" %02x", nb[0x156 + i]);
+                ets_printf("\n");
+            }
+        }
+    }
     ets_printf("[bsscap] snap slot=%u from=%08x size=256 w0=%08x->%08x ch=%d rssi=%d\n",
                (unsigned)slot, (unsigned)found,
                (unsigned)old0, (unsigned)node, (int)channel,
@@ -753,10 +831,275 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     extern void cnx_csa_fn_process(void);
     extern uint8_t g_cnxMgr[];
     volatile uint32_t *anchor = (volatile uint32_t *)(g_cnxMgr + 0x1490u);
-    *anchor = (uint32_t)(uintptr_t)s_bss_snap[slot];
+    /* Build a real cnx bss slot: cnx_bss_alloc picks a g_cnxMgr slot
+     * (stride 0x510) and cnx_bss_init zeroes it, stores the node at [0]
+     * and initialises the rate table. Then fill what the
+     * scan_parse_beacon conversion would set, from the scan record:
+     *   +0x4   bssid (cnx_update_bss does memcpy(bss+4, frame+0x10, 6))
+     *   +0x18  ssid bytes, +0x28 u16 ssid length (cnx_update_bss_more)
+     *   +0x73  rate count +0x74 rates (ieee80211_setup_rates)
+     *   +0xab  channel, +0xac = 0
+     * cnx_update_bss_more itself is NOT replayed: it expects the parsed
+     * beacon struct (IE pointers at 0x1c/0x34/0x3c/0xa0/0xbc/0xc0), not
+     * the 256B scan record - calling it with the record crashes at
+     * memcpy(bss+0x18, rec[0x1c]=0, 8) in ROM memcpy.
+     * What matters: cnx_bss_init leaves +0xc (flags) at 0, where bit0 is
+     * the PTK-initialised flag (set by esp_wifi_wpa_ptk_init_done_internal,
+     * cleared by cnx_sta_leave/cnx_node_leave). On the raw snapshot that
+     * offset holds SSID text ("-pow"), so bit0 was accidentally 1 and
+     * cnx_auth_done always took its already-connected early return. */
+    uint32_t cbss = 0;
+    {
+        extern uint32_t cnx_bss_alloc(const void *bssid, int32_t a1, uint32_t a2);
+        extern void cnx_bss_init(uint32_t bss, uint32_t arg);
+        static const uint8_t rates8[8] = {0x82, 0x84, 0x8b, 0x96,
+                                          0x0c, 0x12, 0x18, 0x24};
+        uint32_t auth = (uint32_t)*(volatile uint8_t *)(uintptr_t)(found + 0x98u);
+        cbss = cnx_bss_alloc((const void *)(uintptr_t)(found + 4u), 0, auth);
+        ets_printf("[cnxr] bss=%08x\n", (unsigned)cbss);
+        if (cbss >= 0x2f000000u && cbss < 0x2f080000u) {
+            volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)cbss;
+            volatile uint8_t *r = (volatile uint8_t *)(uintptr_t)found;
+            cnx_bss_init(cbss, node);
+            for (uint32_t i = 0; i < 6u; i++) b[4u + i] = r[4u + i];
+            for (uint32_t i = 0; i < 8u; i++) b[0x18u + i] = r[0xau + i];
+            b[0x28] = r[0x2au];
+            b[0x29] = 0u;
+            b[0x73] = 8u;
+            for (uint32_t i = 0; i < 8u; i++) b[0x74u + i] = rates8[i];
+            b[0xab] = (uint8_t)channel;
+            b[0xac] = 0u;
+            ets_printf("[cnxr] init+fill ok +0=%08x +4=%08x +0xc=%08x +0x28=%u +0x73=%u ch=%u\n",
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)cbss,
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 4u),
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 0xcu),
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(cbss + 0x28u),
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(cbss + 0x73u),
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(cbss + 0xabu));
+            {
+                /* RSN IE source for the assoc request: the construct
+                 * reads the STA profile RSN pointer at g_ic+52 when
+                 * esp_wifi_sta_prof_is_wpa_internal() is true and
+                 * g_ic+64 is null (40146b1a..40146b4c). Probe those and
+                 * the raw 256B scan record for the RSN IE bytes. */
+                extern int32_t esp_wifi_sta_prof_is_wpa_internal(void);
+                uint32_t rsn52 = *(volatile uint32_t *)(uintptr_t)(g_ic + 52u);
+                uint32_t x64 = *(volatile uint32_t *)(uintptr_t)(g_ic + 64u);
+                int32_t iswpa = esp_wifi_sta_prof_is_wpa_internal();
+                ets_printf("[rsnp] iswpa=%d rsn52=%08x x64=%08x\n",
+                           (int)iswpa, (unsigned)rsn52, (unsigned)x64);
+                if (rsn52 >= 0x2f000000u && rsn52 < 0x2f080000u) {
+                    volatile uint8_t *rb = (volatile uint8_t *)(uintptr_t)rsn52;
+                    ets_printf("[rsnp] ie:");
+                    for (int i = 0; i < 24; i++)
+                        ets_printf(" %02x", (unsigned)rb[i]);
+                    ets_printf("\n");
+                }
+                {
+                    volatile uint8_t *r2 = (volatile uint8_t *)(uintptr_t)found;
+                    ets_printf("[rec256]");
+                    for (int i = 0; i < 256; i++)
+                        ets_printf(" %02x", (unsigned)r2[i]);
+                    ets_printf("\n");
+                }
+            }
+        }
+    }
+    *anchor = (cbss >= 0x2f000000u && cbss < 0x2f080000u)
+                  ? cbss
+                  : (uint32_t)(uintptr_t)s_bss_snap[slot];
     llgo_txchain_report();
     llgo_authpath_report();
+    ets_printf("[icx] pre 208=%u 209=%u\n",
+               (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
     cnx_csa_fn_process();
+    ets_printf("[icx] post 208=%u 209=%u\n",
+               (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
+    if ((uint8_t)g_ic[0x208] == 0u && (uint8_t)g_ic[0x209] == 0u) {
+        /* scan_reset_cipher_and_akm() seeds this word to 0x0101 on the
+         * normal scan-parse path; DirectConnect skips that path, so the
+         * bytes stay 0 and the assoc->run gate
+         * ((ic[0x208]-1)&0xff <= 1) in ieee80211_sta_new_state refuses
+         * cnx_auth_done (the only poster of WIFI_EVENT_STA_CONNECTED). */
+        g_ic[0x208] = 1u;
+        g_ic[0x209] = 1u;
+        ets_printf("[icx] set 208=1 209=1\n");
+    }
+    {
+        /* WPA2 assoc: the assoc-request constructor (ieee80211_assoc_req_construct,
+         * 40146b1a) adds the RSN IE only when esp_wifi_sta_prof_is_wpa_internal()
+         * is true (g_ic[0x209] in {2,3,6}) and the STA profile RSN pointer at
+         * g_ic+52 is non-null (with g_ic+64 null). DirectConnect skips
+         * scan_profile_check, which is what fills those, so h rejected the
+         * assoc request with status 13 (invalid IE). Supply h's beacon RSN IE
+         * (30 14 01 00 00 0f ac 04 01 00 00 0f ac 04 01 00 00 0f ac 02 00 00);
+         * the constructor copies from ptr+2 using the length byte at ptr+3. */
+        static const uint8_t s_rsn_h[] = {
+            0x16, 0x00,
+            0x30, 0x14,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+            0x00, 0x00
+        };
+        /* Authmode enum here is 1-based (string table at 0x4005bcb0:
+         * 3=WPA-PSK, 4=WPA2-PSK, 5=WPA/WPA2-PSK). Cipher enum:
+         * 4=CCMP. Set WPA2-PSK + CCMP to match h's RSN IE. */
+        /* 0x209 must be 2/3/6 for esp_wifi_sta_prof_is_wpa_internal()
+         * (which gates the RSN IE copy into the assoc request); 4 fails
+         * that check and h rejects the assoc with status 13. */
+        g_ic[0x209] = 3u;
+        /* Cipher fields copied into the cnx bss/security struct
+         * (cnx_update_bss_more: bss+672 <- g_ic+524, bss+676 <- g_ic+528):
+         * pairwise/group = CCMP (4). */
+        /* arg map from the "security:" log: pairwise=bss+522 <- g_ic+0x20a,
+         * group=bss+524 <- g_ic+0x20c, pmf=u16@bss+528 <- u16@g_ic+528.
+         * So pairwise cipher goes in 0x20a, group in 0x20c; leave pmf 0. */
+        g_ic[0x20a] = 3u;
+        g_ic[0x20c] = 3u;
+        {
+            /* __wpa_send_eapol picks the EAPOL-Key descriptor type from
+             * wpa_sm+468: 2 -> RSN (0x02), else WPA (0xfe). The only
+             * writer is wpa_validate_wpa_ie, called only from the AP-side
+             * hostap_new_assoc_sta, so the STA's gWpaSm (0x2f02e080)
+             * never gets its version/key_mgmt set. Force WPA2 + PSK. */
+            extern uint8_t gWpaSm[];
+            volatile uint32_t *sm = (volatile uint32_t *)(uintptr_t)gWpaSm;
+            sm[468u / 4u] = 2u;   /* WPA_VERSION_WPA2 */
+            sm[472u / 4u] = 2u;   /* WPA_KEY_MGMT_PSK */
+            sm[476u / 4u] = 1u;   /* akm bit0: passes PTKSTART mask 0x403cca1 */
+            sm[560u / 4u] = 2u;   /* wpa_sm_key_request's wpa_version check */
+            sm[496u / 4u] = 2u;   /* WPA_KEY_MGMT_PSK (wpa_set_profile maps authmode 3 -> 2) */
+            ets_printf("[wpas] 468=%u 472=%u\n", (unsigned)sm[468u / 4u],
+                       (unsigned)sm[472u / 4u]);
+            {
+                /* Run the normal supplicant bss setup (ssid/password/cipher
+                 * from the profile): computes PMK into sm+144 and sets
+                 * sm+64 = pmk_len (32). DirectConnect bypassed the whole
+                 * wpa_sta_connect chain. */
+                extern int32_t wpa_config_bss(const void *bssid);
+                uint32_t b528 = sm[528u / 4u], b484 = sm[484u / 4u],
+                         b532 = sm[532u / 4u], b64 = sm[64u / 4u];
+                int32_t rc = wpa_config_bss((const void *)(uintptr_t)(found + 4u));
+                {
+                    extern int32_t wpa_set_passphrase(const void *pw);
+                    extern const void *esp_wifi_sta_get_prof_password_internal(void);
+                    const void *pw = esp_wifi_sta_get_prof_password_internal();
+                    /* reset_nvs_pmk flag (g_ic+0x20e): makes wpa_set_passphrase
+                     * run PBKDF2-SHA1 into the saved ap-info PMK instead of
+                     * just copying an uninitialised stored PMK. */
+                    g_ic[0x20e] = 1u;
+                    int32_t r2 = wpa_set_passphrase(pw);
+                    {
+                        uint32_t iep = sm[524u / 4u];
+                        if (iep >= 0x2f000000u && iep < 0x2f080000u) {
+                            volatile uint8_t *ie = (volatile uint8_t *)(uintptr_t)iep;
+                            ets_printf("[wpie] len=%u:", (unsigned)sm[528u / 4u]);
+                            for (uint32_t i = 0; i < 44u; i++) ets_printf(" %02x", (unsigned)ie[i]);
+                            ets_printf("\n");
+                        }
+                    }
+                    ets_printf("[wpass] r=%d pw=%p sm64=%u pmk=%08x%08x\n",
+                               (int)r2, pw, (unsigned)sm[64u / 4u],
+                               (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 144u),
+                               (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 148u));
+                }
+                ets_printf("[wcb3] rc=%d 528:%u->%u 484:%u->%u 532:%x->%x 64:%u->%u\n",
+                           (int)rc, (unsigned)b528, (unsigned)sm[528u / 4u],
+                           (unsigned)b484, (unsigned)sm[484u / 4u],
+                           (unsigned)b532, (unsigned)sm[532u / 4u],
+                           (unsigned)b64, (unsigned)sm[64u / 4u]);
+                ets_printf("[wcb] rc=%d sm64=%u pmk0=%08x 560=%u 496=%08x\n",
+                           (int)rc, (unsigned)sm[64u / 4u],
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 144u),
+                           (unsigned)sm[560u / 4u], (unsigned)sm[496u / 4u]);
+                ets_printf("[wcb2] 488=%08x 492=%08x 500=%08x 504=%08x 524=%08x 528=%08x 348=%u 64=%u\n",
+                           (unsigned)sm[488u / 4u], (unsigned)sm[492u / 4u],
+                           (unsigned)sm[500u / 4u], (unsigned)sm[504u / 4u],
+                           (unsigned)sm[524u / 4u], (unsigned)sm[528u / 4u],
+                           (unsigned)sm[348u / 4u], (unsigned)sm[64u / 4u]);
+            }
+        }
+        *(volatile uint16_t *)(uintptr_t)(g_ic + 528u) = 0u;
+        *(volatile uint32_t *)(uintptr_t)(g_ic + 52u) = (uint32_t)(uintptr_t)s_rsn_h;
+        ets_printf("[wpa2] 209=%u rsn52=%08x\n",
+                   (unsigned)(uint8_t)g_ic[0x209],
+                   (unsigned)*(volatile uint32_t *)(uintptr_t)(g_ic + 52u));
+        /* The beacon security-level check (4016b830) compares the parsed
+         * beacon's RSN IE pointer (beacon+160) with the cnx bss's stored
+         * RSN IE pointer (bss+1140, filled by cnx_update_bss_more). Without
+         * it every beacon from h logs "Not our AP, security level doesn't
+         * match" and bcn_timeout fires. Store h's RSN IE in IE layout
+         * (id, len, body) - the same layout the parsed beacon pointer has. */
+        static const uint8_t s_rsn_bss[22] = {
+            0x30, 0x14,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+            0x00, 0x00
+        };
+        if (cbss >= 0x2f000000u && cbss < 0x2f080000u) {
+            /* Parsed-beacon field map (ieee80211_parse_beacon switch):
+             *   +60 = RSN IE (id 48)   -> cnx bss +1145 (len+2) / +1146 (copy)
+             *   +160 = RSNXE (id 244)  -> cnx bss +1140 (ptr)
+             * The beacon security-level check compares +60 with bss+1145/1146
+             * by memcmp, and +160 with bss+1140. h has an RSN IE and no RSNXE,
+             * so fill 1145/1146 and leave 1140 null. */
+            volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)cbss;
+            b[1145] = 22u;
+            for (int i = 0; i < 22; i++) b[1146 + i] = s_rsn_bss[i];
+            *(volatile uint32_t *)(uintptr_t)(cbss + 1140u) = 0u;
+            ets_printf("[rsnb] bss+1145=%u +1146=%02x%02x +1140=%08x\n",
+                       (unsigned)b[1145], (unsigned)b[1146], (unsigned)b[1147],
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 1140u));
+        }
+        ets_printf("[secp] ic: 20a=%u 20c=%u 212=%u 2a4=%u 2a5=%u | bss: 2e=%u 2f=%u 2e8=%u 2ea=%u 2ec=%u 2f6=%u 2fc=%u 4ba=%u 4bb=%u\n",
+                   (unsigned)(uint8_t)g_ic[0x20a], (unsigned)(uint8_t)g_ic[0x20c],
+                   (unsigned)(uint8_t)g_ic[0x212], (unsigned)(uint8_t)g_ic[0x2a4],
+                   (unsigned)(uint8_t)g_ic[0x2a5],
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 46u)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 47u)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x2e8u)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x2eau)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x2ecu)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x2f6u)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x2fcu)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x4bau)) : 0,
+                   cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x4bbu)) : 0);
+    }
+    {
+        /* cnx_auth_done's first branch after the s4-null check is
+         * `lw a5, 0xc(s4); andi a5,1; bnez -> .L1206` (obss scan and
+         * return, skipping the whole connected-event block). s4 is
+         * *(ic+0x10)+0xe4. Probe the flags word and whether the blob's
+         * own cnx-bss array (g_cnxMgr, stride 0x510, see cnx_bss_alloc)
+         * ever gets a populated entry (the proper scan->cnx path). */
+        uint32_t p1 = *(volatile uint32_t *)(uintptr_t)(g_ic + 0x10u);
+        uint32_t node = 0, flags = 0;
+        if (p1 >= 0x2f000000u && p1 < 0x2f080000u) {
+            node = *(volatile uint32_t *)(uintptr_t)(p1 + 0xe4u);
+            if ((node >= 0x2f000000u && node < 0x2f080000u) ||
+                (node >= 0x50f00000u && node < 0x51000000u))
+                flags = *(volatile uint32_t *)(uintptr_t)(node + 0xcu);
+        }
+        ets_printf("[nf] p1=%08x node=%08x flags=%08x\n",
+                   (unsigned)p1, (unsigned)node, (unsigned)flags);
+        {
+            extern uint8_t g_cnxMgr[];
+            uint32_t cb = (uint32_t)(uintptr_t)g_cnxMgr;
+            for (uint32_t ii = 0; ii < 4u; ii++) {
+                uint32_t b = cb + ii * 0x510u;
+                ets_printf("[cnxb %u] %08x %08x %08x %08x %08x %08x\n",
+                           (unsigned)ii,
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)b,
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 4u),
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 8u),
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 0xcu),
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 0x10u),
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 0x14u));
+            }
+        }
+    }
     uint32_t left = *anchor;
     ets_printf("[bsscap] done anchor=%08x txf=%u txfret=%08x\n",
                (unsigned)left, (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
@@ -802,6 +1145,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         ets_printf("[eb] w0=%08x w11=%08x w12=%08x P=%08x\n",
                    (unsigned)e[0], (unsigned)e[11], (unsigned)e[12],
                    (unsigned)P);
+        s31_eb_dump("auth", e);
         if (bss_addr_ok(P)) {
             volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
             for (uint32_t w = 0; w < 16u; w += 4u) {
@@ -817,6 +1161,15 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             d[4] = (d[4] & ~0xc00000u) | 0x800000u;
             ets_printf("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
                        (unsigned)d[4]);
+            {
+                extern int32_t wDev_isNANPktInValidSlot(void *);
+                extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
+                int32_t nr = wDev_isNANPktInValidSlot((void *)(uintptr_t)node0 - 48);
+                ets_printf("[nanchk] auth eb=%08x cb=%08x ret=%d\n",
+                           (unsigned)(node0 - 48u),
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
+                           (int)nr);
+            }
         }
     }
     /* hal_mac_txq_enable takes a txq handle pointer, not a number (the
@@ -845,6 +1198,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
      * state the second attempt's wait-path re-park leaves mid-flight
      * (the EXC mc=2 on every second attempt). q5 frames are the blob's
      * own service's problem. */
+    s31_macstat_dump("dc-pre");
     for (uint32_t q = 0; q < 5u; q++) {
         /* the ppProcessTxQ gate is lmacIsIdle (instances[q].18 == 0,
          * ROM 2f8342aa). Resetting the byte re-opens the gate for the
@@ -858,6 +1212,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                    (int)rc, (unsigned)s_txframe_cnt,
                    (unsigned)*(volatile uint32_t *)(uintptr_t)(ptx + 36u));
     }
+    s31_macstat_dump("dc-post");
     extern void ets_delay_us(uint32_t);
     /* kick #1 pulls the auth frame; the auth response lands ~50ms later
      * and the CNX machinery parks the assoc frame around +150ms. The
@@ -1477,15 +1832,17 @@ static int s_prom_seen_n;
 static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     wifi_promiscuous_pkt_t *p = (wifi_promiscuous_pkt_t *)buf;
     if (p->rx_ctrl.sig_len < 24) return;
-    uint8_t *d = p->payload;
+    uint8_t *d = p->payload - 28;
     int sub = (d[0] >> 4) & 0xf;
     if (type != WIFI_PKT_MGMT) return;
-    if (sub == 8) { /* beacon: keep the log breathable */
-        for (int i = 0; i < s_prom_seen_n; i++)
-            if (memcmp(s_prom_seen[i], d + 10, 6) == 0) return;
-        if (s_prom_seen_n < 6) memcpy(s_prom_seen[s_prom_seen_n++], d + 10, 6);
-        if (++s_prom_bcn > 8) return;
+    if (sub == 8) { /* beacon: count only (dedup print was hiding the rest) */
+        s_prom_bcn++;
+        if (s_prom_bcn <= 3 || (s_prom_bcn % 100) == 0) {
+            printf("PROM bcn n=%u\n", (unsigned)s_prom_bcn);
+        }
+        return;
     }
+    printf("PROM sub=%d raw:", sub);
     /* scan the buffer around the payload for our own station MAC: the
      * rx_ctrl-to-frame offset is uncertain, but every frame addressed to
      * us (auth response, assoc response) must carry 1c:29:04:d1:f9:fc in
@@ -1496,13 +1853,10 @@ static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
         const uint8_t *q = (const uint8_t *)d + i;
         if (memcmp(q, own, 6) == 0) { hit = 1; break; }
     }
-    printf("PROM s=%d len=%d rssi=%d%s raw:",
-           sub, p->rx_ctrl.sig_len, (int)p->rx_ctrl.rssi,
-           hit ? " UNICAST-TO-US" : "");
     for (int i = 0; i < 40; i++) {
         printf(" %02x", d[i]);
     }
-    printf("\n");
+    printf("%s\n", hit ? " TOUS" : "");
 }
 
 /* The blob delivers EVERY rx frame through one promiscuous callback slot
@@ -2308,6 +2662,40 @@ static void shim_rxdone(uint32_t eb) {
                 } else {
                     llgo_rx_census_other++;
                 }
+            } else if ((pl[0] & 0x0cu) == 0u) {
+                /* management frame that is not a beacon: auth (0xb0),
+                 * assoc resp (0x10), deauth (0xc0), probe resp (0x50)...
+                 * dump it so the assoc response handoff is visible. */
+                ets_printf("[rxmg] fc=%02x%02x", (unsigned)pl[0], (unsigned)pl[1]);
+                for (int i = 2; i < 48; i++) ets_printf(" %02x", (unsigned)pl[i]);
+                ets_printf("\n");
+            } else if ((pl[0] & 0x0cu) == 0x08u) {
+                /* data frame: look for a server-port-67 UDP datagram
+                 * (the DHCP offer path). Header is 24 bytes, +2 for
+                 * QoS data (subtype bit 7 in fc byte 0). */
+                uint32_t h = (pl[0] & 0x80u) ? 26u : 24u;
+                if (pl[h] == 0xaau && pl[h + 1u] == 0xaau && pl[h + 2u] == 0x03u &&
+                    pl[h + 6u] == 0x88u && pl[h + 7u] == 0x8eu) {
+                    /* EAPOL (802.1X) frame: 4-way handshake M1/M3 from the AP. */
+                    uint32_t e = h + 8u;
+                    ets_printf("[rxeap] type=%u len=%u\n",
+                               (unsigned)pl[e + 1u], (unsigned)pl[e + 2u]);
+                }
+                if (pl[h] == 0xaau && pl[h + 1u] == 0xaau && pl[h + 2u] == 0x03u &&
+                    pl[h + 6u] == 0x08u && pl[h + 7u] == 0x00u) {
+                    uint32_t ip = h + 8u;
+                    uint32_t ihl = (uint32_t)(pl[ip] & 0x0fu) * 4u;
+                    if (pl[ip + 9u] == 17u && ihl >= 20u) {
+                        uint32_t u = ip + ihl;
+                        uint32_t sp = ((uint32_t)pl[u] << 8) | pl[u + 1u];
+                        uint32_t dp = ((uint32_t)pl[u + 2u] << 8) | pl[u + 3u];
+                        if (sp == 67u || dp == 67u) {
+                            ets_printf("[rxdhcp] sp=%u dp=%u len=%u\n",
+                                       (unsigned)sp, (unsigned)dp,
+                                       (unsigned)pl[ip + 2u] << 8 | pl[ip + 3u]);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2344,16 +2732,212 @@ static int32_t shim_discard(uint32_t desc, int32_t type) {
     return ((int32_t (*)(uint32_t, int32_t))(uintptr_t)s_orig_tbl115)(desc, type);
 }
 
+/* lmacProcessTxComplete (pp_wdev_funcs[94], the ppTask sig23 handler
+ * target): count entries and record the txq-state word (0x20104cbc)
+ * it is about to read, and whether it changed after the call. */
+static uint32_t s_orig_tbl94;
+static uint32_t s_txc_last_in;
+volatile uint32_t llgo_txcomplete_calls;
+static void shim_txcomplete(void) {
+    uint32_t a = *(volatile uint32_t *)(uintptr_t)0x20104cbcu;
+    if (a != s_txc_last_in) {
+        s_txc_last_in = a;
+        ets_printf("[txci] cbc=%08x n=%u\n", (unsigned)a,
+                   (unsigned)llgo_txcomplete_calls);
+    }
+    llgo_txcomplete_calls++;
+    ((void (*)(void))(uintptr_t)s_orig_tbl94)();
+    uint32_t b = *(volatile uint32_t *)(uintptr_t)0x20104cbcu;
+    if (b != a) {
+        ets_printf("[txco] cbc=%08x->%08x n=%u\n", (unsigned)a, (unsigned)b,
+                   (unsigned)llgo_txcomplete_calls);
+    }
+}
+
+/* sta_recv_mgmt (net80211_funcs +120) is the blob's management-frame
+ * classifier: it logs "recv assoc: type=0x%x" only when the cnx state
+ * (ctx+152) is 3 and the subtype is 0x10/0x30, and "not auth state,
+ * ignore" for auth frames (0xb0) when state != 2.  Failing boots never
+ * log "recv assoc" even though the AP reports the station associated,
+ * so hook the classifier to see which subtypes actually reach it and
+ * what the state word is at that moment. */
+static uint32_t s_orig_srm;
+static uint32_t s_orig_rxeap;
+static uint32_t s_orig_smrx;
+static uint32_t s_orig_staconn;
+static int32_t shim_wpa_sta_connect(uint32_t a0, uint32_t a1) {
+    ets_printf("[wstaconn] a0=%08x a1=%08x\n", (unsigned)a0, (unsigned)a1);
+    return ((int32_t (*)(uint32_t, uint32_t))(uintptr_t)s_orig_staconn)(a0, a1);
+}
+static int32_t shim_wpa_sm_rx_eapol(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    int32_t r = ((int32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)s_orig_smrx)(a0, a1, a2, a3);
+    ets_printf("[smrx] a0=%08x a1=%08x a2=%08x a3=%08x ret=%d\n",
+               (unsigned)a0, (unsigned)a1, (unsigned)a2, (unsigned)a3, (int)r);
+    if (a1 >= 0x2f000000u && a1 < 0x2f080000u) {
+        volatile uint8_t *b1 = (volatile uint8_t *)(uintptr_t)a1;
+        ets_printf("[smrxa1]");
+        for (int i = 0; i < 80; i++) ets_printf(" %02x", (unsigned)b1[i]);
+        ets_printf("\n");
+    }
+    {
+        extern uint8_t gWpaSm[];
+        volatile uint8_t *smb = (volatile uint8_t *)(uintptr_t)gWpaSm;
+        ets_printf("[smb] 548:");
+        for (int i = 0; i < 6; i++) ets_printf(" %02x", (unsigned)smb[548 + i]);
+        ets_printf(" 554:");
+        for (int i = 0; i < 6; i++) ets_printf(" %02x", (unsigned)smb[554 + i]);
+        ets_printf(" ptk:");
+        for (int i = 0; i < 48; i++) ets_printf(" %02x", (unsigned)smb[172 + i]);
+        ets_printf(" 260=%08x\n", (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 260));
+    }
+    return r;
+}
+static int32_t shim_sta_rx_eapol(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    ets_printf("[rxeap2] a0=%08x a1=%08x a2=%08x a3=%08x\n",
+               (unsigned)a0, (unsigned)a1, (unsigned)a2, (unsigned)a3);
+    if (a2 >= 0x2f000000u && a2 < 0x2f080000u) {
+        uint32_t p1 = *(volatile uint32_t *)(uintptr_t)(a2 + 4u);
+        if (p1 >= 0x2f000000u && p1 < 0x2f080000u) {
+            uint32_t p2 = *(volatile uint32_t *)(uintptr_t)(p1 + 4u);
+            ets_printf("[rxeap2b] p1=%08x p2=%08x:", (unsigned)p1, (unsigned)p2);
+            if (p2 >= 0x2f000000u && p2 < 0x2f080000u) {
+                volatile uint8_t *f = (volatile uint8_t *)(uintptr_t)p2;
+                for (int i = 0; i < 40; i++) ets_printf(" %02x", (unsigned)f[i]);
+            }
+            ets_printf("\n");
+        }
+    }
+    return ((int32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)s_orig_rxeap)(a0, a1, a2, a3);
+}
+static uint32_t s_last_ctx;
+static int32_t shim_sta_recv_mgmt(uint32_t ctx, uint32_t desc, int32_t sub,
+                                  int32_t a3, int32_t a4) {
+    s_last_ctx = ctx;
+    uint32_t st = (ctx >= 0x2f000000u && ctx < 0x2f080000u)
+                      ? *(volatile uint32_t *)(uintptr_t)(ctx + 152u) : 0xffffffffu;
+    ets_printf("[srm] sub=%d state=%u\n", (int)sub, (unsigned)st);
+    if (sub == 176 && st == 2u) {
+        if (desc >= 0x2f000000u && desc < 0x2f080000u) {
+            ets_printf("[srmd] desc=%08x:", (unsigned)desc);
+            for (int i = 0; i < 16; i++)
+                ets_printf(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(desc + 4u * (unsigned)i));
+            ets_printf("\n");
+        }
+        ets_printf("[srm] pre-assoc rxpol %08x %08x %08x %08x %08x %08x\n",
+                   (unsigned)*(volatile uint32_t *)0x20104004u,
+                   (unsigned)*(volatile uint32_t *)0x2010400cu,
+                   (unsigned)*(volatile uint32_t *)0x20104014u,
+                   (unsigned)*(volatile uint32_t *)0x201040d8u,
+                   (unsigned)*(volatile uint32_t *)0x201040dcu,
+                   (unsigned)*(volatile uint32_t *)0x201040e0u);
+    }
+    if (sub == 128 && desc >= 0x2f000000u && desc < 0x2f080000u) {
+        /* Dump one beacon from the target AP (h) to read its RSN IE. */
+        static int s_bcn_dumped;
+        if (!s_bcn_dumped) {
+            uint32_t q1 = *(volatile uint32_t *)(uintptr_t)(desc + 4u);
+            if (q1 >= 0x2f000000u && q1 < 0x2f080000u) {
+                uint32_t q2 = *(volatile uint32_t *)(uintptr_t)(q1 + 4u);
+                if (q2 >= 0x2f000000u && q2 < 0x2f080000u) {
+                    volatile uint8_t *bb = (volatile uint8_t *)(uintptr_t)q2;
+                    if (bb[16] == 0x00 && bb[17] == 0xe0 && bb[18] == 0x4c &&
+                        bb[19] == 0x81 && bb[20] == 0x96 && bb[21] == 0xd2) {
+                        s_bcn_dumped = 1;
+                        ets_printf("[bcnh]");
+                        for (int i = 0; i < 160; i++)
+                            ets_printf(" %02x", (unsigned)bb[i]);
+                        ets_printf("\n");
+                    }
+                }
+            }
+        }
+    }
+    if (sub != 128 && desc >= 0x2f000000u && desc < 0x2f080000u) {
+        uint32_t p1 = *(volatile uint32_t *)(uintptr_t)(desc + 4u);
+        if (p1 >= 0x2f000000u && p1 < 0x2f080000u) {
+            uint32_t p2 = *(volatile uint32_t *)(uintptr_t)(p1 + 4u);
+            uint32_t len = *(volatile uint16_t *)(uintptr_t)(desc + 22u);
+            ets_printf("[srmf] p1=%08x p2=%08x len=%u:", (unsigned)p1,
+                       (unsigned)p2, (unsigned)len);
+            if (p2 >= 0x2f000000u && p2 < 0x2f080000u) {
+                volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)p2;
+                for (int i = 0; i < 40; i++) ets_printf(" %02x", (unsigned)b[i]);
+            }
+            ets_printf("\n");
+        }
+    }
+    int32_t rv = ((int32_t (*)(uint32_t, uint32_t, int32_t, int32_t, int32_t))
+                (uintptr_t)s_orig_srm)(ctx, desc, sub, a3, a4);
+    /* The accepted auth response (sub 176, state 2) flips the state to
+     * assoc. From that moment the assoc response should arrive but the
+     * classifier never sees sub 16. Arm the sniffer tap for the assoc
+     * window to see whether the frame reaches the chip at all, and dump
+     * the rx-policy registers to compare with the pre-assoc shape. */
+    if (sub == 176 && st == 2u) {
+        uint32_t st2 = (ctx >= 0x2f000000u && ctx < 0x2f080000u)
+                           ? *(volatile uint32_t *)(uintptr_t)(ctx + 152u) : 0xffffffffu;
+        ets_printf("[srm] auth accepted -> state=%u, rxpol %08x %08x %08x %08x %08x %08x\n",
+                   (unsigned)st2,
+                   (unsigned)*(volatile uint32_t *)0x20104004u,
+                   (unsigned)*(volatile uint32_t *)0x2010400cu,
+                   (unsigned)*(volatile uint32_t *)0x20104014u,
+                   (unsigned)*(volatile uint32_t *)0x201040d8u,
+                   (unsigned)*(volatile uint32_t *)0x201040dcu,
+                   (unsigned)*(volatile uint32_t *)0x201040e0u);
+        /* (promiscuous arming removed: it changes RX behaviour; v166-v169
+         * showed the tap only saw a few beacons anyway) */
+    }
+    return rv;
+}
+
 int32_t llgo_rxpath_arm(void) {
     uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
     if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
     s_orig_tbl119 = *(volatile uint32_t *)(uintptr_t)(tbl + 476u);
     s_orig_tbl1 = *(volatile uint32_t *)(uintptr_t)(tbl + 4u);
     s_orig_tbl115 = *(volatile uint32_t *)(uintptr_t)(tbl + 460u);
-    if (!s_orig_tbl119 || !s_orig_tbl1 || !s_orig_tbl115) return -2;
+    s_orig_tbl94 = *(volatile uint32_t *)(uintptr_t)(tbl + 376u);
+    if (!s_orig_tbl119 || !s_orig_tbl1 || !s_orig_tbl115 || !s_orig_tbl94) return -2;
     *(volatile uint32_t *)(uintptr_t)(tbl + 476u) = (uint32_t)(uintptr_t)shim_rxdone;
     *(volatile uint32_t *)(uintptr_t)(tbl + 4u) = (uint32_t)(uintptr_t)shim_post;
     *(volatile uint32_t *)(uintptr_t)(tbl + 460u) = (uint32_t)(uintptr_t)shim_discard;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 376u) = (uint32_t)(uintptr_t)shim_txcomplete;
+    {
+        extern uint32_t net80211_funcs;
+        uint32_t nf = *(volatile uint32_t *)(uintptr_t)&net80211_funcs;
+        if (nf >= 0x2f000000u && nf < 0x2f080000u) {
+            uint32_t orig = *(volatile uint32_t *)(uintptr_t)(nf + 120u);
+            if (orig) {
+                s_orig_srm = orig;
+                *(volatile uint32_t *)(uintptr_t)(nf + 120u) =
+                    (uint32_t)(uintptr_t)shim_sta_recv_mgmt;
+            }
+            uint32_t orig104 = *(volatile uint32_t *)(uintptr_t)(nf + 104u);
+            if (orig104) {
+                s_orig_rxeap = orig104;
+                *(volatile uint32_t *)(uintptr_t)(nf + 104u) =
+                    (uint32_t)(uintptr_t)shim_sta_rx_eapol;
+            }
+            {
+                extern void *wpa_cb;
+                uint32_t cb = (uint32_t)(uintptr_t)wpa_cb;
+                if (cb >= 0x2f000000u && cb < 0x2f080000u) {
+                    uint32_t o8 = *(volatile uint32_t *)(uintptr_t)(cb + 8u);
+                    if (o8) {
+                        s_orig_staconn = o8;
+                        *(volatile uint32_t *)(uintptr_t)(cb + 8u) =
+                            (uint32_t)(uintptr_t)shim_wpa_sta_connect;
+                    }
+                    uint32_t o = *(volatile uint32_t *)(uintptr_t)(cb + 20u);
+                    if (o) {
+                        s_orig_smrx = o;
+                        *(volatile uint32_t *)(uintptr_t)(cb + 20u) =
+                            (uint32_t)(uintptr_t)shim_wpa_sm_rx_eapol;
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -2468,6 +3052,26 @@ static volatile uint8_t *llgo_pp_sig(void) {
     uint32_t p = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
     if (p < 0x2f000000u || p >= 0x2f080000u) return 0;
     return (volatile uint8_t *)(uintptr_t)p;
+}
+
+static uint32_t llgo_cnt23_now(void) {
+    volatile uint8_t *s = llgo_pp_sig();
+    return s ? (uint32_t)s[23] : 0xffu;
+}
+uint32_t llgo_cnt23_get(void) { return llgo_cnt23_now(); }
+
+/* Probe: count osi queue_recv results so the run-state tx-complete stall
+ * can be attributed to "pp task never dequeues sig23" vs "dequeues but the
+ * dispatch does not reach lmacProcessTxComplete". */
+volatile uint32_t llgo_qrecv_calls, llgo_qrecv_ok, llgo_qrecv_23;
+int32_t llgo_qrecv_probe(void *queue, void *item, uint32_t ticks) {
+    int32_t rc = llgo_osal_queue_recv(queue, item, ticks);
+    llgo_qrecv_calls++;
+    if (rc == 1) {
+        llgo_qrecv_ok++;
+        if (item && *(uint8_t *)item == 23u) llgo_qrecv_23++;
+    }
+    return rc;
 }
 int32_t llgo_wifi_ppsig6(void) {
     volatile uint8_t *sig = llgo_pp_sig();
@@ -2696,40 +3300,256 @@ int32_t llgo_wifi_fiq_poll(void) {
     extern void llgo_osal_ints_on(uint32_t mask);
     extern volatile uint32_t llgo_osal_isr_nest;
     extern uint32_t our_instances_ptr;
+    extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
     static volatile int32_t in_fiq;
     static uint32_t calls;
+    static uint32_t s_lmacpost_calls;
+    static uint32_t s_post23;
     if (in_fiq) return -1;
     in_fiq = 1;
+    /* Sample the status words BEFORE the FIQ body: wDev_ProcessFiq acks the
+     * pending bits itself (write to 0x20104c44), so a post-call read only
+     * ever sees the cleared value. */
+    uint32_t r0 = *(volatile uint32_t *)(uintptr_t)0x20104c48u;
+    uint32_t r1 = *(volatile uint32_t *)(uintptr_t)0x20104c34u;
+    uint32_t r2 = *(volatile uint32_t *)(uintptr_t)0x2010d8bcu;
+    uint32_t r3 = *(volatile uint32_t *)(uintptr_t)0x20104c40u; /* int enable? */
+    uint32_t r4 = *(volatile uint32_t *)(uintptr_t)0x20104c44u; /* int clear  */
+    uint32_t r5 = *(volatile uint32_t *)(uintptr_t)0x2010d8b8u; /* pwr raw signal */
+    /* txq state words read by hal_mac_get_txq_state: q2 (a0=2) reads
+     * 0x20104cbc, q0/q1 read 0x20104cb4. lmacProcessTxComplete posts
+     * sig23 and bails out when get_txq_state(2)&0xf == 0. */
+    uint32_t t0 = *(volatile uint32_t *)(uintptr_t)0x20104cbcu;
+    uint32_t t1 = *(volatile uint32_t *)(uintptr_t)0x20104cb4u;
+    /* sig23 pending counter BEFORE this poll's own lmacPostTxComplete
+     * post: 0 means the previous post was consumed by the pp task, a
+     * stuck 1 means the pp_post merge gate swallowed it. */
+    uint32_t pre23 = 0xeeu;
+    {
+        volatile uint8_t *sp = llgo_pp_sig();
+        if (sp) pre23 = sp[23];
+    }
+    static uint32_t acc[6];
+    acc[0] |= r0; acc[1] |= r1; acc[2] |= r2; acc[3] |= r3; acc[4] |= r4;
+    acc[5] |= r5;
     llgo_osal_ints_off(2u); /* CPU int 1 = the WiFi line */
     llgo_osal_isr_nest++;
     wDev_ProcessFiq();
     llgo_osal_isr_nest--;
     llgo_osal_ints_on(2u);
+    {
+        static uint32_t s_mid_last = 0xffffffffu;
+        uint32_t mid23 = llgo_cnt23_now();
+        if (mid23 != s_mid_last) {
+            s_mid_last = mid23;
+            ets_printf("[b23] mid=%u calls=%u\n", (unsigned)mid23,
+                       (unsigned)(calls + 1u));
+        }
+    }
+    /* The FIQ's 0x80 branch (lmacPostTxComplete) never fires because the MAC
+     * status word stays 0. lmacPostTxComplete itself is just a dispatcher
+     * call: pp_wdev_funcs[1](23, 0). Inject it only while inst[0].18 is
+     * set - a per-poll flood after the gate has already cleared could keep
+     * the pp task busy and stall the connect flow (the first v66 boot
+     * cleared the gate but then never saw the auth timeout). */
+    {
+        uint32_t ib2 = our_instances_ptr;
+        uint32_t g2 = (ib2 >= 0x2f000000u && ib2 < 0x2f080000u)
+                          ? *(volatile uint8_t *)(uintptr_t)(ib2 + 18u) : 0xffu;
+        if (g2 == 1u) {
+            extern void lmacPostTxComplete(void);
+            lmacPostTxComplete();
+            s_lmacpost_calls++;
+            {
+                volatile uint8_t *sx = llgo_pp_sig();
+                s_post23 = sx ? sx[23] : 0xffu;
+            }
+        }
+        static uint32_t lastg = 0xffffffffu;
+        if (g2 != lastg) {
+            lastg = g2;
+            ets_printf("[inst] inst0_18=%u calls=%u\n", (unsigned)g2, (unsigned)calls + 1u);
+        }
+    }
     in_fiq = 0;
     calls++;
     {
-        /* the three raw status words wDev_ProcessFiq reads at entry; keep a
-         * sticky OR so a transient pending bit is still visible at the print */
-        static uint32_t acc[3];
-        uint32_t r0 = *(volatile uint32_t *)(uintptr_t)0x20104c48u;
-        uint32_t r1 = *(volatile uint32_t *)(uintptr_t)0x20104c34u;
-        uint32_t r2 = *(volatile uint32_t *)(uintptr_t)0x2010d8bcu;
-        acc[0] |= r0; acc[1] |= r1; acc[2] |= r2;
-        if ((calls & 255u) == 1u) {
-            uint32_t ib = our_instances_ptr;
-            uint32_t g = (ib >= 0x2f000000u && ib < 0x2f080000u)
-                             ? *(volatile uint8_t *)(uintptr_t)(ib + 18u) : 0xffu;
-            ets_printf("[fiq] calls=%u inst0_18=%u st=%08x,%08x,%08x acc=%08x,%08x,%08x\n",
-                       (unsigned)calls, (unsigned)g, (unsigned)r0, (unsigned)r1,
-                       (unsigned)r2, (unsigned)acc[0], (unsigned)acc[1], (unsigned)acc[2]);
+        /* sig-pending probe: ROM pp_post(sig>17) merges when the byte
+         * pp_sig_cnt_ptr[sig] is already nonzero (pp_post 2f82fdce). If
+         * the 23 counter is stuck, every lmacPostTxComplete dispatch
+         * (pp_wdev_funcs[1](23,0)) but the first is silently dropped and
+         * the tx-done path never runs again. */
+        static uint32_t s_pr, s_sig23;
+        volatile uint8_t *sg = llgo_pp_sig();
+        if (!s_pr) {
+            s_pr = 1;
+            uint32_t wf = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+            uint32_t e1 = (wf >= 0x2f000000u && wf < 0x2f080000u)
+                              ? *(volatile uint32_t *)(uintptr_t)(wf + 4u) : 0u;
+            ets_printf("[sigp] wdev1=%08x sig16..25:", (unsigned)e1);
+            if (sg) {
+                for (int i = 16; i < 26; i++)
+                    ets_printf(" %02x", (unsigned)sg[i]);
+            }
+            ets_printf("\n");
+            {
+                uint32_t f217 = (wf >= 0x2f000000u && wf < 0x2f080000u)
+                                    ? *(volatile uint32_t *)(uintptr_t)(wf + 868u) : 0u;
+                uint32_t h23 = *(volatile uint32_t *)(uintptr_t)(0x2f84df5cu + 23u * 4u);
+                uint32_t f94 = (wf >= 0x2f000000u && wf < 0x2f080000u)
+                                   ? *(volatile uint32_t *)(uintptr_t)(wf + 376u) : 0u;
+                uint32_t f220 = (wf >= 0x2f000000u && wf < 0x2f080000u)
+                                    ? *(volatile uint32_t *)(uintptr_t)(wf + 880u) : 0u;
+                ets_printf("[wdf] f217=%08x h23=%08x f94=%08x f220=%08x\n",
+                           (unsigned)f217, (unsigned)h23, (unsigned)f94,
+                           (unsigned)f220);
+            }
         }
+        {
+            static uint32_t lt0, lt1;
+            if (t0 != lt0 || t1 != lt1) {
+                lt0 = t0; lt1 = t1;
+                ets_printf("[txq] cbc=%08x cb4=%08x calls=%u\n",
+                           (unsigned)t0, (unsigned)t1, (unsigned)calls);
+            }
+        }
+        if (sg && (uint32_t)sg[23] != s_sig23) {
+            s_sig23 = sg[23];
+            ets_printf("[sigp] sig23=%u calls=%u\n",
+                       (unsigned)sg[23], (unsigned)calls);
+        }
+        {
+            static uint32_t s_pre23_last = 0xffffffffu;
+            if (pre23 != s_pre23_last) {
+                s_pre23_last = pre23;
+                ets_printf("[sigpre] pre23=%u calls=%u\n",
+                           (unsigned)pre23, (unsigned)calls);
+            }
+        }
+    }
+    {
+        static uint32_t lastclr;
+        if (r4 != lastclr) {
+            lastclr = r4;
+            ets_printf("[clrm] clr=%08x calls=%u\n", (unsigned)r4, (unsigned)calls);
+        }
+    }
+    if ((calls & 255u) == 1u) {
+        extern uint8_t g_ic[];
+        uint32_t ib = our_instances_ptr;
+        uint32_t g = (ib >= 0x2f000000u && ib < 0x2f080000u)
+                         ? *(volatile uint8_t *)(uintptr_t)(ib + 18u) : 0xffu;
+        ets_printf("[fiq] calls=%u i208=%u i209=%u inst0_18=%u st=%08x,%08x,%08x en=%08x clr=%08x pwr=%08x acc=%08x,%08x,%08x,%08x,%08x,%08x cb=%08x\n",
+                   (unsigned)calls,
+                   (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209],
+                   (unsigned)g, (unsigned)r0, (unsigned)r1,
+                   (unsigned)r2, (unsigned)r3, (unsigned)r4, (unsigned)r5,
+                   (unsigned)acc[0], (unsigned)acc[1], (unsigned)acc[2],
+                   (unsigned)acc[3], (unsigned)acc[4], (unsigned)acc[5],
+                   (unsigned)*(volatile uint32_t *)(uintptr_t)
+                       g_wdev_is_nan_pkt_in_valid_slot_cb);
+    }
+    if ((calls & 15u) == 0u) {
+        volatile uint8_t *sg2 = llgo_pp_sig();
+        uint32_t ib4 = our_instances_ptr;
+        uint32_t g4 = (ib4 >= 0x2f000000u && ib4 < 0x2f080000u)
+                          ? *(volatile uint8_t *)(uintptr_t)(ib4 + 18u) : 0xffu;
+        ets_printf("[txp] calls=%u post=%u txc=%u qr=%u qrok=%u qr23=%u cnt23=%u post23=%u g=%u cbc=%08x\n",
+                   (unsigned)calls, (unsigned)s_lmacpost_calls,
+                   (unsigned)llgo_txcomplete_calls,
+                   (unsigned)llgo_qrecv_calls, (unsigned)llgo_qrecv_ok,
+                   (unsigned)llgo_qrecv_23,
+                   (unsigned)(sg2 ? sg2[23] : 0xff),
+                   (unsigned)s_post23,
+                   (unsigned)g4,
+                   (unsigned)*(volatile uint32_t *)(uintptr_t)0x20104cbcu);
     }
     return 0;
 }
 
+/* State-3 RX watchdog: while the cnx state is 3 (assoc), sample the MAC
+ * register window 0x20104000..0x20104200 and the rxdone counter every
+ * ~500 ms and print only what changed. The failing boots stop receiving
+ * ~100 ms after entering assoc; this shows which register moves at that
+ * moment and whether the stop is a config change or an empty air. */
+extern uint32_t llgo_osal_log_timestamp(void);
+static void rxstate_probe(void) {
+    static uint32_t s_prev_ms;
+    static uint32_t s_snap[128];
+    static int s_have;
+    static uint32_t s_rxprev, s_discprev, s_p17prev;
+    static int s_printed_state = -1;
+    {
+        /* wpa_sm version/key_mgmt watch: does our forced 468/472 survive
+         * until the EAPOL is built? */
+        static uint32_t s468 = 0xffffffffu, s472 = 0xffffffffu, s476 = 0xffffffffu, s560 = 0xffffffffu, s16 = 0xffffffffu;
+        extern uint8_t gWpaSm[];
+        volatile uint32_t *sm = (volatile uint32_t *)(uintptr_t)gWpaSm;
+        if (sm[468u / 4u] != s468 || sm[472u / 4u] != s472 || sm[476u / 4u] != s476 ||
+            sm[560u / 4u] != s560 || sm[564u / 4u] != s16) {
+            s468 = sm[468u / 4u]; s472 = sm[472u / 4u]; s476 = sm[476u / 4u];
+            s560 = sm[560u / 4u]; s16 = sm[564u / 4u];
+            ets_printf("[smp] wstate=%u 468=%u 472=%u 476=%08x 560=%u 496=%08x 280=%u 592=%u 348=%u 276=%08x\n",
+                       (unsigned)s16, (unsigned)s468, (unsigned)s472,
+                       (unsigned)s476, (unsigned)s560,
+                       (unsigned)sm[496u / 4u], (unsigned)sm[280u / 4u],
+                       (unsigned)sm[592u / 4u], (unsigned)sm[348u / 4u],
+                       (unsigned)sm[276u / 4u]);
+        }
+    }
+    uint32_t st = 0xffffffffu;
+    if (s_last_ctx >= 0x2f000000u && s_last_ctx < 0x2f080000u) {
+        st = *(volatile uint32_t *)(uintptr_t)(s_last_ctx + 152u);
+    }
+    if (st != (uint32_t)s_printed_state) {
+        s_printed_state = (int)st;
+        ets_printf("[rxst] state=%u rxdone=%u disc=%u p17=%u\n", (unsigned)st,
+                   (unsigned)llgo_rx_rxdone_calls,
+                   (unsigned)llgo_rx_discard_calls,
+                   (unsigned)llgo_rx_post17_calls);
+    }
+    if (st != 3u) { s_have = 0; return; }
+    uint32_t now = llgo_osal_log_timestamp();
+    if (now - s_prev_ms < 500u) return;
+    s_prev_ms = now;
+    if (!s_have) {
+        for (uint32_t i = 0; i < 128u; i++) {
+            s_snap[i] = *(volatile uint32_t *)(uintptr_t)(0x20104000u + 4u * i);
+        }
+        s_rxprev = llgo_rx_rxdone_calls;
+        s_discprev = llgo_rx_discard_calls;
+        s_p17prev = llgo_rx_post17_calls;
+        s_have = 1;
+        ets_printf("[rxst] state3 snap t=%u rxdone=%u\n", (unsigned)now,
+                   (unsigned)llgo_rx_rxdone_calls);
+        return;
+    }
+    ets_printf("[rxst] state3 t=%u rxdone=%u(+%u) disc=%u(+%u) p17=%u(+%u)\n",
+               (unsigned)now, (unsigned)llgo_rx_rxdone_calls,
+               (unsigned)(llgo_rx_rxdone_calls - s_rxprev),
+               (unsigned)llgo_rx_discard_calls,
+               (unsigned)(llgo_rx_discard_calls - s_discprev),
+               (unsigned)llgo_rx_post17_calls,
+               (unsigned)(llgo_rx_post17_calls - s_p17prev));
+    s_rxprev = llgo_rx_rxdone_calls;
+    s_discprev = llgo_rx_discard_calls;
+    s_p17prev = llgo_rx_post17_calls;
+    for (uint32_t i = 0; i < 128u; i++) {
+        uint32_t v = *(volatile uint32_t *)(uintptr_t)(0x20104000u + 4u * i);
+        if (v != s_snap[i]) {
+            ets_printf("[rxst] +%03x %08x -> %08x\n", (unsigned)(4u * i),
+                       (unsigned)s_snap[i], (unsigned)v);
+            s_snap[i] = v;
+        }
+    }
+}
+
 int32_t llgo_txq_pump_poll(void) {
     extern int32_t llgo_wifi_fiq_poll(void);
+    rxstate_probe();
+    uint32_t b0 = llgo_cnt23_now();
     llgo_wifi_fiq_poll();
+    uint32_t b1 = llgo_cnt23_now();
     static volatile uint32_t s_pump_drains;
     /* NOTE: no lmacIsIdle gate - the idle flag never clears in this
      * bare-metal boot and the guard blocked the pump forever (assoc
@@ -2756,8 +3576,14 @@ int32_t llgo_txq_pump_poll(void) {
         }
         if (head != s_last_head[q]) {
             s_last_head[q] = head;
-            ets_printf("[pumpprobe] q%u head=%08x\n", (unsigned)q,
-                       (unsigned)head);
+            uint32_t tx0 = *(volatile uint32_t *)(uintptr_t)0x20104d70u;
+            uint32_t tx1 = *(volatile uint32_t *)(uintptr_t)0x20104d60u;
+            uint32_t tx2 = *(volatile uint32_t *)(uintptr_t)0x20104d50u;
+            uint32_t tx3 = *(volatile uint32_t *)(uintptr_t)0x20104d40u;
+            uint32_t tx4 = *(volatile uint32_t *)(uintptr_t)0x20104d30u;
+            ets_printf("[pumpprobe] q%u head=%08x txop=%08x,%08x,%08x,%08x,%08x\n",
+                       (unsigned)q, (unsigned)head, (unsigned)tx0, (unsigned)tx1,
+                       (unsigned)tx2, (unsigned)tx3, (unsigned)tx4);
         }
         volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
         uint32_t P = e[13];
@@ -2768,9 +3594,119 @@ int32_t llgo_txq_pump_poll(void) {
         if (d[0] & 0x10000u) {
             continue;
         }
-        d[0] |= 0x408u;
-        d[4] = (d[4] & ~0xc00000u) | 0x800000u;
+        ets_printf("[pumpdesc] q%u e0=%08x e11=%08x e12=%08x P=%08x\n",
+                   (unsigned)q, (unsigned)e[0], (unsigned)e[11],
+                   (unsigned)e[12], (unsigned)P);
+        for (uint32_t w = 0; w < 16u; w += 4u) {
+            ets_printf("[pumpdsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
+                       (unsigned)d[w], (unsigned)d[w + 1u],
+                       (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
+        }
+        s31_eb_dump("pump", e);
+        {
+            /* If this frame is EAPOL (0x888e), snapshot gWpaSm at the
+             * exact moment the frame is pulled: is the sm instance the
+             * same one we forced (468=2)? */
+            volatile uint8_t *eb8 = (volatile uint8_t *)(uintptr_t)e;
+            int eapol = 0;
+            for (uint32_t i = 0; i + 1u < 384u; i++) {
+                if (eb8[i] == 0x88u && eb8[i + 1u] == 0x8eu) { eapol = 1; break; }
+            }
+            if (eapol) {
+                extern uint8_t gWpaSm[];
+            volatile uint32_t *sm = (volatile uint32_t *)(uintptr_t)gWpaSm;
+                ets_printf("[eapols] sm468=%u sm472=%u sm476=%08x sm480=%08x sm560=%u pmk0=%08x %08x\n",
+                           (unsigned)sm[468u / 4u], (unsigned)sm[472u / 4u],
+                           (unsigned)sm[476u / 4u], (unsigned)sm[480u / 4u],
+                           (unsigned)sm[560u / 4u],
+                           (unsigned)sm[0], (unsigned)sm[1]);
+                {
+                    uint32_t i0 = 0;
+                    for (uint32_t i = 0; i + 1u < 384u; i++) {
+                        if (eb8[i] == 0x88u && eb8[i + 1u] == 0x8eu) { i0 = i; break; }
+                    }
+                    ets_printf("[eapolf] i=%u v=%02x t=%02x len=%02x%02x dt=%02x ki=%02x%02x kl=%02x%02x\n",
+                               (unsigned)i0, (unsigned)eb8[i0 + 2u], (unsigned)eb8[i0 + 3u],
+                               (unsigned)eb8[i0 + 4u], (unsigned)eb8[i0 + 5u],
+                               (unsigned)eb8[i0 + 6u], (unsigned)eb8[i0 + 7u],
+                               (unsigned)eb8[i0 + 8u], (unsigned)eb8[i0 + 9u],
+                               (unsigned)eb8[i0 + 10u]);
+                    for (uint32_t w = i0 >= 24u ? i0 - 24u : 0u; w < i0 + 176u; w += 16u) {
+                        ets_printf("[eapolh] %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                   (unsigned)eb8[w], (unsigned)eb8[w+1], (unsigned)eb8[w+2], (unsigned)eb8[w+3],
+                                   (unsigned)eb8[w+4], (unsigned)eb8[w+5], (unsigned)eb8[w+6], (unsigned)eb8[w+7],
+                                   (unsigned)eb8[w+8], (unsigned)eb8[w+9], (unsigned)eb8[w+10], (unsigned)eb8[w+11],
+                                   (unsigned)eb8[w+12], (unsigned)eb8[w+13], (unsigned)eb8[w+14], (unsigned)eb8[w+15]);
+                    }
+                }
+            }
+        }
+        {
+            extern int32_t wDev_isNANPktInValidSlot(void *);
+            extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
+            void *ebp = (void *)(uintptr_t)(head - 48u);
+            int32_t pre = wDev_isNANPktInValidSlot(ebp);
+            ets_printf("[nanchk] q%u d4=%08x cb=%08x pre=%d\n", (unsigned)q,
+                       (unsigned)d[4],
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
+                       (int)pre);
+        }
+        /* A/B: leave the blob's own assoc desc untouched (the
+         * 0x408/0x800000 patch was tuned for the auth frame; the
+         * assoc frame the blob builds may already be right). */
+        ets_printf("[nopatch] q%u d0=%08x d4=%08x\n", (unsigned)q,
+                   (unsigned)d[0], (unsigned)d[4]);
+        /* arm the txop grant bits (30:31) of the queue being pulled:
+         * the DirectConnect kick only armed q3/q4, no grant on q0 means
+         * the MAC engine never picks the assoc frame up. */
+        {
+            volatile uint32_t *txop =
+                (volatile uint32_t *)(uintptr_t)(0x20104d70u - q * 16u);
+            uint32_t before = *txop;
+            *txop = before | 0xc0000000u;
+            ets_printf("[pump_arm] q%u %08x -> %08x\n", (unsigned)q,
+                       (unsigned)before, (unsigned)*txop);
+            /* The successful assoc boots had q4's txop still armed
+             * (0x20104d30 = 0xc0000000) when the assoc frame was pulled;
+             * the failing ones had it cleared (0) after the DirectConnect
+             * kick. Re-arm q4 alongside the q0 pull so the MAC sees the
+             * same state as the working boots. */
+            if (q == 0u) {
+                volatile uint32_t *t4 = (volatile uint32_t *)0x20104d30u;
+                uint32_t b4 = *t4;
+                *t4 = b4 | 0xc0000000u;
+                ets_printf("[pump_arm4] %08x -> %08x\n", (unsigned)b4,
+                           (unsigned)*t4);
+            }
+        }
+        s31_macstat_dump("pump-pre");
         int32_t rc = ppProcessTxQ((int32_t)q);
+        if (q == 4u) {
+            static uint32_t s_q4cnt;
+            if (s_q4cnt < 8u) {
+                uint32_t base2 = ptx + 2u * 52u, base4 = ptx + 4u * 52u;
+                uint32_t h2 = *(volatile uint32_t *)(uintptr_t)(base2 + 32u);
+                uint32_t h4 = *(volatile uint32_t *)(uintptr_t)(base4 + 32u);
+#define S31_QB(p, o) ((unsigned)*(volatile uint8_t *)(uintptr_t)((p) + (o)))
+#define S31_QW(p, o) ((unsigned)*(volatile uint32_t *)(uintptr_t)((p) + (o)))
+                s_q4cnt++;
+                ets_printf("[q4st] rc=%d h2=%08x h4=%08x ac=%u,%u,%u,%u bm0=%08x bm=%08x,%08x,%08x,%08x | q2=[%u %u %u %u %u] q4=[%u %u %u %u %u]\n",
+                           (int)rc, h2, h4,
+                           S31_QB(ptx, 24u), S31_QB(ptx, 25u), S31_QB(ptx, 26u), S31_QB(ptx, 27u),
+                           S31_QW(ptx, 0u),
+                           S31_QW(ptx, 4u), S31_QW(ptx, 8u), S31_QW(ptx, 12u), S31_QW(ptx, 16u),
+                           S31_QB(base2, 44u), S31_QB(base2, 45u), S31_QB(base2, 46u), S31_QB(base2, 48u), S31_QB(base2, 49u),
+                           S31_QB(base4, 44u), S31_QB(base4, 45u), S31_QB(base4, 46u), S31_QB(base4, 48u), S31_QB(base4, 49u));
+                if (h4) {
+                    ets_printf("[q4h] h4=%08x w0=%08x w4=%08x w16=%08x w44=%08x w48=%08x w52=%08x\n",
+                               h4, S31_QW(h4, 0u), S31_QW(h4, 4u), S31_QW(h4, 16u),
+                               S31_QW(h4, 44u), S31_QW(h4, 48u), S31_QW(h4, 52u));
+                }
+#undef S31_QB
+#undef S31_QW
+            }
+        }
+        s31_macstat_dump("pump-post");
         static int32_t s_last_rc[5u];
         if (rc != s_last_rc[q]) {
             s_last_rc[q] = rc;
@@ -2781,6 +3717,21 @@ int32_t llgo_txq_pump_poll(void) {
         if ((s_pump_drains & 31u) == 0u) {
             ets_printf("[pumppull] q%u drains=%u\n", (unsigned)q,
                        (unsigned)s_pump_drains);
+        }
+    }
+    {
+        /* pTxRx index and the ppProcessTxQ class argument are different
+         * namespaces: AC0's queue lives at pTxRx[4] (ac cache
+         * pTxRx[24..27]=4,7,10,13) while its descriptors classify as
+         * q=0 (desc[4] low nibble 7 -> class 0). The loop above only
+         * calls ppProcessTxQ(q) when pTxRx[q] looks non-empty, so class
+         * 0 never ran while only pTxRx[4] held the M4 frame. */
+        extern int32_t ppProcessTxQ(int32_t);
+        static int32_t s_last_rc0 = 0x7fffffff;
+        int32_t rc0 = ppProcessTxQ(0);
+        if (rc0 != s_last_rc0) {
+            s_last_rc0 = rc0;
+            ets_printf("[ppq0] class0 rc=%d\n", (int)rc0);
         }
     }
     /* No sig17 re-post here: the pump runs from the very first poll
@@ -2797,6 +3748,7 @@ int32_t llgo_txq_pump_poll(void) {
      * the first frame leaves ppProcessTxQ refuses every later one
      * (rc=-1). Drive the ROM's own processor whenever the chain is
      * non-empty and report what it changes. */
+    uint32_t b2 = llgo_cnt23_now();
     {
         static uint32_t s_td_last, s_td_calls, s_td_gate_last;
         uint32_t tdhead = *(volatile uint32_t *)(uintptr_t)(ptx + 908u);
@@ -2822,5 +3774,14 @@ int32_t llgo_txq_pump_poll(void) {
         }
     }
     s_pump_drains += (uint32_t)kicked;
+    {
+        uint32_t b3 = llgo_cnt23_now();
+        static uint32_t lb0 = 0xffffffffu, lb1 = 0xffffffffu, lb2 = 0xffffffffu, lb3 = 0xffffffffu;
+        if (b0 != lb0 || b1 != lb1 || b2 != lb2 || b3 != lb3) {
+            lb0 = b0; lb1 = b1; lb2 = b2; lb3 = b3;
+            ets_printf("[b23] top=%u afterfiq=%u afterpump=%u end=%u\n",
+                       (unsigned)b0, (unsigned)b1, (unsigned)b2, (unsigned)b3);
+        }
+    }
     return kicked;
 }

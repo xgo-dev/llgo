@@ -39,6 +39,7 @@ int32_t llgo_osal_queue_send_from_isr(void *queue, void *item, void *hptw);
 int32_t llgo_osal_queue_send_to_back(void *queue, void *item, uint32_t block_time_tick);
 int32_t llgo_osal_queue_send_to_front(void *queue, void *item, uint32_t block_time_tick);
 int32_t llgo_osal_queue_recv(void *queue, void *item, uint32_t block_time_tick);
+int32_t llgo_qrecv_probe(void *queue, void *item, uint32_t ticks);
 uint32_t llgo_osal_queue_msg_waiting(void *queue);
 void * llgo_osal_event_group_create(void);
 void llgo_osal_event_group_delete(void *event);
@@ -175,7 +176,7 @@ wifi_osi_funcs_t s31_wifi_osi_funcs = {
     ._queue_send_from_isr = llgo_osal_queue_send_from_isr,
     ._queue_send_to_back = llgo_osal_queue_send_to_back,
     ._queue_send_to_front = llgo_osal_queue_send_to_front,
-    ._queue_recv = llgo_osal_queue_recv,
+    ._queue_recv = llgo_qrecv_probe,
     ._queue_msg_waiting = llgo_osal_queue_msg_waiting,
     ._event_group_create = llgo_osal_event_group_create,
     ._event_group_delete = llgo_osal_event_group_delete,

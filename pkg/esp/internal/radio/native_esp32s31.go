@@ -68,6 +68,11 @@ var txqPumpHook func() int32
 //go:linkname cTxqPumpPoll C.llgo_txq_pump_poll
 func cTxqPumpPoll() int32
 
+//go:linkname cCnt23 C.llgo_cnt23_get
+func cCnt23() uint32
+
+var lastCnt23 uint32 = 0xffffffff
+
 //go:linkname cNetifGetMAC C.espradio_netif_get_mac
 func cNetifGetMAC(mac *byte) int32
 

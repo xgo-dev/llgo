@@ -545,6 +545,13 @@ func bluedroidSigHist()
 // SigHistDump prints the per-signal consumption histogram (Go side).
 func SigHistDump() { bluedroidSigHist() }
 
+// AuthTimerStretch widens the blob's 1000 ms AUTH-state timer to 10 s
+// (the auth response lands ~2.1 s after the auth frame). Off by default.
+func AuthTimerStretch(on bool) { bluedroidAuthTimerStretchSet(on) }
+
+//go:linkname bluedroidAuthTimerStretchSet github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.AuthTimerStretchSet
+func bluedroidAuthTimerStretchSet(on bool)
+
 // PromProbe toggles the auth-phase promiscuous tap (see s31_wifi.c): while
 // enabled, every management frame reaches the console with its subtype,
 // both MACs, and RSSI - the auth-response hunt evidence.

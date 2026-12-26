@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
 )
 
 const (
@@ -210,8 +212,11 @@ func bringUpNetifAfterConnect(seq uint32) {
 	abort := func() bool {
 		return linkSeq.Load() != seq || cNetifConnected() == 0
 	}
+	println("[netif] bringup seq=", int(seq), " conn=", int(cNetifConnected()))
 	for range connectSettleMaxPasses {
 		if abort() {
+			println("[netif] abort in settle seq=", int(seq),
+				" linkseq=", int(linkSeq.Load()), " conn=", int(cNetifConnected()))
 			return
 		}
 		pumpSched()
@@ -222,17 +227,27 @@ func bringUpNetifAfterConnect(seq uint32) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if abort() {
+		println("[netif] abort after settle")
 		return
 	}
+	println("[netif] settled romptrs=", int(cRomPtrsReady()))
+	println("[netif] startRx in")
 	cNetifStartRx(0)
+	println("[netif] startRx out")
 	if netifLinkUpHook == nil {
+		println("[netif] no linkup hook")
 		return
 	}
+	println("[netif] mac in")
 	mac, rc := MAC()
+	println("[netif] mac out rc=", int(rc))
 	if rc != 0 || abort() {
+		println("[netif] mac rc=", int(rc))
 		return
 	}
+	println("[netif] linkUp call")
 	_ = netifLinkUpHook(mac)
+	println("[netif] linkUp returned")
 }
 
 //export llgo_wifi_glue_abi
@@ -545,6 +560,8 @@ func llgo_wifi_heap_internal_free() uint32 { return llgo_wifi_heap_free() }
 //export llgo_wifi_heap_spiram_free
 func llgo_wifi_heap_spiram_free() uint32 { return 0 }
 
+var wifiPollN uint32
+
 //export llgo_wifi_poll
 func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
 	// the s31 TXQ pump runs on EVERY poll pass, not only on idle ones:
@@ -553,6 +570,11 @@ func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16
 	// would never run (the assoc frames sat unpulled, dc12)
 	if txqPumpHook != nil {
 		txqPumpHook()
+	}
+	wifiPollN++
+	if wifiPollN%512 == 0 {
+		bluedroid.TaskStats()
+		bluedroid.SigHistDump()
 	}
 	evMu.Lock()
 	defer evMu.Unlock()

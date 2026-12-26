@@ -411,15 +411,10 @@ void *llgo_osal_wifi_create_queue(int queue_len, int item_size) {
     if (raw == 0 || raw > OSAL_ISR_RING_MAX) {
         return 0;
     }
-    uint32_t ring_slot = raw - 1;
-    if (s_isr_rings[ring_slot] == 0) {
-        osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t));
-        if (r != 0) {
-            memset(r, 0, sizeof(*r));
-            r->item_size = item_size > 64 ? 64 : (uint32_t)item_size;
-            s_isr_rings[ring_slot] = r;
-        }
-    }
+    /* The blob-created queues (xphyQueue among them) need a real ring:
+     * a struct without cap/stride makes every slot alias the same bytes
+     * and % cap divide by zero. Same eager ring as the Go queue path. */
+    llgo_osal_q_create_ring(raw, (uint32_t)queue_len, (uint32_t)item_size);
     osal_wifi_queue_t *w = osal_arena_malloc(sizeof(osal_wifi_queue_t));
     if (w == 0) {
         return 0;
@@ -435,9 +430,10 @@ void llgo_osal_wifi_delete_queue(void *q) {
         return;
     }
     uintptr_t h = w->handle;
-    if (h >= 1 && h <= OSAL_ISR_RING_MAX) {
-        osal_arena_free(s_isr_rings[h - 1]);
-        s_isr_rings[h - 1] = 0;
+    uint32_t raw = (uint32_t)(h & 0x0FFFFFFFu); /* drop the queue tag */
+    if (raw >= 1 && raw <= OSAL_ISR_RING_MAX) {
+        osal_arena_free(s_isr_rings[raw - 1]);
+        s_isr_rings[raw - 1] = 0;
     }
     llgo_osal_queue_delete((void *)h);
     osal_arena_free(w);
@@ -1275,6 +1271,24 @@ static void *osal_sram_malloc(size_t req) {
     size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
     if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
         ets_printf("[sram] EXHAUSTED req=%u off=%u\n", (unsigned)req, s_wifi_sram_off);
+        {
+            extern volatile uint32_t llgo_osal_alloc_ring_n;
+            extern volatile uint32_t llgo_osal_alloc_ring[64][3];
+            static uint32_t ex_dumped;
+            if (!ex_dumped) {
+                ex_dumped = 1;
+                uint32_t n = llgo_osal_alloc_ring_n;
+                ets_printf("[sram] ring n=%u\n", (unsigned)n);
+                for (uint32_t k = 0; k < 6u; k++) {
+                    uint32_t idx = (n - 1u - k) % 64u;
+                    ets_printf("[sram] ring -%u ra=%08x size=%u ptr=%08x\n",
+                               (unsigned)k,
+                               (unsigned)llgo_osal_alloc_ring[idx][0],
+                               (unsigned)llgo_osal_alloc_ring[idx][1],
+                               (unsigned)llgo_osal_alloc_ring[idx][2]);
+                }
+            }
+        }
         return NULL;
     }
     void *p = &s_wifi_sram[s_wifi_sram_off];
@@ -1783,11 +1797,24 @@ static int mi_ring_find(uint32_t q) {
     }
     return -1;
 }
+/* Probe: which blob caller asks for the 948/952/1306 host structures
+ * (the ones that exhaust the 64 KiB SRAM pool in the connected state).
+ * One line per size, first occurrence. */
+static void probe_size_ra(size_t size, void *ra) {
+    static uint32_t seen;
+    uint32_t bit = size == 948u ? 1u : size == 952u ? 2u : size == 1306u ? 4u : 0u;
+    if (bit && !(seen & bit)) {
+        seen |= bit;
+        extern int ets_printf(const char *, ...);
+        ets_printf("[sz] size=%u ra=%p\n", (unsigned)size, ra);
+    }
+}
 void *llgo_osal_malloc_internal(size_t size) {
     void *base = osal_sram_malloc(size + 0x300u);
     void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
     mi_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
+    probe_size_ra(size, __builtin_return_address(0));
     llgo_osal_minternal_n++;
     llgo_osal_minternal_last = (uint32_t)size;
     if (!base) llgo_osal_minternal_fail++;
@@ -1822,6 +1849,7 @@ void *llgo_osal_zalloc_internal(size_t size) {
 void *llgo_osal_wifi_malloc(size_t size) {
     void *p = osal_sram_malloc(size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
+    probe_size_ra(size, __builtin_return_address(0));
     return p;
 }
 void *llgo_osal_wifi_realloc(void *p, size_t size) { return osal_sram_realloc(p, size); }
@@ -1830,6 +1858,7 @@ void *llgo_osal_wifi_zalloc(size_t size) {
     void *p = osal_sram_calloc(1, size);
     llgo_osal_alloc_count++;
     if (p == 0) llgo_osal_alloc_fail++;
+    probe_size_ra(size, __builtin_return_address(0));
     return p;
 }
 
@@ -2159,6 +2188,33 @@ static bool s_cal_reserved;
 extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
+
+/* Minimal regi2c access for the BOD threshold field: S31 block REGI2C_ULP
+ * (0x61, bit mask BIT(6) in ANA_CONF1/2), register 0x05 bits 2:0.
+ * IDF's esp_brownout_init sets that field to 7 (lowest threshold) while the
+ * bootloader leaves the reset default and only enables the ana reset. */
+static int llgo_ulp_regi2c_xfer(uint8_t addr, uint8_t *data, int write) {
+    uint32_t mask = 1u << 6; /* REGI2C_ULP_BIT_MASK */
+    volatile uint32_t *conf1 = (volatile uint32_t *)0x2010f81cu;
+    volatile uint32_t *conf2 = (volatile uint32_t *)0x2010f820u;
+    uint32_t sel = (*conf2 & (mask << 4)) ? 0u : 1u;
+    *conf1 = (~(mask << 2)) & 0x00ffffffu;
+    volatile uint32_t *ctrl = (volatile uint32_t *)(0x2010f800u + sel * 4u);
+    uint32_t guard = 100000;
+    while (*ctrl & (1u << 25)) {
+        if (--guard == 0) return -1;
+    }
+    uint32_t v = 0x61u | ((uint32_t)addr << 8);
+    if (write) v |= (1u << 24) | ((uint32_t)*data << 16);
+    *ctrl = v;
+    guard = 100000;
+    while (*ctrl & (1u << 25)) {
+        if (--guard == 0) return -1;
+    }
+    if (!write) *data = (uint8_t)((*ctrl >> 16) & 0xff);
+    return 0;
+}
+
 void llgo_osal_phy_enable(void) {
     extern int ets_printf(const char *, ...);
     ets_printf("[phyen] enter\n");
@@ -2224,11 +2280,9 @@ void llgo_osal_phy_enable(void) {
      * modem domains=0x6) - while the previous all-F state here overrode
      * those maps after the BT bring-up had programmed them. The BT radio
      * must see exactly the reference state, not a stronger one. */
-    OSAL_REG32(0x20109C00u + 0x04u) |= 0x3E001000u; /* MODEM_SYSCON_CLK_CONF: i2c_mst_160m | modem_sec (pwdet left off, like IDF) */
-    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* bring-up force-on: dropped to 0 at runtime-gate handover */
-    OSAL_REG32(0x20109C00u + 0x0cu) |= 0xFFFFFF00u; /* bring-up ICG=0xF window */
-    OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
-    OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
+    /* Clock state comes from llgo_osal_wifi_clock_enable (clk_conf1
+     * 0x3BE7FF, LPCON 0x7, FORCE_ON 0, power_st 0x64646400 = the IDF
+     * modem_clock_module_enable set); nothing is ORed on top here. */
 
     /* [S31-RX probe] PMU full-window dump: hp_sys[0..2] (active/modem/sleep)
      * plus the lp block head, so regulator/bias/backup state can be diffed
@@ -2249,12 +2303,29 @@ void llgo_osal_phy_enable(void) {
         }
     }
 
+    ets_printf("[phyen] param_set enter\n");
     phy_init_param_set(1);
+    ets_printf("[phyen] param_set done\n");
+    {
+        uint8_t bod = 0;
+        int brc = llgo_ulp_regi2c_xfer(0x05, &bod, 0);
+        ets_printf("[phyen] bod rc=%d raw=%02x thr=%u\n", brc, bod, (unsigned)(bod & 7u));
+        if (brc == 0) {
+            uint8_t nb = (uint8_t)((bod & ~7u) | 7u);
+            llgo_ulp_regi2c_xfer(0x05, &nb, 1);
+            uint8_t rb = 0;
+            llgo_ulp_regi2c_xfer(0x05, &rb, 0);
+            ets_printf("[phyen] bod set thr=7 -> raw=%02x thr=%u\n", rb, (unsigned)(rb & 7u));
+        }
+    }
     if (!s_phy_calibrated) {
         /* No NVS (P1 stubs): no stored calibration data -> full calibration,
          * exactly IDF's first-boot path. The cal record is dropped instead of
          * persisted; every boot recalibrates. */
-        esp_phy_calibration_data_t *cal = osal_arena_calloc(1, sizeof(esp_phy_calibration_data_t));
+        static esp_phy_calibration_data_t s_phy_cal_buf;
+        esp_phy_calibration_data_t *cal = &s_phy_cal_buf;
+        memset(cal, 0, sizeof(*cal));
+        ets_printf("[phyen] cal=%p\n", (void *)cal);
         if (cal != 0) {
             /* Leaked deliberately: see the comment above. */
             s_cal_reserved = true;
@@ -2272,7 +2343,26 @@ void llgo_osal_phy_enable(void) {
  * leaves the radio able to receive but unable to transmit - exactly the
  * "beacons land, auth never leaves" symptom. The IDF control firmware ran
  * a FULL calibration on its first boot here and joined in 70ms. */
+    {
+        uint32_t c1 = OSAL_REG32(0x20109C00u + 0x14u);
+        uint32_t lc = OSAL_REG32(0x2010F000u + 0x18u);
+        uint32_t mc = OSAL_REG32(0x20587000u + 0x1e0u);
+        uint32_t fo = OSAL_REG32(0x20109C00u + 0x08u);
+        ets_printf("[phyen] clkchk conf1=%08x lpcon18=%08x mconf=%08x fo=%08x req=%d lp=%d\n",
+                   (unsigned)c1, (unsigned)lc, (unsigned)mc, (unsigned)fo,
+                   ((c1 & 0x38E5FFu) == 0x38E5FFu) ? 1 : 0,
+                   ((lc & 7u) == 7u) ? 1 : 0);
+        ets_printf("[phyen] clk2 test=%08x conf=%08x pst=%08x lpfo=%08x lppst=%08x pmu14=%08x\n",
+                   (unsigned)OSAL_REG32(0x20109C00u + 0x00u),
+                   (unsigned)OSAL_REG32(0x20109C00u + 0x04u),
+                   (unsigned)OSAL_REG32(0x20109C00u + 0x0cu),
+                   (unsigned)OSAL_REG32(0x2010F000u + 0x1cu),
+                   (unsigned)OSAL_REG32(0x2010F000u + 0x20u),
+                   (unsigned)OSAL_REG32(0x20704000u + 0x14u));
+    }
+    ets_printf("[phyen] reg_phy enter\n");
     int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
+    ets_printf("[phyen] reg_phy done rc=%d\n", cal_rc);
             /* [S31-PHYCAL probe - NOT for commit] calibration verdict + the
              * phy SRAM tables the TX path consumes: rc, the cal record's
              * head (checksum+rf results) and phy_param's head (TX power
@@ -2342,34 +2432,9 @@ void llgo_osal_phy_enable(void) {
     } else {
         phy_wakeup_init();
     }
-    /* Steady-state modem clock shape = the working-IDF reference state
-     * (master-idf-spp.raw REGDUMP, taken after its own calibration window):
-     * no FORCE_ON bits anywhere - the BB manages its own gating through the
-     * per-domain ICG maps (bt/fe=0x4, other modem domains=0x6) - so the
-     * radio runs under the same clock discipline as the reference. The
-     * calibration window above needed the force-ons; runtime must not.
-     *
-     * COLD-BOOT EXPERIMENT: the cleanup is deferred until after the RF
-     * bring-up calls below. On a power-cycled board the FE/RF clocks come
-     * out of the calibration window gated by the IDF ICG maps, and the
-     * blob's RF bring-up hangs on its first FE register access (warm boots
-     * never show this - the analog state survives from previous enables). */
-    /* modem_clock_module_enable(PERIPH_PHY_MODULE) equivalent (IDF
-     * modem_clock.c): OR the per-domain ICG defaults into the live
-     * registers, then enable the PHY device deps. Bit map (S31 enum):
-     * b0=ADC_FE b1=PRIVATE_FE b2=SOC_PLL_CG b3=COEX b4=I2C_MST
-     * b5=WIFI_APB b6=WIFI_BB_44M b7=WIFI_MAC b8=WIFI_BB b9=WIFI_BB_80X1
-     * b10=ETM b11=BT_MAC b12=BT_PERIPH b13=BT_APB b14=BT_I154_BB */
-    volatile uint32_t *syscon = (volatile uint32_t *)0x20109C00u;
-    volatile uint32_t *lpcon = (volatile uint32_t *)0x2010F000u;
-    /* MODEM_SYSCON CLK_CONF (0x00): the device clock enables, OR-merge */
-    syscon[0] |= 0x3E001000u;   /* i2c_mst_160m | modem_sec (PHY deps) */
-    /* MODEM_LPCON CLK_CONF: I2C master + wifipwr/coex/lp_timer live in
-     * the +0x18 CLK_CONF window (written above); +0x04 is LP_TIMER_CONF -
-     * the BT sleep-clock source mux. Writing select bits there ORs all
-     * four sources onto the mux, the btdm scheduler paces off that timer
-     * and the radio never schedules a slot (APIs ack, air stays silent,
-     * inquiry wedges). */
+    /* Modem clock/power state is owned by llgo_osal_wifi_clock_enable
+     * (the IDF modem_clock_module_enable set); phy_enable writes no clock
+     * registers of its own. */
     /* The wifi-side RF calls stay out of the BT-only phy path: IDF's BTDM
      * blob calls esp_phy_enable(PHY_MODEM_BT) directly - its wifi adapter
      * wrapper (phy_wifi_enable_set + WIFI tracking) is discarded at link
@@ -2406,9 +2471,6 @@ void llgo_osal_phy_enable(void) {
      * tracks a counter filling to 0x18, so the BB watchdog stays cleared
      * until the page-scan path is proven. */
     set_bb_wdg(false, false, 0, 0, false, false, true);
-    /* Steady-state cleanup (see the deferred comment above). */
-    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* LPCON bring-up force-on window */
-    OSAL_REG32(0x2010F000u + 0x20u) |= 0xFFFF0000u;
 
     /* RF window over: put every watchdog back the way the window found it.
      * The MWDT restore carries the CONF_UPDATE latch bit so a re-armed
@@ -2440,19 +2502,20 @@ void llgo_osal_wifi_reset_mac(void) {
     llgo_osal_wifi_reset_mac_impl();
 }
 
-/* wifi_clock_enable = periph_ctrl wifi_module_enable reduced to the modem
- * clock bring-up, mirrored from the working IDF firmware's idle state (gdb
- * dump, artifacts wifi-osal/logs/idf-gdb-dump.txt):
- *   - HP_SYS_CLKRST.modem_conf: apb+core clk on, out of reset;
- *   - MODEM_SYSCON.clk_conf_force_on (+0x0c): the wifi/bt/fe keep-clock
- *     bytes IDF leaves at 0x64 each;
- *   - MODEM_SYSCON.clk_conf_power_st maps (+0x14): raw value 0x0038e7ff;
- *     nibble sequence from LSB is f/f/7/e/8/3/0/0. The per-field name split
- *     (which nibble is zb/fe/bt/wifi icg vs modem_peri) is not verified
- *     against the IDF S31 header - only the whole-word idle value is
- *     evidence-backed. Do not re-derive field names from this comment.
- * Without the MODEM_SYSCON gates the wifi MAC block gets no clock and never
- * asserts its interrupt (the first scan attempt hung exactly there). */
+/* wifi_clock_enable = the IDF modem_clock_module_enable set for the
+ * PHY / PHY_CALIBRATION / WIFI modules (S31):
+ *   - MODEM_SYSCON.clk_conf (+0x04): |= 0x00201002 (i2c_mst_160m etc.;
+ *     OR so BT-side modem_sec/ble_timer/etm bits stay);
+ *   - MODEM_SYSCON.clk_conf_force_on (+0x08) = 0;
+ *   - MODEM_SYSCON.clk_conf_power_st (+0x0c) = 0x64646400 (per-domain ICG
+ *     map = modem_clock_domain_icg_config defaults);
+ *   - MODEM_SYSCON.clk_conf1 (+0x14) = 0x3BE7FF (PHY + PHY_CALIBRATION +
+ *     WIFI clock deps; IDF asserts PHY_INIT_MODEM_CLOCK_REQUIRED_BITS
+ *     0x38E5FF, a subset);
+ *   - MODEM_LPCON.clk_conf (+0x18) = 0x7 (wifipwr|coex|i2c_mst),
+ *     force_on (+0x1c) = 0x4, power_st (+0x20) = 0x66660000.
+ * Without these gates the wifi MAC block gets no clock and never asserts
+ * its interrupt (the first scan attempt hung exactly there). */
 #define OSAL_MODEMSYS_BASE 0x20109C00u /* MODEM_BASE(0x20100000)+0x9c00 */
 
 /* Clock bring-up, transcribed from esp-hal esp-radio's esp32s31
@@ -2492,28 +2555,49 @@ void llgo_osal_wifi_clock_enable(void) {
     conf |= (1u << 5);                         /* re-enable modem_xtal_clk_en */
     OSAL_REG32(0x20587000u + 0x1e0u) = conf;
 
-    /* The blob calls this around every radio window. The POWER_ST registers
-     * (+0x0c / +0x20) carry the per-PMU-state ICG maps the BT bring-up
-     * programmed (bt/fe 0x4, other domains 0x6 - the IDF working state), and
-     * the old direct all-F stores here re-gated modem domains mid-window:
-     * half-gated APB writes during active radio windows tore heap objects
-     * byte-shifted (the "index out of range" family, B4-FAULT-REPORT
-     * round 14). Full-power policy: root clocks stay on, POWER_ST stays
-     * exactly as the bring-up left it, per-window clock enable/disable are
-     * no-ops. The OR-writes below only ever set already-set bits. */
-    /* Window shape = the IDF reference read back off this board
-     * (idf-v6.1.1 wifi/scan AFTER-SCAN register dump; that boot scans 12
-     * APs). The previous all-F force-on window here re-gated the modem
-     * domains the ICG maps manage - the wifi MAC then gets no working
-     * clock window and never raises interrupts (TX+RX both silent,
-     * trapcount stays 0 through a full scan). */
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x04u) = 0x00201002u;
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x08u) = 0x00000000u;
+    /* The blob calls this around every radio window, so every write below
+     * stores the full IDF modem_clock state (idempotent): the clk_conf1
+     * 0x3BE7FF / LPCON 0x7 values must survive a re-call after
+     * phy_enable has run. */
+    {
+        /* IDF pulses rst_wifibb before enabling the BB clocks
+         * (modem_clock_wifi_bb_configure); once per boot is enough. */
+        static int s_wifibb_rst_done;
+        if (!s_wifibb_rst_done) {
+            s_wifibb_rst_done = 1;
+            OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) |= (1u << 8);
+            for (volatile int i = 0; i < 100; i++) {
+            }
+            OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) &= ~(1u << 8);
+        }
+    }
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x00u) |= 0x3E001000u;
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x04u) |= 0x7E601002u;
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x08u) |= 0x0000001Fu;
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) = 0x64646400u;
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) = 0x0038E7FFu;
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) = 0x00000001u;
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x1cu) = 0x00000004u;
+    /* clk_conf1: IDF's PHY + PHY_CALIBRATION + WIFI clock deps
+     * (0x38E5FF required bits plus wifimac/bt_apb/btbb) = 0x3BE7FF,
+     * plus fe_20m/fe_40m (bits 11/12): esp-phy's esp32s31 enable_phy
+     * sets the full front-end clock group (fe_apb, fe_20m, fe_40m,
+     * fe_80m, fe_160m, fe_dac, fe_pwdet_adc, fe_adc) and wraps the
+     * calibration in with_calibration_clocks, which also forces
+     * clk_conf bit 28 (clk_modem_sec_apb_en).
+     * LPCON clk_conf: wifipwr | coex | i2c_mst = 0x7. */
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) = 0x003FFFFFu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) = 0x0000000Fu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x1cu) = 0x00000007u;
     OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x20u) = 0x66660000u;
+    /* PMU_HP_ACTIVE_ICG_MODEM_REG.DIG_ICG_MODEM_CODE (0x20704014 bits
+     * 31:30) selects which bit of the clk_conf_power_st st_map applies to
+     * the modem clock domains. Reset value 0 = SLEEP; the st_maps written
+     * above (0x64646400) carry no SLEEP bit, so with code 0 every modem
+     * clock is gated regardless of clk_conf1. IDF's pmu_init sets it to
+     * ACTIVE(2) and pulses the IMM latch. */
+    /* PMU registers survive soft reset; clear DIG_ICG_MODEM_CODE back to
+     * SLEEP(0) so the v114 wide state is reproduced exactly (v114's PMU
+     * dump had 0x20704014 = 0). */
+    OSAL_REG32(0x20704000u + 0x14u) |= 0x80000000u;
+    OSAL_REG32(0x20704000u + 0x104u) = (1u << 31);
 }
 
 /* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf

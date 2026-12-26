@@ -86,7 +86,22 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+
+	_ "unsafe"
 )
+
+// assocTimeoutAddr is the runtime address of the blob's assoc-timeout
+// timer callback (the fn the blob hands to _timer_arm for the connect
+// timer in the assoc state). Resolved by symbol: it shifts every link.
+//
+//go:linkname assocTimeoutAddr C.llgo_cnx_assoc_timeout_p
+var assocTimeoutAddr uintptr
+
+// authTimeoutAddr is the blob's 1000 ms AUTH-state timer callback
+// (cnx_auth_timeout). Same symbol-resolved contract as assocTimeoutAddr.
+//
+//go:linkname authTimeoutAddr C.llgo_cnx_auth_timeout_p
+var authTimeoutAddr uintptr
 
 // OSI_FUNCS_TIME_BLOCKING: the library's "wait forever" tick count
 // (wifi_os_adapter.h). Ticks are milliseconds in this OSAL
@@ -1294,6 +1309,9 @@ func timerService() {
 				timerMaxLate = late
 			}
 			timerFireCount++
+			if fire[i].fn == authTimeoutAddr {
+				println("[tfire] cnx_auth_timeout fired")
+			}
 			callVoidPtr(fire[i].fn, fire[i].arg)
 		}
 
@@ -1367,6 +1385,14 @@ var timerTrace bool
 
 func TimerTraceSet(on bool) { timerTrace = on }
 
+// authTimerStretch widens the blob's 1000 ms AUTH-state timer (cnx_auth_timeout)
+// to 10 s. The auth response lands ~2.1 s after the auth frame - the very
+// moment the unstretched timer expires - so the widened window separates a
+// timing race from a real RX drop. Off by default.
+var authTimerStretch bool
+
+func AuthTimerStretchSet(on bool) { authTimerStretch = on }
+
 func timerArm(h uintptr, ms uint32, repeat bool) {
 	armMsCount++
 	i := timerArmN % 8
@@ -1374,6 +1400,21 @@ func timerArm(h uintptr, ms uint32, repeat bool) {
 	timerMu.Lock()
 	fn := t.fn
 	timerMu.Unlock()
+	// full arm trace: the state-3 RX stop has no config write, so check
+	// whether the blob arms any short timer/callback right after the
+	// auth->assoc transition.
+	println("[tarm] ms=", int(ms), "fn=", int(fn), "rep=", repeat)
+	if ms == 1000 {
+		println("[tarm1000] h=", int(h), "fn=", int(fn))
+		if fn == assocTimeoutAddr {
+			println("[tarm1000] assoc timeout: stretch 1000->10000")
+			ms = 10000
+		}
+		if fn == authTimeoutAddr && authTimerStretch {
+			println("[tarm1000] auth timeout: stretch 1000->10000")
+			ms = 10000
+		}
+	}
 	rep := int32(0)
 	if repeat {
 		rep = 1
