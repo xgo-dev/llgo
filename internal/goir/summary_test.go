@@ -1,6 +1,9 @@
 package goir
 
 import (
+	"go/ast"
+	"go/constant"
+	gotypes "go/types"
 	"slices"
 	"testing"
 
@@ -231,5 +234,27 @@ func TestFuncBodyHashIgnoresUnrelatedSymbolsAndArenaTypeSharing(t *testing.T) {
 	}
 	if FuncBodyHash(nShared) == FuncBodyHash(nChanged) {
 		t.Fatal("changing recursive Node struct definition must change FuncBodyHash")
+	}
+}
+
+func TestEncodeStaticAddrOrFuncAVRTwoBytePointer(t *testing.T) {
+	pkg := NewPackage("example.com/avr", 4, 4)
+	u8TID := pkg.AddBasicType(TypeUint8)
+	ptr2TID := TypeID(len(pkg.types))
+	pkg.types = append(pkg.types, typeRecord{
+		id: ptr2TID, kind: TypePointer, size: 2, align: 2, hasPtrs: true, elemID: u8TID,
+	})
+	addrExpr := &ast.BasicLit{Value: "0x0025"}
+	b := &pkgBuilder{
+		pkg: pkg,
+		info: &gotypes.Info{
+			Types: map[ast.Expr]gotypes.TypeAndValue{
+				addrExpr: {Value: constant.MakeUint64(0x0025)},
+			},
+		},
+	}
+	buf, relocs, ok := (&staticInitEncoder{b: b}).encodeAddrOrFunc(addrExpr, pkg.Type(ptr2TID))
+	if !ok || len(relocs) != 0 || len(buf) != 2 || buf[0] != 0x25 || buf[1] != 0x00 {
+		t.Fatalf("encodeAddrOrFunc(2B ptr) = (%x, %+v, %v), want (2500, nil, true)", buf, relocs, ok)
 	}
 }

@@ -541,3 +541,103 @@ func TestNoEscapeForeignIntrinsicAndRuntimeNoSplitSuspendSkip(t *testing.T) {
 		t.Fatalf("escaping OpForeignCall alloc op = %v, want OpHeapAlloc", got)
 	}
 }
+
+func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
+	// 1. Intrinsics (unsafe.Slice, llgo.syscall, llgo.asm, llvm.memcpy) prevent UAF stack promotion
+	//    and prevent zero-copy FlagDStack on []byte(s).
+	p := goir.NewPackage("example.com/escintr", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	u8 := p.AddBasicType(goir.TypeUint8)
+	strT := p.AddBasicType(goir.TypeString)
+	bytesT := p.AddSliceType(u8)
+	ptrI64 := p.AddPointerType(i64)
+	ptrPtrI64 := p.AddPointerType(ptrI64)
+	uptr := p.AddBasicType(goir.TypeUnsafePtr)
+	sliceI64 := p.AddSliceType(i64)
+
+	fb := p.NewFuncBuilder("example.com/escintr.UseIntrinsics", p.AddFuncType([]goir.TypeID{uptr, strT}, nil, directive.CallConvGo, false))
+	b0 := fb.NewBlock()
+	c1, c8 := b0.AddConstInt(i64, 1), b0.AddConstInt(i64, 8)
+
+	aSlice, m1 := b0.AddMemOp(goir.OpAlloc, fb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aSliceID := aSlice[0].Arg(0).ID()
+	_, m2 := b0.AddMemOp(goir.OpIntrinsic, m1.ID(), 0, p.AddSymbol("unsafe.Slice"), 0, []goir.TypeID{sliceI64}, aSlice[0].ID(), c1.ID())
+
+	aSys, m3 := b0.AddMemOp(goir.OpAlloc, m2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aSysID := aSys[0].Arg(0).ID()
+	_, m4 := b0.AddMemOp(goir.OpIntrinsic, m3.ID(), 0, p.AddSymbol("llgo.syscall"), 0, []goir.TypeID{i64}, aSys[0].ID())
+
+	aAsm, m5 := b0.AddMemOp(goir.OpHeapAlloc, m4.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aAsmID := aAsm[0].Arg(0).ID()
+	_, m6 := b0.AddMemOp(goir.OpIntrinsic, m5.ID(), 0, p.AddSymbol("llgo.asm"), 0, nil, aAsm[0].ID())
+
+	aMem, m7 := b0.AddMemOp(goir.OpAlloc, m6.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aMemID := aMem[0].Arg(0).ID()
+	symMemcpy := p.AddSymbol("llvm.memcpy.p0.p0.i64")
+	_, m8 := b0.AddMemOp(goir.OpLLVMIntrinsic, m7.ID(), 0, symMemcpy, 0, nil, fb.Param(0), aMem[0].ID(), c8.ID())
+
+	conv, m9 := b0.AddMemOp(goir.OpConvert, m8.ID(), 0, 0, bytesT, []goir.TypeID{bytesT}, fb.Param(1))
+	convID := conv[0].Arg(0).ID()
+	_, _ = b0.AddMemOp(goir.OpLLVMIntrinsic, m9.ID(), 0, symMemcpy, 0, nil, conv[0].ID(), fb.Param(0), c8.ID())
+	b0.Set(goir.Ret())
+	_ = p.AddFunc(fb)
+
+	// 2. Loop alloc stored into outer-loop box stays heap; stored into inner-loop box promotes to stack.
+	lfb := p.NewFuncBuilder("example.com/escintr.LoopStore", p.AddFuncType([]goir.TypeID{i64}, nil, directive.CallConvGo, false))
+	lb0, lbHead, lbBody, lbExit := lfb.NewBlock(), lfb.NewBlock(), lfb.NewBlock(), lfb.NewBlock()
+	lc0, lc1 := lb0.AddConstInt(i64, 0), lb0.AddConstInt(i64, 1)
+	outerBox, lm1 := lb0.AddMemOp(goir.OpHeapAlloc, lfb.InitMem(), 0, 0, ptrI64, []goir.TypeID{ptrPtrI64})
+	outerBoxID := outerBox[0].Arg(0).ID()
+	lb0.Set(goir.Plain(lbHead.BlockID()))
+
+	iPhi := lbHead.AddPhi(i64, lc0.ID())
+	mPhi := lbHead.AddPhi(p.MemType(), lm1.ID())
+	lbHead.Set(goir.If(lbHead.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, iPhi.ID(), lfb.Param(0)).ID(), lbBody.BlockID(), lbExit.BlockID()))
+
+	escInLoop, ml1 := lbBody.AddMemOp(goir.OpHeapAlloc, mPhi.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	escInLoopID := escInLoop[0].Arg(0).ID()
+	_, ml2 := lbBody.AddMemOp(goir.OpStore, ml1.ID(), 0, 0, 0, nil, outerBox[0].ID(), escInLoop[0].ID())
+	innerBox, ml3 := lbBody.AddMemOp(goir.OpHeapAlloc, ml2.ID(), 0, 0, ptrI64, []goir.TypeID{ptrPtrI64})
+	innerBoxID := innerBox[0].Arg(0).ID()
+	localInLoop, ml4 := lbBody.AddMemOp(goir.OpHeapAlloc, ml3.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	localInLoopID := localInLoop[0].Arg(0).ID()
+	_, ml5 := lbBody.AddMemOp(goir.OpStore, ml4.ID(), 0, 0, 0, nil, innerBox[0].ID(), localInLoop[0].ID())
+	iNext := lbBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, iPhi.ID(), lc1.ID())
+	lbBody.Set(goir.Plain(lbHead.BlockID(),
+		goir.PhiIncoming{Phi: iPhi.ID(), Value: iNext.ID()},
+		goir.PhiIncoming{Phi: mPhi.ID(), Value: ml5.ID()},
+	))
+	lbExit.Set(goir.Ret())
+	_ = p.AddFunc(lfb)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := escape.Run(work, nil, escape.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("escape.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+
+	fn := work.Func("example.com/escintr.UseIntrinsics")
+	for _, tc := range []struct {
+		name string
+		id   ssa.ValueID
+	}{{"unsafe.Slice", aSliceID}, {"llgo.syscall", aSysID}, {"llgo.asm", aAsmID}, {"llvm.memcpy", aMemID}} {
+		if got := fn.Value(tc.id).Op(); got != goir.OpHeapAlloc {
+			t.Fatalf("%s arg must remain OpHeapAlloc, got %s", tc.name, got)
+		}
+	}
+	if fn.Value(convID).UsesDStack() {
+		t.Fatal("[]byte(s) passed to OpLLVMIntrinsic must not use FlagDStack")
+	}
+
+	lfn := work.Func("example.com/escintr.LoopStore")
+	if lfn.Value(outerBoxID).Op() != goir.OpAlloc || lfn.Value(escInLoopID).Op() != goir.OpHeapAlloc ||
+		lfn.Value(innerBoxID).Op() != goir.OpAlloc || lfn.Value(localInLoopID).Op() != goir.OpAlloc {
+		t.Fatalf("LoopStore promotion mismatch: outer=%s esc=%s inner=%s local=%s",
+			lfn.Value(outerBoxID).Op(), lfn.Value(escInLoopID).Op(),
+			lfn.Value(innerBoxID).Op(), lfn.Value(localInLoopID).Op())
+	}
+}
