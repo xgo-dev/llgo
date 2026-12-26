@@ -137,6 +137,43 @@ func UnsafeSlice(p *byte, n int) []byte {
 func UnsafeString(p *byte, n int) string {
 	return unsafe.String(p, n)
 }
+
+func PureIfaceEqNil(a any) bool {
+	return a == nil
+}
+
+func PureIfaceNeNil(a any) bool {
+	return nil != a
+}
+
+type blankIfaceStruct struct {
+	_ any
+	x int
+}
+
+func PureBlankIfaceStructEq(a, b blankIfaceStruct) bool {
+	return a == b
+}
+
+func IfaceEqDiscard(a, b any) {
+	_ = a == b
+}
+
+func IfaceNeDiscard(a, b any) {
+	_ = a != b
+}
+
+type ifaceBox struct {
+	v any
+}
+
+func StructIfaceEqDiscard(a, b ifaceBox) {
+	_ = a == b
+}
+
+func ArrayIfaceEqDiscard(a, b [2]any) {
+	_ = a == b
+}
 `
 	pkg := buildFromSource(t, "example.com/panicleaf", src, nil, directive.ScopeUser, nil, nil)
 	sum := pkg.Summary()
@@ -149,6 +186,9 @@ func UnsafeString(p *byte, n int) string {
 		"example.com/panicleaf.PureDivConst",
 		"example.com/panicleaf.PureShiftConst",
 		"example.com/panicleaf.PureShiftUnsigned",
+		"example.com/panicleaf.PureIfaceEqNil",
+		"example.com/panicleaf.PureIfaceNeNil",
+		"example.com/panicleaf.PureBlankIfaceStructEq",
 	}
 	for _, sym := range pureSyms {
 		fs, ok := sum.Func(sym)
@@ -173,6 +213,10 @@ func UnsafeString(p *byte, n int) string {
 		"example.com/panicleaf.SliceToArrayPtr",
 		"example.com/panicleaf.UnsafeSlice",
 		"example.com/panicleaf.UnsafeString",
+		"example.com/panicleaf.IfaceEqDiscard",
+		"example.com/panicleaf.IfaceNeDiscard",
+		"example.com/panicleaf.StructIfaceEqDiscard",
+		"example.com/panicleaf.ArrayIfaceEqDiscard",
 	}
 	for _, sym := range panickingSyms {
 		fs, ok := sum.Func(sym)
@@ -184,6 +228,24 @@ func UnsafeString(p *byte, n int) string {
 		}
 		if fs.IsLocallyPureLeaf() {
 			t.Fatalf("%s: panicking leaf must NOT have IsLocallyPureLeaf() == true: %+v", sym, fs)
+		}
+	}
+
+	for _, tc := range []struct {
+		sym string
+		op  goir.Op
+	}{
+		{"example.com/panicleaf.IfaceEqDiscard", goir.OpCmpEQ},
+		{"example.com/panicleaf.IfaceNeDiscard", goir.OpCmpNE},
+		{"example.com/panicleaf.StructIfaceEqDiscard", goir.OpCmpEQ},
+		{"example.com/panicleaf.ArrayIfaceEqDiscard", goir.OpCmpEQ},
+	} {
+		fn := pkg.Func(tc.sym)
+		if !fn.Valid() {
+			t.Fatalf("missing function %s", tc.sym)
+		}
+		if got := countOp(fn, tc.op); got != 1 {
+			t.Fatalf("%s: discarded panicking %s must not be pruned (count=%d)\n%s", tc.sym, tc.op, got, fn.String())
 		}
 	}
 }

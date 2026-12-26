@@ -102,7 +102,8 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 			for i := range targs.Len() {
 				parts[i] = canonicalTypeName(targs.At(i), localNames)
 			}
-			return base + "[" + strings.Join(parts, ",") + "]"
+			baseNoGen, genSuffix := splitLocalVargenSuffix(base)
+			return baseNoGen + "[" + strings.Join(parts, ",") + "]" + genSuffix
 		}
 		return base
 	case *gotypes.Pointer:
@@ -335,6 +336,14 @@ func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 		name := canonicalTypeName(x, tl.b.localNamedScope)
 		id, exists := tl.namedByKey[name]
 		if !exists {
+			if obj := x.Obj(); obj != nil {
+				tl.b.recordGoPkgName(obj.Pkg())
+			}
+			if targs := x.TypeArgs(); targs != nil && targs.Len() > 0 {
+				for i := range targs.Len() {
+					tl.b.recordTypePkgNames(targs.At(i), nil)
+				}
+			}
 			id = tl.b.pkg.DeclareNamedType(name)
 			tl.namedByKey[name] = id
 			tl.pendingNamed = append(tl.pendingNamed, x)
@@ -492,6 +501,7 @@ func (tl *typeLowerer) lowerStructFields(st *gotypes.Struct, layout types.Layout
 		pkgPath := ""
 		if f.Pkg() != nil {
 			pkgPath = f.Pkg().Path()
+			tl.b.recordGoPkgName(f.Pkg())
 		}
 		var off int64
 		if i < len(layout.FieldOffsets) {
@@ -541,6 +551,7 @@ func (tl *typeLowerer) lowerInterfaceMethods(iface *gotypes.Interface) []MethodD
 		pkgPath := ""
 		if m.Pkg() != nil {
 			pkgPath = m.Pkg().Path()
+			tl.b.recordGoPkgName(m.Pkg())
 		}
 		methods[i] = MethodDesc{
 			Name:    m.Name(),

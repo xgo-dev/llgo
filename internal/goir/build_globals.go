@@ -195,15 +195,30 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 	prevInfo := b.info
 	prevFSet := b.fset
+	prevGenScope := b.curGenScope
+	prevGenArgs := b.curGenTypeArgs
 	if inst.info != nil {
 		b.info = inst.info
 	}
 	if inst.fset != nil {
 		b.fset = inst.fset
 	}
+	var genScope *gotypes.Scope
+	if inst.decl != nil {
+		if inst.decl.Type != nil {
+			genScope = b.info.Scopes[inst.decl.Type]
+		}
+		if genScope == nil && inst.decl.Body != nil {
+			genScope = b.info.Scopes[inst.decl.Body]
+		}
+	}
+	b.curGenScope = genScope
+	b.curGenTypeArgs = inst.typeArgs
 	defer func() {
 		b.info = prevInfo
 		b.fset = prevFSet
+		b.curGenScope = prevGenScope
+		b.curGenTypeArgs = prevGenArgs
 	}()
 
 	if inst.decl != nil && inst.decl.Body != nil {
@@ -427,11 +442,6 @@ func (b *pkgBuilder) buildPkgInit() error {
 	return nil
 }
 
-type localSubstKey struct {
-	obj      *gotypes.TypeName
-	substKey string
-}
-
 func (fl *funcLowerer) getSubstKey() string {
 	if fl.substCacheKey != "" || len(fl.subst) == 0 {
 		return fl.substCacheKey
@@ -447,33 +457,6 @@ func (fl *funcLowerer) getSubstKey() string {
 	slices.Sort(parts)
 	fl.substCacheKey = strings.Join(parts, ";")
 	return fl.substCacheKey
-}
-
-func (fl *funcLowerer) substLocalNamed(x *gotypes.Named, seen map[gotypes.Type]gotypes.Type) *gotypes.Named {
-	origObj := x.Obj()
-	if origObj == nil {
-		return x
-	}
-	k := localSubstKey{obj: origObj, substKey: fl.getSubstKey()}
-	if prev, ok := fl.b.localSubstNamed[k]; ok {
-		return prev
-	}
-	newTN := gotypes.NewTypeName(origObj.Pos(), origObj.Pkg(), origObj.Name(), nil)
-	nn := gotypes.NewNamed(newTN, nil, nil)
-	localName := origObj.Name()
-	if scopeName, ok := fl.b.localNamedScope[origObj]; ok {
-		if dot := strings.LastIndexByte(scopeName, '.'); dot >= 0 && dot+1 < len(scopeName) {
-			localName = scopeName[dot+1:]
-		}
-	}
-	fl.b.localNamedScope[newTN] = fl.sym + "." + localName
-	fl.b.localSubstNamed[k] = nn
-	if seen == nil {
-		seen = make(map[gotypes.Type]gotypes.Type)
-	}
-	seen[x] = nn
-	nn.SetUnderlying(fl.substTypeSeen(x.Underlying(), seen))
-	return nn
 }
 
 func (fl *funcLowerer) substType(t gotypes.Type) gotypes.Type {
@@ -535,10 +518,12 @@ func (fl *funcLowerer) substTypeSeen(t gotypes.Type, seen map[gotypes.Type]gotyp
 		return gotypes.NewChan(x.Dir(), e)
 	case *gotypes.Named:
 		targs := x.TypeArgs()
+		obj := x.Obj()
+		localToGen := isTypeNameInScope(obj, fl.enclosingGenScope)
 		if targs == nil || targs.Len() == 0 {
-			if obj := x.Obj(); obj != nil && obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() &&
-				containsUninstantiatedTypeParam(x.Underlying(), nil) {
-				return fl.substLocalNamed(x, seen)
+			if obj != nil && obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() &&
+				(localToGen || containsUninstantiatedTypeParam(x.Underlying(), nil)) {
+				return fl.substLocalNamed(x, nil, seen)
 			}
 			return x
 		}
@@ -550,6 +535,9 @@ func (fl *funcLowerer) substTypeSeen(t gotypes.Type, seen map[gotypes.Type]gotyp
 			if na != targs.At(i) {
 				changed = true
 			}
+		}
+		if localToGen {
+			return fl.substLocalNamed(x, newArgs, seen)
 		}
 		if !changed {
 			return x

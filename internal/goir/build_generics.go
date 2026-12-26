@@ -216,14 +216,56 @@ func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGene
 		return nil, fmt.Errorf("goir: type-check generic body for %q: %w", gp.PkgPath, err)
 	}
 	decls := make(map[string]extGenericDecl)
+	extGen := 0
+	indexExtLocal := func(root ast.Node) {
+		if root == nil {
+			return
+		}
+		ast.Inspect(root, func(n ast.Node) bool {
+			if fl, ok := n.(*ast.FuncLit); ok && fl.Body != nil {
+				b.indexedLocalTypes[fl.Body] = true
+				return true
+			}
+			ts, ok := n.(*ast.TypeSpec)
+			if !ok || ts.Name == nil || ts.Assign.IsValid() {
+				return true
+			}
+			if tn, ok := info.Defs[ts.Name].(*gotypes.TypeName); ok && tn != nil {
+				if _, exists := b.localNamedScope[tn]; exists {
+					return true
+				}
+				extGen++
+				b.localNamedGen[tn] = extGen
+				b.localNamedScope[tn] = formatLocalTypeName(gp.PkgPath, tn.Name(), nil, nil, extGen)
+			}
+			return true
+		})
+	}
 	for _, f := range parsedFiles {
 		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Name == nil || fd.Body == nil {
-				continue
-			}
-			if fn, ok := info.Defs[fd.Name].(*gotypes.Func); ok && fn != nil {
-				decls[genericDeclKey(fn)] = extGenericDecl{fn: fn, decl: fd}
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					b.indexedLocalTypes[d.Body] = true
+					indexExtLocal(d.Body)
+				}
+				if d.Name == nil || d.Body == nil {
+					continue
+				}
+				if fn, ok := info.Defs[d.Name].(*gotypes.Func); ok && fn != nil {
+					decls[genericDeclKey(fn)] = extGenericDecl{fn: fn, decl: d}
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						for _, valExpr := range vs.Values {
+							indexExtLocal(valExpr)
+						}
+					}
+				}
 			}
 		}
 	}

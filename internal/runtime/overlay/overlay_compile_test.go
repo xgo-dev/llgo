@@ -410,15 +410,22 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				`@"reflect.typehash"`, `@"runtime.memhash"`, `@"runtime.strhash"`,
 				`@"runtime.strequal"`, `@"runtime.interequal"`, `@"runtime.nilinterequal"`,
 				`@"runtime.rtReflectAddOff"`, `@"runtime.rtReflectResolveOff"`, `@fcntl(i32, i32, ...)`,
+				`call ptr @"llvm.frameaddress.p0"(i32 0)`,
 			},
 		},
 		{
 			goos: "linux", goarch: "amd64",
-			wantIR: []string{`@"reflect.typehash"`, `@"runtime.memhash"`, `asm sideeffect "syscall"`},
+			wantIR: []string{
+				`@"reflect.typehash"`, `@"runtime.memhash"`, `asm sideeffect "syscall"`,
+				`call ptr @"llvm.frameaddress.p0"(i32 0)`,
+			},
 		},
 		{
 			goos: "linux", goarch: "arm64",
-			wantIR: []string{`@"reflect.typehash"`, `@"runtime.memhash"`, `asm sideeffect "svc #0"`},
+			wantIR: []string{
+				`@"reflect.typehash"`, `@"runtime.memhash"`, `asm sideeffect "svc #0"`,
+				`call ptr @"llvm.frameaddress.p0"(i32 0)`,
+			},
 		},
 		{
 			goos: "linux", goarch: "386",

@@ -72,13 +72,14 @@ type emitter struct {
 
 	ctors []ctorEntry
 
-	dbg              *debugState
-	dbgBuf           strings.Builder
-	lineTableOnly    bool
-	pclnNeedELFStart bool
-	pclnNeedELFEnd   bool
-	pclnNeedCOFFA    bool
-	pclnNeedCOFFZ    bool
+	dbg                *debugState
+	dbgBuf             strings.Builder
+	lineTableOnly      bool
+	pclnNeedELFStart   bool
+	pclnNeedELFEnd     bool
+	pclnNeedCOFFA      bool
+	pclnNeedCOFFZ      bool
+	pclnNeedAnchorDecl bool
 
 	out strings.Builder
 }
@@ -171,7 +172,7 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 	// Emit unsized `[0 x i8]` rather than 1-byte `i8` so LLVM AA / InstCombine
 	// never treats GEP inbounds offsets >= 1 on cross-module globals as poison.
 	extGlobals := e.collectExternalGlobals()
-	if len(extGlobals) > 0 || e.pclnNeedELFStart || e.pclnNeedELFEnd || e.pclnNeedCOFFA || e.pclnNeedCOFFZ {
+	if len(extGlobals) > 0 || e.pclnNeedELFStart || e.pclnNeedELFEnd || e.pclnNeedCOFFA || e.pclnNeedCOFFZ || e.pclnNeedAnchorDecl {
 		e.out.WriteByte('\n')
 		for _, sym := range extGlobals {
 			e.out.WriteString(quoteSym(sym))

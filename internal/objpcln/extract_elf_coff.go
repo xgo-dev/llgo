@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -16,10 +16,10 @@ type elfGroupRef struct {
 	secIdx  int
 }
 
-func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+func extractELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*FuncRecord, error) {
 	ef, err := elf.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: parse ELF: %w", err)
+		return nil, fmt.Errorf("objpcln: parse ELF: %w", err)
 	}
 	defer ef.Close()
 
@@ -41,7 +41,6 @@ func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcln
 		curBase = (curBase + span + 15) &^ 15
 	}
 
-	// Map section index -> COMDAT group signature symbol + group section index.
 	secGroup := collectELFSectionGroups(ef, syms)
 
 	type secSym struct {
@@ -55,17 +54,14 @@ func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcln
 		if int(s.Section) <= 0 || int(s.Section) >= len(ef.Sections) {
 			continue
 		}
-		if ef.Sections[s.Section].Flags&elf.SHF_EXECINSTR == 0 {
-			continue
-		}
-		if s.Name == "" {
+		if ef.Sections[s.Section].Flags&elf.SHF_EXECINSTR == 0 || s.Name == "" {
 			continue
 		}
 		// ef.Symbols() omits STN_UNDEF (index 0), so true ELF symtab index is i+1.
 		bySec[s.Section] = append(bySec[s.Section], secSym{name: s.Name, value: s.Value, size: s.Size, symIdx: uint32(i + 1)})
 	}
 
-	var funcs []*pclnFuncRecord
+	var funcs []*FuncRecord
 	for secIdx, list := range bySec {
 		slices.SortFunc(list, func(a, b secSym) int {
 			if a.value != b.value {
@@ -89,28 +85,28 @@ func extractPCLNELFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcln
 			if sz == 0 && nextAddr[i] > rs.value {
 				sz = nextAddr[i] - rs.value
 			}
-			funcs = append(funcs, &pclnFuncRecord{
-				asmSym:         meta.asmSym,
-				origSym:        meta.sym,
-				goName:         meta.goName,
-				addr:           base + rs.value,
-				fnSize:         uint32(sz),
-				flags:          meta.flags,
-				symIdx:         rs.symIdx,
-				funcSecIdx:     int(secIdx),
-				elfGroupSecIdx: grp.secIdx,
-				elfGroup:       grp.sigName,
+			funcs = append(funcs, &FuncRecord{
+				AsmSym:         meta.asmSym,
+				OrigSym:        meta.sym,
+				GoName:         meta.goName,
+				Addr:           base + rs.value,
+				FnSize:         uint32(sz),
+				Flags:          meta.flags,
+				SymIdx:         rs.symIdx,
+				FuncSecIdx:     int(secIdx),
+				ELFGroupSecIdx: grp.secIdx,
+				ELFGroup:       grp.sigName,
 			})
 		}
 	}
 	if len(funcs) == 0 {
 		return nil, nil
 	}
-	slices.SortFunc(funcs, func(a, b *pclnFuncRecord) int {
-		if a.addr < b.addr {
+	slices.SortFunc(funcs, func(a, b *FuncRecord) int {
+		if a.Addr < b.Addr {
 			return -1
 		}
-		if a.addr > b.addr {
+		if a.Addr > b.Addr {
 			return 1
 		}
 		return 0
@@ -128,7 +124,6 @@ func collectELFSectionGroups(ef *elf.File, syms []elf.Symbol) map[int]elfGroupRe
 		if sec.Type != elf.SHT_GROUP {
 			continue
 		}
-		// SHT_GROUP sh_info holds the 1-based symbol table index of the group signature.
 		symIdx := int(sec.Info) - 1
 		if symIdx < 0 || symIdx >= len(syms) {
 			continue
@@ -225,7 +220,7 @@ func applyELFDebugRelocs(
 	rdata, buf []byte,
 	resolveSym func(uint32) (uint64, bool),
 ) {
-	entSz := 16
+	entSz := 8
 	if class == elf.ELFCLASS64 {
 		if isRela {
 			entSz = 24
@@ -234,8 +229,6 @@ func applyELFDebugRelocs(
 		}
 	} else if isRela {
 		entSz = 12
-	} else {
-		entSz = 8
 	}
 	for off := 0; off+entSz <= len(rdata); off += entSz {
 		var rOff uint64
@@ -317,10 +310,10 @@ func elfAbsRelocWidth(mach elf.Machine, rType uint32) int {
 	return 0
 }
 
-func extractPCLNCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+func extractCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*FuncRecord, error) {
 	pf, err := pe.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: parse COFF: %w", err)
+		return nil, fmt.Errorf("objpcln: parse COFF: %w", err)
 	}
 	defer pf.Close()
 
@@ -360,7 +353,7 @@ func extractPCLNCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcl
 		i += 1 + int(cs.NumberOfAuxSymbols)
 	}
 
-	var funcs []*pclnFuncRecord
+	var funcs []*FuncRecord
 	for secIdx, list := range bySec {
 		slices.SortFunc(list, func(a, b secSym) int {
 			if a.value != b.value {
@@ -384,27 +377,27 @@ func extractPCLNCOFFBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pcl
 			if nextAddr[i] > rs.value {
 				sz = uint32(nextAddr[i] - rs.value)
 			}
-			funcs = append(funcs, &pclnFuncRecord{
-				asmSym:     meta.asmSym,
-				origSym:    meta.sym,
-				goName:     meta.goName,
-				addr:       base + rs.value,
-				fnSize:     sz,
-				flags:      meta.flags,
-				symIdx:     rs.symIdx,
-				funcSecIdx: secIdx + 1, // 1-based COFF section number
-				isCOMDAT:   isComdat,
+			funcs = append(funcs, &FuncRecord{
+				AsmSym:     meta.asmSym,
+				OrigSym:    meta.sym,
+				GoName:     meta.goName,
+				Addr:       base + rs.value,
+				FnSize:     sz,
+				Flags:      meta.flags,
+				SymIdx:     rs.symIdx,
+				FuncSecIdx: secIdx + 1,
+				IsCOMDAT:   isComdat,
 			})
 		}
 	}
 	if len(funcs) == 0 {
 		return nil, nil
 	}
-	slices.SortFunc(funcs, func(a, b *pclnFuncRecord) int {
-		if a.addr < b.addr {
+	slices.SortFunc(funcs, func(a, b *FuncRecord) int {
+		if a.Addr < b.Addr {
 			return -1
 		}
-		if a.addr > b.addr {
+		if a.Addr > b.Addr {
 			return 1
 		}
 		return 0
@@ -442,12 +435,12 @@ func loadRelocatedCOFFDWARF(pf *pe.File, secBase []uint64) (*dwarf.Data, error) 
 			switch pf.FileHeader.Machine {
 			case pe.IMAGE_FILE_MACHINE_AMD64:
 				switch rel.Type {
-				case 1: // IMAGE_REL_AMD64_ADDR64
+				case 1:
 					if off+8 <= uint64(len(cp)) {
 						cur := binary.LittleEndian.Uint64(cp[off : off+8])
 						binary.LittleEndian.PutUint64(cp[off:off+8], cur+targetAddr)
 					}
-				case 2, 11: // ADDR32, SECREL
+				case 2, 11:
 					if off+4 <= uint64(len(cp)) {
 						cur := binary.LittleEndian.Uint32(cp[off : off+4])
 						if rel.Type == 11 {
@@ -459,12 +452,12 @@ func loadRelocatedCOFFDWARF(pf *pe.File, secBase []uint64) (*dwarf.Data, error) 
 				}
 			case pe.IMAGE_FILE_MACHINE_ARM64:
 				switch rel.Type {
-				case 14: // IMAGE_REL_ARM64_ADDR64
+				case 14:
 					if off+8 <= uint64(len(cp)) {
 						cur := binary.LittleEndian.Uint64(cp[off : off+8])
 						binary.LittleEndian.PutUint64(cp[off:off+8], cur+targetAddr)
 					}
-				case 1, 8: // ADDR32, SECREL
+				case 1, 8:
 					if off+4 <= uint64(len(cp)) {
 						cur := binary.LittleEndian.Uint32(cp[off : off+4])
 						if rel.Type == 8 {

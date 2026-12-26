@@ -239,7 +239,7 @@ func (e *emitter) recordLocalTypeAssertTypelinks() {
 	}
 	for _, t := range e.emittedTypes {
 		if localAsserts[t.ID()] && isTypelinkCompositeKind(t) && e.isReflectConstructible(t, nil) {
-			e.recordEmittedTypeSym(e.typeSym(t), formatGoTypeString(t, nil))
+			e.recordEmittedTypeSym(e.typeSym(t), formatGoTypeString(t, e.pkgNames, nil))
 		}
 	}
 }

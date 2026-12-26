@@ -120,6 +120,13 @@ func (a *analyzeState) addLiveMethodName(mk string) {
 			}
 		}
 	}
+	// A concrete type from an otherwise unreached dependency package may be
+	// boxed into a live interface in a reachable package (e.g. interface/embed1
+	// boxing p.T into main.PI). Retain matching boxed concrete methods so
+	// itab/thunk references always link against a defined symbol.
+	for sym := range a.liveBoxedByMethodKey[mk] {
+		a.markSymReachable(sym)
+	}
 }
 
 func (a *analyzeState) markPkgLiveMethodNames(pkgPath string) {
@@ -147,7 +154,43 @@ func (a *analyzeState) markPkgLiveMethodNames(pkgPath string) {
 	}
 }
 
-func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string) {
+func (a *analyzeState) indexLiveBoxedMethodKey(key, concreteMethod string) {
+	if key == "" || concreteMethod == "" {
+		return
+	}
+	set := a.liveBoxedByMethodKey[key]
+	if set == nil {
+		set = make(map[string]struct{})
+		a.liveBoxedByMethodKey[key] = set
+	}
+	set[concreteMethod] = struct{}{}
+}
+
+type recvSlotTarget struct {
+	method    string
+	delegated bool
+}
+
+// isDelegatedPromotedImpl reports whether bi records an embedded concrete
+// method whose receiver differs from bi.Receiver (e.g. a foreign unexported
+// promoted method whose forwarding thunk is synthesized lazily during
+// reflectdata lowering). IPA keeps bi.ConcreteMethod reachable for linking
+// while suppressing direct devirtualization to bi.ConcreteMethod.
+func isDelegatedPromotedImpl(bi goir.IfaceImpl) bool {
+	if bi.Receiver == "" || bi.ConcreteMethod == "" {
+		return false
+	}
+	methRecv, _, ok := parseMethodReceiver(bi.ConcreteMethod)
+	if !ok || methRecv == "" {
+		return false
+	}
+	return methRecv != bi.Receiver && "*"+methRecv != bi.Receiver
+}
+
+func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string, delegated bool) {
+	if delegated {
+		a.slotNoDevirt[slotKey] = true
+	}
 	mset := a.liveBoxedBySlot[slotKey]
 	if mset == nil {
 		mset = make(map[string]struct{})
@@ -155,7 +198,17 @@ func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string) {
 	}
 	if _, exists := mset[concreteMethod]; !exists {
 		mset[concreteMethod] = struct{}{}
-		if a.slotCalled[slotKey] || a.allMTActivated {
+		a.indexLiveBoxedMethodKey(slotKey, concreteMethod)
+		var fallbackPkg string
+		if rec, ok := a.funcBySym[concreteMethod]; ok {
+			fallbackPkg = rec.pkgPath
+		}
+		mk, hasMK := methodKeyForSym(concreteMethod, fallbackPkg)
+		if hasMK {
+			a.indexLiveBoxedMethodKey(mk, concreteMethod)
+		}
+		if a.slotCalled[slotKey] || a.allMTActivated ||
+			a.liveMethodNames[slotKey] || (hasMK && a.liveMethodNames[mk]) {
 			a.markSymReachable(concreteMethod)
 		} else if a.methodMetaActivated {
 			if rec, ok := a.funcBySym[concreteMethod]; ok {
@@ -169,7 +222,8 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	if bi.SlotKey == "" || bi.ConcreteMethod == "" {
 		return
 	}
-	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod)
+	delegated := isDelegatedPromotedImpl(bi)
+	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod, delegated)
 
 	if len(a.qualSlotsByBare) == 0 {
 		return
@@ -183,13 +237,13 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	}
 	rmap := a.liveRecvSlots[recv]
 	if rmap == nil {
-		rmap = make(map[string]string)
+		rmap = make(map[string]recvSlotTarget)
 		a.liveRecvSlots[recv] = rmap
 	}
 	if _, dup := rmap[bi.SlotKey]; dup {
 		return
 	}
-	rmap[bi.SlotKey] = bi.ConcreteMethod
+	rmap[bi.SlotKey] = recvSlotTarget{method: bi.ConcreteMethod, delegated: delegated}
 
 	for _, qualSlot := range a.qualSlotsByBare[bi.SlotKey] {
 		reqSlots := a.ifaceMethodSets[qualSlot]
@@ -207,8 +261,8 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 			continue
 		}
 		bare := bareSlotKeyOf(qualSlot)
-		if target := rmap[bare]; target != "" {
-			a.addBoxedSlotTarget(qualSlot, target)
+		if target := rmap[bare]; target.method != "" {
+			a.addBoxedSlotTarget(qualSlot, target.method, target.delegated)
 		}
 	}
 }
