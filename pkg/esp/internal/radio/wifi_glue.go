@@ -3,7 +3,7 @@
 package radio
 
 // Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 2) consumed
-// by pkg/esp/wifi on esp32c3-flash without FreeRTOS or ESP-IDF.
+// by pkg/esp/wifi on esp32c3-flash and esp32s31 without FreeRTOS or ESP-IDF.
 
 import (
 	"sync"

@@ -5,7 +5,7 @@ package radio
 import "unsafe"
 
 // txqPumpHook is the s31 TXQ pump wired by its Enable; the c3 build leaves
-// it nil (the poll path in wifi_glue_esp32c3.go checks it).
+// it nil (the poll path in wifi_glue.go checks it).
 var txqPumpHook func() int32
 
 // LLGoFiles compiles the clean espradio C layer against the vendored ESP-IDF v6.1.1 C3 headers.

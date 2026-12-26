@@ -276,7 +276,7 @@ int32_t espradio_netif_get_ap_mac(uint8_t *mac) {
     return (int32_t)esp_wifi_get_mac(WIFI_IF_AP, mac);
 }
 
-/* ---- 3. WiFi 6 driver control wrappers (consumed by wifi_glue_esp32c3.go) ---- */
+/* ---- 3. WiFi 6 driver control wrappers (consumed by wifi_glue.go) ---- */
 
 static bool s_coex_ready;
 
