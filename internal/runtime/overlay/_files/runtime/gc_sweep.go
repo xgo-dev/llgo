@@ -552,7 +552,6 @@ func rtGCEndMarkAndSweepImpl(forced bool) {
 
 var (
 	gcPoolCleanup func()
-	syncPinDepth  uint32
 )
 
 //go:nosplit
@@ -572,7 +571,7 @@ func gcCollectImpl(fromExplicit bool) {
 				return
 			}
 		} else if rtAtomicLoadSeq32(&rtMultiM) == 0 {
-			if gcPoolCleanup != nil && syncPinDepth == 0 {
+			if gcPoolCleanup != nil && !rtHasAnyProcPin() {
 				prevCtx := gTLS.closureCtx
 				gcPoolCleanup()
 				gTLS.closureCtx = prevCtx
@@ -606,7 +605,7 @@ func gcCollectImpl(fromExplicit bool) {
 
 	// All other Ms are stopped outside all runtime locks.
 	gcFlushAllTLABs()
-	if gcPoolCleanup != nil && rtAtomicLoad32(&syncPinDepth) == 0 {
+	if gcPoolCleanup != nil && !rtHasAnyProcPin() {
 		prevCtx := gTLS.closureCtx
 		gcPoolCleanup()
 		gTLS.closureCtx = prevCtx
