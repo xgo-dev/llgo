@@ -200,6 +200,9 @@ var rtPreemptFlag uint32
 func preemptCheck() {}
 
 //go:nosplit
+func preemptPoll() {}
+
+//go:nosplit
 func coroSuspend(state int32, frame unsafe.Pointer) {
 	_, _ = state, frame
 	rtFatalWrite("llgo runtime: suspend requires -scheduler=cooperative\n")

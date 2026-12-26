@@ -292,7 +292,7 @@ func isNonPanicRuntimeSym(sym string) bool {
 		"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
 		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
 		"runtime.newproc", "runtime.newprocFunc",
-		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck",
+		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
 		"runtime.memclrNoHeapPointers", "runtime.memmove",
 		"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
 		"crypto/internal/constanttime.boolToUint8":

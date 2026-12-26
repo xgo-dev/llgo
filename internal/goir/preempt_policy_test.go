@@ -156,9 +156,22 @@ func normalLoop(n int) int {
 	_, _ = fb.AddCall(b0, m1.ID(), npSym, nil)
 	fb.SetBlock(b0, goir.Ret())
 	chkPkg.AddFunc(fb)
+	fb2 := chkPkg.NewFuncBuilder("example.com/chk.NonBlockPoll", sig)
+	nb0 := fb2.AddBlock()
+	nm0 := fb2.InitMem()
+	_, nm1 := fb2.Block(nb0).AddMemOp(goir.OpPreemptCheck, nm0, 0, 0, 0, nil)
+	nm1.AddFlags(goir.FlagNonBlock)
+	fb2.SetBlock(nb0, goir.Ret())
+	chkPkg.AddFunc(fb2)
+
 	chkPkg.Freeze()
-	fs, ok := goir.ComputeSummary(chkPkg).Func("example.com/chk.Poll")
-	if !ok || !fs.LocalSuspend || fs.RuntimeInit&goir.UsesGoSpawn == 0 {
-		t.Fatalf("expected OpPreemptCheck+newprocFunc to set LocalSuspend and UsesGoSpawn, got ok=%v fs=%+v", ok, fs)
+	chkSum := goir.ComputeSummary(chkPkg)
+	fs, ok := chkSum.Func("example.com/chk.Poll")
+	if !ok || !fs.LocalSuspend || !fs.LocalSafepoint || fs.RuntimeInit&goir.UsesGoSpawn == 0 {
+		t.Fatalf("expected OpPreemptCheck+newprocFunc to set LocalSuspend, LocalSafepoint, UsesGoSpawn; got ok=%v fs=%+v", ok, fs)
+	}
+	nbFS, ok := chkSum.Func("example.com/chk.NonBlockPoll")
+	if !ok || nbFS.LocalSuspend || !nbFS.LocalSafepoint {
+		t.Fatalf("expected FlagNonBlock OpPreemptCheck to set LocalSuspend=false, LocalSafepoint=true; got ok=%v fs=%+v", ok, nbFS)
 	}
 }

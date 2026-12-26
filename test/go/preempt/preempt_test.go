@@ -71,6 +71,64 @@ func burnCounted(n int64) int64 {
 	return x
 }
 
+func runDeferUnwindLoopPreempt(t *testing.T) {
+	t.Helper()
+	// 1. runtime.GC() right before panic() arms preemption on this M while the
+	//    deferred closure runs a dynamic loop before calling recover(). The
+	//    preemption poll must never coroutine-suspend mid-unwind and drop recover().
+	done := make(chan string, 1)
+	go func() {
+		var sink int64
+		got := func() (recovered string) {
+			defer func() {
+				sink += burnCounted(10000)
+				if r := recover(); r != nil {
+					if s, ok := r.(string); ok {
+						recovered = s
+					}
+				}
+			}()
+			runtime.GC()
+			panic("unwind-preempt-ok")
+		}()
+		if sink == 0 {
+			done <- "zero-sink"
+			return
+		}
+		done <- got
+	}()
+	if got := <-done; got != "unwind-preempt-ok" {
+		t.Fatalf("defer loop before recover: got %q, want %q", got, "unwind-preempt-ok")
+	}
+
+	// 2. Spin loop inside defer before recover() waiting on another goroutine
+	//    must still yield cooperatively without losing the active panic.
+	var ready uint32
+	done2 := make(chan string, 1)
+	go func() {
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			atomic.StoreUint32(&ready, 1)
+		}()
+		got := func() (recovered string) {
+			defer func() {
+				for atomic.LoadUint32(&ready) == 0 {
+				}
+				if r := recover(); r != nil {
+					if s, ok := r.(string); ok {
+						recovered = s
+					}
+				}
+			}()
+			panic("defer-spin-recover-ok")
+		}()
+		done2 <- got
+	}()
+	if got := <-done2; got != "defer-spin-recover-ok" {
+		t.Fatalf("defer spin before recover: got %q, want %q", got, "defer-spin-recover-ok")
+	}
+}
+
 func runStripMineBoundaries(t *testing.T) {
 	t.Helper()
 	for _, n := range []int64{0, 1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 10000} {
@@ -257,6 +315,7 @@ func TestTightLoopPreempt(t *testing.T) {
 			runMainTightLoopPreempt(t)
 			runGCSTWWithTightLoops(t)
 			runConcurrentGCAndSpinPatterns(t)
+			runDeferUnwindLoopPreempt(t)
 		})
 	}
 }
@@ -269,6 +328,7 @@ func TestTightLoopPreemptProcessGOMAXPROCS(t *testing.T) {
 		runMainTightLoopPreempt(t)
 		runGCSTWWithTightLoops(t)
 		runConcurrentGCAndSpinPatterns(t)
+		runDeferUnwindLoopPreempt(t)
 		return
 	}
 	if runtime.GOARCH == "wasm" {

@@ -38,6 +38,23 @@ func TestLowerFlagUnlikelyAndPreemptCheckAttrs(t *testing.T) {
 	_ = fb.AddPhi(bCont, p.MemType(), m1.ID(), m2.ID())
 	fb.SetBlock(bCont, goir.Ret())
 	p.AddFunc(fb)
+
+	fbNB := p.NewFuncBuilder("example.com/lowpreempt.PollNoSuspend", sig)
+	nb0, nbCold, nbCont := fbNB.AddBlock(), fbNB.AddBlock(), fbNB.AddBlock()
+	nm0 := fbNB.InitMem()
+	naddr := fbNB.Block(nb0).AddOp(goir.OpGlobalAddr, u32PtrT, ssa.NoValue, 0, flagSym, 0)
+	nval, nm1 := fbNB.Block(nb0).AddMemOp(goir.OpAtomic, nm0, int64(lir.AtomicMonotonic), 0, 0, []goir.TypeID{u32T}, naddr.ID())
+	nc0 := fbNB.AddConstInt(nb0, u32T, 0)
+	ncond := fbNB.Block(nb0).AddOp(goir.OpCmpNE, boolT, ssa.NoValue, 0, 0, 0, nval[0].ID(), nc0)
+	ncond.AddFlags(goir.FlagUnlikely)
+	fbNB.SetBlock(nb0, goir.If(ncond.ID(), nbCold, nbCont))
+	_, nm2 := fbNB.Block(nbCold).AddMemOp(goir.OpPreemptCheck, nm1.ID(), 0, 0, 0, nil)
+	nm2.AddFlags(goir.FlagNonBlock)
+	fbNB.SetBlock(nbCold, goir.Plain(nbCont))
+	_ = fbNB.AddPhi(nbCont, p.MemType(), nm1.ID(), nm2.ID())
+	fbNB.SetBlock(nbCont, goir.Ret())
+	p.AddFunc(fbNB)
+
 	p.Freeze()
 
 	spec, err := target.Resolve("darwin", "arm64", "")
@@ -68,11 +85,13 @@ func TestLowerFlagUnlikelyAndPreemptCheckAttrs(t *testing.T) {
 	if !foundExpect {
 		t.Fatal("expected llvm.expect.i1 intrinsic for FlagUnlikely BlockIf condition")
 	}
-	decl := cgu.Func("runtime.preemptCheck")
-	if decl == nil {
-		t.Fatal("missing runtime.preemptCheck declaration")
-	}
-	if decl.Spec.Attr&(lir.AttrCold|lir.AttrNoUnwind) != lir.AttrCold|lir.AttrNoUnwind {
-		t.Fatalf("runtime.preemptCheck attrs = %v, want AttrCold|AttrNoUnwind", decl.Spec.Attr)
+	for _, sym := range []string{"runtime.preemptCheck", "runtime.preemptPoll"} {
+		decl := cgu.Func(sym)
+		if decl == nil {
+			t.Fatalf("missing %s declaration", sym)
+		}
+		if decl.Spec.Attr&(lir.AttrCold|lir.AttrNoUnwind) != lir.AttrCold|lir.AttrNoUnwind {
+			t.Fatalf("%s attrs = %v, want AttrCold|AttrNoUnwind", sym, decl.Spec.Attr)
+		}
 	}
 }

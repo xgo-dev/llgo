@@ -269,6 +269,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.LocalSafepoint)
 		writeBool(f.LocalMayPanic)
 		writeBool(f.HasLoop)
+		writeBool(f.LoopsNoSuspend)
 		writeBool(f.SuppressLoopPreempt)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)

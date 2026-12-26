@@ -14,7 +14,7 @@ var (
 )
 
 const (
-	rawSummaryCodecVersion uint32 = 2
+	rawSummaryCodecVersion uint32 = 3
 	maxSummaryCodecItems          = 1 << 20 // 1M items safety bound
 	maxSummaryStringBytes         = 64 << 20
 )
@@ -349,7 +349,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	w.u8(packReachUses(fs.ReachUses, hasBodyHash))
 	w.u8(uint8(fs.RuntimeInit))
 	w.uvar(packBits(fs.HasIndirectCall, fs.LocalSuspend, fs.LocalSafepoint, fs.LocalMayPanic,
-		fs.HasLoop, fs.IsRoot, fs.IsDecl, fs.InlineCandidate, fs.SuppressLoopPreempt))
+		fs.HasLoop, fs.IsRoot, fs.IsDecl, fs.InlineCandidate, fs.SuppressLoopPreempt, fs.LoopsNoSuspend))
 
 	w.str(fs.Sym)
 	w.str(fs.MethodSlotKey)
@@ -700,7 +700,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	b, rt := r.u8(), r.u8()
 	flags := r.uvar()
-	if r.err == nil && flags & ^uint64(0x1ff) != 0 {
+	if r.err == nil && flags & ^uint64(0x3ff) != 0 {
 		r.failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -715,6 +715,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.IsDecl = flags&(1<<6) != 0
 	fs.InlineCandidate = flags&(1<<7) != 0
 	fs.SuppressLoopPreempt = flags&(1<<8) != 0
+	fs.LoopsNoSuspend = flags&(1<<9) != 0
 
 	fs.Sym = r.str()
 	fs.MethodSlotKey = r.str()

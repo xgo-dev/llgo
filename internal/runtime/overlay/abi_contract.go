@@ -23,6 +23,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "newproc", Category: "coro_tls"},
 		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},
+		{Name: "preemptPoll", Category: "coro_tls"},
 		{Name: "rtPreemptFlag", Category: "coro_tls"},
 		{Name: "exitsyscall", Category: "coro_tls"},
 		{Name: "cgocallbackEnter", Category: "coro_tls"},

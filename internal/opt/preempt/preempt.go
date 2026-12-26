@@ -24,9 +24,13 @@ const SymPreemptFlag = "runtime.rtPreemptFlag"
 // atomicMonotonic matches lir.AtomicMonotonic (1) without importing internal/lir.
 const atomicMonotonic int64 = 1
 
-// maxUnpolledInnerTrips caps total iterations of a statically bounded nested
-// inner loop whose poll may be elided because an enclosing loop is polled.
-const maxUnpolledInnerTrips int64 = 1024
+type pollMode uint8
+
+const (
+	pollNone pollMode = iota
+	pollSuspend
+	pollNoSuspend
+)
 
 // Options configures cooperative loop preemption insertion.
 type Options struct {
@@ -38,8 +42,10 @@ type Options struct {
 // Run inserts cooperative preemption polls at eligible loop headers in work.
 // Functions in runtime/runtime-imported packages, //go:nosplit /
 // //go:nowritebarrier* / //go:systemstack / //llgo:interrupt functions,
-// unreachable functions, and functions marked non-suspending by IPA
-// are strictly untouched.
+// and unreachable functions are strictly untouched. Functions whose loops can
+// run without coroutine suspension (stack-alloc pressure + finite non-spin
+// loops, or IPA/SpecFacts MaySuspend==false) receive FlagNonBlock STW+step
+// polls instead of suspending polls.
 func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if work == nil {
 		return fmt.Errorf("preempt: nil working package")
@@ -58,13 +64,13 @@ func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	origCount := work.NumFuncs()
 	for fi := range origCount {
 		fn := work.FuncAt(fi)
-		if !eligibleFunc(work, fn, facts, opts.SpecFacts) {
+		if !canPollFunc(work, fn, facts, opts.SpecFacts) {
 			continue
 		}
 		if !fn.HasLoops() {
 			continue
 		}
-		polled, stripPlans := selectPollTargets(work, fn)
+		polled, stripPlans := selectPollTargets(work, fn, facts, opts.SpecFacts)
 		if len(polled) == 0 {
 			continue
 		}
@@ -79,29 +85,6 @@ func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 	}
 	return nil
-}
-
-func eligibleFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts) bool {
-	if !fn.Valid() || !fn.IsDefined() {
-		return false
-	}
-	if fn.SuppressLoopPreempt() || fn.IsNoSplit() || fn.Interrupt() != "" {
-		return false
-	}
-	sym := fn.Sym()
-	if specFacts != nil {
-		if ff, ok := specFacts[sym]; ok {
-			return ff.MaySuspend()
-		}
-	}
-	if df, ok := pkg.DerivedFuncFacts(sym); ok {
-		return df.MaySuspend
-	}
-	if facts.HasFunc(sym) {
-		ff := facts.Func(sym)
-		return ff.Reachable() && ff.MaySuspend()
-	}
-	return facts.Func(sym).MaySuspend()
 }
 
 type pollTypes struct {
@@ -160,130 +143,10 @@ func newPollTypes(pkg *goir.Package) *pollTypes {
 	return t
 }
 
-// selectPollTargets returns the set of reachable block IDs in fn that need a
-// cooperative preemption poll inserted, along with any strip-mining plans for
-// pure counted leaf loops.
-func selectPollTargets(pkg *goir.Package, fn goir.Func) (map[ssa.BlockID]bool, map[ssa.BlockID]*stripMinePlan) {
-	dt := fn.DomTree()
-	loops := fn.Loops()
-
-	// Find any irreducible cycle entries via DFS back-edges whose target does
-	// not dominate the source so goto-based irreducible loops cannot starve.
-	irred := findIrreducibleCycleEntries(fn, dt)
-
-	// Identify small statically bounded nested inner loops whose poll can be
-	// safely elided because an enclosing loop will be polled.
-	skipLoop := findSmallBoundedInnerLoops(pkg, fn, loops, irred)
-
-	polled := make(map[ssa.BlockID]bool)
-	for _, L := range loops {
-		if L.Header == 0 || skipLoop[L] {
-			continue
-		}
-		if loopAlreadyPolled(fn, dt, L) {
-			continue
-		}
-		polled[L.Header] = true
-	}
-	for h := range irred {
-		if h == 0 || headerAlreadyPolled(fn, h) {
-			continue
-		}
-		polled[h] = true
-	}
-	stripPlans := selectStripMinedLoops(pkg, fn, dt, loops, polled, irred)
-	return polled, stripPlans
-}
-
-func loopAlreadyPolled(fn goir.Func, dt *ssa.DomTree, L *ssa.Loop) bool {
-	if headerAlreadyPolled(fn, L.Header) {
-		return true
-	}
-	hb := fn.Block(L.Header)
-	for si := range hb.NumSuccs() {
-		s := hb.Succ(si)
-		if L.Contains(s) && headerAlreadyPolled(fn, s) {
-			return true
-		}
-	}
-	if L.Parent != nil {
-		phb := fn.Block(L.Parent.Header)
-		for si := range phb.NumSuccs() {
-			s := phb.Succ(si)
-			if L.Parent.Contains(s) && headerAlreadyPolled(fn, s) && dt.Dominates(s, L.Header) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func headerAlreadyPolled(fn goir.Func, bid ssa.BlockID) bool {
-	if blockHasPreemptCheck(fn, bid) {
-		return true
-	}
-	b := fn.Block(bid)
-	if b.Kind() == goir.BlockIf && fn.Value(b.Control(0)).HasFlag(goir.FlagUnlikely) {
-		return blockHasPreemptCheck(fn, b.Succ(0))
-	}
-	return false
-}
-
-func blockHasPreemptCheck(fn goir.Func, bid ssa.BlockID) bool {
-	b := fn.Block(bid)
-	for vi := range b.NumValues() {
-		if b.Value(vi).Op() == goir.OpPreemptCheck {
-			return true
-		}
-	}
-	return false
-}
-
-func findIrreducibleCycleEntries(fn goir.Func, dt *ssa.DomTree) map[ssa.BlockID]bool {
-	n := fn.NumBlocks()
-	if n == 0 {
-		return nil
-	}
-	state := make([]uint8, n) // 0=unvisited, 1=on-stack, 2=done
-	type frame struct {
-		b    ssa.BlockID
-		succ int
-	}
-	var irred map[ssa.BlockID]bool
-	stack := make([]frame, 0, min(n, 32))
-	state[0] = 1
-	stack = append(stack, frame{b: 0})
-	for len(stack) > 0 {
-		tos := len(stack) - 1
-		b := stack[tos].b
-		blk := fn.Block(b)
-		if idx := stack[tos].succ; idx < blk.NumSuccs() {
-			stack[tos].succ++
-			next := blk.Succ(idx)
-			switch state[next] {
-			case 0:
-				state[next] = 1
-				stack = append(stack, frame{b: next})
-			case 1:
-				if !dt.Dominates(next, b) {
-					if irred == nil {
-						irred = make(map[ssa.BlockID]bool)
-					}
-					irred[next] = true
-				}
-			}
-		} else {
-			state[b] = 2
-			stack = stack[:tos]
-		}
-	}
-	return irred
-}
-
 // computeMemPhiBlocks computes the exact iterated dominance frontier (IDF) of
 // all memory-modifying blocks in fn (original non-Phi memory defs union polled
 // headers), returning which reachable blocks require a memory OpPhi.
-func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polled map[ssa.BlockID]bool) []bool {
+func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polled map[ssa.BlockID]pollMode) []bool {
 	n := fn.NumBlocks()
 	reachable := make([]bool, n)
 	for _, b := range rpo {
@@ -331,7 +194,7 @@ func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polle
 		if b == 0 {
 			continue
 		}
-		modifies := polled[b]
+		modifies := polled[b] != pollNone
 		if !modifies {
 			blk := fn.Block(b)
 			for vi := range blk.NumValues() {
@@ -376,7 +239,7 @@ type clonedDataPhi struct {
 func rewriteFuncWithPolls(
 	work *goir.Package,
 	fn goir.Func,
-	polled map[ssa.BlockID]bool,
+	polled map[ssa.BlockID]pollMode,
 	stripPlans map[ssa.BlockID]*stripMinePlan,
 	pt *pollTypes,
 ) error {
@@ -431,7 +294,7 @@ func rewriteFuncWithPolls(
 				}
 			}
 			tailBlk[ob] = hb
-		} else if polled[ob] {
+		} else if polled[ob] != pollNone {
 			pb := fb.AddBlock()
 			cb := fb.AddBlock()
 			preemptBlk[ob] = pb
@@ -547,7 +410,7 @@ func rewriteFuncWithPolls(
 
 		// 2b. Standard polled header: emit cold-branch preemption check on hb -> {pb, cb}.
 		bodyBlk := hb
-		if polled[ob] {
+		if mode := polled[ob]; mode != pollNone {
 			pb := preemptBlk[ob]
 			cb := contBlk[ob]
 			hBuilder := fb.Block(hb)
@@ -561,6 +424,9 @@ func rewriteFuncWithPolls(
 
 			pBuilder := fb.Block(pb)
 			_, mPreempt := pBuilder.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+			if mode == pollNoSuspend {
+				mPreempt.AddFlags(goir.FlagNonBlock)
+			}
 			fb.SetBlock(pb, goir.Plain(cb))
 
 			// Predecessors of cb are [hb (edge 0), pb (edge 1)] in exact wiring order.

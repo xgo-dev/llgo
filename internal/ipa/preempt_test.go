@@ -34,6 +34,14 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 					InlineCost:          5,
 					InlineBodyHash:      sha256.Sum256([]byte("nosplit-loop")),
 				},
+				{
+					Sym:             "example.com/user.NoSuspendLoop",
+					HasLoop:         true,
+					LoopsNoSuspend:  true,
+					InlineCandidate: true,
+					InlineCost:      6,
+					InlineBodyHash:  sha256.Sum256([]byte("nosuspend-loop")),
+				},
 			},
 			Reach: &goir.ReachSummary{InitPure: true},
 		}
@@ -43,7 +51,7 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 				{
 					Sym:         "main.main",
 					IsRoot:      true,
-					DirectCalls: []string{"example.com/user.Loop", "example.com/user.NoSplitLoop"},
+					DirectCalls: []string{"example.com/user.Loop", "example.com/user.NoSplitLoop", "example.com/user.NoSuspendLoop"},
 					ReachUses:   goir.ReachUses{RuntimeInit: rtInit},
 				},
 			},
@@ -100,6 +108,13 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 	if factsConc.Func("example.com/user.NoSplitLoop").MaySuspend() {
 		t.Fatal("NoSplitLoop (SuppressLoopPreempt) must stay MaySuspend == false")
 	}
+	noSuspFF := factsConc.Func("example.com/user.NoSuspendLoop")
+	if noSuspFF.MaySuspend() {
+		t.Fatal("NoSuspendLoop (LoopsNoSuspend) must stay MaySuspend == false")
+	}
+	if !noSuspFF.MaySafepoint() {
+		t.Fatal("NoSuspendLoop (LoopsNoSuspend) must keep MaySafepoint == true for GC STW soundness")
+	}
 
 	// 4. SliceHash for example.com/user must differ between inactive and active loop preemption.
 	if factsSingle.SliceHash("example.com/user") == factsConc.SliceHash("example.com/user") {
@@ -121,6 +136,10 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 	inl, ok := dec.InlineCandidate("example.com/user.NoSplitLoop")
 	if !ok || !inl.SuppressLoopPreempt {
 		t.Fatalf("decoded InlineCandidate lost SuppressLoopPreempt: ok=%v fs=%+v", ok, inl)
+	}
+	inlNS, ok := dec.InlineCandidate("example.com/user.NoSuspendLoop")
+	if !ok || !inlNS.LoopsNoSuspend {
+		t.Fatalf("decoded InlineCandidate lost LoopsNoSuspend: ok=%v fs=%+v", ok, inlNS)
 	}
 	if dec.ComputeSliceHash(sumsConc[1], salt) != factsConc.SliceHash("example.com/user") {
 		t.Fatal("decoded SliceHash mismatch")

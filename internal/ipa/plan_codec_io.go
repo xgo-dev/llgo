@@ -143,7 +143,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 	w.u8(rFlags)
 	w.u8(uint8(fs.RuntimeInit))
 
-	var bFlags uint8
+	var bFlags uint64
 	if fs.HasIndirectCall {
 		bFlags |= 1 << 0
 	}
@@ -168,7 +168,10 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 	if fs.SuppressLoopPreempt {
 		bFlags |= 1 << 7
 	}
-	w.u8(bFlags)
+	if fs.LoopsNoSuspend {
+		bFlags |= 1 << 8
+	}
+	w.uvar(bFlags)
 
 	w.str(fs.Sym)
 	w.str(fs.MethodSlotKey)
@@ -424,7 +427,8 @@ func (r *binReader) escapeSummary() EscapeSummary {
 
 func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
-	rFlags, rtFlags, bFlags := r.u8(), r.u8(), r.u8()
+	rFlags, rtFlags := r.u8(), r.u8()
+	bFlags := r.uvar()
 	fs.UsesReflect = rFlags&(1<<0) != 0
 	fs.UsesMethodMetadata = rFlags&(1<<1) != 0
 	fs.UsesDynamicIfaceAssert = rFlags&(1<<2) != 0
@@ -442,6 +446,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	fs.IsRoot = bFlags&(1<<5) != 0
 	fs.InlineCandidate = bFlags&(1<<6) != 0
 	fs.SuppressLoopPreempt = bFlags&(1<<7) != 0
+	fs.LoopsNoSuspend = bFlags&(1<<8) != 0
 
 	fs.Sym = r.str()
 	fs.MethodSlotKey = r.str()

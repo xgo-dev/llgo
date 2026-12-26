@@ -184,6 +184,7 @@ type FuncSummary struct {
 	LocalSafepoint      bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
 	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
 	HasLoop             bool            // Contains a CFG cycle
+	LoopsNoSuspend      bool            // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
 	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, //llgo:interrupt, or runtime pkg)
 	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)

@@ -35,6 +35,7 @@ type mState struct {
 	lockedThread     int32
 	locks            int32
 	inlineSpawnDepth int32
+	preemptStepDepth int32
 	tls              *tlsState
 	p                unsafe.Pointer // *pState
 	allNext          *mState

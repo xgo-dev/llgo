@@ -625,7 +625,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					}
 				}
 			case OpPreemptCheck:
-				if !f.SuppressLoopPreempt() {
+				if !f.SuppressLoopPreempt() && !v.HasFlag(FlagNonBlock) {
 					fs.LocalSuspend = true
 				}
 			case OpCoroSuspend:
@@ -653,6 +653,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
 	fs.Escape = analyzeLocalEscape(p, f, nil)
+	if fs.HasLoop && !fs.SuppressLoopPreempt {
+		fs.LoopsNoSuspend = FuncLoopsNoSuspend(f, fs.Escape, nil)
+	}
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
 

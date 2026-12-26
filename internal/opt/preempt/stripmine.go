@@ -25,6 +25,7 @@ type stripMinePlan struct {
 	signed    bool
 	bits      int
 	bodyMemOp bool // True if any block in loop.Blocks\{header} produces a memory token
+	noSuspend bool // True if outer poll emits FlagNonBlock non-suspending preemptPoll
 	inLoop    map[ssa.BlockID]bool
 }
 
@@ -39,7 +40,7 @@ func selectStripMinedLoops(
 	fn goir.Func,
 	dt *ssa.DomTree,
 	loops []*ssa.Loop,
-	polled map[ssa.BlockID]bool,
+	polled map[ssa.BlockID]pollMode,
 	irred map[ssa.BlockID]bool,
 ) map[ssa.BlockID]*stripMinePlan {
 	if len(loops) == 0 || len(polled) == 0 {
@@ -54,13 +55,15 @@ func selectStripMinedLoops(
 
 	var plans map[ssa.BlockID]*stripMinePlan
 	for _, L := range loops {
-		if !polled[L.Header] || irred[L.Header] || hasChild[L] {
+		mode := polled[L.Header]
+		if mode == pollNone || irred[L.Header] || hasChild[L] {
 			continue
 		}
 		pl := analyzeStripMineLoop(pkg, fn, dt, L)
 		if pl == nil {
 			continue
 		}
+		pl.noSuspend = mode == pollNoSuspend
 		if plans == nil {
 			plans = make(map[ssa.BlockID]*stripMinePlan)
 		}
@@ -182,7 +185,7 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 	cond := fn.Value(hBlk.Control(0))
 	op := cond.Op()
 	if !yesIn {
-		op = invertCmpOp(op)
+		op = goir.InvertCmpOp(op)
 	}
 	if (op != goir.OpCmpLT && op != goir.OpCmpLE && op != goir.OpCmpGT && op != goir.OpCmpGE) || cond.NumArgs() != 2 {
 		return nil
@@ -199,7 +202,7 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 		ivVal, boundVal = lhs, rhs
 	} else if rhs.Op() == goir.OpPhi && rhs.BlockID() == h && isLoopInvariant(lhs) {
 		ivVal, boundVal = rhs, lhs
-		op = swapCmpOp(op)
+		op = goir.SwapCmpOp(op)
 	} else {
 		return nil
 	}
@@ -207,7 +210,7 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 		return nil
 	}
 
-	signed, bits, isInt := intTypeProps(pkg, ivVal.Type())
+	signed, bits, isInt := goir.IntTypeProps(pkg, ivVal.Type())
 	if !isInt || bits < 32 {
 		return nil
 	}
@@ -218,7 +221,7 @@ func analyzeStripMineLoop(pkg *goir.Package, fn goir.Func, dt *ssa.DomTree, L *s
 		if hBlk.Pred(pi) != latch {
 			continue
 		}
-		st, okStep := extractConstStep(ivVal.Arg(pi), ivVal.ID(), bits)
+		st, okStep := goir.ExtractConstStep(ivVal.Arg(pi), ivVal.ID(), bits)
 		if !okStep || st != 1 {
 			return nil
 		}
@@ -369,6 +372,9 @@ func emitStripMinedHeader(
 	// 3. H_preempt (cold slow path): OpPreemptCheck.
 	preemptB := fb.Block(st.preemptBlk)
 	_, mPreempt := preemptB.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+	if pl.noSuspend {
+		mPreempt.AddFlags(goir.FlagNonBlock)
+	}
 	fb.SetBlock(st.preemptBlk, goir.Plain(st.stripInit))
 
 	// 4. H_stripInit: merge memory + compute overflow-proof inclusive inner limit.

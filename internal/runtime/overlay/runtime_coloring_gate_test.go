@@ -420,6 +420,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepWait",
 		"runtime.rtWorkerLoop", "runtime.rtExitIdleM", "runtime.rtMainWaitFlag",
 		"runtime.rtTimersPoll", "runtime.netpollPoll",
+		"runtime.preemptPoll",
 		"runtime.entersyscall", "runtime.exitsyscall",
 	}
 	for _, sym := range color2 {

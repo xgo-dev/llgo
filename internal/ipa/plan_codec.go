@@ -16,7 +16,7 @@ var (
 )
 
 const (
-	planCodecVersion   uint32 = 9
+	planCodecVersion   uint32 = 10
 	maxCodecItems             = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 	maxCodecStringByte        = 64 << 20
 )

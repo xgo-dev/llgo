@@ -33,7 +33,18 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 		return true
 	}
 	if facts.LoopPreemptActive() && !fn.SuppressLoopPreempt() && !fn.IsNoSplit() && fn.Interrupt() == "" && fn.HasLoops() {
-		return true
+		var esc goir.LocalEscape
+		if es := facts.Func(fn.Sym()).Escape(); es.Known() {
+			n := min(fn.Sig().NumParams(), 64)
+			for i := range n {
+				if !es.ParamEscapes(i) {
+					esc.NoEscapeParamMask |= 1 << uint(i)
+				}
+			}
+		}
+		if !goir.FuncLoopsNoSuspend(fn, esc, nil) {
+			return true
+		}
 	}
 	fnPkgPath := fn.PkgPath()
 	for bi := range fn.NumBlocks() {
@@ -41,9 +52,13 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
 			switch v.Op() {
-			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect, goir.OpPreemptCheck,
+			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect,
 				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall, goir.OpPyCall:
 				return true
+			case goir.OpPreemptCheck:
+				if !v.HasFlag(goir.FlagNonBlock) {
+					return true
+				}
 			case goir.OpCall:
 				calleeSym := v.SymName()
 				if calleeSym == fn.Sym() {
@@ -304,6 +319,9 @@ func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.Progr
 				}
 			}
 		}
+	}
+	if facts != nil && facts.LoopPreemptActive() && !specFn.SuppressLoopPreempt() && !specFn.IsNoSplit() && specFn.Interrupt() == "" && specFn.HasLoops() {
+		maySafepoint = true
 	}
 	isPureLeaf = !maySafepoint && !mayPanic && !hasCall && !specFn.HasLoops()
 	return maySafepoint, isPureLeaf

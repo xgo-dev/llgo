@@ -346,6 +346,7 @@ func rtStepG(gp *g) {
 	} else if gp.rootFrame != nil {
 		prevStatus := mp.scratchResumeStatus
 		prevIsRoot := mp.scratchResumeIsRoot
+		prevDirectNoRet := mp.scratchDirectNoRetFrame
 		prevPendingEx := mp.pendingUnwindEx
 		mp.pendingUnwindEx = nil
 
@@ -460,6 +461,7 @@ func rtStepG(gp *g) {
 
 		mp.scratchResumeStatus = prevStatus
 		mp.scratchResumeIsRoot = prevIsRoot
+		mp.scratchDirectNoRetFrame = prevDirectNoRet
 		mp.pendingUnwindEx = prevPendingEx
 	} else {
 		gp.gcFrame = nil

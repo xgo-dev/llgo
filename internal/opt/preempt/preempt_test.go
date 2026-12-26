@@ -43,6 +43,20 @@ func countPreemptChecks(fn goir.Func) int {
 	return n
 }
 
+func countSuspendingPreemptChecks(fn goir.Func) int {
+	n := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpPreemptCheck && !v.HasFlag(goir.FlagNonBlock) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func countUnlikelyFlag(fn goir.Func) int {
 	n := 0
 	for bi := range fn.NumBlocks() {
@@ -535,7 +549,8 @@ func TestPreemptStripMineMemAndSliceLen(t *testing.T) {
 		t.Fatalf("CallLoop must not be strip-mined (contains call), got %d loops", len(callFn.Loops()))
 	}
 
-	// 3. SpecFacts / DerivedFuncFacts with MaySuspend=false suppresses polling.
+	// 3. SpecFacts / DerivedFuncFacts with MaySuspend=false emits non-suspending
+	//    FlagNonBlock polls (zero suspending polls while preserving GC STW polls).
 	wSpec := p.Derive()
 	wSpec.SetDerivedFuncFacts("example.com/smmem.Fill", goir.DerivedFuncFacts{MaySuspend: false})
 	specMap := map[string]ipa.FuncFacts{
@@ -544,10 +559,123 @@ func TestPreemptStripMineMemAndSliceLen(t *testing.T) {
 	if err := preempt.Run(wSpec, facts, preempt.Options{SpecFacts: specMap}); err != nil {
 		t.Fatalf("preempt.Run(spec): %v", err)
 	}
-	if countPreemptChecks(wSpec.Func("example.com/smmem.Fill")) != 0 {
-		t.Fatal("DerivedFuncFacts(MaySuspend=false) must suppress polling")
+	if err := wSpec.Verify(); err != nil {
+		t.Fatalf("Verify(spec): %v", err)
 	}
-	if countPreemptChecks(wSpec.Func("example.com/smmem.CallLoop")) != 0 {
-		t.Fatal("SpecFacts(MaySuspend=false) must suppress polling")
+	if countSuspendingPreemptChecks(wSpec.Func("example.com/smmem.Fill")) != 0 {
+		t.Fatal("DerivedFuncFacts(MaySuspend=false) must emit zero suspending polls")
+	}
+	if countPreemptChecks(wSpec.Func("example.com/smmem.Fill")) != 1 {
+		t.Fatal("DerivedFuncFacts(MaySuspend=false) must retain non-suspending STW poll")
+	}
+	if countSuspendingPreemptChecks(wSpec.Func("example.com/smmem.CallLoop")) != 0 {
+		t.Fatal("SpecFacts(MaySuspend=false) must emit zero suspending polls")
+	}
+	if countPreemptChecks(wSpec.Func("example.com/smmem.CallLoop")) != 1 {
+		t.Fatal("SpecFacts(MaySuspend=false) must retain non-suspending STW poll")
+	}
+}
+
+func TestPreemptTopLevelSmallElisionAndNonSuspendingMode(t *testing.T) {
+	p := goir.NewPackage("example.com/modes", 8, 8)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	u32T := p.AddBasicType(goir.TypeUint32)
+	u32PtrT := p.AddPointerType(u32T)
+	boolT := p.AddBasicType(goir.TypeBool)
+
+	// 1. Top-level small bounded loop (<= 1024 trips, pure): elided -> 0 polls, MaySuspend=false.
+	sig0 := p.AddFuncType(nil, []goir.TypeID{i64T}, 0, false)
+	fbSmall := p.NewFuncBuilder("example.com/modes.SmallTop", sig0)
+	sb0, sbHdr, sbBody, sbExit := fbSmall.AddBlock(), fbSmall.AddBlock(), fbSmall.AddBlock(), fbSmall.AddBlock()
+	_ = fbSmall.InitMem()
+	sc0 := fbSmall.AddConstInt(sb0, i64T, 0)
+	sc1 := fbSmall.AddConstInt(sb0, i64T, 1)
+	sc32 := fbSmall.AddConstInt(sb0, i64T, 32)
+	fbSmall.SetBlock(sb0, goir.Plain(sbHdr))
+	si := fbSmall.AddPhi(sbHdr, i64T, sc0)
+	scond := fbSmall.Block(sbHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, si, sc32)
+	fbSmall.SetBlock(sbHdr, goir.If(scond.ID(), sbBody, sbExit))
+	siNext := fbSmall.Block(sbBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, si, sc1)
+	fbSmall.SetBlock(sbBody, goir.Plain(sbHdr, goir.PhiIncoming{Phi: si, Value: siNext.ID()}))
+	fbSmall.SetBlock(sbExit, goir.Ret(si))
+	p.AddFunc(fbSmall)
+
+	// 2. Function with local stack alloc + dynamic finite loop: non-suspending FlagNonBlock poll.
+	sigN := p.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, 0, false)
+	fbAlloc := p.NewFuncBuilder("example.com/modes.AllocLoop", sigN)
+	ab0, abHdr, abBody, abExit := fbAlloc.AddBlock(), fbAlloc.AddBlock(), fbAlloc.AddBlock(), fbAlloc.AddBlock()
+	am0 := fbAlloc.InitMem()
+	an := fbAlloc.Param(0)
+	ac0 := fbAlloc.AddConstInt(ab0, i64T, 0)
+	ac1 := fbAlloc.AddConstInt(ab0, i64T, 1)
+	_, am1 := fbAlloc.Block(ab0).AddMemOp(goir.OpAlloc, am0, 0, 0, i64T, []goir.TypeID{p.AddPointerType(i64T)})
+	fbAlloc.SetBlock(ab0, goir.Plain(abHdr))
+	_ = am1
+	ai := fbAlloc.AddPhi(abHdr, i64T, ac0)
+	acond := fbAlloc.Block(abHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, ai, an)
+	fbAlloc.SetBlock(abHdr, goir.If(acond.ID(), abBody, abExit))
+	aiNext := fbAlloc.Block(abBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, ai, ac1)
+	fbAlloc.SetBlock(abBody, goir.Plain(abHdr, goir.PhiIncoming{Phi: ai, Value: aiNext.ID()}))
+	fbAlloc.SetBlock(abExit, goir.Ret(ai))
+	p.AddFunc(fbAlloc)
+
+	// 3. Spin loop polling a loop-invariant pointer load: MUST remain suspending even with NoEscape ptr param.
+	sigSpin := p.AddFuncType([]goir.TypeID{u32PtrT}, []goir.TypeID{i64T}, 0, false)
+	fbSpin := p.NewFuncBuilder("example.com/modes.SpinLoad", sigSpin)
+	pb0, pbHdr, pbBody, pbExit := fbSpin.AddBlock(), fbSpin.AddBlock(), fbSpin.AddBlock(), fbSpin.AddBlock()
+	pm0 := fbSpin.InitMem()
+	flagPtr := fbSpin.Param(0)
+	pc0 := fbSpin.AddConstInt(pb0, i64T, 0)
+	pc1 := fbSpin.AddConstInt(pb0, i64T, 1)
+	pzero32 := fbSpin.AddConstInt(pb0, u32T, 0)
+	fbSpin.SetBlock(pb0, goir.Plain(pbHdr))
+	pmPhi := fbSpin.AddPhi(pbHdr, p.MemType(), pm0)
+	pi := fbSpin.AddPhi(pbHdr, i64T, pc0)
+	ld, pm1 := fbSpin.Block(pbHdr).AddMemOp(goir.OpLoad, pmPhi, 0, 0, 0, []goir.TypeID{u32T}, flagPtr)
+	pcond := fbSpin.Block(pbHdr).AddOp(goir.OpCmpEQ, boolT, ssa.NoValue, 0, 0, 0, ld[0].ID(), pzero32)
+	fbSpin.SetBlock(pbHdr, goir.If(pcond.ID(), pbBody, pbExit))
+	piNext := fbSpin.Block(pbBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, pi, pc1)
+	fbSpin.SetBlock(pbBody, goir.Plain(pbHdr,
+		goir.PhiIncoming{Phi: pmPhi, Value: pm1.ID()},
+		goir.PhiIncoming{Phi: pi, Value: piNext.ID()},
+	))
+	fbSpin.SetBlock(pbExit, goir.Ret(pi))
+	p.AddFunc(fbSpin)
+
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+
+	facts := buildActiveLoopPreemptFacts(p)
+	if facts.Func("example.com/modes.SmallTop").MaySuspend() {
+		t.Fatal("SmallTop must have MaySuspend == false")
+	}
+	if facts.Func("example.com/modes.AllocLoop").MaySuspend() {
+		t.Fatal("AllocLoop must have MaySuspend == false")
+	}
+	if !facts.Func("example.com/modes.AllocLoop").MaySafepoint() {
+		t.Fatal("AllocLoop must keep MaySafepoint == true")
+	}
+	if !facts.Func("example.com/modes.SpinLoad").MaySuspend() {
+		t.Fatal("SpinLoad polling invariant memory must remain MaySuspend == true")
+	}
+
+	w := p.Derive()
+	if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run: %v", err)
+	}
+	if err := w.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if got := countPreemptChecks(w.Func("example.com/modes.SmallTop")); got != 0 {
+		t.Fatalf("SmallTop: expected 0 polls (elided), got %d", got)
+	}
+	if got := countPreemptChecks(w.Func("example.com/modes.AllocLoop")); got != 1 {
+		t.Fatalf("AllocLoop: expected 1 non-suspending poll, got %d", got)
+	}
+	if got := countSuspendingPreemptChecks(w.Func("example.com/modes.AllocLoop")); got != 0 {
+		t.Fatalf("AllocLoop: expected 0 suspending polls, got %d", got)
+	}
+	if got := countSuspendingPreemptChecks(w.Func("example.com/modes.SpinLoad")); got != 1 {
+		t.Fatalf("SpinLoad: expected 1 suspending poll, got %d", got)
 	}
 }

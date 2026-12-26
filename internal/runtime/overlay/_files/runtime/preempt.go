@@ -152,7 +152,8 @@ func rtPreemptAfterGC() {
 		return
 	}
 	mp := gTLS.m
-	if mp == nil || mp.id < 0 || mp.id >= rtMaxP || mp.locks > 0 {
+	if mp == nil || mp.id < 0 || mp.id >= rtMaxP || mp.locks > 0 ||
+		mp.poolPinDepth > 0 || ehInUnwind() {
 		return
 	}
 	gp := (*g)(gTLS.curG)
@@ -173,7 +174,8 @@ func rtPreemptAfterGC() {
 func rtPreemptCheck() bool {
 	gcSTWCheck()
 	mp := gTLS.m
-	if mp == nil || mp.id < 0 || mp.id >= rtMaxP || mp.locks > 0 {
+	if mp == nil || mp.id < 0 || mp.id >= rtMaxP || mp.locks > 0 ||
+		rtAtomicLoadRelaxed32(&gcInProgress) != 0 || mp.poolPinDepth > 0 {
 		return false
 	}
 	gp := (*g)(gTLS.curG)
@@ -183,7 +185,7 @@ func rtPreemptCheck() bool {
 	if !rtPreemptClearM(mp.id) {
 		return false
 	}
-	if rtCanSuspend() {
+	if rtCanSuspend() && !ehInUnwind() {
 		if rtPreemptYieldResumePC == 0 {
 			return false
 		}
@@ -191,10 +193,39 @@ func rtPreemptCheck() bool {
 		gp.waitReason = waitReasonGosched
 		return true
 	}
-	if gcInProgress == 0 {
+	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+		mp.preemptStepDepth++
 		rtScheduleStep(false)
+		mp.preemptStepDepth--
 	}
 	return false
+}
+
+// preemptPoll is the non-suspending cooperative loop poll invoked from
+// FlagNonBlock OpPreemptCheck sites. It services GC STW requests and runs a
+// bounded cooperative scheduler step without suspending the caller's stack frame.
+//
+//go:noinline
+//go:nosplit
+func preemptPoll() {
+	gcSTWCheck()
+	mp := gTLS.m
+	if mp == nil || mp.id < 0 || mp.id >= rtMaxP || mp.locks > 0 ||
+		rtAtomicLoadRelaxed32(&gcInProgress) != 0 || mp.poolPinDepth > 0 {
+		return
+	}
+	gp := (*g)(gTLS.curG)
+	if gp == nil || gp.isCoro {
+		return
+	}
+	if !rtPreemptClearM(mp.id) {
+		return
+	}
+	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+		mp.preemptStepDepth++
+		rtScheduleStep(false)
+		mp.preemptStepDepth--
+	}
 }
 
 //go:nosplit
