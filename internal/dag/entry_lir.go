@@ -345,12 +345,13 @@ func (d *Driver) getOrBuildEntryMain(
 		diskCache = d.diskCache
 	}
 
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
 	key := ObjectKey(d.backend, cgu.Hash, [32]byte{}, baseCodegenCfg)
-	if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
+	if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 		return ref, nil
 	}
 	return d.objFlight.Do(key, func() (ArtifactRef, error) {
-		if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
+		if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 			return ref, nil
 		}
 		out, cerr := d.backend.CompileCGU(cgu, backendOpts)
@@ -361,7 +362,7 @@ func (d *Driver) getOrBuildEntryMain(
 		if perr != nil {
 			return ArtifactRef{}, fmt.Errorf("dag: entry main artifact: %w", perr)
 		}
-		ref, serr := diskCache.PutBytes(key, payload)
+		ref, serr := putCachedObjectRef(diskCache, key, payload, out.PCLN, needPCLN)
 		if serr != nil {
 			return ArtifactRef{}, fmt.Errorf("dag: cache entry main artifact: %w", serr)
 		}

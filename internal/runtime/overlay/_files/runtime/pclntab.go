@@ -137,6 +137,37 @@ func rtPCLNSort(s []pclnRawEntry) {
 	}
 }
 
+func rtLoadEmbeddedPCLN() *rtPCLNTable {
+	start := rtPCLNStart()
+	end := rtPCLNEnd()
+	entSz := unsafe.Sizeof(pclnRawEntry{})
+	if start == 0 || end <= start || end-start < entSz {
+		return &rtPCLNTable{}
+	}
+	rawCount := int((end - start) / entSz)
+	entries := make([]pclnRawEntry, 0, rawCount)
+	for i := 0; i < rawCount; i++ {
+		e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), uintptr(i)*entSz))
+		if e.fnAddr != 0 && e.payload != nil {
+			entries = append(entries, e)
+		}
+	}
+	rtPCLNSort(entries)
+	// Deduplicate coalesced weak/ODR entries sharing identical fnAddr.
+	out := 0
+	for i := 0; i < len(entries); i++ {
+		if out > 0 && entries[i].fnAddr == entries[out-1].fnAddr {
+			if entries[i].fnSize > entries[out-1].fnSize {
+				entries[out-1] = entries[i]
+			}
+			continue
+		}
+		entries[out] = entries[i]
+		out++
+	}
+	return &rtPCLNTable{entries: entries[:out]}
+}
+
 func rtEnsurePCLNTable() *rtPCLNTable {
 	if tbl := (*rtPCLNTable)(rtAtomicLoadPtr(&rtPCLNTablePtr)); tbl != nil {
 		return tbl
@@ -154,36 +185,12 @@ func rtEnsurePCLNTable() *rtPCLNTable {
 			}
 		}
 	}
-	start := rtPCLNStart()
-	end := rtPCLNEnd()
-	entSz := unsafe.Sizeof(pclnRawEntry{})
 	var tbl *rtPCLNTable
-	if start == 0 || end <= start || end-start < entSz {
-		tbl = &rtPCLNTable{}
-	} else {
-		rawCount := int((end - start) / entSz)
-		entries := make([]pclnRawEntry, 0, rawCount)
-		for i := 0; i < rawCount; i++ {
-			e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), uintptr(i)*entSz))
-			if e.fnAddr != 0 && e.payload != nil {
-				entries = append(entries, e)
-			}
-		}
-		rtPCLNSort(entries)
-		// Deduplicate coalesced weak/ODR entries sharing identical fnAddr.
-		out := 0
-		for i := 0; i < len(entries); i++ {
-			if out > 0 && entries[i].fnAddr == entries[out-1].fnAddr {
-				if entries[i].fnSize > entries[out-1].fnSize {
-					entries[out-1] = entries[i]
-				}
-				continue
-			}
-			entries[out] = entries[i]
-			out++
-		}
-		entries = entries[:out]
-		tbl = &rtPCLNTable{entries: entries}
+	if rtPCLNExternalEnabled() {
+		tbl = rtLoadExternalPCLN()
+	}
+	if tbl == nil {
+		tbl = rtLoadEmbeddedPCLN()
 	}
 	atomicStorePointer(&rtPCLNTablePtr, unsafe.Pointer(tbl))
 	rtAtomicStore32(&rtPCLNInitState, 2)
