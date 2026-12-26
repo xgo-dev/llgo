@@ -288,6 +288,7 @@ func main() {
 
 type captureIRBackend struct {
 	mu      sync.Mutex
+	realBE  *llvm.Backend
 	irByCGU map[string]string
 }
 
@@ -296,9 +297,23 @@ func (b *captureIRBackend) Fingerprint() [32]byte {
 	return sha256.Sum256([]byte("capture-ir-v1"))
 }
 func (b *captureIRBackend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
-	ir, err := llvm.EmitIR(cgu, opts)
-	if err != nil {
-		return nil, err
+	var ir string
+	var err error
+	if b.realBE != nil {
+		irOpts := opts
+		irOpts.EmitIR = true
+		irOpts.EmitObject = false
+		irOpts.EmitBitcode = false
+		out, cerr := b.realBE.CompileCGU(cgu, irOpts)
+		if cerr != nil {
+			return nil, cerr
+		}
+		ir = out.IR
+	} else {
+		ir, err = llvm.EmitIR(cgu, opts)
+		if err != nil {
+			return nil, err
+		}
 	}
 	b.mu.Lock()
 	if b.irByCGU == nil {
@@ -355,7 +370,12 @@ func main() {}
 `)
 
 	win32 := &target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"}
-	capBE := &captureIRBackend{}
+	realBE, err := llvm.New(llvm.Config{ClangPath: clangPath})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer realBE.Close()
+	capBE := &captureIRBackend{realBE: realBE}
 	drv, err := dag.NewDriver(dag.DriverConfig{
 		Backend:   capBE,
 		CacheDir:  filepath.Join(t.TempDir(), "cache"),

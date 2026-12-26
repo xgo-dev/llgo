@@ -605,6 +605,7 @@ func rtIsSkipLogicalFunc(name string) bool {
 		"runtime.panicunsafestringnilptr",
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
+		"runtime.ehRaisePanicVal",
 		"runtime.rtCapturePanicStack",
 		"__llgo_rt_capture_panic_stack":
 		return true

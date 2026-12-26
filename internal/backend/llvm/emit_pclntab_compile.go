@@ -2,6 +2,7 @@ package llvm
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -45,7 +46,8 @@ func patchObjectWithPCLN(rawObj []byte, rt resolvedTarget, cgu *lir.CGU, stripDW
 	case rt.isMachO:
 		return patchMachO64PCLN(rawObj, funcs, stripDWARF)
 	case rt.isELF:
-		return patchELFPCLN(rawObj, funcs, stripDWARF)
+		writablePCLN := !strings.EqualFold(strings.TrimSpace(rt.relocModel), "static")
+		return patchELFPCLN(rawObj, funcs, stripDWARF, writablePCLN)
 	case rt.isCOFF:
 		return patchCOFFPCLN(rawObj, funcs, stripDWARF)
 	default:

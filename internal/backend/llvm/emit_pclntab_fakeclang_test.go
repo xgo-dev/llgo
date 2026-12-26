@@ -253,7 +253,7 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	if _, err := patchMachO64PCLN([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for truncated Mach-O patch")
 	}
-	if _, err := patchELFPCLN([]byte("bad"), nil, true); err == nil {
+	if _, err := patchELFPCLN([]byte("bad"), nil, true, true); err == nil {
 		t.Fatal("expected error for invalid ELF patch")
 	}
 	if _, err := patchCOFFPCLN([]byte("bad"), nil, true); err == nil {
