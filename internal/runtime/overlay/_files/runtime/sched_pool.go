@@ -324,7 +324,11 @@ func chanCopyElemSlow(dst, src unsafe.Pointer, size uintptr) {
 }
 
 //go:nosplit
-func chanCopyElem(dst, src unsafe.Pointer, size uintptr) {
+func chanCopyElem(dst, src unsafe.Pointer, size uintptr, hasPtr bool) {
+	if hasPtr && rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+		gcWriteBarrierRange(dst, size)
+		gcWriteBarrierRange(src, size)
+	}
 	if size == 8 && ((uintptr(dst)|uintptr(src))&7) == 0 {
 		*(*uint64)(dst) = *(*uint64)(src)
 		return
@@ -333,7 +337,19 @@ func chanCopyElem(dst, src unsafe.Pointer, size uintptr) {
 }
 
 //go:nosplit
-func chanZeroElem(dst unsafe.Pointer, size uintptr) {
+func chanCopyElem8(dst, src unsafe.Pointer, hasPtr bool) {
+	if hasPtr && rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+		gcWriteBarrierRange(dst, 8)
+		gcWriteBarrierRange(src, 8)
+	}
+	*(*uint64)(dst) = *(*uint64)(src)
+}
+
+//go:nosplit
+func chanZeroElem(dst unsafe.Pointer, size uintptr, hasPtr bool) {
+	if hasPtr && rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+		gcWriteBarrierRange(dst, size)
+	}
 	if size == 8 && (uintptr(dst)&7) == 0 {
 		*(*uint64)(dst) = 0
 		return
@@ -343,6 +359,14 @@ func chanZeroElem(dst unsafe.Pointer, size uintptr) {
 		return
 	}
 	memclrNoHeapPointers(dst, size)
+}
+
+//go:nosplit
+func chanZeroElem8(dst unsafe.Pointer, hasPtr bool) {
+	if hasPtr && rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+		gcWriteBarrierRange(dst, 8)
+	}
+	*(*uint64)(dst) = 0
 }
 
 //go:nosplit

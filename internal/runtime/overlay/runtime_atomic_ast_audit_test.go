@@ -80,7 +80,7 @@ var auditedStructFields = []structFieldRule{
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
 // never be read or written without an atomic or futex helper.
 var auditedGlobals = []string{
-	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters",
+	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters", "gcForkState", "gcForkWaiters",
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",

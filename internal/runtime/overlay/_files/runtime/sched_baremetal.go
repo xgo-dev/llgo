@@ -257,13 +257,14 @@ func rtScheduleLoop()       {}
 // Minimal buffered single-goroutine channel support.
 
 type bmChan struct {
-	elemSize uintptr
-	cap      int
-	count    int
-	sendx    int
-	recvx    int
-	closed   bool
-	buf      unsafe.Pointer
+	elemSize   uintptr
+	cap        int
+	count      int
+	sendx      int
+	recvx      int
+	closed     bool
+	elemHasPtr bool
+	buf        unsafe.Pointer
 }
 
 func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
@@ -271,14 +272,17 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 		rtPanicMakeChanSize()
 	}
 	elemSize := unsafe.Sizeof(uintptr(0))
+	elemHasPtr := true
 	if chanRTTI != nil {
 		ct := (*rtABIChanType)(chanRTTI)
 		if (ct.kind&abiKindMask) == abiKindChan && ct.elem != nil {
 			elemSize = ct.elem.size
+			elemHasPtr = ct.elem.ptrBytes > 0
 		}
 	}
 	ch := (*bmChan)(rtAllocZeroed(unsafe.Sizeof(bmChan{})))
 	ch.elemSize = elemSize
+	ch.elemHasPtr = elemHasPtr
 	ch.cap = size
 	if size > 0 && elemSize > 0 {
 		const maxAlloc = ^uintptr(0) >> 1
@@ -305,6 +309,10 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	if ch.count < ch.cap {
 		if ch.elemSize > 0 && val != nil && ch.buf != nil {
 			dst := unsafe.Add(ch.buf, uintptr(ch.sendx)*ch.elemSize)
+			if ch.elemHasPtr {
+				gcWriteBarrierRange(dst, ch.elemSize)
+				gcWriteBarrierRange(val, ch.elemSize)
+			}
 			memmove(dst, val, ch.elemSize)
 		}
 		ch.sendx++
@@ -334,6 +342,10 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	if ch.count > 0 {
 		if ch.elemSize > 0 && val != nil && ch.buf != nil {
 			src := unsafe.Add(ch.buf, uintptr(ch.recvx)*ch.elemSize)
+			if ch.elemHasPtr {
+				gcWriteBarrierRange(val, ch.elemSize)
+				gcWriteBarrierRange(src, ch.elemSize)
+			}
 			memmove(val, src, ch.elemSize)
 		}
 		ch.recvx++
@@ -345,6 +357,9 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	}
 	if ch.closed {
 		if ch.elemSize > 0 && val != nil {
+			if ch.elemHasPtr {
+				gcWriteBarrierRange(val, ch.elemSize)
+			}
 			memclrNoHeapPointers(val, ch.elemSize)
 		}
 		return true, false

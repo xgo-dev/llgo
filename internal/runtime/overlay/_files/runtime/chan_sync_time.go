@@ -128,7 +128,7 @@ type rtChan struct {
 	buf                   unsafe.Pointer
 	elemSize              uintptr
 	cap, sendIdx, recvIdx int
-	closed                bool
+	closed, elemHasPtr    bool
 	recvq, sendq          waitq
 }
 
@@ -163,7 +163,7 @@ func releaseInlineLeaf(sg *sudog, frame unsafe.Pointer, sz uintptr) {
 	if sg.isInline {
 		if gp := sg.g; gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
 			if sz > 0 && sz <= inlineLeafBufSize {
-				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz)
+				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz, sg.ch != nil && sg.ch.elemHasPtr)
 			}
 			gp.inlineLeafInUse = false
 		}
@@ -204,10 +204,11 @@ func leafChanSendResume(tls, frame, retOut unsafe.Pointer) int32 {
 		gp := sg.g
 		f.sg = nil
 		if gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+			hasPtr := sg.ch != nil && sg.ch.elemHasPtr
 			if sz := gp.inlineLeaf.frame.elemSize; sz == 8 {
-				gp.inlineLeaf.buf[0] = 0
+				chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
 			} else if sz > 0 && sz <= inlineLeafBufSize {
-				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz)
+				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz, hasPtr)
 			}
 			gp.inlineLeafInUse, gp.inlineSudogInUse = false, false
 		}
@@ -247,12 +248,13 @@ func leafChanRecvGoResumeSlow(f *leafChanRecvGoFrame, sg *sudog, retOut unsafe.P
 		return coroSuspended
 	}
 	ok, elemSize, hasOk, payload := sg.success, f.elemSize, f.hasOk, sg.elem
+	hasPtr := sg.ch != nil && sg.ch.elemHasPtr
 	if retOut != nil {
 		if elemSize > 0 {
 			if ok && payload != nil {
-				chanCopyElem(retOut, payload, elemSize)
+				chanCopyElem(retOut, payload, elemSize, hasPtr)
 			} else {
-				chanZeroElem(retOut, elemSize)
+				chanZeroElem(retOut, elemSize, hasPtr)
 			}
 		}
 		if hasOk {
@@ -271,13 +273,13 @@ func leafChanRecvGoResume(tls, frame, retOut unsafe.Pointer) int32 {
 	sg := f.sg
 	if sg != nil && sg.isInline && f.elemSize == 8 && !f.hasOk && sg.success &&
 		(uintptr(retOut)&7) == 0 && sudogCompleted(sg) {
-		gp := sg.g
+		gp, hasPtr := sg.g, sg.ch != nil && sg.ch.elemHasPtr
 		if retOut != nil && sg.elem != nil {
-			*(*uint64)(retOut) = *(*uint64)(sg.elem)
+			chanCopyElem8(retOut, sg.elem, hasPtr)
 		}
 		f.sg = nil
 		if gp != nil {
-			gp.inlineLeaf.buf[0] = 0
+			chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
 			gp.inlineLeafInUse, gp.inlineSudogInUse = false, false
 		}
 		sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
@@ -290,19 +292,19 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	if size < 0 {
 		gopanic(plainError("makechan: size out of range"))
 	}
-	esz := uintptr(1)
+	esz, hasPtr := uintptr(1), true
 	if chanRTTI != nil {
 		rt := (*rtABIType)(chanRTTI)
 		if (rt.kind & abiKindMask) == abiKindChan {
 			if ct := (*rtABIChanType)(chanRTTI); ct.elem != nil {
-				esz = ct.elem.size
+				esz, hasPtr = ct.elem.size, ct.elem.ptrBytes > 0
 			}
 		} else if rt.size > 0 {
-			esz = rt.size
+			esz, hasPtr = rt.size, rt.ptrBytes > 0
 		}
 	}
 	ch := (*rtChan)(rtAllocZeroed(unsafe.Sizeof(rtChan{})))
-	ch.elemSize, ch.cap = esz, size
+	ch.elemSize, ch.cap, ch.elemHasPtr = esz, size, hasPtr
 	if size > 0 && esz > 0 {
 		if uintptr(size) > (^uintptr(0))/esz || esz*uintptr(size) > rtMaxAlloc {
 			gopanic(plainError("makechan: size out of range"))
@@ -340,14 +342,14 @@ func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeG
 	for sg := ch.recvq.dequeue(); sg != nil; sg = ch.recvq.dequeue() {
 		if claimSudog(sg) {
 			if sg.elem != nil && val != nil && ch.elemSize > 0 {
-				chanCopyElem(sg.elem, val, ch.elemSize)
+				chanCopyElem(sg.elem, val, ch.elemSize, ch.elemHasPtr)
 			}
 			return true, false, completeSudog(sg, true, false)
 		}
 	}
 	if int(ch.qcount) < ch.cap {
 		if ch.buf != nil && val != nil && ch.elemSize > 0 {
-			chanCopyElem(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize), val, ch.elemSize)
+			chanCopyElem(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize), val, ch.elemSize, ch.elemHasPtr)
 		}
 		if ch.sendIdx++; ch.sendIdx >= ch.cap {
 			ch.sendIdx = 0
@@ -364,7 +366,7 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 		for sg := ch.sendq.dequeue(); sg != nil; sg = ch.sendq.dequeue() {
 			if claimSudog(sg) {
 				if val != nil && sg.elem != nil && ch.elemSize > 0 {
-					chanCopyElem(val, sg.elem, ch.elemSize)
+					chanCopyElem(val, sg.elem, ch.elemSize, ch.elemHasPtr)
 				}
 				return true, true, completeSudog(sg, true, false)
 			}
@@ -374,9 +376,9 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 		if ch.buf != nil && ch.elemSize > 0 {
 			src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*ch.elemSize)
 			if val != nil {
-				chanCopyElem(val, src, ch.elemSize)
+				chanCopyElem(val, src, ch.elemSize, ch.elemHasPtr)
 			}
-			chanZeroElem(src, ch.elemSize)
+			chanZeroElem(src, ch.elemSize, ch.elemHasPtr)
 		}
 		if ch.recvIdx++; ch.recvIdx >= ch.cap {
 			ch.recvIdx = 0
@@ -385,7 +387,7 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 		for sg := ch.sendq.dequeue(); sg != nil; sg = ch.sendq.dequeue() {
 			if claimSudog(sg) {
 				if ch.buf != nil && sg.elem != nil && ch.elemSize > 0 {
-					chanCopyElem(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize), sg.elem, ch.elemSize)
+					chanCopyElem(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize), sg.elem, ch.elemSize, ch.elemHasPtr)
 				}
 				if ch.sendIdx++; ch.sendIdx >= ch.cap {
 					ch.sendIdx = 0
@@ -400,7 +402,7 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 	}
 	if ch.closed {
 		if val != nil && ch.elemSize > 0 {
-			chanZeroElem(val, ch.elemSize)
+			chanZeroElem(val, ch.elemSize, ch.elemHasPtr)
 		}
 		return true, false, nil
 	}
@@ -443,7 +445,7 @@ func chanMainWaitRecv(sg *sudog, dst unsafe.Pointer, elemSize uintptr, zeroOnClo
 	rtMainWaitFlag(&sg.completed)
 	ok := sg.success
 	if zeroOnClose && !ok && dst != nil && elemSize > 0 {
-		chanZeroElem(dst, elemSize)
+		chanZeroElem(dst, elemSize, sg.ch != nil && sg.ch.elemHasPtr)
 	}
 	releaseSudog(sg)
 	return ok
@@ -462,7 +464,7 @@ func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 		if ch.elemSize > 0 {
 			sg.elem = unsafe.Add(frameRaw, hdrSz)
 			if val != nil {
-				chanCopyElem(sg.elem, val, ch.elemSize)
+				chanCopyElem(sg.elem, val, ch.elemSize, ch.elemHasPtr)
 			}
 		}
 		(*leafChanSendFrame)(frameRaw).sg = sg
@@ -528,7 +530,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			if ch.elemSize > 0 {
 				elemPtr = unsafe.Pointer(&gp.inlineLeaf.buf[0])
 				if val != nil {
-					chanCopyElem(elemPtr, val, ch.elemSize)
+					chanCopyElem(elemPtr, val, ch.elemSize, ch.elemHasPtr)
 				}
 			}
 			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, ch.elemSize, true, false, waitReasonChanSend)
@@ -710,7 +712,7 @@ func closechan(chRaw unsafe.Pointer) {
 	for sg := ch.recvq.dequeue(); sg != nil; sg = ch.recvq.dequeue() {
 		if claimSudog(sg) {
 			if sg.elem != nil && ch.elemSize > 0 {
-				chanZeroElem(sg.elem, ch.elemSize)
+				chanZeroElem(sg.elem, ch.elemSize, ch.elemHasPtr)
 			}
 			chanAppendWake(&wakeBatch, &nWake, &extraWake, completeSudog(sg, false, false))
 		}
