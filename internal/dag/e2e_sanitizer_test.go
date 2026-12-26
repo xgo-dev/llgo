@@ -439,6 +439,7 @@ func TestE2E_Sanitizer_Race_NativeCleanAndDetection(t *testing.T) {
 	if !probeClangSanitizerRuntime(t, be.ClangPath(), "-fsanitize=thread") {
 		t.Skip("host clang lacks working ThreadSanitizer runtime")
 	}
+	symEnv := tsanSymbolizerEnv(be.ClangPath())
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
@@ -496,7 +497,7 @@ func main() {
 		if err != nil {
 			t.Fatalf("Build(-race clean): %v", err)
 		}
-		got := runSanitizerBinary(t, res.OutputPath)
+		got := runSanitizerBinary(t, res.OutputPath, symEnv...)
 		if strings.Contains(got, "ThreadSanitizer") {
 			t.Fatalf("clean synchronized program triggered ThreadSanitizer:\n%s", got)
 		}
@@ -570,9 +571,7 @@ func main() {
 		if err != nil {
 			t.Fatalf("Build(-race bug): %v", err)
 		}
-		_, stderr := runBinaryExpectFailure(t, res.OutputPath)
-		if !strings.Contains(stderr, "WARNING: ThreadSanitizer: data race") || !strings.Contains(stderr, "sharedCounter") {
-			t.Fatalf("expected ThreadSanitizer data race on sharedCounter, got:\n%s", stderr)
-		}
+		_, stderr := runBinaryExpectFailure(t, res.OutputPath, symEnv...)
+		verifyTSanSharedCounterRace(t, res.OutputPath, stderr)
 	})
 }

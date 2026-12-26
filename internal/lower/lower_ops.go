@@ -238,7 +238,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.bindSingleOrTuple(v, lid)
 			return nil
 		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+		var lid ssa.ValueID
+		if ord, ok := fl.runtimeAtomicLoadOrder(v, elemT, fl.pl.cgu.Type(physT).Kind()); ok {
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", srcPtr)
+		} else {
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+		}
 		fl.setValDebug(lid, v)
 		if v.HasFlag(goir.FlagVolatile) {
 			fl.lirFn.Value(lid).AddFlags(lir.FlagVolatile)
@@ -271,6 +276,18 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		valT := srcGo.Type()
 		if valT.Size() == 0 {
 			return nil
+		}
+		if !isLargeAggregate(valT) && !valT.HasPointers() {
+			if physT, err := fl.tl.lowerSSAType(valT.ID()); err == nil {
+				if ord, ok := fl.runtimeAtomicStoreOrder(v, valT, fl.pl.cgu.Type(physT).Kind()); ok {
+					st := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicStore, fl.tl.voidT, ord, "", dstPtr, srcVal)
+					if v.HasFlag(goir.FlagVolatile) {
+						fl.lirFn.Value(st).AddFlags(lir.FlagVolatile)
+					}
+					fl.setValDebug(st, v)
+					return nil
+				}
+			}
 		}
 		if v.HasFlag(goir.FlagVolatile) && !isLargeAggregate(valT) && (!valT.HasPointers() || !fl.pl.opts.GCCaps.NeedsWriteBarrier) {
 			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(valT.Align(), 1), "", dstPtr, srcVal)
