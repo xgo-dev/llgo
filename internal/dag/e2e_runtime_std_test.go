@@ -265,6 +265,37 @@ func main() {
 		fArgs[i] = reflect.ValueOf(float64(i+1) * 0.5)
 	}
 	fmt.Printf("sum10f: %.1f\n", reflect.ValueOf(sum10f).Call(fArgs)[0].Float())
+
+	// 13. Out-of-order Go-ABI stack/register spills: [2]int before int,
+	// byval + sret, mixed (Big10, int) sret return, simultaneous int+float overflow,
+	// and 3-float return.
+	arrBeforeInt := func(a [2]int, x int) int { return a[0]*100 + a[1]*10 + x }
+	outArr := reflect.ValueOf(arrBeforeInt).Call([]reflect.Value{
+		reflect.ValueOf([2]int{3, 4}), reflect.ValueOf(5),
+	})
+	byvalSRet := func(b Big10, extra int) (Big10, int) {
+		b[0] += extra
+		b[9] += extra * 2
+		return b, b[0] + b[9]
+	}
+	outBSR := reflect.ValueOf(byvalSRet).Call([]reflect.Value{reflect.ValueOf(gotBig), reflect.ValueOf(7)})
+	gotBSR := outBSR[0].Interface().(Big10)
+	bothSpill := func(i0, i1, i2, i3, i4, i5, i6 int, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9 float64) float64 {
+		return float64(i0+i1+i2+i3+i4+i5+i6) + f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+	}
+	bothArgs := make([]reflect.Value, 0, 17)
+	for i := range 7 {
+		bothArgs = append(bothArgs, reflect.ValueOf(i+1))
+	}
+	for i := range 10 {
+		bothArgs = append(bothArgs, reflect.ValueOf(float64(i+1)*0.5))
+	}
+	ret3f := func(x float64) (float64, float64, float64) { return x, x + 1, x + 2 }
+	out3f := reflect.ValueOf(ret3f).Call([]reflect.Value{reflect.ValueOf(1.5)})
+	fmt.Printf("spill: %d %d %d %d %.1f %.1f %.1f %.1f\n",
+		outArr[0].Int(), gotBSR[0], gotBSR[9], outBSR[1].Int(),
+		reflect.ValueOf(bothSpill).Call(bothArgs)[0].Float(),
+		out3f[0].Float(), out3f[1].Float(), out3f[2].Float())
 }
 `,
 		},
