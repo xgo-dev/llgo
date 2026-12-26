@@ -34,7 +34,6 @@ extern uint32_t espradio_wifi_int_disable(void *mux);
 extern void espradio_wifi_int_restore(void *mux, uint32_t prev);
 
 #define ESPRADIO_TIME_BLOCKING 0xffffffffu
-#define ESPRADIO_TICKS_PER_MS  16000u /* 16 MHz SYSTIMER ticks/sec */
 
 /* Used by cc.h (LWIP_RAND) and net_glue.c (llgo_net_now_ms). */
 __attribute__((weak)) int64_t
@@ -115,7 +114,7 @@ sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout)
     }
     rem = timeout - elapsed;
     slice = (rem > 1000u) ? 1000u : rem;
-    if (espradio_semphr_take(p, slice * ESPRADIO_TICKS_PER_MS)) {
+    if (espradio_semphr_take(p, slice)) {
       return sys_now() - start;
     }
   }

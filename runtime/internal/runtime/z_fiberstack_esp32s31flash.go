@@ -61,7 +61,7 @@ func init() {
 	// The main goroutine's stack is max(2*flag, 16 KiB floor); size the
 	// double slot for that exact demand so every stack fits the pool and
 	// none falls back to the collector heap.
-	double := 2 * s
+	double := 4 * s
 	if double < defaultBaremetalMainStack {
 		double = defaultBaremetalMainStack
 	}
@@ -89,7 +89,10 @@ func init() {
 	}
 
 	FiberStackAllocHook = func(size uintptr) unsafe.Pointer {
-		for i := 0; i < fiberPoolSlots; i++ {
+		// Walk from the last slot down: the singles serve first and the
+		// double slot only backs a single-size request once they are out,
+		// so a small goroutine never takes the slot the main fiber needs.
+		for i := fiberPoolSlots - 1; i >= 0; i-- {
 			if fiberPoolUsed[i] || size > slotCap[i] {
 				continue
 			}

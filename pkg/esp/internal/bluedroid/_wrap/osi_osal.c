@@ -1160,7 +1160,15 @@ static struct {
 static uint32_t s_rec_ring_i;
 
 #define OSAL_REC_BUCKET_N 64
-#define OSAL_REC_BUCKET_CAP 8
+#define OSAL_REC_BUCKET_CAP 16
+/* Blocks recycle by 64-byte size class instead of exact request size: the
+ * TX eb sizes the blob asks for vary with every frame (ws/TLS payload
+ * length), so an exact-size table parks one block per distinct size and
+ * the 64 KiB pool starves after a few dozen uplink frames. Rounding the
+ * bucket key up to 64 bytes lets any block of a class serve any request
+ * that falls in it; the allocation itself is rounded to the same class,
+ * so a reused block is never smaller than the request. */
+#define OSAL_REC_GRAN 64u
 /* Bookkeeping only (the parked blocks stay in SRAM), so the table lives in
  * PSRAM: 16 size buckets filled up after connect and every later size (the
  * 242-byte TX ebs) then fell back to leaking in the bump pool. */
@@ -1177,18 +1185,15 @@ static void osal_rec_note(uint32_t ptr, uint32_t size) {
 }
 
 static int osal_rec_bucket(uint32_t size) {
-    for (int i = 0; i < OSAL_REC_BUCKET_N; i++) {
-        if (s_rec_buckets[i].size == size) {
-            return i;
-        }
+    uint32_t c = (size + OSAL_REC_GRAN - 1u) & ~(OSAL_REC_GRAN - 1u);
+    uint32_t idx = c / OSAL_REC_GRAN;
+    if (idx == 0 || idx >= OSAL_REC_BUCKET_N) {
+        return -1;
     }
-    for (int i = 0; i < OSAL_REC_BUCKET_N; i++) {
-        if (s_rec_buckets[i].size == 0) {
-            s_rec_buckets[i].size = size;
-            return i;
-        }
+    if (s_rec_buckets[idx].size == 0) {
+        s_rec_buckets[idx].size = c;
     }
-    return -1;
+    return (int)idx;
 }
 
 /* free-side: look the pointer up and park the block in its exact-size
@@ -1218,7 +1223,7 @@ static int osal_rec_free(uint32_t ptr) {
 /* malloc-side: same exact size only, pop one block. */
 static void *osal_rec_take(uint32_t size) {
     int b = osal_rec_bucket(size);
-    if (b < 0 || s_rec_buckets[b].top == 0 || s_rec_buckets[b].size != size) {
+    if (b < 0 || s_rec_buckets[b].top == 0) {
         return 0;
     }
     uint32_t ptr = s_rec_buckets[b].blocks[--s_rec_buckets[b].top];
@@ -1298,7 +1303,7 @@ static void *osal_sram_malloc(size_t req) {
             return hit;
         }
     }
-    size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
+    size_t aligned = (req + OSAL_REC_GRAN - 1u) & ~(size_t)(OSAL_REC_GRAN - 1u);
     if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
         if (req == 1848u) llgo_sz1848_fail++;
         if (req == 1014u) llgo_sz1014_fail++;

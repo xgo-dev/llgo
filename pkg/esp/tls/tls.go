@@ -325,6 +325,14 @@ func initSentinels() {
 	ErrPsaInitFailed = newSentinel("tls: PSA crypto init failed", tlsPsaInitFailed)
 	ErrNoRootCAs = newSentinel("tls: no root CAs", tlsNoRootCAs)
 	ErrNoPeerCert = newSentinel("tls: no peer certificate", tlsNoPeerCert)
+	// The esperr re-exports get the same treatment as the block above: the
+	// compiler emits no package-init for this package, so the var-initializer
+	// copies stay nil and a timeout/EOF reported through them comes back as a
+	// typed-nil error (a non-nil error interface that dereferences to nil).
+	ErrClosed = esperr.ErrClosed
+	ErrTimeout = esperr.ErrTimeout
+	ErrWouldBlock = esperr.ErrWouldBlock
+	ErrEOF = esperr.ErrEOF
 }
 
 func newSentinel(text string, code int32) *esperr.Error {

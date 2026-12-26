@@ -255,9 +255,10 @@ func RunMain() {
 		return
 	}
 	addBaremetalAll(gp)
-	// The main fiber hosts package initialization too, so it scales the
-	// goroutine stack size up (2x) with the same 16 KiB floor.
-	mainStack := goroutineStackSize * 2
+	// The main fiber hosts package initialization and the deep C codec
+	// calls (opus takes ~13 KiB of frame plus alloca scratch), so it runs
+	// with four times the goroutine stack size, floor 16 KiB.
+	mainStack := goroutineStackSize * 4
 	if mainStack < defaultBaremetalMainStack {
 		mainStack = defaultBaremetalMainStack
 	}
