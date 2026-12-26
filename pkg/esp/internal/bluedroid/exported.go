@@ -468,6 +468,9 @@ func cBigAllocs() uint32
 //go:linkname cBigFrees C.llgo_wifi_big_frees
 func cBigFrees() uint32
 
+//go:linkname cSramHistReset C.llgo_sram_hist_reset
+func cSramHistReset()
+
 //go:linkname cPoolMark C.llgo_sram_pool_mark
 func cPoolMark() uint32
 
@@ -479,6 +482,7 @@ func cPoolReset(off uint32)
 // before each round to reclaim the per-scan buffers the blob abandons.
 func PoolMark() uint32    { return cPoolMark() }
 func PoolReset(off uint32) { cPoolReset(off) }
+func SramHistReset()       { cSramHistReset() }
 
 func hexU(v uintptr) string {
 	const d = "0123456789abcdef"

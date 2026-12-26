@@ -8,3 +8,4 @@ package wifi
 func bluedroidTimerStats()   {}
 func bluedroidPoolMark() uint32 { return 0 }
 func bluedroidPoolReset(off uint32) {}
+func bluedroidSramHistReset() {}

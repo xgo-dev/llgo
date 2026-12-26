@@ -1159,13 +1159,16 @@ static struct {
 } s_rec_ring[OSAL_REC_RING_N];
 static uint32_t s_rec_ring_i;
 
-#define OSAL_REC_BUCKET_N 16
+#define OSAL_REC_BUCKET_N 64
 #define OSAL_REC_BUCKET_CAP 8
+/* Bookkeeping only (the parked blocks stay in SRAM), so the table lives in
+ * PSRAM: 16 size buckets filled up after connect and every later size (the
+ * 242-byte TX ebs) then fell back to leaking in the bump pool. */
 static struct {
     uint32_t size;
     uint32_t blocks[OSAL_REC_BUCKET_CAP];
     int top;
-} s_rec_buckets[OSAL_REC_BUCKET_N];
+} s_rec_buckets[OSAL_REC_BUCKET_N] __attribute__((section(".psram_bss")));
 
 static void osal_rec_note(uint32_t ptr, uint32_t size) {
     uint32_t i = s_rec_ring_i++ % OSAL_REC_RING_N;
@@ -1246,6 +1249,20 @@ volatile uint32_t llgo_osal_1004_allocs;
 volatile uint32_t llgo_osal_1004_frees;
 
 volatile uint32_t llgo_sz1848_req, llgo_sz1848_fail, llgo_sz1014_req, llgo_sz1014_fail;
+/* Exact-size tally of bump-region allocations, printed when the pool runs
+ * out: the ring dump shows only the last few calls, this shows which sizes
+ * accumulated over the whole boot. */
+#define SRAM_HIST_N 24
+static struct { uint32_t size, count; } s_sram_hist[SRAM_HIST_N];
+void llgo_sram_hist_reset(void) { memset(s_sram_hist, 0, sizeof(s_sram_hist)); }
+static void sram_hist_note(uint32_t sz) {
+    for (int i = 0; i < SRAM_HIST_N; i++) {
+        if (s_sram_hist[i].size == sz) { s_sram_hist[i].count++; return; }
+    }
+    for (int i = 0; i < SRAM_HIST_N; i++) {
+        if (s_sram_hist[i].size == 0) { s_sram_hist[i].size = sz; s_sram_hist[i].count = 1; return; }
+    }
+}
 static void *osal_sram_malloc(size_t req) {
     if (req == 1848u) llgo_sz1848_req++;
     if (req == 1014u) llgo_sz1014_req++;
@@ -1302,6 +1319,28 @@ static void *osal_sram_malloc(size_t req) {
                                (unsigned)llgo_osal_alloc_ring[idx][1],
                                (unsigned)llgo_osal_alloc_ring[idx][2]);
                 }
+                {
+                    extern int32_t llgo_wifi_txstate_dump(void);
+                    llgo_wifi_txstate_dump();
+                }
+                {
+                    extern volatile uint32_t llgo_osal_rec_hits, llgo_osal_rec_recycled;
+                    ets_printf("[sram] rec hits=%u recycled=%u\n",
+                               (unsigned)llgo_osal_rec_hits, (unsigned)llgo_osal_rec_recycled);
+                    ets_printf("[sram] buckets:");
+                    for (int i = 0; i < OSAL_REC_BUCKET_N; i++) {
+                        if (s_rec_buckets[i].size)
+                            ets_printf(" %u(top=%d)", (unsigned)s_rec_buckets[i].size, s_rec_buckets[i].top);
+                    }
+                    ets_printf("\n");
+                }
+                ets_printf("[sram] hist:");
+                for (int i = 0; i < SRAM_HIST_N; i++) {
+                    if (s_sram_hist[i].size) {
+                        ets_printf(" %u=%u", (unsigned)s_sram_hist[i].size, (unsigned)s_sram_hist[i].count);
+                    }
+                }
+                ets_printf("\n");
             }
         }
         return NULL;
@@ -1309,6 +1348,7 @@ static void *osal_sram_malloc(size_t req) {
     void *p = &s_wifi_sram[s_wifi_sram_off];
     s_wifi_sram_off += (uint32_t)aligned;
     osal_rec_note((uint32_t)(uintptr_t)p, (uint32_t)req);
+    sram_hist_note((uint32_t)req);
     return p;
 }
 
@@ -1824,7 +1864,27 @@ static void probe_size_ra(size_t size, void *ra) {
         ets_printf("[sz] size=%u ra=%p\n", (unsigned)size, ra);
     }
 }
+/* Backtrace probe for the esf_buf sizes that exhaust the pool in the
+ * connected state (242/246/1080 payload = 1010/1014/1848 with the 0x300
+ * prefix): dump the stack words that look like code pointers. */
+static void probe_esf_bt(size_t size) {
+    static uint32_t n;
+    if ((size != 242u && size != 246u && size != 1080u) || n >= 4u) return;
+    n++;
+    volatile uint32_t anchor[2];
+    anchor[0] = 0;
+    uint32_t sp0 = (uint32_t)(uintptr_t)&anchor[0];
+    ets_printf("[bt242] n=%u size=%u sp=%08x\n", (unsigned)n, (unsigned)size, (unsigned)sp0);
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t w = *(volatile uint32_t *)(uintptr_t)(sp0 + i * 4u);
+        if ((w >= 0x40000000u && w < 0x40400000u) ||
+            (w >= 0x2f800000u && w < 0x2f900000u)) {
+            ets_printf("[bt242] +%03x %08x\n", (unsigned)(i * 4u), (unsigned)w);
+        }
+    }
+}
 void *llgo_osal_malloc_internal(size_t size) {
+    probe_esf_bt(size);
     void *base = osal_sram_malloc(size + 0x300u);
     void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);

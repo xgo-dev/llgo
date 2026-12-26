@@ -3112,6 +3112,26 @@ int32_t llgo_wifi_txstate_dump(void) {
      * ring depth > 0 with a quiet consumer, or put drops, or stuck
      * pp_post merge-flag bytes all mean events are not reaching the pp
      * task */
+    {
+        uint32_t wf2 = *(volatile uint32_t *)(uintptr_t)0x2f07ff44u;
+        if (wf2 >= 0x2f000000u && wf2 < 0x2f080000u) {
+            ets_printf("[wf2] b0=%08x 54=%08x 58=%08x 158=%08x\n",
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0xb0u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0x54u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0x58u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0x158u));
+        }
+    }
+    {
+        uint32_t wf = pp_wdev_funcs;
+        if (wf >= 0x2f000000u && wf < 0x2f080000u) {
+            ets_printf("[wf] b0=%08x 54=%08x 58=%08x 158=%08x\n",
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0xb0u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0x54u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0x58u),
+                (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0x158u));
+        }
+    }
     uint32_t xq = *(volatile uint32_t *)(uintptr_t)0x2f07ff0cu;
     uint32_t staged = llgo_osal_isr_ring_count(xq & 0x0FFFFFFFu);
     ets_printf("[evp] xphyQueue=%08x staged=%u put_fail=%u\n",

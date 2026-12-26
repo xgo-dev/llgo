@@ -567,6 +567,7 @@ func PromProbe(en bool) {
 // buffers the blob abandons without freeing.
 func ScratchMark() uint32 { return bluedroidPoolMark() }
 func PoolReset(off uint32) { bluedroidPoolReset(off) }
+func SramHistReset() { bluedroidSramHistReset() }
 
 //go:linkname getIP C.llgo_wifi_get_ip
 func getIP() uint32
