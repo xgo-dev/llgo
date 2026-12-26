@@ -219,7 +219,7 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 	cfg.Test.Stdout = stdout
 	cfg.Test.Stderr = stderr
 
-	drv, err := newDriverForCLI(cfg.CacheDir, extras.compilerMode)
+	drv, err := newDriverForCLI(cfg.CacheDir, extras.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo test: %v\n", err)
 		return 1

@@ -86,7 +86,7 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("build", flag.ContinueOnError)
 		fs.SetOutput(stdout)
 		var fl cliFlags
-		fl.bind(fs)
+		bindBuildFlags(fs, &fl)
 		fs.PrintDefaults()
 		return 0
 	case "run":
@@ -133,7 +133,7 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func newDriverForCLI(cacheDir string, mode compilerMode) (*dag.Driver, error) {
+func newDriverForCLI(cacheDir string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
 	effCacheDir := strings.TrimSpace(cacheDir)
 	if effCacheDir == "" {
 		effCacheDir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
@@ -155,10 +155,11 @@ func newDriverForCLI(cacheDir string, mode compilerMode) (*dag.Driver, error) {
 		return nil, err
 	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
-		Compiler:  client,
-		Backend:   be,
-		CacheDir:  effCacheDir,
-		ClangPath: be.ClangPath(),
+		Compiler:    client,
+		ActionTrace: trace,
+		Backend:     be,
+		CacheDir:    effCacheDir,
+		ClangPath:   be.ClangPath(),
 	})
 	if err != nil {
 		if client != nil {
@@ -345,11 +346,17 @@ func runClean(args []string, stderr io.Writer) int {
 	return 0
 }
 
+func bindBuildFlags(fs *flag.FlagSet, fl *cliFlags) {
+	fl.bind(fs)
+	fs.BoolVar(&fl.work, "work", false, "save compiler inputs for replay and print WORK")
+	fs.BoolVar(&fl.printActions, "x", false, "print executed compiler actions or replay commands with -work")
+}
+
 func runBuild(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl cliFlags
-	fl.bind(fs)
+	bindBuildFlags(fs, &fl)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -363,7 +370,22 @@ func runBuild(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
+	var trace *dag.ActionTrace
+	if fl.work || fl.printActions {
+		trace = &dag.ActionTrace{Config: cfg}
+		if fl.work {
+			trace.WorkDir, err = os.MkdirTemp("", "llgo-work-*")
+			if err != nil {
+				fmt.Fprintf(stderr, "llgo build: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "WORK=%s\n", trace.WorkDir)
+		}
+		if fl.printActions {
+			trace.Log = stderr
+		}
+	}
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode, trace)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -443,7 +465,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	cfg.OutputPath = binPath
 
-	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -498,7 +520,7 @@ func runIR(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode)
+	drv, err := newDriverForCLI(cfg.CacheDir, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
