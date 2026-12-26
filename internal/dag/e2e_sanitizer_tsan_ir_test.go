@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,9 +13,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -194,8 +197,198 @@ func extractTSanTestFuncIR(ir, sym string) (string, bool) {
 	return ir[start : idx+end+2], true
 }
 
+type clangProbeResult struct {
+	supported     bool
+	reason        string
+	unexpectedErr error
+}
+
+var (
+	clangCapturesNoneProbeCache sync.Map // map[string]clangProbeResult
+	clangX86ELFProbeCache       sync.Map // map[string]clangProbeResult
+)
+
+func isKnownClangCapabilityError(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, kw := range []string{
+		"captures",
+		"expected ')'",
+		"unknown attribute",
+		"invalid attribute",
+		"unable to create target",
+		"unsupported target",
+		"unsupported option",
+		"sanitizer",
+		"thread",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func runClangCapabilityProbe(cache *sync.Map, clangBin, stdin string, args ...string) clangProbeResult {
+	if v, ok := cache.Load(clangBin); ok {
+		return v.(clangProbeResult)
+	}
+	probe := exec.Command(clangBin, args...)
+	probe.Stdin = strings.NewReader(stdin)
+	out, err := probe.CombinedOutput()
+	if err == nil {
+		res := clangProbeResult{supported: true}
+		cache.Store(clangBin, res)
+		return res
+	}
+	reason := strings.TrimSpace(string(out))
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 && exitErr.ExitCode() < 128 && isKnownClangCapabilityError(reason) {
+		res := clangProbeResult{supported: false, reason: reason}
+		cache.Store(clangBin, res)
+		return res
+	}
+	if reason == "" {
+		return clangProbeResult{unexpectedErr: err}
+	}
+	return clangProbeResult{unexpectedErr: fmt.Errorf("%v: %s", err, reason)}
+}
+
+func clangSupportsCapturesNone(clangBin string) clangProbeResult {
+	return runClangCapabilityProbe(
+		&clangCapturesNoneProbeCache,
+		clangBin,
+		"target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @f(ptr captures(none) readonly %p) { ret void }\n",
+		"-x", "ir", "-O1",
+		"-target", "x86_64-unknown-linux-gnu",
+		"-fsanitize=thread",
+		"-Wno-override-module",
+		"-S", "-emit-llvm",
+		"-o", os.DevNull, "-",
+	)
+}
+
+func clangSupportsX86ELFCompile(clangBin string) clangProbeResult {
+	return runClangCapabilityProbe(
+		&clangX86ELFProbeCache,
+		clangBin,
+		"int f(void){return 0;}\n",
+		"-x", "c",
+		"-target", "x86_64-unknown-linux-gnu",
+		"-c",
+		"-o", os.DevNull, "-",
+	)
+}
+
+func resolveTSanIRClang(t *testing.T, be *llvm.Backend) string {
+	t.Helper()
+	var tried []string
+	var unsupported []string
+	tryCandidate := func(cand string) string {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || slices.Contains(tried, cand) {
+			return ""
+		}
+		tried = append(tried, cand)
+		res := clangSupportsCapturesNone(cand)
+		if res.unexpectedErr != nil {
+			t.Fatalf("probing clang %q for TSan captures(none) failed unexpectedly: %v", cand, res.unexpectedErr)
+		}
+		if res.supported {
+			return cand
+		}
+		unsupported = append(unsupported, fmt.Sprintf("%s (%s)", cand, res.reason))
+		return ""
+	}
+	if be != nil {
+		if ok := tryCandidate(be.ClangPath()); ok != "" {
+			return ok
+		}
+	}
+	natTC, natErr := toolchain.ResolveNative(toolchain.NativeOptions{})
+	if natErr == nil && natTC != nil {
+		if ok := tryCandidate(natTC.Clang); ok != "" {
+			return ok
+		}
+	}
+	if len(tried) == 0 {
+		if natErr != nil {
+			t.Skipf("clang unavailable for TSan IR pass verification: %v", natErr)
+		}
+		t.Skip("clang unavailable for TSan IR pass verification: empty clang path")
+	}
+	if natErr != nil {
+		t.Skipf("no clang supporting LLVM 21+ captures(none) IR attribute found for x86_64 TSan pass: %s; ResolveNative fallback error: %v",
+			strings.Join(unsupported, "; "), natErr)
+	}
+	t.Skipf("no clang supporting LLVM 21+ captures(none) IR attribute found for x86_64 TSan pass: %s",
+		strings.Join(unsupported, "; "))
+	return ""
+}
+
+func resolveX86ELFTestClang(t *testing.T) string {
+	t.Helper()
+	var tried []string
+	var unsupported []string
+	tryCandidate := func(cand string) (string, string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || slices.Contains(tried, cand) {
+			return "", ""
+		}
+		tried = append(tried, cand)
+		res := clangSupportsX86ELFCompile(cand)
+		if res.unexpectedErr != nil {
+			t.Fatalf("probing clang %q for x86_64 ELF compile failed unexpectedly: %v", cand, res.unexpectedErr)
+		}
+		if res.supported {
+			return cand, ""
+		}
+		unsupported = append(unsupported, fmt.Sprintf("%s (%s)", cand, res.reason))
+		return "", res.reason
+	}
+	if explicit := strings.TrimSpace(os.Getenv("LLGO_CLANG")); explicit != "" {
+		resolved, err := exec.LookPath(explicit)
+		if err != nil {
+			t.Fatalf("LLGO_CLANG=%q is invalid: %v", explicit, err)
+		}
+		if ok, reason := tryCandidate(resolved); ok != "" {
+			return ok
+		} else {
+			t.Logf("LLGO_CLANG=%q cannot compile x86_64 ELF (%s); trying native toolchain fallback", resolved, reason)
+		}
+	}
+	natTC, natErr := toolchain.ResolveNative(toolchain.NativeOptions{})
+	if natErr == nil && natTC != nil {
+		if ok, _ := tryCandidate(natTC.Clang); ok != "" {
+			return ok
+		}
+	}
+	if pathClang, pathErr := exec.LookPath("clang"); pathErr == nil {
+		if ok, _ := tryCandidate(pathClang); ok != "" {
+			return ok
+		}
+	}
+	if len(tried) == 0 {
+		if natErr != nil {
+			t.Skipf("clang unavailable for x86_64 ELF test: %v", natErr)
+		}
+		t.Skip("clang unavailable for x86_64 ELF test: empty clang path")
+	}
+	if natErr != nil {
+		t.Skipf("no clang supporting x86_64 ELF compile found: %s; ResolveNative fallback error: %v",
+			strings.Join(unsupported, "; "), natErr)
+	}
+	t.Skipf("no clang supporting x86_64 ELF compile found: %s", strings.Join(unsupported, "; "))
+	return ""
+}
+
 func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
-	drv := newIRInspectDriver(t)
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	drv := newTestDriver(t, be, sharedE2ECache(t))
+	t.Cleanup(func() { _ = drv.Close() })
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/linuxamd64tsanatomic\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -278,12 +471,11 @@ func main() {
 
 	// Verify through Clang's actual ThreadSanitizer pass for x86_64-unknown-linux-gnu
 	// that every Go-bodied internal/runtime/atomic load lowers to __tsan_atomic*_load
-	// with zero non-atomic __tsan_read* instrumentation (works on macOS arm64 hosts too).
-	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil || natTC.Clang == "" {
-		t.Skipf("host clang unavailable for TSan IR pass verification: %v", err)
-	}
-	cmd := exec.Command(natTC.Clang,
+	// with zero non-atomic __tsan_read* instrumentation. Requires Clang 21+ supporting
+	// LLVM captures(none) IR attributes, falling back to native LLVM discovery when
+	// the backend clang is older and skipping only if no Clang 21+ is available.
+	clangPath := resolveTSanIRClang(t, be)
+	cmd := exec.Command(clangPath,
 		"-x", "ir", "-O1",
 		"-target", "x86_64-unknown-linux-gnu",
 		"-fsanitize=thread",
@@ -314,10 +506,7 @@ func main() {
 }
 
 func TestResolveELFSymbolsForTSanTrace(t *testing.T) {
-	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil || natTC.Clang == "" {
-		t.Skipf("host clang unavailable: %v", err)
-	}
+	clangPath := resolveX86ELFTestClang(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "racebug.c")
 	obj := filepath.Join(dir, "racebug")
@@ -330,7 +519,7 @@ void readInto(long long *dst) { *dst += sharedCounter; }
 	if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(natTC.Clang, "-O1", "-target", "x86_64-unknown-linux-gnu", "-c", "-o", obj, src).CombinedOutput(); err != nil {
+	if out, err := exec.Command(clangPath, "-O1", "-target", "x86_64-unknown-linux-gnu", "-c", "-o", obj, src).CombinedOutput(); err != nil {
 		t.Fatalf("clang cross-compile ELF object: %v\n%s", err, string(out))
 	}
 
