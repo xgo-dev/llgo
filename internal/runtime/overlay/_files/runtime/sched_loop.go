@@ -531,11 +531,17 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
 			rtAtomicFence()
 			delayNs := rtDelayUntil(rtNextTimerDeadlineNs())
+			if delayNs == 0 {
+				delayNs = rtNetpollZeroOwned
+			}
 			if (done == nil || rtAtomicLoad32(done) == 0) &&
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
 			rtAtomicStore32(&rtNetpollOwner, 0)
+			if rtPollWaiterCount() > 0 {
+				rtWakeOneExtPollWaiter()
+			}
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
 				if mp.p == nil {
@@ -674,24 +680,29 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 	}
 	delayNs := rtDelayUntil(nextDeadline)
 	if hasPollers {
-		netpollPoll(delayNs)
+		if rtAtomicCas32(&rtNetpollOwner, 0, 2) {
+			rtAtomicFence()
+			delayNs = rtDelayUntil(rtNextTimerDeadlineNs())
+			if delayNs == 0 {
+				delayNs = rtNetpollZeroOwned
+			}
+			if (done == nil || rtAtomicLoad32(done) == 0) &&
+				rtPollWaiterCount() > 0 &&
+				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
+				netpollPoll(delayNs)
+			}
+			rtAtomicStore32(&rtNetpollOwner, 0)
+			if rtMultiM != 0 && rtPollWaiterCount() > 0 {
+				rtWakeOneExtPollWaiter()
+			}
+		} else {
+			osYield()
+		}
 	} else if delayNs > 0 {
 		osSleepNs(delayNs)
 	}
 	rtTimersPoll(osNanotime())
 	return !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0
-}
-
-//go:nosplit
-func rtDelayUntil(deadline int64) int64 {
-	if deadline <= 0 {
-		return -1
-	}
-	now := osNanotime()
-	if deadline <= now {
-		return 0
-	}
-	return deadline - now
 }
 
 // rtMainWaitFlag drives the scheduler on M0 while waiting for *done != 0,
@@ -702,7 +713,7 @@ func rtDelayUntil(deadline int64) int64 {
 func rtMainWaitFlag(done *uint32) {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
-	if gp != nil && (gp.lockedCount > 0 || (gp.isMain && !gp.isMainCoro && mp != nil && mp.id < 0)) && rtMultiM != 0 {
+	if rtMultiM != 0 && rtNeedsDirectMPark(mp, gp) {
 		rtLockedMParkWaitFlag(mp, gp, done)
 		return
 	}

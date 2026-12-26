@@ -48,11 +48,13 @@ type rtCBStack struct {
 // unmanaged allocation that is recycled across short-lived C threads via
 // pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64).
 type gcExtThreadNode struct {
-	m        mState
-	extG     g
-	cbStack  rtCBStack
-	cbActive bool
-	freeNext *gcExtThreadNode
+	m            mState
+	extG         g
+	cbStack      rtCBStack
+	cbActive     bool
+	extTimerNode rtExtWaitNode
+	extPollNode  rtExtWaitNode
+	freeNext     *gcExtThreadNode
 }
 
 var (
@@ -326,13 +328,15 @@ func rtAttachForeignM() *mState {
 	gTLS.curG = unsafe.Pointer(&node.extG)
 	gTLS.m = mp
 	mp.tls = &gTLS
+	rtExtCallbackBegin(mp)
 	return mp
 }
 
-// rtExtCallbackBegin and rtExtCallbackEnd track active outermost C-to-Go
-// callbacks on foreign OS threads (mp.id < 0) so deadlock detection never
-// fires while a foreign callback is executing or sleeping in C before sending
-// to Go, and re-notifies main when the last foreign callback returns.
+// rtExtCallbackBegin and rtExtCallbackEnd track attached live external C
+// threads (mp.id < 0) in rtRunnableExtCallbacks from rtAttachForeignM until
+// rtExtThreadDestructor (minus threads parked on a Go wait via
+// rtLockedWorkerTryCommit) so persistent pthreads never trigger false deadlock
+// during C intervals between callbacks, while thread exit notifies main.
 //
 //go:nosplit
 func rtExtCallbackBegin(mp *mState) {
@@ -342,7 +346,7 @@ func rtExtCallbackBegin(mp *mState) {
 	node := (*gcExtThreadNode)(mp.extNode)
 	if !node.cbActive {
 		node.cbActive = true
-		rtAtomicXadd32(&rtActiveExtCallbacks, 1)
+		rtAtomicXadd32(&rtRunnableExtCallbacks, 1)
 	}
 }
 
@@ -354,7 +358,7 @@ func rtExtCallbackEnd(mp *mState) {
 	node := (*gcExtThreadNode)(mp.extNode)
 	if node.cbActive {
 		node.cbActive = false
-		rtAtomicXadd32(&rtActiveExtCallbacks, -1)
+		rtAtomicXadd32(&rtRunnableExtCallbacks, -1)
 		rtNotifyMainIfAllIdle()
 	}
 }
@@ -373,7 +377,6 @@ func cgocallbackEnter() int32 {
 		mp = rtAttachForeignM()
 		mp.cbUnwindRoot = nil
 		if mp.id < 0 {
-			rtExtCallbackBegin(mp)
 			cbStackPush(mp, cbSavedFrame{
 				cState: mCStateIdle,
 				curG:   gTLS.curG,
@@ -401,7 +404,6 @@ func cgocallbackEnter() int32 {
 	restoreState := mCStateGo
 	if prev != mCStateGo {
 		if prev != mCStateInC && mp.id < 0 && !hasOuterCB {
-			rtExtCallbackBegin(mp)
 			rtExitIdleM(mp)
 			restoreState = mCStateIdle
 		} else {
@@ -490,7 +492,6 @@ func cgocallbackExit(saved int32) {
 	} else if restore == mCStateIdle {
 		rtExtCallbackCleanupBeforeIdle(mp)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-		rtExtCallbackEnd(mp)
 	}
 }
 
@@ -547,7 +548,6 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	} else if restore == mCStateIdle {
 		rtExtCallbackCleanupBeforeIdle(mp)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-		rtExtCallbackEnd(mp)
 	}
 }
 
@@ -625,9 +625,10 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	mp.tlabCharged = 0
 	mp.tls = nil
 
-	// Transition mp.cState back to mCStateIdle (and clear gTLS.curG) before
-	// releasing node into the recycle pool.
+	// Transition mp.cState back to mCStateIdle (and clear gTLS.curG), drop
+	// this thread's live external-callback count, and release node to pool.
 	cgocallbackExit(mCStateIdle)
+	rtExtCallbackEnd(mp)
 	gTLS.m = nil
 	gTLS.gcFrame = nil
 	gTLS.suspFrame = nil

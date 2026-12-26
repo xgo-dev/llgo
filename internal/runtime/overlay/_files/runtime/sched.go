@@ -556,7 +556,7 @@ func goreadyMode(gp *g, next bool) {
 		gp.needWorkerM = false
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
-	isExtG := gp.isMain && !gp.isMainCoro && gp.m != nil && gp.m.id < 0
+	isExtG := rtIsExtG(gp)
 	if gp.lockedCount > 0 || isExtG {
 		if rtMultiM != 0 {
 			// Publish mParkFutex increment BEFORE rtLockedWorkerWake so even
@@ -567,6 +567,9 @@ func goreadyMode(gp *g, next bool) {
 			rtAtomicFence()
 			rtLockedWorkerWake(gp, wakeSeq)
 			osFutexWake(&gp.mParkFutex, 1)
+			if rtAtomicLoadPtr(&rtExtNetpollOwnerG) == unsafe.Pointer(gp) && rtCurrentG() != gp {
+				netpollBreak()
+			}
 			if gp.isMain && !isExtG {
 				rtWakeMainM()
 			}

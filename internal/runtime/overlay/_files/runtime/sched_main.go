@@ -14,17 +14,126 @@ var (
 	rtMainDone     uint32
 	rtMainExited   uint32
 	rtMainGoexited uint32
+	rtNeverDone    uint32
 )
+
+// rtIsExtG reports whether gp is an external C thread's dedicated root g.
+//
+//go:nosplit
+func rtIsExtG(gp *g) bool {
+	return gp != nil && gp.isMain && !gp.isMainCoro && gp.m != nil && gp.m.id < 0
+}
+
+// rtNeedsDirectMPark reports whether gp must park synchronously on its own
+// OS thread's gp.mParkFutex (LockOSThread-pinned goroutine or external C
+// thread root g) rather than driving the M0 scheduler loop.
+//
+//go:nosplit
+func rtNeedsDirectMPark(mp *mState, gp *g) bool {
+	return gp != nil && (gp.lockedCount > 0 || (rtIsExtG(gp) && (mp == nil || mp.id < 0)))
+}
+
+// rtBlockForeverDeadlock blocks the current goroutine forever (nil channel or
+// empty select{}). Direct-parked goroutines (LockOSThread-pinned or foreign
+// C callbacks) park via rtLockedMParkWaitFlag on rtNeverDone so they release P,
+// update parked/runnable counters, and notify main for genuine deadlock checks.
+//
+//go:nosplit
+func rtBlockForeverDeadlock() {
+	mp := rtCurrentM()
+	gp := rtCurrentG()
+	if rtMultiM != 0 && rtNeedsDirectMPark(mp, gp) {
+		rtLockedMParkWaitFlag(mp, gp, &rtNeverDone)
+	}
+	for rtScheduleStep(true) {
+	}
+	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+	osExit(2)
+}
+
+//go:nosplit
+func rtDelayUntil(deadline int64) int64 {
+	if deadline <= 0 {
+		return -1
+	}
+	now := osNanotime()
+	if deadline <= now {
+		return 0
+	}
+	return deadline - now
+}
+
+//go:nosplit
+func rtFreeUnstartedWorkerM(mp *mState) {
+	if mp == nil || mp.id <= 0 {
+		return
+	}
+	gcWorkerMLock.lock()
+	mp.allNext = (*mState)(unsafe.Pointer(gcWorkerMFreeHead))
+	gcWorkerMFreeHead = uintptr(unsafe.Pointer(mp))
+	gcWorkerMLock.unlock()
+}
+
+// rtOnSetGOMAXPROCS drains any idle Ps retired by a GOMAXPROCS shrink and
+// wakes workers so active Ms holding retired Ps migrate cleanly.
+//
+//go:nosplit
+func rtOnSetGOMAXPROCS(prev, n int) {
+	if rtMultiM == 0 {
+		return
+	}
+	drained := false
+	if n < prev {
+		hi := int32(prev)
+		if hi > rtMaxP {
+			hi = rtMaxP
+		}
+		for i := int32(n); i < hi; i++ {
+			bit := uint64(1) << uint32(i)
+			for {
+				old := rtAtomicLoad64(&rtRunningPMask)
+				if (old & bit) != 0 {
+					// Active M currently owns rtAllP[i]; it will drain on next loop check.
+					break
+				}
+				if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
+					pp := &rtAllP[i]
+					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+						rtAtomicStore32(&pp.directHandoffs, 0)
+					}
+					for {
+						stranded := pRunqGet(pp)
+						if stranded == nil {
+							break
+						}
+						globRunqPush(stranded)
+						drained = true
+					}
+					rtAtomicAnd64(&rtActivePMask, ^bit)
+					rtAtomicAnd64(&rtRunningPMask, ^bit)
+					break
+				}
+			}
+		}
+	}
+	if drained || (n > prev && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty())) {
+		rtWakeP()
+	}
+	rtWakeAllWorkers()
+	if n == 1 {
+		rtWakeMainM()
+	}
+}
 
 const (
 	gLockedParkNone       uint32 = 0
-	gLockedParkEntering   uint32 = 1 // Worker/ext M checking done/seq before committing parked count
-	gLockedParkCommitting uint32 = 2 // Incrementing parked counter; concurrent waker pauses briefly
-	gLockedParkParked     uint32 = 3 // Counted in rtLockedWorkerMs or rtParkedExtCallbacks
+	gLockedParkEntering   uint32 = 1 // Worker/ext M checking done/seq before committing park state
+	gLockedParkCommitting uint32 = 2 // Updating parked/runnable counter; concurrent waker pauses briefly
+	gLockedParkParked     uint32 = 3 // Counted as parked in rtLockedWorkerMs or deducted from rtRunnableExtCallbacks
 	gLockedParkWoken      uint32 = 4 // goreadyMode already ran for this wait; abort commit
-	gLockedParkLeaving    uint32 = 5 // Decrementing parked counter; concurrent waker/leaver pauses briefly
+	gLockedParkLeaving    uint32 = 5 // Restoring parked/runnable counter; concurrent waker/leaver pauses briefly
 	gLockedParkStateMask  uint32 = 7 // Low 3 bits hold state
-	gLockedParkExtBit     uint32 = 8 // Bit 3: 0=rtLockedWorkerMs (mp.id>0), 1=rtParkedExtCallbacks (mp.id<0)
+	gLockedParkExtBit     uint32 = 8 // Bit 3: 0=rtLockedWorkerMs (+delta), 1=rtRunnableExtCallbacks (-delta)
 	gLockedParkGenShift          = 4 // Upper 28 bits hold wait seq generation
 )
 
@@ -36,7 +145,7 @@ func rtLockedGenAtOrAfter(parkGen, wakeSeq uint32) bool {
 //go:nosplit
 func rtLockedParkCountAdd(flags uint32, delta int32) {
 	if (flags & gLockedParkExtBit) != 0 {
-		rtAtomicXadd32(&rtParkedExtCallbacks, delta)
+		rtAtomicXadd32(&rtRunnableExtCallbacks, -delta)
 		return
 	}
 	rtAtomicXadd32(&rtLockedWorkerMs, delta)
@@ -71,10 +180,10 @@ func rtLockedParkEnd(mp *mState, counted bool, prevMainParkG unsafe.Pointer) {
 }
 
 // rtLockedWorkerTryCommit counts a runtime-spawned worker M (mp.id > 0) in
-// rtLockedWorkerMs, or an active foreign C-to-Go callback (mp.id < 0) in
-// rtParkedExtCallbacks, only when neither done nor mParkFutex changed and no
-// concurrent goreadyMode transitioned gp.lockedParked to gLockedParkWoken.
-// Returns true iff mp should proceed to osFutexWait.
+// rtLockedWorkerMs (+1), or deducts an active foreign C-to-Go callback
+// (mp.id < 0) from rtRunnableExtCallbacks (-1), only when neither done nor
+// mParkFutex changed and no concurrent goreadyMode transitioned gp.lockedParked
+// to gLockedParkWoken. Returns true iff mp should proceed to osFutexWait.
 //
 //go:nosplit
 func rtLockedWorkerTryCommit(mp *mState, gp *g, done *uint32, seq uint32) bool {
@@ -209,7 +318,7 @@ func rtWorkerParkExit() {
 
 // rtHasActiveNonMainWork reports whether any worker M, P owner, pending
 // spawn/waiter, syscall-detached M, worker netpoll poller (owner==1), or
-// unparked external C-to-Go callback is active and could still wake main.
+// runnable external C-to-Go callback is active and could still wake main.
 //
 //go:nosplit
 func rtHasActiveNonMainWork() bool {
@@ -220,7 +329,7 @@ func rtHasActiveNonMainWork() bool {
 		rtAtomicLoad32(&rtPWaiters) != 0 ||
 		rtAtomicLoad32(&rtNeedWorkerMs) != 0 ||
 		rtAtomicLoad32(&rtNetpollOwner) == 1 ||
-		rtAtomicLoad32(&rtParkedExtCallbacks) < rtAtomicLoad32(&rtActiveExtCallbacks)
+		rtAtomicLoad32(&rtRunnableExtCallbacks) != 0
 }
 
 //go:nosplit

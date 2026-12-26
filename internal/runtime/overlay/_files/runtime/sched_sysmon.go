@@ -213,6 +213,12 @@ func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
 		netpollBreak()
 	}
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 &&
+		rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		if rtWakeOneExtPollWaiter() {
+			hasWork = true
+		}
+	}
 	return retook, hasWork
 }
 

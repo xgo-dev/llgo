@@ -1,15 +1,17 @@
-// Exhaustive BFS model proving rtActiveExtCallbacks / rtParkedExtCallbacks:
+// Exhaustive BFS model proving single-counter rtRunnableExtCallbacks:
 //  1. Active foreign C-to-Go callbacks (executing Go, sleeping in C, or
 //     reentering a nested C->Go callback after STW DetachedSTW) never trigger
 //     false deadlock while Go workers finish and park.
-//  2. Any premature deadlock report while an unparked foreign callback is still
-//     active (extActive > extParked) is ALWAYS rejected as a violation, even in
-//     the no-send scenario; genuine deadlock is absorbing and valid ONLY after
-//     the callback exits (or parks on a Go wait).
-//  3. A foreign callback parked on a Go wait (rtParkedExtCallbacks == 1) allows
-//     genuine deadlock detection when no sender exists, and restores
-//     rtParkedExtCallbacks == 0 in rtLockedWorkerWake before the waking worker
-//     can park so waking a parked callback never triggers false deadlock.
+//  2. Any premature deadlock report while a foreign callback is runnable
+//     (not exited and not parked on a Go wait) is ALWAYS rejected as a
+//     violation, even in the no-send scenario; genuine deadlock is absorbing
+//     and valid ONLY after the callback exits or parks on a Go wait.
+//  3. A foreign callback parked on a Go wait deducts 1 from
+//     rtRunnableExtCallbacks (allowing genuine deadlock detection when no
+//     sender exists). When a worker wakes a parked foreign callback,
+//     rtLockedWorkerWake restores rtRunnableExtCallbacks (+1) BEFORE the waking
+//     worker can park idle, preventing false deadlock before the callback
+//     resumes and wakes main.
 package gc_test
 
 import (
@@ -22,37 +24,39 @@ type extCbMutant uint8
 
 const (
 	extCbFixed extCbMutant = iota
-	extCbMutantIgnoreActiveInDeadlock
-	extCbMutantInnerExitClearsOuterCount
+	extCbMutantIgnoreRunnableInDeadlock
+	extCbMutantDropCountBetweenCallbacks
 	extCbMutantIgnoreParkedExtCallback
+	extCbMutantWakeOmitsRestore
 )
 
 type extCbModelState struct {
-	m0PC          uint8 // 0=parkBegin, 1=checkDeadlock, 2=asleep, 3=done
-	w1Idle        bool  // Go worker finished and called rtNotifyMainIfAllIdle
-	extPC         uint8 // 0=outer(or innerActive), 1=afterInnerOrSend, 2=exited, 3=parkedOnGoWait
-	cbDepth       uint8 // 2 when modeling nested reentry, 1 for outermost, 0 exited
-	extActive     int8  // rtActiveExtCallbacks
-	extParked     int8  // rtParkedExtCallbacks
-	done          bool
-	futexSeq      uint8
-	m0SeenSeq     uint8
-	falseDeadlock bool
-	trueDeadlock  bool
-	extWillSend   bool
-	extParksOnGo  bool
+	m0PC             uint8 // 0=parkBegin, 1=checkDeadlock, 2=asleep, 3=done
+	w1PC             uint8 // 0=running, 1=wokeExt(stillRunning), 2=parkedIdle
+	extPC            uint8 // 0=runningOuterOrInner, 1=sentDone, 2=exited, 3=parkedOnGoWait, 4=wokenResuming
+	cbDepth          uint8 // 2 for nested reentry, 1 for outermost, 0 exited
+	runnableExt      int8  // single atomic counter rtRunnableExtCallbacks
+	done             bool
+	futexSeq         uint8
+	m0SeenSeq        uint8
+	falseDeadlock    bool
+	trueDeadlock     bool
+	extWillSend      bool
+	extParksOnGo     bool
+	extWokenByWorker bool
 }
 
-func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReentry, extParksOnGo bool) (states int, viol string, trace []string, deadlocked bool) {
+func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReentry, extParksOnGo, extWokenByWorker bool) (states int, viol string, trace []string, deadlocked bool) {
 	initDepth := uint8(1)
 	if nestedSTWReentry {
 		initDepth = 2
 	}
 	init := extCbModelState{
-		cbDepth:      initDepth,
-		extActive:    1,
-		extWillSend:  extWillSend,
-		extParksOnGo: extParksOnGo,
+		cbDepth:          initDepth,
+		runnableExt:      1,
+		extWillSend:      extWillSend,
+		extParksOnGo:     extParksOnGo,
+		extWokenByWorker: extWokenByWorker,
 	}
 	type pinfo struct {
 		prev  extCbModelState
@@ -76,20 +80,23 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 	for head := 0; head < len(queue); head++ {
 		s := queue[head]
 		if s.falseDeadlock {
-			return len(visited), fmt.Sprintf("False Deadlock: premature report while foreign callback unparked (extActive=%d extParked=%d depth=%d)", s.extActive, s.extParked, s.cbDepth), traceOf(s), false
+			return len(visited), fmt.Sprintf("False Deadlock: premature report (extPC=%d w1PC=%d runnableExt=%d depth=%d)", s.extPC, s.w1PC, s.runnableExt, s.cbDepth), traceOf(s), false
 		}
-		if s.extActive < 0 || s.extParked < 0 {
-			return len(visited), fmt.Sprintf("Counter Underflow: extActive=%d extParked=%d", s.extActive, s.extParked), traceOf(s), false
+		if s.runnableExt < 0 {
+			return len(visited), fmt.Sprintf("Counter Underflow: rtRunnableExtCallbacks=%d < 0", s.runnableExt), traceOf(s), false
 		}
 		if s.trueDeadlock {
-			// osExit(2) is immediately absorbing; valid only when no unparked callback remains.
-			if s.extActive > s.extParked || s.extWillSend {
-				return len(visited), fmt.Sprintf("Invalid Deadlock: extActive=%d extParked=%d willSend=%v", s.extActive, s.extParked, s.extWillSend), traceOf(s), false
+			// osExit(2) is immediately absorbing; valid only when no runnable callback remains.
+			if s.extPC != 2 && s.extPC != 3 {
+				return len(visited), fmt.Sprintf("Invalid Deadlock while callback runnable (extPC=%d)", s.extPC), traceOf(s), false
+			}
+			if s.extWillSend || s.extWokenByWorker {
+				return len(visited), fmt.Sprintf("Invalid Deadlock when wakeup pending (willSend=%v woken=%v)", s.extWillSend, s.extWokenByWorker), traceOf(s), false
 			}
 			terminals = append(terminals, s)
 			continue
 		}
-		if s.extWillSend && s.m0PC == 3 && s.w1Idle && s.extPC == 2 && s.extActive == 0 && s.extParked == 0 {
+		if (s.extWillSend || s.extWokenByWorker) && s.m0PC == 3 && s.w1PC == 2 && s.extPC == 2 && s.runnableExt == 0 {
 			terminals = append(terminals, s)
 			continue
 		}
@@ -100,14 +107,11 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 		var edges []edge
 		add := func(l string, ns extCbModelState) { edges = append(edges, edge{l, ns}) }
 
-		hasActiveExt := func(st extCbModelState) bool {
-			if mut == extCbMutantIgnoreActiveInDeadlock {
+		hasRunnableExt := func(st extCbModelState) bool {
+			if mut == extCbMutantIgnoreRunnableInDeadlock {
 				return false
 			}
-			if mut == extCbMutantIgnoreParkedExtCallback {
-				return st.extActive > 0
-			}
-			return st.extParked < st.extActive
+			return st.runnableExt > 0
 		}
 
 		switch s.m0PC {
@@ -125,13 +129,13 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 				ns := s
 				ns.m0SeenSeq = s.futexSeq
 				add("M0:seqChanged->recheck", ns)
-			} else if s.w1Idle && !hasActiveExt(s) {
+			} else if s.w1PC == 2 && !hasRunnableExt(s) {
 				ns := s
-				// Premature report while foreign callback is still active & unparked is ALWAYS false deadlock.
+				// Any deadlock report while callback is runnable (or woken) is ALWAYS false deadlock.
 				if s.extPC != 2 && s.extPC != 3 {
 					ns.falseDeadlock = true
 					add("M0:FALSE_DEADLOCK_PREMATURE", ns)
-				} else if s.extWillSend {
+				} else if s.extWillSend || s.extWokenByWorker {
 					ns.falseDeadlock = true
 					add("M0:FALSE_DEADLOCK_WILLSEND", ns)
 				} else {
@@ -152,42 +156,71 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 			}
 		}
 
-		if !s.w1Idle {
+		// --- Worker W1 ---
+		switch s.w1PC {
+		case 0:
+			if s.extWokenByWorker {
+				// W1 wakes parked foreign callback (only after ExtCB parks at extPC==3).
+				if s.extPC == 3 {
+					ns := s
+					ns.w1PC = 1
+					ns.extPC = 4
+					if mut != extCbMutantWakeOmitsRestore {
+						// Fixed rtLockedWorkerWake restores rtRunnableExtCallbacks (+1)
+						// BEFORE goreadyMode returns and BEFORE W1 can park idle.
+						ns.runnableExt++
+						add("W1:goready(ExtCB)+restoreRunnableExt", ns)
+					} else {
+						// Buggy mutant defers restore until ExtCB resumes after futex wait.
+						add("W1:mutantGoready(ExtCB)_noRestore", ns)
+					}
+				}
+			} else {
+				ns := s
+				ns.w1PC = 2
+				if !hasRunnableExt(ns) {
+					ns.futexSeq++
+				}
+				add("W1:parkIdle+notifyIfAllIdle", ns)
+			}
+		case 1:
+			// W1 parks idle after waking ExtCB (possibly BEFORE ExtCB resumes from futex!).
 			ns := s
-			ns.w1Idle = true
-			if !hasActiveExt(ns) {
+			ns.w1PC = 2
+			if !hasRunnableExt(ns) {
 				ns.futexSeq++
 			}
-			add("W1:parkIdle+notifyIfAllIdle", ns)
+			add("W1:parkIdleAfterWakeExt+notifyIfAllIdle", ns)
 		}
 
+		// --- Foreign Callback ExtCB ---
 		switch s.extPC {
 		case 0:
 			if s.cbDepth == 2 {
-				// Nested C->Go callback returns to outer C frame after STW DetachedSTW.
+				// Persistent pthread returns from callback #1 to C before entering callback #2.
 				ns := s
 				ns.cbDepth = 1
-				if mut == extCbMutantInnerExitClearsOuterCount {
-					// Pre-fix bug: inner exit saw restore==Idle and cleared outer count!
-					ns.extActive = 0
-					if ns.w1Idle {
+				if mut == extCbMutantDropCountBetweenCallbacks {
+					// Pre-fix bug: dropping rtRunnableExtCallbacks on callback return
+					// causes false deadlock during C intervals between callbacks.
+					ns.runnableExt--
+					if ns.w1PC == 2 && !hasRunnableExt(ns) {
 						ns.futexSeq++
 					}
-					add("ExtCB:mutantInnerExitClearsActiveCount", ns)
+					add("ExtCB:mutantReturnToCDropsRunnableCount", ns)
 				} else {
-					add("ExtCB:innerExitKeepsOuterActiveCount", ns)
+					add("ExtCB:returnToCKeepsAttachedRunnableCount", ns)
 				}
 			} else if s.extParksOnGo {
-				// Foreign callback parks on a Go wait (chan with no sender).
 				ns := s
 				ns.extPC = 3
 				if mut != extCbMutantIgnoreParkedExtCallback {
-					ns.extParked = 1
+					ns.runnableExt--
 				}
-				if ns.w1Idle && !hasActiveExt(ns) {
+				if ns.w1PC == 2 && !hasRunnableExt(ns) {
 					ns.futexSeq++
 				}
-				add("ExtCB:rtLockedMParkWaitFlag+notifyAllIdle", ns)
+				add("ExtCB:rtLockedMParkWaitFlag(decRunnable)+notifyAllIdle", ns)
 			} else if s.extWillSend {
 				ns := s
 				ns.done = true
@@ -197,18 +230,28 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 			} else {
 				ns := s
 				ns.cbDepth = 0
-				ns.extActive = 0
+				ns.runnableExt--
 				ns.extPC = 2
-				if ns.w1Idle {
+				if ns.w1PC == 2 && !hasRunnableExt(ns) {
 					ns.futexSeq++
 				}
 				add("ExtCB:outerExitWithoutSend+notifyAllIdle", ns)
 			}
+		case 4:
+			// Woken ExtCB resumes from osFutexWait, sends to main, and moves to outer exit.
+			ns := s
+			if mut == extCbMutantWakeOmitsRestore {
+				ns.runnableExt++
+			}
+			ns.done = true
+			ns.futexSeq++
+			ns.extPC = 1
+			add("ExtCB:resumedAfterWake->sendChan+goreadyMain", ns)
 		case 1:
 			ns := s
 			ns.cbDepth = 0
-			if ns.extActive > 0 {
-				ns.extActive = 0
+			if ns.runnableExt > 0 {
+				ns.runnableExt--
 			}
 			ns.extPC = 2
 			add("ExtCB:outerExit", ns)
@@ -244,26 +287,32 @@ func exploreForeignCallbackDeadlock(mut extCbMutant, extWillSend, nestedSTWReent
 }
 
 func runForeignCallbackDeadlockModel(t *testing.T) {
-	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, true, false, false); viol != "" || dl || n < 10 {
+	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, true, false, false, false); viol != "" || dl || n < 10 {
 		t.Fatalf("fixed active foreign callback failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
 	}
-	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, false, false, false); viol != "" || dl || n < 10 {
+	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, false, false, false, false); viol != "" || dl || n < 10 {
 		t.Fatalf("fixed no-send foreign callback exit deadlock failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
 	}
-	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, true, true, false); viol != "" || dl || n < 15 {
-		t.Fatalf("fixed nested STW reentry callback failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
+	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, true, true, false, false); viol != "" || dl || n < 15 {
+		t.Fatalf("fixed persistent two-callback pthread failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
 	}
-	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, false, false, true); viol != "" || dl || n < 10 {
+	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, false, false, true, false); viol != "" || dl || n < 10 {
 		t.Fatalf("fixed parked foreign callback genuine deadlock failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
 	}
+	if n, viol, tr, dl := exploreForeignCallbackDeadlock(extCbFixed, false, false, true, true); viol != "" || dl || n < 15 {
+		t.Fatalf("fixed worker-wakes-parked-foreign-callback failed (%d states, viol=%q, dl=%v)\ntrace: %s", n, viol, dl, strings.Join(tr, " -> "))
+	}
 	// Negative mutants (all must fail deterministically):
-	if n, viol, _, _ := exploreForeignCallbackDeadlock(extCbMutantIgnoreActiveInDeadlock, false, false, false); !strings.Contains(viol, "False Deadlock") {
-		t.Fatalf("expected premature false deadlock in no-send mutant when rtActiveExtCallbacks omitted (%d states, viol=%q)", n, viol)
+	if n, viol, _, _ := exploreForeignCallbackDeadlock(extCbMutantIgnoreRunnableInDeadlock, false, false, false, false); !strings.Contains(viol, "False Deadlock") {
+		t.Fatalf("expected premature false deadlock in no-send mutant when rtRunnableExtCallbacks omitted (%d states, viol=%q)", n, viol)
 	}
-	if n, viol, _, _ := exploreForeignCallbackDeadlock(extCbMutantInnerExitClearsOuterCount, true, true, false); !strings.Contains(viol, "False Deadlock") {
-		t.Fatalf("expected false deadlock when nested inner exit clears outer count (%d states, viol=%q)", n, viol)
+	if n, viol, _, _ := exploreForeignCallbackDeadlock(extCbMutantDropCountBetweenCallbacks, true, true, false, false); !strings.Contains(viol, "False Deadlock") {
+		t.Fatalf("expected false deadlock when callback #1 return drops runnable count before callback #2 (%d states, viol=%q)", n, viol)
 	}
-	if n, viol, _, dl := exploreForeignCallbackDeadlock(extCbMutantIgnoreParkedExtCallback, false, false, true); !dl {
-		t.Fatalf("expected hang when parked foreign callback stays counted as active (%d states, viol=%q)", n, viol)
+	if n, viol, _, dl := exploreForeignCallbackDeadlock(extCbMutantIgnoreParkedExtCallback, false, false, true, false); !dl {
+		t.Fatalf("expected hang when parked foreign callback stays counted as runnable (%d states, viol=%q)", n, viol)
+	}
+	if n, viol, _, _ := exploreForeignCallbackDeadlock(extCbMutantWakeOmitsRestore, false, false, true, true); !strings.Contains(viol, "False Deadlock") {
+		t.Fatalf("expected false deadlock when worker wake omits rtRunnableExtCallbacks restore (%d states, viol=%q)", n, viol)
 	}
 }
