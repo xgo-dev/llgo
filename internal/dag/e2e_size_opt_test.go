@@ -53,7 +53,7 @@ func TestE2E_ReflectMethodByNameAndBoundedIfacePruning(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	t.Run("MethodByNameFallback", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_mbn\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -107,7 +107,7 @@ func main() {
 	})
 
 	t.Run("BoundedIfaceAndImplementsWithoutMethodByName", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_bounded\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -173,7 +173,7 @@ func main() {
 
 func TestE2E_DynamicShadowStackGCAndCoroResumeSoundness(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/gc_shadow_e2e\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -250,7 +250,7 @@ func TestE2E_ReflectNumMethodAndPrunedBodies(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	t.Run("NumMethodValuePointerAndPrunedDeadBody", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_nummethod\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -357,7 +357,7 @@ func main() {
 	})
 
 	t.Run("MethodByNameRemainsCallable", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_mbn_call\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -405,7 +405,7 @@ func main() {
 	})
 
 	t.Run("InterfaceNumMethod", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_iface_nm\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -451,7 +451,7 @@ func main() {
 	})
 
 	t.Run("CrossPackageNumMethodPrunesForeignDeadBodies", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/rta_cross_nm\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "lib/lib.go", `package lib

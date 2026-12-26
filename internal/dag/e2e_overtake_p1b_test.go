@@ -25,7 +25,7 @@ import (
 //     chain that panics -> recovered in outer deferring coroutine frame + GC.
 func TestE2E_OvertakeP1b_NonDeferShadowEHElision(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	const mainSrc = `package main
 

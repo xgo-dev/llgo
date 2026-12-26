@@ -476,17 +476,18 @@ func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Optio
 		}
 	}
 	return reflectdata.Options{
-		PruneMethodTables:   pruneMT,
-		KeepMethodMetadata:  keepMethodMeta,
-		LiveMethodNames:     liveMethodNames,
-		DropStructFields:    dropStructFields,
-		SkipTypelinks:       skipTypelinks,
-		TypelinkVisible:     typelinkVisible,
-		OpenWorldTypelinks:  openWorldTypelinks,
-		Target:              opts.Target,
-		GoVersion:           opts.GoVersion,
-		CallConv:            opts.CallConv,
-		HideInternalSymbols: opts.HideInternalSymbols,
-		Types:               tm,
+		PruneMethodTables:            pruneMT,
+		KeepMethodMetadata:           keepMethodMeta,
+		LiveMethodNames:              liveMethodNames,
+		DropStructFields:             dropStructFields,
+		SkipTypelinks:                skipTypelinks,
+		TypelinkVisible:              typelinkVisible,
+		OpenWorldTypelinks:           openWorldTypelinks,
+		Target:                       opts.Target,
+		GoVersion:                    opts.GoVersion,
+		CallConv:                     opts.CallConv,
+		HideInternalSymbols:          opts.HideInternalSymbols,
+		KeepAuthoritativeMethodTypes: facts != nil,
+		Types:                        tm,
 	}
 }

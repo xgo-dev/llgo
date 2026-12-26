@@ -208,7 +208,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			fl.lirFn.Value(okUnw).AddFlags(lir.FlagLikely)
 			fl.lirFn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bHandoff, bSlow})
 
-			exitCall := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+			exitCall := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall")
 			fl.lirFn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 			fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bHandoff})
 		} else {
@@ -253,7 +253,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			fl.lirFn.Value(okExit).AddFlags(lir.FlagLikely)
 			fl.lirFn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bJoin, bExitSlow})
 
-			exitCall := fl.lirFn.AddValue(bExitSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+			exitCall := fl.lirFn.AddValue(bExitSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall")
 			fl.lirFn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 			fl.lirFn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
 		} else {
@@ -327,7 +327,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		fl.lirFn.Value(okExit).AddFlags(lir.FlagLikely)
 		fl.lirFn.SetBlock(bFastNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bJoin, bFastSlow})
 
-		exitCall := fl.lirFn.AddValue(bFastSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+		exitCall := fl.lirFn.AddValue(bFastSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall")
 		fl.lirFn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 		fl.lirFn.SetBlock(bFastSlow, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
 		joinVals = append(joinVals, fastCallID, fastCallID)

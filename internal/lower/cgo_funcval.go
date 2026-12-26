@@ -135,7 +135,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	wrapFn.Value(okExit).AddFlags(lir.FlagLikely)
 	wrapFn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bRet, bSlow})
 
-	exitNorm := wrapFn.AddValue(bSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+	exitNorm := wrapFn.AddValue(bSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
 	wrapFn.Value(exitNorm).AddFlags(lir.FlagNoUnwind)
 	wrapFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bRet})
 	emitRet(bRet, cid)
@@ -145,7 +145,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	wrapFn.Value(okUnw).AddFlags(lir.FlagLikely)
 	wrapFn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bResume, bUnwSlow})
 
-	exitUnw := wrapFn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+	exitUnw := wrapFn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
 	wrapFn.Value(exitUnw).AddFlags(lir.FlagNoUnwind)
 	wrapFn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bResume})
 

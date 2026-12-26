@@ -157,7 +157,8 @@ var cBaseToCgoMap = map[string]string{
 	"signed char": "schar", "unsigned char": "uchar",
 	"short int": "short", "signed short": "short", "signed short int": "short",
 	"unsigned short": "ushort", "unsigned short int": "ushort",
-	"signed": "int", "signed int": "int", "unsigned": "uint", "unsigned int": "uint",
+	"signed": "int", "__signed": "int", "__signed__": "int",
+	"signed int": "int", "unsigned": "uint", "__unsigned": "uint", "__unsigned__": "uint", "unsigned int": "uint",
 	"long int": "long", "signed long": "long", "signed long int": "long",
 	"unsigned long": "ulong", "unsigned long int": "ulong",
 	"long long": "longlong", "long long int": "longlong",
@@ -180,9 +181,9 @@ func canonicalizeCBaseType(base string) string {
 	var nSigned, nUnsigned, nShort, nLong, nInt, nChar, nFloat, nDouble, nComplex, nVoid, nBool int
 	for _, w := range strings.Fields(base) {
 		switch w {
-		case "signed":
+		case "signed", "__signed", "__signed__":
 			nSigned++
-		case "unsigned":
+		case "unsigned", "__unsigned", "__unsigned__":
 			nUnsigned++
 		case "short":
 			nShort++
@@ -196,7 +197,7 @@ func canonicalizeCBaseType(base string) string {
 			nFloat++
 		case "double":
 			nDouble++
-		case "_Complex":
+		case "_Complex", "__complex", "__complex__":
 			nComplex++
 		case "void":
 			nVoid++

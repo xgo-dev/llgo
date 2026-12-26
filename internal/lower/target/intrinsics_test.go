@@ -248,8 +248,8 @@ func TestTryLowerLinuxCloneThread(t *testing.T) {
 		wantOK       bool
 		wantSubstr   string
 	}{
-		{"linux", "amd64", true, "syscall\n\ttestq %rax, %rax"},
-		{"linux", "arm64", true, "svc #0\n\tcbnz x0, 1f"},
+		{"linux", "amd64", true, "pushq $$0\n\tjmp *%rax"},
+		{"linux", "arm64", true, "mov x30, #0\n\tldp x1, x0, [sp], #16\n\tbr x1"},
 		{"linux", "386", false, ""},
 		{"darwin", "arm64", false, ""},
 	} {

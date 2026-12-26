@@ -20,7 +20,7 @@ import (
 //   - Over-64KiB ([8192]int64 = 65536B) result recovering cleanly to all-zero
 func TestE2E_CoroNamedRecoverEdgeCases(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/coronamedrec\n\ngo 1.24\n")

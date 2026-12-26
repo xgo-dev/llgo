@@ -478,6 +478,10 @@ func buildELFWithDebugLocalSyms(t *testing.T, is64, withShndx, sharedStrtab bool
 		relPfx = ".rel."
 		symEnt = 16
 	}
+	var addrsig []byte
+	for _, idx := range []uint64{3, 5, 6, 7} {
+		addrsig = binary.AppendUvarint(addrsig, idx)
+	}
 	secs := []sec{
 		{"", elf.SHT_NULL, 0, 0, 0, 0, nil},
 		{".text.foo", elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR | elf.SHF_GROUP, 0, 0, 0, make([]byte, 0x20)},
@@ -489,6 +493,7 @@ func buildELFWithDebugLocalSyms(t *testing.T, is64, withShndx, sharedStrtab bool
 		{".symtab", elf.SHT_SYMTAB, 0, 8, 6, symEnt, symtab.Bytes()},
 		{".strtab", elf.SHT_STRTAB, 0, 0, 0, 0, strtab.Bytes()},
 		{".shstrtab", elf.SHT_STRTAB, 0, 0, 0, 0, nil},
+		{".llvm_addrsig", elfSHTLLVMAddrSig, elf.SectionFlag(0x80000000), 7, 0, 0, addrsig},
 	}
 	if withShndx {
 		var shndx bytes.Buffer
@@ -570,4 +575,51 @@ func buildELFWithDebugLocalSyms(t *testing.T, is64, withShndx, sharedStrtab bool
 	}
 	copy(raw[:ehdrSz], hbuf.Bytes())
 	return raw
+}
+
+func TestPatchELFPCLNRemapsLLVMAddrSig(t *testing.T) {
+	raw := buildELFWithDebugLocalSyms(t, true, false, false)
+	funcs := []*pclnFuncRecord{{
+		goName: "main.foo", origSym: "main.foo",
+		addr: 0, fnSize: 0x20, symIdx: 6, funcSecIdx: 1, elfGroupSecIdx: 3,
+	}}
+	patched, err := patchELFPCLN(raw, funcs, true, true)
+	if err != nil {
+		t.Fatalf("patchELFPCLN: %v", err)
+	}
+	ef, err := elf.NewFile(bytes.NewReader(patched))
+	if err != nil {
+		t.Fatalf("elf.NewFile: %v", err)
+	}
+	defer ef.Close()
+	syms, err := ef.Symbols()
+	if err != nil {
+		t.Fatalf("ef.Symbols: %v", err)
+	}
+	asSec := ef.Section(".llvm_addrsig")
+	if asSec == nil {
+		t.Fatal("missing .llvm_addrsig section after patchELFPCLN")
+	}
+	data, err := asSec.Data()
+	if err != nil {
+		t.Fatalf("read .llvm_addrsig: %v", err)
+	}
+	var gotNames []string
+	for pos := 0; pos < len(data); {
+		idx, n := binary.Uvarint(data[pos:])
+		if n <= 0 || idx == 0 || int(idx-1) >= len(syms) {
+			t.Fatalf("invalid remapped .llvm_addrsig index %d (n=%d, syms=%d)", idx, n, len(syms))
+		}
+		pos += n
+		gotNames = append(gotNames, syms[idx-1].Name)
+	}
+	wantNames := []string{".Lkept_local", "main.foo", "ext_callee"}
+	if len(gotNames) != len(wantNames) {
+		t.Fatalf(".llvm_addrsig remapped symbols = %v, want %v", gotNames, wantNames)
+	}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf(".llvm_addrsig[%d] = %q, want %q (all=%v)", i, gotNames[i], wantNames[i], gotNames)
+		}
+	}
 }

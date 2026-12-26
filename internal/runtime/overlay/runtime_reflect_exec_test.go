@@ -20,7 +20,9 @@ func verifyNonFreestandingReflectHooksNative(t *testing.T, clangPath string, obj
 		t.Fatal(err)
 	}
 	symPrefix := ""
-	linkFlags := []string{"-Wl,--unresolved-symbols=ignore-all"}
+	// Pass --gc-sections on Linux so GNU ld discards unreachable runtime sections
+	// before emitting PLT entries (avoiding zeroed R_*_NONE PLT reloc type 0x00).
+	linkFlags := []string{"-Wl,--gc-sections", "-Wl,--unresolved-symbols=ignore-all"}
 	if runtime.GOOS == "darwin" {
 		symPrefix = "_"
 		linkFlags = []string{"-Wl,-undefined,dynamic_lookup"}

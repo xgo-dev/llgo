@@ -196,6 +196,14 @@ func TestLowerCCallBlockingVsAllowlistedAndUnwindCleanup(t *testing.T) {
 	if countCallSym(readFn, "runtime.exitsyscall") != 2 {
 		t.Fatalf("CallRead expected 2 runtime.exitsyscall slow paths (normal + unwind), got %d", countCallSym(readFn, "runtime.exitsyscall"))
 	}
+	for bi := range readFn.NumBlocks() {
+		b := readFn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			if v := readFn.Value(b.ValueID(vi)); v.Op == lir.OpCall && v.AuxSym == "runtime.exitsyscall" && v.NumArgs() != 0 {
+				t.Fatalf("runtime.exitsyscall call must pass 0 args (matching Go stdlib ABI), got %d", v.NumArgs())
+			}
+		}
+	}
 	if countOp(readFn, lir.OpLandingPad) != 1 || countOp(readFn, lir.OpResume) != 1 {
 		t.Fatalf("CallRead expected 1 OpLandingPad and 1 OpResume, got lpad=%d resume=%d",
 			countOp(readFn, lir.OpLandingPad), countOp(readFn, lir.OpResume))

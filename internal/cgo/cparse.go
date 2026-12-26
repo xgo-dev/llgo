@@ -453,10 +453,20 @@ doneQual:
 				ct.IsUnsigned = true
 			}
 			words = append(words, p.next())
-		case "const":
+		case "__signed", "__signed__":
+			p.next()
+			words = append(words, "signed")
+		case "__unsigned", "__unsigned__":
+			ct.IsUnsigned = true
+			p.next()
+			words = append(words, "unsigned")
+		case "__complex", "__complex__":
+			p.next()
+			words = append(words, "_Complex")
+		case "const", "__const", "__const__":
 			ct.IsConst = true
 			p.next()
-		case "volatile", "restrict", "__restrict":
+		case "volatile", "__volatile", "__volatile__", "restrict", "__restrict", "__restrict__":
 			p.next()
 		default:
 			goto doneWords

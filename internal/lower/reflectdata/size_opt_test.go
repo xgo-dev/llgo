@@ -361,6 +361,7 @@ func TestSyntheticPtrDescriptorAndUnprunedPaths(t *testing.T) {
 		{PruneMethodTables: false},
 		{PruneMethodTables: true, LiveMethodNames: nil},
 		{PruneMethodTables: true, LiveMethodNames: map[string]bool{"Run": true, "example.com/barelive.secret": true}},
+		{PruneMethodTables: true, KeepAuthoritativeMethodTypes: true, LiveMethodNames: map[string]bool{"Run": true}},
 	} {
 		cgu := lir.NewCGU("example.com/barelive", 8)
 		if err := reflectdata.Lower(pkg, cgu, opts); err != nil {
@@ -368,6 +369,21 @@ func TestSyntheticPtrDescriptorAndUnprunedPaths(t *testing.T) {
 		}
 		if err := cgu.Verify(); err != nil {
 			t.Fatalf("cgu.Verify(%+v): %v", opts, err)
+		}
+		ptrSym := reflectdata.TypeSymbolForReceiver("*example.com/barelive.S")
+		var got *lir.Global
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == ptrSym {
+				got = &cgu.Globals[i]
+				break
+			}
+		}
+		wantLinkage := lir.LinkOnceODR
+		if opts.KeepAuthoritativeMethodTypes {
+			wantLinkage = lir.LinkWeakODR
+		}
+		if got == nil || got.Linkage != wantLinkage {
+			t.Fatalf("opts=%+v: %q global=%v want linkage %v", opts, ptrSym, got, wantLinkage)
 		}
 	}
 }

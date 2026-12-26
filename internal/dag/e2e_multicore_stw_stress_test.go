@@ -21,7 +21,7 @@ import (
 //     under active worker Ms and concurrent GC cycles.
 func TestE2E_Multicore_STWMutexNetpollAndTimerStress(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/stwmutexstress\n\ngo 1.24\n")
@@ -309,7 +309,7 @@ func main() {
 //     while other Ms concurrently grow the span directory (gcEnsureSpanIdxCap).
 func TestE2E_Multicore_CoroswitchGCRootsAndFinalizerLockStress(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/corofinstress\n\ngo 1.24\n")

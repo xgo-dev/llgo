@@ -441,7 +441,10 @@ func runNativeCHarnessObjs(t *testing.T, clangPath string, objs [][]byte, cTempl
 			extraFlags = []string{"-Wl,-undefined,dynamic_lookup"}
 		}
 	} else if allowDynamic {
-		extraFlags = []string{"-Wl,--unresolved-symbols=ignore-all"}
+		// Pass --gc-sections before ignoring unresolved symbols so GNU ld drops
+		// unreachable runtime sections rather than emitting zeroed R_*_NONE PLT
+		// entries that glibc ld.so rejects with "unexpected PLT reloc type 0x00".
+		extraFlags = []string{"-Wl,--gc-sections", "-Wl,--unresolved-symbols=ignore-all"}
 	}
 	cSrc := strings.ReplaceAll(cTemplate, "__SYM__", symPrefix)
 	cPath := filepath.Join(tmp, "harness.c")

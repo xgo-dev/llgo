@@ -83,6 +83,11 @@ type Options struct {
 	// HideInternalSymbols emits RTTI descriptors and method declarations with
 	// VisHidden in executable/archive builds to eliminate dynamic export/weak-def bloat.
 	HideInternalSymbols bool
+	// KeepAuthoritativeMethodTypes emits LinkWeakODR descriptors in a type's
+	// declaring package for method-bearing concrete types so LLVM -O2 GlobalDCE
+	// cannot strip descriptors referenced across packages by guarded
+	// devirtualization ($type.<recv>) while link-time GC still strips dead types.
+	KeepAuthoritativeMethodTypes bool
 	// Types optionally supplies a shared Stage 6 physical type mapper so
 	// reflectdata, staticdata, and lower reuse identical lir.TypeIDs.
 	Types *typelayout.Mapper

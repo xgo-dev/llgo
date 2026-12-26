@@ -25,7 +25,7 @@ import (
 //     recursive List[E].Apply[P], and math/rand/v2.(*Rand).N).
 func TestE2E_StdGorootWave4Parity(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/wave4parity\n\ngo 1.27\n")

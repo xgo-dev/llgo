@@ -21,7 +21,7 @@ import (
 //  4. panic + recover across multiple resumed coroutine frames under forced GC.
 func TestE2E_CoroZeroAllocResumeAndAggressiveGC(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	const mainSrc = `package main
 

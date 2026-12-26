@@ -189,6 +189,9 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
+	if !directLD && crt != CRTNone && !cfg.NoDefaultLibs && !hasUnixNoStdlibFlag(cfg) {
+		args = append(args, "-Wl,--as-needed", "-lm", "-Wl,--no-as-needed")
+	}
 	return newDirectPlan(tool, args, outIdx, "")
 }
 

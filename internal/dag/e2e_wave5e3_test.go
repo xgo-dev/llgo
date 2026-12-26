@@ -24,7 +24,7 @@ func TestE2E_Wave5E3(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	t.Run("ParityWithStockGo", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/wave5e3\n\ngo 1.24\n")
 
@@ -370,7 +370,7 @@ func main() {
 	})
 
 	t.Run("MinimalTypeAssertionErrorRecovery", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/wave5e3_min\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main

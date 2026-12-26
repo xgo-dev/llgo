@@ -364,7 +364,7 @@ func cgocallbackEnter() int32 {
 	if prev != mCStateGo {
 		if prev == mCStateInC {
 			if !rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-				exitsyscall(unsafe.Pointer(&gTLS), unsafe.Pointer(mp))
+				exitsyscall()
 			}
 			restoreState = mCStateInC
 		} else {

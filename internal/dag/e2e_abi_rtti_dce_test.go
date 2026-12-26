@@ -13,7 +13,7 @@ func TestE2E_ABIRTTIDeepDCEAndSoundness(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	t.Run("TypeAssertBranchDCEAndStructFieldsPruning", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/abi_rtti_dce\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -130,7 +130,7 @@ func main() {
 	})
 
 	t.Run("DynamicFmtStripsAllTypelinks", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/fmt_no_tl\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -168,7 +168,7 @@ func main() {
 	})
 
 	t.Run("ReflectStressAndPanicFloatSoundness", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/reflect_sound\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main

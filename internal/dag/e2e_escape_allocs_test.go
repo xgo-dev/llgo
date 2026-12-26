@@ -38,7 +38,7 @@ func runEscapeProbeBinary(t *testing.T, binPath string, extraEnv ...string) []by
 //     utf8.RuneCount, bytes.Replace, bufio.ReadString, and crypto/sha256.
 func TestE2E_EscapeZeroAllocAndFusedAppend(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	const mainSrc = `package main
 

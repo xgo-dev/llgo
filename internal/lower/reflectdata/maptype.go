@@ -242,6 +242,44 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type, recordTypelink bool) st
 
 // emitSyntheticPtrTypeWithMethods synthesizes an authoritative weak_odr *T
 // descriptor for a named value type T that has value-receiver methods even when
+// maybeEmitSyntheticPtrType synthesizes a *T descriptor when *T is absent from
+// pkg's GoIR types but promoted value-receiver methods exist on *T, returning
+// the PtrToThis symbol only when t should link to it.
+func (e *emitter) maybeEmitSyntheticPtrType(t goir.Type, methods []concreteMethod, typeObservable, isDeclPkg, isAuthoritativeMethods bool) string {
+	wantPtrToThis := typeObservable && (isAuthoritativeMethods || !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata)
+	wantWeakPtr := e.opts.KeepAuthoritativeMethodTypes && isDeclPkg
+	if !wantPtrToThis && !wantWeakPtr {
+		return ""
+	}
+	var ptrMethods []concreteMethod
+	if mk := typeMethodSetKey(t); mk != "" {
+		ptrMethods = e.methodsByTy["*"+mk]
+	} else if len(methods) > 0 {
+		ptrMethods = methods
+	}
+	if len(ptrMethods) == 0 {
+		return ""
+	}
+	emitMethods := ptrMethods
+	if !wantPtrToThis && e.opts.PruneMethodTables && !e.opts.KeepMethodMetadata {
+		emitMethods = nil
+		for _, m := range ptrMethods {
+			if e.isLiveConcreteMethod(m) {
+				emitMethods = append(emitMethods, m)
+			}
+		}
+	}
+	ptrLinkage := lir.LinkOnceODR
+	if isAuthoritativeMethods || wantWeakPtr {
+		ptrLinkage = lir.LinkWeakODR
+	}
+	synSym := e.emitSyntheticPtrTypeWithMethods(t, emitMethods, ptrLinkage)
+	if wantPtrToThis {
+		return synSym
+	}
+	return ""
+}
+
 // *T did not appear in T's defining package's GoIR types, so cross-package
 // reflect.TypeOf(&T{}).NumMethod() / reflect.PointerTo(reflect.TypeOf(T{}))
 // observe T's promoted value-receiver method table.

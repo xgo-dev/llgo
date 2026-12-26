@@ -31,7 +31,15 @@ func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 	t.Helper()
 	cmd := exec.Command("go", "run", ".")
 	cmd.Dir = modDir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	env := append(os.Environ(), "GOWORK=off")
+	if os.Getenv("CC") == "" {
+		if _, err := exec.LookPath("gcc"); err != nil {
+			if clang, cerr := exec.LookPath("clang"); cerr == nil {
+				env = append(env, "CGO_ENABLED=1", "CC="+clang)
+			}
+		}
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

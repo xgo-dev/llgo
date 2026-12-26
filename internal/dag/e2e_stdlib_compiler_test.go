@@ -22,7 +22,7 @@ import (
 //  7. math/bits intrinsic and full-width arithmetic parity vs stock Go.
 func TestE2E_StdlibCompilerParity(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/stdlib-compiler-parity\n\ngo 1.24\n")

@@ -28,7 +28,7 @@ import (
 func TestE2E_FuncValStaticInitDCEShardingAndClosureGC(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedE2ECache(t)
 	outBin := filepath.Join(t.TempDir(), "funcval-dce-app")
 	if spec.IsWindows() {
 		outBin += ".exe"
