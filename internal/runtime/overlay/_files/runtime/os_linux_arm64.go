@@ -8,7 +8,9 @@ const (
 	sysNrEpollCtl         uintptr = 21
 	sysNrEpollPwait       uintptr = 22
 	sysNrFcntl            uintptr = 25
+	sysNrOpenat           uintptr = 56
 	sysNrClose            uintptr = 57
+	sysNrRead             uintptr = 63
 	sysNrWrite            uintptr = 64
 	sysNrExit             uintptr = 93
 	sysNrExitGroup        uintptr = 94

@@ -45,6 +45,9 @@ var (
 )
 
 //go:nosplit
+func rtSysmonQuiesceForGC() {}
+
+//go:nosplit
 func tlsPtr() unsafe.Pointer {
 	if gTLS.m == nil {
 		gTLS.m = &gMainM

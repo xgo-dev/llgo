@@ -83,7 +83,7 @@ func globRunqPop(pp *pState, maxBatch uint32) *g {
 		}
 	}
 	rtSchedLock.unlock()
-	if pp != nil && pp.directHandoffs != 0 {
+	if pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	return gp
@@ -118,7 +118,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 	if rtMultiM == 0 {
 		if next {
 			old := (*g)(pp.runnext)
-			pp.runnext = unsafe.Pointer(gp)
+			rtAtomicStoreRelaxedPtr(&pp.runnext, unsafe.Pointer(gp))
 			if old == nil {
 				return pp.runqHead == pp.runqTail
 			}
@@ -128,7 +128,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		t := pp.runqTail
 		if t-h < rtLocalQSize {
 			pp.runq[t&rtLocalQMask] = gp
-			pp.runqTail = t + 1
+			rtAtomicStoreRelaxed32(&pp.runqTail, t+1)
 			return false
 		}
 		pRunqPutSlow(pp, gp, h, t)
@@ -147,14 +147,14 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 			if h == t {
 				return true
 			}
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return false
 		}
 		gp = old
 	}
-	if pp.directHandoffs != 0 {
+	if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	for {
@@ -187,7 +187,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 			return false
 		}
 	} else {
-		pp.runqHead = h + n
+		rtAtomicStoreRelaxed32(&pp.runqHead, h+n)
 	}
 	batch[n] = gp
 	for i := uint32(0); i < n; i++ {
@@ -201,7 +201,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 func pRunqGet(pp *pState) *g {
 	if rtMultiM == 0 {
 		if rn := (*g)(pp.runnext); rn != nil && (pp.runqHead == pp.runqTail || pp.runnextStreak < runnextStreakCap) {
-			pp.runnext = nil
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			if pp.runqHead != pp.runqTail {
 				pp.runnextStreak++
 			} else {
@@ -211,12 +211,12 @@ func pRunqGet(pp *pState) *g {
 		}
 		if pp.runqHead != pp.runqTail {
 			gp := pp.runq[pp.runqHead&rtLocalQMask]
-			pp.runqHead++
+			rtAtomicStoreRelaxed32(&pp.runqHead, pp.runqHead+1)
 			pp.runnextStreak = 0
 			return gp
 		}
 		if rn := (*g)(pp.runnext); rn != nil {
-			pp.runnext = nil
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			pp.runnextStreak = 0
 			return rn
 		}
@@ -229,12 +229,12 @@ func pRunqGet(pp *pState) *g {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			if h != t {
 				pp.runnextStreak++
-				if pp.directHandoffs != 0 {
+				if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 					rtAtomicStore32(&pp.directHandoffs, 0)
 				}
 			} else {
 				pp.runnextStreak = 0
-				if dh := pp.directHandoffs; dh < 64 {
+				if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 					rtAtomicStore32(&pp.directHandoffs, dh+1)
 				}
 			}
@@ -250,7 +250,7 @@ func pRunqGet(pp *pState) *g {
 		gp := pp.runq[h&rtLocalQMask]
 		if rtAtomicCas32(&pp.runqHead, h, h+1) {
 			pp.runnextStreak = 0
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return gp
@@ -259,13 +259,13 @@ func pRunqGet(pp *pState) *g {
 	if rn := rtAtomicLoadPtr(&pp.runnext); rn != nil {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			pp.runnextStreak = 0
-			if dh := pp.directHandoffs; dh < 64 {
+			if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 				rtAtomicStore32(&pp.directHandoffs, dh+1)
 			}
 			return (*g)(rn)
 		}
 	}
-	if pp.directHandoffs != 0 {
+	if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 		rtAtomicStore32(&pp.directHandoffs, 0)
 	}
 	return nil
@@ -471,7 +471,7 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 			int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState)))) != mCStateGo
 		stealRN := victimIdle || (forceHysteresis && rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0)
 		if gp := pRunqSteal(pp, victim, stealRN); gp != nil {
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return gp
@@ -505,7 +505,7 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	if curG == *seenG && curGen == *seenGen {
 		if rtAtomicCasPtr(&victim.runnext, curG, nil) {
 			rtAtomicStore32(&victim.directHandoffs, 0)
-			if pp.directHandoffs != 0 {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			*seenP = -1

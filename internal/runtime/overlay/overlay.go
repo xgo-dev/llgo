@@ -53,6 +53,7 @@ type Config struct {
 	Freestanding bool   // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
 	GCProfile    string // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
 	Scheduler    string // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
+	Sanitizer    bool   // True for -asan/-race builds (selects pthread_create workers on Linux)
 }
 
 // SourceFile represents one resolved Go source file in an overlaid package.
@@ -72,6 +73,7 @@ type PackageSet struct {
 	Freestanding bool
 	GCProfile    string
 	Scheduler    string
+	Sanitizer    bool
 	Sources      []SourceFile
 	ReusedGOROOT []string
 	Hash         [32]byte
@@ -120,7 +122,7 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		return strings.Compare(a.Name(), b.Name())
 	})
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer)
 
 	ps := &PackageSet{
 		ImportPath:   pkgPath,
@@ -130,6 +132,7 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		Freestanding: freestanding,
 		GCProfile:    gcProfile,
 		Scheduler:    scheduler,
+		Sanitizer:    cfg.Sanitizer,
 	}
 
 	if pkgPath == "runtime" {
@@ -332,7 +335,7 @@ func parseGoMinor(ver string) int {
 	return v
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer bool) func(string) bool {
 	isWasm := spec.IsWasm() || spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
 		spec.GOOS == "wasip1" || spec.GOOS == "js"
 	isEmbedded := spec.IsBareMetal()
@@ -366,6 +369,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return isNoGC
 		case "sched_none":
 			return isSchedNone
+		case "llgo_sanitizer":
+			return sanitizer
 		case "32bit":
 			return is32BitTarget(spec)
 		case "64bit":
@@ -437,6 +442,11 @@ func computePackageHash(ps *PackageSet) [32]byte {
 	binary.LittleEndian.PutUint64(buf[:], uint64(ps.GoMinor))
 	h.Write(buf[:])
 	if ps.Freestanding {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	if ps.Sanitizer {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})

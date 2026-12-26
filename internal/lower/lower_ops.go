@@ -238,7 +238,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			fl.bindSingleOrTuple(v, lid)
 			return nil
 		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+		var lid ssa.ValueID
+		if ord, ok := fl.runtimeAtomicLoadOrder(v, elemT, fl.pl.cgu.Type(physT).Kind()); ok {
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", srcPtr)
+		} else {
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+		}
 		fl.setValDebug(lid, v)
 		if elemT.HasPointers() {
 			if fl.isUnmanagedCoroPtrLoad(v) {
@@ -268,6 +273,15 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		valT := srcGo.Type()
 		if valT.Size() == 0 {
 			return nil
+		}
+		if !isLargeAggregate(valT) && !valT.HasPointers() {
+			if physT, err := fl.tl.lowerSSAType(valT.ID()); err == nil {
+				if ord, ok := fl.runtimeAtomicStoreOrder(v, valT, fl.pl.cgu.Type(physT).Kind()); ok {
+					st := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicStore, fl.tl.voidT, ord, "", dstPtr, srcVal)
+					fl.setValDebug(st, v)
+					return nil
+				}
+			}
 		}
 		fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
 		return nil

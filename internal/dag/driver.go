@@ -284,6 +284,9 @@ func (d *Driver) Close() error {
 }
 
 func validateBuildConfig(cfg build.Config) error {
+	if cfg.ASan && cfg.Race {
+		return errors.New("dag: -asan and -race cannot be enabled together")
+	}
 	if cfg.Cover {
 		return errors.New("dag: -cover coverage instrumentation is not yet supported")
 	}

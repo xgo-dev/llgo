@@ -12,11 +12,31 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+// applySanitizerCFlags returns a cloned Target spec with -fsanitize=address
+// or -fsanitize=thread appended to CFlags when cfg enables ASan or Race
+// so sibling native sources and CGo preamble C code compile with matching
+// sanitizer instrumentation without mutating shared *target.Spec values.
+func applySanitizerCFlags(spec *target.Spec, cfg build.Config) *target.Spec {
+	if spec == nil || (!cfg.ASan && !cfg.Race) {
+		return spec
+	}
+	cp := *spec
+	cp.CFlags = slices.Clone(spec.CFlags)
+	if cfg.ASan && !slices.Contains(cp.CFlags, "-fsanitize=address") {
+		cp.CFlags = append(cp.CFlags, "-fsanitize=address")
+	}
+	if cfg.Race && !slices.Contains(cp.CFlags, "-fsanitize=thread") {
+		cp.CFlags = append(cp.CFlags, "-fsanitize=thread")
+	}
+	return &cp
+}
 
 func isClangNativeSource(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -182,18 +202,14 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	return refs, nil
 }
 
-func compileNativeUnitToObject(
-	ctx context.Context,
-	clangPath string,
+func buildNativeUnitClangArgs(
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
 	srcPath string,
+	objPath string,
 	extraFlags []string,
 	debugInfo bool,
-	workDir string,
-	out io.Writer,
-) error {
-	objPath := filepath.Join(workDir, filepath.Base(srcPath)+".o")
+) []string {
 	args := []string{"-O2", "-c", "-o", objPath}
 	if debugInfo {
 		args = append(args, "-g")
@@ -211,7 +227,15 @@ func compileNativeUnitToObject(
 		if abi := strings.TrimSpace(spec.TargetABI); abi != "" {
 			args = append(args, "-mabi="+abi)
 		}
-		args = append(args, spec.CFlags...)
+	}
+	if spec != nil && len(spec.CFlags) > 0 {
+		isAsm := filepath.Ext(srcPath) == ".S"
+		for _, f := range spec.CFlags {
+			if isAsm && strings.HasPrefix(f, "-fsanitize=") {
+				continue
+			}
+			args = append(args, f)
+		}
 	}
 	if native != nil && native.SDKPath != "" {
 		if spec != nil && spec.IsDarwin() {
@@ -222,6 +246,22 @@ func compileNativeUnitToObject(
 	}
 	args = append(args, extraFlags...)
 	args = append(args, srcPath)
+	return args
+}
+
+func compileNativeUnitToObject(
+	ctx context.Context,
+	clangPath string,
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	srcPath string,
+	extraFlags []string,
+	debugInfo bool,
+	workDir string,
+	out io.Writer,
+) error {
+	objPath := filepath.Join(workDir, filepath.Base(srcPath)+".o")
+	args := buildNativeUnitClangArgs(spec, native, srcPath, objPath, extraFlags, debugInfo)
 
 	cmd := exec.CommandContext(ctx, clangPath, args...)
 	var stderr bytes.Buffer

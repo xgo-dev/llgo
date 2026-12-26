@@ -400,39 +400,7 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 		return ArtifactRef{}, err
 	}
 
-	h := sha256.New()
-	writeLenStr(h, "llgo-cgo-preamble-v3")
-	writeLenStr(h, clangPath)
-	h.Write([]byte{boolByte(trimPath)})
-	if trimPath {
-		writeLenStr(h, pkgPath)
-	}
-	if native != nil {
-		fp := native.Fingerprint()
-		h.Write(fp[:])
-	}
-	if spec != nil {
-		writeLenStr(h, spec.Triple)
-		writeLenStr(h, spec.GOOS)
-		writeLenStr(h, spec.GOARCH)
-		writeLenStr(h, spec.CPU)
-		writeLenStr(h, spec.Features)
-	}
-	writeLenStr(h, cm.pkgDir)
-	h.Write(cm.srcDigest[:])
-	h.Write(cm.cgoHash[:])
-	for _, f := range cm.cppFlags {
-		writeLenStr(h, f)
-	}
-	for _, f := range cm.cFlags {
-		writeLenStr(h, f)
-	}
-	cSum := sha256.Sum256(cm.companionC)
-	h.Write(cSum[:])
-	hSum := sha256.Sum256(cm.exportHeader)
-	h.Write(hSum[:])
-	var key [32]byte
-	h.Sum(key[:0])
+	key := computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath)
 
 	if diskCache == nil {
 		diskCache = d.diskCache
@@ -471,19 +439,7 @@ func compileCgoSourceToObject(
 	if err := os.WriteFile(srcPath, cSource, 0o644); err != nil {
 		return fmt.Errorf("dag: write cgo C preamble: %w", err)
 	}
-	args := []string{"-O2", "-c", "-o", objPath}
-	if spec != nil && spec.Triple != "" {
-		args = append(args, "--target="+spec.Triple)
-	}
-	if native != nil && native.SDKPath != "" {
-		if spec != nil && spec.IsDarwin() {
-			args = append(args, "-isysroot", native.SDKPath)
-		} else {
-			args = append(args, "--sysroot="+native.SDKPath)
-		}
-	}
-	args = append(args, extraFlags...)
-	args = append(args, srcPath)
+	args := buildCgoPreambleClangArgs(spec, native, srcPath, objPath, extraFlags)
 
 	cmd := exec.CommandContext(ctx, clangPath, args...)
 	var stderr bytes.Buffer
@@ -556,4 +512,77 @@ func resolveClangFromConfig(configured string, native *toolchain.NativeToolchain
 		}
 	}
 	return "", errors.New("dag: clang executable not found on PATH")
+}
+
+func computeCgoPreambleCacheKey(
+	clangPath string,
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	pkgPath string,
+	cm *cgoPkgMeta,
+	trimPath bool,
+) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-cgo-preamble-v4")
+	writeLenStr(h, clangPath)
+	h.Write([]byte{boolByte(trimPath)})
+	if trimPath {
+		writeLenStr(h, pkgPath)
+	}
+	if native != nil {
+		fp := native.Fingerprint()
+		h.Write(fp[:])
+	}
+	if spec != nil {
+		writeLenStr(h, spec.Triple)
+		writeLenStr(h, spec.GOOS)
+		writeLenStr(h, spec.GOARCH)
+		writeLenStr(h, spec.CPU)
+		writeLenStr(h, spec.Features)
+		for _, f := range spec.CFlags {
+			writeLenStr(h, f)
+		}
+	}
+	writeLenStr(h, cm.pkgDir)
+	h.Write(cm.srcDigest[:])
+	h.Write(cm.cgoHash[:])
+	for _, f := range cm.cppFlags {
+		writeLenStr(h, f)
+	}
+	for _, f := range cm.cFlags {
+		writeLenStr(h, f)
+	}
+	cSum := sha256.Sum256(cm.companionC)
+	h.Write(cSum[:])
+	hSum := sha256.Sum256(cm.exportHeader)
+	h.Write(hSum[:])
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
+func buildCgoPreambleClangArgs(
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	srcPath string,
+	objPath string,
+	extraFlags []string,
+) []string {
+	args := []string{"-O2", "-c", "-o", objPath}
+	if spec != nil && spec.Triple != "" {
+		args = append(args, "--target="+spec.Triple)
+	}
+	if spec != nil && len(spec.CFlags) > 0 {
+		args = append(args, spec.CFlags...)
+	}
+	if native != nil && native.SDKPath != "" {
+		if spec != nil && spec.IsDarwin() {
+			args = append(args, "-isysroot", native.SDKPath)
+		} else {
+			args = append(args, "--sysroot="+native.SDKPath)
+		}
+	}
+	args = append(args, extraFlags...)
+	args = append(args, srcPath)
+	return args
 }

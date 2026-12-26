@@ -133,11 +133,13 @@ func rtInitMainThread() {
 	gMainM.p = unsafe.Pointer(&rtAllP[0])
 	gMainM.oldP = unsafe.Pointer(&rtAllP[0])
 	gMainM.randState = 0x9e3779b97f4a7c15
-	rtAllP[0].id = 0
 	rtAllP[0].m = unsafe.Pointer(&gMainM)
 	gTLS.m = &gMainM
 
 	if rtAtomicCas32(&rtMainInited, 0, 1) {
+		for i := int32(0); i < rtMaxP; i++ {
+			rtAllP[i].id = i
+		}
 		rtAtomicStore64(&rtRunningPMask, 1)
 		rtAtomicStore64(&rtActivePMask, 1)
 		rtRegisterM(&gMainM)

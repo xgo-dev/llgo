@@ -299,21 +299,23 @@ func (op Op) UsesAuxType() bool { return op.usesAuxType() }
 type ValueFlags uint32
 
 const (
-	FlagNoScan     ValueFlags = 1 << iota // Proven pointer-free allocation
-	FlagInBounds                          // Proven in-bounds by Stage 4 prove
-	FlagNonNil                            // Proven non-nil by Stage 4 prove
-	FlagDStack                            // Routed to Per-G LIFO data side-stack
-	FlagStackMap                          // Non-escaping small map allocated on stack/dstack
-	FlagCWrapSafe                         // Requires lazy detach-M / per-site CFence check
-	FlagNonBlock                          // //llgo:nonblocking or IsAllowlistedNonBlockingC
-	FlagNoCFence                          // #cgo nocallback or IsNoCFenceC
-	FlagNoEnterC                          // Coalesced by Stage 4 CWrapCoalesce
-	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
-	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
-	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
-	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
-	FlagNoEscape                          // Callee carries //go:noescape or #cgo noescape (args do not escape)
-	FlagUnlikely                          // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))
+	FlagNoScan        ValueFlags = 1 << iota // Proven pointer-free allocation
+	FlagInBounds                             // Proven in-bounds by Stage 4 prove
+	FlagNonNil                               // Proven non-nil by Stage 4 prove
+	FlagDStack                               // Routed to Per-G LIFO data side-stack
+	FlagStackMap                             // Non-escaping small map allocated on stack/dstack
+	FlagCWrapSafe                            // Requires lazy detach-M / per-site CFence check
+	FlagNonBlock                             // //llgo:nonblocking or IsAllowlistedNonBlockingC
+	FlagNoCFence                             // #cgo nocallback or IsNoCFenceC
+	FlagNoEnterC                             // Coalesced by Stage 4 CWrapCoalesce
+	FlagNoExitC                              // Coalesced by Stage 4 CWrapCoalesce
+	FlagGuardedWPD                           // Carries 1-2 target guarded WPD hint
+	FlagDirectCall                           // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
+	FlagStackBuf                             // Non-escaping []byte/string conversion backed by stack tmpBuf
+	FlagNoEscape                             // Callee carries //go:noescape or #cgo noescape (args do not escape)
+	FlagUnlikely                             // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))
+	FlagExternWeak                           // OpGlobalAddr / OpFuncAddr targets an extern_weak symbol that may link as NULL
+	FlagRelaxedAtomic                        // OpLoad performs a provenance-gated relaxed atomic read (stdlib internal/sync.Mutex.state spin-reads)
 )
 
 const (

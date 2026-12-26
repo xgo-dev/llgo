@@ -273,6 +273,7 @@ func isEmbeddedNoBuiltinsSym(sym string) bool {
 	}
 	return false
 }
+
 func mergeTargetFeatures(base, extra string) string {
 	base = strings.TrimSpace(base)
 	extra = strings.TrimSpace(extra)

@@ -24,7 +24,7 @@ func (fl *funcLowerer) lowerSelectorExpr(x *ast.SelectorExpr) int {
 		}
 		addr := fl.lowerFieldAddr(x.X, sel, x.Pos())
 		tid := fl.b.types.lower(fl.exprConcreteType(x))
-		return fl.emitLoad(tid, addr, x.Pos())
+		return fl.emitLoadWithFlags(tid, addr, fl.stdSyncMutexStateLoadFlags(sel), x.Pos())
 	case gotypes.MethodVal:
 		return fl.lowerMethodValue(x, sel)
 	case gotypes.MethodExpr:
@@ -107,8 +107,8 @@ func (fl *funcLowerer) lowerMethodValueForExpr(x *ast.SelectorExpr, sel *gotypes
 
 	recvVal, recvGoT := fl.lowerMethodReceiver(x.X, sel, x.Pos())
 	recvTID := fl.vals[recvVal].typeID
-	targetSym, _ := fl.resolveMethodInst(fn, recvGoT, x.Sel)
-	fl.synthesizeBoundMethodThunk(thunkSym, mvalSig, recvTID, targetSym)
+	targetSym, fnSig := fl.resolveMethodInst(fn, recvGoT, x.Sel)
+	fl.synthesizeBoundMethodThunk(thunkSym, mvalSig, recvTID, fn, targetSym, fnSig)
 	res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(thunkSym), 0, 0, []TypeID{mvalTID}, x.Pos(), recvVal)
 	return res[0]
 }
@@ -130,13 +130,7 @@ func (fl *funcLowerer) lowerMethodExprForExpr(x *ast.SelectorExpr, sel *gotypes.
 		gotRecv := fl.b.types.lower(exprSig.Params().At(0).Type())
 		if wantRecv == gotRecv {
 			sym, _ := fl.resolveMethodInst(fn, wantRecvT, x.Sel)
-			return fl.emit(irVal{
-				op:     OpFuncAddr,
-				typeID: exprTID,
-				auxSym: fl.b.internSym(sym),
-				pos:    x.Pos(),
-				slotID: -1,
-			})
+			return fl.emitFuncAddr(fn, sym, fnSig, exprTID, x.Pos())
 		}
 	}
 
@@ -186,19 +180,13 @@ func (fl *funcLowerer) lowerGenericFuncValue(fun ast.Expr, indexNode ast.Expr) i
 		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
 			sym, sig := fl.resolveFuncRef(id, fn)
 			sigTID := fl.b.types.lower(sig)
-			return fl.emit(irVal{
-				op:     OpFuncAddr,
-				typeID: sigTID,
-				auxSym: fl.b.internSym(sym),
-				pos:    indexNode.Pos(),
-				slotID: -1,
-			})
+			return fl.emitFuncAddr(fn, sym, sig, sigTID, indexNode.Pos())
 		}
 	}
 	return fl.emitZeroValue(fl.b.types.lower(fl.exprConcreteType(indexNode)))
 }
 
-func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, targetSym string) {
+func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, fn *gotypes.Func, targetSym string, fnSig *gotypes.Signature) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
 	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
@@ -219,7 +207,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 	for i := range sigT.NumParams() {
 		callArgs[i+1] = sub.emitInBlock(0, irVal{op: OpParam, typeID: sigT.ParamID(i), auxInt: int64(i), slotID: -1})
 	}
-	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
+	res := sub.emitCallToFuncObj(fn, targetSym, fnSig, callArgs, token.NoPos)
 	sub.termRet(res...)
 	fl.setErr(sub.finish())
 }
@@ -329,9 +317,9 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		return
 	}
 
-	targetSym, _ := fl.resolveMethodInst(fn, wantRecvT, selIdent)
+	targetSym, instSig := fl.resolveMethodInst(fn, wantRecvT, selIdent)
 	callArgs := append([]int{recvVal}, params[1:]...)
-	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
+	res := sub.emitCallToFuncObj(fn, targetSym, instSig, callArgs, token.NoPos)
 	sub.termRet(res...)
 	fl.setErr(sub.finish())
 }

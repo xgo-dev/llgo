@@ -25,6 +25,7 @@ func TestCLIPCLNAndDWARFFlags(t *testing.T) {
 		{"build", "-target=wasi", "-pclntab=external", "."},
 		{"build", "-buildmode=c-archive", "-pclntab=external", "."},
 		{"build", "-buildmode=c-shared", "-pclntab=external", "."},
+		{"build", "-asan", "-race", "."},
 		{"ir", "-pclntab=external", "."},
 	} {
 		var out, errBuf bytes.Buffer

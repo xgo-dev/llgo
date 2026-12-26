@@ -83,7 +83,7 @@ func (fl *funcLowerer) devirtualizeLocalFuncAddrCalls() {
 				continue
 			}
 			callee := fl.vals[v.args[0]]
-			if callee != nil && !callee.dead && callee.op == OpFuncAddr {
+			if callee != nil && !callee.dead && callee.op == OpFuncAddr && callee.flags&FlagExternWeak == 0 {
 				v.op = OpCall
 				v.auxSym = callee.auxSym
 				v.args = v.args[1:]
@@ -206,7 +206,7 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 				}
 				switch v.op {
 				case OpLoad:
-					if ai != 0 || !typesIdentical(fl.b.pkg.Type(v.typeID), fl.b.pkg.Type(fl.slots[sid].elemType)) {
+					if ai != 0 || v.flags&FlagRelaxedAtomic != 0 || !typesIdentical(fl.b.pkg.Type(v.typeID), fl.b.pkg.Type(fl.slots[sid].elemType)) {
 						fl.slots[sid].promotable = false
 					}
 				case OpStore:

@@ -33,19 +33,29 @@ func Run(pkg *goir.Package, opts Options) error {
 		return fmt.Errorf("prove: expected mutable working package from opt.Run")
 	}
 
+	var externWeakGlobals map[string]bool
+	for gi := range pkg.NumGlobals() {
+		if g := pkg.Global(gi); g.External && g.Weak {
+			if externWeakGlobals == nil {
+				externWeakGlobals = make(map[string]bool)
+			}
+			externWeakGlobals[g.Sym] = true
+		}
+	}
+
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if !fn.IsDefined() {
 			continue
 		}
-		if err := proveFunc(pkg, fn, opts); err != nil {
+		if err := proveFunc(pkg, fn, externWeakGlobals, opts); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
+func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]bool, opts Options) error {
 	// O(1) feature fast-skip: functions without checks, memory/index ops, or
 	// nil-checked indirect/interface calls skip DomTree/Loops zero-clone.
 	if !fn.HasFeature(goir.FeatHasCheckOrMem | goir.FeatHasIfaceCall | goir.FeatHasIndirectCall) {
@@ -130,9 +140,21 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 			v := fn.Value(vid)
 
 			switch v.Op() {
-			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpGlobalAddr, goir.OpFuncAddr,
+			case goir.OpAlloc, goir.OpHeapAlloc,
 				goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure:
 				ft.markNonNil(vid)
+
+			case goir.OpGlobalAddr:
+				if !v.HasFlag(goir.FlagExternWeak) && !externWeakGlobals[v.SymName()] {
+					ft.markNonNil(vid)
+				}
+
+			case goir.OpFuncAddr:
+				if !v.HasFlag(goir.FlagExternWeak) {
+					if callee := pkg.Func(v.SymName()); !callee.Valid() || !callee.IsDecl() || !callee.IsWeak() {
+						ft.markNonNil(vid)
+					}
+				}
 
 			case goir.OpMakeIface:
 				// Boxing a concrete value always produces a non-nil interface descriptor;

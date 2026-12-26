@@ -604,7 +604,7 @@ func goreadyMode(gp *g, next bool) {
 					return
 				}
 				directHandoff := pRunqPut(pp, gp, next)
-				if directHandoff && pp.directHandoffs >= 1 &&
+				if directHandoff && rtAtomicLoadRelaxed32(&pp.directHandoffs) >= 1 &&
 					rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 					(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
 					return
@@ -624,7 +624,7 @@ func rtMaybeStepNewG(gp *g) {
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
-			if pp := (*pState)(mp.p); pp != nil && pp.directHandoffs != 0 {
+			if pp := (*pState)(mp.p); pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 		}

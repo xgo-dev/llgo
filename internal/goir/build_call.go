@@ -195,10 +195,23 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 		return fl.emitCallToFuncObj(fn, sym, sig, allArgs, call.Pos()), true
 
 	case gotypes.MethodExpr:
+		exprSig := fl.substType(fl.exprConcreteType(exprNode)).(*gotypes.Signature)
+		fn, indices, isIface := fl.resolveSelectionMethod(sel)
+		if !isIface && len(indices) == 1 {
+			fnSig := fl.substType(fn.Type()).(*gotypes.Signature)
+			if fnSig.Recv() != nil && exprSig.Params().Len() > 0 {
+				wantRecvT := fnSig.Recv().Type()
+				if fl.b.types.lower(wantRecvT) == fl.b.types.lower(exprSig.Params().At(0).Type()) {
+					sym, instSig := fl.resolveMethodInst(fn, wantRecvT, selExpr.Sel)
+					cVar := fl.isCVariadicFunc(fn)
+					args := fl.lowerCallArgs(exprSig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
+					return fl.emitCallToFuncObj(fn, sym, instSig, args, call.Pos()), true
+				}
+			}
+		}
 		fnVal := fl.lowerMethodExprForExpr(selExpr, sel, exprNode)
-		sig := fl.substType(fl.exprConcreteType(exprNode)).(*gotypes.Signature)
-		args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-		resTIDs := fl.sigResultTIDs(sig)
+		args := fl.lowerCallArgs(exprSig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
+		resTIDs := fl.sigResultTIDs(exprSig)
 		if fl.vals[fnVal].op == OpFuncAddr {
 			sym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
 			fl.vals[fnVal].dead = true

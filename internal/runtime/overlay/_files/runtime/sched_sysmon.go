@@ -51,6 +51,13 @@ func rtSysmonEnsureStarted() {
 }
 
 //go:nosplit
+func rtSysmonQuiesceForGC() {
+	for rtAtomicLoadSeq32(&rtSysmonInRetake) != 0 {
+		rtProcPause()
+	}
+}
+
+//go:nosplit
 func rtSysmonWake() {
 	if rtAtomicLoadRelaxed32(&rtSysmonParked) == 0 {
 		return
@@ -106,7 +113,11 @@ func rtSysmonLoop() {
 				osFutexWait(&rtSysmonFutex, seq, rtSysmonMinSleepNs)
 				continue
 			}
-			rtPreemptClearAllMs()
+			rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
+			if rtAtomicLoadSeq32(&gcSTWRequested) == 0 && rtAtomicLoadSeq32(&gcInProgress) == 0 {
+				rtPreemptClearAllMs()
+			}
+			rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
 			seq := rtAtomicLoad32(&rtSysmonFutex)
 			rtAtomicStoreSeq32(&rtSysmonParked, 1)
 			rtAtomicFence()
@@ -151,28 +162,34 @@ func rtSysmonLoop() {
 //
 //go:nosplit
 func rtSysmonTick(now int64) (retook, hasWork bool) {
-	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 || rtAtomicLoadSeq32(&gcInProgress) != 0 {
 		return false, false
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
-		rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
-		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
-			return false, false
-		}
-		retook = rtSysmonScanMs(now)
+	rtAtomicStoreSeq32(&rtSysmonInRetake, 1)
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 || rtAtomicLoadSeq32(&gcInProgress) != 0 {
 		rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
-
-		if retook {
-			rtWakeP()
-			hasWork = true
-		}
-		if rtSysmonKickIdle(now) {
-			hasWork = true
-		}
+		return false, false
+	}
+	var kickWake, kickBreak bool
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+		retook = rtSysmonScanMs(now)
+		kickWake, kickBreak = rtSysmonKickIdleLocked(now)
 	}
 	if rtPreemptSysmonTick(now) {
 		hasWork = true
+	}
+	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
+
+	if retook || kickWake {
+		if kickWake {
+			// Reset stale wake tokens without losing waiters so rtWakeP can issue a fresh wakeup.
+			rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
+		}
+		rtWakeP()
+		hasWork = true
+	}
+	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		netpollBreak()
 	}
 	return retook, hasWork
 }
@@ -240,16 +257,16 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	return pp != nil
 }
 
-// rtSysmonKickIdle wakes idle Ps when global/idle-P work, stalled running-P
-// work, or overdue timers exist, without breaking direct-handoff locality for
-// actively progressing channel ping-pong on a running P's runnext.
+// rtSysmonKickIdleLocked inspects global/idle-P work, stalled running-P work,
+// and overdue timers while rtSysmonInRetake is held (preventing concurrent
+// GC root scans from racing with rtSysmonLastRunnext writes), returning
+// whether the caller should wake idle Ps and/or break netpoll.
 //
 //go:nosplit
-func rtSysmonKickIdle(now int64) bool {
+func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 	if !rtHasIdleP() {
-		return false
+		return false, false
 	}
-	overdueTimer := false
 	if rtTimerCount() > 0 {
 		if next := rtNextTimerDeadlineNs(); next > 0 && next <= now {
 			overdueTimer = true
@@ -279,15 +296,9 @@ func rtSysmonKickIdle(now int64) bool {
 	}
 	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() || staleRunning
 	if !hasWork && !overdueTimer {
-		return false
+		return false, false
 	}
-	// Reset stale wake tokens without losing waiters so rtWakeP can issue a fresh wakeup.
-	rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
-	rtWakeP()
-	if overdueTimer && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		netpollBreak()
-	}
-	return true
+	return true, overdueTimer
 }
 
 // entersyscallblock eagerly detaches mp's P before a known blocking OS wait

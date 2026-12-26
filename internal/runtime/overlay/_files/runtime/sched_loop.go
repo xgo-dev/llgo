@@ -138,7 +138,7 @@ func rtCommitParkedG(mp *mState, gp *g) {
 		rtWakeP()
 		return
 	}
-	if pRunqPut(pp, gp, true) && pp.directHandoffs >= 1 &&
+	if pRunqPut(pp, gp, true) && rtAtomicLoadRelaxed32(&pp.directHandoffs) >= 1 &&
 		rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 		(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
 		return

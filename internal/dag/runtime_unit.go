@@ -216,6 +216,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 		Freestanding: true,
 		GCProfile:    gcProfileOverlayTag(gcProf),
 		Scheduler:    coroMode.String(),
+		Sanitizer:    cfg.ASan || cfg.Race,
 	}
 	if goTC != nil {
 		ovCfg.GoVersion = goTC.Version
@@ -383,14 +384,14 @@ func gcProfileOverlayTag(p gc.Profile) string {
 }
 
 func (d *Driver) effectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, [32]byte, error) {
-	return d.effectiveOverlayMapWithRuntime(spec, goTC, "", "", user)
+	return d.effectiveOverlayMapWithRuntime(spec, goTC, "", "", false, user)
 }
 
-func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
 	var base cachedOverlay
 	if goTC != nil && goTC.GOROOT != "" && spec != nil {
 		var err error
-		base, err = d.cachedRuntimeOverlay(spec, goTC, gcProf, sched)
+		base, err = d.cachedRuntimeOverlay(spec, goTC, gcProf, sched, sanitizer)
 		if err != nil {
 			return nil, [32]byte{}, fmt.Errorf("dag: build runtime overlay map: %w", err)
 		}
@@ -411,7 +412,7 @@ func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolcha
 	return out, computeOverlayDigest(out), nil
 }
 
-func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string) (cachedOverlay, error) {
+func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool) (cachedOverlay, error) {
 	effGC := gcProf
 	if effGC == "" {
 		effGC = spec.GC
@@ -428,7 +429,7 @@ func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolc
 			effSched = "none"
 		}
 	}
-	key := fmt.Sprintf("%s/%s/%s/%d/%s/%d/%s/%s", spec.GOOS, spec.GOARCH, spec.Triple, spec.PtrSize(), goTC.GOROOT, goTC.Minor, effGC, effSched)
+	key := fmt.Sprintf("%s/%s/%s/%d/%s/%d/%s/%s/%t", spec.GOOS, spec.GOARCH, spec.Triple, spec.PtrSize(), goTC.GOROOT, goTC.Minor, effGC, effSched, sanitizer)
 	d.overlayMu.Lock()
 	if m, ok := d.overlayMaps[key]; ok {
 		d.overlayMu.Unlock()
@@ -443,6 +444,7 @@ func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolc
 		GoMinor:   goTC.Minor,
 		GCProfile: effGC,
 		Scheduler: effSched,
+		Sanitizer: sanitizer,
 	})
 	if err != nil {
 		return cachedOverlay{}, err

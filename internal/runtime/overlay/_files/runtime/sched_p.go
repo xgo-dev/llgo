@@ -152,7 +152,6 @@ func rtTryAcquirePSlot(idx int32) *pState {
 		}
 		if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
 			pp := &rtAllP[idx]
-			pp.id = idx
 			rtAtomicOr64(&rtActivePMask, bit)
 			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 				rtSysmonWake()
@@ -242,9 +241,10 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 	}
 	rtAtomicStorePtr(&pp.m, nil)
 	np := rtNumProcs()
+	pid := pp.id
 	drained := false
-	if pp.id >= np {
-		if pp.directHandoffs != 0 {
+	if pid >= np {
+		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 			rtAtomicStore32(&pp.directHandoffs, 0)
 		}
 		for {
@@ -257,16 +257,16 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 		}
 	}
 	hasWork := !pRunqEmpty(pp)
-	bit := uint64(1) << uint32(pp.id)
+	bit := uint64(1) << uint32(pid)
 	if hasWork {
-		if clearHandoffs && pp.directHandoffs != 0 {
+		if clearHandoffs && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 			rtAtomicStore32(&pp.directHandoffs, 0)
 		}
 	} else {
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
 	rtAtomicAnd64(&rtRunningPMask, ^bit)
-	if pp.id < np {
+	if pid < np {
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
 			rtAtomicXadd32(&rtPIdleSeq, 1)
@@ -494,7 +494,7 @@ func rtOnSetGOMAXPROCS(prev, n int) {
 				}
 				if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
 					pp := &rtAllP[i]
-					if pp.directHandoffs != 0 {
+					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 						rtAtomicStore32(&pp.directHandoffs, 0)
 					}
 					for {

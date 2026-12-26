@@ -3,7 +3,105 @@ package lower
 import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 )
+
+func isLocalAllocAddr(v goir.Value) bool {
+	for v.Op() == goir.OpSelectN && v.NumArgs() > 0 {
+		v = v.Arg(0)
+	}
+	return v.Op() == goir.OpAlloc
+}
+
+func isNativeAtomicScalar(kind lir.PhysKind, size, wordSize int64) bool {
+	switch kind {
+	case lir.PhysI8, lir.PhysI16, lir.PhysI32, lir.PhysI64, lir.PhysPtr:
+	default:
+		return false
+	}
+	return size > 0 && size <= wordSize && (size&(size-1)) == 0
+}
+
+// runtimeAtomicLoadOrder reports whether an OpLoad must lower as
+// lir.OpAtomicLoad: either (1) provenance-gated FlagRelaxedAtomic spin-reads
+// (GOROOT internal/sync.Mutex.state, surviving cross-package inlining and
+// coroutine splitting) or (2) Go-bodied internal/runtime/atomic primitives
+// relying on hardware TSO / CAS-loop helpers. Emitting genuine LLVM atomic
+// loads preserves atomic semantics under optimization/LTO and gives
+// ThreadSanitizer (-race) accurate synchronization edges without false races.
+func (fl *funcLowerer) runtimeAtomicLoadOrder(v goir.Value, elemT goir.Type, physKind lir.PhysKind) (int64, bool) {
+	if targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
+		return 0, false
+	}
+	if !isNativeAtomicScalar(physKind, elemT.Size(), fl.tl.wordSize) {
+		return 0, false
+	}
+	if v.HasFlag(goir.FlagRelaxedAtomic) {
+		return lir.AtomicMonotonic, true
+	}
+	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {
+		return 0, false
+	}
+	if isLocalAllocAddr(v.Arg(0)) {
+		return 0, false
+	}
+	switch fl.goFn.Sym() {
+	case "internal/runtime/atomic.Load",
+		"internal/runtime/atomic.Load64",
+		"internal/runtime/atomic.Loadp",
+		"internal/runtime/atomic.Load8",
+		"internal/runtime/atomic.Loadint32",
+		"internal/runtime/atomic.Loadint64",
+		"internal/runtime/atomic.Loaduintptr",
+		"internal/runtime/atomic.Loaduint":
+		return lir.AtomicSeqCst, true
+	case "internal/runtime/atomic.LoadAcq",
+		"internal/runtime/atomic.LoadAcq64",
+		"internal/runtime/atomic.LoadAcquintptr":
+		return lir.AtomicAcquire, true
+	case "internal/runtime/atomic.goXchg8",
+		"internal/runtime/atomic.Xchg8",
+		"internal/runtime/atomic.And32",
+		"internal/runtime/atomic.Or32",
+		"internal/runtime/atomic.And64",
+		"internal/runtime/atomic.Or64",
+		"internal/runtime/atomic.Anduintptr",
+		"internal/runtime/atomic.Oruintptr",
+		"internal/runtime/atomic.Xadd",
+		"internal/runtime/atomic.Xchg",
+		"internal/runtime/atomic.And",
+		"internal/runtime/atomic.Or":
+		return lir.AtomicMonotonic, true
+	default:
+		return 0, false
+	}
+}
+
+// runtimeAtomicStoreOrder reports whether Go-bodied internal/runtime/atomic
+// release-store primitives on TSO architectures (e.g., atomic_s390x.go) must
+// lower their scalar pointer stores as lir.OpAtomicStore.
+func (fl *funcLowerer) runtimeAtomicStoreOrder(v goir.Value, valT goir.Type, physKind lir.PhysKind) (int64, bool) {
+	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {
+		return 0, false
+	}
+	if targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
+		return 0, false
+	}
+	if isLocalAllocAddr(v.Arg(0)) || valT.HasPointers() {
+		return 0, false
+	}
+	if !isNativeAtomicScalar(physKind, valT.Size(), fl.tl.wordSize) {
+		return 0, false
+	}
+	switch fl.goFn.Sym() {
+	case "internal/runtime/atomic.StoreRel",
+		"internal/runtime/atomic.StoreRel64",
+		"internal/runtime/atomic.StoreReluintptr":
+		return lir.AtomicRelease, true
+	default:
+		return 0, false
+	}
+}
 
 func parseGoIRAtomicRMWOp(sym string) (lir.AtomicRMWOp, bool) {
 	switch sym {

@@ -137,7 +137,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.Overlay)
+	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.Overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -466,12 +466,8 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 
 	prep.facts = facts
 	prep.reachableOrder = reachableOrder
-	prep.pkgOverrides = build.PartitionStringOverrides(
-		ldSpec.StringOverrides,
-		entryNode.PkgPath,
-		entryNode.Name == "main",
-		entryPkgPath,
-	)
+	prep.spec = applySanitizerCFlags(spec, cfg)
+	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil
 }
 

@@ -12,10 +12,10 @@ import "unsafe"
 // mutator can enter Go code while STW is scanning roots or sweeping spans.
 
 var (
-	gcSTWRequested uint32  // Atomic: 0=normal, 1=STW active
-	gcSTWSeq       uint32  // Atomic futex sequence incremented on STW exit
-	gcSTWWaiters   uint32  // Atomic count of Ms currently sleeping on gcSTWSeq
-	gcCollectorM   *mState // Exclusive M running the active STW cycle
+	gcSTWRequested uint32         // Atomic: 0=normal, 1=STW active
+	gcSTWSeq       uint32         // Atomic futex sequence incremented on STW exit
+	gcSTWWaiters   uint32         // Atomic count of Ms currently sleeping on gcSTWSeq
+	gcCollectorM   unsafe.Pointer // *mState: exclusive M running the active STW cycle
 )
 
 // gcSTWWait sleeps on gcSTWSeq while STW is active and tracks active STW
@@ -53,7 +53,7 @@ func gcSTWCheck() {
 func gcSTWPark() {
 	t := (*tlsState)(tlsPtr())
 	mp := t.m
-	if mp == nil || mp == gcCollectorM {
+	if mp == nil || unsafe.Pointer(mp) == rtAtomicLoadPtr(&gcCollectorM) {
 		return
 	}
 	mp.activePanic = ehActivePanicPtr()
@@ -114,7 +114,7 @@ func gcStopTheWorld(self *mState) {
 			}
 		}
 	}
-	gcCollectorM = self
+	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
 	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
 
@@ -174,7 +174,7 @@ func gcStartTheWorld(self *mState) {
 	if rtMultiM == 0 {
 		return
 	}
-	gcCollectorM = nil
+	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
 	rtPreemptClearSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
