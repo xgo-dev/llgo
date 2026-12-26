@@ -506,13 +506,8 @@ func TestCLIVersionFormatting(t *testing.T) {
 
 func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 	origExe := executablePath
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		executablePath = origExe
-		_ = os.Chdir(origWD)
 	})
 
 	writeTargetsMarker := func(root string) {
@@ -553,10 +548,7 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 	// 2. Direct install layout (<root>/bin/llgo + <root>/targets/wasi.json) from unrelated cwd.
 	t.Run("executable_parent", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		emptyCWD := t.TempDir()
-		if err := os.Chdir(emptyCWD); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 		installRoot := filepath.Join(t.TempDir(), "llgo-install")
 		writeTargetsMarker(installRoot)
 		binPath := filepath.Join(installRoot, "bin", "llgo")
@@ -575,10 +567,7 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 	// 3. Adjacent layout (<root>/llgo + <root>/targets/wasi.json).
 	t.Run("executable_same_dir", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		emptyCWD := t.TempDir()
-		if err := os.Chdir(emptyCWD); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 		installRoot := filepath.Join(t.TempDir(), "llgo-flat")
 		writeTargetsMarker(installRoot)
 		binPath := filepath.Join(installRoot, "llgo")
@@ -594,10 +583,7 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 	// 4. Symlinked install.sh and DEB/RPM layouts.
 	t.Run("symlinked_executable", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		emptyCWD := t.TempDir()
-		if err := os.Chdir(emptyCWD); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 		base := t.TempDir()
 		verRoot := filepath.Join(base, "versions", "0.1.0", "darwin-arm64")
 		writeTargetsMarker(verRoot)
@@ -640,9 +626,7 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 		if err := os.MkdirAll(nested, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chdir(nested); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(nested)
 		executablePath = func() (string, error) { return filepath.Join(t.TempDir(), "llgo"), nil }
 		wantRoot, err := filepath.EvalSymlinks(repoRoot)
 		if err != nil {
@@ -661,10 +645,7 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 	// 6. No root anywhere returns empty string.
 	t.Run("not_found", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		emptyCWD := t.TempDir()
-		if err := os.Chdir(emptyCWD); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 		executablePath = func() (string, error) { return "", os.ErrNotExist }
 		if got := runEnvRoot(); got != "" {
 			t.Fatalf("not-found LLGO_ROOT = %q, want empty", got)

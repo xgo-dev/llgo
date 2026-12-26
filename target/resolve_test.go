@@ -186,12 +186,6 @@ func TestEffectiveTripleAndFreeBSDCaps(t *testing.T) {
 }
 
 func TestFindTargetsDirResolution(t *testing.T) {
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
-
 	writeTargetsDir := func(root string, extra map[string]string) string {
 		t.Helper()
 		dir := filepath.Join(root, "targets")
@@ -247,9 +241,7 @@ func TestFindTargetsDirResolution(t *testing.T) {
 	// 2. Direct install layout (<root>/bin/llgo and <root>/llgo) without LLGO_ROOT.
 	t.Run("executable_direct_layouts", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		if err := os.Chdir(t.TempDir()); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 
 		// <root>/bin/llgo -> <root>/targets
 		rootA := filepath.Join(t.TempDir(), "layout-bin")
@@ -286,9 +278,7 @@ func TestFindTargetsDirResolution(t *testing.T) {
 	// 3. Symlinked install layouts (~/.llgo/bin/llgo and /usr/bin/llgo -> /usr/lib/llgo/bin/llgo).
 	t.Run("executable_symlink_layouts", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		if err := os.Chdir(t.TempDir()); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 
 		// Layout A: ~/.llgo/bin/llgo -> ../versions/v0.1.0/darwin-arm64/bin/llgo
 		home := t.TempDir()
@@ -362,9 +352,7 @@ func TestFindTargetsDirResolution(t *testing.T) {
 		if err := os.MkdirAll(nested, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chdir(nested); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(nested)
 		restore := target.SetExecutablePathForTest(func() (string, error) {
 			return filepath.Join(t.TempDir(), "llgo"), nil
 		})
@@ -384,9 +372,7 @@ func TestFindTargetsDirResolution(t *testing.T) {
 	// 5. Clear error message when targets/ cannot be located anywhere.
 	t.Run("not_found_error", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
-		if err := os.Chdir(t.TempDir()); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(t.TempDir())
 		restore := target.SetExecutablePathForTest(func() (string, error) {
 			return "", os.ErrNotExist
 		})

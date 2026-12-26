@@ -128,6 +128,8 @@ jobs:
         with:
           name: llgo-release-dist
           path: .dist
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 7
 
   verify-archives:
@@ -237,7 +239,8 @@ jobs:
           out="$("$work/smoke-bin" 2>&1)"
           test "$out" = "llgo-release-ok: 42"
 
-          GOWORK=off "$tmp_root/bin/llgo" ir -target=wasi -cache-dir="$work/cache" . | grep -q 'wasm32-unknown-wasip1'
+          GOWORK=off "$tmp_root/bin/llgo" ir -target=wasi -cache-dir="$work/cache" . > "$work/wasi.ll"
+          grep -q 'wasm32-unknown-wasip1' "$work/wasi.ll"
 
       - name: Configure Visual Studio SDK and LLVM on Windows
         if: matrix.os == 'windows'
@@ -383,7 +386,8 @@ jobs:
             printf "package main\nfunc main() { println(\"docker-ok\") }\n" > main.go
             GOWORK=off llgo build -O2 -o hello .
             test "$(./hello 2>&1)" = "docker-ok"
-            GOWORK=off llgo ir -target=wasi . | grep -q "wasm32-unknown-wasip1"
+            GOWORK=off llgo ir -target=wasi . > /tmp/wasi.ll
+            grep -q "wasm32-unknown-wasip1" /tmp/wasi.ll
           '
 
   publish-release:

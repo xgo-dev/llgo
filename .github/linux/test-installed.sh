@@ -48,4 +48,5 @@ out="$("$work/hello" 2>&1)"
 test "$out" = "llgo-release-ok: 42"
 
 # Verify -target=wasi resolves /usr/lib/llgo/targets/wasi.json automatically without LLGO_ROOT.
-GOWORK=off llgo ir -target=wasi -cache-dir="$work/cache" . | grep -q 'wasm32-unknown-wasip1'
+GOWORK=off llgo ir -target=wasi -cache-dir="$work/cache" . > "$work/wasi.ll"
+grep -q 'wasm32-unknown-wasip1' "$work/wasi.ll"
