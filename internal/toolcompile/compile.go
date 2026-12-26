@@ -1,4 +1,6 @@
-package dag
+// Package toolcompile implements the standalone `llgo tool compile` frontend
+// and L1 export-data compilation mode.
+package toolcompile
 
 import (
 	"context"
@@ -14,14 +16,15 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/diskcache"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
 )
 
-// ToolCompileOptions configures the standalone `llgo tool compile` frontend
+// Options configures the standalone `llgo tool compile` frontend
 // and export-data compilation mode.
-type ToolCompileOptions struct {
+type Options struct {
 	Dir             string
 	Files           []string
 	PkgPath         string
@@ -44,8 +47,8 @@ type ToolCompileOptions struct {
 	EnvOverrides    map[string]string
 }
 
-// ToolCompileDiagnostic represents one compiler diagnostic in Go file:line:col format.
-type ToolCompileDiagnostic struct {
+// Diagnostic represents one compiler diagnostic in Go file:line:col format.
+type Diagnostic struct {
 	File    string
 	Line    int
 	Col     int
@@ -55,17 +58,17 @@ type ToolCompileDiagnostic struct {
 	Message string
 }
 
-// ToolCompileResult summarizes a `llgo tool compile` invocation.
-type ToolCompileResult struct {
-	Diagnostics []ToolCompileDiagnostic
+// Result summarizes a `llgo tool compile` invocation.
+type Result struct {
+	Diagnostics []Diagnostic
 	ExportData  []byte
 	Failed      bool
 }
 
-// ToolCompile runs LLGo's Go parser, directive checker, typechecker (with full
+// Compile runs LLGo's Go parser, directive checker, typechecker (with full
 // multi-file package and import resolution via -I, -importcfg, workspace go.mod,
 // and cached GOROOT L1 export data), and emits L1 ExportData when -o is set.
-func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResult, error) {
+func Compile(ctx context.Context, opts Options) (*Result, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -118,12 +121,12 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		cacheDir = strings.TrimSpace(envGet("LLGO_CACHE"))
 	}
 	if cacheDir == "" {
-		if defDir, derr := DefaultCacheDir(); derr == nil {
+		if defDir, derr := diskcache.DefaultCacheDir(); derr == nil {
 			cacheDir = defDir
 		}
 	}
 
-	scope := toolCompileScope(opts.PkgPath, opts.Std, opts.CompilingRT)
+	scope := compileScope(opts.PkgPath, opts.Std, opts.CompilingRT)
 	fset := token.NewFileSet()
 	parseMode := goparser.ParseComments
 	if opts.UnlimitedErrs {
@@ -132,7 +135,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 
 	astFiles := make([]*ast.File, 0, len(opts.Files))
 	fileDirs := make([]*directive.FileDirectives, 0, len(opts.Files))
-	var parseDiags []ToolCompileDiagnostic
+	var parseDiags []Diagnostic
 
 	for _, filePath := range opts.Files {
 		src, rerr := os.ReadFile(filePath)
@@ -156,7 +159,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		if opts.HaltOnErr && len(parseDiags) > 1 {
 			parseDiags = parseDiags[:1]
 		}
-		return &ToolCompileResult{
+		return &Result{
 			Diagnostics: parseDiags,
 			Failed:      true,
 		}, nil
@@ -171,8 +174,8 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 	for i := 1; i < len(astFiles); i++ {
 		if astFiles[i].Name.Name != pkgName {
 			p := fset.Position(astFiles[i].Name.Pos())
-			return &ToolCompileResult{
-				Diagnostics: []ToolCompileDiagnostic{{
+			return &Result{
+				Diagnostics: []Diagnostic{{
 					File:    p.Filename,
 					Line:    p.Line,
 					Col:     p.Column,
@@ -190,7 +193,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		pkgPath = pkgName
 	}
 
-	imp, err := newToolCompileImporter(wd, opts, spec, goTC, cacheDir, explicitCacheDir, envGet("GOPATH"), envGet("GOEXPERIMENT"))
+	imp, err := newImporter(wd, opts, spec, goTC, cacheDir, explicitCacheDir, envGet("GOPATH"), envGet("GOEXPERIMENT"))
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +226,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 	fileBuildVers := collectFileBuildVersions(fset, astFiles, info, effGoVersion)
 	ignorePre118Linkname := langBefore(explicitLang, 18)
 
-	diags := append([]ToolCompileDiagnostic{}, preDiags...)
+	diags := append([]Diagnostic{}, preDiags...)
 	if tpkg != nil {
 		for _, d := range tpkg.Diagnostics() {
 			if !d.IsError() {
@@ -239,7 +242,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 			if hasDiagAtLine(preDiags, d.Span.File, d.Span.Line) && strings.HasPrefix(d.Message, "could not import ") {
 				continue
 			}
-			diags = append(diags, ToolCompileDiagnostic{
+			diags = append(diags, Diagnostic{
 				File:    d.Span.File,
 				Line:    d.Span.Line,
 				Col:     d.Span.Col,
@@ -259,7 +262,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 
 	if len(diags) > 0 || (checkErr != nil && !ignorePre118Linkname) {
 		if len(diags) == 0 && checkErr != nil {
-			diags = append(diags, ToolCompileDiagnostic{Message: checkErr.Error()})
+			diags = append(diags, Diagnostic{Message: checkErr.Error()})
 		}
 		if opts.ShowRawFilename {
 			attachRawLinePositions(fset, astFiles, diags)
@@ -267,7 +270,7 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 		if opts.HaltOnErr {
 			diags = truncateAtFirstError(diags)
 		}
-		return &ToolCompileResult{
+		return &Result{
 			Diagnostics: diags,
 			Failed:      true,
 		}, nil
@@ -282,13 +285,13 @@ func ToolCompile(ctx context.Context, opts ToolCompileOptions) (*ToolCompileResu
 			return nil, fmt.Errorf("compile: write output %s: %w", opts.OutputPath, err)
 		}
 	}
-	return &ToolCompileResult{
+	return &Result{
 		ExportData: exportData,
 		Failed:     false,
 	}, nil
 }
 
-func toolCompileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {
+func compileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {
 	if compilingRT || pkgPath == "runtime" || strings.HasPrefix(pkgPath, "runtime/internal/") || strings.HasPrefix(pkgPath, "internal/runtime/") {
 		return directive.ScopeRuntime
 	}
@@ -298,11 +301,11 @@ func toolCompileScope(pkgPath string, std, compilingRT bool) directive.PackageSc
 	return directive.ScopeUser
 }
 
-func appendScannerDiagnostics(dst []ToolCompileDiagnostic, err error) []ToolCompileDiagnostic {
+func appendScannerDiagnostics(dst []Diagnostic, err error) []Diagnostic {
 	var errList scanner.ErrorList
 	if errors.As(err, &errList) {
 		for _, e := range errList {
-			dst = append(dst, ToolCompileDiagnostic{
+			dst = append(dst, Diagnostic{
 				File:    e.Pos.Filename,
 				Line:    e.Pos.Line,
 				Col:     e.Pos.Column,
@@ -313,22 +316,22 @@ func appendScannerDiagnostics(dst []ToolCompileDiagnostic, err error) []ToolComp
 	}
 	var se *scanner.Error
 	if errors.As(err, &se) {
-		return append(dst, ToolCompileDiagnostic{
+		return append(dst, Diagnostic{
 			File:    se.Pos.Filename,
 			Line:    se.Pos.Line,
 			Col:     se.Pos.Column,
 			Message: se.Msg,
 		})
 	}
-	return append(dst, ToolCompileDiagnostic{Message: err.Error()})
+	return append(dst, Diagnostic{Message: err.Error()})
 }
 
 func appendCompleteBodyDiagnostics(
-	dst []ToolCompileDiagnostic,
+	dst []Diagnostic,
 	fset *token.FileSet,
 	files []*ast.File,
 	dirs []*directive.FileDirectives,
-) []ToolCompileDiagnostic {
+) []Diagnostic {
 	for i, af := range files {
 		var fd *directive.FileDirectives
 		if i < len(dirs) {
@@ -343,7 +346,7 @@ func appendCompleteBodyDiagnostics(
 				continue
 			}
 			pos := fset.Position(fn.Pos())
-			dst = append(dst, ToolCompileDiagnostic{
+			dst = append(dst, Diagnostic{
 				File:    pos.Filename,
 				Line:    pos.Line,
 				Col:     pos.Column,
@@ -379,7 +382,7 @@ func funcHasExternalLinkDirective(fd *directive.FileDirectives, fn *ast.FuncDecl
 	return false
 }
 
-func hasDiagAtLine(diags []ToolCompileDiagnostic, file string, line int) bool {
+func hasDiagAtLine(diags []Diagnostic, file string, line int) bool {
 	for _, d := range diags {
 		if d.File == file && d.Line == line {
 			return true
@@ -392,7 +395,7 @@ func isRelativeImportPath(p string) bool {
 	return p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../")
 }
 
-func truncateAtFirstError(diags []ToolCompileDiagnostic) []ToolCompileDiagnostic {
+func truncateAtFirstError(diags []Diagnostic) []Diagnostic {
 	if len(diags) == 0 {
 		return diags
 	}
@@ -403,7 +406,7 @@ func truncateAtFirstError(diags []ToolCompileDiagnostic) []ToolCompileDiagnostic
 	return diags[:end]
 }
 
-func attachRawLinePositions(fset *token.FileSet, files []*ast.File, diags []ToolCompileDiagnostic) {
+func attachRawLinePositions(fset *token.FileSet, files []*ast.File, diags []Diagnostic) {
 	if fset == nil || len(diags) == 0 {
 		return
 	}

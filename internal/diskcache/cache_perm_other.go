@@ -1,6 +1,6 @@
 //go:build !unix
 
-package dag
+package diskcache
 
 import "os"
 

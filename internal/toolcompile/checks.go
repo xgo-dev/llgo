@@ -1,4 +1,4 @@
-package dag
+package toolcompile
 
 import (
 	"fmt"
@@ -41,8 +41,8 @@ func archMaxWidth(spec *target.Spec) int64 {
 
 // checkImportPaths validates -nolocalimports, absolute import paths, and
 // non-canonical import paths prior to typechecking.
-func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports bool) []ToolCompileDiagnostic {
-	var diags []ToolCompileDiagnostic
+func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports bool) []Diagnostic {
+	var diags []Diagnostic
 	for _, af := range files {
 		for _, imp := range af.Imports {
 			if imp.Path == nil {
@@ -55,14 +55,14 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 			pos := fset.Position(imp.Path.Pos())
 			switch {
 			case noLocalImports && isRelativeImportPath(pVal):
-				diags = append(diags, ToolCompileDiagnostic{
+				diags = append(diags, Diagnostic{
 					File:    pos.Filename,
 					Line:    pos.Line,
 					Col:     pos.Column,
 					Message: fmt.Sprintf("local import %q in non-local package", pVal),
 				})
 			case strings.HasPrefix(pVal, "/") || filepath.IsAbs(pVal):
-				diags = append(diags, ToolCompileDiagnostic{
+				diags = append(diags, Diagnostic{
 					File:    pos.Filename,
 					Line:    pos.Line,
 					Col:     pos.Column,
@@ -71,7 +71,7 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 			case !isRelativeImportPath(pVal) && !strings.ContainsAny(pVal, "\\"):
 				cleaned := path.Clean(pVal)
 				if cleaned != pVal && cleaned != "." && cleaned != "" {
-					diags = append(diags, ToolCompileDiagnostic{
+					diags = append(diags, Diagnostic{
 						File:    pos.Filename,
 						Line:    pos.Line,
 						Col:     pos.Column,
@@ -93,8 +93,8 @@ func checkCompileDirectives(
 	files []*ast.File,
 	dirs []*directive.FileDirectives,
 	lang string,
-) []ToolCompileDiagnostic {
-	var diags []ToolCompileDiagnostic
+) []Diagnostic {
+	var diags []Diagnostic
 	embedTooOld := langBefore(lang, 16)
 
 	for i, af := range files {
@@ -112,14 +112,14 @@ func checkCompileDirectives(
 			case directive.KindGoEmbed:
 				pos := fset.Position(d.Pos)
 				if embedTooOld {
-					diags = append(diags, ToolCompileDiagnostic{
+					diags = append(diags, Diagnostic{
 						File:    pos.Filename,
 						Line:    pos.Line,
 						Col:     pos.Column,
 						Message: "go:embed requires go1.16 or later",
 					})
 				} else if !hasEmbedImport {
-					diags = append(diags, ToolCompileDiagnostic{
+					diags = append(diags, Diagnostic{
 						File:    pos.Filename,
 						Line:    pos.Line,
 						Col:     pos.Column,
@@ -129,7 +129,7 @@ func checkCompileDirectives(
 			case directive.KindGoNoEscape:
 				if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil {
 					pos := fset.Position(fn.Pos())
-					diags = append(diags, ToolCompileDiagnostic{
+					diags = append(diags, Diagnostic{
 						File:    pos.Filename,
 						Line:    pos.Line,
 						Col:     pos.Column,
@@ -153,7 +153,7 @@ func checkCompileDirectives(
 				}
 				if !hasNoSplit && !hasUintptrEscapes {
 					pos := fset.Position(fn.Pos())
-					diags = append(diags, ToolCompileDiagnostic{
+					diags = append(diags, Diagnostic{
 						File:    pos.Filename,
 						Line:    pos.Line,
 						Col:     pos.Column,
@@ -180,14 +180,14 @@ func checkCompileTypeLimits(
 	info *gotypes.Info,
 	sizes gotypes.Sizes,
 	spec *target.Spec,
-) []ToolCompileDiagnostic {
+) []Diagnostic {
 	if info == nil || sizes == nil {
 		return nil
 	}
 	maxWidth := archMaxWidth(spec)
 	memo := make(map[gotypes.Type]typeSizeOutcome)
 
-	var diags []ToolCompileDiagnostic
+	var diags []Diagnostic
 	reported := make(map[token.Pos]bool)
 	emit := func(pos token.Pos, msg string) {
 		if !pos.IsValid() || reported[pos] {
@@ -195,7 +195,7 @@ func checkCompileTypeLimits(
 		}
 		reported[pos] = true
 		p := fset.Position(pos)
-		diags = append(diags, ToolCompileDiagnostic{
+		diags = append(diags, Diagnostic{
 			File:    p.Filename,
 			Line:    p.Line,
 			Col:     p.Column,

@@ -26,7 +26,7 @@ func (d *Driver) effectiveDiskCache(overrideDir string) (*DiskCache, error) {
 	if clean == "" || filepath.Clean(clean) == d.diskCache.Dir() {
 		return d.diskCache, nil
 	}
-	return OpenDiskCache(clean, DiskCacheOptions{Verify: d.diskCache.verify})
+	return OpenDiskCache(clean, DiskCacheOptions{Verify: d.diskCache.Verify()})
 }
 
 func (d *Driver) resolveTarget(explicit *target.Spec) (*target.Spec, error) {
