@@ -13,6 +13,7 @@ import (
 // Compiler is shared by direct calls and per-action child processes. Methods
 // may run concurrently. Inputs are immutable for the duration of a call.
 type Compiler interface {
+	CompilePackage(context.Context, *CompileRequest) (*CompileResult, error)
 	AnalyzeProgram(context.Context, *AnalyzeRequest) (*AnalyzeResult, error)
 	Close() error
 }

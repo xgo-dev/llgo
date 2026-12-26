@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	gotypes "go/types"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -25,7 +23,6 @@ import (
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
-	"github.com/xgo-dev/llgo/types"
 )
 
 type l1Entry struct {
@@ -498,117 +495,58 @@ func (d *Driver) compileStage12Package(
 	trace *traceRecorder,
 	tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
-	var (
-		pkgDiags []diag.Diagnostic
-		timings  stage12Timings
-	)
+	var timings stage12Timings
 	s1Start := time.Now()
-	fset := token.NewFileSet()
-	parsedFiles := make([]*parser.ParsedFile, 0, len(node.GoFiles))
-	rawSources := make(map[string][]byte, len(node.GoFiles))
-	for _, gf := range node.GoFiles {
-		srcBytes, err := readSourceBytes(gf, node, effectiveOverlay)
+	req := &compiler.CompileRequest{
+		PkgPath:    pkgPath,
+		GoVersion:  node.GoVersion,
+		Target:     spec,
+		Scope:      node.Scope(),
+		Files:      make([]compiler.SourceFile, len(node.GoFiles)),
+		DepExports: depExports,
+		HasAsm:     node.HasPlan9Asm(),
+	}
+	for i, gf := range node.GoFiles {
+		data, err := readSourceBytes(gf, node, effectiveOverlay)
 		if err != nil {
-			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: read %s: %w", gf, err)
+			return nil, nil, nil, timings, fmt.Errorf("dag: read %s: %w", gf, err)
 		}
-		rawSources[gf] = srcBytes
-		pf, parseErr := parser.ParseFile(fset, gf, srcBytes, spec.GOOS, spec.GOARCH, node.Scope())
-		if pf != nil {
-			pkgDiags = append(pkgDiags, pf.Diagnostics()...)
-		}
-		if parseErr != nil {
-			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: parse %s: %w", gf, parseErr)
-		}
-		parsedFiles = append(parsedFiles, pf)
+		req.Files[i] = compiler.SourceFile{Name: gf, Data: data}
 	}
 
-	var cgoMeta *cgoPkgMeta
-	var cgoDiags []diag.Diagnostic
-	var err error
-	fset, parsedFiles, cgoMeta, cgoDiags, timings.cgo, err = d.runStage15CGo(
-		ctx, cfg, spec, goTC, diskCache, node, pkgPath, srcDigest, fset, parsedFiles, rawSources, trace, tid,
+	cgoMeta, pkgDiags, cgoTime, err := d.runStage15CGo(
+		ctx, cfg, goTC, diskCache, node, srcDigest, effectiveOverlay, overlayDigest, req, trace, tid,
 	)
-	pkgDiags = append(pkgDiags, cgoDiags...)
+	timings.cgo = cgoTime
 	if err != nil {
 		return nil, nil, pkgDiags, timings, err
 	}
-
-	astFiles := make([]*ast.File, len(parsedFiles))
-	fileDirs := make([]*directive.FileDirectives, len(parsedFiles))
-	for i, pf := range parsedFiles {
-		astFiles[i] = pf.AST
-		fileDirs[i] = pf.Directives
-	}
-
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-	}
-
-	var fallback gotypes.Importer
-	if cgoMeta != nil {
-		fallback = d.getGorootSourceImporter(spec, goTC, effectiveOverlay, overlayDigest).newSessionImporter()
-	}
-	tcfg := &types.Config{
-		Target:    spec,
-		GoVersion: node.GoVersion,
-		Scope:     node.Scope(),
-		Importer:  types.ImporterFromExportData(depExports, fallback),
-	}
-	embeds, err := readEmbedMap(node, effectiveOverlay)
+	req.Embeds, err = readEmbedMap(node, effectiveOverlay)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: read embeds %s: %w", pkgPath, err)
 	}
-	tpkg, checkErr := tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
-	if tpkg != nil {
-		pkgDiags = append(pkgDiags, tpkg.Diagnostics()...)
+	out, err := d.compilerAPI().CompilePackage(ctx, req)
+	if out != nil {
+		pkgDiags = append(pkgDiags, out.Diagnostics...)
 	}
-	if checkErr != nil {
-		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: typecheck %s: %w", pkgPath, checkErr)
+	if err != nil {
+		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: %w", err)
 	}
-	s1End := time.Now()
-	timings.parseType = s1End.Sub(s1Start)
+	s2Start := time.Now().Add(-out.GoIRTime)
+	timings.parseType = s2Start.Sub(s1Start)
 	if trace != nil {
-		trace.recordSpan("stage1:"+pkgPath, "stage1", tid, s1Start, s1End, map[string]any{"pkg": pkgPath})
+		trace.recordSpan("stage1:"+pkgPath, "stage1", tid, s1Start, s2Start, map[string]any{"pkg": pkgPath})
 	}
-
-	var asmSigs map[string]plan9asm.FuncSig
-	var asmGoAsmH string
-	var asmSymAliases map[string]string
-	if len(node.AsmFiles) > 0 {
-		asmSigs = plan9asm.ExtractSigs(pkgPath, astFiles, fileDirs, info, spec)
-		asmGoAsmH = plan9asm.GenerateGoAsmHeader(tpkg)
-		asmSymAliases = plan9asm.ExtractSymAliases(fileDirs)
-	}
-
 	l1 := &l1Entry{
-		exportData: tpkg.ExportData(),
-		exportHash: tpkg.ExportHash(),
+		exportData: out.ExportData,
+		exportHash: out.ExportHash,
 		goVersion:  node.GoVersion,
 	}
 
-	// Stage 2: Canonical GoIR (100% -ldflags -X free).
-	s2Start := time.Now()
-	gpkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        node.Scope(),
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-		EmbedFiles:   embeds,
-	}, tpkg, fset, astFiles, info)
-	if err != nil {
-		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)
-	}
+	gpkg := out.Package
 	rawSum := gpkg.Summary()
 	if len(node.AsmFiles) > 0 && rawSum.Reach != nil {
-		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, asmSymAliases)
+		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, out.AsmSymAliases)
 	}
 	sumDigest := rawSum.Digest()
 	rawSumBytes, err := goir.EncodeRawSummary(rawSum)
@@ -636,9 +574,9 @@ func (d *Driver) compileStage12Package(
 		goVersion:     node.GoVersion,
 		cgoMeta:       cgoMeta,
 		hasAsm:        len(node.AsmFiles) > 0,
-		asmSigs:       asmSigs,
-		asmGoAsmH:     asmGoAsmH,
-		asmSymAliases: asmSymAliases,
+		asmSigs:       out.AsmSigs,
+		asmGoAsmH:     out.AsmGoAsmH,
+		asmSymAliases: out.AsmSymAliases,
 	}
 	return l1, l2, pkgDiags, timings, nil
 }

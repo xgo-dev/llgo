@@ -102,6 +102,8 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	}
 	enc := gob.NewEncoder(out)
 	switch msg.Ref.Kind {
+	case "compile":
+		return serveCompile(ctx, msg, enc)
 	case "analyze":
 		return serveAnalysis(ctx, msg, enc)
 	default:

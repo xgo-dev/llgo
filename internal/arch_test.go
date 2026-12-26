@@ -66,7 +66,7 @@ var newGenLayerRules = map[string]layerRule{
 	},
 
 	"cmd/compile":       {allowedModuleImports: []string{"internal/compiler"}},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/plan9asm"}},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/bitvec":            {stdlibOnly: true},
