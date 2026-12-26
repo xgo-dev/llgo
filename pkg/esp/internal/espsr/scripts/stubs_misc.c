@@ -5,11 +5,14 @@
  *     carries the __stdout object, whose buffer ops need the picolibc
  *     implementation archive that this link intentionally does not carry -
  *     engine logs route through the esp_log shim, not stdio.
- *   - dl_*_copy_to_psram_spiffs: dl's SPIFFS model-storage path; models on
- *     this firmware come from the mapped "model" partition, never SPIFFS.
  *   - emit_model_info: the esp-sr model-info debug dump, only reached from
  *     tooling paths.
  * Every stub halts loudly (ebreak) instead of pretending to work.
+ *
+ * The dl_matrix*_copy_to_psram_spiffs family is NOT stubbed here: the wakenet
+ * engine resolves tensor data from the mapped "model" partition through them
+ * (libhufzip.a carries the real implementation), so a strong stub in this
+ * archive would win the link and halt the engine's create path.
  */
 #include <stdint.h>
 
@@ -29,12 +32,6 @@ int __bufio_setvbuf(void *p, char *buf, int mode, long size) {
     stub_halt();
     return 0;
 }
-
-/* dl's SPIFFS model-storage paths (never used: the model partition is
- * memory-mapped in place). */
-void dl_matrix_copy_to_psram_spiffs(void) { stub_halt(); }
-void dl_matrixq_copy_to_psram_spiffs(void) { stub_halt(); }
-void dl_matrixq8_copy_to_psram_spiffs(void) { stub_halt(); }
 
 /* esp-sr model-info debug dump (tooling only). */
 void emit_model_info(void) { stub_halt(); }

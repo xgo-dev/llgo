@@ -29,12 +29,17 @@ GEN="$DIR/gen"
 OBJ="$DIR/obj"
 mkdir -p "$GEN" "$OUT"
 
-# 1. Selection: the ops/kernels the wakenet models need. The 'c' kernel
-# target (esp32-class C kernels) keeps the whole NN stack off the PIE
-# instruction set: Espressif's PIE kernels carry vendor relocations that
-# only GNU ld understands, and llgo links with lld. The s31's 400 MHz plus
-# hard float runs the C kernels comfortably inside the 32 ms chunk budget;
-# switching to the pie_v2 kernel set is a branch-level linker story.
+# 1. Selection: the ops/kernels the wakenet models need, generated for the
+# esp32-class C kernel target. The prebuilt esp-sr libdl_lib.a still
+# dispatches some paths to its PIE v2 kernels at runtime; those link
+# directly now (native_esp32.go keeps --wrap only for the s8 conv2d family
+# whose objects carry GNU-ld-only vendor hardware-loop relocations that lld
+# rejects), and they run on core 1 only: the S31 PIE coprocessor does not
+# exist on core 0 (CSR 0x7F2 reads back 0 there and the instructions trap).
+#
+# The prebuilt _lib/libdl_lib.a has dl_esp32p4_sr_s8_unaligned_conv2d.S.obj
+# removed (ar d), so dl_esp32p4_sr_cfg_round / enable_ai_ins /
+# round_half_even come from the clean dl_esp32p4_sr_common.S.obj.
 python3 "$ED/cmake/compile_finalize.py" \
   --ops "$ED/spec/ops.yml" --kernels "$ED/spec/kernels.yml" \
   --target esp32c3 --component-dir "$ED" \

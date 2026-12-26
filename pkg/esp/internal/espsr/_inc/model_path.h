@@ -22,6 +22,12 @@ typedef struct {
                                               // (model type)_(version)_(word1)_(detection window)_(threshold1)_(threshold2)_(word2 ...)_...
 #ifdef ESP_PLATFORM
     esp_partition_t *partition;               // partition label used to save the files of model
+#else
+    /* The prebuilt esp-sr libraries are built with ESP_PLATFORM, so their
+     * srmodel_list_t carries this pointer slot. Keep the layout identical
+     * when the container parser is compiled without ESP_PLATFORM (the
+     * fields after it - num, model_data - must land at the same offsets). */
+    void *partition;
 #endif
     void * mmap_handle;                       // mmap_handle if using esp_partition_mmap else NULL; 
     int num;                                  // the number of models

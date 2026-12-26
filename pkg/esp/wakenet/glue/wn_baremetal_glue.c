@@ -64,6 +64,14 @@ __asm__(
     ".globl wn_cpu1_entry\n"
     ".type wn_cpu1_entry,@function\n"
     "wn_cpu1_entry:\n"
+    "  la gp, __global_pointer$\n"
+    /* Core 1 starts with a reset PMA table (the boot ROM only programs core
+     * 0), so the PSRAM window must be opened here: entry 0 = NAPOT over
+     * 0x50000000..0x54000000 (64 MiB), RWX, unlocked. */
+    "  li t0, 0x147fffff\n"
+    "  csrw 0xbd0, t0\n"
+    "  li t0, 0xc000001d\n"
+    "  csrw 0xbc0, t0\n"
     "  la sp, s_wn_cpu1_stack\n"
     "  li t0, 16384\n"
     "  add sp, sp, t0\n"
@@ -105,17 +113,10 @@ int32_t llgo_wn_boot_cpu1(void) {
     return 0;
 }
 
-/* Run fn through the core-1 work slot (the PIE engine's home). The
- * c-kernel selection never touches PIE, and core 1's cache bring-up in
- * the baremetal world is not done yet - its first data access outside
- * the park stack faults - so the job runs right here on core 0 until the
- * branch gives core 1 a memory story. The slot plumbing stays: flipping
- * back means re-enabling the post below. */
-static int32_t wn_run_on_core1(void (*fn)(void)) {
-    fn();
-    return 0;
-}
-
+/* Run fn through the core-1 work slot. The PIE coprocessor (the wakenet
+ * kernels' AI instructions) exists on core 1 only - CSR 0x7F2 reads back
+ * 0 and the instructions trap as illegal on core 0 - so every engine
+ * call is posted to core 1. */
 static int32_t wn_run_on_core1_slot(void (*fn)(void)) {
     if (!s_cpu1_up) {
         return -1;
@@ -132,6 +133,10 @@ static int32_t wn_run_on_core1_slot(void (*fn)(void)) {
         }
     }
     return 0;
+}
+
+static int32_t wn_run_on_core1(void (*fn)(void)) {
+    return wn_run_on_core1_slot(fn);
 }
 
 /* ---- model list + engine ---- */
@@ -152,7 +157,13 @@ static char s_model_name[SRMODEL_STRING_LENGTH + 1];
 
 static int32_t s_create_rc;
 
+/* The wakenet kernels are the PIE (AI-instruction) assembly members of
+ * libdl_lib.a, and on this core that extension stays off until the custom
+ * state CSRs are enabled - the same helper esp-dl's AI targets call. */
+void dl_esp32p4_sr_enable_ai_ins(void);
+
 static void wn_job_create(void) {
+    dl_esp32p4_sr_enable_ai_ins();
     printf("wn: create begin model=%s\n", s_model_name);
     s_engine = s_iface->create(s_model_name, DET_MODE_90);
     printf("wn: create done engine=%p\n", s_engine);
@@ -163,6 +174,7 @@ static int16_t *s_det_pcm;
 static wakenet_state_t s_det_state;
 
 static void wn_job_detect(void) {
+    dl_esp32p4_sr_enable_ai_ins();
     s_det_state = s_iface->detect(s_engine, s_det_pcm);
 }
 

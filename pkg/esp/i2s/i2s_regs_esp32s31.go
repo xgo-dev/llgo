@@ -61,6 +61,7 @@ const (
 	i2sConfTdmEn     uint32 = 1 << 19 // the std-mode enable bit
 	i2sConfPdmEn     uint32 = 1 << 20
 	i2sConfBckDivMsk uint32 = 0x3F << 21 // [26:21], reset 6
+	i2sConfSigLoop   uint32 = 1 << 30 // tx_conf.sig_loopback: TX/RX share BCLK/WS (full-duplex)
 
 	// CONF1 fields (i2s_struct.h:238-255 rx, 667-684 tx). The LL packs
 	// each as value-1 (i2s_ll.h:784-843).

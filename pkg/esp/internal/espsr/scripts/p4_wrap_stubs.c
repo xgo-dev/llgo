@@ -402,7 +402,14 @@ void __wrap_dl_esp32p4_sr_depthwise_conv1d_qacc_i8o8k8b8_loop_k_end(void) { p4_k
 void __wrap_dl_esp32p4_sr_depthwise_conv1d_qacc_i8o8k8b8_out_ind_overflow_0(void) { p4_kernel_halt("dl_esp32p4_sr_depthwise_conv1d_qacc_i8o8k8b8_out_ind_overflow_0"); }
 void __wrap_dl_esp32p4_sr_depthwise_conv1d_qacc_i8o8k8b8_out_ind_overflow_1(void) { p4_kernel_halt("dl_esp32p4_sr_depthwise_conv1d_qacc_i8o8k8b8_out_ind_overflow_1"); }
 void __wrap_dl_esp32p4_sr_enable_ai_ins(void) { p4_kernel_halt("dl_esp32p4_sr_enable_ai_ins"); }
-void __wrap_dl_esp32p4_sr_memcpy(void) { p4_kernel_halt("dl_esp32p4_sr_memcpy"); }
+/* The engine really does execute this one PIE kernel: dl_nn_memcpy tail-jumps
+ * here with plain memcpy semantics (a0 = dst, a1 = src, a2 = byte count). */
+void *__wrap_dl_esp32p4_sr_memcpy(void *dst, const void *src, unsigned n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
 void __wrap_dl_esp32p4_sr_memcpy_done_min(void) { p4_kernel_halt("dl_esp32p4_sr_memcpy_done_min"); }
 void __wrap_dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k16(void) { p4_kernel_halt("dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k16"); }
 void __wrap_dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k16_loop_c(void) { p4_kernel_halt("dl_esp32p4_sr_pointwise_conv1d_qacc_i16o16k16_loop_c"); }

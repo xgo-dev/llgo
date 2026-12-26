@@ -238,9 +238,10 @@ func bmSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 // bmSetClock programs the port's clock tree for one direction. Master:
 // source select XTAL, mclk division via the integer search and the
 // div_x/y/z/yn1 packing (with the IDF's small-division-first sequence),
-// bck division into CONF. Slave: clocks gate on, coefficients stay - the
-// plain slave rides the incoming BCLK/WS (i2s_std.c:36 skips the clock
-// calc for I2S_ROLE_SLAVE).
+// bck division into CONF. A slave still gets the same coefficients: a
+// full-duplex slave samples with the on-chip master's clock
+// (i2s_std_calculate_clock treats full_duplex_slave like a master); only
+// the mst_clk_sel bind is left with the master.
 func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	modCtlOff, modDivOff := i2sClkTxCtlOff, i2sClkTxDivOff
 	if !tx {
@@ -262,9 +263,6 @@ func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	v := mmio.Read32(modCtl)
 	v &^= i2sClkSrcMsk
 	mmio.Write32(modCtl, v)
-	if slave {
-		return 0
-	}
 	// mclk = rate * 256, bclk = rate * 2 * slot_bits (i2s_std.c:39-41).
 	mclkHz := uint32(rateHz) * i2sMclkMultiple
 	if !mclkDivFeasible(i2sClkSrcXTALHz, mclkHz) {
@@ -276,16 +274,20 @@ func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	}
 	x, y, z, yn1 := packMclkDiv(d)
 	// mst_clk_sel: S31 routes the mclk signal from TX or RX (i2s_ll.h:238).
-	r := mmio.Read32(bmClk(port, i2sClkRxCtlOff))
-	if tx {
-		r |= i2sClkMstSel
-	} else {
-		r &^= i2sClkMstSel
+	// Only a master binds it; in a full-duplex pair the master's binding
+	// stays in force.
+	if !slave {
+		rc := mmio.Read32(bmClk(port, i2sClkRxCtlOff))
+		if tx {
+			rc |= i2sClkMstSel
+		} else {
+			rc &^= i2sClkMstSel
+		}
+		mmio.Write32(bmClk(port, i2sClkRxCtlOff), rc)
 	}
-	mmio.Write32(bmClk(port, i2sClkRxCtlOff), r)
 	// Small division first, then the target coefficients, then the
 	// integer part (i2s_ll.h:526-574 workaround).
-	r = mmio.Read32(modCtl)
+	r := mmio.Read32(modCtl)
 	r &^= i2sClkDivNMsk
 	r |= 2 << i2sClkDivNSh
 	mmio.Write32(modCtl, r)
@@ -375,6 +377,16 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	bmSetSlotShape(s.port, s.tx, s.slave, st, bits)
 	if e := bmSetClock(s.port, s.tx, s.slave, bits, sampleRateHz); e != 0 {
 		return e
+	}
+	// Full-duplex on one port: TX and RX share the BCLK/WS signals
+	// (tx_conf.sig_loopback, i2s_ll_share_bck_ws). Whichever direction is
+	// configured second sees the other slot already taken.
+	other := s.port * 2
+	if s.tx {
+		other = s.port*2 + 1
+	}
+	if bmSlots[other].used {
+		mmio.Set32(bmReg(s.port, i2sRegTxConf), i2sConfSigLoop)
 	}
 	bmRoutePins(s, mclk, bclk, ws, dout, din)
 	// DMA: static ring, peripheral trigger select, GDMA destination, RX
