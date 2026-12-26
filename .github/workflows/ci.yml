@@ -5,6 +5,7 @@ on:
     branches:
       - dev
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - dev
   workflow_dispatch:
@@ -207,7 +208,7 @@ jobs:
   macos:
     name: Packages (macOS arm64)
     needs: prepare
-    if: needs.prepare.outputs.run_code_ci == 'true'
+    if: needs.prepare.outputs.run_code_ci == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -235,11 +236,41 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Pure-Go OS-independent compiler packages already run with -race on
+          # Linux (and Formal Go). Exclude only that explicit set so any new
+          # package defaults to included on macOS.
           PKGS=()
           while IFS= read -r line; do
             line="${line%$'\r'}"
-            [[ -n "$line" ]] && PKGS+=("$line")
+            [[ -n "$line" ]] || continue
+            case "$line" in
+              github.com/xgo-dev/llgo/diag|\
+              github.com/xgo-dev/llgo/directive|\
+              github.com/xgo-dev/llgo/types|\
+              github.com/xgo-dev/llgo/internal/bincodec|\
+              github.com/xgo-dev/llgo/internal/bitvec|\
+              github.com/xgo-dev/llgo/internal/coro|\
+              github.com/xgo-dev/llgo/internal/goir|\
+              github.com/xgo-dev/llgo/internal/ipa|\
+              github.com/xgo-dev/llgo/internal/lir|\
+              github.com/xgo-dev/llgo/internal/lower|\
+              github.com/xgo-dev/llgo/internal/lower/*|\
+              github.com/xgo-dev/llgo/internal/opt|\
+              github.com/xgo-dev/llgo/internal/opt/*|\
+              github.com/xgo-dev/llgo/internal/parser|\
+              github.com/xgo-dev/llgo/internal/plan9asm|\
+              github.com/xgo-dev/llgo/internal/specialize|\
+              github.com/xgo-dev/llgo/internal/ssa)
+                continue
+                ;;
+            esac
+            PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          if [[ "${#PKGS[@]}" -eq 0 ]]; then
+            echo "FAIL: macOS package filter matched zero packages" >&2
+            exit 1
+          fi
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
@@ -563,8 +594,12 @@ jobs:
             ./internal/runtime/gc
           )
 
-          OUT="$(go test -race -count=1 -v -run '^TestFormal' "${FORMAL_PKGS[@]}" 2>&1)"
+          STATUS=0
+          OUT="$(go test -race -count=1 -v -run '^TestFormal' "${FORMAL_PKGS[@]}" 2>&1)" || STATUS=$?
           printf '%s\n' "$OUT"
+          if [[ "$STATUS" -ne 0 ]]; then
+            exit "$STATUS"
+          fi
           if printf '%s\n' "$OUT" | grep -Eq '\[no tests to run\]|\[no test files\]|--- SKIP:'; then
             echo "FAIL: formal verification suite had missing or skipped tests" >&2
             exit 1
@@ -637,6 +672,8 @@ jobs:
       - name: Evaluate CI results
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
           LINUX_RESULT: ${{ needs.linux.result }}
@@ -655,6 +692,10 @@ jobs:
             echo "PASS: doc-only PR skipped code CI cleanly."
             exit 0
           fi
+          IS_DRAFT_PR="false"
+          if [[ "$EVENT_NAME" == "pull_request" && "$PR_DRAFT" == "true" ]]; then
+            IS_DRAFT_PR="true"
+          fi
           failed=0
           for pair in \
             "linux:${LINUX_RESULT}" \
@@ -666,6 +707,10 @@ jobs:
             job="${pair%%:*}"
             res="${pair#*:}"
             echo "  ${job}: ${res}"
+            if [[ "$job" == "macos" && "$IS_DRAFT_PR" == "true" && "$res" == "skipped" ]]; then
+              echo "    (allowed: macOS job skipped on Draft PR)"
+              continue
+            fi
             if [[ "$res" != "success" ]]; then
               failed=1
             fi
