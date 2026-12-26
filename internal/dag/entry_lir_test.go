@@ -2,6 +2,7 @@ package dag
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,8 +12,10 @@ import (
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -326,4 +329,213 @@ func containsStr(ss []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestCodegenConfigDigestDistinguishesRelocationModel(t *testing.T) {
+	specDefault, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	specPIC := *specDefault
+	specPIC.RelocationModel = "pic"
+	specStatic := *specDefault
+	specStatic.RelocationModel = "static"
+
+	cfg := build.Config{Mode: build.ModeExe, OptLevel: build.OptO2}
+	dDef := computeCodegenConfigDigest(specDefault, cfg, "precise", coro.ModeStackless)
+	dPIC := computeCodegenConfigDigest(&specPIC, cfg, "precise", coro.ModeStackless)
+	dStatic := computeCodegenConfigDigest(&specStatic, cfg, "precise", coro.ModeStackless)
+	if dDef == dPIC || dDef == dStatic || dPIC == dStatic {
+		t.Fatal("computeCodegenConfigDigest must distinguish RelocationModel (default vs pic vs static)")
+	}
+}
+
+func TestLibraryInitReentrancySpinPauseAndDedup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		goos      string
+		goarch    string
+		preset    string
+		mutate    func(*target.Spec)
+		wantTLS   string
+		wantPause string
+	}{
+		{
+			"darwin_arm64", "darwin", "arm64", "", nil,
+			`@"llgo.rt.initInProgress" = internal thread_local global i8 zeroinitializer, align 1`,
+			`call void asm sideeffect "yield", "~{memory}"()`,
+		},
+		{
+			"linux_amd64", "linux", "amd64", "", nil,
+			`@"llgo.rt.initInProgress" = internal thread_local global i8 zeroinitializer, align 1`,
+			`call void asm sideeffect "pause", "~{memory}"()`,
+		},
+		{
+			"wasip1_wasm_single_thread", "wasip1", "wasm", "", nil,
+			`@"llgo.rt.initInProgress" = internal global i8 zeroinitializer, align 1`,
+			"",
+		},
+		{
+			"wasip1_wasm_atomics_threads", "wasip1", "wasm", "",
+			func(s *target.Spec) { s.Features = "+atomics,+bulk-memory" },
+			`@"llgo.rt.initInProgress" = internal thread_local(localexec) global i8 zeroinitializer, align 1`,
+			"",
+		},
+		{
+			"wasip1_wasm_threads_triple", "wasip1", "wasm", "",
+			func(s *target.Spec) { s.Triple = "wasm32-unknown-wasip1-threads" },
+			`@"llgo.rt.initInProgress" = internal thread_local(localexec) global i8 zeroinitializer, align 1`,
+			"",
+		},
+		{
+			"embedded_cortex_m4_single_core", "", "", "cortex-m4", nil,
+			`@"llgo.rt.initInProgress" = internal global i8 zeroinitializer, align 1`,
+			"",
+		},
+		{
+			"embedded_cortex_m4_multicore", "", "", "cortex-m4",
+			func(s *target.Spec) { s.Scheduler = "cores" },
+			`@"llgo.rt.initInProgress" = internal thread_local(localexec) global i8 zeroinitializer, align 1`,
+			"",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, tc.preset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mutate != nil {
+				cloned := *spec
+				tc.mutate(&cloned)
+				spec = &cloned
+			}
+			dupInits := []string{"runtime.init", "example.com/pkg.init", "", "example.com/pkg.init", "runtime.init"}
+			cgu, err := buildLibraryInitCGU(spec, build.ModeCArchive, dupInits)
+			if err != nil {
+				t.Fatalf("buildLibraryInitCGU: %v", err)
+			}
+			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+			if err != nil {
+				t.Fatalf("llvm.EmitIR: %v", err)
+			}
+			if !strings.Contains(ir, tc.wantTLS) {
+				t.Fatalf("IR missing reentrancy guard global %q:\n%s", tc.wantTLS, ir)
+			}
+			if tc.wantPause != "" && !strings.Contains(ir, tc.wantPause) {
+				t.Fatalf("IR missing spin pause %q:\n%s", tc.wantPause, ir)
+			}
+			if got := strings.Count(ir, `call void @"runtime.init"()`); got != 1 {
+				t.Fatalf("expected exactly 1 call to runtime.init (deduplicated), got %d:\n%s", got, ir)
+			}
+			if got := strings.Count(ir, `call void @"example.com/pkg.init"()`); got != 1 {
+				t.Fatalf("expected exactly 1 call to example.com/pkg.init (deduplicated), got %d:\n%s", got, ir)
+			}
+		})
+	}
+}
+
+func TestDetectCInteropFreestandingAndTargetLDFlags(t *testing.T) {
+	if detectCInterop(nil, nil, nil, nil) {
+		t.Fatal("detectCInterop(nil, ...) must return false without panicking")
+	}
+	if !detectCInterop(nil, nil, nil, []string{"-lc"}) {
+		t.Fatal("detectCInterop(nil, ..., [-lc]) must return true")
+	}
+
+	embSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf", Libc: "none"}
+	desktopSpec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+	makePrep := func(spec *target.Spec, nativeFiles []string) *preparedBuild {
+		return &preparedBuild{
+			spec:           spec,
+			reachableOrder: []string{"main"},
+			l2ByPkg:        map[string]*l2Entry{"main": {}},
+			nodeByPkg:      map[string]*packages.GraphNode{"main": {PkgPath: "main", NativeFiles: nativeFiles}},
+		}
+	}
+	if detectCInterop(makePrep(embSpec, []string{"board_init.c", "start.S"}), nil, nil, nil) {
+		t.Fatal("embedded freestanding sibling .c board-init file must not trigger CRTNone rejection")
+	}
+	if !detectCInterop(makePrep(desktopSpec, []string{"helper.c"}), nil, nil, nil) {
+		t.Fatal("desktop sibling .c file must trigger CRTNone C-interop rejection")
+	}
+	for _, nf := range []string{"helper.cc", "helper.cpp", "helper.cxx", "bridge.m", "bridge.mm"} {
+		if !detectCInterop(makePrep(embSpec, []string{nf}), nil, nil, nil) {
+			t.Fatalf("embedded sibling %s (C++/ObjC) must trigger CRTNone rejection", nf)
+		}
+	}
+	for _, ldFlags := range [][]string{
+		{"-lc"}, {"-Wl,-lc"}, {"/usr/lib/libfoo.a"}, {"@args.rsp"},
+		{"--just-symbols=libc.a"}, {"-T", "script.ld"}, {"-Wl,--script=script.ld"},
+	} {
+		spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", LDFlags: ldFlags}
+		if !detectCInterop(makePrep(spec, nil), nil, nil, nil) {
+			t.Fatalf("expected desktop Target.LDFlags=%v to trigger C-interop detection", ldFlags)
+		}
+	}
+	embLD := &target.Spec{GOOS: "none", GOARCH: "riscv32", Triple: "riscv32-unknown-none-elf", Libc: "none", LDFlags: []string{"-T", "board.ld"}}
+	if detectCInterop(makePrep(embLD, nil), nil, nil, nil) {
+		t.Fatal("embedded Target.LDFlags with -T board.ld must remain allowed under CRTNone")
+	}
+}
+
+func TestCRTConfigValidationPICAndLibInitCache(t *testing.T) {
+	if got, err := toLinkerCRTMode(build.CRTHostOwned); err != nil || got != linker.CRTHostOwned {
+		t.Fatalf("toLinkerCRTMode(CRTHostOwned) = (%v, %v)", got, err)
+	}
+	if _, err := toLinkerCRTMode(build.CRTMode(99)); err == nil {
+		t.Fatal("expected error for invalid CRTMode")
+	}
+	if err := validateBuildConfig(build.Config{CRTMode: build.CRTMode(99)}); err == nil {
+		t.Fatal("expected validateBuildConfig to reject invalid CRTMode")
+	}
+	if err := validateBuildConfig(build.Config{WindowsCRT: "bogus"}); err == nil {
+		t.Fatal("expected validateBuildConfig to reject invalid WindowsCRT")
+	}
+	if got, err := toLinkerWindowsCRT("/MD"); err != nil || got != linker.WindowsCRTDynamic {
+		t.Fatalf("toLinkerWindowsCRT(/MD) = (%v, %v)", got, err)
+	}
+	if _, err := toLinkerWindowsCRT("invalid"); err == nil {
+		t.Fatal("expected toLinkerWindowsCRT(invalid) error")
+	}
+
+	var compileCalls int
+	be := &stubUnitBackend{
+		onCompile: func(cgu *lir.CGU, _ backend.Options) (*backend.CompileOutput, error) {
+			compileCalls++
+			return &backend.CompileOutput{Object: []byte("obj:" + cgu.ID)}, nil
+		},
+	}
+	drv, err := NewDriver(DriverConfig{Backend: be, CacheDir: filepath.Join(t.TempDir(), "cache")})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	defer drv.Close()
+
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := backend.Options{Target: spec, EmitObject: true}
+	ref1, err := drv.getOrBuildLibraryInit(nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
+	if err != nil {
+		t.Fatalf("first getOrBuildLibraryInit: %v", err)
+	}
+	ref2, err := drv.getOrBuildLibraryInit(nil, spec, build.ModeCArchive, []string{"runtime.init", "main.init"}, [32]byte{1}, opts)
+	if err != nil {
+		t.Fatalf("second getOrBuildLibraryInit: %v", err)
+	}
+	if ref1.Digest != ref2.Digest || compileCalls != 1 {
+		t.Fatalf("expected library init cache hit (calls=%d)", compileCalls)
+	}
+	if syms := collectInitSyms(&preparedBuild{
+		reachableOrder: []string{"runtime", "main"},
+		l2ByPkg:        map[string]*l2Entry{"runtime": {hasPkgInit: true}, "main": {hasPkgInit: true}},
+	}, 0, true); !slices.Equal(syms, []string{"runtime.init", "main.init"}) {
+		t.Fatalf("collectInitSyms = %v, want [runtime.init main.init]", syms)
+	}
+	for _, mode := range []build.BuildMode{build.ModeCArchive, build.ModeCShared, build.ModePlugin} {
+		if bopts := makeBackendOptions(spec, build.Config{Mode: mode}, false, false, true); bopts.Target.RelocationModel != "pic" || spec.RelocationModel != "" {
+			t.Fatalf("mode=%d PIC=%q callerSpec=%q", mode, bopts.Target.RelocationModel, spec.RelocationModel)
+		}
+	}
 }

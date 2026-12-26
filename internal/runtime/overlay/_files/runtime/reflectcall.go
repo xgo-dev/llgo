@@ -15,17 +15,24 @@ import (
 const (
 	rtRetShapeDefault uint8 = 0 // Mixed scalar/float register return (arm64: 4i+4f, amd64: 3i+2f)
 	rtRetShapeInt8    uint8 = 1 // Wide integer register return (arm64: 8i; amd64: 4..8i via hidden sret)
-	rtRetShapeFloat8  uint8 = 2 // Wide float register return (arm64: 8f)
-	rtRetShapeSRet    uint8 = 3 // Explicit >64B sret aggregate return
+	rtRetShapeFloat8  uint8 = 2 // Wide float register return (arm64: 8f; amd64: 5..8f via hidden sret)
+	rtRetShapeSRet    uint8 = 3 // Explicit >64B or mixed-hidden sret aggregate return
+	rtRetShapeFloat3  uint8 = 4 // amd64 LLVM RetCC_X86_64_C 3-float return (xmm0, xmm1, st0; no sret)
+	rtRetShapeFloat4  uint8 = 5 // amd64 LLVM RetCC_X86_64_C 4-float return (xmm0, xmm1, st0, st1; no sret)
 )
 
 type rtReflectSigInfo struct {
+	ftyp          *rtABIFuncType
+	isMethod      bool
+	sigParsed     bool
 	argIntWords   int
 	argFloatWords int
 	retIntWords   int
 	retFloatWords int
 	retTotalBytes uintptr
 	retKnown      bool
+	paramsStr     string
+	retStr        string
 }
 
 // reflectcall invokes fn with reflection-marshaled register and stack arguments.
@@ -76,11 +83,40 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		return rtRetShapeSRet
 	}
 	if GOARCH == "amd64" {
+		if info.retKnown && (info.retIntWords > 3 || info.retFloatWords > 2) {
+			if info.retFloatWords == 0 {
+				return rtRetShapeInt8
+			}
+			if info.retIntWords == 0 {
+				switch info.retFloatWords {
+				case 3:
+					return rtRetShapeFloat3
+				case 4:
+					return rtRetShapeFloat4
+				default:
+					return rtRetShapeFloat8
+				}
+			}
+			return rtRetShapeSRet
+		}
 		if stackRetBytes > 24 {
 			return rtRetShapeInt8
 		}
 		if info.retIntWords >= 4 || rtReflectHasPtrBitFrom(regArgs.ReturnIsPtr, 3) {
 			return rtRetShapeInt8
+		}
+		if info.retFloatWords > 2 {
+			if info.retIntWords == 0 {
+				switch info.retFloatWords {
+				case 3:
+					return rtRetShapeFloat3
+				case 4:
+					return rtRetShapeFloat4
+				default:
+					return rtRetShapeFloat8
+				}
+			}
+			return rtRetShapeSRet
 		}
 		return rtRetShapeDefault
 	}
@@ -131,9 +167,147 @@ func rtReflectFloat64ToBits(f float64) uint64 {
 	return *(*uint64)(unsafe.Pointer(&f))
 }
 
+func rtReflectTypesABIEqual(a, b *rtABIType) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ka := abi.Kind(a.kind & abiKindMask)
+	kb := abi.Kind(b.kind & abiKindMask)
+	if ka != kb || a.size != b.size || a.align != b.align {
+		return false
+	}
+	switch ka {
+	case abi.Array:
+		aa := (*rtABIArrayType)(unsafe.Pointer(a))
+		ab := (*rtABIArrayType)(unsafe.Pointer(b))
+		return aa.len == ab.len && rtReflectTypesABIEqual(aa.elem, ab.elem)
+	case abi.Struct:
+		sa := (*rtABIStructType)(unsafe.Pointer(a))
+		sb := (*rtABIStructType)(unsafe.Pointer(b))
+		if len(sa.fields) != len(sb.fields) {
+			return false
+		}
+		for i := range sa.fields {
+			if sa.fields[i].offset != sb.fields[i].offset ||
+				!rtReflectTypesABIEqual(sa.fields[i].typ, sb.fields[i].typ) {
+				return false
+			}
+		}
+		return true
+	case abi.Func:
+		fa := (*rtABIFuncType)(unsafe.Pointer(a))
+		fb := (*rtABIFuncType)(unsafe.Pointer(b))
+		naIn, nbIn := int(fa.inCount), int(fb.inCount)
+		naOut, nbOut := int(fa.outCount&((1<<15)-1)), int(fb.outCount&((1<<15)-1))
+		if naIn != nbIn || naOut != nbOut {
+			return false
+		}
+		ba := rtReflectFuncParamBase(fa)
+		bb := rtReflectFuncParamBase(fb)
+		for i := 0; i < naIn+naOut; i++ {
+			if !rtReflectTypesABIEqual(rtReflectFuncParamAt(ba, i), rtReflectFuncParamAt(bb, i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+// rtLookupTypelinkByName binary-searches the sorted compiled RTTI typelink
+// registry for a type whose rtTypeName matches name (optionally constrained to
+// wantKind != 0). Returns nil if absent or if distinct ABI layouts collide on
+// the same short name.
+func rtLookupTypelinkByName(name string, wantKind uint8) *rtABIType {
+	all := rtBuildSortedTypelinks()
+	if len(all) == 0 || len(name) == 0 {
+		return nil
+	}
+	lo, hi := 0, len(all)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if rtTypeName((*rtABIType)(all[mid])) < name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	var found *rtABIType
+	for i := lo; i < len(all); i++ {
+		t := (*rtABIType)(all[i])
+		if rtTypeName(t) != name {
+			break
+		}
+		if wantKind != 0 && (t.kind&abiKindMask) != wantKind {
+			continue
+		}
+		if found == nil {
+			found = t
+		} else if !rtReflectTypesABIEqual(found, t) {
+			return nil
+		}
+	}
+	return found
+}
+
+func rtReflectClassifyABIType(t *rtABIType) (intWords, floatWords int, size, align uintptr) {
+	if t == nil {
+		return 0, 0, 0, 1
+	}
+	al := uintptr(t.align)
+	if al < 1 {
+		al = 1
+	}
+	if t.size == 0 {
+		return 0, 0, 0, al
+	}
+	ws := unsafe.Sizeof(uintptr(0))
+	switch abi.Kind(t.kind & abiKindMask) {
+	case abi.UnsafePointer, abi.Pointer, abi.Chan, abi.Map, abi.Func,
+		abi.Bool, abi.Int, abi.Uint, abi.Int8, abi.Uint8,
+		abi.Int16, abi.Uint16, abi.Int32, abi.Uint32, abi.Uintptr:
+		return 1, 0, t.size, al
+	case abi.Int64, abi.Uint64:
+		if ws == 4 {
+			return 2, 0, 8, al
+		}
+		return 1, 0, 8, al
+	case abi.Float32, abi.Float64:
+		return 0, 1, t.size, al
+	case abi.Complex64, abi.Complex128:
+		return 0, 2, t.size, al
+	case abi.String, abi.Interface:
+		return 2, 0, 2 * ws, al
+	case abi.Slice:
+		return 3, 0, 3 * ws, al
+	case abi.Array:
+		at := (*rtABIArrayType)(unsafe.Pointer(t))
+		if at.len == 0 || at.elem == nil {
+			return 0, 0, 0, al
+		}
+		ei, ef, _, _ := rtReflectClassifyABIType(at.elem)
+		return int(at.len) * ei, int(at.len) * ef, t.size, al
+	case abi.Struct:
+		st := (*rtABIStructType)(unsafe.Pointer(t))
+		for i := range st.fields {
+			fi, ff, _, _ := rtReflectClassifyABIType(st.fields[i].typ)
+			intWords += fi
+			floatWords += ff
+		}
+		return intWords, floatWords, t.size, al
+	default:
+		return 1, 0, t.size, al
+	}
+}
+
 // rtParseReflectSig inspects frametype.Str generated by reflect.funcLayout
 // ("funcargs(func(<in>) <out>)" or "methodargs(<rcvr>)(func(<in>) <out>)")
-// without allocating memory, estimating register word counts and byte sizes.
+// without allocating memory, resolving the compiled *rtABIFuncType from
+// typelinks when available and computing exact register word counts and sizes.
 func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	if stackArgsType == nil {
 		return rtReflectSigInfo{}
@@ -164,31 +338,60 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	}
 
 	var info rtReflectSigInfo
-	info.retKnown = true
-	if isMethod {
-		info.argIntWords = 1
-	}
-	paramsStr := s[5:paramsClose]
-	if len(paramsStr) > 0 {
-		ai, af, _, _ := rtCountTypeList(paramsStr)
-		info.argIntWords += ai
-		info.argFloatWords += af
-	}
-
+	info.isMethod = isMethod
+	info.sigParsed = true
+	info.paramsStr = s[5:paramsClose]
 	retStr := rtTrimSpace(s[paramsClose+1:])
 	if rtStrHasPrefix(retStr, "->") {
 		retStr = rtTrimSpace(retStr[2:])
 	}
-	if len(retStr) == 0 {
-		return info
-	}
-	if retStr[0] == '(' && retStr[len(retStr)-1] == ')' && rtFindMatchingClose(retStr, 0, '(', ')') == len(retStr)-1 {
+	if len(retStr) > 0 && retStr[0] == '(' && retStr[len(retStr)-1] == ')' && rtFindMatchingClose(retStr, 0, '(', ')') == len(retStr)-1 {
 		retStr = retStr[1 : len(retStr)-1]
 	}
-	if len(retStr) == 0 {
+	info.retStr = retStr
+
+	if ft := rtLookupTypelinkByName(s, abiKindFunc); ft != nil {
+		ftyp := (*rtABIFuncType)(unsafe.Pointer(ft))
+		info.ftyp = ftyp
+		info.retKnown = true
+		if isMethod {
+			info.argIntWords = 1
+		}
+		base := rtReflectFuncParamBase(ftyp)
+		numIn := int(ftyp.inCount)
+		numOut := int(ftyp.outCount & ((1 << 15) - 1))
+		for i := 0; i < numIn; i++ {
+			ai, af, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
+			info.argIntWords += ai
+			info.argFloatWords += af
+		}
+		var maxAlign uintptr = 1
+		for i := 0; i < numOut; i++ {
+			ri, rf, sz, al := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
+			if al > maxAlign {
+				maxAlign = al
+			}
+			info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, al) + sz
+			info.retIntWords += ri
+			info.retFloatWords += rf
+		}
+		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
 		return info
 	}
-	ri, rf, rb, ok := rtCountTypeList(retStr)
+
+	info.retKnown = true
+	if isMethod {
+		info.argIntWords = 1
+	}
+	if len(info.paramsStr) > 0 {
+		ai, af, _, _ := rtCountTypeList(info.paramsStr)
+		info.argIntWords += ai
+		info.argFloatWords += af
+	}
+	if len(info.retStr) == 0 {
+		return info
+	}
+	ri, rf, rb, ok := rtCountTypeList(info.retStr)
 	info.retIntWords = ri
 	info.retFloatWords = rf
 	info.retTotalBytes = rb
@@ -199,6 +402,7 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 func rtCountTypeList(list string) (intWords, floatWords int, totalBytes uintptr, known bool) {
 	known = true
 	ws := unsafe.Sizeof(uintptr(0))
+	var maxAlign uintptr = 1
 	start := 0
 	depthParen, depthBrack, depthBrace := 0, 0, 0
 	for i := 0; i <= len(list); i++ {
@@ -229,61 +433,62 @@ func rtCountTypeList(list string) (intWords, floatWords int, totalBytes uintptr,
 		if rtStrHasPrefix(tok, "...") {
 			tok = "[]" + tok[3:]
 		}
-		iw, fw, sz, align, ok := rtEstimateType(tok, ws)
+		iw, fw, sz, align, _, ok := rtReflectEstimateToken(tok, ws)
 		if !ok {
 			known = false
 		}
-		if align > 1 {
-			totalBytes = (totalBytes + align - 1) &^ (align - 1)
+		if align > maxAlign {
+			maxAlign = align
 		}
-		totalBytes += sz
+		totalBytes = rtReflectAlignUp(totalBytes, align) + sz
 		intWords += iw
 		floatWords += fw
 	}
+	totalBytes = rtReflectAlignUp(totalBytes, maxAlign)
 	return intWords, floatWords, totalBytes, known
 }
 
-func rtEstimateType(tok string, ws uintptr) (intWords, floatWords int, size, align uintptr, known bool) {
+func rtReflectEstimateToken(tok string, ws uintptr) (intWords, floatWords int, size, align uintptr, canReg, known bool) {
 	if len(tok) == 0 {
-		return 0, 0, 0, 1, false
+		return 0, 0, 0, 1, true, false
 	}
 	switch tok {
 	case "bool", "int8", "uint8", "byte":
-		return 1, 0, 1, 1, true
+		return 1, 0, 1, 1, true, true
 	case "int16", "uint16":
-		return 1, 0, 2, 2, true
+		return 1, 0, 2, 2, true, true
 	case "int32", "uint32", "rune":
-		return 1, 0, 4, 4, true
+		return 1, 0, 4, 4, true, true
 	case "int64", "uint64":
 		if ws == 4 {
-			return 2, 0, 8, 4, true
+			return 2, 0, 8, 4, true, true
 		}
-		return 1, 0, 8, 8, true
+		return 1, 0, 8, 8, true, true
 	case "int", "uint", "uintptr", "unsafe.Pointer", "unsafe_ptr":
-		return 1, 0, ws, ws, true
+		return 1, 0, ws, ws, true, true
 	case "float32":
-		return 0, 1, 4, 4, true
+		return 0, 1, 4, 4, uintptr(abi.EffectiveFloatRegSize) >= 4, true
 	case "float64":
-		return 0, 1, 8, 8, true
+		return 0, 1, 8, 8, uintptr(abi.EffectiveFloatRegSize) >= 8, true
 	case "complex64":
-		return 0, 2, 8, 4, true
+		return 0, 2, 8, 4, uintptr(abi.EffectiveFloatRegSize) >= 4, true
 	case "complex128":
-		return 0, 2, 16, 8, true
+		return 0, 2, 16, 8, uintptr(abi.EffectiveFloatRegSize) >= 8, true
 	case "string", "error", `N("error")`, "any", "interface {}", "interface{}":
-		return 2, 0, 2 * ws, ws, true
+		return 2, 0, 2 * ws, ws, true, true
 	case "struct {}", "struct{}":
-		return 0, 0, 0, 1, true
+		return 0, 0, 0, 1, true, true
 	}
 	if tok[0] == '*' || rtStrHasPrefix(tok, "map[") || rtStrHasPrefix(tok, "func(") ||
 		rtStrHasPrefix(tok, "chan ") || rtStrHasPrefix(tok, "chan(") ||
 		rtStrHasPrefix(tok, "<-chan ") || rtStrHasPrefix(tok, "chan<- ") {
-		return 1, 0, ws, ws, true
+		return 1, 0, ws, ws, true, true
 	}
 	if rtStrHasPrefix(tok, "[]") {
-		return 3, 0, 3 * ws, ws, true
+		return 3, 0, 3 * ws, ws, true, true
 	}
 	if rtStrHasPrefix(tok, "interface {") || rtStrHasPrefix(tok, "interface{") {
-		return 2, 0, 2 * ws, ws, true
+		return 2, 0, 2 * ws, ws, true, true
 	}
 	if rtStrHasPrefix(tok, "struct{") || rtStrHasPrefix(tok, "struct {") || rtStrHasPrefix(tok, "hoststruct{") {
 		open := 0
@@ -300,19 +505,24 @@ func rtEstimateType(tok string, ws uintptr) (intWords, floatWords int, size, ali
 			n, ok := rtParseDecimal(tok[1:end])
 			if ok {
 				if n == 0 {
-					return 0, 0, 0, 1, true
+					return 0, 0, 0, 1, true, true
 				}
-				ei, ef, esz, eal, eok := rtEstimateType(rtTrimSpace(tok[end+1:]), ws)
+				ei, ef, esz, eal, eCanReg, eok := rtReflectEstimateToken(rtTrimSpace(tok[end+1:]), ws)
 				if eok {
 					if n == 1 {
-						return ei, ef, esz, eal, true
+						return ei, ef, esz, eal, eCanReg, true
 					}
-					return int(n) * ei, int(n) * ef, uintptr(n) * esz, eal, true
+					return int(n) * ei, int(n) * ef, uintptr(n) * esz, eal, false, true
 				}
 			}
 		}
 	}
-	return 1, 0, ws, ws, false
+	if t := rtLookupTypelinkByName(tok, 0); t != nil {
+		iw, fw, sz, al := rtReflectClassifyABIType(t)
+		var c rtReflectGoCursor
+		return iw, fw, sz, al, c.canRegAssignType(t), true
+	}
+	return 1, 0, ws, ws, true, false
 }
 
 func rtStrHasPrefix(s, p string) bool {
@@ -359,8 +569,9 @@ func rtParseDecimal(s string) (uint64, bool) {
 	return v, true
 }
 
-func rtEstimateStructFields(body string, ws uintptr) (intWords, floatWords int, size, align uintptr, known bool) {
+func rtEstimateStructFields(body string, ws uintptr) (intWords, floatWords int, size, align uintptr, canReg, known bool) {
 	known = true
+	canReg = true
 	align = 1
 	start := 0
 	depthParen, depthBrack, depthBrace := 0, 0, 0
@@ -409,24 +620,22 @@ func rtEstimateStructFields(body string, ws uintptr) (intWords, floatWords int, 
 			known = false
 			continue
 		}
-		iw, fw, fsz, fal, fok := rtEstimateType(ftok, ws)
+		iw, fw, fsz, fal, fCanReg, fok := rtReflectEstimateToken(ftok, ws)
 		if !fok {
 			known = false
+		}
+		if !fCanReg {
+			canReg = false
 		}
 		if fal > align {
 			align = fal
 		}
-		if fal > 1 {
-			size = (size + fal - 1) &^ (fal - 1)
-		}
-		size += fsz
+		size = rtReflectAlignUp(size, fal) + fsz
 		intWords += iw
 		floatWords += fw
 	}
-	if align > 1 {
-		size = (size + align - 1) &^ (align - 1)
-	}
-	return intWords, floatWords, size, align, known
+	size = rtReflectAlignUp(size, align)
+	return intWords, floatWords, size, align, canReg, known
 }
 
 func rtExtractStructFieldType(field string) string {

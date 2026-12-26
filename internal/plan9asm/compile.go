@@ -237,16 +237,25 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
 			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
 		} else {
-			irText, err = p9ir.Translate(parsed, p9ir.Options{
-				TargetTriple:    triple,
-				ResolveSym:      resolveSym,
-				Sigs:            fileSigs,
-				Goarch:          cfg.Target.GOARCH,
-				AnnotateSource:  cfg.AnnotateSource,
-				VolatileGlobals: cfg.VolatileGlobals,
-			})
-			if err != nil {
-				return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+			hasLinuxRawVfork := stripLinuxRawVforkSyscall(cfg.PkgPath, cfg.Target, parsed, resolveSym)
+			if hasLinuxRawVfork {
+				delete(fileSigs, "syscall.rawVforkSyscall")
+			}
+			if len(parsed.Funcs) > 0 || len(parsed.Data) > 0 || len(parsed.Globl) > 0 {
+				irText, err = p9ir.Translate(parsed, p9ir.Options{
+					TargetTriple:    triple,
+					ResolveSym:      resolveSym,
+					Sigs:            fileSigs,
+					Goarch:          cfg.Target.GOARCH,
+					AnnotateSource:  cfg.AnnotateSource,
+					VolatileGlobals: cfg.VolatileGlobals,
+				})
+				if err != nil {
+					return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+				}
+			}
+			if hasLinuxRawVfork {
+				irText = appendLinuxRawVforkSyscallIR(irText, triple, cfg.Target.GOARCH)
 			}
 		}
 		if len(dynTrampolines) > 0 {
