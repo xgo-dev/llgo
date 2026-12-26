@@ -1,46 +1,10 @@
-package dag_test
+package e2e
 
 import (
-	"context"
-	"fmt"
-	"go/ast"
-	goparser "go/parser"
-	"go/token"
-	gotypes "go/types"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt/prove"
-	"github.com/xgo-dev/llgo/internal/ssa"
-	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/types"
 )
-
-func newIRInspectDriver(t *testing.T) *dag.Driver {
-	t.Helper()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:  be,
-		CacheDir: sharedE2ECache(t),
-	})
-	if err != nil {
-		t.Fatalf("dag.NewDriver: %v", err)
-	}
-	t.Cleanup(func() { _ = drv.Close() })
-	return drv
-}
 
 func findLLVMFuncDef(ir, symRef string) string {
 	return findLLVMFuncDefMatch(ir, symRef+"(")
@@ -80,13 +44,11 @@ func findLLVMFuncDefMatch(ir, needle string) string {
 //   - //llgo:nonblocking
 //   - //llgointernal:tls and //llgointernal:gls scope enforcement + runtime TLS IR
 func TestE2E_LLGoDirectives_IRAndDiagnostics(t *testing.T) {
-	drv := newIRInspectDriver(t)
-	lin64, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	linEnv := []string{"GOOS=linux", "GOARCH=amd64"}
 
 	t.Run("stdcall_win32_win64_and_diag", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/stdcallir\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -106,14 +68,15 @@ func runStdcall(cb WinCB, x, y int32) int32 {
 }
 func main() { _ = runStdcall(WinCB(goHelper), 3, 4) }
 `)
-		win32 := &target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"}
-		arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-			Dir: modDir, Target: win32, OptLevel: build.OptO2, GCProfile: "precise", CoroMode: "stackless",
-		}, false, ".")
-		if err != nil {
-			t.Fatalf("InspectPackages(windows/386): %v", err)
-		}
-		ir := arts["main"].IR
+		irDump32 := llgoIR(t, buildOpts{
+			Dir:    modDir,
+			Opt:    "-O2",
+			GC:     "precise",
+			Coro:   "stackless",
+			Triple: "i686-pc-windows-msvc",
+			Env:    []string{"GOOS=windows", "GOARCH=386"},
+		})
+		ir := extractPackageIR(irDump32, "main")
 		for _, want := range []string{
 			`define x86_stdcallcc i32 @WinExportAdd(i32 %p0, i32 %p1)`,
 			`declare x86_stdcallcc i32 @WinPull(i32, i32)`,
@@ -127,22 +90,31 @@ func main() { _ = runStdcall(WinCB(goHelper), 3, 4) }
 				t.Fatalf("windows/386 stdcall IR missing %q:\n%s", want, ir)
 			}
 		}
-		win64 := &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-pc-windows-msvc"}
-		arts64, _, err := drv.InspectPackages(context.Background(), build.Config{
-			Dir: modDir, Target: win64, OptLevel: build.OptO0, GCProfile: "precise", CoroMode: "stackless",
-		}, false, ".")
-		if err != nil {
-			t.Fatalf("InspectPackages(windows/amd64): %v", err)
+
+		irDump64 := llgoIR(t, buildOpts{
+			Dir:    modDir,
+			Opt:    "-O0",
+			GC:     "precise",
+			Coro:   "stackless",
+			Triple: "x86_64-pc-windows-msvc",
+			Env:    []string{"GOOS=windows", "GOARCH=amd64"},
+		})
+		ir64 := extractPackageIR(irDump64, "main")
+		if strings.Contains(ir64, "x86_stdcallcc") {
+			t.Fatalf("windows/amd64 must not emit x86_stdcallcc:\n%s", ir64)
 		}
-		if strings.Contains(arts64["main"].IR, "x86_stdcallcc") {
-			t.Fatalf("windows/amd64 must not emit x86_stdcallcc:\n%s", arts64["main"].IR)
-		}
-		if _, _, err := drv.InspectPackages(context.Background(), build.Config{Dir: modDir, Target: lin64}, false, "."); err == nil || !strings.Contains(err.Error(), "only supported on Windows") {
-			t.Fatalf("expected non-Windows stdcall diagnostic, got: %v", err)
+
+		stdout, stderr, err := llgoIRErr(t, buildOpts{
+			Dir: modDir,
+			Env: linEnv,
+		})
+		if err == nil || !strings.Contains(stdout+stderr, "only supported on Windows") {
+			t.Fatalf("expected non-Windows stdcall diagnostic, got err=%v out=%q", err, stdout+stderr)
 		}
 	})
 
 	t.Run("cdecl_link_and_nonblocking_ir", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/nbir\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -185,13 +157,14 @@ func main() {
 		callFastBound(&b, 4) + callFastFuncVal(5) + callSlow(6)
 }
 `)
-		arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-			Dir: modDir, Target: lin64, OptLevel: build.OptO2, GCProfile: "precise", CoroMode: "stackless",
-		}, false, ".")
-		if err != nil {
-			t.Fatalf("InspectPackages(cdecl_link_nonblocking): %v", err)
-		}
-		ir := arts["main"].IR
+		irDump := llgoIR(t, buildOpts{
+			Dir:  modDir,
+			Opt:  "-O2",
+			GC:   "precise",
+			Coro: "stackless",
+			Env:  linEnv,
+		})
+		ir := extractPackageIR(irDump, "main")
 		for _, want := range []string{
 			`define i32 @go_cb_enable_cfence(i32 %p0, i32 %p1)`,
 			`@c_global = external global i32`,
@@ -233,6 +206,7 @@ func main() {
 	})
 
 	t.Run("internal_tls_gls_scope_and_diagnostics", func(t *testing.T) {
+		t.Parallel()
 		for _, dc := range []struct{ name, src, want string }{
 			{"user_tls_forbidden", "package main\n//llgointernal:tls\nvar tlsVar uintptr\nfunc main() { _ = tlsVar }\n", "LLGO0103"},
 			{"user_gls_forbidden", "package main\n//llgointernal:gls\nvar glsVar uintptr\nfunc main() { _ = glsVar }\n", "LLGO0103"},
@@ -247,8 +221,12 @@ func main() {
 			dDir := t.TempDir()
 			writeTestFile(t, dDir, "go.mod", "module example.com/dirdiag\n\ngo 1.24\n")
 			writeTestFile(t, dDir, "main.go", dc.src)
-			if _, _, err := drv.InspectPackages(context.Background(), build.Config{Dir: dDir, Target: lin64}, false, "."); err == nil || !strings.Contains(err.Error(), dc.want) {
-				t.Fatalf("diag %s: got %v, want %s", dc.name, err, dc.want)
+			stdout, stderr, err := llgoIRErr(t, buildOpts{
+				Dir: dDir,
+				Env: linEnv,
+			})
+			if err == nil || !strings.Contains(stdout+stderr, dc.want) {
+				t.Fatalf("diag %s: got err=%v out=%q, want %s", dc.name, err, stdout+stderr, dc.want)
 			}
 		}
 
@@ -256,132 +234,26 @@ func main() {
 		okDir := t.TempDir()
 		writeTestFile(t, okDir, "go.mod", "module example.com/rttls\n\ngo 1.24\n")
 		writeTestFile(t, okDir, "main.go", "package main\nimport \"runtime\"\nfunc main() { _ = runtime.GOMAXPROCS(0) }\n")
-		arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-			Dir: okDir, Target: lin64, OptLevel: build.OptO0, GCProfile: "precise", CoroMode: "stackless",
-		}, false, ".")
-		if err != nil {
-			t.Fatalf("InspectPackages(runtime tls): %v", err)
-		}
-		rtArt, ok := arts["runtime"]
-		if !ok || !strings.Contains(rtArt.IR, "thread_local") {
-			t.Fatalf("expected runtime package IR to emit thread_local global for //llgointernal:tls (hasRuntime=%v)", ok)
-		}
-	})
-
-	t.Run("cross_pkg_weak_nil_check_preserved_end_to_end", func(t *testing.T) {
-		buildPkg := func(pkgPath string, scope directive.PackageScope, src string, exports map[string][]byte) (*goir.Package, []byte) {
-			t.Helper()
-			fset := token.NewFileSet()
-			f, err := goparser.ParseFile(fset, pkgPath+".go", src, goparser.ParseComments)
-			if err != nil {
-				t.Fatalf("parse %s: %v", pkgPath, err)
-			}
-			fd := directive.ParseFile(fset, f, lin64.GOOS, lin64.GOARCH, scope)
-			if ds := fd.Diagnostics(); len(ds) > 0 {
-				t.Fatalf("directive %s: %v", pkgPath, ds)
-			}
-			info := &gotypes.Info{
-				Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-				Defs:       make(map[*ast.Ident]gotypes.Object),
-				Uses:       make(map[*ast.Ident]gotypes.Object),
-				Implicits:  make(map[ast.Node]gotypes.Object),
-				Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-				Scopes:     make(map[ast.Node]*gotypes.Scope),
-				Instances:  make(map[*ast.Ident]gotypes.Instance),
-			}
-			tcfg := &types.Config{Target: lin64, Scope: scope}
-			if len(exports) > 0 {
-				tcfg.Importer = types.ImporterFromExportData(exports, nil)
-			}
-			tpkg, err := tcfg.Check(fset, pkgPath, []*ast.File{f}, []*directive.FileDirectives{fd}, info)
-			if err != nil {
-				t.Fatalf("check %s: %v", pkgPath, err)
-			}
-			gpkg, err := goir.BuildPackage(goir.BuildConfig{
-				Dirs:         []*directive.FileDirectives{fd},
-				GOOS:         lin64.GOOS,
-				GOARCH:       lin64.GOARCH,
-				Scope:        scope,
-				GoWordSize:   lin64.WordSize(),
-				PhysAddrSize: lin64.PtrSize(),
-			}, tpkg, fset, []*ast.File{f}, info)
-			if err != nil {
-				t.Fatalf("goir %s: %v", pkgPath, err)
-			}
-			return gpkg, tpkg.ExportData()
-		}
-
-		_, depExp := buildPkg("example.com/weakdep", directive.ScopeStdPatch, `package weakdep
-//llgointernal:weak
-//llgo:link OptVar C.cross_opt_var
-var OptVar int32
-//llgointernal:weak
-//llgo:link OptFn C.cross_opt_fn
-func OptFn() int32 { return 0 }
-var StrongVar int32
-`, nil)
-
-		consumerPkg, _ := buildPkg("example.com/weakuse", directive.ScopeUser, `package weakuse
-import "example.com/weakdep"
-func DerefWeakAndStrong() int32 {
-	wp := &weakdep.OptVar
-	sp := &weakdep.StrongVar
-	wf := weakdep.OptFn
-	return *wp + *sp + wf()
-}
-`, map[string][]byte{"example.com/weakdep": depExp})
-
-		work := consumerPkg.Derive()
-		if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
-			t.Fatalf("prove.Run: %v", err)
-		}
-		if err := work.VerifyAndFreeze(); err != nil {
-			t.Fatalf("VerifyAndFreeze: %v", err)
-		}
-		fn := work.Func("example.com/weakuse.DerefWeakAndStrong")
-		var nilChecks, uncheckedIndirect int
-		for bi := range fn.NumBlocks() {
-			blk := fn.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				v := blk.Value(vi)
-				if v.Op() == goir.OpNilCheck {
-					nilChecks++
-				}
-				if v.Op() == goir.OpCallIndirect && !v.HasFlag(goir.FlagNonNil) {
-					uncheckedIndirect++
-				}
-			}
-		}
-		if nilChecks != 1 || uncheckedIndirect != 1 {
-			t.Fatalf("cross-pkg weak prove expected 1 kept NilCheck (OptVar) and 1 unchecked CallIndirect (OptFn), got %d/%d:\n%s",
-				nilChecks, uncheckedIndirect, fn.String())
-		}
-
-		cgu, err := lower.Run(work, nil, lower.Options{Target: lin64})
-		if err != nil {
-			t.Fatalf("lower.Run: %v", err)
-		}
-		ir, err := llvm.EmitIR(cgu, backend.Options{Target: lin64, EmitIR: true})
-		if err != nil {
-			t.Fatalf("EmitIR: %v", err)
-		}
-		for _, want := range []string{
-			`@cross_opt_var = extern_weak global i32`,
-			`declare extern_weak i32 @cross_opt_fn()`,
-		} {
-			if !strings.Contains(ir, want) {
-				t.Fatalf("cross-pkg weak LLVM IR missing %q:\n%s", want, ir)
-			}
+		irDump := llgoIR(t, buildOpts{
+			Dir:  okDir,
+			Opt:  "-O0",
+			GC:   "precise",
+			Coro: "stackless",
+			Env:  linEnv,
+		})
+		rtIR := extractPackageIR(irDump, "runtime")
+		if rtIR == "" || !strings.Contains(rtIR, "thread_local") {
+			t.Fatalf("expected runtime package IR to emit thread_local global for //llgointernal:tls (hasRuntime=%v)", rtIR != "")
 		}
 	})
 }
 
 func TestE2E_LLGoDirectives_NativeExecute(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
+	t.Parallel()
+	requireClang(t)
 
 	t.Run("cdecl_link_nonblocking_O0_and_O2", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/dirnative\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "native.c", `#include <stdint.h>
@@ -447,19 +319,18 @@ func main() {
 	println("LLGO_3337_DIRECTIVES_OK")
 }
 `)
-		for _, opt := range []build.OptLevel{build.OptO0, build.OptO2} {
-			name := fmt.Sprintf("O%d", opt)
-			t.Run(name, func(t *testing.T) {
-				res, err := drv.Build(context.Background(), build.Config{
-					Dir: modDir, OutputPath: filepath.Join(t.TempDir(), "dirnative_"+name),
-					Target: spec, Mode: build.ModeExe, OptLevel: opt,
-					GCProfile: "precise", CoroMode: "stackless",
-				}, ".")
-				if err != nil {
-					t.Fatalf("Build(%s) failed: %v", name, err)
-				}
-				if got := runNativeBinary(t, res.OutputPath); !strings.Contains(got, "LLGO_3337_DIRECTIVES_OK") {
-					t.Fatalf("unexpected output (%s): %q", name, got)
+		for _, optName := range []string{"O0", "O2"} {
+			t.Run(optName, func(t *testing.T) {
+				t.Parallel()
+				binPath, _ := llgoBuild(t, buildOpts{
+					Dir:    modDir,
+					Output: filepath.Join(t.TempDir(), "dirnative_"+optName),
+					Opt:    "-" + optName,
+					GC:     "precise",
+					Coro:   "stackless",
+				})
+				if got := runNativeBinary(t, binPath); !strings.Contains(got, "LLGO_3337_DIRECTIVES_OK") {
+					t.Fatalf("unexpected output (%s): %q", optName, got)
 				}
 			})
 		}

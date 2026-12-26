@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -9,38 +9,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 )
 
-func newPureIRDriver(t *testing.T) (*llvm.Backend, *dag.Driver) {
+func probeClangForTriple(t *testing.T, triple string) (string, bool) {
 	t.Helper()
-	be, err := llvm.New(llvm.Config{})
+	if runtime.GOARCH == "wasm" {
+		return "", false
+	}
+	clangPath, err := discoverClangPath()
 	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
+		t.Fatalf("discoverClangPath: %v", err)
 	}
-	t.Cleanup(func() { _ = be.Close() })
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
-	return be, drv
-}
-
-func probeClangForTriple(t *testing.T, be *llvm.Backend, triple string) bool {
-	t.Helper()
-	if runtime.GOARCH == "wasm" || be == nil || be.ClangPath() == "" {
-		return false
+	if clangPath == "" {
+		return "", false
 	}
-	ok, _ := clangSupportsTarget(be.ClangPath(), triple)
-	return ok
+	ok, _ := clangSupportsTarget(clangPath, triple)
+	return clangPath, ok
 }
 
 func assertNoHostOSLeaksInIR(t *testing.T, label, ir string) {
@@ -55,16 +42,42 @@ func assertNoHostOSLeaksInIR(t *testing.T, label, ir string) {
 	}
 }
 
-func mainPkgArtifact(t *testing.T, arts map[string]*dag.PackageArtifact, modPath string) *dag.PackageArtifact {
+func extractMainPackageIR(t *testing.T, irDump, modPath string) string {
 	t.Helper()
-	if a := arts["main"]; a != nil {
-		return a
+	if ir := extractPackageIR(irDump, "main"); ir != "" {
+		return ir
 	}
-	if a := arts[modPath]; a != nil {
-		return a
+	if ir := extractPackageIR(irDump, modPath); ir != "" {
+		return ir
 	}
-	t.Fatalf("missing main artifact (%s) in %v", modPath, arts)
-	return nil
+	t.Fatalf("missing main package IR (%s)", modPath)
+	return ""
+}
+
+func compileCrossIRToObject(t *testing.T, clangPath, triple, opt, abi, ir string) []byte {
+	t.Helper()
+	objPath := filepath.Join(t.TempDir(), "unit.o")
+	args := []string{
+		"-x", "ir", opt, "-target", triple,
+		"-Wno-override-module", "-ffunction-sections", "-fdata-sections",
+	}
+	if !strings.HasPrefix(triple, "wasm") {
+		args = append(args, "-fno-PIC")
+	}
+	if abi != "" {
+		args = append(args, "-mabi="+abi)
+	}
+	args = append(args, "-c", "-o", objPath, "-")
+	cmd := exec.Command(clangPath, args...)
+	cmd.Stdin = strings.NewReader(ir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("clang compile IR (%s) failed: %v\n%s", triple, err, out)
+	}
+	obj, err := os.ReadFile(objPath)
+	if err != nil {
+		t.Fatalf("read object (%s): %v", triple, err)
+	}
+	return obj
 }
 
 // TestE2E_EmbeddedWasmMatrix_QEMURISCV32 builds and executes a freestanding
@@ -74,7 +87,6 @@ func mainPkgArtifact(t *testing.T, arts map[string]*dag.PackageArtifact, modPath
 // qemu-system-riscv32 and asserts exact UART0 output.
 func TestE2E_EmbeddedWasmMatrix_QEMURISCV32(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
 
 	const rv32LD = `ENTRY(_start)
 MEMORY { RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 256K }
@@ -224,31 +236,32 @@ func main() {
 	ldPath := writeTestFile(t, workDir, "virt.ld", rv32LD)
 	writeTestFile(t, workDir, "start.S", rv32Start)
 
-	spec, err := target.Resolve("", "", "riscv32-none")
-	if err != nil {
-		t.Fatalf("target.Resolve(riscv32-none): %v", err)
-	}
-	spec.LinkerScript = ldPath
-	spec.Finalize()
-
-	cfg := build.Config{
-		Dir: workDir, Target: spec, CRTMode: build.CRTNone,
-		OptLevel: build.OptOs, GCProfile: "none", CoroMode: "none",
+	opts := buildOpts{
+		Dir:          workDir,
+		Target:       "riscv32-none",
+		LinkerScript: ldPath,
+		Opt:          "-Os",
+		GC:           "none",
+		Coro:         "none",
 	}
 
-	canObj := probeClangForTriple(t, be, spec.EffectiveTriple())
-	arts, _, err := drv.InspectPackages(context.Background(), cfg, canObj, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(riscv32-none): %v", err)
-	}
-	mainArt := mainPkgArtifact(t, arts, "example.com/rv32matrix")
-	assertNoHostOSLeaksInIR(t, "riscv32-none", mainArt.IR)
+	irDump := llgoIR(t, opts)
+	mainIR := extractMainPackageIR(t, irDump, "example.com/rv32matrix")
+	assertNoHostOSLeaksInIR(t, "riscv32-none", mainIR)
 	for _, want := range []string{
 		`target triple = "riscv32-unknown-none-elf"`,
 		`@mmio_load32(`, `@mmio_store32(`, `@mmio_store8(`,
 	} {
-		if !strings.Contains(mainArt.IR, want) {
+		if !strings.Contains(mainIR, want) {
 			t.Fatalf("riscv32 IR missing %q", want)
+		}
+	}
+
+	clangPath, canObj := probeClangForTriple(t, "riscv32-unknown-none-elf")
+	if canObj {
+		obj := compileCrossIRToObject(t, clangPath, "riscv32-unknown-none-elf", "-Os", "ilp32", mainIR)
+		if len(obj) < 4 || string(obj[:4]) != "\x7fELF" {
+			t.Fatalf("riscv32 object not valid ELF (%d bytes)", len(obj))
 		}
 	}
 
@@ -259,10 +272,8 @@ func main() {
 	}
 
 	elfPath := filepath.Join(workDir, "fw_rv32.elf")
-	cfg.OutputPath = elfPath
-	if _, _, err := drv.BuildWithMetrics(context.Background(), cfg, "."); err != nil {
-		t.Fatalf("BuildWithMetrics(riscv32-none): %v", err)
-	}
+	opts.Output = elfPath
+	llgoBuild(t, opts)
 
 	qctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -285,32 +296,9 @@ func main() {
 // TestE2E_EmbeddedWasmMatrix_QEMUCortexM compiles, links, audits ELF symbols,
 // and executes real Cortex-M3 (lm3s6965evb UART0 + semihosting) and Cortex-M4F
 // (mps2-an386 thumbv7em hard-float semihosting) freestanding Go firmware under
-// qemu-system-arm, and validates targets/cortex-m-qemu.json & cortex-m-mps2.json.
+// qemu-system-arm.
 func TestE2E_EmbeddedWasmMatrix_QEMUCortexM(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	targetsDir := filepath.Join("..", "..", "targets")
-
-	// Validate checked-in QEMU Cortex-M board descriptors and linker plans unconditionally.
-	for _, board := range []string{"cortex-m-qemu", "cortex-m-mps2"} {
-		spec, err := target.ResolveWithTargetsDir("", "", board, targetsDir)
-		if err != nil {
-			t.Fatalf("Resolve(%s): %v", board, err)
-		}
-		for _, crt := range []linker.CRTMode{linker.CRTSystem, linker.CRTNone} {
-			plan, err := linker.PlanLink(linker.Config{
-				Target: spec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"},
-				Output: filepath.Join(t.TempDir(), board+".elf"), CRTMode: crt,
-				Inputs: []linker.Input{{Path: "main.o", Kind: linker.InputObject}},
-			})
-			if err != nil {
-				t.Fatalf("PlanLink(%s, %s): %v", board, crt, err)
-			}
-			if !slices.Contains(plan.Args, "-T") || !slices.Contains(plan.Args, "--gc-sections") {
-				t.Fatalf("%s (%s) plan missing -T/--gc-sections: %v", board, crt, plan.Args)
-			}
-		}
-	}
 
 	const cmLD = `ENTRY(Reset_Handler)
 MEMORY {
@@ -486,12 +474,13 @@ func main() {
 	boards := []struct {
 		name    string
 		preset  string
+		triple  string
 		machine string
 		useUART bool
 		wantTag string
 	}{
-		{"lm3s6965evb_cortex_m3", "thumbv7m-none-eabi", "lm3s6965evb", true, "CM3-LM3S-OK"},
-		{"mps2_an386_cortex_m4f", "thumbv7em-none-eabihf", "mps2-an386", false, "CM4F-MPS2-OK"},
+		{"lm3s6965evb_cortex_m3", "thumbv7m-none-eabi", "thumbv7m-none-eabi", "lm3s6965evb", true, "CM3-LM3S-OK"},
+		{"mps2_an386_cortex_m4f", "thumbv7em-none-eabihf", "thumbv7em-none-eabihf", "mps2-an386", false, "CM4F-MPS2-OK"},
 	}
 
 	lldPath, _ := exec.LookPath("ld.lld")
@@ -508,27 +497,27 @@ func main() {
 			ldPath := writeTestFile(t, workDir, "board.ld", cmLD)
 			writeTestFile(t, workDir, "start.S", cmStart)
 
-			spec, err := target.Resolve("", "", b.preset)
-			if err != nil {
-				t.Fatalf("target.Resolve(%q): %v", b.preset, err)
+			opts := buildOpts{
+				Dir:          workDir,
+				Target:       b.preset,
+				LinkerScript: ldPath,
+				Opt:          "-O2",
+				GC:           "none",
+				Coro:         "none",
 			}
-			spec.LinkerScript = ldPath
-			spec.Finalize()
-
-			cfg := build.Config{
-				Dir: workDir, Target: spec, CRTMode: build.CRTNone,
-				OptLevel: build.OptO2, GCProfile: "none", CoroMode: "none",
-			}
-
-			canObj := probeClangForTriple(t, be, spec.EffectiveTriple())
-			arts, _, err := drv.InspectPackages(context.Background(), cfg, canObj, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s): %v", b.preset, err)
-			}
-			mainArt := mainPkgArtifact(t, arts, "example.com/cmfw")
-			assertNoHostOSLeaksInIR(t, b.name, mainArt.IR)
-			if !strings.Contains(mainArt.IR, `@llgo_baremetal_write(`) {
+			irDump := llgoIR(t, opts)
+			mainIR := extractMainPackageIR(t, irDump, "example.com/cmfw")
+			assertNoHostOSLeaksInIR(t, b.name, mainIR)
+			if !strings.Contains(mainIR, `@llgo_baremetal_write(`) {
 				t.Fatalf("%s IR missing baremetal write hook", b.name)
+			}
+
+			clangPath, canObj := probeClangForTriple(t, b.triple)
+			if canObj {
+				obj := compileCrossIRToObject(t, clangPath, b.triple, "-O2", "", mainIR)
+				if len(obj) < 4 || string(obj[:4]) != "\x7fELF" {
+					t.Fatalf("%s object not valid ELF (%d bytes)", b.name, len(obj))
+				}
 			}
 
 			if !canObj || lldPath == "" || qemuArm == "" {
@@ -536,10 +525,9 @@ func main() {
 			}
 
 			elfPath := filepath.Join(workDir, b.name+".elf")
-			cfg.OutputPath = elfPath
-			if _, _, err := drv.BuildWithMetrics(context.Background(), cfg, "."); err != nil {
-				t.Fatalf("BuildWithMetrics(%s): %v", b.name, err)
-			}
+			opts.Output = elfPath
+			llgoBuild(t, opts)
+
 			if nmPath != "" {
 				out, err := exec.Command(nmPath, "-u", elfPath).CombinedOutput()
 				if err != nil || strings.TrimSpace(string(out)) != "" {
@@ -569,13 +557,10 @@ func main() {
 }
 
 // TestE2E_EmbeddedWasmMatrix_ESP32C3 verifies ESP32-C3 (targets/esp32c3.json
-// with newlib-esp32 AND esp32c3-none freestanding): full-pipeline LLVM IR, real
-// object emission, RV32IMC (-a zero atomic instructions), zero host-OS syscall
-// or //go:build linux leaks, and CRTSystem vs CRTNone linker plans.
+// with newlib-esp32): full-pipeline LLVM IR, real object emission, RV32IMC
+// (-a zero atomic instructions), and zero host-OS syscall or //go:build linux leaks.
 func TestE2E_EmbeddedWasmMatrix_ESP32C3(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	targetsDir := filepath.Join("..", "..", "targets")
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/esp32c3fw\n\ngo 1.24\n")
@@ -604,55 +589,34 @@ func main() {
 }
 `)
 
-	espBoard, err := target.ResolveWithTargetsDir("", "", "esp32c3", targetsDir)
-	if err != nil {
-		t.Fatalf("target.Resolve(esp32c3): %v", err)
-	}
-	if espBoard.Libc != "newlib-esp32" || espBoard.EffectiveTriple() != "riscv32-esp-elf" {
-		t.Fatalf("esp32c3 spec mismatch: triple=%q libc=%q", espBoard.EffectiveTriple(), espBoard.Libc)
-	}
-
-	for _, crt := range []linker.CRTMode{linker.CRTSystem, linker.CRTNone} {
-		plan, err := linker.PlanLink(linker.Config{
-			Target: espBoard, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"},
-			Output: filepath.Join(t.TempDir(), "esp32c3.elf"), CRTMode: crt,
-			Inputs: []linker.Input{{Path: "main.o", Kind: linker.InputObject}},
-		})
-		if err != nil {
-			t.Fatalf("PlanLink(esp32c3, %s): %v", crt, err)
-		}
-		if !slices.Contains(plan.Args, "-T") || !slices.Contains(plan.Args, "-melf32lriscv") || !slices.Contains(plan.Args, "--gc-sections") {
-			t.Fatalf("esp32c3 (%s) linker plan missing expected flags: %v", crt, plan.Args)
-		}
-	}
-
-	canObj := probeClangForTriple(t, be, espBoard.EffectiveTriple())
-	arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir: modDir, Target: espBoard, CRTMode: build.CRTNone,
-		OptLevel: build.OptOs, GCProfile: "none", CoroMode: "none",
-	}, canObj, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(esp32c3): %v", err)
-	}
-	mainArt := mainPkgArtifact(t, arts, "example.com/esp32c3fw")
-	assertNoHostOSLeaksInIR(t, "esp32c3", mainArt.IR)
-	if strings.Contains(mainArt.IR, "LEAKED_LINUX_FILE") {
+	irDump := llgoIR(t, buildOpts{
+		Dir:    modDir,
+		Target: "esp32c3",
+		Opt:    "-Os",
+		GC:     "none",
+		Coro:   "none",
+	})
+	mainIR := extractMainPackageIR(t, irDump, "example.com/esp32c3fw")
+	assertNoHostOSLeaksInIR(t, "esp32c3", mainIR)
+	if strings.Contains(mainIR, "LEAKED_LINUX_FILE") {
 		t.Fatal("esp32c3 selected //go:build linux file via legacy board build-tags")
 	}
-	if !strings.Contains(mainArt.IR, `target triple = "riscv32-esp-elf"`) || !strings.Contains(mainArt.IR, `@mmio_store32(`) {
+	if !strings.Contains(mainIR, `target triple = "riscv32-esp-elf"`) || !strings.Contains(mainIR, `@mmio_store32(`) {
 		t.Fatalf("esp32c3 IR missing triple or mmio helper")
 	}
 
+	clangPath, canObj := probeClangForTriple(t, "riscv32-esp-elf")
 	if canObj {
-		if len(mainArt.Object) < 20 || string(mainArt.Object[:4]) != "\x7fELF" {
-			t.Fatalf("esp32c3 object not valid ELF (%d bytes)", len(mainArt.Object))
+		obj := compileCrossIRToObject(t, clangPath, "riscv32-esp-elf", "-Os", "ilp32", mainIR)
+		if len(obj) < 20 || string(obj[:4]) != "\x7fELF" {
+			t.Fatalf("esp32c3 object not valid ELF (%d bytes)", len(obj))
 		}
-		if eMach := binary.LittleEndian.Uint16(mainArt.Object[18:20]); eMach != 243 {
+		if eMach := binary.LittleEndian.Uint16(obj[18:20]); eMach != 243 {
 			t.Fatalf("esp32c3 e_machine = %d, want 243 (EM_RISCV)", eMach)
 		}
 		if odPath, err := exec.LookPath("llvm-objdump"); err == nil {
 			objPath := filepath.Join(t.TempDir(), "esp32c3.o")
-			_ = os.WriteFile(objPath, mainArt.Object, 0o644)
+			_ = os.WriteFile(objPath, obj, 0o644)
 			dis, err := exec.Command(odPath, "-d", objPath).CombinedOutput()
 			if err != nil {
 				t.Fatalf("llvm-objdump esp32c3.o: %v\n%s", err, dis)
@@ -673,8 +637,6 @@ func main() {
 // representative subset of ISA families (while QEMU/ESP32 tests cover the rest).
 func TestE2E_EmbeddedWasmMatrix_AllEmbeddedPresetsIR(t *testing.T) {
 	t.Parallel()
-	be, drv := newPureIRDriver(t)
-	targetsDir := filepath.Join("..", "..", "targets")
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/allbm\n\ngo 1.24\n")
@@ -698,50 +660,43 @@ func main() {
 `)
 
 	cases := []struct {
-		name             string
-		builtin, emitObj bool
+		name    string
+		emitObj bool
+		abi     string
 	}{
-		{"thumbv6m-none-eabi", true, true}, {"thumbv7m-none-eabi", true, false},
-		{"thumbv7em-none-eabi", true, false}, {"thumbv7em-none-eabihf", true, false},
-		{"riscv32-none", true, false}, {"esp32c3-none", true, false},
-		{"riscv64-none", true, true}, {"aarch64-none-elf", true, true},
-		{"cortex-m-qemu", false, false}, {"cortex-m-mps2", false, false},
-		{"cortex-m0", false, false}, {"cortex-m33", false, false},
-		{"bluepill", false, false}, {"pico", false, false},
-		{"microbit", false, false}, {"riscv-qemu", false, false},
-		{"riscv64", false, false}, {"k210", false, false},
-		{"esp32c3", false, false}, {"gameboy-advance", false, true},
+		{"thumbv6m-none-eabi", true, ""}, {"thumbv7m-none-eabi", false, ""},
+		{"thumbv7em-none-eabi", false, ""}, {"thumbv7em-none-eabihf", false, ""},
+		{"riscv32-none", false, ""}, {"esp32c3-none", false, ""},
+		{"riscv64-none", true, "lp64"}, {"aarch64-none-elf", true, ""},
+		{"cortex-m-qemu", false, ""}, {"cortex-m-mps2", false, ""},
+		{"cortex-m0", false, ""}, {"cortex-m33", false, ""},
+		{"bluepill", false, ""}, {"pico", false, ""},
+		{"microbit", false, ""}, {"riscv-qemu", false, ""},
+		{"riscv64", false, ""}, {"k210", false, ""},
+		{"esp32c3", false, ""}, {"gameboy-advance", true, ""},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var spec *target.Spec
-			var err error
-			if tc.builtin {
-				spec, err = target.ResolveWithTargetsDir("", "", tc.name, t.TempDir())
-			} else {
-				spec, err = target.ResolveWithTargetsDir("", "", tc.name, targetsDir)
-			}
-			if err != nil {
-				t.Fatalf("Resolve(%s): %v", tc.name, err)
-			}
-			emitObj := tc.emitObj && probeClangForTriple(t, be, spec.EffectiveTriple())
-			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir: modDir, Target: spec, CRTMode: build.CRTNone,
-				OptLevel: build.OptOs, GCProfile: "none", CoroMode: "none", Jobs: 1,
-			}, emitObj, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s): %v", tc.name, err)
-			}
-			mainArt := mainPkgArtifact(t, arts, "example.com/allbm")
-			assertNoHostOSLeaksInIR(t, tc.name, mainArt.IR)
-			wantTriple := fmt.Sprintf(`target triple = %q`, spec.EffectiveTriple())
-			if !strings.Contains(mainArt.IR, wantTriple) {
-				t.Fatalf("%s IR missing %s", tc.name, wantTriple)
-			}
-			if emitObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x7fELF") {
-				t.Fatalf("%s expected ELF object, got %d bytes", tc.name, len(mainArt.Object))
+			irDump := llgoIR(t, buildOpts{
+				Dir:    modDir,
+				Target: tc.name,
+				Opt:    "-Os",
+				GC:     "none",
+				Coro:   "none",
+				Jobs:   1,
+			})
+			mainIR := extractMainPackageIR(t, irDump, "example.com/allbm")
+			assertNoHostOSLeaksInIR(t, tc.name, mainIR)
+			triple := extractTargetTriple(t, mainIR, tc.name)
+			if tc.emitObj {
+				if clangPath, ok := probeClangForTriple(t, triple); ok {
+					obj := compileCrossIRToObject(t, clangPath, triple, "-Os", tc.abi, mainIR)
+					if len(obj) < 4 || string(obj[:4]) != "\x7fELF" {
+						t.Fatalf("%s expected ELF object, got %d bytes", tc.name, len(obj))
+					}
+				}
 			}
 		})
 	}

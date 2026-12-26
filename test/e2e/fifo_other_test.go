@@ -1,6 +1,6 @@
 //go:build !unix
 
-package dag_test
+package e2e
 
 import "errors"
 

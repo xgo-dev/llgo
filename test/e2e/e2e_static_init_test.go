@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"context"
@@ -6,31 +6,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/ssa"
-	"github.com/xgo-dev/llgo/target"
 )
 
 func TestE2E_StaticCompositeGlobalsUnicodeAndGCMutation(t *testing.T) {
 	t.Parallel()
-	spec, err := target.Resolve("", "", "")
-	if err != nil {
-		t.Skipf("host target resolve failed: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil || be.ClangPath() == "" {
-		if be != nil {
-			_ = be.Close()
-		}
-		t.Skipf("clang/LLVM unavailable: %v", err)
-	}
+	requireClangAnyHost(t)
 
 	modDir := t.TempDir()
-	cacheDir := sharedE2ECache(t)
 	outBin := filepath.Join(t.TempDir(), "static-init-app")
 	if runtime.GOOS == "windows" {
 		outBin += ".exe"
@@ -152,45 +134,29 @@ func main() {
 	writeTestFile(t, modDir, "go.mod", "module example.com/staticinit\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", src)
 
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:   be,
-		CacheDir:  cacheDir,
-		ClangPath: be.ClangPath(),
+	irDump := llgoIR(t, buildOpts{
+		Dir:      modDir,
+		Opt:      "-O2",
+		Patterns: []string{"unicode"},
 	})
-	if err != nil {
-		_ = be.Close()
-		t.Fatalf("NewDriver failed: %v", err)
+	uniIR := extractPackageIR(irDump, "unicode")
+	if uniIR == "" {
+		t.Fatalf("missing unicode package IR:\n%s", irDump)
 	}
-	defer drv.Close()
-
-	cfg := build.Config{
-		Dir:        modDir,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		OutputPath: outBin,
-	}
-
-	inspected, _, err := drv.InspectPackages(context.Background(), cfg, false, "unicode")
-	if err != nil {
-		t.Fatalf("InspectPackages(unicode): %v", err)
-	}
-	uniPkg := inspected["unicode"]
-	if uniPkg == nil || uniPkg.CGU == nil {
-		t.Fatal("missing inspected unicode CGU")
-	}
-	if initFn := uniPkg.CGU.Func("unicode.init"); initFn != nil && initFn.NumBlocks() > 0 {
-		for vi := range initFn.NumValues() {
-			v := initFn.Value(ssa.ValueID(vi))
-			if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcAlloc" || v.AuxSym == "runtime.gcAllocNoScan") {
-				t.Fatalf("unicode.init unexpectedly calls %s after static composite init lowering", v.AuxSym)
+	if initBody := findLLVMFuncDef(uniIR, `@"unicode.init"`); initBody != "" {
+		for _, allocSym := range []string{"runtime.gcAlloc", "runtime.gcAllocNoScan"} {
+			if strings.Contains(initBody, allocSym) {
+				t.Fatalf("unicode.init unexpectedly calls %s after static composite init lowering:\n%s", allocSym, initBody)
 			}
 		}
 	}
 
-	if _, err := drv.Build(context.Background(), cfg, "."); err != nil {
-		t.Fatalf("Build failed: %v", err)
-	}
-	out, err := runBuiltBinaryCombinedOutput(context.Background(), outBin)
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: outBin,
+		Opt:    "-O2",
+	})
+	out, err := runBuiltBinaryCombinedOutput(context.Background(), binPath)
 	if err != nil {
 		t.Fatalf("run binary failed: %v\n%s", err, out)
 	}
@@ -218,9 +184,10 @@ func deadHelper() uint64 {
 	return 99
 }
 `)
-	writeTestFile(t, modDir, "asmdep/asmdep_amd64.s", `TEXT ·Entry(SB), 4, $0-8
-	JMP ·goTarget(SB)
-`)
+	const midDot = "\u00b7"
+	writeTestFile(t, modDir, "asmdep/asmdep_amd64.s", strings.ReplaceAll(`TEXT MIDDOTEntry(SB), 4, $0-8
+	JMP MIDDOTgoTarget(SB)
+`, "MIDDOT", midDot))
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
@@ -252,54 +219,32 @@ func main() {
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
-			spec, err := target.Resolve(tc.goos, tc.goarch, "")
-			if err != nil {
-				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
-			}
-			be, err := llvm.New(llvm.Config{})
-			if err != nil {
-				t.Skipf("LLVM backend unavailable: %v", err)
-			}
-			drv, err := dag.NewDriver(dag.DriverConfig{
-				Backend:  be,
-				CacheDir: sharedE2ECache(t),
+			irDump := llgoIR(t, buildOpts{
+				Dir: modDir,
+				Opt: "-O2",
+				Env: []string{"GOOS=" + tc.goos, "GOARCH=" + tc.goarch},
 			})
-			if err != nil {
-				_ = be.Close()
-				t.Fatalf("NewDriver: %v", err)
-			}
-			defer drv.Close()
-
-			inspected, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir:      modDir,
-				Target:   spec,
-				OptLevel: build.OptO2,
-			}, false, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(.): %v", err)
-			}
 
 			// 1. Self-contained local .s -> Go reference check (independent of GOROOT layout).
-			asmPkg := inspected["example.com/asmref/asmdep"]
-			if asmPkg == nil || asmPkg.CGU == nil {
-				t.Fatal("missing inspected example.com/asmref/asmdep CGU")
+			asmIR := extractPackageIR(irDump, "example.com/asmref/asmdep")
+			if asmIR == "" {
+				t.Fatalf("%s/%s: missing example.com/asmref/asmdep IR", tc.goos, tc.goarch)
 			}
-			if fn := asmPkg.CGU.Func("example.com/asmref/asmdep.goTarget"); fn == nil || fn.NumBlocks() == 0 {
+			if findLLVMFuncDef(asmIR, `@"example.com/asmref/asmdep.goTarget"`) == "" {
 				t.Fatalf("%s/%s: goTarget was pruned despite asmdep_amd64.s JMP reference", tc.goos, tc.goarch)
 			}
-			if fn := asmPkg.CGU.Func("example.com/asmref/asmdep.deadHelper"); fn != nil && fn.NumBlocks() > 0 {
+			if findLLVMFuncDef(asmIR, `@"example.com/asmref/asmdep.deadHelper"`) != "" {
 				t.Fatalf("%s/%s: unreferenced deadHelper should remain pruned", tc.goos, tc.goarch)
 			}
 
 			// 2. Real GOROOT internal/runtime/atomic check.
-			pkg := inspected["internal/runtime/atomic"]
-			if pkg == nil || pkg.CGU == nil {
-				t.Fatal("missing inspected internal/runtime/atomic CGU")
+			atomicIR := extractPackageIR(irDump, "internal/runtime/atomic")
+			if atomicIR == "" {
+				t.Fatalf("%s/%s: missing internal/runtime/atomic IR", tc.goos, tc.goarch)
 			}
 			for _, sym := range []string{"internal/runtime/atomic.Load64", "internal/runtime/atomic.Load"} {
-				fn := pkg.CGU.Func(sym)
-				if fn == nil || fn.NumBlocks() == 0 {
-					t.Fatalf("%s/%s: %s was pruned from internal/runtime/atomic CGU despite atomic_amd64.s tail-jumps", tc.goos, tc.goarch, sym)
+				if findLLVMFuncDef(atomicIR, `@"`+sym+`"`) == "" {
+					t.Fatalf("%s/%s: %s was pruned from internal/runtime/atomic despite atomic_amd64.s tail-jumps", tc.goos, tc.goarch, sym)
 				}
 			}
 		})

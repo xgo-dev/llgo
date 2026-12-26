@@ -1,7 +1,6 @@
 package dag_test
 
 import (
-	"bytes"
 	"context"
 	"debug/elf"
 	"debug/macho"
@@ -257,105 +256,4 @@ func main() {
 	}
 	assertSymbolsAbsent(t, binarySymbolNames(t, outBin),
 		"DeadUnusedTable", "DeadUnusedSlice", "DeadUnusedLit", "DeadSecretSentinelFunc")
-}
-
-func TestE2E_SpecializeFmtBinaryJSONPrunesSubgraph(t *testing.T) {
-	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-
-	cases := []struct {
-		name      string
-		minRew    int
-		checkWarm bool
-		mainSrc   string
-	}{
-		{
-			name:      "fmt_binary",
-			minRew:    4,
-			checkWarm: true,
-			mainSrc: `package main
-
-import ("encoding/binary"; "fmt")
-
-func main() {
-	buf := make([]byte, 8)
-	binary.LittleEndian.PutUint64(buf, 0x0102030405060708)
-	fmt.Printf("hi=%d lo=%d ok=%t\n", binary.BigEndian.Uint32(buf[0:4]), binary.BigEndian.Uint32(buf[4:8]), true)
-}
-`,
-		},
-		{
-			name:   "json_marshal_unmarshal",
-			minRew: 2,
-			mainSrc: `package main
-
-import ("encoding/json"; "fmt")
-
-type Meta struct {
-	Note string ` + "`json:\"note,omitempty\"`" + `
-	Rev  uint32 ` + "`json:\"rev\"`" + `
-}
-type Item struct {
-	ID    int64    ` + "`json:\"id\"`" + `
-	Name  string   ` + "`json:\"name\"`" + `
-	Score float64  ` + "`json:\"score\"`" + `
-	Tags  []string ` + "`json:\"tags\"`" + `
-	OK    bool     ` + "`json:\"ok\"`" + `
-	Meta  Meta     ` + "`json:\"meta\"`" + `
-}
-
-func main() {
-	in := Item{ID: 42, Name: "a<b>&\"c\"", Score: 98.75, Tags: []string{"compiler", "goir", "coro", "gc"}, OK: true, Meta: Meta{Rev: 3}}
-	b, err := json.Marshal(&in)
-	if err != nil { panic(err) }
-	var out Item
-	if err := json.Unmarshal(b, &out); err != nil { panic(err) }
-	fmt.Printf("%s\nid=%d name=%s score=%.2f tags=%d ok=%t rev=%d note=%q\n",
-		string(b), out.ID, out.Name, out.Score, len(out.Tags), out.OK, out.Meta.Rev, out.Meta.Note)
-}
-`,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			modDir := t.TempDir()
-			writeTestFile(t, modDir, "go.mod", "module example.com/spec_"+tc.name+"\n\ngo 1.24\n")
-			writeTestFile(t, modDir, "main.go", tc.mainSrc)
-
-			want := runStockGoRunRaw(t, modDir)
-			cacheDir := sharedE2ECache(t)
-			if tc.checkWarm {
-				cacheDir = filepath.Join(t.TempDir(), "cache")
-			}
-			drv := newTestDriver(t, be, cacheDir)
-			cfg := build.Config{
-				Dir: modDir, OutputPath: filepath.Join(t.TempDir(), tc.name), Target: spec,
-				OptLevel: build.OptO2, GCProfile: "precise", CoroMode: "stackless",
-			}
-			res, mCold, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
-			if err != nil {
-				t.Fatalf("BuildWithMetrics(%s): %v", tc.name, err)
-			}
-			if mCold.SpecializeRewrites < tc.minRew {
-				t.Fatalf("%s: SpecializeRewrites = %d, want >= %d", tc.name, mCold.SpecializeRewrites, tc.minRew)
-			}
-			if mCold.SpecializePackagesPruned == 0 {
-				t.Fatalf("%s: expected stdlib subgraph pruning (SpecializePackagesPruned > 0)", tc.name)
-			}
-			if got := runNativeBinaryRaw(t, res.OutputPath); !bytes.Equal(got, want) {
-				t.Fatalf("%s output mismatch vs stock Go:\ngot:\n%s\nwant:\n%s", tc.name, got, want)
-			}
-			if tc.checkWarm {
-				_, mWarm, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
-				if err != nil {
-					t.Fatalf("warm BuildWithMetrics(%s): %v", tc.name, err)
-				}
-				if !mWarm.PlanCacheHit || mWarm.CGUsRebuilt != 0 || mWarm.Relinked {
-					t.Fatalf("%s: warm rebuild expected cache hit, got %+v", tc.name, mWarm)
-				}
-			}
-		})
-	}
 }

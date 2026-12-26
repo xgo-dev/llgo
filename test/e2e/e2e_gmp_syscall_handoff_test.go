@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -11,9 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/testrun"
 )
 
 func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byte {
@@ -29,7 +26,7 @@ func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byt
 	}
 	env = append(env, extraEnv...)
 	var stdout, stderr bytes.Buffer
-	err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+	err := runWithETXTBSYRetry(ctx, func() error {
 		stdout.Reset()
 		stderr.Reset()
 		cmd := exec.CommandContext(ctx, binPath)
@@ -59,8 +56,7 @@ func TestE2E_GMP_ExecStdinPipeConcurrency(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX cat subprocess test")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/execstdin\n\ngo 1.24\n")
@@ -114,17 +110,13 @@ func main() {
 }
 `)
 
-	binPath := filepath.Join(t.TempDir(), "execstdin")
-	if _, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("llgo build execstdin: %v", err)
-	}
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "execstdin"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
@@ -146,8 +138,7 @@ func TestE2E_GMP_BlockingCSleepNoStarvation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX C usleep test")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/csleephandoff\n\ngo 1.24\n")
@@ -228,17 +219,13 @@ func main() {
 }
 `)
 
-	binPath := filepath.Join(t.TempDir(), "csleephandoff")
-	if _, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("llgo build csleephandoff: %v", err)
-	}
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "csleephandoff"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 
 	out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, "GOMAXPROCS=2")))
 	if !strings.HasPrefix(out, "PASS csleep_handoff ") {
@@ -260,8 +247,7 @@ func TestE2E_GMP_LockOSThreadAndGOMAXPROCSChurn(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX thread ID / pipe test")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/lockthread\n\ngo 1.24\n")
@@ -434,17 +420,13 @@ func main() {
 }
 `)
 
-	binPath := filepath.Join(t.TempDir(), "lockthread")
-	if _, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("llgo build lockthread: %v", err)
-	}
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "lockthread"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
@@ -462,8 +444,8 @@ func TestE2E_GMP_MainGPingPongAndSingleM(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skipf("GMP mainG ping-pong E2E runs on darwin/linux, got %s", runtime.GOOS)
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
+
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/maingpingpong\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -520,17 +502,13 @@ func main() {
 }
 `)
 
-	binPath := filepath.Join(t.TempDir(), "maing_pingpong")
-	if _, err := drv.Build(context.Background(), build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		OptLevel:   build.OptO2,
-		GCProfile:  "precise",
-		CoroMode:   "stackless",
-	}, "."); err != nil {
-		t.Fatalf("llgo build maing_pingpong: %v", err)
-	}
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "maing_pingpong"),
+		Opt:    "-O2",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
 
 	// Compute expected checksum: sum(i+2) ^ sum(i+1) for i=0..19999.
 	const n = uint64(20000)
@@ -577,7 +555,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		var out []byte
-		err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+		err := runWithETXTBSYRetry(ctx, func() error {
 			cmd := exec.CommandContext(ctx, binPath)
 			cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "TEST_MAIN_GOEXIT=1")
 			var runErr error

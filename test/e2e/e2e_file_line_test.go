@@ -1,17 +1,39 @@
-package dag_test
+package e2e
 
 import (
-	"context"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/target"
 )
+
+// canonicalWorkDir returns the slash-normalized directory path matching what a
+// child `llgo` subprocess observes from os.Getwd() when invoked with cmd.Dir.
+// On Unix (notably macOS /var -> /private/var), os.Getwd resolves directory
+// symlinks; on Windows, os.Getwd preserves 8.3 short path components such as
+// RUNNER~1 that filepath.EvalSymlinks would expand to long names.
+func canonicalWorkDir(dir string) string {
+	if runtime.GOOS != "windows" {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.ToSlash(resolved)
+		}
+	}
+	return filepath.ToSlash(dir)
+}
+
+func assertNoLocalDirLeak(t *testing.T, label, text, dir string) {
+	t.Helper()
+	raw := filepath.ToSlash(dir)
+	if strings.Contains(text, raw) {
+		t.Fatalf("%s leaked local dir %q:\n%s", label, raw, text)
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		evalSlash := filepath.ToSlash(resolved)
+		if evalSlash != raw && strings.Contains(text, evalSlash) {
+			t.Fatalf("%s leaked resolved local dir %q:\n%s", label, evalSlash, text)
+		}
+	}
+}
 
 const fileLineCPkgSrc = `package c
 
@@ -36,29 +58,12 @@ func Strcmp(a, b *Char) Int
 //   - Cross-package c.SRC_FILE and c.SRC_LINE declarations emit zero globals in pkg c
 //   - Private unnamed_addr NUL-terminated string constants are deduplicated
 //   - //line directives override both file and line
-//   - TrimPath: true rewrites paths to module-relative without leaking temp dir
-//   - Toggling TrimPath on a warm shared cache produces exact untrimmed vs trimmed IR
+//   - -trimpath rewrites paths to module-relative without leaking temp dir
+//   - Toggling -trimpath on a warm shared cache produces exact untrimmed vs trimmed IR
 //   - Negative compile-time diagnostics reject invalid declarations and uses
 func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-
+	t.Parallel()
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:  be,
-		CacheDir: cacheDir,
-	})
-	if err != nil {
-		t.Fatalf("dag.NewDriver: %v", err)
-	}
-
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/flir\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "c/c.go", fileLineCPkgSrc)
@@ -90,42 +95,40 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 
 	writeTestFile(t, modDir, "main.go", mainSrc)
 
+	linEnv := []string{"GOOS=linux", "GOARCH=amd64"}
+
 	// 1. Inspect declaring pkg c directly: must emit zero storage for SRC_FILE/SRC_LINE.
-	cArts, _, err := drv.InspectPackages(context.Background(), build.Config{
+	cDump := llgoIR(t, buildOpts{
 		Dir:      modDir,
-		Target:   spec,
-		OptLevel: build.OptO0,
-	}, false, "./c")
-	if err != nil {
-		t.Fatalf("InspectPackages(./c): %v", err)
+		CacheDir: cacheDir,
+		Opt:      "-O0",
+		Env:      linEnv,
+		Patterns: []string{"./c"},
+	})
+	cIR := extractPackageIR(cDump, "example.com/flir/c")
+	if cIR == "" {
+		t.Fatalf("missing pkg c IR in:\n%s", cDump)
 	}
-	cArt := cArts["example.com/flir/c"]
-	if cArt == nil {
-		t.Fatalf("missing pkg c artifact in %v", cArts)
-	}
-	if strings.Contains(cArt.IR, "SRC_FILE") || strings.Contains(cArt.IR, "SRC_LINE") {
-		t.Fatalf("declaring pkg c IR must emit zero storage for SRC_FILE/SRC_LINE:\n%s", cArt.IR)
+	if strings.Contains(cIR, "SRC_FILE") || strings.Contains(cIR, "SRC_LINE") {
+		t.Fatalf("declaring pkg c IR must emit zero storage for SRC_FILE/SRC_LINE:\n%s", cIR)
 	}
 
 	// 2. Untrimmed IR build of main.
-	artsUntrimmed, _, err := drv.InspectPackages(context.Background(), build.Config{
+	untrimmedDump := llgoIR(t, buildOpts{
 		Dir:      modDir,
-		Target:   spec,
-		OptLevel: build.OptO0,
+		CacheDir: cacheDir,
+		Opt:      "-O0",
 		TrimPath: false,
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(untrimmed): %v", err)
+		Env:      linEnv,
+	})
+	mainUntrimmedIR := extractPackageIR(untrimmedDump, "example.com/flir")
+	if mainUntrimmedIR == "" {
+		mainUntrimmedIR = extractPackageIR(untrimmedDump, "main")
 	}
-	mainArt := artsUntrimmed["example.com/flir"]
-	if mainArt == nil {
-		mainArt = artsUntrimmed["main"]
+	if mainUntrimmedIR == "" {
+		t.Fatalf("missing untrimmed main IR in:\n%s", untrimmedDump)
 	}
-	if mainArt == nil {
-		t.Fatalf("missing main artifact in %v", artsUntrimmed)
-	}
-	mainUntrimmedIR := mainArt.IR
-	normModDir := filepath.ToSlash(modDir)
+	normModDir := canonicalWorkDir(modDir)
 	if !strings.Contains(mainUntrimmedIR, normModDir+"/main.go\\00") {
 		t.Fatalf("untrimmed main IR missing full path %q:\n%s", normModDir+"/main.go\\00", mainUntrimmedIR)
 	}
@@ -144,30 +147,25 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected private unnamed_addr constant in main IR:\n%s", mainUntrimmedIR)
 	}
 
-	// 2. Trimmed IR build on the SAME driver & cache: must switch to module-relative path and never leak modDir.
-	artsTrimmed, _, err := drv.InspectPackages(context.Background(), build.Config{
+	// 3. Trimmed IR build on the SAME cache: must switch to module-relative path and never leak modDir.
+	trimmedDump := llgoIR(t, buildOpts{
 		Dir:      modDir,
-		Target:   spec,
-		OptLevel: build.OptO0,
+		CacheDir: cacheDir,
+		Opt:      "-O0",
 		TrimPath: true,
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(trimmed): %v", err)
+		Env:      linEnv,
+	})
+	mainTrimmedIR := extractPackageIR(trimmedDump, "example.com/flir")
+	if mainTrimmedIR == "" {
+		mainTrimmedIR = extractPackageIR(trimmedDump, "main")
 	}
-	mainTrimArt := artsTrimmed["example.com/flir"]
-	if mainTrimArt == nil {
-		mainTrimArt = artsTrimmed["main"]
+	if mainTrimmedIR == "" {
+		t.Fatalf("missing trimmed main IR in:\n%s", trimmedDump)
 	}
-	if mainTrimArt == nil {
-		t.Fatalf("missing trimmed main artifact in %v", artsTrimmed)
-	}
-	mainTrimmedIR := mainTrimArt.IR
 	if !strings.Contains(mainTrimmedIR, `c"example.com/flir/main.go\00"`) {
 		t.Fatalf("trimmed main IR missing module-relative path:\n%s", mainTrimmedIR)
 	}
-	if strings.Contains(mainTrimmedIR, normModDir) {
-		t.Fatalf("trimmed main IR leaked local modDir %q:\n%s", normModDir, mainTrimmedIR)
-	}
+	assertNoLocalDirLeak(t, "trimmed main IR", mainTrimmedIR, modDir)
 	if !strings.Contains(mainTrimmedIR, `c"example.com/flir/virtual.xgo\00"`) {
 		t.Fatalf("trimmed main IR missing trimmed relative //line override example.com/flir/virtual.xgo:\n%s", mainTrimmedIR)
 	}
@@ -175,7 +173,7 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 		t.Fatalf("trimmed main IR lost absolute //line override %s:\n%s", absOther, mainTrimmedIR)
 	}
 
-	// 3. Negative compile-time diagnostics through the full driver.
+	// 4. Negative compile-time diagnostics through the full compiler CLI.
 	negCases := []struct {
 		name string
 		src  string
@@ -209,19 +207,22 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	}
 	for _, tc := range negCases {
 		t.Run("neg_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			negDir := t.TempDir()
 			writeTestFile(t, negDir, "go.mod", "module example.com/flir\n\ngo 1.24\n")
 			writeTestFile(t, negDir, "c/c.go", fileLineCPkgSrc)
 			writeTestFile(t, negDir, "main.go", tc.src)
-			_, _, ierr := drv.InspectPackages(context.Background(), build.Config{
-				Dir:    negDir,
-				Target: spec,
-			}, false, ".")
-			if ierr == nil {
+			stdout, stderr, err := llgoIRErr(t, buildOpts{
+				Dir:      negDir,
+				CacheDir: cacheDir,
+				Env:      linEnv,
+			})
+			combined := stdout + stderr
+			if err == nil {
 				t.Fatalf("%s: expected compile error containing %q, got nil", tc.name, tc.want)
 			}
-			if !strings.Contains(ierr.Error(), tc.want) {
-				t.Fatalf("%s: error = %q, want substring %q", tc.name, ierr.Error(), tc.want)
+			if !strings.Contains(combined, tc.want) {
+				t.Fatalf("%s: error output = %q, want substring %q", tc.name, combined, tc.want)
 			}
 		})
 	}
@@ -238,8 +239,8 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 //   - //line directive overrides
 //   - -trimpath module-relative paths with zero local temp-dir leakage
 func TestE2E_FileLine_NativeExec(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	t.Parallel()
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/fileline\n\ngo 1.24\n")
@@ -295,30 +296,26 @@ func TestE2E_FileLine_NativeExec(t *testing.T) {
 
 	writeTestFile(t, modDir, "main.go", mainSrc)
 
-	normModDir := filepath.ToSlash(modDir)
+	normModDir := canonicalWorkDir(modDir)
 	for _, tc := range []struct {
 		name     string
-		opt      build.OptLevel
+		opt      string
 		trimPath bool
 	}{
-		{"O0_untrimmed", build.OptO0, false},
-		{"O2_untrimmed", build.OptO2, false},
-		{"O0_trimpath", build.OptO0, true},
-		{"O2_trimpath", build.OptO2, true},
+		{"O0_untrimmed", "-O0", false},
+		{"O2_untrimmed", "-O2", false},
+		{"O0_trimpath", "-O0", true},
+		{"O2_trimpath", "-O2", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			binPath := filepath.Join(t.TempDir(), "fl_"+tc.name)
-			res, err := drv.Build(context.Background(), build.Config{
-				Dir:        modDir,
-				OutputPath: binPath,
-				Target:     spec,
-				OptLevel:   tc.opt,
-				TrimPath:   tc.trimPath,
-			}, ".")
-			if err != nil {
-				t.Fatalf("Build(%s): %v", tc.name, err)
-			}
-			got := runNativeBinary(t, res.OutputPath)
+			t.Parallel()
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:      modDir,
+				Output:   filepath.Join(t.TempDir(), "fl_"+tc.name),
+				Opt:      tc.opt,
+				TrimPath: tc.trimPath,
+			})
+			got := runNativeBinary(t, binPath)
 			lines := strings.Split(got, "\n")
 			if len(lines) != 4 {
 				t.Fatalf("%s: unexpected output (%d lines):\n%s", tc.name, len(lines), got)
@@ -329,9 +326,7 @@ func TestE2E_FileLine_NativeExec(t *testing.T) {
 			if tc.trimPath {
 				wantFileLine = "FILE=example.com/fileline/main.go"
 				wantOverrideRel = "OVERRIDE_REL=example.com/fileline/other.go 100"
-				if strings.Contains(lines[0], normModDir) || strings.Contains(lines[2], normModDir) {
-					t.Fatalf("%s: -trimpath leaked local dir %q in output:\n%s", tc.name, normModDir, got)
-				}
+				assertNoLocalDirLeak(t, tc.name+" -trimpath", lines[0]+"\n"+lines[2], modDir)
 			}
 			if lines[0] != wantFileLine {
 				t.Fatalf("%s: line 0 = %q, want %q", tc.name, lines[0], wantFileLine)

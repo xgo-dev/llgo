@@ -15,16 +15,6 @@ import (
 	"time"
 )
 
-func clangSupportsTarget(clangPath, triple string) (bool, string) {
-	probe := exec.Command(clangPath, "-x", "ir", "-target", triple, "-c", "-o", os.DevNull, "-")
-	probe.Stdin = strings.NewReader(fmt.Sprintf("target triple = %q\ndefine void @f() { ret void }\n", triple))
-	out, err := probe.CombinedOutput()
-	if err != nil {
-		return false, strings.TrimSpace(string(out))
-	}
-	return true, ""
-}
-
 func requireEmbeddedCrossTools(t *testing.T) (clangPath, lldPath string) {
 	t.Helper()
 	clangPath = requireClangAnyHost(t)

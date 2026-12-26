@@ -15,7 +15,6 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
 	env := make([]string, 0, len(os.Environ())+len(extraEnv))
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "GOMAXPROCS=") {
@@ -23,11 +22,18 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 		}
 		env = append(env, kv)
 	}
-	cmd.Env = append(env, extraEnv...)
+	env = append(env, extraEnv...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		cmd.Env = env
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		t.Fatalf("native binary %s (env=%v) failed: %v\nstdout:\n%s\nstderr:\n%s",
 			binPath, extraEnv, err, stdout.String(), stderr.String())
 	}

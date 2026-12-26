@@ -1,11 +1,13 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/dwarf"
 	"debug/elf"
 	"debug/macho"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,10 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/internal/objpcln"
 )
 
 func hasPCLNSection(t *testing.T, binPath string) bool {
@@ -132,15 +130,75 @@ func hasLocalSymbol(t *testing.T, binPath, substr string) bool {
 	return false
 }
 
+// verifyExternalPCLNSidecar checks the documented external .pclntab binary
+// container header, section bounds, O(1) build-ID fingerprint kind, and
+// trailing SHA-256 checksum.
+func verifyExternalPCLNSidecar(t *testing.T, scBytes []byte) {
+	t.Helper()
+	const (
+		headerSize  = 64
+		entrySize   = 24
+		trailerSize = 32
+		fpMachOUUID = 1
+		fpELFBuild  = 2
+	)
+	if len(scBytes) < headerSize+trailerSize {
+		t.Fatalf("external sidecar too small: %d bytes", len(scBytes))
+	}
+	bodyLen := len(scBytes) - trailerSize
+	wantSum := sha256.Sum256(scBytes[:bodyLen])
+	if !bytes.Equal(wantSum[:], scBytes[bodyLen:]) {
+		t.Fatal("external sidecar trailer SHA-256 mismatch")
+	}
+	if gotMagic := string(scBytes[:8]); gotMagic != "LLGOPCLN" {
+		t.Fatalf("external sidecar magic = %q, want LLGOPCLN", gotMagic)
+	}
+	le := binary.LittleEndian
+	if ver := le.Uint32(scBytes[8:12]); ver != 1 {
+		t.Fatalf("external sidecar version = %d, want 1", ver)
+	}
+	flags := le.Uint32(scBytes[12:16])
+	wantFPKind := uint32(fpELFBuild)
+	if runtime.GOOS == "darwin" {
+		wantFPKind = fpMachOUUID
+	}
+	if gotKind := (flags >> 7) & 3; gotKind != wantFPKind {
+		t.Fatalf("external sidecar fingerprint kind = %d, want %d (O(1) build ID)", gotKind, wantFPKind)
+	}
+	var zeroFP [32]byte
+	if bytes.Equal(scBytes[16:48], zeroFP[:]) {
+		t.Fatal("external sidecar has all-zero binary fingerprint")
+	}
+	anchorPC := le.Uint64(scBytes[48:56])
+	entryCount := le.Uint32(scBytes[56:60])
+	payloadBytes := le.Uint32(scBytes[60:64])
+	if anchorPC == 0 || entryCount < 5 {
+		t.Fatalf("unexpected external sidecar anchorPC=%#x entries=%d", anchorPC, entryCount)
+	}
+	wantBody := uint64(headerSize) + uint64(entryCount)*entrySize + uint64(payloadBytes)
+	if wantBody != uint64(bodyLen) {
+		t.Fatalf("external sidecar body size = %d, want %d", bodyLen, wantBody)
+	}
+}
+
+func makeStaleSidecar(scBytes []byte) []byte {
+	stale := bytes.Clone(scBytes)
+	stale[16] ^= 0xff
+	bodyLen := len(stale) - 32
+	sum := sha256.Sum256(stale[:bodyLen])
+	copy(stale[bodyLen:], sum[:])
+	return stale
+}
+
 // TestE2E_PCLNTabModesAndStripFlags verifies all 3 PCLN packaging modes
 // (embedded, external, none) together with Go-compatible -ldflags="-s -w" and
 // -ldflags="-s -w=false" / "-w=false -s" in real native compiled executables.
 func TestE2E_PCLNTabModesAndStripFlags(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	if spec.GOOS != "darwin" && spec.GOOS != "linux" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("PCLN packaging mode E2E requires darwin or linux")
 	}
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/pclnmodes\n\ngo 1.24\n")
@@ -226,15 +284,6 @@ func main() {
 }
 `)
 
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:  be,
-		CacheDir: sharedE2ECache(t),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
-
 	wantFullSym := "h=40 init:15 f0=true:main.inlineLeaf:main.go:25 f1=true:main.inlineMid:main.go:29 panic:sym"
 	wantNoSymPrefix := "h=40 init:fallback:true:0 "
 
@@ -252,12 +301,11 @@ func main() {
 	// 1. Default build: embedded PCLN + DWARF preserved by default.
 	var embeddedBinSize int64
 	t.Run("DefaultEmbeddedWithDWARF", func(t *testing.T) {
-		bin := filepath.Join(t.TempDir(), "app_default")
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2, OutputPath: bin,
-		}, "."); err != nil {
-			t.Fatalf("Build(default): %v", err)
-		}
+		bin, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "app_default"),
+			Opt:    "-O2",
+		})
 		if got := runWithDeadline(t, bin); got != wantFullSym {
 			t.Fatalf("output = %q, want %q", got, wantFullSym)
 		}
@@ -277,13 +325,13 @@ func main() {
 
 	// 2. -ldflags="-s -w" + -pclntab=embedded: DWARF & symtab stripped, symbolization still exact.
 	t.Run("StrippedEmbedded", func(t *testing.T) {
-		bin := filepath.Join(t.TempDir(), "app_strip_emb")
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			LDFlags: []string{"-s -w"}, PCLNMode: build.PCLNEmbedded, OutputPath: bin,
-		}, "."); err != nil {
-			t.Fatalf("Build(-s -w embedded): %v", err)
-		}
+		bin, _ := llgoBuild(t, buildOpts{
+			Dir:        modDir,
+			Output:     filepath.Join(t.TempDir(), "app_strip_emb"),
+			Opt:        "-O2",
+			RawLDFlags: []string{"-s -w"},
+			PCLNTab:    "embedded",
+		})
 		if got := runWithDeadline(t, bin); got != wantFullSym {
 			t.Fatalf("output = %q, want %q", got, wantFullSym)
 		}
@@ -312,13 +360,12 @@ func main() {
 		{"StripSymPreserveDWARF_w_first", "-w=false -s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := filepath.Join(t.TempDir(), "app_"+tc.name)
-			if _, err := drv.Build(context.Background(), build.Config{
-				Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-				LDFlags: []string{tc.flag}, OutputPath: bin,
-			}, "."); err != nil {
-				t.Fatalf("Build(%q): %v", tc.flag, err)
-			}
+			bin, _ := llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     filepath.Join(t.TempDir(), "app_"+tc.name),
+				Opt:        "-O2",
+				RawLDFlags: []string{tc.flag},
+			})
 			if got := runWithDeadline(t, bin); got != wantFullSym {
 				t.Fatalf("output = %q, want %q", got, wantFullSym)
 			}
@@ -337,12 +384,13 @@ func main() {
 		bin := filepath.Join(dir, "app_ext")
 		sidecar := bin + ".pclntab"
 
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			LDFlags: []string{"-s -w"}, PCLNMode: build.PCLNExternal, OutputPath: bin,
-		}, "."); err != nil {
-			t.Fatalf("Build(-s -w external): %v", err)
-		}
+		llgoBuild(t, buildOpts{
+			Dir:        modDir,
+			Output:     bin,
+			Opt:        "-O2",
+			RawLDFlags: []string{"-s -w"},
+			PCLNTab:    "external",
+		})
 		if hasPCLNSection(t, bin) {
 			t.Fatal("external build unexpectedly embedded .llgo_pcln section in binary")
 		}
@@ -350,29 +398,12 @@ func main() {
 			t.Fatal("-s -w external build unexpectedly kept DWARF")
 		}
 
-		// Verify sidecar format & binary fingerprint independently via objpcln.
-		binBytes, err := os.ReadFile(bin)
-		if err != nil {
-			t.Fatal(err)
-		}
+		// Verify sidecar format, O(1) build ID fingerprint kind, and SHA-256 checksum.
 		scBytes, err := os.ReadFile(sidecar)
 		if err != nil {
 			t.Fatalf("missing external sidecar %s: %v", sidecar, err)
 		}
-		hdr, entries, _, err := objpcln.ParseAndVerifyExternalPCLN(scBytes, binBytes)
-		if err != nil {
-			t.Fatalf("ParseAndVerifyExternalPCLN: %v", err)
-		}
-		if hdr.AnchorPC == 0 || len(entries) < 5 {
-			t.Fatalf("unexpected external sidecar header=%+v entries=%d", hdr, len(entries))
-		}
-		wantFPKind := objpcln.ExternalFPELFBuildID
-		if spec.GOOS == "darwin" {
-			wantFPKind = objpcln.ExternalFPMachOUUID
-		}
-		if gotKind := objpcln.ExternalFingerprintKind(hdr.Flags); gotKind != wantFPKind {
-			t.Fatalf("external sidecar fingerprint kind = %d, want %d (O(1) build ID)", gotKind, wantFPKind)
-		}
+		verifyExternalPCLNSidecar(t, scBytes)
 
 		// 4a. Present valid sidecar: exact file:line, inline expansion, init(), and panic stack!
 		if got := runWithDeadline(t, bin); got != wantFullSym {
@@ -382,15 +413,16 @@ func main() {
 		// 4b. Warm L4 cache restore: delete binary & sidecar, rebuild with same config -> both restored!
 		_ = os.Remove(bin)
 		_ = os.Remove(sidecar)
-		_, mWarm, err := drv.BuildWithMetrics(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			LDFlags: []string{"-s -w"}, PCLNMode: build.PCLNExternal, OutputPath: bin,
-		}, ".")
-		if err != nil {
-			t.Fatalf("warm external rebuild: %v", err)
-		}
-		if mWarm.Relinked {
-			t.Fatal("expected L4 cache hit (Relinked=false) on warm external rebuild")
+		_, warmStderr := llgoBuild(t, buildOpts{
+			Dir:        modDir,
+			Output:     bin,
+			Opt:        "-O2",
+			RawLDFlags: []string{"-s -w"},
+			PCLNTab:    "external",
+			Verbose:    true,
+		})
+		if !strings.Contains(warmStderr, "relinked=false") {
+			t.Fatalf("expected L4 cache hit (relinked=false) on warm external rebuild:\n%s", warmStderr)
 		}
 		if got := runWithDeadline(t, bin); got != wantFullSym {
 			t.Fatalf("warm-restored external output = %q, want %q", got, wantFullSym)
@@ -417,21 +449,15 @@ func main() {
 			t.Fatalf("corrupt sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
 		}
 
-		// 4d. Stale sidecar (valid checksum, wrong binary fingerprint) -> clean soft-fail!
-		stale, err := objpcln.BuildExternalPCLNWithFingerprint([32]byte{0xde, 0xad}, nil, nil, objpcln.ExternalOptions{
-			GOOS: spec.GOOS, GOARCH: spec.GOARCH, PtrSize: 8,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(sidecar, stale, 0o644); err != nil {
+		// 4e. Stale sidecar (valid checksum, wrong binary fingerprint) -> clean soft-fail!
+		if err := os.WriteFile(sidecar, makeStaleSidecar(scBytes), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
 			t.Fatalf("stale sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
 		}
 
-		// 4e. Missing sidecar -> clean soft-fail!
+		// 4f. Missing sidecar -> clean soft-fail!
 		if err := os.Remove(sidecar); err != nil {
 			t.Fatal(err)
 		}
@@ -439,7 +465,7 @@ func main() {
 			t.Fatalf("missing sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
 		}
 
-		// 4f. FIFO at sidecar path -> must NOT hang, soft-fails immediately!
+		// 4g. FIFO at sidecar path -> must NOT hang, soft-fails immediately!
 		if err := makeTestFIFO(sidecar); err == nil {
 			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
 				t.Fatalf("FIFO sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
@@ -447,14 +473,13 @@ func main() {
 			_ = os.Remove(sidecar)
 		}
 
-		// 4g. Unstripped external build exercises native LC_SYMTAB / ELF .symtab path.
-		binUnstripped := filepath.Join(t.TempDir(), "app_ext_unstripped")
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			PCLNMode: build.PCLNExternal, OutputPath: binUnstripped,
-		}, "."); err != nil {
-			t.Fatalf("Build(unstripped external): %v", err)
-		}
+		// 4h. Unstripped external build exercises native LC_SYMTAB / ELF .symtab path.
+		binUnstripped, _ := llgoBuild(t, buildOpts{
+			Dir:     modDir,
+			Output:  filepath.Join(t.TempDir(), "app_ext_unstripped"),
+			Opt:     "-O2",
+			PCLNTab: "external",
+		})
 		if hasPCLNSection(t, binUnstripped) {
 			t.Fatal("unstripped external build unexpectedly embedded .llgo_pcln")
 		}
@@ -462,16 +487,17 @@ func main() {
 			t.Fatalf("unstripped external output = %q, want %q", got, wantFullSym)
 		}
 
-		// 4h. Rebuilding same output path in embedded mode removes stale sidecar!
+		// 4i. Rebuilding same output path in embedded mode removes stale sidecar!
 		if err := os.WriteFile(sidecar, scBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			LDFlags: []string{"-s -w"}, PCLNMode: build.PCLNEmbedded, OutputPath: bin,
-		}, "."); err != nil {
-			t.Fatalf("rebuild embedded over external: %v", err)
-		}
+		llgoBuild(t, buildOpts{
+			Dir:        modDir,
+			Output:     bin,
+			Opt:        "-O2",
+			RawLDFlags: []string{"-s -w"},
+			PCLNTab:    "embedded",
+		})
 		if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
 			t.Fatalf("embedded rebuild did not remove stale sidecar %s", sidecar)
 		}
@@ -479,13 +505,13 @@ func main() {
 
 	// 5. -pclntab=none: no .llgo_pcln, no sidecar, no external loader, smaller than embedded!
 	t.Run("StrippedNone", func(t *testing.T) {
-		bin := filepath.Join(t.TempDir(), "app_none")
-		if _, err := drv.Build(context.Background(), build.Config{
-			Dir: modDir, Target: spec, Mode: build.ModeExe, OptLevel: build.OptO2,
-			LDFlags: []string{"-s -w"}, PCLNMode: build.PCLNNone, OutputPath: bin,
-		}, "."); err != nil {
-			t.Fatalf("Build(-s -w none): %v", err)
-		}
+		bin, _ := llgoBuild(t, buildOpts{
+			Dir:        modDir,
+			Output:     filepath.Join(t.TempDir(), "app_none"),
+			Opt:        "-O2",
+			RawLDFlags: []string{"-s -w"},
+			PCLNTab:    "none",
+		})
 		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
 			t.Fatalf("-pclntab=none output = %q, want prefix %q", got, wantNoSymPrefix)
 		}

@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -7,15 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 )
 
 func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
@@ -40,7 +34,10 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(ctx, bin).Run(); err != nil {
+	err := runWithETXTBSYRetry(ctx, func() error {
+		return exec.CommandContext(ctx, bin).Run()
+	})
+	if err != nil {
 		t.Logf("host %s probe binary failed to run (%v)", flag, err)
 		return false
 	}
@@ -53,14 +50,19 @@ func runSanitizerBinary(t *testing.T, binPath string, extraEnv ...string) string
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), sanitizerBinaryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		if ctx.Err() != nil {
 			t.Fatalf("sanitizer binary %s timed out after %v (%v)\nstdout:\n%s\nstderr:\n%s",
 				binPath, sanitizerBinaryTimeout, err, stdout.String(), stderr.String())
@@ -79,12 +81,16 @@ func runBinaryExpectFailure(t *testing.T, binPath string, extraEnv ...string) (s
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), sanitizerBinaryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
-	cmd.Env = append(os.Environ(), extraEnv...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := runWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
 	if ctx.Err() != nil {
 		t.Fatalf("sanitizer binary %s timed out after %v waiting for failure (%v)\nstdout:\n%s\nstderr:\n%s",
 			binPath, sanitizerBinaryTimeout, err, stdout.String(), stderr.String())
@@ -96,9 +102,8 @@ func runBinaryExpectFailure(t *testing.T, binPath string, extraEnv ...string) (s
 	return stdout.String(), stderr.String()
 }
 
-func TestE2E_Sanitizer_IRAndLinkerContracts(t *testing.T) {
-	drv := newIRInspectDriver(t)
-
+func TestE2E_Sanitizer_IRContracts(t *testing.T) {
+	t.Parallel()
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/sanir\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -128,20 +133,18 @@ func main() {
 	}
 
 	for _, tc := range targets {
-		spec := &target.Spec{GOOS: tc.goos, GOARCH: tc.goarch, Triple: tc.triple}
 		t.Run("asan_ir_"+tc.name, func(t *testing.T) {
-			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir:       modDir,
-				Target:    spec,
-				OptLevel:  build.OptO1,
-				GCProfile: "precise",
-				CoroMode:  "stackless",
-				ASan:      true,
-			}, false, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(ASan %s): %v", tc.name, err)
-			}
-			ir := arts["main"].IR
+			t.Parallel()
+			irDump := llgoIR(t, buildOpts{
+				Dir:    modDir,
+				Opt:    "-O1",
+				GC:     "precise",
+				Coro:   "stackless",
+				Triple: tc.triple,
+				ASan:   true,
+				Env:    []string{"GOOS=" + tc.goos, "GOARCH=" + tc.goarch},
+			})
+			ir := extractPackageIR(irDump, "main")
 			if !strings.Contains(ir, "sanitize_address") {
 				t.Fatalf("ASan IR for %s missing sanitize_address:\n%s", tc.name, ir)
 			}
@@ -151,18 +154,17 @@ func main() {
 		})
 
 		t.Run("race_ir_"+tc.name, func(t *testing.T) {
-			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir:       modDir,
-				Target:    spec,
-				OptLevel:  build.OptO1,
-				GCProfile: "precise",
-				CoroMode:  "stackless",
-				Race:      true,
-			}, false, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(Race %s): %v", tc.name, err)
-			}
-			ir := arts["main"].IR
+			t.Parallel()
+			irDump := llgoIR(t, buildOpts{
+				Dir:    modDir,
+				Opt:    "-O1",
+				GC:     "precise",
+				Coro:   "stackless",
+				Triple: tc.triple,
+				Race:   true,
+				Env:    []string{"GOOS=" + tc.goos, "GOARCH=" + tc.goarch},
+			})
+			ir := extractPackageIR(irDump, "main")
 			if !strings.Contains(ir, "sanitize_thread") {
 				t.Fatalf("Race IR for %s missing sanitize_thread:\n%s", tc.name, ir)
 			}
@@ -171,61 +173,17 @@ func main() {
 			}
 		})
 	}
-
-	// Verify linker.PlanLink emits -fsanitize=address / -fsanitize=thread on darwin/linux
-	// and rejects unsupported platforms (windows, wasm, c-archive).
-	validIn := []linker.Input{{Path: "main.o", Kind: linker.InputObject}}
-	for _, tc := range []struct {
-		name     string
-		spec     *target.Spec
-		race     bool
-		asan     bool
-		wantFlag string
-	}{
-		{"darwin_asan", &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, false, true, "-fsanitize=address"},
-		{"darwin_race", &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, true, false, "-fsanitize=thread"},
-		{"linux_asan", &target.Spec{GOOS: "linux", GOARCH: "amd64"}, false, true, "-fsanitize=address"},
-		{"linux_race", &target.Spec{GOOS: "linux", GOARCH: "amd64"}, true, false, "-fsanitize=thread"},
-	} {
-		plan, err := linker.PlanLink(linker.Config{
-			Target: tc.spec,
-			Tools:  &toolchain.NativeToolchain{Clang: "clang", SDKPath: "/fake/sdk"},
-			Output: "app",
-			Inputs: validIn,
-			Race:   tc.race,
-			ASan:   tc.asan,
-		})
-		if err != nil {
-			t.Fatalf("PlanLink(%s): %v", tc.name, err)
-		}
-		if !slices.Contains(plan.Args, tc.wantFlag) {
-			t.Fatalf("PlanLink(%s) args %v missing %s", tc.name, plan.Args, tc.wantFlag)
-		}
-	}
-	for _, tc := range []struct {
-		name string
-		cfg  linker.Config
-	}{
-		{"win_asan", linker.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "a.exe", Inputs: validIn, ASan: true}},
-		{"win_race", linker.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "a.exe", Inputs: validIn, Race: true}},
-		{"wasm_asan", linker.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, Output: "a.wasm", Inputs: validIn, ASan: true}},
-		{"carchive_race", linker.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Output: "liba.a", BuildMode: linker.BuildModeCArchive, Inputs: validIn, Race: true}},
-	} {
-		if _, err := linker.PlanLink(tc.cfg); err == nil {
-			t.Fatalf("PlanLink(%s) expected rejection error, got nil", tc.name)
-		}
-	}
 }
 
 func TestE2E_Sanitizer_ASan_NativeCleanAndDetection(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	if !probeClangSanitizerRuntime(t, be.ClangPath(), "-fsanitize=address") {
+	t.Parallel()
+	clangPath := requireClang(t)
+	if !probeClangSanitizerRuntime(t, clangPath, "-fsanitize=address") {
 		t.Skip("host clang lacks working AddressSanitizer runtime")
 	}
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
 
 	t.Run("clean_go_c_and_cgo", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/asanclean\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "helper.c", `#include <stdint.h>
@@ -289,27 +247,22 @@ func main() {
 	println("ASAN_CLEAN_OK", total, cSum, cgoVal)
 }
 `)
-		binPath := filepath.Join(t.TempDir(), "asanclean")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			ASan:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-asan clean): %v", err)
-		}
-		got := runSanitizerBinary(t, res.OutputPath)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "asanclean"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			ASan:   true,
+		})
+		got := runSanitizerBinary(t, binPath)
 		if !strings.Contains(got, "ASAN_CLEAN_OK 62 20 42") {
 			t.Fatalf("unexpected asan clean output: %q", got)
 		}
 	})
 
 	t.Run("c_heap_buffer_overflow_caught", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/asanhbo\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "bug.c", `#include <stdint.h>
@@ -328,27 +281,22 @@ int32_t c_trigger_heap_oob(void) {
 func cTriggerHeapOOB() int32 { return 0 }
 func main() { println(cTriggerHeapOOB()) }
 `)
-		binPath := filepath.Join(t.TempDir(), "asanhbo")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			ASan:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-asan hbo): %v", err)
-		}
-		_, stderr := runBinaryExpectFailure(t, res.OutputPath, "ASAN_OPTIONS=detect_leaks=0")
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "asanhbo"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			ASan:   true,
+		})
+		_, stderr := runBinaryExpectFailure(t, binPath, "ASAN_OPTIONS=detect_leaks=0")
 		if !strings.Contains(stderr, "AddressSanitizer") || !strings.Contains(stderr, "heap-buffer-overflow") {
 			t.Fatalf("expected AddressSanitizer heap-buffer-overflow report, got:\n%s", stderr)
 		}
 	})
 
 	t.Run("cgo_heap_buffer_overflow_caught", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/asancgohbo\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -370,27 +318,22 @@ func main() {
 	println(int(C.cgo_trigger_hbo()))
 }
 `)
-		binPath := filepath.Join(t.TempDir(), "asancgohbo")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			ASan:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-asan cgo hbo): %v", err)
-		}
-		_, stderr := runBinaryExpectFailure(t, res.OutputPath, "ASAN_OPTIONS=detect_leaks=0")
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "asancgohbo"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			ASan:   true,
+		})
+		_, stderr := runBinaryExpectFailure(t, binPath, "ASAN_OPTIONS=detect_leaks=0")
 		if !strings.Contains(stderr, "AddressSanitizer") || !strings.Contains(stderr, "heap-buffer-overflow") {
 			t.Fatalf("expected AddressSanitizer heap-buffer-overflow from CGo preamble, got:\n%s", stderr)
 		}
 	})
 
 	t.Run("c_stack_use_after_return_caught", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/asanuar\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "uar.c", `#include <stdint.h>
@@ -413,21 +356,15 @@ int32_t c_trigger_uar(void) {
 func cTriggerUAR() int32 { return 0 }
 func main() { println(cTriggerUAR()) }
 `)
-		binPath := filepath.Join(t.TempDir(), "asanuar")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			ASan:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-asan uar): %v", err)
-		}
-		_, stderr := runBinaryExpectFailure(t, res.OutputPath, "ASAN_OPTIONS=detect_stack_use_after_return=1:detect_leaks=0")
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "asanuar"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			ASan:   true,
+		})
+		_, stderr := runBinaryExpectFailure(t, binPath, "ASAN_OPTIONS=detect_stack_use_after_return=1:detect_leaks=0")
 		if !strings.Contains(stderr, "AddressSanitizer") || !strings.Contains(stderr, "stack-use-after-return") {
 			t.Fatalf("expected AddressSanitizer stack-use-after-return report, got:\n%s", stderr)
 		}
@@ -435,15 +372,15 @@ func main() { println(cTriggerUAR()) }
 }
 
 func TestE2E_Sanitizer_Race_NativeCleanAndDetection(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	if !probeClangSanitizerRuntime(t, be.ClangPath(), "-fsanitize=thread") {
+	t.Parallel()
+	clangPath := requireClang(t)
+	if !probeClangSanitizerRuntime(t, clangPath, "-fsanitize=thread") {
 		t.Skip("host clang lacks working ThreadSanitizer runtime")
 	}
-	symEnv := tsanSymbolizerEnv(be.ClangPath())
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
+	symEnv := tsanSymbolizerEnv(clangPath)
 
 	t.Run("clean_synchronized_go", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/raceclean\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -483,21 +420,15 @@ func main() {
 	println("RACE_CLEAN_OK", protected, atom.Load(), chSum)
 }
 `)
-		binPath := filepath.Join(t.TempDir(), "raceclean")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			Race:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-race clean): %v", err)
-		}
-		got := runSanitizerBinary(t, res.OutputPath, symEnv...)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "raceclean"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			Race:   true,
+		})
+		got := runSanitizerBinary(t, binPath, symEnv...)
 		if strings.Contains(got, "ThreadSanitizer") {
 			t.Fatalf("clean synchronized program triggered ThreadSanitizer:\n%s", got)
 		}
@@ -507,6 +438,7 @@ func main() {
 	})
 
 	t.Run("unsynchronized_data_race_detected", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/racebug\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -530,10 +462,14 @@ func readInto(dst *int64) { *dst += sharedCounter }
 
 func main() {
 	runtime.GOMAXPROCS(2)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		workerReady.Store(1)
 		for i := int64(1); ; i++ {
 			writeShared(i)
@@ -542,11 +478,10 @@ func main() {
 			}
 		}
 	}()
-	// Spin on M0 without suspending until a worker OS thread (M1) starts
-	// executing the goroutine. M1 executes writeShared(1) after
-	// workerReady.Store(1) and before observing stop.Load() != 0, while M0
-	// reads sharedCounter after workerReady.Load() == 1 and before
-	// stop.Store(1), guaranteeing concurrent accesses on distinct OS threads.
+	// Lock both main and the worker goroutine to distinct OS threads (M0 vs M1)
+	// so even if cooperative loop preemption suspends the spin loop, M0 cannot
+	// run the worker goroutine and TSan always sees concurrent cross-thread
+	// accesses to sharedCounter.
 	for workerReady.Load() == 0 {
 	}
 	for i := int64(0); i < 10000; i++ {
@@ -557,21 +492,15 @@ func main() {
 	println("DONE", sharedCounter, sink)
 }
 `)
-		binPath := filepath.Join(t.TempDir(), "racebug")
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO1,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			Race:       true,
-		}, ".")
-		if err != nil {
-			t.Fatalf("Build(-race bug): %v", err)
-		}
-		_, stderr := runBinaryExpectFailure(t, res.OutputPath, symEnv...)
-		verifyTSanSharedCounterRace(t, res.OutputPath, stderr)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "racebug"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			Race:   true,
+		})
+		_, stderr := runBinaryExpectFailure(t, binPath, symEnv...)
+		verifyTSanSharedCounterRace(t, binPath, stderr)
 	})
 }

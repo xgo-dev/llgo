@@ -4,18 +4,16 @@
 # Usage:
 #   chore/ci_curated_gate.sh --llgo <path> [--cache-dir <dir>] [--mode auto|unix|windows]
 #
-# Stages:
+# Checks:
 #   1. All platforms (Linux, macOS, Windows):
 #      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. Unix platforms (macOS and Linux when clang is installed):
 #      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
-#      - 2b. Solo ./go/multicore - CPU-scaling timing test
-#   3. Windows platform:
-#      - Keeps CI Windows-safe while runtime.Pinner (needed by Go 1.27
-#        internal/poll/fd_windows.go -> os/testing) is tracked separately;
-#        real multi-feature + Win32/C //llgo:link .exe execution runs in
-#        the Windows workflow smoke step.
+#      - Solo ./go/multicore - CPU-scaling timing test
+#   3. All platforms (Linux, macOS, Windows):
+#      - Black-box CLI test/e2e/... (cross-target IR/object/Wasm/embedded tests
+#        run on all hosts; POSIX-only native tests skip cleanly on Windows)
 
 set -euo pipefail
 
@@ -120,65 +118,60 @@ echo "==> [gate] Stage 1B: test/goroot compile/errorcheck smoke (6 cases)"
 )
 echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 
-if [[ "$MODE" == "windows" ]]; then
-  echo "==> [gate] Windows curated gate complete ($(( $(date +%s) - START_TS ))s)"
-  exit 0
+if [[ "$MODE" != "windows" ]]; then
+  # Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
+  if ! command -v clang >/dev/null 2>&1; then
+    echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
+  else
+    CURATED_PKGS=(
+      ./std/bytes
+      ./std/strings
+      ./std/fmt
+      ./std/sort
+      ./std/slices
+      ./std/maps
+      ./std/strconv
+      ./std/errors
+      ./std/sync/atomic
+      ./std/encoding/json
+      ./std/regexp
+      ./std/text/template
+      ./go/linkname
+      ./go/reflectmethod
+      ./go/coro
+      ./go/defersemantics
+      ./go/reflectabi
+      ./go/runtimeabi
+      ./go/runtimehooks
+      ./go/semantics
+      ./escape/allocs
+      ./escape/noescape_alloc
+    )
+
+    T0="$(date +%s)"
+    echo "==> [gate] curated test/std + test/go + test/escape (${#CURATED_PKGS[@]} packages)"
+    (
+      cd "$REPO_ROOT/test"
+      "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
+    )
+    echo "==> [gate] curated test/std + test/go + test/escape passed ($(( $(date +%s) - T0 ))s)"
+
+    # TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
+    T0="$(date +%s)"
+    echo "==> [gate] solo curated package: ./go/multicore"
+    (
+      cd "$REPO_ROOT/test"
+      "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./go/multicore
+    )
+    echo "==> [gate] ./go/multicore passed ($(( $(date +%s) - T0 ))s)"
+  fi
 fi
 
-# Stage 2 (Unix): Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
-if ! command -v clang >/dev/null 2>&1; then
-  echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
-  echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"
-  exit 0
-fi
-
-CURATED_PKGS=(
-  ./std/bytes
-  ./std/strings
-  ./std/fmt
-  ./std/sort
-  ./std/slices
-  ./std/maps
-  ./std/strconv
-  ./std/errors
-  ./std/sync/atomic
-  ./std/encoding/json
-  ./std/regexp
-  ./std/text/template
-  ./go/linkname
-  ./go/reflectmethod
-  ./go/coro
-  ./go/defersemantics
-  ./go/reflectabi
-  ./go/runtimeabi
-  ./go/runtimehooks
-  ./go/semantics
-  ./escape/allocs
-  ./escape/noescape_alloc
-)
-
 T0="$(date +%s)"
-echo "==> [gate] Stage 2: curated test/std + test/go + test/escape (${#CURATED_PKGS[@]} packages)"
+echo "==> [gate] black-box CLI test/e2e/..."
 (
   cd "$REPO_ROOT/test"
-  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
+  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 ./e2e/...
 )
-echo "==> [gate] Stage 2 passed ($(( $(date +%s) - T0 ))s)"
-
-# TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
-T0="$(date +%s)"
-echo "==> [gate] solo curated package: ./go/multicore"
-(
-  cd "$REPO_ROOT/test"
-  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./go/multicore
-)
-echo "==> [gate] ./go/multicore passed ($(( $(date +%s) - T0 ))s)"
-
-T0="$(date +%s)"
-echo "==> [gate] Stage 3: black-box CLI test/e2e/..."
-(
-  cd "$REPO_ROOT/test"
-  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 ./e2e/...
-)
-echo "==> [gate] Stage 3 passed ($(( $(date +%s) - T0 ))s)"
+echo "==> [gate] black-box CLI test/e2e/... passed ($(( $(date +%s) - T0 ))s)"
 echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"
