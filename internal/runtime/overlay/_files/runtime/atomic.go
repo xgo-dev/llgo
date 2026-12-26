@@ -135,12 +135,13 @@ func rtSpinPause(n int) {
 	}
 }
 
-// rtMultiM is 0 while a single OS thread (gMainM) executes Go code and mutates
-// scheduler locks/queues, and transitions monotonically to 1 strictly outside
-// all runtime locks before spawning the first worker OS thread. When the
-// lock-free sysmon background thread is active, M0 publishes rtNumG and P
-// runqueue head/tail/runnext with single-writer atomic stores (zero RMWs) so
-// sysmon's atomic loads remain race-free even when rtMultiM == 0.
+// rtMultiM is 0 while the process executes on a single OS thread (zero-lock
+// single-M fast path, including pure-Go GOMAXPROCS=1 workloads) and
+// transitions monotonically to 1 strictly outside all runtime locks before
+// spawning the first worker OS thread or attaching a foreign OS thread. When
+// the lock-free sysmon background thread is active at rtMultiM == 0, M0
+// publishes rtNumG and per-M preemption counters with atomic stores so
+// sysmon's atomic loads remain race-free without enabling runtime locks.
 var rtMultiM uint32
 
 // rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,
@@ -272,8 +273,10 @@ func internalAtomicCasPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointe
 //go:linkname atomicProcPin sync/atomic.runtime_procPin
 //go:nosplit
 func atomicProcPin() int {
-	if mp := gTLS.m; mp != nil && mp.p != nil {
-		return int((*pState)(mp.p).id)
+	if mp := gTLS.m; mp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
+			return int(pp.id)
+		}
 	}
 	return 0
 }

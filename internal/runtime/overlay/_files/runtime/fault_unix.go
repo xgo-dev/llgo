@@ -268,7 +268,10 @@ func ehIsDeferThunkName(p *byte, n int) bool {
 
 //go:nosplit
 func ehIsCoroDeferUnwindName(p *byte, n int) bool {
-	return ehCStrHasSuffix(p, n, "$deferUnwind") || ehCStrHasSuffix(p, n, "$resumeUnwind")
+	return ehCStrHasSuffix(p, n, "$deferUnwind") ||
+		ehCStrHasSuffix(p, n, "$resumeUnwind") ||
+		ehCStrHasSuffix(p, n, ".$deferChain") ||
+		ehCStrHasSuffix(p, n, ".$deferChain$resume")
 }
 
 //go:nosplit

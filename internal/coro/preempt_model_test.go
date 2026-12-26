@@ -3,7 +3,7 @@
 //   - Single-word packed rtPreemptFlag:
 //     bit 0     (1): rtPreemptBitSTW   (set/cleared exclusively by STW GC)
 //     bits 1..31 (+2): exact count of Ms in arming/armed preemption state
-//   - 3-state per-M preemption word rtPreemptM[id].preempt:
+//   - 3-state per-M preemption word mp.preemptState:
 //     0 = clear
 //     1 = arming (sysmon/GC claimed slot, about to Xadd(rtPreemptFlag, +2))
 //     2 = armed  (Xadd(+2) complete; M may CAS 2->0 and Xadd(-2) safely)

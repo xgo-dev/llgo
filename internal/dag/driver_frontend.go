@@ -410,7 +410,6 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
-
 	facts, planHit := d.planCache.Get(planKey)
 	if !planHit {
 		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {

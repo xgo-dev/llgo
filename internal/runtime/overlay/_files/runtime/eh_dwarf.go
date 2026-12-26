@@ -88,9 +88,7 @@ func ehActivePanicPtr() unsafe.Pointer {
 }
 
 //go:nosplit
-func ehInUnwind() bool {
-	return gActiveEHSlot != nil || gActivePanic != nil
-}
+func ehInUnwind() bool { return gActiveEHSlot != nil || gActivePanic != nil }
 
 //go:nosplit
 func ehIsGoException(raw unsafe.Pointer) bool {

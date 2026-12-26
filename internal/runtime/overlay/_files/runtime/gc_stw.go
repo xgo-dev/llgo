@@ -5,9 +5,11 @@ package runtime
 import "unsafe"
 
 // Cooperative Stop-The-World (STW) GC handshake for the M:N runtime.
-// Uses the single-state-word CAS(mCStateIdle/mCStateInC -> mCStateDetachedSTW)
-// protocol from Proposal 04 so STW never waits on blocked/idle threads and
-// no mutator can enter Go code while STW is scanning roots or sweeping spans.
+// Uses the single-state-word atomic CAS protocol across mCStateIdle,
+// mCStateInC, mCStateDetachedSTW, mCStateDetachedSysmon, and
+// mCStateDetachedBoth, synchronizing with lazy sysmon via rtSysmonInRetake
+// and per-M retakePending so STW never waits on blocked/idle threads and no
+// mutator can enter Go code while STW is scanning roots or sweeping spans.
 
 var (
 	gcSTWRequested uint32  // Atomic: 0=normal, 1=STW active
@@ -118,27 +120,35 @@ func gcStopTheWorld(self *mState) {
 
 	spins := 0
 	for {
-		allStopped := true
-		for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-			if mp == self {
-				continue
-			}
-			st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
-			switch st {
-			case mCStateSTWParked, mCStateDetachedSTW:
-				continue
-			case mCStateIdle:
-				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle), uint32(mCStateDetachedSTW)) {
+		allStopped := rtAtomicLoadSeq32(&rtSysmonInRetake) == 0
+		if allStopped {
+			for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+				if mp == self {
 					continue
 				}
-				allStopped = false
-			case mCStateInC:
-				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateDetachedSTW)) {
+				st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+				switch st {
+				case mCStateSTWParked, mCStateDetachedSTW, mCStateDetachedBoth:
 					continue
+				case mCStateIdle:
+					if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle), uint32(mCStateDetachedSTW)) {
+						continue
+					}
+					allStopped = false
+				case mCStateInC:
+					if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateDetachedSTW)) {
+						continue
+					}
+					allStopped = false
+				case mCStateDetachedSysmon:
+					if rtAtomicLoadSeq32(&mp.retakePending) == 0 &&
+						rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon), uint32(mCStateDetachedBoth)) {
+						continue
+					}
+					allStopped = false
+				default:
+					allStopped = false
 				}
-				allStopped = false
-			default:
-				allStopped = false
 			}
 		}
 		if allStopped {

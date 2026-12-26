@@ -142,10 +142,7 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		}
 	}
 	a.finalizeSortedSlotTargets()
-	a.pf.loopPreemptActive = a.opts.EnableLoopPreempt &&
-		(a.pf.caps.RuntimeInitFlags&goir.UsesGoSpawn != 0 ||
-			a.pf.hasCCallback ||
-			a.opts.PluginHostOpenWorld)
+	a.pf.loopPreemptActive = a.opts.EnableLoopPreempt && (a.pf.caps.RuntimeInitFlags&goir.UsesGoSpawn != 0 || a.pf.hasCCallback || a.opts.PluginHostOpenWorld)
 	a.propagateCallFacts()
 	a.buildIfaceSlots()
 	a.buildFactoryMethods()

@@ -195,6 +195,7 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 		}
 		sym := fn.Sym()
 		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+			strings.HasSuffix(sym, ".$deferChain") ||
 			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
@@ -400,7 +401,8 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		}
 	}
 	sym := goFn.Sym()
-	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind")
+	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, ".$deferChain")
 	isExprWrapper := strings.HasSuffix(sym, "$expr")
 	if isUnwindHelper || isExprWrapper {
 		for bi := range fn.NumBlocks() {

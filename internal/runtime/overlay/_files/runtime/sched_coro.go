@@ -7,6 +7,94 @@ import "unsafe"
 // Public runtime scheduler controls (Gosched, Goexit, NumGoroutine, GOMAXPROCS)
 // and Go 1.23+ symmetric pull-iterator coroutine primitives (newcoro/coroswitch).
 
+// --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
+
+//go:nosplit
+func rtResumeCodePtr(fn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32) uintptr {
+	mp := rtCurrentM()
+	mp.scratchResumeFn = fn
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchResumeFn))
+	mp.scratchResumeFn = nil
+	if fv == nil {
+		return 0
+	}
+	return *(*uintptr)(fv)
+}
+
+//go:nosplit
+func rtCallRawFn0(fnAddr unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchFV = uintptr(fnAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f()
+}
+
+//go:nosplit
+func rtCallRawFn1(fnAddr, arg unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchFV = uintptr(fnAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	f := *(*func(unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f(arg)
+}
+
+//go:nosplit
+func rtCallFuncVal0(fvPtr unsafe.Pointer) {
+	if fvPtr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchPtr = fvPtr
+	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f()
+}
+
+//go:noinline
+//go:nosplit
+func rtResolveResumeFV(resumePC uintptr, tls unsafe.Pointer) unsafe.Pointer {
+	var mp *mState
+	if tls != nil {
+		mp = (*tlsState)(tls).m
+	}
+	if mp == nil {
+		mp = rtCurrentM()
+	}
+	mp.scratchFV = resumePC
+	return unsafe.Pointer(&mp.scratchFV)
+}
+
+//go:nosplit
+func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
+	if resumePC == 0 {
+		return coroDone
+	}
+	var fvp unsafe.Pointer
+	if frame != nil && (*coroFrameHeader)(frame).resume == resumePC {
+		fvp = unsafe.Pointer(&(*coroFrameHeader)(frame).resume)
+	} else {
+		fvp = rtResolveResumeFV(resumePC, tls)
+	}
+	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
+	return f(tls, frame, retOut)
+}
+
+//go:nosplit
+func rtCallCoroFn(fn func(*coro), c *coro) {
+	if fn != nil {
+		fn(c)
+	}
+}
+
 //go:nosplit
 func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _, _ = tls, frame, retOut
@@ -21,8 +109,12 @@ func GC() {
 //go:nosplit
 func Gosched() {
 	gcSTWCheck()
+	gp := rtCurrentG()
+	if gp != nil && gp.lockedCount > 0 {
+		rtLockedMYield(rtCurrentM())
+		return
+	}
 	if rtCanSuspend() {
-		gp := rtCurrentG()
 		gp.parked = false
 		gp.waitReason = waitReasonGosched
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
@@ -65,15 +157,67 @@ func Goexit() {
 
 func Breakpoint() {}
 
-func LockOSThread() {
-	if mp := rtCurrentM(); mp != nil {
-		mp.lockedThread++
+//go:nosplit
+func leafLockOSThreadResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	mp := rtCurrentM()
+	gp := rtCurrentG()
+	if gp == nil || mp == nil {
+		return coroDone
 	}
+	if mp.isMain && !gp.isMain && rtMultiM != 0 {
+		gp.parked = false
+		return coroSuspended
+	}
+	if gp.needWorkerM {
+		gp.needWorkerM = false
+		rtAtomicXadd32(&rtNeedWorkerMs, -1)
+	}
+	gp.lockedCount++
+	gp.lockedM = mp
+	mp.lockedThread++
+	return coroDone
+}
+
+//go:nosplit
+func LockOSThread() {
+	mp := rtCurrentM()
+	gp := rtCurrentG()
+	if mp == nil || gp == nil {
+		return
+	}
+	rtEnableMultiMForce()
+	// A child goroutine executing on gMainM (with mainG pinned underneath on
+	// gMainM's OS stack) must migrate onto a worker M before locking so
+	// blocking while locked never traps mainG below it on gMainM.
+	if mp.isMain && !gp.isMain && rtMultiM != 0 && rtCanSuspend() {
+		gp.needWorkerM = true
+		rtAtomicXadd32(&rtNeedWorkerMs, 1)
+		gp.parked = false
+		gp.waitReason = waitReasonGosched
+		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+		rtPublishLeafFrame(frame, rtResumeCodePtr(leafLockOSThreadResume))
+		return
+	}
+	gp.lockedCount++
+	gp.lockedM = mp
+	mp.lockedThread++
 }
 
 func UnlockOSThread() {
-	if mp := rtCurrentM(); mp != nil && mp.lockedThread > 0 {
+	mp := rtCurrentM()
+	gp := rtCurrentG()
+	if mp == nil || gp == nil {
+		return
+	}
+	if gp.lockedCount > 0 {
+		gp.lockedCount--
+	}
+	if mp.lockedThread > 0 {
 		mp.lockedThread--
+	}
+	if gp.lockedCount == 0 {
+		gp.lockedM = nil
 	}
 }
 
@@ -121,12 +265,7 @@ func GOMAXPROCS(n int) int {
 		if n > 1 && rtAtomicLoad64(&rtNumG) > 1 {
 			rtEnableMultiM()
 		}
-		if rtMultiM != 0 {
-			rtWakeAllWorkers()
-			if n == 1 {
-				rtWakeMainM()
-			}
-		}
+		rtOnSetGOMAXPROCS(prev, n)
 	}
 	return prev
 }
@@ -140,6 +279,45 @@ func SetDefaultGOMAXPROCS() {
 		n = rtMaxP
 	}
 	GOMAXPROCS(n)
+}
+
+func rtInitProcsFromEnv(envs []string) {
+	rtInitMainThread()
+	const prefix = "GOMAXPROCS="
+	for i := 0; i < len(envs); i++ {
+		s := envs[i]
+		if len(s) <= len(prefix) {
+			continue
+		}
+		match := true
+		for j := 0; j < len(prefix); j++ {
+			if s[j] != prefix[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		val := 0
+		valid := true
+		for j := len(prefix); j < len(s); j++ {
+			c := s[j]
+			if c < '0' || c > '9' {
+				valid = false
+				break
+			}
+			if val < 1000000 {
+				val = val*10 + int(c-'0')
+			}
+		}
+		if valid && val >= 1 {
+			if val > rtMaxP {
+				val = rtMaxP
+			}
+			rtAtomicStore32(&rtMaxProcsVal, uint32(val))
+		}
+	}
 }
 
 // rtSyncProcPin pins the calling M to an active P index strictly in
@@ -170,8 +348,10 @@ func rtSyncProcPin() int {
 		rtAtomicXadd32(&syncPinDepth, 1)
 	}
 	id := 0
-	if mp != nil && mp.p != nil {
-		id = int((*pState)(mp.p).id)
+	if mp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
+			id = int(pp.id)
+		}
 	}
 	maxP := int(rtAtomicLoad32(&rtMaxProcsVal))
 	if maxP < 1 {

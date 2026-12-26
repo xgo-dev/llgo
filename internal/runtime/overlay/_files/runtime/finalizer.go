@@ -436,7 +436,7 @@ func gcScheduleFinalizers() {
 	gp.status = gRunnable
 	rtIncNumG()
 	runqPut(gp, false)
-	rtPreemptNotifyActive()
+	rtSysmonEnsureStarted()
 	rtWakeP()
 }
 
