@@ -58,6 +58,7 @@ type StageDurations struct {
 
 // BuildMetrics exposes cache-hit and stage-timing observability for a build.
 type BuildMetrics struct {
+	CompilerStats            *compiler.ExecStats
 	PlanCacheHit             bool
 	DepSummariesDecoded      int
 	PackagesLoaded           int
@@ -121,7 +122,7 @@ func (d *Driver) compilerAPI() compiler.Compiler {
 	if d.compiler != nil {
 		return d.compiler
 	}
-	return new(compiler.Local)
+	return &compiler.Local{Backend: d.backend}
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -375,7 +376,8 @@ func (d *Driver) buildWithGraph(
 	}
 
 	totalStart := time.Now()
-	metrics := &BuildMetrics{}
+	metrics := &BuildMetrics{CompilerStats: new(compiler.ExecStats)}
+	ctx = compiler.WithExecStats(ctx, metrics.CompilerStats)
 	trace := newTraceRecorder(cfg.DebugTrace != "")
 
 	diskCache, err := d.effectiveDiskCache(cfg.CacheDir)
@@ -539,7 +541,7 @@ func (d *Driver) buildWithGraph(
 
 	if !emitMain {
 		initSyms := collectInitSyms(prepared, gcProf, synthRuntimeHasInit)
-		libInitRef, err := d.getOrBuildLibraryInit(
+		libInitRef, err := d.getOrBuildLibraryInit(ctx,
 			diskCache, prepared.spec, cfg.Mode, initSyms, baseCodegenCfg, backendOpts,
 		)
 		if err != nil {
@@ -556,7 +558,7 @@ func (d *Driver) buildWithGraph(
 			entryDefinesCMain = entryL2.definesMain
 		}
 		if !entryDefinesCMain {
-			entryRef, err := d.getOrBuildEntryMain(
+			entryRef, err := d.getOrBuildEntryMain(ctx,
 				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
 			if err != nil {
@@ -695,7 +697,8 @@ func (d *Driver) InspectPackages(
 	}
 
 	totalStart := time.Now()
-	metrics := &BuildMetrics{}
+	metrics := &BuildMetrics{CompilerStats: new(compiler.ExecStats)}
+	ctx = compiler.WithExecStats(ctx, metrics.CompilerStats)
 	trace := newTraceRecorder(cfg.DebugTrace != "")
 
 	diskCache, err := d.effectiveDiskCache(cfg.CacheDir)
@@ -735,7 +738,7 @@ func (d *Driver) InspectPackages(
 		metrics.StageDurations.Lower += lowDur
 
 		llvmStart := time.Now()
-		compiled, err := d.backend.CompileCGU(cgu, backendOpts)
+		compiled, err := d.emitCGU(ctx, cgu, backendOpts)
 		if err != nil {
 			return nil, metrics, fmt.Errorf("dag: stage 7 llvm %s: %w", pkgPath, err)
 		}

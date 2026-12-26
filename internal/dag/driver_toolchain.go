@@ -11,9 +11,8 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -331,7 +330,7 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 }
 
 // makeLowerOptions configures Stage 6 lowering. On native OS targets
-// (non-bare-metal, non-wasm), lower.Options.DebugInfo is intentionally enabled
+// (non-bare-metal, non-wasm), compiler.LowerOptions.DebugInfo is intentionally enabled
 // even when the user did not request -g (paired with LineTablesOnly=true) so
 // Stage 7 can extract post-optimization PC-to-line and inline-frame metadata
 // into .llgo_pcln for runtime.Caller, CallersFrames, and panic tracebacks, and
@@ -344,9 +343,9 @@ func makeLowerOptions(
 	gcProf gc.Profile,
 	debugInfo bool,
 	overrides map[string]string,
-) lower.Options {
+) compiler.LowerOptions {
 	nativeOS := spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
-	return lower.Options{
+	return compiler.LowerOptions{
 		Target:          spec,
 		GoVersion:       goVersion,
 		GCCaps:          gcProf.Caps(),
@@ -356,26 +355,12 @@ func makeLowerOptions(
 	}
 }
 
-func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
-	m := strings.ToLower(strings.TrimSpace(explicit))
-	if m == "" && spec != nil {
-		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+func parseCoroMode(explicit string, spec *target.Spec) (compiler.CoroMode, error) {
+	mode, err := compiler.ParseCoroMode(explicit, spec)
+	if err != nil {
+		return mode, fmt.Errorf("dag: %w", err)
 	}
-	if m == "" && spec != nil && spec.IsBareMetal() {
-		return coro.ModeNone, nil
-	}
-	switch m {
-	case "", "stackless", "cooperative", "tasks", "cores":
-		return coro.ModeStackless, nil
-	case "none", "single":
-		return coro.ModeNone, nil
-	case "stackful":
-		return coro.ModeStackful, nil
-	case "pthread":
-		return coro.ModePthread, nil
-	default:
-		return coro.ModeStackless, fmt.Errorf("dag: unsupported coro mode %q", m)
-	}
+	return mode, nil
 }
 
 func parseLTOMode(lto string) (bool, error) {

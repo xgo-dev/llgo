@@ -24,6 +24,36 @@ func EncodePackage(p *Package) ([]byte, error) {
 	if !p.IsFrozen() || len(p.types) == 0 || p.exportOnly || p.parent != nil || len(p.coroFrames) != 0 || len(p.derivedFacts) != 0 {
 		return nil, errors.New("goir: expected a frozen, complete Stage 2 package")
 	}
+	return encodePackage(p)
+}
+
+// EncodeImport transports the actual view held by the loader. On a warm build
+// this may be a selective exported snapshot. Re-encoding just its definitions
+// would drop signature-only declarations used for devirtualization.
+func EncodeImport(p *Package) ([]byte, error) {
+	if !p.IsFrozen() || !p.exportOnly {
+		return EncodePackage(p)
+	}
+	t := identityTables(p)
+	t.symbols = t.symbols[1:]
+	t.symMap = make(map[string]SymID, len(p.symbols))
+	for id, name := range p.symbols {
+		t.symMap[name] = SymID(id)
+	}
+	for i, f := range p.funcs {
+		t.funcs[i].withBody = len(f.blocks) > 0
+	}
+	return encodeIR(p, t, exportIRMagic), nil
+}
+
+func DecodeImport(data []byte) (*Package, error) {
+	if bytes.HasPrefix(data, exportIRMagic[:]) {
+		return DecodeExportedBodies(data)
+	}
+	return DecodePackage(data)
+}
+
+func identityTables(p *Package) irTables {
 	ids := make([]TypeID, len(p.types))
 	for i := range ids {
 		ids[i] = TypeID(i)
@@ -41,6 +71,11 @@ func EncodePackage(p *Package) ([]byte, error) {
 	for i, rec := range p.funcs {
 		t.funcs[i] = encodedFunc{rec: rec, withBody: true}
 	}
+	return t
+}
+
+func encodePackage(p *Package) ([]byte, error) {
+	t := identityTables(p)
 	buf := encodeIR(p, t, packageIRMagic)
 	putUvar := func(n uint64) { buf = binary.AppendUvarint(buf, n) }
 	putVar := func(n int64) { buf = binary.AppendVarint(buf, n) }

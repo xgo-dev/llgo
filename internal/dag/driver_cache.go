@@ -16,7 +16,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -326,7 +326,7 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 	return out
 }
 
-func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
+func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode compiler.CoroMode) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, "llgo-codegen-cfg-v4")
 	writeLenStr(h, driverConfigRevision)

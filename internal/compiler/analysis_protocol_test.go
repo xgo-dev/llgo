@@ -32,7 +32,7 @@ func TestServeAnalysis(t *testing.T) {
 	if err := send(gob.NewEncoder(&in), "analyze", req); err != nil {
 		t.Fatal(err)
 	}
-	if err := Serve(t.Context(), &in, &out); err != nil {
+	if err := Serve(t.Context(), &in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	dec := gob.NewDecoder(&out)
@@ -76,7 +76,7 @@ func TestServeRejectsIncompleteActions(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := Serve(t.Context(), &in, &out); err == nil || out.Len() != 0 {
+			if err := Serve(t.Context(), &in, &out, nil); err == nil || out.Len() != 0 {
 				t.Fatalf("bad action produced %d bytes, error %v", out.Len(), err)
 			}
 		})

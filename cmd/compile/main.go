@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/compiler"
 )
 
@@ -14,7 +16,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: compile -action <request >result")
 		os.Exit(2)
 	}
-	if err := compiler.Serve(context.Background(), os.Stdin, os.Stdout); err != nil {
+	if err := compiler.Serve(context.Background(), os.Stdin, os.Stdout, func() (backend.Backend, error) { return llvm.New(llvm.Config{}) }); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
