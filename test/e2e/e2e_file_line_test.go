@@ -7,6 +7,34 @@ import (
 	"testing"
 )
 
+// canonicalWorkDir returns the slash-normalized directory path matching what a
+// child `llgo` subprocess observes from os.Getwd() when invoked with cmd.Dir.
+// On Unix (notably macOS /var -> /private/var), os.Getwd resolves directory
+// symlinks; on Windows, os.Getwd preserves 8.3 short path components such as
+// RUNNER~1 that filepath.EvalSymlinks would expand to long names.
+func canonicalWorkDir(dir string) string {
+	if runtime.GOOS != "windows" {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.ToSlash(resolved)
+		}
+	}
+	return filepath.ToSlash(dir)
+}
+
+func assertNoLocalDirLeak(t *testing.T, label, text, dir string) {
+	t.Helper()
+	raw := filepath.ToSlash(dir)
+	if strings.Contains(text, raw) {
+		t.Fatalf("%s leaked local dir %q:\n%s", label, raw, text)
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		evalSlash := filepath.ToSlash(resolved)
+		if evalSlash != raw && strings.Contains(text, evalSlash) {
+			t.Fatalf("%s leaked resolved local dir %q:\n%s", label, evalSlash, text)
+		}
+	}
+}
+
 const fileLineCPkgSrc = `package c
 
 type Char int8
@@ -100,11 +128,7 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	if mainUntrimmedIR == "" {
 		t.Fatalf("missing untrimmed main IR in:\n%s", untrimmedDump)
 	}
-	evalModDir := modDir
-	if resolved, err := filepath.EvalSymlinks(modDir); err == nil {
-		evalModDir = resolved
-	}
-	normModDir := filepath.ToSlash(evalModDir)
+	normModDir := canonicalWorkDir(modDir)
 	if !strings.Contains(mainUntrimmedIR, normModDir+"/main.go\\00") {
 		t.Fatalf("untrimmed main IR missing full path %q:\n%s", normModDir+"/main.go\\00", mainUntrimmedIR)
 	}
@@ -141,9 +165,7 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	if !strings.Contains(mainTrimmedIR, `c"example.com/flir/main.go\00"`) {
 		t.Fatalf("trimmed main IR missing module-relative path:\n%s", mainTrimmedIR)
 	}
-	if strings.Contains(mainTrimmedIR, normModDir) {
-		t.Fatalf("trimmed main IR leaked local modDir %q:\n%s", normModDir, mainTrimmedIR)
-	}
+	assertNoLocalDirLeak(t, "trimmed main IR", mainTrimmedIR, modDir)
 	if !strings.Contains(mainTrimmedIR, `c"example.com/flir/virtual.xgo\00"`) {
 		t.Fatalf("trimmed main IR missing trimmed relative //line override example.com/flir/virtual.xgo:\n%s", mainTrimmedIR)
 	}
@@ -274,11 +296,7 @@ func TestE2E_FileLine_NativeExec(t *testing.T) {
 
 	writeTestFile(t, modDir, "main.go", mainSrc)
 
-	evalModDir := modDir
-	if resolved, err := filepath.EvalSymlinks(modDir); err == nil {
-		evalModDir = resolved
-	}
-	normModDir := filepath.ToSlash(evalModDir)
+	normModDir := canonicalWorkDir(modDir)
 	for _, tc := range []struct {
 		name     string
 		opt      string
@@ -308,9 +326,7 @@ func TestE2E_FileLine_NativeExec(t *testing.T) {
 			if tc.trimPath {
 				wantFileLine = "FILE=example.com/fileline/main.go"
 				wantOverrideRel = "OVERRIDE_REL=example.com/fileline/other.go 100"
-				if strings.Contains(lines[0], normModDir) || strings.Contains(lines[2], normModDir) {
-					t.Fatalf("%s: -trimpath leaked local dir %q in output:\n%s", tc.name, normModDir, got)
-				}
+				assertNoLocalDirLeak(t, tc.name+" -trimpath", lines[0]+"\n"+lines[2], modDir)
 			}
 			if lines[0] != wantFileLine {
 				t.Fatalf("%s: line 0 = %q, want %q", tc.name, lines[0], wantFileLine)
