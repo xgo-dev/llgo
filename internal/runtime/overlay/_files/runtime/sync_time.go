@@ -64,6 +64,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if s == nil {
 		return
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	if rtCanSemaAcquire(s) {
 		return
 	}
@@ -71,8 +72,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	lst := &rtSemaTable[b]
 	// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
 	w := (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
-	w.addr = s
-	w.g = rtCurrentG()
+	w.addr, w.g = s, rtCurrentG()
 	lst.lock.lock()
 	if rtCanSemaAcquire(s) {
 		lst.lock.unlock()
@@ -480,7 +480,7 @@ func rtCallTimerFunc(f func(any, uintptr, int64), arg any, seq uintptr, delta in
 
 //go:nosplit
 func rtTimerCount() int {
-	if rtMultiM == 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		return int(rtAtomicLoadRelaxed32(&rtTimerCnt))
 	}
 	return int(rtAtomicLoad32(&rtTimerCnt) + rtAtomicLoadSeq32(&rtTimersRunning))
@@ -511,7 +511,7 @@ func rtTimersPoll(now int64) int {
 		if rtTimersRunning != 0 {
 			return 0
 		}
-		rtTimersRunning = 1
+		rtAtomicStore32(&rtTimersRunning, 1)
 	} else if !rtAtomicCas32(&rtTimersRunning, 0, 1) {
 		return 0
 	}
@@ -572,7 +572,7 @@ func rtTimersPoll(now int64) int {
 			now = osNanotime()
 		}
 		if rtMultiM == 0 {
-			rtTimersRunning = 0
+			rtAtomicStore32(&rtTimersRunning, 0)
 			return totalFired
 		}
 		rtAtomicStoreSeq32(&rtTimersRunning, 0)
@@ -591,6 +591,7 @@ func rtTimersPoll(now int64) int {
 
 //go:nosplit
 func rtTimerNotifySched() {
+	rtSysmonWake()
 	if rtMultiM == 0 {
 		return
 	}
@@ -605,19 +606,25 @@ func rtTimerNotifySched() {
 }
 
 //go:nosplit
-func rtTimerNew(when, period int64) unsafe.Pointer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.when = when
-	t.period = period
-	t.heapIdx = -1
-	if when > 0 {
+func rtTimerPushNew(t *rtTimer) {
+	if t.when > 0 {
 		rtTimerLockForPush()
 		t.active = true
 		rtTimerHeapPushLocked(t)
 		rtTimerLock.unlock()
 		rtTimerNotifySched()
 	}
-	return unsafe.Pointer(t)
+}
+
+//go:nosplit
+func rtTimerNew(when, period int64, wakeG *g) *rtTimer {
+	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+	t.when = when
+	t.period = period
+	t.wakeG = wakeG
+	t.heapIdx = -1
+	rtTimerPushNew(t)
+	return t
 }
 
 //go:nosplit
@@ -630,13 +637,7 @@ func rtTimerNewWithFunc(when, period int64, f func(any, uintptr, int64), arg any
 	t.arg = arg
 	t.seq = seq
 	t.heapIdx = -1
-	if when > 0 {
-		rtTimerLockForPush()
-		t.active = true
-		rtTimerHeapPushLocked(t)
-		rtTimerLock.unlock()
-		rtTimerNotifySched()
-	}
+	rtTimerPushNew(t)
 	return unsafe.Pointer(t)
 }
 
@@ -648,13 +649,7 @@ func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
 	t.rawCb = cb
 	t.rawArg = arg
 	t.heapIdx = -1
-	if when > 0 {
-		rtTimerLockForPush()
-		t.active = true
-		rtTimerHeapPushLocked(t)
-		rtTimerLock.unlock()
-		rtTimerNotifySched()
-	}
+	rtTimerPushNew(t)
 	return unsafe.Pointer(t)
 }
 
@@ -741,7 +736,7 @@ func rtSleepNs(ns int64) {
 		return
 	}
 	if rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
-		t := (*rtTimer)(rtTimerNew(deadline, 0))
+		t := rtTimerNew(deadline, 0, rtCurrentG())
 		rtMainWaitFlag(&t.fired)
 		return
 	}

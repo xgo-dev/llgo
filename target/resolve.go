@@ -437,7 +437,7 @@ func finalizeSpec(spec *Spec) {
 	if goarchLower == "wasm" || goarchLower == "wasm32" || goarchLower == "wasm64" || strings.HasPrefix(tripleLower, "wasm") {
 		caps |= CapWasm
 	}
-	if isBareMetalSpec(spec.Triple, spec.GOOS, spec.BuildTags) {
+	if !caps.Has(CapWasm) && isBareMetalSpec(spec.Triple, spec.GOOS, spec.Libc, spec.BuildTags) {
 		caps |= CapEmbedded | CapELF
 	}
 	// Bare-metal embedded targets never use host OS syscalls or DWARF libunwind EH,
@@ -484,10 +484,15 @@ func finalizeSpec(spec *Spec) {
 		} else {
 			ptrSize, wordSize, i64Align = 4, 8, 8
 		}
-	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || goarchLower == "arm":
-		ptrSize, wordSize, i64Align = 4, 4, 4
 	case goarchLower == "avr" || strings.HasPrefix(tripleLower, "avr"):
 		ptrSize, wordSize, i64Align = 2, 2, 1
+	case strings.HasPrefix(tripleLower, "riscv64") ||
+		strings.HasPrefix(tripleLower, "aarch64") ||
+		strings.HasPrefix(tripleLower, "arm64") ||
+		strings.HasPrefix(tripleLower, "x86_64"):
+		ptrSize, wordSize, i64Align = 8, 8, 8
+	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || goarchLower == "arm":
+		ptrSize, wordSize, i64Align = 4, 4, 4
 	}
 
 	if spec.GC == "" {
@@ -499,6 +504,9 @@ func finalizeSpec(spec *Spec) {
 		default:
 			spec.GC = "precise"
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(spec.GC), "bdwgc") && !slices.Contains(spec.BuildTags, "llgo_bdwgc") {
+		spec.BuildTags = append(spec.BuildTags, "llgo_bdwgc")
 	}
 	if spec.Scheduler == "" {
 		if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {

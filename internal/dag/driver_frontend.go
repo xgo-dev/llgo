@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
@@ -141,6 +142,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 		return nil, err
 	}
 
+	effectiveTags := effectiveBuildTagsForConfig(cfg.BuildTags, cfg.GCProfile, spec)
 	// Stage 0: resolve package graph in-process with overlaid stdlib packages.
 	loadStart := time.Now()
 	graph := preloaded
@@ -149,7 +151,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 			Dir:         cfg.Dir,
 			Target:      spec,
 			GoToolchain: goTC,
-			BuildTags:   cfg.BuildTags,
+			BuildTags:   effectiveTags,
 			Overlay:     effectiveOverlay,
 		}
 		graph, err = pkgCfg.LoadGraph(patterns...)
@@ -263,7 +265,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
-				srcDigest, err := d.computeNodeSourceDigest(pkgNode, pkgPath, spec, goTC, cfg.BuildTags, effectiveOverlay)
+				srcDigest, err := d.computeNodeSourceDigest(pkgNode, pkgPath, spec, goTC, effectiveTags, effectiveOverlay)
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
@@ -397,13 +399,17 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 			depDigests[p] = l2ByPkg[p].summaryDigest
 		}
 	}
+	coroMode, err := parseCoroMode(cfg.CoroMode, spec)
+	if err != nil {
+		return nil, err
+	}
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
+		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
-
 	facts, planHit := d.planCache.Get(planKey)
 	if !planHit {
 		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {

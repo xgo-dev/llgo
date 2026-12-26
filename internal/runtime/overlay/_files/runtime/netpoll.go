@@ -286,6 +286,7 @@ func rtPollReset(ctx uintptr, mode int) int {
 	if ctx == 0 {
 		return pollErrClosing
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	rtPollLock.lock()
 	err := rtPollCheckErrLocked(pd, mode)
@@ -346,6 +347,7 @@ func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
 	rtPollSetWaiterLocked(pd, mode, rtCurrentG())
 	gopark(waitReasonNetpoll)
 	rtPollLock.unlock()
+	rtSysmonWake()
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 		rtWakeP()
 	}
@@ -357,6 +359,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if ctx == 0 {
 		return pollErrClosing
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	gp := rtCurrentG()
 
@@ -381,6 +384,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if rtCanSuspend() {
 		gopark(waitReasonNetpoll)
 		rtPollLock.unlock()
+		rtSysmonWake()
 		frame := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
 		frame.pd = pd
 		frame.seq = seq
@@ -393,12 +397,17 @@ func rtPollWait(ctx uintptr, mode int) int {
 		return pollNoError
 	}
 	rtPollLock.unlock()
+	rtSysmonWake()
 	netpollArm(pd, mode)
 
 	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G).
 	netpollPoll(0)
 
 	for {
+		var parkSeq uint32
+		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
+		}
 		rtPollLock.lock()
 		if pd.seq != seq {
 			rtPollLock.unlock()
@@ -421,9 +430,14 @@ func rtPollWait(ctx uintptr, mode int) int {
 			rtPollLock.unlock()
 			return pollNoError
 		}
+		rtPollSetWaiterLocked(pd, mode, gp)
 		rtPollLock.unlock()
 
-		rtScheduleStep(true)
+		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+			rtLockedMParkPoll(rtCurrentM(), gp, parkSeq)
+		} else {
+			rtScheduleStep(true)
+		}
 	}
 }
 

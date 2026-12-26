@@ -144,7 +144,7 @@ func (s *Spec) IsBareMetal() bool {
 	if isWasmSpec(s) {
 		return false
 	}
-	return s.IsEmbedded() || isBareMetalSpec(s.Triple, s.GOOS, s.BuildTags)
+	return s.IsEmbedded() || isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
 }
 
 // IsFreestanding reports whether s targets a freestanding environment without
@@ -168,9 +168,12 @@ func isWasmSpec(s *Spec) bool {
 		strings.HasPrefix(triple, "wasm")
 }
 
-func isBareMetalSpec(triple, goos string, buildTags []string) bool {
+func isBareMetalSpec(triple, goos, libc string, buildTags []string) bool {
 	goosLower := strings.ToLower(goos)
 	if goosLower == "none" || goosLower == "baremetal" {
+		return true
+	}
+	if isBareMetalLibc(libc) {
 		return true
 	}
 	tripleLower := strings.ToLower(triple)
@@ -180,6 +183,14 @@ func isBareMetalSpec(triple, goos string, buildTags []string) bool {
 		strings.HasPrefix(tripleLower, "avr") ||
 		strings.HasPrefix(tripleLower, "xtensa") ||
 		slices.Contains(buildTags, "baremetal")
+}
+
+func isBareMetalLibc(libc string) bool {
+	switch strings.ToLower(strings.TrimSpace(libc)) {
+	case "picolibc", "newlib", "newlib-esp32", "avr-libc":
+		return true
+	}
+	return false
 }
 
 // Finalize recomputes s's derived ABI widths and capability bitmask after

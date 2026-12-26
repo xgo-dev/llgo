@@ -94,13 +94,11 @@ func wrapHostOnePtrDefined(p *int) hostOnePtrDefined {
 	return hostOnePtrDefined{P: p}
 }
 
-//llgo:cdecl
 type cdeclHostOnePtr struct {
 	_ structs.HostLayout
 	P *int
 }
 
-//llgo:cdecl
 type cdeclZeroOnePtr struct {
 	_ struct{}
 	P *int

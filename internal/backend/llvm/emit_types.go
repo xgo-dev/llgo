@@ -219,6 +219,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	}
+	if spec.HasAttr(lir.AttrNoTailCalls) {
+		attrs = append(attrs, `"disable-tail-calls"="true"`)
+	}
 	if isDef && e.dbg != nil {
 		// Prevent LLVM's MachineOutliner (enabled by default at -O2 on Apple
 		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call
@@ -242,11 +245,8 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.Platform.WasmExportName != "" {
 		attrs = append(attrs, fmt.Sprintf(`"wasm-export-name"="%s"`, escapeLLVMString(spec.Platform.WasmExportName)))
 	}
-	if isDef && e.rt.isEmbedded {
-		switch spec.Sym {
-		case "memcpy", "memmove", "memset", "bcmp", "memcmp":
-			attrs = append(attrs, `"no-builtins"`)
-		}
+	if isDef && e.rt.isEmbedded && isEmbeddedNoBuiltinsSym(spec.Sym) {
+		attrs = append(attrs, `"no-builtins"`)
 	}
 	if isDef && spec.Platform.Interrupt != "" {
 		ia, err := llvmInterruptAttr(e.rt.triple, spec.Platform.Interrupt)
@@ -269,6 +269,18 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	e.attrGroups = append(e.attrGroups, key)
 	e.attrGroupID[key] = id
 	return id, nil
+}
+
+func isEmbeddedNoBuiltinsSym(sym string) bool {
+	switch sym {
+	case "memcpy", "memmove", "memset", "bcmp", "memcmp",
+		"__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8",
+		"__aeabi_memmove", "__aeabi_memmove4", "__aeabi_memmove8",
+		"__aeabi_memset", "__aeabi_memset4", "__aeabi_memset8",
+		"__aeabi_memclr", "__aeabi_memclr4", "__aeabi_memclr8":
+		return true
+	}
+	return false
 }
 
 func llvmInterruptAttr(triple, mode string) (string, error) {

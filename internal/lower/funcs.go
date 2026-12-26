@@ -35,6 +35,7 @@ type pkgLowerer struct {
 	srcFileMap      map[uint32]uint32
 	debugTypeMap    map[goir.TypeID]lir.DebugTypeID
 	synthDebugTypes map[string]lir.DebugTypeID
+	mayRecover      map[string]bool
 	cfenceSiteCount int
 }
 
@@ -178,6 +179,8 @@ type funcLowerMeta struct {
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
+	deferMaskSlot   ssa.ValueID
+	deferLiveSlots  []ssa.ValueID
 }
 
 type deferEntry struct {
@@ -320,6 +323,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		spec.Linkage = lir.LinkWeakODR
 	}
 	applyResumeFuncAttrs(pl.pkg, fn, &spec)
+	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
 	if targetlower.IsWasm(pl.opts.Target) {
 		if fn.IsDefined() && fn.WasmExportName() != "" {
 			spec.Platform.WasmExportName = fn.WasmExportName()
@@ -661,6 +665,10 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 
 	case goir.BlockIf:
 		cond := fl.getVal(gb.Control(0))
+		if fl.goFn.Value(gb.Control(0)).HasFlag(goir.FlagUnlikely) {
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			cond = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", cond, cFalse)
+		}
 		succs := fl.recordOutgoingEdges(gb)
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
 

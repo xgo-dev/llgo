@@ -77,6 +77,9 @@ func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) { _ = raw; osExit(2) }
 func ehActivePanicPtr() unsafe.Pointer { return nil }
 
 //go:nosplit
+func ehInUnwind() bool { return false }
+
+//go:nosplit
 func ehScanPanicPtr(raw unsafe.Pointer) { _ = raw }
 
 //go:nosplit

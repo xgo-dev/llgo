@@ -18,14 +18,15 @@ type initStmtKey struct {
 }
 
 type analyzeState struct {
-	opts               PlanOptions
-	pf                 *ProgramFacts
-	pkgByPath          map[string]*goir.RawSummary
-	sortedPkgPaths     []string
-	pkgSeedAll         map[string]bool
-	pkgSkipCrossInline map[string]bool
-	requestedSharedStd map[string]bool
-	effectiveSharedStd map[string]bool
+	opts                   PlanOptions
+	pf                     *ProgramFacts
+	pkgByPath              map[string]*goir.RawSummary
+	sortedPkgPaths         []string
+	pkgSeedAll             map[string]bool
+	pkgSkipCrossInline     map[string]bool
+	pkgSuppressLoopPreempt map[string]bool
+	requestedSharedStd     map[string]bool
+	effectiveSharedStd     map[string]bool
 
 	funcBySym     map[string]funcRecord
 	defToInitStmt map[string][]initStmtKey
@@ -89,32 +90,33 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 			inlineSummaries: make(map[string]goir.FuncSummary),
 			pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		},
-		pkgByPath:            make(map[string]*goir.RawSummary, len(summaries)),
-		pkgSeedAll:           make(map[string]bool),
-		pkgSkipCrossInline:   make(map[string]bool),
-		requestedSharedStd:   make(map[string]bool, len(opts.KeepAllSafeStd)),
-		effectiveSharedStd:   make(map[string]bool, len(opts.KeepAllSafeStd)),
-		funcBySym:            make(map[string]funcRecord, totalFuncs),
-		defToInitStmt:        make(map[string][]initStmtKey),
-		symRefsPkg:           make(map[string][]string),
-		importersOf:          make(map[string][]string),
-		inImportGraph:        make(map[string]bool, len(summaries)),
-		pkgReachable:         make(map[string]bool, len(summaries)),
-		pkgInitReachable:     make(map[string]bool, len(summaries)),
-		initStmtLive:         make(map[string][]bool, len(summaries)),
-		symReachable:         make(map[string]bool, totalFuncs),
-		funcReachable:        make(map[string]bool, totalFuncs),
-		slotCalled:           make(map[string]bool),
-		liveBoxedBySlot:      make(map[string]map[string]struct{}),
-		liveBoxedByMethodKey: make(map[string]map[string]struct{}),
-		pkgMethodsByKey:      make(map[string]map[string][]string, len(summaries)),
-		liveMethodNames:      make(map[string]bool),
-		ifaceMethodSets:      make(map[string][]string),
-		qualSlotsByBare:      make(map[string][]string),
-		liveRecvSlots:        make(map[string]map[string]recvSlotTarget),
-		slotNoDevirt:         make(map[string]bool),
-		allMTActivated:       opts.PluginHostOpenWorld,
-		methodMetaActivated:  opts.PluginHostOpenWorld,
+		pkgByPath:              make(map[string]*goir.RawSummary, len(summaries)),
+		pkgSeedAll:             make(map[string]bool),
+		pkgSkipCrossInline:     make(map[string]bool),
+		pkgSuppressLoopPreempt: make(map[string]bool),
+		requestedSharedStd:     make(map[string]bool, len(opts.KeepAllSafeStd)),
+		effectiveSharedStd:     make(map[string]bool, len(opts.KeepAllSafeStd)),
+		funcBySym:              make(map[string]funcRecord, totalFuncs),
+		defToInitStmt:          make(map[string][]initStmtKey),
+		symRefsPkg:             make(map[string][]string),
+		importersOf:            make(map[string][]string),
+		inImportGraph:          make(map[string]bool, len(summaries)),
+		pkgReachable:           make(map[string]bool, len(summaries)),
+		pkgInitReachable:       make(map[string]bool, len(summaries)),
+		initStmtLive:           make(map[string][]bool, len(summaries)),
+		symReachable:           make(map[string]bool, totalFuncs),
+		funcReachable:          make(map[string]bool, totalFuncs),
+		slotCalled:             make(map[string]bool),
+		liveBoxedBySlot:        make(map[string]map[string]struct{}),
+		liveBoxedByMethodKey:   make(map[string]map[string]struct{}),
+		pkgMethodsByKey:        make(map[string]map[string][]string, len(summaries)),
+		liveMethodNames:        make(map[string]bool),
+		ifaceMethodSets:        make(map[string][]string),
+		qualSlotsByBare:        make(map[string][]string),
+		liveRecvSlots:          make(map[string]map[string]recvSlotTarget),
+		slotNoDevirt:           make(map[string]bool),
+		allMTActivated:         opts.PluginHostOpenWorld,
+		methodMetaActivated:    opts.PluginHostOpenWorld,
 	}
 
 	a.indexSummaries(summaries)
@@ -140,6 +142,7 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		}
 	}
 	a.finalizeSortedSlotTargets()
+	a.pf.loopPreemptActive = a.opts.EnableLoopPreempt && (a.pf.caps.RuntimeInitFlags&goir.UsesGoSpawn != 0 || a.pf.hasCCallback || a.opts.PluginHostOpenWorld)
 	a.propagateCallFacts()
 	a.buildIfaceSlots()
 	a.buildFactoryMethods()
@@ -175,6 +178,9 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 		}
 		if pol.SkipCrossPkgInline() {
 			a.pkgSkipCrossInline[pkgPath] = true
+		}
+		if pol.SuppressLoopPreempt() {
+			a.pkgSuppressLoopPreempt[pkgPath] = true
 		}
 
 		for i := range s.Funcs {
@@ -387,6 +393,9 @@ func (a *analyzeState) markSymReachable(sym string) {
 	if sym == "" || a.symReachable[sym] {
 		return
 	}
+	if sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault" {
+		a.pf.hasPanicOnFault = true
+	}
 	a.symReachable[sym] = true
 	a.symQueue = append(a.symQueue, sym)
 }
@@ -394,6 +403,9 @@ func (a *analyzeState) markSymReachable(sym string) {
 func (a *analyzeState) markFuncReachable(sym string) {
 	if sym == "" || a.funcReachable[sym] {
 		return
+	}
+	if sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault" {
+		a.pf.hasPanicOnFault = true
 	}
 	if _, ok := a.funcBySym[sym]; !ok {
 		return

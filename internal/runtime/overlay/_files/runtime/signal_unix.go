@@ -458,6 +458,7 @@ func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 	}
 	gopark(waitReasonNetpoll)
 	rtPollLock.unlock()
+	rtSysmonWake()
 	rtSigWakeIdleWaiters()
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 		rtWakeP()
@@ -507,6 +508,7 @@ func rtSignalRecv() uint32 {
 		if rtCanSuspend() {
 			gopark(waitReasonNetpoll)
 			rtPollLock.unlock()
+			rtSysmonWake()
 			rtSigWakeIdleWaiters()
 			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 			netpollArm(pd, 'r')
@@ -517,6 +519,7 @@ func rtSignalRecv() uint32 {
 			return 0
 		}
 		rtPollLock.unlock()
+		rtSysmonWake()
 		rtSigWakeIdleWaiters()
 		rtScheduleStep(true)
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 0)

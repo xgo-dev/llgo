@@ -3,31 +3,34 @@ package coro_test
 import "testing"
 
 // TestFormalSchedDynamicGOMAXPROCSRetirementWakeup exhaustively verifies the
-// M0-park vs dynamic-GOMAXPROCS worker-retirement handshake in runtime/sched_m.go
-// and runtime/sched_loop.go.
+// gMainM-park vs dynamic-GOMAXPROCS(2->1) P-retirement handshake in
+// runtime/sched_p.go (rtReleasePCommon / rtOnSetGOMAXPROCS), runtime/sched_m.go
+// (rtWorkerLoop / rtNotifyMainIfAllIdle), and runtime/sched_loop.go
+// (rtScheduleStepWait).
 //
-// Invariant: whenever runnable work exists in the global run queue (globLen > 0)
-// and GOMAXPROCS has shrunk to 1 (so worker M1 must retire rather than run work),
-// it is impossible to reach a quiescent state where both M0 and M1 are blocked
-// in futex wait simultaneously (zero lost wakeups).
+// Invariant: whenever runnable work exists on a retired P (id >= GOMAXPROCS)
+// after GOMAXPROCS shrinks 2 -> 1 and worker M1 releases that P and parks via
+// rtWorkerParkEnter, it is impossible to reach a quiescent state where both
+// gMainM (parked on gMainM.parkFutex) and M1 (parked on rtWorkerWakeSeq) are
+// blocked in futex wait simultaneously while globLen > 0 (zero lost wakeups).
 func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 	type m0PC uint8
 	const (
 		m0Start m0PC = iota
 		m0ReadSeq
 		m0SetIdle
-		m0CheckedWork // observed globLen==0 && activeWorker running
+		m0CheckedWork // observed globLen==0 && worker not yet parked
 		m0Sleeping    // blocked in osFutexWait(&gMainM.parkFutex, seq, -1)
 		m0Awake       // woke up or aborted sleep and can drain globRunq
 	)
 	type m1PC uint8
 	const (
-		m1RunningG   m1PC = iota // executing last G before observing GOMAXPROCS==1
-		m1Drained                // drained runnable G into globRunq (globLen==1)
-		m1Notified               // ran retirement wake hook
-		m1RetiredSet             // incremented rtRetiredWorkers and set cState=Idle
-		m1PostRetire             // ran post-retire main wake check
-		m1Sleeping               // blocked in osFutexWait(&rtRetiredSeq, seq, -1)
+		m1HoldRetiredP  m1PC = iota // holding retired P (id >= GOMAXPROCS=1) with local work
+		m1DrainedToGlob             // rtReleasePCommon drained local work -> globRunqPush (globLen=1)
+		m1ReleasedPBit              // cleared rtRunningPMask bit and entered no-P path
+		m1ParkEnter                 // rtWorkerParkEnter incremented parked worker count
+		m1NotifyCheck               // rtNotifyMainIfAllIdle / rtOnSetGOMAXPROCS wake check
+		m1Sleeping                  // blocked in osFutexWait(&rtWorkerWakeSeq, seq, -1)
 	)
 	type state struct {
 		m0          m0PC
@@ -36,7 +39,7 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 		parkSeq     uint8 // gMainM.parkFutex sequence (bounded mod 8)
 		m0SavedSeq  uint8
 		m0Idle      bool
-		m1Retired   bool
+		m1Parked    bool
 		m0WokenFlag bool // osFutexWake(&gMainM.parkFutex) arrived while m0 sleeping
 	}
 
@@ -48,8 +51,8 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 		return st
 	}
 
-	explore := func(wakeMainOnDrainAndRetire bool) (states int, deadlocked bool) {
-		init := state{m0: m0Start, m1: m1RunningG}
+	explore := func(wakeMainOnShrinkAndDrain bool) (states int, deadlocked bool) {
+		init := state{m0: m0Start, m1: m1HoldRetiredP}
 		visited := map[state]bool{init: true}
 		queue := []state{init}
 
@@ -69,7 +72,7 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 				return states, true
 			}
 
-			// M0 transitions (rtScheduleStepWait while waiting for done flag).
+			// gMainM transitions (rtScheduleStepWait while waiting for done flag).
 			switch cur.m0 {
 			case m0Start:
 				next := cur
@@ -83,8 +86,8 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 				enqueue(next)
 			case m0SetIdle:
 				next := cur
-				// M0 only sleeps if globLen == 0 and at least one worker is not retired.
-				if cur.globLen == 0 && !cur.m1Retired {
+				// gMainM sleeps iff globLen == 0 and worker M1 is still active.
+				if cur.globLen == 0 && !cur.m1Parked {
 					next.m0 = m0CheckedWork
 				} else {
 					next.m0Idle = false
@@ -111,37 +114,41 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 				}
 			}
 
-			// M1 transitions (finishes G, observes mp.id >= rtMaxProcsVal == 1, retires).
+			// Worker M1 transitions (observes curP.id >= rtNumProcs()==1, drains
+			// retired P via rtReleasePCommon, and parks at 0 Hz via rtWorkerParkEnter).
 			switch cur.m1 {
-			case m1RunningG:
+			case m1HoldRetiredP:
 				next := cur
 				next.globLen = 1
-				next.m1 = m1Drained
+				next.m1 = m1DrainedToGlob
 				enqueue(next)
-			case m1Drained:
+			case m1DrainedToGlob:
 				next := cur
-				if wakeMainOnDrainAndRetire && cur.globLen > 0 {
+				if wakeMainOnShrinkAndDrain && cur.globLen > 0 {
+					// rtOnSetGOMAXPROCS(prev, 1) + rtWakeP() under GOMAXPROCS=1
+					// routes wakeup directly to gMainM via rtWakeMainM().
 					next = wakeMain(next)
 				}
-				next.m1 = m1Notified
+				next.m1 = m1ReleasedPBit
 				enqueue(next)
-			case m1Notified:
+			case m1ReleasedPBit:
 				next := cur
-				next.m1Retired = true
-				next.m1 = m1RetiredSet
+				next.m1Parked = true
+				next.m1 = m1ParkEnter
 				enqueue(next)
-			case m1RetiredSet:
+			case m1ParkEnter:
 				next := cur
-				if wakeMainOnDrainAndRetire {
-					// All active workers retired -> unconditional rtWakeMainM().
+				if wakeMainOnShrinkAndDrain {
+					// Worker parked after releasing retired P -> rtWakeMainM()
+					// when GOMAXPROCS==1 (via rtOnSetGOMAXPROCS / rtWakeP).
 					next = wakeMain(next)
 				} else if cur.globLen == 0 {
-					// Buggy rtNotifyMainIfAllIdle skipped wake because globLen > 0.
+					// Buggy rtNotifyMainIfAllIdle skips wake because globLen > 0.
 					next = wakeMain(next)
 				}
-				next.m1 = m1PostRetire
+				next.m1 = m1NotifyCheck
 				enqueue(next)
-			case m1PostRetire:
+			case m1NotifyCheck:
 				next := cur
 				next.m1 = m1Sleeping
 				enqueue(next)
@@ -152,7 +159,7 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 
 	okStates, okDeadlock := explore(true)
 	if okDeadlock {
-		t.Fatalf("fixed worker-retirement protocol still reached lost-wakeup deadlock (explored %d states)", okStates)
+		t.Fatalf("fixed P-retirement protocol still reached lost-wakeup deadlock (explored %d states)", okStates)
 	}
 	if okStates < 20 {
 		t.Fatalf("unexpectedly small state space: %d", okStates)
@@ -160,7 +167,7 @@ func TestFormalSchedDynamicGOMAXPROCSRetirementWakeup(t *testing.T) {
 
 	mutStates, mutDeadlock := explore(false)
 	if !mutDeadlock {
-		t.Fatalf("mutant without rtWakeMainM on retirement/drain unexpectedly passed (%d states)", mutStates)
+		t.Fatalf("mutant without rtWakeMainM on GOMAXPROCS=1 P-retire/drain unexpectedly passed (%d states)", mutStates)
 	}
-	t.Logf("BFS verified dynamic GOMAXPROCS worker-retirement wakeup: fixed=%d states (0 deadlocks), mutant caught at %d states", okStates, mutStates)
+	t.Logf("BFS verified dynamic GOMAXPROCS P-retire wakeup: fixed=%d states (0 deadlocks), mutant caught at %d states", okStates, mutStates)
 }

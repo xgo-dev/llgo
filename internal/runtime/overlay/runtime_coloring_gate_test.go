@@ -349,7 +349,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	color0 := []string{
 		"runtime.tlsPtr", "runtime.rtCurrentM",
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
-		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32",
+		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32", "runtime.rtAtomicStoreRelaxed32",
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
@@ -421,7 +421,11 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepWait",
 		"runtime.rtWorkerLoop", "runtime.rtExitIdleM", "runtime.rtMainWaitFlag",
 		"runtime.rtTimersPoll", "runtime.netpollPoll",
-		"runtime.entersyscall", "runtime.exitsyscall",
+		"runtime.preemptPoll",
+		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
+		"runtime.exitsyscallSlow", "runtime.rtSysmonRetakeOne", "runtime.rtSysmonLoop",
+		"runtime.rtReacquirePFromSyscall", "runtime.rtEnsurePForGo",
+		"runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
 	}
 	for _, sym := range color2 {
 		fn := out.cgu.Func(sym)
@@ -448,7 +452,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.chansend", "runtime.chanrecv", "runtime.chanrecvGo",
 		"runtime.selectgo", "runtime.rtSemaAcquire", "runtime.rtNotifyWait",
 		"runtime.rtPollWait", "runtime.Gosched", "runtime.rtSleepNs",
-		"runtime.coroswitch",
+		"runtime.coroswitch", "runtime.preemptCheck",
 	}
 	if fullRuntime {
 		color3LeafInitiators = append(color3LeafInitiators, "time.Sleep")
@@ -573,15 +577,21 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 	// Explicit allowlists of runtime functions permitted to mutate curG or cState.
 	allowedCurGWriters := map[string]bool{
 		"rtStepG": true, "coroswitch": true, "rtInitMainThread": true,
-		"rtCurrentG": true, "rtWorkerEntry": true, "rtAttachForeignM": true,
+		"rtCurrentG": true, "rtWorkerEntry": true, "rtSysmonEntry": true,
+		"rtAttachForeignM": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 	}
 	allowedCStateWriters := map[string]bool{
 		"gcStopTheWorld": true, "gcStartTheWorld": true, "gcSTWPark": true,
 		"rtInitMainThread": true, "rtAttachForeignM": true, "rtSpawnWorkerM": true,
-		"rtWorkerEntry": true, "rtWorkerLoop": true, "rtExitIdleM": true,
-		"rtScheduleStepWait": true, "netpollPoll": true,
-		"entersyscall": true, "exitsyscall": true,
+		"rtAllocWorkerM": true, "rtWorkerEntry": true, "rtWorkerLoop": true,
+		"rtExitIdleM": true, "rtScheduleStepWait": true, "netpollPoll": true,
+		"entersyscall": true, "entersyscallblock": true,
+		"exitsyscall": true, "exitsyscallSlow": true,
+		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,
+		"rtEnsurePForGo": true, "rtTryYieldPForWaiter": true,
+		"rtLockedMParkWaitFlag": true,
+		"rtLockedMParkPoll":     true, "rtLockedMYield": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 		"darwinSyscallN": true, "darwinX509Syscall": true,
 	}

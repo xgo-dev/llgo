@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -27,24 +26,9 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v46"
-	diskFrontendCacheVersion = 20
+	driverConfigRevision     = "llgo-driver-v48"
+	diskFrontendCacheVersion = 22
 )
-
-// DefaultCacheDir returns the canonical default on-disk artifact cache directory
-// under the current user's cache directory. It returns an error when
-// os.UserCacheDir is unavailable rather than falling back to a predictable
-// shared temp directory.
-func DefaultCacheDir() (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil || strings.TrimSpace(base) == "" {
-		if err == nil {
-			err = errors.New("empty user cache directory")
-		}
-		return "", fmt.Errorf("dag: resolve default cache dir (set CacheDir explicitly): %w", err)
-	}
-	return filepath.Join(base, "llgo-newgen-cache"), nil
-}
 
 func writeLenStr(w io.Writer, s string) {
 	var buf [8]byte

@@ -1,4 +1,4 @@
-// Package llvm implements a pure-Go, zero-CGo Stage 7 backend.Backend that
+// Package llvm implements a pure-Go, zero-CGo backend.Backend that
 // mechanically translates verified lir.CGU units into LLVM 22 textual IR and
 // optionally invokes clang to produce native object files (.o) or bitcode (.bc).
 package llvm
@@ -29,6 +29,7 @@ const (
 	FlagCleanup      uint32 = lir.FlagCleanup
 	FlagTypedGEP     uint32 = lir.FlagTypedGEP
 	FlagContract     uint32 = lir.FlagContract
+	FlagNoInline     uint32 = lir.FlagNoInline
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment into lir.Value.Flags.
