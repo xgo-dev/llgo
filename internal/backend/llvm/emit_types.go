@@ -219,6 +219,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	}
+	if spec.HasAttr(lir.AttrNoTailCalls) {
+		attrs = append(attrs, `"disable-tail-calls"="true"`)
+	}
 	if isDef && e.dbg != nil {
 		// Prevent LLVM's MachineOutliner (enabled by default at -O2 on Apple
 		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call

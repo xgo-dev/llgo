@@ -229,7 +229,6 @@ func TestReflectClosureArrayOfSliceOf(t *testing.T) {
 
 type reflectCallbackArg struct{ Words [7]uint32 }
 
-//llgo:cdecl
 type reflectCallbackAlias = func(reflectCallbackArg) int64
 
 func reflectCallbackWord(arg reflectCallbackArg) int64 { return int64(arg.Words[0]) }
@@ -416,7 +415,6 @@ func TestReflectHigherOrderContainerTypeSelection(t *testing.T) {
 	}
 }
 
-//llgo:cdecl
 type reflectAssignmentAlias = func(int64) int64
 
 func TestReflectHigherOrderNamedFuncAssignment(t *testing.T) {

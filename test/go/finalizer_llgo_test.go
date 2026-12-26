@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !nogc && !wasm
+//go:build llgo && llgo_bdwgc && !baremetal && !nogc && !wasm
 
 package gotest
 
@@ -54,7 +54,7 @@ func getBDWGCFinalizeOnDemand() int32
 //go:linkname setBDWGCFinalizeOnDemand C.GC_set_finalize_on_demand
 func setBDWGCFinalizeOnDemand(enabled int32)
 
-//llgo:type C
+//llgo:cdecl
 type collectorFinalizer func(unsafe.Pointer, unsafe.Pointer)
 
 //go:linkname registerCollectorFinalizer C.GC_register_finalizer

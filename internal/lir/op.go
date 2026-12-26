@@ -36,6 +36,7 @@ const (
 	AttrReadOnly
 	AttrMinSize
 	AttrOptNone
+	AttrNoTailCalls // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
 )
 
 type ParamAttr uint16
@@ -48,7 +49,7 @@ const (
 	ParamSwiftSelf                       // Closure env / MakeFunc context register (X20/R13)
 )
 
-// IntSign records backend-agnostic integer signedness semantics so Stage 7
+// IntSign records backend-agnostic integer signedness semantics so backends
 // target C ABI lowering can derive target-specific extension attributes
 // (e.g., signext vs zeroext) without baking LLVM attributes into LIR.
 type IntSign uint8

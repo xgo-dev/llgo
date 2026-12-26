@@ -190,7 +190,7 @@ func isNoUnwindRuntimeCall(sym string) bool {
 		"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
 		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
 		"runtime.newproc", "runtime.newprocFunc",
-		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck",
+		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
 		"runtime.printbool", "runtime.printcomplex64", "runtime.printcomplex128",
 		"runtime.printeface", "runtime.printfloat", "runtime.printfloat32", "runtime.printfloat64",
 		"runtime.printint", "runtime.printnl", "runtime.printpointer", "runtime.printslice",
@@ -315,6 +315,32 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.lirFn.Value(res).AddFlags(lir.FlagNoUnwind)
 		fl.bindSingleOrTuple(v, res)
 		return nil
+	}
+	if fl.pl.pkg.PkgPath() == "runtime" &&
+		(sym == "runtime.gcCallFinalizerSRetPtr" || sym == "runtime.gcCallFinalizerSRetIface") &&
+		v.NumArgs() == 3 {
+		fnVal := fl.getVal(v.ArgID(0))
+		sretBuf := fl.getVal(v.ArgID(1))
+		argVal := fl.getVal(v.ArgID(2))
+		argPhysT, err := fl.tl.lowerSSAType(v.Arg(2).TypeID())
+		if err != nil {
+			return err
+		}
+		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
+		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+		codePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
+		ls := loweredSig{
+			sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params: []lir.ParamSpec{
+					{TypeID: fl.tl.ptrT, Attr: lir.ParamSRet, ByValSize: MaxScalarAggregateBytes + 8},
+					{TypeID: argPhysT},
+				},
+			},
+			hasSRet:     true,
+			paramOffset: 1,
+		}
+		return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, []ssa.ValueID{sretBuf, argVal}, ls, ssa.NoValue, []ssa.ValueID{sretBuf}, true)
 	}
 	if sym == "crypto/internal/constanttime.boolToUint8" && v.NumArgs() == 1 {
 		b := fl.getVal(v.ArgID(0))
@@ -511,7 +537,11 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	case goir.OpChanSelect:
 		sym = "runtime.selectgo"
 	case goir.OpPreemptCheck:
-		sym = "runtime.preemptCheck"
+		if v.HasFlag(goir.FlagNonBlock) {
+			sym = "runtime.preemptPoll"
+		} else {
+			sym = "runtime.preemptCheck"
+		}
 	default:
 		return fmt.Errorf("unexpected runtime helper op %s", v.Op())
 	}

@@ -15,34 +15,48 @@ type shadowFrame struct {
 }
 
 const (
-	mCStateGo          int32 = 0 // Running Go code (must park on STW request)
-	mCStateInC         int32 = 1 // Inside blocking C/syscall (STW detaches via CAS 1->2)
-	mCStateDetachedSTW int32 = 2 // Detached by STW while in C or idle
-	mCStateIdle        int32 = 3 // Parked in scheduler idle wait (STW-safe)
-	mCStateSTWParked   int32 = 4 // Parked at cooperative STW barrier
+	mCStateGo             int32 = 0 // Running Go code with an attached P (must park on STW)
+	mCStateInC            int32 = 1 // Inside blocking C/syscall; P owned unless retaken
+	mCStateDetachedSTW    int32 = 2 // Detached by STW while in C or idle
+	mCStateIdle           int32 = 3 // Parked in scheduler idle wait or waiting for P (STW-safe)
+	mCStateSTWParked      int32 = 4 // Parked at cooperative STW barrier
+	mCStateDetachedSysmon int32 = 5 // P retaken by sysmon or detached by entersyscallblock
+	mCStateDetachedBoth   int32 = 6 // P detached by sysmon/entersyscallblock and confirmed by STW
 )
 
 // mState holds per-OS-thread runtime state. cState MUST remain at offset 0 to
-// match Stage 6 cabi.go atomic inCSince transitions. Keep field types limited
-// to built-ins, unsafe.Pointer, and self-contained types so standalone
-// layout checks on sched.go type-check cleanly.
+// match cabi atomic inCSince transitions. Keep field types limited to
+// built-ins, unsafe.Pointer, and self-contained types so standalone layout
+// checks on sched.go type-check cleanly.
 type mState struct {
-	cState           int32
-	id               int32
-	isMain           bool
-	spinning         bool
-	activeLoop       bool
-	lockedThread     int32
-	locks            int32
-	inlineSpawnDepth int32
-	tls              *tlsState
-	p                unsafe.Pointer // *pState
-	allNext          *mState
-	parkFutex        uint32
-	schedPollTicks   uint32
-	randState        uint64
-	goidCache        uint64
-	goidCacheEnd     uint64
+	cState            int32
+	id                int32
+	isMain            bool
+	spinning          bool
+	activeLoop        bool
+	lockedThread      int32
+	locks             int32
+	inlineSpawnDepth  int32
+	preemptStepDepth  int32
+	tls               *tlsState
+	p                 unsafe.Pointer // *pState (atomic)
+	oldP              unsafe.Pointer // *pState (affinity hint)
+	allNext           *mState
+	parkFutex         uint32
+	schedPollTicks    uint32
+	syscallTick       uint32
+	sysmonSyscallTick uint32
+	retakePending     uint32
+	inSyscallDetached uint32
+	sysmonInCSince    int64
+	preemptRunSeq     uint32
+	preemptState      uint32
+	preemptInStepG    uint32
+	preemptLastSeq    uint32
+	preemptSinceNs    int64
+	randState         uint64
+	goidCache         uint64
+	goidCacheEnd      uint64
 
 	// Per-M lock-free GC TLAB bins, mcache spans, batched counters, and MemProfile cursor.
 	tlab            [48][2]unsafe.Pointer
@@ -99,7 +113,7 @@ type mState struct {
 	extNode unsafe.Pointer
 	cbStack unsafe.Pointer
 
-	// Prevent cross-M false sharing in rtWorkerMs across 64B and 128B cache lines.
+	// Prevent cross-M false sharing across 64B and 128B cache lines.
 	_padEnd [128]byte
 }
 
@@ -201,6 +215,9 @@ type g struct {
 	goid             uint64
 	status           uint32
 	parkState        uint32
+	lockedCount      uint32
+	lockedParked     uint32
+	mParkFutex       uint32
 	waitReason       uint8
 	parked           bool
 	goexitPending    bool
@@ -213,8 +230,10 @@ type g struct {
 	inlineSudogInUse bool
 	inlineLeafInUse  bool
 	panicOnFault     bool
+	needWorkerM      bool
 	fn               unsafe.Pointer
 	arg              unsafe.Pointer
+	lockedM          *mState
 	schedNext        *g
 	allNext          *g
 	param            unsafe.Pointer
@@ -289,7 +308,7 @@ func rtCanSuspend() bool {
 	if gp == nil && mp.isMain {
 		gp = &rtSched.mainG
 	}
-	return gp != nil && (!gp.isMain || gp.isCoro)
+	return gp != nil && (!gp.isMain || gp.isCoro) && gp.lockedCount == 0
 }
 
 //go:nosplit
@@ -435,9 +454,17 @@ func getClosureCtx() unsafe.Pointer {
 //go:nosplit
 func entersyscall() {
 	mp := rtCurrentM()
-	if mp != nil {
-		mp.activePanic = ehActivePanicPtr()
-		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+	if mp == nil {
+		return
+	}
+	if rtMultiM == 0 && rtNumG > 1 {
+		rtEnableMultiMForce()
+	}
+	mp.activePanic = ehActivePanicPtr()
+	rtAtomicXadd32(&mp.syscallTick, 1)
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+	if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
 	}
 }
 
@@ -447,117 +474,21 @@ func exitsyscall() {
 	if mp == nil {
 		return
 	}
-	for {
-		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
-			if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-				mp.activePanic = nil
-				mp.cbUnwindRoot = nil
-				return
-			}
-			gcSTWPark()
-			mp.activePanic = nil
-			mp.cbUnwindRoot = nil
-			return
-		}
-		seq := rtAtomicLoad32(&gcSTWSeq)
+	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			gcSTWPark()
 		}
-	}
-}
-
-//go:nosplit
-func preemptCheck() {
-	gcSTWCheck()
-}
-
-// --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
-
-//go:nosplit
-func rtResumeCodePtr(fn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32) uintptr {
-	mp := rtCurrentM()
-	mp.scratchResumeFn = fn
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchResumeFn))
-	mp.scratchResumeFn = nil
-	if fv == nil {
-		return 0
-	}
-	return *(*uintptr)(fv)
-}
-
-//go:nosplit
-func rtCallRawFn0(fnAddr unsafe.Pointer) {
-	if fnAddr == nil {
+		mp.activePanic = nil
+		mp.cbUnwindRoot = nil
+		if mp.id >= 0 && rtMultiM != 0 {
+			if pp := (*pState)(mp.p); pp != nil && pp.id >= rtNumProcs() {
+				rtReleasePIdle(mp)
+				rtEnsurePForGo(mp)
+			}
+		}
 		return
 	}
-	mp := rtCurrentM()
-	mp.scratchFV = uintptr(fnAddr)
-	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
-	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
-	mp.scratchPtr = nil
-	f()
-}
-
-//go:nosplit
-func rtCallRawFn1(fnAddr, arg unsafe.Pointer) {
-	if fnAddr == nil {
-		return
-	}
-	mp := rtCurrentM()
-	mp.scratchFV = uintptr(fnAddr)
-	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
-	f := *(*func(unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
-	mp.scratchPtr = nil
-	f(arg)
-}
-
-//go:nosplit
-func rtCallFuncVal0(fvPtr unsafe.Pointer) {
-	if fvPtr == nil {
-		return
-	}
-	mp := rtCurrentM()
-	mp.scratchPtr = fvPtr
-	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
-	mp.scratchPtr = nil
-	f()
-}
-
-//go:noinline
-//go:nosplit
-func rtResolveResumeFV(resumePC uintptr, tls unsafe.Pointer) unsafe.Pointer {
-	var mp *mState
-	if tls != nil {
-		mp = (*tlsState)(tls).m
-	}
-	if mp == nil {
-		mp = rtCurrentM()
-	}
-	mp.scratchFV = resumePC
-	return unsafe.Pointer(&mp.scratchFV)
-}
-
-//go:nosplit
-func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
-	if resumePC == 0 {
-		return coroDone
-	}
-	var fvp unsafe.Pointer
-	if frame != nil && (*coroFrameHeader)(frame).resume == resumePC {
-		fvp = unsafe.Pointer(&(*coroFrameHeader)(frame).resume)
-	} else {
-		fvp = rtResolveResumeFV(resumePC, tls)
-	}
-	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
-	return f(tls, frame, retOut)
-}
-
-//go:nosplit
-func rtCallCoroFn(fn func(*coro), c *coro) {
-	if fn != nil {
-		fn(c)
-	}
+	exitsyscallSlow(mp)
 }
 
 // --- Coroutine Suspend / Park / Ready / Spawn ---
@@ -616,6 +547,24 @@ func goreadyMode(gp *g, next bool) {
 	if gp == nil {
 		return
 	}
+	if gp.needWorkerM {
+		gp.needWorkerM = false
+		rtAtomicXadd32(&rtNeedWorkerMs, -1)
+	}
+	if gp.lockedCount > 0 {
+		if rtMultiM != 0 {
+			rtAtomicFence()
+			if rtAtomicCas32(&gp.lockedParked, 1, 0) {
+				rtAtomicXadd32(&rtLockedMs, -1)
+			}
+			rtAtomicXadd32(&gp.mParkFutex, 1)
+			osFutexWake(&gp.mParkFutex, 1)
+			if gp.isMain {
+				rtWakeMainM()
+			}
+		}
+		return
+	}
 	if gp.isMain {
 		if rtMultiM != 0 {
 			rtWakeMainM()
@@ -628,6 +577,9 @@ func goreadyMode(gp *g, next bool) {
 		}
 		gp.parked, gp.parkState, gp.waitReason, gp.status = false, gParkNone, waitReasonZero, gRunnable
 		pRunqPut((*pState)(gMainM.p), gp, next)
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 		return
 	}
 	for {
@@ -641,13 +593,18 @@ func goreadyMode(gp *g, next bool) {
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
 				gp.parked, gp.waitReason, gp.status = false, waitReasonZero, gRunnable
-				pp := (*pState)(rtCurrentM().p)
+				mp := rtCurrentM()
+				var pp *pState
+				if mp != nil {
+					pp = (*pState)(mp.p)
+				}
 				if pp == nil {
 					globRunqPush(gp)
 					rtWakeP()
 					return
 				}
-				if pRunqPut(pp, gp, next) && pp.directHandoffs >= 1 &&
+				directHandoff := pRunqPut(pp, gp, next)
+				if directHandoff && pp.directHandoffs >= 1 &&
 					rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 					(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
 					return
@@ -663,6 +620,7 @@ func goreadyMode(gp *g, next bool) {
 
 //go:nosplit
 func rtMaybeStepNewG(gp *g) {
+	rtSysmonEnsureStarted()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
 		if mp != nil {
@@ -676,6 +634,9 @@ func rtMaybeStepNewG(gp *g) {
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
 		runqPut(gp, true)
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
 		return
 	}
 	mp.inlineSpawnDepth++
@@ -693,11 +654,7 @@ func newproc(fn, args unsafe.Pointer) {
 	_ = rtCurrentG()
 	rtEnableMultiM()
 	gp := rtAllocG()
-	gp.fn = fn
-	gp.arg = args
-	gp.hasArg = args != nil
-	gp.isFuncVal = false
-	gp.status = gRunnable
+	gp.fn, gp.arg, gp.hasArg, gp.isFuncVal, gp.status = fn, args, args != nil, false, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
@@ -717,9 +674,7 @@ func newprocFunc(f func()) {
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
 	gp := rtAllocG()
-	gp.fn = fnPtr
-	gp.isFuncVal = true
-	gp.status = gRunnable
+	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)

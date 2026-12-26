@@ -414,6 +414,7 @@ func (fl *funcLowerer) lowerFuncToNativeCallback(v goir.Value, srcGo goir.Value,
 
 func newFuncLowerMeta() *funcLowerMeta {
 	return &funcLowerMeta{
+		deferMaskSlot: ssa.NoValue,
 		rootInput: liveness.RootInput{
 			GCRoots:    make(map[ssa.ValueID]bool),
 			BaseOf:     make(map[ssa.ValueID]ssa.ValueID),

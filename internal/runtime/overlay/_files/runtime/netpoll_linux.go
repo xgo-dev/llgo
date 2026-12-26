@@ -130,8 +130,13 @@ func netpollPoll(delayNs int64) int {
 	}
 
 	var mp *mState
+	hadP := false
 	if delayNs != 0 && rtMultiM != 0 {
 		mp = rtCurrentM()
+		if mp.p != nil {
+			hadP = true
+			rtReleasePIdle(mp)
+		}
 		mp.activePanic = ehActivePanicPtr()
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
@@ -143,6 +148,9 @@ func netpollPoll(delayNs int64) int {
 	if linuxSyscallErr(r) || r == 0 {
 		if rtMultiM != 0 {
 			rtAtomicStore32(&rtNetpollBusy, 0)
+		}
+		if hadP {
+			rtEnsurePForGo(mp)
 		}
 		return 0
 	}
@@ -173,8 +181,16 @@ func netpollPoll(delayNs int64) int {
 	if rtMultiM != 0 {
 		rtAtomicStore32(&rtNetpollBusy, 0)
 	}
+	if mp != nil && woken > 0 && mp.p == nil {
+		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			rtAttachP(mp, gotP)
+		}
+	}
 	for i := 0; i < woken; i++ {
 		rtPollReady(readyPDs[i], readyModes[i])
+	}
+	if hadP {
+		rtEnsurePForGo(mp)
 	}
 	return woken
 }

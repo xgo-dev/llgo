@@ -65,6 +65,8 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 
 	writeStr(pkg.PkgPath)
 	writeBool(p.hasCCallback)
+	writeBool(p.hasPanicOnFault)
+	writeBool(p.loopPreemptActive)
 	facts, present := p.packages[pkg.PkgPath]
 	writeBool(present)
 	writeBool(facts.Reachable)
@@ -497,6 +499,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		ifaceSlots:      make(map[string]IfaceSlotFacts),
 		inlineSummaries: make(map[string]goir.FuncSummary),
 		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
+		hasPanicOnFault: opts.PluginHostOpenWorld,
 	}
 	liveMethodSet := make(map[string]bool)
 	for _, s := range summaries {
@@ -528,6 +531,13 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
+			if fs.Sym == "runtime/debug.SetPanicOnFault" || fs.Sym == "runtime/debug.setPanicOnFault" ||
+				slices.Contains(fs.DirectCalls, "runtime/debug.SetPanicOnFault") ||
+				slices.Contains(fs.DirectCalls, "runtime/debug.setPanicOnFault") ||
+				slices.Contains(fs.DataRefs, "runtime/debug.SetPanicOnFault") ||
+				slices.Contains(fs.DataRefs, "runtime/debug.setPanicOnFault") {
+				pf.hasPanicOnFault = true
+			}
 			pf.caps.includeFunc(fs.ReachUses, len(fs.IfaceMethodNames) > 0)
 			for _, mk := range fs.IfaceMethodNames {
 				if mk != "" {

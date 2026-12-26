@@ -141,6 +141,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// lowering, write barriers, open-coded defer/EH, and C-call boundary + unwind cleanup.
 	tl := newTypeLowerer(pkg, cgu, tm)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
+	pl.mayRecover = computePkgMayRecover(pkg)
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	type shadowJob struct {
 		fnIdx       int
@@ -194,6 +195,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, prePaths); err != nil {
 			return err
 		}
+		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
 		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
 		return nil
 	}
@@ -328,6 +330,9 @@ func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
 			return lir.AttrCold | lir.AttrNoReturn, true
 		}
 		return lir.AttrCold, true
+	}
+	if sym == "runtime.preemptCheck" || sym == "runtime.preemptPoll" {
+		return lir.AttrCold | lir.AttrNoUnwind, true
 	}
 	if isColdCheckSym(sym) {
 		return lir.AttrCold, true

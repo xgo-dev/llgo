@@ -49,7 +49,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		hasBodyHash,
 	))
 	w.WriteUint8(uint8(fs.RuntimeInit))
-	w.WriteUint8(bincodec.PackBits8(
+	w.WriteUvarint(bincodec.PackBits(
 		fs.HasIndirectCall,
 		fs.LocalSuspend,
 		fs.LocalSafepoint,
@@ -57,6 +57,8 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		fs.HasLoop,
 		fs.IsRoot,
 		fs.InlineCandidate,
+		fs.SuppressLoopPreempt,
+		fs.LoopsNoSuspend,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -140,8 +142,9 @@ func (r *binReader) escapeSummary() EscapeSummary {
 
 func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
-	rFlags, rtFlags, bFlags := r.ReadUint8(), r.ReadUint8(), r.ReadUint8()
-	if r.Err() == nil && bFlags & ^uint8(0x7f) != 0 {
+	rFlags, rtFlags := r.ReadUint8(), r.ReadUint8()
+	bFlags := r.ReadUvarint()
+	if r.Err() == nil && bFlags & ^uint64(0x1ff) != 0 {
 		r.Failf("invalid FuncSummary flags 0x%x", bFlags)
 		return fs
 	}
@@ -161,6 +164,8 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	fs.HasLoop = bFlags&(1<<4) != 0
 	fs.IsRoot = bFlags&(1<<5) != 0
 	fs.InlineCandidate = bFlags&(1<<6) != 0
+	fs.SuppressLoopPreempt = bFlags&(1<<7) != 0
+	fs.LoopsNoSuspend = bFlags&(1<<8) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

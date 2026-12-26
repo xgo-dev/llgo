@@ -313,6 +313,7 @@ const (
 	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
 	FlagStackBuf                          // Non-escaping []byte/string conversion backed by stack tmpBuf
 	FlagNoEscape                          // Callee carries //go:noescape or #cgo noescape (args do not escape)
+	FlagUnlikely                          // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))
 )
 
 const (
@@ -364,7 +365,7 @@ const (
 	PolicyNoSplit
 	PolicyNoEscape
 	PolicyUintptrEscapes
-	PolicyNoLoopPreempt // runtime, internal/runtime/maps, internal/runtime/atomic
+	PolicyNoLoopPreempt // runtime, internal/runtime/*, low-level runtime-imported pkgs, //go:nosplit, //go:nowritebarrier*, //go:systemstack
 	PolicySkipCrossInl  // runtime
 	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
 	PolicyNonBlocking

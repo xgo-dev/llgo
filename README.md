@@ -38,13 +38,9 @@ validation details and recorded differences from the standard Go compiler.
 
 LLGo uses a different runtime from the standard Go toolchain. Native goroutines map 1:1 to OS threads with fixed native stacks, so direct C calls require no Go-to-C stack or scheduler transition, avoiding the cgo overhead that makes frequent C calls costly in standard Go.
 
-The default garbage collector is conservative [BDWGC](https://www.hboehm.info/gc/) (also known as libgc). Bare-metal embedded targets support zero-libc freestanding builds (`-target=cortex-m0|cortex-m4|riscv32-none|aarch64-none-elf`, `-T <linker.ld>`, `-gc=none|compact`, `-scheduler=none|cooperative`) with weak board hooks (`llgo_baremetal_write`, `llgo_baremetal_abort`, `llgo_baremetal_nanotime`, `llgo_baremetal_sleep_ns`).
+The default garbage collector on native targets is the pure-Go precise tri-color mark-sweep collector (`-gc=precise`); conservative [BDWGC](https://www.hboehm.info/gc/) is available via `-gc=bdwgc` (which automatically enables the `llgo_bdwgc` build tag for BDWGC-specific tests). Bare-metal embedded targets support zero-libc freestanding builds (`-target=cortex-m0|cortex-m4|riscv32-none|aarch64-none-elf`, `-T <linker.ld>`, `-gc=none|compact`, `-scheduler=none|cooperative`) with weak board hooks (`llgo_baremetal_write`, `llgo_baremetal_abort`, `llgo_baremetal_nanotime`, `llgo_baremetal_sleep_ns`).
 
-Garbage collection can be disabled with the `nogc` build tag. For example:
-
-```sh
-llgo run -tags nogc .
-```
+Garbage collection can be disabled with `-gc=none` or the `nogc` build tag (for example, `llgo run -tags nogc .`). Opt-in legacy runtime/stdlib compatibility test lanes use explicit `-tags` (`llgo_legacy_runtime`, `llgo_legacy_cdecl`, `llgo_legacy_stdlib`, `llgo_legacy_http_patch`).
 
 ### Standard libraries
 

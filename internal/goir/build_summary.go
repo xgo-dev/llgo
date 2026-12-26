@@ -428,6 +428,15 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
+					// Exclude package runtime (always seeded via SeedAllFuncsInReach) so internal
+					// runtime helpers never trigger UsesGoSpawn for single-goroutine programs.
+					// time.AfterFunc, runtime.SetFinalizer, and runtime.AddCleanup can schedule
+					// asynchronous runtime goroutines without a syntactic `go` statement.
+					if pkgPath != "runtime" && (name == "runtime.newproc" || name == "runtime.newprocFunc" ||
+						name == "time.AfterFunc" || name == "runtime.SetFinalizer" ||
+						name == "runtime.gcAddCleanup" || strings.HasPrefix(name, "runtime.AddCleanup[")) {
+						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
+					}
 					if !isReflectImpl && isReflectMethodLookupSym(name) {
 						fs.UsesReflect = true
 						fs.RuntimeInit |= UsesPanic | UsesAlloc
@@ -577,7 +586,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpChanClose:
 				fs.RuntimeInit |= UsesConcurrency
 			case OpGoSpawn:
-				fs.RuntimeInit |= UsesConcurrency
+				fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
@@ -631,6 +640,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 						}
 					}
 				}
+			case OpPreemptCheck:
+				if !f.SuppressLoopPreempt() && !v.HasFlag(FlagNonBlock) {
+					fs.LocalSuspend = true
+				}
 			case OpCoroSuspend:
 				fs.LocalSuspend = true
 			case OpForeignCall:
@@ -642,6 +655,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 
 	fs.HasLoop = f.HasLoops()
+	fs.SuppressLoopPreempt = f.SuppressLoopPreempt() || f.IsNoSplit() || p.Policy().SuppressLoopPreempt()
 	if fs.HasLoop {
 		inlineCost += 20
 	}
@@ -655,6 +669,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
 	fs.Escape = analyzeLocalEscape(p, f, nil)
+	if fs.HasLoop && !fs.SuppressLoopPreempt {
+		fs.LoopsNoSuspend = FuncLoopsNoSuspend(f, fs.Escape, nil)
+	}
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
 

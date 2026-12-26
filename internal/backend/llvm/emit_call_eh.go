@@ -170,6 +170,9 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		e.out.WriteString(fs.valExpr[int(a.ID)])
 	}
 	e.out.WriteByte(')')
+	if v.Flags&FlagNoInline != 0 {
+		e.out.WriteString(" noinline")
+	}
 	if v.Flags&FlagNoUnwind != 0 {
 		e.out.WriteString(" nounwind")
 	}
@@ -253,6 +256,9 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		e.out.WriteString(fs.valExpr[int(v.Arg(i).ID)])
 	}
 	e.out.WriteByte(')')
+	if v.Flags&FlagNoInline != 0 {
+		e.out.WriteString(" noinline")
+	}
 	if v.Flags&FlagNoUnwind != 0 {
 		e.out.WriteString(" nounwind")
 	}

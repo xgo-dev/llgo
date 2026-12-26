@@ -8,15 +8,15 @@ import (
 
 // markCrossSuspendAllocs marks allocations in fn that must not be placed on the
 // native OS stack because their address (or a forward-reachable derived value)
-// is live across a coroutine suspend site, is passed to a suspending call, or
-// resides in a loop containing a suspend site. Running before backward escape
-// propagation also ensures any inner allocation stored into a cross-suspend
-// container is promoted to heap so no heap object points to the native stack.
+// is live across a coroutine suspend site or is passed to a suspending call.
+// Using exact SSA liveness keeps loop-local allocations whose live range is
+// dead at loop-header preemption polls on the stack, while running before
+// backward escape propagation ensures any inner allocation stored into a
+// cross-suspend container is also promoted to heap.
 func markCrossSuspendAllocs(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
-	blockLoops [][]*ssa.Loop,
 	allocSites []ssa.ValueID,
 	flowsTo [][]ssa.ValueID,
 	facts *ipa.ProgramFacts,
@@ -57,11 +57,10 @@ func markCrossSuspendAllocs(
 		}
 	}
 
-	// Collect suspend sites per reachable block and mark enclosing loops.
+	// Collect suspend sites per reachable block.
 	nVals := fn.NumValues()
 	isSuspend := make([]bool, nVals)
 	var suspendBlocks []ssa.BlockID
-	loopHasSuspend := make(map[*ssa.Loop]bool)
 	for _, bid := range rpo {
 		b := fn.Block(bid)
 		blkHasSuspend := false
@@ -74,9 +73,6 @@ func markCrossSuspendAllocs(
 		}
 		if blkHasSuspend {
 			suspendBlocks = append(suspendBlocks, bid)
-			for _, L := range blockLoops[bid] {
-				loopHasSuspend[L] = true
-			}
 		}
 	}
 	if len(suspendBlocks) == 0 {
@@ -144,9 +140,9 @@ func markCrossSuspendAllocs(
 
 	// Mark native-stack candidate allocations (OpAlloc, OpHeapAlloc, OpMapMake,
 	// OpSliceMake, OpMakeIface, OpMakeClosure) whose derived values cross a
-	// suspend site or live in a suspending loop. OpConvert stack tmpBuf candidates
-	// are recorded separately in noStackBuf so zero-copy FlagDStack views remain
-	// eligible when their backing buffer does not live on the native stack.
+	// suspend site. OpConvert stack tmpBuf candidates are recorded separately in
+	// noStackBuf so zero-copy FlagDStack views remain eligible when their backing
+	// buffer does not live on the native stack.
 	var noStackBuf []bool
 	if len(visited) < nVals {
 		visited = make([]int32, nVals)
@@ -174,25 +170,6 @@ func markCrossSuspendAllocs(
 				noStackBuf[allocID] = true
 			} else {
 				escapes[allocID] = true
-			}
-		}
-
-		allocBlk := fn.ValueBlock(allocID)
-		inSuspendLoop := false
-		for _, L := range blockLoops[allocBlk] {
-			if loopHasSuspend[L] {
-				inSuspendLoop = true
-				break
-			}
-		}
-		if inSuspendLoop {
-			// Preserve conservative heap placement for explicit OpHeapAlloc inside
-			// suspending loops, but allow pure stack OpAlloc temporaries (such as
-			// struct/array composite literals) whose derived values stay strictly
-			// within allocBlk with zero intervening suspend sites.
-			if op != goir.OpAlloc || !isSameBlockTempNoSuspend(fn, allocID, allocBlk, isSuspend, flowsTo) {
-				markBlocked()
-				continue
 			}
 		}
 
@@ -229,83 +206,4 @@ func isSuspendSite(
 	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
 		return lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend()
 	}, anyDeferMaySuspend)
-}
-
-// isSameBlockTempNoSuspend reports whether stack OpAlloc allocID and every
-// forward-reachable derived value are defined and used strictly within
-// allocBlk with no suspend site occurring between allocID and its last use.
-func isSameBlockTempNoSuspend(
-	fn goir.Func,
-	allocID ssa.ValueID,
-	allocBlk ssa.BlockID,
-	isSuspend []bool,
-	flowsTo [][]ssa.ValueID,
-) bool {
-	derived := map[ssa.ValueID]bool{allocID: true}
-	work := []ssa.ValueID{allocID}
-	for head := 0; head < len(work); head++ {
-		cur := work[head]
-		if fn.ValueBlock(cur) != allocBlk {
-			return false
-		}
-		for _, nxt := range flowsTo[cur] {
-			if !derived[nxt] {
-				if fn.ValueBlock(nxt) != allocBlk {
-					return false
-				}
-				derived[nxt] = true
-				work = append(work, nxt)
-			}
-		}
-	}
-
-	b := fn.Block(allocBlk)
-	allocPos := -1
-	lastPos := -1
-	for vi := range b.NumValues() {
-		vid := b.ValueID(vi)
-		if vid == allocID {
-			allocPos = vi
-			lastPos = vi
-		}
-		if derived[vid] && vi > lastPos {
-			lastPos = vi
-		}
-		v := fn.Value(vid)
-		for ai := range v.NumArgs() {
-			if derived[v.ArgID(ai)] && vi > lastPos {
-				lastPos = vi
-				break
-			}
-		}
-	}
-	if allocPos < 0 {
-		return false
-	}
-	// Ensure no block outside allocBlk uses any derived value (including terminators).
-	for bi := range fn.NumBlocks() {
-		ob := fn.BlockAt(bi)
-		for ci := range ob.NumControls() {
-			if derived[ob.Control(ci)] {
-				return false
-			}
-		}
-		if ssa.BlockID(bi) == allocBlk {
-			continue
-		}
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			for ai := range v.NumArgs() {
-				if derived[v.ArgID(ai)] {
-					return false
-				}
-			}
-		}
-	}
-	for vi := allocPos + 1; vi <= lastPos; vi++ {
-		if isSuspend[b.ValueID(vi)] {
-			return false
-		}
-	}
-	return true
 }
