@@ -553,15 +553,13 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	return p
 }
 
-// gcAllocObject is the lock-free per-M TLAB fast path for small allocations
-// (<= 512 B, both scan and noscan): zero locks, zero atomics, zero global
-// counter touches, straight-line bump pointer on mp.tlab[bin].
+// gcAllocObjectMultiM is the multi-M per-thread TLAB fast path. Kept
+// //go:noinline so LLVM SimplifyCFG cannot speculatively hoist Darwin TLV
+// calls (gTLS.m) onto gcAllocObject's single-M fast path.
 //
+//go:noinline
 //go:nosplit
-func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
-	if size == 0 {
-		return unsafe.Pointer(&gcZeroBase)
-	}
+func gcAllocObjectMultiM(size uintptr, noscan bool) unsafe.Pointer {
 	mp := gTLS.m
 	if mp != nil && size <= 512 && !gcMProfSampleEvery() {
 		cls := int(gcSmallClassTable[((size-1)>>3)&63])
@@ -577,6 +575,36 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 		}
 	}
 	return gcAllocObjectSlow(mp, size, noscan)
+}
+
+// gcAllocObject is the lock-free per-M TLAB fast path for small allocations
+// (<= 512 B, both scan and noscan): zero locks, zero atomics, zero global
+// counter touches, straight-line bump pointer on gMainM.tlab[bin] in single-M
+// mode (zero Darwin TLV call) and tail-call dispatch to gcAllocObjectMultiM
+// once multi-M is enabled.
+//
+//go:nosplit
+func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	if rtSingleMainM == 0 {
+		return gcAllocObjectMultiM(size, noscan)
+	}
+	if size <= 512 && !gcMProfSampleEvery() {
+		cls := int(gcSmallClassTable[((size-1)>>3)&63])
+		bin := cls << 1
+		if noscan {
+			bin |= 1
+		}
+		p := gMainM.tlab[bin][0]
+		end := gMainM.tlab[bin][1]
+		if uintptr(p) < uintptr(end) {
+			gMainM.tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
+			return p
+		}
+	}
+	return gcAllocObjectSlow(&gMainM, size, noscan)
 }
 
 // --- Exact TLAB Tail Rollback & Worker Retirement Flush ---
