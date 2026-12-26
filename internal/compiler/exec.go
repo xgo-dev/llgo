@@ -28,7 +28,7 @@ func (*Exec) Close() error { return nil }
 
 // The wire format is private to a pair of tools. Protocol changes must not
 // change any of the driver's semantic cache keys.
-const protocolVersion = 7
+const protocolVersion = 8
 
 // Keep the envelope separate from the payload. In particular, never put a
 // complete plan or an already encoded gob inside another gob message.
@@ -166,6 +166,8 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	}
 	enc := out
 	switch msg.Kind {
+	case "compile":
+		return serveCompile(ctx, msg, enc)
 	case "analyze":
 		return serveAnalysis(ctx, msg, enc)
 	default:
