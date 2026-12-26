@@ -149,11 +149,20 @@ func osYield() {}
 func osExit(code int32) { bmAbortHook(code) }
 
 // Compiler-generated bulk memory calls (e.g. LLVM lowering llvm.memcpy/memmove/memset
-// to C library calls on freestanding targets without libc). Defined as weak so a
-// board or libc providing optimized assembly routines cleanly overrides them.
+// to C library or ARM EABI __aeabi_mem* calls on freestanding targets without libc).
+// Defined as weak so a board or libc providing optimized assembly routines cleanly
+// overrides them. The LLVM backend attaches "no-builtins" to every embedded C and
+// ARM EABI memory intrinsic definition so -O2 LoopIdiomRecognize/LibCallSimplifier
+// never folds these bodies or thunks into self-recursive calls.
 
+//go:linkname bmMemcpy C.memcpy
+//llgo:weak
+//go:noinline
 //go:nosplit
-func bmCopyForward(dst, src unsafe.Pointer, n uintptr) {
+func bmMemcpy(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
+	if n == 0 || dst == src || dst == nil || src == nil {
+		return dst
+	}
 	wordSz := unsafe.Sizeof(uintptr(0))
 	mask := wordSz - 1
 	i := uintptr(0)
@@ -173,21 +182,12 @@ func bmCopyForward(dst, src unsafe.Pointer, n uintptr) {
 		*(*byte)(unsafe.Add(dst, i)) = *(*byte)(unsafe.Add(src, i))
 		i++
 	}
-}
-
-//go:linkname bmMemcpy C.memcpy
-//llgo:weak
-//go:nosplit
-func bmMemcpy(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
-	if n == 0 || dst == src || dst == nil || src == nil {
-		return dst
-	}
-	bmCopyForward(dst, src, n)
 	return dst
 }
 
 //go:linkname bmMemmove C.memmove
 //llgo:weak
+//go:noinline
 //go:nosplit
 func bmMemmove(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
 	if n == 0 || dst == src || dst == nil || src == nil {
@@ -196,8 +196,7 @@ func bmMemmove(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
 	d := uintptr(dst)
 	s := uintptr(src)
 	if d < s || d >= s+n {
-		bmCopyForward(dst, src, n)
-		return dst
+		return bmMemcpy(dst, src, n)
 	}
 	wordSz := unsafe.Sizeof(uintptr(0))
 	mask := wordSz - 1
@@ -221,6 +220,7 @@ func bmMemmove(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
 
 //go:linkname bmMemset C.memset
 //llgo:weak
+//go:noinline
 //go:nosplit
 func bmMemset(dst unsafe.Pointer, c int32, n uintptr) unsafe.Pointer {
 	if n == 0 || dst == nil {
@@ -335,6 +335,98 @@ func bmAEABIMemclr4(dst unsafe.Pointer, n uintptr) {
 //go:nosplit
 func bmAEABIMemclr8(dst unsafe.Pointer, n uintptr) {
 	bmMemset(dst, 0, n)
+}
+
+// Soft-float IEEE-754 equality helpers for freestanding 32-bit bare-metal
+// targets without hardware FPU (e.g. RV32IMAC/RV32IMC and Cortex-M0/M3).
+// Intentionally scoped to equality only (== / !=); ordering (<, <=, >, >=) and
+// soft-float arithmetic helpers are not yet defined here and require linking
+// compiler-rt or libgcc. The uint32/uint64 bit-pattern signatures match the
+// soft-float PCS (operands passed in integer registers); this is harmless on
+// hard-float targets (e.g. thumbv7em-none-eabihf) because LLVM lowers FP
+// comparisons to hardware instructions and never emits these libcalls there.
+// Defined weak so compiler-rt or libgcc cleanly overrides them when linked.
+
+//go:nosplit
+func bmFloat32EqBits(a, b uint32) bool {
+	if (a&0x7fffffff) > 0x7f800000 || (b&0x7fffffff) > 0x7f800000 {
+		return false
+	}
+	if ((a | b) & 0x7fffffff) == 0 {
+		return true
+	}
+	return a == b
+}
+
+//go:nosplit
+func bmFloat64EqBits(a, b uint64) bool {
+	if (a&0x7fffffffffffffff) > 0x7ff0000000000000 || (b&0x7fffffffffffffff) > 0x7ff0000000000000 {
+		return false
+	}
+	if ((a | b) & 0x7fffffffffffffff) == 0 {
+		return true
+	}
+	return a == b
+}
+
+//go:linkname bmEqSF2 C.__eqsf2
+//llgo:weak
+//go:nosplit
+func bmEqSF2(a, b uint32) int32 {
+	if bmFloat32EqBits(a, b) {
+		return 0
+	}
+	return 1
+}
+
+//go:linkname bmNeSF2 C.__nesf2
+//llgo:weak
+//go:nosplit
+func bmNeSF2(a, b uint32) int32 {
+	if bmFloat32EqBits(a, b) {
+		return 0
+	}
+	return 1
+}
+
+//go:linkname bmEqDF2 C.__eqdf2
+//llgo:weak
+//go:nosplit
+func bmEqDF2(a, b uint64) int32 {
+	if bmFloat64EqBits(a, b) {
+		return 0
+	}
+	return 1
+}
+
+//go:linkname bmNeDF2 C.__nedf2
+//llgo:weak
+//go:nosplit
+func bmNeDF2(a, b uint64) int32 {
+	if bmFloat64EqBits(a, b) {
+		return 0
+	}
+	return 1
+}
+
+//go:linkname bmAEABIFcmpEq C.__aeabi_fcmpeq
+//llgo:weak
+//go:nosplit
+func bmAEABIFcmpEq(a, b uint32) int32 {
+	if bmFloat32EqBits(a, b) {
+		return 1
+	}
+	return 0
+}
+
+//go:linkname bmAEABIDcmpEq C.__aeabi_dcmpeq
+//llgo:weak
+//go:nosplit
+func bmAEABIDcmpEq(a, b uint64) int32 {
+	if bmFloat64EqBits(a, b) {
+		return 1
+	}
+	return 0
 }
 
 //go:nosplit
