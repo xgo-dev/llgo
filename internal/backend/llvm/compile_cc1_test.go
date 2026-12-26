@@ -267,3 +267,31 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 		t.Fatalf("expected synchronous probe to succeed, got ok=%v tmpl=%+v", ok, tmpl)
 	}
 }
+
+// SetProbeWellKnownWindowsClangForTest overrides well-known Windows clang
+// probing for the duration of t so no-clang tests do not rely on PATH hacks.
+func SetProbeWellKnownWindowsClangForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	prev := probeWellKnownWindowsClang
+	probeWellKnownWindowsClang = enabled
+	t.Cleanup(func() { probeWellKnownWindowsClang = prev })
+}
+
+func TestWindowsDefaultPersonalityIsItaniumCompatible(t *testing.T) {
+	for _, tc := range []struct {
+		spec     *target.Spec
+		addrSize int64
+	}{
+		{&target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-pc-windows-msvc"}, 8},
+		{&target.Spec{GOOS: "windows", GOARCH: "arm64", Triple: "aarch64-pc-windows-msvc"}, 8},
+		{&target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"}, 4},
+	} {
+		rt, err := resolveTarget(tc.spec, tc.addrSize)
+		if err != nil {
+			t.Fatalf("resolveTarget(%+v): %v", tc.spec, err)
+		}
+		if rt.defaultPersonality != "__gxx_personality_v0" {
+			t.Fatalf("resolveTarget(%+v) defaultPersonality = %q, want __gxx_personality_v0", tc.spec, rt.defaultPersonality)
+		}
+	}
+}

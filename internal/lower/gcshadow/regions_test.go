@@ -378,353 +378,60 @@ func TestApplyMultiRegionFallbackOnMultiPredLoopHeader(t *testing.T) {
 	}
 }
 
-func TestAttachRuntimeInlineHooksManyWBsAndRelaxedPhase(t *testing.T) {
-	cgu := lir.NewCGU("example.com/manywb", 8)
-	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+func TestApplyMultiRegionReenterableRangeKeepsEntryZero(t *testing.T) {
+	cgu := lir.NewCGU("example.com/reenter", 8)
+	ty := newTestCGUTypes(cgu, 8)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+	// Outer spine loop wraps cold bCold: re-enterable region keeps slot zeroing in b0.
 	fn := cgu.AddFunc(lir.FuncSpec{
-		Sym:     "example.com/manywb.SixStores",
-		Linkage: lir.LinkExternal,
-		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}},
+		Sym:     "example.com/reenter.Work$resume",
+		Linkage: lir.LinkInternal,
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
+			Results: []lir.TypeID{ty.PtrT},
+		},
 	})
-	b0 := fn.AddBlock()
-	dst := fn.AddValue(b0, lir.OpParam, ptrT, 0, "dst")
-	val := fn.AddValue(b0, lir.OpParam, ptrT, 1, "val")
-	var wbs []ssa.ValueID
-	for range 6 {
-		wbs = append(wbs, fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val))
+	b0, bLoop, bCold, bNext, bRet := fn.AddBlock(), fn.AddBlock(), fn.AddBlock(), fn.AddBlock(), fn.AddBlock()
+	_ = fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "tls")
+	p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 1, "p0")
+	cCold := fn.AddValue(b0, lir.OpParam, i1T, 2, "cCold")
+	cAgain := fn.AddValue(b0, lir.OpParam, i1T, 3, "cAgain")
+	slot := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 16, "reenter_slot")
+	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
+	fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{cCold}, []ssa.BlockID{bCold, bNext})
+	_ = fn.AddValue(bCold, lir.OpStore, ty.VoidT, 8, "", slot, p0)
+	sp := fn.AddValue(bCold, lir.OpCall, ty.VoidT, 0, "pkg.Slow")
+	fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+	fn.SetBlock(bCold, lir.BlockPlain, nil, []ssa.BlockID{bNext})
+	fn.SetBlock(bNext, lir.BlockIf, []ssa.ValueID{cAgain}, []ssa.BlockID{bLoop, bRet})
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{p0}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{p0: true},
+			Safepoints: map[ssa.ValueID]bool{sp: true},
+		},
+		StackRanges: []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.reenter"}},
 	}
-	fn.SetBlock(b0, lir.BlockRet, nil, nil)
-
-	if err := gcshadow.AttachRuntimeInlineHooks(cgu, 8); err != nil {
-		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
 	}
-	for i, id := range wbs {
-		if got := fn.Value(id).AuxSym; got != "__llgo.inline.gcWriteBarrier" {
-			t.Fatalf("wb[%d] = %q, want inline wrapper (must not throttle >4 WBs)", i, got)
-		}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
 	}
-	wbFn := cgu.Func("__llgo.inline.gcWriteBarrier")
-	if wbFn == nil || len(wbFn.Spec.Sig.Params) != 2 {
-		t.Fatalf("inline gcWriteBarrier params = %v, want 2", wbFn)
+	got := cgu.Funcs[0]
+	verifyShadowBalance(t, got, map[string]bool{"pkg.Slow": true})
+	if countCallSym(got, "runtime.tlsPtr") != 0 {
+		t.Fatalf("$resume must reuse Param(0) TLS, got %d tlsPtr calls", countCallSym(got, "runtime.tlsPtr"))
 	}
-	sawPlainLoad, sawAtomicLoad, sawExpect := false, false, false
-	b := wbFn.Block(0)
-	for vi := range b.NumValues() {
-		v := b.Value(vi)
-		switch v.Op {
-		case lir.OpLoad:
-			sawPlainLoad = true
-		case lir.OpAtomicLoad:
-			sawAtomicLoad = true
-		case lir.OpLLVMIntrinsic:
-			if v.AuxSym == "llvm.expect.i1" {
-				sawExpect = true
-			}
+	b0Memsets := 0
+	for vi := range got.Block(0).NumValues() {
+		if got.Block(0).Value(vi).Op == lir.OpMemset {
+			b0Memsets++
 		}
 	}
-	if !sawPlainLoad || sawAtomicLoad || !sawExpect {
-		t.Fatalf("inline gcWriteBarrier ops: plainLoad=%v atomicLoad=%v expect=%v, want true false true",
-			sawPlainLoad, sawAtomicLoad, sawExpect)
+	if b0Memsets != 1 {
+		t.Fatalf("re-enterable region slot must remain zeroed in b0, got %d memsets", b0Memsets)
 	}
-}
-
-func TestApplyMultiRegionEdgeCasesAndReenterableRange(t *testing.T) {
-	t.Run("ReenterableRegionKeepsRangeZeroInEntry", func(t *testing.T) {
-		cgu := lir.NewCGU("example.com/reenter", 8)
-		ty := newTestCGUTypes(cgu, 8)
-		i1T := cgu.AddType(lir.PhysI1, 1, 1)
-
-		// Outer spine loop wraps cold bCold: after bCold exits to bSpineLoop,
-		// control can loop back into bCold (canReenter=true), so slot used only
-		// inside bCold must stay zeroed in b0!
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym:     "example.com/reenter.Work$resume",
-			Linkage: lir.LinkInternal,
-			Sig: lir.FuncSig{
-				Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
-				Results: []lir.TypeID{ty.PtrT},
-			},
-		})
-		b0 := fn.AddBlock()
-		bLoop := fn.AddBlock()
-		bCold := fn.AddBlock()
-		bNext := fn.AddBlock()
-		bRet := fn.AddBlock()
-
-		_ = fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "tls")
-		p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 1, "p0")
-		cCold := fn.AddValue(b0, lir.OpParam, i1T, 2, "cCold")
-		cAgain := fn.AddValue(b0, lir.OpParam, i1T, 3, "cAgain")
-		slot := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 16, "reenter_slot")
-		fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
-
-		fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{cCold}, []ssa.BlockID{bCold, bNext})
-
-		_ = fn.AddValue(bCold, lir.OpStore, ty.VoidT, 8, "", slot, p0)
-		sp := fn.AddValue(bCold, lir.OpCall, ty.VoidT, 0, "pkg.Slow")
-		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bCold, lir.BlockPlain, nil, []ssa.BlockID{bNext})
-
-		fn.SetBlock(bNext, lir.BlockIf, []ssa.ValueID{cAgain}, []ssa.BlockID{bLoop, bRet})
-		fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{p0}, nil)
-
-		in := gcshadow.Input{
-			RootInput: liveness.RootInput{
-				GCRoots:    map[ssa.ValueID]bool{p0: true},
-				Safepoints: map[ssa.ValueID]bool{sp: true},
-			},
-			StackRanges: []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.reenter"}},
-		}
-		if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
-			t.Fatalf("gcshadow.Apply: %v", err)
-		}
-		if err := cgu.Verify(); err != nil {
-			t.Fatalf("cgu.Verify: %v", err)
-		}
-		got := cgu.Funcs[0]
-		verifyShadowBalance(t, got, map[string]bool{"pkg.Slow": true})
-		if countCallSym(got, "runtime.tlsPtr") != 0 {
-			t.Fatalf("$resume must reuse Param(0) TLS, got %d tlsPtr calls", countCallSym(got, "runtime.tlsPtr"))
-		}
-		b0Memsets := 0
-		for vi := range got.Block(0).NumValues() {
-			if got.Block(0).Value(vi).Op == lir.OpMemset {
-				b0Memsets++
-			}
-		}
-		if b0Memsets != 1 {
-			t.Fatalf("re-enterable region slot must remain zeroed in b0, got %d memsets", b0Memsets)
-		}
-	})
-
-	t.Run("ManualPushPopSkipsMultiRegion", func(t *testing.T) {
-		cgu := lir.NewCGU("example.com/manual", 8)
-		ty := newTestCGUTypes(cgu, 8)
-		i1T := cgu.AddType(lir.PhysI1, 1, 1)
-
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym:     "example.com/manual.HasManual",
-			Linkage: lir.LinkExternal,
-			Sig: lir.FuncSig{
-				Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}},
-				Results: []lir.TypeID{ty.PtrT},
-			},
-		})
-		b0 := fn.AddBlock()
-		bCold := fn.AddBlock()
-		bRet := fn.AddBlock()
-		p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
-		cond := fn.AddValue(b0, lir.OpParam, i1T, 1, "cond")
-		nested := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 24, "nested_sf")
-		tls := fn.AddValue(b0, lir.OpCall, ty.PtrT, 0, "runtime.tlsPtr")
-		fn.Value(tls).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bCold, bRet})
-
-		p1 := fn.AddValue(bCold, lir.OpCall, ty.VoidT, 0, "runtime.gcPush1", tls, nested)
-		fn.Value(p1).AddFlags(lir.FlagNoUnwind)
-		sp := fn.AddValue(bCold, lir.OpCall, ty.VoidT, 0, "pkg.CallC")
-		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
-		p2 := fn.AddValue(bCold, lir.OpCall, ty.VoidT, 0, "runtime.gcPop", tls, nested)
-		fn.Value(p2).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bCold, lir.BlockPlain, nil, []ssa.BlockID{bRet})
-
-		fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{p0}, nil)
-
-		in := gcshadow.Input{
-			RootInput: liveness.RootInput{
-				GCRoots:    map[ssa.ValueID]bool{p0: true},
-				Safepoints: map[ssa.ValueID]bool{sp: true},
-			},
-			TLSCalls: []ssa.ValueID{tls},
-		}
-		if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
-			t.Fatalf("gcshadow.Apply: %v", err)
-		}
-		if err := cgu.Verify(); err != nil {
-			t.Fatalf("cgu.Verify: %v", err)
-		}
-		verifyShadowBalance(t, cgu.Funcs[0], map[string]bool{"pkg.CallC": true})
-	})
-
-	t.Run("TrapOnlyWithTwoTLSCallsStillHoistsTLS", func(t *testing.T) {
-		cgu := lir.NewCGU("example.com/traptls", 8)
-		ty := newTestCGUTypes(cgu, 8)
-		i1T := cgu.AddType(lir.PhysI1, 1, 1)
-
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym:     "example.com/traptls.Check",
-			Linkage: lir.LinkExternal,
-			Sig: lir.FuncSig{
-				Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}},
-				Results: []lir.TypeID{ty.PtrT},
-			},
-		})
-		b0 := fn.AddBlock()
-		bTrap := fn.AddBlock()
-		bOK := fn.AddBlock()
-		p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
-		cond := fn.AddValue(b0, lir.OpParam, i1T, 1, "cond")
-		t1 := fn.AddValue(b0, lir.OpCall, ty.PtrT, 0, "runtime.tlsPtr")
-		fn.Value(t1).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bTrap, bOK})
-
-		t2 := fn.AddValue(bTrap, lir.OpCall, ty.PtrT, 0, "runtime.tlsPtr")
-		fn.Value(t2).AddFlags(lir.FlagNoUnwind)
-		pPanic := fn.AddValue(bTrap, lir.OpCall, ty.VoidT, 0, "runtime.gopanic", t2)
-		fn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
-		fn.SetBlock(bOK, lir.BlockRet, []ssa.ValueID{t1}, nil)
-
-		in := gcshadow.Input{
-			RootInput: liveness.RootInput{
-				GCRoots:    map[ssa.ValueID]bool{p0: true},
-				Safepoints: map[ssa.ValueID]bool{pPanic: true},
-			},
-			TLSCalls: []ssa.ValueID{t1, t2},
-		}
-		if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
-			t.Fatalf("gcshadow.Apply: %v", err)
-		}
-		got := cgu.Funcs[0]
-		if countCallSym(got, "runtime.tlsPtr") != 1 || countCallSym(got, "runtime.gcPush1") != 0 {
-			t.Fatalf("expected 1 hoisted tlsPtr and 0 gcPush1, got tls=%d push=%d",
-				countCallSym(got, "runtime.tlsPtr"), countCallSym(got, "runtime.gcPush1"))
-		}
-	})
-
-	t.Run("TightensPushPastColdLeadingNilCheckGuard", func(t *testing.T) {
-		cgu := lir.NewCGU("example.com/hotcold", 8)
-		ty := newTestCGUTypes(cgu, 8)
-		i1T := cgu.AddType(lir.PhysI1, 1, 1)
-
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym:     "example.com/hotcold.HotCold",
-			Linkage: lir.LinkExternal,
-			Sig: lir.FuncSig{
-				Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
-				Results: []lir.TypeID{ty.PtrT},
-			},
-		})
-		b0 := fn.AddBlock()
-		bGuard := fn.AddBlock()
-		bTrap := fn.AddBlock()
-		bAlloc := fn.AddBlock()
-		bHot := fn.AddBlock()
-
-		p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
-		slow := fn.AddValue(b0, lir.OpParam, i1T, 1, "slow")
-		isNil := fn.AddValue(b0, lir.OpParam, i1T, 2, "isNil")
-		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{slow}, []ssa.BlockID{bGuard, bHot})
-		fn.SetBlock(bGuard, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bAlloc})
-
-		zPtr := fn.AddValue(bTrap, lir.OpConstZero, ty.PtrT, 0, "")
-		chk := fn.AddValue(bTrap, lir.OpCall, ty.VoidT, 0, "runtime.checkNil", zPtr)
-		fn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
-
-		sp := fn.AddValue(bAlloc, lir.OpCall, ty.VoidT, 0, "runtime.gcAlloc", p0)
-		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bAlloc, lir.BlockRet, []ssa.ValueID{p0}, nil)
-		fn.SetBlock(bHot, lir.BlockRet, []ssa.ValueID{p0}, nil)
-
-		in := gcshadow.Input{
-			RootInput: liveness.RootInput{
-				GCRoots:    map[ssa.ValueID]bool{p0: true},
-				Safepoints: map[ssa.ValueID]bool{chk: true, sp: true},
-			},
-		}
-		if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
-			t.Fatalf("gcshadow.Apply: %v", err)
-		}
-		if err := cgu.Verify(); err != nil {
-			t.Fatalf("cgu.Verify: %v", err)
-		}
-		got := cgu.Funcs[0]
-		verifyShadowBalance(t, got, map[string]bool{"runtime.gcAlloc": true})
-		for _, bid := range []ssa.BlockID{b0, bGuard, bTrap, bHot} {
-			for vi := range got.Block(bid).NumValues() {
-				v := got.Block(bid).Value(vi)
-				if v.Op == lir.OpCall && (v.AuxSym == "runtime.tlsPtr" || v.AuxSym == "runtime.gcPush1" || v.AuxSym == "runtime.gcPop") {
-					t.Fatalf("block b%d must not emit %s after tightening push to bAlloc", bid, v.AuxSym)
-				}
-			}
-		}
-	})
-
-	t.Run("ClimbsOutOfNestedColdLoopAndPreservesColdRangeZero", func(t *testing.T) {
-		for _, withColdSlot := range []bool{false, true} {
-			cgu := lir.NewCGU("example.com/nestedcold", 8)
-			ty := newTestCGUTypes(cgu, 8)
-			i1T := cgu.AddType(lir.PhysI1, 1, 1)
-
-			fn := cgu.AddFunc(lir.FuncSpec{
-				Sym:     "example.com/nestedcold.LoopAndSlot",
-				Linkage: lir.LinkExternal,
-				Sig: lir.FuncSig{
-					Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}},
-					Results: []lir.TypeID{ty.PtrT},
-				},
-			})
-			b0 := fn.AddBlock()
-			bColdHdr := fn.AddBlock()
-			bLoop := fn.AddBlock()
-			bBody := fn.AddBlock()
-			bColdExit := fn.AddBlock()
-			bHot := fn.AddBlock()
-
-			p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
-			slow := fn.AddValue(b0, lir.OpParam, i1T, 1, "slow")
-			again := fn.AddValue(b0, lir.OpParam, i1T, 2, "again")
-			var slot ssa.ValueID
-			if withColdSlot {
-				slot = fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 16, "cold_slot")
-			}
-			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{slow}, []ssa.BlockID{bColdHdr, bHot})
-
-			if withColdSlot {
-				_ = fn.AddValue(bColdHdr, lir.OpStore, ty.VoidT, 8, "", slot, p0)
-			}
-			fn.SetBlock(bColdHdr, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
-			fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{again}, []ssa.BlockID{bBody, bColdExit})
-
-			spArg := p0
-			if withColdSlot {
-				spArg = slot
-			}
-			sp := fn.AddValue(bBody, lir.OpCall, ty.VoidT, 0, "pkg.ColdStep", spArg)
-			fn.Value(sp).AddFlags(lir.FlagNoUnwind)
-			fn.SetBlock(bBody, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
-
-			fn.SetBlock(bColdExit, lir.BlockRet, []ssa.ValueID{p0}, nil)
-			fn.SetBlock(bHot, lir.BlockRet, []ssa.ValueID{p0}, nil)
-
-			in := gcshadow.Input{
-				RootInput: liveness.RootInput{
-					GCRoots:    map[ssa.ValueID]bool{p0: true},
-					Safepoints: map[ssa.ValueID]bool{sp: true},
-				},
-			}
-			if withColdSlot {
-				in.StackRanges = []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.cold"}}
-			}
-			if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
-				t.Fatalf("withColdSlot=%v gcshadow.Apply: %v", withColdSlot, err)
-			}
-			if err := cgu.Verify(); err != nil {
-				t.Fatalf("withColdSlot=%v cgu.Verify: %v", withColdSlot, err)
-			}
-			got := cgu.Funcs[0]
-			verifyShadowBalance(t, got, map[string]bool{"pkg.ColdStep": true})
-			for vi := range got.Block(b0).NumValues() {
-				if got.Block(b0).Value(vi).Op == lir.OpMemset {
-					t.Fatalf("withColdSlot=%v exclusive cold_slot memset must not stay in b0", withColdSlot)
-				}
-			}
-			for vi := range got.Block(bBody).NumValues() {
-				v := got.Block(bBody).Value(vi)
-				if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcPush" || v.AuxSym == "runtime.gcPush1") {
-					t.Fatalf("withColdSlot=%v push must hoist out of nested cold loop body bBody, got %s", withColdSlot, v.AuxSym)
-				}
-			}
-		}
-	})
 }

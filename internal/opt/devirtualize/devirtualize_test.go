@@ -627,3 +627,70 @@ func TestDevirtualizeCrossPackageMethodSigAndUnknownSkip(t *testing.T) {
 		t.Fatalf("expected IfaceData <*int64> and direct Call to (*ext.Box).Get:\n%s", dump)
 	}
 }
+
+func TestDevirtualizeVariadicSpecializationNoPanic(t *testing.T) {
+	p := goir.NewPackage("example.com/varsp", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	sliceI64 := p.AddSliceType(i64)
+	cbT := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	pfb := p.NewFuncBuilder("example.com/varsp.Pure", cbT)
+	pfb.NewBlock().Set(goir.Ret(pfb.Param(0)))
+	_ = p.AddFunc(pfb)
+
+	// Go variadic func ApplyVar(cb, xs ...int64): specializing non-variadic param 0 succeeds.
+	varSig := p.AddFuncType([]goir.TypeID{cbT, sliceI64}, []goir.TypeID{i64}, directive.CallConvGo, true)
+	vfb := p.NewFuncBuilder("example.com/varsp.ApplyVar", varSig)
+	vb0 := vfb.NewBlock()
+	n := vb0.AddOp(goir.OpSliceLen, i64, 0, 0, 0, 0, vfb.Param(1))
+	res, _ := vb0.AddMemOp(goir.OpCallIndirect, vfb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, vfb.Param(0), n.ID())
+	vb0.Set(goir.Ret(res[0].ID()))
+	_ = p.AddFunc(vfb)
+
+	// Native C variadic func NativeVar(cb, ...): must safely skip dropping trailing param.
+	natSig := p.AddFuncType([]goir.TypeID{cbT}, []goir.TypeID{i64}, directive.CallConvCdecl, true)
+	nfb := p.NewFuncBuilder("example.com/varsp.NativeVar", natSig)
+	nb0 := nfb.NewBlock()
+	nRes, _ := nb0.AddMemOp(goir.OpCallIndirect, nfb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, nfb.Param(0), nb0.AddConstInt(i64, 1).ID())
+	nb0.Set(goir.Ret(nRes[0].ID()))
+	_ = p.AddFunc(nfb)
+
+	symPure := p.AddSymbol("example.com/varsp.Pure")
+	symApplyVar := p.AddSymbol("example.com/varsp.ApplyVar")
+	symNativeVar := p.AddSymbol("example.com/varsp.NativeVar")
+
+	callerSig := p.AddFuncType([]goir.TypeID{sliceI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	cfb := p.NewFuncBuilder("example.com/varsp.Caller", callerSig)
+	cb0 := cfb.NewBlock()
+	pureRef := cb0.AddOp(goir.OpFuncAddr, cbT, 0, 0, symPure, 0)
+	r1, m1 := cb0.AddCall(cfb.InitMem(), symApplyVar, []goir.TypeID{i64}, pureRef.ID(), cfb.Param(0))
+	r2, _ := cb0.AddCall(m1.ID(), symNativeVar, []goir.TypeID{i64}, pureRef.ID())
+	cb0.Set(goir.Ret(cb0.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, r1[0].ID(), r2[0].ID()).ID()))
+	_ = p.AddFunc(cfb)
+	p.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "example.com/varsp",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/varsp.Caller", IsRoot: true, DirectCalls: []string{"example.com/varsp.ApplyVar", "example.com/varsp.NativeVar"}, DataRefs: []string{"example.com/varsp.Pure"}},
+			{Sym: "example.com/varsp.ApplyVar", HasIndirectCall: true},
+			{Sym: "example.com/varsp.NativeVar", HasIndirectCall: true},
+			{Sym: "example.com/varsp.Pure"},
+		},
+	}}, ipa.PlanOptions{EntryID: "example.com/varsp"})
+
+	work := p.Derive()
+	if err := devirtualize.Run(work, facts, devirtualize.Options{GuardedWPD: true}); err != nil {
+		t.Fatalf("devirtualize.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+	dump := work.Func("example.com/varsp.Caller").String()
+	if !strings.Contains(dump, "example.com/varsp.$spec.example.com/varsp.ApplyVar$p0=example.com/varsp.Pure") {
+		t.Fatalf("expected Go variadic ApplyVar specialization:\n%s", dump)
+	}
+	if !strings.Contains(dump, "[example.com/varsp.NativeVar]") {
+		t.Fatalf("expected NativeVar specialization to be skipped cleanly:\n%s", dump)
+	}
+}

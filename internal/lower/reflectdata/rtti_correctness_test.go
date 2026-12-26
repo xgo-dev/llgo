@@ -3,6 +3,7 @@ package reflectdata_test
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -424,5 +425,149 @@ func TestReflectdataSkipsSyntheticCoroFrameStructs(t *testing.T) {
 	}
 	if cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(frameStruct))) != nil {
 		t.Fatal("synthetic $frame struct must NOT synthesize rtti.hash.*")
+	}
+}
+
+func decodeABINamePkgPath(buf []byte, off int) (name, pkgPath string, hasPkg bool) {
+	if off <= 0 || off >= len(buf) {
+		return "", "", false
+	}
+	bits := buf[off]
+	u, n := binary.Uvarint(buf[off+1:])
+	pos := off + 1 + n
+	name = string(buf[pos : pos+int(u)])
+	pos += int(u)
+	if bits&(1<<1) != 0 {
+		tl, tn := binary.Uvarint(buf[pos:])
+		pos += tn + int(tl)
+	}
+	if bits&(1<<2) == 0 {
+		return name, "", false
+	}
+	pStart := off + int(int32(binary.LittleEndian.Uint32(buf[pos:pos+4])))
+	pu, pn := binary.Uvarint(buf[pStart+1:])
+	return name, string(buf[pStart+1+pn : pStart+1+pn+int(pu)]), true
+}
+
+func TestStructPkgPathEqOrderAndPromotedForeignMethods(t *testing.T) {
+	pkg := goir.NewPackage("main", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	strT := pkg.AddBasicType(goir.TypeString)
+	anyT := pkg.AddInterfaceType("", nil)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+	// 1. StructType.PkgPath: exported-only named struct omits it; unexported-field struct sets it.
+	expNamed := pkg.AddStructType("test/p1.S", []goir.FieldDesc{
+		{Name: "X", PkgPath: "test/p1", TypeID: i64, Offset: 0},
+	})
+	unexpAnon := pkg.AddStructType("", []goir.FieldDesc{
+		{Name: "x", PkgPath: "test/a", TypeID: i64, Offset: 0},
+	})
+	embedIface := pkg.AddInterfaceType("main.PI", []goir.MethodDesc{
+		{Name: "m", PkgPath: "test/p", SigID: voidSig},
+	})
+
+	// 2. Struct equality: delays string memequal past scalars & flushes before interface eq.
+	siT := pkg.AddStructType("main.SI", []goir.FieldDesc{
+		{Name: "s", PkgPath: "main", TypeID: strT, Offset: 0},
+		{Name: "i", PkgPath: "main", TypeID: i64, Offset: 16},
+	})
+	sAnyT := pkg.AddStructType("main.SAny", []goir.FieldDesc{
+		{Name: "s", PkgPath: "main", TypeID: strT, Offset: 0},
+		{Name: "x", PkgPath: "main", TypeID: anyT, Offset: 16},
+	})
+
+	// 3. Promoted foreign unexported method + rtPanicWrap thunk + diamond ambiguity skip.
+	pS := pkg.AddStructType("test/p.S", nil)
+	ptrPS := pkg.AddPointerType(pS)
+	pI := pkg.AddInterfaceType("test/p.I", []goir.MethodDesc{{Name: "get", PkgPath: "test/p", SigID: voidSig}})
+	wrapT := pkg.AddStructType("main.T", []goir.FieldDesc{{Name: "S", PkgPath: "main", TypeID: ptrPS, Offset: 0, Embedded: true}})
+	dupA := pkg.AddStructType("test/p.DupA", nil)
+	dupB := pkg.AddStructType("test/p.DupB", nil)
+	pkg.AddFunc(pkg.NewFuncBuilder("(test/p.DupA).dup", pkg.AddFuncType([]goir.TypeID{dupA}, nil, directive.CallConvGo, false)))
+	pkg.AddFunc(pkg.NewFuncBuilder("(test/p.DupB).dup", pkg.AddFuncType([]goir.TypeID{dupB}, nil, directive.CallConvGo, false)))
+	_ = pkg.AddStructType("main.Diamond", []goir.FieldDesc{
+		{Name: "DupA", PkgPath: "main", TypeID: dupA, Offset: 0, Embedded: true},
+		{Name: "DupB", PkgPath: "main", TypeID: dupB, Offset: 0, Embedded: true},
+	})
+
+	fb := pkg.NewFuncBuilder("main.run", pkg.AddFuncType([]goir.TypeID{ptrPS, wrapT}, nil, directive.CallConvGo, false))
+	b0 := fb.NewBlock()
+	_, m1 := b0.AddCall(fb.InitMem(), pkg.InternSymbol("(*test/p.S).get"), nil, fb.Param(0))
+	_, _ = b0.AddMemOp(goir.OpMakeIface, m1.ID(), 0, 0, wrapT, []goir.TypeID{pI}, fb.Param(1))
+	b0.Set(goir.Ret())
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("main", 8)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{GoVersion: "go1.27"}); err != nil {
+		t.Fatalf("reflectdata.Lower: %v", err)
+	}
+
+	for _, r := range findLIRGlobal(cgu, reflectdata.TypeSymbol("main", pkg.Type(expNamed))).Relocs {
+		if r.Offset == 48 {
+			t.Fatalf("exported-only named struct unexpectedly set StructType.PkgPath %q", r.Sym)
+		}
+	}
+	hasUnexpPkg := false
+	for _, r := range findLIRGlobal(cgu, reflectdata.TypeSymbol("main", pkg.Type(unexpAnon))).Relocs {
+		if r.Offset == 48 && strings.HasPrefix(r.Sym, "rtti.name.") {
+			hasUnexpPkg = true
+		}
+	}
+	if !hasUnexpPkg {
+		t.Fatal("unexported-field struct missing StructType.PkgPath reloc at offset 48")
+	}
+	iSym := reflectdata.TypeSymbol("main", pkg.Type(embedIface))
+	ig, imG := findLIRGlobal(cgu, iSym), findLIRGlobal(cgu, iSym+"$imethods")
+	if n, pp, ok := decodeABINamePkgPath(ig.Data, int(int32(binary.LittleEndian.Uint32(imG.Data[0:4])))); n != "m" || !ok || pp != "test/p" {
+		t.Fatalf("main.PI imethod[0] = (%q, %v, %q), want m/true/test/p", n, ok, pp)
+	}
+
+	siEq := cgu.Func(reflectdata.EqSymbol("main", pkg.Type(siT)))
+	memBlk, scalarBlk := -1, -1
+	for bi := range siEq.NumBlocks() {
+		for vi := range siEq.BlockAt(bi).NumValues() {
+			v := siEq.BlockAt(bi).Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.strequal" {
+				t.Fatal("SI eq must not eagerly call runtime.strequal")
+			}
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.memequal" {
+				memBlk = bi
+			}
+			if v.Op == lir.OpFieldPtr && v.AuxInt == 16 {
+				scalarBlk = bi
+			}
+		}
+	}
+	if scalarBlk < 0 || memBlk < 0 || scalarBlk >= memBlk {
+		t.Fatalf("SI eq ordering wrong: scalarBlk=%d memBlk=%d", scalarBlk, memBlk)
+	}
+
+	saEq := cgu.Func(reflectdata.EqSymbol("main", pkg.Type(sAnyT)))
+	saMemBlk, saIfcBlk := -1, -1
+	for bi := range saEq.NumBlocks() {
+		for vi := range saEq.BlockAt(bi).NumValues() {
+			v := saEq.BlockAt(bi).Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.memequal" {
+				saMemBlk = bi
+			}
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.nilinterequal" {
+				saIfcBlk = bi
+			}
+		}
+	}
+	if saMemBlk < 0 || saIfcBlk < 0 || saMemBlk >= saIfcBlk {
+		t.Fatalf("SAny eq ordering wrong: memBlk=%d ifcBlk=%d", saMemBlk, saIfcBlk)
+	}
+
+	if fn := cgu.Func("(main.T).get"); fn == nil || fn.Spec.Linkage != lir.LinkOnceODR || fn.Spec.Vis != lir.VisHidden {
+		t.Fatalf("expected LinkOnceODR/VisHidden promoted wrapper (main.T).get")
+	}
+	if cgu.Func("(main.Diamond).dup") != nil {
+		t.Fatal("ambiguous diamond method dup must not be promoted")
+	}
+	if thunk := cgu.Func(reflectdata.ThunkSymbol("(main.T).get")); thunk == nil || !strings.Contains(strings.Join(collectFuncCallSyms(thunk), ","), "runtime.rtPanicWrap") {
+		t.Fatal("expected runtime.rtPanicWrap in value-receiver thunk for (main.T).get")
 	}
 }

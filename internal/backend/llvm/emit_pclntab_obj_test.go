@@ -2,12 +2,8 @@ package llvm
 
 import (
 	"bytes"
-	"debug/elf"
-	"debug/macho"
-	"debug/pe"
 	"encoding/binary"
-	"fmt"
-	"os"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -218,495 +214,45 @@ func buildSynthObjTestCGU(spec *target.Spec) *lir.CGU {
 	return cgu
 }
 
-func writeSyntheticMachO(t *testing.T, path string) {
+func assertExtractedSynthPCLN(t *testing.T, format string, funcs []*pclnFuncRecord) {
 	t.Helper()
-	le := binary.LittleEndian
-	dw := buildSyntheticDWARF(0x00, 0x40, false)
-
-	type secSpec struct {
-		name, seg string
-		addr      uint64
-		size      uint64
-		flags     uint32
-		data      []byte
-		relocs    []byte
+	if len(funcs) != 2 {
+		t.Fatalf("%s: extracted %d funcs, want 2", format, len(funcs))
 	}
-	// Include kept relocs on __text: extern ref (sym 2), section-relative ref (sec 1),
-	// and ARM64_RELOC_ADDEND (type=10, extern=0, addend=0x28 -- must NOT be remapped!).
-	var textRelocs bytes.Buffer
-	_ = binary.Write(&textRelocs, le, uint32(0x04))
-	_ = binary.Write(&textRelocs, le, uint32(2)|(3<<25)|(1<<27))
-	_ = binary.Write(&textRelocs, le, uint32(0x08))
-	_ = binary.Write(&textRelocs, le, uint32(1)|(3<<25))
-	_ = binary.Write(&textRelocs, le, uint32(0x0c))
-	_ = binary.Write(&textRelocs, le, uint32(0x28)|(2<<25)|(machoARM64RelocAddend<<28))
-
-	secs := []secSpec{
-		{"__text", "__TEXT", 0x00, 0x80, 0x80000400, make([]byte, 0x80), textRelocs.Bytes()},
-		{"__bss", "__DATA", 0x80, 0x10, machoSecTypeZerofill, nil, nil},
-		{"__debug_abbrev", "__DWARF", 0x90, uint64(len(dw.abbrev)), 0x02000000, dw.abbrev, nil},
-		{"__debug_info", "__DWARF", 0x100, uint64(len(dw.info)), 0x02000000, dw.info, nil},
-		{"__debug_line", "__DWARF", 0x300, uint64(len(dw.line)), 0x02000000, dw.line, nil},
-		{"__debug_ranges", "__DWARF", 0x500, uint64(len(dw.ranges)), 0x02000000, dw.ranges, nil},
-	}
-
-	const (
-		hdrSize    = 32
-		buildCmdSz = 24
-		diceCmdSz  = 16
-		symCmdSz   = 24
-		dysymCmdSz = 80
-	)
-	segCmdSz := uint32(72 + len(secs)*80)
-	cmdTotal := segCmdSz + buildCmdSz + diceCmdSz + symCmdSz + dysymCmdSz
-	dataStart := hdrSize + int(cmdTotal)
-
-	var dataBuf bytes.Buffer
-	secOff := make([]uint32, len(secs))
-	for i, s := range secs {
-		if isMachOZerofill(s.flags) {
-			secOff[i] = 0
-			continue
-		}
-		secOff[i] = uint32(dataStart + dataBuf.Len())
-		dataBuf.Write(s.data)
-	}
-	segFilesz := uint64(dataBuf.Len())
-
-	relOff := make([]uint32, len(secs))
-	for i, s := range secs {
-		if len(s.relocs) == 0 {
-			continue
-		}
-		relOff[i] = uint32(dataStart + dataBuf.Len())
-		dataBuf.Write(s.relocs)
-	}
-	diceOff := uint32(dataStart + dataBuf.Len())
-	dicePayload := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	dataBuf.Write(dicePayload)
-
-	symOff := uint32(dataStart + dataBuf.Len())
-
-	var strtab bytes.Buffer
-	strtab.WriteByte(0)
-	addStr := func(s string) uint32 {
-		off := uint32(strtab.Len())
-		strtab.WriteString(s)
-		strtab.WriteByte(0)
-		return off
-	}
-	// Locals first (0, 1), then extdefs (2, 3) to match LC_DYSYMTAB layout.
-	syms := []macho.Nlist64{
-		{Name: addStr("ltmp0"), Type: 0x0e, Sect: 1, Value: 0x10},
-		{Name: addStr("stab_skip"), Type: 0x24, Sect: 1, Value: 0x00},
-		{Name: addStr("_example.com/objtest.Caller"), Type: 0x0f, Sect: 1, Value: 0x00},
-		{Name: addStr("_(*example.com/objtest.Box).Run"), Type: 0x0f, Sect: 1, Value: 0x40},
-	}
-	indirectOff := symOff + uint32(len(syms)*16)
-	indirectEntries := []uint32{2, 0x80000000}
-	strOff := indirectOff + uint32(len(indirectEntries)*4)
-
-	var out bytes.Buffer
-	// Mach-O 64 header
-	_ = binary.Write(&out, le, macho.Magic64)
-	_ = binary.Write(&out, le, uint32(macho.CpuArm64))
-	_ = binary.Write(&out, le, uint32(0))
-	_ = binary.Write(&out, le, uint32(macho.TypeObj))
-	_ = binary.Write(&out, le, uint32(5))
-	_ = binary.Write(&out, le, cmdTotal)
-	_ = binary.Write(&out, le, uint32(0))
-	_ = binary.Write(&out, le, uint32(0))
-
-	// LC_SEGMENT_64
-	_ = binary.Write(&out, le, uint32(macho.LoadCmdSegment64))
-	_ = binary.Write(&out, le, segCmdSz)
-	out.Write(make([]byte, 16))
-	_ = binary.Write(&out, le, uint64(0))
-	_ = binary.Write(&out, le, uint64(0x600))
-	_ = binary.Write(&out, le, uint64(dataStart))
-	_ = binary.Write(&out, le, segFilesz)
-	_ = binary.Write(&out, le, uint32(7))
-	_ = binary.Write(&out, le, uint32(7))
-	_ = binary.Write(&out, le, uint32(len(secs)))
-	_ = binary.Write(&out, le, uint32(0))
-
-	writeFixed16 := func(s string) {
-		var b [16]byte
-		copy(b[:], s)
-		out.Write(b[:])
-	}
-	for i, s := range secs {
-		writeFixed16(s.name)
-		writeFixed16(s.seg)
-		_ = binary.Write(&out, le, s.addr)
-		_ = binary.Write(&out, le, s.size)
-		_ = binary.Write(&out, le, secOff[i])
-		_ = binary.Write(&out, le, uint32(0))
-		_ = binary.Write(&out, le, relOff[i])
-		_ = binary.Write(&out, le, uint32(len(s.relocs)/8))
-		_ = binary.Write(&out, le, s.flags)
-		_ = binary.Write(&out, le, uint32(0))
-		_ = binary.Write(&out, le, uint32(0))
-		_ = binary.Write(&out, le, uint32(0))
-	}
-
-	// LC_BUILD_VERSION
-	_ = binary.Write(&out, le, uint32(machoCmdBuildVersion))
-	_ = binary.Write(&out, le, uint32(buildCmdSz))
-	_ = binary.Write(&out, le, uint32(1))
-	_ = binary.Write(&out, le, uint32(0x000e0000))
-	_ = binary.Write(&out, le, uint32(0))
-	_ = binary.Write(&out, le, uint32(0))
-
-	// LC_DATA_IN_CODE
-	_ = binary.Write(&out, le, uint32(machoCmdDataInCode))
-	_ = binary.Write(&out, le, uint32(diceCmdSz))
-	_ = binary.Write(&out, le, diceOff)
-	_ = binary.Write(&out, le, uint32(len(dicePayload)))
-
-	// LC_SYMTAB
-	_ = binary.Write(&out, le, uint32(macho.LoadCmdSymtab))
-	_ = binary.Write(&out, le, uint32(symCmdSz))
-	_ = binary.Write(&out, le, symOff)
-	_ = binary.Write(&out, le, uint32(len(syms)))
-	_ = binary.Write(&out, le, strOff)
-	_ = binary.Write(&out, le, uint32(strtab.Len()))
-
-	// LC_DYSYMTAB
-	_ = binary.Write(&out, le, macho.DysymtabCmd{
-		Cmd:            macho.LoadCmdDysymtab,
-		Len:            dysymCmdSz,
-		Ilocalsym:      0,
-		Nlocalsym:      2,
-		Iextdefsym:     2,
-		Nextdefsym:     2,
-		Iundefsym:      4,
-		Nundefsym:      0,
-		Indirectsymoff: indirectOff,
-		Nindirectsyms:  uint32(len(indirectEntries)),
-	})
-
-	out.Write(dataBuf.Bytes())
-	for _, s := range syms {
-		_ = binary.Write(&out, le, s)
-	}
-	for _, e := range indirectEntries {
-		_ = binary.Write(&out, le, e)
-	}
-	out.Write(strtab.Bytes())
-
-	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
-		t.Fatalf("write synthetic Mach-O: %v", err)
-	}
-}
-
-func writeSyntheticELF64(t *testing.T, path string) {
-	t.Helper()
-	le := binary.LittleEndian
-	// ELF synthetic bases assigned by extractPCLNELF: sec1=0x10000, sec2=0x10040.
-	dw := buildSyntheticDWARF(0x10000, 0x10040, true)
-
-	var shstr, strtab bytes.Buffer
-	shstr.WriteByte(0)
-	strtab.WriteByte(0)
-	addStr := func(buf *bytes.Buffer, s string) uint32 {
-		off := uint32(buf.Len())
-		buf.WriteString(s)
-		buf.WriteByte(0)
-		return off
-	}
-
-	// Symbols: 0=NULL, 1=Caller (sec 1, size 0x40), 2=Box.Run (sec 2, size 0 -> exercises size fallback)
-	var symtab bytes.Buffer
-	_ = binary.Write(&symtab, le, elf.Sym64{})
-	_ = binary.Write(&symtab, le, elf.Sym64{
-		Name:  addStr(&strtab, "example.com/objtest.Caller"),
-		Info:  elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC),
-		Shndx: 1,
-		Value: 0,
-		Size:  0x40,
-	})
-	_ = binary.Write(&symtab, le, elf.Sym64{
-		Name:  addStr(&strtab, "(*example.com/objtest.Box).Run"),
-		Info:  elf.ST_INFO(elf.STB_WEAK, elf.STT_FUNC),
-		Shndx: 2,
-		Value: 0,
-		Size:  0,
-	})
-
-	// SHT_GROUP data: GRP_COMDAT (1), member section 2 (.text.boxrun).
-	var grpData bytes.Buffer
-	_ = binary.Write(&grpData, le, uint32(1))
-	_ = binary.Write(&grpData, le, uint32(2))
-
-	buildRela := func(secName string) []byte {
-		var buf bytes.Buffer
-		for _, r := range dw.relocs {
-			if r.sec != secName {
-				continue
-			}
-			var rType uint32
-			switch r.width {
-			case 8:
-				rType = uint32(elf.R_X86_64_64)
-			case -4:
-				continue // COFF-only SECREL test entry
-			default:
-				rType = uint32(elf.R_X86_64_32)
-			}
-			_ = binary.Write(&buf, le, elf.Rela64{
-				Off:    r.off,
-				Info:   elf.R_INFO(r.symIdx, rType),
-				Addend: int64(r.addend),
-			})
-		}
-		return buf.Bytes()
-	}
-
-	var textRela bytes.Buffer
-	_ = binary.Write(&textRela, le, elf.Rela64{
-		Off:    0x04,
-		Info:   elf.R_INFO(2, uint32(elf.R_X86_64_64)),
-		Addend: 0,
-	})
-
-	type elfSec struct {
-		name    string
-		typ     elf.SectionType
-		flags   elf.SectionFlag
-		link    uint32
-		info    uint32
-		entsize uint64
-		size    uint64
-		data    []byte
-	}
-	const symtabIdx = 13
-	const strtabIdx = 14
-	const shstrIdx = 15
-	secs := []elfSec{
-		{"", elf.SHT_NULL, 0, 0, 0, 0, 0, nil},
-		{".text.caller", elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, 0, 0, 0, 0x40, make([]byte, 0x40)},
-		{".text.boxrun", elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR | elf.SHF_GROUP, 0, 0, 0, 0x40, make([]byte, 0x40)},
-		{".bss", elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 0, 0, 0, 0x20, nil},
-		{".rela.text.caller", elf.SHT_RELA, elf.SHF_INFO_LINK, symtabIdx, 1, 24, uint64(textRela.Len()), textRela.Bytes()},
-		{".group", elf.SHT_GROUP, 0, symtabIdx, 2, 4, uint64(grpData.Len()), grpData.Bytes()},
-		{".debug_abbrev", elf.SHT_PROGBITS, 0, 0, 0, 0, uint64(len(dw.abbrev)), dw.abbrev},
-		{".debug_info", elf.SHT_PROGBITS, 0, 0, 0, 0, uint64(len(dw.info)), dw.info},
-		{".debug_line", elf.SHT_PROGBITS, 0, 0, 0, 0, uint64(len(dw.line)), dw.line},
-		{".debug_ranges", elf.SHT_PROGBITS, 0, 0, 0, 0, uint64(len(dw.ranges)), dw.ranges},
-		{".rela.debug_info", elf.SHT_RELA, 0, symtabIdx, 7, 24, 0, buildRela(".debug_info")},
-		{".rela.debug_line", elf.SHT_RELA, 0, symtabIdx, 8, 24, 0, buildRela(".debug_line")},
-		{".rela.debug_ranges", elf.SHT_RELA, 0, symtabIdx, 9, 24, 0, buildRela(".debug_ranges")},
-		{".symtab", elf.SHT_SYMTAB, 0, strtabIdx, 1, 24, uint64(symtab.Len()), symtab.Bytes()},
-		{".strtab", elf.SHT_STRTAB, 0, 0, 0, 0, uint64(strtab.Len()), strtab.Bytes()},
-		{".shstrtab", elf.SHT_STRTAB, 0, 0, 0, 0, 0, nil},
-	}
-	secs[10].size = uint64(len(secs[10].data))
-	secs[11].size = uint64(len(secs[11].data))
-	secs[12].size = uint64(len(secs[12].data))
-
-	nameOffs := make([]uint32, len(secs))
-	for i := 1; i < len(secs); i++ {
-		nameOffs[i] = addStr(&shstr, secs[i].name)
-	}
-	secs[shstrIdx].data = shstr.Bytes()
-	secs[shstrIdx].size = uint64(len(secs[shstrIdx].data))
-
-	var out bytes.Buffer
-	out.Write(make([]byte, 64)) // ELF64 header placeholder
-	secOffs := make([]uint64, len(secs))
-	for i := 1; i < len(secs); i++ {
-		for out.Len()%8 != 0 {
-			out.WriteByte(0)
-		}
-		secOffs[i] = uint64(out.Len())
-		out.Write(secs[i].data)
-	}
-	for out.Len()%8 != 0 {
-		out.WriteByte(0)
-	}
-	shOff := uint64(out.Len())
-	for i, s := range secs {
-		_ = binary.Write(&out, le, elf.Section64{
-			Name:      nameOffs[i],
-			Type:      uint32(s.typ),
-			Flags:     uint64(s.flags),
-			Off:       secOffs[i],
-			Size:      s.size,
-			Link:      s.link,
-			Info:      s.info,
-			Addralign: 1,
-			Entsize:   s.entsize,
-		})
-	}
-
-	raw := out.Bytes()
-	var hdr elf.Header64
-	copy(hdr.Ident[:], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)})
-	hdr.Type = uint16(elf.ET_REL)
-	hdr.Machine = uint16(elf.EM_X86_64)
-	hdr.Version = uint32(elf.EV_CURRENT)
-	hdr.Shoff = shOff
-	hdr.Ehsize = 64
-	hdr.Shentsize = 64
-	hdr.Shnum = uint16(len(secs))
-	hdr.Shstrndx = shstrIdx
-	var hbuf bytes.Buffer
-	_ = binary.Write(&hbuf, le, hdr)
-	copy(raw[:64], hbuf.Bytes())
-
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatalf("write synthetic ELF64: %v", err)
-	}
-}
-
-func writeSyntheticCOFF(t *testing.T, path string, machine uint16) {
-	t.Helper()
-	le := binary.LittleEndian
-	dw := buildSyntheticDWARF(0x10000, 0x10040, true)
-
-	// COFF string table begins with 4-byte total length.
-	var strtab bytes.Buffer
-	strtab.Write(make([]byte, 4))
-	addLongStr := func(s string) uint32 {
-		off := uint32(strtab.Len())
-		strtab.WriteString(s)
-		strtab.WriteByte(0)
-		return off
-	}
-	encodeSecName := func(s string) [8]byte {
-		var b [8]byte
-		if len(s) <= 8 {
-			copy(b[:], s)
-		} else {
-			copy(b[:], fmt.Sprintf("/%d", addLongStr(s)))
-		}
-		return b
-	}
-
-	// Patch addends in-place into COFF section data (COFF uses REL semantics).
-	patchRelocs := func(secName string, data []byte) ([]byte, []pe.Reloc) {
-		cp := append([]byte(nil), data...)
-		var rels []pe.Reloc
-		for _, r := range dw.relocs {
-			if r.sec != secName {
-				continue
-			}
-			var rType uint16
-			switch machine {
-			case pe.IMAGE_FILE_MACHINE_AMD64:
-				switch r.width {
-				case 8:
-					rType = 1 // IMAGE_REL_AMD64_ADDR64
-					le.PutUint64(cp[r.off:r.off+8], r.addend)
-				case -4:
-					rType = 11 // IMAGE_REL_AMD64_SECREL
-				default:
-					rType = 2 // IMAGE_REL_AMD64_ADDR32
-					le.PutUint32(cp[r.off:r.off+4], uint32(r.addend))
-				}
-			case pe.IMAGE_FILE_MACHINE_ARM64:
-				switch r.width {
-				case 8:
-					rType = 14 // IMAGE_REL_ARM64_ADDR64
-					le.PutUint64(cp[r.off:r.off+8], r.addend)
-				case -4:
-					rType = 8 // IMAGE_REL_ARM64_SECREL
-				default:
-					rType = 1 // IMAGE_REL_ARM64_ADDR32
-					le.PutUint32(cp[r.off:r.off+4], uint32(r.addend))
-				}
-			}
-			rels = append(rels, pe.Reloc{
-				VirtualAddress:   uint32(r.off),
-				SymbolTableIndex: r.symIdx - 1, // 0-based COFF symbol index
-				Type:             rType,
-			})
-		}
-		return cp, rels
-	}
-
-	const (
-		scnExec   = 0x20000000
-		scnComdat = 0x00001000
-	)
-	infoData, infoRels := patchRelocs(".debug_info", dw.info)
-	lineData, lineRels := patchRelocs(".debug_line", dw.line)
-	rngData, rngRels := patchRelocs(".debug_ranges", dw.ranges)
-
-	type coffSec struct {
-		name  [8]byte
-		chars uint32
-		data  []byte
-		rels  []pe.Reloc
-	}
-	secs := []coffSec{
-		{encodeSecName(".text"), scnExec, make([]byte, 0x40), nil},
-		{encodeSecName(".text$mn"), scnExec | scnComdat, make([]byte, 0x40), nil},
-		{encodeSecName(".debug_abbrev"), 0, dw.abbrev, nil},
-		{encodeSecName(".debug_info"), 0, infoData, infoRels},
-		{encodeSecName(".debug_line"), 0, lineData, lineRels},
-		{encodeSecName(".debug_ranges"), 0, rngData, rngRels},
-	}
-
-	symNames := []uint32{
-		addLongStr("example.com/objtest.Caller"),
-		addLongStr("(*example.com/objtest.Box).Run"),
-	}
-	strBytes := strtab.Bytes()
-	le.PutUint32(strBytes[0:4], uint32(len(strBytes)))
-
-	dataStart := uint32(20 + len(secs)*40)
-	var body bytes.Buffer
-	type secLayout struct {
-		dataOff uint32
-		relOff  uint32
-	}
-	layouts := make([]secLayout, len(secs))
-	for i, s := range secs {
-		layouts[i].dataOff = dataStart + uint32(body.Len())
-		body.Write(s.data)
-		if len(s.rels) > 0 {
-			layouts[i].relOff = dataStart + uint32(body.Len())
-			for _, rel := range s.rels {
-				_ = binary.Write(&body, le, rel)
-			}
+	var caller, boxRun *pclnFuncRecord
+	for _, f := range funcs {
+		switch f.goName {
+		case "example.com/objtest.Caller":
+			caller = f
+		case "example.com/objtest.(*Box).Run":
+			boxRun = f
 		}
 	}
-	symTableOff := dataStart + uint32(body.Len())
-
-	var out bytes.Buffer
-	_ = binary.Write(&out, le, pe.FileHeader{
-		Machine:              machine,
-		NumberOfSections:     uint16(len(secs)),
-		PointerToSymbolTable: symTableOff,
-		NumberOfSymbols:      2,
-	})
-	for i, s := range secs {
-		_ = binary.Write(&out, le, pe.SectionHeader32{
-			Name:                 s.name,
-			SizeOfRawData:        uint32(len(s.data)),
-			PointerToRawData:     layouts[i].dataOff,
-			PointerToRelocations: layouts[i].relOff,
-			NumberOfRelocations:  uint16(len(s.rels)),
-			Characteristics:      s.chars,
-		})
+	if caller == nil || boxRun == nil {
+		t.Fatalf("%s: missing expected funcs: %+v", format, funcs)
 	}
-	out.Write(body.Bytes())
-
-	// 2 COFF symbols (18 bytes each).
-	for i, off := range symNames {
-		var sym pe.COFFSymbol
-		le.PutUint32(sym.Name[0:4], 0)
-		le.PutUint32(sym.Name[4:8], off)
-		sym.Value = 0
-		sym.SectionNumber = int16(i + 1)
-		sym.StorageClass = 2 // IMAGE_SYM_CLASS_EXTERNAL
-		_ = binary.Write(&out, le, sym)
+	if len(caller.lines) < 2 {
+		t.Fatalf("%s: Caller lines = %+v, want >= 2", format, caller.lines)
 	}
-	out.Write(strBytes)
-
-	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
-		t.Fatalf("write synthetic COFF: %v", err)
+	if len(caller.inlRanges) != 3 {
+		t.Fatalf("%s: Caller inlRanges = %+v, want 3 (mid, leaf, direct)", format, caller.inlRanges)
+	}
+	var sawNested bool
+	for _, r := range caller.inlRanges {
+		if r.parentIdx >= 0 {
+			sawNested = true
+		}
+	}
+	if !sawNested {
+		t.Fatalf("%s: expected nested inline range with parentIdx >= 0: %+v", format, caller.inlRanges)
+	}
+	if len(boxRun.lines) != 1 || boxRun.lines[0].line != 80 {
+		t.Fatalf("%s: Box.Run lines = %+v, want line 80", format, boxRun.lines)
+	}
+	if format == "elf" && boxRun.elfGroup == "" {
+		t.Fatalf("elf: expected COMDAT elfGroup on Box.Run")
+	}
+	if strings.HasPrefix(format, "coff") && !boxRun.isCOMDAT {
+		t.Fatalf("%s: expected isCOMDAT=true on Box.Run", format)
 	}
 }
