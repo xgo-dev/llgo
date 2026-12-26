@@ -556,7 +556,8 @@ func goreadyMode(gp *g, next bool) {
 		gp.needWorkerM = false
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
-	if gp.lockedCount > 0 {
+	isExtG := gp.isMain && !gp.isMainCoro && gp.m != nil && gp.m.id < 0
+	if gp.lockedCount > 0 || isExtG {
 		if rtMultiM != 0 {
 			// Publish mParkFutex increment BEFORE rtLockedWorkerWake so even
 			// done==nil netpoll waits form a full Dekker pair with
@@ -566,7 +567,7 @@ func goreadyMode(gp *g, next bool) {
 			rtAtomicFence()
 			rtLockedWorkerWake(gp, wakeSeq)
 			osFutexWake(&gp.mParkFutex, 1)
-			if gp.isMain {
+			if gp.isMain && !isExtG {
 				rtWakeMainM()
 			}
 		}

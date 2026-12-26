@@ -27,16 +27,17 @@ const (
 )
 
 type reacquireState struct {
-	// m0PC: 0=idleNeedP, 2=inExitIdle(preCheck), 3=attachP, 4=runGoDone,
-	//       5=alreadyAttachedPreCheck, 6=recheckPAfterExitIdle,
+	// m0PC: 0=idleNeedP, 2=inExitIdle(load+check), 3=attachP, 4=runGoDone,
+	//       5=alreadyAttachedLoadCheck, 6=recheckPAfterExitIdle,
 	//       7=inExitIdleCAS(postAcquire), 8=inExitIdlePostCASCheck(postAcquire),
 	//       9=alreadyAttachedCAS, 10=alreadyAttachedPostCASCheck
-	m0PC     uint8
-	m0State  gmpCState
-	m0HasP   bool // mp.p != nil
-	pMaskBit bool // rtRunningPMask bit reserved
-	inDet    bool // mp.inSyscallDetached
-	detCount uint8
+	m0PC       uint8
+	m0State    gmpCState
+	m0ObsState gmpCState // Saved st loaded by rtExitIdleM before checking gcSTWRequested
+	m0HasP     bool      // mp.p != nil
+	pMaskBit   bool      // rtRunningPMask bit reserved
+	inDet      bool      // mp.inSyscallDetached
+	detCount   uint8
 
 	stwPC   uint8 // 0=idle, 1=waitConfirm, 2=scanning, 3=done
 	stwReq  bool
@@ -138,32 +139,51 @@ func exploreReacquireSTWRetake(mut reacquireMutant, startAttachedDetachedSTW boo
 				}
 			}
 		case 2:
-			// rtExitIdleM step 1: observe !gcSTWRequested before CAS.
+			// rtExitIdleM step 1: load st := mp.cState and observe !gcSTWRequested.
 			if !s.stwReq {
 				ns := s
+				ns.m0ObsState = s.m0State
 				ns.m0PC = 7
-				add("M0:rtExitIdleM_sawSTWReq0", ns)
+				add("M0:rtExitIdleM_loadState+sawSTWReq0", ns)
 			}
 		case 7:
-			// rtExitIdleM step 2: CAS(cState -> Go) even if STW started after step 1.
-			switch s.m0State {
+			// rtExitIdleM step 2: CAS(&mp.cState, obsState, mCStateGo).
+			// Compares against the saved m0ObsState loaded in step 1; if STW or
+			// sysmon changed mp.cState in the meantime, CAS fails and retries.
+			switch s.m0ObsState {
 			case gmpIdle, gmpDetachedSTW:
-				ns := s
-				ns.m0State = gmpGo
-				ns.m0PC = 8
-				add("M0:rtExitIdleM_CAS(Idle/DetSTW->Go)", ns)
+				if s.m0State == s.m0ObsState {
+					ns := s
+					ns.m0State = gmpGo
+					ns.m0ObsState = 0
+					ns.m0PC = 8
+					add("M0:rtExitIdleM_CAS_ok(obs->Go)", ns)
+				} else {
+					ns := s
+					ns.m0ObsState = 0
+					ns.m0PC = 2
+					add("M0:rtExitIdleM_CAS_fail_retry", ns)
+				}
 			case gmpDetachedSysmon, gmpDetachedBoth:
 				if mut == reacquireMutantOldDevAttachBeforeExitIdle {
 					// Old dev rtExitIdleM ignores DetachedSysmon/Both -> 100% CPU livelock!
 				} else if !s.retakePending || mut == reacquireMutantExitIdleIgnoresRetakePending {
-					ns := s
-					ns.m0State = gmpGo
-					if ns.inDet {
-						ns.inDet = false
-						ns.detCount--
+					if s.m0State == s.m0ObsState {
+						ns := s
+						ns.m0State = gmpGo
+						ns.m0ObsState = 0
+						if ns.inDet {
+							ns.inDet = false
+							ns.detCount--
+						}
+						ns.m0PC = 8
+						add("M0:rtExitIdleM_defensiveCAS_ok(obs->Go)", ns)
+					} else {
+						ns := s
+						ns.m0ObsState = 0
+						ns.m0PC = 2
+						add("M0:rtExitIdleM_defensiveCAS_fail_retry", ns)
 					}
-					ns.m0PC = 8
-					add("M0:rtExitIdleM_defensiveCAS(DetSysmon->Go)", ns)
 				}
 			}
 		case 8:
@@ -202,28 +222,45 @@ func exploreReacquireSTWRetake(mut reacquireMutant, startAttachedDetachedSTW boo
 			// Entered first branch (`if rtAtomicLoadPtr(&mp.p) != nil`): rtExitIdleM step 1.
 			if !s.stwReq {
 				ns := s
+				ns.m0ObsState = s.m0State
 				ns.m0PC = 9
-				add("M0:alreadyAttached_sawSTWReq0", ns)
+				add("M0:alreadyAttached_loadState+sawSTWReq0", ns)
 			}
 		case 9:
-			// Already-attached rtExitIdleM step 2: CAS(cState -> Go).
-			switch s.m0State {
+			// Already-attached rtExitIdleM step 2: CAS(&mp.cState, obsState, Go).
+			switch s.m0ObsState {
 			case gmpIdle, gmpDetachedSTW:
-				ns := s
-				ns.m0State = gmpGo
-				ns.m0PC = 10
-				add("M0:alreadyAttached_CAS(->Go)", ns)
+				if s.m0State == s.m0ObsState {
+					ns := s
+					ns.m0State = gmpGo
+					ns.m0ObsState = 0
+					ns.m0PC = 10
+					add("M0:alreadyAttached_CAS_ok(obs->Go)", ns)
+				} else {
+					ns := s
+					ns.m0ObsState = 0
+					ns.m0PC = 5
+					add("M0:alreadyAttached_CAS_fail_retry", ns)
+				}
 			case gmpDetachedSysmon, gmpDetachedBoth:
 				if mut != reacquireMutantOldDevAttachBeforeExitIdle &&
 					(!s.retakePending || mut == reacquireMutantExitIdleIgnoresRetakePending) {
-					ns := s
-					ns.m0State = gmpGo
-					if ns.inDet {
-						ns.inDet = false
-						ns.detCount--
+					if s.m0State == s.m0ObsState {
+						ns := s
+						ns.m0State = gmpGo
+						ns.m0ObsState = 0
+						if ns.inDet {
+							ns.inDet = false
+							ns.detCount--
+						}
+						ns.m0PC = 10
+						add("M0:alreadyAttached_defensiveCAS_ok(obs->Go)", ns)
+					} else {
+						ns := s
+						ns.m0ObsState = 0
+						ns.m0PC = 5
+						add("M0:alreadyAttached_defensiveCAS_fail_retry", ns)
 					}
-					ns.m0PC = 10
-					add("M0:alreadyAttached_defensiveCAS(DetSysmon->Go)", ns)
 				}
 			}
 		case 10:
@@ -429,7 +466,10 @@ func runGMPReacquireSTWRetakeModel(t *testing.T) {
 	})
 
 	t.Run("Mutant5_ExitIdleOmitsPostCASSTWCheck_RunsDuringSTWScan", func(t *testing.T) {
-		states, viol, trace, _ := exploreReacquireSTWRetake(reacquireMutantExitIdleOmitsPostCASSTWCheck, false)
+		// Start from already-detached DetachedSTW so M0 loads obs=DetachedSTW,
+		// STW confirms M0 without modifying cState and enters stwScan, and M0's
+		// CAS(DetachedSTW -> Go) genuinely succeeds during stwScan.
+		states, viol, trace, _ := exploreReacquireSTWRetake(reacquireMutantExitIdleOmitsPostCASSTWCheck, true)
 		if !strings.Contains(viol, "Invariant 2") {
 			t.Fatalf("expected Invariant 2 STW scan violation when post-CAS STW check is omitted, got viol=%q (%d states)", viol, states)
 		}

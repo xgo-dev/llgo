@@ -661,4 +661,8 @@ func TestFormalLockOSThreadMainAndSingleP(t *testing.T) {
 		}
 		t.Logf("Mutant caught (%d states, sysmon parked with unpolled timer)\n  trace: %s", states, strings.Join(trace, " -> "))
 	})
+
+	t.Run("MainLocked_ActiveForeignCallback_NoFalseDeadlockAndGenuineDeadlockOnExit", func(t *testing.T) {
+		runForeignCallbackDeadlockModel(t)
+	})
 }

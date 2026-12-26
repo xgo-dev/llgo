@@ -633,3 +633,112 @@ func main() {
 		})
 	}
 }
+
+// TestE2E_CECO_PinnedMainForeignCallbackChannel verifies that a LockOSThread
+// pinned main goroutine blocked on a channel does NOT trigger a false deadlock
+// when Go workers finish while a foreign pthread_create callback is still
+// sleeping in C before sending on the channel.
+func TestE2E_CECO_PinnedMainForeignCallbackChannel(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("pthread_create C helper is Darwin/Linux-only")
+	}
+	requireClang(t)
+	t.Parallel()
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/cecopinnedcb\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "helper.c", `#include <pthread.h>
+#include <stdint.h>
+#include <unistd.h>
+
+typedef void (*cb_fn)(void);
+static pthread_t g_tid;
+static void *thread_entry(void *arg) {
+	((cb_fn)arg)();
+	return NULL;
+}
+int32_t start_foreign_cb(cb_fn cb) { return (int32_t)pthread_create(&g_tid, NULL, thread_entry, (void *)cb); }
+void join_foreign_cb(void) { pthread_join(g_tid, NULL); }
+void c_sleep_ms(int32_t ms) { usleep((useconds_t)ms * 1000); }
+void c_call_nested(cb_fn cb) { usleep(20000); cb(); usleep(60000); }
+`)
+	writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+//llgo:cdecl
+type VoidCB func()
+
+//llgo:link startForeignCB C.start_foreign_cb
+func startForeignCB(cb VoidCB) int32 { return 0 }
+
+//llgo:link joinForeignCB C.join_foreign_cb
+func joinForeignCB() {}
+
+//llgo:link cSleepMs C.c_sleep_ms
+func cSleepMs(ms int32) {}
+
+//llgo:link cCallNested C.c_call_nested
+func cCallNested(cb VoidCB) {}
+
+var (
+	cbEntered atomic.Int32
+	resultCh  = make(chan int, 1)
+)
+
+func nestedCB() {
+	runtime.Gosched()
+}
+
+func foreignCB() {
+	cbEntered.Store(1)
+	cCallNested(VoidCB(nestedCB))
+	resultCh <- 777
+}
+
+func main() {
+	runtime.GOMAXPROCS(2)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if rc := startForeignCB(VoidCB(foreignCB)); rc != 0 {
+		panic("pthread_create failed")
+	}
+	for cbEntered.Load() == 0 {
+		runtime.Gosched()
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.GC()
+			runtime.Gosched()
+		}()
+	}
+	wg.Wait()
+	v := <-resultCh
+	joinForeignCB()
+	if v != 777 {
+		panic("unexpected channel value")
+	}
+	println("PINNED_FOREIGN_CB_OK", v)
+}
+`)
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "cecopinnedcb"),
+		Opt:    "-O1",
+		GC:     "precise",
+		Coro:   "stackless",
+	})
+	for i := 0; i < 5; i++ {
+		got := runNativeBinary(t, binPath)
+		if !strings.Contains(got, "PINNED_FOREIGN_CB_OK 777") {
+			t.Fatalf("run %d: unexpected output: %q", i, got)
+		}
+	}
+}

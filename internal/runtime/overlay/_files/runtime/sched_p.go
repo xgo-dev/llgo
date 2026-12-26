@@ -382,7 +382,11 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 //go:noinline
 //go:nosplit
 func rtReacquirePFromSyscall(mp *mState) {
-	if mp == nil || mp.id < 0 {
+	if mp == nil {
+		return
+	}
+	if mp.id < 0 {
+		rtExitIdleM(mp)
 		return
 	}
 	for {
@@ -647,24 +651,11 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 		}
 		rtNotifyMainIfAllIdle()
 		if mp.isMain {
-			workersBusy := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-				rtAtomicLoad64(&rtRunningPMask) != 0 ||
-				rtAtomicLoad32(&rtSpawningMs) != 0 ||
-				rtAtomicLoad32(&rtDetachedMs) != 0 ||
-				rtAtomicLoad32(&rtPWaiters) != 0 ||
-				rtAtomicLoad32(&rtNeedWorkerMs) != 0 ||
-				rtAtomicLoad32(&rtNetpollOwner) != 0
-			if !workersBusy && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
+			if !rtHasActiveNonMainWork() && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
 				rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
 				rtAtomicFence()
 				if rtAtomicLoadSeq32(done) == 0 &&
-					rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
-					rtAtomicLoad64(&rtRunningPMask) == 0 &&
-					rtAtomicLoad32(&rtSpawningMs) == 0 &&
-					rtAtomicLoad32(&rtDetachedMs) == 0 &&
-					rtAtomicLoad32(&rtPWaiters) == 0 &&
-					rtAtomicLoad32(&rtNeedWorkerMs) == 0 &&
-					rtAtomicLoad32(&rtNetpollOwner) == 0 &&
+					!rtHasActiveNonMainWork() &&
 					rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
 					rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
 					rtLockedParkEnd(mp, counted, prevMainParkG)
@@ -675,7 +666,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 			}
 		}
 		osFutexWait(&gp.mParkFutex, seq, -1)
-		if mp.id > 0 {
+		if mp.id != 0 {
 			rtLockedWorkerLeave(gp)
 		}
 	}
@@ -707,7 +698,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32) {
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
 		osFutexWait(&gp.mParkFutex, seq, -1)
-		if mp.id > 0 {
+		if mp.id != 0 {
 			rtLockedWorkerLeave(gp)
 		}
 	}

@@ -567,25 +567,14 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 		}
 
 		nextDeadline := rtNextTimerDeadlineNs()
-		workersBusy := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-			rtAtomicLoad32(&rtSpawningMs) != 0 ||
-			rtAtomicLoad32(&rtDetachedMs) != 0 ||
-			rtAtomicLoad32(&rtPWaiters) != 0 ||
-			rtAtomicLoad32(&rtNeedWorkerMs) != 0 ||
-			rtAtomicLoad32(&rtNetpollOwner) != 0
-		if !workersBusy && nextDeadline == 0 && !hasPollers {
+		if !rtHasActiveNonMainWork() && nextDeadline == 0 && !hasPollers {
 			rtAtomicFence()
 			if done != nil && rtAtomicLoad32(done) != 0 {
 				rtEnsurePForGo(mp)
 				return true
 			}
 			if rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-				rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
-				rtAtomicLoad32(&rtSpawningMs) == 0 &&
-				rtAtomicLoad32(&rtDetachedMs) == 0 &&
-				rtAtomicLoad32(&rtPWaiters) == 0 &&
-				rtAtomicLoad32(&rtNeedWorkerMs) == 0 &&
-				rtAtomicLoad32(&rtNetpollOwner) == 0 &&
+				!rtHasActiveNonMainWork() &&
 				rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
 				return false
 			}
@@ -604,12 +593,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 			(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
 			rtWakeP()
 		}
-		stillActive := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-			rtAtomicLoad32(&rtSpawningMs) != 0 ||
-			rtAtomicLoad32(&rtDetachedMs) != 0 ||
-			rtAtomicLoad32(&rtPWaiters) != 0 ||
-			needWork ||
-			rtAtomicLoad32(&rtNetpollOwner) != 0 ||
+		stillActive := rtHasActiveNonMainWork() || needWork ||
 			nextDeadline > 0 || rtPollWaiterCount() > 0
 		watchdog := false
 		canSleep := waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
@@ -718,7 +702,7 @@ func rtDelayUntil(deadline int64) int64 {
 func rtMainWaitFlag(done *uint32) {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
-	if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+	if gp != nil && (gp.lockedCount > 0 || (gp.isMain && !gp.isMainCoro && mp != nil && mp.id < 0)) && rtMultiM != 0 {
 		rtLockedMParkWaitFlag(mp, gp, done)
 		return
 	}
