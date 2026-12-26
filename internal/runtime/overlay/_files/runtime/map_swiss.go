@@ -124,11 +124,11 @@ func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
 		return
 	}
 	if t.PtrBytes > 0 {
-		gcWriteBarrierRange(dst, t.Size_)
+		gcWriteBarrierRange(dst, t.PtrBytes)
 	}
 	memmove(dst, src, t.Size_)
 	if t.PtrBytes > 0 {
-		gcWriteBarrierRange(dst, t.Size_)
+		gcWriteBarrierRange(dst, t.PtrBytes)
 	}
 }
 
@@ -138,7 +138,7 @@ func mapsTypedmemclr(t *abi.Type, ptr unsafe.Pointer) {
 		return
 	}
 	if t.PtrBytes > 0 {
-		gcWriteBarrierRange(ptr, t.Size_)
+		gcWriteBarrierRange(ptr, t.PtrBytes)
 	}
 	memclrNoHeapPointers(ptr, t.Size_)
 }

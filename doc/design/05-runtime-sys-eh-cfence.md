@@ -37,7 +37,7 @@ NewGen pushes all high-level runtime logic into pure Go and shrinks platform glu
 | **Wasm / Embedded** | `//go:wasmimport` (WASI / `gojs` / Emscripten) or linker-script/MMIO symbols | MCU vector table / startup stub |
 
 ### Process, Signal, Environment & Stdlib Subsystem Hooks
-- **`BeforeFork` vs. GC STW Deadlock Prevention**: Coordinates `syscall.forkLock` with cooperative GC STW (`rtGCBeforeFork` / `rtGCAfterFork` / `rtGCAfterForkChild`) so child processes forked via `os/exec` never deadlock holding a GC lock.
+- **`BeforeFork` vs. GC STW Deadlock Prevention**: Coordinates `syscall.forkLock` with cooperative GC STW via `gcForkState` (`gcBeforeFork` / `gcAfterFork` / `gcAfterForkInChild`, plus isolated Linux COW reset `gcAfterCOWForkInChild` and STW gate helpers `gcForkEnterSTW` / `gcForkLeaveSTW`) before acquiring `gcHeapLock`, so child processes forked via `os/exec` never deadlock holding a GC lock.
 - **`0 Hz` Event-Driven `os/signal`**: Signal handler writes 1 byte to a self-pipe; `os/signal.signal_recv` parks on the netpoller (zero 10 kHz polling, 0% idle CPU, preserving adaptive `sysmon` backoff).
 - **Hardware Fault Recovery (`sigpanic`)**: Converts `SIGSEGV`/`SIGBUS`/`SIGFPE` (Unix) and VEH faults (Windows) into recoverable Go runtime panics with exact fault-PC stack traces.
 - **`GODEBUG` Integration (`internal/godebug`)**: Reads initial `GODEBUG=...` from process env, hooks live updates (`os.Setenv("GODEBUG", ...)`), registers live `IncNonDefault` callbacks via `internal/godebug.registerMetric`, and exports them to `runtime/metrics` (`/godebug/non-default-behavior/*:events`).

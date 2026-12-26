@@ -36,6 +36,7 @@ type mState struct {
 	activeLoop        bool
 	lockedThread      int32
 	locks             int32
+	forkDepth         uint32
 	forkHeapLocked    uint32
 	inlineSpawnDepth  int32
 	preemptStepDepth  int32

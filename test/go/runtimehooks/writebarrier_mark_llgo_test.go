@@ -33,8 +33,8 @@ type wbMarkNode struct {
 
 type wbPartialBox struct {
 	before uintptr
-	p0     *wbMarkNode
-	p1     *wbMarkNode
+	slotA  *wbMarkNode
+	slotB  *wbMarkNode
 	after  uintptr
 	tail   *wbMarkNode
 }
@@ -125,6 +125,34 @@ func TestRuntimeWriteBarriersDuringActiveMark(t *testing.T) {
 		wbTestEndMarkAndSweep()
 		wbCheckSurvives(t, "reflect.Copy overwritten dst (Yuasa)", wpDstOld, true)
 		wbCheckSurvives(t, "reflect.Copy copied src (Dijkstra)", wpSrcNew, true)
+
+		// Also exercise multi-element struct slices with PtrBytes < Size_ so
+		// (n-1)*Size_ + PtrBytes covers every pointer field across elements 0..n-1.
+		dstPair := make([]wbPairBox, 3)
+		srcPair := make([]wbPairBox, 3)
+		dstPair[2].tag = 0xdead
+		srcPair[2].tag = 0xbeef
+		wpPairOld, rawPairOld := wbAllocWhiteNode(203)
+		wpPairNew, rawPairNew := wbAllocWhiteNode(204)
+		wbTestBeginMark()
+		wbRawStorePtr(&dstPair[2].b, rawPairOld)
+		wbRawStorePtr(&srcPair[2].b, rawPairNew)
+		if n := reflect.Copy(reflect.ValueOf(dstPair), reflect.ValueOf(srcPair)); n != 3 {
+			wbTestEndMarkAndSweep()
+			t.Fatalf("reflect.Copy(wbPairBox) = %d, want 3", n)
+		}
+		for i := range dstPair {
+			wbRawClearPtr(&dstPair[i].a)
+			wbRawClearPtr(&dstPair[i].b)
+			wbRawClearPtr(&srcPair[i].a)
+			wbRawClearPtr(&srcPair[i].b)
+		}
+		wbTestEndMarkAndSweep()
+		if dstPair[2].tag != 0xbeef {
+			t.Fatalf("reflect.Copy(wbPairBox) tag = %#x, want 0xbeef", dstPair[2].tag)
+		}
+		wbCheckSurvives(t, "reflect.Copy(wbPairBox) overwritten dst[2].b (Yuasa)", wpPairOld, true)
+		wbCheckSurvives(t, "reflect.Copy(wbPairBox) copied src[2].b (Dijkstra)", wpPairNew, true)
 	})
 
 	// 3. reflect.Value.Clear on a pointer slice exercises reflect.typedarrayclear.
@@ -142,6 +170,19 @@ func TestRuntimeWriteBarriersDuringActiveMark(t *testing.T) {
 		}
 		wbCheckSurvives(t, "reflect.Value.Clear s[0]", wp0, true)
 		wbCheckSurvives(t, "reflect.Value.Clear s[3]", wp3, true)
+
+		// Multi-element struct slice with PtrBytes < Size_.
+		pairs := make([]wbPairBox, 3)
+		pairs[2].tag = 0xcafe
+		wpLast, rawLast := wbAllocWhiteNode(303)
+		wbTestBeginMark()
+		wbRawStorePtr(&pairs[2].b, rawLast)
+		reflect.ValueOf(pairs).Clear()
+		wbTestEndMarkAndSweep()
+		if pairs[2].b != nil || pairs[2].tag != 0 {
+			t.Fatalf("reflect.Value.Clear(wbPairBox) did not clear tail element: %#v", pairs[2])
+		}
+		wbCheckSurvives(t, "reflect.Value.Clear(wbPairBox) last elem ptr", wpLast, true)
 	})
 
 	// 4. reflect.typedmemclrpartial with nonzero off must NOT double-apply off:
@@ -157,18 +198,18 @@ func TestRuntimeWriteBarriersDuringActiveMark(t *testing.T) {
 			after:  afterSentinel,
 		}
 		typ := wbABITypeOf(*box)
-		off := unsafe.Offsetof(box.p0)
+		off := unsafe.Offsetof(box.slotA)
 		if off == 0 {
-			t.Fatal("expected nonzero offset for box.p0")
+			t.Fatal("expected nonzero offset for box.slotA")
 		}
-		clearSize := unsafe.Sizeof(box.p0) + unsafe.Sizeof(box.p1)
+		clearSize := unsafe.Sizeof(box.slotA) + unsafe.Sizeof(box.slotB)
 
 		wp0, raw0 := wbAllocWhiteNode(401)
 		wp1, raw1 := wbAllocWhiteNode(402)
 		wpTail, rawTail := wbAllocWhiteNode(403)
 		wbTestBeginMark()
-		wbRawStorePtr(&box.p0, raw0)
-		wbRawStorePtr(&box.p1, raw1)
+		wbRawStorePtr(&box.slotA, raw0)
+		wbRawStorePtr(&box.slotB, raw1)
 		wbRawStorePtr(&box.tail, rawTail)
 		// Go ABI contract: ptr already points off bytes into box.
 		wbTestReflectTypedmemclrpartial(typ, unsafe.Add(unsafe.Pointer(box), off), off, clearSize)
@@ -182,11 +223,11 @@ func TestRuntimeWriteBarriersDuringActiveMark(t *testing.T) {
 		if box.after != afterSentinel {
 			t.Fatalf("after sentinel clobbered (double-offset bug): got %#x, want %#x", box.after, afterSentinel)
 		}
-		if box.p0 != nil || box.p1 != nil {
-			t.Fatalf("partial range not cleared: p0=%v p1=%v", box.p0, box.p1)
+		if box.slotA != nil || box.slotB != nil {
+			t.Fatalf("partial range not cleared: slotA=%v slotB=%v", box.slotA, box.slotB)
 		}
-		wbCheckSurvives(t, "typedmemclrpartial p0", wp0, true)
-		wbCheckSurvives(t, "typedmemclrpartial p1", wp1, true)
+		wbCheckSurvives(t, "typedmemclrpartial slotA", wp0, true)
+		wbCheckSurvives(t, "typedmemclrpartial slotB", wp1, true)
 		wbCheckSurvives(t, "typedmemclrpartial untouched tail", wpTail, false)
 	})
 

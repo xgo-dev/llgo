@@ -90,6 +90,8 @@ func rtTimerArmCancelable(t *rtTimer) {
 
 // rtTimerCancel permanently cancels a one-shot poll timer, removing it from
 // the timer heap if active and blocking any racing rtTimerArmCancelable call.
+// t.canceled is a permanent one-way latch for poll-owned timers and is never
+// cleared (rtTimerReset refuses to re-arm a canceled timer).
 //
 //go:nosplit
 func rtTimerCancel(p unsafe.Pointer) bool {
@@ -134,6 +136,10 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 		rtTimerLockForPush()
 	} else {
 		rtTimerLock.lock()
+	}
+	if t.canceled {
+		rtTimerLock.unlock()
+		return false
 	}
 	was := t.active
 	if was {

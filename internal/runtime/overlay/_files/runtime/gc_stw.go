@@ -18,6 +18,7 @@ var (
 	gcSTWSeq       uint32         // Atomic futex sequence incremented on STW exit
 	gcSTWWaiters   uint32         // Atomic count of Ms currently sleeping on gcSTWSeq
 	gcForkState    uint32         // Atomic fork/STW gate (bit 31: STW want, bits 0..30: active forks)
+	gcForkWaiters  uint32         // Atomic count of Ms waiting on gcForkState in gcBeforeFork
 	gcCollectorM   unsafe.Pointer // *mState: exclusive M running the active STW cycle
 )
 
@@ -58,7 +59,9 @@ func gcForkLeaveSTW() {
 			break
 		}
 	}
-	osFutexWake(&gcForkState, 0x7fffffff)
+	if rtAtomicLoadSeq32(&gcForkWaiters) != 0 {
+		osFutexWake(&gcForkState, 0x7fffffff)
+	}
 }
 
 // gcBeforeFork serializes fork against GC STW via gcForkState before acquiring
@@ -75,10 +78,18 @@ func gcBeforeFork() {
 		}
 		fst := rtAtomicLoadSeq32(&gcForkState)
 		if (fst & gcForkSTWWant) != 0 {
+			// Dekker pair with gcStopTheWorld / gcForkLeaveSTW: publish waiter
+			// count before re-checking gcSTWRequested and gcForkState so waking
+			// never misses a sleeper while steady-state GCs avoid futex wakes.
+			rtAtomicXadd32(&gcForkWaiters, 1)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				rtAtomicXadd32(&gcForkWaiters, -1)
 				gcSTWPark()
 			} else {
-				osFutexWait(&gcForkState, fst, 100_000)
+				if cur := rtAtomicLoadSeq32(&gcForkState); (cur&gcForkSTWWant) != 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+					osFutexWait(&gcForkState, cur, 100_000)
+				}
+				rtAtomicXadd32(&gcForkWaiters, -1)
 			}
 			continue
 		}
@@ -86,27 +97,29 @@ func gcBeforeFork() {
 			break
 		}
 	}
-	if rtAtomicLoadSeq32(&rtMultiM) != 0 {
-		gcHeapLock.lock()
-		if mp != nil {
+	if mp != nil {
+		mp.forkDepth++
+		if mp.forkDepth == 1 && rtAtomicLoadSeq32(&rtMultiM) != 0 {
+			gcHeapLock.lock()
 			mp.forkHeapLocked = 1
 		}
-	} else if mp != nil {
-		mp.forkHeapLocked = 0
-	}
-	if mp != nil {
 		mp.locks++
 	}
 }
 
 // gcAfterFork releases fork and heap locks in the parent process after fork
-// and wakes any STW collector waiting for active forks to drain.
+// and wakes any STW collector waiting for active forks to drain. Unpaired or
+// duplicate calls are safe no-ops and never underflow gcForkState.
 //
 //go:nosplit
 func gcAfterFork() {
 	mp := rtCurrentM()
 	if mp != nil {
-		if mp.forkHeapLocked != 0 {
+		if mp.forkDepth == 0 {
+			return
+		}
+		mp.forkDepth--
+		if mp.forkDepth == 0 && mp.forkHeapLocked != 0 {
 			mp.forkHeapLocked = 0
 			gcHeapLock.unlock()
 		}
@@ -114,9 +127,18 @@ func gcAfterFork() {
 			mp.locks--
 		}
 	}
-	newVal := uint32(rtAtomicXadd32(&gcForkState, -1))
-	if newVal == gcForkSTWWant {
-		osFutexWake(&gcForkState, 0x7fffffff)
+	for {
+		fst := rtAtomicLoadSeq32(&gcForkState)
+		if (fst &^ gcForkSTWWant) == 0 {
+			return
+		}
+		next := fst - 1
+		if rtAtomicCas32(&gcForkState, fst, next) {
+			if next == gcForkSTWWant {
+				osFutexWake(&gcForkState, 0x7fffffff)
+			}
+			return
+		}
 	}
 }
 
@@ -139,11 +161,20 @@ func gcAfterForkInChild() {
 // as doCheckClonePidfd where BeforeFork did not run). Must not wake parent
 // futex queues.
 //
+// Contract: only gcHeapLock is cleared here; peer parent threads may have held
+// other runtime mutexes (rtPollLock, rtTimerLock, sudog/G pool locks) at clone
+// time, so child code between clone and execve/exit must remain raw-syscall
+// only and never acquire those locks.
+//
 //go:nosplit
 func gcAfterCOWForkInChild() {
+	// Capture current M BEFORE clearing rtSingleMainM so single-main-M parents
+	// still resolve &gMainM and preserve mp.locks >= 1 in the child.
+	mp := rtCurrentM()
 	rtAtomicStoreSeq32(&rtMultiM, 0)
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&gcForkState, 0)
+	rtAtomicStoreSeq32(&gcForkWaiters, 0)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
@@ -153,7 +184,8 @@ func gcAfterCOWForkInChild() {
 	rtAtomicStoreSeq32(&rtSysmonParked, 0)
 	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
 	rtAtomicStoreSeq32(&gcHeapLock.state, 0)
-	if mp := gTLS.m; mp != nil {
+	if mp != nil {
+		mp.forkDepth = 0
 		mp.forkHeapLocked = 0
 		if mp.locks <= 0 {
 			mp.locks = 1
@@ -262,7 +294,9 @@ func gcStopTheWorld(self *mState) {
 	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
 	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
-	osFutexWake(&gcForkState, 0x7fffffff)
+	if rtAtomicLoadSeq32(&gcForkWaiters) != 0 {
+		osFutexWake(&gcForkState, 0x7fffffff)
+	}
 
 	spins := 0
 	for {

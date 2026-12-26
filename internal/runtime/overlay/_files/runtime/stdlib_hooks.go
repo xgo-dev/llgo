@@ -512,7 +512,8 @@ func reflectTypedarrayclear(elemT *_type, ptr unsafe.Pointer, n int) {
 	}
 	total := elemT.Size_ * uintptr(n)
 	if elemT.PtrBytes > 0 {
-		gcWriteBarrierRange(ptr, total)
+		wbSize := uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
+		gcWriteBarrierRange(ptr, wbSize)
 	}
 	memclrNoHeapPointers(ptr, total)
 }
@@ -533,12 +534,14 @@ func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
 		return n
 	}
 	total := elemT.Size_ * uintptr(n)
+	var wbSize uintptr
 	if elemT.PtrBytes > 0 {
-		gcWriteBarrierRange(dst.Data, total)
+		wbSize = uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
+		gcWriteBarrierRange(dst.Data, wbSize)
 	}
 	memmove(dst.Data, src.Data, total)
-	if elemT.PtrBytes > 0 {
-		gcWriteBarrierRange(dst.Data, total)
+	if wbSize > 0 {
+		gcWriteBarrierRange(dst.Data, wbSize)
 	}
 	return n
 }

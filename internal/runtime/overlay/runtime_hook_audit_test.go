@@ -211,12 +211,19 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 		}
 	}
 
-	// 3. gcAfterFork must release gcHeapLock and decrement/wake gcForkState.
+	// 3. gcAfterFork must guard per-M forkDepth, release gcHeapLock, and release
+	//    gcForkState via an underflow-safe CAS loop (never blind Xadd(-1)).
 	if fn := idx.funcs["gcAfterFork"]; fn == nil || fn.Body == nil {
 		fail("missing gcAfterFork implementation")
 	} else {
+		if !funcHasIdent(fn, "forkDepth") {
+			fail("gcAfterFork missing per-M forkDepth ownership guard")
+		}
 		if !funcCallsAny(fn, "gcHeapLock.unlock") {
 			fail("gcAfterFork missing gcHeapLock.unlock()")
+		}
+		if !funcCallsAny(fn, "rtAtomicCas32") || funcCallsAny(fn, "rtAtomicXadd32") {
+			fail("gcAfterFork must decrement gcForkState via underflow-safe rtAtomicCas32 (no blind rtAtomicXadd32)")
 		}
 		if !funcHasIdent(fn, "gcForkState") || !funcCallsAny(fn, "osFutexWake") {
 			fail("gcAfterFork missing gcForkState release or osFutexWake")
@@ -261,7 +268,8 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 	}
 
 	// 4b. gcAfterCOWForkInChild resets runtime state in provably isolated COW
-	//     children without waking parent futexes.
+	//     children without waking parent futexes, capturing rtCurrentM() BEFORE
+	//     clearing rtSingleMainM.
 	if fn := idx.funcs["gcAfterCOWForkInChild"]; fn == nil || fn.Body == nil {
 		fail("missing gcAfterCOWForkInChild implementation")
 	} else {
@@ -276,9 +284,123 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 		if funcCallsAny(fn, "osFutexWake") {
 			fail("gcAfterCOWForkInChild must not call osFutexWake on parent futex state")
 		}
+		curMIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			return ok && hookCallName(ce.Fun) == "rtCurrentM"
+		})
+		clearSingleIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok || hookCallName(ce.Fun) != "rtAtomicStoreSeq32" {
+				return false
+			}
+			found := false
+			ast.Inspect(ce, func(sub ast.Node) bool {
+				if id, ok := sub.(*ast.Ident); ok && id.Name == "rtSingleMainM" {
+					found = true
+				}
+				return !found
+			})
+			return found
+		})
+		if curMIdx < 0 || clearSingleIdx < 0 || curMIdx >= clearSingleIdx {
+			fail("gcAfterCOWForkInChild must capture rtCurrentM() (stmt %d) before clearing rtSingleMainM (stmt %d)", curMIdx, clearSingleIdx)
+		}
 	}
 
-	// 5. gcStopTheWorld must call gcForkEnterSTW STRICTLY BEFORE publishing gcSTWRequested.
+	// 5. gcStopTheWorld must call gcForkEnterSTW STRICTLY BEFORE publishing gcSTWRequested,
+	//    and gcForkEnterSTW / gcForkLeaveSTW bodies must actually set/drain/clear gcForkSTWWant.
+	if fn := idx.funcs["gcForkEnterSTW"]; fn == nil || fn.Body == nil {
+		fail("missing gcForkEnterSTW implementation")
+	} else {
+		if !funcDocContains(fn, "//go:nosplit") {
+			fail("gcForkEnterSTW missing //go:nosplit")
+		}
+		setWantIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok || hookCallName(ce.Fun) != "rtAtomicCas32" {
+				return false
+			}
+			hasState, hasWant := false, false
+			ast.Inspect(ce, func(sub ast.Node) bool {
+				if id, ok := sub.(*ast.Ident); ok {
+					if id.Name == "gcForkState" {
+						hasState = true
+					}
+					if id.Name == "gcForkSTWWant" {
+						hasWant = true
+					}
+				}
+				return true
+			})
+			return hasState && hasWant
+		})
+		drainIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
+			fs, ok := n.(*ast.ForStmt)
+			if !ok {
+				return false
+			}
+			hasWait, hasEqWant := false, false
+			ast.Inspect(fs.Body, func(sub ast.Node) bool {
+				if ce, ok := sub.(*ast.CallExpr); ok && hookCallName(ce.Fun) == "osFutexWait" {
+					hasWait = true
+				}
+				if be, ok := sub.(*ast.BinaryExpr); ok && be.Op == token.EQL {
+					ast.Inspect(be, func(leaf ast.Node) bool {
+						if id, ok := leaf.(*ast.Ident); ok && id.Name == "gcForkSTWWant" {
+							hasEqWant = true
+						}
+						return !hasEqWant
+					})
+				}
+				return true
+			})
+			return hasWait && hasEqWant
+		})
+		if setWantIdx < 0 {
+			fail("gcForkEnterSTW missing rtAtomicCas32 setting gcForkSTWWant on gcForkState")
+		}
+		if drainIdx < 0 {
+			fail("gcForkEnterSTW missing drain loop waiting on gcForkState until active forks reach 0")
+		}
+		if setWantIdx >= 0 && drainIdx >= 0 && drainIdx <= setWantIdx {
+			fail("gcForkEnterSTW must drain active forks (stmt %d) after setting gcForkSTWWant (stmt %d)", drainIdx, setWantIdx)
+		}
+	}
+	if fn := idx.funcs["gcForkLeaveSTW"]; fn == nil || fn.Body == nil {
+		fail("missing gcForkLeaveSTW implementation")
+	} else {
+		if !funcDocContains(fn, "//go:nosplit") {
+			fail("gcForkLeaveSTW missing //go:nosplit")
+		}
+		hasClearWant := firstStmtIndexMatching(fn, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok || hookCallName(ce.Fun) != "rtAtomicCas32" {
+				return false
+			}
+			hasState, hasAndNotWant := false, false
+			ast.Inspect(ce, func(sub ast.Node) bool {
+				if id, ok := sub.(*ast.Ident); ok && id.Name == "gcForkState" {
+					hasState = true
+				}
+				if be, ok := sub.(*ast.BinaryExpr); ok && be.Op == token.AND_NOT {
+					ast.Inspect(be.Y, func(leaf ast.Node) bool {
+						if id, ok := leaf.(*ast.Ident); ok && id.Name == "gcForkSTWWant" {
+							hasAndNotWant = true
+						}
+						return !hasAndNotWant
+					})
+				}
+				return true
+			})
+			return hasState && hasAndNotWant
+		}) >= 0
+		if !hasClearWant {
+			fail("gcForkLeaveSTW missing rtAtomicCas32 clearing gcForkSTWWant on gcForkState")
+		}
+		if !funcCallsAny(fn, "osFutexWake") {
+			fail("gcForkLeaveSTW missing osFutexWake(&gcForkState, ...)")
+		}
+	}
 	if fn := idx.funcs["gcStopTheWorld"]; fn == nil || fn.Body == nil {
 		fail("missing gcStopTheWorld implementation")
 	} else {
@@ -317,236 +439,6 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 	}
 
 	return errs
-}
-
-func auditNetpollAndWriteBarrierWiring(sources map[string]string) []string {
-	idx, err := parseHookAuditSources(sources)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	var errs []string
-	fail := func(format string, args ...any) {
-		errs = append(errs, fmt.Sprintf(format, args...))
-	}
-
-	// 1. Netpoll deadline callbacks must validate closing, timer identity, and seq.
-	for _, tc := range []struct {
-		fnName   string
-		timerFld string
-		seqFld   string
-	}{
-		{"rtPollReadDeadline", "rt", "rseq"},
-		{"rtPollWriteDeadline", "wt", "wseq"},
-	} {
-		fn := idx.funcs[tc.fnName]
-		if fn == nil || fn.Body == nil {
-			fail("missing %s", tc.fnName)
-			continue
-		}
-		for _, want := range []string{"closing", tc.timerFld, tc.seqFld, "pollSeq"} {
-			if !funcHasIdent(fn, want) {
-				fail("%s missing %s stale-timer guard", tc.fnName, want)
-			}
-		}
-	}
-
-	// 2. rtPollSetDeadline must obey strict leaf-lock ordering:
-	//    - allocate unarmed timers via rtTimerAllocPoll strictly BEFORE rtPollLock.lock()
-	//    - check pd.closing strictly INSIDE rtPollLock
-	//    - cancel old timers (rtTimerCancel) and arm new timers (rtTimerArmCancelable)
-	//      strictly AFTER rtPollLock.unlock()
-	//    - never push live timers via rtTimerNewRaw / rtTimerPushNew.
-	if fn := idx.funcs["rtPollSetDeadline"]; fn == nil || fn.Body == nil {
-		fail("missing rtPollSetDeadline")
-	} else {
-		if funcCallsAny(fn, "rtTimerNewRaw") || funcCallsAny(fn, "rtTimerPushNew") {
-			fail("rtPollSetDeadline must not push live timers before checking pd.closing under rtPollLock")
-		}
-		for _, want := range []string{"closing", "rseq", "wseq", "rtTimerAllocPoll", "rtTimerCancel", "rtTimerArmCancelable"} {
-			if !funcHasIdent(fn, want) {
-				fail("rtPollSetDeadline missing %s", want)
-			}
-		}
-		auditNetpollSetDeadlineLockOrder(fn, fail)
-	}
-
-	// 3. Reflect bulk clear/copy hooks, map typedmemmove, and channel element
-	//    copy/zero helpers must invoke gcWriteBarrierRange, and
-	//    reflectTypedmemclrpartial must not double-apply off via unsafe.Add.
-	for _, fnName := range []string{
-		"reflectTypedmemclrpartial",
-		"reflectTypedarrayclear",
-		"reflectTypedslicecopy",
-		"mapsTypedmemmove",
-		"chanCopyElem",
-		"chanZeroElem",
-	} {
-		fn := idx.funcs[fnName]
-		if fn == nil || fn.Body == nil {
-			fail("missing %s", fnName)
-			continue
-		}
-		if !funcCallsAny(fn, "gcWriteBarrierRange") {
-			fail("%s missing gcWriteBarrierRange call", fnName)
-		}
-	}
-	if fn := idx.funcs["reflectTypedmemclrpartial"]; fn != nil && fn.Body != nil {
-		if funcCallsAny(fn, "unsafe.Add") {
-			fail("reflectTypedmemclrpartial must not double-apply off via unsafe.Add (ptr is already offset)")
-		}
-	}
-
-	return errs
-}
-
-type netpollLockOrderState struct {
-	held              bool
-	seenLock          bool
-	seenUnlock        bool
-	seenAllocBefore   bool
-	seenClosingInLock bool
-	seenCancelAfter   bool
-	seenArmAfter      bool
-}
-
-func exprHasSelector(e ast.Expr, sel string) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		if se, ok := n.(*ast.SelectorExpr); ok && se.Sel.Name == sel {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func blockAlwaysReturns(stmts []ast.Stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	_, ok := stmts[len(stmts)-1].(*ast.ReturnStmt)
-	return ok
-}
-
-func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any)) {
-	var st netpollLockOrderState
-	var walk func(stmts []ast.Stmt, cur *netpollLockOrderState)
-	walk = func(stmts []ast.Stmt, cur *netpollLockOrderState) {
-		for _, stmt := range stmts {
-			switch s := stmt.(type) {
-			case *ast.ExprStmt:
-				if ce, ok := s.X.(*ast.CallExpr); ok {
-					switch hookCallName(ce.Fun) {
-					case "rtPollLock.lock":
-						if cur.held {
-							fail("rtPollSetDeadline re-locks rtPollLock while already held")
-						}
-						cur.held = true
-						cur.seenLock = true
-						continue
-					case "rtPollLock.unlock":
-						if !cur.held {
-							fail("rtPollSetDeadline unlocks rtPollLock without holding it")
-						}
-						cur.held = false
-						cur.seenUnlock = true
-						continue
-					}
-				}
-			case *ast.IfStmt:
-				if s.Init != nil {
-					walk([]ast.Stmt{s.Init}, cur)
-				}
-				if cur.held && exprHasSelector(s.Cond, "closing") {
-					cur.seenClosingInLock = true
-				}
-				thenState := *cur
-				walk(s.Body.List, &thenState)
-				thenReturns := blockAlwaysReturns(s.Body.List)
-				if thenReturns && thenState.held {
-					fail("rtPollSetDeadline returns early while still holding rtPollLock")
-				}
-				// Merge monotonically observed flags from the then branch.
-				cur.seenAllocBefore = cur.seenAllocBefore || thenState.seenAllocBefore
-				cur.seenClosingInLock = cur.seenClosingInLock || thenState.seenClosingInLock
-				cur.seenCancelAfter = cur.seenCancelAfter || thenState.seenCancelAfter
-				cur.seenArmAfter = cur.seenArmAfter || thenState.seenArmAfter
-				if s.Else != nil {
-					elseState := *cur
-					switch el := s.Else.(type) {
-					case *ast.BlockStmt:
-						walk(el.List, &elseState)
-					case *ast.IfStmt:
-						walk([]ast.Stmt{el}, &elseState)
-					}
-					cur.seenAllocBefore = cur.seenAllocBefore || elseState.seenAllocBefore
-					cur.seenClosingInLock = cur.seenClosingInLock || elseState.seenClosingInLock
-					cur.seenCancelAfter = cur.seenCancelAfter || elseState.seenCancelAfter
-					cur.seenArmAfter = cur.seenArmAfter || elseState.seenArmAfter
-				} else if !thenReturns {
-					cur.held = thenState.held
-					cur.seenLock = cur.seenLock || thenState.seenLock
-					cur.seenUnlock = cur.seenUnlock || thenState.seenUnlock
-				}
-				continue
-			case *ast.BlockStmt:
-				walk(s.List, cur)
-				continue
-			case *ast.ReturnStmt:
-				if cur.held {
-					fail("rtPollSetDeadline returns while holding rtPollLock")
-				}
-				continue
-			}
-			ast.Inspect(stmt, func(n ast.Node) bool {
-				ce, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				switch hookCallName(ce.Fun) {
-				case "rtTimerAllocPoll":
-					if cur.held || cur.seenLock {
-						fail("rtPollSetDeadline must call rtTimerAllocPoll strictly before rtPollLock.lock()")
-					} else {
-						cur.seenAllocBefore = true
-					}
-				case "rtTimerCancel":
-					if cur.held || !cur.seenUnlock {
-						fail("rtPollSetDeadline must call rtTimerCancel strictly after rtPollLock.unlock()")
-					} else {
-						cur.seenCancelAfter = true
-					}
-				case "rtTimerArmCancelable":
-					if cur.held || !cur.seenUnlock {
-						fail("rtPollSetDeadline must call rtTimerArmCancelable strictly after rtPollLock.unlock()")
-					} else {
-						cur.seenArmAfter = true
-					}
-				}
-				return true
-			})
-		}
-	}
-	walk(fn.Body.List, &st)
-	if !st.seenLock || !st.seenUnlock || st.held {
-		fail("rtPollSetDeadline missing balanced rtPollLock.lock/unlock pair")
-	}
-	if !st.seenAllocBefore {
-		fail("rtPollSetDeadline missing rtTimerAllocPoll before rtPollLock.lock()")
-	}
-	if !st.seenClosingInLock {
-		fail("rtPollSetDeadline missing pd.closing check inside rtPollLock")
-	}
-	if !st.seenCancelAfter {
-		fail("rtPollSetDeadline missing rtTimerCancel after rtPollLock.unlock()")
-	}
-	if !st.seenArmAfter {
-		fail("rtPollSetDeadline missing rtTimerArmCancelable after rtPollLock.unlock()")
-	}
 }
 
 func resolveOverlaySources(t *testing.T, cfg overlay.Config) map[string]string {
@@ -683,6 +575,20 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 			newText:   "\trtAtomicStoreSeq32(&gcHeapLock.state, 0)\n\tosFutexWake(&gcForkState, 1)",
 			wantMatch: "must not call osFutexWake",
 		},
+		{
+			name:      "Mutant_ForkEnterSTWMissingDrain",
+			file:      "gc_stw.go",
+			oldText:   "\tfor {\n\t\tfst := rtAtomicLoadSeq32(&gcForkState)\n\t\tif fst == gcForkSTWWant {\n\t\t\treturn\n\t\t}\n\t\tosFutexWait(&gcForkState, fst, 1_000_000)\n\t}",
+			newText:   "\t// drain loop omitted",
+			wantMatch: "missing drain loop",
+		},
+		{
+			name:      "Mutant_ForkLeaveSTWMissingClearWant",
+			file:      "gc_stw.go",
+			oldText:   "\t\tif rtAtomicCas32(&gcForkState, fst, fst&^gcForkSTWWant) {\n\t\t\tbreak\n\t\t}",
+			newText:   "\t\tbreak",
+			wantMatch: "missing rtAtomicCas32 clearing gcForkSTWWant",
+		},
 	}
 	for _, tc := range forkMutants {
 		t.Run(tc.name, func(t *testing.T) {
@@ -727,9 +633,16 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		{
 			name:      "Mutant_ReflectCopyMissingWB",
 			file:      "stdlib_hooks.go",
-			oldText:   "func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {\n\tif elemT == nil {\n\t\treturn 0\n\t}\n\tn := dst.Len\n\tif src.Len < n {\n\t\tn = src.Len\n\t}\n\tif n <= 0 {\n\t\treturn 0\n\t}\n\tif elemT.Size_ == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {\n\t\treturn n\n\t}\n\ttotal := elemT.Size_ * uintptr(n)\n\tif elemT.PtrBytes > 0 {\n\t\tgcWriteBarrierRange(dst.Data, total)\n\t}\n\tmemmove(dst.Data, src.Data, total)\n\tif elemT.PtrBytes > 0 {\n\t\tgcWriteBarrierRange(dst.Data, total)\n\t}\n\treturn n\n}",
+			oldText:   "func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {\n\tif elemT == nil {\n\t\treturn 0\n\t}\n\tn := dst.Len\n\tif src.Len < n {\n\t\tn = src.Len\n\t}\n\tif n <= 0 {\n\t\treturn 0\n\t}\n\tif elemT.Size_ == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {\n\t\treturn n\n\t}\n\ttotal := elemT.Size_ * uintptr(n)\n\tvar wbSize uintptr\n\tif elemT.PtrBytes > 0 {\n\t\twbSize = uintptr(n-1)*elemT.Size_ + elemT.PtrBytes\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\tmemmove(dst.Data, src.Data, total)\n\tif wbSize > 0 {\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\treturn n\n}",
 			newText:   "func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int { return slicecopy(dst.Data, dst.Len, src.Data, src.Len, elemT.Size_) }",
 			wantMatch: "reflectTypedslicecopy missing gcWriteBarrierRange",
+		},
+		{
+			name:      "Mutant_ChanCopyElem8MissingWB",
+			file:      "sched_pool.go",
+			oldText:   "\tif hasPtr && rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {\n\t\tgcWriteBarrierRange(dst, 8)\n\t\tgcWriteBarrierRange(src, 8)\n\t}",
+			newText:   "\t_ = hasPtr",
+			wantMatch: "chanCopyElem8 missing gcWriteBarrierRange",
 		},
 	}
 	for _, tc := range netpollWBMutants {
