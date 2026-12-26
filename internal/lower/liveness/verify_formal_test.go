@@ -36,7 +36,7 @@ func independentResolveBase(in liveness.RootInput, v ssa.ValueID) ssa.ValueID {
 // at every safepoint in f from scratch using plain Go maps (zero shared code with
 // internal/liveness).
 //
-// Semantics encoded by this oracle match the NewGen RootInput ABI contract:
+// Semantics encoded by this oracle match the RootInput ABI contract:
 //   - A canonical base root is live at safepoint sp iff it is live AFTER sp
 //     (used by a later instruction, block control, or successor OpPhi edge) OR
 //     explicitly kept alive via KeepAlives[sp], excluding any root defined BY sp.
@@ -426,7 +426,7 @@ func TestFormalSmallCFGOracleAndCallBoundaryHandoff(t *testing.T) {
 }
 
 // TestFormalFullAnalyzeAcross4096And4097Boundary exercises the FULL liveness.Analyze
-// pipeline (not just assignSlots) at BOTH sides of the 4,096 canonical-root threshold:
+// pipeline (not just colorMultiRoots) at BOTH sides of the 4,096 canonical-root threshold:
 //   - n = 4096: dense interference-graph coloring path (disjoint roots reuse slots)
 //   - n = 4097: linear distinct-slot fallback path (disjoint roots get distinct slots)
 //

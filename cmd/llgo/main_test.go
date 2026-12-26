@@ -106,26 +106,78 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 		t.Fatalf("expected -pgo rejection, code=%d stderr=%q", code, errBuf.String())
 	}
 
-	// `llgo help` and `llgo help ir` must not leak internal compiler stage names.
-	for _, helpArgs := range [][]string{{"help"}, {"help", "ir"}} {
-		out.Reset()
-		errBuf.Reset()
-		if code := runCLI(helpArgs, nil, &out, &errBuf); code != 0 {
-			t.Fatalf("%v exited %d: %s", helpArgs, code, errBuf.String())
-		}
-		if strings.Contains(out.String(), "Stage ") {
-			t.Fatalf("%v leaked internal stage wording:\n%s", helpArgs, out.String())
-		}
-		if !strings.Contains(out.String(), "LLVM textual IR") {
-			t.Fatalf("%v missing LLVM textual IR description:\n%s", helpArgs, out.String())
-		}
-	}
-
 	// Unknown subcommand.
 	out.Reset()
 	errBuf.Reset()
 	if code := runCLI([]string{"unknown-cmd"}, nil, &out, &errBuf); code != 2 {
 		t.Fatalf("unknown subcommand exited %d, want 2", code)
+	}
+}
+
+func TestCLIHelpTopicsAndEdgeCases(t *testing.T) {
+	okCases := []struct {
+		args      []string
+		wantOut   []string
+		forbidOut []string
+	}{
+		{[]string{"help"}, []string{"usage: llgo <command>", "help     show help for a command", `Use "llgo help <command>" for more information.`}, []string{"Stage "}},
+		{[]string{"help", "-h"}, []string{"usage: llgo <command>", `Use "llgo help <command>" for more information.`}, nil},
+		{[]string{"help", "-help"}, []string{"usage: llgo <command>"}, nil},
+		{[]string{"help", "--help"}, []string{"usage: llgo <command>"}, nil},
+		{[]string{"help", "build"}, []string{"usage: llgo build [flags] [packages]", "Compile and link Go packages", "  -o string", "  -O2"}, []string{"Stage "}},
+		{[]string{"help", "run"}, []string{"usage: llgo run [flags] [package] [arguments...]", "Compile and execute a Go program.", "  -O2"}, []string{"Stage ", "  -o string"}},
+		{[]string{"help", "ir"}, []string{"usage: llgo ir [flags] [packages]", "Emit LLVM textual IR for Go packages.", "  -o string"}, []string{"Stage "}},
+		{[]string{"help", "clean"}, []string{"usage: llgo clean -cache [-cache-dir dir]", "-cache", "-cache-dir", "without -cache"}, nil},
+		{[]string{"help", "help"}, []string{"usage: llgo help [command]", "Show usage information"}, nil},
+	}
+	for _, tc := range okCases {
+		var out, errBuf bytes.Buffer
+		if code := runCLI(tc.args, nil, &out, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("%v exited %d stderr=%q, want 0 and empty stderr", tc.args, code, errBuf.String())
+		}
+		for _, want := range tc.wantOut {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("%v stdout missing %q:\n%s", tc.args, want, out.String())
+			}
+		}
+		for _, forbid := range tc.forbidOut {
+			if strings.Contains(out.String(), forbid) {
+				t.Fatalf("%v stdout unexpectedly contained %q:\n%s", tc.args, forbid, out.String())
+			}
+		}
+	}
+
+	// Every command registered in cliCommands must have a non-nil runner and
+	// working `llgo help <name>` output containing its usage line.
+	for _, c := range cliCommands {
+		if c.run == nil {
+			t.Fatalf("cliCommands[%q] has nil run handler", c.name)
+		}
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"help", c.name}, nil, &out, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("llgo help %s exited %d stderr=%q, want 0 and empty stderr", c.name, code, errBuf.String())
+		}
+		wantUsage := "usage: " + c.usage
+		if !strings.Contains(out.String(), wantUsage) {
+			t.Fatalf("llgo help %s stdout missing %q:\n%s", c.name, wantUsage, out.String())
+		}
+	}
+
+	errCases := []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"help", "build", "extra"}, "too many arguments"},
+		{[]string{"help", "bogus"}, `unknown help topic "bogus"`},
+	}
+	for _, tc := range errCases {
+		var out, errBuf bytes.Buffer
+		if code := runCLI(tc.args, nil, &out, &errBuf); code != 2 || out.Len() != 0 {
+			t.Fatalf("%v exited %d stdout=%q, want 2 and empty stdout", tc.args, code, out.String())
+		}
+		if !strings.Contains(errBuf.String(), tc.wantErr) || !strings.Contains(errBuf.String(), "usage: llgo <command>") {
+			t.Fatalf("%v stderr = %q, want %q and usage", tc.args, errBuf.String(), tc.wantErr)
+		}
 	}
 }
 

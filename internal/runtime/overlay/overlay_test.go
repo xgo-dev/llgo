@@ -214,11 +214,14 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"sysctlbyname": true,
 		"__ulock_wait": true, "__ulock_wake": true,
 		"pthread_create": true, "pthread_detach": true,
+		"pthread_self": true, "pthread_get_stackaddr_np": true, "pthread_get_stacksize_np": true,
 		"pthread_key_create": true, "pthread_setspecific": true,
 		"pthread_attr_init": true, "pthread_attr_setstacksize": true,
 		"pthread_attr_setdetachstate": true, "pthread_attr_destroy": true,
 		"dlopen": true, "dlsym": true, "dlerror": true, "dladdr": true,
 		"_NSGetExecutablePath": true,
+		"open":                 true,
+		"fstat":                true, "fstat$INODE64": true,
 	}
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,

@@ -143,6 +143,12 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if len(cfg.LDFlags) > 0 {
 		args = append(args, "-ldflags="+strings.Join(cfg.LDFlags, " "))
 	}
+	if cfg.PCLNMode != PCLNEmbedded {
+		args = append(args, "-pclntab="+cfg.PCLNMode.String())
+	}
+	if cfg.PCLNLoad != PCLNLoadLazy {
+		args = append(args, "-pclntab-load="+cfg.PCLNLoad.String())
+	}
 	if cfg.CacheDir != "" {
 		args = append(args, "-cache-dir="+cfg.CacheDir)
 	}

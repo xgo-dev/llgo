@@ -85,7 +85,7 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
 		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr",
 		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr",
-		"runtime.rtAtomicFence", "runtime.rtProcPause":
+		"runtime.rtAtomicFence", "runtime.rtProcPause", "runtime.rtFrameAddress":
 		return spec == nil || !IsWasm(spec)
 
 	// Zero-libc Linux 64-bit clone syscall trampoline.

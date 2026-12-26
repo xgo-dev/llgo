@@ -137,13 +137,15 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: midend verify pure-Go runtime: %w", err)
 	}
 
-	nativeOS := spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
+	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
+	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, false)
+	needLineTables := !effDbg && cfg.PCLNMode != build.PCLNNone && spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
 	cgu, err := lower.Run(work, facts, lower.Options{
 		Target:         spec,
 		GoVersion:      ps.GoVersion,
 		GCCaps:         gcProf.Caps(),
-		DebugInfo:      cfg.DebugInfo || nativeOS,
-		LineTablesOnly: !cfg.DebugInfo && nativeOS,
+		DebugInfo:      effDbg || needLineTables,
+		LineTablesOnly: needLineTables,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)
@@ -237,9 +239,10 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
+	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
 	manifestKey := deriveDiskKey("llgo-rt-shards-v1", key)
 	metaKey := deriveDiskKey("llgo-rt-meta-v1", key)
-	if refs, hit := loadKeyManifestRefs(diskCache, manifestKey, false); hit {
+	if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, manifestKey, false, needPCLN); hit {
 		if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
 			return refs, hasInit, nil
 		}
@@ -256,7 +259,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 			return nil, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
 		}
 		defer func() { _ = unlock() }()
-		if refs, hit := loadKeyManifestRefs(diskCache, manifestKey, false); hit {
+		if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, manifestKey, false, needPCLN); hit {
 			if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
 				return refs, hasInit, nil
 			}
@@ -300,7 +303,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 					return err
 				}
 				ref, err := d.objFlight.Do(sk, func() (ArtifactRef, error) {
-					if ref, hit, gerr := diskCache.Get(sk); gerr == nil && hit {
+					if ref, hit := getCachedObjectRef(diskCache, sk, needPCLN); hit {
 						return ref, nil
 					}
 					if codegenSem != nil {
@@ -318,7 +321,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 					if perr != nil {
 						return ArtifactRef{}, fmt.Errorf("dag: pure-Go runtime shard %s artifact: %w", shardCGU.ID, perr)
 					}
-					return diskCache.PutBytes(sk, payload)
+					return putCachedObjectRef(diskCache, sk, payload, compiled.PCLN, needPCLN)
 				})
 				if err != nil {
 					return err

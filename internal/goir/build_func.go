@@ -87,14 +87,17 @@ type closureCapture struct {
 }
 
 type funcLowerer struct {
-	b             *pkgBuilder
-	sym           string
-	sig           *gotypes.Signature
-	sigID         TypeID
-	policy        FuncPolicy
-	subst         map[*gotypes.TypeParam]gotypes.Type
-	substCacheKey string
-	resTIDs       []TypeID
+	b                 *pkgBuilder
+	sym               string
+	sig               *gotypes.Signature
+	sigID             TypeID
+	policy            FuncPolicy
+	subst             map[*gotypes.TypeParam]gotypes.Type
+	substCacheKey     string
+	enclosingGenScope *gotypes.Scope
+	instTypeArgs      []gotypes.Type
+	instTypeArgNames  []string
+	resTIDs           []TypeID
 
 	blocks  []*irBlock
 	vals    []*irVal // 1-indexed (vals[0] is nil sentinel)
@@ -253,21 +256,23 @@ func newFuncLowerer(
 		resTIDs[i] = sigT.ResultID(i)
 	}
 	fl := &funcLowerer{
-		b:           b,
-		sym:         sym,
-		sig:         sig,
-		sigID:       sigID,
-		policy:      policy,
-		subst:       subst,
-		resTIDs:     resTIDs,
-		vals:        []*irVal{nil}, // 1-indexed
-		varPtr:      make(map[*gotypes.Var]int),
-		varSlot:     make(map[*gotypes.Var]int),
-		captures:    captures,
-		capturePtrs: make(map[*gotypes.Var]int),
-		deferRetBlk: -1,
-		labels:      make(map[string]int),
-		zeroCache:   make(map[TypeID]int),
+		b:                 b,
+		sym:               sym,
+		sig:               sig,
+		sigID:             sigID,
+		policy:            policy,
+		subst:             subst,
+		enclosingGenScope: b.curGenScope,
+		instTypeArgs:      b.curGenTypeArgs,
+		resTIDs:           resTIDs,
+		vals:              []*irVal{nil}, // 1-indexed
+		varPtr:            make(map[*gotypes.Var]int),
+		varSlot:           make(map[*gotypes.Var]int),
+		captures:          captures,
+		capturePtrs:       make(map[*gotypes.Var]int),
+		deferRetBlk:       -1,
+		labels:            make(map[string]int),
+		zeroCache:         make(map[TypeID]int),
 	}
 	b0 := fl.newBlock()
 	fl.curBlk = b0

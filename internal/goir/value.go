@@ -224,37 +224,63 @@ func IsLocalPanicValue(v Value) bool {
 	case OpIntrinsic:
 		name := v.SymName()
 		return name == "unsafe.Slice" || name == "unsafe.String"
-	case OpDiv, OpRem, OpShl, OpShr, OpConvert:
+	case OpDiv, OpRem, OpShl, OpShr, OpConvert, OpCmpEQ, OpCmpNE:
 		var arg0T, arg1T Type
-		var hasArg1, arg1IsConst bool
+		var arg0IsNil, hasArg1, arg1IsNil, arg1IsConst bool
 		var arg1Const int64
 		if v.NumArgs() >= 1 {
-			arg0T = v.Arg(0).Type()
+			a0 := v.Arg(0)
+			arg0T = a0.Type()
+			arg0IsNil = a0.Op() == OpConstNil || a0.Op() == OpConstZero
 		}
 		if v.NumArgs() >= 2 {
 			hasArg1 = true
 			a1 := v.Arg(1)
 			arg1T = a1.Type()
+			arg1IsNil = a1.Op() == OpConstNil || a1.Op() == OpConstZero
 			if a1.Op() == OpConstInt {
 				arg1IsConst = true
 				arg1Const = a1.AuxInt()
 			}
 		}
-		return isLocalPanicPureOp(v.Op(), v.Type(), arg0T, hasArg1, arg1T, arg1IsConst, arg1Const)
+		return isLocalPanicPureOp(v.Op(), v.Type(), arg0T, arg0IsNil, hasArg1, arg1T, arg1IsNil, arg1IsConst, arg1Const)
+	default:
+		return false
+	}
+}
+
+func typeEqMayPanic(t Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case TypeInterface:
+		return true
+	case TypeArray, TypeVector:
+		return t.ArrayLen() > 0 && typeEqMayPanic(t.Elem())
+	case TypeStruct:
+		for i := range t.NumFields() {
+			if t.Field(i).Name != "_" && typeEqMayPanic(t.FieldType(i)) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
 }
 
 // isLocalPanicPureOp is the single canonical local-panic predicate for
-// otherwise-pure value operations (integer div/rem, signed shift counts, and
-// slice-to-array conversions), shared between Stage 2 dead-value pruning
-// (build_ssa.go) and IsLocalPanicValue.
+// otherwise-pure value operations (integer div/rem, signed shift counts,
+// slice-to-array conversions, and interface/composite equality), shared between
+// GoIR dead-value pruning (build_ssa.go) and IsLocalPanicValue.
 func isLocalPanicPureOp(
 	op Op,
 	dstT, arg0T Type,
+	arg0IsNil bool,
 	hasArg1 bool,
 	arg1T Type,
+	arg1IsNil bool,
 	arg1IsConst bool,
 	arg1Const int64,
 ) bool {
@@ -288,6 +314,14 @@ func isLocalPanicPureOp(
 			}
 		}
 		return false
+	case OpCmpEQ, OpCmpNE:
+		if !arg0T.Valid() {
+			return false
+		}
+		if arg0T.Kind() == TypeInterface {
+			return !arg0IsNil && !arg1IsNil
+		}
+		return typeEqMayPanic(arg0T)
 	default:
 		return false
 	}

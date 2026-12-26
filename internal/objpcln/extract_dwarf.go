@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -21,9 +21,12 @@ type cguFuncMeta struct {
 	flags  uint32
 }
 
-func buildCGUFuncMap(rt resolvedTarget, cgu *lir.CGU) map[string]cguFuncMeta {
+func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[string]cguFuncMeta {
+	if cgu == nil {
+		return nil
+	}
 	m := make(map[string]cguFuncMeta, len(cgu.Funcs))
-	leadingUnderscore := rt.isMachO || (rt.isCOFF && rt.addrSize == 4)
+	leadingUnderscore := format == FormatMachO || (format == FormatCOFF && ptrSize == 4)
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 {
 			continue
@@ -38,12 +41,12 @@ func buildCGUFuncMap(rt resolvedTarget, cgu *lir.CGU) map[string]cguFuncMeta {
 		meta := cguFuncMeta{
 			sym:    sym,
 			asmSym: asmSym,
-			goName: formatGoFuncName(cgu.ID, sym),
-			flags:  classifyPCLNFlags(cgu.ID, sym),
+			goName: FormatGoFuncName(cgu.ID, sym),
+			flags:  ClassifyFlags(cgu.ID, sym),
 		}
 		m[asmSym] = meta
 		// Go's debug/macho strips the leading '_' from symbols containing '.'
-		// (see Go issue 33808); index both forms while preserving true asmSym.
+		// (Go issue 33808); index both forms while preserving true asmSym.
 		if leadingUnderscore && strings.HasPrefix(asmSym, "_") {
 			m[asmSym[1:]] = meta
 		}
@@ -51,40 +54,40 @@ func buildCGUFuncMap(rt resolvedTarget, cgu *lir.CGU) map[string]cguFuncMeta {
 	return m
 }
 
-// extractPCLNFromObject reads machine-code function boundaries, line tables,
-// and nested DW_TAG_inlined_subroutine trees from an object file on disk.
-func extractPCLNFromObject(objPath string, rt resolvedTarget, cgu *lir.CGU) ([]*pclnFuncRecord, error) {
+// ExtractFromObject reads machine-code function boundaries, line tables, and
+// nested DW_TAG_inlined_subroutine trees from a compiled object file on disk.
+func ExtractFromObject(objPath string, format ObjectFormat, ptrSize int64, cgu *lir.CGU) ([]*FuncRecord, error) {
 	raw, err := os.ReadFile(objPath)
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: read object %s: %w", objPath, err)
+		return nil, fmt.Errorf("objpcln: read object %s: %w", objPath, err)
 	}
-	return extractPCLNFromBytes(raw, rt, cgu)
+	return ExtractFromBytes(raw, format, ptrSize, cgu)
 }
 
-// extractPCLNFromBytes reads machine-code function boundaries, line tables,
-// and nested DW_TAG_inlined_subroutine trees from in-memory object bytes
+// ExtractFromBytes reads machine-code function boundaries, line tables, and
+// nested DW_TAG_inlined_subroutine trees from in-memory object bytes
 // (Mach-O, ELF, or COFF) using Go's standard debug/* packages.
-func extractPCLNFromBytes(rawObj []byte, rt resolvedTarget, cgu *lir.CGU) ([]*pclnFuncRecord, error) {
-	funcMap := buildCGUFuncMap(rt, cgu)
+func ExtractFromBytes(rawObj []byte, format ObjectFormat, ptrSize int64, cgu *lir.CGU) ([]*FuncRecord, error) {
+	funcMap := buildCGUFuncMap(format, ptrSize, cgu)
 	if len(funcMap) == 0 {
 		return nil, nil
 	}
-	switch {
-	case rt.isMachO:
-		return extractPCLNMachOBytes(rawObj, funcMap)
-	case rt.isELF:
-		return extractPCLNELFBytes(rawObj, funcMap)
-	case rt.isCOFF:
-		return extractPCLNCOFFBytes(rawObj, funcMap)
+	switch format {
+	case FormatMachO:
+		return extractMachOBytes(rawObj, funcMap)
+	case FormatELF:
+		return extractELFBytes(rawObj, funcMap)
+	case FormatCOFF:
+		return extractCOFFBytes(rawObj, funcMap)
 	default:
 		return nil, nil
 	}
 }
 
-func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pclnFuncRecord, error) {
+func extractMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*FuncRecord, error) {
 	mf, err := macho.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
-		return nil, fmt.Errorf("pclntab: parse Mach-O: %w", err)
+		return nil, fmt.Errorf("objpcln: parse Mach-O: %w", err)
 	}
 	defer mf.Close()
 
@@ -114,7 +117,6 @@ func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pc
 		if s.Sect != textSecIdx {
 			continue
 		}
-		// Skip N_STAB debug entries and assembler temp labels.
 		if s.Type&0xe0 != 0 {
 			continue
 		}
@@ -134,7 +136,7 @@ func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pc
 	})
 
 	nextAddr := computeNextGreaterAddrs(allText, textEnd, func(s rawSym) uint64 { return s.value })
-	var funcs []*pclnFuncRecord
+	var funcs []*FuncRecord
 	for i, rs := range allText {
 		meta, ok := funcMap[rs.name]
 		if !ok {
@@ -144,14 +146,14 @@ func extractPCLNMachOBytes(rawObj []byte, funcMap map[string]cguFuncMeta) ([]*pc
 		if nextAddr[i] > rs.value {
 			sz = uint32(nextAddr[i] - rs.value)
 		}
-		funcs = append(funcs, &pclnFuncRecord{
-			asmSym:  meta.asmSym,
-			origSym: meta.sym,
-			goName:  meta.goName,
-			addr:    rs.value,
-			fnSize:  sz,
-			flags:   meta.flags,
-			symIdx:  rs.symIdx,
+		funcs = append(funcs, &FuncRecord{
+			AsmSym:  meta.asmSym,
+			OrigSym: meta.sym,
+			GoName:  meta.goName,
+			Addr:    rs.value,
+			FnSize:  sz,
+			Flags:   meta.flags,
+			SymIdx:  rs.symIdx,
 		})
 	}
 	if len(funcs) == 0 {
@@ -210,10 +212,6 @@ func addMachORelocVal(bo binary.ByteOrder, buf []byte, off uint64, width int, de
 }
 
 // applyMachODebugRelocs applies relocations on a Mach-O __DWARF section buffer.
-// Non-extern (section-relative) UNSIGNED relocations already store sec.Addr+off
-// in-place (matching nlist_64.n_value in segment VM address space), whereas
-// extern (symbol-targeted) relocations store only the addend in-place and must
-// have the target symbol's VM address added.
 func applyMachODebugRelocs(mf *macho.File, relocs []macho.Reloc, buf []byte) {
 	unsType, subType, hasSub, ok := machoDebugRelocTypes(mf.Cpu)
 	if !ok || len(relocs) == 0 {
@@ -308,11 +306,11 @@ func loadRelocatedMachODWARF(mf *macho.File) (*dwarf.Data, error) {
 	return dw, nil
 }
 
-func findPCLNFunc(funcs []*pclnFuncRecord, addr uint64) *pclnFuncRecord {
+func findPCLNFunc(funcs []*FuncRecord, addr uint64) *FuncRecord {
 	lo, hi := 0, len(funcs)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if funcs[mid].addr <= addr {
+		if funcs[mid].Addr <= addr {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -323,22 +321,21 @@ func findPCLNFunc(funcs []*pclnFuncRecord, addr uint64) *pclnFuncRecord {
 		return nil
 	}
 	f := funcs[idx]
-	if f.fnSize == 0 {
-		if addr == f.addr {
+	if f.FnSize == 0 {
+		if addr == f.Addr {
 			return f
 		}
 		return nil
 	}
-	if addr >= f.addr && addr < f.addr+uint64(f.fnSize) {
+	if addr >= f.Addr && addr < f.Addr+uint64(f.FnSize) {
 		return f
 	}
 	return nil
 }
 
-// extractDWARFPCLN populates each pclnFuncRecord's sorted PC-to-line entries
+// extractDWARFPCLN populates each FuncRecord's sorted PC-to-line entries
 // and nested DW_TAG_inlined_subroutine range tree from dw.
-func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
-	// Pass 1: collect abstract subprogram names keyed by DIE offset.
+func extractDWARFPCLN(dw *dwarf.Data, funcs []*FuncRecord) {
 	subprogName := make(map[dwarf.Offset]string)
 	r1 := dw.Reader()
 	for {
@@ -352,15 +349,14 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 				name, _ = e.Val(dwarf.AttrLinkageName).(string)
 			}
 			if name != "" {
-				subprogName[e.Offset] = formatGoFuncName("", name)
+				subprogName[e.Offset] = FormatGoFuncName("", name)
 			}
 		}
 	}
 
-	// Pass 2: read per-CU line tables and walk nested inline trees.
 	type activeInl struct {
 		depth     int
-		fn        *pclnFuncRecord
+		fn        *FuncRecord
 		rangeIdxs []int32
 	}
 	var cuFiles []*dwarf.LineFile
@@ -399,11 +395,11 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 					if fn == nil {
 						continue
 					}
-					fidx := fn.internFile(le.File.Name)
-					fn.lines = append(fn.lines, pclnLineEntry{
-						pcOff:   uint32(le.Address - fn.addr),
-						fileIdx: fidx,
-						line:    uint32(le.Line),
+					fidx := fn.InternFile(le.File.Name)
+					fn.Lines = append(fn.Lines, LineEntry{
+						PCOff:   uint32(le.Address - fn.Addr),
+						FileIdx: fidx,
+						Line:    uint32(le.Line),
 					})
 				}
 			}
@@ -414,7 +410,7 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 			}
 			if calleeName == "" {
 				if n, ok := e.Val(dwarf.AttrName).(string); ok && n != "" {
-					calleeName = formatGoFuncName("", n)
+					calleeName = FormatGoFuncName("", n)
 				}
 			}
 			callFile := ""
@@ -443,20 +439,20 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 					if fn == nil {
 						continue
 					}
-					fnEnd := fn.addr + uint64(fn.fnSize)
+					fnEnd := fn.Addr + uint64(fn.FnSize)
 					if hi > fnEnd {
 						hi = fnEnd
 					}
 					if hi <= lo {
 						continue
 					}
-					sOff := uint32(lo - fn.addr)
-					eOff := uint32(hi - fn.addr)
+					sOff := uint32(lo - fn.Addr)
+					eOff := uint32(hi - fn.Addr)
 					parentIdx := int32(-1)
 					if parentFrame != nil && parentFrame.fn == fn {
 						for _, pIdx := range parentFrame.rangeIdxs {
-							pr := fn.inlRanges[pIdx]
-							if sOff >= pr.startOff && eOff <= pr.endOff {
+							pr := fn.InlRanges[pIdx]
+							if sOff >= pr.StartOff && eOff <= pr.EndOff {
 								parentIdx = pIdx
 								break
 							}
@@ -465,16 +461,16 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*pclnFuncRecord) {
 							parentIdx = parentFrame.rangeIdxs[0]
 						}
 					}
-					nameIdx := fn.internInlName(calleeName)
-					fileIdx := fn.internFile(callFile)
-					rIdx := int32(len(fn.inlRanges))
-					fn.inlRanges = append(fn.inlRanges, pclnInlRange{
-						startOff:    sOff,
-						endOff:      eOff,
-						nameIdx:     nameIdx,
-						callFileIdx: fileIdx,
-						callLine:    callLine,
-						parentIdx:   parentIdx,
+					nameIdx := fn.InternInlName(calleeName)
+					fileIdx := fn.InternFile(callFile)
+					rIdx := int32(len(fn.InlRanges))
+					fn.InlRanges = append(fn.InlRanges, InlinedSite{
+						StartOff:    sOff,
+						EndOff:      eOff,
+						NameIdx:     nameIdx,
+						CallFileIdx: fileIdx,
+						CallLine:    callLine,
+						ParentIdx:   parentIdx,
 					})
 					frame.fn = fn
 					frame.rangeIdxs = append(frame.rangeIdxs, rIdx)

@@ -114,6 +114,7 @@ func BuildPackage(
 		extGenericUnits:    make(map[string]*extGenericUnit),
 		extGenericFailed:   make(map[string]bool),
 		localNamedScope:    make(map[*gotypes.TypeName]string),
+		localNamedGen:      make(map[*gotypes.TypeName]int),
 		localSubstNamed:    make(map[localSubstKey]*gotypes.Named),
 		indexedLocalTypes:  make(map[*ast.BlockStmt]bool),
 		fileByTokFile:      make(map[*token.File]*ast.File, len(files)),
@@ -137,6 +138,21 @@ func BuildPackage(
 		}
 	}
 	b.importedPkgs = collectImportedPackages(b.rawPkg)
+	// Seed declared Go package names for this package and its direct imports so
+	// downstream RTTI formatting preserves package declarations that differ from
+	// their import-path basename.
+	b.recordGoPkgName(b.rawPkg)
+	for _, imp := range b.rawPkg.Imports() {
+		b.recordGoPkgName(imp)
+	}
+	if b.rawPkg != nil && b.rawPkg.Path() != "" && b.rawPkg.Name() != "" && b.rawPkg.Name() != defaultPkgShortName(b.rawPkg.Path()) {
+		b.pkg.SetPkgShortName(b.rawPkg.Path(), b.rawPkg.Name())
+	}
+	for path, imp := range b.importedPkgs {
+		if imp != nil && imp.Name() != "" && imp.Name() != defaultPkgShortName(path) {
+			b.pkg.SetPkgShortName(path, imp.Name())
+		}
+	}
 	if b.maxInlineCost <= 0 {
 		b.maxInlineCost = defaultInlineCostLimit
 	}
@@ -234,10 +250,14 @@ type pkgBuilder struct {
 	thunkEmitted map[string]bool
 
 	// Local named types declared inside functions (keyed to enclosing function symbol).
+	localTypeGen      int
 	localNamedScope   map[*gotypes.TypeName]string
+	localNamedGen     map[*gotypes.TypeName]int
 	localSubstNamed   map[localSubstKey]*gotypes.Named
 	indexedLocalTypes map[*ast.BlockStmt]bool
 	localTypeInspects int
+	curGenScope       *gotypes.Scope
+	curGenTypeArgs    []gotypes.Type
 	fileByTokFile     map[*token.File]*ast.File
 	selectCaseTID     TypeID
 	mapIterBufTID     TypeID
@@ -256,6 +276,75 @@ type pkgBuilder struct {
 	initStmts          []InitStmtSummary
 	hasCCallback       bool
 	maxInlineCost      int32
+}
+
+func (b *pkgBuilder) recordGoPkgName(gp *gotypes.Package) {
+	if gp == nil {
+		return
+	}
+	path, name := gp.Path(), gp.Name()
+	if path != "" && name != "" {
+		b.pkg.SetPkgName(path, name)
+	}
+}
+
+func (b *pkgBuilder) recordTypePkgNames(t gotypes.Type, seen map[gotypes.Type]bool) {
+	if t == nil {
+		return
+	}
+	u := gotypes.Unalias(t)
+	if seen != nil && seen[u] {
+		return
+	}
+	if seen == nil {
+		seen = make(map[gotypes.Type]bool, 4)
+	}
+	seen[u] = true
+	switch x := u.(type) {
+	case *gotypes.Named:
+		if obj := x.Obj(); obj != nil {
+			b.recordGoPkgName(obj.Pkg())
+		}
+		if targs := x.TypeArgs(); targs != nil {
+			for i := range targs.Len() {
+				b.recordTypePkgNames(targs.At(i), seen)
+			}
+		}
+	case *gotypes.Pointer:
+		b.recordTypePkgNames(x.Elem(), seen)
+	case *gotypes.Slice:
+		b.recordTypePkgNames(x.Elem(), seen)
+	case *gotypes.Array:
+		b.recordTypePkgNames(x.Elem(), seen)
+	case *gotypes.Map:
+		b.recordTypePkgNames(x.Key(), seen)
+		b.recordTypePkgNames(x.Elem(), seen)
+	case *gotypes.Chan:
+		b.recordTypePkgNames(x.Elem(), seen)
+	case *gotypes.Struct:
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			b.recordGoPkgName(f.Pkg())
+			b.recordTypePkgNames(f.Type(), seen)
+		}
+	case *gotypes.Interface:
+		for i := range x.NumMethods() {
+			m := x.Method(i)
+			b.recordGoPkgName(m.Pkg())
+			b.recordTypePkgNames(m.Type(), seen)
+		}
+	case *gotypes.Signature:
+		if p := x.Params(); p != nil {
+			for i := range p.Len() {
+				b.recordTypePkgNames(p.At(i).Type(), seen)
+			}
+		}
+		if r := x.Results(); r != nil {
+			for i := range r.Len() {
+				b.recordTypePkgNames(r.At(i).Type(), seen)
+			}
+		}
+	}
 }
 
 func (b *pkgBuilder) internSym(s string) SymID {
@@ -509,12 +598,14 @@ func (b *pkgBuilder) indexLocalNamedTypesNode(root ast.Node, funcSym string, see
 			if _, exists := b.localNamedScope[tn]; exists {
 				return true
 			}
-			seen[tn.Name()]++
-			if seen[tn.Name()] == 1 {
-				b.localNamedScope[tn] = funcSym + "." + tn.Name()
-			} else {
-				b.localNamedScope[tn] = fmt.Sprintf("%s.%s#%d", funcSym, tn.Name(), seen[tn.Name()])
+			b.localTypeGen++
+			gen := b.localTypeGen
+			b.localNamedGen[tn] = gen
+			tnPkgPath := b.pkg.PkgPath()
+			if tn.Pkg() != nil && tn.Pkg().Path() != "" {
+				tnPkgPath = tn.Pkg().Path()
 			}
+			b.localNamedScope[tn] = formatLocalTypeName(tnPkgPath, tn.Name(), nil, nil, gen)
 		}
 		return true
 	})

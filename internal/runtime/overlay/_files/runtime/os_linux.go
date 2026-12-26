@@ -236,3 +236,134 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	return true
 }
+
+//go:nosplit
+func linuxHexDigit(b byte) (uintptr, bool) {
+	if b >= '0' && b <= '9' {
+		return uintptr(b - '0'), true
+	}
+	if b >= 'a' && b <= 'f' {
+		return uintptr(b-'a') + 10, true
+	}
+	if b >= 'A' && b <= 'F' {
+		return uintptr(b-'A') + 10, true
+	}
+	return 0, false
+}
+
+//go:nosplit
+func linuxNrOpenat() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 257
+	case "arm64":
+		return 56
+	case "386":
+		return 295
+	default:
+		return 322 // arm
+	}
+}
+
+//go:nosplit
+func linuxNrRead() uintptr {
+	switch GOARCH {
+	case "amd64":
+		return 0
+	case "arm64":
+		return 63
+	default:
+		return 3 // 386, arm
+	}
+}
+
+// osThreadStackBounds resolves the current OS thread's mapped readable stack
+// VMA [lo, hi) containing curFP by scanning /proc/self/maps once via raw
+// syscalls (zero libc, zero heap allocations). Returns (0, 0) if unavailable.
+//
+//go:noinline
+//go:nosplit
+func osThreadStackBounds(curFP uintptr) (lo, hi uintptr) {
+	if curFP == 0 {
+		return 0, 0
+	}
+	const (
+		atFDCWD  = ^uintptr(99) // -100
+		oRdOnly  = 0
+		oCloexec = 0x80000
+		bufSize  = 512
+	)
+	const mapsPath = "/proc/self/maps\x00"
+	fd := rawSyscall5(linuxNrOpenat(), atFDCWD, uintptr(unsafe.Pointer(unsafe.StringData(mapsPath))), oRdOnly|oCloexec, 0, 0)
+	if linuxSyscallErr(fd) {
+		return 0, 0
+	}
+	var buf [bufSize]byte
+	bufBase := unsafe.Pointer(&buf[0])
+	// Streaming parser for "<hexLo>-<hexHi> <perms>...\n":
+	// state 0: hexLo, state 1: hexHi, state 2: first perm char ('r'), state 3: skip to '\n'.
+	state := 0
+	var curLo, curHi uintptr
+	hasLo, hasHi, readable := false, false, false
+	for {
+		n := rawSyscall5(linuxNrRead(), fd, uintptr(bufBase), bufSize, 0, 0)
+		if linuxSyscallErr(n) || n == 0 {
+			break
+		}
+		for i := uintptr(0); i < n; i++ {
+			c := *(*byte)(unsafe.Add(bufBase, i))
+			if c == '\n' {
+				if hasLo && hasHi && readable && curLo <= curFP && curFP < curHi {
+					rawSyscall5(sysNrClose, fd, 0, 0, 0, 0)
+					return curLo, curHi
+				}
+				state = 0
+				curLo = 0
+				curHi = 0
+				hasLo = false
+				hasHi = false
+				readable = false
+				continue
+			}
+			switch state {
+			case 0:
+				if c == '-' {
+					if hasLo {
+						state = 1
+					} else {
+						state = 3
+					}
+				} else if d, ok := linuxHexDigit(c); ok {
+					curLo = (curLo << 4) | d
+					hasLo = true
+				} else {
+					hasLo = false
+					state = 3
+				}
+			case 1:
+				if c == ' ' {
+					if hasHi {
+						state = 2
+					} else {
+						state = 3
+					}
+				} else if d, ok := linuxHexDigit(c); ok {
+					curHi = (curHi << 4) | d
+					hasHi = true
+				} else {
+					hasHi = false
+					state = 3
+				}
+			case 2:
+				readable = c == 'r'
+				state = 3
+			}
+		}
+	}
+	if hasLo && hasHi && readable && curLo <= curFP && curFP < curHi {
+		rawSyscall5(sysNrClose, fd, 0, 0, 0, 0)
+		return curLo, curHi
+	}
+	rawSyscall5(sysNrClose, fd, 0, 0, 0, 0)
+	return 0, 0
+}

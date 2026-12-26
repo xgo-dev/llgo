@@ -143,6 +143,18 @@ func darwinPthreadAttrSetDetachState(attr *darwinPthreadAttr, detachstate int32)
 //go:linkname darwinPthreadAttrDestroy C.pthread_attr_destroy
 func darwinPthreadAttrDestroy(attr *darwinPthreadAttr) int32
 
+//llgo:nonblocking
+//go:linkname darwinPthreadSelf C.pthread_self
+func darwinPthreadSelf() uintptr
+
+//llgo:nonblocking
+//go:linkname darwinPthreadGetStackAddr C.pthread_get_stackaddr_np
+func darwinPthreadGetStackAddr(thread uintptr) uintptr
+
+//llgo:nonblocking
+//go:linkname darwinPthreadGetStackSize C.pthread_get_stacksize_np
+func darwinPthreadGetStackSize(thread uintptr) uintptr
+
 //go:nosplit
 func darwinTSPtr() *darwinTimespec {
 	if mp := gTLS.m; mp != nil {
@@ -312,6 +324,30 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	darwinSpawnLock.unlock()
 	return rc == 0
+}
+
+// osThreadStackBounds returns the current OS thread's stack bounds [lo, hi)
+// containing curFP using Apple libSystem's lock-free pthread accessors.
+//
+//go:nosplit
+func osThreadStackBounds(curFP uintptr) (lo, hi uintptr) {
+	if curFP == 0 {
+		return 0, 0
+	}
+	self := darwinPthreadSelf()
+	if self == 0 {
+		return 0, 0
+	}
+	hi = darwinPthreadGetStackAddr(self)
+	sz := darwinPthreadGetStackSize(self)
+	if hi == 0 || sz == 0 || sz > hi {
+		return 0, 0
+	}
+	lo = hi - sz
+	if curFP < lo || curFP >= hi {
+		return 0, 0
+	}
+	return lo, hi
 }
 
 // --- Unmodified GOROOT syscall Darwin libSystem dispatchers ---

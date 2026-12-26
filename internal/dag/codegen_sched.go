@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"math"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
 
@@ -181,4 +184,84 @@ func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay 
 		}
 	}
 	return max(total, 4096)
+}
+
+const (
+	// giantEntrySourceThreshold selects adaptive sharding (FixedBuckets=0)
+	// for huge generated entry packages (e.g. 6 MiB rangegen.go) using a
+	// deterministic source-size predicate identical across cold and warm builds.
+	giantEntrySourceThreshold int64 = 2 << 20
+
+	// giantGoIRFreeThreshold gates explicit OS page release before native
+	// clang codegen invocations so normal builds incur zero overhead while
+	// giant single-package inputs (e.g. 242K-line generated torture tests)
+	// return freed GoIR/LIR pages before spawning native compiler processes.
+	giantGoIRFreeThreshold int64 = 64 << 20
+
+	// heavyShardWeightThreshold identifies unusually large LIR shards whose
+	// native clang -O2 processes each consume hundreds of MiB of C++ RSS.
+	heavyShardWeightThreshold int64 = 65536
+	heavyShardNativeEstBytes  int64 = 768 << 20
+	heavyShardMaxParallel           = 4
+)
+
+func entrySourceBytes(node *packages.GraphNode, overlay map[string][]byte) int64 {
+	if node == nil {
+		return 0
+	}
+	var total int64
+	for _, gf := range node.GoFiles {
+		total += fileByteSize(gf, node, overlay)
+	}
+	return total
+}
+
+func (e *l2Entry) releasePkg() {
+	if e == nil {
+		return
+	}
+	e.pkgMu.Lock()
+	e.pkg = nil
+	e.exportPkg = nil
+	e.pkgMu.Unlock()
+}
+
+func maybeReclaimGiantPkgMemory(estBytes int64) {
+	if estBytes < giantGoIRFreeThreshold {
+		return
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+// codegenTaskParallelCap bounds intra-package shard parallelism for giant
+// heavyweight shards so concurrent native clang subprocesses stay below the
+// process memory limit, while keeping full workerCap parallelism on normal
+// packages.
+func codegenTaskParallelCap(workerCap int, tasks []weightedCodegenTask) int {
+	return codegenTaskParallelCapForLimit(workerCap, tasks, debug.SetMemoryLimit(-1))
+}
+
+func codegenTaskParallelCapForLimit(workerCap int, tasks []weightedCodegenTask, memLimit int64) int {
+	workerCap = max(workerCap, 1)
+	if len(tasks) <= 1 {
+		return workerCap
+	}
+	var maxWeight int64
+	for _, t := range tasks {
+		if t.weight > maxWeight {
+			maxWeight = t.weight
+		}
+	}
+	if maxWeight < heavyShardWeightThreshold {
+		return workerCap
+	}
+	capLimit := heavyShardMaxParallel
+	if memLimit > 0 && memLimit < math.MaxInt64 {
+		byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
+		if byLimit < capLimit {
+			capLimit = byLimit
+		}
+	}
+	return max(1, min(workerCap, capLimit))
 }

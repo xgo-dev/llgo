@@ -339,8 +339,9 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	}
 	gcTriggerCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject": true, "runtime.gcAllocObjectSlow": true,
-		"runtime.gcCollect": true, "runtime.gcCollectImpl": true,
+		"runtime.gcAllocObject": true, "runtime.gcAllocObjectMultiM": true,
+		"runtime.gcAllocObjectSlow": true,
+		"runtime.gcCollect":         true, "runtime.gcCollectImpl": true,
 		"runtime.gcSTWPark": true, "runtime.gcStopTheWorld": true,
 	}
 
@@ -436,7 +437,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		for _, callee := range collectLIRCalls(fn) {
 			if hookCalls[callee] ||
 				callee == "runtime.gcAlloc" || callee == "runtime.gcAllocNoScan" ||
-				callee == "runtime.gcAllocObject" || callee == "runtime.gcAllocObjectSlow" {
+				callee == "runtime.gcAllocObject" || callee == "runtime.gcAllocObjectMultiM" || callee == "runtime.gcAllocObjectSlow" {
 				t.Errorf("[Color 2] %s: %s emits forbidden call to %s", label, sym, callee)
 			}
 		}
@@ -497,7 +498,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 
 	// --- Color 4: Alloc / MaySafepoint / Non-Suspending (BOTH BOUNDS) ---
 	color4 := []string{
-		"runtime.gcAllocObject", "runtime.gcAllocObjectSlow",
+		"runtime.gcAllocObject", "runtime.gcAllocObjectMultiM", "runtime.gcAllocObjectSlow",
 		"runtime.gcAllocNoScan", "runtime.gcAlloc",
 		"runtime.makeslice", "runtime.growslice",
 		"runtime.SetFinalizer", "runtime.gcAddCleanup",
