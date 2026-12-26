@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -39,15 +40,102 @@ func (m mapImporter) Import(path string) (*gotypes.Package, error) {
 	return nil, fmt.Errorf("package %q not loaded", path)
 }
 
+type runtimeOverlayCGUEntry struct {
+	done chan struct{}
+	cgu  *lir.CGU
+	err  error
+}
+
+const runtimeOverlayCGUCacheMax = 2
+
+type runtimeOverlayCGUCached struct {
+	key string
+	cgu *lir.CGU
+}
+
+var (
+	runtimeOverlayCGUMu       sync.Mutex
+	runtimeOverlayCGUInflight = make(map[string]*runtimeOverlayCGUEntry)
+	runtimeOverlayCGULRU      []runtimeOverlayCGUCached // MRU at tail, capped at runtimeOverlayCGUCacheMax
+)
+
+func runtimeOverlayCacheKey(spec *target.Spec) string {
+	tags := slices.Clone(spec.BuildTags)
+	slices.Sort(tags)
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%t|%t|%q|%q|%q|%q|%q|%q|%q",
+		spec.GOOS, spec.GOARCH, spec.EffectiveTriple(),
+		spec.WordSize(), spec.PtrSize(), spec.IsBareMetal(), spec.IsWasm(),
+		spec.GC, spec.Scheduler, spec.WasmProfile, spec.WasmProvider,
+		spec.CPU, spec.Features, strings.Join(tags, ","))
+}
+
+// compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
+// CGU in a bounded 2-entry strong LRU cache keyed on target config fields (so
+// reuse is deterministic across sequential and parallel tests while memory
+// stays bounded under GOMEMLIMIT). Concurrent callers for the same key share
+// one in-flight build. Callers MUST treat the returned *lir.CGU as shared
+// read-only state and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
+	cacheKey := runtimeOverlayCacheKey(spec)
+
+	runtimeOverlayCGUMu.Lock()
+	if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
+		item := runtimeOverlayCGULRU[i]
+		if i != len(runtimeOverlayCGULRU)-1 {
+			runtimeOverlayCGULRU = append(slices.Delete(runtimeOverlayCGULRU, i, i+1), item)
+		}
+		runtimeOverlayCGUMu.Unlock()
+		return item.cgu
+	}
+	if ent, ok := runtimeOverlayCGUInflight[cacheKey]; ok {
+		runtimeOverlayCGUMu.Unlock()
+		<-ent.done
+		if ent.err != nil {
+			t.Fatalf("%v", ent.err)
+		}
+		return ent.cgu
+	}
+	ent := &runtimeOverlayCGUEntry{done: make(chan struct{})}
+	runtimeOverlayCGUInflight[cacheKey] = ent
+	runtimeOverlayCGUMu.Unlock()
+
+	var cgu *lir.CGU
+	var cerr error
+	defer func() {
+		// Always remove the in-flight entry and close done so waiters never
+		// deadlock if buildRuntimeOverlayCGU returns an error or panics.
+		ent.cgu = cgu
+		ent.err = cerr
+		runtimeOverlayCGUMu.Lock()
+		delete(runtimeOverlayCGUInflight, cacheKey)
+		if cerr == nil && cgu != nil {
+			if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
+				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, i, i+1)
+			} else if len(runtimeOverlayCGULRU) >= runtimeOverlayCGUCacheMax {
+				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, 0, 1)
+			}
+			runtimeOverlayCGULRU = append(runtimeOverlayCGULRU, runtimeOverlayCGUCached{key: cacheKey, cgu: cgu})
+		}
+		runtimeOverlayCGUMu.Unlock()
+		close(ent.done)
+	}()
+
+	cgu, cerr = buildRuntimeOverlayCGU(spec)
+	if cerr != nil {
+		t.Fatalf("%v", cerr)
+	}
+	return cgu
+}
+
+func buildRuntimeOverlayCGU(spec *target.Spec) (*lir.CGU, error) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       spec,
 		GoMinor:      27,
 		Freestanding: true,
 	})
 	if err != nil {
-		t.Fatalf("Resolve(runtime): %v", err)
+		return nil, fmt.Errorf("Resolve(runtime): %w", err)
 	}
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(ps.Sources))
@@ -55,11 +143,11 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	for _, sf := range ps.Sources {
 		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
 		if perr != nil {
-			t.Fatalf("parse %s: %v", sf.Name, perr)
+			return nil, fmt.Errorf("parse %s: %w", sf.Name, perr)
 		}
 		fd := directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
 		if ds := fd.Diagnostics(); len(ds) != 0 {
-			t.Fatalf("directive errors in %s: %v", sf.Name, ds)
+			return nil, fmt.Errorf("directive errors in %s: %v", sf.Name, ds)
 		}
 		astFiles = append(astFiles, f)
 		fileDirs = append(fileDirs, fd)
@@ -75,7 +163,7 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	}
 	tpkg, err := (&types.Config{Target: spec, Scope: directive.ScopeRuntime, GoVersion: "go1.27"}).Check(fset, "runtime", astFiles, fileDirs, info)
 	if err != nil {
-		t.Fatalf("types.Check(runtime): %v", err)
+		return nil, fmt.Errorf("types.Check(runtime): %w", err)
 	}
 	goPkg, err := goir.BuildPackage(goir.BuildConfig{
 		Dirs:         fileDirs,
@@ -86,25 +174,25 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 		PhysAddrSize: spec.PtrSize(),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
-		t.Fatalf("goir.BuildPackage(runtime): %v", err)
+		return nil, fmt.Errorf("goir.BuildPackage(runtime): %w", err)
 	}
 	facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
 	optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
 	if err != nil {
-		t.Fatalf("opt.Run(runtime): %v", err)
+		return nil, fmt.Errorf("opt.Run(runtime): %w", err)
 	}
 	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
 	if err != nil {
-		t.Fatalf("coro.Lower(runtime): %v", err)
+		return nil, fmt.Errorf("coro.Lower(runtime): %w", err)
 	}
 	cgu, err := lower.Run(coroPkg, facts, lower.Options{
 		Target: spec,
 		GCCaps: gc.ProfilePrecise.Caps(),
 	})
 	if err != nil {
-		t.Fatalf("lower.Run(runtime): %v", err)
+		return nil, fmt.Errorf("lower.Run(runtime): %w", err)
 	}
-	return cgu
+	return cgu, nil
 }
 
 // TestGCNoSplitSuppressesRecursiveHooks verifies at LIR level that low-level

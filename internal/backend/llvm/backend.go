@@ -428,13 +428,7 @@ func (b *Backend) ClangVersion() string { return b.clangVersion }
 func (b *Backend) ClangMajorVersion() int { return b.clangMajor }
 
 func (b *Backend) useLegacyNoCapture() bool {
-	if b == nil || b.clangPath == "" {
-		return false
-	}
-	if b.clangIsApple {
-		return true
-	}
-	return b.clangMajor > 0 && b.clangMajor < 21
+	return b != nil && b.clangPath != "" && !b.SupportsIR21Clang()
 }
 
 // CompileCGU validates cgu via cgu.VerifyForRead() (O(1) fast path when
@@ -551,7 +545,7 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 	return out, nil
 }
 
-// Close releases backend resources. Subsequent CompileCGU/CompileIR calls return an error.
+// Close releases backend resources. Subsequent CompileCGU/CompileIR/CompileIRToAsm calls return an error.
 func (b *Backend) Close() error {
 	if b != nil {
 		b.cc1Mu.Lock()
