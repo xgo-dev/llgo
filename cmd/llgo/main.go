@@ -19,8 +19,6 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-const llgoVersion = "newgen-dev"
-
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -182,7 +180,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			clangVer = be.ClangVersion()
 			_ = be.Close()
 		}
-		fmt.Fprintf(stdout, "llgo version %s (%s/%s, clang=%s)\n", llgoVersion, runtime.GOOS, runtime.GOARCH, clangVer)
+		fmt.Fprintln(stdout, formatVersion(clangVer))
 		return 0
 
 	case "env":
@@ -251,6 +249,7 @@ func runEnv(args []string, stdout, stderr io.Writer) int {
 		{"GOOS", goos},
 		{"GOARCH", goarch},
 		{"GOROOT", goroot},
+		{"LLGO_ROOT", resolveLLGORoot()},
 		{"LLGO_CACHE", cacheDir},
 		{"LLGO_CLANG", clangPath},
 	}

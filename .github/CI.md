@@ -115,20 +115,30 @@ notifications run for every upstream main push, including documentation changes.
 
 ## Release publishing
 
-PR and main builds create Linux DEB/RPM packages and install them in clean
-Ubuntu/Fedora containers on amd64 and arm64. They also build and run the release
-container images. These checks gate tag publishing and require no Fury token.
+The pure-Go NewGen release workflow is `.github/workflows/newgen-release.yml`.
+On release-related PRs, `workflow_dispatch`, and `v*` tag pushes, `build-artifacts`
+runs GoReleaser v2 (`CGO_ENABLED=0`) to produce all 7 pure-Go archives
+(`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`,
+`windows/arm64`, `windows/386`), 4 Linux DEB/RPM packages (`amd64`, `arm64`),
+and `checksums.txt`, then verifies every archive's SHA-256 checksum, binary
+architecture, and required layout (`bin/llgo`, `targets/wasi.json`, licenses)
+alongside Unix installer unit tests (`test/installer/install_sh_test.sh` and
+`test/installer/install_local_test.sh`).
 
-Stable `vX.Y.Z` tags upload DEB/RPM packages to Gemfury as public packages after
-the release succeeds.
-Set the repository Actions secret `FURY_TOKEN` to an upload-only Gemfury Push
-token. The upstream `xgo-dev` organization publishes to the Gemfury account
-`goplus`. Forks default to their repository owner. Set the repository variable
-`FURY_ACCOUNT` to override the target account. Prerelease tags publish their
-GitHub assets and container version tags without uploading to Fury.
+`verify-archives` runs native archive smoke tests on Linux (`amd64`), macOS
+(`arm64`), and Windows (`amd64` and WOW64 `386`), plus Windows installer unit
+tests (`test/installer/install_ps1_test.ps1`). `verify-linux-packages` installs
+the DEB and RPM packages in clean Ubuntu and Fedora containers via
+`.github/linux/test-packages.sh` and builds/runs the `Dockerfile` image. These
+verification jobs gate tag publishing and require no `FURY_TOKEN`.
 
-GHCR publishing uses `GITHUB_TOKEN` with `packages: write`. After the first
-publish, set the container package visibility to public to allow anonymous pulls.
+On `v*` tag pushes in `xgo-dev/llgo`, `publish-release` publishes the GitHub
+Release assets and pushes multi-arch (`linux/amd64`, `linux/arm64`) container
+images to GHCR using `GITHUB_TOKEN` with `packages: write`. Stable `vX.Y.Z`
+tags also upload DEB/RPM packages to Gemfury via a `chmod 600` `curl --config`
+file using `FURY_TOKEN` (account `goplus` by default, overridable with
+`FURY_ACCOUNT`). Prerelease tags publish GitHub assets and versioned container
+tags without uploading to Gemfury.
 
 ## Validation
 

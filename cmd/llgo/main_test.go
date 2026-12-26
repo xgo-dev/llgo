@@ -453,3 +453,235 @@ func main() {
 		t.Fatalf("llgo run -v stderr missing telemetry: %q", runStderr.String())
 	}
 }
+
+func TestCLIVersionFormatting(t *testing.T) {
+	origVer, origCommit, origBuilt := llgoVersion, llgoCommit, llgoBuildTime
+	t.Cleanup(func() {
+		llgoVersion, llgoCommit, llgoBuildTime = origVer, origCommit, origBuilt
+	})
+
+	plat := runtime.GOOS + "/" + runtime.GOARCH
+
+	// Default dev build keeps the exact legacy format without commit/built fields.
+	llgoVersion, llgoCommit, llgoBuildTime = "newgen-dev", "", ""
+	if got, want := formatVersion("20.1.0"), "llgo version newgen-dev ("+plat+", clang=20.1.0)"; got != want {
+		t.Fatalf("dev formatVersion = %q, want %q", got, want)
+	}
+
+	// Empty version falls back to newgen-dev.
+	llgoVersion, llgoCommit, llgoBuildTime = "   ", "", ""
+	if got, want := formatVersion("none"), "llgo version newgen-dev ("+plat+", clang=none)"; got != want {
+		t.Fatalf("empty formatVersion = %q, want %q", got, want)
+	}
+
+	// Release build with commit and build time.
+	llgoVersion, llgoCommit, llgoBuildTime = "v0.1.0", "abc1234", "2026-12-25T00:00:00Z"
+	wantFull := "llgo version v0.1.0 (" + plat + ", commit=abc1234, built=2026-12-25T00:00:00Z, clang=20.1.0)"
+	if got := formatVersion("20.1.0"); got != wantFull {
+		t.Fatalf("release formatVersion = %q, want %q", got, wantFull)
+	}
+
+	// Optional fields are omitted cleanly when empty.
+	llgoCommit, llgoBuildTime = "abc1234", ""
+	if got, want := formatVersion("none"), "llgo version v0.1.0 ("+plat+", commit=abc1234, clang=none)"; got != want {
+		t.Fatalf("commit-only formatVersion = %q, want %q", got, want)
+	}
+	llgoCommit, llgoBuildTime = "", "2026-12-25T00:00:00Z"
+	if got, want := formatVersion("none"), "llgo version v0.1.0 ("+plat+", built=2026-12-25T00:00:00Z, clang=none)"; got != want {
+		t.Fatalf("built-only formatVersion = %q, want %q", got, want)
+	}
+
+	// Exercise `runCLI(["version"])` with release ldflags metadata set.
+	llgoVersion, llgoCommit, llgoBuildTime = "v0.2.0", "deadbeef", "2026-12-25T01:02:03Z"
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"version"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("version exited %d: %s", code, errBuf.String())
+	}
+	for _, want := range []string{"llgo version v0.2.0 (", "commit=deadbeef", "built=2026-12-25T01:02:03Z", "clang="} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("version output %q missing %q", out.String(), want)
+		}
+	}
+}
+
+func TestCLIEnvLLGORootDiscovery(t *testing.T) {
+	origExe := executablePath
+	t.Cleanup(func() {
+		executablePath = origExe
+	})
+
+	writeTargetsMarker := func(root string) {
+		t.Helper()
+		dir := filepath.Join(root, "targets")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "wasi.json"), []byte(`{"goos":"wasip1","goarch":"wasm"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runEnvRoot := func() string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"env", "LLGO_ROOT"}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("llgo env LLGO_ROOT exited %d: %s", code, errBuf.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	// 1. Valid explicit LLGO_ROOT env var wins over executable and cwd.
+	t.Run("env_override", func(t *testing.T) {
+		customRoot := filepath.Join(t.TempDir(), "custom-llgo-root")
+		writeTargetsMarker(customRoot)
+		t.Setenv("LLGO_ROOT", customRoot)
+		executablePath = func() (string, error) { return "/nonexistent/bin/llgo", nil }
+		if got := runEnvRoot(); got != customRoot {
+			t.Fatalf("LLGO_ROOT = %q, want %q", got, customRoot)
+		}
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"env"}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("llgo env exited %d: %s", code, errBuf.String())
+		}
+		wantLine := "LLGO_ROOT=" + `"` + strings.ReplaceAll(customRoot, `\`, `\\`) + `"`
+		if !strings.Contains(out.String(), wantLine) {
+			t.Fatalf("llgo env output missing %s:\n%s", wantLine, out.String())
+		}
+	})
+
+	// 1b. Invalid LLGO_ROOT env var (empty dir or targets/wasi.json directory) is ignored
+	//     consistently by both `llgo env LLGO_ROOT` and `target.ResolveLLGORootWith`.
+	t.Run("invalid_env_ignored", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		installRoot := filepath.Join(t.TempDir(), "llgo-fallback")
+		writeTargetsMarker(installRoot)
+		binPath := filepath.Join(installRoot, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		executablePath = func() (string, error) { return binPath, nil }
+
+		badDirMarker := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(badDirMarker, "targets", "wasi.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{t.TempDir(), badDirMarker} {
+			t.Setenv("LLGO_ROOT", bad)
+			if got := runEnvRoot(); got != installRoot {
+				t.Fatalf("llgo env LLGO_ROOT with invalid %q = %q, want %q", bad, got, installRoot)
+			}
+			if got := target.ResolveLLGORootWith(executablePath); got != installRoot {
+				t.Fatalf("target.ResolveLLGORootWith with invalid %q = %q, want %q", bad, got, installRoot)
+			}
+		}
+	})
+
+	// 2. Direct install layout (<root>/bin/llgo + <root>/targets/wasi.json) from unrelated cwd.
+	t.Run("executable_parent", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		t.Chdir(t.TempDir())
+		installRoot := filepath.Join(t.TempDir(), "llgo-install")
+		writeTargetsMarker(installRoot)
+		binPath := filepath.Join(installRoot, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		executablePath = func() (string, error) { return binPath, nil }
+		if got := runEnvRoot(); got != installRoot {
+			t.Fatalf("LLGO_ROOT = %q, want %q", got, installRoot)
+		}
+	})
+
+	// 3. Adjacent layout (<root>/llgo + <root>/targets/wasi.json).
+	t.Run("executable_same_dir", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		t.Chdir(t.TempDir())
+		installRoot := filepath.Join(t.TempDir(), "llgo-flat")
+		writeTargetsMarker(installRoot)
+		binPath := filepath.Join(installRoot, "llgo")
+		if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		executablePath = func() (string, error) { return binPath, nil }
+		if got := runEnvRoot(); got != installRoot {
+			t.Fatalf("LLGO_ROOT = %q, want %q", got, installRoot)
+		}
+	})
+
+	// 4. Symlinked install.sh and DEB/RPM layouts.
+	t.Run("symlinked_executable", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		t.Chdir(t.TempDir())
+		base := t.TempDir()
+		verRoot := filepath.Join(base, "versions", "0.1.0", "darwin-arm64")
+		writeTargetsMarker(verRoot)
+		realBin := filepath.Join(verRoot, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(realBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(realBin, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("versions", "0.1.0", "darwin-arm64"), filepath.Join(base, "current")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable on Windows: %v", err)
+			}
+			t.Fatal(err)
+		}
+		linkBin := filepath.Join(base, "bin", "llgo")
+		if err := os.MkdirAll(filepath.Dir(linkBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", "current", "bin", "llgo"), linkBin); err != nil {
+			t.Fatal(err)
+		}
+		wantRoot, err := filepath.EvalSymlinks(verRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		executablePath = func() (string, error) { return linkBin, nil }
+		if got := runEnvRoot(); got != wantRoot {
+			t.Fatalf("symlinked LLGO_ROOT = %q, want %q", got, wantRoot)
+		}
+	})
+
+	// 5. CWD upward walk fallback (repo checkout).
+	t.Run("cwd_fallback", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		repoRoot := filepath.Join(t.TempDir(), "repo")
+		writeTargetsMarker(repoRoot)
+		nested := filepath.Join(repoRoot, "a", "b", "c")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(nested)
+		executablePath = func() (string, error) { return filepath.Join(t.TempDir(), "llgo"), nil }
+		wantRoot, err := filepath.EvalSymlinks(repoRoot)
+		if err != nil {
+			wantRoot = repoRoot
+		}
+		got := runEnvRoot()
+		gotResolved, err := filepath.EvalSymlinks(got)
+		if err != nil {
+			gotResolved = got
+		}
+		if gotResolved != wantRoot {
+			t.Fatalf("cwd fallback LLGO_ROOT = %q (resolved %q), want %q", got, gotResolved, wantRoot)
+		}
+	})
+
+	// 6. No root anywhere returns empty string.
+	t.Run("not_found", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		t.Chdir(t.TempDir())
+		executablePath = func() (string, error) { return "", os.ErrNotExist }
+		if got := runEnvRoot(); got != "" {
+			t.Fatalf("not-found LLGO_ROOT = %q, want empty", got)
+		}
+	})
+}

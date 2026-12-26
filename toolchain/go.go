@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -98,7 +99,65 @@ func findGOROOT(opts GoOptions) (string, error) {
 		}
 	}
 
+	// 6. On Linux, probe distro-versioned Go installations (for example,
+	// Ubuntu 24.04's golang-1.24-go installs /usr/lib/go-1.24 without /usr/bin/go).
+	if runtime.GOOS == "linux" {
+		if gr, ok := findVersionedGoRoot(wellKnownLinuxGoRootParents); ok {
+			return gr, nil
+		}
+	}
+
 	return "", fmt.Errorf("toolchain: could not locate GOROOT (set GoOptions.GOROOT, GOROOT env, or put go in PATH)")
+}
+
+var wellKnownLinuxGoRootParents = []string{"/usr/lib"}
+
+func findVersionedGoRoot(parents []string) (string, bool) {
+	type candidate struct {
+		minor int
+		path  string
+	}
+	var cands []candidate
+	for _, parent := range parents {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasPrefix(name, "go-1.") {
+				continue
+			}
+			minor, ok := parseGoMinor("go1." + strings.TrimPrefix(name, "go-1."))
+			if !ok || minor < MinGoMinor {
+				continue
+			}
+			cands = append(cands, candidate{
+				minor: minor,
+				path:  filepath.Join(parent, name),
+			})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].minor != cands[j].minor {
+			return cands[i].minor > cands[j].minor
+		}
+		return cands[i].path < cands[j].path
+	})
+	for _, c := range cands {
+		valid, err := validateGOROOT(c.path)
+		if err != nil {
+			continue
+		}
+		ver, _, err := readGoVersion(valid)
+		if err != nil {
+			continue
+		}
+		if minor, ok := parseGoMinor(ver); ok && minor >= MinGoMinor {
+			return valid, true
+		}
+	}
+	return "", false
 }
 
 func validateGOROOT(dir string) (string, error) {

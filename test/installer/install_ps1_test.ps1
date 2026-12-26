@@ -57,6 +57,11 @@ try {
   }
 }
 
+Assert-Equal $script:LLGoLLVMMinMajor 16
+if ($script:LLGoLLVMDefaultVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "Expected pinned default LLVM version, got: $script:LLGoLLVMDefaultVersion"
+}
+
 Assert-Equal (ConvertTo-LLGoGoVersion 'go1.27rc1').ToString() '1.27.0'
 Assert-Equal (ConvertTo-LLGoGoVersion 'devel go1.28-abcdef').ToString() '1.28.0'
 $latestVersion = Get-LLGoLatestVersion
@@ -115,6 +120,10 @@ try {
   Assert-Equal $script:dependencyCalls 1
   Assert-Equal $firstPaths.Count 1
   Assert-Equal $secondPaths.Count 1
+  $v3Marker = Join-Path $dependencyRoot 'dependencies\1.2.3\windows-amd64-msvc\installer-v3-paths.txt'
+  if (-not (Test-Path -LiteralPath $v3Marker)) {
+    throw "Expected installer-v3-paths.txt marker at $v3Marker"
+  }
 } finally {
   if (Test-Path -LiteralPath $dependencyTemporary) {
     Remove-Item -Recurse -Force -LiteralPath $dependencyTemporary
@@ -127,13 +136,13 @@ if ($IsWindows -or $env:OS -eq 'Windows_NT') {
     $payload = Join-Path $temporary 'payload'
     New-Item -ItemType Directory -Force `
       (Join-Path $payload 'bin'), `
-      (Join-Path $payload 'runtime') | Out-Null
+      (Join-Path $payload 'targets') | Out-Null
     Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'bin\llgo.exe') -Value 'test 1.2.3'
     Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'bin\obsolete.dll') -Value 'old DLL'
     Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'bin\obsolete.exe') -Value 'old tool'
-    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'runtime\go.mod') `
-      -Value 'module github.com/xgo-dev/llgo/runtime'
-    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'runtime\release.txt') -Value '1.2.3'
+    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'targets\wasi.json') `
+      -Value '{"goos":"wasip1","goarch":"wasm"}'
+    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'targets\release.txt') -Value '1.2.3'
     $archive = Join-Path $temporary 'llgo.zip'
     Compress-Archive -Path (Join-Path $payload '*') -DestinationPath $archive
 
@@ -157,11 +166,11 @@ if ($IsWindows -or $env:OS -eq 'Windows_NT') {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'bin\llgo.exe'))) {
       throw 'the stable executable path does not resolve'
     }
-    Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'runtime\release.txt')) '1.2.3'
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'targets\release.txt')) '1.2.3'
     Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'bin\llgo.exe')) 'test 1.2.3'
     Remove-Item -LiteralPath (Join-Path $payload 'bin\obsolete.dll'), (Join-Path $payload 'bin\obsolete.exe')
     Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'bin\llgo.exe') -Value 'test 1.2.4'
-    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'runtime\release.txt') -Value '1.2.4'
+    Set-Content -Encoding ascii -LiteralPath (Join-Path $payload 'targets\release.txt') -Value '1.2.4'
     Compress-Archive -Force -Path (Join-Path $payload '*') -DestinationPath $archive
     $null = Install-LLGoRelease `
       -Root $root `
@@ -169,7 +178,7 @@ if ($IsWindows -or $env:OS -eq 'Windows_NT') {
       -Architecture 'amd64' `
       -ABI 'msvc' `
       -LocalArchive $archive
-    Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'runtime\release.txt')) '1.2.4'
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'targets\release.txt')) '1.2.4'
     Assert-Equal (Get-Content -LiteralPath (Join-Path $root 'bin\llgo.exe')) 'test 1.2.4'
     foreach ($name in @('obsolete.dll', 'obsolete.exe')) {
       if (Test-Path -LiteralPath (Join-Path $root "bin\$name")) {

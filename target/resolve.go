@@ -129,21 +129,74 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 	return spec, nil
 }
 
-func findTargetsDir() (string, error) {
-	if root := strings.TrimSpace(os.Getenv("LLGO_ROOT")); root != "" {
-		cand := filepath.Join(root, "targets")
-		if st, err := os.Stat(cand); err == nil && st.IsDir() {
-			return cand, nil
+var executablePath = os.Executable
+
+// IsValidLLGORoot reports whether dir is a valid LLGo root containing a
+// targets/wasi.json file.
+func IsValidLLGORoot(dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return false
+	}
+	return hasTargetsMarker(filepath.Join(dir, "targets"))
+}
+
+func hasTargetsMarker(dir string) bool {
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	wasi, err := os.Stat(filepath.Join(dir, "wasi.json"))
+	return err == nil && !wasi.IsDir()
+}
+
+func findLLGORootFromExecutable(exe string) string {
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		return ""
+	}
+	candidates := []string{exe}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" && resolved != exe {
+		candidates = append(candidates, resolved)
+	}
+	for _, path := range candidates {
+		exeDir := filepath.Dir(path)
+		for _, root := range []string{filepath.Dir(exeDir), exeDir} {
+			if IsValidLLGORoot(root) {
+				return root
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveLLGORoot locates the LLGo root directory (containing targets/wasi.json)
+// by checking LLGO_ROOT, the current executable's installation layout (following
+// symlinks), and finally walking upward from the current working directory.
+// Invalid LLGO_ROOT values are ignored so callers and target resolution agree.
+func ResolveLLGORoot() string {
+	return ResolveLLGORootWith(executablePath)
+}
+
+// ResolveLLGORootWith behaves like ResolveLLGORoot using exePath to locate the
+// running executable (defaulting to os.Executable when nil).
+func ResolveLLGORootWith(exePath func() (string, error)) string {
+	if root := strings.TrimSpace(os.Getenv("LLGO_ROOT")); IsValidLLGORoot(root) {
+		return root
+	}
+	if exePath == nil {
+		exePath = os.Executable
+	}
+	if exe, err := exePath(); err == nil {
+		if root := findLLGORootFromExecutable(exe); root != "" {
+			return root
 		}
 	}
 	if wd, err := os.Getwd(); err == nil {
 		cur := wd
 		for {
-			cand := filepath.Join(cur, "targets")
-			if st, err := os.Stat(cand); err == nil && st.IsDir() {
-				if _, jerr := os.Stat(filepath.Join(cand, "wasi.json")); jerr == nil {
-					return cand, nil
-				}
+			if IsValidLLGORoot(cur) {
+				return cur
 			}
 			parent := filepath.Dir(cur)
 			if parent == cur {
@@ -151,6 +204,13 @@ func findTargetsDir() (string, error) {
 			}
 			cur = parent
 		}
+	}
+	return ""
+}
+
+func findTargetsDir() (string, error) {
+	if root := ResolveLLGORoot(); root != "" {
+		return filepath.Join(root, "targets"), nil
 	}
 	return "", fmt.Errorf("target: could not locate targets/ directory (set LLGO_ROOT or pass explicit JSON path)")
 }
