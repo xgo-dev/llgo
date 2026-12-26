@@ -14,7 +14,6 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/compiler"
-	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -178,7 +177,7 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 
 	var out [32]byte
 	h.Sum(out[:0])
-	return out, goBytes, nil
+	return d.compilerKey(out), goBytes, nil
 }
 
 func isSiblingNativeExt(name string) bool {
@@ -325,15 +324,15 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 	return out
 }
 
-func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
-	return computeCodegenConfigDigestWithPGO(spec, cfg, gcName, coroMode, [32]byte{})
+func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode compiler.CoroMode) [32]byte {
+	return computeCodegenConfigDigestWithPGO(spec, cfg, gcName, coroMode, [32]byte{}, disableDStackForBuild(spec, coroMode))
 }
 
-func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode, pgoDigest [32]byte) [32]byte {
+func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcName string, coroMode compiler.CoroMode, pgoDigest [32]byte, disableDStack bool) [32]byte {
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v11")
+	writeLenStr(h, "llgo-codegen-cfg-v12")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -359,6 +358,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 		boolByte(cfg.MSan),
 		boolByte(spec.IsBareMetal()),
 		boolByte(cfg.SaturatingFloatToInt),
+		boolByte(disableDStack),
 	})
 	var out [32]byte
 	h.Sum(out[:0])

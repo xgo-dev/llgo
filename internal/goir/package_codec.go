@@ -50,6 +50,23 @@ func EncodeImport(p *Package) ([]byte, error) {
 	return enc.Bytes()
 }
 
+// EncodedImport returns read-only bytes shared by consumers of this frozen
+// package. Keeping them on the package lets the driver retire full GoIR and
+// its encoding together when it switches to the selective export snapshot.
+// A nil package represents an unavailable body and has an empty encoding.
+func (p *Package) EncodedImport() ([]byte, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if !p.IsFrozen() {
+		return nil, errors.New("goir: cannot encode mutable import")
+	}
+	p.importOnce.Do(func() {
+		p.importBytes, p.importErr = EncodeImport(p)
+	})
+	return p.importBytes, p.importErr
+}
+
 func DecodeImport(data []byte) (*Package, error) {
 	if bytes.HasPrefix(data, exportIRMagic[:]) {
 		return DecodeExportedBodies(data)

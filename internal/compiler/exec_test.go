@@ -84,7 +84,7 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 		if err := binary.Write(&buf, binary.LittleEndian, frameHeader{Version: tc.version}); err != nil {
 			t.Fatal(err)
 		}
-		if err := Serve(t.Context(), &buf, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := Serve(t.Context(), &buf, io.Discard, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("wanted %q, got %v", tc.want, err)
 		}
 	}
@@ -92,7 +92,7 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 	if err := send(&buf, "analyze", analysisInput{Summaries: [][]byte{[]byte("truncated")}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Serve(t.Context(), &buf, io.Discard); err == nil {
+	if err := Serve(t.Context(), &buf, io.Discard, nil); err == nil {
 		t.Fatal("accepted corrupt package summary")
 	}
 }

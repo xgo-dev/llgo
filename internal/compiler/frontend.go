@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/midway"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
@@ -144,13 +145,14 @@ func (r *CompileRequest) SetParseHook(hook func(string)) {
 // Callers should inspect these diagnostics for source errors. The subprocess
 // protocol preserves the error message but not Go error types or wrapping.
 type CompileOutput struct {
-	Diagnostics   []diag.Diagnostic
-	ExportData    []byte
-	ExportHash    [32]byte
-	AsmSigs       map[string]plan9asm.FuncSig
-	AsmGoAsmH     string
-	AsmSymAliases map[string]string
-	HasCgoLDFlag  bool
+	HasGCRoots, HasTypelinks bool
+	Diagnostics              []diag.Diagnostic
+	ExportData               []byte
+	ExportHash               [32]byte
+	AsmSigs                  map[string]plan9asm.FuncSig
+	AsmGoAsmH                string
+	AsmSymAliases            map[string]string
+	HasCgoLDFlag             bool
 
 	// Report compiler time separately from input preparation and transport.
 	Start                   time.Time
@@ -282,6 +284,8 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	if err != nil {
 		return res, fmt.Errorf("goir %s: %w", req.PkgPath, err)
 	}
+	res.HasGCRoots = lower.HasGlobalGCRoots(res.Package)
+	res.HasTypelinks = lower.HasTypelinks(res.Package)
 	res.GoIRTime = time.Since(start)
 	if err := ctx.Err(); err != nil {
 		return nil, err

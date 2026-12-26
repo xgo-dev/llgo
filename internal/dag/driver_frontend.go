@@ -13,11 +13,8 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/compiler"
-	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
@@ -97,8 +94,10 @@ type preparedBuild struct {
 	l1ByPkg            map[string]*l1Entry
 	l2ByPkg            map[string]*l2Entry
 	transDepsByPkg     map[string][]string
+	disableDStack      bool
 	planOpts           ipa.PlanOptions
 	facts              *ipa.ProgramFacts
+	factsEncoding      *compiler.FactsEncoding
 	reachableOrder     []string
 	ldSpec             build.LDFlagsSpec
 	pkgOverrides       map[string]map[string]string
@@ -301,7 +300,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
-				srcDigest, err = mixBuildOptionsDigest(d.compilerKey(srcDigest), cfg)
+				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
 				if err != nil {
 					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
 				}
@@ -317,7 +316,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), inline.PGOInlineCostLimit(spec, pkgPath))
+				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), compiler.PGOInlineCostLimit(spec, pkgPath))
 
 				depLookup := depExportLookup{
 					knownPaths: transDeps,
@@ -409,11 +408,12 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
+	prep.disableDStack = disableDStackForBuild(spec, coroMode)
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
 		KeepAllSafeStd:      selectSharedStdPkgs(ctx, cfg, prep),
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
-		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
+		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == compiler.CoroStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
 		BuildConfigSalt:     d.compilerKey(computePlanConfigSalt(spec, cfg.Mode)),
 	}
@@ -495,6 +495,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 	prep.planOpts = planOpts
 	prep.facts = facts
+	prep.factsEncoding = compiler.NewFactsEncoding(facts)
 	prep.reachableOrder = reachableOrder
 	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
 		return nil, err
@@ -527,7 +528,7 @@ func (d *Driver) compileStage12Package(
 		Files:         make([]compiler.SourceFile, len(node.GoFiles)),
 		HasAsm:        node.HasPlan9Asm(),
 		AsmGlobalDefs: node.AsmGlobalDefs,
-		MaxInlineCost: inline.PGOInlineCostLimit(spec, pkgPath),
+		MaxInlineCost: compiler.PGOInlineCostLimit(spec, pkgPath),
 		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}
 	req.SetDepExportLookup(depLookup.knownPaths, depLookup.lookup)
@@ -624,8 +625,8 @@ func (d *Driver) compileStage12Package(
 		summaryDigest: sumDigest,
 		hasPkgInit:    gpkg.Func(pkgPath + ".init").IsDefined(),
 		definesMain:   gpkg.Func("main").IsDefined(),
-		hasGCRoots:    lower.HasGlobalGCRoots(gpkg),
-		hasTypelinks:  lower.HasTypelinks(gpkg),
+		hasGCRoots:    out.HasGCRoots,
+		hasTypelinks:  out.HasTypelinks,
 		goVersion:     node.GoVersion,
 		cgoMeta:       cgoMeta,
 		hasAsm:        len(node.AsmFiles) > 0,

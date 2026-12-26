@@ -4,9 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"go/ast"
-	"go/token"
-	gotypes "go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,18 +14,15 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
-	"github.com/xgo-dev/llgo/internal/parser"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
-	"github.com/xgo-dev/llgo/types"
 )
 
 const runtimeUnitRevision = "llgo-purego-runtime-unit-v12"
@@ -66,112 +60,75 @@ func loadRuntimeInitMeta(dc *DiskCache, metaKey [32]byte) (bool, bool) {
 }
 
 func (d *Driver) buildRuntimeUnitCGU(
+	ctx context.Context,
 	ps *overlay.PackageSet,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 ) (*lir.CGU, error) {
 	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	astFiles := make([]*ast.File, 0, len(ps.Sources))
-	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-	for _, sf := range ps.Sources {
-		pf, perr := parser.ParseFile(fset, sf.Name, sf.Src, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
-		if perr != nil {
-			return nil, fmt.Errorf("dag: parse runtime/%s: %w", sf.Name, perr)
-		}
-		if ds := pf.Diagnostics(); len(ds) != 0 {
-			return nil, fmt.Errorf("dag: directive errors in runtime/%s: %v", sf.Name, ds)
-		}
-		astFiles = append(astFiles, pf.AST)
-		fileDirs = append(fileDirs, pf.Directives)
+	cc := d.compilerAPI()
+	files := make([]compiler.SourceFile, len(ps.Sources))
+	for i, sf := range ps.Sources {
+		files[i] = compiler.SourceFile{Name: sf.Name, Data: sf.Src}
 	}
-
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-	}
-	tcfg := &types.Config{
-		Target:    spec,
+	front, err := cc.CompilePackage(ctx, &compiler.CompileRequest{
+		PkgPath:   "runtime",
 		Scope:     directive.ScopeRuntime,
+		Target:    spec,
 		GoVersion: ps.GoVersion,
-		Importer:  types.ImporterFromExportData(nil, nil),
-	}
-	tpkg, err := tcfg.Check(fset, "runtime", astFiles, fileDirs, info)
-	if err != nil {
-		return nil, fmt.Errorf("dag: typecheck pure-Go runtime: %w", err)
-	}
-
-	goPkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        directive.ScopeRuntime,
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, nil, goTC),
-	}, tpkg, fset, astFiles, info)
-	if err != nil {
-		return nil, fmt.Errorf("dag: goir.BuildPackage pure-Go runtime: %w", err)
-	}
-
-	facts, err := ipa.AnalyzeChecked([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{
-		EntryID:        "runtime",
-		KeepAllSafeStd: []string{"runtime"},
+		Files:     files,
+		TrimPath:  d.buildNodeTrimPath(cfg.TrimPath, nil, goTC),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
+		return nil, fmt.Errorf("dag: compile pure-Go runtime: %w", err)
 	}
-	work := goPkg.Derive()
-	// Keep runtime GoIR inlining and inline runtime hooks unthrottled so
-	// //go:nosplit zero-alloc invariants (closechan, winProf*, maps) hold under
-	// -Os/-Oz while LLVM backend codegen still optimizes machine code for size.
-	if err := opt.RunOn(work, facts, opt.Options{
-		Target:        spec,
-		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
-		Race:          cfg.Race,
-	}); err != nil {
-		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
-	}
-	if err := coro.LowerInto(work, facts, coro.Options{
-		Mode:          coroMode,
-		DisableDStack: true,
-	}); err != nil {
-		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
-	}
-	if err := work.VerifyAndFreeze(); err != nil {
-		return nil, fmt.Errorf("dag: midend verify pure-Go runtime: %w", err)
+	if len(front.Diagnostics) != 0 {
+		return nil, fmt.Errorf("dag: directive errors in runtime: %v", front.Diagnostics)
 	}
 
+	// This unit is absent from the application graph. Analyze it separately,
+	// keeping all runtime entry points that synthesized code may reference.
+	plan, err := cc.AnalyzeProgram(ctx, &compiler.AnalyzeRequest{
+		Summaries: []*goir.RawSummary{front.Package.Summary()},
+		Options: ipa.PlanOptions{
+			EntryID:        "runtime",
+			KeepAllSafeStd: []string{"runtime"},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dag: analyze pure-Go runtime: %w", err)
+	}
+
+	if plan == nil || plan.Facts == nil {
+		return nil, fmt.Errorf("dag: analyze pure-Go runtime: compiler returned no facts")
+	}
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, false)
-	needLineTables := !effDbg && spec != nil && !spec.IsBareMetal() &&
-		((!spec.IsWasm() && cfg.PCLNMode != build.PCLNNone) || (spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal))
-	cgu, err := lower.Run(work, facts, lower.Options{
-		Target:                          spec,
-		GoVersion:                       ps.GoVersion,
-		GCCaps:                          gcProf.Caps(),
-		DebugInfo:                       effDbg || needLineTables,
-		LineTablesOnly:                  needLineTables,
-		DisableSingleThreadCCallElision: true,
-		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
-		DisableInline:                   rtGC.DisableInline,
-		DisableOpt:                      rtGC.DisableOpt,
+	// Runtime uses its regular inlining budget even at -Os/-Oz to preserve
+	// //go:nosplit invariants. LLVM still honors the selected size mode.
+	opts := makeLowerOptions(spec, ps.GoVersion, gcProf, effDbg, cfg.PCLNMode, nil)
+	opts.CoroMode = coroMode
+	opts.DisableDStack = true
+	opts.DisableSingleThreadCCallElision = true
+	opts.SaturatingFloatToInt = rtGC.SaturatingFloatToInt
+	opts.DisableInline = rtGC.DisableInline
+	opts.DisableOpt = rtGC.DisableOpt
+	opts.Race = cfg.Race
+	opts.PGO = prof
+	out, err := cc.GenerateCode(ctx, &compiler.CodegenRequest{
+		Package: front.Package, Facts: plan.Facts, Options: opts,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)
+		return nil, fmt.Errorf("dag: generate pure-Go runtime: %w", err)
 	}
-	return cgu, nil
+	return out.CGU, nil
 }
 
 type synthRuntimeResult struct {
@@ -190,7 +147,7 @@ func (d *Driver) startRuntimeUnitAsync(
 	prepared *preparedBuild,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
@@ -204,7 +161,7 @@ func (d *Driver) startRuntimeUnitAsync(
 	go func() {
 		rtStart := time.Now()
 		refs, hasInit, rerr := d.getOrBuildRuntimeUnitWithTrace(
-			ctx, diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode,
+			ctx, diskCache, prepared.spec, prepared.goTC, prepared.pgoProfile, cfg, gcProf, coroMode,
 			baseCodegenCfg, backendOpts, maxWorkers, codegenSem, trace,
 		)
 		rtRef := trace.recordSpan("runtime_unit", "stage7", 0, rtStart, time.Now(), map[string]any{"shards": len(refs)})
@@ -215,9 +172,8 @@ func (d *Driver) startRuntimeUnitAsync(
 }
 
 // getOrBuildRuntimeUnit compiles the pure-Go runtime from internal/runtime/overlay
-// directly through the real 7-stage compiler pipeline (parser -> types -> goir ->
-// ipa -> opt -> coro -> lower -> backend.CompileCGU), cached across sessions and
-// processes in DiskCache. It coordinates concurrent builds via a per-manifest OS
+// through the same compiler as application packages, caching artifacts across
+// sessions and processes. It coordinates concurrent builds via a per-manifest OS
 // file lock and routes shard compiles through codegenSem so peak backend
 // concurrency never exceeds maxWorkers.
 func (d *Driver) getOrBuildRuntimeUnit(
@@ -225,15 +181,16 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
 	codegenSem *prioritySem,
 ) ([]ArtifactRef, bool, error) {
-	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
+	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, prof, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
 }
 
 func (d *Driver) getOrBuildRuntimeUnitWithTrace(
@@ -241,9 +198,10 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
@@ -307,7 +265,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 		}
 	}
 
-	cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, goTC, cfg, gcProf, coroMode)
+	cgu, cerr := d.buildRuntimeUnitCGU(ctx, ps, spec, goTC, prof, cfg, gcProf, coroMode)
 	if cerr != nil {
 		return nil, false, cerr
 	}
@@ -359,7 +317,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 					cgLane := trace.acquireLane()
 					defer trace.releaseLane(cgLane)
 					llvmStart := time.Now()
-					compiled, cerr := d.backend.CompileCGU(shardCGU, rtOpts)
+					compiled, cerr := d.emitCGU(tCtx, shardCGU, rtOpts)
 					if cerr != nil {
 						return ArtifactRef{}, fmt.Errorf("dag: stage 7 compile pure-Go runtime shard %s: %w", shardCGU.ID, cerr)
 					}

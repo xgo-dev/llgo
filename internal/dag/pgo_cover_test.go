@@ -229,9 +229,9 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	var dZero, dHot, dCold [32]byte
 	dHot[0] = 1
 	dCold[0] = 2
-	base0 := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "off"}, "precise", coro.ModeStackless, dZero)
-	baseHot := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dHot)
-	baseCold := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dCold)
+	base0 := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "off"}, "precise", coro.ModeStackless, dZero, false)
+	baseHot := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dHot, false)
+	baseCold := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dCold, false)
 	if base0 == baseHot || baseHot == baseCold {
 		t.Fatal("computeCodegenConfigDigestWithPGO failed to distinguish PGO content digests")
 	}

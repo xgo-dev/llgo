@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/compiler"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -110,5 +111,26 @@ func TestDriverAnalysisCompilerIdentity(t *testing.T) {
 			t.Fatal("different compilers share a cache key")
 		}
 		keys[key] = true
+	}
+}
+
+func TestCodegenCompilerRuntimeSourceKey(t *testing.T) {
+	// A pruned runtime bypasses the normal frontend key construction.
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &packages.GraphNode{Dir: t.TempDir(), PkgPath: "runtime"}
+	seen := make(map[[32]byte]bool)
+	for _, id := range [][32]byte{{}, {1}, {2}} {
+		d := &Driver{externalCompiler: id}
+		key, err := d.computeNodeSourceDigest(node, "runtime", spec, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[key] {
+			t.Fatal("pruned runtime shared a source key across different compilers")
+		}
+		seen[key] = true
 	}
 }

@@ -49,7 +49,7 @@ func TestRuntimeUnitAffinityShardingBalanceAndInlining(t *testing.T) {
 		t.Fatalf("overlay.Resolve: %v", err)
 	}
 	d := &Driver{}
-	cgu, err := d.buildRuntimeUnitCGU(ps, spec, goTC, build.Config{OptLevel: build.OptO2}, gc.ProfilePrecise, coro.ModeStackless)
+	cgu, err := d.buildRuntimeUnitCGU(t.Context(), ps, spec, goTC, nil, build.Config{OptLevel: build.OptO2}, gc.ProfilePrecise, coro.ModeStackless)
 	if err != nil {
 		t.Fatalf("buildRuntimeUnitCGU: %v", err)
 	}

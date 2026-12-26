@@ -29,6 +29,21 @@ const (
 	PCLNNone
 )
 
+// ActionConfig recreates a driver's native backend for a compiler action.
+// The child still checks the backend ID and fingerprint after opening it.
+type ActionConfig struct {
+	ClangPath string
+	ExtraArgs []string
+	TempDir   string
+	CacheDir  string
+}
+
+// ActionConfigurer is implemented by backends with per-instance settings
+// that must be preserved across the compiler process boundary.
+type ActionConfigurer interface {
+	ActionConfig() ActionConfig
+}
+
 // Options configures compilation of one lir.CGU.
 type Options struct {
 	Target            *target.Spec
