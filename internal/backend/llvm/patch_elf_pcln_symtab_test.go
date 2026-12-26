@@ -174,6 +174,12 @@ func TestPatchELFPCLNCompactsStrippedDebugSymbols(t *testing.T) {
 	}
 }
 
+func TestClassifyPCLNFlagsSkipsEHRaisePanicVal(t *testing.T) {
+	if got := classifyPCLNFlags("runtime.ehRaisePanicVal", "runtime.ehRaisePanicVal"); got != pclnFlagSkip {
+		t.Fatalf("classifyPCLNFlags(runtime.ehRaisePanicVal) = %#x, want pclnFlagSkip (%#x)", got, pclnFlagSkip)
+	}
+}
+
 func buildELFWithDebugLocalSyms(t *testing.T, is64, withShndx, sharedStrtab bool) []byte {
 	t.Helper()
 	le := binary.LittleEndian
