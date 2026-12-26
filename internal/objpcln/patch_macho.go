@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -50,18 +50,18 @@ func padBuf(buf *bytes.Buffer, align int) {
 	}
 }
 
-// patchMachO64PCLN mutates a 64-bit little-endian Mach-O relocatable object in
+// PatchMachO64 mutates a 64-bit little-endian Mach-O relocatable object in
 // memory: optionally drops __DWARF sections when stripDWARF is true, and
 // appends dead-strippable __TEXT,__llgo_pcln_data and __DATA,__llgo_pcln
 // (S_ATTR_LIVE_SUPPORT) sections with local atom symbols for ld64 dead-stripping.
-func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]byte, error) {
+func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, error) {
 	if len(rawObj) < 32 {
-		return nil, fmt.Errorf("pclntab: truncated Mach-O header (%d bytes)", len(rawObj))
+		return nil, fmt.Errorf("objpcln: truncated Mach-O header (%d bytes)", len(rawObj))
 	}
 	le := binary.LittleEndian
 	magic := le.Uint32(rawObj[0:4])
 	if magic != macho.Magic64 {
-		return nil, fmt.Errorf("pclntab: unsupported Mach-O magic %#x", magic)
+		return nil, fmt.Errorf("objpcln: unsupported Mach-O magic %#x", magic)
 	}
 	var hdr macho.FileHeader
 	hdr.Magic = magic
@@ -72,11 +72,11 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	hdr.Cmdsz = le.Uint32(rawObj[20:24])
 	hdr.Flags = le.Uint32(rawObj[24:28])
 	if hdr.Type != macho.TypeObj {
-		return nil, fmt.Errorf("pclntab: Mach-O file type %d is not MH_OBJECT", hdr.Type)
+		return nil, fmt.Errorf("objpcln: Mach-O file type %d is not MH_OBJECT", hdr.Type)
 	}
 	cmdEnd := 32 + int(hdr.Cmdsz)
 	if cmdEnd > len(rawObj) {
-		return nil, fmt.Errorf("pclntab: Mach-O load commands exceed file size")
+		return nil, fmt.Errorf("objpcln: Mach-O load commands exceed file size")
 	}
 
 	type rawLoadCmd struct {
@@ -105,12 +105,12 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	off := 32
 	for i := uint32(0); i < hdr.Ncmd; i++ {
 		if off+8 > cmdEnd {
-			return nil, fmt.Errorf("pclntab: truncated Mach-O load command %d", i)
+			return nil, fmt.Errorf("objpcln: truncated Mach-O load command %d", i)
 		}
 		cmd := le.Uint32(rawObj[off : off+4])
 		cmdSz := le.Uint32(rawObj[off+4 : off+8])
 		if cmdSz < 8 || off+int(cmdSz) > cmdEnd {
-			return nil, fmt.Errorf("pclntab: invalid Mach-O load command size %d", cmdSz)
+			return nil, fmt.Errorf("objpcln: invalid Mach-O load command size %d", cmdSz)
 		}
 		chunk := rawObj[off : off+int(cmdSz)]
 		off += int(cmdSz)
@@ -118,7 +118,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		switch cmd {
 		case uint32(macho.LoadCmdSegment64):
 			if len(chunk) < 72 {
-				return nil, fmt.Errorf("pclntab: truncated LC_SEGMENT_64")
+				return nil, fmt.Errorf("objpcln: truncated LC_SEGMENT_64")
 			}
 			if err := binary.Read(bytes.NewReader(chunk[:72]), le, &segHdr); err != nil {
 				return nil, err
@@ -126,7 +126,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			hasSeg = true
 			nsects := int(segHdr.Nsect)
 			if 72+nsects*80 > len(chunk) {
-				return nil, fmt.Errorf("pclntab: truncated LC_SEGMENT_64 sections")
+				return nil, fmt.Errorf("objpcln: truncated LC_SEGMENT_64 sections")
 			}
 			origSecs = make([]origSec, nsects)
 			for si := range nsects {
@@ -134,11 +134,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 				if err := binary.Read(bytes.NewReader(chunk[72+si*80:72+(si+1)*80]), le, &sh); err != nil {
 					return nil, err
 				}
-				origSecs[si] = origSec{
-					hdr:  sh,
-					seg:  cstr16(sh.Seg),
-					name: cstr16(sh.Name),
-				}
+				origSecs[si] = origSec{hdr: sh, seg: cstr16(sh.Seg), name: cstr16(sh.Name)}
 			}
 		case uint32(macho.LoadCmdSymtab):
 			if err := binary.Read(bytes.NewReader(chunk), le, &symCmd); err != nil {
@@ -152,27 +148,24 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			hasDysym = true
 		case machoCmdDataInCode, machoCmdLinkerOptHint:
 			if len(chunk) < 16 {
-				return nil, fmt.Errorf("pclntab: truncated linkedit data cmd %#x", cmd)
+				return nil, fmt.Errorf("objpcln: truncated linkedit data cmd %#x", cmd)
 			}
 			otherCmd = append(otherCmd, rawLoadCmd{
-				cmd:     cmd,
-				raw:     slices.Clone(chunk),
-				dataOff: le.Uint32(chunk[8:12]),
-				dataSz:  le.Uint32(chunk[12:16]),
+				cmd: cmd, raw: slices.Clone(chunk),
+				dataOff: le.Uint32(chunk[8:12]), dataSz: le.Uint32(chunk[12:16]),
 			})
 		case machoCmdBuildVersion, machoCmdVersionMinMacOSX, machoCmdVersionMinIPhoneOS,
 			machoCmdVersionMinTVOS, machoCmdVersionMinWatchOS, machoCmdLinkerOption,
 			machoCmdNote, machoCmdSourceVersion, machoCmdUUID:
 			otherCmd = append(otherCmd, rawLoadCmd{cmd: cmd, raw: slices.Clone(chunk)})
 		default:
-			return nil, fmt.Errorf("pclntab: unsupported Mach-O load command %#x", cmd)
+			return nil, fmt.Errorf("objpcln: unsupported Mach-O load command %#x", cmd)
 		}
 	}
 	if !hasSeg || !hasSym {
-		return nil, fmt.Errorf("pclntab: Mach-O missing LC_SEGMENT_64 or LC_SYMTAB")
+		return nil, fmt.Errorf("objpcln: Mach-O missing LC_SEGMENT_64 or LC_SYMTAB")
 	}
 
-	// Build 1-based section index map and compute end VM address across all original sections.
 	secMap := make([]uint8, len(origSecs)+1)
 	var keptSecs []macho.Section64
 	var keptData [][]byte
@@ -180,15 +173,13 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	nextVM := segHdr.Addr
 
 	for i, osSec := range origSecs {
-		end := osSec.hdr.Addr + osSec.hdr.Size
-		if end > nextVM {
+		if end := osSec.hdr.Addr + osSec.hdr.Size; end > nextVM {
 			nextVM = end
 		}
 		if stripDWARF && osSec.seg == "__DWARF" {
 			continue
 		}
-		newIdx := uint8(len(keptSecs) + 1)
-		secMap[i+1] = newIdx
+		secMap[i+1] = uint8(len(keptSecs) + 1)
 		keptSecs = append(keptSecs, osSec.hdr)
 		if isMachOZerofill(osSec.hdr.Flags) {
 			keptData = append(keptData, nil)
@@ -196,7 +187,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			start := int(osSec.hdr.Offset)
 			sz := int(osSec.hdr.Size)
 			if start+sz > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: Mach-O section %s,%s exceeds file", osSec.seg, osSec.name)
+				return nil, fmt.Errorf("objpcln: Mach-O section %s,%s exceeds file", osSec.seg, osSec.name)
 			}
 			keptData = append(keptData, rawObj[start:start+sz])
 		}
@@ -204,7 +195,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			rStart := int(osSec.hdr.Reloff)
 			rLen := int(osSec.hdr.Nreloc) * 8
 			if rStart+rLen > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: Mach-O relocs for %s,%s exceed file", osSec.seg, osSec.name)
+				return nil, fmt.Errorf("objpcln: Mach-O relocs for %s,%s exceed file", osSec.seg, osSec.name)
 			}
 			keptRelocs = append(keptRelocs, slices.Clone(rawObj[rStart:rStart+rLen]))
 		} else {
@@ -212,13 +203,12 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		}
 	}
 
-	// Parse original symtab and strtab.
 	symStart := int(symCmd.Symoff)
 	symBytesLen := int(symCmd.Nsyms) * 16
 	strStart := int(symCmd.Stroff)
 	strLen := int(symCmd.Strsize)
 	if symStart+symBytesLen > len(rawObj) || strStart+strLen > len(rawObj) {
-		return nil, fmt.Errorf("pclntab: Mach-O symtab/strtab exceeds file")
+		return nil, fmt.Errorf("objpcln: Mach-O symtab/strtab exceeds file")
 	}
 	origSyms := make([]macho.Nlist64, symCmd.Nsyms)
 	if err := binary.Read(bytes.NewReader(rawObj[symStart:symStart+symBytesLen]), le, origSyms); err != nil {
@@ -229,7 +219,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		strtab = []byte{0}
 	}
 
-	// Determine insertion index for new local symbols (preserving LC_DYSYMTAB ordering).
 	insertAt := symCmd.Nsyms
 	if hasDysym {
 		insertAt = dysymCmd.Ilocalsym + dysymCmd.Nlocalsym
@@ -239,17 +228,17 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	}
 
 	sortedFuncs := slices.Clone(funcs)
-	slices.SortFunc(sortedFuncs, func(a, b *pclnFuncRecord) int {
-		if a.addr != b.addr {
-			if a.addr < b.addr {
+	slices.SortFunc(sortedFuncs, func(a, b *FuncRecord) int {
+		if a.Addr != b.Addr {
+			if a.Addr < b.Addr {
 				return -1
 			}
 			return 1
 		}
-		if a.symIdx < b.symIdx {
+		if a.SymIdx < b.SymIdx {
 			return -1
 		}
-		if a.symIdx > b.symIdx {
+		if a.SymIdx > b.SymIdx {
 			return 1
 		}
 		return 0
@@ -263,7 +252,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		return idx
 	}
 
-	// Remap kept symbol section numbers.
 	for i := range origSyms {
 		s := &origSyms[i]
 		if s.Type&0xe0 == 0 && s.Type&0x0e == 0x0e && s.Sect != 0 && int(s.Sect) < len(secMap) {
@@ -271,12 +259,11 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		}
 	}
 
-	// Remap kept section relocations (external symbol indices + non-extern section indices).
 	for _, rbuf := range keptRelocs {
 		for ro := 0; ro+8 <= len(rbuf); ro += 8 {
 			rAddr := le.Uint32(rbuf[ro : ro+4])
 			if rAddr&0x80000000 != 0 {
-				continue // scattered (32-bit only)
+				continue
 			}
 			rInfo := le.Uint32(rbuf[ro+4 : ro+8])
 			rSym := rInfo & 0x00ffffff
@@ -285,7 +272,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			if rExtern == 1 {
 				rSym = remapSym(rSym)
 			} else {
-				// ARM64_RELOC_ADDEND stores a 24-bit signed addend in r_symbolnum, NOT a section index!
 				if hdr.Cpu == macho.CpuArm64 && rType == machoARM64RelocAddend {
 					continue
 				}
@@ -297,14 +283,13 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		}
 	}
 
-	// Append __TEXT,__llgo_pcln_data and __DATA,__llgo_pcln sections + local symbols.
 	var newLocalSyms []macho.Nlist64
 	if len(sortedFuncs) > 0 {
 		var payBuf bytes.Buffer
 		payOffs := make([]uint64, len(sortedFuncs))
 		for i, f := range sortedFuncs {
 			payOffs[i] = uint64(payBuf.Len())
-			payBuf.Write(encodePCLNPayload(f))
+			payBuf.Write(EncodePayload(f))
 		}
 		pclnDataAddr := alignUpU64(nextVM, 8)
 		pclnDataSecIdx := uint8(len(keptSecs) + 1)
@@ -313,8 +298,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		copy(dataHdr.Seg[:], "__TEXT")
 		dataHdr.Addr = pclnDataAddr
 		dataHdr.Size = uint64(payBuf.Len())
-		dataHdr.Align = 0
-		dataHdr.Flags = 0
 
 		pclnTabAddr := alignUpU64(pclnDataAddr+dataHdr.Size, 8)
 		pclnTabSecIdx := uint8(len(keptSecs) + 2)
@@ -333,23 +316,22 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			paySymIdx := insertAt + uint32(i)
 			newLocalSyms[i] = macho.Nlist64{
 				Name:  addStr(fmt.Sprintf("l_llgo_pclnp_%d", i)),
-				Type:  0x0e, // N_SECT local
+				Type:  0x0e,
 				Sect:  pclnDataSecIdx,
 				Value: pclnDataAddr + payOffs[i],
 			}
 			newLocalSyms[len(sortedFuncs)+i] = macho.Nlist64{
 				Name:  addStr(fmt.Sprintf("l_llgo_pclne_%d", i)),
-				Type:  0x0e, // N_SECT local
+				Type:  0x0e,
 				Sect:  pclnTabSecIdx,
 				Value: pclnTabAddr + uint64(i*24),
 			}
 			entOff := i * 24
-			le.PutUint32(tabBytes[entOff+16:entOff+20], f.fnSize)
-			le.PutUint32(tabBytes[entOff+20:entOff+24], f.flags)
+			le.PutUint32(tabBytes[entOff+16:entOff+20], f.FnSize)
+			le.PutUint32(tabBytes[entOff+20:entOff+24], f.Flags)
 
-			// 64-bit UNSIGNED extern relocations (type=0 for both arm64 & x86_64).
 			rBase := i * 16
-			fnSym := remapSym(f.symIdx)
+			fnSym := remapSym(f.SymIdx)
 			le.PutUint32(tabRelocs[rBase+0:rBase+4], uint32(entOff))
 			le.PutUint32(tabRelocs[rBase+4:rBase+8], (fnSym&0x00ffffff)|(3<<25)|(1<<27))
 			le.PutUint32(tabRelocs[rBase+8:rBase+12], uint32(entOff+8))
@@ -372,19 +354,18 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		hdr.Flags |= machoFlagSubsectionsViaSyms
 	}
 
-	// Copy and remap LC_DYSYMTAB indirect symbol table if present.
 	var indirectSyms []byte
 	if hasDysym {
 		if dysymCmd.Nindirectsyms > 0 {
 			iStart := int(dysymCmd.Indirectsymoff)
 			iLen := int(dysymCmd.Nindirectsyms) * 4
 			if iStart+iLen > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: Mach-O indirect symtab exceeds file")
+				return nil, fmt.Errorf("objpcln: Mach-O indirect symtab exceeds file")
 			}
 			indirectSyms = slices.Clone(rawObj[iStart : iStart+iLen])
 			for io := 0; io+4 <= len(indirectSyms); io += 4 {
 				idx := le.Uint32(indirectSyms[io : io+4])
-				if idx < 0x40000000 { // exclude INDIRECT_SYMBOL_LOCAL / ABS
+				if idx < 0x40000000 {
 					le.PutUint32(indirectSyms[io:io+4], remapSym(idx))
 				}
 			}
@@ -394,9 +375,8 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		dysymCmd.Iundefsym += newSymCount
 	}
 
-	// Compute total load command size.
 	segCmdSz := uint32(72 + len(keptSecs)*80)
-	totalCmdSz := segCmdSz + uint32(24) // LC_SYMTAB
+	totalCmdSz := segCmdSz + 24
 	ncmds := uint32(2)
 	if hasDysym {
 		totalCmdSz += 80
@@ -409,7 +389,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	hdr.Ncmd = ncmds
 	hdr.Cmdsz = totalCmdSz
 
-	// Reserve space for header + load commands; lay out section data, relocs, linkedit, symtab, strtab.
 	var body bytes.Buffer
 	baseOff := 32 + int(totalCmdSz)
 
@@ -420,8 +399,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 			continue
 		}
 		align := 1 << min(keptSecs[i].Align, 12)
-		cur := baseOff + body.Len()
-		if rem := cur % align; rem != 0 {
+		if rem := (baseOff + body.Len()) % align; rem != 0 {
 			body.Write(make([]byte, align-rem))
 		}
 		keptSecs[i].Offset = uint32(baseOff + body.Len())
@@ -429,7 +407,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	}
 	segDataEnd := uint64(baseOff + body.Len())
 
-	// Section relocations (4-byte aligned).
 	for i := range keptSecs {
 		if len(keptRelocs[i]) == 0 {
 			keptSecs[i].Reloff = 0
@@ -444,24 +421,21 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		body.Write(keptRelocs[i])
 	}
 
-	// Linkedit payloads (LC_DATA_IN_CODE, LC_LINKER_OPTIMIZATION_HINT).
 	for i := range otherCmd {
 		oc := &otherCmd[i]
 		if oc.dataSz == 0 {
 			continue
 		}
 		if int(oc.dataOff+oc.dataSz) > len(rawObj) {
-			return nil, fmt.Errorf("pclntab: Mach-O linkedit cmd %#x exceeds file", oc.cmd)
+			return nil, fmt.Errorf("objpcln: Mach-O linkedit cmd %#x exceeds file", oc.cmd)
 		}
 		if rem := (baseOff + body.Len()) % 8; rem != 0 {
 			body.Write(make([]byte, 8-rem))
 		}
-		newOff := uint32(baseOff + body.Len())
-		le.PutUint32(oc.raw[8:12], newOff)
+		le.PutUint32(oc.raw[8:12], uint32(baseOff+body.Len()))
 		body.Write(rawObj[oc.dataOff : oc.dataOff+oc.dataSz])
 	}
 
-	// Symbol table (8-byte aligned).
 	if rem := (baseOff + body.Len()) % 8; rem != 0 {
 		body.Write(make([]byte, 8-rem))
 	}
@@ -473,7 +447,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	}
 	_ = binary.Write(&body, le, origSyms[insertAt:])
 
-	// Indirect symbol table (4-byte aligned).
 	if hasDysym && len(indirectSyms) > 0 {
 		if rem := (baseOff + body.Len()) % 4; rem != 0 {
 			body.Write(make([]byte, 4-rem))
@@ -482,7 +455,6 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 		body.Write(indirectSyms)
 	}
 
-	// String table (4-byte padded).
 	for len(strtab)%4 != 0 {
 		strtab = append(strtab, 0)
 	}
@@ -490,14 +462,12 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	symCmd.Strsize = uint32(len(strtab))
 	body.Write(strtab)
 
-	// Finalize LC_SEGMENT_64 header fields.
 	segHdr.Len = segCmdSz
 	segHdr.Nsect = uint32(len(keptSecs))
 	segHdr.Offset = segDataStart
 	segHdr.Filesz = segDataEnd - segDataStart
 	segHdr.Memsz = nextVM - segHdr.Addr
 
-	// Serialize header + load commands + body.
 	var out bytes.Buffer
 	out.Grow(baseOff + body.Len())
 	_ = binary.Write(&out, le, hdr.Magic)
@@ -507,8 +477,7 @@ func patchMachO64PCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) (
 	_ = binary.Write(&out, le, hdr.Ncmd)
 	_ = binary.Write(&out, le, hdr.Cmdsz)
 	_ = binary.Write(&out, le, hdr.Flags)
-	_ = binary.Write(&out, le, uint32(0)) // reserved
-
+	_ = binary.Write(&out, le, uint32(0))
 	_ = binary.Write(&out, le, segHdr)
 	for i := range keptSecs {
 		_ = binary.Write(&out, le, keptSecs[i])

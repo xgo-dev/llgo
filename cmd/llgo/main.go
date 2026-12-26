@@ -480,7 +480,7 @@ func runIR(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
-	cfg, err := fl.toBuildConfig(wd)
+	cfg, err := fl.toBuildConfigFor(wd, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

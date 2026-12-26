@@ -31,7 +31,7 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	} else {
 		direct = append(direct, "/OPT:REF", "/OPT:ICF")
 	}
-	if cfg.Strip || cfg.StripDebug {
+	if (cfg.Strip || cfg.StripDebug) && !cfg.PreserveDebug {
 		direct = append(direct, "/DEBUG:NONE")
 	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -116,7 +116,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 			args = append(args, "--no-entry")
 		}
 	}
-	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", false)
+	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", "", false)
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 	}
@@ -194,7 +194,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = append(args, "-T", script)
 	}
-	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), false)
+	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
 	if useClang {
 		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
 	} else if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {

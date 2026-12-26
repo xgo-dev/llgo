@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v45"
+	driverConfigRevision     = "llgo-driver-v46"
 	diskFrontendCacheVersion = 20
 )
 
@@ -327,8 +327,10 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 }
 
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
+	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
+	effDbg := !build.EffectiveOmitDWARF(spec, cfg.Mode, false, cfg.DebugInfo, ldSpec)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v4")
+	writeLenStr(h, "llgo-codegen-cfg-v5")
 	writeLenStr(h, driverConfigRevision)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -341,10 +343,12 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
 	writeLenStr(h, cfg.LLVMPGO)
+	writeLenStr(h, string(cfg.PCLNLoad))
 	h.Write([]byte{
 		byte(cfg.OptLevel),
 		byte(cfg.Mode),
-		boolByte(cfg.DebugInfo),
+		byte(cfg.PCLNMode),
+		boolByte(effDbg),
 		boolByte(cfg.Race),
 		boolByte(cfg.ASan),
 		boolByte(spec.IsBareMetal()),
@@ -630,6 +634,10 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 }
 
 func loadKeyManifestRefs(dc *DiskCache, manifestKey [32]byte, allowEmpty bool) ([]ArtifactRef, bool) {
+	return loadKeyManifestRefsWithPCLN(dc, manifestKey, allowEmpty, false)
+}
+
+func loadKeyManifestRefsWithPCLN(dc *DiskCache, manifestKey [32]byte, allowEmpty, needPCLN bool) ([]ArtifactRef, bool) {
 	ref, hit, err := dc.Get(manifestKey)
 	if err != nil || !hit {
 		return nil, false
@@ -656,8 +664,8 @@ func loadKeyManifestRefs(dc *DiskCache, manifestKey [32]byte, allowEmpty bool) (
 		}
 		var k [32]byte
 		copy(k[:], b)
-		sRef, sHit, sErr := dc.Get(k)
-		if sErr != nil || !sHit {
+		sRef, sHit := getCachedObjectRef(dc, k, needPCLN)
+		if !sHit {
 			return nil, false
 		}
 		refs[i] = sRef
@@ -722,23 +730,4 @@ func selectBackendArtifact(out *backend.CompileOutput, opts backend.Options) ([]
 		return nil, errors.New("backend emitted empty object bytes")
 	}
 	return out.Object, nil
-}
-
-func fileMatchesDigest(path string, wantDigest [32]byte, wantSize int64) bool {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != wantSize {
-		return false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return false
-	}
-	var got [32]byte
-	h.Sum(got[:0])
-	return got == wantDigest
 }

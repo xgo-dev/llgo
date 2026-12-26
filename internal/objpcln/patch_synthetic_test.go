@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -15,14 +15,14 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-func assertExtractedSynthPCLN(t *testing.T, format string, funcs []*pclnFuncRecord) {
+func assertExtractedSynthPCLN(t *testing.T, format string, funcs []*FuncRecord) {
 	t.Helper()
 	if len(funcs) != 2 {
 		t.Fatalf("%s: extracted %d funcs, want 2", format, len(funcs))
 	}
-	var caller, boxRun *pclnFuncRecord
+	var caller, boxRun *FuncRecord
 	for _, f := range funcs {
-		switch f.goName {
+		switch f.GoName {
 		case "example.com/objtest.Caller":
 			caller = f
 		case "example.com/objtest.(*Box).Run":
@@ -32,29 +32,29 @@ func assertExtractedSynthPCLN(t *testing.T, format string, funcs []*pclnFuncReco
 	if caller == nil || boxRun == nil {
 		t.Fatalf("%s: missing expected funcs: %+v", format, funcs)
 	}
-	if len(caller.lines) < 2 {
-		t.Fatalf("%s: Caller lines = %+v, want >= 2", format, caller.lines)
+	if len(caller.Lines) < 2 {
+		t.Fatalf("%s: Caller lines = %+v, want >= 2", format, caller.Lines)
 	}
-	if len(caller.inlRanges) != 3 {
-		t.Fatalf("%s: Caller inlRanges = %+v, want 3 (mid, leaf, direct)", format, caller.inlRanges)
+	if len(caller.InlRanges) != 3 {
+		t.Fatalf("%s: Caller inlRanges = %+v, want 3 (mid, leaf, direct)", format, caller.InlRanges)
 	}
 	var sawNested bool
-	for _, r := range caller.inlRanges {
-		if r.parentIdx >= 0 {
+	for _, r := range caller.InlRanges {
+		if r.ParentIdx >= 0 {
 			sawNested = true
 		}
 	}
 	if !sawNested {
-		t.Fatalf("%s: expected nested inline range with parentIdx >= 0: %+v", format, caller.inlRanges)
+		t.Fatalf("%s: expected nested inline range with ParentIdx >= 0: %+v", format, caller.InlRanges)
 	}
-	if len(boxRun.lines) != 1 || boxRun.lines[0].line != 80 {
-		t.Fatalf("%s: Box.Run lines = %+v, want line 80", format, boxRun.lines)
+	if len(boxRun.Lines) != 1 || boxRun.Lines[0].Line != 80 {
+		t.Fatalf("%s: Box.Run lines = %+v, want line 80", format, boxRun.Lines)
 	}
-	if format == "elf" && boxRun.elfGroup == "" {
-		t.Fatalf("elf: expected COMDAT elfGroup on Box.Run")
+	if format == "elf" && boxRun.ELFGroup == "" {
+		t.Fatalf("elf: expected COMDAT ELFGroup on Box.Run")
 	}
-	if strings.HasPrefix(format, "coff") && !boxRun.isCOMDAT {
-		t.Fatalf("%s: expected isCOMDAT=true on Box.Run", format)
+	if strings.HasPrefix(format, "coff") && !boxRun.IsCOMDAT {
+		t.Fatalf("%s: expected IsCOMDAT=true on Box.Run", format)
 	}
 }
 
@@ -158,20 +158,20 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve darwin/arm64: %v", err)
 	}
-	machoRT, _ := resolveTarget(machoSpec, 8)
+	machoFmt, machoPtr := FormatFromTarget(machoSpec, 8)
 	machoPath := filepath.Join(tmp, "synth.macho.o")
 	writeSyntheticMachO(t, machoPath)
 	machoCGU := buildSynthObjTestCGU(machoSpec)
-	funcs, err := extractPCLNFromObject(machoPath, machoRT, machoCGU)
+	funcs, err := ExtractFromObject(machoPath, machoFmt, machoPtr, machoCGU)
 	if err != nil {
-		t.Fatalf("extractPCLNFromObject(macho): %v", err)
+		t.Fatalf("ExtractFromObject(macho): %v", err)
 	}
 	assertExtractedSynthPCLN(t, "macho", funcs)
 	machoRaw, _ := os.ReadFile(machoPath)
 	for _, strip := range []bool{true, false} {
-		patched, perr := patchObjectWithPCLN(machoRaw, machoRT, machoCGU, strip)
+		patched, perr := PatchObject(machoRaw, machoFmt, machoPtr, machoCGU, strip, true)
 		if perr != nil {
-			t.Fatalf("patchObjectWithPCLN(macho strip=%v): %v", strip, perr)
+			t.Fatalf("PatchObject(macho strip=%v): %v", strip, perr)
 		}
 		assertPatchedMachO(t, patched, strip)
 	}
@@ -181,20 +181,20 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve linux/amd64: %v", err)
 	}
-	elfRT, _ := resolveTarget(elfSpec, 8)
+	elfFmt, elfPtr := FormatFromTarget(elfSpec, 8)
 	elfPath := filepath.Join(tmp, "synth.elf.o")
 	writeSyntheticELF64(t, elfPath)
 	elfCGU := buildSynthObjTestCGU(elfSpec)
-	funcs, err = extractPCLNFromObject(elfPath, elfRT, elfCGU)
+	funcs, err = ExtractFromObject(elfPath, elfFmt, elfPtr, elfCGU)
 	if err != nil {
-		t.Fatalf("extractPCLNFromObject(elf): %v", err)
+		t.Fatalf("ExtractFromObject(elf): %v", err)
 	}
 	assertExtractedSynthPCLN(t, "elf", funcs)
 	elfRaw, _ := os.ReadFile(elfPath)
 	for _, strip := range []bool{true, false} {
-		patched, perr := patchObjectWithPCLN(elfRaw, elfRT, elfCGU, strip)
+		patched, perr := PatchObject(elfRaw, elfFmt, elfPtr, elfCGU, strip, true)
 		if perr != nil {
-			t.Fatalf("patchObjectWithPCLN(elf strip=%v): %v", strip, perr)
+			t.Fatalf("PatchObject(elf strip=%v): %v", strip, perr)
 		}
 		assertPatchedELF(t, patched, strip)
 	}
@@ -211,20 +211,20 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve windows/%s: %v", tc.goarch, err)
 		}
-		winRT, _ := resolveTarget(winSpec, 8)
+		winFmt, winPtr := FormatFromTarget(winSpec, 8)
 		coffPath := filepath.Join(tmp, "synth.coff."+tc.goarch+".o")
 		writeSyntheticCOFF(t, coffPath, tc.machine)
 		winCGU := buildSynthObjTestCGU(winSpec)
-		funcs, err = extractPCLNFromObject(coffPath, winRT, winCGU)
+		funcs, err = ExtractFromObject(coffPath, winFmt, winPtr, winCGU)
 		if err != nil {
-			t.Fatalf("extractPCLNFromObject(coff/%s): %v", tc.goarch, err)
+			t.Fatalf("ExtractFromObject(coff/%s): %v", tc.goarch, err)
 		}
 		assertExtractedSynthPCLN(t, "coff_"+tc.goarch, funcs)
 		coffRaw, _ := os.ReadFile(coffPath)
 		for _, strip := range []bool{true, false} {
-			patched, perr := patchObjectWithPCLN(coffRaw, winRT, winCGU, strip)
+			patched, perr := PatchObject(coffRaw, winFmt, winPtr, winCGU, strip, true)
 			if perr != nil {
-				t.Fatalf("patchObjectWithPCLN(coff/%s strip=%v): %v", tc.goarch, strip, perr)
+				t.Fatalf("PatchObject(coff/%s strip=%v): %v", tc.goarch, strip, perr)
 			}
 			assertPatchedCOFF(t, "coff_"+tc.goarch, patched, strip)
 		}
@@ -232,28 +232,28 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 
 	// Error / empty branches.
 	emptyCGU := lir.NewCGU("empty", 8)
-	if recs, err := extractPCLNFromObject(elfPath, elfRT, emptyCGU); err != nil || len(recs) != 0 {
+	if recs, err := ExtractFromObject(elfPath, elfFmt, elfPtr, emptyCGU); err != nil || len(recs) != 0 {
 		t.Fatalf("empty CGU = (%v, %v), want nil", recs, err)
 	}
-	if _, err := extractPCLNFromObject(filepath.Join(tmp, "missing.o"), elfRT, elfCGU); err == nil {
+	if _, err := ExtractFromObject(filepath.Join(tmp, "missing.o"), elfFmt, elfPtr, elfCGU); err == nil {
 		t.Fatal("expected error for missing object file")
 	}
-	if _, err := extractPCLNMachOBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
+	if _, err := extractMachOBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
 		t.Fatal("expected error for invalid Mach-O bytes")
 	}
-	if _, err := extractPCLNELFBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
+	if _, err := extractELFBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
 		t.Fatal("expected error for invalid ELF bytes")
 	}
-	if _, err := extractPCLNCOFFBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
+	if _, err := extractCOFFBytes([]byte("bad"), map[string]cguFuncMeta{"a": {}}); err == nil {
 		t.Fatal("expected error for invalid COFF bytes")
 	}
-	if _, err := patchMachO64PCLN([]byte("bad"), nil, true); err == nil {
+	if _, err := PatchMachO64([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for truncated Mach-O patch")
 	}
-	if _, err := patchELFPCLN([]byte("bad"), nil, true, true); err == nil {
+	if _, err := PatchELF([]byte("bad"), nil, true, true); err == nil {
 		t.Fatal("expected error for invalid ELF patch")
 	}
-	if _, err := patchCOFFPCLN([]byte("bad"), nil, true); err == nil {
+	if _, err := PatchCOFF([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for truncated COFF patch")
 	}
 }
@@ -354,10 +354,10 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt386, _ := resolveTarget(spec386, 4)
-	patched, err := patchObjectWithPCLN(raw, rt386, buildSynthObjTestCGU(spec386), true)
+	elfFmt, elfPtr := FormatFromTarget(spec386, 4)
+	patched, err := PatchObject(raw, elfFmt, elfPtr, buildSynthObjTestCGU(spec386), true, true)
 	if err != nil {
-		t.Fatalf("patchObjectWithPCLN(elf32): %v", err)
+		t.Fatalf("PatchObject(elf32): %v", err)
 	}
 	ef, err := elf.NewFile(bytes.NewReader(patched))
 	if err != nil {

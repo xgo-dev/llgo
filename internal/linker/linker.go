@@ -108,7 +108,9 @@ type Config struct {
 	LinkerScript          string
 	Strip                 bool
 	StripDebug            bool
-	FastLink              bool // Dev incremental link mode: skip expensive ICF passes
+	PreserveDebug         bool   // Explicit -w=false: preserve DWARF even when Strip (-s) is set
+	MapFile               string // Optional linker map output path (e.g. Darwin -map); excluded from cache key
+	FastLink              bool   // Dev incremental link mode: skip expensive ICF passes
 	Race                  bool
 	ASan                  bool
 	PGOProfile            string
@@ -435,23 +437,31 @@ func canonicalizeArgs(plan *Plan, args []string) []string {
 	out := slices.Clone(args)
 	if plan.outputArgPos > 0 && plan.outputArgPos <= len(out) {
 		out[plan.outputArgPos-1] = plan.outputArgPrefix + "\x00output"
-		return out
-	}
-	if isArchiverTool(plan.Tool) {
+	} else if isArchiverTool(plan.Tool) {
 		for i := range len(out) - 1 {
 			if out[i] == "rcs" {
 				out[i+1] = "\x00output"
-				return out
+				break
 			}
 		}
-		return out
+	} else {
+		for i := 0; i < len(out); i++ {
+			if out[i] == "-o" && i+1 < len(out) {
+				out[i+1] = "\x00output"
+				i++
+			} else if len(out[i]) >= 5 && strings.EqualFold(out[i][:5], "/OUT:") {
+				out[i] = "/OUT:\x00output"
+			}
+		}
 	}
+	// Canonicalize transient linker map output paths so different staging dirs
+	// share identical ConfigDigest values.
 	for i := 0; i < len(out); i++ {
-		if out[i] == "-o" && i+1 < len(out) {
-			out[i+1] = "\x00output"
+		if out[i] == "-map" && i+1 < len(out) {
+			out[i+1] = "\x00map"
 			i++
-		} else if len(out[i]) >= 5 && strings.EqualFold(out[i][:5], "/OUT:") {
-			out[i] = "/OUT:\x00output"
+		} else if strings.HasPrefix(out[i], "-Wl,-map,") {
+			out[i] = "-Wl,-map,\x00map"
 		}
 	}
 	return out
