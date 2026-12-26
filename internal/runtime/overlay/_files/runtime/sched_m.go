@@ -346,7 +346,7 @@ func rtExitIdleM(mp *mState) {
 		}
 		seq := rtAtomicLoad32(&gcSTWSeq)
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			gcSTWWait(seq)
 		}
 	}
 }
@@ -378,6 +378,14 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 	pp := (*pState)(mp.p)
 	pp.schedTick++
+	if (pp.schedTick & 63) == 0 {
+		if rtTimerCount() > 0 {
+			rtTimersPoll(osNanotime())
+		}
+		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			netpollPoll(0)
+		}
+	}
 	if (pp.schedTick % 61) == 0 {
 		if gp := globRunqPop(pp, 1); gp != nil {
 			return gp
@@ -392,15 +400,12 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 	if pollSys {
 		if rtTimerCount() > 0 {
 			rtTimersPoll(osNanotime())
-			if gp := pRunqGet(pp); gp != nil {
-				return gp
-			}
 		}
 		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 			netpollPoll(0)
-			if gp := pRunqGet(pp); gp != nil {
-				return gp
-			}
+		}
+		if gp := pRunqGet(pp); gp != nil {
+			return gp
 		}
 	}
 	if gp := rtStealWork(mp, stealRunNext); gp != nil {
@@ -497,19 +502,14 @@ func rtWorkerLoop(mp *mState) {
 				if (spin & 15) == 15 {
 					if rtTimerCount() > 0 {
 						rtTimersPoll(osNanotime())
-						if gp = pRunqGet((*pState)(mp.p)); gp != nil {
-							rtStopSpinning(mp, true)
-							rtStepG(gp)
-							break
-						}
 					}
 					if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 						netpollPoll(0)
-						if gp = pRunqGet((*pState)(mp.p)); gp != nil {
-							rtStopSpinning(mp, true)
-							rtStepG(gp)
-							break
-						}
+					}
+					if gp = pRunqGet((*pState)(mp.p)); gp != nil {
+						rtStopSpinning(mp, true)
+						rtStepG(gp)
+						break
 					}
 					if gp = rtStealWorkHysteresis(mp, spin == 47, &seenP, &seenG, &seenGen); gp != nil {
 						rtStopSpinning(mp, true)

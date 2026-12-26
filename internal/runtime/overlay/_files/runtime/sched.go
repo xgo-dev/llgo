@@ -462,7 +462,7 @@ func exitsyscall() {
 		}
 		seq := rtAtomicLoad32(&gcSTWSeq)
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			osFutexWait(&gcSTWSeq, seq, 1_000_000)
+			gcSTWWait(seq)
 		}
 	}
 }
