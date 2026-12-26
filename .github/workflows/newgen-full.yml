@@ -146,7 +146,8 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
             GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
             OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
@@ -325,7 +326,8 @@ jobs:
           (
             cd "$TMP_DIR/smoke"
             "$TMP_DIR/llgo2" tool compile main.go
-            GOWORK=off "$TMP_DIR/llgo2" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo2" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke2.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke2.ll"
             GOWORK=off "$TMP_DIR/llgo2" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
             OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-selfhost-ok" ]]

@@ -133,7 +133,8 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
             GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
             OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-ci-ok" ]]
@@ -224,7 +225,8 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . | grep -q '@"main.main"'
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
             GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
             OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-macos-ok" ]]
@@ -508,11 +510,11 @@ jobs:
           EOF
           (
             cd "$TMP_DIR/smoke"
-            IR_TEXT="$(GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$LLGO_CACHE" .)"
-            printf '%s\n' "$IR_TEXT" | grep -q '@"main.main"'
-            printf '%s\n' "$IR_TEXT" | grep -q '@strlen('
-            printf '%s\n' "$IR_TEXT" | grep -q '@GetCurrentProcessId('
-            printf '%s\n' "$IR_TEXT" | grep -q '@QueryPerformanceFrequency('
+            GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
+            grep -q '@strlen(' "$TMP_DIR/smoke.ll"
+            grep -q '@GetCurrentProcessId(' "$TMP_DIR/smoke.ll"
+            grep -q '@QueryPerformanceFrequency(' "$TMP_DIR/smoke.ll"
             GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke.exe" .
             OUT="$("$TMP_DIR/smoke.exe" 2>&1)"
             OUT="${OUT%$'\r'}"
