@@ -309,6 +309,7 @@ func classifyPCLNFlags(cguID, sym string) uint32 {
 		"runtime.panicunsafestringnilptr",
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
+		"runtime.ehRaisePanicVal",
 		"__llgo_rt_capture_panic_stack",
 		"runtime.rtCapturePanicStack":
 		return pclnFlagSkip

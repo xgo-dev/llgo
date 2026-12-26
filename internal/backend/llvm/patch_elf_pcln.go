@@ -36,10 +36,14 @@ func isStrippableELFDebugSection(name string) bool {
 }
 
 // patchELFPCLN mutates a 32-bit or 64-bit ELF relocatable object in memory:
-// optionally strips .debug_* sections (keeping .debug_frame unwind CFI), and
-// appends per-function dead-strippable .rodata.llgo_pcln.<i>, llgo_pcln
-// (SHF_LINK_ORDER), and relocation sections (preserving SHT_GROUP COMDATs).
-func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]byte, error) {
+// optionally strips .debug_* sections (keeping .debug_frame unwind CFI),
+// compacts dropped-section symbols out of .symtab and SHT_SYMTAB_SHNDX while
+// remapping kept relocations and SHT_GROUP references, allocates a dedicated
+// .shstrtab if e_shstrndx shared .strtab, and appends per-function
+// dead-strippable .rodata.llgo_pcln.<i>, llgo_pcln (SHF_LINK_ORDER, plus
+// SHF_WRITE when writablePCLN is true for PIE/PIC absolute pointer relocs),
+// and relocation sections (preserving SHT_GROUP COMDATs).
+func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePCLN bool) ([]byte, error) {
 	ef, err := elf.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
 		return nil, fmt.Errorf("pclntab: parse ELF for patch: %w", err)
@@ -202,25 +206,35 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 		return nil, fmt.Errorf("pclntab: misaligned ELF symtab size %d", len(symData))
 	}
 	origSymCount := len(symData) / symEntSz
+	if origSymCount < 1 {
+		return nil, fmt.Errorf("pclntab: empty ELF SHT_SYMTAB")
+	}
 	insertAt := int(newSecs[newSymtabIdx].info)
 	if insertAt < 1 || insertAt > origSymCount {
 		insertAt = origSymCount
 	}
 
-	// Load optional existing SHT_SYMTAB_SHNDX table.
-	var shndxTable []uint32
+	// Load optional existing SHT_SYMTAB_SHNDX table (raw original section indices).
+	var origShndx []uint32
 	if newShndxIdx >= 0 {
 		rawShndx := newSecs[newShndxIdx].data
-		shndxTable = make([]uint32, origSymCount)
+		origShndx = make([]uint32, origSymCount)
 		for i := 0; i < origSymCount && i*4+4 <= len(rawShndx); i++ {
-			v := int(bo.Uint32(rawShndx[i*4 : i*4+4]))
-			if v > 0 && v < len(secMap) {
-				shndxTable[i] = uint32(secMap[v])
-			}
+			origShndx[i] = bo.Uint32(rawShndx[i*4 : i*4+4])
 		}
 	}
 
-	// Remap st_shndx in existing .symtab entries.
+	// Filter out symbols defined in stripped sections (e.g. local STT_SECTION and
+	// debug-label symbols pointing at dropped .debug_* sections). Leaving them
+	// with st_shndx=SHN_UNDEF causes GNU ld to reject the object with
+	// "corrupt symbol table".
+	keepSym := make([]bool, origSymCount)
+	keepSym[0] = true // STN_UNDEF
+	keptShndx := make([]uint32, origSymCount)
+	keptLocalCount := 1
+	droppedCount := 0
+	shndxDirty := false
+	hasExtendedKeptSym := false
 	for i := 1; i < origSymCount; i++ {
 		off := i * symEntSz
 		shndxOff := off + 14
@@ -228,8 +242,37 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 			shndxOff = off + 6
 		}
 		shndx := bo.Uint16(symData[shndxOff : shndxOff+2])
-		if shndx > 0 && shndx < uint16(elf.SHN_LORESERVE) && int(shndx) < len(secMap) {
-			bo.PutUint16(symData[shndxOff:shndxOff+2], uint16(secMap[shndx]))
+		origSec := -1
+		if shndx < uint16(elf.SHN_LORESERVE) {
+			origSec = int(shndx)
+		} else if shndx == uint16(elf.SHN_XINDEX) && i < len(origShndx) {
+			origSec = int(origShndx[i])
+		}
+		if origSec > 0 && origSec < len(drop) && drop[origSec] {
+			droppedCount++
+			continue
+		}
+		keepSym[i] = true
+		if i < insertAt {
+			keptLocalCount++
+		}
+		if origSec > 0 && origSec < len(secMap) {
+			mapped := secMap[origSec]
+			keptShndx[i] = uint32(mapped)
+			if mapped != origSec {
+				shndxDirty = true
+			}
+			if mapped >= int(elf.SHN_LORESERVE) {
+				hasExtendedKeptSym = true
+				shndxDirty = true
+				bo.PutUint16(symData[shndxOff:shndxOff+2], uint16(elf.SHN_XINDEX))
+			} else {
+				bo.PutUint16(symData[shndxOff:shndxOff+2], uint16(mapped))
+			}
+		} else if shndx == uint16(elf.SHN_XINDEX) && i < len(origShndx) {
+			keptShndx[i] = origShndx[i]
+		} else if shndx < uint16(elf.SHN_LORESERVE) {
+			keptShndx[i] = uint32(shndx)
 		}
 	}
 
@@ -251,19 +294,45 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 	})
 
 	newLocalCount := uint32(len(sortedFuncs))
-	remapSym := func(idx uint32) uint32 {
-		if int(idx) >= insertAt {
-			return idx + newLocalCount
+	symMap := make([]uint32, origSymCount)
+	nextLocal := uint32(1)
+	nextGlobal := uint32(keptLocalCount) + newLocalCount
+	for i := 1; i < origSymCount; i++ {
+		if !keepSym[i] {
+			continue
 		}
-		return idx
+		if i < insertAt {
+			symMap[i] = nextLocal
+			nextLocal++
+		} else {
+			symMap[i] = nextGlobal
+			nextGlobal++
+		}
+	}
+	remapSym := func(idx uint32) (uint32, error) {
+		if idx == 0 {
+			return 0, nil
+		}
+		if int(idx) >= len(symMap) {
+			return 0, fmt.Errorf("pclntab: ELF symbol index %d out of range [0,%d)", idx, len(symMap))
+		}
+		mapped := symMap[idx]
+		if mapped == 0 {
+			return 0, fmt.Errorf("pclntab: kept ELF reference targets dropped symbol %d", idx)
+		}
+		return mapped, nil
 	}
 
 	// Remap symbol indices in kept .rela.*/.rel.* sections and SHT_GROUP.Info.
-	if newLocalCount > 0 {
+	if droppedCount > 0 || newLocalCount > 0 {
 		for i := 1; i < len(newSecs); i++ {
 			se := &newSecs[i]
 			if se.typ == elf.SHT_GROUP {
-				se.info = remapSym(se.info)
+				remapped, rerr := remapSym(se.info)
+				if rerr != nil {
+					return nil, fmt.Errorf("pclntab: remap SHT_GROUP %q signature: %w", se.name, rerr)
+				}
+				se.info = remapped
 				continue
 			}
 			if se.typ != elf.SHT_RELA && se.typ != elf.SHT_REL {
@@ -272,28 +341,16 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 			if se.link != uint32(newSymtabIdx) && oldSymtabIdx >= 0 {
 				continue
 			}
-			remapELFRelocSyms(is64, bo, se.typ == elf.SHT_RELA, se.data, remapSym)
+			if rerr := remapELFRelocSyms(is64, bo, se.typ == elf.SHT_RELA, se.data, remapSym); rerr != nil {
+				return nil, fmt.Errorf("pclntab: remap relocations in %q: %w", se.name, rerr)
+			}
 		}
 	}
 
 	// Append new per-function .rodata.llgo_pcln.<i>, llgo_pcln, and relocation sections.
 	newSymBytes := make([]byte, int(newLocalCount)*symEntSz)
 	var newShndxEntries []uint32
-	needExtendedShndx := newShndxIdx >= 0 || len(newSecs)+len(sortedFuncs)*3 >= int(elf.SHN_LORESERVE)
-	if needExtendedShndx && len(shndxTable) == 0 {
-		shndxTable = make([]uint32, origSymCount)
-		for i := 1; i < origSymCount; i++ {
-			off := i * symEntSz
-			shndxOff := off + 14
-			if is64 {
-				shndxOff = off + 6
-			}
-			shndx := bo.Uint16(symData[shndxOff : shndxOff+2])
-			if shndx < uint16(elf.SHN_LORESERVE) {
-				shndxTable[i] = uint32(shndx)
-			}
-		}
-	}
+	needExtendedShndx := newShndxIdx >= 0 || hasExtendedKeptSym || len(newSecs)+len(sortedFuncs)*3 >= int(elf.SHN_LORESERVE)
 	if needExtendedShndx {
 		newShndxEntries = make([]uint32, len(sortedFuncs))
 	}
@@ -353,15 +410,20 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 			newSymBytes[symOff+12] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
 			bo.PutUint16(newSymBytes[symOff+14:symOff+16], shndxVal)
 		}
-		paySymIdx := uint32(insertAt + i)
+		paySymIdx := uint32(keptLocalCount + i)
 
-		// 2. Entry section llgo_pcln (SHF_LINK_ORDER -> function text section).
+		// 2. Entry section llgo_pcln (SHF_LINK_ORDER -> function text section for
+		// --gc-sections dead stripping; SHF_WRITE when writablePCLN is enabled for
+		// PIE/PIC absolute pointer relocs).
 		entSize := int(ptrSize*2 + 8)
 		entData := make([]byte, entSize)
 		bo.PutUint32(entData[ptrSize*2:ptrSize*2+4], f.fnSize)
 		bo.PutUint32(entData[ptrSize*2+4:ptrSize*2+8], f.flags)
 		pclnIdx := len(newSecs)
 		pclnFlags := elf.SHF_ALLOC | grpFlag
+		if writablePCLN {
+			pclnFlags |= elf.SHF_WRITE
+		}
 		if funcSecNew > 0 {
 			pclnFlags |= elfSHFLinkOrder
 		}
@@ -375,8 +437,12 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 		})
 
 		// 3. Relocation section for llgo_pcln (2 entries: fnAddr, payloadPtr).
+		fnSymIdx, rerr := remapSym(f.symIdx)
+		if rerr != nil {
+			return nil, fmt.Errorf("pclntab: remap llgo_pcln func %q: %w", f.goName, rerr)
+		}
 		relData := make([]byte, int(relEntSz)*2)
-		writeELFReloc(is64, bo, useRela, relData[0:relEntSz], 0, remapSym(f.symIdx), absRType)
+		writeELFReloc(is64, bo, useRela, relData[0:relEntSz], 0, fnSymIdx, absRType)
 		writeELFReloc(is64, bo, useRela, relData[relEntSz:relEntSz*2], ptrSize, paySymIdx, absRType)
 		relIdx := len(newSecs)
 		newSecs = append(newSecs, secEntry{
@@ -399,41 +465,72 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 		}
 	}
 
-	// Splice new local symbols into .symtab (and SHT_SYMTAB_SHNDX if needed).
-	if newLocalCount > 0 {
-		splitByte := insertAt * symEntSz
-		merged := make([]byte, 0, len(symData)+len(newSymBytes))
-		merged = append(merged, symData[:splitByte]...)
-		merged = append(merged, newSymBytes...)
-		merged = append(merged, symData[splitByte:]...)
-		newSecs[newSymtabIdx].data = merged
-		newSecs[newSymtabIdx].info = uint32(insertAt) + newLocalCount
-
+	// Compact dropped-section symbols and splice new local symbols into .symtab
+	// (and rebuild SHT_SYMTAB_SHNDX whenever symbol count or section indices changed).
+	var finalShndx []uint32
+	if droppedCount > 0 || newLocalCount > 0 {
+		totalSyms := origSymCount - droppedCount + int(newLocalCount)
+		merged := make([]byte, 0, totalSyms*symEntSz)
 		if needExtendedShndx {
-			mergedShndx := make([]uint32, 0, origSymCount+int(newLocalCount))
-			mergedShndx = append(mergedShndx, shndxTable[:insertAt]...)
-			mergedShndx = append(mergedShndx, newShndxEntries...)
-			mergedShndx = append(mergedShndx, shndxTable[insertAt:]...)
-			shndxBuf := make([]byte, len(mergedShndx)*4)
-			for i, v := range mergedShndx {
-				bo.PutUint32(shndxBuf[i*4:i*4+4], v)
+			finalShndx = make([]uint32, 0, totalSyms)
+		}
+		appendKept := func(idx int) {
+			off := idx * symEntSz
+			merged = append(merged, symData[off:off+symEntSz]...)
+			if needExtendedShndx {
+				finalShndx = append(finalShndx, keptShndx[idx])
 			}
-			if newShndxIdx >= 0 {
-				newSecs[newShndxIdx].data = shndxBuf
-			} else {
-				newSecs = append(newSecs, secEntry{
-					name:      ".symtab_shndx",
-					typ:       elf.SHT_SYMTAB_SHNDX,
-					link:      uint32(newSymtabIdx),
-					addralign: 4,
-					entsize:   4,
-					data:      shndxBuf,
-				})
+		}
+		appendKept(0) // STN_UNDEF
+		for i := 1; i < insertAt; i++ {
+			if keepSym[i] {
+				appendKept(i)
 			}
+		}
+		merged = append(merged, newSymBytes...)
+		if needExtendedShndx {
+			finalShndx = append(finalShndx, newShndxEntries...)
+		}
+		for i := insertAt; i < origSymCount; i++ {
+			if keepSym[i] {
+				appendKept(i)
+			}
+		}
+		newSecs[newSymtabIdx].data = merged
+		newSecs[newSymtabIdx].info = uint32(keptLocalCount) + newLocalCount
+	} else if needExtendedShndx && shndxDirty {
+		finalShndx = keptShndx
+	}
+	if len(finalShndx) > 0 {
+		shndxBuf := make([]byte, len(finalShndx)*4)
+		for i, v := range finalShndx {
+			bo.PutUint32(shndxBuf[i*4:i*4+4], v)
+		}
+		if newShndxIdx >= 0 {
+			newSecs[newShndxIdx].data = shndxBuf
+		} else {
+			newSecs = append(newSecs, secEntry{
+				name:      ".symtab_shndx",
+				typ:       elf.SHT_SYMTAB_SHNDX,
+				link:      uint32(newSymtabIdx),
+				addralign: 4,
+				entsize:   4,
+				data:      shndxBuf,
+			})
 		}
 	}
 
 	// Rebuild .shstrtab with all section names.
+	// Clang/LLVM often shares .strtab as both SHT_SYMTAB.sh_link and e_shstrndx;
+	// never overwrite .strtab when shared, or symbol st_name offsets are destroyed.
+	if newShstrIdx == int(newSecs[newSymtabIdx].link) {
+		newShstrIdx = len(newSecs)
+		newSecs = append(newSecs, secEntry{
+			name:      ".shstrtab",
+			typ:       elf.SHT_STRTAB,
+			addralign: 1,
+		})
+	}
 	var shstr bytes.Buffer
 	shstr.WriteByte(0)
 	nameOffs := make([]uint32, len(newSecs))
@@ -556,7 +653,7 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]by
 	return raw, nil
 }
 
-func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte, remap func(uint32) uint32) {
+func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte, remap func(uint32) (uint32, error)) error {
 	entSz := 8
 	if is64 {
 		if isRela {
@@ -570,14 +667,21 @@ func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte,
 	for off := 0; off+entSz <= len(data); off += entSz {
 		if is64 {
 			info := bo.Uint64(data[off+8 : off+16])
-			sym := remap(uint32(info >> 32))
+			sym, err := remap(uint32(info >> 32))
+			if err != nil {
+				return err
+			}
 			bo.PutUint64(data[off+8:off+16], (uint64(sym)<<32)|(info&0xffffffff))
 		} else {
 			info := bo.Uint32(data[off+4 : off+8])
-			sym := remap(info >> 8)
+			sym, err := remap(info >> 8)
+			if err != nil {
+				return err
+			}
 			bo.PutUint32(data[off+4:off+8], (sym<<8)|(info&0xff))
 		}
 	}
+	return nil
 }
 
 func writeELFReloc(is64 bool, bo binary.ByteOrder, isRela bool, dst []byte, rOff uint64, symIdx, rType uint32) {
