@@ -19,22 +19,24 @@ const (
 	rtMaxAlloc = (uintptr(1) << (31 + 17*rtIs64Bit)) - (1 - rtIs64Bit)
 )
 
-// rtDivMod10U64 computes (u/10, u%10) using only shifts, additions, and
-// subtractions so 32-bit freestanding bare-metal targets never reference
-// compiler-rt 64-bit division helpers (__aeabi_uldivmod / __udivdi3).
+// rtDivMod10U64 computes (u/10, u%10) via bit-by-bit restoring shift-subtract
+// using only constant-1-bit shifts, additions, and subtractions so 32-bit
+// freestanding bare-metal targets (Cortex-M0/M4F, RV32I) never reference
+// compiler-rt helpers (__aeabi_lmul, __aeabi_uldivmod, __aeabi_llsr/llsl,
+// __udivdi3, __mulsi3).
 func rtDivMod10U64(u uint64) (uint64, uint64) {
-	q := (u >> 1) + (u >> 2)
-	q += q >> 4
-	q += q >> 8
-	q += q >> 16
-	q += q >> 32
-	q >>= 3
-	r := u - (((q << 2) + q) << 1)
-	for r >= 10 {
-		q++
-		r -= 10
+	var q uint64
+	var r uint32
+	for i := 0; i < 64; i++ {
+		r = (r << 1) | uint32(u>>63)
+		u <<= 1
+		q <<= 1
+		if r >= 10 {
+			r -= 10
+			q |= 1
+		}
 	}
-	return q, r
+	return q, uint64(r)
 }
 
 func rtFormatUint64(u uint64) string {
