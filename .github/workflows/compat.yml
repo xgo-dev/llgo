@@ -226,12 +226,27 @@ jobs:
         run: |
           set -euo pipefail
           go test -count=1 ./target/...
-          go test -count=1 -v -run '^TestE2E_Embedded' ./internal/dag
 
-          # Run Wasm E2E tests automatically once present in internal/dag.
-          WASM_TESTS="$(go test -list '^TestE2E_Wasm' ./internal/dag)"
-          if grep -q '^TestE2E_Wasm' <<< "$WASM_TESTS"; then
-            go test -count=1 -v -run '^TestE2E_Wasm' ./internal/dag
+          # Run embedded and Wasm E2E tests across both root (internal/dag) and
+          # test module (test/e2e), checking each package with -list first so
+          # empty matches do not warn or fail.
+          PATTERN='^TestE2E_(Embedded|Wasm)'
+          RAN_EMBEDDED_WASM=0
+          run_matching_tests() {
+            local mod_dir="$1"
+            local pkg="$2"
+            local matched
+            matched="$(cd "$mod_dir" && GOWORK=off go test -list "$PATTERN" "$pkg")"
+            if grep -Eq "$PATTERN" <<< "$matched"; then
+              RAN_EMBEDDED_WASM=1
+              (cd "$mod_dir" && GOWORK=off go test -count=1 -v -run "$PATTERN" "$pkg")
+            fi
+          }
+          run_matching_tests . ./internal/dag
+          run_matching_tests test ./e2e
+          if [[ "$RAN_EMBEDDED_WASM" -eq 0 ]]; then
+            echo "FAIL: no tests matched ${PATTERN} in ./internal/dag or ./test/e2e" >&2
+            exit 1
           fi
 
           TMP_DIR="$(mktemp -d)"

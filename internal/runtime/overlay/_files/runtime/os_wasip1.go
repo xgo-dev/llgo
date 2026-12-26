@@ -118,3 +118,20 @@ func osSupportsThreads() bool { return false }
 
 //go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }
+
+//go:linkname wasiMulti3 C.__multi3
+//llgointernal:weak
+//go:nosplit
+func wasiMulti3(out *[2]uint64, aLo, aHi, bLo, bHi uint64) {
+	a0 := aLo & 0xffffffff
+	a1 := aLo >> 32
+	b0 := bLo & 0xffffffff
+	b1 := bLo >> 32
+	p00 := a0 * b0
+	p01 := a0 * b1
+	p10 := a1 * b0
+	p11 := a1 * b1
+	mid := (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+	out[0] = (p00 & 0xffffffff) | (mid << 32)
+	out[1] = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + aLo*bHi + aHi*bLo
+}

@@ -1,17 +1,17 @@
 package goir
 
 import (
-	"encoding/binary"
 	"errors"
 	"slices"
 
+	"github.com/xgo-dev/llgo/internal/bincodec"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 4}
 
 // EncodeExportedBodies encodes a compact, self-contained binary snapshot of
-// pkg's cross-package Stage 4 surface: full SSA bodies for symbols in
+// pkg's cross-package optimization surface: full SSA bodies for symbols in
 // inlineSyms (typically RawSummary InlineCandidate functions) plus
 // signature-only declarations for all other defined functions in pkg so
 // cross-package inlining and devirtualization can resolve callees without
@@ -147,152 +147,130 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		}
 	}
 
-	buf := make([]byte, 0, 4096)
-	putUvar := func(v uint64) { buf = binary.AppendUvarint(buf, v) }
-	putVar := func(v int64) { buf = binary.AppendVarint(buf, v) }
-	putStr := func(s string) {
-		putUvar(uint64(len(s)))
-		buf = append(buf, s...)
-	}
-
-	buf = append(buf, exportIRMagic[:]...)
-	putStr(pkg.pkgPath)
+	enc := bincodec.NewEncoder(4096)
+	enc.WriteRaw(exportIRMagic[:])
+	enc.WriteString(pkg.pkgPath)
 	ws, as := pkg.layoutWidths()
-	buf = append(buf, byte(ws), byte(as))
+	enc.WriteUint8(byte(ws))
+	enc.WriteUint8(byte(as))
 
 	// Types table (1..len(typeQueue)).
-	putUvar(uint64(len(typeQueue)))
+	enc.WriteUvarint(uint64(len(typeQueue)))
 	for _, oldID := range typeQueue {
 		tr := &pkg.types[oldID]
-		buf = append(buf, byte(tr.kind))
-		putStr(tr.name)
-		putVar(tr.size)
-		putVar(tr.align)
-		var flags byte
-		if tr.hostLayout {
-			flags |= 1 << 0
-		}
-		if tr.incomplete {
-			flags |= 1 << 1
-		}
-		if tr.variadic {
-			flags |= 1 << 2
-		}
-		if tr.hasPtrs {
-			flags |= 1 << 3
-		}
-		buf = append(buf, flags, byte(tr.callConv), tr.chanDir)
+		enc.WriteUint8(byte(tr.kind))
+		enc.WriteString(tr.name)
+		enc.WriteVarint(tr.size)
+		enc.WriteVarint(tr.align)
+		enc.WriteUint8(bincodec.PackBits8(tr.hostLayout, tr.incomplete, tr.variadic, tr.hasPtrs))
+		enc.WriteUint8(byte(tr.callConv))
+		enc.WriteUint8(tr.chanDir)
 		switch tr.kind {
 		case TypePointer, TypeSlice, TypeChan:
-			putUvar(uint64(typeRemap[tr.elemID]))
+			enc.WriteUvarint(uint64(typeRemap[tr.elemID]))
 		case TypeArray, TypeVector:
-			putUvar(uint64(typeRemap[tr.elemID]))
-			putVar(tr.arrayLen)
+			enc.WriteUvarint(uint64(typeRemap[tr.elemID]))
+			enc.WriteVarint(tr.arrayLen)
 		case TypeMap:
-			putUvar(uint64(typeRemap[tr.keyID]))
-			putUvar(uint64(typeRemap[tr.elemID]))
+			enc.WriteUvarint(uint64(typeRemap[tr.keyID]))
+			enc.WriteUvarint(uint64(typeRemap[tr.elemID]))
 		case TypeStruct:
-			putUvar(uint64(len(tr.fields)))
+			enc.WriteUvarint(uint64(len(tr.fields)))
 			for _, f := range tr.fields {
-				putStr(f.Name)
-				putStr(f.PkgPath)
-				putUvar(uint64(typeRemap[f.TypeID]))
-				putVar(f.Offset)
-				if f.Embedded {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-				putStr(f.Tag)
+				enc.WriteString(f.Name)
+				enc.WriteString(f.PkgPath)
+				enc.WriteUvarint(uint64(typeRemap[f.TypeID]))
+				enc.WriteVarint(f.Offset)
+				enc.WriteBool(f.Embedded)
+				enc.WriteString(f.Tag)
 			}
 		case TypeInterface:
-			putUvar(uint64(len(tr.methods)))
+			enc.WriteUvarint(uint64(len(tr.methods)))
 			for _, m := range tr.methods {
-				putStr(m.Name)
-				putStr(m.PkgPath)
-				putUvar(uint64(typeRemap[m.SigID]))
+				enc.WriteString(m.Name)
+				enc.WriteString(m.PkgPath)
+				enc.WriteUvarint(uint64(typeRemap[m.SigID]))
 			}
 		case TypeFunc:
-			putUvar(uint64(len(tr.params)))
+			enc.WriteUvarint(uint64(len(tr.params)))
 			for _, pid := range tr.params {
-				putUvar(uint64(typeRemap[pid]))
+				enc.WriteUvarint(uint64(typeRemap[pid]))
 			}
-			putUvar(uint64(len(tr.results)))
+			enc.WriteUvarint(uint64(len(tr.results)))
 			for _, rid := range tr.results {
-				putUvar(uint64(typeRemap[rid]))
+				enc.WriteUvarint(uint64(typeRemap[rid]))
 			}
 		case TypeTuple:
-			putUvar(uint64(len(tr.tupleElems)))
+			enc.WriteUvarint(uint64(len(tr.tupleElems)))
 			for _, eid := range tr.tupleElems {
-				putUvar(uint64(typeRemap[eid]))
+				enc.WriteUvarint(uint64(typeRemap[eid]))
 			}
 		}
 	}
 
 	// Symbols table (1..len(symList)-1; index 0 is "").
-	putUvar(uint64(len(symList) - 1))
+	enc.WriteUvarint(uint64(len(symList) - 1))
 	for _, s := range symList[1:] {
-		putStr(s)
+		enc.WriteString(s)
 	}
 
 	// Source files table (1-based FileIdx).
-	putUvar(uint64(len(fileList)))
+	enc.WriteUvarint(uint64(len(fileList)))
 	for _, f := range fileList {
-		putStr(f)
+		enc.WriteString(f)
 	}
 
 	// Declared Go package names table (sorted pkgPath -> pkg.Name()).
 	if len(pkg.pkgNames) == 0 {
-		putUvar(0)
+		enc.WriteUvarint(0)
 	} else {
 		paths := make([]string, 0, len(pkg.pkgNames))
 		for path := range pkg.pkgNames {
 			paths = append(paths, path)
 		}
 		slices.Sort(paths)
-		putUvar(uint64(len(paths)))
+		enc.WriteUvarint(uint64(len(paths)))
 		for _, path := range paths {
-			putStr(path)
-			putStr(pkg.pkgNames[path])
+			enc.WriteString(path)
+			enc.WriteString(pkg.pkgNames[path])
 		}
 	}
 
-	putLoc := func(loc SrcLoc) {
+	writeLoc := func(loc SrcLoc) {
 		r := remapLoc(loc)
-		putUvar(uint64(r.FileIdx))
-		putUvar(uint64(r.Line))
-		putUvar(uint64(r.Col))
+		enc.WriteUvarint(uint64(r.FileIdx))
+		enc.WriteUvarint(uint64(r.Line))
+		enc.WriteUvarint(uint64(r.Col))
 	}
 
 	// Functions table.
-	putUvar(uint64(len(funcs)))
+	enc.WriteUvarint(uint64(len(funcs)))
 	for _, ef := range funcs {
 		rec := ef.rec
-		putStr(rec.sym)
-		putUvar(uint64(typeRemap[rec.sigID]))
-		putUvar(uint64(rec.policy))
-		putStr(rec.targetFeatures)
-		putLoc(rec.loc)
+		enc.WriteString(rec.sym)
+		enc.WriteUvarint(uint64(typeRemap[rec.sigID]))
+		enc.WriteUvarint(uint64(rec.policy))
+		enc.WriteString(rec.targetFeatures)
+		writeLoc(rec.loc)
+		enc.WriteBool(ef.withBody)
 		if !ef.withBody {
-			buf = append(buf, 0)
 			continue
 		}
-		buf = append(buf, 1)
 
 		// Args arena.
-		putUvar(uint64(len(rec.args)))
+		enc.WriteUvarint(uint64(len(rec.args)))
 		for _, a := range rec.args {
-			putUvar(uint64(a))
+			enc.WriteUvarint(uint64(a))
 		}
 
 		// Values arena (indices 1..len-1; index 0 is NoValue sentinel).
 		nVals := max(len(rec.values)-1, 0)
-		putUvar(uint64(nVals))
+		enc.WriteUvarint(uint64(nVals))
 		for i := 1; i < len(rec.values); i++ {
 			vd := &rec.values[i]
-			putUvar(uint64(vd.blockID))
-			putUvar(uint64(vd.op))
-			putUvar(uint64(typeRemap[vd.typeID]))
+			enc.WriteUvarint(uint64(vd.blockID))
+			enc.WriteUvarint(uint64(vd.op))
+			enc.WriteUvarint(uint64(typeRemap[vd.typeID]))
 
 			var auxSym SymID
 			if vd.op.usesAuxSym() && pkg.validSymID(vd.auxSym) {
@@ -303,111 +281,92 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 				auxType = typeRemap[vd.auxType]
 			}
 
-			var mask byte
-			if vd.mem != ssa.NoValue {
-				mask |= 1 << 0
-			}
-			if vd.argLen != 0 {
-				mask |= 1 << 1
-			}
-			if vd.flags != 0 {
-				mask |= 1 << 2
-			}
-			if vd.auxInt != 0 {
-				mask |= 1 << 3
-			}
-			if auxSym != 0 {
-				mask |= 1 << 4
-			}
-			if auxType != 0 {
-				mask |= 1 << 5
-			}
-			if vd.loc.FileIdx != 0 || vd.loc.Line != 0 || vd.loc.Col != 0 {
-				mask |= 1 << 6
-			}
-			if vd.inlSite != 0 {
-				mask |= 1 << 7
-			}
-			buf = append(buf, mask)
+			mask := bincodec.PackBits8(
+				vd.mem != ssa.NoValue,
+				vd.argLen != 0,
+				vd.flags != 0,
+				vd.auxInt != 0,
+				auxSym != 0,
+				auxType != 0,
+				vd.loc.FileIdx != 0 || vd.loc.Line != 0 || vd.loc.Col != 0,
+				vd.inlSite != 0,
+			)
+			enc.WriteUint8(mask)
 			if mask&(1<<0) != 0 {
-				putUvar(uint64(vd.mem))
+				enc.WriteUvarint(uint64(vd.mem))
 			}
 			if mask&(1<<1) != 0 {
-				putUvar(uint64(vd.argOff))
-				putUvar(uint64(vd.argLen))
+				enc.WriteUvarint(uint64(vd.argOff))
+				enc.WriteUvarint(uint64(vd.argLen))
 			}
 			if mask&(1<<2) != 0 {
-				putUvar(uint64(vd.flags))
+				enc.WriteUvarint(uint64(vd.flags))
 			}
 			if mask&(1<<3) != 0 {
-				putVar(vd.auxInt)
+				enc.WriteVarint(vd.auxInt)
 			}
 			if mask&(1<<4) != 0 {
-				putUvar(uint64(auxSym))
+				enc.WriteUvarint(uint64(auxSym))
 			}
 			if mask&(1<<5) != 0 {
-				putUvar(uint64(auxType))
+				enc.WriteUvarint(uint64(auxType))
 			}
 			if mask&(1<<6) != 0 {
-				putLoc(vd.loc)
+				writeLoc(vd.loc)
 			}
 			if mask&(1<<7) != 0 {
-				putUvar(uint64(vd.inlSite))
+				enc.WriteUvarint(uint64(vd.inlSite))
 			}
 		}
 
 		// Blocks arena.
-		putUvar(uint64(len(rec.blocks)))
+		enc.WriteUvarint(uint64(len(rec.blocks)))
 		for bi := range rec.blocks {
 			b := &rec.blocks[bi]
-			buf = append(buf, byte(b.kind))
-			putUvar(uint64(len(b.preds)))
+			enc.WriteUint8(byte(b.kind))
+			enc.WriteUvarint(uint64(len(b.preds)))
 			for _, e := range b.preds {
-				putUvar(uint64(e.b))
-				putUvar(uint64(e.i))
+				enc.WriteUvarint(uint64(e.b))
+				enc.WriteUvarint(uint64(e.i))
 			}
-			putUvar(uint64(len(b.succs)))
+			enc.WriteUvarint(uint64(len(b.succs)))
 			for _, e := range b.succs {
-				putUvar(uint64(e.b))
-				putUvar(uint64(e.i))
+				enc.WriteUvarint(uint64(e.b))
+				enc.WriteUvarint(uint64(e.i))
 			}
-			putUvar(uint64(len(b.values)))
+			enc.WriteUvarint(uint64(len(b.values)))
 			for _, vid := range b.values {
-				putUvar(uint64(vid))
+				enc.WriteUvarint(uint64(vid))
 			}
-			putUvar(uint64(len(b.controls)))
+			enc.WriteUvarint(uint64(len(b.controls)))
 			for _, cid := range b.controls {
-				putUvar(uint64(cid))
+				enc.WriteUvarint(uint64(cid))
 			}
-			putUvar(uint64(len(b.swCases)))
+			enc.WriteUvarint(uint64(len(b.swCases)))
 			for _, sc := range b.swCases {
-				putVar(sc)
+				enc.WriteVarint(sc)
 			}
-			putLoc(b.termLoc)
-			putUvar(uint64(b.termInl))
+			writeLoc(b.termLoc)
+			enc.WriteUvarint(uint64(b.termInl))
 		}
 
 		// Logical variable debug descriptors and inlined call-site chains.
-		putUvar(uint64(len(rec.vars)))
+		enc.WriteUvarint(uint64(len(rec.vars)))
 		for _, vdbg := range rec.vars {
-			putStr(vdbg.Name)
-			putUvar(uint64(typeRemap[vdbg.TypeID]))
-			putVar(int64(vdbg.ArgIdx))
-			putLoc(vdbg.Loc)
-			putUvar(uint64(vdbg.ValueID))
-			if vdbg.IsAddr {
-				buf = append(buf, 1)
-			} else {
-				buf = append(buf, 0)
-			}
+			enc.WriteString(vdbg.Name)
+			enc.WriteUvarint(uint64(typeRemap[vdbg.TypeID]))
+			enc.WriteVarint(int64(vdbg.ArgIdx))
+			writeLoc(vdbg.Loc)
+			enc.WriteUvarint(uint64(vdbg.ValueID))
+			enc.WriteBool(vdbg.IsAddr)
 		}
-		putUvar(uint64(len(rec.inlSites)))
+		enc.WriteUvarint(uint64(len(rec.inlSites)))
 		for _, inl := range rec.inlSites {
-			putStr(inl.CalleeSym)
-			putLoc(inl.CalleeLoc)
-			putLoc(inl.CallLoc)
-			putVar(int64(inl.Parent))
+			enc.WriteString(inl.CalleeSym)
+			writeLoc(inl.CalleeLoc)
+			writeLoc(inl.CallLoc)
+			enc.WriteVarint(int64(inl.Parent))
 		}
 	}
-	return buf, nil
+	return enc.Bytes()
 }

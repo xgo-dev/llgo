@@ -1,15 +1,6 @@
 # Windows platform selectors may use windows/ARCH for both ABIs or the more
 # specific windows-msvc/ARCH and windows-mingw/ARCH forms.
 host_skips:
-  - directive: run
-    case: fixedbugs/issue16016.go
-    reason: the test intentionally creates enough goroutines to exhaust LLGo's one-thread-per-goroutine host limit
-  - directive: run
-    case: chan/goroutines.go
-    reason: the test intentionally creates enough goroutines to exhaust LLGo's one-thread-per-goroutine host limit
-  - directive: run
-    case: chanlinear.go
-    reason: the test repeatedly doubles a goroutine-per-channel workload and can exhaust LLGo's one-thread-per-goroutine host limit
 timeouts:
   - platform: darwin/amd64
     directive: run
@@ -182,10 +173,6 @@ timeouts:
     reason: nosplit run runs past the default timeout on linux/amd64
 flakes:
 xfails:
-  - platform: windows/386
-    directive: run
-    case: gcgort.go
-    reason: the nested GC stress workload exhausts native threads with LLGo's 1:1 goroutine backend on Windows 386
   - directive: errorcheck
     case: fixedbugs/issue4776.go
     reason: llgo parser uses a different missing-package-clause diagnostic
@@ -195,8 +182,7 @@ xfails:
   - directive: errorcheck
     case: fixedbugs/issue13266.go
     reason: llgo parser uses a different malformed-package-clause diagnostic
-  - version: go1.26
-    directive: errorcheck
+  - directive: errorcheck
     case: fixedbugs/issue20789.go
     reason: llgo parser does not emit the expected malformed-name diagnostic
   - directive: errorcheck
@@ -209,3 +195,30 @@ xfails:
   - directive: run
     case: heapsampling.go
     reason: LLGo does not currently report the heap-profile samples required by this runtime test
+  - directive: run
+    case: fixedbugs/issue15281.go
+    reason: LLGo lowers channel receive through a stack-alloca buffer registered in gcPushN for the full function activation without clearing it after loading x, retaining the 10 MiB slice after x = nil
+  - directive: run
+    case: fixedbugs/issue27518b.go
+    reason: LLGo gcScheduleFinalizers dispatches finalizers asynchronously on a lazily woken worker without draining before runtime.GC returns, racing with three consecutive non-yielding GC calls
+  - directive: run
+    case: fixedbugs/issue32477.go
+    reason: LLGo gcScheduleFinalizers dispatches finalizers asynchronously on a lazily woken worker without draining before runtime.GC returns, racing with three consecutive non-yielding GC calls
+  - directive: run
+    case: fixedbugs/issue46725.go
+    reason: LLGo keeps addressed local array and slice stack allocas rooted in gcPushN for the full function activation without per-safepoint dead-alloca trimming
+  - directive: run
+    case: fixedbugs/issue57823.go
+    reason: LLGo gcScheduleFinalizers dispatches finalizers asynchronously on a lazily woken worker without draining before runtime.GC returns, racing with ten non-yielding GC select iterations
+  - directive: run
+    case: stackobj.go
+    reason: LLGo gcScheduleFinalizers dispatches finalizers asynchronously on a lazily woken worker without draining before runtime.GC returns, racing with three consecutive non-yielding GC calls
+  - directive: run
+    case: stackobj3.go
+    reason: LLGo keeps addressed by-value StkObj stack allocas rooted in gcPushN for the full function activation without per-safepoint liveness trimming for ambiguously live stack objects
+  - directive: run
+    case: fixedbugs/issue45045.go
+    reason: LLGo keeps temporary string and array map-key stack allocas rooted in gcPushN for the full activation of main, retaining the replaced map key and deadlocking on the finalizer channel
+  - directive: run
+    case: fixedbugs/issue54343.go
+    reason: LLGo gcScheduleFinalizers dispatches finalizers asynchronously on a lazily woken worker without draining before runtime.GC returns, racing with ten non-yielding GC select iterations

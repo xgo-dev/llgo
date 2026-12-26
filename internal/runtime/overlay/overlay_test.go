@@ -315,6 +315,12 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 								}
 								continue
 							}
+							if pkgPath == "runtime" && tc.goarch == "wasm" &&
+								(sf.Name == "os_wasip1.go" || sf.Name == "os_freestanding_other.go") &&
+								d.LinkTarget == "__multi3" {
+								// Pure-Go weak compiler-rt definition for LLVM 128-bit mul lowering on Wasm (zero libc).
+								continue
+							}
 							if !tc.allowLibSysC {
 								t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
 							}

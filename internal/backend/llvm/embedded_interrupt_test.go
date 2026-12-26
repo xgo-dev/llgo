@@ -91,3 +91,51 @@ func TestLLVMEmbeddedEmitGlobalsNoBuiltinsAndClangArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestLLVMEmbeddedAEABIMemNoBuiltins(t *testing.T) {
+	spec, err := target.Resolve("", "", "thumbv7m-none-eabi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	syms := []string{
+		"memcpy", "memmove", "memset", "bcmp", "memcmp",
+		"__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8",
+		"__aeabi_memmove", "__aeabi_memmove4", "__aeabi_memmove8",
+		"__aeabi_memset", "__aeabi_memset4", "__aeabi_memset8",
+		"__aeabi_memclr", "__aeabi_memclr4", "__aeabi_memclr8",
+	}
+	for _, sym := range syms {
+		cgu := lir.NewCGU("emb.aeabi."+sym, 4)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkWeak,
+			Attr:    lir.AttrNoUnwind,
+			Sig:     lir.FuncSig{CallConv: lir.CCC},
+		})
+		fn.NewBlock().Set(lir.BlockRet, nil, nil)
+		ir, err := EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+		if err != nil {
+			t.Fatalf("EmitIR(%s): %v", sym, err)
+		}
+		if !strings.Contains(ir, `"no-builtins"`) {
+			t.Fatalf("embedded definition %s missing \"no-builtins\" attribute:\n%s", sym, ir)
+		}
+	}
+
+	// Non-memory embedded function must NOT receive "no-builtins".
+	cgu := lir.NewCGU("emb.normal", 4)
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "user_helper",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoUnwind,
+		Sig:     lir.FuncSig{CallConv: lir.CCC},
+	})
+	fn.NewBlock().Set(lir.BlockRet, nil, nil)
+	ir, err := EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+	if err != nil {
+		t.Fatalf("EmitIR(user_helper): %v", err)
+	}
+	if strings.Contains(ir, `"no-builtins"`) {
+		t.Fatalf("ordinary embedded function unexpectedly received \"no-builtins\":\n%s", ir)
+	}
+}
