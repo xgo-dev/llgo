@@ -490,7 +490,7 @@ func (fl *funcLowerer) lowerMapClear(v goir.Value) error {
 	}
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	mVal := fl.getVal(v.ArgID(0))
-	_ = fl.emitMapCall(v, "runtime.mapclear", fl.tl.voidT, true, true, nil, rttiPtr, mVal)
+	_ = fl.emitMapCall(v, "runtime.mapclear", fl.tl.voidT, true, false, nil, rttiPtr, mVal)
 	return nil
 }
 

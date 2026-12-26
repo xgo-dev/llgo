@@ -269,36 +269,51 @@ func isDirectPanicSym(sym string) bool {
 	return false
 }
 
-func isNonPanicRuntimeSym(sym string) bool {
-	switch sym {
-	case "runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
-		"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
-		"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
-		"runtime.strequal", "runtime.strequalVal", "runtime.memequal", "runtime.cmpstring",
-		"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
-		"runtime.convT", "runtime.makeClosure",
-		"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcPop",
-		"runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN",
-		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
-		"runtime.slicebytetostring", "runtime.stringtoslicebyte",
-		"runtime.stringtoslicerune", "runtime.slicerunetostring",
-		"runtime.concatstrings", "runtime.intstring",
-		"runtime.decoderune", "runtime.decoderuneAt",
-		"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-		"runtime.mapclear", "runtime.mapiterinit", "runtime.mapiternext", "runtime.maplen",
-		"runtime.assertI2TCheck", "runtime.itabType",
-		"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
-		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
-		"runtime.newproc", "runtime.newprocFunc",
-		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
-		"runtime.memclrNoHeapPointers", "runtime.memmove",
-		"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
-		"crypto/internal/constanttime.boolToUint8":
-		return true
+var nonPanicRuntimeSyms = []string{
+	"runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
+	"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
+	"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
+	"runtime.strequal", "runtime.strequalVal", "runtime.memequal", "runtime.cmpstring",
+	"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
+	"runtime.convT", "runtime.makeClosure",
+	"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcPop",
+	"runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN",
+	"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
+	"runtime.slicebytetostring", "runtime.stringtoslicebyte",
+	"runtime.intstring",
+	"runtime.decoderune", "runtime.decoderuneAt",
+	"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+	"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+	"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+	"runtime.mapiterinit", "runtime.mapiternext", "runtime.maplen",
+	"runtime.assertI2TCheck", "runtime.itabType",
+	"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
+	"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
+	"runtime.newproc", "runtime.newprocFunc",
+	"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
+	"runtime.memclrNoHeapPointers", "runtime.memmove",
+	"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
+	"crypto/internal/constanttime.boolToUint8",
+}
+
+var nonPanicRuntimeSymSet = func() map[string]bool {
+	m := make(map[string]bool, len(nonPanicRuntimeSyms))
+	for _, sym := range nonPanicRuntimeSyms {
+		m[sym] = true
 	}
-	return false
+	return m
+}()
+
+// NonPanicRuntimeSyms returns a copy of the runtime/stdlib helper symbols
+// assumed never to panic when summarizing bodyless external declarations.
+func NonPanicRuntimeSyms() []string {
+	out := make([]string, len(nonPanicRuntimeSyms))
+	copy(out, nonPanicRuntimeSyms)
+	return out
+}
+
+func isNonPanicRuntimeSym(sym string) bool {
+	return nonPanicRuntimeSymSet[sym]
 }
 
 // valueLocalMayPanic reports whether a single GoIR instruction can directly
@@ -367,7 +382,7 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 			}
 		}
 		return true
-	case OpSliceAppend:
+	case OpSliceAppend, OpStringConcat, OpMapClear:
 		return true
 	case OpMapMake:
 		if v.NumArgs() >= 1 && v.Arg(0).Op() == OpConstInt && v.Arg(0).AuxInt() >= 0 && v.Arg(0).AuxInt() <= 1<<20 {
@@ -402,6 +417,12 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 				if dstT.Kind() == TypePointer && dstT.Elem().Kind() == TypeArray && dstT.Elem().ArrayLen() > 0 {
 					return true
 				}
+				if dstT.Kind() == TypeString && srcT.Elem().Kind() == TypeInt32 {
+					return true
+				}
+			}
+			if srcT.Kind() == TypeString && dstT.Kind() == TypeSlice && dstT.Elem().Kind() == TypeInt32 {
+				return true
 			}
 		}
 		return false

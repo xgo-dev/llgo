@@ -412,8 +412,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if dstT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicerune", sPtr, sLen, outLenPtr)
-			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
+			fl.setValDebug(newPtr, v)
 			fl.markSafepoint(newPtr, nil)
+			fl.wrapDeferInvokeIfNeeded(newPtr)
 			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
 		} else if v.HasFlag(goir.FlagDStack) {
 			// Zero-copy read-only string -> []byte view proved non-escaping & unmutated by escape.
@@ -448,8 +449,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if srcT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicerunetostring", bPtr, bLen, outLenPtr)
-			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
+			fl.setValDebug(newPtr, v)
 			fl.markSafepoint(newPtr, nil)
+			fl.wrapDeferInvokeIfNeeded(newPtr)
 			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
 		} else if v.HasFlag(goir.FlagDStack) {
 			// Zero-copy temporary []byte -> string view proved safe by escape.
