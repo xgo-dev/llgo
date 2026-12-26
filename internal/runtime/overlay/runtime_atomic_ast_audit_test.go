@@ -5,11 +5,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/runtime/overlay"
+	"github.com/xgo-dev/llgo/target"
 )
 
 type atomicAccessMode uint8
@@ -21,12 +22,13 @@ const (
 )
 
 type structFieldRule struct {
-	structName         string
-	fieldName          string
-	mode               atomicAccessMode
-	initAllowedFuncs   map[string]bool
-	crossMReadMustAtom map[string]bool
-	unambiguousField   bool
+	structName          string
+	fieldName           string
+	mode                atomicAccessMode
+	initAllowedFuncs    map[string]bool
+	crossMReadMustAtom  map[string]bool
+	unambiguousField    bool
+	failClosedOnUnknown bool
 }
 
 func isAtomicOrFutexHelper(name string) bool {
@@ -46,12 +48,12 @@ func isAtomicOrFutexHelper(name string) bool {
 
 // auditedStructFields lists cross-M shared mState/pState fields whose accesses
 // must go through rtAtomic* / osFutex* helpers outside explicit single-thread
-// initialization functions. Note on pState.directHandoffs: all writes are
-// enforced atomic-only; owner-P reads can tighten to atomicReadWrite once
-// every owner-P read uses rtAtomicLoadRelaxed32.
+// initialization functions. mState.cState, mState.p, and pState.m fail closed
+// if a receiver type cannot be resolved, preventing silent exemptions.
 var auditedStructFields = []structFieldRule{
 	{
 		structName: "mState", fieldName: "cState", mode: atomicReadWrite,
+		failClosedOnUnknown: true,
 		initAllowedFuncs: map[string]bool{
 			"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true,
 		},
@@ -63,12 +65,14 @@ var auditedStructFields = []structFieldRule{
 	{structName: "mState", fieldName: "tlabSeq", mode: atomicSeqlockSingleWriter, unambiguousField: true},
 	{
 		structName: "mState", fieldName: "p", mode: atomicWriteOnly,
-		initAllowedFuncs:   map[string]bool{"rtInitMainThread": true},
-		crossMReadMustAtom: map[string]bool{"rtSysmonScanMs": true},
+		failClosedOnUnknown: true,
+		initAllowedFuncs:    map[string]bool{"rtInitMainThread": true},
+		crossMReadMustAtom:  map[string]bool{"rtSysmonScanMs": true},
 	},
 	{
 		structName: "pState", fieldName: "m", mode: atomicReadWrite,
-		initAllowedFuncs: map[string]bool{"rtInitMainThread": true},
+		failClosedOnUnknown: true,
+		initAllowedFuncs:    map[string]bool{"rtInitMainThread": true},
 	},
 	{structName: "pState", fieldName: "directHandoffs", mode: atomicWriteOnly, unambiguousField: true},
 }
@@ -81,6 +85,17 @@ var auditedGlobals = []string{
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",
 	"rtWorkerPark", "rtAllM",
+}
+
+type runtimeDeclIndex struct {
+	structFields     map[string]map[string]bool
+	structFieldTypes map[string]map[string]string
+	structElemTypes  map[string]map[string]string
+	funcRetTypes     map[string]string
+	funcRetElemTypes map[string]string
+	varTypes         map[string]string
+	varElemTypes     map[string]string
+	globalVars       map[string]bool
 }
 
 type atomicAuditResult struct {
@@ -100,9 +115,23 @@ func auditRuntimeAtomicAST(files map[string]string) (*atomicAuditResult, error) 
 	}
 	slices.Sort(names)
 
+	decls := &runtimeDeclIndex{
+		structFields:     make(map[string]map[string]bool),
+		structFieldTypes: make(map[string]map[string]string),
+		structElemTypes:  make(map[string]map[string]string),
+		funcRetTypes: map[string]string{
+			"rtCurrentM": "mState", "rtAllocWorkerM": "mState", "rtAttachForeignM": "mState",
+			"rtAcquireIdleP": "pState", "rtTryAcquirePSlot": "pState",
+			"rtCBStackPop": "cbSavedFrame", "rtCurTLS": "tlsState", "rtCurrentG": "g",
+		},
+		funcRetElemTypes: make(map[string]string),
+		varTypes:         map[string]string{"gMainM": "mState", "gTLS": "tlsState", "rtSched": "schedState"},
+		varElemTypes:     map[string]string{"rtAllP": "pState"},
+		globalVars:       make(map[string]bool),
+	}
 	res := &atomicAuditResult{
-		structFields: make(map[string]map[string]bool),
-		globalVars:   make(map[string]bool),
+		structFields: decls.structFields,
+		globalVars:   decls.globalVars,
 		fieldHits:    make(map[string]int),
 		globalHits:   make(map[string]int),
 	}
@@ -112,7 +141,7 @@ func auditRuntimeAtomicAST(files map[string]string) (*atomicAuditResult, error) 
 			return nil, fmt.Errorf("parse %s: %w", name, err)
 		}
 		parsed[name] = f
-		collectTopLevelDecls(f, res)
+		collectTopLevelDecls(f, decls)
 	}
 
 	fieldRulesByName := make(map[string][]structFieldRule)
@@ -127,45 +156,11 @@ func auditRuntimeAtomicAST(files map[string]string) (*atomicAuditResult, error) 
 	for _, name := range names {
 		for _, decl := range parsed[name].Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
-				auditFuncAtomicAccesses(fset, name, fn, fieldRulesByName, globalRuleSet, res)
+				auditFuncAtomicAccesses(fset, name, fn, decls, fieldRulesByName, globalRuleSet, res)
 			}
 		}
 	}
 	return res, nil
-}
-
-func collectTopLevelDecls(f *ast.File, res *atomicAuditResult) {
-	for _, decl := range f.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok {
-			continue
-		}
-		for _, spec := range gd.Specs {
-			switch s := spec.(type) {
-			case *ast.TypeSpec:
-				st, ok := s.Type.(*ast.StructType)
-				if !ok || st.Fields == nil {
-					continue
-				}
-				fields := res.structFields[s.Name.Name]
-				if fields == nil {
-					fields = make(map[string]bool)
-					res.structFields[s.Name.Name] = fields
-				}
-				for _, fld := range st.Fields.List {
-					for _, id := range fld.Names {
-						fields[id.Name] = true
-					}
-				}
-			case *ast.ValueSpec:
-				if gd.Tok == token.VAR {
-					for _, id := range s.Names {
-						res.globalVars[id.Name] = true
-					}
-				}
-			}
-		}
-	}
 }
 
 func baseStructTypeName(expr ast.Expr) string {
@@ -183,110 +178,209 @@ func baseStructTypeName(expr ast.Expr) string {
 	}
 }
 
-func inferExprStructType(expr ast.Expr, locals map[string]string) string {
+func elemStructTypeName(expr ast.Expr) string {
+	for {
+		switch x := expr.(type) {
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.StarExpr:
+			expr = x.X
+		case *ast.ArrayType:
+			return baseStructTypeName(x.Elt)
+		case *ast.MapType:
+			return baseStructTypeName(x.Value)
+		default:
+			return ""
+		}
+	}
+}
+
+func collectTopLevelDecls(f *ast.File, d *runtimeDeclIndex) {
+	for _, decl := range f.Decls {
+		switch x := decl.(type) {
+		case *ast.FuncDecl:
+			if x.Recv == nil && x.Type.Results != nil && len(x.Type.Results.List) > 0 {
+				rt := x.Type.Results.List[0].Type
+				if ty := baseStructTypeName(rt); ty != "" {
+					d.funcRetTypes[x.Name.Name] = ty
+				}
+				if ety := elemStructTypeName(rt); ety != "" {
+					d.funcRetElemTypes[x.Name.Name] = ety
+				}
+			}
+		case *ast.GenDecl:
+			for _, spec := range x.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					st, ok := s.Type.(*ast.StructType)
+					if !ok || st.Fields == nil {
+						continue
+					}
+					sn := s.Name.Name
+					if d.structFields[sn] == nil {
+						d.structFields[sn] = make(map[string]bool)
+						d.structFieldTypes[sn] = make(map[string]string)
+						d.structElemTypes[sn] = make(map[string]string)
+					}
+					for _, fld := range st.Fields.List {
+						fty, ety := baseStructTypeName(fld.Type), elemStructTypeName(fld.Type)
+						for _, id := range fld.Names {
+							d.structFields[sn][id.Name] = true
+							if fty != "" {
+								d.structFieldTypes[sn][id.Name] = fty
+							}
+							if ety != "" {
+								d.structElemTypes[sn][id.Name] = ety
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					if x.Tok != token.VAR {
+						continue
+					}
+					vty, ety := baseStructTypeName(s.Type), elemStructTypeName(s.Type)
+					for _, id := range s.Names {
+						d.globalVars[id.Name] = true
+						if vty != "" {
+							d.varTypes[id.Name] = vty
+						}
+						if ety != "" {
+							d.varElemTypes[id.Name] = ety
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func inferExprStructType(expr ast.Expr, locals, elemLocals map[string]string, d *runtimeDeclIndex) string {
 	switch x := expr.(type) {
 	case *ast.ParenExpr:
-		return inferExprStructType(x.X, locals)
+		return inferExprStructType(x.X, locals, elemLocals, d)
 	case *ast.UnaryExpr:
 		if x.Op == token.AND || x.Op == token.MUL {
-			return inferExprStructType(x.X, locals)
+			return inferExprStructType(x.X, locals, elemLocals, d)
 		}
 	case *ast.StarExpr:
-		return inferExprStructType(x.X, locals)
+		return inferExprStructType(x.X, locals, elemLocals, d)
+	case *ast.CompositeLit:
+		return baseStructTypeName(x.Type)
+	case *ast.TypeAssertExpr:
+		return baseStructTypeName(x.Type)
 	case *ast.Ident:
-		if x.Name == "gMainM" {
-			return "mState"
+		if ty := locals[x.Name]; ty != "" {
+			return ty
 		}
-		return locals[x.Name]
+		return d.varTypes[x.Name]
 	case *ast.IndexExpr:
-		if id, ok := x.X.(*ast.Ident); ok && id.Name == "rtAllP" {
-			return "pState"
-		}
+		return inferExprElemStructType(x.X, locals, elemLocals, d)
 	case *ast.SelectorExpr:
-		switch x.Sel.Name {
-		case "m":
-			if id, ok := x.X.(*ast.Ident); ok && (id.Name == "gTLS" || id.Name == "t" || id.Name == "gp" || id.Name == "node") {
-				return "mState"
-			}
-			if pt := inferExprStructType(x.X, locals); pt == "tlsState" || pt == "g" || pt == "gcExtThreadNode" {
-				return "mState"
-			}
-		case "allNext":
-			if inferExprStructType(x.X, locals) == "mState" {
-				return "mState"
+		if pt := inferExprStructType(x.X, locals, elemLocals, d); pt != "" {
+			if ft := d.structFieldTypes[pt][x.Sel.Name]; ft != "" {
+				return ft
 			}
 		}
 	case *ast.CallExpr:
-		if ty := baseStructTypeName(x.Fun); ty == "mState" || ty == "pState" || ty == "cbSavedFrame" || ty == "tlsState" || ty == "g" {
-			return ty
+		if ty := baseStructTypeName(x.Fun); ty != "" {
+			if _, isStruct := d.structFields[ty]; isStruct || ty == "mState" || ty == "pState" || ty == "cbSavedFrame" || ty == "tlsState" || ty == "g" {
+				return ty
+			}
 		}
 		if id, ok := x.Fun.(*ast.Ident); ok {
-			switch id.Name {
-			case "rtCurrentM", "rtAllocWorkerM":
-				return "mState"
-			case "rtAcquireIdleP", "rtTryAcquirePSlot":
-				return "pState"
-			case "rtCBStackPop":
-				return "cbSavedFrame"
-			case "rtCurTLS":
-				return "tlsState"
-			case "rtCurrentG":
-				return "g"
+			if rt := d.funcRetTypes[id.Name]; rt != "" {
+				return rt
 			}
 		}
 	}
 	return ""
 }
 
-func inferFuncLocals(fn *ast.FuncDecl) map[string]string {
+func inferExprElemStructType(expr ast.Expr, locals, elemLocals map[string]string, d *runtimeDeclIndex) string {
+	switch x := expr.(type) {
+	case *ast.ParenExpr:
+		return inferExprElemStructType(x.X, locals, elemLocals, d)
+	case *ast.UnaryExpr:
+		if x.Op == token.AND || x.Op == token.MUL {
+			return inferExprElemStructType(x.X, locals, elemLocals, d)
+		}
+	case *ast.SliceExpr:
+		return inferExprElemStructType(x.X, locals, elemLocals, d)
+	case *ast.CompositeLit:
+		return elemStructTypeName(x.Type)
+	case *ast.Ident:
+		if ety := elemLocals[x.Name]; ety != "" {
+			return ety
+		}
+		return d.varElemTypes[x.Name]
+	case *ast.SelectorExpr:
+		if pt := inferExprStructType(x.X, locals, elemLocals, d); pt != "" {
+			return d.structElemTypes[pt][x.Sel.Name]
+		}
+	case *ast.CallExpr:
+		if id, ok := x.Fun.(*ast.Ident); ok {
+			return d.funcRetElemTypes[id.Name]
+		}
+	}
+	return ""
+}
+
+// inferFuncLocals collects local variable types and container element types
+// in a single pre-order pass over fn.Body, including ValueSpec, AssignStmt,
+// and RangeStmt bindings.
+func inferFuncLocals(fn *ast.FuncDecl, d *runtimeDeclIndex) (map[string]string, map[string]string) {
 	locals := make(map[string]string)
-	addFields := func(fl *ast.FieldList) {
-		if fl == nil {
+	elemLocals := make(map[string]string)
+	bind := func(name, ty, ety string) {
+		if name == "" || name == "_" {
 			return
 		}
+		if ty != "" {
+			locals[name] = ty
+		}
+		if ety != "" {
+			elemLocals[name] = ety
+		}
+	}
+	for _, fl := range []*ast.FieldList{fn.Recv, fn.Type.Params, fn.Type.Results} {
+		if fl == nil {
+			continue
+		}
 		for _, f := range fl.List {
-			if ty := baseStructTypeName(f.Type); ty != "" {
-				for _, id := range f.Names {
-					locals[id.Name] = ty
-				}
+			ty, ety := baseStructTypeName(f.Type), elemStructTypeName(f.Type)
+			for _, id := range f.Names {
+				bind(id.Name, ty, ety)
 			}
 		}
 	}
-	addFields(fn.Recv)
-	addFields(fn.Type.Params)
-	addFields(fn.Type.Results)
-
-	for range 3 {
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch s := n.(type) {
-			case *ast.ValueSpec:
-				if s.Type != nil {
-					if ty := baseStructTypeName(s.Type); ty != "" {
-						for _, id := range s.Names {
-							locals[id.Name] = ty
-						}
-					}
-				}
-				for i, id := range s.Names {
-					if i < len(s.Values) {
-						if ty := inferExprStructType(s.Values[i], locals); ty != "" {
-							locals[id.Name] = ty
-						}
-					}
-				}
-			case *ast.AssignStmt:
-				for i, lhs := range s.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && i < len(s.Rhs) {
-						if ty := inferExprStructType(s.Rhs[i], locals); ty != "" {
-							locals[id.Name] = ty
-						}
-					}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.ValueSpec:
+			if s.Type != nil {
+				ty, ety := baseStructTypeName(s.Type), elemStructTypeName(s.Type)
+				for _, id := range s.Names {
+					bind(id.Name, ty, ety)
 				}
 			}
-			return true
-		})
-	}
-	return locals
+			for i, id := range s.Names {
+				if i < len(s.Values) {
+					bind(id.Name, inferExprStructType(s.Values[i], locals, elemLocals, d), inferExprElemStructType(s.Values[i], locals, elemLocals, d))
+				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range s.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && i < len(s.Rhs) {
+					bind(id.Name, inferExprStructType(s.Rhs[i], locals, elemLocals, d), inferExprElemStructType(s.Rhs[i], locals, elemLocals, d))
+				}
+			}
+		case *ast.RangeStmt:
+			if valID, ok := s.Value.(*ast.Ident); ok {
+				bind(valID.Name, inferExprElemStructType(s.X, locals, elemLocals, d), "")
+			}
+		}
+		return true
+	})
+	return locals, elemLocals
 }
 
 func callFuncIdent(expr ast.Expr) string {
@@ -452,13 +546,22 @@ func auditFuncAtomicAccesses(
 	fset *token.FileSet,
 	fileName string,
 	fn *ast.FuncDecl,
+	decls *runtimeDeclIndex,
 	fieldRulesByName map[string][]structFieldRule,
 	globalRuleSet map[string]bool,
 	res *atomicAuditResult,
 ) {
 	fnName := fn.Name.Name
-	locals := inferFuncLocals(fn)
-	hasAtomicTLABSeqWrite := funcHasAtomicWriteToField(fn, "tlabSeq")
+	locals, elemLocals := inferFuncLocals(fn, decls)
+	tlabChecked := false
+	hasAtomicTLABSeqWrite := false
+	checkTLABWriter := func() bool {
+		if !tlabChecked {
+			tlabChecked = true
+			hasAtomicTLABSeqWrite = funcHasAtomicWriteToField(fn, "tlabSeq")
+		}
+		return hasAtomicTLABSeqWrite
+	}
 
 	walkASTWithStack(fn.Body, func(n ast.Node, stack []ast.Node) {
 		switch x := n.(type) {
@@ -467,9 +570,11 @@ func auditFuncAtomicAccesses(
 			if len(rules) == 0 {
 				return
 			}
-			ownerTy := inferExprStructType(x.X, locals)
+			ownerTy := inferExprStructType(x.X, locals, elemLocals, decls)
 			for _, rule := range rules {
-				if ownerTy != rule.structName && !(ownerTy == "" && rule.unambiguousField) {
+				matched := ownerTy == rule.structName ||
+					(ownerTy == "" && (rule.unambiguousField || rule.failClosedOnUnknown))
+				if !matched {
 					continue
 				}
 				key := rule.structName + "." + rule.fieldName
@@ -488,13 +593,17 @@ func auditFuncAtomicAccesses(
 				case atomicWriteOnly:
 					bad = isWrite || rule.crossMReadMustAtom[fnName]
 				case atomicSeqlockSingleWriter:
-					bad = isWrite || !hasAtomicTLABSeqWrite
+					bad = isWrite || !checkTLABWriter()
 				}
 				if bad {
 					pos := fset.Position(x.Pos())
+					detail := key
+					if ownerTy == "" && rule.failClosedOnUnknown {
+						detail = fmt.Sprintf("%s (unresolved receiver; fail-closed)", key)
+					}
 					res.violations = append(res.violations, fmt.Sprintf(
 						"%s:%d (%s): non-atomic %s of %s",
-						fileName, pos.Line, fnName, accessKind(isWrite), key,
+						fileName, pos.Line, fnName, accessKind(isWrite), detail,
 					))
 				}
 				return
@@ -526,39 +635,43 @@ func accessKind(isWrite bool) string {
 	return "read"
 }
 
-func loadMultiMRuntimeSources(t *testing.T, dir string) map[string]string {
+// loadMultiMRuntimeSources selects the exact multi-M desktop runtime source
+// files via overlay.Resolve build-tag evaluation across Linux (default + TSan
+// pthread), Darwin, and Windows targets, automatically excluding single-thread
+// baremetal/freestanding/nogc files without a hardcoded skip list.
+func loadMultiMRuntimeSources(t *testing.T) map[string]string {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read %s: %v", dir, err)
+	cfgs := []overlay.Config{
+		{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"},
+		{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless", Sanitizer: true},
+		{Target: &target.Spec{GOOS: "linux", GOARCH: "arm64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"},
+		{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"},
+		{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"},
 	}
-	skip := map[string]bool{
-		"alloc_bump.go": true, "atomic_baremetal.go": true,
-		"os_baremetal.go": true, "sched_baremetal.go": true,
-	}
-	out := make(map[string]string, len(entries))
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || skip[name] {
-			continue
+	out := make(map[string]string, 128)
+	for _, cfg := range cfgs {
+		ps, err := overlay.Resolve("runtime", cfg)
+		if err != nil {
+			t.Fatalf("overlay.Resolve(%s/%s, san=%v): %v", cfg.Target.GOOS, cfg.Target.GOARCH, cfg.Sanitizer, err)
 		}
-		raw, rerr := os.ReadFile(filepath.Join(dir, name))
-		if rerr != nil {
-			t.Fatalf("read %s: %v", name, rerr)
+		for _, sf := range ps.Sources {
+			if sf.FromGOROOT || sf.Name == "target_consts.go" {
+				continue
+			}
+			out[sf.Name] = string(sf.Src)
 		}
-		out[name] = string(raw)
 	}
 	return out
 }
 
 // TestFormalRuntimeSharedFieldAtomicAudit directly parses the real Go AST of
-// internal/runtime/overlay/_files/runtime/*.go and verifies that every audited
+// overlay-resolved multi-M runtime files and verifies that every audited
 // cross-M scheduler/GC struct field and global variable is accessed strictly
 // through hardware atomic / futex primitives outside documented initialization
-// sites, plus synthetic-AST negative mutants proving accidental plain reads or
-// writes are caught immediately.
+// sites, plus synthetic-AST negative mutants proving accidental plain reads,
+// writes, range-variable receivers, and unresolved receivers are caught.
 func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
-	sources := loadMultiMRuntimeSources(t, filepath.Join("_files", "runtime"))
+	sources := loadMultiMRuntimeSources(t)
 	res, err := auditRuntimeAtomicAST(sources)
 	if err != nil {
 		t.Fatalf("auditRuntimeAtomicAST: %v", err)
@@ -597,6 +710,9 @@ func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
 		{"Mutant_PlainDirectHandoffsWrite", "package runtime\nfunc bad(p *pState) { p.directHandoffs = 0 }", "pState.directHandoffs"},
 		{"Mutant_PlainCStateRead", "package runtime\nfunc bad(mp *mState) bool { return mp.cState == 3 }", "mState.cState"},
 		{"Mutant_PlainCStateWrite", "package runtime\nfunc bad(mp *mState) { mp.cState = 0 }", "mState.cState"},
+		{"Mutant_RangeVarPlainCStateWrite", "package runtime\nfunc bad(ms []*mState) { for _, mp := range ms { mp.cState = 0 } }", "mState.cState"},
+		{"Mutant_UnresolvedReceiverFailClosed", "package runtime\nfunc bad() { unknownM().cState = 0 }", "unresolved receiver"},
+		{"Mutant_AttachForeignMPlainCState", "package runtime\nfunc bad() { mp := rtAttachForeignM(); mp.cState = 0 }", "mState.cState"},
 		{"Mutant_PlainGlobalSTWRead", "package runtime\nfunc bad() bool { return gcSTWRequested != 0 }", "global gcSTWRequested"},
 		{"Mutant_PlainSysmonStartedWrite", "package runtime\nfunc bad() { rtSysmonStarted = 1 }", "global rtSysmonStarted"},
 		{"Mutant_PlainTLABSeqCrossMRead", "package runtime\nfunc bad(mp *mState) uint32 { return mp.tlabSeq }", "mState.tlabSeq"},

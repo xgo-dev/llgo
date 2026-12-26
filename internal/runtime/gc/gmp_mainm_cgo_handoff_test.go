@@ -2,20 +2,22 @@
 // mainG waiting on a fast goroutine (gFast) is NEVER trapped behind a child
 // goroutine (gSlowC) entering blocking C (cUsleep) on gMainM.
 //
-// Models both production mechanisms on a single-P scheduler (gMainM, workerA,
-// workerB, lazy sysmon, mainG, gFast, gSlowC whose cUsleep does not return
-// before mainG completes):
-//  1. Fixed_SkipMainStepHandoff (stack-pinned mainG): gMainM releases the
-//     single P and parks in mCStateIdle without stepping child goroutines on
-//     top of mainG's OS stack; workers run gSlowC/gFast with sysmon P retake.
-//  2. Fixed_StacklessMainGWithSysmonRetake (coro mainG): mainG suspends off
-//     gMainM's OS stack; even when gMainM steps gSlowC into blocking cUsleep,
-//     sysmon retakes the P and workerA runs gFast and completes mainG while
-//     gMainM remains inside cUsleep.
+// Models a single-P scheduler (gMainM, workerA, workerB, lazy sysmon, mainG,
+// gFast, and gSlowC whose cUsleep does not return before mainG completes):
+//  1. Fixed_SkipMainStepHandoff (current dev production mechanism in
+//     sched_loop.go): mainG is stack-pinned (rtCanSuspend is false for
+//     isMain && !isCoro), so gMainM releases the single P and parks in
+//     mCStateIdle without stepping child goroutines on top of mainG's OS
+//     stack; workers run gSlowC/gFast with sysmon P retake.
+//  2. DesignModel_StacklessMainGWithSysmonRetake (stackless mainG coroutine
+//     design model, not active on current dev where mainG is stack-pinned):
+//     verifies that if mainG can suspend off gMainM's OS stack and run on
+//     workers, gMainM stepping gSlowC into cUsleep still allows sysmon P
+//     retake + workerA to finish gFast and mainG while gMainM stays in cUsleep.
 //  3. Negative mutant (DirectStepBlockingCOnPinnedMainM): gMainM steps gSlowC
-//     directly on top of stack-pinned mainG without handoff -> mainG is trapped
-//     underneath cUsleep even after sysmon retakes the P and workerA finishes
-//     gFast.
+//     directly on top of stack-pinned mainG without skipMainStep -> mainG is
+//     trapped underneath cUsleep even after sysmon retakes the P and workerA
+//     finishes gFast.
 package gc_test
 
 import (
@@ -63,6 +65,7 @@ type gmCState struct {
 	gSlowC  childCStatus
 	gFast   childCStatus
 	mState  [3]gmCMState // 0=gMainM, 1=workerA, 2=workerB
+	mHasP   [3]bool      // independent per-M P ownership flags for mutual-exclusion checks
 	mWoken  [3]bool
 	pOwner  int8 // -1=free, 0=gMainM, 1=workerA, 2=workerB
 	mainPin bool // true while mainG's stack frame is pinned underneath gMainM
@@ -73,17 +76,23 @@ func (s gmCState) isTerminal() bool {
 }
 
 func (s gmCState) checkSafety() string {
+	if s.pOwner < -1 || s.pOwner > 2 {
+		return fmt.Sprintf("Invariant 1 (P Owner Range): invalid pOwner=%d", s.pOwner)
+	}
 	owners := 0
 	for i := range 3 {
-		if s.pOwner == int8(i) {
+		if s.mHasP[i] {
 			owners++
+			if s.mState[i] == gmCIdle || s.mState[i] == gmCDetached {
+				return fmt.Sprintf("Invariant 1 (P Ownership): idle/detached M%d still owns P", i)
+			}
+		}
+		if s.mHasP[i] != (s.pOwner == int8(i)) {
+			return fmt.Sprintf("Invariant 1 (P Ownership Consistency): mHasP[%d]=%v disagrees with pOwner=%d", i, s.mHasP[i], s.pOwner)
 		}
 	}
-	if s.pOwner < -1 || s.pOwner > 2 || (s.pOwner >= 0 && owners != 1) {
-		return fmt.Sprintf("Invariant 1 (P Mutual Exclusion): invalid pOwner=%d", s.pOwner)
-	}
-	if s.pOwner >= 0 && (s.mState[s.pOwner] == gmCIdle || s.mState[s.pOwner] == gmCDetached) {
-		return fmt.Sprintf("Invariant 1 (P Ownership): idle/detached M%d still owns P", s.pOwner)
+	if owners > 1 {
+		return fmt.Sprintf("Invariant 1 (P Mutual Exclusion): %d Ms simultaneously claim P (%v)", owners, s.mHasP)
 	}
 	return ""
 }
@@ -121,6 +130,7 @@ func gmCNextStates(s gmCState, mode mainCMMode) []gmCEdge {
 		ns.mainG = mgWaitingFast
 		if mode == mainModeSkipMainStep {
 			// Production skipMainStep: release P, wake worker, park gMainM.
+			ns.mHasP[0] = false
 			ns.pOwner = -1
 			ns.mState[0] = gmCIdle
 			ns.mWoken[0] = false
@@ -164,6 +174,7 @@ func gmCNextStates(s gmCState, mode mainCMMode) []gmCEdge {
 		ns := s
 		ns.mState[0] = gmCGo
 		ns.mWoken[0] = false
+		ns.mHasP[0] = true
 		ns.pOwner = 0
 		add("gMainM:wake+reacquireP", ns)
 	}
@@ -178,6 +189,7 @@ func gmCNextStates(s gmCState, mode mainCMMode) []gmCEdge {
 			ns := s
 			ns.mState[w] = gmCGo
 			ns.mWoken[w] = false
+			ns.mHasP[w] = true
 			ns.pOwner = int8(w)
 			add(wName+":acquireP", ns)
 			continue
@@ -206,6 +218,7 @@ func gmCNextStates(s gmCState, mode mainCMMode) []gmCEdge {
 			// Release P when mainG needs gMainM (pinned) or no worker-runnable work remains.
 			if !hasWorkerRunnable(s) || (s.mainG == mgRunnable && s.mainPin) {
 				ns := s
+				ns.mHasP[w] = false
 				ns.pOwner = -1
 				ns.mState[w] = gmCIdle
 				if ns.mainG == mgRunnable && ns.mState[0] == gmCIdle {
@@ -223,6 +236,7 @@ func gmCNextStates(s gmCState, mode mainCMMode) []gmCEdge {
 			holder := s.pOwner
 			ns := s
 			ns.mState[holder] = gmCDetached
+			ns.mHasP[holder] = false
 			ns.pOwner = -1
 			if hasWorkerRunnable(ns) {
 				wakeOneIdleWorker(&ns)
@@ -251,6 +265,7 @@ func exploreMainMChildBlockingC(mode mainCMMode) gmCReport {
 		gSlowC:  ccQueued,
 		gFast:   ccQueued,
 		mState:  [3]gmCMState{gmCGo, gmCIdle, gmCIdle},
+		mHasP:   [3]bool{true, false, false},
 		pOwner:  0,
 		mainPin: true,
 	}
@@ -325,13 +340,13 @@ func runGMPMainMChildBlockingCModel(t *testing.T) {
 		t.Logf("Fixed_SkipMainStepHandoff PASSED: %d states, 0 violations, mainG never trapped by child cUsleep", rep.states)
 	})
 
-	t.Run("Fixed_StacklessMainGWithSysmonRetake", func(t *testing.T) {
+	t.Run("DesignModel_StacklessMainGWithSysmonRetake", func(t *testing.T) {
 		rep := exploreMainMChildBlockingC(mainModeStacklessMainG)
 		if rep.violation != "" || rep.trappedState != nil || rep.states < 8 {
-			t.Fatalf("stackless mainG handoff failed (%d states, viol=%q, trapped=%v)\ntrace: %s",
+			t.Fatalf("stackless mainG design model failed (%d states, viol=%q, trapped=%v)\ntrace: %s",
 				rep.states, rep.violation, rep.trappedState, strings.Join(append(rep.violationTrace, rep.trappedTrace...), " -> "))
 		}
-		t.Logf("Fixed_StacklessMainGWithSysmonRetake PASSED: %d states, 0 violations, mainG completes even while gMainM blocks in cUsleep", rep.states)
+		t.Logf("DesignModel_StacklessMainGWithSysmonRetake PASSED: %d states, 0 violations, mainG completes even while gMainM blocks in cUsleep", rep.states)
 	})
 
 	t.Run("Mutant_DirectStepBlockingCOnPinnedMainM_TrapsMainG", func(t *testing.T) {

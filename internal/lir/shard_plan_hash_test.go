@@ -86,10 +86,18 @@ func TestFormalShardPlanPlatformAttrHashParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FrozenView(base): %v", err)
 	}
-	if ff, ok := fc.Func("example.com/platattr.Work00"); !ok || ff.Platform() != baseDef {
+	ff, ok := fc.Func("example.com/platattr.Work00")
+	if !ok || !ff.Valid() {
+		t.Fatalf("FrozenView missing example.com/platattr.Work00 (ok=%v valid=%v)", ok, ff.Valid())
+	}
+	if ff.Platform() != baseDef {
 		t.Fatalf("FrozenFunc(Work00).Platform() = %+v, want %+v", ff.Platform(), baseDef)
 	}
-	if df, ok := fc.Func("ext.HostSink"); !ok || df.Platform() != baseDecl {
+	df, ok := fc.Func("ext.HostSink")
+	if !ok || !df.Valid() {
+		t.Fatalf("FrozenView missing ext.HostSink (ok=%v valid=%v)", ok, df.Valid())
+	}
+	if df.Platform() != baseDecl {
 		t.Fatalf("FrozenFunc(ext.HostSink).Platform() = %+v, want %+v", df.Platform(), baseDecl)
 	}
 

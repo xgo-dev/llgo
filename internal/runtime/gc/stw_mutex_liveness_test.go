@@ -182,6 +182,7 @@ func checkRTMutexGraphSCC(mut rmMutant, spinNoSTWYield bool) sccLivenessReport {
 	}
 
 	rep := sccLivenessReport{states: len(states)}
+	sampleSet := false
 	for cid, comp := range sccs {
 		isBottom := true
 		hasNonTerminal := false
@@ -207,17 +208,20 @@ func checkRTMutexGraphSCC(mut rmMutant, spinNoSTWYield bool) sccLivenessReport {
 				}
 			}
 		}
-		if isBottom && hasNonTerminal {
+		isBadBottom := isBottom && hasNonTerminal
+		isSTWCycle := stwActive && (len(comp) > 1 || hasSelfLoop)
+		if isBadBottom {
 			rep.terminalBadSCCs++
-			if len(rep.sampleTrace) == 0 {
-				rep.sampleBadSCCSize = len(comp)
-				rep.sampleBadDeadEnds = deadEnds
-				rep.sampleBadSTWActive = stwActive
-				rep.sampleTrace = traceOf(comp[0])
-			}
 		}
-		if stwActive && (len(comp) > 1 || hasSelfLoop) {
+		if isSTWCycle {
 			rep.stwCycleSCCs++
+		}
+		if (isBadBottom || isSTWCycle) && !sampleSet {
+			sampleSet = true
+			rep.sampleBadSCCSize = len(comp)
+			rep.sampleBadDeadEnds = deadEnds
+			rep.sampleBadSTWActive = stwActive
+			rep.sampleTrace = traceOf(comp[0])
 		}
 	}
 	return rep

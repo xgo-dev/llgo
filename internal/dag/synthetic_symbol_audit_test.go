@@ -188,6 +188,11 @@ func checkDeferUnwindPredicateParity(
 			errs = append(errs, fmt.Sprintf("unwind_attrs.go:applyDeferRecoverCallAttrs missing suffix %q", suf))
 		}
 	}
+	// Intentional asymmetry: runtime DWARF unwinding (fault_unix.go) must also
+	// skip ".$deferChain$resume" frames transparently when .$deferChain is
+	// coroutine-split, whereas unwind_attrs.go covers ".$deferChain$resume"
+	// via OpCallIndirect in computePkgMayRecover and the "$resume" branch in
+	// applyResumeFuncAttrs (so only runtimeEH explicitly checks ".$deferChain$resume").
 	chainResume := deferChainSuffix + coro.ResumeSymSuffix
 	if !runtimeEH[chainResume] {
 		errs = append(errs, fmt.Sprintf("fault_unix.go:ehIsCoroDeferUnwindName missing suffix %q", chainResume))
@@ -201,9 +206,10 @@ func checkDeferUnwindPredicateParity(
 }
 
 // TestFormalSyntheticSymbolConsistency verifies zero-drift agreement on
-// synthetic coroutine, defer-unwind, range-over-func $deferChain, and method
-// value ($mval) symbols across goir, preempt, coro, lower/unwind_attrs, and
-// runtime/overlay fault_unix.go.
+// synthetic coroutine and defer-unwind symbols ($resume, $deferUnwind,
+// $resumeUnwind, .$deferChain) across goir, preempt, coro, lower/unwind_attrs,
+// and runtime/overlay fault_unix.go, and confirms $mval method-value thunks
+// lower cleanly from GoIR through LIR.
 func TestFormalSyntheticSymbolConsistency(t *testing.T) {
 	const pkgPath = "main"
 	const src = `package main
@@ -378,6 +384,11 @@ func main() {
 		rdLIR := cgu.Func(pkgPath + ".RangeDeferRecover")
 		if rdLIR == nil || !rdLIR.Spec.HasAttr(lir.AttrNoInline) || !rdLIR.Spec.HasAttr(lir.AttrNoTailCalls) {
 			t.Fatalf("RangeDeferRecover must carry AttrNoInline|AttrNoTailCalls via .$deferChain recover propagation")
+		}
+
+		// Method-value thunk must survive coro + LIR lowering cleanly.
+		if cgu.Func(mvalSym) == nil {
+			t.Fatalf("missing lowered LIR func for method-value thunk %s", mvalSym)
 		}
 	})
 
