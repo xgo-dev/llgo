@@ -51,6 +51,7 @@ var (
 	rtPIdleSeq       uint32 // Futex incremented when a P is released while rtPWaiters > 0
 	rtPWaitersSeq    uint32 // Futex incremented when a P waiter acquires a P
 	rtMainParked     uint32 // 1 while gMainM is parked on gMainM.parkFutex
+	rtMainWaiting    uint32 // >0 while gMainM is waiting in rtMainWaitFlag under rtMultiM
 	rtWorkerPark     uint64 // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
 	rtWorkerWakeSeq  uint32 // Futex word incremented strictly when issuing a wake token
 	rtSpinningMs     uint32
@@ -287,12 +288,13 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 		return
 	}
 	np := rtNumProcs()
+	mainWait := int32(rtAtomicLoadRelaxed32(&rtMainWaiting))
 	detached := int32(rtAtomicLoadRelaxed32(&rtDetachedMs))
 	locked := int32(rtAtomicLoadRelaxed32(&rtLockedMs))
 	needWorker := int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs))
-	// gMainM is thread #1, so worker Ms are bounded by (GOMAXPROCS-1) plus any
-	// detached, locked, or migrating Ms (preventing N+1 oversubscription).
-	maxWorkers := (np - 1) + detached + locked + needWorker
+	// gMainM is thread #1 while active, so worker Ms are bounded by
+	// (GOMAXPROCS-1) + mainWait + detached + locked + needWorker.
+	maxWorkers := (np - 1) + mainWait + detached + locked + needWorker
 	if detached == 0 && locked == 0 && needWorker == 0 {
 		if numG := rtAtomicLoad64(&rtNumG); numG >= 1 && numG-1 < uint64(maxWorkers) {
 			maxWorkers = int32(numG - 1)
@@ -351,8 +353,10 @@ func rtWakeP() {
 	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
+	mainWait := rtAtomicLoadRelaxed32(&rtMainWaiting)
 	if np == 1 && rtAtomicLoadRelaxed32(&rtActiveWorkers) == 0 &&
-		rtAtomicLoadSeq32(&rtMainParked) != 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
+		rtAtomicLoadSeq32(&rtMainParked) != 0 && mainWait == 0 &&
+		rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
 		rtWakeMainM()
 		return
 	}
@@ -370,7 +374,7 @@ func rtWakeP() {
 		}
 	}
 	rtSpawnWorkerMIfAllowed(np - rtPopcount64(running))
-	if rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
+	if mainWait == 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
 		(rtAtomicLoadSeq32(&rtMainParked) != 0 || rtAtomicLoad32(&rtNetpollOwner) == 2) {
 		rtWakeMainM()
 	}

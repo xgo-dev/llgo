@@ -63,6 +63,7 @@ type mState struct {
 	mprofRate       int
 	stackLo         uintptr
 	stackHi         uintptr
+	tlabSeq         uint32
 	poolPinP        int32
 	poolPinDepth    uint32
 

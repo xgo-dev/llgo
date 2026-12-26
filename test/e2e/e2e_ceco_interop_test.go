@@ -1,15 +1,12 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
-	"context"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
 )
 
 // TestE2E_CEcoInterop_ExtPthreadCallbacksAndGC verifies real POSIX
@@ -20,8 +17,7 @@ func TestE2E_CEcoInterop_ExtPthreadCallbacksAndGC(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cecoext\n\ngo 1.24\n")
@@ -64,17 +60,17 @@ static void *short_main(void *p) {
 	return NULL;
 }
 
-int64_t c_run_short_lived_waves(int64_t waves, int64_t batch) {
+int64_t c_run_short_lived_rounds(int64_t rounds, int64_t group_size) {
 	pthread_t tids[8];
 	int64_t vals[8];
-	if (batch > 8) batch = 8;
+	if (group_size > 8) group_size = 8;
 	int64_t total = 0;
-	for (int64_t w = 0; w < waves; w++) {
-		for (int64_t i = 0; i < batch; i++) {
-			vals[i] = w * batch + i + 1;
+	for (int64_t r = 0; r < rounds; r++) {
+		for (int64_t i = 0; i < group_size; i++) {
+			vals[i] = r * group_size + i + 1;
 			if (pthread_create(&tids[i], NULL, short_main, &vals[i]) != 0) return -1;
 		}
-		for (int64_t i = 0; i < batch; i++) {
+		for (int64_t i = 0; i < group_size; i++) {
 			pthread_join(tids[i], NULL);
 			total += vals[i];
 		}
@@ -106,8 +102,8 @@ func readExtStats(attaches, reuses, detaches *uint64)
 //go:linkname cRunExtPthreads C.c_run_ext_pthreads
 func cRunExtPthreads(nthreads, iters int64) int64
 
-//go:linkname cRunShortLivedWaves C.c_run_short_lived_waves
-func cRunShortLivedWaves(waves, batch int64) int64
+//go:linkname cRunShortLivedRounds C.c_run_short_lived_rounds
+func cRunShortLivedRounds(rounds, groupSize int64) int64
 
 //go:linkname cRunExtUncaughtPanic C.c_run_ext_uncaught_panic
 func cRunExtUncaughtPanic() int32
@@ -161,9 +157,9 @@ func main() {
 		println("FAIL_PERSIST", got1, want1, totalCalls.Load())
 		panic("persistent pthread sum mismatch")
 	}
-	const waves, batch = int64(20), int64(4)
-	got2 := cRunShortLivedWaves(waves, batch)
-	nShort := waves * batch
+	const rounds, groupSize = int64(20), int64(4)
+	got2 := cRunShortLivedRounds(rounds, groupSize)
+	nShort := rounds * groupSize
 	want2 := (nShort * (nShort + 1) / 2) * 8
 	if got2 != want2 {
 		println("FAIL_SHORT", got2, want2)
@@ -173,7 +169,7 @@ func main() {
 	runtime.GC()
 	var attaches, reuses, detaches uint64
 	readExtStats(&attaches, &reuses, &detaches)
-	if attaches < uint64(nThreads+nShort) || detaches < uint64(nThreads+nShort) || reuses < uint64(nShort-batch) {
+	if attaches < uint64(nThreads+nShort) || detaches < uint64(nThreads+nShort) || reuses < uint64(nShort-groupSize) {
 		println("FAIL_EXT_STATS", attaches, reuses, detaches)
 		panic("external thread pthread_key destructor recycling mismatch")
 	}
@@ -185,26 +181,22 @@ func main() {
 	if runtime.GOOS == "linux" {
 		ldFlags = []string{"-lpthread"}
 	}
-	for _, opt := range []build.OptLevel{build.OptO0, build.OptO2} {
-		optName := "O0"
-		if opt == build.OptO2 {
-			optName = "O2"
-		}
+	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
-			binPath := filepath.Join(t.TempDir(), "cecoext_"+optName)
-			res, err := drv.Build(context.Background(), build.Config{
-				Dir: modDir, OutputPath: binPath, Target: spec, Mode: build.ModeExe,
-				OptLevel: opt, GCProfile: "precise", CoroMode: "stackless", LDFlags: ldFlags,
-			}, ".")
-			if err != nil {
-				t.Fatalf("Build(%s) failed: %v", optName, err)
-			}
-			got := runNativeBinary(t, res.OutputPath)
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:     modDir,
+				Output:  filepath.Join(t.TempDir(), "cecoext_"+optName),
+				Opt:     "-" + optName,
+				GC:      "precise",
+				Coro:    "stackless",
+				LDFlags: ldFlags,
+			})
+			got := runNativeBinary(t, binPath)
 			if !strings.Contains(got, "EXT_PTHREAD_OK 3800 25920") {
 				t.Fatalf("unexpected output (%s): %q", optName, got)
 			}
 
-			cmd := exec.Command(res.OutputPath, "--uncaught")
+			cmd := exec.Command(binPath, "--uncaught")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			runErr := cmd.Run()
@@ -229,8 +221,7 @@ func TestE2E_CEcoInterop_NestedReentryPanicRecoverAndGC(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ceconest\n\ngo 1.24\n")
@@ -382,15 +373,15 @@ func main() {
 	if runtime.GOOS == "linux" {
 		ldFlags = []string{"-lpthread"}
 	}
-	binPath := filepath.Join(t.TempDir(), "ceconest")
-	res, err := drv.Build(context.Background(), build.Config{
-		Dir: modDir, OutputPath: binPath, Target: spec, Mode: build.ModeExe,
-		OptLevel: build.OptO2, GCProfile: "precise", CoroMode: "stackless", LDFlags: ldFlags,
-	}, ".")
-	if err != nil {
-		t.Fatalf("Build failed: %v", err)
-	}
-	got := runNativeBinary(t, res.OutputPath)
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:     modDir,
+		Output:  filepath.Join(t.TempDir(), "ceconest"),
+		Opt:     "-O2",
+		GC:      "precise",
+		Coro:    "stackless",
+		LDFlags: ldFlags,
+	})
+	got := runNativeBinary(t, binPath)
 	if !strings.Contains(got, "NESTED_REENTRY_OK 125 454") {
 		t.Fatalf("unexpected output: %q", got)
 	}
@@ -402,8 +393,7 @@ func main() {
 // ref-counted multi-pin, safely ignores non-Go pointers, makes double Unpin()
 // idempotent, and allows SetFinalizer/AddCleanup to run after Unpin().
 func TestE2E_CEcoInterop_RuntimePinnerAcrossGCs(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cecopin\n\ngo 1.24\n")
@@ -463,15 +453,15 @@ var (
 )
 
 //go:noinline
-func allocAndPinInC(p1, p2 *runtime.Pinner) {
+func allocAndPinInC(pinA, pinB *runtime.Pinner) {
 	obj := new(payloadBuf)
 	for i := range obj.data {
 		obj.data[i] = byte((0x3B + i*7) & 0xFF)
 	}
 	runtime.AddCleanup(obj, func(tag int32) { cleanupFired.Add(tag) }, int32(1))
 	runtime.SetFinalizer(obj, func(o *payloadBuf) { finalizerFired.Add(1) })
-	p1.Pin(obj)
-	p2.Pin(obj)
+	pinA.Pin(obj)
+	pinB.Pin(obj)
 	cStorePinned(uintptr(unsafe.Pointer(&obj.data[0])), int32(len(obj.data)))
 	obj = nil
 }
@@ -535,8 +525,8 @@ func main() {
 		panic("Pinner.Pin failed to panic on nil or non-pointer")
 	}
 
-	var p1, p2 runtime.Pinner
-	allocAndPinInC(&p1, &p2)
+	var pinA, pinB runtime.Pinner
+	allocAndPinInC(&pinA, &pinB)
 	churnHeap(5)
 	if rc := cVerifyPinned(0x3B); rc != 0 {
 		println("FAIL_PIN_5GC", rc)
@@ -546,15 +536,15 @@ func main() {
 		panic("pinned object finalized prematurely while pinned")
 	}
 
-	p2.Unpin()
+	pinB.Unpin()
 	churnHeap(2)
 	if rc := cVerifyPinned(0x3B); rc != 0 || cleanupFired.Load() != 0 || finalizerFired.Load() != 0 {
 		panic("object corrupted or finalized while second Pinner still holds pin")
 	}
 
 	cClearPinned()
-	p1.Unpin()
-	p1.Unpin()
+	pinA.Unpin()
+	pinA.Unpin()
 	for attempt := 0; attempt < 20; attempt++ {
 		runtime.GC()
 		runtime.Gosched()
@@ -608,27 +598,22 @@ func main() {
 }
 `)
 
-	for _, opt := range []build.OptLevel{build.OptO0, build.OptO2} {
-		optName := "O0"
-		if opt == build.OptO2 {
-			optName = "O2"
-		}
+	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
-			binPath := filepath.Join(t.TempDir(), "cecopin_"+optName)
-			res, err := drv.Build(context.Background(), build.Config{
-				Dir: modDir, OutputPath: binPath, Target: spec, Mode: build.ModeExe,
-				OptLevel: opt, GCProfile: "precise", CoroMode: "stackless",
-			}, ".")
-			if err != nil {
-				t.Fatalf("Build(%s) failed: %v", optName, err)
-			}
-			got := runNativeBinary(t, res.OutputPath)
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:    modDir,
+				Output: filepath.Join(t.TempDir(), "cecopin_"+optName),
+				Opt:    "-" + optName,
+				GC:     "precise",
+				Coro:   "stackless",
+			})
+			got := runNativeBinary(t, binPath)
 			if !strings.Contains(got, "PINNER_GC_OK 1 1") {
 				t.Fatalf("unexpected output (%s): %q", optName, got)
 			}
 
 			// Verify abandoning a Pinner with active pins fatally throws per stdlib contract.
-			cmd := exec.Command(res.OutputPath, "--abandoned-pinner")
+			cmd := exec.Command(binPath, "--abandoned-pinner")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			runErr := cmd.Run()

@@ -186,6 +186,28 @@ func gcFlushLocalCounters(mp *mState) {
 	if mp == nil {
 		return
 	}
+	if rtMultiM == 0 {
+		if lb := mp.localLiveBytes; lb > 0 {
+			mp.localLiveBytes = 0
+			gcLiveBytes += lb
+		}
+		if ta := mp.localTotalAlloc; ta > 0 {
+			mp.localTotalAlloc = 0
+			gcTotalAlloc += ta
+		}
+		if ao := mp.localAllocs; ao > 0 {
+			mp.localAllocs = 0
+			gcTotalAllocs += ao
+		}
+		return
+	}
+	if mp.localLiveBytes == 0 && mp.localTotalAlloc == 0 && mp.localAllocs == 0 {
+		return
+	}
+	gcStatsLock.lock()
+	seq := mp.tlabSeq
+	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
+	rtAtomicFence()
 	if lb := mp.localLiveBytes; lb > 0 {
 		mp.localLiveBytes = 0
 		rtAtomicXadd64(&gcLiveBytes, int64(lb))
@@ -198,6 +220,8 @@ func gcFlushLocalCounters(mp *mState) {
 		mp.localAllocs = 0
 		rtAtomicXadd64(&gcTotalAllocs, int64(ao))
 	}
+	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
+	gcStatsLock.unlock()
 }
 
 //go:nosplit
@@ -216,4 +240,133 @@ func gcFlushAllLocalCounters() {
 			gcTotalAllocs += ao
 		}
 	}
+}
+
+// gcEstimateUnusedTLAB returns the total uncommitted bytes and objects sitting
+// in mp's active TLAB tails. Callers sampling another live M must synchronize
+// through gcReadMStats.
+//
+//go:nosplit
+func gcEstimateUnusedTLAB(mp *mState) (bytes, objs uint64) {
+	if mp == nil {
+		return 0, 0
+	}
+	for bin := 0; bin < gcNumBins; bin++ {
+		cur := rtAtomicLoadPtr(&mp.tlab[bin][0])
+		end := rtAtomicLoadPtr(&mp.tlab[bin][1])
+		if cur == nil || end == nil {
+			continue
+		}
+		c := uintptr(cur)
+		e := uintptr(end)
+		if c < e && e-c <= gcSmallSpan64K {
+			rem := uint64(e - c)
+			elemSz := uint64(gcClassSize(bin >> 1))
+			if elemSz > 0 {
+				bytes += rem
+				objs += rem / elemSz
+			}
+		}
+	}
+	return bytes, objs
+}
+
+// gcReadMStats samples mp's local allocation counters and uncommitted TLAB
+// tails as a single torn-free snapshot via mp.tlabSeq. Caller holds gcStatsLock
+// (or runs with rtMultiM == 0).
+//
+//go:nosplit
+func gcReadMStats(mp *mState) (live, totalBytes, totalObjs, unusedBytes, unusedObjs uint64) {
+	if mp == nil {
+		return 0, 0, 0, 0, 0
+	}
+	if rtMultiM == 0 {
+		ub, uo := gcEstimateUnusedTLAB(mp)
+		return mp.localLiveBytes, mp.localTotalAlloc, mp.localAllocs, ub, uo
+	}
+	for {
+		s1 := rtAtomicLoadSeq32(&mp.tlabSeq)
+		if s1&1 != 0 {
+			rtProcPause()
+			continue
+		}
+		lb := rtAtomicLoad64(&mp.localLiveBytes)
+		ta := rtAtomicLoad64(&mp.localTotalAlloc)
+		ao := rtAtomicLoad64(&mp.localAllocs)
+		ub, uo := gcEstimateUnusedTLAB(mp)
+		rtAtomicFence()
+		if rtAtomicLoadSeq32(&mp.tlabSeq) == s1 {
+			return lb, ta, ao, ub, uo
+		}
+		rtProcPause()
+	}
+}
+
+// rtReadGCAllStats captures a single coherent, monotonic snapshot of GC byte
+// and object counters across global totals and every registered M under
+// gcStatsLock, using each M's tlabSeq to avoid torn TLAB/counter reads.
+//
+//go:nosplit
+func rtReadGCAllStats(live, totalAlloc, totalAllocs, cycles, forced, freed *uint64) {
+	gcStatsLock.lock()
+	var localLive, localTotal, localAllocs, unusedBytes, unusedObjs uint64
+	seenAny := false
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		lb, ta, ao, ub, uo := gcReadMStats(mp)
+		localLive += lb
+		localTotal += ta
+		localAllocs += ao
+		unusedBytes += ub
+		unusedObjs += uo
+		seenAny = true
+	}
+	if !seenAny {
+		if mp := gTLS.m; mp != nil {
+			lb, ta, ao, ub, uo := gcReadMStats(mp)
+			localLive += lb
+			localTotal += ta
+			localAllocs += ao
+			unusedBytes += ub
+			unusedObjs += uo
+		}
+	}
+	if live != nil {
+		tot := rtAtomicLoad64(&gcLiveBytes) + localLive
+		if tot >= unusedBytes {
+			*live = tot - unusedBytes
+		} else {
+			*live = 0
+		}
+	}
+	if totalAlloc != nil {
+		tot := rtAtomicLoad64(&gcTotalAlloc) + localTotal
+		if tot >= unusedBytes {
+			*totalAlloc = tot - unusedBytes
+		} else {
+			*totalAlloc = 0
+		}
+	}
+	if totalAllocs != nil {
+		tot := rtAtomicLoad64(&gcTotalAllocs) + localAllocs
+		if tot >= unusedObjs {
+			*totalAllocs = tot - unusedObjs
+		} else {
+			*totalAllocs = 0
+		}
+	}
+	if cycles != nil {
+		*cycles = gcNumCycles
+	}
+	if forced != nil {
+		*forced = rtAtomicLoad64(&gcNumForcedCycles)
+	}
+	if freed != nil {
+		*freed = gcFreedObjects
+	}
+	gcStatsLock.unlock()
+}
+
+//go:nosplit
+func rtReadGCStats(live, totalAlloc, cycles, freed *uint64) {
+	rtReadGCAllStats(live, totalAlloc, nil, cycles, nil, freed)
 }

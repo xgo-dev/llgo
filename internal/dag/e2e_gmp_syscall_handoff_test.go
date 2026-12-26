@@ -1,14 +1,45 @@
 package dag_test
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 )
+
+func runGMPBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
+	env := make([]string, 0, len(os.Environ())+len(extraEnv))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOMAXPROCS=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, extraEnv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("native binary %s (env=%v) failed: %v\nstdout:\n%s\nstderr:\n%s",
+			binPath, extraEnv, err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("native binary %s (env=%v) produced unexpected stderr:\n%s",
+			binPath, extraEnv, stderr.String())
+	}
+	return stdout.Bytes()
+}
 
 // TestE2E_GMP_ExecStdinPipeConcurrency reproduces the exact self-host
 // os/exec + cmd.Stdin=strings.NewReader + cmd.Wait deadlock across BOTH
@@ -88,7 +119,7 @@ func main() {
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
-			out := strings.TrimSpace(string(runMulticoreBinaryWithEnv(t, binPath, procs)))
+			out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, procs)))
 			if !strings.HasPrefix(out, "PASS exec_stdin ") {
 				t.Fatalf("%s unexpected output: %q", procs, out)
 			}
@@ -199,7 +230,7 @@ func main() {
 		t.Fatalf("llgo build csleephandoff: %v", err)
 	}
 
-	out := strings.TrimSpace(string(runMulticoreBinaryWithEnv(t, binPath, "GOMAXPROCS=2")))
+	out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, "GOMAXPROCS=2")))
 	if !strings.HasPrefix(out, "PASS csleep_handoff ") {
 		t.Fatalf("unexpected output: %q", out)
 	}
@@ -406,7 +437,7 @@ func main() {
 
 	for _, procs := range []string{"GOMAXPROCS=1", "GOMAXPROCS=4"} {
 		t.Run(procs, func(t *testing.T) {
-			out := strings.TrimSpace(string(runMulticoreBinaryWithEnv(t, binPath, procs)))
+			out := strings.TrimSpace(string(runGMPBinaryWithEnv(t, binPath, procs)))
 			if !strings.HasPrefix(out, "PASS lockthread_gomaxprocs ") {
 				t.Fatalf("%s unexpected output: %q", procs, out)
 			}

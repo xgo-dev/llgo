@@ -378,3 +378,132 @@ func TestMulticoreNonParkingHandoffAndInlineChanGC(t *testing.T) {
 	stopGC.Store(true)
 	gcWG.Wait()
 }
+
+var memStatsAllocSink []byte
+
+//go:noinline
+func memStatsOneAlloc() {
+	memStatsAllocSink = make([]byte, 48)
+}
+
+//go:noinline
+func memStatsZeroAlloc(p *int) int {
+	*p++
+	return *p
+}
+
+func TestMulticoreReadMemStatsMonotonicityAndAllocsPerRun(t *testing.T) {
+	origProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(origProcs)
+
+	// 1. Concurrent goroutine bursts immediately followed by testing.AllocsPerRun
+	// (which shrinks GOMAXPROCS to 1, triggering concurrent worker mcache flush
+	// and counter rollback alongside ReadMemStats).
+	for iter := range 32 {
+		var burstWG sync.WaitGroup
+		for w := range 3 {
+			burstWG.Add(1)
+			go func(id int) {
+				defer burstWG.Done()
+				var keep [][]byte
+				for i := range 64 {
+					b := make([]byte, 16+(i&7)*32)
+					b[0] = byte(id)
+					keep = append(keep, b)
+				}
+				runtime.KeepAlive(keep)
+			}(w)
+		}
+		burstWG.Wait()
+
+		n := 0
+		if got := testing.AllocsPerRun(128, func() { _ = memStatsZeroAlloc(&n) }); got != 0 {
+			t.Fatalf("iter %d: zero-alloc AllocsPerRun = %v, want 0", iter, got)
+		}
+		if got := testing.AllocsPerRun(128, memStatsOneAlloc); got != 1 {
+			t.Fatalf("iter %d: one-alloc AllocsPerRun = %v, want 1", iter, got)
+		}
+	}
+
+	// 2. Concurrent ReadMemStats readers under active small/large allocations,
+	// GC cycles, and dynamic GOMAXPROCS transitions must remain strictly
+	// monotonic in cumulative counters (zero wraparound/underflow).
+	var stop atomic.Bool
+	var allocWG, gcWG, readWG sync.WaitGroup
+	for w := range 3 {
+		allocWG.Add(1)
+		go func(id int) {
+			defer allocWG.Done()
+			for !stop.Load() {
+				for i := range 64 {
+					b := make([]byte, 16+(i&15)*24)
+					b[0] = byte(id)
+					if i == 63 {
+						big := make([]byte, 65536)
+						big[0] = byte(id)
+					}
+				}
+				runtime.Gosched()
+			}
+		}(w)
+	}
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		procs := [4]int{4, 1, 4, 2}
+		for step := 0; !stop.Load(); step++ {
+			if step%6 == 0 {
+				runtime.GC()
+			}
+			runtime.GOMAXPROCS(procs[step&3])
+			runtime.Gosched()
+		}
+		runtime.GOMAXPROCS(4)
+	}()
+
+	var errMsg atomic.Pointer[string]
+	recordErr := func(msg string) {
+		s := msg
+		errMsg.CompareAndSwap(nil, &s)
+	}
+	for r := range 3 {
+		readWG.Add(1)
+		go func(rid int) {
+			defer readWG.Done()
+			var prev runtime.MemStats
+			runtime.ReadMemStats(&prev)
+			for i := range 1500 {
+				var cur runtime.MemStats
+				runtime.ReadMemStats(&cur)
+				if cur.Mallocs < prev.Mallocs {
+					recordErr(fmt.Sprintf("reader %d iter %d: Mallocs regressed %d -> %d", rid, i, prev.Mallocs, cur.Mallocs))
+					return
+				}
+				if cur.TotalAlloc < prev.TotalAlloc {
+					recordErr(fmt.Sprintf("reader %d iter %d: TotalAlloc regressed %d -> %d", rid, i, prev.TotalAlloc, cur.TotalAlloc))
+					return
+				}
+				if cur.Frees < prev.Frees {
+					recordErr(fmt.Sprintf("reader %d iter %d: Frees regressed %d -> %d", rid, i, prev.Frees, cur.Frees))
+					return
+				}
+				if cur.NumGC < prev.NumGC {
+					recordErr(fmt.Sprintf("reader %d iter %d: NumGC regressed %d -> %d", rid, i, prev.NumGC, cur.NumGC))
+					return
+				}
+				if cur.TotalAlloc < cur.Alloc {
+					recordErr(fmt.Sprintf("reader %d iter %d: TotalAlloc %d < Alloc %d", rid, i, cur.TotalAlloc, cur.Alloc))
+					return
+				}
+				prev = cur
+			}
+		}(r)
+	}
+	readWG.Wait()
+	stop.Store(true)
+	gcWG.Wait()
+	allocWG.Wait()
+	if p := errMsg.Load(); p != nil {
+		t.Fatal(*p)
+	}
+}

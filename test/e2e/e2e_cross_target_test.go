@@ -1,14 +1,11 @@
-package dag_test
+package e2e
 
 import (
-	"bytes"
-	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/target"
 )
 
 // TestE2E_SyncAtomicStandaloneLink verifies both a sync/atomic-only binary
@@ -16,8 +13,7 @@ import (
 // and a binary importing both sync and sync/atomic (verifying zero duplicate
 // symbol conflicts).
 func TestE2E_SyncAtomicStandaloneLink(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	requireClang(t)
 
 	t.Run("sync_atomic_only", func(t *testing.T) {
 		modDir := t.TempDir()
@@ -111,22 +107,13 @@ func main() {
 	}
 }
 `)
-		wantOut := runStockGoRunRaw(t, modDir)
-		binPath := filepath.Join(t.TempDir(), "syncatomiconly")
-		if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			OptLevel:   build.OptO2,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-		}, "."); err != nil {
-			t.Fatalf("BuildWithMetrics failed: %v", err)
-		}
-		gotOut := runNativeBinaryRaw(t, binPath)
-		if !bytes.Equal(gotOut, wantOut) {
-			t.Fatalf("native output mismatch:\ngot:\n%s\nwant:\n%s", string(gotOut), string(wantOut))
-		}
+		buildAndCompareWithGo(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "syncatomiconly"),
+			Opt:    "-O2",
+			GC:     "precise",
+			Coro:   "stackless",
+		})
 	})
 
 	t.Run("sync_and_sync_atomic_together", func(t *testing.T) {
@@ -163,31 +150,55 @@ func main() {
 	fmt.Printf("sync_atomic=%d,%d,%d,%d\n", total.Load(), mask.Load(), raw, rawMask)
 }
 `)
-		wantOut := runStockGoRunRaw(t, modDir)
-		binPath := filepath.Join(t.TempDir(), "syncandatomic")
-		if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			OptLevel:   build.OptO2,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-		}, "."); err != nil {
-			t.Fatalf("BuildWithMetrics failed: %v", err)
-		}
-		gotOut := runNativeBinaryRaw(t, binPath)
-		if !bytes.Equal(gotOut, wantOut) {
-			t.Fatalf("native output mismatch:\ngot:\n%s\nwant:\n%s", string(gotOut), string(wantOut))
-		}
+		buildAndCompareWithGo(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "syncandatomic"),
+			Opt:    "-O2",
+			GC:     "precise",
+			Coro:   "stackless",
+		})
 	})
 }
 
-// TestE2E_CrossTargetCompile compiles both reflect.MakeFunc/Method and
-// sync/atomic linkable wrappers to LLVM object code across all supported targets.
+func extractTargetTriple(t *testing.T, ir, label string) string {
+	t.Helper()
+	const prefix = `target triple = "`
+	idx := strings.Index(ir, prefix)
+	if idx < 0 {
+		t.Fatalf("IR (%s) missing target triple header", label)
+	}
+	rest := ir[idx+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		t.Fatalf("IR (%s) malformed target triple header", label)
+	}
+	return rest[:end]
+}
+
+func compileIRToObject(t *testing.T, clangPath, ir, label string) []byte {
+	t.Helper()
+	triple := extractTargetTriple(t, ir, label)
+	objPath := filepath.Join(t.TempDir(), label+".o")
+	cmd := exec.Command(clangPath, "-x", "ir", "-O1", "-target", triple, "-Wno-override-module", "-c", "-o", objPath, "-")
+	cmd.Stdin = strings.NewReader(ir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("clang compile IR (%s, triple=%s) failed: %v\n%s", label, triple, err, string(out))
+	}
+	obj, err := os.ReadFile(objPath)
+	if err != nil {
+		t.Fatalf("read compiled object (%s): %v", label, err)
+	}
+	if len(obj) == 0 {
+		t.Fatalf("compiled object (%s) is empty", label)
+	}
+	return obj
+}
+
+// TestE2E_CrossTargetCompile compiles sync/atomic linkable wrappers (and
+// reflect.MakeFunc/Method on native targets) to LLVM IR for all targets and
+// clang object code for native targets using the llgo ir CLI and clang.
 func TestE2E_CrossTargetCompile(t *testing.T) {
-	_, be := requireNativeToolchain(t)
-	cacheDir := sharedE2ECache(t)
-	drv := newTestDriver(t, be, cacheDir)
+	clangPath := requireClang(t)
 
 	modDirReflect := t.TempDir()
 	writeTestFile(t, modDirReflect, "go.mod", "module example.com/xtargetreflect\n\ngo 1.27\n")
@@ -252,38 +263,35 @@ func main() {
 
 	for _, tc := range targets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
-			spec, err := target.Resolve(tc.goos, tc.goarch, "")
-			if err != nil {
-				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
-			}
 			dir := modDirAtomic
 			if tc.withReflect {
 				dir = modDirReflect
 			}
-			emitObj := tc.goarch != "wasm"
-			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
-				Dir:       dir,
-				Target:    spec,
-				OptLevel:  build.OptO1,
-				GCProfile: "precise",
-				CoroMode:  "stackless",
-			}, emitObj, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s/%s) failed: %v", tc.goos, tc.goarch, err)
+			irDump := llgoIR(t, buildOpts{
+				Dir:  dir,
+				Opt:  "-O1",
+				GC:   "precise",
+				Coro: "stackless",
+				Env:  []string{"GOOS=" + tc.goos, "GOARCH=" + tc.goarch},
+			})
+
+			rtIR := extractPackageIR(irDump, "runtime")
+			if rtIR == "" {
+				t.Fatalf("missing runtime IR for %s/%s", tc.goos, tc.goarch)
 			}
-			rtArt := arts["runtime"]
-			if rtArt == nil || (emitObj && len(rtArt.Object) == 0) || rtArt.IR == "" {
-				t.Fatalf("missing compiled runtime artifact for %s/%s", tc.goos, tc.goarch)
-			}
-			if !strings.Contains(rtArt.IR, "internal/runtime/atomic.Xadd") {
+			if !strings.Contains(rtIR, "internal/runtime/atomic.Xadd") {
 				t.Errorf("runtime IR for %s/%s missing internal/runtime/atomic.Xadd", tc.goos, tc.goarch)
 			}
+			if tc.goarch != "wasm" {
+				compileIRToObject(t, clangPath, rtIR, "runtime_"+tc.goos+"_"+tc.goarch)
+			}
 			if tc.withReflect {
-				refArt := arts["reflect"]
-				if refArt == nil || len(refArt.Object) == 0 {
-					t.Fatalf("missing compiled reflect object for %s/%s", tc.goos, tc.goarch)
+				refIR := extractPackageIR(irDump, "reflect")
+				if refIR == "" {
+					t.Fatalf("missing reflect IR for %s/%s", tc.goos, tc.goarch)
 				}
-				if !strings.Contains(rtArt.IR, "runtime.rtReflectMakeFuncCall") {
+				compileIRToObject(t, clangPath, refIR, "reflect_"+tc.goos+"_"+tc.goarch)
+				if !strings.Contains(rtIR, "runtime.rtReflectMakeFuncCall") {
 					t.Errorf("runtime IR for %s/%s missing runtime.rtReflectMakeFuncCall", tc.goos, tc.goarch)
 				}
 			}

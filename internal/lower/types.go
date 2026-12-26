@@ -336,9 +336,9 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 			if i < len(physIdx) {
 				fPhys = physIdx[i]
 			}
-			// On Wasm32, a pointer field inside a struct has memType {ptr, i32},
-			// so extracting field 0 yields PhysPtr.
-			if tl.wordSize == 8 && tl.addrSize == 4 && isSingleGoPtrKind(ft) {
+			// On Wasm32, a pointer field inside a struct has memType GoPtrMemT
+			// ({ptr, i32}), so extracting field 0 yields PhysPtr.
+			if tl.isWrappedGoPtrField(ft) {
 				out = append(out, []int{fPhys, 0})
 				continue
 			}
@@ -358,7 +358,7 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 		}
 		var out [][]int
 		for i := range int(t.ArrayLen()) {
-			if tl.wordSize == 8 && tl.addrSize == 4 && isSingleGoPtrKind(elem) {
+			if tl.isWrappedGoPtrField(elem) {
 				out = append(out, []int{i, 0})
 				continue
 			}
@@ -383,6 +383,30 @@ func isSingleGoPtrKind(t goir.Type) bool {
 		return !t.IsNativeFunc()
 	}
 	return false
+}
+
+// isWrappedGoPtrField reports whether a Go pointer field of type t is stored
+// inside aggregates as the padded GoPtrMemT ({ptr, i32} on Wasm32) rather than
+// a bare PhysPtr, requiring an extra OpSelectN index 0 to unwrap.
+func (tl *typeLowerer) isWrappedGoPtrField(t goir.Type) bool {
+	return tl.goPtrMemT != tl.ptrT && isSingleGoPtrKind(t)
+}
+
+// fieldIsWrappedGoPtr reports whether physical field idx of aggregate aggTID is
+// a wrapped GoPtrMemT ({ptr, i32} on Wasm32) rather than a bare PhysPtr.
+func (tl *typeLowerer) fieldIsWrappedGoPtr(aggTID lir.TypeID, idx int) bool {
+	if tl.goPtrMemT == tl.ptrT || idx < 0 {
+		return false
+	}
+	aggT := tl.cgu.Type(aggTID)
+	switch aggT.Kind() {
+	case lir.PhysStruct:
+		return idx < aggT.NumFields() && aggT.FieldID(idx) == tl.goPtrMemT
+	case lir.PhysArray:
+		return int64(idx) < aggT.ArrayLen() && aggT.Elem().ID() == tl.goPtrMemT
+	default:
+		return false
+	}
 }
 
 func isSignedIntKind(k goir.TypeKind) bool {

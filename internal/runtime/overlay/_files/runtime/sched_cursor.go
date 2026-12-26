@@ -135,3 +135,22 @@ func rtPopResumableAncestor(gp *g, af unsafe.Pointer) unsafe.Pointer {
 	}
 	return target
 }
+
+var (
+	rtCompletedChildResumePC uintptr
+	rtForwardWrapResumePC    uintptr
+	rtRecoverWrapResumePC    uintptr
+	rtRethrowChildResumePC   uintptr
+)
+
+//go:nosplit
+func rtInitCursorTrampolines() {
+	rtCompletedChildResumePC = rtResumeCodePtr(rtCompletedChildResume)
+	rtForwardWrapResumePC = rtResumeCodePtr(rtForwardWrapResume)
+	rtRecoverWrapResumePC = rtResumeCodePtr(rtRecoverWrapResume)
+	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
+	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
+	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)
+	rtLeafChanRecvResumePC = rtResumeCodePtr(leafChanRecvResume)
+	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
+}
