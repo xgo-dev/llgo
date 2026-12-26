@@ -32,8 +32,9 @@ func rtDecAssign(a *rtDec, v uint64) {
 	var buf [24]byte
 	n := 0
 	for v > 0 {
-		buf[n] = byte(v%10 + '0')
-		v /= 10
+		q, r := rtDivMod10U64(v)
+		buf[n] = byte(r + '0')
+		v = q
 		n++
 	}
 	for i := 0; i < n; i++ {

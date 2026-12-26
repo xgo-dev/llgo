@@ -19,6 +19,24 @@ const (
 	rtMaxAlloc = (uintptr(1) << (31 + 17*rtIs64Bit)) - (1 - rtIs64Bit)
 )
 
+// rtDivMod10U64 computes (u/10, u%10) using only shifts, additions, and
+// subtractions so 32-bit freestanding bare-metal targets never reference
+// compiler-rt 64-bit division helpers (__aeabi_uldivmod / __udivdi3).
+func rtDivMod10U64(u uint64) (uint64, uint64) {
+	q := (u >> 1) + (u >> 2)
+	q += q >> 4
+	q += q >> 8
+	q += q >> 16
+	q += q >> 32
+	q >>= 3
+	r := u - (((q << 2) + q) << 1)
+	for r >= 10 {
+		q++
+		r -= 10
+	}
+	return q, r
+}
+
 func rtFormatUint64(u uint64) string {
 	var buf [24]byte
 	i := len(buf)
@@ -27,9 +45,10 @@ func rtFormatUint64(u uint64) string {
 		buf[i] = '0'
 	} else {
 		for u > 0 {
+			q, r := rtDivMod10U64(u)
 			i--
-			buf[i] = byte('0' + u%10)
-			u /= 10
+			buf[i] = byte('0' + r)
+			u = q
 		}
 	}
 	return string(buf[i:])
@@ -145,30 +164,7 @@ func panicunsafestringnilptr() {
 }
 
 func rtFormatInt(n int) string {
-	var buf [24]byte
-	neg := n < 0
-	var u uint64
-	if neg {
-		u = uint64(-n)
-	} else {
-		u = uint64(n)
-	}
-	i := len(buf)
-	if u == 0 {
-		i--
-		buf[i] = '0'
-	} else {
-		for u > 0 {
-			i--
-			buf[i] = byte('0' + u%10)
-			u /= 10
-		}
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	return rtFormatInt64(int64(n))
 }
 
 func panicSliceConvert(sliceLen, arrLen int) {
@@ -646,9 +642,10 @@ func printuint(v uint64) {
 		buf[i] = '0'
 	} else {
 		for v > 0 {
+			q, r := rtDivMod10U64(v)
 			i--
-			buf[i] = byte('0' + v%10)
-			v /= 10
+			buf[i] = byte('0' + r)
+			v = q
 		}
 	}
 	printWriteBytes(unsafe.Pointer(&buf[i]), len(buf)-i)
