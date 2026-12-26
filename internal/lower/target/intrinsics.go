@@ -416,14 +416,90 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 
 	case "runtime.rtAtomicLoad64":
 		return emitLoad(e.I64T, lir.AtomicAcquire, false)
+	case "runtime.rtAtomicLoadRelaxed64":
+		return emitLoad(e.I64T, lir.AtomicMonotonic, false)
 	case "runtime.rtAtomicStore64":
 		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicStoreRelaxed64":
+		return emitStore(lir.AtomicMonotonic)
 	case "runtime.rtAtomicCas64":
 		return emitCas()
 	case "runtime.rtAtomicXadd64":
 		return emitXadd(e.I64T)
 	case "runtime.rtAtomicXchg64":
 		return emitXchg(e.I64T, false)
+
+	// Hot stdlib non-pointer integer atomics (sync/atomic and internal/runtime/atomic).
+	// Pointer atomics remain out-of-line so GC write barriers stay intact; 64-bit
+	// atomics require 64-bit word size so 32-bit targets preserve alignment checks.
+	case "sync/atomic.LoadInt32", "sync/atomic.LoadUint32",
+		"internal/runtime/atomic.Load", "internal/runtime/atomic.Loadint32":
+		return emitLoad(e.I32T, lir.AtomicSeqCst, false)
+	case "internal/runtime/atomic.LoadAcq":
+		return emitLoad(e.I32T, lir.AtomicAcquire, false)
+	case "sync/atomic.StoreInt32", "sync/atomic.StoreUint32",
+		"internal/runtime/atomic.Store", "internal/runtime/atomic.Storeint32":
+		return emitStore(lir.AtomicSeqCst)
+	case "internal/runtime/atomic.StoreRel":
+		return emitStore(lir.AtomicRelease)
+	case "sync/atomic.AddInt32", "sync/atomic.AddUint32",
+		"internal/runtime/atomic.Xadd", "internal/runtime/atomic.Xaddint32":
+		return emitXadd(e.I32T)
+	case "sync/atomic.SwapInt32", "sync/atomic.SwapUint32",
+		"internal/runtime/atomic.Xchg", "internal/runtime/atomic.Xchgint32":
+		return emitXchg(e.I32T, false)
+	case "sync/atomic.CompareAndSwapInt32", "sync/atomic.CompareAndSwapUint32",
+		"internal/runtime/atomic.Cas", "internal/runtime/atomic.Casint32", "internal/runtime/atomic.CasRel":
+		return emitCas()
+
+	case "sync/atomic.LoadInt64", "sync/atomic.LoadUint64",
+		"internal/runtime/atomic.Load64", "internal/runtime/atomic.Loadint64":
+		if e.WordSize == 8 {
+			return emitLoad(e.I64T, lir.AtomicSeqCst, false)
+		}
+	case "internal/runtime/atomic.LoadAcq64":
+		if e.WordSize == 8 {
+			return emitLoad(e.I64T, lir.AtomicAcquire, false)
+		}
+	case "sync/atomic.StoreInt64", "sync/atomic.StoreUint64",
+		"internal/runtime/atomic.Store64", "internal/runtime/atomic.Storeint64":
+		if e.WordSize == 8 {
+			return emitStore(lir.AtomicSeqCst)
+		}
+	case "internal/runtime/atomic.StoreRel64":
+		if e.WordSize == 8 {
+			return emitStore(lir.AtomicRelease)
+		}
+	case "sync/atomic.AddInt64", "sync/atomic.AddUint64",
+		"internal/runtime/atomic.Xadd64", "internal/runtime/atomic.Xaddint64":
+		if e.WordSize == 8 {
+			return emitXadd(e.I64T)
+		}
+	case "sync/atomic.SwapInt64", "sync/atomic.SwapUint64",
+		"internal/runtime/atomic.Xchg64", "internal/runtime/atomic.Xchgint64":
+		if e.WordSize == 8 {
+			return emitXchg(e.I64T, false)
+		}
+	case "sync/atomic.CompareAndSwapInt64", "sync/atomic.CompareAndSwapUint64",
+		"internal/runtime/atomic.Cas64", "internal/runtime/atomic.Casint64":
+		if e.WordSize == 8 {
+			return emitCas()
+		}
+
+	case "sync/atomic.LoadUintptr", "internal/runtime/atomic.Loaduintptr", "internal/runtime/atomic.Loaduint":
+		return emitLoad(e.WordT, lir.AtomicSeqCst, false)
+	case "internal/runtime/atomic.LoadAcquintptr":
+		return emitLoad(e.WordT, lir.AtomicAcquire, false)
+	case "sync/atomic.StoreUintptr", "internal/runtime/atomic.Storeuintptr":
+		return emitStore(lir.AtomicSeqCst)
+	case "internal/runtime/atomic.StoreReluintptr":
+		return emitStore(lir.AtomicRelease)
+	case "sync/atomic.AddUintptr", "internal/runtime/atomic.Xadduintptr":
+		return emitXadd(e.WordT)
+	case "sync/atomic.SwapUintptr", "internal/runtime/atomic.Xchguintptr":
+		return emitXchg(e.WordT, false)
+	case "sync/atomic.CompareAndSwapUintptr", "internal/runtime/atomic.Casuintptr":
+		return emitCas()
 
 	case "runtime.rtAtomicLoadPtr":
 		return emitLoad(e.PtrT, lir.AtomicAcquire, true)
@@ -445,7 +521,7 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 			var tmpl string
 			switch e.Target.GOARCH {
 			case "arm64":
-				tmpl = "yield"
+				tmpl = "isb"
 			case "amd64", "386":
 				tmpl = "pause"
 			}

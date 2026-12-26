@@ -55,15 +55,19 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		}
 	}
 
-	// 4. Reload ONLY demanded values live across this suspend site from frame.
+	// 4. Reload ONLY demanded values live across this suspend site from frame,
+	//    and immediately clear pointer-bearing spill slots so dead heap objects
+	//    are never pinned in an active coroutine frame across post-resume calls.
 	for _, origV := range site.LiveAcross {
-		if !e.ssa.isValDemanded(nid, origV) {
-			continue
-		}
 		slotIdx := e.plan.valToSlot[origV]
-		loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID())
-		m = mLoad
-		e.bindLocal(nid, origV, loaded)
+		if e.ssa.isValDemanded(nid, origV) {
+			loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID())
+			m = mLoad
+			e.bindLocal(nid, origV, loaded)
+		}
+		if slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) && e.plan.layout.Slots[slotIdx].hasPtr {
+			m = emitZeroSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx])
+		}
 	}
 
 	// 5. Rematerialize ONLY demanded conditionally-pruned pure offsets/projections in topological order.

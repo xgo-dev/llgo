@@ -143,10 +143,17 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 		zBits := make([]uint64, slotWords)
 		copy(zBits, allPtrSlots)
 		for _, lv := range fl.Sites[n.siteIdx].LiveAcross {
+			slot, ok := plan.valToSlot[lv]
+			if ok && slot >= 0 && slot < nSlots && fl.Slots[slot].hasPtr {
+				// Pointer slots are cleared right after reload in emitChildDone
+				// so dead heap values are never pinned in an active resume frame
+				// across non-suspending calls (such as runtime.GC()).
+				continue
+			}
 			if idx, ok := valIdx[lv]; ok {
 				fBits[idx>>6] |= 1 << uint(idx&63)
 			}
-			if slot, ok := plan.valToSlot[lv]; ok && slot >= 0 && slot < nSlots {
+			if ok && slot >= 0 && slot < nSlots {
 				zBits[slot>>6] &^= 1 << uint(slot&63)
 			}
 		}

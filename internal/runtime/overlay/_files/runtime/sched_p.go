@@ -153,6 +153,12 @@ func rtTryAcquirePSlot(idx int32) *pState {
 		if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
 			pp := &rtAllP[idx]
 			pp.id = idx
+			hi := uint32(idx + 1)
+			for cur := rtAtomicLoadRelaxed32(&rtHighWaterP); hi > cur; cur = rtAtomicLoadRelaxed32(&rtHighWaterP) {
+				if rtAtomicCas32(&rtHighWaterP, cur, hi) {
+					break
+				}
+			}
 			rtAtomicOr64(&rtActivePMask, bit)
 			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 				rtSysmonWake()

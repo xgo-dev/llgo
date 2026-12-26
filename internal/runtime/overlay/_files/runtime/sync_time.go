@@ -10,10 +10,11 @@ import "unsafe"
 const syncTableBuckets = 64
 
 type semaWaiter struct {
-	addr  *uint32
-	g     *g
-	next  *semaWaiter
-	woken uint32
+	addr     *uint32
+	g        *g
+	next     *semaWaiter
+	woken    uint32
+	isInline bool
 }
 
 type leafSemaFrame struct {
@@ -22,12 +23,45 @@ type leafSemaFrame struct {
 }
 
 type semaBucketList struct {
-	lock rtMutex
-	head *semaWaiter
-	tail *semaWaiter
+	lock  rtMutex
+	nwait uint32
+	head  *semaWaiter
+	tail  *semaWaiter
+	_pad  [40]byte
 }
 
 var rtSemaTable [syncTableBuckets]semaBucketList
+
+//go:nosplit
+func rtSyncCanSpin(i int) bool {
+	if i >= 4 {
+		return false
+	}
+	np := rtNumProcs()
+	if np <= 1 || rtNumCPU() <= 1 {
+		return false
+	}
+	running := rtPopcount64(rtAtomicLoad64(&rtRunningPMask) & rtValidPMask(np))
+	idle := np - running
+	if idle+int32(rtAtomicLoadRelaxed32(&rtSpinningMs)) >= np-1 {
+		return false
+	}
+	if mp := rtCurrentM(); mp != nil {
+		if pp := (*pState)(mp.p); pp != nil && !pRunqEmpty(pp) {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+func rtSyncDoSpin() {
+	if GOARCH == "arm64" {
+		rtSpinPause(4)
+	} else {
+		rtSpinPause(30)
+	}
+}
 
 //go:nosplit
 func semaBucket(addr uintptr) int {
@@ -37,7 +71,7 @@ func semaBucket(addr uintptr) int {
 //go:nosplit
 func rtCanSemaAcquire(s *uint32) bool {
 	for {
-		v := rtAtomicLoad32(s)
+		v := rtAtomicLoadSeq32(s)
 		if v == 0 {
 			return false
 		}
@@ -48,14 +82,35 @@ func rtCanSemaAcquire(s *uint32) bool {
 }
 
 //go:nosplit
+func initInlineSemaLeaf(gp *g, w *semaWaiter) unsafe.Pointer {
+	gp.inlineLeafInUse = true
+	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
+	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	f := (*leafSemaFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
+	f.w = w
+	return unsafe.Pointer(&f.hdr)
+}
+
+//go:nosplit
 func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, retOut
 	f := (*leafSemaFrame)(frame)
-	if f.w == nil || rtAtomicLoad32(&f.w.woken) == 0 {
+	w := f.w
+	if w == nil || rtAtomicLoad32(&w.woken) == 0 {
 		gopark(waitReasonSema)
 		return coroSuspended
 	}
 	f.w = nil
+	if w.isInline {
+		gp := w.g
+		w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
+		if gp != nil {
+			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+				gp.inlineLeafInUse = false
+			}
+			gp.inlineSemaInUse = false
+		}
+	}
 	return coroDone
 }
 
@@ -70,12 +125,38 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
 	lst := &rtSemaTable[b]
-	// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
-	w := (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
-	w.addr, w.g = s, rtCurrentG()
+	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&lst.nwait) == 0 && rtSyncCanSpin(0) {
+		spinMax := 6
+		if GOARCH != "arm64" {
+			spinMax = 20
+		}
+		for spin := 0; spin < spinMax; spin++ {
+			rtProcPause()
+			if rtAtomicLoadRelaxed32(s) != 0 && rtCanSemaAcquire(s) {
+				return
+			}
+		}
+	}
+	gp := rtCurrentG()
+	var w *semaWaiter
+	if gp != nil && !gp.inlineSemaInUse {
+		gp.inlineSemaInUse = true
+		w = &gp.inlineSema
+		w.addr, w.g, w.next, w.woken, w.isInline = s, gp, nil, 0, true
+	} else {
+		// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
+		w = (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
+		w.addr, w.g = s, gp
+	}
 	lst.lock.lock()
+	rtAtomicXadd32(&lst.nwait, 1)
 	if rtCanSemaAcquire(s) {
+		rtAtomicXadd32(&lst.nwait, -1)
 		lst.lock.unlock()
+		if w.isInline {
+			w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
+			gp.inlineSemaInUse = false
+		}
 		return
 	}
 	if lst.head == nil {
@@ -92,13 +173,27 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if rtCanSuspend() {
 		gopark(waitReasonSema)
 		lst.lock.unlock()
-		frame := (*leafSemaFrame)(coroPoolAlloc(unsafe.Sizeof(leafSemaFrame{})))
-		frame.w = w
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSemaResume))
+		var frameRaw unsafe.Pointer
+		if gp != nil && !gp.inlineLeafInUse {
+			frameRaw = initInlineSemaLeaf(gp, w)
+		} else {
+			frame := (*leafSemaFrame)(coroPoolAlloc(unsafe.Sizeof(leafSemaFrame{})))
+			frame.w = w
+			frameRaw = unsafe.Pointer(frame)
+		}
+		pc := rtLeafSemaResumePC
+		if pc == 0 {
+			pc = rtResumeCodePtr(leafSemaResume)
+		}
+		rtPublishLeafFrame(frameRaw, pc)
 		return
 	}
 	lst.lock.unlock()
 	rtMainWaitFlag(&w.woken)
+	if w.isInline {
+		w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
+		gp.inlineSemaInUse = false
+	}
 }
 
 //go:nosplit
@@ -106,12 +201,24 @@ func rtSemaRelease(s *uint32, handoff bool) {
 	if s == nil {
 		return
 	}
+	rtAtomicXadd32(s, 1)
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
 	lst := &rtSemaTable[b]
+	if rtAtomicLoadSeq32(&lst.nwait) == 0 {
+		return
+	}
 	lst.lock.lock()
+	if rtAtomicLoadRelaxed32(&lst.nwait) == 0 {
+		lst.lock.unlock()
+		return
+	}
 	var prev *semaWaiter
 	for cur := lst.head; cur != nil; cur = cur.next {
 		if cur.addr == s {
+			if !rtCanSemaAcquire(s) {
+				lst.lock.unlock()
+				return
+			}
 			if prev != nil {
 				prev.next = cur.next
 			} else {
@@ -121,6 +228,7 @@ func rtSemaRelease(s *uint32, handoff bool) {
 				lst.tail = prev
 			}
 			cur.next = nil
+			rtAtomicXadd32(&lst.nwait, -1)
 			gp := cur.g
 			rtAtomicStore32(&cur.woken, 1)
 			lst.lock.unlock()
@@ -133,7 +241,6 @@ func rtSemaRelease(s *uint32, handoff bool) {
 		}
 		prev = cur
 	}
-	rtAtomicXadd32(s, 1)
 	lst.lock.unlock()
 }
 
@@ -603,142 +710,4 @@ func rtTimerNotifySched() {
 		rtWakeP()
 	}
 	rtWakeMainM()
-}
-
-//go:nosplit
-func rtTimerPushNew(t *rtTimer) {
-	if t.when > 0 {
-		rtTimerLockForPush()
-		t.active = true
-		rtTimerHeapPushLocked(t)
-		rtTimerLock.unlock()
-		rtTimerNotifySched()
-	}
-}
-
-//go:nosplit
-func rtTimerNew(when, period int64, wakeG *g) *rtTimer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.when = when
-	t.period = period
-	t.wakeG = wakeG
-	t.heapIdx = -1
-	rtTimerPushNew(t)
-	return t
-}
-
-//go:nosplit
-func rtTimerNewWithFunc(when, period int64, f func(any, uintptr, int64), arg any, seq uintptr) unsafe.Pointer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.initTimer = true
-	t.when = when
-	t.period = period
-	t.f = f
-	t.arg = arg
-	t.seq = seq
-	t.heapIdx = -1
-	rtTimerPushNew(t)
-	return unsafe.Pointer(t)
-}
-
-//go:nosplit
-func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.when = when
-	t.period = period
-	t.rawCb = cb
-	t.rawArg = arg
-	t.heapIdx = -1
-	rtTimerPushNew(t)
-	return unsafe.Pointer(t)
-}
-
-//go:nosplit
-func rtTimerStop(p unsafe.Pointer) bool {
-	if p == nil {
-		return false
-	}
-	t := (*rtTimer)(p)
-	rtTimerLock.lock()
-	was := t.active
-	if was {
-		rtTimerHeapRemoveLocked(t)
-		t.active = false
-	}
-	rtTimerLock.unlock()
-	return was
-}
-
-//go:nosplit
-func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
-	if p == nil {
-		return false
-	}
-	t := (*rtTimer)(p)
-	if when > 0 {
-		rtTimerLockForPush()
-	} else {
-		rtTimerLock.lock()
-	}
-	was := t.active
-	if was {
-		rtTimerHeapRemoveLocked(t)
-	}
-	t.when = when
-	t.period = period
-	rtAtomicStore32(&t.fired, 0)
-	if when > 0 {
-		t.active = true
-		rtTimerHeapPushLocked(t)
-	} else {
-		t.active = false
-	}
-	rtTimerLock.unlock()
-	if when > 0 {
-		rtTimerNotifySched()
-	}
-	return was
-}
-
-//go:nosplit
-func leafSleepResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_, _ = tls, retOut
-	f := (*leafSleepFrame)(frame)
-	if f.tm == nil || rtAtomicLoad32(&f.tm.fired) == 0 {
-		gopark(waitReasonSleep)
-		return coroSuspended
-	}
-	f.tm = nil
-	return coroDone
-}
-
-//go:nosplit
-func rtSleepNs(ns int64) {
-	if ns <= 0 {
-		return
-	}
-	deadline := osNanotime() + ns
-	if rtCanSuspend() {
-		gp := rtCurrentG()
-		t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-		t.when = deadline
-		t.wakeG = gp
-		t.heapIdx = -1
-		frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
-		frame.tm = t
-		rtTimerLockForPush()
-		t.active = true
-		rtTimerHeapPushLocked(t)
-		gopark(waitReasonSleep)
-		rtTimerLock.unlock()
-		rtTimerNotifySched()
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSleepResume))
-		return
-	}
-	if rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
-		t := rtTimerNew(deadline, 0, rtCurrentG())
-		rtMainWaitFlag(&t.fired)
-		return
-	}
-	osSleepNs(ns)
 }

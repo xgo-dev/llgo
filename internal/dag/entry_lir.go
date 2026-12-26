@@ -7,6 +7,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
@@ -16,6 +17,7 @@ import (
 
 type entryMainOpts struct {
 	initArgsEnvSym string
+	runMainSym     string
 	noUnwind       bool
 }
 
@@ -85,6 +87,20 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declareVoidGoFunc(sym)
 	}
 	declareVoidGoFunc(mainSym)
+	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
+		declared[opts.runMainSym] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: opts.runMainSym,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params: []lir.ParamSpec{
+					{TypeID: tyPtr},
+				},
+			},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	}
 
 	var params []lir.ParamSpec
 	var mainAttr lir.FuncAttr
@@ -130,7 +146,12 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			blk.AddValue(lir.OpCall, tyVoid, 0, sym)
 		}
 	}
-	blk.AddValue(lir.OpCall, tyVoid, 0, mainSym)
+	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
+		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
+		blk.AddValue(lir.OpCall, tyVoid, 0, opts.runMainSym, mainPtr.ID)
+	} else {
+		blk.AddValue(lir.OpCall, tyVoid, 0, mainSym)
+	}
 	zero := blk.AddValue(lir.OpConstInt, tyI32, 0, "")
 	blk.Set(lir.BlockRet, []lir.ValueID{zero.ID}, nil)
 
@@ -352,6 +373,17 @@ func planExeEntryMain(
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
 		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
 			opts.initArgsEnvSym = "runtime.initArgsEnv"
+		}
+	}
+	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && prepared.facts != nil {
+		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == coro.ModeStackless {
+			mainSym := prepared.entryPkgPath + ".main"
+			caps := prepared.facts.ProgramCaps()
+			if prepared.facts.Func(mainSym).MaySuspend() ||
+				(caps.RuntimeInitFlags&goir.UsesConcurrency) != 0 ||
+				!prepared.facts.ClosedTypeDomain() {
+				opts.runMainSym = "runtime.rtRunMain"
+			}
 		}
 	}
 	return initSyms, opts

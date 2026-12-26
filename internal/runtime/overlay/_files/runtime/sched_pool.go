@@ -64,9 +64,7 @@ func rtAllocG() *g {
 			return gp
 		}
 	}
-	allNext := gp.allNext
-	memclrNoHeapPointers(unsafe.Pointer(gp), unsafe.Sizeof(g{}))
-	gp.allNext = allNext
+	memclrNoHeapPointers(unsafe.Pointer(gp), unsafe.Offsetof(g{}.allNext))
 	gp.goid = rtNextGoid(mp)
 	return gp
 }
@@ -117,6 +115,14 @@ func gcScanOneG(gp *g) {
 		}
 		gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
 	}
+	if gp.inlineSemaInUse {
+		if gp.inlineSema.addr != nil {
+			gcShade(unsafe.Pointer(gp.inlineSema.addr))
+		}
+		if gp.inlineSema.next != nil {
+			gcShade(unsafe.Pointer(gp.inlineSema.next))
+		}
+	}
 }
 
 // gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
@@ -147,11 +153,26 @@ func rtFreeG(gp *g) {
 	gp.coroArg = nil
 	gp.profLabels = nil
 	gp.inlineSudogInUse = false
-	gp.inlineLeafInUse = false
 	gp.inlineSudog.g = nil
 	gp.inlineSudog.elem = nil
 	gp.inlineSudog.ch = nil
-	gp.inlineLeaf.frame.sg = nil
+	gp.inlineSudog.next = nil
+	gp.inlineSudog.prev = nil
+	if gp.inlineLeafInUse {
+		gp.inlineLeaf.cframeRaw[1] = 0
+		gp.inlineLeaf.frame.hdr.child = nil
+		gp.inlineLeaf.frame.sg = nil
+		memclrNoHeapPointers(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
+		gp.inlineLeafInUse = false
+	} else {
+		gp.inlineLeaf.frame.sg = nil
+	}
+	if gp.inlineSemaInUse {
+		gp.inlineSema.addr = nil
+		gp.inlineSema.g = nil
+		gp.inlineSema.next = nil
+		gp.inlineSemaInUse = false
+	}
 	mp := rtCurrentM()
 	if mp != nil {
 		gp.schedNext = (*g)(mp.gFreeCache)
@@ -242,10 +263,10 @@ func releaseSudog(sg *sudog) {
 func rtChanCurG() (*g, bool) {
 	t := rtCurTLS()
 	mp, gp := t.m, (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain {
+	if gp == nil && mp != nil && mp.isMain && !rtSched.mainG.isMainCoro {
 		gp = &rtSched.mainG
 	}
-	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro) && gp.lockedCount == 0
+	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || gp.isMainCoro) && gp.lockedCount == 0
 }
 
 //go:nosplit
@@ -307,9 +328,16 @@ func chanZeroElem(dst unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func rtIncNumG() {
+	if mp := rtCurrentM(); mp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
+			rtAtomicStoreRelaxed64(&pp.coroDelta, pp.coroDelta+1)
+			rtAtomicStoreRelaxed64(&pp.coroCreated, pp.coroCreated+1)
+			return
+		}
+	}
 	if rtMultiM == 0 {
 		rtAtomicStore64(&rtNumG, rtNumG+1)
-		rtGoroutinesCreated++
+		rtAtomicStore64(&rtGoroutinesCreated, rtGoroutinesCreated+1)
 	} else {
 		rtAtomicXadd64(&rtNumG, 1)
 		rtAtomicXadd64(&rtGoroutinesCreated, 1)
@@ -317,8 +345,76 @@ func rtIncNumG() {
 }
 
 //go:nosplit
+func rtDecNumG() {
+	if mp := rtCurrentM(); mp != nil {
+		if pp := (*pState)(mp.p); pp != nil {
+			rtAtomicStoreRelaxed64(&pp.coroDelta, pp.coroDelta-1)
+			return
+		}
+	}
+	if rtMultiM == 0 {
+		rtAtomicStore64(&rtNumG, rtNumG-1)
+	} else {
+		rtAtomicXadd64(&rtNumG, -1)
+	}
+}
+
+// rtLiveGoroutines sums baseline rtNumG with per-P coroDelta entries so
+// hot spawn/exit paths avoid global atomic RMW contention.
+//
+//go:nosplit
+func rtLiveGoroutines() uint64 {
+	total := int64(rtAtomicLoadRelaxed64(&rtNumG))
+	if rtMultiM == 0 {
+		total += int64(rtAtomicLoadRelaxed64(&rtAllP[0].coroDelta))
+	} else {
+		n := int(rtAtomicLoad32(&rtHighWaterP))
+		if n < 1 {
+			n = 1
+		}
+		if n > rtMaxP {
+			n = rtMaxP
+		}
+		for i := 0; i < n; i++ {
+			total += int64(rtAtomicLoadRelaxed64(&rtAllP[i].coroDelta))
+		}
+	}
+	if total < 0 {
+		return 0
+	}
+	return uint64(total)
+}
+
+// rtTotalGoroutinesCreated sums baseline rtGoroutinesCreated with per-P
+// creation counters for runtime/metrics reporting.
+//
+//go:nosplit
+func rtTotalGoroutinesCreated() uint64 {
+	total := rtAtomicLoadRelaxed64(&rtGoroutinesCreated)
+	if rtMultiM == 0 {
+		total += rtAtomicLoadRelaxed64(&rtAllP[0].coroCreated)
+	} else {
+		n := int(rtAtomicLoad32(&rtHighWaterP))
+		if n < 1 {
+			n = 1
+		}
+		if n > rtMaxP {
+			n = rtMaxP
+		}
+		for i := 0; i < n; i++ {
+			total += rtAtomicLoadRelaxed64(&rtAllP[i].coroCreated)
+		}
+	}
+	return total
+}
+
+//go:nosplit
 func rtFinishG(gp *g) {
-	if gp == nil || gp.isMain {
+	if gp == nil {
+		return
+	}
+	if gp.isMain {
+		rtFinishMainG(gp)
 		return
 	}
 	if gp.needWorkerM {
@@ -332,11 +428,7 @@ func rtFinishG(gp *g) {
 		gp.lockedCount = 0
 		gp.lockedM = nil
 	}
-	if rtMultiM == 0 {
-		rtAtomicStore64(&rtNumG, rtNumG-1)
-	} else {
-		rtAtomicXadd64(&rtNumG, -1)
-	}
+	rtDecNumG()
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnExitG(gp)
 	}

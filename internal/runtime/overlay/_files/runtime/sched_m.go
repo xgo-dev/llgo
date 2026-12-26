@@ -12,24 +12,28 @@ const (
 	rtMaxM              = 512
 	rtLocalQSize        = 256
 	rtLocalQMask        = rtLocalQSize - 1
-	rtMaxSpinningM      = 2
 	rtWatchdogTimeoutNs = 1_000_000
 )
 
 type pState struct {
 	id             int32
-	_pad0          [60]byte
+	_pad0          [124]byte
 	runqHead       uint32
+	_padHead       [124]byte
 	runqTail       uint32
-	runnext        unsafe.Pointer
 	runnextStreak  int32
 	schedTick      uint32
 	directHandoffs uint32
 	runnextGen     uint32
+	_padAlign      uint32
+	runnext        unsafe.Pointer
 	m              unsafe.Pointer // *mState (atomic owner while running)
+	_padTail       [88]byte
 	runq           [rtLocalQSize]*g
+	coroDelta      uint64 // Owner-written two's-complement live goroutine delta (isolated 128B line)
+	coroCreated    uint64 // Owner-written created goroutine counter
 	poolPinned     uint32
-	_pad1          [44]byte
+	_pad1          [108]byte
 }
 
 var (
@@ -37,77 +41,31 @@ var (
 	rtAllM           unsafe.Pointer // Lock-free append-only *mState list head
 	rtMainInited     uint32
 	rtSingleMainM    uint32 // 1 while single-M fast path is active (no sysmon, workers, or foreign Ms)
+	rtNumCPUVal      uint32 // Cached host CPU count populated once at runtime init
 	rtMaxProcsVal    uint32
-	rtProcsShrinking uint32 // Non-zero while GOMAXPROCS shrink drains active sync.Pool pins
-	rtActiveWorkers  uint32 // Total spawned worker Ms (excluding gMainM and sysmon)
-	rtSpawningMs     uint32 // In-flight worker spawns not yet entered rtWorkerLoop
-	rtDetachedMs     uint32 // Ms detached from P during blocking syscalls/C-calls
-	rtLockedMs       uint32 // Ms parked synchronously for LockOSThread
-	rtNeedWorkerMs   uint32 // Child goroutines migrating off gMainM for LockOSThread
-	rtRunningPMask   uint64 // Authoritative atomic bitmask of currently owned Ps
-	rtActivePMask    uint64 // Bitmask of running Ps and idle Ps with local runnable work
-	rtPWaiters       uint32 // Syscall/main Ms waiting to reacquire a P
-	rtPYieldTickets  uint32 // Yield tickets bounding yields to <= 1 P-holding M per waiter
-	rtPIdleSeq       uint32 // Futex incremented when a P is released while rtPWaiters > 0
-	rtPWaitersSeq    uint32 // Futex incremented when a P waiter acquires a P
-	rtMainParked     uint32 // 1 while gMainM is parked on gMainM.parkFutex
-	rtMainWaiting    uint32 // >0 while gMainM is waiting in rtMainWaitFlag under rtMultiM
-	rtWorkerPark     uint64 // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
-	rtWorkerWakeSeq  uint32 // Futex word incremented strictly when issuing a wake token
+	rtHighWaterP     uint32 = 1 // Monotonic high-water count of Ps ever acquired
+	rtProcsShrinking uint32     // Non-zero while GOMAXPROCS shrink drains active sync.Pool pins
+	rtActiveWorkers  uint32     // Total spawned worker Ms (excluding gMainM and sysmon)
+	rtSpawningMs     uint32     // In-flight worker spawns not yet entered rtWorkerLoop
+	rtDetachedMs     uint32     // Ms detached from P during blocking syscalls/C-calls
+	rtLockedMs       uint32     // Ms parked synchronously for LockOSThread
+	rtNeedWorkerMs   uint32     // Child goroutines migrating off gMainM for LockOSThread
+	rtRunningPMask   uint64     // Authoritative atomic bitmask of currently owned Ps
+	rtActivePMask    uint64     // Bitmask of running Ps and idle Ps with local runnable work
+	rtPWaiters       uint32     // Syscall/main Ms waiting to reacquire a P
+	rtPYieldTickets  uint32     // Yield tickets bounding yields to <= 1 P-holding M per waiter
+	rtPIdleSeq       uint32     // Futex incremented when a P is released while rtPWaiters > 0
+	rtPWaitersSeq    uint32     // Futex incremented when a P waiter acquires a P
+	rtMainParked     uint32     // 1 while gMainM is parked on gMainM.parkFutex
+	rtMainWaiting    uint32     // >0 while gMainM is waiting in rtMainWaitFlag under rtMultiM
+	rtWorkerPark     uint64     // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
+	rtWorkerWakeSeq  uint32     // Futex word incremented strictly when issuing a wake token
 	rtSpinningMs     uint32
 	rtWatchdogArmed  uint32 // 1 while one parked worker sleeps with bounded watchdog timeout
 	rtNetpollOwner   uint32 // 0=none, 1=worker M, 2=main M0
 	rtWorkerEntryPC  unsafe.Pointer
 	rtSysmonEntryPC  unsafe.Pointer
 )
-
-//go:nosplit
-func rtIdleWorkerCount() uint32 {
-	return uint32(rtAtomicLoad64(&rtWorkerPark) >> 32)
-}
-
-//go:nosplit
-func rtTotalParkedWorkers() uint32 {
-	return rtIdleWorkerCount() + rtAtomicLoad32(&rtLockedMs)
-}
-
-//go:nosplit
-func rtWorkerParkEnter() {
-	rtAtomicXadd64(&rtWorkerPark, 1<<32)
-}
-
-//go:nosplit
-func rtWorkerParkExit() {
-	for {
-		st := rtAtomicLoad64(&rtWorkerPark)
-		w := st >> 32
-		tok := st & 0xFFFFFFFF
-		newW := w - 1
-		newTok := tok
-		if newTok > 0 {
-			newTok--
-		}
-		if newTok > newW {
-			newTok = newW
-		}
-		if rtAtomicCas64(&rtWorkerPark, st, (newW<<32)|newTok) {
-			return
-		}
-	}
-}
-
-//go:nosplit
-func rtNotifyMainIfAllIdle() {
-	if rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
-		rtAtomicLoad32(&rtSpawningMs) == 0 &&
-		rtAtomicLoad32(&rtDetachedMs) == 0 &&
-		rtAtomicLoad32(&rtPWaiters) == 0 &&
-		rtAtomicLoad32(&rtNeedWorkerMs) == 0 &&
-		rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-		rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
-		rtWakeMainM()
-	}
-}
 
 //go:nosplit
 func rtRegisterM(mp *mState) {
@@ -162,11 +120,13 @@ func rtInitMainThread() {
 		rtSched.mainG.status = gRunning
 		rtSched.mainG.isMain = true
 		rtSched.mainG.m = &gMainM
+		ncpu := osNumCPU()
+		if ncpu < 1 {
+			ncpu = 1
+		}
+		rtAtomicStore32(&rtNumCPUVal, uint32(ncpu))
 		if rtAtomicLoad32(&rtMaxProcsVal) == 0 {
-			n := osNumCPU()
-			if n < 1 {
-				n = 1
-			}
+			n := ncpu
 			if n > rtMaxP {
 				n = rtMaxP
 			}
@@ -259,11 +219,6 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 	// gMainM is thread #1 while active, so worker Ms are bounded by
 	// (GOMAXPROCS-1) + mainWait + detached + locked + needWorker.
 	maxWorkers := (np - 1) + mainWait + detached + locked + needWorker
-	if detached == 0 && locked == 0 && needWorker == 0 {
-		if numG := rtAtomicLoad64(&rtNumG); numG >= 1 && numG-1 < uint64(maxWorkers) {
-			maxWorkers = int32(numG - 1)
-		}
-	}
 	if maxWorkers <= 0 {
 		return
 	}
@@ -272,6 +227,18 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 	}
 	if int32(rtAtomicLoadRelaxed32(&rtActiveWorkers)) >= maxWorkers {
 		return
+	}
+	if detached == 0 && locked == 0 && needWorker == 0 {
+		numG := rtLiveGoroutines()
+		if numG <= 1 && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
+			numG = 2
+		}
+		if numG >= 1 && numG-1 < uint64(maxWorkers) {
+			maxWorkers = int32(numG - 1)
+		}
+		if maxWorkers <= 0 || int32(rtAtomicLoadRelaxed32(&rtActiveWorkers)) >= maxWorkers {
+			return
+		}
 	}
 	for {
 		sp := int32(rtAtomicLoad32(&rtSpawningMs))
@@ -304,9 +271,15 @@ func rtWakeP() {
 	if rtMultiM == 0 {
 		return
 	}
-	rtAtomicFence()
+	if rtAtomicLoadRelaxed32(&rtSpinningMs) > 0 {
+		return
+	}
 	np := rtNumProcs()
 	valid := rtValidPMask(np)
+	if (rtAtomicLoadRelaxed64(&rtRunningPMask) & valid) == valid {
+		return
+	}
+	rtAtomicFence()
 	running := rtAtomicLoad64(&rtRunningPMask) & valid
 	if running == valid {
 		return
@@ -328,6 +301,9 @@ func rtWakeP() {
 		st := rtAtomicLoad64(&rtWorkerPark)
 		w := st >> 32
 		tok := st & 0xFFFFFFFF
+		if tok > 0 && rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
+			return
+		}
 		if w <= tok {
 			break
 		}
@@ -338,9 +314,11 @@ func rtWakeP() {
 		}
 	}
 	rtSpawnWorkerMIfAllowed(np - rtPopcount64(running))
-	if mainWait == 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
-		(rtAtomicLoadSeq32(&rtMainParked) != 0 || rtAtomicLoad32(&rtNetpollOwner) == 2) {
-		rtWakeMainM()
+	if mainWait == 0 && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
+		if (rtAtomicLoadRelaxed32(&rtMainParked) != 0 && rtAtomicCas32(&rtMainParked, 1, 0)) ||
+			rtAtomicLoad32(&rtNetpollOwner) == 2 {
+			rtWakeMainM()
+		}
 	}
 	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
 		netpollBreak()
@@ -549,9 +527,10 @@ func rtWorkerLoop(mp *mState) {
 			}
 
 			if !mp.spinning {
+				maxSpin := rtMaxSpinningMs(rtNumProcs())
 				for {
 					s := rtAtomicLoadRelaxed32(&rtSpinningMs)
-					if s >= rtMaxSpinningM {
+					if s >= maxSpin {
 						break
 					}
 					if rtAtomicCas32(&rtSpinningMs, s, s+1) {
@@ -609,7 +588,7 @@ func rtWorkerLoop(mp *mState) {
 							break
 						}
 					}
-					rtSpinPause(8)
+					rtProcPause()
 				}
 				if gp != nil {
 					rechecked = false

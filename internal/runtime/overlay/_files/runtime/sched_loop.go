@@ -159,9 +159,10 @@ func rtStepG(gp *g) {
 	t := rtCurTLS()
 	mp := t.m
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
-	prevEHPanic, prevEHSlot := ehSaveAndClear()
+	var prevEHPanic, prevEHSlot unsafe.Pointer
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
+		prevEHPanic, prevEHSlot = ehSaveAndClear()
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
 		// any GC cycle triggered while gp runs still scans prevG's full stack.
 		prevSavedGC = (*g)(prevG).gcFrame
@@ -338,9 +339,11 @@ func rtStepG(gp *g) {
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
+		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
+		ehRestore(prevEHPanic, prevEHSlot)
+	} else {
+		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
 	}
-	t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
-	ehRestore(prevEHPanic, prevEHSlot)
 
 	gcSTWCheck()
 }
@@ -377,7 +380,7 @@ func rtFindRunnableLocal(mp *mState) *g {
 
 //go:nosplit
 func rtScheduleStep(allowBlock bool) bool {
-	return rtScheduleStepWait(allowBlock, nil)
+	return rtScheduleStepWait(allowBlock, nil, false)
 }
 
 // rtStepOrDeferMain runs gp on mp, or defers gp to a worker M when gp is a
@@ -396,15 +399,13 @@ func rtStepOrDeferMain(mp *mState, gp *g) bool {
 }
 
 //go:nosplit
-func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
+func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 	gcSTWCheck()
 	mp := rtCurrentM()
 	if rtMultiM != 0 {
-		// When mainG is waiting on *done != 0 in multi-M mode, never run child
-		// goroutines on top of gMainM's OS stack (a child blocking in C/syscall
-		// would pin mainG underneath it until the C call returns). Release P so
-		// worker Ms run all GOMAXPROCS Ps and park gMainM cleanly at 0 Hz.
-		skipMainStep := mp.isMain && done != nil
+		// When mainG waits on gMainM's OS stack (not the top-level mainLoop),
+		// skip child steps so a blocking C call cannot pin mainG underneath.
+		skipMainStep := mp.isMain && done != nil && !mainLoop
 		if !skipMainStep {
 			pp := (*pState)(mp.p)
 			if pp != nil && pp.id >= rtNumProcs() {
@@ -470,6 +471,9 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 						if rtAtomicLoadRelaxed32(done) != 0 {
 							return true
 						}
+						if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || pp.id >= rtNumProcs() {
+							break
+						}
 						if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
 							gcSTWCheck()
 						}
@@ -493,7 +497,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 							rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
 							break
 						}
-						rtSpinPause(8)
+						rtProcPause()
 					}
 					if rtAtomicLoad32(done) != 0 {
 						rtEnsurePForGo(mp)
@@ -601,12 +605,28 @@ func rtScheduleStepWait(allowBlock bool, done *uint32) bool {
 			needWork ||
 			rtAtomicLoad32(&rtNetpollOwner) != 0 ||
 			nextDeadline > 0 || rtPollWaiterCount() > 0
-		if waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
+		watchdog := false
+		canSleep := waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
 			(skipMainStep || needWork || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty())) &&
-			rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			rtAtomicLoadSeq32(&gcSTWRequested) == 0
+		if canSleep && !skipMainStep && rtHasIdleP() && rtAnyPDirectHandoff() {
+			if rtAtomicCas32(&rtWatchdogArmed, 0, 1) {
+				watchdog = true
+				if waitNs < 0 || waitNs > rtWatchdogTimeoutNs {
+					waitNs = rtWatchdogTimeoutNs
+				}
+			} else if rtAtomicLoadSeq32(&rtWatchdogArmed) == 0 {
+				canSleep = false
+			}
+		}
+		if canSleep {
 			osFutexWait(&gMainM.parkFutex, seq, waitNs)
 		}
 		rtAtomicStoreSeq32(&rtMainParked, 0)
+		if watchdog {
+			rtAtomicStoreSeq32(&rtWatchdogArmed, 0)
+			rtAtomicFence()
+		}
 		rtExitIdleM(mp)
 		rtPreemptResumeDispatch(mp, savedInStep)
 		mp.activePanic = nil
@@ -707,7 +727,7 @@ func rtMainWaitFlag(done *uint32) {
 			countedMainWait = true
 			rtAtomicXadd32(&rtMainWaiting, 1)
 		}
-		if !rtScheduleStepWait(true, done) && rtAtomicLoad32(done) == 0 {
+		if !rtScheduleStepWait(true, done, false) && rtAtomicLoad32(done) == 0 {
 			if countedMainWait {
 				rtAtomicXadd32(&rtMainWaiting, -1)
 			}
@@ -720,26 +740,5 @@ func rtMainWaitFlag(done *uint32) {
 		rtAtomicXadd32(&rtMainWaiting, -1)
 	}
 	mp.mainWaitRoot = prev
-	rtEnsurePForGo(mp)
-}
-
-// rtScheduleLoop drives all runnable goroutines, timers, and netpoll waiters
-// to completion.
-//
-//go:nosplit
-func rtScheduleLoop() {
-	_ = rtCurrentG()
-	mp := rtCurrentM()
-	prev := mp.activeLoop
-	mp.activeLoop = true
-	dispTracked := rtPreemptEnterDispatch(mp)
-	for !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
-		(rtMultiM != 0 && rtAtomicLoad64(&rtNumG) > 1) {
-		if !rtScheduleStep(true) {
-			break
-		}
-	}
-	rtPreemptLeaveDispatch(mp, dispTracked)
-	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
 }
