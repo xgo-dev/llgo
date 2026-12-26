@@ -33,7 +33,7 @@ func rtSysmonEnsureStarted() {
 	if !osSupportsThreads() {
 		return
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && rtAtomicLoad64(&rtNumG) <= 1 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && rtLiveGoroutines() <= 1 {
 		return
 	}
 	if rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
@@ -72,7 +72,7 @@ func rtSysmonCanParkIdle() bool {
 		return false
 	}
 	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
-		if rtAtomicLoad64(&rtNumG) <= 1 {
+		if rtLiveGoroutines() <= 1 {
 			return true
 		}
 		return !rtPreemptAnyInStepG() && !rtPreemptAnyRunnable() &&
@@ -311,7 +311,7 @@ func entersyscallblock() {
 	if mp == nil {
 		return
 	}
-	if rtMultiM == 0 && rtNumG > 1 {
+	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
 		rtEnableMultiMForce()
 	}
 	mp.activePanic = ehActivePanicPtr()

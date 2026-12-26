@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type coroPtrNode struct {
@@ -640,5 +641,90 @@ func TestCoroDeepGoexitAndRecursiveDeepening(t *testing.T) {
 	}
 	if got, want := <-done, 20+6*12+21+210; got != want {
 		t.Fatalf("midDeepenLoop = %d, want %d", got, want)
+	}
+}
+
+//go:noinline
+func coroSuspendedSingleNamedRecover(ch chan int) (out int) {
+	out = 10
+	defer func() {
+		if r := recover(); r != nil {
+			out += 67
+		}
+	}()
+	v := <-ch
+	out += v - 1
+	panic("boom-single")
+}
+
+//go:noinline
+func coroSuspendedMultiNamedRecover(ch chan int) (n int, tag string, err error) {
+	n = 5
+	defer func() {
+		if r := recover(); r != nil {
+			n += 37
+			tag = fmt.Sprintf("rec-%v", r)
+			err = errCoroRecoveredNamed
+		}
+	}()
+	n += <-ch
+	panic("boom-multi")
+}
+
+//go:noinline
+func coroSuspendedLargeNamedRecover(ch chan int) (res coroLargePtrStruct) {
+	res.head = &coroPtrNode{id: 3, tag: "init"}
+	defer func() {
+		if r := recover(); r != nil {
+			res.head.id += 90
+			res.vals[0] = 123
+			res.vals[15] = 456
+		}
+	}()
+	v := <-ch
+	res.head.id += v
+	panic("boom-large")
+}
+
+func TestCoroSuspendedNamedResultRecover(t *testing.T) {
+	// Force a real suspension before each channel send so $resume executes and
+	// emitResumeRecoverReturn must load the named-result slot(s) from the frame.
+	{
+		ch, done := make(chan int), make(chan int, 1)
+		go func() { done <- coroSuspendedSingleNamedRecover(ch) }()
+		time.Sleep(5 * time.Millisecond)
+		ch <- 1
+		if got := <-done; got != 77 {
+			t.Fatalf("suspended single named recover = %d, want 77", got)
+		}
+	}
+	{
+		ch := make(chan int)
+		type resT struct {
+			n   int
+			tag string
+			err error
+		}
+		done := make(chan resT, 1)
+		go func() {
+			n, tag, err := coroSuspendedMultiNamedRecover(ch)
+			done <- resT{n, tag, err}
+		}()
+		time.Sleep(5 * time.Millisecond)
+		ch <- 10
+		got := <-done
+		if got.n != 52 || got.tag != "rec-boom-multi" || got.err != errCoroRecoveredNamed {
+			t.Fatalf("suspended multi named recover = %+v, want {52 rec-boom-multi %v}", got, errCoroRecoveredNamed)
+		}
+	}
+	{
+		ch, done := make(chan int), make(chan coroLargePtrStruct, 1)
+		go func() { done <- coroSuspendedLargeNamedRecover(ch) }()
+		time.Sleep(5 * time.Millisecond)
+		ch <- 7
+		got := <-done
+		if got.head == nil || got.head.id != 100 || got.vals[0] != 123 || got.vals[15] != 456 {
+			t.Fatalf("suspended large named recover = %+v, want head.id=100 vals[0]=123 vals[15]=456", got)
+		}
 	}
 }

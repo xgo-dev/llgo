@@ -78,6 +78,21 @@ func (p *resumeSSAPlan) isValDemanded(nid int, origVal ssa.ValueID) bool {
 	return int(av) < len(p.demandedAbs) && p.demandedAbs[av]
 }
 
+func (p *funcPlan) isPreservedPtrSlot(slotIdx int) bool {
+	if p == nil || p.layout == nil || slotIdx < 0 || slotIdx >= len(p.layout.Slots) {
+		return false
+	}
+	if p.layout.isResultSlot(slotIdx) {
+		return true
+	}
+	if p.deferStateVal != ssa.NoValue {
+		if dsSlot, ok := p.valToSlot[p.deferStateVal]; ok && dsSlot == slotIdx {
+			return true
+		}
+	}
+	return false
+}
+
 // computeFrameResident runs a forward must-dataflow intersection over g to find,
 // at the end of every reachable rnSeg node:
 //   - resuspendState[nid]: exact frame.State (>0) guaranteed already stored in
@@ -87,9 +102,12 @@ func (p *resumeSSAPlan) isValDemanded(nid int, origVal ssa.ValueID) bool {
 //   - resuspendZero[nid]: pointer frame slots guaranteed to already be nil on
 //     every path from b0.
 //
-// Because pkg.F$resume never mutates frame.State or frame payload slots before
-// returning CoroSuspended, re-storing an identical state, re-spilling
-// frame-resident values, or re-zeroing already-nil dead slots is redundant.
+// Because pkg.F$resume never mutates frame.State, non-pointer payload slots,
+// or tracked named-result slots before returning CoroSuspended, re-storing an
+// identical state, re-spilling those frame-resident values, or re-zeroing
+// already-nil dead slots is redundant. Non-result pointer spill slots are
+// cleared right after reload in emitChildDone so dead heap references are not
+// pinned across post-resume calls (such as runtime.GC()).
 func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resumeSSAPlan) {
 	fl := plan.layout
 	if len(fl.Sites) == 1 {
@@ -143,10 +161,19 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 		zBits := make([]uint64, slotWords)
 		copy(zBits, allPtrSlots)
 		for _, lv := range fl.Sites[n.siteIdx].LiveAcross {
+			slot, ok := plan.valToSlot[lv]
+			if ok && slot >= 0 && slot < nSlots && fl.Slots[slot].hasPtr && !plan.isPreservedPtrSlot(slot) {
+				// Non-result pointer slots are cleared right after reload in
+				// emitChildDone so dead heap values are never pinned in an
+				// active resume frame across non-suspending calls (such as
+				// runtime.GC()). Tracked named-result and defer-state slots
+				// remain frame-resident across resume and recover.
+				continue
+			}
 			if idx, ok := valIdx[lv]; ok {
 				fBits[idx>>6] |= 1 << uint(idx&63)
 			}
-			if slot, ok := plan.valToSlot[lv]; ok && slot >= 0 && slot < nSlots {
+			if ok && slot >= 0 && slot < nSlots {
 				zBits[slot>>6] &^= 1 << uint(slot&63)
 			}
 		}

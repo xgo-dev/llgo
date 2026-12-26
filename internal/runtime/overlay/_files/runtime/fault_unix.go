@@ -85,7 +85,7 @@ func rtFaultPanicCodePtr() uintptr {
 //go:nosplit
 func rtFaultCurrentGPanicOnFault() bool {
 	gp := (*g)(gTLS.curG)
-	if gp == nil && gTLS.m != nil && gTLS.m.isMain {
+	if gp == nil && gTLS.m != nil && gTLS.m.isMain && !rtSched.mainG.isMainCoro {
 		gp = &rtSched.mainG
 	}
 	if gp != nil {

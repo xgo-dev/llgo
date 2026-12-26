@@ -189,8 +189,8 @@ const (
 
 	runnextStreakCap      = 4
 	rtMaxInlineSpawnDepth = 8
-	gFreeCacheCap         = 64
-	gFreeBatchSize        = 32
+	gFreeCacheCap         = 128
+	gFreeBatchSize        = 64
 	goidBatchSize         = 16
 	cbSavedActiveBit      = int32(1 << 8)
 	inlineLeafBufSize     = 32
@@ -213,35 +213,38 @@ type g struct {
 	activeFrame      unsafe.Pointer
 	m                *mState
 	goid             uint64
+	fn               unsafe.Pointer
+	arg              unsafe.Pointer
+	schedNext        *g
+	lockedM          *mState
+	param            unsafe.Pointer
+	coroArg          *coro
+	profLabels       unsafe.Pointer
 	status           uint32
 	parkState        uint32
 	lockedCount      uint32
 	lockedParked     uint32
 	mParkFutex       uint32
+	pollErr          int32
 	waitReason       uint8
 	parked           bool
 	goexitPending    bool
 	goexitForceKill  bool
 	isMain           bool
+	isMainCoro       bool
 	isCoro           bool
 	started          bool
 	hasArg           bool
 	isFuncVal        bool
 	inlineSudogInUse bool
 	inlineLeafInUse  bool
+	inlineSemaInUse  bool
 	panicOnFault     bool
 	needWorkerM      bool
-	fn               unsafe.Pointer
-	arg              unsafe.Pointer
-	lockedM          *mState
-	schedNext        *g
 	allNext          *g
-	param            unsafe.Pointer
-	pollErr          int32
-	coroArg          *coro
-	profLabels       unsafe.Pointer
 	inlineSudog      sudog
 	inlineLeaf       gInlineLeaf
+	inlineSema       semaWaiter
 }
 
 type schedState struct {
@@ -291,7 +294,7 @@ func rtCurrentM() *mState {
 //go:nosplit
 func rtCurrentG() *g {
 	t := rtCurTLS()
-	if t.curG == nil && t.m != nil && t.m.isMain {
+	if t.curG == nil && t.m != nil && t.m.isMain && !rtSched.mainG.isMainCoro {
 		t.curG = unsafe.Pointer(&rtSched.mainG)
 	}
 	return (*g)(t.curG)
@@ -305,10 +308,10 @@ func rtCanSuspend() bool {
 		return false
 	}
 	gp := (*g)(t.curG)
-	if gp == nil && mp.isMain {
+	if gp == nil && mp.isMain && !rtSched.mainG.isMainCoro {
 		gp = &rtSched.mainG
 	}
-	return gp != nil && (!gp.isMain || gp.isCoro) && gp.lockedCount == 0
+	return gp != nil && (!gp.isMain || gp.isCoro || gp.isMainCoro) && gp.lockedCount == 0
 }
 
 //go:nosplit
@@ -457,7 +460,7 @@ func entersyscall() {
 	if mp == nil {
 		return
 	}
-	if rtMultiM == 0 && rtNumG > 1 {
+	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
 		rtEnableMultiMForce()
 	}
 	mp.activePanic = ehActivePanicPtr()
@@ -565,13 +568,16 @@ func goreadyMode(gp *g, next bool) {
 		}
 		return
 	}
-	if gp.isMain {
+	if gp.isMain && !gp.isMainCoro {
 		if rtMultiM != 0 {
 			rtWakeMainM()
 		}
 		return
 	}
 	if rtMultiM == 0 {
+		if gp.isMain && gp.parkState == gParkNone {
+			return
+		}
 		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
 			return
 		}
@@ -613,6 +619,9 @@ func goreadyMode(gp *g, next bool) {
 				return
 			}
 			continue
+		}
+		if gp.isMain && rtAtomicLoadRelaxed32(&rtMainWaiting) != 0 {
+			rtWakeMainM()
 		}
 		return
 	}
