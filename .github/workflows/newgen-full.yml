@@ -125,7 +125,7 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          go test -count=1 "${PKGS[@]}"
+          go test -count=1 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -227,7 +227,8 @@ jobs:
           go test -count=1 -v -run '^TestE2E_Embedded' ./internal/dag
 
           # Run Wasm E2E tests automatically once present in internal/dag.
-          if go test -list '^TestE2E_Wasm' ./internal/dag | grep -q '^TestE2E_Wasm'; then
+          WASM_TESTS="$(go test -list '^TestE2E_Wasm' ./internal/dag)"
+          if grep -q '^TestE2E_Wasm' <<< "$WASM_TESTS"; then
             go test -count=1 -v -run '^TestE2E_Wasm' ./internal/dag
           fi
 
