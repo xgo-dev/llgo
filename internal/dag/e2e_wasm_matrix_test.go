@@ -200,8 +200,9 @@ func main() {
 
 // TestE2E_EmbeddedWasmMatrix_JSWasmAndMemory64 verifies js/wasm Emscripten
 // (j32 PtrSize=4) and Emscripten memory64 (j64 PtrSize=8) across full-pipeline
-// IR emission, clang Wasm object emission, wasm-ld linker planning, and real
-// Node.js WebAssembly execution of exported functions when wasm-ld + node exist.
+// IR emission, clang Wasm object emission, wasm-ld linker planning, linked Wasm
+// table/memory limits inspection (whenever wasm-ld exists), and real Node.js
+// WebAssembly execution of exported functions when Node is also available.
 func TestE2E_EmbeddedWasmMatrix_JSWasmAndMemory64(t *testing.T) {
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
@@ -453,6 +454,10 @@ var wasmTable64ProbeBytes = []byte{
 	0x0a, 0x09, 0x01, 0x07, 0x00, 0x42, 0x00, 0x11, 0x00, 0x00, 0x0b,
 }
 
+// wasmTable64ProbeTableFlagsOffset is the byte offset of Table[0]'s limits
+// flags (0x05) inside wasmTable64ProbeBytes.
+const wasmTable64ProbeTableFlagsOffset = 22
+
 func formatJSByteList(b []byte) string {
 	parts := make([]string, len(b))
 	for i, v := range b {
@@ -521,8 +526,12 @@ func TestWasmTable0AndMem0FlagsAndProbe(t *testing.T) {
 			tableFlags, hasTable, memFlags, hasMem)
 	}
 
+	if wasmTable64ProbeBytes[wasmTable64ProbeTableFlagsOffset] != 0x05 {
+		t.Fatalf("wasmTable64ProbeBytes[%d] = 0x%02x, want 0x05",
+			wasmTable64ProbeTableFlagsOffset, wasmTable64ProbeBytes[wasmTable64ProbeTableFlagsOffset])
+	}
 	mutatedTable32 := slices.Clone(wasmTable64ProbeBytes)
-	mutatedTable32[22] = 0x01 // table32 limits with i64.const 0; call_indirect
+	mutatedTable32[wasmTable64ProbeTableFlagsOffset] = 0x01 // table32 limits with i64.const 0; call_indirect
 	tFlags, mFlags, _, _, err := wasmTable0AndMem0Flags(mutatedTable32)
 	if err != nil {
 		t.Fatalf("wasmTable0AndMem0Flags(mutated): %v", err)

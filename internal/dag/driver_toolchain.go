@@ -85,8 +85,8 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 
 	clangAnchor := d.clangPath
 	if clangAnchor == "" {
-		if cp, ok := d.backend.(interface{ ClangPath() string }); ok {
-			clangAnchor = strings.TrimSpace(cp.ClangPath())
+		if cl, ok := d.backend.(backend.ClangLocator); ok {
+			clangAnchor = strings.TrimSpace(cl.ClangPath())
 		}
 	}
 	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{
@@ -96,10 +96,11 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	})
 	if err != nil {
 		// Allow an uncached clang/lld fallback for host native builds,
-		// bare-metal embedded targets, and Wasm targets when llvm-config is
-		// absent (e.g. minimal environments with clang/ld.lld/wasm-ld on PATH).
-		// Never cache degraded fallbacks so subsequent builds retry full
-		// native toolchain resolution.
+		// bare-metal embedded targets, and Wasm targets when ResolveNative
+		// cannot complete full discovery (for example, when no clang anchor
+		// is configured and llvm-config is absent, or when linker lookup
+		// needs the clang-sibling/PATH fallback). Never cache degraded
+		// fallbacks so subsequent builds retry full native toolchain resolution.
 		isEmbedded := spec.IsBareMetal()
 		isWasm := spec.IsWasm()
 		if isEmbedded || isWasm || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {

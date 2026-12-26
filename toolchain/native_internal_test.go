@@ -85,13 +85,21 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 	if err := os.WriteFile(llvm18Cfg, []byte(cfgBody), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"clang", "clang++", "wasm-ld", "ld.lld"} {
+	for _, tool := range []string{"clang++", "wasm-ld", "ld.lld"} {
 		if err := os.WriteFile(filepath.Join(llvm18Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(llvm23Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	clang18Body := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 18.1.3\" ;;\n  -dumpversion) echo \"18.1.3\" ;;\nesac\n"
+	clang23Body := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 23.1.8\" ;;\n  -dumpversion) echo \"23.1.8\" ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(llvm18Dir, "clang"), []byte(clang18Body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(llvm23Dir, "clang"), []byte(clang23Body), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("PATH", llvm23Dir+string(os.PathListSeparator)+llvm18Dir)
 
@@ -107,7 +115,8 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 	clang23 := filepath.Join(llvm23Dir, "clang")
 
 	// 1. Anchored on clang-23, ResolveNative must pick llvm-23 sibling linkers
-	//    instead of falling back to llvm-18 via stale PATH llvm-config.
+	//    and reject the mismatched-major llvm-18 llvm-config on PATH while still
+	//    recording clang's LLVM version in LLVMVersion and Fingerprint.
 	ntWasm, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
 	if err != nil {
 		t.Fatalf("ResolveNative(wasm, clang23): %v", err)
@@ -116,7 +125,10 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 		t.Fatalf("wasm toolchain = (clang=%q linker=%q), want llvm-23 pair", ntWasm.Clang, ntWasm.Linker)
 	}
 	if ntWasm.LLVMConfig != "" {
-		t.Fatalf("wasm toolchain unexpectedly attached stale llvm-config %q", ntWasm.LLVMConfig)
+		t.Fatalf("wasm toolchain unexpectedly attached mismatched llvm-config %q", ntWasm.LLVMConfig)
+	}
+	if ntWasm.LLVMVersion != "23.1.8" {
+		t.Fatalf("wasm LLVMVersion = %q, want 23.1.8", ntWasm.LLVMVersion)
 	}
 	if ntWasm.Fingerprint() == ([32]byte{}) {
 		t.Fatal("clang-anchored NativeToolchain must compute non-zero fingerprint")
@@ -127,7 +139,7 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveNative(wasm, clang23 cached): %v", err)
 	}
-	if ntWasmCached.Linker != ntWasm.Linker || ntWasmCached.Fingerprint() != ntWasm.Fingerprint() {
+	if ntWasmCached.Linker != ntWasm.Linker || ntWasmCached.LLVMVersion != ntWasm.LLVMVersion || ntWasmCached.Fingerprint() != ntWasm.Fingerprint() {
 		t.Fatalf("cached toolchain mismatch: got %+v, want %+v", ntWasmCached, ntWasm)
 	}
 
@@ -139,7 +151,25 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 		t.Fatalf("linux/arm64 linker = %q, want %q", ntLinux.Linker, filepath.Join(llvm23Dir, "ld.lld"))
 	}
 
-	// 2. Explicit LLGO_LLVM_CONFIG override still takes precedence over Clang anchor.
+	// 2. Installing a sibling llvm-config next to anchored clang must invalidate
+	//    the cached empty-LLVMConfig probe record immediately.
+	llvm23Cfg := filepath.Join(llvm23Dir, "llvm-config")
+	cfg23Body := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"23.1.8\" ;;\n  --bindir) echo \"" + llvm23Dir + "\" ;;\n  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(llvm23Cfg, []byte(cfg23Body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ntAfterInstall, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(wasm, sibling llvm-config added): %v", err)
+	}
+	if ntAfterInstall.LLVMConfig != llvm23Cfg || ntAfterInstall.LLVMVersion != "23.1.8" {
+		t.Fatalf("expected cache invalidation on new sibling llvm-config; got %+v", ntAfterInstall)
+	}
+	if ntAfterInstall.Fingerprint() == ntWasm.Fingerprint() {
+		t.Fatal("fingerprint must change after adopting sibling llvm-config")
+	}
+
+	// 3. Explicit LLGO_LLVM_CONFIG override still takes precedence over Clang anchor.
 	t.Setenv("LLGO_LLVM_CONFIG", llvm18Cfg)
 	ntOverride, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23})
 	if err != nil {
@@ -147,6 +177,86 @@ func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
 	}
 	if ntOverride.LLVMConfig != llvm18Cfg || ntOverride.Linker != filepath.Join(llvm18Dir, "wasm-ld") {
 		t.Fatalf("explicit LLGO_LLVM_CONFIG override failed: got %+v", ntOverride)
+	}
+}
+
+func TestResolveNativeClangAnchorMajorMatchedLLVMConfigFallback(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("shell script mock tools require POSIX host")
+	}
+	origProbe := probeWellKnownPaths
+	probeWellKnownPaths = false
+	t.Cleanup(func() { probeWellKnownPaths = origProbe })
+
+	t.Setenv("LLGO_LLVM_CONFIG", "")
+	t.Setenv("LLVM_CONFIG", "")
+
+	// Distro clang in distroDir without sibling llvm-config or wasm-ld,
+	// alongside a stale llvm-18 and a matching llvm-23 toolchain on PATH.
+	distroDir := filepath.Join(t.TempDir(), "usr-bin")
+	llvm18Dir := filepath.Join(t.TempDir(), "llvm-18", "bin")
+	llvm23Dir := filepath.Join(t.TempDir(), "llvm-23", "bin")
+	for _, dir := range []string{distroDir, llvm18Dir, llvm23Dir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	distroClang := filepath.Join(distroDir, "clang")
+	if err := os.WriteFile(distroClang, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Debian clang version 23.1.7\" ;;\n  -dumpversion) echo \"23.1.7\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	llvm18Cfg := filepath.Join(llvm18Dir, "llvm-config")
+	if err := os.WriteFile(llvm18Cfg, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"18.1.3\" ;;\n  --bindir) echo \""+llvm18Dir+"\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	llvm23Cfg := filepath.Join(llvm23Dir, "llvm-config-23")
+	if err := os.WriteFile(llvm23Cfg, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"23.1.7\" ;;\n  --bindir) echo \""+llvm23Dir+"\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"wasm-ld", "clang++"} {
+		if err := os.WriteFile(filepath.Join(llvm18Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(llvm23Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Put llvm-18 ahead of llvm-23 on PATH to prove major-matching skips 18 and selects 23.
+	t.Setenv("PATH", distroDir+string(os.PathListSeparator)+llvm18Dir+string(os.PathListSeparator)+llvm23Dir)
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nt, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: distroClang})
+	if err != nil {
+		t.Fatalf("ResolveNative(major-matched fallback): %v", err)
+	}
+	if nt.Clang != distroClang || nt.LLVMConfig != llvm23Cfg || nt.LLVMVersion != "23.1.7" {
+		t.Fatalf("major-matched fallback = %+v, want clang=%q llvmConfig=%q version=23.1.7", nt, distroClang, llvm23Cfg)
+	}
+	if nt.Linker != filepath.Join(llvm23Dir, "wasm-ld") {
+		t.Fatalf("major-matched fallback linker = %q, want %q", nt.Linker, filepath.Join(llvm23Dir, "wasm-ld"))
+	}
+
+	// Apple clang must never match an upstream llvm-config with the same numeric major.
+	appleDir := filepath.Join(t.TempDir(), "apple-bin")
+	if err := os.MkdirAll(appleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	appleClang := filepath.Join(appleDir, "clang")
+	if err := os.WriteFile(appleClang, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Apple clang version 23.0.0 (clang-2300.0.1)\" ;;\n  -dumpversion) echo \"23.0.0\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appleDir, "wasm-ld"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ntApple, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: appleClang})
+	if err != nil {
+		t.Fatalf("ResolveNative(apple clang): %v", err)
+	}
+	if ntApple.LLVMConfig != "" || ntApple.LLVMVersion != "" {
+		t.Fatalf("Apple clang must not adopt upstream llvm-config; got %+v", ntApple)
 	}
 }
 

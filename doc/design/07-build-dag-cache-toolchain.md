@@ -23,7 +23,7 @@ Deliver **faster-than-`go` cold and warm builds** on large Go repositories while
   4. When `GOTOOLCHAIN=auto` and no local matching GOROOT exists, downloads the official Go toolchain archive with SHA-256 verification and cross-process file locking into the local cache.
   - Locates `pkg/tool/<os>_<arch>/cgo` strictly on demand (only when a package contains non-flag-only `import "C"`).
 - **`toolchain.ResolveNative(NativeOptions) (*NativeToolchain, error)`**: Invoked ONLY by Stage 7 / `build` / `internal/dag`:
-  - **LLVM / Clang / LLD**: Unified resolution priority `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → bundled LLGo LLVM prefix → system `PATH` / Homebrew / `/usr/lib/llvm-*`. Records exact binary path, LLVM version, and binary content hash into `NativeToolchain.Fingerprint()`.
+  - **LLVM / Clang / LLD**: Unified resolution priority `NativeOptions.LLVMConfig` → `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → `NativeOptions.Clang` (dereferenced clang bin directory for sibling `llvm-config`, major-matched `llvm-config` fallback, and sibling linkers) → bundled LLGo LLVM prefix → system `PATH` / Homebrew / `/usr/lib/llvm-*`. Records exact binary paths, LLVM/Clang version (when available), and tool identity into `NativeToolchain.Fingerprint()`.
   - **Platform SDKs & Sysroots**: macOS zero-subprocess `os.Stat` fast path for CLT SDK (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`) with cached fallback to `xcrun --show-sdk-path`; Linux native/cross glibc & musl sysroots; Windows MSVC / Windows SDK / MinGW-w64.
   - **Wasm & Embedded Toolchains**: Checksum-verified, file-locked auto-fetch for `wasi-sdk`, `emscripten`, `esp-clang` (Xtensa), ARM/RISC-V bare-metal toolchains, and QEMU emulators.
 
