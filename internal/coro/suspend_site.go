@@ -244,7 +244,8 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 // emitResumeResuspend handles a subsequent suspend site inside pkg.F$resume:
 //  1. Stores frame.Child = newChild FIRST (frame is already rooted via g.rootFrame).
 //  2. Clears tls.suspFrame = nil SECOND (zero GC root gap, preserving tls.suspFrame==nil on return).
-//  3. Stores frame.State = site.StateID.
+//  3. Conditionally stores frame.State = site.StateID when frame.State is not
+//     already guaranteed to hold site.StateID along every incoming path from b0.
 //  4. Spills ONLY site.LiveAcross values directly into frame.
 //  5. Zeroes all site.DeadPtrSlot pointer slots.
 //  6. Emits OpCoroSuspend and returns CoroSuspended (1) without writing *retOut or freeing frame.

@@ -3,7 +3,6 @@ package liveness
 import (
 	"math/bits"
 
-	"github.com/xgo-dev/llgo/internal/bitvec"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -146,13 +145,4 @@ func colorMultiRoots(numRoots int, needsSlot []bool, spStart, spRoots []int32) (
 		}
 	}
 	return rootSlot, numSlots, numActive
-}
-
-func assignSlots(needsSlot []bool, spOrder []ssa.ValueID, spLive map[ssa.ValueID]bitvec.BitVec) ([]int32, int32) {
-	coLive := make([]bitvec.BitVec, len(spOrder))
-	for i, sp := range spOrder {
-		coLive[i] = spLive[sp]
-	}
-	rootSlot, numSlots, _ := ssa.ColorCoLive(len(needsSlot), needsSlot, coLive, 0)
-	return rootSlot, numSlots
 }

@@ -110,7 +110,6 @@ func buildRandomCFG(seed int64) (*lir.Func, liveness.RootInput) {
 
 	// Build arbitrary CFG edges among perm[0..nReach-1] (including back-edges,
 	// self-loops, cross-edges creating irreducible 2-entry loops, and invokes).
-	invokeCall := make([]ssa.ValueID, nReach)
 	for i := range nReach {
 		b := perm[i]
 		if i == nReach-1 {
@@ -160,7 +159,6 @@ func buildRandomCFG(seed int64) (*lir.Func, liveness.RootInput) {
 			inv := f.AddValue(b, lir.OpCall, ptrT, 0, "rt.invoke")
 			gcRoots[inv] = true
 			safepoints[inv] = true
-			invokeCall[i] = inv
 			f.SetBlock(b, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{perm[i+1], lpadBlk})
 			continue
 		}
@@ -213,12 +211,6 @@ func buildRandomCFG(seed int64) (*lir.Func, liveness.RootInput) {
 			f.SetBlock(db, lir.BlockPlain, nil, []ssa.BlockID{blks[deadStart]})
 		}
 	}
-
-	// Attach OpPhis to select multi-pred reachable blocks (at block start by adding
-	// before non-Phi? lir.Block appends values, so we place Phis in a dedicated
-	// pre-wired block when testing exact Phi edge liveness -- here add Phi-heavy
-	// shapes in dedicated subtests and edge cases).
-	_ = invokeCall
 
 	in := liveness.RootInput{
 		GCRoots:    gcRoots,

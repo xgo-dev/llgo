@@ -59,68 +59,174 @@ func countDeadB0FieldAddrs(fn goir.Func) (deadState, deadSusp int) {
 	return deadState, deadSusp
 }
 
+// findPreDriveRetSlotOp returns the Op that feeds retSlotArg for stateID in a
+// $resume function with a b0 pre-drive BlockSwitch.
+func findPreDriveRetSlotOp(t *testing.T, fn goir.Func, stateID int64) goir.Op {
+	t.Helper()
+	b0 := fn.Block(0)
+	if b0.Kind() != goir.BlockSwitch {
+		t.Fatalf("%s b0 is %s, want BlockSwitch", fn.Sym(), b0.Kind())
+	}
+	for ci := range b0.NumSwitchCases() {
+		if b0.SwitchCase(ci) != stateID {
+			continue
+		}
+		pb := fn.Block(b0.Succ(1 + ci))
+		if pb.NumValues() != 1 {
+			t.Fatalf("%s pre-drive pick block for state %d has %d values, want 1", fn.Sym(), stateID, pb.NumValues())
+		}
+		return fn.Value(pb.ValueID(0)).Op()
+	}
+	t.Fatalf("%s b0 BlockSwitch missing case for state %d", fn.Sym(), stateID)
+	return goir.OpInvalid
+}
+
 // TestCoroUnifiedSmallRetSlotAndVoidCoalesce verifies that coroutine lowering
-// unifies distinct small (<= 64B) used return types and void suspend sites onto
-// a single pointer-free transient stack buffer in b0 without a pre-drive
-// BlockSwitch, while preserving nil retOut for discarded non-void sites and
-// dedicated typed OpAllocs for large (> 64B) aggregates.
+// shares a single pointer-free transient stack buffer across distinct small
+// (<= 64B) pointer-free used return types without a pre-drive BlockSwitch,
+// keeps typed per-type OpAllocs for pointer-bearing and large (> 64B) result
+// types, and keeps nil retOut for void and discarded suspend sites.
 func TestCoroUnifiedSmallRetSlotAndVoidCoalesce(t *testing.T) {
-	t.Run("MixedSmallTypesAndVoidEliminatePreDriveSwitch", func(t *testing.T) {
+	t.Run("MixedSmallScalarsShareSingleBufferWithoutSwitch", func(t *testing.T) {
 		pkg := goir.NewPackage("demo", 8, 8)
 		i64 := pkg.AddBasicType(goir.TypeInt64)
+		f64 := pkg.AddBasicType(goir.TypeFloat64)
 		boolT := pkg.AddBasicType(goir.TypeBool)
-		ptrI64 := pkg.AddPointerType(i64)
 		uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
 
-		sig := pkg.AddFuncType([]goir.TypeID{uptr, uptr, uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
-		fb := pkg.NewFuncBuilder("demo.MixedSmallVoid", sig)
+		sig := pkg.AddFuncType([]goir.TypeID{uptr, uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("demo.MixedSmallScalars", sig)
 		b0 := fb.NewBlock()
-		chInt, chPtr, chSend := fb.Param(0), fb.Param(1), fb.Param(2)
+		chInt, chFlt := fb.Param(0), fb.Param(1)
 
-		// Site 0: int64 (8B)
+		// Site 0: int64 (8B, pointer-free)
 		rInt, m1 := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, chInt)
-		// Site 1: (int64, bool) multi-return (16B)
+		// Site 1: (int64, bool) multi-return (16B, pointer-free)
 		rPair, m2 := b0.AddMemOp(goir.OpChanRecv, m1.ID(), 0, 0, 0, []goir.TypeID{i64, boolT}, chInt)
-		// Site 2: *int64 (8B pointer)
-		rPtr, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{ptrI64}, chPtr)
-		// Site 3: void OpChanSend (0 results)
-		_, m4 := b0.AddMemOp(goir.OpChanSend, m3.ID(), 0, 0, 0, nil, chSend, rInt[0].ID())
-		loaded, _ := b0.AddMemOp(goir.OpLoad, m4.ID(), 0, 0, 0, []goir.TypeID{i64}, rPtr[0].ID())
+		// Site 2: float64 (8B, pointer-free)
+		rFlt, _ := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{f64}, chFlt)
+		fAsInt := b0.AddOp(goir.OpConvert, i64, ssa.NoValue, 0, 0, i64, rFlt[0].ID())
 		s1 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, rInt[0].ID(), rPair[0].ID())
-		s2 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, s1.ID(), loaded[0].ID())
+		s2 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, s1.ID(), fAsInt.ID())
 		b0.Set(goir.Ret(s2.ID()))
 		pkg.AddFunc(fb)
 
-		facts := makeFacts("demo", goir.FuncSummary{Sym: "demo.MixedSmallVoid", LocalSuspend: true})
+		facts := makeFacts("demo", goir.FuncSummary{Sym: "demo.MixedSmallScalars", LocalSuspend: true})
 		out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
 		if err != nil {
 			t.Fatalf("coro.Lower: %v", err)
 		}
-		fRes := out.Func("demo.MixedSmallVoid$resume")
+		fRes := out.Func("demo.MixedSmallScalars$resume")
 		if !fRes.Valid() {
-			t.Fatal("missing demo.MixedSmallVoid$resume")
+			t.Fatal("missing demo.MixedSmallScalars$resume")
 		}
 		if fRes.Block(0).Kind() == goir.BlockSwitch {
-			t.Fatalf("expected 0 pre-drive BlockSwitch in b0 when all sites are small/void:\n%s", fRes.String())
+			t.Fatalf("expected 0 pre-drive BlockSwitch in b0 for pointer-free small scalars:\n%s", fRes.String())
 		}
 		if got := countOp(fRes, goir.OpAlloc); got != 1 {
-			t.Fatalf("expected 1 unified small retSlot OpAlloc across 3 small types + void, got %d:\n%s", got, fRes.String())
+			t.Fatalf("expected 1 unified small scalar retSlot OpAlloc across 3 pointer-free types, got %d:\n%s", got, fRes.String())
 		}
-		// Verify unified buffer is pointer-free scalar [N]uint64 of size <= 64B.
 		b0Res := fRes.Block(0)
 		for vi := range b0Res.NumValues() {
 			v := fRes.Value(b0Res.ValueID(vi))
 			if v.Op() == goir.OpAlloc {
 				at := out.Type(v.AuxType())
 				if at.HasPointers() || at.Size() > coro.CoroCursorMaxRetBytes {
-					t.Fatalf("unified small retSlot must be pointer-free <=64B, got %s (hasPtr=%v size=%d)",
+					t.Fatalf("unified small scalar retSlot must be pointer-free <=64B, got %s (hasPtr=%v size=%d)",
 						at.String(), at.HasPointers(), at.Size())
 				}
 			}
 		}
 	})
 
-	t.Run("SinglePtrTypeWithVoidUsesPointerFreeBuffer", func(t *testing.T) {
+	t.Run("VoidSiteReceivesNilRetOut", func(t *testing.T) {
+		pkg := goir.NewPackage("demo", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+
+		sig := pkg.AddFuncType([]goir.TypeID{uptr, uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("demo.ScalarAndVoid", sig)
+		b0 := fb.NewBlock()
+		// Site 0 (StateID 1): int64
+		rInt, m1 := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+		// Site 1 (StateID 2): void OpChanSend -> MUST receive nil retOut.
+		_, _ = b0.AddMemOp(goir.OpChanSend, m1.ID(), 0, 0, 0, nil, fb.Param(1), rInt[0].ID())
+		b0.Set(goir.Ret(rInt[0].ID()))
+		pkg.AddFunc(fb)
+
+		facts := makeFacts("demo", goir.FuncSummary{Sym: "demo.ScalarAndVoid", LocalSuspend: true})
+		out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+		if err != nil {
+			t.Fatalf("coro.Lower: %v", err)
+		}
+		fRes := out.Func("demo.ScalarAndVoid$resume")
+		if got := countOp(fRes, goir.OpAlloc); got != 1 {
+			t.Fatalf("expected 1 OpAlloc for int64 site, got %d:\n%s", got, fRes.String())
+		}
+		if op := findPreDriveRetSlotOp(t, fRes, 1); op != goir.OpConvert {
+			t.Fatalf("state 1 (int64) pre-drive arg op = %s, want OpConvert", op)
+		}
+		if op := findPreDriveRetSlotOp(t, fRes, 2); op != goir.OpConstNil {
+			t.Fatalf("state 2 (void OpChanSend) pre-drive arg op = %s, want OpConstNil", op)
+		}
+	})
+
+	t.Run("PointerBearingSmallResultKeepsTypedAlloc", func(t *testing.T) {
+		pkg := goir.NewPackage("demo", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		ptrI64 := pkg.AddPointerType(i64)
+		uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+
+		sig := pkg.AddFuncType([]goir.TypeID{uptr, uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("demo.MixedScalarAndPtr", sig)
+		b0 := fb.NewBlock()
+		chInt, chPtr := fb.Param(0), fb.Param(1)
+
+		// Site 0: int64 (8B, pointer-free)
+		rInt, m1 := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, chInt)
+		// Site 1: (int64, bool) (16B, pointer-free) -> shares scalar buffer with Site 0
+		rPair, m2 := b0.AddMemOp(goir.OpChanRecv, m1.ID(), 0, 0, 0, []goir.TypeID{i64, boolT}, chInt)
+		// Site 2: *int64 (8B, pointer-bearing) -> MUST keep typed pointer-bearing OpAlloc
+		rPtr, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{ptrI64}, chPtr)
+		loaded, _ := b0.AddMemOp(goir.OpLoad, m3.ID(), 0, 0, 0, []goir.TypeID{i64}, rPtr[0].ID())
+		s1 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, rInt[0].ID(), rPair[0].ID())
+		s2 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, s1.ID(), loaded[0].ID())
+		b0.Set(goir.Ret(s2.ID()))
+		pkg.AddFunc(fb)
+
+		facts := makeFacts("demo", goir.FuncSummary{Sym: "demo.MixedScalarAndPtr", LocalSuspend: true})
+		out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+		if err != nil {
+			t.Fatalf("coro.Lower: %v", err)
+		}
+		fRes := out.Func("demo.MixedScalarAndPtr$resume")
+		if fRes.Block(0).Kind() != goir.BlockSwitch {
+			t.Fatalf("expected pre-drive BlockSwitch separating pointer-bearing retSlot from scalar buffer:\n%s", fRes.String())
+		}
+		if got := countOp(fRes, goir.OpAlloc); got != 2 {
+			t.Fatalf("expected 2 OpAllocs (1 shared scalar buffer + 1 typed *int64), got %d:\n%s", got, fRes.String())
+		}
+		ptrAllocs, scalarAllocs := 0, 0
+		b0Res := fRes.Block(0)
+		for vi := range b0Res.NumValues() {
+			v := fRes.Value(b0Res.ValueID(vi))
+			if v.Op() == goir.OpAlloc {
+				at := out.Type(v.AuxType())
+				if at.HasPointers() {
+					ptrAllocs++
+				} else {
+					scalarAllocs++
+				}
+			}
+		}
+		if ptrAllocs != 1 || scalarAllocs != 1 {
+			t.Fatalf("expected 1 typed pointer-bearing OpAlloc and 1 scalar buffer OpAlloc, got ptr=%d scalar=%d",
+				ptrAllocs, scalarAllocs)
+		}
+	})
+
+	t.Run("SinglePtrTypeWithVoidKeepsTypedAllocAndNilVoid", func(t *testing.T) {
 		pkg := goir.NewPackage("demo", 8, 8)
 		i64 := pkg.AddBasicType(goir.TypeInt64)
 		ptrI64 := pkg.AddPointerType(i64)
@@ -140,16 +246,26 @@ func TestCoroUnifiedSmallRetSlotAndVoidCoalesce(t *testing.T) {
 			t.Fatalf("coro.Lower: %v", err)
 		}
 		fRes := out.Func("demo.PtrAndVoid$resume")
-		if fRes.Block(0).Kind() == goir.BlockSwitch {
-			t.Fatalf("expected no pre-drive BlockSwitch for ptr + void:\n%s", fRes.String())
+		if got := countOp(fRes, goir.OpAlloc); got != 1 {
+			t.Fatalf("expected 1 typed *int64 OpAlloc, got %d:\n%s", got, fRes.String())
+		}
+		if op := findPreDriveRetSlotOp(t, fRes, 2); op != goir.OpConstNil {
+			t.Fatalf("void OpChanSend must receive OpConstNil retOut, got %s", op)
 		}
 		b0Res := fRes.Block(0)
+		foundPtrAlloc := false
 		for vi := range b0Res.NumValues() {
 			v := fRes.Value(b0Res.ValueID(vi))
-			if v.Op() == goir.OpAlloc && out.Type(v.AuxType()).HasPointers() {
-				t.Fatalf("ptr retSlot shared with void OpChanSend must use pointer-free scalar buffer, got %s",
-					out.Type(v.AuxType()).String())
+			if v.Op() == goir.OpAlloc {
+				if !out.Type(v.AuxType()).HasPointers() {
+					t.Fatalf("*int64 retSlot must keep typed pointer-bearing OpAlloc, got %s",
+						out.Type(v.AuxType()).String())
+				}
+				foundPtrAlloc = true
 			}
+		}
+		if !foundPtrAlloc {
+			t.Fatal("missing typed pointer-bearing OpAlloc for *int64")
 		}
 	})
 
@@ -233,6 +349,38 @@ func TestFormalCoroMustStateElisionAndDeadB0Cleanup(t *testing.T) {
 		fRes := out.Func("demo.SingleSiteLoop$resume")
 		if got := countFrameStateStores(fRes); got != 0 {
 			t.Fatalf("single-site loop $resume must elide redundant frame.State store, got %d:\n%s", got, fRes.String())
+		}
+		deadState, deadSusp := countDeadB0FieldAddrs(fRes)
+		if deadState != 0 || deadSusp != 0 {
+			t.Fatalf("unexpected dead b0 field addrs: deadState=%d deadSusp=%d", deadState, deadSusp)
+		}
+	})
+
+	t.Run("SingleSiteZeroSpillLoopElidesStateStoreAndDeadStateField", func(t *testing.T) {
+		pkg := goir.NewPackage("demo", 8, 8)
+		sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+		symYield := pkg.AddSymbol("demo.Yield")
+
+		fb := pkg.NewFuncBuilder("demo.ZeroSpillLoop", sig)
+		b0, bHdr := fb.NewBlock(), fb.NewBlock()
+		b0.Set(goir.Plain(bHdr.BlockID()))
+
+		mPhi := bHdr.AddPhi(pkg.MemType(), fb.InitMem())
+		_, mNext := bHdr.AddCall(mPhi.ID(), symYield, nil)
+		bHdr.Set(goir.Plain(bHdr.BlockID(), goir.PhiIncoming{Phi: mPhi.ID(), Value: mNext.ID()}))
+		pkg.AddFunc(fb)
+
+		facts := makeFacts("demo",
+			goir.FuncSummary{Sym: "demo.Yield", LocalSuspend: true},
+			goir.FuncSummary{Sym: "demo.ZeroSpillLoop", LocalSuspend: true},
+		)
+		out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+		if err != nil {
+			t.Fatalf("coro.Lower: %v", err)
+		}
+		fRes := out.Func("demo.ZeroSpillLoop$resume")
+		if got := countFrameStateStores(fRes); got != 0 {
+			t.Fatalf("zero-spill single-site loop $resume must elide frame.State store, got %d:\n%s", got, fRes.String())
 		}
 		deadState, deadSusp := countDeadB0FieldAddrs(fRes)
 		if deadState != 0 || deadSusp != 0 {

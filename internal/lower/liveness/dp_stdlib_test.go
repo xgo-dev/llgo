@@ -82,14 +82,14 @@ func buildStdlibRootInput(f *lir.Func) liveness.RootInput {
 }
 
 // TestFormalLivenessDPRealStdlibCFGs lowers real Go standard-library packages
-// (encoding/json, regexp, text/template, net/http) through LLGo's GoIR and
-// LIR lowering pipeline and verifies 100% bit-for-bit LiveIn / LiveOut /
-// LiveAcross equivalence between the SCC-DP solver and the classic fixpoint
-// reference oracle on every lowered function.
+// (encoding/json, regexp, text/template, net/http; or encoding/json under
+// -short) through LLGo's GoIR and LIR lowering pipeline and verifies 100%
+// bit-for-bit LiveIn / LiveOut / LiveAcross equivalence between the SCC-DP
+// solver and the classic fixpoint reference oracle on every lowered function.
 func TestFormalLivenessDPRealStdlibCFGs(t *testing.T) {
 	goroot := runtime.GOROOT()
 	if goroot == "" {
-		t.Fatal("runtime.GOROOT() is empty")
+		t.Skip("runtime.GOROOT() is empty; skipping real-stdlib liveness test")
 	}
 	t.Setenv("CGO_ENABLED", "0")
 	t.Setenv("GOWORK", "off")
@@ -112,17 +112,21 @@ func TestFormalLivenessDPRealStdlibCFGs(t *testing.T) {
 		t.Fatalf("overlay.BuildOverlayMap: %v", err)
 	}
 
-	targetPkgs := map[string]bool{
-		"encoding/json": true,
-		"regexp":        true,
-		"text/template": true,
-		"net/http":      true,
+	pkgPaths := []string{"encoding/json", "regexp", "text/template", "net/http"}
+	minFuncs := 100
+	if testing.Short() {
+		pkgPaths = []string{"encoding/json"}
+		minFuncs = 20
+	}
+	targetPkgs := make(map[string]bool, len(pkgPaths))
+	for _, p := range pkgPaths {
+		targetPkgs[p] = true
 	}
 	graph, err := (&packages.Config{
 		Target:      spec,
 		GoToolchain: goTC,
 		Overlay:     ov,
-	}).LoadGraph("encoding/json", "regexp", "text/template", "net/http")
+	}).LoadGraph(pkgPaths...)
 	if err != nil {
 		t.Fatalf("LoadGraph(stdlib): %v", err)
 	}
@@ -219,8 +223,8 @@ func TestFormalLivenessDPRealStdlibCFGs(t *testing.T) {
 	if verifiedPkgs != len(targetPkgs) {
 		t.Fatalf("verified %d stdlib packages, want %d", verifiedPkgs, len(targetPkgs))
 	}
-	if checkedFuncs < 100 {
-		t.Fatalf("expected >= 100 lowered stdlib functions verified, got %d", checkedFuncs)
+	if checkedFuncs < minFuncs {
+		t.Fatalf("expected >= %d lowered stdlib functions verified, got %d", minFuncs, checkedFuncs)
 	}
 	t.Logf("verified %d stdlib pkgs (%d funcs, %d blocks, %d safepoints) 100%% bit-exact",
 		verifiedPkgs, checkedFuncs, checkedBlocks, checkedSPs)

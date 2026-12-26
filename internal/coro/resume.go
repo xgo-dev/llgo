@@ -234,16 +234,19 @@ func buildResumeFunc(
 	pRetOut := fb.Param(2)
 
 	needsSuspSlot := false
-	needsStateField := nSites > 1
 	for _, nid := range g.rpoNodes {
 		n := g.nodes[nid]
 		if n.kind == rnSeg && n.endSiteIdx >= 0 {
 			needsSuspSlot = true
-			if !ssaPlan.alreadyAtState(nid, fl.Sites[n.endSiteIdx].StateID) {
-				needsStateField = true
-			}
+			break
 		}
 	}
+	// Single-site invariant: when nSites == 1, b0 does not dispatch on
+	// frame.State and the sole rnChildDone seeds resuspendState with
+	// Sites[0].StateID, so every reachable re-suspend site satisfies
+	// alreadyAtState and never reads or writes frame.State. Multi-site
+	// $resume functions always read frame.State in the entry dispatch.
+	needsStateField := nSites > 1
 
 	var suspSlot, stateField ssa.ValueID
 	if needsSuspSlot {
@@ -267,32 +270,29 @@ func buildResumeFunc(
 		}
 	}
 
-	// Share a single transient small (<= 64B) stack retSlot buffer across all
-	// small used return types AND void suspend sites (eliminating per-type
-	// OpAllocs and pre-drive BlockSwitches on mixed void/small-return $resume
-	// functions), while keeping large (> 64B) aggregates in dedicated typed
-	// OpAllocs (for ShadowFrame.Ranges + OpMemZero) and discarded non-void
-	// sites passing nil.
+	// Share a single transient small (<= 64B) pointer-free stack retSlot buffer
+	// across distinct small pointer-free used return types (eliminating per-type
+	// OpAllocs and pre-drive BlockSwitches across scalar results). Keep typed
+	// per-type OpAllocs whenever a result type contains pointers (so GC scanning
+	// stays accurate even if transient-slot elision does not apply) or exceeds
+	// 64B (for ShadowFrame.Ranges + OpMemZero), and pass nil retOut for void and
+	// discarded suspend sites (so leaf resumes such as leafChanSendResume never
+	// write into a shared buffer).
 	siteRetSlotPtr := make([]ssa.ValueID, nSites)
 	siteRetSlotType := make([]goir.TypeID, nSites)
 	siteRetSlotAllocType := make([]goir.TypeID, nSites)
 
 	u64TID := h.findOrAddBasic(goir.TypeUint64)
 	u64Align := work.Type(u64TID).Align()
-	isSmallUsed := make([]bool, nSites)
+	isSmallScalarUsed := make([]bool, nSites)
 	var (
 		maxSmallSize    int64
 		singleSmallTID  goir.TypeID
 		multiSmallTypes bool
-		hasVoidSite     bool
 	)
 	for si := range nSites {
 		s := &plan.sites[si]
-		if len(s.resultTypes) == 0 {
-			hasVoidSite = true
-			continue
-		}
-		if !s.resultsUsed {
+		if len(s.resultTypes) == 0 || !s.resultsUsed {
 			continue
 		}
 		var slotTID goir.TypeID
@@ -303,15 +303,17 @@ func buildResumeFunc(
 		}
 		siteRetSlotType[si] = slotTID
 		st := work.Type(slotTID)
-		if sz := st.Size(); sz > 0 && sz <= CoroCursorMaxRetBytes && st.Align() <= u64Align {
-			isSmallUsed[si] = true
-			if sz > maxSmallSize {
-				maxSmallSize = sz
-			}
-			if singleSmallTID == 0 {
-				singleSmallTID = slotTID
-			} else if !work.Type(singleSmallTID).Identical(st) {
-				multiSmallTypes = true
+		if !st.HasPointers() {
+			if sz := st.Size(); sz > 0 && sz <= CoroCursorMaxRetBytes && st.Align() <= u64Align {
+				isSmallScalarUsed[si] = true
+				if sz > maxSmallSize {
+					maxSmallSize = sz
+				}
+				if singleSmallTID == 0 {
+					singleSmallTID = slotTID
+				} else if !work.Type(singleSmallTID).Identical(st) {
+					multiSmallTypes = true
+				}
 			}
 		}
 	}
@@ -321,7 +323,7 @@ func buildResumeFunc(
 		smallBufAllocTID goir.TypeID
 	)
 	if singleSmallTID != 0 {
-		if !multiSmallTypes && (!hasVoidSite || !work.Type(singleSmallTID).HasPointers()) {
+		if !multiSmallTypes {
 			smallBufAllocTID = singleSmallTID
 		} else {
 			nWords := (maxSmallSize + 7) / 8
@@ -335,17 +337,10 @@ func buildResumeFunc(
 	retSlotByType := make(map[goir.TypeID]ssa.ValueID)
 	for si := range nSites {
 		s := &plan.sites[si]
-		if len(s.resultTypes) == 0 {
-			if smallBufPtr != ssa.NoValue {
-				siteRetSlotPtr[si] = smallBufPtr
-				siteRetSlotAllocType[si] = smallBufAllocTID
-			}
+		if len(s.resultTypes) == 0 || !s.resultsUsed {
 			continue
 		}
-		if !s.resultsUsed {
-			continue
-		}
-		if isSmallUsed[si] {
+		if isSmallScalarUsed[si] {
 			siteRetSlotPtr[si] = smallBufPtr
 			siteRetSlotAllocType[si] = smallBufAllocTID
 			continue
