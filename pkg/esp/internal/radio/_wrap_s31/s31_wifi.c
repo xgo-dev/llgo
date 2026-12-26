@@ -510,16 +510,6 @@ static uint8_t s_chan_lock;
 
 extern int ets_printf(const char *, ...);
 
-int32_t llgo_wifi_keepawake(int32_t en) {
-    if (en) {
-        OSAL_REG32(0x20109C00u + 0x08u) |= 0x07FFDB60u; /* SYSCON FORCE_ON wifi/bb/fe/mac bits */
-        OSAL_REG32(0x2010F000u + 0x18u) |= 0x1u;        /* LPCON clk_wifipwr_en */
-        OSAL_REG32(0x2010F000u + 0x1Cu) |= 0x7u;        /* LPCON FORCE_ON */
-        ets_printf("[keepaw] modem force-on applied\n");
-    }
-    return 0;
-}
-
 int32_t llgo_wifi_set_mgmt_rate(int32_t rate) {
     return (int32_t)esp_wifi_config_80211_tx_rate(WIFI_IF_STA, (wifi_phy_rate_t)rate);
 }
@@ -632,8 +622,6 @@ int32_t llgo_txframe_hook(void) {
     }
     return hooked;
 }
-
-int32_t llgo_txframe_count(void) { return (int32_t)s_txframe_cnt; }
 
 /* ---- direct connect: feed a prescan bss record to cnx_connect_to_bss ----
  *
@@ -1297,60 +1285,16 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     return (left == 0) ? 0 : -3;
 }
 
-int32_t llgo_txframe_ret(void) { return (int32_t)s_txframe_ret; }
-
 /* periodic TXQ kicker: every parked management frame (auth, assoc, ...)
  * needs a ppProcessTxQ pass - sig6 (ioctl) and sig7 (timer) never drain
  * them in this bare-metal boot. Called from the ladder's connect-window
  * loop; patches the desc template gaps first (P[0] bit3 for the
  * lmacSetTxFrame hard gate, P[4] format bits = 2/legacy so the frame
  * does not take the NAN dead path). */
-int32_t llgo_txq_kick(void) {
-    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
-    if (ptx < 0x2f000000u || ptx >= 0x2f080000u) {
-        return -10;
-    }
-    extern int32_t ppProcessTxQ(int32_t);
-    int32_t kicked = 0;
-    for (uint32_t ac = 0; ac < 6u; ac++) {
-        uint32_t slot = ptx + ac * 52u;
-        uint32_t head = *(volatile uint32_t *)(uintptr_t)(slot + 36u);
-        if (head < 0x2f000000u || head >= 0x2f080000u) {
-            continue;   /* empty: head points into the slot area or NULL */
-        }
-        if (head - ptx < 400u) {
-            continue;
-        }
-        volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
-        uint32_t P = e[13];
-        if (P >= 0x2f000000u && P < 0x2f080000u) {
-            volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
-            d[0] |= 0x408u;
-            d[4] = (d[4] & ~0xc00000u) | 0x800000u | 0x10000u;
-        }
-        int32_t rc = ppProcessTxQ((int32_t)ac);
-        ets_printf("[kicker] ac=%u rc=%d head=%08x\n", (unsigned)ac,
-                   (int)rc, (unsigned)head);
-        kicked++;
-    }
-    return kicked;
-}
-
 /* g_ic region dump for the BSS-table-head discovery: run once right
  * after the prescan fetch and once in the connect window (post
  * "clear scan ap list"); the word that went NULL and the word holding
  * the ap count bracket the scan ap list head. */
-int32_t llgo_bss_dump(int32_t tag) {
-    extern uint8_t g_ic[];
-    volatile uint32_t *p = (volatile uint32_t *)(void *)g_ic;
-    for (uint32_t r = 0; r < 8; r++) {
-        ets_printf("[bss%u] +%03x:", (unsigned)tag, (unsigned)(r * 64));
-        for (uint32_t i = 0; i < 16; i++)
-            ets_printf(" %08x", (unsigned)p[r * 16 + i]);
-        ets_printf("\n");
-    }
-    return 0;
-}
 int32_t llgo_pp_inst_fill(void) {
     /* Wire the pp instance table (pTxRx+216+4i = arr+56*i). Called on
      * the first TX-signature queue post so the table only exists once
@@ -1452,15 +1396,6 @@ int32_t llgo_code_dump(uint32_t addr, uint32_t words) {
         }
         ets_printf("\n");
     }
-    return 0;
-}
-
-int32_t llgo_intr_reseat(void) {
-    /* The ROM re-points mtvt on every scan start, so re-seat our table
-     * right after the scan begins (and each poll tick) - the CLIC
-     * vectored lines need real handlers through the whole connect. */
-    extern void llgo_osal_mtvec_reinstall(void);
-    llgo_osal_mtvec_reinstall();
     return 0;
 }
 
@@ -1975,18 +1910,6 @@ void llgo_wifi_slot_dump(void) {
     }
 }
 
-int32_t llgo_wifi_force_tx(int32_t q) {
-    extern int32_t lmacTxFrame(uint32_t eb, int32_t q);
-    uint32_t inst = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
-    if (inst < 0x2f000000u || inst >= 0x2f080000u) return -1;
-    uint32_t slot = inst + (uint32_t)q * 56u;
-    /* The q-struct: +16 holds the parked eb (slot dump: q5 +16 =
-     * 0x2f020526), +8/+12 the chain, +36..48 the drain-vtable fns. */
-    uint32_t eb = *(volatile uint32_t *)(uintptr_t)(slot + 16u);
-    if (eb < 0x2f000000u || eb >= 0x2f080000u) return 1; /* nothing parked */
-    return lmacTxFrame(eb, q);
-}
-
 /* Brute modem-state grant: call the ROM's
  * pm_mac_try_enable_modem_state(pm_instance) directly. The working
  * system reaches it via the pm/coex machinery; our state machine
@@ -2026,29 +1949,11 @@ static int32_t llgo_nan_slot_cb(uint32_t a, uint32_t b) {
      * must answer 1 = valid to keep the direct path. */
     return 1;
 }
-int32_t llgo_wifi_nanpatch(void) {
-    extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
-    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb;
-    uint32_t old = *cb;
-    *cb = (uint32_t)(uintptr_t)llgo_nan_slot_cb;
-    /* read-back verify: a wrong-cell write would show here */
-    if (*cb != (uint32_t)(uintptr_t)llgo_nan_slot_cb) return -1;
-    return (int32_t)old;
-}
-
 /* Null the NAN slot-check callback: the auth frame carries the
  * P[16] marker that makes wDev_isNANPktInValidSlot consult this cb,
  * and its misfire routes the frame into the parked sw-txq path where
  * it never transmits. STA mode has no NAN traffic - clearing the cb
  * sends every frame down the direct-tx path with its tail kick. */
-int32_t llgo_wifi_nan_cb_kill(void) {
-    extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
-    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb;
-    int32_t old = (int32_t)*cb;
-    *cb = 0u;
-    return old;
-}
-
 /* Marker for the empty-func pair tbl[369]/tbl[370]: resolved to the
  * stub below at fill time. */
 #define LLGO_EMPTY_FN 0x1fffffffu
@@ -2307,38 +2212,12 @@ static uint8_t llgo_pm_tx_data_guard(uint32_t inst) {
  * plus the MAC rx-accumulate config registers
  * (0x40a8/0x40ac = 0x240ffff / 0xdf000000 in the IDF working state).
  * Idempotent: entries already holding the target value are skipped. */
-int32_t llgo_wifi_idf_diff_fix(void) {
-    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
-    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
-    for (uint32_t i = 0; i < sizeof(llgo_wifi_hislot) / sizeof(llgo_wifi_hislot[0]); i++) {
-        uint32_t slot = llgo_wifi_hislot[i][0];
-        uint32_t val = llgo_wifi_hislot[i][1];
-        if (val == LLGO_EMPTY_FN) val = (uint32_t)(uintptr_t)llgo_wifi_empty_fn;
-        volatile uint32_t *cell = (volatile uint32_t *)(uintptr_t)(tbl + slot * 4u);
-        if (*cell != val) *cell = val;
-    }
-    /* tbl[317] carries the guard instead of the raw symbol */
-    *(volatile uint32_t *)(uintptr_t)(tbl + 317u * 4u) =
-        (uint32_t)(uintptr_t)llgo_pm_tx_data_guard;
-    *(volatile uint32_t *)(uintptr_t)0x201040a8u = 0x240ffffu;
-    *(volatile uint32_t *)(uintptr_t)0x201040acu = 0xdf000000u;
-    return 0;
-}
-
 /* VIF-mask fix: the reference build runs STA with exactly one vif
  * registered (wDevCtrl byte49 = 0x01); our bring-up ends at 0x07
  * (promiscuous-cycle and nan vifs stay registered). The extra vifs
  * route frames through the nan/promis plumbing instead of the direct
  * tx path - the auth frame parks. Trim to station-only before
  * connecting. */
-int32_t llgo_wifi_vif_fix(void) {
-    extern uint8_t wDevCtrl[];
-    volatile uint8_t *mask = (volatile uint8_t *)(uintptr_t)((uint32_t)(uintptr_t)wDevCtrl + 49u);
-    uint8_t old = *mask;
-    *mask = 0x01u;
-    return (int32_t)old;
-}
-
 /* Board restart: the rx-config activation is a per-boot lottery
  * (~50%); a deaf boot reboots itself and draws again. */
 int32_t llgo_wifi_reboot(void) {
@@ -2594,13 +2473,6 @@ int32_t llgo_wifi_indicate_gates(void) {
 /* lmacRxDone (tbl[119]) calls tbl[111] (= ppSelectNextQueue) before its
  * tail pp_post(17, 0); sig17 = zero in every consumption histogram, so
  * either lmacRxDone never runs or tbl[111] derails it. Report both. */
-int32_t llgo_wifi_lmac_rxdone_gates(void) {
-    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
-    uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
-    uint32_t f119 = *(volatile uint32_t *)(uintptr_t)(tbl + 476u);
-    ets_printf("[rxd] tbl111=%08x tbl119=%08x\n", (unsigned)f111, (unsigned)f119);
-    return (int32_t)f111;
-}
 /* {rx-list head, live pp_sig_cnt[17], ty2 alloc count} packed for the
  * ladder's fail path - printed BEFORE the flood so it survives UART */
 /* wDevCtrl->49 = per-interface enable bitmask consumed by

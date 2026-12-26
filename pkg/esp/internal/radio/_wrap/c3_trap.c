@@ -290,26 +290,3 @@ void espradio_c3_enable_wifi_isr(void) {
     }
     __asm__ volatile("fence iorw, iorw" ::: "memory");
 }
-
-void espradio_c3_dump_intc(void) {
-    extern volatile unsigned int llgo_sys_calls, llgo_sys_fails, llgo_sys_last;
-    uint32_t ms, mv;
-    __asm__ volatile("csrr %0, mstatus" : "=r"(ms));
-    __asm__ volatile("csrr %0, mtvec" : "=r"(mv));
-    printf("intc: mstatus=%08lx mtvec=%08lx en=%08lx type=%08lx eip=%08lx pri1=%lu thresh=%lu map0=%lu map2=%lu\n",
-           (unsigned long)ms, (unsigned long)mv,
-           (unsigned long)REG32(C3_INTC_ENABLE_REG),
-           (unsigned long)REG32(C3_INTC_TYPE_REG),
-           (unsigned long)REG32(C3_INTC_BASE + 0x110u),
-           (unsigned long)REG32(C3_INTC_PRI_REG(1)),
-           (unsigned long)REG32(C3_INTC_THRESH_REG),
-           (unsigned long)REG32(C3_INTC_BASE + 0u),
-           (unsigned long)REG32(C3_INTC_BASE + 8u));
-    printf("mac:  c34=%08lx c3c=%08lx slots=%08lx inst=%08lx rom_miss=%08lx sys=%u/%u/%08x\n",
-           (unsigned long)REG32(0x60033C34u),
-           (unsigned long)REG32(0x60033C3Cu),
-           (unsigned long)espradio_wifi_isr_slots(),
-           (unsigned long)espradio_wifi_isr_installed(),
-           (unsigned long)espradio_rom_ptrs_missing(),
-           llgo_sys_calls, llgo_sys_fails, llgo_sys_last);
-}
