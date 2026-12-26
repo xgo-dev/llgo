@@ -83,6 +83,7 @@ func (d *Driver) lowerPackageToCGU(
 	coroMode compiler.CoroMode,
 	gcProf gc.Profile,
 	br *compiler.BodySource,
+	backendOpts backend.Options,
 	isIR bool,
 	tid int,
 	trace *traceRecorder,
@@ -135,7 +136,7 @@ func (d *Driver) lowerPackageToCGU(
 			pkgUsesRuntimeInlineHelpers(prep, pkgPath) && allowRuntimeBody(cfg, prep, pkgGC)
 	}
 	result, err := d.compilerAPI().GenerateCode(ctx, &compiler.CodegenRequest{
-		Package: gpkg, Facts: prep.facts, FactsEncoding: prep.factsEncoding, Options: lowerOpts, Bodies: br,
+		Package: gpkg, Facts: prep.facts, FactsEncoding: prep.factsEncoding, Options: lowerOpts, Bodies: br, BackendOptions: backendOpts,
 	})
 	if err != nil {
 		return nil, loweringTime{}, fmt.Errorf("dag: %w", err)

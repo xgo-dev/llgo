@@ -53,7 +53,7 @@ func (*Exec) Close() error { return nil }
 
 // The wire format is private to a pair of tools. Protocol changes must not
 // change any of the driver's semantic cache keys.
-const protocolVersion = 11
+const protocolVersion = 12
 
 // Keep the envelope separate from the payload. In particular, never put a
 // complete plan or an already encoded gob inside another gob message.

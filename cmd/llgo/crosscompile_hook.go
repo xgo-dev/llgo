@@ -130,10 +130,10 @@ func configureCrossCompileToolchain(cfg *build.Config, fileEnv map[string]string
 }
 
 func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
-	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess)
+	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess, nil)
 }
 
-func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode) (*dag.Driver, error) {
+func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
 	clangOverride, err := configureCrossCompileToolchain(cfg, fileEnv, wd)
 	if err != nil {
 		return nil, err
@@ -174,6 +174,7 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 		return nil, err
 	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
+		ActionTrace: trace,
 		Compiler:    client,
 		Backend:     be,
 		CacheDir:    effCacheDir,

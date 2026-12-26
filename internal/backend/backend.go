@@ -36,6 +36,20 @@ type ActionConfig struct {
 	ExtraArgs []string
 	TempDir   string
 	CacheDir  string
+	// Replay selects textual IR emission without toolchain discovery.
+	Replay *IRReplayConfig
+}
+
+// IRReplayConfig preserves the toolchain inputs to the backend fingerprint.
+// A recording cannot select an executable, scratch directory or build cache.
+type IRReplayConfig struct {
+	ClangVersion string
+	ExtraArgs    []string
+}
+
+// IRReplayConfigurer supplies the resolved identity needed for IR replay.
+type IRReplayConfigurer interface {
+	IRReplayConfig() IRReplayConfig
 }
 
 // ActionConfigurer is implemented by backends with per-instance settings

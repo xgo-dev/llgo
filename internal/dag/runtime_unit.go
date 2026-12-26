@@ -68,6 +68,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	cfg build.Config,
 	gcProf gc.Profile,
 	coroMode compiler.CoroMode,
+	rtOpts backend.Options,
 ) (*lir.CGU, error) {
 	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
 	if err != nil {
@@ -123,7 +124,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	opts.Race = cfg.Race
 	opts.PGO = prof
 	out, err := cc.GenerateCode(ctx, &compiler.CodegenRequest{
-		Package: front.Package, Facts: plan.Facts, Options: opts,
+		Package: front.Package, Facts: plan.Facts, Options: opts, BackendOptions: rtOpts,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: generate pure-Go runtime: %w", err)
@@ -265,18 +266,18 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 		}
 	}
 
-	cgu, cerr := d.buildRuntimeUnitCGU(ctx, ps, spec, goTC, prof, cfg, gcProf, coroMode)
-	if cerr != nil {
-		return nil, false, cerr
-	}
-	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
-
 	rtOpts := backendOpts
 	if rtGC.DisableOpt {
 		rtOpts.OptLevel = backend.OptO0
 	} else if rtOpts.OptLevel == backend.OptO0 {
 		rtOpts.OptLevel = backend.OptO2
 	}
+	cgu, cerr := d.buildRuntimeUnitCGU(ctx, ps, spec, goTC, prof, cfg, gcProf, coroMode, rtOpts)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
+
 	shards, serr := lir.ShardCGU(cgu, lir.ShardOptions{
 		TargetShardWeight: 4096,
 		SoloFuncWeight:    16384,

@@ -69,6 +69,7 @@ func (v *versionFlag) Set(s string) error {
 }
 
 type toolCompileFlags struct {
+	replay          string
 	unlimitedErrs   bool
 	noColumns       bool
 	showRawFilename bool
@@ -155,7 +156,8 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.showRawFilename, "L", false, "also show actual file names for //line positions")
 	fs.StringVar(&f.output, "o", "", "write L1 export data or the requested artifact to file")
 	f.compilerMode.bind(fs)
-	fs.StringVar(&f.emit, "emit", "", "export for L1 data or package for frozen GoIR. Use -p, -o and explicit -importcfg packagefiles for dependencies. No -I, -D, -complete, -L, -embedcfg, -symabis, -pack or importmap. Package output rejects //go:embed")
+	fs.StringVar(&f.emit, "emit", "", "export for L1 data or package for frozen GoIR. Use -p, -o and explicit -importcfg packagefiles for dependencies. No -I, -D, -complete, -L, -embedcfg, -symabis, -pack or importmap. Package output rejects //go:embed. With -replay use package, plan or llvm and -o only, without -p or -importcfg")
+	fs.StringVar(&f.replay, "replay", "", "replay a trusted package, plan or llvm manifest from build -work")
 	fs.StringVar(&f.pkgPath, "p", "", "set expected package import path")
 	fs.Var(&f.includeDirs, "I", "add directory to import search path")
 	fs.StringVar(&f.localImportDir, "D", "", "set relative path for local imports")
@@ -239,7 +241,7 @@ func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.W
 	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
 		fmt.Fprintln(stdout, "available tools:")
-		fmt.Fprintln(stdout, "  compile    parse, typecheck, and emit LLGo export data or a GoIR package")
+		fmt.Fprintln(stdout, "  compile    check source, emit LLGo exports or GoIR, or replay a compiler action")
 		fmt.Fprintln(stdout, "  symbolize  symbolize raw hex PCs or stack traces using .llgo_pcln or .pclntab")
 		return 0
 	case "compile":
@@ -265,6 +267,11 @@ func runToolCompile(workDir string, args []string, stdout, stderr io.Writer) int
 			return 0
 		}
 		return 2
+	}
+	if fl.replay != "" {
+		fl.replay = resolvePathFromDir(workDir, fl.replay)
+		fl.output = resolvePathFromDir(workDir, fl.output)
+		return replayCompilerAction(fs, fl, stderr)
 	}
 	if fl.version.enabled() {
 		printToolCompileVersion(stdout, string(fl.version))

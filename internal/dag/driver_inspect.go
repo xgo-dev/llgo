@@ -124,7 +124,7 @@ func (d *Driver) InspectSelectedPackages(
 			}
 			br := d.makeBodyReader(tCtx, cfg, prepared, diskCache)
 			lane := trace.acquireLane()
-			cgu, timing, lerr := d.lowerPackageToCGU(tCtx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, lane, trace)
+			cgu, timing, lerr := d.lowerPackageToCGU(tCtx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, pkgBackendOpts, true, lane, trace)
 			trace.releaseLane(lane)
 			if lerr != nil {
 				return lerr

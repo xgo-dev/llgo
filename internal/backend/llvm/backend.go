@@ -81,9 +81,29 @@ func (b *Backend) ActionConfig() backend.ActionConfig {
 	return backend.ActionConfig{ClangPath: b.clangPath, ExtraArgs: slices.Clone(b.extraArgs), TempDir: b.tempDir, CacheDir: b.cacheDir}
 }
 
+// IRReplayConfig captures the toolchain identity without its local paths.
+func (b *Backend) IRReplayConfig() backend.IRReplayConfig {
+	return backend.IRReplayConfig{ClangVersion: b.clangVersion, ExtraArgs: slices.Clone(b.extraArgs)}
+}
+
 // NewForAction binds the LLVM implementation at the executable entry point.
 func NewForAction(cfg backend.ActionConfig) (backend.Backend, error) {
-	return New(Config(cfg))
+	if replay := cfg.Replay; replay != nil {
+		// Textual IR needs no clang. Recompute the fingerprint with this
+		// emitter's revision and the recorded version and arguments.
+		if replay.ClangVersion == "" {
+			return nil, errors.New("llvm: missing recorded clang version")
+		}
+		return &Backend{
+			clangVersion: replay.ClangVersion,
+			extraArgs:    slices.Clone(replay.ExtraArgs),
+			fingerprint:  computeFingerprint(replay.ClangVersion, replay.ExtraArgs),
+		}, nil
+	}
+	return New(Config{
+		ClangPath: cfg.ClangPath, ExtraArgs: cfg.ExtraArgs,
+		TempDir: cfg.TempDir, CacheDir: cfg.CacheDir,
+	})
 }
 
 // New creates a pure-Go textual LLVM IR backend adapter.
