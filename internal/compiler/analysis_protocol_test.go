@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -93,7 +94,9 @@ func TestAnalyzeValidatesBeforeStartingChild(t *testing.T) {
 		}
 	}
 	req := &AnalyzeRequest{Summaries: []*goir.RawSummary{{PkgPath: "main"}}, Options: ipa.PlanOptions{EntryID: "main"}}
-	if _, err := child.AnalyzeProgram(t.Context(), req); !errors.Is(err, os.ErrNotExist) {
+	// Windows may fail while looking for an executable extension, before
+	// the OS attempts to launch the missing file.
+	if _, err := child.AnalyzeProgram(t.Context(), req); !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("unavailable compiler should return the launch error, got %v", err)
 	}
 	for _, c := range []Compiler{local, child} {
