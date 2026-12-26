@@ -419,8 +419,11 @@ type rtTimer struct {
 	wakeG     *g
 	rawCb     unsafe.Pointer
 	rawArg    unsafe.Pointer
+	pollPD    unsafe.Pointer // *pollDesc for netpoll deadline timers (immutable once published)
+	pollSeq   uint64         // monotonic rseq/wseq captured under rtPollLock (immutable once published)
 	heapIdx   int
 	active    bool
+	canceled  bool // set monotonically under rtTimerLock to prevent arm-after-cancel leaks
 	fired     uint32
 }
 

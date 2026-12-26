@@ -348,6 +348,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 	switch sym {
 	case "runtime.GC", "runtime.rtRunGC", "runtime.gcCollect",
+		"runtime.gcSTWPark", "runtime.gcBeforeFork", "syscall.runtime_BeforeFork",
+		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
 		"runtime.gcAlloc", "runtime.gcAllocNoScan",
 		"runtime.SetFinalizer", "runtime.gcAddCleanup":
 		fs.LocalSafepoint = true

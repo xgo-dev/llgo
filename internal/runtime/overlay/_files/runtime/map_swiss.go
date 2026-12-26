@@ -127,6 +127,9 @@ func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
 		gcWriteBarrierRange(dst, t.Size_)
 	}
 	memmove(dst, src, t.Size_)
+	if t.PtrBytes > 0 {
+		gcWriteBarrierRange(dst, t.Size_)
+	}
 }
 
 //go:linkname mapsTypedmemclr internal/runtime/maps.typedmemclr

@@ -11,12 +11,141 @@ import "unsafe"
 // and per-M retakePending so STW never waits on blocked/idle threads and no
 // mutator can enter Go code while STW is scanning roots or sweeping spans.
 
+const gcForkSTWWant uint32 = 1 << 31 // Bit 31: STW wants/holds fork gate; bits 0..30: active forks
+
 var (
 	gcSTWRequested uint32         // Atomic: 0=normal, 1=STW active
 	gcSTWSeq       uint32         // Atomic futex sequence incremented on STW exit
 	gcSTWWaiters   uint32         // Atomic count of Ms currently sleeping on gcSTWSeq
+	gcForkState    uint32         // Atomic fork/STW gate (bit 31: STW want, bits 0..30: active forks)
 	gcCollectorM   unsafe.Pointer // *mState: exclusive M running the active STW cycle
 )
+
+// gcForkEnterSTW atomically raises gcForkSTWWant and drains any in-flight
+// BeforeFork..AfterFork calls before STW publishes gcSTWRequested = 1.
+//
+//go:nosplit
+func gcForkEnterSTW() {
+	for {
+		fst := rtAtomicLoadSeq32(&gcForkState)
+		if (fst & gcForkSTWWant) != 0 {
+			break
+		}
+		if rtAtomicCas32(&gcForkState, fst, fst|gcForkSTWWant) {
+			break
+		}
+	}
+	for {
+		fst := rtAtomicLoadSeq32(&gcForkState)
+		if fst == gcForkSTWWant {
+			return
+		}
+		osFutexWait(&gcForkState, fst, 1_000_000)
+	}
+}
+
+// gcForkLeaveSTW clears gcForkSTWWant after STW releases gcSTWRequested and
+// wakes any threads blocked in gcBeforeFork.
+//
+//go:nosplit
+func gcForkLeaveSTW() {
+	for {
+		fst := rtAtomicLoadSeq32(&gcForkState)
+		if (fst & gcForkSTWWant) == 0 {
+			break
+		}
+		if rtAtomicCas32(&gcForkState, fst, fst&^gcForkSTWWant) {
+			break
+		}
+	}
+	osFutexWake(&gcForkState, 0x7fffffff)
+}
+
+// gcBeforeFork serializes fork against GC STW via gcForkState before acquiring
+// gcHeapLock and raising mp.locks, eliminating AB-BA overlap between fork and
+// STW GC and blocking cooperative preemption across fork..execve.
+//
+//go:nosplit
+func gcBeforeFork() {
+	mp := rtCurrentM()
+	for {
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			gcSTWPark()
+			continue
+		}
+		fst := rtAtomicLoadSeq32(&gcForkState)
+		if (fst & gcForkSTWWant) != 0 {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+			} else {
+				osFutexWait(&gcForkState, fst, 100_000)
+			}
+			continue
+		}
+		if rtAtomicCas32(&gcForkState, fst, fst+1) {
+			break
+		}
+	}
+	if rtAtomicLoadSeq32(&rtMultiM) != 0 {
+		gcHeapLock.lock()
+		if mp != nil {
+			mp.forkHeapLocked = 1
+		}
+	} else if mp != nil {
+		mp.forkHeapLocked = 0
+	}
+	if mp != nil {
+		mp.locks++
+	}
+}
+
+// gcAfterFork releases fork and heap locks in the parent process after fork
+// and wakes any STW collector waiting for active forks to drain.
+//
+//go:nosplit
+func gcAfterFork() {
+	mp := rtCurrentM()
+	if mp != nil {
+		if mp.forkHeapLocked != 0 {
+			mp.forkHeapLocked = 0
+			gcHeapLock.unlock()
+		}
+		if mp.locks > 0 {
+			mp.locks--
+		}
+	}
+	newVal := uint32(rtAtomicXadd32(&gcForkState, -1))
+	if newVal == gcForkSTWWant {
+		osFutexWake(&gcForkState, 0x7fffffff)
+	}
+}
+
+// gcAfterForkInChild resets STW, fork, preemption, and multi-M runtime state
+// in the single-threaded forked child without touching parent futex queues.
+// Keeps mp.locks >= 1 so loop backedges before execve never yield or run GC.
+//
+//go:nosplit
+func gcAfterForkInChild() {
+	rtAtomicStoreSeq32(&rtMultiM, 0)
+	rtAtomicStoreSeq32(&rtSingleMainM, 0)
+	rtAtomicStoreSeq32(&gcForkState, 0)
+	rtAtomicStoreSeq32(&gcSTWRequested, 0)
+	rtAtomicStoreSeq32(&gcInProgress, 0)
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
+	rtAtomicStorePtr(&gcCollectorM, nil)
+	rtAtomicStoreSeq32(&rtPreemptFlag, 0)
+	rtAtomicStoreSeq32(&rtSysmonStarted, 0)
+	rtAtomicStoreSeq32(&rtSysmonParked, 0)
+	rtAtomicStoreSeq32(&rtSysmonInRetake, 0)
+	rtAtomicStoreSeq32(&gcHeapLock.state, 0)
+	if mp := gTLS.m; mp != nil {
+		mp.forkHeapLocked = 0
+		if mp.locks <= 0 {
+			mp.locks = 1
+		}
+		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
+	}
+}
 
 // gcSTWWait sleeps on gcSTWSeq while STW is active and tracks active STW
 // waiters so back-to-back STW cycles yield briefly until waking mutators from
@@ -102,6 +231,7 @@ func gcStopTheWorld(self *mState) {
 	if rtMultiM == 0 {
 		return
 	}
+	gcForkEnterSTW()
 	// If other Ms are still waking from the previous STW wakeup (in gcSTWPark,
 	// exitsyscall, or rtExitIdleM), yield briefly before arming the next STW
 	// so back-to-back runtime.GC() storms cannot trap mutators across cycles.
@@ -117,6 +247,7 @@ func gcStopTheWorld(self *mState) {
 	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
 	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
+	osFutexWake(&gcForkState, 0x7fffffff)
 
 	spins := 0
 	for {
@@ -177,6 +308,7 @@ func gcStartTheWorld(self *mState) {
 	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
 	rtPreemptClearSTW()
+	gcForkLeaveSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
 	osFutexWake(&gcSTWSeq, 0x7fffffff)
 }
