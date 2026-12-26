@@ -4,9 +4,80 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
+
+// settleRealStatDigest hashes p through idx and, if the recorded entry is
+// still smudged (e.g. when ctime lands on a whole-second boundary), runs one
+// settle pass and verifies the entry is no longer smudged.
+func settleRealStatDigest(t *testing.T, idx *StatIndex, p string) [32]byte {
+	t.Helper()
+	d1, rehashed1, err := idx.Digest(p)
+	if err != nil || !rehashed1 {
+		t.Fatalf("first Digest(%s) = (rehashed=%v, err=%v), want rehashed=true", p, rehashed1, err)
+	}
+	clean := filepath.Clean(p)
+	entrySmudged := func() bool {
+		idx.mu.Lock()
+		ent, ok := idx.entries[clean]
+		idx.mu.Unlock()
+		if !ok {
+			t.Fatalf("missing stat entry after Digest(%s)", p)
+		}
+		return ent.smudged
+	}
+	if entrySmudged() {
+		d2, rehashed2, err := idx.Digest(p)
+		if err != nil || !rehashed2 || d2 != d1 {
+			t.Fatalf("settle Digest(%s) = (rehashed=%v, match=%v, err=%v), want rehashed=true and matching digest", p, rehashed2, d2 == d1, err)
+		}
+		if entrySmudged() {
+			t.Fatalf("stat entry for %s remained smudged after settle Digest", p)
+		}
+	}
+	return d1
+}
+
+// waitForCtimeAdvance waits until a newly created inode in dir receives a
+// ctime strictly greater than afterNS. Using a fresh probe file per iteration
+// avoids Linux 6.13+ multigrain I_CTIME_QUERIED fine-vs-coarse skew and ensures
+// the filesystem's coarse timestamp clock has advanced before overwriting p.
+func waitForCtimeAdvance(t *testing.T, dir string, afterNS int64) {
+	t.Helper()
+	probeDir := filepath.Join(dir, "ctime-probe")
+	if err := os.MkdirAll(probeDir, 0o755); err != nil {
+		t.Fatalf("mkdir ctime probe dir: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for i := 0; ; i++ {
+		probePath := filepath.Join(probeDir, "probe-"+strconv.Itoa(i))
+		if err := os.WriteFile(probePath, []byte("x"), 0o644); err != nil {
+			t.Fatalf("write ctime probe %s: %v", probePath, err)
+		}
+		info, err := os.Stat(probePath)
+		_ = os.Remove(probePath)
+		if err != nil {
+			t.Fatalf("stat ctime probe %s: %v", probePath, err)
+		}
+		meta := readFileMeta(info)
+		if !meta.hasCtime {
+			t.Fatalf("stat ctime probe %s: missing ctime metadata", probePath)
+		}
+		if meta.ctimeNS > afterNS {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("filesystem ctime did not advance past %d within 3s (last probe=%d)", afterNS, meta.ctimeNS)
+		}
+		if i < 20 {
+			time.Sleep(2 * time.Millisecond)
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
 
 // TestStatIndexSameLengthWriteRestoredMtime verifies Requirement 1 of Proposal 07:
 // replacing a file with same-length bytes and restoring its mtime via os.Chtimes
@@ -33,7 +104,8 @@ func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
 		return
 	}
 
-	p := filepath.Join(t.TempDir(), "main.go")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "main.go")
 	if err := os.WriteFile(p, []byte("package main // 0001\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -45,17 +117,20 @@ func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
 	curTime := time.Now().Add(30 * time.Second)
 	idx := NewStatIndex(2*time.Second, func() time.Time { return curTime })
 
-	d1, rehashed1, err := idx.Digest(p)
-	if err != nil || !rehashed1 {
-		t.Fatalf("first Digest = (rehashed=%v, err=%v), want rehashed=true", rehashed1, err)
-	}
+	d1 := settleRealStatDigest(t, idx, p)
 	d1Again, rehashed2, err := idx.Digest(p)
 	if err != nil || rehashed2 || d1Again != d1 {
 		t.Fatalf("second Digest = (rehashed=%v, err=%v), want stat hit", rehashed2, err)
 	}
 
-	// Same-length in-place overwrite followed by restoring mtime to oldMtime!
-	time.Sleep(5 * time.Millisecond)
+	infoBefore, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctimeBefore := readFileMeta(infoBefore).ctimeNS
+
+	// Same-length in-place overwrite followed by restoring mtime to oldMtime.
+	waitForCtimeAdvance(t, dir, ctimeBefore)
 	f, err := os.OpenFile(p, os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +144,14 @@ func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
 	}
 	if err := os.Chtimes(p, oldMtime, oldMtime); err != nil {
 		t.Fatal(err)
+	}
+
+	infoAfter, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctimeAfter := readFileMeta(infoAfter).ctimeNS; ctimeAfter == ctimeBefore {
+		t.Fatalf("expected ctime to change after overwrite and Chtimes: before=%d after=%d", ctimeBefore, ctimeAfter)
 	}
 
 	curTime = time.Now().Add(60 * time.Second)
@@ -234,10 +317,7 @@ func TestStatIndexPersistRoundTripAndInvalidation(t *testing.T) {
 
 	idx1 := NewStatIndex(2*time.Second, func() time.Time { return baseNow })
 	attachSyntheticStat(idx1)
-	d1, rehashed1, err := idx1.Digest(p)
-	if err != nil || !rehashed1 {
-		t.Fatalf("idx1 first Digest: rehashed=%v err=%v", rehashed1, err)
-	}
+	d1 := settleRealStatDigest(t, idx1, p)
 	if err := idx1.SaveFile(indexPath); err != nil {
 		t.Fatalf("SaveFile: %v", err)
 	}
