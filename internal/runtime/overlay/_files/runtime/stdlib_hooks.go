@@ -493,14 +493,16 @@ func reflectVerifyNotInHeapPtr(p uintptr) bool { _ = p; return true }
 
 //go:linkname reflectTypedmemclrpartial reflect.typedmemclrpartial
 func reflectTypedmemclrpartial(t *_type, ptr unsafe.Pointer, off, size uintptr) {
+	// Per Go's reflect.typedmemclrpartial ABI, ptr already points off bytes
+	// into the value; do not re-apply off.
+	_ = off
 	if ptr == nil || size == 0 {
 		return
 	}
-	dst := unsafe.Add(ptr, off)
 	if t != nil && t.PtrBytes > 0 {
-		gcWriteBarrierRange(dst, size)
+		gcWriteBarrierRange(ptr, size)
 	}
-	memclrNoHeapPointers(dst, size)
+	memclrNoHeapPointers(ptr, size)
 }
 
 //go:linkname reflectTypedarrayclear reflect.typedarrayclear

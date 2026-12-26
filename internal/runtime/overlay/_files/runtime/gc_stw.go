@@ -120,12 +120,27 @@ func gcAfterFork() {
 	}
 }
 
-// gcAfterForkInChild resets STW, fork, preemption, and multi-M runtime state
-// in the single-threaded forked child without touching parent futex queues.
-// Keeps mp.locks >= 1 so loop backedges before execve never yield or run GC.
+// gcAfterForkInChild backs syscall.runtime_AfterForkInChild.
+// Because the Go linkname contract permits calls from a real CLONE_VM vfork
+// child temporarily sharing address space with the parent, this function MUST
+// NOT mutate shared runtime globals or parent mState fields, and MUST NOT call
+// osFutexWake. gcBeforeFork already guarantees gcSTWRequested == 0 and
+// mp.locks >= 1 until execve. For provably isolated Linux COW clones, the
+// rawVforkSyscall wrapper invokes gcAfterCOWForkInChild separately.
 //
 //go:nosplit
 func gcAfterForkInChild() {
+	_ = rtAtomicLoadRelaxed32(&gcForkState)
+}
+
+// gcAfterCOWForkInChild resets STW, fork, preemption, and multi-M runtime state
+// in a provably isolated copy-on-write child process (invoked only from Linux
+// rawVforkSyscall after stripping CLONE_VFORK|CLONE_VM, including callers such
+// as doCheckClonePidfd where BeforeFork did not run). Must not wake parent
+// futex queues.
+//
+//go:nosplit
+func gcAfterCOWForkInChild() {
 	rtAtomicStoreSeq32(&rtMultiM, 0)
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&gcForkState, 0)

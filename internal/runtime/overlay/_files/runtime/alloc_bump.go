@@ -41,6 +41,9 @@ func gcAfterFork() {}
 func gcAfterForkInChild() {}
 
 //go:nosplit
+func gcAfterCOWForkInChild() {}
+
+//go:nosplit
 func gcFlushAndReleaseMCache(mp *mState) { _ = mp }
 
 //go:nosplit

@@ -2,6 +2,7 @@ package runtimehooks
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -100,8 +101,8 @@ func TestRuntimeNetpollDeadlineResetClearReuse(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		var buf [8]byte
-		_, _ = c.Read(buf[:])
+		var buf [4]byte
+		_, _ = io.ReadFull(c, buf[:])
 		time.Sleep(15 * time.Millisecond)
 		_, _ = c.Write([]byte("PONG"))
 		_, _ = c.Read(buf[:])
@@ -135,7 +136,7 @@ func TestRuntimeNetpollDeadlineResetClearReuse(t *testing.T) {
 		t.Fatalf("Write PING: %v", err)
 	}
 	var resp [4]byte
-	if _, err := conn.Read(resp[:]); err != nil {
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
 		t.Fatalf("stale timer falsely timed out active long deadline: %v", err)
 	}
 	if string(resp[:]) != "PONG" {
@@ -186,7 +187,7 @@ func TestRuntimeNetpollDeadlineResetClearReuse(t *testing.T) {
 		_ = c.SetReadDeadline(time.Now().Add(time.Millisecond))
 		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var buf [2]byte
-		if _, rerr := c.Read(buf[:]); rerr != nil {
+		if _, rerr := io.ReadFull(c, buf[:]); rerr != nil {
 			c.Close()
 			t.Fatalf("churn read %d failed (possible recycled pollDesc timeout leak): %v", i, rerr)
 		}
@@ -214,6 +215,7 @@ func TestRuntimeReflectAndChanWriteBarriersUnderGC(t *testing.T) {
 		defer gcWG.Done()
 		for !stopGC.Load() {
 			runtime.GC()
+			runtime.Gosched()
 		}
 	}()
 
@@ -232,11 +234,8 @@ func TestRuntimeReflectAndChanWriteBarriersUnderGC(t *testing.T) {
 			gcWG.Wait()
 			t.Fatalf("reflect.Copy returned %d, want %d", copied, n)
 		}
-		// Clear src via reflect.Value.SetZero (exercises reflect.typedarrayclear / typedmemclr).
-		sv := reflect.ValueOf(src)
-		for i := 0; i < n; i++ {
-			sv.Index(i).SetZero()
-		}
+		// Clear src via reflect.Value.Clear (exercises reflect.typedarrayclear).
+		reflect.ValueOf(src).Clear()
 		runtime.GC()
 		for i, nd := range dst {
 			if nd == nil || nd.id != round*100+i || nd.next == nil || nd.next.id != round*1000+i {
