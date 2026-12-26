@@ -3,6 +3,7 @@ package dag_test
 import (
 	"bytes"
 	"context"
+	"debug/dwarf"
 	"debug/elf"
 	"debug/macho"
 	"os"
@@ -37,16 +38,32 @@ func hasPCLNSection(t *testing.T, binPath string) bool {
 	return false
 }
 
+func dwarfContainsFunc(dw *dwarf.Data, wantFunc string) bool {
+	if dw == nil {
+		return false
+	}
+	r := dw.Reader()
+	for {
+		e, err := r.Next()
+		if err != nil || e == nil {
+			break
+		}
+		if n, ok := e.Val(dwarf.AttrName).(string); ok && strings.Contains(n, wantFunc) {
+			return true
+		}
+		if n, ok := e.Val(dwarf.AttrLinkageName).(string); ok && strings.Contains(n, wantFunc) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasDWARFDebugInfo(t *testing.T, binPath, wantFunc string) bool {
 	t.Helper()
 	if runtime.GOOS == "darwin" {
 		dsymutil, err := exec.LookPath("dsymutil")
 		if err != nil {
 			t.Fatalf("dsymutil not found: %v", err)
-		}
-		dwarfdump := findLLVMDwarfDump()
-		if dwarfdump == "" {
-			t.Fatalf("llvm-dwarfdump not found")
 		}
 		dsymPath := binPath + ".dSYM"
 		_ = os.RemoveAll(dsymPath)
@@ -58,8 +75,17 @@ func hasDWARFDebugInfo(t *testing.T, binPath, wantFunc string) bool {
 			return false
 		}
 		defer os.RemoveAll(dsymPath)
-		dump := runDwarfDump(t, dwarfdump, "--debug-info", dsymPath)
-		return strings.Contains(dump, wantFunc)
+		dsymMacho := filepath.Join(dsymPath, "Contents", "Resources", "DWARF", filepath.Base(binPath))
+		mf, err := macho.Open(dsymMacho)
+		if err != nil {
+			return false
+		}
+		defer mf.Close()
+		dw, err := mf.DWARF()
+		if err != nil {
+			return false
+		}
+		return dwarfContainsFunc(dw, wantFunc)
 	}
 	ef, err := elf.Open(binPath)
 	if err != nil {
@@ -70,23 +96,10 @@ func hasDWARFDebugInfo(t *testing.T, binPath, wantFunc string) bool {
 		return false
 	}
 	dw, err := ef.DWARF()
-	if err != nil || dw == nil {
+	if err != nil {
 		return false
 	}
-	r := dw.Reader()
-	for {
-		e, err := r.Next()
-		if err != nil || e == nil {
-			break
-		}
-		if n, ok := e.Val(0x03).(string); ok && strings.Contains(n, wantFunc) { // DW_AT_name
-			return true
-		}
-		if n, ok := e.Val(0x6e).(string); ok && strings.Contains(n, wantFunc) { // DW_AT_linkage_name
-			return true
-		}
-	}
-	return false
+	return dwarfContainsFunc(dw, wantFunc)
 }
 
 func hasLocalSymbol(t *testing.T, binPath, substr string) bool {
