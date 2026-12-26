@@ -24,6 +24,7 @@ func buildDCEModule(t *testing.T, modName string, files map[string]string) strin
 }
 
 func TestE2E_MinimalDirectMainStripsRuntimeStartup(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	for _, tc := range []struct {
@@ -36,6 +37,7 @@ func TestE2E_MinimalDirectMainStripsRuntimeStartup(t *testing.T) {
 		{"fmt_const", "package main\nimport \"fmt\"\nfunc main() { fmt.Printf(\"%d %s\\n\", 42, \"ok\") }\n", "42 ok", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			bin := buildDCEModule(t, "min_"+tc.name, map[string]string{"main.go": tc.src})
 			var got string
 			if tc.rawStdout {
@@ -54,6 +56,7 @@ func TestE2E_MinimalDirectMainStripsRuntimeStartup(t *testing.T) {
 	}
 
 	t.Run("FullRuntimeInitPreservedWhenUsed", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "full_rt", map[string]string{
 			"main.go": `package main
 
@@ -94,9 +97,11 @@ func main() {
 }
 
 func TestE2E_ReflectMethodPruningAndMethodByName(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	t.Run("NumMethodAndBoundedIfacePruneDeadBodies", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "rta_nummethod", map[string]string{
 			"lib/lib.go": `package lib
 
@@ -163,6 +168,7 @@ func main() {
 	})
 
 	t.Run("MethodByNameRetainsAndCallsMethod", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "rta_mbn", map[string]string{
 			"main.go": `package main
 
@@ -193,9 +199,11 @@ func main() {
 }
 
 func TestE2E_ABIRTTIAndTypelinksDCE(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	t.Run("TypeAssertBranchDCEAndStructFieldsPruning", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "abi_rtti_dce", map[string]string{
 			"main.go": `package main
 
@@ -268,6 +276,7 @@ func main() {
 	})
 
 	t.Run("DynamicFmtStripsAllTypelinks", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "fmt_no_tl", map[string]string{
 			"main.go": `package main
 import ("fmt"; "os")
@@ -285,6 +294,7 @@ func main() {
 	})
 
 	t.Run("ReflectConstructorsTypelinksAndGCDataDedup", func(t *testing.T) {
+		t.Parallel()
 		bin := buildDCEModule(t, "reflect_gcdata", map[string]string{
 			"main.go": `package main
 

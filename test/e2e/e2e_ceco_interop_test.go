@@ -14,6 +14,7 @@ import (
 // pthread_key_create destructor recycling + concurrent runtime.GC() +
 // uncaught Go panic containment at the outermost external C boundary.
 func TestE2E_CEcoInterop_ExtPthreadCallbacksAndGC(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
@@ -183,6 +184,7 @@ func main() {
 	}
 	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
+			t.Parallel()
 			binPath, _ := llgoBuild(t, buildOpts{
 				Dir:     modDir,
 				Output:  filepath.Join(t.TempDir(), "cecoext_"+optName),
@@ -218,6 +220,7 @@ func main() {
 // Go -> C -> Go -> C -> Go reentry with inner panic/recover AND aggressive GC
 // on BOTH the main Go thread and an external pthread_create thread.
 func TestE2E_CEcoInterop_NestedReentryPanicRecoverAndGC(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
@@ -393,6 +396,7 @@ func main() {
 // ref-counted multi-pin, safely ignores non-Go pointers, makes double Unpin()
 // idempotent, and allows SetFinalizer/AddCleanup to run after Unpin().
 func TestE2E_CEcoInterop_RuntimePinnerAcrossGCs(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()
@@ -600,6 +604,7 @@ func main() {
 
 	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
+			t.Parallel()
 			binPath, _ := llgoBuild(t, buildOpts{
 				Dir:    modDir,
 				Output: filepath.Join(t.TempDir(), "cecopin_"+optName),

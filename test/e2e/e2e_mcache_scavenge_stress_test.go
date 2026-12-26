@@ -51,6 +51,7 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 //     on GC #1, ages down further by GC #3, and debug.FreeOSMemory drops idle
 //     spans cleanly without disturbing live objects).
 func TestE2E_Multicore_MCacheTLABAndUnlockedScavengeStress(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()

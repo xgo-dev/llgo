@@ -18,6 +18,7 @@ import (
 //   - Direct and indirect variadic C calls (float32->double and narrow int promotion)
 //   - Shared external C global variable and //llgo:align 64 global alignment
 func TestE2E_NativeCABI_BidirectionalClangInterop(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()
@@ -382,6 +383,7 @@ func main() {
 
 	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
+			t.Parallel()
 			binPath, _ := llgoBuild(t, buildOpts{
 				Dir:    modDir,
 				Output: filepath.Join(t.TempDir(), "cabie2e_"+optName),

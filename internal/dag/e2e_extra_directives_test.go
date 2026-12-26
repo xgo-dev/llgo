@@ -45,6 +45,7 @@ func emitMainIR(t *testing.T, drv *dag.Driver, modDir string, spec *target.Spec)
 // abs with immarg, ctlz with immarg, and multi-return sadd.with.overflow) at
 // both -O0 and -O2, plus negative validation of non-constant immarg operands.
 func TestE2E_ExtraDirectives_LLVMIntrinsics(t *testing.T) {
+	t.Parallel()
 	src := `package main
 
 import _ "unsafe"
@@ -93,6 +94,7 @@ func main() {
 	writeTestFile(t, modDir, "main.go", src)
 
 	t.Run("IR", func(t *testing.T) {
+		t.Parallel()
 		drv := newIRTestDriver(t)
 		spec, err := target.Resolve("linux", "amd64", "")
 		if err != nil {
@@ -114,6 +116,7 @@ func main() {
 	})
 
 	t.Run("NativeExecAndImmArgReject", func(t *testing.T) {
+		t.Parallel()
 		spec, be := requireNativeToolchain(t)
 		// 0x12345678 bitreversed = 0x1E6A2C48 = 510274632
 		// fshl(0x12345678, 0x9ABCDEF0, 8) = 0x3456789A = 878082202
@@ -185,6 +188,7 @@ func detectPythonEmbedLDFlags() ([]string, bool) {
 // compiler magic): LLVM IR generation (runs without clang) plus native
 // linking and execution at -O0 and -O2 when python3-config --ldflags --embed is available.
 func TestE2E_ExtraDirectives_CPythonCAPI(t *testing.T) {
+	t.Parallel()
 	src := `package main
 
 import "unsafe"
@@ -262,6 +266,7 @@ func main() {
 	writeTestFile(t, modDir, "main.go", src)
 
 	t.Run("IR", func(t *testing.T) {
+		t.Parallel()
 		drv := newIRTestDriver(t)
 		spec, err := target.Resolve("linux", "amd64", "")
 		if err != nil {
@@ -285,6 +290,7 @@ func main() {
 	})
 
 	t.Run("NativeCPythonExec", func(t *testing.T) {
+		t.Parallel()
 		spec, be := requireNativeToolchain(t)
 		pyLDFlags, ok := detectPythonEmbedLDFlags()
 		if !ok {

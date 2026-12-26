@@ -13,6 +13,7 @@ import (
 // C++ exceptions propagate cleanly through Go callbacks (with defer recover())
 // on both the main thread and an external C++ pthread without being swallowed.
 func TestE2E_CEcoInterop_CppExceptionIsolation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("C++ DWARF EH isolation test requires darwin or linux")
 	}

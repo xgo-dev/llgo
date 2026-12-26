@@ -14,6 +14,7 @@ import (
 )
 
 func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 
 	modDir := t.TempDir()

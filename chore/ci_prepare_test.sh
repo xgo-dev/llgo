@@ -157,6 +157,14 @@ for p in paths:
         data = yaml.safe_load(fh)
     assert isinstance(data, dict), f"{p} did not parse to a YAML mapping"
     print(f"PASS [yaml]: {os.path.relpath(p, root)}")
+ci_path = os.path.join(root, ".github/workflows/ci.yml")
+with open(ci_path, "r", encoding="utf-8") as fh:
+    ci_data = yaml.safe_load(fh)
+jobs = ci_data.get("jobs", {})
+gate_needs = set(jobs.get("ci-gate", {}).get("needs", []))
+expected_needs = set(jobs.keys()) - {"ci-gate"}
+assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
+print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 PYEOF
 fi
 

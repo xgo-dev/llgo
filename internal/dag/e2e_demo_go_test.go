@@ -15,6 +15,7 @@ import (
 // packages in _demo/go using dag.Driver and compares stdout, stderr, and exit
 // status byte-for-byte against stock `go run`.
 func TestE2E_DemoGo_RunnableMatrix(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	goBin, err := exec.LookPath("go")
 	if err != nil {
@@ -44,6 +45,7 @@ func TestE2E_DemoGo_RunnableMatrix(t *testing.T) {
 	for _, pkg := range cases {
 		name := strings.TrimPrefix(pkg, "./")
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			goCmd := exec.Command(goBin, "run", pkg)
 			goCmd.Dir = demoGoDir
 			var goOut, goErr bytes.Buffer
@@ -88,6 +90,7 @@ func TestE2E_DemoGo_RunnableMatrix(t *testing.T) {
 // (`_ = v1 == v2`) must panic when dynamic types are uncomparable (slices or
 // arrays/structs containing slices) instead of being pruned as dead code.
 func TestE2E_DemoGo_UncomparableIfaceEqDiscard(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/uncompeq\n\ngo 1.24\n")
@@ -145,6 +148,7 @@ func main() {
 // another package promotes its unexported methods so the outer type satisfies
 // foreign interfaces containing unexported methods.
 func TestE2E_DemoGo_PromotedForeignUnexportedMethod(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/promforeign\n\ngo 1.24\n")

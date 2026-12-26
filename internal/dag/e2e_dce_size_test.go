@@ -67,6 +67,7 @@ func assertSymbolsAbsent(t *testing.T, syms []string, forbidden ...string) {
 }
 
 func TestE2E_FuncValStaticInitDCEShardingAndClosureGC(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	modDir := t.TempDir()
 	outBin := filepath.Join(t.TempDir(), "funcval-dce-app")
@@ -263,6 +264,7 @@ func main() {
 }
 
 func TestE2E_SpecializeFmtBinaryJSONPrunesSubgraph(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 
 	cases := []struct {
@@ -321,6 +323,7 @@ func main() {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			modDir := t.TempDir()
 			writeTestFile(t, modDir, "go.mod", "module example.com/spec_"+tc.name+"\n\ngo 1.24\n")
 			writeTestFile(t, modDir, "main.go", tc.mainSrc)

@@ -11,6 +11,7 @@ import (
 // (main + calc) using the pure-Go runtime and synthesized entry main, links
 // natively via the llgo CLI, executes, and verifies output.
 func TestE2E_NativeCompileLinkRun_MultiPkg(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()
@@ -145,6 +146,7 @@ func main() {
 // a real program importing reflect whose CGUs are sharded with replicated
 // inline runtime helpers attached.
 func TestRegression_O2DebugReflectShardedBuild(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()

@@ -29,6 +29,7 @@ func runCommandOutput(t *testing.T, name string, args ...string) string {
 // with a C host main()), registers @llvm.global_ctors to initialize Go before
 // C main() executes, and allows C main() to invoke exported Go functions.
 func TestE2E_CRTMode_HostOwnedExeWithCMain(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
@@ -95,11 +96,13 @@ func main() {}
 // libraries (including -Wl,-lc and Target.LDFlags archives), and CGo in
 // c-archive builds at compile time with clear diagnostics.
 func TestE2E_CRTMode_CRTNoneGate(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	t.Run("rejects_cgo", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonecgo\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -128,6 +131,7 @@ func main() {
 	})
 
 	t.Run("rejects_target_ldflags_archive", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonearcflag\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", "package main\nfunc main() { println(1) }\n")
@@ -147,6 +151,7 @@ func main() {
 	})
 
 	t.Run("rejects_external_c_lib_flag", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonelib\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", "package main\nfunc main() { println(1) }\n")
@@ -165,6 +170,7 @@ func main() {
 	})
 
 	t.Run("rejects_c_archive_with_cgo_and_crt_none", func(t *testing.T) {
+		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/crtnonearc\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main

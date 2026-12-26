@@ -136,6 +136,7 @@ func hasLocalSymbol(t *testing.T, binPath, substr string) bool {
 // (embedded, external, none) together with Go-compatible -ldflags="-s -w" and
 // -ldflags="-s -w=false" / "-w=false -s" in real native compiled executables.
 func TestE2E_PCLNTabModesAndStripFlags(t *testing.T) {
+	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	if spec.GOOS != "darwin" && spec.GOOS != "linux" {
 		t.Skip("PCLN packaging mode E2E requires darwin or linux")

@@ -292,8 +292,8 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if l2.hasAsm {
-					asmSigs := l2.asmSigsSnapshot()
-					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, l2.asmGoAsmH, l2.asmSymAliases), [32]byte{}, baseCodegenCfg)
+					asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()
+					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), [32]byte{}, baseCodegenCfg)
 					if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
 						pl.asmHit = true
 						pl.asmReady = refs
@@ -308,12 +308,12 @@ func (d *Driver) buildReachableCodegenActions(
 							return serr
 						}
 						asmHeaders := readAsmHeaders(node, prep.goTC, prep.effectiveOverlay)
-						if l2.asmGoAsmH != "" {
+						if asmGoAsmH != "" {
 							if asmHeaders == nil {
 								asmHeaders = make(map[string]string, 1)
 							}
 							if _, exists := asmHeaders["go_asm.h"]; !exists {
-								asmHeaders["go_asm.h"] = l2.asmGoAsmH
+								asmHeaders["go_asm.h"] = asmGoAsmH
 							}
 						}
 						asmStart := time.Now()
@@ -322,7 +322,7 @@ func (d *Driver) buildReachableCodegenActions(
 							Target:     prep.spec,
 							Headers:    asmHeaders,
 							Sigs:       asmSigs,
-							SymAliases: l2.asmSymAliases,
+							SymAliases: asmSymAliases,
 						}, asmSrcs)
 						if asmErr != nil {
 							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)

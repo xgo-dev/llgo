@@ -293,6 +293,7 @@ func main() {
 `
 
 func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
+	t.Parallel()
 	clangPath, lldPath := requireEmbeddedCrossTools(t)
 	nmPath, _ := exec.LookPath("llvm-nm")
 	readelfPath, _ := exec.LookPath("llvm-readelf")
@@ -314,6 +315,7 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 
 	for _, tc := range embeddedTargetCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if ok, detail := clangSupportsTarget(clangPath, tc.wantTriple); !ok {
 				if strings.Contains(detail, "No available targets are compatible with triple") ||
 					strings.Contains(detail, "unknown target triple") {
@@ -573,6 +575,7 @@ func parseLLVMSize(t *testing.T, out string) (textB, dataB, bssB int64) {
 // SiFive test finisher at 0x100000) and executes it under qemu-system-riscv32
 // when available locally.
 func TestE2E_EmbeddedBareMetal_QEMURISCV32(t *testing.T) {
+	t.Parallel()
 	clangPath, lldPath := requireEmbeddedCrossTools(t)
 	if ok, detail := clangSupportsTarget(clangPath, "riscv32-unknown-none-elf"); !ok {
 		t.Skipf("host clang lacks backend for riscv32-unknown-none-elf (%s)", detail)

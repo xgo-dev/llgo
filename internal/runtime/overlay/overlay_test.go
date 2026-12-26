@@ -352,11 +352,12 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 // across darwin/arm64 (libSystem), linux/amd64 (inline syscall), linux/arm64
 // (inline svc #0), windows/amd64 (stdcall), and wasip1/wasm (wasmimport).
 func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
+	t.Parallel()
 	be, err := llvm.New(llvm.Config{})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
-	defer be.Close()
+	t.Cleanup(func() { _ = be.Close() })
 
 	matrix := []struct {
 		goos, goarch, board string
@@ -416,6 +417,7 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 			name += "_" + tc.board
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var spec *target.Spec
 			if tc.board != "" {
 				var rerr error

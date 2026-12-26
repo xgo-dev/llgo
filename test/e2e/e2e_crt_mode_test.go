@@ -39,6 +39,7 @@ func assertNoDefinedCMainSymbol(t *testing.T, artifactPath string) {
 // __attribute__((constructor)) (.init_array / __mod_init_func) strictly
 // BEFORE Go package init() and main.main().
 func TestE2E_CRTMode_CConstructorOrdering(t *testing.T) {
+	t.Parallel()
 	requireClang(t)
 
 	modDir := t.TempDir()
@@ -90,6 +91,7 @@ func main() {
 
 	for _, optName := range []string{"O0", "O2"} {
 		t.Run(optName, func(t *testing.T) {
+			t.Parallel()
 			binPath, _ := llgoBuild(t, buildOpts{
 				Dir:    modDir,
 				Output: filepath.Join(t.TempDir(), "ctor_order_"+optName),
@@ -115,6 +117,7 @@ func main() {
 //  3. Whole-archive linking without explicit llgo_rt_ensure_init automatically
 //     runs Go init() via @llvm.global_ctors before C main().
 func TestE2E_CRTMode_CArchiveFromCHost(t *testing.T) {
+	t.Parallel()
 	clangPath := requireClang(t)
 
 	modDir := t.TempDir()
@@ -172,6 +175,7 @@ func main() {}
 	assertNoDefinedCMainSymbol(t, arcPath)
 
 	t.Run("early_c_constructor_and_pthreads", func(t *testing.T) {
+		t.Parallel()
 		hostDir := t.TempDir()
 		hostC := writeTestFile(t, hostDir, "host.c", `#include <pthread.h>
 #include <stdint.h>
@@ -237,6 +241,7 @@ int main(void) {
 	})
 
 	t.Run("auto_global_ctors_whole_archive", func(t *testing.T) {
+		t.Parallel()
 		hostDir := t.TempDir()
 		hostC := writeTestFile(t, hostDir, "host_auto.c", `#include <stdint.h>
 #include <stdio.h>
@@ -265,6 +270,7 @@ int main(void) {
 	})
 
 	t.Run("reentrant_init_callback", func(t *testing.T) {
+		t.Parallel()
 		reModDir := t.TempDir()
 		writeTestFile(t, reModDir, "go.mod", "module example.com/goreenter\n\ngo 1.24\n")
 		writeTestFile(t, reModDir, "main.go", `package main
@@ -333,6 +339,7 @@ int main(void) {
 // a real C host executable against it, and verifies @llvm.global_ctors runs
 // Go init() automatically exactly once upon dynamic library load.
 func TestE2E_CRTMode_CSharedFromCHost(t *testing.T) {
+	t.Parallel()
 	clangPath := requireClang(t)
 
 	modDir := t.TempDir()
