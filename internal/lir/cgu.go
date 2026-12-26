@@ -56,14 +56,16 @@ type CGU struct {
 	DebugTypes   []DebugType // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
 	Debug        *DebugInfo  // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
 
-	frozen           atomic.Bool
-	frozenID         string
-	frozenAddrSize   int64
-	frozenHash       [32]byte
-	frozenNumTypes   int
-	frozenNumGlobals int
-	frozenNumFuncs   int
-	frozenHasDebug   bool
+	frozen              atomic.Bool
+	frozenID            string
+	frozenAddrSize      int64
+	frozenHash          [32]byte
+	frozenNumTypes      int
+	frozenNumGlobals    int
+	frozenNumFuncs      int
+	frozenNumSrcFiles   int
+	frozenNumDebugTypes int
+	frozenDebug         *DebugInfo
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width

@@ -17,14 +17,14 @@ func filterShardDebugFromPlan(
 	sc *CGU,
 	subprogIdxs []int,
 	tr *typeRemapper,
-) (*DebugInfo, error) {
+) *DebugInfo {
 	src := srcCGU.Debug
 	if len(subprogIdxs) == 0 {
 		// Clear any locations on decl-only funcs in data shards.
 		sc.SrcFiles = nil
 		sc.srcFileIndex = nil
 		sc.DebugTypes = nil
-		return nil, nil
+		return nil
 	}
 
 	out := *src
@@ -138,7 +138,7 @@ func filterShardDebugFromPlan(
 
 	out.Files = slices.Clone(sc.SrcFiles)
 	out.Types = slices.Clone(sc.DebugTypes)
-	return &out, nil
+	return &out
 }
 
 // planShardDebugSubprograms determines which indices into srcCGU.Debug.Subprograms

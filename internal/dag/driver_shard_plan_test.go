@@ -38,10 +38,18 @@ func (b *irToObjBackend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backen
 	return &backend.CompileOutput{IR: out.IR, Object: []byte(out.IR)}, nil
 }
 
+func testHostAddrSize() int64 {
+	if ^uintptr(0)>>63 == 1 {
+		return 8
+	}
+	return 4
+}
+
 func buildDriverTestMultiShardCGU(pkgPath string, nFuncs int, editConst int64) *lir.CGU {
-	cgu := lir.NewCGU(pkgPath, 8)
+	addrSize := testHostAddrSize()
+	cgu := lir.NewCGU(pkgPath, addrSize)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
-	ptr := cgu.AddType(lir.PhysPtr, 8, 8)
+	ptr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 	i8 := cgu.AddType(lir.PhysI8, 1, 1)
 	blobT := cgu.AddArrayType(i8, 2048)
 
@@ -226,7 +234,7 @@ func TestLazyShardPlanDriverCacheHitSkipsMaterialization(t *testing.T) {
 	}
 
 	// 4. Single-shard bypass path: miss -> compile -> hit via cguKey under new l2Key!
-	small := lir.NewCGU("example.com/tinybypass", 8)
+	small := lir.NewCGU("example.com/tinybypass", testHostAddrSize())
 	i64 := small.AddType(lir.PhysI64, 8, 8)
 	sf := small.AddFunc(lir.FuncSpec{Sym: "example.com/tinybypass.F", Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{i64}}})
 	sb := sf.AddBlock()
@@ -262,7 +270,7 @@ func TestLazyShardPlanDriverErrorsAndFullCompileReachable(t *testing.T) {
 	}
 	defer drv.Close()
 
-	badCGU := lir.NewCGU("example.com/badplan", 8)
+	badCGU := lir.NewCGU("example.com/badplan", testHostAddrSize())
 	badCGU.Globals = append(badCGU.Globals, lir.Global{Sym: "bad.g", TypeID: lir.TypeID(99)})
 	var counters codegenCounters
 	if err := drv.planPackageShards(badCGU, lir.ShardOptions{}, &pkgCodegenPlan{pkgPath: badCGU.ID}, drv.diskCache, &counters); err == nil {
@@ -286,7 +294,7 @@ func TestLazyShardPlanDriverErrorsAndFullCompileReachable(t *testing.T) {
 	defer drvFail.Close()
 
 	beOpts := backend.Options{Target: &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, EmitObject: true}
-	small := lir.NewCGU("example.com/smallerr", 8)
+	small := lir.NewCGU("example.com/smallerr", testHostAddrSize())
 	i64 := small.AddType(lir.PhysI64, 8, 8)
 	sf := small.AddFunc(lir.FuncSpec{Sym: "example.com/smallerr.F", Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{i64}}})
 	sb := sf.AddBlock()
@@ -368,12 +376,18 @@ func main() {
 		Target:   &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
 		OptLevel: build.OptO0,
 	}
+	vBefore := lir.SnapshotVerifyStats()
 	arts, _, err := drvPure.InspectPackages(context.Background(), cfg, false, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(pure): %v", err)
 	}
+	vAfter := lir.SnapshotVerifyStats()
 	if len(arts) == 0 {
 		t.Fatal("InspectPackages(pure) returned empty map")
+	}
+	if delta := vAfter.CGUsVerified - vBefore.CGUsVerified; delta != int64(len(arts)) {
+		t.Fatalf("InspectPackages(pure) CGUsVerified delta = %d, want exactly %d (1 per lowered package, 0 redundant freeze verifies)",
+			delta, len(arts))
 	}
 	var entryPkg string
 	for p, art := range arts {
@@ -402,9 +416,10 @@ func main() {
 	if err != nil {
 		t.Fatalf("parseCoroMode: %v", err)
 	}
+	tr := newTraceRecorder(true)
 	pkgRefs, err := drvPure.compileReachableCGUs(
 		context.Background(), cfg, prep, drvPure.diskCache, sched, newPrioritySem(2),
-		gcProf, coroMode, [32]byte{1}, beOpts, &m1, nil,
+		gcProf, coroMode, [32]byte{1}, beOpts, &m1, tr,
 	)
 	if err != nil {
 		t.Fatalf("compileReachableCGUs(pure): %v", err)
@@ -412,5 +427,17 @@ func main() {
 	if len(pkgRefs[entryPkg]) < 2 || m1.CGUsRebuilt < 2 {
 		t.Fatalf("expected >= 2 sharded refs compiled for %s, got refs=%d rebuilt=%d",
 			entryPkg, len(pkgRefs[entryPkg]), m1.CGUsRebuilt)
+	}
+	foundStage7LLVM := false
+	for _, ev := range tr.events {
+		if len(ev.Name) >= 5 && ev.Name[:5] == "llvm:" {
+			if ev.Cat != "stage7" {
+				t.Fatalf("LLVM trace event %q has category %q, want \"stage7\"", ev.Name, ev.Cat)
+			}
+			foundStage7LLVM = true
+		}
+	}
+	if !foundStage7LLVM {
+		t.Fatal("expected at least one stage7 llvm trace event")
 	}
 }

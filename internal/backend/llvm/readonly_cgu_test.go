@@ -10,7 +10,7 @@ import (
 )
 
 func buildValidFrozenTestCGU(id string) *lir.CGU {
-	cgu := lir.NewCGU(id, 8)
+	cgu := lir.NewCGU(id, hostAddrSize())
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
 	fn := cgu.AddFunc(lir.FuncSpec{
 		Sym:     id + ".AddOne",

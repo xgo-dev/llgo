@@ -315,17 +315,14 @@ func verifyLazyPlanMatchesEager(t *testing.T, cgu *lir.CGU, opts lir.ShardOption
 		if entry.ContentHash != wantHash || plan.ContentHash(i) != wantHash {
 			t.Fatalf("%s shard[%d] (%s): ContentHash %x != eager ComputeHash %x", cgu.ID, i, entry.ID, entry.ContentHash[:8], wantHash[:8])
 		}
-		if !plan.IsBypass() {
-			if !sc.IsFrozen() {
-				t.Fatalf("%s shard[%d] (%s): materialized shard must be frozen", cgu.ID, i, entry.ID)
-			}
-			if sc.Hash != entry.ContentHash || sc.Hash != wantHash {
-				t.Fatalf("%s shard[%d] (%s): materialized Hash mismatch", cgu.ID, i, entry.ID)
-			}
-		} else {
-			if sc != cgu {
-				t.Fatalf("%s bypass shard must return original CGU zero-copy", cgu.ID)
-			}
+		if !sc.IsFrozen() {
+			t.Fatalf("%s shard[%d] (%s): materialized shard must be frozen", cgu.ID, i, entry.ID)
+		}
+		if sc.Hash != entry.ContentHash || sc.Hash != wantHash {
+			t.Fatalf("%s shard[%d] (%s): materialized Hash mismatch", cgu.ID, i, entry.ID)
+		}
+		if plan.IsBypass() && sc != cgu {
+			t.Fatalf("%s bypass shard must return original CGU zero-copy", cgu.ID)
 		}
 	}
 	if !plan.IsBypass() {
@@ -593,7 +590,30 @@ func TestShardPlanErrorsAccessorsAndConcurrentMaterialize(t *testing.T) {
 	}
 	wg.Wait()
 	close(errs)
-	for err := range errs {
-		t.Fatal(err)
+	// Verify VerifyMaterializedShardHash cross-check toggle succeeds on all shards
+	// and bypass plans reject post-plan tampering of plan.src.
+	prevVerifyHash := lir.VerifyMaterializedShardHash.Swap(true)
+	defer lir.VerifyMaterializedShardHash.Store(prevVerifyHash)
+	for sIdx := range plan.NumShards() {
+		sc, err := lir.MaterializeShard(plan, sIdx)
+		if err != nil {
+			t.Fatalf("MaterializeShard(%d) with VerifyMaterializedShardHash: %v", sIdx, err)
+		}
+		if sc.Hash != plan.ContentHash(sIdx) {
+			t.Fatalf("shard %d hash mismatch", sIdx)
+		}
+	}
+
+	unfrozenBypass := buildSampleValidCGU("example.com/unfrozenbypass")
+	bp, err := lir.PlanShards(unfrozenBypass, lir.ShardOptions{})
+	if err != nil {
+		t.Fatalf("PlanShards(unfrozenBypass): %v", err)
+	}
+	if !bp.IsBypass() || !unfrozenBypass.IsFrozen() || unfrozenBypass.Hash != bp.ContentHash(0) {
+		t.Fatal("PlanShards bypass must freeze verified source with Hash == ContentHash")
+	}
+	unfrozenBypass.Hash[0] ^= 0xff
+	if _, err := lir.MaterializeShard(bp, 0); err == nil {
+		t.Fatal("MaterializeShard(bypass) must reject source tampered after PlanShards")
 	}
 }

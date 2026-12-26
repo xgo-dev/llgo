@@ -83,9 +83,9 @@ var (
 	_ bitvec.BitVec
 )
 
-// Run lowers frozen post-coro pkg into a verified package-level Layer-2 lir.CGU
-// (treated as read-only after handoff; Stage 7 optionally shards large package CGUs
-// into multiple verified shard CGUs before backend codegen).
+// Run lowers frozen post-coro pkg into a verified and frozen package-level
+// Layer-2 lir.CGU (strictly read-only after handoff; Stage 7 optionally shards
+// large package CGUs into multiple verified shard CGUs before backend codegen).
 // Stage 6 lowering owns generating balanced GC shadow-stack frames (gcPush/gcPop)
 // and C-call exit transitions (clearing in_c_since and reacquiring P if detached)
 // on both normal and exceptional unwind exits; CGU.Verify enforces generic physical
@@ -266,15 +266,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
-	// Stage 6.5b: Final structural & large-aggregate verification gates.
-	if err := cgu.Verify(); err != nil {
+	// Stage 6.5b: Final structural & large-aggregate verification gates, then freeze.
+	if err := cgu.VerifyAndFreeze(); err != nil {
 		return nil, fmt.Errorf("lower verify: %w", err)
 	}
 	if err := cgu.VerifyAggregateLimit(MaxScalarAggregateBytes); err != nil {
 		return nil, fmt.Errorf("lower aggregate limit: %w", err)
 	}
-
-	cgu.Hash = cgu.ComputeHash()
 	return cgu, nil
 }
 

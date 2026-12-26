@@ -73,11 +73,6 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	})
 }
 
-func isShardReplicatedGlobal(g *Global) bool {
-	return g != nil && !g.ExternDecl && !g.IsTLS() && g.Section == "" &&
-		g.Linkage == LinkOnceODR && g.Vis == VisHidden && g.Const && g.UnnamedAddr
-}
-
 func isShardReplicatedFrozenGlobal(g FrozenGlobal) bool {
 	return g.Valid() && !g.ExternDecl() && !g.IsTLS() && g.Section() == "" &&
 		g.Linkage() == LinkOnceODR && g.Vis() == VisHidden && g.Const() && g.UnnamedAddr()

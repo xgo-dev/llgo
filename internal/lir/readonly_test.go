@@ -347,8 +347,41 @@ func TestCGUVerifyAndFreezeImmutabilityAndViews(t *testing.T) {
 	assertPanicsLIR(t, "Value.SetInlSite", func() { v1.SetInlSite(1) })
 	assertPanicsLIR(t, "Value.SetArgs", func() { v1.SetArgs() })
 
-	// Direct exported-field tamper detection: mutating cgu.Globals after freeze
-	// invalidates IsFrozen() so VerifyForRead re-verifies and rejects bad state.
+	// Direct exported-field tamper detection: structural header, slice-length,
+	// and Debug-pointer tampering invalidate IsFrozen().
+	origDebug := cgu.Debug
+	cgu.Debug = &lir.DebugInfo{}
+	if cgu.IsFrozen() {
+		t.Fatal("IsFrozen must detect post-freeze Debug pointer replacement")
+	}
+	cgu.Debug = origDebug
+	if !cgu.IsFrozen() {
+		t.Fatal("restoring Debug pointer should restore structural tamper check")
+	}
+
+	origSrcFiles := cgu.SrcFiles
+	cgu.SrcFiles = append(cgu.SrcFiles, "/tampered.go")
+	if cgu.IsFrozen() {
+		t.Fatal("IsFrozen must detect post-freeze SrcFiles slice length tamper")
+	}
+	cgu.SrcFiles = origSrcFiles
+
+	origDebugTypes := cgu.DebugTypes
+	cgu.DebugTypes = append(cgu.DebugTypes, lir.DebugType{Kind: lir.DebugTypeBasic})
+	if cgu.IsFrozen() {
+		t.Fatal("IsFrozen must detect post-freeze DebugTypes slice length tamper")
+	}
+	cgu.DebugTypes = origDebugTypes
+
+	// Documented boundary of the O(1) structural tamper check: in-place mutation
+	// of exported backing slice elements violates the post-freeze ownership
+	// contract and is intentionally not detected in O(1).
+	cgu.Globals[0].Data[0] ^= 0xff
+	if !cgu.IsFrozen() {
+		t.Fatal("expected O(1) structural check not to deep-hash in-place Data byte edits")
+	}
+	cgu.Globals[0].Data[0] ^= 0xff
+
 	cgu.Globals = append(cgu.Globals, lir.Global{Sym: "bad.tampered", TypeID: lir.TypeID(999)})
 	if cgu.IsFrozen() {
 		t.Fatal("IsFrozen must detect post-freeze exported slice length tamper")

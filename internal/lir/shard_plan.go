@@ -5,7 +5,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
+
+// VerifyMaterializedShardHash controls whether MaterializeShard recomputes
+// sc.ComputeHash() and cross-checks it against ShardPlanEntry.ContentHash.
+// Disabled by default so cold builds hash each shard only once (during
+// PlanShards) rather than twice; tests and verification modes can enable it.
+var VerifyMaterializedShardHash atomic.Bool
 
 // ShardKind classifies a planned shard inside a ShardPlan.
 type ShardKind uint8
@@ -94,7 +101,7 @@ type plannedRawShard struct {
 	globIdxs []int
 }
 
-func makeBypassPlan(cgu *CGU, fc FrozenCGU) *ShardPlan {
+func makeBypassPlan(cgu *CGU, fc FrozenCGU) (*ShardPlan, error) {
 	var funcIdxs, declIdxs []int
 	for fi, ff := range fc.Funcs() {
 		if ff.IsDecl() {
@@ -118,9 +125,16 @@ func makeBypassPlan(cgu *CGU, fc FrozenCGU) *ShardPlan {
 			dbgIdxs[i] = i
 		}
 	}
-	hash := cgu.Hash
-	if !cgu.IsFrozen() {
+	var hash [32]byte
+	if cgu.IsFrozen() {
+		hash = cgu.Hash
+	} else if cgu.frozen.Load() {
+		return nil, fmt.Errorf("lir: PlanShards frozen CGU %q was mutated after freeze", cgu.ID)
+	} else {
+		// cgu already passed cgu.VerifyForRead() in PlanShards; freeze it so the
+		// zero-copy bypass result is genuinely frozen with Hash == ContentHash.
 		hash = cgu.ComputeHash()
+		cgu.freezeVerified(hash)
 	}
 	return &ShardPlan{
 		src:    cgu,
@@ -137,7 +151,7 @@ func makeBypassPlan(cgu *CGU, fc FrozenCGU) *ShardPlan {
 			extGlobalIndices: extGlobIdxs,
 			debugSubprogIdxs: dbgIdxs,
 		}},
-	}
+	}, nil
 }
 
 // PlanShards deterministically partitions a verified (ideally frozen) package
@@ -155,7 +169,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 	opts = opts.normalize()
 	if opts.MaxShards <= 1 && opts.FixedBuckets <= 1 {
-		return makeBypassPlan(cgu, fc), nil
+		return makeBypassPlan(cgu, fc)
 	}
 
 	defFuncIdxBySym := make(map[string]int, fc.NumFuncs())
@@ -173,7 +187,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		}
 	}
 	if len(defFuncIdxs) == 0 {
-		return makeBypassPlan(cgu, fc), nil
+		return makeBypassPlan(cgu, fc)
 	}
 
 	// 1. Group F + F$resume pairs into atomic units sorted by canonical baseSym.
@@ -216,10 +230,10 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 
 	// Small-package bypass.
 	if len(soloUnits) == 0 && (len(defFuncIdxs) < opts.MinFuncsToShard || totalCodeWeight <= opts.TargetShardWeight) {
-		return makeBypassPlan(cgu, fc), nil
+		return makeBypassPlan(cgu, fc)
 	}
 	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && fc.NumGlobals() == 0 {
-		return makeBypassPlan(cgu, fc), nil
+		return makeBypassPlan(cgu, fc)
 	}
 
 	// 3. Assign units to raw shards (solo shards + stable hash-bucket shards).
@@ -347,7 +361,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	if len(shards) <= 1 {
-		return makeBypassPlan(cgu, fc), nil
+		return makeBypassPlan(cgu, fc)
 	}
 
 	// 5. Discover cross-shard references, promotions, helpers, and required decls.
@@ -518,6 +532,14 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 		return nil, fmt.Errorf("lir: MaterializeShard index %d out of range [0,%d)", shardIdx, len(plan.entries))
 	}
 	if plan.bypass {
+		entry := &plan.entries[0]
+		if !plan.src.IsFrozen() {
+			return nil, fmt.Errorf("lir: bypass shard %q source CGU is no longer frozen", entry.ID)
+		}
+		if plan.src.Hash != entry.ContentHash {
+			return nil, fmt.Errorf("lir: bypass shard %q hash %x != planned hash %x",
+				entry.ID, plan.src.Hash[:8], entry.ContentHash[:8])
+		}
 		return plan.src, nil
 	}
 
@@ -595,22 +617,22 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 
 	// Filter and compact optional DWARF DebugInfo.
 	if cgu.Debug != nil {
-		dbg, err := filterShardDebugFromPlan(cgu, sc, entry.debugSubprogIdxs, tr)
-		if err != nil {
-			return nil, fmt.Errorf("lir: shard %q debug filter failed: %w", sc.ID, err)
-		}
-		sc.Debug = dbg
+		sc.Debug = filterShardDebugFromPlan(cgu, sc, entry.debugSubprogIdxs, tr)
 	} else {
 		compactShardSrcFiles(cgu, sc)
 	}
 
-	if err := sc.VerifyAndFreeze(); err != nil {
+	if err := sc.Verify(); err != nil {
 		return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
 	}
-	if sc.Hash != entry.ContentHash {
-		return nil, fmt.Errorf("lir: shard %q materialized hash %x != planned hash %x",
-			sc.ID, sc.Hash[:8], entry.ContentHash[:8])
+	if VerifyMaterializedShardHash.Load() {
+		got := sc.ComputeHash()
+		if got != entry.ContentHash {
+			return nil, fmt.Errorf("lir: shard %q materialized hash %x != planned hash %x",
+				sc.ID, got[:8], entry.ContentHash[:8])
+		}
 	}
+	sc.freezeVerified(entry.ContentHash)
 	shardsMaterializedCount.Add(1)
 	funcsMaterializedCount.Add(int64(len(entry.funcIndices) + len(entry.helperIndices)))
 	return sc, nil

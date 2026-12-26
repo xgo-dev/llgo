@@ -48,8 +48,12 @@ func (c *CGU) requireMutable() {
 	}
 }
 
-// isFrozenIntact reports whether c was frozen via VerifyAndFreeze and its
-// exported header/slice lengths and canonical hash remain unchanged.
+// isFrozenIntact performs an O(1) structural header/slice-length/Debug-pointer
+// tamper check on a frozen CGU. It detects mutations to exported header fields,
+// top-level slice lengths (types/Globals/Funcs/SrcFiles/DebugTypes), and Debug
+// pointer replacement, while mutator methods panic once frozen. In-place
+// mutation of exported backing slice elements or struct fields violates the
+// post-freeze ownership contract and is not detected in O(1).
 func (c *CGU) isFrozenIntact() bool {
 	if c == nil || !c.frozen.Load() {
 		return false
@@ -60,13 +64,31 @@ func (c *CGU) isFrozenIntact() bool {
 		len(c.types) == c.frozenNumTypes &&
 		len(c.Globals) == c.frozenNumGlobals &&
 		len(c.Funcs) == c.frozenNumFuncs &&
-		(c.Debug != nil) == c.frozenHasDebug
+		len(c.SrcFiles) == c.frozenNumSrcFiles &&
+		len(c.DebugTypes) == c.frozenNumDebugTypes &&
+		c.Debug == c.frozenDebug
+}
+
+// freezeVerified seals an already-verified CGU using precomputed canonical hash.
+func (c *CGU) freezeVerified(hash [32]byte) {
+	c.Hash = hash
+	c.frozenID = c.ID
+	c.frozenAddrSize = c.AddrSize
+	c.frozenHash = hash
+	c.frozenNumTypes = len(c.types)
+	c.frozenNumGlobals = len(c.Globals)
+	c.frozenNumFuncs = len(c.Funcs)
+	c.frozenNumSrcFiles = len(c.SrcFiles)
+	c.frozenNumDebugTypes = len(c.DebugTypes)
+	c.frozenDebug = c.Debug
+	c.frozen.Store(true)
 }
 
 // VerifyAndFreeze runs full CGU.Verify() once, computes and records c.Hash, and
 // permanently seals c on success. On failure c remains mutable and the error is
-// returned. Calling VerifyAndFreeze again on an intact frozen CGU is an O(1)
-// no-op; if exported fields were tampered with after freeze, an error is returned.
+// returned. Calling VerifyAndFreeze again on a frozen CGU passing the O(1)
+// structural header/length/Debug-pointer tamper check is an O(1) no-op; if that
+// check fails, an error is returned.
 func (c *CGU) VerifyAndFreeze() error {
 	if c == nil {
 		return fmt.Errorf("lir: nil CGU")
@@ -80,15 +102,7 @@ func (c *CGU) VerifyAndFreeze() error {
 	if err := c.Verify(); err != nil {
 		return err
 	}
-	c.Hash = c.ComputeHash()
-	c.frozenID = c.ID
-	c.frozenAddrSize = c.AddrSize
-	c.frozenHash = c.Hash
-	c.frozenNumTypes = len(c.types)
-	c.frozenNumGlobals = len(c.Globals)
-	c.frozenNumFuncs = len(c.Funcs)
-	c.frozenHasDebug = c.Debug != nil
-	c.frozen.Store(true)
+	c.freezeVerified(c.ComputeHash())
 	return nil
 }
 
@@ -100,7 +114,7 @@ func (c *CGU) Freeze() {
 }
 
 // IsFrozen reports whether c has been verified and frozen via VerifyAndFreeze
-// and passes the O(1) structural tamper check.
+// and passes the O(1) structural header/length/Debug-pointer tamper check.
 func (c *CGU) IsFrozen() bool { return c.isFrozenIntact() }
 
 // FrozenView returns an immutable read-only view of an already-frozen CGU.
@@ -117,9 +131,11 @@ func (c *CGU) FrozenView() (FrozenCGU, error) {
 
 // VerifyForRead validates c for read-only downstream consumption (sharder,
 // codegen backends) and returns a read-only FrozenCGU view. When c.IsFrozen()
-// holds, it takes an O(1) fast path without repeating CGU.Verify(); unfrozen or
-// post-freeze tampered CGUs are strictly verified via CGU.Verify() without
-// altering c's frozen state.
+// holds (passing the O(1) structural header/length/Debug-pointer check), it
+// takes an O(1) fast path without repeating CGU.Verify(); unfrozen CGUs or CGUs
+// failing that structural check are strictly verified via CGU.Verify() without
+// altering c's frozen state. In-place mutation of exported backing elements
+// violates the post-freeze ownership contract and is not detected in O(1).
 func (c *CGU) VerifyForRead() (FrozenCGU, error) {
 	if c == nil {
 		return FrozenCGU{}, fmt.Errorf("lir: nil CGU")
@@ -262,7 +278,7 @@ func (f FrozenFunc) Vis() Visibility                  { return f.fn.Spec.Vis }
 func (f FrozenFunc) Attr() FuncAttr                   { return f.fn.Spec.Attr }
 func (f FrozenFunc) Section() SectionAttr             { return f.fn.Spec.Section }
 func (f FrozenFunc) Platform() PlatformAttr           { return f.fn.Spec.Platform }
-func (f FrozenFunc) IsDecl() bool                     { return f.fn.NumBlocks() == 0 }
+func (f FrozenFunc) IsDecl() bool                     { return f.fn == nil || f.fn.NumBlocks() == 0 }
 func (f FrozenFunc) NumBlocks() int                   { return len(f.fn.blocks) }
 func (f FrozenFunc) NumValues() int                   { return len(f.fn.values) }
 func (f FrozenFunc) NumCallSigs() int                 { return len(f.fn.callSigs) }

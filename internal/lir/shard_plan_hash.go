@@ -2,6 +2,7 @@ package lir
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -106,7 +107,14 @@ func (s *shardHashScratch) remapType(oldID TypeID) TypeID {
 }
 
 func (s *shardHashScratch) lookupType(oldID TypeID) TypeID {
-	return TypeID(s.typeMap[oldID] - 1)
+	if uint64(oldID) >= uint64(len(s.typeMap)) {
+		panic(fmt.Sprintf("lir: hashPlannedShard lookupType(%d): out of range [0,%d)", oldID, len(s.typeMap)))
+	}
+	enc := s.typeMap[oldID]
+	if enc == 0 {
+		panic(fmt.Sprintf("lir: hashPlannedShard lookupType(%d): type was not remapped in pass 1", oldID))
+	}
+	return TypeID(enc - 1)
 }
 
 func (s *shardHashScratch) remapFuncSigTypes(sig FuncSig) {
@@ -360,6 +368,11 @@ func (s *shardHashScratch) writeFunc(f *Func, link Linkage, vis Visibility, incl
 // hashPlannedShard computes the exact canonical SHA-256 digest matching
 // MaterializeShard(plan, idx).ComputeHash() directly over the read-only source
 // CGU without cloning blocks, values, operand arenas, global payloads, or debug info.
+//
+// IMPORTANT: The wire format streamed in Pass 2 MUST stay bit-for-bit in sync
+// with (*CGU).ComputeHash in internal/lir/hash.go. Any field addition,
+// reordering, or format change must be mirrored in both functions (and bump
+// cguHashDomainTag in internal/lir/hash.go).
 func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bool, s *shardHashScratch) [32]byte {
 	s.reset()
 
@@ -432,7 +445,7 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 
 	// Pass 2: Stream exact canonical CGU.ComputeHash() byte representation.
 	bh := &s.bh
-	bh.writeBytes([]byte("llgo-lir-cgu-v6\x00"))
+	bh.writeBytes([]byte(cguHashDomainTag))
 	bh.writeStr(entry.ID)
 	bh.writeU64(uint64(src.AddrSize))
 	bh.writeU64(uint64(len(s.vtypes)))

@@ -3,7 +3,6 @@ package dag
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -37,9 +36,7 @@ func (d *Driver) planPackageShards(
 
 	if n == 1 {
 		if ref, hit, gerr := diskCache.Get(pl.goShardKeys[0]); gerr == nil && hit {
-			if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
-				_, _ = diskCache.PutBytes(pl.preObjKey, raw)
-			}
+			_, _ = diskCache.Alias(pl.preObjKey, ref)
 			counters.cacheHitCnt.Add(1)
 			pl.goShardRefs[0] = ref
 			pl.goShardPlan = nil
@@ -102,9 +99,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 					return ref, nil
 				}
 				if ref, hit, gerr := diskCache.Get(cguKey); gerr == nil && hit {
-					if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
-						_, _ = diskCache.PutBytes(preKey, raw)
-					}
+					_, _ = diskCache.Alias(preKey, ref)
 					counters.cacheHitCnt.Add(1)
 					return ref, nil
 				}
@@ -129,7 +124,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				}
 				llvmEnd := time.Now()
 				counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-				trace.recordSpan("llvm:"+pPath, "codegen", cgTID, llvmStart, llvmEnd, map[string]any{
+				trace.recordSpan("llvm:"+pPath, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
 					"pkg":   pPath,
 					"bytes": len(payload),
 				})
@@ -137,7 +132,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				if serr != nil {
 					return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
 				}
-				_, _ = diskCache.PutBytes(cguKey, payload)
+				_, _ = diskCache.Alias(cguKey, ref)
 				counters.rebuiltCnt.Add(1)
 				return ref, nil
 			})
@@ -188,7 +183,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				}
 				llvmEnd := time.Now()
 				counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-				trace.recordSpan("llvm:"+shardCGU.ID, "codegen", cgTID, llvmStart, llvmEnd, map[string]any{
+				trace.recordSpan("llvm:"+shardCGU.ID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
 					"pkg":   pPath,
 					"shard": shardCGU.ID,
 					"bytes": len(payload),

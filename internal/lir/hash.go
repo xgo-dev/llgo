@@ -77,9 +77,16 @@ func (b *bufferedHasher) writeStr(s string) {
 	}
 }
 
+// cguHashDomainTag versions the canonical CGU digest wire format.
+// IMPORTANT: ComputeHash (here) and hashPlannedShard (shard_plan_hash.go) MUST
+// stay bit-for-bit in sync; any field addition, reordering, or format change
+// must be mirrored in both functions and bump this tag.
+const cguHashDomainTag = "llgo-lir-cgu-v6\x00"
+
 // ComputeHash computes the canonical SHA-256 content digest of c (covering ID,
 // AddrSize, physical types, globals, relocs, function signatures/bodies, and
 // optional DWARF DebugInfo).
+// Must stay bit-for-bit in sync with hashPlannedShard in shard_plan_hash.go.
 func (c *CGU) ComputeHash() [32]byte {
 	bh := bufferedHasher{h: sha256.New()}
 	writeFuncSig := func(sig FuncSig) {
@@ -105,7 +112,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		}
 	}
 
-	bh.writeBytes([]byte("llgo-lir-cgu-v6\x00"))
+	bh.writeBytes([]byte(cguHashDomainTag))
 	bh.writeStr(c.ID)
 	bh.writeU64(uint64(c.AddrSize))
 	bh.writeU64(uint64(len(c.types)))
