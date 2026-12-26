@@ -66,14 +66,15 @@ var newGenLayerRules = map[string]layerRule{
 	},
 
 	// Internal strictly one-way compiler pipeline
+	"internal/bincodec":          {stdlibOnly: true},
 	"internal/bitvec":            {stdlibOnly: true},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
 	"internal/cgo":               {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
 	"internal/ssa":               {allowedModuleImports: []string{"internal/bitvec"}},
-	"internal/goir":              {allowedModuleImports: []string{"directive", "types", "internal/ssa", "internal/rtcontract"}},
-	"internal/ipa":               {allowedModuleImports: []string{"internal/goir"}},
+	"internal/goir":              {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract"}},
+	"internal/ipa":               {allowedModuleImports: []string{"internal/bincodec", "internal/goir"}},
 	"internal/opt/devirtualize":  {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/inline":        {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract"}},
 	"internal/opt/escape":        {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
