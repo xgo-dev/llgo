@@ -3,6 +3,7 @@ package dag_test
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -62,6 +63,10 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	writeTestFile(t, modDir, "go.mod", "module example.com/flir\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "c/c.go", fileLineCPkgSrc)
 
+	absOther := "/abs/other.xgo"
+	if runtime.GOOS == "windows" {
+		absOther = "C:/abs/other.xgo"
+	}
 	mainSrc := "package main\n" + // 1
 		"\n" + // 2
 		"import \"example.com/flir/c\"\n" + // 3
@@ -78,7 +83,7 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 		"//line virtual.xgo:200\n" + // overrides next line to 200 (column 1 per Go spec)
 		"\tsinkFile = c.SRC_FILE\n" + // 200
 		"\tsinkLine = c.SRC_LINE\n" + // 201
-		"//line /abs/other.xgo:300\n" + // absolute path override (column 1 per Go spec)
+		"//line " + absOther + ":300\n" + // absolute path override (column 1 per Go spec)
 		"\tsinkFile = c.SRC_FILE\n" + // 300
 		"\tsinkLine = c.SRC_LINE\n" + // 301
 		"}\n"
@@ -127,8 +132,8 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	if !strings.Contains(mainUntrimmedIR, `c"`+normModDir+`/virtual.xgo\00"`) {
 		t.Fatalf("untrimmed main IR missing relative //line override %s/virtual.xgo:\n%s", normModDir, mainUntrimmedIR)
 	}
-	if !strings.Contains(mainUntrimmedIR, `c"/abs/other.xgo\00"`) {
-		t.Fatalf("untrimmed main IR missing absolute //line override /abs/other.xgo:\n%s", mainUntrimmedIR)
+	if !strings.Contains(mainUntrimmedIR, `c"`+absOther+`\00"`) {
+		t.Fatalf("untrimmed main IR missing absolute //line override %s:\n%s", absOther, mainUntrimmedIR)
 	}
 	// Equal file strings in main.go must be deduplicated into a single private unnamed_addr constant.
 	wantLit := `c"` + normModDir + `/main.go\00"`
@@ -166,8 +171,8 @@ func TestE2E_FileLine_IRPipelineAndDiagnostics(t *testing.T) {
 	if !strings.Contains(mainTrimmedIR, `c"example.com/flir/virtual.xgo\00"`) {
 		t.Fatalf("trimmed main IR missing trimmed relative //line override example.com/flir/virtual.xgo:\n%s", mainTrimmedIR)
 	}
-	if !strings.Contains(mainTrimmedIR, `c"/abs/other.xgo\00"`) {
-		t.Fatalf("trimmed main IR lost absolute //line override /abs/other.xgo:\n%s", mainTrimmedIR)
+	if !strings.Contains(mainTrimmedIR, `c"`+absOther+`\00"`) {
+		t.Fatalf("trimmed main IR lost absolute //line override %s:\n%s", absOther, mainTrimmedIR)
 	}
 
 	// 3. Negative compile-time diagnostics through the full driver.
