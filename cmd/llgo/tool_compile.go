@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/toolcompile"
 )
 
 const defaultToolCompileMaxErrors = 10
@@ -287,7 +287,7 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	res, err := dag.ToolCompile(context.Background(), dag.ToolCompileOptions{
+	res, err := toolcompile.Compile(context.Background(), toolcompile.Options{
 		Dir:             wd,
 		Files:           files,
 		PkgPath:         fl.pkgPath,
@@ -338,7 +338,7 @@ func printToolCompileVersion(w io.Writer, mode string) {
 
 func writeToolCompileDiagnostics(
 	w io.Writer,
-	diags []dag.ToolCompileDiagnostic,
+	diags []toolcompile.Diagnostic,
 	noColumns bool,
 	unlimited bool,
 	haltOnErr bool,
@@ -389,7 +389,7 @@ func writeToolCompileDiagnostics(
 	}
 }
 
-func formatCompileDiagLocation(d dag.ToolCompileDiagnostic, noColumns bool, trimpath string) string {
+func formatCompileDiagLocation(d toolcompile.Diagnostic, noColumns bool, trimpath string) string {
 	base := formatFileLineCol(applyTrimPath(d.File, trimpath), d.Line, d.Col, noColumns)
 	if base == "" {
 		return ""

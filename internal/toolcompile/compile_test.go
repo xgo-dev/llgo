@@ -1,11 +1,15 @@
-package dag
+package toolcompile
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +27,7 @@ func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	aObj := filepath.Join(root, "a.o")
-	resA, err := ToolCompile(context.Background(), ToolCompileOptions{
+	resA, err := Compile(context.Background(), Options{
 		Dir:           root,
 		Files:         []string{aPath},
 		PkgPath:       "example.com/orig/a",
@@ -45,7 +49,7 @@ func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
 	if err := os.WriteFile(bPath, []byte("package b\n\nimport \"my/a\"\n\nvar S = a.Hello()\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resB, err := ToolCompile(context.Background(), ToolCompileOptions{
+	resB, err := Compile(context.Background(), Options{
 		Dir:           root,
 		Files:         []string{bPath},
 		ImportCfg:     cfgPath,
@@ -71,7 +75,7 @@ func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
 	if err := os.WriteFile(mainPath, []byte("package main\n\nimport (\n\t\"testmod/sub\"\n\ts2 \"./sub\"\n)\n\nvar _ = sub.V + s2.V\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resWS, err := ToolCompile(context.Background(), ToolCompileOptions{
+	resWS, err := Compile(context.Background(), Options{
 		Dir:           ws,
 		Files:         []string{mainPath},
 		UnlimitedErrs: true,
@@ -95,20 +99,23 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 		return p
 	}
 
-	// Syntax error path.
-	syn := writeSrc("syn.go", "package p\nfunc f( {\n")
-	res, err := ToolCompile(context.Background(), ToolCompileOptions{
-		Dir: dir, Files: []string{syn}, UnlimitedErrs: true, CacheDir: cacheDir,
+	// Syntax error path (also exercise HaltOnErr and ShowRawFilename with //line).
+	syn := writeSrc("syn.go", "package p\n//line virtual.go:42\nfunc f( {\n")
+	res, err := Compile(context.Background(), Options{
+		Dir: dir, Files: []string{syn}, UnlimitedErrs: true, HaltOnErr: true, ShowRawFilename: true, CacheDir: cacheDir,
 	})
-	if err != nil || !res.Failed || len(res.Diagnostics) == 0 {
-		t.Fatalf("expected syntax failure, got res=%+v err=%v", res, err)
+	if err != nil || !res.Failed || len(res.Diagnostics) != 1 {
+		t.Fatalf("expected halted syntax failure, got res=%+v err=%v", res, err)
+	}
+	if res.Diagnostics[0].RawFile != syn || res.Diagnostics[0].RawLine != 3 {
+		t.Fatalf("expected raw position %s:3, got %+v", syn, res.Diagnostics[0])
 	}
 
 	// Mismatched package names across multiple files.
-	p1 := writeSrc("p1.go", "package a\n")
-	p2 := writeSrc("p2.go", "package b\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
-		Dir: dir, Files: []string{p1, p2}, CacheDir: cacheDir,
+	pkgA := writeSrc("pkga.go", "package a\n")
+	pkgB := writeSrc("pkgb.go", "package b\n")
+	res, err = Compile(context.Background(), Options{
+		Dir: dir, Files: []string{pkgA, pkgB}, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || !strings.Contains(res.Diagnostics[0].Message, "found packages a") {
 		t.Fatalf("expected package mismatch, got res=%+v err=%v", res, err)
@@ -116,7 +123,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 
 	// -nolocalimports + absolute import + non-canonical import.
 	impBad := writeSrc("impbad.go", "package p\nimport _ \"./rel\"\nimport _ \"/abs/path\"\nimport _ \"unicode//utf8\"\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{impBad}, NoLocalImports: true, UnlimitedErrs: true, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed {
@@ -131,7 +138,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 
 	// -complete rejects bodyless function without link directive, allows with //go:linkname.
 	comp := writeSrc("comp.go", "package p\nimport _ \"unsafe\"\nfunc missing()\n//go:linkname linked runtime.linked\nfunc linked()\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{comp}, Complete: true, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || len(res.Diagnostics) != 1 || res.Diagnostics[0].Message != "missing function body" {
@@ -140,7 +147,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 
 	// Directive checks: //go:embed version, missing import "embed", //go:noescape on body, //go:uintptrkeepalive without nosplit.
 	embOld := writeSrc("embold.go", "package p\nimport _ \"embed\"\n//go:embed embold.go\nvar s string\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{embOld}, Lang: "go1.15", CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "go:embed requires go1.16 or later") {
@@ -148,7 +155,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 	}
 
 	embNoImp := writeSrc("embnoimp.go", "package p\n//go:embed embnoimp.go\nvar s string\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{embNoImp}, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), `import "embed"`) {
@@ -156,7 +163,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 	}
 
 	pragmas := writeSrc("pragmas.go", "package p\n//go:noescape\nfunc withBody() {}\n//go:uintptrkeepalive\nfunc needNoSplit(uintptr) {}\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{pragmas}, Std: true, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed {
@@ -169,7 +176,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 
 	// Type limits: chan element >= 64KiB and array > address space.
 	limits := writeSrc("limits.go", "package p\nvar c chan [1 << 16]byte\ntype Big [1 << 50]byte\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{limits}, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed {
@@ -180,9 +187,21 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 		t.Fatalf("unexpected type limit diagnostics:\n%s", lJoined)
 	}
 
+	// -h halts after the first typecheck error (preserving continuation lines), and -L attaches raw //line coords.
+	multiErr := writeSrc("multierr.go", "package p\n//line fake.go:100\nvar _ = undef1\nvar _ = undef2\n")
+	res, err = Compile(context.Background(), Options{
+		Dir: dir, Files: []string{multiErr}, HaltOnErr: true, ShowRawFilename: true, CacheDir: cacheDir,
+	})
+	if err != nil || !res.Failed || len(res.Diagnostics) != 1 {
+		t.Fatalf("expected halted single error, got %+v err=%v", res, err)
+	}
+	if filepath.Base(res.Diagnostics[0].File) != "fake.go" || res.Diagnostics[0].RawFile != multiErr || res.Diagnostics[0].RawLine != 3 {
+		t.Fatalf("expected raw position %s:3, got %+v", multiErr, res.Diagnostics[0])
+	}
+
 	// -lang=go1.17 version annotation + pre-1.18 ineffectual linkname tolerance.
 	langFile := writeSrc("lang.go", "package p\ntype T[X any] struct{}\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{langFile}, Lang: "go1.17", CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "-lang was set to go1.17; check go.mod") {
@@ -190,7 +209,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 	}
 
 	pre118Link := writeSrc("pre118.go", "package p\nimport _ \"unsafe\"\n//go:linkname ghost ghost\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{pre118Link}, Lang: "go1.17", CacheDir: cacheDir,
 	})
 	if err != nil || res.Failed {
@@ -199,7 +218,7 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 
 	// Per-file //go:build go1.21 version annotation.
 	buildVer := writeSrc("bver.go", "//go:build go1.21\n\npackage p\nfunc f() { for range 10 {} }\n")
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	res, err = Compile(context.Background(), Options{
 		Dir: dir, Files: []string{buildVer}, CacheDir: cacheDir,
 	})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "file declares //go:build go1.21") {
@@ -207,21 +226,21 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 	}
 
 	// Error cases: no files, cancelled context, invalid -importcfg.
-	if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dir}); err == nil {
+	if _, err := Compile(context.Background(), Options{Dir: dir}); err == nil {
 		t.Fatal("expected error for empty Files")
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ToolCompile(cancelled, ToolCompileOptions{Dir: dir, Files: []string{p1}}); err == nil {
+	if _, err := Compile(cancelled, Options{Dir: dir, Files: []string{pkgA}}); err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
-	if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dir, Files: []string{filepath.Join(dir, "missing.go")}}); err == nil {
+	if _, err := Compile(context.Background(), Options{Dir: dir, Files: []string{filepath.Join(dir, "missing.go")}}); err == nil {
 		t.Fatal("expected error for missing source file")
 	}
-	if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dir, Files: []string{p1}, ImportCfg: filepath.Join(dir, "no-such-cfg")}); err == nil {
+	if _, err := Compile(context.Background(), Options{Dir: dir, Files: []string{pkgA}, ImportCfg: filepath.Join(dir, "no-such-cfg")}); err == nil {
 		t.Fatal("expected error for missing importcfg")
 	}
-	if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dir, Files: []string{p1}, GOOS: "invalidos", GOARCH: "invalidarch"}); err == nil {
+	if _, err := Compile(context.Background(), Options{Dir: dir, Files: []string{pkgA}, GOOS: "invalidos", GOARCH: "invalidarch"}); err == nil {
 		t.Fatal("expected error for invalid GOOS/GOARCH")
 	}
 }
@@ -236,7 +255,7 @@ func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for pass := range 2 {
-		res, err := ToolCompile(context.Background(), ToolCompileOptions{
+		res, err := Compile(context.Background(), Options{
 			Files:        []string{stdFile},
 			CacheDir:     cacheDir,
 			CompilingRT:  pass == 1,
@@ -278,7 +297,7 @@ func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
 	if err := os.WriteFile(useAll, []byte("package main\nimport (\n\t\"incsrc\"\n\t\"gp/lib\"\n\t\"sib\"\n)\nvar _ = incsrc.K + lib.M + sib.S\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := ToolCompile(context.Background(), ToolCompileOptions{
+	res, err := Compile(context.Background(), Options{
 		Dir:          work,
 		Files:        []string{useAll},
 		IncludeDirs:  []string{incRoot},
@@ -294,7 +313,7 @@ func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
 	if err := os.WriteFile(useBad, []byte("package main\nimport _ \"badobj\"\nimport _ \"no/such/pkg\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resBad, err := ToolCompile(context.Background(), ToolCompileOptions{
+	resBad, err := Compile(context.Background(), Options{
 		Dir:           work,
 		Files:         []string{useBad},
 		IncludeDirs:   []string{incRoot},
@@ -305,12 +324,12 @@ func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected 2 import diagnostics, got res=%+v err=%v", resBad, err)
 	}
 
-	// 3. 32-bit target array/struct size limit & parseGoMinorVersion helpers.
+	// 3. 32-bit target array/struct size limit & helper unit coverage.
 	s32 := filepath.Join(work, "s32.go")
 	if err := os.WriteFile(s32, []byte("package p\ntype Wrap struct { A [1 << 16]byte }\nvar c chan Wrap\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res32, err := ToolCompile(context.Background(), ToolCompileOptions{
+	res32, err := Compile(context.Background(), Options{
 		Dir:      work,
 		Files:    []string{s32},
 		GOOS:     "linux",
@@ -339,9 +358,37 @@ func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
 	if got := releaseTagsForGoMinor(0); len(got) != 27 {
 		t.Fatalf("releaseTagsForGoMinor(0) len = %d, want 27", len(got))
 	}
+
+	// Direct helper checks for GOEXPERIMENT tag filtering, scanner errors, and truncation.
+	gotTags := applyGoExperimentTags([]string{"unix", "goexperiment.old"}, "foo,nobar,,baz")
+	if !slices.Equal(gotTags, []string{"unix", "goexperiment.foo", "goexperiment.baz"}) {
+		t.Fatalf("applyGoExperimentTags = %v", gotTags)
+	}
+	if gotNone := applyGoExperimentTags([]string{"unix", "goexperiment.old"}, "none"); !slices.Equal(gotNone, []string{"unix"}) {
+		t.Fatalf("applyGoExperimentTags(none) = %v", gotNone)
+	}
+	singleScan := appendScannerDiagnostics(nil, &scanner.Error{
+		Pos: token.Position{Filename: "x.go", Line: 2, Column: 3},
+		Msg: "bad token",
+	})
+	singleScan = appendScannerDiagnostics(singleScan, errors.New("generic"))
+	if len(singleScan) != 2 || singleScan[0].File != "x.go" || singleScan[1].Message != "generic" {
+		t.Fatalf("appendScannerDiagnostics = %+v", singleScan)
+	}
+	trunc := truncateAtFirstError([]Diagnostic{
+		{Message: "first"},
+		{Message: "\tcont"},
+		{Message: "second"},
+	})
+	if len(trunc) != 2 || trunc[1].Message != "\tcont" {
+		t.Fatalf("truncateAtFirstError = %+v", trunc)
+	}
+	if len(truncateAtFirstError(nil)) != 0 {
+		t.Fatal("expected empty truncateAtFirstError(nil)")
+	}
 }
 
-func joinDiagMessages(ds []ToolCompileDiagnostic) string {
+func joinDiagMessages(ds []Diagnostic) string {
 	var b strings.Builder
 	for _, d := range ds {
 		b.WriteString(d.Message)
@@ -369,7 +416,7 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dirB, "b.go"), []byte("package b\nimport _ \"../a\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: dirA, Files: []string{aFile}, CacheDir: cacheDir})
+	res, err := Compile(context.Background(), Options{Dir: dirA, Files: []string{aFile}, CacheDir: cacheDir})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "import cycle not allowed") {
 		t.Fatalf("expected relative import cycle diagnostic, got res=%+v err=%v", res, err)
 	}
@@ -388,7 +435,7 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "sub.go"), []byte("package sub\nimport _ \"example.com/cyc\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: ws, Files: []string{rootFile}, PkgPath: "example.com/cyc", CacheDir: cacheDir})
+	res, err = Compile(context.Background(), Options{Dir: ws, Files: []string{rootFile}, PkgPath: "example.com/cyc", CacheDir: cacheDir})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "import cycle not allowed") {
 		t.Fatalf("expected root import cycle diagnostic, got res=%+v err=%v", res, err)
 	}
@@ -410,13 +457,13 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 	if err := os.WriteFile(mainFile, []byte("package main\nimport \"./dep\"\nvar _ = dep.FromAlt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if res, err = ToolCompile(context.Background(), ToolCompileOptions{
+	if res, err = Compile(context.Background(), Options{
 		Dir: srcDir, LocalImportDir: altDir, Files: []string{mainFile}, CacheDir: cacheDir,
 	}); err != nil || res.Failed {
 		t.Fatalf("expected -D (%s) to win over srcDir (%s), got res=%+v err=%v", altDir, srcDir, res, err)
 	}
 
-	// 3. Per-arch MaxWidth table, 386 2GiB/4GiB boundary, and exponential DAG memoization.
+	// 3. Per-arch MaxWidth table, amd64/386 boundaries, and exponential DAG memoization.
 	if archMaxWidth(&target.Spec{GOARCH: "amd64"}) != 1<<50 ||
 		archMaxWidth(&target.Spec{GOARCH: "wasm"}) != 1<<50 ||
 		archMaxWidth(&target.Spec{GOARCH: "386"}) != (1<<32)-1 ||
@@ -424,18 +471,25 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 		archMaxWidth(nil) != 1<<50 {
 		t.Fatal("archMaxWidth table mismatch")
 	}
+	ok49 := filepath.Join(root, "ok49.go")
 	ok2GiB := filepath.Join(root, "ok2gib.go")
 	bad4GiB := filepath.Join(root, "bad4gib.go")
+	if err := os.WriteFile(ok49, []byte("package p\ntype A [1 << 49]byte\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(ok2GiB, []byte("package p\ntype A [1 << 30][2]byte\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(bad4GiB, []byte("package p\ntype A [1 << 30][4]byte\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{ok2GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || res.Failed {
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{ok49}, GOOS: "linux", GOARCH: "amd64", CacheDir: cacheDir}); err != nil || res.Failed {
+		t.Fatalf("expected [1<<49]byte to pass on amd64, got res=%+v err=%v", res, err)
+	}
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{ok2GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || res.Failed {
 		t.Fatalf("expected [1<<30][2]byte to pass on 386, got res=%+v err=%v", res, err)
 	}
-	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{bad4GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "larger than address space") {
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{bad4GiB}, GOOS: "linux", GOARCH: "386", CacheDir: cacheDir}); err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "larger than address space") {
 		t.Fatalf("expected [1<<30][4]byte to fail on 386, got res=%+v err=%v", res, err)
 	}
 	var dagSrc strings.Builder
@@ -449,7 +503,7 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{dagFile}, GOOS: "linux", GOARCH: "amd64", CacheDir: cacheDir})
+	res, err = Compile(context.Background(), Options{Dir: root, Files: []string{dagFile}, GOOS: "linux", GOARCH: "amd64", CacheDir: cacheDir})
 	if err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "channel element type too large") {
 		t.Fatalf("expected chan T40 too large, got res=%+v err=%v", res, err)
 	}
@@ -463,7 +517,7 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 	if err := os.WriteFile(kaFile, []byte(kaSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if res, err = ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{kaFile}, Std: true, CacheDir: cacheDir}); err != nil || res.Failed {
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{kaFile}, Std: true, CacheDir: cacheDir}); err != nil || res.Failed {
 		t.Fatalf("expected valid uintptrkeepalive cases to pass, got res=%+v err=%v", res, err)
 	}
 
@@ -477,8 +531,25 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 		if err := os.Symlink(realDir, linkDir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ToolCompile(context.Background(), ToolCompileOptions{Dir: root, Files: []string{kaFile}, CacheDir: linkDir}); err == nil {
+		if _, err := Compile(context.Background(), Options{Dir: root, Files: []string{kaFile}, CacheDir: linkDir}); err == nil {
 			t.Fatal("expected symlinked CacheDir to be rejected")
+		}
+	}
+	hardenedCache := filepath.Join(root, "hardened-cache")
+	useErrFile := filepath.Join(root, "useerr.go")
+	if err := os.WriteFile(useErrFile, []byte("package p\nimport \"errors\"\nvar _ = errors.New(\"x\")\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{useErrFile}, CacheDir: hardenedCache}); err != nil || res.Failed {
+		t.Fatalf("compile with hardened cache failed: res=%+v err=%v", res, err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(hardenedCache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("cacheDir perm = %o, want 0700", perm)
 		}
 	}
 	k1 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})

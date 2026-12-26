@@ -1,6 +1,6 @@
 //go:build unix && !aix && !solaris
 
-package dag
+package diskcache
 
 import (
 	"errors"

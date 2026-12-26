@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/toolcompile"
 )
 
 func TestGCFlagsParsingAndOptOverride(t *testing.T) {
@@ -266,7 +266,7 @@ func TestToolCompileCLIEndToEndAndDiagnostics(t *testing.T) {
 
 	// 3. Direct formatting of continuation lines and unlocated diagnostics.
 	var diagBuf bytes.Buffer
-	writeToolCompileDiagnostics(&diagBuf, []dag.ToolCompileDiagnostic{
+	writeToolCompileDiagnostics(&diagBuf, []toolcompile.Diagnostic{
 		{File: "/a/x.go", Line: 5, Col: 2, Message: "invalid recursive type A"},
 		{File: "/a/x.go", Line: 6, Col: 3, Message: "\tA refers to A"},
 		{File: "/a/x.go", Line: 7, Col: 2, Message: "label L already declared"},
