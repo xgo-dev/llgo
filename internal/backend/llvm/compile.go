@@ -2,6 +2,7 @@ package llvm
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -421,4 +422,62 @@ func (b *Backend) runCommand(exe string, args []string, irText string) error {
 		return fmt.Errorf("llvm: clang failed: %w", err)
 	}
 	return nil
+}
+
+// SupportsIR21Clang reports whether the configured clang executable is a
+// non-Apple LLVM >= 21 toolchain capable of consuming modern LLVM textual IR
+// directly (for example captures(none) parameter attributes).
+func (b *Backend) SupportsIR21Clang() bool {
+	return b != nil && b.clangPath != "" && !b.clangIsApple && b.clangMajor >= 21
+}
+
+// CompileIRToAsm compiles LLVM textual IR to target assembly via clang -S under
+// ctx so callers can enforce per-invocation deadlines. Returns stdout assembly,
+// raw stderr (for cross-target availability checks), and any command error.
+func (b *Backend) CompileIRToAsm(ctx context.Context, irText, triple string, optLevel backend.OptLevel) (string, string, error) {
+	if b == nil || b.clangPath == "" {
+		return "", "", errors.New("llvm: clang toolchain not found")
+	}
+	optFlag, err := optLevelFlag(optLevel)
+	if err != nil {
+		return "", "", err
+	}
+	args := []string{
+		"-x", "ir", optFlag, "-S",
+		"-target", triple,
+		"-Wno-override-module",
+		"-o", "-", "-",
+	}
+	cmd := exec.CommandContext(ctx, b.clangPath, args...)
+	cmd.Stdin = strings.NewReader(irText)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+// ExtractFuncIR extracts the full LLVM textual IR definition of sym (matching
+// either quoted @"sym"(...) or unquoted @sym(...) headers).
+func ExtractFuncIR(ir, sym string) string {
+	quoted, plain := `@"`+sym+`"(`, `@`+sym+`(`
+	for pos := 0; ; {
+		i := strings.Index(ir[pos:], "define ")
+		if i < 0 {
+			return ""
+		}
+		start := pos + i
+		lineEnd := strings.IndexByte(ir[start:], '\n')
+		if lineEnd < 0 {
+			return ""
+		}
+		hdr := ir[start : start+lineEnd]
+		if strings.Contains(hdr, quoted) || strings.Contains(hdr, plain) {
+			if end := strings.Index(ir[start:], "\n}\n"); end >= 0 {
+				return ir[start : start+end+3]
+			}
+			return ir[start:]
+		}
+		pos = start + lineEnd + 1
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -39,8 +40,20 @@ func (m mapImporter) Import(path string) (*gotypes.Package, error) {
 	return nil, fmt.Errorf("package %q not loaded", path)
 }
 
+var (
+	runtimeOverlayCGUMu    sync.Mutex
+	runtimeOverlayCGUCache = make(map[string]*lir.CGU)
+)
+
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
+	cacheKey := spec.GOOS + "/" + spec.GOARCH + "/" + spec.EffectiveTriple()
+	runtimeOverlayCGUMu.Lock()
+	if cached, ok := runtimeOverlayCGUCache[cacheKey]; ok {
+		runtimeOverlayCGUMu.Unlock()
+		return cached
+	}
+	runtimeOverlayCGUMu.Unlock()
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       spec,
 		GoMinor:      27,
@@ -104,6 +117,9 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	if err != nil {
 		t.Fatalf("lower.Run(runtime): %v", err)
 	}
+	runtimeOverlayCGUMu.Lock()
+	runtimeOverlayCGUCache[cacheKey] = cgu
+	runtimeOverlayCGUMu.Unlock()
 	return cgu
 }
 
