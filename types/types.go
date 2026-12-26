@@ -67,7 +67,6 @@ func (s LinkSpec) IsForeign() bool {
 	return s.Origin == directive.LinkOriginC || s.Origin == directive.LinkOriginStdcall
 }
 
-func (s LinkSpec) IsPython() bool        { return s.Origin == directive.LinkOriginPy }
 func (s LinkSpec) IsLLVMIntrinsic() bool { return s.Origin == directive.LinkOriginLLVM }
 func (s LinkSpec) IsInternalOnly() bool  { return s.Origin == directive.LinkOriginLLGoInternal }
 
@@ -159,11 +158,7 @@ type Object struct {
 	noEscape       bool
 	noCallback     bool
 	uintptrEscapes bool
-	section        string
-	align          int32
-	interrupt      string
 	weak           bool
-	volatile       bool
 }
 
 func (o *Object) GoObject() gotypes.Object {
@@ -214,26 +209,7 @@ func (o *Object) IsNonBlocking() bool    { return o != nil && o.nonBlocking }
 func (o *Object) IsNoEscape() bool       { return o != nil && o.noEscape }
 func (o *Object) IsNoCallback() bool     { return o != nil && o.noCallback }
 func (o *Object) IsUintptrEscapes() bool { return o != nil && o.uintptrEscapes }
-func (o *Object) Section() string {
-	if o == nil {
-		return ""
-	}
-	return o.section
-}
-func (o *Object) Align() int32 {
-	if o == nil {
-		return 0
-	}
-	return o.align
-}
-func (o *Object) Interrupt() string {
-	if o == nil {
-		return ""
-	}
-	return o.interrupt
-}
-func (o *Object) IsWeak() bool     { return o != nil && o.weak }
-func (o *Object) IsVolatile() bool { return o != nil && o.volatile }
+func (o *Object) IsWeak() bool           { return o != nil && o.weak }
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {
@@ -280,6 +256,28 @@ func (p *Package) Path() string {
 		return ""
 	}
 	return p.raw.Path()
+}
+
+// VarBuiltins returns all package-level *gotypes.Var objects (local and
+// imported) bound to llgo var builtins (llgo.file, llgo.line), or nil if none
+// are present in p's metadata.
+func (p *Package) VarBuiltins() map[*gotypes.Var]directive.BuiltinOp {
+	if p == nil {
+		return nil
+	}
+	var out map[*gotypes.Var]directive.BuiltinOp
+	for raw, obj := range p.objectsMap {
+		if obj == nil || !obj.hasLink || obj.link.Origin != directive.LinkOriginLLGo || !obj.link.Builtin.IsVarBuiltin() {
+			continue
+		}
+		if v, ok := raw.(*gotypes.Var); ok && v != nil {
+			if out == nil {
+				out = make(map[*gotypes.Var]directive.BuiltinOp)
+			}
+			out[v] = obj.link.Builtin
+		}
+	}
+	return out
 }
 
 func (p *Package) ExportData() []byte {

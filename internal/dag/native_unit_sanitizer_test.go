@@ -83,8 +83,8 @@ func TestSanitizerCFlagsAndNativeClangArgs(t *testing.T) {
 	}
 
 	cm := &cgoPkgMeta{pkgDir: "/tmp/p", cppFlags: []string{"-I."}, cFlags: []string{"-O1"}, companionC: []byte("int x;")}
-	kBase := computeCgoPreambleCacheKey("clang", base, natTC, cm)
-	kASan := computeCgoPreambleCacheKey("clang", asanSpec, natTC, cm)
+	kBase := computeCgoPreambleCacheKey("clang", base, natTC, "example.com/p", cm, false)
+	kASan := computeCgoPreambleCacheKey("clang", asanSpec, natTC, "example.com/p", cm, false)
 	if kBase == kASan {
 		t.Fatal("computeCgoPreambleCacheKey must differ when spec.CFlags adds sanitizer flags")
 	}

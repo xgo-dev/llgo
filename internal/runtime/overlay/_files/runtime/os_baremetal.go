@@ -19,11 +19,11 @@ import "unsafe"
 //   - llgo_baremetal_sleep_ns(ns)
 
 //go:linkname bmHeapStart C.__heap_start
-//llgo:weak
+//llgointernal:weak
 var bmHeapStart byte
 
 //go:linkname bmHeapEnd C.__heap_end
-//llgo:weak
+//llgointernal:weak
 var bmHeapEnd byte
 
 var (
@@ -35,7 +35,7 @@ var (
 )
 
 //go:linkname bmWriteHook C.llgo_baremetal_write
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmWriteHook(fd uintptr, p unsafe.Pointer, n int32) int32 {
@@ -44,7 +44,7 @@ func bmWriteHook(fd uintptr, p unsafe.Pointer, n int32) int32 {
 }
 
 //go:linkname bmAbortHook C.llgo_baremetal_abort
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmAbortHook(code int32) {
@@ -54,7 +54,7 @@ func bmAbortHook(code int32) {
 }
 
 //go:linkname bmNanotimeHook C.llgo_baremetal_nanotime
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmNanotimeHook() int64 {
@@ -62,7 +62,7 @@ func bmNanotimeHook() int64 {
 }
 
 //go:linkname bmSleepNsHook C.llgo_baremetal_sleep_ns
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmSleepNsHook(ns int64) {
@@ -156,7 +156,7 @@ func osExit(code int32) { bmAbortHook(code) }
 // never folds these bodies or thunks into self-recursive calls.
 
 //go:linkname bmMemcpy C.memcpy
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmMemcpy(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
@@ -186,7 +186,7 @@ func bmMemcpy(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
 }
 
 //go:linkname bmMemmove C.memmove
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmMemmove(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
@@ -219,7 +219,7 @@ func bmMemmove(dst, src unsafe.Pointer, n uintptr) unsafe.Pointer {
 }
 
 //go:linkname bmMemset C.memset
-//llgo:weak
+//llgointernal:weak
 //go:noinline
 //go:nosplit
 func bmMemset(dst unsafe.Pointer, c int32, n uintptr) unsafe.Pointer {
@@ -254,84 +254,84 @@ func bmMemset(dst unsafe.Pointer, c int32, n uintptr) unsafe.Pointer {
 // ARM EABI compiler-generated memory helpers emitted by LLVM on thumb*-none-eabi.
 
 //go:linkname bmAEABIMemcpy C.__aeabi_memcpy
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemcpy(dst, src unsafe.Pointer, n uintptr) {
 	bmMemcpy(dst, src, n)
 }
 
 //go:linkname bmAEABIMemcpy4 C.__aeabi_memcpy4
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemcpy4(dst, src unsafe.Pointer, n uintptr) {
 	bmMemcpy(dst, src, n)
 }
 
 //go:linkname bmAEABIMemcpy8 C.__aeabi_memcpy8
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemcpy8(dst, src unsafe.Pointer, n uintptr) {
 	bmMemcpy(dst, src, n)
 }
 
 //go:linkname bmAEABIMemmove C.__aeabi_memmove
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemmove(dst, src unsafe.Pointer, n uintptr) {
 	bmMemmove(dst, src, n)
 }
 
 //go:linkname bmAEABIMemmove4 C.__aeabi_memmove4
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemmove4(dst, src unsafe.Pointer, n uintptr) {
 	bmMemmove(dst, src, n)
 }
 
 //go:linkname bmAEABIMemmove8 C.__aeabi_memmove8
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemmove8(dst, src unsafe.Pointer, n uintptr) {
 	bmMemmove(dst, src, n)
 }
 
 //go:linkname bmAEABIMemset C.__aeabi_memset
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemset(dst unsafe.Pointer, n uintptr, c int32) {
 	bmMemset(dst, c, n)
 }
 
 //go:linkname bmAEABIMemset4 C.__aeabi_memset4
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemset4(dst unsafe.Pointer, n uintptr, c int32) {
 	bmMemset(dst, c, n)
 }
 
 //go:linkname bmAEABIMemset8 C.__aeabi_memset8
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemset8(dst unsafe.Pointer, n uintptr, c int32) {
 	bmMemset(dst, c, n)
 }
 
 //go:linkname bmAEABIMemclr C.__aeabi_memclr
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemclr(dst unsafe.Pointer, n uintptr) {
 	bmMemset(dst, 0, n)
 }
 
 //go:linkname bmAEABIMemclr4 C.__aeabi_memclr4
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemclr4(dst unsafe.Pointer, n uintptr) {
 	bmMemset(dst, 0, n)
 }
 
 //go:linkname bmAEABIMemclr8 C.__aeabi_memclr8
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIMemclr8(dst unsafe.Pointer, n uintptr) {
 	bmMemset(dst, 0, n)
@@ -370,7 +370,7 @@ func bmFloat64EqBits(a, b uint64) bool {
 }
 
 //go:linkname bmEqSF2 C.__eqsf2
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmEqSF2(a, b uint32) int32 {
 	if bmFloat32EqBits(a, b) {
@@ -380,7 +380,7 @@ func bmEqSF2(a, b uint32) int32 {
 }
 
 //go:linkname bmNeSF2 C.__nesf2
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmNeSF2(a, b uint32) int32 {
 	if bmFloat32EqBits(a, b) {
@@ -390,7 +390,7 @@ func bmNeSF2(a, b uint32) int32 {
 }
 
 //go:linkname bmEqDF2 C.__eqdf2
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmEqDF2(a, b uint64) int32 {
 	if bmFloat64EqBits(a, b) {
@@ -400,7 +400,7 @@ func bmEqDF2(a, b uint64) int32 {
 }
 
 //go:linkname bmNeDF2 C.__nedf2
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmNeDF2(a, b uint64) int32 {
 	if bmFloat64EqBits(a, b) {
@@ -410,7 +410,7 @@ func bmNeDF2(a, b uint64) int32 {
 }
 
 //go:linkname bmAEABIFcmpEq C.__aeabi_fcmpeq
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIFcmpEq(a, b uint32) int32 {
 	if bmFloat32EqBits(a, b) {
@@ -420,7 +420,7 @@ func bmAEABIFcmpEq(a, b uint32) int32 {
 }
 
 //go:linkname bmAEABIDcmpEq C.__aeabi_dcmpeq
-//llgo:weak
+//llgointernal:weak
 //go:nosplit
 func bmAEABIDcmpEq(a, b uint64) int32 {
 	if bmFloat64EqBits(a, b) {

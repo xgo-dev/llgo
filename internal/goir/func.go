@@ -41,8 +41,6 @@ type funcData struct {
 	wasmImportMod  string        // Explicit //go:wasmimport module provenance
 	wasmImportName string        // Explicit //go:wasmimport name provenance
 	wasmExportName string        // Explicit //go:wasmexport name provenance
-	section        string        // Optional custom object section (//llgo:section <name>)
-	interrupt      string        // Explicit //llgo:interrupt handler mode
 	loc            SrcLoc        // Cache-serializable declaration source location
 	vars           []VarDebug    // Logical Go parameter and local variable debug identities
 	inlSites       []InlSite     // Inlined call-site chains inside this function
@@ -78,10 +76,7 @@ func (f Func) TargetFeatures() string { return f.rec.targetFeatures }
 func (f Func) WasmImportMod() string  { return f.rec.wasmImportMod }
 func (f Func) WasmImportName() string { return f.rec.wasmImportName }
 func (f Func) WasmExportName() string { return f.rec.wasmExportName }
-func (f Func) Section() string        { return f.rec.section }
-func (f Func) Interrupt() string      { return f.rec.interrupt }
 func (f Func) IsWeak() bool           { return f.rec != nil && f.rec.policy&PolicyWeak != 0 }
-func (f Func) IsVolatile() bool       { return f.rec != nil && f.rec.policy&PolicyVolatile != 0 }
 func (f Func) NumResultSlots() int    { return len(f.rec.retSlots) }
 func (f Func) ResultSlot(i int) ssa.ValueID {
 	if f.rec == nil || i < 0 || i >= len(f.rec.retSlots) {
@@ -171,7 +166,7 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 			mask |= FeatHasIfaceCall | FeatHasSuspendOp
 		case OpCallIndirect:
 			mask |= FeatHasIndirectCall | FeatHasSuspendOp
-		case OpForeignCall, OpPyCall:
+		case OpForeignCall:
 			mask |= FeatHasForeignCall
 		case OpAlloc:
 			mask |= FeatHasAllocSite
@@ -336,8 +331,7 @@ func (f Func) CloneInto(dst *Package) *FuncBuilder {
 		panic("goir: cannot CloneInto an invalid Func")
 	}
 	return f.cloneInto(dst, f.rec.sym, f.rec.policy, f.rec.targetFeatures,
-		f.rec.wasmImportMod, f.rec.wasmImportName, f.rec.wasmExportName,
-		f.rec.section, f.rec.interrupt)
+		f.rec.wasmImportMod, f.rec.wasmImportName, f.rec.wasmExportName)
 }
 
 // CloneVariantInto returns an isolated single-owner *FuncBuilder deep-copying f
@@ -351,12 +345,10 @@ func (f Func) CloneVariantInto(dst *Package, newSym string, opts CloneVariantOpt
 	}
 	pol := f.rec.policy
 	wasmMod, wasmName, wasmExp := f.rec.wasmImportMod, f.rec.wasmImportName, f.rec.wasmExportName
-	sec, intr := f.rec.section, f.rec.interrupt
 	if !opts.KeepExported {
 		pol &^= PolicyExported | PolicyWeak
 		wasmExp = ""
 		wasmMod, wasmName = "", ""
-		sec, intr = "", ""
 	}
 	pol &^= opts.ClearPolicy
 	pol |= opts.SetPolicy
@@ -364,10 +356,10 @@ func (f Func) CloneVariantInto(dst *Package, newSym string, opts CloneVariantOpt
 	if opts.TargetFeatures != "" {
 		tf = opts.TargetFeatures
 	}
-	return f.cloneInto(dst, newSym, pol, tf, wasmMod, wasmName, wasmExp, sec, intr)
+	return f.cloneInto(dst, newSym, pol, tf, wasmMod, wasmName, wasmExp)
 }
 
-func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatures, wasmImportMod, wasmImportName, wasmExportName, section, interrupt string) *FuncBuilder {
+func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatures, wasmImportMod, wasmImportName, wasmExportName string) *FuncBuilder {
 	if dst == nil {
 		panic("goir: Func.CloneInto requires a non-nil target Package")
 	}
@@ -402,8 +394,6 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 		wasmImportMod:  wasmImportMod,
 		wasmImportName: wasmImportName,
 		wasmExportName: wasmExportName,
-		section:        section,
-		interrupt:      interrupt,
 		loc:            f.rec.loc,
 		vars:           slices.Clone(f.rec.vars),
 		inlSites:       slices.Clone(f.rec.inlSites),

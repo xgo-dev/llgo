@@ -4,7 +4,35 @@
 // upstream frontend/goir imports.
 package lir
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
+
+func alignUpChecked(offset, align int64) (int64, bool) {
+	if offset < 0 || align < 1 || align&(align-1) != 0 || offset > math.MaxInt64-(align-1) {
+		return 0, false
+	}
+	return (offset + align - 1) &^ (align - 1), true
+}
+
+// fixedScalarWidth returns the mandatory storage byte width for fixed-width
+// physical scalar kinds (alignment remains target-specific, e.g. 386 aligns
+// PhysI64 to 4 bytes while its storage size is still 8 bytes).
+func fixedScalarWidth(k PhysKind) (int64, bool) {
+	switch k {
+	case PhysI1, PhysI8:
+		return 1, true
+	case PhysI16:
+		return 2, true
+	case PhysI32, PhysF32:
+		return 4, true
+	case PhysI64, PhysF64:
+		return 8, true
+	default:
+		return 0, false
+	}
+}
 
 type TypeID uint32
 

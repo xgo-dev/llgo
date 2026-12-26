@@ -172,18 +172,14 @@ const (
 	KindLLGoStdcall     // //llgo:stdcall     (standalone `type T func(...)` or exported `func`)
 	KindLLGoLink        // //llgo:link local target (pull-only, placeholder body required)
 	KindLLGoNonBlocking // //llgo:nonblocking
-	KindLLGoSection     // //llgo:section <name> (top-level func or single package-level var)
-	KindLLGoAlign       // //llgo:align <N>      (single package-level var, power-of-two bytes)
-	KindLLGoInterrupt   // //llgo:interrupt [mode] (bare-metal hardware ISR handler func)
-	KindLLGoWeak        // //llgo:weak (weak symbol definition / extern_weak linker symbol)
-	KindLLGoVolatile    // //llgo:volatile (volatile MMIO loads/stores on func or var)
 
 	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
-	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib only)
-	KindLLGoInternalGLS // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib only)
+	KindLLGoInternalTLS  // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib only)
+	KindLLGoInternalGLS  // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib only)
+	KindLLGoInternalWeak // //llgointernal:weak (weak symbol definition / extern_weak; runtime/stdlib only)
 
 	// Standard Go directives honored by LLGo
-	KindGoLinkname         // //go:linkname local [target] (C./stdcall./py./llvm./llgo.*/llgointernal.*)
+	KindGoLinkname         // //go:linkname local [target] (C./stdcall./llvm./llgo.*/llgointernal.*)
 	KindGoExport           // //export <name>
 	KindGoWasmExport       // //go:wasmexport <name>
 	KindGoWasmImport       // //go:wasmimport <module> <name>
@@ -208,7 +204,6 @@ const (
 	LinkOriginGo           LinkOrigin = iota // Unprefixed or pkg.sym (standard gc semantics + #2879 var merge)
 	LinkOriginC                              // C.<sym> (C and mangled C++ external/exported symbols)
 	LinkOriginStdcall                        // stdcall.<sym> (Windows stdcall symbols)
-	LinkOriginPy                             // py.<module>.<sym> (Python CPython C-API binding)
 	LinkOriginLLVM                           // llvm.<name> (dynamic portable & target-specific LLVM intrinsic)
 	LinkOriginLLGo                           // llgo.<op>         (public user builtins)
 	LinkOriginLLGoInternal                   // llgointernal.<op> (runtime & stdlib ONLY)
@@ -222,38 +217,27 @@ const (
 	BuiltinNone BuiltinOp = iota
 
 	// Public llgo.* builtins (allowed in all packages)
-	BuiltinAsm                  // llgo.asm
-	BuiltinSyscall              // llgo.syscall
-	BuiltinVolatileLoadUint8    // llgo.volatileLoadUint8
-	BuiltinVolatileLoadUint16   // llgo.volatileLoadUint16
-	BuiltinVolatileLoadUint32   // llgo.volatileLoadUint32
-	BuiltinVolatileLoadUint64   // llgo.volatileLoadUint64
-	BuiltinVolatileLoadUintptr  // llgo.volatileLoadUintptr
-	BuiltinVolatileLoad         // llgo.volatileLoad
-	BuiltinVolatileStoreUint8   // llgo.volatileStoreUint8
-	BuiltinVolatileStoreUint16  // llgo.volatileStoreUint16
-	BuiltinVolatileStoreUint32  // llgo.volatileStoreUint32
-	BuiltinVolatileStoreUint64  // llgo.volatileStoreUint64
-	BuiltinVolatileStoreUintptr // llgo.volatileStoreUintptr
-	BuiltinVolatileStore        // llgo.volatileStore
+	BuiltinFile // llgo.file
+	BuiltinLine // llgo.line
 
 	// Internal llgointernal.* builtins (allowed ONLY in ScopeRuntime & ScopeStdPatch)
-	BuiltinFuncAddr   // llgointernal.funcAddr
-	BuiltinFuncPCABI0 // llgointernal.funcPCABI0
+	BuiltinSyscall // llgointernal.syscall
 
 	// Compiler-synthesized internal op (not linkable from source)
 	BuiltinInternalKeepAlive // Emitted for //go:uintptrescapes
 )
 
+// IsVarBuiltin reports whether op is a compile-time builtin attached to a
+// package-level variable declaration (e.g. llgo.file, llgo.line).
+func (op BuiltinOp) IsVarBuiltin() bool {
+	return op == BuiltinFile || op == BuiltinLine
+}
+
 func (op BuiltinOp) Prefix() Prefix {
 	switch op {
-	case BuiltinAsm, BuiltinSyscall,
-		BuiltinVolatileLoadUint8, BuiltinVolatileLoadUint16, BuiltinVolatileLoadUint32,
-		BuiltinVolatileLoadUint64, BuiltinVolatileLoadUintptr, BuiltinVolatileLoad,
-		BuiltinVolatileStoreUint8, BuiltinVolatileStoreUint16, BuiltinVolatileStoreUint32,
-		BuiltinVolatileStoreUint64, BuiltinVolatileStoreUintptr, BuiltinVolatileStore:
+	case BuiltinFile, BuiltinLine:
 		return PrefixLLGo
-	case BuiltinFuncAddr, BuiltinFuncPCABI0:
+	case BuiltinSyscall:
 		return PrefixLLGoInternal
 	default:
 		return PrefixGo
@@ -279,15 +263,12 @@ type Directive struct {
 	Target        ast.Node           // *ast.FuncDecl | *ast.TypeSpec | *ast.ValueSpec | *ast.ImportSpec
 	LocalName     string             // Local identifier (including (*T).M / T.M for //llgo:link)
 	LinkOrigin    LinkOrigin         // Valid for KindGoLinkname / KindLLGoLink
-	LinkTarget    string             // External symbol, pkg.sym, or py.<mod>.<sym>
+	LinkTarget    string             // External symbol or pkg.sym
 	Builtin       BuiltinOp          // Non-zero when LinkOrigin is LinkOriginLLGo or LinkOriginLLGoInternal
 	LLVMIntrinsic *LLVMIntrinsicSpec // Non-nil when LinkOrigin == LinkOriginLLVM
 	WasmModule    string             // Valid for KindGoWasmImport
 	WasmName      string             // Valid for KindGoWasmImport / KindGoWasmExport
 	Patterns      []string           // Valid for KindGoEmbed
-	Section       string             // Valid for KindLLGoSection
-	Align         int32              // Valid for KindLLGoAlign
-	Interrupt     string             // Valid for KindLLGoInterrupt ("default", "IRQ", "machine", ...)
 }
 
 func (d *Directive) Prefix() Prefix { return d.prefix }

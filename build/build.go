@@ -102,6 +102,7 @@ type Config struct {
 	PCLNLoad   PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
 	CacheDir   string            // Optional on-disk artifact cache directory
 	Overlay    map[string][]byte // Virtual in-memory source files
+	TrimPath   bool              // Strip local filesystem path prefixes (like go build -trimpath)
 	DebugInfo  bool
 	Race       bool
 	ASan       bool

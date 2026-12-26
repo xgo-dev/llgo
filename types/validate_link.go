@@ -82,12 +82,6 @@ func bindAndValidateDirectives(
 			case directive.KindLLGoInternalTLS, directive.KindLLGoInternalGLS:
 				bindStorageDirective(fset, d, idx, ensureObj, bag)
 
-			case directive.KindLLGoSection:
-				bindSectionDirective(fset, d, idx, ensureObj, bag)
-
-			case directive.KindLLGoAlign:
-				bindAlignDirective(fset, d, idx, ensureObj, bag)
-
 			case directive.KindLLGoLink, directive.KindGoLinkname:
 				bindLinkDirective(fset, spec, d, idx, rawPkg, ensureObj, bag)
 
@@ -123,14 +117,8 @@ func bindAndValidateDirectives(
 					}
 				}
 
-			case directive.KindLLGoInterrupt:
-				bindInterruptDirective(fset, d, idx, ensureObj, bag)
-
-			case directive.KindLLGoWeak:
+			case directive.KindLLGoInternalWeak:
 				bindFlagDirective(d, idx, ensureObj, func(o *Object) { o.weak = true })
-
-			case directive.KindLLGoVolatile:
-				bindFlagDirective(d, idx, ensureObj, func(o *Object) { o.volatile = true })
 			}
 		}
 	}
@@ -235,116 +223,6 @@ func validateFuncCallConvDirective(
 	return fn
 }
 
-func bindSectionDirective(
-	fset *token.FileSet,
-	d directive.Directive,
-	idx *declIndex,
-	ensureObj func(gotypes.Object) *Object,
-	bag *diag.Bag,
-) {
-	var rawObj gotypes.Object
-	switch n := d.Target.(type) {
-	case *ast.FuncDecl:
-		if fn := idx.funcObjByDecl[n]; fn != nil {
-			if n.Body == nil {
-				bag.Add(diag.Diagnostic{
-					Code:     "LLGO0207",
-					Severity: diag.SeverityError,
-					Span:     spanFromPos(fset, d.Pos),
-					Message:  fmt.Sprintf("//llgo:section function %q must have a body", fn.Name()),
-				})
-				return
-			}
-			rawObj = fn
-		}
-	case *ast.ValueSpec:
-		if vars := idx.varObjBySpec[n]; len(vars) == 1 {
-			rawObj = vars[0]
-		}
-	}
-	if rawObj == nil {
-		return
-	}
-	o := ensureObj(rawObj)
-	if o.section != "" {
-		bag.Add(diag.Diagnostic{
-			Code:     "LLGO0204",
-			Severity: diag.SeverityError,
-			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("duplicate //llgo:section directive on %q (%q vs %q)", rawObj.Name(), o.section, d.Section),
-		})
-		return
-	}
-	o.section = d.Section
-}
-
-func bindAlignDirective(
-	fset *token.FileSet,
-	d directive.Directive,
-	idx *declIndex,
-	ensureObj func(gotypes.Object) *Object,
-	bag *diag.Bag,
-) {
-	vs, ok := d.Target.(*ast.ValueSpec)
-	if !ok || vs == nil {
-		return
-	}
-	vars := idx.varObjBySpec[vs]
-	if len(vars) != 1 {
-		return
-	}
-	v := vars[0]
-	o := ensureObj(v)
-	if o.align != 0 {
-		bag.Add(diag.Diagnostic{
-			Code:     "LLGO0204",
-			Severity: diag.SeverityError,
-			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("duplicate //llgo:align directive on variable %q (%d vs %d)", v.Name(), o.align, d.Align),
-		})
-		return
-	}
-	o.align = d.Align
-}
-
-func bindInterruptDirective(
-	fset *token.FileSet,
-	d directive.Directive,
-	idx *declIndex,
-	ensureObj func(gotypes.Object) *Object,
-	bag *diag.Bag,
-) {
-	fnDecl, ok := d.Target.(*ast.FuncDecl)
-	if !ok || fnDecl == nil || fnDecl.Recv != nil {
-		return
-	}
-	fn := idx.funcObjByDecl[fnDecl]
-	if fn == nil {
-		return
-	}
-	if fnDecl.Body == nil {
-		bag.Add(diag.Diagnostic{
-			Code:     "LLGO0207",
-			Severity: diag.SeverityError,
-			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("//llgo:interrupt function %q must have a body", fn.Name()),
-		})
-		return
-	}
-	if sig, ok := fn.Type().(*gotypes.Signature); ok {
-		if sig.Params().Len() != 0 || sig.Results().Len() != 0 {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0207",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, d.Pos),
-				Message:  fmt.Sprintf("//llgo:interrupt function %q must have signature func() (no parameters or return values)", fn.Name()),
-			})
-			return
-		}
-	}
-	ensureObj(fn).interrupt = d.Interrupt
-}
-
 func bindFlagDirective(
 	d directive.Directive,
 	idx *declIndex,
@@ -421,6 +299,9 @@ func bindLinkDirective(
 
 	switch o := rawObj.(type) {
 	case *gotypes.Func:
+		if !validateFuncBuiltinLink(fset, d, bag) {
+			return
+		}
 		if fnDecl == nil {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0205",
@@ -464,6 +345,9 @@ func bindLinkDirective(
 		}
 
 	case *gotypes.Var:
+		if !validateVarBuiltinLink(fset, d, o, varSpec, bag) {
+			return
+		}
 		if d.LinkOrigin == directive.LinkOriginStdcall && !spec.IsWindows() {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0205",

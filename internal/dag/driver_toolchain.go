@@ -369,6 +369,8 @@ func effectiveBuildDebugInfo(spec *target.Spec, cfg build.Config, ldSpec build.L
 // LineTablesOnly metadata is emitted even when user DWARF is omitted unless
 // pclnMode == build.PCLNNone, so codegen can harvest exact post-optimization
 // PC-to-line and inline-frame mappings and strip DWARF before writing objects.
+// When -trimpath is enabled, GoIR trims recorded source paths before they reach
+// .llgo_pcln and DWARF metadata.
 func makeLowerOptions(
 	spec *target.Spec,
 	goVersion string,

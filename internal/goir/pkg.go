@@ -74,9 +74,7 @@ type Global struct {
 	External  bool // True for foreign C./stdcall. or linker-script variables (declared externally)
 	Internal  bool // Synthetic static backing global (LinkInternal, VisHidden)
 	Align     int32
-	Section   string // Optional custom object section (//llgo:section <name>)
-	Weak      bool   // Weak linkage (//llgo:weak)
-	Volatile  bool   // Default volatile MMIO accesses (//llgo:volatile)
+	Weak      bool // Weak linkage (//llgointernal:weak)
 	data      []byte
 	relocs    []GlobalReloc
 }
@@ -197,7 +195,7 @@ type FuncSummary struct {
 	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
 	HasLoop             bool            // Contains a CFG cycle
 	LoopsNoSuspend      bool            // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
-	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, //llgo:interrupt, or runtime pkg)
+	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
 	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
 	Escape              LocalEscape     // Local parameter & closure-env escape masks

@@ -10,7 +10,7 @@ func canPollFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specF
 	if !fn.Valid() || !fn.IsDefined() {
 		return false
 	}
-	if fn.SuppressLoopPreempt() || fn.IsNoSplit() || fn.Interrupt() != "" {
+	if fn.SuppressLoopPreempt() || fn.IsNoSplit() {
 		return false
 	}
 	sym := fn.Sym()

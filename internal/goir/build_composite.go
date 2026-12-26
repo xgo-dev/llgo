@@ -13,7 +13,7 @@ func (fl *funcLowerer) lowerSelectorExpr(x *ast.SelectorExpr) int {
 	sel, ok := fl.b.info.Selections[x]
 	if !ok {
 		// Package-qualified identifier (pkg.Sym).
-		return fl.lowerIdent(x.Sel)
+		return fl.lowerIdentAt(x.Sel, x.Pos())
 	}
 	switch sel.Kind() {
 	case gotypes.FieldVal:

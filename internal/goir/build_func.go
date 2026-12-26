@@ -118,8 +118,6 @@ type funcLowerer struct {
 	hasDefer       bool
 	deferChainHead int // Heap *unsafe.Pointer head when defer appears inside range-over-func
 	wasmExportName string
-	section        string
-	interrupt      string
 	funcPos        token.Pos
 	paramDecls     []paramDeclInfo
 	retSlots       []int // pointer ValueID (*ResT) for each result slot when named or hasDefer
@@ -157,18 +155,10 @@ func (b *pkgBuilder) buildFuncBody(
 		return nil
 	}
 	cc := directive.CallConvGo
-	var wasmExportName, section, interrupt string
+	var wasmExportName string
 	if decl != nil && decl.Name != nil {
 		if fn, ok := b.info.Defs[decl.Name].(*gotypes.Func); ok && fn != nil {
-			section = b.funcSection[fn]
-			interrupt = b.funcInterrupt[fn]
 			if obj := b.lookupObject(fn); obj != nil {
-				if section == "" {
-					section = obj.Section()
-				}
-				if interrupt == "" {
-					interrupt = obj.Interrupt()
-				}
 				if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
 					if nativeCC, ok := directive.CallConvFromLinkOrigin(ls.Origin); ok {
 						cc = nativeCC
@@ -180,14 +170,9 @@ func (b *pkgBuilder) buildFuncBody(
 			}
 		}
 	}
-	if interrupt != "" {
-		cc = directive.CallConvCdecl
-	}
 	sigID := b.types.lowerFuncSig(sig, cc, decl != nil && decl.Recv != nil, false)
 	fl := newFuncLowerer(b, sym, sig, sigID, policy, subst, captures)
 	fl.wasmExportName = wasmExportName
-	fl.section = section
-	fl.interrupt = interrupt
 	if decl != nil {
 		if decl.Name != nil && decl.Name.Pos().IsValid() {
 			fl.funcPos = decl.Name.Pos()
@@ -508,12 +493,6 @@ func (fl *funcLowerer) emitToPackage() error {
 	}
 	if fl.wasmExportName != "" {
 		fb.SetWasmExport(fl.wasmExportName)
-	}
-	if fl.section != "" {
-		fb.SetSection(fl.section)
-	}
-	if fl.interrupt != "" {
-		fb.SetInterrupt(fl.interrupt)
 	}
 
 	nBlocks := len(fl.blocks)

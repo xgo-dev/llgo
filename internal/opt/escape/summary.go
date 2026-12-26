@@ -533,7 +533,7 @@ func canZeroCopyBytesToString(
 			goir.OpMapAssign, goir.OpMapDelete, goir.OpMapClear,
 			goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect, goir.OpChanClose,
 			goir.OpAtomic, goir.OpGoSpawn, goir.OpDeferPush, goir.OpDeferRun,
-			goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall,
+			goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall,
 			goir.OpLLVMIntrinsic:
 			return true
 		case goir.OpIntrinsic:

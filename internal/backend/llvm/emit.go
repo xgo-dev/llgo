@@ -12,21 +12,23 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-// EmitIR validates cgu via cgu.Verify() and mechanically emits deterministic
-// LLVM 22 textual IR (including DWARF debug metadata when opts.DebugInfo &&
-// cgu.Debug != nil) with zero external toolchain dependencies.
+// EmitIR validates cgu via cgu.VerifyForRead() and mechanically emits
+// deterministic LLVM 22 textual IR (including DWARF debug metadata when
+// opts.DebugInfo && cgu.Debug != nil) with zero external toolchain
+// dependencies.
 func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 	return EmitIRWithCABIRegistry(cgu, opts, nil)
 }
 
-// EmitIRWithCABIRegistry validates cgu and emits LLVM IR using reg (or
+// EmitIRWithCABIRegistry validates cgu via VerifyForRead (taking the O(1)
+// frozen fast path when already frozen) and emits LLVM IR using reg (or
 // cabi.DefaultRegistry() when reg is nil) for C ABI classification and LLVM
 // calling-convention keyword resolution.
 func EmitIRWithCABIRegistry(cgu *lir.CGU, opts backend.Options, reg *cabi.Registry) (string, error) {
 	if cgu == nil {
 		return "", fmt.Errorf("llvm: nil CGU")
 	}
-	if err := cgu.Verify(); err != nil {
+	if _, err := cgu.VerifyForRead(); err != nil {
 		return "", fmt.Errorf("llvm: CGU verification failed: %w", err)
 	}
 	rt, err := resolveTarget(opts.Target, cgu.AddrSize)

@@ -41,7 +41,7 @@ type Options struct {
 
 // Run inserts cooperative preemption polls at eligible loop headers in work.
 // Functions in runtime/runtime-imported packages, //go:nosplit /
-// //go:nowritebarrier* / //go:systemstack / //llgo:interrupt functions,
+// //go:nowritebarrier* / //go:systemstack functions,
 // and unreachable functions are strictly untouched. Functions whose loops can
 // run without coroutine suspension (stack-alloc pressure + finite non-spin
 // loops, or IPA/SpecFacts MaySuspend==false) receive FlagNonBlock STW+step

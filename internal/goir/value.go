@@ -176,7 +176,7 @@ func IsLocalSafepointValue(v Value) bool {
 		OpTypeAssert,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,
 		OpGoSpawn, OpDeferPush, OpDeferRun, OpPanic, OpRecover,
-		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend, OpPyCall:
+		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend:
 		return true
 	case OpMakeIface:
 		// Zero-sized concrete values (struct{}, [0]T, empty named structs) box
@@ -199,7 +199,7 @@ func IsLocalSafepointValue(v Value) bool {
 		return !v.HasFlag(FlagNonBlock)
 	case OpIntrinsic:
 		name := v.SymName()
-		return name == "print" || name == "println" || name == "llgo.syscall"
+		return name == "print" || name == "println" || name == "llgointernal.syscall"
 	default:
 		return false
 	}
@@ -364,7 +364,7 @@ func (v Value) LongString() string {
 	switch vd.op {
 	case OpParam, OpConstInt, OpConstFloat, OpFieldAddr, OpSelectN, OpCoroAllocFrame, OpCoroSuspend:
 		fmt.Fprintf(&sb, " [%d]", vd.auxInt)
-	case OpCall, OpIfaceCall, OpForeignCall, OpPyCall, OpGlobalAddr, OpFuncAddr, OpConstString, OpMakeClosure, OpDeferPush, OpGoSpawn, OpLLVMIntrinsic, OpIntrinsic:
+	case OpCall, OpIfaceCall, OpForeignCall, OpGlobalAddr, OpFuncAddr, OpConstString, OpMakeClosure, OpDeferPush, OpGoSpawn, OpLLVMIntrinsic, OpIntrinsic:
 		if v.fn.pkg.validSymID(vd.auxSym) {
 			fmt.Fprintf(&sb, " [%s]", v.SymName())
 		}

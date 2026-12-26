@@ -95,25 +95,26 @@ _start:
 1:
   j 1b
 `
+	const rv32BoardC = `unsigned int mmio_load32(volatile unsigned int *p) { return *p; }
+void mmio_store32(volatile unsigned int *p, unsigned int v) { *p = v; }
+void mmio_store8(volatile unsigned char *p, unsigned char v) { *p = v; }
+__attribute__((interrupt("machine"))) void Timer_IRQHandler(void) {
+  volatile unsigned int *reg = (volatile unsigned int *)0x8003F000u;
+  *reg = *reg + 1u;
+}
+`
 	const rv32Src = `package main
 
 import "unsafe"
 
-//go:linkname vload32 llgo.volatileLoadUint32
+//go:linkname vload32 C.mmio_load32
 func vload32(addr *uint32) uint32
 
-//go:linkname vstore32 llgo.volatileStoreUint32
+//go:linkname vstore32 C.mmio_store32
 func vstore32(addr *uint32, val uint32)
 
-//go:linkname vstore8 llgo.volatileStoreUint8
+//go:linkname vstore8 C.mmio_store8
 func vstore8(addr *uint8, val uint8)
-
-//go:linkname irqHandler C.Timer_IRQHandler
-//llgo:interrupt
-func irqHandler() {
-	v := vload32((*uint32)(unsafe.Pointer(uintptr(0x8003F000))))
-	vstore32((*uint32)(unsafe.Pointer(uintptr(0x8003F000))), v+1)
-}
 
 //go:linkname bmWrite C.llgo_baremetal_write
 func bmWrite(fd uintptr, p unsafe.Pointer, n int32) int32 {
@@ -218,6 +219,7 @@ func main() {
 	workDir := t.TempDir()
 	writeTestFile(t, workDir, "go.mod", "module example.com/rv32matrix\n\ngo 1.24\n")
 	writeTestFile(t, workDir, "main.go", rv32Src)
+	writeTestFile(t, workDir, "board.c", rv32BoardC)
 	ldPath := writeTestFile(t, workDir, "virt.ld", rv32LD)
 	writeTestFile(t, workDir, "start.S", rv32Start)
 
@@ -242,8 +244,7 @@ func main() {
 	assertNoHostOSLeaksInIR(t, "riscv32-none", mainArt.IR)
 	for _, want := range []string{
 		`target triple = "riscv32-unknown-none-elf"`,
-		`"interrupt"="machine"`,
-		"load volatile i32", "store volatile i32", "store volatile i8",
+		`@mmio_load32(`, `@mmio_store32(`, `@mmio_store8(`,
 	} {
 		if !strings.Contains(mainArt.IR, want) {
 			t.Fatalf("riscv32 IR missing %q", want)
@@ -402,6 +403,11 @@ semihost_exit:
 1:
   b 1b
 `
+	const cmBoardC = `void mmio_store8(volatile unsigned char *p, unsigned char v) { *p = v; }
+void Timer_IRQHandler(void) {
+  *(volatile unsigned char *)0x2000E000u = 1u;
+}
+`
 	cmGoSrc := func(useUART bool, tag string) string {
 		writeBody := `	for i := int32(0); i < n; i++ { semihostWriteC(*(*byte)(unsafe.Add(p, uintptr(i)))) }`
 		if useUART {
@@ -411,7 +417,7 @@ semihost_exit:
 
 import "unsafe"
 
-//go:linkname vstore8 llgo.volatileStoreUint8
+//go:linkname vstore8 C.mmio_store8
 func vstore8(addr *uint8, val uint8)
 
 //go:linkname semihostWriteC C.semihost_writec
@@ -429,10 +435,6 @@ func bmWrite(fd uintptr, p unsafe.Pointer, n int32) int32 {
 
 //go:linkname bmAbort C.llgo_baremetal_abort
 func bmAbort(code int32) { semihostExit(code) }
-
-//go:linkname timerIRQ C.Timer_IRQHandler
-//llgo:interrupt
-func timerIRQ() { vstore8((*uint8)(unsafe.Pointer(uintptr(0x2000E000))), 1) }
 
 type Calc interface{ Eval(int32) int32 }
 type Linear struct{ A, B int32 }
@@ -499,6 +501,7 @@ func main() {
 			workDir := t.TempDir()
 			writeTestFile(t, workDir, "go.mod", "module example.com/cmfw\n\ngo 1.24\n")
 			writeTestFile(t, workDir, "main.go", cmGoSrc(b.useUART, b.wantTag))
+			writeTestFile(t, workDir, "board.c", cmBoardC)
 			ldPath := writeTestFile(t, workDir, "board.ld", cmLD)
 			writeTestFile(t, workDir, "start.S", cmStart)
 
@@ -521,8 +524,8 @@ func main() {
 			}
 			mainArt := mainPkgArtifact(t, arts, "example.com/cmfw")
 			assertNoHostOSLeaksInIR(t, b.name, mainArt.IR)
-			if !strings.Contains(mainArt.IR, `"interrupt"="IRQ"`) {
-				t.Fatalf("%s IR missing Cortex-M interrupt attr", b.name)
+			if !strings.Contains(mainArt.IR, `@llgo_baremetal_write(`) {
+				t.Fatalf("%s IR missing baremetal write hook", b.name)
 			}
 
 			if !canObj || lldPath == "" || qemuArm == "" {
@@ -573,19 +576,21 @@ func TestE2E_EmbeddedWasmMatrix_ESP32C3(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/esp32c3fw\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "linux_leak.go", "//go:build linux\n\npackage main\n\nfunc init() { println(\"LEAKED_LINUX_FILE\") }\n")
+	writeTestFile(t, modDir, "board.c", `unsigned int mmio_load32(volatile unsigned int *p) { return *p; }
+void mmio_store32(volatile unsigned int *p, unsigned int v) { *p = v; }
+__attribute__((interrupt("machine"))) void ESP32C3_IRQHandler(void) {
+  *(volatile unsigned int *)0x60004004u = 1u;
+}
+`)
 	writeTestFile(t, modDir, "main.go", `package main
 
 import "unsafe"
 
-//go:linkname vstore32 llgo.volatileStoreUint32
+//go:linkname vstore32 C.mmio_store32
 func vstore32(addr *uint32, val uint32)
 
-//go:linkname vload32 llgo.volatileLoadUint32
+//go:linkname vload32 C.mmio_load32
 func vload32(addr *uint32) uint32
-
-//go:linkname espISR C.ESP32C3_IRQHandler
-//llgo:interrupt
-func espISR() { vstore32((*uint32)(unsafe.Pointer(uintptr(0x60004004))), 1) }
 
 func main() {
 	buf := make([]uint32, 4)
@@ -630,8 +635,8 @@ func main() {
 	if strings.Contains(mainArt.IR, "LEAKED_LINUX_FILE") {
 		t.Fatal("esp32c3 selected //go:build linux file via legacy board build-tags")
 	}
-	if !strings.Contains(mainArt.IR, `target triple = "riscv32-esp-elf"`) || !strings.Contains(mainArt.IR, `"interrupt"="machine"`) {
-		t.Fatalf("esp32c3 IR missing triple or interrupt attr")
+	if !strings.Contains(mainArt.IR, `target triple = "riscv32-esp-elf"`) || !strings.Contains(mainArt.IR, `@mmio_store32(`) {
+		t.Fatalf("esp32c3 IR missing triple or mmio helper")
 	}
 
 	if canObj {
@@ -653,9 +658,6 @@ func main() {
 				if strings.Contains(disStr, forbid) {
 					t.Fatalf("esp32c3 RV32IMC (-a) emitted disallowed atomic %q:\n%s", forbid, disStr)
 				}
-			}
-			if !strings.Contains(disStr, "mret") {
-				t.Fatalf("esp32c3 interrupt handler missing mret:\n%s", disStr)
 			}
 		}
 	}

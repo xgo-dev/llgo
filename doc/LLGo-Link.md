@@ -28,7 +28,7 @@ LLGo meets these needs by giving the linkname a `<callconv>.<name>` form instead
 
 For `//go:linkname <GoName> <target>`, read the declaration in two steps.
 
-1. **The prefix picks the ABI.** No prefix or `pkgPath.` means the Go ABI. `C.` means the C ABI (`cdecl`). `stdcall.` means the `stdcall` ABI. `py.`, `llgo.` and `llvm.` are special and have their own sections.
+1. **The prefix picks the ABI.** No prefix or `pkgPath.` means the Go ABI. `C.` means the C ABI (`cdecl`). `stdcall.` means the `stdcall` ABI. `llgo.` and `llvm.` are special and have their own sections.
 2. **The body (or, for variables, the prefix) picks the role.** A function with a body defines the symbol. A prototype references a symbol defined elsewhere. Variables are covered in their own section.
 
 ### Functions
@@ -87,35 +87,25 @@ func MessageBeep(typ uint32) int32
 
 `stdcall.` is available on Windows targets only. On any other target, a `stdcall.` linkname is rejected with a compile error, whether it is on a function or a variable and whether or not it has a body.
 
-### `py.<name>`: Python functions
+### `llgo.<name>`: compiler variable builtins
 
-`py.` is not a general calling convention, so the body/prototype table does not apply to it. It binds a Go prototype to a function inside a Python module. The module is declared once per package through the `LLGoPackage` constant, and each function is then bound by its name inside that module:
-
-```go
-const LLGoPackage = "py.math"   // moduleName = "math"
-
-//go:linkname Sqrt py.sqrt
-func Sqrt(x *Object) *Object
-```
-
-Here `math` is the Python module name, and `sqrt` is the function's name within it.
-
-`py.` is reference-only. A function with a `py.` linkname cannot have a body; it is rejected with a compile error, since Go declarations do not define Python module attributes.
-
-### `llgo.<name>`: compiler instructions
-
-`llgo.` is also outside the body/prototype table. Some declarations look like functions in Go source but are expanded by the compiler. The linkname `llgo.<name>` marks them. The canonical example is in package `c`:
+`llgo.` is outside the function body/prototype table. Public `llgo.*` targets
+are compile-time source-location variable builtins (`llgo.file` and `llgo.line`):
 
 ```go
-//go:linkname Str llgo.cstr
-func Str(string) *Char
+//go:linkname SRC_FILE llgo.file
+var SRC_FILE *Char
+
+//go:linkname SRC_LINE llgo.line
+var SRC_LINE Int
 ```
 
-`c.Str` is **not** a call to a function. It defines a C-style string constant. For example, `c.Str("Hello")` yields a constant `*c.Char` pointing at a 6-byte, `\0`-terminated string.
-
-`llgo.<name>` marks a compiler operation. With `//llgo:link`, keep a Go body,
-which LLGo ignores. With `//go:linkname`, a prototype is sufficient. The prefix
-is not allowed on variables.
+Each reference to `SRC_FILE` evaluates to a NUL-terminated C string pointer for
+the reference site's source file (honoring `//line` and `-trimpath`), and each
+reference to `SRC_LINE` evaluates to the reference site's 1-based line number.
+Neither variable allocates global storage, and neither may be assigned to or
+have its address taken. Python interop uses the CPython C API via `C.*`
+bindings (`py.*` link targets are retired and rejected with `LLGO0106`).
 
 ### `llvm.<name>`: checked LLVM intrinsics
 
@@ -331,10 +321,8 @@ allows the body to supply an implementation for builds with the Go compiler.
 | Go symbol | `//go:linkname` | `<name>` or `<pkgPath>.<name>` | Defines a Go symbol (Go ABI) | References the Go symbol |
 | C / C++ function | `//go:linkname` | `C.<manglingName>` | Exports a C entry, with thread/GC boundary handling | References an external C function |
 | stdcall function | `//go:linkname` | `stdcall.<manglingName>` | Exports a stdcall entry, same boundary handling (Windows only) | References an external stdcall function (Windows only) |
-| Python function | `//go:linkname` | `py.<name>` | Rejected | References a Python module function; needs `const LLGoPackage = "py.<moduleName>"` |
-| Compiler instruction | `//go:linkname` | `llgo.<name>` | — | Expanded by the compiler (e.g. `llgo.cstr`) |
 | LLVM intrinsic | `//go:linkname` | `llvm.<name>` | — | Checked and expanded into an LLVM intrinsic call |
-| External symbol / compiler operation | `//llgo:link` | `C.<name>` / `llgo.<name>` / `llvm.<name>` | Required Go body, ignored by LLGo | Use `//go:linkname` for a bodyless declaration |
+| External symbol / compiler operation | `//llgo:link` | `C.<name>` / `llgo.<name>` / `llvm.<name>` | Required Go body (for functions), ignored by LLGo | Use `//go:linkname` for a bodyless declaration |
 | Method | `//llgo:link` | `<callconv>.<name>` | Placeholder body, ignored | (not applicable; a method always needs a placeholder body) |
 
 On non-Windows targets, every `stdcall.` linkname (function or variable, with or without a body) is rejected with a compile error.
@@ -346,7 +334,7 @@ On non-Windows targets, every `stdcall.` linkname (function or variable, with or
 | Non-function type, extern | `C.<name>` or `stdcall.<name>` | External storage; no Go initializer allowed; repeated bindings share the storage |
 | Function pointer, extern | `C.<name>` or `stdcall.<name>` | External storage holding a native function pointer; the prefix selects the calling convention; no Go initializer allowed |
 | Go variable, any type | none, `<name>` or `<pkgPath>.<name>` | Go definition with gc semantics: zero-initialized storage merged by symbol; function-typed variables hold Go closures |
-| Any variable | `llgo.<name>` | Not allowed |
+| Source-location builtin | `llgo.file` or `llgo.line` | Read-only compile-time builtin expanded at each reference site (zero storage; no initializer, assignment, or `&`) |
 
 ## Compatibility
 

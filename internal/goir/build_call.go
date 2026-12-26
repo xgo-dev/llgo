@@ -375,9 +375,6 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 					fb := fl.b.pkg.NewFuncBuilder(sym, declSig)
 					fl.b.pkg.AddFunc(fb)
 				}
-			case directive.LinkOriginPy:
-				res, _ = fl.emitMemTuple(OpPyCall, 0, fl.b.internSym(ls.TargetSym), 0, 0, resTIDs, pos, args...)
-				return res
 			case directive.LinkOriginLLVM:
 				name := ls.TargetSym
 				if ls.LLVMIntrinsic != nil && ls.LLVMIntrinsic.FullName != "" {

@@ -314,7 +314,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := !build.EffectiveOmitDWARF(spec, cfg.Mode, false, cfg.DebugInfo, ldSpec)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v6")
+	writeLenStr(h, "llgo-codegen-cfg-v7")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -332,6 +332,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 		byte(cfg.Mode),
 		byte(cfg.PCLNMode),
 		boolByte(effDbg),
+		boolByte(cfg.TrimPath),
 		boolByte(cfg.Race),
 		boolByte(cfg.ASan),
 		boolByte(spec.IsBareMetal()),

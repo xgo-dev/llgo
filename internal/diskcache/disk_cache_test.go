@@ -456,6 +456,59 @@ func TestDiskCacheRecoversWhenTmpOrShardDirsRemoved(t *testing.T) {
 	}
 }
 
+func TestDiskCacheAlias(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	dc, err := OpenDiskCache(dir, DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+
+	k1 := sha256.Sum256([]byte("alias-src-key"))
+	k2 := sha256.Sum256([]byte("alias-dst-key"))
+	payload := []byte("shared-object-bytes")
+
+	ref1, err := dc.PutBytes(k1, payload)
+	if err != nil {
+		t.Fatalf("PutBytes(k1): %v", err)
+	}
+	aliased, err := dc.Alias(k2, ref1)
+	if err != nil {
+		t.Fatalf("Alias(k2): %v", err)
+	}
+	if aliased != ref1 {
+		t.Fatalf("Alias ref = %+v, want %+v", aliased, ref1)
+	}
+	got, hit, err := dc.Get(k2)
+	if err != nil || !hit || got != ref1 {
+		t.Fatalf("Get(k2) = (%+v, %v, %v), want (%+v, true, nil)", got, hit, err, ref1)
+	}
+
+	// Alias must reject missing or size-mismatched payloads.
+	if _, err := dc.Alias(k2, ArtifactRef{Digest: sha256.Sum256([]byte("missing")), Size: 10}); err == nil {
+		t.Fatal("Alias accepted missing payload")
+	}
+	if _, err := dc.Alias(k2, ArtifactRef{Digest: ref1.Digest, Size: ref1.Size + 1}); err == nil {
+		t.Fatal("Alias accepted size-mismatched payload")
+	}
+
+	// Verify mode enforces determinism on Alias as well.
+	dcVerify, err := OpenDiskCache(dir, DiskCacheOptions{Verify: true})
+	if err != nil {
+		t.Fatalf("OpenDiskCache(verify): %v", err)
+	}
+	k3 := sha256.Sum256([]byte("alias-other-payload"))
+	refOther, err := dc.PutBytes(k3, []byte("different-object-bytes"))
+	if err != nil {
+		t.Fatalf("PutBytes(k3): %v", err)
+	}
+	if _, err := dcVerify.Alias(k2, ref1); err != nil {
+		t.Fatalf("Alias verify matching digest failed: %v", err)
+	}
+	if _, err := dcVerify.Alias(k2, refOther); !errors.Is(err, ErrCacheVerifyMismatch) {
+		t.Fatalf("Alias verify mismatch err = %v, want ErrCacheVerifyMismatch", err)
+	}
+}
+
 func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 	t.Run("missing_user_cache_dir_returns_error", func(t *testing.T) {
 		t.Setenv("HOME", "")

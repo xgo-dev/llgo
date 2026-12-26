@@ -294,7 +294,7 @@ func isStripMineSafeOp(v goir.Value) bool {
 	}
 	switch v.Op() {
 	case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
-		goir.OpForeignCall, goir.OpPyCall,
+		goir.OpForeignCall,
 		goir.OpAtomic, goir.OpIntrinsic, goir.OpLLVMIntrinsic,
 		goir.OpMapLookup, goir.OpMemCopy, goir.OpMemZero, goir.OpSliceCopy:
 		return false

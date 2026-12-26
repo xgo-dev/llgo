@@ -43,9 +43,6 @@ func (fl *funcLowerer) resolveCCallSite(v goir.Value) (isC, isIndirect bool, raw
 		}
 		return true, false, sym, cc, variadic, nFixed
 
-	case goir.OpPyCall:
-		return true, false, v.SymName(), directive.CallConvCdecl, false, v.NumArgs()
-
 	case goir.OpCall:
 		if callee := fl.pl.pkg.Func(v.SymName()); callee.Valid() && !callee.IsDefined() && callee.Sig().IsNativeFunc() {
 			return true, false, v.SymName(), callee.Sig().CallConv(), callee.Sig().IsVariadic(), callee.Sig().NumParams()
@@ -78,8 +75,8 @@ func (fl *funcLowerer) promoteVariadicCArg(goT goir.Type, lirVal ssa.ValueID) ss
 	}
 }
 
-// lowerCCall lowers a direct or indirect C/foreign call (OpForeignCall,
-// OpPyCall, or native CallConv OpCall / OpCallIndirect) into clean,
+// lowerCCall lowers a direct or indirect C/foreign call (OpForeignCall or
+// native CallConv OpCall / OpCallIndirect) into clean,
 // backend-agnostic LIR with logical CallConv (CCC / CCStdcall), leaving all
 // target-specific struct coercion, HFA, sret/byval, and signext/zeroext
 // classification to Stage 7 (internal/backend/llvm/cabi):

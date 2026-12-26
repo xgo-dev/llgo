@@ -16,7 +16,7 @@ import (
 // loop), while still allowing loop-free //go:nosplit helpers to inline.
 func TestPreemptInlinePreservesNoSplitAndBytealgSuppression(t *testing.T) {
 	// Cross-package suppressed callee: internal/bytealg.TinyScan (small loop).
-	bytealgPkg := buildPureLoopPkg("internal/bytealg", "TinyScan", goir.PolicyNoLoopPreempt, "")
+	bytealgPkg := buildPureLoopPkg("internal/bytealg", "TinyScan", goir.PolicyNoLoopPreempt)
 	bytealgSum := goir.ComputeSummary(bytealgPkg)
 	if fs, ok := bytealgSum.Func("internal/bytealg.TinyScan"); !ok || !fs.SuppressLoopPreempt || !fs.InlineCandidate {
 		t.Fatalf("expected internal/bytealg.TinyScan to be a suppressed InlineCandidate, got ok=%v fs=%+v", ok, fs)

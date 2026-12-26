@@ -18,6 +18,7 @@ type staticInitEncoder struct {
 	needZerobs          bool
 	u8TID               TypeID
 	hasU8TID            bool
+	pendingCstr         map[string]string
 	funcValSigs         map[string]TypeID
 	pendingFuncLits     []pendingStaticFuncLit
 	pendingMethodThunks []pendingStaticMethodThunk
@@ -36,6 +37,9 @@ func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Typ
 	}
 	b.staticInitCount = enc.nextSeq
 	b.staticFuncCount = enc.nextFuncSeq
+	for cstr, sym := range enc.pendingCstr {
+		b.staticCstrSyms[cstr] = sym
+	}
 	if len(enc.pendingFuncLits) > 0 {
 		b.staticFuncLits = append(b.staticFuncLits, enc.pendingFuncLits...)
 	}
@@ -141,6 +145,10 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 
 	if data, relocs, ok := e.encodeAddrOrFunc(expr, t); ok {
 		return data, relocs, true
+	}
+
+	if _, op := e.lookupVarBuiltin(expr); op != 0 {
+		return e.encodeVarBuiltin(op, expr.Pos(), t)
 	}
 
 	// Slice type conversions: []T(nil), []byte("..."), and []byte("").
@@ -356,6 +364,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 	}
 
+	if _, op := e.lookupVarBuiltin(inner); op != 0 {
+		return e.encodeVarBuiltin(op, inner.Pos(), t)
+	}
+
 	// Go function value (package func, method expression, generic inst, zero-capture FuncLit).
 	if k == TypeFunc && !t.IsNativeFunc() {
 		return e.encodeGoFuncVal(inner, t)
@@ -419,9 +431,9 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 }
 
 // encodeComposite folds pure-constant array, slice, and struct composite
-// literals (including empty []T{}, nested static slices, strings,
-// &CompositeLit tables, and embedded interrupt vector tables) directly into
-// static global byte payloads and relocations.
+// literals (including empty []T{}, nested static slices, strings, and
+// &CompositeLit tables) directly into static global byte payloads and
+// relocations.
 func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	if cl == nil {
 		return nil, nil, false

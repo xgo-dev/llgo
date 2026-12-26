@@ -6,148 +6,90 @@ import (
 	"testing"
 )
 
-func TestEmbeddedDirectivesAndVolatileBuiltins(t *testing.T) {
-	src := `package firmware
+func TestInternalWeakAndRemovedEmbeddedDirectives(t *testing.T) {
+	src := `package runtime
 
-import "unsafe"
+//llgointernal:weak
+var heapStart byte
 
-//llgo:section .isr_vector
-var vectors [4]uintptr
-
-//llgo:weak
-//llgo:section .ramfuncs
+//llgointernal:weak
 func DefaultHandler() {}
 
-//llgo:interrupt
-func SysTickHandler() {}
-
-//llgo:interrupt machine
-func MachineTimerISR() {}
-
-//llgo:volatile
-var uartDR uint32
-
-//llgo:volatile
-func writeMMIO(p *uint32, v uint32) { *p = v }
-
-//go:linkname load32 llgo.volatileLoadUint32
-func load32(p *uint32) uint32
-
-//go:linkname store32 llgo.volatileStoreUint32
-func store32(p *uint32, v uint32)
-
-//go:linkname load8 llgo.volatileLoadUint8
-func load8(p *uint8) uint8
-
-//go:linkname store8 llgo.volatileStoreUint8
-func store8(p *uint8, v uint8)
-
-//go:linkname load16 llgo.volatileLoadUint16
-func load16(p *uint16) uint16
-
-//go:linkname store16 llgo.volatileStoreUint16
-func store16(p *uint16, v uint16)
-
-//go:linkname load64 llgo.volatileLoadUint64
-func load64(p *uint64) uint64
-
-//go:linkname store64 llgo.volatileStoreUint64
-func store64(p *uint64, v uint64)
-
-var _ = unsafe.Sizeof(uartDR)
+//go:linkname rawSys llgointernal.syscall
+func rawSys(uintptr) uintptr
 `
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "firmware.go", src, parser.ParseComments)
-	if err != nil {
-		t.Fatalf("ParseFile: %v", err)
-	}
-	fd := ParseFile(fset, file, "none", "arm", ScopeUser)
-	if ds := fd.Diagnostics(); len(ds) != 0 {
-		t.Fatalf("unexpected diagnostics: %v", ds)
-	}
-
-	var sawSecVar, sawSecFunc, sawWeak, sawIntDef, sawIntMach, sawVolVar, sawVolFunc bool
-	var sawLoad32, sawStore32, sawLoad8, sawStore8, sawLoad16, sawStore16, sawLoad64, sawStore64 bool
-	for _, d := range fd.All() {
-		switch d.Kind {
-		case KindLLGoSection:
-			if d.LocalName == "vectors" && d.Section == ".isr_vector" {
-				sawSecVar = true
-			}
-			if d.LocalName == "DefaultHandler" && d.Section == ".ramfuncs" {
-				sawSecFunc = true
-			}
-		case KindLLGoWeak:
-			if d.LocalName == "DefaultHandler" {
-				sawWeak = true
-			}
-		case KindLLGoInterrupt:
-			if d.LocalName == "SysTickHandler" && d.Interrupt == "default" {
-				sawIntDef = true
-			}
-			if d.LocalName == "MachineTimerISR" && d.Interrupt == "machine" {
-				sawIntMach = true
-			}
-		case KindLLGoVolatile:
-			if d.LocalName == "uartDR" {
-				sawVolVar = true
-			}
-			if d.LocalName == "writeMMIO" {
-				sawVolFunc = true
-			}
-		case KindGoLinkname:
-			switch d.Builtin {
-			case BuiltinVolatileLoadUint32:
-				sawLoad32 = true
-			case BuiltinVolatileStoreUint32:
-				sawStore32 = true
-			case BuiltinVolatileLoadUint8:
-				sawLoad8 = true
-			case BuiltinVolatileStoreUint8:
-				sawStore8 = true
-			case BuiltinVolatileLoadUint16:
-				sawLoad16 = true
-			case BuiltinVolatileStoreUint16:
-				sawStore16 = true
-			case BuiltinVolatileLoadUint64:
-				sawLoad64 = true
-			case BuiltinVolatileStoreUint64:
-				sawStore64 = true
+	for _, scope := range []PackageScope{ScopeRuntime, ScopeStdPatch} {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "rt.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("ParseFile: %v", err)
+		}
+		fd := ParseFile(fset, file, "none", "arm", scope)
+		if ds := fd.Diagnostics(); len(ds) != 0 {
+			t.Fatalf("scope %v: unexpected diagnostics: %v", scope, ds)
+		}
+		var sawWeakVar, sawWeakFunc, sawSyscall bool
+		for _, d := range fd.All() {
+			switch d.Kind {
+			case KindLLGoInternalWeak:
+				if d.LocalName == "heapStart" {
+					sawWeakVar = true
+				}
+				if d.LocalName == "DefaultHandler" {
+					sawWeakFunc = true
+				}
+			case KindGoLinkname:
+				if d.Builtin == BuiltinSyscall {
+					sawSyscall = true
+				}
 			}
 		}
+		if !sawWeakVar || !sawWeakFunc || !sawSyscall {
+			t.Fatalf("scope %v: missing internal bindings: weakVar=%v weakFunc=%v syscall=%v",
+				scope, sawWeakVar, sawWeakFunc, sawSyscall)
+		}
 	}
-	if !sawSecVar || !sawSecFunc || !sawWeak || !sawIntDef || !sawIntMach || !sawVolVar || !sawVolFunc {
-		t.Fatalf("missing embedded directive bindings: secVar=%v secFunc=%v weak=%v intDef=%v intMach=%v volVar=%v volFunc=%v",
-			sawSecVar, sawSecFunc, sawWeak, sawIntDef, sawIntMach, sawVolVar, sawVolFunc)
-	}
-	if !sawLoad32 || !sawStore32 || !sawLoad8 || !sawStore8 || !sawLoad16 || !sawStore16 || !sawLoad64 || !sawStore64 {
-		t.Fatalf("missing volatile builtin bindings")
-	}
-}
 
-func TestEmbeddedDirectiveValidationRejections(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
+	negCases := []struct {
+		name  string
+		scope PackageScope
+		src   string
+		code  string
 	}{
-		{"empty_section", "package p\n//llgo:section\nfunc f() {}\n"},
-		{"bad_interrupt_mode", "package p\n//llgo:interrupt bogus\nfunc f() {}\n"},
-		{"interrupt_on_method", "package p\ntype T struct{}\n//llgo:interrupt\nfunc (T) f() {}\n"},
-		{"weak_with_arg", "package p\n//llgo:weak extra\nfunc f() {}\n"},
-		{"volatile_with_arg", "package p\n//llgo:volatile extra\nvar x int\n"},
-		{"internal_section_disjoint", "package p\n//llgointernal:section .foo\nfunc f() {}\n"},
-		{"internal_volatile_builtin_disjoint", "package p\n//go:linkname ld llgointernal.volatileLoadUint32\nfunc ld(*uint32) uint32\n"},
+		{"weak_user_scope", ScopeUser, "package p\n//llgointernal:weak\nfunc f() {}\n", "LLGO0103"},
+		{"llgo_weak_user_scope", ScopeUser, "package p\n//llgo:weak\nfunc f() {}\n", "LLGO0103"},
+		{"llgo_weak_runtime_disjoint", ScopeRuntime, "package p\n//llgo:weak\nfunc f() {}\n", "LLGO0104"},
+		{"weak_with_arg", ScopeRuntime, "package p\n//llgointernal:weak extra\nfunc f() {}\n", "LLGO0101"},
+		{"weak_on_multi_var", ScopeRuntime, "package p\n//llgointernal:weak\nvar a, b int\n", "LLGO0102"},
+		{"weak_on_type", ScopeRuntime, "package p\n//llgointernal:weak\ntype T int\n", "LLGO0102"},
+		{"removed_asm", ScopeRuntime, "package p\n//go:linkname a llgo.asm\nfunc a(string)\n", "LLGO0106"},
+		{"removed_volatile_load", ScopeRuntime, "package p\n//go:linkname ld llgo.volatileLoadUint32\nfunc ld(*uint32) uint32\n", "LLGO0106"},
+		{"removed_volatile_store", ScopeRuntime, "package p\n//go:linkname st llgo.volatileStoreUint32\nfunc st(*uint32, uint32)\n", "LLGO0106"},
+		{"removed_section", ScopeRuntime, "package p\n//llgo:section .foo\nfunc f() {}\n", "LLGO0105"},
+		{"removed_align", ScopeRuntime, "package p\n//llgo:align 64\nvar x uint32\n", "LLGO0105"},
+		{"removed_interrupt", ScopeRuntime, "package p\n//llgo:interrupt machine\nfunc f() {}\n", "LLGO0105"},
+		{"removed_volatile", ScopeRuntime, "package p\n//llgo:volatile\nvar x uint32\n", "LLGO0105"},
 	}
-	for _, tc := range cases {
+	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
 			file, err := parser.ParseFile(fset, "bad.go", tc.src, parser.ParseComments)
 			if err != nil {
 				t.Fatalf("ParseFile: %v", err)
 			}
-			fd := ParseFile(fset, file, "none", "arm", ScopeRuntime)
-			if len(fd.Diagnostics()) == 0 {
-				t.Fatalf("expected diagnostic for %s, got none", tc.name)
+			fd := ParseFile(fset, file, "none", "arm", tc.scope)
+			found := false
+			for _, d := range fd.Diagnostics() {
+				if d.Code == tc.code {
+					if tc.code == "LLGO0105" && d.FixHint == "" {
+						t.Fatalf("%s: expected actionable FixHint on %s diagnostic: %v", tc.name, tc.code, d)
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected diagnostic %s, got %v", tc.name, tc.code, fd.Diagnostics())
 			}
 		})
 	}

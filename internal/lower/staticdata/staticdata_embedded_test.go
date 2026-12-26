@@ -37,12 +37,11 @@ func TestStaticdataEmbeddedExternWeakDisableTLSAndRelocs(t *testing.T) {
 		TypeID:  u32T,
 		Storage: types.StorageTLS,
 	})
-	// 4. Flash vector table with static relocations and custom section.
+	// 4. Constant pointer table with static relocations.
 	vecG := goir.Global{
-		Sym:     "example.com/emb.vectors",
-		TypeID:  vecT,
-		Section: ".isr_vector",
-		Const:   true,
+		Sym:    "example.com/emb.vectors",
+		TypeID: vecT,
+		Const:  true,
 	}
 	vecG.SetData(make([]byte, 8))
 	vecG.SetRelocs([]goir.GlobalReloc{
@@ -50,11 +49,11 @@ func TestStaticdataEmbeddedExternWeakDisableTLSAndRelocs(t *testing.T) {
 		{Offset: 4, Sym: "Reset_Handler"},
 	})
 	pkg.AddGlobal(vecG)
-	// 5. Weak string and weak slice globals with section.
-	ws := goir.Global{Sym: "example.com/emb.weakStr", TypeID: strT, Weak: true, Section: ".rodata.w"}
+	// 5. Weak string and weak slice globals (from //llgointernal:weak).
+	ws := goir.Global{Sym: "example.com/emb.weakStr", TypeID: strT, Weak: true}
 	ws.SetData([]byte("ok"))
 	pkg.AddGlobal(ws)
-	wsl := goir.Global{Sym: "example.com/emb.weakSlice", TypeID: sliceT, Weak: true, Section: ".data.w"}
+	wsl := goir.Global{Sym: "example.com/emb.weakSlice", TypeID: sliceT, Weak: true}
 	wsl.SetData([]byte{1, 2})
 	pkg.AddGlobal(wsl)
 	pkg.Freeze()
@@ -83,7 +82,7 @@ func TestStaticdataEmbeddedExternWeakDisableTLSAndRelocs(t *testing.T) {
 		t.Fatalf("tlsSlot with DisableTLS = %+v, want TLSNone", tlsG)
 	}
 	vec := findGlobal(cgu, "example.com/emb.vectors")
-	if vec == nil || vec.Section != ".isr_vector" || vec.Vis != lir.VisDefault || len(vec.Relocs) != 2 {
+	if vec == nil || !vec.Const || len(vec.Relocs) != 2 {
 		t.Fatalf("vectors = %+v", vec)
 	}
 	if g := findGlobal(cgu, "example.com/emb.weakStr"); g == nil || g.Linkage != lir.LinkWeak || g.Vis != lir.VisDefault {

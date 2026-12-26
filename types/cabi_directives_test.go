@@ -7,7 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-func TestExtendedCABIAndLayoutDirectives(t *testing.T) {
+func TestExtendedCABIDirectives(t *testing.T) {
 	win32Spec, err := target.Resolve("windows", "386", "")
 	if err != nil {
 		t.Fatalf("resolve windows/386: %v", err)
@@ -21,21 +21,16 @@ func TestExtendedCABIAndLayoutDirectives(t *testing.T) {
 		t.Fatalf("resolve linux/amd64: %v", err)
 	}
 
-	t.Run("ExportWithStdcallAndSectionAlign", func(t *testing.T) {
+	t.Run("ExportWithStdcall", func(t *testing.T) {
 		src := `package winexp
 
 //export WinAdd
 //llgo:stdcall
-//llgo:section .win_exports
 func WinAdd(a, b int32) int32 { return a + b }
 
 //go:linkname WinSub stdcall.WinSub
 //llgo:stdcall
 func WinSub(a, b int32) int32 { return a - b }
-
-//llgo:section .my_bss
-//llgo:align 32
-var AlignedBuf [32]byte
 `
 		for _, spec := range []*target.Spec{win32Spec, win64Spec} {
 			pkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/winexp", map[string]string{"a.go": src})
@@ -50,9 +45,6 @@ var AlignedBuf [32]byte
 			if !ok || ls.Origin != directive.LinkOriginStdcall || !ls.IsExport || ls.TargetSym != "WinAdd" {
 				t.Fatalf("%s/%s WinAdd LinkSpec = %+v ok=%v", spec.GOOS, spec.GOARCH, ls, ok)
 			}
-			if winAdd.Section() != ".win_exports" {
-				t.Fatalf("WinAdd.Section() = %q, want .win_exports", winAdd.Section())
-			}
 
 			winSub := pkg.Lookup("WinSub")
 			if winSub == nil {
@@ -61,11 +53,6 @@ var AlignedBuf [32]byte
 			ls2, ok := winSub.LinkSpec()
 			if !ok || ls2.Origin != directive.LinkOriginStdcall || !ls2.IsExport || ls2.TargetSym != "WinSub" {
 				t.Fatalf("%s/%s WinSub LinkSpec = %+v ok=%v", spec.GOOS, spec.GOARCH, ls2, ok)
-			}
-
-			buf := pkg.Lookup("AlignedBuf")
-			if buf == nil || buf.Section() != ".my_bss" || buf.Align() != 32 {
-				t.Fatalf("AlignedBuf section=%q align=%d, want .my_bss / 32", buf.Section(), buf.Align())
 			}
 		}
 	})
@@ -134,18 +121,6 @@ func CAdd(a, b int32) int32 { return a + b }
 			spec:     win32Spec,
 			src:      "package p\n//export GenFn\n//llgo:stdcall\nfunc GenFn[T any](x T) T { return x }\n",
 			wantCode: "LLGO0201",
-		},
-		{
-			name:     "duplicate_section_on_func",
-			spec:     linuxSpec,
-			src:      "package p\n//llgo:section .a\n//llgo:section .b\nfunc F() {}\n",
-			wantCode: "LLGO0204",
-		},
-		{
-			name:     "duplicate_align_on_var",
-			spec:     linuxSpec,
-			src:      "package p\n//llgo:align 16\n//llgo:align 32\nvar X int32\n",
-			wantCode: "LLGO0204",
 		},
 	}
 

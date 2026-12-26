@@ -5,33 +5,33 @@ import (
 	"slices"
 )
 
-// filterShardDebug copies the source DebugInfo header (rewriting UnitName to
-// sc.ID), retains only subprograms belonging to shard sIdx, and compacts both
-// source-file and logical DebugType tables to entries reachable from this shard
-// so each shard's hash remains independent of unrelated functions/files.
+// filterShardDebugFromPlan copies the source DebugInfo header (rewriting UnitName
+// to sc.ID), retains the subprograms selected in entry.debugSubprogIdxs, and
+// compacts both source-file and logical DebugType tables to entries reachable
+// from this shard so each shard's hash remains independent of unrelated shards.
 //
 // Returns nil when no subprograms are retained (e.g. data-only #data shards) so
 // downstream backends do not emit an empty DWARF compile unit.
-func filterShardDebug(
+func filterShardDebugFromPlan(
 	srcCGU *CGU,
 	sc *CGU,
-	sIdx int,
-	funcToShard map[string]int,
-	replicatedFuncBySym map[string]*Func,
-	needHelper map[string]bool,
+	subprogIdxs []int,
 	tr *typeRemapper,
-) (*DebugInfo, error) {
+) *DebugInfo {
 	src := srcCGU.Debug
-	hasFunc := make(map[string]bool, len(sc.Funcs))
-	for _, f := range sc.Funcs {
-		hasFunc[f.Spec.Sym] = true
+	if len(subprogIdxs) == 0 {
+		// Clear any locations on decl-only funcs in data shards.
+		sc.SrcFiles = nil
+		sc.srcFileIndex = nil
+		sc.DebugTypes = nil
+		return nil
 	}
 
 	out := *src
 	out.UnitName = sc.ID
 	out.Files = nil
 	out.Types = nil
-	out.Subprograms = nil
+	out.Subprograms = make([]DebugSubprogram, 0, len(subprogIdxs))
 
 	fileMap := make(map[uint32]uint32)
 	mapFile := func(old uint32) uint32 {
@@ -88,25 +88,8 @@ func filterShardDebug(
 		return nid
 	}
 
-	for i := range src.Subprograms {
-		sp := &src.Subprograms[i]
-		owner, isOwnedDef := funcToShard[sp.Sym]
-		_, isReplicated := replicatedFuncBySym[sp.Sym]
-		if sp.IsDefined {
-			if isReplicated {
-				if !needHelper[sp.Sym] {
-					continue
-				}
-			} else if !isOwnedDef {
-				return nil, fmt.Errorf("defined debug subprogram %q has no owning shard", sp.Sym)
-			} else if owner != sIdx {
-				continue
-			}
-		} else {
-			if isOwnedDef || isReplicated || !hasFunc[sp.Sym] {
-				continue
-			}
-		}
+	for _, spIdx := range subprogIdxs {
+		sp := &src.Subprograms[spIdx]
 		cp := *sp
 		cp.Loc = mapLoc(sp.Loc)
 		cp.RetDebugType = mapDebugType(sp.RetDebugType)
@@ -128,13 +111,6 @@ func filterShardDebug(
 			}
 		}
 		out.Subprograms = append(out.Subprograms, cp)
-	}
-	if len(out.Subprograms) == 0 {
-		// Clear any locations on decl-only funcs in data shards.
-		sc.SrcFiles = nil
-		sc.srcFileIndex = nil
-		sc.DebugTypes = nil
-		return nil, nil
 	}
 
 	// Remap all Value.Loc, Block.termLoc, and Func.DebugMeta file/type indices
@@ -162,7 +138,46 @@ func filterShardDebug(
 
 	out.Files = slices.Clone(sc.SrcFiles)
 	out.Types = slices.Clone(sc.DebugTypes)
-	return &out, nil
+	return &out
+}
+
+// planShardDebugSubprograms determines which indices into srcCGU.Debug.Subprograms
+// belong to shard sIdx, matching filterShardDebug ownership semantics identically.
+func planShardDebugSubprograms(
+	srcCGU *CGU,
+	shardID string,
+	sIdx int,
+	funcToShard map[string]int,
+	repFuncIdxBySym map[string]int,
+	needHelper map[string]bool,
+	needDecl map[string]bool,
+) ([]int, error) {
+	if srcCGU.Debug == nil {
+		return nil, nil
+	}
+	var out []int
+	for i := range srcCGU.Debug.Subprograms {
+		sp := &srcCGU.Debug.Subprograms[i]
+		owner, isOwnedDef := funcToShard[sp.Sym]
+		_, isReplicated := repFuncIdxBySym[sp.Sym]
+		if sp.IsDefined {
+			if isReplicated {
+				if !needHelper[sp.Sym] {
+					continue
+				}
+			} else if !isOwnedDef {
+				return nil, fmt.Errorf("lir: shard %q debug plan failed: defined debug subprogram %q has no owning shard", shardID, sp.Sym)
+			} else if owner != sIdx {
+				continue
+			}
+		} else {
+			if isOwnedDef || isReplicated || !needDecl[sp.Sym] {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out, nil
 }
 
 // compactShardSrcFiles remaps Value.Loc / Block.termLoc FileIdx entries when

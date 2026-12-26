@@ -163,11 +163,17 @@ func parseLLGoDirective(
 		}
 		add(d)
 
-	case "section", "align", "interrupt", "weak", "volatile":
-		parseLLGoEmbeddedDirective(fset, pos, raw, name, args, att, isAttached, inBody, add, bag)
-
-	case "tls", "gls":
-		// Disjoint namespace rule: tls and gls belong exclusively to //llgointernal:*.
+	case "tls", "gls", "weak":
+		// Disjoint namespace rule: tls, gls, and weak belong exclusively to //llgointernal:*.
+		if !scope.AllowsInternal() {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0103",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  fmt.Sprintf("//llgo:%s is invalid: //llgointernal:%s is restricted to runtime and standard-library packages and is forbidden in user packages", name, name),
+			})
+			return
+		}
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0104",
 			Severity: diag.SeverityError,
@@ -186,6 +192,14 @@ func parseLLGoDirective(
 		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:env", "use `//llgo:cdecl` / `//llgo:stdcall` or standard Go build configuration", add, bag)
 	case "type":
 		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:type", "use `//llgo:cdecl` or `//llgo:stdcall` on standalone named function types (`type T func(...)`)", add, bag)
+	case "section":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:section", "place custom-section code or data in a sibling `.c`/`.S` file and bind via `//go:linkname`", add, bag)
+	case "align":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:align", "place custom-aligned data in a sibling `.c`/`.S` file or use struct padding", add, bag)
+	case "interrupt":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:interrupt", "define interrupt/vector entry points in a sibling `.c`/`.S` file and call exported Go handlers", add, bag)
+	case "volatile":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:volatile", "use `runtime/volatile` typed register accessors (`volatile.Register32`, etc.)", add, bag)
 
 	default:
 		bag.Add(diag.Diagnostic{
@@ -313,7 +327,35 @@ func parseLLGoInternalDirective(
 		}
 		add(d)
 
-	case "cdecl", "stdcall", "link", "nonblocking", "section", "align", "interrupt", "weak", "volatile":
+	case "weak":
+		d := Directive{
+			Kind:   KindLLGoInternalWeak,
+			prefix: PrefixLLGoInternal,
+			Pos:    pos,
+			Raw:    raw,
+		}
+		if !d.AllowedIn(scope) {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0103",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgointernal:weak is restricted to runtime and standard-library packages and is forbidden in user packages",
+			})
+		}
+		if len(args) != 0 {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//llgointernal:weak takes no arguments",
+			})
+			add(d)
+			return
+		}
+		attachFuncOrSingleVar(fset, pos, "//llgointernal:weak", att, isAttached, inBody, &d, bag)
+		add(d)
+
+	case "cdecl", "stdcall", "link", "nonblocking":
 		// Disjoint namespace rule: public directives must never use //llgointernal:*.
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0104",
@@ -431,18 +473,14 @@ func parseLinkTarget(
 		}
 
 	case strings.HasPrefix(target, "py."):
-		d.LinkOrigin = LinkOriginPy
+		d.LinkOrigin = LinkOriginGo
 		d.LinkTarget = target
-		rest := strings.TrimPrefix(target, "py.")
-		dot := strings.IndexByte(rest, '.')
-		if dot <= 0 || dot == len(rest)-1 || strings.Contains(rest, "..") {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0106",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("invalid Python link target %q: expected `py.<module>.<sym>`", target),
-			})
-		}
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0106",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, pos),
+			Message:  fmt.Sprintf("unsupported Python link target %q: call CPython C API via C.* bindings instead", target),
+		})
 
 	case strings.HasPrefix(target, "llvm."):
 		d.LinkOrigin = LinkOriginLLVM
@@ -465,20 +503,29 @@ func parseLinkTarget(
 		op := strings.TrimPrefix(target, "llgo.")
 		if builtin, ok := lookupPublicBuiltin(op); ok {
 			d.Builtin = builtin
-		} else if op == "funcAddr" || op == "funcPCABI0" {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0104",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("builtin %q belongs exclusively to the restricted `llgointernal.` namespace (disjoint from `llgo.`)", op),
-				FixHint:  fmt.Sprintf("use `llgointernal.%s` inside a runtime or standard-library package", op),
-			})
+		} else if _, isInternal := lookupInternalBuiltin(op); isInternal {
+			if !scope.AllowsInternal() {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0103",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  fmt.Sprintf("link target %q is invalid: `llgointernal.%s` is restricted to runtime and standard-library packages and is forbidden in user packages", target, op),
+				})
+			} else {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0104",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  fmt.Sprintf("builtin %q belongs exclusively to the restricted `llgointernal.` namespace (disjoint from `llgo.`)", op),
+					FixHint:  fmt.Sprintf("use `llgointernal.%s` inside a runtime or standard-library package", op),
+				})
+			}
 		} else {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0106",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("unknown public builtin link target %q (supported: llgo.asm, llgo.syscall, llgo.volatileLoad*, llgo.volatileStore*)", target),
+				Message:  fmt.Sprintf("unknown public builtin link target %q (supported: llgo.file, llgo.line)", target),
 			})
 		}
 
@@ -486,7 +533,17 @@ func parseLinkTarget(
 		d.LinkOrigin = LinkOriginLLGoInternal
 		d.LinkTarget = target
 		op := strings.TrimPrefix(target, "llgointernal.")
-		if _, isPublic := lookupPublicBuiltin(op); isPublic {
+		if !d.AllowedIn(scope) {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0103",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  fmt.Sprintf("internal link target %q is restricted to runtime and standard-library packages and is forbidden in user packages", target),
+			})
+		}
+		if builtin, ok := lookupInternalBuiltin(op); ok {
+			d.Builtin = builtin
+		} else if _, isPublic := lookupPublicBuiltin(op); isPublic {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0104",
 				Severity: diag.SeverityError,
@@ -495,26 +552,11 @@ func parseLinkTarget(
 				FixHint:  fmt.Sprintf("use `llgo.%s` instead", op),
 			})
 		} else {
-			switch op {
-			case "funcAddr":
-				d.Builtin = BuiltinFuncAddr
-			case "funcPCABI0":
-				d.Builtin = BuiltinFuncPCABI0
-			default:
-				bag.Add(diag.Diagnostic{
-					Code:     "LLGO0106",
-					Severity: diag.SeverityError,
-					Span:     spanFromPos(fset, pos),
-					Message:  fmt.Sprintf("unknown internal builtin link target %q (supported: llgointernal.funcAddr, llgointernal.funcPCABI0)", target),
-				})
-			}
-		}
-		if !d.AllowedIn(scope) {
 			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0103",
+				Code:     "LLGO0106",
 				Severity: diag.SeverityError,
 				Span:     spanFromPos(fset, pos),
-				Message:  fmt.Sprintf("internal link target %q is restricted to runtime and standard-library packages and is forbidden in user packages", target),
+				Message:  fmt.Sprintf("unknown internal builtin link target %q (supported: llgointernal.syscall)", target),
 			})
 		}
 

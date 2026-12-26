@@ -45,6 +45,10 @@ type BuildConfig struct {
 	// Optional provider for cross-package generic package sources (falling back
 	// to L1 ExportData generic bodies carried on tpkg).
 	GenericSourceProvider GenericSourceProvider
+
+	// Optional Go-style trimpath rules ("prefix=>replacement;prefix2=>replacement2")
+	// applied to recorded source paths (SrcLoc and llgo.file).
+	TrimPath string
 }
 
 const defaultInlineCostLimit int32 = 80
@@ -94,13 +98,10 @@ func BuildPackage(
 		symCache:           make(map[string]SymID),
 		funcDecls:          make(map[*gotypes.Func]*ast.FuncDecl),
 		funcPolicy:         make(map[*gotypes.Func]FuncPolicy),
-		funcSection:        make(map[*gotypes.Func]string),
-		funcInterrupt:      make(map[*gotypes.Func]string),
-		volatileSyms:       make(map[string]bool),
-		sectionRelocRoots:  make(map[string]bool),
 		varExprs:           make(map[*gotypes.Var]ast.Expr),
 		varEmbeds:          make(map[*gotypes.Var][]string),
 		staticInitVars:     make(map[*gotypes.Var]bool),
+		staticCstrSyms:     make(map[string]string),
 		funcSyms:           make(map[*gotypes.Func]string),
 		globalSyms:         make(map[*gotypes.Var]string),
 		instQueued:         make(map[string]bool),
@@ -118,6 +119,17 @@ func BuildPackage(
 		localSubstNamed:    make(map[localSubstKey]*gotypes.Named),
 		indexedLocalTypes:  make(map[*ast.BlockStmt]bool),
 		fileByTokFile:      make(map[*token.File]*ast.File, len(files)),
+		trimRules:          parseTrimPath(cfg.TrimPath),
+		trimmedFiles:       make(map[string]string, max(len(files), 4)),
+		varBuiltins:        tpkg.VarBuiltins(),
+	}
+	if len(b.varBuiltins) > 0 {
+		b.varBuiltinByName = make(map[varBuiltinKey]directive.BuiltinOp, len(b.varBuiltins))
+		for v, op := range b.varBuiltins {
+			if v != nil && v.Pkg() != nil {
+				b.varBuiltinByName[varBuiltinKey{pkgPath: v.Pkg().Path(), name: v.Name()}] = op
+			}
+		}
 	}
 	for _, f := range files {
 		if f != nil && f.Pos().IsValid() {
@@ -206,20 +218,17 @@ type pkgBuilder struct {
 	symCache map[string]SymID
 
 	// Package declaration index (built deterministically in file/decl order).
-	funcDecls         map[*gotypes.Func]*ast.FuncDecl
-	funcOrder         []*gotypes.Func
-	initDecls         []*ast.FuncDecl
-	initSyms          []string
-	funcPolicy        map[*gotypes.Func]FuncPolicy
-	funcSection       map[*gotypes.Func]string
-	funcInterrupt     map[*gotypes.Func]string
-	volatileSyms      map[string]bool
-	sectionRelocRoots map[string]bool
-	genericDecls      map[*gotypes.Func]*ast.FuncDecl
+	funcDecls    map[*gotypes.Func]*ast.FuncDecl
+	funcOrder    []*gotypes.Func
+	initDecls    []*ast.FuncDecl
+	initSyms     []string
+	funcPolicy   map[*gotypes.Func]FuncPolicy
+	genericDecls map[*gotypes.Func]*ast.FuncDecl
 
 	varExprs           map[*gotypes.Var]ast.Expr
 	varEmbeds          map[*gotypes.Var][]string
 	staticInitVars     map[*gotypes.Var]bool
+	staticCstrSyms     map[string]string
 	staticInitCount    int
 	staticFuncCount    int
 	staticFuncLits     []pendingStaticFuncLit
@@ -253,6 +262,12 @@ type pkgBuilder struct {
 	fileByTokFile     map[*token.File]*ast.File
 	selectCaseTID     TypeID
 	mapIterBufTID     TypeID
+
+	// Pre-parsed trimpath rules, normalized filename cache, and var-builtin index.
+	trimRules        []trimPathRule
+	trimmedFiles     map[string]string
+	varBuiltins      map[*gotypes.Var]directive.BuiltinOp
+	varBuiltinByName map[varBuiltinKey]directive.BuiltinOp
 
 	// Summary tracking collected during AST->GoIR lowering.
 	boxedConcrete      map[TypeID]gotypes.Type
@@ -492,15 +507,8 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyNonBlocking
 					case directive.KindGoExport, directive.KindGoWasmExport:
 						pol |= PolicyExported
-					case directive.KindLLGoSection:
-						b.funcSection[fn] = dr.Section
-					case directive.KindLLGoInterrupt:
-						b.funcInterrupt[fn] = dr.Interrupt
-						pol |= PolicyNoSplit | PolicyNoLoopPreempt | PolicyExported
-					case directive.KindLLGoWeak:
+					case directive.KindLLGoInternalWeak:
 						pol |= PolicyWeak
-					case directive.KindLLGoVolatile:
-						pol |= PolicyVolatile
 					}
 				}
 				if obj := b.tpkg.Object(fn); obj != nil {
@@ -513,20 +521,8 @@ func (b *pkgBuilder) indexDeclarations() {
 					if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
 						pol |= PolicyExported
 					}
-					if sec := obj.Section(); sec != "" && b.funcSection[fn] == "" {
-						b.funcSection[fn] = sec
-					}
-					if intr := obj.Interrupt(); intr != "" {
-						if b.funcInterrupt[fn] == "" {
-							b.funcInterrupt[fn] = intr
-						}
-						pol |= PolicyNoSplit | PolicyNoLoopPreempt | PolicyExported
-					}
 					if obj.IsWeak() {
 						pol |= PolicyWeak
-					}
-					if obj.IsVolatile() {
-						pol |= PolicyVolatile
 					}
 				}
 				if hasNoPreemptComment(d.Doc) {
@@ -662,23 +658,7 @@ func (b *pkgBuilder) globalSym(v *gotypes.Var) string {
 	if obj := b.lookupObject(v); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok && ls.TargetSym != "" {
 			b.globalSyms[v] = ls.TargetSym
-			if obj.IsVolatile() {
-				b.volatileSyms[ls.TargetSym] = true
-			}
 			return ls.TargetSym
-		}
-		if obj.IsVolatile() {
-			pkgPath := ""
-			if v.Pkg() != nil {
-				pkgPath = v.Pkg().Path()
-			}
-			sym := v.Name()
-			if pkgPath != "" {
-				sym = pkgPath + "." + v.Name()
-			}
-			b.volatileSyms[sym] = true
-			b.globalSyms[v] = sym
-			return sym
 		}
 	}
 	pkgPath := ""

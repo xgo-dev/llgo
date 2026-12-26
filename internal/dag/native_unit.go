@@ -69,6 +69,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	cm *cgoPkgMeta,
 	overlay map[string][]byte,
 	debugInfo bool,
+	trimPath bool,
 ) ([]ArtifactRef, error) {
 	if node == nil || node.IsStd() || node.Scope() != directive.ScopeUser {
 		return nil, nil
@@ -129,7 +130,10 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 		h := sha256.New()
 		writeLenStr(h, "llgo-native-unit-v4")
 		writeLenStr(h, clangPath)
-		h.Write([]byte{boolByte(debugInfo)})
+		h.Write([]byte{boolByte(debugInfo), boolByte(trimPath)})
+		if trimPath {
+			writeLenStr(h, node.PkgPath)
+		}
 		if native != nil {
 			fp := native.Fingerprint()
 			h.Write(fp[:])
@@ -173,11 +177,12 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 					return fmt.Errorf("dag: stage overlay header %s: %w", oh.name, err)
 				}
 			}
-			extra := make([]string, 0, 8)
+			extra := make([]string, 0, 12)
 			extra = append(extra, "-I", workDir)
 			if node.Dir != "" {
 				extra = append(extra, "-I", node.Dir)
 			}
+			extra = append(extra, d.clangFilePrefixMapFlags(trimPath, node.PkgPath, workDir, node.Dir)...)
 			if cm != nil {
 				if len(cm.exportHeader) > 0 {
 					if err := os.WriteFile(filepath.Join(workDir, "_cgo_export.h"), cm.exportHeader, 0o644); err != nil {
