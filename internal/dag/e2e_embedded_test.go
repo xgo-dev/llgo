@@ -312,7 +312,7 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 	writeTestFile(t, modDir, "go.mod", "module example.com/fw\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", embeddedFirmwareSrc)
 
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	forbiddenUndefs := []string{
@@ -670,7 +670,7 @@ func main() {
 	spec.LinkerScript = ldPath
 	spec.Finalize()
 
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	elfPath := filepath.Join(workDir, "firmware.elf")

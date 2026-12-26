@@ -31,7 +31,7 @@ func TestE2E_OvertakeP3SizeAndReflectSoundness(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+				drv := newTestDriver(t, be, sharedE2ECache(t))
 				modDir := t.TempDir()
 				writeTestFile(t, modDir, "go.mod", "module example.com/min_"+tc.name+"\n\ngo 1.24\n")
 				writeTestFile(t, modDir, "main.go", tc.src)
@@ -71,7 +71,7 @@ func TestE2E_OvertakeP3SizeAndReflectSoundness(t *testing.T) {
 	})
 
 	t.Run("FullRuntimeInitPreservedWhenUsed", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/full_rt\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -129,7 +129,7 @@ func main() {
 	})
 
 	t.Run("ReflectConstructorsTypelinksAndGCDataDedupSoundness", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/p3_reflect\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -265,7 +265,7 @@ func main() {
 	})
 
 	t.Run("Level1NumMethodMetadataOnlyPruning", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/l1_nummethod\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main

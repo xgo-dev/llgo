@@ -57,7 +57,7 @@ func assertNoDefinedCMainSymbol(t *testing.T, artifactPath string) {
 // BEFORE Go package init() and main.main().
 func TestE2E_CRTMode_CConstructorOrdering(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	modDir := t.TempDir()
@@ -147,7 +147,7 @@ func main() {
 //     runs Go init() via @llvm.global_ctors before C main().
 func TestE2E_CRTMode_CArchiveFromCHost(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	modDir := t.TempDir()
@@ -379,7 +379,7 @@ int main(void) {
 // Go init() automatically exactly once upon dynamic library load.
 func TestE2E_CRTMode_CSharedFromCHost(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	modDir := t.TempDir()
@@ -466,7 +466,7 @@ int main(void) {
 // C main() executes, and allows C main() to invoke exported Go functions.
 func TestE2E_CRTMode_HostOwnedExeWithCMain(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	modDir := t.TempDir()
@@ -532,7 +532,7 @@ func main() {}
 // c-archive builds at compile time with clear diagnostics.
 func TestE2E_CRTMode_CRTNoneGate(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	t.Cleanup(func() { _ = drv.Close() })
 
 	t.Run("rejects_cgo", func(t *testing.T) {

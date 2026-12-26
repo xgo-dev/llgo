@@ -21,7 +21,7 @@ func TestE2E_CEcoInterop_ExtPthreadCallbacksAndGC(t *testing.T) {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cecoext\n\ngo 1.24\n")
@@ -230,7 +230,7 @@ func TestE2E_CEcoInterop_NestedReentryPanicRecoverAndGC(t *testing.T) {
 		t.Skip("POSIX pthread test requires darwin or linux")
 	}
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ceconest\n\ngo 1.24\n")
@@ -403,7 +403,7 @@ func main() {
 // idempotent, and allows SetFinalizer/AddCleanup to run after Unpin().
 func TestE2E_CEcoInterop_RuntimePinnerAcrossGCs(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cecopin\n\ngo 1.24\n")

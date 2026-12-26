@@ -68,7 +68,7 @@ func TestE2E_PerfHotLoopsParity(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	t.Run("nbody-fma-and-maps-parity", func(t *testing.T) {
-		drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+		drv := newTestDriver(t, be, sharedE2ECache(t))
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/perfhot-e2e\n\ngo 1.24\n")
 		writeTestFile(t, modDir, "main.go", `package main
@@ -343,7 +343,7 @@ func main() {
 	// hosts whose CPU exposes the AES instructions required by internal/runtime/maps).
 	if hostSupportsMapsAES() {
 		t.Run("maps-aes-hash-parity", func(t *testing.T) {
-			drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+			drv := newTestDriver(t, be, sharedE2ECache(t))
 			modDir := t.TempDir()
 			writeTestFile(t, modDir, "go.mod", "module example.com/perfhot-aes\n\ngo 1.24\n")
 			writeTestFile(t, modDir, "main.go", `package main

@@ -29,7 +29,7 @@ func TestE2E_CEcoInterop_CppExceptionIsolation(t *testing.T) {
 	}
 
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	libDir := t.TempDir()
 	cppPath := filepath.Join(libDir, "cpp_eh.cpp")

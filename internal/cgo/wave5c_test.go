@@ -42,6 +42,9 @@ func TestCanonicalizeCBaseTypeAndGoType(t *testing.T) {
 		{"signed int", "int", "int32", "int32", "int32"},
 		{"unsigned int", "uint", "uint32", "uint32", "uint32"},
 		{"signed", "int", "int32", "int32", "int32"},
+		{"__signed__", "int", "int32", "int32", "int32"},
+		{"__signed__ char", "schar", "int8", "int8", "int8"},
+		{"__unsigned__ long", "ulong", "uint64", "uint32", "uint32"},
 		{"unsigned", "uint", "uint32", "uint32", "uint32"},
 		{"_Complex float", "complexfloat", "complex64", "complex64", "complex64"},
 		{"float _Complex", "complexfloat", "complex64", "complex64", "complex64"},
@@ -203,5 +206,23 @@ func Call(x int) int {
 				t.Fatalf("POSIX env hook must not force an unused unsafe import:\n%s", gotypesSrc)
 			}
 		})
+	}
+}
+
+func TestParseLeadingGNUQualifiersBeforeStruct(t *testing.T) {
+	header := `
+struct Foo { int x; };
+int take(__const struct Foo *a, __volatile struct Foo *__restrict__ b);
+`
+	decls := ParseCPreamble(header)
+	fn, ok := decls.Funcs["take"]
+	if !ok || len(fn.Params) != 2 {
+		t.Fatalf("expected 2 params for take, got %+v", fn)
+	}
+	if !fn.Params[0].Type.IsStruct || fn.Params[0].Type.Tag != "Foo" || !fn.Params[0].Type.IsConst {
+		t.Fatalf("param 0 = %+v, want const struct Foo*", fn.Params[0].Type)
+	}
+	if !fn.Params[1].Type.IsStruct || fn.Params[1].Type.Tag != "Foo" {
+		t.Fatalf("param 1 = %+v, want struct Foo*", fn.Params[1].Type)
 	}
 }

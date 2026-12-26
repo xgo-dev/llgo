@@ -23,7 +23,7 @@ import (
 //     spans cleanly without disturbing live objects).
 func TestE2E_Multicore_MCacheTLABAndUnlockedScavengeStress(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/mcachestress\n\ngo 1.24\n")

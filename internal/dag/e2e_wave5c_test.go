@@ -24,7 +24,7 @@ import (
 //   - recursive MakeFunc and concurrent continuous-GC stress
 func TestE2E_Wave5C_ReflectMakeFuncAndMethodValue(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/wave5creflect\n\ngo 1.27\n")
@@ -242,7 +242,7 @@ func main() {
 // duplicate symbol conflicts).
 func TestE2E_Wave5C_SyncAtomicLinkable(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	t.Run("sync_atomic_only", func(t *testing.T) {
 		modDir := t.TempDir()
@@ -417,7 +417,7 @@ func TestE2E_Wave5C_CGoGaps(t *testing.T) {
 		t.Skip("POSIX setenv/unsetenv CGo test skipped on windows")
 	}
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/wave5ccgo\n\ngo 1.27\n")
@@ -507,7 +507,7 @@ func main() {
 // sync/atomic linkable wrappers to LLVM object code across all 6 Wave-5C targets.
 func TestE2E_Wave5C_CrossTargetCompile(t *testing.T) {
 	_, be := requireNativeToolchain(t)
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedE2ECache(t)
 	drv := newTestDriver(t, be, cacheDir)
 
 	modDirReflect := t.TempDir()

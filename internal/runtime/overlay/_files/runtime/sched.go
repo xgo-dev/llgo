@@ -435,12 +435,11 @@ func entersyscall() {
 }
 
 //go:nosplit
-func exitsyscall(tls, m unsafe.Pointer) {
-	_ = tls
-	if m == nil {
+func exitsyscall() {
+	mp := rtCurrentM()
+	if mp == nil {
 		return
 	}
-	mp := (*mState)(m)
 	for {
 		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))

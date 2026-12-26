@@ -25,7 +25,7 @@ import (
 //     shrink/grow (4 -> 1 -> 4).
 func TestE2E_OvertakeP2_SchedHandoffInlineChanAndDeepChain(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	const mainSrc = `package main
 

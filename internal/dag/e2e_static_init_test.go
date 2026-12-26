@@ -30,7 +30,7 @@ func TestE2E_StaticCompositeGlobalsUnicodeAndGCMutation(t *testing.T) {
 	}
 
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedE2ECache(t)
 	outBin := filepath.Join(t.TempDir(), "static-init-app")
 	if runtime.GOOS == "windows" {
 		outBin += ".exe"
@@ -260,7 +260,7 @@ func main() {
 			}
 			drv, err := dag.NewDriver(dag.DriverConfig{
 				Backend:  be,
-				CacheDir: filepath.Join(t.TempDir(), "cache"),
+				CacheDir: sharedE2ECache(t),
 			})
 			if err != nil {
 				_ = be.Close()

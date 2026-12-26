@@ -15,7 +15,7 @@ import (
 // runtime parity with stock Go.
 func TestE2E_Plan9Asm_StdlibCryptoAndBytealg(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/p9stde2e\n\ngo 1.24\n")

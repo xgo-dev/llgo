@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-const elfSHFLinkOrder elf.SectionFlag = 0x80
+const (
+	elfSHFLinkOrder   elf.SectionFlag = 0x80
+	elfSHTLLVMAddrSig elf.SectionType = 0x6fff4c03
+)
 
 func elfAbsPtrRelocType(mach elf.Machine, is64 bool) (rType uint32, useRela bool, ok bool) {
 	switch mach {
@@ -38,11 +41,12 @@ func isStrippableELFDebugSection(name string) bool {
 // patchELFPCLN mutates a 32-bit or 64-bit ELF relocatable object in memory:
 // optionally strips .debug_* sections (keeping .debug_frame unwind CFI),
 // compacts dropped-section symbols out of .symtab and SHT_SYMTAB_SHNDX while
-// remapping kept relocations and SHT_GROUP references, allocates a dedicated
-// .shstrtab if e_shstrndx shared .strtab, and appends per-function
-// dead-strippable .rodata.llgo_pcln.<i>, llgo_pcln (SHF_LINK_ORDER, plus
-// SHF_WRITE when writablePCLN is true for PIE/PIC absolute pointer relocs),
-// and relocation sections (preserving SHT_GROUP COMDATs).
+// remapping kept relocations, SHT_GROUP, and SHT_LLVM_ADDRSIG (.llvm_addrsig)
+// symbol references, allocates a dedicated .shstrtab if e_shstrndx shared
+// .strtab, and appends per-function dead-strippable .rodata.llgo_pcln.<i>,
+// llgo_pcln (SHF_LINK_ORDER, plus SHF_WRITE when writablePCLN is true for
+// PIE/PIC absolute pointer relocs), and relocation sections (preserving
+// SHT_GROUP COMDATs).
 func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePCLN bool) ([]byte, error) {
 	ef, err := elf.NewFile(bytes.NewReader(rawObj))
 	if err != nil {
@@ -323,7 +327,8 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePC
 		return mapped, nil
 	}
 
-	// Remap symbol indices in kept .rela.*/.rel.* sections and SHT_GROUP.Info.
+	// Remap symbol indices in kept .rela.*/.rel.*, SHT_GROUP.Info, and
+	// SHT_LLVM_ADDRSIG (.llvm_addrsig) sections.
 	if droppedCount > 0 || newLocalCount > 0 {
 		for i := 1; i < len(newSecs); i++ {
 			se := &newSecs[i]
@@ -333,6 +338,17 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePC
 					return nil, fmt.Errorf("pclntab: remap SHT_GROUP %q signature: %w", se.name, rerr)
 				}
 				se.info = remapped
+				continue
+			}
+			if se.typ == elfSHTLLVMAddrSig {
+				if se.link != uint32(newSymtabIdx) && oldSymtabIdx >= 0 {
+					continue
+				}
+				remapped, rerr := remapELFAddrSigSyms(se.data, symMap)
+				if rerr != nil {
+					return nil, fmt.Errorf("pclntab: remap %q: %w", se.name, rerr)
+				}
+				se.data = remapped
 				continue
 			}
 			if se.typ != elf.SHT_RELA && se.typ != elf.SHT_REL {
@@ -651,6 +667,27 @@ func patchELFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF, writablePC
 	}
 	copy(raw[:ehdrSize], hbuf.Bytes())
 	return raw, nil
+}
+
+func remapELFAddrSigSyms(data []byte, symMap []uint32) ([]byte, error) {
+	if len(data) == 0 {
+		return data, nil
+	}
+	out := make([]byte, 0, len(data))
+	for pos := 0; pos < len(data); {
+		idx, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return nil, fmt.Errorf("invalid ULEB128 symbol index at offset %d", pos)
+		}
+		pos += n
+		if idx >= uint64(len(symMap)) {
+			return nil, fmt.Errorf("addrsig symbol index %d out of range [0,%d)", idx, len(symMap))
+		}
+		if mapped := symMap[idx]; mapped != 0 {
+			out = binary.AppendUvarint(out, uint64(mapped))
+		}
+	}
+	return out, nil
 }
 
 func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte, remap func(uint32) (uint32, error)) error {

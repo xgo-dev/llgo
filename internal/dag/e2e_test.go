@@ -17,6 +17,27 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+var e2eSharedCacheDir string
+
+func TestMain(m *testing.M) {
+	if dir, err := os.MkdirTemp("", "llgo-dag-e2e-cache-*"); err == nil {
+		e2eSharedCacheDir = dir
+	}
+	code := m.Run()
+	if e2eSharedCacheDir != "" {
+		_ = os.RemoveAll(e2eSharedCacheDir)
+	}
+	os.Exit(code)
+}
+
+func sharedE2ECache(t *testing.T) string {
+	t.Helper()
+	if e2eSharedCacheDir != "" {
+		return e2eSharedCacheDir
+	}
+	return filepath.Join(t.TempDir(), "cache")
+}
+
 func requireNativeToolchain(t *testing.T) (*target.Spec, *llvm.Backend) {
 	t.Helper()
 	if runtime.GOARCH == "wasm" {
@@ -92,7 +113,7 @@ func runNativeBinary(t *testing.T, binPath string) string {
 // main (zero runtime.c, zero main.c), links natively, executes, and checks output.
 func TestE2E_NativeCompileLinkRun_MultiPkg(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/e2e\n\ngo 1.24\n")
@@ -524,7 +545,7 @@ func measureObjectTextBytes(t *testing.T, objBytes []byte) (totalObj int, textBy
 // shrink-wrapped shadow GC, small-callee inlining, and 2-symbol stackless coro.
 func TestE2E_PreciseShadowGC_And_Coro2Symbol_Measurements(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/measure\n\ngo 1.24\n")

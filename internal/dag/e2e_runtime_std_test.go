@@ -591,7 +591,7 @@ func main() {
 		},
 	}
 
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			modDir := t.TempDir()

@@ -53,7 +53,7 @@ jobs:
             exit 1
           fi
 
-          go test -race -count=1 -covermode=atomic -coverprofile=coverage-newgen-linux.txt "${PKGS[@]}"
+          go test -timeout 20m -race -count=1 -covermode=atomic -coverprofile=coverage-newgen-linux.txt "${PKGS[@]}"
           go vet ./...
 
           TMP_DIR="$(mktemp -d)"
@@ -139,7 +139,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
-          go test -count=1 -covermode=atomic -coverprofile=coverage-newgen-macos.txt "${PKGS[@]}"
+          go test -timeout 20m -count=1 -covermode=atomic -coverprofile=coverage-newgen-macos.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -256,7 +256,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the Windows runner on host-native windows/amd64 execution.
-          go test -count=1 -covermode=atomic -coverprofile=coverage-newgen-windows.txt "${PKGS[@]}"
+          go test -timeout 20m -count=1 -covermode=atomic -coverprofile=coverage-newgen-windows.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT

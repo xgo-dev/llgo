@@ -24,7 +24,7 @@ import (
 //     and aggressive GOGC=0 stress.
 func TestE2E_CoroCursorAndUnifiedPool(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/corocursor-e2e\n\ngo 1.24\n")

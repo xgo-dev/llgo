@@ -101,7 +101,7 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 		fn.Value(okExit).AddFlags(lir.FlagLikely)
 		fn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bAfterExit, bExitSlow})
 
-		exitCall := fn.AddValue(bExitSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+		exitCall := fn.AddValue(bExitSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
 		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 		fn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bAfterExit})
 	} else {
@@ -138,7 +138,7 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 		fn.Value(okUnw).AddFlags(lir.FlagLikely)
 		fn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bUnwDone, bUnwSlow})
 
-		exitCall := fn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall", tlsVal, mPtr)
+		exitCall := fn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
 		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 		fn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bUnwDone})
 	} else {

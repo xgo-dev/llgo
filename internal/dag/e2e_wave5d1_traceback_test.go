@@ -404,7 +404,7 @@ func testConcurrentCallers() {
 
 	drv, err := dag.NewDriver(dag.DriverConfig{
 		Backend:  be,
-		CacheDir: t.TempDir(),
+		CacheDir: sharedE2ECache(t),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)

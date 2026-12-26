@@ -101,7 +101,7 @@ func main() {
 			writeTestFile(t, modDir, "main.go", tc.mainSrc)
 
 			want := runStockGoRunRaw(t, modDir)
-			drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+			drv := newTestDriver(t, be, sharedE2ECache(t))
 			binPath := filepath.Join(t.TempDir(), tc.name)
 			res, metrics, err := drv.BuildWithMetrics(context.Background(), build.Config{
 				Dir:        modDir,

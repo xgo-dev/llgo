@@ -48,7 +48,7 @@ func runMulticoreBinaryWithEnv(t *testing.T, binPath string, extraEnv ...string)
 // accurate runtime.NumCPU / runtime.GOMAXPROCS reporting.
 func TestE2E_Multicore_ParallelCPUScaling(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/mnscale\n\ngo 1.24\n")
@@ -199,7 +199,7 @@ func main() {
 // allocation triggering repeated cooperative STW GC cycles under GOMAXPROCS=4.
 func TestE2E_Multicore_ConcurrencyAndSTWGCStress(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/mnstress\n\ngo 1.24\n")

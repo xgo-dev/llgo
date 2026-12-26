@@ -160,7 +160,7 @@ func getClosureCtx() unsafe.Pointer {
 }
 
 //go:nosplit
-func exitsyscall(tls, m unsafe.Pointer) { _, _ = tls, m }
+func exitsyscall() {}
 
 //go:nosplit
 func cgocallbackEnter() int32 {

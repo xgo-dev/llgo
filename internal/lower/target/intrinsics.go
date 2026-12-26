@@ -477,16 +477,21 @@ func (e *Emitter) emitLinuxCloneThread(v goir.Value) bool {
 	var args []ssa.ValueID
 	switch e.Target.GOARCH {
 	case "amd64":
-		// clone(flags=rdi, stack=rsi, ptid=rdx, ctid=r10, tls=r8)
+		// clone(flags=rdi, stack=rsi, ptid=rdx, ctid=r10, tls=r8).
+		// Push a 0 return address (SysV 16B-8 entry alignment + DWARF unwind
+		// terminator) and tail-jump so libgcc_s unwinding a worker never walks
+		// into the parent function's FDE with rbp=0.
 		sysNr = 56
-		tmpl = "syscall\n\ttestq %rax, %rax\n\tjnz 1f\n\txorl %ebp, %ebp\n\tpopq %rax\n\tpopq %rdi\n\tcall *%rax\n\tmovl $$60, %eax\n\txorl %edi, %edi\n\tsyscall\n1:"
+		tmpl = "syscall\n\ttestq %rax, %rax\n\tjnz 1f\n\txorl %ebp, %ebp\n\tpopq %rax\n\tpopq %rdi\n\tpushq $$0\n\tjmp *%rax\n1:"
 		constraints = "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"
 		nrVal := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.WordT, sysNr, "")
 		args = []ssa.ValueID{nrVal, flags, stackTop, zero, zero, tlsPtr}
 	case "arm64":
-		// clone(flags=x0, stack=x1, ptid=x2, tls=x3, ctid=x4)
+		// clone(flags=x0, stack=x1, ptid=x2, tls=x3, ctid=x4).
+		// Clear x29 and x30 (DWARF unwind terminator) and tail-branch so
+		// libgcc_s unwinding a worker never walks into the parent's FDE with x29=0.
 		sysNr = 220
-		tmpl = "svc #0\n\tcbnz x0, 1f\n\tmov x29, #0\n\tldp x1, x0, [sp], #16\n\tblr x1\n\tmov x8, #93\n\tmov x0, #0\n\tsvc #0\n1:"
+		tmpl = "svc #0\n\tcbnz x0, 1f\n\tmov x29, #0\n\tmov x30, #0\n\tldp x1, x0, [sp], #16\n\tbr x1\n1:"
 		constraints = "={x0},{x8},{x0},{x1},{x2},{x3},{x4},~{memory}"
 		nrVal := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.WordT, sysNr, "")
 		args = []ssa.ValueID{nrVal, flags, stackTop, zero, tlsPtr, zero}

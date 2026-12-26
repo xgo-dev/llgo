@@ -25,7 +25,7 @@ import (
 //   - Narrow signed/unsigned integers (int8, uint8, int16, uint16, bool)
 func TestE2E_NativeCABI_StructsExportsCallbacksAndGlobals(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cabie2e\n\ngo 1.24\n")
@@ -601,7 +601,7 @@ func main() {
 
 func TestE2E_NativeSiblingOverlayOverrideAndOverlayOnly(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cabiov\n\ngo 1.24\n")

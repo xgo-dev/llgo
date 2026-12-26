@@ -479,8 +479,12 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		fixedEnd += int64(len(methods)) * 16 // sizeof(abi.Method)
 	}
 
+	isDeclPkg := declPkgPath != "" && declPkgPath == e.pkg.PkgPath()
 	isAuthoritativeMethods := typeObservable && e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
-		len(methods) > 0 && typeDeclPkgPath(t) == e.pkg.PkgPath()
+		len(methods) > 0 && isDeclPkg
+	isWeakAuthoritative := isAuthoritativeMethods ||
+		(e.opts.KeepAuthoritativeMethodTypes && e.pkg.PkgPath() != "runtime" && isDeclPkg &&
+			t.Kind() != goir.TypeInterface && len(e.concreteMethodsFor(t)) > 0)
 	var ptrToThisSym string
 	if pt, ok := e.ptrToType[t.ID()]; ok {
 		if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
@@ -488,21 +492,8 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 			(len(e.concreteMethodsFor(pt)) > 0 && e.isLeafOrSummaryVisible(t)) {
 			ptrToThisSym = e.typeSym(pt)
 		}
-	} else if typeObservable && t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface &&
-		(isAuthoritativeMethods || !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata) {
-		var ptrMethods []concreteMethod
-		if mk := typeMethodSetKey(t); mk != "" {
-			ptrMethods = e.methodsByTy["*"+mk]
-		} else if len(methods) > 0 {
-			ptrMethods = methods
-		}
-		if len(ptrMethods) > 0 {
-			ptrLinkage := lir.LinkOnceODR
-			if isAuthoritativeMethods {
-				ptrLinkage = lir.LinkWeakODR
-			}
-			ptrToThisSym = e.emitSyntheticPtrTypeWithMethods(t, ptrMethods, ptrLinkage)
-		}
+	} else if t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface {
+		ptrToThisSym = e.maybeEmitSyntheticPtrType(t, methods, typeObservable, isDeclPkg, isAuthoritativeMethods)
 	}
 
 	b := newTypeDescBuilder(e, fixedEnd)
@@ -591,7 +582,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	}
 	b.writePtrToThis(ptrToThisSym)
 	linkage := lir.LinkOnceODR
-	if isAuthoritativeMethods {
+	if isWeakAuthoritative {
 		// Authoritative declaring package for a method-bearing concrete type:
 		// emit weak_odr so LLVM -O2 GlobalDCE cannot discard the descriptor
 		// before cross-package linking while still deduplicating with downstream

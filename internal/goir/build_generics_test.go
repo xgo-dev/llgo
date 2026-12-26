@@ -361,7 +361,11 @@ func App2Call(x int32) int32 {
 		if err := os.WriteFile(llPath, []byte(ir), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command(clangPath, "-c", "-x", "ir", llPath, "-o", objPath).CombinedOutput(); err != nil {
+		clangArgs := []string{"-c", "-x", "ir", llPath, "-o", objPath}
+		if runtime.GOOS == "linux" {
+			clangArgs = append([]string{"-ffunction-sections", "-fdata-sections"}, clangArgs...)
+		}
+		if out, err := exec.Command(clangPath, clangArgs...).CombinedOutput(); err != nil {
 			t.Fatalf("clang -c %s: %v\n%s", llPath, err, out)
 		}
 		return objPath

@@ -361,6 +361,7 @@ func TestSyntheticPtrDescriptorAndUnprunedPaths(t *testing.T) {
 		{PruneMethodTables: false},
 		{PruneMethodTables: true, LiveMethodNames: nil},
 		{PruneMethodTables: true, LiveMethodNames: map[string]bool{"Run": true, "example.com/barelive.secret": true}},
+		{PruneMethodTables: true, KeepAuthoritativeMethodTypes: true, LiveMethodNames: map[string]bool{"Run": true}},
 	} {
 		cgu := lir.NewCGU("example.com/barelive", 8)
 		if err := reflectdata.Lower(pkg, cgu, opts); err != nil {
@@ -369,5 +370,120 @@ func TestSyntheticPtrDescriptorAndUnprunedPaths(t *testing.T) {
 		if err := cgu.Verify(); err != nil {
 			t.Fatalf("cgu.Verify(%+v): %v", opts, err)
 		}
+		ptrSym := reflectdata.TypeSymbolForReceiver("*example.com/barelive.S")
+		var got *lir.Global
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == ptrSym {
+				got = &cgu.Globals[i]
+				break
+			}
+		}
+		wantLinkage := lir.LinkOnceODR
+		if opts.KeepAuthoritativeMethodTypes {
+			wantLinkage = lir.LinkWeakODR
+		}
+		if got == nil || got.Linkage != wantLinkage {
+			t.Fatalf("opts=%+v: %q global=%v want linkage %v", opts, ptrSym, got, wantLinkage)
+		}
 	}
+
+	// Verify synthetic *S path directly: no *S pointer type in pkg GoIR, and
+	// TypelinkVisible hides S (so typeObservable == false && wantPtrToThis == false).
+	t.Run("synthetic_ptr_hidden_type_live_vs_dead_methods", func(t *testing.T) {
+		synPkg := goir.NewPackage("example.com/synhidden", 8, 8)
+		intT := synPkg.AddBasicType(goir.TypeInt)
+		valT := synPkg.DeclareNamedType("example.com/synhidden.S")
+		synPkg.CompleteStructType(valT, []goir.FieldDesc{{Name: "X", TypeID: intT, Offset: 0}})
+		mSig := synPkg.AddFuncType([]goir.TypeID{valT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+		fb := synPkg.NewFuncBuilder("(example.com/synhidden.S).Run", mSig)
+		b0 := fb.NewBlock()
+		z := b0.AddOp(goir.OpConstZero, intT, ssa.NoValue, 0, 0, 0)
+		b0.Set(goir.Ret(z.ID()))
+		synPkg.AddFunc(fb)
+		synPkg.Freeze()
+
+		findSym := func(cgu *lir.CGU, sym string) *lir.Global {
+			for i := range cgu.Globals {
+				if cgu.Globals[i].Sym == sym {
+					return &cgu.Globals[i]
+				}
+			}
+			return nil
+		}
+		ptrSym := reflectdata.TypeSymbolForReceiver("*example.com/synhidden.S")
+		valSym := reflectdata.TypeSymbolForReceiver("example.com/synhidden.S")
+
+		// Live method -> synthetic *S emitted as weak_odr while valS.PtrToThis stays unset.
+		cguLive := lir.NewCGU("example.com/synhidden", 8)
+		err := reflectdata.Lower(synPkg, cguLive, reflectdata.Options{
+			PruneMethodTables:            true,
+			KeepAuthoritativeMethodTypes: true,
+			TypelinkVisible:              func(string) bool { return false },
+			LiveMethodNames:              map[string]bool{"Run": true},
+		})
+		if err != nil {
+			t.Fatalf("Lower(live): %v", err)
+		}
+		if err := cguLive.Verify(); err != nil {
+			t.Fatalf("Verify(live): %v", err)
+		}
+		gotPtr := findSym(cguLive, ptrSym)
+		if gotPtr == nil || gotPtr.Linkage != lir.LinkWeakODR {
+			t.Fatalf("live synthetic %q = %v, want LinkWeakODR", ptrSym, gotPtr)
+		}
+		gotVal := findSym(cguLive, valSym)
+		if gotVal == nil {
+			t.Fatalf("missing %q", valSym)
+		}
+		for _, r := range gotVal.Relocs {
+			if r.Sym == ptrSym {
+				t.Fatalf("hidden %q unexpectedly linked PtrToThis -> %q", valSym, ptrSym)
+			}
+		}
+
+		// Zero live methods -> synthetic *S must not be emitted.
+		cguDead := lir.NewCGU("example.com/synhidden", 8)
+		err = reflectdata.Lower(synPkg, cguDead, reflectdata.Options{
+			PruneMethodTables:            true,
+			KeepAuthoritativeMethodTypes: true,
+			TypelinkVisible:              func(string) bool { return false },
+			LiveMethodNames:              map[string]bool{"Unrelated": true},
+		})
+		if err != nil {
+			t.Fatalf("Lower(dead): %v", err)
+		}
+		if gotDead := findSym(cguDead, ptrSym); gotDead != nil {
+			t.Fatalf("expected no synthetic %q when no methods survive pruning, got %v", ptrSym, gotDead.Linkage)
+		}
+	})
+
+	// Runtime package types must retain LinkOnceODR even under KeepAuthoritativeMethodTypes.
+	t.Run("runtime_pkg_excluded_from_weak_authoritative", func(t *testing.T) {
+		rtPkg := goir.NewPackage("runtime", 8, 8)
+		intT := rtPkg.AddBasicType(goir.TypeInt)
+		valT := rtPkg.DeclareNamedType("runtime.myErr")
+		rtPkg.CompleteStructType(valT, []goir.FieldDesc{{Name: "X", TypeID: intT, Offset: 0}})
+		mSig := rtPkg.AddFuncType([]goir.TypeID{valT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+		fb := rtPkg.NewFuncBuilder("(runtime.myErr).Error", mSig)
+		b0 := fb.NewBlock()
+		z := b0.AddOp(goir.OpConstZero, intT, ssa.NoValue, 0, 0, 0)
+		b0.Set(goir.Ret(z.ID()))
+		rtPkg.AddFunc(fb)
+		rtPkg.Freeze()
+
+		cgu := lir.NewCGU("runtime", 8)
+		if err := reflectdata.Lower(rtPkg, cgu, reflectdata.Options{
+			PruneMethodTables:            true,
+			KeepAuthoritativeMethodTypes: true,
+			LiveMethodNames:              map[string]bool{"Error": true},
+		}); err != nil {
+			t.Fatalf("Lower(runtime): %v", err)
+		}
+		valSym := reflectdata.TypeSymbolForReceiver("runtime.myErr")
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == valSym && cgu.Globals[i].Linkage != lir.LinkOnceODR {
+				t.Fatalf("runtime %q linkage = %v, want LinkOnceODR", valSym, cgu.Globals[i].Linkage)
+			}
+		}
+	})
 }

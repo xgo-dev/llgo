@@ -20,7 +20,7 @@ import (
 //   - crypto/sha256 (exercising Darwin arm64 hardware SHA2 via internal/cpu init)
 func TestE2E_PerfP2_DecolorDevirtStackMapAndSHA256(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/p2e2e\n\ngo 1.24\n")

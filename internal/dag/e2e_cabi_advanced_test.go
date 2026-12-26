@@ -31,7 +31,7 @@ import (
 //     int16, uint16, bool) read via va_arg(ap, double) / va_arg(ap, int)
 func TestE2E_NativeCABI_LargeStructsNestedCallbacksUnwindAndVariadic(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cabiadv\n\ngo 1.24\n")
