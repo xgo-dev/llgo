@@ -22,8 +22,11 @@ const (
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
 
-	gcNativeIdle16KCap = 1024 // Up to 16 MiB hard cap for 16 KiB span recycle pool on native OS
-	gcNativeIdle64KCap = 256  // Up to 16 MiB hard cap for 64 KiB span recycle pool on native OS
+	gcNativeIdle16KCap        = 1024     // Up to 16 MiB hard cap for 16 KiB span recycle pool on native OS
+	gcNativeIdle64KCap        = 256      // Up to 16 MiB hard cap for 64 KiB span recycle pool on native OS
+	gcNativeIdleLargeMaxSpan  = 1 << 20  // Recycle large spans up to 1 MiB (64 x 16 KiB page buckets)
+	gcIdleLargeBuckets        = 64       // 16 KiB .. 1024 KiB exact-size buckets (bitmask fits in uint64)
+	gcNativeIdleLargeMaxBytes = 64 << 20 // Hard cap on pooled idle large spans on native OS
 
 	// Constant lookup tables (zero runtime.init dependency).
 	// Covers 1..512 B in a single 64-byte cache-line lookup (classes 0..11).
@@ -103,6 +106,11 @@ var (
 	gcIdleSmall64K      *gcSpan
 	gcIdleSmall16KCount uint32
 	gcIdleSmall64KCount uint32
+
+	// Empty large-span exact-size recycle buckets (protected by gcHeapLock).
+	gcIdleLarge      [gcIdleLargeBuckets]*gcSpan
+	gcIdleLargeMask  uint64
+	gcIdleLargeBytes uint64
 
 	// Unmanaged gcSpan header pool (static bootstrap + osAllocPages slabs).
 	gcSpanBoot     [32]gcSpan
@@ -446,7 +454,160 @@ func gcPopPartialSpan(cls int, ns uint8) *gcSpan {
 	return sp
 }
 
-// --- Large Allocation (OS page mapping & index cleanup strictly unlocked) ---
+// --- Bounded Idle Large-Span Pool (protected by gcHeapLock or STW) ---
+
+//go:nosplit
+func gcIdleLargeBucket(spanBytes uintptr) int {
+	if spanBytes <= gcMaxSmallSize || spanBytes > gcNativeIdleLargeMaxSpan || (spanBytes&(gcSmallSpan16K-1)) != 0 {
+		return -1
+	}
+	return int((spanBytes >> gcPageCacheShift) - 1)
+}
+
+//go:nosplit
+func gcPushIdleLargeLocked(sp *gcSpan) {
+	b := gcIdleLargeBucket(sp.spanBytes)
+	if b < 0 {
+		gcQueueDeadSpan(sp)
+		return
+	}
+	sp.poolNext = gcIdleLarge[b]
+	gcIdleLarge[b] = sp
+	gcIdleLargeMask |= uint64(1) << uint(b)
+	gcIdleLargeBytes += uint64(sp.spanBytes)
+}
+
+//go:nosplit
+func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
+	b := gcIdleLargeBucket(spanBytes)
+	if b < 0 {
+		return nil
+	}
+	sp := gcIdleLarge[b]
+	if sp == nil {
+		return nil
+	}
+	gcIdleLarge[b] = sp.poolNext
+	sp.poolNext = nil
+	if gcIdleLarge[b] == nil {
+		gcIdleLargeMask &^= uint64(1) << uint(b)
+	}
+	sz := uint64(sp.spanBytes)
+	if gcIdleLargeBytes >= sz {
+		gcIdleLargeBytes -= sz
+	} else {
+		gcIdleLargeBytes = 0
+	}
+	return sp
+}
+
+//go:nosplit
+func gcReleaseLargeSpan(sp *gcSpan) {
+	sp.nalloc = 0
+	sp.allocBits[0] = 0
+	sp.markBits[0] = 0
+	sp.dead = 0
+	sp.dirty = 1
+	sp.idleCycles = 0
+	sp.scavenged = 0
+	if gcIdleLargeBucket(sp.spanBytes) < 0 {
+		gcQueueDeadSpan(sp)
+		return
+	}
+	if !gcIsNativeOS() || gcIdleLargeBytes+uint64(sp.spanBytes) <= gcNativeIdleLargeMaxBytes {
+		gcPushIdleLargeLocked(sp)
+		return
+	}
+	gcQueueDeadSpan(sp)
+}
+
+//go:nosplit
+func gcDrainIdleLargeLocked() {
+	mask := gcIdleLargeMask
+	for mask != 0 {
+		b := gcTrailingZeros64(mask)
+		mask &^= uint64(1) << uint64(b)
+		gcDrainIdleSpanList(&gcIdleLarge[b])
+	}
+	gcIdleLargeMask = 0
+	gcIdleLargeBytes = 0
+}
+
+//go:nosplit
+func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint64, uint64, *gcSpan, uint32) {
+	mask := gcIdleLargeMask
+	if mask == 0 {
+		gcIdleLargeBytes = 0
+		return warmBudget, agedFloor, scavOut, scavCount
+	}
+	var newMask uint64
+	var keptBytes uint64
+	for mask != 0 {
+		b := gcTrailingZeros64(mask)
+		mask &^= uint64(1) << uint64(b)
+		var kept uint32
+		kept, warmBudget, agedFloor, scavOut, scavCount = gcTrimIdlePoolLocked(&gcIdleLarge[b], warmBudget, agedFloor, scavOut, scavCount)
+		if kept > 0 {
+			newMask |= uint64(1) << uint64(b)
+			keptBytes += uint64(kept) * (uint64(b+1) << gcPageCacheShift)
+		}
+	}
+	gcIdleLargeMask = newMask
+	gcIdleLargeBytes = keptBytes
+	return warmBudget, agedFloor, scavOut, scavCount
+}
+
+//go:nosplit
+func gcIdleWarmBudget() uint64 {
+	pct := gcEffectivePercent()
+	var budget uint64
+	if pct > 0 {
+		const maxU64 = ^uint64(0)
+		p := uint64(pct)
+		if gcLiveBytes > maxU64/p {
+			budget = gcIdleWarmMaxBytes
+		} else {
+			budget = (gcLiveBytes * p) / 100
+		}
+	} else {
+		budget = gcLiveBytes >> 1
+	}
+	if budget < gcIdleWarmMinBytes {
+		budget = gcIdleWarmMinBytes
+	}
+	if budget > gcIdleWarmMaxBytes {
+		budget = gcIdleWarmMaxBytes
+	}
+	return budget
+}
+
+// --- Large Allocation (OS page mapping, zeroing & index cleanup strictly unlocked) ---
+
+//go:nosplit
+func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8) {
+	sp.spanBytes = spanBytes
+	sp.elemSize = spanBytes
+	sp.reqSize = reqSize
+	sp.nelems = 1
+	sp.nalloc = 1
+	sp.freeCur = 0
+	sp.bitmapW = 1
+	sp.kind = gcSpanLarge
+	sp.class = 0
+	sp.noscan = ns
+	sp.dead = 0
+	sp.dirty = 0
+	sp.idleCycles = 0
+	sp.scavenged = 0
+	sp.allocBits[0] = 1
+	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
+		sp.markBits[0] = 1
+	} else {
+		sp.markBits[0] = 0
+	}
+	gcLinkSpan(&gcLargeSpans, sp)
+	gcLiveSpans++
+}
 
 //go:nosplit
 func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
@@ -454,6 +615,27 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
 	if !ok {
 		rtOOM()
 	}
+	// Fast path: reuse an exact-size idle large span without OS syscalls;
+	// zero dirty memory strictly OUTSIDE gcHeapLock.
+	var recycled *gcSpan
+	var needZero bool
+	if gcIdleLargeBucket(spanBytes) >= 0 {
+		gcHeapLock.lock()
+		if sp := gcPopIdleLargeLocked(spanBytes); sp != nil {
+			needZero = sp.dirty != 0
+			gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
+			recycled = sp
+		}
+		gcHeapLock.unlock()
+	}
+	if recycled != nil {
+		if needZero {
+			memclrNoHeapPointers(recycled.base, spanBytes)
+		}
+		gcAccountBatch(mp, spanBytes, 1)
+		return recycled.base
+	}
+
 	raw := osAllocPages(spanBytes)
 	if raw == nil {
 		rtOOM()
@@ -467,25 +649,8 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
 	sp.base = raw
 	sp.start = uintptr(raw)
 	sp.limit = sp.start + spanBytes
-	sp.spanBytes = spanBytes
-	sp.elemSize = spanBytes
-	sp.reqSize = reqSize
-	sp.nelems = 1
-	sp.nalloc = 1
-	sp.freeCur = 0
-	sp.bitmapW = 1
-	sp.kind = gcSpanLarge
-	sp.class = 0
-	sp.noscan = ns
-	sp.allocBits[0] = 1
-	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
-		sp.markBits[0] = 1
-	} else {
-		sp.markBits[0] = 0
-	}
-	gcLinkSpan(&gcLargeSpans, sp)
+	gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
 	gcRegisterSpanLocked(sp)
-	gcLiveSpans++
 	gcOSHeapBytes += uint64(spanBytes)
 	gcHeapLock.unlock()
 

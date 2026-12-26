@@ -227,3 +227,9 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	_, _ = fn, arg
 	return false
 }
+
+//go:nosplit
+func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
+	_ = curFP
+	return 0, 0
+}

@@ -602,3 +602,30 @@ func rtWorkerLoop(mp *mState) {
 		}
 	}
 }
+
+//go:nosplit
+func rtIncNumG() {
+	if rtMultiM == 0 {
+		rtNumG++
+		rtGoroutinesCreated++
+	} else {
+		rtAtomicXadd64(&rtNumG, 1)
+		rtAtomicXadd64(&rtGoroutinesCreated, 1)
+	}
+}
+
+//go:nosplit
+func rtFinishG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	if rtMultiM == 0 {
+		rtNumG--
+	} else {
+		rtAtomicXadd64(&rtNumG, -1)
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnExitG(gp)
+	}
+	rtFreeG(gp)
+}

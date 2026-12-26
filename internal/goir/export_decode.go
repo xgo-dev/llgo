@@ -286,6 +286,27 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		}
 	}
 
+	nPkgNames, err := r.count(1<<20, 2)
+	if err != nil {
+		return nil, err
+	}
+	if nPkgNames > 0 {
+		p.pkgNames = make(map[string]string, nPkgNames)
+		for range nPkgNames {
+			path, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			name, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			if path != "" && name != "" {
+				p.pkgNames[path] = name
+			}
+		}
+	}
+
 	nFuncs, err := r.count(1<<20, 5)
 	if err != nil {
 		return nil, err

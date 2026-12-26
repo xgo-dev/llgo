@@ -3,11 +3,12 @@ package goir
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 2}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 3}
 
 // EncodeExportedBodies encodes a compact, self-contained binary snapshot of
 // pkg's cross-package Stage 4 surface: full SSA bodies for symbols in
@@ -238,6 +239,22 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 	putUvar(uint64(len(fileList)))
 	for _, f := range fileList {
 		putStr(f)
+	}
+
+	// Declared Go package names table (sorted pkgPath -> pkg.Name()).
+	if len(pkg.pkgNames) == 0 {
+		putUvar(0)
+	} else {
+		paths := make([]string, 0, len(pkg.pkgNames))
+		for path := range pkg.pkgNames {
+			paths = append(paths, path)
+		}
+		slices.Sort(paths)
+		putUvar(uint64(len(paths)))
+		for _, path := range paths {
+			putStr(path)
+			putStr(pkg.pkgNames[path])
+		}
 	}
 
 	putLoc := func(loc SrcLoc) {

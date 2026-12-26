@@ -35,7 +35,16 @@ type resumeSSAPlan struct {
 	valIdx           map[ssa.ValueID]int // origVal -> compact index in inFrame bitset
 	resuspendInFrame [][]uint64          // per-node bitset of origVals guaranteed already in frame[valToSlot[v]]
 	resuspendZero    [][]uint64          // per-node bitset of ptr slots guaranteed already nil in frame
+	singleState      int32               // non-zero when len(Sites)==1 (every reachable rnSeg is already at this state)
+	resuspendState   []int32             // per-node must-equal frame.State (>0), 0=unvisited, -1=unknown
 	demandedAbs      []bool              // deref'd absVal -> true iff actually needed in $resume
+}
+
+func (p *resumeSSAPlan) alreadyAtState(nid int, stateID int32) bool {
+	if p.singleState != 0 {
+		return p.singleState == stateID
+	}
+	return nid >= 0 && nid < len(p.resuspendState) && p.resuspendState[nid] == stateID
 }
 
 func (p *resumeSSAPlan) alreadyInFrame(nid int, origVal ssa.ValueID) bool {
@@ -71,21 +80,33 @@ func (p *resumeSSAPlan) isValDemanded(nid int, origVal ssa.ValueID) bool {
 
 // computeFrameResident runs a forward must-dataflow intersection over g to find,
 // at the end of every reachable rnSeg node:
+//   - resuspendState[nid]: exact frame.State (>0) guaranteed already stored in
+//     frame.State on every path from b0 (-1 when multiple states can merge);
 //   - resuspendInFrame[nid]: original SSA values guaranteed to already reside
 //     unchanged in their assigned frame[valToSlot[v]] slot on every path from b0;
 //   - resuspendZero[nid]: pointer frame slots guaranteed to already be nil on
 //     every path from b0.
 //
-// Because pkg.F$resume never mutates frame payload slots before returning
-// CoroSuspended, re-spilling frame-resident values or re-zeroing already-nil
-// dead slots is completely redundant.
+// Because pkg.F$resume never mutates frame.State or frame payload slots before
+// returning CoroSuspended, re-storing an identical state, re-spilling
+// frame-resident values, or re-zeroing already-nil dead slots is redundant.
 func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resumeSSAPlan) {
 	fl := plan.layout
-	nNodes := len(g.nodes)
+	if len(fl.Sites) == 1 {
+		p.singleState = fl.Sites[0].StateID
+	}
+
 	nVals := len(plan.valToSlot)
 	nSlots := len(fl.Slots)
 	if nVals == 0 && nSlots == 0 {
 		return
+	}
+
+	nNodes := len(g.nodes)
+	trackState := len(fl.Sites) > 1
+	var outState []int32
+	if trackState {
+		outState = make([]int32, nNodes)
 	}
 
 	valIdx := make(map[ssa.ValueID]int, nVals)
@@ -131,6 +152,9 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 		}
 		outFrame[nid] = fBits
 		outZero[nid] = zBits
+		if trackState {
+			outState[nid] = fl.Sites[n.siteIdx].StateID
+		}
 		hasData[nid] = true
 	}
 
@@ -180,6 +204,7 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 				continue
 			}
 			first := true
+			var mergedState int32
 			for _, pe := range n.preds {
 				if !hasData[pe.to] {
 					continue
@@ -187,6 +212,9 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 				if first {
 					copy(tmpF, outFrame[pe.to])
 					copy(tmpZ, outZero[pe.to])
+					if trackState {
+						mergedState = outState[pe.to]
+					}
 					first = false
 				} else {
 					pf := outFrame[pe.to]
@@ -196,6 +224,9 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 					pz := outZero[pe.to]
 					for w := range slotWords {
 						tmpZ[w] &= pz[w]
+					}
+					if trackState && mergedState != outState[pe.to] {
+						mergedState = -1
 					}
 				}
 			}
@@ -210,9 +241,16 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 			if !hasData[nid] {
 				outFrame[nid] = slices.Clone(tmpF)
 				outZero[nid] = slices.Clone(tmpZ)
+				if trackState {
+					outState[nid] = mergedState
+				}
 				hasData[nid] = true
 				changed = true
 				continue
+			}
+			if trackState && outState[nid] != mergedState {
+				outState[nid] = mergedState
+				changed = true
 			}
 			curF := outFrame[nid]
 			curZ := outZero[nid]
@@ -232,6 +270,7 @@ func computeFrameResident(fn goir.Func, plan *funcPlan, g *resumeGraph, p *resum
 	}
 	p.resuspendInFrame = outFrame
 	p.resuspendZero = outZero
+	p.resuspendState = outState
 }
 
 func (p *resumeSSAPlan) deref(v absVal) absVal {

@@ -1,4 +1,4 @@
-package llvm
+package objpcln
 
 import (
 	"bytes"
@@ -25,11 +25,11 @@ const (
 func coffAbsPtrReloc(machine uint16) (relType uint16, ptrSize int, ok bool) {
 	switch machine {
 	case pe.IMAGE_FILE_MACHINE_AMD64:
-		return 1, 8, true // IMAGE_REL_AMD64_ADDR64
+		return 1, 8, true
 	case pe.IMAGE_FILE_MACHINE_ARM64:
-		return 14, 8, true // IMAGE_REL_ARM64_ADDR64
+		return 14, 8, true
 	case pe.IMAGE_FILE_MACHINE_I386:
-		return 6, 4, true // IMAGE_REL_I386_DIR32
+		return 6, 4, true
 	default:
 		return 0, 0, false
 	}
@@ -39,13 +39,13 @@ func isStrippableCOFFDebugSection(name string) bool {
 	return strings.HasPrefix(name, ".debug_") || strings.HasPrefix(name, ".debug$")
 }
 
-// patchCOFFPCLN mutates a COFF/PE relocatable object in memory: optionally
-// strips .debug_* sections when stripDWARF is true, and appends .rdata payload
+// PatchCOFF mutates a COFF/PE relocatable object in memory: optionally strips
+// .debug_* sections when stripDWARF is true, and appends .rdata payload
 // sections and .llgo_pcln$m index sections (associative COMDAT for COMDAT
 // functions, shared for non-COMDAT functions) without shifting existing symbols.
-func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]byte, error) {
+func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, error) {
 	if len(rawObj) < 20 {
-		return nil, fmt.Errorf("pclntab: truncated COFF header")
+		return nil, fmt.Errorf("objpcln: truncated COFF header")
 	}
 	le := binary.LittleEndian
 	var fhdr pe.FileHeader
@@ -54,15 +54,14 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 	}
 	absRelType, ptrSize, ok := coffAbsPtrReloc(fhdr.Machine)
 	if !ok {
-		return nil, fmt.Errorf("pclntab: unsupported COFF machine %#x", fhdr.Machine)
+		return nil, fmt.Errorf("objpcln: unsupported COFF machine %#x", fhdr.Machine)
 	}
 	secHdrStart := 20 + int(fhdr.SizeOfOptionalHeader)
 	secHdrEnd := secHdrStart + int(fhdr.NumberOfSections)*40
 	if secHdrEnd > len(rawObj) {
-		return nil, fmt.Errorf("pclntab: COFF section headers exceed file")
+		return nil, fmt.Errorf("objpcln: COFF section headers exceed file")
 	}
 
-	// Parse original COFF string table.
 	symOff := int(fhdr.PointerToSymbolTable)
 	symCount := int(fhdr.NumberOfSymbols)
 	strStart := symOff + symCount*18
@@ -116,7 +115,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		ovflCount uint32
 	}
 
-	secMap := make([]int16, int(fhdr.NumberOfSections)+1) // 1-based old -> 1-based new
+	secMap := make([]int16, int(fhdr.NumberOfSections)+1)
 	var keptSecs []coffSecEntry
 	for i := 0; i < int(fhdr.NumberOfSections); i++ {
 		var sh pe.SectionHeader32
@@ -133,7 +132,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 			dStart := int(sh.PointerToRawData)
 			dEnd := dStart + int(sh.SizeOfRawData)
 			if dEnd > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: COFF section %s data exceeds file", name)
+				return nil, fmt.Errorf("objpcln: COFF section %s data exceeds file", name)
 			}
 			data = rawObj[dStart:dEnd]
 		}
@@ -143,7 +142,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		if sh.Characteristics&coffScnLnkNRelocOvfl != 0 && sh.PointerToRelocations > 0 {
 			rStart := int(sh.PointerToRelocations)
 			if rStart+10 > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: COFF overflow reloc header exceeds file")
+				return nil, fmt.Errorf("objpcln: COFF overflow reloc header exceeds file")
 			}
 			ovfl = le.Uint32(rawObj[rStart : rStart+4])
 			nRel = int(ovfl)
@@ -152,7 +151,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 			rStart := int(sh.PointerToRelocations)
 			rEnd := rStart + nRel*10
 			if rEnd > len(rawObj) {
-				return nil, fmt.Errorf("pclntab: COFF section %s relocs exceed file", name)
+				return nil, fmt.Errorf("objpcln: COFF section %s relocs exceed file", name)
 			}
 			relBytes = rawObj[rStart:rEnd]
 		}
@@ -160,11 +159,10 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		keptSecs = append(keptSecs, coffSecEntry{hdr: sh, data: data, relocs: relBytes, ovflCount: ovfl})
 	}
 
-	// Copy raw COFF symbols and remap SectionNumber (keeping all existing symbol indices identical!).
 	var symBuf []byte
 	if symOff > 0 && symCount > 0 {
 		if symOff+symCount*18 > len(rawObj) {
-			return nil, fmt.Errorf("pclntab: COFF symbol table exceeds file")
+			return nil, fmt.Errorf("objpcln: COFF symbol table exceeds file")
 		}
 		symBuf = slices.Clone(rawObj[symOff : symOff+symCount*18])
 		for i := 0; i < symCount; {
@@ -191,7 +189,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		copy(sym[0:8], secName[:])
 		le.PutUint16(sym[12:14], uint16(secNum))
 		sym[16] = coffSymClassStatic
-		sym[17] = 1 // 1 aux section definition record
+		sym[17] = 1
 		symBuf = append(symBuf, sym[:]...)
 
 		var aux [18]byte
@@ -206,10 +204,9 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		return symIdx
 	}
 
-	// Partition functions into non-COMDAT (shared sections) and COMDAT (per-func associative sections).
-	var plainFuncs, comdatFuncs []*pclnFuncRecord
+	var plainFuncs, comdatFuncs []*FuncRecord
 	for _, f := range funcs {
-		if f.isCOMDAT {
+		if f.IsCOMDAT {
 			comdatFuncs = append(comdatFuncs, f)
 		} else {
 			plainFuncs = append(plainFuncs, f)
@@ -222,7 +219,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 	}
 	entSize := ptrSize*2 + 8
 
-	emitCOFFGroup := func(group []*pclnFuncRecord, assocTarget int16) {
+	emitCOFFGroup := func(group []*FuncRecord, assocTarget int16) {
 		if len(group) == 0 {
 			return
 		}
@@ -234,7 +231,7 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		payOffs := make([]uint64, len(group))
 		for i, f := range group {
 			payOffs[i] = uint64(payBuf.Len())
-			payBuf.Write(encodePCLNPayload(f))
+			payBuf.Write(EncodePayload(f))
 		}
 		rdataName := encodeSecName(".rdata")
 		rdataSecNum := int16(len(keptSecs) + 1)
@@ -252,18 +249,17 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 		var relBuf bytes.Buffer
 		for i, f := range group {
 			entOff := i * entSize
-			// COFF relocations use in-place addend inside section bytes.
 			if ptrSize == 8 {
 				le.PutUint64(tabData[entOff+8:entOff+16], payOffs[i])
 			} else {
 				le.PutUint32(tabData[entOff+4:entOff+8], uint32(payOffs[i]))
 			}
-			le.PutUint32(tabData[entOff+ptrSize*2:entOff+ptrSize*2+4], f.fnSize)
-			le.PutUint32(tabData[entOff+ptrSize*2+4:entOff+ptrSize*2+8], f.flags)
+			le.PutUint32(tabData[entOff+ptrSize*2:entOff+ptrSize*2+4], f.FnSize)
+			le.PutUint32(tabData[entOff+ptrSize*2+4:entOff+ptrSize*2+8], f.Flags)
 
 			_ = binary.Write(&relBuf, le, pe.Reloc{
 				VirtualAddress:   uint32(entOff),
-				SymbolTableIndex: f.symIdx,
+				SymbolTableIndex: f.SymIdx,
 				Type:             absRelType,
 			})
 			_ = binary.Write(&relBuf, le, pe.Reloc{
@@ -293,13 +289,12 @@ func patchCOFFPCLN(rawObj []byte, funcs []*pclnFuncRecord, stripDWARF bool) ([]b
 	emitCOFFGroup(plainFuncs, 0)
 	for _, f := range comdatFuncs {
 		targetSec := int16(0)
-		if f.funcSecIdx > 0 && f.funcSecIdx < len(secMap) {
-			targetSec = secMap[f.funcSecIdx]
+		if f.FuncSecIdx > 0 && f.FuncSecIdx < len(secMap) {
+			targetSec = secMap[f.FuncSecIdx]
 		}
-		emitCOFFGroup([]*pclnFuncRecord{f}, targetSec)
+		emitCOFFGroup([]*FuncRecord{f}, targetSec)
 	}
 
-	// Lay out COFF header + optional header + section headers + section data/relocs + symtab + strtab.
 	hdrBase := 20 + int(fhdr.SizeOfOptionalHeader) + len(keptSecs)*40
 	var body bytes.Buffer
 	for i := range keptSecs {

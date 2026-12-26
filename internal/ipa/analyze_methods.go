@@ -166,7 +166,31 @@ func (a *analyzeState) indexLiveBoxedMethodKey(key, concreteMethod string) {
 	set[concreteMethod] = struct{}{}
 }
 
-func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string) {
+type recvSlotTarget struct {
+	method    string
+	delegated bool
+}
+
+// isDelegatedPromotedImpl reports whether bi records an embedded concrete
+// method whose receiver differs from bi.Receiver (e.g. a foreign unexported
+// promoted method whose forwarding thunk is synthesized lazily during
+// reflectdata lowering). IPA keeps bi.ConcreteMethod reachable for linking
+// while suppressing direct devirtualization to bi.ConcreteMethod.
+func isDelegatedPromotedImpl(bi goir.IfaceImpl) bool {
+	if bi.Receiver == "" || bi.ConcreteMethod == "" {
+		return false
+	}
+	methRecv, _, ok := parseMethodReceiver(bi.ConcreteMethod)
+	if !ok || methRecv == "" {
+		return false
+	}
+	return methRecv != bi.Receiver && "*"+methRecv != bi.Receiver
+}
+
+func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string, delegated bool) {
+	if delegated {
+		a.slotNoDevirt[slotKey] = true
+	}
 	mset := a.liveBoxedBySlot[slotKey]
 	if mset == nil {
 		mset = make(map[string]struct{})
@@ -198,7 +222,8 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	if bi.SlotKey == "" || bi.ConcreteMethod == "" {
 		return
 	}
-	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod)
+	delegated := isDelegatedPromotedImpl(bi)
+	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod, delegated)
 
 	if len(a.qualSlotsByBare) == 0 {
 		return
@@ -212,13 +237,13 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	}
 	rmap := a.liveRecvSlots[recv]
 	if rmap == nil {
-		rmap = make(map[string]string)
+		rmap = make(map[string]recvSlotTarget)
 		a.liveRecvSlots[recv] = rmap
 	}
 	if _, dup := rmap[bi.SlotKey]; dup {
 		return
 	}
-	rmap[bi.SlotKey] = bi.ConcreteMethod
+	rmap[bi.SlotKey] = recvSlotTarget{method: bi.ConcreteMethod, delegated: delegated}
 
 	for _, qualSlot := range a.qualSlotsByBare[bi.SlotKey] {
 		reqSlots := a.ifaceMethodSets[qualSlot]
@@ -236,8 +261,8 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 			continue
 		}
 		bare := bareSlotKeyOf(qualSlot)
-		if target := rmap[bare]; target != "" {
-			a.addBoxedSlotTarget(qualSlot, target)
+		if target := rmap[bare]; target.method != "" {
+			a.addBoxedSlotTarget(qualSlot, target.method, target.delegated)
 		}
 	}
 }

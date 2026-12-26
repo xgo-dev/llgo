@@ -44,12 +44,17 @@ type mState struct {
 	goidCache        uint64
 	goidCacheEnd     uint64
 
-	// Per-M lock-free GC TLAB bins, mcache spans, and batched local counters.
+	// Per-M lock-free GC TLAB bins, mcache spans, batched counters, and MemProfile cursor.
 	tlab            [48][2]unsafe.Pointer
 	mcache          [48]unsafe.Pointer
+	tlabCharged     uint64
 	localLiveBytes  uint64
 	localTotalAlloc uint64
 	localAllocs     uint64
+	mprofNextSample int64
+	mprofRate       int
+	stackLo         uintptr
+	stackHi         uintptr
 	poolPinP        int32
 	poolPinDepth    uint32
 
@@ -677,17 +682,6 @@ func rtMaybeStepNewG(gp *g) {
 	mp.inlineSpawnDepth--
 }
 
-//go:nosplit
-func rtIncNumG() {
-	if rtMultiM == 0 {
-		rtNumG++
-		rtGoroutinesCreated++
-	} else {
-		rtAtomicXadd64(&rtNumG, 1)
-		rtAtomicXadd64(&rtGoroutinesCreated, 1)
-	}
-}
-
 // newproc spawns a raw function pointer goroutine.
 //
 //go:nosplit
@@ -730,20 +724,4 @@ func newprocFunc(f func()) {
 		rtSynctestOnNewG(gp)
 	}
 	rtMaybeStepNewG(gp)
-}
-
-//go:nosplit
-func rtFinishG(gp *g) {
-	if gp == nil || gp.isMain {
-		return
-	}
-	if rtMultiM == 0 {
-		rtNumG--
-	} else {
-		rtAtomicXadd64(&rtNumG, -1)
-	}
-	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-		rtSynctestOnExitG(gp)
-	}
-	rtFreeG(gp)
 }
