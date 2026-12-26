@@ -247,7 +247,7 @@ func TestCGUVerifyAndFreezeImmutabilityAndViews(t *testing.T) {
 		t.Fatal("missing func lookup must return false")
 	}
 	ff, ok := fc.Func(cgu.ID + ".Compute")
-	if !ok || !ff.Valid() || ff.IsDecl() || ff.Sym() != cgu.ID+".Compute" || ff.Linkage() != lir.LinkExternal || ff.Vis() != lir.VisDefault || ff.Attr() != 0 || ff.Section().Kind != 0 || ff.Platform().Interrupt != "" || ff.Weight() <= 0 {
+	if !ok || !ff.Valid() || ff.IsDecl() || ff.Sym() != cgu.ID+".Compute" || ff.Linkage() != lir.LinkExternal || ff.Vis() != lir.VisDefault || ff.Attr() != 0 || ff.Section().Kind != 0 || ff.Platform().TargetFeatures != "" || ff.Weight() <= 0 {
 		t.Fatalf("FrozenFunc mismatch")
 	}
 	specCopy := ff.SpecCopy()
