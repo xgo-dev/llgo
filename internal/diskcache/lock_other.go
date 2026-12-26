@@ -1,6 +1,6 @@
 //go:build (!unix && !windows) || aix || solaris
 
-package dag
+package diskcache
 
 import (
 	"os"

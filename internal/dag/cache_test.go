@@ -1,6 +1,11 @@
 package dag
 
 import (
+	"crypto/sha256"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -69,4 +74,83 @@ func TestMemoryAdmission(t *testing.T) {
 	if b.Weight(12) != 12 || b.Weight(1024) != 128 || b.Weight(0) != 128 {
 		t.Fatal("large or unestimated tasks must run exclusively")
 	}
+}
+
+func TestArtifactFlightDedupAndAbortSafety(t *testing.T) {
+	var fl ArtifactFlight
+	key := sha256.Sum256([]byte("obj-key"))
+	want := ArtifactRef{Path: "/cache/ab/cd-d", Digest: sha256.Sum256([]byte("obj")), Size: 4 << 20}
+
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	const waiters = 8
+	var wg sync.WaitGroup
+	wg.Add(waiters)
+	for range waiters {
+		go func() {
+			defer wg.Done()
+			ref, err := fl.Do(key, func() (ArtifactRef, error) {
+				calls.Add(1)
+				close(started)
+				<-release
+				return want, nil
+			})
+			if err != nil || ref != want {
+				t.Errorf("ArtifactFlight.Do = (%+v, %v), want (%+v, nil)", ref, err, want)
+			}
+		}()
+	}
+	<-started
+	for fl.Waiters(key) < waiters-1 {
+		runtime.Gosched()
+	}
+	close(release)
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("ArtifactFlight called build %d times, want 1", calls.Load())
+	}
+
+	// Panic (including panic(nil) under GODEBUG=panicnil=1) must wake waiters with
+	// an error and clear the slot for retry.
+	t.Run("leader_panic_nil_and_retry", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		pKey := sha256.Sum256([]byte("panic-nil-key"))
+		leaderReady := make(chan struct{})
+		leaderGo := make(chan struct{})
+		waiterDone := make(chan error, 1)
+
+		go func() {
+			<-leaderReady
+			_, err := fl.Do(pKey, func() (ArtifactRef, error) {
+				return ArtifactRef{}, errors.New("follower should not execute")
+			})
+			waiterDone <- err
+		}()
+
+		didPanic := false
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = fl.Do(pKey, func() (ArtifactRef, error) {
+				close(leaderReady)
+				for fl.Waiters(pKey) == 0 {
+					runtime.Gosched()
+				}
+				close(leaderGo)
+				didPanic = true
+				panic(nil)
+			})
+		}()
+		<-leaderGo
+		if !didPanic {
+			t.Fatal("leader did not execute panic")
+		}
+		if err := <-waiterDone; !errors.Is(err, errInFlightAborted) {
+			t.Fatalf("waiter error = %v, want errInFlightAborted", err)
+		}
+		got, err := fl.Do(pKey, func() (ArtifactRef, error) { return want, nil })
+		if err != nil || got != want {
+			t.Fatalf("retry after panic = (%+v, %v), want (%+v, nil)", got, err, want)
+		}
+	})
 }

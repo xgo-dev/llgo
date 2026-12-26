@@ -1,6 +1,6 @@
 //go:build windows
 
-package dag
+package diskcache
 
 import (
 	"os"

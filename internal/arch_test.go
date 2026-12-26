@@ -1,9 +1,9 @@
-// Package newgenarch_test enforces the LLGo NewGen one-way layered import DAG
+// Package arch_test enforces the LLGo one-way layered import DAG
 // mechanically in `go test`. Because `go build` only rejects import cycles and
 // does NOT forbid illegal acyclic layer skips (such as internal/lower importing
 // internal/opt, or a public package importing "C" or LLVM), this test verifies:
 //  1. Complete coverage: every production Go package in the repository MUST
-//     appear in newGenLayerRules (no unlisted packages).
+//     appear in packageLayerRules (no unlisted packages).
 //  2. Direct in-module import whitelists across all packages.
 //  3. Forbidden `import "C"` and LLVM imports on non-LLVM layers.
 //  4. Transitive dependency closure of all 7 public packages (zero CGo, zero
@@ -12,7 +12,7 @@
 //  6. Negative counterexample self-tests proving the guardrail itself catches
 //     violations (unlisted packages, build -> import "C", internal/lower ->
 //     internal/opt, and transitive LLVM reachability from public packages).
-package newgenarch_test
+package arch_test
 
 import (
 	"fmt"
@@ -37,7 +37,7 @@ type layerRule struct {
 	allowedStdlibOnly    []string // Optional strict stdlib allowlist (e.g. ["unsafe"])
 }
 
-var publicNewGenPackages = []string{
+var publicPackages = []string{
 	"diag",
 	"target",
 	"directive",
@@ -47,9 +47,9 @@ var publicNewGenPackages = []string{
 	"build",
 }
 
-// newGenLayerRules covers every production Go package boundary in the repo.
+// packageLayerRules covers every production Go package boundary in the repo.
 // discoverRepoPackages fails CI if any production Go package is missing here.
-var newGenLayerRules = map[string]layerRule{
+var packageLayerRules = map[string]layerRule{
 	// Public L0-L3 (strictly pure Go: zero CGo, zero LLVM, zero internal/*)
 	"diag":      {},
 	"target":    {},
@@ -59,15 +59,16 @@ var newGenLayerRules = map[string]layerRule{
 	"packages":  {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"build":     {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages"}},
 
-	// CLI entrypoint (wires internal/dag and internal/backend/llvm)
+	// CLI entrypoint (wires internal/dag, internal/toolcompile, and internal/backend/llvm)
 	"cmd/llgo": {
-		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/backend/llvm"},
+		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/toolcompile", "internal/backend/llvm"},
 		allowLLVM:            true,
 	},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/bincodec":          {stdlibOnly: true},
 	"internal/bitvec":            {stdlibOnly: true},
+	"internal/diskcache":         {stdlibOnly: true},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
@@ -102,7 +103,8 @@ var newGenLayerRules = map[string]layerRule{
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain"}},
-	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
 }
@@ -188,7 +190,7 @@ func scanPackageImports(repoRoot, pkgRel string) ([]string, bool, error) {
 	return imports, foundGo, nil
 }
 
-// checkImportBoundaries audits all existing NewGen packages under repoRoot for
+// checkImportBoundaries audits all existing packages under repoRoot for
 // unlisted packages, direct whitelist violations, forbidden CGo/LLVM imports,
 // and transitive leaks from the 7 public packages.
 func checkImportBoundaries(repoRoot string) []string {
@@ -200,13 +202,13 @@ func checkImportBoundaries(repoRoot string) []string {
 		violations = append(violations, fmt.Sprintf("discover packages: %v", err))
 	} else {
 		for _, pkgRel := range discovered {
-			if _, ok := newGenLayerRules[pkgRel]; !ok {
+			if _, ok := packageLayerRules[pkgRel]; !ok {
 				violations = append(violations, fmt.Sprintf("%s: unlisted production Go package (add explicit layer rule in internal/arch_test.go)", pkgRel))
 			}
 		}
 	}
 
-	for pkgRel, rule := range newGenLayerRules {
+	for pkgRel, rule := range packageLayerRules {
 		imports, exists, err := scanPackageImports(repoRoot, pkgRel)
 		if err != nil {
 			violations = append(violations, err.Error())
@@ -245,7 +247,7 @@ func checkImportBoundaries(repoRoot string) []string {
 
 	// Walk transitive in-module dependencies from every public package to ensure
 	// zero transitive reachability to CGo, LLVM, or internal/* packages.
-	for _, pub := range publicNewGenPackages {
+	for _, pub := range publicPackages {
 		if _, ok := directGraph[pub]; !ok {
 			continue
 		}
@@ -287,7 +289,7 @@ func checkImportBoundaries(repoRoot string) []string {
 	return violations
 }
 
-func TestNewGenImportLayerBoundaries(t *testing.T) {
+func TestImportLayerBoundaries(t *testing.T) {
 	repoRoot := filepath.Clean("..")
 	if violations := checkImportBoundaries(repoRoot); len(violations) > 0 {
 		for _, v := range violations {
@@ -297,7 +299,7 @@ func TestNewGenImportLayerBoundaries(t *testing.T) {
 
 	// Verify actual transitive dependency closure via `go list` across all 7 public packages.
 	args := []string{"list", "-f", `{{.ImportPath}}: {{range .Deps}}{{.}} {{end}}`}
-	for _, p := range publicNewGenPackages {
+	for _, p := range publicPackages {
 		args = append(args, "./"+p)
 	}
 	cmd := exec.Command("go", args...)
@@ -429,6 +431,33 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
 			t.Fatal("expected guardrail to reject internal/opt/escape importing internal/coro, got 0 violations")
+		}
+	})
+
+	t.Run("dag_import_toolcompile", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/dag/bad.go", "package dag\nimport _ \"github.com/xgo-dev/llgo/internal/toolcompile\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/dag importing internal/toolcompile, got 0 violations")
+		}
+	})
+
+	t.Run("toolcompile_import_dag", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/toolcompile/bad.go", "package toolcompile\nimport _ \"github.com/xgo-dev/llgo/internal/dag\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/toolcompile importing internal/dag, got 0 violations")
+		}
+	})
+
+	t.Run("diskcache_import_module", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/diskcache/bad.go", "package diskcache\nimport _ \"github.com/xgo-dev/llgo/target\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/diskcache importing non-stdlib package, got 0 violations")
 		}
 	})
 
