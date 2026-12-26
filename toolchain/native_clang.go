@@ -88,90 +88,110 @@ func wellKnownPathMatchesMajor(cand, wantMajor string) bool {
 	return true
 }
 
-func findLLVMConfigForMajor(wantMajor string) (string, string) {
-	if wantMajor == "" {
-		return "", ""
-	}
+// anchoredLLVMConfigCandidates returns the exact ordered, deduplicated list of
+// existing llvm-config executables considered by clang-anchored discovery for
+// anchorDir and clangMajor. Both cold discovery and warm-cache revalidation
+// derive from this single candidate list.
+func anchoredLLVMConfigCandidates(anchorDir, clangMajor string) []string {
+	var out []string
 	seen := make(map[string]bool)
-	checkCand := func(cand string) (string, string, bool) {
+	add := func(cand string) {
 		p, ok := checkExecutable(cand)
 		if !ok || seen[p] {
-			return "", "", false
+			return
 		}
 		seen[p] = true
-		ver, err := runTrimmed(p, "--version")
-		if err != nil || versionMajor(ver) != wantMajor {
-			return "", "", false
-		}
-		return p, ver, true
+		out = append(out, p)
+	}
+	if anchorDir != "" {
+		add(filepath.Join(anchorDir, withExe("llvm-config")))
+	}
+	if clangMajor == "" {
+		return out
 	}
 	for _, cand := range wellKnownLLVMToolPaths("llvm-config") {
-		if !wellKnownPathMatchesMajor(cand, wantMajor) {
+		if !wellKnownPathMatchesMajor(cand, clangMajor) {
 			continue
 		}
-		if p, ver, ok := checkCand(cand); ok {
-			return p, ver
-		}
+		add(cand)
 	}
-	for _, name := range []string{"llvm-config-" + wantMajor, "llvm-config"} {
+	for _, name := range []string{"llvm-config-" + clangMajor, "llvm-config"} {
 		if p, err := exec.LookPath(name); err == nil {
-			if cfg, ver, ok := checkCand(p); ok {
-				return cfg, ver
-			}
+			add(p)
 		}
 	}
-	return "", ""
+	return out
 }
 
-func hasMajorMatchedLLVMConfigCandidate(major string) bool {
-	if major == "" {
+func statToolPath(p string) (cachedToolStat, bool) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return cachedToolStat{}, false
+	}
+	return cachedToolStat{
+		Path:      p,
+		Size:      info.Size(),
+		ModTimeNS: info.ModTime().UnixNano(),
+		IsDir:     info.IsDir(),
+	}, true
+}
+
+func cachedToolStatMatches(st cachedToolStat) bool {
+	info, err := os.Stat(st.Path)
+	if err != nil {
 		return false
 	}
-	for _, cand := range wellKnownLLVMToolPaths("llvm-config") {
-		if strings.Contains(cand, "llvm-"+major) || strings.Contains(cand, "llvm@"+major) {
-			if _, ok := checkExecutable(cand); ok {
-				return true
-			}
+	return info.IsDir() == st.IsDir && info.Size() == st.Size && info.ModTime().UnixNano() == st.ModTimeNS
+}
+
+func cachedToolStatsMatchPaths(recorded []cachedToolStat, currentPaths []string) bool {
+	if len(recorded) != len(currentPaths) {
+		return false
+	}
+	for i, st := range recorded {
+		if st.Path != currentPaths[i] || !cachedToolStatMatches(st) {
+			return false
 		}
 	}
-	if _, err := exec.LookPath("llvm-config-" + major); err == nil {
-		return true
+	return true
+}
+
+func findToolInDir(dir, name string) string {
+	if dir == "" {
+		return ""
 	}
-	return false
+	if p, ok := checkExecutable(filepath.Join(dir, withExe(name))); ok {
+		return p
+	}
+	return ""
 }
 
 func findLinkerInDir(dir string, spec *target.Spec) string {
 	if dir == "" {
 		return ""
 	}
-	check := func(name string) string {
-		if p, ok := checkExecutable(filepath.Join(dir, withExe(name))); ok {
-			return p
-		}
-		return ""
-	}
 	if spec != nil && spec.Linker != "" {
-		if p := check(spec.Linker); p != "" {
+		if p := findToolInDir(dir, spec.Linker); p != "" {
 			return p
 		}
 	}
 	if spec != nil && spec.IsWasm() {
-		return check("wasm-ld")
+		return findToolInDir(dir, "wasm-ld")
 	}
 	if (spec != nil && spec.IsWindows()) || (spec == nil && runtime.GOOS == "windows") {
-		if p := check("lld-link"); p != "" {
+		if p := findToolInDir(dir, "lld-link"); p != "" {
 			return p
 		}
-		return check("ld.lld")
+		return findToolInDir(dir, "ld.lld")
 	}
 	if (spec != nil && spec.IsDarwin()) || (spec == nil && runtime.GOOS == "darwin") {
 		if runtime.GOOS == "darwin" {
 			return ""
 		}
-		if p := check("ld64.lld"); p != "" {
+		if p := findToolInDir(dir, "ld64.lld"); p != "" {
 			return p
 		}
-		return check("ld.lld")
+		return findToolInDir(dir, "ld.lld")
 	}
-	return check("ld.lld")
+	return findToolInDir(dir, "ld.lld")
 }

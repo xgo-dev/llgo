@@ -258,6 +258,125 @@ func TestResolveNativeClangAnchorMajorMatchedLLVMConfigFallback(t *testing.T) {
 	if ntApple.LLVMConfig != "" || ntApple.LLVMVersion != "" {
 		t.Fatalf("Apple clang must not adopt upstream llvm-config; got %+v", ntApple)
 	}
+
+	// If anchorDir has clang + clang++ (without linker), clang++ must stay
+	// paired with anchorDir even when linker discovery falls back to
+	// llvm-config --bindir (which also has its own clang++).
+	distroClangXX := filepath.Join(distroDir, "clang++")
+	if err := os.WriteFile(distroClangXX, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ntPairedCXX, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: distroClang})
+	if err != nil {
+		t.Fatalf("ResolveNative(paired clang++): %v", err)
+	}
+	if ntPairedCXX.ClangXX != distroClangXX {
+		t.Fatalf("ClangXX = %q, want anchor sibling %q", ntPairedCXX.ClangXX, distroClangXX)
+	}
+	if ntPairedCXX.Linker != filepath.Join(llvm23Dir, "wasm-ld") {
+		t.Fatalf("Linker = %q, want fallback bindir %q", ntPairedCXX.Linker, filepath.Join(llvm23Dir, "wasm-ld"))
+	}
+}
+
+func TestResolveNativeAnchoredCacheRejectedHitAndBarePathInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("shell script mock tools require POSIX host")
+	}
+	origProbe := probeWellKnownPaths
+	probeWellKnownPaths = false
+	t.Cleanup(func() { probeWellKnownPaths = origProbe })
+
+	t.Setenv("LLGO_LLVM_CONFIG", "")
+	t.Setenv("LLVM_CONFIG", "")
+
+	anchorDir := filepath.Join(t.TempDir(), "llvm-23", "bin")
+	pathDir := filepath.Join(t.TempDir(), "path-bin")
+	for _, dir := range []string{anchorDir, pathDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probeLog := filepath.Join(t.TempDir(), "probes.log")
+	clang23 := filepath.Join(anchorDir, "clang")
+	clangBody := "#!/bin/sh\necho clang >> \"" + probeLog + "\"\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 23.1.8\" ;;\n  -dumpversion) echo \"23.1.8\" ;;\nesac\n"
+	if err := os.WriteFile(clang23, []byte(clangBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(anchorDir, "wasm-ld"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Install a broken sibling llvm-config (exits 1) so it exists but is rejected.
+	brokenSibling := filepath.Join(anchorDir, "llvm-config")
+	brokenBody := "#!/bin/sh\necho sibling >> \"" + probeLog + "\"\nexit 1\n"
+	if err := os.WriteFile(brokenSibling, []byte(brokenBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", anchorDir+string(os.PathListSeparator)+pathDir)
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+
+	// 1. Cold probe rejects the broken sibling llvm-config and caches its stat snapshot.
+	nt1, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("cold ResolveNative: %v", err)
+	}
+	if nt1.LLVMConfig != "" || nt1.LLVMVersion != "23.1.8" {
+		t.Fatalf("cold result = %+v, want empty LLVMConfig and LLVMVersion 23.1.8", nt1)
+	}
+	probesAfterCold, err := os.ReadFile(probeLog)
+	if err != nil || len(probesAfterCold) == 0 {
+		t.Fatalf("expected cold probe to execute mock tools, log=%q err=%v", string(probesAfterCold), err)
+	}
+
+	// 2. Warm probe with the unchanged broken sibling MUST hit cache with zero subprocesses.
+	nt2, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("warm ResolveNative: %v", err)
+	}
+	if nt2.Fingerprint() != nt1.Fingerprint() || nt2.LLVMConfig != "" {
+		t.Fatalf("warm result mismatch: got %+v, want %+v", nt2, nt1)
+	}
+	probesAfterWarm, err := os.ReadFile(probeLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(probesAfterWarm) != string(probesAfterCold) {
+		t.Fatalf("warm cache hit spawned unexpected subprocesses: before=%q after=%q",
+			string(probesAfterCold), string(probesAfterWarm))
+	}
+
+	// 3. Remove broken sibling so no llvm-config candidates exist, cache that
+	//    empty-candidate result, then install a bare `llvm-config` (matching
+	//    major 23) on PATH without changing PATH -> must invalidate and adopt it.
+	if err := os.Remove(brokenSibling); err != nil {
+		t.Fatal(err)
+	}
+	ntNoCands, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative with no llvm-config candidates: %v", err)
+	}
+	if ntNoCands.LLVMConfig != "" || ntNoCands.LLVMVersion != "23.1.8" {
+		t.Fatalf("no-candidates result = %+v, want empty LLVMConfig and LLVMVersion 23.1.8", ntNoCands)
+	}
+	barePathCfg := filepath.Join(pathDir, "llvm-config")
+	cfg23Body := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"23.1.8\" ;;\n  --bindir) echo \"" + pathDir + "\" ;;\nesac\n"
+	if err := os.WriteFile(barePathCfg, []byte(cfg23Body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nt3, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative after bare PATH llvm-config added: %v", err)
+	}
+	if nt3.LLVMConfig != barePathCfg || nt3.LLVMVersion != "23.1.8" {
+		t.Fatalf("expected bare PATH llvm-config %q to be adopted, got %+v", barePathCfg, nt3)
+	}
+	if nt3.Linker != filepath.Join(anchorDir, "wasm-ld") {
+		t.Fatalf("linker = %q, want anchor sibling %q", nt3.Linker, filepath.Join(anchorDir, "wasm-ld"))
+	}
 }
 
 func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
