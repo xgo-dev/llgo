@@ -17,6 +17,8 @@ const (
 type pollDesc struct {
 	fd      uintptr
 	seq     uint64 // monotonic generation incremented on close; preserved across pool reuse
+	rseq    uint64 // monotonic read-deadline generation; preserved across pool reuse
+	wseq    uint64 // monotonic write-deadline generation; preserved across pool reuse
 	closing bool
 	rready  bool
 	wready  bool
@@ -140,12 +142,21 @@ func rtPollReady(pd *pollDesc, mode int) {
 
 //go:nosplit
 func rtPollReadDeadline(arg unsafe.Pointer) {
-	pd := (*pollDesc)(arg)
+	t := (*rtTimer)(arg)
+	if t == nil {
+		return
+	}
+	pd := (*pollDesc)(t.pollPD)
 	if pd == nil {
 		return
 	}
 	rtPollLock.lock()
+	if pd.closing || pd.rt != t || pd.rseq != t.pollSeq {
+		rtPollLock.unlock()
+		return
+	}
 	pd.rd = -1
+	pd.rt = nil
 	rg, wg := rtPollTakeWaitersLocked(pd, 'r')
 	rtPollLock.unlock()
 	rtPollWakePair(rg, wg)
@@ -153,12 +164,21 @@ func rtPollReadDeadline(arg unsafe.Pointer) {
 
 //go:nosplit
 func rtPollWriteDeadline(arg unsafe.Pointer) {
-	pd := (*pollDesc)(arg)
+	t := (*rtTimer)(arg)
+	if t == nil {
+		return
+	}
+	pd := (*pollDesc)(t.pollPD)
 	if pd == nil {
 		return
 	}
 	rtPollLock.lock()
+	if pd.closing || pd.wt != t || pd.wseq != t.pollSeq {
+		rtPollLock.unlock()
+		return
+	}
 	pd.wd = -1
+	pd.wt = nil
 	rg, wg := rtPollTakeWaitersLocked(pd, 'w')
 	rtPollLock.unlock()
 	rtPollWakePair(rg, wg)
@@ -212,15 +232,21 @@ func rtPollAllocDesc() *pollDesc {
 		rtPollFree = pd.link
 		all := pd.allLink
 		seq := pd.seq
+		rseq := pd.rseq
+		wseq := pd.wseq
 		memclrNoHeapPointers(unsafe.Pointer(pd), unsafe.Sizeof(pollDesc{}))
 		pd.allLink = all
 		pd.seq = seq
+		pd.rseq = rseq
+		pd.wseq = wseq
 		rtPollLock.unlock()
 		return pd
 	}
 	rtPollLock.unlock()
 	pd := (*pollDesc)(rtAllocZeroed(unsafe.Sizeof(pollDesc{})))
 	pd.seq = 1
+	pd.rseq = 1
+	pd.wseq = 1
 	rtPollLock.lock()
 	pd.allLink = rtPollAll
 	rtPollAll = pd
@@ -232,10 +258,16 @@ func rtPollAllocDesc() *pollDesc {
 func rtPollOpen(fd uintptr) (uintptr, int) {
 	rtPollServerInit()
 	pd := rtPollAllocDesc()
+	rtPollLock.lock()
 	pd.fd = fd
+	pd.rseq++
+	pd.wseq++
+	rtPollLock.unlock()
 	if errno := netpollOpen(fd, pd); errno != 0 {
 		rtPollLock.lock()
 		pd.seq++
+		pd.rseq++
+		pd.wseq++
 		pd.link = rtPollFree
 		rtPollFree = pd
 		rtPollLock.unlock()
@@ -253,6 +285,8 @@ func rtPollClose(ctx uintptr) {
 	rtPollLock.lock()
 	pd.closing = true
 	pd.seq++
+	pd.rseq++
+	pd.wseq++
 	rt := pd.rt
 	pd.rt = nil
 	wt := pd.wt
@@ -263,10 +297,10 @@ func rtPollClose(ctx uintptr) {
 	rtPollLock.unlock()
 
 	if rt != nil {
-		rtTimerStop(unsafe.Pointer(rt))
+		rtTimerCancel(unsafe.Pointer(rt))
 	}
 	if wt != nil {
-		rtTimerStop(unsafe.Pointer(wt))
+		rtTimerCancel(unsafe.Pointer(wt))
 	}
 	if fd != 0 {
 		netpollClose(fd)
@@ -472,27 +506,44 @@ func rtPollSetDeadline(ctx uintptr, d int64, mode int) {
 	var newRT, newWT *rtTimer
 	var rg, wg *g
 
+	// Allocate unarmed timers strictly outside rtPollLock (leaf-lock order).
+	// They are published under rtPollLock after checking pd.closing and armed
+	// onto the live timer heap only after rtPollLock is released.
 	if deadline > 0 {
 		if mode == 'r' || mode == 'r'+'w' {
-			newRT = (*rtTimer)(rtTimerNewRaw(deadline, 0, rtRawFn1Ptr(rtPollReadDeadline), unsafe.Pointer(pd)))
+			newRT = rtTimerAllocPoll(rtRawFn1Ptr(rtPollReadDeadline), unsafe.Pointer(pd))
 		}
 		if mode == 'w' || mode == 'r'+'w' {
-			newWT = (*rtTimer)(rtTimerNewRaw(deadline, 0, rtRawFn1Ptr(rtPollWriteDeadline), unsafe.Pointer(pd)))
+			newWT = rtTimerAllocPoll(rtRawFn1Ptr(rtPollWriteDeadline), unsafe.Pointer(pd))
 		}
 	}
 
 	rtPollLock.lock()
+	if pd.closing {
+		rtPollLock.unlock()
+		return
+	}
 	if mode == 'r' || mode == 'r'+'w' {
+		pd.rseq++
 		pd.rd = deadline
 		oldRT = pd.rt
+		if newRT != nil {
+			newRT.when = deadline
+			newRT.pollSeq = pd.rseq
+		}
 		pd.rt = newRT
 		if deadline < 0 {
 			rg, _ = rtPollTakeWaitersLocked(pd, 'r')
 		}
 	}
 	if mode == 'w' || mode == 'r'+'w' {
+		pd.wseq++
 		pd.wd = deadline
 		oldWT = pd.wt
+		if newWT != nil {
+			newWT.when = deadline
+			newWT.pollSeq = pd.wseq
+		}
 		pd.wt = newWT
 		if deadline < 0 {
 			_, wg = rtPollTakeWaitersLocked(pd, 'w')
@@ -501,10 +552,16 @@ func rtPollSetDeadline(ctx uintptr, d int64, mode int) {
 	rtPollLock.unlock()
 
 	if oldRT != nil {
-		rtTimerStop(unsafe.Pointer(oldRT))
+		rtTimerCancel(unsafe.Pointer(oldRT))
 	}
 	if oldWT != nil {
-		rtTimerStop(unsafe.Pointer(oldWT))
+		rtTimerCancel(unsafe.Pointer(oldWT))
+	}
+	if newRT != nil {
+		rtTimerArmCancelable(newRT)
+	}
+	if newWT != nil {
+		rtTimerArmCancelable(newWT)
 	}
 	rtPollWakePair(rg, wg)
 }
@@ -517,6 +574,8 @@ func rtPollUnblock(ctx uintptr) {
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	rtPollLock.lock()
 	pd.closing = true
+	pd.rseq++
+	pd.wseq++
 	rt := pd.rt
 	pd.rt = nil
 	wt := pd.wt
@@ -525,10 +584,10 @@ func rtPollUnblock(ctx uintptr) {
 	rtPollLock.unlock()
 
 	if rt != nil {
-		rtTimerStop(unsafe.Pointer(rt))
+		rtTimerCancel(unsafe.Pointer(rt))
 	}
 	if wt != nil {
-		rtTimerStop(unsafe.Pointer(wt))
+		rtTimerCancel(unsafe.Pointer(wt))
 	}
 	rtPollWakePair(rg, wg)
 	netpollBreak()

@@ -55,6 +55,61 @@ func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
 	return unsafe.Pointer(t)
 }
 
+// rtTimerAllocPoll allocates an unarmed netpoll deadline timer strictly outside
+// rtPollLock and rtTimerLock. rawArg points to t itself so GC keeps both t and
+// t.pollPD rooted while in rtTimerFireBatch.
+//
+//go:nosplit
+func rtTimerAllocPoll(cb, pd unsafe.Pointer) *rtTimer {
+	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+	t.rawCb = cb
+	t.rawArg = unsafe.Pointer(t)
+	t.pollPD = pd
+	t.heapIdx = -1
+	return t
+}
+
+// rtTimerArmCancelable pushes a pre-allocated poll timer onto the live timer
+// heap unless rtTimerCancel already marked it canceled before arm ran.
+//
+//go:nosplit
+func rtTimerArmCancelable(t *rtTimer) {
+	if t == nil || t.when <= 0 {
+		return
+	}
+	rtTimerLockForPush()
+	if !t.canceled {
+		t.active = true
+		rtTimerHeapPushLocked(t)
+		rtTimerLock.unlock()
+		rtTimerNotifySched()
+		return
+	}
+	rtTimerLock.unlock()
+}
+
+// rtTimerCancel permanently cancels a one-shot poll timer, removing it from
+// the timer heap if active and blocking any racing rtTimerArmCancelable call.
+// t.canceled is a permanent one-way latch for poll-owned timers and is never
+// cleared (rtTimerReset refuses to re-arm a canceled timer).
+//
+//go:nosplit
+func rtTimerCancel(p unsafe.Pointer) bool {
+	if p == nil {
+		return false
+	}
+	t := (*rtTimer)(p)
+	rtTimerLock.lock()
+	t.canceled = true
+	was := t.active
+	if was {
+		rtTimerHeapRemoveLocked(t)
+		t.active = false
+	}
+	rtTimerLock.unlock()
+	return was
+}
+
 //go:nosplit
 func rtTimerStop(p unsafe.Pointer) bool {
 	if p == nil {
@@ -81,6 +136,10 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 		rtTimerLockForPush()
 	} else {
 		rtTimerLock.lock()
+	}
+	if t.canceled {
+		rtTimerLock.unlock()
+		return false
 	}
 	was := t.active
 	if was {

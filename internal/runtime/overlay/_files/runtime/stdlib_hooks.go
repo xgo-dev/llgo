@@ -382,13 +382,16 @@ func syscallNow() (sec int64, nsec int32) {
 }
 
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork
-func syscallBeforeFork() {}
+//go:nosplit
+func syscallBeforeFork() { gcBeforeFork() }
 
 //go:linkname syscallAfterFork syscall.runtime_AfterFork
-func syscallAfterFork() {}
+//go:nosplit
+func syscallAfterFork() { gcAfterFork() }
 
 //go:linkname syscallAfterForkInChild syscall.runtime_AfterForkInChild
-func syscallAfterForkInChild() {}
+//go:nosplit
+func syscallAfterForkInChild() { gcAfterForkInChild() }
 
 //go:linkname syscallBeforeExec syscall.runtime_BeforeExec
 func syscallBeforeExec() {}
@@ -490,15 +493,29 @@ func reflectVerifyNotInHeapPtr(p uintptr) bool { _ = p; return true }
 
 //go:linkname reflectTypedmemclrpartial reflect.typedmemclrpartial
 func reflectTypedmemclrpartial(t *_type, ptr unsafe.Pointer, off, size uintptr) {
-	_ = t
-	memclrNoHeapPointers(unsafe.Add(ptr, off), size)
+	// Per Go's reflect.typedmemclrpartial ABI, ptr already points off bytes
+	// into the value; do not re-apply off.
+	_ = off
+	if ptr == nil || size == 0 {
+		return
+	}
+	if t != nil && t.PtrBytes > 0 {
+		gcWriteBarrierRange(ptr, size)
+	}
+	memclrNoHeapPointers(ptr, size)
 }
 
 //go:linkname reflectTypedarrayclear reflect.typedarrayclear
 func reflectTypedarrayclear(elemT *_type, ptr unsafe.Pointer, n int) {
-	if elemT != nil && n > 0 {
-		memclrNoHeapPointers(ptr, elemT.Size_*uintptr(n))
+	if elemT == nil || ptr == nil || n <= 0 || elemT.Size_ == 0 {
+		return
 	}
+	total := elemT.Size_ * uintptr(n)
+	if elemT.PtrBytes > 0 {
+		wbSize := uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
+		gcWriteBarrierRange(ptr, wbSize)
+	}
+	memclrNoHeapPointers(ptr, total)
 }
 
 //go:linkname reflectTypedslicecopy reflect.typedslicecopy
@@ -506,7 +523,27 @@ func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
 	if elemT == nil {
 		return 0
 	}
-	return slicecopy(dst.Data, dst.Len, src.Data, src.Len, elemT.Size_)
+	n := dst.Len
+	if src.Len < n {
+		n = src.Len
+	}
+	if n <= 0 {
+		return 0
+	}
+	if elemT.Size_ == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {
+		return n
+	}
+	total := elemT.Size_ * uintptr(n)
+	var wbSize uintptr
+	if elemT.PtrBytes > 0 {
+		wbSize = uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
+		gcWriteBarrierRange(dst.Data, wbSize)
+	}
+	memmove(dst.Data, src.Data, total)
+	if wbSize > 0 {
+		gcWriteBarrierRange(dst.Data, wbSize)
+	}
+	return n
 }
 
 //go:linkname reflectGrowslice reflect.growslice

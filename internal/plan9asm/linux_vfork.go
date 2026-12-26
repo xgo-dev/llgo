@@ -102,6 +102,9 @@ func appendLinuxRawVforkSyscallIR(irText, triple, goarch string) string {
 	if !strings.Contains(irText, memcpyName+"(") {
 		sb.WriteString(memcpyDecl)
 	}
+	if !strings.Contains(irText, `"runtime.gcAfterCOWForkInChild"`) {
+		sb.WriteString("declare void @\"runtime.gcAfterCOWForkInChild\"()\n")
+	}
 	fmt.Fprintf(&sb, "define { %s, %s } @\"syscall.rawVforkSyscall\"(%s %%trap, %s %%a1, %s %%a2, %s %%a3) nounwind {\n",
 		wordTy, wordTy, wordTy, wordTy, wordTy, wordTy)
 	sb.WriteString("entry:\n")
@@ -134,8 +137,16 @@ func appendLinuxRawVforkSyscallIR(irText, triple, goarch string) string {
 	sb.WriteString("  br label %do_syscall\n")
 	sb.WriteString("do_syscall:\n")
 	fmt.Fprintf(&sb, "  %%effA1 = phi %s [ %%a1AfterClone, %%entry ], [ %%bufInt, %%clone3_copy ]\n", wordTy)
+	sb.WriteString("  %isForkClone = phi i1 [ %stripClone, %entry ], [ %c3NoStk, %clone3_copy ]\n")
 	sb.WriteString(asmStmt)
 	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "  %%isChild = icmp eq %s %%ret, 0\n", wordTy)
+	sb.WriteString("  %doChildReset = and i1 %isChild, %isForkClone\n")
+	sb.WriteString("  br i1 %doChildReset, label %child_reset, label %done\n")
+	sb.WriteString("child_reset:\n")
+	sb.WriteString("  call void @\"runtime.gcAfterCOWForkInChild\"()\n")
+	sb.WriteString("  br label %done\n")
+	sb.WriteString("done:\n")
 	fmt.Fprintf(&sb, "  %%isErr = icmp uge %s %%ret, -4095\n", wordTy)
 	fmt.Fprintf(&sb, "  %%r1 = select i1 %%isErr, %s -1, %s %%ret\n", wordTy, wordTy)
 	fmt.Fprintf(&sb, "  %%neg = sub %s 0, %%ret\n", wordTy)

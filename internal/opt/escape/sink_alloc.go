@@ -43,6 +43,21 @@ func planColdEntryAllocSplits(
 	facts *ipa.ProgramFacts,
 	opts Options,
 ) []allocSplitPlan {
+	// Never sink entry-block allocations in functions that call
+	// syscall.runtime_BeforeFork: stdlib forkAndExecInChild pre-declares
+	// escaping locals (e.g. err1, pgrp) at function entry specifically so all
+	// heap allocations complete strictly before runtime_BeforeFork acquires
+	// fork/heap locks and clones the process.
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op() == goir.OpCall && v.SymName() == "syscall.runtime_BeforeFork" {
+				return nil
+			}
+		}
+	}
+
 	// Exclude explicit named-result slots (required by checkFunc to stay in b0).
 	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
 	for ri := range fn.NumResultSlots() {

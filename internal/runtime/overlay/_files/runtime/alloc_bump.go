@@ -32,6 +32,18 @@ func gcSTWPark() {}
 func gcSTWWait(seq uint32) { _ = seq }
 
 //go:nosplit
+func gcBeforeFork() {}
+
+//go:nosplit
+func gcAfterFork() {}
+
+//go:nosplit
+func gcAfterForkInChild() {}
+
+//go:nosplit
+func gcAfterCOWForkInChild() {}
+
+//go:nosplit
 func gcFlushAndReleaseMCache(mp *mState) { _ = mp }
 
 //go:nosplit

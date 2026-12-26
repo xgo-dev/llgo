@@ -101,7 +101,7 @@ TEXT ·rawVforkSyscall(SB),NOSPLIT|NOFRAME,$0-24
 				t.Fatalf("got %d files, want 1", len(unit.Files))
 			}
 			ir := unit.Files[0].IR
-			for _, want := range []string{tc.wantWord, tc.wantTrap, tc.wantAsm, "-16641", "435", "-4095"} {
+			for _, want := range []string{tc.wantWord, tc.wantTrap, tc.wantAsm, "-16641", "435", "-4095", `call void @"runtime.gcAfterCOWForkInChild"()`} {
 				if !strings.Contains(ir, want) {
 					t.Errorf("IR missing %q:\n%s", want, ir)
 				}
