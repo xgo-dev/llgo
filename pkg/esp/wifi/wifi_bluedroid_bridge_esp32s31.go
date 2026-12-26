@@ -7,7 +7,6 @@ package wifi
 
 import "github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
 
-func bluedroidTimerStats()   { bluedroid.TimerStats() }
+func bluedroidTimerStats()      { bluedroid.TimerStats() }
 func bluedroidPoolMark() uint32 { return bluedroid.PoolMark() }
-func bluedroidPoolReset(off uint32) { bluedroid.PoolReset(off) }
-func bluedroidSramHistReset() { bluedroid.SramHistReset() }
+func bluedroidSramHistReset()   { bluedroid.SramHistReset() }

@@ -46,9 +46,8 @@ func getAPConfig(ssid *uint8, ssidMax int32, ssidLen *int32,
 }
 func scanStart(blocking int32) int32 { _ = blocking; return errUnsupported }
 
-// ScratchMark/PoolReset are no-ops on the stub build (no SRAM scratch pool).
-func ScratchMark() uint32  { return 0 }
-func PoolReset(off uint32) { _ = off }
+// ScratchMark is a no-op on the stub build (no SRAM scratch pool).
+func ScratchMark() uint32 { return 0 }
 func scanFetch(out *ApInfo, max int32, count *int32) int32 {
 	_, _, _ = out, max, count
 	return errUnsupported
@@ -116,8 +115,6 @@ func setMgmtRate(rate int32) int32 { return errUnsupported }
 
 func SetMgmtRate(rate int) error { return errOf(errUnsupported) }
 
-func KeepAwake(en bool) {}
-
 func TxDoneCounts() int { return 0 }
 
 func RateCbInstall() {}
@@ -127,7 +124,7 @@ func TxDoneInstall() {}
 func LockBSSID(bssid [6]uint8, channel int) {}
 
 func BlockStats() {}
-func TaskStats() {}
+func TaskStats()  {}
 
 // gosched is a no-op on the host: the stub build never runs the subscriber
 // poller, and the host scheduler has no fibers to hand off to.
