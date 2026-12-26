@@ -29,60 +29,65 @@ func EncodePackage(p *Package) ([]byte, error) {
 		ids[i] = TypeID(i)
 	}
 	t := irTables{
-		types: ids[1:], typeRemap: ids,
-		symbols: p.symbols, files: p.srcFiles, funcs: make([]encodedFunc, len(p.funcs)),
-		remapLoc: func(loc SrcLoc) SrcLoc { return loc },
+		types:     ids[1:],
+		typeRemap: ids,
+		symbols:   p.symbols,
+		files:     p.srcFiles,
+		funcs:     make([]encodedFunc, len(p.funcs)),
+		remapLoc:  func(loc SrcLoc) SrcLoc { return loc },
 	}
+	// Encode the SSA section even for declarations. Their debug
+	// descriptors and those of defined functions use the same section.
 	for i, rec := range p.funcs {
 		t.funcs[i] = encodedFunc{rec: rec, withBody: true}
 	}
 	buf := encodeIR(p, t, packageIRMagic)
-	uintv := func(n uint64) { buf = binary.AppendUvarint(buf, n) }
-	sint := func(n int64) { buf = binary.AppendVarint(buf, n) }
-	str := func(s string) { uintv(uint64(len(s))); buf = append(buf, s...) }
-	blob := func(b []byte) { uintv(uint64(len(b))); buf = append(buf, b...) }
+	putUvar := func(n uint64) { buf = binary.AppendUvarint(buf, n) }
+	putVar := func(n int64) { buf = binary.AppendVarint(buf, n) }
+	putStr := func(s string) { putUvar(uint64(len(s))); buf = append(buf, s...) }
+	putBlob := func(b []byte) { putUvar(uint64(len(b))); buf = append(buf, b...) }
 
 	// One record per function in table order. An empty value arena is
 	// distinguishable from an arena with a single NoValue sentinel.
 	for _, f := range p.funcs {
-		str(f.wasmImportMod)
-		str(f.wasmImportName)
-		str(f.wasmExportName)
-		str(f.section)
-		str(f.interrupt)
+		putStr(f.wasmImportMod)
+		putStr(f.wasmImportName)
+		putStr(f.wasmExportName)
+		putStr(f.section)
+		putStr(f.interrupt)
 		buf = append(buf, byte(packBits(len(f.values) == 0)))
-		uintv(uint64(len(f.retSlots)))
+		putUvar(uint64(len(f.retSlots)))
 		for _, id := range f.retSlots {
-			uintv(uint64(id))
+			putUvar(uint64(id))
 		}
 	}
-	uintv(uint64(len(p.globals)))
+	putUvar(uint64(len(p.globals)))
 	for _, g := range p.globals {
-		str(g.Sym)
-		uintv(uint64(g.TypeID))
-		sint(g.ElemCount)
+		putStr(g.Sym)
+		putUvar(uint64(g.TypeID))
+		putVar(g.ElemCount)
 		buf = append(buf, byte(g.Storage), byte(packBits(g.Const, g.External, g.Internal, g.Weak, g.Volatile)))
-		sint(int64(g.Align))
-		str(g.Section)
-		blob(g.data)
-		uintv(uint64(len(g.relocs)))
+		putVar(int64(g.Align))
+		putStr(g.Section)
+		putBlob(g.data)
+		putUvar(uint64(len(g.relocs)))
 		for _, r := range g.relocs {
-			sint(r.Offset)
-			str(r.Sym)
-			sint(r.Addend)
+			putVar(r.Offset)
+			putStr(r.Sym)
+			putVar(r.Addend)
 			buf = append(buf, byte(r.Kind))
 		}
 	}
-	uintv(uint64(len(p.initSyms)))
+	putUvar(uint64(len(p.initSyms)))
 	for _, id := range p.initSyms {
-		uintv(uint64(id))
+		putUvar(uint64(id))
 	}
-	uintv(uint64(len(p.embeds)))
+	putUvar(uint64(len(p.embeds)))
 	for _, e := range p.embeds {
-		str(e.Sym)
-		str(e.Name)
-		str(e.VarSym)
-		blob(e.data)
+		putStr(e.Sym)
+		putStr(e.Name)
+		putStr(e.VarSym)
+		putBlob(e.data)
 	}
 	var summary []byte
 	if p.summary != nil {
@@ -92,7 +97,7 @@ func EncodePackage(p *Package) ([]byte, error) {
 			return nil, err
 		}
 	}
-	blob(summary)
+	putBlob(summary)
 	digest := sha256.Sum256(buf)
 	return append(buf, digest[:]...), nil
 }
@@ -175,35 +180,8 @@ func (r *packageReader) metadata(p *Package) error {
 	if n := r.size(9); n > 0 {
 		p.globals = make([]Global, n)
 		for i := range p.globals {
-			g := &p.globals[i]
-			g.Sym = r.text()
-			g.TypeID = TypeID(r.number(uint64(len(p.types) - 1)))
-			g.ElemCount = r.integer()
-			g.Storage = types.StorageClass(r.octet())
-			flags := r.octet()
-			if g.Storage > types.StorageGLS || flags&^byte(31) != 0 {
-				return errors.New("invalid global flags")
-			}
-			g.Const = flags&1 != 0
-			g.External = flags&2 != 0
-			g.Internal = flags&4 != 0
-			g.Weak = flags&8 != 0
-			g.Volatile = flags&16 != 0
-			align := r.integer()
-			if align < math.MinInt32 || align > math.MaxInt32 {
-				return errors.New("invalid alignment")
-			}
-			g.Align = int32(align)
-			g.Section = r.text()
-			g.data = slices.Clone(r.blob())
-			if n := r.size(4); n > 0 {
-				g.relocs = make([]GlobalReloc, n)
-				for j := range g.relocs {
-					g.relocs[j] = GlobalReloc{Offset: r.integer(), Sym: r.text(), Addend: r.integer(), Kind: GlobalRelocKind(r.octet())}
-				}
-			}
-			if r.err != nil {
-				return r.err
+			if err := r.global(&p.globals[i], len(p.types)); err != nil {
+				return err
 			}
 		}
 	}
@@ -244,6 +222,42 @@ func (r *packageReader) metadata(p *Package) error {
 		}
 	}
 	return nil
+}
+
+func (r *packageReader) global(g *Global, numTypes int) error {
+	g.Sym = r.text()
+	g.TypeID = TypeID(r.number(uint64(numTypes - 1)))
+	g.ElemCount = r.integer()
+	g.Storage = types.StorageClass(r.octet())
+	flags := r.octet()
+	if g.Storage > types.StorageGLS || flags&^byte(31) != 0 {
+		return errors.New("invalid global flags")
+	}
+	g.Const = flags&1 != 0
+	g.External = flags&2 != 0
+	g.Internal = flags&4 != 0
+	g.Weak = flags&8 != 0
+	g.Volatile = flags&16 != 0
+	align := r.integer()
+	if align < math.MinInt32 || align > math.MaxInt32 {
+		return errors.New("invalid alignment")
+	}
+	g.Align = int32(align)
+	g.Section = r.text()
+	g.data = slices.Clone(r.blob())
+	if n := r.size(4); n > 0 {
+		g.relocs = make([]GlobalReloc, n)
+		for j := range g.relocs {
+			g.relocs[j] = GlobalReloc{
+				Offset: r.integer(),
+				Sym:    r.text(),
+				Addend: r.integer(),
+				Kind:   GlobalRelocKind(r.octet()),
+			}
+		}
+	}
+
+	return r.err
 }
 
 // packageReader retains the first error. Every collection length is bounded

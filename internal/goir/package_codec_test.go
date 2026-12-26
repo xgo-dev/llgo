@@ -3,7 +3,6 @@ package goir_test
 import (
 	"bytes"
 	"crypto/sha256"
-	"slices"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -86,12 +85,12 @@ func private(n *Node) (total int) {
 	if err != nil || !bytes.Equal(rebuilt, copyOfData) {
 		t.Fatalf("non-deterministic snapshot: %v", err)
 	}
-	all := map[string]bool{private.Sym(): true}
-	want, err := goir.EncodeExportedBodies(p, all)
+	selected := map[string]bool{private.Sym(): true}
+	want, err := goir.EncodeExportedBodies(p, selected)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := goir.EncodeExportedBodies(q, all)
+	got, err := goir.EncodeExportedBodies(q, selected)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("cross-package export changed: %v", err)
 	}
@@ -101,6 +100,9 @@ func TestPackageSnapshotDerivedCall(t *testing.T) {
 	p := goir.NewPackage("lib", 8, 4)
 	i := p.AddBasicType(goir.TypeInt32)
 	sig := p.AddFuncType(nil, []goir.TypeID{i}, directive.CallConvGo, false)
+	global := goir.Global{Sym: "lib.x", TypeID: i, Section: ".fast", Align: 16, Weak: true, Volatile: true}
+	global.SetData([]byte{0, 255, 1, 2})
+	p.AddGlobal(global)
 	id := p.AddSymbol("lib.call") // SymID zero is a valid, non-empty symbol.
 	p.AddSymbol("lib.call")
 	p.NewFunc("lib.call", sig)
@@ -120,6 +122,9 @@ func TestPackageSnapshotDerivedCall(t *testing.T) {
 	q, err := goir.DecodePackage(raw)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := q.Global(0); got.Section != global.Section || got.Align != global.Align || !got.Weak || !got.Volatile || !bytes.Equal(got.DataCopy(), global.DataCopy()) {
+		t.Fatal("global metadata or contents changed")
 	}
 	work := q.Derive()
 	addCaller(work, "lib.second")
@@ -155,9 +160,7 @@ func TestPackageSnapshotRejectsInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongVersion := slices.Clone(raw)
-	wrongVersion[7]++
-	badData := slices.Clone(raw)
+	badData := bytes.Clone(raw)
 	badData[10] ^= 1
 	// Exercise structural checks even for payloads with a valid checksum.
 	checksum := func(body []byte) []byte {
@@ -165,9 +168,15 @@ func TestPackageSnapshotRejectsInvalidInput(t *testing.T) {
 		return append(bytes.Clone(body), h[:]...)
 	}
 	body := raw[:len(raw)-sha256.Size]
+	wrongVersion := bytes.Clone(body)
+	wrongVersion[7]++
 	for name, data := range map[string][]byte{
-		"compact": compact, "version": wrongVersion, "empty": nil, "corrupt": badData,
-		"truncated": checksum(body[:len(body)-1]), "trailing": checksum(append(bytes.Clone(body), 1)),
+		"compact":   compact,
+		"version":   checksum(wrongVersion),
+		"empty":     nil,
+		"corrupt":   badData,
+		"truncated": checksum(body[:len(body)-1]),
+		"trailing":  checksum(append(bytes.Clone(body), 1)),
 	} {
 		if _, err := goir.DecodePackage(data); err == nil {
 			t.Errorf("accepted %s snapshot", name)
