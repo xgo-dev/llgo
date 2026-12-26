@@ -31,8 +31,10 @@ type cachedNativeProbe struct {
 	Linker              string           `json:"linker"`
 	SDKPath             string           `json:"sdk_path"`
 	EspClang            string           `json:"esp_clang"`
+	BinDir              string           `json:"bin_dir,omitempty"`
 	Stats               []cachedToolStat `json:"stats"`
 	RejectedLLVMConfigs []cachedToolStat `json:"rejected_llvm_configs,omitempty"`
+	RejectedClangXXs    []cachedToolStat `json:"rejected_clangxxs,omitempty"`
 }
 
 const nativeProbeCacheVersion = 2
@@ -84,14 +86,23 @@ func loadCachedNativeProbe(path string, useClangAnchor bool, spec *target.Spec) 
 	if (!useClangAnchor && rec.LLVMConfig == "") || rec.Clang == "" || rec.Linker == "" || len(rec.Stats) == 0 {
 		return nil, false
 	}
-	if useClangAnchor && rec.LLVMConfig == "" {
-		// Compare the current ordered candidate set against the exact stat
-		// snapshots of candidates that were probed and rejected at save time.
-		// Unchanged broken/mismatched candidates stay warm hits with zero
-		// subprocesses, while any newly appearing or updated candidate
-		// (sibling, well-known, or PATH llvm-config) invalidates immediately.
-		curCands := anchoredLLVMConfigCandidates(anchorDirForClang(rec.Clang), versionMajor(rec.LLVMVersion))
-		if !cachedToolStatsMatchPaths(rec.RejectedLLVMConfigs, curCands) {
+	if useClangAnchor {
+		anchorDir := anchorDirForClang(rec.Clang)
+		major := versionMajor(rec.LLVMVersion)
+		// Revalidate higher-priority llvm-config candidates ahead of rec.LLVMConfig
+		// (or all candidates when none was adopted) so newly installed or repaired
+		// higher-priority tools invalidate immediately while unchanged rejected
+		// candidates stay warm hits with zero subprocesses.
+		curCands := anchoredLLVMConfigCandidates(anchorDir, major)
+		if !cachedPrefixMatches(rec.RejectedLLVMConfigs, curCands, rec.LLVMConfig) {
+			return nil, false
+		}
+		binDir := rec.BinDir
+		if binDir == "" {
+			binDir = anchorDir
+		}
+		curCXXCands := anchoredClangXXCandidates(anchorDir, binDir, major)
+		if !cachedPrefixMatches(rec.RejectedClangXXs, curCXXCands, rec.ClangXX) {
 			return nil, false
 		}
 	}
@@ -113,7 +124,7 @@ func loadCachedNativeProbe(path string, useClangAnchor bool, spec *target.Spec) 
 	return nt, true
 }
 
-func saveCachedNativeProbe(path string, nt *NativeToolchain, rejectedLLVMConfigs []string) {
+func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir string, rejectedLLVMConfigs, rejectedClangXXs []string) {
 	if path == "" || nt == nil {
 		return
 	}
@@ -128,13 +139,13 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, rejectedLLVMConfigs
 		}
 		stats = append(stats, st)
 	}
-	var rejectedStats []cachedToolStat
-	for _, p := range rejectedLLVMConfigs {
-		st, ok := statToolPath(p)
-		if !ok {
-			return
-		}
-		rejectedStats = append(rejectedStats, st)
+	rejectedStats, ok := statToolPaths(rejectedLLVMConfigs)
+	if !ok {
+		return
+	}
+	rejectedCXXStats, ok := statToolPaths(rejectedClangXXs)
+	if !ok {
+		return
 	}
 	rec := cachedNativeProbe{
 		Version:             nativeProbeCacheVersion,
@@ -145,8 +156,10 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, rejectedLLVMConfigs
 		Linker:              nt.Linker,
 		SDKPath:             nt.SDKPath,
 		EspClang:            nt.EspClang,
+		BinDir:              binDir,
 		Stats:               stats,
 		RejectedLLVMConfigs: rejectedStats,
+		RejectedClangXXs:    rejectedCXXStats,
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -187,9 +200,9 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, rejectedLLVMConfigs
 //  3. Well-known LLVM prefixes (/usr/lib/llvm-*, Homebrew, Windows LLVM) and PATH.
 //
 // When opts.CacheDir is set, discovered tool paths and versions are cached on
-// disk and validated via os.Stat on every tool path (plus sibling/major-matched
-// llvm-config re-checks when cached without llvm-config) so repeated CLI
-// invocations avoid spawning llvm-config/xcrun subprocesses.
+// disk and validated via os.Stat on every tool path (plus higher-priority
+// llvm-config and clang++ candidate prefix revalidation in clang-anchored mode)
+// so repeated CLI invocations avoid spawning llvm-config/xcrun subprocesses.
 func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 	explicitLLVMConfig := strings.TrimSpace(opts.LLVMConfig)
 	hasEnvLLVMConfig := strings.TrimSpace(os.Getenv("LLGO_LLVM_CONFIG")) != "" ||
@@ -208,7 +221,9 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		anchorDir           string
 		binDir              string
 		clang               string
+		clangXX             string
 		rejectedLLVMConfigs []string
+		rejectedClangXXs    []string
 		err                 error
 	)
 	if useClangAnchor {
@@ -236,13 +251,14 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 			}
 			cands := anchoredLLVMConfigCandidates(anchorDir, clangMajor)
 			if clangMajor != "" {
-				for _, cand := range cands {
+				for i, cand := range cands {
 					if hasSibling && cand == siblingCfg {
 						continue
 					}
 					if ver, verErr := runTrimmed(cand, "--version"); verErr == nil && versionMajor(ver) == clangMajor {
 						llvmConfig = cand
 						llvmVersion = ver
+						rejectedLLVMConfigs = cands[:i]
 						if findLinkerInDir(anchorDir, opts.Target) == "" {
 							if bd, bdErr := runTrimmed(cand, "--bindir"); bdErr == nil && bd != "" {
 								binDir = bd
@@ -256,6 +272,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 				rejectedLLVMConfigs = cands
 			}
 		}
+		clangXX, rejectedClangXXs = resolveAnchoredClangXX(anchorDir, binDir, versionMajor(llvmVersion))
 	} else {
 		llvmConfig, err = findLLVMConfig(opts.LLVMConfig)
 		if err != nil {
@@ -275,12 +292,6 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		if clang == "" {
 			return nil, fmt.Errorf("toolchain: clang not found near %s or on PATH", binDir)
 		}
-	}
-	var clangXX string
-	if useClangAnchor {
-		clangXX = findToolInDir(anchorDir, "clang++")
-	}
-	if clangXX == "" {
 		clangXX = findNativeTool(binDir, "clang++")
 	}
 	linker := findLinker(binDir, opts.Target)
@@ -304,7 +315,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		EspClang:    espClang,
 	}
 	nt.fingerprint = fingerprintNativeToolchain(nt, opts.Target)
-	saveCachedNativeProbe(cachePath, nt, rejectedLLVMConfigs)
+	saveCachedNativeProbe(cachePath, nt, binDir, rejectedLLVMConfigs, rejectedClangXXs)
 	return nt, nil
 }
 

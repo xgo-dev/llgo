@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/target"
@@ -123,6 +124,69 @@ func anchoredLLVMConfigCandidates(anchorDir, clangMajor string) []string {
 	return out
 }
 
+// anchoredClangXXCandidates returns the exact ordered, deduplicated list of
+// existing clang++ executables considered by clang-anchored discovery:
+// anchorDir sibling first, then binDir sibling (from a matched llvm-config),
+// then major-compatible well-known prefixes and PATH entries when clangMajor
+// is known.
+func anchoredClangXXCandidates(anchorDir, binDir, clangMajor string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(cand string) {
+		p, ok := checkExecutable(cand)
+		if !ok || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	if anchorDir != "" {
+		add(filepath.Join(anchorDir, withExe("clang++")))
+	}
+	if binDir != "" && binDir != anchorDir {
+		add(filepath.Join(binDir, withExe("clang++")))
+	}
+	if clangMajor == "" {
+		return out
+	}
+	for _, cand := range wellKnownLLVMToolPaths("clang++") {
+		if !wellKnownPathMatchesMajor(cand, clangMajor) {
+			continue
+		}
+		add(cand)
+	}
+	for _, name := range []string{"clang++-" + clangMajor, "clang++"} {
+		if p, err := exec.LookPath(name); err == nil {
+			add(p)
+		}
+	}
+	return out
+}
+
+// resolveAnchoredClangXX selects the highest-priority clang++ matching the
+// anchored clang toolchain (accepting anchorDir and matched-llvm-config binDir
+// siblings directly, and requiring a major version match for any broader
+// fallback) and returns the prefix of rejected higher-priority candidates.
+func resolveAnchoredClangXX(anchorDir, binDir, clangMajor string) (selected string, rejected []string) {
+	cands := anchoredClangXXCandidates(anchorDir, binDir, clangMajor)
+	anchorSibling := findToolInDir(anchorDir, "clang++")
+	binSibling := ""
+	if binDir != "" && binDir != anchorDir {
+		binSibling = findToolInDir(binDir, "clang++")
+	}
+	for i, cand := range cands {
+		if (anchorSibling != "" && cand == anchorSibling) || (binSibling != "" && cand == binSibling) {
+			return cand, cands[:i]
+		}
+		if clangMajor != "" {
+			if _, m := probeClangLLVMVersion(cand); m == clangMajor {
+				return cand, cands[:i]
+			}
+		}
+	}
+	return "", cands
+}
+
 func statToolPath(p string) (cachedToolStat, bool) {
 	info, err := os.Stat(p)
 	if err != nil {
@@ -134,6 +198,21 @@ func statToolPath(p string) (cachedToolStat, bool) {
 		ModTimeNS: info.ModTime().UnixNano(),
 		IsDir:     info.IsDir(),
 	}, true
+}
+
+func statToolPaths(paths []string) ([]cachedToolStat, bool) {
+	if len(paths) == 0 {
+		return nil, true
+	}
+	stats := make([]cachedToolStat, 0, len(paths))
+	for _, p := range paths {
+		st, ok := statToolPath(p)
+		if !ok {
+			return nil, false
+		}
+		stats = append(stats, st)
+	}
+	return stats, true
 }
 
 func cachedToolStatMatches(st cachedToolStat) bool {
@@ -154,6 +233,17 @@ func cachedToolStatsMatchPaths(recorded []cachedToolStat, currentPaths []string)
 		}
 	}
 	return true
+}
+
+func cachedPrefixMatches(recorded []cachedToolStat, currentCands []string, selected string) bool {
+	if selected == "" {
+		return cachedToolStatsMatchPaths(recorded, currentCands)
+	}
+	idx := slices.Index(currentCands, selected)
+	if idx < 0 {
+		return false
+	}
+	return cachedToolStatsMatchPaths(recorded, currentCands[:idx])
 }
 
 func findToolInDir(dir, name string) string {

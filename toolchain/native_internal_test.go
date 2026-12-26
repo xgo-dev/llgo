@@ -377,6 +377,85 @@ func TestResolveNativeAnchoredCacheRejectedHitAndBarePathInvalidation(t *testing
 	if nt3.Linker != filepath.Join(anchorDir, "wasm-ld") {
 		t.Fatalf("linker = %q, want anchor sibling %q", nt3.Linker, filepath.Join(anchorDir, "wasm-ld"))
 	}
+
+	// 4. With barePathCfg cached as fallback, installing a higher-priority sibling
+	//    llvm-config in anchorDir must invalidate the fallback cache and promote it.
+	siblingCfg := filepath.Join(anchorDir, "llvm-config")
+	siblingBody := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"23.1.8\" ;;\n  --bindir) echo \"" + anchorDir + "\" ;;\nesac\n"
+	if err := os.WriteFile(siblingCfg, []byte(siblingBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nt4, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative after sibling llvm-config added over fallback: %v", err)
+	}
+	if nt4.LLVMConfig != siblingCfg {
+		t.Fatalf("expected sibling llvm-config %q to preempt cached fallback %q, got %+v", siblingCfg, barePathCfg, nt4)
+	}
+}
+
+func TestResolveNativeAnchoredClangXXMajorFilterAndCacheInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("shell script mock tools require POSIX host")
+	}
+	origProbe := probeWellKnownPaths
+	probeWellKnownPaths = false
+	t.Cleanup(func() { probeWellKnownPaths = origProbe })
+
+	t.Setenv("LLGO_LLVM_CONFIG", "")
+	t.Setenv("LLVM_CONFIG", "")
+
+	// Anchored clang-19 has wasm-ld but NO clang++, while PATH exposes clang++-23
+	// and bare clang++ (reporting 23.1.8).
+	llvm19Dir := filepath.Join(t.TempDir(), "llvm-19", "bin")
+	llvm23Dir := filepath.Join(t.TempDir(), "llvm-23", "bin")
+	for _, dir := range []string{llvm19Dir, llvm23Dir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clang19 := filepath.Join(llvm19Dir, "clang")
+	if err := os.WriteFile(clang19, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 19.1.7\" ;;\n  -dumpversion) echo \"19.1.7\" ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(llvm19Dir, "wasm-ld"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cxx23Body := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Ubuntu clang version 23.1.8\" ;;\n  -dumpversion) echo \"23.1.8\" ;;\nesac\n"
+	for _, name := range []string{"clang++-23", "clang++"} {
+		if err := os.WriteFile(filepath.Join(llvm23Dir, name), []byte(cxx23Body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", llvm19Dir+string(os.PathListSeparator)+llvm23Dir)
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+
+	// 1. Anchored clang-19 must NOT pair with clang++-23 or mismatched bare clang++.
+	nt1, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang19, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(clang19 without clang++): %v", err)
+	}
+	if nt1.ClangXX != "" {
+		t.Fatalf("anchored clang-19 unexpectedly paired with mismatched clang++ %q", nt1.ClangXX)
+	}
+
+	// 2. Installing clang++ into anchorDir must invalidate the cache and adopt it.
+	anchorCXX := filepath.Join(llvm19Dir, "clang++")
+	if err := os.WriteFile(anchorCXX, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nt2, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang19, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(clang19 after anchor clang++ added): %v", err)
+	}
+	if nt2.ClangXX != anchorCXX {
+		t.Fatalf("expected anchor clang++ %q after cache invalidation, got %q", anchorCXX, nt2.ClangXX)
+	}
 }
 
 func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
