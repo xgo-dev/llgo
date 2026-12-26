@@ -393,3 +393,52 @@ var (
 		t.Fatalf("expected deduplicated static cstr sym, got %q, %q, %q, %q", r1[0].Sym, r2[0].Sym, rPr[0].Sym, rPr[1].Sym)
 	}
 }
+
+func TestGoIR_EmptyLineDirectiveNormalizesToQuestionMarks(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	src := "package emptyline\n" +
+		"//go:linkname F llgo.file\n" +
+		"var F *byte\n" +
+		"//go:linkname L llgo.line\n" +
+		"var L int32\n" +
+		"//line :42\n" +
+		"func AtEmptyFile() (*byte, int32) {\n" +
+		"\treturn F, L\n" +
+		"}\n"
+
+	_, pkg := buildFileLinePkg(t, spec, "example.com/emptyline", nil, "/work=>example.com", map[string]string{
+		"/work/empty.go": src,
+	})
+	fn := pkg.Func("example.com/emptyline.AtEmptyFile")
+	if !fn.Valid() {
+		t.Fatal("missing AtEmptyFile")
+	}
+	ints, strs, _ := collectFuncConsts(fn)
+	if len(ints) != 1 || ints[0] != 43 {
+		t.Fatalf("AtEmptyFile line consts = %v, want [43]", ints)
+	}
+	if len(strs) != 1 || strs[0] != "??\x00" {
+		t.Fatalf("AtEmptyFile file consts = %q, want [\"??\\x00\"]", strs)
+	}
+	// Verify SrcLoc recorded for the OpConstString matches "??" as well.
+	sawLoc := false
+	for bi := range fn.NumBlocks() {
+		blk := fn.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := fn.Value(blk.ValueID(vi))
+			if v.Op() == goir.OpConstString {
+				loc := v.Loc()
+				if got := pkg.SrcFile(loc.FileIdx); got != "??" {
+					t.Fatalf("SrcLoc file = %q, want \"??\"", got)
+				}
+				sawLoc = true
+			}
+		}
+	}
+	if !sawLoc {
+		t.Fatal("expected OpConstString SrcLoc in AtEmptyFile")
+	}
+}

@@ -11,26 +11,59 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 )
 
+type varBuiltinKey struct {
+	pkgPath string
+	name    string
+}
+
+type trimPathRule struct {
+	prefix      string
+	prefixSlash string
+	repl        string
+	replSlash   string
+	hasRepl     bool
+}
+
 func (b *pkgBuilder) varBuiltin(v *gotypes.Var) directive.BuiltinOp {
-	if v == nil || !isPackageVar(v) {
+	if b == nil || len(b.varBuiltins) == 0 || v == nil {
 		return directive.BuiltinNone
 	}
-	obj := b.lookupObject(v)
-	if obj == nil {
+	if op, ok := b.varBuiltins[v]; ok {
+		return op
+	}
+	if !isPackageVar(v) || v.Pkg() == nil || v.Pkg() == b.rawPkg {
 		return directive.BuiltinNone
 	}
-	ls, ok := obj.LinkSpec()
-	if !ok || ls.Origin != directive.LinkOriginLLGo || !ls.Builtin.IsVarBuiltin() {
-		return directive.BuiltinNone
+	return b.varBuiltinByName[varBuiltinKey{pkgPath: v.Pkg().Path(), name: v.Name()}]
+}
+
+func (b *pkgBuilder) normalizeSourceFile(filename string, line int) string {
+	if filename == "" {
+		if line > 0 {
+			// //line :N directives clear the filename while setting a positive line;
+			// Go reports these locations with file "??" (e.g. test/fixedbugs/issue22662.go).
+			return "??"
+		}
+		return ""
 	}
-	return ls.Builtin
+	if b != nil && b.trimmedFiles != nil {
+		if cached, ok := b.trimmedFiles[filename]; ok {
+			return cached
+		}
+	}
+	out := applyTrimPathRules(filename, b.trimRules)
+	if b != nil && b.trimmedFiles != nil {
+		b.trimmedFiles[filename] = out
+	}
+	return out
 }
 
 func (b *pkgBuilder) sourceFileAt(pos token.Pos) string {
 	if b == nil || b.fset == nil || !pos.IsValid() {
 		return ""
 	}
-	return applyTrimPath(b.fset.Position(pos).Filename, b.cfg.TrimPath)
+	p := b.fset.Position(pos)
+	return b.normalizeSourceFile(p.Filename, p.Line)
 }
 
 func (b *pkgBuilder) sourceLineAt(pos token.Pos) int {
@@ -170,18 +203,13 @@ func (e *staticInitEncoder) encodeVarBuiltin(op directive.BuiltinOp, pos token.P
 	return nil, nil, false
 }
 
-// applyTrimPath normalizes path separators to forward slashes (matching Go's
-// recorded source filenames) and rewrites file using Go-style semicolon-
-// separated trimpath rules ("prefix=>replacement" or "prefix").
-func applyTrimPath(file, trimpath string) string {
-	if file == "" {
-		return ""
-	}
-	cleanFile := stdpath.Clean(strings.ReplaceAll(file, "\\", "/"))
+func parseTrimPath(trimpath string) []trimPathRule {
 	if trimpath == "" {
-		return cleanFile
+		return nil
 	}
-	for _, rule := range strings.Split(trimpath, ";") {
+	parts := strings.Split(trimpath, ";")
+	rules := make([]trimPathRule, 0, len(parts))
+	for _, rule := range parts {
 		rule = strings.TrimSpace(rule)
 		if rule == "" {
 			continue
@@ -193,20 +221,53 @@ func applyTrimPath(file, trimpath string) string {
 			continue
 		}
 		cleanPrefix := stdpath.Clean(strings.ReplaceAll(prefix, "\\", "/"))
-		if cleanFile == cleanPrefix {
-			if hasRepl {
-				return repl
+		replSlash := ""
+		if hasRepl && repl != "" {
+			replSlash = strings.TrimSuffix(repl, "/") + "/"
+		}
+		rules = append(rules, trimPathRule{
+			prefix:      cleanPrefix,
+			prefixSlash: strings.TrimSuffix(cleanPrefix, "/") + "/",
+			repl:        repl,
+			replSlash:   replSlash,
+			hasRepl:     hasRepl,
+		})
+	}
+	return rules
+}
+
+func applyTrimPathRules(file string, rules []trimPathRule) string {
+	if file == "" {
+		return ""
+	}
+	cleanFile := stdpath.Clean(strings.ReplaceAll(file, "\\", "/"))
+	for _, r := range rules {
+		if cleanFile == r.prefix {
+			if r.hasRepl {
+				return r.repl
 			}
 			return ""
 		}
-		trimmedPrefix := strings.TrimSuffix(cleanPrefix, "/") + "/"
-		if strings.HasPrefix(cleanFile, trimmedPrefix) {
-			rest := strings.TrimPrefix(cleanFile, trimmedPrefix)
-			if hasRepl && repl != "" {
-				return strings.TrimSuffix(repl, "/") + "/" + rest
+		if strings.HasPrefix(cleanFile, r.prefixSlash) {
+			rest := strings.TrimPrefix(cleanFile, r.prefixSlash)
+			if r.replSlash != "" {
+				return r.replSlash + rest
 			}
 			return rest
 		}
 	}
 	return cleanFile
+}
+
+// applyTrimPath normalizes path separators to forward slashes (matching Go's
+// recorded source filenames) and rewrites file using Go-style semicolon-
+// separated trimpath rules ("prefix=>replacement" or "prefix").
+func applyTrimPath(file, trimpath string) string {
+	if file == "" {
+		return ""
+	}
+	if trimpath == "" {
+		return stdpath.Clean(strings.ReplaceAll(file, "\\", "/"))
+	}
+	return applyTrimPathRules(file, parseTrimPath(trimpath))
 }

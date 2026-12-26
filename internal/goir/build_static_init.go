@@ -431,9 +431,9 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 }
 
 // encodeComposite folds pure-constant array, slice, and struct composite
-// literals (including empty []T{}, nested static slices, strings,
-// &CompositeLit tables, and embedded interrupt vector tables) directly into
-// static global byte payloads and relocations.
+// literals (including empty []T{}, nested static slices, strings, and
+// &CompositeLit tables) directly into static global byte payloads and
+// relocations.
 func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	if cl == nil {
 		return nil, nil, false

@@ -595,7 +595,7 @@ func (d *Driver) compileStage12Package(
 		GoWordSize:   spec.WordSize(),
 		PhysAddrSize: spec.PtrSize(),
 		EmbedFiles:   embeds,
-		TrimPath:     buildNodeTrimPath(cfg.TrimPath, node, goTC),
+		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)

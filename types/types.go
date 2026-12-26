@@ -258,6 +258,28 @@ func (p *Package) Path() string {
 	return p.raw.Path()
 }
 
+// VarBuiltins returns all package-level *gotypes.Var objects (local and
+// imported) bound to llgo var builtins (llgo.file, llgo.line), or nil if none
+// are present in p's metadata.
+func (p *Package) VarBuiltins() map[*gotypes.Var]directive.BuiltinOp {
+	if p == nil {
+		return nil
+	}
+	var out map[*gotypes.Var]directive.BuiltinOp
+	for raw, obj := range p.objectsMap {
+		if obj == nil || !obj.hasLink || obj.link.Origin != directive.LinkOriginLLGo || !obj.link.Builtin.IsVarBuiltin() {
+			continue
+		}
+		if v, ok := raw.(*gotypes.Var); ok && v != nil {
+			if out == nil {
+				out = make(map[*gotypes.Var]directive.BuiltinOp)
+			}
+			out[v] = obj.link.Builtin
+		}
+	}
+	return out
+}
+
 func (p *Package) ExportData() []byte {
 	if p == nil {
 		return nil

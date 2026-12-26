@@ -6,7 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/packages"
+	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
@@ -46,6 +49,37 @@ func TestBuildNodeTrimPathAndL2CacheKey(t *testing.T) {
 		t.Fatalf("dot dir trimpath = %q, want empty", gotDot)
 	}
 
+	// Driver.buildNodeTrimPath must memoize EvalSymlinks per directory (including GOROOT/src).
+	var drv Driver
+	gotCached1 := drv.buildNodeTrimPath(true,
+		&packages.GraphNode{Dir: linkDir, PkgPath: "example.com/p"},
+		&toolchain.GoToolchain{GOROOT: gorootLink},
+	)
+	gotCached2 := drv.buildNodeTrimPath(true,
+		&packages.GraphNode{Dir: linkDir, PkgPath: "example.com/p"},
+		&toolchain.GoToolchain{GOROOT: gorootLink},
+	)
+	if gotCached1 != gotCached2 || !strings.Contains(gotCached1, linkDir+"=>example.com/p") {
+		t.Fatalf("cached trimpath mismatch: %q vs %q", gotCached1, gotCached2)
+	}
+	if _, ok := drv.evalCache.Load(filepath.Clean(filepath.Join(gorootLink, "src"))); !ok {
+		t.Fatal("expected GOROOT/src symlink resolution to be cached on Driver")
+	}
+	if _, ok := drv.evalCache.Load(filepath.Clean(linkDir)); !ok {
+		t.Fatal("expected node.Dir symlink resolution to be cached on Driver")
+	}
+
+	// clangFilePrefixMapFlags must emit -ffile-prefix-map for workDir and cachedDirs.
+	if flags := drv.clangFilePrefixMapFlags(false, "example.com/p", realDir, linkDir); len(flags) != 0 {
+		t.Fatalf("trimPath=false clang prefix flags = %v, want empty", flags)
+	}
+	flags := drv.clangFilePrefixMapFlags(true, "example.com/p", realDir, linkDir)
+	joined := strings.Join(flags, " ")
+	if !strings.Contains(joined, "-ffile-prefix-map="+filepath.Clean(realDir)+"=example.com/p") ||
+		!strings.Contains(joined, "-ffile-prefix-map="+filepath.Clean(linkDir)+"=example.com/p") {
+		t.Fatalf("unexpected clang prefix flags: %v", flags)
+	}
+
 	var srcDigest [32]byte
 	srcDigest[0] = 7
 	var depHash [32]byte
@@ -60,7 +94,18 @@ func TestBuildNodeTrimPathAndL2CacheKey(t *testing.T) {
 	if kNoTrim == kOtherDir {
 		t.Fatal("untrimmed L2 cache keys must depend on nodeDir")
 	}
-	if kTrim != kTrimOtherDir {
-		t.Fatal("trimmed L2 cache keys must be dir-independent for same PkgPath")
+	if kTrim == kTrimOtherDir {
+		t.Fatal("trimmed L2 cache keys must still depend on nodeDir to avoid cross-checkout cgoMeta.pkgDir and relative //line collisions")
+	}
+
+	// computeCodegenConfigDigest must distinguish TrimPath so runtime unit cache invalidates.
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	dNoTrim := computeCodegenConfigDigest(spec, build.Config{TrimPath: false}, "precise", coro.ModeStackless)
+	dTrim := computeCodegenConfigDigest(spec, build.Config{TrimPath: true}, "precise", coro.ModeStackless)
+	if dNoTrim == dTrim {
+		t.Fatal("computeCodegenConfigDigest must distinguish cfg.TrimPath")
 	}
 }

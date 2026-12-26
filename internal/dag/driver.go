@@ -107,6 +107,7 @@ type Driver struct {
 	trimMu      sync.Mutex
 	trimmedDirs map[string]bool
 	trimWG      sync.WaitGroup
+	evalCache   sync.Map
 
 	metricsMu   sync.Mutex
 	lastMetrics *BuildMetrics
@@ -454,7 +455,7 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, cm)
+				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath)
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
@@ -464,7 +465,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, cfg.DebugInfo)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, cfg.DebugInfo, cfg.TrimPath)
 			if nerr != nil {
 				return nil, metrics, nerr
 			}

@@ -349,8 +349,8 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 // Stage 7 can extract post-optimization PC-to-line and inline-frame metadata
 // into .llgo_pcln for runtime.Caller, CallersFrames, and panic tracebacks, and
 // then strip DWARF sections because backend.Options.DebugInfo still reflects
-// the user's -g flag. Matching standard Go builds before -trimpath, .llgo_pcln
-// embeds the compiler-visible source paths until a trimpath rewrite is added.
+// the user's -g flag. When -trimpath is enabled, Stage 2 trims recorded source
+// paths before they reach .llgo_pcln and DWARF metadata.
 func makeLowerOptions(
 	spec *target.Spec,
 	goVersion string,

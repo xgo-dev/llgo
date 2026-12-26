@@ -192,6 +192,14 @@ func parseLLGoDirective(
 		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:env", "use `//llgo:cdecl` / `//llgo:stdcall` or standard Go build configuration", add, bag)
 	case "type":
 		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:type", "use `//llgo:cdecl` or `//llgo:stdcall` on standalone named function types (`type T func(...)`)", add, bag)
+	case "section":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:section", "place custom-section code or data in a sibling `.c`/`.S` file and bind via `//go:linkname`", add, bag)
+	case "align":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:align", "place custom-aligned data in a sibling `.c`/`.S` file or use struct padding", add, bag)
+	case "interrupt":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:interrupt", "define interrupt/vector entry points in a sibling `.c`/`.S` file and call exported Go handlers", add, bag)
+	case "volatile":
+		emitDeprecated(fset, pos, raw, att, isAttached, "//llgo:volatile", "use `runtime/volatile` typed register accessors (`volatile.Register32`, etc.)", add, bag)
 
 	default:
 		bag.Add(diag.Diagnostic{

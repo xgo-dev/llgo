@@ -117,6 +117,17 @@ func BuildPackage(
 		localSubstNamed:    make(map[localSubstKey]*gotypes.Named),
 		indexedLocalTypes:  make(map[*ast.BlockStmt]bool),
 		fileByTokFile:      make(map[*token.File]*ast.File, len(files)),
+		trimRules:          parseTrimPath(cfg.TrimPath),
+		trimmedFiles:       make(map[string]string, max(len(files), 4)),
+		varBuiltins:        tpkg.VarBuiltins(),
+	}
+	if len(b.varBuiltins) > 0 {
+		b.varBuiltinByName = make(map[varBuiltinKey]directive.BuiltinOp, len(b.varBuiltins))
+		for v, op := range b.varBuiltins {
+			if v != nil && v.Pkg() != nil {
+				b.varBuiltinByName[varBuiltinKey{pkgPath: v.Pkg().Path(), name: v.Name()}] = op
+			}
+		}
 	}
 	for _, f := range files {
 		if f != nil && f.Pos().IsValid() {
@@ -230,6 +241,12 @@ type pkgBuilder struct {
 	fileByTokFile     map[*token.File]*ast.File
 	selectCaseTID     TypeID
 	mapIterBufTID     TypeID
+
+	// Pre-parsed trimpath rules, normalized filename cache, and var-builtin index.
+	trimRules        []trimPathRule
+	trimmedFiles     map[string]string
+	varBuiltins      map[*gotypes.Var]directive.BuiltinOp
+	varBuiltinByName map[varBuiltinKey]directive.BuiltinOp
 
 	// Summary tracking collected during AST->GoIR lowering.
 	boxedConcrete      map[TypeID]gotypes.Type

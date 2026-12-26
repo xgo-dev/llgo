@@ -65,9 +65,10 @@ func rawSys(uintptr) uintptr
 		{"removed_asm", ScopeRuntime, "package p\n//go:linkname a llgo.asm\nfunc a(string)\n", "LLGO0106"},
 		{"removed_volatile_load", ScopeRuntime, "package p\n//go:linkname ld llgo.volatileLoadUint32\nfunc ld(*uint32) uint32\n", "LLGO0106"},
 		{"removed_volatile_store", ScopeRuntime, "package p\n//go:linkname st llgo.volatileStoreUint32\nfunc st(*uint32, uint32)\n", "LLGO0106"},
-		{"removed_section", ScopeRuntime, "package p\n//llgo:section .foo\nfunc f() {}\n", "LLGO0104"},
-		{"removed_interrupt", ScopeRuntime, "package p\n//llgo:interrupt machine\nfunc f() {}\n", "LLGO0104"},
-		{"removed_volatile", ScopeRuntime, "package p\n//llgo:volatile\nvar x uint32\n", "LLGO0104"},
+		{"removed_section", ScopeRuntime, "package p\n//llgo:section .foo\nfunc f() {}\n", "LLGO0105"},
+		{"removed_align", ScopeRuntime, "package p\n//llgo:align 64\nvar x uint32\n", "LLGO0105"},
+		{"removed_interrupt", ScopeRuntime, "package p\n//llgo:interrupt machine\nfunc f() {}\n", "LLGO0105"},
+		{"removed_volatile", ScopeRuntime, "package p\n//llgo:volatile\nvar x uint32\n", "LLGO0105"},
 	}
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +81,9 @@ func rawSys(uintptr) uintptr
 			found := false
 			for _, d := range fd.Diagnostics() {
 				if d.Code == tc.code {
+					if tc.code == "LLGO0105" && d.FixHint == "" {
+						t.Fatalf("%s: expected actionable FixHint on %s diagnostic: %v", tc.name, tc.code, d)
+					}
 					found = true
 					break
 				}

@@ -39,10 +39,10 @@ func CFn(x int32) int32 { return x }
 		src   string
 		code  string
 	}{
-		{"section_removed", ScopeUser, "package p\n//llgo:section .a\nfunc f() {}\n", "LLGO0104"},
-		{"align_removed", ScopeUser, "package p\n//llgo:align 64\nvar x int\n", "LLGO0104"},
-		{"interrupt_removed", ScopeUser, "package p\n//llgo:interrupt\nfunc f() {}\n", "LLGO0104"},
-		{"volatile_removed", ScopeUser, "package p\n//llgo:volatile\nvar x int\n", "LLGO0104"},
+		{"section_removed", ScopeUser, "package p\n//llgo:section .a\nfunc f() {}\n", "LLGO0105"},
+		{"align_removed", ScopeUser, "package p\n//llgo:align 64\nvar x int\n", "LLGO0105"},
+		{"interrupt_removed", ScopeUser, "package p\n//llgo:interrupt\nfunc f() {}\n", "LLGO0105"},
+		{"volatile_removed", ScopeUser, "package p\n//llgo:volatile\nvar x int\n", "LLGO0105"},
 		{"stdcall_on_method", ScopeUser, "package p\ntype T struct{}\n//llgo:stdcall\nfunc (T) M() {}\n", "LLGO0102"},
 		{"cdecl_on_method", ScopeUser, "package p\ntype T struct{}\n//llgo:cdecl\nfunc (T) M() {}\n", "LLGO0102"},
 	}
@@ -57,6 +57,9 @@ func CFn(x int32) int32 { return x }
 			found := false
 			for _, d := range ds {
 				if d.Code == tc.code {
+					if tc.code == "LLGO0105" && d.FixHint == "" {
+						t.Fatalf("%s: expected actionable FixHint on %s diagnostic: %v", tc.name, tc.code, d)
+					}
 					found = true
 					break
 				}
