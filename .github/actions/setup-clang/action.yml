@@ -1,5 +1,5 @@
-name: "Setup NewGen Clang"
-description: "Install pinned LLVM 23 (Clang 23 + LLD 23) for LLGo NewGen builds on Linux, macOS, and Windows"
+name: "Setup Clang"
+description: "Install pinned LLVM 23 (Clang 23 + LLD 23) for LLGo builds on Linux, macOS, and Windows"
 inputs:
   llvm-major:
     description: "Pinned LLVM major version"
@@ -127,7 +127,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.tool_cache }}\llgo-llvm-archives\${{ runner.arch == 'ARM64' && format('clang+llvm-{0}-aarch64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) || format('clang+llvm-{0}-x86_64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) }}
-        key: llgo-newgen-llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v1
+        key: llgo-llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v1
 
     - name: Install LLVM 23 on Windows
       if: runner.os == 'Windows'

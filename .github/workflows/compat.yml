@@ -1,4 +1,4 @@
-name: NewGen Full Matrix CI
+name: Full Compatibility
 
 on:
   push:
@@ -25,12 +25,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: newgen-full.yml-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
+  group: compat.yml-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   prepare:
-    name: Prepare Full Matrix CI
+    name: Prepare Full Compatibility
     runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 5
     outputs:
@@ -69,10 +69,10 @@ jobs:
 
       - name: Set up Clang and LLD
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: full-compat
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -104,10 +104,10 @@ jobs:
 
       - name: Set up Clang and LLD
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: full-arm64
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -168,10 +168,10 @@ jobs:
 
       - name: Set up Clang and LLD
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: full-embed-wasm
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -284,10 +284,10 @@ jobs:
 
       - name: Set up Clang and LLD
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: full-selfhost
           clang-version: ${{ steps.clang.outputs.clang-version }}

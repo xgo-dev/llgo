@@ -1,4 +1,4 @@
-name: NewGen CI
+name: CI
 
 on:
   push:
@@ -14,12 +14,12 @@ permissions:
   id-token: write
 
 concurrency:
-  group: newgen.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   prepare:
-    name: Prepare NewGen CI
+    name: Prepare CI
     runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 5
     outputs:
@@ -59,10 +59,10 @@ jobs:
             --base-sha "$PR_BASE_SHA" \
             --head-sha "$PR_HEAD_SHA")"
           echo "run_code_ci=${run_ci}" >> "$GITHUB_OUTPUT"
-          echo "NewGen prepare decision: run_code_ci=${run_ci} (event=${EVENT_NAME})"
+          echo "CI prepare decision: run_code_ci=${run_ci} (event=${EVENT_NAME})"
 
-  newgen:
-    name: NewGen packages (test, vet, cross-build)
+  linux:
+    name: Packages (Linux)
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
@@ -73,12 +73,12 @@ jobs:
       - name: Set up Go
         uses: ./.github/actions/setup-go
 
-      - name: Set up Clang and LLD
+      - name: Set up Clang 23 and LLD 23
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: pr-linux
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -105,11 +105,11 @@ jobs:
 
           UNFMT="$(gofmt -l "${FMT_DIRS[@]}" internal/dag/testdata/httpjsoncheck/main.go)"
           if [[ -n "$UNFMT" ]]; then
-            printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
+            printf 'Unformatted Go files:\n%s\n' "$UNFMT" >&2
             exit 1
           fi
 
-          go test -race -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-newgen-linux.txt "${PKGS[@]}"
+          go test -race -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-linux.txt "${PKGS[@]}"
           go vet ./...
 
           TMP_DIR="$(mktemp -d)"
@@ -150,7 +150,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
       - name: Upload Linux coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-linux.txt') != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-linux.txt') != '' }}
         continue-on-error: true
         uses: codecov/codecov-action@v7
         with:
@@ -158,12 +158,12 @@ jobs:
           version: "11.3.1"
           token: ${{ secrets.CODECOV_TOKEN }}
           use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-newgen-linux.txt
-          flags: newgen-linux
+          files: coverage-linux.txt
+          flags: linux
           disable_search: true
 
-  newgen-macos:
-    name: NewGen packages (macOS arm64)
+  macos:
+    name: Packages (macOS arm64)
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: macos-latest
@@ -176,10 +176,10 @@ jobs:
 
       - name: Set up Clang 23 and LLD 23
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: pr-macos
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -200,7 +200,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the macOS runner on host-native darwin/arm64 execution.
-          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-newgen-macos.txt "${PKGS[@]}"
+          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-macos.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -234,7 +234,7 @@ jobs:
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
 
       - name: Select supported Python for Codecov on macOS
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' }}
         id: macos_codecov_python
         continue-on-error: true
         uses: actions/setup-python@v7
@@ -243,7 +243,7 @@ jobs:
           update-environment: false
 
       - name: Install Codecov CLI with isolated macOS Python
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' && steps.macos_codecov_python.outputs.python-path != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' && steps.macos_codecov_python.outputs.python-path != '' }}
         id: macos_codecov
         continue-on-error: true
         shell: bash
@@ -258,7 +258,7 @@ jobs:
           echo "binary=$venv/bin/codecovcli" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-macos.txt') != '' && steps.macos_codecov.outputs.binary != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-macos.txt') != '' && steps.macos_codecov.outputs.binary != '' }}
         continue-on-error: true
         uses: codecov/codecov-action@v7
         with:
@@ -267,12 +267,12 @@ jobs:
           version: "11.3.1"
           token: ${{ secrets.CODECOV_TOKEN }}
           use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-newgen-macos.txt
-          flags: newgen-macos
+          files: coverage-macos.txt
+          flags: macos
           disable_search: true
 
-  newgen-windows:
-    name: NewGen packages (Windows amd64)
+  windows:
+    name: Packages (Windows amd64)
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: windows-2022
@@ -294,7 +294,7 @@ jobs:
 
       - name: Set up Clang 23 and LLD 23
         id: clang
-        uses: ./.github/actions/setup-newgen-clang
+        uses: ./.github/actions/setup-clang
 
       - name: Verify Windows LLVM 23 tools
         shell: pwsh
@@ -307,7 +307,7 @@ jobs:
           }
 
       - name: Set up LLGo cache
-        uses: ./.github/actions/setup-newgen-cache
+        uses: ./.github/actions/setup-llgo-cache
         with:
           scope: pr-windows
           clang-version: ${{ steps.clang.outputs.clang-version }}
@@ -328,7 +328,7 @@ jobs:
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # focus the Windows runner on host-native windows/amd64 execution.
-          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-newgen-windows.txt "${PKGS[@]}"
+          go test -count=1 -timeout 20m -covermode=atomic -coverprofile=coverage-windows.txt "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -527,7 +527,7 @@ jobs:
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
 
       - name: Select supported Python for Codecov on Windows
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' }}
         id: windows_codecov_python
         continue-on-error: true
         uses: actions/setup-python@v7
@@ -536,7 +536,7 @@ jobs:
           update-environment: false
 
       - name: Install Codecov CLI with isolated Windows Python
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' && steps.windows_codecov_python.outputs.python-path != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' && steps.windows_codecov_python.outputs.python-path != '' }}
         id: windows_codecov
         continue-on-error: true
         shell: pwsh
@@ -556,7 +556,7 @@ jobs:
           "binary=$binary" >> $env:GITHUB_OUTPUT
 
       - name: Upload Windows coverage report to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage-newgen-windows.txt') != '' && steps.windows_codecov.outputs.binary != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage-windows.txt') != '' && steps.windows_codecov.outputs.binary != '' }}
         continue-on-error: true
         uses: codecov/codecov-action@v7
         with:
@@ -565,8 +565,8 @@ jobs:
           version: "11.3.1"
           token: ${{ secrets.CODECOV_TOKEN }}
           use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-newgen-windows.txt
-          flags: newgen-windows
+          files: coverage-windows.txt
+          flags: windows
           disable_search: true
 
   formal-models:
@@ -665,20 +665,20 @@ jobs:
           LEAN="$LEAN_BIN" ./verify/lean/check.sh
 
   ci-gate:
-    name: CI gate (NewGen)
-    needs: [prepare, newgen, newgen-macos, newgen-windows, formal-models, lean4-proofs]
+    name: CI gate
+    needs: [prepare, linux, macos, windows, formal-models, lean4-proofs]
     if: always()
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
     timeout-minutes: 5
     steps:
-      - name: Evaluate NewGen CI results
+      - name: Evaluate CI results
         shell: bash
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
           RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
-          NEWGEN_RESULT: ${{ needs.newgen.result }}
-          MACOS_RESULT: ${{ needs.newgen-macos.result }}
-          WINDOWS_RESULT: ${{ needs.newgen-windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
           FORMAL_RESULT: ${{ needs.formal-models.result }}
           LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
         run: |
@@ -693,9 +693,9 @@ jobs:
           fi
           failed=0
           for pair in \
-            "newgen:${NEWGEN_RESULT}" \
-            "newgen-macos:${MACOS_RESULT}" \
-            "newgen-windows:${WINDOWS_RESULT}" \
+            "linux:${LINUX_RESULT}" \
+            "macos:${MACOS_RESULT}" \
+            "windows:${WINDOWS_RESULT}" \
             "formal-models:${FORMAL_RESULT}" \
             "lean4-proofs:${LEAN4_RESULT}"; do
             job="${pair%%:*}"
@@ -706,7 +706,7 @@ jobs:
             fi
           done
           if [[ "$failed" -ne 0 ]]; then
-            echo "FAIL: one or more required NewGen CI jobs did not succeed." >&2
+            echo "FAIL: one or more required CI jobs did not succeed." >&2
             exit 1
           fi
-          echo "PASS: all required NewGen CI jobs succeeded."
+          echo "PASS: all required CI jobs succeeded."

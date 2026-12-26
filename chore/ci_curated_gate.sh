@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast, deterministic cross-platform regression gate for LLGo NewGen CI.
+# Fast, deterministic cross-platform regression gate for LLGo CI.
 #
 # Usage:
 #   chore/ci_curated_gate.sh --llgo <path> [--cache-dir <dir>] [--mode auto|unix|windows]

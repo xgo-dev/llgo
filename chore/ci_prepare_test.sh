@@ -120,7 +120,7 @@ for sh in "$REPO_ROOT"/chore/ci_*.sh; do
   echo "PASS [bash -n]: $(basename "$sh")"
 done
 
-# 10. Validate YAML syntax for all workflows and NewGen actions when PyYAML is available.
+# 10. Validate YAML syntax for all workflows and actions when PyYAML is available.
 YAML_PY=""
 for py in python3 /usr/bin/python3; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import yaml' 2>/dev/null; then

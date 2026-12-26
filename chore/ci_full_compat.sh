@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deep compatibility suite for LLGo NewGen push/nightly CI (newgen-full.yml).
+# Deep compatibility suite for LLGo push/nightly CI (compat.yml).
 #
 # Usage:
 #   chore/ci_full_compat.sh --llgo <path> [--cache-dir <dir>]
@@ -195,7 +195,7 @@ echo "==> [full-compat] ALL SECTIONS PASSED (${TOTAL_SEC}s total)"
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   {
-    echo "### NewGen Full Compatibility Summary"
+    echo "### LLGo Full Compatibility Summary"
     echo ""
     echo "| Section | Targets | Wall Time |"
     echo "| --- | ---: | ---: |"
