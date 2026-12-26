@@ -7,6 +7,7 @@ import (
 	"io"
 	"runtime"
 	"runtime/pprof"
+	"strings"
 	"testing"
 	"time"
 )
@@ -388,4 +389,150 @@ func TestProfileName(t *testing.T) {
 func TestLabelSet(t *testing.T) {
 	var ls pprof.LabelSet
 	_ = ls
+}
+
+//go:noinline
+func memProfileRate0Target(n int) [][]byte {
+	out := make([][]byte, 0, 256)
+	for i := 0; i < n; i++ {
+		b := make([]byte, 64)
+		b[0] = byte(i)
+		if len(out) < cap(out) {
+			out = append(out, b)
+		} else {
+			out[i&255] = b
+		}
+	}
+	return out
+}
+
+//go:noinline
+func memProfileRate512KTarget(n int) [][]byte {
+	out := make([][]byte, 0, 256)
+	for i := 0; i < n; i++ {
+		b := make([]byte, 64)
+		b[0] = byte(i)
+		if len(out) < cap(out) {
+			out = append(out, b)
+		} else {
+			out[i&255] = b
+		}
+	}
+	return out
+}
+
+//go:noinline
+func memProfileRate1Target(n int) []*[64]byte {
+	out := make([]*[64]byte, n)
+	for i := 0; i < n; i++ {
+		p := new([64]byte)
+		p[0] = byte(i)
+		out[i] = p
+	}
+	return out
+}
+
+func readMemProfileRecords(inuseZero bool) []runtime.MemProfileRecord {
+	var recs []runtime.MemProfileRecord
+	for {
+		n, ok := runtime.MemProfile(recs, inuseZero)
+		if ok {
+			return recs[:n]
+		}
+		recs = make([]runtime.MemProfileRecord, n+32)
+	}
+}
+
+func sum64BProfileCounts(recs []runtime.MemProfileRecord) (allocObjs, freeObjs int64) {
+	for _, r := range recs {
+		if r.AllocObjects > 0 && r.AllocBytes/r.AllocObjects == 64 {
+			allocObjs += r.AllocObjects
+			freeObjs += r.FreeObjects
+		}
+	}
+	return allocObjs, freeObjs
+}
+
+func TestMemProfileSamplingRates(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("wasm freestanding runtime does not support heap allocation profiling")
+	}
+	origRate := runtime.MemProfileRate
+	origProcs := runtime.GOMAXPROCS(1)
+	defer func() {
+		runtime.MemProfileRate = origRate
+		runtime.GOMAXPROCS(origProcs)
+	}()
+
+	// 1. MemProfileRate == 0 must add zero samples for memProfileRate0Target.
+	// Flush a single allocation + GC after switching to rate=0 so stock Go's
+	// per-P memProfRate transition finishes before recording the baseline.
+	runtime.MemProfileRate = 0
+	runtime.GC()
+	var rate0Warmup any = make([]byte, 64)
+	runtime.KeepAlive(rate0Warmup)
+	runtime.GC()
+	runtime.GC()
+	alloc0Before, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	keep0 := memProfileRate0Target(100000)
+	runtime.GC()
+	runtime.GC()
+	alloc0After, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	runtime.KeepAlive(keep0)
+	if alloc0After != alloc0Before {
+		t.Fatalf("MemProfileRate=0 recorded 64B samples: before=%d after=%d", alloc0Before, alloc0After)
+	}
+	var rate0Buf bytes.Buffer
+	if err := pprof.Lookup("heap").WriteTo(&rate0Buf, 1); err != nil {
+		t.Fatalf("pprof.Lookup(heap).WriteTo at rate=0 failed: %v", err)
+	}
+	if strings.Contains(rate0Buf.String(), "memProfileRate0Target") {
+		t.Fatalf("MemProfileRate=0 heap profile unexpectedly contains memProfileRate0Target")
+	}
+
+	// 2. MemProfileRate == 512 KiB must capture Poisson samples (~128 for 64 MiB)
+	// and symbolize frames in the heap profile on Unix targets.
+	runtime.MemProfileRate = 512 * 1024
+	runtime.GC()
+	allocBefore, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	keep512 := memProfileRate512KTarget(1024 * 1024) // 64 MiB of 64B objects
+	runtime.GC()
+	allocAfter, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	samples64 := allocAfter - allocBefore
+	if samples64 < 40 || samples64 > 280 {
+		t.Fatalf("MemProfileRate=512KiB 64B sample count = %d, want in [40, 280] (expected ~128)", samples64)
+	}
+	var heapBuf bytes.Buffer
+	if err := pprof.Lookup("heap").WriteTo(&heapBuf, 1); err != nil {
+		t.Fatalf("pprof.Lookup(heap).WriteTo failed: %v", err)
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if !strings.Contains(heapBuf.String(), "memProfileRate512KTarget") {
+			t.Fatalf("heap profile missing symbolized frame memProfileRate512KTarget")
+		}
+	}
+	runtime.KeepAlive(keep512)
+
+	// 3. MemProfileRate == 1 must track exact allocations/frees and snapshot via
+	// pprof.Lookup("heap").WriteTo without self-sampling livelock.
+	runtime.MemProfileRate = 0
+	runtime.GC()
+	_, freeBefore := sum64BProfileCounts(readMemProfileRecords(true))
+	func() {
+		runtime.MemProfileRate = 1
+		objs := memProfileRate1Target(256)
+		var rate1Buf bytes.Buffer
+		if err := pprof.Lookup("heap").WriteTo(&rate1Buf, 1); err != nil {
+			runtime.MemProfileRate = 0
+			t.Fatalf("heap profile write at MemProfileRate=1 failed: %v", err)
+		}
+		runtime.MemProfileRate = 0
+		runtime.KeepAlive(objs)
+	}()
+	runtime.GC()
+	runtime.GC()
+	_, freeAfter := sum64BProfileCounts(readMemProfileRecords(true))
+	if got := freeAfter - freeBefore; got < 256 {
+		t.Fatalf("MemProfileRate=1 freed 64B objects = %d, want >= 256", got)
+	}
 }

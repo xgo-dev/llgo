@@ -432,6 +432,17 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 			}
 		}
 	}
+	if rate := gcMProfRate(); rate > 0 {
+		if rate == 1 {
+			tlabBytes = elemSize
+		} else if uintptr(rate) < tlabBytes {
+			if uintptr(rate) <= elemSize {
+				tlabBytes = elemSize
+			} else {
+				tlabBytes = uintptr(rate)
+			}
+		}
+	}
 	maxRun := uint16(tlabBytes / elemSize)
 	if maxRun == 0 {
 		maxRun = 1
@@ -501,16 +512,25 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	canCollect := mp == nil || mp.locks == 0
 	if size <= gcMaxSmallSize {
 		cls := gcSizeToClass(size)
+		elemSize := gcClassSize(cls)
 		bin := (cls << 1) | int(ns)
 		p := mp.tlab[bin][0]
 		end := mp.tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
-			mp.tlab[bin][0] = unsafe.Add(p, gcClassSize(cls))
-			gcMProfAlloc(p, size, gcClassSize(cls), noscan)
+			mp.tlab[bin][0] = unsafe.Add(p, elemSize)
+			if gcMProfSampleEvery() {
+				gcMProfSample(mp, p, size, elemSize, noscan, 1)
+			}
 			return p
 		}
 		p = gcAllocSmallRefill(mp, cls, ns, canCollect)
-		gcMProfAlloc(p, size, gcClassSize(cls), noscan)
+		if rate := gcMProfRate(); rate > 0 {
+			refillBytes := elemSize
+			if cur, end := mp.tlab[bin][0], mp.tlab[bin][1]; uintptr(cur) < uintptr(end) {
+				refillBytes += uintptr(end) - uintptr(cur)
+			}
+			gcMProfCharge(mp, p, size, elemSize, refillBytes, noscan, rate)
+		}
 		return p
 	}
 	if canCollect {
@@ -527,7 +547,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 		gcMaybeTrigger(spanBytes)
 	}
 	p := gcAllocLarge(mp, size, ns)
-	gcMProfAlloc(p, size, spanBytes, noscan)
+	if rate := gcMProfRate(); rate > 0 {
+		gcMProfCharge(mp, p, size, spanBytes, spanBytes, noscan, rate)
+	}
 	return p
 }
 
@@ -592,7 +614,11 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	} else if curSlot < sp.freeCur {
 		sp.freeCur = curSlot
 	}
-	gcRollbackCounters(mp, uint64(unused)*uint64(elemSize), uint64(unused), directGlobal)
+	unusedBytes := uint64(unused) * uint64(elemSize)
+	if mp.mprofRate > 1 && gcMProfRate() > 1 {
+		mp.mprofNextSample += int64(unusedBytes)
+	}
+	gcRollbackCounters(mp, unusedBytes, uint64(unused), directGlobal)
 }
 
 // gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB

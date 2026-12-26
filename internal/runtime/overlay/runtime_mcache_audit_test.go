@@ -194,4 +194,130 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	if !foundUnlocked {
 		t.Fatal("pprof_trace_signal.go:debugFreeOSMemory must call gcScavengeAllIdleUnlocked")
 	}
+
+	// 6. MemProfile sampling must stay zero-overhead when MemProfileRate==0,
+	// atomic-free on per-M refills (no global sampling counter), and use the
+	// lock-free frame-pointer stack walk before falling back to ehBacktrace.
+	if strings.Contains(byName["pprof_sampling.go"], "gcMProfNextSample") {
+		t.Fatal("pprof_sampling.go must not use a global gcMProfNextSample counter (use per-M mState.mprofNextSample)")
+	}
+	mprofFuncs := parseFileFuncs("pprof_sampling.go")
+	if fn := mprofFuncs["gcMProfCharge"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing gcMProfCharge")
+	} else {
+		forbidCharge := map[string]bool{
+			"rtAtomicXadd64": true, "rtAtomicStore64": true, "rtAtomicCas64": true,
+			"gcMProfLock": true, "ehBacktrace": true,
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && forbidCharge[id.Name] {
+				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free (found %s)", id.Name)
+			}
+			return true
+		})
+	}
+	if fn := mprofFuncs["gcMProfBacktrace"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing gcMProfBacktrace")
+	} else {
+		foundFP := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "rtFrameAddress" {
+				foundFP = true
+			}
+			return true
+		})
+		if !foundFP {
+			t.Fatal("pprof_sampling.go:gcMProfBacktrace must use lock-free rtFrameAddress fast path")
+		}
+	}
+	if fn := mprofFuncs["rtPprofMemProfileInternal"]; fn == nil {
+		t.Fatal("pprof_sampling.go missing rtPprofMemProfileInternal")
+	} else {
+		// Snapshot buffer must use unmanaged osAllocPages/osFreePages strictly
+		// outside gcMProfLock (never Go-heap make([]gcMProfBucket, ...), which
+		// self-samples and can livelock runtime/pprof.writeHeapInternal).
+		sawAlloc, sawFree := false, false
+		var checkMProfLock func(stmts []ast.Stmt, held int) int
+		checkMProfLock = func(stmts []ast.Stmt, held int) int {
+			for _, st := range stmts {
+				switch s := st.(type) {
+				case *ast.ExprStmt:
+					if ce, ok := s.X.(*ast.CallExpr); ok {
+						switch callName(ce.Fun) {
+						case "gcMProfLock.lock":
+							held++
+							continue
+						case "gcMProfLock.unlock":
+							if held > 0 {
+								held--
+							}
+							continue
+						}
+					}
+				case *ast.IfStmt:
+					before := held
+					bodyHeld := checkMProfLock(s.Body.List, before)
+					if len(s.Body.List) > 0 {
+						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+							held = before
+							continue
+						}
+					}
+					held = bodyHeld
+					continue
+				case *ast.ForStmt:
+					checkMProfLock(s.Body.List, held)
+					continue
+				}
+				ast.Inspect(st, func(n ast.Node) bool {
+					ce, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					name := callName(ce.Fun)
+					if name == "osAllocPages" {
+						sawAlloc = true
+						if held > 0 {
+							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osAllocPages while holding gcMProfLock")
+						}
+					}
+					if name == "osFreePages" {
+						sawFree = true
+						if held > 0 {
+							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osFreePages while holding gcMProfLock")
+						}
+					}
+					if name == "make" && len(ce.Args) > 0 {
+						if st, ok := ce.Args[0].(*ast.ArrayType); ok {
+							if id, ok := st.Elt.(*ast.Ident); ok && id.Name == "gcMProfBucket" {
+								t.Error("pprof_sampling.go:rtPprofMemProfileInternal must not heap-allocate []gcMProfBucket")
+							}
+						}
+					}
+					return true
+				})
+			}
+			return held
+		}
+		checkMProfLock(fn.Body.List, 0)
+		if !sawAlloc || !sawFree {
+			t.Fatalf("pprof_sampling.go:rtPprofMemProfileInternal must snapshot via osAllocPages/osFreePages (alloc=%v free=%v)", sawAlloc, sawFree)
+		}
+	}
+	if fn := mcacheFuncs["gcAllocObjectSlow"]; fn == nil {
+		t.Fatal("gc_mcache.go missing gcAllocObjectSlow")
+	} else {
+		// Every call to gcMProfCharge or gcMProfSample inside gcAllocObjectSlow
+		// must be guarded inside an if statement (zero calls when MemProfileRate == 0).
+		for _, st := range fn.Body.List {
+			if es, ok := st.(*ast.ExprStmt); ok {
+				if ce, ok := es.X.(*ast.CallExpr); ok {
+					name := callName(ce.Fun)
+					if name == "gcMProfCharge" || name == "gcMProfSample" {
+						t.Errorf("gc_mcache.go:gcAllocObjectSlow must guard %s behind MemProfileRate > 0", name)
+					}
+				}
+			}
+		}
+	}
 }

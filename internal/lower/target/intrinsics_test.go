@@ -293,3 +293,56 @@ func TestTryLowerLinuxCloneThread(t *testing.T) {
 		}
 	}
 }
+
+func TestTryLowerRuntimeFrameAddress(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch, cpu string
+		wantOK            bool
+	}{
+		{"darwin", "arm64", "", true},
+		{"linux", "amd64", "", true},
+		{"linux", "arm64", "", true},
+		{"wasip1", "wasm", "", false},
+		{"", "", "cortex-m0", false},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, tc.cpu)
+		if err != nil {
+			t.Fatalf("resolve %s/%s/%s: %v", tc.goos, tc.goarch, tc.cpu, err)
+		}
+		pkg, _, lirFn, b0, em, _, _ := buildRuntimeIntrinsicTestEmitter(t, spec)
+		uptrT := pkg.AddBasicType(goir.TypeUintptr)
+		sigT := pkg.AddFuncType(nil, []goir.TypeID{uptrT}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("runtime.testFP", sigT)
+		gb0 := fb.NewBlock()
+		sym := pkg.AddSymbol("runtime.rtFrameAddress")
+		vals, m1 := gb0.AddCall(fb.InitMem(), sym, []goir.TypeID{uptrT})
+		callID := m1.ArgID(0)
+		gb0.Set(goir.Ret(vals[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		vCall := pkg.Func("runtime.testFP").Value(callID)
+		gotOK := em.TryLowerStdIntrinsic(vCall, "runtime.rtFrameAddress")
+		if gotOK != tc.wantOK {
+			t.Fatalf("%s/%s/%s: TryLowerStdIntrinsic(rtFrameAddress) = %v, want %v", tc.goos, tc.goarch, tc.cpu, gotOK, tc.wantOK)
+		}
+		if !tc.wantOK {
+			continue
+		}
+		blk := lirFn.Block(b0)
+		foundIntrinsic, foundPtrToInt := false, false
+		for i := range blk.NumValues() {
+			v := lirFn.Value(blk.ValueID(i))
+			if v.Op == lir.OpLLVMIntrinsic && v.AuxSym == "llvm.frameaddress.p0" {
+				foundIntrinsic = true
+			}
+			if v.Op == lir.OpPtrToInt {
+				foundPtrToInt = true
+			}
+		}
+		if !foundIntrinsic || !foundPtrToInt {
+			t.Fatalf("%s/%s: expected llvm.frameaddress.p0 + ptrtoint, got intrinsic=%v ptrtoint=%v",
+				tc.goos, tc.goarch, foundIntrinsic, foundPtrToInt)
+		}
+	}
+}
