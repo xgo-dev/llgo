@@ -52,6 +52,13 @@ func TestBuildEntryMainCGU_AllTargets(t *testing.T) {
 			if !strings.Contains(ir, tc.wantSig) {
 				t.Fatalf("IR missing %q:\n%s", tc.wantSig, ir)
 			}
+			if tc.goos == "wasip1" {
+				if !strings.Contains(ir, "define weak void @_start()") {
+					t.Fatalf("wasip1 entry IR missing weak _start trampoline:\n%s", ir)
+				}
+			} else if strings.Contains(ir, "@_start(") {
+				t.Fatalf("non-wasm entry IR must not emit _start:\n%s", ir)
+			}
 			for _, sym := range []string{`@"example.com/a.init"()`, `@"example.com/b.init"()`, `@"main.main"()`} {
 				if !strings.Contains(ir, sym) {
 					t.Fatalf("IR missing call to %s:\n%s", sym, ir)

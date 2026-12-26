@@ -117,10 +117,18 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 	}
 
 	if spec != nil {
+		isBareMetal := spec.IsBareMetal()
 		for _, bt := range spec.BuildTags {
-			if bt != "" {
-				tags[bt] = true
+			if bt == "" {
+				continue
 			}
+			if isBareMetal {
+				switch bt {
+				case "darwin", "linux", "windows", "unix", "wasip1", "js":
+					continue
+				}
+			}
+			tags[bt] = true
 		}
 	}
 	if cfg != nil {

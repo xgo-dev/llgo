@@ -129,6 +129,26 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	zero := blk.AddValue(lir.OpConstInt, tyI32, 0, "")
 	blk.Set(lir.BlockRet, []lir.ValueID{zero.ID}, nil)
 
+	if spec != nil && spec.IsWasm() {
+		// Freestanding WASI/Wasm executables (CRTNone, zero wasi-libc) need a
+		// default `_start` entry point for wasm-ld and WASI hosts (wasmtime).
+		// Marking `_start` weak allows crt1-command.o (CRTSystem) to override it.
+		startFn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "_start",
+			Sig: lir.FuncSig{
+				CallConv: lir.CCC,
+			},
+			Linkage: lir.LinkWeak,
+			Vis:     lir.VisDefault,
+			Attr:    mainAttr,
+		})
+		sblk := startFn.NewBlock()
+		argc := sblk.AddValue(lir.OpConstInt, tyI32, 0, "")
+		argv := sblk.AddValue(lir.OpConstNull, tyPtr, 0, "")
+		sblk.AddValue(lir.OpCall, tyI32, 0, "main", argc.ID, argv.ID)
+		sblk.Set(lir.BlockRet, nil, nil)
+	}
+
 	if err := cgu.Verify(); err != nil {
 		return nil, fmt.Errorf("dag: verify synthesized entry main CGU: %w", err)
 	}

@@ -484,10 +484,15 @@ func finalizeSpec(spec *Spec) {
 		} else {
 			ptrSize, wordSize, i64Align = 4, 8, 8
 		}
-	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || goarchLower == "arm":
-		ptrSize, wordSize, i64Align = 4, 4, 4
 	case goarchLower == "avr" || strings.HasPrefix(tripleLower, "avr"):
 		ptrSize, wordSize, i64Align = 2, 2, 1
+	case strings.HasPrefix(tripleLower, "riscv64") ||
+		strings.HasPrefix(tripleLower, "aarch64") ||
+		strings.HasPrefix(tripleLower, "arm64") ||
+		strings.HasPrefix(tripleLower, "x86_64"):
+		ptrSize, wordSize, i64Align = 8, 8, 8
+	case caps.Has(CapX86_32) || caps.Has(CapRISCV32) || caps.Has(CapThumb) || caps.Has(CapXtensa) || goarchLower == "arm":
+		ptrSize, wordSize, i64Align = 4, 4, 4
 	}
 
 	if spec.GC == "" {

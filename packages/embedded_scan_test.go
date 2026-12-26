@@ -32,12 +32,14 @@ func TestScanBareMetalMasksLinuxAndUnixTags(t *testing.T) {
 		}
 	}
 
-	// Legacy board JSON style: GOOS="linux" paired with "baremetal" build tag.
+	// Legacy board JSON style: GOOS="linux" paired with "baremetal" AND legacy
+	// "linux"/"unix"/"darwin"/"windows"/"wasip1"/"js" entries in BuildTags
+	// (e.g. targets/cortex-m.json and targets/riscv-basic.json -> esp32c3.json).
 	spec := &target.Spec{
 		GOOS:      "linux",
 		GOARCH:    "arm",
-		Triple:    "thumbv6m-none-eabi",
-		BuildTags: []string{"baremetal", "cortexm"},
+		Triple:    "riscv32-esp-elf",
+		BuildTags: []string{"", "baremetal", "cortexm", "linux", "unix", "darwin", "windows", "wasip1", "js"},
 	}
 	spec.Finalize()
 

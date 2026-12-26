@@ -571,6 +571,14 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			}
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, physT, physFieldIdx, "", src)
+		if fl.tl.goPtrMemT != fl.tl.ptrT && physT == fl.tl.ptrT {
+			srcPhysT := fl.tl.cgu.Type(fl.lirFn.Value(src).TypeID)
+			if srcPhysT.Kind() == lir.PhysStruct && physFieldIdx >= 0 && int(physFieldIdx) < srcPhysT.NumFields() &&
+				srcPhysT.FieldID(int(physFieldIdx)) == fl.tl.goPtrMemT {
+				fl.lirFn.Value(lid).TypeID = fl.tl.goPtrMemT
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", lid)
+			}
+		}
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
