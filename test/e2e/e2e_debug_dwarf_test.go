@@ -1,4 +1,4 @@
-package dag_test
+package e2e
 
 import (
 	"bytes"
@@ -12,9 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/dag"
 )
 
 func findLLVMDwarfDump() string {
@@ -67,7 +64,7 @@ func runDwarfDump(t *testing.T, dwarfdump string, args ...string) string {
 	return stdout.String()
 }
 
-// runInteractiveLLDB drives interactive lldb via a Python PTY (never `lldb --batch`)
+// runInteractiveLLDB drives interactive lldb via a Python PTY (non-scripted mode)
 // using explicit synchronization markers and strict per-command deadlines.
 func runInteractiveLLDB(t *testing.T, lldbPath, binPath string, commands []string) string {
 	t.Helper()
@@ -192,7 +189,6 @@ func extractDWSubprogramBlock(dump, name string) string {
 		return ""
 	}
 	rest := dump[start:]
-	// End at the next top-level sibling DW_TAG_subprogram or compile unit NULL.
 	next := strings.Index(rest[len("DW_TAG_subprogram"):], "DW_TAG_subprogram")
 	if next >= 0 {
 		return rest[:len("DW_TAG_subprogram")+next]
@@ -229,10 +225,25 @@ func findLineNumber(src, needle string) int {
 	return 0
 }
 
-// TestE2E_DWARFDebugInfoColdAndWarmL2Cache exercises all four required Stage 7
-// LLVM DWARF + C ABI + cache-serializable debug invariants in real compiled
-// binaries across BOTH a cold build (fresh cache-dir) AND a warm rebuild in a
-// brand-new Driver reusing the L2 disk cache (zero token.FileSet for `dep`):
+var verboseCompileCountRe = regexp.MustCompile(`llgo:.*pkgs_loaded=\d+\s+\S+=(\d+)`)
+
+func parseVerboseCompiledPkgs(t *testing.T, stderr string) int {
+	t.Helper()
+	m := verboseCompileCountRe.FindStringSubmatch(stderr)
+	if len(m) != 2 {
+		t.Fatalf("missing llgo -v metrics line in stderr:\n%s", stderr)
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("parse compiled package count %q: %v", m[1], err)
+	}
+	return n
+}
+
+// TestE2E_DWARFDebugInfoColdAndWarmL2Cache exercises all four LLVM DWARF + C ABI
+// + cache-serializable debug invariants in real compiled binaries across BOTH a
+// cold build (fresh cache-dir) AND a warm rebuild in a separate llgo CLI process
+// reusing the L2 disk cache (zero token.FileSet for `dep`):
 //  1. Hidden sret return + 1st user param split into 2 pieces (Pair{A,B}) + 2nd scalar param (k):
 //     verifies user parameter order is 1:p, 2:k (hidden sret excluded) in DWARF and live lldb.
 //  2. -O0 -g debugger write-through: break in callee, inspect p.A/p.B/k, mutate p.A in interactive
@@ -242,7 +253,7 @@ func findLineNumber(src, needle string) int {
 //  4. Callback panic/unwind line fidelity: C-to-Go callback panics and unwinds; verifies lldb `bt`
 //     points to exact real Go source lines (panic + caller) and callback glue carries no fake lines.
 func TestE2E_DWARFDebugInfoColdAndWarmL2Cache(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
+	requireClang(t)
 	dwarfdump := findLLVMDwarfDump()
 	if dwarfdump == "" {
 		t.Skip("llvm-dwarfdump not found; skipping DWARF verification")
@@ -386,7 +397,7 @@ func main() {
 `, tag)
 	}
 
-	verifyBuildAndDebug := func(t *testing.T, phase string, drv *dag.Driver, mainSrc string, expectWarmL2Hit bool) {
+	verifyBuildAndDebug := func(t *testing.T, label string, mainSrc string, expectWarmL2Hit bool) {
 		t.Helper()
 		writeTestFile(t, modDir, "main.go", mainSrc)
 
@@ -395,80 +406,73 @@ func main() {
 		cabiDbgLine := findLineNumber(mainSrc, `func GoCabiDbg(`)
 
 		// --- Build -O0 -g ---
-		binO0 := filepath.Join(t.TempDir(), "dbg_"+phase+"_O0")
-		resO0, mO0, err := drv.BuildWithMetrics(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binO0,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO0,
-			DebugInfo:  true,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-		}, ".")
-		if err != nil {
-			t.Fatalf("[%s O0] Build failed: %v", phase, err)
-		}
-		if expectWarmL2Hit && mO0.PackagesCompiledStage2 != 1 {
-			t.Fatalf("[%s O0] expected warm L2 cache hit (PackagesCompiledStage2=1 for main only), got %d", phase, mO0.PackagesCompiledStage2)
+		binO0, stderrO0 := llgoBuild(t, buildOpts{
+			Dir:       modDir,
+			Output:    filepath.Join(t.TempDir(), "dbg_"+label+"_O0"),
+			CacheDir:  cacheDir,
+			Opt:       "-O0",
+			DebugInfo: true,
+			Verbose:   true,
+			GC:        "precise",
+			Coro:      "stackless",
+		})
+		if expectWarmL2Hit {
+			if compiled := parseVerboseCompiledPkgs(t, stderrO0); compiled != 1 {
+				t.Fatalf("[%s O0] expected warm L2 cache hit (1 compiled pkg for main only), got %d\nstderr:\n%s", label, compiled, stderrO0)
+			}
 		}
 
 		// Sanity run unmutated -O0 binary.
-		if cmd := exec.Command(resO0.OutputPath); true {
+		if cmd := exec.Command(binO0); true {
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			if rerr := cmd.Run(); rerr != nil {
-				bt := runInteractiveLLDB(t, lldbPath, resO0.OutputPath, []string{"run", "bt 15", "disassemble --pc"})
-				t.Fatalf("[%s O0] baseline binary failed: %v\nstdout=%q stderr=%q\nlldb crash:\n%s", phase, rerr, stdout.String(), stderr.String(), bt)
+				bt := runInteractiveLLDB(t, lldbPath, binO0, []string{"run", "bt 15", "disassemble --pc"})
+				t.Fatalf("[%s O0] baseline binary failed: %v\nstdout=%q stderr=%q\nlldb crash:\n%s", label, rerr, stdout.String(), stderr.String(), bt)
 			}
 			outO0 := strings.TrimSpace(stderr.String())
 			if !strings.Contains(outO0, "DBG_RES 15 25 42") || !strings.Contains(outO0, "REC cb-debug-boom") {
-				t.Fatalf("[%s O0] unexpected baseline output: %q", phase, outO0)
+				t.Fatalf("[%s O0] unexpected baseline output: %q", label, outO0)
 			}
 		}
 
 		// Inspect -O0 DWARF via llvm-dwarfdump.
-		dwarfO0Target := resolveDWARFTarget(t, resO0.OutputPath)
+		dwarfO0Target := resolveDWARFTarget(t, binO0)
 		infoO0 := runDwarfDump(t, dwarfdump, "--debug-info", dwarfO0Target)
 
 		// 1a. Verify hidden sret does NOT occupy arg 1; user params are strictly [p, k].
 		spCABI := extractDWSubprogramBlock(infoO0, "go_cabi_dbg")
 		if spCABI == "" {
-			t.Fatalf("[%s O0] missing DW_TAG_subprogram for go_cabi_dbg", phase)
+			t.Fatalf("[%s O0] missing DW_TAG_subprogram for go_cabi_dbg", label)
 		}
 		paramsCABI := extractFormalParamNames(spCABI)
 		if len(paramsCABI) != 2 || paramsCABI[0] != "p" || paramsCABI[1] != "k" {
-			t.Fatalf("[%s O0] go_cabi_dbg formal params = %v, want [p k] (hidden sret must not occupy arg 1)", phase, paramsCABI)
+			t.Fatalf("[%s O0] go_cabi_dbg formal params = %v, want [p k] (hidden sret must not occupy arg 1)", label, paramsCABI)
 		}
 		if !strings.Contains(spCABI, fmt.Sprintf("DW_AT_decl_line\t(%d)", cabiDbgLine)) {
-			t.Fatalf("[%s O0] go_cabi_dbg decl_line mismatch (want %d):\n%s", phase, cabiDbgLine, spCABI)
+			t.Fatalf("[%s O0] go_cabi_dbg decl_line mismatch (want %d):\n%s", label, cabiDbgLine, spCABI)
 		}
 
 		// 1b. Verify dep.Combine from L2-cached package `dep` has real file/line (zero token.FileSet!).
 		spCombine := extractDWSubprogramBlock(infoO0, "example.com/dbgsmoke/dep.Combine")
 		if spCombine == "" {
-			t.Fatalf("[%s O0] missing DW_TAG_subprogram for dep.Combine", phase)
+			t.Fatalf("[%s O0] missing DW_TAG_subprogram for dep.Combine", label)
 		}
 		if !strings.Contains(spCombine, "dep.go") || !strings.Contains(spCombine, fmt.Sprintf("DW_AT_decl_line\t(%d)", depCombineLine)) {
-			t.Fatalf("[%s O0] dep.Combine missing dep.go:%d (L2 cache location lost!):\n%s", phase, depCombineLine, spCombine)
+			t.Fatalf("[%s O0] dep.Combine missing dep.go:%d (L2 cache location lost!):\n%s", label, depCombineLine, spCombine)
 		}
 		if pNames := extractFormalParamNames(spCombine); len(pNames) != 2 || pNames[0] != "p" || pNames[1] != "k" {
-			t.Fatalf("[%s O0] dep.Combine formal params = %v, want [p k]", phase, pNames)
+			t.Fatalf("[%s O0] dep.Combine formal params = %v, want [p k]", label, pNames)
 		}
 
 		// 4a. Verify callback trampoline glue does NOT emit fake main.go user lines.
 		if spTramp := extractDWSubprogramBlock(infoO0, "main.goPanicCb$ctram.c"); spTramp != "" {
-			t.Fatalf("[%s O0] callback trampoline glue should be skipped/artificial, got:\n%s", phase, spTramp)
+			t.Fatalf("[%s O0] callback trampoline glue should be skipped/artificial, got:\n%s", label, spTramp)
 		}
 
-		// 1c + 2 + 4b. Interactive PTY LLDB session on -O0 -g binary:
-		//  - Break in go_cabi_dbg: verify param order & values (p={A:10, B:20}, k=5)
-		//  - Debugger write-through: mutate `expr p.A = 100`, continue
-		//  - Break in runtime.gopanic during C-to-Go callback panic: verify `bt` shows
-		//    exact main.go:<panicLine> and main.go:<callPanicLine>
-		//  - Continue to completion and assert mutated stdout `DBG_RES 105 25 132`!
-		lldbO0 := runInteractiveLLDB(t, lldbPath, resO0.OutputPath, []string{
+		// 1c + 2 + 4b. Interactive PTY LLDB session on -O0 -g binary.
+		lldbO0 := runInteractiveLLDB(t, lldbPath, binO0, []string{
 			"b go_cabi_dbg",
 			"b runtime.gopanic",
 			"run",
@@ -480,98 +484,87 @@ func main() {
 			"breakpoint disable",
 			"continue",
 		})
-		t.Logf("[%s O0] interactive lldb transcript:\n%s", phase, lldbO0)
+		t.Logf("[%s O0] interactive lldb transcript:\n%s", label, lldbO0)
 
-		// Verify Scenario 1: parameter order (p before k) and exact values in live lldb.
 		fvIdxP := strings.Index(lldbO0, ") p = (A = 10, B = 20)")
 		fvIdxK := strings.Index(lldbO0, ") k = 5")
 		if fvIdxP < 0 || fvIdxK < 0 || fvIdxP >= fvIdxK {
-			t.Fatalf("[%s O0] lldb frame variable did not show p=(A=10, B=20) before k=5:\n%s", phase, lldbO0)
+			t.Fatalf("[%s O0] lldb frame variable did not show p=(A=10, B=20) before k=5:\n%s", label, lldbO0)
 		}
-		// Verify Scenario 2: debugger write-through mutated runtime output from 15 25 42 -> 105 25 132!
 		if !strings.Contains(lldbO0, "DBG_RES 105 25 132") {
-			t.Fatalf("[%s O0] debugger write-through failed: expected mutated output 'DBG_RES 105 25 132' in lldb output:\n%s", phase, lldbO0)
+			t.Fatalf("[%s O0] debugger write-through failed: expected mutated output 'DBG_RES 105 25 132' in lldb output:\n%s", label, lldbO0)
 		}
-		// Verify Scenario 4: callback panic backtrace shows real Go panic line and caller line!
 		wantPanicFrame := "main.go:" + strconv.Itoa(panicLine)
 		wantCallFrame := "main.go:" + strconv.Itoa(callPanicLine)
 		if !strings.Contains(lldbO0, wantPanicFrame) || !strings.Contains(lldbO0, wantCallFrame) {
 			t.Fatalf("[%s O0] callback panic bt missing exact Go source lines (%s, %s):\n%s",
-				phase, wantPanicFrame, wantCallFrame, lldbO0)
+				label, wantPanicFrame, wantCallFrame, lldbO0)
 		}
 		if !strings.Contains(lldbO0, "REC cb-debug-boom") {
-			t.Fatalf("[%s O0] expected recovered panic output after continue:\n%s", phase, lldbO0)
+			t.Fatalf("[%s O0] expected recovered panic output after continue:\n%s", label, lldbO0)
 		}
 
 		// --- Build -O2 -g ---
-		binO2 := filepath.Join(t.TempDir(), "dbg_"+phase+"_O2")
-		resO2, mO2, err := drv.BuildWithMetrics(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binO2,
-			Target:     spec,
-			Mode:       build.ModeExe,
-			OptLevel:   build.OptO2,
-			DebugInfo:  true,
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-		}, ".")
-		if err != nil {
-			t.Fatalf("[%s O2] Build failed: %v", phase, err)
+		binO2, stderrO2 := llgoBuild(t, buildOpts{
+			Dir:       modDir,
+			Output:    filepath.Join(t.TempDir(), "dbg_"+label+"_O2"),
+			CacheDir:  cacheDir,
+			Opt:       "-O2",
+			DebugInfo: true,
+			Verbose:   true,
+			GC:        "precise",
+			Coro:      "stackless",
+		})
+		if expectWarmL2Hit {
+			if compiled := parseVerboseCompiledPkgs(t, stderrO2); compiled != 0 {
+				t.Fatalf("[%s O2] expected full L2 cache hit after warm O0 (0 compiled pkgs), got %d\nstderr:\n%s", label, compiled, stderrO2)
+			}
 		}
-		if expectWarmL2Hit && mO2.PackagesCompiledStage2 != 0 {
-			t.Fatalf("[%s O2] expected full L2 cache hit after warm O0 (PackagesCompiledStage2=0), got %d", phase, mO2.PackagesCompiledStage2)
-		}
-		outO2 := runNativeBinary(t, resO2.OutputPath)
+		outO2 := runNativeBinary(t, binO2)
 		if !strings.Contains(outO2, "DBG_RES 15 25 42") || !strings.Contains(outO2, "REC cb-debug-boom") {
-			t.Fatalf("[%s O2] unexpected baseline output: %q", phase, outO2)
+			t.Fatalf("[%s O2] unexpected baseline output: %q", label, outO2)
 		}
 
 		// 3. Verify -O2 -g fragment location list (DW_OP_piece / DW_OP_bit_piece) and
-		//    bounded liveness (dead tail not reporting stale value), plus cross-package
-		//    inlined `dep.AddBias` (dep.go) surviving L2 disk cache!
-		dwarfO2Target := resolveDWARFTarget(t, resO2.OutputPath)
+		//    bounded liveness, plus cross-package inlined dep.AddBias surviving L2 cache.
+		dwarfO2Target := resolveDWARFTarget(t, binO2)
 		infoO2 := runDwarfDump(t, dwarfdump, "--debug-info", dwarfO2Target)
 
 		spFrag := extractDWSubprogramBlock(infoO2, "go_cabi_o2_frag")
 		if spFrag == "" {
-			t.Fatalf("[%s O2] missing DW_TAG_subprogram for go_cabi_o2_frag", phase)
+			t.Fatalf("[%s O2] missing DW_TAG_subprogram for go_cabi_o2_frag", label)
 		}
 		pParamBlock := extractFormalParamBlock(spFrag, "p")
 		if pParamBlock == "" {
-			t.Fatalf("[%s O2] missing formal parameter 'p' in go_cabi_o2_frag:\n%s", phase, spFrag)
+			t.Fatalf("[%s O2] missing formal parameter 'p' in go_cabi_o2_frag:\n%s", label, spFrag)
 		}
 		if !strings.Contains(pParamBlock, "DW_OP_piece") && !strings.Contains(pParamBlock, "DW_OP_bit_piece") {
-			t.Fatalf("[%s O2] expected DW_OP_piece/DW_OP_bit_piece fragment expression on split param p:\n%s", phase, pParamBlock)
+			t.Fatalf("[%s O2] expected DW_OP_piece/DW_OP_bit_piece fragment expression on split param p:\n%s", label, pParamBlock)
 		}
-		// Verify location list has multiple PC ranges (not a single unbounded stale location).
 		locRanges := regexp.MustCompile(`\[0x[0-9a-f]+,\s*0x[0-9a-f]+\):`).FindAllString(pParamBlock, -1)
 		if len(locRanges) < 2 {
 			t.Fatalf("[%s O2] expected multi-range bounded location list for split param p (live -> partial/dead), got %d ranges:\n%s",
-				phase, len(locRanges), pParamBlock)
+				label, len(locRanges), pParamBlock)
 		}
-		t.Logf("[%s O2] go_cabi_o2_frag param p DWARF location:\n%s", phase, pParamBlock)
+		t.Logf("[%s O2] go_cabi_o2_frag param p DWARF location:\n%s", label, pParamBlock)
 
-		// Verify live interactive lldb at -O2 -g:
-		//  - At go_cabi_o2_frag entry: p has live fragments (A = 10, B = 20)
-		//  - On 3rd go_sink call (after p.B is dead/clobbered): frame up to
-		//    go_cabi_o2_frag must NOT report stale (A = 10, B = 20)!
-		lldbO2 := runInteractiveLLDB(t, lldbPath, resO2.OutputPath, []string{
+		lldbO2 := runInteractiveLLDB(t, lldbPath, binO2, []string{
 			"b go_cabi_o2_frag",
 			"b go_sink",
 			"run",
 			"frame variable p k",
-			"continue", // 1st go_sink
-			"continue", // 2nd go_sink
-			"continue", // 3rd go_sink (p.B dead/clobbered)
+			"continue",
+			"continue",
+			"continue",
 			"bt 6",
 			"up 3",
 			"frame variable p",
 			"breakpoint disable",
 			"continue",
 		})
-		t.Logf("[%s O2] interactive lldb transcript:\n%s", phase, lldbO2)
+		t.Logf("[%s O2] interactive lldb transcript:\n%s", label, lldbO2)
 		if !strings.Contains(lldbO2, "A = 10") || !strings.Contains(lldbO2, "B = 20") {
-			t.Fatalf("[%s O2] expected live p=(A=10, B=20) at go_cabi_o2_frag entry:\n%s", phase, lldbO2)
+			t.Fatalf("[%s O2] expected live p=(A=10, B=20) at go_cabi_o2_frag entry:\n%s", label, lldbO2)
 		}
 		if idx := strings.Index(lldbO2, "=== CMD[10]: frame variable p ==="); idx >= 0 {
 			tail := lldbO2[idx:]
@@ -579,30 +572,27 @@ func main() {
 				tail = tail[:end]
 			}
 			if strings.Contains(tail, "(A = 10, B = 20)") {
-				t.Fatalf("[%s O2] dead/partial param p reported stale value '(A = 10, B = 20)' after death:\n%s", phase, tail)
+				t.Fatalf("[%s O2] dead/partial param p reported stale value '(A = 10, B = 20)' after death:\n%s", label, tail)
 			}
 		} else {
-			t.Fatalf("[%s O2] missing CMD[10] frame variable p check in transcript", phase)
+			t.Fatalf("[%s O2] missing CMD[10] frame variable p check in transcript", label)
 		}
 
-		// Verify cross-package inlined dep.AddBias preserves dep.go in O2 DWARF (even on warm L2 cache hit!).
 		spCABIO2 := extractDWSubprogramBlock(infoO2, "go_cabi_dbg")
 		if spCABIO2 == "" || !strings.Contains(spCABIO2, "DW_TAG_inlined_subroutine") || !strings.Contains(spCABIO2, "AddBias") {
-			t.Fatalf("[%s O2] expected inlined DW_TAG_inlined_subroutine for dep.AddBias inside go_cabi_dbg:\n%s", phase, spCABIO2)
+			t.Fatalf("[%s O2] expected inlined DW_TAG_inlined_subroutine for dep.AddBias inside go_cabi_dbg:\n%s", label, spCABIO2)
 		}
 	}
 
-	// Phase 1: Cold build with fresh cacheDir.
+	// Cold build with fresh cacheDir.
 	t.Run("ColdBuild", func(t *testing.T) {
-		coldDrv := newTestDriver(t, be, cacheDir)
-		verifyBuildAndDebug(t, "cold", coldDrv, makeMainSrc("cold-v1"), false)
+		verifyBuildAndDebug(t, "cold", makeMainSrc("cold-v1"), false)
 	})
 
-	// Phase 2: Warm L2-cache-hit rebuild in a brand-new Driver reusing cacheDir
+	// Warm L2-cache-hit rebuild in a brand-new llgo CLI process reusing cacheDir
 	// (only main.go changes; dep/dep.go is loaded strictly from L2 disk cache
-	// with zero token.FileSet!).
+	// with zero token.FileSet).
 	t.Run("WarmL2CacheRebuild", func(t *testing.T) {
-		warmDrv := newTestDriver(t, be, cacheDir)
-		verifyBuildAndDebug(t, "warm", warmDrv, makeMainSrc("warm-v2"), true)
+		verifyBuildAndDebug(t, "warm", makeMainSrc("warm-v2"), true)
 	})
 }

@@ -1,14 +1,11 @@
-package dag_test
+package e2e
 
 import (
-	"context"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/build"
 )
 
 // TestE2E_CEcoInterop_CppExceptionIsolation compiles a real C++ helper with
@@ -19,6 +16,7 @@ func TestE2E_CEcoInterop_CppExceptionIsolation(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("C++ DWARF EH isolation test requires darwin or linux")
 	}
+	requireClang(t)
 	clangPP, err := exec.LookPath("clang++")
 	if err != nil {
 		t.Skip("clang++ not found in PATH")
@@ -27,9 +25,6 @@ func TestE2E_CEcoInterop_CppExceptionIsolation(t *testing.T) {
 	if err != nil {
 		t.Skip("ar not found in PATH")
 	}
-
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	libDir := t.TempDir()
 	cppPath := filepath.Join(libDir, "cpp_eh.cpp")
@@ -169,15 +164,15 @@ func main() {
 	if runtime.GOOS == "linux" {
 		ldFlags = []string{"-L" + libDir, "-lcppeh", "-lstdc++", "-lpthread"}
 	}
-	binPath := filepath.Join(t.TempDir(), "cecocpp")
-	res, err := drv.Build(context.Background(), build.Config{
-		Dir: modDir, OutputPath: binPath, Target: spec, Mode: build.ModeExe,
-		OptLevel: build.OptO2, GCProfile: "precise", CoroMode: "stackless", LDFlags: ldFlags,
-	}, ".")
-	if err != nil {
-		t.Fatalf("Build failed: %v", err)
-	}
-	got := runNativeBinary(t, res.OutputPath)
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:     modDir,
+		Output:  filepath.Join(t.TempDir(), "cecocpp"),
+		Opt:     "-O2",
+		GC:      "precise",
+		Coro:    "stackless",
+		LDFlags: ldFlags,
+	})
+	got := runNativeBinary(t, binPath)
 	if !strings.Contains(got, "CPP_EH_ISOLATION_OK 1015 5678 9012") {
 		t.Fatalf("unexpected output: %q", got)
 	}

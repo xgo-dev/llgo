@@ -24,13 +24,14 @@ var (
 	gcTotalAlloc      uint64 // Cumulative allocated bytes
 	gcTotalAllocs     uint64 // Cumulative allocated objects
 	_gcCounterPad     [128]byte
-	gcFreedObjects    uint64 // Cumulative reclaimed objects
-	gcNumCycles       uint64 // Completed GC cycles
-	gcNumForcedCycles uint64 // Completed forced GC cycles (runtime.GC / debug.FreeOSMemory)
-	gcOSHeapBytes     uint64 // Mapped OS bytes across active GC spans
-	gcLiveSpans       uint64 // Active small + large spans
-	gcFreedSpans      uint64 // Cumulative empty spans reclaimed
-	gcNextTarget      uint64 // Next automatic GC trigger threshold in bytes
+	gcStatsLock       rtMutex // Leaf lock serializing per-M counter flushes, TLAB rollbacks, and MemStats reads
+	gcFreedObjects    uint64  // Cumulative reclaimed objects
+	gcNumCycles       uint64  // Completed GC cycles
+	gcNumForcedCycles uint64  // Completed forced GC cycles (runtime.GC / debug.FreeOSMemory)
+	gcOSHeapBytes     uint64  // Mapped OS bytes across active GC spans
+	gcLiveSpans       uint64  // Active small + large spans
+	gcFreedSpans      uint64  // Cumulative empty spans reclaimed
+	gcNextTarget      uint64  // Next automatic GC trigger threshold in bytes
 	gcPercentVal      int64
 	gcPercentSet      bool
 	gcInProgress      uint32
@@ -663,51 +664,6 @@ func rtSetGCPercent(pct int64) int64 {
 	gcUpdateTrigger()
 	gcHeapLock.unlock()
 	return prev
-}
-
-//go:nosplit
-func rtReadGCStats(live, totalAlloc, cycles, freed *uint64) {
-	gcHeapLock.lock()
-	var localLive, localTotal, unusedBytes uint64
-	seenAny := false
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		localLive += mp.localLiveBytes
-		localTotal += mp.localTotalAlloc
-		ub, _ := gcEstimateUnusedTLAB(mp)
-		unusedBytes += ub
-		seenAny = true
-	}
-	if !seenAny {
-		if mp := gTLS.m; mp != nil {
-			localLive += mp.localLiveBytes
-			localTotal += mp.localTotalAlloc
-			ub, _ := gcEstimateUnusedTLAB(mp)
-			unusedBytes += ub
-		}
-	}
-	if live != nil {
-		tot := rtAtomicLoad64(&gcLiveBytes) + localLive
-		if tot >= unusedBytes {
-			*live = tot - unusedBytes
-		} else {
-			*live = 0
-		}
-	}
-	if totalAlloc != nil {
-		tot := rtAtomicLoad64(&gcTotalAlloc) + localTotal
-		if tot >= unusedBytes {
-			*totalAlloc = tot - unusedBytes
-		} else {
-			*totalAlloc = 0
-		}
-	}
-	if cycles != nil {
-		*cycles = gcNumCycles
-	}
-	if freed != nil {
-		*freed = gcFreedObjects
-	}
-	gcHeapLock.unlock()
 }
 
 //go:nosplit

@@ -276,26 +276,10 @@ type rtMemSnapshot struct {
 }
 
 func rtCollectMemSnapshot() rtMemSnapshot {
-	var live, totalAlloc, cycles, freed, osHeap, nextT, cframeOS uint64
-	rtReadGCStats(&live, &totalAlloc, &cycles, &freed)
+	var live, totalAlloc, totalAllocs, cycles, forced, freed, osHeap, nextT, cframeOS uint64
+	rtReadGCAllStats(&live, &totalAlloc, &totalAllocs, &cycles, &forced, &freed)
 	rtReadGCExtraStats(&osHeap, nil, nil, &nextT)
 	rtReadCFrameStats(nil, nil, nil, &cframeOS)
-	var totalAllocs, unusedObjs, forced uint64
-	gcHeapLock.lock()
-	totalAllocs = rtAtomicLoad64(&gcTotalAllocs)
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		totalAllocs += mp.localAllocs
-		_, uo := gcEstimateUnusedTLAB(mp)
-		unusedObjs += uo
-	}
-	cycles = gcNumCycles
-	forced = rtAtomicLoad64(&gcNumForcedCycles)
-	gcHeapLock.unlock()
-	if totalAllocs >= unusedObjs {
-		totalAllocs -= unusedObjs
-	} else {
-		totalAllocs = 0
-	}
 	if forced > cycles {
 		forced = cycles
 	}
