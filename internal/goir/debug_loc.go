@@ -239,12 +239,7 @@ func (b *pkgBuilder) resolvePos(pos token.Pos) SrcLoc {
 	if p.Line <= 0 {
 		return SrcLoc{}
 	}
-	fname := p.Filename
-	if fname == "" {
-		// //line :N directives clear the filename while setting a positive line;
-		// Go reports these locations with file "??" (e.g. test/fixedbugs/issue22662.go).
-		fname = "??"
-	}
+	fname := b.normalizeSourceFile(p.Filename, p.Line)
 	fidx := b.pkg.InternSrcFile(fname)
 	if fidx == 0 {
 		return SrcLoc{}

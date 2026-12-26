@@ -190,9 +190,12 @@ func (c *Config) Check(
 	// Validate __llgo_va_list usage on all functions, methods, and native func types.
 	validateVaListUsage(fset, rawPkg, idx, objState, pkg.sizer, &bag)
 
-	// Validate calling-convention agreement and closure capture rules across AST.
+	// Validate calling-convention agreement, closure capture rules, and
+	// compile-time builtin variable restrictions across AST.
 	if rawPkg != nil {
+		validateVarBuiltinAttrs(fset, rawPkg, objState, &bag)
 		checkCallConvUsage(fset, files, localInfo, rawPkg, pkg.sizer, objState, &bag)
+		checkVarBuiltinUsage(fset, files, localInfo, objState, &bag)
 	}
 
 	// Populate frozen typesMap, objectsMap, and generic source bundles (no AST or gotypes.Info retained).

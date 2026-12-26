@@ -281,7 +281,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := computeStage12Key("llgo-l2-v3", srcDigest, depExportHashes)
+				l2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir)
 
 				if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 					if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
@@ -601,6 +601,7 @@ func (d *Driver) compileStage12Package(
 		GoWordSize:   spec.WordSize(),
 		PhysAddrSize: spec.PtrSize(),
 		EmbedFiles:   embeds,
+		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)
@@ -695,17 +696,14 @@ func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *pre
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
 	}
 	l2.pkgMu.Lock()
-	if l2.pkg != nil {
-		p := l2.pkg
-		l2.pkgMu.Unlock()
-		return p, nil
-	}
-	if l2.exportPkg != nil {
-		p := l2.exportPkg
-		l2.pkgMu.Unlock()
-		return p, nil
+	p := l2.pkg
+	if p == nil {
+		p = l2.exportPkg
 	}
 	l2.pkgMu.Unlock()
+	if p != nil {
+		return p, nil
+	}
 	if exp, ok := loadDiskL2ExportIR(diskCache, l2.l2Key); ok {
 		l2.pkgMu.Lock()
 		if l2.exportPkg == nil {

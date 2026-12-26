@@ -134,7 +134,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			useZeroBase := true
 			for gi := range fl.pl.pkg.NumGlobals() {
 				g := fl.pl.pkg.Global(gi)
-				if g.Sym == sym && (g.External || g.Section != "") {
+				if g.Sym == sym && (g.External || g.IsGLS() || g.IsTLS() || g.Weak) {
 					useZeroBase = false
 					break
 				}
@@ -240,9 +240,6 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
 		fl.setValDebug(lid, v)
-		if v.HasFlag(goir.FlagVolatile) {
-			fl.lirFn.Value(lid).AddFlags(lir.FlagVolatile)
-		}
 		if elemT.HasPointers() {
 			if fl.isUnmanagedCoroPtrLoad(v) {
 				fl.noWBSet[lid] = true
@@ -270,23 +267,6 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		srcVal := fl.getVal(v.ArgID(1))
 		valT := srcGo.Type()
 		if valT.Size() == 0 {
-			return nil
-		}
-		if v.HasFlag(goir.FlagVolatile) && !isLargeAggregate(valT) && (!valT.HasPointers() || !fl.pl.opts.GCCaps.NeedsWriteBarrier) {
-			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(valT.Align(), 1), "", dstPtr, srcVal)
-			fl.lirFn.Value(st).AddFlags(lir.FlagVolatile)
-			fl.setValDebug(st, v)
-			return nil
-		}
-		if v.HasFlag(goir.FlagVolatile) && !isLargeAggregate(valT) {
-			before := fl.lirFn.NumValues()
-			fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
-			for id := ssa.ValueID(before); int(id) < fl.lirFn.NumValues(); id++ {
-				if lv := fl.lirFn.Value(id); lv.Op == lir.OpStore {
-					lv.AddFlags(lir.FlagVolatile)
-					fl.setValDebug(id, v)
-				}
-			}
 			return nil
 		}
 		fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
@@ -484,6 +464,13 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpStringPtr:
+		if src := v.Arg(0); src.Op() == goir.OpConstString {
+			if s := src.SymName(); len(s) > 0 {
+				sym := fl.pl.internStringLit(s)
+				fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
+				return nil
+			}
+		}
 		s := fl.getVal(v.ArgID(0))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", s)
 		fl.registerBaseOf(p, s)
@@ -645,9 +632,6 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 	case goir.OpForeignCall:
 		_, _, rawSym, cc, _, _ := fl.resolveCCallSite(v)
 		return fl.lowerCCall(v, rawSym, cc)
-
-	case goir.OpPyCall:
-		return fl.lowerCCall(v, v.SymName(), directive.CallConvCdecl)
 
 	case goir.OpAtomic:
 		return fl.lowerAtomic(v)

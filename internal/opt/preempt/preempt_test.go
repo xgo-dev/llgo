@@ -72,7 +72,7 @@ func countUnlikelyFlag(fn goir.Func) int {
 
 // buildPureLoopPkg constructs a pure-arithmetic loop with zero initial memory
 // Phis (matching tight compute loops like sum/spin loops).
-func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy, intr string) *goir.Package {
+func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy) *goir.Package {
 	p := goir.NewPackage(pkgPath, 8, 8)
 	i64T := p.AddBasicType(goir.TypeInt64)
 	boolT := p.AddBasicType(goir.TypeBool)
@@ -81,9 +81,6 @@ func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy, intr string) 
 	fb := p.NewFuncBuilder(pkgPath+"."+fnName, sig)
 	if pol != 0 {
 		fb.SetPolicy(pol)
-	}
-	if intr != "" {
-		fb.SetInterrupt(intr)
 	}
 	b0 := fb.AddBlock()
 	bHdr := fb.AddBlock()
@@ -116,7 +113,7 @@ func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy, intr string) 
 }
 
 func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
-	src := buildPureLoopPkg("example.com/compute", "Sum", 0, "")
+	src := buildPureLoopPkg("example.com/compute", "Sum", 0)
 	facts := buildActiveLoopPreemptFacts(src)
 	if !facts.LoopPreemptActive() {
 		t.Fatal("expected LoopPreemptActive == true")
@@ -215,13 +212,13 @@ func TestPreemptGuardsAndSuppression(t *testing.T) {
 	if err := preempt.Run(nil, nil, preempt.Options{}); err == nil {
 		t.Fatal("expected error for nil package")
 	}
-	frozen := buildPureLoopPkg("example.com/frozen", "Loop", 0, "")
+	frozen := buildPureLoopPkg("example.com/frozen", "Loop", 0)
 	if err := preempt.Run(frozen, nil, preempt.Options{}); err == nil {
 		t.Fatal("expected error for frozen package")
 	}
 
 	// 2. Inactive IPA (single-goroutine binary without UsesConcurrency): zero polls.
-	singlePkg := buildPureLoopPkg("example.com/single", "Loop", 0, "")
+	singlePkg := buildPureLoopPkg("example.com/single", "Loop", 0)
 	singleFacts := ipa.Analyze([]*goir.RawSummary{singlePkg.Summary()}, ipa.PlanOptions{
 		EntryID:           "example.com/single",
 		EnableLoopPreempt: true,
@@ -237,18 +234,17 @@ func TestPreemptGuardsAndSuppression(t *testing.T) {
 		t.Fatalf("expected 0 polls when LoopPreemptActive==false, got %d", got)
 	}
 
-	// 3. Runtime package, internal/runtime/*, //go:nosplit, PolicyNoLoopPreempt, and //llgo:interrupt: ZERO polls.
+	// 3. Runtime package, internal/runtime/*, //go:nosplit, and PolicyNoLoopPreempt: ZERO polls.
 	cases := []struct {
 		name string
 		pkg  *goir.Package
 		sym  string
 	}{
-		{"runtime", buildPureLoopPkg("runtime", "Spin", 0, ""), "runtime.Spin"},
-		{"internal_runtime_atomic", buildPureLoopPkg("internal/runtime/atomic", "Spin", 0, ""), "internal/runtime/atomic.Spin"},
-		{"internal_abi", buildPureLoopPkg("internal/abi", "Spin", 0, ""), "internal/abi.Spin"},
-		{"nosplit", buildPureLoopPkg("example.com/user", "NoSplitLoop", goir.PolicyNoSplit, ""), "example.com/user.NoSplitLoop"},
-		{"nopreempt", buildPureLoopPkg("example.com/user", "NoPreemptLoop", goir.PolicyNoLoopPreempt, ""), "example.com/user.NoPreemptLoop"},
-		{"interrupt", buildPureLoopPkg("example.com/user", "ISR", 0, "irq"), "example.com/user.ISR"},
+		{"runtime", buildPureLoopPkg("runtime", "Spin", 0), "runtime.Spin"},
+		{"internal_runtime_atomic", buildPureLoopPkg("internal/runtime/atomic", "Spin", 0), "internal/runtime/atomic.Spin"},
+		{"internal_abi", buildPureLoopPkg("internal/abi", "Spin", 0), "internal/abi.Spin"},
+		{"nosplit", buildPureLoopPkg("example.com/user", "NoSplitLoop", goir.PolicyNoSplit), "example.com/user.NoSplitLoop"},
+		{"nopreempt", buildPureLoopPkg("example.com/user", "NoPreemptLoop", goir.PolicyNoLoopPreempt), "example.com/user.NoPreemptLoop"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

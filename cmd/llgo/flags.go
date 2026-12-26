@@ -41,6 +41,7 @@ type cliFlags struct {
 	tags         string
 	buildMode    string
 	lto          string
+	trimpath     bool
 	debugInfo    bool
 	race         bool
 	asan         bool
@@ -182,6 +183,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.tags, "tags", "", "comma- or space-separated build tags")
 	fs.StringVar(&f.buildMode, "buildmode", "exe", "build mode (exe|c-archive|c-shared|plugin)")
 	fs.StringVar(&f.lto, "lto", "", "LTO mode (off|thin|full)")
+	fs.BoolVar(&f.trimpath, "trimpath", false, "remove all file system paths from the resulting executable")
 	fs.BoolVar(&f.debugInfo, "g", false, "emit DWARF debug information")
 	fs.BoolVar(&f.race, "race", false, "enable thread sanitizer instrumentation")
 	fs.BoolVar(&f.asan, "asan", false, "enable address sanitizer instrumentation")
@@ -317,6 +319,7 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		PCLNMode:   pclnMode,
 		PCLNLoad:   pclnLoad,
 		CacheDir:   cacheDir,
+		TrimPath:   f.trimpath,
 		DebugInfo:  f.debugInfo,
 		Race:       f.race,
 		ASan:       f.asan,

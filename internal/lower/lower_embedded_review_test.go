@@ -14,7 +14,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
@@ -66,43 +65,41 @@ func buildGoIRFromSource(t *testing.T, pkgPath, src string, spec *target.Spec, s
 	return pkg
 }
 
-func TestLowerEmbeddedInlineAsmDefaultConstraintsAndWeakStringSlice(t *testing.T) {
+func TestLowerEmbeddedWeakStringSliceAndBareMetalNative(t *testing.T) {
 	spec, err := target.Resolve("", "", "riscv32-none")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	src := `package embasm
+	src := `package runtime
 
-import _ "unsafe"
+import "unsafe"
 
-//go:linkname llgoAsm llgo.asm
-func llgoAsm(tmpl string)
-
-//go:linkname llgoAsmAdd llgo.asm
-func llgoAsmAdd(tmpl string, a, b int32) int32
-
-//llgo:weak
-//llgo:section .rodata.weak
+//llgointernal:weak
 var weakStr = "hi"
 
-//llgo:weak
-//llgo:section .data.weak
+//llgointernal:weak
 var weakSlice = []byte{1, 2, 3}
 
-func AsmAdd(a, b int32) int32 {
-	return llgoAsmAdd("add $0, $1, $2", a, b)
-}
+//go:linkname weakHook C.bm_weak_hook
+//llgointernal:weak
+func weakHook(x int32) int32 { return x + 1 }
 
-func AsmBarrier() {
-	llgoAsm("wfi")
-}
+//go:linkname strongNative C.bm_strong_entry
+func strongNative(x int32) int32 { return weakHook(x) }
 
-func Touch() (string, []byte) {
-	return weakStr, weakSlice
+//llgo:cdecl
+type cCb func(int32) int32
+
+func goTarget(x int32) int32 { return x * 2 }
+
+func Touch() (string, []byte, int32) {
+	cb := cCb(goTarget)
+	_ = unsafe.Pointer(&cb)
+	return weakStr, weakSlice, strongNative(3)
 }
 `
-	pkg := buildGoIRFromSource(t, "example.com/embasm", src, spec, directive.ScopeUser)
+	pkg := buildGoIRFromSource(t, "runtime", src, spec, directive.ScopeRuntime)
 	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
@@ -111,39 +108,24 @@ func Touch() (string, []byte) {
 		t.Fatalf("cgu.Verify: %v", err)
 	}
 
-	checkAsm := func(sym, wantConstraints string) {
-		t.Helper()
-		fn := cgu.Func(sym)
-		if fn == nil {
-			t.Fatalf("missing %s", sym)
-		}
-		for bi := range fn.NumBlocks() {
-			b := fn.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpInlineAsm {
-					_, gotC, ok := lir.DecodeInlineAsm(v.AuxSym)
-					if !ok || gotC != wantConstraints {
-						t.Fatalf("%s inline asm constraints = %q (ok=%v), want %q", sym, gotC, ok, wantConstraints)
-					}
-					return
-				}
-			}
-		}
-		t.Fatalf("%s missing OpInlineAsm", sym)
+	wh := cgu.Func("bm_weak_hook")
+	if wh == nil || wh.Spec.Linkage != lir.LinkWeak || !wh.Spec.HasAttr(lir.AttrNoInline) || !wh.Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatalf("unexpected bm_weak_hook spec: %+v", wh)
 	}
-	checkAsm("example.com/embasm.AsmAdd", "=r,r,r,~{memory}")
-	checkAsm("example.com/embasm.AsmBarrier", "~{memory}")
+	sn := cgu.Func("bm_strong_entry")
+	if sn == nil || !sn.Spec.HasAttr(lir.AttrNoUnwind) || sn.Spec.HasAttr(lir.AttrPreserveFP) {
+		t.Fatalf("unexpected bm_strong_entry spec: %+v", sn)
+	}
 
 	var foundWeakStr, foundWeakSlice bool
 	for _, g := range cgu.Globals {
 		switch g.Sym {
-		case "example.com/embasm.weakStr":
+		case "runtime.weakStr":
 			foundWeakStr = true
 			if g.Linkage != lir.LinkWeak || g.Vis != lir.VisDefault {
 				t.Fatalf("weakStr linkage/vis = %v/%v, want LinkWeak/VisDefault", g.Linkage, g.Vis)
 			}
-		case "example.com/embasm.weakSlice":
+		case "runtime.weakSlice":
 			foundWeakSlice = true
 			if g.Linkage != lir.LinkWeak || g.Vis != lir.VisDefault {
 				t.Fatalf("weakSlice linkage/vis = %v/%v, want LinkWeak/VisDefault", g.Linkage, g.Vis)
@@ -155,85 +137,21 @@ func Touch() (string, []byte) {
 	}
 }
 
-func TestLowerEmbeddedVolatileIntrinsicsISRWeakAndBareMetalNative(t *testing.T) {
-	spec, err := target.Resolve("", "", "riscv32-none")
+func TestLowerStringPtrConstStringFastPath(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := `package embfull
+	src := `package flfast
 
-import "unsafe"
+//go:linkname F llgo.file
+var F *byte
 
-//go:linkname vload8 llgo.volatileLoadUint8
-func vload8(p *uint8) uint8
-
-//go:linkname vstore8 llgo.volatileStoreUint8
-func vstore8(p *uint8, v uint8)
-
-//go:linkname vload16 llgo.volatileLoadUint16
-func vload16(p *uint16) uint16
-
-//go:linkname vstore16 llgo.volatileStoreUint16
-func vstore16(p *uint16, v uint16)
-
-//go:linkname vload32 llgo.volatileLoadUint32
-func vload32(p *uint32) uint32
-
-//go:linkname vstore32 llgo.volatileStoreUint32
-func vstore32(p *uint32, v uint32)
-
-//go:linkname vload64 llgo.volatileLoadUint64
-func vload64(p *uint64) uint64
-
-//go:linkname vstore64 llgo.volatileStoreUint64
-func vstore64(p *uint64, v uint64)
-
-//go:linkname vloadPtr llgo.volatileLoadUintptr
-func vloadPtr(p *uintptr) uintptr
-
-//go:linkname vstorePtr llgo.volatileStoreUintptr
-func vstorePtr(p *uintptr, v uintptr)
-
-//go:linkname asmExplicit llgo.asm
-func asmExplicit(tmpl, constraints string, x int32) int32
-
-//llgo:volatile
-var mmioReg uint32
-
-//go:linkname weakHook C.bm_weak_hook
-//llgo:weak
-func weakHook(x int32) int32 { return x + 1 }
-
-//go:linkname strongNative C.bm_strong_entry
-//llgo:section .text.entry
-func strongNative(x int32) int32 { return weakHook(x) }
-
-//go:linkname timerISR C.Timer_ISR
-//llgo:interrupt machine
-//llgo:section .isr_text
-//llgo:weak
-func timerISR() {
-	mmioReg = mmioReg + 1
-}
-
-//llgo:cdecl
-type cCb func(int32) int32
-
-func goTarget(x int32) int32 { return x * 2 }
-
-func Exercise(p8 *uint8, p16 *uint16, p32 *uint32, p64 *uint64, pu *uintptr) uint64 {
-	vstore8(p8, vload8(p8)+1)
-	vstore16(p16, vload16(p16)+1)
-	vstore32(p32, vload32(p32)+1)
-	vstore64(p64, vload64(p64)+1)
-	vstorePtr(pu, vloadPtr(pu)+1)
-	mmioReg = mmioReg + 2
-	cb := cCb(goTarget)
-	_ = unsafe.Pointer(&cb)
-	return uint64(asmExplicit("mv $0, $1", "=r,r", strongNative(3)))
+func Both() (*byte, *byte) {
+	return F, F
 }
 `
-	pkg := buildGoIRFromSource(t, "example.com/embfull", src, spec, directive.ScopeUser)
+	pkg := buildGoIRFromSource(t, "example.com/flfast", src, spec, directive.ScopeUser)
 	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
@@ -241,89 +159,30 @@ func Exercise(p8 *uint8, p16 *uint16, p32 *uint32, p64 *uint64, pu *uintptr) uin
 	if err := cgu.Verify(); err != nil {
 		t.Fatalf("cgu.Verify: %v", err)
 	}
-
-	isr := cgu.Func("Timer_ISR")
-	if isr == nil || isr.Spec.Platform.Interrupt != "machine" || isr.Spec.Linkage != lir.LinkWeak ||
-		isr.Spec.Section.Name != ".isr_text" || !isr.Spec.HasAttr(lir.AttrNoUnwind) || isr.Spec.HasAttr(lir.AttrPreserveFP) {
-		t.Fatalf("unexpected Timer_ISR spec: %+v", isr)
-	}
-	wh := cgu.Func("bm_weak_hook")
-	if wh == nil || wh.Spec.Linkage != lir.LinkWeak || !wh.Spec.HasAttr(lir.AttrNoInline) || !wh.Spec.HasAttr(lir.AttrNoUnwind) {
-		t.Fatalf("unexpected bm_weak_hook spec: %+v", wh)
-	}
-	sn := cgu.Func("bm_strong_entry")
-	if sn == nil || sn.Spec.Section.Name != ".text.entry" || !sn.Spec.HasAttr(lir.AttrNoUnwind) || sn.Spec.HasAttr(lir.AttrPreserveFP) {
-		t.Fatalf("unexpected bm_strong_entry spec: %+v", sn)
-	}
-	ex := cgu.Func("example.com/embfull.Exercise")
-	if ex == nil {
-		t.Fatal("missing Exercise")
-	}
-	volLoads, volStores := 0, 0
-	for bi := range ex.NumBlocks() {
-		b := ex.Block(ssa.BlockID(bi))
-		for vi := range b.NumValues() {
-			v := ex.Value(b.ValueID(vi))
-			if v.Op == lir.OpLoad && v.Flags&lir.FlagVolatile != 0 {
-				volLoads++
-			}
-			if v.Op == lir.OpStore && v.Flags&lir.FlagVolatile != 0 {
-				volStores++
-			}
-		}
-	}
-	if volLoads < 6 || volStores < 6 {
-		t.Fatalf("Exercise volatile ops = (%d loads, %d stores), want >= 6 each", volLoads, volStores)
-	}
-}
-
-func TestLowerVolatilePointerStorePreservesWriteBarrierUnderPreciseGC(t *testing.T) {
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := `package volwb
-
-//llgo:volatile
-func StoreBoth(pp **int, p *int, reg *uint32, v uint32) {
-	*pp = p
-	*reg = v
-}
-`
-	pkg := buildGoIRFromSource(t, "example.com/volwb", src, spec, directive.ScopeUser)
-	cgu, err := lower.Run(pkg, nil, lower.Options{
-		Target: spec,
-		GCCaps: gc.ProfilePrecise.Caps(),
-	})
-	if err != nil {
-		t.Fatalf("lower.Run: %v", err)
-	}
-	if err := cgu.Verify(); err != nil {
-		t.Fatalf("cgu.Verify: %v", err)
-	}
-	fn := cgu.Func("example.com/volwb.StoreBoth")
+	fn := cgu.Func("example.com/flfast.Both")
 	if fn == nil {
-		t.Fatal("missing StoreBoth")
+		t.Fatal("missing Both")
 	}
-	var sawWB bool
-	var volStores int
+	var syms []string
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := fn.Value(b.ValueID(vi))
-			if v.Op == lir.OpCall && v.AuxSym == "runtime.gcWriteBarrier" {
-				sawWB = true
+			if v.Op == lir.OpSelectN {
+				t.Fatalf("OpStringPtr(OpConstString) fast-path should not emit OpSelectN in %s", fn.Spec.Sym)
 			}
-			if v.Op == lir.OpStore && v.Flags&lir.FlagVolatile != 0 {
-				volStores++
+			if v.Op == lir.OpSymAddr {
+				syms = append(syms, v.AuxSym)
 			}
 		}
 	}
-	if !sawWB {
-		t.Fatalf("pointer-bearing volatile store under precise GC dropped runtime.gcWriteBarrier: %+v", fn)
+	if len(syms) < 2 || syms[0] == "" {
+		t.Fatalf("expected deduplicated OpSymAddr for llgo.file, got %v", syms)
 	}
-	if volStores < 1 {
-		t.Fatalf("expected volatile store for non-pointer MMIO uint32 store, got %d: %+v", volStores, fn)
+	for _, s := range syms[1:] {
+		if s != syms[0] {
+			t.Fatalf("expected single deduplicated rodata symbol, got %v", syms)
+		}
 	}
 }
 

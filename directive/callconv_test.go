@@ -57,8 +57,8 @@ func TestDirectiveCallConvTableExhaustive(t *testing.T) {
 	if _, ok := CallConvFromLinkOrigin(LinkOriginGo); ok {
 		t.Fatal("CallConvFromLinkOrigin(LinkOriginGo) must return false")
 	}
-	if _, ok := CallConvFromLinkOrigin(LinkOriginPy); ok {
-		t.Fatal("CallConvFromLinkOrigin(LinkOriginPy) must return false")
+	if _, ok := CallConvFromLinkOrigin(LinkOriginLLVM); ok {
+		t.Fatal("CallConvFromLinkOrigin(LinkOriginLLVM) must return false")
 	}
 	if _, ok := CallConvFromDirectiveKind(KindInvalid); ok {
 		t.Fatal("CallConvFromDirectiveKind(KindInvalid) must return false")

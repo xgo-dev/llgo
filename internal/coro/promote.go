@@ -372,7 +372,7 @@ func findPromotedAllocs(
 						}
 					default:
 						// Conservative fallback for any other op (OpAtomic, OpIntrinsic,
-						// OpLLVMIntrinsic, OpSIMD, OpPanic, OpForeignCall, OpPyCall,
+						// OpLLVMIntrinsic, OpSIMD, OpPanic, OpForeignCall,
 						// OpIfaceCall, OpCallIndirect, OpChanSend, OpGoSpawn,
 						// OpMakeClosure, OpMapAssign, OpSliceAppend, OpMemCopy, etc.).
 						unsafe = true

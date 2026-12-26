@@ -231,7 +231,7 @@ func TestNoEscapeUintptrAndAtomicEscapeSummaries(t *testing.T) {
 	pkg.NewFunc("example.com/noesc.EscDecl", escDeclSig)
 	symEscDecl := pkg.InternSymbol("example.com/noesc.EscDecl")
 
-	symSys := pkg.InternSymbol("llgo.syscall")
+	symSys := pkg.InternSymbol("llgointernal.syscall")
 	symCNoEsc := pkg.InternSymbol("c_noesc_fn")
 	symCEsc := pkg.InternSymbol("c_esc_fn")
 

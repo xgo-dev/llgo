@@ -32,11 +32,13 @@ const (
 
 // rtPreemptFlag is polled via a single relaxed atomic load at eligible loop
 // headers; the hot path branches over preemptCheck() whenever it is 0.
-// Aligned to 64 bytes and isolated from writable scheduler globals to avoid
-// cache-line false sharing on loop back-edges.
-//
-//llgo:align 64
-var rtPreemptFlag uint32
+// Surrounded by cache-line padding globals to avoid false sharing with
+// neighboring writable scheduler globals on loop back-edges.
+var (
+	_rtPreemptFlagPadPre  [64]byte
+	rtPreemptFlag         uint32
+	_rtPreemptFlagPadPost [60]byte
+)
 
 var rtPreemptYieldResumePC uintptr
 

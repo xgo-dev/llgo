@@ -14,7 +14,7 @@ import (
 )
 
 func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
-	// 1. Verify llgo.syscall lowers directly to lir.OpInlineAsm across all 4 Linux archs.
+	// 1. Verify llgointernal.syscall lowers directly to lir.OpInlineAsm across all 4 Linux archs.
 	cases := []struct {
 		goarch   string
 		wordSize int64
@@ -37,7 +37,7 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 				params[i] = uptrT
 			}
 			sig := pkg.AddFuncType(params, []goir.TypeID{uptrT}, directive.CallConvGo, false)
-			sym := pkg.AddSymbol("llgo.syscall")
+			sym := pkg.AddSymbol("llgointernal.syscall")
 			fb := pkg.NewFuncBuilder("runtime.rawSys", sig)
 			fb.SetPolicy(goir.PolicyNoSplit)
 			b0 := fb.NewBlock()
@@ -82,7 +82,7 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Fatalf("%s: expected OpInlineAsm for llgo.syscall", tc.goarch)
+				t.Fatalf("%s: expected OpInlineAsm for llgointernal.syscall", tc.goarch)
 			}
 		})
 	}
@@ -93,7 +93,7 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		uptrT := pkg.AddBasicType(goir.TypeUintptr)
 		params := []goir.TypeID{uptrT, uptrT, uptrT, uptrT, uptrT, uptrT, uptrT}
 		sig := pkg.AddFuncType(params, []goir.TypeID{uptrT}, directive.CallConvGo, false)
-		sym := pkg.AddSymbol("llgo.syscall")
+		sym := pkg.AddSymbol("llgointernal.syscall")
 		fb := pkg.NewFuncBuilder("runtime.rawSys6", sig)
 		b0 := fb.NewBlock()
 		args := make([]ssa.ValueID, 7)
@@ -113,12 +113,12 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		}
 	})
 
-	// 2b. Verify llgo.syscall rejects non-Linux GOOS (e.g. darwin/arm64).
+	// 2b. Verify llgointernal.syscall rejects non-Linux GOOS (e.g. darwin/arm64).
 	t.Run("reject_non_linux_goos", func(t *testing.T) {
 		pkg := goir.NewPackage("runtime", 8, 8)
 		uptrT := pkg.AddBasicType(goir.TypeUintptr)
 		sig := pkg.AddFuncType([]goir.TypeID{uptrT}, []goir.TypeID{uptrT}, directive.CallConvGo, false)
-		sym := pkg.AddSymbol("llgo.syscall")
+		sym := pkg.AddSymbol("llgointernal.syscall")
 		fb := pkg.NewFuncBuilder("runtime.badSys", sig)
 		b0 := fb.NewBlock()
 		res, _ := b0.AddMemOp(goir.OpIntrinsic, fb.InitMem(), 0, sym, 0, []goir.TypeID{uptrT}, fb.Param(0))
@@ -134,12 +134,12 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		}
 	})
 
-	// 2c. Verify 0-result llgo.syscall still captures return register output so LLVM knows it is clobbered.
+	// 2c. Verify 0-result llgointernal.syscall still captures return register output so LLVM knows it is clobbered.
 	t.Run("linux_amd64_void_syscall_captures_ret_reg", func(t *testing.T) {
 		pkg := goir.NewPackage("runtime", 8, 8)
 		uptrT := pkg.AddBasicType(goir.TypeUintptr)
 		sig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT}, nil, directive.CallConvGo, false)
-		sym := pkg.AddSymbol("llgo.syscall")
+		sym := pkg.AddSymbol("llgointernal.syscall")
 		fb := pkg.NewFuncBuilder("runtime.exitSys", sig)
 		b0 := fb.NewBlock()
 		_, _ = b0.AddMemOp(goir.OpIntrinsic, fb.InitMem(), 0, sym, 0, nil, fb.Param(0), fb.Param(1))
@@ -171,7 +171,7 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Fatal("expected OpInlineAsm for void llgo.syscall")
+			t.Fatal("expected OpInlineAsm for void llgointernal.syscall")
 		}
 	})
 

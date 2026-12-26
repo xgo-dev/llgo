@@ -128,7 +128,6 @@ type PlatformAttr struct {
 	WasmImportName string
 	WasmExportName string
 	TargetFeatures string // e.g. "+avx2" for FMV clones
-	Interrupt      string // Non-empty for //llgo:interrupt handlers (e.g. "IRQ", "machine")
 }
 
 // FuncSpec is the slim, backend-agnostic function contract.

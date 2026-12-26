@@ -145,7 +145,7 @@ func topLevelSmallLoopSafe(fn Func, L *ssa.Loop) bool {
 			switch v.Op() {
 			case OpAtomic, OpChanSend, OpChanRecv, OpChanSelect,
 				OpGoSpawn, OpCoroSuspend,
-				OpIfaceCall, OpCallIndirect, OpForeignCall, OpPyCall:
+				OpIfaceCall, OpCallIndirect, OpForeignCall:
 				return false
 			case OpCall:
 				sym := v.SymName()
@@ -191,7 +191,7 @@ func LoopMaySpinOrBlock(
 				if maySuspendCall != nil && maySuspendCall(v) {
 					return true
 				}
-			case OpIfaceCall, OpCallIndirect, OpForeignCall, OpPyCall:
+			case OpIfaceCall, OpCallIndirect, OpForeignCall:
 				if maySuspendCall != nil && maySuspendCall(v) {
 					return true
 				}
@@ -264,7 +264,7 @@ func loopExitPollsExternalState(fn Func, L *ssa.Loop, loops []*ssa.Loop, inLoop 
 				continue
 			}
 			switch v.Op() {
-			case OpLoad, OpAtomic, OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall, OpPyCall:
+			case OpLoad, OpAtomic, OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall:
 				return true
 			}
 			for ai := range v.NumArgs() {

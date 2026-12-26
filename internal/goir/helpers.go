@@ -22,7 +22,7 @@ func OpInlineCost(op Op) int32 {
 		return -1
 	case OpInitMem, OpParam, OpSelectN, OpUndef:
 		return 0
-	case OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall, OpPyCall:
+	case OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall:
 		return 5
 	case OpGoSpawn, OpChanSelect, OpPanic:
 		return 40

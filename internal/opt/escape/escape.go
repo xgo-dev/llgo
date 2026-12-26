@@ -205,7 +205,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					src := v.Arg(0)
 					switch src.Op() {
 					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
-						goir.OpForeignCall, goir.OpPyCall, goir.OpChanRecv:
+						goir.OpForeignCall, goir.OpChanRecv:
 						// Call return-slot flow is handled by applyCallEscapeSummary.
 					case goir.OpLoad, goir.OpMapLookup:
 						// Reading through a pointer does not make the pointer itself escape,
@@ -432,8 +432,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 				}
 
-			case goir.OpCallIndirect, goir.OpPyCall,
-				goir.OpLLVMIntrinsic:
+			case goir.OpCallIndirect, goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true

@@ -391,7 +391,9 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
+	pkgPath string,
 	cm *cgoPkgMeta,
+	trimPath bool,
 ) (ArtifactRef, error) {
 	clangPath, err := d.resolveClangPath(native)
 	if err != nil {
@@ -399,8 +401,12 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 	}
 
 	h := sha256.New()
-	writeLenStr(h, "llgo-cgo-preamble-v2")
+	writeLenStr(h, "llgo-cgo-preamble-v3")
 	writeLenStr(h, clangPath)
+	h.Write([]byte{boolByte(trimPath)})
+	if trimPath {
+		writeLenStr(h, pkgPath)
+	}
 	if native != nil {
 		fp := native.Fingerprint()
 		h.Write(fp[:])
@@ -432,11 +438,12 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 		diskCache = d.diskCache
 	}
 	ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
-		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+4)
+		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+8)
 		extra = append(extra, "-I", workDir)
 		if cm.pkgDir != "" {
 			extra = append(extra, "-I", cm.pkgDir)
 		}
+		extra = append(extra, d.clangFilePrefixMapFlags(trimPath, pkgPath, workDir, cm.pkgDir)...)
 		if len(cm.exportHeader) > 0 {
 			if err := os.WriteFile(filepath.Join(workDir, "_cgo_export.h"), cm.exportHeader, 0o644); err != nil {
 				return fmt.Errorf("dag: write _cgo_export.h: %w", err)

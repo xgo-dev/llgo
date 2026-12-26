@@ -28,6 +28,7 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 		PCLNLoad:   PCLNLoadRequired,
 		CacheDir:   "/tmp/cache",
 		DebugTrace: "/tmp/trace.json",
+		TrimPath:   true,
 		DebugInfo:  true,
 		Jobs:       4,
 	}, []string{"./cmd/demo"})
@@ -46,6 +47,7 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 		"-pclntab-load=required",
 		"-cache-dir=/tmp/cache",
 		"-debug-trace=/tmp/trace.json",
+		"-trimpath",
 		"-g",
 		"-j=4",
 		"./cmd/demo",

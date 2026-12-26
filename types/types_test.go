@@ -308,7 +308,6 @@ import "C"
 //llgo:link fastCopy C.fast_copy
 //llgo:link rawSetjmp C.setjmp
 //llgo:link ctlz32 llvm.ctlz.i32
-//llgo:link pySin py.math.sin
 //llgo:link (*Handle).Close C.handle_close
 //llgo:link Handle.Val C.handle_val
 
@@ -321,8 +320,11 @@ func expSym(x int32) int32 { return x + 1 }
 //go:linkname extVar C.errno_var
 var extVar int32
 
-//go:linkname inlineAsm llgo.asm
-func inlineAsm(code string)
+//go:linkname srcFile llgo.file
+var srcFile *byte
+
+//go:linkname srcLine llgo.line
+var srcLine int32
 
 //export exported_add
 func ExportedAdd(a, b int32) int32 { return a + b }
@@ -418,16 +420,14 @@ func (h Handle) Val() int32 { return h.fd }
 			t.Fatalf("ctlz32 LinkSpec = %+v ok=%v", ctlzLS, ok)
 		}
 
-		// Python binding
-		pyLS, ok := pkg.Lookup("pySin").LinkSpec()
-		if !ok || !pyLS.IsPython() || pyLS.TargetSym != "py.math.sin" {
-			t.Fatalf("pySin LinkSpec = %+v ok=%v", pyLS, ok)
+		// Public llgo.file and llgo.line builtins
+		fileLS, ok := pkg.Lookup("srcFile").LinkSpec()
+		if !ok || fileLS.Origin != directive.LinkOriginLLGo || fileLS.Builtin != directive.BuiltinFile || fileLS.IsInternalOnly() {
+			t.Fatalf("srcFile LinkSpec = %+v ok=%v", fileLS, ok)
 		}
-
-		// Public llgo.asm builtin
-		asmLS, ok := pkg.Lookup("inlineAsm").LinkSpec()
-		if !ok || asmLS.Origin != directive.LinkOriginLLGo || asmLS.Builtin != directive.BuiltinAsm || asmLS.IsInternalOnly() {
-			t.Fatalf("inlineAsm LinkSpec = %+v ok=%v", asmLS, ok)
+		lineLS, ok := pkg.Lookup("srcLine").LinkSpec()
+		if !ok || lineLS.Origin != directive.LinkOriginLLGo || lineLS.Builtin != directive.BuiltinLine || lineLS.IsInternalOnly() {
+			t.Fatalf("srcLine LinkSpec = %+v ok=%v", lineLS, ok)
 		}
 
 		// //go:linkname prototype vs body (import vs export)
@@ -511,11 +511,14 @@ var curM uintptr
 //llgointernal:gls
 var curG uintptr
 
-//go:linkname funcAddr llgointernal.funcAddr
-func funcAddr(fn any) uintptr
+//llgointernal:weak
+var weakSym byte
 
-//go:linkname funcPC llgointernal.funcPCABI0
-func funcPC(fn any) uintptr
+//llgointernal:weak
+func weakFn() {}
+
+//go:linkname rawSys llgointernal.syscall
+func rawSys(uintptr) uintptr
 `
 		// Allowed in ScopeRuntime and ScopeStdPatch.
 		for _, sc := range []directive.PackageScope{directive.ScopeRuntime, directive.ScopeStdPatch} {
@@ -529,13 +532,28 @@ func funcPC(fn any) uintptr
 			if !pkg.Lookup("curG").IsGLS() || pkg.Lookup("curG").StorageClass() != StorageGLS {
 				t.Fatalf("curG storage = %v, want GLS", pkg.Lookup("curG").StorageClass())
 			}
-			faLS, ok := pkg.Lookup("funcAddr").LinkSpec()
-			if !ok || !faLS.IsInternalOnly() || faLS.Builtin != directive.BuiltinFuncAddr {
-				t.Fatalf("funcAddr LinkSpec = %+v ok=%v", faLS, ok)
+			if !pkg.Lookup("weakSym").IsWeak() || !pkg.Lookup("weakFn").IsWeak() {
+				t.Fatalf("weakSym/weakFn expected IsWeak() == true")
 			}
-			pcLS, ok := pkg.Lookup("funcPC").LinkSpec()
-			if !ok || !pcLS.IsInternalOnly() || pcLS.Builtin != directive.BuiltinFuncPCABI0 {
-				t.Fatalf("funcPC LinkSpec = %+v ok=%v", pcLS, ok)
+			sysLS, ok := pkg.Lookup("rawSys").LinkSpec()
+			if !ok || !sysLS.IsInternalOnly() || sysLS.Builtin != directive.BuiltinSyscall {
+				t.Fatalf("rawSys LinkSpec = %+v ok=%v", sysLS, ok)
+			}
+		}
+
+		// Retired llgointernal.funcAddr / funcPCABI0 must fail with LLGO0106 in runtime/stdpatch.
+		deadSrc := `package rt
+//go:linkname funcAddr llgointernal.funcAddr
+func funcAddr(fn any) uintptr
+
+//go:linkname funcPC llgointernal.funcPCABI0
+func funcPC(fn any) uintptr
+`
+		for _, sc := range []directive.PackageScope{directive.ScopeRuntime, directive.ScopeStdPatch} {
+			pkg, _, err := checkFilesForTest(t, linuxSpec, sc, nil, "runtime", map[string]string{"dead.go": deadSrc})
+			if err == nil || !hasDiagCode(pkg.Diagnostics(), "LLGO0106") {
+				t.Fatalf("scope %v: expected LLGO0106 for removed funcAddr/funcPCABI0, got err=%v diags=%v",
+					sc, err, pkg.Diagnostics())
 			}
 		}
 

@@ -34,7 +34,7 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 	if !fn.Valid() || !fn.IsDefined() || facts == nil {
 		return true
 	}
-	if facts.LoopPreemptActive() && !fn.SuppressLoopPreempt() && !fn.IsNoSplit() && fn.Interrupt() == "" && fn.HasLoops() {
+	if facts.LoopPreemptActive() && !fn.SuppressLoopPreempt() && !fn.IsNoSplit() && fn.HasLoops() {
 		var esc goir.LocalEscape
 		if es := facts.Func(fn.Sym()).Escape(); es.Known() {
 			n := min(fn.Sig().NumParams(), 64)
@@ -55,7 +55,7 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 			v := b.Value(vi)
 			switch v.Op() {
 			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect,
-				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall, goir.OpPyCall:
+				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall:
 				return true
 			case goir.OpPreemptCheck:
 				if !v.HasFlag(goir.FlagNonBlock) {
@@ -322,7 +322,7 @@ func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.Progr
 			}
 		}
 	}
-	if facts != nil && facts.LoopPreemptActive() && !specFn.SuppressLoopPreempt() && !specFn.IsNoSplit() && specFn.Interrupt() == "" && specFn.HasLoops() {
+	if facts != nil && facts.LoopPreemptActive() && !specFn.SuppressLoopPreempt() && !specFn.IsNoSplit() && specFn.HasLoops() {
 		maySafepoint = true
 	}
 	isPureLeaf = !maySafepoint && !mayPanic && !hasCall && !specFn.HasLoops()

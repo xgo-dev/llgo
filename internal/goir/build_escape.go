@@ -209,7 +209,7 @@ func propagateEscapeProvenance(
 					}
 				case OpMakeTuple, OpMakeIface, OpMakeClosure,
 					OpAtomic, OpLLVMIntrinsic,
-					OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
+					OpCallIndirect, OpIfaceCall, OpForeignCall:
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						po |= ep.valParamOrigin(a)
@@ -267,7 +267,7 @@ func propagateEscapeProvenance(
 						}
 					case OpMapLookup, OpMapIterInit, OpMapIterNext, OpSliceAppend, OpSliceMake,
 						OpMakeClosure, OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
-						OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
+						OpCallIndirect, OpIfaceCall, OpForeignCall:
 						if v.Type().HasPointers() {
 							po = ep.paramOrigin[src.ID()]
 							if trackEnv {
@@ -517,7 +517,7 @@ func collectEscapeSinks(
 						res.envEscapes |= ep.valEnvOrigin(a)
 					}
 				}
-			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpCallIndirect, OpIfaceCall, OpPyCall, OpGoSpawn, OpDeferPush:
+			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpCallIndirect, OpIfaceCall, OpGoSpawn, OpDeferPush:
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
 					res.mutated |= ep.valParamOrigin(a)

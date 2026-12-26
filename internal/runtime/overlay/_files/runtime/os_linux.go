@@ -4,7 +4,7 @@ package runtime
 
 import "unsafe"
 
-// Linux OS substrate: 100% direct Linux kernel syscalls via llgo.syscall
+// Linux OS substrate: 100% direct Linux kernel syscalls via llgointernal.syscall
 // (zero glibc/musl dependency, zero C.* calls).
 
 const (
@@ -127,7 +127,7 @@ type linuxTimespec struct {
 var linuxBootTS linuxTimespec
 
 //go:noescape
-//go:linkname rawSyscall5 llgo.syscall
+//go:linkname rawSyscall5 llgointernal.syscall
 func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
 
 //go:nosplit

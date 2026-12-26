@@ -15,27 +15,21 @@ import (
 
 func (b *pkgBuilder) registerGlobals() error {
 	for _, v := range b.varOrder {
+		if b.varBuiltin(v) != directive.BuiltinNone {
+			continue
+		}
 		sym := b.globalSym(v)
 		tid := b.types.lower(v.Type())
 		lt := b.tpkg.Type(v.Type())
 		align := int32(max(lt.Align(), 1))
 		var storage types.StorageClass
-		var section string
-		var external, weak, volatile bool
+		var external, weak bool
 		if obj := b.tpkg.Object(v); obj != nil {
 			storage = obj.StorageClass()
-			section = obj.Section()
 			weak = obj.IsWeak()
-			volatile = obj.IsVolatile()
-			if oa := obj.Align(); oa > align {
-				align = oa
-			}
 			if ls, ok := obj.LinkSpec(); ok && ls.IsForeign() {
 				external = true
 			}
-		}
-		if volatile {
-			b.volatileSyms[sym] = true
 		}
 		g := Global{
 			Sym:      sym,
@@ -43,9 +37,7 @@ func (b *pkgBuilder) registerGlobals() error {
 			Storage:  storage,
 			External: external,
 			Align:    align,
-			Section:  section,
 			Weak:     weak,
-			Volatile: volatile,
 		}
 		var extraGlobals []Global
 		if !external {
@@ -66,9 +58,6 @@ func (b *pkgBuilder) registerGlobals() error {
 						refs := make([]string, 0, len(rs))
 						for _, rel := range rs {
 							refs = append(refs, rel.Sym)
-							if section != "" {
-								b.sectionRelocRoots[rel.Sym] = true
-							}
 							if rel.Kind == GlobalRelocFuncVal {
 								b.staticFuncValSigs = append(b.staticFuncValSigs, pendingStaticFuncValSig{
 									ownerSym:  ownerSym,
@@ -121,8 +110,6 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 	isPullOnly := false
 	cVariadic := false
 	var wasmImportMod, wasmImportName string
-	section := b.funcSection[fn]
-	interrupt := b.funcInterrupt[fn]
 
 	if obj := b.lookupObject(fn); obj != nil {
 		if obj.IsNonBlocking() {
@@ -137,15 +124,6 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		if obj.IsWeak() {
 			pol |= PolicyWeak
 		}
-		if obj.IsVolatile() {
-			pol |= PolicyVolatile
-		}
-		if section == "" {
-			section = obj.Section()
-		}
-		if interrupt == "" {
-			interrupt = obj.Interrupt()
-		}
 		if ls, ok := obj.LinkSpec(); ok {
 			isPullOnly = ls.IsPullOnly
 			cVariadic = ls.Variadic
@@ -158,10 +136,6 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 				wasmImportName = ls.WasmName
 			}
 		}
-	}
-	if interrupt != "" {
-		cc = directive.CallConvCdecl
-		pol |= PolicyNoSplit | PolicyNoLoopPreempt | PolicyExported
 	}
 	if linkOnce {
 		pol |= PolicyLinkOnce
@@ -178,12 +152,6 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		fb.SetPolicy(pol)
 		if wasmImportMod != "" && wasmImportName != "" {
 			fb.SetWasmImport(wasmImportMod, wasmImportName)
-		}
-		if section != "" {
-			fb.SetSection(section)
-		}
-		if interrupt != "" {
-			fb.SetInterrupt(interrupt)
 		}
 		b.pkg.AddFunc(fb)
 		return nil

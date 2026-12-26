@@ -17,7 +17,7 @@ import (
 
 const (
 	exportMagic   = "LLGOEX01"
-	exportVersion = uint64(4)
+	exportVersion = uint64(5)
 )
 
 // ExportVersion returns the canonical L1 ExportData binary format version.
@@ -51,10 +51,7 @@ type ExportVar struct {
 	Name         string
 	Exported     bool
 	StorageClass StorageClass
-	Section      string
-	Align        int32
 	Weak         bool
-	Volatile     bool
 	Link         *LinkSpec
 }
 
@@ -67,10 +64,7 @@ type ExportFunc struct {
 	NoEscape       bool
 	NoCallback     bool
 	UintptrEscapes bool
-	Section        string
-	Interrupt      string
 	Weak           bool
-	Volatile       bool
 }
 
 // ExportType is one decoded type entry from L1 ExportData.
@@ -223,16 +217,10 @@ func encodeExportData(
 		writeUvarint(&varBuf, uint64(enc.internType(v.Type())))
 		if oh != nil {
 			varBuf.WriteByte(byte(oh.storage))
-			writeString(&varBuf, oh.section)
-			writeVarint(&varBuf, int64(oh.align))
 			writeBool(&varBuf, oh.weak)
-			writeBool(&varBuf, oh.volatile)
 			writeOptLinkSpec(&varBuf, oh.hasLink, oh.link)
 		} else {
 			varBuf.WriteByte(byte(StorageDefault))
-			writeString(&varBuf, "")
-			writeVarint(&varBuf, 0)
-			writeBool(&varBuf, false)
 			writeBool(&varBuf, false)
 			writeOptLinkSpec(&varBuf, false, LinkSpec{})
 		}
@@ -316,8 +304,7 @@ func objectHasLLGoMeta(o *Object) bool {
 	if o == nil {
 		return false
 	}
-	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback || o.uintptrEscapes ||
-		o.section != "" || o.align != 0 || o.interrupt != "" || o.weak || o.volatile
+	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback || o.uintptrEscapes || o.weak
 }
 
 func typeHasMethodLLGoMeta(pkg *Package, tn *gotypes.TypeName) bool {
@@ -515,19 +502,7 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if err != nil {
 			return nil, err
 		}
-		sec, err := r.readString()
-		if err != nil {
-			return nil, err
-		}
-		al, err := r.readVarint()
-		if err != nil {
-			return nil, err
-		}
 		weak, err := r.readBool()
-		if err != nil {
-			return nil, err
-		}
-		volatile, err := r.readBool()
 		if err != nil {
 			return nil, err
 		}
@@ -536,18 +511,12 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			return nil, err
 		}
 		vm := makeVarMeta(StorageClass(stByte), ls)
-		vm.section = sec
-		vm.align = int32(al)
 		vm.weak = weak
-		vm.volatile = volatile
 		out.summary.Vars[i] = ExportVar{
 			Name:         name,
 			Exported:     exported,
 			StorageClass: StorageClass(stByte),
-			Section:      sec,
-			Align:        int32(al),
 			Weak:         weak,
-			Volatile:     volatile,
 			Link:         ls,
 		}
 		out.vars[i] = decodedVar{name: name, typeIdx: uint32(tIdx), meta: vm}
@@ -593,10 +562,7 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			NoEscape:       fm.noEscape,
 			NoCallback:     fm.noCallback,
 			UintptrEscapes: fm.uintptrEscapes,
-			Section:        fm.section,
-			Interrupt:      fm.interrupt,
 			Weak:           fm.weak,
-			Volatile:       fm.volatile,
 		}
 		out.funcs[i] = decodedFunc{name: name, typeIdx: uint32(tIdx), meta: fm}
 	}

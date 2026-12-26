@@ -275,8 +275,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.facts != nil {
 		esc = pl.facts.Func(fn.Sym()).Escape()
 	}
-	noWrapNative := fn.Interrupt() != "" ||
-		(fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"))
+	noWrapNative := fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime")
 	if fn.IsDefined() && fn.Sig().IsNativeFunc() && !noWrapNative {
 		return pl.lowerNativeDefinedFunc(fn, esc)
 	}
@@ -299,9 +298,6 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		Platform: lir.PlatformAttr{
 			TargetFeatures: fn.TargetFeatures(),
 		},
-	}
-	if fn.Section() != "" {
-		spec.Section = lir.SectionAttr{Kind: 3, Name: fn.Section()}
 	}
 	if fn.IsDecl() {
 		if attr, ok := runtimeDeclAttrs(fn.Sym(), pl.opts.Target); ok {

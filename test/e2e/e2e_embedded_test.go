@@ -39,16 +39,14 @@ func requireEmbeddedCrossTools(t *testing.T) (clangPath, lldPath string) {
 }
 
 type embeddedTargetCase struct {
-	name          string
-	preset        string
-	wantTriple    string
-	wantWordSize  int64
-	targetABI     string
-	wantELFClass  byte // 1=ELF32, 2=ELF64
-	wantELFArch   uint16
-	wantIntrAttr  string
-	linkerScript  string
-	checkRISCVRet bool
+	name         string
+	preset       string
+	wantTriple   string
+	wantWordSize int64
+	targetABI    string
+	wantELFClass byte // 1=ELF32, 2=ELF64
+	wantELFArch  uint16
+	linkerScript string
 }
 
 var embeddedTargetCases = []embeddedTargetCase{
@@ -59,14 +57,13 @@ var embeddedTargetCases = []embeddedTargetCase{
 		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
-		wantIntrAttr: `"interrupt"="IRQ"`,
 		linkerScript: `ENTRY(Reset_Handler)
 MEMORY {
   FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 256K
   RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 64K
 }
 SECTIONS {
-  .isr_vector : { KEEP(*(.isr_vector)) KEEP(*(.isr_handlers)) } > FLASH
+  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
   .text : { *(.text*) } > FLASH
   .rodata : { *(.rodata*) } > FLASH
   .data : { *(.data*) } > RAM AT > FLASH
@@ -87,14 +84,13 @@ SECTIONS {
 		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
-		wantIntrAttr: `"interrupt"="IRQ"`,
 		linkerScript: `ENTRY(Reset_Handler)
 MEMORY {
   FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
   RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 128K
 }
 SECTIONS {
-  .isr_vector : { KEEP(*(.isr_vector)) KEEP(*(.isr_handlers)) } > FLASH
+  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
   .text : { *(.text*) } > FLASH
   .rodata : { *(.rodata*) } > FLASH
   .data : { *(.data*) } > RAM AT > FLASH
@@ -109,22 +105,20 @@ SECTIONS {
 `,
 	},
 	{
-		name:          "riscv32_none_elf",
-		preset:        "riscv32-unknown-none-elf",
-		wantTriple:    "riscv32-unknown-none-elf",
-		wantWordSize:  4,
-		targetABI:     "ilp32",
-		wantELFClass:  1,
-		wantELFArch:   243, // EM_RISCV
-		wantIntrAttr:  `"interrupt"="machine"`,
-		checkRISCVRet: true,
+		name:         "riscv32_none_elf",
+		preset:       "riscv32-unknown-none-elf",
+		wantTriple:   "riscv32-unknown-none-elf",
+		wantWordSize: 4,
+		targetABI:    "ilp32",
+		wantELFClass: 1,
+		wantELFArch:  243, // EM_RISCV
 		linkerScript: `ENTRY(Reset_Handler)
 MEMORY {
   FLASH (rx) : ORIGIN = 0x80000000, LENGTH = 256K
   RAM (rwx)  : ORIGIN = 0x80040000, LENGTH = 64K
 }
 SECTIONS {
-  .isr_vector : { KEEP(*(.isr_vector)) KEEP(*(.isr_handlers)) } > FLASH
+  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
   .text : { *(.text*) } > FLASH
   .rodata : { *(.rodata*) } > FLASH
   .data : { *(.data*) } > RAM AT > FLASH
@@ -145,13 +139,12 @@ SECTIONS {
 		wantWordSize: 8,
 		wantELFClass: 2,
 		wantELFArch:  183, // EM_AARCH64
-		wantIntrAttr: `"interrupt"="IRQ"`,
 		linkerScript: `ENTRY(Reset_Handler)
 MEMORY {
   RAM (rwx) : ORIGIN = 0x40000000, LENGTH = 256K
 }
 SECTIONS {
-  .isr_vector : { KEEP(*(.isr_vector)) KEEP(*(.isr_handlers)) } > RAM
+  .isr_vector : { KEEP(*(.isr_vector)) } > RAM
   .text : { *(.text*) } > RAM
   .rodata : { *(.rodata*) } > RAM
   .data : { *(.data*) } > RAM
@@ -167,12 +160,35 @@ SECTIONS {
 	},
 }
 
+const embeddedBoardCSrc = `extern void Reset_Handler(void);
+extern void Timer_IRQHandler(void);
+extern unsigned char _estack;
+
+__attribute__((weak)) void Default_IRQHandler(void) {
+  *(volatile unsigned int *)0x40001000u = 0x5Au;
+}
+
+__attribute__((section(".isr_vector"), used))
+void *const isr_vectors[4] = {
+  &_estack,
+  (void *)Reset_Handler,
+  (void *)Default_IRQHandler,
+  (void *)Timer_IRQHandler,
+};
+
+unsigned char mmio_load8(volatile unsigned char *p) { return *p; }
+void mmio_store8(volatile unsigned char *p, unsigned char v) { *p = v; }
+unsigned short mmio_load16(volatile unsigned short *p) { return *p; }
+void mmio_store16(volatile unsigned short *p, unsigned short v) { *p = v; }
+unsigned int mmio_load32(volatile unsigned int *p) { return *p; }
+void mmio_store32(volatile unsigned int *p, unsigned int v) { *p = v; }
+unsigned long long mmio_load64(volatile unsigned long long *p) { return *p; }
+void mmio_store64(volatile unsigned long long *p, unsigned long long v) { *p = v; }
+`
+
 const embeddedFirmwareSrc = `package main
 
 import "unsafe"
-
-//llgo:cdecl
-type isrHandler func()
 
 //go:linkname resetHandler C.Reset_Handler
 func resetHandler() {
@@ -181,71 +197,42 @@ func resetHandler() {
 	}
 }
 
-//go:linkname defaultIRQ C.Default_IRQHandler
-//llgo:weak
-//llgo:interrupt
-func defaultIRQ() {
-	mmioWrite32(0x40001000, 0x5A)
-}
-
 //go:linkname timerIRQ C.Timer_IRQHandler
-//llgo:interrupt
 func timerIRQ() {
 	v := mmioRead32(0x40001004)
 	mmioWrite32(0x40001008, v+1)
 }
 
-//go:linkname stackTop C._estack
-//llgo:weak
-var stackTop byte
-
-//llgo:section .isr_vector
-var isrVectors = [4]unsafe.Pointer{
-	unsafe.Pointer(&stackTop),
-	nil,
-	nil,
-	nil,
-}
-
-//llgo:section .isr_handlers
-var isrHandlers = [3]isrHandler{
-	resetHandler,
-	defaultIRQ,
-	timerIRQ,
-}
-
-//go:linkname volatileLoad32 llgo.volatileLoadUint32
+//go:linkname volatileLoad32 C.mmio_load32
 func volatileLoad32(addr *uint32) uint32
 
-//go:linkname volatileStore32 llgo.volatileStoreUint32
+//go:linkname volatileStore32 C.mmio_store32
 func volatileStore32(addr *uint32, val uint32)
 
-//go:linkname volatileLoad8 llgo.volatileLoadUint8
+//go:linkname volatileLoad8 C.mmio_load8
 func volatileLoad8(addr *uint8) uint8
 
-//go:linkname volatileStore8 llgo.volatileStoreUint8
+//go:linkname volatileStore8 C.mmio_store8
 func volatileStore8(addr *uint8, val uint8)
 
-//go:linkname volatileLoad16 llgo.volatileLoadUint16
+//go:linkname volatileLoad16 C.mmio_load16
 func volatileLoad16(addr *uint16) uint16
 
-//go:linkname volatileStore16 llgo.volatileStoreUint16
+//go:linkname volatileStore16 C.mmio_store16
 func volatileStore16(addr *uint16, val uint16)
 
-//go:linkname volatileLoad64 llgo.volatileLoadUint64
+//go:linkname volatileLoad64 C.mmio_load64
 func volatileLoad64(addr *uint64) uint64
 
-//go:linkname volatileStore64 llgo.volatileStoreUint64
+//go:linkname volatileStore64 C.mmio_store64
 func volatileStore64(addr *uint64, val uint64)
 
-//llgo:volatile
 var mmioStatus uint32
 
-//llgo:volatile
 func mmioBlockOp(base uintptr, v uint32) uint32 {
 	p := (*uint32)(unsafe.Pointer(base))
-	*p = v
-	return *p
+	volatileStore32(p, v)
+	return volatileLoad32(p)
 }
 
 func mmioRead32(addr uintptr) uint32 {
@@ -296,12 +283,12 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 	clangPath, lldPath := requireEmbeddedCrossTools(t)
 	nmPath, _ := exec.LookPath("llvm-nm")
 	readelfPath, _ := exec.LookPath("llvm-readelf")
-	objdumpPath, _ := exec.LookPath("llvm-objdump")
 	sizePath, _ := exec.LookPath("llvm-size")
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/fw\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", embeddedFirmwareSrc)
+	writeTestFile(t, modDir, "board.c", embeddedBoardCSrc)
 
 	forbiddenUndefs := []string{
 		"__aeabi_read_tp",
@@ -350,21 +337,25 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 			}
 			assertEmbeddedIRWidths(t, ir, tc.preset, tc.wantWordSize)
 			for _, want := range []string{
-				"load volatile i8", "store volatile i8",
-				"load volatile i16", "store volatile i16",
-				"load volatile i32", "store volatile i32",
-				"load volatile i64", "store volatile i64",
-				`section ".isr_vector"`,
-				`section ".isr_handlers"`,
-				`weak void @Default_IRQHandler()`,
-				tc.wantIntrAttr,
+				`@Reset_Handler()`,
+				`@Timer_IRQHandler()`,
+				`@llgo_baremetal_write(`,
+				`@mmio_load8(`, `@mmio_store8(`,
+				`@mmio_load16(`, `@mmio_store16(`,
+				`@mmio_load32(`, `@mmio_store32(`,
+				`@mmio_load64(`, `@mmio_store64(`,
 			} {
 				if !strings.Contains(ir, want) {
 					t.Fatalf("LLVM IR for %s missing %q:\n%s", tc.preset, want, ir)
 				}
 			}
-			if !strings.Contains(ir, `@_estack = extern_weak global i8`) {
-				t.Fatalf("LLVM IR missing extern_weak @_estack:\n%s", ir)
+			if rtIR := extractPackageIR(irDump, "runtime"); rtIR != "" {
+				if !strings.Contains(rtIR, `@__heap_start = extern_weak global i8`) {
+					t.Fatalf("runtime LLVM IR missing extern_weak @__heap_start:\n%s", rtIR)
+				}
+				if !strings.Contains(rtIR, `weak i32 @llgo_baremetal_write(`) {
+					t.Fatalf("runtime LLVM IR missing weak @llgo_baremetal_write:\n%s", rtIR)
+				}
 			}
 			if strings.Contains(ir, "thread_local") {
 				t.Fatalf("bare-metal LLVM IR must not emit thread_local:\n%s", ir)
@@ -412,24 +403,6 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 					}
 				}
 			}
-			if readelfPath != "" {
-				reOut, err := exec.Command(readelfPath, "-S", objPath).CombinedOutput()
-				if err != nil {
-					t.Fatalf("llvm-readelf -S failed: %v\n%s", err, reOut)
-				}
-				if !strings.Contains(string(reOut), ".isr_vector") || !strings.Contains(string(reOut), ".isr_handlers") {
-					t.Fatalf("ELF object missing .isr_vector/.isr_handlers sections:\n%s", reOut)
-				}
-			}
-			if tc.checkRISCVRet && objdumpPath != "" {
-				odOut, err := exec.Command(objdumpPath, "-d", objPath).CombinedOutput()
-				if err != nil {
-					t.Fatalf("llvm-objdump -d failed: %v\n%s", err, odOut)
-				}
-				if !strings.Contains(string(odOut), "mret") {
-					t.Fatalf("expected RISC-V interrupt handler to emit mret:\n%s", odOut)
-				}
-			}
 
 			// 2. Full native build + real ld.lld bare-metal ELF link with linker script!
 			if lldPath == "" {
@@ -449,7 +422,16 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				t.Fatalf("linked output is not an ELF binary (%d bytes)", len(elfBytes))
 			}
 
-			// Audit linked ELF symbols: ZERO undefined symbols.
+			if readelfPath != "" {
+				reOut, err := exec.Command(readelfPath, "-S", elfPath).CombinedOutput()
+				if err != nil {
+					t.Fatalf("llvm-readelf -S %s failed: %v\n%s", elfPath, err, reOut)
+				}
+				if !strings.Contains(string(reOut), ".isr_vector") {
+					t.Fatalf("linked ELF missing .isr_vector section:\n%s", reOut)
+				}
+			}
+			// Audit linked ELF symbols: ZERO undefined symbols (all runtime + board hooks resolved!).
 			if nmPath != "" {
 				nmOut, err := exec.Command(nmPath, "-u", elfPath).CombinedOutput()
 				if err != nil {
@@ -611,14 +593,18 @@ _start:
   j 1b
 `
 
+	const rv32MMIOCSrc = `void vstore8(volatile unsigned char *p, unsigned char v) { *p = v; }
+void vstore32(volatile unsigned int *p, unsigned int v) { *p = v; }
+`
+
 	const rv32GoSrc = `package main
 
 import "unsafe"
 
-//go:linkname vstore8 llgo.volatileStoreUint8
+//go:linkname vstore8 C.vstore8
 func vstore8(addr *uint8, val uint8)
 
-//go:linkname vstore32 llgo.volatileStoreUint32
+//go:linkname vstore32 C.vstore32
 func vstore32(addr *uint32, val uint32)
 
 //go:linkname bmWrite C.llgo_baremetal_write
@@ -694,6 +680,7 @@ func main() {
 	workDir := t.TempDir()
 	writeTestFile(t, workDir, "go.mod", "module example.com/rv32qemu\n\ngo 1.24\n")
 	writeTestFile(t, workDir, "main.go", rv32GoSrc)
+	writeTestFile(t, workDir, "mmio.c", rv32MMIOCSrc)
 	ldPath := writeTestFile(t, workDir, "virt.ld", rv32Script)
 	writeTestFile(t, workDir, "start.S", rv32StartAsm)
 

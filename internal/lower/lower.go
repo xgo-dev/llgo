@@ -162,10 +162,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 		if fnIdx >= 0 && meta != nil {
 			fnCaps := opts.GCCaps
-			if fn.Interrupt() != "" {
-				// Hardware interrupt handlers run on exception frames and must never push GC shadow frames.
-				fnCaps.NeedsShadowRoots = false
-			} else if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
+			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
 				// gcPop, gcAlloc*) must never recursively push shadow frames.
 				fnCaps.NeedsShadowRoots = false
@@ -177,7 +174,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
-			restoreLPad := opts.GCCaps.NeedsShadowRoots && fn.Interrupt() == ""
+			restoreLPad := opts.GCCaps.NeedsShadowRoots
 			shadowJobs = append(shadowJobs, shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: restoreLPad})
 		}
 	}
@@ -684,7 +681,7 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 			}
 			continue
 		}
-		if g.External || g.Weak || g.Section != "" || g.IsTLS() || g.IsGLS() ||
+		if g.External || g.Weak || g.IsTLS() || g.IsGLS() ||
 			!strings.HasPrefix(g.Sym, pkgPrefix) ||
 			codeRefGlobals[g.Sym] ||
 			!candDead[g.Sym] {

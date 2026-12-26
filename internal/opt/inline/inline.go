@@ -347,7 +347,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if c < 0 {
 				return goir.Func{}, -1, false, false, false
 			}
-			sup := local.SuppressLoopPreempt() || local.IsNoSplit() || local.Interrupt() != ""
+			sup := local.SuppressLoopPreempt() || local.IsNoSplit()
 			return local, c, false, sup, true
 		}
 		if opts.ReadBody == nil {
@@ -365,7 +365,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
 					goir.FuncBodyHash(f) == cand.InlineBodyHash {
 					if c := ComputeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
-						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit() || f.Interrupt() != ""
+						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
 						ent = crossPkgEntry{fn: f, cost: c, eligible: true, suppressLoopPreempt: sup}
 					}
 				}
@@ -412,7 +412,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		// (//go:nosplit, //go:nowritebarrier*, //go:systemstack, internal/bytealg,
 		// etc.) into a caller where downstream preempt would insert loop polls.
 		if calleeSuppressLoopPreempt && callee.HasLoops() &&
-			!(pkgSuppressLoopPreempt || caller.SuppressLoopPreempt() || caller.IsNoSplit() || caller.Interrupt() != "") {
+			!(pkgSuppressLoopPreempt || caller.SuppressLoopPreempt() || caller.IsNoSplit()) {
 			return false
 		}
 		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {

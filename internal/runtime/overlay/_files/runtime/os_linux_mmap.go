@@ -4,7 +4,7 @@ package runtime
 
 import "unsafe"
 
-//go:linkname rawSyscall6 llgo.syscall
+//go:linkname rawSyscall6 llgointernal.syscall
 func rawSyscall6(num, a1, a2, a3, a4, a5, a6 uintptr) uintptr
 
 //go:nosplit

@@ -9,7 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// LowerLinuxSyscall lowers `//go:linkname ... llgo.syscall` calls into direct
+// LowerLinuxSyscall lowers `//go:linkname ... llgointernal.syscall` calls into direct
 // kernel inline-assembly traps (zero libc dependency) for Linux architectures.
 func (e *Emitter) LowerLinuxSyscall(v goir.Value) error {
 	goos, goarch := "", ""
@@ -18,11 +18,11 @@ func (e *Emitter) LowerLinuxSyscall(v goir.Value) error {
 		goarch = e.Target.GOARCH
 	}
 	if goos != "linux" {
-		return fmt.Errorf("lower llgo.syscall: unsupported GOOS %q (only linux is supported)", goos)
+		return fmt.Errorf("lower llgointernal.syscall: unsupported GOOS %q (only linux is supported)", goos)
 	}
 	nArgs := v.NumArgs()
 	if nArgs < 1 || nArgs > 7 {
-		return fmt.Errorf("lower llgo.syscall: expected 1..7 arguments (num + up to 6 args), got %d", nArgs)
+		return fmt.Errorf("lower llgointernal.syscall: expected 1..7 arguments (num + up to 6 args), got %d", nArgs)
 	}
 
 	var tmpl, retReg, clobbers string
@@ -40,7 +40,7 @@ func (e *Emitter) LowerLinuxSyscall(v goir.Value) error {
 		clobbers = "~{memory}"
 	case "386":
 		if nArgs > 6 {
-			return fmt.Errorf("lower llgo.syscall: linux/386 inline syscall supports at most 5 data args, got %d", nArgs-1)
+			return fmt.Errorf("lower llgointernal.syscall: linux/386 inline syscall supports at most 5 data args, got %d", nArgs-1)
 		}
 		tmpl = "int $$0x80"
 		retReg = "={eax}"
@@ -52,12 +52,12 @@ func (e *Emitter) LowerLinuxSyscall(v goir.Value) error {
 		inRegs = []string{"{r7}", "{r0}", "{r1}", "{r2}", "{r3}", "{r4}", "{r5}"}
 		clobbers = "~{memory}"
 	default:
-		return fmt.Errorf("lower llgo.syscall: unsupported GOARCH %q", goarch)
+		return fmt.Errorf("lower llgointernal.syscall: unsupported GOARCH %q", goarch)
 	}
 
 	resTypes := e.DataResultType(v)
 	if len(resTypes) > 1 {
-		return fmt.Errorf("lower llgo.syscall: expected 0 or 1 result, got %d", len(resTypes))
+		return fmt.Errorf("lower llgointernal.syscall: expected 0 or 1 result, got %d", len(resTypes))
 	}
 
 	args := make([]ssa.ValueID, nArgs)
