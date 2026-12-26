@@ -504,6 +504,10 @@ Module maintenance does not inject LLGo-specific build tags. Go's `tidy` and `ve
 
 `build`, `clean`, `install`, `run`, `test`, `version`, and `tool compile` remain LLGo-specific. The Go `bug`, `doc`, and `telemetry` commands are not exposed: the first and last operate Go services, while `go doc` cannot select LLGo-only sources because it has no build-tag option.
 
+## Roadmap & Progress
+
+Live feature status, priorities, and the two-level implementation checklist for `dev` are tracked in [Issue #3465 (LLGo Feature Roadmap & Progress Checklist)](https://github.com/xgo-dev/llgo/issues/3465).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development environments, source
