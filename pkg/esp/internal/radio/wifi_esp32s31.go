@@ -4,24 +4,10 @@ package radio
 
 import (
 	"runtime"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
-)
-
-const (
-	connectSettleMaxPasses   = 20
-	wifiEventScanDone        = 1
-	wifiEventSTAStart        = 2
-	wifiEventSTAStop         = 3
-	wifiEventSTAConnected    = 4
-	wifiEventSTADisconnected = 5
-	wifiEventAPStart         = 12
-	wifiEventAPStop          = 13
-	wifiEventAPSTAConnected  = 14
-	wifiEventAPSTADisconn    = 15
 )
 
 func timeUsNow() uint64 {
@@ -31,21 +17,6 @@ func timeUsNow() uint64 {
 func pumpSched() {
 	runtime.Gosched()
 }
-
-type apSummaryC struct {
-	ssid     [33]byte
-	bssid    [6]byte
-	channel  uint8
-	rssi     int8
-	authmode uint8
-}
-
-var (
-	wifiEnabled  atomic.Uint32
-	wifiStarted  atomic.Uint32
-	wifiMode     atomic.Int32 // 0=unset, 1=STA, 2=AP, 3=APSTA
-	wifiModeLock atomic.Uint32
-)
 
 // Enable brings up the ESP32-S31 WiFi 6 hardware, clocks, shared OSAL, and
 // closed-source WiFi driver once.

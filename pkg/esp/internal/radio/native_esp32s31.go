@@ -58,13 +58,6 @@ func cNetifConnected() int32
 //go:linkname cNetifSetTxEnabled C.espradio_netif_set_tx_enabled
 func cNetifSetTxEnabled(enabled int32)
 
-// txqPumpHook drives the s31 TXQ pump from the event poll pass; the c3
-// build leaves it nil. It is wired by Enable, not by a package init:
-// this package is only blank-imported from the wifi package, and the
-// bare-metal init call list skips such packages (radio.init never
-// appears in the ELF), so a func init here would never run.
-var txqPumpHook func() int32
-
 //go:linkname cTxqPumpPoll C.llgo_txq_pump_poll
 func cTxqPumpPoll() int32
 
