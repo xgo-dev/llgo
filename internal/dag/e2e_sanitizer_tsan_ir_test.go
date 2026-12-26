@@ -195,18 +195,21 @@ func extractTSanTestFuncIR(ir, sym string) (string, bool) {
 	return ir[start : idx+end+2], true
 }
 
-func resolveTSanTestClang(t *testing.T, be *llvm.Backend) string {
+func resolveTSanTestClang(t *testing.T, be *llvm.Backend) (string, error) {
 	t.Helper()
 	if be != nil {
 		if clangPath := strings.TrimSpace(be.ClangPath()); clangPath != "" {
-			return clangPath
+			return clangPath, nil
 		}
 	}
 	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil || natTC.Clang == "" {
-		return ""
+	if err != nil {
+		return "", err
 	}
-	return natTC.Clang
+	if natTC.Clang == "" {
+		return "", fmt.Errorf("resolved native toolchain has empty clang path")
+	}
+	return natTC.Clang, nil
 }
 
 func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
@@ -216,6 +219,7 @@ func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = be.Close() })
 	drv := newTestDriver(t, be, sharedE2ECache(t))
+	t.Cleanup(func() { _ = drv.Close() })
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/linuxamd64tsanatomic\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
@@ -299,9 +303,9 @@ func main() {
 	// Verify through Clang's actual ThreadSanitizer pass for x86_64-unknown-linux-gnu
 	// that every Go-bodied internal/runtime/atomic load lowers to __tsan_atomic*_load
 	// with zero non-atomic __tsan_read* instrumentation (works on macOS arm64 hosts too).
-	clangPath := resolveTSanTestClang(t, be)
-	if clangPath == "" {
-		t.Skip("host clang unavailable for TSan IR pass verification")
+	clangPath, err := resolveTSanTestClang(t, be)
+	if err != nil {
+		t.Skipf("clang unavailable for TSan IR pass verification: %v", err)
 	}
 	cmd := exec.Command(clangPath,
 		"-x", "ir", "-O1",
@@ -339,9 +343,9 @@ func TestResolveELFSymbolsForTSanTrace(t *testing.T) {
 		be = b
 		t.Cleanup(func() { _ = be.Close() })
 	}
-	clangPath := resolveTSanTestClang(t, be)
-	if clangPath == "" {
-		t.Skip("host clang unavailable")
+	clangPath, err := resolveTSanTestClang(t, be)
+	if err != nil {
+		t.Skipf("clang unavailable: %v", err)
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "racebug.c")
