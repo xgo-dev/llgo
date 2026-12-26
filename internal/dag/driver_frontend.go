@@ -467,12 +467,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	prep.facts = facts
 	prep.reachableOrder = reachableOrder
 	prep.spec = applySanitizerCFlags(spec, cfg)
-	prep.pkgOverrides = build.PartitionStringOverrides(
-		ldSpec.StringOverrides,
-		entryNode.PkgPath,
-		entryNode.Name == "main",
-		entryPkgPath,
-	)
+	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil
 }
 

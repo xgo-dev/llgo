@@ -12,9 +12,9 @@ import "unsafe"
 // mutator can enter Go code while STW is scanning roots or sweeping spans.
 
 var (
-	gcSTWRequested uint32  // Atomic: 0=normal, 1=STW active
-	gcSTWSeq       uint32  // Atomic futex sequence incremented on STW exit
-	gcSTWWaiters   uint32  // Atomic count of Ms currently sleeping on gcSTWSeq
+	gcSTWRequested uint32         // Atomic: 0=normal, 1=STW active
+	gcSTWSeq       uint32         // Atomic futex sequence incremented on STW exit
+	gcSTWWaiters   uint32         // Atomic count of Ms currently sleeping on gcSTWSeq
 	gcCollectorM   unsafe.Pointer // *mState: exclusive M running the active STW cycle
 )
 
