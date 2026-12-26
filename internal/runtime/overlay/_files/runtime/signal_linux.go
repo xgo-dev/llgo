@@ -8,8 +8,9 @@ import "unsafe"
 // Linux kernel syscalls via rawSyscall5 (llgo.syscall).
 
 const (
-	osSigSARestart int32 = 0x10000000
-	osSigSASiginfo int32 = 0x00000004
+	osSigSARestart  int32 = 0x10000000
+	osSigSARestorer int32 = 0x04000000
+	osSigSASiginfo  int32 = 0x00000004
 
 	linuxSigONonblock uintptr = 0x00800
 	linuxSigOCloexec  uintptr = 0x80000
@@ -135,12 +136,27 @@ func osSigActionGetHandler(buf *rtSigActionBuf) uintptr {
 	return (*linuxKernelSigactionT)(unsafe.Pointer(buf)).handler
 }
 
+// linuxSigreturnPtr is lowered directly to an inline prologue-free
+// SYS_rt_sigreturn trampoline on linux/amd64, where the kernel requires
+// SA_RESTORER for rt_sigaction. Other Linux architectures use the kernel vDSO
+// trampoline and return 0.
+//
+//go:noinline
+//go:nosplit
+func linuxSigreturnPtr() uintptr { return 0 }
+
 //go:nosplit
 func osSigActionMake(buf *rtSigActionBuf, handler uintptr, flags int32) {
 	memclrNoHeapPointers(unsafe.Pointer(buf), unsafe.Sizeof(rtSigActionBuf{}))
 	a := (*linuxKernelSigactionT)(unsafe.Pointer(buf))
 	a.handler = handler
 	a.flags = uintptr(uint32(flags))
+	if handler != rtSigDFL && handler != rtSigIGN {
+		if restorer := linuxSigreturnPtr(); restorer != 0 {
+			a.flags |= uintptr(uint32(osSigSARestorer))
+			a.restorer = restorer
+		}
+	}
 }
 
 //go:nosplit

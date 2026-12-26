@@ -4,7 +4,9 @@ set -euo pipefail
 
 readonly LLGO_REPOSITORY="xgo-dev/llgo"
 readonly LLGO_GO_VERSION_DEFAULT="1.27.0"
+# Accept stock Clang >= 16 on user machines; LLVM 23 is the recommended/CI-pinned version.
 readonly LLGO_LLVM_MIN_MAJOR=16
+readonly LLGO_LLVM_RECOMMENDED_MAJOR=23
 
 die() {
     printf 'llgo installer: %s\n' "$*" >&2
@@ -317,7 +319,7 @@ verify_native_dependencies() {
             local found
             found="$(clang --version 2>/dev/null || true)"
             found="${found%%$'\n'*}"
-            die "clang >= $LLGO_LLVM_MIN_MAJOR is required (found: ${found:-none}); install LLVM >= $LLGO_LLVM_MIN_MAJOR (for example from https://apt.llvm.org/) and rerun with --no-deps"
+            die "clang >= $LLGO_LLVM_MIN_MAJOR is required (LLVM $LLGO_LLVM_RECOMMENDED_MAJOR recommended; found: ${found:-none}); install LLVM >= $LLGO_LLVM_MIN_MAJOR (for example from https://apt.llvm.org/) and rerun with --no-deps"
         fi
         has_lld || die "lld (ld.lld) is required; install lld >= $LLGO_LLVM_MIN_MAJOR and rerun with --no-deps"
         command_exists pkg-config || die "pkg-config is required for #cgo pkg-config directives; install pkg-config/pkgconf and rerun with --no-deps"
@@ -651,6 +653,7 @@ update_shell_path() {
 usage() {
     cat <<'EOF'
 Install the latest LLGo release and its native dependencies.
+Accepts Clang >= 16 on user machines (LLVM 23 is recommended and CI-pinned).
 
 Usage: install.sh [--version VERSION] [--root DIRECTORY] [--no-deps]
 
