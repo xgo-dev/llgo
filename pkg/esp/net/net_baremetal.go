@@ -39,6 +39,18 @@ func netShutdown(fd int32, how int32) int32
 //go:linkname netClose C.llgo_net_close
 func netClose(fd int32) int32
 
+//go:linkname tcpSnapC C.llgo_net_tcpsnap
+func tcpSnapC(out *uint32, max uint32) uint32
+
+// TCPSnap fills out with one 7-word record per active TCP PCB and returns
+// the word count.
+func TCPSnap(out []uint32) int {
+	if len(out) == 0 {
+		return 0
+	}
+	return int(tcpSnapC(&out[0], uint32(len(out))))
+}
+
 //go:linkname netBindListen C.llgo_net_bind_listen
 func netBindListen(fd int32, port int32, backlog int32) int32
 

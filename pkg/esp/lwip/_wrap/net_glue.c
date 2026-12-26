@@ -20,6 +20,8 @@
 
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
+#include <lwip/tcp.h>
+#include <lwip/priv/tcp_priv.h>
 
 extern int64_t llgo_osal_esp_timer_get_time(void);
 
@@ -351,4 +353,26 @@ int32_t llgo_net_resolve(const uint8_t *host, int32_t host_len,
 uint32_t llgo_net_now_ms(void)
 {
     return (uint32_t)(llgo_osal_esp_timer_get_time() / 1000);
+}
+
+/* Copy the active TCP PCB summary into out (8 words per PCB): state,
+ * snd_buf (free send buffer), snd_wnd (peer window), snd_queuelen,
+ * unacked bytes (snd_nxt-snd_una), rcv_wnd, pcb pointer. Returns the number
+ * of words written. */
+uint32_t llgo_net_tcpsnap(uint32_t *out, uint32_t max)
+{
+    uint32_t n = 0;
+    for (struct tcp_pcb *pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+        if (n + 8u > max) {
+            break;
+        }
+        out[n++] = (uint32_t)pcb->state;
+        out[n++] = (uint32_t)pcb->snd_buf;
+        out[n++] = (uint32_t)pcb->snd_wnd;
+        out[n++] = (uint32_t)pcb->snd_queuelen;
+        out[n++] = (uint32_t)(pcb->snd_nxt - pcb->lastack);
+        out[n++] = (uint32_t)pcb->rcv_wnd;
+        out[n++] = (uint32_t)(uintptr_t)pcb;
+    }
+    return n;
 }
