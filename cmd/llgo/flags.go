@@ -22,6 +22,8 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
+	work         bool
+	printActions bool
 	output       string
 	optO0        bool
 	optO1        bool

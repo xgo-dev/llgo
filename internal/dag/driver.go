@@ -29,6 +29,7 @@ import (
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
 // through Backend so internal/dag stays cleanly decoupled from LLVM/CGo.
 type DriverConfig struct {
+	ActionTrace     *ActionTrace
 	Compiler        compiler.Compiler // nil selects direct calls. The driver owns Close.
 	Backend         backend.Backend
 	CacheDir        string
@@ -183,6 +184,9 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 		overlayMaps: make(map[string]cachedOverlay),
 		gorootImps:  make(map[string]*gorootSourceImporter),
 		trimmedDirs: make(map[string]bool),
+	}
+	if cfg.ActionTrace != nil {
+		d.compiler = &recordingCompiler{Compiler: d.compilerAPI(), trace: *cfg.ActionTrace, backend: d.backend}
 	}
 	if cfg.NativeToolchain != nil {
 		d.nativeByID["default"] = cfg.NativeToolchain

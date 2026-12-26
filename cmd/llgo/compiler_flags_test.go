@@ -55,6 +55,10 @@ func TestToolCompileRejectsMixedModes(t *testing.T) {
 		want string
 	}{
 		{[]string{"-compiler-mode=exec", "-o", "dep.exp", "dep.go"}, "requires -emit=package"},
+		{[]string{"-replay", "action.json"}, "usage:"},
+		{[]string{"-replay", "action.json", "-o", "out", "dep.go"}, "usage:"},
+		{[]string{"-replay", "action.json", "-o", "out", "-V"}, "usage:"},
+		{[]string{"-replay", "action.json", "-o", "out", "-p", "pkg"}, "usage:"},
 		{[]string{"-action", "dep.go"}, "flag provided but not defined"},
 		{[]string{"-emit=package", "-pack", "dep.go"}, "does not support"},
 	} {

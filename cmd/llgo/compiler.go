@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/compiler"
+	"github.com/xgo-dev/llgo/internal/dag"
 )
 
 // Execution mode is a CLI choice. It must not enter the semantic build
@@ -48,10 +49,40 @@ func (m compilerMode) client() (compiler.Compiler, error) {
 // The private action entry point reserves stdout for framed results. Only
 // actions that need machine code or LLVM IR should initialize the backend.
 func serveCompilerAction(stderr io.Writer) int {
-	err := compiler.Serve(context.Background(), os.Stdin, os.Stdout, func() (backend.Backend, error) {
-		return llvm.New(llvm.Config{})
-	})
+	err := compiler.Serve(context.Background(), os.Stdin, os.Stdout, compilerBackend)
 	if err != nil {
+		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func compilerBackend() (backend.Backend, error) {
+	return llvm.New(llvm.Config{})
+}
+
+func replayCompilerAction(fs *flag.FlagSet, fl toolCompileFlags, stderr io.Writer) int {
+	invalid := ""
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "replay", "emit", "o", "compiler-mode":
+		default:
+			invalid = f.Name
+		}
+	})
+	if invalid != "" || fs.NArg() != 0 || fl.output == "" {
+		fmt.Fprintln(stderr, "usage: llgo tool compile -replay manifest.json [-compiler-mode=inprocess|exec] [-emit=package|plan|llvm] -o file")
+		return 2
+	}
+	cc, err := fl.compilerMode.client()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if cc != nil {
+		defer cc.Close()
+	}
+	if err := dag.Replay(context.Background(), cc, compilerBackend, fl.replay, fl.emit, fl.output); err != nil {
 		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
 		return 1
 	}
