@@ -64,7 +64,7 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 	for _, sym := range []string{
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicCas32",
 		"runtime.rtAtomicXadd64", "runtime.rtAtomicLoadPtr", "runtime.rtAtomicCasPtr",
-		"runtime.rtAtomicFence", "runtime.rtProcPause",
+		"runtime.rtAtomicFence", "runtime.rtProcPause", "runtime.rtFrameAddress",
 	} {
 		if !rtcontract.HasStage6HardwareIntrinsic(sym, amd64) ||
 			!rtcontract.HasStage6HardwareIntrinsic(sym, arm64) ||

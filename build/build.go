@@ -98,6 +98,8 @@ type Config struct {
 	GCProfile  string // precise | linear | tiny | nogc | bdwgc | arena
 	BuildTags  []string
 	LDFlags    []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
+	PCLNMode   PCLNMode          // PCLN metadata mode: embedded (default) | external | none
+	PCLNLoad   PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
 	CacheDir   string            // Optional on-disk artifact cache directory
 	Overlay    map[string][]byte // Virtual in-memory source files
 	DebugInfo  bool

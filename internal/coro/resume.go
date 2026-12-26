@@ -79,8 +79,9 @@ type resumeEmitter struct {
 	nodeVisited    []bool
 	nodeWiredPreds [][]resumeEdge
 
-	siteRetSlotPtr  []ssa.ValueID
-	siteRetSlotType []goir.TypeID
+	siteRetSlotPtr       []ssa.ValueID
+	siteRetSlotType      []goir.TypeID
+	siteRetSlotAllocType []goir.TypeID
 
 	retMergeBlk     ssa.BlockID
 	retMergeInMem   []ssa.ValueID
@@ -232,11 +233,31 @@ func buildResumeFunc(
 	pFrameRaw := fb.Param(1)
 	pRetOut := fb.Param(2)
 
-	tlsStruct := fb.Block(b0).AddOp(goir.OpConvert, h.tlsPtrTID, ssa.NoValue, 0, 0, h.tlsPtrTID, pTLS).ID()
-	suspSlot := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 1, 0, 0, tlsStruct).ID()
+	needsSuspSlot := false
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind == rnSeg && n.endSiteIdx >= 0 {
+			needsSuspSlot = true
+			break
+		}
+	}
+	// Single-site invariant: when nSites == 1, b0 does not dispatch on
+	// frame.State and the sole rnChildDone seeds resuspendState with
+	// Sites[0].StateID, so every reachable re-suspend site satisfies
+	// alreadyAtState and never reads or writes frame.State. Multi-site
+	// $resume functions always read frame.State in the entry dispatch.
+	needsStateField := nSites > 1
+
+	var suspSlot, stateField ssa.ValueID
+	if needsSuspSlot {
+		tlsStruct := fb.Block(b0).AddOp(goir.OpConvert, h.tlsPtrTID, ssa.NoValue, 0, 0, h.tlsPtrTID, pTLS).ID()
+		suspSlot = fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 1, 0, 0, tlsStruct).ID()
+	}
 	framePtr := fb.Block(b0).AddOp(goir.OpConvert, framePtrTID, ssa.NoValue, 0, 0, framePtrTID, pFrameRaw).ID()
 	childField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, framePtr).ID()
-	stateField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr).ID()
+	if needsStateField {
+		stateField = fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr).ID()
+	}
 
 	mCur := m0
 	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
@@ -249,15 +270,29 @@ func buildResumeFunc(
 		}
 	}
 
-	// Share one stack retSlot per distinct return type in b0 across all mutually
-	// exclusive resume sites (preventing N separate entry allocas / stack zeroings
-	// in multi-site $resume functions).
+	// Share a single transient small (<= 64B) pointer-free stack retSlot buffer
+	// across distinct small pointer-free used return types (eliminating per-type
+	// OpAllocs and pre-drive BlockSwitches across scalar results). Keep typed
+	// per-type OpAllocs whenever a result type contains pointers (so GC scanning
+	// stays accurate even if transient-slot elision does not apply) or exceeds
+	// 64B (for ShadowFrame.Ranges + OpMemZero), and pass nil retOut for void and
+	// discarded suspend sites (so leaf resumes such as leafChanSendResume never
+	// write into a shared buffer).
 	siteRetSlotPtr := make([]ssa.ValueID, nSites)
 	siteRetSlotType := make([]goir.TypeID, nSites)
-	retSlotByType := make(map[goir.TypeID]ssa.ValueID)
+	siteRetSlotAllocType := make([]goir.TypeID, nSites)
+
+	u64TID := h.findOrAddBasic(goir.TypeUint64)
+	u64Align := work.Type(u64TID).Align()
+	isSmallScalarUsed := make([]bool, nSites)
+	var (
+		maxSmallSize    int64
+		singleSmallTID  goir.TypeID
+		multiSmallTypes bool
+	)
 	for si := range nSites {
 		s := &plan.sites[si]
-		if !s.resultsUsed || len(s.resultTypes) == 0 {
+		if len(s.resultTypes) == 0 || !s.resultsUsed {
 			continue
 		}
 		var slotTID goir.TypeID
@@ -266,6 +301,51 @@ func buildResumeFunc(
 		} else {
 			slotTID = h.multiRetStructType(s.resultTypes)
 		}
+		siteRetSlotType[si] = slotTID
+		st := work.Type(slotTID)
+		if !st.HasPointers() {
+			if sz := st.Size(); sz > 0 && sz <= CoroCursorMaxRetBytes && st.Align() <= u64Align {
+				isSmallScalarUsed[si] = true
+				if sz > maxSmallSize {
+					maxSmallSize = sz
+				}
+				if singleSmallTID == 0 {
+					singleSmallTID = slotTID
+				} else if !work.Type(singleSmallTID).Identical(st) {
+					multiSmallTypes = true
+				}
+			}
+		}
+	}
+
+	var (
+		smallBufPtr      ssa.ValueID
+		smallBufAllocTID goir.TypeID
+	)
+	if singleSmallTID != 0 {
+		if !multiSmallTypes {
+			smallBufAllocTID = singleSmallTID
+		} else {
+			nWords := (maxSmallSize + 7) / 8
+			smallBufAllocTID = work.AddArrayType(u64TID, nWords)
+		}
+		slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mCur, 0, 0, smallBufAllocTID, []goir.TypeID{h.ptrTo(smallBufAllocTID)})
+		mCur = mSlot.ID()
+		smallBufPtr = slotRes[0].ID()
+	}
+
+	retSlotByType := make(map[goir.TypeID]ssa.ValueID)
+	for si := range nSites {
+		s := &plan.sites[si]
+		if len(s.resultTypes) == 0 || !s.resultsUsed {
+			continue
+		}
+		if isSmallScalarUsed[si] {
+			siteRetSlotPtr[si] = smallBufPtr
+			siteRetSlotAllocType[si] = smallBufAllocTID
+			continue
+		}
+		slotTID := siteRetSlotType[si]
 		slotPtr, exists := retSlotByType[slotTID]
 		if !exists {
 			slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mCur, 0, 0, slotTID, []goir.TypeID{h.ptrTo(slotTID)})
@@ -274,7 +354,7 @@ func buildResumeFunc(
 			retSlotByType[slotTID] = slotPtr
 		}
 		siteRetSlotPtr[si] = slotPtr
-		siteRetSlotType[si] = slotTID
+		siteRetSlotAllocType[si] = slotTID
 	}
 
 	var stateVal ssa.ValueID
@@ -388,30 +468,31 @@ func buildResumeFunc(
 	}
 
 	em := &resumeEmitter{
-		work:            work,
-		fn:              fn,
-		plan:            plan,
-		h:               h,
-		fb:              fb,
-		slotTIDs:        slotTIDs,
-		g:               g,
-		ssa:             ssaPlan,
-		b0:              b0,
-		m0:              m0,
-		mDispatch:       mDispatch,
-		pTLS:            pTLS,
-		pRetOut:         pRetOut,
-		suspSlot:        suspSlot,
-		framePtr:        framePtr,
-		childField:      childField,
-		stateField:      stateField,
-		globalValMap:    make(map[ssa.ValueID]ssa.ValueID),
-		absGoIR:         make([]ssa.ValueID, ssaPlan.numVals+1),
-		nodeVisited:     make([]bool, len(g.nodes)),
-		nodeWiredPreds:  make([][]resumeEdge, len(g.nodes)),
-		siteRetSlotPtr:  siteRetSlotPtr,
-		siteRetSlotType: siteRetSlotType,
-		retMergeBlk:     ssa.NoBlock,
+		work:                 work,
+		fn:                   fn,
+		plan:                 plan,
+		h:                    h,
+		fb:                   fb,
+		slotTIDs:             slotTIDs,
+		g:                    g,
+		ssa:                  ssaPlan,
+		b0:                   b0,
+		m0:                   m0,
+		mDispatch:            mDispatch,
+		pTLS:                 pTLS,
+		pRetOut:              pRetOut,
+		suspSlot:             suspSlot,
+		framePtr:             framePtr,
+		childField:           childField,
+		stateField:           stateField,
+		globalValMap:         make(map[ssa.ValueID]ssa.ValueID),
+		absGoIR:              make([]ssa.ValueID, ssaPlan.numVals+1),
+		nodeVisited:          make([]bool, len(g.nodes)),
+		nodeWiredPreds:       make([][]resumeEdge, len(g.nodes)),
+		siteRetSlotPtr:       siteRetSlotPtr,
+		siteRetSlotType:      siteRetSlotType,
+		siteRetSlotAllocType: siteRetSlotAllocType,
+		retMergeBlk:          ssa.NoBlock,
 	}
 	em.absGoIR[ssaPlan.memOut[g.dispatchID]] = mDispatch
 	em.nodeVisited[g.dispatchID] = true
@@ -444,7 +525,7 @@ func buildResumeFunc(
 
 // buildResumeUnwindFunc synthesizes package-private
 // pkg.F$resumeUnwind(tls, frameRaw unsafe.Pointer, st *F$deferState) registered
-// via OpDeferPush in pkg.F$resume's entry block so Stage 6 emits unwind
+// via OpDeferPush in pkg.F$resume's entry block so LIR lowering emits unwind
 // landingpads around child.ResumeFn and all post-suspend calls/panics:
 //  1. If frame.Child != nil: unlinks frame.Child = nil FIRST, then calls
 //     runtime.coroFreeFrame(child) SECOND (Holder-Unlinks-Before-Free).

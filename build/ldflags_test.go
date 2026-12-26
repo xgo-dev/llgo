@@ -55,8 +55,8 @@ func TestParseLDFlagsGoLinkerFilteringAndExtLDFlags(t *testing.T) {
 	if !spec.Strip {
 		t.Fatalf("expected Strip=true from -s=1, got false")
 	}
-	if spec.StripDebug {
-		t.Fatalf("expected StripDebug=false from -w=0, got true")
+	if spec.StripDebug || !spec.StripDebugSet || spec.EffectiveStripDebug() || !spec.ExplicitPreserveDebug() {
+		t.Fatalf("expected explicit -w=0 to preserve debug despite -s=1, got %+v", spec)
 	}
 	wantExtra := []string{
 		"-Bsymbolic", "-L/opt/lib", "-lfoo",

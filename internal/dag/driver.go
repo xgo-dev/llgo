@@ -263,32 +263,6 @@ func (d *Driver) Test(ctx context.Context, cfg build.Config, patterns ...string)
 	return testrun.Run(ctx, &testRunHost{d: d}, cfg, patterns...)
 }
 
-type testRunHost struct {
-	d *Driver
-}
-
-func (h *testRunHost) ValidateConfig(cfg build.Config) error {
-	return validateBuildConfig(cfg)
-}
-
-func (h *testRunHost) ResolveTarget(explicit *target.Spec) (*target.Spec, error) {
-	return h.d.resolveTarget(explicit)
-}
-
-func (h *testRunHost) ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error) {
-	return h.d.resolveGoToolchain(cfg)
-}
-
-func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error) {
-	ov, _, err := h.d.effectiveOverlayMap(spec, goTC, user)
-	return ov, err
-}
-
-func (h *testRunHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
-	res, _, err := h.d.buildWithGraph(ctx, cfg, preloaded)
-	return res, err
-}
-
 // Close waits for any in-flight background DiskCache.Trim work and closes the Backend.
 func (d *Driver) Close() error {
 	if d == nil {
@@ -322,6 +296,12 @@ func validateBuildConfig(cfg build.Config) error {
 	}
 	if _, err := build.ParseWindowsCRT(cfg.WindowsCRT); err != nil {
 		return fmt.Errorf("dag: %w", err)
+	}
+	if !cfg.PCLNMode.Valid() {
+		return fmt.Errorf("dag: invalid PCLN mode %d", uint8(cfg.PCLNMode))
+	}
+	if !cfg.PCLNLoad.Valid() {
+		return fmt.Errorf("dag: invalid PCLN loading policy %q", cfg.PCLNLoad)
 	}
 	return nil
 }
@@ -377,6 +357,10 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
+		return nil, metrics, err
+	}
+	effDbg := effectiveBuildDebugInfo(prepared.spec, cfg, prepared.ldSpec, false)
 
 	gcProf, gcName, err := parseGCProfile(cfg.GCProfile, prepared.spec)
 	if err != nil {
@@ -427,6 +411,7 @@ func (d *Driver) buildWithGraph(
 
 	inputs := make([]linker.Input, 0, len(prepared.reachableOrder)*2+2)
 	inputDigests := make([][32]byte, 0, len(prepared.reachableOrder)*2+2)
+	var pclnRefs []ArtifactRef
 	var (
 		cgoFrameworks  []string
 		cgoLibDirs     []string
@@ -438,6 +423,9 @@ func (d *Driver) buildWithGraph(
 		for _, ref := range pkgRefs[pkgPath] {
 			inputs = append(inputs, linker.Input{Path: ref.Path, Kind: artifactKind})
 			inputDigests = append(inputDigests, ref.Digest)
+			if ref.PCLNPath != "" {
+				pclnRefs = append(pclnRefs, ref)
+			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil {
 			cgoFrameworks = appendUniqueStrings(cgoFrameworks, node.DarwinFramework...)
@@ -464,7 +452,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, cfg.DebugInfo)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg)
 			if nerr != nil {
 				return nil, metrics, nerr
 			}
@@ -481,6 +469,9 @@ func (d *Driver) buildWithGraph(
 		for _, ref := range rtRes.refs {
 			inputs = append(inputs, linker.Input{Path: ref.Path, Kind: artifactKind})
 			inputDigests = append(inputDigests, ref.Digest)
+			if ref.PCLNPath != "" {
+				pclnRefs = append(pclnRefs, ref)
+			}
 		}
 	}
 
@@ -552,6 +543,9 @@ func (d *Driver) buildWithGraph(
 			}
 			inputs = append(inputs, linker.Input{Path: entryRef.Path, Kind: artifactKind})
 			inputDigests = append(inputDigests, entryRef.Digest)
+			if entryRef.PCLNPath != "" {
+				pclnRefs = append(pclnRefs, entryRef)
+			}
 		}
 	}
 
@@ -559,6 +553,8 @@ func (d *Driver) buildWithGraph(
 	if ltoEnabled {
 		ltoCacheDir = filepath.Join(diskCache.Dir(), "lto")
 	}
+
+	extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
 
 	linkCfg := linker.Config{
 		Target:        prepared.spec,
@@ -577,7 +573,8 @@ func (d *Driver) buildWithGraph(
 		Libs:          cgoLibs,
 		LinkerScript:  prepared.spec.LinkerScript,
 		Strip:         prepared.ldSpec.Strip,
-		StripDebug:    prepared.ldSpec.StripDebug,
+		StripDebug:    !effDbg && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		PreserveDebug: effDbg && prepared.ldSpec.Strip,
 		FastLink:      cfg.OptLevel == build.OptO0,
 		Race:          cfg.Race,
 		ASan:          cfg.ASan,
@@ -599,32 +596,17 @@ func (d *Driver) buildWithGraph(
 		}
 		inputDigests = append(inputDigests, ei.Digest)
 	}
-	linkKey := LinkKey(linker.ConfigDigest(linkPlan), inputDigests)
+	if cfg.PCLNMode == build.PCLNExternal {
+		inputDigests = append(inputDigests, collectExternalPCLNDigests(pclnRefs)...)
+	}
+	linkCfgDigest := derivePCLNLinkConfig(linker.ConfigDigest(linkPlan), cfg.PCLNMode, cfg.PCLNLoad)
+	linkKey := LinkKey(linkCfgDigest, inputDigests)
 
-	relinked := false
-	var artifactSize int64
-	if ref, hit, gerr := diskCache.Get(linkKey); linkCacheable && gerr == nil && hit {
-		if fileMatchesDigest(outPath, ref.Digest, ref.Size) {
-			artifactSize = ref.Size
-		} else {
-			if err := PublishFromFile(outPath, ref.Path, 0o755); err != nil {
-				return nil, metrics, fmt.Errorf("dag: restore cached link artifact %q: %w", outPath, err)
-			}
-			artifactSize = ref.Size
-		}
-	} else {
-		linkRes, lerr := linker.LinkWithPlan(ctx, linkCfg, linkPlan)
-		if lerr != nil {
-			return nil, metrics, lerr
-		}
-		relinked = true
-		artifactSize = linkRes.OutputSize
-		if linkCacheable {
-			if f, oerr := os.Open(outPath); oerr == nil {
-				_, _ = diskCache.Put(linkKey, f)
-				_ = f.Close()
-			}
-		}
+	relinked, artifactSize, err := linkAndFinalizeArtifact(
+		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
+	)
+	if err != nil {
+		return nil, metrics, err
 	}
 
 	linkEnd := time.Now()
@@ -695,6 +677,9 @@ func (d *Driver) InspectPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
+		return nil, metrics, err
+	}
 
 	gcProf, _, err := parseGCProfile(cfg.GCProfile, prepared.spec)
 	if err != nil {
@@ -714,7 +699,7 @@ func (d *Driver) InspectPackages(
 	for i, pkgPath := range prepared.reachableOrder {
 		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
 		cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, 10+i, trace,
+			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace,
 		)
 		if err != nil {
 			return nil, metrics, err

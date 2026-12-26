@@ -305,6 +305,9 @@ func rtAttachForeignM() *mState {
 	}
 
 	rtAtomicXadd64(&gcExtThreadAttaches, 1)
+	mp.stackLo = 0
+	mp.stackHi = 0
+	mp.tlabCharged = 0
 	mp.randState = uint64(osNanotime()) ^ 0x9e3779b97f4a7c15
 	if mp.randState == 0 {
 		mp.randState = 0x2545f4914f6cdd1d
@@ -572,6 +575,9 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	mp.mainWaitRoot = nil
 	mp.pendingUnwindEx = nil
 	mp.completedRetSize = 0
+	mp.stackLo = 0
+	mp.stackHi = 0
+	mp.tlabCharged = 0
 	mp.tls = nil
 
 	// Transition mp.cState back to mCStateIdle (and clear gTLS.curG) before
