@@ -94,7 +94,9 @@ func TestFormalLivenessDPRealStdlibCFGs(t *testing.T) {
 	t.Setenv("CGO_ENABLED", "0")
 	t.Setenv("GOWORK", "off")
 
-	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	// Target linux/amd64 consistently across host OSes so net/http and its
+	// dependencies type-check identically on Linux, macOS, and Windows.
+	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)
 	}
