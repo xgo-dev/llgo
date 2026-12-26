@@ -31,7 +31,7 @@ func MultiAssign(s string) (OID, bool) {
 	return res, ok
 }
 `
-	pkg := buildWave4GoIR(t, "example.com/evalorder", src, nil)
+	pkg := buildGoIRPkg(t, "example.com/evalorder", src, nil)
 
 	for _, fnName := range []string{"example.com/evalorder.ParseOID", "example.com/evalorder.MultiAssign"} {
 		fn := pkg.Func(fnName)
@@ -80,7 +80,7 @@ func RangeAssign(x []int, y []int) int {
 	return i + x[1]
 }
 `
-	pkg := buildWave4GoIR(t, "example.com/rangeparallel", src, nil)
+	pkg := buildGoIRPkg(t, "example.com/rangeparallel", src, nil)
 	fn := pkg.Func("example.com/rangeparallel.RangeAssign")
 	if !fn.Valid() {
 		t.Fatal("missing RangeAssign")
@@ -136,7 +136,7 @@ func MapThenField(m map[int]int, p *S) {
 	m[2], p.i = 3, 2
 }
 `
-	pkg := buildWave4GoIR(t, "example.com/multiassign", src, nil)
+	pkg := buildGoIRPkg(t, "example.com/multiassign", src, nil)
 
 	checkOrder := func(fnName string, secondOp goir.Op) {
 		t.Helper()
@@ -221,7 +221,7 @@ func MultiAssignAllTargets(m map[int]int, o *Outer, pa *[4]int, s []int, idx int
 	m[1]++
 }
 `
-	pkg := buildWave4GoIR(t, "example.com/evalextra", src, nil)
+	pkg := buildGoIRPkg(t, "example.com/evalextra", src, nil)
 	for _, name := range []string{
 		"example.com/evalextra.VarDeclOrder",
 		"example.com/evalextra.ReturnWithPureConvAndRecv",
@@ -260,7 +260,7 @@ func AssignTwoLevelEmbeddedPtr(o2 O2) {
 	o2.O, o2.Y = &O{Inner: &Inner{}}, 2
 }
 `
-	pkg := buildWave4GoIR(t, "example.com/embeddedlhs", src, nil)
+	pkg := buildGoIRPkg(t, "example.com/embeddedlhs", src, nil)
 
 	// For o.Inner, o.Y = &Inner{}, 2 (value struct base), the implicit load of
 	// o.Inner for o.Y must happen in Phase 1 (BEFORE storing &Inner{} to

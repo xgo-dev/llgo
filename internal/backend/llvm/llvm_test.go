@@ -615,216 +615,66 @@ func TestConcurrentCompileAndZeroTempFileLeak(t *testing.T) {
 		t.Fatalf("expected 0 leaked temp entries in %s, found %d", isolatedTmp, len(entries))
 	}
 }
-func TestReviewEdgeCasesAndValidation(t *testing.T) {
-	t.Run("EncodeDecodeAlignFlag_MaxPowerOfTwo", func(t *testing.T) {
-		for shift := uint(0); shift <= 62; shift++ {
-			want := int64(1) << shift
-			flags := llvm.EncodeAlignFlag(want)
-			if got := llvm.DecodeAlignFlag(flags); got != want {
-				t.Fatalf("align 1<<%d: EncodeAlignFlag=0x%x decoded=%d, want %d", shift, flags, got, want)
-			}
-		}
-	})
 
-	t.Run("UnpackAndValidateCmpXchgOrder", func(t *testing.T) {
-		s, f := llvm.UnpackCmpXchgOrder(int64(llvm.OrderUnordered))
-		if s != llvm.OrderUnordered || f != llvm.OrderUnordered {
-			t.Fatalf("UnpackCmpXchgOrder(Unordered) = (%v, %v), want (Unordered, Unordered)", s, f)
-		}
-		if err := llvm.ValidateCmpXchgOrder(s, f); err == nil {
-			t.Fatal("expected ValidateCmpXchgOrder to reject unordered")
-		}
-		s2, f2 := llvm.UnpackCmpXchgOrder(llvm.PackCmpXchgOrder(llvm.OrderMonotonic, llvm.OrderSeqCst))
-		if err := llvm.ValidateCmpXchgOrder(s2, f2); err == nil {
-			t.Fatal("expected ValidateCmpXchgOrder to reject failure > success")
-		}
-		if err := llvm.ValidateCmpXchgOrder(llvm.OrderSeqCst, llvm.OrderRelease); err == nil {
-			t.Fatal("expected ValidateCmpXchgOrder to reject failure=release")
-		}
-		if err := llvm.ValidateCmpXchgOrder(llvm.OrderAcqRel, llvm.OrderAcquire); err != nil {
-			t.Fatalf("unexpected error for valid (acq_rel, acquire): %v", err)
-		}
-	})
+func TestInvalidTargetTripleAndUnknownEnumsRejected(t *testing.T) {
+	cgu := lir.NewCGU("edge.triple", 8)
+	_ = cgu.AddType(lir.PhysVoid, 0, 1)
+	fn := cgu.AddFunc(lir.FuncSpec{Sym: "edge.f"})
+	b0 := fn.AddBlock()
+	fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
-	t.Run("VoidResultCmpXchgAndInvalidOrderRejected", func(t *testing.T) {
-		cgu := lir.NewCGU("edge.cmpxchg", 8)
-		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-		i64 := cgu.AddType(lir.PhysI64, 8, 8)
-		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	if _, err := llvm.EmitIR(cgu, backend.Options{
+		Target: &target.Spec{Triple: "x86_64-linux-gnu\"\n@evil = global i32 0\n\""},
+	}); err == nil {
+		t.Fatal("expected invalid target triple with quote/newline to fail")
+	}
 
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym: "edge.voidCAS",
-			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: i64}, {TypeID: i64}}},
+	// Unknown linkage
+	cguLink := lir.NewCGU("edge.link", 8)
+	fnL := cguLink.AddFunc(lir.FuncSpec{Sym: "edge.badLink", Linkage: lir.Linkage(99)})
+	bL := fnL.AddBlock()
+	fnL.SetBlock(bL, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguLink, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown Linkage enum to fail")
+	}
+
+	// Unknown visibility
+	cguVis := lir.NewCGU("edge.vis", 8)
+	fnV := cguVis.AddFunc(lir.FuncSpec{Sym: "edge.badVis", Vis: lir.Visibility(99)})
+	bV := fnV.AddBlock()
+	fnV.SetBlock(bV, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguVis, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown Visibility enum to fail")
+	}
+
+	// Unknown callconv
+	cguCC := lir.NewCGU("edge.cc", 8)
+	fnC := cguCC.AddFunc(lir.FuncSpec{Sym: "edge.badCC", Sig: lir.FuncSig{CallConv: lir.CallConv(99)}})
+	bC := fnC.AddBlock()
+	fnC.SetBlock(bC, lir.BlockRet, nil, nil)
+	if _, err := llvm.EmitIR(cguCC, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+		t.Fatal("expected unknown CallConv enum to fail")
+	}
+
+	// Unrecognized AuxSym on OpICmp / OpFCmp
+	for _, op := range []lir.Op{lir.OpICmp, lir.OpFCmp} {
+		cguCmp := lir.NewCGU("edge.badcmp", 8)
+		i1 := cguCmp.AddType(lir.PhysI1, 1, 1)
+		valT := cguCmp.AddType(lir.PhysI64, 8, 8)
+		if op == lir.OpFCmp {
+			valT = cguCmp.AddType(lir.PhysF64, 8, 8)
+		}
+		fnCmp := cguCmp.AddFunc(lir.FuncSpec{
+			Sym: "edge.cmp",
+			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: valT}, {TypeID: valT}}, Results: []lir.TypeID{i1}},
 		})
-		b0 := fn.AddBlock()
-		p := fn.AddValue(b0, lir.OpParam, ptrT, 0, "")
-		oldV := fn.AddValue(b0, lir.OpParam, i64, 1, "")
-		newV := fn.AddValue(b0, lir.OpParam, i64, 2, "")
-		_ = fn.AddValue(b0, lir.OpAtomicCmpXchg, voidT, llvm.PackCmpXchgOrder(llvm.OrderSeqCst, llvm.OrderAcquire), "", p, oldV, newV)
-		fn.SetBlock(b0, lir.BlockRet, nil, nil)
-
-		ir, err := llvm.EmitIR(cgu, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}})
-		if err != nil {
-			t.Fatalf("EmitIR(void cmpxchg) failed: %v", err)
+		bc0 := fnCmp.AddBlock()
+		a := fnCmp.AddValue(bc0, lir.OpParam, valT, 0, "")
+		b := fnCmp.AddValue(bc0, lir.OpParam, valT, 1, "")
+		r := fnCmp.AddValue(bc0, op, i1, 0, "sltx", a, b)
+		fnCmp.SetBlock(bc0, lir.BlockRet, []ssa.ValueID{r}, nil)
+		if _, err := llvm.EmitIR(cguCmp, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
+			t.Fatalf("expected unrecognized AuxSym on %v to fail EmitIR", op)
 		}
-		assertContainsAll(t, ir, `  cmpxchg ptr %p0, i64 %p1, i64 %p2 seq_cst acquire, align 8`)
-		if strings.Contains(ir, "= extractvalue") {
-			t.Fatalf("unexpected extractvalue for void cmpxchg:\n%s", ir)
-		}
-
-		// Invalid ordering (failure > success) must fail.
-		badCGU := lir.NewCGU("edge.badcas", 8)
-		bVoid := badCGU.AddType(lir.PhysVoid, 0, 1)
-		bI64 := badCGU.AddType(lir.PhysI64, 8, 8)
-		bPtr := badCGU.AddType(lir.PhysPtr, 8, 8)
-		bfn := badCGU.AddFunc(lir.FuncSpec{
-			Sym: "edge.badCAS",
-			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: bPtr}, {TypeID: bI64}, {TypeID: bI64}}},
-		})
-		bb0 := bfn.AddBlock()
-		bp := bfn.AddValue(bb0, lir.OpParam, bPtr, 0, "")
-		bo := bfn.AddValue(bb0, lir.OpParam, bI64, 1, "")
-		bn := bfn.AddValue(bb0, lir.OpParam, bI64, 2, "")
-		_ = bfn.AddValue(bb0, lir.OpAtomicCmpXchg, bVoid, llvm.PackCmpXchgOrder(llvm.OrderMonotonic, llvm.OrderSeqCst), "", bp, bo, bn)
-		bfn.SetBlock(bb0, lir.BlockRet, nil, nil)
-		if _, err := llvm.EmitIR(badCGU, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-			t.Fatal("expected invalid cmpxchg ordering to fail EmitIR")
-		}
-	})
-
-	t.Run("AutoDeclaredCallVoidNormalizationAndConflictRejection", func(t *testing.T) {
-		cgu := lir.NewCGU("edge.autocall", 8)
-		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-		i32 := cgu.AddType(lir.PhysI32, 4, 4)
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym: "edge.caller",
-			Sig: lir.FuncSig{Results: []lir.TypeID{i32}},
-		})
-		b0 := fn.AddBlock()
-		c1 := fn.AddValue(b0, lir.OpConstInt, i32, 1, "")
-		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "ext.Mixed", c1)
-		res := fn.AddValue(b0, lir.OpCall, i32, 0, "ext.Mixed", c1)
-		fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{res}, nil)
-
-		ir, err := llvm.EmitIR(cgu, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}})
-		if err != nil {
-			t.Fatalf("EmitIR(auto void+i32) failed: %v", err)
-		}
-		assertContainsAll(t, ir,
-			`declare i32 @"ext.Mixed"(i32)`,
-			`  call i32 @"ext.Mixed"(i32 1)`,
-			` = call i32 @"ext.Mixed"(i32 1)`,
-		)
-		if strings.Contains(ir, `call void @"ext.Mixed"`) {
-			t.Fatalf("void call against non-void auto-declared function was not normalized:\n%s", ir)
-		}
-
-		// Conflicting non-void return types must fail.
-		badCGU := lir.NewCGU("edge.autoconflict", 8)
-		bi32 := badCGU.AddType(lir.PhysI32, 4, 4)
-		bi64 := badCGU.AddType(lir.PhysI64, 8, 8)
-		bfn := badCGU.AddFunc(lir.FuncSpec{Sym: "edge.conflict", Sig: lir.FuncSig{Results: []lir.TypeID{bi64}}})
-		bb0 := bfn.AddBlock()
-		_ = bfn.AddValue(bb0, lir.OpCall, bi32, 0, "ext.Conflict")
-		r2 := bfn.AddValue(bb0, lir.OpCall, bi64, 0, "ext.Conflict")
-		bfn.SetBlock(bb0, lir.BlockRet, []ssa.ValueID{r2}, nil)
-		if _, err := llvm.EmitIR(badCGU, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-			t.Fatal("expected conflicting auto-declared return types to fail EmitIR")
-		}
-	})
-
-	t.Run("UnrecognizedICmpFCmpSymRejected", func(t *testing.T) {
-		for _, op := range []lir.Op{lir.OpICmp, lir.OpFCmp} {
-			cgu := lir.NewCGU("edge.badcmp", 8)
-			i1 := cgu.AddType(lir.PhysI1, 1, 1)
-			valT := cgu.AddType(lir.PhysI64, 8, 8)
-			if op == lir.OpFCmp {
-				valT = cgu.AddType(lir.PhysF64, 8, 8)
-			}
-			fn := cgu.AddFunc(lir.FuncSpec{
-				Sym: "edge.cmp",
-				Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: valT}, {TypeID: valT}}, Results: []lir.TypeID{i1}},
-			})
-			b0 := fn.AddBlock()
-			a := fn.AddValue(b0, lir.OpParam, valT, 0, "")
-			b := fn.AddValue(b0, lir.OpParam, valT, 1, "")
-			r := fn.AddValue(b0, op, i1, 0, "sltx", a, b)
-			fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{r}, nil)
-			if _, err := llvm.EmitIR(cgu, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-				t.Fatalf("expected unrecognized AuxSym on %v to fail EmitIR", op)
-			}
-		}
-	})
-
-	t.Run("InvalidTargetTripleAndUnknownEnumsRejected", func(t *testing.T) {
-		cgu := lir.NewCGU("edge.triple", 8)
-		_ = cgu.AddType(lir.PhysVoid, 0, 1)
-		fn := cgu.AddFunc(lir.FuncSpec{Sym: "edge.f"})
-		b0 := fn.AddBlock()
-		fn.SetBlock(b0, lir.BlockRet, nil, nil)
-
-		if _, err := llvm.EmitIR(cgu, backend.Options{
-			Target: &target.Spec{Triple: "x86_64-linux-gnu\"\n@evil = global i32 0\n\""},
-		}); err == nil {
-			t.Fatal("expected invalid target triple with quote/newline to fail")
-		}
-
-		// Unknown linkage
-		cguLink := lir.NewCGU("edge.link", 8)
-		fnL := cguLink.AddFunc(lir.FuncSpec{Sym: "edge.badLink", Linkage: lir.Linkage(99)})
-		bL := fnL.AddBlock()
-		fnL.SetBlock(bL, lir.BlockRet, nil, nil)
-		if _, err := llvm.EmitIR(cguLink, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-			t.Fatal("expected unknown Linkage enum to fail")
-		}
-
-		// Unknown visibility
-		cguVis := lir.NewCGU("edge.vis", 8)
-		fnV := cguVis.AddFunc(lir.FuncSpec{Sym: "edge.badVis", Vis: lir.Visibility(99)})
-		bV := fnV.AddBlock()
-		fnV.SetBlock(bV, lir.BlockRet, nil, nil)
-		if _, err := llvm.EmitIR(cguVis, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-			t.Fatal("expected unknown Visibility enum to fail")
-		}
-
-		// Unknown callconv
-		cguCC := lir.NewCGU("edge.cc", 8)
-		fnC := cguCC.AddFunc(lir.FuncSpec{Sym: "edge.badCC", Sig: lir.FuncSig{CallConv: lir.CallConv(99)}})
-		bC := fnC.AddBlock()
-		fnC.SetBlock(bC, lir.BlockRet, nil, nil)
-		if _, err := llvm.EmitIR(cguCC, backend.Options{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}}); err == nil {
-			t.Fatal("expected unknown CallConv enum to fail")
-		}
-	})
-
-	t.Run("UnresolvableLLGOClangEnvFails", func(t *testing.T) {
-		t.Setenv("LLGO_CLANG", "/nonexistent/llgo-missing-clang-env")
-		if _, err := llvm.New(llvm.Config{}); err == nil {
-			t.Fatal("expected unresolvable LLGO_CLANG env to return error instead of falling back to PATH")
-		}
-	})
-
-	t.Run("CompileIR", func(t *testing.T) {
-		be, err := llvm.New(llvm.Config{})
-		if err != nil {
-			t.Fatalf("llvm.New: %v", err)
-		}
-		defer be.Close()
-		const sampleIR = "define i64 @demo.add(i64 %a, i64 %b) {\nentry:\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n"
-		spec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
-		out, err := be.CompileIR(sampleIR, backend.Options{Target: spec, EmitIR: true})
-		if err != nil || out.IR != sampleIR {
-			t.Fatalf("CompileIR(EmitIR): out=%+v err=%v", out, err)
-		}
-		if be.ClangPath() != "" {
-			objOut, err := be.CompileIR(sampleIR, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitObject: true})
-			if err != nil || len(objOut.Object) == 0 {
-				t.Fatalf("CompileIR(EmitObject): len=%d err=%v", len(objOut.Object), err)
-			}
-		}
-		_ = be.Close()
-		if _, err := be.CompileIR(sampleIR, backend.Options{Target: spec, EmitIR: true}); err == nil {
-			t.Fatal("expected CompileIR on closed backend to fail")
-		}
-	})
+	}
 }

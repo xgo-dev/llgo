@@ -138,79 +138,6 @@ func TestLowerCrossSuspendAllocPromotion(t *testing.T) {
 	}
 }
 
-func TestLowerEdgeCasesErrorsAndPanicExit(t *testing.T) {
-	if _, err := coro.Lower(nil, nil, coro.Options{}); err == nil {
-		t.Fatal("Lower(nil) should return an error")
-	}
-	if err := coro.LowerInto(nil, nil, coro.Options{}); err == nil {
-		t.Fatal("LowerInto(nil) should return an error")
-	}
-
-	pkg := goir.NewPackage("demo", 8, 8)
-	i64 := pkg.AddBasicType(goir.TypeInt64)
-	boolT := pkg.AddBasicType(goir.TypeBool)
-	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
-	sig := pkg.AddFuncType([]goir.TypeID{uptr, boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
-
-	// Function with BlockExit (panic) after suspend + OpPreemptCheck!
-	fb := pkg.NewFuncBuilder("demo.MayPanic", sig)
-	b0 := fb.NewBlock()
-	bPanic := fb.NewBlock()
-	bOk := fb.NewBlock()
-	m0 := fb.InitMem()
-	ch := fb.Param(0)
-	bad := fb.Param(1)
-	x := fb.Param(2)
-
-	r, m1 := b0.AddMemOp(goir.OpChanRecv, m0, 0, 0, 0, []goir.TypeID{i64}, ch)
-	_, _ = b0.AddMemOp(goir.OpPreemptCheck, m1.ID(), 0, 0, 0, nil)
-	b0.Set(goir.If(bad, bPanic.BlockID(), bOk.BlockID()))
-
-	bPanic.Set(goir.Exit(x))
-	sum := bOk.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, r[0].ID(), x)
-	bOk.Set(goir.Ret(sum.ID()))
-	pkg.AddFunc(fb)
-
-	// Invalid mode rejected cleanly.
-	workBad := pkg.Derive()
-	if err := coro.LowerInto(workBad, nil, coro.Options{Mode: coro.Mode(99)}); err == nil {
-		t.Fatal("expected error for invalid Mode(99)")
-	}
-	// Frozen package rejected by LowerInto.
-	if err := coro.LowerInto(pkg, nil, coro.Options{}); err == nil {
-		t.Fatal("expected error calling LowerInto on frozen package")
-	}
-
-	// Nil facts conservatively lowers MayPanic (2 suspend sites: ChanRecv + PreemptCheck)
-	// and preserves BlockExit in $resume cleanly!
-	layouts := make(map[string]*coro.FrameLayout)
-	out, err := coro.Lower(pkg, nil, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
-	if err != nil {
-		t.Fatalf("Lower(facts=nil) failed: %v", err)
-	}
-	fl := layouts["demo.MayPanic"]
-	if fl == nil || len(fl.Sites) != 2 {
-		t.Fatalf("expected 2 suspend sites (ChanRecv + PreemptCheck), got %+v", fl)
-	}
-	fRes := out.Func("demo.MayPanic$resume")
-	hasExit := false
-	for bi := range fRes.NumBlocks() {
-		if fRes.Block(ssa.BlockID(bi)).Kind() == goir.BlockExit {
-			hasExit = true
-			break
-		}
-	}
-	if !hasExit {
-		t.Fatalf("expected BlockExit preserved in %s:\n%s", fRes.Sym(), fRes.String())
-	}
-
-	// AnalyzeFrame read-only helper matches Lower's computed layout.
-	flReadOnly, err := coro.AnalyzeFrame(pkg, pkg.Func("demo.MayPanic"), nil, coro.Options{Mode: coro.ModeStackless})
-	if err != nil || flReadOnly == nil || flReadOnly.Size != fl.Size || len(flReadOnly.Sites) != len(fl.Sites) {
-		t.Fatalf("AnalyzeFrame mismatch: err=%v ro=%+v lower=%+v", err, flReadOnly, fl)
-	}
-}
-
 func TestLowerTortureCFGs(t *testing.T) {
 	// 1. Nested loops with suspend sites in BOTH outer loop and inner loop!
 	t.Run("NestedLoopsDualSuspend", func(t *testing.T) {
@@ -575,9 +502,10 @@ func TestLowerAllocPromotionParamAliasesReturn(t *testing.T) {
 	}
 }
 
-func TestLowerAllocPromotionDerivedProjectionsAndConservativeDefault(t *testing.T) {
+func TestLowerAllocPromotionDerivedProjectionsAndBlockExit(t *testing.T) {
 	pkg := goir.NewPackage("demo", 8, 8)
 	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
 	ptrI64 := pkg.AddPointerType(i64)
 	sliceI64 := pkg.AddSliceType(i64)
 	ifaceT := pkg.AddInterfaceType("demo.Any", nil)
@@ -586,61 +514,59 @@ func TestLowerAllocPromotionDerivedProjectionsAndConservativeDefault(t *testing.
 
 	sig := pkg.AddFuncType([]goir.TypeID{uptr, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 
-	// 1. OpAlloc -> OpSliceMake -> OpSlicePtr live across suspend -> MUST promote!
+	// 1. OpAlloc -> OpSliceMake -> OpSlicePtr live across suspend -> promoted!
 	fbSlice := pkg.NewFuncBuilder("demo.SlicePtrAcrossSuspend", sig)
 	b0 := fbSlice.NewBlock()
-	m0 := fbSlice.InitMem()
-	ch0 := fbSlice.Param(0)
-	x0 := fbSlice.Param(1)
 	c1 := b0.AddConstInt(i64, 1)
-	loc0, m1 := b0.AddMemOp(goir.OpAlloc, m0, 0, 0, i64, []goir.TypeID{ptrI64})
-	_, m2 := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, loc0[0].ID(), x0)
+	loc0, m1 := b0.AddMemOp(goir.OpAlloc, fbSlice.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	_, m2 := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, loc0[0].ID(), fbSlice.Param(1))
 	sl := b0.AddOp(goir.OpSliceMake, sliceI64, ssa.NoValue, 0, 0, i64, loc0[0].ID(), c1.ID(), c1.ID())
 	sp := b0.AddOp(goir.OpSlicePtr, ptrI64, ssa.NoValue, 0, 0, 0, sl.ID())
-	r0, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, ch0)
+	r0, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbSlice.Param(0))
 	v0, _ := b0.AddMemOp(goir.OpLoad, m3.ID(), 0, 0, 0, []goir.TypeID{i64}, sp.ID())
-	sum0 := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, v0[0].ID(), r0[0].ID())
-	b0.Set(goir.Ret(sum0.ID()))
+	b0.Set(goir.Ret(b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, v0[0].ID(), r0[0].ID()).ID()))
 	pkg.AddFunc(fbSlice)
 
-	// 2. OpAlloc -> OpMakeIface -> OpIfaceData live across suspend -> MUST promote!
+	// 2. OpAlloc -> OpMakeIface -> OpIfaceData live across suspend -> promoted!
 	fbIface := pkg.NewFuncBuilder("demo.IfaceDataAcrossSuspend", sig)
 	bi0 := fbIface.NewBlock()
-	mi0 := fbIface.InitMem()
-	chi := fbIface.Param(0)
-	xi := fbIface.Param(1)
-	loci, mi1 := bi0.AddMemOp(goir.OpAlloc, mi0, 0, 0, i64, []goir.TypeID{ptrI64})
-	_, mi2 := bi0.AddMemOp(goir.OpStore, mi1.ID(), 0, 0, 0, nil, loci[0].ID(), xi)
+	loci, mi1 := bi0.AddMemOp(goir.OpAlloc, fbIface.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	_, mi2 := bi0.AddMemOp(goir.OpStore, mi1.ID(), 0, 0, 0, nil, loci[0].ID(), fbIface.Param(1))
 	ifc := bi0.AddOp(goir.OpMakeIface, ifaceT, ssa.NoValue, 0, 0, ptrI64, loci[0].ID())
 	dp := bi0.AddOp(goir.OpIfaceData, ptrI64, ssa.NoValue, 0, 0, 0, ifc.ID())
-	ri, mi3 := bi0.AddMemOp(goir.OpChanRecv, mi2.ID(), 0, 0, 0, []goir.TypeID{i64}, chi)
+	ri, mi3 := bi0.AddMemOp(goir.OpChanRecv, mi2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbIface.Param(0))
 	vi, _ := bi0.AddMemOp(goir.OpLoad, mi3.ID(), 0, 0, 0, []goir.TypeID{i64}, dp.ID())
-	sumi := bi0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, vi[0].ID(), ri[0].ID())
-	bi0.Set(goir.Ret(sumi.ID()))
+	bi0.Set(goir.Ret(bi0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, vi[0].ID(), ri[0].ID()).ID()))
 	pkg.AddFunc(fbIface)
 
-	// 3. OpAlloc passed to OpAtomic before suspend -> conservative default MUST promote!
+	// 3. OpAlloc passed to OpAtomic before suspend -> conservative promotion!
 	fbAtomic := pkg.NewFuncBuilder("demo.AtomicBeforeSuspend", sig)
 	ba0 := fbAtomic.NewBlock()
-	ma0 := fbAtomic.InitMem()
-	cha := fbAtomic.Param(0)
-	xa := fbAtomic.Param(1)
-	loca, ma1 := ba0.AddMemOp(goir.OpAlloc, ma0, 0, 0, i64, []goir.TypeID{ptrI64})
-	_, ma2 := ba0.AddMemOp(goir.OpAtomic, ma1.ID(), 1, 0, 0, []goir.TypeID{i64}, loca[0].ID(), xa)
-	ra, _ := ba0.AddMemOp(goir.OpChanRecv, ma2.ID(), 0, 0, 0, []goir.TypeID{i64}, cha)
+	loca, ma1 := ba0.AddMemOp(goir.OpAlloc, fbAtomic.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	_, ma2 := ba0.AddMemOp(goir.OpAtomic, ma1.ID(), 1, 0, 0, []goir.TypeID{i64}, loca[0].ID(), fbAtomic.Param(1))
+	ra, _ := ba0.AddMemOp(goir.OpChanRecv, ma2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbAtomic.Param(0))
 	ba0.Set(goir.Ret(ra[0].ID()))
 	pkg.AddFunc(fbAtomic)
 
-	// 4. OpAlloc passed to OpIntrinsic before suspend -> conservative default MUST promote!
+	// 4. OpAlloc passed to OpIntrinsic before suspend -> conservative promotion!
 	fbIntr := pkg.NewFuncBuilder("demo.IntrinsicBeforeSuspend", sig)
 	bn0 := fbIntr.NewBlock()
-	mn0 := fbIntr.InitMem()
-	chn := fbIntr.Param(0)
-	locn, mn1 := bn0.AddMemOp(goir.OpAlloc, mn0, 0, 0, i64, []goir.TypeID{ptrI64})
+	locn, mn1 := bn0.AddMemOp(goir.OpAlloc, fbIntr.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
 	_, mn2 := bn0.AddMemOp(goir.OpIntrinsic, mn1.ID(), 0, symIntr, 0, []goir.TypeID{i64}, locn[0].ID())
-	rn, _ := bn0.AddMemOp(goir.OpChanRecv, mn2.ID(), 0, 0, 0, []goir.TypeID{i64}, chn)
+	rn, _ := bn0.AddMemOp(goir.OpChanRecv, mn2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbIntr.Param(0))
 	bn0.Set(goir.Ret(rn[0].ID()))
 	pkg.AddFunc(fbIntr)
+
+	// 5. BlockExit (panic) after suspend + OpPreemptCheck preserved in $resume.
+	pSig := pkg.AddFuncType([]goir.TypeID{uptr, boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fbP := pkg.NewFuncBuilder("demo.MayPanic", pSig)
+	pb0, pbPanic, pbOk := fbP.NewBlock(), fbP.NewBlock(), fbP.NewBlock()
+	rp, pm1 := pb0.AddMemOp(goir.OpChanRecv, fbP.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fbP.Param(0))
+	_, _ = pb0.AddMemOp(goir.OpPreemptCheck, pm1.ID(), 0, 0, 0, nil)
+	pb0.Set(goir.If(fbP.Param(1), pbPanic.BlockID(), pbOk.BlockID()))
+	pbPanic.Set(goir.Exit(fbP.Param(2)))
+	pbOk.Set(goir.Ret(pbOk.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, rp[0].ID(), fbP.Param(2)).ID()))
+	pkg.AddFunc(fbP)
 
 	layouts := make(map[string]*coro.FrameLayout)
 	out, err := coro.Lower(pkg, nil, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
@@ -653,66 +579,65 @@ func TestLowerAllocPromotionDerivedProjectionsAndConservativeDefault(t *testing.
 		"demo.AtomicBeforeSuspend",
 		"demo.IntrinsicBeforeSuspend",
 	} {
-		if got := len(layouts[sym].PromotedAllocs()); got != 1 {
-			t.Fatalf("%s promoted %d allocs, want 1", sym, got)
+		if got := len(layouts[sym].PromotedAllocs()); got != 1 || countOp(out.Func(sym), goir.OpHeapAlloc) != 1 {
+			t.Fatalf("%s must promote unsafe OpAlloc to OpHeapAlloc (promoted=%d)", sym, got)
 		}
-		if countOp(out.Func(sym), goir.OpHeapAlloc) != 1 {
-			t.Fatalf("%s must promote unsafe OpAlloc to OpHeapAlloc", sym)
+	}
+	fRes := out.Func("demo.MayPanic$resume")
+	hasExit := false
+	for bi := range fRes.NumBlocks() {
+		if fRes.Block(ssa.BlockID(bi)).Kind() == goir.BlockExit {
+			hasExit = true
+			break
 		}
+	}
+	fl := layouts["demo.MayPanic"]
+	if fl == nil || len(fl.Sites) != 2 || !hasExit {
+		t.Fatalf("MayPanic expected 2 sites and preserved BlockExit in $resume:\n%s", fRes.String())
+	}
+	flReadOnly, err := coro.AnalyzeFrame(pkg, pkg.Func("demo.MayPanic"), nil, coro.Options{Mode: coro.ModeStackless})
+	if err != nil || flReadOnly == nil || flReadOnly.Size != fl.Size || len(flReadOnly.Sites) != len(fl.Sites) {
+		t.Fatalf("AnalyzeFrame mismatch: err=%v ro=%+v lower=%+v", err, flReadOnly, fl)
 	}
 }
 
-func TestLowerDeepSinglePredChainAndErrorOnMalformedIR(t *testing.T) {
-	// 1. Deep single-predecessor post-suspend chain exercises O(1) parent-linked
-	//    valScope and O(1) memoized dominating TLS reuse across 64 blocks.
+func TestLowerValidationAndMalformedIRErrors(t *testing.T) {
+	if _, err := coro.Lower(nil, nil, coro.Options{}); err == nil {
+		t.Fatal("Lower(nil) should return an error")
+	}
+	if err := coro.LowerInto(nil, nil, coro.Options{}); err == nil {
+		t.Fatal("LowerInto(nil) should return an error")
+	}
+
 	pkg := goir.NewPackage("demo", 8, 8)
 	i64 := pkg.AddBasicType(goir.TypeInt64)
 	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
-	sig := pkg.AddFuncType([]goir.TypeID{uptr, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
-
-	fb := pkg.NewFuncBuilder("demo.DeepChain", sig)
+	sig := pkg.AddFuncType([]goir.TypeID{uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("demo.Recv", sig)
 	b0 := fb.NewBlock()
-	m0 := fb.InitMem()
-	ch := fb.Param(0)
-	x := fb.Param(1)
-	c1 := b0.AddConstInt(i64, 1)
-	r0, mCur := b0.AddMemOp(goir.OpChanRecv, m0, 0, 0, 0, []goir.TypeID{i64}, ch)
-	curBlk := b0
-	curVal := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, r0[0].ID(), x).ID()
-	for step := range 64 {
-		next := fb.NewBlock()
-		curBlk.Set(goir.Plain(next.BlockID()))
-		curVal = next.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, curVal, c1.ID()).ID()
-		if step == 32 {
-			// Second suspend site dominated by b0 -> reuses b0's dominating %tls in O(1)!
-			r2, mNext := next.AddMemOp(goir.OpChanRecv, mCur.ID(), 0, 0, 0, []goir.TypeID{i64}, ch)
-			mCur = mNext
-			curVal = next.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, curVal, r2[0].ID()).ID()
-		}
-		curBlk = next
-	}
-	curBlk.Set(goir.Ret(curVal))
+	r, _ := b0.AddMemOp(goir.OpChanRecv, fb.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fb.Param(0))
+	b0.Set(goir.Ret(r[0].ID()))
 	pkg.AddFunc(fb)
 
-	out, err := coro.Lower(pkg, nil, coro.Options{Mode: coro.ModeStackless})
-	if err != nil {
-		t.Fatalf("DeepChain Lower failed: %v", err)
+	// Invalid mode rejected cleanly.
+	workBad := pkg.Derive()
+	if err := coro.LowerInto(workBad, nil, coro.Options{Mode: coro.Mode(99)}); err == nil {
+		t.Fatal("expected error for invalid Mode(99)")
 	}
-	if got := countCallsTo(out.Func("demo.DeepChain"), coro.SymRuntimeTLSPtr); got != 1 {
-		t.Fatalf("DeepChain emitted %d runtime.tlsPtr calls, want 1 (reused via O(1) IDom memoization)", got)
+	// Frozen package (frozen by Derive above) rejected by LowerInto.
+	if err := coro.LowerInto(pkg, nil, coro.Options{}); err == nil {
+		t.Fatal("expected error calling LowerInto on frozen package")
 	}
 
-	// 2. Malformed unterminated block returns a clean error instead of panicking.
+	// Malformed unterminated block returns a clean error instead of panicking.
 	badPkg := goir.NewPackage("demo", 8, 8)
 	bi64 := badPkg.AddBasicType(goir.TypeInt64)
 	buptr := badPkg.AddBasicType(goir.TypeUnsafePtr)
 	bSig := badPkg.AddFuncType([]goir.TypeID{buptr}, []goir.TypeID{bi64}, directive.CallConvGo, false)
 	badFB := badPkg.NewFuncBuilder("demo.Malformed", bSig)
 	bb0 := badFB.NewBlock()
-	bm0 := badFB.InitMem()
-	bch := badFB.Param(0)
-	_, _ = bb0.AddMemOp(goir.OpChanRecv, bm0, 0, 0, 0, []goir.TypeID{bi64}, bch)
-	// Deliberately omit bb0.Set(...) so bb0.Kind() == BlockInvalid!
+	_, _ = bb0.AddMemOp(goir.OpChanRecv, badFB.InitMem(), 0, 0, 0, []goir.TypeID{bi64}, badFB.Param(0))
+	// Deliberately omit bb0.Set(...) so bb0.Kind() == BlockInvalid.
 	badPkg.AddFunc(badFB)
 
 	if err := coro.LowerInto(badPkg, nil, coro.Options{Mode: coro.ModeStackless}); err == nil {

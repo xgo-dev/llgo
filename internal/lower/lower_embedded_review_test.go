@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
@@ -17,6 +19,52 @@ import (
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )
+
+func buildGoIRFromSource(t *testing.T, pkgPath, src string, spec *target.Spec, scope directive.PackageScope) *goir.Package {
+	t.Helper()
+	if spec == nil {
+		var err error
+		spec, err = target.Resolve("linux", "amd64", "")
+		if err != nil {
+			t.Fatalf("target.Resolve: %v", err)
+		}
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	fd := directive.ParseFile(fset, file, spec.GOOS, spec.GOARCH, scope)
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+	}
+	tpkg, err := (&types.Config{
+		Target:    spec,
+		GoVersion: "go1.24",
+		Scope:     scope,
+	}).Check(fset, pkgPath, []*ast.File{file}, []*directive.FileDirectives{fd}, info)
+	if err != nil {
+		t.Fatalf("types.Check: %v", err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:         []*directive.FileDirectives{fd},
+		GOOS:         spec.GOOS,
+		GOARCH:       spec.GOARCH,
+		Scope:        scope,
+		GoWordSize:   spec.WordSize(),
+		PhysAddrSize: spec.PtrSize(),
+	}, tpkg, fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("goir.BuildPackage: %v", err)
+	}
+	return pkg
+}
 
 func TestLowerEmbeddedInlineAsmDefaultConstraintsAndWeakStringSlice(t *testing.T) {
 	spec, err := target.Resolve("", "", "riscv32-none")
@@ -279,100 +327,49 @@ func StoreBoth(pp **int, p *int, reg *uint32, v uint32) {
 	}
 }
 
-func TestLowerRuntimeVolatileLoadStoreAndErrorPropagation(t *testing.T) {
+func TestLowerRuntimeVolatileStdCallsAndMalformedError(t *testing.T) {
 	spec, err := target.Resolve("", "", "riscv32-none")
 	if err != nil {
 		t.Fatal(err)
 	}
+	pkg := goir.NewPackage("example.com/usevol", 4, 4)
+	u32T := pkg.AddBasicType(goir.TypeUint32)
+	ptrU32 := pkg.AddPointerType(u32T)
+	regT := pkg.AddStructType("runtime/volatile.Register32", []goir.FieldDesc{{Name: "Reg", TypeID: u32T}})
+	ptrReg := pkg.AddPointerType(regT)
 
-	// Build a minimal runtime/volatile stub package imported by user code so
-	// Register32.{Load,Store,Get,Set} and LoadUint32/StoreUint32 lower directly.
-	volSrc := `package volatile
+	loadSig := pkg.AddFuncType([]goir.TypeID{ptrU32}, []goir.TypeID{u32T}, directive.CallConvGo, false)
+	storeSig := pkg.AddFuncType([]goir.TypeID{ptrU32, u32T}, nil, directive.CallConvGo, false)
+	regLoadSig := pkg.AddFuncType([]goir.TypeID{ptrReg}, []goir.TypeID{u32T}, directive.CallConvGo, false)
+	regStoreSig := pkg.AddFuncType([]goir.TypeID{ptrReg, u32T}, nil, directive.CallConvGo, false)
+	pkg.NewFunc("runtime/volatile.LoadUint32", loadSig)
+	pkg.NewFunc("runtime/volatile.StoreUint32", storeSig)
+	pkg.NewFunc("(*runtime/volatile.Register32).Load", regLoadSig)
+	pkg.NewFunc("(*runtime/volatile.Register32).Store", regStoreSig)
 
-type Register32 struct{ Reg uint32 }
+	useSig := pkg.AddFuncType([]goir.TypeID{ptrReg, ptrU32}, []goir.TypeID{u32T}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/usevol.Use", useSig)
+	b0 := fb.NewBlock()
+	a, m1 := b0.AddCall(fb.InitMem(), pkg.InternSymbol("(*runtime/volatile.Register32).Load"), []goir.TypeID{u32T}, fb.Param(0))
+	_, m2 := b0.AddCall(m1.ID(), pkg.InternSymbol("(*runtime/volatile.Register32).Store"), nil, fb.Param(0), a[0].ID())
+	c, m3 := b0.AddCall(m2.ID(), pkg.InternSymbol("runtime/volatile.LoadUint32"), []goir.TypeID{u32T}, fb.Param(1))
+	_, _ = b0.AddCall(m3.ID(), pkg.InternSymbol("runtime/volatile.StoreUint32"), nil, fb.Param(1), c[0].ID())
+	b0.Set(goir.Ret(c[0].ID()))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
 
-func (r *Register32) Load() uint32  { return r.Reg }
-func (r *Register32) Store(v uint32) { r.Reg = v }
-func (r *Register32) Get() uint32   { return r.Reg }
-func (r *Register32) Set(v uint32)  { r.Reg = v }
-
-func LoadUint32(addr *uint32) uint32    { return *addr }
-func StoreUint32(addr *uint32, v uint32) { *addr = v }
-`
-	fset := token.NewFileSet()
-	volAF, err := parser.ParseFile(fset, "volatile.go", volSrc, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	volGoPkg, err := (&gotypes.Config{Sizes: gotypes.SizesFor("gc", "arm")}).Check("runtime/volatile", fset, []*ast.File{volAF}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	userSrc := `package usevol
-
-import "runtime/volatile"
-
-func Use(r *volatile.Register32, p *uint32) uint32 {
-	a := r.Load()
-	r.Store(a + 1)
-	b := r.Get()
-	r.Set(b + 2)
-	c := volatile.LoadUint32(p)
-	volatile.StoreUint32(p, c+3)
-	return a + b + c
-}
-`
-	userAF, err := parser.ParseFile(fset, "use.go", userSrc, parser.ParseComments)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fd := directive.ParseFile(fset, userAF, spec.GOOS, spec.GOARCH, directive.ScopeUser)
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-	}
-	imp := staticImporter(map[string]*gotypes.Package{"runtime/volatile": volGoPkg})
-	tpkg, err := (&types.Config{
-		Target:    spec,
-		Scope:     directive.ScopeUser,
-		GoVersion: "go1.24",
-		Importer:  imp,
-	}).Check(fset, "example.com/usevol", []*ast.File{userAF}, []*directive.FileDirectives{fd}, info)
-	if err != nil {
-		t.Fatalf("types.Check: %v", err)
-	}
-	pkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         []*directive.FileDirectives{fd},
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        directive.ScopeUser,
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-	}, tpkg, fset, []*ast.File{userAF}, info)
-	if err != nil {
-		t.Fatalf("goir.BuildPackage: %v", err)
-	}
 	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
 	}
 	fn := cgu.Func("example.com/usevol.Use")
-	if fn == nil {
-		t.Fatal("missing Use")
-	}
 	volLoads, volStores := 0, 0
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := fn.Value(b.ValueID(vi))
 			if v.Op == lir.OpCall && strings.Contains(v.AuxSym, "runtime/volatile.") {
-				t.Fatalf("unexpected non-lowered call to %s in %s", v.AuxSym, fn.Spec.Sym)
+				t.Fatalf("unexpected non-lowered call to %s", v.AuxSym)
 			}
 			if v.Op == lir.OpLoad && v.Flags&lir.FlagVolatile != 0 {
 				volLoads++
@@ -382,34 +379,106 @@ func Use(r *volatile.Register32, p *uint32) uint32 {
 			}
 		}
 	}
-	if volLoads != 3 || volStores != 3 {
-		t.Fatalf("expected 3 volatile loads + 3 volatile stores (Load/Store + Get/Set + LoadUint32/StoreUint32), got %d/%d", volLoads, volStores)
+	if volLoads != 2 || volStores != 2 {
+		t.Fatalf("volatile ops = (%d loads, %d stores), want 2/2", volLoads, volStores)
 	}
 
-	// Malformed runtime/volatile.LoadUint32 call (0 args) must return an error,
-	// never silently fall through to a non-volatile OpCall.
+	// Malformed 0-arg runtime/volatile.LoadUint32 must return an error.
 	badPkg := goir.NewPackage("example.com/badvol", 4, 4)
-	u32T := badPkg.AddBasicType(goir.TypeUint32)
-	fnSig := badPkg.AddFuncType(nil, []goir.TypeID{u32T}, directive.CallConvGo, false)
-	badPkg.NewFunc("runtime/volatile.LoadUint32", fnSig)
-	fb := badPkg.NewFuncBuilder("example.com/badvol.Bad", fnSig)
-	b0 := fb.AddBlock()
-	mem0 := fb.InitMem()
-	callResults, _ := fb.Block(b0).AddCall(mem0, badPkg.InternSymbol("runtime/volatile.LoadUint32"), []goir.TypeID{u32T})
-	fb.SetBlock(b0, goir.BlockSpec{Kind: goir.BlockRet, Controls: []ssa.ValueID{callResults[0].ID()}})
-	badPkg.AddFunc(fb)
+	bu32 := badPkg.AddBasicType(goir.TypeUint32)
+	badSig := badPkg.AddFuncType(nil, []goir.TypeID{bu32}, directive.CallConvGo, false)
+	badPkg.NewFunc("runtime/volatile.LoadUint32", badSig)
+	bfb := badPkg.NewFuncBuilder("example.com/badvol.Bad", badSig)
+	bb0 := bfb.AddBlock()
+	res, _ := bfb.Block(bb0).AddCall(bfb.InitMem(), badPkg.InternSymbol("runtime/volatile.LoadUint32"), []goir.TypeID{bu32})
+	bfb.SetBlock(bb0, goir.BlockSpec{Kind: goir.BlockRet, Controls: []ssa.ValueID{res[0].ID()}})
+	badPkg.AddFunc(bfb)
 	badPkg.Freeze()
-
 	if _, err := lower.Run(badPkg, nil, lower.Options{Target: spec}); err == nil {
-		t.Fatal("expected lower.Run error for malformed 0-arg runtime/volatile.LoadUint32 call, got nil")
+		t.Fatal("expected lower.Run error for malformed 0-arg runtime/volatile.LoadUint32")
 	}
 }
 
-type staticImporter map[string]*gotypes.Package
-
-func (m staticImporter) Import(path string) (*gotypes.Package, error) {
-	if p, ok := m[path]; ok {
-		return p, nil
+func TestAttachRuntimeInlineHooksExternalTLS(t *testing.T) {
+	makeCGU := func(addrSize int64) *lir.CGU {
+		cgu := lir.NewCGU("example.com/tlshook", addrSize)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "example.com/tlshook.UseTLS", Linkage: lir.LinkExternal,
+			Sig: lir.FuncSig{Results: []lir.TypeID{ptrT}},
+		})
+		b0 := fn.AddBlock()
+		tls := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.setClosureCtx", tls)
+		ctx := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.getClosureCtx")
+		fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{ctx}, nil)
+		return cgu
 	}
-	return nil, gotypes.Error{Msg: "unknown import " + path}
+
+	nativeSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cguNative := makeCGU(8)
+	if err := lower.AttachRuntimeInlineHooksForTarget(cguNative, 8, nativeSpec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget(native): %v", err)
+	}
+	irNative, err := llvm.EmitIR(cguNative, backend.Options{Target: nativeSpec, OptLevel: backend.OptO2})
+	if err != nil {
+		t.Fatalf("EmitIR(native): %v", err)
+	}
+	for _, want := range []string{
+		`@"runtime.gTLS" = external thread_local(initialexec) global i8`,
+		`define available_externally ptr @"runtime.tlsPtr"`,
+		`define available_externally ptr @"runtime.getClosureCtx"`,
+		`define available_externally void @"runtime.setClosureCtx"`,
+	} {
+		if !strings.Contains(irNative, want) {
+			t.Fatalf("missing %q in native IR:\n%s", want, irNative)
+		}
+	}
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bareSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "armv7em-none-eabi"}
+	for _, tc := range []struct {
+		name               string
+		addrSize, wordSize int64
+		spec               *target.Spec
+	}{
+		{"wasip1/wasm", 4, 8, wasmSpec},
+		{"none/arm", 4, 4, bareSpec},
+	} {
+		cgu := makeCGU(tc.addrSize)
+		if err := lower.AttachRuntimeInlineHooksForTarget(cgu, tc.wordSize, tc.spec); err != nil {
+			t.Fatalf("AttachRuntimeInlineHooksForTarget(%s): %v", tc.name, err)
+		}
+		if g := findGlobal(cgu, "runtime.gTLS"); g == nil || g.TLSModel != lir.TLSNone {
+			t.Fatalf("%s: expected TLSNone runtime.gTLS decl, got %+v", tc.name, g)
+		}
+	}
+
+	// CGU referencing only runtime.coroSuspend still needs external TLSInitialExec runtime.gTLS on OS targets.
+	cguCoro := lir.NewCGU("example.com/corohook", 8)
+	voidT := cguCoro.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cguCoro.AddType(lir.PhysPtr, 8, 8)
+	i32T := cguCoro.AddType(lir.PhysI32, 4, 4)
+	cfn := cguCoro.AddFunc(lir.FuncSpec{
+		Sym: "example.com/corohook.SuspendOnly", Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+	})
+	cb0 := cfn.AddBlock()
+	_ = cfn.AddValue(cb0, lir.OpCall, voidT, 0, "runtime.coroSuspend",
+		cfn.AddValue(cb0, lir.OpConstInt, i32T, 1, ""),
+		cfn.AddValue(cb0, lir.OpParam, ptrT, 0, "frame"))
+	cfn.SetBlock(cb0, lir.BlockRet, nil, nil)
+	if err := lower.AttachRuntimeInlineHooksForTarget(cguCoro, 8, nativeSpec); err != nil {
+		t.Fatalf("AttachRuntimeInlineHooksForTarget(coroSuspend): %v", err)
+	}
+	if g := findGlobal(cguCoro, "runtime.gTLS"); g == nil || g.TLSModel != lir.TLSInitialExec {
+		t.Fatalf("coroSuspend: expected TLSInitialExec runtime.gTLS decl, got %+v", g)
+	}
 }

@@ -658,6 +658,29 @@ func main() {
 `,
 			wantRewrites: 1,
 		},
+		{
+			name: "CustomMarshalerInterfaceByteSliceAndNonPtrRejected",
+			src: `package main
+import "encoding/json"
+type Custom struct{ Name string }
+func (Custom) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
+type Dyn struct{ Val any }
+type Blob struct{ Raw []byte }
+type Opt struct{ A int ` + "`json:\"a,omitzero\"`" + ` }
+type User struct{ Name string }
+func main() {
+	_, _ = json.Marshal(Custom{Name: "a"})
+	_, _ = json.Marshal(Dyn{Val: 1})
+	_, _ = json.Marshal(Blob{Raw: []byte("x")})
+	_, _ = json.Marshal(Opt{})
+	var u User
+	var p *User
+	_ = json.Unmarshal([]byte("{}"), u)
+	_ = json.Unmarshal([]byte("{}"), &p)
+}
+`,
+			wantRewrites: 0,
+		},
 	}
 
 	for _, tc := range tests {

@@ -404,6 +404,33 @@ func TestBuildTestBinaryArgsAndOutputPaths(t *testing.T) {
 	if err != nil || tmp != "" || !keep || p != filepath.Join(outDir, "foo.test") {
 		t.Fatalf("-o dir output = (%q, %q, %v, %v)", p, tmp, keep, err)
 	}
+
+	// Windows targets append .exe to -c, -o dir, and temporary test binaries.
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	p, tmp, keep, err = resolveTestOutputPath(build.Config{
+		Dir:  workDir,
+		Test: build.TestOptions{CompileOnly: true},
+	}, tgt, winSpec, false)
+	if err != nil || tmp != "" || !keep || p != filepath.Join(workDir, "foo.test.exe") {
+		t.Fatalf("windows -c output = (%q, %q, %v, %v), want foo.test.exe", p, tmp, keep, err)
+	}
+	p, tmp, keep, err = resolveTestOutputPath(build.Config{
+		Dir:        workDir,
+		OutputPath: outDir + string(filepath.Separator),
+	}, tgt, winSpec, true)
+	if err != nil || tmp != "" || !keep || p != filepath.Join(outDir, "foo.test.exe") {
+		t.Fatalf("windows -o dir output = (%q, %q, %v, %v), want foo.test.exe", p, tmp, keep, err)
+	}
+	p, tmp, keep, err = resolveTestOutputPath(build.Config{Dir: workDir}, tgt, winSpec, false)
+	if tmp != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	}
+	if err != nil || tmp == "" || keep || !strings.HasSuffix(p, "foo.test.exe") {
+		t.Fatalf("windows temp test output = (%q, %q, %v, %v), want *foo.test.exe", p, tmp, keep, err)
+	}
 }
 
 func TestSyntheticTestMainInternalImportExemption(t *testing.T) {
