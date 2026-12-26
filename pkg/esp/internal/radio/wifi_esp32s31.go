@@ -26,6 +26,8 @@ func Enable(logLevel uint32) int32 {
 		return 0
 	}
 	bluedroid.EnsureBoot()
+	bluedroid.SetConnTimeoutCallbacks(cAssocTimeoutAddr, cAuthTimeoutAddr)
+	bluedroid.SetPPInstFillHook(cPPInstFill)
 	bluedroid.RegisterEventPostHook(func(id int32, data uintptr, size uintptr) {
 		_ = size
 		// Track the station link state for the lwIP netif bring-up gate

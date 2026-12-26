@@ -283,16 +283,23 @@ func osalQueueCreate(len_, itemSize uint32) uintptr {
 //export llgo_osal_queue_delete
 func osalQueueDelete(h uintptr) { freeQueue(h) }
 
-//go:linkname ppInstFill C.llgo_pp_inst_fill
-func ppInstFill() int32
+// ppInstFillHook is the WiFi glue's pp instance-table wiring routine.
+// Only the S31 WiFi link defines it (llgo_pp_inst_fill in s31_wifi.c);
+// a BT-only link has no WiFi blob and leaves the hook nil.
+var ppInstFillHook func() int32
+
+// SetPPInstFillHook installs the WiFi glue's pp instance-table filler.
+func SetPPInstFillHook(fn func() int32) {
+	ppInstFillHook = fn
+}
 
 //export llgo_osal_queue_send
 func osalQueueSend(h, item uintptr, tickMs uint32) int32 {
 	// The pp instance table is wired on the first TX-signature post:
 	// filling it earlier breaks the sweep match (RX-shared), filling it
 	// here means the table exists exactly when TX traffic starts.
-	if fw := firstWord(item); fw == 17 {
-		ppInstFill()
+	if fw := firstWord(item); fw == 17 && ppInstFillHook != nil {
+		ppInstFillHook()
 	}
 	return boolToInt32(queueSend(h, item, tickMs, false))
 }

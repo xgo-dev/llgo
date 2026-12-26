@@ -90,18 +90,20 @@ import (
 	_ "unsafe"
 )
 
-// assocTimeoutAddr is the runtime address of the blob's assoc-timeout
-// timer callback (the fn the blob hands to _timer_arm for the connect
-// timer in the assoc state). Resolved by symbol: it shifts every link.
-//
-//go:linkname assocTimeoutAddr C.llgo_cnx_assoc_timeout_p
-var assocTimeoutAddr uintptr
+// assocTimeoutAddr / authTimeoutAddr are the runtime addresses of the
+// WiFi blob's connect-timeout timer callbacks (cnx_assoc_timeout /
+// cnx_auth_timeout). The WiFi glue resolves them by symbol and installs
+// them with SetConnTimeoutCallbacks; a BT-only link has no WiFi blob and
+// leaves them zero (the stretch checks below then never match).
+var assocTimeoutAddr, authTimeoutAddr uintptr
 
-// authTimeoutAddr is the blob's 1000 ms AUTH-state timer callback
-// (cnx_auth_timeout). Same symbol-resolved contract as assocTimeoutAddr.
-//
-//go:linkname authTimeoutAddr C.llgo_cnx_auth_timeout_p
-var authTimeoutAddr uintptr
+// SetConnTimeoutCallbacks installs the WiFi blob's connect-timeout timer
+// callback addresses, which timerArm matches against to widen the 1000 ms
+// AUTH/ASSOC dwell timers.
+func SetConnTimeoutCallbacks(assoc, auth uintptr) {
+	assocTimeoutAddr = assoc
+	authTimeoutAddr = auth
+}
 
 // OSI_FUNCS_TIME_BLOCKING: the library's "wait forever" tick count
 // (wifi_os_adapter.h). Ticks are milliseconds in this OSAL

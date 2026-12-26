@@ -15,7 +15,7 @@ const LLGoFiles = "-Os " +
 	"-I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include/private " +
 	"-include string.h -include stdlib.h -include esp_misc_shims.h " +
 	"-Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: " +
-	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_txchain.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_trace.c"
+	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_txchain.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_trace.c; _wrap_s31/cnx_timeout_addr.c"
 
 // LLGoPackage links ESP-IDF v6.1.1 S31 WiFi 6 closed-source archives plus the
 // pure-software RV32IMC WPA supplicant archive. PHY, Coex, and ROM linker
@@ -39,5 +39,17 @@ func cTxqPumpPoll() int32
 
 //go:linkname cCnt23 C.llgo_cnt23_get
 func cCnt23() uint32
+
+// Connection-timeout timer callbacks of the WiFi blob (libnet80211.a):
+// the bluedroid OSAL compares armed timer fns against these addresses.
+//
+//go:linkname cAssocTimeoutAddr C.llgo_cnx_assoc_timeout_p
+var cAssocTimeoutAddr uintptr
+
+//go:linkname cAuthTimeoutAddr C.llgo_cnx_auth_timeout_p
+var cAuthTimeoutAddr uintptr
+
+//go:linkname cPPInstFill C.llgo_pp_inst_fill
+func cPPInstFill() int32
 
 var lastCnt23 uint32 = 0xffffffff
