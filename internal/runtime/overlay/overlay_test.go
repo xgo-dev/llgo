@@ -206,7 +206,9 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
 func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	darwinAllowedC := map[string]bool{
-		"write": true, "mmap": true, "munmap": true, "madvise": true, "clock_gettime": true,
+		"write": true, "read": true, "close": true, "pipe": true,
+		"sigaction": true, "setitimer": true, "pthread_sigmask": true, "raise": true,
+		"mmap": true, "munmap": true, "madvise": true, "clock_gettime": true,
 		"getentropy": true, "_exit": true, "nanosleep": true, "sched_yield": true,
 		"fcntl": true, "sysconf": true, "kqueue": true, "kevent": true, "__error": true,
 		"sysctlbyname": true,

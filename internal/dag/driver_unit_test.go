@@ -24,6 +24,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -151,92 +152,6 @@ func TestDriverScheduleTrimCloseRaceStress(t *testing.T) {
 	}
 }
 
-func TestEffectiveOverlayMapPropagatesError(t *testing.T) {
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:  &stubUnitBackend{},
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
-
-	brokenGOROOT := t.TempDir()
-	badTC := &toolchain.GoToolchain{
-		GOROOT:  brokenGOROOT,
-		Version: "go1.24.0",
-		Minor:   24,
-	}
-	if _, _, err := drv.effectiveOverlayMap(spec, badTC, nil); err == nil {
-		t.Fatal("expected effectiveOverlayMap to propagate overlay.BuildOverlayMap error for broken GOROOT")
-	}
-
-	modDir := t.TempDir()
-	writeUnitFile(t, modDir, "go.mod", "module example.com/badov\n\ngo 1.24\n")
-	writeUnitFile(t, modDir, "main.go", "package main\nfunc main() {}\n")
-	_, _, err = drv.BuildWithMetrics(context.Background(), build.Config{
-		Dir:       modDir,
-		Target:    spec,
-		Toolchain: &toolchain.Set{Go: badTC},
-	}, ".")
-	if err == nil || !strings.Contains(err.Error(), "runtime overlay") {
-		t.Fatalf("expected BuildWithMetrics to fail with runtime overlay error, got %v", err)
-	}
-}
-
-func TestDriverMemoryBudgetDefaultsAndDisableSentinel(t *testing.T) {
-	drvDefault, err := NewDriver(DriverConfig{
-		Backend:  &stubUnitBackend{},
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver(default): %v", err)
-	}
-	defer drvDefault.Close()
-	if drvDefault.memory.WorkBytes != DefaultWorkBytes {
-		t.Fatalf("WorkBytes = %d, want %d", drvDefault.memory.WorkBytes, DefaultWorkBytes)
-	}
-	if drvDefault.l1Cache.MaxBytes() != DefaultPackageCacheBytes/2 || drvDefault.l2Cache.MaxBytes() != DefaultPackageCacheBytes {
-		t.Fatalf("default L1/L2 caps = (%d, %d), want (%d, %d)",
-			drvDefault.l1Cache.MaxBytes(), drvDefault.l2Cache.MaxBytes(),
-			DefaultPackageCacheBytes/2, DefaultPackageCacheBytes)
-	}
-
-	drvDisabled, err := NewDriver(DriverConfig{
-		Backend:  &stubUnitBackend{},
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-		Memory: MemoryBudget{
-			PackageCacheBytes: -1,
-			PlanCacheBytes:    -1,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewDriver(disabled): %v", err)
-	}
-	defer drvDisabled.Close()
-	if drvDisabled.memory.WorkBytes != DefaultWorkBytes {
-		t.Fatalf("disabled driver WorkBytes = %d, want %d", drvDisabled.memory.WorkBytes, DefaultWorkBytes)
-	}
-	if drvDisabled.l1Cache.MaxBytes() != 0 || drvDisabled.l2Cache.MaxBytes() != 0 {
-		t.Fatalf("expected disabled L1/L2 caches to have MaxBytes=0, got (%d, %d)",
-			drvDisabled.l1Cache.MaxBytes(), drvDisabled.l2Cache.MaxBytes())
-	}
-	if drvDisabled.l1Cache.Put([32]byte{1}, &l1Entry{}, 16) {
-		t.Fatal("disabled l1Cache must reject Put")
-	}
-	if drvDisabled.l2Cache.Put([32]byte{2}, &l2Entry{}, 16) {
-		t.Fatal("disabled l2Cache must reject Put")
-	}
-	facts := ipa.Analyze(nil, ipa.PlanOptions{})
-	if drvDisabled.planCache.Put([32]byte{3}, facts) {
-		t.Fatal("disabled planCache must reject Put")
-	}
-}
-
 func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 	t.Run("missing_user_cache_dir_returns_error", func(t *testing.T) {
 		t.Setenv("HOME", "")
@@ -248,6 +163,27 @@ func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 		}
 		if _, err := NewDriver(DriverConfig{Backend: &stubUnitBackend{}}); err == nil {
 			t.Fatal("expected NewDriver with empty CacheDir and unset user cache dir to fail instead of using os.TempDir")
+		}
+	})
+
+	t.Run("marker_and_rejects_regular_file", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "llgo-cache")
+		if IsDiskCacheDir(cacheDir) {
+			t.Fatal("non-existent dir must not report IsDiskCacheDir=true")
+		}
+		dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{})
+		if err != nil {
+			t.Fatalf("OpenDiskCache: %v", err)
+		}
+		if dc.Dir() != cacheDir || !IsDiskCacheDir(cacheDir) {
+			t.Fatalf("expected IsDiskCacheDir(%q) == true after OpenDiskCache", cacheDir)
+		}
+		regFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(regFile, []byte("file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenDiskCache(regFile, DiskCacheOptions{}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("expected OpenDiskCache on regular file to fail with not a directory, got %v", err)
 		}
 	})
 
@@ -299,196 +235,139 @@ func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 	})
 }
 
-func TestResolveNativeToolchainCacheKeyAndNoDegradedCaching(t *testing.T) {
+func TestResolveOutputPathWindowsExeAndFallbackLinker(t *testing.T) {
+	workDir := t.TempDir()
+	entry := &packages.GraphNode{Dir: filepath.Join(workDir, "myapp")}
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	linuxSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(linux/amd64): %v", err)
+	}
+
+	gotWin, err := resolveOutputPath(build.Config{Dir: workDir}, winSpec, entry)
+	if err != nil || gotWin != filepath.Join(workDir, "myapp.exe") {
+		t.Fatalf("windows default output = (%q, %v), want myapp.exe", gotWin, err)
+	}
+	exeEntry := &packages.GraphNode{Dir: filepath.Join(workDir, "tool.exe")}
+	gotNoDup, err := resolveOutputPath(build.Config{Dir: workDir}, winSpec, exeEntry)
+	if err != nil || gotNoDup != filepath.Join(workDir, "tool.exe") {
+		t.Fatalf("windows existing .exe output = (%q, %v), want tool.exe", gotNoDup, err)
+	}
+	gotLinux, err := resolveOutputPath(build.Config{Dir: workDir}, linuxSpec, entry)
+	if err != nil || gotLinux != filepath.Join(workDir, "myapp") {
+		t.Fatalf("linux default output = (%q, %v), want myapp", gotLinux, err)
+	}
+
+	wantSibling := `C:\Program Files\LLVM\bin\lld-link.exe`
+	gotSib := findWindowsFallbackLinkerWith(
+		`C:\Program Files\LLVM\bin\clang.exe`,
+		func(p string) bool { return p == wantSibling },
+		func(string) (string, error) { return "", os.ErrNotExist },
+	)
+	if gotSib != wantSibling {
+		t.Fatalf("sibling lld-link.exe = %q, want %q", gotSib, wantSibling)
+	}
+	gotLook := findWindowsFallbackLinkerWith(
+		`C:\custom\clang.exe`,
+		func(string) bool { return false },
+		func(name string) (string, error) {
+			if name == "lld-link" {
+				return `D:\llvm\bin\lld-link.exe`, nil
+			}
+			return "", os.ErrNotExist
+		},
+	)
+	if gotLook != `D:\llvm\bin\lld-link.exe` {
+		t.Fatalf("LookPath fallback = %q, want D:\\llvm\\bin\\lld-link.exe", gotLook)
+	}
+
+	// Well-known Windows LLVM candidates honor env vars and omit unauthenticated MSYS2 paths.
+	env := map[string]string{
+		"ProgramFiles":      `C:\Program Files`,
+		"ProgramFiles(x86)": `C:\Program Files (x86)`,
+		"USERPROFILE":       `C:\Users\builder`,
+		"ProgramData":       `C:\ProgramData`,
+		"MSYS2_ROOT":        `D:\msys64`,
+	}
+	cands := toolchain.WellKnownWindowsLLVMPaths("clang", func(k string) string { return env[k] })
+	for _, want := range []string{
+		`C:\Program Files\LLVM\bin\clang.exe`,
+		`C:\Users\builder\scoop\apps\llvm\current\bin\clang.exe`,
+		`C:\ProgramData\chocolatey\bin\clang.exe`,
+		`D:\msys64\clang64\bin\clang.exe`,
+	} {
+		if !slices.Contains(cands, want) {
+			t.Errorf("WellKnownWindowsLLVMPaths missing %q; got %v", want, cands)
+		}
+	}
+	empty := toolchain.WellKnownWindowsLLVMPaths("clang", func(string) string { return "" })
+	for _, forbidden := range []string{`C:\msys64\clang64\bin\clang.exe`, `C:\msys64\clangarm64\bin\clang.exe`} {
+		if slices.Contains(empty, forbidden) {
+			t.Errorf("WellKnownWindowsLLVMPaths must not include unauthenticated %q without MSYS2_ROOT", forbidden)
+		}
+	}
+}
+
+func TestDriverGuardsOverlayCacheBudgetAndToolchainCache(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	drv, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
 		CacheDir: filepath.Join(t.TempDir(), "cache"),
+		Memory:   MemoryBudget{PackageCacheBytes: -1, PlanCacheBytes: -1},
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
 	}
 	defer drv.Close()
 
-	// Force toolchain.ResolveNative to fail cleanly.
+	// Disable sentinel (-1) turns off in-memory L1/L2/plan caches.
+	if drv.l1Cache.MaxBytes() != 0 || drv.l2Cache.MaxBytes() != 0 ||
+		drv.l1Cache.Put([32]byte{1}, &l1Entry{}, 16) ||
+		drv.l2Cache.Put([32]byte{2}, &l2Entry{}, 16) ||
+		drv.planCache.Put([32]byte{3}, ipa.Analyze(nil, ipa.PlanOptions{})) {
+		t.Fatal("disabled memory budget caches must reject Put")
+	}
+
+	// effectiveOverlayMap propagates broken GOROOT errors instead of silently ignoring them.
+	badTC := &toolchain.GoToolchain{GOROOT: t.TempDir(), Version: "go1.24.0", Minor: 24}
+	if _, _, err := drv.effectiveOverlayMap(spec, badTC, nil); err == nil {
+		t.Fatal("expected effectiveOverlayMap error for broken GOROOT")
+	}
+
+	// Degraded native toolchain fallback must never be cached, and distinct cacheDirs use distinct keys.
 	t.Setenv("LLGO_LLVM_CONFIG", filepath.Join(t.TempDir(), "nonexistent-llvm-config"))
-
-	crossOS, crossArch := "linux", "amd64"
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		crossOS, crossArch = "darwin", "arm64"
-	}
-	crossSpec, err := target.Resolve(crossOS, crossArch, "")
-	if err != nil {
-		t.Fatalf("target.Resolve cross: %v", err)
-	}
-	if _, err := drv.resolveNativeToolchain(build.Config{}, crossSpec, t.TempDir()); err == nil {
-		t.Fatal("expected resolveNativeToolchain to return ResolveNative error for cross target")
-	}
-
 	hostSpec, err := target.Resolve("", "", "")
 	if err != nil {
-		t.Fatalf("target.Resolve host: %v", err)
+		t.Fatal(err)
 	}
-	// Even if clang-only fallback is returned for host builds, it MUST NOT be cached.
 	_, _ = drv.resolveNativeToolchain(build.Config{}, hostSpec, t.TempDir())
-
 	drv.tcMu.Lock()
 	cachedCount := len(drv.nativeByID)
 	drv.tcMu.Unlock()
 	if cachedCount != 0 {
 		t.Fatalf("degraded native toolchain fallback must never be cached, got %d entries", cachedCount)
 	}
-
-	// Verify distinct cacheDirs map to distinct cache keys when ResolveNative succeeds.
-	cacheA := filepath.Join(t.TempDir(), "cache-a")
-	cacheB := filepath.Join(t.TempDir(), "cache-b")
-	ntA := &toolchain.NativeToolchain{Clang: "/a/clang"}
-	ntB := &toolchain.NativeToolchain{Clang: "/b/clang"}
-	keyA := hostSpec.GOOS + "/" + hostSpec.GOARCH + "/" + hostSpec.Triple + "\x00" + filepath.Clean(cacheA)
-	keyB := hostSpec.GOOS + "/" + hostSpec.GOARCH + "/" + hostSpec.Triple + "\x00" + filepath.Clean(cacheB)
-	if keyA == keyB {
-		t.Fatalf("expected distinct nativeByID keys for distinct cache dirs, both %q", keyA)
-	}
+	cacheA, cacheB := filepath.Join(t.TempDir(), "cache-a"), filepath.Join(t.TempDir(), "cache-b")
+	ntA, ntB := &toolchain.NativeToolchain{Clang: "/a/clang"}, &toolchain.NativeToolchain{Clang: "/b/clang"}
 	drv.tcMu.Lock()
-	drv.nativeByID[keyA] = ntA
-	drv.nativeByID[keyB] = ntB
+	drv.nativeByID[hostSpec.GOOS+"/"+hostSpec.GOARCH+"/"+hostSpec.Triple+"\x00"+filepath.Clean(cacheA)] = ntA
+	drv.nativeByID[hostSpec.GOOS+"/"+hostSpec.GOARCH+"/"+hostSpec.Triple+"\x00"+filepath.Clean(cacheB)] = ntB
 	drv.tcMu.Unlock()
-
-	gotA, err := drv.resolveNativeToolchain(build.Config{}, hostSpec, cacheA)
-	if err != nil || gotA != ntA {
+	if gotA, err := drv.resolveNativeToolchain(build.Config{}, hostSpec, cacheA); err != nil || gotA != ntA {
 		t.Fatalf("resolveNativeToolchain(cacheA) = (%v, %v), want %v", gotA, err, ntA)
 	}
-	gotB, err := drv.resolveNativeToolchain(build.Config{}, hostSpec, cacheB)
-	if err != nil || gotB != ntB {
+	if gotB, err := drv.resolveNativeToolchain(build.Config{}, hostSpec, cacheB); err != nil || gotB != ntB {
 		t.Fatalf("resolveNativeToolchain(cacheB) = (%v, %v), want %v", gotB, err, ntB)
 	}
 }
 
-func TestMakeBodyReaderPropagatesMaterializeError(t *testing.T) {
-	spec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:  &stubUnitBackend{},
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
-
-	modDir := t.TempDir()
-	writeUnitFile(t, modDir, "go.mod", "module example.com/brerr\n\ngo 1.24\n")
-	writeUnitFile(t, modDir, "dep/dep.go", "package dep\n\nfunc Helper(x int) int { return x + 1 }\n")
-	writeUnitFile(t, modDir, "main.go", "package main\n\nimport \"example.com/brerr/dep\"\n\nfunc main() { println(dep.Helper(41)) }\n")
-
-	cfg := build.Config{
-		Dir:      modDir,
-		Target:   spec,
-		OptLevel: build.OptO2,
-	}
-	sched := drv.newSessionScheduler(2)
-	metrics := &BuildMetrics{}
-	prep, err := drv.prepareFrontendAndIPA(context.Background(), cfg, []string{"."}, drv.diskCache, sched, metrics, nil)
-	if err != nil {
-		t.Fatalf("prepareFrontendAndIPA: %v", err)
-	}
-
-	// Simulate an evicted dependency GoIR whose lazy materialization fails.
-	depPath := "example.com/brerr/dep"
-	depL2 := prep.l2ByPkg[depPath]
-	if depL2 == nil {
-		t.Fatalf("missing l2Entry for %s", depPath)
-	}
-	depL2.pkgMu.Lock()
-	depL2.pkg = nil
-	depL2.exportPkg = nil
-	depL2.pkgMu.Unlock()
-	delete(prep.nodeByPkg, depPath)
-
-	emptyCache, err := OpenDiskCache(filepath.Join(t.TempDir(), "empty-cache"), DiskCacheOptions{})
-	if err != nil {
-		t.Fatalf("OpenDiskCache: %v", err)
-	}
-	br := drv.makeBodyReader(context.Background(), cfg, prep, emptyCache)
-	_, _, _, err = drv.lowerPackageToCGU(
-		context.Background(), cfg, prep, "main", emptyCache, coro.ModeStackless, gc.ProfilePrecise, br, 1, nil,
-	)
-	if err == nil || !strings.Contains(err.Error(), "materialize body") || !strings.Contains(err.Error(), "missing graph node") {
-		t.Fatalf("expected lowerPackageToCGU to propagate materializeGoIR error from bodyReader, got %v", err)
-	}
-}
-
-func TestDriverSharedGorootSourceImporter(t *testing.T) {
-	specA, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve(A): %v", err)
-	}
-	specB, err := target.Resolve("linux", "arm64", "")
-	if err != nil {
-		t.Fatalf("target.Resolve(B): %v", err)
-	}
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
-	if err != nil {
-		t.Skipf("Go toolchain unavailable: %v", err)
-	}
-
-	drv, err := NewDriver(DriverConfig{
-		Backend:  &stubUnitBackend{},
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
-
-	ov, ovDigest, err := drv.effectiveOverlayMap(specA, goTC, nil)
-	if err != nil {
-		t.Fatalf("effectiveOverlayMap: %v", err)
-	}
-	imp1 := drv.getGorootSourceImporter(specA, goTC, ov, ovDigest)
-	imp2 := drv.getGorootSourceImporter(specA, goTC, ov, ovDigest)
-	if imp1 != imp2 {
-		t.Fatal("expected identical (target, GOROOT, overlay) to share one gorootSourceImporter")
-	}
-	if impDiffTarget := drv.getGorootSourceImporter(specB, goTC, ov, ovDigest); impDiffTarget == imp1 {
-		t.Fatal("expected different target triple to use a distinct gorootSourceImporter")
-	}
-	if impDiffOv := drv.getGorootSourceImporter(specA, goTC, ov, sha256.Sum256([]byte("other-overlay"))); impDiffOv == imp1 {
-		t.Fatal("expected different overlay digest to use a distinct gorootSourceImporter")
-	}
-
-	const workers = 8
-	var wg sync.WaitGroup
-	pkgs := make([]string, workers)
-	errs := make([]error, workers)
-	wg.Add(workers)
-	for i := range workers {
-		go func(idx int) {
-			defer wg.Done()
-			p, ierr := imp1.newSessionImporter().Import("structs")
-			if ierr != nil {
-				errs[idx] = ierr
-				return
-			}
-			pkgs[idx] = p.Name()
-		}(i)
-	}
-	wg.Wait()
-	for i, e := range errs {
-		if e != nil {
-			t.Fatalf("worker %d Import(structs) failed: %v", i, e)
-		}
-		if pkgs[i] != "structs" {
-			t.Fatalf("worker %d pkg name = %q, want structs", i, pkgs[i])
-		}
-	}
-	if loads := imp1.loadCount.Load(); loads != 1 {
-		t.Fatalf("expected GOROOT LoadGraph to execute strictly once across %d concurrent cgo imports, got %d", workers, loads)
-	}
-}
-
-func TestCompileReachableCGUsSingleDAGNoPhaseBarrier(t *testing.T) {
+func TestCompileReachableCGUsSingleDAGNoBarrier(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)

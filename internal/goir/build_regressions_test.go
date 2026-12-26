@@ -348,12 +348,17 @@ func RangeMap(m map[int]int) int {
 		}
 	}
 
-	// 3. Range-over-func defer guard, go1.21 vs go1.24 loopvar gating, packed select alloc,
+	// 3. Range-over-func defer lowering, go1.21 vs go1.24 loopvar gating, packed select alloc,
 	//    and summary IsDecl / rtPublishLeafFrame. (//go:embed coverage lives in build_embed_test.go.)
-	if _, err := buildRegressionPkg(t, spec64, "example.com/rdefer", "go1.24",
-		"package rdefer\nfunc c(int){}\nfunc Bad(seq func(func(int) bool)) { for v := range seq { defer c(v) } }\n", nil); err == nil || !strings.Contains(err.Error(), "defer inside range-over-func") {
-		t.Fatalf("expected error for defer inside range-over-func, got %v", err)
+	rdeferPkg, err := buildRegressionPkg(t, spec64, "example.com/rdefer", "go1.24",
+		"package rdefer\nfunc c(int){}\nfunc Bad(seq func(func(int) bool)) { for v := range seq { defer c(v) } }\n", nil)
+	if err != nil {
+		t.Fatalf("defer inside range-over-func should succeed via $deferChain, got %v", err)
 	}
+	if !rdeferPkg.Func("example.com/rdefer.$deferChain").Valid() {
+		t.Fatalf("expected $deferChain helper for defer inside range-over-func")
+	}
+	verifyLowerClean(t, rdeferPkg, nil)
 	loopSrc := "package lv\nfunc ForClosure(n int) []func() int { var fns []func() int; for i := 0; i < n; i++ { fns = append(fns, func() int { return i }) }; return fns }\n"
 	pkg21, err := buildRegressionPkg(t, spec64, "example.com/lv21", "go1.21", loopSrc, nil)
 	if err != nil || hasOpInLoop(pkg21.Func("example.com/lv21.ForClosure"), goir.OpHeapAlloc) {

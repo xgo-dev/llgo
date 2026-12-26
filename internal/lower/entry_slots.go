@@ -195,8 +195,8 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				fl.deferByGoIRVal[v.ID()] = idx
 			case goir.OpAlloc:
 				allocT := fl.allocElemType(v)
-				if allocT.Size() <= maxStackSlotBytes {
-					slot := allocSlot(max(allocT.Size(), 1), fmt.Sprintf("local_%d", v.ID()))
+				if allocT.Size() > 0 && allocT.Size() <= maxStackSlotBytes {
+					slot := allocSlot(allocT.Size(), fmt.Sprintf("local_%d", v.ID()))
 					fl.preAllocSlot[v.ID()] = slot
 					if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
 						fl.registerStackRange(slot, 0, allocT)
@@ -419,17 +419,21 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	if fl.hasDefer {
 		fl.deferMask = allocSlot(8, "defer_mask")
 		fl.ehSlot = allocSlot(64, "eh_slot")
-		for i := range fl.defers {
-			for ai, at := range fl.defers[i].argTypes {
-				if at.Size() > maxStackSlotBytes {
-					slot := allocSlot(fl.tl.addrSize, fmt.Sprintf("defer_%d_arg%d_ptr", i, ai))
+		if fl.useDynamicDefer() {
+			fl.registerRawStackRange(fl.deferMask, 0, fl.pl.internSinglePtrRTTI())
+		} else {
+			for i := range fl.defers {
+				for ai, at := range fl.defers[i].argTypes {
+					if at.Size() > maxStackSlotBytes {
+						slot := allocSlot(fl.tl.addrSize, fmt.Sprintf("defer_%d_arg%d_ptr", i, ai))
+						fl.defers[i].argSlots[ai] = slot
+						fl.registerRawStackRange(slot, 0, fl.pl.internSinglePtrRTTI())
+						continue
+					}
+					slot := allocSlot(max(at.Size(), 1), fmt.Sprintf("defer_%d_arg%d", i, ai))
 					fl.defers[i].argSlots[ai] = slot
-					fl.registerRawStackRange(slot, 0, fl.pl.internSinglePtrRTTI())
-					continue
+					fl.registerStackRange(slot, 0, at)
 				}
-				slot := allocSlot(max(at.Size(), 1), fmt.Sprintf("defer_%d_arg%d", i, ai))
-				fl.defers[i].argSlots[ai] = slot
-				fl.registerStackRange(slot, 0, at)
 			}
 		}
 	}

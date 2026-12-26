@@ -71,6 +71,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			}
 			fTID := fl.b.types.lower(fGoT)
 			val := fl.lowerExprAs(valExpr, fGoT)
+			if len(path) == 1 && u.Field(path[0]).Name() == "_" {
+				continue
+			}
 			inits = append(inits, fieldInit{path: path, tid: fTID, val: val, pos: elt.Pos()})
 		}
 		var ptr int

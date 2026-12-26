@@ -73,7 +73,7 @@ func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
 //go:linkname syncSemrelease sync.runtime_Semrelease
 func syncSemrelease(s *uint32, handoff bool, skipframes int) {
 	_ = skipframes
-	rtSemaRelease(s, handoff)
+	rtSynctestSemaRelease(s, handoff)
 }
 
 //go:linkname syncCanSpin sync.runtime_canSpin
@@ -92,13 +92,13 @@ func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
 
 //go:linkname syncNotifyListWait sync.runtime_notifyListWait
 //go:nosplit
-func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtNotifyWait(l, t) }
+func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtSynctestNotifyWait(l, t) }
 
 //go:linkname syncNotifyListNotifyAll sync.runtime_notifyListNotifyAll
-func syncNotifyListNotifyAll(l unsafe.Pointer) { rtNotifyAll(l) }
+func syncNotifyListNotifyAll(l unsafe.Pointer) { rtSynctestNotifyAll(l) }
 
 //go:linkname syncNotifyListNotifyOne sync.runtime_notifyListNotifyOne
-func syncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
+func syncNotifyListNotifyOne(l unsafe.Pointer) { rtSynctestNotifyOne(l) }
 
 //go:linkname syncNotifyListCheck sync.runtime_notifyListCheck
 func syncNotifyListCheck(sz uintptr) { _ = sz }
@@ -128,10 +128,18 @@ func syncRegisterPoolCleanup(f func()) {
 // --- time & internal/poll ---
 
 //go:linkname timeNow time.now
-func timeNow() (sec int64, nsec int32, mono int64) { return timeRuntimeNow() }
+func timeNow() (sec int64, nsec int32, mono int64) {
+	w := osWalltimeNs()
+	sec = w / 1_000_000_000
+	nsec = int32(w - sec*1_000_000_000)
+	return sec, nsec, osNanotime()
+}
 
 //go:linkname timeRuntimeNow time.runtimeNow
 func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
+	if sec, nsec, mono, ok := rtSynctestTimeNow(); ok {
+		return sec, nsec, mono
+	}
 	w := osWalltimeNs()
 	sec = w / 1_000_000_000
 	nsec = int32(w - sec*1_000_000_000)
@@ -139,26 +147,32 @@ func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
 }
 
 //go:linkname timeRuntimeNano time.runtimeNano
-func timeRuntimeNano() int64 { return osNanotime() }
+func timeRuntimeNano() int64 {
+	if ns, ok := rtSynctestTimeNano(); ok {
+		return ns
+	}
+	return osNanotime()
+}
 
 //go:linkname timeRuntimeIsBubbled time.runtimeIsBubbled
-func timeRuntimeIsBubbled() bool { return false }
+func timeRuntimeIsBubbled() bool { return rtSynctestIsInBubble() }
 
 //go:linkname timeSleep time.Sleep
 //go:nosplit
-func timeSleep(ns int64) { rtSleepNs(ns) }
+func timeSleep(ns int64) { rtSynctestSleepNs(ns) }
 
 //go:linkname timeNewTimer time.newTimer
 func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	_ = cp
-	return rtTimerNewWithFunc(when, period, f, arg, 0)
+	return rtSynctestNewTimer(when, period, f, arg, cp)
 }
 
 //go:linkname timeStopTimer time.stopTimer
-func timeStopTimer(p unsafe.Pointer) bool { return rtTimerStop(p) }
+func timeStopTimer(p unsafe.Pointer) bool { return rtSynctestStopTimer(p) }
 
 //go:linkname timeResetTimer time.resetTimer
-func timeResetTimer(p unsafe.Pointer, when, period int64) bool { return rtTimerReset(p, when, period) }
+func timeResetTimer(p unsafe.Pointer, when, period int64) bool {
+	return rtSynctestResetTimer(p, when, period)
+}
 
 //go:linkname pollSemacquire internal/poll.runtime_Semacquire
 //go:nosplit
@@ -586,10 +600,11 @@ func subtleSetDITEnabled() bool { return false }
 func subtleSetDITDisabled() {}
 
 //go:linkname weakRegister weak.runtime_registerWeakPointer
-func weakRegister(p unsafe.Pointer) unsafe.Pointer { return p }
+func weakRegister(p unsafe.Pointer) unsafe.Pointer { return gcWeakRegister(p) }
 
 //go:linkname weakMakeStrong weak.runtime_makeStrongFromWeak
-func weakMakeStrong(p unsafe.Pointer) unsafe.Pointer { return p }
+//go:nosplit
+func weakMakeStrong(p unsafe.Pointer) unsafe.Pointer { return gcWeakMakeStrong(p) }
 
 //go:linkname uniqueBlockCleanup unique.runtime_blockUntilEmptyCleanupQueue
 func uniqueBlockCleanup(timeout int64) bool { _ = timeout; return true }
@@ -599,41 +614,47 @@ func syncTestBlockCleanup(timeout int64) bool { _ = timeout; return true }
 
 //go:linkname synctestRun internal/synctest.Run
 func synctestRun(f func()) {
+	if rtSynctestCurBubble() != nil {
+		gopanic(plainError("synctest.Run called from within a bubble"))
+	}
+	b := rtSynctestStartBubble()
+	defer rtSynctestFinishBubble(b)
 	if f != nil {
 		f()
 	}
+	rtSynctestWaitExit(b)
 }
 
 //go:linkname synctestWait internal/synctest.Wait
-func synctestWait() {}
+//go:nosplit
+func synctestWait() { rtSynctestWait() }
 
 //go:linkname synctestIsInBubble internal/synctest.IsInBubble
-func synctestIsInBubble() bool { return false }
+func synctestIsInBubble() bool { return rtSynctestIsInBubble() }
 
 //go:linkname synctestAssociate internal/synctest.associate
 func synctestAssociate(p unsafe.Pointer) int {
-	_ = p
-	return 0
+	return rtSynctestAssociate(p)
 }
 
 //go:linkname synctestDisassociate internal/synctest.disassociate
-func synctestDisassociate(p unsafe.Pointer) { _ = p }
+func synctestDisassociate(p unsafe.Pointer) { rtSynctestDisassociate(p) }
 
 //go:linkname synctestIsAssociated internal/synctest.isAssociated
 func synctestIsAssociated(p unsafe.Pointer) bool {
-	_ = p
-	return false
+	return rtSynctestIsAssociated(p)
 }
 
 //go:linkname synctestAcquire internal/synctest.acquire
-func synctestAcquire() any { return nil }
+func synctestAcquire() any { return rtSynctestAcquire() }
 
 //go:linkname synctestRelease internal/synctest.release
-func synctestRelease(v any) { _ = v }
+func synctestRelease(v any) { rtSynctestRelease(v) }
 
 //go:linkname synctestInBubble internal/synctest.inBubble
 func synctestInBubble(bubble any, f func()) {
-	_ = bubble
+	b := rtSynctestEnterExisting(bubble)
+	defer rtSynctestLeaveExisting(b)
 	if f != nil {
 		f()
 	}

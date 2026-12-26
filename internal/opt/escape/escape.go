@@ -1,4 +1,4 @@
-// Package escape implements Stage 4.3 single-pass post-inline escape analysis
+// Package escape implements single-pass post-inline escape analysis
 // over a mutable working GoIR package, promoting non-escaping allocations to
 // stack, Per-G dstack, stack-allocated SwissMaps, or zero-copy read-only views
 // (mirroring cmd/compile/internal/escape).
@@ -24,13 +24,13 @@ const (
 	MaxStackMapDirectElemBytes int64 = 128      // Match abi.MapMaxKeyBytes / abi.MapMaxElemBytes direct-slot threshold
 )
 
-// Options configures escape analysis diagnostics (-m / -m=2), Stage 4
+// Options configures escape analysis diagnostics (-m / -m=2), optimizer
 // synthesized-function facts overlay, and cache reuse.
 type Options struct {
 	Cache      *ssa.Cache
 	Debug      int                      // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
 	DiagWriter io.Writer                // Optional destination for -m diagnostics
-	SpecFacts  map[string]ipa.FuncFacts // Optional Stage 4 overlay for devirtualize $spec.* clones
+	SpecFacts  map[string]ipa.FuncFacts // Optional optimizer overlay for devirtualize $spec.* clones
 }
 
 func lookupFuncFacts(pkg *goir.Package, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts, sym string) ipa.FuncFacts {
@@ -62,7 +62,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if !fn.IsDefined() {
 			continue
 		}
-		edits := analyzeFunc(pkg, fn, facts, opts)
+		edits, splitPlans := analyzeFunc(pkg, fn, facts, opts, true)
+		if len(splitPlans) > 0 {
+			rebuildWithSplitAllocs(pkg, fn, splitPlans)
+			fn = pkg.FuncAt(fi)
+			edits, _ = analyzeFunc(pkg, fn, facts, opts, false)
+		}
 		if len(edits) == 0 {
 			continue
 		}
@@ -81,10 +86,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	return nil
 }
 
-func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) []valueEdit {
+func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, allowSplit bool) ([]valueEdit, []allocSplitPlan) {
 	// O(1) feature fast-skip: functions without any allocation/convert site skip DomTree/Loops zero-clone.
 	if !fn.HasFeature(goir.FeatHasAllocSite) {
-		return nil
+		return nil, nil
 	}
 
 	dt := fn.DomTree()
@@ -101,7 +106,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 	if len(allocSites) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	nVals := fn.NumValues()
@@ -378,10 +383,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if calleeSym == "internal/abi.NoEscape" {
 					continue
 				}
-				if callee := pkg.Func(calleeSym); callee.Valid() && callee.HasUintptrEscapes() {
+				callee := pkg.Func(calleeSym)
+				if callee.Valid() && callee.HasUintptrEscapes() {
 					for ai := range v.NumArgs() {
 						escapes[v.ArgID(ai)] = true
 						mutated[v.ArgID(ai)] = true
+					}
+					continue
+				}
+				if isNoEscapeCall(callee, v) {
+					es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
+					for ai := range v.NumArgs() {
+						if !es.ParamReadOnly(ai) {
+							mutated[v.ArgID(ai)] = true
+						}
 					}
 					continue
 				}
@@ -518,8 +533,25 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	propagateBackward(escapes, flowsFrom)
 	propagateBackward(mutated, flowsFrom)
 
+	// Pass 3.5: If any entry-block OpAlloc was forced to escape (e.g. because
+	// its address is only taken in a cold or post-suspend branch), split its
+	// unaliased prefix to SSA values and materialize local slots only at the
+	// dominating cold/post-suspend sites, then re-analyze once.
+	if allowSplit {
+		if splitPlans := planColdEntryAllocSplits(pkg, fn, dt, blockLoops, allocSites, escapes, facts, opts); len(splitPlans) > 0 {
+			return nil, splitPlans
+		}
+	}
+
 	// Pass 4: Assign final placement, stack caps, and allocation flags.
-	return assignAllocPlacement(pkg, fn, dt, facts, allocSites, escapes, mutated, noStackBuf, opts)
+	return assignAllocPlacement(pkg, fn, dt, facts, allocSites, escapes, mutated, noStackBuf, opts), nil
+}
+
+func isNoEscapeCall(callee goir.Func, callVal goir.Value) bool {
+	if callVal.HasFlag(goir.FlagNoEscape) {
+		return true
+	}
+	return callee.Valid() && callee.Policy()&goir.PolicyNoEscape != 0
 }
 
 // resolveStoreRoots finds root base value(s) behind an address derivation chain

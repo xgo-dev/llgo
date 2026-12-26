@@ -307,6 +307,9 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 		}
 		ch.buf = rtAllocZeroed(esz * uintptr(size))
 	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnMakeChan(unsafe.Pointer(ch))
+	}
 	return unsafe.Pointer(ch)
 }
 
@@ -408,9 +411,7 @@ func chansendFinish(closed bool, wakeG *g) bool {
 		rtPanicSendClosed()
 		return false
 	}
-	if wakeG != nil {
-		goready(wakeG)
-	}
+	rtSynctestWakeAndReady(wakeG)
 	return true
 }
 
@@ -419,9 +420,11 @@ func chansendFinish(closed bool, wakeG *g) bool {
 func chanParkNil(reason uint8) {
 	if rtCanSuspend() {
 		gopark(reason)
+		rtSynctestChanBlock(nil, rtCurrentG(), nil)
 		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtLeafChanNilResumePC)
 		return
 	}
+	rtSynctestChanBlock(nil, rtCurrentG(), nil)
 	rtBlockForeverDeadlock()
 }
 
@@ -475,10 +478,12 @@ func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 	if canSusp {
 		goparkOnG(gp, waitReasonChanSend)
 		ch.lock.unlock()
+		rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
 		rtPublishLeafFrame(frameRaw, rtLeafChanSendResumePC)
 		return false
 	}
 	ch.lock.unlock()
+	rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
 	return chanMainWaitSend(sg)
 }
 
@@ -503,6 +508,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		}
 		return false
 	}
+	rtSynctestCheckChan(chRaw)
 	ch := (*rtChan)(chRaw)
 	ch.lock.lock()
 	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
@@ -525,12 +531,14 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			}
 			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, ch.elemSize, true, false, waitReasonChanSend)
 			ch.lock.unlock()
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanSendResumePC)
 			return false
 		}
 		sg := initInlineSudog(gp, ch, val, true)
 		ch.sendq.enqueue(sg)
 		ch.lock.unlock()
+		rtSynctestChanBlock(chRaw, gp, &sg.completed)
 		return chanMainWaitSend(sg)
 	}
 	ch.lock.unlock()
@@ -539,9 +547,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 
 //go:nosplit
 func chanrecvFinish(ok bool, wakeG *g) bool {
-	if wakeG != nil {
-		goready(wakeG)
-	}
+	rtSynctestWakeAndReady(wakeG)
 	return ok
 }
 
@@ -580,6 +586,7 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 	if canSusp {
 		goparkOnG(gp, waitReasonChanRecv)
 		ch.lock.unlock()
+		rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
 		pc := rtLeafChanRecvResumePC
 		if isGo {
 			pc = rtLeafChanRecvGoResumePC
@@ -588,6 +595,7 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 		return false, false
 	}
 	ch.lock.unlock()
+	rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
 	return true, chanMainWaitRecv(sg, dst, ch.elemSize, isGo)
 }
 
@@ -599,6 +607,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		}
 		return false, false
 	}
+	rtSynctestCheckChan(chRaw)
 	ch := (*rtChan)(chRaw)
 	ch.lock.lock()
 	if sel, ok, wakeG := chanrecvTryLocked(ch, val); sel {
@@ -614,12 +623,14 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		if canSusp {
 			frameRaw := chanParkInlineSuspend(gp, ch, val, 0, false, false, waitReasonChanRecv)
 			ch.lock.unlock()
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
 			return false, false
 		}
 		sg := initInlineSudog(gp, ch, val, false)
 		ch.recvq.enqueue(sg)
 		ch.lock.unlock()
+		rtSynctestChanBlock(chRaw, gp, &sg.completed)
 		return true, chanMainWaitRecv(sg, val, 0, false)
 	}
 	ch.lock.unlock()
@@ -632,6 +643,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		chanParkNil(waitReasonChanRecv)
 		return false
 	}
+	rtSynctestCheckChan(chRaw)
 	ch := (*rtChan)(chRaw)
 	ch.lock.lock()
 	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
@@ -647,12 +659,14 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 			}
 			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, ch.elemSize, false, hasOk, waitReasonChanRecv)
 			ch.lock.unlock()
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
 			return false
 		}
 		sg := initInlineSudog(gp, ch, dst, false)
 		ch.recvq.enqueue(sg)
 		ch.lock.unlock()
+		rtSynctestChanBlock(chRaw, gp, &sg.completed)
 		return chanMainWaitRecv(sg, dst, ch.elemSize, true)
 	}
 	ch.lock.unlock()
@@ -679,6 +693,7 @@ func closechan(chRaw unsafe.Pointer) {
 		rtPanicCloseNil()
 		return
 	}
+	rtSynctestCheckChan(chRaw)
 	ch := (*rtChan)(chRaw)
 	ch.lock.lock()
 	if ch.closed {
@@ -705,13 +720,13 @@ func closechan(chRaw unsafe.Pointer) {
 	}
 	ch.lock.unlock()
 	for i := 0; i < nWake; i++ {
-		goready(wakeBatch[i])
+		rtSynctestWakeAndReady(wakeBatch[i])
 	}
 	for extraWake != nil {
 		gp := extraWake
 		extraWake = gp.schedNext
 		gp.schedNext = nil
-		goready(gp)
+		rtSynctestWakeAndReady(gp)
 	}
 }
 
