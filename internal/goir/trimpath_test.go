@@ -20,6 +20,8 @@ func TestApplyTrimPathAndVarBuiltinHelpers(t *testing.T) {
 		{"/a/b", "/a/b", ""},
 		{"/other/main.go", "/a/b=>mod/pkg", "/other/main.go"},
 		{`C:\src\app\main.go`, `C:\src\app=>example.com/app`, "example.com/app/main.go"},
+		{`C:\src\app\main.go`, "", "C:/src/app/main.go"},
+		{`C:\abs\other.xgo`, `C:\src\app=>example.com/app`, "C:/abs/other.xgo"},
 	}
 	for _, tc := range cases {
 		if got := applyTrimPath(tc.file, tc.trim); got != tc.want {

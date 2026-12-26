@@ -170,13 +170,17 @@ func (e *staticInitEncoder) encodeVarBuiltin(op directive.BuiltinOp, pos token.P
 	return nil, nil, false
 }
 
-// applyTrimPath rewrites file using Go-style semicolon-separated trimpath
-// rules ("prefix=>replacement" or "prefix").
+// applyTrimPath normalizes path separators to forward slashes (matching Go's
+// recorded source filenames) and rewrites file using Go-style semicolon-
+// separated trimpath rules ("prefix=>replacement" or "prefix").
 func applyTrimPath(file, trimpath string) string {
-	if file == "" || trimpath == "" {
-		return file
+	if file == "" {
+		return ""
 	}
 	cleanFile := stdpath.Clean(strings.ReplaceAll(file, "\\", "/"))
+	if trimpath == "" {
+		return cleanFile
+	}
 	for _, rule := range strings.Split(trimpath, ";") {
 		rule = strings.TrimSpace(rule)
 		if rule == "" {
@@ -204,5 +208,5 @@ func applyTrimPath(file, trimpath string) string {
 			return rest
 		}
 	}
-	return file
+	return cleanFile
 }
