@@ -320,7 +320,7 @@ jobs:
                 "`tgo func() {"
                 "`t`tdone <- cAbs(-42)"
                 "`t}()"
-                '`tprintln("llgo-release-ok:", <-done)'
+                "`tprintln(`"llgo-release-ok:`", <-done)"
                 "}"
               ) | Set-Content -Encoding utf8 -LiteralPath (Join-Path $work "main.go")
 
