@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-var statIndexMagic = [8]byte{'L', 'L', 'G', 'S', 'I', '0', '0', 1}
+var statIndexMagic = [8]byte{'L', 'L', 'G', 'S', 'I', '0', '0', 2}
 
 const maxPersistedStatEntries = 32768
 
@@ -53,6 +53,7 @@ type statEntry struct {
 //     the racy tick margin.
 type StatIndex struct {
 	mu         sync.Mutex
+	saveMu     sync.Mutex
 	tickMargin time.Duration
 	now        func() time.Time
 	statMeta   func(path string) (fileMeta, error)
@@ -148,6 +149,7 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 		if err != nil {
 			return [32]byte{}, false, err
 		}
+		nowNS = s.now().UnixNano()
 	}
 
 	sum, err := hashFileSHA256(clean)
@@ -162,8 +164,9 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 	recordNS := s.now().UnixNano()
 
 	coarseCtime := postMeta.hasCtime && postMeta.ctimeNS%int64(time.Second) == 0
-	settledSameContent := ok && prev.meta == postMeta && prev.digest == sum && postMeta == meta && !isRacy(postMeta, recordNS)
-	smudged := postMeta != meta || isRacy(postMeta, recordNS) || (coarseCtime && !settledSameContent)
+	racyObs := isRacy(meta, nowNS) || isRacy(postMeta, recordNS)
+	settledSameContent := ok && prev.meta == postMeta && prev.digest == sum && postMeta == meta && !racyObs
+	smudged := postMeta != meta || racyObs || (coarseCtime && !settledSameContent)
 
 	markDirty := false
 	s.mu.Lock()
@@ -177,6 +180,16 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 		}
 		s.gen[clean]++
 		if (!smudged && postMeta.hasCtime) || wasSettled {
+			markDirty = true
+		}
+	} else if curPrev, curOK := s.entries[clean]; curOK && !curPrev.smudged && curPrev.meta == postMeta && curPrev.digest != sum {
+		// Another concurrent Digest settled a conflicting digest for the exact
+		// same fileMeta (e.g. a same-tick rewrite spanned overlapping reads).
+		// Force the entry back to smudged so it cannot serve hits or persist.
+		curPrev.smudged = true
+		s.entries[clean] = curPrev
+		s.gen[clean]++
+		if curPrev.meta.hasCtime {
 			markDirty = true
 		}
 	}
@@ -242,13 +255,24 @@ func (s *StatIndex) LoadFile(path string) error {
 		}
 	}
 
+	rejected := false
 	s.mu.Lock()
 	for k, v := range loaded {
-		if _, exists := s.entries[k]; !exists && s.gen[k] == 0 {
-			s.entries[k] = v
+		cur, exists := s.entries[k]
+		if !exists {
+			if s.gen[k] == 0 {
+				s.entries[k] = v
+			} else {
+				rejected = true
+			}
+		} else if cur.smudged || cur.meta != v.meta || cur.digest != v.digest {
+			rejected = true
 		}
 	}
 	s.mu.Unlock()
+	if rejected {
+		s.dirty.Store(true)
+	}
 	return nil
 }
 
@@ -256,7 +280,12 @@ func (s *StatIndex) LoadFile(path string) error {
 // entries have changed since the last SaveFile call. Smudged or ctime-less
 // entries are never persisted.
 func (s *StatIndex) SaveFile(path string) error {
-	if s == nil || path == "" || !s.dirty.Swap(false) {
+	if s == nil || path == "" {
+		return nil
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if !s.dirty.Swap(false) {
 		return nil
 	}
 	type item struct {
