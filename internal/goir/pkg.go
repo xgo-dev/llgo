@@ -549,7 +549,8 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 
 // Derive freezes p and returns a new mutable output Package for Stage 4/5
 // transformations retaining unmodified functions zero-clone alongside isolated
-// copies of p's type, symbol, function-index, global, embed, and summary tables.
+// copies of p's type, symbol, function-index, global, embed, pkgNames, and
+// summary tables.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}

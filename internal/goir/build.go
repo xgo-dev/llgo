@@ -125,10 +125,10 @@ func BuildPackage(
 		}
 	}
 	b.importedPkgs = collectImportedPackages(b.rawPkg)
+	// Seed declared Go package names for this package and its direct imports so
+	// downstream RTTI formatting preserves package declarations that differ from
+	// their import-path basename.
 	b.recordGoPkgName(b.rawPkg)
-	if b.rawPkg != nil && pkgPath != "" && b.rawPkg.Name() != "" {
-		b.pkg.SetPkgName(pkgPath, b.rawPkg.Name())
-	}
 	for _, imp := range b.rawPkg.Imports() {
 		b.recordGoPkgName(imp)
 	}

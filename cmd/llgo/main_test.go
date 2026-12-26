@@ -146,6 +146,22 @@ func TestCLIHelpTopicsAndEdgeCases(t *testing.T) {
 		}
 	}
 
+	// Every command registered in cliCommands must have a non-nil runner and
+	// working `llgo help <name>` output containing its usage line.
+	for _, c := range cliCommands {
+		if c.run == nil {
+			t.Fatalf("cliCommands[%q] has nil run handler", c.name)
+		}
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"help", c.name}, nil, &out, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("llgo help %s exited %d stderr=%q, want 0 and empty stderr", c.name, code, errBuf.String())
+		}
+		wantUsage := "usage: " + c.usage
+		if !strings.Contains(out.String(), wantUsage) {
+			t.Fatalf("llgo help %s stdout missing %q:\n%s", c.name, wantUsage, out.String())
+		}
+	}
+
 	errCases := []struct {
 		args    []string
 		wantErr string

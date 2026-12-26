@@ -1,6 +1,9 @@
 package goir
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type typeBucketKey struct {
 	kind TypeKind
@@ -11,12 +14,11 @@ type typeBucketKey struct {
 // and caches unnamed basic/pointer lookups so cross-package passes (Stage 4
 // devirtualize, inline) map foreign types in amortized O(1) without O(N) scans.
 type TypeMapper struct {
-	pkg        *Package
-	indexed    int
-	buckets    map[typeBucketKey][]TypeID
-	basic      map[TypeKind]TypeID
-	ptrOf      map[TypeID]TypeID
-	mergedPkgs map[*Package]bool
+	pkg     *Package
+	indexed int
+	buckets map[typeBucketKey][]TypeID
+	basic   map[TypeKind]TypeID
+	ptrOf   map[TypeID]TypeID
 }
 
 // NewTypeMapper creates a TypeMapper bound to pkg.
@@ -166,24 +168,99 @@ func (m *TypeMapper) canMapRec(want Type, visiting map[TypeID]bool) bool {
 
 // MapType resolves or constructs want inside pkg. When crossPkg is false, it
 // returns want.ID() unchanged. Optional memo caches source->target mappings.
+//
+// Side effect: when crossPkg is true and pkg is mutable, MapType also copies
+// declared package names (pkgNames) from want's source package for the package
+// paths actually referenced by want (and its component types) so RTTI formatting
+// in pkg preserves declared package names without copying unrelated transitive
+// package entries. When pkg is frozen, that metadata copy is silently skipped
+// and downstream formatters fall back to path-derived qualifiers.
 func (m *TypeMapper) MapType(want Type, crossPkg bool, memo map[TypeID]TypeID) (TypeID, error) {
 	return m.mapTypeRec(want, crossPkg, memo, nil)
 }
 
-func (m *TypeMapper) mergePkgNames(src *Package) {
+// copyTypePkgNames copies declared package names from src into m.pkg only for
+// package paths actually referenced by want (its canonical name, generic type
+// arguments, unexported field/method package paths, and component types).
+// Silently skipped when m.pkg is frozen.
+func (m *TypeMapper) copyTypePkgNames(src *Package, want Type) {
 	if src == nil || src == m.pkg || len(src.pkgNames) == 0 || m.pkg.IsFrozen() {
 		return
 	}
-	if m.mergedPkgs[src] {
+	m.copyTypePkgNamesRec(src, want, nil)
+}
+
+func (m *TypeMapper) copyTypePkgNamesRec(src *Package, t Type, seen map[TypeID]bool) {
+	if !t.Valid() || t.pkg != src {
 		return
 	}
-	if m.mergedPkgs == nil {
-		m.mergedPkgs = make(map[*Package]bool, 4)
+	if seen[t.ID()] {
+		return
 	}
-	m.mergedPkgs[src] = true
-	for path, name := range src.pkgNames {
-		if _, exists := m.pkg.pkgNames[path]; !exists {
+	if seen == nil {
+		seen = make(map[TypeID]bool, 4)
+	}
+	seen[t.ID()] = true
+
+	copyPath := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, exists := m.pkg.pkgNames[path]; exists {
+			return
+		}
+		if name, ok := src.pkgNames[path]; ok {
 			m.pkg.SetPkgName(path, name)
+		}
+	}
+
+	if name := t.Name(); name != "" {
+		// Split canonical Go type names on punctuation delimiters so package-level,
+		// function/method-local, and generic [arg1,arg2] declaring paths are all
+		// discovered without copying unrelated entries from src.pkgNames.
+		for _, tok := range strings.FieldsFunc(name, func(r rune) bool {
+			switch r {
+			case '[', ']', ',', '(', ')', '*', '{', '}', ';', ' ', '\t':
+				return true
+			}
+			return false
+		}) {
+			slash := strings.LastIndexByte(tok, '/')
+			start := 0
+			if slash >= 0 {
+				start = slash + 1
+			}
+			for i := start; i < len(tok); i++ {
+				if tok[i] == '.' {
+					copyPath(tok[:i])
+				}
+			}
+		}
+	}
+
+	switch t.Kind() {
+	case TypePointer, TypeSlice, TypeArray, TypeChan:
+		m.copyTypePkgNamesRec(src, t.Elem(), seen)
+	case TypeMap:
+		m.copyTypePkgNamesRec(src, t.Key(), seen)
+		m.copyTypePkgNamesRec(src, t.Elem(), seen)
+	case TypeStruct:
+		for i := range t.NumFields() {
+			copyPath(t.Field(i).PkgPath)
+			m.copyTypePkgNamesRec(src, t.FieldType(i), seen)
+		}
+	case TypeInterface:
+		for i := range t.NumMethods() {
+			md := t.Method(i)
+			copyPath(md.PkgPath)
+			m.copyTypePkgNamesRec(src, src.Type(md.SigID), seen)
+		}
+	case TypeFunc:
+		for i := range t.NumParams() {
+			m.copyTypePkgNamesRec(src, t.Param(i), seen)
+		}
+		for i := range t.NumResults() {
+			m.copyTypePkgNamesRec(src, t.Result(i), seen)
 		}
 	}
 }
@@ -192,7 +269,7 @@ func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID
 	if !crossPkg {
 		return want.ID(), nil
 	}
-	m.mergePkgNames(want.pkg)
+	m.copyTypePkgNames(want.pkg, want)
 	if want.IsMemory() {
 		return m.pkg.MemType(), nil
 	}

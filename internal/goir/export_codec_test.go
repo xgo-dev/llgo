@@ -191,8 +191,9 @@ func Make(v int) Box {
 		}
 	}
 
-	// Cross-package TypeMapper.MapType propagates declared package names from
-	// decoded dependency packages into the destination package.
+	// Cross-package TypeMapper.MapType propagates declared package names for
+	// types actually mapped from decoded dependency packages without copying
+	// unrelated entries from the source package's pkgNames table.
 	dst := goir.NewPackage("example.com/consumer", 8, 8)
 	tm := goir.NewTypeMapper(dst)
 	makeSig := dec.Func("example.com/test/go.Make").Sig()
@@ -202,7 +203,7 @@ func Make(v int) Box {
 	if got, ok := dst.PkgName("example.com/test/go"); !ok || got != "gotest" {
 		t.Fatalf("TypeMapper propagated PkgName = (%q, %v), want (%q, true)", got, ok, "gotest")
 	}
-	if got, ok := dst.PkgName("example.com/weird"); !ok || got != "other" {
-		t.Fatalf("TypeMapper propagated transitive PkgName = (%q, %v), want (%q, true)", got, ok, "other")
+	if got, ok := dst.PkgName("example.com/weird"); ok {
+		t.Fatalf("TypeMapper unexpectedly copied unrelated PkgName(%q) = %q", "example.com/weird", got)
 	}
 }

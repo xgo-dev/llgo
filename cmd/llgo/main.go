@@ -71,86 +71,127 @@ type cliCommand struct {
 	usage      string
 	summary    string
 	long       string
+	run        func(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 	bindFlags  func(*flag.FlagSet)
 	extraFlags string
 }
 
-var cliCommands = []cliCommand{
-	{
-		name:    "build",
-		usage:   "llgo build [flags] [packages]",
-		summary: "compile and link Go packages into a native executable or library",
-		long:    "Compile and link Go packages into a native executable or library.",
-		bindFlags: func(fs *flag.FlagSet) {
-			var fl cliFlags
-			fl.bind(fs)
+var cliCommands []cliCommand
+
+func init() {
+	cliCommands = []cliCommand{
+		{
+			name:    "build",
+			usage:   "llgo build [flags] [packages]",
+			summary: "compile and link Go packages into a native executable or library",
+			long:    "Compile and link Go packages into a native executable or library.",
+			run: func(args []string, _ io.Reader, _, stderr io.Writer) int {
+				return runBuild(args, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl cliFlags
+				fl.bind(fs)
+			},
 		},
-	},
-	{
-		name:    "run",
-		usage:   "llgo run [flags] [package] [arguments...]",
-		summary: "compile and execute a Go program",
-		long:    "Compile and execute a Go program.",
-		bindFlags: func(fs *flag.FlagSet) {
-			var fl cliFlags
-			fl.bindWithOutput(fs, false)
+		{
+			name:    "run",
+			usage:   "llgo run [flags] [package] [arguments...]",
+			summary: "compile and execute a Go program",
+			long:    "Compile and execute a Go program.",
+			run:     runExec,
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl cliFlags
+				fl.bindWithOutput(fs, false)
+			},
 		},
-	},
-	{
-		name:    "test",
-		usage:   "llgo test [flags] [packages] [-args ...]",
-		summary: "compile and run Go package tests",
-		long:    "Compile and run Go package tests.",
-		bindFlags: func(fs *flag.FlagSet) {
-			var fl testCLIFlags
-			fl.bind(fs)
+		{
+			name:    "test",
+			usage:   "llgo test [flags] [packages] [-args ...]",
+			summary: "compile and run Go package tests",
+			long:    "Compile and run Go package tests.",
+			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runTest(args, stdout, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl testCLIFlags
+				fl.bind(fs)
+			},
+			extraFlags: "  -args\n        pass the remainder of the command line to the test binary\n",
 		},
-		extraFlags: "  -args\n        pass the remainder of the command line to the test binary\n",
-	},
-	{
-		name:    "tool",
-		usage:   "llgo tool <tool> [args...]",
-		summary: "run specified llgo tool (e.g. compile)",
-		long:    "Run an LLGo compiler tool (currently supported: compile).",
-	},
-	{
-		name:    "ir",
-		usage:   "llgo ir [flags] [packages]",
-		summary: "emit LLVM textual IR for Go packages",
-		long:    "Emit LLVM textual IR for Go packages.",
-		bindFlags: func(fs *flag.FlagSet) {
-			var fl cliFlags
-			fl.bind(fs)
+		{
+			name:    "tool",
+			usage:   "llgo tool <tool> [args...]",
+			summary: "run specified llgo tool (e.g. compile)",
+			long:    "Run an LLGo compiler tool (currently supported: compile).",
+			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runTool(args, stdout, stderr)
+			},
 		},
-	},
-	{
-		name:    "env",
-		usage:   "llgo env [var ...]",
-		summary: "print LLGo environment configuration",
-		long:    "Print LLGo environment configuration.",
-	},
-	{
-		name:    "clean",
-		usage:   "llgo clean -cache [-cache-dir dir]",
-		summary: "remove cached build artifacts",
-		long:    "Remove cached build artifacts. Pass -cache to remove the build artifact cache; without -cache, clean exits without deleting anything.",
-		bindFlags: func(fs *flag.FlagSet) {
-			var fl cleanFlags
-			bindCleanFlags(fs, &fl)
+		{
+			name:    "ir",
+			usage:   "llgo ir [flags] [packages]",
+			summary: "emit LLVM textual IR for Go packages",
+			long:    "Emit LLVM textual IR for Go packages.",
+			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runIR(args, stdout, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl cliFlags
+				fl.bind(fs)
+			},
 		},
-	},
-	{
-		name:    "version",
-		usage:   "llgo version",
-		summary: "print llgo version and LLVM toolchain info",
-		long:    "Print llgo version and LLVM toolchain info.",
-	},
-	{
-		name:    "help",
-		usage:   "llgo help [command]",
-		summary: "show help for a command",
-		long:    "Show usage information for llgo or a specific subcommand.",
-	},
+		{
+			name:    "env",
+			usage:   "llgo env [var ...]",
+			summary: "print LLGo environment configuration",
+			long:    "Print LLGo environment configuration.",
+			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runEnv(args, stdout, stderr)
+			},
+		},
+		{
+			name:    "clean",
+			usage:   "llgo clean -cache [-cache-dir dir]",
+			summary: "remove cached build artifacts",
+			long:    "Remove cached build artifacts. Pass -cache to remove the build artifact cache; without -cache, clean exits without deleting anything.",
+			run: func(args []string, _ io.Reader, _, stderr io.Writer) int {
+				return runClean(args, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl cleanFlags
+				bindCleanFlags(fs, &fl)
+			},
+		},
+		{
+			name:    "version",
+			usage:   "llgo version",
+			summary: "print llgo version and LLVM toolchain info",
+			long:    "Print llgo version and LLVM toolchain info.",
+			run: func(_ []string, _ io.Reader, stdout, _ io.Writer) int {
+				return runVersion(stdout)
+			},
+		},
+		{
+			name:    "help",
+			usage:   "llgo help [command]",
+			summary: "show help for a command",
+			long:    "Show usage information for llgo or a specific subcommand.",
+			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runHelp(args, stdout, stderr)
+			},
+		},
+	}
+}
+
+func runVersion(stdout io.Writer) int {
+	be, err := llvm.New(llvm.Config{})
+	clangVer := "none"
+	if err == nil {
+		clangVer = be.ClangVersion()
+		_ = be.Close()
+	}
+	fmt.Fprintln(stdout, formatVersion(clangVer))
+	return 0
 }
 
 func usage(w io.Writer) {
@@ -188,12 +229,14 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "usage: %s\n", c.usage)
 		fmt.Fprintf(stdout, "\n%s\n", c.long)
-		if c.bindFlags != nil {
+		if c.bindFlags != nil || c.extraFlags != "" {
 			fmt.Fprintln(stdout, "\nflags:")
-			fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
-			fs.SetOutput(stdout)
-			c.bindFlags(fs)
-			fs.PrintDefaults()
+			if c.bindFlags != nil {
+				fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
+				fs.SetOutput(stdout)
+				c.bindFlags(fs)
+				fs.PrintDefaults()
+			}
 			if c.extraFlags != "" {
 				fmt.Fprint(stdout, c.extraFlags)
 			}
@@ -245,46 +288,15 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "-h", "-help", "--help":
 		usage(stdout)
 		return 0
-
-	case "help":
-		return runHelp(rest, stdout, stderr)
-
-	case "version":
-		be, err := llvm.New(llvm.Config{})
-		clangVer := "none"
-		if err == nil {
-			clangVer = be.ClangVersion()
-			_ = be.Close()
-		}
-		fmt.Fprintln(stdout, formatVersion(clangVer))
-		return 0
-
-	case "env":
-		return runEnv(rest, stdout, stderr)
-
-	case "clean":
-		return runClean(rest, stderr)
-
-	case "build":
-		return runBuild(rest, stderr)
-
-	case "run":
-		return runExec(rest, stdin, stdout, stderr)
-
-	case "test":
-		return runTest(rest, stdout, stderr)
-
-	case "tool":
-		return runTool(rest, stdout, stderr)
-
-	case "ir":
-		return runIR(rest, stdout, stderr)
-
-	default:
-		fmt.Fprintf(stderr, "llgo: unknown subcommand %q\n", cmd)
-		usage(stderr)
-		return 2
 	}
+	for _, c := range cliCommands {
+		if c.name == cmd {
+			return c.run(rest, stdin, stdout, stderr)
+		}
+	}
+	fmt.Fprintf(stderr, "llgo: unknown subcommand %q\n", cmd)
+	usage(stderr)
+	return 2
 }
 
 func runEnv(args []string, stdout, stderr io.Writer) int {
