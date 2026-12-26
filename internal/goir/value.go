@@ -205,18 +205,48 @@ func IsLocalSafepointValue(v Value) bool {
 	}
 }
 
+// IsFastNoUnwindMapLookup reports whether a Go map lookup on mapT lowers to
+// one of the panic-free fast SwissMap helpers (runtime.mapaccess{1,2}_faststr,
+// _fast64, or _fast32). Kept in sync with lower.classifyMapKey so IPA summary
+// building, pure-leaf checks, and lowering FlagNoUnwind agree on every map
+// lookup (generic lookups such as map[[2]int]int remain unwindable).
+func IsFastNoUnwindMapLookup(mapT Type) bool {
+	if !mapT.Valid() || mapT.Kind() != TypeMap {
+		return false
+	}
+	kt := mapT.Key()
+	et := mapT.Elem()
+	const mapMaxDirectBytes int64 = 128
+	if !kt.Valid() || kt.Size() > mapMaxDirectBytes || (et.Valid() && et.Size() > mapMaxDirectBytes) {
+		return false
+	}
+	switch kt.Kind() {
+	case TypeString, TypeInt64, TypeUint64, TypeInt32, TypeUint32, TypeInt, TypeUint, TypeUintptr:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsLocalPanicValue reports whether v can locally trigger a runtime panic/unwind
 // without invoking a user callee (bounds checks, nil checks, integer divide or
-// remainder, signed shifts, slice-to-array conversions, explicit panic, or
-// type assertions). Shared by Stage 2 summary building and Stage 4 specialization
+// remainder, signed shifts, slice-to-array or rune-string conversions, string
+// concatenation, panicking map/slice/chan ops, explicit panic, or type
+// assertions). Shared by IPA summary building and specialization passes
 // so panicking leaf functions are never marked IsPureLeaf / FlagNoUnwind.
 func IsLocalPanicValue(v Value) bool {
 	if !v.Valid() {
 		return false
 	}
 	switch v.Op() {
-	case OpPanic, OpDeferPush, OpDeferRun, OpRecover, OpTypeAssert:
+	case OpPanic, OpDeferPush, OpDeferRun, OpRecover, OpTypeAssert,
+		OpStringConcat, OpSliceAppend, OpMapMake, OpMapAssign, OpMapDelete, OpMapClear:
 		return true
+	case OpMapLookup:
+		if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() == TypeMap {
+			return !IsFastNoUnwindMapLookup(v.Arg(0).Type())
+		}
+		return false
 	case OpBoundsCheck, OpSliceBoundsCheck:
 		return !v.HasFlag(FlagInBounds)
 	case OpNilCheck:
@@ -312,6 +342,13 @@ func isLocalPanicPureOp(
 			if dstT.Kind() == TypePointer && dstT.Elem().Kind() == TypeArray && dstT.Elem().ArrayLen() > 0 {
 				return true
 			}
+			if dstT.Kind() == TypeString && arg0T.Elem().Kind() == TypeInt32 {
+				return true
+			}
+		}
+		if arg0T.Valid() && arg0T.Kind() == TypeString &&
+			dstT.Valid() && dstT.Kind() == TypeSlice && dstT.Elem().Kind() == TypeInt32 {
+			return true
 		}
 		return false
 	case OpCmpEQ, OpCmpNE:

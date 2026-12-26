@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,27 +24,30 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-// collectDirectLowerNoUnwindRuntimeCalls scans production Go sources in
-// internal/lower for direct `AddValue(..., lir.OpCall, ..., "runtime.X")`
-// calls immediately tagged with `AddFlags(lir.FlagNoUnwind)` so hardcoded
-// emitter call sites cannot drift out of sync with the formal audit.
+// collectDirectLowerNoUnwindRuntimeCalls walks production Go sources across
+// internal/lower (including subpackages such as gcshadow, reflectdata, and
+// target) for direct `AddValue(..., lir.OpCall, ..., "runtime.X")` calls tagged
+// with `AddFlags(lir.FlagNoUnwind)` so hardcoded emitter call sites cannot
+// drift out of sync with the formal audit.
 func collectDirectLowerNoUnwindRuntimeCalls(t *testing.T) []string {
 	t.Helper()
 	lowerDir := filepath.Join("..", "lower")
-	entries, err := os.ReadDir(lowerDir)
-	if err != nil {
-		t.Fatalf("read internal/lower: %v", err)
-	}
 	fset := token.NewFileSet()
 	found := make(map[string]bool)
-	for _, ent := range entries {
-		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
+	err := filepath.WalkDir(lowerDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		f, err := parser.ParseFile(fset, filepath.Join(lowerDir, name), nil, 0)
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
-			t.Fatalf("parse internal/lower/%s: %v", name, err)
+			return err
 		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -72,11 +76,19 @@ func collectDirectLowerNoUnwindRuntimeCalls(t *testing.T) []string {
 								found[sym] = true
 							}
 						}
+					} else if id, ok := sel.X.(*ast.Ident); ok {
+						if sym := varSyms[id.Name]; sym != "" {
+							found[sym] = true
+						}
 					}
 				}
 				return true
 			})
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/lower: %v", err)
 	}
 	syms := make([]string, 0, len(found))
 	for s := range found {
@@ -84,6 +96,32 @@ func collectDirectLowerNoUnwindRuntimeCalls(t *testing.T) []string {
 	}
 	slices.Sort(syms)
 	return syms
+}
+
+// collectLoweredIntrinsicContracts verifies in internal/lower/lower_calls.go
+// that non-runtime symbols listed in goir.NonPanicRuntimeSyms() are lowered by
+// concrete compiler intrinsics and returns each symbol's audited target (either
+// the runtime helper it delegates to, or "" when lowered purely inline with no
+// call).
+func collectLoweredIntrinsicContracts(t *testing.T) map[string]string {
+	t.Helper()
+	srcBytes, err := os.ReadFile(filepath.Join("..", "lower", "lower_calls.go"))
+	if err != nil {
+		t.Fatalf("read internal/lower/lower_calls.go: %v", err)
+	}
+	src := string(srcBytes)
+	out := make(map[string]string)
+	if strings.Contains(src, `"internal/bytealg.IndexByteString"`) &&
+		strings.Contains(src, `"internal/bytealg.IndexByte"`) &&
+		strings.Contains(src, `"runtime.indexByte"`) {
+		out["internal/bytealg.IndexByte"] = "runtime.indexByte"
+		out["internal/bytealg.IndexByteString"] = "runtime.indexByte"
+	}
+	if strings.Contains(src, `"crypto/internal/constanttime.boolToUint8"`) &&
+		strings.Contains(src, "lir.OpZExt") {
+		out["crypto/internal/constanttime.boolToUint8"] = ""
+	}
+	return out
 }
 
 func extractOpCallRuntimeSym(expr ast.Expr) string {
@@ -127,13 +165,14 @@ func exprMentionsFlagNoUnwind(expr ast.Expr) bool {
 
 // collectLoweredPipelineNoUnwindCalls runs the real frontend -> goir -> ipa ->
 // lower pipeline on a Go fixture exercising maps (make/lookup/assign/delete/
-// clear/iter/len across fast and generic keys), strings (concat/rune/byte
-// conversions/range/cmp), slices (make/append/copy/clear), channels, println,
-// interfaces, and closures (both with and without defer+recover). It returns
-// every finalized LIR runtime OpCall tagged with lir.FlagNoUnwind (capturing
-// wrapper helpers like emitMapCall that AST literal scans miss) and verifies
-// that known panicking runtime helpers inside defer-bearing functions are
-// lowered as unwinding BlockInvoke calls without FlagNoUnwind.
+// clear/iter/len across fast and generic keys, plus a noinline generic-lookup
+// wrapper), strings (concat/rune/byte conversions/range/cmp), slices
+// (make/append/copy/clear), channels, println, interfaces, and closures (both
+// with and without defer+recover). It returns every finalized LIR runtime
+// OpCall tagged with lir.FlagNoUnwind (capturing wrapper helpers like
+// emitMapCall that AST literal scans miss) and verifies that known panicking
+// runtime helpers and generic map lookup wrappers inside defer-bearing
+// functions are lowered as unwinding BlockInvoke calls without FlagNoUnwind.
 func collectLoweredPipelineNoUnwindCalls(t *testing.T) []string {
 	t.Helper()
 	const fixtureSrc = `package auditfix
@@ -141,6 +180,11 @@ func collectLoweredPipelineNoUnwindCalls(t *testing.T) []string {
 type pairKey struct {
 	a int
 	b int
+}
+
+//go:noinline
+func lookupGeneric(m map[[2]int]int, k [2]int) int {
+	return m[k]
 }
 
 func mapOpsPlain(ms map[string]int, m64 map[int64]int, m32 map[int32]int, mg map[pairKey]int, ma map[any]int, n int) int {
@@ -184,7 +228,7 @@ func mapOpsPlain(ms map[string]int, m64 map[int64]int, m32 map[int32]int, mg map
 	return sum + len(m0) + len(m16) + len(mn)
 }
 
-func mapOpsWithDefer(ms map[string]int, m64 map[int64]int, m32 map[int32]int, mg map[pairKey]int, n int) (out int) {
+func mapOpsWithDefer(ms map[string]int, m64 map[int64]int, m32 map[int32]int, mg map[pairKey]int, mArr map[[2]int]int, n int) (out int) {
 	defer func() {
 		_ = recover()
 	}()
@@ -194,7 +238,7 @@ func mapOpsWithDefer(ms map[string]int, m64 map[int64]int, m32 map[int32]int, mg
 	m64[1] = 2
 	m32[1] = 3
 	mg[pairKey{1, 2}] = 4
-	out = ms["k"] + m64[1] + m32[1] + mg[pairKey{1, 2}] + len(m0) + len(m16) + n
+	out = ms["k"] + m64[1] + m32[1] + mg[pairKey{1, 2}] + lookupGeneric(mArr, [2]int{1, 2}) + len(m0) + len(m16) + n
 	delete(ms, "k")
 	delete(m64, 1)
 	delete(m32, 1)
@@ -279,6 +323,9 @@ func stringSliceChanWithDefer(a, b string, rs []rune, bs []byte, n int, x any) (
 		t.Fatalf("goir.BuildPackage(fixture): %v", err)
 	}
 	facts := ipa.Analyze([]*goir.RawSummary{gpkg.Summary()}, ipa.PlanOptions{EntryID: "example.com/auditfix"})
+	if !facts.Func("example.com/auditfix.lookupGeneric").MayPanic() {
+		t.Fatalf("example.com/auditfix.lookupGeneric must have MayPanic=true so callers preserve unwind edge")
+	}
 	work := gpkg.Derive()
 	if err := work.VerifyAndFreeze(); err != nil {
 		t.Fatalf("VerifyAndFreeze(fixture): %v", err)
@@ -312,22 +359,23 @@ func stringSliceChanWithDefer(a, b string, rs []rune, bs []byte, n int, x any) (
 					continue
 				}
 				sym := v.AuxSym
-				if !strings.HasPrefix(sym, "runtime.") && !strings.HasPrefix(sym, "__llgo_") {
-					continue
-				}
-				if v.HasFlag(lir.FlagNoUnwind) {
-					noUnwindFound[sym] = true
-				}
 				if isDeferFixture && v.ID == invokeCtrl {
 					deferInvokeSeen[sym] = true
+				}
+				if v.HasFlag(lir.FlagNoUnwind) {
+					if sym == "example.com/auditfix.lookupGeneric" {
+						t.Errorf("caller marked generic map lookup wrapper %s with FlagNoUnwind", sym)
+					}
+					if strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "__llgo_") {
+						noUnwindFound[sym] = true
+					}
 				}
 			}
 		}
 	}
 
-	// Explicitly confirm panicking helpers were exercised inside defer-bearing
-	// functions and lowered as unwinding BlockInvoke calls (not FlagNoUnwind).
 	mustInvoke := []string{
+		"example.com/auditfix.lookupGeneric",
 		"runtime.mapclear",
 		"runtime.makemap",
 		"runtime.mapdelete",

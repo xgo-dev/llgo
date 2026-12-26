@@ -337,7 +337,7 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 // builds (-O1..-O3/-Os/-Oz) use the greedy allocator and omit the sink so empty
 // cleanup pads fold away with zero overhead.
 func (e *emitter) needLandingPadSelectorSink() bool {
-	return e.opts.OptLevel == backend.OptO0 && e.rt.isAArch64
+	return e.opts.OptLevel == backend.OptO0 && e.rt.isAArch64 && !e.rt.isWasm && !e.rt.isEmbedded
 }
 
 func (e *emitter) emitLandingPadSelectorSink(fs *funcState, lpExpr string) {

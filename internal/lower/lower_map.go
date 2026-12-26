@@ -35,13 +35,11 @@ const (
 const mapMaxDirectBytes int64 = 128
 
 func classifyMapKey(mapT, kt goir.Type, wordSize int64) mapFastKeyKind {
-	if kt.Size() > mapMaxDirectBytes {
+	if mapT.Valid() && mapT.Kind() == goir.TypeMap && !goir.IsFastNoUnwindMapLookup(mapT) {
 		return mapKeyGeneric
 	}
-	if mapT.Valid() && mapT.Kind() == goir.TypeMap {
-		if mapT.Key().Size() > mapMaxDirectBytes || mapT.Elem().Size() > mapMaxDirectBytes {
-			return mapKeyGeneric
-		}
+	if kt.Size() > mapMaxDirectBytes {
+		return mapKeyGeneric
 	}
 	switch kt.Kind() {
 	case goir.TypeString:

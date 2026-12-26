@@ -24,6 +24,8 @@ const (
 // freestanding bare-metal targets (Cortex-M0/M4F, RV32I) never reference
 // compiler-rt helpers (__aeabi_lmul, __aeabi_uldivmod, __aeabi_llsr/llsl,
 // __udivdi3, __mulsi3).
+//
+//go:nosplit
 func rtDivMod10U64(u uint64) (uint64, uint64) {
 	var q uint64
 	var r uint32
@@ -636,8 +638,8 @@ func printbool(v int32) {
 	}
 }
 
-func printuint(v uint64) {
-	var buf [24]byte
+//go:nosplit
+func rtFormatUintBuf(buf *[24]byte, v uint64) int {
 	i := len(buf)
 	if v == 0 {
 		i--
@@ -650,7 +652,13 @@ func printuint(v uint64) {
 			v = q
 		}
 	}
-	printWriteBytes(unsafe.Pointer(&buf[i]), len(buf)-i)
+	return i
+}
+
+func printuint(v uint64) {
+	var buf [24]byte
+	i := rtFormatUintBuf(&buf, v)
+	printWriteBytes(unsafe.Add(unsafe.Pointer(&buf[0]), i), len(buf)-i)
 }
 
 func printint(v int64) {
@@ -663,8 +671,8 @@ func printint(v int64) {
 	printuint(uint64(v))
 }
 
-func printhex(v uint64) {
-	var buf [20]byte
+//go:nosplit
+func rtFormatHexBuf(buf *[20]byte, v uint64) int {
 	i := len(buf)
 	if v == 0 {
 		i--
@@ -684,7 +692,13 @@ func printhex(v uint64) {
 	i -= 2
 	buf[i] = '0'
 	buf[i+1] = 'x'
-	printWriteBytes(unsafe.Pointer(&buf[i]), len(buf)-i)
+	return i
+}
+
+func printhex(v uint64) {
+	var buf [20]byte
+	i := rtFormatHexBuf(&buf, v)
+	printWriteBytes(unsafe.Add(unsafe.Pointer(&buf[0]), i), len(buf)-i)
 }
 
 func printpointer(p unsafe.Pointer) { printhex(uint64(uintptr(p))) }

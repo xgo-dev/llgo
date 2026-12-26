@@ -159,17 +159,20 @@ func TestLandingPadSelectorPreserved(t *testing.T) {
 		}
 	}
 
-	// Non-AArch64 targets must omit the AArch64 RegAllocFast selector sink.
+	// Non-AArch64, Wasm, and bare-metal targets must omit the AArch64 RegAllocFast selector sink.
 	for _, spec := range []*target.Spec{
 		{GOOS: "linux", GOARCH: "amd64"},
 		{GOOS: "windows", GOARCH: "amd64"},
+		{GOOS: "wasip1", GOARCH: "wasm"},
+		{GOOS: "none", GOARCH: "arm64", Triple: "aarch64-none-elf"},
 	} {
 		for _, opt := range []backend.OptLevel{backend.OptO0, backend.OptO2} {
 			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: opt})
 			if err != nil {
 				t.Fatalf("EmitIR(%s/%s opt=%d): %v", spec.GOOS, spec.GOARCH, opt, err)
 			}
-			if strings.Contains(ir, "asm sideeffect") || strings.Contains(ir, "lpad.sel") {
+			if strings.Contains(ir, "asm sideeffect") || strings.Contains(ir, "lpad.sel") ||
+				(spec.GOARCH == "wasm" && strings.Contains(ir, " asm ")) {
 				t.Fatalf("%s/%s opt=%d: unexpected AArch64 selector sink:\n%s",
 					spec.GOOS, spec.GOARCH, opt, ir)
 			}
@@ -182,8 +185,61 @@ func TestLandingPadSelectorPreserved(t *testing.T) {
 	}
 	defer be.Close()
 	if be.ClangPath() == "" {
-		return
+		t.Skip("clang not available")
 	}
+
+	// Cross-compile the 16-PHI shared landingpad to AArch64 assembly on every
+	// host (including amd64 CI) at -O0 and verify:
+	//  1. The InlineAsm selector barrier is emitted in the landingpad.
+	//  2. All 16 ext_use calls in the landingpad reload distinct PHI values
+	//     from stack slots without dropping a reload via dead $x1 clobber.
+	//  3. At -O2, the empty cleanup pad folds cleanly without _Unwind_Resume.
+	for _, spec := range []*target.Spec{
+		{GOOS: "darwin", GOARCH: "arm64"},
+		{GOOS: "linux", GOARCH: "arm64"},
+	} {
+		irO0, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO0})
+		if err != nil {
+			t.Fatalf("EmitIR(%s/%s -O0): %v", spec.GOOS, spec.GOARCH, err)
+		}
+		asmO0, stderrO0, err := be.CompileIRToAsm(context.Background(), irO0, backend.Options{
+			Target:   spec,
+			OptLevel: backend.OptO0,
+		})
+		if err != nil {
+			t.Fatalf("CompileIRToAsm(%s/%s -O0): %v\nstderr:\n%s", spec.GOOS, spec.GOARCH, err, stderrO0)
+		}
+		if got := strings.Count(asmO0, "InlineAsm Start") + strings.Count(asmO0, "//APP"); got < 2 {
+			t.Fatalf("%s/%s -O0: expected >=2 landingpad selector InlineAsm barriers in AArch64 asm, got %d:\n%s",
+				spec.GOOS, spec.GOARCH, got, asmO0)
+		}
+		reloads, spillsX1 := inspectLandingPadEntryAsm(asmO0)
+		if reloads < 16 || spillsX1 != 0 {
+			t.Fatalf("%s/%s -O0: expected >=16 PHI reloads and 0 x1 spills at landingpad entry (RegAllocFast dropped reload), got reloads=%d spillsX1=%d:\n%s",
+				spec.GOOS, spec.GOARCH, reloads, spillsX1, asmO0)
+		}
+
+		irO2, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
+		if err != nil {
+			t.Fatalf("EmitIR(%s/%s -O2): %v", spec.GOOS, spec.GOARCH, err)
+		}
+		asmO2, stderrO2, err := be.CompileIRToAsm(context.Background(), irO2, backend.Options{
+			Target:   spec,
+			OptLevel: backend.OptO2,
+		})
+		if err != nil {
+			t.Fatalf("CompileIRToAsm(%s/%s -O2): %v\nstderr:\n%s", spec.GOOS, spec.GOARCH, err, stderrO2)
+		}
+		if strings.Contains(asmO2, "InlineAsm Start") || strings.Contains(asmO2, "//APP") {
+			t.Fatalf("%s/%s -O2: unexpected InlineAsm barrier in optimized AArch64 asm:\n%s",
+				spec.GOOS, spec.GOARCH, asmO2)
+		}
+		if cleanFnAsm := extractAsmFunc(asmO2, "llgo_test_cleanup_pair"); strings.Contains(cleanFnAsm, "_Unwind_Resume") {
+			t.Fatalf("%s/%s -O2: empty cleanup pad failed to fold away _Unwind_Resume:\n%s",
+				spec.GOOS, spec.GOARCH, cleanFnAsm)
+		}
+	}
+
 	host := hostTargetSpec()
 	for _, opt := range []backend.OptLevel{backend.OptO0, backend.OptO1, backend.OptO2, backend.OptO3} {
 		hostIR, err := llvm.EmitIR(cgu, backend.Options{Target: host, OptLevel: opt})
@@ -202,6 +258,61 @@ func TestLandingPadSelectorPreserved(t *testing.T) {
 			t.Fatalf("CompileIR(%s): empty object output", fmt.Sprint(opt))
 		}
 	}
+}
+
+// inspectLandingPadEntryAsm inspects the AArch64 landingpad entry block (%b3)
+// of llgo_test_defer16_phis before the first call (__llgo_eh_enter_lpad),
+// counting PHI `ldr` reloads and any `str x1,` spills. Without the sideeffect
+// selector sink, LLVM -O0 RegAllocFast drops one PHI reload (15 instead of 16)
+// and spills live-in selector register x1 into a PHI slot.
+func inspectLandingPadEntryAsm(asm string) (reloads, spillsX1 int) {
+	fnAsm := extractAsmFunc(asm, "llgo_test_defer16_phis")
+	lines := strings.Split(fnAsm, "\n")
+	inLPad := false
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.Contains(t, "%b3") {
+			inLPad = true
+			continue
+		}
+		if !inLPad {
+			continue
+		}
+		if strings.HasPrefix(t, "bl") && strings.Contains(t, "eh_enter_lpad") {
+			break
+		}
+		if strings.HasPrefix(t, "ldr\t") || strings.HasPrefix(t, "ldr ") {
+			reloads++
+		}
+		if (strings.HasPrefix(t, "str\t") || strings.HasPrefix(t, "str ")) && strings.Contains(t, "x1,") {
+			spillsX1++
+		}
+	}
+	return reloads, spillsX1
+}
+
+func extractAsmFunc(asm, name string) string {
+	lines := strings.Split(asm, "\n")
+	start := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, name+":") || strings.HasPrefix(trimmed, "_"+name+":") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, ".cfi_endproc") || strings.HasPrefix(trimmed, ".Lfunc_end") {
+			end = i + 1
+			break
+		}
+	}
+	return strings.Join(lines[start:end], "\n")
 }
 
 // TestLandingPadSelectorO0Execution16Phis compiles the 2-invoke 16-pointer-PHI

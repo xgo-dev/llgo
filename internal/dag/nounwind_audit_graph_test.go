@@ -48,6 +48,30 @@ func (g *runtimeCallGraph) addEdge(from, to string) {
 	g.edges[from][to] = true
 }
 
+// hasDefinedBody reports whether start has a resolved Go function body directly
+// or via //go:linkname edges, preventing vacuous passes on bodyless stubs when
+// a build tag or linkname bridge failed to load the real implementation.
+func (g *runtimeCallGraph) hasDefinedBody(start string) bool {
+	if g.defined[start] {
+		return true
+	}
+	visited := map[string]bool{start: true}
+	queue := []string{start}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for next := range g.edges[cur] {
+			if g.defined[next] {
+				return true
+			}
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return false
+}
+
 func (g *runtimeCallGraph) findUnwindPath(start string) []string {
 	if unwindSinks[start] {
 		return []string{start}
@@ -91,39 +115,51 @@ type parsedAuditFile struct {
 }
 
 type auditGraphIndex struct {
-	g                 *runtimeCallGraph
-	pkgFuncs          map[string]map[string]bool
-	pkgTypes          map[string]map[string]bool
-	pkgTypeKind       map[string]string
-	pkgVarIsFunc      map[string]bool
-	pkgVarKind        map[string]string
-	pkgConsts         map[string]map[string]int64
-	funcRetType       map[string][2]string
-	funcRetKind       map[string]string
-	globalVarType     map[string][2]string
-	structFieldType   map[string][2]string
-	structFieldKind   map[string]string
-	structFieldIsFunc map[string]bool
-	ifaceTypes        map[string]bool
+	g                   *runtimeCallGraph
+	loadedPkgs          map[string]bool
+	pkgFuncs            map[string]map[string]bool
+	pkgTypes            map[string]map[string]bool
+	pkgTypeKind         map[string]string
+	pkgTypeUintWidth    map[string]int
+	pkgVarIsFunc        map[string]bool
+	pkgVarKind          map[string]string
+	pkgVarUintWidth     map[string]int
+	pkgArrayLen         map[string]int64
+	pkgConsts           map[string]map[string]int64
+	funcRetType         map[string][2]string
+	funcRetKind         map[string]string
+	funcRetArrayLen     map[string]int64
+	globalVarType       map[string][2]string
+	structFieldType     map[string][2]string
+	structFieldKind     map[string]string
+	structFieldArrayLen map[string]int64
+	structFieldIsFunc   map[string]bool
+	ifaceTypes          map[string]bool
 }
 
 func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error) {
 	fset := token.NewFileSet()
 	idx := &auditGraphIndex{
-		g:                 newRuntimeCallGraph(),
-		pkgFuncs:          make(map[string]map[string]bool),
-		pkgTypes:          make(map[string]map[string]bool),
-		pkgTypeKind:       make(map[string]string),
-		pkgVarIsFunc:      make(map[string]bool),
-		pkgVarKind:        make(map[string]string),
-		pkgConsts:         make(map[string]map[string]int64),
-		funcRetType:       make(map[string][2]string),
-		funcRetKind:       make(map[string]string),
-		globalVarType:     make(map[string][2]string),
-		structFieldType:   make(map[string][2]string),
-		structFieldKind:   make(map[string]string),
-		structFieldIsFunc: make(map[string]bool),
-		ifaceTypes:        make(map[string]bool),
+		g:                   newRuntimeCallGraph(),
+		loadedPkgs:          make(map[string]bool),
+		pkgFuncs:            make(map[string]map[string]bool),
+		pkgTypes:            make(map[string]map[string]bool),
+		pkgTypeKind:         make(map[string]string),
+		pkgTypeUintWidth:    make(map[string]int),
+		pkgVarIsFunc:        make(map[string]bool),
+		pkgVarKind:          make(map[string]string),
+		pkgVarUintWidth:     make(map[string]int),
+		pkgArrayLen:         make(map[string]int64),
+		pkgConsts:           make(map[string]map[string]int64),
+		funcRetType:         make(map[string][2]string),
+		funcRetKind:         make(map[string]string),
+		funcRetArrayLen:     make(map[string]int64),
+		globalVarType:       make(map[string][2]string),
+		structFieldType:     make(map[string][2]string),
+		structFieldKind:     make(map[string]string),
+		structFieldArrayLen: make(map[string]int64),
+		structFieldIsFunc:   make(map[string]bool),
+		ifaceTypes:          make(map[string]bool),
 	}
 	parsed := make([]parsedAuditFile, 0, len(sources))
 
@@ -133,11 +169,28 @@ func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error)
 			return nil, fmt.Errorf("parse %s: %w", sf.name, err)
 		}
 		imports := fileImportAliases(f)
-		linknames := parseLinknameDirectives(f)
+		linknames := parseLinknameDirectives(f, sf.pkgPath)
 		parsed = append(parsed, parsedAuditFile{sf.pkgPath, sf.name, f, imports, linknames})
-		idx.indexFileDecls(sf.pkgPath, f, imports, linknames)
+		idx.loadedPkgs[sf.pkgPath] = true
+		if idx.pkgConsts[sf.pkgPath] == nil {
+			idx.pkgConsts[sf.pkgPath] = make(map[string]int64)
+		}
 	}
 
+	// Pass 1: resolve package constants (2 rounds handle cross-file and
+	// cross-package constant expressions like `[abi.ZeroValSize]byte`).
+	for round := 0; round < 2; round++ {
+		for _, pf := range parsed {
+			idx.indexFileConsts(pf.pkgPath, pf.file, pf.imports)
+		}
+	}
+
+	// Pass 2: index functions, methods, types, struct fields, and globals.
+	for _, pf := range parsed {
+		idx.indexFileDecls(pf.pkgPath, pf.file, pf.imports, pf.linknames)
+	}
+
+	// Pass 3: audit function bodies.
 	for _, pf := range parsed {
 		for _, decl := range pf.file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -148,6 +201,28 @@ func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error)
 		}
 	}
 	return idx.g, nil
+}
+
+func (idx *auditGraphIndex) indexFileConsts(pkgPath string, f *ast.File, imports map[string]string) {
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, id := range vs.Names {
+				if i < len(vs.Values) {
+					if v, ok := idx.evalSimpleIntConst(vs.Values[i], idx.pkgConsts[pkgPath], imports); ok {
+						idx.pkgConsts[pkgPath][id.Name] = v
+					}
+				}
+			}
+		}
+	}
 }
 
 func (idx *auditGraphIndex) indexFileDecls(pkgPath string, f *ast.File, imports, linknames map[string]string) {
@@ -171,7 +246,7 @@ func (idx *auditGraphIndex) indexFileDecls(pkgPath string, f *ast.File, imports,
 					if d.Body != nil {
 						idx.g.defined[sym], idx.g.defined[remote], idx.g.declared[remote] = true, true, true
 						idx.g.addEdge(remote, sym)
-					} else {
+					} else if remote != sym {
 						idx.g.addEdge(sym, remote)
 					}
 				} else if d.Body != nil {
@@ -194,6 +269,9 @@ func (idx *auditGraphIndex) indexFileDecls(pkgPath string, f *ast.File, imports,
 				if k := classifyASTTypeKind(rtExpr); k != "" {
 					idx.funcRetKind[sym] = k
 				}
+				if n, ok := idx.evalArrayLen(rtExpr, idx.pkgConsts[pkgPath], imports); ok {
+					idx.funcRetArrayLen[sym] = n
+				}
 			}
 		case *ast.GenDecl:
 			idx.indexGenDecl(pkgPath, d, imports)
@@ -210,6 +288,9 @@ func (idx *auditGraphIndex) indexGenDecl(pkgPath string, d *ast.GenDecl, imports
 			if k := classifyASTTypeKind(s.Type); k != "" {
 				idx.pkgTypeKind[fullType] = k
 			}
+			if w := classifyUnsignedBitWidth(s.Type); w != 0 {
+				idx.pkgTypeUintWidth[fullType] = w
+			}
 			if _, isIface := s.Type.(*ast.InterfaceType); isIface {
 				idx.ifaceTypes[fullType] = true
 			}
@@ -220,6 +301,7 @@ func (idx *auditGraphIndex) indexGenDecl(pkgPath string, d *ast.GenDecl, imports
 			for _, fld := range st.Fields.List {
 				fp, ft := receiverTypeKey(fld.Type, imports, pkgPath)
 				fk := classifyASTTypeKind(fld.Type)
+				arrLen, hasArrLen := idx.evalArrayLen(fld.Type, idx.pkgConsts[pkgPath], imports)
 				_, isFn := fld.Type.(*ast.FuncType)
 				for _, id := range fld.Names {
 					key := pkgPath + "." + s.Name.Name + "." + id.Name
@@ -229,38 +311,49 @@ func (idx *auditGraphIndex) indexGenDecl(pkgPath string, d *ast.GenDecl, imports
 					if fk != "" {
 						idx.structFieldKind[key] = fk
 					}
+					if hasArrLen {
+						idx.structFieldArrayLen[key] = arrLen
+					}
 					if isFn {
 						idx.structFieldIsFunc[key] = true
 					}
 				}
 			}
 		case *ast.ValueSpec:
-			if d.Tok == token.CONST {
-				for i, id := range s.Names {
-					if i < len(s.Values) {
-						if v, ok := evalSimpleIntConst(s.Values[i], idx.pkgConsts[pkgPath], imports); ok {
-							idx.pkgConsts[pkgPath][id.Name] = v
-						}
-					}
-				}
-				continue
-			}
 			if d.Tok != token.VAR {
 				continue
 			}
 			vp, vt, vk, isFn := "", "", "", false
+			var uw int
+			var arrLen int64
+			var hasArrLen bool
 			if s.Type != nil {
 				vp, vt = receiverTypeKey(s.Type, imports, pkgPath)
 				vk = classifyASTTypeKind(s.Type)
+				uw = classifyUnsignedBitWidth(s.Type)
+				arrLen, hasArrLen = idx.evalArrayLen(s.Type, idx.pkgConsts[pkgPath], imports)
 				_, isFn = s.Type.(*ast.FuncType)
 			}
-			for _, id := range s.Names {
+			for i, id := range s.Names {
 				key := pkgPath + "." + id.Name
 				if vt != "" {
 					idx.globalVarType[key] = [2]string{vp, vt}
 				}
 				if vk != "" {
 					idx.pkgVarKind[key] = vk
+				}
+				if uw != 0 {
+					idx.pkgVarUintWidth[key] = uw
+				}
+				if hasArrLen {
+					idx.pkgArrayLen[key] = arrLen
+				} else if i < len(s.Values) {
+					if cl, ok := s.Values[i].(*ast.CompositeLit); ok && cl.Type != nil {
+						if n, ok := idx.evalArrayLen(cl.Type, idx.pkgConsts[pkgPath], imports); ok {
+							idx.pkgArrayLen[key] = n
+							idx.pkgVarKind[key] = "array"
+						}
+					}
 				}
 				if isFn {
 					idx.pkgVarIsFunc[key] = true
@@ -342,7 +435,8 @@ func matchGoBuildConstraint(src []byte, goos, goarch string, goMinor int) bool {
 				return true
 			}
 			return expr.Eval(func(tag string) bool {
-				if tag == goos || tag == goarch || tag == "gc" || (tag == "unix" && (goos == "linux" || goos == "darwin")) {
+				if tag == goos || tag == goarch || tag == "gc" || tag == "goexperiment.swissmap" ||
+					(tag == "unix" && (goos == "linux" || goos == "darwin")) {
 					return true
 				}
 				if strings.HasPrefix(tag, "go1.") {
@@ -365,17 +459,12 @@ var predeclaredTypes = map[string]bool{
 	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
 }
 
+// predeclaredNonPanicBuiltins excludes panic, make, append, close, delete, and
+// clear (handled explicitly for their panic/map/slice semantics).
 var predeclaredNonPanicBuiltins = map[string]bool{
-	"cap": true, "clear": true, "complex": true, "copy": true, "delete": true,
+	"cap": true, "complex": true, "copy": true,
 	"imag": true, "len": true, "max": true, "min": true, "new": true,
 	"print": true, "println": true, "real": true, "recover": true,
-}
-
-// knownExtIntConsts records compile-time constants from external stdlib
-// packages referenced by GOROOT internal/runtime/maps.
-var knownExtIntConsts = map[string]int64{
-	"internal/abi.MapGroupSlots":     8,
-	"internal/abi.MapGroupSlotsBits": 3,
 }
 
 // isVerifiedNonPanicIndirectCall matches ONLY the narrow, individually audited
@@ -401,16 +490,36 @@ func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 	return false
 }
 
-func parseLinknameDirectives(file *ast.File) map[string]string {
+// isVerifiedNonPanicImportedCall matches exact, audited stdlib calls from
+// unmodified GOROOT internal/runtime/maps that are guaranteed in-bounds by
+// caller construction (e.g. byteorder.LEUint32 on (*[4]byte)(p)[:]).
+func isVerifiedNonPanicImportedCall(callerSym, targetSym string) bool {
+	switch callerSym {
+	case "internal/runtime/maps.readUnaligned32":
+		return targetSym == "internal/byteorder.LEUint32" || targetSym == "internal/byteorder.BEUint32"
+	case "internal/runtime/maps.readUnaligned64":
+		return targetSym == "internal/byteorder.LEUint64" || targetSym == "internal/byteorder.BEUint64"
+	}
+	return false
+}
+
+// parseLinknameDirectives handles both 2-argument (`//go:linkname local remote`,
+// `//go:linknamestd local remote`) and 1-argument (`//go:linkname local`,
+// linking to `<pkgPath>.<local>`) forms.
+func parseLinknameDirectives(file *ast.File, pkgPath string) map[string]string {
 	out := make(map[string]string)
 	for _, cg := range file.Comments {
 		for _, c := range cg.List {
 			text := strings.TrimSpace(c.Text)
-			if !strings.HasPrefix(text, "//go:linkname ") {
+			if !strings.HasPrefix(text, "//go:linkname ") && !strings.HasPrefix(text, "//go:linknamestd ") {
 				continue
 			}
-			if fields := strings.Fields(text); len(fields) >= 3 {
+			fields := strings.Fields(text)
+			switch {
+			case len(fields) >= 3:
 				out[fields[1]] = fields[2]
+			case len(fields) == 2:
+				out[fields[1]] = pkgPath + "." + fields[1]
 			}
 		}
 	}
@@ -482,200 +591,4 @@ func fileImportAliases(f *ast.File) map[string]string {
 		}
 	}
 	return aliases
-}
-
-func classifyASTTypeKind(e ast.Expr) string {
-	switch x := e.(type) {
-	case *ast.ParenExpr:
-		return classifyASTTypeKind(x.X)
-	case *ast.Ident:
-		switch x.Name {
-		case "string":
-			return "string"
-		case "float32", "float64", "complex64", "complex128":
-			return "float"
-		case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte":
-			return "unsigned"
-		case "int", "int8", "int16", "int32", "int64", "rune":
-			return "signed"
-		case "any", "error":
-			return "iface"
-		}
-	case *ast.ArrayType:
-		if x.Len == nil {
-			if id, ok := x.Elt.(*ast.Ident); ok && (id.Name == "rune" || id.Name == "int32") {
-				return "[]rune"
-			}
-			return "slice"
-		}
-		return "array"
-	case *ast.MapType:
-		return "map"
-	case *ast.FuncType:
-		return "func"
-	case *ast.InterfaceType:
-		return "iface"
-	case *ast.StarExpr:
-		if at, ok := x.X.(*ast.ArrayType); ok && at.Len != nil {
-			return "array"
-		}
-		return "ptr"
-	}
-	return ""
-}
-
-func evalSimpleIntConst(e ast.Expr, consts map[string]int64, imports map[string]string) (int64, bool) {
-	switch x := e.(type) {
-	case *ast.ParenExpr:
-		return evalSimpleIntConst(x.X, consts, imports)
-	case *ast.BasicLit:
-		if x.Kind == token.INT {
-			v, err := strconv.ParseInt(x.Value, 0, 64)
-			if err == nil {
-				return v, true
-			}
-			uv, uerr := strconv.ParseUint(x.Value, 0, 64)
-			if uerr == nil && uv <= 1<<63-1 {
-				return int64(uv), true
-			}
-		}
-	case *ast.Ident:
-		if v, ok := consts[x.Name]; ok {
-			return v, true
-		}
-	case *ast.SelectorExpr:
-		if id, ok := x.X.(*ast.Ident); ok {
-			if ip, found := imports[id.Name]; found {
-				if v, ok := knownExtIntConsts[ip+"."+x.Sel.Name]; ok {
-					return v, true
-				}
-			}
-		}
-	case *ast.CallExpr:
-		if len(x.Args) == 1 {
-			if id, ok := x.Fun.(*ast.Ident); ok && predeclaredTypes[id.Name] {
-				return evalSimpleIntConst(x.Args[0], consts, imports)
-			}
-		}
-	case *ast.UnaryExpr:
-		v, ok := evalSimpleIntConst(x.X, consts, imports)
-		if !ok {
-			return 0, false
-		}
-		switch x.Op {
-		case token.ADD:
-			return v, true
-		case token.SUB:
-			return -v, true
-		case token.XOR:
-			return ^v, true
-		}
-	case *ast.BinaryExpr:
-		lv, lok := evalSimpleIntConst(x.X, consts, imports)
-		rv, rok := evalSimpleIntConst(x.Y, consts, imports)
-		if !lok || !rok {
-			return 0, false
-		}
-		switch x.Op {
-		case token.ADD:
-			return lv + rv, true
-		case token.SUB:
-			return lv - rv, true
-		case token.MUL:
-			return lv * rv, true
-		case token.QUO:
-			if rv != 0 {
-				return lv / rv, true
-			}
-		case token.SHL:
-			if rv >= 0 && rv < 63 {
-				return lv << uint(rv), true
-			}
-		case token.SHR:
-			if rv >= 0 && rv < 63 {
-				return lv >> uint(rv), true
-			}
-		}
-	}
-	return 0, false
-}
-
-func isUnsafeSizeOrAlignCall(e ast.Expr, imports map[string]string) bool {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok {
-		return false
-	}
-	return imports[id.Name] == "unsafe" && (sel.Sel.Name == "Sizeof" || sel.Sel.Name == "Alignof")
-}
-
-func isKnownNonZeroDivExpr(e ast.Expr, consts map[string]int64, nonZeroVars map[string]bool, imports map[string]string) bool {
-	if v, ok := evalSimpleIntConst(e, consts, imports); ok && v != 0 {
-		return true
-	}
-	switch x := e.(type) {
-	case *ast.ParenExpr:
-		return isKnownNonZeroDivExpr(x.X, consts, nonZeroVars, imports)
-	case *ast.CallExpr:
-		if isUnsafeSizeOrAlignCall(x, imports) {
-			return true
-		}
-		if len(x.Args) == 1 {
-			if id, ok := x.Fun.(*ast.Ident); ok && predeclaredTypes[id.Name] {
-				return isKnownNonZeroDivExpr(x.Args[0], consts, nonZeroVars, imports)
-			}
-		}
-	case *ast.Ident:
-		return nonZeroVars[x.Name]
-	case *ast.SelectorExpr:
-		if x.Sel.Name == "elemSize" {
-			return true
-		}
-	}
-	return false
-}
-
-func recordNonZeroGuardsInCond(cond ast.Expr, out map[string]bool) {
-	ast.Inspect(cond, func(n ast.Node) bool {
-		be, ok := n.(*ast.BinaryExpr)
-		if !ok {
-			return true
-		}
-		switch be.Op {
-		case token.EQL, token.NEQ, token.LEQ, token.LSS, token.GTR, token.GEQ:
-			if id, ok := be.X.(*ast.Ident); ok {
-				if lit, ok := be.Y.(*ast.BasicLit); ok && lit.Kind == token.INT && (lit.Value == "0" || lit.Value == "1") {
-					out[id.Name] = true
-				}
-			}
-			if id, ok := be.Y.(*ast.Ident); ok {
-				if lit, ok := be.X.(*ast.BasicLit); ok && lit.Kind == token.INT && (lit.Value == "0" || lit.Value == "1") {
-					out[id.Name] = true
-				}
-			}
-		}
-		return true
-	})
-}
-
-func isGuaranteedCatchBoundaryDefer(stmt ast.Stmt) string {
-	ds, ok := stmt.(*ast.DeferStmt)
-	if !ok || ds.Call == nil {
-		return ""
-	}
-	id, ok := ds.Call.Fun.(*ast.Ident)
-	if !ok || len(ds.Call.Args) != 0 {
-		return ""
-	}
-	if id.Name == "ehCatchGoexit" || id.Name == "ehCatchStepResume" {
-		return "runtime." + id.Name
-	}
-	return ""
 }

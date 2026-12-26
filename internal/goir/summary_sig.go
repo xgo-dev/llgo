@@ -386,7 +386,7 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 		return true
 	case OpMapLookup:
 		if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() == TypeMap {
-			return typeMayPanicAlg(v.Arg(0).Type().Key())
+			return !IsFastNoUnwindMapLookup(v.Arg(0).Type())
 		}
 		return false
 	case OpChanMake, OpChanSend, OpChanClose, OpChanSelect:
