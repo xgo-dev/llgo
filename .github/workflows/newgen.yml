@@ -174,17 +174,15 @@ jobs:
       - name: Set up Go
         uses: ./.github/actions/setup-go
 
-      - name: Inspect host Clang and Apple SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          clang --version
-          xcrun --show-sdk-path
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-newgen-clang
 
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-newgen-cache
         with:
           scope: pr-macos
+          clang-version: ${{ steps.clang.outputs.clang-version }}
 
       - name: Run macOS package tests and native smoke build
         shell: bash
@@ -285,7 +283,7 @@ jobs:
       - name: Set up Go
         uses: ./.github/actions/setup-go
 
-      - name: Configure preinstalled LLVM and Visual Studio SDK
+      - name: Configure Visual Studio SDK
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -294,13 +292,14 @@ jobs:
           $null = Enter-LLGoVisualStudio -GoArch amd64
           Export-LLGoVisualStudioEnvironment
 
-          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
-          if (-not (Test-Path $llvmBin)) {
-            throw "Expected preinstalled LLVM bin directory at $llvmBin"
-          }
-          Add-Content -Encoding utf8 $env:GITHUB_PATH $llvmBin
-          $env:PATH = "$llvmBin;$env:PATH"
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-newgen-clang
 
+      - name: Verify Windows LLVM 23 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
             $cmd = Get-Command $tool -ErrorAction Stop
             Write-Host "${tool}: $($cmd.Source)"
@@ -311,6 +310,7 @@ jobs:
         uses: ./.github/actions/setup-newgen-cache
         with:
           scope: pr-windows
+          clang-version: ${{ steps.clang.outputs.clang-version }}
 
       - name: Run Windows package tests and native smoke build
         shell: bash

@@ -1,5 +1,14 @@
 name: "Setup NewGen Clang"
-description: "Ensure Clang (>= 16) and LLD are available for LLGo NewGen builds"
+description: "Install pinned LLVM 23 (Clang 23 + LLD 23) for LLGo NewGen builds on Linux, macOS, and Windows"
+inputs:
+  llvm-major:
+    description: "Pinned LLVM major version"
+    required: false
+    default: "23"
+  windows-llvm-version:
+    description: "Pinned upstream LLVM Windows archive version"
+    required: false
+    default: "23.1.6"
 outputs:
   clang-version:
     description: "Normalized Clang version token for cache keys"
@@ -7,36 +16,199 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Ensure Clang and LLD
-      id: clang
+    - name: Install LLVM 23 on Linux
+      if: runner.os == 'Linux'
       shell: bash
+      env:
+        LLVM_MAJOR: ${{ inputs.llvm-major }}
       run: |
         set -euo pipefail
-        if [[ "${{ runner.os }}" == "Linux" ]]; then
-          need_install=0
-          if command -v clang >/dev/null 2>&1; then
-            ver="$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
-            major="${ver%%.*}"
-            if [[ -z "$major" || "$major" -lt 16 ]]; then
-              need_install=1
-            fi
-          else
-            need_install=1
+        if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" || ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" ]]; then
+          codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          sudo timeout --kill-after=30s 10m apt-get update -qq
+          sudo timeout --kill-after=30s 10m apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          # Use IPv4 explicitly because some Linux runners have no IPv6 route.
+          curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+            -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_MAJOR} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo timeout --kill-after=30s 10m apt-get update -qq
+          pkgs=("clang-${LLVM_MAJOR}" "lld-${LLVM_MAJOR}")
+          if [[ "$(dpkg --print-architecture)" == "amd64" ]]; then
+            pkgs+=("libclang-rt-${LLVM_MAJOR}-dev")
           fi
-          if ! command -v ld.lld >/dev/null 2>&1; then
-            need_install=1
-          fi
-          if [[ "$need_install" -eq 1 ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends clang lld
-          fi
+          sudo timeout --kill-after=30s 10m apt-get install -y --no-install-recommends "${pkgs[@]}"
         fi
+        echo "/usr/lib/llvm-${LLVM_MAJOR}/bin" >> "$GITHUB_PATH"
+
+    - name: Refresh Homebrew metadata on Apple Silicon
+      if: runner.os == 'macOS' && runner.arch == 'ARM64'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+      run: brew update
+
+    - name: Install LLVM 23 on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        LLVM_MAJOR: ${{ inputs.llvm-major }}
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      run: |
+        set -euo pipefail
+        # Resolve versioned alias (llvm@23 / lld@23) or unversioned formula if
+        # its stable major matches LLVM_MAJOR (mirrors upstream/main setup-deps).
+        resolve_formula() {
+          local tool="$1"
+          local formula="${tool}@${LLVM_MAJOR}"
+          if brew info --json=v2 "$formula" >/dev/null 2>&1; then
+            printf '%s\n' "$formula"
+            return 0
+          fi
+          local version
+          version="$(brew info --json=v2 "$tool" | python3 -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])')"
+          if [[ "$version" != "${LLVM_MAJOR}."* ]]; then
+            echo "$tool has version $version, expected LLVM ${LLVM_MAJOR}" >&2
+            return 1
+          fi
+          printf '%s\n' "$tool"
+        }
+
+        llvm_formula="$(resolve_formula llvm)"
+        lld_formula="$(resolve_formula lld)"
+
+        # Unlink pre-linked older llvm/lld formulae on GitHub macOS runners so
+        # Homebrew does not fail linking llvm/lld 23.
+        while IFS= read -r formula; do
+          case "${formula}" in
+            llvm|llvm@*|lld|lld@*)
+              if [[ "${formula}" != "${llvm_formula}" && "${formula}" != "${lld_formula}" ]]; then
+                brew unlink "${formula}" || true
+              fi
+              ;;
+          esac
+        done < <(brew list --formula)
+
+        missing=()
+        for formula in "${llvm_formula}" "${lld_formula}"; do
+          if ! brew list --versions "${formula}" >/dev/null 2>&1; then
+            missing+=("${formula}")
+          fi
+        done
+        if (( ${#missing[@]} > 0 )); then
+          brew install "${missing[@]}"
+        fi
+
+        llvm_bin="$(brew --prefix "${llvm_formula}")/bin"
+        lld_bin="$(brew --prefix "${lld_formula}")/bin"
+
+        # Ensure matching LLVM/LLD patch versions to avoid libLLVM mismatches.
+        clang_ver="$("${llvm_bin}/clang" -dumpversion)"
+        lld_ver="$("${lld_bin}/ld.lld" --version)"
+        if [[ "$clang_ver" != "${LLVM_MAJOR}."* || " $lld_ver " != *" LLD ${clang_ver} "* ]]; then
+          brew upgrade "${llvm_formula}" "${lld_formula}" || true
+        fi
+
+        echo "${llvm_bin}" >> "$GITHUB_PATH"
+        echo "${lld_bin}" >> "$GITHUB_PATH"
+        sdkroot="$(xcrun --show-sdk-path)"
+        echo "SDKROOT=${sdkroot}" >> "$GITHUB_ENV"
+
+    - name: Cache Windows LLVM 23 archive
+      if: runner.os == 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.tool_cache }}\llgo-llvm-archives\${{ runner.arch == 'ARM64' && format('clang+llvm-{0}-aarch64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) || format('clang+llvm-{0}-x86_64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) }}
+        key: llgo-newgen-llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v1
+
+    - name: Install LLVM 23 on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        LLVM_VERSION: ${{ inputs.windows-llvm-version }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $hostArch = if ($env:RUNNER_ARCH -eq "ARM64") { "aarch64" } else { "x86_64" }
+        $expectedSha256 = if ($env:LLVM_VERSION -eq "23.1.6") {
+          if ($env:RUNNER_ARCH -eq "ARM64") {
+            "fa5a25df6a1405fdfb9942f4d5cc73bfc3b8b31cfd43ee2fbd43bd2e3168be01"
+          } else {
+            "16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2"
+          }
+        } else {
+          ""
+        }
+        $archiveName = "clang+llvm-$env:LLVM_VERSION-$hostArch-pc-windows-msvc.tar.xz"
+        $archiveParent = Join-Path $env:RUNNER_TOOL_CACHE "llgo-llvm-archives"
+        $archive = Join-Path $archiveParent $archiveName
+        $installRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-llvm\clang+llvm-$env:LLVM_VERSION-$hostArch-pc-windows-msvc"
+        if (-not (Test-Path -LiteralPath (Join-Path $installRoot "bin\clang.exe"))) {
+          New-Item -ItemType Directory -Force $archiveParent | Out-Null
+          if (-not (Test-Path -LiteralPath $archive)) {
+            $urlAsset = $archiveName.Replace("+", "%2B")
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$urlAsset"
+            & curl.exe --fail --location --retry 5 --retry-all-errors --output $archive $url
+            if ($LASTEXITCODE -ne 0) {
+              throw "Downloading LLVM $env:LLVM_VERSION failed with exit code $LASTEXITCODE"
+            }
+          }
+          if ($expectedSha256 -ne "") {
+            $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash
+            if (-not $actual.Equals($expectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
+              throw "LLVM archive SHA-256 mismatch: got $actual, want $expectedSha256"
+            }
+          }
+          $extractParent = Join-Path $env:RUNNER_TEMP "llgo-llvm-extract"
+          $installParent = Split-Path -Parent $installRoot
+          if (Test-Path -LiteralPath $extractParent) {
+            Remove-Item -LiteralPath $extractParent -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force $extractParent, $installParent | Out-Null
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          if (-not (Test-Path -LiteralPath $sevenZip)) {
+            throw "7-Zip not found at $sevenZip"
+          }
+          & $sevenZip x -y "-o$extractParent" $archive | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Decompressing LLVM xz failed" }
+          $tar = Get-ChildItem -LiteralPath $extractParent -Filter "*.tar" | Select-Object -First 1
+          if (-not $tar) { throw "Missing tar stream in LLVM archive" }
+          & $sevenZip x -y "-o$extractParent" $tar.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Extracting LLVM tar failed" }
+          $extractedRoot = Get-ChildItem -LiteralPath $extractParent -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "bin\clang.exe") } |
+            Select-Object -First 1
+          if (-not $extractedRoot) { throw "clang.exe not found in extracted LLVM archive" }
+          if (Test-Path -LiteralPath $installRoot) {
+            Remove-Item -LiteralPath $installRoot -Recurse -Force
+          }
+          Move-Item -LiteralPath $extractedRoot.FullName -Destination $installRoot
+          Remove-Item -LiteralPath $extractParent -Recurse -Force
+        }
+        $llvmBin = Join-Path $installRoot "bin"
+        Add-Content -Encoding utf8 $env:GITHUB_PATH $llvmBin
+
+    - name: Verify pinned LLVM 23 toolchain
+      id: clang
+      shell: bash
+      env:
+        LLVM_MAJOR: ${{ inputs.llvm-major }}
+      run: |
+        set -euo pipefail
         clang --version
+        raw="$(clang --version | head -n 1)"
+        if ! printf '%s\n' "$raw" | grep -q "clang version ${LLVM_MAJOR}\."; then
+          echo "Expected LLVM ${LLVM_MAJOR}, got: ${raw}" >&2
+          exit 1
+        fi
         if command -v ld.lld >/dev/null 2>&1; then
           ld.lld --version
         elif command -v lld-link >/dev/null 2>&1; then
           lld-link --version
         fi
-        raw="$(clang --version | head -n 1)"
         key="$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
-        echo "clang-version=${key:-clang}" >> "$GITHUB_OUTPUT"
+        echo "clang-version=${key:-clang-${LLVM_MAJOR}}" >> "$GITHUB_OUTPUT"
