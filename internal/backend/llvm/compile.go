@@ -16,7 +16,10 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 )
 
-const cc1OutSentinel = "__LLGO_CC1_OUT_SENTINEL__"
+const (
+	cc1OutSentinel      = "__LLGO_CC1_OUT_SENTINEL__"
+	compileAsmWaitDelay = 5 * time.Second
+)
 
 func optLevelFlag(level backend.OptLevel) (string, error) {
 	switch level {
@@ -429,15 +432,19 @@ func (b *Backend) runCommand(exe string, args []string, irText string) error {
 // non-Apple LLVM >= 21 toolchain capable of consuming modern LLVM textual IR
 // directly (for example captures(none) parameter attributes). Unparseable
 // versions (major == 0) and Apple clang return false; useLegacyNoCapture
-// derives directly from !SupportsIR21Clang() so both predicates stay aligned.
+// applies !SupportsIR21Clang() whenever clang is configured so both predicates
+// stay aligned.
 func (b *Backend) SupportsIR21Clang() bool {
 	return b != nil && b.clangPath != "" && !b.clangIsApple && b.clangMajor >= 21
 }
 
 // CompileIRToAsm compiles LLVM textual IR to target assembly via clang -S under
 // ctx using buildClangBaseArgs (matching compileWithClang target flags and
-// ExtraArgs). A nil ctx defaults to context.Background(), and WaitDelay bounds
-// child-process pipe teardown if the clang driver spawns a -cc1 subprocess.
+// ExtraArgs). It returns the emitted assembly from stdout, raw clang stderr
+// (for caller cross-target availability checks and diagnostics), and any
+// execution error. A nil ctx defaults to context.Background(); WaitDelay
+// (compileAsmWaitDelay) and Unix process-group cancellation bound teardown if
+// the clang driver spawns a -cc1 subprocess.
 func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backend.Options) (string, string, error) {
 	if b == nil || b.clangPath == "" {
 		return "", "", errors.New("llvm: clang toolchain not found")
@@ -462,9 +469,10 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backen
 	args = append(args, "-S", "-o", "-", "-")
 
 	cmd := exec.CommandContext(ctx, b.clangPath, args...)
-	cmd.WaitDelay = 5 * time.Second
+	configureCompileAsmProc(cmd)
+	cmd.WaitDelay = compileAsmWaitDelay
 	cmd.Stdin = strings.NewReader(irText)
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err = cmd.Run()
@@ -472,10 +480,12 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backen
 }
 
 // ExtractFuncIR extracts the full LLVM textual IR definition of sym, anchored
-// to line-start `define ` headers, matching @sym( or @"sym"( strictly before
-// the header's opening '{' with identifier boundaries, and tracking brace
-// nesting (skipping string literals and comments) for single- and multi-line
-// definitions.
+// to line-start `define ` headers. It matches @sym( or @"sym"( as the defined
+// function symbol (skipping balanced return-type braces such as `{ i64, i1 }`
+// and return-attribute parens), scans past the balanced parameter list (so
+// literal-struct parameter types such as `{ i32, i32 }` do not terminate
+// extraction early), and tracks body brace nesting while skipping string
+// literals and `;` comments for both single- and multi-line definitions.
 func ExtractFuncIR(ir, sym string) string {
 	quoted, plain := `@"`+sym+`"(`, `@`+sym+`(`
 	for pos := 0; pos < len(ir); {
@@ -490,50 +500,9 @@ func ExtractFuncIR(ir, sym string) string {
 			nextPos = pos + lineEnd + 1
 		}
 		if strings.HasPrefix(line, "define ") {
-			hdr := line
-			if openOff := strings.IndexByte(line, '{'); openOff >= 0 {
-				hdr = line[:openOff]
-			}
-			if hasBoundedIRSym(hdr, quoted) || hasBoundedIRSym(hdr, plain) {
-				depth := 0
-				inStr, inComment, escaped := false, false, false
-				for i := pos; i < len(ir); i++ {
-					c := ir[i]
-					if inComment {
-						if c == '\n' {
-							inComment = false
-						}
-						continue
-					}
-					if inStr {
-						if escaped {
-							escaped = false
-						} else if c == '\\' {
-							escaped = true
-						} else if c == '"' {
-							inStr = false
-						}
-						continue
-					}
-					switch c {
-					case ';':
-						inComment = true
-					case '"':
-						inStr = true
-					case '{':
-						depth++
-					case '}':
-						if depth > 0 {
-							depth--
-							if depth == 0 {
-								end := i + 1
-								if end < len(ir) && ir[end] == '\n' {
-									end++
-								}
-								return ir[pos:end]
-							}
-						}
-					}
+			if paramOff, ok := matchDefineHeader(line, quoted, plain); ok {
+				if end, found := findFuncBodyEnd(ir, pos+paramOff); found {
+					return ir[pos:end]
 				}
 				return ir[pos:]
 			}
@@ -543,17 +512,145 @@ func ExtractFuncIR(ir, sym string) string {
 	return ""
 }
 
-func hasBoundedIRSym(hdr, needle string) bool {
-	for off := 0; off < len(hdr); {
-		idx := strings.Index(hdr[off:], needle)
-		if idx < 0 {
-			return false
+func matchDefineHeader(line, quoted, plain string) (int, bool) {
+	parenDepth, braceDepth := 0, 0
+	inStr, escaped := false, false
+	for i := len("define "); i < len(line); i++ {
+		c := line[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
 		}
-		at := off + idx
-		if at == 0 || hdr[at-1] == ' ' || hdr[at-1] == '\t' {
-			return true
+		switch c {
+		case ';':
+			return -1, false
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '@':
+			if parenDepth != 0 || braceDepth != 0 {
+				continue
+			}
+			prev := line[i-1]
+			if prev != ' ' && prev != '\t' && prev != '}' && prev != '>' {
+				continue
+			}
+			if strings.HasPrefix(line[i:], quoted) {
+				return i + len(quoted) - 1, true
+			}
+			if strings.HasPrefix(line[i:], plain) {
+				return i + len(plain) - 1, true
+			}
+			return -1, false
 		}
-		off = at + 1
 	}
-	return false
+	return -1, false
+}
+
+func findFuncBodyEnd(ir string, paramOpen int) (int, bool) {
+	// First walk balanced (...) of the parameter list so literal-struct
+	// parameter types like `{ i32, i32 }` are ignored before body brace tracking.
+	parenDepth := 0
+	inStr, inComment, escaped := false, false, false
+	bodySearch := -1
+	for i := paramOpen; i < len(ir); i++ {
+		c := ir[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+			}
+			continue
+		}
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case ';':
+			inComment = true
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+				if parenDepth == 0 {
+					bodySearch = i + 1
+				}
+			}
+		}
+		if bodySearch >= 0 {
+			break
+		}
+	}
+	if bodySearch < 0 {
+		return 0, false
+	}
+
+	// Next track body `{` / `}` nesting starting at the first `{` after `)`.
+	depth := 0
+	inStr, inComment, escaped = false, false, false
+	for i := bodySearch; i < len(ir); i++ {
+		c := ir[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+			}
+			continue
+		}
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case ';':
+			inComment = true
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					end := i + 1
+					if end < len(ir) && ir[end] == '\n' {
+						end++
+					}
+					return end, true
+				}
+			}
+		}
+	}
+	return 0, false
 }

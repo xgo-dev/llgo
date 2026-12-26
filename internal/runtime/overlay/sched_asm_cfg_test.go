@@ -2,6 +2,7 @@ package overlay_test
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -74,34 +75,27 @@ type instStats struct {
 	popcountOps int
 }
 
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func (s *instStats) addInst(in asmInst) {
 	s.insts++
-	if in.isBarrier {
-		s.barriers++
-	}
-	if in.isStrongAtom {
-		s.strongAtoms++
-	}
-	if in.isAnyAtom {
-		s.anyAtoms++
-	}
+	s.barriers += boolInt(in.isBarrier)
+	s.strongAtoms += boolInt(in.isStrongAtom)
+	s.anyAtoms += boolInt(in.isAnyAtom)
+	s.indirCalls += boolInt(in.isIndirCall && !in.isTLVThunk)
+	s.osWakes += boolInt(in.isOSWake)
+	s.osWaits += boolInt(in.isOSWait)
+	s.popcountOps += boolInt(in.isPopcount)
 	if in.isDirectCall {
 		s.directCalls = append(s.directCalls, in.callee)
 	}
 	if in.isTailCall {
 		s.tailCalls = append(s.tailCalls, in.callee)
-	}
-	if in.isIndirCall && !in.isTLVThunk {
-		s.indirCalls++
-	}
-	if in.isOSWake {
-		s.osWakes++
-	}
-	if in.isOSWait {
-		s.osWaits++
-	}
-	if in.isPopcount {
-		s.popcountOps++
 	}
 }
 
@@ -128,26 +122,67 @@ func isLocalAsmLabel(tok string) bool {
 		strings.HasPrefix(tok, ".L")
 }
 
+type asmIndex struct {
+	arch   asmArch
+	lines  []string
+	labels map[string]int
+}
+
+// newAsmIndex splits module assembly once and indexes top-level function label
+// line offsets so repeated function lookups avoid O(asm size) rescans.
+func newAsmIndex(asm string, arch asmArch) *asmIndex {
+	lines := strings.Split(asm, "\n")
+	idx := &asmIndex{arch: arch, lines: lines, labels: make(map[string]int, 256)}
+	for i, line := range lines {
+		tr := strings.TrimSpace(line)
+		if tr == "" || tr[0] == '.' || tr[0] == ';' || tr[0] == '#' {
+			continue
+		}
+		var lbl, after string
+		if tr[0] == '"' {
+			endQ := strings.IndexByte(tr[1:], '"')
+			if endQ < 0 || endQ+2 >= len(tr) || tr[endQ+2] != ':' {
+				continue
+			}
+			lbl, after = tr[:endQ+2], tr[endQ+3:]
+		} else {
+			colon := strings.IndexByte(tr, ':')
+			if colon <= 0 || strings.ContainsAny(tr[:colon], " \t") {
+				continue
+			}
+			lbl, after = tr[:colon], tr[colon+1:]
+		}
+		after = strings.TrimSpace(after)
+		if after != "" && after[0] != ';' && after[0] != '#' {
+			continue
+		}
+		if _, exists := idx.labels[lbl]; !exists {
+			idx.labels[lbl] = i
+		}
+	}
+	return idx
+}
+
 func parseAsmFunc(asm, sym string, arch asmArch) (*asmFunc, error) {
+	return newAsmIndex(asm, arch).parseFunc(sym)
+}
+
+func (idx *asmIndex) parseFunc(sym string) (*asmFunc, error) {
+	arch := idx.arch
 	darwin := arch == asmArchARM64
 	cmt := ";"
 	if !darwin {
 		cmt = "#"
 	}
-	want1, want2 := sym+":", `"`+sym+`":`
+	want1, want2 := sym, `"`+sym+`"`
 	if darwin {
-		want1, want2 = "_"+sym+":", `"_`+sym+`":`
+		want1, want2 = "_"+sym, `"_`+sym+`"`
 	}
-	lines := strings.Split(asm, "\n")
-	start := -1
-	for i, line := range lines {
-		tr := strings.TrimSpace(line)
-		if strings.HasPrefix(tr, want1) || strings.HasPrefix(tr, want2) {
-			start = i
-			break
-		}
+	start, ok := idx.labels[want1]
+	if !ok {
+		start, ok = idx.labels[want2]
 	}
-	if start < 0 {
+	if !ok {
 		return nil, fmt.Errorf("missing %s function %s in assembly", arch, sym)
 	}
 
@@ -162,8 +197,8 @@ func parseAsmFunc(asm, sym string, arch asmArch) (*asmFunc, error) {
 	pendingTLV := false
 	synthSeq := 0
 
-	for i := start + 1; i < len(lines); i++ {
-		tr := strings.TrimSpace(lines[i])
+	for i := start + 1; i < len(idx.lines); i++ {
+		tr := strings.TrimSpace(idx.lines[i])
 		if strings.HasPrefix(tr, cmt+" -- End function") || strings.HasPrefix(tr, ".cfi_endproc") {
 			break
 		}
@@ -174,75 +209,81 @@ func parseAsmFunc(asm, sym string, arch asmArch) (*asmFunc, error) {
 			if fields := strings.Fields(tr); len(fields) >= 2 {
 				bname := strings.TrimSuffix(fields[1], ":")
 				if bname != "%bb.0" && len(fn.blocks[cur].insts) > 0 {
-					cur = newBlock(bname)
-					pendingTLV = false
+					cur, pendingTLV = newBlock(bname), false
 				}
 			}
 			continue
 		}
 		code := tr
-		if idx := strings.Index(code, cmt); idx >= 0 {
-			code = strings.TrimSpace(code[:idx])
+		if cOff := strings.Index(code, cmt); cOff >= 0 {
+			code = strings.TrimSpace(code[:cOff])
 		}
 		if code == "" || strings.HasPrefix(code, ".") {
 			if strings.HasPrefix(code, ".LBB") && strings.HasSuffix(code, ":") {
 				lbl := strings.TrimSuffix(code, ":")
 				if len(fn.blocks[cur].insts) == 0 && fn.blocks[cur].label != "entry" && !strings.HasPrefix(fn.blocks[cur].label, ".LBB") {
-					fn.blocks[cur].label = lbl
-					fn.byLabel[lbl] = cur
+					fn.blocks[cur].label, fn.byLabel[lbl] = lbl, cur
 				} else {
-					cur = newBlock(lbl)
-					pendingTLV = false
+					cur, pendingTLV = newBlock(lbl), false
 				}
 			}
 			continue
 		}
 		if strings.HasSuffix(code, ":") {
-			lbl := strings.TrimSuffix(code, ":")
-			if strings.HasPrefix(lbl, "LBB") || strings.HasPrefix(lbl, ".LBB") {
-				cur = newBlock(lbl)
-				pendingTLV = false
+			if lbl := strings.TrimSuffix(code, ":"); strings.HasPrefix(lbl, "LBB") || strings.HasPrefix(lbl, ".LBB") {
+				cur, pendingTLV = newBlock(lbl), false
 			}
 			continue
 		}
-		// Start a synthetic fall-through block if the previous instruction in cur
-		// was a conditional branch so every CFG block has a single branch exit.
+		// Start a synthetic fall-through block after a conditional branch so
+		// every CFG block has a single branch exit.
 		if prevs := fn.blocks[cur].insts; len(prevs) > 0 && prevs[len(prevs)-1].isCondBranch {
 			synthSeq++
-			cur = newBlock(fmt.Sprintf("%%ft.%d", synthSeq))
-			pendingTLV = false
+			cur, pendingTLV = newBlock(fmt.Sprintf("%%ft.%d", synthSeq)), false
 		}
 		fn.blocks[cur].insts = append(fn.blocks[cur].insts, classifyAsmInst(code, arch, &pendingTLV))
 	}
 
-	// Wire basic-block CFG edges from branch targets and fall-through.
+	// Mark LJTI-tainted jump-table branches BEFORE wiring final CFG edges so
+	// in.isJumpTable genuinely suppresses fall-through with no hidden reliance
+	// on br/jmp* setting isRet.
+	fn.markJumpTableBranches()
+	succs := fn.computeBlockSuccs(false)
 	for i := range fn.blocks {
-		blk := &fn.blocks[i]
+		fn.blocks[i].succs = succs[i]
+	}
+	return fn, nil
+}
+
+func isRegIndirJump(in asmInst, arch asmArch) bool {
+	return (arch == asmArchARM64 && in.op == "br") ||
+		(arch == asmArchAMD64 && (in.op == "jmp" || in.op == "jmpq") && strings.HasPrefix(strings.TrimSpace(in.operands), "*"))
+}
+
+func (f *asmFunc) computeBlockSuccs(suppressRegIndirJump bool) [][]int {
+	succs := make([][]int, len(f.blocks))
+	for i := range f.blocks {
 		fallsThrough := true
 		addSucc := func(dst int) {
-			if dst >= 0 && dst < len(fn.blocks) && !slices.Contains(blk.succs, dst) {
-				blk.succs = append(blk.succs, dst)
+			if dst >= 0 && dst < len(f.blocks) && !slices.Contains(succs[i], dst) {
+				succs[i] = append(succs[i], dst)
 			}
 		}
-		for _, in := range blk.insts {
+		for _, in := range f.blocks[i].insts {
 			if in.branchTarget != "" {
-				if dst, ok := fn.byLabel[in.branchTarget]; ok {
+				if dst, ok := f.byLabel[in.branchTarget]; ok {
 					addSucc(dst)
 				}
 			}
-			if in.isUncondBr || in.isRet || in.isTailCall || in.isJumpTable {
+			if in.isUncondBr || in.isRet || in.isTailCall || in.isJumpTable || (suppressRegIndirJump && isRegIndirJump(in, f.arch)) {
 				fallsThrough = false
 			}
 		}
-		if fallsThrough && i+1 < len(fn.blocks) {
+		if fallsThrough && i+1 < len(f.blocks) {
 			addSucc(i + 1)
 		}
 	}
-
-	// Propagate LJTI jump-table register taint across CFG blocks so only br/jmp*
-	// dispatching through a jump-table-derived register is marked isJumpTable.
-	fn.markJumpTableBranches()
-	return fn, nil
+	return succs
 }
 
 func classifyAsmInst(code string, arch asmArch, pendingTLV *bool) asmInst {
@@ -274,42 +315,34 @@ func classifyARM64Inst(in *asmInst, fields []string, pendingTLV *bool) {
 		in.isRet = true
 	case "bl":
 		if len(fields) >= 2 {
-			in.isDirectCall = true
-			in.callee = normalizeAsmSym(fields[1])
+			in.isDirectCall, in.callee = true, normalizeAsmSym(fields[1])
 		}
 	case "blr":
 		in.isIndirCall = true
 		if *pendingTLV {
-			in.isTLVThunk = true
-			*pendingTLV = false
+			in.isTLVThunk, *pendingTLV = true, false
 		}
 	case "br":
-		in.isIndirCall = true
-		in.isRet = true
+		in.isIndirCall, in.isRet = true, true
 	case "b":
 		if len(fields) >= 2 {
 			if isLocalAsmLabel(fields[1]) {
-				in.isUncondBr = true
-				in.branchTarget = fields[1]
+				in.isUncondBr, in.branchTarget = true, fields[1]
 			} else {
-				in.isTailCall = true
-				in.callee = normalizeAsmSym(fields[1])
+				in.isTailCall, in.callee = true, normalizeAsmSym(fields[1])
 			}
 		}
 	case "cbz", "cbnz", "tbz", "tbnz":
-		in.isCondBranch = true
 		parts := strings.Split(in.operands, ",")
-		in.branchTarget = strings.TrimSpace(parts[len(parts)-1])
+		in.isCondBranch, in.branchTarget = true, strings.TrimSpace(parts[len(parts)-1])
 	default:
 		if strings.HasPrefix(op, "b.") && len(fields) >= 2 {
-			in.isCondBranch = true
-			in.branchTarget = fields[1]
+			in.isCondBranch, in.branchTarget = true, fields[1]
 		}
 	}
 	for _, pfx := range []string{"stlr", "stlur", "ldar", "ldaur", "cas", "ldadd", "swp", "ldclr", "ldset", "ldeor", "ldaxr", "stlxr", "ldxr", "stxr"} {
 		if strings.HasPrefix(op, pfx) {
-			in.isStrongAtom = true
-			in.isAnyAtom = true
+			in.isStrongAtom, in.isAnyAtom = true, true
 			break
 		}
 	}
@@ -325,8 +358,7 @@ func classifyARM64Inst(in *asmInst, fields []string, pendingTLV *bool) {
 func classifyAMD64Inst(in *asmInst, fields []string) {
 	op := in.op
 	if op == "lock" {
-		in.isStrongAtom = true
-		in.isAnyAtom = true
+		in.isStrongAtom, in.isAnyAtom = true, true
 		if len(fields) >= 2 && (fields[1] == "orl" || fields[1] == "orq" || fields[1] == "addl" || fields[1] == "addq") &&
 			strings.Contains(in.raw, "(%rsp)") {
 			in.isBarrier = true
@@ -339,12 +371,10 @@ func classifyAMD64Inst(in *asmInst, fields []string) {
 	case "ret", "retq":
 		in.isRet = true
 	case "syscall":
-		in.isOSWake = true
-		in.isOSWait = true
+		in.isOSWake, in.isOSWait = true, true
 	case "xchg", "xchgb", "xchgw", "xchgl", "xchgq":
 		if strings.Contains(in.operands, "(") {
-			in.isStrongAtom = true
-			in.isAnyAtom = true
+			in.isStrongAtom, in.isAnyAtom = true, true
 		}
 	case "popcnt", "popcntw", "popcntl", "popcntq":
 		in.isPopcount = true
@@ -353,27 +383,22 @@ func classifyAMD64Inst(in *asmInst, fields []string) {
 			if strings.HasPrefix(fields[1], "*") {
 				in.isIndirCall = true
 			} else {
-				in.isDirectCall = true
-				in.callee = normalizeAsmSym(fields[1])
+				in.isDirectCall, in.callee = true, normalizeAsmSym(fields[1])
 			}
 		}
 	case "jmp", "jmpq":
 		if len(fields) >= 2 {
 			if strings.HasPrefix(fields[1], "*") {
-				in.isIndirCall = true
-				in.isRet = true
+				in.isIndirCall, in.isRet = true, true
 			} else if isLocalAsmLabel(fields[1]) {
-				in.isUncondBr = true
-				in.branchTarget = fields[1]
+				in.isUncondBr, in.branchTarget = true, fields[1]
 			} else {
-				in.isTailCall = true
-				in.callee = normalizeAsmSym(fields[1])
+				in.isTailCall, in.callee = true, normalizeAsmSym(fields[1])
 			}
 		}
 	default:
 		if strings.HasPrefix(op, "j") && len(fields) >= 2 && isLocalAsmLabel(fields[1]) {
-			in.isCondBranch = true
-			in.branchTarget = fields[1]
+			in.isCondBranch, in.branchTarget = true, fields[1]
 		}
 	}
 	if strings.Contains(in.raw, "6148914691236517205") || strings.Contains(strings.ToLower(in.raw), "0x5555555555555555") {
@@ -458,25 +483,19 @@ func stepJTTaint(in asmInst, arch asmArch, taint map[string]bool) {
 
 func (f *asmFunc) markJumpTableBranches() {
 	n := len(f.blocks)
+	succs := f.computeBlockSuccs(true)
 	inTaint := make([]map[string]bool, n)
 	for i := range n {
 		inTaint[i] = make(map[string]bool)
 	}
-	clone := func(m map[string]bool) map[string]bool {
-		out := make(map[string]bool, len(m))
-		for k, v := range m {
-			out[k] = v
-		}
-		return out
-	}
 	for changed := true; changed; {
 		changed = false
 		for i := range n {
-			cur := clone(inTaint[i])
+			cur := maps.Clone(inTaint[i])
 			for _, in := range f.blocks[i].insts {
 				stepJTTaint(in, f.arch, cur)
 			}
-			for _, succ := range f.blocks[i].succs {
+			for _, succ := range succs[i] {
 				for r := range cur {
 					if !inTaint[succ][r] {
 						inTaint[succ][r], changed = true, true
@@ -486,12 +505,10 @@ func (f *asmFunc) markJumpTableBranches() {
 		}
 	}
 	for i := range n {
-		cur := clone(inTaint[i])
+		cur := maps.Clone(inTaint[i])
 		for k := range f.blocks[i].insts {
 			in := &f.blocks[i].insts[k]
-			isRegJump := (f.arch == asmArchARM64 && in.op == "br") ||
-				(f.arch == asmArchAMD64 && (in.op == "jmp" || in.op == "jmpq") && strings.HasPrefix(strings.TrimSpace(in.operands), "*"))
-			if isRegJump && (strings.Contains(in.operands, "LJTI") || anyTaintedReg(in.operands, f.arch, cur, "")) {
+			if isRegIndirJump(*in, f.arch) && (strings.Contains(in.operands, "LJTI") || anyTaintedReg(in.operands, f.arch, cur, "")) {
 				in.isJumpTable, in.isIndirCall, in.isRet = true, false, false
 			}
 			stepJTTaint(*in, f.arch, cur)
@@ -522,23 +539,16 @@ func (f *asmFunc) wholeStats() instStats {
 func (f *asmFunc) blockHasInst(id int, pred func(asmInst) bool) bool {
 	return slices.ContainsFunc(f.blocks[id].insts, pred)
 }
-
 func (f *asmFunc) blockHasSym(id int, sym string) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return strings.Contains(in.raw, sym) })
 }
-
-func (f *asmFunc) blockCalls(id int, callee string) bool {
-	return f.blockHasInst(id, func(in asmInst) bool { return (in.isDirectCall || in.isTailCall) && in.callee == callee })
-}
-
+func (f *asmFunc) blockCalls(id int, callee string) bool { return f.blockHasAnyCall(id, callee) }
 func (f *asmFunc) blockHasAnyCall(id int, names ...string) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return (in.isDirectCall || in.isTailCall) && slices.Contains(names, in.callee) })
 }
-
 func (f *asmFunc) blockEndsWithRet(id int) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return in.isRet && !in.isIndirCall })
 }
-
 func (f *asmFunc) blockHasNonTLVIndirCall(id int) bool {
 	return f.blockHasInst(id, func(in asmInst) bool { return in.isIndirCall && !in.isTLVThunk })
 }
@@ -645,7 +655,7 @@ func (f *asmFunc) statsForPath(path []int, stopLastAtIndir bool) instStats {
 
 func (f *asmFunc) reachableSubgraph(seeds []int, allow func(int) bool) []int {
 	seen := make([]bool, len(f.blocks))
-	var out, queue []int
+	var queue []int
 	for _, s := range seeds {
 		if s >= 0 && s < len(f.blocks) && !seen[s] && (allow == nil || allow(s)) {
 			seen[s] = true
@@ -653,16 +663,14 @@ func (f *asmFunc) reachableSubgraph(seeds []int, allow func(int) bool) []int {
 		}
 	}
 	for head := 0; head < len(queue); head++ {
-		u := queue[head]
-		out = append(out, u)
-		for _, v := range f.blocks[u].succs {
+		for _, v := range f.blocks[queue[head]].succs {
 			if !seen[v] && (allow == nil || allow(v)) {
 				seen[v] = true
 				queue = append(queue, v)
 			}
 		}
 	}
-	return out
+	return queue
 }
 
 func (f *asmFunc) canReach(src, dst int, allow func(int) bool) bool {
@@ -704,13 +712,21 @@ func auditSchedHotPathsLIRAndIR(t *testing.T, label string, cgu *lir.CGU, ir str
 		if fn == nil {
 			t.Fatalf("%s: missing LIR func %s", label, sym)
 		}
+		relaxedStores := 0
 		for bi := range fn.NumBlocks() {
 			blk := fn.BlockAt(bi)
 			for vi := range blk.NumValues() {
-				if blk.Value(vi).Op == lir.OpFence {
+				v := blk.Value(vi)
+				if v.Op == lir.OpFence {
 					t.Errorf("%s: LIR %s must emit 0 OpFence instructions", label, sym)
 				}
+				if sym == "runtime.rtStepG" && v.Op == lir.OpAtomicStore && lir.AtomicOrdering(v.AuxInt) == lir.OrderMonotonic {
+					relaxedStores++
+				}
 			}
+		}
+		if sym == "runtime.rtStepG" && relaxedStores < 3 {
+			t.Errorf("%s: LIR runtime.rtStepG has %d monotonic stores, want >= 3 (preemptRunSeq + preemptInStepG)", label, relaxedStores)
 		}
 		body := llvm.ExtractFuncIR(ir, sym)
 		if body == "" {
@@ -719,25 +735,11 @@ func auditSchedHotPathsLIRAndIR(t *testing.T, label string, cgu *lir.CGU, ir str
 		if reIRFuncFence.MatchString(body) {
 			t.Errorf("%s: LLVM IR %s contains forbidden fence instruction", label, sym)
 		}
-	}
-	if stepFn := cgu.Func("runtime.rtStepG"); stepFn != nil {
-		relaxedStores := 0
-		for bi := range stepFn.NumBlocks() {
-			blk := stepFn.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				if v := blk.Value(vi); v.Op == lir.OpAtomicStore && lir.AtomicOrdering(v.AuxInt) == lir.OrderMonotonic {
-					relaxedStores++
+		if sym == "runtime.gcAllocObject" {
+			for _, bad := range []string{"atomicrmw", "cmpxchg", "store atomic", "load atomic", "runtime.gTLS"} {
+				if strings.Contains(body, bad) {
+					t.Errorf("%s: LLVM IR runtime.gcAllocObject contains forbidden %q", label, bad)
 				}
-			}
-		}
-		if relaxedStores < 3 {
-			t.Errorf("%s: LIR runtime.rtStepG has %d monotonic stores, want >= 3 (preemptRunSeq + preemptInStepG)", label, relaxedStores)
-		}
-	}
-	if body := llvm.ExtractFuncIR(ir, "runtime.gcAllocObject"); body != "" {
-		for _, bad := range []string{"atomicrmw", "cmpxchg", "store atomic", "load atomic", "runtime.gTLS"} {
-			if strings.Contains(body, bad) {
-				t.Errorf("%s: LLVM IR runtime.gcAllocObject contains forbidden %q", label, bad)
 			}
 		}
 	}

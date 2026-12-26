@@ -2,11 +2,14 @@ package llvm
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -309,6 +312,16 @@ func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
 		`define i64 @caller() { %v = call i64 @f() ret i64 %v }`,
 		`define i64 @my_f() { ret i64 7 }`,
 		`define i64 @f() { ret i64 0 }`,
+		`define { i64, i1 } @"runtime.pairRet"(i64 %x) {`,
+		`entry:`,
+		`  %r = insertvalue { i64, i1 } zeroinitializer, i64 %x, 0`,
+		`  ret { i64, i1 } %r`,
+		`}`,
+		`define void @structParam({ i32, i32 } %s, ptr captures(none) %p) "target-features"="+a,{b}" {`,
+		`entry:`,
+		`  ret void`,
+		`}`,
+		`define { i64, i1 } @singleLineBoth({ i32, i32 } %s) { ret { i64, i1 } zeroinitializer }`,
 		`define void @"runtime.multi"(ptr %p) {`,
 		`entry:`,
 		`  ; comment with } brace`,
@@ -321,6 +334,18 @@ func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
 
 	if got := ExtractFuncIR(ir, "f"); got != "define i64 @f() { ret i64 0 }\n" {
 		t.Fatalf("ExtractFuncIR(f) = %q, want exact single-line def", got)
+	}
+	pairRet := ExtractFuncIR(ir, "runtime.pairRet")
+	if !strings.HasPrefix(pairRet, `define { i64, i1 } @"runtime.pairRet"(`) || !strings.Contains(pairRet, "insertvalue { i64, i1 }") || !strings.HasSuffix(pairRet, "\n}\n") || strings.Contains(pairRet, "@structParam") {
+		t.Fatalf("ExtractFuncIR(runtime.pairRet) = %q", pairRet)
+	}
+	structParam := ExtractFuncIR(ir, "structParam")
+	if !strings.HasPrefix(structParam, "define void @structParam({ i32, i32 } %s") || !strings.Contains(structParam, "ret void") || !strings.HasSuffix(structParam, "\n}\n") || strings.Contains(structParam, "@singleLineBoth") {
+		t.Fatalf("ExtractFuncIR(structParam) = %q", structParam)
+	}
+	both := ExtractFuncIR(ir, "singleLineBoth")
+	if both != "define { i64, i1 } @singleLineBoth({ i32, i32 } %s) { ret { i64, i1 } zeroinitializer }\n" {
+		t.Fatalf("ExtractFuncIR(singleLineBoth) = %q", both)
 	}
 	multi := ExtractFuncIR(ir, "runtime.multi")
 	if !strings.HasPrefix(multi, `define void @"runtime.multi"(`) || !strings.HasSuffix(multi, "\n}\n") || strings.Contains(multi, "@tail") {
@@ -352,5 +377,38 @@ func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
 		if got := tc.b.useLegacyNoCapture(); got != tc.wantLegNC {
 			t.Errorf("%s: useLegacyNoCapture()=%v, want %v", tc.name, got, tc.wantLegNC)
 		}
+	}
+}
+
+func TestCompileIRToAsm(t *testing.T) {
+	// Verify configureCompileAsmProc wires process-group isolation on Unix.
+	cmd := exec.CommandContext(t.Context(), "true")
+	configureCompileAsmProc(cmd)
+	if runtime.GOOS != "windows" && (cmd.SysProcAttr == nil || cmd.Cancel == nil) {
+		t.Fatalf("expected Unix process-group SysProcAttr and Cancel hook on %s", runtime.GOOS)
+	}
+
+	b, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer b.Close()
+	if !b.SupportsIR21Clang() {
+		t.Skipf("skipping clang CompileIRToAsm check (clang=%q ver=%q major=%d)", b.ClangPath(), b.ClangVersion(), b.ClangMajorVersion())
+	}
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := b.CompileIRToAsm(canceledCtx, "define i64 @f() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2}); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+
+	ctx, cancel2 := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel2()
+	asm, stderr, err := b.CompileIRToAsm(ctx, "define i64 @llgo_test_zero() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2})
+	if err != nil {
+		t.Fatalf("CompileIRToAsm failed: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(asm, "llgo_test_zero") {
+		t.Fatalf("expected llgo_test_zero symbol in asm output:\n%s", asm)
 	}
 }

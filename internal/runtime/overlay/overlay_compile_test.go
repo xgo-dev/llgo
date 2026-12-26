@@ -52,9 +52,9 @@ var (
 )
 
 // compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
-// CGU keyed on the resolved PackageSet hash and target ABI dimensions. Callers
-// MUST treat the returned *lir.CGU as shared read-only state and must not
-// mutate it.
+// CGU keyed on the resolved PackageSet hash, target ABI dimensions, and CPU /
+// feature flags. Callers MUST treat the returned *lir.CGU as shared read-only
+// state and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
 	ps, err := overlay.Resolve("runtime", overlay.Config{
@@ -65,7 +65,8 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	if err != nil {
 		t.Fatalf("Resolve(runtime): %v", err)
 	}
-	cacheKey := fmt.Sprintf("%x|%s|%d|%d", ps.Hash, spec.EffectiveTriple(), spec.WordSize(), spec.PtrSize())
+	cacheKey := fmt.Sprintf("%x|%s|%d|%d|%q|%q",
+		ps.Hash, spec.EffectiveTriple(), spec.WordSize(), spec.PtrSize(), spec.CPU, spec.Features)
 
 	runtimeOverlayCGUMu.Lock()
 	if ent, ok := runtimeOverlayCGUCache[cacheKey]; ok {
@@ -80,14 +81,27 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	runtimeOverlayCGUCache[cacheKey] = ent
 	runtimeOverlayCGUMu.Unlock()
 
-	cgu, cerr := buildRuntimeOverlayCGU(spec, ps)
-	ent.cgu = cgu
-	ent.err = cerr
-	close(ent.done)
+	var cgu *lir.CGU
+	var cerr error
+	completed := false
+	defer func() {
+		if !completed {
+			ent.err = fmt.Errorf("compileRuntimeOverlayCGU: build panicked for %s", cacheKey)
+		} else {
+			ent.cgu = cgu
+			ent.err = cerr
+		}
+		if !completed || cerr != nil {
+			runtimeOverlayCGUMu.Lock()
+			delete(runtimeOverlayCGUCache, cacheKey)
+			runtimeOverlayCGUMu.Unlock()
+		}
+		close(ent.done)
+	}()
+
+	cgu, cerr = buildRuntimeOverlayCGU(spec, ps)
+	completed = true
 	if cerr != nil {
-		runtimeOverlayCGUMu.Lock()
-		delete(runtimeOverlayCGUCache, cacheKey)
-		runtimeOverlayCGUMu.Unlock()
 		t.Fatalf("%v", cerr)
 	}
 	return cgu

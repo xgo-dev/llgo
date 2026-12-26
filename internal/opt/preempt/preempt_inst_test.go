@@ -163,7 +163,7 @@ func TestPreemptLoopIRAndAsmGates(t *testing.T) {
 				t.Skipf("skipping -O2 asm check for %s (clang=%q ver=%q major=%d; requires non-Apple LLVM >= 21)",
 					tc.triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion())
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			asm, stderr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 			if err != nil {
@@ -247,13 +247,14 @@ func verifyPreemptLIR(t *testing.T, cgu *lir.CGU) {
 }
 
 var (
-	reIRAnd1023  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*and i64\s+%[A-Za-z0-9_.]+,\s*1023\b`)
-	reIRCmpZero  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (eq|ne) i64\s+(%[A-Za-z0-9_.]+),\s*0\b`)
-	reIRExpect   = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*call i1 @"?llvm\.expect\.i1"?\(i1\s+(%[A-Za-z0-9_.]+),`)
-	reIRCondBr   = regexp.MustCompile(`br i1\s+(%[A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+)`)
-	reIRUncondBr = regexp.MustCompile(`br label\s+%([A-Za-z0-9_.]+)`)
-	reIRFlagLoad = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*load atomic i32,.*rtPreemptFlag`)
-	reIRFlagCmp  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (ne|eq) i32\s+(%[A-Za-z0-9_.]+),\s*0\b`)
+	reIRAnd1023     = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*and i64\s+%[A-Za-z0-9_.]+,\s*1023\b`)
+	reIRCmpZero     = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (eq|ne) i64\s+(%[A-Za-z0-9_.]+),\s*0\b`)
+	reIRExpect      = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*call i1 @"?llvm\.expect\.i1"?\(i1\s+(%[A-Za-z0-9_.]+),`)
+	reIRCondBr      = regexp.MustCompile(`br i1\s+(%[A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+)`)
+	reIRUncondBr    = regexp.MustCompile(`br label\s+%([A-Za-z0-9_.]+)`)
+	reIRLabelTarget = regexp.MustCompile(`\blabel\s+%([A-Za-z0-9_.]+)`)
+	reIRFlagLoad    = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*load atomic i32,.*rtPreemptFlag`)
+	reIRFlagCmp     = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (ne|eq) i32\s+(%[A-Za-z0-9_.]+),\s*0\b`)
 )
 
 // verifyStridedPreemptIR structurally verifies the loop-header SSA+CFG chain
@@ -280,14 +281,27 @@ func verifyStridedPreemptIR(t *testing.T, fnIR string) {
 		blocks[cur] = append(blocks[cur], tr)
 	}
 
-	// Build block CFG successors and locate loop headers (blocks reachable from
-	// entry that can reach themselves via a non-trivial CFG cycle).
+	// Build block CFG successors (including br and single/multi-line switch
+	// terminators) and locate loop headers (blocks reachable from entry that
+	// can reach themselves via a non-trivial CFG cycle).
 	succs := make(map[string][]string, len(order))
 	for _, b := range order {
+		inSwitch := false
 		for _, l := range blocks[b] {
-			if m := reIRCondBr.FindStringSubmatch(l); m != nil {
+			code := l
+			if idx := strings.IndexByte(code, ';'); idx >= 0 {
+				code = code[:idx]
+			}
+			if inSwitch || strings.HasPrefix(code, "switch ") {
+				for _, m := range reIRLabelTarget.FindAllStringSubmatch(code, -1) {
+					succs[b] = append(succs[b], m[1])
+				}
+				inSwitch = !strings.Contains(code, "]")
+				continue
+			}
+			if m := reIRCondBr.FindStringSubmatch(code); m != nil {
 				succs[b] = append(succs[b], m[2], m[3])
-			} else if m := reIRUncondBr.FindStringSubmatch(l); m != nil {
+			} else if m := reIRUncondBr.FindStringSubmatch(code); m != nil {
 				succs[b] = append(succs[b], m[1])
 			}
 		}
@@ -446,4 +460,33 @@ func extractInnerLoopHeaderBlock(fnAsm string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func TestVerifyStridedPreemptIRSwitchInLoop(t *testing.T) {
+	ir := strings.Join([]string{
+		`define i64 @switchLoop(i64 %n) {`,
+		`entry:`,
+		`  br label %hdr`,
+		`hdr:`,
+		`  %iv = phi i64 [ 0, %entry ], [ %next, %body ]`,
+		`  %mask = and i64 %iv, 1023`,
+		`  %z = icmp eq i64 %mask, 0`,
+		`  br i1 %z, label %flag, label %body`,
+		`flag:`,
+		`  %f = load atomic i32, ptr @runtime.rtPreemptFlag monotonic, align 4`,
+		`  %nz = icmp ne i32 %f, 0`,
+		`  br i1 %nz, label %preempt, label %body`,
+		`preempt:`,
+		`  call void @runtime.preemptCheck()`,
+		`  br label %body`,
+		`body:`,
+		`  %next = add i64 %iv, 1`,
+		`  switch i64 %next, label %hdr [`,
+		`    i64 0, label %exit`,
+		`  ]`,
+		`exit:`,
+		`  ret i64 %next`,
+		`}`,
+	}, "\n")
+	verifyStridedPreemptIR(t, ir)
 }

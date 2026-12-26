@@ -475,8 +475,8 @@ func auditRTFindRunnableFastAsm(fn *asmFunc) (fastInsts int, errs []string) {
 func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 	ws := fn.wholeStats()
 	if ws.barriers != 0 || ws.anyAtoms != 0 || len(ws.directCalls) != 0 || ws.indirCalls != 0 {
-		errs = append(errs, fmt.Sprintf("gcAllocObject whole function has barriers=%d atomics=%d directCalls=%v tailCalls=%v indir=%d, want all 0",
-			ws.barriers, ws.anyAtoms, ws.directCalls, ws.tailCalls, ws.indirCalls))
+		errs = append(errs, fmt.Sprintf("gcAllocObject whole function has barriers=%d atomics=%d directCalls=%v indir=%d, want all 0",
+			ws.barriers, ws.anyAtoms, ws.directCalls, ws.indirCalls))
 	}
 	for _, tc := range ws.tailCalls {
 		if tc != "runtime.gcAllocObjectSlow" && tc != "runtime.gcAllocObjectMultiM" {
@@ -567,8 +567,9 @@ func TestSchedHotPathInstructions(t *testing.T) {
 				t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
 			}
 
+			asmIdx := newAsmIndex(asm, tc.arch)
 			mustParse := func(sym string) *asmFunc {
-				fn, perr := parseAsmFunc(asm, sym, tc.arch)
+				fn, perr := asmIdx.parseFunc(sym)
 				if perr != nil {
 					t.Fatalf("%s: %v", tc.triple, perr)
 				}
@@ -604,9 +605,11 @@ func TestSchedHotPathInstructions(t *testing.T) {
 }
 
 // TestSchedHotPathInstAnalyzerMutants feeds synthetic arm64 and x86_64 assembly
-// snippets into every hot-path auditor and proves injected barriers, atomics,
-// popcount calls, futex wakes, tail calls, and missing loop anchors are
-// rejected, while jump tables and inverted zero-branch polarities are accepted.
+// snippets into the scheduler hot-path auditors (and arm64 snippets into
+// auditGCAllocObjectAsm) and proves injected barriers, atomics, direct calls,
+// tail calls, popcount calls, futex wakes/waits, untainted indirect jumps, and
+// missing loop anchors are rejected, while LJTI-tainted jump-table branches and
+// inverted zero-branch polarities are accepted.
 func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	check := func(name, sym string, arch asmArch, asm, wantReject string, run func(*asmFunc) []string) {
 		t.Helper()
