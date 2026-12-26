@@ -56,6 +56,8 @@ func TestEmbeddedTargetMatrix_AllCheckedInJSONs(t *testing.T) {
 		}
 
 		if !spec.IsBareMetal() {
+			t.Errorf("%s: non-wasm checked-in target JSON must report IsBareMetal() (goos=%q triple=%q libc=%q tags=%v)",
+				name, spec.GOOS, spec.Triple, spec.Libc, spec.BuildTags)
 			continue
 		}
 		embeddedCount++
@@ -139,6 +141,7 @@ func TestEmbeddedTargetMatrix_KeyPresetsAndWasmProfiles(t *testing.T) {
 		{"avr", "avr", 2, 2, true, false, "picolibc", "avr"},
 		{"atmega328p", "avr", 2, 2, true, false, "picolibc", "avr"},
 		{"esp32", "xtensa", 4, 4, true, false, "newlib-esp32", "esp32"},
+		{"nintendoswitch", "aarch64", 8, 8, true, false, "picolibc", "nintendoswitch"},
 		{"wasi", "wasm32-unknown-wasip1", 4, 8, false, true, "", "llgo.wasm.wasi"},
 		{"wasip1", "wasm32-unknown-wasip1", 4, 8, false, true, "", "llgo.wasm.wasi"},
 		{"emscripten", "wasm32-unknown-emscripten", 4, 8, false, true, "", "llgo.wasm.emscripten"},

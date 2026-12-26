@@ -42,6 +42,13 @@ func TestLowerWasm32SelectNUnwrapsPaddedPtr(t *testing.T) {
 	bs0.Set(goir.Ret(sp.ID()))
 	pkg.AddFunc(fbS)
 
+	sigI := pkg.AddFuncType([]goir.TypeID{tStruct}, []goir.TypeID{tInt}, directive.CallConvGo, false)
+	fbI := pkg.NewFuncBuilder("example.com/w32sel.getStructInt", sigI)
+	bi0 := fbI.NewBlock()
+	si := bi0.AddOp(goir.OpSelectN, tInt, ssa.NoValue, 1, 0, 0, fbI.Param(0))
+	bi0.Set(goir.Ret(si.ID()))
+	pkg.AddFunc(fbI)
+
 	pkg.Freeze()
 	facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{EntryID: "example.com/w32sel"})
 	cgu, err := lower.Run(pkg, facts, lower.Options{
@@ -56,17 +63,37 @@ func TestLowerWasm32SelectNUnwrapsPaddedPtr(t *testing.T) {
 	if fn == nil {
 		t.Fatal("missing LIR func example.com/w32sel.getStructPtr")
 	}
-	selectCount := 0
+	var selects []*lir.Value
 	for bi := 0; bi < fn.NumBlocks(); bi++ {
 		blk := fn.Block(fn.EntryBlock() + lir.BlockID(bi))
 		for vi := 0; vi < blk.NumValues(); vi++ {
-			if blk.Value(vi).Op == lir.OpSelectN {
-				selectCount++
+			if val := blk.Value(vi); val.Op == lir.OpSelectN {
+				selects = append(selects, val)
 			}
 		}
 	}
-	if selectCount != 2 {
-		t.Fatalf("expected 2-step OpSelectN unwrapping {ptr, i32} -> ptr, got %d", selectCount)
+	if len(selects) != 2 {
+		t.Fatalf("expected 2-step OpSelectN unwrapping {ptr, i32} -> ptr, got %d", len(selects))
+	}
+	if selects[0].Type().Kind() != lir.PhysStruct || selects[0].Type().NumFields() != 2 || selects[1].Type().Kind() != lir.PhysPtr {
+		t.Fatalf("unexpected OpSelectN types: step0=%s step1=%s", selects[0].Type(), selects[1].Type())
+	}
+
+	fnI := cgu.Func("example.com/w32sel.getStructInt")
+	if fnI == nil {
+		t.Fatal("missing LIR func example.com/w32sel.getStructInt")
+	}
+	intSelects := 0
+	for bi := 0; bi < fnI.NumBlocks(); bi++ {
+		blk := fnI.Block(fnI.EntryBlock() + lir.BlockID(bi))
+		for vi := 0; vi < blk.NumValues(); vi++ {
+			if blk.Value(vi).Op == lir.OpSelectN {
+				intSelects++
+			}
+		}
+	}
+	if intSelects != 1 {
+		t.Fatalf("expected 1 OpSelectN for non-pointer field, got %d", intSelects)
 	}
 
 	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})

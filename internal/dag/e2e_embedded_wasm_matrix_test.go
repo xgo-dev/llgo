@@ -662,8 +662,9 @@ func main() {
 }
 
 // TestE2E_EmbeddedWasmMatrix_AllEmbeddedPresetsIR compiles a freestanding Go
-// program to LLVM IR (and .o when host clang supports the triple) across every
-// built-in bare-metal preset and representative targets/*.json families.
+// program to LLVM IR across every built-in bare-metal preset and representative
+// targets/*.json families in parallel, emitting full clang objects only on a
+// representative subset of ISA families (while QEMU/ESP32 tests cover the rest).
 func TestE2E_EmbeddedWasmMatrix_AllEmbeddedPresetsIR(t *testing.T) {
 	be, drv := newPureIRDriver(t)
 	targetsDir := filepath.Join("..", "..", "targets")
@@ -689,28 +690,25 @@ func main() {
 }
 `)
 
-	builtinPresets := []string{
-		"thumbv6m-none-eabi", "thumbv7m-none-eabi", "thumbv7em-none-eabi", "thumbv7em-none-eabihf",
-		"riscv32-none", "esp32c3-none", "riscv64-none", "aarch64-none-elf",
-	}
-	boardPresets := []string{
-		"cortex-m-qemu", "cortex-m-mps2", "cortex-m0", "cortex-m33", "bluepill",
-		"pico", "microbit", "riscv-qemu", "riscv64", "k210", "esp32c3", "gameboy-advance",
-	}
-	type presetCase struct {
-		name    string
-		builtin bool
-	}
-	cases := make([]presetCase, 0, len(builtinPresets)+len(boardPresets))
-	for _, n := range builtinPresets {
-		cases = append(cases, presetCase{n, true})
-	}
-	for _, n := range boardPresets {
-		cases = append(cases, presetCase{n, false})
+	cases := []struct {
+		name             string
+		builtin, emitObj bool
+	}{
+		{"thumbv6m-none-eabi", true, true}, {"thumbv7m-none-eabi", true, false},
+		{"thumbv7em-none-eabi", true, false}, {"thumbv7em-none-eabihf", true, false},
+		{"riscv32-none", true, false}, {"esp32c3-none", true, false},
+		{"riscv64-none", true, true}, {"aarch64-none-elf", true, true},
+		{"cortex-m-qemu", false, false}, {"cortex-m-mps2", false, false},
+		{"cortex-m0", false, false}, {"cortex-m33", false, false},
+		{"bluepill", false, false}, {"pico", false, false},
+		{"microbit", false, false}, {"riscv-qemu", false, false},
+		{"riscv64", false, false}, {"k210", false, false},
+		{"esp32c3", false, false}, {"gameboy-advance", false, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var spec *target.Spec
 			var err error
 			if tc.builtin {
@@ -721,11 +719,11 @@ func main() {
 			if err != nil {
 				t.Fatalf("Resolve(%s): %v", tc.name, err)
 			}
-			canObj := probeClangForTriple(t, be, spec.EffectiveTriple())
+			emitObj := tc.emitObj && probeClangForTriple(t, be, spec.EffectiveTriple())
 			arts, _, err := drv.InspectPackages(context.Background(), build.Config{
 				Dir: modDir, Target: spec, CRTMode: build.CRTNone,
-				OptLevel: build.OptOs, GCProfile: "none", CoroMode: "none",
-			}, canObj, ".")
+				OptLevel: build.OptOs, GCProfile: "none", CoroMode: "none", Jobs: 1,
+			}, emitObj, ".")
 			if err != nil {
 				t.Fatalf("InspectPackages(%s): %v", tc.name, err)
 			}
@@ -735,7 +733,7 @@ func main() {
 			if !strings.Contains(mainArt.IR, wantTriple) {
 				t.Fatalf("%s IR missing %s", tc.name, wantTriple)
 			}
-			if canObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x7fELF") {
+			if emitObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x7fELF") {
 				t.Fatalf("%s expected ELF object, got %d bytes", tc.name, len(mainArt.Object))
 			}
 		})

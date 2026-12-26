@@ -339,6 +339,12 @@ func bmAEABIMemclr8(dst unsafe.Pointer, n uintptr) {
 
 // Soft-float IEEE-754 equality helpers for freestanding 32-bit bare-metal
 // targets without hardware FPU (e.g. RV32IMAC/RV32IMC and Cortex-M0/M3).
+// Intentionally scoped to equality only (== / !=); ordering (<, <=, >, >=) and
+// soft-float arithmetic helpers are not yet defined here and require linking
+// compiler-rt or libgcc. The uint32/uint64 bit-pattern signatures match the
+// soft-float PCS (operands passed in integer registers); this is harmless on
+// hard-float targets (e.g. thumbv7em-none-eabihf) because LLVM lowers FP
+// comparisons to hardware instructions and never emits these libcalls there.
 // Defined weak so compiler-rt or libgcc cleanly overrides them when linked.
 
 //go:nosplit

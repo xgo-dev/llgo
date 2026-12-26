@@ -437,7 +437,7 @@ func finalizeSpec(spec *Spec) {
 	if goarchLower == "wasm" || goarchLower == "wasm32" || goarchLower == "wasm64" || strings.HasPrefix(tripleLower, "wasm") {
 		caps |= CapWasm
 	}
-	if isBareMetalSpec(spec.Triple, spec.GOOS, spec.BuildTags) {
+	if !caps.Has(CapWasm) && isBareMetalSpec(spec.Triple, spec.GOOS, spec.Libc, spec.BuildTags) {
 		caps |= CapEmbedded | CapELF
 	}
 	// Bare-metal embedded targets never use host OS syscalls or DWARF libunwind EH,

@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 func TestBuildEntryMainCGU_AllTargets(t *testing.T) {
@@ -29,6 +30,7 @@ func TestBuildEntryMainCGU_AllTargets(t *testing.T) {
 		{"linux", "386", "define i32 @main(i32 %p0, ptr %p1, ptr %p2)"},
 		{"windows", "amd64", "define i32 @main(i32 %p0, ptr %p1, ptr %p2)"},
 		{"wasip1", "wasm", "define i32 @main(i32 %p0, ptr %p1)"},
+		{"js", "wasm", "define i32 @main(i32 %p0, ptr %p1)"},
 	}
 
 	inits := []string{"example.com/a.init", "example.com/b.init"}
@@ -52,9 +54,12 @@ func TestBuildEntryMainCGU_AllTargets(t *testing.T) {
 			if !strings.Contains(ir, tc.wantSig) {
 				t.Fatalf("IR missing %q:\n%s", tc.wantSig, ir)
 			}
-			if tc.goos == "wasip1" {
+			if spec.IsWasm() {
 				if !strings.Contains(ir, "define weak void @_start()") {
-					t.Fatalf("wasip1 entry IR missing weak _start trampoline:\n%s", ir)
+					t.Fatalf("%s/%s entry IR missing weak _start trampoline:\n%s", tc.goos, tc.goarch, ir)
+				}
+				if !strings.Contains(ir, "call i32 @main(i32 0, ptr null)") {
+					t.Fatalf("%s/%s weak _start must call @main(i32 0, ptr null):\n%s", tc.goos, tc.goarch, ir)
 				}
 			} else if strings.Contains(ir, "@_start(") {
 				t.Fatalf("non-wasm entry IR must not emit _start:\n%s", ir)
@@ -544,5 +549,125 @@ func TestCRTConfigValidationPICAndLibInitCache(t *testing.T) {
 		if bopts := makeBackendOptions(spec, build.Config{Mode: mode}, false, false, true); bopts.Target.RelocationModel != "pic" || spec.RelocationModel != "" {
 			t.Fatalf("mode=%d PIC=%q callerSpec=%q", mode, bopts.Target.RelocationModel, spec.RelocationModel)
 		}
+	}
+}
+
+func TestBuildEntryMainCGU_WasmTargetsAndCRTModes(t *testing.T) {
+	targetsDir := filepath.Join("..", "..", "targets")
+	cases := []struct {
+		name         string
+		goos, goarch string
+		board        string
+		wantAddrSize int64
+	}{
+		{"wasip1_wasm32", "wasip1", "wasm", "", 4},
+		{"js_wasm32", "js", "wasm", "", 4},
+		{"emscripten_wasm64", "", "", "emscripten-memory64", 8},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var spec *target.Spec
+			var err error
+			if tc.board != "" {
+				spec, err = target.ResolveWithTargetsDir("", "", tc.board, targetsDir)
+			} else {
+				spec, err = target.Resolve(tc.goos, tc.goarch, "")
+			}
+			if err != nil {
+				t.Fatalf("resolve %s: %v", tc.name, err)
+			}
+
+			// Passing initArgsEnvSym must be ignored for all Wasm targets while
+			// still emitting main(i32, ptr) and weak _start() -> main(0, null).
+			cgu, err := buildEntryMainCGUWithArgs(spec, []string{"runtime.init"}, "main.main", "runtime.initArgsEnv")
+			if err != nil {
+				t.Fatalf("buildEntryMainCGUWithArgs: %v", err)
+			}
+			if cgu.AddrSize != tc.wantAddrSize {
+				t.Fatalf("cgu.AddrSize = %d, want %d", cgu.AddrSize, tc.wantAddrSize)
+			}
+			if cgu.Func("runtime.initArgsEnv") != nil {
+				t.Fatal("wasm entry CGU must not declare runtime.initArgsEnv")
+			}
+			startFn := cgu.Func("_start")
+			if startFn == nil || startFn.Spec.Linkage != lir.LinkWeak {
+				t.Fatalf("wasm entry CGU must define weak _start, got %+v", startFn)
+			}
+			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+			if err != nil {
+				t.Fatalf("llvm.EmitIR: %v", err)
+			}
+			for _, want := range []string{
+				"define i32 @main(i32 %p0, ptr %p1)",
+				"define weak void @_start()",
+				"call i32 @main(i32 0, ptr null)",
+			} {
+				if !strings.Contains(ir, want) {
+					t.Fatalf("%s IR missing %q:\n%s", tc.name, want, ir)
+				}
+			}
+
+			// CRTNone exe emits main + weak _start without crt1-command.o or --no-entry.
+			noneCfg := linker.Config{
+				Target:    spec,
+				Tools:     &toolchain.NativeToolchain{Linker: "wasm-ld"},
+				Output:    filepath.Join(t.TempDir(), tc.name+"_none.wasm"),
+				BuildMode: linker.BuildModeExe,
+				CRTMode:   linker.CRTNone,
+				Inputs:    []linker.Input{{Path: "main.o", Kind: linker.InputObject}},
+			}
+			if emit, err := linker.ShouldEmitMain(noneCfg); err != nil || !emit {
+				t.Fatalf("%s CRTNone exe ShouldEmitMain = (%v, %v), want (true, nil)", tc.name, emit, err)
+			}
+			nonePlan, err := linker.PlanLink(noneCfg)
+			if err != nil {
+				t.Fatalf("%s CRTNone PlanLink: %v", tc.name, err)
+			}
+			if slices.Contains(nonePlan.Args, "--no-entry") {
+				t.Fatalf("%s CRTNone exe must not pass --no-entry: %v", tc.name, nonePlan.Args)
+			}
+			for _, arg := range nonePlan.Args {
+				if strings.Contains(arg, "crt1-command.o") {
+					t.Fatalf("%s CRTNone exe must not pass crt1-command.o: %v", tc.name, nonePlan.Args)
+				}
+			}
+
+			// CRTSystem exe also emits main + weak _start, and passes crt1-command.o
+			// whose strong _start overrides our weak trampoline.
+			sysCfg := linker.Config{
+				Target:    spec,
+				Tools:     &toolchain.NativeToolchain{Linker: "wasm-ld", SDKPath: "/opt/wasi-sdk/share/wasi-sysroot"},
+				Output:    filepath.Join(t.TempDir(), tc.name+"_sys.wasm"),
+				BuildMode: linker.BuildModeExe,
+				CRTMode:   linker.CRTSystem,
+				Inputs:    []linker.Input{{Path: "main.o", Kind: linker.InputObject}},
+			}
+			if emit, err := linker.ShouldEmitMain(sysCfg); err != nil || !emit {
+				t.Fatalf("%s CRTSystem exe ShouldEmitMain = (%v, %v), want (true, nil)", tc.name, emit, err)
+			}
+			sysPlan, err := linker.PlanLink(sysCfg)
+			if err != nil {
+				t.Fatalf("%s CRTSystem PlanLink: %v", tc.name, err)
+			}
+			hasCRT1 := false
+			for _, arg := range sysPlan.Args {
+				if strings.HasSuffix(arg, "/crt1-command.o") {
+					hasCRT1 = true
+					break
+				}
+			}
+			if !hasCRT1 {
+				t.Fatalf("%s CRTSystem exe must pass crt1-command.o to override weak _start: %v", tc.name, sysPlan.Args)
+			}
+
+			// Reactor / c-shared never emits main or weak _start.
+			reactorCfg := noneCfg
+			reactorCfg.BuildMode = linker.BuildModeCShared
+			reactorCfg.CRTMode = linker.CRTAuto
+			if emit, err := linker.ShouldEmitMain(reactorCfg); err != nil || emit {
+				t.Fatalf("%s c-shared ShouldEmitMain = (%v, %v), want (false, nil)", tc.name, emit, err)
+			}
+		})
 	}
 }
