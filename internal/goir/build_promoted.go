@@ -53,6 +53,14 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			if !ok || fn == nil {
 				continue
 			}
+			// For an unexported promoted method owned by a foreign package, emit
+			// a bodyless external declaration for the embedded concrete method so
+			// reflectdata sees its signature without colliding with
+			// same-named local unexported methods on concreteGoT.
+			if !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+				b.ensureExternalPromotedMethodDecl(fn)
+				continue
+			}
 			wrapSym := "(" + recvName + ")." + fn.Name()
 			if b.pkg.Func(wrapSym).IsDefined() || b.thunkEmitted[wrapSym] {
 				continue
@@ -163,4 +171,25 @@ func (b *pkgBuilder) boxedMethodSym(concreteGoT gotypes.Type, sel *gotypes.Selec
 		return fmt.Sprintf("(%s).%s", canonicalTypeName(concreteGoT, b.localNamedScope), fn.Name())
 	}
 	return b.funcSym(fn)
+}
+
+func (b *pkgBuilder) ensureExternalPromotedMethodDecl(fn *gotypes.Func) {
+	if fn == nil {
+		return
+	}
+	fnSig, ok := fn.Type().(*gotypes.Signature)
+	if !ok || fnSig == nil || fnSig.Recv() == nil {
+		return
+	}
+	if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
+		return
+	}
+	targetSym := b.funcSym(fn)
+	if targetSym == "" || b.pkg.Func(targetSym).Valid() {
+		return
+	}
+	sigID := b.types.lowerFuncSig(fnSig, directive.CallConvGo, true, false)
+	fb := b.pkg.NewFuncBuilder(targetSym, sigID)
+	fb.SetPolicy(b.basePkgPolicy())
+	b.pkg.AddFunc(fb)
 }

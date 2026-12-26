@@ -323,3 +323,49 @@ func TestMulticoreConcurrencyAndSTWGCStress(t *testing.T) {
 			totalMutex, wantMutex, totalWoke, wantWoke, totalFanIn, wantFanIn, totalPP, wantPP, totalDyn, wantDyn)
 	}
 }
+
+func TestMulticoreSyncPoolDynamicGOMAXPROCSShrink(t *testing.T) {
+	origProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(origProcs)
+
+	var pools [4]sync.Pool
+	for i := range pools {
+		pools[i].New = func() any { return make([]byte, 32) }
+	}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for w := range 6 {
+		id := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				p := &pools[(id+i)%len(pools)]
+				buf := p.Get().([]byte)
+				buf[0] = byte(id + i)
+				p.Put(buf)
+				if i&63 == 0 {
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+
+	seq := []int{4, 3, 2, 1, 4, 3, 1, 2, 4, 3}
+	for round := range 20 {
+		runtime.GOMAXPROCS(seq[round%len(seq)])
+		runtime.Gosched()
+		// Trigger GC so sync.poolCleanup clears p.local and forces pinSlow()
+		// under active concurrent GOMAXPROCS shrink transitions.
+		if round%2 == 0 {
+			runtime.GC()
+		}
+	}
+	close(stop)
+	wg.Wait()
+}

@@ -605,6 +605,21 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 		if !ok || fn == nil {
 			continue
 		}
+		if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+			fnSig, _ := fn.Type().(*gotypes.Signature)
+			if fnSig == nil || fnSig.Recv() == nil {
+				continue
+			}
+			if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
+				continue
+			}
+			out = append(out, IfaceImpl{
+				SlotKey:        canonicalIfaceSlotKey(fn, b.localNamedScope),
+				ConcreteMethod: b.funcSym(fn),
+				Receiver:       recvName,
+			})
+			continue
+		}
 		slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
 		var concreteSym string
 		if isDirect {
