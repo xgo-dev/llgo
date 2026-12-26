@@ -34,6 +34,7 @@ type pkgCodegenPlan struct {
 	goShardCount   int
 	goShardKeys    [][32]byte
 	goShardRefs    []ArtifactRef
+	goShardHits    []bool
 	asmManifestKey [32]byte
 	asmHit         bool
 	asmReady       []ArtifactRef

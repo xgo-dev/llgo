@@ -55,6 +55,20 @@ func TestBackendCompileCGUFrozenSkipsDoubleVerifyAndRejectsUnfrozenOrMutated(t *
 		t.Fatal("CompileCGU(frozen) emitted empty IR")
 	}
 
+	// 1b. EmitIR also takes the O(1) frozen fast path without re-verifying.
+	beforeEmit := lir.SnapshotVerifyStats()
+	emittedIR, err := llvm.EmitIR(frozenCGU, opts)
+	if err != nil {
+		t.Fatalf("EmitIR(frozen): %v", err)
+	}
+	afterEmit := lir.SnapshotVerifyStats()
+	if afterEmit.CGUsVerified-beforeEmit.CGUsVerified != 0 {
+		t.Fatalf("EmitIR on frozen CGU re-ran Verify (delta=%d, want 0)", afterEmit.CGUsVerified-beforeEmit.CGUsVerified)
+	}
+	if emittedIR != outFrozen.IR {
+		t.Fatal("EmitIR(frozen) and CompileCGU(frozen) emitted different LLVM IR")
+	}
+
 	// 2. Unfrozen valid CGU STILL runs Verify() and emits identical IR.
 	unfrozenCGU := buildValidFrozenTestCGU("example.com/frozenok")
 	beforeUnf := lir.SnapshotVerifyStats()

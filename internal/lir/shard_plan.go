@@ -191,6 +191,20 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	// 1. Group F + F$resume pairs into atomic units sorted by canonical baseSym.
+	// Cache FuncWeight per function index so unit building and final shard
+	// weight summation each walk function blocks at most once.
+	funcWeights := make([]int, fc.NumFuncs())
+	for i := range funcWeights {
+		funcWeights[i] = -1
+	}
+	cachedFuncWeight := func(fi int) int {
+		if w := funcWeights[fi]; w >= 0 {
+			return w
+		}
+		w := fc.FuncAt(fi).Weight()
+		funcWeights[fi] = w
+		return w
+	}
 	var units []plannedUnit
 	for _, fi := range defFuncIdxs {
 		ff := fc.FuncAt(fi)
@@ -204,11 +218,11 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		u := plannedUnit{
 			baseSym:  sym,
 			funcIdxs: []int{fi},
-			weight:   ff.Weight(),
+			weight:   cachedFuncWeight(fi),
 		}
 		if resIdx, hasRes := defFuncIdxBySym[sym+"$resume"]; hasRes {
 			u.funcIdxs = append(u.funcIdxs, resIdx)
-			u.weight += fc.FuncAt(resIdx).Weight()
+			u.weight += cachedFuncWeight(resIdx)
 		}
 		units = append(units, u)
 	}
@@ -509,7 +523,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 			return nil, derr
 		}
 		e.debugSubprogIdxs = subprogs
-		e.Weight = computePlannedShardWeight(fc, &e)
+		e.Weight = computePlannedShardWeight(fc, &e, cachedFuncWeight)
 		e.ContentHash = hashPlannedShard(cgu, &e, promotedSym, scratch)
 		entries[sIdx] = e
 	}
@@ -663,13 +677,13 @@ func declLinkVis(link Linkage, vis Visibility) (Linkage, Visibility) {
 	}
 }
 
-func computePlannedShardWeight(fc FrozenCGU, entry *ShardPlanEntry) int {
+func computePlannedShardWeight(fc FrozenCGU, entry *ShardPlanEntry, funcWeight func(int) int) int {
 	total := 0
 	for _, fi := range entry.funcIndices {
-		total += fc.FuncAt(fi).Weight()
+		total += funcWeight(fi)
 	}
 	for _, fi := range entry.helperIndices {
-		total += fc.FuncAt(fi).Weight()
+		total += funcWeight(fi)
 	}
 	for _, gi := range entry.globalIndices {
 		total += 1 + fc.Global(gi).DataLen()/64
