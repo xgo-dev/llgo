@@ -398,8 +398,12 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			keptSecs[i].Offset = 0
 			continue
 		}
+		// Align section payloads relative to segDataStart (matching LLVM's
+		// MachObjectWriter, where section_64.align governs segment-relative
+		// layout rather than absolute file offset) so load-command padding
+		// never inflates LC_SEGMENT_64.filesize past vmsize.
 		align := 1 << min(keptSecs[i].Align, 12)
-		if rem := (baseOff + body.Len()) % align; rem != 0 {
+		if rem := body.Len() % align; rem != 0 {
 			body.Write(make([]byte, align-rem))
 		}
 		keptSecs[i].Offset = uint32(baseOff + body.Len())
@@ -424,6 +428,9 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 	for i := range otherCmd {
 		oc := &otherCmd[i]
 		if oc.dataSz == 0 {
+			if oc.cmd == machoCmdDataInCode || oc.cmd == machoCmdLinkerOptHint {
+				le.PutUint32(oc.raw[8:12], 0)
+			}
 			continue
 		}
 		if int(oc.dataOff+oc.dataSz) > len(rawObj) {
@@ -466,7 +473,7 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 	segHdr.Nsect = uint32(len(keptSecs))
 	segHdr.Offset = segDataStart
 	segHdr.Filesz = segDataEnd - segDataStart
-	segHdr.Memsz = nextVM - segHdr.Addr
+	segHdr.Memsz = max(nextVM-segHdr.Addr, segHdr.Filesz)
 
 	var out bytes.Buffer
 	out.Grow(baseOff + body.Len())

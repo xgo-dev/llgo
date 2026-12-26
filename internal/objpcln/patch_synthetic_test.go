@@ -58,12 +58,86 @@ func assertExtractedSynthPCLN(t *testing.T, format string, funcs []*FuncRecord) 
 	}
 }
 
+func assertMachOSegmentInvariants(t *testing.T, raw []byte) *macho.File {
+	t.Helper()
+	mf, err := macho.NewFile(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("macho.NewFile: %v", err)
+	}
+	var seg *macho.Segment
+	for _, load := range mf.Loads {
+		if s, ok := load.(*macho.Segment); ok {
+			seg = s
+			break
+		}
+	}
+	if seg == nil {
+		mf.Close()
+		t.Fatal("Mach-O missing LC_SEGMENT_64")
+	}
+	if seg.Filesz > seg.Memsz {
+		mf.Close()
+		t.Fatalf("LC_SEGMENT_64 filesize (%#x) > vmsize (%#x)", seg.Filesz, seg.Memsz)
+	}
+	fileLen := uint64(len(raw))
+	if seg.Offset+seg.Filesz > fileLen {
+		mf.Close()
+		t.Fatalf("LC_SEGMENT_64 file range [%#x,%#x) exceeds file size %#x", seg.Offset, seg.Offset+seg.Filesz, fileLen)
+	}
+	type span struct {
+		start, end uint64
+		name       string
+	}
+	var fileSpans []span
+	segEnd := seg.Offset + seg.Filesz
+	for _, sec := range mf.Sections {
+		if sec.Addr < seg.Addr || sec.Addr+sec.Size > seg.Addr+seg.Memsz {
+			mf.Close()
+			t.Fatalf("section %s,%s VM range [%#x,%#x) outside segment [%#x,%#x)",
+				sec.Seg, sec.Name, sec.Addr, sec.Addr+sec.Size, seg.Addr, seg.Addr+seg.Memsz)
+		}
+		if isMachOZerofill(sec.Flags) {
+			if sec.Offset != 0 {
+				mf.Close()
+				t.Fatalf("zerofill section %s,%s has non-zero file offset %#x", sec.Seg, sec.Name, sec.Offset)
+			}
+		} else {
+			off := uint64(sec.Offset)
+			if off < seg.Offset || off+sec.Size > segEnd {
+				mf.Close()
+				t.Fatalf("section %s,%s file range [%#x,%#x) outside segment [%#x,%#x)",
+					sec.Seg, sec.Name, off, off+sec.Size, seg.Offset, segEnd)
+			}
+			if sec.Size > 0 {
+				fileSpans = append(fileSpans, span{off, off + sec.Size, sec.Seg + "," + sec.Name})
+			}
+		}
+		if sec.Nreloc > 0 {
+			rStart := uint64(sec.Reloff)
+			rEnd := rStart + uint64(sec.Nreloc)*8
+			if rEnd > fileLen || (rStart < segEnd && rEnd > seg.Offset) {
+				mf.Close()
+				t.Fatalf("section %s,%s relocs [%#x,%#x) invalid vs segment [%#x,%#x) / file %#x",
+					sec.Seg, sec.Name, rStart, rEnd, seg.Offset, segEnd, fileLen)
+			}
+		}
+	}
+	for i := range fileSpans {
+		for j := i + 1; j < len(fileSpans); j++ {
+			a, b := fileSpans[i], fileSpans[j]
+			if a.start < b.end && b.start < a.end {
+				mf.Close()
+				t.Fatalf("overlapping section file spans: %s [%#x,%#x) vs %s [%#x,%#x)",
+					a.name, a.start, a.end, b.name, b.start, b.end)
+			}
+		}
+	}
+	return mf
+}
+
 func assertPatchedMachO(t *testing.T, patched []byte, stripDWARF bool) {
 	t.Helper()
-	mf, err := macho.NewFile(bytes.NewReader(patched))
-	if err != nil {
-		t.Fatalf("macho.NewFile(patched strip=%v): %v", stripDWARF, err)
-	}
+	mf := assertMachOSegmentInvariants(t, patched)
 	defer mf.Close()
 	if sec := mf.Section("__llgo_pcln"); sec == nil || sec.Size != 48 || sec.Nreloc != 4 {
 		t.Fatalf("patched Mach-O __llgo_pcln unexpected: %+v", sec)
@@ -400,6 +474,199 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 	} {
 		if _, _, got := coffAbsPtrReloc(tc.m); got != tc.ok {
 			t.Fatalf("coffAbsPtrReloc(%#x) ok=%v, want %v", tc.m, got, tc.ok)
+		}
+	}
+}
+
+// TestPatchMachO64SegmentFileSizeWithinVMSize verifies that PatchMachO64
+// preserves LC_SEGMENT_64 invariants (filesize <= vmsize, section file/VM
+// containment, non-overlapping spans, and zeroed empty linkedit dataoff)
+// across high-alignment sections where load commands end on an unaligned
+// file offset, out-of-order section addresses, and DWARF stripping.
+func TestPatchMachO64SegmentFileSizeWithinVMSize(t *testing.T) {
+	le := binary.LittleEndian
+
+	type secDef struct {
+		name, seg string
+		addr      uint64
+		align     uint32
+		flags     uint32
+		data      []byte
+	}
+
+	buildMachO := func(secs []secDef, emptyDiceOff uint32) []byte {
+		const (
+			hdrSize   = 32
+			diceCmdSz = 16
+			symCmdSz  = 24
+		)
+		segCmdSz := uint32(72 + len(secs)*80)
+		cmdTotal := segCmdSz + diceCmdSz + symCmdSz
+		dataStart := hdrSize + int(cmdTotal)
+
+		var dataBuf bytes.Buffer
+		secOff := make([]uint32, len(secs))
+		maxVM := uint64(0)
+		for i, s := range secs {
+			if end := s.addr + uint64(len(s.data)); end > maxVM {
+				maxVM = end
+			}
+			if isMachOZerofill(s.flags) {
+				continue
+			}
+			align := 1 << min(s.align, 12)
+			if rem := dataBuf.Len() % align; rem != 0 {
+				dataBuf.Write(make([]byte, align-rem))
+			}
+			secOff[i] = uint32(dataStart + dataBuf.Len())
+			dataBuf.Write(s.data)
+		}
+		segFilesz := uint64(dataBuf.Len())
+		if segFilesz > maxVM {
+			maxVM = segFilesz
+		}
+		symOff := uint32(dataStart + dataBuf.Len())
+
+		var strtab bytes.Buffer
+		strtab.WriteByte(0)
+		symNameOff := uint32(strtab.Len())
+		strtab.WriteString("_main.work\x00")
+		sym := macho.Nlist64{Name: symNameOff, Type: 0x0f, Sect: 1, Value: secs[0].addr}
+		strOff := symOff + 16
+
+		var out bytes.Buffer
+		_ = binary.Write(&out, le, macho.Magic64)
+		_ = binary.Write(&out, le, uint32(macho.CpuArm64))
+		_ = binary.Write(&out, le, uint32(0))
+		_ = binary.Write(&out, le, uint32(macho.TypeObj))
+		_ = binary.Write(&out, le, uint32(3))
+		_ = binary.Write(&out, le, cmdTotal)
+		_ = binary.Write(&out, le, uint32(0))
+		_ = binary.Write(&out, le, uint32(0))
+
+		_ = binary.Write(&out, le, uint32(macho.LoadCmdSegment64))
+		_ = binary.Write(&out, le, segCmdSz)
+		out.Write(make([]byte, 16))
+		_ = binary.Write(&out, le, uint64(0))
+		_ = binary.Write(&out, le, maxVM)
+		_ = binary.Write(&out, le, uint64(dataStart))
+		_ = binary.Write(&out, le, segFilesz)
+		_ = binary.Write(&out, le, uint32(7))
+		_ = binary.Write(&out, le, uint32(7))
+		_ = binary.Write(&out, le, uint32(len(secs)))
+		_ = binary.Write(&out, le, uint32(0))
+
+		for i, s := range secs {
+			var nb, sb [16]byte
+			copy(nb[:], s.name)
+			copy(sb[:], s.seg)
+			out.Write(nb[:])
+			out.Write(sb[:])
+			_ = binary.Write(&out, le, s.addr)
+			_ = binary.Write(&out, le, uint64(len(s.data)))
+			_ = binary.Write(&out, le, secOff[i])
+			_ = binary.Write(&out, le, s.align)
+			_ = binary.Write(&out, le, uint32(0))
+			_ = binary.Write(&out, le, uint32(0))
+			_ = binary.Write(&out, le, s.flags)
+			_ = binary.Write(&out, le, uint32(0))
+			_ = binary.Write(&out, le, uint32(0))
+			_ = binary.Write(&out, le, uint32(0))
+		}
+
+		// LC_DATA_IN_CODE with datasize=0 and potentially stale dataoff.
+		_ = binary.Write(&out, le, uint32(machoCmdDataInCode))
+		_ = binary.Write(&out, le, uint32(diceCmdSz))
+		_ = binary.Write(&out, le, emptyDiceOff)
+		_ = binary.Write(&out, le, uint32(0))
+
+		// LC_SYMTAB
+		_ = binary.Write(&out, le, uint32(macho.LoadCmdSymtab))
+		_ = binary.Write(&out, le, uint32(symCmdSz))
+		_ = binary.Write(&out, le, symOff)
+		_ = binary.Write(&out, le, uint32(1))
+		_ = binary.Write(&out, le, strOff)
+		_ = binary.Write(&out, le, uint32(strtab.Len()))
+
+		out.Write(dataBuf.Bytes())
+		_ = binary.Write(&out, le, sym)
+		out.Write(strtab.Bytes())
+		return out.Bytes()
+	}
+
+	sampleFuncs := []*FuncRecord{{
+		AsmSym:  "_main.work",
+		OrigSym: "main.work",
+		GoName:  "main.work",
+		Addr:    0,
+		FnSize:  0x40,
+		SymIdx:  0,
+	}}
+
+	cases := []struct {
+		name string
+		secs []secDef
+	}{
+		{
+			// Exact repro of the c-archive nm failure: __text has align=2^6 (64)
+			// with no zerofill sections, and 32+cmdsz is not 64-byte aligned.
+			name: "high_align_first_section",
+			secs: []secDef{
+				{"__text", "__TEXT", 0x00, 6, 0x80000400, make([]byte, 0x44)},
+				{"__const", "__TEXT", 0x44, 0, 0, make([]byte, 0x12)},
+				{"__debug_info", "__DWARF", 0x56, 0, 0x02000000, make([]byte, 0x33)},
+			},
+		},
+		{
+			// Later section has larger alignment than section 0.
+			name: "higher_align_later_section",
+			secs: []secDef{
+				{"__text", "__TEXT", 0x00, 2, 0x80000400, make([]byte, 0x40)},
+				{"__const", "__TEXT", 0x40, 6, 0, make([]byte, 0x10)},
+				{"__data", "__DATA", 0x80, 7, 0, make([]byte, 0x20)},
+				{"__debug_line", "__DWARF", 0xa0, 0, 0x02000000, make([]byte, 0x17)},
+			},
+		},
+		{
+			// Out-of-order section VM addresses where file padding exceeds orig nextVM.
+			name: "out_of_order_vm_addrs",
+			secs: []secDef{
+				{"__text", "__TEXT", 0x40, 2, 0x80000400, make([]byte, 0x04)},
+				{"__const", "__TEXT", 0x00, 6, 0, make([]byte, 0x40)},
+				{"__debug_info", "__DWARF", 0x44, 0, 0x02000000, make([]byte, 0x80)},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		raw := buildMachO(tc.secs, 0x7fffffff)
+		for _, strip := range []bool{false, true} {
+			for _, withFuncs := range []bool{true, false} {
+				var funcs []*FuncRecord
+				if withFuncs {
+					funcs = sampleFuncs
+				}
+				patched, err := PatchMachO64(raw, funcs, strip)
+				if err != nil {
+					t.Fatalf("%s(strip=%v, funcs=%v): %v", tc.name, strip, withFuncs, err)
+				}
+				mf := assertMachOSegmentInvariants(t, patched)
+				// Verify empty LC_DATA_IN_CODE dataoff was cleared to 0.
+				off := 32
+				ncmds := le.Uint32(patched[16:20])
+				for range ncmds {
+					cmd := le.Uint32(patched[off : off+4])
+					cmdSz := le.Uint32(patched[off+4 : off+8])
+					if cmd == machoCmdDataInCode {
+						if gotOff := le.Uint32(patched[off+8 : off+12]); gotOff != 0 {
+							mf.Close()
+							t.Fatalf("%s: empty LC_DATA_IN_CODE retained stale dataoff=%#x", tc.name, gotOff)
+						}
+					}
+					off += int(cmdSz)
+				}
+				mf.Close()
+			}
 		}
 	}
 }

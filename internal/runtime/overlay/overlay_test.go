@@ -220,7 +220,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"dlopen": true, "dlsym": true, "dlerror": true, "dladdr": true,
 		"_NSGetExecutablePath": true,
 		"open":                 true,
-		"fstat": true, "fstat$INODE64": true,
+		"fstat":                true, "fstat$INODE64": true,
 	}
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,

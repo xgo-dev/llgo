@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"debug/elf"
-	"debug/macho"
 	"debug/pe"
 	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -283,9 +283,10 @@ func TestExtractPatchAndStripRealObjects(t *testing.T) {
 
 	srcC := `
 static inline int leaf(int x) { return x + 7; }
-int work(int x) {
+__attribute__((aligned(128))) const unsigned long long aligned_tbl[4] = {1, 2, 3, 4};
+__attribute__((aligned(64))) int work(int x) {
 	int a = leaf(x);
-	return a * 2;
+	return a * 2 + (int)aligned_tbl[x & 3];
 }
 `
 	tmp := t.TempDir()
@@ -346,10 +347,15 @@ int work(int x) {
 				t.Fatalf("unexpected extracted funcs: %+v", funcs)
 			}
 
-			// Embedded patch with stripDWARF=true injects PCLN and removes DWARF.
+			// Embedded patch with stripDWARF=true and stripDWARF=false both preserve
+			// valid container invariants (including Mach-O LC_SEGMENT_64 filesize<=vmsize).
 			patched, err := PatchObject(raw, format, ptrSize, cgu, true, true)
 			if err != nil {
-				t.Fatalf("PatchObject: %v", err)
+				t.Fatalf("PatchObject(strip=true): %v", err)
+			}
+			patchedKeepDWARF, err := PatchObject(raw, format, ptrSize, cgu, false, true)
+			if err != nil {
+				t.Fatalf("PatchObject(strip=false): %v", err)
 			}
 			// External DWARF-only strip removes DWARF and injects NO PCLN section.
 			strippedOnly, err := StripObjectDWARF(raw, format)
@@ -359,22 +365,38 @@ int work(int x) {
 
 			switch format {
 			case FormatMachO:
-				mf, err := macho.NewFile(bytes.NewReader(patched))
-				if err != nil {
-					t.Fatal(err)
-				}
+				mf := assertMachOSegmentInvariants(t, patched)
 				if mf.Section("__llgo_pcln") == nil || mf.Section("__debug_info") != nil {
-					t.Fatalf("Mach-O patched sections unexpected")
+					t.Fatalf("Mach-O patched(strip=true) sections unexpected")
 				}
 				mf.Close()
-				ms, err := macho.NewFile(bytes.NewReader(strippedOnly))
-				if err != nil {
-					t.Fatal(err)
+				mk := assertMachOSegmentInvariants(t, patchedKeepDWARF)
+				if mk.Section("__llgo_pcln") == nil || mk.Section("__debug_info") == nil {
+					t.Fatalf("Mach-O patched(strip=false) sections unexpected")
 				}
+				mk.Close()
+				ms := assertMachOSegmentInvariants(t, strippedOnly)
 				if ms.Section("__llgo_pcln") != nil || ms.Section("__debug_info") != nil {
 					t.Fatalf("Mach-O StripObjectDWARF sections unexpected")
 				}
 				ms.Close()
+				if runtime.GOOS == "darwin" {
+					if nmPath, nerr := exec.LookPath("nm"); nerr == nil {
+						for label, blob := range map[string][]byte{
+							"patched_strip":      patched,
+							"patched_keep_dwarf": patchedKeepDWARF,
+							"stripped_only":      strippedOnly,
+						} {
+							p := filepath.Join(tmp, tc.name+"_"+label+".o")
+							if werr := os.WriteFile(p, blob, 0o600); werr != nil {
+								t.Fatal(werr)
+							}
+							if out, merr := exec.Command(nmPath, "-gU", p).CombinedOutput(); merr != nil {
+								t.Fatalf("nm -gU %s failed: %v\n%s", label, merr, out)
+							}
+						}
+					}
+				}
 			case FormatELF:
 				ef, err := elf.NewFile(bytes.NewReader(patched))
 				if err != nil {
