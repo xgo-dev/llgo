@@ -19,7 +19,18 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		return nil, errors.New("goir: invalid exported IR magic")
 	}
 	r := exportReader{b: data[len(exportIRMagic):]}
+	p, err := decodeIR(&r, false)
+	if err != nil {
+		return nil, err
+	}
+	p.exportOnly = true
+	p.frozen.Store(true)
+	return p, nil
+}
 
+// decodeIR restores the shared type, symbol, source and SSA arenas. The
+// caller restores any package-specific metadata before publishing the IR.
+func decodeIR(r *exportReader, full bool) (*Package, error) {
 	pkgPath, err := r.str()
 	if err != nil {
 		return nil, err
@@ -260,8 +271,12 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.symbols = make([]string, nSyms+1)
-	for i := 1; i <= nSyms; i++ {
+	firstSym := 1
+	if full {
+		firstSym = 0
+	}
+	p.symbols = make([]string, nSyms+firstSym)
+	for i := firstSym; i < len(p.symbols); i++ {
 		s, err := r.str()
 		if err != nil {
 			return nil, err
@@ -331,7 +346,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 			committed:      true,
 		}
 		if hasBody != 0 {
-			if err := decodeFuncBody(&r, p, rec, checkTypeID); err != nil {
+			if err := decodeFuncBody(r, p, rec, checkTypeID); err != nil {
 				return nil, err
 			}
 		}
@@ -339,6 +354,5 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		p.funcIndex[sym] = fi
 	}
 
-	p.frozen.Store(true)
 	return p, nil
 }
