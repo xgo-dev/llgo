@@ -161,7 +161,7 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		enc.WriteString(tr.name)
 		enc.WriteVarint(tr.size)
 		enc.WriteVarint(tr.align)
-		enc.WriteUint8(uint8(bincodec.PackBits(tr.hostLayout, tr.incomplete, tr.variadic, tr.hasPtrs)))
+		enc.WriteUint8(bincodec.PackBits8(tr.hostLayout, tr.incomplete, tr.variadic, tr.hasPtrs))
 		enc.WriteUint8(byte(tr.callConv))
 		enc.WriteUint8(tr.chanDir)
 		switch tr.kind {
@@ -264,7 +264,7 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 				auxType = typeRemap[vd.auxType]
 			}
 
-			mask := uint8(bincodec.PackBits(
+			mask := bincodec.PackBits8(
 				vd.mem != ssa.NoValue,
 				vd.argLen != 0,
 				vd.flags != 0,
@@ -273,7 +273,7 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 				auxType != 0,
 				vd.loc.FileIdx != 0 || vd.loc.Line != 0 || vd.loc.Col != 0,
 				vd.inlSite != 0,
-			))
+			)
 			enc.WriteUint8(mask)
 			if mask&(1<<0) != 0 {
 				enc.WriteUvarint(uint64(vd.mem))

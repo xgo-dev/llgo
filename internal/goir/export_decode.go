@@ -15,6 +15,9 @@ var errCorruptExportIR = errors.New("goir: corrupt exported IR")
 // cross-package body and signature reads.
 func DecodeExportedBodies(data []byte) (*Package, error) {
 	d := bincodec.NewDecoder(data, errCorruptExportIR)
+	// Exported function bodies permit up to 1<<22 flattened arg entries (4x the
+	// 1<<20 value cap), while all other tables pass tighter per-call limits.
+	d.SetLimits(1<<22, 0)
 	if !d.ReadMagic(exportIRMagic[:]) {
 		return nil, d.Err()
 	}

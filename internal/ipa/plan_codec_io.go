@@ -10,14 +10,14 @@ type binWriter struct {
 }
 
 func (w *binWriter) escapeSummary(es EscapeSummary) {
-	mask := uint8(bincodec.PackBits(
+	mask := bincodec.PackBits8(
 		es.known,
 		es.noEscapeParamMask != 0,
 		es.readOnlyParamMask != 0,
 		es.retAliasParamMask != 0,
 		es.envFieldNoEscapeMask != 0,
 		len(es.retSlotParamMasks) > 0,
-	))
+	)
 	w.WriteUint8(mask)
 	if mask&(1<<1) != 0 {
 		w.WriteUvarint(es.noEscapeParamMask)
@@ -38,7 +38,7 @@ func (w *binWriter) escapeSummary(es EscapeSummary) {
 
 func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
-	w.WriteUint8(uint8(bincodec.PackBits(
+	w.WriteUint8(bincodec.PackBits8(
 		fs.UsesReflect,
 		fs.UsesMethodMetadata,
 		fs.UsesDynamicIfaceAssert,
@@ -47,9 +47,9 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		fs.UsesDirectTypeLinks,
 		fs.UsesReflectTypeSynth,
 		hasBodyHash,
-	)))
+	))
 	w.WriteUint8(uint8(fs.RuntimeInit))
-	w.WriteUint8(uint8(bincodec.PackBits(
+	w.WriteUint8(bincodec.PackBits8(
 		fs.HasIndirectCall,
 		fs.LocalSuspend,
 		fs.LocalSafepoint,
@@ -57,7 +57,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		fs.HasLoop,
 		fs.IsRoot,
 		fs.InlineCandidate,
-	)))
+	))
 
 	w.WriteInternedString(fs.Sym)
 	w.WriteInternedString(fs.MethodSlotKey)

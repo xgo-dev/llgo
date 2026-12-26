@@ -49,7 +49,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range pkgKeys {
 		pf := p.packages[k]
 		w.WriteInternedString(k)
-		w.WriteUint8(uint8(bincodec.PackBits(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd)))
+		w.WriteUint8(bincodec.PackBits8(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd))
 		w.WriteCount(len(pf.PrunedInitStmts))
 		for _, idx := range pf.PrunedInitStmts {
 			w.WriteUvarint(uint64(idx))
@@ -62,13 +62,13 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range fnKeys {
 		ff := p.funcs[k]
 		w.WriteInternedString(k)
-		w.WriteUint8(uint8(bincodec.PackBits(
+		w.WriteUint8(bincodec.PackBits8(
 			ff.reachable,
 			ff.maySuspend,
 			ff.maySafepoint,
 			ff.mayPanic,
 			ff.noNormalSafepoint,
-		)))
+		))
 		w.escapeSummary(ff.escape)
 	}
 
@@ -78,7 +78,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		sf := p.ifaceSlots[k]
 		w.WriteInternedString(k)
 		w.WriteInternedString(sf.monoTarget)
-		w.WriteUint8(uint8(bincodec.PackBits(sf.hasBi, sf.noSuspend, sf.noPanic)))
+		w.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic))
 		if sf.hasBi {
 			w.WriteInternedString(sf.biTargets[0])
 			w.WriteInternedString(sf.biTargets[1])

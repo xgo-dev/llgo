@@ -203,6 +203,9 @@ func TestHugeLengthAndCorruptInputProtection(t *testing.T) {
 	} {
 		buf := append(binary.AppendUvarint(nil, tc.count), 0, 0, 0, 0)
 		d := NewDecoder(buf, nil)
+		if tc.limit > DefaultMaxItems {
+			d.SetLimits(tc.limit, 0)
+		}
 		if got := d.ReadCount(tc.limit, tc.minBytes); got != 0 || d.Err() == nil || !strings.Contains(d.Err().Error(), tc.wantSub) {
 			t.Fatalf("%s: got=%d err=%v, want substring %q", tc.name, got, d.Err(), tc.wantSub)
 		}
@@ -242,7 +245,7 @@ func TestHugeLengthAndCorruptInputProtection(t *testing.T) {
 		t.Fatal("expected error without loaded string table")
 	}
 	dBadID := NewDecoder(binary.AppendUvarint(nil, 3), nil)
-	dBadID.SetStringTable(&StringTable{strs: []string{""}})
+	dBadID.SetStringTable(&DecodedStringTable{strs: []string{""}})
 	if _ = dBadID.ReadInternedString(); dBadID.Err() == nil {
 		t.Fatal("expected error for out-of-range string ID")
 	}
@@ -281,4 +284,241 @@ func TestHugeLengthAndCorruptInputProtection(t *testing.T) {
 	if _, err := enc.Bytes(); err == nil {
 		t.Fatal("expected Encoder maxItems error")
 	}
+}
+
+func TestWriteSectionAdoptsLazyStringTable(t *testing.T) {
+	magic := [4]byte{'L', 'A', 'Z', 'Y'}
+	enc := NewEncoder(64)
+	enc.WriteSection(func(plain *Encoder) {
+		plain.WriteUint16(0x4242)
+	})
+	if enc.StringTable() != nil {
+		t.Fatal("plain section without interning should not allocate StringTable")
+	}
+	enc.WriteSection(func(s1 *Encoder) {
+		s1.WriteSection(func(s2 *Encoder) {
+			s2.WriteInternedString("hello")
+		})
+		s1.WriteInternedString("world")
+	})
+	if enc.StringTable() == nil || enc.StringTable().Len() != 2 {
+		t.Fatalf("expected adopted StringTable with 2 entries, got %v", enc.StringTable())
+	}
+	enc.WriteSection(func(s3 *Encoder) {
+		s3.WriteInternedString("hello")
+	})
+	if enc.StringTable().Len() != 2 {
+		t.Fatalf("expected deduplicated StringTable len 2, got %d", enc.StringTable().Len())
+	}
+
+	raw, err := enc.FinishEnvelope(magic[:], 3)
+	if err != nil {
+		t.Fatalf("FinishEnvelope: %v", err)
+	}
+
+	// Decode explicitly via ReadHeader + DecodeStringTable + SetStringTable.
+	dec := NewDecoder(raw, nil)
+	if !dec.ReadHeader(magic[:], 3) {
+		t.Fatalf("ReadHeader: %v", dec.Err())
+	}
+	st := DecodeStringTable(dec, 0, 0)
+	if dec.Err() != nil || st == nil || st.Len() != 2 {
+		t.Fatalf("DecodeStringTable: st=%v err=%v", st, dec.Err())
+	}
+	if s, ok := st.Lookup(0); !ok || s != "" {
+		t.Fatalf("Lookup(0) = (%q, %v)", s, ok)
+	}
+	if s, ok := st.Lookup(1); !ok || s != "hello" {
+		t.Fatalf("Lookup(1) = (%q, %v)", s, ok)
+	}
+	if s, ok := st.Lookup(2); !ok || s != "world" {
+		t.Fatalf("Lookup(2) = (%q, %v)", s, ok)
+	}
+	if _, ok := st.Lookup(3); ok {
+		t.Fatal("Lookup(3) unexpectedly succeeded")
+	}
+	dec.SetStringTable(st)
+	if dec.StringTable() != st {
+		t.Fatal("Decoder.StringTable mismatch")
+	}
+
+	plainSec := dec.ReadSection(1024)
+	if plainSec.ReadUint16() != 0x4242 || plainSec.ExpectEOF() != nil {
+		t.Fatalf("plain section mismatch: %v", plainSec.Err())
+	}
+	s1 := dec.ReadSection(1024)
+	s2 := s1.ReadSection(1024)
+	if got := s2.ReadInternedString(); got != "hello" || s2.ExpectEOF() != nil {
+		t.Fatalf("s2 got %q err=%v", got, s2.Err())
+	}
+	if got := s1.ReadInternedString(); got != "world" || s1.ExpectEOF() != nil {
+		t.Fatalf("s1 got %q err=%v", got, s1.Err())
+	}
+	s3 := dec.ReadSection(1024)
+	if got := s3.ReadInternedString(); got != "hello" || s3.ExpectEOF() != nil {
+		t.Fatalf("s3 got %q err=%v", got, s3.Err())
+	}
+	if err := dec.ExpectEOF(); err != nil {
+		t.Fatalf("ExpectEOF: %v", err)
+	}
+
+	// Nil and zero-value StringTable / DecodedStringTable edge cases.
+	var nilEncST *StringTable
+	if nilEncST.Len() != 0 {
+		t.Fatal("nil StringTable.Len() should be 0")
+	}
+	emptyEnc := NewEncoder(8)
+	nilEncST.Encode(emptyEnc)
+	emptyRaw, err := emptyEnc.Bytes()
+	if err != nil {
+		t.Fatalf("nil StringTable.Encode: %v", err)
+	}
+	emptyDec := NewDecoder(emptyRaw, nil)
+	emptyST := DecodeStringTable(emptyDec, 0, 0)
+	if emptyDec.Err() != nil || emptyST.Len() != 0 {
+		t.Fatalf("empty table decode failed: len=%d err=%v", emptyST.Len(), emptyDec.Err())
+	}
+	var nilDecST *DecodedStringTable
+	if nilDecST.Len() != 0 {
+		t.Fatal("nil DecodedStringTable.Len() should be 0")
+	}
+	if s, ok := nilDecST.Lookup(0); !ok || s != "" {
+		t.Fatalf("nil Lookup(0) = (%q, %v)", s, ok)
+	}
+	if _, ok := nilDecST.Lookup(1); ok {
+		t.Fatal("nil Lookup(1) unexpectedly succeeded")
+	}
+	var zeroDecST DecodedStringTable
+	if zeroDecST.Len() != 0 {
+		t.Fatal("zero DecodedStringTable.Len() should be 0")
+	}
+	if _, ok := zeroDecST.Lookup(1); ok {
+		t.Fatal("zero Lookup(1) unexpectedly succeeded")
+	}
+}
+
+func TestDecoderSetLimitsCapsExplicitLimits(t *testing.T) {
+	// ReadCount: explicit limit > SetLimits cap is clamped to cap; tighter limit still wins.
+	count5 := append(binary.AppendUvarint(nil, 5), make([]byte, 16)...)
+	d := NewDecoder(count5, nil)
+	d.SetLimits(4, 5)
+	if got := d.ReadCount(1<<20, 1); got != 0 || d.Err() == nil || !strings.Contains(d.Err().Error(), "exceeds limit 4") {
+		t.Fatalf("ReadCount with higher explicit limit: got=%d err=%v", got, d.Err())
+	}
+
+	count4 := append(binary.AppendUvarint(nil, 4), make([]byte, 16)...)
+	dOK := NewDecoder(count4, nil)
+	dOK.SetLimits(4, 5)
+	if got := dOK.ReadCount(1<<20, 1); got != 4 || dOK.Err() != nil {
+		t.Fatalf("ReadCount at cap: got=%d err=%v", got, dOK.Err())
+	}
+	dTight := NewDecoder(count4, nil)
+	dTight.SetLimits(10, 5)
+	if got := dTight.ReadCount(2, 1); got != 0 || dTight.Err() == nil || !strings.Contains(dTight.Err().Error(), "exceeds limit 2") {
+		t.Fatalf("ReadCount tighter explicit limit: got=%d err=%v", got, dTight.Err())
+	}
+
+	// ReadBytes and ReadString: explicit limit > SetLimits cap is clamped to cap.
+	enc := NewEncoder(32)
+	enc.WriteString("abcdef")
+	rawStr6, err := enc.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	dStr := NewDecoder(rawStr6, nil)
+	dStr.SetLimits(4, 5)
+	if got := dStr.ReadString(1 << 20); got != "" || dStr.Err() == nil || !strings.Contains(dStr.Err().Error(), "exceeds limit 5") {
+		t.Fatalf("ReadString with higher explicit limit: got=%q err=%v", got, dStr.Err())
+	}
+	dBytes := NewDecoder(rawStr6, nil)
+	dBytes.SetLimits(4, 5)
+	if got := dBytes.ReadBytes(1 << 20); got != nil || dBytes.Err() == nil || !strings.Contains(dBytes.Err().Error(), "exceeds limit 5") {
+		t.Fatalf("ReadBytes with higher explicit limit: got=%v err=%v", got, dBytes.Err())
+	}
+
+	// SetLimits(0, 0) restores defaults so 6-byte string succeeds.
+	dReset := NewDecoder(rawStr6, nil)
+	dReset.SetLimits(4, 5)
+	dReset.SetLimits(0, 0)
+	if got := dReset.ReadString(1 << 20); got != "abcdef" || dReset.Err() != nil {
+		t.Fatalf("ReadString after reset: got=%q err=%v", got, dReset.Err())
+	}
+
+	// DecodeStringTable clamps explicit maxItems/maxBytes to d's configured limits.
+	stEnc := NewEncoder(32)
+	st := NewStringTable(4)
+	for _, s := range []string{"aa", "bb", "cc"} {
+		if _, err := st.Intern(s); err != nil {
+			t.Fatalf("Intern: %v", err)
+		}
+	}
+	st.Encode(stEnc)
+	rawST, err := stEnc.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	dSTItems := NewDecoder(rawST, nil)
+	dSTItems.SetLimits(2, 100)
+	if DecodeStringTable(dSTItems, 1<<20, 1<<20) != nil || dSTItems.Err() == nil {
+		t.Fatal("expected DecodeStringTable to enforce d.maxItems cap")
+	}
+	dSTBytes := NewDecoder(rawST, nil)
+	dSTBytes.SetLimits(100, 5)
+	if DecodeStringTable(dSTBytes, 1<<20, 1<<20) != nil || dSTBytes.Err() == nil {
+		t.Fatal("expected DecodeStringTable to enforce d.maxStringSize cap")
+	}
+
+	// Child section decoders inherit SetLimits caps.
+	secEnc := NewEncoder(32)
+	secEnc.WriteSection(func(s *Encoder) {
+		s.WriteString("abcdef")
+	})
+	rawSec, err := secEnc.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	dSec := NewDecoder(rawSec, nil)
+	dSec.SetLimits(4, 5)
+	sub := dSec.ReadSection(0)
+	if got := sub.ReadString(1 << 20); got != "" || sub.Err() == nil || !strings.Contains(sub.Err().Error(), "exceeds limit 5") {
+		t.Fatalf("child section ReadString should inherit cap: got=%q err=%v", got, sub.Err())
+	}
+}
+
+func TestPackBitsAndPackBits8(t *testing.T) {
+	if got := PackBits8(); got != 0 {
+		t.Fatalf("PackBits8() = 0x%x, want 0", got)
+	}
+	if got := PackBits8(true, false, true, true, false, false, false, true); got != 0b10001101 {
+		t.Fatalf("PackBits8(...) = 0b%08b, want 0b10001101", got)
+	}
+	if got := PackBits8(true, true, true, true, true, true, true, true); got != 0xff {
+		t.Fatalf("PackBits8(8x true) = 0x%x, want 0xff", got)
+	}
+
+	if got := PackBits(); got != 0 {
+		t.Fatalf("PackBits() = 0x%x, want 0", got)
+	}
+	flags64 := make([]bool, 64)
+	flags64[0] = true
+	flags64[63] = true
+	if got := PackBits(flags64...); got != (uint64(1)<<63)|1 {
+		t.Fatalf("PackBits(64 flags) = 0x%x, want 0x%x", got, (uint64(1)<<63)|1)
+	}
+
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("%s: expected panic, got none", name)
+			}
+		}()
+		fn()
+	}
+	mustPanic("PackBits8(>8)", func() {
+		_ = PackBits8(make([]bool, 9)...)
+	})
+	mustPanic("PackBits(>64)", func() {
+		_ = PackBits(make([]bool, 65)...)
+	})
 }

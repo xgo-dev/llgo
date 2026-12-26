@@ -30,28 +30,40 @@ func effectiveLimit(v, def int) int {
 }
 
 // PackBits packs up to 64 booleans into bit positions 0..len(bs)-1 of a uint64.
+// It panics if len(bs) > 64 so callers cannot silently drop flags.
 func PackBits(bs ...bool) uint64 {
+	if len(bs) > 64 {
+		panic(fmt.Sprintf("bincodec: PackBits received %d flags (max 64)", len(bs)))
+	}
 	var m uint64
 	for i, b := range bs {
-		if b && i < 64 {
+		if b {
 			m |= 1 << uint(i)
 		}
 	}
 	return m
 }
 
-// StringTable interns distinct non-empty strings to compact 1-based uint32 IDs
-// (ID 0 is reserved for the empty string "").
+// PackBits8 packs up to 8 booleans into bit positions 0..len(bs)-1 of a uint8.
+// It panics if len(bs) > 8 so callers cannot silently drop flags via uint8 truncation.
+func PackBits8(bs ...bool) uint8 {
+	if len(bs) > 8 {
+		panic(fmt.Sprintf("bincodec: PackBits8 received %d flags (max 8)", len(bs)))
+	}
+	return uint8(PackBits(bs...))
+}
+
+// StringTable is an encoder-side string interner that maps distinct non-empty
+// strings to compact 1-based uint32 IDs (ID 0 is reserved for "").
 //
 // Wire layout: uvarint(N), uvarint(blobLen), N x uvarint(len_i >= 1), raw blob.
-// Decoding slices all entries from a single backing string allocation.
+// Use DecodeStringTable to decode wire bytes into a read-only DecodedStringTable.
 type StringTable struct {
 	maxItems int
 	maxBytes int
 	index    map[string]uint32
 	lens     []uint32
 	blob     []byte
-	strs     []string
 }
 
 // NewStringTable creates an empty StringTable pre-sized for capHint strings.
@@ -96,8 +108,8 @@ func (st *StringTable) Intern(s string) (uint32, error) {
 
 // Len returns the number of non-empty interned strings in st.
 func (st *StringTable) Len() int {
-	if len(st.strs) > 0 {
-		return len(st.strs) - 1
+	if st == nil {
+		return 0
 	}
 	return len(st.lens)
 }
@@ -107,23 +119,17 @@ func (st *StringTable) Encode(e *Encoder) {
 	if e == nil || e.err != nil {
 		return
 	}
+	if st == nil {
+		e.WriteUvarint(0)
+		e.WriteUvarint(0)
+		return
+	}
 	e.WriteUvarint(uint64(len(st.lens)))
 	e.WriteUvarint(uint64(len(st.blob)))
 	for _, n := range st.lens {
 		e.WriteUvarint(uint64(n))
 	}
 	e.WriteRaw(st.blob)
-}
-
-// Lookup resolves a 1-based string ID (or 0 for "") in a decoded StringTable.
-func (st *StringTable) Lookup(id uint64) (string, bool) {
-	if id == 0 {
-		return "", true
-	}
-	if st == nil || id >= uint64(len(st.strs)) {
-		return "", false
-	}
-	return st.strs[id], true
 }
 
 // Encoder appends deterministic binary primitives to an internal byte buffer
@@ -276,6 +282,9 @@ func (e *Encoder) WriteSection(fn func(*Encoder)) {
 	if sub.err != nil {
 		e.err = sub.err
 		return
+	}
+	if e.strTab == nil && sub.strTab != nil {
+		e.strTab = sub.strTab
 	}
 	e.WriteBytes(sub.buf)
 }

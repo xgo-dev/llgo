@@ -16,7 +16,7 @@ var (
 const rawSummaryCodecVersion uint32 = 1
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
-	return uint8(bincodec.PackBits(
+	return bincodec.PackBits8(
 		u.UsesReflect,
 		u.UsesMethodMetadata,
 		u.UsesDynamicIfaceAssert,
@@ -25,7 +25,7 @@ func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 		u.UsesDirectTypeLinks,
 		u.UsesReflectTypeSynth,
 		extraBit7,
-	))
+	)
 }
 
 func unpackReachUses(b, rt uint8) (ReachUses, bool) {
@@ -52,7 +52,7 @@ func EncodeRawSummary(s *RawSummary) ([]byte, error) {
 	w := sumWriter{Encoder: bincodec.NewInternedEncoder(4096, 256)}
 	w.WriteInternedString(s.PkgPath)
 	w.WriteRaw(s.Hash[:])
-	w.WriteUint8(uint8(bincodec.PackBits(s.Reach != nil, s.HasFuncBoxedImpls, s.HasCCallback, s.HasTypelinks)))
+	w.WriteUint8(bincodec.PackBits8(s.Reach != nil, s.HasFuncBoxedImpls, s.HasCCallback, s.HasTypelinks))
 
 	if s.Reach != nil {
 		w.reachSummary(s.Reach)
@@ -230,7 +230,7 @@ func (w *sumWriter) localEscape(le *LocalEscape) {
 			ce := &le.CallEdges[i]
 			w.WriteInternedString(ce.Callee)
 			w.WriteUvarintSlice(ce.ArgParamMasks)
-			w.WriteUint8(uint8(bincodec.PackBits(ce.RetEscapes, ce.RetMutated, ce.RetSlotMask != 0)))
+			w.WriteUint8(bincodec.PackBits8(ce.RetEscapes, ce.RetMutated, ce.RetSlotMask != 0))
 			w.optUvar(ce.RetSlotMask)
 		}
 	}
@@ -240,7 +240,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
 	w.WriteUint8(packReachUses(fs.ReachUses, hasBodyHash))
 	w.WriteUint8(uint8(fs.RuntimeInit))
-	w.WriteUint8(uint8(bincodec.PackBits(
+	w.WriteUint8(bincodec.PackBits8(
 		fs.HasIndirectCall,
 		fs.LocalSuspend,
 		fs.LocalSafepoint,
@@ -249,7 +249,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.IsRoot,
 		fs.IsDecl,
 		fs.InlineCandidate,
-	)))
+	))
 
 	w.WriteInternedString(fs.Sym)
 	w.WriteInternedString(fs.MethodSlotKey)

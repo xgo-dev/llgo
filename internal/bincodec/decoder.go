@@ -7,6 +7,39 @@ import (
 	"math"
 )
 
+func clampLimit(explicit, capLimit int) int {
+	if explicit <= 0 || explicit > capLimit {
+		return capLimit
+	}
+	return explicit
+}
+
+// DecodedStringTable is a read-only, decoder-side string table decoded from
+// wire format by DecodeStringTable. All non-empty entries slice a single
+// backing string allocation, and ID 0 always resolves to "".
+type DecodedStringTable struct {
+	strs []string
+}
+
+// Len returns the number of non-empty strings in st.
+func (st *DecodedStringTable) Len() int {
+	if st == nil || len(st.strs) == 0 {
+		return 0
+	}
+	return len(st.strs) - 1
+}
+
+// Lookup resolves a 1-based string ID (or 0 for "") in st.
+func (st *DecodedStringTable) Lookup(id uint64) (string, bool) {
+	if id == 0 {
+		return "", true
+	}
+	if st == nil || id >= uint64(len(st.strs)) {
+		return "", false
+	}
+	return st.strs[id], true
+}
+
 // Decoder reads binary primitives from a byte slice with strict bounds checks
 // and latches the first error encountered.
 type Decoder struct {
@@ -14,7 +47,7 @@ type Decoder struct {
 	pos           int
 	maxItems      int
 	maxStringSize int
-	strTab        *StringTable
+	strTab        *DecodedStringTable
 	wrapErr       error
 	err           error
 }
@@ -30,14 +63,20 @@ func NewDecoder(data []byte, wrapErr error) *Decoder {
 	}
 }
 
-// SetLimits overrides the collection count and byte/string size caps.
+// SetLimits sets the upper caps on collection counts and byte/string payload
+// sizes (values <= 0 restore DefaultMaxItems / DefaultMaxStringBytes).
+// Explicit per-call limits passed to ReadCount, ReadBytes, ReadString, and
+// DecodeStringTable are clamped to these caps.
 func (d *Decoder) SetLimits(maxItems, maxStringBytes int) {
 	d.maxItems = effectiveLimit(maxItems, DefaultMaxItems)
 	d.maxStringSize = effectiveLimit(maxStringBytes, DefaultMaxStringBytes)
 }
 
 // SetStringTable attaches st to d for interned string reads.
-func (d *Decoder) SetStringTable(st *StringTable) { d.strTab = st }
+func (d *Decoder) SetStringTable(st *DecodedStringTable) { d.strTab = st }
+
+// StringTable returns the attached DecodedStringTable, if any.
+func (d *Decoder) StringTable() *DecodedStringTable { return d.strTab }
 
 // Err returns the first error latched on d, if any.
 func (d *Decoder) Err() error { return d.err }
@@ -183,13 +222,13 @@ func (d *Decoder) ReadVarint() int64 {
 	return v
 }
 
-func (d *Decoder) readLenPrefixed(kind string, maxLen int, applyDefault bool) []byte {
+func (d *Decoder) readLenPrefixed(kind string, maxLen int, clampToStringCap bool) []byte {
 	n := d.ReadUvarint()
 	if d.err != nil {
 		return nil
 	}
-	if applyDefault {
-		maxLen = effectiveLimit(maxLen, effectiveLimit(d.maxStringSize, DefaultMaxStringBytes))
+	if clampToStringCap {
+		maxLen = clampLimit(maxLen, effectiveLimit(d.maxStringSize, DefaultMaxStringBytes))
 	}
 	if maxLen > 0 && n > uint64(maxLen) {
 		d.Failf("%s length %d exceeds limit %d", kind, n, maxLen)
@@ -206,10 +245,12 @@ func (d *Decoder) readLenPrefixed(kind string, maxLen int, applyDefault bool) []
 	return d.ReadRaw(int(n))
 }
 
-// ReadBytes reads a uvarint-length-prefixed byte slice bounded by maxLen and remaining input.
+// ReadBytes reads a uvarint-length-prefixed byte slice bounded by maxLen
+// (clamped to the decoder's byte/string cap; <=0 uses the cap) and remaining input.
 func (d *Decoder) ReadBytes(maxLen int) []byte { return d.readLenPrefixed("byte", maxLen, true) }
 
-// ReadString reads a uvarint-length-prefixed string bounded by maxLen and remaining input.
+// ReadString reads a uvarint-length-prefixed string bounded by maxLen
+// (clamped to the decoder's byte/string cap; <=0 uses the cap) and remaining input.
 func (d *Decoder) ReadString(maxLen int) string {
 	if raw := d.readLenPrefixed("string", maxLen, true); len(raw) > 0 {
 		return string(raw)
@@ -217,14 +258,15 @@ func (d *Decoder) ReadString(maxLen int) string {
 	return ""
 }
 
-// ReadCount reads a uvarint collection count and enforces both limit (<=0 uses
-// maxItems) and an overflow-safe remaining-byte bound using minRecordBytes.
+// ReadCount reads a uvarint collection count and enforces both limit (clamped
+// to the decoder's maxItems cap; <=0 uses maxItems) and an overflow-safe
+// remaining-byte bound using minRecordBytes.
 func (d *Decoder) ReadCount(limit, minRecordBytes int) int {
 	v := d.ReadUvarint()
 	if d.err != nil {
 		return 0
 	}
-	limit = effectiveLimit(limit, effectiveLimit(d.maxItems, DefaultMaxItems))
+	limit = clampLimit(limit, effectiveLimit(d.maxItems, DefaultMaxItems))
 	if v > uint64(limit) || v > uint64(math.MaxInt) {
 		d.Failf("count %d exceeds limit %d", v, limit)
 		return 0
@@ -325,14 +367,15 @@ func (d *Decoder) ReadInternedStringSliceMap() map[string][]string {
 	return out
 }
 
-// DecodeStringTable reads and validates a StringTable from d, backing all
-// decoded strings with a single string allocation.
-func DecodeStringTable(d *Decoder, maxItems, maxBytes int) *StringTable {
+// DecodeStringTable reads and validates a DecodedStringTable from d, backing
+// all decoded strings with a single string allocation. maxItems and maxBytes
+// are clamped to d's configured limits (<=0 uses d's limits).
+func DecodeStringTable(d *Decoder, maxItems, maxBytes int) *DecodedStringTable {
 	if d == nil || d.err != nil {
 		return nil
 	}
-	maxItems = effectiveLimit(maxItems, DefaultMaxItems)
-	maxBytes = effectiveLimit(maxBytes, DefaultMaxStringBytes)
+	maxItems = clampLimit(maxItems, effectiveLimit(d.maxItems, DefaultMaxItems))
+	maxBytes = clampLimit(maxBytes, effectiveLimit(d.maxStringSize, DefaultMaxStringBytes))
 	nStrs := d.ReadCount(maxItems, 2)
 	blobLen := d.ReadUvarint()
 	if d.err != nil {
@@ -375,5 +418,5 @@ func DecodeStringTable(d *Decoder, maxItems, maxBytes int) *StringTable {
 		strs[i+1] = blob[off:end]
 		off = end
 	}
-	return &StringTable{maxItems: maxItems, maxBytes: maxBytes, strs: strs}
+	return &DecodedStringTable{strs: strs}
 }
