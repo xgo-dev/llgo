@@ -158,8 +158,9 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		t.Fatal("gc_mcache.go missing gcAllocObject")
 	} else {
 		forbid := map[string]bool{
-			"gcHeapLock": true, "gcPhase": true, "gcLiveBytes": true,
-			"gcNextTarget": true, "gcSTWRequested": true, "rtAtomicLoad32": true,
+			"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
+			"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
+			"gcSTWRequested": true, "rtAtomicLoad32": true,
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && forbid[id.Name] {
@@ -193,5 +194,78 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	})
 	if !foundUnlocked {
 		t.Fatal("pprof_trace_signal.go:debugFreeOSMemory must call gcScavengeAllIdleUnlocked")
+	}
+
+	// 6. MemStats / TLAB seqlock + gcStatsLock synchronization invariants.
+	stwFuncs := parseFileFuncs("gc_stw.go")
+	hasIdent := func(fn *ast.FuncDecl, name string) bool {
+		found := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == name {
+				found = true
+			}
+			return true
+		})
+		return found
+	}
+
+	if fn := stwFuncs["gcReadMStats"]; fn == nil {
+		t.Fatal("gc_stw.go missing gcReadMStats")
+	} else {
+		for _, want := range []string{"tlabSeq", "rtAtomicLoadSeq32", "rtAtomicFence", "gcEstimateUnusedTLAB"} {
+			if !hasIdent(fn, want) {
+				t.Errorf("gc_stw.go:gcReadMStats must use %s for torn-free ARM64 seqlock reads", want)
+			}
+		}
+	}
+
+	if fn := mcacheFuncs["gcCommitTLABRefill"]; fn == nil {
+		t.Fatal("gc_mcache.go missing gcCommitTLABRefill")
+	} else {
+		for _, want := range []string{"tlabSeq", "rtAtomicStoreSeq32", "rtAtomicFence"} {
+			if !hasIdent(fn, want) {
+				t.Errorf("gc_mcache.go:gcCommitTLABRefill must use %s around local counter + TLAB publication", want)
+			}
+		}
+		if hasIdent(fn, "gcStatsLock") {
+			t.Errorf("gc_mcache.go:gcCommitTLABRefill must not acquire gcStatsLock directly while tlabSeq is odd")
+		}
+	}
+
+	for _, tc := range []struct {
+		file, name string
+		funcs      map[string]*ast.FuncDecl
+	}{
+		{"gc_mcache.go", "gcFlushTLABBin", mcacheFuncs},
+		{"gc_stw.go", "gcFlushLocalCounters", stwFuncs},
+		{"gc_stw.go", "rtReadGCAllStats", stwFuncs},
+	} {
+		fn := tc.funcs[tc.name]
+		if fn == nil {
+			t.Fatalf("%s missing %s", tc.file, tc.name)
+		}
+		if !hasIdent(fn, "gcStatsLock") {
+			t.Errorf("%s:%s must serialize counter transfers/reads under gcStatsLock", tc.file, tc.name)
+		}
+	}
+
+	if fn := stwFuncs["rtReadGCAllStats"]; fn != nil {
+		for _, forbid := range []string{"gcSTWCheck", "gcSTWPark", "gcStopTheWorld"} {
+			if hasIdent(fn, forbid) {
+				t.Errorf("gc_stw.go:rtReadGCAllStats must not call %s (ReadMemStats callers do not root *MemStats across STW)", forbid)
+			}
+		}
+	}
+
+	coreFuncs := parseFileFuncs("core.go")
+	if fn := coreFuncs["rtCollectMemSnapshot"]; fn == nil {
+		t.Fatal("core.go missing rtCollectMemSnapshot")
+	} else {
+		if !hasIdent(fn, "rtReadGCAllStats") {
+			t.Errorf("core.go:rtCollectMemSnapshot must use rtReadGCAllStats for a single coherent snapshot")
+		}
+		if hasIdent(fn, "localAllocs") {
+			t.Errorf("core.go:rtCollectMemSnapshot must not read mp.localAllocs directly outside gcReadMStats")
+		}
 	}
 }

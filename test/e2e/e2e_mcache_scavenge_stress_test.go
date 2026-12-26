@@ -109,7 +109,7 @@ func runConcurrentAllocAndWorkerChurn() uint64 {
 
 	var stopGC atomic.Bool
 	var gcWG sync.WaitGroup
-	gcWG.Add(1)
+	gcWG.Add(2)
 	go func() {
 		defer gcWG.Done()
 		procsCycle := [4]int{4, 1, 4, 2}
@@ -121,6 +121,26 @@ func runConcurrentAllocAndWorkerChurn() uint64 {
 			runtime.Gosched()
 		}
 		runtime.GOMAXPROCS(4)
+	}()
+	go func() {
+		defer gcWG.Done()
+		var prev runtime.MemStats
+		runtime.ReadMemStats(&prev)
+		for !stopGC.Load() {
+			var cur runtime.MemStats
+			runtime.ReadMemStats(&cur)
+			if cur.Mallocs < prev.Mallocs {
+				panic(fmt.Sprintf("ReadMemStats Mallocs regressed: %d -> %d", prev.Mallocs, cur.Mallocs))
+			}
+			if cur.TotalAlloc < prev.TotalAlloc {
+				panic(fmt.Sprintf("ReadMemStats TotalAlloc regressed: %d -> %d", prev.TotalAlloc, cur.TotalAlloc))
+			}
+			if cur.TotalAlloc < cur.Alloc {
+				panic(fmt.Sprintf("ReadMemStats TotalAlloc %d < Alloc %d", cur.TotalAlloc, cur.Alloc))
+			}
+			prev = cur
+			runtime.Gosched()
+		}
 	}()
 
 	var wg sync.WaitGroup
