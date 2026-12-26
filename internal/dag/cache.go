@@ -162,9 +162,11 @@ func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte,
 // ArtifactRef across concurrent waiters avoids O(waiters * objSize) buffer
 // cloning under cold builds.
 type ArtifactRef struct {
-	Path   string
-	Digest [32]byte
-	Size   int64
+	Path       string
+	Digest     [32]byte
+	Size       int64
+	PCLNPath   string   // Optional companion cached PCLN unit path (external mode)
+	PCLNDigest [32]byte // Digest of companion PCLN unit
 }
 
 type artifactFlightCall struct {

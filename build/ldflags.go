@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/xgo-dev/llgo/target"
 )
 
 // LDFlagsSpec holds parsed Go-compatible `-ldflags` options shared by build,
@@ -15,7 +17,62 @@ type LDFlagsSpec struct {
 	StringOverrides map[string]string
 	Strip           bool
 	StripDebug      bool
+	StripDebugSet   bool
 	Extra           []string
+}
+
+// EffectiveStripDebug reports whether -ldflags requests omitting DWARF debug
+// information. Matching Go's cmd/link, -s implies -w unless -w was explicitly
+// specified (so "-s -w=false" and "-w=false -s" both preserve DWARF).
+func (s LDFlagsSpec) EffectiveStripDebug() bool {
+	if s.StripDebugSet {
+		return s.StripDebug
+	}
+	return s.Strip
+}
+
+// ExplicitPreserveDebug reports whether -ldflags explicitly requested
+// preserving DWARF via -w=false.
+func (s LDFlagsSpec) ExplicitPreserveDebug() bool {
+	return s.StripDebugSet && !s.StripDebug
+}
+
+// EffectiveOmitDWARF reports whether DWARF debug metadata should be omitted for
+// a build targeting spec in mode (or IR inspection when isIR is true), given
+// explicit -g (debugInfo) and parsed -ldflags (ldSpec).
+//
+// Precedence:
+//  1. Explicit -ldflags=-w / -ldflags=-w=false always wins (regardless of -s order).
+//  2. Explicit -g preserves DWARF.
+//  3. -ldflags=-s without explicit -w implies -w (omits DWARF).
+//  4. Defaults when neither -g nor -s/-w was specified:
+//     - IR mode (`llgo ir`), Wasm, embedded/bare-metal, named targets, and
+//     Darwin c-shared default to omitting DWARF.
+//     - Hosted native executables, archives, plugins, and non-Darwin shared
+//     libraries preserve DWARF by default.
+func EffectiveOmitDWARF(spec *target.Spec, mode BuildMode, isIR, debugInfo bool, ldSpec LDFlagsSpec) bool {
+	if ldSpec.StripDebugSet {
+		return ldSpec.StripDebug
+	}
+	if debugInfo {
+		return false
+	}
+	if ldSpec.Strip {
+		return true
+	}
+	if isIR {
+		return true
+	}
+	if spec == nil {
+		return false
+	}
+	if spec.IsWasm() || spec.IsBareMetal() || spec.IsEmbedded() || isNamedTarget(spec) {
+		return true
+	}
+	if spec.IsDarwin() && mode == ModeCShared {
+		return true
+	}
+	return false
 }
 
 // ParseLDFlags parses Go-compatible `-ldflags` entries:
@@ -33,6 +90,10 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 	}
 	var tokens []string
 	for _, entry := range rawFlags {
+		trimmed := strings.TrimSpace(entry)
+		if rest, ok := strings.CutPrefix(trimmed, "all="); ok {
+			entry = rest
+		}
 		parts, err := SplitFlagString(entry)
 		if err != nil {
 			return spec, err
@@ -42,22 +103,26 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		switch {
-		case tok == "-s":
+		case tok == "-s" || tok == "--s":
 			spec.Strip = true
-		case strings.HasPrefix(tok, "-s="):
-			val, err := strconv.ParseBool(strings.TrimPrefix(tok, "-s="))
+		case strings.HasPrefix(tok, "-s=") || strings.HasPrefix(tok, "--s="):
+			_, valStr, _ := strings.Cut(tok, "=")
+			val, err := strconv.ParseBool(valStr)
 			if err != nil {
 				return spec, fmt.Errorf("build: invalid -ldflags %q: %w", tok, err)
 			}
 			spec.Strip = val
-		case tok == "-w":
+		case tok == "-w" || tok == "--w":
 			spec.StripDebug = true
-		case strings.HasPrefix(tok, "-w="):
-			val, err := strconv.ParseBool(strings.TrimPrefix(tok, "-w="))
+			spec.StripDebugSet = true
+		case strings.HasPrefix(tok, "-w=") || strings.HasPrefix(tok, "--w="):
+			_, valStr, _ := strings.Cut(tok, "=")
+			val, err := strconv.ParseBool(valStr)
 			if err != nil {
 				return spec, fmt.Errorf("build: invalid -ldflags %q: %w", tok, err)
 			}
 			spec.StripDebug = val
+			spec.StripDebugSet = true
 		case tok == "-X":
 			if i+1 >= len(tokens) {
 				return spec, errors.New("build: -ldflags -X missing argument")

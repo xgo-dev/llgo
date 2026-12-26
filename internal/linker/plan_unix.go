@@ -69,7 +69,10 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-dead_strip")
-		args = appendStripFlags(args, cfg, "-S", "-x", true)
+		args = appendStripFlags(args, cfg, "-S", "-x", "-x", true)
+		if cfg.MapFile != "" {
+			args = append(args, "-map", cfg.MapFile)
+		}
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
 		}
@@ -84,7 +87,10 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-dynamiclib", "-Wl,-install_name,@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-Wl,-dead_strip")
-		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", true)
+		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", "-Wl,-x", true)
+		if cfg.MapFile != "" {
+			args = append(args, "-Wl,-map,"+cfg.MapFile)
+		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
 		args = appendSanitizersAndPGO(args, cfg)
 	}
@@ -180,7 +186,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	if cfg.ExportDynamic {
 		args = append(args, ldFlag("--export-dynamic"))
 	}
-	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), false)
+	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = appendLinkerKeyValues(args, directLD, "-T", []string{script})
 	}
@@ -195,14 +201,20 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
-func appendStripFlags(args []string, cfg Config, debugFlag, allFlag string, stripNeedsBoth bool) []string {
+func appendStripFlags(args []string, cfg Config, debugFlag, allFlag, keepDebugStripFlag string, stripNeedsBoth bool) []string {
 	if cfg.Strip {
+		if cfg.PreserveDebug {
+			if keepDebugStripFlag != "" {
+				return append(args, keepDebugStripFlag)
+			}
+			return args
+		}
 		if stripNeedsBoth {
 			return append(args, debugFlag, allFlag)
 		}
 		return append(args, allFlag)
 	}
-	if cfg.StripDebug {
+	if cfg.StripDebug && !cfg.PreserveDebug {
 		return append(args, debugFlag)
 	}
 	return args

@@ -69,7 +69,7 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
   - Weak handles deduplicate per target object and clear atomically during mark termination;
   - `unique` canonical map entries integrate via `unique.runtime_registerUniqueMapCleanup` (Go 1.24) and `runtime.AddCleanup` (Go 1.25+);
   - Finalizers and cleanups execute asynchronously on a dedicated system worker goroutine (never inside STW).
-- **On-Demand Poisson Heap Allocation Profiler (`runtime.MemProfile` / `MemProfileRate`)**: Linked only when heap profiling is active (zero overhead on unprofiled builds); records 32-frame stack buckets with atomic `alloc_objs` / `free_objs` per size class (updating `free_objs` during sweep) to power `runtime.MemProfile` and `runtime/pprof` heap profiles.
+- **On-Demand Per-M Poisson Heap Allocation Profiler (`runtime.MemProfile` / `MemProfileRate`)**: Gated on `MemProfileRate > 0` with zero sampling overhead when `MemProfileRate == 0`; maintains lock-free, atomic-free per-M exponential sampling cursors (`mState.mprofNextSample`), captures 32-frame stack buckets via a stack-bounds- and `.llgo_pcln`-validated frame-pointer walk (falling back to DWARF `_Unwind_Backtrace`), and credits `freeObjects` during STW sweep to power `runtime.MemProfile` and `runtime/pprof` heap profiles.
 
 ---
 

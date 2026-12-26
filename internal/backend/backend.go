@@ -19,6 +19,16 @@ const (
 	OptOz
 )
 
+// PCLNMode selects how runtime PC-to-line metadata is produced during object
+// compilation.
+type PCLNMode uint8
+
+const (
+	PCLNEmbedded PCLNMode = iota
+	PCLNExternal
+	PCLNNone
+)
+
 // Options configures compilation of one lir.CGU.
 type Options struct {
 	Target           *target.Spec
@@ -27,6 +37,7 @@ type Options struct {
 	EmitObject       bool
 	EmitIR           bool // for `llgo ir`
 	DebugInfo        bool
+	PCLNMode         PCLNMode
 	Race             bool   // LLVM ThreadSanitizer instrumentation
 	ASan             bool   // LLVM AddressSanitizer instrumentation
 	LLVMPGO          string // -llvmpgo: "off" | "generate" | indexed .profdata path
@@ -38,6 +49,7 @@ type CompileOutput struct {
 	Object  []byte
 	Bitcode []byte
 	IR      string
+	PCLN    []byte // Encoded per-CGU PCLN unit when Options.PCLNMode == PCLNExternal
 }
 
 // Backend translates a verified lir.CGU into object code or LTO bitcode.
