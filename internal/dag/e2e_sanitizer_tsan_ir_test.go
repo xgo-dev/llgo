@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -195,21 +196,59 @@ func extractTSanTestFuncIR(ir, sym string) (string, bool) {
 	return ir[start : idx+end+2], true
 }
 
-func resolveTSanTestClang(t *testing.T, be *llvm.Backend) (string, error) {
+var clangCapturesNoneProbeCache sync.Map // map[string]bool
+
+func clangSupportsCapturesNone(clangBin string) bool {
+	if v, ok := clangCapturesNoneProbeCache.Load(clangBin); ok {
+		return v.(bool)
+	}
+	probe := exec.Command(clangBin,
+		"-x", "ir", "-O1",
+		"-target", "x86_64-unknown-linux-gnu",
+		"-fsanitize=thread",
+		"-Wno-override-module",
+		"-S", "-emit-llvm",
+		"-o", os.DevNull, "-",
+	)
+	probe.Stdin = strings.NewReader("target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @f(ptr captures(none) readonly %p) { ret void }\n")
+	supported := probe.Run() == nil
+	clangCapturesNoneProbeCache.Store(clangBin, supported)
+	return supported
+}
+
+func resolveTSanIRClang(t *testing.T, be *llvm.Backend) string {
 	t.Helper()
+	var tried []string
+	tryCandidate := func(cand string) string {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || slices.Contains(tried, cand) {
+			return ""
+		}
+		tried = append(tried, cand)
+		if clangSupportsCapturesNone(cand) {
+			return cand
+		}
+		return ""
+	}
 	if be != nil {
-		if clangPath := strings.TrimSpace(be.ClangPath()); clangPath != "" {
-			return clangPath, nil
+		if ok := tryCandidate(be.ClangPath()); ok != "" {
+			return ok
 		}
 	}
 	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{})
-	if err != nil {
-		return "", err
+	if err == nil && natTC != nil {
+		if ok := tryCandidate(natTC.Clang); ok != "" {
+			return ok
+		}
 	}
-	if natTC.Clang == "" {
-		return "", fmt.Errorf("resolved native toolchain has empty clang path")
+	if len(tried) == 0 {
+		if err != nil {
+			t.Skipf("clang unavailable for TSan IR pass verification: %v", err)
+		}
+		t.Skip("clang unavailable for TSan IR pass verification: empty clang path")
 	}
-	return natTC.Clang, nil
+	t.Skipf("no clang supporting LLVM 21+ captures(none) IR attribute found for x86_64 TSan pass (tried %v)", tried)
+	return ""
 }
 
 func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
@@ -302,11 +341,9 @@ func main() {
 
 	// Verify through Clang's actual ThreadSanitizer pass for x86_64-unknown-linux-gnu
 	// that every Go-bodied internal/runtime/atomic load lowers to __tsan_atomic*_load
-	// with zero non-atomic __tsan_read* instrumentation (works on macOS arm64 hosts too).
-	clangPath, err := resolveTSanTestClang(t, be)
-	if err != nil {
-		t.Skipf("clang unavailable for TSan IR pass verification: %v", err)
-	}
+	// with zero non-atomic __tsan_read* instrumentation. Requires Clang 21+ supporting
+	// LLVM captures(none) IR attributes (skips cleanly on older / Apple clang hosts).
+	clangPath := resolveTSanIRClang(t, be)
 	cmd := exec.Command(clangPath,
 		"-x", "ir", "-O1",
 		"-target", "x86_64-unknown-linux-gnu",
@@ -338,15 +375,16 @@ func main() {
 }
 
 func TestResolveELFSymbolsForTSanTrace(t *testing.T) {
-	var be *llvm.Backend
-	if b, err := llvm.New(llvm.Config{}); err == nil {
-		be = b
-		t.Cleanup(func() { _ = be.Close() })
-	}
-	clangPath, err := resolveTSanTestClang(t, be)
+	natTC, err := toolchain.ResolveNative(toolchain.NativeOptions{
+		Clang: strings.TrimSpace(os.Getenv("LLGO_CLANG")),
+	})
 	if err != nil {
 		t.Skipf("clang unavailable: %v", err)
 	}
+	if natTC == nil || natTC.Clang == "" {
+		t.Skip("clang unavailable: resolved native toolchain has empty clang path")
+	}
+	clangPath := natTC.Clang
 	dir := t.TempDir()
 	src := filepath.Join(dir, "racebug.c")
 	obj := filepath.Join(dir, "racebug")
