@@ -25,8 +25,13 @@ func TestCleanupStopAfterQueued(t *testing.T) {
 		runtime.AddCleanup(b, func(id int) { warm <- id }, 2)
 	}()
 	runtime.GC()
-	<-warm
-	<-warm
+	for i := 0; i < 2; i++ {
+		select {
+		case <-warm:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("warmup cleanup %d/2 did not run", i+1)
+		}
+	}
 
 	// Park the finalizer/cleanup worker on a blocking cleanup so target
 	// remains queued in gcFinPendPtr deterministically.

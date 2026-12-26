@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -41,6 +42,7 @@ type embeddedTargetCase struct {
 	name          string
 	preset        string
 	wantTriple    string
+	wantWordSize  int64
 	targetABI     string
 	wantELFClass  byte // 1=ELF32, 2=ELF64
 	wantELFArch   uint16
@@ -54,6 +56,7 @@ var embeddedTargetCases = []embeddedTargetCase{
 		name:         "cortex_m0_thumbv6m",
 		preset:       "thumbv6m-none-eabi",
 		wantTriple:   "thumbv6m-none-eabi",
+		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -81,6 +84,7 @@ SECTIONS {
 		name:         "cortex_m4f_thumbv7em",
 		preset:       "thumbv7em-none-eabihf",
 		wantTriple:   "thumbv7em-none-eabihf",
+		wantWordSize: 4,
 		wantELFClass: 1,
 		wantELFArch:  40, // EM_ARM
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -108,6 +112,7 @@ SECTIONS {
 		name:          "riscv32_none_elf",
 		preset:        "riscv32-unknown-none-elf",
 		wantTriple:    "riscv32-unknown-none-elf",
+		wantWordSize:  4,
 		targetABI:     "ilp32",
 		wantELFClass:  1,
 		wantELFArch:   243, // EM_RISCV
@@ -137,6 +142,7 @@ SECTIONS {
 		name:         "aarch64_none_elf",
 		preset:       "aarch64-unknown-none-elf",
 		wantTriple:   "aarch64-unknown-none-elf",
+		wantWordSize: 8,
 		wantELFClass: 2,
 		wantELFArch:  183, // EM_AARCH64
 		wantIntrAttr: `"interrupt"="IRQ"`,
@@ -272,11 +278,16 @@ func boardWrite(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	return n
 }
 
+//go:linkname abiWidthProbe C.llgo_abi_width_probe
+func abiWidthProbe(w int, p uintptr) uint32 {
+	return uint32(unsafe.Sizeof(w))*256 + uint32(unsafe.Sizeof(p)) + uint32(w) + uint32(p)
+}
+
 func main() {
 	buf := make([]uint32, 4)
 	buf[0] = mmioBlockOp(0x40002000, 0x1234)
 	buf[1] = uint32(touchAllMMIOWidths(0x40002010))
-	mmioWrite32(0x40002020, buf[0]+buf[1])
+	mmioWrite32(0x40002020, buf[0]+buf[1]+abiWidthProbe(1, 2))
 	println("boot")
 }
 `
@@ -337,6 +348,7 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 			if !strings.Contains(ir, fmt.Sprintf(`target triple = %q`, tc.wantTriple)) {
 				t.Fatalf("LLVM IR missing triple %q", tc.wantTriple)
 			}
+			assertEmbeddedIRWidths(t, ir, tc.preset, tc.wantWordSize)
 			for _, want := range []string{
 				"load volatile i8", "store volatile i8",
 				"load volatile i16", "store volatile i16",
@@ -472,6 +484,63 @@ func TestE2E_EmbeddedBareMetal_CrossObjectAndELFLink(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func assertEmbeddedIRWidths(t *testing.T, ir, preset string, wantBytes int64) {
+	t.Helper()
+	const prefix = `target datalayout = "`
+	idx := strings.Index(ir, prefix)
+	if idx < 0 {
+		t.Fatalf("LLVM IR for %s missing target datalayout", preset)
+	}
+	rest := ir[idx+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		t.Fatalf("LLVM IR for %s malformed target datalayout", preset)
+	}
+	dl := rest[:end]
+	// Per LLVM LangRef, address-space-0 pointer size defaults to 64 bits unless
+	// an explicit "p:<size>:..." specification overrides it.
+	ptrBits := int64(64)
+	maxNativeIntBits := int64(0)
+	for _, tok := range strings.Split(dl, "-") {
+		if strings.HasPrefix(tok, "p:") {
+			parts := strings.Split(tok, ":")
+			if len(parts) < 2 {
+				t.Fatalf("LLVM IR for %s has malformed pointer spec %q in %q", preset, tok, dl)
+			}
+			bits, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil {
+				t.Fatalf("LLVM IR for %s parse pointer bits %q: %v", preset, tok, err)
+			}
+			ptrBits = bits
+		} else if len(tok) > 1 && tok[0] == 'n' && tok[1] >= '0' && tok[1] <= '9' {
+			for _, part := range strings.Split(tok[1:], ":") {
+				bits, err := strconv.ParseInt(part, 10, 64)
+				if err != nil {
+					t.Fatalf("LLVM IR for %s parse native int bits %q: %v", preset, tok, err)
+				}
+				if bits > maxNativeIntBits {
+					maxNativeIntBits = bits
+				}
+			}
+		}
+	}
+	wantBits := wantBytes * 8
+	if ptrBits != wantBits || maxNativeIntBits != wantBits {
+		t.Fatalf("LLVM IR datalayout widths for %s: ptr=%db nativeInt=%db (layout=%q), want %db",
+			preset, ptrBits, maxNativeIntBits, dl, wantBits)
+	}
+
+	intTy := fmt.Sprintf("i%d", wantBits)
+	probeRe := regexp.MustCompile(fmt.Sprintf(`define\b[^@]*@llgo_abi_width_probe\(%s\b[^,]*,\s*%s\b[^)]*\)`, intTy, intTy))
+	if !probeRe.MatchString(ir) {
+		t.Fatalf("LLVM IR for %s missing %s/%s signature for @llgo_abi_width_probe:\n%s", preset, intTy, intTy, ir)
+	}
+	writeRe := regexp.MustCompile(fmt.Sprintf(`define\b[^@]*@llgo_baremetal_write\(%s\b`, intTy))
+	if !writeRe.MatchString(ir) {
+		t.Fatalf("LLVM IR for %s missing %s uintptr signature for @llgo_baremetal_write:\n%s", preset, intTy, ir)
 	}
 }
 

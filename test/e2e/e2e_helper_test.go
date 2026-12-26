@@ -12,12 +12,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 var (
+	llgoOnce         sync.Once
 	resolvedLLGOBin  string
+	resolvedLLGOErr  string
+	resolvedLLGOSkip string
+	llgoTempBinDir   string
 	resolvedRepoRoot string
 	sharedCachePath  string
 )
@@ -30,45 +35,9 @@ func TestMain(m *testing.M) {
 	}
 	resolvedRepoRoot = repoRoot
 
-	var cleanupDirs []string
-	cleanup := func() {
-		for _, d := range cleanupDirs {
-			_ = os.RemoveAll(d)
-		}
-	}
-
-	if envBin := strings.TrimSpace(os.Getenv("LLGO")); envBin != "" {
-		bin, ok := resolveExistingBinary(envBin)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "e2e: LLGO=%q does not exist\n", envBin)
-			os.Exit(1)
-		}
-		resolvedLLGOBin = bin
-	} else {
-		binDir, err := os.MkdirTemp("", "llgo-e2e-bin-*")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "e2e: create temp bin dir: %v\n", err)
-			os.Exit(1)
-		}
-		cleanupDirs = append(cleanupDirs, binDir)
-		binPath := filepath.Join(binDir, "llgo")
-		if runtime.GOOS == "windows" {
-			binPath += ".exe"
-		}
-		buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/llgo")
-		buildCmd.Dir = repoRoot
-		buildCmd.Env = append(os.Environ(), "GOWORK=off")
-		if out, err := buildCmd.CombinedOutput(); err != nil {
-			cleanup()
-			fmt.Fprintf(os.Stderr, "e2e: go build ./cmd/llgo failed: %v\n%s\n", err, string(out))
-			os.Exit(1)
-		}
-		resolvedLLGOBin = binPath
-	}
-
+	var tempCacheDir string
 	if envCache := strings.TrimSpace(os.Getenv("LLGO_CACHE")); envCache != "" {
-		absCache, err := filepath.Abs(envCache)
-		if err == nil {
+		if absCache, err := filepath.Abs(envCache); err == nil {
 			sharedCachePath = absCache
 		} else {
 			sharedCachePath = envCache
@@ -76,16 +45,20 @@ func TestMain(m *testing.M) {
 	} else {
 		cacheDir, err := os.MkdirTemp("", "llgo-e2e-cache-*")
 		if err != nil {
-			cleanup()
 			fmt.Fprintf(os.Stderr, "e2e: create temp cache dir: %v\n", err)
 			os.Exit(1)
 		}
-		cleanupDirs = append(cleanupDirs, cacheDir)
+		tempCacheDir = cacheDir
 		sharedCachePath = cacheDir
 	}
 
 	code := m.Run()
-	cleanup()
+	if llgoTempBinDir != "" {
+		_ = os.RemoveAll(llgoTempBinDir)
+	}
+	if tempCacheDir != "" {
+		_ = os.RemoveAll(tempCacheDir)
+	}
 	os.Exit(code)
 }
 
@@ -112,18 +85,73 @@ func resolveExistingBinary(raw string) (string, bool) {
 
 func llgoBin(t *testing.T) string {
 	t.Helper()
-	if resolvedLLGOBin == "" {
-		t.Fatal("llgo binary not resolved in TestMain")
+	// Honor the documented test/ compiler override precedence matching
+	// test/cmd/llgo/command_llgo_test.go.
+	for _, envName := range []string{"LLGO_TEST_COMPILER", "LLGO_TEST_LLGO", "LLGO"} {
+		if envBin := strings.TrimSpace(os.Getenv(envName)); envBin != "" {
+			bin, ok := resolveExistingBinary(envBin)
+			if !ok {
+				t.Fatalf("e2e: %s=%q does not exist", envName, envBin)
+			}
+			return bin
+		}
+	}
+
+	llgoOnce.Do(func() {
+		if _, err := os.Stat(filepath.Join(resolvedRepoRoot, "cmd", "llgo")); err != nil {
+			if lp, lerr := exec.LookPath("llgo"); lerr == nil {
+				resolvedLLGOBin = lp
+				return
+			}
+			resolvedLLGOSkip = "llgo binary not found (set LLGO_TEST_COMPILER, LLGO_TEST_LLGO, or LLGO)"
+			return
+		}
+		binDir, err := os.MkdirTemp("", "llgo-e2e-bin-*")
+		if err != nil {
+			resolvedLLGOErr = fmt.Sprintf("create temp bin dir: %v", err)
+			return
+		}
+		llgoTempBinDir = binDir
+		binPath := filepath.Join(binDir, "llgo")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
+		buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/llgo")
+		buildCmd.Dir = resolvedRepoRoot
+		buildCmd.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			resolvedLLGOErr = fmt.Sprintf("go build ./cmd/llgo failed (set LLGO_TEST_COMPILER, LLGO_TEST_LLGO, or LLGO to use a prebuilt binary): %v\n%s", err, string(out))
+			return
+		}
+		resolvedLLGOBin = binPath
+	})
+	if resolvedLLGOSkip != "" {
+		t.Skip(resolvedLLGOSkip)
+	}
+	if resolvedLLGOErr != "" {
+		t.Fatalf("e2e: %s", resolvedLLGOErr)
 	}
 	return resolvedLLGOBin
 }
 
-func sharedE2ECache(t *testing.T) string {
-	t.Helper()
-	if sharedCachePath != "" {
-		return sharedCachePath
+func sharedE2ECache() string {
+	return sharedCachePath
+}
+
+// discoverClangPath matches internal/backend/llvm/backend.go: check LLGO_CLANG
+// first, then fall back to "clang" on PATH.
+func discoverClangPath() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("LLGO_CLANG")); env != "" {
+		resolved, err := exec.LookPath(env)
+		if err != nil {
+			return "", fmt.Errorf("LLGO_CLANG %q not found: %w", env, err)
+		}
+		return resolved, nil
 	}
-	return filepath.Join(t.TempDir(), "cache")
+	if resolved, err := exec.LookPath("clang"); err == nil {
+		return resolved, nil
+	}
+	return "", nil
 }
 
 func requireClang(t *testing.T) string {
@@ -142,9 +170,12 @@ func requireClangAnyHost(t *testing.T) string {
 	if runtime.GOARCH == "wasm" {
 		t.Skip("clang toolchain tests skipped under wasm")
 	}
-	clangPath, err := exec.LookPath("clang")
-	if err != nil || clangPath == "" {
-		t.Skip("clang not found on PATH; skipping native E2E tests")
+	clangPath, err := discoverClangPath()
+	if err != nil {
+		t.Fatalf("e2e: %v", err)
+	}
+	if clangPath == "" {
+		t.Skip("clang not found (LLGO_CLANG unset and clang not on PATH); skipping native E2E tests")
 	}
 	return clangPath
 }
@@ -184,7 +215,7 @@ func (o buildOpts) commonArgs(t *testing.T, subcmd string) []string {
 	args := []string{subcmd}
 	cacheDir := o.CacheDir
 	if cacheDir == "" {
-		cacheDir = sharedE2ECache(t)
+		cacheDir = sharedE2ECache()
 	}
 	args = append(args, "-cache-dir="+cacheDir)
 	if o.Output != "" {
@@ -286,6 +317,17 @@ func llgoIR(t *testing.T, opts buildOpts) string {
 	if err != nil {
 		t.Fatalf("llgo %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, stdout, stderr)
 	}
+	if opts.Output != "" {
+		outPath := opts.Output
+		if !filepath.IsAbs(outPath) && opts.Dir != "" {
+			outPath = filepath.Join(opts.Dir, outPath)
+		}
+		data, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read llgo ir output %s: %v", outPath, err)
+		}
+		return string(data)
+	}
 	return stdout
 }
 
@@ -300,12 +342,6 @@ func extractPackageIR(irDump, pkg string) string {
 		return rest[:next]
 	}
 	return rest
-}
-
-func buildAndRun(t *testing.T, opts buildOpts) (string, string) {
-	t.Helper()
-	binPath, _ := llgoBuild(t, opts)
-	return runNativeBinaryStreams(t, binPath)
 }
 
 func buildAndCompareWithGo(t *testing.T, opts buildOpts) {
@@ -381,7 +417,7 @@ func runStockGoRunRaw(t *testing.T, modDir string) []byte {
 	env := append(os.Environ(), "GOWORK=off")
 	if os.Getenv("CC") == "" {
 		if _, err := exec.LookPath("gcc"); err != nil {
-			if clang, cerr := exec.LookPath("clang"); cerr == nil {
+			if clang, cerr := discoverClangPath(); cerr == nil && clang != "" {
 				env = append(env, "CGO_ENABLED=1", "CC="+clang)
 			}
 		}

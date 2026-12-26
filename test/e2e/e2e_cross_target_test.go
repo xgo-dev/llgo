@@ -194,9 +194,9 @@ func compileIRToObject(t *testing.T, clangPath, ir, label string) []byte {
 	return obj
 }
 
-// TestE2E_CrossTargetCompile compiles both reflect.MakeFunc/Method and
-// sync/atomic linkable wrappers to LLVM IR and object code across all supported
-// targets using the llgo ir CLI and clang.
+// TestE2E_CrossTargetCompile compiles sync/atomic linkable wrappers (and
+// reflect.MakeFunc/Method on native targets) to LLVM IR for all targets and
+// clang object code for native targets using the llgo ir CLI and clang.
 func TestE2E_CrossTargetCompile(t *testing.T) {
 	clangPath := requireClang(t)
 

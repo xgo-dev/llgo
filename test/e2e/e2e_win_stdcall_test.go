@@ -81,7 +81,10 @@ func main() {}
 // and //llgo:stdcall //export sret functions for windows/386 and windows/amd64
 // via the llgo ir CLI plus optional Clang Win32 callee-cleanup assembly checks.
 func TestE2E_WinStdcallDirectIndirectCallbackAndWin64Parity(t *testing.T) {
-	clangPath, _ := exec.LookPath("clang")
+	clangPath, err := discoverClangPath()
+	if err != nil {
+		t.Fatalf("e2e: %v", err)
+	}
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/winstdcallfull\n\ngo 1.24\n")
@@ -174,7 +177,7 @@ func main() {
 	}
 
 	if clangPath == "" {
-		t.Log("clang not found in PATH; skipping i386-pc-windows-msvc assembly verification")
+		t.Log("clang not found (LLGO_CLANG unset and clang not on PATH); skipping i386-pc-windows-msvc assembly verification")
 		return
 	}
 	runClangWin32ASM := func(src string) (string, string, error) {
