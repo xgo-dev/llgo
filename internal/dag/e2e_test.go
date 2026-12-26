@@ -3,6 +3,7 @@ package dag_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,16 @@ func requireNativeToolchain(t *testing.T) (*target.Spec, *llvm.Backend) {
 	}
 	t.Cleanup(func() { _ = be.Close() })
 	return spec, be
+}
+
+func clangSupportsTarget(clangPath, triple string) (bool, string) {
+	probe := exec.Command(clangPath, "-x", "ir", "-target", triple, "-c", "-o", os.DevNull, "-")
+	probe.Stdin = strings.NewReader(fmt.Sprintf("target triple = %q\ndefine void @f() { ret void }\n", triple))
+	out, err := probe.CombinedOutput()
+	if err != nil {
+		return false, strings.TrimSpace(string(out))
+	}
+	return true, ""
 }
 
 func newTestDriver(t *testing.T, be *llvm.Backend, cacheDir string) *dag.Driver {
