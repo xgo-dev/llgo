@@ -27,7 +27,8 @@ type pState struct {
 	runnextGen     uint32
 	m              *mState
 	runq           [rtLocalQSize]*g
-	_pad1          [48]byte
+	poolPinned     uint32
+	_pad1          [44]byte
 }
 
 var (
@@ -37,6 +38,7 @@ var (
 	rtMainInited     uint32
 	rtSingleMainM    uint32 // 1 while only gMainM exists (no workers, no foreign Ms)
 	rtMaxProcsVal    uint32
+	rtProcsShrinking uint32 // Non-zero while GOMAXPROCS shrink drains active sync.Pool pins
 	rtActiveWorkers  uint32
 	rtWorkerPark     uint64 // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
 	rtWorkerWakeSeq  uint32 // Futex word incremented strictly when issuing a wake token
@@ -599,4 +601,31 @@ func rtWorkerLoop(mp *mState) {
 			rtTimersPoll(osNanotime())
 		}
 	}
+}
+
+//go:nosplit
+func rtIncNumG() {
+	if rtMultiM == 0 {
+		rtNumG++
+		rtGoroutinesCreated++
+	} else {
+		rtAtomicXadd64(&rtNumG, 1)
+		rtAtomicXadd64(&rtGoroutinesCreated, 1)
+	}
+}
+
+//go:nosplit
+func rtFinishG(gp *g) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	if rtMultiM == 0 {
+		rtNumG--
+	} else {
+		rtAtomicXadd64(&rtNumG, -1)
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestOnExitG(gp)
+	}
+	rtFreeG(gp)
 }

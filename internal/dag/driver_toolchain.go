@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -92,8 +93,8 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 		if isEmbedded || (spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH) {
 			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
 				fallback := &toolchain.NativeToolchain{Clang: clang}
-				if isEmbedded {
-					if lld, lerr := exec.LookPath("ld.lld"); lerr == nil {
+				if isEmbedded || spec.IsLinux() {
+					if lld := findFallbackLinker(clang, "ld.lld"); lld != "" {
 						fallback.Linker = lld
 					}
 				} else if spec.IsDarwin() {
@@ -125,7 +126,18 @@ func findWindowsFallbackLinker(clangPath string) string {
 	}, exec.LookPath)
 }
 
+func findFallbackLinker(clangPath string, names ...string) string {
+	return findFallbackLinkerWith(clangPath, names, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && !info.IsDir()
+	}, exec.LookPath)
+}
+
 func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, lookPath func(string) (string, error)) string {
+	return findFallbackLinkerWith(clangPath, []string{"lld-link.exe", "lld-link"}, isFile, lookPath)
+}
+
+func findFallbackLinkerWith(clangPath string, names []string, isFile func(string) bool, lookPath func(string) (string, error)) string {
 	if clangPath != "" {
 		dir := dirWithAnySep(clangPath)
 		if dir != "" {
@@ -135,7 +147,7 @@ func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, l
 			} else if strings.Contains(clangPath, "/") && !strings.Contains(clangPath, `\`) {
 				sep = "/"
 			}
-			for _, name := range []string{"lld-link.exe", "lld-link"} {
+			for _, name := range names {
 				cand := strings.TrimRight(dir, `/\`) + sep + name
 				if isFile(cand) {
 					return cand
@@ -144,8 +156,10 @@ func findWindowsFallbackLinkerWith(clangPath string, isFile func(string) bool, l
 		}
 	}
 	if lookPath != nil {
-		if p, err := lookPath("lld-link"); err == nil && p != "" {
-			return p
+		for _, name := range names {
+			if p, err := lookPath(name); err == nil && p != "" {
+				return p
+			}
 		}
 	}
 	return ""
@@ -330,28 +344,40 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 	}
 }
 
-// makeLowerOptions configures Stage 6 lowering. On native OS targets
-// (non-bare-metal, non-wasm), lower.Options.DebugInfo is intentionally enabled
-// even when the user did not request -g (paired with LineTablesOnly=true) so
-// Stage 7 can extract post-optimization PC-to-line and inline-frame metadata
-// into .llgo_pcln for runtime.Caller, CallersFrames, and panic tracebacks, and
-// then strip DWARF sections because backend.Options.DebugInfo still reflects
-// the user's -g flag. Matching standard Go builds before -trimpath, .llgo_pcln
-// embeds the compiler-visible source paths until a trimpath rewrite is added.
+func toBackendPCLNMode(m build.PCLNMode) backend.PCLNMode {
+	switch m {
+	case build.PCLNExternal:
+		return backend.PCLNExternal
+	case build.PCLNNone:
+		return backend.PCLNNone
+	default:
+		return backend.PCLNEmbedded
+	}
+}
+
+func effectiveBuildDebugInfo(spec *target.Spec, cfg build.Config, ldSpec build.LDFlagsSpec, isIR bool) bool {
+	return !build.EffectiveOmitDWARF(spec, cfg.Mode, isIR, cfg.DebugInfo, ldSpec)
+}
+
+// makeLowerOptions configures lowering for one package. On native OS targets,
+// LineTablesOnly metadata is emitted even when user DWARF is omitted unless
+// pclnMode == build.PCLNNone, so codegen can harvest exact post-optimization
+// PC-to-line and inline-frame mappings and strip DWARF before writing objects.
 func makeLowerOptions(
 	spec *target.Spec,
 	goVersion string,
 	gcProf gc.Profile,
 	debugInfo bool,
+	pclnMode build.PCLNMode,
 	overrides map[string]string,
 ) lower.Options {
-	nativeOS := spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
+	needLineTables := !debugInfo && pclnMode != build.PCLNNone && spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
 	return lower.Options{
 		Target:          spec,
 		GoVersion:       goVersion,
 		GCCaps:          gcProf.Caps(),
-		DebugInfo:       debugInfo || nativeOS,
-		LineTablesOnly:  !debugInfo && nativeOS,
+		DebugInfo:       debugInfo || needLineTables,
+		LineTablesOnly:  needLineTables,
 		StringOverrides: overrides,
 	}
 }
@@ -404,6 +430,9 @@ func effectiveRelocationModel(spec *target.Spec, mode build.BuildMode) string {
 	return ""
 }
 
+// makeBackendOptions builds backend codegen options. External PCLN extraction
+// requires EmitObject (non-LTO); invalid LTO + external PCLN combinations are
+// rejected upfront by build.ValidatePCLNConfig.
 func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
 	targetSpec := spec
 	if spec != nil {
@@ -413,13 +442,16 @@ func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR,
 			targetSpec = &cp
 		}
 	}
+	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
+	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, emitIR)
 	return backend.Options{
 		Target:      targetSpec,
 		OptLevel:    toBackendOptLevel(cfg.OptLevel),
 		EmitIR:      emitIR,
 		EmitObject:  emitArtifact && !ltoEnabled,
 		EmitBitcode: emitArtifact && ltoEnabled,
-		DebugInfo:   cfg.DebugInfo, // Controls whether user DWARF (-g) is kept in the final object.
+		DebugInfo:   effDbg,
+		PCLNMode:    toBackendPCLNMode(cfg.PCLNMode),
 		Race:        cfg.Race,
 		ASan:        cfg.ASan,
 		LLVMPGO:     cfg.LLVMPGO,
@@ -503,4 +535,30 @@ func hasSpecializableImport(graph *packages.Graph, entry *packages.GraphNode) bo
 		}
 	}
 	return false
+}
+
+type testRunHost struct {
+	d *Driver
+}
+
+func (h *testRunHost) ValidateConfig(cfg build.Config) error {
+	return validateBuildConfig(cfg)
+}
+
+func (h *testRunHost) ResolveTarget(explicit *target.Spec) (*target.Spec, error) {
+	return h.d.resolveTarget(explicit)
+}
+
+func (h *testRunHost) ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error) {
+	return h.d.resolveGoToolchain(cfg)
+}
+
+func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, user map[string][]byte) (map[string][]byte, error) {
+	ov, _, err := h.d.effectiveOverlayMap(spec, goTC, user)
+	return ov, err
+}
+
+func (h *testRunHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
+	res, _, err := h.d.buildWithGraph(ctx, cfg, preloaded)
+	return res, err
 }

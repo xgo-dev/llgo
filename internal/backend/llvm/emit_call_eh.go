@@ -9,6 +9,9 @@ import (
 
 func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
 	e.emitPanicTraceBeforeUnwindCall(fs, v)
+	if e.tryFoldPCLNHookCall(fs, v, isInvoke) {
+		return nil
+	}
 	if plan := fs.cabiCallPlans[int(v.ID)]; plan != nil {
 		return e.emitCABICall(fs, fs.curBlockIdx, v, plan, false, isInvoke, normBlk, unwBlk)
 	}

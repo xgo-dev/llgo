@@ -454,6 +454,15 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 			}
 		}
 
+	case "runtime.rtFrameAddress":
+		if v.NumArgs() == 0 {
+			c0 := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, 0, "")
+			fpPtr := e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, e.PtrT, 0, "llvm.frameaddress.p0", c0)
+			fpWord := e.LIRFn.AddValue(e.CurBlk, lir.OpPtrToInt, e.WordT, 0, "", fpPtr)
+			e.Bind(v, fpWord)
+			return true
+		}
+
 	case "runtime.linuxCloneThread":
 		return e.emitLinuxCloneThread(v)
 	case "runtime.linuxSigreturnPtr":

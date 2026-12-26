@@ -108,7 +108,9 @@ type Config struct {
 	LinkerScript          string
 	Strip                 bool
 	StripDebug            bool
-	FastLink              bool // Dev incremental link mode: skip expensive ICF passes
+	PreserveDebug         bool   // Explicit -w=false: preserve DWARF even when Strip (-s) is set
+	MapFile               string // Optional linker map output path (e.g. Darwin -map); excluded from cache key
+	FastLink              bool   // Dev incremental link mode: skip expensive ICF passes
 	Race                  bool
 	ASan                  bool
 	PGOProfile            string
@@ -143,6 +145,7 @@ type Plan struct {
 	linkerScript    string
 	workDir         string
 	fastLink        bool
+	stripWasmNames  bool
 	crtMode         CRTMode
 	winCRT          WindowsCRT
 	platform        platformFamily
@@ -363,6 +366,9 @@ func ConfigDigest(plan *Plan) [32]byte {
 	if plan.fastLink {
 		h.Write([]byte("llgo-linker-fastlink-v1\x00"))
 	}
+	if plan.stripWasmNames {
+		h.Write([]byte("llgo-linker-strip-wasm-names-v1\x00"))
+	}
 	if plan.crtMode != CRTAuto {
 		h.Write([]byte("llgo-linker-crt-v1\x00"))
 		h.Write([]byte{byte(plan.crtMode), byte(plan.winCRT)})
@@ -435,23 +441,31 @@ func canonicalizeArgs(plan *Plan, args []string) []string {
 	out := slices.Clone(args)
 	if plan.outputArgPos > 0 && plan.outputArgPos <= len(out) {
 		out[plan.outputArgPos-1] = plan.outputArgPrefix + "\x00output"
-		return out
-	}
-	if isArchiverTool(plan.Tool) {
+	} else if isArchiverTool(plan.Tool) {
 		for i := range len(out) - 1 {
 			if out[i] == "rcs" {
 				out[i+1] = "\x00output"
-				return out
+				break
 			}
 		}
-		return out
+	} else {
+		for i := 0; i < len(out); i++ {
+			if out[i] == "-o" && i+1 < len(out) {
+				out[i+1] = "\x00output"
+				i++
+			} else if len(out[i]) >= 5 && strings.EqualFold(out[i][:5], "/OUT:") {
+				out[i] = "/OUT:\x00output"
+			}
+		}
 	}
+	// Canonicalize transient linker map output paths so different staging dirs
+	// share identical ConfigDigest values.
 	for i := 0; i < len(out); i++ {
-		if out[i] == "-o" && i+1 < len(out) {
-			out[i+1] = "\x00output"
+		if out[i] == "-map" && i+1 < len(out) {
+			out[i+1] = "\x00map"
 			i++
-		} else if len(out[i]) >= 5 && strings.EqualFold(out[i][:5], "/OUT:") {
-			out[i] = "/OUT:\x00output"
+		} else if strings.HasPrefix(out[i], "-Wl,-map,") {
+			out[i] = "-Wl,-map,\x00map"
 		}
 	}
 	return out
@@ -539,6 +553,11 @@ func LinkWithPlan(ctx context.Context, cfg Config, plan *Plan) (*Result, error) 
 	usedTool, err := runLinkWithFallback(ctx, cfg, plan.Tool, execArgs)
 	if err != nil {
 		return nil, err
+	}
+	if plan.stripWasmNames {
+		if err := stripWasmNameSectionFile(tmpOut); err != nil {
+			return nil, err
+		}
 	}
 
 	digest, size, err := hashFile(tmpOut)
