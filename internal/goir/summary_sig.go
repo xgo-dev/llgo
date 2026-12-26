@@ -281,7 +281,7 @@ var nonPanicRuntimeSyms = []string{
 	"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
 	"runtime.slicebytetostring", "runtime.stringtoslicebyte",
 	"runtime.intstring",
-	"runtime.decoderune", "runtime.decoderuneAt",
+	"runtime.decoderuneAt",
 	"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
 	"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
 	"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
@@ -382,16 +382,9 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 			}
 		}
 		return true
-	case OpSliceAppend, OpStringConcat, OpMapClear:
+	case OpSliceAppend, OpStringConcat, OpMapMake, OpMapAssign, OpMapDelete, OpMapClear:
 		return true
-	case OpMapMake:
-		if v.NumArgs() >= 1 && v.Arg(0).Op() == OpConstInt && v.Arg(0).AuxInt() >= 0 && v.Arg(0).AuxInt() <= 1<<20 {
-			return false
-		}
-		return true
-	case OpMapAssign:
-		return true
-	case OpMapLookup, OpMapDelete:
+	case OpMapLookup:
 		if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() == TypeMap {
 			return typeMayPanicAlg(v.Arg(0).Type().Key())
 		}

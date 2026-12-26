@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -328,6 +329,32 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 	return nil
 }
 
+// needLandingPadSelectorSink reports whether emitLandingPad must anchor field 1
+// (the i32 EH selector in $x1 on AArch64) with a non-removable sideeffect
+// inline asm sink. At -O0 on AArch64, LLVM's RegAllocFast can leave live-in $x1
+// dead and drop a PHI reload when many pointer PHIs enter a shared landingpad;
+// Clang 18-20 strip pure (non-sideeffect) inline asm even at -O0. Optimized
+// builds (-O1..-O3/-Os/-Oz) use the greedy allocator and omit the sink so empty
+// cleanup pads fold away with zero overhead.
+func (e *emitter) needLandingPadSelectorSink() bool {
+	return e.opts.OptLevel == backend.OptO0 && e.rt.isAArch64
+}
+
+func (e *emitter) emitLandingPadSelectorSink(fs *funcState, lpExpr string) {
+	if !e.needLandingPadSelectorSink() {
+		return
+	}
+	sel := fs.nextTmp("lpad.sel")
+	e.out.WriteString("  ")
+	e.out.WriteString(sel)
+	e.out.WriteString(" = extractvalue { ptr, i32 } ")
+	e.out.WriteString(lpExpr)
+	e.out.WriteString(", 1\n")
+	e.out.WriteString("  call void asm sideeffect \"\", \"r\"(i32 ")
+	e.out.WriteString(sel)
+	e.out.WriteString(") nounwind willreturn\n")
+}
+
 func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 	// Include `cleanup` alongside `catch ptr null` so LLVM's DwarfEHPrepare
 	// (pruneUnreachableResumes) never proves `resume` unreachable and replaces
@@ -343,14 +370,6 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 		// LIR models OpLandingPad as returning the exception pointer (PhysPtr).
 		// LLVM DWARF EH requires landingpad to return { ptr, i32 }, so we extract
 		// field 0 for general uses while preserving raw { ptr, i32 } for OpResume.
-		// Always extract and tie field 1 (the i32 selector in $x1 on AArch64) via
-		// a pure empty inline asm value so LLVM -O0 RegAllocFast never leaves
-		// live-in $x1 dead and drops a PHI reload when many PHIs enter the
-		// landingpad (covering defer pads, cleanup-only pads, -asan, and -race).
-		// Marking it `nounwind willreturn memory(none)` without `sideeffect`
-		// lets -O1/-O2/-O3 dead-strip it completely and still fold empty cleanup pads.
-		sel := fs.nextTmp("lpad.sel")
-		keep := fs.nextTmp("lpad.keep")
 		e.out.WriteString("  ")
 		e.out.WriteString(raw)
 		e.out.WriteString(" = landingpad { ptr, i32 }\n          ")
@@ -361,16 +380,7 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 		e.out.WriteString(" = extractvalue { ptr, i32 } ")
 		e.out.WriteString(raw)
 		e.out.WriteString(", 0\n")
-		e.out.WriteString("  ")
-		e.out.WriteString(sel)
-		e.out.WriteString(" = extractvalue { ptr, i32 } ")
-		e.out.WriteString(raw)
-		e.out.WriteString(", 1\n")
-		e.out.WriteString("  ")
-		e.out.WriteString(keep)
-		e.out.WriteString(" = call i32 asm \"\", \"=r,0\"(i32 ")
-		e.out.WriteString(sel)
-		e.out.WriteString(") nounwind willreturn memory(none)\n")
+		e.emitLandingPadSelectorSink(fs, raw)
 		return nil
 	}
 
@@ -386,18 +396,7 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 	e.out.WriteString(clause)
 	e.out.WriteByte('\n')
 	if tyStr == "{ ptr, i32 }" {
-		sel := fs.nextTmp("lpad.sel")
-		keep := fs.nextTmp("lpad.keep")
-		e.out.WriteString("  ")
-		e.out.WriteString(sel)
-		e.out.WriteString(" = extractvalue { ptr, i32 } ")
-		e.out.WriteString(fs.valExpr[idx])
-		e.out.WriteString(", 1\n")
-		e.out.WriteString("  ")
-		e.out.WriteString(keep)
-		e.out.WriteString(" = call i32 asm \"\", \"=r,0\"(i32 ")
-		e.out.WriteString(sel)
-		e.out.WriteString(") nounwind willreturn memory(none)\n")
+		e.emitLandingPadSelectorSink(fs, fs.valExpr[idx])
 	}
 	return nil
 }

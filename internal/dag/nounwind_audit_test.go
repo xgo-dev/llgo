@@ -12,12 +12,47 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-const builtinPanicSink = "<builtin:panic>"
+const (
+	builtinPanicSink         = "<builtin:panic>"
+	indirectCallSink         = "<indirect-call>"
+	implicitStringConcatSink = "<implicit:string-concat>"
+	implicitStringToRuneSink = "<implicit:stringtoslicerune>"
+	implicitRuneToStringSink = "<implicit:slicerunetostring>"
+	implicitIntDivSink       = "<implicit:int-div>"
+	implicitSignedShiftSink  = "<implicit:signed-shift>"
+	implicitTypeAssertSink   = "<implicit:type-assert>"
+	implicitMakeSink         = "<implicit:make>"
+	implicitAppendSink       = "<implicit:append>"
+	implicitCloseSink        = "<implicit:close>"
+	implicitChanSendSink     = "<implicit:chan-send>"
+	implicitMapAssignSink    = "<implicit:map-assign>"
+	implicitUnsafeSliceSink  = "<implicit:unsafe.Slice>"
+	implicitUnsafeStringSink = "<implicit:unsafe.String>"
+	implicitSliceToArraySink = "<implicit:slice-to-array>"
+	implicitBoundsCheckSink  = "<implicit:bounds-check>"
+)
 
-// unwindSinks enumerates runtime functions and builtins that initiate DWARF EH
-// unwinding (as opposed to fatal aborts via rtFatalWrite + osExit).
+// unwindSinks enumerates runtime functions, builtins, unresolved indirect
+// calls, and compiler-generated implicit panic operations that can initiate
+// DWARF EH unwinding (as opposed to fatal aborts via rtFatalWrite + osExit).
 var unwindSinks = map[string]bool{
 	builtinPanicSink:                  true,
+	indirectCallSink:                  true,
+	implicitStringConcatSink:          true,
+	implicitStringToRuneSink:          true,
+	implicitRuneToStringSink:          true,
+	implicitIntDivSink:                true,
+	implicitSignedShiftSink:           true,
+	implicitTypeAssertSink:            true,
+	implicitMakeSink:                  true,
+	implicitAppendSink:                true,
+	implicitCloseSink:                 true,
+	implicitChanSendSink:              true,
+	implicitMapAssignSink:             true,
+	implicitUnsafeSliceSink:           true,
+	implicitUnsafeStringSink:          true,
+	implicitSliceToArraySink:          true,
+	implicitBoundsCheckSink:           true,
 	"runtime.gopanic":                 true,
 	"runtime.rtRuntimeErrorPanic":     true,
 	"runtime.ehRaisePanicVal":         true,
@@ -62,6 +97,7 @@ func auditNoUnwindListAgainstConfig(t *testing.T, label string, cfg overlay.Conf
 		sources = append(sources, auditSourceFile{pkgPath: "runtime", name: sf.Name, src: sf.Src})
 	}
 	if !ps.Freestanding && cfg.GOROOT != "" {
+		sources = append(sources, loadGOROOTPkgSources(t, cfg.GOROOT, "internal/abi", cfg.Target, ps.GoMinor)...)
 		sources = append(sources, loadGOROOTPkgSources(t, cfg.GOROOT, "internal/runtime/maps", cfg.Target, ps.GoMinor)...)
 	}
 	g, err := buildRuntimeCallGraph(sources)
@@ -111,6 +147,10 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 	if len(directLowerSyms) == 0 {
 		t.Fatal("collectDirectLowerNoUnwindRuntimeCalls found 0 symbols")
 	}
+	pipelineNoUnwindSyms := collectLoweredPipelineNoUnwindCalls(t)
+	if len(pipelineNoUnwindSyms) == 0 {
+		t.Fatal("collectLoweredPipelineNoUnwindCalls found 0 symbols")
+	}
 
 	auditSets := []struct {
 		name string
@@ -119,6 +159,7 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 		{"lower.NoUnwindRuntimeCalls", lower.NoUnwindRuntimeCalls()},
 		{"goir.NonPanicRuntimeSyms", goir.NonPanicRuntimeSyms()},
 		{"lower.DirectFlagNoUnwindCalls", directLowerSyms},
+		{"lower.RealPipelineFlagNoUnwindCalls", pipelineNoUnwindSyms},
 	}
 
 	for _, aset := range auditSets {
@@ -159,6 +200,11 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 			{"runtime.slicerunetostring", "runtime.rtRuntimeErrorPanic"},
 			{"runtime.makeslice", "runtime.rtRuntimeErrorPanic"},
 			{"runtime.mapclear", builtinPanicSink},
+			{"runtime.makemap", "internal/runtime/maps.NewMap"},
+			{"runtime.mapdelete", builtinPanicSink},
+			{"runtime.mapdelete_faststr", builtinPanicSink},
+			{"runtime.rtCallFuncVal0", indirectCallSink},
+			{"runtime.rtCallRawFn1", indirectCallSink},
 		}
 		injected := make([]string, len(want))
 		for i, w := range want {
@@ -182,6 +228,14 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 	t.Run("NegativeSelfTest_SyntheticMutants", func(t *testing.T) {
 		const synthSrc = `package runtime
 
+import "unsafe"
+
+type cbHolder struct {
+	cb func()
+}
+
+func ehCatchGoexit() {}
+
 func directBuiltinPanic() {
 	panic("boom")
 }
@@ -199,7 +253,79 @@ func linkedPanic() {
 	gopanic("linked")
 }
 
+func indirectParamCall(fn func()) {
+	fn()
+}
+
+func indirectLocalCall(p unsafe.Pointer) {
+	f := *(*func())(p)
+	f()
+}
+
+func indirectFieldCall(h *cbHolder) {
+	h.cb()
+}
+
+func indirectSliceCall(fns []func(), i int) {
+	fns[i]()
+}
+
+func implicitConcat(a, b string) string {
+	return a + b
+}
+
+func implicitToRunes(s string) []rune {
+	return []rune(s)
+}
+
+func implicitFromRunes(rs []rune) string {
+	return string(rs)
+}
+
+func implicitDiv(a, b int) int {
+	return a / b
+}
+
+func implicitSignedShift(a, n int) int {
+	return a << n
+}
+
+func implicitTypeAssert(x any) int {
+	return x.(int)
+}
+
+func implicitMake(n int) []int {
+	return make([]int, n)
+}
+
+func implicitUnsafeString(p *byte, n int) string {
+	return unsafe.String(p, n)
+}
+
+func implicitSliceIndex(s []byte, i int) byte {
+	return s[i]
+}
+
 func safeLeaf() int { return 42 }
+
+func safeConstDiv(a int) int { return a / 10 }
+
+func safeUnsignedShift(a int, n uint) int { return a << n }
+
+func safeCommaOK(x any) (int, bool) {
+	v, ok := x.(int)
+	return v, ok
+}
+
+//go:nosplit
+func safeNoSplitIndex(s []byte, i int) byte {
+	return s[i]
+}
+
+func safeCatchBoundary(fn func()) {
+	defer ehCatchGoexit()
+	fn()
+}
 `
 		g, err := buildRuntimeCallGraph([]auditSourceFile{{pkgPath: "runtime", name: "synth.go", src: []byte(synthSrc)}})
 		if err != nil {
@@ -209,14 +335,36 @@ func safeLeaf() int { return 42 }
 			{"runtime.directBuiltinPanic", builtinPanicSink},
 			{"runtime.transitiveHelper", "runtime.rtRuntimeErrorPanic"},
 			{"runtime.aliasedPanic", "runtime.gopanic"},
+			{"runtime.indirectParamCall", indirectCallSink},
+			{"runtime.indirectLocalCall", indirectCallSink},
+			{"runtime.indirectFieldCall", indirectCallSink},
+			{"runtime.indirectSliceCall", indirectCallSink},
+			{"runtime.implicitConcat", implicitStringConcatSink},
+			{"runtime.implicitToRunes", implicitStringToRuneSink},
+			{"runtime.implicitFromRunes", implicitRuneToStringSink},
+			{"runtime.implicitDiv", implicitIntDivSink},
+			{"runtime.implicitSignedShift", implicitSignedShiftSink},
+			{"runtime.implicitTypeAssert", implicitTypeAssertSink},
+			{"runtime.implicitMake", implicitMakeSink},
+			{"runtime.implicitUnsafeString", implicitUnsafeStringSink},
+			{"runtime.implicitSliceIndex", implicitBoundsCheckSink},
 		} {
 			path := g.findUnwindPath(tc.sym)
 			if len(path) == 0 || path[len(path)-1] != tc.wantSink {
 				t.Fatalf("mutant %s: got path=%v, want terminal sink %s", tc.sym, path, tc.wantSink)
 			}
 		}
-		if path := g.findUnwindPath("runtime.safeLeaf"); len(path) != 0 {
-			t.Fatalf("safeLeaf falsely flagged: %v", path)
+		for _, safeSym := range []string{
+			"runtime.safeLeaf",
+			"runtime.safeConstDiv",
+			"runtime.safeUnsignedShift",
+			"runtime.safeCommaOK",
+			"runtime.safeNoSplitIndex",
+			"runtime.safeCatchBoundary",
+		} {
+			if path := g.findUnwindPath(safeSym); len(path) != 0 {
+				t.Fatalf("%s falsely flagged: %v", safeSym, path)
+			}
 		}
 	})
 }

@@ -148,7 +148,7 @@ func rtDecShift(a *rtDec, k int) {
 }
 
 // rtDecCmpSlice compares a trimmed non-zero decimal (digs[:nd], dp) against b.
-func rtDecCmpSlice(digs []byte, nd, dp int, b *rtDec) int {
+func rtDecCmpSlice(digs *[24]byte, nd, dp int, b *rtDec) int {
 	if dp != b.dp {
 		if dp < b.dp {
 			return -1
@@ -181,7 +181,7 @@ func rtDecCmpSlice(digs []byte, nd, dp int, b *rtDec) int {
 
 // rtShortestDigits computes the shortest decimal digit sequence matching Go's
 // strconv.FormatFloat(..., 'g', -1, bitSize) for a positive finite IEEE-754 float.
-func rtShortestDigits(out []byte, mant uint64, exp int, lowerCloser bool) (nd, dp int) {
+func rtShortestDigits(out *[24]byte, mant uint64, exp int, lowerCloser bool) (nd, dp int) {
 	even := (mant & 1) == 0
 
 	var d, lower, upper rtDec
@@ -214,7 +214,7 @@ func rtShortestDigits(out []byte, mant uint64, exp int, lowerCloser bool) (nd, d
 			downND--
 		}
 		downDP := d.dp
-		cDown := rtDecCmpSlice(downBuf[:], downND, downDP, &lower)
+		cDown := rtDecCmpSlice(&downBuf, downND, downDP, &lower)
 		okDown := cDown > 0 || (even && cDown == 0)
 
 		// Candidate 2: ceil to i digits (floor + 1 at index i-1).
@@ -243,7 +243,7 @@ func rtShortestDigits(out []byte, mant uint64, exp int, lowerCloser bool) (nd, d
 				upND--
 			}
 		}
-		cUp := rtDecCmpSlice(upBuf[:], upND, upDP, &upper)
+		cUp := rtDecCmpSlice(&upBuf, upND, upDP, &upper)
 		okUp := cUp < 0 || (even && cUp == 0)
 
 		if !okDown && !okUp {
@@ -294,7 +294,7 @@ func rtShortestDigits(out []byte, mant uint64, exp int, lowerCloser bool) (nd, d
 }
 
 // rtAppendFloatG appends shortest 'g' format into dst[pos:] and returns new pos.
-func rtAppendFloatG(dst []byte, pos int, neg bool, rawExp, maxExp, mantBits, bias int, mant uint64) int {
+func rtAppendFloatG(dst *[64]byte, pos int, neg bool, rawExp, maxExp, mantBits, bias int, mant uint64) int {
 	if rawExp == maxExp {
 		if mant != 0 {
 			dst[pos] = 'N'
@@ -332,7 +332,7 @@ func rtAppendFloatG(dst []byte, pos int, neg bool, rawExp, maxExp, mantBits, bia
 	}
 
 	var digs [24]byte
-	nd, dp := rtShortestDigits(digs[:], mant, exp, lowerCloser)
+	nd, dp := rtShortestDigits(&digs, mant, exp, lowerCloser)
 
 	if neg {
 		dst[pos] = '-'
@@ -418,7 +418,7 @@ func rtAppendFloatG(dst []byte, pos int, neg bool, rawExp, maxExp, mantBits, bia
 	return pos
 }
 
-func rtAppendFloat64(dst []byte, pos int, v float64) int {
+func rtAppendFloat64(dst *[64]byte, pos int, v float64) int {
 	b := *(*uint64)(unsafe.Pointer(&v))
 	neg := (b >> 63) != 0
 	rawExp := int((b >> 52) & 0x7ff)
@@ -426,7 +426,7 @@ func rtAppendFloat64(dst []byte, pos int, v float64) int {
 	return rtAppendFloatG(dst, pos, neg, rawExp, 0x7ff, 52, -1023, mant)
 }
 
-func rtAppendFloat32(dst []byte, pos int, v float32) int {
+func rtAppendFloat32(dst *[64]byte, pos int, v float32) int {
 	b := uint64(*(*uint32)(unsafe.Pointer(&v)))
 	neg := (b >> 31) != 0
 	rawExp := int((b >> 23) & 0xff)
@@ -435,8 +435,8 @@ func rtAppendFloat32(dst []byte, pos int, v float32) int {
 }
 
 func printfloat64(v float64) {
-	var buf [32]byte
-	n := rtAppendFloat64(buf[:], 0, v)
+	var buf [64]byte
+	n := rtAppendFloat64(&buf, 0, v)
 	printWriteBytes(unsafe.Pointer(&buf[0]), n)
 }
 
@@ -446,17 +446,17 @@ func printfloat(v float64) {
 }
 
 func printfloat32(v float32) {
-	var buf [24]byte
-	n := rtAppendFloat32(buf[:], 0, v)
+	var buf [64]byte
+	n := rtAppendFloat32(&buf, 0, v)
 	printWriteBytes(unsafe.Pointer(&buf[0]), n)
 }
 
 func printcomplex128(re, im float64) {
 	var buf [64]byte
 	buf[0] = '('
-	pos := rtAppendFloat64(buf[:], 1, re)
+	pos := rtAppendFloat64(&buf, 1, re)
 	imStart := pos
-	pos = rtAppendFloat64(buf[:], pos, im)
+	pos = rtAppendFloat64(&buf, pos, im)
 	if buf[imStart] != '+' && buf[imStart] != '-' {
 		for k := pos; k > imStart; k-- {
 			buf[k] = buf[k-1]
@@ -470,11 +470,11 @@ func printcomplex128(re, im float64) {
 }
 
 func printcomplex64(re, im float32) {
-	var buf [48]byte
+	var buf [64]byte
 	buf[0] = '('
-	pos := rtAppendFloat32(buf[:], 1, re)
+	pos := rtAppendFloat32(&buf, 1, re)
 	imStart := pos
-	pos = rtAppendFloat32(buf[:], pos, im)
+	pos = rtAppendFloat32(&buf, pos, im)
 	if buf[imStart] != '+' && buf[imStart] != '-' {
 		for k := pos; k > imStart; k-- {
 			buf[k] = buf[k-1]

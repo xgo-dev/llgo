@@ -179,7 +179,7 @@ var noUnwindRuntimeCalls = []string{
 	"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
 	"runtime.slicebytetostring", "runtime.stringtoslicebyte",
 	"runtime.intstring",
-	"runtime.decoderune", "runtime.decoderuneAt",
+	"runtime.decoderuneAt",
 	"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
 	"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
 	"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",

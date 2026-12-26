@@ -405,6 +405,12 @@ func rtNotifyOne(l unsafe.Pointer) {
 
 // --- Binary Min-Heap Timers & time.Sleep ---
 
+const (
+	rtTimerPollNone uint8 = iota
+	rtTimerPollRead
+	rtTimerPollWrite
+)
+
 type rtTimer struct {
 	// Prefix matching Go 1.23+ stdlib time.Timer and time.Ticker layouts
 	// (`struct { C <-chan Time; initTimer bool }`), because time.newTimer
@@ -417,8 +423,8 @@ type rtTimer struct {
 	arg       any
 	seq       uintptr
 	wakeG     *g
-	rawCb     unsafe.Pointer
 	rawArg    unsafe.Pointer
+	pollMode  uint8
 	heapIdx   int
 	active    bool
 	fired     uint32
@@ -592,13 +598,13 @@ func rtNextTimerDeadlineNs() int64 {
 }
 
 type firedTimerItem struct {
-	wakeG  *g
-	rawCb  unsafe.Pointer
-	rawArg unsafe.Pointer
-	f      func(any, uintptr, int64)
-	arg    any
-	seq    uintptr
-	delta  int64
+	wakeG    *g
+	rawArg   unsafe.Pointer
+	pollMode uint8
+	f        func(any, uintptr, int64)
+	arg      any
+	seq      uintptr
+	delta    int64
 }
 
 //go:nosplit
@@ -639,13 +645,13 @@ func rtTimersPoll(now int64) int {
 					rtAtomicStore32(&t.fired, 1)
 				}
 				rtTimerFireBatch[n] = firedTimerItem{
-					wakeG:  t.wakeG,
-					rawCb:  t.rawCb,
-					rawArg: t.rawArg,
-					f:      t.f,
-					arg:    t.arg,
-					seq:    t.seq,
-					delta:  now - when,
+					wakeG:    t.wakeG,
+					rawArg:   t.rawArg,
+					pollMode: t.pollMode,
+					f:        t.f,
+					arg:      t.arg,
+					seq:      t.seq,
+					delta:    now - when,
 				}
 				t.wakeG = nil
 				n++
@@ -661,8 +667,11 @@ func rtTimersPoll(now int64) int {
 				if item.wakeG != nil {
 					goready(item.wakeG)
 				}
-				if item.rawCb != nil {
-					rtCallRawFn1(item.rawCb, item.rawArg)
+				switch item.pollMode {
+				case rtTimerPollRead:
+					rtPollReadDeadline(item.rawArg)
+				case rtTimerPollWrite:
+					rtPollWriteDeadline(item.rawArg)
 				}
 				if item.f != nil {
 					rtCallTimerFunc(item.f, item.arg, item.seq, item.delta)

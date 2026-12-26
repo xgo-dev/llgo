@@ -664,7 +664,6 @@ func printint(v int64) {
 }
 
 func printhex(v uint64) {
-	const digits = "0123456789abcdef"
 	var buf [20]byte
 	i := len(buf)
 	if v == 0 {
@@ -673,7 +672,12 @@ func printhex(v uint64) {
 	} else {
 		for v > 0 {
 			i--
-			buf[i] = digits[v&0xF]
+			d := byte(v & 0xF)
+			if d < 10 {
+				buf[i] = '0' + d
+			} else {
+				buf[i] = 'a' + (d - 10)
+			}
 			v >>= 4
 		}
 	}

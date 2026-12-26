@@ -25,7 +25,13 @@ type pclnRawEntry struct {
 }
 
 type rtPCLNTable struct {
-	entries []pclnRawEntry
+	entries unsafe.Pointer // *pclnRawEntry (allocated via gcAllocNoScan)
+	count   int
+}
+
+//go:nosplit
+func rtPCLNEntryAt(base unsafe.Pointer, idx int) *pclnRawEntry {
+	return (*pclnRawEntry)(unsafe.Add(base, uintptr(idx)*unsafe.Sizeof(pclnRawEntry{})))
 }
 
 type rtLogicalFrame struct {
@@ -67,8 +73,8 @@ func pclnScanRoots() {
 	if raw := rtAtomicLoadPtr(&rtPCLNTablePtr); raw != nil {
 		gcShade(raw)
 		tbl := (*rtPCLNTable)(raw)
-		if len(tbl.entries) > 0 {
-			gcShade(unsafe.Pointer(&tbl.entries[0]))
+		if tbl.entries != nil && tbl.count > 0 {
+			gcShade(tbl.entries)
 		}
 	}
 	for i := 0; i < pcCacheSize; i++ {
@@ -108,34 +114,41 @@ func rtPCLNStart() uintptr { return 0 }
 //go:nosplit
 func rtPCLNEnd() uintptr { return 0 }
 
-func rtPCLNSiftDown(s []pclnRawEntry, root, end int) {
+func rtPCLNSiftDown(base unsafe.Pointer, root, end int) {
 	for {
 		child := 2*root + 1
 		if child >= end {
 			return
 		}
-		if child+1 < end && s[child].fnAddr < s[child+1].fnAddr {
+		if child+1 < end && rtPCLNEntryAt(base, child).fnAddr < rtPCLNEntryAt(base, child+1).fnAddr {
 			child++
 		}
-		if s[root].fnAddr >= s[child].fnAddr {
+		rp := rtPCLNEntryAt(base, root)
+		cp := rtPCLNEntryAt(base, child)
+		if rp.fnAddr >= cp.fnAddr {
 			return
 		}
-		s[root], s[child] = s[child], s[root]
+		tmp := *rp
+		*rp = *cp
+		*cp = tmp
 		root = child
 	}
 }
 
-func rtPCLNSort(s []pclnRawEntry) {
-	n := len(s)
-	if n < 2 {
+func rtPCLNSort(base unsafe.Pointer, n int) {
+	if n < 2 || base == nil {
 		return
 	}
 	for i := n/2 - 1; i >= 0; i-- {
-		rtPCLNSiftDown(s, i, n)
+		rtPCLNSiftDown(base, i, n)
 	}
 	for end := n - 1; end > 0; end-- {
-		s[0], s[end] = s[end], s[0]
-		rtPCLNSiftDown(s, 0, end)
+		first := rtPCLNEntryAt(base, 0)
+		last := rtPCLNEntryAt(base, end)
+		tmp := *first
+		*first = *last
+		*last = tmp
+		rtPCLNSiftDown(base, 0, end)
 	}
 }
 
@@ -147,27 +160,36 @@ func rtLoadEmbeddedPCLN() *rtPCLNTable {
 		return &rtPCLNTable{}
 	}
 	rawCount := int((end - start) / entSz)
-	entries := make([]pclnRawEntry, 0, rawCount)
+	if rawCount <= 0 || uintptr(rawCount) > (^uintptr(0))/entSz {
+		return &rtPCLNTable{}
+	}
+	entries := gcAllocNoScan(uintptr(rawCount) * entSz)
+	n := 0
 	for i := 0; i < rawCount; i++ {
 		e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), uintptr(i)*entSz))
 		if e.fnAddr != 0 && e.payload != nil {
-			entries = append(entries, e)
+			*rtPCLNEntryAt(entries, n) = e
+			n++
 		}
 	}
-	rtPCLNSort(entries)
+	rtPCLNSort(entries, n)
 	// Deduplicate coalesced weak/ODR entries sharing identical fnAddr.
 	out := 0
-	for i := 0; i < len(entries); i++ {
-		if out > 0 && entries[i].fnAddr == entries[out-1].fnAddr {
-			if entries[i].fnSize > entries[out-1].fnSize {
-				entries[out-1] = entries[i]
+	for i := 0; i < n; i++ {
+		ei := *rtPCLNEntryAt(entries, i)
+		if out > 0 {
+			prev := rtPCLNEntryAt(entries, out-1)
+			if ei.fnAddr == prev.fnAddr {
+				if ei.fnSize > prev.fnSize {
+					*prev = ei
+				}
+				continue
 			}
-			continue
 		}
-		entries[out] = entries[i]
+		*rtPCLNEntryAt(entries, out) = ei
 		out++
 	}
-	return &rtPCLNTable{entries: entries[:out]}
+	return &rtPCLNTable{entries: entries, count: out}
 }
 
 func rtEnsurePCLNTable() *rtPCLNTable {
@@ -202,14 +224,13 @@ func rtEnsurePCLNTable() *rtPCLNTable {
 
 func rtPCLNFindEntry(pc uintptr) *pclnRawEntry {
 	tbl := rtEnsurePCLNTable()
-	entries := tbl.entries
-	if len(entries) == 0 || pc == 0 {
+	if tbl.entries == nil || tbl.count == 0 || pc == 0 {
 		return nil
 	}
-	lo, hi := 0, len(entries)
+	lo, hi := 0, tbl.count
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if entries[mid].fnAddr <= pc {
+		if rtPCLNEntryAt(tbl.entries, mid).fnAddr <= pc {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -219,7 +240,7 @@ func rtPCLNFindEntry(pc uintptr) *pclnRawEntry {
 	if idx < 0 {
 		return nil
 	}
-	e := &entries[idx]
+	e := rtPCLNEntryAt(tbl.entries, idx)
 	if e.fnSize == 0 {
 		if pc == e.fnAddr {
 			return e
@@ -248,11 +269,11 @@ func pclnReadULEB128(p uintptr) (uint64, uintptr) {
 
 func pclnReadString(p uintptr) (string, uintptr) {
 	n, p := pclnReadULEB128(p)
-	if n == 0 {
+	if n == 0 || p == 0 {
 		return "", p
 	}
-	s := unsafe.String((*byte)(unsafe.Pointer(p)), int(n))
-	return s, p + uintptr(n)
+	hdr := llgoString{ptr: (*byte)(unsafe.Pointer(p)), len: int(n)}
+	return *(*string)(unsafe.Pointer(&hdr)), p + uintptr(n)
 }
 
 func pclnSkipULEB128(p uintptr, count uint64) uintptr {
@@ -650,14 +671,14 @@ func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
 	if raw == nil {
 		return 0
 	}
-	entries := (*rtPCLNTable)(raw).entries
-	if len(entries) == 0 {
+	tbl := (*rtPCLNTable)(raw)
+	if tbl.entries == nil || tbl.count == 0 {
 		return 0
 	}
-	lo, hi := 0, len(entries)
+	lo, hi := 0, tbl.count
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if entries[mid].fnAddr <= pc {
+		if rtPCLNEntryAt(tbl.entries, mid).fnAddr <= pc {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -667,7 +688,7 @@ func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
 	if idx < 0 {
 		return 0
 	}
-	e := &entries[idx]
+	e := rtPCLNEntryAt(tbl.entries, idx)
 	if e.fnSize == 0 {
 		if pc == e.fnAddr {
 			return e.fnAddr

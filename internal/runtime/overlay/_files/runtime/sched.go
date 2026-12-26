@@ -92,7 +92,6 @@ type mState struct {
 	scratchResumeStatus     int32
 	scratchResumeIsRoot     bool
 	scratchDirectNoRetFrame unsafe.Pointer
-	scratchPollFn1          func(unsafe.Pointer)
 	scratchWorkerFn         func(unsafe.Pointer) unsafe.Pointer
 	scratchTS               [2]int64
 	scratchEv               [2][4]uint64

@@ -128,10 +128,14 @@ func runCoro(branch bool) (out int, rec any) {
 }
 
 //go:noinline
-func stringOpsWithDefer(a, b string, rs []rune) (out string) {
+func stringAndMapOpsWithDefer(a, b string, rs []rune) (out string) {
 	defer func() {
 		_ = recover()
 	}()
+	m := make(map[string]int, 16)
+	m[a] = len(a)
+	delete(m, a)
+	clear(m)
 	c := a + b
 	r := []rune(c)
 	return string(r) + string(rs)
@@ -142,7 +146,7 @@ func main() {
 	s2, r2 := runPlain(true)
 	s3, r3 := runCoro(false)
 	s4, r4 := runCoro(true)
-	s5 := stringOpsWithDefer("hel", "lo-", []rune("world"))
+	s5 := stringAndMapOpsWithDefer("hel", "lo-", []rune("world"))
 	if s1 != 1720 || r1 != "sentinel" ||
 		s2 != 3320 || r2 != "sentinel" ||
 		s3 != 1720 || r3 != "sentinel" ||
@@ -172,11 +176,20 @@ func main() {
 	if mainArt == nil || mainArt.IR == "" {
 		t.Fatal("missing main package IR")
 	}
-	if !strings.Contains(mainArt.IR, "extractvalue { ptr, i32 } ") ||
-		!strings.Contains(mainArt.IR, ` = call i32 asm "", "=r,0"(i32 `) {
-		t.Fatalf("expected landingpad selector extraction and tie in main IR:\n%s", mainArt.IR)
+	if spec.GOARCH == "arm64" {
+		if !strings.Contains(mainArt.IR, "extractvalue { ptr, i32 } ") ||
+			!strings.Contains(mainArt.IR, `call void asm sideeffect "", "r"(i32 `) {
+			t.Fatalf("expected AArch64 -O0 landingpad selector extraction and sideeffect sink in main IR:\n%s", mainArt.IR)
+		}
 	}
-	for _, sym := range []string{"runtime.concatstrings", "runtime.stringtoslicerune", "runtime.slicerunetostring"} {
+	for _, sym := range []string{
+		"runtime.concatstrings",
+		"runtime.stringtoslicerune",
+		"runtime.slicerunetostring",
+		"runtime.mapclear",
+		"runtime.makemap",
+		"runtime.mapdelete_faststr",
+	} {
 		for _, line := range strings.Split(mainArt.IR, "\n") {
 			if strings.Contains(line, `"`+sym+`"`) && strings.Contains(line, "nounwind") {
 				t.Fatalf("panicking helper %s must not carry nounwind: %s", sym, line)

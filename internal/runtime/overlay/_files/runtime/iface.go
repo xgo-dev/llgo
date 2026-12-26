@@ -228,7 +228,7 @@ func rtNameReadVarint(p *byte, off int) (int, int) {
 	v := 0
 	for i := 0; ; i++ {
 		x := *(*byte)(unsafe.Add(unsafe.Pointer(p), off+i))
-		v += int(x&0x7f) << (7 * i)
+		v += int(x&0x7f) << uint(7*i)
 		if x&0x80 == 0 {
 			return i + 1, v
 		}
@@ -244,7 +244,8 @@ func rtNameString(n rtABIName) string {
 	if l <= 0 {
 		return ""
 	}
-	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), 1+i)), l)
+	s := llgoString{ptr: (*byte)(unsafe.Add(unsafe.Pointer(n.bytes), 1+i)), len: l}
+	return *(*string)(unsafe.Pointer(&s))
 }
 
 //go:nosplit

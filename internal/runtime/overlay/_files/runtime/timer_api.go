@@ -44,11 +44,11 @@ func rtTimerNewWithFunc(when, period int64, f func(any, uintptr, int64), arg any
 }
 
 //go:nosplit
-func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
+func rtTimerNewPoll(when, period int64, pollMode uint8, arg unsafe.Pointer) unsafe.Pointer {
 	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
 	t.when = when
 	t.period = period
-	t.rawCb = cb
+	t.pollMode = pollMode
 	t.rawArg = arg
 	t.heapIdx = -1
 	rtTimerPushNew(t)

@@ -82,77 +82,6 @@ func (g *runtimeCallGraph) findUnwindPath(start string) []string {
 	return nil
 }
 
-func parseLinknameDirectives(file *ast.File) map[string]string {
-	out := make(map[string]string)
-	for _, cg := range file.Comments {
-		for _, c := range cg.List {
-			text := strings.TrimSpace(c.Text)
-			if !strings.HasPrefix(text, "//go:linkname ") {
-				continue
-			}
-			if fields := strings.Fields(text); len(fields) >= 3 {
-				out[fields[1]] = fields[2]
-			}
-		}
-	}
-	return out
-}
-
-func receiverTypeKey(expr ast.Expr, imports map[string]string, curPkg string) (pkgPath, typeName string) {
-	for {
-		switch x := expr.(type) {
-		case *ast.ParenExpr:
-			expr = x.X
-		case *ast.StarExpr:
-			expr = x.X
-		case *ast.IndexExpr:
-			expr = x.X
-		case *ast.IndexListExpr:
-			expr = x.X
-		case *ast.Ident:
-			return curPkg, x.Name
-		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok {
-				if ip, found := imports[id.Name]; found {
-					return ip, x.Sel.Name
-				}
-			}
-			return "", x.Sel.Name
-		default:
-			return "", ""
-		}
-	}
-}
-
-func canonicalFuncSym(pkgPath string, fn *ast.FuncDecl, imports map[string]string) string {
-	if fn.Recv == nil || len(fn.Recv.List) == 0 {
-		return pkgPath + "." + fn.Name.Name
-	}
-	rPkg, rType := receiverTypeKey(fn.Recv.List[0].Type, imports, pkgPath)
-	if rPkg == "" {
-		rPkg = pkgPath
-	}
-	return fmt.Sprintf("%s.(%s).%s", rPkg, rType, fn.Name.Name)
-}
-
-func fileImportAliases(f *ast.File) map[string]string {
-	aliases := make(map[string]string, len(f.Imports))
-	for _, imp := range f.Imports {
-		p, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			continue
-		}
-		name := p[strings.LastIndexByte(p, '/')+1:]
-		if imp.Name != nil {
-			name = imp.Name.Name
-		}
-		if name != "" && name != "_" && name != "." {
-			aliases[name] = p
-		}
-	}
-	return aliases
-}
-
 type parsedAuditFile struct {
 	pkgPath   string
 	name      string
@@ -161,14 +90,42 @@ type parsedAuditFile struct {
 	linknames map[string]string
 }
 
+type auditGraphIndex struct {
+	g                 *runtimeCallGraph
+	pkgFuncs          map[string]map[string]bool
+	pkgTypes          map[string]map[string]bool
+	pkgTypeKind       map[string]string
+	pkgVarIsFunc      map[string]bool
+	pkgVarKind        map[string]string
+	pkgConsts         map[string]map[string]int64
+	funcRetType       map[string][2]string
+	funcRetKind       map[string]string
+	globalVarType     map[string][2]string
+	structFieldType   map[string][2]string
+	structFieldKind   map[string]string
+	structFieldIsFunc map[string]bool
+	ifaceTypes        map[string]bool
+}
+
 func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error) {
 	fset := token.NewFileSet()
-	g := newRuntimeCallGraph()
+	idx := &auditGraphIndex{
+		g:                 newRuntimeCallGraph(),
+		pkgFuncs:          make(map[string]map[string]bool),
+		pkgTypes:          make(map[string]map[string]bool),
+		pkgTypeKind:       make(map[string]string),
+		pkgVarIsFunc:      make(map[string]bool),
+		pkgVarKind:        make(map[string]string),
+		pkgConsts:         make(map[string]map[string]int64),
+		funcRetType:       make(map[string][2]string),
+		funcRetKind:       make(map[string]string),
+		globalVarType:     make(map[string][2]string),
+		structFieldType:   make(map[string][2]string),
+		structFieldKind:   make(map[string]string),
+		structFieldIsFunc: make(map[string]bool),
+		ifaceTypes:        make(map[string]bool),
+	}
 	parsed := make([]parsedAuditFile, 0, len(sources))
-	pkgFuncs := make(map[string]map[string]bool)
-	funcRetType := make(map[string][2]string)
-	globalVarType := make(map[string][2]string)
-	structFieldType := make(map[string][2]string)
 
 	for _, sf := range sources {
 		f, err := parser.ParseFile(fset, sf.name, sf.src, parser.ParseComments)
@@ -178,68 +135,7 @@ func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error)
 		imports := fileImportAliases(f)
 		linknames := parseLinknameDirectives(f)
 		parsed = append(parsed, parsedAuditFile{sf.pkgPath, sf.name, f, imports, linknames})
-		if pkgFuncs[sf.pkgPath] == nil {
-			pkgFuncs[sf.pkgPath] = make(map[string]bool)
-		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				sym := canonicalFuncSym(sf.pkgPath, d, imports)
-				g.declared[sym] = true
-				if d.Recv == nil {
-					pkgFuncs[sf.pkgPath][d.Name.Name] = true
-					if remote, ok := linknames[d.Name.Name]; ok && remote != "" {
-						if d.Body != nil {
-							g.defined[sym], g.defined[remote], g.declared[remote] = true, true, true
-							g.addEdge(remote, sym)
-						} else {
-							g.addEdge(sym, remote)
-						}
-					} else if d.Body != nil {
-						g.defined[sym] = true
-					}
-				} else {
-					if d.Body != nil {
-						g.defined[sym] = true
-					}
-					mk := sf.pkgPath + ":" + d.Name.Name
-					if !slices.Contains(g.methodsByNm[mk], sym) {
-						g.methodsByNm[mk] = append(g.methodsByNm[mk], sym)
-					}
-				}
-				if d.Type.Results != nil && len(d.Type.Results.List) > 0 {
-					if rp, rt := receiverTypeKey(d.Type.Results.List[0].Type, imports, sf.pkgPath); rt != "" {
-						funcRetType[sym] = [2]string{rp, rt}
-					}
-				}
-			case *ast.GenDecl:
-				for _, spec := range d.Specs {
-					switch s := spec.(type) {
-					case *ast.TypeSpec:
-						st, ok := s.Type.(*ast.StructType)
-						if !ok || st.Fields == nil {
-							continue
-						}
-						for _, fld := range st.Fields.List {
-							if fp, ft := receiverTypeKey(fld.Type, imports, sf.pkgPath); ft != "" {
-								for _, id := range fld.Names {
-									structFieldType[sf.pkgPath+"."+s.Name.Name+"."+id.Name] = [2]string{fp, ft}
-								}
-							}
-						}
-					case *ast.ValueSpec:
-						if d.Tok != token.VAR || s.Type == nil {
-							continue
-						}
-						if vp, vt := receiverTypeKey(s.Type, imports, sf.pkgPath); vt != "" {
-							for _, id := range s.Names {
-								globalVarType[sf.pkgPath+"."+id.Name] = [2]string{vp, vt}
-							}
-						}
-					}
-				}
-			}
-		}
+		idx.indexFileDecls(sf.pkgPath, f, imports, linknames)
 	}
 
 	for _, pf := range parsed {
@@ -248,156 +144,130 @@ func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error)
 			if !ok || fn.Body == nil {
 				continue
 			}
-			callerSym := canonicalFuncSym(pf.pkgPath, fn, pf.imports)
-			localTypes := make(map[string][2]string)
-			localNames := make(map[string]bool)
-			recordFieldList := func(fl *ast.FieldList) {
-				if fl == nil {
-					return
-				}
-				for _, field := range fl.List {
-					tp, tn := receiverTypeKey(field.Type, pf.imports, pf.pkgPath)
-					for _, id := range field.Names {
-						localNames[id.Name] = true
-						if tn != "" {
-							localTypes[id.Name] = [2]string{tp, tn}
-						}
-					}
-				}
-			}
-			recordFieldList(fn.Recv)
-			recordFieldList(fn.Type.Params)
-			recordFieldList(fn.Type.Results)
-
-			var resolveExprType func(ast.Expr) (string, string)
-			resolveExprType = func(e ast.Expr) (string, string) {
-				switch x := e.(type) {
-				case *ast.ParenExpr:
-					return resolveExprType(x.X)
-				case *ast.UnaryExpr:
-					return resolveExprType(x.X)
-				case *ast.StarExpr:
-					return resolveExprType(x.X)
-				case *ast.Ident:
-					if t, ok := localTypes[x.Name]; ok {
-						return t[0], t[1]
-					}
-					if t, ok := globalVarType[pf.pkgPath+"."+x.Name]; ok {
-						return t[0], t[1]
-					}
-				case *ast.CompositeLit:
-					if x.Type != nil {
-						return receiverTypeKey(x.Type, pf.imports, pf.pkgPath)
-					}
-				case *ast.SelectorExpr:
-					if bp, bt := resolveExprType(x.X); bt != "" {
-						if t, ok := structFieldType[bp+"."+bt+"."+x.Sel.Name]; ok {
-							return t[0], t[1]
-						}
-					}
-				case *ast.CallExpr:
-					if len(x.Args) == 1 {
-						tp, tn := receiverTypeKey(x.Fun, pf.imports, pf.pkgPath)
-						if tn != "" && (tp != pf.pkgPath || !pkgFuncs[pf.pkgPath][tn]) {
-							return tp, tn
-						}
-					}
-					switch fun := x.Fun.(type) {
-					case *ast.Ident:
-						if t, ok := funcRetType[pf.pkgPath+"."+fun.Name]; ok {
-							return t[0], t[1]
-						}
-					case *ast.SelectorExpr:
-						if id, ok := fun.X.(*ast.Ident); ok {
-							if ip, found := pf.imports[id.Name]; found {
-								if t, ok := funcRetType[ip+"."+fun.Sel.Name]; ok {
-									return t[0], t[1]
-								}
-							}
-						}
-						if bp, bt := resolveExprType(fun.X); bt != "" {
-							if t, ok := funcRetType[fmt.Sprintf("%s.(%s).%s", bp, bt, fun.Sel.Name)]; ok {
-								return t[0], t[1]
-							}
-						}
-					}
-				}
-				return "", ""
-			}
-
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.AssignStmt:
-					if x.Tok == token.DEFINE && len(x.Lhs) == len(x.Rhs) {
-						for i := range x.Lhs {
-							id, ok := x.Lhs[i].(*ast.Ident)
-							if !ok || id.Name == "_" {
-								continue
-							}
-							localNames[id.Name] = true
-							if tp, tn := resolveExprType(x.Rhs[i]); tn != "" {
-								localTypes[id.Name] = [2]string{tp, tn}
-							}
-						}
-					}
-				case *ast.ValueSpec:
-					tp, tn := "", ""
-					if x.Type != nil {
-						tp, tn = receiverTypeKey(x.Type, pf.imports, pf.pkgPath)
-					}
-					for i, id := range x.Names {
-						if id.Name == "_" {
-							continue
-						}
-						localNames[id.Name] = true
-						if tn != "" {
-							localTypes[id.Name] = [2]string{tp, tn}
-						} else if i < len(x.Values) {
-							if vp, vn := resolveExprType(x.Values[i]); vn != "" {
-								localTypes[id.Name] = [2]string{vp, vn}
-							}
-						}
-					}
-				case *ast.CallExpr:
-					switch fun := x.Fun.(type) {
-					case *ast.Ident:
-						if fun.Name == "panic" && !localNames["panic"] && !pkgFuncs[pf.pkgPath]["panic"] {
-							g.addEdge(callerSym, builtinPanicSink)
-							return true
-						}
-						cand := pf.pkgPath + "." + fun.Name
-						if !localNames[fun.Name] && (pkgFuncs[pf.pkgPath][fun.Name] || unwindSinks[cand]) {
-							g.addEdge(callerSym, cand)
-						}
-					case *ast.SelectorExpr:
-						if id, ok := fun.X.(*ast.Ident); ok && !localNames[id.Name] {
-							if ip, found := pf.imports[id.Name]; found {
-								g.addEdge(callerSym, ip+"."+fun.Sel.Name)
-								return true
-							}
-						}
-						if rp, rt := resolveExprType(fun.X); rt != "" {
-							msym := fmt.Sprintf("%s.(%s).%s", rp, rt, fun.Sel.Name)
-							if g.declared[msym] {
-								g.addEdge(callerSym, msym)
-								return true
-							}
-						}
-						for _, cand := range g.methodsByNm[pf.pkgPath+":"+fun.Sel.Name] {
-							g.addEdge(callerSym, cand)
-						}
-						for _, ip := range pf.imports {
-							for _, cand := range g.methodsByNm[ip+":"+fun.Sel.Name] {
-								g.addEdge(callerSym, cand)
-							}
-						}
-					}
-				}
-				return true
-			})
+			idx.auditFuncBody(pf, fn)
 		}
 	}
-	return g, nil
+	return idx.g, nil
+}
+
+func (idx *auditGraphIndex) indexFileDecls(pkgPath string, f *ast.File, imports, linknames map[string]string) {
+	if idx.pkgFuncs[pkgPath] == nil {
+		idx.pkgFuncs[pkgPath] = make(map[string]bool)
+	}
+	if idx.pkgTypes[pkgPath] == nil {
+		idx.pkgTypes[pkgPath] = make(map[string]bool)
+	}
+	if idx.pkgConsts[pkgPath] == nil {
+		idx.pkgConsts[pkgPath] = make(map[string]int64)
+	}
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			sym := canonicalFuncSym(pkgPath, d, imports)
+			idx.g.declared[sym] = true
+			if d.Recv == nil {
+				idx.pkgFuncs[pkgPath][d.Name.Name] = true
+				if remote, ok := linknames[d.Name.Name]; ok && remote != "" {
+					if d.Body != nil {
+						idx.g.defined[sym], idx.g.defined[remote], idx.g.declared[remote] = true, true, true
+						idx.g.addEdge(remote, sym)
+					} else {
+						idx.g.addEdge(sym, remote)
+					}
+				} else if d.Body != nil {
+					idx.g.defined[sym] = true
+				}
+			} else {
+				if d.Body != nil {
+					idx.g.defined[sym] = true
+				}
+				mk := pkgPath + ":" + d.Name.Name
+				if !slices.Contains(idx.g.methodsByNm[mk], sym) {
+					idx.g.methodsByNm[mk] = append(idx.g.methodsByNm[mk], sym)
+				}
+			}
+			if d.Type.Results != nil && len(d.Type.Results.List) > 0 {
+				rtExpr := d.Type.Results.List[0].Type
+				if rp, rt := receiverTypeKey(rtExpr, imports, pkgPath); rt != "" {
+					idx.funcRetType[sym] = [2]string{rp, rt}
+				}
+				if k := classifyASTTypeKind(rtExpr); k != "" {
+					idx.funcRetKind[sym] = k
+				}
+			}
+		case *ast.GenDecl:
+			idx.indexGenDecl(pkgPath, d, imports)
+		}
+	}
+}
+
+func (idx *auditGraphIndex) indexGenDecl(pkgPath string, d *ast.GenDecl, imports map[string]string) {
+	for _, spec := range d.Specs {
+		switch s := spec.(type) {
+		case *ast.TypeSpec:
+			idx.pkgTypes[pkgPath][s.Name.Name] = true
+			fullType := pkgPath + "." + s.Name.Name
+			if k := classifyASTTypeKind(s.Type); k != "" {
+				idx.pkgTypeKind[fullType] = k
+			}
+			if _, isIface := s.Type.(*ast.InterfaceType); isIface {
+				idx.ifaceTypes[fullType] = true
+			}
+			st, ok := s.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				continue
+			}
+			for _, fld := range st.Fields.List {
+				fp, ft := receiverTypeKey(fld.Type, imports, pkgPath)
+				fk := classifyASTTypeKind(fld.Type)
+				_, isFn := fld.Type.(*ast.FuncType)
+				for _, id := range fld.Names {
+					key := pkgPath + "." + s.Name.Name + "." + id.Name
+					if ft != "" {
+						idx.structFieldType[key] = [2]string{fp, ft}
+					}
+					if fk != "" {
+						idx.structFieldKind[key] = fk
+					}
+					if isFn {
+						idx.structFieldIsFunc[key] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if d.Tok == token.CONST {
+				for i, id := range s.Names {
+					if i < len(s.Values) {
+						if v, ok := evalSimpleIntConst(s.Values[i], idx.pkgConsts[pkgPath], imports); ok {
+							idx.pkgConsts[pkgPath][id.Name] = v
+						}
+					}
+				}
+				continue
+			}
+			if d.Tok != token.VAR {
+				continue
+			}
+			vp, vt, vk, isFn := "", "", "", false
+			if s.Type != nil {
+				vp, vt = receiverTypeKey(s.Type, imports, pkgPath)
+				vk = classifyASTTypeKind(s.Type)
+				_, isFn = s.Type.(*ast.FuncType)
+			}
+			for _, id := range s.Names {
+				key := pkgPath + "." + id.Name
+				if vt != "" {
+					idx.globalVarType[key] = [2]string{vp, vt}
+				}
+				if vk != "" {
+					idx.pkgVarKind[key] = vk
+				}
+				if isFn {
+					idx.pkgVarIsFunc[key] = true
+				}
+			}
+		}
+	}
 }
 
 func loadGOROOTPkgSources(t *testing.T, goroot, pkgPath string, spec *target.Spec, goMinor int) []auditSourceFile {
@@ -486,104 +356,326 @@ func matchGoBuildConstraint(src []byte, goos, goarch string, goMinor int) bool {
 	return true
 }
 
-// collectDirectLowerNoUnwindRuntimeCalls scans production Go sources in
-// internal/lower for direct `AddValue(..., lir.OpCall, ..., "runtime.X")`
-// calls immediately tagged with `AddFlags(lir.FlagNoUnwind)` so hardcoded
-// emitter call sites cannot drift out of sync with the formal audit.
-func collectDirectLowerNoUnwindRuntimeCalls(t *testing.T) []string {
-	t.Helper()
-	lowerDir := filepath.Join("..", "lower")
-	entries, err := os.ReadDir(lowerDir)
-	if err != nil {
-		t.Fatalf("read internal/lower: %v", err)
-	}
-	fset := token.NewFileSet()
-	found := make(map[string]bool)
-	for _, ent := range entries {
-		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, filepath.Join(lowerDir, name), nil, 0)
-		if err != nil {
-			t.Fatalf("parse internal/lower/%s: %v", name, err)
-		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			varSyms := make(map[string]string)
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.AssignStmt:
-					if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
-						if id, ok := x.Lhs[0].(*ast.Ident); ok {
-							if sym := extractOpCallRuntimeSym(x.Rhs[0]); sym != "" {
-								varSyms[id.Name] = sym
-							}
-						}
-					}
-				case *ast.CallExpr:
-					sel, ok := x.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "AddFlags" || len(x.Args) == 0 || !exprMentionsFlagNoUnwind(x.Args[0]) {
-						return true
-					}
-					if valCall, ok := sel.X.(*ast.CallExpr); ok && len(valCall.Args) == 1 {
-						if id, ok := valCall.Args[0].(*ast.Ident); ok {
-							if sym := varSyms[id.Name]; sym != "" {
-								found[sym] = true
-							}
-						}
-					}
-				}
-				return true
-			})
-		}
-	}
-	syms := make([]string, 0, len(found))
-	for s := range found {
-		syms = append(syms, s)
-	}
-	slices.Sort(syms)
-	return syms
+var predeclaredTypes = map[string]bool{
+	"any": true, "bool": true, "byte": true, "comparable": true,
+	"complex64": true, "complex128": true, "error": true,
+	"float32": true, "float64": true,
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"rune": true, "string": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
 }
 
-func extractOpCallRuntimeSym(expr ast.Expr) string {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) < 5 {
-		return ""
+var predeclaredNonPanicBuiltins = map[string]bool{
+	"cap": true, "clear": true, "complex": true, "copy": true, "delete": true,
+	"imag": true, "len": true, "max": true, "min": true, "new": true,
+	"print": true, "println": true, "real": true, "recover": true,
+}
+
+// knownExtIntConsts records compile-time constants from external stdlib
+// packages referenced by GOROOT internal/runtime/maps.
+var knownExtIntConsts = map[string]int64{
+	"internal/abi.MapGroupSlots":     8,
+	"internal/abi.MapGroupSlotsBits": 3,
+}
+
+// isVerifiedNonPanicIndirectCall matches ONLY the narrow, individually audited
+// runtime-internal indirect call sites whose callback set is closed and
+// verified panic-free:
+//   - runtime.gcCollectImpl -> gcPoolCleanup (sync.poolCleanup: swaps pool slices)
+//   - runtime.rtCallTimerFunc -> f (time.sendTime / time.goFunc)
+//   - internal/runtime/maps Iter lookups -> Hasher / Equal on keys already stored
+//     in the map (already validated comparable/hashable on insert).
+func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
+	switch callerSym {
+	case "runtime.gcCollectImpl":
+		return targetName == "gcPoolCleanup"
+	case "runtime.rtCallTimerFunc":
+		return targetName == "f"
+	case "internal/runtime/maps.(Iter).Next",
+		"internal/runtime/maps.(Iter).grownKeyElem",
+		"internal/runtime/maps.(Map).getWithKey",
+		"internal/runtime/maps.(Map).getWithKeySmall",
+		"internal/runtime/maps.(table).getWithKey":
+		return targetName == "Hasher" || targetName == "Equal"
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "AddValue" {
-		return ""
+	return false
+}
+
+func parseLinknameDirectives(file *ast.File) map[string]string {
+	out := make(map[string]string)
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			text := strings.TrimSpace(c.Text)
+			if !strings.HasPrefix(text, "//go:linkname ") {
+				continue
+			}
+			if fields := strings.Fields(text); len(fields) >= 3 {
+				out[fields[1]] = fields[2]
+			}
+		}
 	}
-	opSel, ok := call.Args[1].(*ast.SelectorExpr)
-	if !ok || opSel.Sel.Name != "OpCall" {
-		return ""
+	return out
+}
+
+func hasGoNoSplitDirective(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Doc == nil {
+		return false
 	}
-	lit, ok := call.Args[4].(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return ""
+	for _, c := range fn.Doc.List {
+		if strings.TrimSpace(c.Text) == "//go:nosplit" {
+			return true
+		}
 	}
-	sym, err := strconv.Unquote(lit.Value)
-	if err != nil {
-		return ""
+	return false
+}
+
+func receiverTypeKey(expr ast.Expr, imports map[string]string, curPkg string) (pkgPath, typeName string) {
+	for {
+		switch x := expr.(type) {
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.StarExpr:
+			expr = x.X
+		case *ast.IndexExpr:
+			expr = x.X
+		case *ast.IndexListExpr:
+			expr = x.X
+		case *ast.Ident:
+			return curPkg, x.Name
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok {
+				if ip, found := imports[id.Name]; found {
+					return ip, x.Sel.Name
+				}
+			}
+			return "", x.Sel.Name
+		default:
+			return "", ""
+		}
 	}
-	if strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "__llgo_") {
-		return sym
+}
+
+func canonicalFuncSym(pkgPath string, fn *ast.FuncDecl, imports map[string]string) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return pkgPath + "." + fn.Name.Name
+	}
+	rPkg, rType := receiverTypeKey(fn.Recv.List[0].Type, imports, pkgPath)
+	if rPkg == "" {
+		rPkg = pkgPath
+	}
+	return fmt.Sprintf("%s.(%s).%s", rPkg, rType, fn.Name.Name)
+}
+
+func fileImportAliases(f *ast.File) map[string]string {
+	aliases := make(map[string]string, len(f.Imports))
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := p[strings.LastIndexByte(p, '/')+1:]
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		if name != "" && name != "_" && name != "." {
+			aliases[name] = p
+		}
+	}
+	return aliases
+}
+
+func classifyASTTypeKind(e ast.Expr) string {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return classifyASTTypeKind(x.X)
+	case *ast.Ident:
+		switch x.Name {
+		case "string":
+			return "string"
+		case "float32", "float64", "complex64", "complex128":
+			return "float"
+		case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte":
+			return "unsigned"
+		case "int", "int8", "int16", "int32", "int64", "rune":
+			return "signed"
+		case "any", "error":
+			return "iface"
+		}
+	case *ast.ArrayType:
+		if x.Len == nil {
+			if id, ok := x.Elt.(*ast.Ident); ok && (id.Name == "rune" || id.Name == "int32") {
+				return "[]rune"
+			}
+			return "slice"
+		}
+		return "array"
+	case *ast.MapType:
+		return "map"
+	case *ast.FuncType:
+		return "func"
+	case *ast.InterfaceType:
+		return "iface"
+	case *ast.StarExpr:
+		if at, ok := x.X.(*ast.ArrayType); ok && at.Len != nil {
+			return "array"
+		}
+		return "ptr"
 	}
 	return ""
 }
 
-func exprMentionsFlagNoUnwind(expr ast.Expr) bool {
-	hit := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "FlagNoUnwind" {
-			hit = true
-			return false
+func evalSimpleIntConst(e ast.Expr, consts map[string]int64, imports map[string]string) (int64, bool) {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return evalSimpleIntConst(x.X, consts, imports)
+	case *ast.BasicLit:
+		if x.Kind == token.INT {
+			v, err := strconv.ParseInt(x.Value, 0, 64)
+			if err == nil {
+				return v, true
+			}
+			uv, uerr := strconv.ParseUint(x.Value, 0, 64)
+			if uerr == nil && uv <= 1<<63-1 {
+				return int64(uv), true
+			}
+		}
+	case *ast.Ident:
+		if v, ok := consts[x.Name]; ok {
+			return v, true
+		}
+	case *ast.SelectorExpr:
+		if id, ok := x.X.(*ast.Ident); ok {
+			if ip, found := imports[id.Name]; found {
+				if v, ok := knownExtIntConsts[ip+"."+x.Sel.Name]; ok {
+					return v, true
+				}
+			}
+		}
+	case *ast.CallExpr:
+		if len(x.Args) == 1 {
+			if id, ok := x.Fun.(*ast.Ident); ok && predeclaredTypes[id.Name] {
+				return evalSimpleIntConst(x.Args[0], consts, imports)
+			}
+		}
+	case *ast.UnaryExpr:
+		v, ok := evalSimpleIntConst(x.X, consts, imports)
+		if !ok {
+			return 0, false
+		}
+		switch x.Op {
+		case token.ADD:
+			return v, true
+		case token.SUB:
+			return -v, true
+		case token.XOR:
+			return ^v, true
+		}
+	case *ast.BinaryExpr:
+		lv, lok := evalSimpleIntConst(x.X, consts, imports)
+		rv, rok := evalSimpleIntConst(x.Y, consts, imports)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch x.Op {
+		case token.ADD:
+			return lv + rv, true
+		case token.SUB:
+			return lv - rv, true
+		case token.MUL:
+			return lv * rv, true
+		case token.QUO:
+			if rv != 0 {
+				return lv / rv, true
+			}
+		case token.SHL:
+			if rv >= 0 && rv < 63 {
+				return lv << uint(rv), true
+			}
+		case token.SHR:
+			if rv >= 0 && rv < 63 {
+				return lv >> uint(rv), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isUnsafeSizeOrAlignCall(e ast.Expr, imports map[string]string) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return imports[id.Name] == "unsafe" && (sel.Sel.Name == "Sizeof" || sel.Sel.Name == "Alignof")
+}
+
+func isKnownNonZeroDivExpr(e ast.Expr, consts map[string]int64, nonZeroVars map[string]bool, imports map[string]string) bool {
+	if v, ok := evalSimpleIntConst(e, consts, imports); ok && v != 0 {
+		return true
+	}
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return isKnownNonZeroDivExpr(x.X, consts, nonZeroVars, imports)
+	case *ast.CallExpr:
+		if isUnsafeSizeOrAlignCall(x, imports) {
+			return true
+		}
+		if len(x.Args) == 1 {
+			if id, ok := x.Fun.(*ast.Ident); ok && predeclaredTypes[id.Name] {
+				return isKnownNonZeroDivExpr(x.Args[0], consts, nonZeroVars, imports)
+			}
+		}
+	case *ast.Ident:
+		return nonZeroVars[x.Name]
+	case *ast.SelectorExpr:
+		if x.Sel.Name == "elemSize" {
+			return true
+		}
+	}
+	return false
+}
+
+func recordNonZeroGuardsInCond(cond ast.Expr, out map[string]bool) {
+	ast.Inspect(cond, func(n ast.Node) bool {
+		be, ok := n.(*ast.BinaryExpr)
+		if !ok {
+			return true
+		}
+		switch be.Op {
+		case token.EQL, token.NEQ, token.LEQ, token.LSS, token.GTR, token.GEQ:
+			if id, ok := be.X.(*ast.Ident); ok {
+				if lit, ok := be.Y.(*ast.BasicLit); ok && lit.Kind == token.INT && (lit.Value == "0" || lit.Value == "1") {
+					out[id.Name] = true
+				}
+			}
+			if id, ok := be.Y.(*ast.Ident); ok {
+				if lit, ok := be.X.(*ast.BasicLit); ok && lit.Kind == token.INT && (lit.Value == "0" || lit.Value == "1") {
+					out[id.Name] = true
+				}
+			}
 		}
 		return true
 	})
-	return hit
+}
+
+func isGuaranteedCatchBoundaryDefer(stmt ast.Stmt) string {
+	ds, ok := stmt.(*ast.DeferStmt)
+	if !ok || ds.Call == nil {
+		return ""
+	}
+	id, ok := ds.Call.Fun.(*ast.Ident)
+	if !ok || len(ds.Call.Args) != 0 {
+		return ""
+	}
+	if id.Name == "ehCatchGoexit" || id.Name == "ehCatchStepResume" {
+		return "runtime." + id.Name
+	}
+	return ""
 }

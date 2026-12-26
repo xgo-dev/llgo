@@ -199,9 +199,7 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	// Build "<exe>.pclntab\x00" in place.
 	const suffix = ".pclntab"
-	for i := 0; i < len(suffix); i++ {
-		pathBuf[exeLen+i] = suffix[i]
-	}
+	memmove(unsafe.Add(unsafe.Pointer(&pathBuf[0]), exeLen), unsafe.Pointer(unsafe.StringData(suffix)), uintptr(len(suffix)))
 	pathBuf[exeLen+len(suffix)] = 0
 
 	fd := rtExtOpenNonBlock(&pathBuf[0])
@@ -277,21 +275,26 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 		prevPC = linkedPC
 	}
 
-	entries := make([]pclnRawEntry, int(entryCount))
+	entSz := unsafe.Sizeof(pclnRawEntry{})
+	if entryCount > (^uintptr(0))/entSz {
+		osFreePages(buf, allocSz)
+		return &rtPCLNTable{}
+	}
+	entries := gcAllocNoScan(entryCount * entSz)
 	for i := uintptr(0); i < entryCount; i++ {
 		ep := entBase + i*extPCLNEntrySize
 		linkedPC := extReadU64LE(ep)
 		fnSize := extReadU32LE(ep + 8)
 		flags := extReadU32LE(ep + 12)
 		payOff := uintptr(extReadU32LE(ep + 16))
-		entries[i] = pclnRawEntry{
+		*rtPCLNEntryAt(entries, int(i)) = pclnRawEntry{
 			fnAddr:  uintptr(linkedPC) + slide,
 			payload: unsafe.Pointer(payBase + payOff),
 			fnSize:  fnSize,
 			flags:   flags,
 		}
 	}
-	return &rtPCLNTable{entries: entries}
+	return &rtPCLNTable{entries: entries, count: int(entryCount)}
 }
 
 func extVerifySidecarHeaderAndHash(base, fileLen uintptr, exeFD int32) bool {
