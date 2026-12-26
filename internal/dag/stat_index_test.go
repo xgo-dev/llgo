@@ -10,23 +10,32 @@ import (
 	"time"
 )
 
-// settleRealStatDigest hashes p through idx and performs one extra settle call
-// when the observed ctime lands on a whole-second boundary, where StatIndex
-// intentionally keeps smudged=true until unchanged content is observed twice.
+// settleRealStatDigest hashes p through idx and, if the recorded entry is
+// still smudged (e.g. when ctime lands on a whole-second boundary), runs one
+// settle pass and verifies the entry is no longer smudged.
 func settleRealStatDigest(t *testing.T, idx *StatIndex, p string) [32]byte {
 	t.Helper()
 	d1, rehashed1, err := idx.Digest(p)
 	if err != nil || !rehashed1 {
 		t.Fatalf("first Digest(%s) = (rehashed=%v, err=%v), want rehashed=true", p, rehashed1, err)
 	}
-	meta, err := idx.statMeta(p)
-	if err != nil {
-		t.Fatalf("statMeta(%s): %v", p, err)
+	clean := filepath.Clean(p)
+	entrySmudged := func() bool {
+		idx.mu.Lock()
+		ent, ok := idx.entries[clean]
+		idx.mu.Unlock()
+		if !ok {
+			t.Fatalf("missing stat entry after Digest(%s)", p)
+		}
+		return ent.smudged
 	}
-	if meta.hasCtime && meta.ctimeNS%int64(time.Second) == 0 {
+	if entrySmudged() {
 		d2, rehashed2, err := idx.Digest(p)
 		if err != nil || !rehashed2 || d2 != d1 {
 			t.Fatalf("settle Digest(%s) = (rehashed=%v, match=%v, err=%v), want rehashed=true and matching digest", p, rehashed2, d2 == d1, err)
+		}
+		if entrySmudged() {
+			t.Fatalf("stat entry for %s remained smudged after settle Digest", p)
 		}
 	}
 	return d1
@@ -449,11 +458,8 @@ func (w *formalStatWorld) verifyPersisted(t *testing.T, idx *StatIndex, expectCa
 	w.mu.Lock()
 	w.nowNS = savedNow
 	w.mu.Unlock()
-	if err != nil {
-		t.Fatalf("%s: probe Digest: %v", label, err)
-	}
-	if !rehashed && got != want {
-		t.Fatalf("%s: persisted stat hit returned stale digest: got=%x want=%x", label, got, want)
+	if err != nil || (!rehashed && got != want) {
+		t.Fatalf("%s: persisted probe Digest failed: got=%x want=%x rehashed=%v err=%v", label, got, want, rehashed, err)
 	}
 	if (!hasCtime || !expectCanHit) && !rehashed {
 		t.Fatalf("%s: SaveFile persisted unsettled/racy/invalidated entry (rehashed=false)", label)
@@ -511,6 +517,10 @@ func replayFormalTrace(t *testing.T, dir string, hasCtime, coarse bool, trace []
 	w := newFormalStatWorld(t, dir, hasCtime, coarse)
 	_ = os.Remove(w.idxPath)
 	idx := w.newIndex()
+	tickStep := int64(100 * time.Millisecond)
+	if coarse {
+		tickStep = int64(time.Second)
+	}
 	flipSameLen := func() []byte {
 		if string(w.content) == "aaaa" {
 			return []byte("bbbb")
@@ -540,14 +550,8 @@ func replayFormalTrace(t *testing.T, dir string, hasCtime, coarse bool, trace []
 			w.hasPrevObs, w.expectedSettled = false, false
 		case actWriteNextTickRestoredMtime:
 			w.writeContent(t, flipSameLen())
-			stepNS := int64(100 * time.Millisecond)
-			if coarse {
-				stepNS = int64(time.Second)
-			}
-			w.ctimeNS += stepNS
-			if w.nowNS < w.ctimeNS {
-				w.nowNS = w.ctimeNS
-			}
+			w.ctimeNS += tickStep
+			w.nowNS = max(w.nowNS, w.ctimeNS)
 			w.expectedSettled = false
 		case actReplaceCoarseSameBytes:
 			if !coarse || w.isRacyLocked(2*time.Second) {
@@ -560,11 +564,11 @@ func replayFormalTrace(t *testing.T, dir string, hasCtime, coarse bool, trace []
 			if !w.isRacyLocked(2 * time.Second) {
 				return formalBFSKey{}, false
 			}
-			nextBytes := []byte("aaaa")
 			if len(w.content) == 4 {
-				nextBytes = []byte("ccccc")
+				w.writeContent(t, []byte("ccccc"))
+			} else {
+				w.writeContent(t, []byte("aaaa"))
 			}
-			w.writeContent(t, nextBytes)
 			w.expectedSettled = false
 		case actAdvanceClock:
 			if !w.isRacyLocked(2 * time.Second) {
@@ -592,13 +596,7 @@ func replayFormalTrace(t *testing.T, dir string, hasCtime, coarse bool, trace []
 	diskProbe := NewStatIndex(2*time.Second, nil)
 	_ = diskProbe.LoadFile(w.idxPath)
 	diskEnt, diskOK := diskProbe.entries[clean]
-
-	cKind := uint8(0)
-	if string(w.content) == "bbbb" {
-		cKind = 1
-	} else if string(w.content) == "ccccc" {
-		cKind = 2
-	}
+	cKind := map[string]uint8{"aaaa": 0, "bbbb": 1, "ccccc": 2}[string(w.content)]
 	return formalBFSKey{
 		contentKind: cKind, racy: w.isRacyLocked(2 * time.Second), expectedSettled: w.expectedSettled,
 		memTag: classifyEntry(memEnt, memOK, curMeta, truth), diskTag: classifyEntry(diskEnt, diskOK, curMeta, truth),
