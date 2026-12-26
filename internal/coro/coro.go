@@ -202,6 +202,22 @@ func NewFrameLayout(goWordSize, physAddrSize int64) *FrameLayout {
 	}
 }
 
+// isResultSlot reports whether slotIdx holds a tracked named-result pointer
+// referenced by resultSlotOffsets (loaded from the frame by
+// emitResumeRecoverReturn after panic+recover).
+func (fl *FrameLayout) isResultSlot(slotIdx int) bool {
+	if fl == nil || len(fl.resultSlotOffsets) == 0 || slotIdx < 0 || slotIdx >= len(fl.Slots) {
+		return false
+	}
+	off := fl.Slots[slotIdx].Offset
+	for _, rOff := range fl.resultSlotOffsets {
+		if rOff == off {
+			return true
+		}
+	}
+	return false
+}
+
 // HasPtrAtWord reports whether wordIdx (offset = wordIdx * ABI.WordSize) is marked
 // as a live GC pointer in PtrBitmap.
 func (fl *FrameLayout) HasPtrAtWord(wordIdx int) bool {

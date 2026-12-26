@@ -130,7 +130,7 @@ func Gosched() {
 func Goexit() {
 	gp := rtCurrentG()
 	mp := rtCurrentM()
-	if gp != nil && mp != nil && mp.activeLoop && !gp.isMain {
+	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || gp.isMainCoro) {
 		gp.goexitPending = true
 		gp.parked = false
 		if ehRaiseGoexit() {
@@ -147,10 +147,10 @@ func Goexit() {
 	if ehRaiseGoexit() {
 		return
 	}
-	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 || rtAtomicLoad64(&rtNumG) > 1 {
+	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 || rtLiveGoroutines() > 1 {
 		rtScheduleLoop()
 	}
-	if rtAtomicLoad64(&rtNumG) <= 1 {
+	if rtLiveGoroutines() <= 1 {
 		osExit(0)
 	}
 }
@@ -221,21 +221,34 @@ func UnlockOSThread() {
 	}
 }
 
-func NumCPU() int {
-	if n := osNumCPU(); n > 0 {
+//go:noinline
+//go:nosplit
+func rtNumCPUSlow() int {
+	n := osNumCPU()
+	if n < 1 {
+		n = 1
+	}
+	rtAtomicStore32(&rtNumCPUVal, uint32(n))
+	return n
+}
+
+//go:nosplit
+func rtNumCPU() int {
+	if n := int(rtAtomicLoadRelaxed32(&rtNumCPUVal)); n > 0 {
 		return n
 	}
-	return 1
+	return rtNumCPUSlow()
+}
+
+func NumCPU() int {
+	return rtNumCPU()
 }
 
 func GOMAXPROCS(n int) int {
 	rtInitMainThread()
 	prev := int(rtAtomicLoad32(&rtMaxProcsVal))
 	if prev < 1 {
-		prev = osNumCPU()
-		if prev < 1 {
-			prev = 1
-		}
+		prev = rtNumCPU()
 		if prev > rtMaxP {
 			prev = rtMaxP
 		}
@@ -262,7 +275,7 @@ func GOMAXPROCS(n int) int {
 		} else {
 			rtAtomicStore32(&rtMaxProcsVal, uint32(n))
 		}
-		if n > 1 && rtAtomicLoad64(&rtNumG) > 1 {
+		if n > 1 && rtLiveGoroutines() > 1 {
 			rtEnableMultiM()
 		}
 		rtOnSetGOMAXPROCS(prev, n)
@@ -271,10 +284,7 @@ func GOMAXPROCS(n int) int {
 }
 
 func SetDefaultGOMAXPROCS() {
-	n := osNumCPU()
-	if n < 1 {
-		n = 1
-	}
+	n := rtNumCPU()
 	if n > rtMaxP {
 		n = rtMaxP
 	}
@@ -392,7 +402,7 @@ func rtSyncProcUnpin() {
 }
 
 func NumGoroutine() int {
-	n := int(rtAtomicLoad64(&rtNumG))
+	n := int(rtLiveGoroutines())
 	if n < 1 {
 		return 1
 	}

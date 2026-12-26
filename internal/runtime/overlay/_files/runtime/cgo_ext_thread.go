@@ -573,11 +573,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	cbStackReset(&node.cbStack)
 	node.extG.status = gIdle
 	node.extG.gcFrame = nil
-	node.extG.rootFrame = nil
-	node.extG.activeFrame = nil
-	node.extG.profLabels = nil
-	node.extG.inlineSudogInUse = false
-	node.extG.inlineLeafInUse = false
+	rtResetGInlineFields(&node.extG)
 	mp.activePanic = nil
 	mp.cbUnwindRoot = nil
 	mp.mainWaitRoot = nil
@@ -618,35 +614,7 @@ func rtExtThreadDtorCodePtr() unsafe.Pointer {
 //
 //go:nosplit
 func gcScanExtGAuxRoots(gp *g) {
-	if gp.fn != nil {
-		gcShade(gp.fn)
-	}
-	if gp.arg != nil {
-		gcShade(gp.arg)
-	}
-	if gp.param != nil {
-		gcShade(gp.param)
-	}
-	if gp.coroArg != nil {
-		gcShade(unsafe.Pointer(gp.coroArg))
-	}
-	if gp.profLabels != nil {
-		gcShade(gp.profLabels)
-	}
-	if gp.inlineSudogInUse {
-		if gp.inlineSudog.elem != nil {
-			gcShade(gp.inlineSudog.elem)
-		}
-		if gp.inlineSudog.ch != nil {
-			gcShade(unsafe.Pointer(gp.inlineSudog.ch))
-		}
-	}
-	if gp.inlineLeafInUse {
-		if gp.inlineLeaf.frame.sg != nil {
-			gcShade(unsafe.Pointer(gp.inlineLeaf.frame.sg))
-		}
-		gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-	}
+	gcScanGAuxRoots(gp)
 }
 
 // gcScanExtThreadRoots scans swapped-out outer callback roots (closureCtx,

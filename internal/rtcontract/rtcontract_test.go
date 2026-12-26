@@ -63,7 +63,8 @@ func TestHasStage6HardwareIntrinsicTargetAware(t *testing.T) {
 	// Runtime hardware atomic & pause intrinsics: native only, not Wasm.
 	for _, sym := range []string{
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicCas32",
-		"runtime.rtAtomicXadd64", "runtime.rtAtomicLoadPtr", "runtime.rtAtomicCasPtr",
+		"runtime.rtAtomicLoadRelaxed64", "runtime.rtAtomicStoreRelaxed64",
+		"runtime.rtAtomicXadd64", "runtime.rtAtomicLoadPtr", "runtime.rtAtomicStoreRelaxedPtr", "runtime.rtAtomicCasPtr",
 		"runtime.rtAtomicFence", "runtime.rtProcPause", "runtime.rtFrameAddress",
 	} {
 		if !rtcontract.HasStage6HardwareIntrinsic(sym, amd64) ||
