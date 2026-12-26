@@ -7,6 +7,5 @@ package runtime
 //go:linkname syncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
 //go:nosplit
 func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
-	_ = synctestDurable
-	rtSemaAcquire(s, false)
+	rtSynctestSemaAcquireWG(s, synctestDurable)
 }

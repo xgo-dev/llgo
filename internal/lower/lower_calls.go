@@ -191,9 +191,10 @@ func isNoUnwindRuntimeCall(sym string) bool {
 		"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
 		"runtime.newproc", "runtime.newprocFunc",
 		"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck",
-		"runtime.printbool", "runtime.printeface", "runtime.printfloat", "runtime.printint",
-		"runtime.printnl", "runtime.printpointer", "runtime.printslice", "runtime.printsp",
-		"runtime.printstring", "runtime.printuint":
+		"runtime.printbool", "runtime.printcomplex64", "runtime.printcomplex128",
+		"runtime.printeface", "runtime.printfloat", "runtime.printfloat32", "runtime.printfloat64",
+		"runtime.printint", "runtime.printnl", "runtime.printpointer", "runtime.printslice",
+		"runtime.printsp", "runtime.printstring", "runtime.printuint":
 		return true
 	}
 	return false

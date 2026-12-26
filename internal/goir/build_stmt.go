@@ -134,6 +134,21 @@ func (fl *funcLowerer) lowerIfStmt(s *ast.IfStmt) {
 	if s.Init != nil {
 		fl.lowerStmt(s.Init)
 	}
+	if tv, ok := fl.b.info.Types[s.Cond]; ok && tv.Value != nil && tv.Value.Kind() == constant.Bool {
+		if constant.BoolVal(tv.Value) {
+			if !stmtContainsLabel(s.Else) {
+				fl.lowerBlockStmt(s.Body)
+				return
+			}
+		} else {
+			if !stmtContainsLabel(s.Body) {
+				if s.Else != nil {
+					fl.lowerStmt(s.Else)
+				}
+				return
+			}
+		}
+	}
 	cond := fl.lowerBoolCond(s.Cond)
 	thenBlk := fl.newBlock()
 	var elseBlk int
@@ -176,6 +191,11 @@ func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
 	if s.Init != nil {
 		fl.lowerStmt(s.Init)
 		fl.emitForPerIterInit(perIter, s.Pos())
+	}
+	if s.Cond != nil {
+		if tv, ok := fl.b.info.Types[s.Cond]; ok && tv.Value != nil && tv.Value.Kind() == constant.Bool && !constant.BoolVal(tv.Value) && !stmtContainsLabel(s.Body) {
+			return
+		}
 	}
 	headBlk := fl.newBlock()
 	bodyBlk := fl.newBlock()
@@ -223,6 +243,47 @@ func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 		fl.lowerStmt(s.Init)
 	}
 
+	var tagConst constant.Value
+	if s.Tag == nil {
+		tagConst = constant.MakeBool(true)
+	} else if tv, ok := fl.b.info.Types[s.Tag]; ok && tv.Value != nil {
+		tagConst = tv.Value
+	}
+
+	clauses := make([]*ast.CaseClause, len(s.Body.List))
+	defaultIdx := -1
+	for i, st := range s.Body.List {
+		cc := st.(*ast.CaseClause)
+		clauses[i] = cc
+		if len(cc.List) == 0 {
+			defaultIdx = i
+		}
+	}
+
+	// Fast path: single default-only switch (`switch { default: ... }`).
+	if len(clauses) == 1 && defaultIdx == 0 {
+		if s.Tag != nil {
+			_ = fl.lowerExpr(s.Tag)
+		}
+		doneBlk := fl.newBlock()
+		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
+		for _, stmt := range clauses[0].Body {
+			fl.lowerStmt(stmt)
+		}
+		if fl.curBlk >= 0 {
+			fl.termPlain(doneBlk)
+		}
+		fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
+		fl.curBlk = doneBlk
+		return
+	}
+
+	// Prune unreachable constant-tag switch clauses (without labels) so dead
+	// branches never reference unimplemented symbols (e.g. GOROOT issue9608).
+	if tagConst != nil && fl.tryLowerConstSwitch(s, tagConst, clauses, defaultIdx, label) {
+		return
+	}
+
 	var tagVal int
 	var tagGoT gotypes.Type
 	if s.Tag != nil {
@@ -234,16 +295,9 @@ func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 	}
 
 	doneBlk := fl.newBlock()
-	clauses := make([]*ast.CaseClause, len(s.Body.List))
-	bodyBlks := make([]int, len(s.Body.List))
-	defaultIdx := -1
-	for i, st := range s.Body.List {
-		cc := st.(*ast.CaseClause)
-		clauses[i] = cc
+	bodyBlks := make([]int, len(clauses))
+	for i := range clauses {
 		bodyBlks[i] = fl.newBlock()
-		if len(cc.List) == 0 {
-			defaultIdx = i
-		}
 	}
 	defBlk := doneBlk
 	if defaultIdx >= 0 {
@@ -265,6 +319,11 @@ func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 			continue // Default is reached if no case matches.
 		}
 		for _, expr := range cc.List {
+			if tagConst != nil {
+				if tv, ok := fl.b.info.Types[expr]; ok && tv.Value != nil && !constant.Compare(tagConst, token.EQL, tv.Value) {
+					continue
+				}
+			}
 			rhsGoT := fl.exprConcreteType(expr)
 			cmpT := chooseCompareType(tagGoT, rhsGoT)
 			lhs := fl.emitAssignConvert(tagVal, tagGoT, cmpT, expr.Pos())

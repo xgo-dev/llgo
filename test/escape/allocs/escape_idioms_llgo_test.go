@@ -1,6 +1,6 @@
 //go:build llgo && !wasm && !baremetal && !nogc
 
-package escape
+package allocs
 
 import (
 	"bufio"
@@ -47,11 +47,11 @@ func TestEscapeZeroCopyFusedAppendAndStdlibIdioms(t *testing.T) {
 	}
 
 	// 1. Zero-copy string(b) comparisons, switch string(b), and strings.Builder.Grow.
-	p0 := bytes.Repeat([]byte{'a'}, 0)
+	buf0 := bytes.Repeat([]byte{'a'}, 0)
 	check("BuilderGrow(0)", idiomAllocsPerRun(50, func() {
 		var b strings.Builder
 		b.Grow(0)
-		b.Write(p0)
+		b.Write(buf0)
 		if b.String() != "" {
 			panic("builder 0 mismatch")
 		}

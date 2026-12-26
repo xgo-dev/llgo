@@ -210,12 +210,101 @@ func makemap(t unsafe.Pointer, hint int, m unsafe.Pointer) unsafe.Pointer {
 	return unsafe.Pointer(mp)
 }
 
+// fsCheckMapKey checks for unhashable dynamic keys inside interface, array, or
+// struct map keys even on nil or empty maps (matching Go issue 23734).
+func fsCheckMapKey(t, key unsafe.Pointer) {
+	if t == nil || key == nil {
+		return
+	}
+	mt := (*rtABIMapTypeHead)(t)
+	if (mt.kind&abiKindMask) != abiKindMap || mt.key == nil {
+		return
+	}
+	if (mt.key.tflag & abiTFlagRegularMemory) != 0 {
+		return
+	}
+	fsCheckMapKeyType(mt.key, key)
+}
+
+func fsCheckMapKeyType(t *rtABIType, p unsafe.Pointer) {
+	if t == nil || (t.tflag&abiTFlagRegularMemory) != 0 {
+		return
+	}
+	switch t.kind & abiKindMask {
+	case abiKindFloat32, abiKindFloat64, abiKindComplex64, abiKindComplex128, abiKindString:
+		return
+	case abiKindInterface:
+		it := (*rtABIInterfaceType)(unsafe.Pointer(t))
+		var dynT *rtABIType
+		var pdata *unsafe.Pointer
+		if len(it.methods) == 0 {
+			ef := (*efaceWord)(p)
+			dynT = (*rtABIType)(ef.typ)
+			if dynT == nil {
+				return
+			}
+			pdata = &ef.data
+		} else {
+			ifc := (*ifaceWord)(p)
+			if ifc.tab == nil {
+				return
+			}
+			dynT = (*rtABIITab)(ifc.tab).typ
+			pdata = &ifc.data
+		}
+		if dynT == nil {
+			return
+		}
+		if dynT.equal == nil {
+			rtRuntimeErrorPanic("hash of unhashable type " + rtTypeName(dynT))
+		}
+		if (dynT.kind&abiKindDirectIface) != 0 || (dynT.tflag&abiTFlagDirectIface) != 0 {
+			fsCheckMapKeyType(dynT, unsafe.Pointer(pdata))
+		} else {
+			fsCheckMapKeyType(dynT, *pdata)
+		}
+	case abiKindArray:
+		at := (*rtABIArrayType)(unsafe.Pointer(t))
+		if at.elem == nil {
+			return
+		}
+		for i := uintptr(0); i < at.len; i++ {
+			fsCheckMapKeyType(at.elem, unsafe.Add(p, i*at.elem.size))
+		}
+	case abiKindStruct:
+		st := (*rtABIStructType)(unsafe.Pointer(t))
+		if len(st.fields) == 0 && t.equal != nil {
+			// When closed-world reflectdata strips abi.StructType.Fields, fall back
+			// through fsKeyEqual (already on rtcontract's non-suspending allowlist)
+			// so compiler-generated rtti.eq still catches uncomparable dynamic fields.
+			tmp := fsMap{keyEq: t.equal, keyType: t, keyKind: abiKindStruct}
+			_ = fsKeyEqual(&tmp, p, p)
+			return
+		}
+		for i := range st.fields {
+			f := &st.fields[i]
+			if rtNameIsBlank(f.name) {
+				continue
+			}
+			fsCheckMapKeyType(f.typ, unsafe.Add(p, f.offset))
+		}
+	default:
+		if t.equal == nil {
+			rtRuntimeErrorPanic("hash of unhashable type " + rtTypeName(t))
+		}
+	}
+}
+
 func mapaccess(t, mRaw, key unsafe.Pointer) (unsafe.Pointer, bool) {
+	fsCheckMapKey(t, key)
 	if mRaw == nil {
 		_, elemSz, _, _, _ := fsMapSizes(t)
 		return fsZeroElem(elemSz), false
 	}
 	mp := (*fsMap)(mRaw)
+	if mp.count == 0 {
+		return fsZeroElem(mp.elemSize), false
+	}
 	if key == nil && mp.keySize > 0 {
 		return fsZeroElem(mp.elemSize), false
 	}
@@ -243,6 +332,7 @@ func mapassign(t, mRaw, key unsafe.Pointer) unsafe.Pointer {
 	if mRaw == nil {
 		gopanic(plainError("assignment to entry in nil map"))
 	}
+	fsCheckMapKey(t, key)
 	mp := (*fsMap)(mRaw)
 	if mp.count == 0 && t != nil && mp.keyType == nil {
 		ks, es, keq, kk, kt := fsMapSizes(t)
@@ -284,11 +374,14 @@ func mapassign(t, mRaw, key unsafe.Pointer) unsafe.Pointer {
 }
 
 func mapdelete(t, mRaw, key unsafe.Pointer) {
-	_ = t
+	fsCheckMapKey(t, key)
 	if mRaw == nil {
 		return
 	}
 	mp := (*fsMap)(mRaw)
+	if mp.count == 0 {
+		return
+	}
 	if key == nil && mp.keySize > 0 {
 		return
 	}

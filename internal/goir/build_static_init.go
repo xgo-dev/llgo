@@ -254,12 +254,12 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 		e.putWord(buf, v)
 		return buf, nil, true
 	case TypeFloat32:
-		f, _ := constant.Float32Val(tv.Value)
+		f, _ := constant.Float32Val(constant.ToFloat(tv.Value))
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(f))
 		return buf[:], nil, true
 	case TypeFloat64:
-		f, _ := constant.Float64Val(tv.Value)
+		f, _ := constant.Float64Val(constant.ToFloat(tv.Value))
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
 		return buf[:], nil, true
@@ -591,6 +591,9 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 				return nil, nil, false
 			}
 			fDesc := t.Field(fi)
+			if fDesc.Name == "_" {
+				continue
+			}
 			fGoT := stU.Field(fi).Type()
 			fSz := t.FieldType(fi).Size()
 			fb, fr, ok := e.encode(valExpr, fGoT, false)

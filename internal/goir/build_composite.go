@@ -78,88 +78,6 @@ func (fl *funcLowerer) resolveSelectionMethod(sel *gotypes.Selection) (fn *gotyp
 	return fn, indices, isIface
 }
 
-func (fl *funcLowerer) lowerMethodReceiver(baseExpr ast.Expr, sel *gotypes.Selection, pos token.Pos) (recvVal int, recvGoT gotypes.Type) {
-	fn, indices, _ := fl.resolveSelectionMethod(sel)
-	sig := fl.substType(fn.Type()).(*gotypes.Signature)
-	wantRecvT := sig.Recv().Type()
-	baseGoT := fl.exprConcreteType(baseExpr)
-
-	_, wantPtr := gotypes.Unalias(wantRecvT).(*gotypes.Pointer)
-	if len(indices) > 1 && !wantPtr && !sel.Indirect() {
-		if val, fieldGoT, ok := fl.tryExtractSmallStructField(baseExpr, indices[:len(indices)-1], pos); ok {
-			if _, curIsIface := gotypes.Unalias(fieldGoT).Underlying().(*gotypes.Interface); curIsIface {
-				return val, fieldGoT
-			}
-			return fl.emitAssignConvert(val, fieldGoT, wantRecvT, pos), wantRecvT
-		}
-	}
-
-	// Walk embedded promotion chain (all indices except the final method index).
-	var curVal int
-	var curPtr int
-	curGoT := baseGoT
-	isPtr := false
-	if len(indices) > 1 {
-		if pt, ok := gotypes.Unalias(curGoT).Underlying().(*gotypes.Pointer); ok {
-			curPtr = fl.lowerExpr(baseExpr)
-			fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, pos, curPtr)
-			curGoT = pt.Elem()
-		} else {
-			curPtr = fl.lowerAddr(baseExpr)
-		}
-		for idxPos, fieldIdx := range indices[:len(indices)-1] {
-			st := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
-			fGoT := fl.substType(st.Field(fieldIdx).Type())
-			fTID := fl.b.types.lower(fGoT)
-			curPtr = fl.emit(irVal{
-				op:     OpFieldAddr,
-				typeID: fl.b.types.ptrTo(fTID),
-				args:   []int{curPtr},
-				auxInt: int64(fieldIdx),
-				pos:    pos,
-				slotID: -1,
-			})
-			if pt, ok := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); ok {
-				curPtr = fl.emitLoad(fTID, curPtr, pos)
-				isLastField := idxPos == len(indices)-2
-				if !isLastField || !wantPtr {
-					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, pos, curPtr)
-				}
-				curGoT = pt.Elem()
-			} else {
-				curGoT = fGoT
-			}
-		}
-		isPtr = true
-	}
-
-	if isPtr {
-		if wantPtr {
-			return fl.emitAssignConvert(curPtr, gotypes.NewPointer(curGoT), wantRecvT, pos), wantRecvT
-		}
-		val := fl.emitLoad(fl.b.types.lower(curGoT), curPtr, pos)
-		if _, curIsIface := gotypes.Unalias(curGoT).Underlying().(*gotypes.Interface); curIsIface {
-			return val, curGoT
-		}
-		return fl.emitAssignConvert(val, curGoT, wantRecvT, pos), wantRecvT
-	}
-
-	_, havePtr := gotypes.Unalias(baseGoT).(*gotypes.Pointer)
-	switch {
-	case wantPtr && havePtr:
-		curVal = fl.lowerExpr(baseExpr)
-	case wantPtr && !havePtr:
-		curVal = fl.lowerAddr(baseExpr)
-	case !wantPtr && havePtr:
-		p := fl.lowerExpr(baseExpr)
-		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, pos, p)
-		curVal = fl.emitLoad(fl.b.types.lower(wantRecvT), p, pos)
-	default:
-		curVal = fl.lowerExpr(baseExpr)
-	}
-	return fl.emitAssignConvert(curVal, fl.substType(wantRecvT), wantRecvT, pos), wantRecvT
-}
-
 func (fl *funcLowerer) lowerMethodValue(x *ast.SelectorExpr, sel *gotypes.Selection) int {
 	return fl.lowerMethodValueForExpr(x, sel, x)
 }
@@ -522,9 +440,10 @@ func (fl *funcLowerer) lowerIndexExpr(x *ast.IndexExpr, commaOK bool) []int {
 				checkPos = x.Pos()
 			}
 			sVal := fl.lowerExpr(x.X)
-			idxVal := fl.lowerIndexAsInt(x.Index, x.Index.Pos())
+			rawIdx := fl.lowerRawIndex(x.Index)
 			sLen := fl.emit(irVal{op: OpStringLen, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
-			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, idxVal, sLen)
+			fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, sLen)
+			idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())
 			u8 := fl.b.types.basic(TypeUint8)
 			return []int{fl.emit(irVal{op: OpStringIndex, typeID: u8, args: []int{sVal, idxVal}, pos: checkPos, slotID: -1})}
 		}
@@ -551,35 +470,42 @@ func (fl *funcLowerer) lowerSliceExpr(x *ast.SliceExpr) int {
 		// String slicing s[low:high].
 		sVal := fl.lowerExpr(x.X)
 		sLen := fl.emit(irVal{op: OpStringLen, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
-		low := fl.emitConstInt(intTID, 0)
+		rawLow := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
+			rawLow = fl.lowerRawIndex(x.Low)
 		}
-		high := sLen
+		rawHigh := sLen
 		if x.High != nil {
-			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
+			rawHigh = fl.lowerRawIndex(x.High)
 		}
-		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, low, high, sLen)
+		fl.emitMemTuple(OpSliceBoundsCheck, 1, 0, 0, 0, nil, checkPos, rawLow, rawHigh, sLen)
+		low := fl.indexValToInt(rawLow, checkPos)
+		high := fl.indexValToInt(rawHigh, checkPos)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{sVal, low, high}, pos: checkPos, slotID: -1})
 
 	case *gotypes.Slice:
 		sVal := fl.lowerExpr(x.X)
 		sLen := fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
 		sCap := fl.emit(irVal{op: OpSliceCap, typeID: intTID, args: []int{sVal}, pos: checkPos, slotID: -1})
-		low := fl.emitConstInt(intTID, 0)
+		rawLow := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
+			rawLow = fl.lowerRawIndex(x.Low)
 		}
-		high := sLen
+		rawHigh := sLen
 		if x.High != nil {
-			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
+			rawHigh = fl.lowerRawIndex(x.High)
 		}
-		maxV := sCap
+		rawMax := sCap
 		if x.Max != nil {
-			maxV = fl.lowerIndexAsInt(x.Max, x.Max.Pos())
-			fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, high, maxV, sCap)
+			rawMax = fl.lowerRawIndex(x.Max)
+			fl.emitMemTuple(OpSliceBoundsCheck, 2, 0, 0, 0, nil, checkPos, rawHigh, rawMax, sCap)
+			fl.emitMemTuple(OpSliceBoundsCheck, 4, 0, 0, 0, nil, checkPos, rawLow, rawHigh, rawMax)
+		} else {
+			fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawLow, rawHigh, rawMax)
 		}
-		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, low, high, maxV)
+		low := fl.indexValToInt(rawLow, checkPos)
+		high := fl.indexValToInt(rawHigh, checkPos)
+		maxV := fl.indexValToInt(rawMax, checkPos)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{sVal, low, high, maxV}, pos: checkPos, slotID: -1})
 
 	case *gotypes.Array, *gotypes.Pointer:
@@ -596,20 +522,25 @@ func (fl *funcLowerer) lowerSliceExpr(x *ast.SliceExpr) int {
 			arrLen = arr.Len()
 		}
 		lenVal := fl.emitConstInt(intTID, arrLen)
-		low := fl.emitConstInt(intTID, 0)
+		rawLow := fl.emitConstInt(intTID, 0)
 		if x.Low != nil {
-			low = fl.lowerIndexAsInt(x.Low, x.Low.Pos())
+			rawLow = fl.lowerRawIndex(x.Low)
 		}
-		high := lenVal
+		rawHigh := lenVal
 		if x.High != nil {
-			high = fl.lowerIndexAsInt(x.High, x.High.Pos())
+			rawHigh = fl.lowerRawIndex(x.High)
 		}
-		maxV := lenVal
+		rawMax := lenVal
 		if x.Max != nil {
-			maxV = fl.lowerIndexAsInt(x.Max, x.Max.Pos())
-			fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, high, maxV, lenVal)
+			rawMax = fl.lowerRawIndex(x.Max)
+			fl.emitMemTuple(OpSliceBoundsCheck, 3, 0, 0, 0, nil, checkPos, rawHigh, rawMax, lenVal)
+			fl.emitMemTuple(OpSliceBoundsCheck, 4, 0, 0, 0, nil, checkPos, rawLow, rawHigh, rawMax)
+		} else {
+			fl.emitMemTuple(OpSliceBoundsCheck, 1, 0, 0, 0, nil, checkPos, rawLow, rawHigh, rawMax)
 		}
-		fl.emitMemTuple(OpSliceBoundsCheck, 0, 0, 0, 0, nil, checkPos, low, high, maxV)
+		low := fl.indexValToInt(rawLow, checkPos)
+		high := fl.indexValToInt(rawHigh, checkPos)
+		maxV := fl.indexValToInt(rawMax, checkPos)
 		return fl.emit(irVal{op: OpSliceSub, typeID: resTID, args: []int{arrPtr, low, high, maxV}, pos: checkPos, slotID: -1})
 	}
 	return fl.emitZeroValue(resTID)

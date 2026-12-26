@@ -1,0 +1,624 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    name: Prepare CI
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 5
+    outputs:
+      run_code_ci: ${{ steps.classify.outputs.run_code_ci }}
+      linux_runner: ${{ steps.classify.outputs.linux_runner }}
+      linux_large_runner: ${{ steps.classify.outputs.linux_large_runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify diff and select runners
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPO_OWNER" == "xgo-dev" ]]; then
+            echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+            fi
+          fi
+          run_ci="$(bash ./chore/ci_prepare_classify.sh \
+            --event-name "$EVENT_NAME" \
+            --base-sha "$PR_BASE_SHA" \
+            --head-sha "$PR_HEAD_SHA")"
+          echo "run_code_ci=${run_ci}" >> "$GITHUB_OUTPUT"
+          echo "CI prepare decision: run_code_ci=${run_ci} (event=${EVENT_NAME})"
+
+      - name: Validate CI prepare classifier and workflows
+        shell: bash
+        run: bash ./chore/ci_prepare_test.sh
+
+  linux:
+    name: Packages (Linux)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-linux
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Check formatting, tests, vet, native build, and cross-builds
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          FMT_DIRS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && FMT_DIRS+=("$line")
+          done < <(go list -f '{{.Dir}}' "${PKGS[@]}")
+
+          UNFMT="$(gofmt -l "${FMT_DIRS[@]}" internal/dag/testdata/httpjsoncheck/main.go)"
+          if [[ -n "$UNFMT" ]]; then
+            printf 'Unformatted Go files:\n%s\n' "$UNFMT" >&2
+            exit 1
+          fi
+
+          go test -race -count=1 -timeout 20m "${PKGS[@]}"
+          go vet ./...
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-ci-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-ci-ok" ]]
+          )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=386 go build ./...
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./...
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+
+  macos:
+    name: Packages (macOS arm64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-macos
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Run macOS package tests and native smoke build
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
+          # focus the macOS runner on host-native darwin/arm64 execution.
+          go test -count=1 -timeout 20m "${PKGS[@]}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-macos-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-macos-ok" ]]
+            RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$LLGO_CACHE" . 2>&1)"
+            [[ "$RUN_OUT" == "llgo-macos-ok" ]]
+          )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+
+  windows:
+    name: Packages (Windows amd64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Verify Windows LLVM 23 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
+            $cmd = Get-Command $tool -ErrorAction Stop
+            Write-Host "${tool}: $($cmd.Source)"
+            & $cmd.Source --version
+          }
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-windows
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Run Windows package tests and native smoke build
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
+          # focus the Windows runner on host-native windows/amd64 execution.
+          go test -count=1 -timeout 20m "${PKGS[@]}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          "$TMP_DIR/llgo.exe" env GOOS GOARCH GOROOT LLGO_CACHE
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/cismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          import (
+          	"bufio"
+          	"bytes"
+          	"encoding/binary"
+          	"encoding/json/jsontext"
+          	"errors"
+          	"io"
+          	"maps"
+          	"reflect"
+          	"regexp"
+          	"slices"
+          	"sort"
+          	"strconv"
+          	"strings"
+          	"sync/atomic"
+          	"unsafe"
+          )
+
+          //llgo:link cStrlen C.strlen
+          func cStrlen(s *byte) uintptr { panic("llgo:link") }
+
+          //llgo:link winGetCurrentProcessId stdcall.GetCurrentProcessId
+          //llgo:nonblocking
+          func winGetCurrentProcessId() uint32 { panic("llgo:link") }
+
+          //llgo:link winQueryPerfFreq stdcall.QueryPerformanceFrequency
+          //llgo:nonblocking
+          func winQueryPerfFreq(freq *int64) int32 { panic("llgo:link") }
+
+          func testDeferOrder() (res string) {
+          	var parts []string
+          	defer func() {
+          		if r := recover(); r != nil {
+          			parts = append(parts, "unexpected-panic")
+          		}
+          		res = strings.Join(parts, ",")
+          	}()
+          	defer func() { parts = append(parts, "d1") }()
+          	defer func() { parts = append(parts, "d2") }()
+          	parts = append(parts, "body")
+          	return ""
+          }
+
+          func testJSONText() string {
+          	var buf bytes.Buffer
+          	enc := jsontext.NewEncoder(&buf)
+          	for _, tok := range []jsontext.Token{
+          		jsontext.BeginObject,
+          		jsontext.String("ok"),
+          		jsontext.Bool(true),
+          		jsontext.String("n"),
+          		jsontext.Int(42),
+          		jsontext.EndObject,
+          	} {
+          		if err := enc.WriteToken(tok); err != nil {
+          			panic(err)
+          		}
+          	}
+          	v := jsontext.Value(bytes.TrimSpace(buf.Bytes()))
+          	if !v.IsValid() {
+          		panic("invalid json")
+          	}
+          	dec := jsontext.NewDecoder(bytes.NewReader(v))
+          	toks := 0
+          	for {
+          		_, err := dec.ReadToken()
+          		if err != nil {
+          			if errors.Is(err, io.EOF) {
+          				break
+          			}
+          			panic(err)
+          		}
+          		toks++
+          	}
+          	return string(v) + "/" + strconv.Itoa(toks)
+          }
+
+          func main() {
+          	xs := []int{9, 2, 7, 1, 5}
+          	slices.Sort(xs)
+          	if !sort.IntsAreSorted(xs) {
+          		panic("not sorted")
+          	}
+
+          	m := map[string]int{"b": 2, "a": 1, "c": 3}
+          	mc := maps.Clone(m)
+          	keys := make([]string, 0, len(mc))
+          	for k := range mc {
+          		keys = append(keys, k)
+          	}
+          	slices.Sort(keys)
+
+          	var atomicSum atomic.Int64
+          	ch := make(chan int, 4)
+          	for i := 1; i <= 4; i++ {
+          		n := i
+          		go func() {
+          			sq := n * n
+          			atomicSum.Add(int64(sq))
+          			ch <- sq
+          		}()
+          	}
+          	chanSum := 0
+          	for range 4 {
+          		chanSum += <-ch
+          	}
+
+          	var beBuf [4]byte
+          	binary.BigEndian.PutUint32(beBuf[:], 0x12345678)
+          	beVal := binary.BigEndian.Uint32(beBuf[:])
+
+          	sc := bufio.NewScanner(strings.NewReader("alpha\nbeta\n"))
+          	var lines []string
+          	for sc.Scan() {
+          		lines = append(lines, sc.Text())
+          	}
+
+          	re := regexp.MustCompile(`[a-z]+-[0-9]+`)
+          	reHit := re.FindString("xx win-2026 yy")
+          	rtName := reflect.TypeOf(xs).String()
+
+          	cstr := append([]byte("llgo-win-c"), 0)
+          	clen := cStrlen(unsafe.SliceData(cstr))
+          	pid := winGetCurrentProcessId()
+          	var freq int64
+          	okFreq := winQueryPerfFreq(&freq)
+
+          	var out strings.Builder
+          	out.WriteString("llgo-windows-ok")
+          	out.WriteString(" xs=")
+          	for i, v := range xs {
+          		if i > 0 {
+          			out.WriteByte(',')
+          		}
+          		out.WriteString(strconv.Itoa(v))
+          	}
+          	out.WriteString(" keys=")
+          	out.WriteString(strings.Join(keys, ","))
+          	out.WriteString(" lines=")
+          	out.WriteString(strings.Join(lines, "+"))
+          	out.WriteString(" chan=")
+          	out.WriteString(strconv.Itoa(chanSum))
+          	out.WriteString(" atomic=")
+          	out.WriteString(strconv.FormatInt(atomicSum.Load(), 10))
+          	out.WriteString(" be=")
+          	out.WriteString(strconv.FormatUint(uint64(beVal), 16))
+          	out.WriteString(" re=")
+          	out.WriteString(reHit)
+          	out.WriteString(" rt=")
+          	out.WriteString(rtName)
+          	out.WriteString(" json=")
+          	out.WriteString(testJSONText())
+          	out.WriteString(" defer=")
+          	out.WriteString(testDeferOrder())
+          	out.WriteString(" clen=")
+          	out.WriteString(strconv.FormatUint(uint64(clen), 10))
+          	out.WriteString(" pid=")
+          	out.WriteString(strconv.FormatBool(pid > 0))
+          	out.WriteString(" freq=")
+          	out.WriteString(strconv.FormatBool(okFreq != 0 && freq > 0))
+          	println(out.String())
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo.exe" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
+            grep -q '@strlen(' "$TMP_DIR/smoke.ll"
+            grep -q '@GetCurrentProcessId(' "$TMP_DIR/smoke.ll"
+            grep -q '@QueryPerformanceFrequency(' "$TMP_DIR/smoke.ll"
+            GOWORK=off "$TMP_DIR/llgo.exe" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke.exe" .
+            OUT="$("$TMP_DIR/smoke.exe" 2>&1)"
+            OUT="${OUT%$'\r'}"
+            EXPECTED='llgo-windows-ok xs=1,2,5,7,9 keys=a,b,c lines=alpha+beta chan=30 atomic=30 be=12345678 re=win-2026 rt=[]int json={"ok":true,"n":42}/6 defer=body,d2,d1 clen=10 pid=true freq=true'
+            if [[ "$OUT" != "$EXPECTED" ]]; then
+              echo "Unexpected Windows smoke output: $OUT" >&2
+              exit 1
+            fi
+          )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
+
+  formal-models:
+    name: Formal verification (Go checkers & BFS models)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run all 8-group independent Go checkers & explicit-state BFS models
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          FORMAL_PKGS=(
+            ./internal/goir
+            ./internal/lir
+            ./internal/lower/liveness
+            ./internal/ipa
+            ./internal/dag
+            ./internal/lower
+            ./internal/coro
+            ./internal/runtime/gc
+          )
+
+          OUT="$(go test -race -count=1 -v -run '^TestFormal' "${FORMAL_PKGS[@]}" 2>&1)"
+          printf '%s\n' "$OUT"
+          if printf '%s\n' "$OUT" | grep -Eq '\[no tests to run\]|\[no test files\]|--- SKIP:'; then
+            echo "FAIL: formal verification suite had missing or skipped tests" >&2
+            exit 1
+          fi
+
+  lean4-proofs:
+    name: Formal verification (Lean 4 core-lib proofs)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve pinned Lean 4 version
+        id: lean_ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC="$(tr -d '[:space:]' < verify/lean/lean-toolchain)"
+          VER="${TC#*:v}"
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+            PLAT="linux_aarch64"
+          else
+            PLAT="linux"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "platform=${PLAT}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lean 4 toolchain
+        id: lean_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llgo-lean
+          key: lean-${{ steps.lean_ver.outputs.version }}-${{ steps.lean_ver.outputs.platform }}
+
+      - name: Install pinned Lean 4 binary
+        if: steps.lean_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.lean_ver.outputs.version }}"
+          PLAT="${{ steps.lean_ver.outputs.platform }}"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          fi
+          mkdir -p "$HOME/.cache/llgo-lean"
+          URL="https://github.com/leanprover/lean4/releases/download/v${VER}/lean-${VER}-${PLAT}.tar.zst"
+          curl -fsSL "$URL" -o /tmp/lean.tar.zst
+          tar --zstd -xf /tmp/lean.tar.zst -C "$HOME/.cache/llgo-lean"
+          rm -f /tmp/lean.tar.zst
+
+      - name: Verify Lean 4 proofs & audit axioms
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.lean_ver.outputs.version }}"
+          PLAT="${{ steps.lean_ver.outputs.platform }}"
+          LEAN_BIN="$HOME/.cache/llgo-lean/lean-${VER}-${PLAT}/bin/lean"
+          LEAN="$LEAN_BIN" ./verify/lean/check.sh
+
+  ci-gate:
+    name: CI gate
+    needs: [prepare, linux, macos, windows, formal-models, lean4-proofs]
+    if: always()
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate CI results
+        shell: bash
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          FORMAL_RESULT: ${{ needs.formal-models.result }}
+          LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "FAIL: prepare job did not succeed (result=${PREPARE_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "$RUN_CODE_CI" == "false" ]]; then
+            echo "PASS: doc-only PR skipped code CI cleanly."
+            exit 0
+          fi
+          failed=0
+          for pair in \
+            "linux:${LINUX_RESULT}" \
+            "macos:${MACOS_RESULT}" \
+            "windows:${WINDOWS_RESULT}" \
+            "formal-models:${FORMAL_RESULT}" \
+            "lean4-proofs:${LEAN4_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" != "success" ]]; then
+              failed=1
+            fi
+          done
+          if [[ "$failed" -ne 0 ]]; then
+            echo "FAIL: one or more required CI jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "PASS: all required CI jobs succeeded."

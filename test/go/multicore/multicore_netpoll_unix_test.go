@@ -1,6 +1,6 @@
 //go:build unix
 
-package gotest
+package multicore
 
 import (
 	"fmt"
@@ -43,7 +43,7 @@ func TestMulticorePipeNetpollSTWGCStorm(t *testing.T) {
 
 	var stopGC atomic.Bool
 	var gcCycles, totalBytes atomic.Int64
-	var gcWG, ioWG sync.WaitGroup
+	var gcWG, churnWG, ioWG sync.WaitGroup
 
 	for g := range 2 {
 		gcWG.Add(1)
@@ -56,6 +56,37 @@ func TestMulticorePipeNetpollSTWGCStorm(t *testing.T) {
 				runtime.GC()
 				gcCycles.Add(1)
 				time.Sleep(100 * time.Microsecond)
+			}
+		}()
+	}
+
+	// Concurrent channel/select/cframe churn goroutines contending on runtime
+	// locks simultaneously with netpoll waits and STW GC cycles.
+	for range 2 {
+		churnWG.Add(1)
+		go func() {
+			defer churnWG.Done()
+			c1 := make(chan int)
+			c2 := make(chan int)
+			for i := range 120 {
+				v := i + 1
+				go func() {
+					if v%2 == 0 {
+						c1 <- v
+					} else {
+						c2 <- v
+					}
+				}()
+				select {
+				case got := <-c1:
+					if got != v {
+						panic("c1 mismatch")
+					}
+				case got := <-c2:
+					if got != v {
+						panic("c2 mismatch")
+					}
+				}
 			}
 		}()
 	}
@@ -122,6 +153,7 @@ func TestMulticorePipeNetpollSTWGCStorm(t *testing.T) {
 	}
 
 	ioWG.Wait()
+	churnWG.Wait()
 	stopGC.Store(true)
 	gcWG.Wait()
 

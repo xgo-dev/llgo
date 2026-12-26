@@ -1,4 +1,4 @@
-package gotest
+package reflectabi
 
 import (
 	"bytes"
