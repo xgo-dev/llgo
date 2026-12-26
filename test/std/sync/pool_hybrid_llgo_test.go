@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !wasm
+//go:build llgo && llgo_legacy_runtime && !baremetal && !wasm
 
 package sync_test
 

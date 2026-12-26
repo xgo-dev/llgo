@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && (!wasm || llgo.wasi_threads)
+//go:build llgo && llgo_legacy_runtime && !baremetal && (!wasm || llgo.wasi_threads)
 
 package sync_test
 

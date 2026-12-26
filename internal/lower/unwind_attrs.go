@@ -10,9 +10,10 @@ import (
 )
 
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size
-// optimization attributes on Stage 5 synthesized coroutine helpers
+// optimization attributes on synthesized coroutine helpers
 // ($resume, $deferUnwind, $resumeUnwind).
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
+	applyRecoverDeferFuncAttrs(fn, spec)
 	sym := fn.Sym()
 	if isLowerInitSym(pkg.PkgPath(), sym) {
 		if pkg.PkgPath() != "runtime" && !pkg.Policy().SuppressLoopPreempt() {
@@ -90,7 +91,7 @@ func goFuncHasLoop(fn goir.Func) bool {
 
 // markNoUnwindCalls tags non-invoke calls to verified non-panicking runtime
 // helpers and proven !MayPanic Go functions with lir.FlagNoUnwind before
-// Stage 6.4 shadow-stack lowering so gc_shadow.go avoids emitting spurious
+// shadow-stack lowering so gc_shadow.go avoids emitting spurious
 // cleanup landingpads and LSDAs around non-unwinding calls.
 func markNoUnwindCalls(fn *lir.Func, facts *ipa.ProgramFacts) {
 	if fn == nil || fn.NumBlocks() == 0 {
@@ -115,11 +116,150 @@ func markNoUnwindCalls(fn *lir.Func, facts *ipa.ProgramFacts) {
 	}
 }
 
+// applyRecoverDeferFuncAttrs prevents LLVM from inlining functions that execute
+// recover() or own defer frames (mirroring GoIR disallowInline) so
+// direct-defer recover() observes exact Go frame boundaries at -O2.
+func applyRecoverDeferFuncAttrs(fn goir.Func, spec *lir.FuncSpec) {
+	if !fn.IsDefined() {
+		return
+	}
+	for bi := range fn.NumBlocks() {
+		gb := fn.Block(ssa.BlockID(bi))
+		for vi := range gb.NumValues() {
+			switch gb.Value(vi).Op() {
+			case goir.OpRecover, goir.OpDeferPush, goir.OpDeferRun:
+				spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
+				return
+			}
+		}
+	}
+}
+
+func isInternalDeferRuntimeHelper(sym string) bool {
+	if strings.HasPrefix(sym, "__llgo_") {
+		return true
+	}
+	switch sym {
+	case "runtime.setClosureCtx", "runtime.getClosureCtx", "runtime.checkNil":
+		return true
+	}
+	return strings.HasPrefix(sym, "runtime.gc") ||
+		strings.HasPrefix(sym, "runtime.coro") ||
+		strings.HasPrefix(sym, "runtime.tls") ||
+		strings.HasPrefix(sym, "runtime.eh")
+}
+
+func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool) bool {
+	for depth := 0; depth < 8 && id != ssa.NoValue; depth++ {
+		if slots[id] {
+			return true
+		}
+		v := fn.Value(id)
+		switch v.Op {
+		case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast:
+			if v.NumArgs() == 0 {
+				return false
+			}
+			id = v.Arg(0).ID
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// applyDeferRecoverCallAttrs enforces call-frame and fault-recovery preservation at -O2:
+//   - Any defined function preserving frame pointers gets AttrNoTailCalls
+//     ("disable-tail-calls"="true") so LLVM cannot drop frames via sibling
+//     tail calls or tail-recursion elimination.
+//   - Deferred calls inside defer-bearing functions, $deferUnwind/$resumeUnwind
+//     helpers, and $expr method-expression wrappers receive lir.FlagNoInline so
+//     LLVM cannot collapse a deferred callee into its panicking caller or
+//     inline a target method into a transparent wrapper.
+//   - Loads and stores touching defer control/argument/named-return stack slots
+//     in defer-bearing functions receive lir.FlagVolatile so LLVM cannot
+//     constant-fold defer_mask across unwind edges or delay named-return
+//     updates across a faulting memory access under SetPanicOnFault.
+func applyDeferRecoverCallAttrs(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
+	if fn == nil || fn.NumBlocks() == 0 {
+		return
+	}
+	if fn.Spec.HasAttr(lir.AttrPreserveFP) {
+		fn.Spec.Attr |= lir.AttrNoTailCalls
+	}
+	if meta != nil && meta.hasDefer {
+		var deferSyms map[string]bool
+		for bi := range goFn.NumBlocks() {
+			gb := goFn.Block(ssa.BlockID(bi))
+			for vi := range gb.NumValues() {
+				v := gb.Value(vi)
+				if v.Op() == goir.OpDeferPush {
+					if sym := v.SymName(); sym != "" {
+						if deferSyms == nil {
+							deferSyms = make(map[string]bool)
+						}
+						deferSyms[sym] = true
+					}
+				}
+			}
+		}
+		var liveSlots map[ssa.ValueID]bool
+		if len(meta.deferLiveSlots) > 0 {
+			liveSlots = make(map[ssa.ValueID]bool, len(meta.deferLiveSlots))
+			for _, slot := range meta.deferLiveSlots {
+				liveSlots[slot] = true
+			}
+		}
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
+				cv := fn.Value(b.Control(0))
+				if cv.Op == lir.OpCallIndirect || (cv.Op == lir.OpCall && deferSyms[cv.AuxSym]) {
+					cv.AddFlags(lir.FlagNoInline)
+				}
+			}
+			if len(liveSlots) == 0 {
+				continue
+			}
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				switch v.Op {
+				case lir.OpLoad, lir.OpStore:
+					if v.NumArgs() > 0 && isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) {
+						v.AddFlags(lir.FlagVolatile)
+					}
+				case lir.OpMemmove, lir.OpMemcpy:
+					if v.NumArgs() == 3 && (isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) || isDerivedFromSlot(fn, v.Arg(1).ID, liveSlots)) {
+						v.AddFlags(lir.FlagVolatile)
+					}
+				case lir.OpMemset:
+					if v.NumArgs() == 3 && isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) {
+						v.AddFlags(lir.FlagVolatile)
+					}
+				}
+			}
+		}
+	}
+	sym := goFn.Sym()
+	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") || strings.HasSuffix(sym, "$expr") {
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op == lir.OpCallIndirect || (v.Op == lir.OpCall && !isInternalDeferRuntimeHelper(v.AuxSym)) {
+					v.AddFlags(lir.FlagNoInline)
+				}
+			}
+		}
+	}
+}
+
 // applyFuncNoUnwindAttr marks fn with lir.AttrNoUnwind when it has no defers
 // and every call in its finalized LIR is proven non-unwinding (zero
 // BlockInvoke, zero OpLandingPad/OpResume, zero non-FlagNoUnwind calls),
 // letting LLVM omit uwtable(sync) and .eh_frame unwind metadata soundly.
 func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
+	applyDeferRecoverCallAttrs(fn, goFn, meta)
 	if fn == nil || fn.NumBlocks() == 0 || meta == nil || meta.hasDefer {
 		return
 	}

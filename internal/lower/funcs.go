@@ -178,6 +178,7 @@ type funcLowerMeta struct {
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
+	deferLiveSlots  []ssa.ValueID
 }
 
 type deferEntry struct {

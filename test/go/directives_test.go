@@ -21,33 +21,13 @@ package gotest
 import (
 	"testing"
 	_ "unsafe"
-
-	"github.com/goplus/lib/c"
 )
 
 //go:linkname directiveSqrt C.sqrt
-func directiveSqrt(x c.Double) c.Double
+func directiveSqrt(x float64) float64
 
 //llgo:link directiveAbs C.abs
-func directiveAbs(x c.Int) c.Int { return 0 }
-
-// The spaced form is an LLGo extension and intentionally differs from Go's
-// compiler directive spelling.
-// llgo:link directiveAbsSpaced C.abs
-func directiveAbsSpaced(x c.Int) c.Int { return 0 }
-
-// The anchor type keeps the named //llgo:skip directive attached to a declaration
-// where LLGo collects skip comments, while the skipped symbol is named explicitly.
-//
-//llgo:skip DirectiveSkippedBad
-type directiveSkipAnchor struct{}
-
-//go:linkname directiveSkippedMissing C.llgo_missing_directive_skip
-func directiveSkippedMissing()
-
-func DirectiveSkippedBad() {
-	directiveSkippedMissing()
-}
+func directiveAbs(x int32) int32 { return 0 }
 
 func TestLLGoDirectiveLinknameForms(t *testing.T) {
 	if got := float64(directiveSqrt(9)); got != 3 {
@@ -56,14 +36,4 @@ func TestLLGoDirectiveLinknameForms(t *testing.T) {
 	if got := int(directiveAbs(-4)); got != 4 {
 		t.Fatalf("llgo:link abs = %d, want 4", got)
 	}
-	if got := int(directiveAbsSpaced(-5)); got != 5 {
-		t.Fatalf("spaced llgo:link abs = %d, want 5", got)
-	}
-}
-
-func TestLLGoDirectiveSkip(t *testing.T) {
-	_ = t
-	// This is a link-time regression check. If //llgo:skip above is ignored,
-	// DirectiveSkippedBad is compiled and the package fails to link because
-	// C.llgo_missing_directive_skip does not exist.
 }

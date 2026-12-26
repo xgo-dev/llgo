@@ -288,6 +288,14 @@ func rtPCLNEntryName(e *pclnRawEntry) string {
 	return name
 }
 
+// rtPCLNSymName returns the .llgo_pcln function name covering pc, or "" if none.
+func rtPCLNSymName(pc uintptr) string {
+	if e := rtPCLNFindEntry(pc); e != nil {
+		return rtPCLNEntryName(e)
+	}
+	return ""
+}
+
 type pclnMatchedRange struct {
 	idx         int32
 	nameIdx     uint32

@@ -7,7 +7,7 @@ import (
 
 // Extended instruction flags occupying bits [8..15] (strictly above FlagVolatile..FlagInlined
 // in bits [0..7] and strictly below the [16..23] explicit alignment field).
-// Shared between Stage 6 (internal/lower) and Stage 7 backends (internal/backend/llvm).
+// Shared between lowering (internal/lower) and backends (internal/backend/llvm).
 const (
 	FlagTail         uint32 = 1 << (8 + iota) // tail call hint (bit 8)
 	FlagSideEffect                            // Inline asm has observable side effects (bit 9)
@@ -17,6 +17,7 @@ const (
 	FlagCleanup                               // Landingpad cleanup clause only (no catch-all) (bit 13)
 	FlagTypedGEP                              // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP (bit 14)
 	FlagContract                              // Allow IEEE-754 FP contraction (FMA) per Go 1.20+ spec (bit 15)
+	FlagNoInline     uint32 = 1 << 24         // Prevent LLVM inlining at this call/invoke site (bit 24)
 )
 
 const (

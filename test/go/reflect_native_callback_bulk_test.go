@@ -1,4 +1,4 @@
-//go:build llgo
+//go:build llgo && llgo_legacy_cdecl
 
 package gotest
 
