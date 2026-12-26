@@ -83,7 +83,17 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	}
 	d.tcMu.Unlock()
 
-	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cleanCacheDir})
+	clangAnchor := d.clangPath
+	if clangAnchor == "" {
+		if cp, ok := d.backend.(interface{ ClangPath() string }); ok {
+			clangAnchor = strings.TrimSpace(cp.ClangPath())
+		}
+	}
+	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{
+		Target:   spec,
+		Clang:    clangAnchor,
+		CacheDir: cleanCacheDir,
+	})
 	if err != nil {
 		// Allow an uncached clang/lld fallback for host native builds,
 		// bare-metal embedded targets, and Wasm targets when llvm-config is

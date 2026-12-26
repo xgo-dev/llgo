@@ -45,6 +45,7 @@ func nativeProbeCachePath(opts NativeOptions) string {
 	writeHashField(h, "host_os", runtime.GOOS)
 	writeHashField(h, "host_arch", runtime.GOARCH)
 	writeHashField(h, "explicit_llvm_config", opts.LLVMConfig)
+	writeHashField(h, "explicit_clang", opts.Clang)
 	if opts.Target != nil {
 		writeHashField(h, "goos", opts.Target.GOOS)
 		writeHashField(h, "goarch", opts.Target.GOARCH)
@@ -67,7 +68,7 @@ func nativeProbeCachePath(opts NativeOptions) string {
 	return filepath.Join(filepath.Clean(opts.CacheDir), "toolchain", "native-"+hex.EncodeToString(sum[:12])+".json")
 }
 
-func loadCachedNativeProbe(path string, spec *target.Spec) (*NativeToolchain, bool) {
+func loadCachedNativeProbe(path string, requireLLVMConfig bool, spec *target.Spec) (*NativeToolchain, bool) {
 	if path == "" {
 		return nil, false
 	}
@@ -79,7 +80,7 @@ func loadCachedNativeProbe(path string, spec *target.Spec) (*NativeToolchain, bo
 	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != nativeProbeCacheVersion {
 		return nil, false
 	}
-	if rec.LLVMConfig == "" || rec.Clang == "" || rec.Linker == "" || len(rec.Stats) == 0 {
+	if (requireLLVMConfig && rec.LLVMConfig == "") || rec.Clang == "" || rec.Linker == "" || len(rec.Stats) == 0 {
 		return nil, false
 	}
 	for _, st := range rec.Stats {
@@ -168,28 +169,60 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain) {
 // versions are cached on disk and validated via os.Stat on every tool path
 // so repeated CLI invocations avoid spawning llvm-config/xcrun subprocesses.
 func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
+	explicitLLVMConfig := strings.TrimSpace(opts.LLVMConfig)
+	hasEnvLLVMConfig := strings.TrimSpace(os.Getenv("LLGO_LLVM_CONFIG")) != "" ||
+		strings.TrimSpace(os.Getenv("LLVM_CONFIG")) != ""
+	explicitClang := strings.TrimSpace(opts.Clang)
+	useClangAnchor := explicitLLVMConfig == "" && !hasEnvLLVMConfig && explicitClang != ""
+
 	cachePath := nativeProbeCachePath(opts)
-	if nt, ok := loadCachedNativeProbe(cachePath, opts.Target); ok {
+	if nt, ok := loadCachedNativeProbe(cachePath, !useClangAnchor, opts.Target); ok {
 		return nt, nil
 	}
 
-	llvmConfig, err := findLLVMConfig(opts.LLVMConfig)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		llvmConfig  string
+		llvmVersion string
+		binDir      string
+		clang       string
+		err         error
+	)
+	if useClangAnchor {
+		resolvedClang, ok := checkExecutable(explicitClang)
+		if !ok {
+			return nil, fmt.Errorf("toolchain: explicit clang %q not found", opts.Clang)
+		}
+		clang = resolvedClang
+		anchorDir := anchorDirForClang(resolvedClang)
+		binDir = anchorDir
+		if cfg, ok := checkExecutable(filepath.Join(anchorDir, withExe("llvm-config"))); ok {
+			if ver, verErr := runTrimmed(cfg, "--version"); verErr == nil && ver != "" {
+				llvmConfig = cfg
+				llvmVersion = ver
+				if bd, bdErr := runTrimmed(cfg, "--bindir"); bdErr == nil && bd != "" {
+					binDir = bd
+				}
+			}
+		}
+	} else {
+		llvmConfig, err = findLLVMConfig(opts.LLVMConfig)
+		if err != nil {
+			return nil, err
+		}
 
-	llvmVersion, err := runTrimmed(llvmConfig, "--version")
-	if err != nil {
-		return nil, fmt.Errorf("toolchain: %s --version: %w", llvmConfig, err)
-	}
-	binDir, _ := runTrimmed(llvmConfig, "--bindir")
-	if binDir == "" {
-		binDir = filepath.Dir(llvmConfig)
-	}
+		llvmVersion, err = runTrimmed(llvmConfig, "--version")
+		if err != nil {
+			return nil, fmt.Errorf("toolchain: %s --version: %w", llvmConfig, err)
+		}
+		binDir, _ = runTrimmed(llvmConfig, "--bindir")
+		if binDir == "" {
+			binDir = filepath.Dir(llvmConfig)
+		}
 
-	clang := findNativeTool(binDir, "clang")
-	if clang == "" {
-		return nil, fmt.Errorf("toolchain: clang not found near %s or on PATH", binDir)
+		clang = findNativeTool(binDir, "clang")
+		if clang == "" {
+			return nil, fmt.Errorf("toolchain: clang not found near %s or on PATH", binDir)
+		}
 	}
 	clangXX := findNativeTool(binDir, "clang++")
 	linker := findLinker(binDir, opts.Target)
@@ -215,6 +248,18 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 	nt.fingerprint = fingerprintNativeToolchain(nt, opts.Target)
 	saveCachedNativeProbe(cachePath, nt)
 	return nt, nil
+}
+
+func anchorDirForClang(clangPath string) string {
+	dir := filepath.Dir(clangPath)
+	info, err := os.Lstat(clangPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return dir
+	}
+	if realPath, err := filepath.EvalSymlinks(clangPath); err == nil && realPath != "" {
+		return filepath.Dir(realPath)
+	}
+	return dir
 }
 
 func findLLVMConfig(explicit string) (string, error) {

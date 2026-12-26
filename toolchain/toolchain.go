@@ -21,6 +21,7 @@ type GoOptions struct {
 type NativeOptions struct {
 	Target     *target.Spec
 	LLVMConfig string // Explicit llvm-config path (overrides LLGO_LLVM_CONFIG / LLVM_CONFIG)
+	Clang      string // Optional clang path whose bin directory anchors sibling linker discovery
 	CacheDir   string
 }
 

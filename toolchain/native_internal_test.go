@@ -58,6 +58,98 @@ func TestResolveNativeErrorsWhenClangOrLinkerMissing(t *testing.T) {
 	}
 }
 
+func TestResolveNativeAnchorsOnClangOverStaleLLVMConfig(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("shell script mock tools require POSIX host")
+	}
+	origProbe := probeWellKnownPaths
+	probeWellKnownPaths = false
+	t.Cleanup(func() { probeWellKnownPaths = origProbe })
+
+	t.Setenv("LLGO_LLVM_CONFIG", "")
+	t.Setenv("LLVM_CONFIG", "")
+
+	// Simulate ubuntu-24.04-arm: a newer clang-23 + lld-23 directory without
+	// llvm-config alongside an older preinstalled llvm-18 toolchain on PATH
+	// that exposes /usr/bin/llvm-config -> llvm-18.
+	llvm18Dir := filepath.Join(t.TempDir(), "llvm-18", "bin")
+	llvm23Dir := filepath.Join(t.TempDir(), "llvm-23", "bin")
+	if err := os.MkdirAll(llvm18Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(llvm23Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	llvm18Cfg := filepath.Join(llvm18Dir, "llvm-config")
+	cfgBody := "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"18.1.3\" ;;\n  --bindir) echo \"" + llvm18Dir + "\" ;;\n  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(llvm18Cfg, []byte(cfgBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"clang", "clang++", "wasm-ld", "ld.lld"} {
+		if err := os.WriteFile(filepath.Join(llvm18Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(llvm23Dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", llvm23Dir+string(os.PathListSeparator)+llvm18Dir)
+
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxSpec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	clang23 := filepath.Join(llvm23Dir, "clang")
+
+	// 1. Anchored on clang-23, ResolveNative must pick llvm-23 sibling linkers
+	//    instead of falling back to llvm-18 via stale PATH llvm-config.
+	ntWasm, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(wasm, clang23): %v", err)
+	}
+	if ntWasm.Clang != clang23 || ntWasm.Linker != filepath.Join(llvm23Dir, "wasm-ld") {
+		t.Fatalf("wasm toolchain = (clang=%q linker=%q), want llvm-23 pair", ntWasm.Clang, ntWasm.Linker)
+	}
+	if ntWasm.LLVMConfig != "" {
+		t.Fatalf("wasm toolchain unexpectedly attached stale llvm-config %q", ntWasm.LLVMConfig)
+	}
+	if ntWasm.Fingerprint() == ([32]byte{}) {
+		t.Fatal("clang-anchored NativeToolchain must compute non-zero fingerprint")
+	}
+
+	// Second call with the same CacheDir must hit disk cache with identical result.
+	ntWasmCached, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(wasm, clang23 cached): %v", err)
+	}
+	if ntWasmCached.Linker != ntWasm.Linker || ntWasmCached.Fingerprint() != ntWasm.Fingerprint() {
+		t.Fatalf("cached toolchain mismatch: got %+v, want %+v", ntWasmCached, ntWasm)
+	}
+
+	ntLinux, err := ResolveNative(NativeOptions{Target: linuxSpec, Clang: clang23, CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("ResolveNative(linux/arm64, clang23): %v", err)
+	}
+	if ntLinux.Linker != filepath.Join(llvm23Dir, "ld.lld") {
+		t.Fatalf("linux/arm64 linker = %q, want %q", ntLinux.Linker, filepath.Join(llvm23Dir, "ld.lld"))
+	}
+
+	// 2. Explicit LLGO_LLVM_CONFIG override still takes precedence over Clang anchor.
+	t.Setenv("LLGO_LLVM_CONFIG", llvm18Cfg)
+	ntOverride, err := ResolveNative(NativeOptions{Target: wasmSpec, Clang: clang23})
+	if err != nil {
+		t.Fatalf("ResolveNative(explicit LLGO_LLVM_CONFIG): %v", err)
+	}
+	if ntOverride.LLVMConfig != llvm18Cfg || ntOverride.Linker != filepath.Join(llvm18Dir, "wasm-ld") {
+		t.Fatalf("explicit LLGO_LLVM_CONFIG override failed: got %+v", ntOverride)
+	}
+}
+
 func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
 	winEnv := map[string]string{
 		"ProgramFiles":      `C:\Program Files`,

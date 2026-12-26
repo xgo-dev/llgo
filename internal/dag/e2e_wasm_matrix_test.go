@@ -3,11 +3,13 @@ package dag_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,8 +301,9 @@ func main() {}
 				t.Fatalf("%s object missing Wasm magic (%d bytes)", tc.name, len(mainArt.Object))
 			}
 
-			// Link freestanding CShared Wasm reactor and execute exports in Node.js if available.
-			if !canObj || wasmLD == "" || nodePath == "" {
+			// Link freestanding CShared Wasm reactor, verify Wasm table/memory limits,
+			// and execute exports in Node.js when available.
+			if !canObj || wasmLD == "" {
 				return
 			}
 			wasmPath := filepath.Join(t.TempDir(), tc.name+".wasm")
@@ -311,32 +314,71 @@ func main() {}
 			if err != nil {
 				t.Fatalf("BuildWithMetrics(%s reactor): %v", tc.name, err)
 			}
-			jsScript := `const fs = require("fs");
+			wasmBytes, err := os.ReadFile(wasmPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", wasmPath, err)
+			}
+			tableFlags, memFlags, hasTable, hasMem, err := wasmTable0AndMem0Flags(wasmBytes)
+			if err != nil {
+				t.Fatalf("wasmTable0AndMem0Flags(%s): %v", tc.name, err)
+			}
+			if !hasMem || (memFlags&0x04 != 0) != tc.wantWasm64 {
+				t.Fatalf("%s memory[0] limits flags = 0x%02x (present=%v), want memory64=%v",
+					tc.name, memFlags, hasMem, tc.wantWasm64)
+			}
+			if tc.wantWasm64 {
+				if !hasTable || tableFlags&0x04 == 0 {
+					t.Fatalf("%s table[0] limits flags = 0x%02x (present=%v), want table64 (flag 0x04)",
+						tc.name, tableFlags, hasTable)
+				}
+			} else if hasTable && tableFlags&0x04 != 0 {
+				t.Fatalf("%s table[0] limits flags = 0x%02x, want table32", tc.name, tableFlags)
+			}
+
+			if nodePath == "" {
+				return
+			}
+			jsScript := fmt.Sprintf(`const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
+const wantWasm64 = process.argv[2] === "1";
+const table64Probe = new Uint8Array([%s]);
+const hasTable64 = WebAssembly.validate(table64Probe);
+if (wantWasm64 && !hasTable64) {
+  console.log("NODE-NO-TABLE64", process.version);
+  process.exit(0);
+}
 WebAssembly.instantiate(bytes).then(({instance}) => {
   const ww = instance.exports.word_width();
   const sa = instance.exports.sum_alloc(9);
-  console.log("NODE-WASM-OK", ww, sa);
-}).catch((err) => { console.error(err); process.exit(1); });`
+  console.log("NODE-WASM-OK", ww, sa, process.version, "table64Probe=" + hasTable64);
+}).catch((err) => {
+  console.error("node=" + process.version, "table64Probe=" + hasTable64, err);
+  process.exit(1);
+});`, formatJSByteList(wasmTable64ProbeBytes))
+			wantWasm64Arg := "0"
+			if tc.wantWasm64 {
+				wantWasm64Arg = "1"
+			}
 			nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(nctx, nodePath, "-e", jsScript, wasmPath)
+			cmd := exec.CommandContext(nctx, nodePath, "-e", jsScript, wasmPath, wantWasm64Arg)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
-				outStr := string(out)
-				if tc.wantWasm64 && (strings.Contains(outStr, "memory64") ||
-					strings.Contains(outStr, "invalid table elements limits flags") ||
-					strings.Contains(outStr, "invalid memory limits flags")) {
-					t.Logf("node lacks memory64/table64 runtime support; IR+object+wasm-ld checks passed: %s", strings.TrimSpace(outStr))
-					return
-				}
-				t.Fatalf("node %s failed: %v\n%s", tc.name, err, out)
+				t.Fatalf("node %s failed (table0Flags=0x%02x mem0Flags=0x%02x): %v\n%s",
+					tc.name, tableFlags, memFlags, err, out)
+			}
+			outStr := strings.TrimSpace(string(out))
+			if tc.wantWasm64 && strings.HasPrefix(outStr, "NODE-NO-TABLE64") {
+				nodeVer := strings.TrimSpace(strings.TrimPrefix(outStr, "NODE-NO-TABLE64"))
+				t.Logf("node %s lacks memory64/table64 runtime support (table64Probe=false); IR+object+wasm-ld checks passed (table0Flags=0x%02x mem0Flags=0x%02x)",
+					nodeVer, tableFlags, memFlags)
+				return
 			}
 			want := "NODE-WASM-OK 8 45"
-			if !strings.Contains(string(out), want) {
-				t.Fatalf("node %s output = %q, want %q", tc.name, strings.TrimSpace(string(out)), want)
+			if !strings.Contains(outStr, want) {
+				t.Fatalf("node %s output = %q, want %q", tc.name, outStr, want)
 			}
-			t.Logf("node %s PASS: %q", tc.name, strings.TrimSpace(string(out)))
+			t.Logf("node %s PASS (table0Flags=0x%02x mem0Flags=0x%02x): %q", tc.name, tableFlags, memFlags, outStr)
 		})
 	}
 }
@@ -396,4 +438,120 @@ func main() {
 	if canObj && (len(mainArt.Object) < 4 || string(mainArt.Object[:4]) != "\x00asm") {
 		t.Fatalf("wasi_threads object missing Wasm magic (%d bytes)", len(mainArt.Object))
 	}
+}
+
+// wasmTable64ProbeBytes is a minimal spec-compliant WebAssembly module that
+// exercises memory64 (limits flag 0x04), table64 (funcref limits flags 0x05:
+// i64 index + max), and call_indirect(i64) on table 0. Runtimes lacking full
+// memory64+table64 support return false from WebAssembly.validate on it.
+var wasmTable64ProbeBytes = []byte{
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+	0x03, 0x02, 0x01, 0x00,
+	0x04, 0x05, 0x01, 0x70, 0x05, 0x01, 0x01,
+	0x05, 0x03, 0x01, 0x04, 0x01,
+	0x0a, 0x09, 0x01, 0x07, 0x00, 0x42, 0x00, 0x11, 0x00, 0x00, 0x0b,
+}
+
+func formatJSByteList(b []byte) string {
+	parts := make([]string, len(b))
+	for i, v := range b {
+		parts[i] = "0x" + strconv.FormatUint(uint64(v), 16)
+	}
+	return strings.Join(parts, ",")
+}
+
+func wasmTable0AndMem0Flags(wasmBytes []byte) (tableFlags, memFlags byte, hasTable, hasMem bool, err error) {
+	if len(wasmBytes) < 8 || string(wasmBytes[:4]) != "\x00asm" {
+		return 0, 0, false, false, fmt.Errorf("invalid wasm header (%d bytes)", len(wasmBytes))
+	}
+	pos := 8
+	for pos < len(wasmBytes) {
+		secID := wasmBytes[pos]
+		pos++
+		secLen, n := binary.Uvarint(wasmBytes[pos:])
+		if n <= 0 || uint64(len(wasmBytes)-pos-n) < secLen {
+			return 0, 0, false, false, fmt.Errorf("truncated wasm section %d at offset %d", secID, pos)
+		}
+		pos += n
+		payload := wasmBytes[pos : pos+int(secLen)]
+		pos += int(secLen)
+
+		switch secID {
+		case 4: // Table section
+			count, cn := binary.Uvarint(payload)
+			if cn <= 0 {
+				return 0, 0, false, false, fmt.Errorf("invalid wasm table count")
+			}
+			if count > 0 {
+				off := cn
+				if off+2 <= len(payload) && payload[off] == 0x40 && payload[off+1] == 0x00 {
+					off += 2
+				}
+				if off+2 > len(payload) {
+					return 0, 0, false, false, fmt.Errorf("truncated wasm table[0] entry")
+				}
+				tableFlags = payload[off+1]
+				hasTable = true
+			}
+		case 5: // Memory section
+			count, cn := binary.Uvarint(payload)
+			if cn <= 0 {
+				return 0, 0, false, false, fmt.Errorf("invalid wasm memory count")
+			}
+			if count > 0 {
+				if cn >= len(payload) {
+					return 0, 0, false, false, fmt.Errorf("truncated wasm memory[0] entry")
+				}
+				memFlags = payload[cn]
+				hasMem = true
+			}
+		}
+	}
+	return tableFlags, memFlags, hasTable, hasMem, nil
+}
+
+func TestWasmTable0AndMem0FlagsAndProbe(t *testing.T) {
+	tableFlags, memFlags, hasTable, hasMem, err := wasmTable0AndMem0Flags(wasmTable64ProbeBytes)
+	if err != nil {
+		t.Fatalf("wasmTable0AndMem0Flags(probe): %v", err)
+	}
+	if !hasTable || tableFlags != 0x05 || !hasMem || memFlags != 0x04 {
+		t.Fatalf("probe flags = (table=0x%02x/%v mem=0x%02x/%v), want (0x05/true, 0x04/true)",
+			tableFlags, hasTable, memFlags, hasMem)
+	}
+
+	mutatedTable32 := slices.Clone(wasmTable64ProbeBytes)
+	mutatedTable32[22] = 0x01 // table32 limits with i64.const 0; call_indirect
+	tFlags, mFlags, _, _, err := wasmTable0AndMem0Flags(mutatedTable32)
+	if err != nil {
+		t.Fatalf("wasmTable0AndMem0Flags(mutated): %v", err)
+	}
+	if tFlags != 0x01 || mFlags != 0x04 {
+		t.Fatalf("mutated flags = (table=0x%02x mem=0x%02x), want (0x01, 0x04)", tFlags, mFlags)
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	js := fmt.Sprintf(`const p64 = new Uint8Array([%s]);
+const p32 = new Uint8Array([%s]);
+console.log(process.version, WebAssembly.validate(p64), WebAssembly.validate(p32));`,
+		formatJSByteList(wasmTable64ProbeBytes), formatJSByteList(mutatedTable32))
+	nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(nctx, nodePath, "-e", js).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node probe check failed: %v\n%s", err, out)
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) != 3 {
+		t.Fatalf("unexpected node probe output %q", string(out))
+	}
+	// Mutated table32 + i64 call_indirect must NEVER validate on any Node version.
+	if fields[2] != "false" {
+		t.Fatalf("mutated table32 probe unexpectedly validated on node %s: %q", fields[0], string(out))
+	}
+	t.Logf("node %s: table64Probe=%s mutatedTable32=%s", fields[0], fields[1], fields[2])
 }
