@@ -39,7 +39,7 @@ type cachedNativeProbe struct {
 	RejectedLinkers     []cachedToolStat `json:"rejected_linkers,omitempty"`
 }
 
-const nativeProbeCacheVersion = 2
+const nativeProbeCacheVersion = 3
 
 func nativeProbeCachePath(opts NativeOptions) string {
 	if strings.TrimSpace(opts.CacheDir) == "" {
@@ -211,10 +211,13 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 //  1. Explicit opts.LLVMConfig, then LLGO_LLVM_CONFIG / LLVM_CONFIG env vars.
 //  2. When none of those are set and opts.Clang is non-empty, anchor discovery
 //     on the dereferenced clang bin directory (probing clang's upstream LLVM
-//     major, empty for Apple clang): select that clang binary, and resolve
-//     llvm-config, clang++, and LLD linkers via anchorDir sibling (plus
-//     matched-llvm-config bindir sibling for clang++ and linkers) before
-//     major-matched well-known/PATH fallbacks (never pairing a mismatched major).
+//     major, empty for Apple clang): select that clang binary, prefer anchorDir
+//     siblings (plus matched-llvm-config bindir siblings for clang++ and linkers;
+//     siblings, custom Target.Linker, native macOS ld64, and ELF-host system ld
+//     are accepted directly), and major-filter broader well-known/PATH fallbacks
+//     whenever clang reports an upstream LLVM major (with unknown major,
+//     llvm-config fallback is skipped while clang++ and LLD linker fallbacks
+//     remain available; non-ELF hosts never fall back to host ld for ELF targets).
 //  3. Well-known LLVM prefixes (/usr/lib/llvm-*, Homebrew, Windows LLVM) and PATH.
 //
 // When opts.CacheDir is set, discovered tool paths and versions are cached on
@@ -282,10 +285,8 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 						llvmConfig = cand
 						llvmVersion = ver
 						rejectedLLVMConfigs = cands[:i]
-						if findLinkerInDir(anchorDir, opts.Target) == "" {
-							if bd, bdErr := runTrimmed(cand, "--bindir"); bdErr == nil && bd != "" {
-								binDir = bd
-							}
+						if bd, bdErr := runTrimmed(cand, "--bindir"); bdErr == nil && bd != "" {
+							binDir = bd
 						}
 						break
 					}

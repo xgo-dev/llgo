@@ -25,11 +25,13 @@ type NativeOptions struct {
 	// neither LLVMConfig nor LLGO_LLVM_CONFIG/LLVM_CONFIG is set. Symlinks on
 	// the clang binary itself are dereferenced via anchorDirForClang to locate
 	// its bin directory, and clang's upstream LLVM major version is probed
-	// (empty for Apple clang). Resolution selects that clang binary and, for
-	// llvm-config, clang++, and LLD linkers, prefers anchorDir siblings (plus
-	// matched-llvm-config bindir siblings for clang++ and linkers) before
-	// major-matched well-known prefixes and PATH fallbacks (never pairing a
-	// mismatched LLVM major).
+	// (empty for Apple clang). Resolution selects that clang binary, checks
+	// anchorDir siblings first (plus matched-llvm-config bindir siblings for
+	// clang++ and linkers, without version-gating siblings, custom Target.Linker,
+	// native macOS ld64, or ELF-host system ld), and applies major-version
+	// filtering to broader well-known/PATH fallbacks when clang reports an
+	// upstream LLVM major (when the major is unknown, llvm-config fallback is
+	// skipped while clang++ and LLD linker fallbacks proceed unfiltered).
 	Clang    string
 	CacheDir string
 }
