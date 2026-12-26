@@ -3,6 +3,7 @@ package dag
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -40,7 +41,7 @@ func TestDriverAnalysisRetryAndCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	cc := &retryCompiler{fail: errors.New("analysis interrupted"), closeErr: errors.New("compiler close failed")}
-	d, err := NewDriver(DriverConfig{Backend: &stubUnitBackend{}, Compiler: cc, CacheDir: t.TempDir()})
+	d, err := NewDriver(DriverConfig{Backend: &stubUnitBackend{}, Compiler: cc, CacheDir: filepath.Join(t.TempDir(), "cache")})
 	if err != nil {
 		t.Fatal(err)
 	}
