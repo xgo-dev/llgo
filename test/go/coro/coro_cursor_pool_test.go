@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 //go:noinline
@@ -102,11 +103,16 @@ func TestCoroCursorAndUnifiedPoolModes(t *testing.T) {
 		runMultiMCFrameChurn(t, 4)
 	})
 
-	for range 64 {
-		if runtime.NumGoroutine() <= baseG {
-			break
+	// Wait for exiting subtest/worker goroutines on other Ms to complete their
+	// post-signal epilogue (rtFinishG -> rtDecNumG). A pure Gosched loop finishes
+	// in ~10-35us and can beat an OS-preempted worker M under CI CPU load.
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
 		}
-		runtime.Gosched()
 	}
 	if n := runtime.NumGoroutine(); n > baseG {
 		t.Fatalf("leaked goroutines: NumGoroutine=%d want <= %d", n, baseG)

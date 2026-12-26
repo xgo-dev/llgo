@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	_ "unsafe"
 )
 
@@ -54,11 +55,13 @@ func TestCoroUnifiedCFramePoolReuseNoLeak(t *testing.T) {
 	// helper goroutines are already established before taking the baseline.
 	baseG := runtime.NumGoroutine()
 	runCFrameChurnPass(t)
-	for range 64 {
-		if runtime.NumGoroutine() <= baseG {
-			break
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
 		}
-		runtime.Gosched()
 	}
 
 	var inUse0, free0, reused0, osBytes0 uint64
@@ -67,12 +70,17 @@ func TestCoroUnifiedCFramePoolReuseNoLeak(t *testing.T) {
 	runCFrameChurnPass(t)
 
 	var inUse1, free1, reused1, osBytes1 uint64
-	for range 64 {
+	deadline = time.Now().Add(2 * time.Second)
+	for i := 0; ; i++ {
 		readCFrameStats(&inUse1, &free1, &reused1, &osBytes1)
-		if inUse1 <= inUse0 && runtime.NumGoroutine() <= baseG {
+		if (inUse1 <= inUse0 && runtime.NumGoroutine() <= baseG) || !time.Now().Before(deadline) {
 			break
 		}
-		runtime.Gosched()
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	if inUse1 > inUse0 || reused1 <= reused0 {
 		t.Fatalf("cframe leak or zero reuse: before(inUse=%d reused=%d) after(inUse=%d freeSlots=%d reused=%d osBytes=%d)",
