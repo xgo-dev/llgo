@@ -63,8 +63,9 @@ type Backend struct {
 }
 
 var (
-	_ backend.Backend    = (*Backend)(nil)
-	_ backend.IRCompiler = (*Backend)(nil)
+	_ backend.Backend      = (*Backend)(nil)
+	_ backend.IRCompiler   = (*Backend)(nil)
+	_ backend.ClangLocator = (*Backend)(nil)
 )
 
 // New creates a pure-Go textual LLVM IR backend adapter.

@@ -21,7 +21,19 @@ type GoOptions struct {
 type NativeOptions struct {
 	Target     *target.Spec
 	LLVMConfig string // Explicit llvm-config path (overrides LLGO_LLVM_CONFIG / LLVM_CONFIG)
-	CacheDir   string
+	// Clang optionally anchors discovery on a specific clang executable when
+	// neither LLVMConfig nor LLGO_LLVM_CONFIG/LLVM_CONFIG is set. Symlinks on
+	// the clang binary itself are dereferenced via anchorDirForClang to locate
+	// its bin directory, and clang's upstream LLVM major version is probed
+	// (empty for Apple clang). Resolution selects that clang binary, checks
+	// anchorDir siblings first (plus matched-llvm-config bindir siblings for
+	// clang++ and linkers, without version-gating siblings, custom Target.Linker,
+	// native macOS ld64, or ELF-host system ld), and applies major-version
+	// filtering to broader well-known/PATH fallbacks when clang reports an
+	// upstream LLVM major (when the major is unknown, llvm-config fallback is
+	// skipped while clang++ and LLD linker fallbacks proceed unfiltered).
+	Clang    string
+	CacheDir string
 }
 
 // Options configures combined Go + Native toolchain discovery for full builds.

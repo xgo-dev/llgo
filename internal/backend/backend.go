@@ -68,3 +68,10 @@ type Backend interface {
 type IRCompiler interface {
 	CompileIR(irText string, opts Options) (*CompileOutput, error)
 }
+
+// ClangLocator is an optional interface implemented by backends that invoke an
+// external clang executable and can report its resolved path for anchoring
+// companion linker and LLVM toolchain discovery.
+type ClangLocator interface {
+	ClangPath() string
+}
