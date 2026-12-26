@@ -405,6 +405,8 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		return emitStore(lir.AtomicRelease)
 	case "runtime.rtAtomicStoreSeq32":
 		return emitStore(lir.AtomicSeqCst)
+	case "runtime.rtAtomicStoreRelaxed32":
+		return emitStore(lir.AtomicMonotonic)
 	case "runtime.rtAtomicCas32":
 		return emitCas()
 	case "runtime.rtAtomicXadd32":

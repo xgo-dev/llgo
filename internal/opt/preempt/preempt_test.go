@@ -548,6 +548,20 @@ func TestPreemptStripMineMemAndSliceLen(t *testing.T) {
 	if len(callFn.Loops()) != 1 {
 		t.Fatalf("CallLoop must not be strip-mined (contains call), got %d loops", len(callFn.Loops()))
 	}
+	// Counted call-bearing loop must receive a strided (iv & 1023 == 0) guard
+	// around the atomic rtPreemptFlag load so per-iteration overhead is zero.
+	hasMaskAnd := false
+	for bi := range callFn.NumBlocks() {
+		b := callFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if v := b.Value(vi); v.Op() == goir.OpAnd {
+				hasMaskAnd = true
+			}
+		}
+	}
+	if !hasMaskAnd {
+		t.Fatalf("CallLoop: expected strided OpAnd guard on counted call loop:\n%s", callFn)
+	}
 
 	// 3. SpecFacts / DerivedFuncFacts with MaySuspend=false emits non-suspending
 	//    FlagNonBlock polls (zero suspending polls while preserving GC STW polls).

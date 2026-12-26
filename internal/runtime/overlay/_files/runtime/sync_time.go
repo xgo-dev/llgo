@@ -64,6 +64,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if s == nil {
 		return
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	if rtCanSemaAcquire(s) {
 		return
 	}
@@ -71,8 +72,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	lst := &rtSemaTable[b]
 	// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
 	w := (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
-	w.addr = s
-	w.g = rtCurrentG()
+	w.addr, w.g = s, rtCurrentG()
 	lst.lock.lock()
 	if rtCanSemaAcquire(s) {
 		lst.lock.unlock()

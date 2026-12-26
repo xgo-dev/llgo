@@ -349,7 +349,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	color0 := []string{
 		"runtime.tlsPtr", "runtime.rtCurrentM",
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
-		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32",
+		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32", "runtime.rtAtomicStoreRelaxed32",
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",

@@ -70,14 +70,14 @@ func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if !fn.HasLoops() {
 			continue
 		}
-		polled, stripPlans := selectPollTargets(work, fn, facts, opts.SpecFacts)
+		polled, stripPlans, stridedPlans := selectPollTargets(work, fn, facts, opts.SpecFacts)
 		if len(polled) == 0 {
 			continue
 		}
 		if types == nil {
 			types = newPollTypes(work)
 		}
-		if err := rewriteFuncWithPolls(work, fn, polled, stripPlans, types); err != nil {
+		if err := rewriteFuncWithPolls(work, fn, polled, stripPlans, stridedPlans, types); err != nil {
 			return fmt.Errorf("preempt: %s: %w", fn.Sym(), err)
 		}
 		if opts.Debug > 0 && opts.DiagWriter != nil {
@@ -244,6 +244,7 @@ func rewriteFuncWithPolls(
 	fn goir.Func,
 	polled map[ssa.BlockID]pollMode,
 	stripPlans map[ssa.BlockID]*stripMinePlan,
+	stridedPlans map[ssa.BlockID]*stridedPollPlan,
 	pt *pollTypes,
 ) error {
 	dt := fn.DomTree()
@@ -264,11 +265,13 @@ func rewriteFuncWithPolls(
 	fn.CopyInlSites(fb)
 
 	headBlk := make([]ssa.BlockID, nOld)
+	flagChkBlk := make([]ssa.BlockID, nOld)
 	preemptBlk := make([]ssa.BlockID, nOld)
 	contBlk := make([]ssa.BlockID, nOld)
 	tailBlk := make([]ssa.BlockID, nOld)
 	for i := range nOld {
 		headBlk[i] = ssa.NoBlock
+		flagChkBlk[i] = ssa.NoBlock
 		preemptBlk[i] = ssa.NoBlock
 		contBlk[i] = ssa.NoBlock
 		tailBlk[i] = ssa.NoBlock
@@ -298,6 +301,9 @@ func rewriteFuncWithPolls(
 			}
 			tailBlk[ob] = hb
 		} else if polled[ob] != pollNone {
+			if stridedPlans[ob] != nil {
+				flagChkBlk[ob] = fb.AddBlock()
+			}
 			pb := fb.AddBlock()
 			cb := fb.AddBlock()
 			preemptBlk[ob] = pb
@@ -411,29 +417,61 @@ func rewriteFuncWithPolls(
 			continue
 		}
 
-		// 2b. Standard polled header: emit cold-branch preemption check on hb -> {pb, cb}.
+		// 2b. Standard polled header: emit cold-branch preemption check on hb -> {pb, cb},
+		//     or stride-gated check `if (iv & 1023) == 0 { if rtPreemptFlag != 0 { poll } }`
+		//     for unit-stride counted call-bearing loops.
 		bodyBlk := hb
 		if mode := polled[ob]; mode != pollNone {
 			pb := preemptBlk[ob]
 			cb := contBlk[ob]
-			hBuilder := fb.Block(hb)
+			if sp := stridedPlans[ob]; sp != nil {
+				fbk := flagChkBlk[ob]
+				hBuilder := fb.Block(hb)
+				ivNew := lookup(sp.ivPhi)
+				cMask := fb.AddConstInt(hb, sp.ivTID, pollStrideMask)
+				cZeroIV := fb.AddConstInt(hb, sp.ivTID, 0)
+				rem := hBuilder.AddOp(goir.OpAnd, sp.ivTID, ssa.NoValue, 0, 0, 0, ivNew, cMask)
+				hit := hBuilder.AddOp(goir.OpCmpEQ, pt.boolTID, ssa.NoValue, 0, 0, 0, rem.ID(), cZeroIV)
+				hit.AddFlags(goir.FlagUnlikely)
+				fb.SetBlock(hb, goir.If(hit.ID(), fbk, cb))
 
-			flagAddr := hBuilder.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
-			loadRes, mAtomic := hBuilder.AddMemOp(goir.OpAtomic, curMem, atomicMonotonic, 0, 0, []goir.TypeID{pt.u32TID}, flagAddr.ID())
-			zero32 := fb.AddConstInt(hb, pt.u32TID, 0)
-			need := hBuilder.AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, loadRes[0].ID(), zero32)
-			need.AddFlags(goir.FlagUnlikely)
-			fb.SetBlock(hb, goir.If(need.ID(), pb, cb))
+				fBuilder := fb.Block(fbk)
+				flagAddr := fBuilder.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
+				loadRes, mAtomic := fBuilder.AddMemOp(goir.OpAtomic, curMem, atomicMonotonic, 0, 0, []goir.TypeID{pt.u32TID}, flagAddr.ID())
+				zero32 := fb.AddConstInt(fbk, pt.u32TID, 0)
+				need := fBuilder.AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, loadRes[0].ID(), zero32)
+				need.AddFlags(goir.FlagUnlikely)
+				fb.SetBlock(fbk, goir.If(need.ID(), pb, cb))
 
-			pBuilder := fb.Block(pb)
-			_, mPreempt := pBuilder.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
-			if mode == pollNoSuspend {
-				mPreempt.AddFlags(goir.FlagNonBlock)
+				pBuilder := fb.Block(pb)
+				_, mPreempt := pBuilder.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+				if mode == pollNoSuspend {
+					mPreempt.AddFlags(goir.FlagNonBlock)
+				}
+				fb.SetBlock(pb, goir.Plain(cb))
+
+				// Predecessors of cb are [hb (edge 0), fbk (edge 1), pb (edge 2)] in exact wiring order.
+				curMem = fb.AddPhi(cb, pt.memTID, curMem, mAtomic.ID(), mPreempt.ID())
+			} else {
+				hBuilder := fb.Block(hb)
+
+				flagAddr := hBuilder.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
+				loadRes, mAtomic := hBuilder.AddMemOp(goir.OpAtomic, curMem, atomicMonotonic, 0, 0, []goir.TypeID{pt.u32TID}, flagAddr.ID())
+				zero32 := fb.AddConstInt(hb, pt.u32TID, 0)
+				need := hBuilder.AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, loadRes[0].ID(), zero32)
+				need.AddFlags(goir.FlagUnlikely)
+				fb.SetBlock(hb, goir.If(need.ID(), pb, cb))
+
+				pBuilder := fb.Block(pb)
+				_, mPreempt := pBuilder.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+				if mode == pollNoSuspend {
+					mPreempt.AddFlags(goir.FlagNonBlock)
+				}
+				fb.SetBlock(pb, goir.Plain(cb))
+
+				// Predecessors of cb are [hb (edge 0), pb (edge 1)] in exact wiring order.
+				curMem = fb.AddPhi(cb, pt.memTID, mAtomic.ID(), mPreempt.ID())
 			}
-			fb.SetBlock(pb, goir.Plain(cb))
-
-			// Predecessors of cb are [hb (edge 0), pb (edge 1)] in exact wiring order.
-			curMem = fb.AddPhi(cb, pt.memTID, mAtomic.ID(), mPreempt.ID())
 			bodyBlk = cb
 		}
 

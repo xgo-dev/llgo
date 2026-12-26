@@ -291,6 +291,37 @@ func runConcurrentGCAndSpinPatterns(t *testing.T) {
 	}
 	atomic.StoreUint32(&stopGC, 1)
 	<-doneGC
+
+	// Counted loop with uncontended Mutex.Lock/Unlock (strided poll every 1024
+	// iterations): must remain preemptible on GOMAXPROCS=1 so a sibling
+	// goroutine can stop the loop cleanly without starving.
+	var stopMu uint32
+	var mu sync.Mutex
+	var muIters int64
+	doneMu := make(chan struct{})
+	go func() {
+		for i := 0; i < 100_000_000; i++ {
+			mu.Lock()
+			muIters++
+			mu.Unlock()
+			if atomic.LoadUint32(&stopMu) != 0 {
+				break
+			}
+		}
+		close(doneMu)
+	}()
+	siblingMu := make(chan int, 1)
+	go func() {
+		siblingMu <- 99
+	}()
+	if v := <-siblingMu; v != 99 {
+		t.Fatalf("siblingMu = %d, want 99", v)
+	}
+	atomic.StoreUint32(&stopMu, 1)
+	<-doneMu
+	if muIters == 0 {
+		t.Fatal("mutex loop did not execute")
+	}
 }
 
 func TestStripMineBoundaries(t *testing.T) {

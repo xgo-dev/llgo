@@ -146,6 +146,7 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		{"runtime.rtAtomicLoadRelaxed32", []goir.TypeID{u32T}, []ssa.ValueID{p}},
 		{"runtime.rtAtomicStore32", nil, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicStoreSeq32", nil, []ssa.ValueID{p, i32a}},
+		{"runtime.rtAtomicStoreRelaxed32", nil, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicCas32", []goir.TypeID{boolT}, []ssa.ValueID{p, i32a, i32b}},
 		{"runtime.rtAtomicXadd32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicXchg32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
@@ -191,21 +192,24 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 	// Verify expected LIR ops were emitted.
 	counts := make(map[lir.Op]int)
 	blk := lirFn.Block(b0)
-	var sawYield, sawSeqLoad bool
+	var sawYield, sawSeqLoad, sawRelaxedStore bool
 	for i := range blk.NumValues() {
 		v := lirFn.Value(blk.ValueID(i))
 		counts[v.Op]++
 		if v.Op == lir.OpAtomicLoad && v.AuxInt == lir.AtomicSeqCst {
 			sawSeqLoad = true
 		}
+		if v.Op == lir.OpAtomicStore && v.AuxInt == lir.AtomicMonotonic {
+			sawRelaxedStore = true
+		}
 		if v.Op == lir.OpInlineAsm && strings.HasPrefix(v.AuxSym, "yield\x00") {
 			sawYield = true
 		}
 	}
-	if counts[lir.OpAtomicLoad] != 5 || counts[lir.OpAtomicStore] != 4 ||
+	if counts[lir.OpAtomicLoad] != 5 || counts[lir.OpAtomicStore] != 5 ||
 		counts[lir.OpAtomicCmpXchg] != 3 || counts[lir.OpAtomicRMW] != 5 ||
-		counts[lir.OpFence] != 1 || !sawYield || !sawSeqLoad {
-		t.Fatalf("unexpected LIR atomic op counts: %+v sawYield=%v sawSeqLoad=%v", counts, sawYield, sawSeqLoad)
+		counts[lir.OpFence] != 1 || !sawYield || !sawSeqLoad || !sawRelaxedStore {
+		t.Fatalf("unexpected LIR atomic op counts: %+v sawYield=%v sawSeqLoad=%v sawRelaxedStore=%v", counts, sawYield, sawSeqLoad, sawRelaxedStore)
 	}
 
 	// On amd64, rtProcPause must emit "pause".

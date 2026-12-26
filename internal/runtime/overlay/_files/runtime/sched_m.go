@@ -427,10 +427,13 @@ func rtStopSpinning(mp *mState, foundWork bool) {
 
 //go:nosplit
 func rtWorkerLoop(mp *mState) {
+	dispTracked := rtPreemptEnterDispatch(mp)
 	for {
 		gcSTWCheck()
 
 		if mp.id >= int32(rtAtomicLoad32(&rtMaxProcsVal)) {
+			rtPreemptLeaveDispatch(mp, dispTracked)
+			dispTracked = false
 			pp := (*pState)(mp.p)
 			if pp != nil && pp.directHandoffs != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
@@ -456,6 +459,7 @@ func rtWorkerLoop(mp *mState) {
 			}
 			rtAtomicXadd32(&rtRetiredWorkers, -1)
 			rtExitIdleM(mp)
+			dispTracked = rtPreemptEnterDispatch(mp)
 			continue
 		}
 
@@ -464,6 +468,9 @@ func rtWorkerLoop(mp *mState) {
 			rtStopSpinning(mp, true)
 			if !pRunqEmpty((*pState)(mp.p)) {
 				rtWakeP()
+			}
+			if !dispTracked {
+				dispTracked = rtPreemptEnterDispatch(mp)
 			}
 			rtStepG(gp)
 			continue
@@ -527,6 +534,8 @@ func rtWorkerLoop(mp *mState) {
 
 		hasPollers := rtPollWaiterCount() > 0
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 1) {
+			rtPreemptLeaveDispatch(mp, dispTracked)
+			dispTracked = false
 			rtAtomicFence()
 			nextDeadline := rtNextTimerDeadlineNs()
 			var delayNs int64 = -1
@@ -546,6 +555,7 @@ func rtWorkerLoop(mp *mState) {
 			if rtTimerCount() > 0 {
 				rtTimersPoll(osNanotime())
 			}
+			dispTracked = rtPreemptEnterDispatch(mp)
 			continue
 		}
 
@@ -555,6 +565,8 @@ func rtWorkerLoop(mp *mState) {
 		// When any P is in direct-handoff mode, at most one parked worker arms
 		// rtWatchdogArmed with a bounded timeout so non-parking producers cannot
 		// strand a runnext goroutine while keeping ping-pong 100% in L1.
+		rtPreemptLeaveDispatch(mp, dispTracked)
+		dispTracked = false
 		rtWorkerParkEnter()
 		seq := rtAtomicLoad32(&rtWorkerWakeSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
@@ -600,6 +612,7 @@ func rtWorkerLoop(mp *mState) {
 		if rtTimerCount() > 0 {
 			rtTimersPoll(osNanotime())
 		}
+		dispTracked = rtPreemptEnterDispatch(mp)
 	}
 }
 

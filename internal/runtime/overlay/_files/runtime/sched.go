@@ -624,7 +624,6 @@ func goreadyMode(gp *g, next bool) {
 		}
 		gp.parked, gp.parkState, gp.waitReason, gp.status = false, gParkNone, waitReasonZero, gRunnable
 		pRunqPut((*pState)(gMainM.p), gp, next)
-		rtPreemptWakeSysmon()
 		return
 	}
 	for {
@@ -641,12 +640,10 @@ func goreadyMode(gp *g, next bool) {
 				pp := (*pState)(rtCurrentM().p)
 				if pp == nil {
 					globRunqPush(gp)
-					rtPreemptWakeSysmon()
 					rtWakeP()
 					return
 				}
 				directHandoff := pRunqPut(pp, gp, next)
-				rtPreemptWakeSysmon()
 				if directHandoff && pp.directHandoffs >= 1 &&
 					rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
 					(rtAtomicLoadSeq32(&rtWatchdogArmed) != 0 || rtAtomicLoadSeq32(&rtSpinningMs) > 0) {
@@ -672,13 +669,13 @@ func rtMaybeStepNewG(gp *g) {
 			}
 		}
 		runqPut(gp, true)
-		rtPreemptWakeSysmon()
+		rtPreemptWakeSysmonFast()
 		rtWakeP()
 		return
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
 		runqPut(gp, true)
-		rtPreemptWakeSysmon()
+		rtPreemptWakeSysmonFast()
 		return
 	}
 	mp.inlineSpawnDepth++

@@ -286,6 +286,7 @@ func rtPollReset(ctx uintptr, mode int) int {
 	if ctx == 0 {
 		return pollErrClosing
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	rtPollLock.lock()
 	err := rtPollCheckErrLocked(pd, mode)
@@ -358,6 +359,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if ctx == 0 {
 		return pollErrClosing
 	}
+	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	gp := rtCurrentG()
 
