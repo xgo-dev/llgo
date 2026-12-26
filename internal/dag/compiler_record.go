@@ -252,6 +252,9 @@ func Replay(ctx context.Context, cc compiler.Compiler, newBackend compiler.Backe
 	if cc == nil {
 		local := &compiler.Local{}
 		if m.Action == "llvm" {
+			if newBackend == nil {
+				return errors.New("replay: missing backend factory")
+			}
 			be, err := newBackend()
 			if err != nil {
 				return err
