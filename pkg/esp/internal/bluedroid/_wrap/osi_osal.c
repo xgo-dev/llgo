@@ -2110,33 +2110,12 @@ static uint32_t s_rxpol_snap[6];
 extern uint8_t gScanStruct[];
 #define SCTX_WORDS 56u
 static uint32_t s_sctx_snap[SCTX_WORDS];
-int32_t llgo_wifi_rxpol_capture(void) {
-    rxpol_sample();
-    for (int i = 0; i < 6; i++) {
-        s_rxpol_snap[i] = *(volatile uint32_t *)(uintptr_t)s_rxpol_addrs[i];
-    }
-    for (int i = 0; i < SCTX_WORDS; i++) {
-        s_sctx_snap[i] = *(volatile uint32_t *)(uintptr_t)(gScanStruct + 4u * i);
-    }
-    return 0;
-}
 /* The channel-manager context (gChmCxt, 252 bytes): snapshot after the
  * prescan and diff live during the connect sweep - the connect's
  * TX-active channel marking should appear as DIFF words here. */
 extern uint8_t gChmCxt[];
 #define CHM_WORDS 63u
 static uint32_t s_chm_snap[CHM_WORDS];
-int32_t llgo_chm_diff(void) {
-    ets_printf("[chmx] diff vs prescan-snap:\n");
-    for (int i = 0; i < CHM_WORDS; i++) {
-        uint32_t now = *(volatile uint32_t *)(uintptr_t)(gChmCxt + 4u * i);
-        uint32_t snap = s_chm_snap[i];
-        ets_printf("  +%03u: snap=%08x now=%08x%s\n", (unsigned)(4u * i),
-                   (unsigned)snap, (unsigned)now,
-                   (now != snap) ? "  DIFF" : "");
-    }
-    return 0;
-}
 int32_t llgo_wifi_sctx_diff(void) {
     ets_printf("[sctx] diff vs prescan-snap:\n");
     for (int i = 0; i < SCTX_WORDS; i++) {

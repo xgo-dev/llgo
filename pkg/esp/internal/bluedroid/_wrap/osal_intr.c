@@ -1133,14 +1133,3 @@ void mtvt2_fill_inplace(void) {
     }
 }
 
-int32_t llgo_mtvt_dump(void) {
-    /* N-CLIC: mtvt (0x307) = the vector-table base (RAM-backed);
-     * slots 116..125 = the wifi/BT sources. Slot contents = handler
-     * pointers - the TX-complete dispatch owner should be visible. */
-    uint32_t mtvt, mtvt2;
-    __asm__ volatile("csrr %0, 0x306" : "=r"(mtvt));
-    __asm__ volatile("csrr %0, 0x307" : "=r"(mtvt2));
-    ets_printf("[mtvt] m0x306=%08x m0x307=%08x\n", (unsigned)mtvt,
-               (unsigned)mtvt2);
-    return 0;
-}
