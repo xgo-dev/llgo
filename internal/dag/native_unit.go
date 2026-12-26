@@ -20,7 +20,7 @@ import (
 )
 
 // applySanitizerCFlags returns a cloned Target spec with -fsanitize=address
-// and/or -fsanitize=thread appended to CFlags when cfg enables ASan or Race
+// or -fsanitize=thread appended to CFlags when cfg enables ASan or Race
 // so sibling native sources and CGo preamble C code compile with matching
 // sanitizer instrumentation without mutating shared *target.Spec values.
 func applySanitizerCFlags(spec *target.Spec, cfg build.Config) *target.Spec {

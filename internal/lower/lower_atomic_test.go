@@ -205,3 +205,52 @@ func TestLowerRuntimeAtomicGoBodiesPromoteToLIRAtomics(t *testing.T) {
 		}
 	}
 }
+
+func TestLowerFlagRelaxedAtomicToMonotonicLoad(t *testing.T) {
+	buildPkg := func(wordSz int64) *goir.Package {
+		pkg := goir.NewPackage("example.com/relaxed", wordSz, wordSz)
+		i32T := pkg.AddBasicType(goir.TypeInt32)
+		pI32T := pkg.AddPointerType(i32T)
+		sig := pkg.AddFuncType([]goir.TypeID{pI32T}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+
+		fbR := pkg.NewFuncBuilder("example.com/relaxed.ReadRelaxed", sig)
+		bR := fbR.NewBlock()
+		resR, _ := bR.AddMemOp(goir.OpLoad, fbR.InitMem(), 0, 0, 0, []goir.TypeID{i32T}, fbR.Param(0))
+		resR[0].Arg(0).AddFlags(goir.FlagRelaxedAtomic)
+		bR.Set(goir.Ret(resR[0].ID()))
+		pkg.AddFunc(fbR)
+
+		fbP := pkg.NewFuncBuilder("example.com/relaxed.ReadPlain", sig)
+		bP := fbP.NewBlock()
+		resP, _ := bP.AddMemOp(goir.OpLoad, fbP.InitMem(), 0, 0, 0, []goir.TypeID{i32T}, fbP.Param(0))
+		bP.Set(goir.Ret(resP[0].ID()))
+		pkg.AddFunc(fbP)
+
+		pkg.Freeze()
+		return pkg
+	}
+
+	specAMD64, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu, err := lower.Run(buildPkg(8), nil, lower.Options{Target: specAMD64, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(linux/amd64): %v", err)
+	}
+	if p, _, a, _ := countFuncOps(cgu.Func("example.com/relaxed.ReadRelaxed")); p != 0 || len(a) != 1 || a[0] != lir.AtomicMonotonic {
+		t.Fatalf("linux/amd64 ReadRelaxed: plain=%d atomic=%v, want plain=0 atomic=[%d]", p, a, lir.AtomicMonotonic)
+	}
+	if p, _, a, _ := countFuncOps(cgu.Func("example.com/relaxed.ReadPlain")); p != 1 || len(a) != 0 {
+		t.Fatalf("linux/amd64 ReadPlain: plain=%d atomic=%v, want plain=1 atomic=[]", p, a)
+	}
+
+	// Freestanding/Wasm targets must keep plain OpLoad even when FlagRelaxedAtomic is set.
+	wasmCGU, err := lower.Run(buildPkg(4), nil, lower.Options{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}})
+	if err != nil {
+		t.Fatalf("lower.Run(wasm): %v", err)
+	}
+	if p, _, a, _ := countFuncOps(wasmCGU.Func("example.com/relaxed.ReadRelaxed")); p != 1 || len(a) != 0 {
+		t.Fatalf("wasm ReadRelaxed: plain=%d atomic=%v, want plain=1 atomic=[]", p, a)
+	}
+}

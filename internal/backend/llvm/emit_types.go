@@ -273,23 +273,7 @@ func isEmbeddedNoBuiltinsSym(sym string) bool {
 	}
 	return false
 }
-// isTSanRelaxedSyncReadSym reports Go stdlib internal/sync.Mutex methods that
-// perform benign non-atomic spin-reads of m.state while coordinating all
-// acquire/release edges through atomic CAS/Add and runtime semaphores.
-// Keeping sanitize_thread on these functions preserves TSan happens-before
-// edges on their atomic operations while emitting 32-bit loads as monotonic
-// atomic loads avoids false-positive races on spin-reads of m.state.
-func isTSanRelaxedSyncReadSym(sym string) bool {
-	base := strings.TrimSuffix(sym, "$resume")
-	switch base {
-	case "(*internal/sync.Mutex).TryLock",
-		"(*internal/sync.Mutex).lockSlow",
-		"(*internal/sync.Mutex).unlockSlow":
-		return true
-	default:
-		return false
-	}
-}
+
 func mergeTargetFeatures(base, extra string) string {
 	base = strings.TrimSpace(base)
 	extra = strings.TrimSpace(extra)

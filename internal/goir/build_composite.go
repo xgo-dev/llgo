@@ -24,7 +24,7 @@ func (fl *funcLowerer) lowerSelectorExpr(x *ast.SelectorExpr) int {
 		}
 		addr := fl.lowerFieldAddr(x.X, sel, x.Pos())
 		tid := fl.b.types.lower(fl.exprConcreteType(x))
-		return fl.emitLoad(tid, addr, x.Pos())
+		return fl.emitLoadWithFlags(tid, addr, fl.stdSyncMutexStateLoadFlags(sel), x.Pos())
 	case gotypes.MethodVal:
 		return fl.lowerMethodValue(x, sel)
 	case gotypes.MethodExpr:
@@ -130,13 +130,7 @@ func (fl *funcLowerer) lowerMethodExprForExpr(x *ast.SelectorExpr, sel *gotypes.
 		gotRecv := fl.b.types.lower(exprSig.Params().At(0).Type())
 		if wantRecv == gotRecv {
 			sym, _ := fl.resolveMethodInst(fn, wantRecvT, x.Sel)
-			return fl.emit(irVal{
-				op:     OpFuncAddr,
-				typeID: exprTID,
-				auxSym: fl.b.internSym(sym),
-				pos:    x.Pos(),
-				slotID: -1,
-			})
+			return fl.emitFuncAddr(fn, sym, fnSig, exprTID, x.Pos())
 		}
 	}
 
@@ -186,13 +180,7 @@ func (fl *funcLowerer) lowerGenericFuncValue(fun ast.Expr, indexNode ast.Expr) i
 		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
 			sym, sig := fl.resolveFuncRef(id, fn)
 			sigTID := fl.b.types.lower(sig)
-			return fl.emit(irVal{
-				op:     OpFuncAddr,
-				typeID: sigTID,
-				auxSym: fl.b.internSym(sym),
-				pos:    indexNode.Pos(),
-				slotID: -1,
-			})
+			return fl.emitFuncAddr(fn, sym, sig, sigTID, indexNode.Pos())
 		}
 	}
 	return fl.emitZeroValue(fl.b.types.lower(fl.exprConcreteType(indexNode)))

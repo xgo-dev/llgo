@@ -289,6 +289,9 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		spec.Scheduler = coroMode
 	}
 	spec.Finalize()
+	if f.asan && f.race {
+		return build.Config{}, errors.New("-asan and -race cannot be enabled together")
+	}
 	if err := build.ValidatePCLNConfig(spec, mode, pclnMode, pclnLoad, f.lto, isIR); err != nil {
 		return build.Config{}, err
 	}

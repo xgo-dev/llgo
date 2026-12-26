@@ -145,13 +145,15 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				ft.markNonNil(vid)
 
 			case goir.OpGlobalAddr:
-				if !externWeakGlobals[v.SymName()] {
+				if !v.HasFlag(goir.FlagExternWeak) && !externWeakGlobals[v.SymName()] {
 					ft.markNonNil(vid)
 				}
 
 			case goir.OpFuncAddr:
-				if callee := pkg.Func(v.SymName()); !callee.Valid() || !callee.IsDecl() || !callee.IsWeak() {
-					ft.markNonNil(vid)
+				if !v.HasFlag(goir.FlagExternWeak) {
+					if callee := pkg.Func(v.SymName()); !callee.Valid() || !callee.IsDecl() || !callee.IsWeak() {
+						ft.markNonNil(vid)
+					}
 				}
 
 			case goir.OpMakeIface:

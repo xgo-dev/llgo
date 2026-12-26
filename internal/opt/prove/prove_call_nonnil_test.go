@@ -157,8 +157,10 @@ func TestProve_ExternWeakGlobalAndFuncNotMarkedNonNil(t *testing.T) {
 	pkg.AddGlobal(goir.Global{Sym: "strong_var", TypeID: i32T})
 
 	weakVarSym := pkg.AddSymbol("weak_ext_var")
+	crossWeakVarSym := pkg.AddSymbol("cross_pkg_weak_var")
 	strongVarSym := pkg.AddSymbol("strong_var")
 	weakFnSym := pkg.AddSymbol("weak_ext_fn")
+	crossWeakFnSym := pkg.AddSymbol("cross_pkg_weak_fn")
 	strongFnSym := pkg.AddSymbol("strong_fn")
 
 	weakDecl := pkg.NewFuncBuilder("weak_ext_fn", fnT)
@@ -174,12 +176,18 @@ func TestProve_ExternWeakGlobalAndFuncNotMarkedNonNil(t *testing.T) {
 	b0 := fb.NewBlock()
 	wVar := b0.AddOp(goir.OpGlobalAddr, ptrI32, ssa.NoValue, 0, weakVarSym, 0)
 	_, m1 := b0.AddMemOp(goir.OpNilCheck, fb.InitMem(), 0, 0, 0, nil, wVar.ID())
+	cwVar := b0.AddOp(goir.OpGlobalAddr, ptrI32, ssa.NoValue, 0, crossWeakVarSym, 0)
+	cwVar.AddFlags(goir.FlagExternWeak)
+	_, m1b := b0.AddMemOp(goir.OpNilCheck, m1.ID(), 0, 0, 0, nil, cwVar.ID())
 	sVar := b0.AddOp(goir.OpGlobalAddr, ptrI32, ssa.NoValue, 0, strongVarSym, 0)
-	_, m2 := b0.AddMemOp(goir.OpNilCheck, m1.ID(), 0, 0, 0, nil, sVar.ID())
+	_, m2 := b0.AddMemOp(goir.OpNilCheck, m1b.ID(), 0, 0, 0, nil, sVar.ID())
 	wFn := b0.AddOp(goir.OpFuncAddr, fnT, ssa.NoValue, 0, weakFnSym, 0)
 	_, m3 := b0.AddMemOp(goir.OpCallIndirect, m2.ID(), 0, 0, 0, nil, wFn.ID())
+	cwFn := b0.AddOp(goir.OpFuncAddr, fnT, ssa.NoValue, 0, crossWeakFnSym, 0)
+	cwFn.AddFlags(goir.FlagExternWeak)
+	_, m3b := b0.AddMemOp(goir.OpCallIndirect, m3.ID(), 0, 0, 0, nil, cwFn.ID())
 	sFn := b0.AddOp(goir.OpFuncAddr, fnT, ssa.NoValue, 0, strongFnSym, 0)
-	_, _ = b0.AddMemOp(goir.OpCallIndirect, m3.ID(), 0, 0, 0, nil, sFn.ID())
+	_, _ = b0.AddMemOp(goir.OpCallIndirect, m3b.ID(), 0, 0, 0, nil, sFn.ID())
 	b0.Set(goir.Ret())
 	_ = pkg.AddFunc(fb)
 	pkg.Freeze()
@@ -210,8 +218,8 @@ func TestProve_ExternWeakGlobalAndFuncNotMarkedNonNil(t *testing.T) {
 			}
 		}
 	}
-	if nilChecks != 1 || nonNilCalls != 1 || weakNilCalls != 1 {
-		t.Fatalf("expected 1 kept NilCheck (weak_ext_var), 1 nonNilCall (strong_fn), 1 unchecked call (weak_ext_fn), got %d/%d/%d:\n%s",
+	if nilChecks != 2 || nonNilCalls != 1 || weakNilCalls != 2 {
+		t.Fatalf("expected 2 kept NilChecks (local+cross weak vars), 1 nonNilCall (strong_fn), 2 unchecked calls (local+cross weak fns), got %d/%d/%d:\n%s",
 			nilChecks, nonNilCalls, weakNilCalls, fn.String())
 	}
 }

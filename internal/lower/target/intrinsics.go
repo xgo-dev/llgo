@@ -429,6 +429,8 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		return emitLoad(e.PtrT, lir.AtomicAcquire, true)
 	case "runtime.rtAtomicStorePtr":
 		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicStoreRelaxedPtr":
+		return emitStore(lir.AtomicMonotonic)
 	case "runtime.rtAtomicCasPtr":
 		return emitCas()
 	case "runtime.rtAtomicXchgPtr":

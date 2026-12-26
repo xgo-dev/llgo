@@ -392,7 +392,7 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				resTIDs := fl.sigResultTIDs(sig)
 				if len(args) == 0 && len(resTIDs) == 0 {
-					return fl.emit(irVal{op: OpFuncAddr, typeID: fn0TID, auxSym: fl.b.internSym(sym), pos: call.Pos(), slotID: -1})
+					return fl.emitFuncAddr(fn, sym, sig, fn0TID, call.Pos())
 				}
 				return fl.makeDeferChainDirectThunk(fn0TID, sym, resTIDs, args, call.Pos())
 			}
@@ -471,7 +471,7 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				resTIDs := fl.sigResultTIDs(sig)
 				if len(args) == 0 && len(resTIDs) == 0 {
-					return fl.emit(irVal{op: OpFuncAddr, typeID: fn0TID, auxSym: fl.b.internSym(sym), pos: call.Pos(), slotID: -1})
+					return fl.emitFuncAddr(fn, sym, sig, fn0TID, call.Pos())
 				}
 				return fl.makeDeferChainDirectThunk(fn0TID, sym, resTIDs, args, call.Pos())
 			}

@@ -93,6 +93,9 @@ func rtAtomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
 func rtAtomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { *p = v }
 
 //go:nosplit
+func rtAtomicStoreRelaxedPtr(p *unsafe.Pointer, v unsafe.Pointer) { *p = v }
+
+//go:nosplit
 func rtAtomicCasPtr(p *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
 	if *p != oldVal {
 		return false

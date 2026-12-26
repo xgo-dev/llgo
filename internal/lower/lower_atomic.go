@@ -22,24 +22,27 @@ func isNativeAtomicScalar(kind lir.PhysKind, size, wordSize int64) bool {
 	return size > 0 && size <= wordSize && (size&(size-1)) == 0
 }
 
-// runtimeAtomicLoadOrder reports whether Go-bodied internal/runtime/atomic
-// primitives that rely on hardware TSO (atomic_amd64.go, atomic_386.go,
-// atomic_s390x.go) or CAS-loop helpers (goXchg8, atomic_andor_generic.go) must
-// lower their scalar pointer dereferences as lir.OpAtomicLoad. Emitting genuine
-// LLVM atomic loads preserves atomic semantics under optimization/LTO and gives
-// ThreadSanitizer (-race) the acquire/seq_cst synchronization edges matching
-// atomicrmw/cmpxchg writes from sibling Plan 9 assembly.
+// runtimeAtomicLoadOrder reports whether an OpLoad must lower as
+// lir.OpAtomicLoad: either (1) provenance-gated FlagRelaxedAtomic spin-reads
+// (GOROOT internal/sync.Mutex.state, surviving cross-package inlining and
+// coroutine splitting) or (2) Go-bodied internal/runtime/atomic primitives
+// relying on hardware TSO / CAS-loop helpers. Emitting genuine LLVM atomic
+// loads preserves atomic semantics under optimization/LTO and gives
+// ThreadSanitizer (-race) accurate synchronization edges without false races.
 func (fl *funcLowerer) runtimeAtomicLoadOrder(v goir.Value, elemT goir.Type, physKind lir.PhysKind) (int64, bool) {
-	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {
-		return 0, false
-	}
 	if targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
 		return 0, false
 	}
-	if isLocalAllocAddr(v.Arg(0)) {
+	if !isNativeAtomicScalar(physKind, elemT.Size(), fl.tl.wordSize) {
 		return 0, false
 	}
-	if !isNativeAtomicScalar(physKind, elemT.Size(), fl.tl.wordSize) {
+	if v.HasFlag(goir.FlagRelaxedAtomic) {
+		return lir.AtomicMonotonic, true
+	}
+	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {
+		return 0, false
+	}
+	if isLocalAllocAddr(v.Arg(0)) {
 		return 0, false
 	}
 	switch fl.goFn.Sym() {

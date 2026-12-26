@@ -3,14 +3,25 @@ package dag_test
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	goparser "go/parser"
+	"go/token"
+	gotypes "go/types"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/opt/prove"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
 
 func newIRInspectDriver(t *testing.T) *dag.Driver {
@@ -31,22 +42,33 @@ func newIRInspectDriver(t *testing.T) *dag.Driver {
 	return drv
 }
 
-func findLLVMFuncDef(ir, sigSubstr string) string {
-	idx := strings.Index(ir, sigSubstr)
-	if idx < 0 {
-		return ""
+func findLLVMFuncDef(ir, symRef string) string {
+	return findLLVMFuncDefMatch(ir, symRef+"(")
+}
+
+func findLLVMFuncDefMatch(ir, needle string) string {
+	off := 0
+	for off < len(ir) {
+		nl := strings.IndexByte(ir[off:], '\n')
+		var line string
+		if nl < 0 {
+			line = ir[off:]
+		} else {
+			line = ir[off : off+nl]
+		}
+		if strings.HasPrefix(line, "define ") && strings.Contains(line, needle) {
+			end := strings.Index(ir[off:], "\n}\n")
+			if end < 0 {
+				return ir[off:]
+			}
+			return ir[off : off+end+3]
+		}
+		if nl < 0 {
+			break
+		}
+		off += nl + 1
 	}
-	start := strings.LastIndex(ir[:idx], "\ndefine ")
-	if start < 0 {
-		start = idx
-	} else {
-		start++
-	}
-	end := strings.Index(ir[idx:], "\n}\n")
-	if end < 0 {
-		return ir[start:]
-	}
-	return ir[start : idx+end+3]
+	return ""
 }
 
 // TestE2E_LLGoDirectives_IRAndDiagnostics verifies the confirmed #3337
@@ -183,28 +205,30 @@ func main() {
 		}
 		for _, fnName := range []string{`@"main.callFastDirect"`, `@"main.callFastMethod"`, `@"main.callFastMethodExpr"`, `@"fast_c$gowrap"`} {
 			body := findLLVMFuncDef(ir, fnName)
-			if body == "" {
-				t.Fatalf("missing function %s in IR", fnName)
+			if !strings.HasPrefix(body, "define ") {
+				t.Fatalf("missing function definition %s in IR", fnName)
 			}
 			for _, forbidden := range []string{"runtime.tlsPtr", "exitsyscall", "$cfence", "invoke ", "landingpad", "$resume"} {
 				if strings.Contains(body, forbidden) {
 					t.Fatalf("nonblocking %s must not contain %q:\n%s", fnName, forbidden, body)
 				}
 			}
+			if fnName == `@"fast_c$gowrap"` && !strings.Contains(body, "call i32 @fast_c(") {
+				t.Fatalf("expected fast_c$gowrap body to call @fast_c directly:\n%s", body)
+			}
 		}
-		idx := strings.Index(ir, `$mval`)
-		if idx < 0 {
-			t.Fatalf("expected bound method thunk ($mval) in IR:\n%s", ir)
+		thunkBody := findLLVMFuncDefMatch(ir, `$mval`)
+		if !strings.HasPrefix(thunkBody, "define ") {
+			t.Fatalf("expected bound method thunk ($mval) definition in IR:\n%s", ir)
 		}
-		thunkBody := findLLVMFuncDef(ir, ir[max(0, idx-24):idx+5])
 		for _, forbidden := range []string{"runtime.tlsPtr", "exitsyscall", "$cfence", "invoke "} {
 			if strings.Contains(thunkBody, forbidden) {
 				t.Fatalf("bound nonblocking method thunk must not contain %q:\n%s", forbidden, thunkBody)
 			}
 		}
 		slowBody := findLLVMFuncDef(ir, `@"main.callSlow"`)
-		if !strings.Contains(slowBody, "$cfence") || !strings.Contains(slowBody, "invoke ") {
-			t.Fatalf("blocking callSlow expected $cfence and invoke:\n%s", slowBody)
+		if !strings.HasPrefix(slowBody, "define ") || !strings.Contains(slowBody, "$cfence") || !strings.Contains(slowBody, "invoke ") {
+			t.Fatalf("blocking callSlow expected definition with $cfence and invoke:\n%s", slowBody)
 		}
 	})
 
@@ -215,7 +239,7 @@ func main() {
 			{"nonblocking_extra_arg", "package main\n//llgo:nonblocking extra\nfunc f() {}\nfunc main() {}\n", "LLGO0101"},
 			{"nonblocking_on_var", "package main\n//llgo:nonblocking\nvar x int\nfunc main() { _ = x }\n", "LLGO0102"},
 			{"wrong_prefix_internal", "package main\n//llgointernal:nonblocking\nfunc f() {}\nfunc main() {}\n", "LLGO0104"},
-			{"wrong_prefix_public_tls", "package main\n//llgo:tls\nvar x uintptr\nfunc main() { _ = x }\n", "LLGO0104"},
+			{"wrong_prefix_public_tls", "package main\n//llgo:tls\nvar x uintptr\nfunc main() { _ = x }\n", "LLGO0103"},
 			{"cdecl_on_var", "package main\n//llgo:cdecl\nvar x int\nfunc main() { _ = x }\n", "LLGO0102"},
 			{"link_no_body", "package main\n//llgo:link f C.f\nfunc f()\nfunc main() { f() }\n", "LLGO0205"},
 			{"deprecated_llgo_export", "package main\n//llgo:export foo\nfunc foo() {}\nfunc main() {}\n", "LLGO0105"},
@@ -241,6 +265,113 @@ func main() {
 		rtArt, ok := arts["runtime"]
 		if !ok || !strings.Contains(rtArt.IR, "thread_local") {
 			t.Fatalf("expected runtime package IR to emit thread_local global for //llgointernal:tls (hasRuntime=%v)", ok)
+		}
+	})
+
+	t.Run("cross_pkg_weak_nil_check_preserved_end_to_end", func(t *testing.T) {
+		buildPkg := func(pkgPath string, scope directive.PackageScope, src string, exports map[string][]byte) (*goir.Package, []byte) {
+			t.Helper()
+			fset := token.NewFileSet()
+			f, err := goparser.ParseFile(fset, pkgPath+".go", src, goparser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse %s: %v", pkgPath, err)
+			}
+			fd := directive.ParseFile(fset, f, lin64.GOOS, lin64.GOARCH, scope)
+			if ds := fd.Diagnostics(); len(ds) > 0 {
+				t.Fatalf("directive %s: %v", pkgPath, ds)
+			}
+			info := &gotypes.Info{
+				Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+				Defs:       make(map[*ast.Ident]gotypes.Object),
+				Uses:       make(map[*ast.Ident]gotypes.Object),
+				Implicits:  make(map[ast.Node]gotypes.Object),
+				Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+				Scopes:     make(map[ast.Node]*gotypes.Scope),
+				Instances:  make(map[*ast.Ident]gotypes.Instance),
+			}
+			tcfg := &types.Config{Target: lin64, Scope: scope}
+			if len(exports) > 0 {
+				tcfg.Importer = types.ImporterFromExportData(exports, nil)
+			}
+			tpkg, err := tcfg.Check(fset, pkgPath, []*ast.File{f}, []*directive.FileDirectives{fd}, info)
+			if err != nil {
+				t.Fatalf("check %s: %v", pkgPath, err)
+			}
+			gpkg, err := goir.BuildPackage(goir.BuildConfig{
+				Dirs:         []*directive.FileDirectives{fd},
+				GOOS:         lin64.GOOS,
+				GOARCH:       lin64.GOARCH,
+				Scope:        scope,
+				GoWordSize:   lin64.WordSize(),
+				PhysAddrSize: lin64.PtrSize(),
+			}, tpkg, fset, []*ast.File{f}, info)
+			if err != nil {
+				t.Fatalf("goir %s: %v", pkgPath, err)
+			}
+			return gpkg, tpkg.ExportData()
+		}
+
+		_, depExp := buildPkg("example.com/weakdep", directive.ScopeStdPatch, `package weakdep
+//llgointernal:weak
+//llgo:link OptVar C.cross_opt_var
+var OptVar int32
+//llgointernal:weak
+//llgo:link OptFn C.cross_opt_fn
+func OptFn() int32 { return 0 }
+var StrongVar int32
+`, nil)
+
+		consumerPkg, _ := buildPkg("example.com/weakuse", directive.ScopeUser, `package weakuse
+import "example.com/weakdep"
+func DerefWeakAndStrong() int32 {
+	wp := &weakdep.OptVar
+	sp := &weakdep.StrongVar
+	wf := weakdep.OptFn
+	return *wp + *sp + wf()
+}
+`, map[string][]byte{"example.com/weakdep": depExp})
+
+		work := consumerPkg.Derive()
+		if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+			t.Fatalf("prove.Run: %v", err)
+		}
+		if err := work.VerifyAndFreeze(); err != nil {
+			t.Fatalf("VerifyAndFreeze: %v", err)
+		}
+		fn := work.Func("example.com/weakuse.DerefWeakAndStrong")
+		var nilChecks, uncheckedIndirect int
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				if v.Op() == goir.OpNilCheck {
+					nilChecks++
+				}
+				if v.Op() == goir.OpCallIndirect && !v.HasFlag(goir.FlagNonNil) {
+					uncheckedIndirect++
+				}
+			}
+		}
+		if nilChecks != 1 || uncheckedIndirect != 1 {
+			t.Fatalf("cross-pkg weak prove expected 1 kept NilCheck (OptVar) and 1 unchecked CallIndirect (OptFn), got %d/%d:\n%s",
+				nilChecks, uncheckedIndirect, fn.String())
+		}
+
+		cgu, err := lower.Run(work, nil, lower.Options{Target: lin64})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: lin64, EmitIR: true})
+		if err != nil {
+			t.Fatalf("EmitIR: %v", err)
+		}
+		for _, want := range []string{
+			`@cross_opt_var = extern_weak global i32`,
+			`declare extern_weak i32 @cross_opt_fn()`,
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("cross-pkg weak LLVM IR missing %q:\n%s", want, ir)
+			}
 		}
 	})
 }

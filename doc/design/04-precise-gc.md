@@ -108,4 +108,4 @@ Unlike `precise`, `bdwgc`, `tiny`, `nogc`, and `arena` — which plug cleanly be
 Coordinated with Stage 4 (`internal/opt` single Escape Analysis):
 - **Per-G LIFO Data Side-Stack (`dstack`)**: Non-escaping large buffers (e.g. `io.Copy` 32 KiB buffer) allocate and unwind in O(1) on a per-G side-stack (unwound cleanly on `panic`/`defer`), avoiding both heap GC pressure and bloated coroutine frames.
 - **Stack-Allocated Small SwissMap**: Non-escaping small maps allocate backing buckets on the stack / `dstack` with zero heap allocation.
-- **Per-P `sync.Pool`**: Lock-free local pools cleared automatically at GC cycle boundaries (with LLVM TSan annotations under `-race`).
+- **Per-P `sync.Pool`**: Lock-free local pools cleared automatically at GC cycle boundaries.

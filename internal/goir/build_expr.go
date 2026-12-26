@@ -302,13 +302,7 @@ func (fl *funcLowerer) lowerIdentAt(id *ast.Ident, exprPos token.Pos) int {
 	case *gotypes.Func:
 		sym, sig := fl.resolveFuncRef(id, o)
 		sigTID := fl.b.types.lower(sig)
-		return fl.emit(irVal{
-			op:     OpFuncAddr,
-			typeID: sigTID,
-			auxSym: fl.b.internSym(sym),
-			pos:    id.Pos(),
-			slotID: -1,
-		})
+		return fl.emitFuncAddr(o, sym, sig, sigTID, id.Pos())
 	default:
 		return fl.emitZeroValue(fl.b.types.lower(fl.exprConcreteType(id)))
 	}

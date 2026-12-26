@@ -118,7 +118,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 	if rtMultiM == 0 {
 		if next {
 			old := (*g)(pp.runnext)
-			rtAtomicStorePtr(&pp.runnext, unsafe.Pointer(gp))
+			rtAtomicStoreRelaxedPtr(&pp.runnext, unsafe.Pointer(gp))
 			if old == nil {
 				return pp.runqHead == pp.runqTail
 			}
@@ -201,7 +201,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 func pRunqGet(pp *pState) *g {
 	if rtMultiM == 0 {
 		if rn := (*g)(pp.runnext); rn != nil && (pp.runqHead == pp.runqTail || pp.runnextStreak < runnextStreakCap) {
-			rtAtomicStorePtr(&pp.runnext, nil)
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			if pp.runqHead != pp.runqTail {
 				pp.runnextStreak++
 			} else {
@@ -216,7 +216,7 @@ func pRunqGet(pp *pState) *g {
 			return gp
 		}
 		if rn := (*g)(pp.runnext); rn != nil {
-			rtAtomicStorePtr(&pp.runnext, nil)
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			pp.runnextStreak = 0
 			return rn
 		}
@@ -401,6 +401,7 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 			if stealRunNext {
 				if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
 					if rtAtomicCasPtr(&victim.runnext, rn, nil) {
+						rtAtomicStore32(&victim.directHandoffs, 0)
 						return (*g)(rn)
 					}
 				}
@@ -480,6 +481,7 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 				gen := rtAtomicLoad32(&victim.runnextGen)
 				if rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0 {
 					if forceHysteresis && rtAtomicCasPtr(&victim.runnext, rn, nil) {
+						rtAtomicStore32(&victim.directHandoffs, 0)
 						return (*g)(rn)
 					}
 				}
@@ -502,6 +504,7 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	curGen := rtAtomicLoad32(&victim.runnextGen)
 	if curG == *seenG && curGen == *seenGen {
 		if rtAtomicCasPtr(&victim.runnext, curG, nil) {
+			rtAtomicStore32(&victim.directHandoffs, 0)
 			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}

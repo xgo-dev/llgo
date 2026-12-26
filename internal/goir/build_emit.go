@@ -508,11 +508,16 @@ func (fl *funcLowerer) emitHeapAlloc(elemTID TypeID, pos token.Pos) int {
 }
 
 func (fl *funcLowerer) emitLoad(tid TypeID, ptr int, pos token.Pos) int {
+	return fl.emitLoadWithFlags(tid, ptr, 0, pos)
+}
+
+func (fl *funcLowerer) emitLoadWithFlags(tid TypeID, ptr int, flags ValueFlags, pos token.Pos) int {
 	return fl.emit(irVal{
 		op:     OpLoad,
 		typeID: tid,
 		hasMem: true,
 		args:   []int{ptr},
+		flags:  flags,
 		pos:    pos,
 		slotID: -1,
 	})
@@ -524,11 +529,17 @@ func (fl *funcLowerer) emitStore(ptr, val int, pos token.Pos) {
 
 func (fl *funcLowerer) emitGlobalAddr(v *gotypes.Var) int {
 	sym := fl.b.globalSym(v)
-	tid := fl.b.types.ptrTo(fl.b.types.lower(v.Type()))
+	elemTID := fl.b.types.lower(v.Type())
+	tid := fl.b.types.ptrTo(elemTID)
+	var flags ValueFlags
+	if fl.b.ensureExternWeakGlobal(v, sym, elemTID) {
+		flags |= FlagExternWeak
+	}
 	return fl.emit(irVal{
 		op:     OpGlobalAddr,
 		typeID: tid,
 		auxSym: fl.b.internSym(sym),
+		flags:  flags,
 		slotID: -1,
 	})
 }

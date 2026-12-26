@@ -83,7 +83,7 @@ func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
 		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicStore64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
-		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr",
+		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
 		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr",
 		"runtime.rtAtomicFence", "runtime.rtProcPause", "runtime.rtFrameAddress":
 		return spec == nil || !IsWasm(spec)
