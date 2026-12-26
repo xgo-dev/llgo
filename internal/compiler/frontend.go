@@ -67,9 +67,6 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
-	if len(req.Files) == 0 {
-		return nil, fmt.Errorf("compile: no input files for %s", req.PkgPath)
-	}
 	res := &CompileResult{}
 	fset := token.NewFileSet()
 	files := make([]*ast.File, len(req.Files))
