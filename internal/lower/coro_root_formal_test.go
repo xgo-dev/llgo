@@ -283,8 +283,8 @@ func lowerCoroTestPkg(t *testing.T, src *goir.Package, sums []goir.FuncSummary) 
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
 	}
-	if err := cgu.Verify(); err != nil {
-		t.Fatalf("CGU.Verify: %v", err)
+	if !cgu.IsFrozen() {
+		t.Fatal("lower.Run must return a frozen CGU")
 	}
 	return cgu
 }
@@ -491,53 +491,56 @@ func TestFormalCoroRootChain_RetOutNoPostWriteSafepointAndMutants(t *testing.T) 
 		t.Fatalf("LiveHeapPtr$resume failed genuine heap-root preservation: %v", err)
 	}
 
-	// Negative Mutant 1: inject a synthetic safepoint AFTER *retOut store in RetPtr$resume.
+	// Negative Mutant 1: synthetic resume func with a safepoint AFTER *retOut store.
 	t.Run("Mutant_InjectPostWriteSafepointRejected", func(t *testing.T) {
-		mutFn := cgu.Func("formal.coro.ret.RetPtr$resume")
-		// Locate the block performing the OpStore into p2 (retOut).
-		var storeBlk ssa.BlockID = ssa.NoBlock
-		for bi := range mutFn.NumBlocks() {
-			bid := ssa.BlockID(bi)
-			b := mutFn.Block(bid)
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if v.Op == lir.OpStore && v.NumArgs() > 0 && mutFn.Value(v.ArgID(0)).Op == lir.OpParam && mutFn.Value(v.ArgID(0)).AuxInt == 2 {
-					storeBlk = bid
-					break
-				}
-			}
-			if storeBlk != ssa.NoBlock {
-				break
-			}
-		}
-		if storeBlk == ssa.NoBlock {
-			t.Fatal("could not locate *retOut store block in RetPtr$resume")
-		}
+		mutCGU := lir.NewCGU("mutant.coro.ret", 8)
+		voidT := mutCGU.AddType(lir.PhysVoid, 0, 1)
+		ptrT := mutCGU.AddType(lir.PhysPtr, 8, 8)
+		i32T := mutCGU.AddType(lir.PhysI32, 4, 4)
+		mutFn := mutCGU.AddFunc(lir.FuncSpec{
+			Sym: "mutant.coro.ret.RetPtr$resume",
+			Sig: lir.FuncSig{
+				Params:  []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}},
+				Results: []lir.TypeID{i32T},
+			},
+		})
+		b0 := mutFn.AddBlock()
+		arg0 := mutFn.AddValue(b0, lir.OpParam, ptrT, 0, "")
+		_ = mutFn.AddValue(b0, lir.OpParam, ptrT, 1, "")
+		retOut := mutFn.AddValue(b0, lir.OpParam, ptrT, 2, "")
+		_ = mutFn.AddValue(b0, lir.OpStore, voidT, 0, "", retOut, arg0)
 		// Inject a forbidden allocating safepoint right after the *retOut store!
-		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-		_ = mutFn.AddValue(storeBlk, lir.OpCall, voidT, 0, "runtime.gcAllocNoScan")
+		_ = mutFn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcAllocNoScan")
+		done := mutFn.AddValue(b0, lir.OpConstInt, i32T, 0, "")
+		mutFn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{done}, nil)
 		if err := verifyResumeRetOutNoPostWriteSafepoint(mutFn); err == nil {
 			t.Fatal("negative mutant failed: post-retOut-write safepoint was NOT rejected by verifier!")
 		}
 	})
 
-	// Negative Mutant 2: strip gcPush* from LiveHeapPtr$resume and assert verifier rejects it!
+	// Negative Mutant 2: synthetic resume func omitting gcPush* before chanrecvGo.
 	t.Run("Mutant_DroppedHeapRootPushRejected", func(t *testing.T) {
-		mutated := false
-		for bi := range liveRes.NumBlocks() {
-			b := liveRes.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if v.Op == lir.OpCall && strings.HasPrefix(v.AuxSym, "runtime.gcPush") {
-					v.AuxSym = "runtime.keepAlive"
-					mutated = true
-				}
-			}
-		}
-		if !mutated {
-			t.Fatal("expected to mutate at least one runtime.gcPush* in LiveHeapPtr$resume")
-		}
-		if err := verifyResumeHasShadowRootSpill(liveRes, "runtime.chanrecvGo"); err == nil {
+		mutCGU := lir.NewCGU("mutant.coro.root", 8)
+		voidT := mutCGU.AddType(lir.PhysVoid, 0, 1)
+		ptrT := mutCGU.AddType(lir.PhysPtr, 8, 8)
+		i32T := mutCGU.AddType(lir.PhysI32, 4, 4)
+		mutFn := mutCGU.AddFunc(lir.FuncSpec{
+			Sym: "mutant.coro.root.LiveHeapPtr$resume",
+			Sig: lir.FuncSig{
+				Params:  []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}},
+				Results: []lir.TypeID{i32T},
+			},
+		})
+		b0 := mutFn.AddBlock()
+		arg0 := mutFn.AddValue(b0, lir.OpParam, ptrT, 0, "")
+		sf := mutFn.AddValue(b0, lir.OpStackAlloc, ptrT, 24, "gc_shadow_frame")
+		slot := mutFn.AddValue(b0, lir.OpFieldPtr, ptrT, 16, "", sf)
+		_ = mutFn.AddValue(b0, lir.OpStore, voidT, 0, "", slot, arg0)
+		_ = mutFn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.keepAlive", sf)
+		_ = mutFn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.chanrecvGo", arg0)
+		done := mutFn.AddValue(b0, lir.OpConstInt, i32T, 0, "")
+		mutFn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{done}, nil)
+		if err := verifyResumeHasShadowRootSpill(mutFn, "runtime.chanrecvGo"); err == nil {
 			t.Fatal("negative mutant failed: omitted GC-heap root push was NOT rejected by verifier!")
 		}
 	})

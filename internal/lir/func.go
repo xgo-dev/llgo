@@ -50,6 +50,7 @@ func (v *Value) HasFlag(flag uint32) bool { return v.live().Flags&flag != 0 }
 
 // SetFlags replaces the instruction flag bitmask on v (reallocation-safe).
 func (v *Value) SetFlags(flags uint32) {
+	v.fn.requireMutable()
 	lv := v.live()
 	lv.Flags = flags
 	if lv != v {
@@ -59,6 +60,7 @@ func (v *Value) SetFlags(flags uint32) {
 
 // AddFlags sets additional instruction flag bits on v (reallocation-safe).
 func (v *Value) AddFlags(flags uint32) {
+	v.fn.requireMutable()
 	lv := v.live()
 	lv.Flags |= flags
 	if lv != v {
@@ -68,6 +70,7 @@ func (v *Value) AddFlags(flags uint32) {
 
 // ClearFlags clears instruction flag bits on v (reallocation-safe).
 func (v *Value) ClearFlags(flags uint32) {
+	v.fn.requireMutable()
 	lv := v.live()
 	lv.Flags &^= flags
 	if lv != v {
@@ -77,6 +80,7 @@ func (v *Value) ClearFlags(flags uint32) {
 
 // SetLoc updates the cache-serializable source location attached to v (reallocation-safe).
 func (v *Value) SetLoc(loc SrcLoc) {
+	v.fn.requireMutable()
 	lv := v.live()
 	lv.Loc = loc
 	if lv != v {
@@ -86,6 +90,7 @@ func (v *Value) SetLoc(loc SrcLoc) {
 
 // SetInlSite updates the 1-based inline site index attached to v (reallocation-safe).
 func (v *Value) SetInlSite(site int32) {
+	v.fn.requireMutable()
 	lv := v.live()
 	lv.InlSite = site
 	if lv != v {
@@ -143,6 +148,7 @@ func (b *Block) TermInlSite() int32        { return b.live().termInl }
 
 // SetTermLoc updates the source location attached to b's terminator.
 func (b *Block) SetTermLoc(loc SrcLoc) {
+	b.fn.requireMutable()
 	lb := b.live()
 	lb.termLoc = loc
 	if lb != b {
@@ -152,6 +158,7 @@ func (b *Block) SetTermLoc(loc SrcLoc) {
 
 // SetTermInlSite updates the 1-based inline site index attached to b's terminator.
 func (b *Block) SetTermInlSite(site int32) {
+	b.fn.requireMutable()
 	lb := b.live()
 	lb.termInl = site
 	if lb != b {
@@ -203,8 +210,15 @@ func (f *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 }
 func (f *Func) Verify() error { return checkFunc(f) }
 
+func (f *Func) requireMutable() {
+	if f != nil && f.cgu != nil && f.cgu.frozen.Load() {
+		panic("lir: cannot mutate frozen CGU")
+	}
+}
+
 // Reserve pre-allocates block, value, and operand arena capacity for f when empty.
 func (f *Func) Reserve(nBlocks, nValues, nArgs int) {
+	f.requireMutable()
 	if nBlocks > cap(f.blocks) {
 		f.blocks = slices.Grow(f.blocks, nBlocks-len(f.blocks))
 	}
@@ -218,6 +232,7 @@ func (f *Func) Reserve(nBlocks, nValues, nArgs int) {
 
 // AddBlock appends a basic block to f and returns its BlockID.
 func (f *Func) AddBlock() ssa.BlockID {
+	f.requireMutable()
 	id := ssa.BlockID(len(f.blocks))
 	f.blocks = append(f.blocks, Block{id: id, fn: f})
 	return id
@@ -231,6 +246,7 @@ func (f *Func) NewBlock() *Block {
 // AddValue appends an instruction to block blk and returns its ValueID.
 // Validates block bounds and uint16/uint32 operand limits before mutating arenas.
 func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) ssa.ValueID {
+	f.requireMutable()
 	if uint64(blk) >= uint64(len(f.blocks)) {
 		panic("lir: Func.AddValue BlockID out of range")
 	}
@@ -264,6 +280,7 @@ func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, aux
 // SetValueArgs replaces the operand list of an existing instruction id (used
 // to wire OpPhi operands once CFG edges are established).
 func (f *Func) SetValueArgs(id ssa.ValueID, args ...ssa.ValueID) {
+	f.requireMutable()
 	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
 		panic("lir: Func.SetValueArgs ValueID out of range")
 	}
@@ -289,6 +306,7 @@ func (f *Func) SetValueArgs(id ssa.ValueID, args ...ssa.ValueID) {
 // and byval/sret parameter attributes) to an OpCall or OpCallIndirect value.
 // Stage 7 backends consult this when the callee is indirect or auto-declared.
 func (f *Func) SetCallSig(id ssa.ValueID, sig FuncSig) {
+	f.requireMutable()
 	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
 		panic("lir: Func.SetCallSig ValueID out of range")
 	}
@@ -322,6 +340,7 @@ func (f *Func) CallSig(id ssa.ValueID) (FuncSig, bool) {
 // is a safe no-op that preserves predecessor ordering and Phi operand slots;
 // attempting to overwrite an already-terminated block with different edges panics.
 func (f *Func) SetBlock(blk ssa.BlockID, kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID, swCases ...int64) {
+	f.requireMutable()
 	if uint64(blk) >= uint64(len(f.blocks)) {
 		panic("lir: Func.SetBlock BlockID out of range")
 	}

@@ -322,6 +322,55 @@ func (c *DiskCache) PutBytes(actionID [32]byte, data []byte) (ArtifactRef, error
 	return c.Put(actionID, bytes.NewReader(data))
 }
 
+// Alias records dstActionID pointing to an already-published payload blob in c
+// without re-reading, re-hashing, or rewriting the payload file. It verifies
+// that the referenced `<OutputID>-d` regular file exists with matching size and
+// enforces Verify-mode determinism checks before publishing `<dstActionID>-a`.
+func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, error) {
+	if c == nil {
+		return ArtifactRef{}, errors.New("diskcache: nil DiskCache")
+	}
+	if ref.Size < 0 {
+		return ArtifactRef{}, fmt.Errorf("diskcache: invalid alias artifact size %d", ref.Size)
+	}
+	dPath := c.dataPath(ref.Digest)
+	dInfo, err := os.Lstat(dPath)
+	if err != nil {
+		return ArtifactRef{}, fmt.Errorf("diskcache: stat alias payload %q: %w", dPath, err)
+	}
+	if !dInfo.Mode().IsRegular() || dInfo.Size() != ref.Size {
+		return ArtifactRef{}, fmt.Errorf("diskcache: alias payload %q missing or size mismatch (got %d, want %d)",
+			dPath, dInfo.Size(), ref.Size)
+	}
+	if c.verify {
+		if prev, ok := c.readAction(dstActionID); ok {
+			if prev.outputID != ref.Digest || prev.size != ref.Size {
+				return ArtifactRef{}, fmt.Errorf("%w: action %x previously produced (%x, %d B), now aliased (%x, %d B)",
+					ErrCacheVerifyMismatch, dstActionID[:8], prev.outputID[:8], prev.size, ref.Digest[:8], ref.Size)
+			}
+		}
+	}
+	now := c.now()
+	if c.customNow {
+		_ = os.Chtimes(dPath, now, now)
+	} else {
+		c.markUsed(dPath, dInfo)
+	}
+	aPath := c.actionPath(dstActionID)
+	entry := formatActionRecord(ref.Digest, ref.Size, now.UnixNano())
+	if err := PublishFile(aPath, entry, cacheFilePerm); err != nil {
+		return ArtifactRef{}, fmt.Errorf("diskcache: publish alias action entry %q: %w", aPath, err)
+	}
+	if c.customNow {
+		_ = os.Chtimes(aPath, now, now)
+	}
+	return ArtifactRef{
+		Path:   dPath,
+		Digest: ref.Digest,
+		Size:   ref.Size,
+	}, nil
+}
+
 // Put streams r into a content-addressed payload file (`<OutputID>-d`) via
 // atomic temp-file + rename, then publishes `<ActionID>-a` atomically.
 func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {

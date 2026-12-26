@@ -7,31 +7,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func alignUpChecked(offset, align int64) (int64, bool) {
-	if offset < 0 || align < 1 || align&(align-1) != 0 || offset > math.MaxInt64-(align-1) {
-		return 0, false
-	}
-	return (offset + align - 1) &^ (align - 1), true
-}
-
-// fixedScalarWidth returns the mandatory storage byte width for fixed-width
-// physical scalar kinds (alignment remains target-specific, e.g. 386 aligns
-// PhysI64 to 4 bytes while its storage size is still 8 bytes).
-func fixedScalarWidth(k PhysKind) (int64, bool) {
-	switch k {
-	case PhysI1, PhysI8:
-		return 1, true
-	case PhysI16:
-		return 2, true
-	case PhysI32, PhysF32:
-		return 4, true
-	case PhysI64, PhysF64:
-		return 8, true
-	default:
-		return 0, false
-	}
-}
-
 // verifyTypes validates CGU.AddrSize and every physical type record in c.types,
 // including fixed scalar storage widths, PhysPtr width consistency, non-zero
 // scalar-element PhysVec lanes, array/vector element-size multiplication
@@ -152,6 +127,7 @@ func (c *CGU) verifyTypes() error {
 //     as first non-Phi of unwind target, and ssa.DomTree.VerifySSA;
 //   - Optional DWARF debug metadata attached to c.Debug (verifyDebug).
 func (c *CGU) Verify() error {
+	verifyCGUCount.Add(1)
 	if err := c.verifyTypes(); err != nil {
 		return err
 	}
@@ -410,6 +386,7 @@ func checkFunc(f *Func) error {
 }
 
 func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
+	verifyFuncCount.Add(1)
 	if f == nil {
 		return fmt.Errorf("lir: nil Func")
 	}
@@ -424,6 +401,7 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 	if len(f.blocks) == 0 {
 		return nil // External declaration
 	}
+	verifyDefFuncCount.Add(1)
 
 	nBlocks := len(f.blocks)
 	nValues := len(f.values)

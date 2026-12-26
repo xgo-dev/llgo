@@ -65,29 +65,37 @@ func putCachedObjectRef(dc *DiskCache, objKey [32]byte, payload, pclnUnit []byte
 	return ref, nil
 }
 
-// copyCachedObjectAlias copies a cached object (and its companion PCLN unit
-// when needPCLN is true) under preKey. Any read failure aborts the copy and
-// skips caching so a missing or unreadable PCLN unit can never poison preKey
-// with an empty unit.
+// copyCachedObjectAlias aliases a cached object (and its companion PCLN unit
+// when needPCLN is true) under preKey without re-reading or rewriting payload
+// blobs. Any missing or unreadable payload aborts before writing action entries
+// so a missing PCLN unit can never poison preKey with an empty unit.
 func copyCachedObjectAlias(dc *DiskCache, preKey [32]byte, ref ArtifactRef, needPCLN bool) bool {
 	if dc == nil || ref.Path == "" {
 		return false
 	}
-	raw, err := os.ReadFile(ref.Path)
-	if err != nil {
+	if !needPCLN {
+		_, err := dc.Alias(preKey, ref)
+		return err == nil
+	}
+	if ref.PCLNPath == "" {
 		return false
 	}
-	var pRaw []byte
-	if needPCLN {
-		if ref.PCLNPath == "" {
-			return false
-		}
-		pRaw, err = os.ReadFile(ref.PCLNPath)
-		if err != nil {
-			return false
-		}
+	objInfo, err := os.Lstat(ref.Path)
+	if err != nil || !objInfo.Mode().IsRegular() || objInfo.Size() != ref.Size {
+		return false
 	}
-	_, err = putCachedObjectRef(dc, preKey, raw, pRaw, needPCLN)
+	pInfo, err := os.Lstat(ref.PCLNPath)
+	if err != nil || !pInfo.Mode().IsRegular() {
+		return false
+	}
+	if _, err := dc.Alias(pclnUnitKey(preKey), ArtifactRef{
+		Path:   ref.PCLNPath,
+		Digest: ref.PCLNDigest,
+		Size:   pInfo.Size(),
+	}); err != nil {
+		return false
+	}
+	_, err = dc.Alias(preKey, ref)
 	return err == nil
 }
 

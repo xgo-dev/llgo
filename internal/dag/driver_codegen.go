@@ -30,9 +30,11 @@ type pkgCodegenPlan struct {
 	sliceHash      [32]byte
 	pkgCfg         [32]byte
 	goReady        []ArtifactRef
-	goShards       []*lir.CGU
+	goShardPlan    *lir.ShardPlan
+	goShardCount   int
 	goShardKeys    [][32]byte
 	goShardRefs    []ArtifactRef
+	goShardHits    []bool
 	asmManifestKey [32]byte
 	asmHit         bool
 	asmReady       []ArtifactRef
@@ -103,6 +105,9 @@ func (d *Driver) lowerPackageToCGU(
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
 	if err != nil {
 		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)
+	}
+	if err := cgu.VerifyAndFreeze(); err != nil {
+		return nil, midDur, 0, fmt.Errorf("dag: freeze CGU %s: %w", pkgPath, err)
 	}
 	lowEnd := time.Now()
 	lowDur := lowEnd.Sub(lowStart)
@@ -268,26 +273,20 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
 					// Entry packages are never imported or cross-package inlined
-					// by other packages; release their GoIR before sharding and
-					// native clang codegen to cut peak RSS on giant files.
+					// by other packages; release their GoIR before shard planning
+					// and native clang codegen to cut peak RSS on giant files.
 					if pPath == prep.entryPkgPath {
 						l2.releasePkg()
 					}
 
-					shards, err := lir.ShardCGU(cgu, pkgShardOpts)
+					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
 					if err != nil {
-						return fmt.Errorf("dag: stage 7 shard %s: %w", pPath, err)
+						return err
 					}
 					if pPath == prep.entryPkgPath {
 						maybeReclaimGiantPkgMemory(estBytes)
-					}
-					pl.goShards = shards
-					pl.goShardKeys = make([][32]byte, len(shards))
-					pl.goShardRefs = make([]ArtifactRef, len(shards))
-					for si, sc := range shards {
-						pl.goShardKeys[si] = ObjectKey(d.backend, sc.Hash, pl.sliceHash, pl.pkgCfg)
 					}
 				}
 
@@ -361,120 +360,7 @@ func (d *Driver) buildReachableCodegenActions(
 					tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
 				}
 
-				if len(pl.goShards) == 1 {
-					preKey := pl.preObjKey
-					cguKey := pl.goShardKeys[0]
-					taskWeight := max(int64(lir.ShardWeight(pl.goShards[0])), 1)
-					addTask(taskWeight, func(tCtx context.Context) error {
-						if err := tCtx.Err(); err != nil {
-							return err
-						}
-						cgu := pl.goShards[0]
-						pl.goShards[0] = nil
-						ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
-							if ref, hit := getCachedObjectRef(diskCache, preKey, needPCLN); hit {
-								counters.cacheHitCnt.Add(1)
-								return ref, nil
-							}
-							if ref, hit := getCachedObjectRef(diskCache, cguKey, needPCLN); hit {
-								if copyCachedObjectAlias(diskCache, preKey, ref, needPCLN) {
-									counters.cacheHitCnt.Add(1)
-									return ref, nil
-								}
-							}
-							release, aerr := codegenSem.Acquire(tCtx, taskWeight)
-							if aerr != nil {
-								return ArtifactRef{}, aerr
-							}
-							defer release()
-
-							llvmStart := time.Now()
-							out, cerr := d.backend.CompileCGU(cgu, backendOpts)
-							if cerr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pPath, cerr)
-							}
-							payload, perr := selectBackendArtifact(out, backendOpts)
-							if perr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pPath, perr)
-							}
-							llvmEnd := time.Now()
-							counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-							trace.recordSpan("llvm:"+pPath, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
-								"pkg":   pPath,
-								"bytes": len(payload),
-							})
-							ref, serr := putCachedObjectRef(diskCache, preKey, payload, out.PCLN, needPCLN)
-							if serr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
-							}
-							_, _ = putCachedObjectRef(diskCache, cguKey, payload, out.PCLN, needPCLN)
-							counters.rebuiltCnt.Add(1)
-							return ref, nil
-						})
-						if err != nil {
-							return err
-						}
-						pl.goShardRefs[0] = ref
-						return nil
-					})
-				} else if len(pl.goShards) > 1 {
-					for si, sc := range pl.goShards {
-						shardIdx := si
-						shardKey := pl.goShardKeys[si]
-						taskWeight := max(int64(lir.ShardWeight(sc)), 1)
-						addTask(taskWeight, func(tCtx context.Context) error {
-							if err := tCtx.Err(); err != nil {
-								return err
-							}
-							shardCGU := pl.goShards[shardIdx]
-							pl.goShards[shardIdx] = nil
-							if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
-								counters.cacheHitCnt.Add(1)
-								pl.goShardRefs[shardIdx] = ref
-								return nil
-							}
-							ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
-								if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
-									counters.cacheHitCnt.Add(1)
-									return ref, nil
-								}
-								release, aerr := codegenSem.Acquire(tCtx, taskWeight)
-								if aerr != nil {
-									return ArtifactRef{}, aerr
-								}
-								defer release()
-
-								llvmStart := time.Now()
-								out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
-								if cerr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, cerr)
-								}
-								payload, perr := selectBackendArtifact(out, backendOpts)
-								if perr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, perr)
-								}
-								llvmEnd := time.Now()
-								counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-								trace.recordSpan("llvm:"+shardCGU.ID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
-									"pkg":   pPath,
-									"shard": shardCGU.ID,
-									"bytes": len(payload),
-								})
-								ref, serr := putCachedObjectRef(diskCache, shardKey, payload, out.PCLN, needPCLN)
-								if serr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
-								}
-								counters.rebuiltCnt.Add(1)
-								return ref, nil
-							})
-							if err != nil {
-								return err
-							}
-							pl.goShardRefs[shardIdx] = ref
-							return nil
-						})
-					}
-				}
+				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, backendOpts, cgTID, counters, trace, addTask)
 
 				if !pl.asmHit && len(pl.asmFiles) > 0 {
 					for ai, af := range pl.asmFiles {
@@ -539,13 +425,13 @@ func (d *Driver) buildReachableCodegenActions(
 						return err
 					}
 				}
-				if len(pl.goShards) > 1 {
+				if pl.goShardCount > 1 && pl.goShardPlan != nil {
 					storeKeyManifest(diskCache, pl.manifestKey, pl.goShardKeys)
 				}
 				if l2.hasAsm && !pl.asmHit {
 					storeKeyManifest(diskCache, pl.asmManifestKey, pl.asmKeys)
 				}
-				pl.goShards = nil
+				pl.goShardPlan = nil
 				pl.asmFiles = nil
 				return nil
 			},
