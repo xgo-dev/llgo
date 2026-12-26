@@ -33,11 +33,12 @@ func TestXFailMatch(t *testing.T) {
 
 func TestNotApplicableMatch(t *testing.T) {
 	guardTestTimeout(t)
+	const wantReason = "not applicable: this case asserts cmd/compile write-barrier insertion and elimination diagnostics; LLGo uses LLVM with its own shadow-stack GC lowering and does not reproduce cmd/compile write-barrier diagnostic messages, so reproducing those diagnostics is not an LLGo compatibility goal"
 	cfg := notApplicableConfig{
 		Entries: []xfailEntry{{
 			Directive: "errorcheck",
 			Case:      "writebarrier.go",
-			Reason:    "not applicable: this case checks gc write barriers; LLGo uses a collector without those barriers, so reproducing them is not an LLGo compatibility goal",
+			Reason:    wantReason,
 		}},
 	}
 	tc := testCase{RelPath: "writebarrier.go", Directive: "errorcheck"}
@@ -45,8 +46,8 @@ func TestNotApplicableMatch(t *testing.T) {
 	if !match {
 		t.Fatal("expected global not-applicable match")
 	}
-	if reason != "not applicable: this case checks gc write barriers; LLGo uses a collector without those barriers, so reproducing them is not an LLGo compatibility goal" {
-		t.Fatalf("reason=%q, want not-applicable reason", reason)
+	if reason != wantReason {
+		t.Fatalf("reason=%q, want %q", reason, wantReason)
 	}
 }
 
@@ -463,7 +464,7 @@ func TestFormerHostSkipGoroutineCasesAreEnabled(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
 	notApplicable := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
-	for _, casePath := range []string{"fixedbugs/issue16016.go", "chan/goroutines.go", "chanlinear.go", "gcgort.go"} {
+	for _, casePath := range []string{"fixedbugs/issue16016.go", "chan/goroutines.go", "chanlinear.go"} {
 		tc := testCase{RelPath: casePath, Directive: "run"}
 		for _, target := range []struct {
 			version  string
@@ -482,6 +483,32 @@ func TestFormerHostSkipGoroutineCasesAreEnabled(t *testing.T) {
 			if match, reason := notApplicable.Match(target.version, target.platform, tc); match {
 				t.Errorf("%s still matches not-applicable for %s/%s: %s", casePath, target.version, target.platform, reason)
 			}
+		}
+	}
+}
+
+func TestGcgortHasNoYAMLXFail(t *testing.T) {
+	// gcgort.go was previously a windows/386 xfail rather than a YAML host_skips entry.
+	// Removing that YAML xfail leaves hostedThreadResourceSkip in runner_test.go
+	// active in CI for GitHub-hosted macOS and Linux/Wasmer WASI runners.
+	repo := repoRoot(t)
+	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
+	notApplicable := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
+	tc := testCase{RelPath: "gcgort.go", Directive: "run"}
+	for _, target := range []struct {
+		version  string
+		platform string
+	}{
+		{version: "go1.26.7", platform: "linux/amd64"},
+		{version: "go1.27.0", platform: "darwin/arm64"},
+		{version: "go1.27.0", platform: "windows-msvc/386"},
+		{version: "go1.27.0", platform: "windows-mingw/386"},
+	} {
+		if match, reason := cfg.Match(target.version, target.platform, tc); match {
+			t.Errorf("gcgort.go still matches xfail for %s/%s: %s", target.version, target.platform, reason)
+		}
+		if match, reason := notApplicable.Match(target.version, target.platform, tc); match {
+			t.Errorf("gcgort.go still matches not-applicable for %s/%s: %s", target.version, target.platform, reason)
 		}
 	}
 }

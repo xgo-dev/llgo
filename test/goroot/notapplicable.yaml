@@ -12,7 +12,7 @@ not_applicable:
     reason: "not applicable: this case requires gc's exact capacity after four int64 appends; LLGo rounds slice growth to its allocator's size classes, and matching gc's capacity is outside its compatibility goals. TestSliceRangeAfterAppendReallocation checks the same range semantics with an explicit capacity bound."
   - directive: run
     case: finprofiled.go
-    reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; LLGo's mark-sweep allocator does not coalesce allocations into gc tiny blocks or expose that profile mechanism, so reproducing it is not an LLGo compatibility goal"
+    reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; although LLGo's pprof_sampling.go reports small noscan allocations as 16-byte tiny profile units, its mark-sweep allocator does not coalesce allocations into gc tiny blocks or maintain private bookkeeping for finalizer-resurrected subobjects, so reproducing that gc-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: escape_array.go
     reason: "not applicable: this case asserts cmd/compile-specific -m escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
