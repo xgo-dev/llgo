@@ -1,0 +1,53 @@
+name: "Setup LLGo Cache"
+description: "Configure and cache LLGO_CACHE for LLGo CI jobs"
+inputs:
+  scope:
+    description: "Cache scope identifier (e.g. pr-linux, pr-macos, full-compat)"
+    required: true
+  clang-version:
+    description: "Normalized Clang version token (auto-detected when omitted)"
+    required: false
+    default: ""
+  mode:
+    description: "Cache mode: both (restore+save) or restore (restore-only)"
+    required: false
+    default: "both"
+runs:
+  using: "composite"
+  steps:
+    - id: meta
+      shell: bash
+      run: |
+        set -euo pipefail
+        cache_dir="${RUNNER_TEMP}/llgo-cache"
+        mkdir -p "$cache_dir"
+        if [[ "${{ runner.os }}" != "Windows" ]]; then
+          chmod 0700 "$cache_dir"
+        elif command -v cygpath >/dev/null 2>&1; then
+          cache_dir="$(cygpath -w "$cache_dir")"
+        fi
+        echo "LLGO_CACHE=${cache_dir}" >> "$GITHUB_ENV"
+        go_ver="$(tr -d '[:space:]' < .go-version)"
+        cver="${{ inputs.clang-version }}"
+        [[ -z "$cver" ]] && command -v clang >/dev/null 2>&1 && cver="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
+        echo "prefix=llgo-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${go_ver}-${cver:-noclang}" >> "$GITHUB_OUTPUT"
+        echo "base-sha=${{ github.event.pull_request.base.sha || github.sha }}" >> "$GITHUB_OUTPUT"
+    - if: inputs.mode != 'restore'
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.LLGO_CACHE }}
+        key: ${{ steps.meta.outputs.prefix }}-${{ github.sha }}
+        restore-keys: |
+          ${{ steps.meta.outputs.prefix }}-${{ steps.meta.outputs.base-sha }}
+          ${{ steps.meta.outputs.prefix }}-
+    - if: inputs.mode == 'restore'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.LLGO_CACHE }}
+        key: ${{ steps.meta.outputs.prefix }}-${{ github.sha }}
+        restore-keys: |
+          ${{ steps.meta.outputs.prefix }}-${{ steps.meta.outputs.base-sha }}
+          ${{ steps.meta.outputs.prefix }}-
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: chmod 0700 "${{ env.LLGO_CACHE }}"

@@ -52,6 +52,8 @@ type mState struct {
 	localAllocs     uint64
 	mprofNextSample int64
 	mprofRate       int
+	poolPinP        int32
+	poolPinDepth    uint32
 
 	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer

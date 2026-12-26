@@ -1,4 +1,4 @@
-name: NewGen Release
+name: Release
 
 on:
   push:
@@ -20,7 +20,7 @@ on:
       - "install.ps1"
       - ".github/linux/test-installed.sh"
       - ".github/linux/test-packages.sh"
-      - ".github/workflows/newgen-release.yml"
+      - ".github/workflows/release.yml"
       - "cmd/llgo/version.go"
       - "target/resolve.go"
       - "toolchain/go.go"
@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: newgen-release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -211,16 +211,9 @@ jobs:
           name: llgo-release-dist
           path: .dist
 
-      - name: Ensure stock Clang, LLD, and pkg-config on Linux
+      - name: Set up Clang 23 and LLD 23 on Linux
         if: matrix.os == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld pkg-config
-          fi
-          clang --version
+        uses: ./.github/actions/setup-clang
 
       - name: Run macOS installer unit tests
         if: matrix.os == 'darwin'

@@ -1,0 +1,337 @@
+name: Full Compatibility
+
+on:
+  push:
+    branches:
+      - dev
+  schedule:
+    # 03:00 UTC+8 daily
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Matrix suite to execute"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - compat
+          - arm64
+          - embedded-wasm
+          - self-host
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat.yml-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  prepare:
+    name: Prepare Full Compatibility
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.meta.outputs.suite }}
+      linux_runner: ${{ steps.meta.outputs.linux_runner }}
+      linux_large_runner: ${{ steps.meta.outputs.linux_large_runner }}
+    steps:
+      - name: Select runners and suite
+        id: meta
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          INPUT_SUITE: ${{ github.event.inputs.suite }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPO_OWNER" == "xgo-dev" ]]; then
+            echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+          fi
+          echo "suite=${INPUT_SUITE:-all}" >> "$GITHUB_OUTPUT"
+
+  compat-std-goroot:
+    name: Full compatibility (std, go, goroot, demos)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'compat'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-compat
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run deep compatibility suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_full_compat.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE"
+
+  linux-arm64:
+    name: Native Linux arm64 packages and curated gate
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'arm64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-arm64
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Run native Linux arm64 package tests, smoke, and curated gate
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          go test -count=1 -timeout 20m "${PKGS[@]}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/arm64smoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-linux-arm64-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke.ll"
+            GOWORK=off "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-linux-arm64-ok" ]]
+          )
+          bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+
+  embedded-wasm:
+    name: Embedded bare-metal (QEMU) and Wasm matrix
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'embedded-wasm'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-embed-wasm
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Install QEMU emulators and Node.js
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
+          qemu-system-riscv32 --version | head -n 1
+          qemu-system-arm --version | head -n 1
+          node --version
+
+      - name: Cache pinned Wasmtime CLI
+        id: wasmtime_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llgo-wasmtime
+          key: wasmtime-v28.0.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install pinned Wasmtime CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="v28.0.0"
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+            PLAT="aarch64-linux"
+            SHA256="e869fea0b7011fe4f7bd226306891895ecdd226a01bfd0f2db56364b673b94b0"
+          else
+            PLAT="x86_64-linux"
+            SHA256="677ce3ba138fff0ed6a03564ca7ac43a255d947973ac76e57a67a993d41246c8"
+          fi
+          DIR="$HOME/.cache/llgo-wasmtime/wasmtime-${VER}-${PLAT}"
+          if [[ ! -x "${DIR}/wasmtime" ]]; then
+            mkdir -p "$HOME/.cache/llgo-wasmtime"
+            URL="https://github.com/bytecodealliance/wasmtime/releases/download/${VER}/wasmtime-${VER}-${PLAT}.tar.xz"
+            curl -fsSL "$URL" -o /tmp/wasmtime.tar.xz
+            printf '%s  %s\n' "$SHA256" /tmp/wasmtime.tar.xz | sha256sum -c -
+            tar -xJf /tmp/wasmtime.tar.xz -C "$HOME/.cache/llgo-wasmtime"
+            rm -f /tmp/wasmtime.tar.xz
+          fi
+          echo "${DIR}" >> "$GITHUB_PATH"
+          "${DIR}/wasmtime" --version
+
+      - name: Validate target presets, Wasm cross-builds, and bare-metal QEMU E2E
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          go test -count=1 ./target/...
+          go test -count=1 -v -run '^TestE2E_Embedded' ./internal/dag
+
+          # Run Wasm E2E tests automatically once present in internal/dag.
+          WASM_TESTS="$(go test -list '^TestE2E_Wasm' ./internal/dag)"
+          if grep -q '^TestE2E_Wasm' <<< "$WASM_TESTS"; then
+            go test -count=1 -v -run '^TestE2E_Wasm' ./internal/dag
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./...
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+
+      - name: WASI-P1 build and Wasmtime smoke (non-blocking readiness tracker)
+        continue-on-error: true
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          mkdir -p "$TMP_DIR/wasi"
+          cat > "$TMP_DIR/wasi/go.mod" <<'EOF'
+          module example.com/wasismoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/wasi/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-wasi-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/wasi"
+            GOWORK=off GOOS=wasip1 GOARCH=wasm "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke.wasm" .
+            OUT="$(wasmtime "$TMP_DIR/smoke.wasm" 2>&1)"
+            [[ "$OUT" == "llgo-wasi-ok" ]]
+          )
+
+  self-host:
+    name: Self-host readiness (Stage-1 -> Stage-2 llgo)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'self-host'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-selfhost
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build Stage-2 llgo via Stage-1 llgo and run smoke
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          # Stage-1 built by stock Go.
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo1" ./cmd/llgo
+          "$TMP_DIR/llgo1" version
+
+          # Stage-2 built by Stage-1 llgo.
+          GOWORK=off "$TMP_DIR/llgo1" build -O0 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/llgo2" ./cmd/llgo
+          "$TMP_DIR/llgo2" version
+          "$TMP_DIR/llgo2" env GOOS GOARCH GOROOT LLGO_CACHE
+
+          mkdir -p "$TMP_DIR/smoke"
+          cat > "$TMP_DIR/smoke/go.mod" <<'EOF'
+          module example.com/selfhostsmoke
+
+          go 1.24
+          EOF
+          cat > "$TMP_DIR/smoke/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	println("llgo-selfhost-ok")
+          }
+          EOF
+          (
+            cd "$TMP_DIR/smoke"
+            "$TMP_DIR/llgo2" tool compile main.go
+            GOWORK=off "$TMP_DIR/llgo2" ir -O2 -cache-dir="$LLGO_CACHE" . > "$TMP_DIR/smoke2.ll"
+            grep -q '@"main.main"' "$TMP_DIR/smoke2.ll"
+            GOWORK=off "$TMP_DIR/llgo2" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            OUT="$("$TMP_DIR/smoke-bin" 2>&1)"
+            [[ "$OUT" == "llgo-selfhost-ok" ]]
+          )

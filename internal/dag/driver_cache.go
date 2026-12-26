@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v45"
+	driverConfigRevision     = "llgo-driver-v46"
 	diskFrontendCacheVersion = 20
 )
 
@@ -69,7 +69,7 @@ func boolByte(b bool) byte {
 func deriveDiskKey(tag string, key [32]byte) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, tag)
-	writeLenStr(h, driverConfigRevision)
+	writeCompilerRevision(h)
 	h.Write(key[:])
 	var out [32]byte
 	h.Sum(out[:0])
@@ -302,7 +302,7 @@ func readEmbedMap(node *packages.GraphNode, overlay map[string][]byte) (map[stri
 func computeStage12Key(tag string, srcDigest [32]byte, depHashes [][32]byte) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, tag)
-	writeLenStr(h, driverConfigRevision)
+	writeCompilerRevision(h)
 	h.Write(srcDigest[:])
 	writeU64(h, uint64(len(depHashes)))
 	for _, dh := range depHashes {
@@ -316,7 +316,7 @@ func computeStage12Key(tag string, srcDigest [32]byte, depHashes [][32]byte) [32
 func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, "llgo-plan-salt-v1")
-	writeLenStr(h, driverConfigRevision)
+	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
 	writeLenStr(h, spec.GOARCH)
@@ -329,7 +329,7 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, "llgo-codegen-cfg-v4")
-	writeLenStr(h, driverConfigRevision)
+	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
 	writeLenStr(h, spec.GOARCH)

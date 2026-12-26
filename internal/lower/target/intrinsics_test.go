@@ -346,3 +346,54 @@ func TestTryLowerRuntimeFrameAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestLowerLinuxSigreturnPtrIntrinsic(t *testing.T) {
+	cases := []struct {
+		goos   string
+		goarch string
+		wantOK bool
+	}{
+		{goos: "linux", goarch: "amd64", wantOK: true},
+		{goos: "linux", goarch: "arm64", wantOK: false},
+		{goos: "linux", goarch: "386", wantOK: false},
+		{goos: "darwin", goarch: "arm64", wantOK: false},
+		{goos: "windows", goarch: "amd64", wantOK: false},
+	}
+	for _, tc := range cases {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatalf("resolve %s/%s: %v", tc.goos, tc.goarch, err)
+		}
+		pkg, _, lirFn, b0, em, _, _ := buildRuntimeIntrinsicTestEmitter(t, spec)
+		uptrT := pkg.AddBasicType(goir.TypeUintptr)
+		sigT := pkg.AddFuncType(nil, []goir.TypeID{uptrT}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("runtime.testSigreturnCaller", sigT)
+		gb0 := fb.NewBlock()
+		sym := pkg.AddSymbol("runtime.linuxSigreturnPtr")
+		vals, m1 := gb0.AddCall(fb.InitMem(), sym, []goir.TypeID{uptrT})
+		callID := m1.ArgID(0)
+		gb0.Set(goir.Ret(vals[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		vCall := pkg.Func("runtime.testSigreturnCaller").Value(callID)
+		gotOK := em.TryLowerStdIntrinsic(vCall, "runtime.linuxSigreturnPtr")
+		if gotOK != tc.wantOK {
+			t.Fatalf("%s/%s: TryLowerStdIntrinsic(linuxSigreturnPtr) = %v, want %v", tc.goos, tc.goarch, gotOK, tc.wantOK)
+		}
+		if !tc.wantOK {
+			continue
+		}
+		blk := lirFn.Block(b0)
+		found := false
+		for i := range blk.NumValues() {
+			v := lirFn.Value(blk.ValueID(i))
+			if v.Op == lir.OpInlineAsm && strings.Contains(v.AuxSym, "leaq 1f(%rip), $0") && strings.Contains(v.AuxSym, "movq $$15, %rax") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s/%s: missing expected rt_sigreturn trampoline inline asm", tc.goos, tc.goarch)
+		}
+	}
+}
