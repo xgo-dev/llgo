@@ -416,6 +416,9 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 	e.out.WriteByte('(')
 	e.out.WriteString(strings.Join(callArgs, ", "))
 	e.out.WriteByte(')')
+	if v.Flags&FlagNoInline != 0 {
+		e.out.WriteString(" noinline")
+	}
 	if v.Flags&FlagNoUnwind != 0 {
 		e.out.WriteString(" nounwind")
 	}

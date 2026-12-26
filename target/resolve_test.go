@@ -434,3 +434,29 @@ func TestFindTargetsDirResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestFinalizeDerivesBDWGCBuildTag(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.GC != "precise" || slices.Contains(spec.BuildTags, "llgo_bdwgc") {
+		t.Fatalf("default native target GC=%q tags=%v, want precise without llgo_bdwgc", spec.GC, spec.BuildTags)
+	}
+	spec.GC = "bdwgc"
+	spec.Finalize()
+	if !slices.Contains(spec.BuildTags, "llgo_bdwgc") {
+		t.Fatalf("bdwgc target tags=%v missing llgo_bdwgc", spec.BuildTags)
+	}
+	// Finalize must not duplicate llgo_bdwgc on repeated calls.
+	spec.Finalize()
+	bdwCount := 0
+	for _, tag := range spec.BuildTags {
+		if tag == "llgo_bdwgc" {
+			bdwCount++
+		}
+	}
+	if bdwCount != 1 {
+		t.Fatalf("llgo_bdwgc duplicated in BuildTags: %v", spec.BuildTags)
+	}
+}

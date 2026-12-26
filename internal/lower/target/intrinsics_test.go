@@ -392,12 +392,18 @@ func TestLowerLinuxSigreturnPtrIntrinsic(t *testing.T) {
 		found := false
 		for i := range blk.NumValues() {
 			v := lirFn.Value(blk.ValueID(i))
-			if v.Op == lir.OpInlineAsm && strings.Contains(v.AuxSym, "leaq 1f(%rip), $0") && strings.Contains(v.AuxSym, "movq $$15, %rax") {
+			if v.Op == lir.OpInlineAsm &&
+				strings.Contains(v.AuxSym, "leaq 1f(%rip), $0") &&
+				strings.Contains(v.AuxSym, "movq $$15, %rax") &&
+				strings.Contains(v.AuxSym, "=r,~{rax},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}") {
+				if !v.HasFlag(lir.FlagSideEffect) {
+					t.Fatalf("%s/%s: rt_sigreturn inline asm missing FlagSideEffect", tc.goos, tc.goarch)
+				}
 				found = true
 			}
 		}
 		if !found {
-			t.Fatalf("%s/%s: missing expected rt_sigreturn trampoline inline asm", tc.goos, tc.goarch)
+			t.Fatalf("%s/%s: missing expected rt_sigreturn trampoline inline asm and clobbers", tc.goos, tc.goarch)
 		}
 	}
 }

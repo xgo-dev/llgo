@@ -13,3 +13,15 @@ func rtClearPanicTrace(ex unsafe.Pointer) { _ = ex }
 
 //go:nosplit
 func pclnScanRoots() {}
+
+//go:nosplit
+func rtPCLNSymName(pc uintptr) string {
+	_ = pc
+	return ""
+}
+
+//go:nosplit
+func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
+	_ = pc
+	return 0
+}

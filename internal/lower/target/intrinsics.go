@@ -483,10 +483,12 @@ func (e *Emitter) emitLinuxSigreturnPtr(v goir.Value) bool {
 	}
 	// PC-relative address of the prologue-free rt_sigreturn trampoline (nr 15).
 	// Local numeric labels stay safe across -fPIC, -fno-PIC, LTO, and -O0..-O3.
+	// Declare rax/rcx/r11/memory clobbers and FlagSideEffect conservatively so
+	// register allocation and memory passes never assume the asm block is pure.
 	tmpl := "leaq 1f(%rip), $0\n\tjmp 2f\n1:\n\tmovq $$15, %rax\n\tsyscall\n2:"
-	constraints := "=r,~{dirflag},~{fpsr},~{flags}"
+	constraints := "=r,~{rax},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"
 	asmID := e.LIRFn.AddValue(e.CurBlk, lir.OpInlineAsm, e.WordT, 1, tmpl+"\x00"+constraints)
-	e.LIRFn.Value(asmID).AddFlags(lir.FlagNoUnwind)
+	e.LIRFn.Value(asmID).AddFlags(lir.FlagSideEffect | lir.FlagNoUnwind)
 	e.Bind(v, asmID)
 	return true
 }

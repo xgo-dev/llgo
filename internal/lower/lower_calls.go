@@ -316,6 +316,32 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.bindSingleOrTuple(v, res)
 		return nil
 	}
+	if fl.pl.pkg.PkgPath() == "runtime" &&
+		(sym == "runtime.gcCallFinalizerSRetPtr" || sym == "runtime.gcCallFinalizerSRetIface") &&
+		v.NumArgs() == 3 {
+		fnVal := fl.getVal(v.ArgID(0))
+		sretBuf := fl.getVal(v.ArgID(1))
+		argVal := fl.getVal(v.ArgID(2))
+		argPhysT, err := fl.tl.lowerSSAType(v.Arg(2).TypeID())
+		if err != nil {
+			return err
+		}
+		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
+		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+		codePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
+		ls := loweredSig{
+			sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params: []lir.ParamSpec{
+					{TypeID: fl.tl.ptrT, Attr: lir.ParamSRet, ByValSize: MaxScalarAggregateBytes + 8},
+					{TypeID: argPhysT},
+				},
+			},
+			hasSRet:     true,
+			paramOffset: 1,
+		}
+		return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, []ssa.ValueID{sretBuf, argVal}, ls, ssa.NoValue, []ssa.ValueID{sretBuf}, true)
+	}
 	if sym == "crypto/internal/constanttime.boolToUint8" && v.NumArgs() == 1 {
 		b := fl.getVal(v.ArgID(0))
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i8T, 0, "", b)

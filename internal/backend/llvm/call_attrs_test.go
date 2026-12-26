@@ -585,3 +585,69 @@ func TestEmitOptNoneAndExtTLSGlobals(t *testing.T) {
 		}
 	}
 }
+
+func TestEmitNoTailCallsAndNoInlineCallFlag(t *testing.T) {
+	cgu := lir.NewCGU("framepreserve.cgu", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+
+	callee := cgu.AddFunc(lir.FuncSpec{
+		Sym:  "demo.Target",
+		Attr: lir.AttrNoInline | lir.AttrNoTailCalls,
+		Sig:  lir.FuncSig{},
+	})
+	cb := callee.AddBlock()
+	callee.SetBlock(cb, lir.BlockRet, nil, nil)
+
+	caller := cgu.AddFunc(lir.FuncSpec{
+		Sym:  "demo.PreserveCaller",
+		Attr: lir.AttrPreserveFP | lir.AttrNoTailCalls,
+		Sig:  lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+	})
+	b0 := caller.AddBlock()
+	b1 := caller.AddBlock()
+	bClean := caller.AddBlock()
+	fnPtr := caller.AddValue(b0, lir.OpParam, ptrT, 0, "")
+	cDirect := caller.AddValue(b0, lir.OpCall, voidT, 0, "demo.Target")
+	caller.Value(cDirect).AddFlags(lir.FlagNoInline)
+	cInd := caller.AddValue(b0, lir.OpCallIndirect, voidT, 0, "", fnPtr)
+	caller.Value(cInd).AddFlags(lir.FlagNoInline)
+	caller.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{cInd}, []ssa.BlockID{b1, bClean})
+
+	caller.SetBlock(b1, lir.BlockRet, nil, nil)
+
+	lp := caller.AddValue(bClean, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+	caller.Value(lp).AddFlags(lir.FlagCleanup)
+	_ = caller.AddValue(bClean, lir.OpResume, voidT, 0, "", lp)
+	caller.SetBlock(bClean, lir.BlockUnreachable, nil, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	host := hostTargetSpec()
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: host})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+	assertContainsAll(t, ir,
+		`"disable-tail-calls"="true"`,
+		`call void @"demo.Target"() noinline`,
+		`invoke void () %p0() noinline`,
+	)
+
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() != "" && (be.ClangMajorVersion() == 0 || be.ClangMajorVersion() >= 16) {
+		if _, err := be.CompileCGU(cgu, backend.Options{
+			Target:     host,
+			OptLevel:   backend.OptO2,
+			EmitObject: true,
+		}); err != nil {
+			t.Fatalf("clang rejected frame-preservation IR: %v\nIR:\n%s", err, ir)
+		}
+	}
+}

@@ -114,8 +114,16 @@ func TestDialerTypedNetworkMethods(t *testing.T) {
 			connection.Close()
 			t.Fatal("DialIP returned a connection for an invalid network")
 		}
+		if err == nil || (!strings.Contains(err.Error(), "unknown network") && !strings.Contains(err.Error(), "canceled") && !strings.Contains(err.Error(), "missing address")) {
+			t.Fatalf("DialIP error = %v, want an invalid-network, missing-address, or canceled error", err)
+		}
+		connection, err = new(net.Dialer).DialIP(ctx, "not-an-ip-network", netip.Addr{}, netip.MustParseAddr("127.0.0.1"))
+		if connection != nil {
+			connection.Close()
+			t.Fatal("DialIP returned a connection for an invalid network with remote address")
+		}
 		if err == nil || (!strings.Contains(err.Error(), "unknown network") && !strings.Contains(err.Error(), "canceled")) {
-			t.Fatalf("DialIP error = %v, want an invalid-network or canceled error", err)
+			t.Fatalf("DialIP(with raddr) error = %v, want an invalid-network or canceled error", err)
 		}
 	})
 }
