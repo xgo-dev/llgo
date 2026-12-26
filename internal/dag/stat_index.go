@@ -57,6 +57,7 @@ type StatIndex struct {
 	now        func() time.Time
 	statMeta   func(path string) (fileMeta, error)
 	entries    map[string]statEntry
+	gen        map[string]uint64
 	dirty      atomic.Bool
 }
 
@@ -80,24 +81,40 @@ func NewStatIndex(tickMargin time.Duration, now func() time.Time) *StatIndex {
 			return readFileMeta(info), nil
 		},
 		entries: make(map[string]statEntry),
+		gen:     make(map[string]uint64),
 	}
 }
 
-// Invalidate drops the cached stat entry for path.
+// Invalidate drops the cached stat entry for path and advances its generation
+// so any concurrent in-flight Digest cannot resurrect stale state.
 func (s *StatIndex) Invalidate(path string) {
 	if s == nil {
 		return
 	}
 	clean := filepath.Clean(path)
 	s.mu.Lock()
+	prev, existed := s.entries[clean]
 	delete(s.entries, clean)
+	s.gen[clean]++
 	s.mu.Unlock()
+	if existed && !prev.smudged && prev.meta.hasCtime {
+		s.dirty.Store(true)
+	}
 }
 
 // Digest returns the SHA-256 content digest of path and reports whether file
 // bytes were re-hashed (`rehashed == false` indicates a verified stat hit).
 func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err error) {
 	clean := filepath.Clean(path)
+
+	// Capture generation and prior entry before statMeta so any concurrent
+	// Invalidate or newer Digest commit blocks stale fast-path hits and stale
+	// write-back resurrection.
+	s.mu.Lock()
+	startGen := s.gen[clean]
+	prev, ok := s.entries[clean]
+	s.mu.Unlock()
+
 	meta, err := s.statMeta(clean)
 	if err != nil {
 		return [32]byte{}, false, err
@@ -116,12 +133,21 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 		return isRacyTS(m.ctimeNS, tNS) || isRacyTS(m.mtimeNS, tNS)
 	}
 
-	s.mu.Lock()
-	prev, ok := s.entries[clean]
-	s.mu.Unlock()
-
 	if ok && !prev.smudged && prev.meta == meta && !isRacy(meta, nowNS) {
-		return prev.digest, false, nil
+		s.mu.Lock()
+		stillValid := s.gen[clean] == startGen
+		if !stillValid {
+			startGen = s.gen[clean]
+			prev, ok = s.entries[clean]
+		}
+		s.mu.Unlock()
+		if stillValid {
+			return prev.digest, false, nil
+		}
+		meta, err = s.statMeta(clean)
+		if err != nil {
+			return [32]byte{}, false, err
+		}
 	}
 
 	sum, err := hashFileSHA256(clean)
@@ -136,17 +162,26 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 	recordNS := s.now().UnixNano()
 
 	coarseCtime := postMeta.hasCtime && postMeta.ctimeNS%int64(time.Second) == 0
-	settledSameContent := ok && prev.digest == sum && postMeta == meta && !isRacy(postMeta, recordNS)
+	settledSameContent := ok && prev.meta == postMeta && prev.digest == sum && postMeta == meta && !isRacy(postMeta, recordNS)
 	smudged := postMeta != meta || isRacy(postMeta, recordNS) || (coarseCtime && !settledSameContent)
 
+	markDirty := false
 	s.mu.Lock()
-	s.entries[clean] = statEntry{
-		meta:    postMeta,
-		digest:  sum,
-		smudged: smudged,
+	if s.gen[clean] == startGen {
+		curPrev, curOK := s.entries[clean]
+		wasSettled := curOK && !curPrev.smudged && curPrev.meta.hasCtime
+		s.entries[clean] = statEntry{
+			meta:    postMeta,
+			digest:  sum,
+			smudged: smudged,
+		}
+		s.gen[clean]++
+		if (!smudged && postMeta.hasCtime) || wasSettled {
+			markDirty = true
+		}
 	}
 	s.mu.Unlock()
-	if !smudged && postMeta.hasCtime {
+	if markDirty {
 		s.dirty.Store(true)
 	}
 	return sum, true, nil
@@ -209,7 +244,7 @@ func (s *StatIndex) LoadFile(path string) error {
 
 	s.mu.Lock()
 	for k, v := range loaded {
-		if _, exists := s.entries[k]; !exists {
+		if _, exists := s.entries[k]; !exists && s.gen[k] == 0 {
 			s.entries[k] = v
 		}
 	}
@@ -217,8 +252,8 @@ func (s *StatIndex) LoadFile(path string) error {
 	return nil
 }
 
-// SaveFile atomically persists settled stat entries to path when new entries
-// have been recorded since the last SaveFile call. Smudged or ctime-less
+// SaveFile atomically persists settled stat entries to path when settled
+// entries have changed since the last SaveFile call. Smudged or ctime-less
 // entries are never persisted.
 func (s *StatIndex) SaveFile(path string) error {
 	if s == nil || path == "" || !s.dirty.Swap(false) {
@@ -237,9 +272,6 @@ func (s *StatIndex) SaveFile(path string) error {
 		items = append(items, item{path: k, ent: v})
 	}
 	s.mu.Unlock()
-	if len(items) == 0 {
-		return nil
-	}
 	slices.SortFunc(items, func(a, b item) int {
 		if a.path < b.path {
 			return -1
@@ -271,7 +303,11 @@ func (s *StatIndex) SaveFile(path string) error {
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(it.ent.meta.size))
 		buf = append(buf, it.ent.digest[:]...)
 	}
-	return PublishFile(path, buf, cacheFilePerm)
+	if err := PublishFile(path, buf, cacheFilePerm); err != nil {
+		s.dirty.Store(true)
+		return err
+	}
+	return nil
 }
 
 func hashFileSHA256(path string) ([32]byte, error) {
