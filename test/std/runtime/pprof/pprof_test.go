@@ -432,6 +432,36 @@ func memProfileRate1Target(n int) []*[64]byte {
 	return out
 }
 
+//go:noinline
+func memProfileRate32KTarget(n int) []*[64]byte {
+	out := make([]*[64]byte, 0, 256)
+	for i := 0; i < n; i++ {
+		p := new([64]byte)
+		p[0] = byte(i)
+		if len(out) < cap(out) {
+			out = append(out, p)
+		} else {
+			out[i&255] = p
+		}
+	}
+	return out
+}
+
+//go:noinline
+func memProfileSmallRateTarget(n int) []*[1024]byte {
+	out := make([]*[1024]byte, 0, 64)
+	for i := 0; i < n; i++ {
+		p := new([1024]byte)
+		p[0] = byte(i)
+		if len(out) < cap(out) {
+			out = append(out, p)
+		} else {
+			out[i&63] = p
+		}
+	}
+	return out
+}
+
 func readMemProfileRecords(inuseZero bool) []runtime.MemProfileRecord {
 	var recs []runtime.MemProfileRecord
 	for {
@@ -443,14 +473,65 @@ func readMemProfileRecords(inuseZero bool) []runtime.MemProfileRecord {
 	}
 }
 
-func sum64BProfileCounts(recs []runtime.MemProfileRecord) (allocObjs, freeObjs int64) {
+func sumProfileCountsBySize(recs []runtime.MemProfileRecord, objSize int64) (allocObjs, freeObjs int64) {
 	for _, r := range recs {
-		if r.AllocObjects > 0 && r.AllocBytes/r.AllocObjects == 64 {
+		if r.AllocObjects > 0 && r.AllocBytes/r.AllocObjects == objSize {
 			allocObjs += r.AllocObjects
 			freeObjs += r.FreeObjects
 		}
 	}
 	return allocObjs, freeObjs
+}
+
+func checkLeafFrameForSymbol(t *testing.T, recs []runtime.MemProfileRecord, wantSubstr string) {
+	t.Helper()
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return
+	}
+	foundTarget := false
+	for _, r := range recs {
+		stk := r.Stack()
+		if len(stk) == 0 {
+			continue
+		}
+		frames := runtime.CallersFrames(stk)
+		firstFrame, _ := frames.Next()
+		for _, forbidden := range []string{
+			"runtime.gcAllocObjectSlow",
+			"runtime.gcMProfCharge",
+			"runtime.gcMProfSample",
+			"runtime.gcMProfBacktrace",
+		} {
+			if strings.Contains(firstFrame.Function, forbidden) {
+				t.Fatalf("recorded leaf frame leaked internal profiler/allocator frame %q", firstFrame.Function)
+			}
+		}
+		if strings.Contains(firstFrame.Function, wantSubstr) {
+			foundTarget = true
+			continue
+		}
+		// Allow one runtime allocator wrapper (e.g. runtime.makeslice/gcAlloc*)
+		// immediately below the user leaf frame.
+		if strings.HasPrefix(firstFrame.Function, "runtime.") {
+			frames2 := runtime.CallersFrames(stk)
+			for {
+				fr, more := frames2.Next()
+				if strings.HasPrefix(fr.Function, "runtime.") {
+					if !more {
+						break
+					}
+					continue
+				}
+				if strings.Contains(fr.Function, wantSubstr) {
+					foundTarget = true
+				}
+				break
+			}
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("no MemProfileRecord has %q as its user leaf frame", wantSubstr)
+	}
 }
 
 func TestMemProfileSamplingRates(t *testing.T) {
@@ -473,11 +554,11 @@ func TestMemProfileSamplingRates(t *testing.T) {
 	runtime.KeepAlive(rate0Warmup)
 	runtime.GC()
 	runtime.GC()
-	alloc0Before, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	alloc0Before, _ := sumProfileCountsBySize(readMemProfileRecords(true), 64)
 	keep0 := memProfileRate0Target(100000)
 	runtime.GC()
 	runtime.GC()
-	alloc0After, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	alloc0After, _ := sumProfileCountsBySize(readMemProfileRecords(true), 64)
 	runtime.KeepAlive(keep0)
 	if alloc0After != alloc0Before {
 		t.Fatalf("MemProfileRate=0 recorded 64B samples: before=%d after=%d", alloc0Before, alloc0After)
@@ -491,17 +572,19 @@ func TestMemProfileSamplingRates(t *testing.T) {
 	}
 
 	// 2. MemProfileRate == 512 KiB must capture Poisson samples (~128 for 64 MiB)
-	// and symbolize frames in the heap profile on Unix targets.
+	// and symbolize the user leaf frame in the heap profile on Unix targets.
 	runtime.MemProfileRate = 512 * 1024
 	runtime.GC()
-	allocBefore, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	allocBefore, _ := sumProfileCountsBySize(readMemProfileRecords(true), 64)
 	keep512 := memProfileRate512KTarget(1024 * 1024) // 64 MiB of 64B objects
 	runtime.GC()
-	allocAfter, _ := sum64BProfileCounts(readMemProfileRecords(true))
+	recs512 := readMemProfileRecords(true)
+	allocAfter, _ := sumProfileCountsBySize(recs512, 64)
 	samples64 := allocAfter - allocBefore
 	if samples64 < 40 || samples64 > 280 {
 		t.Fatalf("MemProfileRate=512KiB 64B sample count = %d, want in [40, 280] (expected ~128)", samples64)
 	}
+	checkLeafFrameForSymbol(t, recs512, "memProfileRate512KTarget")
 	var heapBuf bytes.Buffer
 	if err := pprof.Lookup("heap").WriteTo(&heapBuf, 1); err != nil {
 		t.Fatalf("pprof.Lookup(heap).WriteTo failed: %v", err)
@@ -513,14 +596,44 @@ func TestMemProfileSamplingRates(t *testing.T) {
 	}
 	runtime.KeepAlive(keep512)
 
-	// 3. MemProfileRate == 1 must track exact allocations/frees and snapshot via
-	// pprof.Lookup("heap").WriteTo without self-sampling livelock.
+	// 3. MemProfileRate == 32 KiB (lump TLAB charge = 8 KiB, comparable to rate)
+	// verifies overshoot carry-forward keeps sampling density unbiased (~512 for 16 MiB).
+	runtime.MemProfileRate = 32 * 1024
+	runtime.GC()
+	alloc32Before, _ := sumProfileCountsBySize(readMemProfileRecords(true), 64)
+	keep32 := memProfileRate32KTarget(256 * 1024) // 16 MiB of 64B objects
+	runtime.GC()
+	recs32 := readMemProfileRecords(true)
+	alloc32After, _ := sumProfileCountsBySize(recs32, 64)
+	if got := alloc32After - alloc32Before; got < 340 || got > 720 {
+		t.Fatalf("MemProfileRate=32KiB 64B sample count = %d, want in [340, 720] (expected ~512)", got)
+	}
+	checkLeafFrameForSymbol(t, recs32, "memProfileRate32KTarget")
+	runtime.KeepAlive(keep32)
+
+	// 4. Small rate <= elemSize (rate=512, 1 KiB objects): direct per-alloc
+	// mode must keep sampling density accurate (~4096*(1-e^-2) ~= 3542 for 4 MiB)
+	// without shrinking TLABs to a single element.
+	runtime.MemProfileRate = 512
+	runtime.GC()
+	allocSmallBefore, _ := sumProfileCountsBySize(readMemProfileRecords(true), 1024)
+	keepSmall := memProfileSmallRateTarget(4096) // 4 MiB of 1 KiB objects
+	runtime.GC()
+	allocSmallAfter, _ := sumProfileCountsBySize(readMemProfileRecords(true), 1024)
+	if got := allocSmallAfter - allocSmallBefore; got < 2600 || got > 4096 {
+		t.Fatalf("MemProfileRate=512 1KiB sample count = %d, want in [2600, 4096] (expected ~3542)", got)
+	}
+	runtime.KeepAlive(keepSmall)
+
+	// 5. MemProfileRate == 1 must track exact allocations/frees, record exact
+	// leaf frames, and snapshot via pprof.Lookup("heap").WriteTo without livelock.
 	runtime.MemProfileRate = 0
 	runtime.GC()
-	_, freeBefore := sum64BProfileCounts(readMemProfileRecords(true))
+	_, freeBefore := sumProfileCountsBySize(readMemProfileRecords(true), 64)
 	func() {
 		runtime.MemProfileRate = 1
 		objs := memProfileRate1Target(256)
+		checkLeafFrameForSymbol(t, readMemProfileRecords(true), "memProfileRate1Target")
 		var rate1Buf bytes.Buffer
 		if err := pprof.Lookup("heap").WriteTo(&rate1Buf, 1); err != nil {
 			runtime.MemProfileRate = 0
@@ -531,7 +644,7 @@ func TestMemProfileSamplingRates(t *testing.T) {
 	}()
 	runtime.GC()
 	runtime.GC()
-	_, freeAfter := sum64BProfileCounts(readMemProfileRecords(true))
+	_, freeAfter := sumProfileCountsBySize(readMemProfileRecords(true), 64)
 	if got := freeAfter - freeBefore; got < 256 {
 		t.Fatalf("MemProfileRate=1 freed 64B objects = %d, want >= 256", got)
 	}

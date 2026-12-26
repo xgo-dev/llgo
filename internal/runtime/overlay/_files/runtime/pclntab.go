@@ -101,9 +101,11 @@ func pclnScanRoots() {
 // targets to return the linked start/end bounds of the .llgo_pcln section.
 //
 //go:noinline
+//go:nosplit
 func rtPCLNStart() uintptr { return 0 }
 
 //go:noinline
+//go:nosplit
 func rtPCLNEnd() uintptr { return 0 }
 
 func rtPCLNSiftDown(s []pclnRawEntry, root, end int) {

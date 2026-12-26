@@ -7,201 +7,18 @@ import (
 	"unsafe"
 )
 
-// CPU profile sample ring buffer and memory allocation profiler (MemProfile +
-// runtime/pprof heap/allocs/CPU profiles).
+// Memory allocation profiler (MemProfile + runtime/pprof heap/allocs) and
+// goroutine profile helper.
 //
 // All memory-profiler globals are prefixed with `gcMProf` so the compiler's
 // isGCTrackedGlobal excludes gcMProfObjs from strong GC root scanning.
 
 const (
-	rtProfMaxStack = 32
-	rtProfDataCap  = 16384 // uint64 words in CPU sample ring buffer
-	rtProfTagsCap  = 2048  // tags/records cap per flush window
-
-	gcMProfMaxStack    = 32
-	gcMProfHashBuckets = 1024
+	gcMProfMaxStack      = 32
+	gcMProfHashBuckets   = 1024
+	gcMProfDirectMaxRate = 16384           // rates in [1, 16 KiB] charge per-alloc without shrinking TLABs
+	gcMProfMaxMean       = uint64(1) << 47 // 128 TiB overflow cap for fixed-point Exp(mean) sampling
 )
-
-// --- CPU Profiling Buffer ---
-
-var (
-	rtProfLock        rtMutex
-	rtProfBufBusy     uint32 // try-lock guard (1 while signal handler or reader touches ring)
-	rtProfInHandler   uint32 // active SIGPROF handler count
-	rtProfActive      uint32 // 1 while profiling is enabled
-	rtProfStopped     uint32 // 1 after SetCPUProfileRate(0) until EOF returned
-	rtProfHeaderSent  uint32 // 1 once period header {3, 0, hz} was emitted
-	rtProfSessionHz   uint32
-	rtProfWakeSeq     uint32
-	rtProfLostSamples uint32
-
-	rtProfDataBuf [rtProfDataCap]uint64
-	rtProfDataLen int
-	rtProfTagsBuf [rtProfTagsCap]unsafe.Pointer
-	rtProfTagsLen int
-
-	// Drain scratch buffers (owned exclusively by rtPprofReadProfile under rtProfLock).
-	rtProfDrainData [rtProfDataCap]uint64
-	rtProfDrainTags [rtProfTagsCap]unsafe.Pointer
-)
-
-// rtProfRecordSample is invoked from the async-signal-safe SIGPROF handler
-// (Color 0). It uses a non-blocking CAS try-lock so it can never deadlock
-// against a thread interrupted inside rtPprofReadProfile.
-//
-//go:nosplit
-func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
-	if pcs == nil || n <= 0 || rtAtomicLoadRelaxed32(&rtProfActive) == 0 {
-		return
-	}
-	if n > rtProfMaxStack {
-		n = rtProfMaxStack
-	}
-	if !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
-		rtAtomicXadd32(&rtProfLostSamples, 1)
-		return
-	}
-	need := 3 + n
-	if rtProfDataLen+need <= rtProfDataCap && rtProfTagsLen < rtProfTagsCap {
-		base := unsafe.Pointer(&rtProfDataBuf[0])
-		off := uintptr(rtProfDataLen)
-		*(*uint64)(unsafe.Add(base, off*8)) = uint64(need)
-		*(*uint64)(unsafe.Add(base, (off+1)*8)) = uint64(osNanotime())
-		*(*uint64)(unsafe.Add(base, (off+2)*8)) = 1
-		ptrSz := unsafe.Sizeof(uintptr(0))
-		for i := 0; i < n; i++ {
-			pc := *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), uintptr(i)*ptrSz))
-			*(*uint64)(unsafe.Add(base, (off+3+uintptr(i))*8)) = uint64(pc)
-		}
-		rtProfDataLen += need
-		*(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(rtProfTagsLen)*ptrSz)) = tag
-		rtProfTagsLen++
-	} else {
-		rtAtomicXadd32(&rtProfLostSamples, 1)
-	}
-	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
-}
-
-func rtSetCPUProfileRate(hz int) {
-	if hz < 0 {
-		hz = 0
-	}
-	if hz > 1000 {
-		hz = 1000
-	}
-	rtProfLock.lock()
-	if hz == 0 {
-		rtProfStopTimer()
-		rtAtomicStoreSeq32(&rtProfActive, 0)
-		for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
-			osYield()
-		}
-		rtCPUProfileRate = 0
-		rtAtomicStoreSeq32(&rtProfStopped, 1)
-		rtAtomicXadd32(&rtProfWakeSeq, 1)
-		osFutexWake(&rtProfWakeSeq, 1)
-		rtProfLock.unlock()
-		return
-	}
-
-	// Start a new profiling session.
-	rtProfStopTimer()
-	rtAtomicStoreSeq32(&rtProfActive, 0)
-	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
-		osYield()
-	}
-	for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
-		osYield()
-	}
-	rtProfDataLen = 0
-	rtProfTagsLen = 0
-	rtAtomicStore32(&rtProfLostSamples, 0)
-	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
-
-	rtCPUProfileRate = hz
-	rtAtomicStore32(&rtProfSessionHz, uint32(hz))
-	rtAtomicStore32(&rtProfHeaderSent, 0)
-	rtAtomicStoreSeq32(&rtProfStopped, 0)
-	rtAtomicStoreSeq32(&rtProfActive, 1)
-	rtProfStartTimer(hz)
-	rtProfLock.unlock()
-}
-
-func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
-	for {
-		rtProfLock.lock()
-		needHeader := rtAtomicLoad32(&rtProfHeaderSent) == 0
-		hz := uint64(rtAtomicLoad32(&rtProfSessionHz))
-		if hz == 0 {
-			hz = 100
-		}
-
-		// Snapshot buffered samples under the try-lock spin (bounded because
-		// SIGPROF handler executes in <1us and never blocks).
-		for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
-			osYield()
-		}
-		dLen := rtProfDataLen
-		tLen := rtProfTagsLen
-		if dLen > 0 {
-			memmove(unsafe.Pointer(&rtProfDrainData[0]), unsafe.Pointer(&rtProfDataBuf[0]), uintptr(dLen)*8)
-			rtProfDataLen = 0
-		}
-		if tLen > 0 {
-			memmove(unsafe.Pointer(&rtProfDrainTags[0]), unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(tLen)*unsafe.Sizeof(unsafe.Pointer(nil)))
-			rtProfTagsLen = 0
-		}
-		rtAtomicStoreSeq32(&rtProfBufBusy, 0)
-
-		stopped := rtAtomicLoadSeq32(&rtProfStopped) != 0
-		if needHeader {
-			rtAtomicStore32(&rtProfHeaderSent, 1)
-		}
-		rtProfLock.unlock()
-
-		if needHeader || dLen > 0 || stopped {
-			extraData := 0
-			extraTags := 0
-			if needHeader {
-				extraData = 3
-				extraTags = 1
-			}
-			totalData := extraData + dLen
-			totalTags := extraTags + tLen
-			var outData []uint64
-			var outTags []unsafe.Pointer
-			if totalData > 0 {
-				outData = make([]uint64, totalData)
-				outTags = make([]unsafe.Pointer, totalTags)
-				if needHeader {
-					outData[0] = 3
-					outData[1] = 0
-					outData[2] = hz
-					outTags[0] = nil
-				}
-				for i := 0; i < dLen; i++ {
-					outData[extraData+i] = rtProfDrainData[i]
-				}
-				for i := 0; i < tLen; i++ {
-					outTags[extraTags+i] = rtProfDrainTags[i]
-				}
-			}
-			return outData, outTags, stopped
-		}
-
-		// On Darwin, runtime/pprof.profileWriter already sleeps 100ms between
-		// calls. On single-M mode, never block the OS thread.
-		if GOOS == "darwin" || rtMultiM == 0 {
-			return nil, nil, false
-		}
-		seq := rtAtomicLoad32(&rtProfWakeSeq)
-		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtProfDataLen == 0 {
-			entersyscall()
-			osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
-			exitsyscall()
-		}
-	}
-}
 
 // --- Memory Allocation Profiling (MemProfile + pprof heap/allocs) ---
 
@@ -235,6 +52,12 @@ var (
 	gcMProfObjLen  uintptr
 	gcMProfObjCap  uintptr
 	gcMProfObjOSB  uintptr
+
+	// Linked Go executable text PC bounds derived once from .llgo_pcln
+	// (lock-free, zero allocations) to validate frame-pointer walk LRs.
+	gcMProfTextInit uint32
+	gcMProfTextLo   uintptr
+	gcMProfTextHi   uintptr
 )
 
 // gcMProfLog2Tab stores round(log2(1 + (i+0.5)/64) * 65536) for fast
@@ -250,9 +73,10 @@ var gcMProfLog2Tab = [64]uint16{
 	59827, 60609, 61384, 62152, 62915, 63671, 64421, 65166,
 }
 
-// rtFrameAddress returns the current function's hardware frame pointer.
-// Marked //go:noinline so Stage 3 Go-IR inlining preserves the call until
-// Stage 6 targetlower replaces it with llvm.frameaddress.p0(0).
+// rtFrameAddress returns the enclosing function's hardware frame pointer once
+// Stage 6 targetlower replaces the call site with llvm.frameaddress.p0(0).
+// Marked //go:noinline (and registered in rtcontract.HasStage6HardwareIntrinsic)
+// so Stage 4 Go-IR inlining preserves the call until Stage 6 lowering.
 //
 //go:noinline
 //go:nosplit
@@ -263,13 +87,20 @@ func gcMProfRate() int {
 	return MemProfileRate
 }
 
+// gcMProfDirect reports whether MemProfileRate is in the small-rate range
+// [1, gcMProfDirectMaxRate] where gcAllocObject routes through gcAllocObjectSlow
+// to charge each allocation directly on the existing TLAB without shrinking TLABs.
+// For MemProfileRate <= 0 or > gcMProfDirectMaxRate, returns false in one unsigned compare.
+//
 //go:nosplit
-func gcMProfSampleEvery() bool {
-	return MemProfileRate == 1
+func gcMProfDirect() bool {
+	return uint(MemProfileRate-1) < gcMProfDirectMaxRate
 }
 
-// gcMProfExpRand draws an integer sample from Exp(mean = rate) using mp's
-// thread-local xorshift64* PRNG with zero atomics and zero floating-point ops.
+// gcMProfExpRand draws an integer sample from Exp(mean = min(rate, gcMProfMaxMean))
+// using mp's thread-local xorshift64* PRNG with zero atomics and zero floating-point
+// ops. Means above gcMProfMaxMean (128 TiB) are capped to keep fixed-point products
+// strictly within int64/uint64 range.
 //
 //go:nosplit
 func gcMProfExpRand(mp *mState, rate int) int64 {
@@ -277,8 +108,8 @@ func gcMProfExpRand(mp *mState, rate int) int64 {
 		return 0
 	}
 	mean := uint64(rate)
-	if mean > 0x7000000 {
-		mean = 0x7000000
+	if mean > gcMProfMaxMean {
+		mean = gcMProfMaxMean
 	}
 	x := mp.randState
 	if x == 0 {
@@ -314,9 +145,13 @@ func gcMProfExpRand(mp *mState, rate int) int64 {
 	if base > frac {
 		negLog2 = base - frac
 	}
-	// 45426 = round(ln(2) * 65536).
+	// 45426 = round(ln(2) * 65536). step <= 22.18 * 65536 (< 2^21).
+	// Split multiply avoids uint64 overflow up to gcMProfMaxMean (128 TiB).
 	step := (negLog2 * 45426) >> 16
-	return int64((step*mean)>>16) + 1
+	hi := step >> 16
+	lo := step & 0xFFFF
+	val := hi*mean + ((lo * mean) >> 16)
+	return int64(val) + 1
 }
 
 //go:noinline
@@ -327,14 +162,17 @@ func gcMProfResetM(mp *mState, rate int) {
 }
 
 // gcMProfCharge performs lock-free, atomic-free per-M memory profile
-// accounting inline on TLAB refills and large allocations. When MemProfileRate
-// is 0, callers skip this function completely.
+// accounting and returns true when the current allocation should record a
+// sample. Returning before gcMProfSample keeps gcMProfCharge off the sampled
+// call stack regardless of inlining or tail-call optimization. When
+// carryOvershoot is true (lump TLAB refill charge), negative overshoot is
+// preserved in mp.mprofNextSample so gcMProfSample carries it into the next
+// exponential draw for unbiased sampling density.
 //
 //go:nosplit
-func gcMProfCharge(mp *mState, p unsafe.Pointer, reqSize, allocSize, charge uintptr, noscan bool, rate int) {
+func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bool {
 	if rate == 1 {
-		gcMProfSample(mp, p, reqSize, allocSize, noscan, 1)
-		return
+		return true
 	}
 	if mp.mprofRate != rate {
 		gcMProfResetM(mp, rate)
@@ -342,50 +180,149 @@ func gcMProfCharge(mp *mState, p unsafe.Pointer, reqSize, allocSize, charge uint
 	rem := mp.mprofNextSample - int64(charge)
 	if rem > 0 {
 		mp.mprofNextSample = rem
-		return
+		return false
 	}
-	gcMProfSample(mp, p, reqSize, allocSize, noscan, rate)
+	if carryOvershoot {
+		mp.mprofNextSample = rem
+	} else {
+		mp.mprofNextSample = 0
+	}
+	return true
 }
 
-// gcMProfBacktrace captures the allocation call stack starting at the caller of
-// gcAllocObjectSlow. Uses a lock-free frame-pointer walk (~20ns) on arm64/amd64
-// Unix targets (where all allocating functions preserve frame pointers) and
-// falls back to DWARF _Unwind_Backtrace elsewhere.
+// gcMProfTextBounds returns the linked Go executable text PC bounds [lo, hi)
+// scanned once from .llgo_pcln without locks or heap allocations.
 //
 //go:noinline
 //go:nosplit
-func gcMProfBacktrace(stk *uintptr, maxFrames int) int {
-	if (GOOS == "darwin" || GOOS == "linux") && (GOARCH == "arm64" || GOARCH == "amd64") {
-		if fp := rtFrameAddress(); fp != 0 {
-			const ptrSz = unsafe.Sizeof(uintptr(0))
-			stkBase := unsafe.Pointer(stk)
-			n := 0
-			skipped := 0
-			for fp != 0 && n < maxFrames && (fp&(ptrSz-1)) == 0 {
-				nextFP := *(*uintptr)(unsafe.Pointer(fp))
-				savedLR := *(*uintptr)(unsafe.Pointer(fp + ptrSz))
-				if savedLR == 0 {
-					break
+func gcMProfTextBounds() (lo, hi uintptr) {
+	if rtAtomicLoad32(&gcMProfTextInit) == 2 {
+		return gcMProfTextLo, gcMProfTextHi
+	}
+	if rtAtomicCas32(&gcMProfTextInit, 0, 1) {
+		start := rtPCLNStart()
+		end := rtPCLNEnd()
+		entSz := unsafe.Sizeof(pclnRawEntry{})
+		var minPC, maxPC uintptr
+		if start != 0 && end > start && end-start >= entSz {
+			n := (end - start) / entSz
+			for i := uintptr(0); i < n; i++ {
+				e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), i*entSz))
+				if e.fnAddr == 0 {
+					continue
 				}
-				// Skip gcMProfBacktrace's caller (gcMProfSample) and
-				// gcMProfSample's caller (gcAllocObjectSlow).
-				if skipped < 2 {
-					skipped++
-				} else {
-					*(*uintptr)(unsafe.Add(stkBase, uintptr(n)*ptrSz)) = savedLR
-					n++
+				endPC := e.fnAddr + uintptr(e.fnSize)
+				if e.fnSize == 0 {
+					endPC = e.fnAddr + 1
 				}
-				if nextFP <= fp || nextFP-fp >= (1<<20) {
-					break
+				if minPC == 0 || e.fnAddr < minPC {
+					minPC = e.fnAddr
 				}
-				fp = nextFP
-			}
-			if n > 0 {
-				return n
+				if endPC > maxPC {
+					maxPC = endPC
+				}
 			}
 		}
+		gcMProfTextLo = minPC
+		gcMProfTextHi = maxPC
+		rtAtomicStoreSeq32(&gcMProfTextInit, 2)
+		return minPC, maxPC
 	}
-	return ehBacktrace(4, stk, nil, maxFrames, 0)
+	for rtAtomicLoad32(&gcMProfTextInit) != 2 {
+		rtProcPause()
+	}
+	return gcMProfTextLo, gcMProfTextHi
+}
+
+// gcMProfBacktrace attempts a lock-free, stack-bounds-validated frame-pointer
+// walk (~20ns) on arm64/amd64 Unix targets starting at the caller of
+// gcAllocObjectSlow (skipping gcMProfSample and gcAllocObjectSlow). Returns 0
+// whenever stack bounds or Go text bounds are unavailable, inside C->Go
+// callbacks, or if any frame link fails validation, so gcMProfSample falls back
+// safely to DWARF ehBacktrace.
+//
+//go:noinline
+//go:nosplit
+func gcMProfBacktrace(mp *mState, stk *uintptr, maxFrames int) int {
+	if (GOOS != "darwin" && GOOS != "linux") || (GOARCH != "arm64" && GOARCH != "amd64") {
+		return 0
+	}
+	if mp != nil && mp.cbStack != nil && (*rtCBStack)(mp.cbStack).depth > 0 {
+		return 0
+	}
+	fp := rtFrameAddress()
+	if fp == 0 {
+		return 0
+	}
+	const ptrSz = unsafe.Sizeof(uintptr(0))
+	var stackLo, stackHi uintptr
+	if mp != nil && mp.stackHi != 0 {
+		stackLo = mp.stackLo
+		stackHi = mp.stackHi
+	} else {
+		stackLo, stackHi = osThreadStackBounds(fp)
+		if mp != nil && stackHi != 0 {
+			mp.stackLo = stackLo
+			mp.stackHi = stackHi
+		}
+	}
+	if stackLo == 0 || stackHi <= stackLo || fp < stackLo || fp+2*ptrSz > stackHi {
+		return 0
+	}
+	textLo, textHi := gcMProfTextBounds()
+	if textLo == 0 || textHi <= textLo {
+		return 0
+	}
+
+	stkBase := unsafe.Pointer(stk)
+	n := 0
+	skipped := 0
+	broken := false
+	for fp != 0 && n < maxFrames {
+		if (fp&(ptrSz-1)) != 0 || fp < stackLo || fp+2*ptrSz > stackHi {
+			broken = true
+			break
+		}
+		nextFP := *(*uintptr)(unsafe.Pointer(fp))
+		savedLR := *(*uintptr)(unsafe.Pointer(fp + ptrSz))
+		if savedLR == 0 {
+			if skipped < 2 {
+				broken = true
+			}
+			break
+		}
+		// Validate savedLR lies in linked Go text before recording or
+		// following nextFP past the frame. Reaching the OS thread root
+		// (dyld/libc/pthread) terminates cleanly once Go caller frames exist.
+		if savedLR <= textLo || savedLR > textHi {
+			if skipped < 2 || n == 0 {
+				broken = true
+			}
+			break
+		}
+		// Skip gcMProfBacktrace's caller (gcMProfSample) and gcMProfSample's
+		// caller (gcAllocObjectSlow). Neither call is in tail position.
+		if skipped < 2 {
+			skipped++
+		} else {
+			*(*uintptr)(unsafe.Add(stkBase, uintptr(n)*ptrSz)) = savedLR
+			n++
+		}
+		if nextFP == 0 {
+			break
+		}
+		if (nextFP&(ptrSz-1)) != 0 || nextFP <= fp || nextFP+2*ptrSz > stackHi || nextFP-fp >= (1<<20) {
+			if n < maxFrames {
+				broken = true
+			}
+			break
+		}
+		fp = nextFP
+	}
+	if !broken && n > 0 {
+		return n
+	}
+	return 0
 }
 
 //go:nosplit
@@ -506,7 +443,11 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, nos
 	if mp != nil {
 		mp.mprofRate = rate
 		if rate > 1 {
-			mp.mprofNextSample = gcMProfExpRand(mp, rate)
+			carry := mp.mprofNextSample
+			if carry > 0 {
+				carry = 0
+			}
+			mp.mprofNextSample = gcMProfExpRand(mp, rate) + carry
 		} else {
 			mp.mprofNextSample = 0
 		}
@@ -524,7 +465,11 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, nos
 		profSize = 16
 	}
 	var stk [gcMProfMaxStack]uintptr
-	n := gcMProfBacktrace(&stk[0], gcMProfMaxStack)
+	n := gcMProfBacktrace(mp, &stk[0], gcMProfMaxStack)
+	if n == 0 {
+		// Skip ehBacktrace (0), gcMProfSample (1), gcAllocObjectSlow (2).
+		n = ehBacktrace(3, &stk[0], nil, gcMProfMaxStack, 0)
+	}
 	if n > gcMProfMaxStack {
 		n = gcMProfMaxStack
 	}

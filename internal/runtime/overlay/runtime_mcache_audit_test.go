@@ -324,11 +324,11 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	} else {
 		forbidCharge := map[string]bool{
 			"rtAtomicXadd64": true, "rtAtomicStore64": true, "rtAtomicCas64": true,
-			"gcMProfLock": true, "ehBacktrace": true,
+			"gcMProfLock": true, "ehBacktrace": true, "gcMProfSample": true,
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && forbidCharge[id.Name] {
-				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free (found %s)", id.Name)
+				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free and off the sample stack (found %s)", id.Name)
 			}
 			return true
 		})
@@ -336,15 +336,36 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	if fn := mprofFuncs["gcMProfBacktrace"]; fn == nil {
 		t.Fatal("pprof_sampling.go missing gcMProfBacktrace")
 	} else {
-		foundFP := false
+		foundFP, foundBounds, foundText := false, false, false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == "rtFrameAddress" {
-				foundFP = true
+			if id, ok := n.(*ast.Ident); ok {
+				switch id.Name {
+				case "rtFrameAddress":
+					foundFP = true
+				case "osThreadStackBounds":
+					foundBounds = true
+				case "gcMProfTextBounds":
+					foundText = true
+				}
 			}
 			return true
 		})
-		if !foundFP {
-			t.Fatal("pprof_sampling.go:gcMProfBacktrace must use lock-free rtFrameAddress fast path")
+		if !foundFP || !foundBounds || !foundText {
+			t.Fatalf("pprof_sampling.go:gcMProfBacktrace must validate FP walk with rtFrameAddress, osThreadStackBounds, and gcMProfTextBounds (fp=%v bounds=%v text=%v)", foundFP, foundBounds, foundText)
+		}
+	}
+	if fn := mcacheFuncs["gcFlushTLABBin"]; fn == nil {
+		t.Fatal("gc_mcache.go missing gcFlushTLABBin")
+	} else {
+		foundCharged := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "tlabCharged" {
+				foundCharged = true
+			}
+			return true
+		})
+		if !foundCharged {
+			t.Fatal("gc_mcache.go:gcFlushTLABBin must gate mprofNextSample tail credit on tlabCharged")
 		}
 	}
 	if fn := mprofFuncs["rtPprofMemProfileInternal"]; fn == nil {
