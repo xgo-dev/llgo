@@ -330,7 +330,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := !build.EffectiveOmitDWARF(spec, cfg.Mode, false, cfg.DebugInfo, ldSpec)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v5")
+	writeLenStr(h, "llgo-codegen-cfg-v6")
 	writeLenStr(h, driverConfigRevision)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -343,7 +343,6 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
 	writeLenStr(h, cfg.LLVMPGO)
-	writeLenStr(h, string(cfg.PCLNLoad))
 	h.Write([]byte{
 		byte(cfg.OptLevel),
 		byte(cfg.Mode),

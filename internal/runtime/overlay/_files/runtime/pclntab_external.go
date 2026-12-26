@@ -8,6 +8,16 @@ import "unsafe"
 // In -pclntab=embedded and -pclntab=none builds, the LLVM backend folds
 // rtPCLNExternalEnabled() -> false and overrides rtLoadExternalPCLN() -> nil,
 // so the linker dead-strips this entire loader, SHA-256, and file I/O helpers.
+//
+// Security and trust model: the sidecar file is treated as untrusted local
+// input. Every header field, entry ordering, payload offset, and ULEB128
+// record is strictly bounds-checked before publishing. The binary build-ID
+// (Mach-O LC_UUID or ELF NT_GNU_BUILD_ID, with full-file SHA-256 fallback)
+// and trailer SHA-256 detect stale, mismatched, or corrupted sidecars rather
+// than providing cryptographic authenticity against a local writer who already
+// owns the executable. As defense-in-depth in shared directories, the loader
+// rejects non-regular files, world-writable sidecars, and sidecars whose owner
+// UID differs from the running executable's owner UID.
 
 const (
 	extPCLNVersion     uint32  = 1
@@ -15,6 +25,13 @@ const (
 	extPCLNEntrySize   uintptr = 24
 	extPCLNTrailerSize uintptr = 32
 	extPCLNMaxSize     int64   = 64 << 20
+
+	extPCLNFPShift      uint32 = 7
+	extPCLNFPMask       uint32 = 3 << extPCLNFPShift
+	extPCLNFPFileSHA256 uint32 = 0
+	extPCLNFPMachOUUID  uint32 = 1
+	extPCLNFPELFBuildID uint32 = 2
+	extPCLNWorldWrite   uint32 = 0o002
 )
 
 var rtPCLNAnchorMarker uint32 = 0x4c4c474f
@@ -166,6 +183,20 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 	if exeLen <= 0 || exeLen+9 >= len(pathBuf) {
 		return &rtPCLNTable{}
 	}
+
+	// Open the running executable first to record its owner UID and verify
+	// its pairing build ID without trusting unowned or world-writable sidecars.
+	pathBuf[exeLen] = 0
+	exeFD := rtExtOpenNonBlock(&pathBuf[0])
+	if exeFD < 0 {
+		return &rtPCLNTable{}
+	}
+	exeSize, _, exeUID, exeOK := rtExtFstatRegMeta(exeFD)
+	if !exeOK || exeSize <= 0 {
+		rtExtClose(exeFD)
+		return &rtPCLNTable{}
+	}
+
 	// Build "<exe>.pclntab\x00" in place.
 	const suffix = ".pclntab"
 	for i := 0; i < len(suffix); i++ {
@@ -175,11 +206,14 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	fd := rtExtOpenNonBlock(&pathBuf[0])
 	if fd < 0 {
+		rtExtClose(exeFD)
 		return &rtPCLNTable{}
 	}
-	size, ok := rtExtFstatRegSize(fd)
-	if !ok || size < int64(extPCLNHeaderSize+extPCLNTrailerSize) || size > extPCLNMaxSize {
+	size, sideMode, sideUID, ok := rtExtFstatRegMeta(fd)
+	if !ok || size < int64(extPCLNHeaderSize+extPCLNTrailerSize) || size > extPCLNMaxSize ||
+		sideMode&extPCLNWorldWrite != 0 || sideUID != exeUID {
 		rtExtClose(fd)
+		rtExtClose(exeFD)
 		return &rtPCLNTable{}
 	}
 	pageSz := uintptr(osPageSize())
@@ -190,10 +224,12 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 	buf := osAllocPages(allocSz)
 	if buf == nil {
 		rtExtClose(fd)
+		rtExtClose(exeFD)
 		return &rtPCLNTable{}
 	}
 	if !rtExtReadFull(fd, buf, uintptr(size)) {
 		rtExtClose(fd)
+		rtExtClose(exeFD)
 		osFreePages(buf, allocSz)
 		return &rtPCLNTable{}
 	}
@@ -201,7 +237,9 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	base := uintptr(buf)
 	fileLen := uintptr(size)
-	if !extVerifySidecarHeaderAndHash(base, fileLen, &pathBuf[0], exeLen) {
+	verified := extVerifySidecarHeaderAndHash(base, fileLen, exeFD)
+	rtExtClose(exeFD)
+	if !verified {
 		osFreePages(buf, allocSz)
 		return &rtPCLNTable{}
 	}
@@ -256,7 +294,7 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 	return &rtPCLNTable{entries: entries}
 }
 
-func extVerifySidecarHeaderAndHash(base, fileLen uintptr, pathBuf *byte, exeLen int) bool {
+func extVerifySidecarHeaderAndHash(base, fileLen uintptr, exeFD int32) bool {
 	if fileLen < extPCLNHeaderSize+extPCLNTrailerSize {
 		return false
 	}
@@ -274,9 +312,11 @@ func extVerifySidecarHeaderAndHash(base, fileLen uintptr, pathBuf *byte, exeLen 
 	if extReadU32LE(base+8) != extPCLNVersion {
 		return false
 	}
-	if extReadU32LE(base+12) != extPCLNExpectedFlags() {
+	flags := extReadU32LE(base + 12)
+	if flags&^extPCLNFPMask != extPCLNExpectedFlags() {
 		return false
 	}
+	fpKind := (flags & extPCLNFPMask) >> extPCLNFPShift
 	entryCount := uint64(extReadU32LE(base + 56))
 	payloadBytes := uint64(extReadU32LE(base + 60))
 	bodyLen := fileLen - extPCLNTrailerSize
@@ -287,7 +327,7 @@ func extVerifySidecarHeaderAndHash(base, fileLen uintptr, pathBuf *byte, exeLen 
 		return false
 	}
 
-	// Verify sidecar trailer SHA-256 checksum.
+	// Check sidecar trailer SHA-256 checksum for truncation or corruption.
 	var scHash rtSHA256
 	scHash.init()
 	scHash.writePtr(unsafe.Pointer(base), bodyLen)
@@ -298,33 +338,34 @@ func extVerifySidecarHeaderAndHash(base, fileLen uintptr, pathBuf *byte, exeLen 
 		}
 	}
 
-	// Verify running executable SHA-256 fingerprint.
-	*(*byte)(unsafe.Add(unsafe.Pointer(pathBuf), uintptr(exeLen))) = 0
-	exeFD := rtExtOpenNonBlock(pathBuf)
-	if exeFD < 0 {
-		return false
-	}
-	exeSize, ok := rtExtFstatRegSize(exeFD)
-	if !ok || exeSize <= 0 {
-		rtExtClose(exeFD)
-		return false
-	}
-	var exeHash rtSHA256
-	exeHash.init()
-	var chunk [8192]byte
-	for {
-		n := rtExtRead(exeFD, unsafe.Pointer(&chunk[0]), uintptr(len(chunk)))
-		if n < 0 {
-			rtExtClose(exeFD)
+	// Check binary pairing fingerprint to detect stale/mismatched sidecars.
+	// Preferred fast paths compare linker-emitted LC_UUID / NT_GNU_BUILD_ID
+	// in O(1) I/O without hashing the entire executable; full-file SHA-256 is
+	// kept only as a fallback when no build ID is present.
+	var gotExe [32]byte
+	switch fpKind {
+	case extPCLNFPMachOUUID, extPCLNFPELFBuildID:
+		if !rtExtReadBinaryBuildID(exeFD, fpKind, &gotExe) {
 			return false
 		}
-		if n == 0 {
-			break
+	case extPCLNFPFileSHA256:
+		var exeHash rtSHA256
+		exeHash.init()
+		var chunk [8192]byte
+		for {
+			n := rtExtRead(exeFD, unsafe.Pointer(&chunk[0]), uintptr(len(chunk)))
+			if n < 0 {
+				return false
+			}
+			if n == 0 {
+				break
+			}
+			exeHash.writePtr(unsafe.Pointer(&chunk[0]), uintptr(n))
 		}
-		exeHash.writePtr(unsafe.Pointer(&chunk[0]), uintptr(n))
+		gotExe = exeHash.sum()
+	default:
+		return false
 	}
-	rtExtClose(exeFD)
-	gotExe := exeHash.sum()
 	for i := 0; i < 32; i++ {
 		if gotExe[i] != *(*byte)(unsafe.Pointer(base + 16 + uintptr(i))) {
 			return false

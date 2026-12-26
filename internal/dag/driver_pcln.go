@@ -65,6 +65,54 @@ func putCachedObjectRef(dc *DiskCache, objKey [32]byte, payload, pclnUnit []byte
 	return ref, nil
 }
 
+// copyCachedObjectAlias copies a cached object (and its companion PCLN unit
+// when needPCLN is true) under preKey. Any read failure aborts the copy and
+// skips caching so a missing or unreadable PCLN unit can never poison preKey
+// with an empty unit.
+func copyCachedObjectAlias(dc *DiskCache, preKey [32]byte, ref ArtifactRef, needPCLN bool) bool {
+	if dc == nil || ref.Path == "" {
+		return false
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return false
+	}
+	var pRaw []byte
+	if needPCLN {
+		if ref.PCLNPath == "" {
+			return false
+		}
+		pRaw, err = os.ReadFile(ref.PCLNPath)
+		if err != nil {
+			return false
+		}
+	}
+	_, err = putCachedObjectRef(dc, preKey, raw, pRaw, needPCLN)
+	return err == nil
+}
+
+// ensureLinuxExternalBuildIDFlag guarantees Linux executables built with
+// -pclntab=external carry a deterministic NT_GNU_BUILD_ID note so runtime
+// pairing can verify the binary in O(1) I/O instead of hashing the full file,
+// while honoring any explicit --build-id flag set by the target or user.
+func ensureLinuxExternalBuildIDFlag(spec *target.Spec, mode build.PCLNMode, flags []string) []string {
+	if spec == nil || !spec.IsLinux() || mode != build.PCLNExternal {
+		return flags
+	}
+	hasBuildID := func(list []string) bool {
+		for _, f := range list {
+			if strings.Contains(f, "--build-id") {
+				return true
+			}
+		}
+		return false
+	}
+	if hasBuildID(spec.LDFlags) || hasBuildID(flags) {
+		return flags
+	}
+	return append(flags, "-Wl,--build-id=sha1")
+}
+
 func derivePCLNLinkConfig(baseDigest [32]byte, mode build.PCLNMode, load build.PCLNLoadPolicy) [32]byte {
 	if mode == build.PCLNEmbedded && load == build.PCLNLoadLazy {
 		return baseDigest
@@ -92,21 +140,30 @@ func externalSidecarPath(spec *target.Spec, outPath string) string {
 	return outPath + ".pclntab"
 }
 
-func collectExternalPCLNUnits(refs []ArtifactRef) ([][]byte, [][32]byte, error) {
-	units := make([][]byte, 0, len(refs))
+func collectExternalPCLNDigests(refs []ArtifactRef) [][32]byte {
 	digests := make([][32]byte, 0, len(refs))
+	for _, ref := range refs {
+		if ref.PCLNPath == "" {
+			continue
+		}
+		digests = append(digests, ref.PCLNDigest)
+	}
+	return digests
+}
+
+func readExternalPCLNUnits(refs []ArtifactRef) ([][]byte, error) {
+	units := make([][]byte, 0, len(refs))
 	for _, ref := range refs {
 		if ref.PCLNPath == "" {
 			continue
 		}
 		raw, err := os.ReadFile(ref.PCLNPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("dag: read cached PCLN unit %s: %w", ref.PCLNPath, err)
+			return nil, fmt.Errorf("dag: read cached PCLN unit %s: %w", ref.PCLNPath, err)
 		}
 		units = append(units, raw)
-		digests = append(digests, ref.PCLNDigest)
 	}
-	return units, digests, nil
+	return units, nil
 }
 
 func linkAndFinalizeArtifact(
@@ -119,11 +176,14 @@ func linkAndFinalizeArtifact(
 	linkPlan *linker.Plan,
 	linkKey [32]byte,
 	linkCacheable bool,
-	pclnUnits [][]byte,
+	pclnRefs []ArtifactRef,
 ) (relinked bool, artifactSize int64, err error) {
 	outPath := linkCfg.Output
 	sidecarPath := externalSidecarPath(spec, outPath)
 	isExternal := cfg.PCLNMode == build.PCLNExternal
+	if isExternal && linkCfg.LTOMode != linker.LTOOff {
+		return false, 0, fmt.Errorf("dag: external PCLN metadata is not supported with -lto=%s", linkCfg.LTOMode)
+	}
 
 	// L4 cache hit check.
 	if linkCacheable {
@@ -170,6 +230,11 @@ func linkAndFinalizeArtifact(
 			}
 		}
 		return true, linkRes.OutputSize, nil
+	}
+
+	pclnUnits, uerr := readExternalPCLNUnits(pclnRefs)
+	if uerr != nil {
+		return false, 0, uerr
 	}
 
 	linkedSyms, outSize, lerr := linkForExternalPCLN(ctx, spec, nativeTC, linkCfg, linkPlan)
@@ -285,12 +350,7 @@ func linkForExternalPCLN(
 		return syms, linkRes.OutputSize, nil
 
 	default:
-		// Hosted Wasm executable: emit valid sidecar paired with the final module.
-		linkRes, err := linker.LinkWithPlan(ctx, linkCfg, linkPlan)
-		if err != nil {
-			return nil, 0, err
-		}
-		return nil, linkRes.OutputSize, nil
+		return nil, 0, fmt.Errorf("dag: external PCLN metadata is not supported for target %s/%s", spec.GOOS, spec.GOARCH)
 	}
 }
 

@@ -3,7 +3,6 @@ package dag
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -361,15 +360,10 @@ func (d *Driver) buildReachableCodegenActions(
 								return ref, nil
 							}
 							if ref, hit := getCachedObjectRef(diskCache, cguKey, needPCLN); hit {
-								if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
-									var pRaw []byte
-									if needPCLN && ref.PCLNPath != "" {
-										pRaw, _ = os.ReadFile(ref.PCLNPath)
-									}
-									_, _ = putCachedObjectRef(diskCache, preKey, raw, pRaw, needPCLN)
+								if copyCachedObjectAlias(diskCache, preKey, ref, needPCLN) {
+									counters.cacheHitCnt.Add(1)
+									return ref, nil
 								}
-								counters.cacheHitCnt.Add(1)
-								return ref, nil
 							}
 							release, aerr := codegenSem.Acquire(tCtx, taskWeight)
 							if aerr != nil {

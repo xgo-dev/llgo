@@ -357,7 +357,7 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, false); err != nil {
+	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
 	}
 	effDbg := effectiveBuildDebugInfo(prepared.spec, cfg, prepared.ldSpec, false)
@@ -554,6 +554,8 @@ func (d *Driver) buildWithGraph(
 		ltoCacheDir = filepath.Join(diskCache.Dir(), "lto")
 	}
 
+	extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
+
 	linkCfg := linker.Config{
 		Target:        prepared.spec,
 		Tools:         nativeTC,
@@ -594,20 +596,14 @@ func (d *Driver) buildWithGraph(
 		}
 		inputDigests = append(inputDigests, ei.Digest)
 	}
-	var pclnUnits [][]byte
 	if cfg.PCLNMode == build.PCLNExternal {
-		var pDigests [][32]byte
-		pclnUnits, pDigests, err = collectExternalPCLNUnits(pclnRefs)
-		if err != nil {
-			return nil, metrics, err
-		}
-		inputDigests = append(inputDigests, pDigests...)
+		inputDigests = append(inputDigests, collectExternalPCLNDigests(pclnRefs)...)
 	}
 	linkCfgDigest := derivePCLNLinkConfig(linker.ConfigDigest(linkPlan), cfg.PCLNMode, cfg.PCLNLoad)
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
-		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnUnits,
+		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
 	)
 	if err != nil {
 		return nil, metrics, err
@@ -681,7 +677,7 @@ func (d *Driver) InspectPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
-	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, true); err != nil {
+	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
 		return nil, metrics, err
 	}
 

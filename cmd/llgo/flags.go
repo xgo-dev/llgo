@@ -173,7 +173,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N and -l=1 to disable optimization; ignores other gc-specific flags)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
 	fs.StringVar(&f.pclntab, "pclntab", "embedded", "PCLN metadata mode: embedded, external, or none")
-	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy, required, background, or none (non-default requires Wasm and -pclntab=external)")
+	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy (required, background, and none are not yet implemented)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
 	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear|bdwgc|arena)")
@@ -287,7 +287,7 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		spec.Scheduler = coroMode
 	}
 	spec.Finalize()
-	if err := build.ValidatePCLNConfig(spec, mode, pclnMode, pclnLoad, isIR); err != nil {
+	if err := build.ValidatePCLNConfig(spec, mode, pclnMode, pclnLoad, f.lto, isIR); err != nil {
 		return build.Config{}, err
 	}
 

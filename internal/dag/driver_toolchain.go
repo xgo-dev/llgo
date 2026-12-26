@@ -417,6 +417,9 @@ func effectiveRelocationModel(spec *target.Spec, mode build.BuildMode) string {
 	return ""
 }
 
+// makeBackendOptions builds backend codegen options. External PCLN extraction
+// requires EmitObject (non-LTO); invalid LTO + external PCLN combinations are
+// rejected upfront by build.ValidatePCLNConfig.
 func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
 	targetSpec := spec
 	if spec != nil {

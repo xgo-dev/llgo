@@ -68,20 +68,21 @@ func TestValidatePCLNConfig(t *testing.T) {
 		mode BuildMode
 		pcln PCLNMode
 		load PCLNLoadPolicy
+		lto  string
 		isIR bool
 	}{
-		{"default_embedded_darwin", darwinArm64, ModeExe, PCLNEmbedded, PCLNLoadLazy, false},
-		{"none_embedded_target", embedded, ModeExe, PCLNNone, PCLNLoadLazy, false},
-		{"external_darwin_arm64", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, false},
-		{"external_linux_amd64", linuxAmd64, ModeExe, PCLNExternal, PCLNLoadLazy, false},
-		{"external_wasi_required", wasi, ModeExe, PCLNExternal, PCLNLoadRequired, false},
-		{"external_js_background", jsWasm, ModeExe, PCLNExternal, PCLNLoadBackground, false},
-		{"external_wasi_none_load", wasi, ModeExe, PCLNExternal, PCLNLoadNone, false},
-		{"ir_embedded", darwinArm64, ModeExe, PCLNEmbedded, PCLNLoadLazy, true},
-		{"ir_none", darwinArm64, ModeExe, PCLNNone, PCLNLoadLazy, true},
+		{"default_embedded_darwin", darwinArm64, ModeExe, PCLNEmbedded, PCLNLoadLazy, "", false},
+		{"embedded_thin_lto", darwinArm64, ModeExe, PCLNEmbedded, PCLNLoadLazy, "thin", false},
+		{"none_embedded_target", embedded, ModeExe, PCLNNone, PCLNLoadLazy, "", false},
+		{"none_full_lto", linuxAmd64, ModeExe, PCLNNone, PCLNLoadLazy, "full", false},
+		{"external_darwin_arm64", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, "", false},
+		{"external_darwin_lto_off", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, "off", false},
+		{"external_linux_amd64", linuxAmd64, ModeExe, PCLNExternal, PCLNLoadLazy, "", false},
+		{"ir_embedded", darwinArm64, ModeExe, PCLNEmbedded, PCLNLoadLazy, "", true},
+		{"ir_none", darwinArm64, ModeExe, PCLNNone, PCLNLoadLazy, "", true},
 	}
 	for _, tc := range validCases {
-		if err := ValidatePCLNConfig(tc.spec, tc.mode, tc.pcln, tc.load, tc.isIR); err != nil {
+		if err := ValidatePCLNConfig(tc.spec, tc.mode, tc.pcln, tc.load, tc.lto, tc.isIR); err != nil {
 			t.Errorf("%s: unexpected error: %v", tc.name, err)
 		}
 	}
@@ -92,23 +93,31 @@ func TestValidatePCLNConfig(t *testing.T) {
 		mode    BuildMode
 		pcln    PCLNMode
 		load    PCLNLoadPolicy
+		lto     string
 		isIR    bool
 		wantErr string
 	}{
-		{"invalid_mode", darwinArm64, ModeExe, PCLNMode(99), PCLNLoadLazy, false, "invalid PCLN mode"},
-		{"invalid_load", darwinArm64, ModeExe, PCLNExternal, PCLNLoadPolicy("fast"), false, "invalid PCLN loading policy"},
-		{"load_on_native", darwinArm64, ModeExe, PCLNExternal, PCLNLoadRequired, false, "hosted Wasm"},
-		{"load_on_embedded_mode", wasi, ModeExe, PCLNEmbedded, PCLNLoadBackground, false, "-pclntab=external"},
-		{"external_in_ir", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, true, "IR mode"},
-		{"external_c_archive", darwinArm64, ModeCArchive, PCLNExternal, PCLNLoadLazy, false, "c-archive"},
-		{"external_c_shared", darwinArm64, ModeCShared, PCLNExternal, PCLNLoadLazy, false, "c-shared"},
-		{"external_windows", winAmd64, ModeExe, PCLNExternal, PCLNLoadLazy, false, "GOOS=windows"},
-		{"external_linux_386", linux386, ModeExe, PCLNExternal, PCLNLoadLazy, false, "GOARCH=386"},
-		{"external_named_native", namedNative, ModeExe, PCLNExternal, PCLNLoadLazy, false, "custom-board"},
-		{"external_baremetal", embedded, ModeExe, PCLNExternal, PCLNLoadLazy, false, "cortex-m4"},
+		{"invalid_mode", darwinArm64, ModeExe, PCLNMode(99), PCLNLoadLazy, "", false, "invalid PCLN mode"},
+		{"invalid_load", darwinArm64, ModeExe, PCLNExternal, PCLNLoadPolicy("fast"), "", false, "invalid PCLN loading policy"},
+		{"load_required_unsupported", darwinArm64, ModeExe, PCLNExternal, PCLNLoadRequired, "", false, "not yet supported"},
+		{"load_wasi_required_unsupported", wasi, ModeExe, PCLNExternal, PCLNLoadRequired, "", false, "not yet supported"},
+		{"load_js_background_unsupported", jsWasm, ModeExe, PCLNExternal, PCLNLoadBackground, "", false, "not yet supported"},
+		{"load_wasi_none_unsupported", wasi, ModeExe, PCLNExternal, PCLNLoadNone, "", false, "not yet supported"},
+		{"load_on_embedded_mode", wasi, ModeExe, PCLNEmbedded, PCLNLoadBackground, "", false, "-pclntab=external"},
+		{"external_in_ir", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, "", true, "IR mode"},
+		{"external_c_archive", darwinArm64, ModeCArchive, PCLNExternal, PCLNLoadLazy, "", false, "c-archive"},
+		{"external_c_shared", darwinArm64, ModeCShared, PCLNExternal, PCLNLoadLazy, "", false, "c-shared"},
+		{"external_lto_thin", darwinArm64, ModeExe, PCLNExternal, PCLNLoadLazy, "thin", false, "-lto=thin"},
+		{"external_lto_full", linuxAmd64, ModeExe, PCLNExternal, PCLNLoadLazy, "full", false, "-lto=full"},
+		{"external_wasi", wasi, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "Wasm target GOOS=wasip1"},
+		{"external_js_wasm", jsWasm, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "Wasm target GOOS=js"},
+		{"external_windows", winAmd64, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "GOOS=windows"},
+		{"external_linux_386", linux386, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "GOARCH=386"},
+		{"external_named_native", namedNative, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "custom-board"},
+		{"external_baremetal", embedded, ModeExe, PCLNExternal, PCLNLoadLazy, "", false, "cortex-m4"},
 	}
 	for _, tc := range invalidCases {
-		err := ValidatePCLNConfig(tc.spec, tc.mode, tc.pcln, tc.load, tc.isIR)
+		err := ValidatePCLNConfig(tc.spec, tc.mode, tc.pcln, tc.load, tc.lto, tc.isIR)
 		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%s: err = %v, want substring %q", tc.name, err, tc.wantErr)
 		}

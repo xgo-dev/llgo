@@ -6,9 +6,11 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -128,6 +130,105 @@ func TestPayloadUnitAndExternalContainerRoundTrip(t *testing.T) {
 	diskBytes, err := os.ReadFile(sidecarPath)
 	if err != nil || !bytes.Equal(diskBytes, sidecar) {
 		t.Fatalf("atomic WriteExternalPCLN round-trip failed: err=%v", err)
+	}
+}
+
+func TestDecodeUnitRejectsOversizedCount(t *testing.T) {
+	for _, count := range []uint32{0xFFFFFFFF, 1000, 2} {
+		raw := make([]byte, 12+24)
+		copy(raw[:8], unitMagic[:])
+		binary.LittleEndian.PutUint32(raw[8:12], count)
+		_, err := DecodeUnit(raw)
+		if err == nil || !strings.Contains(err.Error(), "exceeds remaining") {
+			t.Fatalf("DecodeUnit(count=%#x) err = %v, want bounds error", count, err)
+		}
+	}
+}
+
+func TestBinaryBuildIDFingerprints(t *testing.T) {
+	le := binary.LittleEndian
+
+	// Synthetic 64-bit Mach-O with LC_UUID.
+	wantUUID := [16]byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01}
+	machoBin := make([]byte, 32+24)
+	le.PutUint32(machoBin[0:4], 0xfeedfacf)
+	le.PutUint32(machoBin[16:20], 1)  // ncmds
+	le.PutUint32(machoBin[20:24], 24) // sizeofcmds
+	le.PutUint32(machoBin[32:36], 0x1b)
+	le.PutUint32(machoBin[36:40], 24)
+	copy(machoBin[40:56], wantUUID[:])
+
+	gotUUID, ok := ExtractMachOUUID(machoBin)
+	if !ok || gotUUID != wantUUID {
+		t.Fatalf("ExtractMachOUUID = (%x, %v), want (%x, true)", gotUUID, ok, wantUUID)
+	}
+	machoPath := filepath.Join(t.TempDir(), "app_macho")
+	if err := os.WriteFile(machoPath, machoBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fp, fpKind, err := ReadBinaryFingerprint(machoPath)
+	if err != nil || fpKind != ExternalFPMachOUUID || !bytes.Equal(fp[:16], wantUUID[:]) {
+		t.Fatalf("ReadBinaryFingerprint(macho) = (%x, %d, %v)", fp, fpKind, err)
+	}
+	scMacho, err := BuildExternalPCLN(machoPath, nil, nil, ExternalOptions{GOOS: "darwin", GOARCH: "arm64", PtrSize: 8})
+	if err != nil {
+		t.Fatalf("BuildExternalPCLN(macho): %v", err)
+	}
+	hdrM, _, _, err := ParseAndVerifyExternalPCLN(scMacho, machoBin)
+	if err != nil || ExternalFingerprintKind(hdrM.Flags) != ExternalFPMachOUUID {
+		t.Fatalf("ParseAndVerifyExternalPCLN(macho) = (%+v, %v)", hdrM, err)
+	}
+	otherMacho := bytes.Clone(machoBin)
+	otherMacho[40] ^= 0xff
+	if _, _, _, err := ParseAndVerifyExternalPCLN(scMacho, otherMacho); err == nil {
+		t.Fatal("expected Mach-O LC_UUID mismatch to fail verification")
+	}
+
+	// Synthetic 64-bit ELF with PT_NOTE containing NT_GNU_BUILD_ID.
+	wantID := []byte{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	noteOff := uint64(64 + 56)
+	noteSize := uint64(16 + len(wantID))
+	elfBin := make([]byte, noteOff+noteSize)
+	copy(elfBin[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	elfBin[4] = 2 // ELFCLASS64
+	elfBin[5] = 1 // ELFDATA2LSB
+	le.PutUint64(elfBin[32:40], 64)
+	le.PutUint16(elfBin[54:56], 56)
+	le.PutUint16(elfBin[56:58], 1)
+	le.PutUint32(elfBin[64:68], 4) // PT_NOTE
+	le.PutUint64(elfBin[72:80], noteOff)
+	le.PutUint64(elfBin[96:104], noteSize)
+	le.PutUint64(elfBin[112:120], 4)
+	le.PutUint32(elfBin[noteOff:noteOff+4], 4)
+	le.PutUint32(elfBin[noteOff+4:noteOff+8], uint32(len(wantID)))
+	le.PutUint32(elfBin[noteOff+8:noteOff+12], 3) // NT_GNU_BUILD_ID
+	copy(elfBin[noteOff+12:noteOff+16], []byte("GNU\x00"))
+	copy(elfBin[noteOff+16:], wantID)
+
+	gotID, ok := ExtractELFBuildID(elfBin)
+	if !ok || !bytes.Equal(gotID, wantID) {
+		t.Fatalf("ExtractELFBuildID = (%x, %v), want (%x, true)", gotID, ok, wantID)
+	}
+	elfPath := filepath.Join(t.TempDir(), "app_elf")
+	if err := os.WriteFile(elfPath, elfBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpE, fpKindE, err := ReadBinaryFingerprint(elfPath)
+	if err != nil || fpKindE != ExternalFPELFBuildID || fpE != HashELFBuildID(wantID) {
+		t.Fatalf("ReadBinaryFingerprint(elf) = (%x, %d, %v)", fpE, fpKindE, err)
+	}
+	scELF, err := BuildExternalPCLN(elfPath, nil, nil, ExternalOptions{GOOS: "linux", GOARCH: "amd64", PtrSize: 8})
+	if err != nil {
+		t.Fatalf("BuildExternalPCLN(elf): %v", err)
+	}
+	hdrE, _, _, err := ParseAndVerifyExternalPCLN(scELF, elfBin)
+	if err != nil || ExternalFingerprintKind(hdrE.Flags) != ExternalFPELFBuildID {
+		t.Fatalf("ParseAndVerifyExternalPCLN(elf) = (%+v, %v)", hdrE, err)
+	}
+	otherELF := bytes.Clone(elfBin)
+	otherELF[noteOff+16] ^= 0xff
+	if _, _, _, err := ParseAndVerifyExternalPCLN(scELF, otherELF); err == nil {
+		t.Fatal("expected ELF NT_GNU_BUILD_ID mismatch to fail verification")
 	}
 }
 

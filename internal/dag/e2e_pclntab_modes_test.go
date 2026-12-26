@@ -63,7 +63,7 @@ func hasDWARFDebugInfo(t *testing.T, binPath, wantFunc string) bool {
 	if runtime.GOOS == "darwin" {
 		dsymutil, err := exec.LookPath("dsymutil")
 		if err != nil {
-			t.Fatalf("dsymutil not found: %v", err)
+			t.Skipf("dsymutil not found; skipping DWARF verification: %v", err)
 		}
 		dsymPath := binPath + ".dSYM"
 		_ = os.RemoveAll(dsymPath)
@@ -367,6 +367,13 @@ func main() {
 		if hdr.AnchorPC == 0 || len(entries) < 5 {
 			t.Fatalf("unexpected external sidecar header=%+v entries=%d", hdr, len(entries))
 		}
+		wantFPKind := objpcln.ExternalFPELFBuildID
+		if spec.GOOS == "darwin" {
+			wantFPKind = objpcln.ExternalFPMachOUUID
+		}
+		if gotKind := objpcln.ExternalFingerprintKind(hdr.Flags); gotKind != wantFPKind {
+			t.Fatalf("external sidecar fingerprint kind = %d, want %d (O(1) build ID)", gotKind, wantFPKind)
+		}
 
 		// 4a. Present valid sidecar: exact file:line, inline expansion, init(), and panic stack!
 		if got := runWithDeadline(t, bin); got != wantFullSym {
@@ -390,7 +397,18 @@ func main() {
 			t.Fatalf("warm-restored external output = %q, want %q", got, wantFullSym)
 		}
 
-		// 4c. Corrupt sidecar -> clean soft-fail without crash!
+		// 4c. World-writable sidecar -> rejected cleanly (soft-fail without crash)!
+		if err := os.Chmod(sidecar, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+			t.Fatalf("world-writable sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+		}
+		if err := os.Chmod(sidecar, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4d. Corrupt sidecar -> clean soft-fail without crash!
 		corrupt := bytes.Clone(scBytes)
 		corrupt[len(corrupt)-1] ^= 0xff
 		if err := os.WriteFile(sidecar, corrupt, 0o644); err != nil {

@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -287,9 +286,10 @@ func ReadLinkedSymbolsFromELF(binPath string) (map[string]LinkedSymbol, error) {
 
 // ExternalOptions supplies target metadata stamped into an external .pclntab header.
 type ExternalOptions struct {
-	GOOS    string
-	GOARCH  string
-	PtrSize int
+	GOOS            string
+	GOARCH          string
+	PtrSize         int
+	FingerprintKind uint32
 }
 
 func lookupLinkedSymbol(syms map[string]LinkedSymbol, asmSym, origSym string) (LinkedSymbol, bool) {
@@ -315,19 +315,22 @@ func lookupLinkedSymbol(syms map[string]LinkedSymbol, asmSym, origSym string) (L
 	return LinkedSymbol{}, false
 }
 
-// BuildExternalPCLN assembles the self-verifying external <output>.pclntab
-// container by joining per-CGU encoded PCLN units against linkedSyms and
-// stamping the final on-disk executable's SHA-256 fingerprint and trailer hash.
+// BuildExternalPCLN assembles the external <output>.pclntab sidecar by
+// joining per-CGU encoded PCLN units against linkedSyms and recording a
+// binary pairing identifier (Mach-O LC_UUID or ELF NT_GNU_BUILD_ID when
+// present, falling back to executable SHA-256) plus a trailer SHA-256 checksum
+// for staleness and corruption detection.
 func BuildExternalPCLN(binPath string, linkedSyms map[string]LinkedSymbol, units [][]byte, opts ExternalOptions) ([]byte, error) {
-	fp, err := sha256File(binPath)
+	fp, fpKind, err := ReadBinaryFingerprint(binPath)
 	if err != nil {
 		return nil, fmt.Errorf("objpcln: fingerprint binary %s: %w", binPath, err)
 	}
+	opts.FingerprintKind = fpKind
 	return BuildExternalPCLNWithFingerprint(fp, linkedSyms, units, opts)
 }
 
 // BuildExternalPCLNWithFingerprint builds the external .pclntab binary image
-// using a precomputed SHA-256 binary fingerprint.
+// using a caller-supplied binary pairing fingerprint.
 func BuildExternalPCLNWithFingerprint(fingerprint [32]byte, linkedSyms map[string]LinkedSymbol, units [][]byte, opts ExternalOptions) ([]byte, error) {
 	var anchorPC uint64
 	if ls, ok := lookupLinkedSymbol(linkedSyms, "_"+AnchorSymbol, AnchorSymbol); ok {
@@ -412,7 +415,7 @@ func BuildExternalPCLNWithFingerprint(fingerprint [32]byte, linkedSyms map[strin
 	var hdr ExternalHeader
 	copy(hdr.Magic[:], ExternalMagic)
 	hdr.Version = ExternalVersion
-	hdr.Flags = EncodeExternalFlags(opts.GOOS, opts.GOARCH, opts.PtrSize)
+	hdr.Flags = EncodeExternalFlagsWithFP(opts.GOOS, opts.GOARCH, opts.PtrSize, opts.FingerprintKind)
 	hdr.Fingerprint = fingerprint
 	hdr.AnchorPC = anchorPC
 	hdr.EntryCount = uint32(len(entries))
@@ -470,9 +473,12 @@ func WriteExternalPCLN(sidecarPath string, sidecarData []byte) error {
 	return nil
 }
 
-// ParseAndVerifyExternalPCLN parses and fully verifies an external .pclntab
-// image (magic, version, file bounds, trailer SHA-256, optional binary SHA-256
-// when binData is non-nil, sorted entries, and every payload's ULEB128 framing).
+// ParseAndVerifyExternalPCLN parses and validates an external .pclntab
+// image (magic, version, file bounds, trailer SHA-256, optional binary pairing
+// fingerprint when binData is non-nil, sorted entries, and every payload's
+// ULEB128 framing). Note that the sidecar is untrusted local input: these
+// checks detect corruption and stale sidecars rather than cryptographic
+// authenticity against a local writer who owns the executable.
 func ParseAndVerifyExternalPCLN(sidecarData, binData []byte) (*ExternalHeader, []ExternalEntry, []byte, error) {
 	if len(sidecarData) < ExternalHeaderSize+ExternalTrailerSize || len(sidecarData) > ExternalMaxSize {
 		return nil, nil, nil, fmt.Errorf("objpcln: invalid external pclntab size %d", len(sidecarData))
@@ -494,9 +500,13 @@ func ParseAndVerifyExternalPCLN(sidecarData, binData []byte) (*ExternalHeader, [
 	if hdr.Version != ExternalVersion {
 		return nil, nil, nil, fmt.Errorf("objpcln: unsupported version %d", hdr.Version)
 	}
+	fpKind := ExternalFingerprintKind(hdr.Flags)
+	if fpKind > ExternalFPELFBuildID {
+		return nil, nil, nil, fmt.Errorf("objpcln: unsupported fingerprint kind %d", fpKind)
+	}
 	if binData != nil {
-		binFP := sha256.Sum256(binData)
-		if binFP != hdr.Fingerprint {
+		binFP, ok := computeBinaryFingerprintBytes(binData, fpKind)
+		if !ok || binFP != hdr.Fingerprint {
 			return nil, nil, nil, errors.New("objpcln: binary fingerprint mismatch (stale sidecar)")
 		}
 	}
@@ -534,19 +544,4 @@ func ParseAndVerifyExternalPCLN(sidecarData, binData []byte) (*ExternalHeader, [
 		}
 	}
 	return &hdr, entries, payloads, nil
-}
-
-func sha256File(path string) ([32]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return [32]byte{}, err
-	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum, nil
 }

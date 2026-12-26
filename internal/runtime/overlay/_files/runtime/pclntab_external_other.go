@@ -21,7 +21,12 @@ func rtExtRead(fd int32, buf unsafe.Pointer, n uintptr) int {
 
 func rtExtClose(fd int32) { _ = fd }
 
-func rtExtFstatRegSize(fd int32) (int64, bool) {
+func rtExtFstatRegMeta(fd int32) (int64, uint32, uint32, bool) {
 	_ = fd
-	return 0, false
+	return 0, 0, 0, false
+}
+
+func rtExtReadBinaryBuildID(fd int32, fpKind uint32, out *[32]byte) bool {
+	_, _, _ = fd, fpKind, out
+	return false
 }

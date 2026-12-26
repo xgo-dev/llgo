@@ -56,18 +56,126 @@ func rtExtClose(fd int32) {
 	_ = darwinExtClose(fd)
 }
 
-// rtExtFstatRegSize verifies fd refers to a regular file and returns its byte
-// size. macOS 64-bit struct stat is 144 bytes with st_mode (uint16) at offset 4
-// and st_size (int64) at offset 96 on both arm64 and amd64 ($INODE64).
-func rtExtFstatRegSize(fd int32) (int64, bool) {
+// rtExtFstatRegMeta verifies fd refers to a regular file and returns its byte
+// size, permission mode, and owner UID. macOS 64-bit struct stat is 144 bytes
+// with st_mode (uint16) at offset 4, st_uid (uint32) at offset 16, and st_size
+// (int64) at offset 96 on both arm64 and amd64 ($INODE64).
+func rtExtFstatRegMeta(fd int32) (int64, uint32, uint32, bool) {
 	var st [144]byte
 	if darwinExtFstat(fd, unsafe.Pointer(&st[0])) != 0 {
-		return 0, false
+		return 0, 0, 0, false
 	}
 	mode := *(*uint16)(unsafe.Pointer(&st[4]))
 	if mode&darwinExtSIFMT != darwinExtSIFREG {
-		return 0, false
+		return 0, 0, 0, false
 	}
+	uid := *(*uint32)(unsafe.Pointer(&st[16]))
 	sz := *(*int64)(unsafe.Pointer(&st[96]))
-	return sz, true
+	return sz, uint32(mode), uid, true
+}
+
+const (
+	darwinMachOMagic64 uint32 = 0xfeedfacf
+	darwinMachOLCUUID  uint32 = 0x1b
+)
+
+type darwinExtReader struct {
+	fd  int32
+	pos uintptr
+	end uintptr
+	buf [4096]byte
+}
+
+func (r *darwinExtReader) read(dst unsafe.Pointer, n uintptr) bool {
+	var copied uintptr
+	for copied < n {
+		if r.pos == r.end {
+			got := rtExtRead(r.fd, unsafe.Pointer(&r.buf[0]), uintptr(len(r.buf)))
+			if got <= 0 {
+				return false
+			}
+			r.pos = 0
+			r.end = uintptr(got)
+		}
+		avail := r.end - r.pos
+		take := n - copied
+		if take > avail {
+			take = avail
+		}
+		memmove(unsafe.Add(dst, copied), unsafe.Pointer(&r.buf[r.pos]), take)
+		r.pos += take
+		copied += take
+	}
+	return true
+}
+
+func (r *darwinExtReader) skip(n uintptr) bool {
+	for n > 0 {
+		if r.pos == r.end {
+			got := rtExtRead(r.fd, unsafe.Pointer(&r.buf[0]), uintptr(len(r.buf)))
+			if got <= 0 {
+				return false
+			}
+			r.pos = 0
+			r.end = uintptr(got)
+		}
+		avail := r.end - r.pos
+		take := n
+		if take > avail {
+			take = avail
+		}
+		r.pos += take
+		n -= take
+	}
+	return true
+}
+
+// rtExtReadBinaryBuildID reads the 16-byte Mach-O LC_UUID from the executable
+// header and load commands (typically a single 4 KiB read, zero full-file hash).
+func rtExtReadBinaryBuildID(fd int32, fpKind uint32, out *[32]byte) bool {
+	if fpKind != extPCLNFPMachOUUID {
+		return false
+	}
+	var r darwinExtReader
+	r.fd = fd
+	var hdr [32]byte
+	if !r.read(unsafe.Pointer(&hdr[0]), 32) {
+		return false
+	}
+	hBase := uintptr(unsafe.Pointer(&hdr[0]))
+	if extReadU32LE(hBase+0) != darwinMachOMagic64 {
+		return false
+	}
+	ncmds := extReadU32LE(hBase + 16)
+	sizeofcmds := extReadU32LE(hBase + 20)
+	if ncmds == 0 || ncmds > 4096 || sizeofcmds < 24 || sizeofcmds > 1<<20 {
+		return false
+	}
+	var consumed uint32
+	for i := uint32(0); i < ncmds && consumed+8 <= sizeofcmds; i++ {
+		var lc [8]byte
+		if !r.read(unsafe.Pointer(&lc[0]), 8) {
+			return false
+		}
+		lBase := uintptr(unsafe.Pointer(&lc[0]))
+		cmd := extReadU32LE(lBase + 0)
+		cmdsize := extReadU32LE(lBase + 4)
+		if cmdsize < 8 || cmdsize > sizeofcmds-consumed {
+			return false
+		}
+		consumed += cmdsize
+		if cmd == darwinMachOLCUUID && cmdsize == 24 {
+			if !r.read(unsafe.Pointer(&out[0]), 16) {
+				return false
+			}
+			for j := 16; j < 32; j++ {
+				out[j] = 0
+			}
+			return true
+		}
+		if !r.skip(uintptr(cmdsize - 8)) {
+			return false
+		}
+	}
+	return false
 }

@@ -115,18 +115,20 @@ func buildModeString(mode BuildMode) string {
 	}
 }
 
-// ValidatePCLNConfig checks whether pclnMode and loadPolicy are valid for the
-// selected target, build mode, and output kind (isIR is true for `llgo ir`).
-func ValidatePCLNConfig(spec *target.Spec, mode BuildMode, pclnMode PCLNMode, loadPolicy PCLNLoadPolicy, isIR bool) error {
+// ValidatePCLNConfig checks whether pclnMode, loadPolicy, and lto are valid
+// for the selected target, build mode, and output kind (isIR is true for
+// `llgo ir`).
+func ValidatePCLNConfig(spec *target.Spec, mode BuildMode, pclnMode PCLNMode, loadPolicy PCLNLoadPolicy, lto string, isIR bool) error {
 	if !pclnMode.Valid() {
 		return fmt.Errorf("build: invalid PCLN mode %d", uint8(pclnMode))
 	}
 	switch loadPolicy {
 	case PCLNLoadLazy:
 	case PCLNLoadRequired, PCLNLoadBackground, PCLNLoadNone:
-		if pclnMode != PCLNExternal || spec == nil || !spec.IsWasm() {
-			return fmt.Errorf("build: -pclntab-load=%s requires -pclntab=external on a hosted Wasm target", loadPolicy)
+		if pclnMode != PCLNExternal {
+			return fmt.Errorf("build: -pclntab-load=%s requires -pclntab=external", loadPolicy)
 		}
+		return fmt.Errorf("build: -pclntab-load=%s is not yet supported (only lazy is currently implemented)", loadPolicy)
 	default:
 		return fmt.Errorf("build: invalid PCLN loading policy %q", loadPolicy)
 	}
@@ -139,14 +141,16 @@ func ValidatePCLNConfig(spec *target.Spec, mode BuildMode, pclnMode PCLNMode, lo
 	if mode != ModeExe {
 		return fmt.Errorf("build: external PCLN metadata is not supported for -buildmode=%s", buildModeString(mode))
 	}
+	switch ltoMode := strings.ToLower(strings.TrimSpace(lto)); ltoMode {
+	case "", "off":
+	default:
+		return fmt.Errorf("build: external PCLN metadata is not supported with -lto=%s", ltoMode)
+	}
 	if spec == nil {
 		return fmt.Errorf("build: external PCLN metadata requires a resolved target")
 	}
 	if spec.IsWasm() {
-		if spec.GOOS == "wasip1" || spec.GOOS == "js" {
-			return nil
-		}
-		return fmt.Errorf("build: external PCLN metadata is not supported for GOOS=%s", spec.GOOS)
+		return fmt.Errorf("build: external PCLN metadata is not yet supported for Wasm target GOOS=%s", spec.GOOS)
 	}
 	if spec.IsBareMetal() || spec.IsEmbedded() || isNamedTarget(spec) {
 		return fmt.Errorf("build: external PCLN metadata is not supported for target %q", spec.Name)

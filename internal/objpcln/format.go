@@ -488,17 +488,23 @@ func DecodeUnit(raw []byte) ([]UnitFunc, error) {
 	le := binary.LittleEndian
 	count := le.Uint32(raw[8:12])
 	p := 12
+	// Each serialized UnitFunc consumes at least 6 uint32 fields (24 bytes):
+	// asmSym len, origSym len, goName len, fnSize, flags, payload len.
+	const minUnitFuncBytes = 24
+	if uint64(count) > uint64(len(raw)-p)/minUnitFuncBytes {
+		return nil, fmt.Errorf("objpcln: unit function count %d exceeds remaining %d bytes", count, len(raw)-p)
+	}
 	readBytes := func() ([]byte, error) {
 		if p+4 > len(raw) {
 			return nil, errors.New("objpcln: truncated unit length")
 		}
-		n := int(le.Uint32(raw[p : p+4]))
+		n := uint64(le.Uint32(raw[p : p+4]))
 		p += 4
-		if n < 0 || p+n > len(raw) {
+		if n > uint64(len(raw)-p) {
 			return nil, errors.New("objpcln: truncated unit data")
 		}
-		out := raw[p : p+n]
-		p += n
+		out := raw[p : p+int(n)]
+		p += int(n)
 		return out, nil
 	}
 	readU32 := func() (uint32, error) {
@@ -571,11 +577,27 @@ const (
 	ExternalArchAMD64   uint32 = 1
 	ExternalArchARM64   uint32 = 2
 	ExternalArchWasm    uint32 = 3
+
+	// Fingerprint kind bits (bits 7..8 of ExternalHeader.Flags):
+	//   0 = SHA-256 of the full executable file (fallback when no build ID exists)
+	//   1 = Mach-O LC_UUID (16-byte UUID in Fingerprint[0:16], zero-padded)
+	//   2 = ELF NT_GNU_BUILD_ID (SHA-256("GNU_BUILD_ID\x00" || id) in Fingerprint)
+	ExternalFPShift      uint32 = 7
+	ExternalFPMask       uint32 = 3 << ExternalFPShift
+	ExternalFPFileSHA256 uint32 = 0
+	ExternalFPMachOUUID  uint32 = 1
+	ExternalFPELFBuildID uint32 = 2
 )
 
 // EncodeExternalFlags packs pointer width, GOOS, and GOARCH into the 32-bit
-// ExternalHeader.Flags field.
+// ExternalHeader.Flags field with ExternalFPFileSHA256.
 func EncodeExternalFlags(goos, goarch string, ptrSize int) uint32 {
+	return EncodeExternalFlagsWithFP(goos, goarch, ptrSize, ExternalFPFileSHA256)
+}
+
+// EncodeExternalFlagsWithFP packs pointer width, GOOS, GOARCH, and the binary
+// fingerprint kind into the 32-bit ExternalHeader.Flags field.
+func EncodeExternalFlagsWithFP(goos, goarch string, ptrSize int, fpKind uint32) uint32 {
 	var f uint32
 	if ptrSize == 8 {
 		f |= ExternalFlag64Bit
@@ -598,7 +620,12 @@ func EncodeExternalFlags(goos, goarch string, ptrSize int) uint32 {
 	case "wasm", "wasm32", "wasm64":
 		archID = ExternalArchWasm
 	}
-	return f | (osID << 1) | (archID << 4)
+	return f | (osID << 1) | (archID << 4) | ((fpKind << ExternalFPShift) & ExternalFPMask)
+}
+
+// ExternalFingerprintKind extracts the fingerprint kind from ExternalHeader.Flags.
+func ExternalFingerprintKind(flags uint32) uint32 {
+	return (flags & ExternalFPMask) >> ExternalFPShift
 }
 
 // ExternalHeader is the 64-byte little-endian header of an external .pclntab file.
