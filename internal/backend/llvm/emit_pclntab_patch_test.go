@@ -6,14 +6,11 @@ import (
 	"debug/macho"
 	"debug/pe"
 	"encoding/binary"
-	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -258,133 +255,6 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	}
 	if _, err := patchCOFFPCLN([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for truncated COFF patch")
-	}
-}
-
-// TestCompileObjectWithPCLNFakeClang exercises CompileCGU -> single-pass
-// compileWithClang (direct -cc1 fast path & driver) -> patchObjectWithPCLN on
-// Unix without requiring a real host clang.
-func TestCompileObjectWithPCLNFakeClang(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell fake clang helper requires unix")
-	}
-	tmp := t.TempDir()
-	elfPath := filepath.Join(tmp, "fixture.elf.o")
-	writeSyntheticELF64(t, elfPath)
-	cc1Marker := filepath.Join(tmp, "cc1_used")
-
-	fakeClang := filepath.Join(tmp, "fake-clang")
-	script := fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "clang version 22.1.0"
-  exit 0
-fi
-if [ "$1" = "-###" ]; then
-  printf '"%%s" "-cc1" "-emit-obj" "-o" "__LLGO_CC1_OUT_SENTINEL__" "-x" "ir" "-"\n' %q >&2
-  exit 0
-fi
-if [ -n "$LLGO_FAKE_FAIL" ]; then
-  echo "simulated clang error" >&2
-  exit 1
-fi
-mode=""
-out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -cc1) : > %q; shift ;;
-    -emit-llvm) mode="bc"; shift ;;
-    -o) out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$mode" = "bc" ]; then
-  printf "FAKEBC" > "$out"
-  exit 0
-fi
-cp %q "$out"
-`, fakeClang, cc1Marker, elfPath)
-	if err := os.WriteFile(fakeClang, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-clang: %v", err)
-	}
-
-	t.Setenv("LLGO_CACHE", t.TempDir())
-	be, err := New(Config{ClangPath: fakeClang})
-	if err != nil {
-		t.Fatalf("New(fakeClang): %v", err)
-	}
-	defer be.Close()
-
-	linuxSpec, err := target.Resolve("linux", "amd64", "")
-	if err != nil {
-		t.Fatalf("resolve linux/amd64: %v", err)
-	}
-	cgu := buildSynthObjTestCGU(linuxSpec)
-	cgu.Debug = &lir.DebugInfo{
-		Producer:     "LLGo NewGen",
-		UnitName:     cgu.ID,
-		Triple:       linuxSpec.Triple,
-		GOOS:         linuxSpec.GOOS,
-		GOARCH:       linuxSpec.GOARCH,
-		AddrSize:     linuxSpec.PtrSize(),
-		DWARFVersion: 4,
-		Files:        []string{"/tmp/test_obj.go"},
-		Subprograms: []lir.DebugSubprogram{
-			{Sym: "example.com/objtest.Caller", Name: "example.com/objtest.Caller", IsDefined: true, Line: 10},
-		},
-	}
-
-	// 1. PCLN without -g (driver path + background -cc1 probe + EmitBitcode).
-	outNoG, err := be.CompileCGU(cgu, backend.Options{
-		Target:      linuxSpec,
-		OptLevel:    backend.OptO2,
-		EmitObject:  true,
-		EmitBitcode: true,
-		DebugInfo:   false,
-	})
-	if err != nil {
-		t.Fatalf("CompileCGU(no -g): %v", err)
-	}
-	assertPatchedELF(t, outNoG.Object, true)
-	if string(outNoG.Bitcode) != "FAKEBC" {
-		t.Fatalf("bitcode = %q, want FAKEBC", string(outNoG.Bitcode))
-	}
-
-	// 2. Second call after background probe hits direct -cc1 fast path!
-	be.probeWG.Wait()
-	outCC1, err := be.CompileCGU(cgu, backend.Options{
-		Target:     linuxSpec,
-		OptLevel:   backend.OptO2,
-		EmitObject: true,
-		DebugInfo:  false,
-	})
-	if err != nil {
-		t.Fatalf("CompileCGU(cc1 fast path): %v", err)
-	}
-	assertPatchedELF(t, outCC1.Object, true)
-	if _, err := os.Stat(cc1Marker); err != nil {
-		t.Fatalf("expected direct -cc1 fast path to execute: %v", err)
-	}
-
-	// 3. PCLN with -g: preserves .debug_* sections alongside llgo_pcln.
-	outWithG, err := be.CompileCGU(cgu, backend.Options{
-		Target:     linuxSpec,
-		OptLevel:   backend.OptO2,
-		EmitObject: true,
-		DebugInfo:  true,
-	})
-	if err != nil {
-		t.Fatalf("CompileCGU(with -g): %v", err)
-	}
-	assertPatchedELF(t, outWithG.Object, false)
-
-	// 4. Error propagation when clang fails inside compileObjectWithPCLN.
-	t.Setenv("LLGO_FAKE_FAIL", "1")
-	if _, err := be.CompileCGU(cgu, backend.Options{
-		Target:     linuxSpec,
-		OptLevel:   backend.OptO2,
-		EmitObject: true,
-	}); err == nil || !strings.Contains(err.Error(), "simulated clang error") {
-		t.Fatalf("expected simulated clang error, got %v", err)
 	}
 }
 

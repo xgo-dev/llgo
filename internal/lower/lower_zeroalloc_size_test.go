@@ -1,10 +1,14 @@
 package lower_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -440,5 +444,242 @@ func TestLowerTransientResumeRetSlotDisqualifiedGuards(t *testing.T) {
 	}
 	if ranges < 3 {
 		t.Fatalf("expected all 3 disqualified $resume retSlots in ShadowFrame.Ranges, got %d", ranges)
+	}
+}
+
+func TestNoUnwindOmitsUWTableAndBacktracePreservesIt(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Proven non-panicking leaf gets nounwind without uwtable; panicking func keeps uwtable.
+	pkg := goir.NewPackage("example.com/nounwind", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	fbLeaf := pkg.NewFuncBuilder("example.com/nounwind.PureAdd", pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false))
+	b0 := fbLeaf.NewBlock()
+	b0.Set(goir.Ret(b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, fbLeaf.Param(0), b0.AddConstInt(i64T, 1).ID()).ID()))
+	pkg.AddFunc(fbLeaf)
+
+	ptrI64 := pkg.AddPointerType(i64T)
+	fbPan := pkg.NewFuncBuilder("example.com/nounwind.MayTrap", pkg.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64T}, directive.CallConvGo, false))
+	pb0 := fbPan.NewBlock()
+	chk := pb0.AddOp(goir.OpNilCheck, pkg.MemType(), fbPan.InitMem(), 0, 0, 0, fbPan.Param(0))
+	pb0.Set(goir.Ret(pb0.AddOp(goir.OpLoad, i64T, chk.ID(), 0, 0, 0, fbPan.Param(0)).ID()))
+	pkg.AddFunc(fbPan)
+	pkg.SetSummary(goir.ComputeSummary(pkg))
+	pkg.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{EntryID: "example.com/nounwind"})
+	cgu, err := lower.Run(pkg, facts, lower.Options{Target: spec})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if !cgu.Func("example.com/nounwind.PureAdd").Spec.HasAttr(lir.AttrNoUnwind) || cgu.Func("example.com/nounwind.MayTrap").Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatal("unexpected AttrNoUnwind on PureAdd/MayTrap")
+	}
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+	attrGroups, fnGroup := map[string]string{}, map[string]string{}
+	for _, line := range strings.Split(ir, "\n") {
+		if strings.HasPrefix(line, "attributes #") {
+			if eq := strings.Index(line, " = "); eq > 0 {
+				attrGroups[line[len("attributes "):eq]] = line[eq+3:]
+			}
+		}
+		if strings.HasPrefix(line, "define ") {
+			for _, sym := range []string{"example.com/nounwind.PureAdd", "example.com/nounwind.MayTrap"} {
+				if strings.Contains(line, `"`+sym+`"`) {
+					if idx := strings.LastIndex(line, " #"); idx >= 0 {
+						rest := line[idx+1:]
+						if sp := strings.IndexByte(rest, ' '); sp > 0 {
+							fnGroup[sym] = rest[:sp]
+						}
+					}
+				}
+			}
+		}
+	}
+	if a := attrGroups[fnGroup["example.com/nounwind.PureAdd"]]; !strings.Contains(a, "nounwind") || strings.Contains(a, "uwtable") {
+		t.Fatalf("PureAdd attrs = %q, want nounwind without uwtable", a)
+	}
+	if a := attrGroups[fnGroup["example.com/nounwind.MayTrap"]]; !strings.Contains(a, "uwtable") || strings.Contains(a, "nounwind") {
+		t.Fatalf("MayTrap attrs = %q, want uwtable without nounwind", a)
+	}
+
+	// 2. _Unwind_Backtrace caller keeps MayPanic=true and omits AttrNoUnwind.
+	rtPkg := goir.NewPackage("runtime", 8, 8)
+	ptrT, i32T := rtPkg.AddBasicType(goir.TypeUnsafePtr), rtPkg.AddBasicType(goir.TypeInt32)
+	btSig := rtPkg.AddFuncType([]goir.TypeID{ptrT, ptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+	fb := rtPkg.NewFuncBuilder("runtime.ehBacktrace", btSig)
+	res, _ := fb.NewBlock().AddMemOp(goir.OpForeignCall, fb.InitMem(), 0, rtPkg.InternSymbol("_Unwind_Backtrace"), 0, []goir.TypeID{i32T}, fb.Param(0), fb.Param(1))
+	res[0].Arg(0).AddFlags(goir.FlagNonBlock)
+	fb.Block(0).Set(goir.Ret(res[0].ID()))
+	rtPkg.AddFunc(fb)
+	cfb := rtPkg.NewFuncBuilder("runtime.Callers", btSig)
+	cres, _ := cfb.NewBlock().AddCall(cfb.InitMem(), rtPkg.InternSymbol("runtime.ehBacktrace"), []goir.TypeID{i32T}, cfb.Param(0), cfb.Param(1))
+	cfb.Block(0).Set(goir.Ret(cres[0].ID()))
+	rtPkg.AddFunc(cfb)
+	rtPkg.SetSummary(goir.ComputeSummary(rtPkg))
+	rtPkg.Freeze()
+
+	rtFacts := ipa.Analyze([]*goir.RawSummary{rtPkg.Summary()}, ipa.PlanOptions{})
+	if !rtFacts.Func("runtime.ehBacktrace").MayPanic() || !rtFacts.Func("runtime.Callers").MayPanic() {
+		t.Fatal("ehBacktrace and Callers must remain MayPanic=true")
+	}
+	rtCGU, err := lower.Run(rtPkg, rtFacts, lower.Options{Target: spec})
+	if err != nil {
+		t.Fatalf("lower.Run runtime: %v", err)
+	}
+	for _, sym := range []string{"runtime.ehBacktrace", "runtime.Callers"} {
+		if fn := rtCGU.Func(sym); fn == nil || fn.Spec.HasAttr(lir.AttrNoUnwind) {
+			t.Fatalf("%s must not carry AttrNoUnwind", sym)
+		}
+	}
+}
+
+func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
+	pkg := goir.NewPackage("text/template", 8, 8)
+	i64T, i32T := pkg.AddBasicType(goir.TypeInt64), pkg.AddBasicType(goir.TypeInt32)
+	strT, uptrT := pkg.AddBasicType(goir.TypeString), pkg.AddBasicType(goir.TypeUnsafePtr)
+	helperSig := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	pkg.NewFunc("text/template.step", helperSig)
+	symStep := pkg.AddSymbol("text/template.step")
+
+	// Hot stdlib loop: no AttrMinSize/AttrOptSize/AttrCold.
+	fbHot := pkg.NewFuncBuilder("(*text/template.state).walk", helperSig)
+	hb0, hbLoop, hbExit := fbHot.NewBlock(), fbHot.NewBlock(), fbHot.NewBlock()
+	hb0.Set(goir.Plain(hbLoop.BlockID()))
+	mPhi := hbLoop.AddPhi(pkg.MemType(), fbHot.InitMem())
+	r1, m1 := hbLoop.AddCall(mPhi.ID(), symStep, []goir.TypeID{i64T}, fbHot.Param(0))
+	r2, m2 := hbLoop.AddCall(m1.ID(), symStep, []goir.TypeID{i64T}, r1[0].ID())
+	cond := hbLoop.AddOp(goir.OpCmpGT, pkg.AddBasicType(goir.TypeBool), ssa.NoValue, 0, 0, 0, r2[0].ID(), hbLoop.AddConstInt(i64T, 0).ID())
+	hbLoop.Set(goir.If(cond.ID(), hbLoop.BlockID(), hbExit.BlockID()).WithEdgePhis(0, goir.PhiIncoming{Phi: mPhi.ID(), Value: m2.ID()}))
+	hbExit.Set(goir.Ret(r2[0].ID()))
+	pkg.AddFunc(fbHot)
+
+	// Cold Error(), init, $deferUnwind.
+	fbErr := pkg.NewFuncBuilder("(text/template.ExecError).Error", pkg.AddFuncType(nil, []goir.TypeID{strT}, directive.CallConvGo, false))
+	eb := fbErr.NewBlock()
+	eb.Set(goir.Ret(eb.AddOp(goir.OpConstZero, strT, ssa.NoValue, 0, 0, 0).ID()))
+	pkg.AddFunc(fbErr)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	for _, sym := range []string{"text/template.init", "text/template.foo$deferUnwind"} {
+		fb := pkg.NewFuncBuilder(sym, voidSig)
+		fb.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fb)
+	}
+
+	// Acyclic multi-site $resume vs NoInline $resume vs hot loop $resume.
+	resSig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+	fbBig := pkg.NewFuncBuilder("text/template.big$resume", resSig)
+	prev := fbBig.NewBlock()
+	for range 10 {
+		next := fbBig.NewBlock()
+		prev.Set(goir.Plain(next.BlockID()))
+		prev = next
+	}
+	prev.Set(goir.Ret(prev.AddConstInt(i32T, 0).ID()))
+	pkg.AddFunc(fbBig)
+	pkg.SetCoroFrameMeta("text/template.big", goir.CoroFrameMeta{Size: 64, NumSites: 4})
+
+	fbNI := pkg.NewFuncBuilder("text/template.ni$resume", resSig)
+	fbNI.SetPolicy(goir.PolicyNoInline)
+	nb := fbNI.NewBlock()
+	nb.Set(goir.Ret(nb.AddConstInt(i32T, 0).ID()))
+	pkg.AddFunc(fbNI)
+
+	fbLoop := pkg.NewFuncBuilder("text/template.hotloop$resume", resSig)
+	lb := fbLoop.NewBlock()
+	lb.Set(goir.Ret(lb.AddConstInt(i32T, 0).ID()))
+	pkg.AddFunc(fbLoop)
+	pkg.SetCoroFrameMeta("text/template.hotloop", goir.CoroFrameMeta{Size: 32, NumSites: 1, HasLoopSuspend: true})
+	pkg.Freeze()
+
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if cgu.Func("(*text/template.state).walk").Spec.Attr&(lir.AttrMinSize|lir.AttrOptSize|lir.AttrCold) != 0 {
+		t.Fatal("hot stdlib walk got unexpected cold/size attrs")
+	}
+	wantCold := lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
+	if cgu.Func("(text/template.ExecError).Error").Spec.Attr&wantCold != wantCold {
+		t.Fatal("Error() missing cold/size attrs")
+	}
+	for _, sym := range []string{"text/template.init", "text/template.foo$deferUnwind"} {
+		if cgu.Func(sym).Spec.Attr&(wantCold|lir.AttrNoInline) != wantCold|lir.AttrNoInline {
+			t.Fatalf("%s missing cold/size/noinline attrs", sym)
+		}
+	}
+	wantRes := lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+	for _, sym := range []string{"text/template.big$resume", "text/template.ni$resume"} {
+		a := cgu.Func(sym).Spec.Attr
+		if a&wantRes != wantRes || a&lir.AttrMinSize != 0 {
+			t.Fatalf("%s unexpected resume attrs: %v", sym, a)
+		}
+	}
+	if cgu.Func("text/template.hotloop$resume").Spec.Attr&(lir.AttrMinSize|lir.AttrOptSize|lir.AttrCold|lir.AttrNoInline) != 0 {
+		t.Fatal("hotloop$resume got unexpected cold/size/noinline attrs")
+	}
+}
+
+func TestLowerInlineItabTypeAndTypeAssertExpect(t *testing.T) {
+	for _, tc := range []struct{ goos, goarch string }{
+		{"darwin", "arm64"},
+		{"wasip1", "wasm"},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkg := goir.NewPackage("example.com/ifaceopt", spec.WordSize(), spec.PtrSize())
+		i64T := pkg.AddBasicType(goir.TypeInt64)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		emptyT := pkg.AddStructType("example.com/ifaceopt.Empty", nil)
+		anyT := pkg.AddInterfaceType("any", nil)
+		neT := pkg.AddInterfaceType("example.com/ifaceopt.Getter", []goir.MethodDesc{
+			{Name: "Get", SigID: pkg.AddFuncType(nil, []goir.TypeID{i64T}, directive.CallConvGo, false)},
+		})
+		fb := pkg.NewFuncBuilder("example.com/ifaceopt.Check", pkg.AddFuncType([]goir.TypeID{neT, anyT}, []goir.TypeID{boolT}, directive.CallConvGo, false))
+		b0 := fb.NewBlock()
+		ne, ef := fb.Param(0), fb.Param(1)
+		_ = b0.AddOp(goir.OpMakeIface, anyT, ssa.NoValue, 0, 0, neT, ne)
+		_ = b0.AddOp(goir.OpIfaceType, pkg.AddBasicType(goir.TypeUnsafePtr), ssa.NoValue, 0, 0, 0, ne)
+		taAny, m1 := b0.AddMemOp(goir.OpTypeAssert, fb.InitMem(), 0, 0, anyT, []goir.TypeID{anyT, boolT}, ne)
+		taEf, m2 := b0.AddMemOp(goir.OpTypeAssert, m1.ID(), 0, 0, emptyT, []goir.TypeID{emptyT, boolT}, ef)
+		taNe, _ := b0.AddMemOp(goir.OpTypeAssert, m2.ID(), 0, 0, emptyT, []goir.TypeID{emptyT, boolT}, ne)
+		b0.Set(goir.Ret(b0.AddOp(goir.OpAnd, boolT, ssa.NoValue, 0, 0, 0,
+			b0.AddOp(goir.OpAnd, boolT, ssa.NoValue, 0, 0, 0, taAny[1].ID(), taEf[1].ID()).ID(), taNe[1].ID()).ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+		if err != nil {
+			t.Fatalf("%s/%s lower.Run: %v", tc.goos, tc.goarch, err)
+		}
+		fn := cgu.Func("example.com/ifaceopt.Check")
+		if countCallSym(fn, "runtime.itabType") != 0 {
+			t.Fatalf("%s/%s emitted out-of-line runtime.itabType", tc.goos, tc.goarch)
+		}
+		expects, itabLoads := 0, 0
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op == lir.OpLLVMIntrinsic && v.AuxSym == "llvm.expect.i1" {
+					expects++
+				}
+				if v.Op == lir.OpFieldPtr && v.AuxSym == "itab.typ" && v.AuxInt == spec.WordSize() {
+					itabLoads++
+				}
+			}
+		}
+		if expects != 2 || itabLoads < 4 {
+			t.Fatalf("%s/%s expects=%d itabLoads=%d, want 2 and >=4", tc.goos, tc.goarch, expects, itabLoads)
+		}
 	}
 }

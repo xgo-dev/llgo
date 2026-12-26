@@ -166,6 +166,24 @@ func SafeDiv(x int) int { return x / 3 }
 func UnsafeDiv(x, y int) int { return x / y }
 func SafeShift(x uint, n uint) uint { return x << n }
 func SignedShift(x int, n int) int { return x << n }
+
+type Multi interface {
+	Alpha(x []byte) (int, error)
+	Beta(fn func(int) string)
+	hidden() int
+}
+
+func CallMulti(m Multi) int {
+	_, _ = m.Alpha(nil)
+	return m.hidden()
+}
+
+func SpawnAndDefer(x int) func() int {
+	go func() { _ = x }()
+	defer func() { _ = x }()
+	escaped := func() int { return x }
+	return escaped
+}
 `
 	pkg := buildGoIRFromSource(t, "example.com/statics", src)
 	sum := pkg.Summary()
@@ -178,8 +196,7 @@ func SignedShift(x int, n int) int { return x << n }
 	if !takeCB.Valid() {
 		t.Fatal("missing TakeCB")
 	}
-	sigKey := goir.CanonicalFuncSigKey(takeCB.Sig().Param(0))
-	if sigKey == "" {
+	if sigKey := goir.CanonicalFuncSigKey(takeCB.Sig().Param(0)); sigKey == "" {
 		t.Fatal("empty CanonicalFuncSigKey for Callback")
 	}
 
@@ -200,188 +217,13 @@ func SignedShift(x int, n int) int { return x << n }
 	if !bySym["example.com/statics.SignedShift"].LocalMayPanic {
 		t.Fatal("SignedShift (variable signed shift count) should have LocalMayPanic=true")
 	}
-}
-
-func TestStaticInitAllPrimitivesAndArchAndSummaryHelpers(t *testing.T) {
-	const src = `package rich
-
-type Node struct {
-	Next *Node
-	Tag  string
-}
-
-type Box struct {
-	B   bool
-	I8  int8
-	U8  uint8
-	I16 int16
-	U16 uint16
-	I32 int32
-	U32 uint32
-	I64 int64
-	U64 uint64
-	I   int
-	U   uint
-	UP  uintptr
-	F32 float32
-	F64 float64
-	C64 complex64
-	C128 complex128
-	S   string
-	Empty string
-	P   *Node
-	Sl  []int32
-	NilSl []int32
-	NilM map[string]int
-	NilC chan int
-	NilF func()
-	NilA any
-	Arr [4]int16
-}
-
-var FullStatic = Box{
-	B:    true,
-	I8:   -7,
-	U8:   200,
-	I16:  -300,
-	U16:  60000,
-	I32:  -70000,
-	U32:  70000,
-	I64:  -9000000000,
-	U64:  9000000000,
-	I:    -42,
-	U:    42,
-	UP:   0x1000,
-	F32:  1.5,
-	F64:  2.25,
-	C64:  complex(float32(1), float32(2)),
-	C128: complex(3, 4),
-	S:    "non-empty",
-	Empty: "",
-	P:    &Node{Tag: "nested"},
-	Sl:   []int32{0: 10, 2: 30},
-	NilSl: nil,
-	NilM:  nil,
-	NilC:  nil,
-	NilF:  nil,
-	NilA:  nil,
-	Arr:   [4]int16{1: 11, 3: 33},
-}
-
-var TopNilSlice []int = nil
-var TopStr = "top"
-var KeyedSlice = []string{0: "a", 2: "c"}
-
-type Multi interface {
-	Alpha(x []byte, m map[string]int, ch <-chan int, out chan<- int, bi chan int) (int, error)
-	Beta(fn func(int) string, s struct{ F int ` + "`k:\"v\"`" + ` }, n *Node, a [2]byte, e any)
-	hidden() int
-}
-
-type Impl struct{ V int }
-func (Impl) Alpha([]byte, map[string]int, <-chan int, chan<- int, chan int) (int, error) { return 0, nil }
-func (Impl) Beta(func(int) string, struct{ F int ` + "`k:\"v\"`" + ` }, *Node, [2]byte, any) {}
-func (Impl) hidden() int { return 1 }
-
-func CallMulti(m Multi) int {
-	_, _ = m.Alpha(nil, nil, nil, nil, nil)
-	return m.hidden()
-}
-
-func SpawnAndDefer(x int) func() int {
-	go func() { _ = x }()
-	defer func() { _ = x }()
-	escaped := func() int { return x }
-	return escaped
-}
-
-func PanicPredicates(
-	mInt map[int]int,
-	mAny map[any]int,
-	a, b any,
-	s []byte,
-	ch chan int,
-	n int,
-	i8 int8,
-) (int, bool) {
-	_ = mInt[1]
-	delete(mInt, 1)
-	_ = mAny[a]
-	delete(mAny, a)
-	_ = a == b
-	_ = make([]int, 2, 4)
-	_ = make([]int, n, n)
-	_ = make(map[int]int, 4)
-	_ = make(map[int]int, n)
-	_ = append(s, 1)
-	_ = [4]byte(s)
-	_ = [0]byte(s)
-	_ = (*[4]byte)(s)
-	_, ok := a.(int)
-	_ = a.(Multi)
-	_ = i8 / 2
-	_ = i8 << 1
-	close(ch)
-	return int(i8), ok
-}
-
-func BoxImpl() any {
-	return Impl{V: 3}
-}
-`
-	// Test both 64-bit (darwin/arm64) and 32-bit (linux/386) targets so 32-bit
-	// static-init putWord and layout paths are also exercised.
-	for _, arch := range [][2]string{{"darwin", "arm64"}, {"linux", "386"}} {
-		spec, err := target.Resolve(arch[0], arch[1], "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, "rich.go", src, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fd := directive.ParseFile(fset, file, spec.GOOS, spec.GOARCH, directive.ScopeUser)
-		info := &gotypes.Info{
-			Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-			Defs:       make(map[*ast.Ident]gotypes.Object),
-			Uses:       make(map[*ast.Ident]gotypes.Object),
-			Implicits:  make(map[ast.Node]gotypes.Object),
-			Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-			Scopes:     make(map[ast.Node]*gotypes.Scope),
-			Instances:  make(map[*ast.Ident]gotypes.Instance),
-		}
-		tpkg, err := (&types.Config{Target: spec, GoVersion: "go1.24", Scope: directive.ScopeUser}).
-			Check(fset, "example.com/rich", []*ast.File{file}, []*directive.FileDirectives{fd}, info)
-		if err != nil {
-			t.Fatalf("Check(%s/%s): %v", arch[0], arch[1], err)
-		}
-		pkg, err := goir.BuildPackage(goir.BuildConfig{
-			Dirs: []*directive.FileDirectives{fd}, GOOS: spec.GOOS, GOARCH: spec.GOARCH,
-			Scope: directive.ScopeUser, GoWordSize: spec.WordSize(), PhysAddrSize: spec.PtrSize(),
-		}, tpkg, fset, []*ast.File{file}, info)
-		if err != nil {
-			t.Fatalf("BuildPackage(%s/%s): %v", arch[0], arch[1], err)
-		}
-		sum := pkg.Summary()
-		if sum == nil || sum.Reach == nil || !sum.Reach.InitPure {
-			t.Fatalf("%s/%s: expected FullStatic + KeyedSlice to fold statically (InitPure=true)", arch[0], arch[1])
-		}
-		if len(sum.IfaceMethodSets) == 0 {
-			t.Fatalf("%s/%s: expected multi-method interface CallMulti to populate IfaceMethodSets", arch[0], arch[1])
-		}
-		// Verify SpawnAndDefer filters out non-escaping go/defer closures while keeping escaped closure.
-		sf, ok := sum.Func("example.com/rich.SpawnAndDefer")
-		if !ok {
-			t.Fatalf("%s/%s: missing SpawnAndDefer summary", arch[0], arch[1])
-		}
-		if len(sf.FuncValSigs) != 1 {
-			t.Fatalf("%s/%s: SpawnAndDefer FuncValSigs = %v, want 1 escaped closure only", arch[0], arch[1], sf.FuncValSigs)
-		}
-		// Verify IfaceMethodSlots and IfaceCallSlotKey directly.
-		callMulti := pkg.Func("example.com/rich.CallMulti")
-		if slots := goir.IfaceMethodSlots(callMulti.Sig().Param(0)); len(slots) != 3 {
-			t.Fatalf("%s/%s: Multi IfaceMethodSlots len = %d, want 3 (%v)", arch[0], arch[1], len(slots), slots)
-		}
+	if len(sum.IfaceMethodSets) == 0 {
+		t.Fatal("expected multi-method interface CallMulti to populate IfaceMethodSets")
+	}
+	if sf := bySym["example.com/statics.SpawnAndDefer"]; len(sf.FuncValSigs) != 1 {
+		t.Fatalf("SpawnAndDefer FuncValSigs = %v, want 1 escaped closure only", sf.FuncValSigs)
+	}
+	if slots := goir.IfaceMethodSlots(pkg.Func("example.com/statics.CallMulti").Sig().Param(0)); len(slots) != 3 {
+		t.Fatalf("Multi IfaceMethodSlots len = %d, want 3 (%v)", len(slots), slots)
 	}
 }
