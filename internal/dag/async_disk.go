@@ -4,8 +4,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -145,12 +145,12 @@ func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte
 	})
 }
 
-func enqueueSaveDiskPlan(w *asyncDiskWriter, dc *DiskCache, planKey [32]byte, facts *ipa.ProgramFacts) {
-	if dc == nil || facts == nil {
+func enqueueSaveDiskPlan(w *asyncDiskWriter, dc *DiskCache, planKey [32]byte, result *compiler.AnalyzeResult) {
+	if dc == nil || result == nil || result.Facts == nil {
 		return
 	}
 	w.Go(func() {
-		saveDiskPlan(dc, planKey, facts)
+		saveDiskPlan(dc, planKey, result)
 	})
 }
 
