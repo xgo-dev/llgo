@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
@@ -435,7 +436,13 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 		if err := runBoundedTasks(ctx, sched.maxWorkers, tasks); err != nil {
 			return nil, err
 		}
-		facts = ipa.Analyze(summaries, planOpts)
+		result, err := d.compilerAPI().AnalyzeProgram(ctx, &compiler.AnalyzeRequest{
+			Summaries: summaries, Options: planOpts,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("dag: analyze %s: %w", entryPkgPath, err)
+		}
+		facts = result.Facts
 		d.planCache.Put(planKey, facts)
 		saveDiskPlan(diskCache, planKey, facts)
 	}
