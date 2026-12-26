@@ -40,20 +40,23 @@ func (m mapImporter) Import(path string) (*gotypes.Package, error) {
 	return nil, fmt.Errorf("package %q not loaded", path)
 }
 
+type runtimeOverlayCGUEntry struct {
+	done chan struct{}
+	cgu  *lir.CGU
+	err  error
+}
+
 var (
 	runtimeOverlayCGUMu    sync.Mutex
-	runtimeOverlayCGUCache = make(map[string]*lir.CGU)
+	runtimeOverlayCGUCache = make(map[string]*runtimeOverlayCGUEntry)
 )
 
+// compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
+// CGU keyed on the resolved PackageSet hash and target ABI dimensions. Callers
+// MUST treat the returned *lir.CGU as shared read-only state and must not
+// mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
-	cacheKey := spec.GOOS + "/" + spec.GOARCH + "/" + spec.EffectiveTriple()
-	runtimeOverlayCGUMu.Lock()
-	if cached, ok := runtimeOverlayCGUCache[cacheKey]; ok {
-		runtimeOverlayCGUMu.Unlock()
-		return cached
-	}
-	runtimeOverlayCGUMu.Unlock()
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       spec,
 		GoMinor:      27,
@@ -62,17 +65,46 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	if err != nil {
 		t.Fatalf("Resolve(runtime): %v", err)
 	}
+	cacheKey := fmt.Sprintf("%x|%s|%d|%d", ps.Hash, spec.EffectiveTriple(), spec.WordSize(), spec.PtrSize())
+
+	runtimeOverlayCGUMu.Lock()
+	if ent, ok := runtimeOverlayCGUCache[cacheKey]; ok {
+		runtimeOverlayCGUMu.Unlock()
+		<-ent.done
+		if ent.err != nil {
+			t.Fatalf("%v", ent.err)
+		}
+		return ent.cgu
+	}
+	ent := &runtimeOverlayCGUEntry{done: make(chan struct{})}
+	runtimeOverlayCGUCache[cacheKey] = ent
+	runtimeOverlayCGUMu.Unlock()
+
+	cgu, cerr := buildRuntimeOverlayCGU(spec, ps)
+	ent.cgu = cgu
+	ent.err = cerr
+	close(ent.done)
+	if cerr != nil {
+		runtimeOverlayCGUMu.Lock()
+		delete(runtimeOverlayCGUCache, cacheKey)
+		runtimeOverlayCGUMu.Unlock()
+		t.Fatalf("%v", cerr)
+	}
+	return cgu
+}
+
+func buildRuntimeOverlayCGU(spec *target.Spec, ps *overlay.PackageSet) (*lir.CGU, error) {
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(ps.Sources))
 	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
 	for _, sf := range ps.Sources {
 		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
 		if perr != nil {
-			t.Fatalf("parse %s: %v", sf.Name, perr)
+			return nil, fmt.Errorf("parse %s: %w", sf.Name, perr)
 		}
 		fd := directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
 		if ds := fd.Diagnostics(); len(ds) != 0 {
-			t.Fatalf("directive errors in %s: %v", sf.Name, ds)
+			return nil, fmt.Errorf("directive errors in %s: %v", sf.Name, ds)
 		}
 		astFiles = append(astFiles, f)
 		fileDirs = append(fileDirs, fd)
@@ -88,7 +120,7 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	}
 	tpkg, err := (&types.Config{Target: spec, Scope: directive.ScopeRuntime, GoVersion: "go1.27"}).Check(fset, "runtime", astFiles, fileDirs, info)
 	if err != nil {
-		t.Fatalf("types.Check(runtime): %v", err)
+		return nil, fmt.Errorf("types.Check(runtime): %w", err)
 	}
 	goPkg, err := goir.BuildPackage(goir.BuildConfig{
 		Dirs:         fileDirs,
@@ -99,28 +131,25 @@ func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 		PhysAddrSize: spec.PtrSize(),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
-		t.Fatalf("goir.BuildPackage(runtime): %v", err)
+		return nil, fmt.Errorf("goir.BuildPackage(runtime): %w", err)
 	}
 	facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
 	optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
 	if err != nil {
-		t.Fatalf("opt.Run(runtime): %v", err)
+		return nil, fmt.Errorf("opt.Run(runtime): %w", err)
 	}
 	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
 	if err != nil {
-		t.Fatalf("coro.Lower(runtime): %v", err)
+		return nil, fmt.Errorf("coro.Lower(runtime): %w", err)
 	}
 	cgu, err := lower.Run(coroPkg, facts, lower.Options{
 		Target: spec,
 		GCCaps: gc.ProfilePrecise.Caps(),
 	})
 	if err != nil {
-		t.Fatalf("lower.Run(runtime): %v", err)
+		return nil, fmt.Errorf("lower.Run(runtime): %w", err)
 	}
-	runtimeOverlayCGUMu.Lock()
-	runtimeOverlayCGUCache[cacheKey] = cgu
-	runtimeOverlayCGUMu.Unlock()
-	return cgu
+	return cgu, nil
 }
 
 // TestGCNoSplitSuppressesRecursiveHooks verifies at LIR level that low-level

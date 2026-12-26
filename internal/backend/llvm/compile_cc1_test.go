@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -298,6 +299,58 @@ func TestWindowsDefaultPersonalityIsItaniumCompatible(t *testing.T) {
 		}
 		if rt.defaultPersonality != "__gxx_personality_v0" {
 			t.Fatalf("resolveTarget(%+v) defaultPersonality = %q, want __gxx_personality_v0", tc.spec, rt.defaultPersonality)
+		}
+	}
+}
+
+func TestExtractFuncIRAndSupportsIR21Alignment(t *testing.T) {
+	ir := strings.Join([]string{
+		`@.decoy = private constant [32 x i8] c"define i64 @f() { ret i64 99 }\00"`,
+		`define i64 @caller() { %v = call i64 @f() ret i64 %v }`,
+		`define i64 @my_f() { ret i64 7 }`,
+		`define i64 @f() { ret i64 0 }`,
+		`define void @"runtime.multi"(ptr %p) {`,
+		`entry:`,
+		`  ; comment with } brace`,
+		`  call void asm sideeffect "nop ; }", ""()`,
+		`  ret void`,
+		`}`,
+		`define void @tail() { ret void }`,
+		``,
+	}, "\n")
+
+	if got := ExtractFuncIR(ir, "f"); got != "define i64 @f() { ret i64 0 }\n" {
+		t.Fatalf("ExtractFuncIR(f) = %q, want exact single-line def", got)
+	}
+	multi := ExtractFuncIR(ir, "runtime.multi")
+	if !strings.HasPrefix(multi, `define void @"runtime.multi"(`) || !strings.HasSuffix(multi, "\n}\n") || strings.Contains(multi, "@tail") {
+		t.Fatalf("ExtractFuncIR(runtime.multi) = %q", multi)
+	}
+	if got := ExtractFuncIR(ir, "missing"); got != "" {
+		t.Fatalf("ExtractFuncIR(missing) = %q, want empty", got)
+	}
+
+	// SupportsIR21Clang and useLegacyNoCapture must stay aligned for all cases,
+	// including unparseable major==0 and Apple clang.
+	cases := []struct {
+		name      string
+		b         *Backend
+		wantIR21  bool
+		wantLegNC bool
+	}{
+		{"no_clang", &Backend{}, false, false},
+		{"unparsed_major_0", &Backend{clangPath: "/bin/clang", clangMajor: 0}, false, true},
+		{"llvm_20", &Backend{clangPath: "/bin/clang", clangMajor: 20}, false, true},
+		{"apple_clang_21", &Backend{clangPath: "/usr/bin/clang", clangMajor: 21, clangIsApple: true}, false, true},
+		{"llvm_21", &Backend{clangPath: "/bin/clang", clangMajor: 21}, true, false},
+		{"llvm_23", &Backend{clangPath: "/bin/clang", clangMajor: 23}, true, false},
+	}
+	for _, tc := range cases {
+		if got := tc.b.SupportsIR21Clang(); got != tc.wantIR21 {
+			t.Errorf("%s: SupportsIR21Clang()=%v, want %v", tc.name, got, tc.wantIR21)
+		}
+		if got := tc.b.useLegacyNoCapture(); got != tc.wantLegNC {
+			t.Errorf("%s: useLegacyNoCapture()=%v, want %v", tc.name, got, tc.wantLegNC)
 		}
 	}
 }

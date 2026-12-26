@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 )
@@ -426,29 +427,42 @@ func (b *Backend) runCommand(exe string, args []string, irText string) error {
 
 // SupportsIR21Clang reports whether the configured clang executable is a
 // non-Apple LLVM >= 21 toolchain capable of consuming modern LLVM textual IR
-// directly (for example captures(none) parameter attributes).
+// directly (for example captures(none) parameter attributes). Unparseable
+// versions (major == 0) and Apple clang return false; useLegacyNoCapture
+// derives directly from !SupportsIR21Clang() so both predicates stay aligned.
 func (b *Backend) SupportsIR21Clang() bool {
 	return b != nil && b.clangPath != "" && !b.clangIsApple && b.clangMajor >= 21
 }
 
 // CompileIRToAsm compiles LLVM textual IR to target assembly via clang -S under
-// ctx so callers can enforce per-invocation deadlines. Returns stdout assembly,
-// raw stderr (for cross-target availability checks), and any command error.
-func (b *Backend) CompileIRToAsm(ctx context.Context, irText, triple string, optLevel backend.OptLevel) (string, string, error) {
+// ctx using buildClangBaseArgs (matching compileWithClang target flags and
+// ExtraArgs). A nil ctx defaults to context.Background(), and WaitDelay bounds
+// child-process pipe teardown if the clang driver spawns a -cc1 subprocess.
+func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backend.Options) (string, string, error) {
 	if b == nil || b.clangPath == "" {
 		return "", "", errors.New("llvm: clang toolchain not found")
 	}
-	optFlag, err := optLevelFlag(optLevel)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	addrSize := int64(8)
+	if opts.Target != nil && opts.Target.PtrSize() != 0 {
+		addrSize = opts.Target.PtrSize()
+	}
+	rt, err := resolveTarget(opts.Target, addrSize)
 	if err != nil {
 		return "", "", err
 	}
-	args := []string{
-		"-x", "ir", optFlag, "-S",
-		"-target", triple,
-		"-Wno-override-module",
-		"-o", "-", "-",
+	baseArgs, err := b.buildClangBaseArgs(rt, opts)
+	if err != nil {
+		return "", "", err
 	}
+	args := make([]string, 0, len(baseArgs)+4)
+	args = append(args, baseArgs...)
+	args = append(args, "-S", "-o", "-", "-")
+
 	cmd := exec.CommandContext(ctx, b.clangPath, args...)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdin = strings.NewReader(irText)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -457,27 +471,89 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText, triple string, opt
 	return stdout.String(), stderr.String(), err
 }
 
-// ExtractFuncIR extracts the full LLVM textual IR definition of sym (matching
-// either quoted @"sym"(...) or unquoted @sym(...) headers).
+// ExtractFuncIR extracts the full LLVM textual IR definition of sym, anchored
+// to line-start `define ` headers, matching @sym( or @"sym"( strictly before
+// the header's opening '{' with identifier boundaries, and tracking brace
+// nesting (skipping string literals and comments) for single- and multi-line
+// definitions.
 func ExtractFuncIR(ir, sym string) string {
 	quoted, plain := `@"`+sym+`"(`, `@`+sym+`(`
-	for pos := 0; ; {
-		i := strings.Index(ir[pos:], "define ")
-		if i < 0 {
-			return ""
-		}
-		start := pos + i
-		lineEnd := strings.IndexByte(ir[start:], '\n')
+	for pos := 0; pos < len(ir); {
+		lineEnd := strings.IndexByte(ir[pos:], '\n')
+		var line string
+		var nextPos int
 		if lineEnd < 0 {
-			return ""
+			line = ir[pos:]
+			nextPos = len(ir)
+		} else {
+			line = ir[pos : pos+lineEnd]
+			nextPos = pos + lineEnd + 1
 		}
-		hdr := ir[start : start+lineEnd]
-		if strings.Contains(hdr, quoted) || strings.Contains(hdr, plain) {
-			if end := strings.Index(ir[start:], "\n}\n"); end >= 0 {
-				return ir[start : start+end+3]
+		if strings.HasPrefix(line, "define ") {
+			hdr := line
+			if openOff := strings.IndexByte(line, '{'); openOff >= 0 {
+				hdr = line[:openOff]
 			}
-			return ir[start:]
+			if hasBoundedIRSym(hdr, quoted) || hasBoundedIRSym(hdr, plain) {
+				depth := 0
+				inStr, inComment, escaped := false, false, false
+				for i := pos; i < len(ir); i++ {
+					c := ir[i]
+					if inComment {
+						if c == '\n' {
+							inComment = false
+						}
+						continue
+					}
+					if inStr {
+						if escaped {
+							escaped = false
+						} else if c == '\\' {
+							escaped = true
+						} else if c == '"' {
+							inStr = false
+						}
+						continue
+					}
+					switch c {
+					case ';':
+						inComment = true
+					case '"':
+						inStr = true
+					case '{':
+						depth++
+					case '}':
+						if depth > 0 {
+							depth--
+							if depth == 0 {
+								end := i + 1
+								if end < len(ir) && ir[end] == '\n' {
+									end++
+								}
+								return ir[pos:end]
+							}
+						}
+					}
+				}
+				return ir[pos:]
+			}
 		}
-		pos = start + lineEnd + 1
+		pos = nextPos
 	}
+	return ""
+}
+
+func hasBoundedIRSym(hdr, needle string) bool {
+	for off := 0; off < len(hdr); {
+		idx := strings.Index(hdr[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		at := off + idx
+		if at == 0 || hdr[at-1] == ' ' || hdr[at-1] == '\t' {
+			return true
+		}
+		off = at + 1
+	}
+	return false
 }

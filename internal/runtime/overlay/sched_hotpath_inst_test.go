@@ -475,8 +475,13 @@ func auditRTFindRunnableFastAsm(fn *asmFunc) (fastInsts int, errs []string) {
 func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 	ws := fn.wholeStats()
 	if ws.barriers != 0 || ws.anyAtoms != 0 || len(ws.directCalls) != 0 || ws.indirCalls != 0 {
-		errs = append(errs, fmt.Sprintf("gcAllocObject whole function has barriers=%d atomics=%d directCalls=%v indir=%d, want all 0",
-			ws.barriers, ws.anyAtoms, ws.directCalls, ws.indirCalls))
+		errs = append(errs, fmt.Sprintf("gcAllocObject whole function has barriers=%d atomics=%d directCalls=%v tailCalls=%v indir=%d, want all 0",
+			ws.barriers, ws.anyAtoms, ws.directCalls, ws.tailCalls, ws.indirCalls))
+	}
+	for _, tc := range ws.tailCalls {
+		if tc != "runtime.gcAllocObjectSlow" && tc != "runtime.gcAllocObjectMultiM" {
+			errs = append(errs, fmt.Sprintf("gcAllocObject whole function has unexpected tailCall=%s (only gcAllocObjectSlow/gcAllocObjectMultiM allowed)", tc))
+		}
 	}
 	for i := range fn.blocks {
 		if fn.blockHasSym(i, "gTLS") {
@@ -552,9 +557,9 @@ func TestSchedHotPathInstructions(t *testing.T) {
 					tc.triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion())
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
-			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, tc.triple, backend.OptO2)
+			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 			if err != nil {
 				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
 					t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
@@ -642,7 +647,7 @@ func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	check("arm64_step_tail_resume_ok", "runtime.rtStepG", asmArchARM64, strings.Replace(armStep, "bl\t_runtime.rtStepGResume\n\tret", "b\t_runtime.rtStepGResume", 1), "", stepA)
 	check("arm64_step_dmb", "runtime.rtStepG", asmArchARM64, strings.Replace(armStep, "ldr\tw8", "dmb\tish\n\tldr\tw8", 1), "barrier", stepA)
 	check("arm64_step_stlr", "runtime.rtStepG", asmArchARM64, strings.Replace(armStep, "ldr\tw8", "stlr\tw8, [x8]\n\tldr\tw8", 1), "atomic", stepA)
-	check("arm64_step_preempt_tail", "runtime.rtStepG", asmArchARM64, strings.Replace(armStep, "cbz\tw8, LBB1_2", "cbz\tw8, LBB1_2\n\tb\t_runtime.foo", 1), "tails=[runtime.foo]", stepA)
+	check("arm64_step_preempt_tail", "runtime.rtStepG", asmArchARM64, strings.Replace(armStep, "cbz\tw8, LBB1_2", "b\t_runtime.foo\n\tcbz\tw8, LBB1_2", 1), "tails=[runtime.foo]", stepA)
 
 	amdStep := "runtime.rtStepG:\n# %bb.0:\n\tmovq\truntime.gMainM@GOTPCREL(%rip), %rax\n\tcmpl\t$0, runtime.rtPreemptFlag(%rip)\n\tje\t.LBB1_1\n.LBB1_1:\n\tmovl\truntime.rtSysmonParked(%rip), %eax\n\ttestl\t%eax, %eax\n\tje\t.LBB1_2\n.LBB1_2:\n\tcallq\truntime.rtStepGResume@PLT\n\tretq\n# -- End function\n"
 	check("amd64_step_clean", "runtime.rtStepG", asmArchAMD64, amdStep, "", stepA)
@@ -654,11 +659,13 @@ func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	check("arm64_resume_clean", "runtime.rtStepGResume", asmArchARM64, armRes, "", resumeA)
 	check("arm64_resume_dmb", "runtime.rtStepGResume", asmArchARM64, strings.Replace(armRes, "blr\tx8", "dmb\tish\n\tblr\tx8", 1), "barrier", resumeA)
 	check("arm64_resume_stlr", "runtime.rtStepGResume", asmArchARM64, strings.Replace(armRes, "blr\tx8", "stlr\twzr, [x0]\n\tblr\tx8", 1), "atomic", resumeA)
+	check("arm64_resume_call", "runtime.rtStepGResume", asmArchARM64, strings.Replace(armRes, "blr\tx8", "bl\t_runtime.foo\n\tblr\tx8", 1), "calls=[runtime.foo]", resumeA)
 	check("arm64_resume_noloop", "runtime.rtStepGResume", asmArchARM64, strings.Replace(armRes, "cbz\tw0, LBB2_1", "nop", 1), "missing structural loop header", resumeA)
 
 	amdRes := "runtime.rtStepGResume:\n# %bb.0:\n\tjmp\t.LBB2_1\n.LBB2_1:\n\tcallq\t*8(%rdi)\n\ttestl\t%eax, %eax\n\tje\t.LBB2_1\n# %bb.2:\n\tretq\n# -- End function\n"
 	check("amd64_resume_clean", "runtime.rtStepGResume", asmArchAMD64, amdRes, "", resumeA)
 	check("amd64_resume_mfence", "runtime.rtStepGResume", asmArchAMD64, strings.Replace(amdRes, "callq\t*8(%rdi)", "mfence\n\tcallq\t*8(%rdi)", 1), "barrier", resumeA)
+	check("amd64_resume_call", "runtime.rtStepGResume", asmArchAMD64, strings.Replace(amdRes, "callq\t*8(%rdi)", "callq\truntime.foo@PLT\n\tcallq\t*8(%rdi)", 1), "calls=[runtime.foo]", resumeA)
 
 	// 3. Single-M pRunqPut & pRunqGet (arm64 + x86_64 + inverted zero-branch polarity).
 	armPut := "_runtime.pRunqPut:\n; %bb.0:\n\tadrp\tx8, _runtime.rtMultiM@PAGE\n\tldr\tw8, [x8, _runtime.rtMultiM@PAGEOFF]\n\tcbz\tw8, LBB3_2\n; %bb.1:\n\tstlr\tw9, [x0]\n\tret\nLBB3_2:\n\tstr\tx1, [x0, #72]\n\tret\n; -- End function\n"
@@ -667,6 +674,8 @@ func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	armPutInv := "_runtime.pRunqPut:\n; %bb.0:\n\tadrp\tx8, _runtime.rtMultiM@PAGE\n\tldr\tw8, [x8, _runtime.rtMultiM@PAGEOFF]\n\tcbnz\tw8, LBB3_2\n; %bb.1:\n\tstr\tx1, [x0, #72]\n\tret\nLBB3_2:\n\tstlr\tw9, [x0]\n\tret\n; -- End function\n"
 	check("arm64_put_inverted_ok", "runtime.pRunqPut", asmArchARM64, armPutInv, "", putA)
 	check("arm64_put_inverted_stlr", "runtime.pRunqPut", asmArchARM64, strings.Replace(armPutInv, "str\tx1, [x0, #72]", "stlr\tx1, [x0]", 1), "atomic", putA)
+	armPutInvInlineTail := "_runtime.pRunqPut:\n; %bb.0:\n\tadrp\tx8, _runtime.rtMultiM@PAGE\n\tldr\tw8, [x8, _runtime.rtMultiM@PAGEOFF]\n\tcbnz\tw8, LBB3_2\n\tb\t_runtime.badSlow\nLBB3_2:\n\tstr\tx1, [x0, #72]\n\tret\n; -- End function\n"
+	check("arm64_put_inverted_inline_tail", "runtime.pRunqPut", asmArchARM64, armPutInvInlineTail, "tails=[runtime.badSlow]", putA)
 
 	amdPut := "runtime.pRunqPut:\n# %bb.0:\n\tmovq\truntime.rtMultiM@GOTPCREL(%rip), %rax\n\tcmpl\t$0, (%rax)\n\tje\t.LBB3_2\n# %bb.1:\n\txchgq\t%rsi, 72(%rdi)\n\tretq\n.LBB3_2:\n\tmovq\t%rsi, 72(%rdi)\n\tretq\n# -- End function\n"
 	check("amd64_put_clean", "runtime.pRunqPut", asmArchAMD64, amdPut, "", putA)
@@ -710,11 +719,15 @@ func TestSchedHotPathInstAnalyzerMutants(t *testing.T) {
 	check("amd64_find_clean", "runtime.rtFindRunnableFast", asmArchAMD64, amdFind, "", findA)
 	check("amd64_find_lock", "runtime.rtFindRunnableFast", asmArchAMD64, strings.Replace(amdFind, "retq", "lock\tcmpxchgl\t%ecx, (%rdi)\n\tretq", 1), "atomics=1", findA)
 
-	// 7. gcAllocObject: atomic/call rejection + jump-table LJTI non-false-positive.
+	// 7. gcAllocObject: atomic/call/tail-call rejection + LJTI register-taint tracking.
 	armAlloc := "_runtime.gcAllocObject:\n; %bb.0:\n\tadrp\tx11, _runtime.gcClassSizeTab@PAGE\n\tadd\tx8, x10, x8\n\tstr\tx8, [x9]\n\tret\n; -- End function\n"
 	check("arm64_alloc_clean", "runtime.gcAllocObject", asmArchARM64, armAlloc, "", allocA)
 	check("arm64_alloc_stlr", "runtime.gcAllocObject", asmArchARM64, strings.Replace(armAlloc, "str\tx8, [x9]", "stlr\tx8, [x9]", 1), "atomic", allocA)
 	check("arm64_alloc_call", "runtime.gcAllocObject", asmArchARM64, strings.Replace(armAlloc, "str\tx8, [x9]", "bl\t_runtime.tlsPtr\n\tstr\tx8, [x9]", 1), "directCalls=[runtime.tlsPtr]", allocA)
-	armAllocJT := "_runtime.gcAllocObject:\n; %bb.0:\n\tcbz\tx0, LBB7_2\n; %bb.1:\n\tadrp\tx11, _runtime.gcClassSizeTab@PAGE\n\tstr\tx8, [x9]\n\tret\nLBB7_2:\n\tadrp\tx8, LJTI7_0@PAGE\n\tbr\tx8\n; -- End function\n"
-	check("arm64_alloc_jumptable_ok", "runtime.gcAllocObject", asmArchARM64, armAllocJT, "", allocA)
+	armAllocBadTail := "_runtime.gcAllocObject:\n; %bb.0:\n\tcbz\tx0, LBB7_2\n; %bb.1:\n\tadrp\tx11, _runtime.gcClassSizeTab@PAGE\n\tstr\tx8, [x9]\n\tret\nLBB7_2:\n\tb\t_runtime.unexpectedTail\n; -- End function\n"
+	check("arm64_alloc_bad_tail", "runtime.gcAllocObject", asmArchARM64, armAllocBadTail, "unexpected tailCall=runtime.unexpectedTail", allocA)
+	armAllocHoistedJT := "_runtime.gcAllocObject:\n; %bb.0:\n\tadrp\tx8, LJTI7_0@PAGE\n\tcbz\tx0, LBB7_2\n; %bb.1:\n\tadrp\tx11, _runtime.gcClassSizeTab@PAGE\n\tstr\tx9, [x10]\n\tret\nLBB7_2:\n\tadd\tx8, x8, x0\n\tbr\tx8\n; -- End function\n"
+	check("arm64_alloc_hoisted_jt_ok", "runtime.gcAllocObject", asmArchARM64, armAllocHoistedJT, "", allocA)
+	armAllocUntaintedBr := "_runtime.gcAllocObject:\n; %bb.0:\n\tadrp\tx8, LJTI7_0@PAGE\n\tcbz\tx0, LBB7_2\n; %bb.1:\n\tadrp\tx11, _runtime.gcClassSizeTab@PAGE\n\tstr\tx9, [x10]\n\tret\nLBB7_2:\n\tldr\tx9, [x0]\n\tbr\tx9\n; -- End function\n"
+	check("arm64_alloc_untainted_br_reject", "runtime.gcAllocObject", asmArchARM64, armAllocUntaintedBr, "indir=1", allocA)
 }

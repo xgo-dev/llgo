@@ -427,13 +427,7 @@ func (b *Backend) ClangVersion() string { return b.clangVersion }
 func (b *Backend) ClangMajorVersion() int { return b.clangMajor }
 
 func (b *Backend) useLegacyNoCapture() bool {
-	if b == nil || b.clangPath == "" {
-		return false
-	}
-	if b.clangIsApple {
-		return true
-	}
-	return b.clangMajor > 0 && b.clangMajor < 21
+	return b != nil && b.clangPath != "" && !b.SupportsIR21Clang()
 }
 
 // CompileCGU validates cgu via cgu.Verify(), emits deterministic LLVM textual

@@ -163,9 +163,9 @@ func TestPreemptLoopIRAndAsmGates(t *testing.T) {
 				t.Skipf("skipping -O2 asm check for %s (clang=%q ver=%q major=%d; requires non-Apple LLVM >= 21)",
 					tc.triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion())
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
-			asm, stderr, err := be.CompileIRToAsm(ctx, out.IR, tc.triple, backend.OptO2)
+			asm, stderr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 			if err != nil {
 				if strings.Contains(stderr, "unable to create target") || strings.Contains(stderr, "unknown target") {
 					t.Skipf("clang lacks cross-target %s", tc.triple)
@@ -247,16 +247,20 @@ func verifyPreemptLIR(t *testing.T, cgu *lir.CGU) {
 }
 
 var (
-	reIRAnd1023 = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*and i64\s+%[A-Za-z0-9_.]+,\s*1023\b`)
-	reIRCmpZero = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (eq|ne) i64\s+(%[A-Za-z0-9_.]+),\s*0\b`)
-	reIRExpect  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*call i1 @"?llvm\.expect\.i1"?\(i1\s+(%[A-Za-z0-9_.]+),`)
-	reIRCondBr  = regexp.MustCompile(`br i1\s+(%[A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+)`)
+	reIRAnd1023  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*and i64\s+%[A-Za-z0-9_.]+,\s*1023\b`)
+	reIRCmpZero  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (eq|ne) i64\s+(%[A-Za-z0-9_.]+),\s*0\b`)
+	reIRExpect   = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*call i1 @"?llvm\.expect\.i1"?\(i1\s+(%[A-Za-z0-9_.]+),`)
+	reIRCondBr   = regexp.MustCompile(`br i1\s+(%[A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+),\s*label\s+%([A-Za-z0-9_.]+)`)
+	reIRUncondBr = regexp.MustCompile(`br label\s+%([A-Za-z0-9_.]+)`)
+	reIRFlagLoad = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*load atomic i32,.*rtPreemptFlag`)
+	reIRFlagCmp  = regexp.MustCompile(`(%[A-Za-z0-9_.]+)\s*=\s*icmp (ne|eq) i32\s+(%[A-Za-z0-9_.]+),\s*0\b`)
 )
 
-// verifyStridedPreemptIR structurally verifies the SSA+CFG chain in LLVM IR:
-// `%mask = and i64 %iv, 1023` -> `%cmp = icmp eq/ne i64 %mask, 0` -> optional
-// `llvm.expect.i1` -> `br i1 %cond, label %t, label %f` where the mask==0 edge
-// enters a separate block that executes `load atomic i32 ... rtPreemptFlag`.
+// verifyStridedPreemptIR structurally verifies the loop-header SSA+CFG chain
+// in LLVM IR: inside a CFG loop header, `%mask = and i64 %iv, 1023` ->
+// `icmp eq/ne i64 %mask, 0` -> optional `llvm.expect.i1` -> `br i1` into a
+// cold flag block executing `load atomic i32 ... rtPreemptFlag`, whose
+// non-zero branch successor calls `runtime.preemptCheck`.
 func verifyStridedPreemptIR(t *testing.T, fnIR string) {
 	t.Helper()
 	blocks := make(map[string][]string)
@@ -276,14 +280,47 @@ func verifyStridedPreemptIR(t *testing.T, fnIR string) {
 		blocks[cur] = append(blocks[cur], tr)
 	}
 
+	// Build block CFG successors and locate loop headers (blocks reachable from
+	// entry that can reach themselves via a non-trivial CFG cycle).
+	succs := make(map[string][]string, len(order))
+	for _, b := range order {
+		for _, l := range blocks[b] {
+			if m := reIRCondBr.FindStringSubmatch(l); m != nil {
+				succs[b] = append(succs[b], m[2], m[3])
+			} else if m := reIRUncondBr.FindStringSubmatch(l); m != nil {
+				succs[b] = append(succs[b], m[1])
+			}
+		}
+	}
+	canReach := func(src, dst string) bool {
+		seen := map[string]bool{}
+		queue := append([]string(nil), succs[src]...)
+		for head := 0; head < len(queue); head++ {
+			u := queue[head]
+			if u == dst {
+				return true
+			}
+			if seen[u] {
+				continue
+			}
+			seen[u] = true
+			queue = append(queue, succs[u]...)
+		}
+		return false
+	}
+
+	// Only accept the strided poll chain inside an actual CFG loop header.
 	for _, bname := range order {
+		if bname == "entry" || !canReach("entry", bname) || !canReach(bname, bname) {
+			continue
+		}
 		lines := blocks[bname]
 		maskVar := ""
-		cmpVar, cmpPred := "", ""
-		brVar, trueBlk, falseBlk := "", "", ""
+		cmpPred, brVar := "", ""
+		trueBlk, falseBlk := "", ""
 		for _, l := range lines {
-			if strings.Contains(l, "rtPreemptFlag") && maskVar != "" {
-				t.Fatalf("block %s loads rtPreemptFlag without branching on stride mask:\n%s", bname, strings.Join(lines, "\n"))
+			if strings.Contains(l, "rtPreemptFlag") {
+				t.Fatalf("loop header %s references rtPreemptFlag directly instead of behind stride check:\n%s", bname, strings.Join(lines, "\n"))
 			}
 			if m := reIRAnd1023.FindStringSubmatch(l); m != nil {
 				maskVar = m[1]
@@ -291,8 +328,7 @@ func verifyStridedPreemptIR(t *testing.T, fnIR string) {
 			}
 			if maskVar != "" {
 				if m := reIRCmpZero.FindStringSubmatch(l); m != nil && m[3] == maskVar {
-					cmpVar, cmpPred = m[1], m[2]
-					brVar = cmpVar
+					cmpPred, brVar = m[2], m[1]
 					continue
 				}
 			}
@@ -314,15 +350,47 @@ func verifyStridedPreemptIR(t *testing.T, fnIR string) {
 			flagBlk = falseBlk
 		}
 		if flagBlk == bname {
-			t.Fatalf("stride check block %s branches back to itself instead of cold flag block", bname)
+			t.Fatalf("loop header %s branches back to itself instead of cold flag block", bname)
 		}
-		flagBody := strings.Join(blocks[flagBlk], "\n")
-		if !strings.Contains(flagBody, "load atomic i32") || !strings.Contains(flagBody, "rtPreemptFlag") {
-			t.Fatalf("stride target block %s missing atomic load of rtPreemptFlag:\n%s", flagBlk, flagBody)
+		// Verify flagBlk loads rtPreemptFlag and branches to a block calling runtime.preemptCheck.
+		flagLines := blocks[flagBlk]
+		flagVal, flagPred, flagBr := "", "", ""
+		fTrue, fFalse := "", ""
+		for _, l := range flagLines {
+			if m := reIRFlagLoad.FindStringSubmatch(l); m != nil {
+				flagVal = m[1]
+				continue
+			}
+			if flagVal != "" {
+				if m := reIRFlagCmp.FindStringSubmatch(l); m != nil && m[3] == flagVal {
+					flagPred, flagBr = m[2], m[1]
+					continue
+				}
+			}
+			if flagBr != "" {
+				if m := reIRExpect.FindStringSubmatch(l); m != nil && m[2] == flagBr {
+					flagBr = m[1]
+					continue
+				}
+				if m := reIRCondBr.FindStringSubmatch(l); m != nil && m[1] == flagBr {
+					fTrue, fFalse = m[2], m[3]
+				}
+			}
+		}
+		if flagVal == "" || fTrue == "" {
+			t.Fatalf("stride target block %s missing atomic rtPreemptFlag load -> branch:\n%s", flagBlk, strings.Join(flagLines, "\n"))
+		}
+		preemptBlk := fTrue
+		if flagPred == "eq" {
+			preemptBlk = fFalse
+		}
+		preemptBody := strings.Join(blocks[preemptBlk], "\n")
+		if !strings.Contains(preemptBody, "runtime.preemptCheck") {
+			t.Fatalf("cold preempt block %s missing runtime.preemptCheck call:\n%s", preemptBlk, preemptBody)
 		}
 		return
 	}
-	t.Fatalf("CountedCallLoop LLVM IR missing guarded `and i64 ..., 1023 -> icmp eq/ne 0 -> br -> load atomic rtPreemptFlag` chain:\n%s", fnIR)
+	t.Fatalf("CountedCallLoop LLVM IR missing loop-header `and i64 ..., 1023 -> icmp eq/ne 0 -> br -> load atomic rtPreemptFlag -> runtime.preemptCheck` chain:\n%s", fnIR)
 }
 
 func extractAsmSection(asm, sym string, darwin bool) string {
