@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	llgoVersion   = "newgen-dev"
+	llgoVersion   = "dev"
 	llgoCommit    = ""
 	llgoBuildTime = ""
 )
@@ -20,7 +20,7 @@ var executablePath = os.Executable
 func formatVersion(clangVer string) string {
 	ver := strings.TrimSpace(llgoVersion)
 	if ver == "" {
-		ver = "newgen-dev"
+		ver = "dev"
 	}
 	parts := make([]string, 0, 4)
 	parts = append(parts, runtime.GOOS+"/"+runtime.GOARCH)

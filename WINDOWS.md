@@ -32,23 +32,23 @@ still updates its own process `PATH` to verify the installation.
 
 ## Versions and dependencies
 
-Pure-Go NewGen LLGo requires:
+LLGo requires:
 
 - **Go >= 1.24** (`install.ps1` installs Go **1.27.0** by default when no compatible Go is on `PATH`).
-- **Stock LLVM >= 16** with `clang.exe` and `lld-link.exe` (`install.ps1` pins WinGet `LLVM.LLVM` **22.1.8** by default, supports overriding via `LLGO_LLVM_VERSION`, and logs the resolved `clang --version`).
+- **Stock LLVM >= 16** (LLVM **23** recommended / CI-pinned) with `clang.exe` and `lld-link.exe` (`install.ps1` pins WinGet `LLVM.LLVM` **23.1.6** by default, supports overriding via `LLGO_LLVM_VERSION`, and logs the resolved `clang --version`).
 
-Unlike legacy v1.x releases, pure-Go NewGen LLGo no longer requires BDWGC,
+Unlike legacy v1.x releases, pure-Go LLGo no longer requires BDWGC,
 libffi, OpenSSL, libuv, zlib, cJSON, or SQLite to build standard Go programs.
 
 ## MSVC profile
 
 1. Install **Visual Studio 2022 Build Tools** with C++ build tools and a Windows SDK. For ARM64, include the ARM64 compiler tools and SDK libraries.
-2. Install stock **LLVM >= 16** (for example `winget install --id LLVM.LLVM --exact --version 22.1.8`). Set `LLGO_LLVM_VERSION` before running `install.ps1` to request a different WinGet version.
+2. Install stock **LLVM >= 16** (recommended: `winget install --id LLVM.LLVM --exact --version 23.1.6`). Set `LLGO_LLVM_VERSION` before running `install.ps1` to request a different WinGet version.
 3. Install **Go >= 1.24**.
 4. Enter the Visual Studio developer shell for the target architecture (providing `INCLUDE`, `LIB`, SDK tools, and CRT libraries) and ensure Go, `LLVM\bin`, and LLGo's `bin` directory are on `PATH`.
 
 > **Breaking change from legacy v1.x (`vcpkg` / `pkg-config` on MSVC):**
-> Because pure-Go NewGen builds do not depend on `bdw-gc`, `libffi`, or bundled
+> Because pure-Go LLGo builds do not depend on `bdw-gc`, `libffi`, or bundled
 > C libraries, `install.ps1` intentionally no longer bootstraps `vcpkg` or
 > creates an MSVC `pkg-config.cmd` wrapper by default. If your project uses
 > `#cgo pkg-config:` directives on MSVC, install `pkgconf` (for example via

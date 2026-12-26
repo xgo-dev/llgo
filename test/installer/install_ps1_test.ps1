@@ -58,6 +58,7 @@ try {
 }
 
 Assert-Equal $script:LLGoLLVMMinMajor 16
+Assert-Equal $script:LLGoLLVMDefaultVersion '23.1.6'
 if ($script:LLGoLLVMDefaultVersion -notmatch '^\d+\.\d+\.\d+$') {
   throw "Expected pinned default LLVM version, got: $script:LLGoLLVMDefaultVersion"
 }
