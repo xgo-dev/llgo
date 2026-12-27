@@ -14,6 +14,23 @@ const (
 	elfSHTLLVMAddrSig elf.SectionType = 0x6fff4c03
 )
 
+func elfPCRel32RelocType(mach elf.Machine) (rType uint32, useRela bool, ok bool) {
+	switch mach {
+	case elf.EM_X86_64:
+		return uint32(elf.R_X86_64_PC32), true, true
+	case elf.EM_AARCH64:
+		return uint32(elf.R_AARCH64_PREL32), true, true
+	case elf.EM_386:
+		return uint32(elf.R_386_PC32), false, true
+	case elf.EM_ARM:
+		return uint32(elf.R_ARM_REL32), false, true
+	case elf.EM_RISCV:
+		return uint32(elf.R_RISCV_32_PCREL), true, true
+	default:
+		return 0, false, false
+	}
+}
+
 func elfAbsPtrRelocType(mach elf.Machine, is64 bool) (rType uint32, useRela bool, ok bool) {
 	switch mach {
 	case elf.EM_X86_64:
@@ -61,6 +78,10 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 	absRType, useRela, ok := elfAbsPtrRelocType(ef.Machine, is64)
 	if !ok {
 		return nil, fmt.Errorf("objpcln: unsupported ELF machine %v", ef.Machine)
+	}
+	pcRel32Type, _, okRel32 := elfPCRel32RelocType(ef.Machine)
+	if !okRel32 {
+		return nil, fmt.Errorf("objpcln: unsupported ELF PC-relative machine %v", ef.Machine)
 	}
 
 	var (
@@ -268,7 +289,20 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 		return 0
 	})
 
-	newLocalCount := uint32(len(sortedFuncs))
+	var (
+		batch       CompactBatch
+		graph       *compactStringGraph
+		strSymCount uint32
+	)
+	if len(sortedFuncs) > 0 {
+		batch = EncodeCompactBatch(sortedFuncs)
+		graph = buildCompactStringGraph(batch, false)
+		if len(graph.RawStrings) > 0 {
+			strSymCount = 1
+		}
+	}
+
+	newLocalCount := uint32(len(sortedFuncs)) + strSymCount
 	symMap := make([]uint32, origSymCount)
 	nextLocal := uint32(1)
 	nextGlobal := uint32(keptLocalCount) + newLocalCount
@@ -334,9 +368,9 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 
 	newSymBytes := make([]byte, int(newLocalCount)*symEntSz)
 	var newShndxEntries []uint32
-	needExtendedShndx := newShndxIdx >= 0 || hasExtendedKeptSym || len(newSecs)+len(sortedFuncs)*3 >= int(elf.SHN_LORESERVE)
+	needExtendedShndx := newShndxIdx >= 0 || hasExtendedKeptSym || len(newSecs)+len(sortedFuncs)*4+2 >= int(elf.SHN_LORESERVE)
 	if needExtendedShndx {
-		newShndxEntries = make([]uint32, len(sortedFuncs))
+		newShndxEntries = make([]uint32, int(newLocalCount))
 	}
 
 	relType := elf.SHT_REL
@@ -354,7 +388,51 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 		relEntSz = 16
 	}
 
+	writeLocalSecSym := func(slot int, secIdx int) uint32 {
+		symOff := slot * symEntSz
+		shndxVal := uint16(secIdx)
+		if secIdx >= int(elf.SHN_LORESERVE) {
+			shndxVal = uint16(elf.SHN_XINDEX)
+		}
+		if needExtendedShndx {
+			newShndxEntries[slot] = uint32(secIdx)
+		}
+		if is64 {
+			newSymBytes[symOff+4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
+			bo.PutUint16(newSymBytes[symOff+6:symOff+8], shndxVal)
+		} else {
+			newSymBytes[symOff+12] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
+			bo.PutUint16(newSymBytes[symOff+14:symOff+16], shndxVal)
+		}
+		return uint32(keptLocalCount + slot)
+	}
+
+	var rawOffs []uint32
+	var strSecSymIdx uint32
+	if strSymCount > 0 {
+		var strBuf bytes.Buffer
+		rawOffs = make([]uint32, len(graph.RawStrings))
+		for i, s := range graph.RawStrings {
+			rawOffs[i] = uint32(strBuf.Len())
+			strBuf.WriteString(s)
+			strBuf.WriteByte(0)
+		}
+		strFlags := elf.SHF_ALLOC
+		var strEntSz uint64
+		if useRela {
+			strFlags |= elf.SHF_MERGE | elf.SHF_STRINGS
+			strEntSz = 1
+		}
+		strSecIdx := len(newSecs)
+		newSecs = append(newSecs, secEntry{
+			name: ".rodata.llgo_pcln_str", typ: elf.SHT_PROGBITS,
+			flags: strFlags, addralign: 1, entsize: strEntSz, data: strBuf.Bytes(),
+		})
+		strSecSymIdx = writeLocalSecSym(0, strSecIdx)
+	}
+
 	for i, f := range sortedFuncs {
+		cp := batch.Payloads[i]
 		funcSecNew := 0
 		if f.FuncSecIdx > 0 && f.FuncSecIdx < len(secMap) {
 			funcSecNew = secMap[f.FuncSecIdx]
@@ -368,33 +446,44 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 			grpFlag = elf.SHF_GROUP
 		}
 
+		payBytes := slices.Clone(cp.Bytes)
+		tgts := graph.Targets[i]
+		if !useRela {
+			for ri, rel := range cp.Relocs {
+				bo.PutUint32(payBytes[rel.Offset:rel.Offset+4], rawOffs[tgts[ri].Idx])
+			}
+		}
+
 		rodataIdx := len(newSecs)
 		newSecs = append(newSecs, secEntry{
 			name: fmt.Sprintf(".rodata.llgo_pcln.%d", i), typ: elf.SHT_PROGBITS,
-			flags: elf.SHF_ALLOC | grpFlag, addralign: 1, data: EncodePayload(f),
+			flags: elf.SHF_ALLOC | grpFlag, addralign: 1, data: payBytes,
 		})
+		paySymIdx := writeLocalSecSym(int(strSymCount)+i, rodataIdx)
 
-		symOff := i * symEntSz
-		shndxVal := uint16(rodataIdx)
-		if rodataIdx >= int(elf.SHN_LORESERVE) {
-			shndxVal = uint16(elf.SHN_XINDEX)
+		rodataRelIdx := 0
+		if len(cp.Relocs) > 0 {
+			roRelData := make([]byte, int(relEntSz)*len(cp.Relocs))
+			for ri, rel := range cp.Relocs {
+				var addend int64
+				if useRela {
+					addend = int64(rawOffs[tgts[ri].Idx])
+				}
+				off := uint64(ri) * relEntSz
+				writeELFRelocAddend(is64, bo, useRela, roRelData[off:off+relEntSz], uint64(rel.Offset), strSecSymIdx, pcRel32Type, addend)
+			}
+			rodataRelIdx = len(newSecs)
+			newSecs = append(newSecs, secEntry{
+				name: fmt.Sprintf("%srodata.llgo_pcln.%d", relPrefix, i), typ: relType,
+				flags: elf.SHF_INFO_LINK | grpFlag, link: uint32(newSymtabIdx),
+				info: uint32(rodataIdx), addralign: ptrSize, entsize: relEntSz, data: roRelData,
+			})
 		}
-		if needExtendedShndx {
-			newShndxEntries[i] = uint32(rodataIdx)
-		}
-		if is64 {
-			newSymBytes[symOff+4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
-			bo.PutUint16(newSymBytes[symOff+6:symOff+8], shndxVal)
-		} else {
-			newSymBytes[symOff+12] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
-			bo.PutUint16(newSymBytes[symOff+14:symOff+16], shndxVal)
-		}
-		paySymIdx := uint32(keptLocalCount + i)
 
 		entSize := int(ptrSize*2 + 8)
 		entData := make([]byte, entSize)
 		bo.PutUint32(entData[ptrSize*2:ptrSize*2+4], f.FnSize)
-		bo.PutUint32(entData[ptrSize*2+4:ptrSize*2+8], f.Flags)
+		bo.PutUint32(entData[ptrSize*2+4:ptrSize*2+8], cp.Flags)
 		pclnIdx := len(newSecs)
 		pclnFlags := elf.SHF_ALLOC | grpFlag
 		if writablePCLN {
@@ -422,11 +511,19 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 		})
 
 		if grpSecNew > 0 {
-			var members [12]byte
-			bo.PutUint32(members[0:4], uint32(rodataIdx))
-			bo.PutUint32(members[4:8], uint32(pclnIdx))
-			bo.PutUint32(members[8:12], uint32(relIdx))
-			newSecs[grpSecNew].data = append(newSecs[grpSecNew].data, members[:]...)
+			var members [16]byte
+			nMem := 0
+			bo.PutUint32(members[nMem:nMem+4], uint32(rodataIdx))
+			nMem += 4
+			if rodataRelIdx > 0 {
+				bo.PutUint32(members[nMem:nMem+4], uint32(rodataRelIdx))
+				nMem += 4
+			}
+			bo.PutUint32(members[nMem:nMem+4], uint32(pclnIdx))
+			nMem += 4
+			bo.PutUint32(members[nMem:nMem+4], uint32(relIdx))
+			nMem += 4
+			newSecs[grpSecNew].data = append(newSecs[grpSecNew].data, members[:nMem]...)
 		}
 	}
 
@@ -629,17 +726,21 @@ func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte,
 }
 
 func writeELFReloc(is64 bool, bo binary.ByteOrder, isRela bool, dst []byte, rOff uint64, symIdx, rType uint32) {
+	writeELFRelocAddend(is64, bo, isRela, dst, rOff, symIdx, rType, 0)
+}
+
+func writeELFRelocAddend(is64 bool, bo binary.ByteOrder, isRela bool, dst []byte, rOff uint64, symIdx, rType uint32, addend int64) {
 	if is64 {
 		bo.PutUint64(dst[0:8], rOff)
 		bo.PutUint64(dst[8:16], (uint64(symIdx)<<32)|uint64(rType))
 		if isRela {
-			bo.PutUint64(dst[16:24], 0)
+			bo.PutUint64(dst[16:24], uint64(addend))
 		}
 	} else {
 		bo.PutUint32(dst[0:4], uint32(rOff))
 		bo.PutUint32(dst[4:8], (symIdx<<8)|(rType&0xff))
 		if isRela {
-			bo.PutUint32(dst[8:12], 0)
+			bo.PutUint32(dst[8:12], uint32(int32(addend)))
 		}
 	}
 }
