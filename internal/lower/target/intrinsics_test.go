@@ -151,8 +151,10 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 		{"runtime.rtAtomicXadd32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicXchg32", []goir.TypeID{u32T}, []ssa.ValueID{p, i32a}},
 		{"runtime.rtAtomicLoad64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
+		{"runtime.rtAtomicLoadSeq64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
 		{"runtime.rtAtomicLoadRelaxed64", []goir.TypeID{u64T}, []ssa.ValueID{p}},
 		{"runtime.rtAtomicStore64", nil, []ssa.ValueID{p, i64a}},
+		{"runtime.rtAtomicStoreSeq64", nil, []ssa.ValueID{p, i64a}},
 		{"runtime.rtAtomicStoreRelaxed64", nil, []ssa.ValueID{p, i64a}},
 		{"runtime.rtAtomicCas64", []goir.TypeID{boolT}, []ssa.ValueID{p, i64a, i64b}},
 		{"runtime.rtAtomicXadd64", []goir.TypeID{u64T}, []ssa.ValueID{p, i64a}},
@@ -210,7 +212,7 @@ func TestTryLowerRuntimeAtomicAndPauseIntrinsics(t *testing.T) {
 			sawYield = true
 		}
 	}
-	if counts[lir.OpAtomicLoad] != 6 || counts[lir.OpAtomicStore] != 7 ||
+	if counts[lir.OpAtomicLoad] != 7 || counts[lir.OpAtomicStore] != 8 ||
 		counts[lir.OpAtomicCmpXchg] != 3 || counts[lir.OpAtomicRMW] != 5 ||
 		counts[lir.OpFence] != 1 || !sawYield || !sawSeqLoad || relaxedStores != 3 {
 		t.Fatalf("unexpected LIR atomic op counts: %+v sawYield=%v sawSeqLoad=%v relaxedStores=%d", counts, sawYield, sawSeqLoad, relaxedStores)

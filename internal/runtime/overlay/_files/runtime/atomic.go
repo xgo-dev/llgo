@@ -66,11 +66,19 @@ func rtAtomicLoad64(p *uint64) uint64 { return *p }
 
 //go:noinline
 //go:nosplit
+func rtAtomicLoadSeq64(p *uint64) uint64 { return *p }
+
+//go:noinline
+//go:nosplit
 func rtAtomicLoadRelaxed64(p *uint64) uint64 { return *p }
 
 //go:noinline
 //go:nosplit
 func rtAtomicStore64(p *uint64, v uint64) { *p = v }
+
+//go:noinline
+//go:nosplit
+func rtAtomicStoreSeq64(p *uint64, v uint64) { *p = v }
 
 //go:noinline
 //go:nosplit
@@ -197,6 +205,17 @@ func (mu *rtMutex) lock() {
 	mu.lockSlow()
 }
 
+//go:nosplit
+func (mu *rtMutex) lockWithM(mp *mState) {
+	if mp != nil {
+		mp.locks++
+	}
+	if rtAtomicCas32(&mu.state, 0, 1) {
+		return
+	}
+	mu.lockSlow()
+}
+
 //go:noinline
 //go:nosplit
 func (mu *rtMutex) lockSlow() {
@@ -214,16 +233,32 @@ func (mu *rtMutex) lockSlow() {
 	}
 }
 
+//go:noinline
+//go:nosplit
+func (mu *rtMutex) unlockSlow() {
+	osFutexWake(&mu.state, 1)
+}
+
 //go:nosplit
 func (mu *rtMutex) unlock() {
 	if rtAtomicXchg32(&mu.state, 0) == 2 {
-		osFutexWake(&mu.state, 1)
+		mu.unlockSlow()
 	}
 	var mp *mState
 	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
 		mp = &gMainM
 	} else {
 		mp = gTLS.m
+	}
+	if mp != nil {
+		mp.locks--
+	}
+}
+
+//go:nosplit
+func (mu *rtMutex) unlockWithM(mp *mState) {
+	if rtAtomicXchg32(&mu.state, 0) == 2 {
+		mu.unlockSlow()
 	}
 	if mp != nil {
 		mp.locks--

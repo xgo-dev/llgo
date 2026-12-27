@@ -513,10 +513,10 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 				case *ast.ExprStmt:
 					if ce, ok := s.X.(*ast.CallExpr); ok {
 						switch callName(ce.Fun) {
-						case "lock", "rtTimerLockForPush", "chanLockRaw", "chanLockM", "selectLockOrderM":
+						case "lock", "lockWithM", "lockForPushWithM", "chanLockRaw", "chanLockM", "selectLockOrderM":
 							held++
 							continue
-						case "unlock", "selectUnlockOrder", "chanUnlockRaw", "chanUnlockM", "selectUnlockOrderM":
+						case "unlock", "unlockWithM", "selectUnlockOrder", "chanUnlockRaw", "chanUnlockM", "selectUnlockOrderM":
 							if held > 0 {
 								held--
 							}
@@ -574,9 +574,15 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		initHeld int
 	}{
 		{"netpoll.go", "rtPollWait", 0},
-		{"sync_time.go", "rtSemaAcquire", 0},
-		{"sync_time.go", "rtNotifyWait", 0},
-		{"sync_time.go", "rtTimerHeapPushLocked", 1},
+		{"sync_sema.go", "rtSemaAcquire", 0},
+		{"sync_sema.go", "rtNotifyWait", 0},
+		{"timer_heap.go", "lockForPushWithM", 0},
+		{"timer_heap.go", "growHeapForPushSlow", 1},
+		{"timer_heap.go", "addHeapLocked", 1},
+		{"timer_api.go", "rtTimerPushNew", 0},
+		{"timer_api.go", "rtTimerStop", 0},
+		{"timer_api.go", "rtTimerReset", 0},
+		{"timer_poll.go", "rtSleepNs", 0},
 		{"chan_sync_time.go", "chansend", 0},
 		{"chan_sync_time.go", "chanrecv", 0},
 		{"chan_sync_time.go", "chanrecvGo", 0},
@@ -604,18 +610,9 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 
 	// Negative mutants: verify inserting coroPoolAlloc under chanLockRaw or
 	// selectLockOrderM is caught by checkLockNesting.
-	for _, mut := range []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "chanLockRaw_coroPoolAlloc",
-			src:  "package runtime\nfunc f() { chanLockRaw(ch); coroPoolAlloc(8); chanUnlockRaw(ch) }\n",
-		},
-		{
-			name: "selectLockOrderM_coroPoolAlloc",
-			src:  "package runtime\nfunc f() { selectLockOrderM(p, n, mp); coroPoolAlloc(8); selectUnlockOrderM(p, n, mp) }\n",
-		},
+	for _, mut := range []struct{ name, src string }{
+		{"chanLockRaw_coroPoolAlloc", "package runtime\nfunc f() { chanLockRaw(ch); coroPoolAlloc(8); chanUnlockRaw(ch) }\n"},
+		{"selectLockOrderM_coroPoolAlloc", "package runtime\nfunc f() { selectLockOrderM(p, n, mp); coroPoolAlloc(8); selectUnlockOrderM(p, n, mp) }\n"},
 	} {
 		mf, err := parser.ParseFile(token.NewFileSet(), mut.name+".go", mut.src, 0)
 		if err != nil {
@@ -627,9 +624,9 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		}
 	}
 
-	// 4. Multi-M timer poll serialization and in-flight count accounting.
+	// 4. Multi-M timer poll in-flight firing count accounting.
 	for _, fnName := range []string{"rtTimersPoll", "rtTimerCount"} {
-		fn := parseFunc("sync_time.go", fnName)
+		fn := parseFunc("timer_poll.go", fnName)
 		found := false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && id.Name == "rtTimersRunning" {
@@ -638,7 +635,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 			return true
 		})
 		if !found {
-			t.Fatalf("sync_time.go:%s must reference rtTimersRunning to serialize multi-M timer firing", fnName)
+			t.Fatalf("timer_poll.go:%s must reference rtTimersRunning to account for in-flight timer callbacks", fnName)
 		}
 	}
 
@@ -719,8 +716,8 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		{"stdlib_hooks.go", "syncCanSpin"},
 		{"stdlib_hooks.go", "internalSyncDoSpin"},
 		{"stdlib_hooks.go", "syncDoSpin"},
-		{"sync_time.go", "rtSyncCanSpin"},
-		{"sync_time.go", "rtSyncDoSpin"},
+		{"sync_sema.go", "rtSyncCanSpin"},
+		{"sync_sema.go", "rtSyncDoSpin"},
 		{"sched_coro.go", "rtNumCPU"},
 	} {
 		fn := parseFunc(tc.file, tc.fn)
@@ -733,7 +730,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 			return true
 		})
 	}
-	semaRel := parseFunc("sync_time.go", "rtSemaRelease")
+	semaRel := parseFunc("sync_sema.go", "rtSemaRelease")
 	foundSeqNwait := false
 	ast.Inspect(semaRel.Body, func(n ast.Node) bool {
 		if ce, ok := n.(*ast.CallExpr); ok && callName(ce.Fun) == "rtAtomicLoadSeq32" {
@@ -742,6 +739,6 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		return true
 	})
 	if !foundSeqNwait {
-		t.Fatal("sync_time.go:rtSemaRelease must use rtAtomicLoadSeq32(&lst.nwait) for RCsc Dekker ordering")
+		t.Fatal("sync_sema.go:rtSemaRelease must use rtAtomicLoadSeq32(&lst.nwait) for RCsc Dekker ordering")
 	}
 }
