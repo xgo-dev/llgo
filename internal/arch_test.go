@@ -69,6 +69,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/bincodec":          {stdlibOnly: true},
 	"internal/bitvec":            {stdlibOnly: true},
 	"internal/diskcache":         {stdlibOnly: true},
+	"internal/dwarfcompress":     {stdlibOnly: true},
+	"internal/sizereport":        {stdlibOnly: true},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
