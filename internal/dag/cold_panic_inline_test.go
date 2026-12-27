@@ -81,7 +81,16 @@ func poolRoundTrip() any {
 	return v
 }
 
+var testMu sync.Mutex
+
+//go:noinline
+func mutexRoundTrip() {
+	testMu.Lock()
+	testMu.Unlock()
+}
+
 func main() {
+	mutexRoundTrip()
 	println(hotCaller(10), hugeCaller(10), poolRoundTrip() != nil)
 }
 `
@@ -172,6 +181,18 @@ func TestE2E_ColdPanicInlineAndRuntimeHelpers(t *testing.T) {
 			syncArt := arts["sync"]
 			if syncArt == nil || syncArt.IR == "" {
 				t.Fatalf("%s: missing sync package IR", tc.name)
+			}
+			if intSyncArt := arts["internal/sync"]; intSyncArt != nil && intSyncArt.IR != "" {
+				unlockIR := llvm.ExtractFuncIR(intSyncArt.IR, "(*internal/sync.Mutex).Unlock")
+				if unlockIR == "" {
+					t.Fatalf("%s: missing IR for (*internal/sync.Mutex).Unlock", tc.name)
+				}
+				if !strings.Contains(unlockIR, `"(*internal/sync.Mutex).unlockSlow"`) {
+					t.Fatalf("%s: (*internal/sync.Mutex).unlockSlow must stay out-of-line from Unlock:\n%s", tc.name, unlockIR)
+				}
+				if strings.Contains(unlockIR, "runtime.gcPush") {
+					t.Fatalf("%s: (*internal/sync.Mutex).Unlock must keep zero gcPush calls:\n%s", tc.name, unlockIR)
+				}
 			}
 			for _, sym := range []string{"(*sync.Pool).Get", "(*sync.Pool).Put"} {
 				poolIR := llvm.ExtractFuncIR(syncArt.IR, sym)

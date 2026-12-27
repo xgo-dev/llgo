@@ -209,11 +209,40 @@ func TestColdPanicNegativeGates(t *testing.T) {
 	ibFast.Set(goir.Ret(ix))
 	fnInf := p.AddFunc(fbInf)
 
-	// Callers (two callers for HugeWithColdPanic so thin-wrapper budget does not apply).
+	// 5. Loop-bearing slow-path helper (~68 hot ops + loop + cold fatal) MUST
+	// incur the loop inline-cost penalty (> DefaultMaxCost) and stay out-of-line
+	// so fast-path wrappers (like Mutex.Unlock) keep zero fast-path GC shadow pushes.
+	fatalSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+	p.NewFunc("internal/sync.fatal", fatalSig)
+	symFatal := p.AddSymbol("internal/sync.fatal")
+	fbSlowLoop := p.NewFuncBuilder("example.com/neg.SlowLoopWithColdFatal", fnSig)
+	slb0 := fbSlowLoop.NewBlock()
+	slbFatal := fbSlowLoop.NewBlock()
+	slbLoop := fbSlowLoop.NewBlock()
+	slbRet := fbSlowLoop.NewBlock()
+	slx := fbSlowLoop.Param(0)
+	slc0 := slb0.AddConstInt(i64, 0)
+	slc1 := slb0.AddConstInt(i64, 1)
+	slBad := slb0.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, slx, slc0.ID())
+	slb0.Set(goir.If(slBad.ID(), slbFatal.BlockID(), slbLoop.BlockID()))
+	_, _ = slbFatal.AddCall(fbSlowLoop.InitMem(), symFatal, nil)
+	slbFatal.Set(goir.Unreachable())
+	slPhi := slbLoop.AddPhi(i64, slx)
+	slAcc := slPhi.ID()
+	for range 64 {
+		slAcc = slbLoop.AddOp(goir.OpXor, i64, 0, 0, 0, 0, slAcc, slc1.ID()).ID()
+	}
+	slCont := slbLoop.AddOp(goir.OpCmpNE, boolT, 0, 0, 0, 0, slAcc, slc0.ID())
+	slbLoop.Set(goir.If(slCont.ID(), slbLoop.BlockID(), slbRet.BlockID()).WithEdgePhis(0, goir.PhiIncoming{Phi: slPhi.ID(), Value: slAcc}))
+	slbRet.Set(goir.Ret(slAcc))
+	fnSlowLoop := p.AddFunc(fbSlowLoop)
+
+	// Callers (multiple calls so thin-wrapper budget does not apply).
 	symHuge := p.AddSymbol("example.com/neg.HugeWithColdPanic")
 	symAlways := p.AddSymbol("example.com/neg.AlwaysPanic")
 	symRec := p.AddSymbol("example.com/neg.ColdWithRecover")
 	symInf := p.AddSymbol("example.com/neg.InfiniteSpin")
+	symSlowLoop := p.AddSymbol("example.com/neg.SlowLoopWithColdFatal")
 
 	callerFB := p.NewFuncBuilder("example.com/neg.Caller", fnSig)
 	cb := callerFB.NewBlock()
@@ -222,8 +251,9 @@ func TestColdPanicNegativeGates(t *testing.T) {
 	r1, m1 := cb.AddCall(m, symHuge, []goir.TypeID{i64}, cx)
 	r2, m2 := cb.AddCall(m1.ID(), symAlways, []goir.TypeID{i64}, r1[0].ID())
 	r3, m3 := cb.AddCall(m2.ID(), symRec, []goir.TypeID{i64}, r2[0].ID())
-	r4, _ := cb.AddCall(m3.ID(), symInf, []goir.TypeID{i64}, r3[0].ID())
-	cb.Set(goir.Ret(r4[0].ID()))
+	r4, m4 := cb.AddCall(m3.ID(), symInf, []goir.TypeID{i64}, r3[0].ID())
+	r5, _ := cb.AddCall(m4.ID(), symSlowLoop, []goir.TypeID{i64}, r4[0].ID())
+	cb.Set(goir.Ret(r5[0].ID()))
 	_ = p.AddFunc(callerFB)
 	p.Freeze()
 
@@ -239,6 +269,9 @@ func TestColdPanicNegativeGates(t *testing.T) {
 	if c := inline.ComputeCost(fnInf); c <= inline.DefaultMaxCost {
 		t.Fatalf("InfiniteSpin cost = %d, want > %d (infinite loop must not be marked cold)", c, inline.DefaultMaxCost)
 	}
+	if c := inline.ComputeCost(fnSlowLoop); c <= inline.DefaultMaxCost {
+		t.Fatalf("SlowLoopWithColdFatal cost = %d, want > %d (loop penalty must prevent inlining slow loops)", c, inline.DefaultMaxCost)
+	}
 
 	work := p.Derive()
 	if err := inline.Run(work, nil, inline.Options{MaxCost: inline.DefaultMaxCost}); err != nil {
@@ -253,6 +286,7 @@ func TestColdPanicNegativeGates(t *testing.T) {
 		"example.com/neg.AlwaysPanic",
 		"example.com/neg.ColdWithRecover",
 		"example.com/neg.InfiniteSpin",
+		"example.com/neg.SlowLoopWithColdFatal",
 	} {
 		if !strings.Contains(dump, sym) {
 			t.Fatalf("negative gate failed: %s must NOT be inlined:\n%s", sym, dump)

@@ -579,8 +579,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	inlineCost := ComputeInlineCost(f)
 	if inlineCost < 0 {
 		disallowInline = true
-	} else if fs.HasLoop {
-		inlineCost += 20
 	}
 
 	fs.DirectCalls = sortedKeys(directCalls)

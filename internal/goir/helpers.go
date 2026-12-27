@@ -175,6 +175,9 @@ func ComputeInlineCost(fn Func) int32 {
 	if !hasRet {
 		return -1
 	}
+	if fn.HasLoops() {
+		cost += 20
+	}
 	return cost
 }
 
