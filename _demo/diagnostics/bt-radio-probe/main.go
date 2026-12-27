@@ -44,6 +44,9 @@ func btEmsDump()
 //go:linkname btIntrLineDump C.llgo_bt_intr_line_dump
 func btIntrLineDump()
 
+//go:linkname btIsrSlotsDump C.llgo_osal_isr_slots_dump
+func btIsrSlotsDump()
+
 //go:linkname btPmuDump C.llgo_bt_pmu_dump
 func btPmuDump()
 
@@ -102,6 +105,7 @@ func main() {
 		println("irq probe", i, "trap", int(trapCountGet()-c0), "yield", int(isrYieldGet()-y0), "pc=0x", pcHex(isrPcLastGet()))
 		if i == 2 {
 			btIntrLineDump()
+			btIsrSlotsDump()
 		}
 	}
 

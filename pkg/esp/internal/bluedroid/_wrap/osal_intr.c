@@ -935,6 +935,15 @@ void llgo_osal_clic_dispatch(uint32_t raw_mcause) {
     OSAL_REG32(OSAL_CLIC_CTRL_BASE + 4u * cause) &= ~(1u << 8);
 }
 
+void llgo_osal_isr_slots_dump(void) {
+    for (uint32_t i = 0; i < OSAL_INT_COUNT; i++) {
+        if (s_rom_slots[i].fn != 0) {
+            printf("[isr] slot %u fn=%p arg=%p\n", (unsigned)i,
+                   (void *)s_rom_slots[i].fn, s_rom_slots[i].arg);
+        }
+    }
+}
+
 void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     if (n < 0 || (uint32_t)n >= OSAL_INT_COUNT) {
         return;
