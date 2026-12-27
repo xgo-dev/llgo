@@ -68,7 +68,13 @@ var packageLayerRules = map[string]layerRule{
 	// Internal strictly one-way compiler pipeline
 	"internal/bincodec":                   {stdlibOnly: true},
 	"internal/bitvec":                     {stdlibOnly: true},
+	"internal/debugabi":                   {stdlibOnly: true},
+	"internal/debuggers/gdb":              {allowedModuleImports: []string{"target", "toolchain", "internal/debugabi"}},
+	"internal/debuggers/lldb":             {allowedModuleImports: []string{"target", "toolchain", "internal/debugabi"}},
+	"internal/debuggers/session":          {allowedModuleImports: []string{"target", "toolchain", "internal/debugabi", "internal/debuggers/gdb", "internal/debuggers/lldb"}},
 	"internal/diskcache":                  {stdlibOnly: true},
+	"internal/dwarfcompress":              {stdlibOnly: true},
+	"internal/sizereport":                 {stdlibOnly: true},
 	"internal/gohex":                      {stdlibOnly: true},
 	"internal/firmware":                   {allowedModuleImports: []string{"target", "toolchain", "internal/gohex"}},
 	"internal/wasmworkers":                {allowedModuleImports: []string{"target"}},

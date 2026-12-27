@@ -25,18 +25,19 @@ import (
 // Options configures Stage 4 optimization passes, cross-package body lookup,
 // debug flags, and verification.
 type Options struct {
-	Target      *target.Spec
-	CallConv    directive.CallConv
-	Cache       *ssa.Cache
-	ReadBody    inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
-	Passes      []Pass                   // Optional pass list override (defaults to DefaultPasses())
-	SSAFuncDump string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
-	DumpWriter  io.Writer                // Output sink for SSAFuncDump
-	DiagWriter  io.Writer                // Output sink for -m / -d=prove diagnostics
-	DebugOpt    int                      // -m verbosity (inline, escape, devirtualize)
-	DebugProve  int                      // -d=prove verbosity
-	CheckIR     bool                     // -d=checkir: run work.Verify() after every pass
-	SpecFacts   map[string]ipa.FuncFacts // Optional overlay populated by devirtualize and consumed by escape
+	Target          *target.Spec
+	CallConv        directive.CallConv
+	Cache           *ssa.Cache
+	ReadBody        inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
+	ReadRuntimeBody inline.BodyReader        // Optional audited runtime helper body lookup for inline
+	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
+	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
+	DumpWriter      io.Writer                // Output sink for SSAFuncDump
+	DiagWriter      io.Writer                // Output sink for -m / -d=prove diagnostics
+	DebugOpt        int                      // -m verbosity (inline, escape, devirtualize)
+	DebugProve      int                      // -d=prove verbosity
+	CheckIR         bool                     // -d=checkir: run work.Verify() after every pass
+	SpecFacts       map[string]ipa.FuncFacts // Optional overlay populated by devirtualize and consumed by escape
 }
 
 // Pass describes one strictly forward Stage 4 optimization pass mutating the
@@ -67,12 +68,13 @@ func DefaultPasses() []Pass {
 			Name: "inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return inline.Run(work, facts, inline.Options{
-					Target:     opts.Target,
-					MaxCost:    inline.DefaultMaxCost,
-					ReadBody:   opts.ReadBody,
-					Cache:      opts.Cache,
-					Debug:      opts.DebugOpt,
-					DiagWriter: opts.DiagWriter,
+					Target:          opts.Target,
+					MaxCost:         inline.DefaultMaxCost,
+					ReadBody:        opts.ReadBody,
+					ReadRuntimeBody: opts.ReadRuntimeBody,
+					Cache:           opts.Cache,
+					Debug:           opts.DebugOpt,
+					DiagWriter:      opts.DiagWriter,
 				})
 			},
 		},

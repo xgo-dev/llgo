@@ -12,7 +12,7 @@ func inlineCallerCFG(
 	typeIdx *goir.TypeMapper,
 	caller goir.Func,
 	callerDT *ssa.DomTree,
-	lookupSite func(ssa.ValueID) (goir.Func, bool, bool),
+	lookupSite func(ssa.ValueID) (goir.Func, bool, bool, bool),
 ) error {
 	rpo := callerDT.RPO()
 	nOldBlocks := caller.NumBlocks()
@@ -84,13 +84,13 @@ func inlineCallerCFG(
 			}
 
 			if v.Op() == goir.OpCall {
-				if callee, crossPkg, doInline := lookupSite(oldID); doInline {
+				if callee, crossPkg, runtimeHelper, doInline := lookupSite(oldID); doInline {
 					callMem := valMap[v.MemoryArg()]
 					callArgs := make([]ssa.ValueID, v.NumArgs())
 					for ai := range v.NumArgs() {
 						callArgs[ai] = valMap[v.ArgID(ai)]
 					}
-					nextBlk, outRes, outMem, err := spliceCallee(pkg, typeIdx, fb, curBlk, callMem, callArgs, v, callee, crossPkg)
+					nextBlk, outRes, outMem, err := spliceCallee(pkg, typeIdx, fb, curBlk, callMem, callArgs, v, callee, crossPkg, runtimeHelper)
 					if err != nil {
 						return err
 					}
@@ -104,7 +104,7 @@ func inlineCallerCFG(
 				}
 			}
 
-			newID, elems, err := cloneInst(pkg, typeIdx, nil, fb, curBlk, caller, v, valMap, false, nil)
+			newID, elems, err := cloneInst(pkg, typeIdx, nil, fb, curBlk, caller, v, valMap, false, false, nil)
 			if err != nil {
 				return err
 			}
@@ -178,17 +178,24 @@ func spliceCallee(
 	callVal goir.Value,
 	callee goir.Func,
 	crossPkg bool,
+	runtimeHelper bool,
 ) (contBlk ssa.BlockID, results []ssa.ValueID, outMem ssa.ValueID, err error) {
 	dbg := newInlineDebugCtx(pkg, fb, callee, callVal, crossPkg)
 	var typeMemo map[goir.TypeID]goir.TypeID
 	if crossPkg {
 		typeMemo = make(map[goir.TypeID]goir.TypeID, 16)
 	}
+	mapType := func(t goir.Type) (goir.TypeID, error) {
+		if runtimeHelper {
+			return mapRuntimeType(typeIdx, t, typeMemo)
+		}
+		return typeIdx.MapType(t, crossPkg, typeMemo)
+	}
 	sig := callee.Sig()
 	nRes := sig.NumResults()
 	resTypes := make([]goir.TypeID, nRes)
 	for ri := range nRes {
-		rt, terr := typeIdx.MapType(sig.Result(ri), crossPkg, typeMemo)
+		rt, terr := mapType(sig.Result(ri))
 		if terr != nil {
 			return 0, nil, ssa.NoValue, terr
 		}
@@ -222,7 +229,7 @@ func spliceCallee(
 					continue
 				}
 			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, entryBlk, callee, cv, cMap, crossPkg, dbg)
+			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, entryBlk, callee, cv, cMap, crossPkg, runtimeHelper, dbg)
 			if cerr != nil {
 				return 0, nil, ssa.NoValue, cerr
 			}
@@ -379,7 +386,7 @@ func spliceCallee(
 			if cv.Op() != goir.OpPhi {
 				break
 			}
-			tid, terr := typeIdx.MapType(cv.Type(), crossPkg, typeMemo)
+			tid, terr := mapType(cv.Type())
 			if terr != nil {
 				return 0, nil, ssa.NoValue, terr
 			}
@@ -436,7 +443,7 @@ func spliceCallee(
 					continue
 				}
 			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, nb, callee, cv, cMap, crossPkg, dbg)
+			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, nb, callee, cv, cMap, crossPkg, runtimeHelper, dbg)
 			if cerr != nil {
 				return 0, nil, ssa.NoValue, cerr
 			}
@@ -559,15 +566,22 @@ func cloneInst(
 	v goir.Value,
 	valMap map[ssa.ValueID]ssa.ValueID,
 	crossPkg bool,
+	runtimeHelper bool,
 	dbg *inlineDebugCtx,
 ) (ssa.ValueID, []ssa.ValueID, error) {
+	mapType := func(t goir.Type) (goir.TypeID, error) {
+		if runtimeHelper {
+			return mapRuntimeType(typeIdx, t, typeMemo)
+		}
+		return typeIdx.MapType(t, crossPkg, typeMemo)
+	}
 	switch v.Op() {
 	case goir.OpInitMem:
 		return fb.InitMem(), nil, nil
 	case goir.OpParam:
 		return fb.Param(int(v.AuxInt())), nil, nil
 	case goir.OpConstInt:
-		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
+		tid, err := mapType(v.Type())
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -575,7 +589,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpConstNil:
-		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
+		tid, err := mapType(v.Type())
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -583,7 +597,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpConstString:
-		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
+		tid, err := mapType(v.Type())
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -591,7 +605,7 @@ func cloneInst(
 		fb.Value(id).SetFlags(v.Flags())
 		return id, nil, nil
 	case goir.OpUndef:
-		tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
+		tid, err := mapType(v.Type())
 		if err != nil {
 			return ssa.NoValue, nil, err
 		}
@@ -603,6 +617,11 @@ func cloneInst(
 	args := make([]ssa.ValueID, v.NumArgs())
 	for ai := range v.NumArgs() {
 		args[ai] = valMap[v.ArgID(ai)]
+	}
+	if runtimeHelper {
+		if id, handled, err := tryCloneErasedRuntimeInst(typeIdx, typeMemo, fb, blk, v, args, valMap, dbg); handled {
+			return id, nil, err
+		}
 	}
 	auxSym := goir.SymID(0)
 	if v.Op().UsesAuxSym() {
@@ -619,7 +638,7 @@ func cloneInst(
 			if !ok {
 				return ssa.NoValue, nil, fmt.Errorf("inline: cannot resolve auxType %d for %s", v.AuxType(), v.Op())
 			}
-			tid, err := typeIdx.MapType(t, true, typeMemo)
+			tid, err := mapType(t)
 			if err != nil {
 				return ssa.NoValue, nil, err
 			}
@@ -635,7 +654,7 @@ func cloneInst(
 			nRes := v.Type().NumTupleElems() - 1
 			resTypes = make([]goir.TypeID, nRes)
 			for ri := range nRes {
-				tid, err := typeIdx.MapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
+				tid, err := mapType(v.Type().TupleElem(ri))
 				if err != nil {
 					return ssa.NoValue, nil, err
 				}
@@ -662,7 +681,7 @@ func cloneInst(
 		nRes := v.Type().NumTupleElems() - 1
 		resTypes := make([]goir.TypeID, nRes)
 		for ri := range nRes {
-			tid, err := typeIdx.MapType(v.Type().TupleElem(ri), crossPkg, typeMemo)
+			tid, err := mapType(v.Type().TupleElem(ri))
 			if err != nil {
 				return ssa.NoValue, nil, err
 			}
@@ -682,7 +701,7 @@ func cloneInst(
 		return ssa.NoValue, elems, nil
 	}
 
-	tid, err := typeIdx.MapType(v.Type(), crossPkg, typeMemo)
+	tid, err := mapType(v.Type())
 	if err != nil {
 		return ssa.NoValue, nil, err
 	}
@@ -691,49 +710,16 @@ func cloneInst(
 		memArg = valMap[v.MemoryArg()]
 	}
 	nv := fb.Block(blk).AddOp(v.Op(), tid, memArg, v.AuxInt(), auxSym, auxType, args...)
-	nv.SetFlags(v.Flags())
+	flags := v.Flags()
+	if runtimeHelper && srcFn.IsNoSplit() {
+		switch v.Op() {
+		case goir.OpNilCheck:
+			flags |= goir.FlagNonNil
+		case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
+			flags |= goir.FlagInBounds
+		}
+	}
+	nv.SetFlags(flags)
 	stampDebug(fb, nv.ID(), v, dbg)
 	return nv.ID(), nil, nil
-}
-
-// computeCalleeFrontiers computes dominance frontiers for callee without
-// mutating cdt so a cached shared DomTree remains safe for concurrent readers.
-func computeCalleeFrontiers(callee goir.Func, cdt *ssa.DomTree) [][]ssa.BlockID {
-	n := callee.NumBlocks()
-	rpo := cdt.RPO()
-	reachable := make([]bool, n)
-	for _, b := range rpo {
-		reachable[b] = true
-	}
-	df := make([][]ssa.BlockID, n)
-	hasEdge := make([]map[ssa.BlockID]bool, n)
-	for _, b := range rpo {
-		cb := callee.Block(b)
-		if cb.NumPreds() < 2 {
-			continue
-		}
-		idomB := cdt.IDom(b)
-		for i := range cb.NumPreds() {
-			p := cb.Pred(i)
-			if uint64(p) >= uint64(n) || !reachable[p] {
-				continue
-			}
-			runner := p
-			for runner != ssa.NoBlock && runner != idomB {
-				if hasEdge[runner] == nil {
-					hasEdge[runner] = make(map[ssa.BlockID]bool)
-				}
-				if !hasEdge[runner][b] {
-					hasEdge[runner][b] = true
-					df[runner] = append(df[runner], b)
-				}
-				parent := cdt.IDom(runner)
-				if runner == parent {
-					break
-				}
-				runner = parent
-			}
-		}
-	}
-	return df
 }

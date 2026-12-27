@@ -580,7 +580,13 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 		condExpr := fs.valExpr[int(cond.ID)]
 		likely := cond.Flags&FlagLikely != 0
 		unlikely := cond.Flags&FlagUnlikely != 0
-		if likely != unlikely && (cond.Op != lir.OpLLVMIntrinsic || cond.AuxSym != "llvm.expect.i1") {
+		isExpect := cond.Op == lir.OpLLVMIntrinsic && cond.AuxSym == "llvm.expect.i1"
+		if isExpect && cond.NumArgs() == 2 {
+			if wantV := cond.Arg(1); wantV.Op == lir.OpConstInt {
+				likely, unlikely = wantV.AuxInt != 0, wantV.AuxInt == 0
+			}
+		}
+		if likely != unlikely && !isExpect {
 			const expectSym = "llvm.expect.i1"
 			e.registerIntrinsic(expectSym, "i1", []string{"i1", "i1"}, nil)
 			expTmp := fs.nextTmp("expect")
@@ -605,6 +611,10 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 		e.out.WriteString(blockLabel(int(b.Succ(0))))
 		e.out.WriteString(", label %")
 		e.out.WriteString(blockLabel(int(b.Succ(1))))
+		if likely != unlikely {
+			e.out.WriteString(", !prof !")
+			e.out.WriteString(strconv.Itoa(e.internBranchWeightsMD(likely)))
+		}
 		e.out.WriteByte('\n')
 		return nil
 

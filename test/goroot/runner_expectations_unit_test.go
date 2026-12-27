@@ -208,7 +208,6 @@ func TestObservedNotApplicableCasesAreGlobal(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
 	cases := []testCase{
-		{RelPath: "finprofiled.go", Directive: "run"},
 		{RelPath: "maymorestack.go", Directive: "run"},
 		{RelPath: "peano.go", Directive: "run"},
 		{RelPath: "uintptrescapes.go", Directive: "rundir"},
@@ -238,10 +237,15 @@ func TestObservedFailuresHaveXFailClassifications(t *testing.T) {
 		platform string
 		tc       testCase
 	}{
+		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "finprofiled.go", Directive: "run"}},
+		{version: "go1.27.0", platform: "wasip1/wasm", tc: testCase{RelPath: "finprofiled.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "wasip1/wasm", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "windows-msvc/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue4405.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue20789.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "bombad.go", Directive: "errorcheck"}},
 	}
 	for _, tt := range tests {
 		if match, _ := cfg.Match(tt.version, tt.platform, tt.tc); !match {
@@ -253,66 +257,73 @@ func TestObservedFailuresHaveXFailClassifications(t *testing.T) {
 func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
-	tests := []struct {
+	na := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
+	type passCase struct {
 		version  string
 		platform string
 		tc       testCase
-	}{
-		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "linux/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-mingw/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.26.7", platform: "windows-msvc/amd64", tc: testCase{RelPath: "linkmain_run.go", Directive: "run"}},
-		{version: "go1.26.7", platform: "windows-msvc/386", tc: testCase{RelPath: "fixedbugs/issue23305.go", Directive: "run"}},
-		{version: "go1.26.7", platform: "windows-msvc/386", tc: testCase{RelPath: "fixedbugs/issue42032.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue5089.go", Directive: "errorcheck"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue14646.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue4618.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "index0.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "windows-mingw/386", tc: testCase{RelPath: "index0.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.26.7", platform: "darwin/arm64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.26.7", platform: "windows-msvc/amd64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "windows-msvc/arm64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.26.0", platform: "linux/amd64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
-		{version: "go1.27.0", platform: "windows-msvc/arm64", tc: testCase{RelPath: "fixedbugs/issue40954.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/amd64", tc: testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
-		{version: "go1.26.7", platform: "linux/amd64", tc: testCase{RelPath: "convert5.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/amd64", tc: testCase{RelPath: "convert5.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-mingw/amd64", tc: testCase{RelPath: "convert5.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "fixedbugs/bug356.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-mingw/386", tc: testCase{RelPath: "fixedbugs/bug356.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue52612.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "typeparam/dictionaryCapture-noinline.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue68525.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue58300.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue58300b.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue22662.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue5856.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "inline_literal.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "winbatch.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue78081.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue79186.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "fixedbugs/issue5162.go", Directive: "runoutput"}},
+	}
+	var tests []passCase
+	for _, platform := range []string{
+		"linux/amd64", "linux/arm64", "darwin/arm64", "darwin/amd64",
+		"windows-msvc/amd64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-msvc/386",
+	} {
+		tests = append(tests, passCase{"go1.27.0", platform, testCase{RelPath: "finprofiled.go", Directive: "run"}})
+		if platform != "windows-msvc/arm64" && platform != "windows-msvc/386" {
+			tests = append(tests, passCase{"go1.27.0", platform, testCase{RelPath: "heapsampling.go", Directive: "run"}})
+		}
+	}
+	for _, errCase := range []string{"fixedbugs/issue4776.go", "fixedbugs/issue13266.go", "fixedbugs/bug050.go"} {
+		tests = append(tests, passCase{"go1.27.0", "darwin/arm64", testCase{RelPath: errCase, Directive: "errorcheck"}})
+	}
+	tests = append(tests, []passCase{
+		{"go1.26.7", "windows-msvc/amd64", testCase{RelPath: "linkmain_run.go", Directive: "run"}},
+		{"go1.26.7", "windows-msvc/386", testCase{RelPath: "fixedbugs/issue23305.go", Directive: "run"}},
+		{"go1.26.7", "windows-msvc/386", testCase{RelPath: "fixedbugs/issue42032.go", Directive: "run"}},
+		{"go1.27.0", "js/wasm", testCase{RelPath: "fixedbugs/issue5089.go", Directive: "errorcheck"}},
+		{"go1.27.0", "js/wasm", testCase{RelPath: "fixedbugs/issue14646.go", Directive: "run"}},
+		{"go1.27.0", "js/wasm", testCase{RelPath: "fixedbugs/issue4618.go", Directive: "run"}},
+		{"go1.27.0", "darwin/arm64", testCase{RelPath: "index0.go", Directive: "runoutput"}},
+		{"go1.27.0", "windows-mingw/386", testCase{RelPath: "index0.go", Directive: "runoutput"}},
+		{"go1.27.0", "windows-msvc/386", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.26.7", "darwin/arm64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.27.0", "darwin/arm64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.26.7", "windows-msvc/amd64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.27.0", "windows-msvc/arm64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.26.0", "linux/amd64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.27.0", "linux/amd64", testCase{RelPath: "rangegen.go", Directive: "runoutput"}},
+		{"go1.27.0", "windows-msvc/arm64", testCase{RelPath: "fixedbugs/issue40954.go", Directive: "run"}},
+		{"go1.27.0", "darwin/arm64", testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
+		{"go1.27.0", "linux/amd64", testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
+		{"go1.27.0", "windows-msvc/amd64", testCase{RelPath: "fixedbugs/issue34123.go", Directive: "run"}},
+		{"go1.26.7", "linux/amd64", testCase{RelPath: "convert5.go", Directive: "run"}},
+		{"go1.27.0", "windows-msvc/amd64", testCase{RelPath: "convert5.go", Directive: "run"}},
+		{"go1.27.0", "windows-mingw/amd64", testCase{RelPath: "convert5.go", Directive: "run"}},
+		{"go1.27.0", "windows-msvc/386", testCase{RelPath: "fixedbugs/bug356.go", Directive: "run"}},
+		{"go1.27.0", "windows-mingw/386", testCase{RelPath: "fixedbugs/bug356.go", Directive: "run"}},
+		{"go1.27.0", "darwin/arm64", testCase{RelPath: "fixedbugs/issue52612.go", Directive: "run"}},
+		{"go1.27.0", "js/wasm", testCase{RelPath: "fixedbugs/issue5162.go", Directive: "runoutput"}},
+	}...)
+	for _, path := range []string{
+		"typeparam/dictionaryCapture-noinline.go", "fixedbugs/issue68525.go",
+		"fixedbugs/issue58300.go", "fixedbugs/issue58300b.go", "fixedbugs/issue22662.go",
+		"fixedbugs/issue5856.go", "inline_literal.go", "winbatch.go",
+		"fixedbugs/issue78081.go", "fixedbugs/issue79186.go",
+	} {
+		tests = append(tests, passCase{"go1.27.0", "js/wasm", testCase{RelPath: path, Directive: "run"}})
 	}
 	for _, version := range []string{"go1.26.7", "go1.27.0"} {
 		for _, platform := range []string{"windows-msvc/amd64", "windows-mingw/amd64"} {
-			tests = append(tests, struct {
-				version, platform string
-				tc                testCase
-			}{version, platform, testCase{RelPath: "fixedbugs/issue58300.go", Directive: "run"}})
+			tests = append(tests, passCase{version, platform, testCase{RelPath: "fixedbugs/issue58300.go", Directive: "run"}})
 		}
 	}
 
 	for _, tt := range tests {
 		if match, reason := cfg.Match(tt.version, tt.platform, tt.tc); match {
 			t.Errorf("%s unexpectedly matched xfail for %s/%s: %s", tt.tc.RelPath, tt.version, tt.platform, reason)
+		}
+		if match, reason := na.Match(tt.version, tt.platform, tt.tc); match {
+			t.Errorf("%s unexpectedly matched not-applicable for %s/%s: %s", tt.tc.RelPath, tt.version, tt.platform, reason)
 		}
 	}
 }
