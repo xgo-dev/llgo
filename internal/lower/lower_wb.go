@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -143,16 +145,14 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 		!fl.noWBSet[dstPtr] && !fl.stackAllocSet[dstPtr] &&
 		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
 	if isLargeAggregate(valT) {
-		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-		if needWB {
-			wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
-			fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+		if !needWB {
+			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			return
 		}
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
-		if needWB {
-			wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
-			fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
-		}
+		fl.emitGuardedRangeWBStore(dstPtr, valT.Size(), func(blk ssa.BlockID, sz ssa.ValueID) {
+			_ = fl.lirFn.AddValue(blk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+		})
 		return
 	}
 	if !needWB {
@@ -177,10 +177,58 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 			return
 		}
 	}
-	sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-	wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
+	fl.emitGuardedRangeWBStore(dstPtr, valT.Size(), func(blk ssa.BlockID, _ ssa.ValueID) {
+		_ = fl.lirFn.AddValue(blk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+	})
+}
+
+func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
+	if fl.lirFn.Spec.Attr&lir.AttrCold != 0 {
+		return true
+	}
+	sym := fl.lirFn.Spec.Sym
+	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
+		strings.HasSuffix(sym, "$resumeUnwind")
+}
+
+// emitGuardedRangeWBStore wraps pre-Yuasa + store/memmove + post-Dijkstra
+// range write barriers under a single runtime.gcPhase == 1 guard. Because STW
+// synchronizes all Ms before toggling runtime.gcPhase and the plain store or
+// memmove contains no GC safepoint, one check suffices to skip both barriers
+// on the hot path.
+func (fl *funcLowerer) emitGuardedRangeWBStore(dstPtr ssa.ValueID, size int64, emitWrite func(blk ssa.BlockID, sz ssa.ValueID)) {
+	if fl.skipInlineRangeWBGuard() {
+		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, size, "")
+		wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
+		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+		emitWrite(fl.curBlk, sz)
+		wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
+		fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+		return
+	}
+
+	gcStateAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcPhase")
+	gcState := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", gcStateAddr)
+	cMark := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 1, "")
+	markOn := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", gcState, cMark)
+	fl.lirFn.Value(markOn).AddFlags(lir.FlagUnlikely)
+
+	bSlow := fl.lirFn.AddBlock()
+	bFast := fl.lirFn.AddBlock()
+	bDone := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{markOn}, []ssa.BlockID{bSlow, bFast})
+
+	szFast := fl.lirFn.AddValue(bFast, lir.OpConstInt, fl.tl.wordT, size, "")
+	emitWrite(bFast, szFast)
+	fl.lirFn.SetBlock(bFast, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	szSlow := fl.lirFn.AddValue(bSlow, lir.OpConstInt, fl.tl.wordT, size, "")
+	wbPre := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, szSlow)
 	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
-	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, sz)
+	emitWrite(bSlow, szSlow)
+	wbPost := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, szSlow)
 	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	fl.curBlk = bDone
 }

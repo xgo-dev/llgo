@@ -531,35 +531,6 @@ func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
 	return nil
 }
 
-func (e *emitter) emitTLSSymAddr(fs *funcState, v *lir.Value) error {
-	const intrSym = "llvm.threadlocal.address.p0"
-	e.registerIntrinsic(intrSym, "ptr", []string{"ptr"}, nil)
-	dst := fs.valExpr[int(v.ID)]
-	base := dst
-	if v.AuxInt != 0 {
-		base = fs.nextTmp("tls")
-	}
-	e.out.WriteString("  ")
-	e.out.WriteString(base)
-	e.out.WriteString(" = call ptr ")
-	e.out.WriteString(quoteSym(intrSym))
-	e.out.WriteString("(ptr ")
-	e.out.WriteString(quoteSym(v.AuxSym))
-	e.out.WriteString(")\n")
-	if v.AuxInt != 0 {
-		e.out.WriteString("  ")
-		e.out.WriteString(dst)
-		e.out.WriteString(" = getelementptr i8, ptr ")
-		e.out.WriteString(base)
-		e.out.WriteString(", ")
-		e.out.WriteString(e.rt.addrIntType)
-		e.out.WriteByte(' ')
-		e.out.WriteString(strconv.FormatInt(v.AuxInt, 10))
-		e.out.WriteByte('\n')
-	}
-	return nil
-}
-
 func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
 	align := DecodeAlignFlag(v.Flags)
 	if align == 0 {
@@ -606,8 +577,30 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 
 	case lir.BlockIf:
 		cond := fs.fn.Value(b.Control(0))
+		condExpr := fs.valExpr[int(cond.ID)]
+		likely := cond.Flags&FlagLikely != 0
+		unlikely := cond.Flags&FlagUnlikely != 0
+		if likely != unlikely && (cond.Op != lir.OpLLVMIntrinsic || cond.AuxSym != "llvm.expect.i1") {
+			const expectSym = "llvm.expect.i1"
+			e.registerIntrinsic(expectSym, "i1", []string{"i1", "i1"}, nil)
+			expTmp := fs.nextTmp("expect")
+			want := "false"
+			if likely {
+				want = "true"
+			}
+			e.out.WriteString("  ")
+			e.out.WriteString(expTmp)
+			e.out.WriteString(" = call i1 ")
+			e.out.WriteString(quoteSym(expectSym))
+			e.out.WriteString("(i1 ")
+			e.out.WriteString(condExpr)
+			e.out.WriteString(", i1 ")
+			e.out.WriteString(want)
+			e.out.WriteString(")\n")
+			condExpr = expTmp
+		}
 		e.out.WriteString("  br i1 ")
-		e.out.WriteString(fs.valExpr[int(cond.ID)])
+		e.out.WriteString(condExpr)
 		e.out.WriteString(", label %")
 		e.out.WriteString(blockLabel(int(b.Succ(0))))
 		e.out.WriteString(", label %")

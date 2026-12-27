@@ -408,7 +408,9 @@ func lowerInitialFunc(
 					curMem = mLoad.ID()
 					childVal := childRes[0].ID()
 					nilUptr := fb.AddConstNil(curBlk, h.uptrTID)
-					isSusp := fb.Block(curBlk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childVal, nilUptr).ID()
+					isSuspVal := fb.Block(curBlk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childVal, nilUptr)
+					isSuspVal.AddFlags(goir.FlagUnlikely)
+					isSusp := isSuspVal.ID()
 
 					bSusp := fb.AddBlock()
 					bCont := fb.AddBlock()

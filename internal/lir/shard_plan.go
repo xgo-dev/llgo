@@ -285,7 +285,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		k := chooseBucketCount(nRealUnits, opts)
 		bucketIdxs := make([][]int, k)
 		for _, u := range ordinaryUnits {
-			b := int(fnv64a(u.baseSym) % uint64(k))
+			b := shardBucketForUnit(fc.ID(), u.baseSym, k)
 			bucketIdxs[b] = append(bucketIdxs[b], u.funcIdxs...)
 		}
 		for b := range k {
