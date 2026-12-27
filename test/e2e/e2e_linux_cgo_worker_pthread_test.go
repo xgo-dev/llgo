@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,31 @@ import (
 	"testing"
 	"time"
 )
+
+func runNativeBinaryBoundedWithEnv(t *testing.T, binPath string, timeout time.Duration, extraEnv ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	err := runWithETXTBSYRetry(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath)
+		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("native binary %s timed out after %v (%v)\nstdout:\n%s\nstderr:\n%s",
+				binPath, timeout, err, stdout.String(), stderr.String())
+		}
+		t.Fatalf("native binary %s failed: %v\nstdout:\n%s\nstderr:\n%s",
+			binPath, err, stdout.String(), stderr.String())
+	}
+	return strings.TrimSpace(stderr.String())
+}
 
 func hasStaticLibc(t *testing.T) bool {
 	t.Helper()
@@ -55,6 +82,32 @@ func TestE2E_LinuxCGoWorkerPthreadTCB(t *testing.T) {
 #include <unistd.h>
 
 static _Thread_local int64_t tls_slot = 0;
+static int32_t g_worker_done = 0;
+static int32_t g_main_done = 0;
+
+static void c_signal_worker_done(void) {
+	__atomic_store_n(&g_worker_done, 1, __ATOMIC_RELEASE);
+}
+
+static void c_wait_worker_done(void) {
+	while (__atomic_load_n(&g_worker_done, __ATOMIC_ACQUIRE) == 0) {
+		usleep(1000);
+	}
+}
+
+static void c_signal_main_done(void) {
+	__atomic_store_n(&g_main_done, 1, __ATOMIC_RELEASE);
+}
+
+static int32_t c_is_main_done(void) {
+	return __atomic_load_n(&g_main_done, __ATOMIC_ACQUIRE);
+}
+
+static void c_wait_main_done(void) {
+	while (__atomic_load_n(&g_main_done, __ATOMIC_ACQUIRE) == 0) {
+		usleep(1000);
+	}
+}
 
 static void *nested_child(void *arg) {
 	int64_t v = (int64_t)(intptr_t)arg;
@@ -103,18 +156,32 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 func main() {
 	runtime.GOMAXPROCS(4)
 	mainTID0 := int64(C.c_gettid())
 
-	// 1. Exercise many unpinned worker goroutines calling pthread_create,
-	// pthread_join, pthread_self, errno, and _Thread_local on worker Ms.
-	var workerHits atomic.Int64
+	// 1. Deterministically prove an unpinned goroutine runs on a worker M
+	// (tid != mainTID0) by holding M0 inside a blocking C wait until the
+	// worker goroutine completes its glibc pthread/TLS/errno probe.
+	var detWorkerTID atomic.Int64
+	go func() {
+		tid := int64(C.c_probe_pthread_tls_errno(777))
+		if tid <= 0 {
+			panic("deterministic worker pthread/TLS/errno probe failed")
+		}
+		detWorkerTID.Store(tid)
+		C.c_signal_worker_done()
+	}()
+	C.c_wait_worker_done()
+	if detWorkerTID.Load() == mainTID0 {
+		panic("expected unpinned goroutine to run on a worker M while M0 blocked in C")
+	}
+
+	// 2. Concurrent stress burst across multiple unpinned goroutines.
 	var wg sync.WaitGroup
-	const numG = 24
+	const numG = 16
 	start := make(chan struct{})
 	for i := 0; i < numG; i++ {
 		wg.Add(1)
@@ -123,12 +190,8 @@ func main() {
 			defer wg.Done()
 			<-start
 			for round := int64(0); round < 4; round++ {
-				tid := int64(C.c_probe_pthread_tls_errno(id*16 + round))
-				if tid <= 0 {
+				if int64(C.c_probe_pthread_tls_errno(id*16+round)) <= 0 {
 					panic("worker pthread/TLS/errno probe failed")
-				}
-				if tid != mainTID0 {
-					workerHits.Add(1)
 				}
 				runtime.Gosched()
 			}
@@ -136,37 +199,44 @@ func main() {
 	}
 	close(start)
 	wg.Wait()
-	if workerHits.Load() == 0 {
-		panic("expected unpinned goroutines to run on at least one worker M")
-	}
 
-	// 2. Force unpinned main() to migrate off M0 onto a worker M and invoke
-	// pthread_create + pthread_join + pthread_self + errno + _Thread_local.
-	mainMigrated := false
-	for attempt := int64(0); attempt < 128 && !mainMigrated; attempt++ {
-		ch := make(chan struct{})
-		hold := make(chan struct{})
-		for k := 0; k < 3; k++ {
+	// 3. Deterministically force unpinned main() onto a worker M (tid != mainTID0)
+	// by occupying M0 in a blocking C wait while main() wakes from <-unblockMain.
+	if int64(C.c_gettid()) == mainTID0 {
+		unblockMain := make(chan struct{})
+		var m0Claimed atomic.Int32
+		var occWG sync.WaitGroup
+		for k := 0; k < 8; k++ {
+			occWG.Add(1)
 			go func() {
-				<-hold
+				defer occWG.Done()
+				for C.c_is_main_done() == 0 {
+					if int64(C.c_gettid()) == mainTID0 {
+						if m0Claimed.CompareAndSwap(0, 1) {
+							close(unblockMain)
+							C.c_wait_main_done()
+							return
+						}
+					}
+					runtime.Gosched()
+				}
 			}()
 		}
-		go func() {
-			time.Sleep(time.Millisecond)
-			close(ch)
-		}()
-		<-ch
-		close(hold)
-		tid := int64(C.c_probe_pthread_tls_errno(1000 + attempt))
+		<-unblockMain
+		tid := int64(C.c_probe_pthread_tls_errno(1001))
 		if tid <= 0 {
 			panic("main pthread/TLS/errno probe failed")
 		}
-		if tid != mainTID0 {
-			mainMigrated = true
+		if tid == mainTID0 {
+			panic("expected unpinned main() to migrate off M0 onto a worker M")
 		}
-	}
-	if !mainMigrated {
-		panic("expected unpinned main() to migrate onto a worker M")
+		C.c_signal_main_done()
+		occWG.Wait()
+	} else {
+		tid := int64(C.c_probe_pthread_tls_errno(1001))
+		if tid <= 0 || tid == mainTID0 {
+			panic("migrated main pthread/TLS/errno probe failed")
+		}
 	}
 	println("LINUX_WORKER_PTHREAD_OK")
 }
@@ -203,9 +273,23 @@ func main() {
 #include <sys/syscall.h>
 #include <unistd.h>
 
+static int64_t g_worker_tid = 0;
+
 static void *noop_thread(void *arg) { return arg; }
 
 static int64_t c_tid(void) { return (int64_t)syscall(SYS_gettid); }
+
+static void c_publish_worker_tid(int64_t tid) {
+	__atomic_store_n(&g_worker_tid, tid, __ATOMIC_RELEASE);
+}
+
+static int64_t c_wait_worker_tid(void) {
+	for (;;) {
+		int64_t v = __atomic_load_n(&g_worker_tid, __ATOMIC_ACQUIRE);
+		if (v != 0) return v;
+		usleep(1000);
+	}
+}
 
 static int64_t c_join_probe(int64_t v) {
 	if (pthread_self() == 0) return -1;
@@ -222,34 +306,37 @@ import "C"
 
 func main() {
 	tid0 := int64(C.c_tid())
+	// Hold M0 inside C.c_wait_worker_tid so the spawned goroutine MUST run on
+	// a worker M regardless of CI CPU load.
+	go func() {
+		r := int64(C.c_join_probe(123))
+		if r <= 0 {
+			panic("c_join_probe failed")
+		}
+		C.c_publish_worker_tid(r)
+	}()
+	wtid := int64(C.c_wait_worker_tid())
+	if wtid == tid0 {
+		panic("expected goroutine to run on a worker M while M0 blocked in C")
+	}
+
 	done := make(chan int64, 16)
 	for i := 0; i < 16; i++ {
 		seed := int64(i + 1)
 		go func() {
-			var got int64
-			for k := 0; k < 8; k++ {
-				r := int64(C.c_join_probe(seed*10 + int64(k)))
-				if r <= 0 {
+			for k := 0; k < 4; k++ {
+				if int64(C.c_join_probe(seed*10+int64(k))) <= 0 {
 					panic("c_join_probe failed")
 				}
-				if r != tid0 {
-					got = r
-				}
 			}
-			done <- got
+			done <- seed
 		}()
 	}
-	sawWorker := false
 	for i := 0; i < 16; i++ {
-		if <-done != 0 {
-			sawWorker = true
-		}
+		<-done
 	}
 	if int64(C.c_join_probe(999)) <= 0 {
 		panic("main c_join_probe failed")
-	}
-	if !sawWorker {
-		panic("expected at least one goroutine on a worker M")
 	}
 	println("LINUX_CGO_NO_RT_IMPORT_OK")
 }
@@ -262,7 +349,7 @@ func main() {
 			Coro:   "stackless",
 		})
 		for i := 0; i < 10; i++ {
-			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
+			got := runNativeBinaryBoundedWithEnv(t, binPath, 20*time.Second, "GOMAXPROCS=4")
 			if !strings.Contains(got, "LINUX_CGO_NO_RT_IMPORT_OK") {
 				t.Fatalf("run %d: unexpected output: %q", i, got)
 			}
@@ -288,7 +375,35 @@ import (
 func main() {
 	runtime.GOMAXPROCS(4)
 	mainTID := syscall.Gettid()
-	var workerHits atomic.Int64
+
+	// Deterministically block M0 inside a raw blocking pipe read syscall so
+	// the child goroutine MUST execute on a clone(2)-spawned worker M to
+	// unblock the pipe.
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		panic(err)
+	}
+	defer syscall.Close(fds[0])
+	defer syscall.Close(fds[1])
+
+	var workerTID atomic.Int64
+	go func() {
+		workerTID.Store(int64(syscall.Gettid()))
+		var b [1]byte
+		b[0] = 1
+		if _, err := syscall.Write(fds[1], b[:]); err != nil {
+			panic(err)
+		}
+	}()
+	var buf [1]byte
+	if n, err := syscall.Read(fds[0], buf[:]); err != nil || n != 1 {
+		panic("pipe read barrier failed")
+	}
+	if int(workerTID.Load()) == mainTID {
+		panic("expected static pure-Go clone worker to run on distinct TID")
+	}
+
+	// Concurrent burst across multiple goroutines.
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := 0; i < 16; i++ {
@@ -296,19 +411,13 @@ func main() {
 		go func() {
 			defer wg.Done()
 			<-start
-			for r := 0; r < 64; r++ {
-				if syscall.Gettid() != mainTID {
-					workerHits.Add(1)
-				}
+			for r := 0; r < 16; r++ {
 				runtime.Gosched()
 			}
 		}()
 	}
 	close(start)
 	wg.Wait()
-	if workerHits.Load() == 0 {
-		panic("expected static pure-Go clone workers to run on distinct TIDs")
-	}
 	println("LINUX_STATIC_CLONE_OK")
 }
 `)
@@ -360,9 +469,23 @@ func main() {
 #include <sys/syscall.h>
 #include <unistd.h>
 
+static int64_t g_static_worker_tid = 0;
+
 static void *static_child(void *arg) { return arg; }
 
 static int64_t c_static_tid(void) { return (int64_t)syscall(SYS_gettid); }
+
+static void c_publish_static_tid(int64_t tid) {
+	__atomic_store_n(&g_static_worker_tid, tid, __ATOMIC_RELEASE);
+}
+
+static int64_t c_wait_static_tid(void) {
+	for (;;) {
+		int64_t v = __atomic_load_n(&g_static_worker_tid, __ATOMIC_ACQUIRE);
+		if (v != 0) return v;
+		usleep(1000);
+	}
+}
 
 static int64_t c_static_probe(int64_t v) {
 	if (pthread_self() == 0) return -1;
@@ -380,13 +503,25 @@ import "C"
 import (
 	"runtime"
 	"sync"
-	"sync/atomic"
 )
 
 func main() {
 	runtime.GOMAXPROCS(4)
 	mainTID := int64(C.c_static_tid())
-	var workerHits atomic.Int64
+
+	// Hold M0 inside C.c_wait_static_tid so the spawned goroutine MUST execute
+	// on a worker M and verify glibc pthread_create/join/self/errno there.
+	go func() {
+		tid := int64(C.c_static_probe(555))
+		if tid <= 0 {
+			panic("deterministic static CGo pthread probe failed")
+		}
+		C.c_publish_static_tid(tid)
+	}()
+	if int64(C.c_wait_static_tid()) == mainTID {
+		panic("expected static CGo worker on distinct TID while M0 blocked in C")
+	}
+
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := 0; i < 12; i++ {
@@ -396,12 +531,8 @@ func main() {
 			defer wg.Done()
 			<-start
 			for r := int64(0); r < 4; r++ {
-				tid := int64(C.c_static_probe(id*10 + r))
-				if tid <= 0 {
+				if int64(C.c_static_probe(id*10+r)) <= 0 {
 					panic("static CGo pthread probe failed")
-				}
-				if tid != mainTID {
-					workerHits.Add(1)
 				}
 				runtime.Gosched()
 			}
@@ -409,9 +540,6 @@ func main() {
 	}
 	close(start)
 	wg.Wait()
-	if workerHits.Load() == 0 {
-		panic("expected static CGo workers on distinct TIDs")
-	}
 	println("LINUX_STATIC_CGO_PTHREAD_OK")
 }
 `)
