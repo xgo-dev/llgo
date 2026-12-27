@@ -327,3 +327,85 @@ func TestArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 		}
 	})
 }
+
+// TestX86RuntimeCPUFeatureInitIR verifies that x86-64 builds wire runtime.init
+// to internal/cpu.doinit (CPUID/XGETBV) + derived HasAVX512 calculation and
+// that archsimd.X86.* predicates load runtime internal/cpu.X86 flags rather
+// than folding to false.
+func TestX86RuntimeCPUFeatureInitIR(t *testing.T) {
+	requireGoExperimentSIMD(t)
+	be := requireHostClangE2E(t)
+	t.Setenv("GOEXPERIMENT", "simd")
+
+	modDir := t.TempDir()
+	writeE2EFile(t, modDir, "go.mod", "module example.com/x86cpuinit\n\ngo 1.27\n")
+	writeE2EFile(t, modDir, "main.go", `package main
+
+import (
+	"fmt"
+	"simd/archsimd"
+)
+
+func main() {
+	fmt.Println(archsimd.X86.AVX(), archsimd.X86.AVX2(), archsimd.X86.AVX512())
+}
+`)
+
+	for _, goos := range []string{"linux", "windows", "darwin"} {
+		t.Run(goos+"_amd64", func(t *testing.T) {
+			spec, err := target.Resolve(goos, "amd64", "")
+			if err != nil {
+				t.Fatalf("target.Resolve(%s/amd64): %v", goos, err)
+			}
+			drv, err := dag.NewDriver(dag.DriverConfig{
+				Backend:   be,
+				CacheDir:  filepath.Join(t.TempDir(), "cache"),
+				ClangPath: be.ClangPath(),
+			})
+			if err != nil {
+				t.Fatalf("NewDriver: %v", err)
+			}
+			artifacts, _, err := drv.InspectPackages(context.Background(), build.Config{
+				Dir:      modDir,
+				Target:   spec,
+				OptLevel: build.OptO2,
+			}, false, ".")
+			if err != nil {
+				t.Fatalf("InspectPackages(%s/amd64): %v", goos, err)
+			}
+
+			rtArt := artifacts["runtime"]
+			if rtArt == nil || rtArt.IR == "" {
+				t.Fatalf("%s/amd64 missing runtime IR", goos)
+			}
+			if !strings.Contains(rtArt.IR, `call void @"internal/cpu.doinit"()`) {
+				t.Errorf("%s/amd64 runtime IR does not call internal/cpu.doinit()", goos)
+			}
+			if !strings.Contains(rtArt.IR, `define hidden void @"runtime.cpuInitDerivedX86"()`) {
+				t.Errorf("%s/amd64 runtime IR missing runtime.cpuInitDerivedX86()", goos)
+			}
+
+			cpuArt := artifacts["internal/cpu"]
+			if cpuArt == nil || cpuArt.IR == "" {
+				t.Fatalf("%s/amd64 missing internal/cpu IR", goos)
+			}
+			if !strings.Contains(cpuArt.IR, `call { i32, i32, i32, i32 } @"internal/cpu.cpuid"(i32 1, i32 0)`) {
+				t.Errorf("%s/amd64 internal/cpu IR missing cpuid(1, 0) call", goos)
+			}
+			if !strings.Contains(cpuArt.IR, `call { i32, i32 } @"internal/cpu.xgetbv"()`) {
+				t.Errorf("%s/amd64 internal/cpu IR missing xgetbv() call", goos)
+			}
+
+			simdArt := artifacts["simd/archsimd"]
+			if simdArt == nil || simdArt.IR == "" {
+				t.Fatalf("%s/amd64 missing simd/archsimd IR", goos)
+			}
+			for _, pred := range []string{"AVX", "AVX2", "AVX512"} {
+				fnIR := extractLLVMFunc(simdArt.IR, "(simd/archsimd.X86Features)."+pred)
+				if !strings.Contains(fnIR, `@"internal/cpu.X86"`) {
+					t.Errorf("%s/amd64 X86Features.%s does not read internal/cpu.X86:\n%s", goos, pred, fnIR)
+				}
+			}
+		})
+	}
+}

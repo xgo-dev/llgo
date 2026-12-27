@@ -5,6 +5,7 @@ const nativeArchSIMDMainSrc = `package main
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"simd/archsimd"
 )
 
@@ -15,6 +16,9 @@ type vecBox struct {
 }
 
 func testLoadStoreAndElem() {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		return
+	}
 	arr := [4]int32{10, -20, 30, -40}
 	v := archsimd.LoadInt32x4Array(&arr)
 	var out [4]int32
@@ -40,6 +44,9 @@ func testLoadStoreAndElem() {
 }
 
 func testIntArithBitwiseShift() {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		return
+	}
 	a := archsimd.LoadInt32x4([]int32{10, -20, 1000, math.MaxInt32})
 	b := archsimd.LoadInt32x4([]int32{3, 7, -50, 1})
 	var o [4]int32
@@ -79,8 +86,10 @@ func testIntArithBitwiseShift() {
 	fmt.Println("i32_rotl:", o)
 	sh.RotateAllRight(4).StoreArray(&o)
 	fmt.Println("i32_rotr:", o)
-	sh.LeadingZeros().StoreArray(&o)
-	fmt.Println("i32_clz:", o)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512() {
+		sh.LeadingZeros().StoreArray(&o)
+		fmt.Println("i32_clz:", o)
+	}
 
 	s16a := archsimd.LoadInt16x8([]int16{30000, -30000, 100, -100, 32767, -32768, 0, 42})
 	s16b := archsimd.LoadInt16x8([]int16{10000, -10000, 200, -200, 1, -1, 5, -5})
@@ -99,11 +108,16 @@ func testIntArithBitwiseShift() {
 	fmt.Println("u8_subsat:", o8)
 	u8a.Average(u8b).StoreArray(&o8)
 	fmt.Println("u8_avg:", o8)
-	u8a.OnesCount().StoreArray(&o8)
-	fmt.Println("u8_popcnt:", o8)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512BITALG() {
+		u8a.OnesCount().StoreArray(&o8)
+		fmt.Println("u8_popcnt:", o8)
+	}
 }
 
 func testFloatOps() {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		return
+	}
 	a := archsimd.LoadFloat32x4([]float32{1.5, -2.25, 9.0, 2.5})
 	b := archsimd.LoadFloat32x4([]float32{2.0, 4.0, 3.0, -0.5})
 	c := archsimd.LoadFloat32x4([]float32{0.5, 1.0, -2.0, 3.25})
@@ -117,8 +131,10 @@ func testFloatOps() {
 	fmt.Println("f32_mul:", o)
 	a.Div(b).StoreArray(&o)
 	fmt.Println("f32_div:", o)
-	a.MulAdd(b, c).StoreArray(&o)
-	fmt.Println("f32_fma:", o)
+	if runtime.GOARCH == "arm64" || archsimd.X86.FMA() {
+		a.MulAdd(b, c).StoreArray(&o)
+		fmt.Println("f32_fma:", o)
+	}
 	archsimd.LoadFloat32x4([]float32{4, 9, 16, 25}).Sqrt().StoreArray(&o)
 	fmt.Println("f32_sqrt:", o)
 	a.Abs().StoreArray(&o)
@@ -140,15 +156,20 @@ func testFloatOps() {
 	r.Round().StoreArray(&o)
 	fmt.Println("f32_round:", o)
 
-	d1 := archsimd.LoadFloat64x2([]float64{3.5, -7.25})
-	d2 := archsimd.LoadFloat64x2([]float64{2.0, 4.0})
-	d3 := archsimd.LoadFloat64x2([]float64{1.25, -0.75})
-	var od [2]float64
-	d1.MulAdd(d2, d3).StoreArray(&od)
-	fmt.Println("f64_fma:", od)
+	if runtime.GOARCH == "arm64" || archsimd.X86.FMA() {
+		d1 := archsimd.LoadFloat64x2([]float64{3.5, -7.25})
+		d2 := archsimd.LoadFloat64x2([]float64{2.0, 4.0})
+		d3 := archsimd.LoadFloat64x2([]float64{1.25, -0.75})
+		var od [2]float64
+		d1.MulAdd(d2, d3).StoreArray(&od)
+		fmt.Println("f64_fma:", od)
+	}
 }
 
 func testCmpMasksConversionsShuffles() {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		return
+	}
 	a := archsimd.LoadInt32x4([]int32{1, 5, -3, 10})
 	b := archsimd.LoadInt32x4([]int32{1, 2, 0, 20})
 	var o [4]int32
@@ -178,11 +199,13 @@ func testCmpMasksConversionsShuffles() {
 	var o64 [2]int64
 	a.ExtendLo2ToInt64().StoreArray(&o64)
 	fmt.Println("ext_i32_i64:", o64)
-	var o16 [8]int16
-	archsimd.LoadInt32x4([]int32{40000, -40000, 123, -456}).SaturateToInt16().StoreArray(&o16)
-	fmt.Println("sat_i32_i16:", o16)
-	archsimd.LoadInt32x4([]int32{0x12345678, -1, 7, 8}).TruncToInt16().StoreArray(&o16)
-	fmt.Println("trunc_i32_i16:", o16)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512() {
+		var o16 [8]int16
+		archsimd.LoadInt32x4([]int32{40000, -40000, 123, -456}).SaturateToInt16().StoreArray(&o16)
+		fmt.Println("sat_i32_i16:", o16)
+		archsimd.LoadInt32x4([]int32{0x12345678, -1, 7, 8}).TruncToInt16().StoreArray(&o16)
+		fmt.Println("trunc_i32_i16:", o16)
+	}
 	var ou [4]uint32
 	a.ToBits().StoreArray(&ou)
 	fmt.Println("tobits:", ou)
@@ -205,6 +228,9 @@ func testCmpMasksConversionsShuffles() {
 }
 
 func testStructSliceAndMethodExpr() {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		return
+	}
 	box := &vecBox{
 		tag: 0x5a,
 		v:   archsimd.LoadInt32x4([]int32{11, 22, 33, 44}),
@@ -301,6 +327,7 @@ import (
 )
 
 func testArchExtra() {
+	fmt.Println("amd64_features:", archsimd.X86.AVX(), archsimd.X86.AVX2(), archsimd.X86.FMA(), archsimd.X86.AVX512())
 	if archsimd.X86.AVX2() {
 		a := archsimd.LoadInt32x8([]int32{1, 2, 3, 4, 5, 6, 7, 8})
 		b := archsimd.LoadInt32x8([]int32{10, 20, 30, 40, 50, 60, 70, 80})
@@ -313,6 +340,20 @@ func testArchExtra() {
 		var o [16]int32
 		a.Add(archsimd.BroadcastInt32x16(100)).StoreArray(&o)
 		fmt.Println("amd64_avx512_add:", o)
+	}
+	if archsimd.X86.AVX512VPCLMULQDQ() {
+		u1 := archsimd.LoadUint64x8([]uint64{1, 2, 3, 4, 5, 6, 7, 8})
+		u2 := archsimd.LoadUint64x8([]uint64{9, 10, 11, 12, 13, 14, 15, 16})
+		var op [8]uint64
+		u1.CarrylessMultiplyEven(u2).StoreArray(&op)
+		fmt.Println("amd64_vpclmul:", op)
+	}
+	if archsimd.X86.AVX512VBMI2() {
+		s1 := archsimd.LoadInt16x16([]int16{1, 5, 2, 8, 3, 9, 4, 7, 6, 0, 10, -1, 12, -2, 14, -3})
+		s2 := archsimd.BroadcastInt16x16(4)
+		var oc [16]int16
+		s1.Compress(s1.Greater(s2)).StoreArray(&oc)
+		fmt.Println("amd64_vbmi2_compress:", oc)
 	}
 }
 `

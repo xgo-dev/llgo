@@ -4,6 +4,7 @@ package archsimd
 
 import (
 	"math"
+	"runtime"
 	"simd/archsimd"
 	"testing"
 )
@@ -15,6 +16,9 @@ type vecBox struct {
 }
 
 func TestLoadStoreBroadcastAndElem(t *testing.T) {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		t.Skip("128-bit archsimd ops require AVX on amd64")
+	}
 	in := [4]int32{10, -20, 30, -40}
 	v := archsimd.LoadInt32x4Array(&in)
 	var out [4]int32
@@ -52,6 +56,9 @@ func TestLoadStoreBroadcastAndElem(t *testing.T) {
 }
 
 func TestIntArithmeticBitwiseShiftAndSaturated(t *testing.T) {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		t.Skip("128-bit archsimd ops require AVX on amd64")
+	}
 	a := archsimd.LoadInt32x4([]int32{10, -20, 1000, math.MaxInt32})
 	b := archsimd.LoadInt32x4([]int32{3, 7, -50, 1})
 	var o [4]int32
@@ -90,9 +97,11 @@ func TestIntArithmeticBitwiseShiftAndSaturated(t *testing.T) {
 	if o != ([4]int32{0, -2, 0x40, 0}) {
 		t.Fatalf("ShiftAllRight = %v", o)
 	}
-	sh.LeadingZeros().StoreArray(&o)
-	if o != ([4]int32{31, 0, 23, 32}) {
-		t.Fatalf("LeadingZeros = %v", o)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512() {
+		sh.LeadingZeros().StoreArray(&o)
+		if o != ([4]int32{31, 0, 23, 32}) {
+			t.Fatalf("LeadingZeros = %v", o)
+		}
 	}
 
 	s16a := archsimd.LoadInt16x8([]int16{30000, -30000, 100, -100, 32767, -32768, 0, 42})
@@ -122,21 +131,28 @@ func TestIntArithmeticBitwiseShiftAndSaturated(t *testing.T) {
 	if o8[0] != 135 || o8[1] != 15 || o8[2] != 1 || o8[3] != 255 {
 		t.Fatalf("Uint8x16.Average = %v", o8)
 	}
-	u8a.OnesCount().StoreArray(&o8)
-	if o8[2] != 0 || o8[3] != 8 || o8[4] != 1 || o8[6] != 1 {
-		t.Fatalf("Uint8x16.OnesCount = %v", o8)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512BITALG() {
+		u8a.OnesCount().StoreArray(&o8)
+		if o8[2] != 0 || o8[3] != 8 || o8[4] != 1 || o8[6] != 1 {
+			t.Fatalf("Uint8x16.OnesCount = %v", o8)
+		}
 	}
 }
 
 func TestFloatOpsAndFMA(t *testing.T) {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		t.Skip("128-bit archsimd ops require AVX on amd64")
+	}
 	a := archsimd.LoadFloat32x4([]float32{1.5, -2.25, 9.0, 2.5})
 	b := archsimd.LoadFloat32x4([]float32{2.0, 4.0, 3.0, -0.5})
 	c := archsimd.LoadFloat32x4([]float32{0.5, 1.0, -2.0, 3.25})
 	var o [4]float32
 
-	a.MulAdd(b, c).StoreArray(&o)
-	if o != ([4]float32{3.5, -8.0, 25.0, 2.0}) {
-		t.Fatalf("Float32x4.MulAdd = %v", o)
+	if runtime.GOARCH == "arm64" || archsimd.X86.FMA() {
+		a.MulAdd(b, c).StoreArray(&o)
+		if o != ([4]float32{3.5, -8.0, 25.0, 2.0}) {
+			t.Fatalf("Float32x4.MulAdd = %v", o)
+		}
 	}
 	archsimd.LoadFloat32x4([]float32{4, 9, 16, 25}).Sqrt().StoreArray(&o)
 	if o != ([4]float32{2, 3, 4, 5}) {
@@ -150,6 +166,9 @@ func TestFloatOpsAndFMA(t *testing.T) {
 }
 
 func TestMasksConversionsShufflesAndABI(t *testing.T) {
+	if runtime.GOARCH != "arm64" && !archsimd.X86.AVX() {
+		t.Skip("128-bit archsimd ops require AVX on amd64")
+	}
 	a := archsimd.LoadInt32x4([]int32{1, 5, -3, 10})
 	b := archsimd.LoadInt32x4([]int32{1, 2, 0, 20})
 	var o [4]int32
@@ -169,10 +188,12 @@ func TestMasksConversionsShufflesAndABI(t *testing.T) {
 	if o64 != ([2]int64{1, 5}) {
 		t.Fatalf("ExtendLo2ToInt64 = %v", o64)
 	}
-	var o16 [8]int16
-	archsimd.LoadInt32x4([]int32{40000, -40000, 123, -456}).SaturateToInt16().StoreArray(&o16)
-	if o16 != ([8]int16{32767, -32768, 123, -456, 0, 0, 0, 0}) {
-		t.Fatalf("SaturateToInt16 = %v", o16)
+	if runtime.GOARCH == "arm64" || archsimd.X86.AVX512() {
+		var o16 [8]int16
+		archsimd.LoadInt32x4([]int32{40000, -40000, 123, -456}).SaturateToInt16().StoreArray(&o16)
+		if o16 != ([8]int16{32767, -32768, 123, -456, 0, 0, 0, 0}) {
+			t.Fatalf("SaturateToInt16 = %v", o16)
+		}
 	}
 
 	a.InterleaveLo(b).StoreArray(&o)
@@ -184,7 +205,6 @@ func TestMasksConversionsShufflesAndABI(t *testing.T) {
 		t.Fatalf("ConcatAddPairs = %v", o)
 	}
 
-	// Struct layout alignment + method expression indirect dispatch.
 	box := &vecBox{tag: 0x5a, v: a, end: 42}
 	addFn := archsimd.Int32x4.Add
 	addFn(box.v, b).StoreArray(&o)
