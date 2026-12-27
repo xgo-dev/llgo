@@ -127,6 +127,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpGlobalAddr:
 		sym := v.SymName()
+		if sym == "runtime.gTLS" && fl.pl.pkg.PkgPath() != "runtime" {
+			fl.valMap[v.ID()] = fl.emitTLSLoad(fl.curBlk)
+			return nil
+		}
 		if recv, ok := strings.CutPrefix(sym, "$type."); ok {
 			sym = reflectdata.TypeSymbolForReceiver(recv)
 		} else if v.Type().Kind() == goir.TypePointer && v.Type().Elem().Valid() && v.Type().Elem().Size() == 0 &&

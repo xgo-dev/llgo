@@ -32,6 +32,7 @@ const (
 	FlagTypedGEP     uint32 = lir.FlagTypedGEP
 	FlagContract     uint32 = lir.FlagContract
 	FlagNoInline     uint32 = lir.FlagNoInline
+	FlagCold         uint32 = lir.FlagCold
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment into lir.Value.Flags.
