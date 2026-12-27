@@ -617,6 +617,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	}
 	gp, canSusp := rtChanCurG()
 	if gp != nil && !gp.inlineSudogInUse && (!canSusp || !gp.inlineLeafInUse) {
+		chanZeroRecvSlot(ch, val)
 		if canSusp {
 			frameRaw := chanParkInlineSuspend(gp, ch, val, 0, false, false, waitReasonChanRecv)
 			ch.lock.unlock()
@@ -624,7 +625,6 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
 			return false, false
 		}
-		chanZeroRecvSlot(ch, val)
 		sg := initInlineSudog(gp, ch, val, false)
 		ch.recvq.enqueue(sg)
 		ch.lock.unlock()
@@ -650,6 +650,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 	}
 	gp, canSusp := rtChanCurG()
 	if gp != nil && !gp.inlineSudogInUse && (!canSusp || (!gp.inlineLeafInUse && ch.elemSize <= inlineLeafBufSize)) {
+		chanZeroRecvSlot(ch, dst)
 		if canSusp {
 			var elemPtr unsafe.Pointer
 			if ch.elemSize > 0 {
@@ -661,7 +662,6 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
 			return false
 		}
-		chanZeroRecvSlot(ch, dst)
 		sg := initInlineSudog(gp, ch, dst, false)
 		ch.recvq.enqueue(sg)
 		ch.lock.unlock()

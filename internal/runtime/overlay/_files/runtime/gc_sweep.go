@@ -683,8 +683,9 @@ func gcCollect() {
 
 //go:nosplit
 func rtRunGC() {
+	prevQueued := gcFinQueuedSnapshot()
 	gcCollectImpl(true)
-	gcWaitFinalizersAfterGC()
+	gcWaitFinalizersAfterGC(prevQueued)
 }
 
 //go:linkname debugSetGCPercent runtime/debug.setGCPercent

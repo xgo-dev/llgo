@@ -129,6 +129,9 @@ func gcShade(p unsafe.Pointer) { _ = p }
 func gcShadeRangeWords(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
 //go:nosplit
+func gcCollectShadowStackObjs(top *shadowFrame) { _ = top }
+
+//go:nosplit
 func gcScanShadowStack(top *shadowFrame) { _ = top }
 
 //go:nosplit

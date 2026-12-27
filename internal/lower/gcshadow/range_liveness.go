@@ -236,6 +236,9 @@ func analyzeStackRangeLiveness(
 		case lir.OpStore:
 			if v.NumArgs() == 2 && v.ArgID(0) == sid {
 				val := v.ArgID(1)
+				if int(val) < 0 || int(val) >= nVals {
+					return false
+				}
 				if valSlots[val] != nil && bitsHas(valSlots[val], sIdx) {
 					return false
 				}
@@ -243,16 +246,24 @@ func analyzeStackRangeLiveness(
 			}
 		case lir.OpMemset:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
-				szV := preFn.Value(v.ArgID(2))
+				szID := v.ArgID(2)
+				if int(szID) < 0 || int(szID) >= nVals {
+					return false
+				}
+				szV := preFn.Value(szID)
 				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
 			}
 		case lir.OpMemcpy, lir.OpMemmove:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
 				src := v.ArgID(1)
-				if valSlots[src] != nil && bitsHas(valSlots[src], sIdx) {
+				if int(src) >= 0 && int(src) < nVals && valSlots[src] != nil && bitsHas(valSlots[src], sIdx) {
 					return false
 				}
-				szV := preFn.Value(v.ArgID(2))
+				szID := v.ArgID(2)
+				if int(szID) < 0 || int(szID) >= nVals {
+					return false
+				}
+				szV := preFn.Value(szID)
 				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
 			}
 		}

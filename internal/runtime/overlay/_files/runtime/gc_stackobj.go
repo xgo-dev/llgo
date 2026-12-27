@@ -138,20 +138,6 @@ func gcStackObjRegister(base unsafe.Pointer, rt *rtABIType) {
 	if base == nil || rt == nil || rt.size == 0 || rt.ptrBytes == 0 {
 		return
 	}
-	b := uintptr(base)
-	for i := uintptr(0); i < gcStackObjLen; i++ {
-		e := gcStackObjEntryAt(i)
-		if e.base == b {
-			if rt.size > e.size {
-				e.size = rt.size
-				e.rt = rt
-				if end := b + rt.size; end > gcStackObjMaxAddr {
-					gcStackObjMaxAddr = end
-				}
-			}
-			return
-		}
-	}
 	if gcStackObjPtr == nil {
 		gcStackObjPtr = &gcStackObjBoot[0]
 		gcStackObjCap = uintptr(len(gcStackObjBoot))
@@ -168,17 +154,132 @@ func gcStackObjRegister(base unsafe.Pointer, rt *rtABIType) {
 		}
 	}
 	e := gcStackObjEntryAt(gcStackObjLen)
-	e.base = b
+	e.base = uintptr(base)
 	e.size = rt.size
 	e.rt = rt
 	e.marked = 0
 	gcStackObjLen++
-	if b < gcStackObjMinAddr {
-		gcStackObjMinAddr = b
+}
+
+//go:nosplit
+func gcStackObjLess(i, j uintptr) bool {
+	a := gcStackObjEntryAt(i)
+	b := gcStackObjEntryAt(j)
+	if a.base != b.base {
+		return a.base < b.base
 	}
-	if end := b + rt.size; end > gcStackObjMaxAddr {
-		gcStackObjMaxAddr = end
+	return a.size > b.size
+}
+
+//go:nosplit
+func gcStackObjSwap(i, j uintptr) {
+	a := gcStackObjEntryAt(i)
+	b := gcStackObjEntryAt(j)
+	tmp := *a
+	*a = *b
+	*b = tmp
+}
+
+//go:nosplit
+func gcStackObjSiftDown(root, end uintptr) {
+	for {
+		child := (root << 1) + 1
+		if child >= end {
+			return
+		}
+		if child+1 < end && gcStackObjLess(child, child+1) {
+			child++
+		}
+		if !gcStackObjLess(root, child) {
+			return
+		}
+		gcStackObjSwap(root, child)
+		root = child
 	}
+}
+
+// gcStackObjFinalize sorts all registered demand-tagged stack objects by base
+// address (largest size first on ties) via in-place division-free heapsort,
+// deduplicates duplicate/nested entries in one linear pass, and computes
+// [gcStackObjMinAddr, gcStackObjMaxAddr) for O(log n) lookup in gcShadeStackObject.
+//
+//go:nosplit
+func gcStackObjFinalize() {
+	n := gcStackObjLen
+	if n == 0 {
+		gcStackObjMinAddr = ^uintptr(0)
+		gcStackObjMaxAddr = 0
+		return
+	}
+	if n > 1 {
+		for start := n >> 1; start > 0; {
+			start--
+			gcStackObjSiftDown(start, n)
+		}
+		for end := n; end > 1; {
+			end--
+			gcStackObjSwap(0, end)
+			gcStackObjSiftDown(0, end)
+		}
+	}
+	w := uintptr(0)
+	maxAddr := uintptr(0)
+	for r := uintptr(0); r < n; r++ {
+		cur := *gcStackObjEntryAt(r)
+		if w > 0 {
+			prev := gcStackObjEntryAt(w - 1)
+			if cur.base == prev.base {
+				continue
+			}
+			if cur.base >= prev.base && cur.base-prev.base < prev.size &&
+				cur.base+cur.size <= prev.base+prev.size {
+				continue
+			}
+		}
+		if w != r {
+			*gcStackObjEntryAt(w) = cur
+		}
+		if end := cur.base + cur.size; end > maxAddr {
+			maxAddr = end
+		}
+		w++
+	}
+	gcStackObjLen = w
+	gcStackObjMinAddr = gcStackObjEntryAt(0).base
+	gcStackObjMaxAddr = maxAddr
+}
+
+// gcCollectAllStackObjs pre-registers and finalizes all demand-tagged stack
+// objects across all Ms, goroutines, external threads, and callback chains
+// before STW root shading begins.
+//
+//go:nosplit
+func gcCollectAllStackObjs() {
+	gcStackObjReset()
+	scannedAnyM := false
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if t := mp.tls; t != nil {
+			gcCollectShadowStackObjs(t.gcFrame)
+			if t.curG != nil {
+				gp := (*gcGPrefix)(t.curG)
+				if gp.gcFrame != nil && gp.gcFrame != t.gcFrame {
+					gcCollectShadowStackObjs(gp.gcFrame)
+				}
+			}
+		}
+		scannedAnyM = true
+	}
+	if !scannedAnyM {
+		gcCollectShadowStackObjs(gTLS.gcFrame)
+		if gTLS.curG != nil {
+			gp := (*gcGPrefix)(gTLS.curG)
+			if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
+				gcCollectShadowStackObjs(gp.gcFrame)
+			}
+		}
+	}
+	gcCollectSchedStackObjs()
+	gcStackObjFinalize()
 }
 
 //go:nosplit
@@ -211,14 +312,25 @@ func gcShadeStackObject(ptr unsafe.Pointer) {
 	if addr < gcStackObjMinAddr || addr >= gcStackObjMaxAddr {
 		return
 	}
-	for i := uintptr(0); i < gcStackObjLen; i++ {
-		e := gcStackObjEntryAt(i)
-		if addr >= e.base && addr-e.base < e.size {
-			if e.marked == 0 {
-				e.marked = 1
-				gcStackObjWorkPush(uint32(i))
-			}
-			return
+	lo := uintptr(0)
+	hi := gcStackObjLen
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		if gcStackObjEntryAt(mid).base <= addr {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return
+	}
+	idx := lo - 1
+	e := gcStackObjEntryAt(idx)
+	if addr-e.base < e.size {
+		if e.marked == 0 {
+			e.marked = 1
+			gcStackObjWorkPush(uint32(idx))
 		}
 	}
 }

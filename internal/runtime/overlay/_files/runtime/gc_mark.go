@@ -432,7 +432,6 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 
 //go:nosplit
 func gcScanShadowStack(top *shadowFrame) {
-	gcCollectShadowStackObjs(top)
 	hdrSz := unsafe.Sizeof(shadowFrame{})
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	for f := top; f != nil; f = f.prev {
@@ -531,6 +530,11 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 
 //go:nosplit
 func gcScanAllRoots() {
+	// 0. Pre-register and sort all demand-tagged stack objects across every M,
+	//    goroutine, external thread, and nested callback stack before shading
+	//    any roots so cross-chain pointers always resolve via O(log n) lookup.
+	gcCollectAllStackObjs()
+
 	// 1. Scan all registered Ms (main + workers) shadow stacks, transient
 	//    suspFrame handoffs, active closureCtx, and per-M caches.
 	scannedAnyM := false

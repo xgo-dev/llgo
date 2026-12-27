@@ -28,7 +28,10 @@ func gcProcessFinalizers() {}
 func gcScheduleFinalizers() {}
 
 //go:nosplit
-func gcWaitFinalizersAfterGC() {}
+func gcFinQueuedSnapshot() uint64 { return 0 }
+
+//go:nosplit
+func gcWaitFinalizersAfterGC(prevQueued uint64) { _ = prevQueued }
 
 //go:nosplit
 func gcFinOnGExit(gpRaw unsafe.Pointer) { _ = gpRaw }

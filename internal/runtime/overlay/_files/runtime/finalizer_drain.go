@@ -27,12 +27,26 @@ func gcFinOnGExit(gpRaw unsafe.Pointer) {
 	}
 }
 
-// gcWaitFinalizersAfterGC cooperatively gives newly scheduled finalizers and
-// cleanups a bounded opportunity to run after an explicit runtime.GC call
-// without blocking if the worker goroutine parks on user synchronization.
+// gcFinQueuedSnapshot returns the current monotonic finalizer queue counter so
+// rtRunGC can distinguish cycles that newly scheduled finalizers/cleanups from
+// calls made while an earlier long-running finalizer is already executing.
 //
 //go:nosplit
-func gcWaitFinalizersAfterGC() {
+func gcFinQueuedSnapshot() uint64 {
+	gcFinLock.lock()
+	q := gcFinQueued
+	gcFinLock.unlock()
+	return q
+}
+
+// gcWaitFinalizersAfterGC cooperatively gives newly scheduled finalizers and
+// cleanups a bounded opportunity to run after an explicit runtime.GC call
+// without blocking or spinning when the worker parks, the caller is locked to
+// its OS thread, no other P can run the worker, or an earlier long finalizer
+// is already running on another M.
+//
+//go:nosplit
+func gcWaitFinalizersAfterGC(prevQueued uint64) {
 	gcFinLock.lock()
 	target := gcFinQueued
 	done := gcFinDone
@@ -41,6 +55,7 @@ func gcWaitFinalizersAfterGC() {
 	if done >= target || finG == nil {
 		return
 	}
+	newlyQueued := target > prevQueued
 	mp := gTLS.m
 	curG := (*g)(gTLS.curG)
 	if mp == nil || mp.id < 0 || mp.locks > 0 || mp.poolPinDepth > 0 || mp.completedRetSize != 0 {
@@ -52,11 +67,19 @@ func gcWaitFinalizersAfterGC() {
 	if mp.preemptStepDepth >= 2 {
 		return
 	}
-	locked := curG != nil && curG.lockedCount > 0
+	multiP := rtNumProcs() > 1 && rtAtomicLoad32(&rtMultiM) != 0
+	if curG != nil && curG.lockedCount > 0 {
+		if multiP {
+			rtWakeP()
+		}
+		return
+	}
 	const maxSteps = 16
-	const maxYields = 5000
+	const maxYields = 64
+	const maxWaitNs = 500 * 1000 // 500 us cap for another M running newly queued work
 	steps := 0
 	yields := 0
+	wokeP := false
 	startNs := osNanotime()
 	for {
 		gcSTWCheck()
@@ -71,7 +94,10 @@ func gcWaitFinalizersAfterGC() {
 		if curDone >= target || curFinG == nil || st == gWaiting || st == gDead || st == gIdle {
 			return
 		}
-		if st == gRunnable && !locked && steps < maxSteps {
+		if st == gRunnable {
+			if steps >= maxSteps {
+				return
+			}
 			steps++
 			mp.preemptStepDepth++
 			stepped := rtScheduleStep(false)
@@ -79,13 +105,19 @@ func gcWaitFinalizersAfterGC() {
 			if stepped {
 				continue
 			}
-		}
-		yields++
-		if yields >= maxYields || osNanotime()-startNs >= 10*1000*1000 {
+			if !multiP || !newlyQueued {
+				return
+			}
+			if !wokeP {
+				wokeP = true
+				rtWakeP()
+			}
+		} else if !multiP || !newlyQueued {
 			return
 		}
-		if st == gRunnable {
-			rtWakeP()
+		yields++
+		if yields >= maxYields || osNanotime()-startNs >= maxWaitNs {
+			return
 		}
 		osYield()
 	}

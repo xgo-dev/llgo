@@ -16,8 +16,9 @@ import (
 )
 
 // StackRange describes one pointer-bearing entry-block OpStackAlloc range
-// registered in ShadowFrame.Ranges ({Base, RTTI}) whenever the slot may hold
-// live Go pointers across a safepoint.
+// present in a region's ShadowFrame.Ranges ({Base, RTTI}). Per-safepoint
+// liveness transitions each range between dead (Base = nil), strong (RTTI),
+// and demand-tagged (RTTI | 1) for address-taken stack objects.
 type StackRange struct {
 	Slot    ssa.ValueID
 	Offset  int64

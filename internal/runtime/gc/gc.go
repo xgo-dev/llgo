@@ -119,7 +119,10 @@ type CoroFrameHeader struct {
 
 // RootRange describes one inline typed value range appended after the pointer
 // slots of a ShadowFrame (used for stack-allocated structs/arrays containing
-// GC pointers).
+// GC pointers). A nil Base marks the range dead at the current safepoint.
+// Setting bit 0 of the aligned Type pointer (uintptr(Type) | 1) tags an
+// address-taken stack object for demand-only scanning when reached from live
+// roots; bit 0 clear requests unconditional strong scanning.
 type RootRange struct {
 	Base unsafe.Pointer
 	Type *TypeDesc
