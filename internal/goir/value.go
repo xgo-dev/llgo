@@ -184,13 +184,12 @@ func IsLocalSafepointValue(v Value) bool {
 		return !isZeroSizedConcreteMakeIface(v)
 	case OpMapLookup:
 		// Read-only fast{str,64,32} SwissMap lookups never allocate, trigger GC,
-		// or execute user code. Generic map lookups remain safepoints because
-		// they may invoke mapKeyError / typ.Hasher / typ.Key.Equal.
-		if v.NumArgs() >= 2 {
-			switch v.Arg(1).Type().Kind() {
-			case TypeString, TypeInt64, TypeUint64, TypeInt32, TypeUint32, TypeInt, TypeUint, TypeUintptr:
-				return false
-			}
+		// or execute user code. Generic map lookups (including >128-byte keys or
+		// values such as map[string][200]byte) lower to runtime.mapaccess{1,2}
+		// and remain safepoints because they may invoke mapKeyError / typ.Hasher /
+		// typ.Key.Equal.
+		if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() == TypeMap {
+			return !IsFastNoUnwindMapLookup(v.Arg(0).Type())
 		}
 		return true
 	case OpConvert:
@@ -207,9 +206,10 @@ func IsLocalSafepointValue(v Value) bool {
 
 // IsFastNoUnwindMapLookup reports whether a Go map lookup on mapT lowers to
 // one of the panic-free fast SwissMap helpers (runtime.mapaccess{1,2}_faststr,
-// _fast64, or _fast32). Kept in sync with lower.classifyMapKey so IPA summary
-// building, pure-leaf checks, and lowering FlagNoUnwind agree on every map
-// lookup (generic lookups such as map[[2]int]int remain unwindable).
+// _fast64, or _fast32). Shared directly by lower.classifyMapKey, safepoint
+// classification, IPA summary building, and pure-leaf checks so every pass
+// agrees on which map lookups are panic-free and non-safepoint (generic
+// lookups such as map[[2]int]int or map[string][200]byte remain unwindable).
 func IsFastNoUnwindMapLookup(mapT Type) bool {
 	if !mapT.Valid() || mapT.Kind() != TypeMap {
 		return false

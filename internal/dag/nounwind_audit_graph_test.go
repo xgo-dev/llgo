@@ -135,6 +135,7 @@ type auditGraphIndex struct {
 	structFieldArrayLen map[string]int64
 	structFieldIsFunc   map[string]bool
 	ifaceTypes          map[string]bool
+	auditedLits         map[*ast.FuncLit]string
 }
 
 func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error) {
@@ -160,6 +161,7 @@ func buildRuntimeCallGraph(sources []auditSourceFile) (*runtimeCallGraph, error)
 		structFieldArrayLen: make(map[string]int64),
 		structFieldIsFunc:   make(map[string]bool),
 		ifaceTypes:          make(map[string]bool),
+		auditedLits:         make(map[*ast.FuncLit]string),
 	}
 	parsed := make([]parsedAuditFile, 0, len(sources))
 

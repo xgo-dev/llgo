@@ -47,11 +47,6 @@ func (idx *auditGraphIndex) auditBody(
 					commaOKAsserts[ta] = true
 				}
 			}
-			for _, lhs := range x.Lhs {
-				if ie, ok := lhs.(*ast.IndexExpr); ok && c.resolveExprKind(ie.X) == "map" {
-					mapWriteIndex[ie] = true
-				}
-			}
 		case *ast.CallExpr:
 			if ie, ok := x.Fun.(*ast.IndexExpr); ok {
 				genericCallIndex[ie] = true
@@ -81,8 +76,12 @@ func (idx *auditGraphIndex) auditBody(
 	}
 
 	auditFuncLit := func(fl *ast.FuncLit) string {
+		if sym, ok := idx.auditedLits[fl]; ok {
+			return sym
+		}
 		*litCounter++
 		litSym := fmt.Sprintf("%s$lit%d", callerSym, *litCounter)
+		idx.auditedLits[fl] = litSym
 		idx.g.declared[litSym] = true
 		idx.g.defined[litSym] = true
 		if fl.Body != nil {
@@ -340,23 +339,95 @@ func (idx *auditGraphIndex) auditBody(
 					}
 				}
 				return false
+			case *ast.ForStmt:
+				loopNZ := make(map[string]bool, len(curNZ))
+				maps.Copy(loopNZ, curNZ)
+				if x.Init != nil {
+					walkNode(x.Init, loopNZ)
+				}
+				if x.Cond != nil {
+					walkNode(x.Cond, loopNZ)
+				}
+				bodyNZ := make(map[string]bool, len(loopNZ))
+				maps.Copy(bodyNZ, loopNZ)
+				if x.Cond != nil {
+					thenProofs, _ := extractCondNonZeroProofs(x.Cond)
+					for _, v := range thenProofs {
+						bodyNZ[v] = true
+					}
+				}
+				// Invalidate variables mutated inside the loop before auditing
+				// loop body/post on an isolated copy so break/continue proofs
+				// never escape the loop into curNZ.
+				invalidateAssignedVars(x.Body, curNZ)
+				invalidateAssignedVars(x.Post, curNZ)
+				if x.Body != nil {
+					walkNode(x.Body, bodyNZ)
+				}
+				if x.Post != nil {
+					walkNode(x.Post, bodyNZ)
+				}
+				return false
 			case *ast.RangeStmt:
+				if x.X != nil {
+					walkNode(x.X, curNZ)
+				}
+				loopNZ := make(map[string]bool, len(curNZ))
+				maps.Copy(loopNZ, curNZ)
 				if x.Tok == token.DEFINE {
 					if id, ok := x.Key.(*ast.Ident); ok && id.Name != "_" {
 						c.localNames[id.Name] = true
 						c.localKind[id.Name] = "signed"
+						delete(loopNZ, id.Name)
 						delete(curNZ, id.Name)
 					}
 					if id, ok := x.Value.(*ast.Ident); ok && id.Name != "_" {
 						c.localNames[id.Name] = true
+						delete(loopNZ, id.Name)
+						delete(curNZ, id.Name)
+					}
+				} else {
+					if id, ok := x.Key.(*ast.Ident); ok {
+						delete(loopNZ, id.Name)
+						delete(curNZ, id.Name)
+					}
+					if id, ok := x.Value.(*ast.Ident); ok {
+						delete(loopNZ, id.Name)
 						delete(curNZ, id.Name)
 					}
 				}
+				invalidateAssignedVars(x.Body, curNZ)
+				if x.Body != nil {
+					walkNode(x.Body, loopNZ)
+				}
+				return false
+			case *ast.CaseClause:
+				for _, expr := range x.List {
+					walkNode(expr, curNZ)
+				}
+				caseNZ := make(map[string]bool, len(curNZ))
+				maps.Copy(caseNZ, curNZ)
+				for _, st := range x.Body {
+					walkNode(st, caseNZ)
+				}
+				return false
+			case *ast.IncDecStmt:
+				if ie, ok := x.X.(*ast.IndexExpr); ok && c.resolveExprKind(ie.X) == "map" {
+					mapWriteIndex[ie] = true
+				}
+				walkNode(x.X, curNZ)
+				if id, ok := x.X.(*ast.Ident); ok {
+					delete(curNZ, id.Name)
+				}
+				return false
 			case *ast.AssignStmt:
 				for _, rhs := range x.Rhs {
 					walkNode(rhs, curNZ)
 				}
 				for _, lhs := range x.Lhs {
+					if ie, ok := lhs.(*ast.IndexExpr); ok && c.resolveExprKind(ie.X) == "map" {
+						mapWriteIndex[ie] = true
+					}
 					walkNode(lhs, curNZ)
 				}
 				if len(x.Lhs) == 1 && len(x.Rhs) == 1 {

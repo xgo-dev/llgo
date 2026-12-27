@@ -315,3 +315,26 @@ func isGuaranteedCatchBoundaryDefer(stmt ast.Stmt) string {
 	}
 	return ""
 }
+
+func invalidateAssignedVars(node ast.Node, nz map[string]bool) {
+	if node == nil || len(nz) == 0 {
+		return
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok {
+					delete(nz, id.Name)
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := x.X.(*ast.Ident); ok {
+				delete(nz, id.Name)
+			}
+		}
+		return true
+	})
+}

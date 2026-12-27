@@ -93,13 +93,13 @@ var unwindSinks = map[string]bool{
 	"runtime.Goexit":                  true,
 }
 
-func auditNoUnwindListAgainstConfig(
-	t *testing.T,
-	label string,
-	cfg overlay.Config,
-	syms []string,
-	intrinsics map[string]string,
-) (violations []string, seen map[string]bool, missingBodies []string) {
+type builtConfigGraph struct {
+	label        string
+	freestanding bool
+	g            *runtimeCallGraph
+}
+
+func buildConfigCallGraph(t *testing.T, label string, cfg overlay.Config) builtConfigGraph {
 	t.Helper()
 	ps, err := overlay.Resolve("runtime", cfg)
 	if err != nil {
@@ -131,6 +131,14 @@ func auditNoUnwindListAgainstConfig(
 	if err != nil {
 		t.Fatalf("buildRuntimeCallGraph(%s): %v", label, err)
 	}
+	return builtConfigGraph{label: label, freestanding: ps.Freestanding, g: g}
+}
+
+func auditNoUnwindListAgainstGraph(
+	bg builtConfigGraph,
+	syms []string,
+	intrinsics map[string]string,
+) (violations []string, seen map[string]bool, missingBodies []string) {
 	seen = make(map[string]bool, len(syms))
 	for _, sym := range syms {
 		auditTarget := sym
@@ -142,14 +150,14 @@ func auditNoUnwindListAgainstConfig(
 			}
 			auditTarget = mapped
 		}
-		if g.declared[auditTarget] {
+		if bg.g.declared[auditTarget] {
 			seen[sym] = true
 		}
-		if !ps.Freestanding && g.declared[auditTarget] && !g.hasDefinedBody(auditTarget) {
-			missingBodies = append(missingBodies, fmt.Sprintf("[%s] %s declared without a resolved Go body", label, sym))
+		if !bg.freestanding && bg.g.declared[auditTarget] && !bg.g.hasDefinedBody(auditTarget) {
+			missingBodies = append(missingBodies, fmt.Sprintf("[%s] %s declared without a resolved Go body", bg.label, sym))
 		}
-		if path := g.findUnwindPath(auditTarget); len(path) > 0 {
-			violations = append(violations, fmt.Sprintf("[%s] %s reaches unwind sink: %s", label, sym, strings.Join(path, " -> ")))
+		if path := bg.g.findUnwindPath(auditTarget); len(path) > 0 {
+			violations = append(violations, fmt.Sprintf("[%s] %s reaches unwind sink: %s", bg.label, sym, strings.Join(path, " -> ")))
 		}
 	}
 	return violations, seen, missingBodies
@@ -206,14 +214,25 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 		{"lower.RealPipelineFlagNoUnwindCalls", pipelineNoUnwindSyms},
 	}
 
+	// Build the overlay + GOROOT call graph once per config and reuse it across
+	// every audit set and the real-overlay negative self-test.
+	builtGraphs := make([]builtConfigGraph, len(cases))
+	var darwinArm64Graph builtConfigGraph
+	for i, tc := range cases {
+		builtGraphs[i] = buildConfigCallGraph(t, tc.name, tc.cfg)
+		if tc.name == "darwin/arm64" {
+			darwinArm64Graph = builtGraphs[i]
+		}
+	}
+
 	for _, aset := range auditSets {
 		if len(aset.syms) == 0 {
 			t.Fatalf("%s returned empty symbol list", aset.name)
 		}
 		seenAny := make(map[string]bool, len(aset.syms))
 		var allViolations, allMissing []string
-		for _, tc := range cases {
-			viols, seen, missing := auditNoUnwindListAgainstConfig(t, tc.name, tc.cfg, aset.syms, intrinsics)
+		for _, bg := range builtGraphs {
+			viols, seen, missing := auditNoUnwindListAgainstGraph(bg, aset.syms, intrinsics)
 			allViolations = append(allViolations, viols...)
 			allMissing = append(allMissing, missing...)
 			for s := range seen {
@@ -236,10 +255,6 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 	}
 
 	t.Run("NegativeSelfTest_RealPanickingOverlayHelpers", func(t *testing.T) {
-		cfg := overlay.Config{
-			Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, GOROOT: goroot,
-			GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless",
-		}
 		// Include genuinely panicking helpers (string/rune/slice overflow,
 		// nil-map assignment, generic/fast map deletion, indirect trampolines)
 		// plus runtime.mapclear (conservatively kept off the allowlist because
@@ -265,7 +280,7 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 		for i, w := range want {
 			injected[i] = w.sym
 		}
-		viols, _, _ := auditNoUnwindListAgainstConfig(t, "negative-real", cfg, injected, intrinsics)
+		viols, _, _ := auditNoUnwindListAgainstGraph(darwinArm64Graph, injected, intrinsics)
 		for _, w := range want {
 			found := false
 			for _, v := range viols {
@@ -384,6 +399,24 @@ func implicitReassignedDiv(n int) int {
 	return 20 / n
 }
 
+func implicitLoopBreakDiv(n int) int {
+	for i := 0; i < 2; i++ {
+		if n == 0 {
+			break
+		}
+	}
+	return 10 / n
+}
+
+func implicitRangeBreakDiv(s []int, n int) int {
+	for range s {
+		if n == 0 {
+			break
+		}
+	}
+	return 10 / n
+}
+
 func implicitSignedShift(a, n int) int {
 	return a << n
 }
@@ -443,6 +476,11 @@ func implicitMapDelete(m map[any]int, k any) {
 
 func implicitMapClear(m map[string]int) {
 	clear(m)
+}
+
+func implicitLocalMapAssign() {
+	var m map[int]int
+	m[1] = 2
 }
 
 func invokedPanicClosure() {
@@ -544,6 +582,8 @@ func safeReturnedPanicClosure() func() {
 		{"runtime.implicitCompoundDiv", implicitIntDivSink},
 		{"runtime.implicitZeroBranchDiv", implicitIntDivSink},
 		{"runtime.implicitReassignedDiv", implicitIntDivSink},
+		{"runtime.implicitLoopBreakDiv", implicitIntDivSink},
+		{"runtime.implicitRangeBreakDiv", implicitIntDivSink},
 		{"runtime.implicitSignedShift", implicitSignedShiftSink},
 		{"runtime.implicitCompoundShift", implicitSignedShiftSink},
 		{"runtime.implicitTypeAssert", implicitTypeAssertSink},
@@ -558,6 +598,7 @@ func safeReturnedPanicClosure() func() {
 		{"runtime.implicitMaskTooWideIndex", implicitBoundsCheckSink},
 		{"runtime.implicitMapDelete", implicitMapDeleteSink},
 		{"runtime.implicitMapClear", implicitMapClearSink},
+		{"runtime.implicitLocalMapAssign", implicitMapAssignSink},
 		{"runtime.invokedPanicClosure", builtinPanicSink},
 		{"runtime.invokedLocalPanicClosure", builtinPanicSink},
 	}

@@ -219,6 +219,9 @@ func (c *auditBodyCtx) resolveExprKind(e ast.Expr) string {
 			if fun.Name == "len" || fun.Name == "cap" {
 				return "signed"
 			}
+			if fun.Name == "make" && len(x.Args) >= 1 {
+				return classifyASTTypeKind(x.Args[0])
+			}
 			if k, ok := c.idx.funcRetKind[c.pf.pkgPath+"."+fun.Name]; ok {
 				return k
 			}
