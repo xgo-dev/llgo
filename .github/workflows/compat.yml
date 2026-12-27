@@ -88,11 +88,15 @@ jobs:
       - name: Build llgo and run sharded std + go compatibility suite
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -157,10 +161,14 @@ jobs:
       - name: Build llgo and run GOROOT/test shard
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -205,10 +213,14 @@ jobs:
       - name: Build llgo and run active extra compatibility suites
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -223,7 +235,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -266,11 +278,19 @@ jobs:
       - name: Build llgo and run Windows sharded compatibility suite
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
+          CACHE_CLEAN="${LLGO_CACHE:-}"
+          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
+            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
+          fi
+          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
+            find "$CACHE_CLEAN" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
@@ -334,10 +354,18 @@ jobs:
       - name: Build llgo and run Windows GOROOT + e2e + extras
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          CACHE_CLEAN="${LLGO_CACHE:-}"
+          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
+            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
+          fi
+          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
+            find "$CACHE_CLEAN" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
@@ -377,10 +405,14 @@ jobs:
       - name: Run native Linux arm64 package tests, smoke, and curated gate
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           PKGS=()
           while IFS= read -r line; do
             line="${line%$'\r'}"
@@ -529,10 +561,14 @@ jobs:
       - name: WASI-P1 build and Wasmtime smoke
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -581,10 +617,14 @@ jobs:
       - name: Build self-hosted llgo via bootstrap llgo and run smoke
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
