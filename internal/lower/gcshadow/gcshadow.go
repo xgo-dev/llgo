@@ -162,7 +162,7 @@ func Apply(
 	var activeRanges []StackRange
 	var zeroRangeSlots []ssa.ValueID
 	if maybeRanges {
-		activeRanges, zeroRangeSlots = filterActiveStackRanges(preFn, &in, reachable)
+		activeRanges, zeroRangeSlots = filterActiveStackRanges(preFn, &in, rpo, reachable)
 	}
 	needShadow := needSlots || len(activeRanges) > 0
 

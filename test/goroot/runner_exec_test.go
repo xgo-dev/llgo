@@ -61,12 +61,9 @@ func boundedCaseEnv(goos, goarch string, tc testCase, extra []string) []string {
 	if (goos == "linux" && (goarch == "amd64" || goarch == "arm64") || goos == "windows" && goarch == "arm64" || goos == "darwin" && goarch == "arm64") &&
 		tc.Directive == "runoutput" && tc.RelPath == "rangegen.go" {
 		// The generated compiler torture test exceeded the 4 GiB hosted
-		// runner guard. Bound Go and LLGo's heaps for this case only.
-		limit := "3GiB"
-		if goarch == "arm64" {
-			// Keep room for native LLVM and loader memory below the 4 GiB RSS guard.
-			limit = "2GiB"
-		}
+		// runner guard. Bound Go and LLGo's heaps for this case only so
+		// native LLVM clang processes stay comfortably below 4 GiB RSS.
+		limit := "2GiB"
 		if goos == "windows" || goos == "linux" && goarch == "arm64" {
 			// Leave room for native LLVM allocations, which are outside Go's
 			// soft memory limit.

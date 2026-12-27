@@ -495,7 +495,11 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 	} else if spec.recvT.Size() == 0 {
 		curPtr = cur.AddValue(lir.OpSymAddr, e.ptrT, 0, "runtime.gcZeroBase").ID
 	} else {
-		slot := cur.AddValue(lir.OpStackAlloc, e.ptrT, spec.recvT.Size(), "recv_slot").ID
+		slotVal := cur.AddValue(lir.OpStackAlloc, e.ptrT, spec.recvT.Size(), "recv_slot")
+		if align := spec.recvT.Align(); align > e.wordSize {
+			slotVal.AddFlags(lir.EncodeAlignFlag(align))
+		}
+		slot := slotVal.ID
 		cur.AddValue(lir.OpStore, e.voidT, max(spec.recvT.Align(), 1), "", slot, recvParam)
 		curPtr = slot
 	}

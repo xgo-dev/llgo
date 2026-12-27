@@ -1,23 +1,296 @@
 package gcshadow
 
 import (
+	"math/bits"
+
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func resolveZeroSlot(v ssa.ValueID, slotSet map[ssa.ValueID]bool, baseOf map[ssa.ValueID]ssa.ValueID) ssa.ValueID {
-	cur := v
-	for range len(baseOf) + 1 {
-		if slotSet[cur] {
-			return cur
-		}
-		next, ok := baseOf[cur]
-		if !ok || next == cur {
-			return ssa.NoValue
-		}
-		cur = next
+// slotProvenance maps each LIR SSA value ID to the set of tracked entry-block
+// OpStackAlloc slots from which its pointer or aggregate value derives
+// (propagating transitively through BaseOf, OpFieldPtr, OpGEP, OpBitCast,
+// OpSelectN, OpInsertValue, OpPhi, OpSelect, and OpPtrToInt).
+type slotProvenance struct {
+	slots    []ssa.ValueID
+	valSlots [][]uint64
+}
+
+func buildSlotProvenance(
+	preFn *lir.Func,
+	rpo []ssa.BlockID,
+	in *Input,
+	slots []ssa.ValueID,
+) slotProvenance {
+	if len(slots) == 0 {
+		return slotProvenance{}
 	}
-	return ssa.NoValue
+	nVals := preFn.NumValues()
+	words := (len(slots) + 63) / 64
+	valSlots := make([][]uint64, nVals)
+	ensure := func(id ssa.ValueID) []uint64 {
+		b := valSlots[id]
+		if b == nil {
+			b = make([]uint64, words)
+			valSlots[id] = b
+		}
+		return b
+	}
+	for i, sid := range slots {
+		if int(sid) < nVals {
+			bitsSet(ensure(sid), i)
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, bid := range rpo {
+			b := preFn.Block(bid)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if base, ok := in.RootInput.BaseOf[v.ID]; ok && int(base) < nVals && valSlots[base] != nil {
+					if bitsOR(ensure(v.ID), valSlots[base]) {
+						changed = true
+					}
+				}
+				switch v.Op {
+				case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpSelectN, lir.OpPtrToInt:
+					if v.NumArgs() > 0 {
+						a := v.ArgID(0)
+						if int(a) < nVals && valSlots[a] != nil {
+							if bitsOR(ensure(v.ID), valSlots[a]) {
+								changed = true
+							}
+						}
+					}
+				case lir.OpInsertValue, lir.OpPhi:
+					for ai := range v.NumArgs() {
+						a := v.ArgID(ai)
+						if int(a) < nVals && valSlots[a] != nil {
+							if bitsOR(ensure(v.ID), valSlots[a]) {
+								changed = true
+							}
+						}
+					}
+				case lir.OpSelect:
+					for ai := 1; ai < v.NumArgs(); ai++ {
+						a := v.ArgID(ai)
+						if int(a) < nVals && valSlots[a] != nil {
+							if bitsOR(ensure(v.ID), valSlots[a]) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return slotProvenance{slots: slots, valSlots: valSlots}
+}
+
+func (p slotProvenance) forEachSlot(v ssa.ValueID, fn func(slot ssa.ValueID)) {
+	if int(v) < 0 || int(v) >= len(p.valSlots) {
+		return
+	}
+	mask := p.valSlots[v]
+	if mask == nil {
+		return
+	}
+	for w, word := range mask {
+		for m := word; m != 0; m &= m - 1 {
+			bit := m & -m
+			idx := (w << 6) + bits.TrailingZeros64(bit)
+			fn(p.slots[idx])
+		}
+	}
+}
+
+// filterActiveStackRanges returns the subset of in.StackRanges whose owning
+// entry-block OpStackAlloc slot may hold live pointers at any reachable
+// safepoint in preFn, plus the deduplicated list of unique slots requiring
+// entry-block zero initialization.
+func filterActiveStackRanges(
+	preFn *lir.Func,
+	in *Input,
+	rpo []ssa.BlockID,
+	reachable []bool,
+) (active []StackRange, zeroSlots []ssa.ValueID) {
+	if len(in.StackRanges) == 0 || len(in.RootInput.Safepoints) == 0 {
+		return nil, nil
+	}
+
+	nBlocks := preFn.NumBlocks()
+	blkHasSP := make([]bool, nBlocks)
+	blkFirstSP := make([]int, nBlocks)
+	blkLastSP := make([]int, nBlocks)
+	anyReachableSP := false
+	for bi := range nBlocks {
+		if !reachable[bi] {
+			continue
+		}
+		b := preFn.Block(ssa.BlockID(bi))
+		first, last := -1, -1
+		for vi := range b.NumValues() {
+			if in.RootInput.Safepoints[b.ValueID(vi)] {
+				if first < 0 {
+					first = vi
+				}
+				last = vi
+			}
+		}
+		if first >= 0 {
+			blkHasSP[bi] = true
+			blkFirstSP[bi] = first
+			blkLastSP[bi] = last
+			anyReachableSP = true
+		}
+	}
+	if !anyReachableSP {
+		return nil, nil
+	}
+
+	// Backward reachability from blocks containing safepoints:
+	// canReachSP[b] is true iff b (or some reachable successor path from b)
+	// contains a safepoint; succCanReachSP[b] is true iff some >=1-edge
+	// successor path from b reaches a safepoint.
+	preds := make([][]ssa.BlockID, nBlocks)
+	for _, bid := range rpo {
+		b := preFn.Block(bid)
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if reachable[succ] {
+				preds[succ] = append(preds[succ], bid)
+			}
+		}
+	}
+	canReachSP := make([]bool, nBlocks)
+	spQueue := make([]ssa.BlockID, 0, nBlocks)
+	for _, bid := range rpo {
+		if blkHasSP[bid] {
+			canReachSP[bid] = true
+			spQueue = append(spQueue, bid)
+		}
+	}
+	for head := 0; head < len(spQueue); head++ {
+		cur := spQueue[head]
+		for _, p := range preds[cur] {
+			if !canReachSP[p] {
+				canReachSP[p] = true
+				spQueue = append(spQueue, p)
+			}
+		}
+	}
+	succCanReachSP := make([]bool, nBlocks)
+	for _, bid := range rpo {
+		b := preFn.Block(bid)
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if reachable[succ] && canReachSP[succ] {
+				succCanReachSP[bid] = true
+				break
+			}
+		}
+	}
+
+	slotSeen := make(map[ssa.ValueID]bool, len(in.StackRanges))
+	slotList := make([]ssa.ValueID, 0, len(in.StackRanges))
+	for _, sr := range in.StackRanges {
+		if !slotSeen[sr.Slot] {
+			slotSeen[sr.Slot] = true
+			slotList = append(slotList, sr.Slot)
+		}
+	}
+	prov := buildSlotProvenance(preFn, rpo, in, slotList)
+
+	type slotUse struct {
+		seen          bool
+		multiBlk      bool
+		addrEscaped   bool
+		canReachAnySP bool
+		blk           ssa.BlockID
+		firstPos      int
+		lastPos       int
+	}
+	uses := make(map[ssa.ValueID]*slotUse, len(slotList))
+	recordUse := func(v ssa.ValueID, bid ssa.BlockID, pos int, escaped bool) {
+		reachesSP := succCanReachSP[bid] || (blkHasSP[bid] && blkLastSP[bid] >= pos)
+		prov.forEachSlot(v, func(slot ssa.ValueID) {
+			u := uses[slot]
+			if u == nil {
+				uses[slot] = &slotUse{
+					seen:          true,
+					addrEscaped:   escaped,
+					canReachAnySP: reachesSP,
+					blk:           bid,
+					firstPos:      pos,
+					lastPos:       pos,
+				}
+				return
+			}
+			if escaped {
+				u.addrEscaped = true
+			}
+			if reachesSP {
+				u.canReachAnySP = true
+			}
+			if u.blk != bid {
+				u.multiBlk = true
+				return
+			}
+			if pos < u.firstPos {
+				u.firstPos = pos
+			}
+			if pos > u.lastPos {
+				u.lastPos = pos
+			}
+		})
+	}
+
+	for _, bid := range rpo {
+		b := preFn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			for ai := range v.NumArgs() {
+				escaped := false
+				switch v.Op {
+				case lir.OpStore, lir.OpAtomicStore, lir.OpAtomicRMW:
+					escaped = ai == 1
+				case lir.OpAtomicCmpXchg:
+					escaped = ai == 1 || ai == 2
+				case lir.OpCall, lir.OpCallIndirect:
+					escaped = !(v.Op == lir.OpCall && isNonEscapingRuntimeCall(v.AuxSym))
+				}
+				recordUse(v.ArgID(ai), bid, vi, escaped)
+			}
+		}
+		termPos := b.NumValues()
+		for ci := range b.NumControls() {
+			recordUse(b.Control(ci), bid, termPos, false)
+		}
+	}
+
+	seenZero := make(map[ssa.ValueID]bool, len(slotList))
+	for _, sr := range in.StackRanges {
+		u := uses[sr.Slot]
+		if u == nil || !u.seen || !u.canReachAnySP {
+			continue
+		}
+		if !u.multiBlk && !u.addrEscaped {
+			bi := int(u.blk)
+			if !blkHasSP[bi] {
+				continue
+			}
+			if preFn.Block(u.blk).NumPreds() == 0 &&
+				(u.lastPos < blkFirstSP[bi] || u.firstPos > blkLastSP[bi]) {
+				continue
+			}
+		}
+		active = append(active, sr)
+		if !seenZero[sr.Slot] {
+			seenZero[sr.Slot] = true
+			zeroSlots = append(zeroSlots, sr.Slot)
+		}
+	}
+	return active, zeroSlots
 }
 
 // collectExclusiveHeaderSlotBlocks returns, for each maximal non-spine header,
@@ -43,28 +316,23 @@ func collectExclusiveHeaderSlotBlocks(
 			}
 		}
 	}
-	slotSet := make(map[ssa.ValueID]bool, len(zeroRangeSlots))
-	for _, s := range zeroRangeSlots {
-		slotSet[s] = true
-	}
-	slotOwner := make(map[ssa.ValueID]int, len(slotSet))
-	slotBlks := make(map[ssa.ValueID][]ssa.BlockID, len(slotSet))
+	prov := buildSlotProvenance(preFn, rpo, in, zeroRangeSlots)
+	slotOwner := make(map[ssa.ValueID]int, len(zeroRangeSlots))
+	slotBlks := make(map[ssa.ValueID][]ssa.BlockID, len(zeroRangeSlots))
 	recordUse := func(v ssa.ValueID, bid ssa.BlockID) {
-		slot := resolveZeroSlot(v, slotSet, in.RootInput.BaseOf)
-		if slot == ssa.NoValue {
-			return
-		}
-		h := hdrOf[bid]
-		prev := slotOwner[slot]
-		if prev == -1 {
-			return
-		}
-		if h == 0 || (prev != 0 && prev != h) {
-			slotOwner[slot] = -1
-			return
-		}
-		slotOwner[slot] = h
-		slotBlks[slot] = append(slotBlks[slot], bid)
+		prov.forEachSlot(v, func(slot ssa.ValueID) {
+			h := hdrOf[bid]
+			prev := slotOwner[slot]
+			if prev == -1 {
+				return
+			}
+			if h == 0 || (prev != 0 && prev != h) {
+				slotOwner[slot] = -1
+				return
+			}
+			slotOwner[slot] = h
+			slotBlks[slot] = append(slotBlks[slot], bid)
+		})
 	}
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
@@ -100,31 +368,26 @@ func partitionRegionRangesAndZeros(
 	activeRanges []StackRange,
 	zeroRangeSlots []ssa.ValueID,
 ) {
-	slotSet := make(map[ssa.ValueID]bool, len(zeroRangeSlots))
-	for _, s := range zeroRangeSlots {
-		slotSet[s] = true
-	}
+	prov := buildSlotProvenance(preFn, rpo, in, zeroRangeSlots)
 
 	// Track which region(s) reference each stack slot:
 	//   0 = unseen, >0 = seen only in region ID, -1 = seen outside regions or in multiple regions.
-	slotOwner := make(map[ssa.ValueID]int, len(slotSet))
+	slotOwner := make(map[ssa.ValueID]int, len(zeroRangeSlots))
 	recordUse := func(v ssa.ValueID, bid ssa.BlockID) {
-		slot := resolveZeroSlot(v, slotSet, in.RootInput.BaseOf)
-		if slot == ssa.NoValue {
-			return
-		}
-		r := sp.regionOf[bid]
-		prev := slotOwner[slot]
-		if prev == -1 {
-			return
-		}
-		if r == 0 {
-			slotOwner[slot] = -1
-		} else if prev == 0 {
-			slotOwner[slot] = r
-		} else if prev != r {
-			slotOwner[slot] = -1
-		}
+		prov.forEachSlot(v, func(slot ssa.ValueID) {
+			r := sp.regionOf[bid]
+			prev := slotOwner[slot]
+			if prev == -1 {
+				return
+			}
+			if r == 0 {
+				slotOwner[slot] = -1
+			} else if prev == 0 {
+				slotOwner[slot] = r
+			} else if prev != r {
+				slotOwner[slot] = -1
+			}
+		})
 	}
 	for _, bid := range rpo {
 		b := preFn.Block(bid)

@@ -168,16 +168,16 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		return cid
 	}
 
-	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or bare-metal
-	// freestanding C call -> direct zero-overhead call (no inCSince, no TLS,
-	// no CFence, no DWARF EH landingpad, no GC safepoint).
+	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or freestanding
+	// (bare-metal or WebAssembly) C call -> direct zero-overhead call (no
+	// inCSince, no TLS, no CFence, no DWARF EH landingpad, no GC safepoint).
 	calleeNonBlock := false
 	if !isIndirect {
 		if callee := fl.pl.pkg.Func(cSym); callee.Valid() && callee.Policy()&goir.PolicyNonBlocking != 0 {
 			calleeNonBlock = true
 		}
 	}
-	if v.HasFlag(goir.FlagNonBlock) || calleeNonBlock || (!isIndirect && directive.IsAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
+	if v.HasFlag(goir.FlagNonBlock) || calleeNonBlock || (!isIndirect && directive.IsAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding()) {
 		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		return fl.bindCallResults(v, ls, callID, sretSlot)

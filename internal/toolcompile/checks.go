@@ -6,7 +6,6 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -61,14 +60,14 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 					Col:     pos.Column,
 					Message: fmt.Sprintf("local import %q in non-local package", pVal),
 				})
-			case strings.HasPrefix(pVal, "/") || filepath.IsAbs(pVal):
+			case strings.HasPrefix(pVal, "/"):
 				diags = append(diags, Diagnostic{
 					File:    pos.Filename,
 					Line:    pos.Line,
 					Col:     pos.Column,
 					Message: "import path cannot be absolute path",
 				})
-			case !isRelativeImportPath(pVal) && !strings.ContainsAny(pVal, "\\"):
+			case !isRelativeImportPath(pVal) && !strings.ContainsAny(pVal, "\\:"):
 				cleaned := path.Clean(pVal)
 				if cleaned != pVal && cleaned != "." && cleaned != "" {
 					diags = append(diags, Diagnostic{

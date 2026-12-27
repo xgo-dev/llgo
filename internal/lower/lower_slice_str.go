@@ -42,7 +42,7 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 				badLen := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", lenVal, capVal)
 				fl.emitMakeSliceTrapGuard(v, elemT, badLen, lenVal, capVal)
 			}
-			// Non-escaping no-scan slice with small constant capacity: stack-allocate backing array.
+			// Non-escaping slice with small constant capacity: zero-initialize stack backing array.
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.lirFn.Value(slot).AuxInt, "")
 			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", slot, zeroB, sz)

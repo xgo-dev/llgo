@@ -189,3 +189,189 @@ func TestApplyDynamicNSlotsPhysPtrGuard(t *testing.T) {
 		}
 	}
 }
+
+// TestSingleBlockInsertValueStackRangeRetention verifies that
+// filterActiveStackRanges propagates entry-block OpStackAlloc provenance
+// through OpInsertValue chains (stack slice headers `{slot, len, cap}` and
+// FlagDStack interface boxes `{itab, boxSlot}`) so single-block functions
+// retain their ShadowFrame.Ranges entry across safepoints, while slots only
+// used before the first safepoint or in post-safepoint dead tails are elided.
+func TestSingleBlockInsertValueStackRangeRetention(t *testing.T) {
+	hasRangeSym := func(fn *lir.Func, sym string) bool {
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op == lir.OpSymAddr && v.AuxSym == sym {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasEntryZeroFor := func(fn *lir.Func, slotName string) bool {
+		b0 := fn.Block(0)
+		var slotID ssa.ValueID = ssa.NoValue
+		for vi := range b0.NumValues() {
+			v := b0.Value(vi)
+			if v.Op == lir.OpStackAlloc && v.AuxSym == slotName {
+				slotID = v.ID
+			}
+			if v.Op == lir.OpMemset && v.NumArgs() > 0 && v.ArgID(0) == slotID {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("slice_header_insertvalue_retained", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/gcslice", 8)
+		types := testGCShadowTypes(cgu)
+		sliceHdrT := cgu.AddStructType(24, 8, false, types.PtrT, types.WordT, types.WordT)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "example.com/gcslice.PassSlice",
+			Sig: lir.FuncSig{
+				Params: []lir.ParamSpec{{TypeID: types.PtrT}},
+			},
+		})
+		b0 := fn.AddBlock()
+		argPtr := fn.AddValue(b0, lir.OpParam, types.PtrT, 0, "argPtr")
+		slot := fn.AddValue(b0, lir.OpStackAlloc, types.PtrT, 16, "slice_0")
+		_ = fn.AddValue(b0, lir.OpStore, types.VoidT, 8, "", slot, argPtr)
+		z := fn.AddValue(b0, lir.OpConstZero, sliceHdrT, 0, "")
+		one := fn.AddValue(b0, lir.OpConstInt, types.WordT, 1, "")
+		s1 := fn.AddValue(b0, lir.OpInsertValue, sliceHdrT, 0, "", z, slot)
+		s2 := fn.AddValue(b0, lir.OpInsertValue, sliceHdrT, 1, "", s1, one)
+		s3 := fn.AddValue(b0, lir.OpInsertValue, sliceHdrT, 2, "", s2, one)
+		sp := fn.AddValue(b0, lir.OpCall, types.VoidT, 0, "example.com/gcslice.Consume", s3)
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				GCRoots:    map[ssa.ValueID]bool{argPtr: true, s3: true},
+				Safepoints: map[ssa.ValueID]bool{sp: true},
+				KeepAlives: map[ssa.ValueID][]ssa.ValueID{sp: {s3}},
+			},
+			StackRanges: []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.llgo.slice.test"}},
+		}
+		if err := gcshadow.Apply(cgu, 0, types, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		postFn := cgu.Funcs[0]
+		if !hasRangeSym(postFn, "rtti.llgo.slice.test") {
+			t.Fatal("single-block OpInsertValue slice backing slot was dropped from ShadowFrame.Ranges")
+		}
+		if !hasEntryZeroFor(postFn, "slice_0") {
+			t.Fatal("single-block OpInsertValue slice backing slot missing entry-block zeroing OpMemset")
+		}
+	})
+
+	t.Run("iface_box_insertvalue_retained", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/gcbox", 8)
+		types := testGCShadowTypes(cgu)
+		ifaceHdrT := cgu.AddStructType(16, 8, false, types.PtrT, types.PtrT)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "example.com/gcbox.PassIface",
+			Sig: lir.FuncSig{
+				Params: []lir.ParamSpec{{TypeID: types.PtrT}, {TypeID: types.PtrT}},
+			},
+		})
+		b0 := fn.AddBlock()
+		itab := fn.AddValue(b0, lir.OpParam, types.PtrT, 0, "itab")
+		argPtr := fn.AddValue(b0, lir.OpParam, types.PtrT, 1, "argPtr")
+		slot := fn.AddValue(b0, lir.OpStackAlloc, types.PtrT, 16, "box_0")
+		_ = fn.AddValue(b0, lir.OpStore, types.VoidT, 8, "", slot, argPtr)
+		z := fn.AddValue(b0, lir.OpConstZero, ifaceHdrT, 0, "")
+		i1 := fn.AddValue(b0, lir.OpInsertValue, ifaceHdrT, 0, "", z, itab)
+		i2 := fn.AddValue(b0, lir.OpInsertValue, ifaceHdrT, 1, "", i1, slot)
+		sp := fn.AddValue(b0, lir.OpCall, types.VoidT, 0, "example.com/gcbox.Consume", i2)
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				GCRoots:    map[ssa.ValueID]bool{argPtr: true, i2: true},
+				Safepoints: map[ssa.ValueID]bool{sp: true},
+				KeepAlives: map[ssa.ValueID][]ssa.ValueID{sp: {i2}},
+			},
+			StackRanges: []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.box.test"}},
+		}
+		if err := gcshadow.Apply(cgu, 0, types, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		postFn := cgu.Funcs[0]
+		if !hasRangeSym(postFn, "rtti.box.test") {
+			t.Fatal("single-block OpInsertValue FlagDStack box slot was dropped from ShadowFrame.Ranges")
+		}
+		if !hasEntryZeroFor(postFn, "box_0") {
+			t.Fatal("single-block OpInsertValue FlagDStack box slot missing entry-block zeroing OpMemset")
+		}
+	})
+
+	t.Run("dead_before_sp_and_post_sp_tail_elided", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/gcelide", 8)
+		types := testGCShadowTypes(cgu)
+		ifaceHdrT := cgu.AddStructType(16, 8, false, types.PtrT, types.PtrT)
+		i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "example.com/gcelide.Elide",
+			Sig: lir.FuncSig{
+				Params:  []lir.ParamSpec{{TypeID: i1T}, {TypeID: types.PtrT}},
+				Results: []lir.TypeID{types.PtrT},
+			},
+		})
+		b0 := fn.AddBlock()
+		b1 := fn.AddBlock()
+		b2 := fn.AddBlock()
+		cond := fn.AddValue(b0, lir.OpParam, i1T, 0, "cond")
+		argPtr := fn.AddValue(b0, lir.OpParam, types.PtrT, 1, "argPtr")
+		deadBefore := fn.AddValue(b0, lir.OpStackAlloc, types.PtrT, 16, "dead_before")
+		postTail := fn.AddValue(b0, lir.OpStackAlloc, types.PtrT, 16, "post_tail")
+
+		// deadBefore is wrapped and only read strictly before the safepoint.
+		_ = fn.AddValue(b0, lir.OpStore, types.VoidT, 8, "", deadBefore, argPtr)
+		z0 := fn.AddValue(b0, lir.OpConstZero, ifaceHdrT, 0, "")
+		w0 := fn.AddValue(b0, lir.OpInsertValue, ifaceHdrT, 1, "", z0, deadBefore)
+		_ = fn.AddValue(b0, lir.OpSelectN, types.PtrT, 1, "", w0)
+
+		sp := fn.AddValue(b0, lir.OpCall, types.VoidT, 0, "example.com/gcelide.Ping")
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{b1, b2})
+
+		// postTail is written in b1 and merged via OpPhi in b2, with ZERO safepoints reachable.
+		_ = fn.AddValue(b1, lir.OpStore, types.VoidT, 8, "", postTail, argPtr)
+		z1 := fn.AddValue(b1, lir.OpConstZero, ifaceHdrT, 0, "")
+		w1 := fn.AddValue(b1, lir.OpInsertValue, ifaceHdrT, 1, "", z1, postTail)
+		fn.SetBlock(b1, lir.BlockPlain, nil, []ssa.BlockID{b2})
+
+		z2 := fn.AddValue(b2, lir.OpConstZero, ifaceHdrT, 0, "")
+		_ = fn.AddValue(b2, lir.OpPhi, ifaceHdrT, 0, "", z2, w1)
+		fn.SetBlock(b2, lir.BlockRet, []ssa.ValueID{argPtr}, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				GCRoots:    map[ssa.ValueID]bool{argPtr: true},
+				Safepoints: map[ssa.ValueID]bool{sp: true},
+				KeepAlives: map[ssa.ValueID][]ssa.ValueID{sp: {argPtr}},
+			},
+			StackRanges: []gcshadow.StackRange{
+				{Slot: deadBefore, Offset: 0, RTTISym: "rtti.dead_before"},
+				{Slot: postTail, Offset: 0, RTTISym: "rtti.post_tail"},
+			},
+		}
+		if err := gcshadow.Apply(cgu, 0, types, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		postFn := cgu.Funcs[0]
+		if hasRangeSym(postFn, "rtti.dead_before") {
+			t.Fatal("dead-before-safepoint slot should have been elided")
+		}
+		if hasRangeSym(postFn, "rtti.post_tail") {
+			t.Fatal("post-safepoint dead-tail slot should have been elided")
+		}
+	})
+}
