@@ -99,6 +99,7 @@ func gcMProfDirect() bool {
 // refills scale charge/rollback bytes for bin 1 via gcMProfTLABScale so 8-byte
 // noscan slots match their 16-byte tiny profile unit.
 //
+//go:noinline
 //go:nosplit
 func gcMProfSize(reqSize, allocSize uintptr, noscan bool) uintptr {
 	if reqSize <= 512 {
@@ -226,6 +227,7 @@ func gcMProfResetM(mp *mState, rate int) {
 // preserved in mp.mprofNextSample so gcMProfSample carries it into the next
 // exponential draw for unbiased sampling density.
 //
+//go:noinline
 //go:nosplit
 func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bool {
 	if rate == 1 {
