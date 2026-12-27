@@ -22,12 +22,13 @@ func TargetSupportsSwiftSelfTLS(spec *target.Spec) bool {
 }
 
 // isSwiftSelfReloadEntrySym lists non-swiftself symbols that may carry CCGo in
-// LIR: LLVM intrinsics (`llvm.*`), runtime functions invoked directly from C,
-// OS kernels, unwinders (`_Unwind_Resume`, `__llgo_eh_personality`), PCLN hooks,
-// or Plan 9 assembly without a swiftself %tls argument. Defined reload entries
-// keep their C-compatible signature and reload &runtime.gTLS once at entry.
+// LIR: LLVM intrinsics (`llvm.*`), synthetic SIMD feature-leaf helpers
+// (`__llgo_simd_*`), runtime functions invoked directly from C, OS kernels,
+// unwinders (`_Unwind_Resume`, `__llgo_eh_personality`), PCLN hooks, or Plan 9
+// assembly without a swiftself %tls argument. Defined reload entries keep their
+// C-compatible signature and reload &runtime.gTLS once at entry.
 func isSwiftSelfReloadEntrySym(sym string) bool {
-	if strings.HasPrefix(sym, "llvm.") {
+	if strings.HasPrefix(sym, "llvm.") || strings.HasPrefix(sym, "__llgo_simd_") {
 		return true
 	}
 	switch sym {
@@ -277,6 +278,61 @@ func collectReferencedCallSyms(cgu *lir.CGU) map[string]bool {
 	return refs
 }
 
+// funcNeedsRealTLSReload reports whether a non-swiftself entry function (such
+// as a C-to-Go //export wrapper or runtime C/OS callback) can transitively
+// reach any TLS read/write, indirect CCGo call, or external CCGo callee. Pure
+// intra-CGU leaf wrappers (e.g. standalone C exports calling only local leaf
+// Go helpers) and async-signal handlers pass a local stack-allocated dummy
+// buffer instead, avoiding both OS-TLS overhead and spurious undefined
+// references to runtime.gTLS in runtime-free standalone links.
+func funcNeedsRealTLSReload(
+	root *lir.Func,
+	bySym map[string]*lir.Func,
+	calleeUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
+	indirectUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
+) bool {
+	if isAsyncSignalSafeNoTLSEntry(root.Spec.Sym) {
+		return false
+	}
+	visited := map[string]bool{root.Spec.Sym: true}
+	queue := []*lir.Func{root}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for bi := range cur.NumBlocks() {
+			b := cur.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				switch v.Op {
+				case lir.OpSymAddr:
+					if v.AuxSym == "runtime.gTLS" {
+						return true
+					}
+				case lir.OpCall:
+					if isInlineTLSHookCall(v) {
+						return true
+					}
+					if calleeUsesSwiftSelf(cur, v) {
+						callee := bySym[v.AuxSym]
+						if callee == nil || callee.NumBlocks() == 0 {
+							return true
+						}
+						if !visited[callee.Spec.Sym] {
+							visited[callee.Spec.Sym] = true
+							queue = append(queue, callee)
+						}
+					}
+				case lir.OpCallIndirect:
+					if indirectUsesSwiftSelf(cur, v) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func rewriteFuncWithSwiftSelfTLS(
 	cgu *lir.CGU,
 	fnIdx int,
@@ -312,8 +368,8 @@ func rewriteFuncWithSwiftSelfTLS(
 	if receivesTLS {
 		tlsIdx := int64(len(postFn.Spec.Sig.Params) - 1)
 		tlsVal = postFn.AddValue(b0, lir.OpParam, ptrT, tlsIdx, "tls")
-	} else if isAsyncSignalSafeNoTLSEntry(preFn.Spec.Sym) {
-		tlsVal = postFn.AddValue(b0, lir.OpStackAlloc, ptrT, tlsLayout.Size, "sig_dummy_tls")
+	} else if !funcNeedsRealTLSReload(preFn, bySym, calleeUsesSwiftSelf, indirectUsesSwiftSelf) {
+		tlsVal = postFn.AddValue(b0, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
 		postFn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
 	} else {
 		tlsVal = postFn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")

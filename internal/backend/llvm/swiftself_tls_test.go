@@ -298,3 +298,80 @@ func TestSwiftSelfZeroSizedParamO0AArch64(t *testing.T) {
 		}
 	}
 }
+
+// TestSwiftSelfCallSigOverridesExternDeclArityMismatch guards against stamping
+// swiftself onto the wrong argument when a package has a bodyless extern decl
+// with fewer parameters (e.g. //go:linkname cmpstring(string, string) int -> 3
+// params with swiftself) while an unpacked call site passes flattened args with
+// a 5-param CallSig (ptr, i64, ptr, i64, ptr swiftself).
+func TestSwiftSelfCallSigOverridesExternDeclArityMismatch(t *testing.T) {
+	cgu := lir.NewCGU("test_swiftself_callsig_arity", 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	strT := cgu.AddStructType(16, 8, false, ptrT, i64T)
+	tlsSpec := lir.ParamSpec{
+		TypeID:     ptrT,
+		Attr:       lir.ParamSwiftSelf | lir.ParamNonNull,
+		DerefBytes: 64,
+	}
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.cmpstring",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoUnwind,
+		Sig: lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params:   []lir.ParamSpec{{TypeID: strT}, {TypeID: strT}, tlsSpec},
+			Results:  []lir.TypeID{i64T},
+		},
+	})
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "demo.CompareString",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoUnwind,
+		Sig: lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params:   []lir.ParamSpec{{TypeID: strT}, {TypeID: strT}, tlsSpec},
+			Results:  []lir.TypeID{i64T},
+		},
+	})
+	b0 := fn.AddBlock()
+	p0 := fn.AddValue(b0, lir.OpParam, strT, 0, "a")
+	p1 := fn.AddValue(b0, lir.OpParam, strT, 1, "b")
+	p2 := fn.AddValue(b0, lir.OpParam, ptrT, 2, "tls")
+	ap := fn.AddValue(b0, lir.OpSelectN, ptrT, 0, "", p0)
+	al := fn.AddValue(b0, lir.OpSelectN, i64T, 1, "", p0)
+	bp := fn.AddValue(b0, lir.OpSelectN, ptrT, 0, "", p1)
+	bl := fn.AddValue(b0, lir.OpSelectN, i64T, 1, "", p1)
+	cid := fn.AddValue(b0, lir.OpCall, i64T, int64(lir.CCGo), "runtime.cmpstring", ap, al, bp, bl, p2)
+	fn.Value(cid).AddFlags(lir.FlagNoUnwind)
+	fn.SetCallSig(cid, lir.FuncSig{
+		CallConv: lir.CCGo,
+		Params: []lir.ParamSpec{
+			{TypeID: ptrT},
+			{TypeID: i64T},
+			{TypeID: ptrT},
+			{TypeID: i64T},
+			tlsSpec,
+		},
+		Results: []lir.TypeID{i64T},
+	})
+	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{cid}, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("CGU.Verify: %v", err)
+	}
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO0})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+	wantCall := `call i64 @"runtime.cmpstring"(ptr %v4, i64 %v5, ptr %v6, i64 %v7, ptr swiftself nonnull dereferenceable(64) %p2) nounwind`
+	if !strings.Contains(ir, wantCall) {
+		t.Fatalf("expected swiftself strictly on 5th arg %%p2 (%q):\n%s", wantCall, ir)
+	}
+}

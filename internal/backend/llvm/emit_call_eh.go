@@ -42,7 +42,11 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
-		paramSpecs = callee.Spec.Sig.Params
+		if callSig, hasCallSig := fs.fn.CallSig(v.ID); hasCallSig && len(callSig.Params) == v.NumArgs() {
+			paramSpecs = callSig.Params
+		} else if len(callee.Spec.Sig.Params) == v.NumArgs() || callee.Spec.Sig.Variadic {
+			paramSpecs = callee.Spec.Sig.Params
+		}
 		if callee.Spec.Sig.Variadic {
 			var sb strings.Builder
 			sb.WriteByte('(')

@@ -87,6 +87,15 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 				sb0.Set(goir.Ret())
 				pkg.AddFunc(fbSig)
 
+				// Synthetic __llgo_simd_* helper must NOT receive swiftself.
+				pkg.NewFunc("__llgo_simd_vzeroupper", voidGoSig)
+				symSIMD := pkg.AddSymbol("__llgo_simd_vzeroupper")
+				fbSIMD := pkg.NewFuncBuilder("example.com/sstls.CallSIMD", voidGoSig)
+				simdb0 := fbSIMD.NewBlock()
+				_, _ = simdb0.AddCall(fbSIMD.InitMem(), symSIMD, nil)
+				simdb0.Set(goir.Ret())
+				pkg.AddFunc(fbSIMD)
+
 				pkg.Freeze()
 				cgu, err := lower.Run(pkg, nil, lower.Options{
 					Target: spec,
@@ -140,6 +149,22 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 					t.Fatal("async-signal-safe rtSigHandler must NOT reference runtime.gTLS")
 				}
 
+				// Synthetic __llgo_simd_* decl and call must NOT receive swiftself.
+				simdDecl := cgu.Func("__llgo_simd_vzeroupper")
+				if len(simdDecl.Spec.Sig.Params) != 0 {
+					t.Fatalf("__llgo_simd_vzeroupper must keep 0 params without swiftself, got %+v", simdDecl.Spec.Sig.Params)
+				}
+				callSIMDFn := cgu.Func("example.com/sstls.CallSIMD")
+				for bi := range callSIMDFn.NumBlocks() {
+					b := callSIMDFn.BlockAt(bi)
+					for vi := range b.NumValues() {
+						v := b.Value(vi)
+						if v.Op == lir.OpCall && v.AuxSym == "__llgo_simd_vzeroupper" && v.NumArgs() != 0 {
+							t.Fatalf("__llgo_simd_vzeroupper call must pass 0 args, got %d", v.NumArgs())
+						}
+					}
+				}
+
 				ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
 				if err != nil {
 					t.Fatalf("llvm.EmitIR: %v", err)
@@ -148,6 +173,44 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 					t.Fatalf("emitted IR missing swiftself nonnull dereferenceable(64):\n%s", ir)
 				}
 			})
+		}
+	})
+
+	t.Run("StandaloneLeafCExportNoRuntimeTLS", func(t *testing.T) {
+		spec, err := target.Resolve("linux", "amd64", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkg := goir.NewPackage("example.com/leafc", 8, 8)
+		i64T := pkg.AddBasicType(goir.TypeInt64)
+		leafSig := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+		cLeafSig := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvCdecl, false)
+		fbLeaf := pkg.NewFuncBuilder("example.com/leafc.LeafId", leafSig)
+		lb0 := fbLeaf.NewBlock()
+		lb0.Set(goir.Ret(fbLeaf.Param(0)))
+		pkg.AddFunc(fbLeaf)
+		symLeaf := pkg.AddSymbol("example.com/leafc.LeafId")
+		fbCLeaf := pkg.NewFuncBuilder("c_leaf_export", cLeafSig)
+		clb0 := fbCLeaf.NewBlock()
+		clres, _ := clb0.AddCall(fbCLeaf.InitMem(), symLeaf, []goir.TypeID{i64T}, fbCLeaf.Param(0))
+		clb0.Set(goir.Ret(clres[0].ID()))
+		pkg.AddFunc(fbCLeaf)
+		pkg.Freeze()
+		cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		cLeafFn := cgu.Func("c_leaf_export")
+		if hasSymAddr(cLeafFn, "runtime.gTLS") {
+			t.Fatal("standalone pure-leaf C export must NOT reference runtime.gTLS")
+		}
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == "runtime.gTLS" {
+				t.Fatal("standalone pure-leaf CGU must NOT declare extern runtime.gTLS")
+			}
 		}
 	})
 

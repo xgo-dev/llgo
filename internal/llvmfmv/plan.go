@@ -248,10 +248,14 @@ func buildDispatcher(cgu *lir.CGU, orig *lir.Func, baseSym string, choices []dis
 	nParams := len(spec.Sig.Params)
 	params := make([]ssa.ValueID, nParams)
 	canTail := !spec.Sig.Variadic
+	tlsParamIdx := -1
 	for i, p := range spec.Sig.Params {
 		params[i] = disp.AddValue(b0, lir.OpParam, p.TypeID, int64(i), "")
 		if p.IsByVal() || p.IsSRet() {
 			canTail = false
+		}
+		if p.IsSwiftSelf() {
+			tlsParamIdx = i
 		}
 	}
 
@@ -272,25 +276,38 @@ func buildDispatcher(cgu *lir.CGU, orig *lir.Func, baseSym string, choices []dis
 	}
 
 	i1T := findOrAddType(cgu, lir.PhysI1, 1, 1)
-	queryArgsFor := func(qSym string) []ssa.ValueID {
+	queryArgsFor := func(qSym string) ([]ssa.ValueID, lir.FuncSig, bool) {
 		for bi := range orig.NumBlocks() {
 			b := orig.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
 				v := orig.Value(b.ValueID(vi))
 				if v.Op == lir.OpCall && v.AuxSym == qSym {
+					cs, hasCS := orig.CallSig(v.ID)
 					if v.NumArgs() == 0 {
-						return nil
+						return nil, cs, hasCS
 					}
 					args := make([]ssa.ValueID, v.NumArgs())
 					for ai := range v.NumArgs() {
-						args[ai] = disp.AddValue(b0, lir.OpConstZero, v.Arg(ai).TypeID, 0, "")
+						if hasCS && ai < len(cs.Params) && cs.Params[ai].IsSwiftSelf() && tlsParamIdx >= 0 {
+							args[ai] = params[tlsParamIdx]
+						} else {
+							args[ai] = disp.AddValue(b0, lir.OpConstZero, v.Arg(ai).TypeID, 0, "")
+						}
 					}
-					return args
+					return args, cs, hasCS
 				}
 			}
 		}
 		emptyStructT := findOrAddEmptyStructType(cgu)
-		return []ssa.ValueID{disp.AddValue(b0, lir.OpConstZero, emptyStructT, 0, "")}
+		if tlsParamIdx >= 0 {
+			cs := lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   []lir.ParamSpec{{TypeID: emptyStructT}, spec.Sig.Params[tlsParamIdx]},
+				Results:  []lir.TypeID{i1T},
+			}
+			return []ssa.ValueID{disp.AddValue(b0, lir.OpConstZero, emptyStructT, 0, ""), params[tlsParamIdx]}, cs, true
+		}
+		return []ssa.ValueID{disp.AddValue(b0, lir.OpConstZero, emptyStructT, 0, "")}, lir.FuncSig{}, false
 	}
 
 	emitForward := func(blk ssa.BlockID, targetSym string) {
@@ -301,7 +318,7 @@ func buildDispatcher(cgu *lir.CGU, orig *lir.Func, baseSym string, choices []dis
 		if canTail {
 			disp.Value(call).AddFlags(lir.FlagTail)
 		}
-		if spec.Sig.CallConv != lir.CCGo || !canTail {
+		if spec.Sig.CallConv != lir.CCGo || !canTail || tlsParamIdx >= 0 {
 			disp.SetCallSig(call, spec.Sig)
 		}
 		switch len(spec.Sig.Results) {
@@ -322,8 +339,12 @@ func buildDispatcher(cgu *lir.CGU, orig *lir.Func, baseSym string, choices []dis
 	for _, ch := range choices {
 		var cond ssa.ValueID
 		for _, qSym := range ch.querySyms {
-			qCall := disp.AddValue(curBlk, lir.OpCall, i1T, int64(lir.CCGo), qSym, queryArgsFor(qSym)...)
+			qArgs, qCS, hasQCS := queryArgsFor(qSym)
+			qCall := disp.AddValue(curBlk, lir.OpCall, i1T, int64(lir.CCGo), qSym, qArgs...)
 			disp.Value(qCall).AddFlags(lir.FlagNoUnwind)
+			if hasQCS {
+				disp.SetCallSig(qCall, qCS)
+			}
 			if cond == ssa.NoValue {
 				cond = qCall
 			} else {
