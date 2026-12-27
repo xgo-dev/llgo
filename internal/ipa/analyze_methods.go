@@ -369,7 +369,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 			fn.IsExported() || fn.WasmExportName() != "" ||
 			fn.IsWeak() ||
 			isInitFuncSym(pkgPath, sym) ||
-			sym == "main.main" || sym == pkgPath+".main" ||
+			sym == "main.main" ||
 			(needsAllMT && isMethodFuncSym(sym)) {
 			enqueue(sym)
 		}

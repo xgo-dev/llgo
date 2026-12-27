@@ -241,9 +241,10 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 	if !supportsPCLNRuntimeHooks(e.rt) || v == nil || v.NumArgs() < 1 {
 		return
 	}
-	if v.AuxSym != "_Unwind_ForcedUnwind" ||
+	if (v.AuxSym != "_Unwind_ForcedUnwind" && v.AuxSym != "runtime.ehWinUnwind") ||
 		fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" ||
-		fs.fn.Spec.Sym == "runtime.ehRethrow" {
+		fs.fn.Spec.Sym == "runtime.ehRethrow" ||
+		fs.fn.Spec.Sym == "runtime.ehUnwindResume" {
 		return
 	}
 	const hook = "__llgo_rt_capture_panic_stack"

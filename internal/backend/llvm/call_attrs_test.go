@@ -424,8 +424,8 @@ func TestEmitWeakODRLinkage(t *testing.T) {
 		`$"rtti.hash.default" = comdat any`,
 		`@"rtti.type.default" = weak_odr constant i64 zeroinitializer, comdat, align 8`,
 		`@"rtti.type.hidden" = weak_odr hidden constant i64 zeroinitializer, comdat, align 8`,
-		`define weak_odr hidden i64 @"rtti.eq.hidden"() comdat {`,
-		`define weak_odr i64 @"rtti.hash.default"() comdat {`,
+		`define weak_odr hidden i64 @"rtti.eq.hidden"() #0 comdat {`,
+		`define weak_odr i64 @"rtti.hash.default"() #0 comdat {`,
 		`declare hidden i64 @"rtti.eq.decl"()`,
 	)
 	if strings.Contains(irWin, "extern_weak") {
