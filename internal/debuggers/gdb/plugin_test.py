@@ -376,7 +376,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(kids, [("[0]", 88), ("[1]", 99)])
 
     def test_stackless_goroutines_rtallg_coro_chain_and_cache(self):
-        # Build rtSched (mainG @0 + mainInited @224), rtAllGPtr, rtAllGLen, and 2 worker Gs (1 waiting, 1 dead).
+        # Build rtSched (mainG @0 + mainInited @232), rtAllGPtr, rtAllGLen, and 2 worker Gs (1 waiting, 1 dead).
         self.symbols["runtime.rtSched"] = 0x9000
         self.symbols["runtime.rtAllGPtr"] = 0x9500
         self.symbols["runtime.rtAllGLen"] = 0x9508
@@ -392,19 +392,19 @@ class PluginTests(unittest.TestCase):
         self.mem.put(0x9900, struct.pack("<QQiI", 0x9940, 0xA200, 1, 0))
         self.mem.put(0x9940, struct.pack("<QQiI", 0, 0xA300, 1, 0))
 
-        # mainG at 0x9000 (goid=1, status=2 running, isMain=1, m=0x9800, fn=0xA000) + mainInited=1 at +224
-        sched = bytearray(232)
+        # mainG at 0x9000 (goid=1, status=2 running, isMain=1, m=0x9800, fn=0xA000) + mainInited=1 at +232
+        sched = bytearray(240)
         struct.pack_into("<Q", sched, 24, 0x9800)  # m
         struct.pack_into("<Q", sched, 32, 1)       # goid
         struct.pack_into("<Q", sched, 40, 0xA000)  # fn
         sched[90] = 2                              # gRunning
         sched[92] = 1                              # isMain
-        sched[224] = 1                             # mainInited
+        sched[232] = 1                             # mainInited
         self.mem.put(0x9000, sched)
 
         # g2 at 0x9200 (goid=2, status=3 waiting, waitReason=2 chan receive, rootFrame=0x9900, funcval @0x9A00)
         self.mem.put(0x9A00, struct.pack("<Q", 0xA100))
-        g2 = bytearray(224)
+        g2 = bytearray(232)
         struct.pack_into("<Q", g2, 8, 0x9900)   # rootFrame
         struct.pack_into("<Q", g2, 16, 0x9940)  # activeFrame
         struct.pack_into("<Q", g2, 32, 2)       # goid
@@ -415,7 +415,7 @@ class PluginTests(unittest.TestCase):
         self.mem.put(0x9200, g2)
 
         # g3 at 0x9300 (goid=3, status=4 dead -> filtered out by default)
-        g3 = bytearray(224)
+        g3 = bytearray(232)
         struct.pack_into("<Q", g3, 32, 3)
         g3[90] = 4
         self.mem.put(0x9300, g3)
