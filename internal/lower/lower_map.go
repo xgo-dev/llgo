@@ -92,7 +92,7 @@ func (fl *funcLowerer) stackMapDirPtrOffset() int64 {
 	return 8 + fl.tl.wordSize
 }
 
-func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int64, name string) ssa.ValueID) {
+func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size, align int64, name string) ssa.ValueID) {
 	var slots mapOpSlots
 	switch v.Op() {
 	case goir.OpMapMake:
@@ -107,7 +107,7 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 				needGrpRoot := mapT.Key().HasPointers() || mapT.Elem().HasPointers()
 				grpRTTI := reflectdata.MapGroupTypeSymbol(fl.pl.pkg.PkgPath(), mapT)
 				if totalSize <= maxStackMapTotalBytes && (!needGrpRoot || fl.pl.seenGlobals[grpRTTI]) {
-					slots.stackMap = allocSlot(totalSize, fmt.Sprintf("stackmap_%d", v.ID()))
+					slots.stackMap = allocSlot(totalSize, 0, fmt.Sprintf("stackmap_%d", v.ID()))
 					if slotAlign > 1 {
 						fl.lirFn.Value(slots.stackMap).AddFlags(lir.EncodeAlignFlag(slotAlign))
 					}
@@ -125,34 +125,34 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
 			if classifyMapKey(fl.mapTypeOf(v), kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
-				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
+				slots.key = allocSlot(max(kt.Size(), 1), kt.Align(), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
 		}
 		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
-			slots.agg = allocSlot(resTypes[0].Size(), fmt.Sprintf("mapelem_%d", v.ID()))
+			slots.agg = allocSlot(resTypes[0].Size(), resTypes[0].Align(), fmt.Sprintf("mapelem_%d", v.ID()))
 			fl.registerStackRange(slots.agg, 0, resTypes[0])
 		}
 	case goir.OpMapAssign, goir.OpMapDelete:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
 			if classifyMapKey(fl.mapTypeOf(v), kt, fl.tl.wordSize) == mapKeyGeneric && kt.Size() <= maxStackSlotBytes {
-				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
+				slots.key = allocSlot(max(kt.Size(), 1), kt.Align(), fmt.Sprintf("mapkey_%d", v.ID()))
 				fl.registerStackRange(slots.key, 0, kt)
 			}
 		}
 	case goir.OpMapIterInit:
 		if v.NumArgs() < 2 {
-			slots.iter = allocSlot(fl.mapIterBufSize(), fmt.Sprintf("mapiter_%d", v.ID()))
+			slots.iter = allocSlot(fl.mapIterBufSize(), 0, fmt.Sprintf("mapiter_%d", v.ID()))
 		}
 	case goir.OpMapIterNext:
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) >= 2 && isLargeAggregate(resTypes[1]) && resTypes[1].Size() <= maxStackSlotBytes {
-			slots.iterKey = allocSlot(resTypes[1].Size(), fmt.Sprintf("mapiterkey_%d", v.ID()))
+			slots.iterKey = allocSlot(resTypes[1].Size(), resTypes[1].Align(), fmt.Sprintf("mapiterkey_%d", v.ID()))
 			fl.registerStackRange(slots.iterKey, 0, resTypes[1])
 		}
 		if len(resTypes) >= 3 && isLargeAggregate(resTypes[2]) && resTypes[2].Size() <= maxStackSlotBytes {
-			slots.iterVal = allocSlot(resTypes[2].Size(), fmt.Sprintf("mapiterval_%d", v.ID()))
+			slots.iterVal = allocSlot(resTypes[2].Size(), resTypes[2].Align(), fmt.Sprintf("mapiterval_%d", v.ID()))
 			fl.registerStackRange(slots.iterVal, 0, resTypes[2])
 		}
 	}

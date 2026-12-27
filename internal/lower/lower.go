@@ -151,6 +151,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		caps        gc.GCModeCaps
 		restoreLPad bool
 	}
+	runShadowJob := func(job shadowJob, cache *ssa.Cache, paths map[goir.TypeID][][]int) error {
+		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
+		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, paths); err != nil {
+			return err
+		}
+		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
+		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
+		return nil
+	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
@@ -171,25 +180,16 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		if fnIdx >= 0 && meta != nil {
 			fnCaps := opts.GCCaps
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
-				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
-				// gcPop, gcAlloc*) must never recursively push shadow frames.
 				fnCaps.NeedsShadowRoots = false
 			} else if pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
-				// Read-only fast{str,64,32} SwissMap lookup routines proven free of
-				// allocation calls never trigger GC; skipping shadow frames and
-				// frame-pointer preservation eliminates nested gcPush/gcPop and
-				// DWARF cleanup landingpads on hot map lookups.
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
-			restoreLPad := opts.GCCaps.NeedsShadowRoots
-			shadowJobs = append(shadowJobs, shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: restoreLPad})
+			job := shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: opts.GCCaps.NeedsShadowRoots}
+			shadowJobs = append(shadowJobs, job)
 		}
 	}
 
-	// Stage 6.4: precise-shadow GC lowering (gcshadow.Apply) and single-dominating
-	// TLS hoisting. Precompute read-only pointer extraction paths so large packages
-	// can run per-function shadow lowering in parallel with deterministic cgu.Funcs order.
 	prePaths := make(map[goir.TypeID][][]int)
 	for _, job := range shadowJobs {
 		for _, goTID := range job.meta.rootType {
@@ -197,15 +197,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				prePaths[goTID] = tl.ptrExtractPaths(tl.pkg.Type(goTID))
 			}
 		}
-	}
-	runShadowJob := func(job shadowJob, cache *ssa.Cache) error {
-		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
-		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, prePaths); err != nil {
-			return err
-		}
-		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
-		return nil
 	}
 	if workers := min(runtime.GOMAXPROCS(0), 4); workers > 1 && len(shadowJobs) >= 64 {
 		var (
@@ -224,7 +215,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 					if idx >= len(shadowJobs) {
 						return
 					}
-					if err := runShadowJob(shadowJobs[idx], &localCache); err != nil {
+					err := runShadowJob(shadowJobs[idx], &localCache, prePaths)
+					shadowJobs[idx].meta = nil
+					if err != nil {
 						errMu.Lock()
 						if firstErr == nil {
 							firstErr = err
@@ -240,8 +233,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return nil, firstErr
 		}
 	} else {
-		for _, job := range shadowJobs {
-			if err := runShadowJob(job, opts.Cache); err != nil {
+		for idx := range shadowJobs {
+			err := runShadowJob(shadowJobs[idx], opts.Cache, prePaths)
+			shadowJobs[idx].meta = nil
+			if err != nil {
 				return nil, err
 			}
 		}

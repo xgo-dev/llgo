@@ -17,7 +17,7 @@ import (
 
 const (
 	exportMagic   = "LLGOEX01"
-	exportVersion = uint64(5)
+	exportVersion = uint64(6)
 )
 
 // ExportVersion returns the canonical L1 ExportData binary format version.

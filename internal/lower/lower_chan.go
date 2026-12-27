@@ -9,20 +9,20 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func (fl *funcLowerer) allocChanEntrySlot(v goir.Value, allocSlot func(size int64, name string) ssa.ValueID) {
+func (fl *funcLowerer) allocChanEntrySlot(v goir.Value, allocSlot func(size, align int64, name string) ssa.ValueID) {
 	switch v.Op() {
 	case goir.OpChanSend:
 		if v.NumArgs() >= 2 {
 			valT := v.Arg(1).Type()
 			if !isLargeAggregate(valT) {
-				slot := allocSlot(max(valT.Size(), 1), fmt.Sprintf("chsend_%d", v.ID()))
+				slot := allocSlot(max(valT.Size(), 1), valT.Align(), fmt.Sprintf("chsend_%d", v.ID()))
 				fl.preChanSlot[v.ID()] = slot
 				fl.registerStackRange(slot, 0, valT)
 			}
 		}
 	case goir.OpChanRecv:
 		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && resTypes[0].Size() <= maxStackSlotBytes {
-			slot := allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("chrecv_%d", v.ID()))
+			slot := allocSlot(max(resTypes[0].Size(), 1), resTypes[0].Align(), fmt.Sprintf("chrecv_%d", v.ID()))
 			fl.preChanSlot[v.ID()] = slot
 			fl.registerStackRange(slot, 0, resTypes[0])
 		}
@@ -335,6 +335,9 @@ func (fl *funcLowerer) synthesizeGoSpawnThunk(sym string, isCapturingClosure boo
 	}
 	if ls.hasSRet {
 		sretSlot := wrapFn.AddValue(b0, lir.OpStackAlloc, fl.tl.ptrT, ls.sretSize, "go_sret")
+		if ls.sretAlign > fl.tl.wordSize {
+			wrapFn.Value(sretSlot).AddFlags(lir.EncodeAlignFlag(ls.sretAlign))
+		}
 		finalArgs = append(finalArgs, sretSlot)
 	}
 	finalArgs = append(finalArgs, callArgs...)

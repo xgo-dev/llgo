@@ -590,7 +590,81 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 	k2 := computeGorootL1ActionID("errors", 1, 4, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})
 	k3 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, []string{"goexperiment.foo"}, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v1")})
 	k4 := computeGorootL1ActionID("errors", 1, 8, 8, 8, "linux", "amd64", "", false, nil, []string{"go1.27"}, []string{"a.go"}, [][]byte{[]byte("v2")})
-	if k1 == k2 || k1 == k3 || k1 == k4 {
+	if k1 == k2 || k1 == k3 || k4 == k1 {
 		t.Fatalf("expected distinct cache keys across PtrSize/tags/content: k1=%x k2=%x k3=%x k4=%x", k1, k2, k3, k4)
+	}
+}
+
+func TestToolCompileWindowsDriveImportAndWarmCacheAliasDiagnostics(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "warm-cache")
+
+	// 1. Windows drive-letter import paths ("c:/foo", "c://foo") must report
+	// invalid character rather than "import path cannot be absolute path".
+	impFile := filepath.Join(dir, "imp_win.go")
+	impSrc := "package main\nimport \"/foo\"\nimport \"c:/foo\"\nimport \"c://foo\"\n"
+	if err := os.WriteFile(impFile, []byte(impSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Compile(context.Background(), Options{
+		Dir:           dir,
+		Files:         []string{impFile},
+		UnlimitedErrs: true,
+		CacheDir:      cacheDir,
+		GOOS:          "windows",
+		GOARCH:        "amd64",
+	})
+	if err != nil || !res.Failed {
+		t.Fatalf("expected import path diagnostics, got res=%+v err=%v", res, err)
+	}
+	diagByLine := make(map[int]string, len(res.Diagnostics))
+	for _, d := range res.Diagnostics {
+		diagByLine[d.Line] += d.Message + "\n"
+	}
+	if !strings.Contains(diagByLine[2], "import path cannot be absolute path") {
+		t.Fatalf("line 2 (/foo) diag = %q, want absolute path error", diagByLine[2])
+	}
+	for _, ln := range []int{3, 4} {
+		if !strings.Contains(diagByLine[ln], "invalid character") || strings.Contains(diagByLine[ln], "cannot be absolute") {
+			t.Fatalf("line %d (drive import) diag = %q, want invalid character error", ln, diagByLine[ln])
+		}
+	}
+
+	// 2. Warm L1 cache must preserve predeclared byte/rune alias names in
+	// cross-package diagnostics (matching GOROOT/test/alias.go across cold & warm cache).
+	aliasFile := filepath.Join(dir, "alias_warm.go")
+	aliasSrc := `package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	var x float64
+	var ff fmt.Formatter
+	var fs fmt.State
+	ff.Format(fs, x)
+	utf8.RuneStart(x)
+}
+`
+	if err := os.WriteFile(aliasFile, []byte(aliasSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for pass := range 2 {
+		ares, aerr := Compile(context.Background(), Options{
+			Dir:           dir,
+			Files:         []string{aliasFile},
+			UnlimitedErrs: true,
+			CacheDir:      cacheDir,
+		})
+		if aerr != nil || !ares.Failed {
+			t.Fatalf("pass %d: expected typecheck failure, got res=%+v err=%v", pass, ares, aerr)
+		}
+		joined := joinDiagMessages(ares.Diagnostics)
+		if !strings.Contains(joined, "as rune value") || !strings.Contains(joined, "as byte value") {
+			t.Fatalf("pass %d: expected byte/rune alias diagnostics, got:\n%s", pass, joined)
+		}
 	}
 }

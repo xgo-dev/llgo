@@ -203,14 +203,23 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 	case gotypes.MethodExpr:
 		exprSig := fl.substType(fl.exprConcreteType(exprNode)).(*gotypes.Signature)
 		fn, indices, isIface := fl.resolveSelectionMethod(sel)
-		if !isIface && len(indices) == 1 {
+		if !isIface {
 			fnSig := fl.substType(fn.Type()).(*gotypes.Signature)
 			if fnSig.Recv() != nil && exprSig.Params().Len() > 0 {
 				wantRecvT := fnSig.Recv().Type()
-				if fl.b.types.lower(wantRecvT) == fl.b.types.lower(exprSig.Params().At(0).Type()) {
+				exprRecvT := fl.substType(exprSig.Params().At(0).Type())
+				cVar := fl.isCVariadicFunc(fn)
+				if len(indices) == 1 && fl.b.types.lower(wantRecvT) == fl.b.types.lower(exprRecvT) {
 					sym, instSig := fl.resolveMethodInst(fn, wantRecvT, selExpr.Sel)
-					cVar := fl.isCVariadicFunc(fn)
 					args := fl.lowerCallArgs(exprSig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
+					return fl.emitCallToFuncObj(fn, sym, instSig, args, call.Pos()), true
+				}
+				if cVar {
+					sym, instSig := fl.resolveMethodInst(fn, wantRecvT, selExpr.Sel)
+					args := fl.lowerCallArgs(exprSig, call.Args, call.Ellipsis.IsValid(), true, call.Pos())
+					if len(args) > 0 {
+						args[0] = fl.adaptMethodExprRecv(args[0], exprRecvT, wantRecvT, indices[:len(indices)-1], call.Pos())
+					}
 					return fl.emitCallToFuncObj(fn, sym, instSig, args, call.Pos()), true
 				}
 			}
@@ -228,15 +237,6 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 		return res, true
 	}
 	return nil, false
-}
-
-func (fl *funcLowerer) isCVariadicFunc(fn *gotypes.Func) bool {
-	if obj := fl.b.lookupObject(fn); obj != nil {
-		if ls, ok := obj.LinkSpec(); ok && ls.Variadic {
-			return true
-		}
-	}
-	return false
 }
 
 func (fl *funcLowerer) sigResultTIDs(sig *gotypes.Signature) []TypeID {
@@ -269,8 +269,19 @@ func (fl *funcLowerer) lowerCallArgs(sig *gotypes.Signature, astArgs []ast.Expr,
 				}
 				return out
 			}
-			// Tuple forwarding into variadic Go function: pack trailing elements.
 			fixed := nParams - 1
+			if cVariadic {
+				out := make([]int, 0, len(vals))
+				for i, v := range vals {
+					if i < fixed {
+						out = append(out, fl.emitAssignConvert(v, fl.substType(tup.At(i).Type()), fl.substType(params.At(i).Type()), pos))
+					} else {
+						out = append(out, v)
+					}
+				}
+				return out
+			}
+			// Tuple forwarding into variadic Go function: pack trailing elements.
 			out := make([]int, 0, nParams)
 			for i := range fixed {
 				out = append(out, fl.emitAssignConvert(vals[i], fl.substType(tup.At(i).Type()), fl.substType(params.At(i).Type()), pos))

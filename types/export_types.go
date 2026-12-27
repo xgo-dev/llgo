@@ -28,6 +28,17 @@ func (e *exportEncoder) internType(t gotypes.Type) uint32 {
 	var buf bytes.Buffer
 	switch x := t.(type) {
 	case *gotypes.Basic:
+		if name := x.Name(); name == "byte" || name == "rune" {
+			buf.WriteByte(encTypeAlias)
+			writeString(&buf, "")
+			writeString(&buf, "")
+			writeString(&buf, name)
+			writeUvarint(&buf, 0)
+			writeUvarint(&buf, 0)
+			writeUvarint(&buf, 0)
+			writeUvarint(&buf, uint64(e.internType(gotypes.Typ[x.Kind()])))
+			break
+		}
 		buf.WriteByte(encTypeBasic)
 		buf.WriteByte(byte(x.Kind()))
 

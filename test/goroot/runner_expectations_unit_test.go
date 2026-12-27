@@ -424,8 +424,8 @@ func TestBoundedCaseEnv(t *testing.T) {
 		initial      []string
 		want         []string
 	}{
-		{"linux", "amd64", rangegen, nil, []string{"GOMEMLIMIT=3GiB"}},
-		{"linux", "amd64", rangegen, []string{"GOMEMLIMIT=1GiB"}, []string{"GOMEMLIMIT=3GiB"}},
+		{"linux", "amd64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
+		{"linux", "amd64", rangegen, []string{"GOMEMLIMIT=1GiB"}, []string{"GOMEMLIMIT=2GiB"}},
 		{"windows", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
 		{"windows", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=1GiB"}},
 		{"linux", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},

@@ -94,14 +94,20 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 	}
 
 	bySym := make(map[string]*lir.Func, len(cgu.Funcs))
+	funcKnown := make(map[string]bool, len(cgu.Funcs))
 	origParams := make(map[string][]lir.ParamSpec, len(cgu.Funcs))
+	origResults := make(map[string][]lir.TypeID, len(cgu.Funcs))
 	funcReceivesTLS := make(map[string]bool, len(cgu.Funcs))
 	for _, fn := range cgu.Funcs {
 		if fn == nil {
 			continue
 		}
 		bySym[fn.Spec.Sym] = fn
+		funcKnown[fn.Spec.Sym] = true
 		origParams[fn.Spec.Sym] = slices.Clone(fn.Spec.Sig.Params)
+		if len(fn.Spec.Sig.Results) > 0 {
+			origResults[fn.Spec.Sym] = slices.Clone(fn.Spec.Sig.Results)
+		}
 		if fn.Spec.Sig.CallConv == lir.CCGo && !isSwiftSelfReloadEntrySym(fn.Spec.Sym) {
 			funcReceivesTLS[fn.Spec.Sym] = true
 		}
@@ -112,7 +118,7 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 		if sym == "" || isSwiftSelfReloadEntrySym(sym) {
 			return false
 		}
-		if callee := bySym[sym]; callee != nil {
+		if funcKnown[sym] {
 			return funcReceivesTLS[sym]
 		}
 		cc := lir.CallConv(v.AuxInt)
@@ -130,9 +136,27 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 		return cc == lir.CCGo
 	}
 
+	// Precompute real-TLS reload needs for non-swiftself entry functions before
+	// rewriting any function body, then release bySym so old pre-rewrite *lir.Func
+	// instances can be garbage-collected immediately as each function is replaced.
+	var entryNeedsRealTLS map[string]bool
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || funcReceivesTLS[fn.Spec.Sym] {
+			continue
+		}
+		if funcNeedsRealTLSReload(fn, bySym, calleeUsesSwiftSelf, indirectUsesSwiftSelf) {
+			if entryNeedsRealTLS == nil {
+				entryNeedsRealTLS = make(map[string]bool)
+			}
+			entryNeedsRealTLS[fn.Spec.Sym] = true
+		}
+	}
+	bySym = nil
+
 	// Update declarations and determine which defined functions need body rewrites.
 	needGTLSDecl := false
-	for fi, fn := range cgu.Funcs {
+	for fi := range cgu.Funcs {
+		fn := cgu.Funcs[fi]
 		if fn == nil {
 			continue
 		}
@@ -147,8 +171,8 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 			continue
 		}
 		reloaded := rewriteFuncWithSwiftSelfTLS(
-			cgu, fi, fn, receivesTLS, tlsParamSpec, tlsLayout,
-			voidT, ptrT, bySym, origParams, calleeUsesSwiftSelf, indirectUsesSwiftSelf,
+			cgu, fi, fn, receivesTLS, entryNeedsRealTLS[fn.Spec.Sym], tlsParamSpec, tlsLayout,
+			voidT, ptrT, origParams, origResults, calleeUsesSwiftSelf, indirectUsesSwiftSelf,
 		)
 		if reloaded {
 			needGTLSDecl = true
@@ -338,11 +362,12 @@ func rewriteFuncWithSwiftSelfTLS(
 	fnIdx int,
 	preFn *lir.Func,
 	receivesTLS bool,
+	needsRealTLSReload bool,
 	tlsParamSpec lir.ParamSpec,
 	tlsLayout gc.TLSLayout,
 	voidT, ptrT lir.TypeID,
-	bySym map[string]*lir.Func,
 	origParams map[string][]lir.ParamSpec,
+	origResults map[string][]lir.TypeID,
 	calleeUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
 	indirectUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
 ) (reloadedGTLS bool) {
@@ -368,7 +393,7 @@ func rewriteFuncWithSwiftSelfTLS(
 	if receivesTLS {
 		tlsIdx := int64(len(postFn.Spec.Sig.Params) - 1)
 		tlsVal = postFn.AddValue(b0, lir.OpParam, ptrT, tlsIdx, "tls")
-	} else if !funcNeedsRealTLSReload(preFn, bySym, calleeUsesSwiftSelf, indirectUsesSwiftSelf) {
+	} else if !needsRealTLSReload {
 		tlsVal = postFn.AddValue(b0, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
 		postFn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
 	} else {
@@ -435,8 +460,8 @@ func rewriteFuncWithSwiftSelfTLS(
 					newCS.Params[i] = lir.ParamSpec{TypeID: v.Arg(argStart + i).TypeID}
 				}
 			}
-			if callee := bySym[v.AuxSym]; callee != nil && len(callee.Spec.Sig.Results) > 0 {
-				newCS.Results = slices.Clone(callee.Spec.Sig.Results)
+			if res := origResults[v.AuxSym]; len(res) > 0 {
+				newCS.Results = slices.Clone(res)
 			} else if v.Type().Kind() != lir.PhysVoid {
 				newCS.Results = []lir.TypeID{v.TypeID}
 			}

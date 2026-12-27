@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -186,6 +188,44 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 	return ctx.Err()
 }
 
+// runCodegenTasks executes per-package LLVM codegen tasks while isolating
+// giant heavyweight shards (weight >= heavyShardWeightThreshold) to run
+// serially with an explicit heap/OS-page reclaim between them. Running giant
+// shards one at a time prevents multiple simultaneous MaterializeShard + LLVM
+// IR buffers and multi-hundred-MiB clang -O2 processes from stacking peak RSS,
+// while normal shards still run in parallel.
+func runCodegenTasks(ctx context.Context, workerCap int, tasks []weightedCodegenTask) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	var heavyTasks, normalTasks []weightedCodegenTask
+	for _, t := range tasks {
+		if t.weight >= heavyShardWeightThreshold {
+			heavyTasks = append(heavyTasks, t)
+		} else {
+			normalTasks = append(normalTasks, t)
+		}
+	}
+	if len(heavyTasks) == 0 {
+		return runBoundedTasks(ctx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks))
+	}
+	for _, runHeavy := range sortWeightedTasks(heavyTasks) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := runHeavy(ctx); err != nil {
+			return err
+		}
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+	if len(normalTasks) == 0 {
+		return nil
+	}
+	normalCap := max(1, min(max(workerCap, 1), heavyShardMaxParallel))
+	return runBoundedTasks(ctx, normalCap, sortWeightedTasks(normalTasks))
+}
+
 func (d *Driver) buildReachableCodegenActions(
 	cfg build.Config,
 	prep *preparedBuild,
@@ -281,10 +321,12 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
 					// Entry packages are never imported or cross-package inlined
-					// by other packages; release their GoIR before shard planning
-					// and native clang codegen to cut peak RSS on giant files.
+					// by other packages; release their GoIR and reclaim freed
+					// pages before shard planning and native clang codegen to
+					// cut peak RSS on giant generated files.
 					if pPath == prep.entryPkgPath {
 						l2.releasePkg()
+						maybeReclaimGiantPkgMemory(estBytes)
 					}
 
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
@@ -429,7 +471,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
-					if err := runBoundedTasks(sCtx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks)); err != nil {
+					if err := runCodegenTasks(sCtx, workerCap, tasks); err != nil {
 						return err
 					}
 				}

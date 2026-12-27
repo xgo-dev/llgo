@@ -680,3 +680,55 @@ func (m stubMapImporter) Import(path string) (*gotypes.Package, error) {
 	}
 	return nil, gotypes.Error{Msg: "unknown " + path}
 }
+
+func TestExportRoundTripPreservesByteAndRuneAliases(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgA, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/aliases", map[string]string{
+		"a.go": `package aliases
+
+type Formatter interface {
+	Format(verb rune)
+}
+
+func TakeByte(b byte)     {}
+func TakeUint8(u uint8)   {}
+func TakeRune(r rune)     {}
+func TakeInt32(i int32)   {}
+func TakeBytes(p []byte)  {}
+`,
+	})
+	if err != nil {
+		t.Fatalf("check A failed: %v", err)
+	}
+	imp := ImporterFromExportData(map[string][]byte{
+		"example.com/aliases": pkgA.ExportData(),
+	}, nil)
+	gotPkg, err := imp.Import("example.com/aliases")
+	if err != nil {
+		t.Fatalf("import aliases failed: %v", err)
+	}
+	checkParamStr := func(fnName, want string) {
+		t.Helper()
+		fn, ok := gotPkg.Scope().Lookup(fnName).(*gotypes.Func)
+		if !ok {
+			t.Fatalf("missing func %s", fnName)
+		}
+		got := fn.Type().(*gotypes.Signature).Params().At(0).Type().String()
+		if got != want {
+			t.Fatalf("%s param type = %q, want %q", fnName, got, want)
+		}
+	}
+	checkParamStr("TakeByte", "byte")
+	checkParamStr("TakeUint8", "uint8")
+	checkParamStr("TakeRune", "rune")
+	checkParamStr("TakeInt32", "int32")
+	checkParamStr("TakeBytes", "[]byte")
+
+	iface := gotPkg.Scope().Lookup("Formatter").Type().Underlying().(*gotypes.Interface)
+	if got := iface.Method(0).Type().(*gotypes.Signature).Params().At(0).Type().String(); got != "rune" {
+		t.Fatalf("Formatter.Format param type = %q, want %q", got, "rune")
+	}
+}

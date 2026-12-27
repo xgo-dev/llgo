@@ -25,6 +25,36 @@ var _ = missing // ERROR "undefined: missing"
 	}
 }
 
+func TestCheckExpectedErrorsWindowsCRLFAndAliasImportDiagnostics(t *testing.T) {
+	guardTestTimeout(t)
+	tmp := t.TempDir()
+
+	// Verify CRLF line endings with Windows-style backslash paths match both
+	// import6.go drive-letter invalid-character errors and alias.go byte/rune errors.
+	impFile := filepath.Join(tmp, "import6.go")
+	impSrc := "package p\r\nimport `c:/foo` // ERROR \"invalid character\"\r\n"
+	if err := os.WriteFile(impFile, []byte(impSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	impOut := "C:\\work\\import6.go:2:8: invalid import path \"c:/foo\": invalid character ':'\r\n"
+	if err := checkExpectedErrors(impOut, impFile, "import6.go"); err != nil {
+		t.Fatalf("import6 CRLF/Windows errorcheck failed: %v", err)
+	}
+
+	aliasFile := filepath.Join(tmp, "alias.go")
+	aliasSrc := "package p\r\nvar _ byte = 0 // ERROR \"cannot use .* as byte\"\r\nvar _ rune = 0 // ERROR \"cannot use .* as rune\"\r\n"
+	if err := os.WriteFile(aliasFile, []byte(aliasSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aliasOut := strings.Join([]string{
+		"C:\\work\\alias.go:2:14: cannot use x (variable of type string) as byte value in variable declaration",
+		"C:\\work\\alias.go:3:14: cannot use x (variable of type string) as rune value in variable declaration",
+	}, "\r\n") + "\r\n"
+	if err := checkExpectedErrors(aliasOut, aliasFile, "alias.go"); err != nil {
+		t.Fatalf("alias CRLF/Windows errorcheck failed: %v", err)
+	}
+}
+
 func TestCheckExpectedErrorsReportsMissingDiagnostic(t *testing.T) {
 	guardTestTimeout(t)
 	file := filepath.Join(t.TempDir(), "case.go")
