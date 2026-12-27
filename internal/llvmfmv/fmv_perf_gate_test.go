@@ -163,6 +163,7 @@ func main() {
 `
 
 func extractIRFuncBody(ir, sym string) string {
+	ir = strings.ReplaceAll(ir, "\r\n", "\n")
 	needles := []string{`@"` + sym + `"(`, `@` + sym + `(`}
 	offset := 0
 	for {
@@ -180,10 +181,13 @@ func extractIRFuncBody(ir, sym string) string {
 			for _, needle := range needles {
 				if strings.Contains(header, needle) {
 					end := strings.Index(ir[start:], "\n}\n")
-					if end < 0 {
+					if end >= 0 {
+						return ir[start : start+end+3]
+					}
+					if strings.HasSuffix(ir[start:], "\n}") {
 						return ir[start:]
 					}
-					return ir[start : start+end+3]
+					return ir[start:]
 				}
 			}
 		}
@@ -251,7 +255,7 @@ func clangOptIRToOptimizedLLAndAsm(t *testing.T, clangPath, triple, ir string) (
 	if err != nil {
 		t.Fatalf("read asm: %v", err)
 	}
-	return string(bIR), string(bAsm)
+	return strings.ReplaceAll(string(bIR), "\r\n", "\n"), strings.ReplaceAll(string(bAsm), "\r\n", "\n")
 }
 
 func TestSIMDPerfInstructionAndZeroAllocGates(t *testing.T) {
