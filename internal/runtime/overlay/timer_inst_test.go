@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
@@ -111,6 +109,7 @@ func auditTimerFastAsm(fn *asmFunc, allowedCalls map[string]bool, requireNoGloba
 //     NEVER call netpollBreak, rtTimerNotifySched, rtWakeP, or rtWakeMainM on
 //     their non-earlier / already-heaped fast paths.
 func TestPerPTimerHotPathInstructionGate(t *testing.T) {
+	t.Parallel()
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
 		GoMinor: 27,
@@ -130,12 +129,6 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 		}
 	}
 
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
-
 	for _, tc := range []struct {
 		goos, goarch string
 		triple       string
@@ -145,30 +138,14 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
-			cgu := compileRuntimeOverlayCGU(t, spec)
-			auditTimerLIR(t, tc.triple, cgu)
-
-			out, cerr := be.CompileCGU(cgu, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(%s): %v", tc.triple, cerr)
-			}
-			if !be.SupportsIR21Clang() {
-				t.Skipf("skipping -O2 asm audit for %s (requires non-Apple LLVM >= 21)", tc.triple)
-			}
-			ctx, cancel := clangAsmTimeoutContext(t)
-			defer cancel()
-			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
-					t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
-				}
-				t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
+			art := getSharedRuntimeAsmFixture(t, spec, tc.arch)
+			auditTimerLIR(t, tc.triple, art.cgu)
+			if art.skipReason != "" {
+				t.Skip(art.skipReason)
 			}
 
-			asmIdx := newAsmIndex(asm, tc.arch)
 			checks := []struct {
 				sym     string
 				allowed map[string]bool
@@ -203,7 +180,7 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 				},
 			}
 			for _, ck := range checks {
-				fn, perr := asmIdx.parseFunc(ck.sym)
+				fn, perr := art.index.parseFunc(ck.sym)
 				if perr != nil {
 					t.Fatalf("[%s] %v", tc.triple, perr)
 				}

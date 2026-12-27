@@ -5,15 +5,22 @@ package runtime
 import "unsafe"
 
 // Linux worker thread creation for non-sanitizer builds:
-//   - On hosted Linux builds linked against libc (glibc / musl), weak-linked
-//     C.pthread_create resolves to libc's pthread_create so every worker M and
-//     sysmon thread receives a valid libc pthread_t TCB (required when unpinned
-//     goroutines migrate to worker Ms and call C/glibc APIs such as
-//     pthread_join, pthread_create, pthread_self, errno, locale, or C++
-//     thread_local).
-//   - On freestanding CRTNone Linux builds (zero libc), the weak symbols
-//     resolve to nil and osThreadStart falls back to the zero-libc raw clone(2)
-//     syscall trampoline with an 8 KiB LLGo TLS block.
+//   - On dynamic hosted Linux builds driven via clang (glibc >= 2.34 in
+//     libc.so, glibc < 2.34 via -Wl,--no-as-needed -lpthread, and musl in
+//     libc.so), the weak C.pthread_* symbols resolve to libc/libpthread so
+//     every worker M and sysmon thread receives a valid libc pthread_t TCB and
+//     2 MiB detached stack (required when unpinned goroutines migrate to worker
+//     Ms and call C/libc APIs such as pthread_join, pthread_create,
+//     pthread_self, errno, locale, or C++ thread_local). Direct-LD dynamic
+//     links rely on the caller's explicit library inputs for libc/libpthread.
+//   - On static hosted Linux builds with CGo/C-interop (-static/--static/
+//     -static-pie + HasCInterop), planLinux pulls all six pthread_* archive
+//     members via -u on both clang-driver and direct-LD paths so workers still
+//     receive a full libc TCB and 2 MiB detached stack.
+//   - On freestanding CRTNone Linux builds (zero libc) and static pure-Go
+//     builds (without CGo/C-interop), the weak symbols resolve to nil and
+//     osThreadStart falls back to the zero-libc raw clone(2) syscall trampoline
+//     with a 2 MiB stack and an 8 KiB LLGo TLS block.
 
 const (
 	linuxPthreadCreateDetached int32 = 1
@@ -56,6 +63,13 @@ type linuxPthreadAttrSetDetachStateFn func(attr *linuxPthreadAttr, detachstate i
 //llgo:cdecl
 type linuxPthreadAttrDestroyFn func(attr *linuxPthreadAttr) int32
 
+//go:linkname linuxThreadNoEscape internal/abi.NoEscape
+func linuxThreadNoEscape(p unsafe.Pointer) unsafe.Pointer
+
+// Intentionally omits //go:noescape: startRoutine and arg remain live on the
+// newly created thread after pthread_create returns. Only the synchronous
+// stack-local tid and attr pointers are shielded via linuxThreadNoEscape.
+//
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadCreate C.pthread_create
@@ -66,21 +80,25 @@ func linuxWeakPthreadCreate(thread *uintptr, attr unsafe.Pointer, startRoutine, 
 //go:linkname linuxWeakPthreadDetach C.pthread_detach
 func linuxWeakPthreadDetach(thread uintptr) int32
 
+//go:noescape
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadAttrInit C.pthread_attr_init
 func linuxWeakPthreadAttrInit(attr *linuxPthreadAttr) int32
 
+//go:noescape
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadAttrSetStackSize C.pthread_attr_setstacksize
 func linuxWeakPthreadAttrSetStackSize(attr *linuxPthreadAttr, stacksize uintptr) int32
 
+//go:noescape
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadAttrSetDetachState C.pthread_attr_setdetachstate
 func linuxWeakPthreadAttrSetDetachState(attr *linuxPthreadAttr, detachstate int32) int32
 
+//go:noescape
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadAttrDestroy C.pthread_attr_destroy
@@ -97,10 +115,6 @@ var (
 	linuxWeakPthreadAttrSetStackSizeRef   linuxPthreadAttrSetStackSizeFn   = linuxWeakPthreadAttrSetStackSize
 	linuxWeakPthreadAttrSetDetachStateRef linuxPthreadAttrSetDetachStateFn = linuxWeakPthreadAttrSetDetachState
 	linuxWeakPthreadAttrDestroyRef        linuxPthreadAttrDestroyFn        = linuxWeakPthreadAttrDestroy
-
-	linuxSpawnLock rtMutex
-	linuxSpawnAttr linuxPthreadAttr
-	linuxSpawnTID  uintptr
 )
 
 // linuxCloneThread is lowered directly to an inline raw clone syscall
@@ -116,31 +130,46 @@ func linuxCloneThread(flags, stackTop, tlsPtr uintptr) uintptr {
 
 //go:nosplit
 func linuxPthreadStart(fn, arg unsafe.Pointer) bool {
-	linuxSpawnLock.lock()
-	var attrPtr unsafe.Pointer
+	// Require stack-size attributes and at least one detach mechanism so we
+	// never silently spawn a worker M on an undersized libc default stack
+	// (e.g. 128 KiB on musl) or leak an undetached thread.
+	if linuxWeakPthreadAttrInitRef == nil ||
+		linuxWeakPthreadAttrSetStackSizeRef == nil ||
+		linuxWeakPthreadAttrDestroyRef == nil ||
+		(linuxWeakPthreadAttrSetDetachStateRef == nil && linuxWeakPthreadDetachRef == nil) {
+		return false
+	}
+	var attr linuxPthreadAttr
+	if linuxWeakPthreadAttrInit(&attr) != 0 {
+		return false
+	}
+	if linuxWeakPthreadAttrSetStackSize(&attr, linuxWorkerStackSize) != 0 {
+		_ = linuxWeakPthreadAttrDestroy(&attr)
+		return false
+	}
 	detachedByAttr := false
-	if linuxWeakPthreadAttrInitRef != nil &&
-		linuxWeakPthreadAttrDestroyRef != nil &&
-		linuxWeakPthreadAttrInit(&linuxSpawnAttr) == 0 {
-		if linuxWeakPthreadAttrSetStackSizeRef != nil {
-			_ = linuxWeakPthreadAttrSetStackSize(&linuxSpawnAttr, linuxWorkerStackSize)
-		}
-		if linuxWeakPthreadAttrSetDetachStateRef != nil &&
-			linuxWeakPthreadAttrSetDetachState(&linuxSpawnAttr, linuxPthreadCreateDetached) == 0 {
-			detachedByAttr = true
-		}
-		attrPtr = unsafe.Pointer(&linuxSpawnAttr)
+	if linuxWeakPthreadAttrSetDetachStateRef != nil &&
+		linuxWeakPthreadAttrSetDetachState(&attr, linuxPthreadCreateDetached) == 0 {
+		detachedByAttr = true
+	} else if linuxWeakPthreadDetachRef == nil {
+		_ = linuxWeakPthreadAttrDestroy(&attr)
+		return false
 	}
-	linuxSpawnTID = 0
-	rc := linuxWeakPthreadCreate(&linuxSpawnTID, attrPtr, fn, arg)
-	if attrPtr != nil {
-		_ = linuxWeakPthreadAttrDestroy(&linuxSpawnAttr)
+	var tid uintptr
+	rc := linuxWeakPthreadCreate(
+		(*uintptr)(linuxThreadNoEscape(unsafe.Pointer(&tid))),
+		linuxThreadNoEscape(unsafe.Pointer(&attr)),
+		fn,
+		arg,
+	)
+	_ = linuxWeakPthreadAttrDestroy(&attr)
+	if rc != 0 {
+		return false
 	}
-	if rc == 0 && !detachedByAttr && linuxSpawnTID != 0 && linuxWeakPthreadDetachRef != nil {
-		_ = linuxWeakPthreadDetach(linuxSpawnTID)
+	if !detachedByAttr && tid != 0 {
+		_ = linuxWeakPthreadDetach(tid)
 	}
-	linuxSpawnLock.unlock()
-	return rc == 0
+	return true
 }
 
 //go:nosplit

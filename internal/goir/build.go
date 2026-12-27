@@ -17,12 +17,12 @@ import (
 // falls back to L1 ExportData generic bodies recorded on tpkg.
 type GenericSourceProvider func(pkgPath string) (*types.GenericPackage, bool)
 
-// BuildConfig configures Stage 2 canonical GoIR construction from a checked
+// BuildConfig configures canonical GoIR construction from a checked
 // *types.Package, parsed *ast.File set, and *gotypes.Info.
 //
-// Stage 2 intentionally ignores binary-specific flags such as `-ldflags -X` so
-// the resulting frozen *goir.Package and L2 *RawSummary stay 100% shared across
-// builds with different `-X` overrides.
+// GoIR construction intentionally ignores binary-specific flags such as
+// `-ldflags -X` so the resulting frozen *goir.Package and L2 *RawSummary stay
+// 100% shared across builds with different `-X` overrides.
 type BuildConfig struct {
 	// Dirs optionally supplies pre-parsed per-file directives matching files.
 	// When nil, BuildPackage invokes directive.ParseFile using GOOS/GOARCH/Scope.
@@ -54,7 +54,7 @@ type BuildConfig struct {
 const defaultInlineCostLimit int32 = 80
 
 // BuildPackage lowers a type-checked package into a verified, frozen canonical
-// *goir.Package with an accurate Stage 2 *RawSummary.
+// *goir.Package with an accurate *RawSummary.
 func BuildPackage(
 	cfg BuildConfig,
 	tpkg *types.Package,
@@ -146,12 +146,9 @@ func BuildPackage(
 	for _, imp := range b.rawPkg.Imports() {
 		b.recordGoPkgName(imp)
 	}
-	if b.rawPkg != nil && b.rawPkg.Path() != "" && b.rawPkg.Name() != "" && b.rawPkg.Name() != defaultPkgShortName(b.rawPkg.Path()) {
-		b.pkg.SetPkgShortName(b.rawPkg.Path(), b.rawPkg.Name())
-	}
 	for path, imp := range b.importedPkgs {
 		if imp != nil && imp.Name() != "" && imp.Name() != defaultPkgShortName(path) {
-			b.pkg.SetPkgShortName(path, imp.Name())
+			b.pkg.SetPkgName(path, imp.Name())
 		}
 	}
 	if b.maxInlineCost <= 0 {

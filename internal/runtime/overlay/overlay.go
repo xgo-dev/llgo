@@ -1,4 +1,4 @@
-// Package overlay implements the LLGo NewGen minimal 3-package Go stdlib
+// Package overlay implements the LLGo minimal 3-package Go stdlib
 // overlay ("runtime", "plugin", "runtime/cgo") for Go 1.24+ with zero GOROOT
 // source patches, zero CGo, and zero LLVM dependencies.
 //
@@ -29,7 +29,7 @@ import (
 const MinGoMinor = 24
 
 // OverlaidPackages lists the strictly three standard library packages overlaid
-// by LLGo NewGen. Every other stdlib package compiles unmodified from GOROOT.
+// by LLGo. Every other stdlib package compiles unmodified from GOROOT.
 var OverlaidPackages = []string{
 	"plugin",
 	"runtime",
@@ -47,13 +47,150 @@ func IsOverlaid(pkgPath string) bool {
 // Config configures resolution of overlaid stdlib packages and GOROOT reuse.
 type Config struct {
 	Target       *target.Spec
-	GOROOT       string // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
-	GoVersion    string // Optional version string (e.g. "go1.27.4" or "1.24")
-	GoMinor      int    // Optional explicit minor version override (>= 24); 0 auto-detects
-	Freestanding bool   // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
-	GCProfile    string // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
-	Scheduler    string // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
-	Sanitizer    bool   // True for -asan/-race builds (selects pthread_create workers on Linux)
+	GOROOT       string   // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
+	GoVersion    string   // Optional version string (e.g. "go1.27.4" or "1.24")
+	GoMinor      int      // Optional explicit minor version override (>= 24); 0 auto-detects
+	Freestanding bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
+	GCProfile    string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
+	Scheduler    string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
+	Sanitizer    bool     // True for -asan/-race builds (selects pthread_create workers on Linux)
+	BuildTags    []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
+}
+
+// CacheKey returns a deterministic cache key for BuildOverlayMap / Resolve
+// incorporating normalized target, Go version, runtime profile, sanitizer, and
+// user BuildTags fields.
+func (c Config) CacheKey() string {
+	var b strings.Builder
+	writeField := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+		b.WriteByte('|')
+	}
+	var (
+		goos, goarch, triple string
+		ptrSize              int64
+		bareMetal, wasm      bool
+		freestanding         = c.Freestanding
+		gcProfile            = strings.ToLower(strings.TrimSpace(c.GCProfile))
+		scheduler            = strings.ToLower(strings.TrimSpace(c.Scheduler))
+	)
+	if c.Target != nil {
+		goos = c.Target.GOOS
+		goarch = c.Target.GOARCH
+		triple = c.Target.Triple
+		ptrSize = c.Target.PtrSize()
+		bareMetal = c.Target.IsBareMetal()
+		wasm = c.Target.IsWasm()
+		freestanding = freestanding || isFreestandingTarget(c.Target)
+		if gcProfile == "" {
+			gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
+		}
+		if scheduler == "" {
+			scheduler = strings.ToLower(strings.TrimSpace(c.Target.Scheduler))
+		}
+	}
+	writeField(goos)
+	writeField(goarch)
+	writeField(triple)
+	writeField(strconv.FormatInt(ptrSize, 10))
+	writeField(strconv.FormatBool(bareMetal))
+	writeField(strconv.FormatBool(wasm))
+	writeField(c.GOROOT)
+	writeField(strings.TrimSpace(c.GoVersion))
+	writeField(strconv.Itoa(c.GoMinor))
+	writeField(strconv.FormatBool(freestanding))
+	writeField(gcProfile)
+	writeField(scheduler)
+	writeField(strconv.FormatBool(c.Sanitizer))
+	tags := NormalizeBuildTags(c.BuildTags)
+	writeField(strconv.Itoa(len(tags)))
+	for _, tag := range tags {
+		writeField(tag)
+	}
+	return b.String()
+}
+
+var protectedOS = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true,
+	"freebsd": true, "hurd": true, "illumos": true, "ios": true,
+	"js": true, "linux": true, "nacl": true, "netbsd": true,
+	"none": true, "openbsd": true, "plan9": true, "solaris": true,
+	"tamago": true, "wasip1": true, "windows": true, "zos": true,
+}
+
+var protectedArch = map[string]bool{
+	"386": true, "amd64": true, "amd64p32": true, "arm": true, "armbe": true,
+	"arm64": true, "arm64be": true, "loong64": true, "mips": true,
+	"mipsle": true, "mips64": true, "mips64le": true, "mips64p32": true,
+	"mips64p32le": true, "ppc": true, "ppc64": true, "ppc64le": true,
+	"riscv": true, "riscv64": true, "s390": true, "s390x": true,
+	"sparc": true, "sparc64": true, "wasm": true,
+}
+
+var protectedRuntimeTags = map[string]bool{
+	"unix":           true,
+	"llgo":           true,
+	"gc":             true,
+	"gccgo":          true,
+	"cgo":            true,
+	"embedded":       true,
+	"baremetal":      true,
+	"freestanding":   true,
+	"32bit":          true,
+	"64bit":          true,
+	"asan":           true,
+	"race":           true,
+	"msan":           true,
+	"tsan":           true,
+	"llgo_sanitizer": true,
+	"go1":            true,
+	"goexperiment":   true,
+}
+
+// IsProtectedBuildTag reports whether tag is reserved for target, OS, arch,
+// Go version, GC, scheduler, sanitizer, or freestanding runtime selection and
+// therefore cannot be supplied or spoofed through Config.BuildTags.
+func IsProtectedBuildTag(tag string) bool {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return true
+	}
+	if protectedOS[tag] || protectedArch[tag] || protectedRuntimeTags[tag] {
+		return true
+	}
+	if strings.HasPrefix(tag, "go1.") ||
+		strings.HasPrefix(tag, "goexperiment.") ||
+		strings.HasPrefix(tag, "gc_") ||
+		strings.HasPrefix(tag, "sched_") {
+		return true
+	}
+	if prefix, _, ok := strings.Cut(tag, "."); ok && protectedArch[prefix] {
+		return true
+	}
+	return false
+}
+
+// NormalizeBuildTags returns a canonical sorted, deduplicated list of trimmed
+// user build tags with empty entries and protected target/runtime tags removed.
+func NormalizeBuildTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" || IsProtectedBuildTag(tag) {
+			continue
+		}
+		out = append(out, tag)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // SourceFile represents one resolved Go source file in an overlaid package.
@@ -74,6 +211,7 @@ type PackageSet struct {
 	GCProfile    string
 	Scheduler    string
 	Sanitizer    bool
+	BuildTags    []string
 	Sources      []SourceFile
 	ReusedGOROOT []string
 	Hash         [32]byte
@@ -122,7 +260,8 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		return strings.Compare(a.Name(), b.Name())
 	})
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer)
+	buildTags := NormalizeBuildTags(cfg.BuildTags)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer, buildTags)
 
 	ps := &PackageSet{
 		ImportPath:   pkgPath,
@@ -133,6 +272,7 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 		GCProfile:    gcProfile,
 		Scheduler:    scheduler,
 		Sanitizer:    cfg.Sanitizer,
+		BuildTags:    buildTags,
 	}
 
 	if pkgPath == "runtime" {
@@ -329,11 +469,20 @@ func parseGoMinor(ver string) int {
 	return v
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer bool) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmbedded := spec.IsBareMetal()
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
 	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
+	var userTags map[string]bool
+	if len(buildTags) > 0 {
+		userTags = make(map[string]bool, len(buildTags))
+		for _, tag := range buildTags {
+			if tag != "" && !IsProtectedBuildTag(tag) {
+				userTags[tag] = true
+			}
+		}
+	}
 	return func(tag string) bool {
 		if isEmbedded {
 			switch tag {
@@ -373,8 +522,12 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			if m := parseGoMinor(tag); m > 0 {
 				return goMinor >= m
 			}
+			return false
 		}
-		return false
+		if IsProtectedBuildTag(tag) {
+			return false
+		}
+		return userTags[tag]
 	}
 }
 
@@ -429,7 +582,7 @@ func computePackageHash(ps *PackageSet) [32]byte {
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-runtime-overlay-v1\x00"))
+	h.Write([]byte("llgo-runtime-overlay-v2\x00"))
 	writeStr(ps.ImportPath)
 	writeStr(ps.GoVersion)
 	binary.LittleEndian.PutUint64(buf[:], uint64(ps.GoMinor))
@@ -446,6 +599,11 @@ func computePackageHash(ps *PackageSet) [32]byte {
 	}
 	writeStr(ps.GCProfile)
 	writeStr(ps.Scheduler)
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(ps.BuildTags)))
+	h.Write(buf[:])
+	for _, tag := range ps.BuildTags {
+		writeStr(tag)
+	}
 	binary.LittleEndian.PutUint64(buf[:], uint64(len(ps.Sources)))
 	h.Write(buf[:])
 	for _, sf := range ps.Sources {

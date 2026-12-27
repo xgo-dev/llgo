@@ -330,7 +330,15 @@ func TestSchedBlockingIORepeatedRoundsWithGC(t *testing.T) {
 				}()
 			}
 
+			waitDeadline := time.Now().Add(5 * time.Second)
 			for started.Load() < int32(count) {
+				if time.Now().After(waitDeadline) {
+					for i := range count {
+						rs[i].Close()
+						ws[i].Close()
+					}
+					t.Fatalf("procs=%d round=%d: blocked readers did not start (%d/%d)", procs, round, started.Load(), count)
+				}
 				runtime.Gosched()
 			}
 			// Trigger STW GC while readers are blocked and allocate small live objects.

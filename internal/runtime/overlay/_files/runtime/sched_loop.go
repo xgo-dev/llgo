@@ -538,10 +538,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
-			rtAtomicStore32(&rtNetpollOwner, 0)
-			if rtPollWaiterCount() > 0 {
-				rtWakeOneExtPollWaiter()
-			}
+			rtNetpollReleaseOwner(true)
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
 				if mp.p == nil {
@@ -691,10 +688,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
-			rtAtomicStore32(&rtNetpollOwner, 0)
-			if rtMultiM != 0 && rtPollWaiterCount() > 0 {
-				rtWakeOneExtPollWaiter()
-			}
+			rtNetpollReleaseOwner(rtMultiM != 0)
 		} else {
 			osYield()
 		}

@@ -340,7 +340,7 @@ func isStringBytesConvert(v Value) bool {
 	}
 	srcT := v.Arg(0).Type()
 	dstT := v.Type()
-	if dstT.IsTuple() && dstT.NumTupleElems() >= 2 && dstT.TupleElem(dstT.NumTupleElems()-1).IsMemory() {
+	if IsTupleWithTrailingMem(dstT) {
 		dstT = dstT.TupleElem(0)
 	}
 	if !srcT.Valid() || !dstT.Valid() {

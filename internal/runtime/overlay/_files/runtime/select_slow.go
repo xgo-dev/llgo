@@ -544,10 +544,10 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 
 	gp := (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && !rtSched.mainG.isMainCoro {
+	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
 		gp = &rtSched.mainG
 	}
-	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || gp.isMainCoro) && gp.lockedCount == 0
+	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
 	var st *selectWaitState
 	if gp != nil && gp.cachedSelect != nil && !gp.cachedSelectInUse {
 		gp.cachedSelectInUse = true

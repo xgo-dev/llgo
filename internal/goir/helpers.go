@@ -13,9 +13,9 @@ func IsTupleWithTrailingMem(t Type) bool {
 }
 
 // OpInlineCost returns the canonical per-instruction inline cost weight shared
-// by Stage 2 RawSummary candidate screening and Stage 4 inline cost estimation.
+// by RawSummary candidate screening and inline cost estimation.
 // Returns a negative value for operations that disqualify a function from
-// inlining (OpInvalid, OpRecover, OpDeferPush, OpDeferRun, Stage 5 OpCoro*).
+// inlining (OpInvalid, OpRecover, OpDeferPush, OpDeferRun, OpCoro*).
 func OpInlineCost(op Op) int32 {
 	switch op {
 	case OpInvalid, OpRecover, OpDeferPush, OpDeferRun, OpCoroAllocFrame, OpCoroSuspend:
@@ -136,8 +136,8 @@ func ConstReachableRPO(fn Func, rpo []ssa.BlockID) []ssa.BlockID {
 
 // VisitPtrWords invokes visit(wordIdx) for every pointer-bearing word in a
 // value of Go type t laid out starting at byte offset baseOffset (with Go word
-// width wordSize). Shared by Stage 5 coroutine frame bitmaps and Stage 6
-// reflectdata GC type bitmaps so both use identical pointer-word semantics.
+// width wordSize). Shared by coroutine frame bitmaps and reflectdata GC type
+// bitmaps so both use identical pointer-word semantics.
 func VisitPtrWords(t Type, baseOffset, wordSize int64, visit func(wordIdx int64)) {
 	if !t.Valid() || !t.HasPointers() || wordSize <= 0 {
 		return
@@ -195,9 +195,27 @@ func BuildValueUsers(fn Func) [][]ssa.ValueID {
 // IsPureAddressCompareUintptr reports whether a ptr->uintptr OpConvert vid
 // flows exclusively through integer arithmetic into pure comparisons (e.g.
 // slices.overlaps address-range checks) without ever escaping to a pointer
-// reconstruction, store, call, phi, return, or switch. Shared by Stage 2
-// summary building and Stage 4 escape analysis so both engines agree identically.
+// reconstruction, store, call, phi, return, or switch. Shared by GoIR summary
+// building and opt/escape analysis so both engines agree identically.
 func IsPureAddressCompareUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID) bool {
+	return uintptrFlowsOnlyToAllowedUses(nil, fn, vid, users, false)
+}
+
+// IsNoEscapeCallOnlyUintptr reports whether a ptr->uintptr OpConvert vid flows
+// exclusively through integer arithmetic into pure comparisons or arguments of
+// //go:noescape calls, foreign calls, or intrinsics without escaping to a
+// pointer reconstruction, store, escaping call, phi, return, or switch.
+func IsNoEscapeCallOnlyUintptr(p *Package, fn Func, vid ssa.ValueID, users [][]ssa.ValueID) bool {
+	return uintptrFlowsOnlyToAllowedUses(p, fn, vid, users, true)
+}
+
+func uintptrFlowsOnlyToAllowedUses(
+	p *Package,
+	fn Func,
+	vid ssa.ValueID,
+	users [][]ssa.ValueID,
+	allowNoEscapeCalls bool,
+) bool {
 	if int(vid) >= len(users) {
 		return false
 	}
@@ -211,63 +229,14 @@ func IsPureAddressCompareUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID
 			switch uv.Op() {
 			case OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE:
 				// Pure comparison produces bool; address does not escape.
-			case OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor, OpAndNot, OpShl, OpShr:
-				if !seen[uid] {
-					seen[uid] = true
-					queue = append(queue, uid)
-				}
-			case OpConvert:
-				rt := uv.Type()
-				if rt.IsTuple() && rt.NumTupleElems() > 0 {
-					rt = rt.TupleElem(0)
-				}
-				if !rt.Valid() || rt.HasPointers() || rt.Kind() == TypeUnsafePtr || rt.Kind() == TypePointer {
-					return false
-				}
-				if !seen[uid] {
-					seen[uid] = true
-					queue = append(queue, uid)
-				}
-			default:
-				return false
-			}
-		}
-	}
-	for bi := range fn.NumBlocks() {
-		blk := fn.BlockAt(bi)
-		if blk.Kind() == BlockRet || blk.Kind() == BlockExit || blk.Kind() == BlockSwitch {
-			for ci := range blk.NumControls() {
-				if seen[blk.Control(ci)] {
-					return false
-				}
-			}
-		}
-	}
-	return true
-}
-
-// IsNoEscapeCallOnlyUintptr reports whether a ptr->uintptr OpConvert vid flows
-// exclusively through integer arithmetic into pure comparisons or arguments of
-// //go:noescape calls, foreign calls, or intrinsics without escaping to a
-// pointer reconstruction, store, escaping call, phi, return, or switch.
-func IsNoEscapeCallOnlyUintptr(p *Package, fn Func, vid ssa.ValueID, users [][]ssa.ValueID) bool {
-	if int(vid) >= len(users) {
-		return false
-	}
-	seen := make(map[ssa.ValueID]bool, 8)
-	queue := []ssa.ValueID{vid}
-	seen[vid] = true
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		for _, uid := range users[cur] {
-			uv := fn.Value(uid)
-			switch uv.Op() {
-			case OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE:
 			case OpForeignCall, OpIntrinsic:
-				if !uv.HasFlag(FlagNoEscape) {
+				if !allowNoEscapeCalls || !uv.HasFlag(FlagNoEscape) {
 					return false
 				}
 			case OpCall:
+				if !allowNoEscapeCalls {
+					return false
+				}
 				sym := uv.SymName()
 				if sym != "internal/abi.NoEscape" {
 					if p == nil {

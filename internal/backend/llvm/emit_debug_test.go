@@ -47,7 +47,7 @@ func buildCABIDebugTestCGU() *lir.CGU {
 	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{t2}, nil)
 
 	cgu.Debug = &lir.DebugInfo{
-		Producer:     "LLGo NewGen",
+		Producer:     "LLGo",
 		UnitName:     "example.com/cabidbg",
 		Triple:       "x86_64-unknown-linux-gnu",
 		GOOS:         "linux",
@@ -71,8 +71,8 @@ func buildCABIDebugTestCGU() *lir.CGU {
 	return cgu
 }
 
-// TestParamHomeReusePreservesDebugStorage ports old LLGo's
-// internal/cabi/cabi_debug_test.go semantics into NewGen Stage 7:
+// TestParamHomeReusePreservesDebugStorage verifies C ABI parameter debug
+// storage emission:
 //   - At -O0 -g: dbg.declare points to the authoritative parameter home
 //     (%cabi.parg.0) AND executable loads in the function body read from that
 //     exact home storage (debugger write-through).
@@ -300,7 +300,7 @@ func TestEmitIRDebugRichTypesCoroInlAndPhiReload(t *testing.T) {
 	fnBig.SetBlock(bb0, lir.BlockRet, []ssa.ValueID{e0}, nil)
 
 	cgu.Debug = &lir.DebugInfo{
-		Producer:     "LLGo NewGen",
+		Producer:     "LLGo",
 		UnitName:     cgu.ID,
 		AddrSize:     8,
 		DWARFVersion: 5,
@@ -500,7 +500,7 @@ func TestEmitIRDebugAllEncodingsPhysFallbackSwitchInvokeAndByVal(t *testing.T) {
 	fnHFA.SetBlock(hb0, lir.BlockRet, []ssa.ValueID{hsum}, nil)
 
 	cgu.Debug = &lir.DebugInfo{
-		Producer:     "LLGo NewGen",
+		Producer:     "LLGo",
 		UnitName:     cgu.ID,
 		AddrSize:     8,
 		DWARFVersion: 5,
@@ -582,7 +582,7 @@ func TestEmitIRDebugNormalizesWindowsPathsInDIFile(t *testing.T) {
 	fn.Block(b0).SetTermLoc(lir.SrcLoc{FileIdx: f3, Line: 11, Col: 2})
 
 	cgu.Debug = &lir.DebugInfo{
-		Producer:     "LLGo NewGen",
+		Producer:     "LLGo",
 		UnitName:     cgu.ID,
 		AddrSize:     8,
 		DWARFVersion: 5,

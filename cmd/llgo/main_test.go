@@ -18,6 +18,7 @@ import (
 )
 
 func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
+	t.Setenv("LLGOENV", "off")
 	var out, errBuf bytes.Buffer
 	if code := runCLI([]string{"version"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("version exited %d: %s", code, errBuf.String())
@@ -181,6 +182,7 @@ func TestCLIHelpTopicsAndEdgeCases(t *testing.T) {
 }
 
 func TestCLIBuildRunIRAndTrace(t *testing.T) {
+	t.Setenv("LLGOENV", "off")
 	if runtime.GOARCH == "wasm" {
 		t.Skip("native execution skipped under wasm")
 	}
@@ -286,6 +288,7 @@ func main() {
 }
 
 func TestCLICrossProcessWarmBuildPersistence(t *testing.T) {
+	t.Setenv("LLGOENV", "off")
 	if runtime.GOARCH == "wasm" {
 		t.Skip("native execution skipped under wasm")
 	}
@@ -389,6 +392,7 @@ func TestCLICrossProcessWarmBuildPersistence(t *testing.T) {
 }
 
 func TestE2E_CmdLLGO_And_ExecDriver(t *testing.T) {
+	t.Setenv("LLGOENV", "off")
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skipf("native CLI E2E test requires unix host, got %s", runtime.GOOS)
 	}
@@ -557,6 +561,7 @@ func TestCLIVersionFormatting(t *testing.T) {
 }
 
 func TestCLIEnvLLGORootDiscovery(t *testing.T) {
+	t.Setenv("LLGOENV", "off")
 	origExe := executablePath
 	t.Cleanup(func() {
 		executablePath = origExe

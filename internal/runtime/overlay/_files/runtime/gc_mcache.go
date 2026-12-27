@@ -472,8 +472,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 //go:nosplit
 func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 	bin := (cls << 1) | int(ns)
-	p := mp.tlab[bin][0]
-	end := mp.tlab[bin][1]
+	p, end := mp.tlab[bin][0], mp.tlab[bin][1]
 	if uintptr(p) < uintptr(end) {
 		mp.tlab[bin][0] = unsafe.Add(p, gcClassSize(cls))
 		return p
@@ -516,23 +515,23 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 		cls := gcSizeToClass(size)
 		elemSize := gcClassSize(cls)
 		bin := (cls << 1) | int(ns)
-		p := mp.tlab[bin][0]
-		end := mp.tlab[bin][1]
+		p, end := mp.tlab[bin][0], mp.tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
 			mp.tlab[bin][0] = unsafe.Add(p, elemSize)
 			if rate := gcMProfRate(); rate > 0 && (rate <= gcMProfDirectMaxRate || size > 512) {
 				mp.tlabCharged &^= uint64(1) << uint(bin)
-				if gcMProfCharge(mp, elemSize, rate, false) {
-					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				if profSize := gcMProfSize(size, elemSize, noscan); gcMProfCharge(mp, profSize, rate, false) {
+					gcMProfSample(mp, p, profSize, rate)
 				}
 			}
 			return p
 		}
 		p = gcAllocSmallRefill(mp, cls, ns, canCollect)
 		if rate := gcMProfRate(); rate > 0 {
+			profSize := gcMProfSize(size, elemSize, noscan)
 			if rate <= gcMProfDirectMaxRate || size > 512 {
-				if gcMProfCharge(mp, elemSize, rate, false) {
-					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				if gcMProfCharge(mp, profSize, rate, false) {
+					gcMProfSample(mp, p, profSize, rate)
 				}
 			} else {
 				refillBytes := elemSize
@@ -540,8 +539,8 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 					refillBytes += uintptr(end) - uintptr(cur)
 					mp.tlabCharged |= uint64(1) << uint(bin)
 				}
-				if gcMProfCharge(mp, refillBytes, rate, refillBytes > elemSize) {
-					gcMProfSample(mp, p, size, elemSize, noscan, rate)
+				if gcMProfCharge(mp, gcMProfTLABScale(refillBytes, bin), rate, refillBytes > elemSize) {
+					gcMProfSample(mp, p, profSize, rate)
 				}
 			}
 		}
@@ -562,8 +561,8 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	}
 	p := gcAllocLarge(mp, size, ns)
 	if rate := gcMProfRate(); rate > 0 {
-		if gcMProfCharge(mp, spanBytes, rate, false) {
-			gcMProfSample(mp, p, size, spanBytes, noscan, rate)
+		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
+			gcMProfSample(mp, p, profSize, rate)
 		}
 	}
 	return p
@@ -667,7 +666,7 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	}
 	unusedBytes := uint64(unused) * uint64(elemSize)
 	if charged && mp.mprofRate > gcMProfDirectMaxRate && mp.mprofRate == gcMProfRate() {
-		mp.mprofNextSample += int64(unusedBytes)
+		mp.mprofNextSample += int64(gcMProfTLABScale(uintptr(unusedBytes), bin))
 	}
 	if !directGlobal && rtMultiM != 0 {
 		gcStatsLock.lock()

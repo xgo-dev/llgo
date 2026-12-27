@@ -130,7 +130,7 @@ func Gosched() {
 func Goexit() {
 	gp := rtCurrentG()
 	mp := rtCurrentM()
-	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || gp.isMainCoro) {
+	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) {
 		gp.goexitPending = true
 		gp.parked = false
 		if ehRaiseGoexit() {

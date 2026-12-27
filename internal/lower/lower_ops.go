@@ -321,8 +321,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		var stride int64 = 1
 		switch argT.Kind() {
 		case goir.TypeSlice:
-			basePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", baseVal)
-			fl.registerBaseOf(basePtr, baseVal)
+			basePtr = fl.sliceBasePtr(baseVal)
 			stride = argT.Elem().Size()
 		case goir.TypePointer:
 			basePtr = baseVal
@@ -461,9 +460,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpSlicePtr:
 		s := fl.getVal(v.ArgID(0))
-		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", s)
-		fl.registerBaseOf(p, s)
-		fl.valMap[v.ID()] = p
+		fl.valMap[v.ID()] = fl.sliceBasePtr(s)
 		return nil
 
 	case goir.OpSliceAppend:
@@ -692,4 +689,35 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 	default:
 		return fmt.Errorf("unsupported goir.Op %s in %s", op, v)
 	}
+}
+
+func (fl *funcLowerer) sliceBasePtr(baseVal ssa.ValueID) ssa.ValueID {
+	if fl.slicePtrCache != nil {
+		if ptr, ok := fl.slicePtrCache[baseVal]; ok {
+			return ptr
+		}
+	}
+	defBlk := fl.lirFn.ValueBlock(baseVal)
+	targetBlk := fl.curBlk
+	canCache := false
+	if defBlk != ssa.NoBlock {
+		b := fl.lirFn.Block(defBlk)
+		v := fl.lirFn.Value(baseVal)
+		// Emit the pure field-0 extract once in defBlk so sibling branches
+		// (e.g. if/else stores to dst[i]) share one dominating base pointer
+		// for LLVM EarlyCSE / MergedLoadStoreMotion / LoopVectorize.
+		if b.Kind() != lir.BlockInvoke && v.Op != lir.OpCall && v.Op != lir.OpCallIndirect {
+			targetBlk = defBlk
+			canCache = true
+		}
+	}
+	ptr := fl.lirFn.AddValue(targetBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", baseVal)
+	fl.registerBaseOf(ptr, baseVal)
+	if canCache {
+		if fl.slicePtrCache == nil {
+			fl.slicePtrCache = make(map[ssa.ValueID]ssa.ValueID)
+		}
+		fl.slicePtrCache[baseVal] = ptr
+	}
+	return ptr
 }

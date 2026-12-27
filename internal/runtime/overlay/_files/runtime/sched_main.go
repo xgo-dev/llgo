@@ -21,7 +21,7 @@ var (
 //
 //go:nosplit
 func rtIsExtG(gp *g) bool {
-	return gp != nil && gp.isMain && !gp.isMainCoro && gp.m != nil && gp.m.id < 0
+	return gp != nil && gp.isMain && rtAtomicLoad32(&gp.isMainCoro) == 0 && gp.m != nil && gp.m.id < 0
 }
 
 // rtNeedsDirectMPark reports whether gp must park synchronously on its own
@@ -357,7 +357,7 @@ func rtMaxSpinningMs(np int32) uint32 {
 //
 //go:nosplit
 func rtFinishMainG(gp *g) {
-	if gp == nil || !gp.isMainCoro {
+	if gp == nil || rtAtomicLoad32(&gp.isMainCoro) == 0 {
 		return
 	}
 	if gp.lockedCount > 0 {
@@ -424,11 +424,11 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	gp.gcFrame = nil
 	gp.goexitPending = false
 	gp.goexitForceKill = false
-	gp.isMainCoro = true
 	gp.status = gRunnable
 	rtAtomicStoreRelaxed32(&rtMainDone, 0)
 	rtAtomicStoreRelaxed32(&rtMainExited, 0)
 	rtAtomicStoreRelaxed32(&rtMainGoexited, 0)
+	rtAtomicStore32(&gp.isMainCoro, 1)
 
 	prevActive := mp.activeLoop
 	mp.activeLoop = true
@@ -469,7 +469,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	_ = rtAtomicLoad32(&rtMainDone)
 	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prevActive
-	gp.isMainCoro = false
+	rtAtomicStore32(&gp.isMainCoro, 0)
 	t.curG = unsafe.Pointer(gp)
 	rtAtomicStoreSeq32(&rtMainExited, 1)
 	osFutexWake(&rtMainExited, 0x7fffffff)
@@ -495,4 +495,122 @@ func rtScheduleLoop() {
 	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
+}
+
+//go:nosplit
+func rtWakeAllWorkers() {
+	if rtMultiM == 0 {
+		return
+	}
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		if w == 0 {
+			break
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|w) {
+			break
+		}
+	}
+	rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+	osFutexWake(&rtWorkerWakeSeq, 0x7fffffff)
+}
+
+// rtNetpollReleaseOwner clears rtNetpollOwner with Dekker ordering and hands
+// netpoll ownership off immediately to an idle worker M when waiters remain.
+//
+//go:nosplit
+func rtNetpollReleaseOwner(handoff bool) {
+	rtAtomicStore32(&rtNetpollOwner, 0)
+	if !handoff {
+		return
+	}
+	rtAtomicFence()
+	if rtPollWaiterCount() > 0 {
+		rtWakeP()
+		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+			rtWakeExtPoller()
+		}
+	}
+}
+
+// rtWakeExtPoller wakes an idle worker M (or spawns at most one helper worker
+// M above the GOMAXPROCS P budget) so parked foreign C threads waiting on
+// timers or netpoll make progress even when all Ps are occupied.
+//
+//go:nosplit
+func rtWakeExtPoller() {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return
+	}
+	if rtAtomicLoadSeq32(&rtExtTimerWaiters) == 0 && rtAtomicLoadSeq32(&rtExtPollWaiters) == 0 {
+		return
+	}
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	if rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+		netpollBreak()
+		return
+	}
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		tok := st & 0xFFFFFFFF
+		if w <= tok {
+			if tok > 0 {
+				return
+			}
+			break
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			osFutexWake(&rtWorkerWakeSeq, 1)
+			return
+		}
+	}
+	if rtAtomicLoad32(&rtSpawningMs) > 0 {
+		return
+	}
+	np := rtNumProcs()
+	maxWorkers := (np - 1) +
+		int32(rtAtomicLoadRelaxed32(&rtMainWaiting)) +
+		int32(rtAtomicLoadRelaxed32(&rtDetachedMs)) +
+		int32(rtAtomicLoadRelaxed32(&rtLockedMs)) +
+		int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs)) + 1
+	if maxWorkers > rtMaxM-1 {
+		maxWorkers = rtMaxM - 1
+	}
+	if !rtAtomicCas32(&rtSpawningMs, 0, 1) {
+		return
+	}
+	for {
+		cur := int32(rtAtomicLoad32(&rtActiveWorkers))
+		if cur >= maxWorkers {
+			rtAtomicXadd32(&rtSpawningMs, -1)
+			return
+		}
+		if rtAtomicCas32(&rtActiveWorkers, uint32(cur), uint32(cur+1)) {
+			if !rtSpawnWorkerM() {
+				rtAtomicXadd32(&rtActiveWorkers, -1)
+				rtAtomicXadd32(&rtSpawningMs, -1)
+			}
+			return
+		}
+	}
+}
+
+//go:nosplit
+func rtReadExtTimerWaiterCount() uint32 {
+	return rtAtomicLoadSeq32(&rtExtTimerWaiters)
+}
+
+//go:nosplit
+func rtReadExtPollState(owner, waiters *uint32) {
+	if owner != nil {
+		*owner = rtAtomicLoadSeq32(&rtNetpollOwner)
+	}
+	if waiters != nil {
+		*waiters = rtAtomicLoadSeq32(&rtExtPollWaiters)
+	}
 }

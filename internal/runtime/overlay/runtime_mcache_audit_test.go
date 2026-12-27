@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -116,7 +118,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 			t.Fatalf("missing overlay source %s", name)
 		}
 		fset := token.NewFileSet()
-		f, perr := parser.ParseFile(fset, name, src, 0)
+		f, perr := parser.ParseFile(fset, name, src, parser.ParseComments)
 		if perr != nil {
 			t.Fatalf("parse %s: %v", name, perr)
 		}
@@ -161,6 +163,10 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
 		"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
 		"gcSTWRequested": true, "rtAtomicLoad32": true,
+		"mprofNextSample": true, "mprofRate": true, "tlabCharged": true,
+		"gcMProfCharge": true, "gcMProfSample": true, "gcMProfSize": true,
+		"gcMProfTLABScale": true, "gcMProfExpRand": true, "gcMProfBacktrace": true,
+		"gcMProfLock": true,
 	}
 	for _, fastName := range []string{"gcAllocObject", "gcAllocObjectMultiM"} {
 		fn := mcacheFuncs[fastName]
@@ -519,17 +525,197 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	if fn := mcacheFuncs["gcAllocObjectSlow"]; fn == nil {
 		t.Fatal("gc_mcache.go missing gcAllocObjectSlow")
 	} else {
-		// Every call to gcMProfCharge or gcMProfSample inside gcAllocObjectSlow
-		// must be guarded inside an if statement (zero calls when MemProfileRate == 0).
-		for _, st := range fn.Body.List {
-			if es, ok := st.(*ast.ExprStmt); ok {
-				if ce, ok := es.X.(*ast.CallExpr); ok {
-					name := callName(ce.Fun)
-					if name == "gcMProfCharge" || name == "gcMProfSample" {
-						t.Errorf("gc_mcache.go:gcAllocObjectSlow must guard %s behind MemProfileRate > 0", name)
+		// Recursively verify every call to gcMProfSize/TLABScale/Charge/Sample
+		// inside gcAllocObjectSlow is enclosed in an `if` branch guarded by
+		// `rate > 0` (from `rate := gcMProfRate()`) or `gcMProfRate() > 0`.
+		mprofCalls := map[string]bool{
+			"gcMProfSize": true, "gcMProfTLABScale": true,
+			"gcMProfCharge": true, "gcMProfSample": true,
+		}
+		var isRateGtZero func(ast.Expr, string) bool
+		isRateGtZero = func(e ast.Expr, rateVar string) bool {
+			be, ok := e.(*ast.BinaryExpr)
+			if !ok {
+				return false
+			}
+			if be.Op == token.LAND {
+				return isRateGtZero(be.X, rateVar) || isRateGtZero(be.Y, rateVar)
+			}
+			lit, ok := be.Y.(*ast.BasicLit)
+			if be.Op != token.GTR || !ok || lit.Kind != token.INT || lit.Value != "0" {
+				return false
+			}
+			if id, ok := be.X.(*ast.Ident); ok && rateVar != "" && id.Name == rateVar {
+				return true
+			}
+			ce, ok := be.X.(*ast.CallExpr)
+			return ok && callName(ce.Fun) == "gcMProfRate"
+		}
+		var walkGuarded func(n ast.Node, guarded bool)
+		walkGuarded = func(n ast.Node, guarded bool) {
+			if n == nil {
+				return
+			}
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				walkGuarded(x.Init, guarded)
+				walkGuarded(x.Cond, guarded)
+				var rateVar string
+				if as, ok := x.Init.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+					if id, ok := as.Lhs[0].(*ast.Ident); ok {
+						if ce, ok := as.Rhs[0].(*ast.CallExpr); ok && callName(ce.Fun) == "gcMProfRate" {
+							rateVar = id.Name
+						}
 					}
+				}
+				walkGuarded(x.Body, guarded || isRateGtZero(x.Cond, rateVar))
+				walkGuarded(x.Else, guarded)
+				return
+			case *ast.CallExpr:
+				if name := callName(x.Fun); mprofCalls[name] && !guarded {
+					t.Errorf("gc_mcache.go:gcAllocObjectSlow calls %s outside a MemProfileRate > 0 guard", name)
+				}
+			}
+			ast.Inspect(n, func(child ast.Node) bool {
+				if child == nil || child == n {
+					return true
+				}
+				walkGuarded(child, guarded)
+				return false
+			})
+		}
+		walkGuarded(fn.Body, false)
+	}
+
+	// 7b. Cold profiling helpers must stay //go:noinline so LLVM never bloats
+	// gcAllocObjectSlow's MemProfileRate == 0 path, and gcMProfSweep must
+	// short-circuit on gcMProfObjLen == 0 with zero lock or loop.
+	for _, coldName := range []string{"gcMProfSize", "gcMProfCharge", "gcMProfSample", "gcMProfResetM"} {
+		fn := mprofFuncs[coldName]
+		if fn == nil {
+			t.Fatalf("pprof_sampling.go missing %s", coldName)
+		}
+		hasNoinline := false
+		if fn.Doc != nil {
+			for _, c := range fn.Doc.List {
+				if strings.TrimSpace(c.Text) == "//go:noinline" {
+					hasNoinline = true
 				}
 			}
 		}
+		if !hasNoinline {
+			t.Errorf("pprof_sampling.go:%s must be marked //go:noinline to keep MemProfileRate==0 allocation path spill-free", coldName)
+		}
+	}
+	if fn := mprofFuncs["gcMProfSweep"]; fn == nil || len(fn.Body.List) == 0 {
+		t.Fatal("pprof_sampling.go missing non-empty gcMProfSweep")
+	} else if firstIf, ok := fn.Body.List[0].(*ast.IfStmt); !ok || len(firstIf.Body.List) != 1 {
+		t.Error("pprof_sampling.go:gcMProfSweep must short-circuit first on gcMProfObjLen == 0")
+	} else if _, isRet := firstIf.Body.List[0].(*ast.ReturnStmt); !isRet || !strings.Contains(byName["pprof_sampling.go"][firstIf.Cond.Pos()-1:firstIf.Cond.End()-1], "gcMProfObjLen") {
+		t.Error("pprof_sampling.go:gcMProfSweep first guard must return immediately when gcMProfObjLen == 0")
+	}
+
+	// 8. gcMProfSweep must run AFTER gcProcessFinalizers and BEFORE gcSweepAll
+	// (not inside weakSweepClear) so finalizer-resurrected objects remain marked
+	// and markBits are still intact when gcMProfSweep checks them.
+	weakFuncs := parseFileFuncs("weak_ptr.go")
+	if fn := weakFuncs["weakSweepClear"]; fn == nil {
+		t.Fatal("weak_ptr.go missing weakSweepClear")
+	} else if hasIdent(fn, "gcMProfSweep") {
+		t.Error("weak_ptr.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
+	}
+	for _, sweepFnName := range []string{"rtGCEndMarkAndSweepImpl", "gcCollectImpl"} {
+		fn := sweepFuncs[sweepFnName]
+		if fn == nil {
+			t.Fatalf("gc_sweep.go missing %s", sweepFnName)
+		}
+		finPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if ce, ok := n.(*ast.CallExpr); ok {
+				switch callName(ce.Fun) {
+				case "gcProcessFinalizers":
+					finPos = ce.Pos()
+				case "gcMProfSweep":
+					mprofPos = ce.Pos()
+				case "gcSweepAll":
+					sweepPos = ce.Pos()
+				}
+			}
+			return true
+		})
+		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
+			t.Errorf("gc_sweep.go:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", sweepFnName, finPos, mprofPos, sweepPos)
+		}
+	}
+}
+
+func extractMProfIRFunc(ir, sym string) (string, bool) {
+	needle := `@"` + sym + `"(`
+	for off := 0; off < len(ir); {
+		rel := strings.Index(ir[off:], "define ")
+		if rel < 0 {
+			return "", false
+		}
+		idx := off + rel
+		lineEnd := strings.IndexByte(ir[idx:], '\n')
+		if lineEnd < 0 {
+			return "", false
+		}
+		if strings.Contains(ir[idx:idx+lineEnd], needle) {
+			if end := strings.Index(ir[idx:], "\n}\n"); end >= 0 {
+				return ir[idx : idx+end+3], true
+			}
+			return ir[idx:], true
+		}
+		off = idx + lineEnd + 1
+	}
+	return "", false
+}
+
+// TestRuntimeMCacheMemProfileZeroOverheadIR verifies in compiled -O2 LLVM IR
+// that gcAllocObject and gcAllocObjectMultiM have zero references to any
+// MemProfile helper/lock, and that gcAllocObjectSlow never inlines cold
+// profiling internals (gcMProfLog2Tab, gcMProfLock, gcMProfExpRand, gcMProfBacktrace).
+func TestRuntimeMCacheMemProfileZeroOverheadIR(t *testing.T) {
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	fastForbid := []string{
+		"gcMProfCharge", "gcMProfSample", "gcMProfSize", "gcMProfTLABScale",
+		"gcMProfExpRand", "gcMProfBacktrace", "gcMProfLock", "gcMProfResetM",
+	}
+	slowForbidInlined := []string{"gcMProfLog2Tab", "gcMProfLock", "gcMProfExpRand", "gcMProfBacktrace"}
+	for _, tc := range []struct{ goos, goarch string }{{"darwin", "arm64"}, {"linux", "amd64"}} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			out, cerr := be.CompileCGU(compileRuntimeOverlayCGU(t, spec), backend.Options{
+				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
+			})
+			if cerr != nil {
+				t.Fatalf("CompileCGU(%s/%s): %v", tc.goos, tc.goarch, cerr)
+			}
+			for _, fnName := range []string{"runtime.gcAllocObject", "runtime.gcAllocObjectMultiM"} {
+				body, ok := extractMProfIRFunc(out.IR, fnName)
+				if !ok {
+					t.Fatalf("missing IR body for %s", fnName)
+				}
+				for _, sym := range fastForbid {
+					if strings.Contains(body, sym) {
+						t.Errorf("%s -O2 IR unexpectedly references %s", fnName, sym)
+					}
+				}
+			}
+			slowBody, ok := extractMProfIRFunc(out.IR, "runtime.gcAllocObjectSlow")
+			if !ok {
+				t.Fatal("missing IR body for runtime.gcAllocObjectSlow")
+			}
+			for _, sym := range slowForbidInlined {
+				if strings.Contains(slowBody, sym) {
+					t.Errorf("runtime.gcAllocObjectSlow -O2 IR inlined cold profiler symbol %s", sym)
+				}
+			}
+		})
 	}
 }
