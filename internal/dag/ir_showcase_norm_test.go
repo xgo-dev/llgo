@@ -18,9 +18,9 @@ import (
 var (
 	updateIRSnapshots = flag.Bool("update-ir-snapshots", false, "update golden normalized LLVM IR snapshots under testdata/ir_snapshots/")
 
-	irVerifierOnce sync.Once
-	irVerifierKind string
-	irVerifierPath string
+	irVerifierMu    sync.Mutex
+	irVerifierCache = make(map[string][2]string)
+	reLLVMMajor     = regexp.MustCompile(`version\s+(\d+)\.`)
 )
 
 type irGapEntry struct {
@@ -119,15 +119,48 @@ func enforceIRRatchet(t *testing.T, surface string, checks []irCheckResult, gaps
 	}
 }
 
-func llvmToolCandidates(base, clangPath string) []string {
+func toolLLVMMajor(toolPath string) string {
+	if toolPath == "" {
+		return ""
+	}
+	stem := strings.TrimSuffix(filepath.Base(toolPath), filepath.Ext(toolPath))
+	if idx := strings.LastIndexByte(stem, '-'); idx >= 0 && idx+1 < len(stem) {
+		suf := stem[idx+1:]
+		allDigits := true
+		for i := range len(suf) {
+			if suf[i] < '0' || suf[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return suf
+		}
+	}
+	out, err := exec.Command(toolPath, "--version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	if m := reLLVMMajor.FindSubmatch(out); len(m) == 2 {
+		return string(m[1])
+	}
+	return ""
+}
+
+func llvmToolCandidates(base, clangPath, clangMajor string) []string {
 	var cands []string
 	if clangPath != "" {
 		dir := filepath.Dir(clangPath)
-		stem := strings.TrimSuffix(filepath.Base(clangPath), filepath.Ext(clangPath))
-		if _, ver, ok := strings.Cut(stem, "-"); ok && ver != "" {
-			cands = append(cands, filepath.Join(dir, base+"-"+ver))
+		if clangMajor != "" {
+			cands = append(cands, filepath.Join(dir, base+"-"+clangMajor))
 		}
 		cands = append(cands, filepath.Join(dir, base))
+		if clangMajor != "" {
+			cands = append(cands, base+"-"+clangMajor)
+		}
+		// Never fall back to unversioned or older mismatched PATH tools (e.g.
+		// /usr/bin/opt-18 when clangPath is LLVM 23): fall back to clangPath.
+		return cands
 	}
 	cands = append(cands, base)
 	for _, v := range []string{"23", "22", "21", "20", "19", "18"} {
@@ -142,35 +175,53 @@ func llvmToolCandidates(base, clangPath string) []string {
 }
 
 func resolveLLVMIRVerifier(clangPath string) (kind, path string) {
-	irVerifierOnce.Do(func() {
-		for _, cand := range llvmToolCandidates("opt", clangPath) {
-			if p, err := exec.LookPath(cand); err == nil {
-				irVerifierKind = "opt"
-				irVerifierPath = p
-				return
+	irVerifierMu.Lock()
+	if cached, ok := irVerifierCache[clangPath]; ok {
+		irVerifierMu.Unlock()
+		return cached[0], cached[1]
+	}
+	irVerifierMu.Unlock()
+
+	clangMajor := toolLLVMMajor(clangPath)
+	matchMajor := func(candPath string) bool {
+		if clangMajor == "" {
+			return true
+		}
+		cm := toolLLVMMajor(candPath)
+		return cm != "" && cm == clangMajor
+	}
+
+	var foundKind, foundPath string
+	for _, tool := range []string{"opt", "llvm-as"} {
+		for _, cand := range llvmToolCandidates(tool, clangPath, clangMajor) {
+			if p, err := exec.LookPath(cand); err == nil && matchMajor(p) {
+				foundKind = tool
+				foundPath = p
+				break
 			}
 		}
-		for _, cand := range llvmToolCandidates("llvm-as", clangPath) {
+		if foundPath != "" {
+			break
+		}
+	}
+	if foundPath == "" && clangPath != "" {
+		foundKind = "clang"
+		foundPath = clangPath
+	}
+	if foundPath == "" {
+		for _, cand := range llvmToolCandidates("clang", "", "") {
 			if p, err := exec.LookPath(cand); err == nil {
-				irVerifierKind = "llvm-as"
-				irVerifierPath = p
-				return
+				foundKind = "clang"
+				foundPath = p
+				break
 			}
 		}
-		if clangPath != "" {
-			irVerifierKind = "clang"
-			irVerifierPath = clangPath
-			return
-		}
-		for _, cand := range llvmToolCandidates("clang", "") {
-			if p, err := exec.LookPath(cand); err == nil {
-				irVerifierKind = "clang"
-				irVerifierPath = p
-				return
-			}
-		}
-	})
-	return irVerifierKind, irVerifierPath
+	}
+
+	irVerifierMu.Lock()
+	irVerifierCache[clangPath] = [2]string{foundKind, foundPath}
+	irVerifierMu.Unlock()
+	return foundKind, foundPath
 }
 
 func verifyLLVMIRWithTool(kind, path, modName, irText string) error {
@@ -478,14 +529,14 @@ func TestLLVMIRVerifierPaths(t *testing.T) {
 	}
 
 	testedAny := false
-	for _, cand := range llvmToolCandidates("opt", "") {
+	for _, cand := range llvmToolCandidates("opt", "", "") {
 		if p, err := exec.LookPath(cand); err == nil {
 			testedAny = true
 			t.Run("opt", func(t *testing.T) { checkTool(t, "opt", p) })
 			break
 		}
 	}
-	for _, cand := range llvmToolCandidates("clang", "") {
+	for _, cand := range llvmToolCandidates("clang", "", "") {
 		if p, err := exec.LookPath(cand); err == nil {
 			testedAny = true
 			t.Run("clang_fallback", func(t *testing.T) { checkTool(t, "clang", p) })
@@ -494,5 +545,14 @@ func TestLLVMIRVerifierPaths(t *testing.T) {
 	}
 	if !testedAny {
 		t.Skip("neither opt nor clang found on PATH")
+	}
+
+	// Verify sibling/version-matching candidate list never falls back to older
+	// unrelated opt-18 when clangPath specifies LLVM 23.
+	cands := llvmToolCandidates("opt", "/opt/llvm-23/bin/clang-23", "23")
+	for _, c := range cands {
+		if strings.Contains(c, "-18") || c == "opt" {
+			t.Fatalf("llvmToolCandidates for clang-23 must not include mismatched %q: %v", c, cands)
+		}
 	}
 }

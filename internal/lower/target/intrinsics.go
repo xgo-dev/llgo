@@ -4,7 +4,73 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
+
+// TryLowerStdIntrinsicBody lowers the function body of a hardware-supported
+// stdlib math intrinsic directly to its single target-baseline LLVM intrinsic
+// instruction so indirect funcval, closure, interface, and reflect.Call
+// invocations execute the same hardware instruction as direct calls.
+func TryLowerStdIntrinsicBody(spec *target.Spec, lirFn *lir.Func, sym string, f64T lir.TypeID) bool {
+	var llvmSym string
+	wantParams := 1
+	switch sym {
+	case "math.Sqrt":
+		llvmSym = "llvm.sqrt.f64"
+	case "math.Abs":
+		llvmSym = "llvm.fabs.f64"
+	case "math.Floor":
+		if !HasBaselineRoundFP(spec) {
+			return false
+		}
+		llvmSym = "llvm.floor.f64"
+	case "math.Ceil":
+		if !HasBaselineRoundFP(spec) {
+			return false
+		}
+		llvmSym = "llvm.ceil.f64"
+	case "math.Trunc":
+		if !HasBaselineRoundFP(spec) {
+			return false
+		}
+		llvmSym = "llvm.trunc.f64"
+	case "math.Round":
+		if !IsARM64(spec) {
+			return false
+		}
+		llvmSym = "llvm.round.f64"
+	case "math.RoundToEven":
+		if !IsARM64(spec) {
+			return false
+		}
+		llvmSym = "llvm.roundeven.f64"
+	case "math.FMA":
+		if !IsARM64(spec) {
+			return false
+		}
+		llvmSym = "llvm.fma.f64"
+		wantParams = 3
+	default:
+		return false
+	}
+	if len(lirFn.Spec.Sig.Params) != wantParams || len(lirFn.Spec.Sig.Results) != 1 || lirFn.Spec.Sig.Results[0] != f64T {
+		return false
+	}
+	for _, p := range lirFn.Spec.Sig.Params {
+		if p.TypeID != f64T {
+			return false
+		}
+	}
+	b0 := lirFn.AddBlock()
+	args := make([]ssa.ValueID, wantParams)
+	for i := range wantParams {
+		args[i] = lirFn.AddValue(b0, lir.OpParam, f64T, int64(i), "")
+	}
+	res := lirFn.AddValue(b0, lir.OpLLVMIntrinsic, f64T, 0, llvmSym, args...)
+	lirFn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{res}, nil)
+	lirFn.Spec.Attr |= lir.AttrNoUnwind
+	return true
+}
 
 func (e *Emitter) intTypeForBits(bits int) (lir.TypeID, string, bool) {
 	switch bits {

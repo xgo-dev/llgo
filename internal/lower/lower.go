@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/lower/staticdata"
+	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -155,6 +156,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		fn := pkg.FuncAt(fi)
 		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
 			continue
+		}
+		if pkg.PkgPath() == "math" && fn.IsDefined() {
+			if lowered, err := pl.tryLowerMathIntrinsicFunc(fn); err != nil {
+				return nil, err
+			} else if lowered {
+				continue
+			}
 		}
 		fnIdx, meta, err := pl.lowerFunc(fn)
 		if err != nil {
@@ -691,4 +699,46 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 		return nil
 	}
 	return pruned
+}
+
+func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
+	if pl.seenFuncs[fn.Sym()] || !fn.IsDefined() || fn.Sig().IsNativeFunc() {
+		return false, nil
+	}
+	var esc ipa.EscapeSummary
+	if pl.facts != nil {
+		esc = pl.facts.Func(fn.Sym()).Escape()
+	}
+	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
+	if err != nil {
+		return false, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
+	}
+	vis := lir.VisDefault
+	if pl.opts.HideInternalSymbols && !fn.IsExported() {
+		vis = lir.VisHidden
+	}
+	spec := lir.FuncSpec{
+		Sym:     fn.Sym(),
+		Sig:     lsig.sig,
+		Linkage: lir.LinkExternal,
+		Vis:     vis,
+		Attr:    lir.AttrPreserveFP,
+	}
+	if fn.IsNoInline() {
+		spec.Attr |= lir.AttrNoInline
+	}
+	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
+	cand := pl.cgu.NewDetachedFunc(spec)
+	if !targetlower.TryLowerStdIntrinsicBody(pl.opts.Target, cand, fn.Sym(), pl.tl.f64T) {
+		return false, nil
+	}
+	if pl.opts.DebugInfo {
+		cand.DebugMeta = &lir.FuncDebugMeta{
+			Name: fn.Sym(),
+			Loc:  pl.mapLoc(fn.Loc()),
+		}
+	}
+	pl.cgu.Funcs = append(pl.cgu.Funcs, cand)
+	pl.seenFuncs[fn.Sym()] = true
+	return true, nil
 }
