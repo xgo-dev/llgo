@@ -253,6 +253,7 @@ func ehLinkInFlight(ex *llgoUnwindException) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func ehUnlinkInFlight(ex *llgoUnwindException) {
 	if ex == nil {
 		return
@@ -442,6 +443,7 @@ func ehWinCallerEstablisher() uintptr {
 //go:linkname ehEnterLpad __llgo_eh_enter_lpad
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	mp := gTLS.m
 	if mp == nil {
@@ -505,6 +507,7 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 //go:linkname ehEndCatch __llgo_eh_end_catch
 //go:nosplit
+//go:nowritebarrierrec
 func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
 	e, prevPanic, prevSlot, goexitActive, savedGoexit := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit
@@ -578,6 +581,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func ehSaveAndClear() (prevPanic, prevSlot unsafe.Pointer) {
 	if mp := gTLS.m; mp != nil {
 		prevPanic, prevSlot = mp.ehPanic, mp.ehSlot
@@ -587,6 +591,7 @@ func ehSaveAndClear() (prevPanic, prevSlot unsafe.Pointer) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) {
 	if mp := gTLS.m; mp != nil {
 		mp.ehPanic, mp.ehSlot = prevPanic, prevSlot

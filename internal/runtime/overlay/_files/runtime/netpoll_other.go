@@ -34,6 +34,7 @@ func netpollArm(pd *pollDesc, mode int) {
 func netpollBreak() {}
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollPollDispatch(delayNs int64, mp *mState, returnFirst bool) (*g, int, int) {
 	_, _ = mp, returnFirst
 	if delayNs > 0 {

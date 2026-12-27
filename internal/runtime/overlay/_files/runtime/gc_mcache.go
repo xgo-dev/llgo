@@ -190,6 +190,7 @@ func gcSpanFindFreeRun(sp *gcSpan, maxRun uint16) (uint16, uint16, bool) {
 // Zeroing is deferred outside gcHeapLock via sp.dirty.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
 	elemSize := gcClassSize(cls)
 	nelems := uint16(sp.spanBytes / elemSize)
@@ -225,6 +226,7 @@ func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	spanBytes := gcSmallSpanBytes(cls)
 	gcHeapLock.lock()
@@ -295,6 +297,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer, elemSize uintptr, run uint16) {
 	if run > 1 {
 		mp.tlab[bin][0] = unsafe.Add(baseP, elemSize)
@@ -314,6 +317,7 @@ func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer,
 // corresponding unused TLAB tail is visible, nor torn cross-span endpoints.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcCommitTLABRefill(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer, elemSize uintptr, run uint16, runBytes uintptr) {
 	if rtMultiM == 0 {
 		gcLiveBytes += uint64(runBytes)
@@ -340,6 +344,7 @@ func gcCommitTLABRefill(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Poin
 // returns the first allocated slot (or nil if sp has no free slots left).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16) unsafe.Pointer {
 	elemSize := sp.elemSize
 	inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark
@@ -405,6 +410,7 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16) unsafe
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.Pointer {
 	if canCollect {
 		gcSTWCheck()
@@ -488,6 +494,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 	bin := (cls << 1) | int(ns)
 	p, end := mp.tlab[bin][0], mp.tlab[bin][1]
@@ -502,6 +509,7 @@ func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 // triggering an in-place collection cycle or parking for STW.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&gcZeroBase)
@@ -520,6 +528,7 @@ func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	if mp == nil {
 		mp = rtCurrentM()
@@ -595,6 +604,7 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 // register-pinned gTLS.mcache in both single-M and multi-M modes.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&gcZeroBase)
@@ -619,6 +629,7 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 // --- Exact TLAB Tail Rollback & Worker Retirement Flush ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	charged := gcMProfEnabled() && (mp.tlabCharged&(uint64(1)<<uint(bin))) != 0
 	if charged {
@@ -678,70 +689,4 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	mp.tlab[bin][0] = nil
 	mp.tlab[bin][1] = nil
 	gcRollbackCounters(mp, unusedBytes, uint64(unused), directGlobal)
-}
-
-// gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB
-// tails into exact span bitmaps/counters, and detaches all per-M mcache spans.
-// Caller MUST be inside STW (or single-M).
-//
-//go:nosplit
-func gcFlushAllTLABs() {
-	gcFlushAllLocalCounters()
-	flushedAny := false
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		for bin := 0; bin < gcNumBins; bin++ {
-			gcFlushTLABBin(mp, bin, true)
-			mp.mcache[bin] = nil
-		}
-		flushedAny = true
-	}
-	if !flushedAny {
-		if mp := gTLS.m; mp != nil {
-			for bin := 0; bin < gcNumBins; bin++ {
-				gcFlushTLABBin(mp, bin, true)
-				mp.mcache[bin] = nil
-			}
-		}
-	}
-}
-
-// gcFlushAndReleaseMCache rolls back mp's unused TLAB tails, returns all
-// non-full spans in mp.mcache to gcPartialSpans so zero spans leak on worker
-// retirement or foreign-thread exit, and flushes mp's local allocation counters.
-//
-//go:nosplit
-func gcFlushAndReleaseMCache(mp *mState) {
-	if mp == nil {
-		return
-	}
-	hasAny := false
-	for bin := 0; bin < gcNumBins; bin++ {
-		if mp.tlab[bin][0] != nil || mp.mcache[bin] != nil {
-			gcFlushTLABBin(mp, bin, false)
-			if mp.mcache[bin] != nil {
-				hasAny = true
-			}
-		}
-	}
-	if hasAny {
-		gcHeapLock.lock()
-		for bin := 0; bin < gcNumBins; bin++ {
-			sp := (*gcSpan)(mp.mcache[bin])
-			if sp == nil {
-				continue
-			}
-			mp.mcache[bin] = nil
-			if sp.nalloc < sp.nelems {
-				gcPushPartialSpan(sp)
-			}
-		}
-		gcHeapLock.unlock()
-	}
-	if rtMultiM != 0 {
-		gcFlushLocalCounters(mp)
-	}
-	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
-		gcWBFlushM(mp)
-		gcWorkFlushLocal(mp)
-	}
 }

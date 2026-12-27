@@ -99,6 +99,7 @@ func gcNewSpanBloomHas(addr uintptr) bool {
 // Caller holds gcHeapLock.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
 	sp.registered = 0
 	sp.dead = 0
@@ -147,6 +148,7 @@ func gcFindNewMarkSpan(addr uintptr, cacheSlot uintptr) *gcSpan {
 // returned so the caller calls osFreePages strictly outside STW.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcMergeNewSpansSTW() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	head := (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans))
 	if head == nil {
@@ -363,6 +365,7 @@ func gcWorkPopGlobal() *gcWorkBuf {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint16) {
 	if mp != nil {
 		buf := (*gcWorkBuf)(mp.gcWorkBuf)
@@ -396,6 +399,7 @@ func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint16) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWorkFlushLocal(mp *mState) {
 	if mp == nil || mp.gcWorkBuf == nil {
 		return
@@ -430,6 +434,7 @@ func gcWorkEnsurePrealloc() {
 // marking in parallel immediately after STW1.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWorkSeedFromMarkStackSTW() {
 	var cur *gcWorkBuf
 	var seededBufs uint32
@@ -467,6 +472,7 @@ func gcWorkSeedFromMarkStackSTW() {
 // and per-M) back into the STW mark stack during STW2 and recycles the buffers.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWorkDrainAllToMarkStackSTW() {
 	for {
 		buf := gcWorkPopGlobal()
@@ -499,6 +505,7 @@ func gcWorkDrainAllToMarkStackSTW() {
 // returned as a linked list via their first pointer word for unlocked osFreePages.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWorkTrimSlabsSTW() unsafe.Pointer {
 	n := rtAtomicLoadRelaxed32(&gcWorkSlabCount)
 	if n <= gcWorkWarmSlabs {
@@ -567,4 +574,72 @@ func gcMarkScanOne(mp *mState, sp *gcSpan, slot uint16) uintptr {
 		}
 	}
 	return scanSize
+}
+
+// gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB
+// tails into exact span bitmaps/counters, and detaches all per-M mcache spans.
+// Caller MUST be inside STW (or single-M).
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcFlushAllTLABs() {
+	gcFlushAllLocalCounters()
+	flushedAny := false
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		for bin := 0; bin < gcNumBins; bin++ {
+			gcFlushTLABBin(mp, bin, true)
+			mp.mcache[bin] = nil
+		}
+		flushedAny = true
+	}
+	if !flushedAny {
+		if mp := gTLS.m; mp != nil {
+			for bin := 0; bin < gcNumBins; bin++ {
+				gcFlushTLABBin(mp, bin, true)
+				mp.mcache[bin] = nil
+			}
+		}
+	}
+}
+
+// gcFlushAndReleaseMCache rolls back mp's unused TLAB tails, returns all
+// non-full spans in mp.mcache to gcPartialSpans so zero spans leak on worker
+// retirement or foreign-thread exit, and flushes mp's local allocation counters.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcFlushAndReleaseMCache(mp *mState) {
+	if mp == nil {
+		return
+	}
+	hasAny := false
+	for bin := 0; bin < gcNumBins; bin++ {
+		if mp.tlab[bin][0] != nil || mp.mcache[bin] != nil {
+			gcFlushTLABBin(mp, bin, false)
+			if mp.mcache[bin] != nil {
+				hasAny = true
+			}
+		}
+	}
+	if hasAny {
+		gcHeapLock.lock()
+		for bin := 0; bin < gcNumBins; bin++ {
+			sp := (*gcSpan)(mp.mcache[bin])
+			if sp == nil {
+				continue
+			}
+			mp.mcache[bin] = nil
+			if sp.nalloc < sp.nelems {
+				gcPushPartialSpan(sp)
+			}
+		}
+		gcHeapLock.unlock()
+	}
+	if rtMultiM != 0 {
+		gcFlushLocalCounters(mp)
+	}
+	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcWBFlushM(mp)
+		gcWorkFlushLocal(mp)
+	}
 }

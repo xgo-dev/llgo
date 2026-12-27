@@ -60,66 +60,7 @@ func tlsPtr() unsafe.Pointer {
 }
 
 //go:nosplit
-func gcPush(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush1(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 1
-	f.nranges = 0
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush2(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 2
-	f.nranges = 0
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush3(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 3
-	f.nranges = 0
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush4(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 4
-	f.nranges = 0
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPushN(tls, frame unsafe.Pointer) {
-	gcPush(tls, frame)
-}
-
-//go:nosplit
-func gcPop(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	t.gcFrame = f.prev
-}
-
-//go:nosplit
+//go:nowritebarrierrec
 func gcWriteBarrier(dst, val unsafe.Pointer) {
 	if gcPhase != gcPhaseMark || dst == nil {
 		return
@@ -133,6 +74,7 @@ func gcWriteBarrier(dst, val unsafe.Pointer) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 	if gcPhase != gcPhaseMark || dst == nil || size == 0 {
 		return
@@ -166,6 +108,7 @@ func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func setClosureCtx(fnVal unsafe.Pointer) {
 	gTLS.closureCtx = fnVal
 }

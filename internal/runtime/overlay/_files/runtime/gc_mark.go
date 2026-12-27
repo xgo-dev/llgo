@@ -90,6 +90,7 @@ var (
 // --- Unmanaged mark worklist ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMarkReset() {
 	gcMarkBoot.prev = nil
 	gcMarkBoot.count = 0
@@ -102,6 +103,7 @@ func gcMarkReset() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMarkPush(sp *gcSpan, slot uint16) {
 	if gcMarkCur == nil {
 		gcMarkCur = &gcMarkBoot
@@ -134,6 +136,7 @@ func gcMarkPush(sp *gcSpan, slot uint16) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMarkPop() (sp *gcSpan, slot uint16, ok bool) {
 	for gcMarkCur != nil && gcMarkCur.count == 0 {
 		gcMarkCur = gcMarkCur.prev
@@ -152,6 +155,7 @@ func gcMarkPop() (sp *gcSpan, slot uint16, ok bool) {
 // --- Shading & hybrid Yuasa + Dijkstra write barriers ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcShade(ptr unsafe.Pointer) {
 	if ptr == nil {
 		return
@@ -226,6 +230,7 @@ func gcShadeRangeWords(base unsafe.Pointer, size uintptr) {
 // pointer (*slot) and the newly stored pointer (val) before performing *slot = val.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtGCWriteBarrier(slot *unsafe.Pointer, val unsafe.Pointer) {
 	if slot == nil {
 		return
@@ -252,6 +257,7 @@ func rtGCWriteBarrier(slot *unsafe.Pointer, val unsafe.Pointer) {
 // performing the copy (if src != nil).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtGCWriteBarrierRange(dst, src unsafe.Pointer, size uintptr) {
 	if dst == nil || size == 0 {
 		return
@@ -707,6 +713,7 @@ func gcRescanOverflow() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcDrainMarkStack() {
 	for {
 		for {

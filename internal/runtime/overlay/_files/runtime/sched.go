@@ -371,58 +371,9 @@ func rtFastrandn(n uint32) uint32 {
 	return uint32((uint64(rtFastrand()) * uint64(n)) >> 32)
 }
 
+//go:noinline
 //go:nosplit
-func gcPush(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush1(tls, frame unsafe.Pointer) {
-	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
-	f.nslots, f.nranges, f.prev = 1, 0, t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush2(tls, frame unsafe.Pointer) {
-	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
-	f.nslots, f.nranges, f.prev = 2, 0, t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush3(tls, frame unsafe.Pointer) {
-	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
-	f.nslots, f.nranges, f.prev = 3, 0, t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPush4(tls, frame unsafe.Pointer) {
-	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
-	f.nslots, f.nranges, f.prev = 4, 0, t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPushN(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.prev = t.gcFrame
-	t.gcFrame = f
-}
-
-//go:nosplit
-func gcPop(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	t.gcFrame = f.prev
-}
-
-//go:nosplit
+//go:nowritebarrierrec
 func gcWriteBarrier(dst, val unsafe.Pointer) {
 	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil {
 		return
@@ -440,7 +391,9 @@ func gcWriteBarrier(dst, val unsafe.Pointer) {
 	}
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil || size == 0 {
 		return
@@ -463,6 +416,7 @@ func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func setClosureCtx(fnVal unsafe.Pointer) {
 	gTLS.closureCtx = fnVal
 }
@@ -473,6 +427,7 @@ func getClosureCtx() unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func entersyscall() {
 	mp := gTLS.m
 	if mp == nil {
@@ -492,6 +447,7 @@ func entersyscall() {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func exitsyscall() {
 	mp := gTLS.m
 	if mp == nil {

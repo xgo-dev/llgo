@@ -367,8 +367,9 @@ const (
 	PolicySkipCrossInl  // runtime
 	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
 	PolicyNonBlocking
-	PolicyLinkOnce // Deduplicated generic/cross-package instantiation (LinkOnceODR)
-	PolicyWeak     // Weak symbol linkage (//llgointernal:weak)
+	PolicyLinkOnce       // Deduplicated generic/cross-package instantiation (LinkOnceODR)
+	PolicyWeak           // Weak symbol linkage (//llgointernal:weak)
+	PolicyNoWriteBarrier // //go:nowritebarrier or //go:nowritebarrierrec (suppresses compiler write barriers)
 )
 
 // IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so

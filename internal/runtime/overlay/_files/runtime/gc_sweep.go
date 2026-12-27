@@ -106,6 +106,7 @@ func gcMaybeTrigger(allocBytes uintptr) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcQueueDeadSpan(sp *gcSpan) {
 	sp.dead = 1
 	sp.poolNext = gcDeadSpans
@@ -114,6 +115,7 @@ func gcQueueDeadSpan(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcReleaseSmallSpan(sp *gcSpan) {
 	rtAtomicStore32(&sp.active, 0)
 	sp.nalloc = 0
@@ -149,6 +151,7 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcDrainIdleSpanList(head **gcSpan) {
 	for *head != nil {
 		sp := *head
@@ -163,6 +166,7 @@ func gcDrainIdleSpanList(head **gcSpan) {
 // strictly OUTSIDE gcHeapLock and OUTSIDE STW.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcDetachDeadSpansLocked() *gcSpan {
 	deadList := gcDeadSpans
 	if deadList == nil {
@@ -189,6 +193,7 @@ func gcDetachDeadSpansLocked() *gcSpan {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcFreeDetachedSpansUnlocked(deadList *gcSpan) {
 	if deadList == nil {
 		return
@@ -215,6 +220,7 @@ func gcFreeDetachedSpansUnlocked(deadList *gcSpan) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 	if scavList == nil {
 		return
@@ -248,6 +254,7 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 // Caller holds gcHeapLock or STW.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcDrainNativeIdleSpans() {
 	gcDrainIdleSpanList(&gcIdleSmall16K)
 	gcIdleSmall16KCount = 0
@@ -279,6 +286,7 @@ func gcScavengeAllIdleUnlocked() {
 // zero stack variables escape inside //go:nosplit gcSweepAll.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint32, uint64, uint64, *gcSpan, uint32) {
 	var keepHead, keepTail *gcSpan
 	var kept uint32
@@ -338,6 +346,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 // for unlocked OS memory reclamation after gcStartTheWorld.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcSweepAll() (*gcSpan, *gcSpan) {
 	gcFlushAllTLABs()
 	for c := 0; c < gcNumSizeClasses; c++ {
@@ -494,6 +503,7 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 // already held by the caller.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtGCBeginMarkLocked() {
 	rtSysmonQuiesceForGC()
 	gcFlushAllTLABs()
@@ -528,6 +538,7 @@ func rtGCEndMarkAndSweep() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
 		return
@@ -562,6 +573,7 @@ var (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcCollectImpl(fromExplicit bool) {
 	if mp := gTLS.m; mp != nil && mp.locks > 0 {
 		return
@@ -719,8 +731,7 @@ func gcCollectImpl(fromExplicit bool) {
 	self.activePanic = nil
 	rtAtomicStore32(&gcInProgress, 0)
 
-	// Return dead spans, overflow mark chunks, oversized allG buffers, and
-	// scavenged idle spans to the OS strictly OUTSIDE STW and gcHeapLock.
+	// Return dead spans, mark chunks, allG buffers, and scavenged spans outside STW.
 	gcMarkFreeDetachedChunks(extraMarks)
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
@@ -729,9 +740,7 @@ func gcCollectImpl(fromExplicit bool) {
 }
 
 //go:nosplit
-func gcCollect() {
-	gcCollectImpl(false)
-}
+func gcCollect() { gcCollectImpl(false) }
 
 //go:nosplit
 func rtRunGC() {

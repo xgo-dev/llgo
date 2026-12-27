@@ -4,9 +4,8 @@ package runtime
 
 import "unsafe"
 
-// Dynamic M <-> P decoupling, unmanaged extra-M slab allocation, O(1) bitmask
-// idle-P acquisition, syscall P reacquisition (with P-waiter anti-livelock),
-// GOMAXPROCS shrink draining, and LockOSThread synchronous M-parking.
+// Dynamic M <-> P decoupling, extra-M slabs, bitmask idle-P acquisition,
+// syscall P reacquisition, GOMAXPROCS shrink draining, and LockOSThread parking.
 
 var (
 	gcWorkerMLock     rtMutex
@@ -215,6 +214,7 @@ func rtAcquireIdleP(prefer *pState) *pState {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtAttachP(mp *mState, pp *pState) {
 	mp.oldP = unsafe.Pointer(pp)
 	rtAtomicStorePtr(&pp.m, unsafe.Pointer(mp))
@@ -227,6 +227,7 @@ func rtAttachP(mp *mState, pp *pState) {
 // remains (calling rtWakeP directly when wakeOnWork is true).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bool {
 	if pp == nil {
 		return false
@@ -335,11 +336,10 @@ func rtTryClaimPYieldTicket() bool {
 	}
 }
 
-// rtTryYieldPForWaiter yields mp's P when a P waiter has posted a yield ticket,
-// letting at most one P-holding M yield per waiter and waiting briefly in
-// mCStateIdle for the waiter to claim the released P.
+// rtTryYieldPForWaiter yields mp's P when a P waiter posted a yield ticket.
 //
 //go:nosplit
+//go:nowritebarrier
 func rtTryYieldPForWaiter(mp *mState) bool {
 	if rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0 || !rtTryClaimPYieldTicket() {
 		return false
@@ -414,6 +414,7 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func rtReacquirePFromSyscall(mp *mState) {
 	if mp == nil {
 		return
@@ -462,12 +463,12 @@ func rtReacquirePFromSyscall(mp *mState) {
 	}
 }
 
-// rtAcquirePForForeignPin acquires an exclusive valid P in [0, GOMAXPROCS) for
-// an attached foreign C thread (mp.id < 0, mp.p == nil) during rtSyncProcPinSlow,
-// cooperating with STW GC and P yield tickets if all Ps are busy.
+// rtAcquirePForForeignPin acquires an exclusive valid P (< GOMAXPROCS) for
+// an attached foreign C thread (mp.id < 0, mp.p == nil) during rtSyncProcPinSlow.
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtAcquirePForForeignPin(mp *mState) *pState {
 	if mp == nil || rtMultiM == 0 {
 		return nil
@@ -498,6 +499,7 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 // before returning to Go code.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtEnsurePForGo(mp *mState) {
 	if mp == nil || mp.id < 0 || rtMultiM == 0 {
 		return
@@ -593,11 +595,11 @@ func rtAllocWorkerM() *mState {
 
 // --- LockOSThread Synchronous M-Parking (Zero G Migration) ---
 
-// rtLockedMParkWaitFlag parks a LockOSThread-pinned goroutine directly on its
-// owning OS thread while releasing P so other goroutines keep making progress.
+// rtLockedMParkWaitFlag parks a LockOSThread-pinned goroutine on its OS thread.
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	if rtAtomicLoad32(done) != 0 {
 		return
@@ -607,10 +609,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
 
-	// Reserve spawn budget (rtLockedMs) and main's all-idle wake target BEFORE
-	// releasing P so rtWakeP -> rtSpawnWorkerMIfAllowed sees rtLockedMs > 0
-	// even under GOMAXPROCS == 1, without counting an already-woken worker in
-	// rtLockedWorkerMs before the done/seq Dekker check inside the wait loop.
+	// Reserve spawn budget and main wake target before releasing P.
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
@@ -669,11 +668,11 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	mp.mainWaitRoot = prevRoot
 }
 
-// rtLockedMParkPoll releases mp's P and parks a direct-parked goroutine on
-// gp.mParkFutex until readiness, trace data, or a deadline wakes gp.
+// rtLockedMParkPoll releases mp's P and parks a direct-parked G on gp.mParkFutex.
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
@@ -716,11 +715,11 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	mp.activePanic = nil
 }
 
-// rtLockedMYield releases mp's P for Gosched() without migrating a locked G
-// onto another OS thread, then reacquires a P before resuming on mp.
+// rtLockedMYield releases mp's P for Gosched() without migrating a locked G.
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtLockedMYield(mp *mState) {
 	if mp == nil || rtMultiM == 0 {
 		osYield()

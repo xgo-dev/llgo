@@ -255,7 +255,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Stage 6.4d: Attach Stage 6 alwaysinline runtime GC/TLS hooks before
 	// finalizing and freezing the package CGU (lir.ShardCGU replicates them on
 	// demand into each referencing shard without mutating frozen CGUs).
-	if opts.InlineRuntimeHooks && pkg.PkgPath() != "runtime" {
+	// For package runtime itself, defined symbols (tlsPtr, gcPush*, etc.) are
+	// untouched while runtime.gcWriteBarrier* calls still receive the inline
+	// gcPhase == 1 fast-path guard.
+	if opts.InlineRuntimeHooks {
 		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}

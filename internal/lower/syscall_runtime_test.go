@@ -175,20 +175,21 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		}
 	})
 
-	// 3. Verify //go:nosplit functions in package runtime emit ZERO recursive
-	// runtime.gcWriteBarrier, runtime.gcPush*, runtime.tlsPtr, or runtime.checkNil calls,
-	// whereas ordinary (non-nosplit) runtime functions still emit write barriers and checks.
-	t.Run("runtime_nosplit_suppresses_recursive_hooks", func(t *testing.T) {
+	// 3. Verify //go:nosplit in package runtime suppresses recursive stack/check
+	// hooks (tlsPtr, checkNil, gcPush*) while STILL emitting gcWriteBarrier so
+	// concurrent GC marking observes runtime heap mutations (sudog, select,
+	// timers), whereas //go:nowritebarrier* suppresses gcWriteBarrier too.
+	t.Run("runtime_nosplit_and_nowritebarrier_hook_separation", func(t *testing.T) {
 		pkg := goir.NewPackage("runtime", 8, 8)
 		i64T := pkg.AddBasicType(goir.TypeInt64)
 		ptrI64 := pkg.AddPointerType(i64T)
 		ptrToPtr := pkg.AddPointerType(ptrI64)
 		sig := pkg.AddFuncType([]goir.TypeID{ptrToPtr, ptrI64}, nil, directive.CallConvGo, false)
 
-		buildStore := func(name string, nosplit bool) {
+		buildStore := func(name string, pol goir.FuncPolicy) {
 			fb := pkg.NewFuncBuilder(name, sig)
-			if nosplit {
-				fb.SetPolicy(goir.PolicyNoSplit)
+			if pol != 0 {
+				fb.SetPolicy(pol)
 			}
 			b0 := fb.NewBlock()
 			mem := fb.InitMem()
@@ -199,8 +200,9 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 			b0.Set(goir.Ret())
 			pkg.AddFunc(fb)
 		}
-		buildStore("runtime.nosplitStore", true)
-		buildStore("runtime.normalStore", false)
+		buildStore("runtime.nosplitStore", goir.PolicyNoSplit)
+		buildStore("runtime.noWBStore", goir.PolicyNoSplit|goir.PolicyNoWriteBarrier)
+		buildStore("runtime.normalStore", 0)
 
 		if err := pkg.Verify(); err != nil {
 			t.Fatalf("goir verify: %v", err)
@@ -222,13 +224,29 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		if noSplitFn == nil {
 			t.Fatal("missing runtime.nosplitStore in LIR")
 		}
-		for _, sym := range []string{"runtime.gcWriteBarrier", "runtime.tlsPtr", "runtime.checkNil"} {
+		for _, sym := range []string{"runtime.tlsPtr", "runtime.checkNil"} {
 			if n := countCallSym(noSplitFn, sym); n != 0 {
 				t.Fatalf("runtime //go:nosplit function emitted %d recursive %q calls, want 0", n, sym)
 			}
 		}
 		if n := countCallPrefix(noSplitFn, "runtime.gcPush"); n != 0 {
 			t.Fatalf("runtime //go:nosplit function emitted %d runtime.gcPush* calls, want 0", n)
+		}
+		if n := countCallSym(noSplitFn, "runtime.gcWriteBarrier"); n != 1 {
+			t.Fatalf("runtime //go:nosplit function without //go:nowritebarrier emitted %d runtime.gcWriteBarrier calls, want 1", n)
+		}
+
+		noWBFn := cgu.Func("runtime.noWBStore")
+		if noWBFn == nil {
+			t.Fatal("missing runtime.noWBStore in LIR")
+		}
+		for _, sym := range []string{"runtime.gcWriteBarrier", "runtime.tlsPtr", "runtime.checkNil"} {
+			if n := countCallSym(noWBFn, sym); n != 0 {
+				t.Fatalf("runtime //go:nowritebarrier function emitted %d recursive %q calls, want 0", n, sym)
+			}
+		}
+		if n := countCallPrefix(noWBFn, "runtime.gcPush"); n != 0 {
+			t.Fatalf("runtime //go:nowritebarrier function emitted %d runtime.gcPush* calls, want 0", n)
 		}
 
 		normalFn := cgu.Func("runtime.normalStore")

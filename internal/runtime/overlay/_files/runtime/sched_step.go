@@ -10,6 +10,7 @@ import "unsafe"
 // --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtResumeCodePtr(fn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32) uintptr {
 	mp := rtCurrentM()
 	mp.scratchResumeFn = fn
@@ -110,6 +111,7 @@ func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtStepGRunInitial(gp *g) {
 	defer ehCatchGoexit()
 	fn := gp.fn
@@ -134,6 +136,7 @@ func rtStepGRunInitial(gp *g) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 	mp.scratchResumeStatus = coroDone
 	defer ehCatchStepResume()
@@ -199,6 +202,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 // goready(gp) while gp was unwinding (gParkWoken), gp is re-enqueued right away.
 //
 //go:nosplit
+//go:nowritebarrier
 func rtCommitParkedG(mp *mState, gp *g) {
 	if rtSchedStatsOn {
 		rtSchedStatIncSuspend()
@@ -265,6 +269,7 @@ func rtCommitParkedG(mp *mState, gp *g) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 	ex := mp.pendingUnwindEx
 	mp.pendingUnwindEx = nil
@@ -304,6 +309,7 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Pointer, isRoot bool) {
 	rtClearRetBuf(mp)
 	if isRoot {
@@ -340,6 +346,7 @@ func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Point
 // enforcing zero-gap GC root handoff and Holder-Unlinks-Before-Free.
 //
 //go:nosplit
+//go:nowritebarrier
 func rtStepG(gp *g) {
 	if gp == nil {
 		return

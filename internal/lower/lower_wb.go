@@ -143,7 +143,7 @@ func (fl *funcLowerer) emitSelectField(src ssa.ValueID, physFieldIdx int64, want
 func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
 	needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() &&
 		!fl.noWBSet[dstPtr] && !fl.stackAllocSet[dstPtr] &&
-		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
+		!fl.goFn.IsNoWriteBarrier()
 	if isLargeAggregate(valT) {
 		if !needWB {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")

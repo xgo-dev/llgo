@@ -59,6 +59,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		if fn.NumBlocks() == 0 {
 			continue
 		}
+		if fn.Spec.Sym == "runtime.gcWriteBarrier" || fn.Spec.Sym == "runtime.gcWriteBarrierRange" ||
+			fn.Spec.Sym == "__llgo.inline.gcWriteBarrier" || fn.Spec.Sym == "__llgo.inline.gcWriteBarrierRange" {
+			continue
+		}
 		invoked := make(map[ssa.ValueID]bool)
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
@@ -72,7 +76,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			b := fn.Block(bid)
 			for vi := range b.NumValues() {
 				v := fn.Value(b.ValueID(vi))
-				if v.Op != lir.OpCall || invoked[v.ID] || defined[v.AuxSym] {
+				if v.Op != lir.OpCall || invoked[v.ID] {
 					continue
 				}
 				if !isInlineableRuntimeHookCall(v, wordSize) {
@@ -83,6 +87,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 						wbCalls = append(wbCalls, v)
 						wantHooks[v.AuxSym] = true
 					}
+					continue
+				}
+				if defined[v.AuxSym] {
 					continue
 				}
 				wantHooks[v.AuxSym] = true
