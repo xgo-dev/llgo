@@ -147,17 +147,23 @@ func rtSpinPause(n int) {
 	}
 }
 
-// rtMultiM is 0 while the process executes on a single OS thread (zero-lock
-// single-M fast path, including pure-Go GOMAXPROCS=1 workloads) and
-// transitions monotonically to 1 strictly outside all runtime locks before
-// spawning the first worker OS thread or attaching a foreign OS thread. When
-// the lock-free sysmon background thread is active at rtMultiM == 0, M0
-// publishes rtNumG and per-M preemption counters with atomic stores so
-// sysmon's atomic loads remain race-free without enabling runtime locks.
+// rtMultiM is 0 while the process executes on a single OS thread (skipping
+// multi-M scheduler handoffs and worker wakeups on pure-Go GOMAXPROCS=1
+// workloads) and transitions monotonically to 1 strictly outside all runtime
+// locks before spawning the first worker OS thread or attaching a foreign OS
+// thread. When the lock-free sysmon background thread is active at
+// rtMultiM == 0, M0 publishes rtNumG and per-M preemption counters with atomic
+// stores so sysmon's atomic loads remain race-free while rtMutex remains
+// unconditionally atomic.
 var rtMultiM uint32
 
 // rtMutex is a compact 3-state futex mutex (0=unlocked, 1=locked uncontended,
-// 2=locked contended) with a zero-overhead bypass when rtMultiM == 0.
+// 2=locked contended). Always updates state atomically and tracks mp.locks
+// symmetrically (never bypassing on rtMultiM == 0) so an asynchronous
+// gcExtEnableMultiM transition from a foreign C thread can never race an
+// in-flight critical section, unlock another thread's mutex, or underflow
+// gMainM.locks. Bare-metal builds with build tags `llgo && embedded &&
+// sched_none` select atomic_baremetal.go instead.
 //
 // STW, GC-root, and lock-hierarchy contract:
 //   - Callers MUST NOT trigger STW GC, park for STW, or perform blocking C /
@@ -176,10 +182,13 @@ type rtMutex struct {
 
 //go:nosplit
 func (mu *rtMutex) lock() {
-	if rtMultiM == 0 {
-		return
+	var mp *mState
+	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		mp = &gMainM
+	} else {
+		mp = gTLS.m
 	}
-	if mp := gTLS.m; mp != nil {
+	if mp != nil {
 		mp.locks++
 	}
 	if rtAtomicCas32(&mu.state, 0, 1) {
@@ -207,13 +216,16 @@ func (mu *rtMutex) lockSlow() {
 
 //go:nosplit
 func (mu *rtMutex) unlock() {
-	if rtMultiM == 0 {
-		return
-	}
 	if rtAtomicXchg32(&mu.state, 0) == 2 {
 		osFutexWake(&mu.state, 1)
 	}
-	if mp := gTLS.m; mp != nil {
+	var mp *mState
+	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		mp = &gMainM
+	} else {
+		mp = gTLS.m
+	}
+	if mp != nil {
 		mp.locks--
 	}
 }

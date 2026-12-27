@@ -451,6 +451,7 @@ import (
 
 var sharedCounter int64
 var sink int64
+var workerAcc int64
 var workerReady atomic.Int32
 var stop atomic.Int32
 
@@ -459,6 +460,14 @@ func writeShared(v int64) { sharedCounter = v }
 
 //go:noinline
 func readInto(dst *int64) { *dst += sharedCounter }
+
+//go:noinline
+func spinWork(x int64) int64 {
+	for i := 0; i < 10000; i++ {
+		x = x*6364136223846793005 + 1442695040888963407
+	}
+	return x
+}
 
 func main() {
 	runtime.GOMAXPROCS(2)
@@ -471,25 +480,32 @@ func main() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		workerReady.Store(1)
+		acc := int64(1)
 		for i := int64(1); ; i++ {
 			writeShared(i)
+			acc = spinWork(acc)
 			if stop.Load() != 0 {
 				break
 			}
 		}
+		workerAcc = acc
 	}()
 	// Lock both main and the worker goroutine to distinct OS threads (M0 vs M1)
 	// so even if cooperative loop preemption suspends the spin loop, M0 cannot
 	// run the worker goroutine and TSan always sees concurrent cross-thread
-	// accesses to sharedCounter.
+	// accesses to sharedCounter. Throttle the wait and writer spin loops with
+	// pure-register ALU work (zero memory events) so TSan v3 does not overflow
+	// its per-thread epoch counter and flush shadow memory before main reads.
+	acc := int64(1)
 	for workerReady.Load() == 0 {
+		acc = spinWork(acc)
 	}
 	for i := int64(0); i < 10000; i++ {
 		readInto(&sink)
 	}
 	stop.Store(1)
 	wg.Wait()
-	println("DONE", sharedCounter, sink)
+	println("DONE", sharedCounter, sink, acc^workerAcc)
 }
 `)
 		binPath, _ := llgoBuild(t, buildOpts{

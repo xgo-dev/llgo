@@ -99,7 +99,7 @@ func gcBeforeFork() {
 	}
 	if mp != nil {
 		mp.forkDepth++
-		if mp.forkDepth == 1 && rtAtomicLoadSeq32(&rtMultiM) != 0 {
+		if mp.forkDepth == 1 {
 			gcHeapLock.lock()
 			mp.forkHeapLocked = 1
 		}

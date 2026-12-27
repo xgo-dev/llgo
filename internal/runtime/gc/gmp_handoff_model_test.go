@@ -739,4 +739,5 @@ func TestFormalModel_GMPSyscallHandoffAndSysmon(t *testing.T) {
 		})
 	}
 	t.Run("MainM_ChildBlockingC_NoMainGTrap", runGMPMainMChildBlockingCModel)
+	t.Run("ReacquireP_STW_SysmonRetake_NoLivelock", runGMPReacquireSTWRetakeModel)
 }
