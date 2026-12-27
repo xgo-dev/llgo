@@ -336,11 +336,9 @@ bb26:
 define hidden i64 @"main.ShowcaseGenerics"({ ptr, i64, i64 } %arg0) {
 bb0:
   %v0 = alloca [8 x i8], align 8
-  %v1 = alloca [24 x i8], align 8
-  %v2 = call ptr @"runtime.tlsPtr"() nounwind
-  %v3 = getelementptr i8, ptr %v1, i64 16
-  store ptr null, ptr %v3, align 8
-  call void @"runtime.gcPush1"(ptr %v2, ptr %v1) nounwind
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [8 x i8], align 8
+  %v3 = alloca [24 x i8], align 8
   %v4 = extractvalue { ptr, i64, i64 } %arg0, 1
   %v5 = extractvalue { ptr, i64, i64 } %arg0, 0
   br label %bb1
@@ -348,109 +346,80 @@ bb1:
   %v6 = phi i64 [ 0, %bb0 ], [ %v7, %bb11 ]
   %v8 = phi i64 [ 0, %bb0 ], [ %v9, %bb11 ]
   %v10 = icmp slt i64 %v8, %v4
-  br i1 %v10, label %bb3, label %bb2
+  br i1 %v10, label %bb2, label %bb10
 bb2:
-  %v11 = getelementptr i8, ptr %v1, i64 16
-  store ptr null, ptr %v11, align 8
-  %v12 = call ptr @"runtime.gcAllocNoScan"(i64 8) nounwind
-  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v0, i8 0, i64 8, i1 false)
-  %v13 = getelementptr inbounds i8, ptr %v0, i64 0
-  store i64 %v6, ptr %v13, align 8
-  %v14 = load { i64 }, ptr %v0, align 8
-  store { i64 } %v14, ptr %v12, align 8
-  %v15 = getelementptr i8, ptr %v1, i64 16
-  store ptr %v12, ptr %v15, align 8
-  %v16 = call ptr @"runtime.makeClosure"(ptr @"main.makeGenAdder[int64]$func1", i64 16) nounwind
-  %v17 = getelementptr i8, ptr %v16, i64 8
-  call void @"__llgo.inline.gcWriteBarrier"(ptr %v17, ptr %v12) nounwind
-  store ptr %v12, ptr %v17, align 8
-  %v18 = getelementptr i8, ptr %v1, i64 16
-  store ptr %v16, ptr %v18, align 8
-  %v19 = call ptr @"runtime.gcAllocNoScan"(i64 8) nounwind
-  call void @"runtime.setClosureCtx"(ptr %v16) nounwind
-  %v20 = load ptr, ptr %v16, align 8
-  %v21 = getelementptr i8, ptr %v1, i64 16
-  store ptr %v19, ptr %v21, align 8
-  %v22 = call i64 (i64) %v20(i64 7)
-  %v23 = getelementptr inbounds i8, ptr %v2, i64 8
-  %v24 = load ptr, ptr %v23, align 8
-  %v25 = icmp ne ptr %v24, null
-  %v26 = call i1 @"llvm.expect.i1"(i1 %v25, i1 false)
-  br i1 %v26, label %bb12, label %bb16
+  %v11 = load atomic i32, ptr @"runtime.rtPreemptFlag" monotonic, align 4
+  %v12 = icmp ne i32 %v11, 0
+  %v13 = call i1 @"llvm.expect.i1"(i1 %v12, i1 false)
+  br i1 %v13, label %bb3, label %bb4
 bb3:
-  %v27 = load atomic i32, ptr @"runtime.rtPreemptFlag" monotonic, align 4
-  %v28 = icmp ne i32 %v27, 0
-  %v29 = call i1 @"llvm.expect.i1"(i1 %v28, i1 false)
-  br i1 %v29, label %bb4, label %bb5
-bb4:
-  %v30 = extractvalue { ptr, i64, i64 } %arg0, 0
-  %v31 = getelementptr i8, ptr %v1, i64 16
-  store ptr %v30, ptr %v31, align 8
+  %v14 = call ptr @"runtime.tlsPtr"() nounwind
+  %v15 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v15, align 8
+  call void @"runtime.gcPush1"(ptr %v14, ptr %v3) nounwind
+  %v16 = extractvalue { ptr, i64, i64 } %arg0, 0
+  %v17 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v16, ptr %v17, align 8
   call void @"runtime.preemptPoll"() nounwind
-  br label %bb5
+  call void @"runtime.gcPop"(ptr %v14, ptr %v3) nounwind
+  br label %bb4
+bb4:
+  %v18 = sub i64 %v4, 1
+  %v19 = icmp sle i64 %v8, 9223372036854771712
+  br i1 %v19, label %bb5, label %bb6
 bb5:
-  %v32 = sub i64 %v4, 1
-  %v33 = icmp sle i64 %v8, 9223372036854771712
-  br i1 %v33, label %bb6, label %bb7
+  %v20 = add i64 %v8, 4095
+  br label %bb6
 bb6:
-  %v34 = add i64 %v8, 4095
-  br label %bb7
+  %v21 = phi i64 [ 9223372036854775807, %bb4 ], [ %v20, %bb5 ]
+  %v22 = icmp slt i64 %v21, %v18
+  br i1 %v22, label %bb7, label %bb8
 bb7:
-  %v35 = phi i64 [ 9223372036854775807, %bb5 ], [ %v34, %bb6 ]
-  %v36 = icmp slt i64 %v35, %v32
-  br i1 %v36, label %bb8, label %bb9
+  br label %bb8
 bb8:
+  %v23 = phi i64 [ %v18, %bb6 ], [ %v21, %bb7 ]
   br label %bb9
 bb9:
-  %v37 = phi i64 [ %v32, %bb7 ], [ %v35, %bb8 ]
-  br label %bb10
-bb10:
-  %v38 = phi i64 [ %v6, %bb9 ], [ %v7, %bb11 ]
-  %v39 = phi i64 [ %v8, %bb9 ], [ %v9, %bb11 ]
+  %v24 = phi i64 [ %v6, %bb8 ], [ %v7, %bb11 ]
+  %v25 = phi i64 [ %v8, %bb8 ], [ %v9, %bb11 ]
   br label %bb11
+bb10:
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v1, i8 0, i64 8, i1 false)
+  %v26 = getelementptr inbounds i8, ptr %v1, i64 0
+  store i64 %v6, ptr %v26, align 8
+  %v27 = load { i64 }, ptr %v1, align 8
+  store { i64 } %v27, ptr %v0, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v2, i8 0, i64 8, i1 false)
+  %v28 = getelementptr inbounds i8, ptr %v0, i64 0
+  %v29 = load i64, ptr %v28, align 8
+  %v30 = add i64 %v29, 7
+  store i64 %v30, ptr %v28, align 8
+  %v31 = load { i64 }, ptr %v0, align 8
+  %v32 = extractvalue { i64 } %v31, 0
+  %v33 = getelementptr inbounds i8, ptr %v2, i64 0
+  store i64 %v32, ptr %v33, align 8
+  %v34 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.main.genGetter_int64_.<hash>.ptr.<hash>", 0
+  %v35 = insertvalue { ptr, ptr } %v34, ptr %v2, 1
+  %v36 = extractvalue { ptr, ptr } %v35, 1
+  %v37 = icmp eq ptr %v36, null
+  %v38 = call i1 @"llvm.expect.i1"(i1 %v37, i1 false)
+  br i1 %v38, label %bb12, label %bb13
 bb11:
-  %v40 = getelementptr inbounds i64, ptr %v5, i64 %v39
-  %v41 = load i64, ptr %v40, align 8
-  %v7 = add i64 %v38, %v41
-  %v9 = add i64 %v39, 1
-  %v42 = icmp slt i64 %v39, %v37
-  br i1 %v42, label %bb10, label %bb1
+  %v39 = getelementptr inbounds i64, ptr %v5, i64 %v25
+  %v40 = load i64, ptr %v39, align 8
+  %v7 = add i64 %v24, %v40
+  %v9 = add i64 %v25, 1
+  %v41 = icmp slt i64 %v25, %v23
+  br i1 %v41, label %bb9, label %bb1
 bb12:
-  %v43 = call ptr @"runtime.coroAllocFrame"(i64 32) nounwind
-  %v44 = getelementptr inbounds i8, ptr %v43, i64 0
-  store ptr %v24, ptr %v44, align 8
-  %v45 = ptrtoint ptr @"main.ShowcaseGenerics$resume" to i64
-  %v46 = getelementptr inbounds i8, ptr %v43, i64 8
-  store i64 %v45, ptr %v46, align 8
-  %v47 = getelementptr inbounds i8, ptr %v43, i64 16
-  store i32 1, ptr %v47, align 4
-  %v48 = getelementptr inbounds i8, ptr %v43, i64 20
-  store i32 524293, ptr %v48, align 4
-  %v49 = getelementptr inbounds i8, ptr %v43, i64 24
-  store ptr %v19, ptr %v49, align 8
-  store ptr %v43, ptr %v23, align 8
-  call void @"runtime.gcPop"(ptr %v2, ptr %v1) nounwind
-  ret i64 undef
-bb13:
-  %v50 = getelementptr inbounds i8, ptr %v19, i64 0
-  store i64 %v22, ptr %v50, align 8
-  %v51 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.main.genGetter_int64_.<hash>.ptr.<hash>", 0
-  %v52 = insertvalue { ptr, ptr } %v51, ptr %v19, 1
-  %v53 = extractvalue { ptr, ptr } %v52, 1
-  %v54 = icmp eq ptr %v53, null
-  %v55 = call i1 @"llvm.expect.i1"(i1 %v54, i1 false)
-  br i1 %v55, label %bb14, label %bb15
-bb14:
   call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.genBox_int64_.<hash>", ptr @"main.$str.0", i64 3) cold
   unreachable
-bb15:
-  %v56 = load { i64 }, ptr %v53, align 8
-  %v57 = extractvalue { i64 } %v56, 0
-  ret i64 %v57
-bb16:
-  call void @"runtime.gcPop"(ptr %v2, ptr %v1) nounwind
-  br label %bb13
+bb13:
+  %v42 = load { i64 }, ptr %v36, align 8
+  %v43 = extractvalue { i64 } %v42, 0
+  ret i64 %v43
 }
 
 define hidden i64 @"main.ShowcaseRangeIter"({ ptr, i64 } %arg0) {
@@ -1200,28 +1169,28 @@ bb0:
   %v3 = alloca [24 x i8], align 8
   %v4 = alloca [24 x i8], align 8
   %v5 = alloca [2 x i8], align 2
-  %v6 = alloca [176 x i8], align 8
+  %v6 = alloca [184 x i8], align 8
   call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 24, i1 false)
   call void @"llvm.memset.p0.i64"(ptr align 1 %v3, i8 0, i64 24, i1 false)
   call void @"llvm.memset.p0.i64"(ptr align 1 %v4, i8 0, i64 24, i1 false)
   %v7 = call ptr @"runtime.tlsPtr"() nounwind
   %v8 = getelementptr i8, ptr %v6, i64 16
-  call void @"llvm.memset.p0.i64"(ptr align 8 %v8, i8 0, i64 112, i1 false)
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v8, i8 0, i64 120, i1 false)
   %v9 = getelementptr i8, ptr %v6, i64 8
-  store i32 14, ptr %v9, align 4
+  store i32 15, ptr %v9, align 4
   %v10 = getelementptr i8, ptr %v6, i64 12
   store i32 3, ptr %v10, align 4
-  %v11 = getelementptr i8, ptr %v6, i64 128
+  %v11 = getelementptr i8, ptr %v6, i64 136
   store ptr null, ptr %v11, align 8
-  %v12 = getelementptr i8, ptr %v6, i64 136
+  %v12 = getelementptr i8, ptr %v6, i64 144
   store ptr @"rtti.type.main.jsonItem.<hash>", ptr %v12, align 8
-  %v13 = getelementptr i8, ptr %v6, i64 144
+  %v13 = getelementptr i8, ptr %v6, i64 152
   store ptr null, ptr %v13, align 8
-  %v14 = getelementptr i8, ptr %v6, i64 152
+  %v14 = getelementptr i8, ptr %v6, i64 160
   store ptr @"rtti.type.main.jsonItem.<hash>", ptr %v14, align 8
-  %v15 = getelementptr i8, ptr %v6, i64 160
+  %v15 = getelementptr i8, ptr %v6, i64 168
   store ptr null, ptr %v15, align 8
-  %v16 = getelementptr i8, ptr %v6, i64 168
+  %v16 = getelementptr i8, ptr %v6, i64 176
   store ptr @"rtti.type.main.jsonItem.<hash>", ptr %v16, align 8
   call void @"runtime.gcPushN"(ptr %v7, ptr %v6) nounwind
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
@@ -1249,910 +1218,653 @@ bb0:
   %v31 = insertvalue { ptr, ptr } %v30, ptr @"math.Sqrt$fval", 1
   %v32 = extractvalue { ptr, ptr } %v31, 0
   %v33 = icmp eq ptr %v32, null
+  %v34 = extractvalue { ptr, i64, i64 } %arg4, 0
   br i1 %v33, label %bb2, label %bb1
 bb1:
-  %v34 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v31)
+  %v35 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v31)
   br label %bb3
 bb2:
   br label %bb3
 bb3:
-  %v35 = phi { ptr, ptr, i64 } [ %v34, %bb1 ], [ zeroinitializer, %bb2 ]
-  %v36 = extractvalue { ptr, ptr } %v27, 1
-  %v37 = getelementptr i8, ptr %v6, i64 40
-  store ptr %v36, ptr %v37, align 8
-  %v38 = extractvalue { ptr, ptr } %v29, 1
-  %v39 = getelementptr i8, ptr %v6, i64 48
-  store ptr %v38, ptr %v39, align 8
-  %v40 = extractvalue { ptr, ptr, i64 } %v35, 0
-  %v41 = getelementptr i8, ptr %v6, i64 56
-  store ptr %v40, ptr %v41, align 8
-  %v42 = extractvalue { ptr, ptr, i64 } %v35, 1
-  %v43 = getelementptr i8, ptr %v6, i64 64
-  store ptr %v42, ptr %v43, align 8
-  %v44 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
-  %v45 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v44, 0
-  %v46 = insertvalue { ptr, i64, i64 } %v45, i64 1, 1
-  %v47 = insertvalue { ptr, i64, i64 } %v46, i64 1, 2
-  %v48 = extractvalue { ptr, i64, i64 } %v47, 0
+  %v36 = phi { ptr, ptr, i64 } [ %v35, %bb1 ], [ zeroinitializer, %bb2 ]
+  %v37 = extractvalue { ptr, ptr } %v27, 1
+  %v38 = getelementptr i8, ptr %v6, i64 40
+  store ptr %v37, ptr %v38, align 8
+  %v39 = extractvalue { ptr, ptr } %v29, 1
+  %v40 = getelementptr i8, ptr %v6, i64 48
+  store ptr %v39, ptr %v40, align 8
+  %v41 = extractvalue { ptr, ptr, i64 } %v36, 0
+  %v42 = getelementptr i8, ptr %v6, i64 56
+  store ptr %v41, ptr %v42, align 8
+  %v43 = extractvalue { ptr, ptr, i64 } %v36, 1
+  %v44 = getelementptr i8, ptr %v6, i64 64
+  store ptr %v43, ptr %v44, align 8
+  %v45 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
+  %v46 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v45, 0
+  %v47 = insertvalue { ptr, i64, i64 } %v46, i64 1, 1
+  %v48 = insertvalue { ptr, i64, i64 } %v47, i64 1, 2
+  %v49 = extractvalue { ptr, i64, i64 } %v48, 0
   store double %arg0, ptr %v1, align 8
-  %v49 = extractvalue { ptr, i64, i64 } %v47, 0
-  %v50 = getelementptr i8, ptr %v6, i64 72
-  store ptr %v49, ptr %v50, align 8
-  %v51 = call ptr @"runtime.convT"(ptr @"rtti.type.float64.<hash>", ptr %v1) nounwind
-  %v52 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.float64.<hash>", 0
-  %v53 = insertvalue { ptr, ptr } %v52, ptr %v51, 1
-  %v54 = extractvalue { ptr, ptr } %v53, 0
-  %v55 = icmp eq ptr %v54, null
-  br i1 %v55, label %bb5, label %bb4
+  %v50 = extractvalue { ptr, i64, i64 } %v48, 0
+  %v51 = getelementptr i8, ptr %v6, i64 72
+  store ptr %v50, ptr %v51, align 8
+  %v52 = call ptr @"runtime.convT"(ptr @"rtti.type.float64.<hash>", ptr %v1) nounwind
+  %v53 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.float64.<hash>", 0
+  %v54 = insertvalue { ptr, ptr } %v53, ptr %v52, 1
+  %v55 = extractvalue { ptr, ptr } %v54, 0
+  %v56 = icmp eq ptr %v55, null
+  br i1 %v56, label %bb5, label %bb4
 bb4:
-  %v56 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v53)
+  %v57 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v54)
   br label %bb6
 bb5:
   br label %bb6
 bb6:
-  %v57 = phi { ptr, ptr, i64 } [ %v56, %bb4 ], [ zeroinitializer, %bb5 ]
-  %v58 = getelementptr inbounds [24 x i8], ptr %v48, i64 0
-  %v59 = load i32, ptr @"runtime.gcPhase", align 4
-  %v60 = icmp eq i32 %v59, 1
-  %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
-  br i1 %v61, label %bb41, label %bb42
+  %v58 = phi { ptr, ptr, i64 } [ %v57, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v59 = getelementptr inbounds [24 x i8], ptr %v49, i64 0
+  %v60 = load i32, ptr @"runtime.gcPhase", align 4
+  %v61 = icmp eq i32 %v60, 1
+  %v62 = call i1 @"llvm.expect.i1"(i1 %v61, i1 false)
+  br i1 %v62, label %bb38, label %bb39
 bb7:
-  %v62 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v63)
+  %v63 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v64)
   br label %bb9
 bb8:
   br label %bb9
 bb9:
-  %v64 = phi { ptr, ptr, i64 } [ %v62, %bb7 ], [ zeroinitializer, %bb8 ]
-  %v65 = extractvalue { ptr, i64, i64 } %v66, 0
-  %v67 = getelementptr i8, ptr %v6, i64 56
-  store ptr %v65, ptr %v67, align 8
-  %v68 = extractvalue { ptr, ptr, i64 } %v64, 0
-  %v69 = getelementptr i8, ptr %v6, i64 72
-  store ptr %v68, ptr %v69, align 8
-  %v70 = extractvalue { ptr, ptr, i64 } %v64, 1
-  %v71 = getelementptr i8, ptr %v6, i64 80
-  store ptr %v70, ptr %v71, align 8
-  %v72 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
-  %v73 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v72, 0
-  %v74 = insertvalue { ptr, i64, i64 } %v73, i64 1, 1
-  %v75 = insertvalue { ptr, i64, i64 } %v74, i64 1, 2
-  %v76 = extractvalue { ptr, i64, i64 } %v75, 0
+  %v65 = phi { ptr, ptr, i64 } [ %v63, %bb7 ], [ zeroinitializer, %bb8 ]
+  %v66 = extractvalue { ptr, i64, i64 } %v67, 0
+  %v68 = getelementptr i8, ptr %v6, i64 56
+  store ptr %v66, ptr %v68, align 8
+  %v69 = extractvalue { ptr, ptr, i64 } %v65, 0
+  %v70 = getelementptr i8, ptr %v6, i64 72
+  store ptr %v69, ptr %v70, align 8
+  %v71 = extractvalue { ptr, ptr, i64 } %v65, 1
+  %v72 = getelementptr i8, ptr %v6, i64 80
+  store ptr %v71, ptr %v72, align 8
+  %v73 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
+  %v74 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v73, 0
+  %v75 = insertvalue { ptr, i64, i64 } %v74, i64 1, 1
+  %v76 = insertvalue { ptr, i64, i64 } %v75, i64 1, 2
+  %v77 = extractvalue { ptr, i64, i64 } %v76, 0
   store i64 %arg1, ptr %v1, align 8
-  %v77 = extractvalue { ptr, i64, i64 } %v75, 0
-  %v78 = getelementptr i8, ptr %v6, i64 88
-  store ptr %v77, ptr %v78, align 8
-  %v79 = call ptr @"runtime.convT"(ptr @"rtti.type.uint64.<hash>", ptr %v1) nounwind
-  %v80 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.uint64.<hash>", 0
-  %v81 = insertvalue { ptr, ptr } %v80, ptr %v79, 1
-  %v82 = extractvalue { ptr, ptr } %v81, 0
-  %v83 = icmp eq ptr %v82, null
-  br i1 %v83, label %bb11, label %bb10
+  %v78 = extractvalue { ptr, i64, i64 } %v76, 0
+  %v79 = getelementptr i8, ptr %v6, i64 88
+  store ptr %v78, ptr %v79, align 8
+  %v80 = call ptr @"runtime.convT"(ptr @"rtti.type.uint64.<hash>", ptr %v1) nounwind
+  %v81 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.uint64.<hash>", 0
+  %v82 = insertvalue { ptr, ptr } %v81, ptr %v80, 1
+  %v83 = extractvalue { ptr, ptr } %v82, 0
+  %v84 = icmp eq ptr %v83, null
+  br i1 %v84, label %bb11, label %bb10
 bb10:
-  %v84 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v81)
+  %v85 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v82)
   br label %bb12
 bb11:
   br label %bb12
 bb12:
-  %v85 = phi { ptr, ptr, i64 } [ %v84, %bb10 ], [ zeroinitializer, %bb11 ]
-  %v86 = getelementptr inbounds [24 x i8], ptr %v76, i64 0
-  %v87 = load i32, ptr @"runtime.gcPhase", align 4
-  %v88 = icmp eq i32 %v87, 1
-  %v89 = call i1 @"llvm.expect.i1"(i1 %v88, i1 false)
-  br i1 %v89, label %bb44, label %bb45
+  %v86 = phi { ptr, ptr, i64 } [ %v85, %bb10 ], [ zeroinitializer, %bb11 ]
+  %v87 = getelementptr inbounds [24 x i8], ptr %v77, i64 0
+  %v88 = load i32, ptr @"runtime.gcPhase", align 4
+  %v89 = icmp eq i32 %v88, 1
+  %v90 = call i1 @"llvm.expect.i1"(i1 %v89, i1 false)
+  br i1 %v90, label %bb41, label %bb42
 bb13:
-  %v90 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v91)
+  %v91 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v92)
   br label %bb15
 bb14:
   br label %bb15
 bb15:
-  %v92 = phi { ptr, ptr, i64 } [ %v90, %bb13 ], [ zeroinitializer, %bb14 ]
-  %v93 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
-  %v94 = insertvalue { ptr, i64 } %v93, i64 3, 1
-  %v95 = getelementptr i8, ptr %v6, i64 24
-  store ptr %v96, ptr %v95, align 8
-  %v97 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v92, { ptr, i64 } %v94)
-  %v98 = load ptr, ptr %v99, align 8
-  %v100 = icmp ne ptr %v98, null
-  %v101 = call i1 @"llvm.expect.i1"(i1 %v100, i1 false)
-  br i1 %v101, label %bb23, label %bb24
+  %v93 = phi { ptr, ptr, i64 } [ %v91, %bb13 ], [ zeroinitializer, %bb14 ]
+  %v94 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v95 = insertvalue { ptr, i64 } %v94, i64 3, 1
+  %v96 = extractvalue { ptr, i64, i64 } %v97, 0
+  %v98 = getelementptr i8, ptr %v6, i64 72
+  store ptr %v96, ptr %v98, align 8
+  %v99 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v93, { ptr, i64 } %v95)
+  %v100 = load ptr, ptr %v101, align 8
+  %v102 = icmp ne ptr %v100, null
+  %v103 = call i1 @"llvm.expect.i1"(i1 %v102, i1 false)
+  br i1 %v103, label %bb24, label %bb25
 bb16:
-  %v102 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v103)
+  %v104 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v105)
   br label %bb18
 bb17:
   br label %bb18
 bb18:
-  %v104 = phi { ptr, ptr, i64 } [ %v102, %bb16 ], [ zeroinitializer, %bb17 ]
-  %v105 = getelementptr inbounds [24 x i8], ptr %v106, i64 0
-  %v107 = load i32, ptr @"runtime.gcPhase", align 4
-  %v108 = icmp eq i32 %v107, 1
-  %v109 = call i1 @"llvm.expect.i1"(i1 %v108, i1 false)
-  br i1 %v109, label %bb47, label %bb48
+  %v106 = phi { ptr, ptr, i64 } [ %v104, %bb16 ], [ zeroinitializer, %bb17 ]
+  %v107 = getelementptr inbounds [24 x i8], ptr %v108, i64 0
+  %v109 = load i32, ptr @"runtime.gcPhase", align 4
+  %v110 = icmp eq i32 %v109, 1
+  %v111 = call i1 @"llvm.expect.i1"(i1 %v110, i1 false)
+  br i1 %v111, label %bb44, label %bb45
 bb19:
-  %v110 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v111 = getelementptr inbounds i8, ptr %v110, i64 0
-  store ptr %v112, ptr %v111, align 8
-  %v113 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v114 = getelementptr inbounds i8, ptr %v110, i64 8
-  store i64 %v113, ptr %v114, align 8
-  %v115 = getelementptr inbounds i8, ptr %v110, i64 16
-  store i32 1, ptr %v115, align 4
-  %v116 = getelementptr inbounds i8, ptr %v110, i64 20
-  store i32 524293, ptr %v116, align 4
-  %v117 = getelementptr inbounds i8, ptr %v110, i64 232
-  store double %arg0, ptr %v117, align 8
-  %v118 = getelementptr inbounds i8, ptr %v110, i64 240
-  store i64 %arg1, ptr %v118, align 8
-  %v119 = getelementptr inbounds i8, ptr %v110, i64 56
-  store ptr %arg2, ptr %v119, align 8
-  %v120 = getelementptr inbounds i8, ptr %v110, i64 64
-  store ptr %arg3, ptr %v120, align 8
-  %v121 = getelementptr inbounds i8, ptr %v110, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v121, align 8
-  %v122 = getelementptr inbounds i8, ptr %v110, i64 24
-  store { ptr, ptr } %v27, ptr %v122, align 8
-  %v123 = getelementptr inbounds i8, ptr %v110, i64 40
-  store { ptr, ptr } %v29, ptr %v123, align 8
-  store ptr %v110, ptr %v99, align 8
+  %v112 = phi ptr [ %v113, %bb36 ], [ %v114, %bb34 ], [ %v115, %bb32 ], [ %v116, %bb30 ], [ %v117, %bb28 ], [ %v118, %bb26 ], [ %v100, %bb24 ], [ %v119, %bb22 ], [ %v120, %bb20 ]
+  %v121 = phi i32 [ 9, %bb36 ], [ 8, %bb34 ], [ 7, %bb32 ], [ 6, %bb30 ], [ 5, %bb28 ], [ 4, %bb26 ], [ 3, %bb24 ], [ 2, %bb22 ], [ 1, %bb20 ]
+  %v122 = phi { ptr, ptr } [ zeroinitializer, %bb36 ], [ zeroinitializer, %bb34 ], [ zeroinitializer, %bb32 ], [ %v27, %bb30 ], [ %v27, %bb28 ], [ %v27, %bb26 ], [ %v27, %bb24 ], [ %v27, %bb22 ], [ %v27, %bb20 ]
+  %v123 = phi { ptr, ptr } [ zeroinitializer, %bb36 ], [ zeroinitializer, %bb34 ], [ %v29, %bb32 ], [ %v29, %bb30 ], [ %v29, %bb28 ], [ %v29, %bb26 ], [ %v29, %bb24 ], [ %v29, %bb22 ], [ %v29, %bb20 ]
+  %v124 = phi { ptr, i64 } [ %v125, %bb36 ], [ %v125, %bb34 ], [ %v125, %bb32 ], [ %v125, %bb30 ], [ zeroinitializer, %bb28 ], [ zeroinitializer, %bb26 ], [ zeroinitializer, %bb24 ], [ zeroinitializer, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v126 = phi { ptr, i64 } [ %v127, %bb36 ], [ %v127, %bb34 ], [ %v127, %bb32 ], [ %v127, %bb30 ], [ zeroinitializer, %bb28 ], [ zeroinitializer, %bb26 ], [ zeroinitializer, %bb24 ], [ zeroinitializer, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v128 = phi { ptr, i64, i64 } [ %v67, %bb36 ], [ %v67, %bb34 ], [ %v67, %bb32 ], [ %v67, %bb30 ], [ %v67, %bb28 ], [ %v67, %bb26 ], [ %v67, %bb24 ], [ %v67, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v129 = phi { ptr, i64, i64 } [ %v97, %bb36 ], [ %v97, %bb34 ], [ %v97, %bb32 ], [ %v97, %bb30 ], [ %v97, %bb28 ], [ %v97, %bb26 ], [ %v97, %bb24 ], [ zeroinitializer, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v130 = phi { ptr, i64, i64 } [ %v131, %bb36 ], [ %v131, %bb34 ], [ %v131, %bb32 ], [ %v131, %bb30 ], [ %v131, %bb28 ], [ zeroinitializer, %bb26 ], [ zeroinitializer, %bb24 ], [ zeroinitializer, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v132 = phi { ptr, i64, i64 } [ %v133, %bb36 ], [ %v133, %bb34 ], [ %v133, %bb32 ], [ %v133, %bb30 ], [ zeroinitializer, %bb28 ], [ zeroinitializer, %bb26 ], [ zeroinitializer, %bb24 ], [ zeroinitializer, %bb22 ], [ zeroinitializer, %bb20 ]
+  %v134 = phi double [ %v135, %bb36 ], [ %v136, %bb34 ], [ %v137, %bb32 ], [ undef, %bb30 ], [ undef, %bb28 ], [ undef, %bb26 ], [ undef, %bb24 ], [ undef, %bb22 ], [ undef, %bb20 ]
+  %v138 = getelementptr i8, ptr %v6, i64 40
+  store ptr %v112, ptr %v138, align 8
+  %v139 = extractvalue { ptr, ptr } %v122, 1
+  %v140 = getelementptr i8, ptr %v6, i64 48
+  store ptr %v139, ptr %v140, align 8
+  %v141 = extractvalue { ptr, ptr } %v123, 1
+  %v142 = getelementptr i8, ptr %v6, i64 56
+  store ptr %v141, ptr %v142, align 8
+  %v143 = extractvalue { ptr, i64 } %v124, 0
+  %v144 = getelementptr i8, ptr %v6, i64 72
+  store ptr %v143, ptr %v144, align 8
+  %v145 = extractvalue { ptr, i64 } %v126, 0
+  %v146 = getelementptr i8, ptr %v6, i64 88
+  store ptr %v145, ptr %v146, align 8
+  %v147 = extractvalue { ptr, i64, i64 } %v128, 0
+  %v148 = getelementptr i8, ptr %v6, i64 104
+  store ptr %v147, ptr %v148, align 8
+  %v149 = extractvalue { ptr, i64, i64 } %v129, 0
+  %v150 = getelementptr i8, ptr %v6, i64 112
+  store ptr %v149, ptr %v150, align 8
+  %v151 = extractvalue { ptr, i64, i64 } %v130, 0
+  %v152 = getelementptr i8, ptr %v6, i64 120
+  store ptr %v151, ptr %v152, align 8
+  %v153 = extractvalue { ptr, i64, i64 } %v132, 0
+  %v154 = getelementptr i8, ptr %v6, i64 128
+  store ptr %v153, ptr %v154, align 8
+  %v155 = getelementptr i8, ptr %v6, i64 168
+  store ptr %v4, ptr %v155, align 8
+  %v156 = getelementptr i8, ptr @"rtti.type.main.jsonItem.<hash>", i64 1
+  %v157 = getelementptr i8, ptr %v6, i64 176
+  store ptr %v156, ptr %v157, align 8
+  %v158 = call ptr @"runtime.coroAllocFrame"(i64 248) nounwind
+  %v159 = getelementptr inbounds i8, ptr %v158, i64 0
+  store ptr %v112, ptr %v159, align 8
+  %v160 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
+  %v161 = getelementptr inbounds i8, ptr %v158, i64 8
+  store i64 %v160, ptr %v161, align 8
+  %v162 = getelementptr inbounds i8, ptr %v158, i64 16
+  store i32 %v121, ptr %v162, align 4
+  %v163 = getelementptr inbounds i8, ptr %v158, i64 20
+  store i32 524293, ptr %v163, align 4
+  %v164 = getelementptr inbounds i8, ptr %v158, i64 24
+  store { ptr, ptr } %v122, ptr %v164, align 8
+  %v165 = getelementptr inbounds i8, ptr %v158, i64 40
+  store { ptr, ptr } %v123, ptr %v165, align 8
+  %v166 = getelementptr inbounds i8, ptr %v158, i64 56
+  store ptr %arg2, ptr %v166, align 8
+  %v167 = getelementptr inbounds i8, ptr %v158, i64 64
+  store ptr %arg3, ptr %v167, align 8
+  %v168 = getelementptr inbounds i8, ptr %v158, i64 72
+  store { ptr, i64 } %v124, ptr %v168, align 8
+  %v169 = getelementptr inbounds i8, ptr %v158, i64 88
+  store { ptr, i64 } %v126, ptr %v169, align 8
+  %v170 = getelementptr inbounds i8, ptr %v158, i64 104
+  store { ptr, i64, i64 } %arg4, ptr %v170, align 8
+  %v171 = getelementptr inbounds i8, ptr %v158, i64 128
+  store { ptr, i64, i64 } %v128, ptr %v171, align 8
+  %v172 = getelementptr inbounds i8, ptr %v158, i64 152
+  store { ptr, i64, i64 } %v129, ptr %v172, align 8
+  %v173 = getelementptr inbounds i8, ptr %v158, i64 176
+  store { ptr, i64, i64 } %v130, ptr %v173, align 8
+  %v174 = getelementptr inbounds i8, ptr %v158, i64 200
+  store { ptr, i64, i64 } %v132, ptr %v174, align 8
+  %v175 = getelementptr inbounds i8, ptr %v158, i64 224
+  store double %arg0, ptr %v175, align 8
+  %v176 = getelementptr inbounds i8, ptr %v158, i64 232
+  store i64 %arg1, ptr %v176, align 8
+  %v177 = getelementptr inbounds i8, ptr %v158, i64 240
+  store double %v134, ptr %v177, align 8
+  store ptr %v158, ptr %v101, align 8
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   ret i64 undef
 bb20:
-  %v124 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
-  %v63 = insertvalue { ptr, ptr } %v124, ptr @"math/bits.OnesCount64$fval", 1
-  %v125 = extractvalue { ptr, ptr } %v63, 0
-  %v126 = icmp eq ptr %v125, null
-  br i1 %v126, label %bb8, label %bb7
+  br label %bb19
 bb21:
-  %v127 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v128 = getelementptr inbounds i8, ptr %v127, i64 0
-  store ptr %v129, ptr %v128, align 8
-  %v130 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v131 = getelementptr inbounds i8, ptr %v127, i64 8
-  store i64 %v130, ptr %v131, align 8
-  %v132 = getelementptr inbounds i8, ptr %v127, i64 16
-  store i32 2, ptr %v132, align 4
-  %v133 = getelementptr inbounds i8, ptr %v127, i64 20
-  store i32 524293, ptr %v133, align 4
-  %v134 = getelementptr inbounds i8, ptr %v127, i64 232
-  store double %arg0, ptr %v134, align 8
-  %v135 = getelementptr inbounds i8, ptr %v127, i64 240
-  store i64 %arg1, ptr %v135, align 8
-  %v136 = getelementptr inbounds i8, ptr %v127, i64 56
-  store ptr %arg2, ptr %v136, align 8
-  %v137 = getelementptr inbounds i8, ptr %v127, i64 64
-  store ptr %arg3, ptr %v137, align 8
-  %v138 = getelementptr inbounds i8, ptr %v127, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v138, align 8
-  %v139 = getelementptr inbounds i8, ptr %v127, i64 24
-  store { ptr, ptr } %v27, ptr %v139, align 8
-  %v140 = getelementptr inbounds i8, ptr %v127, i64 40
-  store { ptr, ptr } %v29, ptr %v140, align 8
-  %v141 = getelementptr inbounds i8, ptr %v127, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v141, align 8
-  store ptr %v127, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v178 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
+  %v64 = insertvalue { ptr, ptr } %v178, ptr @"math/bits.OnesCount64$fval", 1
+  %v179 = extractvalue { ptr, ptr } %v64, 0
+  %v180 = icmp eq ptr %v179, null
+  br i1 %v180, label %bb8, label %bb7
 bb22:
-  %v142 = extractvalue { ptr, i64, i64 } %v143, 0
-  %v144 = getelementptr i8, ptr %v6, i64 72
-  store ptr %v142, ptr %v144, align 8
-  %v96 = call ptr @"runtime.makeClosure"(ptr @"main.ShowcaseSpecialFuncs5Forms$mval1", i64 16) nounwind
-  %v145 = getelementptr i8, ptr %v96, i64 8
-  call void @"__llgo.inline.gcWriteBarrier"(ptr %v145, ptr %arg3) nounwind
-  store ptr %arg3, ptr %v145, align 8
-  %v146 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
-  %v91 = insertvalue { ptr, ptr } %v146, ptr %arg3, 1
-  %v147 = extractvalue { ptr, ptr } %v91, 0
-  %v148 = icmp eq ptr %v147, null
-  br i1 %v148, label %bb14, label %bb13
+  br label %bb19
 bb23:
-  %v149 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v150 = getelementptr inbounds i8, ptr %v149, i64 0
-  store ptr %v98, ptr %v150, align 8
-  %v151 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v152 = getelementptr inbounds i8, ptr %v149, i64 8
-  store i64 %v151, ptr %v152, align 8
-  %v153 = getelementptr inbounds i8, ptr %v149, i64 16
-  store i32 3, ptr %v153, align 4
-  %v154 = getelementptr inbounds i8, ptr %v149, i64 20
-  store i32 524293, ptr %v154, align 4
-  %v155 = getelementptr inbounds i8, ptr %v149, i64 232
-  store double %arg0, ptr %v155, align 8
-  %v156 = getelementptr inbounds i8, ptr %v149, i64 240
-  store i64 %arg1, ptr %v156, align 8
-  %v157 = getelementptr inbounds i8, ptr %v149, i64 56
-  store ptr %arg2, ptr %v157, align 8
-  %v158 = getelementptr inbounds i8, ptr %v149, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v158, align 8
-  %v159 = getelementptr inbounds i8, ptr %v149, i64 24
-  store { ptr, ptr } %v27, ptr %v159, align 8
-  %v160 = getelementptr inbounds i8, ptr %v149, i64 40
-  store { ptr, ptr } %v29, ptr %v160, align 8
-  %v161 = getelementptr inbounds i8, ptr %v149, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v161, align 8
-  %v162 = getelementptr inbounds i8, ptr %v149, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v162, align 8
-  %v163 = getelementptr inbounds i8, ptr %v149, i64 64
-  store ptr %v96, ptr %v163, align 8
-  store ptr %v149, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v181 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v92 = insertvalue { ptr, ptr } %v181, ptr %arg3, 1
+  %v182 = extractvalue { ptr, ptr } %v92, 0
+  %v183 = icmp eq ptr %v182, null
+  br i1 %v183, label %bb14, label %bb13
 bb24:
-  %v164 = extractvalue { ptr, ptr, i64 } %v97, 0
-  %v165 = getelementptr i8, ptr %v6, i64 88
-  store ptr %v164, ptr %v165, align 8
-  %v166 = extractvalue { ptr, ptr, i64 } %v97, 1
-  %v167 = getelementptr i8, ptr %v6, i64 96
-  store ptr %v166, ptr %v167, align 8
-  %v168 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
-  %v169 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v168, 0
-  %v170 = insertvalue { ptr, i64, i64 } %v169, i64 1, 1
-  %v171 = insertvalue { ptr, i64, i64 } %v170, i64 1, 2
-  %v106 = extractvalue { ptr, i64, i64 } %v171, 0
-  store i64 1, ptr %v1, align 8
-  %v172 = extractvalue { ptr, i64, i64 } %v171, 0
-  %v173 = getelementptr i8, ptr %v6, i64 104
-  store ptr %v172, ptr %v173, align 8
-  %v174 = call ptr @"runtime.convT"(ptr @"rtti.type.int64.<hash>", ptr %v1) nounwind
-  %v175 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int64.<hash>", 0
-  %v103 = insertvalue { ptr, ptr } %v175, ptr %v174, 1
-  %v176 = extractvalue { ptr, ptr } %v103, 0
-  %v177 = icmp eq ptr %v176, null
-  br i1 %v177, label %bb17, label %bb16
+  br label %bb19
 bb25:
-  %v178 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v179 = getelementptr inbounds i8, ptr %v178, i64 0
-  store ptr %v180, ptr %v179, align 8
-  %v181 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v182 = getelementptr inbounds i8, ptr %v178, i64 8
-  store i64 %v181, ptr %v182, align 8
-  %v183 = getelementptr inbounds i8, ptr %v178, i64 16
-  store i32 4, ptr %v183, align 4
-  %v184 = getelementptr inbounds i8, ptr %v178, i64 20
-  store i32 524293, ptr %v184, align 4
-  %v185 = getelementptr inbounds i8, ptr %v178, i64 232
-  store double %arg0, ptr %v185, align 8
-  %v186 = getelementptr inbounds i8, ptr %v178, i64 240
-  store i64 %arg1, ptr %v186, align 8
-  %v187 = getelementptr inbounds i8, ptr %v178, i64 56
-  store ptr %arg2, ptr %v187, align 8
-  %v188 = getelementptr inbounds i8, ptr %v178, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v188, align 8
-  %v189 = getelementptr inbounds i8, ptr %v178, i64 24
-  store { ptr, ptr } %v27, ptr %v189, align 8
-  %v190 = getelementptr inbounds i8, ptr %v178, i64 40
-  store { ptr, ptr } %v29, ptr %v190, align 8
-  %v191 = getelementptr inbounds i8, ptr %v178, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v191, align 8
-  %v192 = getelementptr inbounds i8, ptr %v178, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v192, align 8
-  %v193 = getelementptr inbounds i8, ptr %v178, i64 64
-  store ptr %v96, ptr %v193, align 8
-  store ptr %v178, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v184 = extractvalue { ptr, ptr, i64 } %v99, 0
+  %v185 = getelementptr i8, ptr %v6, i64 88
+  store ptr %v184, ptr %v185, align 8
+  %v186 = extractvalue { ptr, ptr, i64 } %v99, 1
+  %v187 = getelementptr i8, ptr %v6, i64 96
+  store ptr %v186, ptr %v187, align 8
+  %v188 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1)
+  %v189 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v188, 0
+  %v190 = insertvalue { ptr, i64, i64 } %v189, i64 1, 1
+  %v191 = insertvalue { ptr, i64, i64 } %v190, i64 1, 2
+  %v108 = extractvalue { ptr, i64, i64 } %v191, 0
+  store i64 1, ptr %v1, align 8
+  %v192 = extractvalue { ptr, i64, i64 } %v191, 0
+  %v193 = getelementptr i8, ptr %v6, i64 104
+  store ptr %v192, ptr %v193, align 8
+  %v194 = call ptr @"runtime.convT"(ptr @"rtti.type.int64.<hash>", ptr %v1) nounwind
+  %v195 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int64.<hash>", 0
+  %v105 = insertvalue { ptr, ptr } %v195, ptr %v194, 1
+  %v196 = extractvalue { ptr, ptr } %v105, 0
+  %v197 = icmp eq ptr %v196, null
+  br i1 %v197, label %bb17, label %bb16
 bb26:
-  %v194 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.4", 0
-  %v195 = insertvalue { ptr, i64 } %v194, i64 6, 1
-  %v196 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.5", 0
-  %v197 = insertvalue { ptr, i64 } %v196, i64 2, 1
+  br label %bb19
+bb27:
+  %v198 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.4", 0
+  %v199 = insertvalue { ptr, i64 } %v198, i64 6, 1
+  %v200 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.5", 0
+  %v201 = insertvalue { ptr, i64 } %v200, i64 2, 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v2, i8 0, i64 24, i1 false)
   call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 24, i1 false)
-  %v198 = getelementptr inbounds i8, ptr %v2, i64 0
-  store i64 1, ptr %v198, align 8
-  %v199 = getelementptr inbounds i8, ptr %v2, i64 8
-  store { ptr, i64 } %v197, ptr %v199, align 8
-  %v200 = load { i64, { ptr, i64 } }, ptr %v2, align 8
-  store { i64, { ptr, i64 } } %v200, ptr %v1, align 8
-  %v201 = extractvalue { ptr, i64, i64 } %v202, 0
-  %v203 = getelementptr i8, ptr %v6, i64 88
-  store ptr %v201, ptr %v203, align 8
-  %v204 = extractvalue { i64, { ptr, i64 } } %v200, 1
-  %v205 = extractvalue { ptr, i64 } %v204, 0
-  %v206 = getelementptr i8, ptr %v6, i64 104
+  %v202 = getelementptr inbounds i8, ptr %v2, i64 0
+  store i64 1, ptr %v202, align 8
+  %v203 = getelementptr inbounds i8, ptr %v2, i64 8
+  store { ptr, i64 } %v201, ptr %v203, align 8
+  %v204 = load { i64, { ptr, i64 } }, ptr %v2, align 8
+  store { i64, { ptr, i64 } } %v204, ptr %v1, align 8
+  %v205 = extractvalue { ptr, i64, i64 } %v131, 0
+  %v206 = getelementptr i8, ptr %v6, i64 88
   store ptr %v205, ptr %v206, align 8
-  %v207 = call ptr @"runtime.convT"(ptr @"rtti.type.main.jsonItem.<hash>", ptr %v1) nounwind
-  %v208 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.main.jsonItem.<hash>", 0
-  %v209 = insertvalue { ptr, ptr } %v208, ptr %v207, 1
+  %v207 = extractvalue { i64, { ptr, i64 } } %v204, 1
+  %v208 = extractvalue { ptr, i64 } %v207, 0
+  %v209 = getelementptr i8, ptr %v6, i64 104
+  store ptr %v208, ptr %v209, align 8
+  %v210 = call ptr @"runtime.convT"(ptr @"rtti.type.main.jsonItem.<hash>", ptr %v1) nounwind
+  %v211 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.main.jsonItem.<hash>", 0
+  %v212 = insertvalue { ptr, ptr } %v211, ptr %v210, 1
   store double %arg0, ptr %v1, align 8
-  %v210 = extractvalue { ptr, ptr } %v209, 1
-  %v211 = getelementptr i8, ptr %v6, i64 104
-  store ptr %v210, ptr %v211, align 8
-  %v212 = call ptr @"runtime.convT"(ptr @"rtti.type.float64.<hash>", ptr %v1) nounwind
-  %v213 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.float64.<hash>", 0
-  %v214 = insertvalue { ptr, ptr } %v213, ptr %v212, 1
-  %v215 = extractvalue { ptr, ptr } %v214, 1
-  %v216 = getelementptr i8, ptr %v6, i64 112
-  store ptr %v215, ptr %v216, align 8
-  %v217 = call ptr @"runtime.makeslice"(ptr @"rtti.type.interface.<hash>", i64 2, i64 2)
-  %v218 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v217, 0
-  %v219 = insertvalue { ptr, i64, i64 } %v218, i64 2, 1
-  %v220 = insertvalue { ptr, i64, i64 } %v219, i64 2, 2
-  %v221 = extractvalue { ptr, i64, i64 } %v220, 0
-  %v222 = getelementptr inbounds [16 x i8], ptr %v221, i64 0
-  %v223 = extractvalue { ptr, ptr } %v209, 1
-  %v224 = getelementptr i8, ptr %v222, i64 8
-  call void @"__llgo.inline.gcWriteBarrier"(ptr %v224, ptr %v223) nounwind
-  store { ptr, ptr } %v209, ptr %v222, align 8
-  %v225 = getelementptr inbounds [16 x i8], ptr %v221, i64 1
-  %v226 = extractvalue { ptr, ptr } %v214, 1
+  %v213 = extractvalue { ptr, ptr } %v212, 1
+  %v214 = getelementptr i8, ptr %v6, i64 104
+  store ptr %v213, ptr %v214, align 8
+  %v215 = call ptr @"runtime.convT"(ptr @"rtti.type.float64.<hash>", ptr %v1) nounwind
+  %v216 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.float64.<hash>", 0
+  %v217 = insertvalue { ptr, ptr } %v216, ptr %v215, 1
+  %v218 = extractvalue { ptr, ptr } %v217, 1
+  %v219 = getelementptr i8, ptr %v6, i64 112
+  store ptr %v218, ptr %v219, align 8
+  %v220 = call ptr @"runtime.makeslice"(ptr @"rtti.type.interface.<hash>", i64 2, i64 2)
+  %v221 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v220, 0
+  %v222 = insertvalue { ptr, i64, i64 } %v221, i64 2, 1
+  %v223 = insertvalue { ptr, i64, i64 } %v222, i64 2, 2
+  %v224 = extractvalue { ptr, i64, i64 } %v223, 0
+  %v225 = getelementptr inbounds [16 x i8], ptr %v224, i64 0
+  %v226 = extractvalue { ptr, ptr } %v212, 1
   %v227 = getelementptr i8, ptr %v225, i64 8
   call void @"__llgo.inline.gcWriteBarrier"(ptr %v227, ptr %v226) nounwind
-  store { ptr, ptr } %v214, ptr %v225, align 8
-  %v228 = getelementptr i8, ptr %v6, i64 104
-  store ptr null, ptr %v228, align 8
-  %v229 = getelementptr i8, ptr %v6, i64 112
-  store ptr null, ptr %v229, align 8
-  %v230 = call { ptr, i64 } @"fmt.Sprintf"({ ptr, i64 } %v195, { ptr, i64, i64 } %v220)
-  %v231 = load ptr, ptr %v99, align 8
-  %v232 = icmp ne ptr %v231, null
-  %v233 = call i1 @"llvm.expect.i1"(i1 %v232, i1 false)
-  br i1 %v233, label %bb27, label %bb28
-bb27:
-  %v234 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v235 = getelementptr inbounds i8, ptr %v234, i64 0
-  store ptr %v231, ptr %v235, align 8
-  %v236 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v237 = getelementptr inbounds i8, ptr %v234, i64 8
-  store i64 %v236, ptr %v237, align 8
-  %v238 = getelementptr inbounds i8, ptr %v234, i64 16
-  store i32 5, ptr %v238, align 4
-  %v239 = getelementptr inbounds i8, ptr %v234, i64 20
-  store i32 524293, ptr %v239, align 4
-  %v240 = getelementptr inbounds i8, ptr %v234, i64 232
-  store double %arg0, ptr %v240, align 8
-  %v241 = getelementptr inbounds i8, ptr %v234, i64 240
-  store i64 %arg1, ptr %v241, align 8
-  %v242 = getelementptr inbounds i8, ptr %v234, i64 56
-  store ptr %arg2, ptr %v242, align 8
-  %v243 = getelementptr inbounds i8, ptr %v234, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v243, align 8
-  %v244 = getelementptr inbounds i8, ptr %v234, i64 24
-  store { ptr, ptr } %v27, ptr %v244, align 8
-  %v245 = getelementptr inbounds i8, ptr %v234, i64 40
-  store { ptr, ptr } %v29, ptr %v245, align 8
-  %v246 = getelementptr inbounds i8, ptr %v234, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v246, align 8
-  %v247 = getelementptr inbounds i8, ptr %v234, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v247, align 8
-  %v248 = getelementptr inbounds i8, ptr %v234, i64 64
-  store ptr %v96, ptr %v248, align 8
-  %v249 = getelementptr inbounds i8, ptr %v234, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v249, align 8
-  store ptr %v234, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  store { ptr, ptr } %v212, ptr %v225, align 8
+  %v228 = getelementptr inbounds [16 x i8], ptr %v224, i64 1
+  %v229 = extractvalue { ptr, ptr } %v217, 1
+  %v230 = getelementptr i8, ptr %v228, i64 8
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v230, ptr %v229) nounwind
+  store { ptr, ptr } %v217, ptr %v228, align 8
+  %v231 = getelementptr i8, ptr %v6, i64 104
+  store ptr null, ptr %v231, align 8
+  %v232 = getelementptr i8, ptr %v6, i64 112
+  store ptr null, ptr %v232, align 8
+  %v125 = call { ptr, i64 } @"fmt.Sprintf"({ ptr, i64 } %v199, { ptr, i64, i64 } %v223)
+  %v117 = load ptr, ptr %v101, align 8
+  %v233 = icmp ne ptr %v117, null
+  %v234 = call i1 @"llvm.expect.i1"(i1 %v233, i1 false)
+  br i1 %v234, label %bb28, label %bb29
 bb28:
-  %v250 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.6", 0
-  %v251 = insertvalue { ptr, i64 } %v250, i64 1, 1
+  br label %bb19
+bb29:
+  %v235 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.6", 0
+  %v236 = insertvalue { ptr, i64 } %v235, i64 1, 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v3, i8 0, i64 24, i1 false)
   call void @"llvm.memset.p0.i64"(ptr align 1 %v3, i8 0, i64 24, i1 false)
-  %v252 = getelementptr inbounds i8, ptr %v3, i64 0
-  store i64 2, ptr %v252, align 8
-  %v253 = getelementptr inbounds i8, ptr %v3, i64 8
-  store { ptr, i64 } %v251, ptr %v253, align 8
-  %v254 = load { i64, { ptr, i64 } }, ptr %v3, align 8
+  %v237 = getelementptr inbounds i8, ptr %v3, i64 0
+  store i64 2, ptr %v237, align 8
+  %v238 = getelementptr inbounds i8, ptr %v3, i64 8
+  store { ptr, i64 } %v236, ptr %v238, align 8
+  %v239 = load { i64, { ptr, i64 } }, ptr %v3, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v4, i8 0, i64 24, i1 false)
-  store { i64, { ptr, i64 } } %v254, ptr %v4, align 8
-  %v255 = extractvalue { ptr, i64 } %v230, 0
-  %v256 = getelementptr i8, ptr %v6, i64 104
-  store ptr %v255, ptr %v256, align 8
-  %v257 = getelementptr i8, ptr %v6, i64 160
-  store ptr %v4, ptr %v257, align 8
-  %v258 = getelementptr i8, ptr %v6, i64 168
-  store ptr @"rtti.type.main.jsonItem.<hash>", ptr %v258, align 8
-  %v259 = call ptr @"runtime.makeslice"(ptr @"rtti.type.uint8.<hash>", i64 0, i64 64)
-  %v260 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v259, 0
-  %v261 = insertvalue { ptr, i64, i64 } %v260, i64 0, 1
-  %v262 = insertvalue { ptr, i64, i64 } %v261, i64 64, 2
-  %v263 = getelementptr i8, ptr @"rtti.type.main.jsonItem.<hash>", i64 1
-  %v264 = getelementptr i8, ptr %v6, i64 168
-  store ptr %v263, ptr %v264, align 8
-  %v265 = call { ptr, i64, i64 } @"main.__llgo_spec_json_append_struct_jsonItem"({ ptr, i64, i64 } %v262, ptr captures(none) readonly %v4)
-  %v266 = extractvalue { ptr, i64, i64 } %v265, 0
-  %v267 = getelementptr i8, ptr %v6, i64 112
-  store ptr %v266, ptr %v267, align 8
-  %v268 = call ptr @"runtime.gcAllocNoScan"(i64 2) nounwind
+  store { i64, { ptr, i64 } } %v239, ptr %v4, align 8
+  %v240 = extractvalue { ptr, i64 } %v125, 0
+  %v241 = getelementptr i8, ptr %v6, i64 104
+  store ptr %v240, ptr %v241, align 8
+  %v242 = getelementptr i8, ptr %v6, i64 168
+  store ptr %v4, ptr %v242, align 8
+  %v243 = getelementptr i8, ptr %v6, i64 176
+  store ptr @"rtti.type.main.jsonItem.<hash>", ptr %v243, align 8
+  %v244 = call ptr @"runtime.makeslice"(ptr @"rtti.type.uint8.<hash>", i64 0, i64 64)
+  %v245 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v244, 0
+  %v246 = insertvalue { ptr, i64, i64 } %v245, i64 0, 1
+  %v247 = insertvalue { ptr, i64, i64 } %v246, i64 64, 2
+  %v248 = getelementptr i8, ptr @"rtti.type.main.jsonItem.<hash>", i64 1
+  %v249 = getelementptr i8, ptr %v6, i64 176
+  store ptr %v248, ptr %v249, align 8
+  %v133 = call { ptr, i64, i64 } @"main.__llgo_spec_json_append_struct_jsonItem"({ ptr, i64, i64 } %v247, ptr captures(none) readonly %v4)
+  %v250 = extractvalue { ptr, i64, i64 } %v133, 0
+  %v251 = getelementptr i8, ptr %v6, i64 112
+  store ptr %v250, ptr %v251, align 8
+  %v252 = call ptr @"runtime.gcAllocNoScan"(i64 2) nounwind
   call void @"llvm.memset.p0.i64"(ptr align 1 %v5, i8 0, i64 2, i1 false)
   call void @"llvm.memset.p0.i64"(ptr align 1 %v5, i8 0, i64 2, i1 false)
-  %v269 = getelementptr inbounds i8, ptr %v5, i64 0
-  store i8 97, ptr %v269, align 1
-  %v270 = getelementptr inbounds i8, ptr %v5, i64 1
-  store i8 98, ptr %v270, align 1
-  %v271 = load [2 x i8], ptr %v5, align 1
-  store [2 x i8] %v271, ptr %v268, align 1
-  %v272 = getelementptr inbounds i8, ptr %v268, i64 0
-  %v273 = getelementptr i8, ptr %v272, i64 1
-  %v274 = icmp slt i64 1, 0
-  %v275 = call i1 @"llvm.expect.i1"(i1 %v274, i1 false)
-  br i1 %v275, label %bb50, label %bb51
-bb29:
-  %v276 = getelementptr i8, ptr %v6, i64 120
-  store ptr %v268, ptr %v276, align 8
-  %v277 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v278 = getelementptr inbounds i8, ptr %v277, i64 0
-  store ptr %v279, ptr %v278, align 8
-  %v280 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v281 = getelementptr inbounds i8, ptr %v277, i64 8
-  store i64 %v280, ptr %v281, align 8
-  %v282 = getelementptr inbounds i8, ptr %v277, i64 16
-  store i32 6, ptr %v282, align 4
-  %v283 = getelementptr inbounds i8, ptr %v277, i64 20
-  store i32 524293, ptr %v283, align 4
-  %v284 = getelementptr inbounds i8, ptr %v277, i64 232
-  store double %arg0, ptr %v284, align 8
-  %v285 = getelementptr inbounds i8, ptr %v277, i64 240
-  store i64 %arg1, ptr %v285, align 8
-  %v286 = getelementptr inbounds i8, ptr %v277, i64 56
-  store ptr %arg2, ptr %v286, align 8
-  %v287 = getelementptr inbounds i8, ptr %v277, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v287, align 8
-  %v288 = getelementptr inbounds i8, ptr %v277, i64 24
-  store { ptr, ptr } %v27, ptr %v288, align 8
-  %v289 = getelementptr inbounds i8, ptr %v277, i64 40
-  store { ptr, ptr } %v29, ptr %v289, align 8
-  %v290 = getelementptr inbounds i8, ptr %v277, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v290, align 8
-  %v291 = getelementptr inbounds i8, ptr %v277, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v291, align 8
-  %v292 = getelementptr inbounds i8, ptr %v277, i64 64
-  store ptr %v96, ptr %v292, align 8
-  %v293 = getelementptr inbounds i8, ptr %v277, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v293, align 8
-  %v294 = getelementptr inbounds i8, ptr %v277, i64 80
-  store { ptr, i64 } %v230, ptr %v294, align 8
-  %v295 = getelementptr inbounds i8, ptr %v277, i64 72
-  store ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", ptr %v295, align 8
-  %v296 = getelementptr inbounds i8, ptr %v277, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v296, align 8
-  %v297 = getelementptr inbounds i8, ptr %v277, i64 96
-  store { ptr, i64 } %v298, ptr %v297, align 8
-  store ptr %v277, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v253 = getelementptr inbounds i8, ptr %v5, i64 0
+  store i8 97, ptr %v253, align 1
+  %v254 = getelementptr inbounds i8, ptr %v5, i64 1
+  store i8 98, ptr %v254, align 1
+  %v255 = load [2 x i8], ptr %v5, align 1
+  store [2 x i8] %v255, ptr %v252, align 1
+  %v256 = getelementptr inbounds i8, ptr %v252, i64 0
+  %v257 = getelementptr i8, ptr %v256, i64 1
+  %v258 = icmp slt i64 1, 0
+  %v259 = call i1 @"llvm.expect.i1"(i1 %v258, i1 false)
+  br i1 %v259, label %bb47, label %bb48
 bb30:
-  %v299 = extractvalue { ptr, ptr } %v27, 1
-  %v300 = icmp eq ptr %v299, null
-  %v301 = call i1 @"llvm.expect.i1"(i1 %v300, i1 false)
-  br i1 %v301, label %bb56, label %bb57
+  br label %bb19
 bb31:
-  %v302 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v303 = getelementptr inbounds i8, ptr %v302, i64 0
-  store ptr %v304, ptr %v303, align 8
-  %v305 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v306 = getelementptr inbounds i8, ptr %v302, i64 8
-  store i64 %v305, ptr %v306, align 8
-  %v307 = getelementptr inbounds i8, ptr %v302, i64 16
-  store i32 7, ptr %v307, align 4
-  %v308 = getelementptr inbounds i8, ptr %v302, i64 20
-  store i32 524293, ptr %v308, align 4
-  %v309 = getelementptr inbounds i8, ptr %v302, i64 232
-  store double %arg0, ptr %v309, align 8
-  %v310 = getelementptr inbounds i8, ptr %v302, i64 240
-  store i64 %arg1, ptr %v310, align 8
-  %v311 = getelementptr inbounds i8, ptr %v302, i64 56
-  store ptr %arg2, ptr %v311, align 8
-  %v312 = getelementptr inbounds i8, ptr %v302, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v312, align 8
-  %v313 = getelementptr inbounds i8, ptr %v302, i64 40
-  store { ptr, ptr } %v29, ptr %v313, align 8
-  %v314 = getelementptr inbounds i8, ptr %v302, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v314, align 8
-  %v315 = getelementptr inbounds i8, ptr %v302, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v315, align 8
-  %v316 = getelementptr inbounds i8, ptr %v302, i64 64
-  store ptr %v96, ptr %v316, align 8
-  %v317 = getelementptr inbounds i8, ptr %v302, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v317, align 8
-  %v318 = getelementptr inbounds i8, ptr %v302, i64 80
-  store { ptr, i64 } %v230, ptr %v318, align 8
-  %v319 = getelementptr inbounds i8, ptr %v302, i64 72
-  store ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", ptr %v319, align 8
-  %v320 = getelementptr inbounds i8, ptr %v302, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v320, align 8
-  %v321 = getelementptr inbounds i8, ptr %v302, i64 96
-  store { ptr, i64 } %v298, ptr %v321, align 8
-  %v322 = getelementptr inbounds i8, ptr %v302, i64 248
-  store double %v323, ptr %v322, align 8
-  store ptr %v302, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v260 = extractvalue { ptr, ptr } %v27, 1
+  %v261 = icmp eq ptr %v260, null
+  %v262 = call i1 @"llvm.expect.i1"(i1 %v261, i1 false)
+  br i1 %v262, label %bb53, label %bb54
 bb32:
-  %v324 = fadd contract double %v323, %v325
-  %v326 = extractvalue { ptr, ptr } %v29, 0
-  %v327 = extractvalue { ptr, ptr } %v29, 1
-  %v328 = icmp eq ptr %v326, @"rtti.type.func.<hash>"
-  %v329 = call i1 @"llvm.expect.i1"(i1 %v328, i1 true)
-  br i1 %v329, label %bb60, label %bb61
+  br label %bb19
 bb33:
-  %v330 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v331 = getelementptr inbounds i8, ptr %v330, i64 0
-  store ptr %v332, ptr %v331, align 8
-  %v333 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v334 = getelementptr inbounds i8, ptr %v330, i64 8
-  store i64 %v333, ptr %v334, align 8
-  %v335 = getelementptr inbounds i8, ptr %v330, i64 16
-  store i32 8, ptr %v335, align 4
-  %v336 = getelementptr inbounds i8, ptr %v330, i64 20
-  store i32 524293, ptr %v336, align 4
-  %v337 = getelementptr inbounds i8, ptr %v330, i64 232
-  store double %arg0, ptr %v337, align 8
-  %v338 = getelementptr inbounds i8, ptr %v330, i64 240
-  store i64 %arg1, ptr %v338, align 8
-  %v339 = getelementptr inbounds i8, ptr %v330, i64 56
-  store ptr %arg2, ptr %v339, align 8
-  %v340 = getelementptr inbounds i8, ptr %v330, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v340, align 8
-  %v341 = getelementptr inbounds i8, ptr %v330, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v341, align 8
-  %v342 = getelementptr inbounds i8, ptr %v330, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v342, align 8
-  %v343 = getelementptr inbounds i8, ptr %v330, i64 64
-  store ptr %v96, ptr %v343, align 8
-  %v344 = getelementptr inbounds i8, ptr %v330, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v344, align 8
-  %v345 = getelementptr inbounds i8, ptr %v330, i64 80
-  store { ptr, i64 } %v230, ptr %v345, align 8
-  %v346 = getelementptr inbounds i8, ptr %v330, i64 72
-  store ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", ptr %v346, align 8
-  %v347 = getelementptr inbounds i8, ptr %v330, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v347, align 8
-  %v348 = getelementptr inbounds i8, ptr %v330, i64 96
-  store { ptr, i64 } %v298, ptr %v348, align 8
-  %v349 = getelementptr inbounds i8, ptr %v330, i64 248
-  store double %v324, ptr %v349, align 8
-  store ptr %v330, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v136 = fadd contract double %v137, %v263
+  %v264 = extractvalue { ptr, ptr } %v29, 0
+  %v265 = extractvalue { ptr, ptr } %v29, 1
+  %v266 = icmp eq ptr %v264, @"rtti.type.func.<hash>"
+  %v267 = call i1 @"llvm.expect.i1"(i1 %v266, i1 true)
+  br i1 %v267, label %bb57, label %bb58
 bb34:
-  %v350 = fadd contract double %v324, %v351
-  %v352 = call double @"llvm.sqrt.f64"(double %arg0)
-  %v353 = load ptr, ptr %v99, align 8
-  %v354 = icmp ne ptr %v353, null
-  %v355 = call i1 @"llvm.expect.i1"(i1 %v354, i1 false)
-  br i1 %v355, label %bb35, label %bb36
+  br label %bb19
 bb35:
-  %v356 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v357 = getelementptr inbounds i8, ptr %v356, i64 0
-  store ptr %v353, ptr %v357, align 8
-  %v358 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v359 = getelementptr inbounds i8, ptr %v356, i64 8
-  store i64 %v358, ptr %v359, align 8
-  %v360 = getelementptr inbounds i8, ptr %v356, i64 16
-  store i32 9, ptr %v360, align 4
-  %v361 = getelementptr inbounds i8, ptr %v356, i64 20
-  store i32 524293, ptr %v361, align 4
-  %v362 = getelementptr inbounds i8, ptr %v356, i64 232
-  store double %arg0, ptr %v362, align 8
-  %v363 = getelementptr inbounds i8, ptr %v356, i64 240
-  store i64 %arg1, ptr %v363, align 8
-  %v364 = getelementptr inbounds i8, ptr %v356, i64 56
-  store ptr %arg2, ptr %v364, align 8
-  %v365 = getelementptr inbounds i8, ptr %v356, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v365, align 8
-  %v366 = getelementptr inbounds i8, ptr %v356, i64 136
-  store { ptr, i64, i64 } %v66, ptr %v366, align 8
-  %v367 = getelementptr inbounds i8, ptr %v356, i64 160
-  store { ptr, i64, i64 } %v143, ptr %v367, align 8
-  %v368 = getelementptr inbounds i8, ptr %v356, i64 64
-  store ptr %v96, ptr %v368, align 8
-  %v369 = getelementptr inbounds i8, ptr %v356, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v369, align 8
-  %v370 = getelementptr inbounds i8, ptr %v356, i64 80
-  store { ptr, i64 } %v230, ptr %v370, align 8
-  %v371 = getelementptr inbounds i8, ptr %v356, i64 72
-  store ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", ptr %v371, align 8
-  %v372 = getelementptr inbounds i8, ptr %v356, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v372, align 8
-  %v373 = getelementptr inbounds i8, ptr %v356, i64 96
-  store { ptr, i64 } %v298, ptr %v373, align 8
-  %v374 = getelementptr inbounds i8, ptr %v356, i64 248
-  store double %v350, ptr %v374, align 8
-  store ptr %v356, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v135 = fadd contract double %v136, %v268
+  %v269 = call double @"llvm.sqrt.f64"(double %arg0)
+  %v113 = load ptr, ptr %v101, align 8
+  %v270 = icmp ne ptr %v113, null
+  %v271 = call i1 @"llvm.expect.i1"(i1 %v270, i1 false)
+  br i1 %v271, label %bb36, label %bb37
 bb36:
-  %v375 = call double @"math.FMA"(double %arg0, double 0x3FF0000000000000, double 0x4000000000000000)
-  %v376 = fadd contract double %v352, %v375
-  %v377 = fadd contract double %v350, %v376
-  %v378 = extractvalue { ptr, i64, i64 } %v66, 1
-  %v379 = icmp uge i64 0, %v378
-  %v380 = call i1 @"llvm.expect.i1"(i1 %v379, i1 false)
-  br i1 %v380, label %bb68, label %bb69
+  br label %bb19
 bb37:
-  %v381 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v382 = getelementptr inbounds i8, ptr %v381, i64 0
-  store ptr %v383, ptr %v382, align 8
-  %v384 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v385 = getelementptr inbounds i8, ptr %v381, i64 8
-  store i64 %v384, ptr %v385, align 8
-  %v386 = getelementptr inbounds i8, ptr %v381, i64 16
-  store i32 10, ptr %v386, align 4
-  %v387 = getelementptr inbounds i8, ptr %v381, i64 20
-  store i32 524293, ptr %v387, align 4
-  %v388 = getelementptr inbounds i8, ptr %v381, i64 112
-  store { ptr, i64, i64 } %arg4, ptr %v388, align 8
-  %v389 = getelementptr inbounds i8, ptr %v381, i64 184
-  store { ptr, i64, i64 } %v202, ptr %v389, align 8
-  %v390 = getelementptr inbounds i8, ptr %v381, i64 80
-  store { ptr, i64 } %v230, ptr %v390, align 8
-  %v391 = getelementptr inbounds i8, ptr %v381, i64 72
-  store ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", ptr %v391, align 8
-  %v392 = getelementptr inbounds i8, ptr %v381, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v392, align 8
-  %v393 = getelementptr inbounds i8, ptr %v381, i64 96
-  store { ptr, i64 } %v298, ptr %v393, align 8
-  %v394 = getelementptr inbounds i8, ptr %v381, i64 240
-  store i64 %v395, ptr %v394, align 8
-  %v396 = getelementptr inbounds i8, ptr %v381, i64 256
-  store i64 %v397, ptr %v396, align 8
-  store ptr %v381, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  %v272 = call double @"math.FMA"(double %arg0, double 0x3FF0000000000000, double 0x4000000000000000)
+  %v273 = fadd contract double %v269, %v272
+  %v274 = fadd contract double %v135, %v273
+  %v275 = extractvalue { ptr, i64, i64 } %v67, 1
+  %v276 = icmp uge i64 0, %v275
+  %v277 = call i1 @"llvm.expect.i1"(i1 %v276, i1 false)
+  br i1 %v277, label %bb65, label %bb66
 bb38:
-  %v398 = add i64 %v397, %v399
-  %v400 = extractvalue { ptr, i64, i64 } %v202, 1
-  %v401 = icmp uge i64 0, %v400
-  %v402 = call i1 @"llvm.expect.i1"(i1 %v401, i1 false)
-  br i1 %v402, label %bb72, label %bb73
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v59, i64 24) nounwind
+  store { ptr, ptr, i64 } %v58, ptr %v59, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v59, i64 24) nounwind
+  br label %bb40
 bb39:
-  %v403 = call ptr @"runtime.coroAllocFrame"(i64 264) nounwind
-  %v404 = getelementptr inbounds i8, ptr %v403, i64 0
-  store ptr %v405, ptr %v404, align 8
-  %v406 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
-  %v407 = getelementptr inbounds i8, ptr %v403, i64 8
-  store i64 %v406, ptr %v407, align 8
-  %v408 = getelementptr inbounds i8, ptr %v403, i64 16
-  store i32 11, ptr %v408, align 4
-  %v409 = getelementptr inbounds i8, ptr %v403, i64 20
-  store i32 524293, ptr %v409, align 4
-  %v410 = getelementptr inbounds i8, ptr %v403, i64 208
-  store { ptr, i64, i64 } %v265, ptr %v410, align 8
-  %v411 = getelementptr inbounds i8, ptr %v403, i64 96
-  store { ptr, i64 } %v298, ptr %v411, align 8
-  %v412 = getelementptr inbounds i8, ptr %v403, i64 240
-  store i64 %v413, ptr %v412, align 8
-  store ptr %v403, ptr %v99, align 8
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  ret i64 undef
+  store { ptr, ptr, i64 } %v58, ptr %v59, align 8
+  br label %bb40
 bb40:
-  %v414 = zext i32 %v415 to i64
-  %v416 = add i64 %v413, %v414
-  %v417 = extractvalue { ptr, i64, i64 } %v265, 1
-  %v418 = add i64 %v416, %v417
-  %v419 = extractvalue { ptr, i64 } %v298, 1
-  %v420 = add i64 %v418, %v419
-  ret i64 %v420
+  %v278 = getelementptr i8, ptr %v6, i64 56
+  store ptr null, ptr %v278, align 8
+  %v279 = getelementptr i8, ptr %v6, i64 64
+  store ptr null, ptr %v279, align 8
+  %v280 = getelementptr i8, ptr %v6, i64 72
+  store ptr null, ptr %v280, align 8
+  %v67 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v36, { ptr, i64, i64 } %v48)
+  %v101 = getelementptr inbounds i8, ptr %v7, i64 8
+  %v120 = load ptr, ptr %v101, align 8
+  %v281 = icmp ne ptr %v120, null
+  %v282 = call i1 @"llvm.expect.i1"(i1 %v281, i1 false)
+  br i1 %v282, label %bb20, label %bb21
 bb41:
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v58, i64 24) nounwind
-  store { ptr, ptr, i64 } %v57, ptr %v58, align 8
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v58, i64 24) nounwind
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v87, i64 24) nounwind
+  store { ptr, ptr, i64 } %v86, ptr %v87, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v87, i64 24) nounwind
   br label %bb43
 bb42:
-  store { ptr, ptr, i64 } %v57, ptr %v58, align 8
+  store { ptr, ptr, i64 } %v86, ptr %v87, align 8
   br label %bb43
 bb43:
-  %v421 = getelementptr i8, ptr %v6, i64 56
-  store ptr null, ptr %v421, align 8
-  %v422 = getelementptr i8, ptr %v6, i64 64
-  store ptr null, ptr %v422, align 8
-  %v423 = getelementptr i8, ptr %v6, i64 72
-  store ptr null, ptr %v423, align 8
-  %v66 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v35, { ptr, i64, i64 } %v47)
-  %v99 = getelementptr inbounds i8, ptr %v7, i64 8
-  %v112 = load ptr, ptr %v99, align 8
-  %v424 = icmp ne ptr %v112, null
-  %v425 = call i1 @"llvm.expect.i1"(i1 %v424, i1 false)
-  br i1 %v425, label %bb19, label %bb20
+  %v283 = getelementptr i8, ptr %v6, i64 72
+  store ptr null, ptr %v283, align 8
+  %v284 = getelementptr i8, ptr %v6, i64 80
+  store ptr null, ptr %v284, align 8
+  %v285 = getelementptr i8, ptr %v6, i64 88
+  store ptr null, ptr %v285, align 8
+  %v97 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v65, { ptr, i64, i64 } %v76)
+  %v119 = load ptr, ptr %v101, align 8
+  %v286 = icmp ne ptr %v119, null
+  %v287 = call i1 @"llvm.expect.i1"(i1 %v286, i1 false)
+  br i1 %v287, label %bb22, label %bb23
 bb44:
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v86, i64 24) nounwind
-  store { ptr, ptr, i64 } %v85, ptr %v86, align 8
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v86, i64 24) nounwind
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v107, i64 24) nounwind
+  store { ptr, ptr, i64 } %v106, ptr %v107, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v107, i64 24) nounwind
   br label %bb46
 bb45:
-  store { ptr, ptr, i64 } %v85, ptr %v86, align 8
+  store { ptr, ptr, i64 } %v106, ptr %v107, align 8
   br label %bb46
 bb46:
-  %v426 = getelementptr i8, ptr %v6, i64 72
-  store ptr null, ptr %v426, align 8
-  %v427 = getelementptr i8, ptr %v6, i64 80
-  store ptr null, ptr %v427, align 8
-  %v428 = getelementptr i8, ptr %v6, i64 88
-  store ptr null, ptr %v428, align 8
-  %v143 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v64, { ptr, i64, i64 } %v75)
-  %v129 = load ptr, ptr %v99, align 8
-  %v429 = icmp ne ptr %v129, null
-  %v430 = call i1 @"llvm.expect.i1"(i1 %v429, i1 false)
-  br i1 %v430, label %bb21, label %bb22
+  %v288 = getelementptr i8, ptr %v6, i64 88
+  store ptr null, ptr %v288, align 8
+  %v289 = getelementptr i8, ptr %v6, i64 96
+  store ptr null, ptr %v289, align 8
+  %v290 = getelementptr i8, ptr %v6, i64 104
+  store ptr null, ptr %v290, align 8
+  %v131 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v99, { ptr, i64, i64 } %v191)
+  %v118 = load ptr, ptr %v101, align 8
+  %v291 = icmp ne ptr %v118, null
+  %v292 = call i1 @"llvm.expect.i1"(i1 %v291, i1 false)
+  br i1 %v292, label %bb26, label %bb27
 bb47:
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v105, i64 24) nounwind
-  store { ptr, ptr, i64 } %v104, ptr %v105, align 8
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v105, i64 24) nounwind
-  br label %bb49
-bb48:
-  store { ptr, ptr, i64 } %v104, ptr %v105, align 8
-  br label %bb49
-bb49:
-  %v431 = getelementptr i8, ptr %v6, i64 88
-  store ptr null, ptr %v431, align 8
-  %v432 = getelementptr i8, ptr %v6, i64 96
-  store ptr null, ptr %v432, align 8
-  %v433 = getelementptr i8, ptr %v6, i64 104
-  store ptr null, ptr %v433, align 8
-  %v202 = call { ptr, i64, i64 } @"(reflect.Value).Call"({ ptr, ptr, i64 } %v97, { ptr, i64, i64 } %v171)
-  %v180 = load ptr, ptr %v99, align 8
-  %v434 = icmp ne ptr %v180, null
-  %v435 = call i1 @"llvm.expect.i1"(i1 %v434, i1 false)
-  br i1 %v435, label %bb25, label %bb26
-bb50:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.panicunsafestringlen"() cold
   unreachable
-bb51:
-  %v436 = ptrtoint ptr %v273 to i64
-  %v437 = icmp eq i64 %v436, 0
-  %v438 = icmp ne i64 1, 0
-  %v439 = and i1 %v437, %v438
-  %v440 = call i1 @"llvm.expect.i1"(i1 %v439, i1 false)
-  br i1 %v440, label %bb52, label %bb53
-bb52:
+bb48:
+  %v293 = ptrtoint ptr %v257 to i64
+  %v294 = icmp eq i64 %v293, 0
+  %v295 = icmp ne i64 1, 0
+  %v296 = and i1 %v294, %v295
+  %v297 = call i1 @"llvm.expect.i1"(i1 %v296, i1 false)
+  br i1 %v297, label %bb49, label %bb50
+bb49:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.panicunsafestringnilptr"() cold
   unreachable
-bb53:
-  %v441 = sub i64 0, %v436
-  %v442 = icmp ugt i64 1, %v441
-  %v443 = call i1 @"llvm.expect.i1"(i1 %v442, i1 false)
-  br i1 %v443, label %bb54, label %bb55
-bb54:
+bb50:
+  %v298 = sub i64 0, %v293
+  %v299 = icmp ugt i64 1, %v298
+  %v300 = call i1 @"llvm.expect.i1"(i1 %v299, i1 false)
+  br i1 %v300, label %bb51, label %bb52
+bb51:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.panicunsafestringlen"() cold
   unreachable
-bb55:
-  %v444 = insertvalue { ptr, i64 } zeroinitializer, ptr %v273, 0
-  %v298 = insertvalue { ptr, i64 } %v444, i64 1, 1
-  %v323 = call double @"llvm.sqrt.f64"(double %arg0)
-  %v279 = load ptr, ptr %v99, align 8
-  %v445 = icmp ne ptr %v279, null
-  %v446 = call i1 @"llvm.expect.i1"(i1 %v445, i1 false)
-  br i1 %v446, label %bb29, label %bb30
-bb56:
+bb52:
+  %v301 = insertvalue { ptr, i64 } zeroinitializer, ptr %v257, 0
+  %v127 = insertvalue { ptr, i64 } %v301, i64 1, 1
+  %v137 = call double @"llvm.sqrt.f64"(double %arg0)
+  %v116 = load ptr, ptr %v101, align 8
+  %v302 = icmp ne ptr %v116, null
+  %v303 = call i1 @"llvm.expect.i1"(i1 %v302, i1 false)
+  br i1 %v303, label %bb30, label %bb31
+bb53:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.f64Wrap.<hash>", ptr @"main.$str.7", i64 4) cold
   unreachable
-bb57:
-  %v447 = load { ptr }, ptr %v299, align 8
-  %v448 = extractvalue { ptr } %v447, 0
-  %v449 = icmp eq ptr %v448, null
-  %v450 = call i1 @"llvm.expect.i1"(i1 %v449, i1 false)
-  br i1 %v450, label %bb58, label %bb59
-bb58:
+bb54:
+  %v304 = load { ptr }, ptr %v260, align 8
+  %v305 = extractvalue { ptr } %v304, 0
+  %v306 = icmp eq ptr %v305, null
+  %v307 = call i1 @"llvm.expect.i1"(i1 %v306, i1 false)
+  br i1 %v307, label %bb55, label %bb56
+bb55:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.checkNil"(ptr null) cold
   unreachable
+bb56:
+  call void @"runtime.setClosureCtx"(ptr %v305) nounwind
+  %v308 = load ptr, ptr %v305, align 8
+  %v309 = getelementptr i8, ptr %v6, i64 40
+  store ptr %v252, ptr %v309, align 8
+  %v263 = call double (double) %v308(double %arg0)
+  %v115 = load ptr, ptr %v101, align 8
+  %v310 = icmp ne ptr %v115, null
+  %v311 = call i1 @"llvm.expect.i1"(i1 %v310, i1 false)
+  br i1 %v311, label %bb32, label %bb33
+bb57:
+  %v312 = phi i1 [ true, %bb33 ], [ false, %bb58 ], [ false, %bb59 ], [ %v313, %bb60 ]
+  %v314 = call i1 @"llvm.expect.i1"(i1 %v312, i1 true)
+  br i1 %v314, label %bb61, label %bb62
+bb58:
+  %v315 = icmp eq ptr %v264, null
+  br i1 %v315, label %bb57, label %bb59
 bb59:
-  call void @"runtime.setClosureCtx"(ptr %v448) nounwind
-  %v451 = load ptr, ptr %v448, align 8
-  %v452 = getelementptr i8, ptr %v6, i64 120
-  store ptr %v268, ptr %v452, align 8
-  %v453 = getelementptr i8, ptr %v6, i64 40
-  store ptr null, ptr %v453, align 8
-  %v325 = call double (double) %v451(double %arg0)
-  %v304 = load ptr, ptr %v99, align 8
-  %v454 = icmp ne ptr %v304, null
-  %v455 = call i1 @"llvm.expect.i1"(i1 %v454, i1 false)
-  br i1 %v455, label %bb31, label %bb32
+  %v316 = getelementptr i8, ptr %v264, i64 16
+  %v317 = getelementptr i8, ptr @"rtti.type.func.<hash>", i64 16
+  %v318 = load i32, ptr %v316, align 4
+  %v319 = load i32, ptr %v317, align 4
+  %v320 = icmp eq i32 %v318, %v319
+  br i1 %v320, label %bb60, label %bb57
 bb60:
-  %v456 = phi i1 [ true, %bb32 ], [ false, %bb61 ], [ false, %bb62 ], [ %v457, %bb63 ]
-  %v458 = call i1 @"llvm.expect.i1"(i1 %v456, i1 true)
-  br i1 %v458, label %bb64, label %bb65
+  %v313 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v264) nounwind
+  br label %bb57
 bb61:
-  %v459 = icmp eq ptr %v326, null
-  br i1 %v459, label %bb60, label %bb62
+  %v321 = icmp eq ptr %v265, null
+  %v322 = call i1 @"llvm.expect.i1"(i1 %v321, i1 false)
+  br i1 %v322, label %bb63, label %bb64
 bb62:
-  %v460 = getelementptr i8, ptr %v326, i64 16
-  %v461 = getelementptr i8, ptr @"rtti.type.func.<hash>", i64 16
-  %v462 = load i32, ptr %v460, align 4
-  %v463 = load i32, ptr %v461, align 4
-  %v464 = icmp eq i32 %v462, %v463
-  br i1 %v464, label %bb63, label %bb60
+  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
+  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v264) cold
+  unreachable
 bb63:
-  %v457 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v326) nounwind
-  br label %bb60
+  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
 bb64:
-  %v465 = icmp eq ptr %v327, null
-  %v466 = call i1 @"llvm.expect.i1"(i1 %v465, i1 false)
-  br i1 %v466, label %bb66, label %bb67
+  call void @"runtime.setClosureCtx"(ptr %v265) nounwind
+  %v323 = load ptr, ptr %v265, align 8
+  %v324 = getelementptr i8, ptr %v6, i64 48
+  store ptr null, ptr %v324, align 8
+  %v268 = call double (double) %v323(double %arg0)
+  %v114 = load ptr, ptr %v101, align 8
+  %v325 = icmp ne ptr %v114, null
+  %v326 = call i1 @"llvm.expect.i1"(i1 %v325, i1 false)
+  br i1 %v326, label %bb34, label %bb35
 bb65:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v326) cold
+  call void @"runtime.checkBounds"(i64 0, i64 %v275) cold
   unreachable
 bb66:
+  %v327 = extractvalue { ptr, i64, i64 } %v67, 0
+  %v328 = getelementptr inbounds [24 x i8], ptr %v327, i64 0
+  %v329 = load { ptr, ptr, i64 }, ptr %v328, align 8
+  %v330 = getelementptr i8, ptr %v6, i64 56
+  store ptr null, ptr %v330, align 8
+  %v331 = call double @"(reflect.Value).Float"({ ptr, ptr, i64 } %v329)
+  %v332 = fadd contract double %v274, %v331
+  %v333 = call i64 @"llvm.fptosi.sat.i64.f64"(double %v332)
+  %v334 = call i64 @"llvm.ctpop.i64"(i64 %arg1)
+  %v335 = add i64 %v333, %v334
+  %v336 = extractvalue { ptr, i64, i64 } %v97, 1
+  %v337 = icmp uge i64 0, %v336
+  %v338 = call i1 @"llvm.expect.i1"(i1 %v337, i1 false)
+  br i1 %v338, label %bb67, label %bb68
+bb67:
+  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
+  call void @"runtime.checkBounds"(i64 0, i64 %v336) cold
+  unreachable
+bb68:
+  %v339 = extractvalue { ptr, i64, i64 } %v97, 0
+  %v340 = getelementptr inbounds [24 x i8], ptr %v339, i64 0
+  %v341 = load { ptr, ptr, i64 }, ptr %v340, align 8
+  %v342 = getelementptr i8, ptr %v6, i64 72
+  store ptr null, ptr %v342, align 8
+  %v343 = call i64 @"(reflect.Value).Int"({ ptr, ptr, i64 } %v341)
+  %v344 = add i64 %v335, %v343
+  %v345 = atomicrmw add ptr %arg2, i64 1 seq_cst, align 8
+  %v346 = add i64 %v345, 1
+  %v347 = icmp eq ptr %arg3, null
+  %v348 = call i1 @"llvm.expect.i1"(i1 %v347, i1 false)
+  br i1 %v348, label %bb69, label %bb70
+bb69:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
   call void @"runtime.checkNil"(ptr null) cold
   unreachable
-bb67:
-  call void @"runtime.setClosureCtx"(ptr %v327) nounwind
-  %v467 = load ptr, ptr %v327, align 8
-  %v468 = getelementptr i8, ptr %v6, i64 48
-  store ptr null, ptr %v468, align 8
-  %v351 = call double (double) %v467(double %arg0)
-  %v332 = load ptr, ptr %v99, align 8
-  %v469 = icmp ne ptr %v332, null
-  %v470 = call i1 @"llvm.expect.i1"(i1 %v469, i1 false)
-  br i1 %v470, label %bb33, label %bb34
-bb68:
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  call void @"runtime.checkBounds"(i64 0, i64 %v378) cold
-  unreachable
-bb69:
-  %v471 = extractvalue { ptr, i64, i64 } %v66, 0
-  %v472 = getelementptr inbounds [24 x i8], ptr %v471, i64 0
-  %v473 = load { ptr, ptr, i64 }, ptr %v472, align 8
-  %v474 = getelementptr i8, ptr %v6, i64 56
-  store ptr null, ptr %v474, align 8
-  %v475 = call double @"(reflect.Value).Float"({ ptr, ptr, i64 } %v473)
-  %v476 = fadd contract double %v377, %v475
-  %v477 = call i64 @"llvm.fptosi.sat.i64.f64"(double %v476)
-  %v478 = call i64 @"llvm.ctpop.i64"(i64 %arg1)
-  %v479 = add i64 %v477, %v478
-  %v480 = extractvalue { ptr, i64, i64 } %v143, 1
-  %v481 = icmp uge i64 0, %v480
-  %v482 = call i1 @"llvm.expect.i1"(i1 %v481, i1 false)
-  br i1 %v482, label %bb70, label %bb71
 bb70:
-  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  call void @"runtime.checkBounds"(i64 0, i64 %v480) cold
-  unreachable
+  %v349 = getelementptr inbounds i8, ptr %arg3, i64 0
+  %v350 = atomicrmw add ptr %v349, i64 1 seq_cst, align 8
+  %v351 = add i64 %v350, 1
+  %v352 = add i64 %v346, %v351
+  %v353 = extractvalue { ptr, i64, i64 } %v131, 1
+  %v354 = icmp uge i64 0, %v353
+  %v355 = call i1 @"llvm.expect.i1"(i1 %v354, i1 false)
+  br i1 %v355, label %bb71, label %bb72
 bb71:
-  %v483 = extractvalue { ptr, i64, i64 } %v143, 0
-  %v484 = getelementptr inbounds [24 x i8], ptr %v483, i64 0
-  %v485 = load { ptr, ptr, i64 }, ptr %v484, align 8
-  %v486 = getelementptr i8, ptr %v6, i64 72
-  store ptr null, ptr %v486, align 8
-  %v487 = call i64 @"(reflect.Value).Int"({ ptr, ptr, i64 } %v485)
-  %v395 = add i64 %v479, %v487
-  %v488 = atomicrmw add ptr %arg2, i64 1 seq_cst, align 8
-  %v397 = add i64 %v488, 1
-  call void @"runtime.setClosureCtx"(ptr %v96) nounwind
-  %v489 = load ptr, ptr %v96, align 8
-  %v490 = getelementptr i8, ptr %v6, i64 16
-  store ptr null, ptr %v490, align 8
-  %v491 = getelementptr i8, ptr %v6, i64 24
-  store ptr null, ptr %v491, align 8
-  %v399 = call i64 (i64) %v489(i64 1)
-  %v383 = load ptr, ptr %v99, align 8
-  %v492 = icmp ne ptr %v383, null
-  %v493 = call i1 @"llvm.expect.i1"(i1 %v492, i1 false)
-  br i1 %v493, label %bb37, label %bb38
-bb72:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  call void @"runtime.checkBounds"(i64 0, i64 %v400) cold
+  call void @"runtime.checkBounds"(i64 0, i64 %v353) cold
   unreachable
+bb72:
+  %v356 = extractvalue { ptr, i64, i64 } %v131, 0
+  %v357 = getelementptr inbounds [24 x i8], ptr %v356, i64 0
+  %v358 = load { ptr, ptr, i64 }, ptr %v357, align 8
+  %v359 = getelementptr i8, ptr %v6, i64 16
+  store ptr null, ptr %v359, align 8
+  %v360 = getelementptr i8, ptr %v6, i64 24
+  store ptr null, ptr %v360, align 8
+  %v361 = getelementptr i8, ptr %v6, i64 88
+  store ptr null, ptr %v361, align 8
+  %v362 = call i64 @"(reflect.Value).Int"({ ptr, ptr, i64 } %v358)
+  %v363 = add i64 %v352, %v362
+  %v364 = add i64 %v344, %v363
+  %v365 = extractvalue { ptr, i64 } %v125, 1
+  %v366 = add i64 %v364, %v365
+  %v367 = extractvalue { ptr, i64, i64 } %arg4, 1
+  %v368 = icmp uge i64 3, %v367
+  %v369 = call i1 @"llvm.expect.i1"(i1 %v368, i1 false)
+  br i1 %v369, label %bb73, label %bb75
 bb73:
-  %v494 = extractvalue { ptr, i64, i64 } %v202, 0
-  %v495 = getelementptr inbounds [24 x i8], ptr %v494, i64 0
-  %v496 = load { ptr, ptr, i64 }, ptr %v495, align 8
-  %v497 = getelementptr i8, ptr %v6, i64 88
-  store ptr null, ptr %v497, align 8
-  %v498 = call i64 @"(reflect.Value).Int"({ ptr, ptr, i64 } %v496)
-  %v499 = add i64 %v398, %v498
-  %v500 = add i64 %v395, %v499
-  %v501 = extractvalue { ptr, i64 } %v230, 1
-  %v413 = add i64 %v500, %v501
-  call void @"runtime.setClosureCtx"(ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval") nounwind
-  %v502 = load ptr, ptr @"main.ShowcaseSpecialFuncs5Forms$mval2$fval", align 8
-  %v503 = getelementptr i8, ptr %v6, i64 32
-  store ptr null, ptr %v503, align 8
-  %v504 = getelementptr i8, ptr %v6, i64 104
-  store ptr null, ptr %v504, align 8
-  %v415 = call i32 ({ ptr, i64, i64 }) %v502({ ptr, i64, i64 } %arg4)
-  %v405 = load ptr, ptr %v99, align 8
-  %v505 = icmp ne ptr %v405, null
-  %v506 = call i1 @"llvm.expect.i1"(i1 %v505, i1 false)
-  br i1 %v506, label %bb39, label %bb74
-bb74:
   call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
-  br label %bb40
+  call void @"runtime.checkBounds"(i64 3, i64 %v367) cold
+  unreachable
+bb74:
+  %v370 = getelementptr inbounds i8, ptr %v34, i64 3
+  %v371 = load i8, ptr %v370, align 1
+  %v372 = getelementptr inbounds i8, ptr %v34, i64 0
+  %v373 = load i8, ptr %v372, align 1
+  %v374 = zext i8 %v373 to i32
+  %v375 = getelementptr inbounds i8, ptr %v34, i64 1
+  %v376 = load i8, ptr %v375, align 1
+  %v377 = zext i8 %v376 to i32
+  %v378 = shl i32 %v377, 8
+  %v379 = or i32 %v374, %v378
+  %v380 = getelementptr inbounds i8, ptr %v34, i64 2
+  %v381 = load i8, ptr %v380, align 1
+  %v382 = zext i8 %v381 to i32
+  %v383 = shl i32 %v382, 16
+  %v384 = or i32 %v379, %v383
+  %v385 = getelementptr inbounds i8, ptr %v34, i64 3
+  %v386 = load i8, ptr %v385, align 1
+  %v387 = zext i8 %v386 to i32
+  %v388 = shl i32 %v387, 24
+  %v389 = or i32 %v384, %v388
+  %v390 = zext i32 %v389 to i64
+  %v391 = add i64 %v366, %v390
+  %v392 = extractvalue { ptr, i64, i64 } %v133, 1
+  %v393 = add i64 %v391, %v392
+  %v394 = extractvalue { ptr, i64 } %v127, 1
+  %v395 = add i64 %v393, %v394
+  ret i64 %v395
+bb75:
+  call void @"runtime.gcPop"(ptr %v7, ptr %v6) nounwind
+  br label %bb74
 }
 
 define i32 @showcase_cdecl_inc(i32 %arg0) personality ptr @__llgo_eh_personality {
