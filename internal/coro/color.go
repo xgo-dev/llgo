@@ -42,6 +42,8 @@ func colorAndPackSlots(
 	maxInterf int,
 	allowAddrCast bool,
 	preservedVals map[ssa.ValueID]bool,
+	inlineVal ssa.ValueID,
+	inlineType goir.Type,
 ) (map[ssa.ValueID]int, []slotCastMode, bool) {
 	valToSlot := make(map[ssa.ValueID]int, len(allSpilled))
 	wordSize := fl.ABI.WordSize
@@ -81,12 +83,16 @@ func colorAndPackSlots(
 	singlePtr := make([]bool, len(allSpilled))
 	sameInt := make([]bool, len(allSpilled))
 	for i, vid := range allSpilled {
+		isInline := vid == inlineVal && inlineType.Valid()
 		t := fn.Value(vid).Type()
+		if isInline {
+			t = inlineType
+		}
 		types[i] = t
 		hp := typeHasFramePtrs(t, uintptrEscapes)
 		hasPtr[i] = hp
-		singlePtr[i] = t.HasPointers() && isSingleWordGCPtr(t, wordSize)
-		sameInt[i] = !hp && isSameWidthIntSlotType(t, uintptrEscapes)
+		singlePtr[i] = !isInline && t.HasPointers() && isSingleWordGCPtr(t, wordSize)
+		sameInt[i] = !isInline && !hp && isSameWidthIntSlotType(t, uintptrEscapes)
 	}
 
 	// Partition spilled values into explicit equivalence classes for ssa.ColorCompatible:
@@ -110,6 +116,11 @@ func colorAndPackSlots(
 	var typeClassIDs []int32
 
 	for i, t := range types {
+		if allSpilled[i] == inlineVal && inlineType.Valid() {
+			classOf[i] = nextClass
+			nextClass++
+			continue
+		}
 		if singlePtr[i] {
 			classOf[i] = 0
 			continue

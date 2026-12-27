@@ -213,6 +213,11 @@ func (c *sharedSuspCollector) finalize(
 			stSz := h.pkg.Type(stTID).Size()
 			emitPromo := func(blk ssa.BlockID, memIn ssa.ValueID) ssa.ValueID {
 				pb := fb.Block(blk)
+				if plan.deferStateInline {
+					dstPtr := pb.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+c.deferStateSlot), 0, 0, framePtr).ID()
+					_, mCopy := pb.AddMemOp(goir.OpMemCopy, memIn, stSz, 0, 0, nil, dstPtr, deferStVal)
+					return mCopy.ID()
+				}
 				heapRes, mHeap := pb.AddMemOp(goir.OpHeapAlloc, memIn, 0, 0, stTID, []goir.TypeID{stPtrTID})
 				if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
 					heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
@@ -322,7 +327,9 @@ func (c *sharedResuspCollector) addEdge(
 	// shared bResuspCommon header+publish+return epilogue.
 	m, err := emitSpillAndZeroDead(
 		h, e.fb, bEdge, curMem, e.framePtr, site, e.plan, e.slotTIDs,
-		func(origV ssa.ValueID) bool { return e.ssa.alreadyInFrame(nid, origV) },
+		func(origV ssa.ValueID) bool {
+			return (e.plan.deferStateInline && origV == e.plan.deferStateVal) || e.ssa.alreadyInFrame(nid, origV)
+		},
 		func(slotIdx int32) bool { return e.ssa.alreadyZeroSlot(nid, slotIdx) },
 		func(origV ssa.ValueID) (ssa.ValueID, error) {
 			return e.lookupAt(nid, segTuples, origV)

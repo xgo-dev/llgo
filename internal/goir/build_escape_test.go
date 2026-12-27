@@ -279,3 +279,46 @@ func CrossPkgCall(a *int, b *byte, c *uint16) uintptr {
 			got, appPkg.Func("example.com/app.CrossPkgCall").String())
 	}
 }
+
+func TestClosureEnvReturnAndPanicMarksEnvFieldEscaping(t *testing.T) {
+	src := `package envret
+
+func MakeReturner(p *int) func() *int {
+	return func() *int { return p }
+}
+
+func MakePanicker(p *int) func() {
+	return func() { panic(p) }
+}
+
+func MakeReader(p *int) func() int {
+	return func() int { return *p }
+}
+`
+	pkg := buildFromSource(t, "example.com/envret", src, nil, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+
+	retFS, ok := sum.Func("example.com/envret.MakeReturner$func1")
+	if !ok {
+		t.Fatal("missing MakeReturner$func1 summary")
+	}
+	if retFS.Escape.EnvFieldNoEscapeMask&1 != 0 {
+		t.Fatalf("closure returning env capture must mark env field 0 escaping: %+v", retFS.Escape)
+	}
+
+	panicFS, ok := sum.Func("example.com/envret.MakePanicker$func1")
+	if !ok {
+		t.Fatal("missing MakePanicker$func1 summary")
+	}
+	if panicFS.Escape.EnvFieldNoEscapeMask&1 != 0 {
+		t.Fatalf("closure panicking with env capture must mark env field 0 escaping: %+v", panicFS.Escape)
+	}
+
+	readFS, ok := sum.Func("example.com/envret.MakeReader$func1")
+	if !ok {
+		t.Fatal("missing MakeReader$func1 summary")
+	}
+	if readFS.Escape.EnvFieldNoEscapeMask&1 == 0 {
+		t.Fatalf("closure only dereferencing env capture should keep env field 0 non-escaping: %+v", readFS.Escape)
+	}
+}

@@ -221,6 +221,10 @@ func findPromotedAllocs(
 						if siteSet[uid] || facts == nil {
 							// Passed directly to a suspending call or unknown escape facts.
 							unsafe = true
+						} else if uv.SymName() == "internal/abi.NoEscape" {
+							if !noEscapeCallSafeAcrossSuspends(fn, ptrID, derived, uv, siteSet, rawLive, users, retControls) {
+								unsafe = true
+							}
 						} else {
 							esc := lookupFuncEscape(pkg, facts, uv.SymName())
 							for ai := range uv.NumArgs() {
@@ -280,4 +284,141 @@ func findPromotedAllocs(
 	}
 
 	return promoted, promotedList
+}
+
+// noEscapeCallSafeAcrossSuspends verifies that the pointer returned by
+// internal/abi.NoEscape(p) never crosses a coroutine suspend site, is never
+// passed to a suspending call, never escapes via return/exit or memory store,
+// and only feeds non-suspending calls with non-pointer (or unused) results.
+func noEscapeCallSafeAcrossSuspends(
+	fn goir.Func,
+	allocPtrID ssa.ValueID,
+	derived map[ssa.ValueID]bool,
+	noEscCall goir.Value,
+	siteSet map[ssa.ValueID]bool,
+	rawLive []bitvec.BitVec,
+	users map[ssa.ValueID][]ssa.ValueID,
+	retControls map[ssa.ValueID]bool,
+) bool {
+	callID := noEscCall.ID()
+	seen := make(map[ssa.ValueID]bool, 4)
+	var queue []ssa.ValueID
+	push := func(id ssa.ValueID) {
+		if !seen[id] {
+			seen[id] = true
+			queue = append(queue, id)
+		}
+	}
+	if noEscCall.Type().IsTuple() {
+		for _, selID := range users[callID] {
+			sv := fn.Value(selID)
+			if sv.Op() != goir.OpSelectN {
+				return false
+			}
+			if !sv.IsMemory() {
+				push(selID)
+			}
+		}
+	} else if !noEscCall.IsMemory() {
+		push(callID)
+	}
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for si := range rawLive {
+			if rawLive[si].Get(int32(cur)) {
+				return false
+			}
+		}
+		if retControls[cur] {
+			return false
+		}
+		for _, uid := range users[cur] {
+			uv := fn.Value(uid)
+			switch uv.Op() {
+			case goir.OpConvert, goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+				goir.OpPhi, goir.OpSelectN:
+				push(uid)
+			case goir.OpLoad, goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpMemZero, goir.OpKeepAlive,
+				goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
+			case goir.OpStore:
+				if uv.NumArgs() < 2 {
+					return false
+				}
+				if uv.ArgID(1) == cur {
+					// Allow a self-referential abi.NoEscape store into a field of
+					// the same non-cross-suspend allocation (e.g. strings.Builder's
+					// b.addr = (*Builder)(abi.NoEscape(unsafe.Pointer(b)))) when
+					// the slot is never whole-loaded and every load from dst is
+					// strictly compared (never dereferenced or escaped).
+					dst := uv.ArgID(0)
+					if !derived[dst] || !selfNoEscapeStoreOnlyCompared(fn, allocPtrID, dst, uid, users, retControls) {
+						return false
+					}
+				}
+			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall:
+				if siteSet[uid] {
+					return false
+				}
+				if uv.Type().IsTuple() {
+					for _, selID := range users[uid] {
+						sv := fn.Value(selID)
+						if sv.Op() != goir.OpSelectN {
+							return false
+						}
+						if !sv.IsMemory() && sv.Type().HasPointers() && (len(users[selID]) > 0 || retControls[selID]) {
+							return false
+						}
+					}
+				} else if !uv.IsMemory() && uv.Type().HasPointers() && (len(users[uid]) > 0 || retControls[uid]) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func selfNoEscapeStoreOnlyCompared(
+	fn goir.Func,
+	allocPtrID ssa.ValueID,
+	dst ssa.ValueID,
+	storeID ssa.ValueID,
+	users map[ssa.ValueID][]ssa.ValueID,
+	retControls map[ssa.ValueID]bool,
+) bool {
+	// Ensure the struct containing dst is never whole-loaded (which could copy
+	// the self-pointer out of the allocation).
+	for _, uid := range users[allocPtrID] {
+		if fn.Value(uid).Op() == goir.OpLoad {
+			return false
+		}
+	}
+	// Every load from dst must strictly feed comparisons or nil checks.
+	for _, uid := range users[dst] {
+		if uid == storeID {
+			continue
+		}
+		uv := fn.Value(uid)
+		switch uv.Op() {
+		case goir.OpLoad:
+			if retControls[uid] {
+				return false
+			}
+			for _, luid := range users[uid] {
+				switch fn.Value(luid).Op() {
+				case goir.OpCmpEQ, goir.OpCmpNE, goir.OpNilCheck:
+				default:
+					return false
+				}
+			}
+		case goir.OpMemZero:
+		default:
+			return false
+		}
+	}
+	return true
 }

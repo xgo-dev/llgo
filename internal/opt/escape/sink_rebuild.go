@@ -39,6 +39,8 @@ func computeSSALiveBlocks(
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	reachable []bool,
+	allocBlk ssa.BlockID,
+	allocPos int,
 	inRegionEntry []int,
 	siteBlkIdx map[ssa.BlockID]int,
 	sites []allocMatSite,
@@ -51,17 +53,25 @@ func computeSSALiveBlocks(
 	var work []ssa.BlockID
 
 	markLive := func(b ssa.BlockID) {
+		if b == allocBlk {
+			return
+		}
 		if !liveIn[b] {
 			liveIn[b] = true
 			work = append(work, b)
 		}
 	}
 
+	hasKillBeforeUse[allocBlk] = true
 	for _, bid := range rpo {
 		if inRegionEntry[bid] > 0 {
 			continue
 		}
 		b := fn.Block(bid)
+		startPos := 0
+		if bid == allocBlk {
+			startPos = allocPos + 1
+		}
 		stopPos := b.NumValues()
 		needAtStop := false
 		if rIdx := siteBlkIdx[bid]; rIdx > 0 {
@@ -69,8 +79,8 @@ func computeSSALiveBlocks(
 			stopPos = s.pos
 			needAtStop = !s.isWrite
 		}
-		seenWrite := false
-		for vi := range stopPos {
+		seenWrite := bid == allocBlk
+		for vi := startPos; vi < stopPos; vi++ {
 			v := b.Value(vi)
 			if isWholeLoadFrom(v, ptrID, elemT) {
 				if !seenWrite {
@@ -189,6 +199,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 	wiredPreds := make([][]wiredEdge, nBlocks)
 	emittedPhis := make([][]goir.Value, nBlocks)
 	oldPhis := make([][]goir.Value, nBlocks)
+	exitLiveMem := make([]ssa.ValueID, nBlocks)
 
 	type planState struct {
 		plan       *allocSplitPlan
@@ -203,7 +214,8 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 	allocByID := make(map[ssa.ValueID]*planState, len(plans))
 	ptrByID := make(map[ssa.ValueID]*planState, len(plans))
 	memOutByID := make(map[ssa.ValueID]*planState, len(plans))
-	matByVal := make(map[ssa.ValueID]*planState)
+	matByVal := make(map[ssa.ValueID][]*planState)
+	matAtEnd := make(map[ssa.BlockID][]*planState)
 	for i := range plans {
 		p := &plans[i]
 		states[i] = planState{
@@ -218,7 +230,10 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 		ptrByID[p.ptrID] = st
 		memOutByID[p.memOutID] = st
 		for vid := range p.matByVal {
-			matByVal[vid] = st
+			matByVal[vid] = append(matByVal[vid], st)
+		}
+		for bid := range p.matAtEnd {
+			matAtEnd[bid] = append(matAtEnd[bid], st)
 		}
 	}
 
@@ -233,7 +248,12 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 		return -1
 	}
 
-	resolvePhiArg := func(arg ssa.ValueID, predBlk ssa.BlockID) ssa.ValueID {
+	resolvePhiArg := func(oldPhi goir.Value, arg ssa.ValueID, predBlk ssa.BlockID) ssa.ValueID {
+		if oldPhi.IsMemory() {
+			if em := exitLiveMem[predBlk]; em != ssa.NoValue {
+				return em
+			}
+		}
 		if st, ok := ptrByID[arg]; ok {
 			if rIdx := st.plan.inRegionExit[predBlk]; rIdx > 0 {
 				return st.regionPtr[rIdx]
@@ -275,7 +295,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 				oldPhi := oldPhis[tgtOld][pi]
 				incomings = append(incomings, goir.PhiIncoming{
 					Phi:   newPhi.ID(),
-					Value: resolvePhiArg(oldPhi.ArgID(oldPredIdx), oldBid),
+					Value: resolvePhiArg(oldPhi, oldPhi.ArgID(oldPredIdx), oldBid),
 				})
 			}
 			for i := range states {
@@ -316,7 +336,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 			preds := wiredPreds[oldBid]
 			phiArgs := make([]ssa.ValueID, len(preds))
 			for k, wp := range preds {
-				phiArgs[k] = resolvePhiArg(v.ArgID(wp.oldPredIdx), wp.oldPredBid)
+				phiArgs[k] = resolvePhiArg(v, v.ArgID(wp.oldPredIdx), wp.oldPredBid)
 			}
 			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
 			newPhi.SetFlags(v.Flags())
@@ -345,7 +365,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 				newPhi := curBlk.AddPhi(st.plan.elemTID, phiArgs...)
 				st.emittedPhi[oldBid] = newPhi
 				st.curVal = newPhi.ID()
-			} else if oldBid == 0 {
+			} else if oldBid == 0 || oldBid == st.plan.allocBlk || !dt.Dominates(st.plan.allocBlk, oldBid) {
 				st.curVal = ssa.NoValue
 			} else {
 				st.curVal = st.outVal[dt.IDom(oldBid)]
@@ -374,7 +394,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 
 			if st, ok := allocByID[vid]; ok {
 				if st.plan.needInitZero {
-					zv := curBlk.AddOp(goir.OpConstZero, st.plan.elemTID, ssa.NoValue, 0, 0, 0)
+					zv := emitTypedZero(pkg, curBlk, st.plan.elemTID)
 					st.curVal = zv.ID()
 				}
 				continue
@@ -388,10 +408,10 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 				continue
 			}
 
-			if st, ok := matByVal[vid]; ok {
-				rIdx := st.plan.matByVal[vid]
-				site := st.plan.sites[rIdx-1]
-				if site.isWrite {
+			if mats := matByVal[vid]; len(mats) > 0 {
+				if len(mats) == 1 && mats[0].plan.sites[mats[0].plan.matByVal[vid]-1].isWrite {
+					st := mats[0]
+					rIdx := st.plan.matByVal[vid]
 					memIn := resolveMem(v.MemoryArg())
 					res, m1 := curBlk.AddMemOp(goir.OpAlloc, memIn, 0, 0, st.plan.elemTID, []goir.TypeID{st.plan.ptrTID})
 					res[0].Arg(0).SetLoc(v.Loc())
@@ -411,15 +431,18 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 					curLiveMem = m2.ID()
 					continue
 				}
-				res, m1 := curBlk.AddMemOp(goir.OpAlloc, curLiveMem, 0, 0, st.plan.elemTID, []goir.TypeID{st.plan.ptrTID})
-				res[0].Arg(0).SetLoc(v.Loc())
-				res[0].Arg(0).SetInlSite(v.InlSite())
-				_, m2 := curBlk.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, res[0].ID(), st.curVal)
-				m2.SetLoc(v.Loc())
-				m2.SetInlSite(v.InlSite())
-				st.regionPtr[rIdx] = res[0].ID()
-				st.inRegion = rIdx
-				curLiveMem = m2.ID()
+				for _, st := range mats {
+					rIdx := st.plan.matByVal[vid]
+					res, m1 := curBlk.AddMemOp(goir.OpAlloc, curLiveMem, 0, 0, st.plan.elemTID, []goir.TypeID{st.plan.ptrTID})
+					res[0].Arg(0).SetLoc(v.Loc())
+					res[0].Arg(0).SetInlSite(v.InlSite())
+					_, m2 := curBlk.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, res[0].ID(), st.curVal)
+					m2.SetLoc(v.Loc())
+					m2.SetInlSite(v.InlSite())
+					st.regionPtr[rIdx] = res[0].ID()
+					st.inRegion = rIdx
+					curLiveMem = m2.ID()
+				}
 			}
 
 			if v.NumArgs() >= 1 {
@@ -428,7 +451,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 						if v.Op() == goir.OpStore {
 							st.curVal = resolveArg(v.ArgID(1))
 						} else {
-							zv := curBlk.AddOp(goir.OpConstZero, st.plan.elemTID, ssa.NoValue, 0, 0, 0)
+							zv := emitTypedZero(pkg, curBlk, st.plan.elemTID)
 							st.curVal = zv.ID()
 						}
 						memIn := resolveMem(v.MemoryArg())
@@ -452,6 +475,21 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 			}
 		}
 
+		if mats := matAtEnd[oldBid]; len(mats) > 0 {
+			for _, st := range mats {
+				rIdx := st.plan.matAtEnd[oldBid]
+				res, m1 := curBlk.AddMemOp(goir.OpAlloc, curLiveMem, 0, 0, st.plan.elemTID, []goir.TypeID{st.plan.ptrTID})
+				res[0].Arg(0).SetLoc(ob.TermLoc())
+				res[0].Arg(0).SetInlSite(ob.TermInlSite())
+				_, m2 := curBlk.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, res[0].ID(), st.curVal)
+				m2.SetLoc(ob.TermLoc())
+				m2.SetInlSite(ob.TermInlSite())
+				st.regionPtr[rIdx] = res[0].ID()
+				st.inRegion = rIdx
+				curLiveMem = m2.ID()
+			}
+		}
+
 		for i := range states {
 			st := &states[i]
 			if rIdx := st.plan.exitBlocks[oldBid]; rIdx > 0 {
@@ -462,6 +500,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 			}
 		}
 
+		exitLiveMem[oldBid] = curLiveMem
 		wireTerminator(oldBid, curBlk)
 	}
 

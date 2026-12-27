@@ -540,7 +540,7 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 		}
 		if n.endSiteIdx >= 0 {
 			for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
-				if p.alreadyInFrame(nid, lv) {
+				if (plan.deferStateInline && lv == plan.deferStateVal) || p.alreadyInFrame(nid, lv) {
 					continue
 				}
 				if err := demandVal(lv, nid); err != nil {

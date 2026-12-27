@@ -31,18 +31,20 @@ const (
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
 type funcPlan struct {
-	dt              *ssa.DomTree
-	reachable       []bool
-	layout          *FrameLayout
-	sites           []siteInfo
-	sitesByBlock    map[ssa.BlockID][]int // ordered site indices within each block
-	valToSlot       map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
-	slotCast        []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
-	promotedAllocs  map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
-	uncondRemat     map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
-	deferUnwindSym  string                // synthesized fn$deferUnwind symbol when defers were desugared
-	deferStateVal   ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
-	tailPassthrough bool                  // true when all suspend sites are pure tail calls (no $resume)
+	dt               *ssa.DomTree
+	reachable        []bool
+	layout           *FrameLayout
+	sites            []siteInfo
+	sitesByBlock     map[ssa.BlockID][]int // ordered site indices within each block
+	valToSlot        map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
+	slotCast         []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
+	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
+	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
+	deferUnwindSym   string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferStateVal    ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
+	deferStateTID    goir.TypeID           // struct TypeID of fn$deferState when embedded inline in frame
+	deferStateInline bool                  // true when small stack $deferState is embedded inline inside F$frame
+	tailPassthrough  bool                  // true when all suspend sites are pure tail calls (no $resume)
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
@@ -267,12 +269,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// When defers are desugared for panic/recover unwind, keep every non-zero-sized
-	// named result slot live across all dominated suspend sites so findPromotedAllocs
-	// promotes it to heap and assigns it a dedicated frame slot readable from $resume's
-	// recover return block.
+	// When defers are desugared and at least one deferred call may invoke
+	// recover(), keep every non-zero-sized named result slot live across all
+	// dominated suspend sites so findPromotedAllocs promotes it to heap and
+	// assigns it a dedicated frame slot readable from $resume's recover return.
 	var trackedNamedRes []ssa.ValueID
-	if deferUnwindSym != "" && fn.NumResultSlots() > 0 {
+	if deferUnwindSym != "" && fn.NumResultSlots() > 0 && coroDeferMayRecover(pkg, deferUnwindSym) {
 		sig := fn.Sig()
 		nRes := min(fn.NumResultSlots(), sig.NumResults())
 		trackedNamedRes = make([]ssa.ValueID, sig.NumResults())
@@ -300,12 +302,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		pkg, fn, rpo, loops, sites, sitesByBlock, rawLive,
 		scan.hasNonDStackAlloc, facts,
 	)
+	var deferStateTID goir.TypeID
+	var deferStateInline bool
 	if deferStateVal != ssa.NoValue {
 		if stSrc := fn.Value(deferStateVal); stSrc.Op() == goir.OpSelectN && stSrc.NumArgs() > 0 && stSrc.Arg(0).Op() == goir.OpAlloc {
 			allocID := stSrc.ArgID(0)
 			if promotedAllocs[allocID] {
 				delete(promotedAllocs, allocID)
 				promotedList = slices.DeleteFunc(promotedList, func(id ssa.ValueID) bool { return id == allocID })
+			}
+			if stTID := stSrc.Arg(0).AuxType(); stTID != 0 {
+				if stT := pkg.Type(stTID); stT.Valid() && stT.Size() > 0 && !isLargeAggregateSlot(stT) {
+					deferStateTID = stTID
+					deferStateInline = true
+				}
 			}
 		}
 	}
@@ -450,9 +460,17 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	var inlineDeferVal ssa.ValueID
+	var inlineDeferType goir.Type
+	if deferStateInline {
+		inlineDeferVal = deferStateVal
+		inlineDeferType = pkg.Type(deferStateTID)
+	}
+
 	allowAddrCast := len(sites) < 3
 	valToSlot, slotCast, usedLinear := colorAndPackSlots(
 		fn, fl, allSpilled, siteLiveLists, maxInterf, allowAddrCast, preservedVals,
+		inlineDeferVal, inlineDeferType,
 	)
 	fl.linearSlotFallback = usedLinear
 
@@ -495,17 +513,19 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	plan := &funcPlan{
-		dt:             dt,
-		reachable:      reachable,
-		layout:         fl,
-		sites:          sites,
-		sitesByBlock:   sitesByBlock,
-		valToSlot:      valToSlot,
-		slotCast:       slotCast,
-		promotedAllocs: promotedAllocs,
-		uncondRemat:    uncondRemat,
-		deferUnwindSym: deferUnwindSym,
-		deferStateVal:  deferStateVal,
+		dt:               dt,
+		reachable:        reachable,
+		layout:           fl,
+		sites:            sites,
+		sitesByBlock:     sitesByBlock,
+		valToSlot:        valToSlot,
+		slotCast:         slotCast,
+		promotedAllocs:   promotedAllocs,
+		uncondRemat:      uncondRemat,
+		deferUnwindSym:   deferUnwindSym,
+		deferStateVal:    deferStateVal,
+		deferStateTID:    deferStateTID,
+		deferStateInline: deferStateInline,
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err
@@ -629,6 +649,53 @@ func isSingleWordGCPtr(t goir.Type, wordSize int64) bool {
 // markTypePtrWords marks every word index (relative to frame offset 0, stride
 // wordSize) that holds a GC-scannable pointer inside a value of type t placed
 // at byte offset baseOffset.
+// coroDeferMayRecover reports whether any deferred function invoked by the
+// synthesized $deferUnwind helper could directly call recover(). Per the Go
+// spec, recover() only intercepts a panic when invoked directly inside a
+// deferred function, so inspecting each direct intra-package defer target for
+// OpRecover is strictly sound (indirect or external callees return true).
+func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
+	if pkg == nil || deferUnwindSym == "" {
+		return true
+	}
+	unw := pkg.Func(deferUnwindSym)
+	if !unw.Valid() || !unw.IsDefined() {
+		return true
+	}
+	for bi := range unw.NumBlocks() {
+		b := unw.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op() {
+			case goir.OpCallIndirect, goir.OpIfaceCall:
+				return true
+			case goir.OpCall:
+				sym := v.SymName()
+				if sym == deferUnwindSym {
+					continue
+				}
+				callee := pkg.Func(sym)
+				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func coroFuncHasRecover(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpRecover {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func alignUp(offset, align int64) int64 {
 	if align <= 1 {
 		return offset

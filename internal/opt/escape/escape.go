@@ -57,15 +57,34 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return fmt.Errorf("escape: expected mutable working package from opt.Run")
 	}
 
+	promoteReadOnlyClosureCaptures(pkg, facts)
+
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if !fn.IsDefined() {
 			continue
 		}
+		for range 2 {
+			if !eliminateReadOnlyStructAllocs(pkg, fn) {
+				break
+			}
+			fn = pkg.FuncAt(fi)
+		}
+		if sinkColdClosures(pkg, fn) {
+			fn = pkg.FuncAt(fi)
+		}
 		edits, splitPlans := analyzeFunc(pkg, fn, facts, opts, true)
+		rebuilt := false
 		if len(splitPlans) > 0 {
 			rebuildWithSplitAllocs(pkg, fn, splitPlans)
 			fn = pkg.FuncAt(fi)
+			rebuilt = true
+		}
+		if trimNoEscapeAllocLoads(pkg, fn) {
+			fn = pkg.FuncAt(fi)
+			rebuilt = true
+		}
+		if rebuilt {
 			edits, _ = analyzeFunc(pkg, fn, facts, opts, false)
 		}
 		if len(edits) == 0 {
@@ -432,7 +451,33 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 				}
 
-			case goir.OpCallIndirect, goir.OpLLVMIntrinsic:
+			case goir.OpCallIndirect:
+				if v.NumArgs() >= 1 {
+					if calleeSym, cloID, ok := resolveStaticFuncVal(fn, v.ArgID(0)); ok {
+						callee := pkg.Func(calleeSym)
+						if !callee.Valid() || !callee.HasUintptrEscapes() {
+							es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
+							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, addFlow)
+							if cloID != ssa.NoValue {
+								cloV := fn.Value(cloID)
+								for ci := range cloV.NumArgs() {
+									capArg := cloV.ArgID(ci)
+									mutated[capArg] = true
+									if es.EnvFieldEscapes(ci) {
+										escapes[capArg] = true
+									}
+								}
+							}
+							continue
+						}
+					}
+				}
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
+			case goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true

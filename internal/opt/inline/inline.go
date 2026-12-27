@@ -255,7 +255,8 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 			b := f.BlockAt(bi)
 			for vi := range b.NumValues() {
 				v := b.Value(vi)
-				if v.Op() == goir.OpCall {
+				switch v.Op() {
+				case goir.OpCall:
 					sym := v.SymName()
 					if targetIdx, ok := idxBySym[sym]; ok {
 						localCalls[sym]++
@@ -263,6 +264,11 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 							seen[targetIdx] = true
 							adj[i] = append(adj[i], targetIdx)
 						}
+					}
+				case goir.OpMakeClosure, goir.OpFuncAddr:
+					if targetIdx, ok := idxBySym[v.SymName()]; ok && targetIdx != i && !seen[targetIdx] {
+						seen[targetIdx] = true
+						adj[i] = append(adj[i], targetIdx)
 					}
 				}
 			}
@@ -429,7 +435,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	pkgSuppressLoopPreempt := pkg.Policy().SuppressLoopPreempt()
 
-	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
+	canInlineSite := func(caller goir.Func, callVal goir.Value, argOffset int, callee goir.Func, cost int32, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
 		if callee.Sym() == caller.Sym() {
 			return false
 		}
@@ -444,11 +450,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			return false
 		}
 		sig := callee.Sig()
-		if sig.NumParams() != callVal.NumArgs() {
+		if sig.NumParams() != callVal.NumArgs()-argOffset {
 			return false
 		}
 		for i := range sig.NumParams() {
-			if !sig.Param(i).Identical(caller.Value(callVal.ArgID(i)).Type()) {
+			if !sig.Param(i).Identical(caller.Value(callVal.ArgID(i + argOffset)).Type()) {
 				return false
 			}
 		}
@@ -471,17 +477,18 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		callee        goir.Func
 		crossPkg      bool
 		runtimeHelper bool
+		captures      []ssa.ValueID
+		envPlan       *closureEnvPlan
 	}
 
-	// Main bottom-up inlining pass: expands intra-package callees, IPA-recorded
-	// cross-package InlineCandidates, and tiny (<= 25 cost) audited runtime
-	// linkname wrappers so small intra-package helpers (like sync.Pool.pin) are
-	// inlined into callers before medium runtime helpers expand inside them.
+	// Main bottom-up inlining pass: expands intra-package callees, known-local
+	// indirect closures, IPA-recorded cross-package InlineCandidates, and tiny
+	// (<= 25 cost) audited runtime linkname wrappers.
 	for _, fi := range order {
 		inlinedTotal := 0
 		for round := range 3 {
 			caller := pkg.FuncAt(fi)
-			if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
+			if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall|goir.FeatHasIndirectCall) {
 				break
 			}
 
@@ -511,11 +518,38 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				depth := loopDepth[bid]
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
-					if v.Op() != goir.OpCall {
-						continue
-					}
 					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
 						break
+					}
+					if v.Op() == goir.OpCallIndirect {
+						sym, caps, matched := resolveIndirectClosureCall(caller, v)
+						if !matched {
+							continue
+						}
+						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, ok := resolveCallee(sym)
+						if !ok || crossPkg || isRuntimeHelper {
+							continue
+						}
+						if !canInlineSite(caller, v, 1, callee, cost, depth, false, calleeSuppress, false) {
+							continue
+						}
+						capTypes := make([]goir.Type, len(caps))
+						for ci, cid := range caps {
+							capTypes[ci] = caller.Value(cid).Type()
+						}
+						envPlan, envOK := analyzeCalleeClosureEnv(callee, capTypes)
+						if !envOK {
+							continue
+						}
+						sites[v.ID()] = inlineTarget{callee: callee, captures: caps, envPlan: envPlan}
+						estValues += callee.NumValues()
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: inlining local closure call to %s\n", caller.Sym(), callee.Sym())
+						}
+						continue
+					}
+					if v.Op() != goir.OpCall {
+						continue
 					}
 					callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, ok := resolveCallee(v.SymName())
 					if !ok {
@@ -530,7 +564,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						continue
 					}
 					isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
-					if canInlineSite(caller, v, callee, cost, depth, crossPkg, calleeSuppress, isWrapperSite) {
+					if canInlineSite(caller, v, 0, callee, cost, depth, crossPkg, calleeSuppress, isWrapperSite) {
 						sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg, runtimeHelper: isRuntimeHelper}
 						estValues += callee.NumValues()
 						if opts.Debug > 0 && opts.DiagWriter != nil {
@@ -544,9 +578,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			inlinedTotal += len(sites)
 
-			if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool, bool) {
+			if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool, []ssa.ValueID, *closureEnvPlan, bool) {
 				t, ok := sites[callID]
-				return t.callee, t.crossPkg, t.runtimeHelper, ok
+				return t.callee, t.crossPkg, t.runtimeHelper, t.captures, t.envPlan, ok
 			}); err != nil {
 				return err
 			}
@@ -587,7 +621,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !ok || !isRuntimeHelper {
 							continue
 						}
-						if canInlineSite(caller, v, callee, cost, 0, crossPkg, calleeSuppress, false) {
+						if canInlineSite(caller, v, 0, callee, cost, 0, crossPkg, calleeSuppress, false) {
 							sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg, runtimeHelper: true}
 							estValues += callee.NumValues()
 							if opts.Debug > 0 && opts.DiagWriter != nil {
@@ -599,9 +633,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if len(sites) == 0 {
 					break
 				}
-				if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool, bool) {
+				if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool, []ssa.ValueID, *closureEnvPlan, bool) {
 					t, ok := sites[callID]
-					return t.callee, t.crossPkg, t.runtimeHelper, ok
+					return t.callee, t.crossPkg, t.runtimeHelper, nil, nil, ok
 				}); err != nil {
 					return err
 				}

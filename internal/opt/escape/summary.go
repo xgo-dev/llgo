@@ -74,16 +74,28 @@ func applyCallEscapeSummary(
 	escapes, mutated []bool,
 	addFlow func(src, dst ssa.ValueID),
 ) {
-	for ai := range callVal.NumArgs() {
+	applyShiftedCallEscapeSummary(callVal, 0, es, projs, escapes, mutated, addFlow)
+}
+
+func applyShiftedCallEscapeSummary(
+	callVal goir.Value,
+	argOffset int,
+	es ipa.EscapeSummary,
+	projs []slotProj,
+	escapes, mutated []bool,
+	addFlow func(src, dst ssa.ValueID),
+) {
+	for ai := argOffset; ai < callVal.NumArgs(); ai++ {
+		paramIdx := ai - argOffset
 		arg := callVal.ArgID(ai)
-		if es.ParamEscapes(ai) {
+		if es.ParamEscapes(paramIdx) {
 			escapes[arg] = true
 		}
-		if !es.ParamReadOnly(ai) {
+		if !es.ParamReadOnly(paramIdx) {
 			mutated[arg] = true
 		}
-		if es.ParamAliasesReturn(ai) {
-			if !es.HasExactReturnSlots(ai) {
+		if es.ParamAliasesReturn(paramIdx) {
+			if !es.HasExactReturnSlots(paramIdx) {
 				// Coarse fallback: param may flow into ANY return slot of this call.
 				for _, p := range projs {
 					addFlow(arg, p.vid)
@@ -91,7 +103,7 @@ func applyCallEscapeSummary(
 			} else {
 				// Exact per-return-slot precision.
 				for _, p := range projs {
-					if es.ParamAliasesReturnSlot(ai, p.slot) {
+					if es.ParamAliasesReturnSlot(paramIdx, p.slot) {
 						addFlow(arg, p.vid)
 					}
 				}

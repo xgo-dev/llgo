@@ -585,10 +585,16 @@ func collectEscapeSinks(
 
 		if blk.Kind() == BlockRet {
 			for r := range min(blk.NumControls(), nResults) {
-				po := ep.valParamOrigin(blk.Control(r)) & allParams
+				ctrl := blk.Control(r)
+				po := ep.valParamOrigin(ctrl) & allParams
 				res.retSlots[r] |= po
 				res.retAlias |= po
+				res.envEscapes |= ep.valEnvOrigin(ctrl)
 			}
+		} else if blk.Kind() == BlockExit && blk.NumControls() > 0 {
+			ctrl := blk.Control(0)
+			res.escapes |= ep.valParamOrigin(ctrl)
+			res.envEscapes |= ep.valEnvOrigin(ctrl)
 		}
 	}
 
