@@ -73,7 +73,7 @@ func hasObjectLLGoMeta(o *types.Object) bool {
 	}
 	return o.StorageClass() != types.StorageDefault ||
 		o.IsNonBlocking() || o.IsNoEscape() || o.IsNoCallback() || o.IsUintptrEscapes() ||
-		o.IsWeak()
+		o.IsWeak() || o.IsNoInterface()
 }
 
 // lookupObject resolves LLGo object metadata for obj, falling back to the
@@ -328,7 +328,7 @@ func (b *pkgBuilder) enqueueBoxedGenericMethods(concreteGoT gotypes.Type) {
 	mset := gotypes.NewMethodSet(concreteGoT)
 	for i := range mset.Len() {
 		fn, ok := mset.At(i).Obj().(*gotypes.Func)
-		if !ok || fn == nil {
+		if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
 			continue
 		}
 		orig := fn.Origin()

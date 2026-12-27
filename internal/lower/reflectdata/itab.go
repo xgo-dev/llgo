@@ -300,6 +300,43 @@ type indexedConcrete struct {
 	methods map[string]concreteMethod // keyed by methodKey(name, pkgPath)
 }
 
+func (e *emitter) recordNoInterfaceFunc(fn goir.Func) {
+	sym := fn.Sym()
+	if sym == "" {
+		return
+	}
+	if e.noInterfaceSyms == nil {
+		e.noInterfaceSyms = make(map[string]bool)
+	}
+	e.noInterfaceSyms[sym] = true
+	recv, mname, ok := parseMethodSym(sym)
+	if !ok {
+		return
+	}
+	mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
+	mk := methodKey(mname, mPkg)
+	if e.noInterfaceByTy == nil {
+		e.noInterfaceByTy = make(map[string]map[string]bool)
+	}
+	mark := func(r string) {
+		if e.noInterfaceByTy[r] == nil {
+			e.noInterfaceByTy[r] = make(map[string]bool)
+		}
+		e.noInterfaceByTy[r][mk] = true
+	}
+	mark(recv)
+	if !strings.HasPrefix(recv, "*") {
+		mark("*" + recv)
+	}
+}
+
+func (e *emitter) isNoInterfaceMethod(recvKey, mname, mPkg string) bool {
+	if len(e.noInterfaceByTy) == 0 {
+		return false
+	}
+	return e.noInterfaceByTy[recvKey][methodKey(mname, mPkg)]
+}
+
 func (e *emitter) isCallableUncommonMethod(m concreteMethod) bool {
 	if !e.opts.PruneMethodTables {
 		return true
@@ -546,6 +583,14 @@ func (e *emitter) emitItables() {
 					okAll := true
 					for mi := range dstT.NumMethods() {
 						m := dstT.Method(mi)
+						mPkg := m.PkgPath
+						if mPkg == "" {
+							mPkg = e.pkg.PkgPath()
+						}
+						if e.isNoInterfaceMethod(recvKey, m.Name, mPkg) {
+							okAll = false
+							break
+						}
 						if !e.isLiveIfaceMethod(dstT, mi) {
 							cand = append(cand, "")
 							continue
@@ -563,7 +608,7 @@ func (e *emitter) emitItables() {
 							// both value and pointer receivers use "(recvKey).Method".
 							rawSym = "(" + recvKey + ")." + m.Name
 						}
-						if rawSym == "" {
+						if rawSym == "" || e.noInterfaceSyms[rawSym] {
 							okAll = false
 							break
 						}
@@ -595,7 +640,7 @@ func (e *emitter) emitItables() {
 						var rawSym string
 						for fi2 := range e.pkg.NumFuncs() {
 							f := e.pkg.FuncAt(fi2)
-							if !f.IsDefined() {
+							if !f.IsDefined() || f.IsNoInterface() {
 								continue
 							}
 							_, mname, ok := parseMethodSym(f.Sym())

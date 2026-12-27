@@ -290,6 +290,14 @@ func TestDirectiveCoverageRatchet(t *testing.T) {
 			wantKind: directive.KindGoNoSplit,
 		},
 		{
+			id:       "kind:KindGoNoInterface",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\ntype T struct{}\n//go:nointerface\nfunc (T) m() {}\n",
+			wantKind: directive.KindGoNoInterface,
+		},
+		{
 			id:       "kind:KindGoUintptrEscapes",
 			goos:     "linux",
 			goarch:   "amd64",

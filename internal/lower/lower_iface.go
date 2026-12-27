@@ -75,7 +75,27 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
 	tabPtr := rttiPtr
 	if dstT.Valid() && dstT.Kind() == goir.TypeInterface && !dstT.IsEmptyInterface() {
-		tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.ITabSymbol(dstT, srcT))
+		itabSym := reflectdata.ITabSymbol(dstT, srcT)
+		if fl.pl.seenGlobals[itabSym] {
+			tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, itabSym)
+		} else {
+			// Dynamic itab fallback when static itab was omitted (e.g. //go:nointerface).
+			isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 1, "")
+			dstRTTI := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), dstT))
+			tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", dstRTTI, isEface, rttiPtr)
+			fl.setValDebug(tabPtr, v)
+			fl.markSafepoint(tabPtr, nil)
+			fl.wrapDeferInvokeIfNeeded(tabPtr)
+			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			tabIsNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tabPtr, nullPtr)
+			fl.lirFn.Value(tabIsNil).AddFlags(lir.FlagUnlikely)
+			bFail := fl.lirFn.AddBlock()
+			bOK := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{tabIsNil}, []ssa.BlockID{bFail, bOK})
+			pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", dstRTTI, isEface, rttiPtr)
+			fl.finishPanicBlock(bFail, pCall, v)
+			fl.curBlk = bOK
+		}
 	}
 
 	var dataPtr ssa.ValueID

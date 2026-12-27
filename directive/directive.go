@@ -187,6 +187,7 @@ const (
 	KindGoNoInline         // //go:noinline
 	KindGoNoEscape         // //go:noescape
 	KindGoNoSplit          // //go:nosplit
+	KindGoNoInterface      // //go:nointerface
 	KindGoUintptrEscapes   // //go:uintptrescapes
 	KindGoUintptrKeepAlive // //go:uintptrkeepalive
 	KindGoCgoImportDyn     // //go:cgo_import_dynamic

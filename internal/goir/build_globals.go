@@ -124,6 +124,9 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		if obj.IsWeak() {
 			pol |= PolicyWeak
 		}
+		if obj.IsNoInterface() {
+			pol |= PolicyNoInterface
+		}
 		if ls, ok := obj.LinkSpec(); ok {
 			isPullOnly = ls.IsPullOnly
 			cVariadic = ls.Variadic

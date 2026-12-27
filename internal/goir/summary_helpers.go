@@ -481,7 +481,7 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 	for i := range mset.Len() {
 		sel := mset.At(i)
 		fn, ok := sel.Obj().(*gotypes.Func)
-		if !ok || fn == nil {
+		if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
 			continue
 		}
 		if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {

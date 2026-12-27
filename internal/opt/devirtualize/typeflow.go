@@ -274,6 +274,9 @@ func resolveMethodTarget(
 		callee = f
 		crossPkg = true
 	}
+	if callee.IsNoInterface() {
+		return goir.Type{}, false, false
+	}
 	sig := callee.Sig()
 	if sig.NumParams() != call.NumArgs() {
 		return goir.Type{}, false, false

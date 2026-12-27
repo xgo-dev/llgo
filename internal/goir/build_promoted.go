@@ -10,6 +10,27 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 )
 
+// isNoInterfaceFunc reports whether method fn (or its generic origin) is
+// annotated with //go:nointerface, checking both same-package directives and
+// imported L1 ExportData metadata.
+func (b *pkgBuilder) isNoInterfaceFunc(fn *gotypes.Func) bool {
+	if fn == nil {
+		return false
+	}
+	if b.funcPolicy[fn]&PolicyNoInterface != 0 {
+		return true
+	}
+	if orig := fn.Origin(); orig != nil && orig != fn {
+		if b.funcPolicy[orig]&PolicyNoInterface != 0 {
+			return true
+		}
+	}
+	if obj := b.lookupObject(fn); obj != nil && obj.IsNoInterface() {
+		return true
+	}
+	return false
+}
+
 // synthesizeBoxedPromotedMethods materializes Go wrapper methods
 // `(<concreteRecv>).<Method>` for any promoted embedded struct/interface
 // methods (len(sel.Index()) > 1) on concrete types boxed into interfaces in
@@ -27,6 +48,13 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 	slices.SortFunc(pairs, func(a, c boxedPair) int {
 		return cmp.Or(cmp.Compare(a.concrete, c.concrete), cmp.Compare(a.iface, c.iface))
 	})
+
+	nonEmptyIfaceTarget := make(map[TypeID]bool, len(pairs))
+	for _, pair := range pairs {
+		if pair.iface != 0 && b.pkg.validTypeID(pair.iface) && !b.pkg.Type(pair.iface).IsEmptyInterface() {
+			nonEmptyIfaceTarget[pair.concrete] = true
+		}
+	}
 
 	seenConcrete := make(map[TypeID]bool, len(pairs))
 	for _, pair := range pairs {
@@ -46,11 +74,17 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
 		for i := range mset.Len() {
 			sel := mset.At(i)
-			if len(sel.Index()) <= 1 {
-				continue
-			}
 			fn, ok := sel.Obj().(*gotypes.Func)
 			if !ok || fn == nil {
+				continue
+			}
+			if b.isNoInterfaceFunc(fn) {
+				if nonEmptyIfaceTarget[pair.concrete] {
+					b.ensureNoInterfaceDecl(concreteGoT, sel, fn)
+				}
+				continue
+			}
+			if len(sel.Index()) <= 1 {
 				continue
 			}
 			// For an unexported promoted method owned by a foreign package, emit
@@ -191,5 +225,38 @@ func (b *pkgBuilder) ensureExternalPromotedMethodDecl(fn *gotypes.Func) {
 	sigID := b.types.lowerFuncSig(fnSig, directive.CallConvGo, true, false)
 	fb := b.pkg.NewFuncBuilder(targetSym, sigID)
 	fb.SetPolicy(b.basePkgPolicy())
+	b.pkg.AddFunc(fb)
+}
+
+// ensureNoInterfaceDecl emits a bodyless PolicyNoInterface declaration for a
+// foreign or promoted //go:nointerface method when its concrete receiver is
+// directly converted into a non-empty interface, so reflectdata refuses to
+// synthesize a static itab for it.
+func (b *pkgBuilder) ensureNoInterfaceDecl(concreteGoT gotypes.Type, sel *gotypes.Selection, fn *gotypes.Func) {
+	if fn == nil || concreteGoT == nil {
+		return
+	}
+	fnSig, ok := fn.Type().(*gotypes.Signature)
+	if !ok || fnSig == nil {
+		return
+	}
+	sym := b.boxedMethodSym(concreteGoT, sel, fn)
+	if sym == "" || b.pkg.Func(sym).Valid() {
+		return
+	}
+	paramVars := make([]*gotypes.Var, 0, 1+fnSig.Params().Len())
+	paramVars = append(paramVars, gotypes.NewParam(token.NoPos, b.rawPkg, "recv", concreteGoT))
+	for i := range fnSig.Params().Len() {
+		paramVars = append(paramVars, fnSig.Params().At(i))
+	}
+	declSig := gotypes.NewSignatureType(
+		nil, nil, nil,
+		gotypes.NewTuple(paramVars...),
+		fnSig.Results(),
+		fnSig.Variadic(),
+	)
+	sigID := b.types.lowerFuncSig(declSig, directive.CallConvGo, false, false)
+	fb := b.pkg.NewFuncBuilder(sym, sigID)
+	fb.SetPolicy(b.basePkgPolicy() | PolicyNoInterface)
 	b.pkg.AddFunc(fb)
 }

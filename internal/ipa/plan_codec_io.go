@@ -59,6 +59,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		fs.InlineCandidate,
 		fs.SuppressLoopPreempt,
 		fs.LoopsNoSuspend,
+		fs.NoInterface,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -144,7 +145,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
 	rFlags, rtFlags := r.ReadUint8(), r.ReadUint8()
 	bFlags := r.ReadUvarint()
-	if r.Err() == nil && bFlags & ^uint64(0x1ff) != 0 {
+	if r.Err() == nil && bFlags & ^uint64(0x3ff) != 0 {
 		r.Failf("invalid FuncSummary flags 0x%x", bFlags)
 		return fs
 	}
@@ -166,6 +167,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	fs.InlineCandidate = bFlags&(1<<6) != 0
 	fs.SuppressLoopPreempt = bFlags&(1<<7) != 0
 	fs.LoopsNoSuspend = bFlags&(1<<8) != 0
+	fs.NoInterface = bFlags&(1<<9) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

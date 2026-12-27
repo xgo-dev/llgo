@@ -247,6 +247,8 @@ type emitter struct {
 	methodsByTy       map[string][]concreteMethod
 	callMethodsByTy   map[string][]concreteMethod
 	anonMethodsByKey  map[string][]concreteMethod
+	noInterfaceByTy   map[string]map[string]bool
+	noInterfaceSyms   map[string]bool
 	promotedBySym     map[string]*promotedMethodSpec
 	emittedTypes      []goir.Type
 	emittedTypeSyms   []emittedTypeRef
@@ -490,6 +492,10 @@ func (e *emitter) collectConcreteMethods() {
 
 	for i := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(i)
+		if fn.IsNoInterface() {
+			e.recordNoInterfaceFunc(fn)
+			continue
+		}
 		recv, mname, ok := parseMethodSym(fn.Sym())
 		if !ok {
 			continue
@@ -648,6 +654,9 @@ func (e *emitter) collectCallMethodsByTy() {
 					continue
 				}
 				sym := v.SymName()
+				if e.noInterfaceSyms[sym] {
+					continue
+				}
 				recv, mname, ok := parseMethodSym(sym)
 				if !ok {
 					continue
