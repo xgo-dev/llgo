@@ -110,13 +110,10 @@ void * llgo_osal_wifi_create_queue(int queue_len, int item_size);
 
 /* Slots the official s31 adapter fills that have no backing subsystem in
  * this bare-metal build: sleep retention is absent (return NULL = "no link",
- * which the blob treats as "don't retain"), and the coex scheduler knobs /
- * 11ac-ax switch are inert for STA-only operation. They must be non-NULL so
- * blob-side RAM code that calls them unconditionally does not jump to 0. */
+ * which the blob treats as "don't retain"), and the 11ac-ax switch is
+ * inert for STA-only operation. They must be non-NULL so blob-side RAM
+ * code that calls them unconditionally does not jump to 0. */
 static void *s31_sleep_retention_find_link_by_id(int32_t id) { (void)id; return (void *)0; }
-static int s31_coex_schm_flexible_period_set(uint8_t period) { (void)period; return 0; }
-static uint8_t s31_coex_schm_flexible_period_get(void) { return 0; }
-static void *s31_coex_schm_get_phase_by_idx(int idx) { (void)idx; return (void *)0; }
 static bool s31_wifi_disable_ac_ax(void) { return true; }
 void llgo_osal_wifi_delete_queue(void * queue);
 int llgo_osal_coex_init(void);
@@ -137,6 +134,9 @@ uint32_t llgo_osal_coex_schm_interval_get(void);
 uint8_t llgo_osal_coex_schm_curr_period_get(void);
 void * llgo_osal_coex_schm_curr_phase_get(void);
 int llgo_osal_coex_schm_process_restart(void);
+int llgo_osal_coex_schm_flexible_period_set(uint8_t period);
+uint8_t llgo_osal_coex_schm_flexible_period_get(void);
+void *llgo_osal_coex_schm_get_phase_by_idx(int idx);
 int llgo_osal_coex_schm_register_cb(int, int (* cb)(int));
 int llgo_osal_coex_register_start_cb(int (* cb)(void));
 void llgo_osal_regdma_link_set_write_wait_content(void *, uint32_t, uint32_t);
@@ -262,9 +262,9 @@ wifi_osi_funcs_t s31_wifi_osi_funcs = {
     ._coex_schm_curr_phase_get = llgo_osal_coex_schm_curr_phase_get,
     ._coex_schm_process_restart = llgo_osal_coex_schm_process_restart,
     ._sleep_retention_find_link_by_id = s31_sleep_retention_find_link_by_id,
-    ._coex_schm_flexible_period_set = s31_coex_schm_flexible_period_set,
-    ._coex_schm_flexible_period_get = s31_coex_schm_flexible_period_get,
-    ._coex_schm_get_phase_by_idx = s31_coex_schm_get_phase_by_idx,
+    ._coex_schm_flexible_period_set = llgo_osal_coex_schm_flexible_period_set,
+    ._coex_schm_flexible_period_get = llgo_osal_coex_schm_flexible_period_get,
+    ._coex_schm_get_phase_by_idx = llgo_osal_coex_schm_get_phase_by_idx,
     ._wifi_disable_ac_ax = s31_wifi_disable_ac_ax,
     ._coex_schm_register_cb = llgo_osal_coex_schm_register_cb,
     ._coex_register_start_cb = llgo_osal_coex_register_start_cb,
