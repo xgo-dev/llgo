@@ -1,9 +1,6 @@
 package ipa
 
-import (
-	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/rtcontract"
-)
+import "github.com/xgo-dev/llgo/internal/goir"
 
 // ValueMaySuspend reports whether instruction v in fn (inside pkg) may suspend
 // a stackless coroutine. Shared by Stage 4 escape cross-suspend promotion and
@@ -48,11 +45,14 @@ func ValueMaySuspend(
 		if fn.Valid() {
 			fnSym = fn.Sym()
 		}
-		if rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, fnSym) || isNonSuspendingRuntimeSig(fnSym, pkgPath, sigKey) {
+		if isNonSuspendingRuntimeSig(fnSym, pkgPath, sigKey) {
 			return false
 		}
 		if facts == nil {
 			return true
+		}
+		if pkgPath == "runtime" && fnSym != "" && !facts.Func(fnSym).MaySuspend() {
+			return false
 		}
 		return facts.FuncSigMaySuspendForPkg(pkgPath, sigKey)
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
