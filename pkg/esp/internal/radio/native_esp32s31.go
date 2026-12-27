@@ -18,7 +18,10 @@ const LLGoFiles = "-Os " +
 	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_txchain.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_trace.c; _wrap_s31/cnx_timeout_addr.c"
 
 // LLGoPackage links ESP-IDF v6.1.1 S31 WiFi 6 closed-source archives plus the
-// pure-software RV32IMC WPA supplicant archive. PHY, Coex, and ROM linker
+// pure-software RV32IMC WPA supplicant archive built from the v6.1.1 sources
+// (blobs/esp32s31/build-wpa-supplicant.sh). The ESP32-C3 archive in
+// blobs/esp32c3/_lib comes from an older IDF whose hostap_sta_join ABI does
+// not match the v6.1.1 libnet80211 call site. PHY, Coex, and ROM linker
 // scripts are already linked by pkg/esp/internal/bluedroid.
 const LLGoPackage = "link: --wrap=puts --wrap=printf --wrap=_printf_float " +
 	"--wrap=ieee80211_send_mgmt --wrap=ieee80211_getmgtframe --wrap=ic_tx_pkt " +
@@ -28,7 +31,7 @@ const LLGoPackage = "link: --wrap=puts --wrap=printf --wrap=_printf_float " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcore.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libespnow.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32c3/_lib/libregulatory.a " +
-	"${LLGO_PKG_DIR}/../blobs/esp32c3/_lib/libwpa_supplicant.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libwpa_supplicant.a " +
 	"--end-group"
 
 //go:linkname cS31WiFiInit C.espradio_s31_wifi_init
