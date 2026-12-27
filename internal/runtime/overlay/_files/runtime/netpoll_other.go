@@ -1,8 +1,8 @@
-//go:build llgo && !darwin && !linux && !(embedded && sched_none)
+//go:build llgo && !darwin && !linux && !windows && !(embedded && sched_none)
 
 package runtime
 
-// Fallback netpoll backend for Windows, WASI, JS/Wasm, and embedded targets.
+// Fallback netpoll backend for WASI, JS/Wasm, and embedded targets.
 
 //go:nosplit
 func netpollInit() {}

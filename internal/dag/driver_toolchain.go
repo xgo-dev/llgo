@@ -352,10 +352,8 @@ func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, err
 		return gc.ProfileTiny, "tiny", nil
 	case "nogc", "none", "bump", "leaking":
 		return gc.ProfileNoGC, "nogc", nil
-	case "bdwgc":
-		return gc.ProfileBDWGC, "bdwgc", nil
-	case "arena":
-		return gc.ProfileArena, "arena", nil
+	case "bdwgc", "arena":
+		return gc.ProfilePrecise, "", fmt.Errorf("dag: GC profile %q is not yet implemented by the runtime (supported: precise, linear, tiny, nogc)", name)
 	default:
 		return gc.ProfilePrecise, "", fmt.Errorf("dag: unsupported GC profile %q", name)
 	}
@@ -414,10 +412,8 @@ func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
 		return coro.ModeStackless, nil
 	case "none", "single":
 		return coro.ModeNone, nil
-	case "stackful":
-		return coro.ModeStackful, nil
-	case "pthread":
-		return coro.ModePthread, nil
+	case "stackful", "pthread":
+		return coro.ModeStackless, fmt.Errorf("dag: coroutine mode %q is not yet implemented by the runtime (supported: stackless, none)", m)
 	default:
 		return coro.ModeStackless, fmt.Errorf("dag: unsupported coro mode %q", m)
 	}

@@ -21,6 +21,8 @@ const (
 	FlagInBounds     uint32 = lir.FlagInBounds
 	FlagMustTail     uint32 = lir.FlagMustTail
 	FlagNoUnwind     uint32 = lir.FlagNoUnwind
+	FlagLikely       uint32 = lir.FlagLikely
+	FlagUnlikely     uint32 = lir.FlagUnlikely
 	FlagTail         uint32 = lir.FlagTail
 	FlagSideEffect   uint32 = lir.FlagSideEffect
 	FlagAlignStack   uint32 = lir.FlagAlignStack

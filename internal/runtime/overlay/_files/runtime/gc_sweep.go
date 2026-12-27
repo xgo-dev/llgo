@@ -36,6 +36,7 @@ var (
 	gcPercentSet      bool
 	gcInProgress      uint32
 	gcDeadSpans       *gcSpan
+	gcDeadSpanBytes   uint64
 )
 
 //go:nosplit
@@ -57,43 +58,41 @@ func gcMinTarget() uint64 {
 //go:nosplit
 func gcUpdateTrigger() {
 	const maxU64 = ^uint64(0)
-	curPct := gcEffectivePercent()
-	if curPct < 0 {
-		rtAtomicStore64(&gcNextTarget, maxU64)
-		return
-	}
 	live := rtAtomicLoad64(&gcLiveBytes)
-	if curPct == 0 {
-		if live < maxU64 {
-			rtAtomicStore64(&gcNextTarget, live+1)
-		} else {
-			rtAtomicStore64(&gcNextTarget, maxU64)
-		}
-		return
-	}
-	pct := uint64(curPct)
-	var growth uint64
-	if live > maxU64/pct {
-		growth = maxU64
-	} else {
-		growth = (live * pct) / 100
-	}
+	curPct := gcEffectivePercent()
 	var target uint64
-	if live > maxU64-growth {
+	if curPct < 0 {
 		target = maxU64
+	} else if curPct == 0 {
+		if live < maxU64 {
+			target = live + 1
+		} else {
+			target = maxU64
+		}
 	} else {
-		target = live + growth
+		pct := uint64(curPct)
+		var growth uint64
+		if live > maxU64/pct {
+			growth = maxU64
+		} else {
+			growth = (live * pct) / 100
+		}
+		if live > maxU64-growth {
+			target = maxU64
+		} else {
+			target = live + growth
+		}
+		minT := gcMinTarget()
+		if target < minT {
+			target = minT
+		}
 	}
-	minT := gcMinTarget()
-	if target < minT {
-		target = minT
-	}
-	rtAtomicStore64(&gcNextTarget, target)
+	gcApplyMemLimitTriggerLocked(live, target)
 }
 
 //go:nosplit
 func gcMaybeTrigger(allocBytes uintptr) {
-	if rtAtomicLoadRelaxed32(&gcInProgress) != 0 || rtAtomicLoad32(&gcPhase) != gcPhaseOff {
+	if rtAtomicLoad32(&gcPhase) != gcPhaseOff {
 		gcSTWCheck()
 		return
 	}
@@ -113,7 +112,12 @@ func gcMaybeTrigger(allocBytes uintptr) {
 	live := rtAtomicLoad64(&gcLiveBytes)
 	add := uint64(allocBytes)
 	if live > maxU64-add || live+add >= target {
+		if gcLimiterShouldDefer(live, add) {
+			return
+		}
 		gcCollect()
+	} else if rtAtomicLoadRelaxed32(&gcInProgress) != 0 {
+		gcSTWCheck()
 	}
 }
 
@@ -122,6 +126,7 @@ func gcQueueDeadSpan(sp *gcSpan) {
 	sp.dead = 1
 	sp.poolNext = gcDeadSpans
 	gcDeadSpans = sp
+	gcDeadSpanBytes += uint64(sp.spanBytes)
 }
 
 //go:nosplit
@@ -176,9 +181,11 @@ func gcDrainIdleSpanList(head **gcSpan) {
 func gcDetachDeadSpansLocked() *gcSpan {
 	deadList := gcDeadSpans
 	if deadList == nil {
+		gcDeadSpanBytes = 0
 		return nil
 	}
 	gcDeadSpans = nil
+	gcDeadSpanBytes = 0
 	gcCompactSpanIdx()
 	for sp := deadList; sp != nil; sp = sp.poolNext {
 		bytes := uint64(sp.spanBytes)
@@ -476,11 +483,16 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 
 	var scavList *gcSpan
 	if gcIsNativeOS() {
-		if gcLiveBytes == 0 {
+		warmBudget := gcIdleWarmBudget()
+		if gcLiveBytes == 0 || warmBudget == 0 {
 			gcDrainNativeIdleSpans()
 		} else {
-			warmBudget := gcIdleWarmBudget()
 			agedFloor := gcIdleAgedFloorByte
+			if gcMemLimitUnderPressureLocked() {
+				agedFloor = 0
+			} else if agedFloor > warmBudget {
+				agedFloor = warmBudget
+			}
 			var scavCount uint32
 			warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount)
 			gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount)
@@ -524,11 +536,11 @@ func rtGCBeginMark() {
 //
 //go:nosplit
 func rtGCEndMarkAndSweep() {
-	rtGCEndMarkAndSweepImpl(false)
+	rtGCEndMarkAndSweepImpl(false, 0)
 }
 
 //go:nosplit
-func rtGCEndMarkAndSweepImpl(forced bool) {
+func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
 		return
 	}
@@ -542,6 +554,9 @@ func rtGCEndMarkAndSweepImpl(forced bool) {
 	gcNumCycles++
 	if forced {
 		rtAtomicXadd64(&gcNumForcedCycles, 1)
+	}
+	if startNs > 0 {
+		gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, forced)
 	}
 	gcUpdateTrigger()
 	rtAtomicStoreSeq32(&gcInProgress, 0)
@@ -576,8 +591,9 @@ func gcCollectImpl(fromExplicit bool) {
 				gcPoolCleanup()
 				gTLS.closureCtx = prevCtx
 			}
+			startNs := osNanotime()
 			rtGCBeginMarkLocked()
-			rtGCEndMarkAndSweepImpl(fromExplicit)
+			rtGCEndMarkAndSweepImpl(fromExplicit, startNs)
 			gcScheduleFinalizers()
 			return
 		} else {
@@ -587,18 +603,36 @@ func gcCollectImpl(fromExplicit bool) {
 
 	// Multi-M cooperative STW: race atomically to become the sole collector.
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {
+		parked := false
+		spins := 0
 		for rtAtomicLoad32(&gcInProgress) != 0 {
 			if rtAtomicLoad32(&gcSTWRequested) != 0 {
 				gcSTWPark()
+				parked = true
 				break
 			}
-			rtProcPause()
+			spins++
+			if spins&63 == 0 {
+				osYield()
+			} else {
+				rtProcPause()
+			}
 		}
 		if !fromExplicit {
-			return
+			if parked {
+				return
+			}
+			// Another collector cleared gcInProgress without us parking (e.g.
+			// right after gcStartTheWorld or a multi-M transition). Only retry
+			// collecting if the live heap still meets the active trigger.
+			target := rtAtomicLoad64(&gcNextTarget)
+			if target == ^uint64(0) || rtAtomicLoad64(&gcLiveBytes) < target {
+				return
+			}
 		}
 	}
 
+	startNs := osNanotime()
 	self := rtCurrentM()
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
@@ -625,6 +659,7 @@ func gcCollectImpl(fromExplicit bool) {
 	if fromExplicit {
 		rtAtomicXadd64(&gcNumForcedCycles, 1)
 	}
+	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
 	gcUpdateTrigger()
 
 	gcStartTheWorld(self)

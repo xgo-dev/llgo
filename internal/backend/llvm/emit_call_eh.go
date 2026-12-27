@@ -20,6 +20,9 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		return fmt.Errorf("llvm: %s %s OpCall requires non-empty AuxSym", fs.fn.Spec.Sym, v)
 	}
 	callee := e.definedFuncs[v.AuxSym]
+	if e.tryEmitColdRuntimeTLSPtrCall(fs, v, callee, isInvoke) {
+		return nil
+	}
 	retTy, err := e.llvmType(v.TypeID)
 	if err != nil {
 		return err

@@ -7,15 +7,37 @@ import "unsafe"
 // Windows OS substrate: direct Win32 DLL stdcall bindings (zero MSVCRT/UCRT).
 
 const (
-	winMemCommit        = 0x00001000
-	winMemReserve       = 0x00002000
-	winMemRelease       = 0x00008000
-	winMemReset         = 0x00080000
-	winPageReadWrite    = 0x04
-	winStdOutputHandle  = ^uint32(10) // -11
-	winStdErrorHandle   = ^uint32(11) // -12
-	winBcryptSystemPref = 0x00000002
+	winMemCommit                    = 0x00001000
+	winMemReserve                   = 0x00002000
+	winMemRelease                   = 0x00008000
+	winMemReset                     = 0x00080000
+	winPageReadWrite                = 0x04
+	winStdOutputHandle              = ^uint32(10) // -11
+	winStdErrorHandle               = ^uint32(11) // -12
+	winBcryptSystemPref             = 0x00000002
+	winInfinite                     = uint32(0xFFFFFFFF)
+	winWorkerStackSize              = uintptr(2 << 20)
+	winStackSizeParamIsAReservation = uint32(0x00010000)
+	winFutexBucketCount             = 256
+	winFutexBucketMask              = winFutexBucketCount - 1
 )
+
+// winFutexBucket serializes futex waits and wakes per address hash bucket using
+// kernel32.dll SRWLOCK and CONDITION_VARIABLE (zero-initialized to SRWLOCK_INIT
+// and CONDITION_VARIABLE_INIT; zero extra import libraries and zero indirect
+// calls). Tracking addr and distinct lets uncollided wakes use single-waiter
+// WakeConditionVariable while hash collisions fall back to
+// WakeAllConditionVariable so wakeups are never lost.
+type winFutexBucket struct {
+	srw      uintptr
+	cv       uintptr
+	addr     uintptr
+	waiters  uint32
+	distinct uint32
+	_pad     [32]byte
+}
+
+var winFutexBuckets [winFutexBucketCount]winFutexBucket
 
 type winFiletime struct {
 	low  uint32
@@ -90,6 +112,53 @@ func winGetSystemInfo(info *winSystemInfo)
 //go:linkname winBCryptGenRandom stdcall.BCryptGenRandom
 func winBCryptGenRandom(alg unsafe.Pointer, buf unsafe.Pointer, cb uint32, flags uint32) int32
 
+//llgo:nonblocking
+//go:linkname winGetLastError stdcall.GetLastError
+func winGetLastError() uint32
+
+//llgo:nonblocking
+//go:linkname winSetLastError stdcall.SetLastError
+func winSetLastError(code uint32)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winAcquireSRWLockExclusive stdcall.AcquireSRWLockExclusive
+func winAcquireSRWLockExclusive(srw *uintptr)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winReleaseSRWLockExclusive stdcall.ReleaseSRWLockExclusive
+func winReleaseSRWLockExclusive(srw *uintptr)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winSleepConditionVariableSRW stdcall.SleepConditionVariableSRW
+func winSleepConditionVariableSRW(cv, srw *uintptr, timeoutMs, flags uint32) int32
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winWakeConditionVariable stdcall.WakeConditionVariable
+func winWakeConditionVariable(cv *uintptr)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winWakeAllConditionVariable stdcall.WakeAllConditionVariable
+func winWakeAllConditionVariable(cv *uintptr)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winCreateThread stdcall.CreateThread
+func winCreateThread(secAttr unsafe.Pointer, stackSize uintptr, startAddr, param unsafe.Pointer, flags uint32, tid *uint32) uintptr
+
+//llgo:nonblocking
+//go:linkname winCloseHandle stdcall.CloseHandle
+func winCloseHandle(h uintptr) int32
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winGetCurrentThreadStackLimits stdcall.GetCurrentThreadStackLimits
+func winGetCurrentThreadStackLimits(low, high *uintptr)
+
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
@@ -163,16 +232,37 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+// winTimeoutMs converts a nanosecond duration to a Win32 DWORD millisecond
+// timeout: negative -> INFINITE, 0 -> 0, positive -> ceil(ns/1ms) clamped to
+// [1, INFINITE-1] so finite waits never become INFINITE.
+//
+//go:nosplit
+func winTimeoutMs(ns int64) uint32 {
+	if ns < 0 {
+		return winInfinite
+	}
+	if ns == 0 {
+		return 0
+	}
+	ms := ns / 1_000_000
+	if ns%1_000_000 != 0 {
+		ms++
+	}
+	if ms <= 0 {
+		return 1
+	}
+	if ms >= int64(winInfinite) {
+		return winInfinite - 1
+	}
+	return uint32(ms)
+}
+
 //go:nosplit
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	ms := uint32(ns / 1_000_000)
-	if ms == 0 {
-		ms = 1
-	}
-	winSleep(ms)
+	winSleep(winTimeoutMs(ns))
 }
 
 //go:nosplit
@@ -207,29 +297,92 @@ func osNumCPU() int {
 }
 
 //go:nosplit
-func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
-	_, _ = addr, val
-	if timeoutNs > 0 {
-		osSleepNs(timeoutNs)
-	} else {
-		osYield()
-	}
+func winFutexBucketFor(addr *uint32) *winFutexBucket {
+	h := uintptr(unsafe.Pointer(addr)) >> 2
+	h ^= h >> 16
+	h *= 0x45d9f3b
+	h ^= h >> 16
+	return &winFutexBuckets[h&winFutexBucketMask]
 }
 
 //go:nosplit
-func osFutexWake(addr *uint32, count int32) { _, _ = addr, count }
+func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
+	if addr == nil || timeoutNs == 0 {
+		return
+	}
+	if rtAtomicLoadSeq32(addr) != val {
+		return
+	}
+	ms := winTimeoutMs(timeoutNs)
+	b := winFutexBucketFor(addr)
+	a := uintptr(unsafe.Pointer(addr))
+	winAcquireSRWLockExclusive(&b.srw)
+	if rtAtomicLoadSeq32(addr) == val {
+		if b.waiters == 0 {
+			b.addr = a
+			b.distinct = 0
+		} else if b.addr != a {
+			b.distinct = 1
+		}
+		b.waiters++
+		savedErr := winGetLastError()
+		winSleepConditionVariableSRW(&b.cv, &b.srw, ms, 0)
+		winSetLastError(savedErr)
+		b.waiters--
+		if b.waiters == 0 {
+			b.addr = 0
+			b.distinct = 0
+		}
+	}
+	winReleaseSRWLockExclusive(&b.srw)
+}
 
 //go:nosplit
-func osSupportsThreads() bool { return false }
+func osFutexWake(addr *uint32, count int32) {
+	if addr == nil || count <= 0 {
+		return
+	}
+	b := winFutexBucketFor(addr)
+	a := uintptr(unsafe.Pointer(addr))
+	winAcquireSRWLockExclusive(&b.srw)
+	n := b.waiters
+	multi := b.distinct != 0
+	same := b.addr == a
+	if n > 0 && (multi || same) {
+		if count == 1 && !multi {
+			winWakeConditionVariable(&b.cv)
+		} else {
+			winWakeAllConditionVariable(&b.cv)
+		}
+	}
+	winReleaseSRWLockExclusive(&b.srw)
+}
+
+//go:nosplit
+func osSupportsThreads() bool { return unsafe.Sizeof(uintptr(0)) >= 8 }
 
 //go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool {
-	_, _ = fn, arg
-	return false
+	if fn == nil || unsafe.Sizeof(uintptr(0)) < 8 {
+		return false
+	}
+	h := winCreateThread(nil, winWorkerStackSize, fn, arg, winStackSizeParamIsAReservation, nil)
+	if h == 0 {
+		return false
+	}
+	_ = winCloseHandle(h)
+	return true
 }
 
 //go:nosplit
 func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
-	_ = curFP
-	return 0, 0
+	if curFP == 0 {
+		return 0, 0
+	}
+	var lo, hi uintptr
+	winGetCurrentThreadStackLimits(&lo, &hi)
+	if lo == 0 || hi <= lo || curFP < lo || curFP >= hi {
+		return 0, 0
+	}
+	return lo, hi
 }

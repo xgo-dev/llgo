@@ -174,7 +174,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		curMem = mLoad.ID()
 		newChildVal := newChildRes[0].ID()
 		nilUptr := e.fb.AddConstNil(blk, h.uptrTID)
-		isSusp := b.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, newChildVal, nilUptr).ID()
+		isSuspVal := b.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, newChildVal, nilUptr)
+		isSuspVal.AddFlags(goir.FlagUnlikely)
+		isSusp := isSuspVal.ID()
 
 		bResusp := e.fb.AddBlock()
 		contEdge := n.succs[0]

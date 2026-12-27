@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -149,7 +150,7 @@ func isKnownNoRecoverCall(sym string) bool {
 	if sym == "" || strings.HasPrefix(sym, "__llgo_") || strings.HasPrefix(sym, "C.") {
 		return true
 	}
-	if isNoUnwindRuntimeCall(sym) || isNoReturnTrapSym(sym) || isColdCheckSym(sym) || isReadOnlyNoUnwindSym(sym) {
+	if rtcontract.Lookup(sym).HasAny(rtcontract.AttrNoPanic | rtcontract.AttrNoReturn | rtcontract.AttrCold | rtcontract.AttrReadOnly) {
 		return true
 	}
 	if strings.HasPrefix(sym, "runtime.") {
@@ -439,9 +440,7 @@ func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
 	if fn == nil || fn.NumBlocks() == 0 || meta == nil || meta.hasDefer {
 		return
 	}
-	switch goFn.Sym() {
-	case "runtime.gopanic", "runtime.Goexit", "runtime.ehRaiseGoexit", "runtime.ehRaisePanicVal",
-		"runtime.ehBacktrace", "runtime.Callers", "runtime.Caller", "runtime.Stack":
+	if rtcontract.Lookup(goFn.Sym()).HasAny(rtcontract.AttrDirectPanic | rtcontract.AttrNeedsUnwindTable) {
 		return
 	}
 	for bi := range fn.NumBlocks() {
@@ -455,11 +454,7 @@ func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
 			case lir.OpLandingPad, lir.OpResume, lir.OpInlineAsm:
 				return
 			case lir.OpCall, lir.OpCallIndirect:
-				if !v.HasFlag(lir.FlagNoUnwind) {
-					return
-				}
-				switch v.AuxSym {
-				case "_Unwind_ForcedUnwind", "_Unwind_Backtrace", "_Unwind_RaiseException", "_Unwind_Resume":
+				if !v.HasFlag(lir.FlagNoUnwind) || rtcontract.IsDirectPanicSym(v.AuxSym) {
 					return
 				}
 			}

@@ -12,17 +12,14 @@ import (
 
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
-	UseNativeTLS   bool // Emit TLSInitialExec on external runtime.gTLS decl.
-	UseAtomicPhase bool // Emit OpAtomicLoad(Acquire) for runtime.gcPhase.
+	UseNativeTLS bool // Emit TLSInitialExec on external runtime.gTLS decl.
 }
 
-// AttachRuntimeInlineHooks attaches Stage 6 alwaysinline LIR fast-path bodies
-// onto a verified CGU for hot externally-defined runtime GC/TLS/coro hooks
-// using default non-TLS, atomic-phase settings.
+// AttachRuntimeInlineHooks attaches alwaysinline LIR fast-path bodies onto a
+// verified CGU for hot externally-defined runtime GC/TLS/coro hooks using
+// default non-TLS settings.
 func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
-	return AttachRuntimeInlineHooksWithOptions(cgu, wordSize, InlineHookOptions{
-		UseAtomicPhase: true,
-	})
+	return AttachRuntimeInlineHooksWithOptions(cgu, wordSize, InlineHookOptions{})
 }
 
 // AttachRuntimeInlineHooksWithOptions attaches Stage 6 alwaysinline LIR
@@ -136,7 +133,6 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			})
 		}
 	}
-	_ = opts.UseAtomicPhase
 
 	syms := make([]string, 0, len(wantHooks))
 	for sym := range wantHooks {
@@ -161,6 +157,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 	tlsLayout := gc.TLSLayoutForTarget(wordSize, cgu.AddrSize)
 	sfLayout := gc.ShadowFrameLayoutForTarget(wordSize)
+	coroABI := gc.CoroFrameABIForTarget(wordSize, cgu.AddrSize)
 
 	for _, sym := range syms {
 		switch sym {
@@ -273,10 +270,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			nullP := fn.AddValue(b0, lir.OpConstNull, ptrT, 0, "")
 			nonNil := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpNE, "", frameVal, nullP)
 			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bSet, bDone})
-			statePtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, 2*wordSize, "", frameVal)
+			statePtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, coroABI.StateOffset, "", frameVal)
 			_ = fn.AddValue(bSet, lir.OpStore, voidT, 4, "", statePtr, stateVal)
 			tlsAddr := fn.AddValue(bSet, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
-			suspPtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, wordSize, "", tlsAddr)
+			suspPtr := fn.AddValue(bSet, lir.OpFieldPtr, ptrT, tlsLayout.SuspFrameOffset, "", tlsAddr)
 			_ = fn.AddValue(bSet, lir.OpStore, voidT, ptrAlign, "", suspPtr, frameVal)
 			fn.SetBlock(bSet, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 			fn.SetBlock(bDone, lir.BlockRet, nil, nil)

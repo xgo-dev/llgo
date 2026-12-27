@@ -9,7 +9,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
-	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -74,7 +73,7 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 	// Never skip the C-to-Go runtime guard for user packages (even when marked
 	// //go:nosplit or //llgo:nonblocking): only compiler-owned runtime wrappers
 	// or freestanding/Wasm/non-shadow-GC targets omit the entry guard.
-	noGuard := targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
+	noGuard := pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
 	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, extraAttr, noGuard); err != nil {
 		return -1, nil, fmt.Errorf("lower %s C export wrapper: %w", cSym, err)
 	}
@@ -94,7 +93,7 @@ func (pl *pkgLowerer) internCCallbackTrampoline(targetSym string, goSigType goir
 	for n := 1; pl.seenFuncs[sym]; n++ {
 		sym = fmt.Sprintf("%s.%d", base, n)
 	}
-	noGuard := targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
+	noGuard := pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
 	if err := pl.emitCToGoWrapper(sym, targetSym, nil, goSigType, cc, lir.LinkInternal, lir.VisHidden, 0, noGuard); err != nil {
 		return "", err
 	}
@@ -200,7 +199,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		cParams[i] = fn.AddValue(b0, lir.OpParam, ps.TypeID, int64(i), name)
 	}
 
-	useEH := !noGuard && targetUsesDwarfEH(pl.opts.Target)
+	useEH := !noGuard && (pl.opts.Target == nil || pl.opts.Target.UsesDwarfEH())
 	needShadow := !noGuard && pl.opts.GCCaps.NeedsShadowRoots
 
 	// Discover GC-traceable pointer paths in parameters and direct results.

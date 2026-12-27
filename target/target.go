@@ -80,8 +80,8 @@ type Spec struct {
 	CPU                string
 	Features           string
 	BuildTags          []string
-	GC                 string // precise | linear | tiny | nogc | bdwgc | arena
-	Scheduler          string // stackless | stackful | pthread
+	GC                 string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
+	Scheduler          string // stackless | none (stackful, pthread not yet implemented)
 	Libc               string
 	CRTMode            string // auto | system | none | host-owned
 	WindowsCRT         string // auto | static | dynamic
@@ -123,28 +123,86 @@ type Spec struct {
 	info               Info
 }
 
-func (s *Spec) Info() Info        { return s.info }
-func (s *Spec) Caps() Caps        { return s.info.Caps }
-func (s *Spec) PtrSize() int64    { return s.info.PtrSize }
-func (s *Spec) WordSize() int64   { return s.info.WordSize }
-func (s *Spec) IsWasm() bool      { return s.info.Caps.Has(CapWasm) }
-func (s *Spec) IsEmbedded() bool  { return s.info.Caps.Has(CapEmbedded) }
-func (s *Spec) IsWindows() bool   { return s.info.Caps.Has(CapWindows) }
-func (s *Spec) IsDarwin() bool    { return s.info.Caps.Has(CapDarwin) }
-func (s *Spec) IsLinux() bool     { return s.info.Caps.Has(CapLinux) }
-func (s *Spec) UsesDwarfEH() bool { return s.info.Caps.Has(CapDwarfEH) }
+func (s *Spec) Info() Info      { return s.info }
+func (s *Spec) Caps() Caps      { return s.info.Caps }
+func (s *Spec) PtrSize() int64  { return s.info.PtrSize }
+func (s *Spec) WordSize() int64 { return s.info.WordSize }
+func (s *Spec) IsEmbedded() bool {
+	return s != nil && s.info.Caps.Has(CapEmbedded)
+}
+func (s *Spec) IsWindows() bool {
+	return s != nil && s.info.Caps.Has(CapWindows)
+}
+func (s *Spec) IsDarwin() bool {
+	return s != nil && s.info.Caps.Has(CapDarwin)
+}
+func (s *Spec) IsLinux() bool {
+	return s != nil && s.info.Caps.Has(CapLinux)
+}
+
+// IsWasm reports whether s targets WebAssembly (wasip1, js, or wasm32/64).
+// Uses an O(1) capability bit check on finalized specs and falls back to raw
+// GOOS/GOARCH/Triple fields on manually constructed specs before Finalize().
+func (s *Spec) IsWasm() bool {
+	if s == nil {
+		return false
+	}
+	if s.info.Caps.Has(CapWasm) {
+		return true
+	}
+	if s.info.Caps != 0 {
+		return false
+	}
+	goos := strings.ToLower(strings.TrimSpace(s.GOOS))
+	goarch := strings.ToLower(strings.TrimSpace(s.GOARCH))
+	triple := strings.ToLower(strings.TrimSpace(s.Triple))
+	return goos == "wasip1" || goos == "js" ||
+		goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" ||
+		strings.HasPrefix(triple, "wasm")
+}
+
+// UsesDwarfEH reports whether s uses DWARF/Itanium exception-handling unwind
+// tables (hosted Unix targets; false on nil, Windows, Wasm, and bare-metal).
+// Works reliably on nil and manually constructed Spec values before Finalize().
+func (s *Spec) UsesDwarfEH() bool {
+	if s == nil {
+		return false
+	}
+	if s.info.Caps.Has(CapDwarfEH) {
+		return true
+	}
+	if s.info.Caps != 0 {
+		return false
+	}
+	if s.IsFreestanding() {
+		return false
+	}
+	goos := strings.ToLower(strings.TrimSpace(s.GOOS))
+	triple := strings.ToLower(strings.TrimSpace(s.Triple))
+	if goos == "windows" || strings.Contains(triple, "windows") || strings.Contains(triple, "mingw") {
+		return false
+	}
+	return goos == "linux" || goos == "darwin" || goos == "ios" ||
+		goos == "freebsd" || goos == "netbsd" || goos == "openbsd" ||
+		strings.Contains(triple, "linux") || strings.Contains(triple, "darwin") ||
+		strings.Contains(triple, "macosx") || strings.Contains(triple, "freebsd")
+}
 
 // IsBareMetal reports whether s targets a bare-metal embedded environment
-// without a host OS or WebAssembly runtime. Works reliably even on manually
-// constructed Spec values before Finalize() is called.
+// without a host OS or WebAssembly runtime. Uses an O(1) capability check on
+// finalized specs and works reliably on manually constructed specs before
+// Finalize().
 func (s *Spec) IsBareMetal() bool {
 	if s == nil {
 		return false
 	}
-	if isWasmSpec(s) {
+	if s.info.Caps != 0 {
+		return s.info.Caps.Has(CapEmbedded) && !s.info.Caps.Has(CapWasm)
+	}
+	if s.IsWasm() {
 		return false
 	}
-	return s.IsEmbedded() || isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
+	return isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
 }
 
 // IsFreestanding reports whether s targets a freestanding environment without
@@ -153,19 +211,10 @@ func (s *Spec) IsFreestanding() bool {
 	if s == nil {
 		return false
 	}
-	return s.IsBareMetal() || isWasmSpec(s)
-}
-
-func isWasmSpec(s *Spec) bool {
-	if s.IsWasm() {
-		return true
+	if s.info.Caps != 0 {
+		return s.info.Caps.Has(CapWasm) || s.info.Caps.Has(CapEmbedded)
 	}
-	goos := strings.ToLower(s.GOOS)
-	goarch := strings.ToLower(s.GOARCH)
-	triple := strings.ToLower(s.Triple)
-	return goos == "wasip1" || goos == "js" ||
-		goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" ||
-		strings.HasPrefix(triple, "wasm")
+	return s.IsWasm() || isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
 }
 
 func isBareMetalSpec(triple, goos, libc string, buildTags []string) bool {

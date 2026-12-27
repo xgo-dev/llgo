@@ -3,7 +3,6 @@ package lower
 import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 )
 
 func isLocalAllocAddr(v goir.Value) bool {
@@ -30,7 +29,7 @@ func isNativeAtomicScalar(kind lir.PhysKind, size, wordSize int64) bool {
 // loads preserves atomic semantics under optimization/LTO and gives
 // ThreadSanitizer (-race) accurate synchronization edges without false races.
 func (fl *funcLowerer) runtimeAtomicLoadOrder(v goir.Value, elemT goir.Type, physKind lir.PhysKind) (int64, bool) {
-	if targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
+	if fl.pl.opts.Target.IsFreestanding() {
 		return 0, false
 	}
 	if !isNativeAtomicScalar(physKind, elemT.Size(), fl.tl.wordSize) {
@@ -84,7 +83,7 @@ func (fl *funcLowerer) runtimeAtomicStoreOrder(v goir.Value, valT goir.Type, phy
 	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {
 		return 0, false
 	}
-	if targetlower.IsFreestandingOrWasm(fl.pl.opts.Target) {
+	if fl.pl.opts.Target.IsFreestanding() {
 		return 0, false
 	}
 	if isLocalAllocAddr(v.Arg(0)) || valT.HasPointers() {

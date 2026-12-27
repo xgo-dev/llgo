@@ -296,9 +296,7 @@ func classifyPlatform(spec *target.Spec) platformFamily {
 	goos, goarch, triple := strings.ToLower(spec.GOOS), strings.ToLower(spec.GOARCH), strings.ToLower(spec.Triple)
 	caps := spec.Caps()
 
-	if spec.IsWasm() || goos == "wasip1" || goos == "js" || goos == "wasm" ||
-		goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" ||
-		strings.HasPrefix(triple, "wasm") || spec.WasmProfile != "" || spec.WasmProvider != "" {
+	if spec.IsWasm() || goos == "wasm" || spec.WasmProfile != "" || spec.WasmProvider != "" {
 		return platformWasm
 	}
 	if spec.IsEmbedded() || goos == "none" || goos == "baremetal" ||

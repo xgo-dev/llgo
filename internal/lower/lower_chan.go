@@ -29,6 +29,28 @@ func (fl *funcLowerer) allocChanEntrySlot(v goir.Value, allocSlot func(size int6
 	}
 }
 
+// needsChanRecvZero reports whether lowerChanRecv must zero valSlot before
+// calling runtime.chanrecvGo. When GC shadow roots are active and valSlot is
+// registered in ShadowFrame.Ranges, gcshadow already emits a dominating zeroing
+// OpMemset (at function entry or cold-region push) and subsequent loop
+// iterations always hold valid pointers written or zeroed by chanrecvGo. When
+// neither write barriers nor shadow roots are active, chanrecvGo unconditionally
+// overwrites or zeroes *valSlot on every returning path.
+func (fl *funcLowerer) needsChanRecvZero(valSlot ssa.ValueID) bool {
+	caps := fl.pl.opts.GCCaps
+	if !caps.NeedsWriteBarrier && !caps.NeedsShadowRoots {
+		return false
+	}
+	if caps.NeedsShadowRoots && !(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
+		for _, sr := range fl.meta.stackRanges {
+			if sr.Slot == valSlot {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // lowerChanSend lowers `ch <- val` to `runtime.chansend(ch, &val, true)`.
 // When the goroutine suspends, runtime.chansend copies ch.elemSize bytes out
 // of &val into its persistent leafChanSendFrame before returning.
@@ -76,7 +98,7 @@ func (fl *funcLowerer) lowerChanRecv(v goir.Value) error {
 	valSlot := fl.preChanSlot[v.ID()]
 	if valSlot == ssa.NoValue {
 		valSlot = fl.emitHeapTempAlloc(fl.curBlk, elemT, v)
-	} else if elemT.Size() > 0 && elemT.HasPointers() {
+	} else if elemT.Size() > 0 && elemT.HasPointers() && fl.needsChanRecvZero(valSlot) {
 		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemT.Size(), "")
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", valSlot, zeroB, szVal)
