@@ -58,6 +58,14 @@ func rtCompletedChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 		mp.completedRetSize = 0
 		return coroDone
 	}
+	if sz == 16 && (uintptr(retOut)&7) == 0 {
+		if retOut != nil {
+			*(*uint64)(retOut) = mp.coroRetBuf[0]
+			*(*uint64)(unsafe.Add(retOut, 8)) = mp.coroRetBuf[1]
+		}
+		mp.completedRetSize = 0
+		return coroDone
+	}
 	if sz > 0 {
 		rtCompletedChildResumeSlow(mp, retOut, sz)
 	}
@@ -142,6 +150,7 @@ var (
 	rtRecoverWrapResumePC    uintptr
 	rtRethrowChildResumePC   uintptr
 	rtLeafSemaResumePC       uintptr
+	rtLeafSelectResumePC     uintptr
 )
 
 //go:nosplit
@@ -155,5 +164,6 @@ func rtInitCursorTrampolines() {
 	rtLeafChanRecvResumePC = rtResumeCodePtr(leafChanRecvResume)
 	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
 	rtLeafSemaResumePC = rtResumeCodePtr(leafSemaResume)
+	rtLeafSelectResumePC = rtResumeCodePtr(leafSelectResume)
 	rtPreemptInitTrampoline()
 }

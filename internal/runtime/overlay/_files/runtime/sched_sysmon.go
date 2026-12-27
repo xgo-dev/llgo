@@ -7,11 +7,14 @@ import "unsafe"
 // Lazy sysmon OS thread, blocking syscall P handoff (entersyscallblock),
 // and single-word atomic syscall exit slow path (exitsyscallSlow).
 //
-// sysmon starts lazily only after rtMultiM transitions to 1 on a thread-capable
-// OS, backs off to 10ms while Ps are active, parks at 0 Hz when all Ps are
-// idle, and retakes Ps from Ms blocked in mCStateInC for >= 5ms whenever
-// runnable work, netpoll waiters, timers, or P waiters require progress.
-// Modular rtSysmonTick also provides the hook point for cooperative preemption.
+// sysmon starts lazily on a thread-capable OS either when rtMultiM transitions
+// to 1 or at rtMultiM == 0 once rtLiveGoroutines() > 1, backs off to 10ms while
+// Ps or pollers are active, stays awake whenever rtSysmonNeedsPoller() reports
+// unpolled netpoll waiters or pending timers with no active poller, parks at
+// 0 Hz when all Ps and pollers are idle, and retakes Ps from Ms blocked in
+// mCStateInC for >= 5ms whenever runnable work, netpoll waiters, timers, or P
+// waiters require progress. Modular rtSysmonTick also provides the hook point
+// for cooperative preemption.
 
 const (
 	rtSysmonMinSleepNs int64 = 2_000_000  // 2ms active polling quantum
@@ -33,11 +36,19 @@ func rtSysmonEnsureStarted() {
 	if !osSupportsThreads() {
 		return
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && rtLiveGoroutines() <= 1 {
-		return
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		live := rtLiveGoroutines()
+		if live <= 1 {
+			return
+		}
+		if live == 2 && rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
+			// Full Dekker fence pairing with sysmon's rtSysmonParked=1 +
+			// rtSysmonCanParkIdle(rtLiveGoroutines() <= 1) check.
+			rtAtomicFence()
+		}
 	}
 	if rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
-		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
 		}
 		return
@@ -57,13 +68,29 @@ func rtSysmonQuiesceForGC() {
 	}
 }
 
+//go:noinline
 //go:nosplit
 func rtSysmonWake() {
-	if rtAtomicLoadRelaxed32(&rtSysmonParked) == 0 {
+	if rtAtomicLoadSeq32(&rtSysmonParked) == 0 {
 		return
 	}
 	rtAtomicXadd32(&rtSysmonFutex, 1)
 	osFutexWake(&rtSysmonFutex, 1)
+}
+
+// rtSysmonNeedsPoller reports whether netpoll waiters or pending timers lack
+// an active poller (netpoll owner, idle worker, or parked main M), keeping
+// sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick can wake or spawn one.
+//
+//go:nosplit
+func rtSysmonNeedsPoller() bool {
+	if rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		return true
+	}
+	return rtTimerCount() > 0 &&
+		rtIdleWorkerCount() == 0 &&
+		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 }
 
 //go:nosplit
@@ -77,6 +104,9 @@ func rtSysmonCanParkIdle() bool {
 		}
 		return !rtPreemptAnyInStepG() && !rtPreemptAnyRunnable() &&
 			rtTimerCount() == 0 && rtPollWaiterCount() == 0
+	}
+	if rtSysmonNeedsPoller() {
+		return false
 	}
 	return rtAtomicLoad64(&rtRunningPMask) == 0 &&
 		rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
@@ -191,6 +221,12 @@ func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
 		netpollBreak()
 	}
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 &&
+		rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		if rtWakeOneExtPollWaiter() {
+			hasWork = true
+		}
+	}
 	return retook, hasWork
 }
 
@@ -268,7 +304,7 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 		return false, false
 	}
 	if rtTimerCount() > 0 {
-		if next := rtNextTimerDeadlineNs(); next > 0 && next <= now {
+		if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= now {
 			overdueTimer = true
 		}
 	}
@@ -294,7 +330,10 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 			}
 		}
 	}
-	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() || staleRunning
+	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
+		rtAnyIdlePHasWork() ||
+		staleRunning ||
+		rtSysmonNeedsPoller()
 	if !hasWork && !overdueTimer {
 		return false, false
 	}

@@ -208,7 +208,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	darwinAllowedC := map[string]bool{
 		"write": true, "read": true, "close": true, "pipe": true,
 		"sigaction": true, "setitimer": true, "pthread_sigmask": true, "raise": true,
-		"mmap": true, "munmap": true, "madvise": true, "clock_gettime": true,
+		"mmap": true, "munmap": true, "madvise": true, "clock_gettime": true, "clock_gettime_nsec_np": true,
 		"getentropy": true, "_exit": true, "nanosleep": true, "sched_yield": true,
 		"fcntl": true, "sysconf": true, "kqueue": true, "kevent": true, "__error": true,
 		"sysctlbyname": true,
@@ -236,6 +236,14 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	extThreadAllowedC := map[string]bool{
 		"pthread_key_create":  true,
 		"pthread_setspecific": true,
+	}
+	linuxWeakPthreadAllowedC := map[string]bool{
+		"pthread_create":              true,
+		"pthread_detach":              true,
+		"pthread_attr_init":           true,
+		"pthread_attr_setstacksize":   true,
+		"pthread_attr_setdetachstate": true,
+		"pthread_attr_destroy":        true,
 	}
 
 	targets := []struct {
@@ -312,6 +320,22 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 							if pkgPath == "runtime" && sf.Name == "cgo_ext_thread_posix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
 								if !extThreadAllowedC[d.LinkTarget] {
 									t.Fatalf("runtime/cgo_ext_thread_posix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+								}
+								continue
+							}
+							if pkgPath == "runtime" && sf.Name == "os_linux_thread_clone.go" && tc.goos == "linux" {
+								if !linuxWeakPthreadAllowedC[d.LinkTarget] {
+									t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+								}
+								hasWeak := false
+								for _, nd := range fd.ForNode(d.Target) {
+									if nd.Kind == directive.KindLLGoInternalWeak {
+										hasWeak = true
+										break
+									}
+								}
+								if !hasWeak {
+									t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s C.%s must carry //llgointernal:weak", tc.goos, tc.goarch, d.LinkTarget)
 								}
 								continue
 							}

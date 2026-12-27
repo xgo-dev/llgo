@@ -416,10 +416,14 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 
 	case "runtime.rtAtomicLoad64":
 		return emitLoad(e.I64T, lir.AtomicAcquire, false)
+	case "runtime.rtAtomicLoadSeq64":
+		return emitLoad(e.I64T, lir.AtomicSeqCst, false)
 	case "runtime.rtAtomicLoadRelaxed64":
 		return emitLoad(e.I64T, lir.AtomicMonotonic, false)
 	case "runtime.rtAtomicStore64":
 		return emitStore(lir.AtomicRelease)
+	case "runtime.rtAtomicStoreSeq64":
+		return emitStore(lir.AtomicSeqCst)
 	case "runtime.rtAtomicStoreRelaxed64":
 		return emitStore(lir.AtomicMonotonic)
 	case "runtime.rtAtomicCas64":

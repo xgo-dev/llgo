@@ -254,6 +254,57 @@ func TestPreemptElidesUncondSuspendLoop(t *testing.T) {
 	fbCond.SetBlock(cbExit, goir.Ret(ciPhi))
 	p.AddFunc(fbCond)
 
+	// 3. Unconditional blocking OpChanSelect (no FlagNonBlock): MUST still keep
+	// a loop poll because a ready/closed select loop with reused descriptor can
+	// spin forever without allocating or suspending and starve STW GC.
+	uptrT := p.AddBasicType(goir.TypeUnsafePtr)
+	sigSel := p.AddFuncType([]goir.TypeID{uptrT, i64T}, []goir.TypeID{i64T}, 0, false)
+	fbSel := p.NewFuncBuilder("example.com/uncond.SelectLoop", sigSel)
+	sb0, sbHdr, sbBody, sbExit := fbSel.AddBlock(), fbSel.AddBlock(), fbSel.AddBlock(), fbSel.AddBlock()
+	sm0 := fbSel.InitMem()
+	scas, sn := fbSel.Param(0), fbSel.Param(1)
+	sc0 := fbSel.AddConstInt(sb0, i64T, 0)
+	sc1 := fbSel.AddConstInt(sb0, i64T, 1)
+	sc2 := fbSel.AddConstInt(sb0, i64T, 2)
+	fbSel.SetBlock(sb0, goir.Plain(sbHdr))
+	smPhi := fbSel.AddPhi(sbHdr, p.MemType(), sm0)
+	siPhi := fbSel.AddPhi(sbHdr, i64T, sc0)
+	scond := fbSel.Block(sbHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, siPhi, sn)
+	fbSel.SetBlock(sbHdr, goir.If(scond.ID(), sbBody, sbExit))
+	_, smSel := fbSel.Block(sbBody).AddMemOp(goir.OpChanSelect, smPhi, 0, 0, 0, []goir.TypeID{i64T, boolT}, scas, sc2)
+	siNext := fbSel.Block(sbBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, siPhi, sc1)
+	fbSel.SetBlock(sbBody, goir.Plain(sbHdr,
+		goir.PhiIncoming{Phi: smPhi, Value: smSel.ID()},
+		goir.PhiIncoming{Phi: siPhi, Value: siNext.ID()},
+	))
+	fbSel.SetBlock(sbExit, goir.Ret(siPhi))
+	p.AddFunc(fbSel)
+
+	// 4. Mixed OpChanRecv + OpChanSelect in the same loop: MUST keep a loop
+	// poll because both <-closed and select{<-closed} can run ready forever.
+	sigMix := p.AddFuncType([]goir.TypeID{chanT, uptrT, i64T}, []goir.TypeID{i64T}, 0, false)
+	fbMix := p.NewFuncBuilder("example.com/uncond.MixedChanSelectLoop", sigMix)
+	mb0, mbHdr, mbBody, mbExit := fbMix.AddBlock(), fbMix.AddBlock(), fbMix.AddBlock(), fbMix.AddBlock()
+	mm0 := fbMix.InitMem()
+	mch, mcas, mn := fbMix.Param(0), fbMix.Param(1), fbMix.Param(2)
+	mc0 := fbMix.AddConstInt(mb0, i64T, 0)
+	mc1 := fbMix.AddConstInt(mb0, i64T, 1)
+	mc2 := fbMix.AddConstInt(mb0, i64T, 2)
+	fbMix.SetBlock(mb0, goir.Plain(mbHdr))
+	mmPhi := fbMix.AddPhi(mbHdr, p.MemType(), mm0)
+	miPhi := fbMix.AddPhi(mbHdr, i64T, mc0)
+	mcond := fbMix.Block(mbHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, miPhi, mn)
+	fbMix.SetBlock(mbHdr, goir.If(mcond.ID(), mbBody, mbExit))
+	_, mmRecv := fbMix.Block(mbBody).AddMemOp(goir.OpChanRecv, mmPhi, 0, 0, 0, []goir.TypeID{i64T}, mch)
+	_, mmSel := fbMix.Block(mbBody).AddMemOp(goir.OpChanSelect, mmRecv.ID(), 0, 0, 0, []goir.TypeID{i64T, boolT}, mcas, mc2)
+	miNext := fbMix.Block(mbBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, miPhi, mc1)
+	fbMix.SetBlock(mbBody, goir.Plain(mbHdr,
+		goir.PhiIncoming{Phi: mmPhi, Value: mmSel.ID()},
+		goir.PhiIncoming{Phi: miPhi, Value: miNext.ID()},
+	))
+	fbMix.SetBlock(mbExit, goir.Ret(miPhi))
+	p.AddFunc(fbMix)
+
 	p.SetSummary(goir.ComputeSummary(p))
 	p.Freeze()
 
@@ -267,5 +318,11 @@ func TestPreemptElidesUncondSuspendLoop(t *testing.T) {
 	}
 	if got := countPreemptChecks(work.Func("example.com/uncond.CondChanLoop")); got != 1 {
 		t.Fatalf("CondChanLoop: expected 1 poll (conditional OpChanRecv), got %d:\n%s", got, work.Func("example.com/uncond.CondChanLoop"))
+	}
+	if got := countPreemptChecks(work.Func("example.com/uncond.SelectLoop")); got != 1 {
+		t.Fatalf("SelectLoop: expected 1 poll (always-ready select must preserve STW GC safepoint), got %d:\n%s", got, work.Func("example.com/uncond.SelectLoop"))
+	}
+	if got := countPreemptChecks(work.Func("example.com/uncond.MixedChanSelectLoop")); got != 1 {
+		t.Fatalf("MixedChanSelectLoop: expected 1 poll (mixed recv+select must preserve STW GC safepoint), got %d:\n%s", got, work.Func("example.com/uncond.MixedChanSelectLoop"))
 	}
 }

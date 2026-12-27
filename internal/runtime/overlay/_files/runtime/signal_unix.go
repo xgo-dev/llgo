@@ -496,7 +496,9 @@ func rtSignalRecv() uint32 {
 			return sig
 		}
 		pd.rready = false
-		rtPollSetWaiterLocked(pd, 'r', rtCurrentG())
+		mp := rtCurrentM()
+		gp := rtCurrentG()
+		rtPollSetWaiterLocked(pd, 'r', gp)
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 1)
 		rtAtomicFence()
 		if sig, ok := rtSigPopPending(); ok {
@@ -518,10 +520,20 @@ func rtSignalRecv() uint32 {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
 			return 0
 		}
+		var parkSeq uint32
+		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
+		if directPark {
+			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
+		}
 		rtPollLock.unlock()
 		rtSysmonWake()
 		rtSigWakeIdleWaiters()
-		rtScheduleStep(true)
+		if directPark {
+			netpollArm(pd, 'r')
+			rtLockedMParkPoll(mp, gp, parkSeq, true)
+		} else {
+			rtScheduleStep(true)
+		}
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 0)
 	}
 }

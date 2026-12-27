@@ -12,6 +12,9 @@ const (
 	pollErrClosing     = 1
 	pollErrTimeout     = 2
 	pollErrNotPollable = 3
+	// rtNetpollZeroOwned requests a non-blocking poll by the current
+	// rtNetpollOwner without triggering the non-owner opportunistic abort.
+	rtNetpollZeroOwned int64 = -2
 )
 
 type pollDesc struct {
@@ -422,12 +425,18 @@ func rtPollWait(ctx uintptr, mode int) int {
 	rtSysmonWake()
 	netpollArm(pd, mode)
 
-	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G).
-	netpollPoll(0)
+	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G),
+	// skipped when a netpoll owner is active so it cannot consume an EV_CLEAR
+	// netpollBreak event meant for that poller.
+	if rtMultiM == 0 || rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		netpollPoll(0)
+	}
 
+	mp := rtCurrentM()
 	for {
 		var parkSeq uint32
-		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
+		if directPark {
 			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
 		}
 		rtPollLock.lock()
@@ -455,8 +464,8 @@ func rtPollWait(ctx uintptr, mode int) int {
 		rtPollSetWaiterLocked(pd, mode, gp)
 		rtPollLock.unlock()
 
-		if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
-			rtLockedMParkPoll(rtCurrentM(), gp, parkSeq)
+		if directPark {
+			rtLockedMParkPoll(mp, gp, parkSeq, true)
 		} else {
 			rtScheduleStep(true)
 		}

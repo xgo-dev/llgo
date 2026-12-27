@@ -389,7 +389,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 	t.Helper()
 	coordGlobals := map[string]bool{
 		"runtime.gcSTWRequested": true, "runtime.rtNetpollOwner": true,
-		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true,
+		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true, "runtime.rtTimerActiveMask": true,
 		"runtime.rtWorkerPark": true, "runtime.rtSched": true, "runtime.gMainM": true,
 	}
 	ptrCoordTag := func(fn *lir.Func, id ssa.ValueID) string {
@@ -690,27 +690,61 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 		t.Errorf("[Gate 7d] %s: core.go uses 'for i := range staticuint64s' (2 KiB stack memmove)", label)
 	}
 
-	// 7e. Darwin syscall wrappers must clear activePanic on fast-path CAS(InC->Go).
-	for _, fnName := range []string{"darwinSyscallN", "darwinX509Syscall"} {
+	// 7e. Darwin syscall wrappers and cgocallbackEnter must delegate to
+	// exitsyscall() rather than open-coding a partial CAS(InC->Go) fast path,
+	// and exitsyscall() must check STW, retired P, and clear activePanic.
+	for _, fnName := range []string{"darwinSyscallN", "darwinX509Syscall", "cgocallbackEnter"} {
 		info, ok := idx.byName[fnName]
 		if !ok || info.decl.Body == nil {
 			continue
 		}
-		clearsPanic := false
+		callsExit := false
+		openCodedCAS := false
 		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
-			as, ok := n.(*ast.AssignStmt)
-			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok {
 				return true
 			}
-			sel, ok1 := as.Lhs[0].(*ast.SelectorExpr)
-			rhs, ok2 := as.Rhs[0].(*ast.Ident)
-			if ok1 && ok2 && sel.Sel.Name == "activePanic" && rhs.Name == "nil" {
-				clearsPanic = true
+			id, ok := ce.Fun.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if id.Name == "exitsyscall" {
+				callsExit = true
+			} else if id.Name == "rtAtomicCas32" {
+				openCodedCAS = true
 			}
 			return true
 		})
-		if !clearsPanic {
-			t.Errorf("[Gate 7e] %s: %s (%s) must clear t.m.activePanic = nil on fast-path CAS(InC->Go)", label, fnName, info.file)
+		if !callsExit || openCodedCAS {
+			t.Errorf("[Gate 7e] %s: %s (%s) must delegate to exitsyscall() without open-coded CAS (callsExit=%v openCodedCAS=%v)",
+				label, fnName, info.file, callsExit, openCodedCAS)
+		}
+	}
+	if info, ok := idx.byName["exitsyscall"]; ok && info.decl.Body != nil {
+		var sawSTW, sawNumProcs, clearsPanic bool
+		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.Ident:
+				if x.Name == "gcSTWRequested" {
+					sawSTW = true
+				} else if x.Name == "rtNumProcs" {
+					sawNumProcs = true
+				}
+			case *ast.AssignStmt:
+				if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
+					sel, ok1 := x.Lhs[0].(*ast.SelectorExpr)
+					rhs, ok2 := x.Rhs[0].(*ast.Ident)
+					if ok1 && ok2 && sel.Sel.Name == "activePanic" && rhs.Name == "nil" {
+						clearsPanic = true
+					}
+				}
+			}
+			return true
+		})
+		if !sawSTW || !sawNumProcs || !clearsPanic {
+			t.Errorf("[Gate 7e] %s: exitsyscall (%s) must check STW (%v), retired P (%v), and clear activePanic (%v)",
+				label, info.file, sawSTW, sawNumProcs, clearsPanic)
 		}
 	}
 }

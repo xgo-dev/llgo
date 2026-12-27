@@ -233,13 +233,25 @@ func loopAlwaysSuspends(fn goir.Func, L *ssa.Loop) bool {
 		return false
 	}
 	inLoop := make(map[ssa.BlockID]bool, len(L.Blocks))
+	hasSelect := false
 	for _, bid := range L.Blocks {
 		inLoop[bid] = true
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpChanSelect {
+				hasSelect = true
+				break
+			}
+		}
 	}
+	// If the loop contains OpChanSelect, reusable loop select descriptors
+	// remove the per-iteration heap allocation that previously serviced STW GC
+	// on closed/buffered ready channels. Require a true unconditional yield
+	// (not OpChanSend/OpChanRecv/OpChanSelect) before eliding the loop poll.
 	hasUncondSuspend := make(map[ssa.BlockID]bool, len(L.Blocks))
 	anySuspend := false
 	for _, bid := range L.Blocks {
-		if blockHasUncondSuspend(fn.Block(bid)) {
+		if blockHasUncondSuspend(fn.Block(bid), !hasSelect) {
 			hasUncondSuspend[bid] = true
 			anySuspend = true
 		}
@@ -247,13 +259,6 @@ func loopAlwaysSuspends(fn goir.Func, L *ssa.Loop) bool {
 	if !anySuspend {
 		return false
 	}
-	// Verify every cycle through L.Header inside L passes through at least one
-	// block with an unconditional suspend/yield op (a channel op alone can
-	// stay non-blocking on buffered/closed channels, so OpChanSend/OpChanRecv
-	// and blocking OpChanSelect are only elided when accompanied by an actual
-	// yield or unbuffered synchronization; note runtime.chansend/chanrecv/
-	// selectgo run on every iteration and check STW via lock/park, while
-	// runtime.Gosched/rtSleepNs/time.Sleep/rtPollWait always yield).
 	if hasUncondSuspend[L.Header] {
 		return true
 	}
@@ -279,18 +284,14 @@ func loopAlwaysSuspends(fn goir.Func, L *ssa.Loop) bool {
 	return true
 }
 
-func blockHasUncondSuspend(b goir.Block) bool {
+func blockHasUncondSuspend(b goir.Block, allowChanOps bool) bool {
 	for vi := range b.NumValues() {
 		v := b.Value(vi)
 		switch v.Op() {
 		case goir.OpCoroSuspend:
 			return true
 		case goir.OpChanSend, goir.OpChanRecv:
-			if !v.HasFlag(goir.FlagNonBlock) {
-				return true
-			}
-		case goir.OpChanSelect:
-			if !v.HasFlag(goir.FlagNonBlock) {
+			if allowChanOps && !v.HasFlag(goir.FlagNonBlock) {
 				return true
 			}
 		case goir.OpCall:

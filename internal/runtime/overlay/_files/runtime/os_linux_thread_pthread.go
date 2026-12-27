@@ -57,16 +57,20 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	linuxSpawnLock.lock()
 	var attrPtr unsafe.Pointer
+	detachedByAttr := false
 	if linuxPthreadAttrInit(&linuxSpawnAttr) == 0 {
 		_ = linuxPthreadAttrSetStackSize(&linuxSpawnAttr, linuxWorkerStackSize)
-		_ = linuxPthreadAttrSetDetachState(&linuxSpawnAttr, linuxPthreadCreateDetached)
+		if linuxPthreadAttrSetDetachState(&linuxSpawnAttr, linuxPthreadCreateDetached) == 0 {
+			detachedByAttr = true
+		}
 		attrPtr = unsafe.Pointer(&linuxSpawnAttr)
 	}
 	linuxSpawnTID = 0
 	rc := linuxPthreadCreate(&linuxSpawnTID, attrPtr, fn, arg)
 	if attrPtr != nil {
 		_ = linuxPthreadAttrDestroy(&linuxSpawnAttr)
-	} else if rc == 0 && linuxSpawnTID != 0 {
+	}
+	if rc == 0 && !detachedByAttr && linuxSpawnTID != 0 {
 		_ = linuxPthreadDetach(linuxSpawnTID)
 	}
 	linuxSpawnLock.unlock()

@@ -484,9 +484,16 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 
 	// 3. Forbidden nested lock/alloc calls inside rtMutex critical sections.
 	forbiddenCalls := map[string]bool{
-		"coroPoolAlloc": true,
-		"acquireSudog":  true,
-		"rtAllocZeroed": true,
+		"coroPoolAlloc":             true,
+		"acquireSudog":              true,
+		"rtAllocZeroed":             true,
+		"osAllocPages":              true,
+		"osFreePages":               true,
+		"selectAcquireScratch":      true,
+		"selectReleaseScratch":      true,
+		"selectAcquireExtra":        true,
+		"selectReleaseExtraOS":      true,
+		"selectReleaseExtraManaged": true,
 	}
 	callName := func(expr ast.Expr) string {
 		switch x := expr.(type) {
@@ -497,64 +504,69 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		}
 		return ""
 	}
-	var auditBlock func(file, fn string, stmts []ast.Stmt, held int) int
-	auditBlock = func(file, fn string, stmts []ast.Stmt, held int) int {
-		for _, st := range stmts {
-			switch s := st.(type) {
-			case *ast.ExprStmt:
-				if ce, ok := s.X.(*ast.CallExpr); ok {
-					switch callName(ce.Fun) {
-					case "lock", "rtTimerLockForPush":
-						held++
-						continue
-					case "unlock", "selectUnlockOrder":
-						if held > 0 {
-							held--
+	checkLockNesting := func(file, fn string, stmts []ast.Stmt, initHeld int) []string {
+		var errs []string
+		var walk func(stmts []ast.Stmt, held int) int
+		walk = func(stmts []ast.Stmt, held int) int {
+			for _, st := range stmts {
+				switch s := st.(type) {
+				case *ast.ExprStmt:
+					if ce, ok := s.X.(*ast.CallExpr); ok {
+						switch callName(ce.Fun) {
+						case "lock", "lockWithM", "lockForPushWithM", "chanLockRaw", "chanLockM", "selectLockOrderM":
+							held++
+							continue
+						case "unlock", "unlockWithM", "selectUnlockOrder", "chanUnlockRaw", "chanUnlockM", "selectUnlockOrderM":
+							if held > 0 {
+								held--
+							}
+							continue
 						}
-						continue
 					}
+				case *ast.IfStmt:
+					before := held
+					if held > 0 {
+						ast.Inspect(s.Cond, func(n ast.Node) bool {
+							if ce, ok := n.(*ast.CallExpr); ok && forbiddenCalls[callName(ce.Fun)] {
+								errs = append(errs, file+":"+fn+" calls "+callName(ce.Fun)+" while holding rtMutex")
+							}
+							return true
+						})
+					}
+					bodyHeld := walk(s.Body.List, before)
+					if s.Else != nil {
+						if eb, ok := s.Else.(*ast.BlockStmt); ok {
+							walk(eb.List, before)
+						} else if ei, ok := s.Else.(*ast.IfStmt); ok {
+							walk([]ast.Stmt{ei}, before)
+						}
+					}
+					// If body ends with return, fallthrough inherits lock depth before if.
+					if len(s.Body.List) > 0 {
+						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+							held = before
+							continue
+						}
+					}
+					held = bodyHeld
+					continue
+				case *ast.ForStmt:
+					walk(s.Body.List, held)
+					continue
 				}
-			case *ast.IfStmt:
-				before := held
 				if held > 0 {
-					ast.Inspect(s.Cond, func(n ast.Node) bool {
+					ast.Inspect(st, func(n ast.Node) bool {
 						if ce, ok := n.(*ast.CallExpr); ok && forbiddenCalls[callName(ce.Fun)] {
-							t.Errorf("%s:%s calls %s while holding rtMutex", file, fn, callName(ce.Fun))
+							errs = append(errs, file+":"+fn+" calls "+callName(ce.Fun)+" while holding rtMutex")
 						}
 						return true
 					})
 				}
-				bodyHeld := auditBlock(file, fn, s.Body.List, before)
-				if s.Else != nil {
-					if eb, ok := s.Else.(*ast.BlockStmt); ok {
-						auditBlock(file, fn, eb.List, before)
-					} else if ei, ok := s.Else.(*ast.IfStmt); ok {
-						auditBlock(file, fn, []ast.Stmt{ei}, before)
-					}
-				}
-				// If body ends with return, fallthrough inherits lock depth before if.
-				if len(s.Body.List) > 0 {
-					if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
-						held = before
-						continue
-					}
-				}
-				held = bodyHeld
-				continue
-			case *ast.ForStmt:
-				auditBlock(file, fn, s.Body.List, held)
-				continue
 			}
-			if held > 0 {
-				ast.Inspect(st, func(n ast.Node) bool {
-					if ce, ok := n.(*ast.CallExpr); ok && forbiddenCalls[callName(ce.Fun)] {
-						t.Errorf("%s:%s calls %s while holding rtMutex (depth=%d)", file, fn, callName(ce.Fun), held)
-					}
-					return true
-				})
-			}
+			return held
 		}
-		return held
+		walk(stmts, initHeld)
+		return errs
 	}
 
 	for _, tc := range []struct {
@@ -562,21 +574,59 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		initHeld int
 	}{
 		{"netpoll.go", "rtPollWait", 0},
-		{"sync_time.go", "rtSemaAcquire", 0},
-		{"sync_time.go", "rtNotifyWait", 0},
-		{"sync_time.go", "rtTimerHeapPushLocked", 1},
+		{"sync_sema.go", "rtSemaAcquire", 0},
+		{"sync_sema.go", "rtNotifyWait", 0},
+		{"timer_heap.go", "lockForPushWithM", 0},
+		{"timer_heap.go", "growHeapForPushSlow", 1},
+		{"timer_heap.go", "addHeapLocked", 1},
+		{"timer_api.go", "rtTimerPushNew", 0},
+		{"timer_api.go", "rtTimerStop", 0},
+		{"timer_api.go", "rtTimerReset", 0},
+		{"timer_poll.go", "rtSleepNs", 0},
 		{"chan_sync_time.go", "chansend", 0},
 		{"chan_sync_time.go", "chanrecv", 0},
 		{"chan_sync_time.go", "chanrecvGo", 0},
 		{"select.go", "selectgo", 0},
+		{"select.go", "selectgoSmall", 0},
+		{"select.go", "selectCleanup", 0},
+		{"select.go", "leafSelectResume", 0},
+		{"select.go", "selectTrySendHinted", 0},
+		{"select.go", "selectTryRecvHinted", 0},
+		{"select_slow.go", "selectgoLarge", 0},
+		{"select_slow.go", "selectDefaultLockedSmall", 0},
+		{"select_slow.go", "selectDefaultLockedLarge", 0},
+		{"select_slow.go", "selectPass2aSmallReady", 1},
+		{"select_slow.go", "selectTryLockedOrder", 1},
+		{"select_slow.go", "selectCleanupExtra", 0},
+		{"select_slow.go", "selectTrySendSlow", 1},
+		{"select_slow.go", "selectTryRecvSlow", 1},
+		{"select_slow.go", "selectTryCaseNoPanic", 0},
 	} {
 		fn := parseFunc(tc.file, tc.fn)
-		auditBlock(tc.file, tc.fn, fn.Body.List, tc.initHeld)
+		for _, errMsg := range checkLockNesting(tc.file, tc.fn, fn.Body.List, tc.initHeld) {
+			t.Error(errMsg)
+		}
 	}
 
-	// 4. Multi-M timer poll serialization and in-flight count accounting.
+	// Negative mutants: verify inserting coroPoolAlloc under chanLockRaw or
+	// selectLockOrderM is caught by checkLockNesting.
+	for _, mut := range []struct{ name, src string }{
+		{"chanLockRaw_coroPoolAlloc", "package runtime\nfunc f() { chanLockRaw(ch); coroPoolAlloc(8); chanUnlockRaw(ch) }\n"},
+		{"selectLockOrderM_coroPoolAlloc", "package runtime\nfunc f() { selectLockOrderM(p, n, mp); coroPoolAlloc(8); selectUnlockOrderM(p, n, mp) }\n"},
+	} {
+		mf, err := parser.ParseFile(token.NewFileSet(), mut.name+".go", mut.src, 0)
+		if err != nil {
+			t.Fatalf("parse mutant %s: %v", mut.name, err)
+		}
+		mfn := mf.Decls[0].(*ast.FuncDecl)
+		if got := checkLockNesting(mut.name, "f", mfn.Body.List, 0); len(got) == 0 {
+			t.Fatalf("lock-nesting audit mutant %s was NOT caught", mut.name)
+		}
+	}
+
+	// 4. Multi-M timer poll in-flight firing count accounting.
 	for _, fnName := range []string{"rtTimersPoll", "rtTimerCount"} {
-		fn := parseFunc("sync_time.go", fnName)
+		fn := parseFunc("timer_poll.go", fnName)
 		found := false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && id.Name == "rtTimersRunning" {
@@ -585,7 +635,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 			return true
 		})
 		if !found {
-			t.Fatalf("sync_time.go:%s must reference rtTimersRunning to serialize multi-M timer firing", fnName)
+			t.Fatalf("timer_poll.go:%s must reference rtTimersRunning to account for in-flight timer callbacks", fnName)
 		}
 	}
 
@@ -666,8 +716,8 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		{"stdlib_hooks.go", "syncCanSpin"},
 		{"stdlib_hooks.go", "internalSyncDoSpin"},
 		{"stdlib_hooks.go", "syncDoSpin"},
-		{"sync_time.go", "rtSyncCanSpin"},
-		{"sync_time.go", "rtSyncDoSpin"},
+		{"sync_sema.go", "rtSyncCanSpin"},
+		{"sync_sema.go", "rtSyncDoSpin"},
 		{"sched_coro.go", "rtNumCPU"},
 	} {
 		fn := parseFunc(tc.file, tc.fn)
@@ -680,7 +730,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 			return true
 		})
 	}
-	semaRel := parseFunc("sync_time.go", "rtSemaRelease")
+	semaRel := parseFunc("sync_sema.go", "rtSemaRelease")
 	foundSeqNwait := false
 	ast.Inspect(semaRel.Body, func(n ast.Node) bool {
 		if ce, ok := n.(*ast.CallExpr); ok && callName(ce.Fun) == "rtAtomicLoadSeq32" {
@@ -689,6 +739,6 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		return true
 	})
 	if !foundSeqNwait {
-		t.Fatal("sync_time.go:rtSemaRelease must use rtAtomicLoadSeq32(&lst.nwait) for RCsc Dekker ordering")
+		t.Fatal("sync_sema.go:rtSemaRelease must use rtAtomicLoadSeq32(&lst.nwait) for RCsc Dekker ordering")
 	}
 }

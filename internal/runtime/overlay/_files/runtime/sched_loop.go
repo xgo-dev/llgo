@@ -382,7 +382,11 @@ func rtFindRunnableLocal(mp *mState) *g {
 
 //go:nosplit
 func rtScheduleStep(allowBlock bool) bool {
-	return rtScheduleStepWait(allowBlock, nil, false)
+	mp := rtCurrentM()
+	disp := rtPreemptEnsureDispatch(mp)
+	res := rtScheduleStepWait(allowBlock, nil, false)
+	rtPreemptLeaveDispatch(mp, disp)
+	return res
 }
 
 // rtStepOrDeferMain runs gp on mp, or defers gp to a worker M when gp is a
@@ -527,11 +531,17 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
 			rtAtomicFence()
 			delayNs := rtDelayUntil(rtNextTimerDeadlineNs())
+			if delayNs == 0 {
+				delayNs = rtNetpollZeroOwned
+			}
 			if (done == nil || rtAtomicLoad32(done) == 0) &&
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
 			rtAtomicStore32(&rtNetpollOwner, 0)
+			if rtPollWaiterCount() > 0 {
+				rtWakeOneExtPollWaiter()
+			}
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
 				if mp.p == nil {
@@ -563,25 +573,14 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 		}
 
 		nextDeadline := rtNextTimerDeadlineNs()
-		workersBusy := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-			rtAtomicLoad32(&rtSpawningMs) != 0 ||
-			rtAtomicLoad32(&rtDetachedMs) != 0 ||
-			rtAtomicLoad32(&rtPWaiters) != 0 ||
-			rtAtomicLoad32(&rtNeedWorkerMs) != 0 ||
-			rtAtomicLoad32(&rtNetpollOwner) != 0
-		if !workersBusy && nextDeadline == 0 && !hasPollers {
+		if !rtHasActiveNonMainWork() && nextDeadline == 0 && !hasPollers {
 			rtAtomicFence()
 			if done != nil && rtAtomicLoad32(done) != 0 {
 				rtEnsurePForGo(mp)
 				return true
 			}
 			if rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-				rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
-				rtAtomicLoad32(&rtSpawningMs) == 0 &&
-				rtAtomicLoad32(&rtDetachedMs) == 0 &&
-				rtAtomicLoad32(&rtPWaiters) == 0 &&
-				rtAtomicLoad32(&rtNeedWorkerMs) == 0 &&
-				rtAtomicLoad32(&rtNetpollOwner) == 0 &&
+				!rtHasActiveNonMainWork() &&
 				rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
 				return false
 			}
@@ -600,12 +599,7 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 			(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
 			rtWakeP()
 		}
-		stillActive := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-			rtAtomicLoad32(&rtSpawningMs) != 0 ||
-			rtAtomicLoad32(&rtDetachedMs) != 0 ||
-			rtAtomicLoad32(&rtPWaiters) != 0 ||
-			needWork ||
-			rtAtomicLoad32(&rtNetpollOwner) != 0 ||
+		stillActive := rtHasActiveNonMainWork() || needWork ||
 			nextDeadline > 0 || rtPollWaiterCount() > 0
 		watchdog := false
 		canSleep := waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
@@ -686,7 +680,24 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 	}
 	delayNs := rtDelayUntil(nextDeadline)
 	if hasPollers {
-		netpollPoll(delayNs)
+		if rtAtomicCas32(&rtNetpollOwner, 0, 2) {
+			rtAtomicFence()
+			delayNs = rtDelayUntil(rtNextTimerDeadlineNs())
+			if delayNs == 0 {
+				delayNs = rtNetpollZeroOwned
+			}
+			if (done == nil || rtAtomicLoad32(done) == 0) &&
+				rtPollWaiterCount() > 0 &&
+				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
+				netpollPoll(delayNs)
+			}
+			rtAtomicStore32(&rtNetpollOwner, 0)
+			if rtMultiM != 0 && rtPollWaiterCount() > 0 {
+				rtWakeOneExtPollWaiter()
+			}
+		} else {
+			osYield()
+		}
 	} else if delayNs > 0 {
 		osSleepNs(delayNs)
 	}
@@ -694,35 +705,21 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 	return !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0
 }
 
-//go:nosplit
-func rtDelayUntil(deadline int64) int64 {
-	if deadline <= 0 {
-		return -1
-	}
-	now := osNanotime()
-	if deadline <= now {
-		return 0
-	}
-	return deadline - now
-}
-
 // rtMainWaitFlag drives the scheduler on M0 while waiting for *done != 0,
-// anchoring done (an interior pointer into the heap-allocated waiter) on
-// mp.mainWaitRoot so STW GC never sweeps the waiter after a concurrent wakeup
-// unlinks it from its sync/chan/timer queue before M0 observes *done != 0.
-// When the current goroutine is pinned via LockOSThread, parks synchronously
-// on mp while releasing P so no other goroutine runs on mp.
+// anchoring done on mp.mainWaitRoot across STW GC. When pinned via
+// LockOSThread, parks synchronously on mp while releasing P.
 //
 //go:nosplit
 func rtMainWaitFlag(done *uint32) {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
-	if gp != nil && gp.lockedCount > 0 && rtMultiM != 0 {
+	if rtMultiM != 0 && rtNeedsDirectMPark(mp, gp) {
 		rtLockedMParkWaitFlag(mp, gp, done)
 		return
 	}
 	prev := mp.mainWaitRoot
 	mp.mainWaitRoot = unsafe.Pointer(done)
+	disp := rtPreemptEnsureDispatch(mp)
 	countedMainWait := false
 	for rtAtomicLoad32(done) == 0 {
 		if !countedMainWait && rtMultiM != 0 && mp.isMain {
@@ -733,6 +730,7 @@ func rtMainWaitFlag(done *uint32) {
 			if countedMainWait {
 				rtAtomicXadd32(&rtMainWaiting, -1)
 			}
+			rtPreemptLeaveDispatch(mp, disp)
 			mp.mainWaitRoot = prev
 			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 			osExit(2)
@@ -741,6 +739,7 @@ func rtMainWaitFlag(done *uint32) {
 	if countedMainWait {
 		rtAtomicXadd32(&rtMainWaiting, -1)
 	}
+	rtPreemptLeaveDispatch(mp, disp)
 	mp.mainWaitRoot = prev
 	rtEnsurePForGo(mp)
 }

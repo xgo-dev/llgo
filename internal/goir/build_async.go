@@ -436,13 +436,54 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		}
 	}
 	bufStructTID := fl.b.pkg.AddStructType("", bufFields)
-	bufSlot := fl.emitAllocInCurBlock(bufStructTID, nil)
-	fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, s.Pos(), bufSlot.ptrVal)
+	// Cache the select descriptor pointer across loop iterations and allocate
+	// the backing struct lazily on first execution, so early returns or zero-
+	// iteration loops allocate 0 bytes while steady-state loops allocate 0
+	// bytes per iteration. Post-select OpMemZero scrubs all channel and payload
+	// pointers immediately after OpChanSelect before entering any case body.
+	inLoop := false
+	for _, t := range fl.cfStack {
+		if t.contBlk >= 0 {
+			inLoop = true
+			break
+		}
+	}
+	var bufPtr int
+	if inLoop {
+		bufPtrTID := fl.b.types.ptrTo(bufStructTID)
+		cacheSlot := fl.emitAllocInEntry(bufPtrTID, nil)
+		curPtr := fl.emitLoad(bufPtrTID, cacheSlot.ptrVal, s.Pos())
+		isNil := fl.emit(irVal{
+			op:     OpCmpEQ,
+			typeID: boolTID,
+			args:   []int{curPtr, fl.emitConstNil(bufPtrTID)},
+			pos:    s.Pos(),
+			slotID: -1,
+		})
+		allocBlk := fl.newBlock()
+		readyBlk := fl.newBlock()
+		fl.termIf(isNil, allocBlk, readyBlk)
+
+		fl.curBlk = allocBlk
+		freshSlot := fl.emitAllocInCurBlock(bufStructTID, nil)
+		freshSlot.promotable = false
+		fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, s.Pos(), freshSlot.ptrVal)
+		fl.emitStore(cacheSlot.ptrVal, freshSlot.ptrVal, s.Pos())
+		fl.termPlain(readyBlk)
+
+		fl.curBlk = readyBlk
+		bufPtr = fl.emitLoad(bufPtrTID, cacheSlot.ptrVal, s.Pos())
+	} else {
+		bufSlot := fl.emitAllocInCurBlock(bufStructTID, nil)
+		bufSlot.promotable = false
+		bufPtr = bufSlot.ptrVal
+		fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, s.Pos(), bufPtr)
+	}
 
 	casesArrPtr := fl.emit(irVal{
 		op:     OpFieldAddr,
 		typeID: fl.b.types.ptrTo(casesArrTID),
-		args:   []int{bufSlot.ptrVal},
+		args:   []int{bufPtr},
 		auxInt: 0,
 		pos:    s.Pos(),
 		slotID: -1,
@@ -454,7 +495,7 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		vPtr := fl.emit(irVal{
 			op:     OpFieldAddr,
 			typeID: fl.b.types.ptrTo(commCases[i].elemTID),
-			args:   []int{bufSlot.ptrVal},
+			args:   []int{bufPtr},
 			auxInt: int64(commCases[i].valFieldIdx),
 			pos:    commCases[i].clause.Pos(),
 			slotID: -1,
@@ -515,8 +556,17 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		fl.curBlk = ci.bodyBlk
 		if ci.dir == selectDirRecv && ci.recvStmt != nil {
 			isDef := ci.recvStmt.Tok == token.DEFINE
+			var recvVal int
 			if ci.recvValUsed {
-				recvVal := fl.emitLoad(ci.elemTID, ci.valPtr, ci.clause.Pos())
+				recvVal = fl.emitLoad(ci.elemTID, ci.valPtr, ci.clause.Pos())
+			}
+			// Clear the reusable loop descriptor immediately after loading the
+			// winning receive value, BEFORE evaluating LHS target expressions
+			// (which may suspend or trigger GC).
+			if inLoop {
+				fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, ci.clause.Pos(), bufPtr)
+			}
+			if ci.recvValUsed {
 				t0 := fl.prepareLHSTarget(ci.recvStmt.Lhs[0], isDef)
 				fl.storeTarget(t0, recvVal, ci.elemGoT, ci.clause.Pos())
 			}
@@ -524,6 +574,8 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 				t1 := fl.prepareLHSTarget(ci.recvStmt.Lhs[1], isDef)
 				fl.storeTarget(t1, recvOK, gotypes.Typ[gotypes.Bool], ci.clause.Pos())
 			}
+		} else if inLoop {
+			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, ci.clause.Pos(), bufPtr)
 		}
 		for _, stmt := range ci.clause.Body {
 			fl.lowerStmt(stmt)
@@ -534,6 +586,9 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 	}
 	if defaultClause != nil {
 		fl.curBlk = defaultBlk
+		if inLoop {
+			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, defaultClause.Pos(), bufPtr)
+		}
 		for _, stmt := range defaultClause.Body {
 			fl.lowerStmt(stmt)
 		}

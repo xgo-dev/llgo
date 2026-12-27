@@ -402,7 +402,9 @@ func rtReadTrace() []byte {
 			rtTraceWakeFlushWaiters()
 			return nil
 		}
-		rtTraceReaderG = rtCurrentG()
+		mp := rtCurrentM()
+		gp := rtCurrentG()
+		rtTraceReaderG = gp
 		if rtCanSuspend() {
 			gopark(waitReasonSema)
 			rtTraceLock.unlock()
@@ -411,9 +413,18 @@ func rtReadTrace() []byte {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafTraceReadResume))
 			return nil
 		}
+		var parkSeq uint32
+		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
+		if directPark {
+			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
+		}
 		rtTraceLock.unlock()
 		rtTraceWakeFlushWaiters()
-		rtScheduleStep(true)
+		if directPark {
+			rtLockedMParkPoll(mp, gp, parkSeq, false)
+		} else {
+			rtScheduleStep(true)
+		}
 	}
 }
 

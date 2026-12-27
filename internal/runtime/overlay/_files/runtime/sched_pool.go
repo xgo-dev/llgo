@@ -112,6 +112,9 @@ func gcScanGAuxRoots(gp *g) {
 			gcShade(unsafe.Pointer(gp.inlineSema.next))
 		}
 	}
+	if gp.cachedSelect != nil {
+		gcShade(unsafe.Pointer(gp.cachedSelect))
+	}
 }
 
 //go:nosplit
@@ -145,6 +148,7 @@ func gcScanSchedRoots() {
 	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
 		gcScanOneG(gp)
 	}
+	gcScanSelectRoots()
 }
 
 // rtResetGInlineFields clears heap-pointer fields and inline waiter state on
@@ -182,6 +186,11 @@ func rtResetGInlineFields(gp *g) {
 		gp.inlineSema.woken = 0
 		gp.inlineSemaInUse = false
 	}
+	if gp.cachedSelect != nil && gp.cachedSelect.extraOSBytes != 0 {
+		selectReleaseExtraOS(gp.cachedSelect, nil)
+	}
+	gp.cachedSelect = nil
+	gp.cachedSelectInUse = false
 }
 
 //go:nosplit

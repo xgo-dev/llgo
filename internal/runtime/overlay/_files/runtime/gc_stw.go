@@ -99,7 +99,7 @@ func gcBeforeFork() {
 	}
 	if mp != nil {
 		mp.forkDepth++
-		if mp.forkDepth == 1 && rtAtomicLoadSeq32(&rtMultiM) != 0 {
+		if mp.forkDepth == 1 {
 			gcHeapLock.lock()
 			mp.forkHeapLocked = 1
 		}
@@ -162,7 +162,7 @@ func gcAfterForkInChild() {
 // futex queues.
 //
 // Contract: only gcHeapLock is cleared here; peer parent threads may have held
-// other runtime mutexes (rtPollLock, rtTimerLock, sudog/G pool locks) at clone
+// other runtime mutexes (rtPollLock, per-P timer locks, sudog/G pool locks) at clone
 // time, so child code between clone and execve/exit must remain raw-syscall
 // only and never acquire those locks.
 //
@@ -403,6 +403,9 @@ func gcScanOneM(mp *mState) {
 	}
 	if mp.mainWaitRoot != nil {
 		gcShade(mp.mainWaitRoot)
+	}
+	if mp.firingTimer != nil {
+		gcShade(mp.firingTimer)
 	}
 	if mp.sudogCache != nil {
 		gcShade(mp.sudogCache)
