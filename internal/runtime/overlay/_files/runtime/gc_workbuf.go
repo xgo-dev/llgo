@@ -45,8 +45,11 @@ var (
 	gcWorkSlabCount uint32
 
 	// Newly mapped OS spans created while gcSpanIdx is frozen during concurrent mark.
-	gcMarkNewSpans unsafe.Pointer // *gcSpan (atomic; linked via gcSpan.newMarkNext)
-	gcNewSpanBloom [4]uint64      // 256-bit atomic bloom filter on (addr >> gcPageCacheShift)
+	gcMarkNewSpans     unsafe.Pointer // *gcSpan (atomic; linked via gcSpan.newMarkNext)
+	gcMarkNewSpanCount uint32         // Atomic count of spans queued on gcMarkNewSpans
+	gcNewSpanMinAddr   uint64         // Atomic min start addr across gcMarkNewSpans
+	gcNewSpanMaxAddr   uint64         // Atomic max limit addr across gcMarkNewSpans
+	gcNewSpanBloom     [256]uint64    // 16384-bit atomic bloom filter on (addr >> gcPageCacheShift)
 )
 
 // --- Atomic mark-bit & span-lookup helpers ---
@@ -84,12 +87,12 @@ func gcSetSingleBitAtomic(bits *[gcBitmapWords]uint64, slot uint16) {
 
 //go:nosplit
 func gcNewSpanBloomWord(idx uintptr) *uint64 {
-	return (*uint64)(unsafe.Add(unsafe.Pointer(&gcNewSpanBloom[0]), (idx&3)*unsafe.Sizeof(uint64(0))))
+	return (*uint64)(unsafe.Add(unsafe.Pointer(&gcNewSpanBloom[0]), (idx&255)*unsafe.Sizeof(uint64(0))))
 }
 
 //go:nosplit
 func gcNewSpanBloomHas(addr uintptr) bool {
-	p := (addr >> gcPageCacheShift) & 255
+	p := (addr >> gcPageCacheShift) & 16383
 	w := rtAtomicLoadRelaxed64(gcNewSpanBloomWord(p >> 6))
 	return (w & (uint64(1) << uint64(p&63))) != 0
 }
@@ -103,19 +106,27 @@ func gcNewSpanBloomHas(addr uintptr) bool {
 func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
 	sp.registered = 0
 	sp.dead = 0
+	s64, l64 := uint64(sp.start), uint64(sp.limit)
+	if curMin := rtAtomicLoad64(&gcNewSpanMinAddr); curMin == 0 || s64 < curMin {
+		rtAtomicStore64(&gcNewSpanMinAddr, s64)
+	}
+	if curMax := rtAtomicLoad64(&gcNewSpanMaxAddr); l64 > curMax {
+		rtAtomicStore64(&gcNewSpanMaxAddr, l64)
+	}
 	firstP := sp.start >> gcPageCacheShift
 	lastP := (sp.limit - 1) >> gcPageCacheShift
-	if lastP-firstP >= 256 {
-		for i := uintptr(0); i < 4; i++ {
+	if lastP-firstP >= 16384 {
+		for i := uintptr(0); i < 256; i++ {
 			rtAtomicStore64(gcNewSpanBloomWord(i), ^uint64(0))
 		}
 	} else {
 		for p := firstP; p <= lastP; p++ {
-			b := p & 255
+			b := p & 16383
 			rtAtomicOr64(gcNewSpanBloomWord(b>>6), uint64(1)<<uint64(b&63))
 		}
 	}
 	sp.newMarkNext = (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans))
+	rtAtomicXadd32(&gcMarkNewSpanCount, 1)
 	rtAtomicFence()
 	rtAtomicStorePtr(&gcMarkNewSpans, unsafe.Pointer(sp))
 	if lastP-firstP < 64 {
@@ -126,12 +137,15 @@ func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
 }
 
 // gcFindNewMarkSpan resolves an address belonging to a span mapped during the
-// active concurrent mark window, gated by the 256-bit bloom filter.
+// active concurrent mark window, gated by min/max bounds and the 16384-bit bloom filter.
 //
 //go:noinline
 //go:nosplit
 func gcFindNewMarkSpan(addr uintptr, cacheSlot uintptr) *gcSpan {
-	if !gcNewSpanBloomHas(addr) {
+	minAddr := rtAtomicLoad64(&gcNewSpanMinAddr)
+	maxAddr := rtAtomicLoad64(&gcNewSpanMaxAddr)
+	a64 := uint64(addr)
+	if minAddr == 0 || a64 < minAddr || a64 >= maxAddr || !gcNewSpanBloomHas(addr) {
 		return nil
 	}
 	for sp := (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans)); sp != nil; sp = sp.newMarkNext {
@@ -211,7 +225,10 @@ func gcMergeNewSpansSTW() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 		gcSpanIdxOSB = newBytes
 	}
 	rtAtomicStorePtr(&gcMarkNewSpans, nil)
-	for i := uintptr(0); i < 4; i++ {
+	rtAtomicStore32(&gcMarkNewSpanCount, 0)
+	rtAtomicStore64(&gcNewSpanMinAddr, 0)
+	rtAtomicStore64(&gcNewSpanMaxAddr, 0)
+	for i := uintptr(0); i < 256; i++ {
 		rtAtomicStore64(gcNewSpanBloomWord(i), 0)
 	}
 	for sp := head; sp != nil; {

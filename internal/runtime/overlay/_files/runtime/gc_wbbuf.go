@@ -364,6 +364,9 @@ func gcConcResetAfterCOWFork() {
 	rtAtomicStoreSeq32(&gcConcCycleForced, 0)
 	rtAtomicStore32(&gcWorkFullCnt, 0)
 	rtAtomicStore32(&gcMarkOverflowFlag, 0)
+	rtAtomicStore32(&gcMarkNewSpanCount, 0)
+	rtAtomicStore64(&gcNewSpanMinAddr, 0)
+	rtAtomicStore64(&gcNewSpanMaxAddr, 0)
 	rtAtomicStore32(&gcWorkSlabLock.state, 0)
 	rtAtomicStore32(&gcWBSlabLock.state, 0)
 }

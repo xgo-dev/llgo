@@ -213,19 +213,23 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking {
 		return 0, false
 	}
-	// Fast empty-queue check before bumping gcConcWorkersActive so concurrent
-	// mutator assists never ping-pong gcConcWorkersActive above 0 on an empty
-	// queue and delay STW2 mark termination.
-	hasLocal := mp != nil && ((mp.gcWorkBuf != nil && (*gcWorkBuf)(mp.gcWorkBuf).count > 0) ||
-		(mp.wbBuf != nil && (*gcWBBuf)(mp.wbBuf).count > 0))
+	// Flush private wbBuf before bumping gcConcWorkersActive when global queues
+	// are empty so non-heap pointers never pin gcConcWorkersActive > 0.
+	hasLocal := mp != nil && mp.gcWorkBuf != nil && (*gcWorkBuf)(mp.gcWorkBuf).count > 0
 	if !hasLocal && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
-		if rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 &&
-			rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 &&
-			rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
-			rtAtomicStoreSeq32(&gcConcTermWanted, 1)
-			return 0, true
+		if mp != nil && mp.wbBuf != nil && (*gcWBBuf)(mp.wbBuf).count > 0 {
+			gcWBFlushM(mp)
+			hasLocal = mp.gcWorkBuf != nil && (*gcWorkBuf)(mp.gcWorkBuf).count > 0
 		}
-		return 0, false
+		if !hasLocal && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
+			if (rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 || rtAtomicLoadRelaxed32(&gcMarkNewSpanCount) >= 256) &&
+				rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 &&
+				rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
+				rtAtomicStoreSeq32(&gcConcTermWanted, 1)
+				return 0, true
+			}
+			return 0, false
+		}
 	}
 	rtAtomicXadd32(&gcConcWorkersActive, 1)
 	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking {
@@ -508,9 +512,18 @@ func gcMutatorAssist(mp *mState) {
 			osYield()
 			continue
 		}
-		if rtAtomicLoad32(&gcMemoryLimited) != 0 {
-			target := rtAtomicLoad64(&gcNextTarget)
-			if target != ^uint64(0) && rtAtomicLoad64(&gcLiveBytes)+mp.localLiveBytes >= target {
+		target := rtAtomicLoad64(&gcNextTarget)
+		if target != ^uint64(0) {
+			hardGoal := target
+			if rtAtomicLoad32(&gcMemoryLimited) == 0 {
+				slack := min(max(target>>2, uint64(1<<20)), uint64(8<<20))
+				if target <= ^uint64(0)-slack {
+					hardGoal = target + slack
+				} else {
+					hardGoal = ^uint64(0)
+				}
+			}
+			if rtAtomicLoad64(&gcLiveBytes)+mp.localLiveBytes >= hardGoal {
 				if scanned == 0 {
 					osYield()
 				}

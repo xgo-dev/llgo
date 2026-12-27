@@ -54,20 +54,23 @@ func gcUpdateTrigger() {
 			target = maxU64
 		}
 	} else {
+		base := rtAtomicLoad64(&gcMarkedBytes)
+		if base == 0 && gcNumCycles == 0 {
+			base = live
+		}
 		pct := uint64(curPct)
 		var growth uint64
-		if live > maxU64/pct {
+		if base > maxU64/pct {
 			growth = maxU64
 		} else {
-			growth = (live * pct) / 100
+			growth = (base * pct) / 100
 		}
-		if live > maxU64-growth {
+		if base > maxU64-growth {
 			target = maxU64
 		} else {
-			target = live + growth
+			target = base + growth
 		}
-		minT := gcMinTarget()
-		if target < minT {
+		if minT := gcMinTarget(); target < minT {
 			target = minT
 		}
 	}
@@ -496,6 +499,7 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 			gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
 		}
 	}
+	rtAtomicStore64(&gcMarkedBytes, gcLiveBytes)
 	return gcDetachDeadSpansLocked(), scavList
 }
 
@@ -526,16 +530,11 @@ func rtGCBeginMark() {
 	rtGCBeginMarkLocked()
 }
 
-// rtGCEndMarkAndSweep drains any objects shaded by write barriers during the
-// mark window, processes unreachable SetFinalizer/AddCleanup registrations via
-// gcProcessFinalizers (resurrecting SetFinalizer targets before sweep), sweeps
-// all spans, updates pacer thresholds, and releases detached OS pages outside
-// gcHeapLock.
+// rtGCEndMarkAndSweep drains write-barrier marks, processes finalizers, sweeps
+// all spans, updates pacer thresholds, and frees detached OS pages unlocked.
 //
 //go:nosplit
-func rtGCEndMarkAndSweep() {
-	rtGCEndMarkAndSweepImpl(false, 0)
-}
+func rtGCEndMarkAndSweep() { rtGCEndMarkAndSweepImpl(false, 0) }
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -726,12 +725,9 @@ func gcCollectImpl(fromExplicit bool) {
 	}
 	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
 	gcUpdateTrigger()
-
 	gcStartTheWorld(self)
 	self.activePanic = nil
 	rtAtomicStore32(&gcInProgress, 0)
-
-	// Return dead spans, mark chunks, allG buffers, and scavenged spans outside STW.
 	gcMarkFreeDetachedChunks(extraMarks)
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
