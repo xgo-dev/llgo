@@ -3,6 +3,13 @@
 // exchange with 1 KiB pings. Pair with _demo/esp-bt-spp-server on the other
 // board (or bumble's spp-server).
 //
+// Bench peer on Linux (BlueZ) with an RFCOMM echo server: stop bluetoothd
+// (its SDP server marks its listening L2CAP channels L2CAP_LM_MASTER, so the
+// kernel answers the incoming connect with Role: Central and the controller
+// is asked for a role switch) and keep page scan on with `hciconfig hci0
+// piscan` - page scan is what sets HCI_CONNECTABLE; an inquiry-only scan
+// makes the kernel reject the connect ("Unacceptable BD_ADDR").
+//
 // Build:
 //
 //	llgo build -target esp32s31-f-flash -goroutine-stack-size 8192 -obin -o app.bin .
