@@ -714,5 +714,6 @@ func rtTimerNotifySched() {
 	if rtIdleWorkerCount() > 0 {
 		rtWakeP()
 	}
+	rtWakeExtTimerWaiter()
 	rtWakeMainM()
 }

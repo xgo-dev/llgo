@@ -113,11 +113,16 @@ func netpollPoll(delayNs int64) int {
 	if epfd < 0 {
 		return 0
 	}
-	if rtMultiM != 0 && !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
+	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
 		return 0
 	}
+	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+		rtAtomicStore32(&rtNetpollBusy, 0)
+		return 0
+	}
+	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
 	var timeoutMs int64 = -1
-	if delayNs == 0 {
+	if nonBlocking {
 		timeoutMs = 0
 	} else if delayNs > 0 {
 		timeoutMs = delayNs / 1_000_000
@@ -131,7 +136,7 @@ func netpollPoll(delayNs int64) int {
 
 	var mp *mState
 	hadP := false
-	if delayNs != 0 && rtMultiM != 0 {
+	if !nonBlocking && rtMultiM != 0 {
 		mp = rtCurrentM()
 		if mp.p != nil {
 			hadP = true
@@ -146,9 +151,7 @@ func netpollPoll(delayNs int64) int {
 		mp.activePanic = nil
 	}
 	if linuxSyscallErr(r) || r == 0 {
-		if rtMultiM != 0 {
-			rtAtomicStore32(&rtNetpollBusy, 0)
-		}
+		rtAtomicStore32(&rtNetpollBusy, 0)
 		if hadP {
 			rtEnsurePForGo(mp)
 		}
@@ -178,9 +181,7 @@ func netpollPoll(delayNs int64) int {
 			woken++
 		}
 	}
-	if rtMultiM != 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
-	}
+	rtAtomicStore32(&rtNetpollBusy, 0)
 	if mp != nil && woken > 0 && mp.p == nil {
 		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
 			rtAttachP(mp, gotP)

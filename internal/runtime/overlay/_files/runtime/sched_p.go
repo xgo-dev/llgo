@@ -382,27 +382,37 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 //go:noinline
 //go:nosplit
 func rtReacquirePFromSyscall(mp *mState) {
-	if mp == nil || mp.id < 0 {
+	if mp == nil {
+		return
+	}
+	if mp.id < 0 {
+		rtExitIdleM(mp)
 		return
 	}
 	for {
 		if rtAtomicLoadPtr(&mp.p) != nil {
 			rtExitIdleM(mp)
 			pp := (*pState)(rtAtomicLoadPtr(&mp.p))
-			if pp == nil || pp.id < rtNumProcs() {
-				return
-			}
-			rtReleasePIdle(mp)
-			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-			if pp := rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
-				rtAttachP(mp, pp)
-				rtExitIdleM(mp)
+			if pp != nil {
 				if pp.id < rtNumProcs() {
 					return
 				}
 				rtReleasePIdle(mp)
+			}
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+			continue
+		}
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			if pp := rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
+				// Keep mp.p == nil (pp reserved in rtRunningPMask) until
+				// rtExitIdleM transitions mp.cState to mCStateGo so sysmon
+				// cannot retake pp out of mCStateDetachedSTW.
+				rtExitIdleM(mp)
+				if pp.id < rtNumProcs() {
+					rtAttachP(mp, pp)
+					return
+				}
+				rtReleasePCommon(mp, pp, false, false)
 				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 				continue
 			}
@@ -410,7 +420,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 
 		rtAtomicXadd32(&rtPWaiters, 1)
 		rtEnsurePYieldTicket()
-		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
 		}
 		var got *pState
@@ -425,7 +435,6 @@ func rtReacquirePFromSyscall(mp *mState) {
 			}
 			got = rtAcquireIdleP((*pState)(mp.oldP))
 			if got != nil {
-				rtAttachP(mp, got)
 				break
 			}
 			if spins < 16 {
@@ -441,9 +450,10 @@ func rtReacquirePFromSyscall(mp *mState) {
 		osFutexWake(&rtPWaitersSeq, 2)
 		rtExitIdleM(mp)
 		if got.id < rtNumProcs() {
+			rtAttachP(mp, got)
 			return
 		}
-		rtReleasePIdle(mp)
+		rtReleasePCommon(mp, got, false, false)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
 }
@@ -474,57 +484,6 @@ func rtEnsurePForGo(mp *mState) {
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	rtReacquirePFromSyscall(mp)
 	mp.activePanic = prevPanic
-}
-
-// rtOnSetGOMAXPROCS drains any idle Ps retired by a GOMAXPROCS shrink and
-// wakes workers so active Ms holding retired Ps migrate cleanly.
-//
-//go:nosplit
-func rtOnSetGOMAXPROCS(prev, n int) {
-	if rtMultiM == 0 {
-		return
-	}
-	drained := false
-	if n < prev {
-		hi := int32(prev)
-		if hi > rtMaxP {
-			hi = rtMaxP
-		}
-		for i := int32(n); i < hi; i++ {
-			bit := uint64(1) << uint32(i)
-			for {
-				old := rtAtomicLoad64(&rtRunningPMask)
-				if (old & bit) != 0 {
-					// Active M currently owns rtAllP[i]; it will drain on next loop check.
-					break
-				}
-				if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
-					pp := &rtAllP[i]
-					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-						rtAtomicStore32(&pp.directHandoffs, 0)
-					}
-					for {
-						stranded := pRunqGet(pp)
-						if stranded == nil {
-							break
-						}
-						globRunqPush(stranded)
-						drained = true
-					}
-					rtAtomicAnd64(&rtActivePMask, ^bit)
-					rtAtomicAnd64(&rtRunningPMask, ^bit)
-					break
-				}
-			}
-		}
-	}
-	if drained || (n > prev && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty())) {
-		rtWakeP()
-	}
-	rtWakeAllWorkers()
-	if n == 1 {
-		rtWakeMainM()
-	}
 }
 
 // rtAllocWorkerM lazily allocates an unmanaged, cache-line-aligned mState from
@@ -596,17 +555,6 @@ func rtAllocWorkerM() *mState {
 	return mp
 }
 
-//go:nosplit
-func rtFreeUnstartedWorkerM(mp *mState) {
-	if mp == nil || mp.id <= 0 {
-		return
-	}
-	gcWorkerMLock.lock()
-	mp.allNext = (*mState)(unsafe.Pointer(gcWorkerMFreeHead))
-	gcWorkerMFreeHead = uintptr(unsafe.Pointer(mp))
-	gcWorkerMLock.unlock()
-}
-
 // --- LockOSThread Synchronous M-Parking (Zero G Migration) ---
 
 // rtLockedMParkWaitFlag parks a LockOSThread-pinned goroutine directly on its
@@ -623,62 +571,88 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	gp.parked = true
 	gp.status = gWaiting
 
+	// Reserve spawn budget (rtLockedMs) and main's all-idle wake target BEFORE
+	// releasing P so rtWakeP -> rtSpawnWorkerMIfAllowed sees rtLockedMs > 0
+	// even under GOMAXPROCS == 1, without counting an already-woken worker in
+	// rtLockedWorkerMs before the done/seq Dekker check inside the wait loop.
+	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
+	}
+	if mp.id < 0 && (rtTimerCount() > 0 || rtPollWaiterCount() > 0) {
+		rtWakeP()
 	}
 	mp.activePanic = ehActivePanicPtr()
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 
+	// Enqueue foreign callbacks once for the whole wait so the head leader
+	// stays in place across timeout/reset rechecks and hands off leadership
+	// only when it actually leaves the wait.
+	timerQueued := false
+	if mp.id < 0 {
+		timerQueued = rtExtTimerEnqueue(mp, gp)
+	}
+
 	for rtAtomicLoadSeq32(done) == 0 {
 		seq := rtAtomicLoadSeq32(&gp.mParkFutex)
-		if rtAtomicCas32(&gp.lockedParked, 0, 1) {
-			rtAtomicXadd32(&rtLockedMs, 1)
-		}
-		rtAtomicFence()
-		if rtAtomicLoadSeq32(done) != 0 || rtAtomicLoadSeq32(&gp.mParkFutex) != seq {
-			if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-				rtAtomicXadd32(&rtLockedMs, -1)
-			}
+		if !rtLockedWorkerTryCommit(mp, gp, done, seq) {
 			continue
 		}
 		rtNotifyMainIfAllIdle()
 		if mp.isMain {
-			workersBusy := rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers) ||
-				rtAtomicLoad32(&rtSpawningMs) != 0 ||
-				rtAtomicLoad32(&rtDetachedMs) != 0 ||
-				rtAtomicLoad32(&rtPWaiters) != 0 ||
-				rtAtomicLoad32(&rtNeedWorkerMs) != 0 ||
-				rtAtomicLoad32(&rtNetpollOwner) != 0
-			if !workersBusy && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
+			if !rtHasActiveNonMainWork() && rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
 				rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
 				rtAtomicFence()
 				if rtAtomicLoadSeq32(done) == 0 &&
-					rtTotalParkedWorkers() >= rtAtomicLoad32(&rtActiveWorkers) &&
-					rtAtomicLoad32(&rtSpawningMs) == 0 &&
-					rtAtomicLoad32(&rtDetachedMs) == 0 &&
-					rtAtomicLoad32(&rtPWaiters) == 0 &&
-					rtAtomicLoad32(&rtNeedWorkerMs) == 0 &&
-					rtAtomicLoad32(&rtNetpollOwner) == 0 &&
+					!rtHasActiveNonMainWork() &&
 					rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
 					rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
-					if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-						rtAtomicXadd32(&rtLockedMs, -1)
-					}
+					rtLockedParkEnd(mp, counted, prevMainParkG)
 					mp.mainWaitRoot = prevRoot
 					rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 					osExit(2)
 				}
 			}
 		}
-		osFutexWait(&gp.mParkFutex, seq, -1)
-		if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-			rtAtomicXadd32(&rtLockedMs, -1)
+		waitNs := int64(-1)
+		if timerQueued && rtExtTimerIsLeader(mp) {
+			deadline := rtNextTimerDeadlineNs()
+			if deadline > 0 {
+				rtAtomicStore64(&gcExtTimerLeaderDeadline, uint64(deadline))
+			} else {
+				rtAtomicStore64(&gcExtTimerLeaderDeadline, extTimerNoDeadline)
+			}
+			rtAtomicFence()
+			if next := rtNextTimerDeadlineNs(); next > 0 && (deadline <= 0 || next < deadline) {
+				deadline = next
+				rtAtomicStore64(&gcExtTimerLeaderDeadline, uint64(deadline))
+			}
+			if deadline > 0 {
+				waitNs = rtDelayUntil(deadline)
+				if waitNs == 0 {
+					rtAtomicStore64(&gcExtTimerLeaderDeadline, extTimerNoDeadline)
+					rtLockedWorkerLeave(gp)
+					rtExitIdleM(mp)
+					rtTimersPoll(osNanotime())
+					if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+						rtReleasePCommon(mp, pp, true, true)
+					}
+					rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+					continue
+				}
+			}
+		}
+		osFutexWait(&gp.mParkFutex, seq, waitNs)
+		if mp.id != 0 {
+			rtLockedWorkerLeave(gp)
 		}
 	}
 
-	if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-		rtAtomicXadd32(&rtLockedMs, -1)
+	if timerQueued {
+		rtExtTimerDequeue(mp)
 	}
+
+	rtLockedParkEnd(mp, counted, prevMainParkG)
 	gp.parked = false
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
@@ -686,32 +660,56 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	mp.mainWaitRoot = prevRoot
 }
 
-// rtLockedMParkPoll releases mp's P and parks a LockOSThread-pinned goroutine
-// on gp.mParkFutex until netpoll readiness (or deadline) wakes gp.
+// rtLockedMParkPoll releases mp's P and parks a direct-parked goroutine on
+// gp.mParkFutex until readiness, trace data, or a deadline wakes gp.
 //
 //go:noinline
 //go:nosplit
-func rtLockedMParkPoll(mp *mState, gp *g, seq uint32) {
+func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.parked = true
 	gp.status = gWaiting
-	if rtAtomicCas32(&gp.lockedParked, 0, 1) {
-		rtAtomicXadd32(&rtLockedMs, 1)
-	}
+	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
-	if rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-		rtWakeP()
+	if pollNet {
+		if mp.id < 0 {
+			if rtLockedMParkExtNetpoll(mp, gp, seq) {
+				rtLockedParkEnd(mp, counted, prevMainParkG)
+				gp.parked = false
+				gp.status = gRunning
+				return
+			}
+		} else if rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			rtWakeP()
+		}
 	}
 	mp.activePanic = ehActivePanicPtr()
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-	rtAtomicFence()
-	if rtAtomicLoadSeq32(&gp.mParkFutex) == seq {
-		osFutexWait(&gp.mParkFutex, seq, -1)
+	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
+		if !pollNet {
+			rtNotifyMainIfAllIdle()
+		}
+		pollQueued := false
+		skipSleep := false
+		if pollNet && mp.id < 0 {
+			pollQueued = rtExtPollEnqueue(mp, gp)
+			rtAtomicFence()
+			if rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+				skipSleep = true
+			}
+		}
+		if !skipSleep {
+			osFutexWait(&gp.mParkFutex, seq, -1)
+		}
+		if pollQueued {
+			rtExtPollDequeue(mp)
+		}
+		if mp.id != 0 {
+			rtLockedWorkerLeave(gp)
+		}
 	}
-	if rtAtomicCas32(&gp.lockedParked, 1, 0) {
-		rtAtomicXadd32(&rtLockedMs, -1)
-	}
+	rtLockedParkEnd(mp, counted, prevMainParkG)
 	gp.parked = false
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
@@ -728,6 +726,10 @@ func rtLockedMYield(mp *mState) {
 		osYield()
 		return
 	}
+	counted := mp.id >= 0
+	if counted {
+		rtAtomicXadd32(&rtLockedMs, 1)
+	}
 	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
@@ -737,6 +739,9 @@ func rtLockedMYield(mp *mState) {
 	}
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	osYield()
+	if counted {
+		rtAtomicXadd32(&rtLockedMs, -1)
+	}
 	rtReacquirePFromSyscall(mp)
 	mp.activePanic = prevPanic
 }

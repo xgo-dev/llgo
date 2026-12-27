@@ -318,14 +318,6 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 }
 
 //go:nosplit
-func rtBlockForeverDeadlock() {
-	for rtScheduleStep(true) {
-	}
-	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-	osExit(2)
-}
-
-//go:nosplit
 func chanIncQCount(ch *rtChan, q uint32) {
 	if rtMultiM == 0 {
 		ch.qcount = q
