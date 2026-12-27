@@ -468,6 +468,8 @@ func (e *Emitter) lowerConcatPermute128(cs callSpec, sh vecShape) (ssa.ValueID, 
 		return ssa.NoValue, false
 	}
 	x, loSel, hiSel, y := cs.argVals[0], cs.argVals[1], cs.argVals[2], cs.argVals[3]
+	loSel = e.emitCheckedLaneIndex(loSel, 4)
+	hiSel = e.emitCheckedLaneIndex(hiSel, 4)
 	vecT := e.LIRFn.Value(x).TypeID
 	half := sh.lanes / 2
 	halfT := e.vecType(e.CGU.Type(vecT).Elem().ID(), half)
@@ -514,7 +516,7 @@ func (e *Emitter) lowerConcatSelectedConstant(cs callSpec, sh vecShape) (ssa.Val
 			for i := range group {
 				var sel int
 				if group == 2 {
-					sel = int((c >> uint(i)) & 1)
+					sel = int((c >> uint(base+i)) & 1)
 				} else {
 					sel = int((c >> uint(2*i)) & 3)
 				}
@@ -530,10 +532,8 @@ func (e *Emitter) lowerConcatSelectedConstant(cs callSpec, sh vecShape) (ssa.Val
 	// Dynamic selector fallback via lane-by-lane extract/select.
 	elemT := e.CGU.Type(vecT).Elem().ID()
 	imm32 := e.coerceIntScalar(imm, e.I32T, false)
-	shiftStep := 2
 	selMaskVal := int64(3)
 	if group == 2 {
-		shiftStep = 1
 		selMaskVal = 1
 	}
 	selMaskC := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, selMaskVal, "")
@@ -541,7 +541,11 @@ func (e *Emitter) lowerConcatSelectedConstant(cs callSpec, sh vecShape) (ssa.Val
 	for base := 0; base < n; base += group {
 		baseC := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, int64(base), "")
 		for i := range group {
-			shC := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, int64(shiftStep*i), "")
+			shiftBit := int64(2 * i)
+			if group == 2 {
+				shiftBit = int64(base + i)
+			}
+			shC := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, shiftBit, "")
 			raw := e.LIRFn.AddValue(e.CurBlk, lir.OpLShr, e.I32T, 0, "", imm32, shC)
 			sel := e.LIRFn.AddValue(e.CurBlk, lir.OpAnd, e.I32T, 0, "", raw, selMaskC)
 			idx := e.LIRFn.AddValue(e.CurBlk, lir.OpIAdd, e.I32T, 0, "", baseC, sel)

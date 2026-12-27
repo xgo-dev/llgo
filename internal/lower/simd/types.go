@@ -35,6 +35,7 @@ type Emitter struct {
 	F64T             lir.TypeID
 	GetVal           func(ssa.ValueID) ssa.ValueID
 	Bind             func(goir.Value, ssa.ValueID)
+	BindTuple        func(goir.Value, []ssa.ValueID)
 	DataResultTypes  func(goir.Value) []goir.Type
 	LowerSSAType     func(goir.TypeID) (lir.TypeID, error)
 	EmitNilCheckPtr  func(ptr ssa.ValueID)

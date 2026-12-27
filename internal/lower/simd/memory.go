@@ -45,6 +45,69 @@ func (e *Emitter) lowerLoadArray(cs callSpec) (ssa.ValueID, bool) {
 	return e.LIRFn.AddValue(e.CurBlk, lir.OpLoad, dstT, elemAlign, "", ptr), true
 }
 
+// lowerLoadPart lowers amd64 simd/archsimd.Load<Vec>Part(s []T) (<Vec>, int)
+// using llvm.masked.load on the partial branch so disabled lanes never fault
+// across an adjacent guard page while full loads emit a direct vector load.
+func (e *Emitter) lowerLoadPart(cs callSpec) ([]ssa.ValueID, bool) {
+	if !e.isAMD64() || e.BindTuple == nil || len(cs.argVals) != 1 || len(cs.resTypes) != 2 {
+		return nil, false
+	}
+	sh, ok := shapeOf(cs.resTypes[0])
+	if !ok || sh.lanes <= 0 || sh.lanes > 64 {
+		return nil, false
+	}
+	vecT, err := e.LowerSSAType(cs.resTypes[0].ID())
+	if err != nil {
+		return nil, false
+	}
+	intT, err := e.LowerSSAType(cs.resTypes[1].ID())
+	if err != nil {
+		return nil, false
+	}
+	elemAlign := max(int64(sh.elemBits/8), 1)
+
+	bEntry := e.CurBlk
+	sVal := cs.argVals[0]
+	ptr := e.LIRFn.AddValue(bEntry, lir.OpSelectN, e.PtrT, 0, "", sVal)
+	slen := e.LIRFn.AddValue(bEntry, lir.OpSelectN, intT, 1, "", sVal)
+	cZero := e.LIRFn.AddValue(bEntry, lir.OpConstInt, intT, 0, "")
+	cLanes := e.LIRFn.AddValue(bEntry, lir.OpConstInt, intT, int64(sh.lanes), "")
+	zVec := e.zeroVec(vecT)
+
+	isFull := e.LIRFn.AddValue(bEntry, lir.OpICmp, e.I1T, lir.ICmpSGE, "", slen, cLanes)
+	bFull := e.LIRFn.AddBlock()
+	bNotFull := e.LIRFn.AddBlock()
+	bEmpty := e.LIRFn.AddBlock()
+	bPartial := e.LIRFn.AddBlock()
+	bDone := e.LIRFn.AddBlock()
+
+	e.LIRFn.SetBlock(bEntry, lir.BlockIf, []ssa.ValueID{isFull}, []ssa.BlockID{bFull, bNotFull})
+
+	fullVec := e.LIRFn.AddValue(bFull, lir.OpLoad, vecT, elemAlign, "", ptr)
+	e.LIRFn.SetBlock(bFull, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	isEmpty := e.LIRFn.AddValue(bNotFull, lir.OpICmp, e.I1T, lir.ICmpSLE, "", slen, cZero)
+	e.LIRFn.SetBlock(bNotFull, lir.BlockIf, []ssa.ValueID{isEmpty}, []ssa.BlockID{bEmpty, bPartial})
+
+	e.LIRFn.SetBlock(bEmpty, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	e.CurBlk = bPartial
+	len64 := e.coerceIntScalar(slen, e.I64T, false)
+	c64 := e.LIRFn.AddValue(bPartial, lir.OpConstInt, e.I64T, 64, "")
+	shAmt := e.LIRFn.AddValue(bPartial, lir.OpISub, e.I64T, 0, "", c64, len64)
+	allOnes := e.LIRFn.AddValue(bPartial, lir.OpConstInt, e.I64T, -1, "")
+	mask64 := e.LIRFn.AddValue(bPartial, lir.OpLShr, e.I64T, 0, "", allOnes, shAmt)
+	maskI1 := e.LIRFn.AddValue(bPartial, lir.OpSIMD, e.i1VecType(sh.lanes), int64(lir.SIMDMaskFromBits), "", mask64)
+	partVec := e.LIRFn.AddValue(bPartial, lir.OpSIMD, vecT, int64(lir.SIMDMaskedLoad), "", ptr, maskI1, zVec)
+	e.LIRFn.Value(partVec).AddFlags(lir.EncodeAlignFlag(elemAlign))
+	e.LIRFn.SetBlock(bPartial, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+
+	resVec := e.LIRFn.AddValue(bDone, lir.OpPhi, vecT, 0, "", fullVec, zVec, partVec)
+	resLen := e.LIRFn.AddValue(bDone, lir.OpPhi, intT, 0, "", cLanes, cZero, slen)
+	e.CurBlk = bDone
+	return []ssa.ValueID{resVec, resLen}, true
+}
+
 func (e *Emitter) lowerStoreArray(cs callSpec) (ssa.ValueID, bool) {
 	if len(cs.argVals) != 2 || len(cs.resTypes) != 0 {
 		return ssa.NoValue, false
