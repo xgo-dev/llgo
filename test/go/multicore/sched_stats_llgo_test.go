@@ -3,6 +3,7 @@
 package multicore
 
 import (
+	"io"
 	"net"
 	"runtime"
 	"sync"
@@ -367,5 +368,91 @@ func TestLayer2SchedStatsExactCounts(t *testing.T) {
 			t.Fatalf("netpoll close triggered watchdogWakes=%d (%+v)", d.watchdogWakes, d)
 		}
 		t.Logf("netpoll close: netpollBreaks=%d futexWakes=%d", d.netpollBreaks, d.futexWakes)
+	})
+
+	t.Run("TCPPingPong_DirectHandoffZeroBreakStorm", func(t *testing.T) {
+		runtime.GOMAXPROCS(2)
+		settleSchedForExactStats()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer c.Close()
+			var buf [8]byte
+			for {
+				if _, rerr := io.ReadFull(c, buf[:]); rerr != nil {
+					return
+				}
+				buf[0]++
+				if _, werr := c.Write(buf[:]); werr != nil {
+					return
+				}
+			}
+		}()
+
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		defer func() {
+			_ = conn.Close()
+			srvWG.Wait()
+		}()
+
+		var msg [8]byte
+		// Warm up connection and let idle worker settle before taking stats.
+		for range 16 {
+			if _, err := conn.Write(msg[:]); err != nil {
+				t.Fatalf("warmup write: %v", err)
+			}
+			if _, err := io.ReadFull(conn, msg[:]); err != nil {
+				t.Fatalf("warmup read: %v", err)
+			}
+		}
+
+		const rtts = 512
+		before := snapshotSchedStats()
+		_, _, _, beforeWakeP, beforeParkM, _ := schedStatsSnapshot()
+		for range rtts {
+			if _, err := conn.Write(msg[:]); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := io.ReadFull(conn, msg[:]); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+		}
+		after := snapshotSchedStats()
+		_, _, _, afterWakeP, afterParkM, _ := schedStatsSnapshot()
+		d := after.sub(before)
+		dWakeP := afterWakeP - beforeWakeP
+		dParkM := afterParkM - beforeParkM
+
+		// Batched netpoll direct handoff + empty-runq worker-loop skip must
+		// eliminate the self-netpollBreak and wakeP/futexWake storm.
+		if d.netpollBreaks > 8 {
+			t.Fatalf("TCP ping-pong (%d RTTs) emitted excessive netpollBreaks=%d (want <=8; stats=%+v)", rtts, d.netpollBreaks, d)
+		}
+		if dWakeP > 64 {
+			t.Fatalf("TCP ping-pong (%d RTTs) emitted excessive wakeP=%d (want <=64; parkM=%d stats=%+v)", rtts, dWakeP, dParkM, d)
+		}
+		if d.futexWakes > 64 {
+			t.Fatalf("TCP ping-pong (%d RTTs) emitted excessive futexWakes=%d (want <=64; stats=%+v)", rtts, d.futexWakes, d)
+		}
+		if d.watchdogWakes != 0 {
+			t.Fatalf("TCP ping-pong triggered watchdogWakes=%d (%+v)", d.watchdogWakes, d)
+		}
+		t.Logf("TCP ping-pong (%d RTTs, P=2): wakeP=%d parkM=%d futexWakes=%d netpollBreaks=%d susp=%d parks=%d",
+			rtts, dWakeP, dParkM, d.futexWakes, d.netpollBreaks, d.suspends, d.parks)
 	})
 }

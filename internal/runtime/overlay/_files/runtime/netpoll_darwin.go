@@ -181,71 +181,18 @@ func netpollBreak() {
 	}
 }
 
+//go:noinline
 //go:nosplit
-func netpollPoll(delayNs int64) int {
-	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
-	if kq < 0 {
-		return 0
-	}
-	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
-		return 0
-	}
-	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
-		return 0
-	}
-	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
-	var tsp *darwinTimespec
-	if nonBlocking {
-		darwinScratchPoll.sec = 0
-		darwinScratchPoll.nsec = 0
-		tsp = &darwinScratchPoll
-	} else if delayNs > 0 {
-		sec := delayNs / 1_000_000_000
-		nsec := delayNs % 1_000_000_000
-		if sec > 1_000_000 {
-			sec = 1_000_000
-			nsec = 0
-		}
-		darwinScratchPoll.sec = sec
-		darwinScratchPoll.nsec = nsec
-		tsp = &darwinScratchPoll
-	}
-
-	var mp *mState
-	hadP := false
-	if !nonBlocking && rtMultiM != 0 {
-		mp = rtCurrentM()
-		if mp.p != nil {
-			hadP = true
-			rtReleasePIdle(mp)
-		}
-		mp.activePanic = ehActivePanicPtr()
-		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-	}
-	n := darwinKevent(kq, nil, 0, unsafe.Pointer(&darwinPollEvents[0]), int32(len(darwinPollEvents)), tsp)
-	if mp != nil {
-		rtExitIdleM(mp)
-		mp.activePanic = nil
-	}
-	if n <= 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
-		if hadP {
-			rtEnsurePForGo(mp)
-		}
-		return 0
-	}
-	// Copy ready (pd, mode) pairs before releasing rtNetpollBusy so rtPollReady
-	// can safely wake waiters and overlap with subsequent polls.
-	var readyPDs [64]*pollDesc
-	var readyModes [64]int
-	woken := 0
+func netpollFinishDarwinMany(kq, n int32, nonBlocking bool, delayNs int64, callerM, mp *mState, hadP, returnFirst bool) (*g, int, int, bool) {
+	var readyGs [128]*g
+	nReady := 0
+	var delta int32
+	gotBreak := false
 	for i := int32(0); i < n; i++ {
 		ev := &darwinPollEvents[i]
 		if ev.filter == darwinEvfiltUser {
-			if nonBlocking {
-				// EV_CLEAR auto-cleared the user filter on a non-blocking poll;
-				// relay the wakeup so the blocking poller still observes it.
+			gotBreak = true
+			if nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
 				if !darwinTriggerWakeup(kq) {
 					rtAtomicStore32(&darwinNetpollWakeSig, 0)
 				}
@@ -269,26 +216,237 @@ func netpollPoll(delayNs int64) int {
 			mode = 'r' + 'w'
 		}
 		if mode != 0 {
-			readyPDs[woken] = pd
-			readyModes[woken] = mode
-			woken++
+			rg, wg, d := rtPollCollectOne(pd, mode)
+			if rg != nil && nReady < len(readyGs) {
+				readyGs[nReady] = rg
+				nReady++
+			}
+			if wg != nil && nReady < len(readyGs) {
+				readyGs[nReady] = wg
+				nReady++
+			}
+			delta += d
 		}
+	}
+	if nReady == 0 {
+		if !nonBlocking && !gotBreak && delayNs < 0 &&
+			rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
+			rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
+			return nil, 0, 0, true
+		}
+		rtAtomicStore32(&rtNetpollBusy, 0)
+		if hadP {
+			rtEnsurePForGo(mp)
+		}
+		return nil, 0, 0, false
 	}
 	rtAtomicStore32(&rtNetpollBusy, 0)
-	// Opportunistically acquire an idle P before rtPollReady when events are
-	// ready so woken goroutines enqueue directly onto a lock-free local runq
-	// instead of spilling onto rtSchedLock, without incrementing rtPWaiters
-	// for idle scheduler/worker pollers.
-	if mp != nil && woken > 0 && mp.p == nil {
-		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-			rtAttachP(mp, gotP)
+	dispM := callerM
+	if dispM == nil {
+		dispM = mp
+	}
+	if !nonBlocking && dispM != nil && dispM.p == nil && (!dispM.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
+		if gotP := rtAcquireIdleP((*pState)(dispM.oldP)); gotP != nil {
+			rtAttachP(dispM, gotP)
 		}
 	}
-	for i := 0; i < woken; i++ {
-		rtPollReady(readyPDs[i], readyModes[i])
+	canClaim := returnFirst && dispM != nil && dispM.p != nil
+	globBudget := rtPollBatchGlobBudget(nReady)
+	var firstG, globHead, globTail *g
+	var globN uint32
+	wakeN := 0
+	for i := 0; i < nReady; i++ {
+		var w int
+		firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, readyGs[i], firstG, globHead, globTail, globN, globBudget, canClaim)
+		wakeN += w
 	}
+	rtPollFlushGlobBatch(globHead, globTail, globN)
+	rtPollAdjustWaiters(delta)
 	if hadP {
 		rtEnsurePForGo(mp)
 	}
-	return woken
+	return firstG, wakeN, nReady, false
+}
+
+//go:nosplit
+func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, int, int) {
+	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
+	if kq < 0 {
+		return nil, 0, 0
+	}
+	if delayNs == 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
+		return nil, 0, 0
+	}
+	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
+		return nil, 0, 0
+	}
+	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+		rtAtomicStore32(&rtNetpollBusy, 0)
+		return nil, 0, 0
+	}
+	rtAtomicStoreRelaxed32(&rtNetpollGen, rtAtomicLoadRelaxed32(&rtNetpollGen)+1)
+	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
+	var tsp *darwinTimespec
+	if nonBlocking {
+		darwinScratchPoll.sec = 0
+		darwinScratchPoll.nsec = 0
+		tsp = &darwinScratchPoll
+	} else if delayNs > 0 {
+		sec := delayNs / 1_000_000_000
+		nsec := delayNs % 1_000_000_000
+		if sec > 1_000_000 {
+			sec = 1_000_000
+			nsec = 0
+		}
+		darwinScratchPoll.sec = sec
+		darwinScratchPoll.nsec = nsec
+		tsp = &darwinScratchPoll
+	}
+
+	var mp *mState
+	hadP := false
+	if !nonBlocking && rtMultiM != 0 {
+		mp = callerM
+		if mp == nil {
+			mp = rtCurrentM()
+		}
+		if mp.p != nil {
+			hadP = true
+			rtReleasePIdle(mp)
+		}
+	}
+	var g0, g1, g2, g3 *g
+	nReady := 0
+	var delta int32
+	for {
+		if mp != nil {
+			if p := ehActivePanicPtr(); p != nil {
+				mp.activePanic = p
+			}
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		}
+		n := darwinKevent(kq, nil, 0, unsafe.Pointer(&darwinPollEvents[0]), int32(len(darwinPollEvents)), tsp)
+		if mp != nil {
+			rtExitIdleM(mp)
+			if mp.activePanic != nil {
+				mp.activePanic = nil
+			}
+		}
+		if n <= 0 {
+			break
+		}
+		if n > 2 {
+			firstG, wakeN, nr, retry := netpollFinishDarwinMany(kq, n, nonBlocking, delayNs, callerM, mp, hadP, returnFirst)
+			if retry {
+				continue
+			}
+			return firstG, wakeN, nr
+		}
+		gotBreak := false
+		for i := int32(0); i < n; i++ {
+			ev := &darwinPollEvents[i]
+			if ev.filter == darwinEvfiltUser {
+				gotBreak = true
+				if nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+					if !darwinTriggerWakeup(kq) {
+						rtAtomicStore32(&darwinNetpollWakeSig, 0)
+					}
+				} else {
+					rtAtomicStore32(&darwinNetpollWakeSig, 0)
+				}
+				continue
+			}
+			if ev.udata == nil {
+				continue
+			}
+			pd := (*pollDesc)(ev.udata)
+			var mode int
+			switch ev.filter {
+			case darwinEvfiltRead:
+				mode = 'r'
+			case darwinEvfiltWrite:
+				mode = 'w'
+			}
+			if (ev.flags & (darwinEvEOF | darwinEvError)) != 0 {
+				mode = 'r' + 'w'
+			}
+			if mode != 0 {
+				rg, wg, d := rtPollCollectOne(pd, mode)
+				if rg != nil {
+					switch nReady {
+					case 0:
+						g0 = rg
+					case 1:
+						g1 = rg
+					case 2:
+						g2 = rg
+					case 3:
+						g3 = rg
+					}
+					nReady++
+				}
+				if wg != nil {
+					switch nReady {
+					case 0:
+						g0 = wg
+					case 1:
+						g1 = wg
+					case 2:
+						g2 = wg
+					case 3:
+						g3 = wg
+					}
+					nReady++
+				}
+				delta += d
+			}
+		}
+		if nReady > 0 || nonBlocking || gotBreak || delayNs >= 0 ||
+			rtPollWaiterCount() == 0 || rtAtomicLoadSeq32(&gcSTWRequested) != 0 ||
+			rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 {
+			break
+		}
+	}
+	rtAtomicStore32(&rtNetpollBusy, 0)
+	if nReady == 0 {
+		if hadP {
+			rtEnsurePForGo(mp)
+		}
+		return nil, 0, 0
+	}
+	dispM := callerM
+	if dispM == nil {
+		dispM = mp
+	}
+	if !nonBlocking && dispM != nil && dispM.p == nil && (!dispM.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
+		if gotP := rtAcquireIdleP((*pState)(dispM.oldP)); gotP != nil {
+			rtAttachP(dispM, gotP)
+		}
+	}
+	canClaim := returnFirst && dispM != nil && dispM.p != nil
+	globBudget := rtPollBatchGlobBudget(nReady)
+	var firstG, globHead, globTail *g
+	var globN uint32
+	wakeN := 0
+	var w int
+	firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, g0, firstG, globHead, globTail, globN, globBudget, canClaim)
+	wakeN += w
+	if nReady >= 2 {
+		firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, g1, firstG, globHead, globTail, globN, globBudget, canClaim)
+		wakeN += w
+		if nReady >= 3 {
+			firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, g2, firstG, globHead, globTail, globN, globBudget, canClaim)
+			wakeN += w
+			if nReady >= 4 {
+				firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, g3, firstG, globHead, globTail, globN, globBudget, canClaim)
+				wakeN += w
+			}
+		}
+	}
+	rtPollFlushGlobBatch(globHead, globTail, globN)
+	rtPollAdjustWaiters(delta)
+	if hadP {
+		rtEnsurePForGo(mp)
+	}
+	return firstG, wakeN, nReady
 }

@@ -2,6 +2,8 @@
 
 package runtime
 
+import "unsafe"
+
 // Processor count controls (NumCPU, GOMAXPROCS) and STW-shrink zero-atomic
 // per-P sync.Pool pinning (rtSyncProcPin / rtSyncProcUnpin).
 //
@@ -550,12 +552,14 @@ func rtWakePN(n int) {
 		return
 	}
 	var woke int32
+	var covered int32
 	for {
 		st := rtAtomicLoad64(&rtWorkerPark)
 		w := int32(st >> 32)
 		tok := int32(st & 0xFFFFFFFF)
 		avail := w - tok
 		if avail <= 0 {
+			covered = tok
 			break
 		}
 		need := want - tok
@@ -569,6 +573,7 @@ func rtWakePN(n int) {
 		next := (uint64(uint32(w)) << 32) | uint64(uint32(tok+issue))
 		if rtAtomicCas64(&rtWorkerPark, st, next) {
 			woke = issue
+			covered = tok + issue
 			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
 			if rtSchedStatsOn {
 				rtSchedStatIncFutexWake()
@@ -577,7 +582,7 @@ func rtWakePN(n int) {
 			break
 		}
 	}
-	rem := want - woke
+	rem := want - covered
 	if rem <= 0 {
 		return
 	}
@@ -588,13 +593,16 @@ func rtWakePN(n int) {
 		}
 		rtSpawnWorkerMIfAllowed(curIdle)
 	}
+	if covered > 0 {
+		return
+	}
 	if rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
 		if (rtAtomicLoadRelaxed32(&rtMainParked) != 0 && rtAtomicCas32(&rtMainParked, 1, 0)) ||
 			rtAtomicLoad32(&rtNetpollOwner) == 2 {
 			rtWakeMainM()
 		}
 	}
-	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
+	if rtAtomicLoad32(&rtNetpollOwner) == 1 && rtAtomicLoadPtr(&rtNetpollOwnerM) != unsafe.Pointer(gTLS.m) {
 		rtNetpollBreak()
 	}
 }

@@ -34,9 +34,10 @@ func netpollArm(pd *pollDesc, mode int) {
 func netpollBreak() {}
 
 //go:nosplit
-func netpollPoll(delayNs int64) int {
+func netpollPollDispatch(delayNs int64, mp *mState, returnFirst bool) (*g, int, int) {
+	_, _ = mp, returnFirst
 	if delayNs > 0 {
 		osSleepNs(delayNs)
 	}
-	return 0
+	return nil, 0, 0
 }

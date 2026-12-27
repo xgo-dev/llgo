@@ -288,10 +288,13 @@ func osFutexWake(addr *uint32, count int32) {
 		return
 	}
 	op := darwinULCompareAndWait | darwinULFNoErrno
-	if count > 1 {
-		op |= darwinULFWakeAll
+	if count > 64 {
+		darwinUlockWake(op|darwinULFWakeAll, unsafe.Pointer(addr), 0)
+		return
 	}
-	darwinUlockWake(op, unsafe.Pointer(addr), 0)
+	for i := int32(0); i < count; i++ {
+		darwinUlockWake(op, unsafe.Pointer(addr), 0)
+	}
 }
 
 //go:nosplit
@@ -347,10 +350,10 @@ func osThreadStackBounds(curFP uintptr) (lo, hi uintptr) {
 // --- Unmodified GOROOT syscall Darwin libSystem dispatchers ---
 
 //go:nosplit
-func darwinRawCall9(fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr {
+func darwinRawCall9(mp *mState, fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr {
 	fv := &darwinBootFV.fn
 	pp := &darwinBootPtr
-	if mp := gTLS.m; mp != nil {
+	if mp != nil {
 		fv = &mp.scratchFV
 		pp = &mp.scratchPtr
 	}
@@ -361,37 +364,45 @@ func darwinRawCall9(fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr 
 	return f(a0, a1, a2, a3, a4, a5, a6, a7, stack0)
 }
 
-//go:linkname darwinSyscallRawN syscall.rawsyscalln
 //go:nosplit
-func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+func darwinSyscallRawNWithM(mp *mState, fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	if fn == 0 {
 		return ^uintptr(0), 0, 22 // EINVAL
 	}
-	var a [8]uintptr
 	n := len(args)
-	if n > len(a) {
-		n = len(a)
+	if n == 3 {
+		// Hot path for read/write/fcntl/ioctl/connect/accept/close:
+		// zero 64B stack array initialization and copy loop. Apple arm64
+		// variadic 3-arg libc calls (open/fcntl/ioctl) read arg 3 at 0(SP).
+		a2 := args[2]
+		r1 = darwinRawCall9(mp, fn, args[0], args[1], a2, 0, 0, 0, 0, 0, a2)
+	} else {
+		var a [8]uintptr
+		if n > len(a) {
+			n = len(a)
+		}
+		for i := 0; i < n; i++ {
+			a[i] = args[i]
+		}
+		var stack0 uintptr
+		switch len(args) {
+		case 4, 6:
+			stack0 = a[3]
+		}
+		r1 = darwinRawCall9(mp, fn, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], stack0)
 	}
-	for i := 0; i < n; i++ {
-		a[i] = args[i]
-	}
-	// Apple arm64 passes variadic args (open/fcntl/ioctl 3rd arg, openat 4th arg)
-	// at 0(SP), which is the 9th parameter slot of darwinRawCall9 (matching
-	// Go's runtime/sys_darwin_arm64.s:syscallN_trampoline).
-	var stack0 uintptr
-	switch len(args) {
-	case 3:
-		stack0 = a[2]
-	case 4, 6:
-		stack0 = a[3]
-	}
-	r1 = darwinRawCall9(fn, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], stack0)
 	if r1 == ^uintptr(0) {
 		if ep := darwinErrnoPtr(); ep != nil && *ep != 0 {
 			err = uintptr(*ep)
 		}
 	}
 	return r1, 0, err
+}
+
+//go:linkname darwinSyscallRawN syscall.rawsyscalln
+//go:nosplit
+func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+	return darwinSyscallRawNWithM(gTLS.m, fn, args...)
 }
 
 //go:linkname darwinSyscallN syscall.syscalln
