@@ -16,6 +16,7 @@ const (
 	rtTimerPollNone uint8 = iota
 	rtTimerPollRead
 	rtTimerPollWrite
+	rtTimerPollBoth
 
 	// Go 1.23+ per-timer state bits (protected by t.mu, mirrored to t.astate).
 	timerHeaped   uint32 = 1 << 0
@@ -62,6 +63,7 @@ type poppedTimer struct {
 	f        func(any, uintptr, int64)
 	arg      any
 	seq      uintptr
+	pollSeq  uint64
 	delay    int64
 	pollMode uint8
 	sendThis bool
@@ -473,7 +475,7 @@ func (ts *pTimers) popDueLocked(mp *mState, now int64, out *poppedTimer) bool {
 		delay := now - cand.when
 		*out = poppedTimer{
 			t: cand, wakeG: cand.wakeG, rawArg: cand.rawArg, ch: cand.ch,
-			f: cand.f, arg: cand.arg, seq: cand.seq, delay: delay, pollMode: cand.pollMode,
+			f: cand.f, arg: cand.arg, seq: cand.seq, pollSeq: cand.pollSeq, delay: delay, pollMode: cand.pollMode,
 		}
 		if p := cand.period; p > 0 {
 			next := cand.when + p

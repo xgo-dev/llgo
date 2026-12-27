@@ -616,16 +616,16 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		{
 			name:      "Mutant_NetpollMissingRseqGuard",
 			file:      "netpoll.go",
-			oldText:   "if pd.closing || pd.rt != t || pd.rseq != t.pollSeq {",
-			newText:   "if pd.closing {",
+			oldText:   "\tcurSeq := pd.rseq\n\tif !read {\n\t\tcurSeq = pd.wseq\n\t}\n\tif curSeq != pollSeq {",
+			newText:   "\t_ = pollSeq\n\tif false {",
 			wantMatch: "missing rseq stale-timer guard",
 		},
 		{
 			name:      "Mutant_NetpollArmInsidePollLock",
 			file:      "netpoll.go",
-			oldText:   "\trtPollLock.unlock()\n\n\tif oldRT != nil {",
-			newText:   "\tif newRT != nil {\n\t\trtTimerArmCancelable(newRT)\n\t}\n\trtPollLock.unlock()\n\n\tif oldRT != nil {",
-			wantMatch: "must call rtTimerArmCancelable strictly after rtPollLock.unlock()",
+			oldText:   "\tpd.mu.unlock()\n\n\tif updateRT {",
+			newText:   "\tif updateRT {\n\t\trtTimerSetPoll(&pd.rt, rtMode, rtWhen, rtSeq)\n\t}\n\tpd.mu.unlock()\n\n\tif false {",
+			wantMatch: "must call rtTimerSetPoll strictly after pd.mu.unlock()",
 		},
 		{
 			name:      "Mutant_ReflectPartialDoubleOffset",

@@ -496,3 +496,121 @@ func rtScheduleLoop() {
 	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
 }
+
+//go:nosplit
+func rtWakeAllWorkers() {
+	if rtMultiM == 0 {
+		return
+	}
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		if w == 0 {
+			break
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|w) {
+			break
+		}
+	}
+	rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+	osFutexWake(&rtWorkerWakeSeq, 0x7fffffff)
+}
+
+// rtNetpollReleaseOwner clears rtNetpollOwner with Dekker ordering and hands
+// netpoll ownership off immediately to an idle worker M when waiters remain.
+//
+//go:nosplit
+func rtNetpollReleaseOwner(handoff bool) {
+	rtAtomicStore32(&rtNetpollOwner, 0)
+	if !handoff {
+		return
+	}
+	rtAtomicFence()
+	if rtPollWaiterCount() > 0 {
+		rtWakeP()
+		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+			rtWakeExtPoller()
+		}
+	}
+}
+
+// rtWakeExtPoller wakes an idle worker M (or spawns at most one helper worker
+// M above the GOMAXPROCS P budget) so parked foreign C threads waiting on
+// timers or netpoll make progress even when all Ps are occupied.
+//
+//go:nosplit
+func rtWakeExtPoller() {
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return
+	}
+	if rtAtomicLoadSeq32(&rtExtTimerWaiters) == 0 && rtAtomicLoadSeq32(&rtExtPollWaiters) == 0 {
+		return
+	}
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	if rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+		netpollBreak()
+		return
+	}
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		tok := st & 0xFFFFFFFF
+		if w <= tok {
+			if tok > 0 {
+				return
+			}
+			break
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			osFutexWake(&rtWorkerWakeSeq, 1)
+			return
+		}
+	}
+	if rtAtomicLoad32(&rtSpawningMs) > 0 {
+		return
+	}
+	np := rtNumProcs()
+	maxWorkers := (np - 1) +
+		int32(rtAtomicLoadRelaxed32(&rtMainWaiting)) +
+		int32(rtAtomicLoadRelaxed32(&rtDetachedMs)) +
+		int32(rtAtomicLoadRelaxed32(&rtLockedMs)) +
+		int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs)) + 1
+	if maxWorkers > rtMaxM-1 {
+		maxWorkers = rtMaxM - 1
+	}
+	if !rtAtomicCas32(&rtSpawningMs, 0, 1) {
+		return
+	}
+	for {
+		cur := int32(rtAtomicLoad32(&rtActiveWorkers))
+		if cur >= maxWorkers {
+			rtAtomicXadd32(&rtSpawningMs, -1)
+			return
+		}
+		if rtAtomicCas32(&rtActiveWorkers, uint32(cur), uint32(cur+1)) {
+			if !rtSpawnWorkerM() {
+				rtAtomicXadd32(&rtActiveWorkers, -1)
+				rtAtomicXadd32(&rtSpawningMs, -1)
+			}
+			return
+		}
+	}
+}
+
+//go:nosplit
+func rtReadExtTimerWaiterCount() uint32 {
+	return rtAtomicLoadSeq32(&rtExtTimerWaiters)
+}
+
+//go:nosplit
+func rtReadExtPollState(owner, waiters *uint32) {
+	if owner != nil {
+		*owner = rtAtomicLoadSeq32(&rtNetpollOwner)
+	}
+	if waiters != nil {
+		*waiters = rtAtomicLoadSeq32(&rtExtPollWaiters)
+	}
+}

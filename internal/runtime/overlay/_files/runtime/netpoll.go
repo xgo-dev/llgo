@@ -4,111 +4,175 @@ package runtime
 
 import "unsafe"
 
-// Platform-independent thread-safe pure-Go netpoll state machine (pollDesc,
-// deadline timer integration, unblock, and stackless goroutine parking/wakeup).
+// Platform-independent Stock-Go-aligned lock-free netpoll state machine:
+// atomic per-FD rg/wg binary semaphores (nil, pdReady, pdWait, or *g),
+// per-FD leaf mutex for rare closing/deadline metadata updates, embedded
+// reusable rt/wt deadline timers (zero heap allocation per SetDeadline),
+// and inline g.inlineLeaf stackless goroutine parking/wakeup.
 
 const (
 	pollNoError        = 0
 	pollErrClosing     = 1
 	pollErrTimeout     = 2
 	pollErrNotPollable = 3
+
+	pollInfoClosing      uint32 = 1 << 0
+	pollInfoExpiredRead  uint32 = 1 << 1
+	pollInfoExpiredWrite uint32 = 1 << 2
+
+	pollParkParked uint8 = 0
+	pollParkDone   uint8 = 1
+	pollParkRetry  uint8 = 2
+
+	pollBlockSize uintptr = 4096
+
 	// rtNetpollZeroOwned requests a non-blocking poll by the current
 	// rtNetpollOwner without triggering the non-owner opportunistic abort.
 	rtNetpollZeroOwned int64 = -2
 )
 
+// pollDesc lives in unmanaged type-stable OS page slabs (matching Stock Go's
+// persistentalloc pollCache) so descriptors add zero GC heap pressure and zero
+// STW scan words regardless of open FD count. rg/wg only store nil, static BSS
+// sentinels, or *g pointers already rooted in rtSched.allG / mainG / extNode.
 type pollDesc struct {
-	fd      uintptr
-	seq     uint64 // monotonic generation incremented on close; preserved across pool reuse
-	rseq    uint64 // monotonic read-deadline generation; preserved across pool reuse
-	wseq    uint64 // monotonic write-deadline generation; preserved across pool reuse
-	closing bool
-	rready  bool
-	wready  bool
-	rg      *g
-	wg      *g
-	rd      int64
-	wd      int64
-	rt      *rtTimer
-	wt      *rtTimer
-	link    *pollDesc
-	allLink *pollDesc // persistent GC anchor (internal/poll holds pollDesc as uintptr)
+	fd         uintptr
+	atomicInfo uint32         // Atomic summary of closing / rd<0 / wd<0 (pollInfo* bits)
+	rg         unsafe.Pointer // Atomic: nil, pollReadyPtr(), pollWaitPtr(), or *g
+	wg         unsafe.Pointer // Atomic: nil, pollReadyPtr(), pollWaitPtr(), or *g
+	mu         rtMutex        // Per-FD leaf lock for closing/deadline/seq transitions
+	seq        uint64         // Atomic monotonic close generation; preserved across reuse
+	rseq       uint64         // Monotonic read-deadline generation; preserved across reuse
+	wseq       uint64         // Monotonic write-deadline generation; preserved across reuse
+	closing    bool
+	rrun       bool
+	wrun       bool
+	rd         int64
+	wd         int64
+	rt         rtTimer // Embedded reusable read (or combo r+w) deadline timer
+	wt         rtTimer // Embedded reusable write deadline timer
+	link       *pollDesc
 }
 
 type leafPollWaitFrame struct {
 	hdr  coroFrameHeader
 	pd   *pollDesc
 	seq  uint64
-	mode int
+	mode int32
 }
 
 var (
-	rtPollLock    rtMutex
-	rtPollInited  uint32
-	rtPollAll     *pollDesc
-	rtPollFree    *pollDesc
-	rtPollWaiters uint32 // Atomic count of parked netpoll waiters
-	rtNetpollBusy uint32 // Atomic single-poller guard for netpollPoll
+	rtPollInitLock         rtMutex
+	rtPollCacheLock        rtMutex
+	rtPollInited           uint32
+	rtPollAll              *pollDesc // Unused (slabs are unmanaged non-GC memory); kept for gc_mark.go
+	rtPollFree             *pollDesc
+	rtPollWaiters          uint32 // Atomic count of parked netpoll waiters
+	rtNetpollBusy          uint32 // Atomic single-poller guard for netpollPoll
+	rtLeafPollWaitResumePC uintptr
+	rtPollReadySentinel    byte
+	rtPollWaitSentinel     byte
 )
 
 //go:nosplit
-func rtPollWaiterCount() int {
-	return int(rtAtomicLoadRelaxed32(&rtPollWaiters))
-}
+func pollReadyPtr() unsafe.Pointer { return unsafe.Pointer(&rtPollReadySentinel) }
 
-// Caller holds rtPollLock.
-//
 //go:nosplit
-func rtPollSetWaiterLocked(pd *pollDesc, mode int, gp *g) {
-	if pd == nil {
-		return
-	}
-	if mode == 'r' {
-		if pd.rg == nil && gp != nil {
-			rtAtomicXadd32(&rtPollWaiters, 1)
-		} else if pd.rg != nil && gp == nil {
-			rtAtomicXadd32(&rtPollWaiters, -1)
-		}
-		pd.rg = gp
-		return
-	}
-	if pd.wg == nil && gp != nil {
-		rtAtomicXadd32(&rtPollWaiters, 1)
-	} else if pd.wg != nil && gp == nil {
-		rtAtomicXadd32(&rtPollWaiters, -1)
-	}
-	pd.wg = gp
-}
+func pollWaitPtr() unsafe.Pointer { return unsafe.Pointer(&rtPollWaitSentinel) }
 
-// Caller holds rtPollLock. Extracts waiting goroutines for lock-outside goready.
-//
 //go:nosplit
-func rtPollTakeWaitersLocked(pd *pollDesc, mode int) (rg, wg *g) {
-	if pd == nil {
-		return nil, nil
+func rtPollSlot(pd *pollDesc, mode int) *unsafe.Pointer {
+	if mode == 'w' {
+		return &pd.wg
 	}
-	if mode == 'r' || mode == 'r'+'w' {
-		if gp := pd.rg; gp != nil {
-			rtPollSetWaiterLocked(pd, 'r', nil)
-			rg = gp
-		}
-	}
-	if mode == 'w' || mode == 'r'+'w' {
-		if gp := pd.wg; gp != nil {
-			rtPollSetWaiterLocked(pd, 'w', nil)
-			wg = gp
-		}
-	}
-	return rg, wg
+	return &pd.rg
 }
 
 //go:nosplit
-func rtPollWakePair(rg, wg *g) {
+func rtPollWaiterCount() int { return int(rtAtomicLoadRelaxed32(&rtPollWaiters)) }
+
+//go:nosplit
+func rtPollAdjustWaiters(delta int32) {
+	if delta != 0 {
+		rtAtomicXadd32(&rtPollWaiters, delta)
+	}
+}
+
+//go:nosplit
+func rtPollBreakIfNoWaiters() {
+	if rtMultiM != 0 && rtPollWaiterCount() == 0 && rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		netpollBreak()
+	}
+}
+
+//go:nosplit
+func rtPollWakePair(rg, wg *g, delta int32) {
 	if rg != nil {
 		goready(rg)
 	}
 	if wg != nil && wg != rg {
 		goready(wg)
+	}
+	rtPollAdjustWaiters(delta)
+}
+
+// Caller holds pd.mu.
+//
+//go:nosplit
+func (pd *pollDesc) publishInfoLocked() {
+	var info uint32
+	if pd.closing {
+		info |= pollInfoClosing
+	}
+	if pd.rd < 0 {
+		info |= pollInfoExpiredRead
+	}
+	if pd.wd < 0 {
+		info |= pollInfoExpiredWrite
+	}
+	rtAtomicStoreSeq32(&pd.atomicInfo, info)
+}
+
+//go:nosplit
+func rtPollCheckErr(pd *pollDesc, mode int) int {
+	if pd == nil {
+		return pollErrClosing
+	}
+	info := rtAtomicLoadSeq32(&pd.atomicInfo)
+	if (info & pollInfoClosing) != 0 {
+		return pollErrClosing
+	}
+	if (mode == 'r' && (info&pollInfoExpiredRead) != 0) || (mode == 'w' && (info&pollInfoExpiredWrite) != 0) {
+		return pollErrTimeout
+	}
+	return pollNoError
+}
+
+// rtPollUnblockSlot transitions pd.rg or pd.wg to pdReady (when ioready) or
+// nil (when timeout/close/unblock), returning any parked *g and the delta
+// (-1 or 0) to apply to rtPollWaiters after goready.
+//
+//go:nosplit
+func rtPollUnblockSlot(pd *pollDesc, mode int, ioready bool) (*g, int32) {
+	if pd == nil {
+		return nil, 0
+	}
+	gpp, readyPtr, waitPtr := rtPollSlot(pd, mode), pollReadyPtr(), pollWaitPtr()
+	for {
+		old := rtAtomicLoadPtr(gpp)
+		if old == readyPtr || (old == nil && !ioready) {
+			return nil, 0
+		}
+		var next unsafe.Pointer
+		if ioready {
+			next = readyPtr
+		}
+		if rtAtomicCasPtr(gpp, old, next) {
+			if old == nil || old == waitPtr {
+				return nil, 0
+			}
+			return (*g)(old), -1
+		}
 	}
 }
 
@@ -119,87 +183,70 @@ func rtPollReady(pd *pollDesc, mode int) {
 	if pd == nil {
 		return
 	}
-	rtPollLock.lock()
+	var rg, wg *g
+	var d1, d2 int32
 	if mode == 'r' || mode == 'r'+'w' {
-		pd.rready = true
+		rg, d1 = rtPollUnblockSlot(pd, 'r', true)
 	}
 	if mode == 'w' || mode == 'r'+'w' {
-		pd.wready = true
+		wg, d2 = rtPollUnblockSlot(pd, 'w', true)
 	}
-	rg, wg := rtPollTakeWaitersLocked(pd, mode)
-	rtPollLock.unlock()
-	rtPollWakePair(rg, wg)
+	rtPollWakePair(rg, wg, d1+d2)
 }
 
 //go:nosplit
-func rtPollReadDeadline(arg unsafe.Pointer) {
-	t := (*rtTimer)(arg)
-	if t == nil {
-		return
-	}
-	pd := (*pollDesc)(t.pollPD)
+func rtPollDeadlineImpl(pd *pollDesc, pollSeq uint64, read, write bool) {
 	if pd == nil {
 		return
 	}
-	rtPollLock.lock()
-	if pd.closing || pd.rt != t || pd.rseq != t.pollSeq {
-		rtPollLock.unlock()
+	pd.mu.lock()
+	if pd.closing {
+		pd.mu.unlock()
 		return
 	}
-	pd.rd = -1
-	pd.rt = nil
-	rg, wg := rtPollTakeWaitersLocked(pd, 'r')
-	rtPollLock.unlock()
-	rtPollWakePair(rg, wg)
+	curSeq := pd.rseq
+	if !read {
+		curSeq = pd.wseq
+	}
+	if curSeq != pollSeq {
+		pd.mu.unlock()
+		return
+	}
+	var rg, wg *g
+	var d1, d2 int32
+	if read {
+		pd.rd, pd.rrun = -1, false
+	}
+	if write {
+		pd.wd = -1
+		if !read {
+			pd.wrun = false
+		}
+	}
+	pd.publishInfoLocked()
+	if read {
+		rg, d1 = rtPollUnblockSlot(pd, 'r', false)
+	}
+	if write {
+		wg, d2 = rtPollUnblockSlot(pd, 'w', false)
+	}
+	pd.mu.unlock()
+	rtPollWakePair(rg, wg, d1+d2)
 }
 
 //go:nosplit
-func rtPollWriteDeadline(arg unsafe.Pointer) {
-	t := (*rtTimer)(arg)
-	if t == nil {
-		return
-	}
-	pd := (*pollDesc)(t.pollPD)
-	if pd == nil {
-		return
-	}
-	rtPollLock.lock()
-	if pd.closing || pd.wt != t || pd.wseq != t.pollSeq {
-		rtPollLock.unlock()
-		return
-	}
-	pd.wd = -1
-	pd.wt = nil
-	rg, wg := rtPollTakeWaitersLocked(pd, 'w')
-	rtPollLock.unlock()
-	rtPollWakePair(rg, wg)
+func rtPollReadDeadline(pdRaw unsafe.Pointer, pollSeq uint64) {
+	rtPollDeadlineImpl((*pollDesc)(pdRaw), pollSeq, true, false)
 }
 
-// Caller holds rtPollLock.
-//
 //go:nosplit
-func rtPollCheckErrLocked(pd *pollDesc, mode int) int {
-	if pd == nil || pd.closing {
-		return pollErrClosing
-	}
-	if mode == 'r' {
-		if pd.rd < 0 {
-			return pollErrTimeout
-		}
-		if pd.rd > 0 && osNanotime() >= pd.rd {
-			pd.rd = -1
-			return pollErrTimeout
-		}
-	} else if mode == 'w' {
-		if pd.wd < 0 {
-			return pollErrTimeout
-		}
-		if pd.wd > 0 && osNanotime() >= pd.wd {
-			pd.wd = -1
-			return pollErrTimeout
-		}
-	}
-	return pollNoError
+func rtPollWriteDeadline(pdRaw unsafe.Pointer, pollSeq uint64) {
+	rtPollDeadlineImpl((*pollDesc)(pdRaw), pollSeq, false, true)
+}
+
+//go:nosplit
+func rtPollDeadline(pdRaw unsafe.Pointer, pollSeq uint64) {
+	rtPollDeadlineImpl((*pollDesc)(pdRaw), pollSeq, true, true)
 }
 
 //go:nosplit
@@ -207,41 +254,52 @@ func rtPollServerInit() {
 	if rtAtomicLoad32(&rtPollInited) != 0 {
 		return
 	}
-	rtPollLock.lock()
+	rtPollInitLock.lock()
 	if rtAtomicLoad32(&rtPollInited) == 0 {
+		rtLeafPollWaitResumePC = rtResumeCodePtr(leafPollWaitResume)
 		netpollInit()
 		rtAtomicStore32(&rtPollInited, 1)
 	}
-	rtPollLock.unlock()
+	rtPollInitLock.unlock()
 }
 
 //go:nosplit
 func rtPollAllocDesc() *pollDesc {
-	rtPollLock.lock()
-	if rtPollFree != nil {
-		pd := rtPollFree
-		rtPollFree = pd.link
-		all := pd.allLink
-		seq := pd.seq
-		rseq := pd.rseq
-		wseq := pd.wseq
-		memclrNoHeapPointers(unsafe.Pointer(pd), unsafe.Sizeof(pollDesc{}))
-		pd.allLink = all
-		pd.seq = seq
-		pd.rseq = rseq
-		pd.wseq = wseq
-		rtPollLock.unlock()
+	rtPollCacheLock.lock()
+	if pd := rtPollFree; pd != nil {
+		rtPollFree, pd.link = pd.link, nil
+		rtPollCacheLock.unlock()
 		return pd
 	}
-	rtPollLock.unlock()
-	pd := (*pollDesc)(rtAllocZeroed(unsafe.Sizeof(pollDesc{})))
-	pd.seq = 1
-	pd.rseq = 1
-	pd.wseq = 1
-	rtPollLock.lock()
-	pd.allLink = rtPollAll
-	rtPollAll = pd
-	rtPollLock.unlock()
+	rtPollCacheLock.unlock()
+	pdSize, ok1 := rtAlignUp(unsafe.Sizeof(pollDesc{}), 8)
+	slabBytes, ok2 := rtAlignUp(max(pollBlockSize, pdSize), 4096)
+	var mem unsafe.Pointer
+	if ok1 && ok2 && pdSize > 0 {
+		mem = osAllocPages(slabBytes)
+	}
+	if mem == nil {
+		rtOOM()
+	}
+	var head, tail *pollDesc
+	for i, n := uintptr(0), slabBytes/pdSize; i < n; i++ {
+		pd := (*pollDesc)(unsafe.Add(mem, i*pdSize))
+		rtAtomicStore64(&pd.seq, 1)
+		pd.rseq, pd.wseq = 1, 1
+		pd.rt.pollMode, pd.rt.rawArg = rtTimerPollRead, unsafe.Pointer(pd)
+		pd.wt.pollMode, pd.wt.rawArg = rtTimerPollWrite, unsafe.Pointer(pd)
+		pd.link, head = head, pd
+		if tail == nil {
+			tail = pd
+		}
+	}
+	pd, rest := head, head.link
+	pd.link = nil
+	if rest != nil {
+		rtPollCacheLock.lock()
+		tail.link, rtPollFree = rtPollFree, rest
+		rtPollCacheLock.unlock()
+	}
 	return pd
 }
 
@@ -249,62 +307,77 @@ func rtPollAllocDesc() *pollDesc {
 func rtPollOpen(fd uintptr) (uintptr, int) {
 	rtPollServerInit()
 	pd := rtPollAllocDesc()
-	rtPollLock.lock()
-	pd.fd = fd
+	pd.mu.lock()
+	pd.fd, pd.closing, pd.rrun, pd.wrun, pd.rd, pd.wd = fd, false, false, false, 0, 0
 	pd.rseq++
 	pd.wseq++
-	rtPollLock.unlock()
+	rtAtomicStorePtr(&pd.rg, nil)
+	rtAtomicStorePtr(&pd.wg, nil)
+	pd.publishInfoLocked()
+	pd.mu.unlock()
 	if errno := netpollOpen(fd, pd); errno != 0 {
-		rtPollLock.lock()
-		pd.seq++
+		pd.mu.lock()
+		pd.closing, pd.fd = true, 0
+		rtAtomicStore64(&pd.seq, rtAtomicLoad64(&pd.seq)+1)
 		pd.rseq++
 		pd.wseq++
-		pd.link = rtPollFree
-		rtPollFree = pd
-		rtPollLock.unlock()
+		pd.publishInfoLocked()
+		pd.mu.unlock()
+		rtPollCacheLock.lock()
+		pd.link, rtPollFree = rtPollFree, pd
+		rtPollCacheLock.unlock()
 		return 0, int(errno)
 	}
 	return uintptr(unsafe.Pointer(pd)), 0
 }
 
 //go:nosplit
-func rtPollClose(ctx uintptr) {
+func rtPollShutdown(ctx uintptr, closeFD bool) {
 	if ctx == 0 {
 		return
 	}
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
-	rtPollLock.lock()
+	pd.mu.lock()
 	pd.closing = true
-	pd.seq++
+	if closeFD {
+		rtAtomicStore64(&pd.seq, rtAtomicLoad64(&pd.seq)+1)
+	}
 	pd.rseq++
 	pd.wseq++
-	rt := pd.rt
-	pd.rt = nil
-	wt := pd.wt
-	pd.wt = nil
-	fd := pd.fd
-	pd.fd = 0
-	rg, wg := rtPollTakeWaitersLocked(pd, 'r'+'w')
-	rtPollLock.unlock()
+	stopRT, rseq, stopWT, wseq := pd.rrun, pd.rseq, pd.wrun, pd.wseq
+	pd.rrun, pd.wrun = false, false
+	var fd uintptr
+	if closeFD {
+		fd, pd.fd = pd.fd, 0
+	}
+	pd.publishInfoLocked()
+	rg, d1 := rtPollUnblockSlot(pd, 'r', false)
+	wg, d2 := rtPollUnblockSlot(pd, 'w', false)
+	pd.mu.unlock()
 
-	if rt != nil {
-		rtTimerCancel(unsafe.Pointer(rt))
+	if stopRT {
+		rtTimerSetPoll(&pd.rt, rtTimerPollRead, 0, rseq)
 	}
-	if wt != nil {
-		rtTimerCancel(unsafe.Pointer(wt))
+	if stopWT {
+		rtTimerSetPoll(&pd.wt, rtTimerPollWrite, 0, wseq)
 	}
-	if fd != 0 {
-		netpollClose(fd)
+	if closeFD {
+		if fd != 0 {
+			netpollClose(fd)
+		}
+		rtPollCacheLock.lock()
+		pd.link, rtPollFree = rtPollFree, pd
+		rtPollCacheLock.unlock()
+		rtPollWakePair(rg, wg, d1+d2)
+		rtPollBreakIfNoWaiters()
+		return
 	}
-	rtPollLock.lock()
-	pd.link = rtPollFree
-	rtPollFree = pd
-	rtPollLock.unlock()
-	rtPollWakePair(rg, wg)
-	if rtMultiM != 0 && rtPollWaiterCount() == 0 && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		netpollBreak()
-	}
+	rtPollWakePair(rg, wg, d1+d2)
+	netpollBreak()
 }
+
+//go:nosplit
+func rtPollClose(ctx uintptr) { rtPollShutdown(ctx, true) }
 
 //go:nosplit
 func rtPollReset(ctx uintptr, mode int) int {
@@ -313,70 +386,172 @@ func rtPollReset(ctx uintptr, mode int) int {
 	}
 	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
-	rtPollLock.lock()
-	err := rtPollCheckErrLocked(pd, mode)
-	rtPollLock.unlock()
-	return err
+	if err := rtPollCheckErr(pd, mode); err != pollNoError {
+		return err
+	}
+	rtAtomicStorePtr(rtPollSlot(pd, mode), nil)
+	return pollNoError
 }
 
 //go:nosplit
-func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_ = tls
-	f := (*leafPollWaitFrame)(frame)
-	pd := f.pd
-	mode := f.mode
-	if pd == nil {
-		if retOut != nil {
-			*(*int)(retOut) = pollErrClosing
-		}
-		return coroDone
+func initInlinePollLeaf(gp *g, pd *pollDesc, seq uint64, mode int) unsafe.Pointer {
+	gp.inlineLeafInUse = true
+	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
+	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	f := (*leafPollWaitFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
+	f.pd, f.seq, f.mode = pd, seq, int32(mode)
+	return unsafe.Pointer(&f.hdr)
+}
+
+//go:nosplit
+func rtPollFinishLeaf(gp *g, f *leafPollWaitFrame, retOut unsafe.Pointer, err int) int32 {
+	f.pd, f.seq, f.mode = nil, 0, 0
+	if gp != nil && unsafe.Pointer(f) == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+		gp.inlineLeafInUse = false
 	}
-	rtPollLock.lock()
-	if pd.seq != f.seq {
-		rtPollLock.unlock()
-		f.pd = nil
-		if retOut != nil {
-			*(*int)(retOut) = pollErrClosing
-		}
-		return coroDone
+	if retOut != nil {
+		*(*int)(retOut) = err
 	}
-	if err := rtPollCheckErrLocked(pd, mode); err != pollNoError {
-		rtPollSetWaiterLocked(pd, mode, nil)
-		rtPollLock.unlock()
-		f.pd = nil
-		if retOut != nil {
-			*(*int)(retOut) = err
-		}
-		return coroDone
+	return coroDone
+}
+
+//go:nosplit
+func rtPollUndoParkState(gp *g) {
+	gp.parked, gp.waitReason = false, waitReasonZero
+	if rtMultiM != 0 {
+		rtAtomicStoreSeq32(&gp.parkState, gParkNone)
+	} else {
+		gp.status, gp.parkState = gRunning, gParkNone
 	}
-	if mode == 'r' && pd.rready {
-		pd.rready = false
-		rtPollSetWaiterLocked(pd, 'r', nil)
-		rtPollLock.unlock()
-		f.pd = nil
-		if retOut != nil {
-			*(*int)(retOut) = pollNoError
+}
+
+// rtPollTryPark executes Stock Go's lock-free pdReady / pdWait / *g transition
+// with increment-before-CAS on rtPollWaiters so a racing rtPollUnblockSlot can
+// never underflow rtPollWaiters.
+//
+//go:nosplit
+func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (uint8, int) {
+	gpp, readyPtr, waitPtr := rtPollSlot(pd, mode), pollReadyPtr(), pollWaitPtr()
+	for {
+		old := rtAtomicLoadPtr(gpp)
+		if old == readyPtr {
+			if rtAtomicCasPtr(gpp, readyPtr, nil) {
+				return pollParkDone, pollNoError
+			}
+			continue
 		}
-		return coroDone
-	}
-	if mode == 'w' && pd.wready {
-		pd.wready = false
-		rtPollSetWaiterLocked(pd, 'w', nil)
-		rtPollLock.unlock()
-		f.pd = nil
-		if retOut != nil {
-			*(*int)(retOut) = pollNoError
+		if old == nil {
+			if rtAtomicCasPtr(gpp, nil, waitPtr) {
+				break
+			}
+			continue
 		}
-		return coroDone
+		if old == unsafe.Pointer(gp) {
+			if rtAtomicCasPtr(gpp, old, waitPtr) {
+				rtPollAdjustWaiters(-1)
+				break
+			}
+			continue
+		}
+		rtProcPause()
 	}
-	rtPollSetWaiterLocked(pd, mode, rtCurrentG())
-	gopark(waitReasonNetpoll)
-	rtPollLock.unlock()
+
+	// Recheck seq and atomicInfo AFTER publishing pdWait (Dekker pair with
+	// publishInfoLocked -> rtPollUnblockSlot in Close/Unblock/Deadline).
+	rtAtomicFence()
+	if rtAtomicLoad64(&pd.seq) != seq {
+		rtAtomicCasPtr(gpp, waitPtr, nil)
+		return pollParkDone, pollErrClosing
+	}
+	if e := rtPollCheckErr(pd, mode); e != pollNoError {
+		if !rtAtomicCasPtr(gpp, waitPtr, nil) && rtAtomicCasPtr(gpp, readyPtr, nil) && e != pollErrClosing {
+			return pollParkDone, pollNoError
+		}
+		return pollParkDone, e
+	}
+
+	if canSuspend {
+		goparkOnG(gp, waitReasonNetpoll)
+	}
+	// Bump rtPollWaiters BEFORE exposing gp in gpp so concurrent unblock (-1)
+	// never underflows rtPollWaiters.
+	rtPollAdjustWaiters(1)
+	if rtAtomicCasPtr(gpp, waitPtr, unsafe.Pointer(gp)) {
+		return pollParkParked, pollNoError
+	}
+	rtPollAdjustWaiters(-1)
+	rtPollBreakIfNoWaiters()
+	if canSuspend {
+		rtPollUndoParkState(gp)
+	}
+	if rtAtomicCasPtr(gpp, readyPtr, nil) {
+		return pollParkDone, pollNoError
+	}
+	if rtAtomicLoad64(&pd.seq) != seq {
+		return pollParkDone, pollErrClosing
+	}
+	if e := rtPollCheckErr(pd, mode); e != pollNoError {
+		return pollParkDone, e
+	}
+	return pollParkRetry, pollNoError
+}
+
+//go:nosplit
+func rtPollWakeIfNoOwner() {
 	rtSysmonWake()
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 		rtWakeP()
 	}
-	return coroSuspended
+}
+
+//go:nosplit
+func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
+	f := (*leafPollWaitFrame)(frame)
+	pd, mode := f.pd, int(f.mode)
+	var gp *g
+	if tls != nil {
+		gp = (*g)((*tlsState)(tls).curG)
+	}
+	if gp == nil {
+		gp = rtCurrentG()
+	}
+	if pd == nil || rtAtomicLoad64(&pd.seq) != f.seq {
+		return rtPollFinishLeaf(gp, f, retOut, pollErrClosing)
+	}
+
+	gpp, readyPtr := rtPollSlot(pd, mode), pollReadyPtr()
+	for {
+		cur := rtAtomicLoadPtr(gpp)
+		if cur == readyPtr {
+			if rtAtomicCasPtr(gpp, readyPtr, nil) {
+				return rtPollFinishLeaf(gp, f, retOut, pollNoError)
+			}
+			continue
+		}
+		if cur == unsafe.Pointer(gp) {
+			if !rtAtomicCasPtr(gpp, cur, nil) {
+				continue
+			}
+			rtPollAdjustWaiters(-1)
+			rtPollBreakIfNoWaiters()
+		}
+		break
+	}
+
+	if err := rtPollCheckErr(pd, mode); err != pollNoError {
+		return rtPollFinishLeaf(gp, f, retOut, err)
+	}
+	for {
+		st, err := rtPollTryPark(pd, mode, gp, f.seq, true)
+		if st == pollParkDone {
+			return rtPollFinishLeaf(gp, f, retOut, err)
+		}
+		if st == pollParkRetry {
+			continue
+		}
+		rtPollWakeIfNoOwner()
+		return coroSuspended
+	}
 }
 
 //go:nosplit
@@ -386,84 +561,86 @@ func rtPollWait(ctx uintptr, mode int) int {
 	}
 	rtPreemptBumpRunSeq(gTLS.m)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
-	gp := rtCurrentG()
-
-	rtPollLock.lock()
-	if err := rtPollCheckErrLocked(pd, mode); err != pollNoError {
-		rtPollLock.unlock()
+	if err := rtPollCheckErr(pd, mode); err != pollNoError {
 		return err
 	}
-	if mode == 'r' && pd.rready {
-		pd.rready = false
-		rtPollLock.unlock()
-		return pollNoError
-	}
-	if mode == 'w' && pd.wready {
-		pd.wready = false
-		rtPollLock.unlock()
-		return pollNoError
-	}
+	gp := rtCurrentG()
+	seq := rtAtomicLoad64(&pd.seq)
 
-	seq := pd.seq
-	rtPollSetWaiterLocked(pd, mode, gp)
 	if rtCanSuspend() {
-		gopark(waitReasonNetpoll)
-		rtPollLock.unlock()
-		rtSysmonWake()
-		frame := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
-		frame.pd = pd
-		frame.seq = seq
-		frame.mode = mode
-		netpollArm(pd, mode)
-		if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-			rtWakeP()
+		for {
+			st, err := rtPollTryPark(pd, mode, gp, seq, true)
+			if st == pollParkDone {
+				return err
+			}
+			if st == pollParkRetry {
+				continue
+			}
+			var frame unsafe.Pointer
+			if gp != nil && !gp.inlineLeafInUse {
+				frame = initInlinePollLeaf(gp, pd, seq, mode)
+			} else {
+				f := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
+				f.pd, f.seq, f.mode = pd, seq, int32(mode)
+				frame = unsafe.Pointer(f)
+			}
+			netpollArm(pd, mode)
+			rtPollWakeIfNoOwner()
+			pc := rtLeafPollWaitResumePC
+			if pc == 0 {
+				pc = rtResumeCodePtr(leafPollWaitResume)
+			}
+			rtPublishLeafFrame(frame, pc)
+			return pollNoError
 		}
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafPollWaitResume))
-		return pollNoError
-	}
-	rtPollLock.unlock()
-	rtSysmonWake()
-	netpollArm(pd, mode)
-
-	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G),
-	// skipped when a netpoll owner is active so it cannot consume an EV_CLEAR
-	// netpollBreak event meant for that poller.
-	if rtMultiM == 0 || rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
-		netpollPoll(0)
 	}
 
-	mp := rtCurrentM()
+	mp, gpp, readyPtr := rtCurrentM(), rtPollSlot(pd, mode), pollReadyPtr()
+	firstPoll := true
 	for {
 		var parkSeq uint32
 		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
 		if directPark {
 			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
 		}
-		rtPollLock.lock()
-		if pd.seq != seq {
-			rtPollLock.unlock()
+		if rtAtomicLoad64(&pd.seq) != seq {
 			return pollErrClosing
 		}
-		if err := rtPollCheckErrLocked(pd, mode); err != pollNoError {
-			rtPollSetWaiterLocked(pd, mode, nil)
-			rtPollLock.unlock()
-			return err
+		cur := rtAtomicLoadPtr(gpp)
+		if cur == readyPtr {
+			if rtAtomicCasPtr(gpp, readyPtr, nil) {
+				return pollNoError
+			}
+			continue
 		}
-		if mode == 'r' && pd.rready {
-			pd.rready = false
-			rtPollSetWaiterLocked(pd, 'r', nil)
-			rtPollLock.unlock()
-			return pollNoError
+		if cur == unsafe.Pointer(gp) {
+			if e := rtPollCheckErr(pd, mode); e != pollNoError {
+				if rtAtomicCasPtr(gpp, cur, nil) {
+					rtPollAdjustWaiters(-1)
+					rtPollBreakIfNoWaiters()
+				}
+				return e
+			}
+		} else {
+			st, err := rtPollTryPark(pd, mode, gp, seq, false)
+			if st == pollParkDone {
+				return err
+			}
+			if st == pollParkRetry {
+				continue
+			}
+			rtSysmonWake()
+			netpollArm(pd, mode)
 		}
-		if mode == 'w' && pd.wready {
-			pd.wready = false
-			rtPollSetWaiterLocked(pd, 'w', nil)
-			rtPollLock.unlock()
-			return pollNoError
+		if firstPoll {
+			firstPoll = false
+			if rtMultiM == 0 || rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+				netpollPoll(0)
+			}
+			if rtAtomicLoadPtr(gpp) != unsafe.Pointer(gp) {
+				continue
+			}
 		}
-		rtPollSetWaiterLocked(pd, mode, gp)
-		rtPollLock.unlock()
-
 		if directPark {
 			rtLockedMParkPoll(mp, gp, parkSeq, true)
 		} else {
@@ -477,10 +654,32 @@ func rtPollWaitCanceled(ctx uintptr, mode int) {
 	if ctx == 0 {
 		return
 	}
-	pd := (*pollDesc)(unsafe.Pointer(ctx))
-	rtPollLock.lock()
-	rtPollSetWaiterLocked(pd, mode, nil)
-	rtPollLock.unlock()
+	gp, delta := rtPollUnblockSlot((*pollDesc)(unsafe.Pointer(ctx)), mode, false)
+	rtPollWakePair(gp, nil, delta)
+}
+
+// Caller holds pd.mu. Computes whether an embedded deadline timer must be
+// armed, updated, or stopped and bumps its monotonic generation sequence.
+//
+//go:nosplit
+func rtPollPlanTimerLocked(run *bool, seq *uint64, cur, prev int64, wantArm, comboChanged bool) (bool, int64, uint64) {
+	if !*run {
+		if !wantArm {
+			return false, 0, 0
+		}
+		*seq++
+		*run = true
+		return true, cur, *seq
+	}
+	if cur == prev && !comboChanged {
+		return false, 0, 0
+	}
+	*seq++
+	if wantArm {
+		return true, cur, *seq
+	}
+	*run = false
+	return true, 0, *seq
 }
 
 //go:nosplit
@@ -493,99 +692,52 @@ func rtPollSetDeadline(ctx uintptr, d int64, mode int) {
 	if d > 0 {
 		deadline = osNanotime() + d
 		if deadline <= 0 {
-			deadline = 1<<63 - 1
+			deadline = rtMaxWhen
 		}
 	} else if d < 0 {
 		deadline = -1
 	}
 
-	var oldRT, oldWT *rtTimer
-	var newRT, newWT *rtTimer
 	var rg, wg *g
+	var d1, d2 int32
 
-	// Allocate unarmed timers strictly outside rtPollLock (leaf-lock order).
-	// They are published under rtPollLock after checking pd.closing and armed
-	// onto the live timer heap only after rtPollLock is released.
-	if deadline > 0 {
-		if mode == 'r' || mode == 'r'+'w' {
-			newRT = rtTimerAllocPoll(rtTimerPollRead, unsafe.Pointer(pd))
-		}
-		if mode == 'w' || mode == 'r'+'w' {
-			newWT = rtTimerAllocPoll(rtTimerPollWrite, unsafe.Pointer(pd))
-		}
-	}
-
-	rtPollLock.lock()
+	pd.mu.lock()
 	if pd.closing {
-		rtPollLock.unlock()
+		pd.mu.unlock()
 		return
 	}
+	rd0, wd0 := pd.rd, pd.wd
+	combo0 := rd0 > 0 && rd0 == wd0
 	if mode == 'r' || mode == 'r'+'w' {
-		pd.rseq++
 		pd.rd = deadline
-		oldRT = pd.rt
-		if newRT != nil {
-			newRT.when = deadline
-			newRT.pollSeq = pd.rseq
-		}
-		pd.rt = newRT
-		if deadline < 0 {
-			rg, _ = rtPollTakeWaitersLocked(pd, 'r')
-		}
 	}
 	if mode == 'w' || mode == 'r'+'w' {
-		pd.wseq++
 		pd.wd = deadline
-		oldWT = pd.wt
-		if newWT != nil {
-			newWT.when = deadline
-			newWT.pollSeq = pd.wseq
-		}
-		pd.wt = newWT
-		if deadline < 0 {
-			_, wg = rtPollTakeWaitersLocked(pd, 'w')
-		}
 	}
-	rtPollLock.unlock()
+	pd.publishInfoLocked()
+	combo := pd.rd > 0 && pd.rd == pd.wd
+	rtMode := rtTimerPollRead
+	if combo {
+		rtMode = rtTimerPollBoth
+	}
+	updateRT, rtWhen, rtSeq := rtPollPlanTimerLocked(&pd.rrun, &pd.rseq, pd.rd, rd0, pd.rd > 0, combo != combo0)
+	updateWT, wtWhen, wtSeq := rtPollPlanTimerLocked(&pd.wrun, &pd.wseq, pd.wd, wd0, pd.wd > 0 && !combo, combo != combo0)
+	if (mode == 'r' || mode == 'r'+'w') && pd.rd < 0 {
+		rg, d1 = rtPollUnblockSlot(pd, 'r', false)
+	}
+	if (mode == 'w' || mode == 'r'+'w') && pd.wd < 0 {
+		wg, d2 = rtPollUnblockSlot(pd, 'w', false)
+	}
+	pd.mu.unlock()
 
-	if oldRT != nil {
-		rtTimerCancel(unsafe.Pointer(oldRT))
+	if updateRT {
+		rtTimerSetPoll(&pd.rt, rtMode, rtWhen, rtSeq)
 	}
-	if oldWT != nil {
-		rtTimerCancel(unsafe.Pointer(oldWT))
+	if updateWT {
+		rtTimerSetPoll(&pd.wt, rtTimerPollWrite, wtWhen, wtSeq)
 	}
-	if newRT != nil {
-		rtTimerArmCancelable(newRT)
-	}
-	if newWT != nil {
-		rtTimerArmCancelable(newWT)
-	}
-	rtPollWakePair(rg, wg)
+	rtPollWakePair(rg, wg, d1+d2)
 }
 
 //go:nosplit
-func rtPollUnblock(ctx uintptr) {
-	if ctx == 0 {
-		return
-	}
-	pd := (*pollDesc)(unsafe.Pointer(ctx))
-	rtPollLock.lock()
-	pd.closing = true
-	pd.rseq++
-	pd.wseq++
-	rt := pd.rt
-	pd.rt = nil
-	wt := pd.wt
-	pd.wt = nil
-	rg, wg := rtPollTakeWaitersLocked(pd, 'r'+'w')
-	rtPollLock.unlock()
-
-	if rt != nil {
-		rtTimerCancel(unsafe.Pointer(rt))
-	}
-	if wt != nil {
-		rtTimerCancel(unsafe.Pointer(wt))
-	}
-	rtPollWakePair(rg, wg)
-	netpollBreak()
-}
+func rtPollUnblock(ctx uintptr) { rtPollShutdown(ctx, false) }
