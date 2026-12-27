@@ -9,7 +9,8 @@
 #      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. All platforms (Linux, macOS, Windows when clang is installed):
-#      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
+#      - Curated 18 test/std + 10 test/go + 2 test/escape packages via `llgo test`
+#      - test/goroot run smoke (`heapsampling.go`, `method.go`)
 #      - Solo ./go/multicore - CPU-scaling timing test
 #   3. All platforms (Linux, macOS, Windows):
 #      - Black-box CLI test/e2e/... (cross-target IR/object/Wasm/embedded tests
@@ -121,11 +122,6 @@ echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 # Curated test/std (18 pkgs) + test/go (10 pkgs) + test/escape (2 pkgs) via llgo test.
 if ! command -v clang >/dev/null 2>&1; then
   echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
-elif [[ "$MODE" == "windows" ]]; then
-  # Draft PR full verification probe: execute chore/ci_full_compat.sh --mode windows
-  # (all 68 test/std + 11 test/go + 23 test/goroot + 6 _demo/go targets) on
-  # windows-2022 before restoring the fast symmetric curated gate for final merge.
-  bash "$REPO_ROOT/chore/ci_full_compat.sh" --llgo "$LLGO_ABS" --cache-dir "$CACHE_ABS" --mode windows
 else
   CURATED_PKGS=(
     ./std/bytes
