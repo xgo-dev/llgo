@@ -1,6 +1,8 @@
 //go:build !(llgo && baremetal && (esp32c3flash || esp32s31))
 
-// Host and unsupported-target stubs: every binding reports ErrUnsupported.
+// Host and unsupported-target stubs: every binding is a package-level
+// function value whose default reports ErrUnsupported (or an empty table).
+// Host tests replace the values to drive the real state machines.
 package ble
 
 import (
@@ -13,15 +15,16 @@ import (
 // be mistaken for a real code.
 const errUnsupported = 0x7F00
 
-func initHost() int32   { return errUnsupported }
-func deinitHost() int32 { return errUnsupported }
+var initHost = func() int32 { return errUnsupported }
+var deinitHost = func() int32 { return errUnsupported }
 
 // bondedPeers has no host-side counterpart: a hosted build has no bonds.
-func bondedPeers(out *uint8, maxPeers int32) int32 { return 0 }
+var bondedPeers = func(out *uint8, maxPeers int32) int32 { return 0 }
 
-func ready() int32        { return 0 }
-func printVersion() int32 { return errUnsupported }
-func nowMs() uint32 {
+var ready = func() int32 { return 0 }
+var printVersion = func() int32 { return errUnsupported }
+
+var nowMs = func() uint32 {
 	// A real millisecond clock, not a frozen 0: Next(>0) and waitOp measure
 	// their deadlines against it, and on the host (gosched is a no-op, nothing
 	// else advances time) a frozen clock would turn every bounded wait into an
@@ -29,20 +32,20 @@ func nowMs() uint32 {
 	// instead; this stub is host-only.
 	return uint32(time.Now().UnixMilli())
 }
-func dtmRc() int32 { return -32768 }
+var dtmRc = func() int32 { return -32768 }
 
-func scanStart(itvlMs, windowMs, passive, filterDup, durationMs int32, opID uint32) int32 {
+var scanStart = func(itvlMs, windowMs, passive, filterDup, durationMs int32, opID uint32) int32 {
 	_, _, _, _, _, _ = itvlMs, windowMs, passive, filterDup, durationMs, opID
 	return errUnsupported
 }
-func scanStop(opID uint32) int32 { _ = opID; return errUnsupported }
-func connect(addr *uint8, addrType, timeoutMs int32, opID uint32) int32 {
+var scanStop = func(opID uint32) int32 { _ = opID; return errUnsupported }
+var connect = func(addr *uint8, addrType, timeoutMs int32, opID uint32) int32 {
 	_, _, _, _ = addr, addrType, timeoutMs, opID
 	return errUnsupported
 }
-func cancel(opID uint32) int32       { _ = opID; return errUnsupported }
-func disconnect(connID uint32) int32 { _ = connID; return errUnsupported }
-func poll(out *Event) int32          { _ = out; return 0 }
+var cancel = func(opID uint32) int32 { _ = opID; return errUnsupported }
+var disconnect = func(connID uint32) int32 { _ = connID; return errUnsupported }
+var poll = func(out *Event) int32 { _ = out; return 0 }
 
 // ---- GATT client ----
 //
@@ -51,40 +54,40 @@ func poll(out *Event) int32          { _ = out; return 0 }
 // those into ErrUnsupported / ErrNotReady exactly as it does for a firmware
 // built without the NimBLE host; nothing here invents a discovery result.
 
-func discSvcs(connID, opID uint32) int32 {
+var discSvcs = func(connID, opID uint32) int32 {
 	_, _ = connID, opID
 	return errUnsupported
 }
 
-func discChrs(connID uint32, startHandle, endHandle uint16, opID uint32) int32 {
+var discChrs = func(connID uint32, startHandle, endHandle uint16, opID uint32) int32 {
 	_, _, _, _ = connID, startHandle, endHandle, opID
 	return errUnsupported
 }
 
-func readAttr(connID uint32, handle uint16, opID uint32) int32 {
+var readAttr = func(connID uint32, handle uint16, opID uint32) int32 {
 	_, _, _ = connID, handle, opID
 	return errUnsupported
 }
 
-func writeAttr(connID uint32, handle uint16, data *uint8, n, mode int32, opID uint32) int32 {
+var writeAttr = func(connID uint32, handle uint16, data *uint8, n, mode int32, opID uint32) int32 {
 	_, _, _, _, _, _ = connID, handle, data, n, mode, opID
 	return errUnsupported
 }
 
-func svcCount(connID uint32) int32 { _ = connID; return 0 }
-func svcAt(connID uint32, idx int32, out *svcRec) int32 {
+var svcCount = func(connID uint32) int32 { _ = connID; return 0 }
+var svcAt = func(connID uint32, idx int32, out *svcRec) int32 {
 	_, _, _ = connID, idx, out
 	return 0
 }
 
-func chrCount(connID uint32) int32 { _ = connID; return 0 }
+var chrCount = func(connID uint32) int32 { _ = connID; return 0 }
 
-func chrAt(connID uint32, idx int32, out *chrRec) int32 {
+var chrAt = func(connID uint32, idx int32, out *chrRec) int32 {
 	_, _, _ = connID, idx, out
 	return 0
 }
 
-func mtuGet(connID uint32, out *int32) int32 {
+var mtuGet = func(connID uint32, out *int32) int32 {
 	_, _ = connID, out
 	return errUnsupported
 }
@@ -96,42 +99,42 @@ func mtuGet(connID uint32, out *int32) int32 {
 // registry functions (AddService, AddCharacteristic and the argument checks
 // they run) still run, which is what the tests exercise.
 
-func advStart(adv *uint8, advLen int32, rsp *uint8, rspLen, itvlMs, connectable int32, opID uint32) int32 {
+var advStart = func(adv *uint8, advLen int32, rsp *uint8, rspLen, itvlMs, connectable int32, opID uint32) int32 {
 	_, _, _, _, _, _, _ = adv, advLen, rsp, rspLen, itvlMs, connectable, opID
 	return errUnsupported
 }
 
-func advStop(opID uint32) int32 { _ = opID; return errUnsupported }
+var advStop = func(opID uint32) int32 { _ = opID; return errUnsupported }
 
-func gattsDeclare(svcs *gsvcWire, nsvc int32, chrs *gchrWire, nchr int32, opID uint32) int32 {
+var gattsDeclare = func(svcs *gsvcWire, nsvc int32, chrs *gchrWire, nchr int32, opID uint32) int32 {
 	_, _, _, _, _ = svcs, nsvc, chrs, nchr, opID
 	return errUnsupported
 }
 
-func gattsAttr(idx int32, out *uint16) int32 {
+var gattsAttr = func(idx int32, out *uint16) int32 {
 	_, _ = idx, out
 	return 0
 }
 
-func gattsValue(handle uint16, data *uint8, n int32) int32 {
+var gattsValue = func(handle uint16, data *uint8, n int32) int32 {
 	_, _, _ = handle, data, n
 	return errUnsupported
 }
 
-func gattsNotify(connID uint32, handle uint16, data *uint8, n, indicate int32) int32 {
+var gattsNotify = func(connID uint32, handle uint16, data *uint8, n, indicate int32) int32 {
 	_, _, _, _, _ = connID, handle, data, n, indicate
 	return errUnsupported
 }
 
-func gattsClose(connID uint32) int32 { _ = connID; return errUnsupported }
+var gattsClose = func(connID uint32) int32 { _ = connID; return errUnsupported }
 
-func securityParams(ioCap, mitm, bond int32, passkey uint32, keySize int32) int32 {
+var securityParams = func(ioCap, mitm, bond int32, passkey uint32, keySize int32) int32 {
 	_, _, _, _, _ = ioCap, mitm, bond, passkey, keySize
 	return errUnsupported
 }
 
 // backendName reports "none": a host build carries no BT stack at all.
-func backendName(buf *byte, n int32) int32 {
+var backendName = func(buf *byte, n int32) int32 {
 	const name = "none"
 	if n <= 0 {
 		return 0
@@ -145,10 +148,10 @@ func backendName(buf *byte, n int32) int32 {
 // to FreeRTOS. It is a real sleep rather than a no-op so that the package's
 // poller goroutine idles instead of spinning when host-side code (a test, a
 // `go run` smoke) exercises the API.
-func vTaskDelay(ticks uint32) {
+var vTaskDelay = func(ticks uint32) {
 	time.Sleep(time.Duration(ticks) * 10 * time.Millisecond) // 100 Hz tick
 }
 
 // gosched is a no-op on the host: the stub build never runs the poller, and
 // the host scheduler has no fibers to hand off to.
-func gosched() {}
+var gosched = func() {}
