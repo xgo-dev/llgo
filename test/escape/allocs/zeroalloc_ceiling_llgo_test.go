@@ -134,12 +134,8 @@ func TestSyncMapLoadZeroAlloc(t *testing.T) {
 	if acc == 0 {
 		t.Fatal("unexpected zero acc")
 	}
-	// Note: when reflect.MakeFunc is not linked into the test binary, HashTrieMap.Load
-	// allocates 0 objects via abi.NoEscape stack retention. When reflect.MakeFunc is
-	// linked via text/template in the same test binary, keep a tight ceiling (<= 1)
-	// until closed-world indirect call analysis excludes unrelated signatures.
-	if got > 1.05 {
-		t.Fatalf("sync.Map.Load: got %.2f allocs/op, want <= 1.05", got)
+	if got != 0 {
+		t.Fatalf("sync.Map.Load (with reflect.MakeFunc linked): got %.2f allocs/op, want 0", got)
 	}
 }
 
@@ -315,8 +311,8 @@ func TestTextTemplateAndJSONAllocCeilings(t *testing.T) {
 			panic(err)
 		}
 	})
-	if tmplAllocs > 30.5 {
-		t.Fatalf("text/template Execute: got %.2f allocs/render, want <= 30.5", tmplAllocs)
+	if tmplAllocs > 22.5 {
+		t.Fatalf("text/template Execute: got %.2f allocs/render, want <= 22.5", tmplAllocs)
 	}
 
 	sample := ceilingJSONItem{
