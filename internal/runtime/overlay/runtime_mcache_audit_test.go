@@ -533,8 +533,9 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		}
 	}
 
-	// 8. gcMProfSweep must run AFTER gcProcessFinalizers (not inside weakSweepClear)
-	// so finalizer-resurrected objects are not prematurely marked freed in MemProfile.
+	// 8. gcMProfSweep must run AFTER gcProcessFinalizers and BEFORE gcSweepAll
+	// (not inside weakSweepClear) so finalizer-resurrected objects remain marked
+	// and markBits are still intact when gcMProfSweep checks them.
 	weakFuncs := parseFileFuncs("weak_ptr.go")
 	if fn := weakFuncs["weakSweepClear"]; fn == nil {
 		t.Fatal("weak_ptr.go missing weakSweepClear")
@@ -546,7 +547,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		if fn == nil {
 			t.Fatalf("gc_sweep.go missing %s", sweepFnName)
 		}
-		finPos, mprofPos := token.NoPos, token.NoPos
+		finPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if ce, ok := n.(*ast.CallExpr); ok {
 				switch callName(ce.Fun) {
@@ -554,12 +555,14 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 					finPos = ce.Pos()
 				case "gcMProfSweep":
 					mprofPos = ce.Pos()
+				case "gcSweepAll":
+					sweepPos = ce.Pos()
 				}
 			}
 			return true
 		})
-		if finPos == token.NoPos || mprofPos == token.NoPos || mprofPos <= finPos {
-			t.Errorf("gc_sweep.go:%s must call gcMProfSweep after gcProcessFinalizers (fin=%v mprof=%v)", sweepFnName, finPos, mprofPos)
+		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
+			t.Errorf("gc_sweep.go:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", sweepFnName, finPos, mprofPos, sweepPos)
 		}
 	}
 }

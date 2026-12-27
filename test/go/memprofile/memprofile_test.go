@@ -120,6 +120,9 @@ func allocResurrectedBox(id int) {
 }
 
 func TestRuntimeMemProfileFinalizerResurrection(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("symbolized MemProfile stack frames require darwin or linux")
+	}
 	oldRate := runtime.MemProfileRate
 	runtime.MemProfileRate = 1
 	defer func() {
@@ -191,11 +194,26 @@ var (
 )
 
 //go:noinline
+func allocSampled17k() {
+	sampleSink17k = new([17 * 1024]byte)
+}
+
+//go:noinline
+func allocSampled18k() {
+	sampleSink18k = new([18 * 1024]byte)
+}
+
+//go:noinline
+func allocSampled256() {
+	sampleSink256 = new([256]byte)
+}
+
+//go:noinline
 func allocSampledSizes(n int) {
 	for i := 0; i < n; i++ {
-		sampleSink17k = new([17 * 1024]byte)
-		sampleSink18k = new([18 * 1024]byte)
-		sampleSink256 = new([256]byte)
+		allocSampled17k()
+		allocSampled18k()
+		allocSampled256()
 		runtime.Gosched()
 	}
 }
@@ -210,6 +228,9 @@ func scaleSample(count, size, rate int64) (int64, int64) {
 }
 
 func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("symbolized MemProfile stack frames require darwin or linux")
+	}
 	oldRate := runtime.MemProfileRate
 	defer func() {
 		runtime.MemProfileRate = oldRate
@@ -252,9 +273,18 @@ func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
 
 	// 2. Poisson sampling at MemProfileRate=16 KiB over interleaved 17 KiB,
 	// 18 KiB, and 256 B allocations must unsample accurately without coarse
-	// size-class inflation or log2 quantization bias.
+	// size-class inflation or log2 quantization bias. Key buckets by distinct
+	// helper function names rather than relying on consecutive source lines.
+	sites := []struct {
+		fn   string
+		size int64
+	}{
+		{"allocSampled17k", 17 * 1024},
+		{"allocSampled18k", 18 * 1024},
+		{"allocSampled256", 256},
+	}
 	type stat struct{ obj, bytes int64 }
-	readSampledLines := func() map[int]stat {
+	readSampledSites := func() map[string]stat {
 		runtime.GC()
 		runtime.GC()
 		var recs []runtime.MemProfileRecord
@@ -266,17 +296,21 @@ func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
 			}
 			recs = make([]runtime.MemProfileRecord, n+32)
 		}
-		out := map[int]stat{}
+		out := map[string]stat{}
 		for _, r := range recs {
 			frames := runtime.CallersFrames(r.Stack())
-			for {
+			matched := false
+			for !matched {
 				fr, more := frames.Next()
-				if strings.Contains(fr.Function, "allocSampledSizes") {
-					s := out[fr.Line]
-					s.obj += r.AllocObjects
-					s.bytes += r.AllocBytes
-					out[fr.Line] = s
-					break
+				for _, site := range sites {
+					if strings.Contains(fr.Function, site.fn) {
+						s := out[site.fn]
+						s.obj += r.AllocObjects
+						s.bytes += r.AllocBytes
+						out[site.fn] = s
+						matched = true
+						break
+					}
 				}
 				if !more {
 					break
@@ -287,30 +321,23 @@ func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
 	}
 	const iters = 30000
 	runtime.MemProfileRate = 16 * 1024
-	before := readSampledLines()
+	before := readSampledSites()
 	allocSampledSizes(iters)
-	after := readSampledLines()
-	if len(after) < 3 {
-		t.Fatalf("expected 3 sampled allocation lines in allocSampledSizes, got %d: %#v", len(after), after)
+	after := readSampledSites()
+	if len(after) != len(sites) {
+		t.Fatalf("expected %d sampled allocation sites, got %d: %#v", len(sites), len(after), after)
 	}
-	var minLine int
-	for ln := range after {
-		if minLine == 0 || ln < minLine {
-			minLine = ln
-		}
-	}
-	wantSizes := []int64{17 * 1024, 18 * 1024, 256}
-	for i, w := range wantSizes {
-		a := after[minLine+i]
-		b := before[minLine+i]
+	for _, site := range sites {
+		a := after[site.fn]
+		b := before[site.fn]
 		uObj, uBytes := scaleSample(a.obj-b.obj, a.bytes-b.bytes, int64(runtime.MemProfileRate))
 		loObj, hiObj := int64(iters*80/100), int64(iters*120/100)
-		loBytes, hiBytes := int64(iters)*w*80/100, int64(iters)*w*120/100
+		loBytes, hiBytes := int64(iters)*site.size*80/100, int64(iters)*site.size*120/100
 		if uObj < loObj || uObj > hiObj {
-			t.Fatalf("size=%d unsampled objects=%d outside [%d, %d]", w, uObj, loObj, hiObj)
+			t.Fatalf("%s (size=%d) unsampled objects=%d outside [%d, %d]", site.fn, site.size, uObj, loObj, hiObj)
 		}
 		if uBytes < loBytes || uBytes > hiBytes {
-			t.Fatalf("size=%d unsampled bytes=%d outside [%d, %d]", w, uBytes, loBytes, hiBytes)
+			t.Fatalf("%s (size=%d) unsampled bytes=%d outside [%d, %d]", site.fn, site.size, uBytes, loBytes, hiBytes)
 		}
 	}
 }

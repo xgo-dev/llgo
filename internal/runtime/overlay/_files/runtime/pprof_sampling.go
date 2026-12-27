@@ -94,8 +94,10 @@ func gcMProfDirect() bool {
 }
 
 // gcMProfSize returns the profiled object size in bytes for an allocation of
-// reqSize bytes backed by an allocSize-byte slot/span. Both gcMProfCharge and
-// gcMProfSample use this identical size so pprof unsampling is unbiased.
+// reqSize bytes backed by an allocSize-byte slot/span. Direct and large paths
+// pass this identical size to both gcMProfCharge and gcMProfSample; lump-TLAB
+// refills scale charge/rollback bytes for bin 1 via gcMProfTLABScale so 8-byte
+// noscan slots match their 16-byte tiny profile unit.
 //
 //go:nosplit
 func gcMProfSize(reqSize, allocSize uintptr, noscan bool) uintptr {
