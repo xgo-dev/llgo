@@ -200,6 +200,8 @@ func (t Type) format(depth int) string {
 		return "[]" + t.Elem().format(depth+1)
 	case TypeArray:
 		return fmt.Sprintf("[%d]%s", r.arrayLen, t.Elem().format(depth+1))
+	case TypeVector:
+		return fmt.Sprintf("vec[%d]%s", r.arrayLen, t.Elem().format(depth+1))
 	case TypeMap:
 		return fmt.Sprintf("map[%s]%s", t.Key().format(depth+1), t.Elem().format(depth+1))
 	case TypeChan:
@@ -374,6 +376,30 @@ func (p *Package) AddArrayType(elem TypeID, length int64) TypeID {
 	return id
 }
 
+// AddVectorType appends a fixed-width SIMD vector type to p.
+func (p *Package) AddVectorType(elem TypeID, length int64, minAlign int64) TypeID {
+	p.requireMutable()
+	if length <= 0 {
+		panic("goir: AddVectorType length must be positive")
+	}
+	p.validateDataTypeID(elem, false, "AddVectorType elem")
+	et := &p.types[elem]
+	align := max(et.align, minAlign, 1)
+	if et.size <= 0 || length > math.MaxInt64/et.size {
+		panic("goir: vector layout size invalid or overflow")
+	}
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:       id,
+		kind:     TypeVector,
+		size:     et.size * length,
+		align:    align,
+		arrayLen: length,
+		elemID:   elem,
+	})
+	return id
+}
+
 // DeclareNamedType reserves an incomplete named TypeID for recursive types
 // completed via CompleteFuncType / CompleteStructType / CompleteHostStructType / CompleteInterfaceType.
 func (p *Package) DeclareNamedType(name string) TypeID {
@@ -502,6 +528,29 @@ func (p *Package) CompleteArrayType(id TypeID, elem TypeID, length int64) {
 		align:    align,
 		arrayLen: length,
 		hasPtrs:  length > 0 && et.hasPtrs,
+		elemID:   elem,
+	}
+}
+
+// CompleteVectorType completes a forward-declared named SIMD vector type.
+func (p *Package) CompleteVectorType(id TypeID, elem TypeID, length int64, minAlign int64) {
+	name := p.requireIncompleteNamed(id)
+	if length <= 0 {
+		panic("goir: CompleteVectorType length must be positive")
+	}
+	p.validateDataTypeID(elem, false, "CompleteVectorType elem")
+	et := &p.types[elem]
+	align := max(et.align, minAlign, 1)
+	if et.size <= 0 || length > math.MaxInt64/et.size {
+		panic("goir: vector layout size invalid or overflow")
+	}
+	p.types[id] = typeRecord{
+		id:       id,
+		kind:     TypeVector,
+		name:     name,
+		size:     et.size * length,
+		align:    align,
+		arrayLen: length,
 		elemID:   elem,
 	}
 }

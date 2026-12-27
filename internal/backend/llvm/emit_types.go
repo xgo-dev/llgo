@@ -279,16 +279,21 @@ func isEmbeddedNoBuiltinsSym(sym string) bool {
 }
 
 func mergeTargetFeatures(base, extra string) string {
-	base = strings.TrimSpace(base)
-	extra = strings.TrimSpace(extra)
-	switch {
-	case base == "":
-		return extra
-	case extra == "":
-		return base
-	default:
-		return base + "," + extra
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		for _, tok := range strings.Split(s, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" || seen[tok] {
+				continue
+			}
+			seen[tok] = true
+			out = append(out, tok)
+		}
 	}
+	add(base)
+	add(extra)
+	return strings.Join(out, ",")
 }
 func llvmDefLinkage(l lir.Linkage) (string, error) {
 	switch l {

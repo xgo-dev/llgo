@@ -3,6 +3,7 @@ package lir
 import (
 	"math"
 	stdpath "path"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -214,6 +215,79 @@ func (c *CGU) AddFunc(spec FuncSpec) *Func {
 func (c *CGU) NewDetachedFunc(spec FuncSpec) *Func {
 	c.requireMutable()
 	return &Func{Spec: spec, cgu: c}
+}
+
+// ReplaceFunc replaces c.Funcs[idx] with fn on a mutable CGU.
+func (c *CGU) ReplaceFunc(idx int, fn *Func) {
+	c.requireMutable()
+	if idx < 0 || idx >= len(c.Funcs) {
+		panic("lir: ReplaceFunc index out of range")
+	}
+	if fn == nil || fn.cgu != c {
+		panic("lir: ReplaceFunc requires non-nil Func bound to this CGU")
+	}
+	c.Funcs[idx] = fn
+}
+
+// CloneMutable returns an unfrozen deep copy of c (including types, globals,
+// functions, source files, and optional DWARF debug metadata) suitable for
+// post-lowering LIR passes such as pure-Go Function Multi-Versioning.
+func (c *CGU) CloneMutable() *CGU {
+	dst := NewCGU(c.ID, c.AddrSize)
+	tr := &typeRemapper{
+		src: c,
+		dst: dst,
+		m:   make(map[TypeID]TypeID, len(c.types)),
+	}
+	for i := range c.types {
+		tr.remap(TypeID(i))
+	}
+	if len(c.Globals) > 0 {
+		dst.Globals = make([]Global, len(c.Globals))
+		for i, g := range c.Globals {
+			g.TypeID = tr.remap(g.TypeID)
+			g.Data = slices.Clone(g.Data)
+			g.Relocs = slices.Clone(g.Relocs)
+			dst.Globals[i] = g
+		}
+	}
+	if len(c.Funcs) > 0 {
+		dst.Funcs = make([]*Func, 0, len(c.Funcs))
+		for _, fn := range c.Funcs {
+			spec := remapFuncSpec(fn.Spec, tr)
+			cloneFuncBody(dst, fn, spec, tr)
+		}
+	}
+	if len(c.SrcFiles) > 0 {
+		dst.SrcFiles = slices.Clone(c.SrcFiles)
+	}
+	if len(c.DebugTypes) > 0 {
+		dst.DebugTypes = make([]DebugType, len(c.DebugTypes))
+		for i, dt := range c.DebugTypes {
+			dt.Fields = slices.Clone(dt.Fields)
+			dst.DebugTypes[i] = dt
+		}
+	}
+	if c.Debug != nil {
+		d := *c.Debug
+		d.Files = slices.Clone(c.Debug.Files)
+		d.Types = make([]DebugType, len(c.Debug.Types))
+		for i, dt := range c.Debug.Types {
+			dt.Fields = slices.Clone(dt.Fields)
+			d.Types[i] = dt
+		}
+		d.Subprograms = make([]DebugSubprogram, len(c.Debug.Subprograms))
+		for i, sp := range c.Debug.Subprograms {
+			sp.Vars = slices.Clone(sp.Vars)
+			for vi := range sp.Vars {
+				sp.Vars[vi].TypeID = tr.remap(sp.Vars[vi].TypeID)
+			}
+			sp.InlSites = slices.Clone(sp.InlSites)
+			d.Subprograms[i] = sp
+		}
+		dst.Debug = &d
+	}
+	return dst
 }
 
 func (c *CGU) Type(id TypeID) PhysType {

@@ -123,6 +123,9 @@ func (m *TypeMapper) canMapRec(want Type, visiting map[TypeID]bool) bool {
 	if _, ok := m.Lookup(want); ok {
 		return true
 	}
+	if want.Kind() == TypeVector && (want.Name() == "" || isExportedTypeName(want.Name())) {
+		return want.IsComplete() && m.canMapRec(want.Elem(), visiting)
+	}
 	if want.Kind() == TypeStruct && (want.Name() == "" || isExportedTypeName(want.Name())) {
 		if !want.IsComplete() || visiting[want.ID()] {
 			return false
@@ -241,7 +244,7 @@ func (m *TypeMapper) copyTypePkgNamesRec(src *Package, t Type, seen map[TypeID]b
 	}
 
 	switch t.Kind() {
-	case TypePointer, TypeSlice, TypeArray, TypeChan:
+	case TypePointer, TypeSlice, TypeArray, TypeChan, TypeVector:
 		m.copyTypePkgNamesRec(src, t.Elem(), seen)
 	case TypeMap:
 		m.copyTypePkgNamesRec(src, t.Key(), seen)
@@ -287,6 +290,21 @@ func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID
 		return id, nil
 	}
 	if id, ok := m.Lookup(want); ok {
+		return cache(id)
+	}
+	if want.Kind() == TypeVector && want.IsComplete() && (want.Name() == "" || isExportedTypeName(want.Name())) {
+		elemID, err := m.mapTypeRec(want.Elem(), true, memo, visiting)
+		if err != nil {
+			return 0, err
+		}
+		var id TypeID
+		if want.Name() != "" {
+			id = m.pkg.DeclareNamedType(want.Name())
+			m.pkg.CompleteVectorType(id, elemID, want.ArrayLen(), want.Align())
+		} else {
+			id = m.pkg.AddVectorType(elemID, want.ArrayLen(), want.Align())
+		}
+		m.Sync()
 		return cache(id)
 	}
 	if want.Kind() == TypeStruct && want.IsComplete() && (want.Name() == "" || isExportedTypeName(want.Name())) && !visiting[want.ID()] {

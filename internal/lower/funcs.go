@@ -338,6 +338,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	fnIdx := len(pl.cgu.Funcs) - 1
 
 	if fn.IsDecl() {
+		pl.synthesizeArchSIMDDecl(lirFn, fn, lsig)
 		return fnIdx, nil, nil
 	}
 	lirFn.Reserve(fn.NumBlocks(), fn.NumValues()*2+8, fn.NumValues()*3+16)

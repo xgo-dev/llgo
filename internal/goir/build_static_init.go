@@ -440,6 +440,12 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 	}
 	b := e.b
 	switch t.Kind() {
+	case TypeVector:
+		if len(cl.Elts) == 0 && t.Size() > 0 {
+			return make([]byte, t.Size()), nil, true
+		}
+		return nil, nil, false
+
 	case TypeArray:
 		arrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Array)
 		if !ok {

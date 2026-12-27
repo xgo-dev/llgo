@@ -232,6 +232,10 @@ const (
 	HWSMulOverflow
 	HWUMulOverflow
 	HWUMulFull
+	HWSAddSat
+	HWUAddSat
+	HWSSubSat
+	HWUSubSat
 )
 
 // SIMDOp encodes fixed-vector operations carried in OpSIMD.AuxInt.
@@ -254,6 +258,26 @@ const (
 	SIMDExtract
 	SIMDInsert
 	SIMDSplat
+	SIMDShuffle          // shufflevector <M x T> a, <M x T> b, <N x i32> mask (AuxSym: comma-separated indices or "poison")
+	SIMDConstIntVec      // Constant integer vector <N x iW> (AuxSym: comma-separated int64 values)
+	SIMDMaskToBits       // Sign-bit mask <N x iW> -> scalar integer bitmask (i8/i16/i32/i64)
+	SIMDMaskFromBits     // Scalar integer bitmask -> canonical 0/-1 mask vector <N x iW>
+	SIMDMaskedLoad       // llvm.masked.load (ptr, <N x i1> mask, <N x T> passthru); align in Flags
+	SIMDMaskedStore      // llvm.masked.store (<N x T> val, ptr, <N x i1> mask); align in Flags
+	SIMDMaskedExpandLoad // llvm.masked.expandload (ptr, <N x i1> mask, <N x T> passthru)
+	SIMDCompress         // llvm.experimental.vector.compress (<N x T> val, <N x i1> mask, <N x T> passthru)
+	SIMDReduceAdd        // llvm.vector.reduce.add
+	SIMDReduceSMin       // llvm.vector.reduce.smin
+	SIMDReduceSMax       // llvm.vector.reduce.smax
+	SIMDReduceUMin       // llvm.vector.reduce.umin
+	SIMDReduceUMax       // llvm.vector.reduce.umax
+	SIMDReduceFMin       // llvm.vector.reduce.fminimum
+	SIMDReduceFMax       // llvm.vector.reduce.fmaximum
+	SIMDReduceOr         // llvm.vector.reduce.or
+	SIMDReduceAnd        // llvm.vector.reduce.and
+	SIMDClmul            // Portable 64x64->128 carryless multiply per 128-bit lane (x, y, selector i8)
+	SIMDExtractSubvec    // llvm.vector.extract (srcVec, const i64 index)
+	SIMDInsertSubvec     // llvm.vector.insert (dstVec, subVec, const i64 index)
 )
 
 // EncodeInlineAsm encodes an assembly template and LLVM constraint string into

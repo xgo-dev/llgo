@@ -455,6 +455,10 @@ func (tl *typeLowerer) completeNamed(id TypeID, named *gotypes.Named) {
 		params, results, variadic := tl.lowerSigParts(u, cc, false, cVariadic)
 		tl.b.pkg.CompleteFuncType(id, params, results, cc, variadic)
 	case *gotypes.Struct:
+		if elemKind, length, ok := archsimdVectorShape(named); ok {
+			tl.b.pkg.CompleteVectorType(id, tl.basic(elemKind), length, max(layout.Align, 1))
+			return
+		}
 		fields := tl.lowerStructFields(u, layout)
 		if layout.HostLayout {
 			tl.b.pkg.CompleteHostStructType(id, layout.Size, max(layout.Align, 1), fields)

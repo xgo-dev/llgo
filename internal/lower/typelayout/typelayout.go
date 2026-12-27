@@ -86,6 +86,7 @@ type Mapper struct {
 	memCache           map[goir.TypeID]lir.TypeID
 	ssaCache           map[goir.TypeID]lir.TypeID
 	arrayCache         map[arrayKey]lir.TypeID
+	vecCache           map[arrayKey]lir.TypeID
 	structCache        map[string]lir.TypeID
 	structPhysFieldIdx map[goir.TypeID][]int
 }
@@ -109,6 +110,7 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		arrayCache:         make(map[arrayKey]lir.TypeID),
+		vecCache:           make(map[arrayKey]lir.TypeID),
 		structCache:        make(map[string]lir.TypeID),
 		structPhysFieldIdx: make(map[goir.TypeID][]int),
 	}
@@ -153,6 +155,24 @@ func (m *Mapper) InternArrayType(elem lir.TypeID, n int64) lir.TypeID {
 	}
 	id := m.CGU.AddArrayType(elem, n)
 	m.arrayCache[key] = id
+	return id
+}
+
+// InternVecType returns a deduplicated <n x elem> physical LIR vector type.
+func (m *Mapper) InternVecType(elem lir.TypeID, n int64) lir.TypeID {
+	key := arrayKey{elem: elem, n: n}
+	if id, ok := m.vecCache[key]; ok {
+		return id
+	}
+	for i := range m.CGU.NumTypes() {
+		t := m.CGU.Type(lir.TypeID(i))
+		if t.Kind() == lir.PhysVec && t.Elem().ID() == elem && t.ArrayLen() == n {
+			m.vecCache[key] = t.ID()
+			return t.ID()
+		}
+	}
+	id := m.CGU.AddVecType(elem, n)
+	m.vecCache[key] = id
 	return id
 }
 
@@ -277,7 +297,7 @@ func (m *Mapper) LowerMemType(tid goir.TypeID) (lir.TypeID, error) {
 	case goir.TypeVector:
 		var elem lir.TypeID
 		if elem, err = m.LowerSSAType(t.Elem().ID()); err == nil {
-			phys = m.CGU.AddVecType(elem, t.ArrayLen())
+			phys = m.InternVecType(elem, t.ArrayLen())
 		}
 	case goir.TypeStruct:
 		phys, err = m.lowerStructMemType(t)

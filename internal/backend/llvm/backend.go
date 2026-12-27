@@ -19,12 +19,13 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 )
 
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v7"
+	emitterRevision = "llvm22-textual-ir-v8"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -450,6 +451,10 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	}
 
 	rt, err := resolveTarget(opts.Target, fc.AddrSize())
+	if err != nil {
+		return nil, err
+	}
+	cgu, err = llvmfmv.Run(cgu, opts.Target)
 	if err != nil {
 		return nil, err
 	}

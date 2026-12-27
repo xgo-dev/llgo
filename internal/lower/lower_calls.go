@@ -330,6 +330,10 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.curBlk = e.CurBlk
 		return nil
 	}
+	if se := fl.simdEmitter(v); se.TryLowerCall(v, sym) {
+		fl.curBlk = se.CurBlk
+		return nil
+	}
 	if fl.tryLowerRuntimeCEnvCall(v, sym) {
 		return nil
 	}
