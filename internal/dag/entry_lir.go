@@ -53,6 +53,26 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 
+	isEmbedded := spec != nil && spec.IsBareMetal()
+	if !isEmbedded {
+		cgu.Globals = append(cgu.Globals,
+			lir.Global{
+				Sym:     "__llgo_argc",
+				TypeID:  tyI32,
+				Linkage: lir.LinkExternal,
+				Vis:     lir.VisDefault,
+				Align:   4,
+			},
+			lir.Global{
+				Sym:     "__llgo_argv",
+				TypeID:  tyPtr,
+				Linkage: lir.LinkExternal,
+				Vis:     lir.VisDefault,
+				Align:   int32(addrSize),
+			},
+		)
+	}
+
 	declared := make(map[string]bool, len(initSyms)+2)
 	declareVoidGoFunc := func(sym string) {
 		if sym == "" || declared[sym] {
@@ -66,7 +86,6 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			Vis:     lir.VisDefault,
 		})
 	}
-	isEmbedded := spec != nil && spec.IsBareMetal()
 	if initArgsEnvSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		declared[initArgsEnvSym] = true
 		cgu.AddFunc(lir.FuncSpec{
@@ -135,11 +154,17 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		Attr:    mainAttr,
 	})
 	blk := mainFn.NewBlock()
-	if initArgsEnvSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
+	if !isEmbedded {
 		pArgc := blk.AddValue(lir.OpParam, tyI32, 0, "")
 		pArgv := blk.AddValue(lir.OpParam, tyPtr, 1, "")
-		pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
-		blk.AddValue(lir.OpCall, tyVoid, 0, initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
+		argcAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argc")
+		blk.AddValue(lir.OpStore, tyVoid, 4, "", argcAddr.ID, pArgc.ID)
+		argvAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argv")
+		blk.AddValue(lir.OpStore, tyVoid, addrSize, "", argvAddr.ID, pArgv.ID)
+		if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
+			pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
+			blk.AddValue(lir.OpCall, tyVoid, 0, initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
+		}
 	}
 	for _, sym := range initSyms {
 		if sym != "" {

@@ -100,6 +100,15 @@ func (fl *funcLowerer) lowerExprAs(e ast.Expr, dstType gotypes.Type) int {
 	if isUntypedNil(srcT) {
 		return fl.emitConstNil(fl.b.types.lower(dstType))
 	}
+	if iface, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Interface); ok && iface.NumMethods() == 0 {
+		if fn, id := fl.directFuncExpr(e); fn != nil {
+			sym, sig := fl.resolveFuncRef(id, fn)
+			if nativeTID, _, ok := fl.b.ensureForeignNativeDecl(fn, sym, sig); ok {
+				val := fl.emitFuncAddr(fn, sym, sig, nativeTID, e.Pos())
+				return fl.emitAssignConvert(val, fl.exprConcreteType(e), dstType, e.Pos())
+			}
+		}
+	}
 	val := fl.lowerExpr(e)
 	return fl.emitAssignConvert(val, fl.exprConcreteType(e), dstType, e.Pos())
 }
@@ -301,6 +310,7 @@ func (fl *funcLowerer) lowerIdentAt(id *ast.Ident, exprPos token.Pos) int {
 		return fl.emitLoad(tid, ptr, id.Pos())
 	case *gotypes.Func:
 		sym, sig := fl.resolveFuncRef(id, o)
+		fl.b.ensureForeignNativeDecl(o, sym, sig)
 		sigTID := fl.b.types.lower(sig)
 		return fl.emitFuncAddr(o, sym, sig, sigTID, id.Pos())
 	default:

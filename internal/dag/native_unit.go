@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -49,6 +50,133 @@ func isClangNativeSource(path string) bool {
 	default:
 		return false
 	}
+}
+
+func isClangCXXSource(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".cc", ".cpp", ".cxx", ".mm":
+		return true
+	default:
+		return false
+	}
+}
+
+func isClangXXBinary(path string) bool {
+	return strings.Contains(strings.ToLower(filepath.Base(path)), "++")
+}
+
+func resolveClangXXFromConfig(configuredClang, resolvedClang string, native *toolchain.NativeToolchain) string {
+	findSibling := func(base string) string {
+		dir := dirWithAnySep(base)
+		if dir == "" {
+			return ""
+		}
+		names := []string{"clang++"}
+		if runtime.GOOS == "windows" || strings.HasSuffix(strings.ToLower(base), ".exe") {
+			names = []string{"clang++.exe", "clang++"}
+		}
+		for _, name := range names {
+			cand := filepath.Join(dir, name)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+		}
+		return ""
+	}
+	if configuredClang != "" {
+		if sib := findSibling(resolvedClang); sib != "" {
+			return sib
+		}
+	}
+	if native != nil && native.ClangXX != "" {
+		return native.ClangXX
+	}
+	if sib := findSibling(resolvedClang); sib != "" {
+		return sib
+	}
+	if env := strings.TrimSpace(os.Getenv("LLGO_CLANGXX")); env != "" {
+		if p, err := exec.LookPath(env); err == nil {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("clang++"); err == nil {
+		return p
+	}
+	return resolvedClang
+}
+
+func nativeUnitCgoFlags(cm *cgoPkgMeta, isCXX bool, cxxFlags []string) (cppFlags, langFlags []string) {
+	if cm == nil {
+		return nil, nil
+	}
+	if isCXX {
+		return cm.cppFlags, cxxFlags
+	}
+	return cm.cppFlags, cm.cFlags
+}
+
+func computeNativeUnitCacheKey(
+	compilerPath string,
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	pkgPath string,
+	pkgDir string,
+	srcBase string,
+	srcData []byte,
+	hdrDigest [32]byte,
+	cm *cgoPkgMeta,
+	cxxFlags []string,
+	isCXX bool,
+	debugInfo bool,
+	trimPath bool,
+) [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-native-unit-v5")
+	writeLenStr(h, compilerPath)
+	h.Write([]byte{boolByte(isCXX), boolByte(debugInfo), boolByte(trimPath)})
+	if trimPath {
+		writeLenStr(h, pkgPath)
+	}
+	if native != nil {
+		fp := native.Fingerprint()
+		h.Write(fp[:])
+	}
+	if spec != nil {
+		writeLenStr(h, spec.Triple)
+		writeLenStr(h, spec.GOOS)
+		writeLenStr(h, spec.GOARCH)
+		writeLenStr(h, spec.CPU)
+		writeLenStr(h, spec.Features)
+		writeLenStr(h, spec.TargetABI)
+		for _, f := range spec.CFlags {
+			writeLenStr(h, f)
+		}
+	}
+	writeLenStr(h, pkgDir)
+	writeLenStr(h, srcBase)
+	srcSum := sha256.Sum256(srcData)
+	h.Write(srcSum[:])
+	h.Write(hdrDigest[:])
+	if cm != nil {
+		cppFlags, langFlags := nativeUnitCgoFlags(cm, isCXX, cxxFlags)
+		writeLenStr(h, "cpp")
+		for _, f := range cppFlags {
+			writeLenStr(h, f)
+		}
+		if isCXX {
+			writeLenStr(h, "cxx")
+		} else {
+			writeLenStr(h, "c")
+		}
+		for _, f := range langFlags {
+			writeLenStr(h, f)
+		}
+		hSum := sha256.Sum256(cm.exportHeader)
+		h.Write(hSum[:])
+	}
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
 }
 
 func isClangHeaderFile(path string) bool {
@@ -96,6 +224,20 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
+	var cxxFlags []string
+	if cm != nil {
+		cxxFlags = cm.cxxFlags
+		if len(cxxFlags) == 0 && cm.cgoHash != ([32]byte{}) {
+			cxxFlags = loadCachedCgoCXXFlags(diskCache, cm.cgoHash)
+		}
+	}
+	var clangXXPath string
+	for _, p := range srcs {
+		if isClangCXXSource(p) {
+			clangXXPath = resolveClangXXFromConfig(d.clangPath, clangPath, native)
+			break
+		}
+	}
 
 	// Digest sibling header files once (honoring node.SourceOverlay and overlay
 	// via readSourceBytes) and track overlay-supplied headers so they are
@@ -127,45 +269,15 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 		if err != nil {
 			return nil, fmt.Errorf("dag: read native source %s: %w", srcPath, err)
 		}
-		h := sha256.New()
-		writeLenStr(h, "llgo-native-unit-v4")
-		writeLenStr(h, clangPath)
-		h.Write([]byte{boolByte(debugInfo), boolByte(trimPath)})
-		if trimPath {
-			writeLenStr(h, node.PkgPath)
+		isCXX := isClangCXXSource(srcPath)
+		compilerPath := clangPath
+		if isCXX {
+			compilerPath = clangXXPath
 		}
-		if native != nil {
-			fp := native.Fingerprint()
-			h.Write(fp[:])
-		}
-		if spec != nil {
-			writeLenStr(h, spec.Triple)
-			writeLenStr(h, spec.GOOS)
-			writeLenStr(h, spec.GOARCH)
-			writeLenStr(h, spec.CPU)
-			writeLenStr(h, spec.Features)
-			writeLenStr(h, spec.TargetABI)
-			for _, f := range spec.CFlags {
-				writeLenStr(h, f)
-			}
-		}
-		writeLenStr(h, node.Dir)
-		writeLenStr(h, filepath.Base(srcPath))
-		srcSum := sha256.Sum256(srcData)
-		h.Write(srcSum[:])
-		h.Write(hdrDigest[:])
-		if cm != nil {
-			for _, f := range cm.cppFlags {
-				writeLenStr(h, f)
-			}
-			for _, f := range cm.cFlags {
-				writeLenStr(h, f)
-			}
-			hSum := sha256.Sum256(cm.exportHeader)
-			h.Write(hSum[:])
-		}
-		var key [32]byte
-		h.Sum(key[:0])
+		key := computeNativeUnitCacheKey(
+			compilerPath, spec, native, node.PkgPath, node.Dir, filepath.Base(srcPath),
+			srcData, hdrDigest, cm, cxxFlags, isCXX, debugInfo, trimPath,
+		)
 
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 			localSrc := filepath.Join(workDir, filepath.Base(srcPath))
@@ -189,10 +301,11 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 						return fmt.Errorf("dag: write _cgo_export.h: %w", err)
 					}
 				}
-				extra = append(extra, cm.cppFlags...)
-				extra = append(extra, cm.cFlags...)
+				cppFlags, langFlags := nativeUnitCgoFlags(cm, isCXX, cxxFlags)
+				extra = append(extra, cppFlags...)
+				extra = append(extra, langFlags...)
 			}
-			return compileNativeUnitToObject(ctx, clangPath, spec, native, localSrc, extra, debugInfo, workDir, out)
+			return compileNativeUnitToObject(ctx, compilerPath, spec, native, localSrc, extra, debugInfo, workDir, out)
 		})
 		if err != nil {
 			return nil, err
@@ -251,7 +364,7 @@ func buildNativeUnitClangArgs(
 
 func compileNativeUnitToObject(
 	ctx context.Context,
-	clangPath string,
+	compilerPath string,
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
 	srcPath string,
@@ -262,16 +375,19 @@ func compileNativeUnitToObject(
 ) error {
 	objPath := filepath.Join(workDir, filepath.Base(srcPath)+".o")
 	args := buildNativeUnitClangArgs(spec, native, srcPath, objPath, extraFlags, debugInfo)
+	if isClangCXXSource(srcPath) && !isClangXXBinary(compilerPath) {
+		args = append([]string{"--driver-mode=g++"}, args...)
+	}
 
-	cmd := exec.CommandContext(ctx, clangPath, args...)
+	cmd := exec.CommandContext(ctx, compilerPath, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return fmt.Errorf("dag: compile native source %s (%s) failed: %w\n%s", filepath.Base(srcPath), clangPath, err, msg)
+			return fmt.Errorf("dag: compile native source %s (%s) failed: %w\n%s", filepath.Base(srcPath), compilerPath, err, msg)
 		}
-		return fmt.Errorf("dag: compile native source %s (%s) failed: %w", filepath.Base(srcPath), clangPath, err)
+		return fmt.Errorf("dag: compile native source %s (%s) failed: %w", filepath.Base(srcPath), compilerPath, err)
 	}
 	f, err := os.Open(objPath)
 	if err != nil {

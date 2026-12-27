@@ -47,6 +47,10 @@ func (fl *funcLowerer) resolveCCallSite(v goir.Value) (isC, isIndirect bool, raw
 		} else {
 			nFixed = v.NumArgs()
 		}
+		if v.AuxInt() > 0 {
+			variadic = true
+			nFixed = int(v.AuxInt() - 1)
+		}
 		return true, false, sym, cc, variadic, nFixed
 
 	case goir.OpCall:
