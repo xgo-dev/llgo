@@ -227,11 +227,54 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 		if assocTarget > 0 {
 			comdatFlag = coffScnLnkComdat
 		}
+		batch := EncodeCompactBatch(group)
+		graph := buildCompactStringGraph(batch, true)
 		var payBuf bytes.Buffer
+		rawOffs := make([]int64, len(graph.RawStrings))
+		for i, s := range graph.RawStrings {
+			rawOffs[i] = int64(payBuf.Len())
+			payBuf.WriteString(s)
+			payBuf.WriteByte(0)
+		}
+		atomOffs := make([]int64, len(graph.Atoms))
+		for ai, a := range graph.Atoms {
+			atomOff := int64(payBuf.Len())
+			atomOffs[ai] = atomOff
+			if a.Tag == 0 {
+				payBuf.WriteString(a.Text)
+				payBuf.WriteByte(0)
+				continue
+			}
+			payBuf.WriteByte(a.Tag)
+			var parOff int64
+			if a.ParentIsAtom {
+				parOff = atomOffs[a.ParentIdx]
+			} else {
+				parOff = rawOffs[a.ParentIdx]
+			}
+			rel := int32(parOff - (atomOff + 1))
+			_ = binary.Write(&payBuf, le, uint32(rel))
+			payBuf.WriteString(a.Text)
+			payBuf.WriteByte(0)
+		}
 		payOffs := make([]uint64, len(group))
-		for i, f := range group {
-			payOffs[i] = uint64(payBuf.Len())
-			payBuf.Write(EncodePayload(f))
+		for i := range group {
+			cp := batch.Payloads[i]
+			payOff := int64(payBuf.Len())
+			payOffs[i] = uint64(payOff)
+			pBytes := slices.Clone(cp.Bytes)
+			tgts := graph.Targets[i]
+			for ri, r := range cp.Relocs {
+				var tgtOff int64
+				if tgts[ri].IsAtom {
+					tgtOff = atomOffs[tgts[ri].Idx]
+				} else {
+					tgtOff = rawOffs[tgts[ri].Idx]
+				}
+				slotOff := payOff + int64(r.Offset)
+				le.PutUint32(pBytes[r.Offset:r.Offset+4], uint32(int32(tgtOff-slotOff)))
+			}
+			payBuf.Write(pBytes)
 		}
 		rdataName := encodeSecName(".rdata")
 		rdataSecNum := int16(len(keptSecs) + 1)
@@ -255,7 +298,7 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 				le.PutUint32(tabData[entOff+4:entOff+8], uint32(payOffs[i]))
 			}
 			le.PutUint32(tabData[entOff+ptrSize*2:entOff+ptrSize*2+4], f.FnSize)
-			le.PutUint32(tabData[entOff+ptrSize*2+4:entOff+ptrSize*2+8], f.Flags)
+			le.PutUint32(tabData[entOff+ptrSize*2+4:entOff+ptrSize*2+8], batch.Payloads[i].Flags)
 
 			_ = binary.Write(&relBuf, le, pe.Reloc{
 				VirtualAddress:   uint32(entOff),

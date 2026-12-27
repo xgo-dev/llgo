@@ -11,7 +11,16 @@ import (
 const (
 	machoAttrLiveSupport        = 0x08000000
 	machoFlagSubsectionsViaSyms = 0x2000
+	machoSecTypeCStringLiterals = 0x2
+	machoNlistExt               = 0x01
+	machoNlistSect              = 0x0e
+	machoNlistPext              = 0x10
+	machoDescWeakDef            = 0x0080
+	machoARM64RelocUnsigned     = 0
+	machoARM64RelocSubtractor   = 1
 	machoARM64RelocAddend       = 10
+	machoX8664RelocUnsigned     = 0
+	machoX8664RelocSubtractor   = 5
 	machoCmdDataInCode          = 0x29
 	machoCmdLinkerOptHint       = 0x2e
 	machoCmdBuildVersion        = 0x32
@@ -27,6 +36,17 @@ const (
 	machoSecTypeGBZerofill      = 0xc
 	machoSecTypeThreadLocalZero = 0x12
 )
+
+func machoSubtractorRelocTypes(cpu macho.Cpu) (subType, unsType uint32, ok bool) {
+	switch cpu {
+	case macho.CpuArm64:
+		return machoARM64RelocSubtractor, machoARM64RelocUnsigned, true
+	case macho.CpuAmd64:
+		return machoX8664RelocSubtractor, machoX8664RelocUnsigned, true
+	default:
+		return 0, 0, false
+	}
+}
 
 func isMachOZerofill(flags uint32) bool {
 	t := flags & 0xff
@@ -219,11 +239,13 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 		strtab = []byte{0}
 	}
 
-	insertAt := symCmd.Nsyms
+	localInsertAt := symCmd.Nsyms
+	extInsertAt := symCmd.Nsyms
 	if hasDysym {
-		insertAt = dysymCmd.Ilocalsym + dysymCmd.Nlocalsym
-		if insertAt > symCmd.Nsyms {
-			insertAt = symCmd.Nsyms
+		localInsertAt = min(dysymCmd.Ilocalsym+dysymCmd.Nlocalsym, symCmd.Nsyms)
+		extInsertAt = min(dysymCmd.Iextdefsym+dysymCmd.Nextdefsym, symCmd.Nsyms)
+		if extInsertAt < localInsertAt {
+			extInsertAt = localInsertAt
 		}
 	}
 
@@ -244,10 +266,49 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 		return 0
 	})
 
-	newSymCount := uint32(2 * len(sortedFuncs))
+	var (
+		batch      CompactBatch
+		graph      *compactStringGraph
+		isWeakFunc []bool
+		nNewLocal  uint32
+		nNewExt    uint32
+		subRelType uint32
+		unsRelType uint32
+	)
+	if len(sortedFuncs) > 0 {
+		var ok bool
+		subRelType, unsRelType, ok = machoSubtractorRelocTypes(hdr.Cpu)
+		if !ok {
+			return nil, fmt.Errorf("objpcln: unsupported Mach-O CPU %v for compact PCLN", hdr.Cpu)
+		}
+		batch = EncodeCompactBatch(sortedFuncs)
+		graph = buildCompactStringGraph(batch, true)
+		isWeakFunc = make([]bool, len(sortedFuncs))
+		seenWeak := make(map[string]bool)
+		var numWeak, numNonWeak uint32
+		for i, f := range sortedFuncs {
+			if int(f.SymIdx) < len(origSyms) {
+				s := origSyms[f.SymIdx]
+				if s.Type&machoNlistExt != 0 && s.Desc&machoDescWeakDef != 0 && f.AsmSym != "" && !seenWeak[f.AsmSym] {
+					isWeakFunc[i] = true
+					seenWeak[f.AsmSym] = true
+					numWeak++
+					continue
+				}
+			}
+			numNonWeak++
+		}
+		nNewLocal = uint32(len(graph.RawStrings)) + 2*numNonWeak
+		nNewExt = uint32(len(graph.Atoms)) + 2*numWeak
+	}
+	newSymCount := nNewLocal + nNewExt
+
 	remapSym := func(idx uint32) uint32 {
-		if idx >= insertAt {
+		if idx >= extInsertAt {
 			return idx + newSymCount
+		}
+		if idx >= localInsertAt {
+			return idx + nNewLocal
 		}
 		return idx
 	}
@@ -284,58 +345,156 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 	}
 
 	var newLocalSyms []macho.Nlist64
+	var newExtSyms []macho.Nlist64
 	if len(sortedFuncs) > 0 {
-		var payBuf bytes.Buffer
-		payOffs := make([]uint64, len(sortedFuncs))
-		for i, f := range sortedFuncs {
-			payOffs[i] = uint64(payBuf.Len())
-			payBuf.Write(EncodePayload(f))
-		}
-		pclnDataAddr := alignUpU64(nextVM, 8)
-		pclnDataSecIdx := uint8(len(keptSecs) + 1)
-		var dataHdr macho.Section64
-		copy(dataHdr.Name[:], "__llgo_pcln_data")
-		copy(dataHdr.Seg[:], "__TEXT")
-		dataHdr.Addr = pclnDataAddr
-		dataHdr.Size = uint64(payBuf.Len())
-
-		pclnTabAddr := alignUpU64(pclnDataAddr+dataHdr.Size, 8)
-		pclnTabSecIdx := uint8(len(keptSecs) + 2)
-		tabBytes := make([]byte, len(sortedFuncs)*24)
-		tabRelocs := make([]byte, len(sortedFuncs)*2*8)
-		newLocalSyms = make([]macho.Nlist64, 2*len(sortedFuncs))
-
+		newLocalSyms = make([]macho.Nlist64, 0, nNewLocal)
+		newExtSyms = make([]macho.Nlist64, 0, nNewExt)
 		addStr := func(s string) uint32 {
 			idx := uint32(len(strtab))
 			strtab = append(strtab, s...)
 			strtab = append(strtab, 0)
 			return idx
 		}
+		addLocalSym := func(name string, sect uint8, val uint64) uint32 {
+			idx := localInsertAt + uint32(len(newLocalSyms))
+			newLocalSyms = append(newLocalSyms, macho.Nlist64{
+				Name:  addStr(name),
+				Type:  machoNlistSect,
+				Sect:  sect,
+				Value: val,
+			})
+			return idx
+		}
+		addWeakExtSym := func(name string, sect uint8, val uint64) uint32 {
+			idx := extInsertAt + nNewLocal + uint32(len(newExtSyms))
+			newExtSyms = append(newExtSyms, macho.Nlist64{
+				Name:  addStr(name),
+				Type:  machoNlistSect | machoNlistExt | machoNlistPext,
+				Sect:  sect,
+				Desc:  machoDescWeakDef,
+				Value: val,
+			})
+			return idx
+		}
+
+		// 1. Optional __TEXT,__llgo_pcln_str (S_CSTRING_LITERALS) for globally
+		//    linker-merged & dead-strippable raw C-strings (prefixes, roots, short paths).
+		rawSyms := make([]uint32, len(graph.RawStrings))
+		if len(graph.RawStrings) > 0 {
+			var strSecBuf bytes.Buffer
+			strSecAddr := nextVM
+			strSecIdx := uint8(len(keptSecs) + 1)
+			for i, s := range graph.RawStrings {
+				off := uint64(strSecBuf.Len())
+				strSecBuf.WriteString(s)
+				strSecBuf.WriteByte(0)
+				rawSyms[i] = addLocalSym(fmt.Sprintf("l_llgo_pclns_%d", i), strSecIdx, strSecAddr+off)
+			}
+			var strHdr macho.Section64
+			copy(strHdr.Name[:], "__llgo_pcln_str")
+			copy(strHdr.Seg[:], "__TEXT")
+			strHdr.Addr = strSecAddr
+			strHdr.Size = uint64(strSecBuf.Len())
+			strHdr.Flags = machoSecTypeCStringLiterals
+			keptSecs = append(keptSecs, strHdr)
+			keptData = append(keptData, strSecBuf.Bytes())
+			keptRelocs = append(keptRelocs, nil)
+			nextVM = strSecAddr + strHdr.Size
+		}
+
+		// 2. __TEXT,__llgo_pcln_data (S_REGULAR, 1-byte aligned): weak coalesced
+		//    compound string atoms followed by per-function compact payloads.
+		pclnDataAddr := nextVM
+		pclnDataSecIdx := uint8(len(keptSecs) + 1)
+		var payBuf bytes.Buffer
+		var dataRelocs bytes.Buffer
+		emitSubReloc := func(rAddr uint64, srcSym, tgtSym uint32) {
+			_ = binary.Write(&dataRelocs, le, uint32(rAddr))
+			_ = binary.Write(&dataRelocs, le, (srcSym&0x00ffffff)|(2<<25)|(1<<27)|(subRelType<<28))
+			_ = binary.Write(&dataRelocs, le, uint32(rAddr))
+			_ = binary.Write(&dataRelocs, le, (tgtSym&0x00ffffff)|(2<<25)|(1<<27)|(unsRelType<<28))
+		}
+
+		atomSyms := make([]uint32, len(graph.Atoms))
+		for ai, a := range graph.Atoms {
+			atomOff := uint64(payBuf.Len())
+			atomSym := addWeakExtSym(pclnHashTag("_$ls$", a.SymKey), pclnDataSecIdx, pclnDataAddr+atomOff)
+			atomSyms[ai] = atomSym
+			if a.Tag == 0 {
+				payBuf.WriteString(a.Text)
+				payBuf.WriteByte(0)
+				continue
+			}
+			payBuf.WriteByte(a.Tag)
+			neg1 := int32(-1)
+			_ = binary.Write(&payBuf, le, uint32(neg1))
+			payBuf.WriteString(a.Text)
+			payBuf.WriteByte(0)
+			var parSym uint32
+			if a.ParentIsAtom {
+				parSym = atomSyms[a.ParentIdx]
+			} else {
+				parSym = rawSyms[a.ParentIdx]
+			}
+			emitSubReloc(atomOff+1, atomSym, parSym)
+		}
+
+		paySyms := make([]uint32, len(sortedFuncs))
+		for i, f := range sortedFuncs {
+			cp := batch.Payloads[i]
+			payOff := uint64(payBuf.Len())
+			var pSym uint32
+			if isWeakFunc[i] {
+				pSym = addWeakExtSym(pclnHashTag("_$lp$", f.AsmSym), pclnDataSecIdx, pclnDataAddr+payOff)
+			} else {
+				pSym = addLocalSym(fmt.Sprintf("l_llgo_pclnp_%d", i), pclnDataSecIdx, pclnDataAddr+payOff)
+			}
+			paySyms[i] = pSym
+			pBytes := slices.Clone(cp.Bytes)
+			tgts := graph.Targets[i]
+			for ri, rel := range cp.Relocs {
+				negOff := int32(-int64(rel.Offset))
+				le.PutUint32(pBytes[rel.Offset:rel.Offset+4], uint32(negOff))
+				var tgtSym uint32
+				if tgts[ri].IsAtom {
+					tgtSym = atomSyms[tgts[ri].Idx]
+				} else {
+					tgtSym = rawSyms[tgts[ri].Idx]
+				}
+				emitSubReloc(payOff+uint64(rel.Offset), pSym, tgtSym)
+			}
+			payBuf.Write(pBytes)
+		}
+
+		var dataHdr macho.Section64
+		copy(dataHdr.Name[:], "__llgo_pcln_data")
+		copy(dataHdr.Seg[:], "__TEXT")
+		dataHdr.Addr = pclnDataAddr
+		dataHdr.Size = uint64(payBuf.Len())
+		dataHdr.Nreloc = uint32(dataRelocs.Len() / 8)
+
+		// 3. __DATA,__llgo_pcln (S_ATTR_LIVE_SUPPORT, 8-byte aligned).
+		pclnTabAddr := alignUpU64(pclnDataAddr+dataHdr.Size, 8)
+		pclnTabSecIdx := uint8(len(keptSecs) + 2)
+		tabBytes := make([]byte, len(sortedFuncs)*24)
+		tabRelocs := make([]byte, len(sortedFuncs)*2*8)
 
 		for i, f := range sortedFuncs {
-			paySymIdx := insertAt + uint32(i)
-			newLocalSyms[i] = macho.Nlist64{
-				Name:  addStr(fmt.Sprintf("l_llgo_pclnp_%d", i)),
-				Type:  0x0e,
-				Sect:  pclnDataSecIdx,
-				Value: pclnDataAddr + payOffs[i],
-			}
-			newLocalSyms[len(sortedFuncs)+i] = macho.Nlist64{
-				Name:  addStr(fmt.Sprintf("l_llgo_pclne_%d", i)),
-				Type:  0x0e,
-				Sect:  pclnTabSecIdx,
-				Value: pclnTabAddr + uint64(i*24),
-			}
 			entOff := i * 24
+			if isWeakFunc[i] {
+				addWeakExtSym(pclnHashTag("_$le$", f.AsmSym), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
+			} else {
+				addLocalSym(fmt.Sprintf("l_llgo_pclne_%d", i), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
+			}
 			le.PutUint32(tabBytes[entOff+16:entOff+20], f.FnSize)
-			le.PutUint32(tabBytes[entOff+20:entOff+24], f.Flags)
+			le.PutUint32(tabBytes[entOff+20:entOff+24], batch.Payloads[i].Flags)
 
 			rBase := i * 16
 			fnSym := remapSym(f.SymIdx)
 			le.PutUint32(tabRelocs[rBase+0:rBase+4], uint32(entOff))
 			le.PutUint32(tabRelocs[rBase+4:rBase+8], (fnSym&0x00ffffff)|(3<<25)|(1<<27))
 			le.PutUint32(tabRelocs[rBase+8:rBase+12], uint32(entOff+8))
-			le.PutUint32(tabRelocs[rBase+12:rBase+16], (paySymIdx&0x00ffffff)|(3<<25)|(1<<27))
+			le.PutUint32(tabRelocs[rBase+12:rBase+16], (paySyms[i]&0x00ffffff)|(3<<25)|(1<<27))
 		}
 
 		var tabHdr macho.Section64
@@ -349,7 +508,7 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 
 		keptSecs = append(keptSecs, dataHdr, tabHdr)
 		keptData = append(keptData, payBuf.Bytes(), tabBytes)
-		keptRelocs = append(keptRelocs, nil, tabRelocs)
+		keptRelocs = append(keptRelocs, dataRelocs.Bytes(), tabRelocs)
 		nextVM = pclnTabAddr + tabHdr.Size
 		hdr.Flags |= machoFlagSubsectionsViaSyms
 	}
@@ -370,8 +529,9 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 				}
 			}
 		}
-		dysymCmd.Nlocalsym += newSymCount
-		dysymCmd.Iextdefsym += newSymCount
+		dysymCmd.Nlocalsym += nNewLocal
+		dysymCmd.Iextdefsym += nNewLocal
+		dysymCmd.Nextdefsym += nNewExt
 		dysymCmd.Iundefsym += newSymCount
 	}
 
@@ -448,11 +608,15 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 	}
 	symCmd.Symoff = uint32(baseOff + body.Len())
 	symCmd.Nsyms = uint32(len(origSyms)) + newSymCount
-	_ = binary.Write(&body, le, origSyms[:insertAt])
+	_ = binary.Write(&body, le, origSyms[:localInsertAt])
 	if len(newLocalSyms) > 0 {
 		_ = binary.Write(&body, le, newLocalSyms)
 	}
-	_ = binary.Write(&body, le, origSyms[insertAt:])
+	_ = binary.Write(&body, le, origSyms[localInsertAt:extInsertAt])
+	if len(newExtSyms) > 0 {
+		_ = binary.Write(&body, le, newExtSyms)
+	}
+	_ = binary.Write(&body, le, origSyms[extInsertAt:])
 
 	if hasDysym && len(indirectSyms) > 0 {
 		if rem := (baseOff + body.Len()) % 4; rem != 0 {

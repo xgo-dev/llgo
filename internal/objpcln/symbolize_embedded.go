@@ -105,7 +105,13 @@ func loadMachOEmbeddedSymbolTable(binPath string, raw []byte) (*SymbolTable, err
 		if !ok {
 			continue
 		}
-		pl, _, perr := DecodePayload(paySlice)
+		var pl *DecodedPayload
+		var perr error
+		if flags&FlagCompact != 0 {
+			pl, perr = DecodeCompactPayload(payAddr, paySlice, flags, readAtVM)
+		} else {
+			pl, _, perr = DecodePayload(paySlice)
+		}
 		if perr != nil {
 			continue
 		}
@@ -362,7 +368,13 @@ func loadELFEmbeddedSymbolTable(binPath string, raw []byte) (*SymbolTable, error
 		if !ok {
 			continue
 		}
-		pl, _, perr := DecodePayload(paySlice)
+		var pl *DecodedPayload
+		var perr error
+		if flags&FlagCompact != 0 {
+			pl, perr = DecodeCompactPayload(payAddr, paySlice, flags, readAtVM)
+		} else {
+			pl, _, perr = DecodePayload(paySlice)
+		}
 		if perr != nil {
 			continue
 		}
@@ -439,7 +451,7 @@ func loadPEEmbeddedSymbolTable(binPath string, raw []byte) (*SymbolTable, error)
 
 	var pclnSec *pe.Section
 	for _, sec := range pf.Sections {
-		if sec.Name == ".llgo_pcln" || strings.HasPrefix(sec.Name, ".llgo_pcln$") {
+		if sec.Name == ".llgo_pcln" || sec.Name == ".llgo_pc" || strings.HasPrefix(sec.Name, ".llgo_pcln$") {
 			pclnSec = sec
 			break
 		}
@@ -513,7 +525,13 @@ func loadPEEmbeddedSymbolTable(binPath string, raw []byte) (*SymbolTable, error)
 		if !ok {
 			continue
 		}
-		pl, _, perr := DecodePayload(paySlice)
+		var pl *DecodedPayload
+		var perr error
+		if flags&FlagCompact != 0 {
+			pl, perr = DecodeCompactPayload(payAddr, paySlice, flags, readAtVM)
+		} else {
+			pl, _, perr = DecodePayload(paySlice)
+		}
 		if perr != nil {
 			continue
 		}
