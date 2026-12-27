@@ -88,13 +88,22 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Check formatting, tests, vet, and cross-builds
+      - name: Check formatting, tests, formal audit, vet, and cross-builds
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+
+          # Keep saved dev caches slim (each commit changes compiler digest).
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
 
           PKGS=()
           while IFS= read -r line; do
@@ -114,36 +123,189 @@ jobs:
             exit 1
           fi
 
+          # Discover all TestFormal* (zero-skip audit) and TestE2E_* packages dynamically.
+          python3 - "$TMP_DIR/expected_formal.txt" "$TMP_DIR/e2e_pkgs.txt" "${PKGS[@]}" <<'PYEOF'
+          import json, os, re, subprocess, sys
+          formal_out, e2e_out, pkgs = sys.argv[1], sys.argv[2], sys.argv[3:]
+          raw = subprocess.check_output(["go", "list", "-json", *pkgs], text=True)
+          dec = json.JSONDecoder()
+          formal_re = re.compile(r"^func (TestFormal\w+)\(", re.M)
+          e2e_re = re.compile(r"^func TestE2E_\w+\(", re.M)
+          formal_list, e2e_pkgs = [], []
+          i = 0
+          while i < len(raw):
+              while i < len(raw) and raw[i].isspace():
+                  i += 1
+              if i >= len(raw):
+                  break
+              pkg, i = dec.raw_decode(raw, i)
+              imp = pkg["ImportPath"]
+              has_e2e = False
+              for fn in (pkg.get("TestGoFiles") or []) + (pkg.get("XTestGoFiles") or []):
+                  with open(os.path.join(pkg["Dir"], fn), encoding="utf-8") as fh:
+                      src = fh.read()
+                  for name in formal_re.findall(src):
+                      formal_list.append(f"{imp}\t{name}")
+                  if e2e_re.search(src):
+                      has_e2e = True
+              if has_e2e and imp != "github.com/xgo-dev/llgo/internal/runtime/overlay":
+                  e2e_pkgs.append(imp)
+          with open(formal_out, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(sorted(set(formal_list))) + "\n")
+          with open(e2e_out, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(sorted(set(e2e_pkgs))) + "\n")
+          PYEOF
+
           RACE_PKGS=()
-          for pkg in "${PKGS[@]}"; do
-            case "$pkg" in
-              github.com/xgo-dev/llgo/internal/dag|github.com/xgo-dev/llgo/internal/runtime/overlay)
-                ;;
-              *)
-                RACE_PKGS+=("$pkg")
-                ;;
-            esac
-          done
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && RACE_PKGS+=("$line")
+          done < <(printf '%s\n' "${PKGS[@]}" | grep -v '^github\.com/xgo-dev/llgo/internal/runtime/overlay$')
 
-          # Run -race across all packages and internal/dag unit/driver/cache tests,
-          # while running heavy full-compiler TestE2E_* and overlay IR audits in
-          # parallel without -race overhead.
-          go test -race -count=1 -timeout 20m "${RACE_PKGS[@]}"
-          go test -race -buildvcs=false -count=1 -parallel 4 -timeout 20m -skip '^TestE2E_' ./internal/dag
-          go test -count=1 -parallel 4 -timeout 20m ./internal/runtime/overlay
-          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m -run '^TestE2E_' ./internal/dag
-          go vet ./...
+          E2E_PKGS=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && E2E_PKGS+=("$line")
+          done < "$TMP_DIR/e2e_pkgs.txt"
 
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          # Pass 1: -race across all packages (excluding overlay IR audits and TestE2E_*).
+          RC_RACE=0
+          go test -json -race -buildvcs=false -count=1 -timeout 20m -skip '^TestE2E_' "${RACE_PKGS[@]}" \
+            > "$TMP_DIR/race.json" 2>&1 || RC_RACE=$?
 
-          GOOS=linux GOARCH=amd64 go build ./...
-          GOOS=linux GOARCH=386 go build ./...
-          GOOS=darwin GOARCH=arm64 go build ./...
-          GOOS=windows GOARCH=amd64 go build ./...
-          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./...
-          GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
-          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+          # Pass 2: heavy overlay IR audits + full-compiler TestE2E_* in parallel without -race.
+          RC_OVERLAY=0
+          RC_E2E=0
+          go test -json -buildvcs=false -count=1 -parallel 4 -timeout 20m ./internal/runtime/overlay \
+            > "$TMP_DIR/overlay.json" 2>&1 &
+          PID_OVERLAY=$!
+          if [[ "${#E2E_PKGS[@]}" -gt 0 ]]; then
+            go test -json -buildvcs=false -count=1 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
+              > "$TMP_DIR/e2e.json" 2>&1 &
+            PID_E2E=$!
+          else
+            : > "$TMP_DIR/e2e.json"
+            PID_E2E=""
+          fi
+          wait "$PID_OVERLAY" || RC_OVERLAY=$?
+          if [[ -n "$PID_E2E" ]]; then
+            wait "$PID_E2E" || RC_E2E=$?
+          fi
+
+          # Print package summaries + failure diagnostics and enforce zero-skip formal verification.
+          python3 - "$TMP_DIR/expected_formal.txt" "$RC_RACE" "$RC_OVERLAY" "$RC_E2E" \
+            "$TMP_DIR/race.json" "$TMP_DIR/overlay.json" "$TMP_DIR/e2e.json" <<'PYEOF'
+          import json, sys
+          expected_path = sys.argv[1]
+          rcs = [int(x) for x in sys.argv[2:5]]
+          log_paths = sys.argv[5:]
+
+          expected_formal = set()
+          with open(expected_path, encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.strip()
+                  if line:
+                      pkg, test = line.split("\t", 1)
+                      expected_formal.add((pkg, test))
+
+          formal_passed = set()
+          formal_skipped = []
+          formal_failed = []
+          any_fail = any(rc != 0 for rc in rcs)
+
+          for path in log_paths:
+              test_out = {}
+              pkg_out = {}
+              build_out = {}
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  for raw in fh:
+                      s = raw.strip()
+                      if not s:
+                          continue
+                      try:
+                          ev = json.loads(s)
+                      except json.JSONDecodeError:
+                          sys.stderr.write(raw)
+                          continue
+                      act = ev.get("Action", "")
+                      pkg = ev.get("Package", "")
+                      test = ev.get("Test", "")
+                      out = ev.get("Output", "")
+                      if act == "build-output":
+                          ip = ev.get("ImportPath", "")
+                          build_out.setdefault(ip, []).append(out)
+                      elif act == "build-fail":
+                          ip = ev.get("ImportPath", "")
+                          any_fail = True
+                          sys.stderr.write(f"FAIL [build] {ip}\n")
+                          sys.stderr.writelines(build_out.get(ip, []))
+                      elif act == "output":
+                          if test:
+                              test_out.setdefault((pkg, test), []).append(out)
+                          elif pkg:
+                              pkg_out.setdefault(pkg, []).append(out)
+                      elif act == "pass":
+                          if test:
+                              if test.startswith("TestFormal"):
+                                  formal_passed.add((pkg, test))
+                          elif pkg:
+                              elapsed = ev.get("Elapsed", 0.0)
+                              print(f"ok  \t{pkg}\t{elapsed:.3f}s")
+                      elif act == "skip":
+                          if test and test.startswith("TestFormal"):
+                              formal_skipped.append((pkg, test))
+                              sys.stderr.writelines(test_out.get((pkg, test), []))
+                      elif act == "fail":
+                          any_fail = True
+                          if test:
+                              if test.startswith("TestFormal"):
+                                  formal_failed.append((pkg, test))
+                              sys.stderr.writelines(test_out.get((pkg, test), []))
+                          elif pkg:
+                              elapsed = ev.get("Elapsed", 0.0)
+                              print(f"FAIL\t{pkg}\t{elapsed:.3f}s")
+                              sys.stderr.writelines(pkg_out.get(pkg, []))
+
+          if not expected_formal:
+              sys.stderr.write("FAIL: formal verification audit discovered zero TestFormal* functions\n")
+              sys.exit(1)
+          missing_formal = sorted(expected_formal - formal_passed)
+          if formal_skipped:
+              sys.stderr.write(f"FAIL: formal verification had skipped tests: {formal_skipped}\n")
+              any_fail = True
+          if formal_failed:
+              sys.stderr.write(f"FAIL: formal verification had failed tests: {formal_failed}\n")
+              any_fail = True
+          if missing_formal and not any_fail:
+              sys.stderr.write(f"FAIL: formal verification missed expected tests: {missing_formal}\n")
+              any_fail = True
+          if any_fail:
+              sys.exit(1)
+          formal_pkgs = {pkg for pkg, _ in expected_formal}
+          print(f"PASS: formal verification audit ({len(expected_formal)} TestFormal* functions across {len(formal_pkgs)} packages, 0 skipped)")
+          PYEOF
+
+          # Run go vet and cross-platform compile checks in 3 parallel groups.
+          (
+            go vet ./... &&
+            GOOS=linux GOARCH=amd64 go build ./... &&
+            GOOS=linux GOARCH=386 go build ./...
+          ) &
+          PID_B1=$!
+          (
+            GOOS=darwin GOARCH=arm64 go build ./... &&
+            GOOS=windows GOARCH=amd64 go build ./...
+          ) &
+          PID_B2=$!
+          (
+            GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./... &&
+            GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro &&
+            GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
+          ) &
+          PID_B3=$!
+          RC_B1=0; RC_B2=0; RC_B3=0
+          wait "$PID_B1" || RC_B1=$?
+          wait "$PID_B2" || RC_B2=$?
+          wait "$PID_B3" || RC_B3=$?
+          [[ "$RC_B1" -eq 0 && "$RC_B2" -eq 0 && "$RC_B3" -eq 0 ]]
 
   linux-gate:
     name: Curated Gate (Linux)
@@ -171,10 +333,15 @@ jobs:
       - name: Build LLGo, run native smoke, and execute curated gate
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -231,49 +398,24 @@ jobs:
       - name: Run macOS package tests and native smoke build
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
 
-          # Pure-Go OS-independent compiler packages already run with -race on
-          # Linux (and Formal Go). Exclude only that explicit set so any new
-          # package defaults to included on macOS.
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
+
           PKGS=()
           while IFS= read -r line; do
             line="${line%$'\r'}"
-            [[ -n "$line" ]] || continue
-            case "$line" in
-              github.com/xgo-dev/llgo/diag|\
-              github.com/xgo-dev/llgo/directive|\
-              github.com/xgo-dev/llgo/types|\
-              github.com/xgo-dev/llgo/internal/bincodec|\
-              github.com/xgo-dev/llgo/internal/bitvec|\
-              github.com/xgo-dev/llgo/internal/coro|\
-              github.com/xgo-dev/llgo/internal/goir|\
-              github.com/xgo-dev/llgo/internal/ipa|\
-              github.com/xgo-dev/llgo/internal/lir|\
-              github.com/xgo-dev/llgo/internal/lower|\
-              github.com/xgo-dev/llgo/internal/lower/*|\
-              github.com/xgo-dev/llgo/internal/opt|\
-              github.com/xgo-dev/llgo/internal/opt/*|\
-              github.com/xgo-dev/llgo/internal/parser|\
-              github.com/xgo-dev/llgo/internal/plan9asm|\
-              github.com/xgo-dev/llgo/internal/specialize|\
-              github.com/xgo-dev/llgo/internal/ssa)
-                continue
-                ;;
-            esac
-            PKGS+=("$line")
+            [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          if [[ "${#PKGS[@]}" -eq 0 ]]; then
-            echo "FAIL: macOS package filter matched zero packages" >&2
-            exit 1
-          fi
-
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
-          # focus the macOS runner on host-native darwin/arm64 execution.
+          # run all packages cleanly on host-native darwin/arm64.
           go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
 
           TMP_DIR="$(mktemp -d)"
@@ -312,7 +454,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -345,17 +487,26 @@ jobs:
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-llgo-cache
         with:
-          scope: pr-windows
+          scope: pr-windows-pkg
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Run Windows package tests and native smoke build
+      - name: Run Windows package tests
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
         run: |
           set -euo pipefail
+
+          CACHE_CLEAN="${LLGO_CACHE:-}"
+          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
+            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
+          fi
+          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
+            find "$CACHE_CLEAN" -mindepth 1 -delete
+          fi
 
           PKGS=()
           while IFS= read -r line; do
@@ -363,9 +514,56 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
-          # focus the Windows runner on host-native windows/amd64 execution.
           go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+
+  windows-gate:
+    name: Curated Gate (Windows amd64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-windows-gate
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Build LLGo, run Windows native smoke, and execute curated gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          CACHE_CLEAN="${LLGO_CACHE:-}"
+          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
+            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
+          fi
+          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
+            find "$CACHE_CLEAN" -mindepth 1 -delete
+          fi
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -563,49 +761,6 @@ jobs:
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
 
-  formal-models:
-    name: Formal verification (Go checkers & BFS models)
-    needs: prepare
-    if: needs.prepare.outputs.run_code_ci == 'true'
-    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner) }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: ./.github/actions/setup-go
-
-      - name: Run all 8-group independent Go checkers & explicit-state BFS models
-        shell: bash
-        env:
-          GOMEMLIMIT: 2GiB
-          GOGC: "50"
-        run: |
-          set -euo pipefail
-
-          FORMAL_PKGS=(
-            ./internal/goir
-            ./internal/lir
-            ./internal/lower/liveness
-            ./internal/ipa
-            ./internal/dag
-            ./internal/lower
-            ./internal/coro
-            ./internal/runtime/gc
-            ./internal/runtime/overlay
-          )
-
-          STATUS=0
-          OUT="$(go test -race -count=1 -v -run '^TestFormal' "${FORMAL_PKGS[@]}" 2>&1)" || STATUS=$?
-          printf '%s\n' "$OUT"
-          if [[ "$STATUS" -ne 0 ]]; then
-            exit "$STATUS"
-          fi
-          if printf '%s\n' "$OUT" | grep -Eq '\[no tests to run\]|\[no test files\]|--- SKIP:'; then
-            echo "FAIL: formal verification suite had missing or skipped tests" >&2
-            exit 1
-          fi
-
   lean4-proofs:
     name: Formal verification (Lean 4 core-lib proofs)
     needs: prepare
@@ -665,7 +820,7 @@ jobs:
 
   ci-gate:
     name: CI gate
-    needs: [prepare, linux, linux-gate, macos, windows, formal-models, lean4-proofs]
+    needs: [prepare, linux, linux-gate, macos, windows, windows-gate, lean4-proofs]
     if: always()
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
     timeout-minutes: 5
@@ -681,7 +836,7 @@ jobs:
           LINUX_GATE_RESULT: ${{ needs.linux-gate.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
-          FORMAL_RESULT: ${{ needs.formal-models.result }}
+          WINDOWS_GATE_RESULT: ${{ needs.windows-gate.result }}
           LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
         run: |
           set -euo pipefail
@@ -703,7 +858,7 @@ jobs:
             "linux-gate:${LINUX_GATE_RESULT}" \
             "macos:${MACOS_RESULT}" \
             "windows:${WINDOWS_RESULT}" \
-            "formal-models:${FORMAL_RESULT}" \
+            "windows-gate:${WINDOWS_GATE_RESULT}" \
             "lean4-proofs:${LEAN4_RESULT}"; do
             job="${pair%%:*}"
             res="${pair#*:}"

@@ -91,6 +91,8 @@ CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
 LLGO_NATIVE="$(to_native_path "$LLGO_ABS")"
 CACHE_NATIVE="$(to_native_path "$CACHE_ABS")"
 GOROOT_NATIVE="$(go env GOROOT)"
+export LLGO="$LLGO_NATIVE"
+export LLGO_CACHE="$CACHE_NATIVE"
 
 START_TS="$(date +%s)"
 echo "==> [gate] mode=${MODE} llgo=${LLGO_NATIVE}"
@@ -188,11 +190,20 @@ else
   echo "==> [gate] ./go/multicore passed ($(( $(date +%s) - T0 ))s)"
 fi
 
+E2E_PARALLEL="${LLGO_CI_E2E_PARALLEL:-}"
+if [[ -z "$E2E_PARALLEL" ]]; then
+  if [[ "$MODE" == "unix" ]] && command -v nproc >/dev/null 2>&1 && [[ "$(nproc)" -ge 8 ]]; then
+    E2E_PARALLEL=8
+  else
+    E2E_PARALLEL=4
+  fi
+fi
+
 T0="$(date +%s)"
-echo "==> [gate] black-box CLI test/e2e/..."
+echo "==> [gate] black-box CLI test/e2e/... (parallel=${E2E_PARALLEL})"
 (
   cd "$REPO_ROOT/test"
-  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 ./e2e/...
+  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel "$E2E_PARALLEL" ./e2e/...
 )
 echo "==> [gate] black-box CLI test/e2e/... passed ($(( $(date +%s) - T0 ))s)"
 echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"

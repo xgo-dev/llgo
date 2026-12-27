@@ -9,6 +9,7 @@ import (
 )
 
 func TestFmtLiteralAndPrimitiveSpecialization(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import "fmt"
@@ -75,8 +76,7 @@ func main() {
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
 
 	// Verify original and specialized programs produce identical stdout and empty stderr.
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr || gotErr != "" {
 		t.Fatalf("stream mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
 			gotOut, wantOut, gotErr, wantErr)
@@ -122,6 +122,7 @@ func main() {
 }
 
 func TestFmtStdoutReassignAndWriteErrorParity(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -183,8 +184,7 @@ func main() {
 	}
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "io", "os")
 
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr || gotErr != "" {
 		t.Fatalf("stdout/error parity mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
 			gotOut, wantOut, gotErr, wantErr)
@@ -338,6 +338,7 @@ func main() {
 }
 
 func TestFmtNegativeSafety(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name            string
 		src             string
@@ -567,6 +568,7 @@ func main() {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fset, files := parseTestFiles(t, map[string]string{"main.go": tc.src})
 			g := makeFmtStdGraph([]string{"fmt", "runtime"})
 			res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, DefaultOptions(nil))
@@ -587,8 +589,7 @@ func main() {
 				typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "*")
 			}
 			if tc.name == "DiscardedSprintExprStmtNotRewritten" || tc.name == "MixedDiscardedSprintAndPrintlnCompiles" || tc.name == "ShadowedBuiltinLenBlocksIntUintHelpers" {
-				wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(tc.src)})
-				gotOut, gotErr := runGoProgram(t, res.Overlays)
+				wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(tc.src)}, res.Overlays)
 				if gotOut != wantOut || gotErr != wantErr {
 					t.Fatalf("runtime mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 				}
