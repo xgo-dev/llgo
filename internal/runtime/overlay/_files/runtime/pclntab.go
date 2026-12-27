@@ -230,9 +230,17 @@ func pclnReadU32(p uintptr) (uint32, uintptr) {
 	return uint32(v), next
 }
 
+func pclnMakeString(p uintptr, n int) string {
+	if n <= 0 || p == 0 {
+		return ""
+	}
+	hdr := llgoString{ptr: (*byte)(unsafe.Pointer(p)), len: n}
+	return *(*string)(unsafe.Pointer(&hdr))
+}
+
 func pclnReadString(p uintptr) (string, uintptr) {
 	n, next := pclnReadULEB128(p)
-	return unsafe.String((*byte)(unsafe.Pointer(next)), int(n)), next + uintptr(n)
+	return pclnMakeString(next, int(n)), next + uintptr(n)
 }
 
 func pclnReadCString(p uintptr) string {
@@ -240,7 +248,7 @@ func pclnReadCString(p uintptr) string {
 	for *(*byte)(unsafe.Pointer(p + n)) != 0 {
 		n++
 	}
-	return unsafe.String((*byte)(unsafe.Pointer(p)), int(n))
+	return pclnMakeString(p, int(n))
 }
 
 func pclnSkipULEB128(p uintptr, count uint64) uintptr {
@@ -310,12 +318,12 @@ func rtPCLNJoinStr(k1, k2 uintptr, a string, sep byte, b string) string {
 	}
 	if rtPCLNSlabPtr+tot > rtPCLNSlabEnd {
 		sz := max(pclnPageAlign(tot), uintptr(65536))
-		p := osAllocPages(sz)
-		if p == nil {
+		if p := osAllocPages(sz); p == nil {
 			rtPCLNStrLock.unlock()
 			return b
+		} else {
+			rtPCLNSlabPtr, rtPCLNSlabEnd = uintptr(p), uintptr(p)+sz
 		}
-		rtPCLNSlabPtr, rtPCLNSlabEnd = uintptr(p), uintptr(p)+sz
 	}
 	dst, off := unsafe.Pointer(rtPCLNSlabPtr), uintptr(len(a))
 	rtPCLNSlabPtr += tot
@@ -327,7 +335,7 @@ func rtPCLNJoinStr(k1, k2 uintptr, a string, sep byte, b string) string {
 	if len(b) > 0 {
 		memmove(unsafe.Add(dst, off), unsafe.Pointer(unsafe.StringData(b)), uintptr(len(b)))
 	}
-	str := unsafe.String((*byte)(dst), int(tot))
+	str := pclnMakeString(uintptr(dst), int(tot))
 	if target != nil {
 		*target = rtPCLNJoinEnt{k1, k2, str}
 	}
@@ -336,8 +344,8 @@ func rtPCLNJoinStr(k1, k2 uintptr, a string, sep byte, b string) string {
 }
 
 func pclnResolveStr(slotAddr uintptr, depth int) string {
-	b := (*[4]byte)(unsafe.Pointer(slotAddr))
-	rel := int32(uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24)
+	p := unsafe.Pointer(slotAddr)
+	rel := int32(uint32(*(*byte)(p)) | uint32(*(*byte)(unsafe.Add(p, 1)))<<8 | uint32(*(*byte)(unsafe.Add(p, 2)))<<16 | uint32(*(*byte)(unsafe.Add(p, 3)))<<24)
 	if rel == 0 || depth > 4 {
 		return ""
 	}
@@ -692,8 +700,7 @@ func rtInternVirtFrame(physPC uintptr, depth uint32, lf rtLogicalFrame) uintptr 
 	}
 	fn, vf := &rtVirtFuncs[n], &rtVirtPool[n]
 	fn.name, fn.entry = lf.name, lf.entry
-	*vf = rtVirtFrame{physPC: physPC, entry: lf.entry, depth: depth, file: lf.file, line: lf.line, fn: fn}
-	rtVirtHash[slot] = uint16(n + 1)
+	*vf, rtVirtHash[slot] = rtVirtFrame{physPC, lf.entry, depth, lf.file, lf.line, fn}, uint16(n+1)
 	rtAtomicStore32(&rtVirtCount, n+1)
 	rtVirtLock.unlock()
 	return uintptr(unsafe.Pointer(vf))
@@ -701,13 +708,9 @@ func rtInternVirtFrame(physPC uintptr, depth uint32, lf rtLogicalFrame) uintptr 
 
 func rtIsSkipLogicalFunc(name string) bool {
 	switch name {
-	case "runtime.rtRuntimeErrorPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds",
-		"runtime.panicdivide", "runtime.panicshift", "runtime.panicSliceConvert",
-		"runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr",
-		"runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr",
-		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal",
-		"runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtCapturePanicStack",
-		"__llgo_rt_capture_panic_stack":
+	case "runtime.rtRuntimeErrorPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.panicdivide", "runtime.panicshift",
+		"runtime.panicSliceConvert", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr",
+		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack":
 		return true
 	}
 	n := len(name)
@@ -737,11 +740,8 @@ func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {
 	if e := rtPCLNFindEntry(pc); e != nil && e.payload != nil && pc >= e.fnAddr {
 		if e.flags&pclnFlagCompact != 0 {
 			_, _, _, _, _, _, _, _, _, _, file, line = pclnV2Leaf(e, uint64(pc-e.fnAddr), false, false)
-		} else {
-			var out [rtMaxInlineDepth]rtLogicalFrame
-			if rtPCLNExpandAt(e, pc, &out) > 0 {
-				file, line = out[0].file, out[0].line
-			}
+		} else if out := [rtMaxInlineDepth]rtLogicalFrame{}; rtPCLNExpandAt(e, pc, &out) > 0 {
+			file, line = out[0].file, out[0].line
 		}
 		rtStorePCFileLine(pc, e.fnAddr, file, line)
 	}
