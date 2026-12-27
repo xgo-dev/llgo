@@ -61,15 +61,46 @@ func preemptCheck() {
 }
 
 //go:nosplit
+func rtAtomicOrBit32(p *uint32, bit uint32) {
+	for {
+		cur := rtAtomicLoad32(p)
+		if (cur & bit) != 0 {
+			return
+		}
+		if rtAtomicCas32(p, cur, cur|bit) {
+			return
+		}
+	}
+}
+
+//go:nosplit
+func rtAtomicAndNotBit32(p *uint32, bit uint32) {
+	for {
+		cur := rtAtomicLoad32(p)
+		if (cur & bit) == 0 {
+			return
+		}
+		if rtAtomicCas32(p, cur, cur&^bit) {
+			return
+		}
+	}
+}
+
+//go:nosplit
 func rtPreemptSetSTW() {
 	for {
 		cur := rtAtomicLoad32(&rtPreemptFlag)
 		if (cur & rtPreemptBitSTW) != 0 {
-			return
+			break
 		}
 		if rtAtomicCas32(&rtPreemptFlag, cur, cur|rtPreemptBitSTW) {
 			rtStatIncPreemptSTW()
-			return
+			break
+		}
+	}
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if t := mp.tls; t != nil {
+			rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
 	}
 }
@@ -79,10 +110,15 @@ func rtPreemptClearSTW() {
 	for {
 		cur := rtAtomicLoad32(&rtPreemptFlag)
 		if (cur & rtPreemptBitSTW) == 0 {
-			return
+			break
 		}
 		if rtAtomicCas32(&rtPreemptFlag, cur, cur&^rtPreemptBitSTW) {
-			return
+			break
+		}
+	}
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if t := mp.tls; t != nil {
+			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
 	}
 }
@@ -94,6 +130,9 @@ func rtPreemptArmM(mp *mState) {
 	}
 	if rtAtomicCas32(&mp.preemptState, rtPreemptStateClear, rtPreemptStateArming) {
 		rtAtomicXadd32(&rtPreemptFlag, int32(rtPreemptSchedInc))
+		if t := mp.tls; t != nil {
+			rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
+		}
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateArmed)
 		rtStatIncPreemptArm()
 		if rtSchedStatsOn {
@@ -109,6 +148,9 @@ func rtPreemptClearM(mp *mState) bool {
 	}
 	if rtAtomicLoadRelaxed32(&mp.preemptState) == rtPreemptStateArmed &&
 		rtAtomicCas32(&mp.preemptState, rtPreemptStateArmed, rtPreemptStateClear) {
+		if t := mp.tls; t != nil {
+			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
+		}
 		rtAtomicXadd32(&rtPreemptFlag, -int32(rtPreemptSchedInc))
 		return true
 	}
@@ -170,7 +212,7 @@ func rtPreemptLeaveDispatch(mp *mState, tracked bool) {
 	if mp.preemptInStepG > 0 {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, mp.preemptInStepG-1)
 	}
-	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+	if t := mp.tls; t != nil && rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 		rtPreemptClearM(mp)
 	}
 }

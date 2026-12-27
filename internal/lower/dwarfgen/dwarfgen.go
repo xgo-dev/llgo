@@ -183,12 +183,16 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 			switch v.Op {
 			case lir.OpParam:
 				physIdx := int(v.AuxInt)
-				if physIdx >= 0 && physIdx < len(fn.Spec.Sig.Params) && fn.Spec.Sig.Params[physIdx].IsSRet() {
-					continue
+				if physIdx >= 0 && physIdx < len(fn.Spec.Sig.Params) {
+					ps := fn.Spec.Sig.Params[physIdx]
+					if ps.IsSRet() || ps.IsSwiftSelf() {
+						continue
+					}
 				}
 				logicalIdx := physIdx
 				for k := 0; k < physIdx && k < len(fn.Spec.Sig.Params); k++ {
-					if fn.Spec.Sig.Params[k].IsSRet() {
+					ps := fn.Spec.Sig.Params[k]
+					if ps.IsSRet() || ps.IsSwiftSelf() {
 						logicalIdx--
 					}
 				}

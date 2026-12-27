@@ -119,12 +119,6 @@ type llgoEHSlot struct {
 	_pad         uint32
 }
 
-//llgointernal:tls
-var gActivePanic *llgoUnwindException
-
-//llgointernal:tls
-var gActiveEHSlot *llgoEHSlot
-
 var (
 	rtEHLock             rtMutex
 	gInFlightPanic       *llgoUnwindException
@@ -216,10 +210,20 @@ func winReleaseContext(slot int32, page unsafe.Pointer) {
 }
 
 //go:nosplit
-func ehActivePanicPtr() unsafe.Pointer { return unsafe.Pointer(gActivePanic) }
+func ehActivePanicPtr() unsafe.Pointer {
+	if mp := gTLS.m; mp != nil {
+		return mp.ehPanic
+	}
+	return nil
+}
 
 //go:nosplit
-func ehInUnwind() bool { return gActiveEHSlot != nil || gActivePanic != nil }
+func ehInUnwind() bool {
+	if mp := gTLS.m; mp != nil {
+		return mp.ehSlot != nil || mp.ehPanic != nil
+	}
+	return false
+}
 
 //go:nosplit
 func ehIsGoException(raw unsafe.Pointer) bool {
@@ -274,8 +278,8 @@ func ehUnlinkInFlight(ex *llgoUnwindException) {
 
 //go:nosplit
 func ehScanRoots() {
-	if gActivePanic != nil {
-		ehScanPanicPtr(unsafe.Pointer(gActivePanic))
+	if p := ehActivePanicPtr(); p != nil {
+		ehScanPanicPtr(p)
 	}
 	for e := gInFlightPanic; e != nil; e = e.prevInFlight {
 		ehScanPanicPtr(unsafe.Pointer(e))
@@ -439,24 +443,29 @@ func ehWinCallerEstablisher() uintptr {
 //go:noinline
 //go:nosplit
 func ehEnterLpad(slot, ex unsafe.Pointer) {
+	mp := gTLS.m
+	if mp == nil {
+		return
+	}
 	s := (*llgoEHSlot)(slot)
+	curSlot, curPanic := (*llgoEHSlot)(mp.ehSlot), (*llgoUnwindException)(mp.ehPanic)
 	if !ehIsGoException(ex) {
-		if gActiveEHSlot != s {
-			s.prevSlot, s.prevPanic = gActiveEHSlot, gActivePanic
+		if curSlot != s {
+			s.prevSlot, s.prevPanic = curSlot, curPanic
 			s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, 0, 0
-			gActiveEHSlot, gActivePanic = s, nil
+			mp.ehSlot, mp.ehPanic = slot, nil
 		}
 		return
 	}
 	e := (*llgoUnwindException)(ex)
-	if gActiveEHSlot != s {
+	if curSlot != s {
 		ownerFP := ehWinCallerEstablisher()
-		s.prevSlot, s.prevPanic = gActiveEHSlot, gActivePanic
+		s.prevSlot, s.prevPanic = curSlot, curPanic
 		s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = e, nil, ownerFP, 0
 		if e != nil && e.isGoexit != 0 {
 			s.goexitActive, s.savedGoexit = 1, e
 		}
-		gActiveEHSlot, gActivePanic = s, e
+		mp.ehSlot, mp.ehPanic = slot, ex
 		return
 	}
 	oldEx := s.ex
@@ -467,17 +476,13 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 		if s.savedGoexit != nil && s.savedGoexit != e {
 			ehUnlinkInFlight(s.savedGoexit)
 		}
-		s.goexitActive = 1
-		s.savedGoexit = e
-		s.ex = e
-		gActivePanic = e
+		s.goexitActive, s.savedGoexit, s.ex, mp.ehPanic = 1, e, e, ex
 		return
 	}
 	if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
 		ehUnlinkInFlight(oldEx)
 	}
-	s.ex = e
-	gActivePanic = e
+	s.ex, mp.ehPanic = e, ex
 }
 
 //go:nosplit
@@ -504,10 +509,12 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
 	e, prevPanic, prevSlot, goexitActive, savedGoexit := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit
 
-	if gActiveEHSlot == s {
-		gActiveEHSlot = prevSlot
+	if mp := gTLS.m; mp != nil {
+		if mp.ehSlot == slot {
+			mp.ehSlot = unsafe.Pointer(prevSlot)
+		}
+		mp.ehPanic = unsafe.Pointer(prevPanic)
 	}
-	gActivePanic = prevPanic
 	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, nil, nil, 0, 0
 
 	if gTLS.suspFrame != nil && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
@@ -572,19 +579,23 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 
 //go:nosplit
 func ehSaveAndClear() (prevPanic, prevSlot unsafe.Pointer) {
-	prevPanic, prevSlot = unsafe.Pointer(gActivePanic), unsafe.Pointer(gActiveEHSlot)
-	gActivePanic, gActiveEHSlot = nil, nil
+	if mp := gTLS.m; mp != nil {
+		prevPanic, prevSlot = mp.ehPanic, mp.ehSlot
+		mp.ehPanic, mp.ehSlot = nil, nil
+	}
 	return prevPanic, prevSlot
 }
 
 //go:nosplit
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) {
-	gActivePanic, gActiveEHSlot = (*llgoUnwindException)(prevPanic), (*llgoEHSlot)(prevSlot)
+	if mp := gTLS.m; mp != nil {
+		mp.ehPanic, mp.ehSlot = prevPanic, prevSlot
+	}
 }
 
 //go:nosplit
 func ehCatchGoexit() {
-	ex := gActivePanic
+	ex := (*llgoUnwindException)(ehActivePanicPtr())
 	if ex == nil {
 		return
 	}
@@ -600,11 +611,12 @@ func ehCatchGoexit() {
 
 //go:nosplit
 func ehCatchStepResume() {
-	ex := gActivePanic
-	if ex == nil {
+	mp := gTLS.m
+	if mp == nil || mp.ehPanic == nil {
 		return
 	}
-	if mp := gTLS.m; mp != nil && !mp.scratchResumeIsRoot {
+	ex := (*llgoUnwindException)(mp.ehPanic)
+	if !mp.scratchResumeIsRoot {
 		ex.coroPause = 1
 		mp.pendingUnwindEx = unsafe.Pointer(ex)
 		mp.scratchResumeStatus = coroUnwind

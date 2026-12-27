@@ -258,6 +258,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
+	// Stage 6.4e: Pin &runtime.gTLS in `ptr swiftself nonnull dereferenceable(64)`
+	// across Go and runtime functions on 64-bit native-TLS targets (ARM64 x20,
+	// AMD64 r13), reloading OS TLS strictly at C-to-Go entry boundaries.
+	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
+
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {

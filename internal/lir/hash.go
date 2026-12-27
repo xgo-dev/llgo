@@ -81,7 +81,7 @@ func (b *bufferedHasher) writeStr(s string) {
 // IMPORTANT: ComputeHash (here) and hashPlannedShard (shard_plan_hash.go) MUST
 // stay bit-for-bit in sync; any field addition, reordering, or format change
 // must be mirrored in both functions and bump this tag.
-const cguHashDomainTag = "llgo-lir-cgu-v6\x00"
+const cguHashDomainTag = "llgo-lir-cgu-v7\x00"
 
 // ComputeHash computes the canonical SHA-256 content digest of c (covering ID,
 // AddrSize, physical types, globals, relocs, function signatures/bodies, and
@@ -99,6 +99,7 @@ func (c *CGU) ComputeHash() [32]byte {
 			bh.writeU64(uint64(p.Attr))
 			bh.writeU64(uint64(p.Sign))
 			bh.writeU64(uint64(p.ByValSize))
+			bh.writeU64(uint64(p.DerefBytes))
 		}
 		bh.writeU64(uint64(len(sig.Results)))
 		for _, r := range sig.Results {

@@ -78,15 +78,19 @@ func verifyLIRShadowFrameBalance(f *lir.Func, requiresRootedCall map[string]bool
 			v := f.Value(b.ValueID(vi))
 			switch v.Op {
 			case lir.OpCall, lir.OpCallIndirect:
+				wantTLSArgs := 2
+				if cs, ok := f.CallSig(v.ID); ok && len(cs.Params) > 0 && cs.Params[len(cs.Params)-1].IsSwiftSelf() {
+					wantTLSArgs = 3
+				}
 				switch {
 				case strings.HasPrefix(v.AuxSym, "runtime.gcPush"):
-					if v.NumArgs() != 2 || v.ArgID(0) == ssa.NoValue || v.ArgID(1) == ssa.NoValue {
-						return fmt.Errorf("%s %s %s: %s requires 2 operands (tls, frame), got %d", f.Spec.Sym, bid, v.ID, v.AuxSym, v.NumArgs())
+					if v.NumArgs() != wantTLSArgs || v.ArgID(0) == ssa.NoValue || v.ArgID(1) == ssa.NoValue {
+						return fmt.Errorf("%s %s %s: %s requires %d operands (tls, frame[, swiftself]), got %d", f.Spec.Sym, bid, v.ID, v.AuxSym, wantTLSArgs, v.NumArgs())
 					}
 					stack = append(stack, v.ArgID(1))
 				case v.AuxSym == "runtime.gcPop":
-					if v.NumArgs() != 2 || v.ArgID(0) == ssa.NoValue || v.ArgID(1) == ssa.NoValue {
-						return fmt.Errorf("%s %s %s: runtime.gcPop requires 2 operands (tls, frame), got %d", f.Spec.Sym, bid, v.ID, v.NumArgs())
+					if v.NumArgs() != wantTLSArgs || v.ArgID(0) == ssa.NoValue || v.ArgID(1) == ssa.NoValue {
+						return fmt.Errorf("%s %s %s: runtime.gcPop requires %d operands (tls, frame[, swiftself]), got %d", f.Spec.Sym, bid, v.ID, wantTLSArgs, v.NumArgs())
 					}
 					frameID := v.ArgID(1)
 					if len(stack) == 0 {

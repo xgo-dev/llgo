@@ -325,10 +325,11 @@ func ehWinFindSlotFrame(st *ehWinRecoverState, startIdx int, slot *llgoEHSlot) i
 
 //go:noinline
 func ehWinRecoverDirect() any {
-	slot := gActiveEHSlot
-	if slot == nil {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil {
 		return nil
 	}
+	slot := (*llgoEHSlot)(mp.ehSlot)
 	stopFP := slot.ownerFP
 	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP {
 		stopFP = slot.prevSlot.ownerFP

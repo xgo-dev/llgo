@@ -172,7 +172,7 @@ func coroswitch(c *coro) {
 	if c == nil || c.gp == nil {
 		return
 	}
-	t := (*tlsState)(tlsPtr())
+	t := &gTLS
 	mp := t.m
 	cur := rtCurrentG()
 
@@ -494,10 +494,10 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	if mp.preemptInStepG == 0 {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 1)
 		preemptTracked = true
-		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 			rtPreemptOnStepStartWakeOrClear(mp)
 		}
-	} else if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+	} else if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 		rtPreemptOnStepEndClear(mp)
 	}
 
@@ -590,7 +590,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
 			break
 		}
-		if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 			break
 		}
 		curMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
@@ -663,7 +663,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	if preemptTracked {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
 	}
-	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+	if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 		rtPreemptOnStepEndClear(mp)
 	}
 	mp.activeLoop = prevActive

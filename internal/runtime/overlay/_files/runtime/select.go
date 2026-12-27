@@ -88,9 +88,6 @@ func chanCanRecvHint(ch *rtChan) bool {
 
 //go:nosplit
 func selectCurM() *mState {
-	if rtSingleMainM != 0 {
-		return &gMainM
-	}
 	if mp := gTLS.m; mp != nil {
 		return mp
 	}
@@ -436,7 +433,7 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 //go:nosplit
 func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) {
 	caseSz := unsafe.Sizeof(rtSelectCase{})
-	t := rtCurTLS()
+	t := &gTLS
 	mp := t.m
 
 	if !pass1Done {
@@ -655,7 +652,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 				return 0, false
 			}
 			if selectCheckCaseHint(c0) {
-				if done, ok := selectTryHintedCase(c0, nil); done {
+				if done, ok := selectTryHintedCase(c0, gTLS.m); done {
 					return 0, ok
 				}
 			}
@@ -663,7 +660,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		}
 		if c0.dir == 0 || c0.dir == 3 {
 			if selectCheckCaseHint(c1) {
-				if done, ok := selectTryHintedCase(c1, nil); done {
+				if done, ok := selectTryHintedCase(c1, gTLS.m); done {
 					return 1, ok
 				}
 			}
@@ -717,7 +714,7 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			return 0, false
 		}
 		if selectCheckCaseHint(c0) {
-			if done, ok := selectTryHintedCase(c0, nil); done {
+			if done, ok := selectTryHintedCase(c0, gTLS.m); done {
 				return 0, ok
 			}
 		}

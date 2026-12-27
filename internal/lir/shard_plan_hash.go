@@ -247,6 +247,7 @@ func (s *shardHashScratch) writeRemappedFuncSig(sig FuncSig) {
 		bh.writeU64(uint64(p.Attr))
 		bh.writeU64(uint64(p.Sign))
 		bh.writeU64(uint64(p.ByValSize))
+		bh.writeU64(uint64(p.DerefBytes))
 	}
 	bh.writeU64(uint64(len(sig.Results)))
 	for _, r := range sig.Results {

@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -64,9 +65,17 @@ func TestBuildEntryMainCGU_AllTargets(t *testing.T) {
 			} else if strings.Contains(ir, "@_start(") {
 				t.Fatalf("non-wasm entry IR must not emit _start:\n%s", ir)
 			}
-			for _, sym := range []string{`@"example.com/a.init"()`, `@"example.com/b.init"()`, `@"main.main"()`} {
-				if !strings.Contains(ir, sym) {
-					t.Fatalf("IR missing call to %s:\n%s", sym, ir)
+			tlsArg := ""
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				tlsArg = "ptr swiftself nonnull dereferenceable(64) %v"
+			}
+			for _, sym := range []string{`@"example.com/a.init"(`, `@"example.com/b.init"(`, `@"main.main"(`} {
+				want := sym + tlsArg
+				if tlsArg == "" {
+					want += ")"
+				}
+				if !strings.Contains(ir, want) {
+					t.Fatalf("IR missing call to %s:\n%s", want, ir)
 				}
 			}
 			for _, forbid := range []string{"fflush", "stdout", "stdio", "printf"} {
@@ -436,10 +445,14 @@ func TestLibraryInitReentrancySpinPauseAndDedup(t *testing.T) {
 			if tc.wantPause != "" && !strings.Contains(ir, tc.wantPause) {
 				t.Fatalf("IR missing spin pause %q:\n%s", tc.wantPause, ir)
 			}
-			if got := strings.Count(ir, `call void @"runtime.init"()`); got != 1 {
+			suf := ")"
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				suf = "ptr swiftself nonnull dereferenceable(64) %v"
+			}
+			if got := strings.Count(ir, `call void @"runtime.init"(`+suf); got != 1 {
 				t.Fatalf("expected exactly 1 call to runtime.init (deduplicated), got %d:\n%s", got, ir)
 			}
-			if got := strings.Count(ir, `call void @"example.com/pkg.init"()`); got != 1 {
+			if got := strings.Count(ir, `call void @"example.com/pkg.init"(`+suf); got != 1 {
 				t.Fatalf("expected exactly 1 call to example.com/pkg.init (deduplicated), got %d:\n%s", got, ir)
 			}
 		})
@@ -715,8 +728,8 @@ func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ir, `call void @"runtime.rtRunMain"(ptr @"main.main")`) || strings.Contains(ir, `call void @"main.main"()`) {
-		t.Fatalf("expected runtime.rtRunMain dispatch without direct main.main call:\n%s", ir)
+	if !strings.Contains(ir, `call void @"runtime.rtRunMain"(ptr @"main.main", ptr swiftself nonnull dereferenceable(64) %v`) || strings.Contains(ir, `call void @"main.main"(`) {
+		t.Fatalf("expected runtime.rtRunMain dispatch with swiftself tls and without direct main.main call:\n%s", ir)
 	}
 
 	// No runtime overlay, minimal direct-main, and Wasm builds keep runMainSym empty.

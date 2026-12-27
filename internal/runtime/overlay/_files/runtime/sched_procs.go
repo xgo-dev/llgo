@@ -51,6 +51,23 @@ var rtProcsUpdating uint32 // Serializes concurrent GOMAXPROCS(n >= 1) updates (
 // cannot hold a sync.Pool pin.
 //
 //go:nosplit
+func rtSetMP(mp *mState, pp *pState) {
+	rtAtomicStorePtr(&mp.p, unsafe.Pointer(pp))
+	if t := mp.tls; t != nil {
+		rtAtomicStorePtr(&t.p, unsafe.Pointer(pp))
+	}
+}
+
+//go:nosplit
+func rtClearMP(mp *mState) *pState {
+	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	if t := mp.tls; t != nil {
+		rtAtomicStorePtr(&t.p, nil)
+	}
+	return pp
+}
+
+//go:nosplit
 func rtHasAnyProcPin() bool {
 	mp := gTLS.m
 	return mp != nil && mp.locks > 0
@@ -73,6 +90,9 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 			continue
 		}
 		rtAtomicStorePtr(&mp.p, nil)
+		if t := mp.tls; t != nil {
+			rtAtomicStorePtr(&t.p, nil)
+		}
 		rtAtomicStorePtr(&pp.m, nil)
 		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 			rtAtomicStore32(&pp.directHandoffs, 0)
@@ -309,28 +329,22 @@ func rtInitProcsFromEnv(envs []string) {
 }
 
 // rtSyncProcPin pins the calling M to its exclusively owned P in
-// [0, GOMAXPROCS(0)) with zero atomics and zero memory barriers:
-//   - Single-M fast path: increments gMainM.locks and returns 0.
-//   - Multi-M owner fast path: increments mp.locks and returns pp.id.
+// [0, GOMAXPROCS(0)) with zero atomics and zero memory barriers via
+// register-pinned gTLS.p and gTLS.m (unified single-M and multi-M fast path):
+//   - Fast path (gTLS.p != nil): increments gTLS.m.locks and returns pp.id.
 //     Because GOMAXPROCS shrink runs under STW (which waits for mp.locks == 0
-//     and detaches retired Ps), any non-nil mp.p in mCStateGo is guaranteed
+//     and detaches retired Ps), any non-nil gTLS.p in mCStateGo is guaranteed
 //     valid and exclusive for the full pin duration.
-//   - Slow path (mp == nil or mp.p == nil): attaches/acquires a real P.
+//   - Slow path (gTLS.p == nil): attaches/acquires a real P.
 //
 //go:nosplit
 func rtSyncProcPin() int {
-	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
-		gMainM.locks++
-		return 0
+	pp := (*pState)(gTLS.p)
+	if pp != nil {
+		gTLS.m.locks++
+		return int(pp.id)
 	}
-	mp := gTLS.m
-	if mp != nil {
-		if pp := (*pState)(mp.p); pp != nil {
-			mp.locks++
-			return int(pp.id)
-		}
-	}
-	return rtSyncProcPinSlow(mp)
+	return rtSyncProcPinSlow(gTLS.m)
 }
 
 //go:noinline
@@ -369,16 +383,10 @@ func rtSyncProcPinSlow(mp *mState) int {
 }
 
 // rtSyncProcUnpin releases one pin depth on the calling M with zero atomics
-// and zero memory barriers on the Go M fast path.
+// and zero memory barriers on the unified Go M fast path.
 //
 //go:nosplit
 func rtSyncProcUnpin() {
-	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
-		if gMainM.locks > 0 {
-			gMainM.locks--
-		}
-		return
-	}
 	mp := gTLS.m
 	if mp != nil && mp.poolPinDepth == 0 {
 		if mp.locks > 0 {
@@ -401,7 +409,7 @@ func rtSyncProcUnpinSlow(mp *mState) {
 	if mp.poolPinDepth != 0 && mp.locks <= mp.poolPinP {
 		mp.poolPinDepth = 0
 		mp.poolPinP = 0
-		if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+		if pp := rtClearMP(mp); pp != nil {
 			rtReleasePCommon(mp, pp, true, true)
 		}
 	}
@@ -460,11 +468,7 @@ func goreadyNoWake(gp *g, next bool) bool {
 				}
 				gp.clearFlag(gFlagParked)
 				gp.waitReason, gp.status = waitReasonZero, gRunnable
-				mp := rtCurrentM()
-				var pp *pState
-				if mp != nil {
-					pp = (*pState)(mp.p)
-				}
+				pp := (*pState)(gTLS.p)
 				if pp == nil {
 					globRunqPush(gp)
 				} else {

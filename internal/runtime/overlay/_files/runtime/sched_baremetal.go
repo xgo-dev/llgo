@@ -18,14 +18,17 @@ type mState struct {
 	cState int32
 }
 
-// tlsState matches runtime.tlsState hot prefix:
-// gcFrame @0, suspFrame @wordSize, m @2*wordSize, curG @3*wordSize, closureCtx @4*wordSize.
+// tlsState matches internal/runtime/gc.TLSLayoutForTarget (64B on 64-bit, 36B on 32-bit).
 type tlsState struct {
-	gcFrame    *shadowFrame
-	suspFrame  unsafe.Pointer
-	m          *mState
-	curG       unsafe.Pointer
-	closureCtx unsafe.Pointer
+	gcFrame     *shadowFrame
+	suspFrame   unsafe.Pointer
+	m           *mState
+	curG        unsafe.Pointer
+	closureCtx  unsafe.Pointer
+	p           unsafe.Pointer
+	mcache      unsafe.Pointer
+	preemptFlag uint32
+	_pad        uint32
 }
 
 type coroFrameHeader struct {
@@ -44,14 +47,15 @@ var (
 	gTLS   tlsState
 )
 
+func init() {
+	gTLS.m = &gMainM
+}
+
 //go:nosplit
 func rtSysmonQuiesceForGC() {}
 
 //go:nosplit
 func tlsPtr() unsafe.Pointer {
-	if gTLS.m == nil {
-		gTLS.m = &gMainM
-	}
 	return unsafe.Pointer(&gTLS)
 }
 
