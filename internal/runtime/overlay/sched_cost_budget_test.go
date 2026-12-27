@@ -48,7 +48,7 @@ var schedStructBudgets64 = []schedStructBudget{
 	{
 		goirName:   "runtime.pState",
 		shortName:  "pState",
-		maxSize:    2560, // 20 x 128B cache lines (isolated head/tail/counters + 256-slot runq).
+		maxSize:    2688, // 21 x 128B cache lines (head/tail/counters + 256-slot runq + isolated pTimers).
 		align:      8,
 		multipleOf: 128,
 		requiredOffsets: map[string]int64{
@@ -57,12 +57,13 @@ var schedStructBudgets64 = []schedStructBudget{
 			"runqTail":  256,
 			"runq":      384,
 			"coroDelta": 2432,
+			"timers":    2560,
 		},
 	},
 	{
 		goirName:  "runtime.mState",
 		shortName: "mState",
-		maxSize:   1968,
+		maxSize:   1976,
 		align:     8,
 		requiredOffsets: map[string]int64{
 			"cState": 0, // Must remain at offset 0 for atomic syscall state transitions.

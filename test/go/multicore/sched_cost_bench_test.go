@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -669,33 +668,14 @@ func BenchmarkSchedNetpollTCPEcho_Procs4(b *testing.B) {
 	}
 }
 
-// isLLGoRuntime reports whether the test binary is running under the LLGo
-// runtime (which sets runtime.Compiler="gc" for stdlib compatibility).
-func isLLGoRuntime() bool {
-	if runtime.Compiler == "llgo" {
-		return true
-	}
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return true
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "-compiler" && s.Value == "gc" {
-			return false
-		}
-	}
-	return true
-}
-
 // TestSchedCostBenchSanity exercises the parked-goroutine footprint helper
 // (N=1000 for fast execution) and core benchmark kernels to guard against
 // stackful regressions, per-G heap leaks, or echo/wakeup breakage.
 func TestSchedCostBenchSanity(t *testing.T) {
 	const sanityN = 1000
-	llgoRT := isLLGoRuntime()
 	fp := measureParkedFootprintFresh(t, sanityN)
 	t.Logf("parked-g footprint (llgo=%v, n=%d): live=%.1f B/g (heap=%.1f B/g, stack=%.1f B/g, sys=%.1f B/g)",
-		llgoRT, fp.count, fp.livePerG, fp.heapPerG, fp.stackPerG, fp.sysPerG)
+		isLLGoRuntime, fp.count, fp.livePerG, fp.heapPerG, fp.stackPerG, fp.sysPerG)
 
 	if fp.livePerG <= 0 || fp.heapPerG <= 0 {
 		t.Fatalf("expected positive parked-g footprint, got live=%.1f heap=%.1f B/g", fp.livePerG, fp.heapPerG)
@@ -703,7 +683,7 @@ func TestSchedCostBenchSanity(t *testing.T) {
 	if fp.heapPerG >= 1024 {
 		t.Fatalf("per-G heap footprint %.1f B/g exceeds 1024 B/g ceiling", fp.heapPerG)
 	}
-	if llgoRT && fp.livePerG >= 1024 {
+	if isLLGoRuntime && fp.livePerG >= 1024 {
 		t.Fatalf("LLGo parked-g footprint %.1f B/g (heap=%.1f, stack=%.1f) exceeds 1024 B/g stackless budget",
 			fp.livePerG, fp.heapPerG, fp.stackPerG)
 	}
