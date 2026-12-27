@@ -105,6 +105,8 @@ type mState struct {
 	pendingUnwindEx  unsafe.Pointer
 
 	// Published EH active-panic, C-callback unwind, main-wait, and active-timer roots scanned by STW GC.
+	ehPanic      unsafe.Pointer
+	ehSlot       unsafe.Pointer
 	activePanic  unsafe.Pointer
 	cbUnwindRoot unsafe.Pointer
 	mainWaitRoot unsafe.Pointer
@@ -114,29 +116,32 @@ type mState struct {
 	extNode unsafe.Pointer
 	cbStack unsafe.Pointer
 
-	// Prevent cross-M false sharing across 64B and 128B cache lines.
-	_padEnd [128]byte
+	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
+	_padEnd [112]byte
 }
 
-// tlsState matches runtime.tlsState hot prefix:
+// tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
+// line on 64-bit targets, 36 bytes on 32-bit), pinned in LLVM swiftself
+// (ARM64 x20, AMD64 r13) across Go and runtime functions:
 //
-//	gcFrame @0, suspFrame @wordSize, m @2*wordSize, curG @3*wordSize, closureCtx @4*wordSize.
+//	gcFrame @0, suspFrame @ws, m @2*ws, curG @3*ws, closureCtx @4*ws,
+//	p @5*ws, mcache @6*ws, preemptFlag @7*ws, _pad @7*ws+4.
 type tlsState struct {
-	gcFrame    *shadowFrame
-	suspFrame  unsafe.Pointer
-	m          *mState
-	curG       unsafe.Pointer
-	closureCtx unsafe.Pointer
+	gcFrame     *shadowFrame
+	suspFrame   unsafe.Pointer
+	m           *mState
+	curG        unsafe.Pointer
+	closureCtx  unsafe.Pointer
+	p           unsafe.Pointer
+	mcache      unsafe.Pointer
+	preemptFlag uint32
+	_pad        uint32
 }
 
 //llgointernal:tls
 var gTLS tlsState
 
 var gMainM mState
-
-func init() {
-	rtInitMainThread()
-}
 
 // Uniform 2-symbol coroutine frame header matching internal/runtime/gc.CoroFrameHeader:
 //
@@ -287,27 +292,30 @@ var (
 
 //go:nosplit
 func tlsPtr() unsafe.Pointer {
-	t := &gTLS
-	if t.m == nil {
-		rtInitMainThread()
-	}
-	return unsafe.Pointer(t)
+	return unsafe.Pointer(&gTLS)
 }
 
 //go:nosplit
 func rtCurTLS() *tlsState {
-	if rtSingleMainM != 0 {
-		return gMainM.tls
+	return &gTLS
+}
+
+//go:noinline
+//go:nosplit
+func rtCurrentMSlow() *mState {
+	if rtAtomicLoad32(&rtMainInited) == 0 {
+		rtInitMainThread()
+		return gTLS.m
 	}
-	return (*tlsState)(tlsPtr())
+	return nil
 }
 
 //go:nosplit
 func rtCurrentM() *mState {
-	if rtSingleMainM != 0 {
-		return &gMainM
+	if mp := gTLS.m; mp != nil {
+		return mp
 	}
-	return (*tlsState)(tlsPtr()).m
+	return rtCurrentMSlow()
 }
 
 //go:nosplit
@@ -446,24 +454,17 @@ func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
 
 //go:nosplit
 func setClosureCtx(fnVal unsafe.Pointer) {
-	if rtSingleMainM != 0 {
-		gMainM.tls.closureCtx = fnVal
-		return
-	}
 	gTLS.closureCtx = fnVal
 }
 
 //go:nosplit
 func getClosureCtx() unsafe.Pointer {
-	if rtSingleMainM != 0 {
-		return gMainM.tls.closureCtx
-	}
 	return gTLS.closureCtx
 }
 
 //go:nosplit
 func entersyscall() {
-	mp := rtCurrentM()
+	mp := gTLS.m
 	if mp == nil {
 		return
 	}
@@ -482,7 +483,7 @@ func entersyscall() {
 
 //go:nosplit
 func exitsyscall() {
-	mp := rtCurrentM()
+	mp := gTLS.m
 	if mp == nil {
 		return
 	}
@@ -513,10 +514,9 @@ func exitsyscall() {
 
 //go:nosplit
 func coroSuspend(state int32, frame unsafe.Pointer) {
-	t := (*tlsState)(tlsPtr())
 	if frame != nil {
 		(*coroFrameHeader)(frame).state = state
-		t.suspFrame = frame
+		gTLS.suspFrame = frame
 	}
 }
 
@@ -524,7 +524,7 @@ func coroSuspend(state int32, frame unsafe.Pointer) {
 func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
 	hdr := (*coroFrameHeader)(frame)
 	hdr.child, hdr.resume, hdr.state, hdr.flags = nil, resumePC, 1, cframeFlagCFrame|cframeFlagLeaf
-	rtCurTLS().suspFrame = frame
+	gTLS.suspFrame = frame
 }
 
 //go:nosplit
@@ -627,11 +627,7 @@ func goreadyMode(gp *g, next bool) {
 				}
 				gp.clearFlag(gFlagParked)
 				gp.waitReason, gp.status = waitReasonZero, gRunnable
-				mp := rtCurrentM()
-				var pp *pState
-				if mp != nil {
-					pp = (*pState)(mp.p)
-				}
+				pp := (*pState)(gTLS.p)
 				if pp == nil {
 					globRunqPush(gp)
 					rtWakeP()
@@ -696,16 +692,13 @@ func newproc(fn, args unsafe.Pointer) {
 	if fn == nil {
 		return
 	}
-	t := rtCurTLS()
+	t := &gTLS
 	if t.curG == nil {
 		_ = rtCurrentG()
 	}
 	mp := t.m
 	rtEnableMultiM()
-	var pp *pState
-	if mp != nil {
-		pp = (*pState)(mp.p)
-	}
+	pp := (*pState)(t.p)
 	gp := rtAllocGOnMP(mp, pp)
 	gp.fn, gp.status = fn, gRunnable
 	if args != nil {
@@ -724,7 +717,7 @@ func newprocFunc(f func()) {
 	if f == nil {
 		return
 	}
-	t := rtCurTLS()
+	t := &gTLS
 	if t.curG == nil {
 		_ = rtCurrentG()
 	}
@@ -733,10 +726,7 @@ func newprocFunc(f func()) {
 	mp.scratchFn0 = f
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
-	var pp *pState
-	if mp != nil {
-		pp = (*pState)(mp.p)
-	}
+	pp := (*pState)(t.p)
 	gp := rtAllocGOnMP(mp, pp)
 	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumGOnP(pp)

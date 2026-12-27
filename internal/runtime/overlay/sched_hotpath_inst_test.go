@@ -27,17 +27,9 @@ func auditRTStepGAsm(fn *asmFunc) (preemptInsts, entryInsts int, errs []string) 
 	}
 	preBlk := -1
 	for i := range fn.blocks {
-		if slices.Contains(fn.blocks[i].succs, sysmonBlk) && fn.blockHasSym(i, "rtPreemptFlag") {
+		if slices.Contains(fn.blocks[i].succs, sysmonBlk) {
 			preBlk = i
 			break
-		}
-	}
-	if preBlk < 0 {
-		for i := range fn.blocks {
-			if slices.Contains(fn.blocks[i].succs, sysmonBlk) {
-				preBlk = i
-				break
-			}
 		}
 	}
 	coldSkip := func(id int) bool {
@@ -50,7 +42,7 @@ func auditRTStepGAsm(fn *asmFunc) (preemptInsts, entryInsts int, errs []string) 
 	if preBlk < 0 {
 		errs = append(errs, "rtStepG missing predecessor block feeding rtSysmonParked")
 	} else if pPath, ok := fn.shortestPath(preBlk, func(id int) bool {
-		return id != preBlk && id != sysmonBlk && !fn.blockHasSym(id, "rtPreemptFlag")
+		return id != preBlk && id != sysmonBlk
 	}, func(id int) bool {
 		return id == preBlk || id == sysmonBlk || (coldSkip(id) && (fn.blockCalls(id, "runtime.rtStepGResume") || !fn.blockEndsWithRet(id)))
 	}); !ok || len(pPath) < 2 {
@@ -67,40 +59,33 @@ func auditRTStepGAsm(fn *asmFunc) (preemptInsts, entryInsts int, errs []string) 
 		}
 	}
 
-	p1, ok1 := fn.shortestPath(0, func(id int) bool { return fn.blockHasSym(id, "gMainM") }, func(id int) bool {
-		return coldSkip(id) && (fn.blockHasSym(id, "gMainM") || !fn.blockEndsWithRet(id))
+	p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == sysmonBlk }, func(id int) bool {
+		return coldSkip(id) && (id == sysmonBlk || !fn.blockEndsWithRet(id))
 	})
 	p2, ok2 := fn.shortestPath(sysmonBlk, func(id int) bool { return fn.blockCalls(id, "runtime.rtStepGResume") }, func(id int) bool {
 		return coldSkip(id) && (fn.blockCalls(id, "runtime.rtStepGResume") || !fn.blockEndsWithRet(id))
 	})
 	if ok1 && ok2 {
-		mid, okMid := fn.shortestPath(p1[len(p1)-1], func(id int) bool { return id == sysmonBlk }, func(id int) bool {
-			return coldSkip(id) && (id == sysmonBlk || !fn.blockEndsWithRet(id))
-		})
-		if !okMid {
-			errs = append(errs, "rtStepG could not trace gMainM -> rtSysmonParked path")
-		} else {
-			full := append(append(append([]int(nil), p1...), mid[1:]...), p2[1:]...)
-			var st instStats
-			for idx, id := range full {
-				for _, in := range fn.blocks[id].insts {
-					if idx == len(full)-1 && (in.isDirectCall || in.isTailCall) && in.callee == "runtime.rtStepGResume" {
-						break
-					}
-					st.addInst(in)
+		full := append(append([]int(nil), p1...), p2[1:]...)
+		var st instStats
+		for idx, id := range full {
+			for _, in := range fn.blocks[id].insts {
+				if idx == len(full)-1 && (in.isDirectCall || in.isTailCall) && in.callee == "runtime.rtStepGResume" {
+					break
 				}
-			}
-			entryInsts = st.insts
-			if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
-				errs = append(errs, fmt.Sprintf("rtStepG entry->resume fast path has barriers=%d atomics=%d calls=%v tails=%v, want all 0",
-					st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
-			}
-			if st.insts > 115 {
-				errs = append(errs, fmt.Sprintf("rtStepG entry->resume fast path = %d insts, budget <= 115", st.insts))
+				st.addInst(in)
 			}
 		}
+		entryInsts = st.insts
+		if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
+			errs = append(errs, fmt.Sprintf("rtStepG entry->resume fast path has barriers=%d atomics=%d calls=%v tails=%v, want all 0",
+				st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
+		}
+		if st.insts > 105 {
+			errs = append(errs, fmt.Sprintf("rtStepG entry->resume fast path = %d insts, budget <= 105", st.insts))
+		}
 	} else {
-		errs = append(errs, "rtStepG could not locate single-M entry->rtStepGResume path")
+		errs = append(errs, "rtStepG could not locate unified entry->rtStepGResume path")
 	}
 	return preemptInsts, entryInsts, errs
 }
@@ -125,7 +110,7 @@ func auditRTStepGResumeAsm(fn *asmFunc) (dispatchInsts int, errs []string) {
 		return 0, errs
 	}
 	noCold := func(id int) bool {
-		return !fn.blockHasAnyCall(id, "runtime.rtInitMainThread", "runtime.cframeIsOwnedSlow", "runtime.cframeIsInlineMultiM")
+		return !fn.blockHasAnyCall(id, "runtime.rtInitMainThread", "runtime.cframeIsOwnedSlow")
 	}
 	ep, ok := fn.shortestPath(0, func(id int) bool { return id == indirBlk }, noCold)
 	if !ok {
@@ -476,13 +461,15 @@ func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 			ws.barriers, ws.anyAtoms, ws.directCalls, ws.indirCalls))
 	}
 	for _, tc := range ws.tailCalls {
-		if tc != "runtime.gcAllocObjectSlow" && tc != "runtime.gcAllocObjectMultiM" {
-			errs = append(errs, fmt.Sprintf("gcAllocObject whole function has unexpected tailCall=%s (only gcAllocObjectSlow/gcAllocObjectMultiM allowed)", tc))
+		if tc != "runtime.gcAllocObjectSlow" {
+			errs = append(errs, fmt.Sprintf("gcAllocObject whole function has unexpected tailCall=%s (only gcAllocObjectSlow allowed)", tc))
 		}
 	}
 	for i := range fn.blocks {
-		if fn.blockHasSym(i, "gTLS") {
-			errs = append(errs, "gcAllocObject must not reference gTLS directly")
+		for _, bad := range []string{"gTLS", "rtSingleMainM", "gMainM", "tlv_get_addr", "__llgo.tls.cold"} {
+			if fn.blockHasSym(i, bad) {
+				errs = append(errs, fmt.Sprintf("gcAllocObject must not reference %s", bad))
+			}
 		}
 	}
 	bumpBlk := -1
@@ -497,7 +484,7 @@ func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 		return 0, errs
 	}
 	noSlow := func(id int) bool {
-		return !fn.blockHasAnyCall(id, "runtime.gcAllocObjectSlow", "runtime.gcAllocObjectMultiM")
+		return !fn.blockHasAnyCall(id, "runtime.gcAllocObjectSlow")
 	}
 	p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == bumpBlk }, func(id int) bool {
 		return noSlow(id) && (id == bumpBlk || !fn.blockEndsWithRet(id))
@@ -513,8 +500,8 @@ func auditGCAllocObjectAsm(fn *asmFunc) (tlabInsts int, errs []string) {
 		errs = append(errs, fmt.Sprintf("gcAllocObject TLAB fast path has barriers=%d atomics=%d calls=%v tails=%v indir=%d, want all 0",
 			st.barriers, st.anyAtoms, st.directCalls, st.tailCalls, st.indirCalls))
 	}
-	if st.insts > 44 {
-		errs = append(errs, fmt.Sprintf("gcAllocObject TLAB fast path = %d insts, budget <= 44", st.insts))
+	if st.insts > 36 {
+		errs = append(errs, fmt.Sprintf("gcAllocObject TLAB fast path = %d insts, budget <= 36", st.insts))
 	}
 	return tlabInsts, errs
 }

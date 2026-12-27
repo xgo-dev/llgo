@@ -71,9 +71,6 @@ type poppedTimer struct {
 
 //go:nosplit
 func rtTimerCurM() *mState {
-	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
-		return &gMainM
-	}
 	return gTLS.m
 }
 

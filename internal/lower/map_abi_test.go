@@ -150,14 +150,21 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatal("missing lowered MapOpsAll")
 			}
 
+			tlsExtra := 0
+			tlsDeclSuffix := ""
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				tlsExtra = 1
+				tlsDeclSuffix = ", ptr swiftself nonnull dereferenceable(64)"
+			}
+
 			// 1. runtime.makemap(rtti.type.*, hintWord, nil) -> ptr (6 maps created).
 			makes := findCallsBySym(fn, "runtime.makemap")
 			if len(makes) != 6 {
 				t.Fatalf("expected 6 runtime.makemap calls, got %d", len(makes))
 			}
 			for _, c := range makes {
-				if c.NumArgs() != 3 {
-					t.Fatalf("runtime.makemap expected 3 args (t, hint, m), got %d", c.NumArgs())
+				if c.NumArgs() != 3+tlsExtra {
+					t.Fatalf("runtime.makemap expected %d args (t, hint, m[, tls]), got %d", 3+tlsExtra, c.NumArgs())
 				}
 				arg0 := fn.Value(c.ArgID(0))
 				if arg0.Op != lir.OpSymAddr || !strings.HasPrefix(arg0.AuxSym, "rtti.type.") {
@@ -190,8 +197,8 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				}
 			}
 			for _, c := range acc1 {
-				if c.NumArgs() != 3 {
-					t.Fatalf("runtime.mapaccess1 expected 3 args, got %d", c.NumArgs())
+				if c.NumArgs() != 3+tlsExtra {
+					t.Fatalf("runtime.mapaccess1 expected %d args, got %d", 3+tlsExtra, c.NumArgs())
 				}
 				if cgu.Type(c.TypeID).Kind() != lir.PhysPtr {
 					t.Fatalf("runtime.mapaccess1 ret kind = %v, want PhysPtr", cgu.Type(c.TypeID).Kind())
@@ -211,8 +218,8 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 					intFast, len(acc2Int), len(acc2Str))
 			}
 			for _, c := range append(append([]*lir.Value(nil), acc2Int...), acc2Str...) {
-				if c.NumArgs() != 3 {
-					t.Fatalf("%s expected 3 args, got %d", c.AuxSym, c.NumArgs())
+				if c.NumArgs() != 3+tlsExtra {
+					t.Fatalf("%s expected %d args, got %d", c.AuxSym, 3+tlsExtra, c.NumArgs())
 				}
 				if !c.HasFlag(lir.FlagNoUnwind) {
 					t.Fatalf("fast mapaccess2 %s must carry FlagNoUnwind", c.AuxSym)
@@ -241,7 +248,7 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 					1, 2, want64, want32, len(assigns), len(assignsStr), len(assigns64), len(assigns32))
 			}
 			for _, c := range assigns {
-				if c.NumArgs() != 3 || cgu.Type(c.TypeID).Kind() != lir.PhysPtr {
+				if c.NumArgs() != 3+tlsExtra || cgu.Type(c.TypeID).Kind() != lir.PhysPtr {
 					t.Fatalf("runtime.mapassign sig mismatch: args=%d ret=%s", c.NumArgs(), cgu.Type(c.TypeID))
 				}
 				if arg0 := fn.Value(c.ArgID(0)); arg0.Op != lir.OpSymAddr || !strings.HasPrefix(arg0.AuxSym, "rtti.type.") {
@@ -260,18 +267,18 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 			dels := findCallsBySym(fn, "runtime.mapdelete")
 			delsStr := findCallsBySym(fn, "runtime.mapdelete_faststr")
 			dels32 := findCallsBySym(fn, "runtime.mapdelete_fast32")
-			if len(dels) != 1 || dels[0].NumArgs() != 3 || fn.Value(dels[0].ArgID(2)).Op != lir.OpStackAlloc ||
-				len(delsStr) != 1 || delsStr[0].NumArgs() != 3 ||
-				len(dels32) != 1 || dels32[0].NumArgs() != 3 {
+			if len(dels) != 1 || dels[0].NumArgs() != 3+tlsExtra || fn.Value(dels[0].ArgID(2)).Op != lir.OpStackAlloc ||
+				len(delsStr) != 1 || delsStr[0].NumArgs() != 3+tlsExtra ||
+				len(dels32) != 1 || dels32[0].NumArgs() != 3+tlsExtra {
 				t.Fatalf("unexpected mapdelete calls: generic=%d faststr=%d fast32=%d", len(dels), len(delsStr), len(dels32))
 			}
 			clears := findCallsBySym(fn, "runtime.mapclear")
-			if len(clears) != 1 || clears[0].NumArgs() != 2 ||
+			if len(clears) != 1 || clears[0].NumArgs() != 2+tlsExtra ||
 				!strings.HasPrefix(fn.Value(clears[0].ArgID(0)).AuxSym, "rtti.type.") {
 				t.Fatalf("unexpected runtime.mapclear call: %+v", clears)
 			}
 			lens := findCallsBySym(fn, "runtime.maplen")
-			if len(lens) != 1 || lens[0].NumArgs() != 1 {
+			if len(lens) != 1 || lens[0].NumArgs() != 1+tlsExtra {
 				t.Fatalf("unexpected runtime.maplen call: %+v", lens)
 			}
 
@@ -281,7 +288,7 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatalf("expected 2 runtime.mapiterinit calls, got %d", len(iterInits))
 			}
 			for _, c := range iterInits {
-				if c.NumArgs() != 3 ||
+				if c.NumArgs() != 3+tlsExtra ||
 					!strings.HasPrefix(fn.Value(c.ArgID(0)).AuxSym, "rtti.type.") ||
 					fn.Value(c.ArgID(2)).Op != lir.OpStackAlloc {
 					t.Fatalf("unexpected runtime.mapiterinit args: n=%d arg0=%v arg2=%v",
@@ -293,7 +300,7 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatalf("expected 2 runtime.mapiternext calls, got %d", len(iterNexts))
 			}
 			for _, c := range iterNexts {
-				if c.NumArgs() != 1 || cgu.Type(c.TypeID).Kind() != lir.PhysVoid {
+				if c.NumArgs() != 1+tlsExtra || cgu.Type(c.TypeID).Kind() != lir.PhysVoid {
 					t.Fatalf("unexpected runtime.mapiternext sig: args=%d ret=%s", c.NumArgs(), cgu.Type(c.TypeID))
 				}
 			}
@@ -319,18 +326,18 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				wordTy = "i32"
 			}
 			for _, wantDecl := range []string{
-				`declare ptr @"runtime.makemap"(ptr, ` + wordTy + `, ptr)`,
-				`declare ptr @"runtime.mapaccess1"(ptr, ptr, ptr)`,
-				`declare ptr @"runtime.mapaccess1_fast32"(ptr, ptr, i32)`,
-				`declare { ptr, i1 } @"runtime.mapaccess2` + intFast + `"(ptr, ptr, ` + wordTy + `)`,
-				`declare ptr @"runtime.mapassign"(ptr, ptr, ptr)`,
-				`declare ptr @"runtime.mapassign` + intFast + `"(ptr, ptr, ` + wordTy + `)`,
-				`declare void @"runtime.mapdelete"(ptr, ptr, ptr)`,
-				`declare void @"runtime.mapdelete_fast32"(ptr, ptr, i32)`,
-				`declare void @"runtime.mapclear"(ptr, ptr)`,
-				`declare ` + wordTy + ` @"runtime.maplen"(ptr)`,
-				`declare void @"runtime.mapiterinit"(ptr, ptr, ptr)`,
-				`declare void @"runtime.mapiternext"(ptr)`,
+				`declare ptr @"runtime.makemap"(ptr, ` + wordTy + `, ptr` + tlsDeclSuffix + `)`,
+				`declare ptr @"runtime.mapaccess1"(ptr, ptr, ptr` + tlsDeclSuffix + `)`,
+				`declare ptr @"runtime.mapaccess1_fast32"(ptr, ptr, i32` + tlsDeclSuffix + `)`,
+				`declare { ptr, i1 } @"runtime.mapaccess2` + intFast + `"(ptr, ptr, ` + wordTy + tlsDeclSuffix + `)`,
+				`declare ptr @"runtime.mapassign"(ptr, ptr, ptr` + tlsDeclSuffix + `)`,
+				`declare ptr @"runtime.mapassign` + intFast + `"(ptr, ptr, ` + wordTy + tlsDeclSuffix + `)`,
+				`declare void @"runtime.mapdelete"(ptr, ptr, ptr` + tlsDeclSuffix + `)`,
+				`declare void @"runtime.mapdelete_fast32"(ptr, ptr, i32` + tlsDeclSuffix + `)`,
+				`declare void @"runtime.mapclear"(ptr, ptr` + tlsDeclSuffix + `)`,
+				`declare ` + wordTy + ` @"runtime.maplen"(ptr` + tlsDeclSuffix + `)`,
+				`declare void @"runtime.mapiterinit"(ptr, ptr, ptr` + tlsDeclSuffix + `)`,
+				`declare void @"runtime.mapiternext"(ptr` + tlsDeclSuffix + `)`,
 			} {
 				if !strings.Contains(ir, wantDecl) {
 					t.Errorf("LLVM IR missing exact runtime declaration %s", wantDecl)

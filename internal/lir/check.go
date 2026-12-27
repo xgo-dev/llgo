@@ -356,6 +356,12 @@ func checkFuncSig(c *CGU, ctx string, sig FuncSig) error {
 		if (p.IsByVal() || p.IsSRet()) && p.ByValSize <= 0 {
 			return fmt.Errorf("lir: %s param[%d] ByVal/SRet requires positive ByValSize", ctx, i)
 		}
+		if p.DerefBytes < 0 {
+			return fmt.Errorf("lir: %s param[%d] negative DerefBytes %d", ctx, i, p.DerefBytes)
+		}
+		if p.DerefBytes > 0 && c.types[p.TypeID].kind != PhysPtr {
+			return fmt.Errorf("lir: %s param[%d] DerefBytes=%d requires PhysPtr", ctx, i, p.DerefBytes)
+		}
 	}
 	for i, rt := range sig.Results {
 		if !c.ValidTypeID(rt) || c.types[rt].kind == PhysVoid {

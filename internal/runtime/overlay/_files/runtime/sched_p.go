@@ -218,7 +218,7 @@ func rtAcquireIdleP(prefer *pState) *pState {
 func rtAttachP(mp *mState, pp *pState) {
 	mp.oldP = unsafe.Pointer(pp)
 	rtAtomicStorePtr(&pp.m, unsafe.Pointer(mp))
-	rtAtomicStorePtr(&mp.p, unsafe.Pointer(pp))
+	rtSetMP(mp, pp)
 }
 
 // rtReleasePCommon releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
@@ -285,8 +285,7 @@ func rtReleasePIdle(mp *mState) {
 	if mp == nil {
 		return
 	}
-	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
-	if pp != nil {
+	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, false, false)
 	}
 }
@@ -613,7 +612,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	// even under GOMAXPROCS == 1, without counting an already-woken worker in
 	// rtLockedWorkerMs before the done/seq Dekker check inside the wait loop.
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
-	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	extWait := mp.id < 0
@@ -679,7 +678,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
-	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	extPoll := pollNet && mp.id < 0
@@ -731,7 +730,7 @@ func rtLockedMYield(mp *mState) {
 	if counted {
 		rtAtomicXadd32(&rtLockedMs, 1)
 	}
-	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	prevPanic := mp.activePanic

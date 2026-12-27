@@ -292,11 +292,15 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			gotByName[f.Name()] = offs[i]
 		}
 		wantFields := map[string]int64{
-			"gcFrame":    want.GCFrameOffset,
-			"suspFrame":  want.SuspFrameOffset,
-			"m":          want.CurMOffset,
-			"curG":       want.CurGOffset,
-			"closureCtx": want.ClosureCtxOffset,
+			"gcFrame":     want.GCFrameOffset,
+			"suspFrame":   want.SuspFrameOffset,
+			"m":           want.CurMOffset,
+			"curG":        want.CurGOffset,
+			"closureCtx":  want.ClosureCtxOffset,
+			"p":           want.CurPOffset,
+			"mcache":      want.MCacheOffset,
+			"preemptFlag": want.PreemptFlagOffset,
+			"_pad":        want.PreemptFlagOffset + 4,
 		}
 		if len(fields) != len(wantFields) {
 			t.Fatalf("ws=%d: sched.go tlsState has %d fields, want %d", ws, len(fields), len(wantFields))

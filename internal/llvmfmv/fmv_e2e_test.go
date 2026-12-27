@@ -453,10 +453,10 @@ func main() {
 			if rtArt == nil || rtArt.IR == "" {
 				t.Fatalf("%s/amd64 missing runtime IR", goos)
 			}
-			if !strings.Contains(rtArt.IR, `call void @"internal/cpu.doinit"()`) {
+			if !strings.Contains(rtArt.IR, `call void @"internal/cpu.doinit"(ptr swiftself nonnull dereferenceable(64)`) {
 				t.Errorf("%s/amd64 runtime IR does not call internal/cpu.doinit()", goos)
 			}
-			if !strings.Contains(rtArt.IR, `define hidden void @"runtime.cpuInitDerivedX86"()`) {
+			if !strings.Contains(rtArt.IR, `define hidden void @"runtime.cpuInitDerivedX86"(ptr swiftself nonnull dereferenceable(64)`) {
 				t.Errorf("%s/amd64 runtime IR missing runtime.cpuInitDerivedX86()", goos)
 			}
 
@@ -464,10 +464,10 @@ func main() {
 			if cpuArt == nil || cpuArt.IR == "" {
 				t.Fatalf("%s/amd64 missing internal/cpu IR", goos)
 			}
-			if !strings.Contains(cpuArt.IR, `call { i32, i32, i32, i32 } @"internal/cpu.cpuid"(i32 1, i32 0)`) {
+			if !strings.Contains(cpuArt.IR, `call { i32, i32, i32, i32 } @"internal/cpu.cpuid"(i32 1, i32 0, ptr swiftself nonnull dereferenceable(64)`) {
 				t.Errorf("%s/amd64 internal/cpu IR missing cpuid(1, 0) call", goos)
 			}
-			if !strings.Contains(cpuArt.IR, `call { i32, i32 } @"internal/cpu.xgetbv"()`) {
+			if !strings.Contains(cpuArt.IR, `call { i32, i32 } @"internal/cpu.xgetbv"(ptr swiftself nonnull dereferenceable(64)`) {
 				t.Errorf("%s/amd64 internal/cpu IR missing xgetbv() call", goos)
 			}
 

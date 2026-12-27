@@ -144,6 +144,30 @@ func (e *emitter) funcReturnType(sig lir.FuncSig) (string, error) {
 	}
 }
 
+func paramsHaveSwiftSelf(params []lir.ParamSpec) bool {
+	for _, p := range params {
+		if p.IsSwiftSelf() {
+			return true
+		}
+	}
+	return false
+}
+
+// omitZeroSizedGoParam omits 0-byte aggregate parameters ({}, [0 x T]) from
+// swiftself-bearing CCGo signatures. On AArch64 -O0 GlobalISel, LLVM 23
+// misassigns trailing swiftself arguments following a 0-byte param to a GPR
+// (x0..x7) instead of x20; omitting 0-byte params in LLVM IR is ABI-identical
+// on the wire (0 regs, 0 stack slots) and prevents the GlobalISel mismatch.
+func (e *emitter) omitZeroSizedGoParam(cc lir.CallConv, params []lir.ParamSpec, idx int, tyID lir.TypeID) bool {
+	if cc != lir.CCGo || !paramsHaveSwiftSelf(params) {
+		return false
+	}
+	if idx >= 0 && idx < len(params) && (params[idx].IsSwiftSelf() || params[idx].IsSRet()) {
+		return false
+	}
+	return e.cgu.Type(tyID).Size() == 0
+}
+
 func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	var parts []string
 	if p.IsSRet() {
@@ -168,6 +192,12 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	}
 	if p.IsSwiftSelf() {
 		parts = append(parts, "swiftself")
+	}
+	if p.IsNonNull() {
+		parts = append(parts, "nonnull")
+	}
+	if p.DerefBytes > 0 {
+		parts = append(parts, fmt.Sprintf("dereferenceable(%d)", p.DerefBytes))
 	}
 	return strings.Join(parts, " ")
 }

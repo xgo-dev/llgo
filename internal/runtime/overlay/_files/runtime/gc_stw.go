@@ -191,6 +191,9 @@ func gcAfterCOWForkInChild() {
 			mp.locks = 1
 		}
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
+		if t := mp.tls; t != nil {
+			rtAtomicStoreSeq32(&t.preemptFlag, 0)
+		}
 	}
 }
 

@@ -221,8 +221,14 @@ func TestLowerShadowConstStringNoOverflowAndCmpStringUnpack(t *testing.T) {
 			if v.Op == lir.OpStackAlloc && v.AuxSym == "gc_shadow_frame" {
 				shadowFrame = v.ID
 			}
-			if v.Op == lir.OpCall && v.AuxSym == "runtime.cmpstring" && v.NumArgs() != 4 {
-				t.Fatalf("expected unpacked 4-arg runtime.cmpstring call, got %d args", v.NumArgs())
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.cmpstring" {
+				wantCmpArgs := 4
+				if lower.TargetSupportsSwiftSelfTLS(spec) {
+					wantCmpArgs = 5
+				}
+				if v.NumArgs() != wantCmpArgs {
+					t.Fatalf("expected unpacked %d-arg runtime.cmpstring call, got %d args", wantCmpArgs, v.NumArgs())
+				}
 			}
 		}
 	}

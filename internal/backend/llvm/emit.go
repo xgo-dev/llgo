@@ -73,7 +73,6 @@ type emitter struct {
 	funcCABIPlans  map[string]*cabi.Plan
 	autoFuncs      map[string]*autoFuncDecl
 	refExtGlobals  map[string]bool
-	coldTLSHelpers map[string]bool
 
 	attrGroups  []string
 	attrGroupID map[string]int
@@ -180,9 +179,6 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 			return "", err
 		}
 	}
-
-	// Module-internal cold TLS helpers synthesized for non-entry Mach-O TLS accesses.
-	e.emitColdTLSHelpers()
 
 	// Auto-declared external globals (deterministic sorted order).
 	// Emit unsized `[0 x i8]` rather than 1-byte `i8` so LLVM AA / InstCombine
@@ -537,8 +533,12 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
 	e.out.WriteByte(' ')
 	e.out.WriteString(quoteSym(sym))
 	e.out.WriteByte('(')
+	emitted := 0
 	for i, pt := range decl.paramTys {
-		if i > 0 {
+		if i < len(decl.paramSpecs) && e.omitZeroSizedGoParam(decl.callConv, decl.paramSpecs, i, decl.paramSpecs[i].TypeID) {
+			continue
+		}
+		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
 		e.out.WriteString(pt)
@@ -551,9 +551,10 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
 		if i < len(decl.immArgs) && decl.immArgs[i] {
 			e.out.WriteString(" immarg")
 		}
+		emitted++
 	}
 	if decl.variadic {
-		if len(decl.paramTys) > 0 {
+		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
 		e.out.WriteString("...")

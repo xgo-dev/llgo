@@ -1,13 +1,13 @@
 ; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
 ; Regenerate intentionally with: go test ./internal/dag -run TestIRShowcaseFullSnapshot -update-ir-snapshots
 
-define hidden void @"main.ShowcaseSIMDDirectAndMasks"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr captures(none) %arg3, ptr captures(none) %arg4, ptr captures(none) %arg5, ptr captures(none) %arg6, ptr captures(none) %arg7) {
+define hidden void @"main.ShowcaseSIMDDirectAndMasks"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr captures(none) %arg3, ptr captures(none) %arg4, ptr captures(none) %arg5, ptr captures(none) %arg6, ptr captures(none) %arg7, ptr swiftself nonnull dereferenceable(64) %arg8) {
 bb0:
   %v0 = icmp eq ptr %arg0, null
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb2:
   %v2 = load <4 x i32>, ptr %arg0, align 4
@@ -15,7 +15,7 @@ bb2:
   %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
   br i1 %v4, label %bb3, label %bb4
 bb3:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb4:
   %v5 = load <4 x i32>, ptr %arg1, align 4
@@ -33,7 +33,7 @@ bb4:
   %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
   br i1 %v17, label %bb5, label %bb6
 bb5:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb6:
   store <4 x i32> %v15, ptr %arg5, align 4
@@ -41,7 +41,7 @@ bb6:
   %v19 = call i1 @"llvm.expect.i1"(i1 %v18, i1 false)
   br i1 %v19, label %bb7, label %bb8
 bb7:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb8:
   %v20 = load <8 x i16>, ptr %arg2, align 2
@@ -49,7 +49,7 @@ bb8:
   %v22 = call i1 @"llvm.expect.i1"(i1 %v21, i1 false)
   br i1 %v22, label %bb9, label %bb10
 bb9:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb10:
   %v23 = load <8 x i16>, ptr %arg3, align 2
@@ -58,7 +58,7 @@ bb10:
   %v26 = call i1 @"llvm.expect.i1"(i1 %v25, i1 false)
   br i1 %v26, label %bb11, label %bb12
 bb11:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb12:
   store <8 x i16> %v24, ptr %arg6, align 2
@@ -66,7 +66,7 @@ bb12:
   %v28 = call i1 @"llvm.expect.i1"(i1 %v27, i1 false)
   br i1 %v28, label %bb13, label %bb14
 bb13:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb14:
   %v29 = load <4 x float>, ptr %arg4, align 4
@@ -75,22 +75,22 @@ bb14:
   %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
   br i1 %v32, label %bb15, label %bb16
 bb15:
-  call void @"runtime.checkNil"(ptr null) cold
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
   unreachable
 bb16:
   store <4 x float> %v30, ptr %arg7, align 4
   ret void
 }
 
-define hidden void @"main.ShowcaseSIMD5FormsAndFMV"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2) {
+define hidden void @"main.ShowcaseSIMD5FormsAndFMV"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i1 @"(simd/archsimd.X86Features).AVX"({} zeroinitializer) nounwind
+  %v0 = call i1 @"(simd/archsimd.X86Features).AVX"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br i1 %v0, label %bb1, label %bb2
 bb1:
-  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_avx"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2)
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_avx"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret void
 bb2:
-  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_base"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2)
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_base"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret void
 }
 

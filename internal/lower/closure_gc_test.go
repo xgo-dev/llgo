@@ -56,8 +56,21 @@ func TestClosureEnvRegisteredAsGCRoot(t *testing.T) {
 	if countCallPrefix(lf, "runtime.gcPush") != 1 {
 		t.Fatalf("expected shadow frame push rooting closure env across safepoint, got %d gcPush calls", countCallPrefix(lf, "runtime.gcPush"))
 	}
-	if countCallSym(lf, "runtime.getClosureCtx") != 1 {
-		t.Fatalf("expected 1 runtime.getClosureCtx call, got %d", countCallSym(lf, "runtime.getClosureCtx"))
+	if countCallSym(lf, "runtime.getClosureCtx") != 0 {
+		t.Fatalf("expected 0 runtime.getClosureCtx calls on swiftself target (inlined off %%tls), got %d", countCallSym(lf, "runtime.getClosureCtx"))
+	}
+	sawClosureLoad := false
+	for bi := range lf.NumBlocks() {
+		blk := lf.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpFieldPtr && v.AuxSym == "tls.closureCtx" {
+				sawClosureLoad = true
+			}
+		}
+	}
+	if !sawClosureLoad {
+		t.Fatal("expected inline tls.closureCtx field load off swiftself tls")
 	}
 }
 

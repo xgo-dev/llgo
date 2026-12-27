@@ -113,11 +113,15 @@ func TestLowerFlagStackMapNativeAndWasm(t *testing.T) {
 			sawCtrlStore := false
 			sawDirPtrStore := false
 			const wantCtrl int64 = -0x7f7f7f7f7f7f7f80
+			wantMakeArgs := 3
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				wantMakeArgs = 4
+			}
 			for bi := range fn.NumBlocks() {
 				b := fn.BlockAt(bi)
 				for vi := range b.NumValues() {
 					v := b.Value(vi)
-					if v.Op == lir.OpCall && v.AuxSym == "runtime.makemap" && v.NumArgs() == 3 {
+					if v.Op == lir.OpCall && v.AuxSym == "runtime.makemap" && v.NumArgs() == wantMakeArgs {
 						arg2 := fn.Value(v.ArgID(2))
 						if arg2.Op == lir.OpStackAlloc && arg2.AuxInt == tc.wantTotalSz {
 							stackSlotID = arg2.ID

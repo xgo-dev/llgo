@@ -46,32 +46,27 @@ func isAtomicOrFutexHelper(name string) bool {
 	return false
 }
 
+var tlsInitAllowedFuncs = map[string]bool{
+	"rtInitMainThread": true, "rtWorkerEntry": true, "rtAttachForeignM": true,
+	"rtExtThreadDestructor": true, "rtSysmonEntry": true,
+}
+
 // auditedStructFields lists cross-M shared g/mState/pState/chan fields whose
 // accesses must go through rtAtomic* / osFutex* helpers outside explicit
 // single-thread initialization functions. mState.cState, mState.p, and pState.m
 // fail closed if a receiver type cannot be resolved, preventing silent exemptions.
 var auditedStructFields = []structFieldRule{
 	{structName: "g", fieldName: "isMainCoro", mode: atomicReadWrite, unambiguousField: true},
-	{
-		structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true,
-		initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true},
-	},
+	{structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true}},
 	{structName: "mState", fieldName: "retakePending", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "syscallTick", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "inSyscallDetached", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "parkFutex", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "tlabSeq", mode: atomicSeqlockSingleWriter, unambiguousField: true},
-	{
-		structName: "mState", fieldName: "p", mode: atomicWriteOnly,
-		failClosedOnUnknown: true,
-		initAllowedFuncs:    map[string]bool{"rtInitMainThread": true},
-		crossMReadMustAtom:  map[string]bool{"rtSysmonScanMs": true},
-	},
-	{
-		structName: "pState", fieldName: "m", mode: atomicReadWrite,
-		failClosedOnUnknown: true,
-		initAllowedFuncs:    map[string]bool{"rtInitMainThread": true},
-	},
+	{structName: "mState", fieldName: "p", mode: atomicWriteOnly, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true}, crossMReadMustAtom: map[string]bool{"rtSysmonScanMs": true}},
+	{structName: "tlsState", fieldName: "p", mode: atomicWriteOnly, failClosedOnUnknown: true, initAllowedFuncs: tlsInitAllowedFuncs},
+	{structName: "tlsState", fieldName: "preemptFlag", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: tlsInitAllowedFuncs},
+	{structName: "pState", fieldName: "m", mode: atomicReadWrite, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true}},
 	{structName: "pState", fieldName: "directHandoffs", mode: atomicWriteOnly, unambiguousField: true},
 	{structName: "rtChan", fieldName: "closedFlag", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "pollDesc", fieldName: "atomicInfo", mode: atomicReadWrite, unambiguousField: true},

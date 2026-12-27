@@ -471,16 +471,15 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 }
 
 //go:nosplit
-func rtPollWakeIfNoOwner() {
+func rtPollWakeIfNoOwner(t *tlsState, mp *mState) {
 	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
 	if rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
 		return
 	}
-	mp := rtCurrentM()
 	if mp != nil && mp.inWorkerLoop {
-		pp := (*pState)(mp.p)
+		pp := (*pState)(t.p)
 		if pp != nil && pRunqEmpty(pp) && rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
 			return
 		}
@@ -537,7 +536,7 @@ func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
 		if st == pollParkRetry {
 			continue
 		}
-		rtPollWakeIfNoOwner()
+		rtPollWakeIfNoOwner(&gTLS, gTLS.m)
 		return coroSuspended
 	}
 }
@@ -547,15 +546,21 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if ctx == 0 {
 		return pollErrClosing
 	}
-	rtPreemptBumpRunSeq(gTLS.m)
+	t := &gTLS
+	mp := t.m
+	rtPreemptBumpRunSeq(mp)
 	pd := (*pollDesc)(unsafe.Pointer(ctx))
 	if err := rtPollCheckErr(pd, mode); err != pollNoError {
 		return err
 	}
-	gp := rtCurrentG()
+	gp := (*g)(t.curG)
+	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
+		gp = &rtSched.mainG
+	}
 	seq := rtAtomicLoad64(&pd.seq)
 
-	if rtCanSuspend() {
+	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	if canSusp {
 		for {
 			st, err := rtPollTryPark(pd, mode, gp, seq, true)
 			if st == pollParkDone {
@@ -565,7 +570,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 				continue
 			}
 			var frame unsafe.Pointer
-			if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
+			if !gp.hasFlag(gFlagInlineLeaf) {
 				frame = initInlinePollLeaf(gp, pd, seq)
 			} else {
 				f := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
@@ -573,7 +578,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 				frame = unsafe.Pointer(f)
 			}
 			netpollArm(pd, mode)
-			rtPollWakeIfNoOwner()
+			rtPollWakeIfNoOwner(t, mp)
 			pc := rtLeafPollWaitResumePC
 			if pc == 0 {
 				pc = rtResumeCodePtr(leafPollWaitResume)
@@ -586,7 +591,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 		}
 	}
 
-	mp, gpp, readyPtr := rtCurrentM(), rtPollSlot(pd, mode), pollReadyPtr()
+	gpp, readyPtr := rtPollSlot(pd, mode), pollReadyPtr()
 	firstPoll := true
 	for {
 		var parkSeq uint32
