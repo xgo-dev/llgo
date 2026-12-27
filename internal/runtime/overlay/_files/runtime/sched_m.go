@@ -442,6 +442,11 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		if curP != nil {
+			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 && gcWorkerRunDedicatedMark(mp, curP, done) {
+				rechecked = false
+				cachesFlushed = false
+				continue
+			}
 			gp := rtFindRunnableWorker(mp, true, false)
 			if gp != nil {
 				rechecked = false
@@ -466,6 +471,11 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		if curP != nil {
+			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 && gcWorkerRunIdleMark(mp, curP, done) {
+				rechecked = false
+				cachesFlushed = false
+				continue
+			}
 			selfBit := uint64(1) << uint32(curP.id)
 			canSpin := (rtAtomicLoad64(&rtRunningPMask)&^selfBit) != 0 ||
 				rtAtomicLoadRelaxed32(&rtDetachedMs) != 0 ||
@@ -653,7 +663,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		canSleep := waitNs != 0 &&
 			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
-			(needWork || !hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork()))
+			(needWork || !hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() && !gcHasPendingMarkWork()))
 		if canSleep {
 			if mp.isMain {
 				stillActive := rtHasActiveNonMainWork() || needWork || nextDeadline > 0 || rtPollWaiterCount() > 0

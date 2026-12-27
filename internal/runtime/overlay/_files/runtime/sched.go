@@ -116,8 +116,13 @@ type mState struct {
 	extNode unsafe.Pointer
 	cbStack unsafe.Pointer
 
+	// Per-M concurrent GC write-barrier buffer, local grey workbuf, and assist debt.
+	wbBuf        unsafe.Pointer
+	gcWorkBuf    unsafe.Pointer
+	gcAssistDebt int64
+
 	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [112]byte
+	_padEnd [88]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
@@ -422,7 +427,12 @@ func gcWriteBarrier(dst, val unsafe.Pointer) {
 	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil {
 		return
 	}
-	if oldVal := *(*unsafe.Pointer)(dst); oldVal != nil {
+	oldVal := *(*unsafe.Pointer)(dst)
+	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcWBBufferPair(oldVal, val)
+		return
+	}
+	if oldVal != nil {
 		gcShade(oldVal)
 	}
 	if val != nil {

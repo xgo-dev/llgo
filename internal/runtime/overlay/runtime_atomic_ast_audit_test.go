@@ -73,12 +73,16 @@ var auditedStructFields = []structFieldRule{
 	{structName: "pollDesc", fieldName: "rg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
 	{structName: "pollDesc", fieldName: "wg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
 	{structName: "waitq", fieldName: "head", mode: atomicWriteOnly, crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true}},
+	{structName: "gcSpan", fieldName: "active", mode: atomicReadWrite, unambiguousField: true},
 }
 
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
 // never be read or written without an atomic or futex helper.
 var auditedGlobals = []string{
 	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters", "gcForkState", "gcForkWaiters",
+	"gcConcState", "gcConcMarkingFlag", "gcConcCycleSeq", "gcConcWorkersActive",
+	"gcConcBgWorkers", "gcConcTargetWorkers", "gcConcTermWanted",
+	"gcWorkFullTop", "gcWorkFreeTop", "gcWorkFullCnt", "gcMarkOverflowFlag", "gcMarkNewSpans",
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtSpinningMs", "rtWatchdogArmed",

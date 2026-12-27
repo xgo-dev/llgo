@@ -656,7 +656,7 @@ func rtSetMemoryLimit(in int64) int64 {
 	var deadList *gcSpan
 	needGC := false
 	if newLim < gcMemLimitOff && lowered {
-		if gcIsNativeOS() && gcPendingMappedBytesLocked() > newLim {
+		if gcIsNativeOS() && rtAtomicLoad32(&gcPhase) == gcPhaseOff && gcPendingMappedBytesLocked() > newLim {
 			idleCap := gcMemLimitIdleCapLocked(newLim)
 			if gcIdlePoolBytesLocked() > idleCap {
 				gcTrimIdleToBudgetLocked(idleCap)
@@ -674,10 +674,61 @@ func rtSetMemoryLimit(in int64) int64 {
 	if deadList != nil {
 		gcFreeDetachedSpansUnlocked(deadList)
 	}
-	if needGC && rtAtomicLoadRelaxed32(&gcInProgress) == 0 && rtAtomicLoad32(&gcPhase) == gcPhaseOff {
+	if needGC && rtAtomicLoadRelaxed32(&gcInProgress) == 0 && rtAtomicLoad32(&gcPhase) == gcPhaseOff && rtAtomicLoadRelaxed32(&gcConcState) == gcConcIdle {
 		if mp := gTLS.m; mp == nil || mp.locks == 0 {
 			gcCollect()
 		}
 	}
 	return prev
+}
+
+//go:nosplit
+func gcEffectivePercent() int64 {
+	if !gcPercentSet {
+		return 100
+	}
+	return gcPercentVal
+}
+
+//go:nosplit
+func gcMinTarget() uint64 {
+	if gcIsNativeOS() {
+		return gcMinTargetNative
+	}
+	return gcMinTargetFreestanding
+}
+
+//go:linkname debugSetGCPercent runtime/debug.setGCPercent
+//go:nosplit
+func debugSetGCPercent(in int32) int32 {
+	return int32(rtSetGCPercent(int64(in)))
+}
+
+//go:nosplit
+func rtSetGCPercent(pct int64) int64 {
+	gcHeapLock.lock()
+	prev := gcEffectivePercent()
+	gcPercentVal = pct
+	gcPercentSet = true
+	gcUpdateTrigger()
+	gcHeapLock.unlock()
+	return prev
+}
+
+//go:nosplit
+func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
+	gcHeapLock.lock()
+	if osBytes != nil {
+		*osBytes = gcOSHeapBytes
+	}
+	if liveSpans != nil {
+		*liveSpans = gcLiveSpans
+	}
+	if freedSpans != nil {
+		*freedSpans = gcFreedSpans
+	}
+	if nextTarget != nil {
+		*nextTarget = rtAtomicLoad64(&gcNextTarget)
+	}
+	gcHeapLock.unlock()
 }

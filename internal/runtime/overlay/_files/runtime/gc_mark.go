@@ -156,6 +156,10 @@ func gcShade(ptr unsafe.Pointer) {
 	if ptr == nil {
 		return
 	}
+	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcWBBufferPtr(ptr)
+		return
+	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
 		if gcStackObjLen > 0 {
@@ -199,6 +203,10 @@ func gcShadeRangeWords(base unsafe.Pointer, size uintptr) {
 	if base == nil || size < ptrSz {
 		return
 	}
+	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcWBBufferRange(base, size)
+		return
+	}
 	rem := uintptr(base) & (ptrSz - 1)
 	var off uintptr
 	if rem != 0 {
@@ -224,11 +232,15 @@ func rtGCWriteBarrier(slot *unsafe.Pointer, val unsafe.Pointer) {
 	}
 	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		oldVal := *slot
-		if oldVal != nil {
-			gcShade(oldVal)
-		}
-		if val != nil {
-			gcShade(val)
+		if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+			gcWBBufferPair(oldVal, val)
+		} else {
+			if oldVal != nil {
+				gcShade(oldVal)
+			}
+			if val != nil {
+				gcShade(val)
+			}
 		}
 	}
 	*slot = val

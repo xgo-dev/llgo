@@ -122,7 +122,7 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 	if activeWorkers >= maxWorkers {
 		return
 	}
-	if detached == 0 && locked == 0 && needWorker == 0 {
+	if detached == 0 && locked == 0 && needWorker == 0 && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 {
 		globLen := int32(rtAtomicLoadRelaxed32(&rtSched.globLen))
 		if globLen <= activeWorkers {
 			numG := rtLiveGoroutines()
