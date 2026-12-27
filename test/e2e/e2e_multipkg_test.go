@@ -172,7 +172,6 @@ func main() {
 	binPath, _ := llgoBuild(t, buildOpts{
 		Dir:       modDir,
 		Output:    filepath.Join(t.TempDir(), "o2dbgreflect"),
-		CacheDir:  filepath.Join(t.TempDir(), "cache"),
 		Opt:       "-O2",
 		DebugInfo: true,
 		GC:        "precise",

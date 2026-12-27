@@ -12,14 +12,13 @@
 #   5. test/sizebuild Python harness unit tests (runtest_test.py)
 #   6. test/wasm native oracle Go tests (interface-domain, reflect-method-value)
 #   7. _demo/c/cabisret (native C ABI sret demo via llgo run; Unix only)
-#   8. test/simd/..., test/std/simd, test/go/archsimd (GOEXPERIMENT=simd, -O0/-O2 + GODEBUG=simd=0)
+#   8. test/simd/... and test/std/simd (GOEXPERIMENT=simd, -O0/-O2 + GODEBUG=simd=0)
+#   9. test/ root package (builtin print formatting probe)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
 #   - test/buildcache/test.sh     : expects legacy -compiler-verbose CACHE snapshots (dev uses -v + internal/diskcache)
-#   - test/cgo (root pkg)         : narrow.go unresolved C.narrow_s8 / testdata/allthreadsownership legacy LLGoFiles
-#   - test/syncpool               : sync_pool_thread_llgo_test.go runtime worker pool mismatch
+#   - test/cgo (root pkg)         : narrow.go unresolved C.narrow_s8 / testdata/allthreadsownership legacy LLGoFiles / lib/c c_test
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
-#   - test/ (root pkg)            : imports retired github.com/goplus/lib/c (llgo.cstr)
 #   - test/debug/*                : requires llgo debug CLI / debugger session integration
 #   - test/sizebuild/runtest.py   : requires -deadcodedrop / -globaldce flags not yet wired in dev cmd/llgo
 #   - test/wasm/{reflect-method-alias,frontendcache,optimization} : reflect alias mismatch or main-only fixtures
@@ -212,11 +211,11 @@ fi
 GOROOT_DIR="$(go env GOROOT)"
 if [[ -f "$GOROOT_DIR/src/simd/simd_stubs.go" ]]; then
   T0="$(date +%s)"
-  echo "==> [compat-extras] 8. test/simd/... test/std/simd test/go/archsimd (GOEXPERIMENT=simd)"
+  echo "==> [compat-extras] 8. test/simd/... test/std/simd (GOEXPERIMENT=simd)"
   (
     cd "$REPO_ROOT/test"
-    GOEXPERIMENT=simd "$LLGO_ABS" test -O0 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd ./go/archsimd
-    GOEXPERIMENT=simd "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd ./go/archsimd
+    GOEXPERIMENT=simd "$LLGO_ABS" test -O0 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd
+    GOEXPERIMENT=simd "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd
     GOEXPERIMENT=simd GODEBUG=simd=0 "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/portable ./std/simd
     if [[ "$(go env GOARCH)" == "arm64" ]]; then
       GOEXPERIMENT=simd GODEBUG=cpu.pmull=off "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" \
@@ -227,6 +226,17 @@ if [[ -f "$GOROOT_DIR/src/simd/simd_stubs.go" ]]; then
   SUMMARY_ROWS+=("| test/simd + test/std/simd (GOEXPERIMENT=simd) | O0/O2 + simd=0 | ${SEC}s |")
   echo "==> [compat-extras] test/simd + test/std/simd passed (${SEC}s)"
 fi
+
+# 9. test/ root package (builtin print formatting probe)
+T0="$(date +%s)"
+echo "==> [compat-extras] 9. test/ root (builtin print probe)"
+(
+  cd "$REPO_ROOT/test"
+  "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" .
+)
+SEC=$(( $(date +%s) - T0 ))
+SUMMARY_ROWS+=("| test/ root (builtin print) | 1 package | ${SEC}s |")
+echo "==> [compat-extras] test/ root passed (${SEC}s)"
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))
 echo "==> [compat-extras] ALL EXTRAS PASSED (${TOTAL_SEC}s total)"

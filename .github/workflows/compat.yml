@@ -417,8 +417,8 @@ jobs:
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
           (
             cd test
-            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O0 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd ./go/archsimd
-            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd ./go/archsimd
+            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O0 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd
+            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd
             GOEXPERIMENT=simd GODEBUG=simd=0 "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" ./simd/portable ./std/simd
             GOEXPERIMENT=simd GODEBUG=cpu.pmull=off "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" \
               -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./simd ./simd/portable
@@ -513,9 +513,10 @@ jobs:
             fi
           }
           run_matching_tests . ./internal/dag
+          run_matching_tests . ./internal/irgate
           run_matching_tests test ./e2e
           if [[ "$RAN_EMBEDDED_WASM" -eq 0 ]]; then
-            echo "FAIL: no tests matched ${PATTERN} in ./internal/dag or ./test/e2e" >&2
+            echo "FAIL: no tests matched ${PATTERN} in ./internal/dag, ./internal/irgate, or ./test/e2e" >&2
             exit 1
           fi
 

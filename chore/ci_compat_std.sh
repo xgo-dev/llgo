@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sharded test/std + test/go + test/escape + test/coverageprobe (+ test/windows on Windows) + _demo/go compatibility runner.
+# Sharded test/std + test/go + test/coverageprobe (+ test/windows on Windows) + _demo/go compatibility runner.
 #
 # Usage:
 #   chore/ci_compat_std.sh --llgo <path> [--cache-dir <dir>] [--mode auto|unix|windows] \
@@ -111,7 +111,7 @@ export GOWORK=off
 #   ./std/simd/internal/pkg        - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/simd       - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./go                           - builds & links cleanly; remaining runtime failures in escape-alloc, caller-traceback, hostlayout, and iface-forward-recover tests
-#   ./escape                       - uses retired public builtin link target llgo.noescape (LLGO0106)
+#   ./go/escape                    - uses retired public builtin link target llgo.noescape (LLGO0106)
 #
 # WINDOWS_EXCLUDED_PKGS (excluded only on windows):
 #   ./std/runtime/pprof            - pprof_windows_llgo_test.go links C.llgo_cpu_profile_test_fault_recovery, not yet defined in dev runtime
@@ -124,7 +124,7 @@ is_excluded_pkg() {
     ./std/simd/internal/pkg|\
     ./std/simd/internal/simd|\
     ./go|\
-    ./escape)
+    ./go/escape)
       return 0
       ;;
   esac
@@ -157,7 +157,7 @@ DEMO_GO_PKGS=(
   ./timer
 )
 
-# Discover all test-bearing packages under test/std, test/go, test/escape,
+# Discover all test-bearing packages under test/std, test/go,
 # test/coverageprobe, and (on Windows) test/windows.
 discover_all_pkgs() {
   local list_env=()
@@ -165,7 +165,7 @@ discover_all_pkgs() {
     list_env=(GOOS=windows GOARCH="${GOARCH:-amd64}")
   fi
 
-  local targets=(./std/... ./go/... ./escape/... ./coverageprobe)
+  local targets=(./std/... ./go/... ./coverageprobe)
   if [[ "$MODE" == "windows" ]]; then
     targets+=(./windows)
   fi
@@ -299,7 +299,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo ""
     echo "| Section | Targets | Wall Time |"
     echo "| --- | ---: | ---: |"
-    echo "| test/std + test/go + test/escape + coverageprobe${MODE:+ (${MODE})} | ${#SHARD_PKGS[@]} packages | ${PKG_SEC}s |"
+    echo "| test/std + test/go + coverageprobe${MODE:+ (${MODE})} | ${#SHARD_PKGS[@]} packages | ${PKG_SEC}s |"
     if [[ "$WITH_MULTICORE" -eq 1 ]]; then
       echo "| solo ./go/multicore | 1 package | ${MC_SEC}s |"
     fi
