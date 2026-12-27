@@ -52,12 +52,6 @@ var (
 	gcMProfObjLen  uintptr
 	gcMProfObjCap  uintptr
 	gcMProfObjOSB  uintptr
-
-	// Linked Go executable text PC bounds derived once from .llgo_pcln
-	// (lock-free, zero allocations) to validate frame-pointer walk LRs.
-	gcMProfTextInit uint32
-	gcMProfTextLo   uintptr
-	gcMProfTextHi   uintptr
 )
 
 // gcMProfLog2Tab stores round(log2(1 + i/64) * 65536) for i in [0, 63]
@@ -260,47 +254,11 @@ func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bo
 }
 
 // gcMProfTextBounds returns the linked Go executable text PC bounds [lo, hi)
-// scanned once from .llgo_pcln without locks or heap allocations.
+// via the shared lock-free .llgo_pcln scanner.
 //
-//go:noinline
 //go:nosplit
 func gcMProfTextBounds() (lo, hi uintptr) {
-	if rtAtomicLoad32(&gcMProfTextInit) == 2 {
-		return gcMProfTextLo, gcMProfTextHi
-	}
-	if rtAtomicCas32(&gcMProfTextInit, 0, 1) {
-		start := rtPCLNStart()
-		end := rtPCLNEnd()
-		entSz := unsafe.Sizeof(pclnRawEntry{})
-		var minPC, maxPC uintptr
-		if start != 0 && end > start && end-start >= entSz {
-			n := (end - start) / entSz
-			for i := uintptr(0); i < n; i++ {
-				e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), i*entSz))
-				if e.fnAddr == 0 {
-					continue
-				}
-				endPC := e.fnAddr + uintptr(e.fnSize)
-				if e.fnSize == 0 {
-					endPC = e.fnAddr + 1
-				}
-				if minPC == 0 || e.fnAddr < minPC {
-					minPC = e.fnAddr
-				}
-				if endPC > maxPC {
-					maxPC = endPC
-				}
-			}
-		}
-		gcMProfTextLo = minPC
-		gcMProfTextHi = maxPC
-		rtAtomicStoreSeq32(&gcMProfTextInit, 2)
-		return minPC, maxPC
-	}
-	for rtAtomicLoad32(&gcMProfTextInit) != 2 {
-		rtProcPause()
-	}
-	return gcMProfTextLo, gcMProfTextHi
+	return rtPCLNTextBounds()
 }
 
 // gcMProfBacktrace attempts a lock-free, stack-bounds-validated frame-pointer

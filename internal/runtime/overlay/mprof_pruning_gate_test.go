@@ -249,9 +249,11 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 	for _, tc := range []struct {
 		goos, goarch string
 		arch         asmArch
+		checkAsm     bool
 	}{
-		{"darwin", "arm64", asmArchARM64},
-		{"linux", "amd64", asmArchAMD64},
+		{"darwin", "arm64", asmArchARM64, true},
+		{"linux", "amd64", asmArchAMD64, true},
+		{"windows", "amd64", asmArchAMD64, false},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			spec := resolveSpec(t, tc.goos, tc.goarch)
@@ -291,7 +293,7 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 			}
 
 			// 3. -O2 ASM audit + before/after instruction count verification.
-			if !be.SupportsIR21Clang() {
+			if !tc.checkAsm || !be.SupportsIR21Clang() {
 				return
 			}
 			ctx, cancel := clangAsmTimeoutContext(t)
@@ -357,6 +359,26 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("wasm_freestanding_both_modes", func(t *testing.T) {
+		for _, goos := range []string{"wasip1", "js"} {
+			spec := resolveSpec(t, goos, "wasm")
+			for _, disable := range []bool{false, true} {
+				ps, err := overlay.Resolve("runtime", overlay.Config{
+					Target:            spec,
+					GoMinor:           27,
+					DisableMemProfile: disable,
+				})
+				if err != nil {
+					t.Fatalf("Resolve(%s/wasm disable=%v): %v", goos, disable, err)
+				}
+				names := sourceNames(ps)
+				if !slices.Contains(names, "pprof_mprof_stub.go") || slices.Contains(names, "pprof_sampling.go") || slices.Contains(names, "pprof_mprof_pruned.go") {
+					t.Fatalf("%s/wasm disable=%v: expected pprof_mprof_stub.go only, got %v", goos, disable, names)
+				}
+			}
+		}
+	})
 
 	t.Run("NegativeSelfTest_MemProfileLeakDetected", func(t *testing.T) {
 		badIR := `define ptr @"runtime.gcAllocObject"(i64 %0, i1 %1) {

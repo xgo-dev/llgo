@@ -4,6 +4,7 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,16 @@ func binaryBSSSize(t *testing.T, binPath string) uint64 {
 		for _, sec := range f.Sections {
 			if sec.Name == ".bss" {
 				total += sec.Size
+			}
+		}
+		return total
+	}
+	if f, err := pe.Open(binPath); err == nil {
+		defer f.Close()
+		var total uint64
+		for _, sec := range f.Sections {
+			if sec.Name == ".bss" {
+				total += uint64(sec.VirtualSize)
 			}
 		}
 		return total
