@@ -57,6 +57,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return fmt.Errorf("escape: expected mutable working package from opt.Run")
 	}
 
+	unboxDeferOnlyClosures(pkg, facts, opts.SpecFacts)
 	promoteReadOnlyClosureCaptures(pkg, facts)
 
 	for fi := range pkg.NumFuncs() {

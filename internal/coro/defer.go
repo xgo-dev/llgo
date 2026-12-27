@@ -33,17 +33,18 @@ func lookupFuncEscape(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) ip
 }
 
 type deferPushDesc struct {
-	idx           int
-	block         ssa.BlockID
-	pos           int
-	val           ssa.ValueID
-	sym           goir.SymID
-	symName       string
-	argTypes      []goir.TypeID
-	argZeroSized  []bool
-	argFields     []int // struct field index inside $deferState (bitmask) or $deferNode$k (dynamic list); -1 if zero-sized
-	isClosureCall bool
-	resTypes      []goir.TypeID
+	idx            int
+	block          ssa.BlockID
+	pos            int
+	val            ssa.ValueID
+	sym            goir.SymID
+	symName        string
+	argTypes       []goir.TypeID
+	argZeroSized   []bool
+	argFields      []int // struct field index inside $deferState (bitmask) or $deferNode$k (dynamic list); -1 if zero-sized or embedded local
+	argEmbedFields []int // struct field index inside $deferState for embedded local (&st.loc_k); -1 otherwise
+	isClosureCall  bool
+	resTypes       []goir.TypeID
 }
 
 type deferStateLayout struct {
@@ -85,7 +86,7 @@ func shouldDesugarCoroDefers(fn goir.Func, scan funcSuspendScan) bool {
 //     suspensions return via BlockRet without triggering $deferUnwind, leaving
 //     $deferState spilled in the coroutine frame; panics unwind through Stage 6
 //     to $deferUnwind / $resumeUnwind and drain all remaining unpopped defers.
-func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.Func, bool, error) {
+func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *ipa.ProgramFacts, localMaySusp map[string]bool) (goir.Func, bool, error) {
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasDefer) {
 		return fn, false, nil
 	}
@@ -148,18 +149,23 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 					}
 				}
 				idx := len(pushes)
+				embedFields := make([]int, nArgs)
+				for j := range embedFields {
+					embedFields[j] = -1
+				}
 				pushes = append(pushes, deferPushDesc{
-					idx:           idx,
-					block:         bid,
-					pos:           pos,
-					val:           vid,
-					sym:           symID,
-					symName:       symName,
-					argTypes:      argTypes,
-					argZeroSized:  argZero,
-					argFields:     make([]int, nArgs),
-					isClosureCall: isClosureCall,
-					resTypes:      resTypes,
+					idx:            idx,
+					block:          bid,
+					pos:            pos,
+					val:            vid,
+					sym:            symID,
+					symName:        symName,
+					argTypes:       argTypes,
+					argZeroSized:   argZero,
+					argFields:      make([]int, nArgs),
+					argEmbedFields: embedFields,
+					isClosureCall:  isClosureCall,
+					resTypes:       resTypes,
 				})
 				pushByVal[vid] = idx
 			case goir.OpDeferRun:
@@ -238,7 +244,21 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			break
 		}
 	}
-	dl := buildDeferStateLayout(work, fn.Sym(), h, pushes, useDynList)
+	var embeddedLocals []deferEmbeddedLocal
+	if !useDynList {
+		embeddedLocals = collectDeferEmbeddedLocals(work, fn, rpo, succAdj, pushes, pushByVal, facts, localMaySusp)
+	}
+	dl := buildDeferStateLayout(work, fn, h, pushes, useDynList, embeddedLocals)
+	embedDrop := make(map[ssa.ValueID]bool, len(embeddedLocals)*2)
+	embedBypassMem := make(map[ssa.ValueID]bool, len(embeddedLocals))
+	embedByPtr := make(map[ssa.ValueID]*deferEmbeddedLocal, len(embeddedLocals))
+	for i := range embeddedLocals {
+		el := &embeddedLocals[i]
+		embedDrop[el.allocID] = true
+		embedDrop[el.ptrID] = true
+		embedBypassMem[el.memID] = true
+		embedByPtr[el.ptrID] = el
+	}
 
 	// 4. Synthesize package-private fn$deferUnwind(st *F$deferState).
 	symUnwind := buildDeferUnwindFunc(work, fn, h, dl, unwindSym)
@@ -453,6 +473,13 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
 				continue
 			}
+			if embedDrop[vid] {
+				continue
+			}
+			if embedBypassMem[vid] {
+				valMap[vid] = curMem
+				continue
+			}
 
 			if v.Op() == goir.OpSelectN && v.NumArgs() == 1 {
 				src := v.ArgID(0)
@@ -509,6 +536,9 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			}
 
 			newID, nextMem, err := cloneInstruction(work, fb, curBlk, v, curMem, false, func(old ssa.ValueID) (ssa.ValueID, error) {
+				if el, ok := embedByPtr[old]; ok {
+					return fb.Block(curBlk).AddOp(goir.OpFieldAddr, el.ptrTID, ssa.NoValue, int64(el.fieldIdx), 0, 0, stVal).ID(), nil
+				}
 				if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
 					return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for %s", fn.Sym(), old)
 				}

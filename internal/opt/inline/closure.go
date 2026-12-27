@@ -159,14 +159,17 @@ func analyzeCalleeClosureEnv(callee goir.Func, capTypes []goir.Type) (*closureEn
 }
 
 // collectDeadInlinedClosures finds OpMakeClosure instructions whose ONLY uses
-// of their SelectN[0] closure value are OpCallIndirect sites being inlined in
-// this pass, so inlineCallerCFG can elide the now-dead closure allocation.
+// of their SelectN[0] closure value (optionally wrapped in pure same-ABI func
+// OpConvert casts such as named iter.Seq conversions) are OpCallIndirect sites
+// being inlined in this pass, so inlineCallerCFG can elide the now-dead closure
+// allocation and wrappers.
 func collectDeadInlinedClosures(
 	caller goir.Func,
 	rpo []ssa.BlockID,
 	lookupSite func(ssa.ValueID) (goir.Func, bool, bool, []ssa.ValueID, *closureEnvPlan, bool),
 ) (dropClo map[ssa.ValueID]bool, bypassCloMem map[ssa.ValueID]ssa.ValueID) {
-	candClo := make(map[ssa.ValueID]ssa.ValueID) // cloValID -> cloID
+	candClo := make(map[ssa.ValueID]ssa.ValueID)      // cloValID -> cloID
+	wrapperToClo := make(map[ssa.ValueID]ssa.ValueID) // pure func OpConvert -> cloValID
 	for _, bid := range rpo {
 		b := caller.Block(bid)
 		for vi := range b.NumValues() {
@@ -178,9 +181,23 @@ func collectDeadInlinedClosures(
 			if _, _, _, _, _, ok := lookupSite(vid); !ok {
 				continue
 			}
-			fnVal := caller.Value(v.ArgID(0))
-			if fnVal.Op() == goir.OpSelectN && fnVal.NumArgs() == 1 && fnVal.AuxInt() == 0 && fnVal.Arg(0).Op() == goir.OpMakeClosure {
-				candClo[fnVal.ID()] = fnVal.ArgID(0)
+			var convChain []ssa.ValueID
+			cur := caller.Value(v.ArgID(0))
+			for range 8 {
+				if cur.Op() == goir.OpConvert && cur.NumArgs() == 1 && cur.IsPure() &&
+					cur.Type().Kind() == goir.TypeFunc && cur.Arg(0).Type().Kind() == goir.TypeFunc &&
+					cur.Type().IsNativeFunc() == cur.Arg(0).Type().IsNativeFunc() {
+					convChain = append(convChain, cur.ID())
+					cur = caller.Value(cur.ArgID(0))
+					continue
+				}
+				break
+			}
+			if cur.Op() == goir.OpSelectN && cur.NumArgs() == 1 && cur.AuxInt() == 0 && cur.Arg(0).Op() == goir.OpMakeClosure {
+				candClo[cur.ID()] = cur.ArgID(0)
+				for _, cid := range convChain {
+					wrapperToClo[cid] = cur.ID()
+				}
 			}
 		}
 	}
@@ -191,12 +208,20 @@ func collectDeadInlinedClosures(
 	stillUsed := make(map[ssa.ValueID]bool, len(candClo))
 	cloMemOf := make(map[ssa.ValueID]ssa.ValueID, len(candClo)) // cloID -> cloMemID
 	cloOtherUse := make(map[ssa.ValueID]bool)
+	ownerOf := func(id ssa.ValueID) (ssa.ValueID, bool) {
+		if _, ok := candClo[id]; ok {
+			return id, true
+		}
+		if owner, ok := wrapperToClo[id]; ok {
+			return owner, true
+		}
+		return ssa.NoValue, false
+	}
 	for _, bid := range rpo {
 		b := caller.Block(bid)
 		for ci := range b.NumControls() {
-			c := b.Control(ci)
-			if _, ok := candClo[c]; ok {
-				stillUsed[c] = true
+			if owner, ok := ownerOf(b.Control(ci)); ok {
+				stillUsed[owner] = true
 			}
 		}
 		for vi := range b.NumValues() {
@@ -214,11 +239,12 @@ func collectDeadInlinedClosures(
 					isInlinedCall = true
 				}
 			}
+			wrapOwner, isWrapper := wrapperToClo[vid]
 			for ai := range v.NumArgs() {
 				arg := v.ArgID(ai)
-				if _, ok := candClo[arg]; ok {
-					if !isInlinedCall || ai != 0 {
-						stillUsed[arg] = true
+				if owner, ok := ownerOf(arg); ok {
+					if (!isInlinedCall || ai != 0) && (!isWrapper || wrapOwner != owner) {
+						stillUsed[owner] = true
 					}
 				}
 				if v.Op() != goir.OpSelectN {
@@ -237,12 +263,17 @@ func collectDeadInlinedClosures(
 			continue
 		}
 		if dropClo == nil {
-			dropClo = make(map[ssa.ValueID]bool, len(candClo)*2)
+			dropClo = make(map[ssa.ValueID]bool, len(candClo)*2+len(wrapperToClo))
 			bypassCloMem = make(map[ssa.ValueID]ssa.ValueID, len(candClo))
 		}
 		dropClo[cloID] = true
 		dropClo[cloValID] = true
 		bypassCloMem[memID] = caller.Value(cloID).MemoryArg()
+		for convID, owner := range wrapperToClo {
+			if owner == cloValID {
+				dropClo[convID] = true
+			}
+		}
 	}
 	return dropClo, bypassCloMem
 }

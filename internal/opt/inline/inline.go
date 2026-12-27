@@ -346,14 +346,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 	crossCache := make(map[string]crossPkgEntry)
 	localCostCache := make(map[string]int32)
+	localDeferCostCache := make(map[string]int32)
 
-	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, runtimeHelper, ok bool) {
+	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
 		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
-			return goir.Func{}, -1, false, false, false, false
+			return goir.Func{}, -1, false, false, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
 			if local.IsNoInline() || local.HasUintptrEscapes() {
-				return goir.Func{}, -1, false, false, false, false
+				return goir.Func{}, -1, false, false, false, false, false
 			}
 			if local.IsDefined() {
 				c, cached := localCostCache[sym]
@@ -361,15 +362,25 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					c = ComputeCost(local)
 					localCostCache[sym] = c
 				}
-				if c < 0 {
-					return goir.Func{}, -1, false, false, false, false
-				}
 				sup := local.SuppressLoopPreempt() || local.IsNoSplit()
-				return local, c, false, sup, false, true
+				if c >= 0 {
+					return local, c, false, sup, false, false, true
+				}
+				if local.HasFeature(goir.FeatHasDefer) {
+					dc, dcached := localDeferCostCache[sym]
+					if !dcached {
+						dc = computeLocalDeferInlineCost(pkg, local)
+						localDeferCostCache[sym] = dc
+					}
+					if dc >= 0 {
+						return local, dc, false, sup, false, true, true
+					}
+				}
+				return goir.Func{}, -1, false, false, false, false, false
 			}
 		}
 		if ent, cached := crossCache[sym]; cached {
-			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, ent.eligible
+			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 		}
 		if opts.ReadRuntimeBody != nil && pkg.PkgPath() != "runtime" && rtcontract.IsCrossPkgInlineRuntimeSym(sym) {
 			ent := crossPkgEntry{cost: -1}
@@ -390,10 +401,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				}
 			}
 			crossCache[sym] = ent
-			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, ent.eligible
+			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 		}
 		if opts.ReadBody == nil {
-			return goir.Func{}, -1, true, false, false, false
+			return goir.Func{}, -1, true, false, false, false, false
 		}
 		// Cross-package inlining MUST consult the exact IPA InlineCandidate table
 		// hashed into ProgramFacts.SliceHash and verify the body digest matches.
@@ -411,7 +422,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 		}
 		crossCache[sym] = ent
-		return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, ent.eligible
+		return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 	}
 
 	order, localCallCount := bottomUpFuncOrder(pkg)
@@ -522,6 +533,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			sites := make(map[ssa.ValueID]inlineTarget)
 			estValues := caller.NumValues()
+			callerHasDefer := caller.HasFeature(goir.FeatHasDefer)
 			for _, bid := range dt.RPO() {
 				if !liveBlks[bid] {
 					continue
@@ -538,8 +550,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !matched {
 							continue
 						}
-						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, ok := resolveCallee(sym)
+						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(sym)
 						if !ok || crossPkg || isRuntimeHelper {
+							continue
+						}
+						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
 							continue
 						}
 						if !canInlineSite(caller, v, 1, callee, cost, depth, false, calleeSuppress, false) {
@@ -553,6 +568,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !envOK {
 							continue
 						}
+						if calleeHasDefer {
+							callerHasDefer = true
+						}
 						sites[v.ID()] = inlineTarget{callee: callee, captures: caps, envPlan: envPlan}
 						estValues += callee.NumValues()
 						if opts.Debug > 0 && opts.DiagWriter != nil {
@@ -563,8 +581,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if v.Op() != goir.OpCall {
 						continue
 					}
-					callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, ok := resolveCallee(v.SymName())
+					callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(v.SymName())
 					if !ok {
+						continue
+					}
+					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
 						continue
 					}
 					if isRuntimeHelper && cost > 25 {
@@ -577,6 +598,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					}
 					isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
 					if canInlineSite(caller, v, 0, callee, cost, depth, crossPkg, calleeSuppress, isWrapperSite) {
+						if calleeHasDefer {
+							callerHasDefer = true
+						}
 						sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg, runtimeHelper: isRuntimeHelper}
 						estValues += callee.NumValues()
 						if opts.Debug > 0 && opts.DiagWriter != nil {
@@ -598,6 +622,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			// Invalidate cached cost of caller since its body just expanded for upstream callers.
 			delete(localCostCache, caller.Sym())
+			delete(localDeferCostCache, caller.Sym())
 		}
 	}
 
@@ -629,7 +654,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
 							break
 						}
-						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, ok := resolveCallee(v.SymName())
+						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, _, ok := resolveCallee(v.SymName())
 						if !ok || !isRuntimeHelper {
 							continue
 						}
