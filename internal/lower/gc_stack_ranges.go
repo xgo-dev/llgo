@@ -43,17 +43,24 @@ func (pl *pkgLowerer) internSyntheticGCRTTI(sym string, size, ptrBytes int64, bi
 		return sym
 	}
 	ws := pl.tl.wordSize
-	gcSym := sym + "$gcdata"
+	var gcSym string
+	if len(bitmap) <= 16 {
+		gcSym = "rtti.gcdata." + hex.EncodeToString(bitmap)
+	} else {
+		sum := sha256.Sum256(bitmap)
+		gcSym = "rtti.gcdata.sha." + hex.EncodeToString(sum[:12])
+	}
 	if !pl.seenGlobals[gcSym] {
 		pl.seenGlobals[gcSym] = true
 		pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
-			Sym:     gcSym,
-			TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, int64(len(bitmap))),
-			Linkage: lir.LinkOnceODR,
-			Vis:     lir.VisHidden,
-			Const:   true,
-			Align:   1,
-			Data:    bitmap,
+			Sym:         gcSym,
+			TypeID:      pl.cgu.AddArrayType(pl.tl.i8T, int64(len(bitmap))),
+			Linkage:     lir.LinkOnceODR,
+			Vis:         lir.VisHidden,
+			Const:       true,
+			UnnamedAddr: true,
+			Align:       1,
+			Data:        bitmap,
 		})
 	}
 	var abiSize, gcDataOff int64

@@ -249,9 +249,17 @@ func Touch() {
 				t.Fatalf("SliceMixedNoEscape expected 1 synthetic slice RTTI, got %v", mixedSyms)
 			}
 			rttiG := findCGUGlobal(cgu, mixedSyms[0])
-			gcDataG := findCGUGlobal(cgu, mixedSyms[0]+"$gcdata")
-			if rttiG == nil || gcDataG == nil {
-				t.Fatalf("missing synthetic RTTI globals for %s", mixedSyms[0])
+			if rttiG == nil || len(rttiG.Relocs) != 1 || !strings.HasPrefix(rttiG.Relocs[0].Sym, "rtti.gcdata.") {
+				t.Fatalf("expected synthetic slice RTTI %s to reference content-addressed rtti.gcdata.*, got %+v", mixedSyms[0], rttiG)
+			}
+			gcDataG := findCGUGlobal(cgu, rttiG.Relocs[0].Sym)
+			if gcDataG == nil || !gcDataG.UnnamedAddr {
+				t.Fatalf("missing deduplicated rtti.gcdata global %s (got %+v)", rttiG.Relocs[0].Sym, gcDataG)
+			}
+			for i := range cgu.Globals {
+				if strings.HasSuffix(cgu.Globals[i].Sym, "$gcdata") {
+					t.Errorf("unexpected legacy per-type gcdata global %q", cgu.Globals[i].Sym)
+				}
 			}
 			var gotSize, gotPtrBytes int64
 			if spec.WordSize() == 8 {
@@ -564,26 +572,17 @@ func sumStringsNoGC(ss []string) int {
 func runZeroAllocLoop(n1, n2 *node, s1, s2 string) int {
 	acc := 0
 	for i := 0; i < 2000; i++ {
-		acc += sumAnyNoGC(n1, n2)
-		xs := []*node{n1, n2}
-		acc += sumPtrsNoGC(xs)
-		ss := []string{s1, s2}
-		acc += sumStringsNoGC(ss)
+		acc += sumAnyNoGC(n1, n2) + sumPtrsNoGC([]*node{n1, n2}) + sumStringsNoGC([]string{s1, s2})
 	}
 	return acc
 }
 
 func runCoroStress() int {
-	ch := make(chan int, 1)
-	done := make(chan int, 1)
+	ch, done := make(chan int, 1), make(chan int, 1)
 	go func() {
-		a := makeNode(11)
-		b := makeNode(22)
-		r1 := checkPtrsWithGC(33, []*node{a, b})
+		r1 := checkPtrsWithGC(33, []*node{makeNode(11), makeNode(22)})
 		v := <-ch
-		c := makeNode(33)
-		s := makeStr(7)
-		r2 := checkAnyWithGC(33+32, c, s)
+		r2 := checkAnyWithGC(33+32, makeNode(33), makeStr(7))
 		done <- r1 + v + r2
 	}()
 	ch <- 5
@@ -591,42 +590,28 @@ func runCoroStress() int {
 }
 
 func main() {
-	// 1. GC liveness across []any, []*node, []string, []mixed, and loop re-init.
 	for i := 1; i <= 25; i++ {
-		n1 := makeNode(i)
-		n2 := makeNode(i * 10)
-		s1 := makeStr(i)
-		s2 := makeStr(i + 1)
+		n1, n2 := makeNode(i), makeNode(i*10)
+		s1, s2 := makeStr(i), makeStr(i+1)
 		checkAnyWithGC(i+32, n1, s1)
 		checkPtrsWithGC(i+i*10, []*node{n1, n2})
 		checkStringsWithGC(64, []string{s1, s2})
 		ms := make([]mixed, 3)
-		ms[0].ptr = n1
-		ms[2].ptr = n2
+		ms[0].ptr, ms[2].ptr = n1, n2
 		checkMixedWithGC(i+i*10, ms)
 	}
-
-	// 2. Coroutine suspension pre/post stack slices under forced GC.
 	if got := runCoroStress(); got != 33+5+65 {
 		panic(fmt.Sprintf("coro stress got %d", got))
 	}
-
-	// 3. Zero heap allocations for non-escaping []any, []*node, []string slices.
-	n1 := &node{id: 3}
-	n2 := &node{id: 4}
-	s1 := "alpha"
-	s2 := "beta"
+	n1, n2, s1, s2 := &node{id: 3}, &node{id: 4}, "alpha", "beta"
 	_ = runZeroAllocLoop(n1, n2, s1, s2)
 	runtime.GC()
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	acc := runZeroAllocLoop(n1, n2, s1, s2)
 	runtime.ReadMemStats(&m1)
-	if acc == 0 {
-		panic("unexpected zero acc")
-	}
-	if delta := m1.Mallocs - m0.Mallocs; delta != 0 {
-		panic(fmt.Sprintf("expected 0 heap allocs for 6000 stack slices, got %d", delta))
+	if acc == 0 || m1.Mallocs-m0.Mallocs != 0 {
+		panic(fmt.Sprintf("unexpected acc=%d allocs=%d", acc, m1.Mallocs-m0.Mallocs))
 	}
 	fmt.Println("OK")
 }
