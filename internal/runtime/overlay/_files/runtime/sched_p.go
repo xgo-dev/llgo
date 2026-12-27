@@ -624,8 +624,8 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 		}
 	}
 	mp.activePanic = ehActivePanicPtr()
+	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-
 	for rtAtomicLoadSeq32(done) == 0 {
 		seq := rtAtomicLoadSeq32(&gp.mParkFutex)
 		if !rtLockedWorkerTryCommit(mp, gp, done, seq) {
@@ -659,11 +659,11 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	if extWait {
 		rtAtomicXadd32(&rtExtTimerWaiters, -1)
 	}
-
 	rtLockedParkEnd(mp, counted, prevMainParkG)
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
+	rtClearSTWFrame(mp)
 	mp.activePanic = nil
 	mp.mainWaitRoot = prevRoot
 }
@@ -692,6 +692,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		rtWakeP()
 	}
 	mp.activePanic = ehActivePanicPtr()
+	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
 		if !pollNet {
@@ -712,6 +713,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
+	rtClearSTWFrame(mp)
 	mp.activePanic = nil
 }
 

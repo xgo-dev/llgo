@@ -37,6 +37,9 @@ var (
 	gcLimiterDeferCeiling uint64 = ^uint64(0)
 	gcMemoryLimited       uint32
 
+	// Post-sweep live heap bytes recorded at the end of the last completed GC cycle.
+	gcMarkedBytes uint64
+
 	// Anti-thrashing GC CPU limiter state.
 	// gcLimiterFillNs and gcLimiterLastEndNs are updated strictly under STW
 	// or single-M (gcInProgress == 1); gcLimiterDeferStep is guarded by
@@ -712,6 +715,14 @@ func rtSetGCPercent(pct int64) int64 {
 	gcPercentSet = true
 	gcUpdateTrigger()
 	gcHeapLock.unlock()
+	if pct < 0 && rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+		if mp := gTLS.m; mp == nil || mp.locks == 0 {
+			seq := rtAtomicLoadSeq32(&gcConcCycleSeq)
+			if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+				gcDriveAndWaitConcurrentCycle(mp, seq)
+			}
+		}
+	}
 	return prev
 }
 

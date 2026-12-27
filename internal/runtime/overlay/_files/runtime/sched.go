@@ -121,8 +121,11 @@ type mState struct {
 	gcWorkBuf    unsafe.Pointer
 	gcAssistDebt int64
 
+	// Per-M STW stack-dump frame pointer (valid strictly while parked for STW).
+	stwFP uintptr
+
 	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [88]byte
+	_padEnd [80]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
@@ -265,6 +268,36 @@ type g struct {
 	inlineWait   sudog
 	inlineLeaf   gInlineLeaf
 	timer        *rtTimer
+}
+
+// rtGAlloc appends creator metadata strictly inside the unused tail of g's
+// GC size class (248B <= 256B on 64-bit; 176B <= 192B on 32-bit), preserving
+// sizeof(g) and debugabi layout v3 with zero extra allocation cost.
+type rtGAlloc struct {
+	base        g
+	creatorPC   uintptr
+	creatorGoid uint64
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
+	if gp == nil || gp.isMain {
+		return
+	}
+	a := (*rtGAlloc)(unsafe.Pointer(gp))
+	a.creatorPC = pc
+	a.creatorGoid = goid
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetGCreator(gp *g) (uintptr, uint64) {
+	if gp == nil || gp.isMain {
+		return 0, 0
+	}
+	a := (*rtGAlloc)(unsafe.Pointer(gp))
+	return a.creatorPC, a.creatorGoid
 }
 
 //go:nosplit
@@ -653,19 +686,26 @@ func rtMaybeStepNewGOnMP(mp *mState, pp *pState, gp *g) {
 
 // newproc spawns a raw function pointer goroutine.
 //
+//go:noinline
 //go:nosplit
 func newproc(fn, args unsafe.Pointer) {
 	if fn == nil {
 		return
 	}
+	creatorPC := rtCaptureCreatorPC()
 	t := &gTLS
 	if t.curG == nil {
 		_ = rtCurrentG()
+	}
+	var parentGoid uint64
+	if cur := (*g)(t.curG); cur != nil {
+		parentGoid = cur.goid
 	}
 	mp := t.m
 	rtEnableMultiM()
 	pp := (*pState)(t.p)
 	gp := rtAllocGOnMP(mp, pp)
+	rtSetGCreator(gp, creatorPC, parentGoid)
 	gp.fn, gp.status = fn, gRunnable
 	if args != nil {
 		gp.inlineWait.elem = args
@@ -678,14 +718,20 @@ func newproc(fn, args unsafe.Pointer) {
 	rtMaybeStepNewGOnMP(mp, pp, gp)
 }
 
+//go:noinline
 //go:nosplit
 func newprocFunc(f func()) {
 	if f == nil {
 		return
 	}
+	creatorPC := rtCaptureCreatorPC()
 	t := &gTLS
 	if t.curG == nil {
 		_ = rtCurrentG()
+	}
+	var parentGoid uint64
+	if cur := (*g)(t.curG); cur != nil {
+		parentGoid = cur.goid
 	}
 	mp := t.m
 	rtEnableMultiM()
@@ -694,6 +740,7 @@ func newprocFunc(f func()) {
 	mp.scratchFn0 = nil
 	pp := (*pState)(t.p)
 	gp := rtAllocGOnMP(mp, pp)
+	rtSetGCreator(gp, creatorPC, parentGoid)
 	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumGOnP(pp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {

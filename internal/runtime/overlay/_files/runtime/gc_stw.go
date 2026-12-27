@@ -239,6 +239,7 @@ func gcSTWPark() {
 	}
 	mp.activePanic = ehActivePanicPtr()
 	for {
+		rtSaveSTWFrame(mp)
 		seq := rtAtomicLoad32(&gcSTWSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
 		for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
@@ -253,6 +254,7 @@ func gcSTWPark() {
 			break
 		}
 	}
+	rtClearSTWFrame(mp)
 	mp.activePanic = nil
 }
 

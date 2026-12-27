@@ -599,15 +599,15 @@ func FuncForPC(pc uintptr) *Func {
 
 // Stack formats a stack trace of the calling goroutine into buf and returns
 // the number of bytes written (strictly bounded by len(buf)).
-//
-// Current limitations: all=true currently captures only the calling goroutine
-// (multi-goroutine suspension/traceback is not yet implemented).
+// When all is true, it captures and formats stack traces of all live goroutines.
 //
 //go:noinline
 func Stack(buf []byte, all bool) int {
-	_ = all
 	if len(buf) == 0 {
 		return 0
 	}
-	return rtFormatStack(buf[:0:len(buf)], len(buf))
+	if !all {
+		return rtFormatStack(buf[:0:len(buf)], len(buf))
+	}
+	return rtFormatStackAll(buf[:0:len(buf)], len(buf))
 }

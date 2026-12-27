@@ -214,10 +214,11 @@ func pclnV2Leaf(e *pclnRawEntry, pcOff uint64, needName, needInl bool) (hdr byte
 func pclnDecodeInlV2(p uintptr, initFile uint32, initLine int64, pcOff uint64, pcShift uint, fnName, leafFile string, leafLine int, filesBase, numFiles, inlBase, numInl, fnAddr uintptr, out *[rtMaxInlineDepth]rtLogicalFrame) int {
 	numNodes, p := pclnReadULEB128(p)
 	var stackNodes [256]pclnInlNode
-	nodesPtr, allocSz := unsafe.Pointer(&stackNodes[0]), uintptr(0)
+	var extNodes unsafe.Pointer
+	var allocSz uintptr
 	if numNodes > 256 {
 		allocSz = pclnPageAlign(uintptr(numNodes) * unsafe.Sizeof(pclnInlNode{}))
-		if nodesPtr = osAllocPages(allocSz); nodesPtr == nil {
+		if extNodes = osAllocPages(allocSz); extNodes == nil {
 			out[0] = rtLogicalFrame{name: fnName, file: leafFile, line: leafLine, entry: fnAddr}
 			return 1
 		}
@@ -246,7 +247,12 @@ func pclnDecodeInlV2(p uintptr, initFile uint32, initLine int64, pcOff uint64, p
 			ld = int64((zz >> 1) ^ -(zz & 1))
 		}
 		prevCL += ld
-		*(*pclnInlNode)(unsafe.Add(nodesPtr, uintptr(i)*unsafe.Sizeof(pclnInlNode{}))) = pclnInlNode{int32(i), par, nIdx, curCF, uint32(prevCL)}
+		node := pclnInlNode{int32(i), par, nIdx, curCF, uint32(prevCL)}
+		if extNodes == nil {
+			stackNodes[i] = node
+		} else {
+			*(*pclnInlNode)(unsafe.Add(extNodes, uintptr(i)*unsafe.Sizeof(pclnInlNode{}))) = node
+		}
 	}
 	numRanges, p := pclnReadULEB128(p)
 	var prevHi uint64
@@ -284,7 +290,12 @@ func pclnDecodeInlV2(p uintptr, initFile uint32, initLine int64, pcOff uint64, p
 	}
 	count, curFile, curLine := 0, leafFile, leafLine
 	for cur := matched; cur >= 0 && uint64(cur) < numNodes && count < rtMaxInlineDepth-1; {
-		nd := (*pclnInlNode)(unsafe.Add(nodesPtr, uintptr(cur)*unsafe.Sizeof(pclnInlNode{})))
+		var nd pclnInlNode
+		if extNodes == nil {
+			nd = stackNodes[cur]
+		} else {
+			nd = *(*pclnInlNode)(unsafe.Add(extNodes, uintptr(cur)*unsafe.Sizeof(pclnInlNode{})))
+		}
 		out[count] = rtLogicalFrame{name: pclnResolveAt(inlBase, numInl, nd.nameIdx), file: curFile, line: curLine, entry: fnAddr, isInl: true}
 		count++
 		curFile, curLine = pclnResolveAt(filesBase, numFiles, nd.callFileIdx), int(nd.cLine)
@@ -295,7 +306,7 @@ func pclnDecodeInlV2(p uintptr, initFile uint32, initLine int64, pcOff uint64, p
 	}
 	out[count] = rtLogicalFrame{name: fnName, file: curFile, line: curLine, entry: fnAddr}
 	if allocSz > 0 {
-		osFreePages(nodesPtr, allocSz)
+		osFreePages(extNodes, allocSz)
 	}
 	return count + 1
 }
