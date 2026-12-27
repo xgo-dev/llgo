@@ -17,9 +17,40 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+var toolCompileSharedCacheDir string
+
+func TestMain(m *testing.M) {
+	var tempCacheDir string
+	if envCache := strings.TrimSpace(os.Getenv("LLGO_CACHE")); envCache != "" {
+		if absCache, err := filepath.Abs(envCache); err == nil {
+			toolCompileSharedCacheDir = absCache
+		} else {
+			toolCompileSharedCacheDir = envCache
+		}
+		_ = os.MkdirAll(toolCompileSharedCacheDir, 0o700)
+	} else if dir, err := os.MkdirTemp("", "llgo-toolcompile-cache-*"); err == nil {
+		tempCacheDir = dir
+		toolCompileSharedCacheDir = dir
+	}
+	code := m.Run()
+	if tempCacheDir != "" {
+		_ = os.RemoveAll(tempCacheDir)
+	}
+	os.Exit(code)
+}
+
+func sharedToolCompileCache(t *testing.T) string {
+	t.Helper()
+	if toolCompileSharedCacheDir != "" {
+		return toolCompileSharedCacheDir
+	}
+	return filepath.Join(t.TempDir(), "cache")
+}
+
 func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedToolCompileCache(t)
 
 	// 1. Compile package a -> a.o, then compile package b importing a via -importcfg.
 	aPath := filepath.Join(root, "a.go")
@@ -87,8 +118,9 @@ func TestToolCompileMultiPackageImportCfgAndWorkspace(t *testing.T) {
 }
 
 func TestToolCompileChecksAndDiagnostics(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedToolCompileCache(t)
 
 	writeSrc := func(name, content string) string {
 		t.Helper()
@@ -246,8 +278,9 @@ func TestToolCompileChecksAndDiagnostics(t *testing.T) {
 }
 
 func TestToolCompileImporterSourcesCachingAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedToolCompileCache(t)
 
 	// 1. GOROOT cache warm-up + cache hit + vendored stdlib package + runtime scope.
 	stdFile := filepath.Join(root, "std.go")
@@ -398,8 +431,9 @@ func joinDiagMessages(ds []Diagnostic) string {
 }
 
 func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedToolCompileCache(t)
 
 	// 1. Relative cycle: a -> ../b -> ../a, plus module root cycle: root -> sub -> root.
 	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")

@@ -1,0 +1,96 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/dag -run TestIRShowcaseFullSnapshot -update-ir-snapshots
+
+define hidden void @"main.ShowcaseSIMDDirectAndMasks"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr captures(none) %arg3, ptr captures(none) %arg4, ptr captures(none) %arg5, ptr captures(none) %arg6, ptr captures(none) %arg7) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb2:
+  %v2 = load <4 x i32>, ptr %arg0, align 4
+  %v3 = icmp eq ptr %arg1, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb3, label %bb4
+bb3:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb4:
+  %v5 = load <4 x i32>, ptr %arg1, align 4
+  %v6 = add <4 x i32> %v2, %v5
+  %v7 = call <4 x i32> @"llvm.smax.v4i32"(<4 x i32> %v6, <4 x i32> %v5)
+  %v8 = icmp sgt <4 x i32> %v2, %v5
+  %v9 = sext <4 x i1> %v8 to <4 x i32>
+  %v10 = bitcast <4 x i32> %v9 to <16 x i8>
+  %v11 = bitcast <4 x i32> %v7 to <16 x i8>
+  %v12 = bitcast <4 x i32> %v5 to <16 x i8>
+  %v13 = icmp slt <16 x i8> %v10, zeroinitializer
+  %v14 = select <16 x i1> %v13, <16 x i8> %v11, <16 x i8> %v12
+  %v15 = bitcast <16 x i8> %v14 to <4 x i32>
+  %v16 = icmp eq ptr %arg5, null
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
+  br i1 %v17, label %bb5, label %bb6
+bb5:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb6:
+  store <4 x i32> %v15, ptr %arg5, align 4
+  %v18 = icmp eq ptr %arg2, null
+  %v19 = call i1 @"llvm.expect.i1"(i1 %v18, i1 false)
+  br i1 %v19, label %bb7, label %bb8
+bb7:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb8:
+  %v20 = load <8 x i16>, ptr %arg2, align 2
+  %v21 = icmp eq ptr %arg3, null
+  %v22 = call i1 @"llvm.expect.i1"(i1 %v21, i1 false)
+  br i1 %v22, label %bb9, label %bb10
+bb9:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb10:
+  %v23 = load <8 x i16>, ptr %arg3, align 2
+  %v24 = call <8 x i16> @"llvm.sadd.sat.v8i16"(<8 x i16> %v20, <8 x i16> %v23)
+  %v25 = icmp eq ptr %arg6, null
+  %v26 = call i1 @"llvm.expect.i1"(i1 %v25, i1 false)
+  br i1 %v26, label %bb11, label %bb12
+bb11:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb12:
+  store <8 x i16> %v24, ptr %arg6, align 2
+  %v27 = icmp eq ptr %arg4, null
+  %v28 = call i1 @"llvm.expect.i1"(i1 %v27, i1 false)
+  br i1 %v28, label %bb13, label %bb14
+bb13:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb14:
+  %v29 = load <4 x float>, ptr %arg4, align 4
+  %v30 = call <4 x float> @"llvm.sqrt.v4f32"(<4 x float> %v29)
+  %v31 = icmp eq ptr %arg7, null
+  %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
+  br i1 %v32, label %bb15, label %bb16
+bb15:
+  call void @"runtime.checkNil"(ptr null) cold
+  unreachable
+bb16:
+  store <4 x float> %v30, ptr %arg7, align 4
+  ret void
+}
+
+define hidden void @"main.ShowcaseSIMD5FormsAndFMV"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2) {
+bb0:
+  %v0 = call i1 @"(simd/archsimd.X86Features).AVX"({} zeroinitializer) nounwind
+  br i1 %v0, label %bb1, label %bb2
+bb1:
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_avx"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2)
+  ret void
+bb2:
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_base"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2)
+  ret void
+}
+

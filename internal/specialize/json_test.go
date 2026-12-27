@@ -45,6 +45,7 @@ func makeJSONStdGraph(extraEntryImports []string, includeStrconv bool) *packages
 }
 
 func TestJSONBasicMsgPrunesAllZeroStrconv(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import "encoding/json"
@@ -108,14 +109,14 @@ func main() {
 	// Must type-check with ZERO imports.
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files)
 
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr {
 		t.Fatalf("Msg parity mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 	}
 }
 
 func TestJSONPerfSuiteItemRoundTripParity(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -233,14 +234,14 @@ func main() {
 
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "math", "strconv")
 
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr {
 		t.Fatalf("Item parity mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 	}
 }
 
 func TestJSONRichSchemaAndUnmarshalEdgeCasesParity(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -441,8 +442,7 @@ func main() {
 
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "math", "strconv")
 
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr {
 		t.Fatalf("Rich schema parity mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
 			gotOut, wantOut, gotErr, wantErr)
@@ -450,6 +450,7 @@ func main() {
 }
 
 func TestJSONErrorParityAndNoPanic(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import "encoding/json"
@@ -586,8 +587,7 @@ func main() {
 
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "strconv")
 
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr {
 		t.Fatalf("Error parity mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
 			gotOut, wantOut, gotErr, wantErr)
