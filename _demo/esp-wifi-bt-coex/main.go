@@ -146,24 +146,65 @@ func main() {
 	// The WiFi worker: one HTTP fetch every two seconds while the A2DP
 	// media task consumes the ring. The fetch failure (not the stream) is
 	// the coexistence failure signal this probe watches.
+	type churnStats struct{ tries, fails int }
 	churnStop := make(chan bool)
-	churnErrs := make(chan int, 8)
+	churnErrs := make(chan churnStats, 1)
 	go func() {
-		n := 0
+		var st churnStats
 		for {
 			select {
 			case <-churnStop:
-				churnErrs <- n
+				churnErrs <- st
 				return
 			default:
 			}
 			if wifiUp {
+				st.tries++
 				if !httpFetch() {
-					n++
+					st.fails++
 				}
 			}
 			time.Sleep(2 * time.Second)
 		}
+	}()
+
+	// ---- coexistence probes: a classic-BT inquiry and a WiFi scan while
+	// the A2DP stream and the WiFi churn loop stay live. Both workers carry
+	// their own bounded waits, so the channel receives below always settle.
+	type probeResult struct {
+		n   int
+		err error
+	}
+	gapRes := make(chan probeResult, 1)
+	scanRes := make(chan probeResult, 1)
+	go func() {
+		sub := bt.Subscribe(bt.EvGapDiscResult, bt.EvGapDiscState)
+		defer sub.Close()
+		if err := bt.GapDiscovery(4, 8); err != nil {
+			gapRes <- probeResult{0, err}
+			return
+		}
+		n := 0
+		for {
+			ev, err := sub.Next(5000)
+			if err != nil {
+				gapRes <- probeResult{n, err}
+				return
+			}
+			switch ev.Kind {
+			case int32(bt.EvGapDiscResult):
+				n++
+			case int32(bt.EvGapDiscState):
+				if ev.Aux == 0 {
+					gapRes <- probeResult{n, nil}
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		aps, err := wifi.Scan(wifi.ScanOptions{Max: 16, TimeoutMs: 8000})
+		scanRes <- probeResult{len(aps), err}
 	}()
 
 	// The producer: one chunk per 50 ms, pre-filling the ring first so the
@@ -188,12 +229,24 @@ func main() {
 		}
 	}
 	close(churnStop)
-	fails := <-churnErrs
+	st := <-churnErrs
 	arenaLine("stage6 done:")
-	if fails == 0 {
-		println("PASS wifi churn 0 fails during stream")
+	if st.fails == 0 {
+		println("PASS wifi churn 0 fails during stream, tries:", st.tries)
 	} else {
-		println("NOTE wifi churn fails:", fails)
+		println("NOTE wifi churn fails:", st.fails, "of", st.tries)
+	}
+	gr := <-gapRes
+	if gr.err != nil {
+		println("NOTE bt inquiry during stream err:", gr.err.Error(), "peers:", gr.n)
+	} else {
+		println("PASS bt inquiry during stream peers:", gr.n)
+	}
+	sr := <-scanRes
+	if sr.err != nil {
+		println("NOTE wifi scan during stream err:", sr.err.Error(), "aps:", sr.n)
+	} else {
+		println("PASS wifi scan during stream aps:", sr.n)
 	}
 	_ = events
 	println("=== coex probe done ===")
