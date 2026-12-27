@@ -85,6 +85,7 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 // direct park, or gParkParking race).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtPollMarkForGlob(gp *g) bool {
 	if gp == nil || gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
 		return false

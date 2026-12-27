@@ -344,6 +344,7 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 // whether the caller should wake idle Ps and/or break netpoll.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 	if !rtHasIdleP() {
 		return false, false
@@ -402,6 +403,7 @@ func rtEnterSyscallEnableMultiMSlow() {
 // immediately waking/spawning a replacement M to take over P.
 //
 //go:nosplit
+//go:nowritebarrier
 func entersyscallblock() {
 	mp := gTLS.m
 	if mp == nil {
@@ -434,6 +436,7 @@ func entersyscallblock() {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func exitsyscallSlow(mp *mState) {
 	for {
 		for rtAtomicLoadSeq32(&mp.retakePending) != 0 {

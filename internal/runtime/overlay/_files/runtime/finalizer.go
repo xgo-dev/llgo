@@ -68,6 +68,7 @@ func gcFinEntryAt(base *gcFinEntry, i uintptr) *gcFinEntry {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcFinPendEnsureCap() {
 	if gcFinPendPtr == nil {
 		gcFinPendPtr = &gcFinPendBoot[0]
@@ -112,6 +113,7 @@ func gcFinPendEnsureCap() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcFinPendPush(e gcFinEntry) {
 	gcFinPendEnsureCap()
 	tail := gcFinPendHead + gcFinPendLen
@@ -214,6 +216,7 @@ func gcScanFinRoots() {
 //     shading the target object so it can be swept in this same cycle.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcProcessFinalizers() {
 	if gcFinLen == 0 || gcFinPtr == nil {
 		return

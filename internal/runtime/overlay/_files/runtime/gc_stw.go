@@ -230,6 +230,7 @@ func gcSTWCheck() {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcSTWPark() {
 	t := (*tlsState)(tlsPtr())
 	mp := t.m

@@ -206,6 +206,7 @@ func gcSpanIdxEntry(i uintptr) *gcSpanRange {
 // returned so the caller releases it after gcHeapLock.unlock().
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcEnsureSpanIdxRoom() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	for {
 		if gcSpanIdxPtr == nil {
@@ -252,6 +253,7 @@ func gcEnsureSpanIdxRoom() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 // Caller holds gcHeapLock and has already called gcEnsureSpanIdxRoom.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcRegisterSpanLocked(sp *gcSpan) {
 	lo := uintptr(0)
 	hi := gcSpanIdxLen
@@ -310,6 +312,7 @@ func gcInvalidateSpanPageCache(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcCompactSpanIdx() {
 	if gcSpanIdxLen == 0 {
 		return
@@ -407,6 +410,7 @@ func gcFindObject(ptr unsafe.Pointer) (sp *gcSpan, slot uint16, objBase unsafe.P
 // --- Span list helpers (caller holds gcHeapLock or STW) ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcLinkSpan(head **gcSpan, sp *gcSpan) {
 	sp.allPrev = nil
 	sp.allNext = *head
@@ -417,6 +421,7 @@ func gcLinkSpan(head **gcSpan, sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcUnlinkSpan(head **gcSpan, sp *gcSpan) {
 	if sp.allPrev != nil {
 		sp.allPrev.allNext = sp.allNext
@@ -431,6 +436,7 @@ func gcUnlinkSpan(head **gcSpan, sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcPushPartialSpan(sp *gcSpan) {
 	if sp.inPartial != 0 {
 		return
@@ -447,6 +453,7 @@ func gcPushPartialSpan(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcPopPartialSpan(cls int, ns uint8) *gcSpan {
 	sp := gcPartialSpans[cls][ns]
 	if sp == nil {
@@ -473,6 +480,7 @@ func gcIdleLargeBucket(spanBytes uintptr) int {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcPushIdleLargeLocked(sp *gcSpan) {
 	b := gcIdleLargeBucket(sp.spanBytes)
 	if b < 0 {
@@ -486,6 +494,7 @@ func gcPushIdleLargeLocked(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
 	b := gcIdleLargeBucket(spanBytes)
 	if b < 0 {
@@ -510,6 +519,7 @@ func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcReleaseLargeSpan(sp *gcSpan) {
 	rtAtomicStore32(&sp.active, 0)
 	sp.nalloc = 0
@@ -531,6 +541,7 @@ func gcReleaseLargeSpan(sp *gcSpan) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcDrainIdleLargeLocked() {
 	mask := gcIdleLargeMask
 	for mask != 0 {
@@ -593,6 +604,7 @@ func gcIdleWarmBudget() uint64 {
 // --- Large Allocation (OS page mapping, zeroing & index cleanup strictly unlocked) ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8) {
 	sp.spanBytes = spanBytes
 	sp.elemSize = spanBytes
@@ -620,6 +632,7 @@ func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8)
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
 	spanBytes, ok := gcAlignPage(reqSize)
 	if !ok {
@@ -688,6 +701,7 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8) unsafe.Pointer {
 // allocation executes strictly OUTSIDE gcHeapLock.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocSpanHdrUnlockedRefill() *gcSpan {
 	for {
 		if sp := gcFreeSpanHdrs; sp != nil {

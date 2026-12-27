@@ -41,6 +41,7 @@ func gcWBPtrAt(buf *gcWBBuf, i uintptr) *unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBAllocBuf() *gcWBBuf {
 	for {
 		gcWBSlabLock.lock()
@@ -80,6 +81,7 @@ func gcWBAllocBuf() *gcWBBuf {
 // registered Ms outside STW so steady-state write barriers never allocate.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBEnsureAllMsPrealloc() {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.wbBuf == nil {
@@ -115,6 +117,7 @@ func gcMarkShadeOne(mp *mState, ptr unsafe.Pointer) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBFlushM(mp *mState) {
 	if mp == nil || mp.wbBuf == nil {
 		return
@@ -138,6 +141,7 @@ func gcWBFlushM(mp *mState) {
 // gcWBBufferPtr appends ptr to the current M's private write-barrier buffer.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBBufferPtr(ptr unsafe.Pointer) {
 	if ptr == nil {
 		return
@@ -160,6 +164,7 @@ func gcWBBufferPtr(ptr unsafe.Pointer) {
 // the current M's private write-barrier buffer with zero locks or atomics.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBBufferPair(oldVal, newVal unsafe.Pointer) {
 	if oldVal == nil && newVal == nil {
 		return
@@ -193,6 +198,7 @@ func gcWBBufferPair(oldVal, newVal unsafe.Pointer) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBBufferSlow(mp *mState, ptrA, ptrB unsafe.Pointer) {
 	buf := (*gcWBBuf)(mp.wbBuf)
 	if buf == nil {
@@ -230,6 +236,7 @@ func gcWBBufferSlow(mp *mState, ptrA, ptrB unsafe.Pointer) {
 // gcWBBufferRange buffers all non-nil pointer words in [base, base+size).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBBufferRange(base unsafe.Pointer, size uintptr) {
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	if base == nil || size < ptrSz {
@@ -286,6 +293,7 @@ func gcWBDrainAllMsSTW() {
 // OS mappings can be freed strictly outside STW and outside locks.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcMarkDetachExtraChunks() *gcMarkChunk {
 	c := gcMarkBoot.next
 	gcMarkBoot.next = nil

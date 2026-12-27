@@ -54,6 +54,7 @@ func darwinEvScratch() (*[2]darwinKeventT, *[2]darwinKeventT) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollInit() {
 	if darwinKQ >= 0 {
 		return
@@ -80,6 +81,7 @@ func netpollIsPollDescriptor(fd uintptr) bool {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollOpen(fd uintptr, pd *pollDesc) int32 {
 	kq := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&darwinKQ))))
 	if kq < 0 {
@@ -122,6 +124,7 @@ func netpollOpen(fd uintptr, pd *pollDesc) int32 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollClose(fd uintptr) int32 {
 	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
 	if kq < 0 {
@@ -183,6 +186,7 @@ func netpollBreak() {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func netpollFinishDarwinMany(kq, n int32, nonBlocking bool, delayNs int64, callerM, mp *mState, hadP, returnFirst bool) (*g, int, int, bool) {
 	var readyGs [128]*g
 	nReady := 0
@@ -269,6 +273,7 @@ func netpollFinishDarwinMany(kq, n int32, nonBlocking bool, delayNs int64, calle
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, int, int) {
 	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
 	if kq < 0 {

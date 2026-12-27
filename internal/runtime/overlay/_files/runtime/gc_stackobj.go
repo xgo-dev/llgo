@@ -134,6 +134,7 @@ func gcStackObjReset() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcStackObjRegister(base unsafe.Pointer, rt *rtABIType) {
 	if base == nil || rt == nil || rt.size == 0 || rt.ptrBytes == 0 {
 		return
@@ -172,6 +173,7 @@ func gcStackObjLess(i, j uintptr) bool {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcStackObjSwap(i, j uintptr) {
 	a := gcStackObjEntryAt(i)
 	b := gcStackObjEntryAt(j)
@@ -181,6 +183,7 @@ func gcStackObjSwap(i, j uintptr) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcStackObjSiftDown(root, end uintptr) {
 	for {
 		child := (root << 1) + 1
@@ -204,6 +207,7 @@ func gcStackObjSiftDown(root, end uintptr) {
 // [gcStackObjMinAddr, gcStackObjMaxAddr) for O(log n) lookup in gcShadeStackObject.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcStackObjFinalize() {
 	n := gcStackObjLen
 	if n == 0 {
@@ -283,6 +287,7 @@ func gcCollectAllStackObjs() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcStackObjWorkPush(idx uint32) {
 	if gcStackObjWorkPtr == nil {
 		gcStackObjWorkPtr = &gcStackObjWorkBoot[0]

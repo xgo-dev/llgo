@@ -25,6 +25,7 @@ func rtAllGAt(idx uint32) *g {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtAllGSet(idx uint32, gp *g) {
 	*(**g)(unsafe.Add(unsafe.Pointer(rtAllGPtr), uintptr(idx)*unsafe.Sizeof((*g)(nil)))) = gp
 }
@@ -77,6 +78,7 @@ func rtRegisterG(gp *g) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtUnregisterGLocked(gp *g) {
 	idx1 := gp.allGIdx
 	if idx1 == 0 || rtAllGLen == 0 {
@@ -106,6 +108,7 @@ func rtUnregisterGLocked(gp *g) {
 // OS-backed rtAllG table back to rtAllGBoot when demand subsides.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtTrimGPoolSTW() {
 	np := rtNumProcs()
 	hi := int32(rtAtomicLoadRelaxed32(&rtHighWaterP))
@@ -148,6 +151,7 @@ func rtTrimGPoolSTW() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtAllGDetachOS() (unsafe.Pointer, uintptr) {
 	ptr, osb := rtAllGDetachedPtr, rtAllGDetachedOSB
 	rtAllGDetachedPtr, rtAllGDetachedOSB = nil, 0
@@ -591,7 +595,7 @@ func chanZeroElem8(dst unsafe.Pointer, hasPtr bool) {
 //go:nosplit
 func chanZeroRecvSlot(ch *rtChan, dst unsafe.Pointer) {
 	if dst != nil && ch.elemHasPtr && ch.elemSize > 0 {
-		memclrNoHeapPointers(dst, ch.elemSize)
+		rtMemclrHasPointers(dst, ch.elemSize)
 	}
 }
 

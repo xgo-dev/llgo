@@ -525,6 +525,9 @@ func (b *pkgBuilder) indexDeclarations() {
 				if hasNoPreemptComment(d.Doc) {
 					pol |= PolicyNoLoopPreempt
 				}
+				if hasNoWriteBarrierComment(d.Doc) {
+					pol |= PolicyNoWriteBarrier
+				}
 				if pol&PolicyExported != 0 {
 					b.hasCCallback = true
 				}
@@ -627,6 +630,27 @@ func hasNoPreemptComment(doc *ast.CommentGroup) bool {
 		}
 		switch tok {
 		case "//go:nowritebarrier", "//go:nowritebarrierrec", "//go:systemstack":
+			return true
+		}
+	}
+	return false
+}
+
+func hasNoWriteBarrierComment(doc *ast.CommentGroup) bool {
+	if doc == nil {
+		return false
+	}
+	for _, c := range doc.List {
+		t := strings.TrimSpace(c.Text)
+		if !strings.HasPrefix(t, "//go:") {
+			continue
+		}
+		tok := t
+		if i := strings.IndexAny(t, " \t"); i >= 0 {
+			tok = t[:i]
+		}
+		switch tok {
+		case "//go:nowritebarrier", "//go:nowritebarrierrec":
 			return true
 		}
 	}

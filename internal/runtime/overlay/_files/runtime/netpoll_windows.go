@@ -201,6 +201,7 @@ func netpollBreak() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, int, int) {
 	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp == 0 {

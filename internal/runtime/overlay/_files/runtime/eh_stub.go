@@ -16,12 +16,14 @@ func ehPersonality(version int32) int32 {
 
 //go:linkname ehEnterLpad __llgo_eh_enter_lpad
 //go:nosplit
+//go:nowritebarrierrec
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	_, _ = slot, ex
 }
 
 //go:linkname ehEndCatch __llgo_eh_end_catch
 //go:nosplit
+//go:nowritebarrierrec
 func ehEndCatch(slot unsafe.Pointer) bool {
 	_ = slot
 	return false

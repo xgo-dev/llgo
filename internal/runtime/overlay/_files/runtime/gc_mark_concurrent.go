@@ -77,6 +77,7 @@ func gcHasPendingMarkWork() bool {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcConcPrepareBeforeSTW1() {
 	gcWorkEnsurePrealloc()
 	gcWBEnsureAllMsPrealloc()
@@ -113,6 +114,7 @@ func gcConcComputeAssistRatio() uint64 {
 // Returns detached extra STW mark chunks to free outside STW1.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk {
 	_ = self
 	gcClearAllMarks()
@@ -206,6 +208,7 @@ func gcWakeMarkWorkers() {
 // Returns (scannedBytes, drainedAll).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32, deadlineNs int64, checkYield bool, done *uint32) (uintptr, bool) {
 	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking {
 		return 0, false
@@ -577,6 +580,7 @@ func gcConcTryMarkTerm(self *mState) bool {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcFinishConcurrentMarkSTW(self *mState) {
 	// Acquire STW mutex (cooperating cleanly with any concurrent GOMAXPROCS shrink).
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {

@@ -25,4 +25,5 @@ func gcWorkerRunIdleMark(mp *mState, curP *pState, done *uint32) bool {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWBBufferPair(oldVal, newVal unsafe.Pointer) { _, _ = oldVal, newVal }

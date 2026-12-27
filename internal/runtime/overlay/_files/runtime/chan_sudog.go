@@ -56,7 +56,7 @@ func (q *waitq) enqueue(sg *sudog) {
 	if q.last != nil {
 		q.last.next = sg
 	} else {
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg))
+		rtAtomicStorePtrWB((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg))
 	}
 	q.last = sg
 }
@@ -69,7 +69,7 @@ func (q *waitq) remove(sg *sudog) {
 	if sg.prev != nil {
 		sg.prev.next = sg.next
 	} else if q.head == sg {
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg.next))
+		rtAtomicStorePtrWB((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg.next))
 	}
 	if sg.next != nil {
 		sg.next.prev = sg.prev
@@ -81,9 +81,18 @@ func (q *waitq) remove(sg *sudog) {
 
 //go:nosplit
 func (q *waitq) dequeue() *sudog {
+	if q.head == nil {
+		return nil
+	}
+	return q.dequeueSlow()
+}
+
+//go:noinline
+//go:nosplit
+func (q *waitq) dequeueSlow() *sudog {
 	for sg := q.head; sg != nil; sg = q.head {
 		next := sg.next
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(next))
+		rtAtomicStorePtrWB((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(next))
 		if next != nil {
 			next.prev = nil
 		} else {
@@ -103,7 +112,7 @@ func claimSudog(sg *sudog) bool {
 		if !rtAtomicCas32(&st.won, 0, 1) {
 			return false
 		}
-		rtAtomicStorePtr(&st.winner, unsafe.Pointer(sg))
+		rtAtomicStorePtrWB(&st.winner, unsafe.Pointer(sg))
 	}
 	return true
 }
@@ -150,14 +159,14 @@ func acquireSudog() *sudog {
 		sg := (*sudog)(mp.sudogCache)
 		mp.sudogCache = unsafe.Pointer(sg.next)
 		mp.sudogCacheCnt--
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
+		rtMemclrHasPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
 		return sg
 	}
 	rtSudogLock.lock()
 	if sg := rtSudogPool; sg != nil {
 		rtSudogPool = sg.next
 		rtSudogLock.unlock()
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
+		rtMemclrHasPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
 		return sg
 	}
 	rtSudogLock.unlock()
@@ -167,7 +176,7 @@ func acquireSudog() *sudog {
 //go:noinline
 //go:nosplit
 func releaseSudogPool(sg *sudog) {
-	memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
+	rtMemclrHasPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
 	if mp := rtCurrentM(); mp != nil && mp.sudogCacheCnt < sudogCacheCap {
 		sg.next, mp.sudogCache = (*sudog)(mp.sudogCache), unsafe.Pointer(sg)
 		mp.sudogCacheCnt++

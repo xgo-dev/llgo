@@ -73,6 +73,7 @@ func rtDelayUntil(deadline int64) int64 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtFreeUnstartedWorkerM(mp *mState) {
 	if mp == nil || mp.id <= 0 {
 		return
@@ -421,6 +422,7 @@ func rtMaxSpinningMs(np int32) uint32 {
 // rtFinishMainG finalizes rtSched.mainG on normal return or runtime.Goexit().
 //
 //go:nosplit
+//go:nowritebarrier
 func rtFinishMainG(gp *g) {
 	if gp == nil || rtAtomicLoad32(&gp.isMainCoro) == 0 {
 		return
@@ -475,6 +477,7 @@ func rtFinishMainG(gp *g) {
 // without pinning mainG underneath child C calls).
 //
 //go:nosplit
+//go:nowritebarrier
 func rtMainWaitFlag(done *uint32) {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
@@ -509,6 +512,7 @@ func rtMainWaitFlag(done *uint32) {
 // main.main returns (or all remaining goroutines finish/deadlock after Goexit).
 //
 //go:nosplit
+//go:nowritebarrier
 func rtRunMain(mainFn unsafe.Pointer) {
 	rtInitMainThread()
 	t := &gTLS

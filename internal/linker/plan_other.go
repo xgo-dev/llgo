@@ -16,6 +16,12 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
+// defaultWindowsStackReserve is the default PE virtual stack reserve (8 MiB)
+// emitted for Windows executables via /STACK:<bytes>, matching the default
+// 8 MiB main-thread stack on Linux and macOS instead of PE's 1 MiB default.
+// PE /STACK reserves virtual address space only (commit stays at 4 KiB).
+const defaultWindowsStackReserve int64 = 8 << 20
+
 func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCRT WindowsCRT) *Plan {
 	tool := normalizeDirectLinker(cmp.Or(strings.TrimSpace(cfg.ExtLD), tools.Linker, "lld-link"), platformWindows)
 	direct := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.LibDirs))
@@ -30,6 +36,17 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 		// requires an explicit entry point. Default to /ENTRY:main unless the
 		// target or user already supplied a custom /ENTRY: symbol.
 		direct = append(direct, "/ENTRY:main")
+	}
+	if cfg.BuildMode == BuildModeExe && !hasWindowsStackFlag(cfg) {
+		// Windows PE executables default to a 1 MiB virtual stack reserve,
+		// which overflows during deep Go recursion (e.g. GOROOT/test/stackobj2.go).
+		// Emit an 8 MiB virtual reserve by default unless PthreadStackSize or
+		// an explicit /STACK flag overrides it.
+		stackSize := cfg.PthreadStackSize
+		if stackSize <= 0 {
+			stackSize = defaultWindowsStackReserve
+		}
+		direct = append(direct, "/STACK:"+strconv.FormatInt(stackSize, 10))
 	}
 	if cfg.FastLink {
 		direct = append(direct, "/OPT:REF", "/OPT:NOICF")
@@ -387,16 +404,28 @@ func isWindowsNoDefaultLibFlag(flag string) bool {
 	}
 }
 
-func hasWindowsEntryFlag(cfg Config) bool {
-	isEntry := func(flag string) bool {
+func hasWindowsFlag(cfg Config, name string) bool {
+	slash := "/" + name
+	dash := "-" + name
+	slashPrefix := slash + ":"
+	dashPrefix := dash + ":"
+	match := func(flag string) bool {
 		low := strings.ToLower(strings.TrimSpace(flag))
-		return low == "/entry" || low == "-entry" ||
-			strings.HasPrefix(low, "/entry:") || strings.HasPrefix(low, "-entry:")
+		return low == slash || low == dash ||
+			strings.HasPrefix(low, slashPrefix) || strings.HasPrefix(low, dashPrefix)
 	}
-	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, isEntry) {
+	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, match) {
 		return true
 	}
-	return slices.ContainsFunc(cfg.ExtraFlags, isEntry) || slices.ContainsFunc(cfg.ExtLDFlags, isEntry)
+	return slices.ContainsFunc(cfg.ExtraFlags, match) || slices.ContainsFunc(cfg.ExtLDFlags, match)
+}
+
+func hasWindowsEntryFlag(cfg Config) bool {
+	return hasWindowsFlag(cfg, "entry")
+}
+
+func hasWindowsStackFlag(cfg Config) bool {
+	return hasWindowsFlag(cfg, "stack")
 }
 
 var wasmBinaryHeader = []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}

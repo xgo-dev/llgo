@@ -131,6 +131,7 @@ func netpollBreak() {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func netpollFinishLinuxMany(n int, nonBlocking bool, delayNs int64, callerM, mp *mState, hadP, returnFirst bool) (*g, int, int, bool) {
 	var readyGs [128]*g
 	nReady := 0
@@ -216,6 +217,7 @@ func netpollFinishLinuxMany(n int, nonBlocking bool, delayNs int64, callerM, mp 
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, int, int) {
 	epfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxEpfd))))
 	if epfd < 0 {
