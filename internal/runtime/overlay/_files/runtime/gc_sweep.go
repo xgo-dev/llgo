@@ -40,22 +40,6 @@ var (
 )
 
 //go:nosplit
-func gcEffectivePercent() int64 {
-	if !gcPercentSet {
-		return 100
-	}
-	return gcPercentVal
-}
-
-//go:nosplit
-func gcMinTarget() uint64 {
-	if gcIsNativeOS() {
-		return gcMinTargetNative
-	}
-	return gcMinTargetFreestanding
-}
-
-//go:nosplit
 func gcUpdateTrigger() {
 	const maxU64 = ^uint64(0)
 	live := rtAtomicLoad64(&gcLiveBytes)
@@ -131,6 +115,7 @@ func gcQueueDeadSpan(sp *gcSpan) {
 
 //go:nosplit
 func gcReleaseSmallSpan(sp *gcSpan) {
+	rtAtomicStore32(&sp.active, 0)
 	sp.nalloc = 0
 	sp.freeCur = 0
 	sp.dirty = 1
@@ -277,8 +262,11 @@ func gcDrainNativeIdleSpans() {
 //go:nosplit
 func gcScavengeAllIdleUnlocked() {
 	gcHeapLock.lock()
-	gcDrainNativeIdleSpans()
-	deadList := gcDetachDeadSpansLocked()
+	var deadList *gcSpan
+	if rtAtomicLoad32(&gcPhase) == gcPhaseOff {
+		gcDrainNativeIdleSpans()
+		deadList = gcDetachDeadSpansLocked()
+	}
 	gcHeapLock.unlock()
 	gcFreeDetachedSpansUnlocked(deadList)
 }
@@ -605,7 +593,59 @@ func gcCollectImpl(fromExplicit bool) {
 		}
 	}
 
-	// Multi-M cooperative STW: race atomically to become the sole collector.
+	// Multi-M concurrent tri-color mark cycle (short STW1 -> concurrent mark ->
+	// short STW2 + sweep) on multi-core hosted targets (GOMAXPROCS > 1).
+	self := rtCurrentM()
+	for {
+		if st := rtAtomicLoadSeq32(&gcConcState); st != gcConcIdle {
+			if !fromExplicit {
+				gcConcWaitSTWWindow()
+				return
+			}
+			seq := rtAtomicLoadSeq32(&gcConcCycleSeq)
+			if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+				gcDriveAndWaitConcurrentCycle(self, seq)
+			}
+			continue
+		}
+		if !gcCanRunConcurrentMark() {
+			break
+		}
+		if !rtAtomicCas32(&gcConcState, gcConcIdle, gcConcSetup) {
+			if !fromExplicit {
+				gcConcWaitSTWWindow()
+				return
+			}
+			continue
+		}
+		cycleSeq := rtAtomicLoadSeq32(&gcConcCycleSeq)
+		gcConcPrepareBeforeSTW1()
+		for !rtAtomicCas32(&gcInProgress, 0, 1) {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+			} else {
+				osYield()
+			}
+		}
+		startNs := osNanotime()
+		prevPanic := self.activePanic
+		self.activePanic = ehActivePanicPtr()
+		gcStopTheWorld(self)
+		gcFlushAllTLABs()
+		if gcPoolCleanup != nil && !rtHasAnyProcPin() {
+			prevCtx := gTLS.closureCtx
+			gcPoolCleanup()
+			gTLS.closureCtx = prevCtx
+		}
+		extraMarks := gcConcSetupMarkSTW(self, startNs, fromExplicit)
+		gcStartTheWorld(self)
+		self.activePanic = prevPanic
+		rtAtomicStoreSeq32(&gcInProgress, 0)
+		gcConcPostSTW1(self, extraMarks, cycleSeq, fromExplicit)
+		return
+	}
+
+	// Multi-M cooperative STW fallback (GOMAXPROCS == 1 or non-concurrent target).
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {
 		parked := false
 		spins := 0
@@ -623,7 +663,7 @@ func gcCollectImpl(fromExplicit bool) {
 			}
 		}
 		if !fromExplicit {
-			if parked {
+			if parked || rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
 				return
 			}
 			// Another collector cleared gcInProgress without us parking (e.g.
@@ -635,9 +675,15 @@ func gcCollectImpl(fromExplicit bool) {
 			}
 		}
 	}
+	if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+		rtAtomicStoreSeq32(&gcInProgress, 0)
+		if fromExplicit {
+			gcCollectImpl(true)
+		}
+		return
+	}
 
 	startNs := osNanotime()
-	self := rtCurrentM()
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
 
@@ -692,39 +738,4 @@ func rtRunGC() {
 	prevQueued := gcFinQueuedSnapshot()
 	gcCollectImpl(true)
 	gcWaitFinalizersAfterGC(prevQueued)
-}
-
-//go:linkname debugSetGCPercent runtime/debug.setGCPercent
-//go:nosplit
-func debugSetGCPercent(in int32) int32 {
-	return int32(rtSetGCPercent(int64(in)))
-}
-
-//go:nosplit
-func rtSetGCPercent(pct int64) int64 {
-	gcHeapLock.lock()
-	prev := gcEffectivePercent()
-	gcPercentVal = pct
-	gcPercentSet = true
-	gcUpdateTrigger()
-	gcHeapLock.unlock()
-	return prev
-}
-
-//go:nosplit
-func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
-	gcHeapLock.lock()
-	if osBytes != nil {
-		*osBytes = gcOSHeapBytes
-	}
-	if liveSpans != nil {
-		*liveSpans = gcLiveSpans
-	}
-	if freedSpans != nil {
-		*freedSpans = gcFreedSpans
-	}
-	if nextTarget != nil {
-		*nextTarget = rtAtomicLoad64(&gcNextTarget)
-	}
-	gcHeapLock.unlock()
 }

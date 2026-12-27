@@ -178,6 +178,7 @@ func gcAfterCOWForkInChild() {
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
+	gcConcResetAfterCOWFork()
 	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&rtPreemptFlag, 0)
 	rtAtomicStoreSeq32(&rtSysmonStarted, 0)

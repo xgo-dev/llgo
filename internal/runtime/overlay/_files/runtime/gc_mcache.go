@@ -214,6 +214,7 @@ func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
 		sp.allocBits[w] = 0
 		sp.markBits[w] = 0
 	}
+	rtAtomicStore32(&sp.active, 1)
 	gcLinkSpan(&gcSmallSpans, sp)
 	gcLiveSpans++
 }
@@ -266,14 +267,24 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 
 	gcHeapLock.lock()
 	sp = gcAllocSpanHdrUnlockedRefill()
-	oldIdxBuf, oldIdxBytes := gcEnsureSpanIdxRoom()
+	inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark
+	var oldIdxBuf unsafe.Pointer
+	var oldIdxBytes uintptr
+	if !inMark {
+		oldIdxBuf, oldIdxBytes = gcEnsureSpanIdxRoom()
+		inMark = rtAtomicLoad32(&gcPhase) == gcPhaseMark
+	}
 	sp.base = raw
 	sp.start = uintptr(raw)
 	sp.limit = sp.start + spanBytes
 	sp.spanBytes = spanBytes
 	sp.registered = 0
 	gcInitSmallSpanLocked(sp, cls, ns, dirty)
-	gcRegisterSpanLocked(sp)
+	if inMark {
+		gcRegisterNewSpanDuringMarkLocked(sp)
+	} else {
+		gcRegisterSpanLocked(sp)
+	}
 	gcOSHeapBytes += uint64(spanBytes)
 	gcHeapLock.unlock()
 
@@ -358,9 +369,11 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16) unsafe
 		if nextBump == sp.bumpEnd {
 			sp.dirty = 0
 		}
-		gcSetBitRange(&sp.allocBits, startSlot, run)
 		if inMark {
-			gcSetBitRange(&sp.markBits, startSlot, run)
+			gcSetSingleBitAtomic(&sp.markBits, startSlot)
+			gcSetSingleBitAtomic(&sp.allocBits, startSlot)
+		} else {
+			gcSetBitRange(&sp.allocBits, startSlot, run)
 		}
 		sp.nalloc += run
 		gcCommitTLABRefill(mp, sp, bin, baseP, nextBump, elemSize, run, runBytes)
@@ -374,9 +387,11 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16) unsafe
 	}
 	baseP := unsafe.Add(sp.base, uintptr(slot0)*elemSize)
 	runBytes := uintptr(run) * elemSize
-	gcSetBitRange(&sp.allocBits, slot0, run)
 	if inMark {
-		gcSetBitRange(&sp.markBits, slot0, run)
+		gcSetSingleBitAtomic(&sp.markBits, slot0)
+		gcSetSingleBitAtomic(&sp.allocBits, slot0)
+	} else {
+		gcSetBitRange(&sp.allocBits, slot0, run)
 	}
 	sp.nalloc += run
 	nextCur := slot0 + run
@@ -414,6 +429,9 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 			gcMaybeTrigger(elemSize)
 			target = rtAtomicLoad64(&gcNextTarget)
 		}
+	}
+	if canCollect && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcAccountAssist(mp, elemSize)
 	}
 
 	var tlabBytes uintptr
@@ -558,6 +576,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	}
 	if canCollect {
 		gcMaybeTrigger(spanBytes)
+		if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+			gcAccountAssist(mp, spanBytes)
+		}
 	}
 	p := gcAllocLarge(mp, size, ns)
 	if rate := gcMProfRate(); rate > 0 {
@@ -718,5 +739,9 @@ func gcFlushAndReleaseMCache(mp *mState) {
 	}
 	if rtMultiM != 0 {
 		gcFlushLocalCounters(mp)
+	}
+	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+		gcWBFlushM(mp)
+		gcWorkFlushLocal(mp)
 	}
 }
