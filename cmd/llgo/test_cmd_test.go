@@ -80,6 +80,7 @@ func TestParseTestCLIArgs(t *testing.T) {
 		if err := os.WriteFile(targetFile, []byte(`{"llvm-target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		debugTraceFile := filepath.Join(t.TempDir(), "trace.json")
 		args := []string{
 			"-v",
 			"-run", "TestAdd",
@@ -100,7 +101,7 @@ func TestParseTestCLIArgs(t *testing.T) {
 			"-target", targetFile,
 			"-gc", "nogc",
 			"-coro", "stackful",
-			"-debug-trace", "/tmp/trace.json",
+			"-debug-trace", debugTraceFile,
 			"-json",
 			"-exec", "env FOO=1",
 			"-fullpath",
@@ -151,8 +152,8 @@ func TestParseTestCLIArgs(t *testing.T) {
 		if cfg.GCProfile != "nogc" || cfg.CoroMode != "stackful" {
 			t.Fatalf("GCProfile=%q CoroMode=%q", cfg.GCProfile, cfg.CoroMode)
 		}
-		if cfg.DebugTrace != "/tmp/trace.json" || !extras.metrics || !extras.printCmds {
-			t.Fatalf("DebugTrace=%q extras=%+v", cfg.DebugTrace, extras)
+		if cfg.DebugTrace != debugTraceFile || !extras.metrics || !extras.printCmds {
+			t.Fatalf("DebugTrace=%q (want %q) extras=%+v", cfg.DebugTrace, debugTraceFile, extras)
 		}
 		if !cfg.Test.JSON || cfg.Test.Exec != "env FOO=1" || !cfg.Test.FullPath || cfg.Test.Shuffle != "42" {
 			t.Fatalf("unexpected json/exec/fullpath/shuffle flags: %+v", cfg.Test)
