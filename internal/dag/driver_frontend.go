@@ -114,15 +114,16 @@ func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
 	return out
 }
 
+const maxPreParsedBytes = 2 << 20
+
 type parsedNodeFiles struct {
 	node       *packages.GraphNode
 	fset       *token.FileSet
 	files      []*parser.ParsedFile
 	rawSources map[string][]byte
+	rawBytes   int64
 	diags      []diag.Diagnostic
 }
-
-var driverParseHooks sync.Map // *Driver -> func(filename string)
 
 func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
 	res := &parsedNodeFiles{
@@ -133,8 +134,8 @@ func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, o
 	}
 	var hook func(string)
 	if d != nil {
-		if fn, ok := driverParseHooks.Load(d); ok {
-			hook = fn.(func(string))
+		if fn := d.parseHook.Load(); fn != nil {
+			hook = *fn
 		}
 	}
 	for _, gf := range node.GoFiles {
@@ -143,6 +144,7 @@ func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, o
 			return res, fmt.Errorf("dag: read %s: %w", gf, err)
 		}
 		res.rawSources[gf] = srcBytes
+		res.rawBytes += int64(len(srcBytes))
 		if hook != nil {
 			hook(gf)
 		}
@@ -226,19 +228,14 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 					graph = specRes.PrunedGraph
 					entryNode = graph.Roots[0]
 				}
-			} else {
-				// AnalyzeAndRewrite never mutates caller ASTs or fset; reuse
-				// them on the entry compile path to avoid reading and parsing
-				// the same files twice.
+			} else if parsed.rawBytes <= maxPreParsedBytes {
+				// AnalyzeAndRewrite never mutates caller ASTs or fset; reuse bounded entries directly.
 				entryParsed = parsed
 			}
 		}
 		specEnd := time.Now()
 		metrics.StageDurations.Specialize = specEnd.Sub(specStart)
-		trace.recordSpan("specialize", "stage1_5", 1, specStart, specEnd, map[string]any{
-			"rewrites":        metrics.SpecializeRewrites,
-			"packages_pruned": metrics.SpecializePackagesPruned,
-		})
+		trace.recordSpan("specialize", "stage1_5", 1, specStart, specEnd, map[string]any{"rewrites": metrics.SpecializeRewrites, "packages_pruned": metrics.SpecializePackagesPruned})
 	}
 
 	rawTopo := graph.TopologicalOrder()
@@ -280,6 +277,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		var preParsed *parsedNodeFiles
 		if entryParsed != nil && pkgNode == entryParsed.node {
 			preParsed = entryParsed
+			entryParsed = nil
 		}
 		depActIDs := make([]string, 0, len(pkgNode.Imports))
 		for _, depID := range pkgNode.Imports {
@@ -295,6 +293,8 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 			EstBytes: estimateSourceWorkBytes(pkgNode, effectiveOverlay),
 			Deps:     depActIDs,
 			Run: func(runCtx context.Context) error {
+				localPreParsed := preParsed
+				preParsed = nil
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
@@ -359,7 +359,8 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 					}
 				}
 
-				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, preParsed, trace, 2+pkgIdx)
+				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, localPreParsed, trace, 2+pkgIdx)
+				localPreParsed = nil
 				diagResults[pkgIdx] = pkgDiags
 				if err != nil {
 					return err
@@ -381,6 +382,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		}
 	}
 
+	entryParsed = nil
 	if _, err := sched.Run(ctx, stage12Actions); err != nil {
 		return nil, err
 	}

@@ -31,8 +31,8 @@ func bindEnvFlags(fs *flag.FlagSet, f *envFlags) {
 	fs.BoolVar(&f.jsonOut, "json", false, "print the environment in JSON format")
 	fs.StringVar(&f.target, "target", "", "resolve target-specific environment defaults for a named preset or JSON path")
 	fs.BoolVar(&f.changed, "changed", false, "print only settings whose effective value differs from the default")
-	fs.BoolVar(&f.write, "w", false, "write default settings to the LLGo environment file (NAME=VALUE ...)")
-	fs.BoolVar(&f.unset, "u", false, "unset default settings from the LLGo environment file (NAME ...)")
+	fs.BoolVar(&f.write, "w", false, "persist user overrides to the LLGo environment file (NAME=VALUE ...)")
+	fs.BoolVar(&f.unset, "u", false, "unset persisted user overrides from the LLGo environment file (NAME ...)")
 }
 
 type envKeyAccess uint8
@@ -166,19 +166,23 @@ func writeEnvFile(path string, vals map[string]string) error {
 	return nil
 }
 
-func effectiveConfigValue(key string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
+func loadCLIConfigEnv() (map[string]string, error) {
 	envPath, disabled := resolveLLGOEnvPath()
 	if disabled || envPath == "" {
-		return ""
+		return nil, nil
 	}
-	fileEnv, err := readEnvFile(envPath)
+	return readEnvFile(envPath)
+}
+
+func effectiveConfigValue(key string) (string, error) {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v, nil
+	}
+	fileEnv, err := loadCLIConfigEnv()
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return strings.TrimSpace(fileEnv[key])
+	return strings.TrimSpace(fileEnv[key]), nil
 }
 
 func pickEnvValue(key string, fileEnv map[string]string, fallback string) string {
@@ -323,31 +327,6 @@ func resolveEffectiveClang(fileEnv map[string]string, defaultClang string) strin
 	return defaultClang
 }
 
-func defaultCRTForSpec(spec *target.Spec) string {
-	if spec == nil {
-		return "auto"
-	}
-	if m := strings.ToLower(strings.TrimSpace(spec.CRTMode)); m != "" && m != "auto" {
-		return m
-	}
-	if strings.EqualFold(strings.TrimSpace(spec.Libc), "none") || slices.Contains(spec.BuildTags, "freestanding") {
-		return "none"
-	}
-	if spec.IsBareMetal() {
-		if libc := strings.TrimSpace(spec.Libc); libc != "" {
-			return "system"
-		}
-		return "none"
-	}
-	if spec.IsWasm() {
-		return "none"
-	}
-	if slices.Contains(spec.BuildTags, "baremetal") {
-		return "none"
-	}
-	return "system"
-}
-
 func resolveTargetSpecForEnv(goos, goarch, namedTarget, llgoRoot string) (*target.Spec, error) {
 	namedTarget = strings.TrimSpace(namedTarget)
 	if namedTarget != "" {
@@ -405,7 +384,7 @@ func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath str
 		effFeatures = effSpec.Features
 		effGC = effSpec.GC
 		effSched = effSpec.Scheduler
-		effCRT = defaultCRTForSpec(effSpec)
+		effCRT = dag.ResolveDefaultCRTMode(effSpec, "")
 	}
 	if explicitTargetFlag == "" {
 		effGC = pickEnvValue("LLGO_GC", fileEnv, effGC)
@@ -429,7 +408,7 @@ func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath str
 		defFeatures = defSpec.Features
 		defGC = defSpec.GC
 		defSched = defSpec.Scheduler
-		defCRT = defaultCRTForSpec(defSpec)
+		defCRT = dag.ResolveDefaultCRTMode(defSpec, "")
 	}
 
 	entries := []envVarEntry{
@@ -569,17 +548,34 @@ func runEnv(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if fl.write && fl.unset {
-		fmt.Fprintln(stderr, "llgo env: cannot use -w with -u")
-		return 2
+	if fl.write {
+		switch {
+		case fl.unset:
+			fmt.Fprintln(stderr, "llgo env: cannot use -w with -u")
+			return 2
+		case fl.jsonOut:
+			fmt.Fprintln(stderr, "llgo env: cannot use -w with -json")
+			return 2
+		case fl.changed:
+			fmt.Fprintln(stderr, "llgo env: cannot use -w with -changed")
+			return 2
+		case strings.TrimSpace(fl.target) != "":
+			fmt.Fprintln(stderr, "llgo env: cannot use -w with -target")
+			return 2
+		}
 	}
-	if fl.write && (fl.jsonOut || fl.changed || strings.TrimSpace(fl.target) != "") {
-		fmt.Fprintln(stderr, "llgo env: cannot use -w with -json, -changed, or -target")
-		return 2
-	}
-	if fl.unset && (fl.jsonOut || fl.changed || strings.TrimSpace(fl.target) != "") {
-		fmt.Fprintln(stderr, "llgo env: cannot use -u with -json, -changed, or -target")
-		return 2
+	if fl.unset {
+		switch {
+		case fl.jsonOut:
+			fmt.Fprintln(stderr, "llgo env: cannot use -u with -json")
+			return 2
+		case fl.changed:
+			fmt.Fprintln(stderr, "llgo env: cannot use -u with -changed")
+			return 2
+		case strings.TrimSpace(fl.target) != "":
+			fmt.Fprintln(stderr, "llgo env: cannot use -u with -target")
+			return 2
+		}
 	}
 
 	envPath, disabled := resolveLLGOEnvPath()

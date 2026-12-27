@@ -12,6 +12,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
+	"github.com/xgo-dev/llgo/internal/testrun"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -19,13 +20,14 @@ func installParseCounter(t *testing.T, drv *Driver) func() map[string]int {
 	t.Helper()
 	var mu sync.Mutex
 	counts := make(map[string]int)
-	driverParseHooks.Store(drv, func(filename string) {
+	hook := func(filename string) {
 		mu.Lock()
 		counts[filepath.Clean(filename)]++
 		mu.Unlock()
-	})
+	}
+	drv.parseHook.Store(&hook)
 	t.Cleanup(func() {
-		driverParseHooks.Delete(drv)
+		drv.parseHook.Store(nil)
 	})
 	return func() map[string]int {
 		mu.Lock()
@@ -36,6 +38,39 @@ func installParseCounter(t *testing.T, drv *Driver) func() map[string]int {
 		}
 		return cp
 	}
+}
+
+func runBuiltBinary(t *testing.T, ctx context.Context, binPath string) []byte {
+	t.Helper()
+	var out []byte
+	err := testrun.RunWithETXTBSYRetry(ctx, func() error {
+		var runErr error
+		out, runErr = exec.CommandContext(ctx, binPath).CombinedOutput()
+		return runErr
+	})
+	if err != nil {
+		t.Fatalf("exec %s: %v\n%s", binPath, err, out)
+	}
+	return out
+}
+
+func requireNativeLLVMBackend(t *testing.T) *llvm.Backend {
+	t.Helper()
+	if runtime.GOARCH == "wasm" {
+		t.Skip("native execution skipped under wasm")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows native PE runtime linking is not yet enabled")
+	}
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Skipf("LLVM backend unavailable: %v", err)
+	}
+	if be.ClangPath() == "" {
+		_ = be.Close()
+		t.Skip("clang not available on PATH")
+	}
+	return be
 }
 
 func TestEntrySingleParseNoRewriteReusesAST(t *testing.T) {
@@ -138,59 +173,48 @@ func helperValue() int { return 42 }
 		t.Fatalf("unexpected diagnostics: %v", freshDiags)
 	}
 
-	// Confirm end-to-end LLVM IR and native binary output when clang is available.
-	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
-		return
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil || be.ClangPath() == "" {
-		if be != nil {
+	t.Run("native_build", func(t *testing.T) {
+		be := requireNativeLLVMBackend(t)
+		nativeCache := filepath.Join(t.TempDir(), "native-cache")
+		nativeDrv, err := NewDriver(DriverConfig{
+			Backend:   be,
+			CacheDir:  nativeCache,
+			ClangPath: be.ClangPath(),
+		})
+		if err != nil {
 			_ = be.Close()
+			t.Fatalf("NewDriver(llvm): %v", err)
 		}
-		return
-	}
-	nativeCache := filepath.Join(t.TempDir(), "native-cache")
-	nativeDrv, err := NewDriver(DriverConfig{
-		Backend:   be,
-		CacheDir:  nativeCache,
-		ClangPath: be.ClangPath(),
-	})
-	if err != nil {
-		_ = be.Close()
-		t.Fatalf("NewDriver(llvm): %v", err)
-	}
-	defer nativeDrv.Close()
+		defer nativeDrv.Close()
 
-	nativeCounts := installParseCounter(t, nativeDrv)
-	binPath := filepath.Join(t.TempDir(), "singleparse-app")
-	buildCfg := build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		CacheDir:   nativeCache,
-		OptLevel:   build.OptO0,
-	}
-	_, nativeMetrics, err := nativeDrv.BuildWithMetrics(ctx, buildCfg, ".")
-	if err != nil {
-		t.Fatalf("BuildWithMetrics: %v", err)
-	}
-	if nativeMetrics.SpecializeRewrites != 0 {
-		t.Fatalf("native SpecializeRewrites = %d, want 0", nativeMetrics.SpecializeRewrites)
-	}
-	nc := nativeCounts()
-	if got := nc[filepath.Clean(mainPath)]; got != 1 {
-		t.Fatalf("native main.go parse count = %d, want 1", got)
-	}
-	if got := nc[filepath.Clean(helperPath)]; got != 1 {
-		t.Fatalf("native helper.go parse count = %d, want 1", got)
-	}
-	out, err := exec.Command(binPath).CombinedOutput()
-	if err != nil {
-		t.Fatalf("exec %s: %v\n%s", binPath, err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != "single-parse:42" {
-		t.Fatalf("binary output = %q, want %q", got, "single-parse:42")
-	}
+		nativeCounts := installParseCounter(t, nativeDrv)
+		binPath := filepath.Join(t.TempDir(), "singleparse-app")
+		buildCfg := build.Config{
+			Dir:        modDir,
+			OutputPath: binPath,
+			Target:     spec,
+			CacheDir:   nativeCache,
+			OptLevel:   build.OptO0,
+		}
+		_, nativeMetrics, err := nativeDrv.BuildWithMetrics(ctx, buildCfg, ".")
+		if err != nil {
+			t.Fatalf("BuildWithMetrics: %v", err)
+		}
+		if nativeMetrics.SpecializeRewrites != 0 {
+			t.Fatalf("native SpecializeRewrites = %d, want 0", nativeMetrics.SpecializeRewrites)
+		}
+		nc := nativeCounts()
+		if got := nc[filepath.Clean(mainPath)]; got != 1 {
+			t.Fatalf("native main.go parse count = %d, want 1", got)
+		}
+		if got := nc[filepath.Clean(helperPath)]; got != 1 {
+			t.Fatalf("native helper.go parse count = %d, want 1", got)
+		}
+		out := runBuiltBinary(t, ctx, binPath)
+		if got := strings.TrimSpace(string(out)); got != "single-parse:42" {
+			t.Fatalf("binary output = %q, want %q", got, "single-parse:42")
+		}
+	})
 }
 
 func TestEntrySingleParseRewrittenReparsesAndPrunes(t *testing.T) {
@@ -256,49 +280,38 @@ func main() {
 		t.Fatalf("rewritten main.go parse count = %d, want 2 (counts=%v)", got, counts)
 	}
 
-	// Confirm rewritten native binary executes cleanly when clang is available.
-	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
-		return
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil || be.ClangPath() == "" {
-		if be != nil {
+	t.Run("native_build", func(t *testing.T) {
+		be := requireNativeLLVMBackend(t)
+		nativeCache := filepath.Join(t.TempDir(), "native-cache")
+		nativeDrv, err := NewDriver(DriverConfig{
+			Backend:   be,
+			CacheDir:  nativeCache,
+			ClangPath: be.ClangPath(),
+		})
+		if err != nil {
 			_ = be.Close()
+			t.Fatalf("NewDriver(llvm): %v", err)
 		}
-		return
-	}
-	nativeCache := filepath.Join(t.TempDir(), "native-cache")
-	nativeDrv, err := NewDriver(DriverConfig{
-		Backend:   be,
-		CacheDir:  nativeCache,
-		ClangPath: be.ClangPath(),
-	})
-	if err != nil {
-		_ = be.Close()
-		t.Fatalf("NewDriver(llvm): %v", err)
-	}
-	defer nativeDrv.Close()
+		defer nativeDrv.Close()
 
-	binPath := filepath.Join(t.TempDir(), "specprune-app")
-	_, nativeMetrics, err := nativeDrv.BuildWithMetrics(ctx, build.Config{
-		Dir:        modDir,
-		OutputPath: binPath,
-		Target:     spec,
-		CacheDir:   nativeCache,
-		OptLevel:   build.OptO2,
-	}, ".")
-	if err != nil {
-		t.Fatalf("BuildWithMetrics: %v", err)
-	}
-	if nativeMetrics.SpecializeRewrites == 0 || nativeMetrics.SpecializePackagesPruned == 0 {
-		t.Fatalf("expected native specialization rewrites & pruning, got rewrites=%d pruned=%d",
-			nativeMetrics.SpecializeRewrites, nativeMetrics.SpecializePackagesPruned)
-	}
-	out, err := exec.Command(binPath).CombinedOutput()
-	if err != nil {
-		t.Fatalf("exec %s: %v\n%s", binPath, err, out)
-	}
-	if got := string(out); got != "hi\n" {
-		t.Fatalf("binary output = %q, want %q", got, "hi\n")
-	}
+		binPath := filepath.Join(t.TempDir(), "specprune-app")
+		_, nativeMetrics, err := nativeDrv.BuildWithMetrics(ctx, build.Config{
+			Dir:        modDir,
+			OutputPath: binPath,
+			Target:     spec,
+			CacheDir:   nativeCache,
+			OptLevel:   build.OptO2,
+		}, ".")
+		if err != nil {
+			t.Fatalf("BuildWithMetrics: %v", err)
+		}
+		if nativeMetrics.SpecializeRewrites == 0 || nativeMetrics.SpecializePackagesPruned == 0 {
+			t.Fatalf("expected native specialization rewrites & pruning, got rewrites=%d pruned=%d",
+				nativeMetrics.SpecializeRewrites, nativeMetrics.SpecializePackagesPruned)
+		}
+		out := runBuiltBinary(t, ctx, binPath)
+		if got := string(out); got != "hi\n" {
+			t.Fatalf("binary output = %q, want %q", got, "hi\n")
+		}
+	})
 }

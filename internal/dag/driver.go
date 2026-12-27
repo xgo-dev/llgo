@@ -113,7 +113,8 @@ type Driver struct {
 	metricsMu   sync.Mutex
 	lastMetrics *BuildMetrics
 
-	closed atomic.Bool
+	parseHook atomic.Pointer[func(string)]
+	closed    atomic.Bool
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -703,9 +704,7 @@ func (d *Driver) InspectPackages(
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
 	for i, pkgPath := range prepared.reachableOrder {
 		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
-		cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace,
-		)
+		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace)
 		if err != nil {
 			return nil, metrics, err
 		}
@@ -720,14 +719,7 @@ func (d *Driver) InspectPackages(
 		metrics.StageDurations.LLVM += time.Since(llvmStart)
 		metrics.CGUsRebuilt++
 
-		out[pkgPath] = &PackageArtifact{
-			PkgPath: pkgPath,
-			Facts:   prepared.facts,
-			CGU:     cgu,
-			IR:      compiled.IR,
-			Object:  compiled.Object,
-			Bitcode: compiled.Bitcode,
-		}
+		out[pkgPath] = &PackageArtifact{PkgPath: pkgPath, Facts: prepared.facts, CGU: cgu, IR: compiled.IR, Object: compiled.Object, Bitcode: compiled.Bitcode}
 	}
 
 	metrics.StageDurations.Total = time.Since(totalStart)
@@ -736,4 +728,18 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	return out, metrics, nil
+}
+
+// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
+func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
+	if spec == nil {
+		return linker.CRTAuto.String()
+	}
+	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
+		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
+	}
+	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
+		return m.String()
+	}
+	return linker.CRTAuto.String()
 }

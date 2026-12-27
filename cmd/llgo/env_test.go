@@ -8,6 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/dag"
 )
 
 func isolateEnvTest(t *testing.T) string {
@@ -15,7 +18,8 @@ func isolateEnvTest(t *testing.T) string {
 	envFile := filepath.Join(t.TempDir(), "llgo-env")
 	t.Setenv("LLGOENV", envFile)
 	for _, k := range []string{
-		"GOOS", "GOARCH", "LLGO_CACHE", "LLGO_TARGET", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT",
+		"GOOS", "GOARCH", "GOROOT", "LLGO_ROOT", "LLGO_CACHE", "LLGO_CLANG",
+		"LLGO_TARGET", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT", "SYSROOT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -107,7 +111,7 @@ func TestEnvTargetResolution(t *testing.T) {
 		t.Fatalf("GC/SCHEDULER/CRT = %q/%q/%q, want none/none/none", m["LLGO_GC"], m["LLGO_SCHEDULER"], m["LLGO_CRT"])
 	}
 
-	// Named target JSON (wasi) resolved from repo targets/.
+	// Named target JSON (wasi) without SYSROOT resolves CRT to none; with SYSROOT resolves to system.
 	code, out, errOut = runEnvTest(t, "-json", "-target=wasi", "LLGO_TARGET", "GOOS", "GOARCH", "LLGO_TRIPLE", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT")
 	if code != 0 || errOut != "" {
 		t.Fatalf("llgo env -target=wasi exited %d stderr=%q", code, errOut)
@@ -119,19 +123,25 @@ func TestEnvTargetResolution(t *testing.T) {
 	if wasi["LLGO_TARGET"] != "wasi" || wasi["GOOS"] != "wasip1" || wasi["GOARCH"] != "wasm" ||
 		wasi["LLGO_TRIPLE"] != "wasm32-unknown-wasip1" || wasi["LLGO_GC"] != "linear" ||
 		wasi["LLGO_SCHEDULER"] != "stackless" || wasi["LLGO_CRT"] != "none" {
-		t.Fatalf("unexpected wasi env: %v", wasi)
+		t.Fatalf("unexpected wasi env (no SYSROOT): %v", wasi)
 	}
 
-	// Explicit custom JSON file path.
-	customJSON := filepath.Join(t.TempDir(), "custom-board.json")
+	t.Setenv("SYSROOT", "/opt/wasi-sdk/share/wasi-sysroot")
+	code, out, errOut = runEnvTest(t, "-target=wasi", "LLGO_CRT")
+	if code != 0 || errOut != "" || strings.TrimSpace(out) != "system" {
+		t.Fatalf("wasi with SYSROOT LLGO_CRT = %q (code=%d err=%q), want system", strings.TrimSpace(out), code, errOut)
+	}
+	t.Setenv("SYSROOT", "")
+
+	// Explicit custom JSON file path honoring freestanding -nostdlib LDFlags via linker.ResolveCRTMode.
+	customJSON := filepath.Join(t.TempDir(), "custom-freestanding.json")
 	if err := os.WriteFile(customJSON, []byte(`{
-		"goos": "none",
-		"goarch": "riscv32",
-		"llvm-target": "riscv32-unknown-none-elf",
-		"cpu": "generic-rv32",
+		"goos": "linux",
+		"goarch": "amd64",
+		"llvm-target": "x86_64-unknown-linux-gnu",
 		"gc": "tiny",
 		"scheduler": "none",
-		"crt-mode": "none"
+		"ldflags": ["-nostdlib"]
 	}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +150,7 @@ func TestEnvTargetResolution(t *testing.T) {
 		t.Fatalf("custom target json exited %d stderr=%q", code, errOut)
 	}
 	gotLines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	wantLines := []string{"none", "riscv32", "riscv32-unknown-none-elf", "tiny", "none"}
+	wantLines := []string{"linux", "amd64", "x86_64-unknown-linux-gnu", "tiny", "none"}
 	if strings.Join(gotLines, ",") != strings.Join(wantLines, ",") {
 		t.Fatalf("custom target values = %v, want %v", gotLines, wantLines)
 	}
@@ -253,7 +263,6 @@ func TestEnvWriteUnsetAndChanged(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(targetsDir, "sample-board.json"), []byte(`{"goos":"none","goarch":"arm","llvm-target":"thumbv6m-none-eabi","cpu":"cortex-m0","gc":"none","scheduler":"none","crt-mode":"none"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("LLGO_ROOT", "")
 	if code, _, errOut = runEnvTest(t, "-w", "LLGO_ROOT="+customRoot); code != 0 || errOut != "" {
 		t.Fatalf("llgo env -w LLGO_ROOT exited %d stderr=%q", code, errOut)
 	}
@@ -271,6 +280,111 @@ func TestEnvWriteUnsetAndChanged(t *testing.T) {
 	}
 }
 
+func TestEnvPersistedOverridesApplyToBuildAndClean(t *testing.T) {
+	isolateEnvTest(t)
+	cacheDir := filepath.Join(t.TempDir(), "persisted-cache")
+
+	// Persisted GOOS/GOARCH/GC/Scheduler/CRT/Cache apply to build config.
+	if code, _, errOut := runEnvTest(t, "-w",
+		"GOOS=linux",
+		"GOARCH=amd64",
+		"LLGO_CACHE="+cacheDir,
+		"LLGO_GC=tiny",
+		"LLGO_SCHEDULER=none",
+		"LLGO_CRT=none",
+	); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w exited %d stderr=%q", code, errOut)
+	}
+	var fl cliFlags
+	cfg, err := fl.toBuildConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("toBuildConfig with persisted overrides: %v", err)
+	}
+	if cfg.Target.GOOS != "linux" || cfg.Target.GOARCH != "amd64" || cfg.Target.Triple != "x86_64-unknown-linux-gnu" {
+		t.Fatalf("target = %s/%s (%s), want linux/amd64 (x86_64-unknown-linux-gnu)", cfg.Target.GOOS, cfg.Target.GOARCH, cfg.Target.Triple)
+	}
+	if cfg.CacheDir != cacheDir || cfg.GCProfile != "tiny" || cfg.CoroMode != "none" || cfg.CRTMode != build.CRTNone {
+		t.Fatalf("cfg overrides = (cache=%q gc=%q coro=%q crt=%s), want (%q tiny none none)",
+			cfg.CacheDir, cfg.GCProfile, cfg.CoroMode, cfg.CRTMode, cacheDir)
+	}
+
+	// Persisted LLGO_TARGET and LLGO_ROOT apply to build config and `llgo ir`.
+	customRoot := filepath.Join(t.TempDir(), "build-root")
+	if err := os.MkdirAll(filepath.Join(customRoot, "targets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customRoot, "targets", "wasi.json"), []byte(`{"goos":"wasip1","goarch":"wasm","llvm-target":"wasm32-unknown-wasip1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customRoot, "targets", "my-rv32.json"), []byte(`{"goos":"none","goarch":"riscv32","llvm-target":"riscv32-unknown-none-elf","cpu":"generic-rv32","gc":"none","scheduler":"none","crt-mode":"none"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runEnvTest(t, "-w", "LLGO_ROOT="+customRoot, "LLGO_TARGET=my-rv32"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w target/root exited %d stderr=%q", code, errOut)
+	}
+	cfg, err = fl.toBuildConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("toBuildConfig with persisted LLGO_TARGET: %v", err)
+	}
+	if cfg.Target.GOOS != "none" || cfg.Target.GOARCH != "riscv32" || cfg.Target.Triple != "riscv32-unknown-none-elf" {
+		t.Fatalf("persisted LLGO_TARGET resolved to %s/%s (%s)", cfg.Target.GOOS, cfg.Target.GOARCH, cfg.Target.Triple)
+	}
+
+	// Persisted LLGO_CACHE is honored by `llgo clean -cache`.
+	if _, err := dag.OpenDiskCache(cacheDir, dag.DiskCacheOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"clean", "-cache"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("llgo clean -cache with persisted LLGO_CACHE exited %d: %s", code, errBuf.String())
+	}
+	if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
+		t.Fatalf("expected persisted cacheDir %q to be removed, stat err = %v", cacheDir, err)
+	}
+
+	// Persisted LLGO_CLANG and GOROOT are honored by newDriverForCLI.
+	if code, _, errOut := runEnvTest(t, "-w", "LLGO_CLANG=/nonexistent/llgo-persisted-clang"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w LLGO_CLANG exited %d stderr=%q", code, errOut)
+	}
+	if _, err := newDriverForCLI(filepath.Join(t.TempDir(), "c")); err == nil || !strings.Contains(err.Error(), "llgo-persisted-clang") {
+		t.Fatalf("expected newDriverForCLI to use persisted LLGO_CLANG, got err=%v", err)
+	}
+	if code, _, errOut := runEnvTest(t, "-u", "LLGO_CLANG"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -u LLGO_CLANG exited %d stderr=%q", code, errOut)
+	}
+	if code, _, errOut := runEnvTest(t, "-w", "GOROOT=/nonexistent/llgo-persisted-goroot"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w GOROOT exited %d stderr=%q", code, errOut)
+	}
+	if _, err := newDriverForCLI(filepath.Join(t.TempDir(), "c")); err == nil {
+		t.Fatalf("expected newDriverForCLI to validate persisted GOROOT and fail on nonexistent path")
+	}
+}
+
+func TestEnvMalformedConfigFailsLoudly(t *testing.T) {
+	envFile := isolateEnvTest(t)
+	if err := os.WriteFile(envFile, []byte("MALFORMED_LINE_WITHOUT_EQUALS\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// llgo env must fail loudly.
+	if code, _, errOut := runEnvTest(t); code != 1 || !strings.Contains(errOut, "invalid line") {
+		t.Fatalf("malformed LLGOENV on env: code=%d stderr=%q", code, errOut)
+	}
+
+	// llgo clean -cache must fail loudly rather than falling back to default cache dir.
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"clean", "-cache"}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "LLGOENV") {
+		t.Fatalf("malformed LLGOENV on clean -cache: code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// llgo build must fail loudly rather than ignoring malformed LLGOENV.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"build", "."}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "LLGOENV") {
+		t.Fatalf("malformed LLGOENV on build: code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
 func TestEnvValidationErrors(t *testing.T) {
 	isolateEnvTest(t)
 
@@ -282,8 +396,11 @@ func TestEnvValidationErrors(t *testing.T) {
 	}{
 		{"w_and_u", []string{"-w", "-u", "GOOS=linux"}, 2, "cannot use -w with -u"},
 		{"w_and_json", []string{"-w", "-json", "GOOS=linux"}, 2, "cannot use -w with -json"},
-		{"u_and_changed", []string{"-u", "-changed", "GOOS"}, 2, "cannot use -u with -json"},
-		{"w_and_target", []string{"-w", "-target=wasi", "GOOS=linux"}, 2, "cannot use -w with -json"},
+		{"w_and_changed", []string{"-w", "-changed", "GOOS=linux"}, 2, "cannot use -w with -changed"},
+		{"w_and_target", []string{"-w", "-target=wasi", "GOOS=linux"}, 2, "cannot use -w with -target"},
+		{"u_and_json", []string{"-u", "-json", "GOOS"}, 2, "cannot use -u with -json"},
+		{"u_and_changed", []string{"-u", "-changed", "GOOS"}, 2, "cannot use -u with -changed"},
+		{"u_and_target", []string{"-u", "-target=wasi", "GOOS"}, 2, "cannot use -u with -target"},
 		{"w_no_args", []string{"-w"}, 2, "requires at least one NAME=VALUE"},
 		{"u_no_args", []string{"-u"}, 2, "requires at least one variable name"},
 		{"w_missing_eq", []string{"-w", "GOOS"}, 2, "must be NAME=VALUE"},
@@ -330,7 +447,7 @@ func TestEnvHelpDocumentsFlags(t *testing.T) {
 	if code := runCLI([]string{"help", "env"}, nil, &out, &errBuf); code != 0 || errBuf.Len() != 0 {
 		t.Fatalf("llgo help env exited %d stderr=%q", code, errBuf.String())
 	}
-	for _, want := range []string{"-json", "-target", "-changed", "-w", "-u"} {
+	for _, want := range []string{"-json", "-target", "-changed", "-w", "-u", "NAME=VALUE", "persist user overrides", "unset persisted user overrides"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("llgo help env missing %q:\n%s", want, out.String())
 		}
