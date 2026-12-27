@@ -42,6 +42,13 @@
 
 extern esp_err_t esp_supplicant_init(void);
 
+/* Hot-path trace gate: the TXQ-pump / MAC-window probes below print tens of
+ * lines per pulled frame, which saturates the 115200 console and starves the
+ * cooperative scheduler (AP beacons stretch from 102 ms to seconds). Off by
+ * default; enable with s31_hot_trace_set(1) when debugging. */
+static int s31_hot_trace;
+void s31_hot_trace_set(int on) { s31_hot_trace = on; }
+
 /* ---- Shared S31 OSAL / Coex / Interrupt symbols from pkg/esp/internal/bluedroid ---- */
 extern wifi_osi_funcs_t g_wifi_osi_funcs;
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
@@ -681,6 +688,7 @@ extern void llgo_authpath_report(void);
 extern int32_t llgo_code_dump(uint32_t addr, uint32_t words);
 
 static void s31_eb_dump(const char *tag, volatile uint32_t *e) {
+    if (!s31_hot_trace) return;
     ets_printf("[ebdump] %s eb=%08x\n", tag, (unsigned)(uintptr_t)e);
     for (uint32_t w = 0; w < 96u; w += 4u) {
         ets_printf("[ebd+%02u] %08x %08x %08x %08x\n", (unsigned)(w * 4u),
@@ -690,6 +698,7 @@ static void s31_eb_dump(const char *tag, volatile uint32_t *e) {
 }
 
 static void s31_macstat_dump(const char *tag) {
+    if (!s31_hot_trace) return;
     static const uint32_t offs[24] = {
         0x20, 0x24, 0x28, 0x2c, 0x80, 0x84, 0x88, 0x8c,
         0xa0, 0xa4, 0xa8, 0xac, 0xc0, 0xc4, 0xc8, 0xcc,
@@ -3539,9 +3548,10 @@ int32_t llgo_txq_pump_poll(void) {
             uint32_t tx2 = *(volatile uint32_t *)(uintptr_t)0x20104d50u;
             uint32_t tx3 = *(volatile uint32_t *)(uintptr_t)0x20104d40u;
             uint32_t tx4 = *(volatile uint32_t *)(uintptr_t)0x20104d30u;
-            ets_printf("[pumpprobe] q%u head=%08x txop=%08x,%08x,%08x,%08x,%08x\n",
-                       (unsigned)q, (unsigned)head, (unsigned)tx0, (unsigned)tx1,
-                       (unsigned)tx2, (unsigned)tx3, (unsigned)tx4);
+            if (s31_hot_trace)
+                ets_printf("[pumpprobe] q%u head=%08x txop=%08x,%08x,%08x,%08x,%08x\n",
+                           (unsigned)q, (unsigned)head, (unsigned)tx0, (unsigned)tx1,
+                           (unsigned)tx2, (unsigned)tx3, (unsigned)tx4);
         }
         volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
         uint32_t P = e[13];
@@ -3552,13 +3562,15 @@ int32_t llgo_txq_pump_poll(void) {
         if (d[0] & 0x10000u) {
             continue;
         }
-        ets_printf("[pumpdesc] q%u e0=%08x e11=%08x e12=%08x P=%08x\n",
-                   (unsigned)q, (unsigned)e[0], (unsigned)e[11],
-                   (unsigned)e[12], (unsigned)P);
-        for (uint32_t w = 0; w < 16u; w += 4u) {
-            ets_printf("[pumpdsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
-                       (unsigned)d[w], (unsigned)d[w + 1u],
-                       (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
+        if (s31_hot_trace) {
+            ets_printf("[pumpdesc] q%u e0=%08x e11=%08x e12=%08x P=%08x\n",
+                       (unsigned)q, (unsigned)e[0], (unsigned)e[11],
+                       (unsigned)e[12], (unsigned)P);
+            for (uint32_t w = 0; w < 16u; w += 4u) {
+                ets_printf("[pumpdsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
+                           (unsigned)d[w], (unsigned)d[w + 1u],
+                           (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
+            }
         }
         s31_eb_dump("pump", e);
         {
@@ -3604,16 +3616,18 @@ int32_t llgo_txq_pump_poll(void) {
             extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
             void *ebp = (void *)(uintptr_t)(head - 48u);
             int32_t pre = wDev_isNANPktInValidSlot(ebp);
-            ets_printf("[nanchk] q%u d4=%08x cb=%08x pre=%d\n", (unsigned)q,
-                       (unsigned)d[4],
-                       (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
-                       (int)pre);
+            if (s31_hot_trace)
+                ets_printf("[nanchk] q%u d4=%08x cb=%08x pre=%d\n", (unsigned)q,
+                           (unsigned)d[4],
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
+                           (int)pre);
         }
         /* A/B: leave the blob's own assoc desc untouched (the
          * 0x408/0x800000 patch was tuned for the auth frame; the
          * assoc frame the blob builds may already be right). */
-        ets_printf("[nopatch] q%u d0=%08x d4=%08x\n", (unsigned)q,
-                   (unsigned)d[0], (unsigned)d[4]);
+        if (s31_hot_trace)
+            ets_printf("[nopatch] q%u d0=%08x d4=%08x\n", (unsigned)q,
+                       (unsigned)d[0], (unsigned)d[4]);
         /* arm the txop grant bits (30:31) of the queue being pulled:
          * the DirectConnect kick only armed q3/q4, no grant on q0 means
          * the MAC engine never picks the assoc frame up. */
@@ -3622,8 +3636,9 @@ int32_t llgo_txq_pump_poll(void) {
                 (volatile uint32_t *)(uintptr_t)(0x20104d70u - q * 16u);
             uint32_t before = *txop;
             *txop = before | 0xc0000000u;
-            ets_printf("[pump_arm] q%u %08x -> %08x\n", (unsigned)q,
-                       (unsigned)before, (unsigned)*txop);
+            if (s31_hot_trace)
+                ets_printf("[pump_arm] q%u %08x -> %08x\n", (unsigned)q,
+                           (unsigned)before, (unsigned)*txop);
             /* The successful assoc boots had q4's txop still armed
              * (0x20104d30 = 0xc0000000) when the assoc frame was pulled;
              * the failing ones had it cleared (0) after the DirectConnect
@@ -3633,13 +3648,14 @@ int32_t llgo_txq_pump_poll(void) {
                 volatile uint32_t *t4 = (volatile uint32_t *)0x20104d30u;
                 uint32_t b4 = *t4;
                 *t4 = b4 | 0xc0000000u;
-                ets_printf("[pump_arm4] %08x -> %08x\n", (unsigned)b4,
-                           (unsigned)*t4);
+                if (s31_hot_trace)
+                    ets_printf("[pump_arm4] %08x -> %08x\n", (unsigned)b4,
+                               (unsigned)*t4);
             }
         }
         s31_macstat_dump("pump-pre");
         int32_t rc = ppProcessTxQ((int32_t)q);
-        if (q == 4u) {
+        if (q == 4u && s31_hot_trace) {
             static uint32_t s_q4cnt;
             if (s_q4cnt < 8u) {
                 uint32_t base2 = ptx + 2u * 52u, base4 = ptx + 4u * 52u;
