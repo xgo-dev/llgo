@@ -9,7 +9,8 @@ import "unsafe"
 // (0 Hz idle wait, zero busy-spin, atomic Stop quiescence via signalWaitUntilIdle).
 
 const (
-	rtNumSig = 65
+	rtNumSig  = 65
+	rtSigPIPE = 13
 
 	rtSigDFL uintptr = 0
 	rtSigIGN uintptr = 1
@@ -37,6 +38,7 @@ var (
 	rtSigIdleLock    rtMutex
 	rtSigState       [rtNumSig]uint8 // 0=default/untouched, 1=enabled, 2=ignored
 	rtSigOrig        [rtNumSig]rtSigActionBuf
+	rtSigPipeDefault bool   // true when startup installed rtSigHandler for default SIGPIPE
 	rtSigPending0    uint32 // atomic bitmask for signals 1..31
 	rtSigPending1    uint32 // atomic bitmask for signals 32..63
 	rtSigPending64   uint32 // atomic flag for signal 64
@@ -169,7 +171,9 @@ func rtSigIsIgnored(sig uint32) bool {
 // rtSigPending and wakes netpoll via a non-blocking 1-byte pipe write. If a
 // concurrent Stop/Reset already disabled the signal while delivery was
 // in-flight, it unblocks and re-raises the signal so the restored default
-// disposition takes effect instead of dropping the signal.
+// disposition takes effect instead of dropping the signal (except SIGPIPE,
+// which Go handles as a no-op when unwatched so broken pipe/socket writes
+// return EPIPE instead of terminating the process).
 //
 //go:noinline
 //go:nosplit
@@ -181,7 +185,7 @@ func rtSigHandler(sig int32) {
 	rtAtomicXadd32(&rtSigInHandler, 1)
 	if !rtSigIsWanted(s) {
 		rtAtomicXadd32(&rtSigInHandler, -1)
-		if rtSigIsIgnored(s) {
+		if rtSigIsIgnored(s) || s == rtSigPIPE {
 			return
 		}
 		osSigUnblockAndRaise(sig)
@@ -340,6 +344,41 @@ func rtSigWakeIdleWaiters() {
 	}
 }
 
+// rtSigInitDefault installs Go's default SIGPIPE disposition at runtime
+// startup when SIGPIPE is currently SIG_DFL. Installing rtSigHandler (rather
+// than SIG_IGN) ensures writes to closed pipes or sockets return EPIPE instead
+// of terminating the process with exit code 141, while POSIX execve still
+// resets the caught handler to SIG_DFL in child processes and signal.Ignored
+// continues to report false unless SIGPIPE was inherited as or set to SIG_IGN.
+//
+//go:nosplit
+func rtSigInitDefault() {
+	rtSigLock.lock()
+	if rtSigState[rtSigPIPE] != 0 || rtSigPipeDefault {
+		rtSigLock.unlock()
+		return
+	}
+	handler := rtSigHandlerCodePtr()
+	if handler == 0 {
+		rtSigLock.unlock()
+		return
+	}
+	var orig rtSigActionBuf
+	if osSigaction(rtSigPIPE, nil, &orig) == 0 && osSigActionGetHandler(&orig) == rtSigDFL {
+		rtSigOrig[rtSigPIPE] = orig
+		var act rtSigActionBuf
+		osSigActionMake(&act, handler, osSigSARestart)
+		if osSigaction(rtSigPIPE, &act, nil) == 0 {
+			rtSigPipeDefault = true
+		}
+	}
+	rtSigLock.unlock()
+}
+
+func init() {
+	rtSigInitDefault()
+}
+
 func rtSignalEnable(sig uint32) {
 	if sig == 0 || sig >= rtNumSig {
 		return
@@ -347,7 +386,7 @@ func rtSignalEnable(sig uint32) {
 	rtAtomicStore32(&rtSigEverEnabled, 1)
 	rtSigEnsurePipe()
 	rtSigLock.lock()
-	if rtSigState[sig] == 0 {
+	if rtSigState[sig] == 0 && !(sig == rtSigPIPE && rtSigPipeDefault) {
 		_ = osSigaction(int32(sig), nil, &rtSigOrig[sig])
 	}
 	rtSigSetIgnored(sig, false)
@@ -367,7 +406,20 @@ func rtSignalDisable(sig uint32) {
 		return
 	}
 	rtSigLock.lock()
-	if rtSigState[sig] != 0 {
+	if sig == rtSigPIPE && rtSigPipeDefault {
+		if rtSigState[sig] == 2 {
+			handler := rtSigHandlerCodePtr()
+			if handler != 0 {
+				var act rtSigActionBuf
+				osSigActionMake(&act, handler, osSigSARestart)
+				if osSigaction(rtSigPIPE, &act, nil) == 0 {
+					rtSigState[sig] = 0
+				}
+			}
+		} else {
+			rtSigState[sig] = 0
+		}
+	} else if rtSigState[sig] != 0 {
 		orig := rtSigOrig[sig]
 		if osSigActionGetHandler(&orig) == rtSigHandlerCodePtr() {
 			osSigActionMake(&orig, rtSigDFL, 0)
@@ -376,7 +428,9 @@ func rtSignalDisable(sig uint32) {
 		rtSigState[sig] = 0
 	}
 	rtSigSetWanted(sig, false)
-	rtSigSetIgnored(sig, false)
+	if rtSigState[sig] != 2 {
+		rtSigSetIgnored(sig, false)
+	}
 	rtSigLock.unlock()
 }
 
@@ -385,7 +439,7 @@ func rtSignalIgnore(sig uint32) {
 		return
 	}
 	rtSigLock.lock()
-	if rtSigState[sig] == 0 {
+	if rtSigState[sig] == 0 && !(sig == rtSigPIPE && rtSigPipeDefault) {
 		_ = osSigaction(int32(sig), nil, &rtSigOrig[sig])
 	}
 	rtSigSetIgnored(sig, true)
