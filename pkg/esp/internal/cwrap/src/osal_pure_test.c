@@ -114,26 +114,26 @@ static int test_isr_rings(void) {
     CHECK(llgo_osal_isr_ring_get(4, out) == 1 && out[0] == a);
 
     /* arena OOM: lazy creation and eager creation both bail out */
-    uint8_t *saved = s_osal_free_list;
-    s_osal_free_list = NULL;
+    uint8_t *saved = s_osal_arena.free_list;
+    s_osal_arena.free_list = NULL;
     CHECK(llgo_osal_isr_ring_put(12, v, 4) == 0);
     CHECK(s_isr_rings[11] == NULL);
     llgo_osal_q_create_ring(13, 4, 4);
     CHECK(s_isr_rings[12] == NULL);
-    s_osal_free_list = saved;
+    s_osal_arena.free_list = saved;
     return 0;
 }
 
 static int test_osal_arena(void) {
-    uint32_t used0 = (uint32_t)s_osal_arena_used;
+    uint32_t used0 = (uint32_t)s_osal_arena.used;
 
     /* malloc: zero-size rounds up, split path, exact-fit path */
     void *p0 = osal_arena_malloc(0);
-    CHECK(p0 != NULL && s_osal_arena_ready == 1);
+    CHECK(p0 != NULL && s_osal_arena.ready == 1);
     void *p1 = osal_arena_malloc(16);
     void *p2 = osal_arena_malloc(16);
     CHECK(p1 && p2 && p1 != p2);
-    CHECK(s_osal_arena_used > used0);
+    CHECK(s_osal_arena.used > used0);
 
     /* walk past a too-small free block: alloc small, free it, then alloc
      * something that cannot fit in the small hole */
@@ -174,8 +174,8 @@ static int test_osal_arena(void) {
     osal_arena_free(a);
     /* removing a block that is not in the free list walks the list to NULL */
     uint8_t local[16];
-    osal_fl_remove(local);
-    CHECK(s_osal_free_list != NULL);
+    osal_fl_remove(&s_osal_arena, local);
+    CHECK(s_osal_arena.free_list != NULL);
 
     /* calloc zeroes and propagates failure */
     void *cz = osal_arena_calloc(8, 8);
@@ -201,16 +201,16 @@ static int test_osal_arena(void) {
     /* realloc growth failure returns NULL and leaves the block intact */
     void *keep = osal_arena_malloc(16);
     CHECK(keep != NULL);
-    uint8_t *saved = s_osal_free_list;
-    s_osal_free_list = NULL;
+    uint8_t *saved = s_osal_arena.free_list;
+    s_osal_arena.free_list = NULL;
     CHECK(osal_arena_malloc(16) == NULL);
     CHECK(osal_arena_realloc(keep, 64) == NULL);
-    s_osal_free_list = saved;
+    s_osal_arena.free_list = saved;
     osal_arena_free(keep);
 
     /* exhaust the arena: exact-fit block followed by an allocation failure */
     size_t largest = 0;
-    for (uint8_t *blk = s_osal_free_list; blk;) {
+    for (uint8_t *blk = s_osal_arena.free_list; blk;) {
         size_t sz = OSAL_BLK_SIZE(blk);
         if (sz > largest) largest = sz;
         uint8_t *nx = OSAL_FREE_NEXT(blk);

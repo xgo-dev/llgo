@@ -20,6 +20,10 @@
 
 STACK_SIZE = 8K;
 
+/* SRAM kept for the Go collector heap above the OSAL SRAM arena (the arena
+   window is carved from the slack between .bss and this reserve). */
+OSAL_ARENA_HEAP_RESERVE = 48K;
+
 /* Default entry point */
 ENTRY(_start)
 SECTIONS
@@ -139,6 +143,16 @@ SECTIONS
 
     . = ALIGN(32 / 8);
     . = ALIGN(32 / 8);
+    /* OSAL SRAM arena window: the controller blob stores the pointers it
+       hands to the OLC/EMS layer as 20-bit SRAM offsets
+       (0x2f000000 | ((p & 0xfffff) << 2)), so its allocations must live in
+       the internal SRAM window. Carve the slack between .bss and the
+       collector's SRAM floor for the arena, keeping
+       OSAL_ARENA_HEAP_RESERVE for the collector heap. */
+    . = ALIGN(8);
+    __osal_arena_start = .;
+    __osal_arena_end = MAX(., ORIGIN(sram_seg) + LENGTH(sram_seg) - STACK_SIZE - OSAL_ARENA_HEAP_RESERVE);
+    . = __osal_arena_end;
     . = ALIGN(4);
     _end = .; PROVIDE (end = .);
   } > sram_seg

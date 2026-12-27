@@ -1123,6 +1123,13 @@ extern int ets_printf(const char *fmt, ...);
 void mtvt2_fill_inplace(void) {
     uint32_t base;
     __asm__ volatile("csrr %0, 0x307" : "=r"(base));
+    if (base == (uint32_t)(uintptr_t)&s_osal_mtvt_table[0]) {
+        /* the vector base still points at our own 48-entry table, whose
+         * slots all carry the port entry already; the source-numbered
+         * slots below live past its end and would smash s_osal_handlers /
+         * s_rom_slots */
+        return;
+    }
     if ((base & 3u) != 0 || base < 0x2f000000u || base > 0x2fa00000u) {
         return; /* not a RAM table - leave it alone */
     }

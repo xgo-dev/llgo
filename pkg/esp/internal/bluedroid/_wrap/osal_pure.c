@@ -322,18 +322,16 @@ __attribute__((weak)) int hexstr2bin(const char *hex, uint8_t *buf, size_t len) 
  * coexist, PHY, and BT blobs store heap pointers in ROM fixed RAM slots
  * (0x2f07ff30..0x2f07ffff) and hardware DMA descriptors that Go's GC cannot
  * scan, causing live tables (such as coexist_funcs at 0x2f07ff9c) to be
- * reclaimed and zeroed mid-session. Serve all OSAL C allocations from a
- * static .bss arena invisible to the Go GC.
+ * reclaimed and zeroed mid-session. Serve all OSAL C allocations from
+ * boundary-tag arenas invisible to the Go GC.
+ *
+ * The v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
+ * buffer pools) all ride this arena, and the controller stores the buflink
+ * / packet pointers it hands to OLC as 20-bit SRAM words - so the first
+ * region must live in internal SRAM. Its window is linker-defined (see
+ * __osal_arena_start/__osal_arena_end below); a2dpsrc.ArenaStats() streams
+ * the live usage so starvation (compressed assert 711) is evidence-backed.
  */
-/* the v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
- * buffer pools) all ride this arena - the 96K original starved them. 160K
- * is the coordinated SRAM budget: the gate-era peak measured 148K, the
- * A2DP source adds its media-task/AVDTP allocations on top, and the Go
- * heap segment (which must stay in SRAM for the BT session) lives between
- * the arena's end and the stack floor - a2dpsrc.ArenaStats() streams the
- * live usage so starvation (compressed assert 711) is evidence-backed and
- * the size can be revisited with real numbers. */
-#define OSAL_ARENA_SIZE   (512 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)
@@ -349,11 +347,35 @@ __attribute__((weak)) int hexstr2bin(const char *hex, uint8_t *buf, size_t len) 
 #define OSAL_PAYLOAD_BLK(p)    ((uint8_t *)(p) - OSAL_BLK_HDR)
 #define OSAL_FREE_NEXT(b)      (*(uint8_t **)((uint8_t *)(b) + OSAL_BLK_HDR))
 
-static uint8_t s_osal_arena[OSAL_ARENA_SIZE] OSAL_PSRAM_BSS;
-static uint8_t *s_osal_arena_end;
-static uint8_t *s_osal_free_list;
-static size_t s_osal_arena_used;
-static int s_osal_arena_ready;
+/* Two boundary-tag arenas back the OSAL C heap. The SRAM arena is the
+ * primary one: the controller blob stores the pointers it hands to the
+ * OLC/EMS layer as 20-bit words (0x2f000000 | ((p & 0xfffff) << 2)), i.e.
+ * only the internal SRAM window [0x2f000000, 0x2f400000) fits the encoding.
+ * The linker script carves its window between .bss and the collector's SRAM
+ * floor (__osal_arena_start/__osal_arena_end), so every target gets as much
+ * arena as its own SRAM budget affords. The PSRAM arena catches whatever
+ * overflows that window (the WiFi-side init bulk outgrows any SRAM window).
+ * Host builds carry a single static array and an empty overflow arena. */
+typedef struct {
+    uint8_t *base;
+    uint8_t *end;
+    uint8_t *free_list;
+    size_t used;
+    int ready;
+} osal_arena_t;
+
+static osal_arena_t s_osal_arena;      /* SRAM, primary */
+static osal_arena_t s_osal_arena_low;  /* PSRAM overflow */
+
+#if defined(__riscv)
+extern uint8_t __osal_arena_start[];
+extern uint8_t __osal_arena_end[];
+#define OSAL_PSRAM_ARENA_SIZE (512 * 1024)
+static uint8_t s_osal_arena_low_mem[OSAL_PSRAM_ARENA_SIZE] OSAL_PSRAM_BSS;
+#else
+#define OSAL_ARENA_SIZE (128 * 1024)
+static uint8_t s_osal_arena_mem[OSAL_ARENA_SIZE];
+#endif
 
 /* mstatus-IE masking alone is per-hart: the CPU1 blob thread allocates
  * from the same list in true parallel. Order the two harts with a
@@ -397,20 +419,47 @@ static inline uint32_t osal_arena_irq_lock(void) { return 0; }
 static inline void osal_arena_irq_unlock(uint32_t mstatus) { (void)mstatus; }
 #endif
 
-static void osal_arena_ensure_init(void) {
-    if (s_osal_arena_ready) return;
-    size_t sz = OSAL_ARENA_SIZE & ~(OSAL_ARENA_ALIGN - 1u);
-    s_osal_arena_end = s_osal_arena + sz;
-    OSAL_BLK_HDR_OF(s_osal_arena) = sz;
-    OSAL_BLK_FTR_OF(s_osal_arena) = sz;
-    OSAL_FREE_NEXT(s_osal_arena) = NULL;
-    s_osal_free_list = s_osal_arena;
-    s_osal_arena_used = 0;
-    s_osal_arena_ready = 1;
+static int osal_arena_in(const osal_arena_t *A, const void *p) {
+    return (const uint8_t *)p >= A->base && (const uint8_t *)p < A->end;
 }
 
-static void osal_fl_remove(uint8_t *target) {
-    uint8_t **pp = &s_osal_free_list;
+static void osal_arena_region_init(osal_arena_t *A, uint8_t *base, uint8_t *end) {
+    if (A->ready) return;
+    A->base = base;
+    A->end = base;
+    A->free_list = NULL;
+    A->used = 0;
+    A->ready = 1;
+    if (base == NULL || end <= base) return;
+    size_t sz = (size_t)(end - base) & ~(size_t)(OSAL_ARENA_ALIGN - 1u);
+    if (sz < OSAL_BLK_MIN) return;
+    A->end = base + sz;
+    OSAL_BLK_HDR_OF(base) = sz;
+    OSAL_BLK_FTR_OF(base) = sz;
+    OSAL_FREE_NEXT(base) = NULL;
+    A->free_list = base;
+}
+
+static void osal_arena_ensure_init(void) {
+    if (s_osal_arena.ready) return;
+#if defined(__riscv)
+    osal_arena_region_init(&s_osal_arena, __osal_arena_start, __osal_arena_end);
+    osal_arena_region_init(&s_osal_arena_low, s_osal_arena_low_mem,
+                           s_osal_arena_low_mem + sizeof(s_osal_arena_low_mem));
+#else
+    osal_arena_region_init(&s_osal_arena, s_osal_arena_mem,
+                           s_osal_arena_mem + sizeof(s_osal_arena_mem));
+    osal_arena_region_init(&s_osal_arena_low, NULL, NULL);
+#endif
+}
+
+static int osal_arena_owns(const void *p) {
+    osal_arena_ensure_init();
+    return osal_arena_in(&s_osal_arena, p) || osal_arena_in(&s_osal_arena_low, p);
+}
+
+static void osal_fl_remove(osal_arena_t *A, uint8_t *target) {
+    uint8_t **pp = &A->free_list;
     while (*pp) {
         if (*pp == target) {
             *pp = OSAL_FREE_NEXT(target);
@@ -420,16 +469,14 @@ static void osal_fl_remove(uint8_t *target) {
     }
 }
 
-static void *osal_arena_malloc(size_t req) {
+/* caller holds the arena lock */
+static void *osal_arena_try_alloc(osal_arena_t *A, size_t req) {
     if (req == 0) req = 1;
-    size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
+    size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(size_t)(OSAL_ARENA_ALIGN - 1u);
     size_t need = aligned + OSAL_BLK_OVERHEAD;
     if (need < OSAL_BLK_MIN) need = OSAL_BLK_MIN;
 
-    uint32_t irq = osal_arena_irq_lock();
-    osal_arena_ensure_init();
-
-    uint8_t **pp = &s_osal_free_list;
+    uint8_t **pp = &A->free_list;
     while (*pp) {
         uint8_t *blk = *pp;
         size_t bsz = OSAL_BLK_SIZE(blk);
@@ -442,64 +489,81 @@ static void *osal_arena_malloc(size_t req) {
                 uint8_t *split = blk + need;
                 OSAL_BLK_HDR_OF(split) = rem;
                 OSAL_BLK_FTR_OF(split) = rem;
-                OSAL_FREE_NEXT(split) = s_osal_free_list;
-                s_osal_free_list = split;
-                s_osal_arena_used += need;
+                OSAL_FREE_NEXT(split) = A->free_list;
+                A->free_list = split;
+                A->used += need;
             } else {
                 OSAL_BLK_HDR_OF(blk) = bsz | OSAL_ALLOC_BIT;
                 OSAL_BLK_FTR_OF(blk) = bsz | OSAL_ALLOC_BIT;
-                s_osal_arena_used += bsz;
+                A->used += bsz;
             }
-            osal_arena_irq_unlock(irq);
             return OSAL_BLK_PAYLOAD(blk);
         }
         pp = &OSAL_FREE_NEXT(blk);
     }
-    osal_arena_irq_unlock(irq);
     return NULL;
 }
 
-extern volatile uint32_t llgo_osal_1004_frees;
-static void osal_arena_free(void *ptr) {
-    if (!ptr) return;
-    uint8_t *p = (uint8_t *)ptr;
-    if (p < s_osal_arena || p >= s_osal_arena + OSAL_ARENA_SIZE) {
-        free(ptr);
-        return;
-    }
+static void *osal_arena_malloc(size_t req) {
     uint32_t irq = osal_arena_irq_lock();
+    osal_arena_ensure_init();
+    void *p = osal_arena_try_alloc(&s_osal_arena, req);
+    if (p == NULL) {
+        p = osal_arena_try_alloc(&s_osal_arena_low, req);
+    }
+    osal_arena_irq_unlock(irq);
+    return p;
+}
+
+extern volatile uint32_t llgo_osal_1004_frees;
+/* caller holds the arena lock */
+static void osal_arena_free_to(osal_arena_t *A, uint8_t *p) {
     uint8_t *blk = OSAL_PAYLOAD_BLK(p);
     if (!OSAL_BLK_IS_ALLOC(blk)) {
-        osal_arena_irq_unlock(irq);
         return;
     }
     size_t bsz = OSAL_BLK_SIZE(blk);
     if (bsz >= 1004u && bsz <= 1032u) llgo_osal_1004_frees++;
-    s_osal_arena_used -= bsz;
+    A->used -= bsz;
     OSAL_BLK_HDR_OF(blk) = bsz;
     OSAL_BLK_FTR_OF(blk) = bsz;
 
     uint8_t *next = blk + bsz;
-    if (next < s_osal_arena_end && !OSAL_BLK_IS_ALLOC(next)) {
-        osal_fl_remove(next);
+    if (next < A->end && !OSAL_BLK_IS_ALLOC(next)) {
+        osal_fl_remove(A, next);
         bsz += OSAL_BLK_SIZE(next);
         OSAL_BLK_HDR_OF(blk) = bsz;
         OSAL_BLK_FTR_OF(blk) = bsz;
     }
-    if (blk > s_osal_arena) {
+    if (blk > A->base) {
         size_t prev_ftr = *(size_t *)(blk - OSAL_BLK_FTR);
         if (!(prev_ftr & OSAL_ALLOC_BIT)) {
             size_t prev_sz = prev_ftr & ~OSAL_ALLOC_BIT;
             uint8_t *prev = blk - prev_sz;
-            osal_fl_remove(prev);
+            osal_fl_remove(A, prev);
             bsz += prev_sz;
             blk = prev;
             OSAL_BLK_HDR_OF(blk) = bsz;
             OSAL_BLK_FTR_OF(blk) = bsz;
         }
     }
-    OSAL_FREE_NEXT(blk) = s_osal_free_list;
-    s_osal_free_list = blk;
+    OSAL_FREE_NEXT(blk) = A->free_list;
+    A->free_list = blk;
+}
+
+static void osal_arena_free(void *ptr) {
+    if (!ptr) return;
+    uint32_t irq = osal_arena_irq_lock();
+    osal_arena_ensure_init();
+    if (osal_arena_in(&s_osal_arena, ptr)) {
+        osal_arena_free_to(&s_osal_arena, (uint8_t *)ptr);
+    } else if (osal_arena_in(&s_osal_arena_low, ptr)) {
+        osal_arena_free_to(&s_osal_arena_low, (uint8_t *)ptr);
+    } else {
+        osal_arena_irq_unlock(irq);
+        free(ptr);
+        return;
+    }
     osal_arena_irq_unlock(irq);
 }
 
@@ -516,11 +580,17 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
         osal_arena_free(ptr);
         return NULL;
     }
-    uint8_t *p = (uint8_t *)ptr;
-    if (p < s_osal_arena || p >= s_osal_arena + OSAL_ARENA_SIZE) {
+    osal_arena_ensure_init();
+    osal_arena_t *A = NULL;
+    if (osal_arena_in(&s_osal_arena, ptr)) {
+        A = &s_osal_arena;
+    } else if (osal_arena_in(&s_osal_arena_low, ptr)) {
+        A = &s_osal_arena_low;
+    }
+    if (A == NULL) {
         return realloc(ptr, size);
     }
-    uint8_t *blk = OSAL_PAYLOAD_BLK(p);
+    uint8_t *blk = OSAL_PAYLOAD_BLK((uint8_t *)ptr);
     size_t old_payload = OSAL_BLK_SIZE(blk) - OSAL_BLK_OVERHEAD;
     if (old_payload >= size) return ptr;
     void *np = osal_arena_malloc(size);

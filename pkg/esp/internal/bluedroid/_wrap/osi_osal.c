@@ -875,8 +875,7 @@ static void *osal_sram_realloc(void *ptr, size_t size) {
  * Foreign (non-arena) pointers - allocated before the hooks went live - are
  * released back to the collector through the unhooked entry points. */
 static int osal_in_arena(const void *p) {
-    return (const uint8_t *)p >= s_osal_arena &&
-           (const uint8_t *)p < s_osal_arena + OSAL_ARENA_SIZE;
+    return osal_arena_owns(p);
 }
 
 /* Task backing stacks: permanent-lifetime allocations, so they live in
@@ -928,9 +927,9 @@ void llgo_osal_blob_free(void *ptr) {
  * 1004-ish block (the ROM scan BSS records) - shows whether the
  * records carry real SSIDs or empty shells. */
 void llgo_osal_dump_1004(void) {
-    uint8_t *b = s_osal_arena;
+    uint8_t *b = s_osal_arena.base;
     int shown = 0;
-    while (b < s_osal_arena_end && shown < 6) {
+    while (b < s_osal_arena.end && shown < 6) {
         size_t hdr = OSAL_BLK_HDR_OF(b);
         size_t sz = hdr & ~(size_t)OSAL_ALLOC_BIT;
         if (sz < OSAL_BLK_MIN) break;
@@ -1380,13 +1379,20 @@ void *llgo_osal_wifi_zalloc(size_t size) {
 /* _get_free_heap_size: non-GC arena free bytes (blob uses it for flow control). */
 void llgo_osal_arena_stats(uint32_t *used, uint32_t *total) {
     osal_arena_ensure_init();
-    if (used) *used = (uint32_t)s_osal_arena_used;
-    if (total) *total = (uint32_t)OSAL_ARENA_SIZE;
+    size_t used_all = s_osal_arena.used + s_osal_arena_low.used;
+    size_t total_all = (size_t)(s_osal_arena.end - s_osal_arena.base) +
+                       (size_t)(s_osal_arena_low.end - s_osal_arena_low.base);
+    if (used) *used = (uint32_t)used_all;
+    if (total) *total = (uint32_t)total_all;
 }
 
 uint32_t llgo_osal_get_free_heap_size(void) {
-    if (s_osal_arena_used >= OSAL_ARENA_SIZE) return 0;
-    return (uint32_t)(OSAL_ARENA_SIZE - s_osal_arena_used);
+    osal_arena_ensure_init();
+    size_t used_all = s_osal_arena.used + s_osal_arena_low.used;
+    size_t total_all = (size_t)(s_osal_arena.end - s_osal_arena.base) +
+                       (size_t)(s_osal_arena_low.end - s_osal_arena_low.base);
+    if (used_all >= total_all) return 0;
+    return (uint32_t)(total_all - used_all);
 }
 
 /* ---- time ---- */
