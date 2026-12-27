@@ -25,7 +25,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 - **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
-  `pkg/esp/touch`, `pkg/esp/bmperf`.
+  `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt`, `pkg/esp/rmt`, `pkg/esp/bmperf`.
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
@@ -59,3 +59,4 @@ pkg/esp/<name>/
 - `_demo/esp-softap-c3`: ESP32-C3 bare-metal hardware WDT + SoftAP/DHCP Server + AutoReconnect probe
 - `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
 - `_demo/esp-baremetal-periph`: Bare-metal peripheral probes
+- `_demo/esp-periph-s31`: ESP32-S31 LEDC PWM + PCNT pulse counter + RMT TX/RX loopback smoke test
