@@ -43,7 +43,7 @@ var schedStructBudgets64 = []schedStructBudget{
 	{
 		goirName:       "runtime.g",
 		shortName:      "g",
-		maxSize:        224, // Fits in the 256-byte GC size class (down from 360B / 384B class).
+		maxSize:        232, // 224B + 8B cached *rtTimer for zero-alloc time.Sleep; still fits in 256B GC size class.
 		align:          8,
 		requireZeroPad: true,
 		requiredOffsets: map[string]int64{
@@ -51,6 +51,7 @@ var schedStructBudgets64 = []schedStructBudget{
 			"rootFrame":  8,
 			"inlineWait": 96,
 			"inlineLeaf": 152,
+			"timer":      224,
 		},
 	},
 	{

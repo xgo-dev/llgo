@@ -298,6 +298,12 @@ func rtSchedStatsGateProbe() {
 	if rtSchedStatsEnabled() {
 		rtSchedStatIncRunqPutLocal()
 		rtSchedStatIncWakeP()
+		rtSchedStatIncSuspend()
+		rtSchedStatIncPark()
+		rtSchedStatIncForcedPreempt()
+		rtSchedStatIncFutexWake()
+		rtSchedStatIncNetpollBreak()
+		rtSchedStatIncWatchdogWake()
 	}
 	rtSchedStatIncParkM()
 }
@@ -306,7 +312,9 @@ func rtSchedStatsGateProbe() {
 //go:nosplit
 func rtSchedStatsGateReadProbe() uint64 {
 	a, b, c, d, e, f := rtSchedStatsSnapshot()
-	return a + b + c + d + e + f
+	var s, p, fp, fw, nb, ww uint64
+	rtReadSchedStats(&s, &p, &fp, &fw, &nb, &ww)
+	return a + b + c + d + e + f + s + p + fp + fw + nb + ww
 }
 `
 
@@ -554,6 +562,53 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 			if atomicLoads < 6 {
 				t.Errorf("[%s] rtSchedStatsSnapshot has %d atomic loads, want >= 6", tc.triple, atomicLoads)
 			}
+			readFn := enabledCGU.Func("runtime.rtReadSchedStats")
+			if readFn == nil {
+				t.Fatalf("[%s] llgo_sched_stats CGU missing runtime.rtReadSchedStats", tc.triple)
+			}
+			readLoads := 0
+			for bi := range readFn.NumBlocks() {
+				blk := readFn.BlockAt(bi)
+				for vi := range blk.NumValues() {
+					v := blk.Value(vi)
+					switch v.Op {
+					case lir.OpAtomicLoad:
+						readLoads++
+					case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
+						t.Errorf("[%s] rtReadSchedStats emitted unexpected RMW/CAS %v", tc.triple, v.Op)
+					case lir.OpCall:
+						t.Errorf("[%s] rtReadSchedStats emitted unexpected call to %s", tc.triple, v.AuxSym)
+					}
+				}
+			}
+			if readLoads < 6 {
+				t.Errorf("[%s] rtReadSchedStats has %d atomic loads, want >= 6", tc.triple, readLoads)
+			}
+			for _, hookSym := range []string{
+				"runtime.rtCommitParkedG",
+				"runtime.rtPreemptArmM",
+				"runtime.rtWakeP",
+				"runtime.rtWakePN",
+				"runtime.rtNetpollBreak",
+			} {
+				hfn := enabledCGU.Func(hookSym)
+				if hfn == nil {
+					t.Fatalf("[%s] llgo_sched_stats CGU missing hooked func %s", tc.triple, hookSym)
+				}
+				sawHook := false
+				for bi := range hfn.NumBlocks() {
+					blk := hfn.BlockAt(bi)
+					for vi := range blk.NumValues() {
+						sym := blk.Value(vi).AuxSym
+						if sym == "runtime.rtSchedStats" || strings.HasPrefix(sym, "runtime.rtSchedStatInc") {
+							sawHook = true
+						}
+					}
+				}
+				if !sawHook {
+					t.Errorf("[%s] llgo_sched_stats %s missing rtSchedStats counter update", tc.triple, hookSym)
+				}
+			}
 			enabledOut, cerr := be.CompileCGU(enabledCGU, backend.Options{
 				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
 			})
@@ -580,7 +635,14 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 					t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
 				}
 				defaultIdx := newAsmIndex(asm, tc.arch)
-				for _, sym := range preemptStatsHotPathSyms {
+				zeroOverheadSyms := append(slices.Clone(preemptStatsHotPathSyms),
+					"runtime.rtRunCoroChain",
+					"runtime.rtCommitParkedG",
+					"runtime.rtWakePN",
+					"runtime.rtPreemptArmM",
+					"runtime.rtNetpollBreak",
+				)
+				for _, sym := range zeroOverheadSyms {
 					fn, ferr := defaultIdx.parseFunc(sym)
 					if ferr != nil {
 						t.Fatalf("[%s] parseAsmFunc(%s): %v", tc.triple, sym, ferr)

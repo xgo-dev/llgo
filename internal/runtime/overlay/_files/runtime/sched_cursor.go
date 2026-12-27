@@ -151,6 +151,7 @@ var (
 	rtRethrowChildResumePC   uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
+	rtLeafSleepResumePC      uintptr
 )
 
 //go:nosplit
@@ -165,5 +166,6 @@ func rtInitCursorTrampolines() {
 	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
 	rtLeafSemaResumePC = rtResumeCodePtr(leafSemaResume)
 	rtLeafSelectResumePC = rtResumeCodePtr(leafSelectResume)
+	rtLeafSleepResumePC = rtResumeCodePtr(leafSleepResume)
 	rtPreemptInitTrampoline()
 }

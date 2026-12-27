@@ -95,18 +95,13 @@ func rtPollAdjustWaiters(delta int32) {
 //go:nosplit
 func rtPollBreakIfNoWaiters() {
 	if rtMultiM != 0 && rtPollWaiterCount() == 0 && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		netpollBreak()
+		rtNetpollBreak()
 	}
 }
 
 //go:nosplit
 func rtPollWakePair(rg, wg *g, delta int32) {
-	if rg != nil {
-		goready(rg)
-	}
-	if wg != nil && wg != rg {
-		goready(wg)
-	}
+	goreadyPair(rg, wg)
 	rtPollAdjustWaiters(delta)
 }
 
@@ -367,7 +362,7 @@ func rtPollShutdown(ctx uintptr, closeFD bool) {
 		return
 	}
 	rtPollWakePair(rg, wg, d1+d2)
-	netpollBreak()
+	rtNetpollBreak()
 }
 
 //go:nosplit
