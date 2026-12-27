@@ -114,17 +114,58 @@ func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
 	return out
 }
 
-func (d *Driver) prepareFrontendAndIPA(
-	ctx context.Context, cfg build.Config, patterns []string,
-	diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder,
-) (*preparedBuild, error) {
+type parsedNodeFiles struct {
+	node       *packages.GraphNode
+	fset       *token.FileSet
+	files      []*parser.ParsedFile
+	rawSources map[string][]byte
+	diags      []diag.Diagnostic
+}
+
+var driverParseHooks sync.Map // *Driver -> func(filename string)
+
+func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
+	res := &parsedNodeFiles{
+		node:       node,
+		fset:       token.NewFileSet(),
+		files:      make([]*parser.ParsedFile, 0, len(node.GoFiles)),
+		rawSources: make(map[string][]byte, len(node.GoFiles)),
+	}
+	var hook func(string)
+	if d != nil {
+		if fn, ok := driverParseHooks.Load(d); ok {
+			hook = fn.(func(string))
+		}
+	}
+	for _, gf := range node.GoFiles {
+		srcBytes, err := readSourceBytes(gf, node, overlay)
+		if err != nil {
+			return res, fmt.Errorf("dag: read %s: %w", gf, err)
+		}
+		res.rawSources[gf] = srcBytes
+		if hook != nil {
+			hook(gf)
+		}
+		pf, parseErr := parser.ParseFile(res.fset, gf, srcBytes, spec.GOOS, spec.GOARCH, node.Scope())
+		if pf != nil {
+			res.diags = append(res.diags, pf.Diagnostics()...)
+		}
+		if parseErr != nil {
+			return res, fmt.Errorf("dag: parse %s: %w", gf, parseErr)
+		}
+		if pf == nil || pf.AST == nil {
+			return res, fmt.Errorf("dag: parse %s: empty AST", gf)
+		}
+		res.files = append(res.files, pf)
+	}
+	return res, nil
+}
+
+func (d *Driver) prepareFrontendAndIPA(ctx context.Context, cfg build.Config, patterns []string, diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
 	return d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, sched, metrics, trace)
 }
 
-func (d *Driver) prepareFrontendAndIPAWithGraph(
-	ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph,
-	diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder,
-) (*preparedBuild, error) {
+func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph, diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
 	spec, err := d.resolveTarget(cfg.Target)
 	if err != nil {
 		return nil, err
@@ -147,13 +188,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	loadStart := time.Now()
 	graph := preloaded
 	if graph == nil {
-		pkgCfg := packages.Config{
-			Dir:         cfg.Dir,
-			Target:      spec,
-			GoToolchain: goTC,
-			BuildTags:   effectiveTags,
-			Overlay:     effectiveOverlay,
-		}
+		pkgCfg := packages.Config{Dir: cfg.Dir, Target: spec, GoToolchain: goTC, BuildTags: effectiveTags, Overlay: effectiveOverlay}
 		graph, err = pkgCfg.LoadGraph(patterns...)
 		if err != nil {
 			return nil, fmt.Errorf("dag: load graph: %w", err)
@@ -168,32 +203,21 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 	}
 	entryNode := graph.Roots[0]
 
-	// Stage 1.5 (Entry Specialization): rewrite statically safe fmt, encoding/binary,
-	// and encoding/json calls on the entry root and prune dead stdlib subgraphs.
+	var entryParsed *parsedNodeFiles
+	// Entry specialization: rewrite statically safe fmt, encoding/binary, and
+	// encoding/json calls on the entry root and prune dead stdlib subgraphs.
 	if hasSpecializableImport(graph, entryNode) && len(entryNode.GoFiles) > 0 {
 		specStart := time.Now()
-		specFset := token.NewFileSet()
-		specASTs := make([]*ast.File, 0, len(entryNode.GoFiles))
-		parseOK := true
-		for _, gf := range entryNode.GoFiles {
-			srcBytes, rerr := readSourceBytes(gf, entryNode, effectiveOverlay)
-			if rerr != nil {
-				parseOK = false
-				break
+		if parsed, perr := d.parseNodeGoFiles(entryNode, spec, effectiveOverlay); perr == nil && len(parsed.files) > 0 {
+			specASTs := make([]*ast.File, len(parsed.files))
+			for i, pf := range parsed.files {
+				specASTs[i] = pf.AST
 			}
-			pf, perr := parser.ParseFile(specFset, gf, srcBytes, spec.GOOS, spec.GOARCH, entryNode.Scope())
-			if perr != nil || pf == nil || pf.AST == nil {
-				parseOK = false
-				break
-			}
-			specASTs = append(specASTs, pf.AST)
-		}
-		if parseOK && len(specASTs) > 0 {
 			specOpts := specialize.DefaultOptions(spec)
 			specOpts.DirectStdout = true
-			specRes, specErr := specialize.AnalyzeAndRewrite(specFset, graph, entryNode.ID, specASTs, specOpts)
+			specRes, specErr := specialize.AnalyzeAndRewrite(parsed.fset, graph, entryNode.ID, specASTs, specOpts)
 			if specErr != nil {
-				return nil, fmt.Errorf("dag: stage 1.5 specialize %s: %w", entryNode.PkgPath, specErr)
+				return nil, fmt.Errorf("dag: specialize %s: %w", entryNode.PkgPath, specErr)
 			}
 			if specRes != nil && specRes.Changed() {
 				metrics.SpecializeRewrites = specRes.Stats.TotalRewrites()
@@ -202,6 +226,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 					graph = specRes.PrunedGraph
 					entryNode = graph.Roots[0]
 				}
+			} else {
+				// AnalyzeAndRewrite never mutates caller ASTs or fset; reuse
+				// them on the entry compile path to avoid reading and parsing
+				// the same files twice.
+				entryParsed = parsed
 			}
 		}
 		specEnd := time.Now()
@@ -248,6 +277,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 		pkgNode := node
 		pkgPath := pkgPathByID[pkgNode.ID]
 
+		var preParsed *parsedNodeFiles
+		if entryParsed != nil && pkgNode == entryParsed.node {
+			preParsed = entryParsed
+		}
 		depActIDs := make([]string, 0, len(pkgNode.Imports))
 		for _, depID := range pkgNode.Imports {
 			if depPath, ok := pkgPathByID[depID]; ok && depPath != pkgPath {
@@ -326,10 +359,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(
 					}
 				}
 
-				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(
-					runCtx, cfg, spec, goTC, diskCache, effectiveOverlay, overlayDigest,
-					pkgNode, pkgPath, srcDigest, l2Key, depExports, trace, 2+pkgIdx,
-				)
+				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, preParsed, trace, 2+pkgIdx)
 				diagResults[pkgIdx] = pkgDiags
 				if err != nil {
 					return err
@@ -478,51 +508,30 @@ type stage12Timings struct {
 }
 
 func (d *Driver) compileStage12Package(
-	ctx context.Context,
-	cfg build.Config,
-	spec *target.Spec,
-	goTC *toolchain.GoToolchain,
-	diskCache *DiskCache,
-	effectiveOverlay map[string][]byte,
-	overlayDigest [32]byte,
-	node *packages.GraphNode,
-	pkgPath string,
-	srcDigest [32]byte,
-	l2Key [32]byte,
-	depExports map[string][]byte,
-	trace *traceRecorder,
-	tid int,
+	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache,
+	effectiveOverlay map[string][]byte, overlayDigest [32]byte, node *packages.GraphNode, pkgPath string,
+	srcDigest, l2Key [32]byte, depExports map[string][]byte, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
-	var (
-		pkgDiags []diag.Diagnostic
-		timings  stage12Timings
-	)
+	var pkgDiags []diag.Diagnostic
+	var timings stage12Timings
 	s1Start := time.Now()
-	fset := token.NewFileSet()
-	parsedFiles := make([]*parser.ParsedFile, 0, len(node.GoFiles))
-	rawSources := make(map[string][]byte, len(node.GoFiles))
-	for _, gf := range node.GoFiles {
-		srcBytes, err := readSourceBytes(gf, node, effectiveOverlay)
-		if err != nil {
-			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: read %s: %w", gf, err)
+	parsed := preParsed
+	if parsed == nil || parsed.node != node || parsed.fset == nil || len(parsed.files) != len(node.GoFiles) {
+		var perr error
+		if parsed, perr = d.parseNodeGoFiles(node, spec, effectiveOverlay); perr != nil {
+			if parsed != nil {
+				pkgDiags = append(pkgDiags, parsed.diags...)
+			}
+			return nil, nil, pkgDiags, timings, perr
 		}
-		rawSources[gf] = srcBytes
-		pf, parseErr := parser.ParseFile(fset, gf, srcBytes, spec.GOOS, spec.GOARCH, node.Scope())
-		if pf != nil {
-			pkgDiags = append(pkgDiags, pf.Diagnostics()...)
-		}
-		if parseErr != nil {
-			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: parse %s: %w", gf, parseErr)
-		}
-		parsedFiles = append(parsedFiles, pf)
 	}
+	pkgDiags = append(pkgDiags, parsed.diags...)
+	fset, parsedFiles, rawSources := parsed.fset, parsed.files, parsed.rawSources
 
-	var cgoMeta *cgoPkgMeta
-	var cgoDiags []diag.Diagnostic
-	var err error
-	fset, parsedFiles, cgoMeta, cgoDiags, timings.cgo, err = d.runStage15CGo(
+	fset, parsedFiles, cgoMeta, cgoDiags, cgoDur, err := d.runStage15CGo(
 		ctx, cfg, spec, goTC, diskCache, node, pkgPath, srcDigest, fset, parsedFiles, rawSources, trace, tid,
 	)
+	timings.cgo = cgoDur
 	pkgDiags = append(pkgDiags, cgoDiags...)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, err
@@ -581,11 +590,7 @@ func (d *Driver) compileStage12Package(
 		asmSymAliases = plan9asm.ExtractSymAliases(fileDirs)
 	}
 
-	l1 := &l1Entry{
-		exportData: tpkg.ExportData(),
-		exportHash: tpkg.ExportHash(),
-		goVersion:  node.GoVersion,
-	}
+	l1 := &l1Entry{exportData: tpkg.ExportData(), exportHash: tpkg.ExportHash(), goVersion: node.GoVersion}
 
 	// Stage 2: Canonical GoIR (100% -ldflags -X free).
 	s2Start := time.Now()
@@ -657,10 +662,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
-	_, builtL2, _, _, err := d.compileStage12Package(
-		ctx, cfg, prep.spec, prep.goTC, diskCache, prep.effectiveOverlay, prep.overlayDigest,
-		node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, 0,
-	)
+	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.effectiveOverlay, prep.overlayDigest, node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, nil, 0)
 	if err != nil {
 		l2.pkgMu.Unlock()
 		return nil, err
