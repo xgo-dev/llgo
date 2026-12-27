@@ -1,6 +1,7 @@
 package overlay_test
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -11,8 +12,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -34,86 +35,37 @@ import (
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+	sharedAsmCache.close()
 	if sharedLLVMBackendInst != nil {
 		_ = sharedLLVMBackendInst.Close()
 	}
 	os.Exit(code)
 }
 
-type onceEntry[V any] struct {
-	once  sync.Once
-	ready atomic.Bool
-	val   V
-	err   error
-}
-
-// onceCache deduplicates read-only test fixtures per exact config key.
-// Distinct keys build concurrently in parallel; identical keys build once and
-// share the resulting immutable artifact. Panics in build() are recovered and
-// stored as errors so concurrent waiters never observe a zero value with a nil
-// error.
-type onceCache[K comparable, V any] struct {
-	mu      sync.Mutex
-	entries map[K]*onceEntry[V]
-}
-
-func (c *onceCache[K, V]) peek(key K) (V, error, bool) {
-	c.mu.Lock()
-	ent := c.entries[key]
-	c.mu.Unlock()
-	if ent != nil && ent.ready.Load() {
-		return ent.val, ent.err, true
-	}
-	var zero V
-	return zero, nil, false
-}
-
-func (c *onceCache[K, V]) get(key K, build func() (V, error)) (V, error) {
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[K]*onceEntry[V])
-	}
-	ent, ok := c.entries[key]
-	if !ok {
-		ent = &onceEntry[V]{}
-		c.entries[key] = ent
-	}
-	c.mu.Unlock()
-	ent.once.Do(func() {
-		defer func() {
-			if r := recover(); r != nil {
-				var zero V
-				ent.val = zero
-				ent.err = fmt.Errorf("fixture build panic: %v", r)
-			}
-			ent.ready.Store(true)
-		}()
-		ent.val, ent.err = build()
-	})
-	return ent.val, ent.err
-}
-
-// Process-wide read-only fixture caches with strictly bounded cardinality:
+// Process-wide read-only fixture caches with strictly bounded cardinality and
+// disjoint leaf-level concurrency semaphores (frontend cap 3, pipeline cap 3,
+// clang asm cap 2; never nested, so deadlock is impossible):
 //   - sharedRuntimeASTCache: <= 10 entries (5 shared targets x fs/full)
-//   - sharedFrontendCache:   <= 9 entries (6 shared fs + 2-3 shared full targets)
+//   - sharedFrontendCache:   <= 9 entries (6 shared fs + 2-3 shared full targets;
+//     drops checkedDeps/overlayMap after BuildPackage)
 //   - sharedPipelineCache:   <= 10 entries (O0 and one-shot configs stay ephemeral;
 //     coroPkg is retained for at most 1 host entry)
 //   - sharedIRCache:         <= 3 entries (darwin/arm64, linux/amd64, windows/amd64)
-//   - sharedAsmCache:        <= 2 entries (darwin/arm64, linux/amd64 -O2 -S)
-//
-// Measured footprint under GOMEMLIMIT=2GiB GOGC=50: ~484 MB live heap at exit
-// and ~1.42 GiB peak RSS across the full package suite.
+//   - sharedAsmDone:         <= 2 entries (darwin/arm64, linux/amd64 -O2 -S; errors not cached)
 var (
 	sharedLLVMBackendOnce  sync.Once
 	sharedLLVMBackendInst  *llvm.Backend
 	sharedLLVMBackendErr   error
 	sharedGoToolchainCache onceCache[string, *toolchain.GoToolchain]
 	sharedRuntimeASTCache  onceCache[runtimeASTKey, *rtASTIndex]
-	sharedFrontendCache    onceCache[runtimeFrontendKey, *runtimeFrontendArtifact]
+	sharedFrontendCache    = onceCache[runtimeFrontendKey, *runtimeFrontendArtifact]{sem: make(chan struct{}, 3)}
 	sharedIPACache         onceCache[runtimeIPAKey, *ipa.ProgramFacts]
 	sharedPipelineCache    onceCache[runtimePipelineKey, *runtimePipelineArtifact]
 	sharedIRCache          onceCache[runtimeIRKey, *runtimeIRArtifact]
-	sharedAsmCache         onceCache[runtimeAsmKey, *runtimeAsmArtifact]
+
+	// Disjoint leaf semaphores bounding simultaneous heavy builds under GOMEMLIMIT=2GiB.
+	runtimePipelineSem = make(chan struct{}, 3)
+	sharedAsmCache     = newRetryableSingleflight[runtimeAsmKey, *runtimeAsmArtifact](2, 3*time.Minute)
 )
 
 func loadSharedLLVMBackend() (*llvm.Backend, error) {
@@ -143,60 +95,6 @@ func loadSharedGoToolchain(goroot string) (*toolchain.GoToolchain, error) {
 // by makeRuntimeTargetKey in runtime_fixture_cache_test.go).
 type runtimeTargetKey [32]byte
 
-func isSharedFreestandingTarget(spec *target.Spec) bool {
-	if spec == nil || spec.IsBareMetal() || spec.WasmProfile == "emscripten-memory64" || spec.Name == "emscripten-memory64" {
-		return false
-	}
-	switch spec.GOOS + "/" + spec.GOARCH {
-	case "darwin/arm64", "linux/amd64", "linux/arm64", "linux/386", "windows/amd64", "wasip1/wasm":
-		return true
-	}
-	return spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH
-}
-
-func isSharedFullRuntimeTarget(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	return spec.GOOS+"/"+spec.GOARCH == "darwin/arm64" ||
-		spec.GOOS+"/"+spec.GOARCH == "windows/amd64" ||
-		(spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH)
-}
-
-type runtimeASTKey struct {
-	target                  runtimeTargetKey
-	freestanding, sanitizer bool
-	goMinor                 int
-	goVersion, goroot       string
-	gcProfile, scheduler    string
-}
-
-func getSharedRuntimeAST(t *testing.T, cfg overlay.Config) *rtASTIndex {
-	t.Helper()
-	if cfg.Target == nil {
-		t.Fatal("parseRuntimeOverlayAST: nil Target")
-	}
-	if !isSharedFreestandingTarget(cfg.Target) {
-		idx, err := buildRuntimeOverlayAST(cfg)
-		if err != nil {
-			t.Fatalf("%v", err)
-		}
-		return idx
-	}
-	key := runtimeASTKey{
-		target: makeRuntimeTargetKey(cfg.Target), freestanding: cfg.Freestanding,
-		goMinor: cfg.GoMinor, goVersion: cfg.GoVersion, goroot: cfg.GOROOT,
-		gcProfile: cfg.GCProfile, scheduler: cfg.Scheduler, sanitizer: cfg.Sanitizer,
-	}
-	idx, err := sharedRuntimeASTCache.get(key, func() (*rtASTIndex, error) {
-		return buildRuntimeOverlayAST(cfg)
-	})
-	if err != nil {
-		t.Fatalf("%v", err)
-	}
-	return idx
-}
-
 type runtimeFrontendKey struct {
 	target                  runtimeTargetKey
 	freestanding, sanitizer bool
@@ -206,12 +104,12 @@ type runtimeFrontendKey struct {
 }
 
 type runtimeFrontendArtifact struct {
-	goPkg        *goir.Package
-	rawSummary   *goir.RawSummary
+	goPkg      *goir.Package
+	rawSummary *goir.RawSummary
+	// allSummaries is populated only when dependency summaries are required
+	// (the 2-3 shared full-runtime targets consumed by fullOpenWorldConfig,
+	// plus any unshared call with includeDepSums=true).
 	allSummaries []*goir.RawSummary
-	checkedDeps  map[string]*gotypes.Package
-	overlayMap   map[string][]byte
-	goTC         *toolchain.GoToolchain
 	goVersion    string
 	skipReason   string
 }
@@ -314,14 +212,15 @@ func loadRuntimeFrontend(spec *target.Spec, cfg runtimePipelineConfig) (runtimeF
 	if skipReason != "" {
 		return key, &runtimeFrontendArtifact{skipReason: skipReason}, nil
 	}
+	cacheable := (key.freestanding && isSharedFreestandingTarget(spec)) ||
+		(!key.freestanding && isSharedFullRuntimeTarget(spec))
+	needDepSums := cfg.includeDepSums || (!key.freestanding && cacheable)
 	build := func() (*runtimeFrontendArtifact, error) {
 		if key.freestanding {
 			return buildFreestandingRuntimeFrontend(spec, key)
 		}
-		return buildFullRuntimeFrontend(spec, key)
+		return buildFullRuntimeFrontend(spec, key, needDepSums)
 	}
-	cacheable := (key.freestanding && isSharedFreestandingTarget(spec)) ||
-		(!key.freestanding && isSharedFullRuntimeTarget(spec))
 	if !cacheable {
 		art, berr := build()
 		return key, art, berr
@@ -378,11 +277,11 @@ func buildFreestandingRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey)
 	}
 	rtSum := goPkg.Summary()
 	return &runtimeFrontendArtifact{
-		goPkg: goPkg, rawSummary: rtSum, allSummaries: []*goir.RawSummary{rtSum}, goVersion: goVer,
+		goPkg: goPkg, rawSummary: rtSum, goVersion: goVer,
 	}, nil
 }
 
-func buildFullRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey) (*runtimeFrontendArtifact, error) {
+func buildFullRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey, needDepSums bool) (*runtimeFrontendArtifact, error) {
 	goTC, err := loadSharedGoToolchain(key.goroot)
 	if err != nil {
 		return nil, fmt.Errorf("ResolveGo: %w", err)
@@ -420,12 +319,19 @@ func buildFullRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey) (*runti
 		if perr != nil {
 			return nil, perr
 		}
-		info := newFullTypesInfo()
+		var info *gotypes.Info
+		buildGoIR := node.PkgPath == "runtime" || needDepSums
+		if buildGoIR {
+			info = newFullTypesInfo()
+		}
 		tpkg, terr := (&types.Config{Target: spec, Scope: scope, GoVersion: goVer, Importer: imp}).Check(fset, node.PkgPath, astFiles, fileDirs, info)
 		if terr != nil {
 			return nil, fmt.Errorf("types.Check(%s): %w", node.PkgPath, terr)
 		}
 		imp[node.PkgPath] = tpkg.GoPackage()
+		if !buildGoIR {
+			continue
+		}
 		gp, berr := goir.BuildPackage(goir.BuildConfig{
 			Dirs: fileDirs, GOOS: spec.GOOS, GOARCH: spec.GOARCH,
 			Scope: scope, GoWordSize: spec.WordSize(), PhysAddrSize: spec.PtrSize(),
@@ -437,7 +343,9 @@ func buildFullRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey) (*runti
 			return nil, fmt.Errorf("goir.VerifyAndFreeze(%s): %w", node.PkgPath, ferr)
 		}
 		s := gp.Summary()
-		rawSums = append(rawSums, s)
+		if needDepSums {
+			rawSums = append(rawSums, s)
+		}
 		if node.PkgPath == "runtime" {
 			rtGoPkg, rtSum = gp, s
 		}
@@ -446,8 +354,7 @@ func buildFullRuntimeFrontend(spec *target.Spec, key runtimeFrontendKey) (*runti
 		return nil, fmt.Errorf("LoadGraph(runtime) did not produce runtime package")
 	}
 	return &runtimeFrontendArtifact{
-		goPkg: rtGoPkg, rawSummary: rtSum, allSummaries: rawSums,
-		checkedDeps: imp, overlayMap: ov, goTC: goTC, goVersion: goVer,
+		goPkg: rtGoPkg, rawSummary: rtSum, allSummaries: rawSums, goVersion: goVer,
 	}, nil
 }
 
@@ -463,8 +370,11 @@ func loadRuntimeIPA(spec *target.Spec, feKey runtimeFrontendKey, fe *runtimeFron
 		includeDepSums: cfg.includeDepSums, loopPreempt: cfg.loopPreempt,
 	}
 	analyze := func() (*ipa.ProgramFacts, error) {
-		sums := []*goir.RawSummary{fe.goPkg.Summary()}
+		sums := []*goir.RawSummary{fe.rawSummary}
 		if cfg.includeDepSums {
+			if len(fe.allSummaries) == 0 {
+				return nil, fmt.Errorf("missing dependency summaries for full runtime IPA")
+			}
 			sums = slices.Clone(fe.allSummaries)
 		}
 		return ipa.Analyze(sums, ipa.PlanOptions{
@@ -525,6 +435,9 @@ func shouldCacheRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig) bo
 }
 
 func runRuntimePipelineFromFrontend(spec *target.Spec, fe *runtimeFrontendArtifact, facts *ipa.ProgramFacts, cfg runtimePipelineConfig, retainCoro bool) (*runtimePipelineArtifact, error) {
+	runtimePipelineSem <- struct{}{}
+	defer func() { <-runtimePipelineSem }()
+
 	optPkg, oerr := opt.Run(fe.goPkg, facts, opt.Options{Target: spec, Passes: runtimeOptPassesForLevel(cfg.optLevel)})
 	if oerr != nil {
 		return nil, fmt.Errorf("opt.Run(runtime): %w", oerr)
@@ -661,18 +574,17 @@ func getSharedRuntimeAsmFixture(t *testing.T, spec *target.Spec, arch asmArch) *
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
+	if irArt.pipe.skipReason != "" {
+		t.Skip(irArt.pipe.skipReason)
+	}
 	asmKey := runtimeAsmKey{irKey: irKey, arch: arch}
-	if cached, cerr, ok := sharedAsmCache.peek(asmKey); ok {
-		if cerr != nil {
-			t.Fatalf("%v", cerr)
-		}
+	if cached, ok := sharedAsmCache.peek(asmKey); ok {
 		return cached
 	}
-	// Derive timeout from t.Deadline() outside once.Do so short `go test -timeout`
-	// runs fail fast cleanly while keeping t.Fatalf out of sync.Once.
-	ctx, cancel := clangAsmTimeoutContext(t)
-	defer cancel()
-	art, err := sharedAsmCache.get(asmKey, func() (*runtimeAsmArtifact, error) {
+	callerCtx, callerCancel := clangAsmTimeoutContext(t)
+	defer callerCancel()
+
+	art, err := sharedAsmCache.get(callerCtx, asmKey, func(buildCtx context.Context) (*runtimeAsmArtifact, error) {
 		be, berr := loadSharedLLVMBackend()
 		if berr != nil {
 			return nil, fmt.Errorf("llvm.New: %w", berr)
@@ -685,7 +597,7 @@ func getSharedRuntimeAsmFixture(t *testing.T, spec *target.Spec, arch asmArch) *
 					triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion()),
 			}, nil
 		}
-		asm, asmErr, cerr := be.CompileIRToAsm(ctx, irArt.ir, backend.Options{Target: spec, OptLevel: backend.OptO2})
+		asm, asmErr, cerr := be.CompileIRToAsm(buildCtx, irArt.ir, backend.Options{Target: spec, OptLevel: backend.OptO2})
 		if cerr != nil {
 			if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
 				return &runtimeAsmArtifact{

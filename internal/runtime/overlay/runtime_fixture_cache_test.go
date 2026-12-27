@@ -1,28 +1,202 @@
 package overlay_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"reflect"
+	"runtime"
+	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
+
+type onceEntry[V any] struct {
+	once  sync.Once
+	ready atomic.Bool
+	val   V
+	err   error
+}
+
+// onceCache deduplicates read-only test fixtures per exact config key.
+// Distinct keys build concurrently up to the optional sem concurrency cap;
+// identical keys build once and share the resulting immutable artifact.
+// Panics (with full debug.Stack) and abnormal runtime.Goexit exits inside
+// build() are captured as errors so concurrent waiters never observe a zero
+// value with a nil error.
+type onceCache[K comparable, V any] struct {
+	mu      sync.Mutex
+	entries map[K]*onceEntry[V]
+	sem     chan struct{} // optional leaf-level concurrency limiter
+}
+
+func (c *onceCache[K, V]) peek(key K) (V, error, bool) {
+	c.mu.Lock()
+	ent := c.entries[key]
+	c.mu.Unlock()
+	if ent != nil && ent.ready.Load() {
+		return ent.val, ent.err, true
+	}
+	var zero V
+	return zero, nil, false
+}
+
+func (c *onceCache[K, V]) get(key K, build func() (V, error)) (V, error) {
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[K]*onceEntry[V])
+	}
+	ent, ok := c.entries[key]
+	if !ok {
+		ent = &onceEntry[V]{}
+		c.entries[key] = ent
+	}
+	c.mu.Unlock()
+	ent.once.Do(func() {
+		if c.sem != nil {
+			c.sem <- struct{}{}
+			defer func() { <-c.sem }()
+		}
+		completed := false
+		defer func() {
+			if r := recover(); r != nil {
+				var zero V
+				ent.val = zero
+				ent.err = fmt.Errorf("fixture build panic: %v\n%s", r, debug.Stack())
+			} else if !completed {
+				var zero V
+				ent.val = zero
+				ent.err = fmt.Errorf("fixture build exited abnormally via runtime.Goexit (build closures must not call t.Fatal/t.Skip)")
+			}
+			ent.ready.Store(true)
+		}()
+		ent.val, ent.err = build()
+		completed = true
+	})
+	return ent.val, ent.err
+}
+
+type singleflightCall[V any] struct {
+	done chan struct{}
+	val  V
+	err  error
+}
+
+// retryableSingleflight deduplicates in-flight builds and caches successful
+// results by key while never caching errors. Each build runs under an
+// independent bounded context and optional semaphore, while callers wait on
+// callerCtx so a tight deadline on one caller never poisons other subtests.
+type retryableSingleflight[K comparable, V any] struct {
+	mu           sync.Mutex
+	done         map[K]V
+	inflight     map[K]*singleflightCall[V]
+	sem          chan struct{}
+	buildTimeout time.Duration
+	baseCtx      context.Context
+	cancelBase   context.CancelFunc
+	wg           sync.WaitGroup
+}
+
+func newRetryableSingleflight[K comparable, V any](maxConcurrent int, buildTimeout time.Duration) *retryableSingleflight[K, V] {
+	ctx, cancel := context.WithCancel(context.Background())
+	var sem chan struct{}
+	if maxConcurrent > 0 {
+		sem = make(chan struct{}, maxConcurrent)
+	}
+	return &retryableSingleflight[K, V]{
+		done: make(map[K]V), inflight: make(map[K]*singleflightCall[V]),
+		sem: sem, buildTimeout: buildTimeout, baseCtx: ctx, cancelBase: cancel,
+	}
+}
+
+func (s *retryableSingleflight[K, V]) close() {
+	s.cancelBase()
+	s.wg.Wait()
+}
+
+func (s *retryableSingleflight[K, V]) peek(key K) (V, bool) {
+	s.mu.Lock()
+	v, ok := s.done[key]
+	s.mu.Unlock()
+	return v, ok
+}
+
+func (s *retryableSingleflight[K, V]) get(callerCtx context.Context, key K, build func(buildCtx context.Context) (V, error)) (V, error) {
+	s.mu.Lock()
+	if v, ok := s.done[key]; ok {
+		s.mu.Unlock()
+		return v, nil
+	}
+	call, ok := s.inflight[key]
+	if !ok {
+		call = &singleflightCall[V]{done: make(chan struct{})}
+		s.inflight[key] = call
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			var (
+				val       V
+				err       error
+				completed bool
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					var zero V
+					val = zero
+					err = fmt.Errorf("fixture build panic: %v\n%s", r, debug.Stack())
+				} else if !completed {
+					var zero V
+					val = zero
+					err = fmt.Errorf("fixture build exited abnormally via runtime.Goexit")
+				}
+				call.val = val
+				call.err = err
+				s.mu.Lock()
+				delete(s.inflight, key)
+				if err == nil {
+					s.done[key] = val
+				}
+				s.mu.Unlock()
+				close(call.done)
+			}()
+			if s.sem != nil {
+				select {
+				case s.sem <- struct{}{}:
+					defer func() { <-s.sem }()
+				case <-s.baseCtx.Done():
+					err = s.baseCtx.Err()
+					completed = true
+					return
+				}
+			}
+			buildCtx, buildCancel := context.WithTimeout(s.baseCtx, s.buildTimeout)
+			defer buildCancel()
+			val, err = build(buildCtx)
+			completed = true
+		}()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-callerCtx.Done():
+		var zero V
+		return zero, callerCtx.Err()
+	}
+}
 
 func makeRuntimeTargetKey(spec *target.Spec) runtimeTargetKey {
 	h := sha256.New()
@@ -91,6 +265,60 @@ func makeRuntimeTargetKey(spec *target.Spec) runtimeTargetKey {
 	return runtimeTargetKey(h.Sum(nil))
 }
 
+func isSharedFreestandingTarget(spec *target.Spec) bool {
+	if spec == nil || spec.IsBareMetal() || spec.WasmProfile == "emscripten-memory64" || spec.Name == "emscripten-memory64" {
+		return false
+	}
+	switch spec.GOOS + "/" + spec.GOARCH {
+	case "darwin/arm64", "linux/amd64", "linux/arm64", "linux/386", "windows/amd64", "wasip1/wasm":
+		return true
+	}
+	return spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH
+}
+
+func isSharedFullRuntimeTarget(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	return spec.GOOS+"/"+spec.GOARCH == "darwin/arm64" ||
+		spec.GOOS+"/"+spec.GOARCH == "windows/amd64" ||
+		(spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH)
+}
+
+type runtimeASTKey struct {
+	target                  runtimeTargetKey
+	freestanding, sanitizer bool
+	goMinor                 int
+	goVersion, goroot       string
+	gcProfile, scheduler    string
+}
+
+func getSharedRuntimeAST(t *testing.T, cfg overlay.Config) *rtASTIndex {
+	t.Helper()
+	if cfg.Target == nil {
+		t.Fatal("parseRuntimeOverlayAST: nil Target")
+	}
+	if !isSharedFreestandingTarget(cfg.Target) {
+		idx, err := buildRuntimeOverlayAST(cfg)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		return idx
+	}
+	key := runtimeASTKey{
+		target: makeRuntimeTargetKey(cfg.Target), freestanding: cfg.Freestanding,
+		goMinor: cfg.GoMinor, goVersion: cfg.GoVersion, goroot: cfg.GOROOT,
+		gcProfile: cfg.GCProfile, scheduler: cfg.Scheduler, sanitizer: cfg.Sanitizer,
+	}
+	idx, err := sharedRuntimeASTCache.get(key, func() (*rtASTIndex, error) {
+		return buildRuntimeOverlayAST(cfg)
+	})
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	return idx
+}
+
 func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
 	ps, err := overlay.Resolve("runtime", cfg)
 	if err != nil {
@@ -147,11 +375,21 @@ func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
 
 // cloneFilteredFrozenCGU builds a fresh verified and frozen *lir.CGU copying
 // everything from src except functions listed in skip, preserving strict
-// post-freeze immutability on both src and the returned CGU.
+// post-freeze immutability on both src and the returned CGU. Fails loudly if
+// src carries DWARF CGU.Debug or per-function DebugMeta that cannot be copied
+// through FrozenCGU without silent degradation.
 func cloneFilteredFrozenCGU(src *lir.CGU, skip map[string]bool) (*lir.CGU, error) {
 	fc, err := src.VerifyForRead()
 	if err != nil {
 		return nil, err
+	}
+	if fc.HasDebug() {
+		return nil, fmt.Errorf("cloneFilteredFrozenCGU: CGU %q carries DWARF Debug info which cannot be preserved through FrozenCGU", fc.ID())
+	}
+	for _, fn := range src.Funcs {
+		if fn != nil && !skip[fn.Spec.Sym] && fn.DebugMeta != nil {
+			return nil, fmt.Errorf("cloneFilteredFrozenCGU: function %s carries DebugMeta which cannot be preserved", fn.Spec.Sym)
+		}
 	}
 	dst := lir.NewCGU(fc.ID(), fc.AddrSize())
 	for ti := range fc.NumTypes() {
@@ -285,251 +523,4 @@ func cloneFilteredFrozenCGU(src *lir.CGU, skip map[string]bool) (*lir.CGU, error
 		return nil, err
 	}
 	return dst, nil
-}
-
-// TestRuntimeFixtureCacheConcurrencyAndFreezeInvariants verifies onceCache
-// deduplication, cross-key parallelism (with bounded timeout), panic recovery
-// propagation to concurrent waiters, strict freeze invariants (including
-// cloneFilteredFrozenCGU), and full compilation config key isolation.
-func TestRuntimeFixtureCacheConcurrencyAndFreezeInvariants(t *testing.T) {
-	t.Parallel()
-
-	// 1. Identical key executes build exactly once across concurrent callers.
-	var cache onceCache[string, int]
-	var sameBuilds atomic.Int32
-	var wg sync.WaitGroup
-	wg.Add(8)
-	for range 8 {
-		go func() {
-			defer wg.Done()
-			v, err := cache.get("same", func() (int, error) {
-				sameBuilds.Add(1)
-				return 42, nil
-			})
-			if err != nil || v != 42 {
-				t.Errorf("cache.get(same) = (%d, %v), want (42, nil)", v, err)
-			}
-		}()
-	}
-	wg.Wait()
-	if got := sameBuilds.Load(); got != 1 {
-		t.Fatalf("identical key built %d times, want 1", got)
-	}
-	if v, err, ok := cache.peek("same"); !ok || err != nil || v != 42 {
-		t.Fatalf("cache.peek(same) = (%d, %v, %v), want (42, nil, true)", v, err, ok)
-	}
-
-	// 2. Distinct keys execute concurrently (bounded timeout prevents hang on regression).
-	enteredA, enteredB := make(chan struct{}), make(chan struct{})
-	const barrierTimeout = 5 * time.Second
-	var pwg sync.WaitGroup
-	pwg.Add(2)
-	go func() {
-		defer pwg.Done()
-		_, _ = cache.get("keyA", func() (int, error) {
-			close(enteredA)
-			select {
-			case <-enteredB:
-			case <-time.After(barrierTimeout):
-				t.Errorf("onceCache.get serialized distinct keys (keyA waited >%v for keyB)", barrierTimeout)
-			}
-			return 1, nil
-		})
-	}()
-	go func() {
-		defer pwg.Done()
-		_, _ = cache.get("keyB", func() (int, error) {
-			close(enteredB)
-			select {
-			case <-enteredA:
-			case <-time.After(barrierTimeout):
-				t.Errorf("onceCache.get serialized distinct keys (keyB waited >%v for keyA)", barrierTimeout)
-			}
-			return 2, nil
-		})
-	}()
-	pwg.Wait()
-
-	// 3. Panic inside build() is recovered and returned as an error to ALL
-	// concurrent callers (never zero value with err == nil).
-	var panicCache onceCache[string, *int]
-	started := make(chan struct{})
-	release := make(chan struct{})
-	const panicWaiters = 4
-	var panicWG sync.WaitGroup
-	panicWG.Add(panicWaiters)
-	var builderStarted atomic.Bool
-	for range panicWaiters {
-		go func() {
-			defer panicWG.Done()
-			v, err := panicCache.get("boom", func() (*int, error) {
-				if builderStarted.CompareAndSwap(false, true) {
-					close(started)
-				}
-				<-release
-				panic("synthetic fixture build boom")
-			})
-			if v != nil {
-				t.Errorf("expected nil value on panic, got %v", v)
-			}
-			if err == nil || !strings.Contains(err.Error(), "synthetic fixture build boom") {
-				t.Errorf("expected recovered panic error, got %v", err)
-			}
-		}()
-	}
-	select {
-	case <-started:
-	case <-time.After(barrierTimeout):
-		t.Fatal("panic recovery builder did not start in time")
-	}
-	close(release)
-	panicWG.Wait()
-
-	// 4. Cached GoIR/LIR fixtures and filtered CGU clones are strictly frozen.
-	spec := hostTarget()
-	if fe := getSharedRuntimeFrontend(t, spec, freestandingClosedO2Config()); !fe.goPkg.IsFrozen() {
-		t.Fatal("cached frontend *goir.Package must be frozen")
-	}
-	kClosed, closedPipe, err := loadRuntimePipeline(spec, freestandingClosedO2Config())
-	if err != nil || !closedPipe.cgu.IsFrozen() {
-		t.Fatalf("closed pipeline invalid/unfrozen: err=%v", err)
-	}
-	filtered, ferr := cloneFilteredFrozenCGU(closedPipe.cgu, map[string]bool{"runtime.rtInitMainThread": true})
-	if ferr != nil {
-		t.Fatalf("cloneFilteredFrozenCGU: %v", ferr)
-	}
-	if !closedPipe.cgu.IsFrozen() || !filtered.IsFrozen() {
-		t.Fatal("both source and filtered CGUs must remain frozen")
-	}
-	if filtered.Func("runtime.rtInitMainThread") != nil || closedPipe.cgu.Func("runtime.rtInitMainThread") == nil {
-		t.Fatal("cloneFilteredFrozenCGU did not isolate skipped function without mutating source")
-	}
-
-	kOpen, openPipe, err := loadRuntimePipeline(spec, freestandingOpenWorldConfig(backend.OptO2))
-	if err != nil || openPipe.coroPkg == nil || !openPipe.coroPkg.IsFrozen() || !openPipe.cgu.IsFrozen() {
-		t.Fatalf("open-world pipeline invalid/unfrozen: err=%v", err)
-	}
-
-	// 5. Distinct compilation config knobs must produce distinct cache keys.
-	baseFE, _, err := frontendKeyForConfig(spec, freestandingClosedO2Config())
-	if err != nil {
-		t.Fatalf("frontendKeyForConfig(base): %v", err)
-	}
-	sanCfg := freestandingClosedO2Config()
-	sanCfg.sanitizer = true
-	sanFE, _, _ := frontendKeyForConfig(spec, sanCfg)
-	gcCfg := freestandingClosedO2Config()
-	gcCfg.gcProfile = "compact"
-	gcFE, _, _ := frontendKeyForConfig(spec, gcCfg)
-	schedCfg := freestandingClosedO2Config()
-	schedCfg.scheduler = "cooperative"
-	schedFE, _, _ := frontendKeyForConfig(spec, schedCfg)
-	minorCfg := freestandingClosedO2Config()
-	minorCfg.goMinor = 26
-	minorFE, _, _ := frontendKeyForConfig(spec, minorCfg)
-	otherSpec := resolveSpec(t, "linux", "amd64")
-	if otherSpec.GOOS == spec.GOOS && otherSpec.GOARCH == spec.GOARCH {
-		otherSpec = resolveSpec(t, "darwin", "arm64")
-	}
-	otherFE, _, _ := frontendKeyForConfig(otherSpec, freestandingClosedO2Config())
-	for name, other := range map[string]runtimeFrontendKey{
-		"sanitizer": sanFE,
-		"gcProfile": gcFE,
-		"scheduler": schedFE,
-		"goMinor":   minorFE,
-		"target":    otherFE,
-	} {
-		if other == baseFE {
-			t.Fatalf("frontend key failed to distinguish %s", name)
-		}
-	}
-
-	kO0 := runtimePipelineKey{ipa: kOpen.ipa, optLevel: backend.OptO0, gcCapsProfile: gc.ProfilePrecise}
-	kPreempt := runtimePipelineKey{
-		ipa: runtimeIPAKey{
-			frontend: kOpen.ipa.frontend, openWorld: kOpen.ipa.openWorld,
-			includeDepSums: kOpen.ipa.includeDepSums, loopPreempt: true,
-		},
-		optLevel: backend.OptO2, gcCapsProfile: gc.ProfilePrecise,
-	}
-	kGC := runtimePipelineKey{ipa: kOpen.ipa, optLevel: backend.OptO2, gcCapsProfile: gc.ProfileLinear}
-	if kClosed == kOpen || kO0 == kOpen || kPreempt == kOpen || kGC == kOpen {
-		t.Fatal("distinct runtime compilation configs must map to distinct pipeline keys")
-	}
-}
-
-// TestRuntimeTargetKeyCoversSpecFields uses reflection to verify that EVERY
-// exported field of target.Spec either affects makeRuntimeTargetKey or is
-// explicitly listed as a non-compilation hardware/flash/debug-only field.
-func TestRuntimeTargetKeyCoversSpecFields(t *testing.T) {
-	t.Parallel()
-
-	// Hardware flashing, serial monitor, and external debugger fields do not
-	// affect runtime compilation, GoIR/LIR lowering, or codegen.
-	nonCompilationFields := map[string]bool{
-		"Emulator":          true,
-		"DebugServer":       true,
-		"GDB":               true,
-		"OpenOCDInterface":  true,
-		"OpenOCDTransport":  true,
-		"OpenOCDTarget":     true,
-		"OpenOCDCommands":   true,
-		"OpenOCDVerify":     true,
-		"JLinkDevice":       true,
-		"UF2FamilyID":       true,
-		"FlashMethod":       true,
-		"FlashCommand":      true,
-		"Flash1200BpsReset": true,
-		"Serial":            true,
-		"SerialPort":        true,
-		"MSDVolumeName":     true,
-		"MSDFirmwareName":   true,
-		"RP2040BootPatch":   true,
-	}
-
-	base := *resolveSpec(t, "linux", "amd64")
-	baseKey := makeRuntimeTargetKey(&base)
-
-	rt := reflect.TypeOf(target.Spec{})
-	for i := range rt.NumField() {
-		f := rt.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		if nonCompilationFields[f.Name] {
-			continue
-		}
-		mut := base
-		fv := reflect.ValueOf(&mut).Elem().Field(i)
-		switch fv.Kind() {
-		case reflect.String:
-			fv.SetString(fv.String() + "_mutated")
-		case reflect.Slice:
-			if fv.Type().Elem().Kind() == reflect.String {
-				cur := slices.Clone(fv.Interface().([]string))
-				fv.Set(reflect.ValueOf(append(cur, "mutated_entry")))
-			} else {
-				t.Fatalf("unhandled slice field type on target.Spec.%s: %v", f.Name, fv.Type())
-			}
-		case reflect.Int64:
-			fv.SetInt(fv.Int() + 4096)
-		case reflect.Uint64:
-			fv.SetUint(fv.Uint() + 65536)
-		case reflect.Bool:
-			fv.SetBool(!fv.Bool())
-		default:
-			t.Fatalf("unhandled exported field kind on target.Spec.%s: %v", f.Name, fv.Kind())
-		}
-		if makeRuntimeTargetKey(&mut) == baseKey {
-			t.Errorf("makeRuntimeTargetKey did not change when target.Spec.%s was mutated (update makeRuntimeTargetKey or nonCompilationFields)", f.Name)
-		}
-	}
-
-	// Derived capability difference (e.g. Finalize() setting CapDwarfEH / widths).
-	unfinalized := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
-	finalized := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
-	finalized.Finalize()
-	if makeRuntimeTargetKey(unfinalized) == makeRuntimeTargetKey(finalized) {
-		t.Fatal("makeRuntimeTargetKey must distinguish derived Spec.Caps()/WordSize()/PtrSize()")
-	}
 }

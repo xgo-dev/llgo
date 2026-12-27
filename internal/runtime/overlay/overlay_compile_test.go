@@ -6,7 +6,6 @@ import (
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
-	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -23,7 +22,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
 )
 
@@ -366,40 +364,23 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 	for _, tc := range targets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
+			goroot := runtime.GOROOT()
+			if goroot == "" {
+				t.Skip("runtime.GOROOT() is empty")
+			}
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			cfg := fullClosedO2Config()
-
-			var (
-				goTC     *toolchain.GoToolchain
-				goVer    string
-				ov       map[string][]byte
-				imp      mapImporter
-				sharedFE *runtimeFrontendArtifact
-				err      error
-			)
-			if isSharedFullRuntimeTarget(spec) {
-				sharedFE = getSharedRuntimeFrontend(t, spec, cfg)
-				goTC, goVer, ov = sharedFE.goTC, sharedFE.goVersion, sharedFE.overlayMap
-				imp = mapImporter(maps.Clone(sharedFE.checkedDeps))
-			} else {
-				goroot := runtime.GOROOT()
-				if goroot == "" {
-					t.Skip("runtime.GOROOT() is empty")
-				}
-				goTC, err = loadSharedGoToolchain(goroot)
-				if err != nil {
-					t.Fatalf("ResolveGo: %v", err)
-				}
-				goVer = fmt.Sprintf("go1.%d", goTC.Minor)
-				ov, err = overlay.BuildOverlayMap(overlay.Config{
-					Target: spec, GOROOT: goroot, GoMinor: goTC.Minor, Freestanding: false,
-				})
-				if err != nil {
-					t.Fatalf("BuildOverlayMap: %v", err)
-				}
-				imp = make(mapImporter, 16)
+			goTC, err := loadSharedGoToolchain(goroot)
+			if err != nil {
+				t.Fatalf("ResolveGo: %v", err)
 			}
-
+			goVer := fmt.Sprintf("go1.%d", goTC.Minor)
+			ov, err := overlay.BuildOverlayMap(overlay.Config{
+				Target: spec, GOROOT: goroot, GoMinor: goTC.Minor, Freestanding: false,
+			})
+			if err != nil {
+				t.Fatalf("BuildOverlayMap: %v", err)
+			}
 			g, err := (&packages.Config{
 				Target: spec, GoToolchain: goTC, Overlay: ov,
 			}).LoadGraph("runtime", "plugin", "runtime/cgo")
@@ -407,6 +388,12 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				t.Fatalf("LoadGraph: %v", err)
 			}
 
+			// Type-check runtime, plugin, and runtime/cgo locally so checkedDeps
+			// and overlayMap are never pinned on sharedFrontendCache. On shared
+			// full-runtime targets, omit gotypes.Info for runtime and reuse the
+			// cached frozen GoIR frontend in getSharedRuntimeIR below.
+			useSharedRT := isSharedFullRuntimeTarget(spec)
+			imp := make(mapImporter, len(g.Nodes))
 			var (
 				rtFset                 *token.FileSet
 				rtFiles                []*ast.File
@@ -416,17 +403,6 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				sawRT, sawPlug, sawCgo bool
 			)
 			for _, node := range g.TopologicalOrder() {
-				if imp[node.PkgPath] != nil {
-					switch node.PkgPath {
-					case "runtime":
-						sawRT = true
-					case "plugin":
-						sawPlug = true
-					case "runtime/cgo":
-						sawCgo = true
-					}
-					continue
-				}
 				fset := token.NewFileSet()
 				astFiles := make([]*ast.File, 0, len(node.GoFiles))
 				fileDirs := make([]*directive.FileDirectives, 0, len(node.GoFiles))
@@ -456,7 +432,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 					fileDirs = append(fileDirs, fd)
 				}
 				var info *gotypes.Info
-				if node.PkgPath == "runtime" {
+				if node.PkgPath == "runtime" && !useSharedRT {
 					info = newFullTypesInfo()
 				}
 				tpkg, cerr := (&types.Config{
@@ -468,7 +444,9 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				imp[node.PkgPath] = tpkg.GoPackage()
 				switch node.PkgPath {
 				case "runtime":
-					rtFset, rtFiles, rtDirs, rtInfo, rtPkg = fset, astFiles, fileDirs, info, tpkg
+					if !useSharedRT {
+						rtFset, rtFiles, rtDirs, rtInfo, rtPkg = fset, astFiles, fileDirs, info, tpkg
+					}
 					sawRT = true
 				case "plugin":
 					sawPlug = true
@@ -481,7 +459,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 			}
 
 			var art *runtimeIRArtifact
-			if sharedFE != nil {
+			if useSharedRT {
 				art = getSharedRuntimeIR(t, spec, cfg, backend.OptO2)
 			} else {
 				goPkg, berr := goir.BuildPackage(goir.BuildConfig{
