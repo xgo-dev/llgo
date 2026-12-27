@@ -338,6 +338,9 @@ func (d *Driver) buildWithGraph(
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
 	}
+	if err := build.ValidateDebugArtifactConfig(prepared.spec, cfg.Mode, cfg.DebugArtifact, prepared.ldSpec, false); err != nil {
+		return nil, metrics, err
+	}
 	effDbg := effectiveBuildDebugInfo(prepared.spec, cfg, prepared.ldSpec, false)
 
 	gcProf, gcName, err := parseGCProfile(cfg.GCProfile, prepared.spec)
@@ -537,31 +540,34 @@ func (d *Driver) buildWithGraph(
 	}
 
 	linkCfg := linker.Config{
-		Target:        prepared.spec,
-		Tools:         nativeTC,
-		Output:        outPath,
-		WorkDir:       cfg.Dir,
-		BuildMode:     toLinkerBuildMode(cfg.Mode),
-		CRTMode:       linkerCRT,
-		WindowsCRT:    linkerWinCRT,
-		HasCInterop:   hasCInterop,
-		LTOMode:       toLinkerLTOMode(cfg.LTO),
-		LTOCacheDir:   ltoCacheDir,
-		Inputs:        inputs,
-		Frameworks:    cgoFrameworks,
-		LibDirs:       cgoLibDirs,
-		Libs:          cgoLibs,
-		LinkerScript:  prepared.spec.LinkerScript,
-		Strip:         prepared.ldSpec.Strip,
-		StripDebug:    !effDbg && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
-		PreserveDebug: effDbg && prepared.ldSpec.Strip,
-		FastLink:      cfg.OptLevel == build.OptO0,
-		Race:          cfg.Race,
-		ASan:          cfg.ASan,
-		ExtraFlags:    extraLinkFlags,
-		ExtLD:         prepared.ldSpec.ExtLD,
-		ExtLDFlags:    prepared.ldSpec.ExtLDFlags,
-		NoDefaultLibs: noDefaultLibs,
+		Target:           prepared.spec,
+		Tools:            nativeTC,
+		Output:           outPath,
+		WorkDir:          cfg.Dir,
+		BuildMode:        toLinkerBuildMode(cfg.Mode),
+		CRTMode:          linkerCRT,
+		WindowsCRT:       linkerWinCRT,
+		HasCInterop:      hasCInterop,
+		LTOMode:          toLinkerLTOMode(cfg.LTO),
+		LTOCacheDir:      ltoCacheDir,
+		Inputs:           inputs,
+		Frameworks:       cgoFrameworks,
+		LibDirs:          cgoLibDirs,
+		Libs:             cgoLibs,
+		LinkerScript:     prepared.spec.LinkerScript,
+		Strip:            prepared.ldSpec.Strip,
+		StripDebug:       !effDbg && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		PreserveDebug:    effDbg && prepared.ldSpec.Strip,
+		CompressDWARF:    effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
+		FastLink:         cfg.OptLevel == build.OptO0,
+		Race:             cfg.Race,
+		ASan:             cfg.ASan,
+		MSan:             cfg.MSan,
+		PthreadStackSize: cfg.PthreadStackSize,
+		ExtraFlags:       extraLinkFlags,
+		ExtLD:            prepared.ldSpec.ExtLD,
+		ExtLDFlags:       prepared.ldSpec.ExtLDFlags,
+		NoDefaultLibs:    noDefaultLibs,
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
 	if err != nil {
@@ -660,6 +666,9 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
+		return nil, metrics, err
+	}
+	if err := build.ValidateDebugArtifactConfig(prepared.spec, cfg.Mode, cfg.DebugArtifact, prepared.ldSpec, true); err != nil {
 		return nil, metrics, err
 	}
 

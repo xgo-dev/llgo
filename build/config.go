@@ -2,6 +2,7 @@ package build
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -87,4 +88,42 @@ func ParseWindowsCRT(s string) (string, error) {
 	default:
 		return "", fmt.Errorf("build: unsupported Windows CRT %q (expected auto|static|/MT|dynamic|/MD)", s)
 	}
+}
+
+// ParseByteSize parses a non-negative byte size with an optional binary unit
+// suffix (B, K, KB, KiB, M, MB, MiB, G, GB, GiB). Zero means platform default.
+func ParseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("build: empty byte size")
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("build: invalid byte size %q", raw)
+	}
+	n, err := strconv.ParseUint(s[:i], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("build: invalid byte size %q: %w", raw, err)
+	}
+	unit := strings.ToUpper(strings.TrimSpace(s[i:]))
+	var mul uint64
+	switch unit {
+	case "", "B":
+		mul = 1
+	case "K", "KB", "KIB":
+		mul = 1 << 10
+	case "M", "MB", "MIB":
+		mul = 1 << 20
+	case "G", "GB", "GIB":
+		mul = 1 << 30
+	default:
+		return 0, fmt.Errorf("build: invalid byte size unit %q", strings.TrimSpace(s[i:]))
+	}
+	if n > uint64(^uint64(0)>>1)/mul {
+		return 0, fmt.Errorf("build: byte size %q overflows int64", raw)
+	}
+	return int64(n * mul), nil
 }

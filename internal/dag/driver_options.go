@@ -68,6 +68,15 @@ func validateBuildConfig(cfg build.Config) error {
 	if cfg.ASan && cfg.Race {
 		return errors.New("dag: -asan and -race cannot be enabled together")
 	}
+	if cfg.MSan && (cfg.ASan || cfg.Race) {
+		return errors.New("dag: -msan cannot be enabled together with -asan or -race")
+	}
+	if cfg.PthreadStackSize < 0 {
+		return fmt.Errorf("dag: -pthread-stack-size must be >= 0 (got %d)", cfg.PthreadStackSize)
+	}
+	if !cfg.DebugArtifact.Valid() {
+		return fmt.Errorf("dag: invalid debug artifact mode %d", uint8(cfg.DebugArtifact))
+	}
 	if cfg.Cover {
 		return errors.New("dag: -cover coverage instrumentation is not yet supported")
 	}
@@ -218,7 +227,7 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, userOverlay)
+	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, userOverlay)
 	if err != nil {
 		return nil, err
 	}

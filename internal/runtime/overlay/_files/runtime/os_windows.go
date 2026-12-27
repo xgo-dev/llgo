@@ -385,7 +385,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 		return false
 	}
 	savedErr := winGetLastError()
-	h := winCreateThread(nil, winWorkerStackSize, fn, arg, winStackSizeParamIsAReservation, nil)
+	h := winCreateThread(nil, rtEffectiveWorkerStackSize(winWorkerStackSize), fn, arg, winStackSizeParamIsAReservation, nil)
 	if h == 0 {
 		winSetLastError(savedErr)
 		return false

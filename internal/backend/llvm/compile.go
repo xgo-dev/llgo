@@ -62,6 +62,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if opts.ASan {
 		args = append(args, "-fsanitize=address")
 	}
+	if opts.MSan {
+		args = append(args, "-fsanitize=memory")
+	}
 
 	switch pgo := strings.TrimSpace(opts.LLVMPGO); pgo {
 	case "", "off":
@@ -100,7 +103,7 @@ func (b *Backend) canUseDirectCC1(opts backend.Options) bool {
 	if runtime.GOOS == "windows" || b.clangPath == "" || len(b.extraArgs) > 0 {
 		return false
 	}
-	if opts.Race || opts.ASan {
+	if opts.Race || opts.ASan || opts.MSan {
 		return false
 	}
 	if pgo := strings.TrimSpace(opts.LLVMPGO); pgo != "" && pgo != "off" {

@@ -64,7 +64,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if linuxPthreadAttrInit(&attr) != 0 {
 		return false
 	}
-	if linuxPthreadAttrSetStackSize(&attr, linuxWorkerStackSize) != 0 {
+	if linuxPthreadAttrSetStackSize(&attr, rtEffectiveWorkerStackSize(linuxWorkerStackSize)) != 0 {
 		_ = linuxPthreadAttrDestroy(&attr)
 		return false
 	}

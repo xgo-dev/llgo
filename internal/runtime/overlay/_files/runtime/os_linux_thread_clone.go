@@ -143,7 +143,7 @@ func linuxPthreadStart(fn, arg unsafe.Pointer) bool {
 	if linuxWeakPthreadAttrInit(&attr) != 0 {
 		return false
 	}
-	if linuxWeakPthreadAttrSetStackSize(&attr, linuxWorkerStackSize) != 0 {
+	if linuxWeakPthreadAttrSetStackSize(&attr, rtEffectiveWorkerStackSize(linuxWorkerStackSize)) != 0 {
 		_ = linuxWeakPthreadAttrDestroy(&attr)
 		return false
 	}
@@ -174,13 +174,14 @@ func linuxPthreadStart(fn, arg unsafe.Pointer) bool {
 
 //go:nosplit
 func linuxCloneStart(fn, arg unsafe.Pointer) bool {
-	stack := osAllocPages(linuxWorkerStackSize)
+	stackSz := rtEffectiveWorkerStackSize(linuxWorkerStackSize)
+	stack := osAllocPages(stackSz)
 	if stack == nil {
 		return false
 	}
 	tlsRaw := osAllocPages(linuxWorkerTLSSize)
 	if tlsRaw == nil {
-		osFreePages(stack, linuxWorkerStackSize)
+		osFreePages(stack, stackSz)
 		return false
 	}
 	// Place the thread pointer at the midpoint of the 8 KiB zeroed TLS block so
@@ -191,14 +192,14 @@ func linuxCloneStart(fn, arg unsafe.Pointer) bool {
 	*(*uintptr)(unsafe.Pointer(tp)) = tp
 
 	// Write [fn @0, arg @8] onto the 16-byte aligned top of the new child stack.
-	stackTop := uintptr(stack) + linuxWorkerStackSize - 16
+	stackTop := uintptr(stack) + stackSz - 16
 	*(*uintptr)(unsafe.Pointer(stackTop)) = uintptr(fn)
 	*(*uintptr)(unsafe.Pointer(stackTop + 8)) = uintptr(arg)
 
 	r := linuxCloneThread(linuxCloneFlags, stackTop, tp)
 	if linuxSyscallErr(r) {
 		osFreePages(tlsRaw, linuxWorkerTLSSize)
-		osFreePages(stack, linuxWorkerStackSize)
+		osFreePages(stack, stackSz)
 		return false
 	}
 	return true

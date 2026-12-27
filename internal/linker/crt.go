@@ -270,7 +270,7 @@ func isLinuxDirectLD(cfg Config) bool {
 	}
 	return cfg.Tools.Clang == "" &&
 		(isLLDLinker(effLinker) || isMoldLinker(effLinker)) &&
-		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+		!cfg.Race && !cfg.ASan && !cfg.MSan && cfg.PGOProfile == ""
 }
 
 func forEachFlagToken(flags []string, fn func(tok string) bool) bool {
