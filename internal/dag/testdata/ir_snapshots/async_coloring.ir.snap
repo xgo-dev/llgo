@@ -1,0 +1,2883 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/dag -run TestIRShowcaseFullSnapshot -update-ir-snapshots
+
+define hidden i64 @"main.AsyncDirect"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v1 = getelementptr inbounds i8, ptr %arg2, i64 8
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp ne ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb1, label %bb2
+bb1:
+  %v5 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v6 = getelementptr inbounds i8, ptr %v5, i64 0
+  store ptr %v2, ptr %v6, align 8
+  %v7 = ptrtoint ptr @"main.AsyncDirect$resume" to i64
+  %v8 = getelementptr inbounds i8, ptr %v5, i64 8
+  store i64 %v7, ptr %v8, align 8
+  %v9 = getelementptr inbounds i8, ptr %v5, i64 16
+  store i32 1, ptr %v9, align 4
+  %v10 = getelementptr inbounds i8, ptr %v5, i64 20
+  store i32 524293, ptr %v10, align 4
+  store ptr %v5, ptr %v1, align 8
+  ret i64 undef
+bb2:
+  %v11 = add i64 %v0, 1
+  ret i64 %v11
+}
+
+define internal i32 @"main.AsyncDirect$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureDirect"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = call i64 @"main.pureAdd"(i64 %arg0, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v1 = add i64 %v0, 1
+  ret i64 %v1
+}
+
+define hidden i64 @"main.AsyncFuncVal"(ptr %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb3, label %bb4
+bb1:
+  %v2 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 0
+  store ptr %v4, ptr %v3, align 8
+  %v5 = ptrtoint ptr @"main.AsyncFuncVal$resume" to i64
+  %v6 = getelementptr inbounds i8, ptr %v2, i64 8
+  store i64 %v5, ptr %v6, align 8
+  %v7 = getelementptr inbounds i8, ptr %v2, i64 16
+  store i32 1, ptr %v7, align 4
+  %v8 = getelementptr inbounds i8, ptr %v2, i64 20
+  store i32 524293, ptr %v8, align 4
+  store ptr %v2, ptr %v9, align 8
+  ret i64 undef
+bb2:
+  %v10 = add i64 %v11, 1
+  ret i64 %v10
+bb3:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb4:
+  %v12 = getelementptr i8, ptr %arg3, i64 32
+  store ptr %arg0, ptr %v12, align 8
+  %v13 = load ptr, ptr %arg0, align 8
+  %v11 = call i64 (ptr, i64, ptr) %v13(ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v9 = getelementptr inbounds i8, ptr %arg3, i64 8
+  %v4 = load ptr, ptr %v9, align 8
+  %v14 = icmp ne ptr %v4, null
+  %v15 = call i1 @"llvm.expect.i1"(i1 %v14, i1 false)
+  br i1 %v15, label %bb1, label %bb2
+}
+
+define internal i32 @"main.AsyncFuncVal$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureFuncVal"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb2:
+  %v2 = getelementptr i8, ptr %arg2, i64 32
+  store ptr %arg0, ptr %v2, align 8
+  %v3 = load ptr, ptr %arg0, align 8
+  %v4 = call i64 (i64, i64, ptr) %v3(i64 %arg1, i64 2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v5 = add i64 %v4, 1
+  ret i64 %v5
+}
+
+define hidden i64 @"main.AsyncClosure"(ptr readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = add i64 %arg1, 3
+  %v1 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %arg0, i64 %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v2 = getelementptr inbounds i8, ptr %arg2, i64 8
+  %v3 = load ptr, ptr %v2, align 8
+  %v4 = icmp ne ptr %v3, null
+  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
+  br i1 %v5, label %bb1, label %bb2
+bb1:
+  %v6 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v7 = getelementptr inbounds i8, ptr %v6, i64 0
+  store ptr %v3, ptr %v7, align 8
+  %v8 = ptrtoint ptr @"main.AsyncClosure$resume" to i64
+  %v9 = getelementptr inbounds i8, ptr %v6, i64 8
+  store i64 %v8, ptr %v9, align 8
+  %v10 = getelementptr inbounds i8, ptr %v6, i64 16
+  store i32 1, ptr %v10, align 4
+  %v11 = getelementptr inbounds i8, ptr %v6, i64 20
+  store i32 524293, ptr %v11, align 4
+  store ptr %v6, ptr %v2, align 8
+  ret i64 undef
+bb2:
+  %v12 = add i64 %v1, 1
+  ret i64 %v12
+}
+
+define internal i32 @"main.AsyncClosure$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureClosure"(i64 %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 %arg0, ptr %v0, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
+  store i64 %arg1, ptr %v1, align 8
+  %v2 = load i64, ptr %v0, align 8
+  %v3 = load i64, ptr %v1, align 8
+  %v4 = add i64 %v3, 3
+  %v5 = call i64 @"main.pureAdd"(i64 %v2, i64 %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v6 = add i64 %v5, 1
+  ret i64 %v6
+}
+
+define hidden i64 @"main.AsyncMethodVal"(ptr %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp ne ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb1, label %bb2
+bb1:
+  %v5 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v6 = getelementptr inbounds i8, ptr %v5, i64 0
+  store ptr %v2, ptr %v6, align 8
+  %v7 = ptrtoint ptr @"main.AsyncMethodVal$resume" to i64
+  %v8 = getelementptr inbounds i8, ptr %v5, i64 8
+  store i64 %v7, ptr %v8, align 8
+  %v9 = getelementptr inbounds i8, ptr %v5, i64 16
+  store i32 1, ptr %v9, align 4
+  %v10 = getelementptr inbounds i8, ptr %v5, i64 20
+  store i32 524293, ptr %v10, align 4
+  store ptr %v5, ptr %v1, align 8
+  ret i64 undef
+bb2:
+  %v11 = add i64 %v0, 1
+  ret i64 %v11
+}
+
+define internal i32 @"main.AsyncMethodVal$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureMethodVal"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v1 = add i64 %v0, 1
+  ret i64 %v1
+}
+
+define hidden i64 @"main.AsyncMethodExpr"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp ne ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb1, label %bb2
+bb1:
+  %v5 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v6 = getelementptr inbounds i8, ptr %v5, i64 0
+  store ptr %v2, ptr %v6, align 8
+  %v7 = ptrtoint ptr @"main.AsyncMethodExpr$resume" to i64
+  %v8 = getelementptr inbounds i8, ptr %v5, i64 8
+  store i64 %v7, ptr %v8, align 8
+  %v9 = getelementptr inbounds i8, ptr %v5, i64 16
+  store i32 1, ptr %v9, align 4
+  %v10 = getelementptr inbounds i8, ptr %v5, i64 20
+  store i32 524293, ptr %v10, align 4
+  store ptr %v5, ptr %v1, align 8
+  ret i64 undef
+bb2:
+  %v11 = add i64 %v0, 1
+  ret i64 %v11
+}
+
+define internal i32 @"main.AsyncMethodExpr$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureMethodExpr"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v1 = add i64 %v0, 1
+  ret i64 %v1
+}
+
+define hidden i64 @"main.AsyncIfaceDynamic"({ ptr, ptr } %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = extractvalue { ptr, ptr } %arg0, 0
+  %v1 = extractvalue { ptr, ptr } %arg0, 1
+  %v2 = icmp eq ptr %v0, null
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb3, label %bb4
+bb1:
+  %v4 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v5 = getelementptr inbounds i8, ptr %v4, i64 0
+  store ptr %v6, ptr %v5, align 8
+  %v7 = ptrtoint ptr @"main.AsyncIfaceDynamic$resume" to i64
+  %v8 = getelementptr inbounds i8, ptr %v4, i64 8
+  store i64 %v7, ptr %v8, align 8
+  %v9 = getelementptr inbounds i8, ptr %v4, i64 16
+  store i32 1, ptr %v9, align 4
+  %v10 = getelementptr inbounds i8, ptr %v4, i64 20
+  store i32 524293, ptr %v10, align 4
+  store ptr %v4, ptr %v11, align 8
+  ret i64 undef
+bb2:
+  %v12 = add i64 %v13, 1
+  ret i64 %v12
+bb3:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb4:
+  %v14 = getelementptr i8, ptr %v0, i64 24
+  %v15 = load ptr, ptr %v14, align 8
+  %v13 = call i64 (ptr, ptr, i64, ptr) %v15(ptr %v1, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = getelementptr inbounds i8, ptr %arg3, i64 8
+  %v6 = load ptr, ptr %v11, align 8
+  %v16 = icmp ne ptr %v6, null
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
+  br i1 %v17, label %bb1, label %bb2
+}
+
+define internal i32 @"main.AsyncIfaceDynamic$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v10 = icmp ne ptr %arg2, null
+  br i1 %v10, label %bb6, label %bb7
+bb6:
+  store i64 %v9, ptr %arg2, align 8
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define hidden i64 @"main.PureIfaceDynamic"({ ptr, ptr } %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = extractvalue { ptr, ptr } %arg0, 0
+  %v1 = extractvalue { ptr, ptr } %arg0, 1
+  %v2 = icmp eq ptr %v0, null
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb2:
+  %v4 = getelementptr i8, ptr %v0, i64 24
+  %v5 = load ptr, ptr %v4, align 8
+  %v6 = call i64 (ptr, i64, ptr) %v5(ptr %v1, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v7 = add i64 %v6, 1
+  ret i64 %v7
+}
+
+define i32 @async_callback_reentry(i32 %arg0) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [24 x i8], align 8
+  %v1 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
+  %v2 = call i32 @"runtime.cgocallbackEnter"(ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v3 = load ptr, ptr %v1, align 8
+  %v4 = invoke i32 @"async_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v1)
+          to label %bb1 unwind label %bb2
+bb1:
+  call void @"runtime.cgocallbackExit"(i32 %v2, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  ret i32 %v4
+bb2:
+  %v5 = landingpad { ptr, i32 }
+          cleanup
+  %v6 = extractvalue { ptr, i32 } %v5, 0
+  store ptr %v3, ptr %v1, align 8
+  %v7 = call ptr @"runtime.ehPayloadData"(ptr %v6, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v8 = getelementptr i8, ptr %v0, i64 16
+  store ptr %v7, ptr %v8, align 8
+  call void @"runtime.gcPush1"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  call void @"runtime.gcPop"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  call void @"runtime.cgocallbackUnwind"(i32 %v2, ptr %v7, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  resume { ptr, i32 } %v5
+}
+
+define internal i32 @"async_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = load ptr, ptr @"main.globalAsyncCh", align 8
+  %v1 = sext i32 %arg0 to i64
+  %v2 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %v0, i64 %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v3 = getelementptr inbounds i8, ptr %arg1, i64 8
+  %v4 = load ptr, ptr %v3, align 8
+  %v5 = icmp ne ptr %v4, null
+  %v6 = call i1 @"llvm.expect.i1"(i1 %v5, i1 false)
+  br i1 %v6, label %bb1, label %bb2
+bb1:
+  %v7 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v8 = getelementptr inbounds i8, ptr %v7, i64 0
+  store ptr %v4, ptr %v8, align 8
+  %v9 = ptrtoint ptr @"async_callback_reentry$resume" to i64
+  %v10 = getelementptr inbounds i8, ptr %v7, i64 8
+  store i64 %v9, ptr %v10, align 8
+  %v11 = getelementptr inbounds i8, ptr %v7, i64 16
+  store i32 1, ptr %v11, align 4
+  %v12 = getelementptr inbounds i8, ptr %v7, i64 20
+  store i32 262149, ptr %v12, align 4
+  store ptr %v7, ptr %v3, align 8
+  ret i32 undef
+bb2:
+  %v13 = add i64 %v2, 1
+  %v14 = trunc i64 %v13 to i32
+  ret i32 %v14
+}
+
+define internal i32 @"async_callback_reentry$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v7 = icmp ne i32 %v6, 0
+  br i1 %v7, label %bb3, label %bb4
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb2
+bb2:
+  %v9 = add i64 %v8, 1
+  %v10 = trunc i64 %v9 to i32
+  br label %bb5
+bb3:
+  ret i32 1
+bb4:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb5:
+  %v11 = icmp ne ptr %arg2, null
+  br i1 %v11, label %bb6, label %bb7
+bb6:
+  store i32 %v10, ptr %arg2, align 4
+  br label %bb7
+bb7:
+  ret i32 0
+}
+
+define i32 @pure_callback_reentry(i32 %arg0) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [24 x i8], align 8
+  %v1 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
+  %v2 = call i32 @"runtime.cgocallbackEnter"(ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v3 = load ptr, ptr %v1, align 8
+  %v4 = invoke i32 @"pure_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v1)
+          to label %bb1 unwind label %bb2
+bb1:
+  call void @"runtime.cgocallbackExit"(i32 %v2, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  ret i32 %v4
+bb2:
+  %v5 = landingpad { ptr, i32 }
+          cleanup
+  %v6 = extractvalue { ptr, i32 } %v5, 0
+  store ptr %v3, ptr %v1, align 8
+  %v7 = call ptr @"runtime.ehPayloadData"(ptr %v6, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v8 = getelementptr i8, ptr %v0, i64 16
+  store ptr %v7, ptr %v8, align 8
+  call void @"runtime.gcPush1"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  call void @"runtime.gcPop"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  call void @"runtime.cgocallbackUnwind"(i32 %v2, ptr %v7, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  resume { ptr, i32 } %v5
+}
+
+define internal i32 @"pure_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = sext i32 %arg0 to i64
+  %v1 = call i64 @"main.pureAdd"(i64 %v0, i64 7, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v2 = add i64 %v1, 1
+  %v3 = trunc i64 %v2 to i32
+  ret i32 %v3
+}
+
+; --- reflect.Value.Call / reflect.Value.MethodByName.Call / reflect.MakeFunc ---
+
+define hidden i64 @"main.AsyncReflectCall"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [40 x i8], align 8
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr @"main.asyncRecvRef$fval", 1
+  %v4 = extractvalue { ptr, ptr } %v3, 0
+  %v5 = icmp eq ptr %v4, null
+  br i1 %v5, label %bb2, label %bb1
+bb1:
+  %v6 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v3, ptr swiftself nonnull dereferenceable(64) %arg2)
+  br label %bb3
+bb2:
+  br label %bb3
+bb3:
+  %v7 = phi { ptr, ptr, i64 } [ %v6, %bb1 ], [ zeroinitializer, %bb2 ]
+  %v8 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v8, align 8
+  %v9 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v9, align 8
+  %v10 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v10, align 8
+  call void @"runtime.gcPush3"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v11 = getelementptr i8, ptr %v1, i64 16
+  store ptr %arg0, ptr %v11, align 8
+  %v12 = extractvalue { ptr, ptr, i64 } %v7, 0
+  %v13 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v12, ptr %v13, align 8
+  %v14 = extractvalue { ptr, ptr, i64 } %v7, 1
+  %v15 = getelementptr i8, ptr %v1, i64 32
+  store ptr %v14, ptr %v15, align 8
+  %v16 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v17 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v16, 0
+  %v18 = insertvalue { ptr, i64, i64 } %v17, i64 2, 1
+  %v19 = insertvalue { ptr, i64, i64 } %v18, i64 2, 2
+  %v20 = extractvalue { ptr, i64, i64 } %v19, 0
+  %v21 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.chan.<hash>", 0
+  %v22 = insertvalue { ptr, ptr } %v21, ptr %arg0, 1
+  %v23 = extractvalue { ptr, ptr } %v22, 0
+  %v24 = icmp eq ptr %v23, null
+  br i1 %v24, label %bb5, label %bb4
+bb4:
+  %v25 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v22, ptr swiftself nonnull dereferenceable(64) %arg2)
+  br label %bb6
+bb5:
+  br label %bb6
+bb6:
+  %v26 = phi { ptr, ptr, i64 } [ %v25, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v27 = getelementptr inbounds [24 x i8], ptr %v20, i64 0
+  %v28 = load i32, ptr @"runtime.gcPhase", align 4
+  %v29 = icmp eq i32 %v28, 1
+  %v30 = call i1 @"llvm.expect.i1"(i1 %v29, i1 false)
+  br i1 %v30, label %bb30, label %bb31
+bb7:
+  %v31 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v32, ptr swiftself nonnull dereferenceable(64) %arg2)
+  br label %bb9
+bb8:
+  br label %bb9
+bb9:
+  %v33 = phi { ptr, ptr, i64 } [ %v31, %bb7 ], [ zeroinitializer, %bb8 ]
+  %v34 = getelementptr inbounds [24 x i8], ptr %v20, i64 1
+  %v35 = load i32, ptr @"runtime.gcPhase", align 4
+  %v36 = icmp eq i32 %v35, 1
+  %v37 = call i1 @"llvm.expect.i1"(i1 %v36, i1 false)
+  br i1 %v37, label %bb33, label %bb34
+bb10:
+  %v38 = extractvalue { ptr, ptr, i64 } %v7, 2
+  %v39 = icmp eq i64 %v38, 0
+  br i1 %v39, label %bb12, label %bb11
+bb11:
+  %v40 = and i64 %v38, 96
+  %v41 = icmp ne i64 %v40, 0
+  br label %bb13
+bb12:
+  br label %bb13
+bb13:
+  %v42 = phi i1 [ %v41, %bb11 ], [ true, %bb12 ]
+  br i1 %v42, label %bb14, label %bb48
+bb14:
+  %v43 = icmp eq i64 %v38, 0
+  %v44 = call i1 @"llvm.expect.i1"(i1 %v43, i1 false)
+  br i1 %v44, label %bb26, label %bb15
+bb15:
+  %v45 = and i64 %v38, 96
+  %v46 = icmp ne i64 %v45, 0
+  %v47 = call i1 @"llvm.expect.i1"(i1 %v46, i1 false)
+  br i1 %v47, label %bb25, label %bb49
+bb16:
+  br label %bb17
+bb17:
+  %v48 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v49 = insertvalue { ptr, i64 } %v48, i64 4, 1
+  %v50 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v7, { ptr, i64 } %v49, { ptr, i64, i64 } %v19, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v51 = getelementptr inbounds i8, ptr %arg2, i64 8
+  %v52 = load ptr, ptr %v51, align 8
+  %v53 = icmp ne ptr %v52, null
+  %v54 = call i1 @"llvm.expect.i1"(i1 %v53, i1 false)
+  br i1 %v54, label %bb28, label %bb29
+bb18:
+  %v55 = icmp eq ptr %v56, null
+  %v57 = call i1 @"llvm.expect.i1"(i1 %v55, i1 false)
+  br i1 %v57, label %bb38, label %bb39
+bb19:
+  %v58 = icmp eq ptr %v56, null
+  %v59 = call i1 @"llvm.expect.i1"(i1 %v58, i1 false)
+  br i1 %v59, label %bb40, label %bb41
+bb20:
+  %v60 = icmp eq ptr %v56, null
+  %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
+  br i1 %v61, label %bb42, label %bb43
+bb21:
+  %v62 = icmp eq ptr %v56, null
+  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
+  br i1 %v63, label %bb44, label %bb45
+bb22:
+  %v64 = icmp eq ptr %v56, null
+  %v65 = call i1 @"llvm.expect.i1"(i1 %v64, i1 false)
+  br i1 %v65, label %bb46, label %bb47
+bb23:
+  %v66 = phi i64 [ %v67, %bb39 ], [ %v68, %bb41 ], [ %v69, %bb43 ], [ %v70, %bb45 ], [ %v71, %bb47 ]
+  %v72 = add i64 %v66, 1
+  ret i64 %v72
+bb24:
+  %v73 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v74 = insertvalue { ptr, i64 } %v73, i64 17, 1
+  %v75 = extractvalue { ptr, ptr, i64 } %v76, 2
+  %v77 = and i64 %v75, 31
+  %v78 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v79 = getelementptr inbounds i8, ptr %v78, i64 0
+  %v80 = extractvalue { ptr, i64 } %v74, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v79, ptr %v80, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v74, ptr %v79, align 8
+  %v81 = getelementptr inbounds i8, ptr %v78, i64 16
+  store i64 %v77, ptr %v81, align 8
+  %v82 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v83 = insertvalue { ptr, ptr } %v82, ptr %v78, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v83, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb25:
+  %v84 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v85 = insertvalue { ptr, i64 } %v84, i64 9, 1
+  %v86 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v86, align 8
+  %v87 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v87, align 8
+  %v88 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v88, align 8
+  %v89 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v90 = extractvalue { ptr, i64 } %v85, 0
+  %v91 = extractvalue { ptr, i64 } %v85, 1
+  %v92 = extractvalue { ptr, i64 } %v89, 0
+  %v93 = extractvalue { ptr, i64 } %v89, 1
+  %v94 = extractvalue { ptr, i64 } %v89, 0
+  %v95 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v94, ptr %v95, align 8
+  %v96 = call ptr @"runtime.concatstrings"(ptr %v90, i64 %v91, ptr %v92, i64 %v93, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v97 = add i64 %v91, %v93
+  %v98 = insertvalue { ptr, i64 } zeroinitializer, ptr %v96, 0
+  %v99 = insertvalue { ptr, i64 } %v98, i64 %v97, 1
+  %v100 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v101 = insertvalue { ptr, i64 } %v100, i64 44, 1
+  %v102 = extractvalue { ptr, i64 } %v99, 0
+  %v103 = extractvalue { ptr, i64 } %v99, 1
+  %v104 = extractvalue { ptr, i64 } %v101, 0
+  %v105 = extractvalue { ptr, i64 } %v101, 1
+  %v106 = extractvalue { ptr, i64 } %v99, 0
+  %v107 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v106, ptr %v107, align 8
+  %v108 = call ptr @"runtime.concatstrings"(ptr %v102, i64 %v103, ptr %v104, i64 %v105, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v109 = add i64 %v103, %v105
+  %v110 = insertvalue { ptr, i64 } zeroinitializer, ptr %v108, 0
+  %v111 = insertvalue { ptr, i64 } %v110, i64 %v109, 1
+  store { ptr, i64 } %v111, ptr %v0, align 8
+  %v112 = extractvalue { ptr, i64 } %v111, 0
+  %v113 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v112, ptr %v113, align 8
+  %v114 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v115 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v116 = insertvalue { ptr, ptr } %v115, ptr %v114, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v116, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb26:
+  %v117 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v117, align 8
+  %v118 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v118, align 8
+  %v119 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v119, align 8
+  %v120 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v121 = extractvalue { ptr, i64 } %v120, 0
+  %v122 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v121, ptr %v122, align 8
+  %v123 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v124 = getelementptr inbounds i8, ptr %v123, i64 0
+  %v125 = extractvalue { ptr, i64 } %v120, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v124, ptr %v125, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v120, ptr %v124, align 8
+  %v126 = getelementptr inbounds i8, ptr %v123, i64 16
+  store i64 0, ptr %v126, align 8
+  %v127 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v128 = insertvalue { ptr, ptr } %v127, ptr %v123, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v128, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb27:
+  %v129 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v129, align 8
+  %v130 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v130, align 8
+  %v131 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v131, align 8
+  %v132 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v133 = and i64 %v134, 31
+  %v135 = extractvalue { ptr, i64 } %v132, 0
+  %v136 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v135, ptr %v136, align 8
+  %v137 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v138 = getelementptr inbounds i8, ptr %v137, i64 0
+  %v139 = extractvalue { ptr, i64 } %v132, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v138, ptr %v139, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v132, ptr %v138, align 8
+  %v140 = getelementptr inbounds i8, ptr %v137, i64 16
+  store i64 %v133, ptr %v140, align 8
+  %v141 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v142 = insertvalue { ptr, ptr } %v141, ptr %v137, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v142, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb28:
+  %v143 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v144 = getelementptr inbounds i8, ptr %v143, i64 0
+  store ptr %v52, ptr %v144, align 8
+  %v145 = ptrtoint ptr @"main.AsyncReflectCall$resume" to i64
+  %v146 = getelementptr inbounds i8, ptr %v143, i64 8
+  store i64 %v145, ptr %v146, align 8
+  %v147 = getelementptr inbounds i8, ptr %v143, i64 16
+  store i32 1, ptr %v147, align 4
+  %v148 = getelementptr inbounds i8, ptr %v143, i64 20
+  store i32 524293, ptr %v148, align 4
+  store ptr %v143, ptr %v51, align 8
+  ret i64 undef
+bb29:
+  %v149 = extractvalue { ptr, i64, i64 } %v50, 1
+  %v150 = icmp uge i64 0, %v149
+  %v151 = call i1 @"llvm.expect.i1"(i1 %v150, i1 false)
+  br i1 %v151, label %bb36, label %bb37
+bb30:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v27, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store { ptr, ptr, i64 } %v26, ptr %v27, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v27, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb32
+bb31:
+  store { ptr, ptr, i64 } %v26, ptr %v27, align 8
+  br label %bb32
+bb32:
+  store i64 %arg1, ptr %v0, align 8
+  %v152 = extractvalue { ptr, i64, i64 } %v19, 0
+  %v153 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v152, ptr %v153, align 8
+  %v154 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v155 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v32 = insertvalue { ptr, ptr } %v155, ptr %v154, 1
+  %v156 = extractvalue { ptr, ptr } %v32, 0
+  %v157 = icmp eq ptr %v156, null
+  br i1 %v157, label %bb8, label %bb7
+bb33:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v34, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store { ptr, ptr, i64 } %v33, ptr %v34, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v34, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb35
+bb34:
+  store { ptr, ptr, i64 } %v33, ptr %v34, align 8
+  br label %bb35
+bb35:
+  %v134 = extractvalue { ptr, ptr, i64 } %v7, 2
+  %v158 = and i64 %v134, 31
+  %v159 = icmp ne i64 %v158, 19
+  %v160 = call i1 @"llvm.expect.i1"(i1 %v159, i1 false)
+  br i1 %v160, label %bb27, label %bb10
+bb36:
+  call void @"runtime.checkBounds"(i64 0, i64 %v149, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb37:
+  %v161 = extractvalue { ptr, i64, i64 } %v50, 0
+  %v162 = getelementptr inbounds [24 x i8], ptr %v161, i64 0
+  %v76 = load { ptr, ptr, i64 }, ptr %v162, align 8
+  %v163 = extractvalue { ptr, ptr, i64 } %v76, 2
+  %v164 = and i64 %v163, 31
+  %v56 = extractvalue { ptr, ptr, i64 } %v76, 1
+  switch i64 %v164, label %bb24 [
+    i64 2, label %bb22
+    i64 3, label %bb21
+    i64 4, label %bb20
+    i64 5, label %bb19
+    i64 6, label %bb18
+  ]
+bb38:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb39:
+  %v67 = load i64, ptr %v56, align 8
+  br label %bb23
+bb40:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb41:
+  %v165 = load i32, ptr %v56, align 4
+  %v68 = sext i32 %v165 to i64
+  br label %bb23
+bb42:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb43:
+  %v166 = load i16, ptr %v56, align 2
+  %v69 = sext i16 %v166 to i64
+  br label %bb23
+bb44:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb45:
+  %v167 = load i8, ptr %v56, align 1
+  %v70 = sext i8 %v167 to i64
+  br label %bb23
+bb46:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb47:
+  %v71 = load i64, ptr %v56, align 8
+  br label %bb23
+bb48:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb17
+bb49:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb16
+}
+
+define internal i32 @"main.AsyncReflectCall$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [24 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 0
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 24, i1 false)
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 8
+  %v4 = load i64, ptr %v3, align 8
+  %v5 = inttoptr i64 %v4 to ptr
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v7 = icmp ne i32 %v6, 0
+  %v8 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v9 = insertvalue { ptr, i64 } %v8, i64 17, 1
+  br i1 %v7, label %bb10, label %bb11
+bb1:
+  %v10 = load { ptr, i64, i64 }, ptr %v0, align 8
+  %v11 = extractvalue { ptr, i64, i64 } %v10, 0
+  br label %bb2
+bb2:
+  %v12 = extractvalue { ptr, i64, i64 } %v10, 1
+  %v13 = icmp uge i64 0, %v12
+  %v14 = call i1 @"llvm.expect.i1"(i1 %v13, i1 false)
+  br i1 %v14, label %bb15, label %bb16
+bb3:
+  %v15 = icmp eq ptr %v16, null
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v15, i1 false)
+  br i1 %v17, label %bb17, label %bb18
+bb4:
+  %v18 = icmp eq ptr %v16, null
+  %v19 = call i1 @"llvm.expect.i1"(i1 %v18, i1 false)
+  br i1 %v19, label %bb19, label %bb20
+bb5:
+  %v20 = icmp eq ptr %v16, null
+  %v21 = call i1 @"llvm.expect.i1"(i1 %v20, i1 false)
+  br i1 %v21, label %bb21, label %bb22
+bb6:
+  %v22 = icmp eq ptr %v16, null
+  %v23 = call i1 @"llvm.expect.i1"(i1 %v22, i1 false)
+  br i1 %v23, label %bb23, label %bb24
+bb7:
+  %v24 = icmp eq ptr %v16, null
+  %v25 = call i1 @"llvm.expect.i1"(i1 %v24, i1 false)
+  br i1 %v25, label %bb25, label %bb26
+bb8:
+  %v26 = phi i64 [ %v27, %bb18 ], [ %v28, %bb20 ], [ %v29, %bb22 ], [ %v30, %bb24 ], [ %v31, %bb26 ]
+  %v32 = add i64 %v26, 1
+  br label %bb12
+bb9:
+  %v33 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v34 = insertvalue { ptr, i64 } %v33, i64 17, 1
+  %v35 = extractvalue { ptr, ptr, i64 } %v36, 2
+  %v37 = and i64 %v35, 31
+  %v38 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v39 = getelementptr inbounds i8, ptr %v38, i64 0
+  %v40 = extractvalue { ptr, i64 } %v9, 0
+  call void @"runtime.gcWriteBarrier"(ptr %v39, ptr %v40, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v9, ptr %v39, align 8
+  %v41 = getelementptr inbounds i8, ptr %v38, i64 16
+  store i64 %v37, ptr %v41, align 8
+  %v42 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v43 = insertvalue { ptr, ptr } %v42, ptr %v38, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v43, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb10:
+  ret i32 1
+bb11:
+  store ptr null, ptr %v1, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb1
+bb12:
+  %v44 = icmp ne ptr %arg2, null
+  br i1 %v44, label %bb13, label %bb14
+bb13:
+  store i64 %v32, ptr %arg2, align 8
+  br label %bb14
+bb14:
+  ret i32 0
+bb15:
+  call void @"runtime.checkBounds"(i64 0, i64 %v12, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb16:
+  %v45 = getelementptr inbounds [24 x i8], ptr %v11, i64 0
+  %v36 = load { ptr, ptr, i64 }, ptr %v45, align 8
+  %v46 = extractvalue { ptr, ptr, i64 } %v36, 2
+  %v47 = and i64 %v46, 31
+  %v16 = extractvalue { ptr, ptr, i64 } %v36, 1
+  switch i64 %v47, label %bb9 [
+    i64 2, label %bb7
+    i64 3, label %bb6
+    i64 4, label %bb5
+    i64 5, label %bb4
+    i64 6, label %bb3
+  ]
+bb17:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb18:
+  %v27 = load i64, ptr %v16, align 8
+  br label %bb8
+bb19:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb20:
+  %v48 = load i32, ptr %v16, align 4
+  %v28 = sext i32 %v48 to i64
+  br label %bb8
+bb21:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb22:
+  %v49 = load i16, ptr %v16, align 2
+  %v29 = sext i16 %v49 to i64
+  br label %bb8
+bb23:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb24:
+  %v50 = load i8, ptr %v16, align 1
+  %v30 = sext i8 %v50 to i64
+  br label %bb8
+bb25:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb26:
+  %v31 = load i64, ptr %v16, align 8
+  br label %bb8
+}
+
+define hidden i64 @"main.PureReflectCall"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [40 x i8], align 8
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr @"main.pureAddRef$fval", 1
+  %v4 = extractvalue { ptr, ptr } %v3, 0
+  %v5 = icmp eq ptr %v4, null
+  br i1 %v5, label %bb2, label %bb1
+bb1:
+  %v6 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v3, ptr swiftself nonnull dereferenceable(64) %arg1)
+  br label %bb3
+bb2:
+  br label %bb3
+bb3:
+  %v7 = phi { ptr, ptr, i64 } [ %v6, %bb1 ], [ zeroinitializer, %bb2 ]
+  %v8 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v8, align 8
+  %v9 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v9, align 8
+  %v10 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v10, align 8
+  call void @"runtime.gcPush3"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v11 = extractvalue { ptr, ptr, i64 } %v7, 0
+  %v12 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v11, ptr %v12, align 8
+  %v13 = extractvalue { ptr, ptr, i64 } %v7, 1
+  %v14 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v13, ptr %v14, align 8
+  %v15 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v16 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v15, 0
+  %v17 = insertvalue { ptr, i64, i64 } %v16, i64 2, 1
+  %v18 = insertvalue { ptr, i64, i64 } %v17, i64 2, 2
+  %v19 = extractvalue { ptr, i64, i64 } %v18, 0
+  store i64 %arg0, ptr %v0, align 8
+  %v20 = extractvalue { ptr, i64, i64 } %v18, 0
+  %v21 = getelementptr i8, ptr %v1, i64 32
+  store ptr %v20, ptr %v21, align 8
+  %v22 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v23 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v24 = insertvalue { ptr, ptr } %v23, ptr %v22, 1
+  %v25 = extractvalue { ptr, ptr } %v24, 0
+  %v26 = icmp eq ptr %v25, null
+  br i1 %v26, label %bb5, label %bb4
+bb4:
+  %v27 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v24, ptr swiftself nonnull dereferenceable(64) %arg1)
+  br label %bb6
+bb5:
+  br label %bb6
+bb6:
+  %v28 = phi { ptr, ptr, i64 } [ %v27, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v29 = getelementptr inbounds [24 x i8], ptr %v19, i64 0
+  %v30 = load i32, ptr @"runtime.gcPhase", align 4
+  %v31 = icmp eq i32 %v30, 1
+  %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
+  br i1 %v32, label %bb30, label %bb31
+bb7:
+  %v33 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v34, ptr swiftself nonnull dereferenceable(64) %arg1)
+  br label %bb9
+bb8:
+  br label %bb9
+bb9:
+  %v35 = phi { ptr, ptr, i64 } [ %v33, %bb7 ], [ zeroinitializer, %bb8 ]
+  %v36 = getelementptr inbounds [24 x i8], ptr %v19, i64 1
+  %v37 = load i32, ptr @"runtime.gcPhase", align 4
+  %v38 = icmp eq i32 %v37, 1
+  %v39 = call i1 @"llvm.expect.i1"(i1 %v38, i1 false)
+  br i1 %v39, label %bb33, label %bb34
+bb10:
+  %v40 = extractvalue { ptr, ptr, i64 } %v7, 2
+  %v41 = icmp eq i64 %v40, 0
+  br i1 %v41, label %bb12, label %bb11
+bb11:
+  %v42 = and i64 %v40, 96
+  %v43 = icmp ne i64 %v42, 0
+  br label %bb13
+bb12:
+  br label %bb13
+bb13:
+  %v44 = phi i1 [ %v43, %bb11 ], [ true, %bb12 ]
+  br i1 %v44, label %bb14, label %bb48
+bb14:
+  %v45 = icmp eq i64 %v40, 0
+  %v46 = call i1 @"llvm.expect.i1"(i1 %v45, i1 false)
+  br i1 %v46, label %bb26, label %bb15
+bb15:
+  %v47 = and i64 %v40, 96
+  %v48 = icmp ne i64 %v47, 0
+  %v49 = call i1 @"llvm.expect.i1"(i1 %v48, i1 false)
+  br i1 %v49, label %bb25, label %bb49
+bb16:
+  br label %bb17
+bb17:
+  %v50 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v51 = insertvalue { ptr, i64 } %v50, i64 4, 1
+  %v52 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v7, { ptr, i64 } %v51, { ptr, i64, i64 } %v18, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v53 = getelementptr inbounds i8, ptr %arg1, i64 8
+  %v54 = load ptr, ptr %v53, align 8
+  %v55 = icmp ne ptr %v54, null
+  %v56 = call i1 @"llvm.expect.i1"(i1 %v55, i1 false)
+  br i1 %v56, label %bb28, label %bb29
+bb18:
+  %v57 = icmp eq ptr %v58, null
+  %v59 = call i1 @"llvm.expect.i1"(i1 %v57, i1 false)
+  br i1 %v59, label %bb38, label %bb39
+bb19:
+  %v60 = icmp eq ptr %v58, null
+  %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
+  br i1 %v61, label %bb40, label %bb41
+bb20:
+  %v62 = icmp eq ptr %v58, null
+  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
+  br i1 %v63, label %bb42, label %bb43
+bb21:
+  %v64 = icmp eq ptr %v58, null
+  %v65 = call i1 @"llvm.expect.i1"(i1 %v64, i1 false)
+  br i1 %v65, label %bb44, label %bb45
+bb22:
+  %v66 = icmp eq ptr %v58, null
+  %v67 = call i1 @"llvm.expect.i1"(i1 %v66, i1 false)
+  br i1 %v67, label %bb46, label %bb47
+bb23:
+  %v68 = phi i64 [ %v69, %bb39 ], [ %v70, %bb41 ], [ %v71, %bb43 ], [ %v72, %bb45 ], [ %v73, %bb47 ]
+  %v74 = add i64 %v68, 1
+  ret i64 %v74
+bb24:
+  %v75 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v76 = insertvalue { ptr, i64 } %v75, i64 17, 1
+  %v77 = extractvalue { ptr, ptr, i64 } %v78, 2
+  %v79 = and i64 %v77, 31
+  %v80 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v81 = getelementptr inbounds i8, ptr %v80, i64 0
+  %v82 = extractvalue { ptr, i64 } %v76, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v81, ptr %v82, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  store { ptr, i64 } %v76, ptr %v81, align 8
+  %v83 = getelementptr inbounds i8, ptr %v80, i64 16
+  store i64 %v79, ptr %v83, align 8
+  %v84 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v85 = insertvalue { ptr, ptr } %v84, ptr %v80, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v85, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb25:
+  %v86 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v87 = insertvalue { ptr, i64 } %v86, i64 9, 1
+  %v88 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v88, align 8
+  %v89 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v89, align 8
+  %v90 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v90, align 8
+  %v91 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v92 = extractvalue { ptr, i64 } %v87, 0
+  %v93 = extractvalue { ptr, i64 } %v87, 1
+  %v94 = extractvalue { ptr, i64 } %v91, 0
+  %v95 = extractvalue { ptr, i64 } %v91, 1
+  %v96 = extractvalue { ptr, i64 } %v91, 0
+  %v97 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v96, ptr %v97, align 8
+  %v98 = call ptr @"runtime.concatstrings"(ptr %v92, i64 %v93, ptr %v94, i64 %v95, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v99 = add i64 %v93, %v95
+  %v100 = insertvalue { ptr, i64 } zeroinitializer, ptr %v98, 0
+  %v101 = insertvalue { ptr, i64 } %v100, i64 %v99, 1
+  %v102 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v103 = insertvalue { ptr, i64 } %v102, i64 44, 1
+  %v104 = extractvalue { ptr, i64 } %v101, 0
+  %v105 = extractvalue { ptr, i64 } %v101, 1
+  %v106 = extractvalue { ptr, i64 } %v103, 0
+  %v107 = extractvalue { ptr, i64 } %v103, 1
+  %v108 = extractvalue { ptr, i64 } %v101, 0
+  %v109 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v108, ptr %v109, align 8
+  %v110 = call ptr @"runtime.concatstrings"(ptr %v104, i64 %v105, ptr %v106, i64 %v107, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v111 = add i64 %v105, %v107
+  %v112 = insertvalue { ptr, i64 } zeroinitializer, ptr %v110, 0
+  %v113 = insertvalue { ptr, i64 } %v112, i64 %v111, 1
+  store { ptr, i64 } %v113, ptr %v0, align 8
+  %v114 = extractvalue { ptr, i64 } %v113, 0
+  %v115 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v114, ptr %v115, align 8
+  %v116 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v117 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v118 = insertvalue { ptr, ptr } %v117, ptr %v116, 1
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v118, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb26:
+  %v119 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v119, align 8
+  %v120 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v120, align 8
+  %v121 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v121, align 8
+  %v122 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v123 = extractvalue { ptr, i64 } %v122, 0
+  %v124 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v123, ptr %v124, align 8
+  %v125 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v126 = getelementptr inbounds i8, ptr %v125, i64 0
+  %v127 = extractvalue { ptr, i64 } %v122, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v126, ptr %v127, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  store { ptr, i64 } %v122, ptr %v126, align 8
+  %v128 = getelementptr inbounds i8, ptr %v125, i64 16
+  store i64 0, ptr %v128, align 8
+  %v129 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v130 = insertvalue { ptr, ptr } %v129, ptr %v125, 1
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v130, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb27:
+  %v131 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v131, align 8
+  %v132 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v132, align 8
+  %v133 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v133, align 8
+  %v134 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v135 = and i64 %v136, 31
+  %v137 = extractvalue { ptr, i64 } %v134, 0
+  %v138 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v137, ptr %v138, align 8
+  %v139 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v140 = getelementptr inbounds i8, ptr %v139, i64 0
+  %v141 = extractvalue { ptr, i64 } %v134, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v140, ptr %v141, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  store { ptr, i64 } %v134, ptr %v140, align 8
+  %v142 = getelementptr inbounds i8, ptr %v139, i64 16
+  store i64 %v135, ptr %v142, align 8
+  %v143 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v144 = insertvalue { ptr, ptr } %v143, ptr %v139, 1
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v144, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb28:
+  %v145 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v146 = getelementptr inbounds i8, ptr %v145, i64 0
+  store ptr %v54, ptr %v146, align 8
+  %v147 = ptrtoint ptr @"main.PureReflectCall$resume" to i64
+  %v148 = getelementptr inbounds i8, ptr %v145, i64 8
+  store i64 %v147, ptr %v148, align 8
+  %v149 = getelementptr inbounds i8, ptr %v145, i64 16
+  store i32 1, ptr %v149, align 4
+  %v150 = getelementptr inbounds i8, ptr %v145, i64 20
+  store i32 524293, ptr %v150, align 4
+  store ptr %v145, ptr %v53, align 8
+  ret i64 undef
+bb29:
+  %v151 = extractvalue { ptr, i64, i64 } %v52, 1
+  %v152 = icmp uge i64 0, %v151
+  %v153 = call i1 @"llvm.expect.i1"(i1 %v152, i1 false)
+  br i1 %v153, label %bb36, label %bb37
+bb30:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v29, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store { ptr, ptr, i64 } %v28, ptr %v29, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v29, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb32
+bb31:
+  store { ptr, ptr, i64 } %v28, ptr %v29, align 8
+  br label %bb32
+bb32:
+  store i64 2, ptr %v0, align 8
+  %v154 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v155 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v34 = insertvalue { ptr, ptr } %v155, ptr %v154, 1
+  %v156 = extractvalue { ptr, ptr } %v34, 0
+  %v157 = icmp eq ptr %v156, null
+  br i1 %v157, label %bb8, label %bb7
+bb33:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v36, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store { ptr, ptr, i64 } %v35, ptr %v36, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v36, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb35
+bb34:
+  store { ptr, ptr, i64 } %v35, ptr %v36, align 8
+  br label %bb35
+bb35:
+  %v136 = extractvalue { ptr, ptr, i64 } %v7, 2
+  %v158 = and i64 %v136, 31
+  %v159 = icmp ne i64 %v158, 19
+  %v160 = call i1 @"llvm.expect.i1"(i1 %v159, i1 false)
+  br i1 %v160, label %bb27, label %bb10
+bb36:
+  call void @"runtime.checkBounds"(i64 0, i64 %v151, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb37:
+  %v161 = extractvalue { ptr, i64, i64 } %v52, 0
+  %v162 = getelementptr inbounds [24 x i8], ptr %v161, i64 0
+  %v78 = load { ptr, ptr, i64 }, ptr %v162, align 8
+  %v163 = extractvalue { ptr, ptr, i64 } %v78, 2
+  %v164 = and i64 %v163, 31
+  %v58 = extractvalue { ptr, ptr, i64 } %v78, 1
+  switch i64 %v164, label %bb24 [
+    i64 2, label %bb22
+    i64 3, label %bb21
+    i64 4, label %bb20
+    i64 5, label %bb19
+    i64 6, label %bb18
+  ]
+bb38:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb39:
+  %v69 = load i64, ptr %v58, align 8
+  br label %bb23
+bb40:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb41:
+  %v165 = load i32, ptr %v58, align 4
+  %v70 = sext i32 %v165 to i64
+  br label %bb23
+bb42:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb43:
+  %v166 = load i16, ptr %v58, align 2
+  %v71 = sext i16 %v166 to i64
+  br label %bb23
+bb44:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb45:
+  %v167 = load i8, ptr %v58, align 1
+  %v72 = sext i8 %v167 to i64
+  br label %bb23
+bb46:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb47:
+  %v73 = load i64, ptr %v58, align 8
+  br label %bb23
+bb48:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb17
+bb49:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb16
+}
+
+define hidden i64 @"main.AsyncReflectMethodByName"(ptr %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [40 x i8], align 8
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr %arg0, 1
+  %v4 = extractvalue { ptr, ptr } %v3, 0
+  %v5 = icmp eq ptr %v4, null
+  br i1 %v5, label %bb2, label %bb1
+bb1:
+  %v6 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v3, ptr swiftself nonnull dereferenceable(64) %arg3)
+  br label %bb3
+bb2:
+  br label %bb3
+bb3:
+  %v7 = phi { ptr, ptr, i64 } [ %v6, %bb1 ], [ zeroinitializer, %bb2 ]
+  %v8 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v8, align 8
+  %v9 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v9, align 8
+  %v10 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v10, align 8
+  call void @"runtime.gcPush3"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v11 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.4", 0
+  %v12 = insertvalue { ptr, i64 } %v11, i64 7, 1
+  %v13 = getelementptr i8, ptr %v1, i64 16
+  store ptr %arg1, ptr %v13, align 8
+  %v14 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v7, { ptr, i64 } %v12, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v15 = getelementptr inbounds i8, ptr %arg3, i64 8
+  %v16 = load ptr, ptr %v15, align 8
+  %v17 = icmp ne ptr %v16, null
+  %v18 = call i1 @"llvm.expect.i1"(i1 %v17, i1 false)
+  br i1 %v18, label %bb28, label %bb29
+bb4:
+  %v19 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v20, ptr swiftself nonnull dereferenceable(64) %arg3)
+  br label %bb6
+bb5:
+  br label %bb6
+bb6:
+  %v21 = phi { ptr, ptr, i64 } [ %v19, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v22 = getelementptr inbounds [24 x i8], ptr %v23, i64 0
+  %v24 = load i32, ptr @"runtime.gcPhase", align 4
+  %v25 = icmp eq i32 %v24, 1
+  %v26 = call i1 @"llvm.expect.i1"(i1 %v25, i1 false)
+  br i1 %v26, label %bb32, label %bb33
+bb7:
+  %v27 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v28, ptr swiftself nonnull dereferenceable(64) %arg3)
+  br label %bb9
+bb8:
+  br label %bb9
+bb9:
+  %v29 = phi { ptr, ptr, i64 } [ %v27, %bb7 ], [ zeroinitializer, %bb8 ]
+  %v30 = getelementptr inbounds [24 x i8], ptr %v23, i64 1
+  %v31 = load i32, ptr @"runtime.gcPhase", align 4
+  %v32 = icmp eq i32 %v31, 1
+  %v33 = call i1 @"llvm.expect.i1"(i1 %v32, i1 false)
+  br i1 %v33, label %bb35, label %bb36
+bb10:
+  %v34 = extractvalue { ptr, ptr, i64 } %v14, 2
+  %v35 = icmp eq i64 %v34, 0
+  br i1 %v35, label %bb12, label %bb11
+bb11:
+  %v36 = and i64 %v34, 96
+  %v37 = icmp ne i64 %v36, 0
+  br label %bb13
+bb12:
+  br label %bb13
+bb13:
+  %v38 = phi i1 [ %v37, %bb11 ], [ true, %bb12 ]
+  br i1 %v38, label %bb14, label %bb50
+bb14:
+  %v39 = icmp eq i64 %v34, 0
+  %v40 = call i1 @"llvm.expect.i1"(i1 %v39, i1 false)
+  br i1 %v40, label %bb26, label %bb15
+bb15:
+  %v41 = and i64 %v34, 96
+  %v42 = icmp ne i64 %v41, 0
+  %v43 = call i1 @"llvm.expect.i1"(i1 %v42, i1 false)
+  br i1 %v43, label %bb25, label %bb51
+bb16:
+  br label %bb17
+bb17:
+  %v44 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v45 = insertvalue { ptr, i64 } %v44, i64 4, 1
+  %v46 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v14, { ptr, i64 } %v45, { ptr, i64, i64 } %v47, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v48 = load ptr, ptr %v15, align 8
+  %v49 = icmp ne ptr %v48, null
+  %v50 = call i1 @"llvm.expect.i1"(i1 %v49, i1 false)
+  br i1 %v50, label %bb30, label %bb31
+bb18:
+  %v51 = icmp eq ptr %v52, null
+  %v53 = call i1 @"llvm.expect.i1"(i1 %v51, i1 false)
+  br i1 %v53, label %bb40, label %bb41
+bb19:
+  %v54 = icmp eq ptr %v52, null
+  %v55 = call i1 @"llvm.expect.i1"(i1 %v54, i1 false)
+  br i1 %v55, label %bb42, label %bb43
+bb20:
+  %v56 = icmp eq ptr %v52, null
+  %v57 = call i1 @"llvm.expect.i1"(i1 %v56, i1 false)
+  br i1 %v57, label %bb44, label %bb45
+bb21:
+  %v58 = icmp eq ptr %v52, null
+  %v59 = call i1 @"llvm.expect.i1"(i1 %v58, i1 false)
+  br i1 %v59, label %bb46, label %bb47
+bb22:
+  %v60 = icmp eq ptr %v52, null
+  %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
+  br i1 %v61, label %bb48, label %bb49
+bb23:
+  %v62 = phi i64 [ %v63, %bb41 ], [ %v64, %bb43 ], [ %v65, %bb45 ], [ %v66, %bb47 ], [ %v67, %bb49 ]
+  %v68 = add i64 %v62, 1
+  ret i64 %v68
+bb24:
+  %v69 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v70 = insertvalue { ptr, i64 } %v69, i64 17, 1
+  %v71 = extractvalue { ptr, ptr, i64 } %v72, 2
+  %v73 = and i64 %v71, 31
+  %v74 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v75 = getelementptr inbounds i8, ptr %v74, i64 0
+  %v76 = extractvalue { ptr, i64 } %v70, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v75, ptr %v76, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v70, ptr %v75, align 8
+  %v77 = getelementptr inbounds i8, ptr %v74, i64 16
+  store i64 %v73, ptr %v77, align 8
+  %v78 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v79 = insertvalue { ptr, ptr } %v78, ptr %v74, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v79, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb25:
+  %v80 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v81 = insertvalue { ptr, i64 } %v80, i64 9, 1
+  %v82 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v82, align 8
+  %v83 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v83, align 8
+  %v84 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v84, align 8
+  %v85 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v86 = extractvalue { ptr, i64 } %v81, 0
+  %v87 = extractvalue { ptr, i64 } %v81, 1
+  %v88 = extractvalue { ptr, i64 } %v85, 0
+  %v89 = extractvalue { ptr, i64 } %v85, 1
+  %v90 = extractvalue { ptr, i64 } %v85, 0
+  %v91 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v90, ptr %v91, align 8
+  %v92 = call ptr @"runtime.concatstrings"(ptr %v86, i64 %v87, ptr %v88, i64 %v89, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v93 = add i64 %v87, %v89
+  %v94 = insertvalue { ptr, i64 } zeroinitializer, ptr %v92, 0
+  %v95 = insertvalue { ptr, i64 } %v94, i64 %v93, 1
+  %v96 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v97 = insertvalue { ptr, i64 } %v96, i64 44, 1
+  %v98 = extractvalue { ptr, i64 } %v95, 0
+  %v99 = extractvalue { ptr, i64 } %v95, 1
+  %v100 = extractvalue { ptr, i64 } %v97, 0
+  %v101 = extractvalue { ptr, i64 } %v97, 1
+  %v102 = extractvalue { ptr, i64 } %v95, 0
+  %v103 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v102, ptr %v103, align 8
+  %v104 = call ptr @"runtime.concatstrings"(ptr %v98, i64 %v99, ptr %v100, i64 %v101, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v105 = add i64 %v99, %v101
+  %v106 = insertvalue { ptr, i64 } zeroinitializer, ptr %v104, 0
+  %v107 = insertvalue { ptr, i64 } %v106, i64 %v105, 1
+  store { ptr, i64 } %v107, ptr %v0, align 8
+  %v108 = extractvalue { ptr, i64 } %v107, 0
+  %v109 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v108, ptr %v109, align 8
+  %v110 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v111 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v112 = insertvalue { ptr, ptr } %v111, ptr %v110, 1
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v112, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb26:
+  %v113 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v113, align 8
+  %v114 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v114, align 8
+  %v115 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v115, align 8
+  %v116 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v117 = extractvalue { ptr, i64 } %v116, 0
+  %v118 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v117, ptr %v118, align 8
+  %v119 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v120 = getelementptr inbounds i8, ptr %v119, i64 0
+  %v121 = extractvalue { ptr, i64 } %v116, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v120, ptr %v121, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v116, ptr %v120, align 8
+  %v122 = getelementptr inbounds i8, ptr %v119, i64 16
+  store i64 0, ptr %v122, align 8
+  %v123 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v124 = insertvalue { ptr, ptr } %v123, ptr %v119, 1
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v124, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb27:
+  %v125 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v125, align 8
+  %v126 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v126, align 8
+  %v127 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v127, align 8
+  %v128 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v129 = and i64 %v130, 31
+  %v131 = extractvalue { ptr, i64 } %v128, 0
+  %v132 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v131, ptr %v132, align 8
+  %v133 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v134 = getelementptr inbounds i8, ptr %v133, i64 0
+  %v135 = extractvalue { ptr, i64 } %v128, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v134, ptr %v135, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v128, ptr %v134, align 8
+  %v136 = getelementptr inbounds i8, ptr %v133, i64 16
+  store i64 %v129, ptr %v136, align 8
+  %v137 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v138 = insertvalue { ptr, ptr } %v137, ptr %v133, 1
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v138, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb28:
+  %v139 = call ptr @"runtime.coroAllocFrame"(i64 40, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v140 = getelementptr inbounds i8, ptr %v139, i64 0
+  store ptr %v16, ptr %v140, align 8
+  %v141 = ptrtoint ptr @"main.AsyncReflectMethodByName$resume" to i64
+  %v142 = getelementptr inbounds i8, ptr %v139, i64 8
+  store i64 %v141, ptr %v142, align 8
+  %v143 = getelementptr inbounds i8, ptr %v139, i64 16
+  store i32 1, ptr %v143, align 4
+  %v144 = getelementptr inbounds i8, ptr %v139, i64 20
+  store i32 524293, ptr %v144, align 4
+  %v145 = getelementptr inbounds i8, ptr %v139, i64 24
+  store ptr %arg1, ptr %v145, align 8
+  %v146 = getelementptr inbounds i8, ptr %v139, i64 32
+  store i64 %arg2, ptr %v146, align 8
+  store ptr %v139, ptr %v15, align 8
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  ret i64 undef
+bb29:
+  %v147 = extractvalue { ptr, ptr, i64 } %v14, 0
+  %v148 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v147, ptr %v148, align 8
+  %v149 = extractvalue { ptr, ptr, i64 } %v14, 1
+  %v150 = getelementptr i8, ptr %v1, i64 32
+  store ptr %v149, ptr %v150, align 8
+  %v151 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v152 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v151, 0
+  %v153 = insertvalue { ptr, i64, i64 } %v152, i64 2, 1
+  %v47 = insertvalue { ptr, i64, i64 } %v153, i64 2, 2
+  %v23 = extractvalue { ptr, i64, i64 } %v47, 0
+  %v154 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.chan.<hash>", 0
+  %v20 = insertvalue { ptr, ptr } %v154, ptr %arg1, 1
+  %v155 = extractvalue { ptr, ptr } %v20, 0
+  %v156 = icmp eq ptr %v155, null
+  br i1 %v156, label %bb5, label %bb4
+bb30:
+  %v157 = call ptr @"runtime.coroAllocFrame"(i64 40, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v158 = getelementptr inbounds i8, ptr %v157, i64 0
+  store ptr %v48, ptr %v158, align 8
+  %v159 = ptrtoint ptr @"main.AsyncReflectMethodByName$resume" to i64
+  %v160 = getelementptr inbounds i8, ptr %v157, i64 8
+  store i64 %v159, ptr %v160, align 8
+  %v161 = getelementptr inbounds i8, ptr %v157, i64 16
+  store i32 2, ptr %v161, align 4
+  %v162 = getelementptr inbounds i8, ptr %v157, i64 20
+  store i32 524293, ptr %v162, align 4
+  store ptr %v157, ptr %v15, align 8
+  ret i64 undef
+bb31:
+  %v163 = extractvalue { ptr, i64, i64 } %v46, 1
+  %v164 = icmp uge i64 0, %v163
+  %v165 = call i1 @"llvm.expect.i1"(i1 %v164, i1 false)
+  br i1 %v165, label %bb38, label %bb39
+bb32:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v22, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store { ptr, ptr, i64 } %v21, ptr %v22, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v22, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb34
+bb33:
+  store { ptr, ptr, i64 } %v21, ptr %v22, align 8
+  br label %bb34
+bb34:
+  store i64 %arg2, ptr %v0, align 8
+  %v166 = extractvalue { ptr, i64, i64 } %v47, 0
+  %v167 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v166, ptr %v167, align 8
+  %v168 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v169 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v28 = insertvalue { ptr, ptr } %v169, ptr %v168, 1
+  %v170 = extractvalue { ptr, ptr } %v28, 0
+  %v171 = icmp eq ptr %v170, null
+  br i1 %v171, label %bb8, label %bb7
+bb35:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v30, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store { ptr, ptr, i64 } %v29, ptr %v30, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v30, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb37
+bb36:
+  store { ptr, ptr, i64 } %v29, ptr %v30, align 8
+  br label %bb37
+bb37:
+  %v130 = extractvalue { ptr, ptr, i64 } %v14, 2
+  %v172 = and i64 %v130, 31
+  %v173 = icmp ne i64 %v172, 19
+  %v174 = call i1 @"llvm.expect.i1"(i1 %v173, i1 false)
+  br i1 %v174, label %bb27, label %bb10
+bb38:
+  call void @"runtime.checkBounds"(i64 0, i64 %v163, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb39:
+  %v175 = extractvalue { ptr, i64, i64 } %v46, 0
+  %v176 = getelementptr inbounds [24 x i8], ptr %v175, i64 0
+  %v72 = load { ptr, ptr, i64 }, ptr %v176, align 8
+  %v177 = extractvalue { ptr, ptr, i64 } %v72, 2
+  %v178 = and i64 %v177, 31
+  %v52 = extractvalue { ptr, ptr, i64 } %v72, 1
+  switch i64 %v178, label %bb24 [
+    i64 2, label %bb22
+    i64 3, label %bb21
+    i64 4, label %bb20
+    i64 5, label %bb19
+    i64 6, label %bb18
+  ]
+bb40:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb41:
+  %v63 = load i64, ptr %v52, align 8
+  br label %bb23
+bb42:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb43:
+  %v179 = load i32, ptr %v52, align 4
+  %v64 = sext i32 %v179 to i64
+  br label %bb23
+bb44:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb45:
+  %v180 = load i16, ptr %v52, align 2
+  %v65 = sext i16 %v180 to i64
+  br label %bb23
+bb46:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb47:
+  %v181 = load i8, ptr %v52, align 1
+  %v66 = sext i8 %v181 to i64
+  br label %bb23
+bb48:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb49:
+  %v67 = load i64, ptr %v52, align 8
+  br label %bb23
+bb50:
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb17
+bb51:
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb16
+}
+
+define internal i32 @"main.AsyncReflectMethodByName$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [24 x i8], align 8
+  %v1 = alloca [24 x i8], align 8
+  %v2 = alloca [16 x i8], align 8
+  %v3 = alloca [40 x i8], align 8
+  %v4 = getelementptr inbounds i8, ptr %arg0, i64 8
+  %v5 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v6 = getelementptr inbounds i8, ptr %arg1, i64 16
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 24, i1 false)
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 24, i1 false)
+  %v7 = load i32, ptr %v6, align 4
+  %v8 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v9 = insertvalue { ptr, i64 } %v8, i64 4, 1
+  %v10 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v11 = insertvalue { ptr, i64 } %v10, i64 17, 1
+  %v12 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v13 = insertvalue { ptr, i64 } %v12, i64 9, 1
+  %v14 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v15 = insertvalue { ptr, i64 } %v14, i64 44, 1
+  switch i32 %v7, label %bb29 [
+    i32 1, label %bb31
+    i32 2, label %bb32
+  ]
+bb1:
+  %v16 = load { ptr, i64, i64 }, ptr %v1, align 8
+  br label %bb18
+bb2:
+  %v17 = load { ptr, ptr, i64 }, ptr %v0, align 8
+  %v18 = getelementptr inbounds i8, ptr %arg1, i64 24
+  %v19 = load ptr, ptr %v18, align 8
+  %v20 = getelementptr inbounds i8, ptr %arg1, i64 24
+  store ptr null, ptr %v20, align 8
+  %v21 = getelementptr inbounds i8, ptr %arg1, i64 32
+  %v22 = load i64, ptr %v21, align 8
+  br label %bb3
+bb3:
+  %v23 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v23, align 8
+  %v24 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v24, align 8
+  %v25 = getelementptr i8, ptr %v3, i64 32
+  store ptr null, ptr %v25, align 8
+  call void @"runtime.gcPush3"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v26 = extractvalue { ptr, ptr, i64 } %v17, 0
+  %v27 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v26, ptr %v27, align 8
+  %v28 = extractvalue { ptr, ptr, i64 } %v17, 1
+  %v29 = getelementptr i8, ptr %v3, i64 24
+  store ptr %v28, ptr %v29, align 8
+  %v30 = getelementptr i8, ptr %v3, i64 32
+  store ptr %v19, ptr %v30, align 8
+  %v31 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v32 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v31, 0
+  %v33 = insertvalue { ptr, i64, i64 } %v32, i64 2, 1
+  %v34 = insertvalue { ptr, i64, i64 } %v33, i64 2, 2
+  %v35 = extractvalue { ptr, i64, i64 } %v34, 0
+  %v36 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.chan.<hash>", 0
+  %v37 = insertvalue { ptr, ptr } %v36, ptr %v19, 1
+  %v38 = extractvalue { ptr, ptr } %v37, 0
+  %v39 = icmp eq ptr %v38, null
+  br i1 %v39, label %bb5, label %bb4
+bb4:
+  %v40 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v37, ptr swiftself nonnull dereferenceable(64) %arg3)
+  br label %bb6
+bb5:
+  br label %bb6
+bb6:
+  %v41 = phi { ptr, ptr, i64 } [ %v40, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v42 = getelementptr inbounds [24 x i8], ptr %v35, i64 0
+  call void @"runtime.gcWriteBarrierRange"(ptr %v42, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store { ptr, ptr, i64 } %v41, ptr %v42, align 8
+  call void @"runtime.gcWriteBarrierRange"(ptr %v42, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store i64 %v22, ptr %v2, align 8
+  %v43 = extractvalue { ptr, i64, i64 } %v34, 0
+  %v44 = getelementptr i8, ptr %v3, i64 32
+  store ptr %v43, ptr %v44, align 8
+  %v45 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v46 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v47 = insertvalue { ptr, ptr } %v46, ptr %v45, 1
+  %v48 = extractvalue { ptr, ptr } %v47, 0
+  %v49 = icmp eq ptr %v48, null
+  br i1 %v49, label %bb8, label %bb7
+bb7:
+  %v50 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v47, ptr swiftself nonnull dereferenceable(64) %arg3)
+  br label %bb9
+bb8:
+  br label %bb9
+bb9:
+  %v51 = phi { ptr, ptr, i64 } [ %v50, %bb7 ], [ zeroinitializer, %bb8 ]
+  %v52 = getelementptr inbounds [24 x i8], ptr %v35, i64 1
+  call void @"runtime.gcWriteBarrierRange"(ptr %v52, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store { ptr, ptr, i64 } %v51, ptr %v52, align 8
+  call void @"runtime.gcWriteBarrierRange"(ptr %v52, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v53 = extractvalue { ptr, ptr, i64 } %v17, 2
+  %v54 = and i64 %v53, 31
+  %v55 = icmp ne i64 %v54, 19
+  %v56 = call i1 @"llvm.expect.i1"(i1 %v55, i1 false)
+  br i1 %v56, label %bb28, label %bb10
+bb10:
+  %v57 = extractvalue { ptr, ptr, i64 } %v17, 2
+  %v58 = icmp eq i64 %v57, 0
+  br i1 %v58, label %bb12, label %bb11
+bb11:
+  %v59 = and i64 %v57, 96
+  %v60 = icmp ne i64 %v59, 0
+  br label %bb13
+bb12:
+  br label %bb13
+bb13:
+  %v61 = phi i1 [ %v60, %bb11 ], [ true, %bb12 ]
+  br i1 %v61, label %bb14, label %bb51
+bb14:
+  %v62 = icmp eq i64 %v57, 0
+  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
+  br i1 %v63, label %bb27, label %bb15
+bb15:
+  %v64 = and i64 %v57, 96
+  %v65 = icmp ne i64 %v64, 0
+  %v66 = call i1 @"llvm.expect.i1"(i1 %v65, i1 false)
+  br i1 %v66, label %bb26, label %bb52
+bb16:
+  br label %bb17
+bb17:
+  %v67 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v68 = insertvalue { ptr, i64 } %v67, i64 4, 1
+  %v69 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v17, { ptr, i64 } %v9, { ptr, i64, i64 } %v34, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v70 = load ptr, ptr %v4, align 8
+  %v71 = icmp ne ptr %v70, null
+  %v72 = call i1 @"llvm.expect.i1"(i1 %v71, i1 false)
+  br i1 %v72, label %bb35, label %bb18
+bb18:
+  %v73 = phi { ptr, i64, i64 } [ %v16, %bb1 ], [ %v69, %bb17 ]
+  %v74 = extractvalue { ptr, i64, i64 } %v73, 1
+  %v75 = icmp uge i64 0, %v74
+  %v76 = extractvalue { ptr, i64, i64 } %v73, 0
+  %v77 = call i1 @"llvm.expect.i1"(i1 %v75, i1 false)
+  br i1 %v77, label %bb39, label %bb40
+bb19:
+  %v78 = icmp eq ptr %v79, null
+  %v80 = call i1 @"llvm.expect.i1"(i1 %v78, i1 false)
+  br i1 %v80, label %bb41, label %bb42
+bb20:
+  %v81 = icmp eq ptr %v79, null
+  %v82 = call i1 @"llvm.expect.i1"(i1 %v81, i1 false)
+  br i1 %v82, label %bb43, label %bb44
+bb21:
+  %v83 = icmp eq ptr %v79, null
+  %v84 = call i1 @"llvm.expect.i1"(i1 %v83, i1 false)
+  br i1 %v84, label %bb45, label %bb46
+bb22:
+  %v85 = icmp eq ptr %v79, null
+  %v86 = call i1 @"llvm.expect.i1"(i1 %v85, i1 false)
+  br i1 %v86, label %bb47, label %bb48
+bb23:
+  %v87 = icmp eq ptr %v79, null
+  %v88 = call i1 @"llvm.expect.i1"(i1 %v87, i1 false)
+  br i1 %v88, label %bb49, label %bb50
+bb24:
+  %v89 = phi i64 [ %v90, %bb42 ], [ %v91, %bb44 ], [ %v92, %bb46 ], [ %v93, %bb48 ], [ %v94, %bb50 ]
+  %v95 = add i64 %v89, 1
+  br label %bb36
+bb25:
+  %v96 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v97 = insertvalue { ptr, i64 } %v96, i64 17, 1
+  %v98 = extractvalue { ptr, ptr, i64 } %v99, 2
+  %v100 = and i64 %v98, 31
+  %v101 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v102 = getelementptr inbounds i8, ptr %v101, i64 0
+  %v103 = extractvalue { ptr, i64 } %v11, 0
+  call void @"runtime.gcWriteBarrier"(ptr %v102, ptr %v103, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v11, ptr %v102, align 8
+  %v104 = getelementptr inbounds i8, ptr %v101, i64 16
+  store i64 %v100, ptr %v104, align 8
+  %v105 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v106 = insertvalue { ptr, ptr } %v105, ptr %v101, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v106, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb26:
+  %v107 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v108 = insertvalue { ptr, i64 } %v107, i64 9, 1
+  %v109 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v109, align 8
+  %v110 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v110, align 8
+  %v111 = getelementptr i8, ptr %v3, i64 32
+  store ptr null, ptr %v111, align 8
+  %v112 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v113 = extractvalue { ptr, i64 } %v13, 0
+  %v114 = extractvalue { ptr, i64 } %v13, 1
+  %v115 = extractvalue { ptr, i64 } %v112, 0
+  %v116 = extractvalue { ptr, i64 } %v112, 1
+  %v117 = extractvalue { ptr, i64 } %v112, 0
+  %v118 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v117, ptr %v118, align 8
+  %v119 = call ptr @"runtime.concatstrings"(ptr %v113, i64 %v114, ptr %v115, i64 %v116, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v120 = add i64 %v114, %v116
+  %v121 = insertvalue { ptr, i64 } zeroinitializer, ptr %v119, 0
+  %v122 = insertvalue { ptr, i64 } %v121, i64 %v120, 1
+  %v123 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v124 = insertvalue { ptr, i64 } %v123, i64 44, 1
+  %v125 = extractvalue { ptr, i64 } %v122, 0
+  %v126 = extractvalue { ptr, i64 } %v122, 1
+  %v127 = extractvalue { ptr, i64 } %v15, 0
+  %v128 = extractvalue { ptr, i64 } %v15, 1
+  %v129 = extractvalue { ptr, i64 } %v122, 0
+  %v130 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v129, ptr %v130, align 8
+  %v131 = call ptr @"runtime.concatstrings"(ptr %v125, i64 %v126, ptr %v127, i64 %v128, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v132 = add i64 %v126, %v128
+  %v133 = insertvalue { ptr, i64 } zeroinitializer, ptr %v131, 0
+  %v134 = insertvalue { ptr, i64 } %v133, i64 %v132, 1
+  store { ptr, i64 } %v134, ptr %v2, align 8
+  %v135 = extractvalue { ptr, i64 } %v134, 0
+  %v136 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v135, ptr %v136, align 8
+  %v137 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v138 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v139 = insertvalue { ptr, ptr } %v138, ptr %v137, 1
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v139, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb27:
+  %v140 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v140, align 8
+  %v141 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v141, align 8
+  %v142 = getelementptr i8, ptr %v3, i64 32
+  store ptr null, ptr %v142, align 8
+  %v143 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v144 = extractvalue { ptr, i64 } %v143, 0
+  %v145 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v144, ptr %v145, align 8
+  %v146 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v147 = getelementptr inbounds i8, ptr %v146, i64 0
+  %v148 = extractvalue { ptr, i64 } %v143, 0
+  call void @"runtime.gcWriteBarrier"(ptr %v147, ptr %v148, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v143, ptr %v147, align 8
+  %v149 = getelementptr inbounds i8, ptr %v146, i64 16
+  store i64 0, ptr %v149, align 8
+  %v150 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v151 = insertvalue { ptr, ptr } %v150, ptr %v146, 1
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v151, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb28:
+  %v152 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v152, align 8
+  %v153 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v153, align 8
+  %v154 = getelementptr i8, ptr %v3, i64 32
+  store ptr null, ptr %v154, align 8
+  %v155 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v156 = and i64 %v53, 31
+  %v157 = extractvalue { ptr, i64 } %v155, 0
+  %v158 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v157, ptr %v158, align 8
+  %v159 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v160 = getelementptr inbounds i8, ptr %v159, i64 0
+  %v161 = extractvalue { ptr, i64 } %v155, 0
+  call void @"runtime.gcWriteBarrier"(ptr %v160, ptr %v161, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  store { ptr, i64 } %v155, ptr %v160, align 8
+  %v162 = getelementptr inbounds i8, ptr %v159, i64 16
+  store i64 %v156, ptr %v162, align 8
+  %v163 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v164 = insertvalue { ptr, ptr } %v163, ptr %v159, 1
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v164, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb29:
+  unreachable
+bb30:
+  %v165 = phi ptr [ %v0, %bb31 ], [ %v1, %bb32 ]
+  %v166 = load ptr, ptr %v5, align 8
+  %v167 = getelementptr inbounds i8, ptr %v166, i64 8
+  %v168 = load i64, ptr %v167, align 8
+  %v169 = inttoptr i64 %v168 to ptr
+  %v170 = call i32 (ptr, ptr, ptr, ptr) %v169(ptr %arg0, ptr %v166, ptr %v165, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v171 = icmp ne i32 %v170, 0
+  br i1 %v171, label %bb33, label %bb34
+bb31:
+  br label %bb30
+bb32:
+  br label %bb30
+bb33:
+  ret i32 1
+bb34:
+  store ptr null, ptr %v5, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v166, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  switch i32 %v7, label %bb29 [
+    i32 1, label %bb2
+    i32 2, label %bb1
+  ]
+bb35:
+  store ptr %v70, ptr %v5, align 8
+  store ptr null, ptr %v4, align 8
+  store i32 2, ptr %v6, align 4
+  ret i32 1
+bb36:
+  %v172 = icmp ne ptr %arg2, null
+  br i1 %v172, label %bb37, label %bb38
+bb37:
+  store i64 %v95, ptr %arg2, align 8
+  br label %bb38
+bb38:
+  ret i32 0
+bb39:
+  call void @"runtime.checkBounds"(i64 0, i64 %v74, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb40:
+  %v173 = getelementptr inbounds [24 x i8], ptr %v76, i64 0
+  %v99 = load { ptr, ptr, i64 }, ptr %v173, align 8
+  %v174 = extractvalue { ptr, ptr, i64 } %v99, 2
+  %v175 = and i64 %v174, 31
+  %v79 = extractvalue { ptr, ptr, i64 } %v99, 1
+  switch i64 %v175, label %bb25 [
+    i64 2, label %bb23
+    i64 3, label %bb22
+    i64 4, label %bb21
+    i64 5, label %bb20
+    i64 6, label %bb19
+  ]
+bb41:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb42:
+  %v90 = load i64, ptr %v79, align 8
+  br label %bb24
+bb43:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb44:
+  %v176 = load i32, ptr %v79, align 4
+  %v91 = sext i32 %v176 to i64
+  br label %bb24
+bb45:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb46:
+  %v177 = load i16, ptr %v79, align 2
+  %v92 = sext i16 %v177 to i64
+  br label %bb24
+bb47:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb48:
+  %v178 = load i8, ptr %v79, align 1
+  %v93 = sext i8 %v178 to i64
+  br label %bb24
+bb49:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb50:
+  %v94 = load i64, ptr %v79, align 8
+  br label %bb24
+bb51:
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb17
+bb52:
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb16
+}
+
+define hidden i64 @"main.PureReflectMethodByName"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [40 x i8], align 8
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr %arg0, 1
+  %v4 = extractvalue { ptr, ptr } %v3, 0
+  %v5 = icmp eq ptr %v4, null
+  br i1 %v5, label %bb2, label %bb1
+bb1:
+  %v6 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v3, ptr swiftself nonnull dereferenceable(64) %arg2)
+  br label %bb3
+bb2:
+  br label %bb3
+bb3:
+  %v7 = phi { ptr, ptr, i64 } [ %v6, %bb1 ], [ zeroinitializer, %bb2 ]
+  %v8 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.5", 0
+  %v9 = insertvalue { ptr, i64 } %v8, i64 6, 1
+  %v10 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v7, { ptr, i64 } %v9, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v11 = getelementptr inbounds i8, ptr %arg2, i64 8
+  %v12 = load ptr, ptr %v11, align 8
+  %v13 = icmp ne ptr %v12, null
+  %v14 = call i1 @"llvm.expect.i1"(i1 %v13, i1 false)
+  br i1 %v14, label %bb25, label %bb26
+bb4:
+  %v15 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v16, ptr swiftself nonnull dereferenceable(64) %arg2)
+  br label %bb6
+bb5:
+  br label %bb6
+bb6:
+  %v17 = phi { ptr, ptr, i64 } [ %v15, %bb4 ], [ zeroinitializer, %bb5 ]
+  %v18 = getelementptr inbounds [24 x i8], ptr %v19, i64 0
+  %v20 = load i32, ptr @"runtime.gcPhase", align 4
+  %v21 = icmp eq i32 %v20, 1
+  %v22 = call i1 @"llvm.expect.i1"(i1 %v21, i1 false)
+  br i1 %v22, label %bb29, label %bb30
+bb7:
+  %v23 = extractvalue { ptr, ptr, i64 } %v10, 2
+  %v24 = icmp eq i64 %v23, 0
+  br i1 %v24, label %bb9, label %bb8
+bb8:
+  %v25 = and i64 %v23, 96
+  %v26 = icmp ne i64 %v25, 0
+  br label %bb10
+bb9:
+  br label %bb10
+bb10:
+  %v27 = phi i1 [ %v26, %bb8 ], [ true, %bb9 ]
+  br i1 %v27, label %bb11, label %bb44
+bb11:
+  %v28 = icmp eq i64 %v23, 0
+  %v29 = call i1 @"llvm.expect.i1"(i1 %v28, i1 false)
+  br i1 %v29, label %bb23, label %bb12
+bb12:
+  %v30 = and i64 %v23, 96
+  %v31 = icmp ne i64 %v30, 0
+  %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
+  br i1 %v32, label %bb22, label %bb45
+bb13:
+  br label %bb14
+bb14:
+  %v33 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v34 = insertvalue { ptr, i64 } %v33, i64 4, 1
+  %v35 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v10, { ptr, i64 } %v34, { ptr, i64, i64 } %v36, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v37 = load ptr, ptr %v11, align 8
+  %v38 = icmp ne ptr %v37, null
+  %v39 = call i1 @"llvm.expect.i1"(i1 %v38, i1 false)
+  br i1 %v39, label %bb27, label %bb28
+bb15:
+  %v40 = icmp eq ptr %v41, null
+  %v42 = call i1 @"llvm.expect.i1"(i1 %v40, i1 false)
+  br i1 %v42, label %bb34, label %bb35
+bb16:
+  %v43 = icmp eq ptr %v41, null
+  %v44 = call i1 @"llvm.expect.i1"(i1 %v43, i1 false)
+  br i1 %v44, label %bb36, label %bb37
+bb17:
+  %v45 = icmp eq ptr %v41, null
+  %v46 = call i1 @"llvm.expect.i1"(i1 %v45, i1 false)
+  br i1 %v46, label %bb38, label %bb39
+bb18:
+  %v47 = icmp eq ptr %v41, null
+  %v48 = call i1 @"llvm.expect.i1"(i1 %v47, i1 false)
+  br i1 %v48, label %bb40, label %bb41
+bb19:
+  %v49 = icmp eq ptr %v41, null
+  %v50 = call i1 @"llvm.expect.i1"(i1 %v49, i1 false)
+  br i1 %v50, label %bb42, label %bb43
+bb20:
+  %v51 = phi i64 [ %v52, %bb35 ], [ %v53, %bb37 ], [ %v54, %bb39 ], [ %v55, %bb41 ], [ %v56, %bb43 ]
+  %v57 = add i64 %v51, 1
+  ret i64 %v57
+bb21:
+  %v58 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
+  %v59 = insertvalue { ptr, i64 } %v58, i64 17, 1
+  %v60 = extractvalue { ptr, ptr, i64 } %v61, 2
+  %v62 = and i64 %v60, 31
+  %v63 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v64 = getelementptr inbounds i8, ptr %v63, i64 0
+  %v65 = extractvalue { ptr, i64 } %v59, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v64, ptr %v65, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v59, ptr %v64, align 8
+  %v66 = getelementptr inbounds i8, ptr %v63, i64 16
+  store i64 %v62, ptr %v66, align 8
+  %v67 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v68 = insertvalue { ptr, ptr } %v67, ptr %v63, 1
+  call void @"runtime.gopanic"({ ptr, ptr } %v68, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb22:
+  %v69 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
+  %v70 = insertvalue { ptr, i64 } %v69, i64 9, 1
+  %v71 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v71, align 8
+  %v72 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v72, align 8
+  %v73 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v73, align 8
+  %v74 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v75 = extractvalue { ptr, i64 } %v70, 0
+  %v76 = extractvalue { ptr, i64 } %v70, 1
+  %v77 = extractvalue { ptr, i64 } %v74, 0
+  %v78 = extractvalue { ptr, i64 } %v74, 1
+  %v79 = extractvalue { ptr, i64 } %v74, 0
+  %v80 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v79, ptr %v80, align 8
+  %v81 = call ptr @"runtime.concatstrings"(ptr %v75, i64 %v76, ptr %v77, i64 %v78, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v82 = add i64 %v76, %v78
+  %v83 = insertvalue { ptr, i64 } zeroinitializer, ptr %v81, 0
+  %v84 = insertvalue { ptr, i64 } %v83, i64 %v82, 1
+  %v85 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
+  %v86 = insertvalue { ptr, i64 } %v85, i64 44, 1
+  %v87 = extractvalue { ptr, i64 } %v84, 0
+  %v88 = extractvalue { ptr, i64 } %v84, 1
+  %v89 = extractvalue { ptr, i64 } %v86, 0
+  %v90 = extractvalue { ptr, i64 } %v86, 1
+  %v91 = extractvalue { ptr, i64 } %v84, 0
+  %v92 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v91, ptr %v92, align 8
+  %v93 = call ptr @"runtime.concatstrings"(ptr %v87, i64 %v88, ptr %v89, i64 %v90, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v94 = add i64 %v88, %v90
+  %v95 = insertvalue { ptr, i64 } zeroinitializer, ptr %v93, 0
+  %v96 = insertvalue { ptr, i64 } %v95, i64 %v94, 1
+  store { ptr, i64 } %v96, ptr %v0, align 8
+  %v97 = extractvalue { ptr, i64 } %v96, 0
+  %v98 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v97, ptr %v98, align 8
+  %v99 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v100 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v101 = insertvalue { ptr, ptr } %v100, ptr %v99, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v101, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb23:
+  %v102 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v102, align 8
+  %v103 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v103, align 8
+  %v104 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v104, align 8
+  %v105 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v106 = extractvalue { ptr, i64 } %v105, 0
+  %v107 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v106, ptr %v107, align 8
+  %v108 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v109 = getelementptr inbounds i8, ptr %v108, i64 0
+  %v110 = extractvalue { ptr, i64 } %v105, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v109, ptr %v110, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v105, ptr %v109, align 8
+  %v111 = getelementptr inbounds i8, ptr %v108, i64 16
+  store i64 0, ptr %v111, align 8
+  %v112 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v113 = insertvalue { ptr, ptr } %v112, ptr %v108, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v113, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb24:
+  %v114 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v114, align 8
+  %v115 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v115, align 8
+  %v116 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v116, align 8
+  %v117 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v118 = and i64 %v119, 31
+  %v120 = extractvalue { ptr, i64 } %v117, 0
+  %v121 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v120, ptr %v121, align 8
+  %v122 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v123 = getelementptr inbounds i8, ptr %v122, i64 0
+  %v124 = extractvalue { ptr, i64 } %v117, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v123, ptr %v124, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  store { ptr, i64 } %v117, ptr %v123, align 8
+  %v125 = getelementptr inbounds i8, ptr %v122, i64 16
+  store i64 %v118, ptr %v125, align 8
+  %v126 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.ptr.<hash>", 0
+  %v127 = insertvalue { ptr, ptr } %v126, ptr %v122, 1
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.gopanic"({ ptr, ptr } %v127, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb25:
+  %v128 = call ptr @"runtime.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v129 = getelementptr inbounds i8, ptr %v128, i64 0
+  store ptr %v12, ptr %v129, align 8
+  %v130 = ptrtoint ptr @"main.PureReflectMethodByName$resume" to i64
+  %v131 = getelementptr inbounds i8, ptr %v128, i64 8
+  store i64 %v130, ptr %v131, align 8
+  %v132 = getelementptr inbounds i8, ptr %v128, i64 16
+  store i32 1, ptr %v132, align 4
+  %v133 = getelementptr inbounds i8, ptr %v128, i64 20
+  store i32 524293, ptr %v133, align 4
+  %v134 = getelementptr inbounds i8, ptr %v128, i64 24
+  store i64 %arg1, ptr %v134, align 8
+  store ptr %v128, ptr %v11, align 8
+  ret i64 undef
+bb26:
+  %v135 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v135, align 8
+  %v136 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v136, align 8
+  %v137 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v137, align 8
+  call void @"runtime.gcPush3"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v138 = extractvalue { ptr, ptr, i64 } %v10, 0
+  %v139 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v138, ptr %v139, align 8
+  %v140 = extractvalue { ptr, ptr, i64 } %v10, 1
+  %v141 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v140, ptr %v141, align 8
+  %v142 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v143 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v142, 0
+  %v144 = insertvalue { ptr, i64, i64 } %v143, i64 1, 1
+  %v36 = insertvalue { ptr, i64, i64 } %v144, i64 1, 2
+  %v19 = extractvalue { ptr, i64, i64 } %v36, 0
+  store i64 %arg1, ptr %v0, align 8
+  %v145 = extractvalue { ptr, i64, i64 } %v36, 0
+  %v146 = getelementptr i8, ptr %v1, i64 32
+  store ptr %v145, ptr %v146, align 8
+  %v147 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v148 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v16 = insertvalue { ptr, ptr } %v148, ptr %v147, 1
+  %v149 = extractvalue { ptr, ptr } %v16, 0
+  %v150 = icmp eq ptr %v149, null
+  br i1 %v150, label %bb5, label %bb4
+bb27:
+  %v151 = call ptr @"runtime.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v152 = getelementptr inbounds i8, ptr %v151, i64 0
+  store ptr %v37, ptr %v152, align 8
+  %v153 = ptrtoint ptr @"main.PureReflectMethodByName$resume" to i64
+  %v154 = getelementptr inbounds i8, ptr %v151, i64 8
+  store i64 %v153, ptr %v154, align 8
+  %v155 = getelementptr inbounds i8, ptr %v151, i64 16
+  store i32 2, ptr %v155, align 4
+  %v156 = getelementptr inbounds i8, ptr %v151, i64 20
+  store i32 524293, ptr %v156, align 4
+  store ptr %v151, ptr %v11, align 8
+  ret i64 undef
+bb28:
+  %v157 = extractvalue { ptr, i64, i64 } %v35, 1
+  %v158 = icmp uge i64 0, %v157
+  %v159 = call i1 @"llvm.expect.i1"(i1 %v158, i1 false)
+  br i1 %v159, label %bb32, label %bb33
+bb29:
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v18, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store { ptr, ptr, i64 } %v17, ptr %v18, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v18, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb31
+bb30:
+  store { ptr, ptr, i64 } %v17, ptr %v18, align 8
+  br label %bb31
+bb31:
+  %v119 = extractvalue { ptr, ptr, i64 } %v10, 2
+  %v160 = and i64 %v119, 31
+  %v161 = icmp ne i64 %v160, 19
+  %v162 = call i1 @"llvm.expect.i1"(i1 %v161, i1 false)
+  br i1 %v162, label %bb24, label %bb7
+bb32:
+  call void @"runtime.checkBounds"(i64 0, i64 %v157, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb33:
+  %v163 = extractvalue { ptr, i64, i64 } %v35, 0
+  %v164 = getelementptr inbounds [24 x i8], ptr %v163, i64 0
+  %v61 = load { ptr, ptr, i64 }, ptr %v164, align 8
+  %v165 = extractvalue { ptr, ptr, i64 } %v61, 2
+  %v166 = and i64 %v165, 31
+  %v41 = extractvalue { ptr, ptr, i64 } %v61, 1
+  switch i64 %v166, label %bb21 [
+    i64 2, label %bb19
+    i64 3, label %bb18
+    i64 4, label %bb17
+    i64 5, label %bb16
+    i64 6, label %bb15
+  ]
+bb34:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb35:
+  %v52 = load i64, ptr %v41, align 8
+  br label %bb20
+bb36:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb37:
+  %v167 = load i32, ptr %v41, align 4
+  %v53 = sext i32 %v167 to i64
+  br label %bb20
+bb38:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb39:
+  %v168 = load i16, ptr %v41, align 2
+  %v54 = sext i16 %v168 to i64
+  br label %bb20
+bb40:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb41:
+  %v169 = load i8, ptr %v41, align 1
+  %v55 = sext i8 %v169 to i64
+  br label %bb20
+bb42:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb43:
+  %v56 = load i64, ptr %v41, align 8
+  br label %bb20
+bb44:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb14
+bb45:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb13
+}
+
+define hidden i64 @"main.AsyncReflectMakeFunc"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [48 x i8], align 8
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v0, i8 0, i64 16, i1 false)
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr null, 1
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 16, i1 false)
+  store { ptr, ptr } %v3, ptr %v0, align 8
+  %v4 = icmp eq ptr %v0, null
+  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
+  br i1 %v5, label %bb8, label %bb9
+bb1:
+  %v6 = phi ptr [ %v7, %bb2 ], [ %v8, %bb4 ], [ %v9, %bb6 ]
+  %v10 = phi i32 [ 1, %bb2 ], [ 2, %bb4 ], [ 3, %bb6 ]
+  %v11 = phi ptr [ %arg0, %bb2 ], [ %arg0, %bb4 ], [ null, %bb6 ]
+  %v12 = phi i64 [ %arg1, %bb2 ], [ %arg1, %bb4 ], [ undef, %bb6 ]
+  %v13 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v6, ptr %v13, align 8
+  %v14 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v11, ptr %v14, align 8
+  %v15 = call ptr @"runtime.coroAllocFrame"(i64 40, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v16 = getelementptr inbounds i8, ptr %v15, i64 0
+  store ptr %v6, ptr %v16, align 8
+  %v17 = ptrtoint ptr @"main.AsyncReflectMakeFunc$resume" to i64
+  %v18 = getelementptr inbounds i8, ptr %v15, i64 8
+  store i64 %v17, ptr %v18, align 8
+  %v19 = getelementptr inbounds i8, ptr %v15, i64 16
+  store i32 %v10, ptr %v19, align 4
+  %v20 = getelementptr inbounds i8, ptr %v15, i64 20
+  store i32 524293, ptr %v20, align 4
+  %v21 = getelementptr inbounds i8, ptr %v15, i64 24
+  store ptr %v11, ptr %v21, align 8
+  %v22 = getelementptr inbounds i8, ptr %v15, i64 32
+  store i64 %v12, ptr %v22, align 8
+  store ptr %v15, ptr %v23, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret i64 undef
+bb2:
+  br label %bb1
+bb3:
+  %v24 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v25, i1 true, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v8 = load ptr, ptr %v23, align 8
+  %v26 = icmp ne ptr %v8, null
+  %v27 = call i1 @"llvm.expect.i1"(i1 %v26, i1 false)
+  br i1 %v27, label %bb4, label %bb5
+bb4:
+  br label %bb1
+bb5:
+  %v28 = extractvalue { ptr, ptr } %v24, 0
+  %v29 = extractvalue { ptr, ptr } %v24, 1
+  %v30 = icmp eq ptr %v28, @"rtti.type.func.<hash>"
+  %v31 = call i1 @"llvm.expect.i1"(i1 %v30, i1 true)
+  br i1 %v31, label %bb10, label %bb11
+bb6:
+  br label %bb1
+bb7:
+  %v32 = add i64 %v33, 1
+  ret i64 %v32
+bb8:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb9:
+  %v34 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v34, align 8
+  %v35 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v35, align 8
+  %v36 = getelementptr i8, ptr %v1, i64 8
+  store i32 2, ptr %v36, align 4
+  %v37 = getelementptr i8, ptr %v1, i64 12
+  store i32 1, ptr %v37, align 4
+  %v38 = getelementptr i8, ptr %v1, i64 32
+  store ptr null, ptr %v38, align 8
+  %v39 = getelementptr i8, ptr %v1, i64 40
+  store ptr @"rtti.type.interface.<hash>", ptr %v39, align 8
+  call void @"runtime.gcPushN"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v40 = load { ptr, ptr }, ptr %v0, align 8
+  %v41 = extractvalue { ptr, ptr } %v40, 0
+  %v42 = getelementptr i8, ptr %v1, i64 16
+  store ptr %arg0, ptr %v42, align 8
+  %v43 = call { ptr, ptr } @"reflect.toType"(ptr %v41, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v25 = call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v43, ptr @"main.AsyncReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v23 = getelementptr inbounds i8, ptr %arg2, i64 8
+  %v7 = load ptr, ptr %v23, align 8
+  %v44 = icmp ne ptr %v7, null
+  %v45 = call i1 @"llvm.expect.i1"(i1 %v44, i1 false)
+  br i1 %v45, label %bb2, label %bb3
+bb10:
+  %v46 = phi i1 [ true, %bb5 ], [ false, %bb11 ], [ false, %bb12 ], [ %v47, %bb13 ]
+  %v48 = call i1 @"llvm.expect.i1"(i1 %v46, i1 true)
+  br i1 %v48, label %bb14, label %bb15
+bb11:
+  %v49 = icmp eq ptr %v28, null
+  br i1 %v49, label %bb10, label %bb12
+bb12:
+  %v50 = getelementptr i8, ptr %v28, i64 16
+  %v51 = getelementptr i8, ptr @"rtti.type.func.<hash>", i64 16
+  %v52 = load i32, ptr %v50, align 4
+  %v53 = load i32, ptr %v51, align 4
+  %v54 = icmp eq i32 %v52, %v53
+  br i1 %v54, label %bb13, label %bb10
+bb13:
+  %v55 = extractvalue { ptr, ptr } %v24, 1
+  %v56 = getelementptr i8, ptr %v1, i64 24
+  store ptr %v55, ptr %v56, align 8
+  %v47 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v28, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb10
+bb14:
+  %v57 = icmp eq ptr %v29, null
+  %v58 = call i1 @"llvm.expect.i1"(i1 %v57, i1 false)
+  br i1 %v58, label %bb16, label %bb17
+bb15:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v28, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb16:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb17:
+  %v59 = getelementptr i8, ptr %arg2, i64 32
+  store ptr %v29, ptr %v59, align 8
+  %v60 = load ptr, ptr %v29, align 8
+  %v61 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v61, align 8
+  %v62 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v62, align 8
+  %v33 = call i64 (ptr, i64, ptr) %v60(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v9 = load ptr, ptr %v23, align 8
+  %v63 = icmp ne ptr %v9, null
+  %v64 = call i1 @"llvm.expect.i1"(i1 %v63, i1 false)
+  br i1 %v64, label %bb6, label %bb18
+bb18:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb7
+}
+
+define internal i32 @"main.AsyncReflectMakeFunc$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [24 x i8], align 8
+  %v2 = alloca [16 x i8], align 8
+  %v3 = alloca [32 x i8], align 8
+  %v4 = getelementptr inbounds i8, ptr %arg0, i64 8
+  %v5 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v6 = getelementptr inbounds i8, ptr %arg1, i64 16
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 24, i1 false)
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v2, i8 0, i64 16, i1 false)
+  %v7 = load i32, ptr %v6, align 4
+  switch i32 %v7, label %bb7 [
+    i32 1, label %bb9
+    i32 2, label %bb10
+    i32 3, label %bb11
+  ]
+bb1:
+  %v8 = load i64, ptr %v0, align 8
+  br label %bb6
+bb2:
+  %v9 = load { ptr, ptr }, ptr %v2, align 8
+  %v10 = getelementptr inbounds i8, ptr %arg1, i64 24
+  %v11 = load ptr, ptr %v10, align 8
+  %v12 = getelementptr inbounds i8, ptr %arg1, i64 24
+  store ptr null, ptr %v12, align 8
+  %v13 = getelementptr inbounds i8, ptr %arg1, i64 32
+  %v14 = load i64, ptr %v13, align 8
+  br label %bb5
+bb3:
+  %v15 = load { ptr, ptr, i64 }, ptr %v1, align 8
+  %v16 = getelementptr inbounds i8, ptr %arg1, i64 24
+  %v17 = load ptr, ptr %v16, align 8
+  %v18 = getelementptr inbounds i8, ptr %arg1, i64 24
+  store ptr null, ptr %v18, align 8
+  %v19 = getelementptr inbounds i8, ptr %arg1, i64 32
+  %v20 = load i64, ptr %v19, align 8
+  br label %bb4
+bb4:
+  %v21 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v21, align 8
+  %v22 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v22, align 8
+  call void @"runtime.gcPush2"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v23 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v17, ptr %v23, align 8
+  %v24 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v15, i1 true, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v25 = load ptr, ptr %v4, align 8
+  %v26 = icmp ne ptr %v25, null
+  %v27 = call i1 @"llvm.expect.i1"(i1 %v26, i1 false)
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br i1 %v27, label %bb14, label %bb5
+bb5:
+  %v28 = phi ptr [ %v11, %bb2 ], [ %v17, %bb4 ]
+  %v29 = phi i64 [ %v14, %bb2 ], [ %v20, %bb4 ]
+  %v30 = phi { ptr, ptr } [ %v9, %bb2 ], [ %v24, %bb4 ]
+  %v31 = extractvalue { ptr, ptr } %v30, 0
+  %v32 = extractvalue { ptr, ptr } %v30, 1
+  %v33 = icmp eq ptr %v31, @"rtti.type.func.<hash>"
+  %v34 = call i1 @"llvm.expect.i1"(i1 %v33, i1 true)
+  br i1 %v34, label %bb19, label %bb20
+bb6:
+  %v35 = phi i64 [ %v8, %bb1 ], [ %v36, %bb26 ]
+  %v37 = add i64 %v35, 1
+  br label %bb16
+bb7:
+  unreachable
+bb8:
+  %v38 = phi ptr [ %v1, %bb9 ], [ %v2, %bb10 ], [ %v0, %bb11 ]
+  %v39 = load ptr, ptr %v5, align 8
+  %v40 = getelementptr inbounds i8, ptr %v39, i64 8
+  %v41 = load i64, ptr %v40, align 8
+  %v42 = inttoptr i64 %v41 to ptr
+  %v43 = call i32 (ptr, ptr, ptr, ptr) %v42(ptr %arg0, ptr %v39, ptr %v38, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v44 = icmp ne i32 %v43, 0
+  br i1 %v44, label %bb12, label %bb13
+bb9:
+  br label %bb8
+bb10:
+  br label %bb8
+bb11:
+  br label %bb8
+bb12:
+  ret i32 1
+bb13:
+  store ptr null, ptr %v5, align 8
+  call void @"runtime.coroFreeFrame"(ptr %v39, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  switch i32 %v7, label %bb7 [
+    i32 1, label %bb3
+    i32 2, label %bb2
+    i32 3, label %bb1
+  ]
+bb14:
+  store ptr %v25, ptr %v5, align 8
+  store ptr null, ptr %v4, align 8
+  store i32 2, ptr %v6, align 4
+  %v45 = getelementptr inbounds i8, ptr %arg1, i64 24
+  store ptr %v17, ptr %v45, align 8
+  ret i32 1
+bb15:
+  store ptr %v46, ptr %v5, align 8
+  store ptr null, ptr %v4, align 8
+  store i32 3, ptr %v6, align 4
+  ret i32 1
+bb16:
+  %v47 = icmp ne ptr %arg2, null
+  br i1 %v47, label %bb17, label %bb18
+bb17:
+  store i64 %v37, ptr %arg2, align 8
+  br label %bb18
+bb18:
+  ret i32 0
+bb19:
+  %v48 = phi i1 [ true, %bb5 ], [ false, %bb20 ], [ false, %bb21 ], [ %v49, %bb22 ]
+  %v50 = call i1 @"llvm.expect.i1"(i1 %v48, i1 true)
+  br i1 %v50, label %bb23, label %bb24
+bb20:
+  %v51 = icmp eq ptr %v31, null
+  br i1 %v51, label %bb19, label %bb21
+bb21:
+  %v52 = getelementptr i8, ptr %v31, i64 16
+  %v53 = getelementptr i8, ptr @"rtti.type.func.<hash>", i64 16
+  %v54 = load i32, ptr %v52, align 4
+  %v55 = load i32, ptr %v53, align 4
+  %v56 = icmp eq i32 %v54, %v55
+  br i1 %v56, label %bb22, label %bb19
+bb22:
+  %v57 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v57, align 8
+  %v58 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v58, align 8
+  call void @"runtime.gcPush2"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v59 = getelementptr i8, ptr %v3, i64 16
+  store ptr %v28, ptr %v59, align 8
+  %v60 = extractvalue { ptr, ptr } %v30, 1
+  %v61 = getelementptr i8, ptr %v3, i64 24
+  store ptr %v60, ptr %v61, align 8
+  %v49 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v31, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb19
+bb23:
+  %v62 = icmp eq ptr %v32, null
+  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
+  br i1 %v63, label %bb25, label %bb26
+bb24:
+  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v31, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb25:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb26:
+  %v64 = getelementptr i8, ptr %arg3, i64 32
+  store ptr %v32, ptr %v64, align 8
+  %v65 = load ptr, ptr %v32, align 8
+  %v36 = call i64 (ptr, i64, ptr) %v65(ptr %v28, i64 %v29, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v46 = load ptr, ptr %v4, align 8
+  %v66 = icmp ne ptr %v46, null
+  %v67 = call i1 @"llvm.expect.i1"(i1 %v66, i1 false)
+  br i1 %v67, label %bb15, label %bb6
+}
+
+define hidden i32 @"main.PureReflectMakeFunc"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = alloca [16 x i8], align 8
+  %v1 = alloca [40 x i8], align 8
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v0, i8 0, i64 16, i1 false)
+  %v2 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.func.<hash>", 0
+  %v3 = insertvalue { ptr, ptr } %v2, ptr null, 1
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 16, i1 false)
+  store { ptr, ptr } %v3, ptr %v0, align 8
+  %v4 = icmp eq ptr %v0, null
+  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
+  br i1 %v5, label %bb8, label %bb9
+bb1:
+  %v6 = phi ptr [ %v7, %bb2 ], [ %v8, %bb4 ], [ %v9, %bb6 ]
+  %v10 = phi i32 [ 1, %bb2 ], [ 2, %bb4 ], [ 3, %bb6 ]
+  %v11 = phi i32 [ %arg0, %bb2 ], [ %arg0, %bb4 ], [ undef, %bb6 ]
+  %v12 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v6, ptr %v12, align 8
+  %v13 = call ptr @"runtime.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v14 = getelementptr inbounds i8, ptr %v13, i64 0
+  store ptr %v6, ptr %v14, align 8
+  %v15 = ptrtoint ptr @"main.PureReflectMakeFunc$resume" to i64
+  %v16 = getelementptr inbounds i8, ptr %v13, i64 8
+  store i64 %v15, ptr %v16, align 8
+  %v17 = getelementptr inbounds i8, ptr %v13, i64 16
+  store i32 %v10, ptr %v17, align 4
+  %v18 = getelementptr inbounds i8, ptr %v13, i64 20
+  store i32 262149, ptr %v18, align 4
+  %v19 = getelementptr inbounds i8, ptr %v13, i64 24
+  store i32 %v11, ptr %v19, align 4
+  store ptr %v13, ptr %v20, align 8
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i32 undef
+bb2:
+  br label %bb1
+bb3:
+  %v21 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v22, i1 true, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v8 = load ptr, ptr %v20, align 8
+  %v23 = icmp ne ptr %v8, null
+  %v24 = call i1 @"llvm.expect.i1"(i1 %v23, i1 false)
+  br i1 %v24, label %bb4, label %bb5
+bb4:
+  br label %bb1
+bb5:
+  %v25 = extractvalue { ptr, ptr } %v21, 0
+  %v26 = extractvalue { ptr, ptr } %v21, 1
+  %v27 = icmp eq ptr %v25, @"rtti.type.func.<hash>"
+  %v28 = call i1 @"llvm.expect.i1"(i1 %v27, i1 true)
+  br i1 %v28, label %bb10, label %bb11
+bb6:
+  br label %bb1
+bb7:
+  %v29 = add i32 %v30, 1
+  ret i32 %v29
+bb8:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb9:
+  %v31 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v31, align 8
+  %v32 = getelementptr i8, ptr %v1, i64 8
+  store i32 1, ptr %v32, align 4
+  %v33 = getelementptr i8, ptr %v1, i64 12
+  store i32 1, ptr %v33, align 4
+  %v34 = getelementptr i8, ptr %v1, i64 24
+  store ptr null, ptr %v34, align 8
+  %v35 = getelementptr i8, ptr %v1, i64 32
+  store ptr @"rtti.type.interface.<hash>", ptr %v35, align 8
+  call void @"runtime.gcPushN"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v36 = load { ptr, ptr }, ptr %v0, align 8
+  %v37 = extractvalue { ptr, ptr } %v36, 0
+  %v38 = call { ptr, ptr } @"reflect.toType"(ptr %v37, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v22 = call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v38, ptr @"main.PureReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v20 = getelementptr inbounds i8, ptr %arg1, i64 8
+  %v7 = load ptr, ptr %v20, align 8
+  %v39 = icmp ne ptr %v7, null
+  %v40 = call i1 @"llvm.expect.i1"(i1 %v39, i1 false)
+  br i1 %v40, label %bb2, label %bb3
+bb10:
+  %v41 = phi i1 [ true, %bb5 ], [ false, %bb11 ], [ false, %bb12 ], [ %v42, %bb13 ]
+  %v43 = call i1 @"llvm.expect.i1"(i1 %v41, i1 true)
+  br i1 %v43, label %bb14, label %bb15
+bb11:
+  %v44 = icmp eq ptr %v25, null
+  br i1 %v44, label %bb10, label %bb12
+bb12:
+  %v45 = getelementptr i8, ptr %v25, i64 16
+  %v46 = getelementptr i8, ptr @"rtti.type.func.<hash>", i64 16
+  %v47 = load i32, ptr %v45, align 4
+  %v48 = load i32, ptr %v46, align 4
+  %v49 = icmp eq i32 %v47, %v48
+  br i1 %v49, label %bb13, label %bb10
+bb13:
+  %v50 = extractvalue { ptr, ptr } %v21, 1
+  %v51 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v50, ptr %v51, align 8
+  %v42 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v25, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb10
+bb14:
+  %v52 = icmp eq ptr %v26, null
+  %v53 = call i1 @"llvm.expect.i1"(i1 %v52, i1 false)
+  br i1 %v53, label %bb16, label %bb17
+bb15:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v25, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb16:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  unreachable
+bb17:
+  %v54 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v26, ptr %v54, align 8
+  %v55 = load ptr, ptr %v26, align 8
+  %v56 = getelementptr i8, ptr %v1, i64 16
+  store ptr null, ptr %v56, align 8
+  %v30 = call i32 (i32, i32, ptr) %v55(i32 %arg0, i32 2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v9 = load ptr, ptr %v20, align 8
+  %v57 = icmp ne ptr %v9, null
+  %v58 = call i1 @"llvm.expect.i1"(i1 %v57, i1 false)
+  br i1 %v58, label %bb6, label %bb18
+bb18:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb7
+}
+
+define hidden i64 @"main.pureAddRef"(i64 %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = add i64 %arg0, %arg1
+  ret i64 %v0
+}
+
+define hidden i64 @"(*main.refWorker).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb2:
+  %v2 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v3 = load i64, ptr %v2, align 8
+  %v4 = call i64 @"main.pureAddRef"(i64 %arg1, i64 %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret i64 %v4
+}

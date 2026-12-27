@@ -84,8 +84,15 @@ func (fl *funcLowerer) devirtualizeLocalFuncAddrCalls() {
 			}
 			callee := fl.vals[v.args[0]]
 			if callee != nil && !callee.dead && callee.op == OpFuncAddr && callee.flags&FlagExternWeak == 0 {
-				v.op = OpCall
-				v.auxSym = callee.auxSym
+				sym := fl.b.pkg.Symbol(callee.auxSym)
+				if targetSym, flags, ok := fl.b.foreignDeclCallInfo(sym); ok {
+					v.op = OpForeignCall
+					v.auxSym = fl.b.internSym(targetSym)
+					v.flags |= flags
+				} else {
+					v.op = OpCall
+					v.auxSym = callee.auxSym
+				}
 				v.args = v.args[1:]
 			}
 		}

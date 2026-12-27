@@ -100,14 +100,13 @@ func (fl *funcLowerer) lowerExprAs(e ast.Expr, dstType gotypes.Type) int {
 	if isUntypedNil(srcT) {
 		return fl.emitConstNil(fl.b.types.lower(dstType))
 	}
-	if iface, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Interface); ok && iface.NumMethods() == 0 {
-		if fn, id := fl.directFuncExpr(e); fn != nil {
-			sym, sig := fl.resolveFuncRef(id, fn)
-			if nativeTID, _, ok := fl.b.ensureForeignNativeDecl(fn, sym, sig); ok {
-				val := fl.emitFuncAddr(fn, sym, sig, nativeTID, e.Pos())
-				return fl.emitAssignConvert(val, fl.exprConcreteType(e), dstType, e.Pos())
-			}
+	if fl.b.tpkg.Type(dstType).IsNativeFunc() {
+		if val, ok := fl.tryLowerDirectExternalNativeFunc(e, dstType); ok {
+			return val
 		}
+	}
+	if val, ok := fl.tryLowerVariadicNativeAnyBox(e, dstType); ok {
+		return val
 	}
 	val := fl.lowerExpr(e)
 	return fl.emitAssignConvert(val, fl.exprConcreteType(e), dstType, e.Pos())
@@ -258,8 +257,10 @@ func (fl *funcLowerer) emitAssignConvert(val int, srcType, dstType gotypes.Type,
 		return res[0]
 	}
 
-	// Converting a Go function value to a native cdecl/stdcall function type marks HasCCallback.
-	if dstT.IsNativeFunc() && srcT.Kind() == TypeFunc && !srcT.IsNativeFunc() {
+	// Converting a Go function value to a native cdecl/stdcall function type marks HasCCallback
+	// unless val is already an external non-export native C/stdcall symbol.
+	if dstT.IsNativeFunc() && srcT.Kind() == TypeFunc && !srcT.IsNativeFunc() &&
+		!fl.isExternalNativeFuncAddr(val, dstT.CallConv()) {
 		fl.b.hasCCallback = true
 	}
 

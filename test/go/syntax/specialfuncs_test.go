@@ -94,6 +94,63 @@ func TestSpecialFuncs5FormMatrix(t *testing.T) {
 			clFMA(3, 4, 5) != 17 || rvFMA[0].Float() != 17 {
 			t.Fatalf("math.FMA 5-form mismatch")
 		}
+
+		// All hardware-lowered unary math.* bodies across funcval, interface, closure,
+		// and reflect.Call, including IEEE-754 edge cases (-0.0, NaN, +/-Inf, ties).
+		negZero := math.Copysign(0, -1)
+		unaryCases := []struct {
+			name string
+			fn   func(float64) float64
+			in   float64
+			want float64
+		}{
+			{"Sqrt_negzero", math.Sqrt, negZero, negZero},
+			{"Sqrt_nan", math.Sqrt, -1.0, math.NaN()},
+			{"Sqrt_posinf", math.Sqrt, math.Inf(1), math.Inf(1)},
+			{"Abs_negzero", math.Abs, negZero, 0.0},
+			{"Abs_neginf", math.Abs, math.Inf(-1), math.Inf(1)},
+			{"Floor_pos", math.Floor, 2.7, 2.0},
+			{"Floor_neg", math.Floor, -2.3, -3.0},
+			{"Floor_negzero", math.Floor, negZero, negZero},
+			{"Ceil_pos", math.Ceil, 2.3, 3.0},
+			{"Ceil_neg", math.Ceil, -2.7, -2.0},
+			{"Ceil_negfrac", math.Ceil, -0.5, negZero},
+			{"Trunc_pos", math.Trunc, 2.9, 2.0},
+			{"Trunc_neg", math.Trunc, -2.9, -2.0},
+			{"Trunc_negfrac", math.Trunc, -0.5, negZero},
+			{"Round_half_pos", math.Round, 2.5, 3.0},
+			{"Round_half_neg", math.Round, -2.5, -3.0},
+			{"Round_negsmall", math.Round, -0.4, negZero},
+			{"RoundToEven_even", math.RoundToEven, 2.5, 2.0},
+			{"RoundToEven_odd", math.RoundToEven, 3.5, 4.0},
+			{"RoundToEven_neg_even", math.RoundToEven, -2.5, -2.0},
+			{"RoundToEven_neg_odd", math.RoundToEven, -3.5, -4.0},
+		}
+		sameFloat := func(a, b float64) bool {
+			if math.IsNaN(a) && math.IsNaN(b) {
+				return true
+			}
+			return math.Float64bits(a) == math.Float64bits(b)
+		}
+		for _, tc := range unaryCases {
+			fv := tc.fn
+			var anyFn any = tc.fn
+			var ifc f64UnaryCaller = f64UnaryWrap{fn: tc.fn}
+			cl := func(v float64) float64 { return fv(v) }
+			rv := reflect.ValueOf(tc.fn).Call([]reflect.Value{reflect.ValueOf(tc.in)})
+			for form, got := range map[string]float64{
+				"funcval":   fv(tc.in),
+				"any":       anyFn.(func(float64) float64)(tc.in),
+				"interface": ifc.Call(tc.in),
+				"closure":   cl(tc.in),
+				"reflect":   rv[0].Float(),
+			} {
+				if !sameFloat(got, tc.want) {
+					t.Fatalf("%s (%s): got %v (0x%x), want %v (0x%x)",
+						tc.name, form, got, math.Float64bits(got), tc.want, math.Float64bits(tc.want))
+				}
+			}
+		}
 	})
 
 	t.Run("math_bits_onescount64_rotateleft64", func(t *testing.T) {

@@ -55,9 +55,9 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 			v := b.Value(vi)
 			switch v.Op() {
 			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect,
-				goir.OpDeferRun, goir.OpGoSpawn, goir.OpForeignCall:
+				goir.OpDeferRun, goir.OpGoSpawn:
 				return true
-			case goir.OpPreemptCheck:
+			case goir.OpForeignCall, goir.OpPreemptCheck:
 				if !v.HasFlag(goir.FlagNonBlock) {
 					return true
 				}

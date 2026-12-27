@@ -171,7 +171,13 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or bare-metal
 	// freestanding C call -> direct zero-overhead call (no inCSince, no TLS,
 	// no CFence, no DWARF EH landingpad, no GC safepoint).
-	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && directive.IsAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
+	calleeNonBlock := false
+	if !isIndirect {
+		if callee := fl.pl.pkg.Func(cSym); callee.Valid() && callee.Policy()&goir.PolicyNonBlocking != 0 {
+			calleeNonBlock = true
+		}
+	}
+	if v.HasFlag(goir.FlagNonBlock) || calleeNonBlock || (!isIndirect && directive.IsAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
 		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		return fl.bindCallResults(v, ls, callID, sretSlot)
@@ -181,8 +187,11 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	keepAlives := fl.collectCallKeepAlivesFrom(v, argStart)
 	needEnter := !v.HasFlag(goir.FlagNoEnterC)
 	needExit := !v.HasFlag(goir.FlagNoExitC)
-	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !directive.IsNoCFenceC(cSym)) &&
-		(v.HasFlag(goir.FlagCWrapSafe) || (fl.pl.facts != nil && fl.pl.facts.HasCCallback()))
+	cfenceActive := v.HasFlag(goir.FlagCWrapSafe)
+	if fl.pl.facts != nil {
+		cfenceActive = fl.pl.facts.HasCCallback() || fl.pl.facts.ProgramCaps().PluginHostOpenWorld
+	}
+	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !directive.IsNoCFenceC(cSym)) && cfenceActive
 
 	tlsLayout := gc.TLSLayoutForTarget(fl.tl.wordSize, fl.tl.addrSize)
 	tlsVal := fl.emitTLSLoad(fl.curBlk)
