@@ -523,14 +523,47 @@ func mapdelete_faststr(t, mRaw unsafe.Pointer, ky string) {
 	}
 }
 
+func fsMapAccessFastU64(t, mRaw unsafe.Pointer, key uint64) (unsafe.Pointer, bool) {
+	if mRaw == nil {
+		_, elemSz, _, _, _ := fsMapSizes(t)
+		return fsZeroElem(elemSz), false
+	}
+	mp := (*fsMap)(mRaw)
+	if mp.count == 0 || mp.keySize != 8 {
+		return fsZeroElem(mp.elemSize), false
+	}
+	for i := 0; i < mp.cap; i++ {
+		if *(*byte)(unsafe.Add(mp.used, i)) != 0 && *(*uint64)(fsSlotKey(mp, i)) == key {
+			return fsSlotElem(mp, i), true
+		}
+	}
+	return fsZeroElem(mp.elemSize), false
+}
+
+func fsMapAccessFastU32(t, mRaw unsafe.Pointer, key uint32) (unsafe.Pointer, bool) {
+	if mRaw == nil {
+		_, elemSz, _, _, _ := fsMapSizes(t)
+		return fsZeroElem(elemSz), false
+	}
+	mp := (*fsMap)(mRaw)
+	if mp.count == 0 || mp.keySize != 4 {
+		return fsZeroElem(mp.elemSize), false
+	}
+	for i := 0; i < mp.cap; i++ {
+		if *(*byte)(unsafe.Add(mp.used, i)) != 0 && *(*uint32)(fsSlotKey(mp, i)) == key {
+			return fsSlotElem(mp, i), true
+		}
+	}
+	return fsZeroElem(mp.elemSize), false
+}
+
 func mapaccess1_fast64(t, mRaw unsafe.Pointer, key uint64) unsafe.Pointer {
-	k := key
-	return mapaccess1(t, mRaw, unsafe.Pointer(&k))
+	p, _ := fsMapAccessFastU64(t, mRaw, key)
+	return p
 }
 
 func mapaccess2_fast64(t, mRaw unsafe.Pointer, key uint64) (unsafe.Pointer, bool) {
-	k := key
-	return mapaccess2(t, mRaw, unsafe.Pointer(&k))
+	return fsMapAccessFastU64(t, mRaw, key)
 }
 
 func mapassign_fast64(t, mRaw unsafe.Pointer, key uint64) unsafe.Pointer {
@@ -539,18 +572,37 @@ func mapassign_fast64(t, mRaw unsafe.Pointer, key uint64) unsafe.Pointer {
 }
 
 func mapdelete_fast64(t, mRaw unsafe.Pointer, key uint64) {
-	k := key
-	mapdelete(t, mRaw, unsafe.Pointer(&k))
+	_ = t
+	if mRaw == nil {
+		return
+	}
+	mp := (*fsMap)(mRaw)
+	if mp.count == 0 || mp.keySize != 8 {
+		return
+	}
+	for i := 0; i < mp.cap; i++ {
+		if *(*byte)(unsafe.Add(mp.used, i)) != 0 {
+			kp := fsSlotKey(mp, i)
+			if *(*uint64)(kp) == key {
+				*(*byte)(unsafe.Add(mp.used, i)) = 0
+				*(*uint64)(kp) = 0
+				if mp.elemSize > 0 {
+					memclrNoHeapPointers(fsSlotElem(mp, i), mp.elemSize)
+				}
+				mp.count--
+				return
+			}
+		}
+	}
 }
 
 func mapaccess1_fast32(t, mRaw unsafe.Pointer, key uint32) unsafe.Pointer {
-	k := key
-	return mapaccess1(t, mRaw, unsafe.Pointer(&k))
+	p, _ := fsMapAccessFastU32(t, mRaw, key)
+	return p
 }
 
 func mapaccess2_fast32(t, mRaw unsafe.Pointer, key uint32) (unsafe.Pointer, bool) {
-	k := key
-	return mapaccess2(t, mRaw, unsafe.Pointer(&k))
+	return fsMapAccessFastU32(t, mRaw, key)
 }
 
 func mapassign_fast32(t, mRaw unsafe.Pointer, key uint32) unsafe.Pointer {
@@ -559,8 +611,28 @@ func mapassign_fast32(t, mRaw unsafe.Pointer, key uint32) unsafe.Pointer {
 }
 
 func mapdelete_fast32(t, mRaw unsafe.Pointer, key uint32) {
-	k := key
-	mapdelete(t, mRaw, unsafe.Pointer(&k))
+	_ = t
+	if mRaw == nil {
+		return
+	}
+	mp := (*fsMap)(mRaw)
+	if mp.count == 0 || mp.keySize != 4 {
+		return
+	}
+	for i := 0; i < mp.cap; i++ {
+		if *(*byte)(unsafe.Add(mp.used, i)) != 0 {
+			kp := fsSlotKey(mp, i)
+			if *(*uint32)(kp) == key {
+				*(*byte)(unsafe.Add(mp.used, i)) = 0
+				*(*uint32)(kp) = 0
+				if mp.elemSize > 0 {
+					memclrNoHeapPointers(fsSlotElem(mp, i), mp.elemSize)
+				}
+				mp.count--
+				return
+			}
+		}
+	}
 }
 
 func mapclear(t, mRaw unsafe.Pointer) {

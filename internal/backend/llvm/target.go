@@ -39,6 +39,7 @@ type resolvedTarget struct {
 	isELF              bool
 	isCOFF             bool
 	isWasm             bool
+	isAArch64          bool
 	isEmbedded         bool
 	isBigEndian        bool
 	defaultPersonality string
@@ -98,8 +99,14 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 		rt.isELF = true
 	}
 
-	if rt.cpu == "" && rt.isMachO &&
-		(strings.HasPrefix(lt, "arm64-") || strings.HasPrefix(lt, "aarch64-")) &&
+	archPrefix := lt
+	if dash := strings.IndexByte(archPrefix, '-'); dash >= 0 {
+		archPrefix = archPrefix[:dash]
+	}
+	rt.isAArch64 = archPrefix == "arm64" || archPrefix == "arm64e" || archPrefix == "arm64_32" ||
+		archPrefix == "aarch64" || archPrefix == "aarch64_be"
+
+	if rt.cpu == "" && rt.isMachO && rt.isAArch64 &&
 		(strings.Contains(lt, "macosx") || strings.Contains(lt, "darwin")) {
 		// Every Apple Silicon macOS host implements at least Apple M1; matching
 		// clang's default arm64-apple-macosx CPU enables M1 scheduling and ISA.

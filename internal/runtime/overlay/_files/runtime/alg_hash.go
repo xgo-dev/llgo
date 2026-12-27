@@ -254,13 +254,11 @@ func f64hash(p unsafe.Pointer, seed uintptr) uintptr {
 }
 
 func c64hash(p unsafe.Pointer, seed uintptr) uintptr {
-	f := (*[2]float32)(p)
-	return f32hash(unsafe.Pointer(&f[1]), f32hash(unsafe.Pointer(&f[0]), seed))
+	return f32hash(unsafe.Add(p, unsafe.Sizeof(float32(0))), f32hash(p, seed))
 }
 
 func c128hash(p unsafe.Pointer, seed uintptr) uintptr {
-	f := (*[2]float64)(p)
-	return f64hash(unsafe.Pointer(&f[1]), f64hash(unsafe.Pointer(&f[0]), seed))
+	return f64hash(unsafe.Add(p, unsafe.Sizeof(float64(0))), f64hash(p, seed))
 }
 
 func rtHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
