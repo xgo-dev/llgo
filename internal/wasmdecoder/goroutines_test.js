@@ -212,6 +212,31 @@ for (const width of [4, 8]) {
     const records = await globalThis.LLGoWasmGoroutines.read(f.plugin, f.module, f.context, 'stop');
     assert.deepEqual(records.map(r => r.id), ['2']);
   });
+
+  test(`Memory${width * 8} respects updated g_size and sched_main_inited (${width === 8 ? 232 : 164}B)`, async () => {
+    const f = stacklessFixture(width);
+    const shiftedSize = width === 8 ? 232 : 164;
+    const key = width === 8 ? 'offsets_64' : 'offsets_32';
+    f.module.layout = {
+      ...f.module.layout,
+      goroutine: {
+        ...f.module.layout.goroutine,
+        [key]: {
+          ...f.module.layout.goroutine[key],
+          g_size: shiftedSize,
+          sched_main_inited: shiftedSize,
+        },
+      },
+    };
+    // Clear old mainInited slot and set only the shifted +232/+164 slot.
+    f.u8(f.addrs.schedAddr + f.offs.sched_main_inited, 0);
+    f.u8(f.addrs.schedAddr + shiftedSize, 1);
+    f.reads.length = 0;
+    const records = await globalThis.LLGoWasmGoroutines.read(f.plugin, f.module, f.context, 'stop');
+    assert.deepEqual(records.map(r => r.id), ['1', '2']);
+    assert.ok(f.reads.some(r => r.at === f.addrs.schedAddr + shiftedSize && r.size === 1));
+    assert.ok(f.reads.some(r => r.at === f.addrs.g2Addr && r.size === shiftedSize));
+  });
 }
 
 test('stackless goroutine decoder rejects corrupt, cyclic, oversized, and incomplete memory', async t => {
