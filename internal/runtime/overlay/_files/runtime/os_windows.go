@@ -411,3 +411,19 @@ func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
 	}
 	return lo, hi
 }
+
+var (
+	winBootFV          struct{ fn uintptr }
+	winBootPtr         unsafe.Pointer
+	winKernel32DLLName = [13]byte{'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0}
+)
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winGetModuleHandleA stdcall.GetModuleHandleA
+func winGetModuleHandleA(name unsafe.Pointer) uintptr
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname winGetProcAddress stdcall.GetProcAddress
+func winGetProcAddress(mod uintptr, name unsafe.Pointer) unsafe.Pointer

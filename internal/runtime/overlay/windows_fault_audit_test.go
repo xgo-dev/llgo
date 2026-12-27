@@ -25,14 +25,15 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 		freestanding bool
 		wantWinFault bool
 		wantOther    bool
+		wantWinEH    bool
 	}{
-		{"windows", "amd64", false, true, false},
-		{"windows", "amd64", true, false, true},
-		{"windows", "arm64", false, false, true},
-		{"windows", "386", false, false, true},
-		{"darwin", "arm64", false, false, false},
-		{"linux", "amd64", false, false, false},
-		{"wasip1", "wasm", true, false, true},
+		{"windows", "amd64", false, true, false, true},
+		{"windows", "amd64", true, true, false, true},
+		{"windows", "arm64", false, false, true, false},
+		{"windows", "386", false, false, true, false},
+		{"darwin", "arm64", false, false, false, false},
+		{"linux", "amd64", false, false, false, false},
+		{"wasip1", "wasm", true, false, true, false},
 	} {
 		spec := resolveSpec(t, tc.goos, tc.goarch)
 		ps, err := overlay.Resolve("runtime", overlay.Config{
@@ -52,6 +53,9 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 		}
 		if got := slices.Contains(names, "fault_other.go"); got != tc.wantOther {
 			t.Fatalf("%s/%s fs=%v: fault_other.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantOther)
+		}
+		if got := slices.Contains(names, "eh_windows_amd64.go"); got != tc.wantWinEH {
+			t.Fatalf("%s/%s fs=%v: eh_windows_amd64.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantWinEH)
 		}
 	}
 

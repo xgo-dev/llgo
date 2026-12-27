@@ -48,21 +48,3 @@ func winSyscallCallN(fn, n uintptr, a *[20]uintptr) uintptr {
 	gTLS.closureCtx = prevCtx
 	return r
 }
-
-// winRawVoidCall2 invokes a 2-argument Win64 C/stdcall function pointer without
-// entering Go's C-call fence (used for RtlRestoreContext inside ehWinUnwind).
-//
-//go:nosplit
-func winRawVoidCall2(fn, a0, a1 uintptr) {
-	fv := &winBootFV.fn
-	pp := &winBootPtr
-	if mp := gTLS.m; mp != nil {
-		fv = &mp.scratchFV
-		pp = &mp.scratchPtr
-	}
-	*fv = fn
-	*pp = unsafe.Pointer(fv)
-	f := *(*func(uintptr, uintptr))(unsafe.Pointer(pp))
-	*pp = nil
-	f(a0, a1)
-}

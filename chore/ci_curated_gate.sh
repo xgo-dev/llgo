@@ -122,167 +122,10 @@ echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 if ! command -v clang >/dev/null 2>&1; then
   echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
 elif [[ "$MODE" == "windows" ]]; then
-  # Draft PR verification probe: diagnose method.go and exercise all Windows
-  # compatibility targets (faultrecover, memprofile, test/std, test/go, _demo/go,
-  # test/goroot) without short-circuiting on the first failing section.
-  WIN_PROBE_FAIL=0
-
-  echo "==> [win-probe] 1/5: method.go diagnostic (-O0, -O2, instrumented)"
-  MDBG_DIR="$(mktemp -d)"
-  cp "$GOROOT_NATIVE/test/method.go" "$MDBG_DIR/method.go"
-  MDBG_SRC="$(to_native_path "$MDBG_DIR/method.go")"
-  if "$LLGO_ABS" run -O0 -cache-dir="$CACHE_NATIVE" "$MDBG_SRC"; then
-    echo "  method.go -O0: PASS"
-  else
-    echo "  method.go -O0: FAIL (rc=$?)"
-    WIN_PROBE_FAIL=1
-  fi
-  if "$LLGO_ABS" run -O2 -cache-dir="$CACHE_NATIVE" "$MDBG_SRC"; then
-    echo "  method.go -O2: PASS"
-  else
-    echo "  method.go -O2: FAIL (rc=$?)"
-    WIN_PROBE_FAIL=1
-  fi
-  cat > "$MDBG_DIR/repro.go" <<'GOEOF'
-package main
-
-import (
-	"fmt"
-	"runtime/debug"
-)
-
-type A struct{ B }
-type B struct {
-	C
-	*D
-}
-type C int
-func (C) f()  {}
-func (*C) g() {}
-type D int
-func (D) h()  {}
-func (*D) i() {}
-
-func expectPanic(tag string) {
-	r := recover()
-	fmt.Printf("expectPanic[%s]: r=%T %v\n", tag, r, r)
-	if r == nil {
-		panic("expected nil dereference: " + tag)
-	}
-}
-
-func main() {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Printf("OUTER CAUGHT: %T %v\n%s\n", r, r, debug.Stack())
-		}
-	}()
-	var a A
-	fmt.Println("step 1: a.h()")
-	func() {
-		defer expectPanic("a.h")
-		a.h()
-	}()
-	fmt.Println("step 2: A(a).h()")
-	func() {
-		defer expectPanic("A(a).h")
-		A(a).h()
-	}()
-	fmt.Println("step 3: (&a).h()")
-	func() {
-		defer expectPanic("(&a).h")
-		(&a).h()
-	}()
-	fmt.Println("step 4: inline defer")
-	func() {
-		defer func() {
-			r := recover()
-			fmt.Printf("inline defer: r=%T %v\n", r, r)
-		}()
-		a.h()
-	}()
-	fmt.Println("repro DONE")
-}
-GOEOF
-  REPRO_SRC="$(to_native_path "$MDBG_DIR/repro.go")"
-  echo "  running instrumented repro -O0:"
-  "$LLGO_ABS" run -O0 -cache-dir="$CACHE_NATIVE" "$REPRO_SRC" || true
-  python3 - "$MDBG_DIR/method.go" "$MDBG_DIR/method_trace.go" <<'PYEOF'
-import sys
-src = open(sys.argv[1]).read()
-src = src.replace('package main\n', 'package main\nimport (\n\t"fmt"\n\t"runtime/debug"\n)\n', 1)
-src = src.replace('func main() {\n', 'func main() {\n\tdefer func() { if r := recover(); r != nil { fmt.Printf("METHOD_MAIN_CAUGHT: %T %v\\n%s\\n", r, r, debug.Stack()) } }()\n', 1)
-src = src.replace('\tpromotion()\n', '\tfmt.Println("REACHED promotion()")\n\tpromotion()\n\tfmt.Println("FINISHED promotion()")\n', 1)
-open(sys.argv[2], 'w').write(src)
-PYEOF
-  MTRACE_SRC="$(to_native_path "$MDBG_DIR/method_trace.go")"
-  echo "  running traced method.go -O0:"
-  "$LLGO_ABS" run -O0 -cache-dir="$CACHE_NATIVE" "$MTRACE_SRC" || true
-  rm -rf "$MDBG_DIR"
-
-  echo "==> [win-probe] 2/5: verbose faultrecover + memprofile"
-  (
-    cd "$REPO_ROOT/test"
-    "$LLGO_ABS" test -v -count=1 -cache-dir="$CACHE_NATIVE" ./go/faultrecover ./go/memprofile
-  ) || WIN_PROBE_FAIL=1
-
-  echo "==> [win-probe] 3/5: full Section 3 packages + solo ./go/multicore"
-  STD_AND_GO_PKGS=(
-    ./std/archive/tar ./std/archive/zip ./std/bufio ./std/bytes ./std/cmp
-    ./std/compress/flate ./std/compress/gzip ./std/compress/zlib
-    ./std/container/heap ./std/container/list ./std/container/ring
-    ./std/context ./std/crypto/hmac ./std/crypto/md5 ./std/crypto/sha1
-    ./std/crypto/sha256 ./std/crypto/sha512 ./std/encoding/ascii85
-    ./std/encoding/base32 ./std/encoding/base64 ./std/encoding/binary
-    ./std/encoding/csv ./std/encoding/hex ./std/encoding/json
-    ./std/encoding/pem ./std/encoding/xml ./std/errors ./std/flag ./std/fmt
-    ./std/hash/adler32 ./std/hash/crc32 ./std/hash/crc64 ./std/hash/fnv
-    ./std/html ./std/html/template ./std/io ./std/io/fs ./std/iter ./std/maps
-    ./std/math ./std/math/big ./std/math/bits ./std/math/cmplx
-    ./std/math/rand ./std/math/rand/v2 ./std/net ./std/net/http ./std/net/url
-    ./std/os/exec ./std/path ./std/path/filepath ./std/reflect ./std/regexp
-    ./std/regexp/syntax ./std/runtime ./std/runtime/debug ./std/slices
-    ./std/sort ./std/strconv ./std/strings ./std/sync/atomic
-    ./std/text/scanner ./std/text/tabwriter ./std/text/template ./std/time
-    ./std/unicode ./std/unicode/utf16 ./std/unicode/utf8
-    ./go/linkname ./go/reflectmethod ./go/coro ./go/defersemantics
-    ./go/faultrecover ./go/memprofile ./go/reflectabi ./go/runtimeabi
-    ./go/runtimehooks ./go/semantics ./escape/allocs ./escape/noescape_alloc
-    ./coverageprobe
-  )
-  (
-    cd "$REPO_ROOT/test"
-    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${STD_AND_GO_PKGS[@]}"
-  ) || WIN_PROBE_FAIL=1
-  (
-    cd "$REPO_ROOT/test"
-    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./go/multicore
-  ) || WIN_PROBE_FAIL=1
-
-  echo "==> [win-probe] 4/5: _demo/go"
-  (
-    cd "$REPO_ROOT/_demo/go"
-    for d in ./abimethod ./issue1538 ./linkname ./stdlib ./sync ./timer; do
-      echo "  running _demo/go/${d#./}"
-      "$LLGO_ABS" run -cache-dir="$CACHE_NATIVE" "$d" >/dev/null
-    done
-  ) || WIN_PROBE_FAIL=1
-
-  echo "==> [win-probe] 5/5: test/goroot 23 cases"
-  GOROOT_CASES='^(append1|assign|assign1|blank|blank1|cannotassign|cmp|complit|const|const1|const3|empty|env|for|func|heapsampling|helloworld|if|iota|map|method|switch|switch3)\.go$'
-  (
-    cd "$REPO_ROOT/test"
-    go test -count=1 -run '^TestGoRootRunCases$' ./goroot -args \
-      -goroot "$GOROOT_NATIVE" \
-      -llgo "$LLGO_NATIVE" \
-      -dirs . \
-      -directive-mode coverage \
-      -case "$GOROOT_CASES"
-  ) || WIN_PROBE_FAIL=1
-
-  if [[ "$WIN_PROBE_FAIL" -ne 0 ]]; then
-    echo "==> [win-probe] FAILED (continuing to test/e2e before exit)"
-  fi
+  # Draft PR full verification probe: execute chore/ci_full_compat.sh --mode windows
+  # (all 68 test/std + 11 test/go + 23 test/goroot + 6 _demo/go targets) on
+  # windows-2022 before restoring the fast symmetric curated gate for final merge.
+  bash "$REPO_ROOT/chore/ci_full_compat.sh" --llgo "$LLGO_ABS" --cache-dir "$CACHE_ABS" --mode windows
 else
   CURATED_PKGS=(
     ./std/bytes
@@ -325,9 +168,9 @@ else
   )
   echo "==> [gate] curated test/std + test/go + test/escape passed ($(( $(date +%s) - T0 ))s)"
 
-  # Verify upstream GOROOT heapsampling.go runtime MemProfile backtraces.
+  # Verify upstream GOROOT heapsampling.go (MemProfile) and method.go (freestanding SEH).
   T0="$(date +%s)"
-  echo "==> [gate] test/goroot run smoke: heapsampling.go"
+  echo "==> [gate] test/goroot run smoke: heapsampling.go, method.go"
   (
     cd "$REPO_ROOT/test"
     go test -count=1 -run '^TestGoRootRunCases$' ./goroot -args \
@@ -335,9 +178,9 @@ else
       -llgo "$LLGO_NATIVE" \
       -dirs . \
       -directive-mode coverage \
-      -case '^heapsampling\.go$'
+      -case '^(heapsampling|method)\.go$'
   )
-  echo "==> [gate] heapsampling.go passed ($(( $(date +%s) - T0 ))s)"
+  echo "==> [gate] heapsampling.go + method.go passed ($(( $(date +%s) - T0 ))s)"
 
   # TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
   T0="$(date +%s)"
@@ -356,8 +199,4 @@ echo "==> [gate] black-box CLI test/e2e/..."
   LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 ./e2e/...
 )
 echo "==> [gate] black-box CLI test/e2e/... passed ($(( $(date +%s) - T0 ))s)"
-if [[ "${WIN_PROBE_FAIL:-0}" -ne 0 ]]; then
-  echo "==> [gate] failing because win-probe reported failures above" >&2
-  exit 1
-fi
 echo "==> [gate] Curated gate complete ($(( $(date +%s) - START_TS ))s)"

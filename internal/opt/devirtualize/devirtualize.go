@@ -464,6 +464,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if opts.IfaceOnly || sharedStd || v.NumArgs() == 0 {
 					continue
 				}
+				// Never synthesize top-level $spec.* clones from IPA-pruned dead
+				// callers: synthesized $spec.* functions are absent from IPA facts
+				// and would leak unhashed external callee references into cached objects.
+				if facts.HasFunc(fn.Sym()) && !facts.Func(fn.Sym()).Reachable() {
+					continue
+				}
 				calleeSym := v.SymName()
 				if calleeSym == "" || calleeSym == fn.Sym() {
 					continue
