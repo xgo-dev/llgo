@@ -5,4 +5,5 @@ package main
 var (
 	wifiSSID     = ""
 	wifiPassword = ""
+	churnAddr    = "192.168.1.1:80"
 )

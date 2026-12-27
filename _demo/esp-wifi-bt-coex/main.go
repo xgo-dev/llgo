@@ -16,6 +16,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
@@ -145,8 +146,12 @@ func main() {
 
 	// The WiFi worker: one HTTP fetch every two seconds while the A2DP
 	// media task consumes the ring. The fetch failure (not the stream) is
-	// the coexistence failure signal this probe watches.
-	type churnStats struct{ tries, fails int }
+	// the coexistence failure signal this probe watches. A running
+	// wifi.Scan takes the STA off its channel, so a fetch that falls in
+	// that window is expected to fail: it is counted separately and does
+	// not mask the coexistence signal.
+	type churnStats struct{ tries, fails, duringScan int }
+	var scanning int32
 	churnStop := make(chan bool)
 	churnErrs := make(chan churnStats, 1)
 	go func() {
@@ -161,7 +166,11 @@ func main() {
 			if wifiUp {
 				st.tries++
 				if !httpFetch() {
-					st.fails++
+					if atomic.LoadInt32(&scanning) != 0 {
+						st.duringScan++
+					} else {
+						st.fails++
+					}
 				}
 			}
 			time.Sleep(2 * time.Second)
@@ -186,7 +195,9 @@ func main() {
 		}
 		n := 0
 		for {
-			ev, err := sub.Next(5000)
+			// The inquiry window is 4 s and the closing state event can
+			// trail it; a 15 s bound leaves room without hanging.
+			ev, err := sub.Next(15000)
 			if err != nil {
 				gapRes <- probeResult{n, err}
 				return
@@ -203,7 +214,9 @@ func main() {
 		}
 	}()
 	go func() {
+		atomic.StoreInt32(&scanning, 1)
 		aps, err := wifi.Scan(wifi.ScanOptions{Max: 16, TimeoutMs: 8000})
+		atomic.StoreInt32(&scanning, 0)
 		scanRes <- probeResult{len(aps), err}
 	}()
 
@@ -235,6 +248,9 @@ func main() {
 		println("PASS wifi churn 0 fails during stream, tries:", st.tries)
 	} else {
 		println("NOTE wifi churn fails:", st.fails, "of", st.tries)
+	}
+	if st.duringScan > 0 {
+		println("NOTE wifi churn fetches in the wifi.Scan off-channel window:", st.duringScan)
 	}
 	gr := <-gapRes
 	if gr.err != nil {
@@ -290,7 +306,7 @@ func itoa(v int) string {
 // httpFetch drives the lwip stack through DNS + TCP connect + read + close,
 // the xiaozhi WS-shape chatter in miniature.
 func httpFetch() bool {
-	conn, err := net.DialTimeout("tcp", "192.168.1.1:80", 3*time.Second)
+	conn, err := net.DialTimeout("tcp", churnAddr, 3*time.Second)
 	if err != nil {
 		return false
 	}

@@ -4,4 +4,5 @@ package main
 func init() {
 	wifiSSID = "YOUR_WIFI_SSID"
 	wifiPassword = "YOUR_WIFI_PASSWORD"
+	churnAddr = "192.168.1.1:80" // any reachable HTTP endpoint for the churn fetch
 }
