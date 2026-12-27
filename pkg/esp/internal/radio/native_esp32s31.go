@@ -30,7 +30,7 @@ const LLGoPackage = "link: --wrap=puts --wrap=printf --wrap=_printf_float " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libpp.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcore.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libespnow.a " +
-	"${LLGO_PKG_DIR}/../blobs/esp32c3/_lib/libregulatory.a " +
+	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libregulatory.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libwpa_supplicant.a " +
 	"--end-group"
 

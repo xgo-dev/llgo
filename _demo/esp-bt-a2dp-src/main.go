@@ -7,7 +7,7 @@
 //
 // Build:
 //
-//	llgo build -target esp32s31-flash -goroutine-stack-size 8192 -obin -o app.bin .
+//	llgo build -target esp32s31-f-flash -goroutine-stack-size 8192 -obin -o app.bin .
 //
 // The peer address below must be edited to the target sink's BD address
 // (MSB first - `bluetoothctl info` on the sink, or the phone's BT menu).
