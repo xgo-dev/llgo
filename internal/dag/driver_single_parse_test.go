@@ -59,7 +59,7 @@ func main() {
 	_, _ = fmt.Printf(dynFmt, v, helperValue())
 }
 `)
-	auxPath := writeUnitFile(t, modDir, "aux.go", `package main
+	helperPath := writeUnitFile(t, modDir, "helper.go", `package main
 
 //go:noinline
 func helperLabel() string { return "single-parse" }
@@ -109,8 +109,8 @@ func helperValue() int { return 42 }
 	if got := counts[filepath.Clean(mainPath)]; got != 1 {
 		t.Fatalf("main.go parse count = %d, want 1 (counts=%v)", got, counts)
 	}
-	if got := counts[filepath.Clean(auxPath)]; got != 1 {
-		t.Fatalf("aux.go parse count = %d, want 1 (counts=%v)", got, counts)
+	if got := counts[filepath.Clean(helperPath)]; got != 1 {
+		t.Fatalf("helper.go parse count = %d, want 1 (counts=%v)", got, counts)
 	}
 
 	// Verify bit-identical compilation output against a fresh non-reused parse
@@ -181,8 +181,8 @@ func helperValue() int { return 42 }
 	if got := nc[filepath.Clean(mainPath)]; got != 1 {
 		t.Fatalf("native main.go parse count = %d, want 1", got)
 	}
-	if got := nc[filepath.Clean(auxPath)]; got != 1 {
-		t.Fatalf("native aux.go parse count = %d, want 1", got)
+	if got := nc[filepath.Clean(helperPath)]; got != 1 {
+		t.Fatalf("native helper.go parse count = %d, want 1", got)
 	}
 	out, err := exec.Command(binPath).CombinedOutput()
 	if err != nil {
