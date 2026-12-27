@@ -51,6 +51,17 @@ func TestCLITestHelpAndUsage(t *testing.T) {
 		"-gc",
 		"-coro",
 		"-metrics",
+		"-debug-trace",
+		"-json",
+		"-exec",
+		"-fullpath",
+		"-shuffle",
+		"-outputdir",
+		"-cpuprofile",
+		"-memprofile",
+		"-memprofilerate",
+		"-blockprofile",
+		"-mutexprofile",
 		"-trace",
 		"-args",
 	} {
@@ -69,6 +80,7 @@ func TestParseTestCLIArgs(t *testing.T) {
 		if err := os.WriteFile(targetFile, []byte(`{"llvm-target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		debugTraceFile := filepath.Join(t.TempDir(), "trace.json")
 		args := []string{
 			"-v",
 			"-run", "TestAdd",
@@ -89,7 +101,18 @@ func TestParseTestCLIArgs(t *testing.T) {
 			"-target", targetFile,
 			"-gc", "nogc",
 			"-coro", "stackful",
-			"-trace", "/tmp/trace.json",
+			"-debug-trace", debugTraceFile,
+			"-json",
+			"-exec", "env FOO=1",
+			"-fullpath",
+			"-shuffle", "42",
+			"-outputdir", "/tmp/out",
+			"-cpuprofile", "cpu.prof",
+			"-memprofile", "mem.prof",
+			"-memprofilerate", "1024",
+			"-blockprofile", "block.prof",
+			"-mutexprofile", "mutex.prof",
+			"-trace", "/tmp/exec.trace",
 			"-metrics",
 			"-x",
 			"./pkg1", "unicode/utf8",
@@ -129,8 +152,17 @@ func TestParseTestCLIArgs(t *testing.T) {
 		if cfg.GCProfile != "nogc" || cfg.CoroMode != "stackful" {
 			t.Fatalf("GCProfile=%q CoroMode=%q", cfg.GCProfile, cfg.CoroMode)
 		}
-		if cfg.DebugTrace != "/tmp/trace.json" || !extras.metrics || !extras.printCmds {
-			t.Fatalf("DebugTrace=%q extras=%+v", cfg.DebugTrace, extras)
+		if cfg.DebugTrace != debugTraceFile || !extras.metrics || !extras.printCmds {
+			t.Fatalf("DebugTrace=%q (want %q) extras=%+v", cfg.DebugTrace, debugTraceFile, extras)
+		}
+		if !cfg.Test.JSON || cfg.Test.Exec != "env FOO=1" || !cfg.Test.FullPath || cfg.Test.Shuffle != "42" {
+			t.Fatalf("unexpected json/exec/fullpath/shuffle flags: %+v", cfg.Test)
+		}
+		if cfg.Test.OutputDir != "/tmp/out" || cfg.Test.CPUProfile != "cpu.prof" || cfg.Test.MemProfile != "mem.prof" ||
+			!cfg.Test.HasMemProfileRate || cfg.Test.MemProfileRate != 1024 ||
+			cfg.Test.BlockProfile != "block.prof" || cfg.Test.MutexProfile != "mutex.prof" ||
+			cfg.Test.Trace != "/tmp/exec.trace" {
+			t.Fatalf("unexpected profile/trace flags: %+v", cfg.Test)
 		}
 	})
 

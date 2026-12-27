@@ -105,6 +105,8 @@ type Config struct {
 	LibDirs               []string
 	Libs                  []string
 	ExtraFlags            []string
+	ExtLD                 string   // Optional external linker/driver override from -ldflags=-extld=...
+	ExtLDFlags            []string // Optional external linker flags from -ldflags=-extldflags=...
 	LinkerScript          string
 	Strip                 bool
 	StripDebug            bool

@@ -32,7 +32,7 @@ type pState struct {
 	runq           [rtLocalQSize]*g
 	coroDelta      uint64 // Owner-written two's-complement live goroutine delta (isolated 128B line)
 	coroCreated    uint64 // Owner-written created goroutine counter
-	poolPinned     uint32
+	_padPin        uint32 // Preserves gFreeCnt@2452 / gFreeHead@2456 alignment
 	gFreeCnt       uint32 // Owner-private per-P warm g freelist count
 	gFreeHead      *g     // Owner-private per-P warm g freelist head
 	_pad1          [96]byte
@@ -47,7 +47,6 @@ var (
 	rtNumCPUVal            uint32 // Cached host CPU count populated once at runtime init
 	rtMaxProcsVal          uint32
 	rtHighWaterP           uint32         = 1 // Monotonic high-water count of Ps ever acquired
-	rtProcsShrinking       uint32             // Non-zero while GOMAXPROCS shrink drains active sync.Pool pins
 	rtActiveWorkers        uint32             // Total spawned worker Ms (excluding gMainM and sysmon)
 	rtSpawningMs           uint32             // In-flight worker spawns not yet entered rtWorkerLoop
 	rtDetachedMs           uint32             // Ms detached from P during blocking syscalls/C-calls
@@ -215,6 +214,9 @@ func rtWakeP() {
 	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
+	if rtSchedStatsOn {
+		rtSchedStatIncWakeP()
+	}
 	if np == 1 && rtAtomicLoadRelaxed32(&rtActiveWorkers) == 0 &&
 		rtAtomicLoadSeq32(&rtMainParked) != 0 &&
 		rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
@@ -233,6 +235,9 @@ func rtWakeP() {
 		}
 		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
 			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
 			osFutexWake(&rtWorkerWakeSeq, 1)
 			return
 		}
@@ -245,7 +250,7 @@ func rtWakeP() {
 		}
 	}
 	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
-		netpollBreak()
+		rtNetpollBreak()
 	}
 }
 
@@ -258,10 +263,13 @@ func rtWakeMainM() {
 	rtAtomicFence()
 	st := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&gMainM.cState))))
 	if st == mCStateIdle || st == mCStateDetachedSTW {
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
 		osFutexWake(&gMainM.parkFutex, 1)
 	}
 	if rtAtomicLoad32(&rtNetpollOwner) == 2 {
-		netpollBreak()
+		rtNetpollBreak()
 	}
 }
 
@@ -430,7 +438,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				if !dispTracked {
 					dispTracked = rtPreemptEnterDispatch(mp)
 				}
-				if rtStepOrDeferMain(mp, gp) {
+				if rtRunCoroChain(mp, gp, done) {
 					continue
 				}
 				curP = nil
@@ -461,7 +469,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 						break
 					}
 					gcSTWCheck()
-					if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
+					if (*pState)(mp.p) != curP || rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
 						break
 					}
 					if gp = pRunqGet(curP); gp != nil {
@@ -499,7 +507,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 					if !dispTracked {
 						dispTracked = rtPreemptEnterDispatch(mp)
 					}
-					if rtStepOrDeferMain(mp, gp) {
+					if rtRunCoroChain(mp, gp, done) {
 						continue
 					}
 					curP = nil
@@ -509,7 +517,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 						rtPreemptLeaveDispatch(mp, dispTracked)
 						return true
 					}
-					if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
+					if (*pState)(mp.p) != curP || rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
 						continue
 					}
 				}
@@ -659,10 +667,19 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			}
 		}
 		if canSleep {
+			if rtSchedStatsOn {
+				rtSchedStatIncParkM()
+			}
 			if mp.isMain {
 				osFutexWait(&gMainM.parkFutex, seq, waitNs)
+				if rtSchedStatsOn && watchdog && rtAtomicLoad32(&gMainM.parkFutex) == seq {
+					rtSchedStatIncWatchdogWake()
+				}
 			} else {
 				osFutexWait(&rtWorkerWakeSeq, seq, waitNs)
+				if rtSchedStatsOn && watchdog && rtAtomicLoad32(&rtWorkerWakeSeq) == seq {
+					rtSchedStatIncWatchdogWake()
+				}
 			}
 		}
 

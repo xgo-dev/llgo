@@ -171,3 +171,41 @@ func normalizeGoVersion(v string) string {
 	}
 	return "go1.24"
 }
+
+func validateWorkspaceModMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case "", "readonly", "vendor", "mod":
+		return nil
+	default:
+		return fmt.Errorf("packages: invalid -mod=%q (expected readonly, vendor, or mod)", mode)
+	}
+}
+
+func readWorkspaceFile(overlay map[string][]byte, absWD, path string) ([]byte, error) {
+	clean := filepath.Clean(path)
+	if len(overlay) > 0 {
+		if data, ok := lookupWorkspaceOverlay(overlay, absWD, clean); ok {
+			if data == nil {
+				return nil, os.ErrNotExist
+			}
+			return data, nil
+		}
+	}
+	return os.ReadFile(clean)
+}
+
+func lookupWorkspaceOverlay(overlay map[string][]byte, absWD, cleanPath string) ([]byte, bool) {
+	if data, ok := overlay[cleanPath]; ok {
+		return data, true
+	}
+	for k, v := range overlay {
+		p := k
+		if !filepath.IsAbs(p) && absWD != "" {
+			p = filepath.Join(absWD, p)
+		}
+		if filepath.Clean(p) == cleanPath {
+			return v, true
+		}
+	}
+	return nil, false
+}

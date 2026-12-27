@@ -569,7 +569,11 @@ func (h *testRunHost) ResolveGoToolchain(cfg build.Config) (*toolchain.GoToolcha
 }
 
 func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolchain, cfg build.Config) (map[string][]byte, error) {
-	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, cfg.Overlay)
+	userOverlay, err := effectiveUserOverlay(cfg)
+	if err != nil {
+		return nil, err
+	}
+	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, userOverlay)
 	return ov, err
 }
 

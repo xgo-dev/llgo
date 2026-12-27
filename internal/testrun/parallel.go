@@ -79,8 +79,9 @@ func (c *testHarnessCache) get(
 
 func testPackageConcurrency(cfg build.Config, testableCount int) (workers, perPkgJobs int) {
 	if testableCount <= 2 || cfg.Jobs == 1 || cfg.Test.FailFast || cfg.DebugTrace != "" ||
-		cfg.OutputPath != "" || cfg.Test.CompileOnly ||
-		cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != "" {
+		cfg.OutputPath != "" || cfg.Test.CompileOnly || cfg.Test.JSON ||
+		cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != "" ||
+		hasTestProfileFlags(cfg.Test) {
 		return 1, cfg.Jobs
 	}
 	totalJobs := cfg.Jobs

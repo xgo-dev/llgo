@@ -225,9 +225,10 @@ type gInlineLeaf struct {
 	buf       [3]uint64
 }
 
-// g represents a stackless goroutine (224B 64-bit, 0B padding, 256B GC class).
+// g represents a stackless goroutine (232B 64-bit, 0B padding, 256B GC class).
 // Atomic fields sit in isolated uint32 slots; isMain is immutable; inlineWait
-// overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect.
+// overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect;
+// timer caches the lazily allocated per-g rtTimer for zero-alloc time.Sleep.
 type g struct {
 	gcFrame      *shadowFrame
 	rootFrame    unsafe.Pointer
@@ -252,6 +253,7 @@ type g struct {
 	panicOnFault bool
 	inlineWait   sudog
 	inlineLeaf   gInlineLeaf
+	timer        *rtTimer
 }
 
 //go:nosplit
@@ -557,6 +559,9 @@ func rtWakeDirectParkedG(gp *g) {
 	rtAtomicFence()
 	rtLockedWorkerWake(gp, wakeSeq)
 	if gp.lockedCount > 0 || gp.isMain || rtAtomicLoadSeq32(&rtLockedMs) > 0 {
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
 		osFutexWake(&gp.mParkFutex, 1)
 	}
 }

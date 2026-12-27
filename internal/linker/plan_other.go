@@ -17,7 +17,7 @@ import (
 )
 
 func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCRT WindowsCRT) *Plan {
-	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "lld-link"), platformWindows)
+	tool := normalizeDirectLinker(cmp.Or(strings.TrimSpace(cfg.ExtLD), tools.Linker, "lld-link"), platformWindows)
 	direct := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.LibDirs))
 	direct = append(direct, "/OUT:"+cfg.Output)
 	if machine := windowsMachine(cfg.Target); machine != "" {
@@ -90,6 +90,7 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	}
 	direct = append(direct, cfg.Target.LDFlags...)
 	direct = append(direct, cfg.ExtraFlags...)
+	direct = append(direct, cfg.ExtLDFlags...)
 
 	threshold := cfg.ResponseFileThreshold
 	if threshold <= 0 {
@@ -105,7 +106,7 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 }
 
 func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
-	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "wasm-ld"), platformWasm)
+	tool := normalizeDirectLinker(cmp.Or(strings.TrimSpace(cfg.ExtLD), tools.Linker, "wasm-ld"), platformWasm)
 	args := make([]string, 0, 20+len(cfg.Inputs)+len(cfg.Libs))
 	args = append(args, "-o")
 	outIdx := len(args)
@@ -170,6 +171,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	}
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, true)
+	args = appendExtraFlags(args, cfg.ExtLDFlags, true)
 	plan := newDirectPlan(tool, args, outIdx, "")
 	// wasm-ld has no flag that strips only the custom "name" section while
 	// preserving DWARF; LinkWithPlan strips the "name" section post-link when
@@ -214,10 +216,17 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, direct, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
+	args = appendExtraFlags(args, cfg.ExtLDFlags, direct)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
 func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, bool) {
+	if extLD := strings.TrimSpace(cfg.ExtLD); extLD != "" {
+		if isDirectLinkerTool(extLD) {
+			return normalizeDirectLinker(extLD, platformEmbedded), false
+		}
+		return extLD, true
+	}
 	isXtensa := cfg.Target.Caps().Has(target.CapXtensa) ||
 		strings.EqualFold(cfg.Target.GOARCH, "xtensa") ||
 		strings.HasPrefix(strings.ToLower(cfg.Target.Triple), "xtensa")
@@ -356,6 +365,11 @@ func needsWindowsMSVCDefaultLibs(cfg Config) bool {
 			return false
 		}
 	}
+	for _, f := range cfg.ExtLDFlags {
+		if isWindowsNoDefaultLibFlag(f) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -380,7 +394,7 @@ func hasWindowsEntryFlag(cfg Config) bool {
 	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, isEntry) {
 		return true
 	}
-	return slices.ContainsFunc(cfg.ExtraFlags, isEntry)
+	return slices.ContainsFunc(cfg.ExtraFlags, isEntry) || slices.ContainsFunc(cfg.ExtLDFlags, isEntry)
 }
 
 var wasmBinaryHeader = []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}

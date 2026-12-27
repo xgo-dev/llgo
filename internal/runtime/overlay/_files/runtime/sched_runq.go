@@ -20,6 +20,9 @@ func globRunqPush(gp *g) {
 	}
 	rtAtomicXadd32(&rtSched.globLen, 1)
 	rtSchedLock.unlock()
+	if rtSchedStatsOn {
+		rtSchedStatIncRunqPutGlobal()
+	}
 }
 
 //go:nosplit
@@ -38,6 +41,9 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 	}
 	rtAtomicXadd32(&rtSched.globLen, int32(n))
 	rtSchedLock.unlock()
+	if rtSchedStatsOn {
+		rtSchedStatIncRunqPutGlobal()
+	}
 }
 
 //go:nosplit
@@ -116,6 +122,9 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		return false
 	}
 	if rtMultiM == 0 {
+		if rtSchedStatsOn {
+			rtSchedStatIncRunqPutLocal()
+		}
 		if next {
 			old := (*g)(pp.runnext)
 			rtAtomicStoreRelaxedPtr(&pp.runnext, unsafe.Pointer(gp))
@@ -137,6 +146,9 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 	if pp.id >= rtNumProcs() {
 		globRunqPush(gp)
 		return false
+	}
+	if rtSchedStatsOn {
+		rtSchedStatIncRunqPutLocal()
 	}
 	if next {
 		rtAtomicStore32(&pp.runnextGen, pp.runnextGen+1)
@@ -402,6 +414,9 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 				if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
 					if rtAtomicCasPtr(&victim.runnext, rn, nil) {
 						rtAtomicStore32(&victim.directHandoffs, 0)
+						if rtSchedStatsOn {
+							rtSchedStatIncRunqSteal()
+						}
 						return (*g)(rn)
 					}
 				}
@@ -423,6 +438,9 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 		if rtAtomicCas32(&victim.runqHead, h, h+n) {
 			if n > 1 {
 				rtAtomicStore32(&dst.runqTail, dstTail+n-1)
+			}
+			if rtSchedStatsOn {
+				rtSchedStatIncRunqSteal()
 			}
 			return last
 		}

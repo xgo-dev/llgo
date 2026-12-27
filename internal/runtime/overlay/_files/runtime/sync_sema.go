@@ -375,13 +375,36 @@ func rtNotifyAll(l unsafe.Pointer) {
 	}
 	lk.unlock()
 
+	if wakeHead == nil {
+		return
+	}
+	if wakeHead.next == nil {
+		node := wakeHead
+		gp := node.g
+		rtAtomicStore32(&node.woken, 1)
+		goready(gp)
+		return
+	}
+	if rtMultiM != 0 {
+		if mp := rtCurrentM(); mp != nil {
+			if pp := (*pState)(mp.p); pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+				rtAtomicStore32(&pp.directHandoffs, 0)
+			}
+		}
+	}
+	woken := 0
 	for wakeHead != nil {
 		node := wakeHead
 		wakeHead = node.next
 		node.next = nil
 		gp := node.g
 		rtAtomicStore32(&node.woken, 1)
-		goready(gp)
+		if goreadyNoWake(gp, wakeHead == nil) {
+			woken++
+		}
+	}
+	if woken > 0 {
+		rtWakePN(woken)
 	}
 }
 
