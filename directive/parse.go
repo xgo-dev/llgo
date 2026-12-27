@@ -170,7 +170,7 @@ func parseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope P
 								Code:     "LLGO0105",
 								Severity: diag.SeverityError,
 								Span:     spanFromPos(fset, ident.Pos()),
-								Message:  "legacy LLGoPackage is retired in LLGo NewGen (#3337): use #cgo / #cgo llgo directives inside an import \"C\" preamble instead",
+								Message:  "legacy LLGoPackage is retired in LLGo (#3337): use #cgo / #cgo llgo directives inside an import \"C\" preamble instead",
 								FixHint:  "replace LLGoPackage with `#cgo` or `#cgo llgo` inside an `import \"C\"` preamble",
 							})
 						case "LLGoFiles":
@@ -186,7 +186,7 @@ func parseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope P
 								Code:     "LLGO0105",
 								Severity: diag.SeverityError,
 								Span:     spanFromPos(fset, ident.Pos()),
-								Message:  "legacy LLGoFiles is retired in LLGo NewGen (#3337): place native source files (.c, .cc, .cpp, .S, .m, .mm) directly alongside Go files in the package directory",
+								Message:  "legacy LLGoFiles is retired in LLGo (#3337): place native source files (.c, .cc, .cpp, .S, .m, .mm) directly alongside Go files in the package directory",
 								FixHint:  "remove LLGoFiles and keep sibling native files in the package directory",
 							})
 						}

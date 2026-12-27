@@ -5,14 +5,13 @@ import (
 )
 
 // CoroMaxEncodedRetBytes is the maximum return payload byte size encodable in
-// the 16-bit upper half of CoroFrameHeader.Flags (shared by Stage 5 coro and
-// Stage 6 lower).
+// the 16-bit upper half of CoroFrameHeader.Flags (shared by coro and lower).
 const CoroMaxEncodedRetBytes int64 = 65535
 
-// CoroFrameMeta captures a summary of Stage 5 coroutine frame metadata
-// attached directly onto a lowered Package for self-contained Stage 5 IR
-// inspection and caching. Full frame ABI, slot, and promoted-allocation details
-// currently remain on coro.FrameLayout until Stage 6 consumes CoroFrameMeta.
+// CoroFrameMeta captures a summary of coroutine frame metadata attached
+// directly onto a lowered Package for self-contained IR inspection and
+// caching. Full frame ABI, slot, and promoted-allocation details currently
+// remain on coro.FrameLayout until LIR lowering consumes CoroFrameMeta.
 type CoroFrameMeta struct {
 	OrigSym            string
 	ResumeSym          string
@@ -39,10 +38,10 @@ func (m CoroFrameMeta) Clone() CoroFrameMeta {
 	return m
 }
 
-// DerivedFuncFacts records Stage 4 synthesized-function facts (such as
+// DerivedFuncFacts records opt synthesized-function facts (such as
 // higher-order $spec.* clones created by devirtualize) on a Package so
-// downstream Stage 4 escape and Stage 5 coro passes do not fall back to
-// conservative unknown-function assumptions.
+// downstream escape and coro passes do not fall back to conservative
+// unknown-function assumptions.
 type DerivedFuncFacts struct {
 	MaySuspend   bool
 	MaySafepoint bool
@@ -54,7 +53,7 @@ type DerivedFuncFacts struct {
 // Clone returns a defensive value copy whose Escape.RetSlotParamMasks slice
 // does not alias d.
 func (d DerivedFuncFacts) Clone() DerivedFuncFacts {
-	d.Escape = cloneLocalEscape(d.Escape)
+	d.Escape = d.Escape.Clone()
 	return d
 }
 
@@ -66,7 +65,7 @@ func (f Func) PkgPath() string {
 	return f.rec.pkg.PkgPath()
 }
 
-// SetCoroFrameMeta attaches Stage 5 coroutine frame metadata for origSym onto
+// SetCoroFrameMeta attaches coroutine frame metadata for origSym onto
 // mutable Package p.
 func (p *Package) SetCoroFrameMeta(origSym string, meta CoroFrameMeta) {
 	p.requireMutable()
@@ -83,8 +82,8 @@ func (p *Package) SetCoroFrameMeta(origSym string, meta CoroFrameMeta) {
 	p.coroFrames[origSym] = cp
 }
 
-// CoroFrameMeta returns a defensive copy of the attached Stage 5 coroutine
-// frame metadata for origSym, if present.
+// CoroFrameMeta returns a defensive copy of the attached coroutine frame
+// metadata for origSym, if present.
 func (p *Package) CoroFrameMeta(origSym string) (CoroFrameMeta, bool) {
 	if p == nil || len(p.coroFrames) == 0 {
 		return CoroFrameMeta{}, false
@@ -106,7 +105,7 @@ func (p *Package) NumCoroFrames() int {
 }
 
 // CoroFrameSyms returns the sorted original function symbols that have
-// attached Stage 5 coroutine frame metadata in p.
+// attached coroutine frame metadata in p.
 func (p *Package) CoroFrameSyms() []string {
 	if p == nil || len(p.coroFrames) == 0 {
 		return nil
@@ -119,7 +118,7 @@ func (p *Package) CoroFrameSyms() []string {
 	return out
 }
 
-// SetDerivedFuncFacts attaches Stage 4 synthesized-function facts for sym onto
+// SetDerivedFuncFacts attaches synthesized-function facts for sym onto
 // mutable Package p.
 func (p *Package) SetDerivedFuncFacts(sym string, facts DerivedFuncFacts) {
 	p.requireMutable()
@@ -132,8 +131,8 @@ func (p *Package) SetDerivedFuncFacts(sym string, facts DerivedFuncFacts) {
 	p.derivedFacts[sym] = facts.Clone()
 }
 
-// DerivedFuncFacts returns a defensive copy of Stage 4 synthesized-function
-// facts attached for sym in p, if present.
+// DerivedFuncFacts returns a defensive copy of synthesized-function facts
+// attached for sym in p, if present.
 func (p *Package) DerivedFuncFacts(sym string) (DerivedFuncFacts, bool) {
 	if p == nil || len(p.derivedFacts) == 0 {
 		return DerivedFuncFacts{}, false

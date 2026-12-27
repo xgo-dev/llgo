@@ -34,7 +34,7 @@ func DefaultCacheDir() (string, error) {
 		}
 		return "", fmt.Errorf("diskcache: resolve default cache dir (set CacheDir explicitly): %w", err)
 	}
-	return filepath.Join(base, "llgo-newgen-cache"), nil
+	return filepath.Join(base, "llgo-cache"), nil
 }
 
 func publishReader(dstPath string, r io.Reader, perm os.FileMode) error {

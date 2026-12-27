@@ -1,4 +1,4 @@
-package goir
+package summary
 
 import (
 	"errors"
@@ -41,10 +41,10 @@ func unpackReachUses(b, rt uint8) (ReachUses, bool) {
 	}, b&(1<<7) != 0
 }
 
-// EncodeRawSummary deterministically encodes a frozen RawSummary into a
-// compact, versioned binary representation with a deduplicated string table so
-// repeated package, symbol, and canonical type strings are stored once.
-func EncodeRawSummary(s *RawSummary) ([]byte, error) {
+// Encode deterministically encodes a frozen RawSummary into a compact,
+// versioned binary representation with a deduplicated string table so repeated
+// package, symbol, and canonical type strings are stored once.
+func Encode(s *RawSummary) ([]byte, error) {
 	if s == nil {
 		return nil, errors.New("goir: cannot encode nil RawSummary")
 	}
@@ -80,8 +80,8 @@ func EncodeRawSummary(s *RawSummary) ([]byte, error) {
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
-// DecodeRawSummary decodes a binary RawSummary produced by EncodeRawSummary.
-func DecodeRawSummary(data []byte) (*RawSummary, error) {
+// Decode decodes a binary RawSummary produced by Encode.
+func Decode(data []byte) (*RawSummary, error) {
 	d := bincodec.NewDecoder(data, errCorruptSummary)
 	if !d.ReadEnvelopeHeader(rawSummaryCodecMagic[:], rawSummaryCodecVersion) {
 		return nil, d.Err()

@@ -29,7 +29,7 @@ const (
 	// DiskCacheMarkerFile and DiskCacheMarkerPrefix identify an LLGo on-disk
 	// cache directory so `llgo clean -cache` refuses to delete arbitrary trees.
 	DiskCacheMarkerFile   = "README"
-	DiskCacheMarkerPrefix = "LLGo NewGen content-addressed build cache."
+	DiskCacheMarkerPrefix = "LLGo content-addressed build cache."
 )
 
 // ErrCacheVerifyMismatch is returned by DiskCache.Put when Verify mode detects
@@ -167,7 +167,9 @@ func IsDiskCacheDir(dir string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.HasPrefix(string(raw), DiskCacheMarkerPrefix)
+	text := string(raw)
+	return strings.HasPrefix(text, DiskCacheMarkerPrefix) ||
+		(strings.HasPrefix(text, "LLGo ") && strings.Contains(text, "content-addressed build cache."))
 }
 
 // Has reports whether actionID already has a valid action+payload entry on disk.

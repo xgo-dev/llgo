@@ -74,7 +74,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
 	"internal/cgo":               {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
 	"internal/ssa":               {allowedModuleImports: []string{"internal/bitvec"}},
-	"internal/goir":              {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract"}},
+	"internal/goir/summary":      {allowedModuleImports: []string{"internal/bincodec"}},
+	"internal/goir":              {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
 	"internal/ipa":               {allowedModuleImports: []string{"internal/bincodec", "internal/goir"}},
 	"internal/opt/devirtualize":  {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/inline":        {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract"}},
@@ -457,6 +458,14 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
 			t.Fatal("expected guardrail to reject internal/diskcache importing non-stdlib package, got 0 violations")
+		}
+	})
+
+	t.Run("goir_summary_import_goir", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/goir/summary/bad.go", "package summary\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
+		if len(checkImportBoundaries(tmp)) == 0 {
+			t.Fatal("expected guardrail to reject internal/goir/summary importing internal/goir")
 		}
 	})
 

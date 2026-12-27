@@ -71,7 +71,7 @@ func (e *emitter) initDebugState() {
 
 	producer := d.Producer
 	if producer == "" {
-		producer = "LLGo NewGen"
+		producer = "LLGo"
 	}
 	isOpt := e.opts.OptLevel != backend.OptO0
 	emissionKind := "FullDebug"
