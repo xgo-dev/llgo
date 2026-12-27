@@ -309,8 +309,9 @@ type stripMineState struct {
 	pollBlk     ssa.BlockID
 	preemptBlk  ssa.BlockID
 	stripInit   ssa.BlockID
-	checkCand   ssa.BlockID
-	useCandBlk  ssa.BlockID
+	addSpanBlk  ssa.BlockID
+	satJoin     ssa.BlockID
+	useSatBlk   ssa.BlockID
 	stripJoin   ssa.BlockID
 	innerHdr    ssa.BlockID
 	limitVal    ssa.ValueID
@@ -418,12 +419,12 @@ func emitStripMinedHeader(
 	}
 	fb.SetBlock(st.preemptBlk, goir.Plain(st.stripInit))
 
-	// 4. H_stripInit: merge memory + compute overflow-proof inclusive inner limit.
-	//    nLast = (bound - 1) if cmpOp == OpCmpLT else bound.
-	//    if ivOuter <= maxT - (stripMineChunk-1) && ivOuter + (stripMineChunk-1) < nLast:
-	//        limit = ivOuter + (stripMineChunk-1)
-	//    else:
-	//        limit = nLast
+	// 4. H_stripInit: merge memory + compute overflow-proof inclusive inner limit
+	//    in saturating-add + min form so LLVM folds it to {s,u}add.sat + {s,u}min
+	//    and SCEV directly proves limit <= nLast:
+	//      nLast = (bound - 1) if cmpOp == OpCmpLT else bound
+	//      sat   = (ivOuter <= maxT - (stripMineChunk-1)) ? ivOuter + (stripMineChunk-1) : maxT
+	//      limit = (sat < nLast) ? sat : nLast
 	memStrip := fb.AddPhi(st.stripInit, pt.memTID, mAtomic.ID(), mPreempt.ID())
 	ivTID := fn.Value(pl.ivPhi).TypeID()
 	ivOuter := lookup(pl.ivPhi)
@@ -436,20 +437,27 @@ func emitStripMinedHeader(
 		nLast = initB.AddOp(goir.OpSub, ivTID, ssa.NoValue, 0, 0, 0, boundNew, cOne).ID()
 	}
 	stepSpan := stripMineChunk - 1
-	maxSafeVal := maxIntForType(pl.signed, pl.bits) - stepSpan
+	maxVal := maxIntForType(pl.signed, pl.bits)
+	maxSafeVal := maxVal - stepSpan
+	cMaxVal := fb.AddConstInt(st.stripInit, ivTID, maxVal)
 	cMaxSafe := fb.AddConstInt(st.stripInit, ivTID, maxSafeVal)
 	canAdd := initB.AddOp(goir.OpCmpLE, pt.boolTID, ssa.NoValue, 0, 0, 0, ivOuter, cMaxSafe).ID()
-	fb.SetBlock(st.stripInit, goir.If(canAdd, st.checkCand, st.stripJoin))
+	fb.SetBlock(st.stripInit, goir.If(canAdd, st.addSpanBlk, st.satJoin))
 
-	chkB := fb.Block(st.checkCand)
-	cSpan := fb.AddConstInt(st.checkCand, ivTID, stepSpan)
-	cand := chkB.AddOp(goir.OpAdd, ivTID, ssa.NoValue, 0, 0, 0, ivOuter, cSpan).ID()
-	useCand := chkB.AddOp(goir.OpCmpLT, pt.boolTID, ssa.NoValue, 0, 0, 0, cand, nLast).ID()
-	fb.SetBlock(st.checkCand, goir.If(useCand, st.useCandBlk, st.stripJoin))
-	fb.SetBlock(st.useCandBlk, goir.Plain(st.stripJoin))
+	addB := fb.Block(st.addSpanBlk)
+	cSpan := fb.AddConstInt(st.addSpanBlk, ivTID, stepSpan)
+	cand := addB.AddOp(goir.OpAdd, ivTID, ssa.NoValue, 0, 0, 0, ivOuter, cSpan).ID()
+	fb.SetBlock(st.addSpanBlk, goir.Plain(st.satJoin))
 
-	// Distinct predecessors of stripJoin: [stripInit -> nLast, checkCand -> nLast, useCandBlk -> cand].
-	st.limitVal = fb.AddPhi(st.stripJoin, ivTID, nLast, nLast, cand)
+	// Distinct predecessors of satJoin: [stripInit -> cMaxVal, addSpanBlk -> cand].
+	sat := fb.AddPhi(st.satJoin, ivTID, cMaxVal, cand)
+	satB := fb.Block(st.satJoin)
+	useSat := satB.AddOp(goir.OpCmpLT, pt.boolTID, ssa.NoValue, 0, 0, 0, sat, nLast).ID()
+	fb.SetBlock(st.satJoin, goir.If(useSat, st.useSatBlk, st.stripJoin))
+	fb.SetBlock(st.useSatBlk, goir.Plain(st.stripJoin))
+
+	// Distinct predecessors of stripJoin: [satJoin -> nLast, useSatBlk -> sat].
+	st.limitVal = fb.AddPhi(st.stripJoin, ivTID, nLast, sat)
 	fb.SetBlock(st.stripJoin, goir.Plain(st.innerHdr))
 
 	// 5. H_inner: inner loop header with inner Phis mirroring H_outer's Phis.
