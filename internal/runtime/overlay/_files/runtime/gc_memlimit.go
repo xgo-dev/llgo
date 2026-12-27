@@ -9,10 +9,11 @@ package runtime
 const (
 	gcMemLimitOff uint64 = ^uint64(0) >> 1 // math.MaxInt64 (limit disabled)
 
-	gcMemLimitMinStepNative       uint64 = 64 << 10 // 64 KiB minimum runway above live heap on native OS
-	gcMemLimitMinStepFreestanding uint64 = 8 << 10  // 8 KiB minimum runway on freestanding heaps
-	gcMemLimitHeadroomCap         uint64 = 1 << 20  // 1 MiB minimum headroom for medium/large limits
-	gcMemLimitHeadroomDiv         uint64 = 20       // 5% safety headroom below soft limit
+	gcMemLimitMinStepNative       uint64 = 64 << 10  // 64 KiB minimum runway above live heap on native OS
+	gcMemLimitMinStepFreestanding uint64 = 8 << 10   // 8 KiB minimum runway on freestanding heaps
+	gcMemLimitHeadroomCap         uint64 = 1 << 20   // 1 MiB cap on the 12.5% minimum-headroom floor
+	gcMemLimitHeadroomDiv         uint64 = 20        // 5% safety headroom below soft limit
+	gcMemLimitIdleFloor           uint64 = 256 << 10 // 256 KiB cap on warm idle-span floor near limit
 
 	// Leaky-bucket anti-thrashing GC CPU limiter constants:
 	// Fills 1:1 with GC time and drains 1:1 with mutator time, capping
@@ -255,13 +256,25 @@ func gcIdlePoolBytesLocked() uint64 {
 		gcIdleLargeBytes
 }
 
+// gcPendingMappedBytesLocked returns gcOSHeapBytes excluding spans already
+// queued onto gcDeadSpans awaiting unlocked osFreePages.
+// Caller holds gcHeapLock or STW.
+//
+//go:nosplit
+func gcPendingMappedBytesLocked() uint64 {
+	if gcOSHeapBytes >= gcDeadSpanBytes {
+		return gcOSHeapBytes - gcDeadSpanBytes
+	}
+	return 0
+}
+
 // gcActiveMappedBytesLocked returns OS-mapped bytes belonging to active
-// (non-idle) spans, clamped at >= live. Caller holds gcHeapLock or STW.
+// (non-idle, non-dead) spans, clamped at >= live. Caller holds gcHeapLock or STW.
 //
 //go:nosplit
 func gcActiveMappedBytesLocked(live uint64) uint64 {
 	idle := gcIdlePoolBytesLocked()
-	active := gcOSHeapBytes
+	active := gcPendingMappedBytesLocked()
 	if active >= idle {
 		active -= idle
 	} else {
@@ -285,14 +298,15 @@ func gcMemoryLimitGoalLocked(live uint64) uint64 {
 		return maxU64
 	}
 
+	mapped := gcPendingMappedBytesLocked()
 	active := gcActiveMappedBytesLocked(live)
 	var nonLive uint64
 	if active > live {
 		nonLive = active - live
 	}
 	var overage uint64
-	if gcOSHeapBytes > limit {
-		overage = gcOSHeapBytes - limit
+	if mapped > limit {
+		overage = mapped - limit
 	}
 
 	minStep := gcMemLimitMinStep()
@@ -357,8 +371,10 @@ func gcApplyMemLimitTriggerLocked(live, gogcGoal uint64) {
 }
 
 // gcMemLimitIdleCapLocked returns the maximum idle-span bytes permitted so
-// total mapped heap stays within limit with headroom. Caller holds gcHeapLock
-// or STW.
+// total mapped heap stays within limit with headroom, while retaining a small
+// warm floor (64 KiB..256 KiB) when live > 0 so steady-state cycles near or
+// above the limit do not mmap/munmap a fresh span on every collection.
+// Caller holds gcHeapLock or STW.
 //
 //go:nosplit
 func gcMemLimitIdleCapLocked(limit uint64) uint64 {
@@ -366,12 +382,33 @@ func gcMemLimitIdleCapLocked(limit uint64) uint64 {
 		return ^uint64(0)
 	}
 	live := rtAtomicLoad64(&gcLiveBytes)
-	active := gcActiveMappedBytesLocked(live)
-	headroom := gcMemLimitHeadroom(limit)
-	if limit <= headroom || active >= limit-headroom {
+	if live == 0 {
 		return 0
 	}
-	return limit - headroom - active
+	active := gcActiveMappedBytesLocked(live)
+	headroom := gcMemLimitHeadroom(limit)
+	var capBytes uint64
+	if limit > headroom && active < limit-headroom {
+		capBytes = limit - headroom - active
+	}
+	var floor uint64
+	if limit >= uint64(gcSmallSpan64K)*2 {
+		if active >= limit {
+			floor = uint64(gcSmallSpan64K)
+		} else {
+			floor = headroom >> 2
+			if floor > gcMemLimitIdleFloor {
+				floor = gcMemLimitIdleFloor
+			}
+			if floor < uint64(gcSmallSpan64K) {
+				floor = uint64(gcSmallSpan64K)
+			}
+		}
+	}
+	if capBytes < floor {
+		capBytes = floor
+	}
+	return capBytes
 }
 
 // gcMemLimitClampIdleBudgetLocked clamps the sweep idle-span warm budget when
@@ -391,8 +428,8 @@ func gcMemLimitClampIdleBudgetLocked(budget uint64) uint64 {
 	return budget
 }
 
-// gcMemLimitUnderPressureLocked reports whether mapped heap memory is close
-// enough to GOMEMLIMIT that idle spans should be scavenged eagerly.
+// gcMemLimitUnderPressureLocked reports whether pending mapped heap memory is
+// close enough to GOMEMLIMIT that idle spans should be scavenged eagerly.
 // Caller holds gcHeapLock or STW.
 //
 //go:nosplit
@@ -405,7 +442,7 @@ func gcMemLimitUnderPressureLocked() bool {
 	if limit <= headroom {
 		return true
 	}
-	return gcOSHeapBytes >= limit-headroom
+	return gcPendingMappedBytesLocked() >= limit-headroom
 }
 
 //go:nosplit
@@ -591,9 +628,10 @@ func gcLimiterShouldDefer(live, add uint64) bool {
 
 // rtSetMemoryLimit implements runtime/debug.SetMemoryLimit.
 // Negative inputs return the current limit unchanged; non-negative inputs
-// update the limit atomically, recompute GC pacing, trim excess idle spans
-// outside gcHeapLock, and nudge an immediate GC if footprint still exceeds the
-// new limit.
+// update the limit atomically, detach excess idle spans under gcHeapLock
+// (releasing their OS pages via gcFreeDetachedSpansUnlocked strictly outside
+// gcHeapLock), recompute GC pacing, and when lowered while not CPU-limited,
+// nudge GC if remaining footprint still exceeds the new limit.
 //
 //go:nosplit
 func rtSetMemoryLimit(in int64) int64 {
@@ -607,6 +645,7 @@ func rtSetMemoryLimit(in int64) int64 {
 		gcHeapLock.unlock()
 		return prev
 	}
+	lowered := newLim < uint64(prev)
 	rtAtomicStore64(&gcMemLimit, newLim)
 	if newLim >= gcMemLimitOff {
 		rtAtomicStore32(&gcLimiterActive, 0)
@@ -616,13 +655,16 @@ func rtSetMemoryLimit(in int64) int64 {
 
 	var deadList *gcSpan
 	needGC := false
-	if newLim < gcMemLimitOff {
-		if gcIsNativeOS() && gcOSHeapBytes > newLim {
-			gcTrimIdleToBudgetLocked(gcMemLimitIdleCapLocked(newLim))
-			deadList = gcDetachDeadSpansLocked()
+	if newLim < gcMemLimitOff && lowered {
+		if gcIsNativeOS() && gcPendingMappedBytesLocked() > newLim {
+			idleCap := gcMemLimitIdleCapLocked(newLim)
+			if gcIdlePoolBytesLocked() > idleCap {
+				gcTrimIdleToBudgetLocked(idleCap)
+				deadList = gcDetachDeadSpansLocked()
+			}
 		}
 		live := rtAtomicLoad64(&gcLiveBytes)
-		if live > newLim || gcOSHeapBytes > newLim {
+		if rtAtomicLoad32(&gcLimiterActive) == 0 && (live > newLim || gcPendingMappedBytesLocked() > newLim) {
 			needGC = true
 		}
 	}

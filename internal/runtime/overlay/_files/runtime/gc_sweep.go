@@ -36,6 +36,7 @@ var (
 	gcPercentSet      bool
 	gcInProgress      uint32
 	gcDeadSpans       *gcSpan
+	gcDeadSpanBytes   uint64
 )
 
 //go:nosplit
@@ -125,6 +126,7 @@ func gcQueueDeadSpan(sp *gcSpan) {
 	sp.dead = 1
 	sp.poolNext = gcDeadSpans
 	gcDeadSpans = sp
+	gcDeadSpanBytes += uint64(sp.spanBytes)
 }
 
 //go:nosplit
@@ -179,9 +181,11 @@ func gcDrainIdleSpanList(head **gcSpan) {
 func gcDetachDeadSpansLocked() *gcSpan {
 	deadList := gcDeadSpans
 	if deadList == nil {
+		gcDeadSpanBytes = 0
 		return nil
 	}
 	gcDeadSpans = nil
+	gcDeadSpanBytes = 0
 	gcCompactSpanIdx()
 	for sp := deadList; sp != nil; sp = sp.poolNext {
 		bytes := uint64(sp.spanBytes)

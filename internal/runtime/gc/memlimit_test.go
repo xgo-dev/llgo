@@ -14,8 +14,10 @@ const (
 
 	testMinTargetNative uint64 = 4 << 20
 	testMinStepNative   uint64 = 64 << 10
+	testSmallSpan64K    uint64 = 64 << 10
 	testHeadroomCap     uint64 = 1 << 20
 	testHeadroomDiv     uint64 = 20
+	testIdleFloor       uint64 = 256 << 10
 
 	testBucketCapNs uint64 = 50_000_000
 	testMaxDebtNs   uint64 = 250_000_000
@@ -197,11 +199,18 @@ func memLimitGoalModel(live, mapped, idle, limit uint64) uint64 {
 	return goal
 }
 
-func memLimitIdleCapModel(live, mapped, idle, limit uint64) uint64 {
+func memLimitIdleCapModel(live, mapped, deadBytes, idle, limit uint64) uint64 {
 	if limit >= testMemLimitOff {
 		return ^uint64(0)
 	}
-	active := mapped
+	if live == 0 {
+		return 0
+	}
+	effMapped := uint64(0)
+	if mapped >= deadBytes {
+		effMapped = mapped - deadBytes
+	}
+	active := effMapped
 	if active >= idle {
 		active -= idle
 	} else {
@@ -211,10 +220,28 @@ func memLimitIdleCapModel(live, mapped, idle, limit uint64) uint64 {
 		active = live
 	}
 	headroom := memLimitHeadroomModel(limit)
-	if limit <= headroom || active >= limit-headroom {
-		return 0
+	var capBytes uint64
+	if limit > headroom && active < limit-headroom {
+		capBytes = limit - headroom - active
 	}
-	return limit - headroom - active
+	var floor uint64
+	if limit >= testSmallSpan64K*2 {
+		if active >= limit {
+			floor = testSmallSpan64K
+		} else {
+			floor = headroom >> 2
+			if floor > testIdleFloor {
+				floor = testIdleFloor
+			}
+			if floor < testSmallSpan64K {
+				floor = testSmallSpan64K
+			}
+		}
+	}
+	if capBytes < floor {
+		capBytes = floor
+	}
+	return capBytes
 }
 
 type cpuLimiterModel struct {
@@ -338,51 +365,25 @@ func (l *cpuLimiterModel) shouldDefer(memLimited bool, live, add, ceiling uint64
 }
 
 func TestMemLimitParseByteCount(t *testing.T) {
-	cases := []struct {
+	validCases := []struct {
 		in   string
 		want int64
-		ok   bool
 	}{
-		// Plain decimal byte counts.
-		{"0", 0, true},
-		{"-0", 0, true},
-		{"+0", 0, true},
-		{"1", 1, true},
-		{"+1024", 1024, true},
-		{"012345", 12345, true},
-		{"98765432100", 98765432100, true},
-		{"9223372036854775807", math.MaxInt64, true},
-
-		// Trivial B suffix.
-		{"0B", 0, true},
-		{"-0B", 0, true},
-		{"1B", 1, true},
-		{"1024B", 1024, true},
-		{"012345B", 12345, true},
-		{"9223372036854775807B", math.MaxInt64, true},
-
-		// IEC binary unit suffixes.
-		{"0KiB", 0, true},
-		{"0MiB", 0, true},
-		{"0GiB", 0, true},
-		{"0TiB", 0, true},
-		{"1KiB", 1 << 10, true},
-		{"05KiB", 5 << 10, true},
-		{"64MiB", 64 << 20, true},
-		{"2GiB", 2 << 30, true},
-		{"1TiB", 1 << 40, true},
-		{"99TiB", 99 << 40, true},
-
-		// Exact max valid boundaries per IEC unit.
-		{"9007199254740991KiB", 9007199254740991 << 10, true},
-		{"8796093022207MiB", 8796093022207 << 20, true},
-		{"8589934591GiB", 8589934591 << 30, true},
-		{"8388607TiB", 8388607 << 40, true},
+		{"0", 0}, {"-0", 0}, {"+0", 0}, {"1", 1}, {"+1024", 1024},
+		{"012345", 12345}, {"98765432100", 98765432100}, {"9223372036854775807", math.MaxInt64},
+		{"0B", 0}, {"-0B", 0}, {"1B", 1}, {"1024B", 1024},
+		{"012345B", 12345}, {"9223372036854775807B", math.MaxInt64},
+		{"0KiB", 0}, {"0MiB", 0}, {"0GiB", 0}, {"0TiB", 0},
+		{"1KiB", 1 << 10}, {"05KiB", 5 << 10}, {"64MiB", 64 << 20},
+		{"2GiB", 2 << 30}, {"1TiB", 1 << 40}, {"99TiB", 99 << 40},
+		{"9007199254740991KiB", 9007199254740991 << 10},
+		{"8796093022207MiB", 8796093022207 << 20},
+		{"8589934591GiB", 8589934591 << 30},
+		{"8388607TiB", 8388607 << 40},
 	}
-	for _, tc := range cases {
-		got, ok := parseByteCountModel(tc.in)
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("parseByteCount(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.ok)
+	for _, tc := range validCases {
+		if got, ok := parseByteCountModel(tc.in); !ok || got != tc.want {
+			t.Errorf("parseByteCount(%q) = (%d, %v), want (%d, true)", tc.in, got, ok, tc.want)
 		}
 	}
 
@@ -404,31 +405,21 @@ func TestMemLimitParseByteCount(t *testing.T) {
 }
 
 func TestGOGCParseInt32(t *testing.T) {
-	cases := []struct {
+	validCases := []struct {
 		in   string
 		want int32
-		ok   bool
 	}{
-		{"0", 0, true},
-		{"-0", 0, true},
-		{"50", 50, true},
-		{"100", 100, true},
-		{"-1", -1, true},
-		{"+200", 200, true},
-		{"2147483647", math.MaxInt32, true},
-		{"-2147483648", math.MinInt32, true},
-		{"2147483648", 0, false},
-		{"-2147483649", 0, false},
-		{"", 0, false},
-		{"-", 0, false},
-		{"+", 0, false},
-		{"off", 0, false},
-		{"100%", 0, false},
+		{"0", 0}, {"-0", 0}, {"50", 50}, {"100", 100}, {"-1", -1}, {"+200", 200},
+		{"2147483647", math.MaxInt32}, {"-2147483648", math.MinInt32},
 	}
-	for _, tc := range cases {
-		got, ok := parseInt32Model(tc.in)
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("parseInt32(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.ok)
+	for _, tc := range validCases {
+		if got, ok := parseInt32Model(tc.in); !ok || got != tc.want {
+			t.Errorf("parseInt32(%q) = (%d, %v), want (%d, true)", tc.in, got, ok, tc.want)
+		}
+	}
+	for _, in := range []string{"2147483648", "-2147483649", "", "-", "+", "off", "100%"} {
+		if got, ok := parseInt32Model(in); got != 0 || ok {
+			t.Errorf("parseInt32(%q) = (%d, %v), want (0, false)", in, got, ok)
 		}
 	}
 }
@@ -440,7 +431,7 @@ func TestMemLimitPacingGoalAndIdleCap(t *testing.T) {
 	if g := memLimitGoalModel(4<<20, 8<<20, 2<<20, testMemLimitOff); g != maxU64 {
 		t.Fatalf("disabled limit goal = %d, want maxU64", g)
 	}
-	if capB := memLimitIdleCapModel(4<<20, 8<<20, 2<<20, testMemLimitOff); capB != maxU64 {
+	if capB := memLimitIdleCapModel(4<<20, 8<<20, 0, 2<<20, testMemLimitOff); capB != maxU64 {
 		t.Fatalf("disabled limit idle cap = %d, want maxU64", capB)
 	}
 
@@ -482,12 +473,23 @@ func TestMemLimitPacingGoalAndIdleCap(t *testing.T) {
 		t.Fatalf("overage did not tighten goal: over=%d >= noOver=%d", gOver, gNoOver)
 	}
 
-	// 8. Idle cap drops to 0 when active memory meets/exceeds limit-headroom.
-	if capB := memLimitIdleCapModel(16<<20, 16<<20, 0, 16<<20); capB != 0 {
-		t.Fatalf("idle cap at limit = %d, want 0", capB)
+	// 8. Idle cap: zero for live==0 or limit==0; retains small warm floor
+	// near/at limit to prevent per-cycle mmap/munmap churn; excludes pending
+	// dead spans queued in the current sweep.
+	if capB := memLimitIdleCapModel(0, 8<<20, 0, 8<<20, 16<<20); capB != 0 {
+		t.Fatalf("idle cap with live==0 = %d, want 0", capB)
 	}
-	if capB := memLimitIdleCapModel(2<<20, 2<<20, 0, 16<<20); capB == 0 || capB >= 16<<20 {
-		t.Fatalf("idle cap below limit = %d, want positive < 16MiB", capB)
+	if capB := memLimitIdleCapModel(1<<20, 1<<20, 0, 0, 0); capB != 0 {
+		t.Fatalf("idle cap with limit==0 = %d, want 0", capB)
+	}
+	if capB := memLimitIdleCapModel(16<<20, 16<<20, 0, 0, 16<<20); capB != testSmallSpan64K {
+		t.Fatalf("idle cap at limit = %d, want single-span floor %d", capB, testSmallSpan64K)
+	}
+	if capB := memLimitIdleCapModel(15<<20+512<<10, 15<<20+512<<10, 0, 0, 16<<20); capB != testIdleFloor {
+		t.Fatalf("idle cap in headroom band = %d, want %d", capB, testIdleFloor)
+	}
+	if capB := memLimitIdleCapModel(2<<20, 22<<20, 20<<20, 0, 16<<20); capB != 13<<20 {
+		t.Fatalf("idle cap with 20MiB pending dead spans = %d, want %d", capB, uint64(13<<20))
 	}
 }
 
