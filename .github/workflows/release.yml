@@ -538,6 +538,16 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" "${assets[@]}"
 
+      # A release created with GITHUB_TOKEN does not start a second
+      # release workflow. Notify after GitHub has accepted the assets.
+      - name: Request release benchmarks
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARKS_DISPATCH_TOKEN }}
+          BENCHMARKS_REPOSITORY: ${{ vars.BENCHMARKS_REPOSITORY || 'llgo-test/benchmarks' }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: bash chore/notify_benchmarks.sh
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 

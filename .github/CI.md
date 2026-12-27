@@ -111,7 +111,7 @@ the result of every downstream job; it does not replace those required checks.
 The benchmark publisher checks the triggering run's artifacts separately for
 native and WASM results before invoking either publisher. A successful docs-only
 run has no benchmark artifacts and is a normal no-op. External benchmark
-notifications run for every upstream main push, including documentation changes.
+notifications run on upstream pushes, including documentation changes.
 
 ## Workflows on `dev`
 
@@ -124,6 +124,16 @@ notifications run for every upstream main push, including documentation changes.
   embedded/Wasm, and self-host suites on pushes to `dev` and nightly schedules.
 - **Release** (`.github/workflows/release.yml`): builds, verifies, and
   publishes pure-Go LLGo releases.
+- **Notify benchmarks** (`notify-benchmarks.yml`) sends the exact `dev` push SHA
+  to `llgo-test/benchmarks` with `llgo-dev-updated`. A manual run on `dev`
+  repeats that request. Published tags, including prereleases, send
+  `llgo-newgen-released` for performance and compatibility. The release
+  workflow notifies directly after creating a release with `GITHUB_TOKEN`.
+  A failed dispatch does not block the rest of the release.
+  Configure `BENCHMARKS_DISPATCH_TOKEN` for the receiving repository and
+  optionally set `BENCHMARKS_REPOSITORY` to point to a test receiver. Install
+  the receiver workflows on its default branch first. Pull requests exercise
+  the payload locally without the secret.
 
 ## Release publishing
 

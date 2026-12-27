@@ -1,0 +1,44 @@
+name: Notify benchmarks
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+  release:
+    types: [published]
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/notify-benchmarks.yml
+      - chore/notify_benchmarks*.sh
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash chore/notify_benchmarks_test.sh
+
+  dispatch:
+    # Never provide the dispatch credential to a PR or to an arbitrary
+    # workflow_dispatch branch. There is one notification per dev push.
+    if: >-
+      github.repository == 'xgo-dev/llgo' &&
+      (github.event_name == 'release' ||
+       (github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'))
+    runs-on: [qiniu, ubuntu-24.04]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Request NewGen measurements
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARKS_DISPATCH_TOKEN }}
+          BENCHMARKS_REPOSITORY: ${{ vars.BENCHMARKS_REPOSITORY || 'llgo-test/benchmarks' }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: bash chore/notify_benchmarks.sh
