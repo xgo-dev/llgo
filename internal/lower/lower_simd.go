@@ -38,6 +38,9 @@ func (fl *funcLowerer) simdEmitter(srcVal goir.Value) *simdlower.Emitter {
 		fl.emitNilCheckPtr(ptr, srcVal)
 		se.CurBlk = fl.curBlk
 	}
+	se.FinishPanicBlock = func(bPanic ssa.BlockID, pCall ssa.ValueID) {
+		fl.finishPanicBlock(bPanic, pCall, srcVal)
+	}
 	return se
 }
 

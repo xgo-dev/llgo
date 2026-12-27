@@ -95,16 +95,22 @@ func (e *Emitter) emitCheckedLaneIndex(idxVal ssa.ValueID, limit int) ssa.ValueI
 	idxT := e.LIRFn.Value(idxVal).TypeID
 	limV := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, idxT, int64(limit), "")
 	oob := e.LIRFn.AddValue(e.CurBlk, lir.OpICmp, e.I1T, lir.ICmpUGE, "", idxVal, limV)
+	e.LIRFn.Value(oob).AddFlags(lir.FlagUnlikely)
 	bPanic := e.LIRFn.AddBlock()
 	bOK := e.LIRFn.AddBlock()
 	e.LIRFn.SetBlock(e.CurBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bPanic, bOK})
 
 	e.CurBlk = bPanic
-	idxWord := e.coerceIntScalar(idxVal, e.WordT, false)
-	limWord := e.LIRFn.AddValue(bPanic, lir.OpConstInt, e.WordT, int64(limit), "")
-	pCall := e.LIRFn.AddValue(bPanic, lir.OpCall, e.VoidT, int64(lir.CCGo), "runtime.panicIndex", idxWord, limWord)
-	e.LIRFn.Value(pCall).AddFlags(lir.FlagCold)
-	e.LIRFn.SetBlock(bPanic, lir.BlockUnreachable, nil, nil)
+	idx64 := e.coerceIntScalar(idxVal, e.I64T, false)
+	lim64 := e.LIRFn.AddValue(bPanic, lir.OpConstInt, e.I64T, int64(limit), "")
+	codeV := e.LIRFn.AddValue(bPanic, lir.OpConstInt, e.I8T, 0, "")
+	pCall := e.LIRFn.AddValue(bPanic, lir.OpCall, e.VoidT, int64(lir.CCGo), "runtime.panicBoundsCode", idx64, lim64, codeV)
+	if e.FinishPanicBlock != nil {
+		e.FinishPanicBlock(bPanic, pCall)
+	} else {
+		e.LIRFn.Value(pCall).AddFlags(lir.FlagCold)
+		e.LIRFn.SetBlock(bPanic, lir.BlockUnreachable, nil, nil)
+	}
 
 	e.CurBlk = bOK
 	return e.coerceIntScalar(idxVal, e.I32T, false)

@@ -41,6 +41,33 @@ func testLoadStoreAndElem() {
 	bc := archsimd.BroadcastInt32x4(-77)
 	bc = bc.SetElem(2, 999)
 	fmt.Println("broadcast_elem:", bc.GetElem(0), bc.GetElem(2), bc.Len())
+
+	// Dynamic out-of-bounds GetElem & SetElem panic must be catchable via recover().
+	fmt.Println("oob_getelem:", catchGetElemOOB(bc, 4), catchGetElemOOB(bc, 2))
+	fmt.Println("oob_setelem:", catchSetElemOOB(bc, 5))
+}
+
+//go:noinline
+func catchGetElemOOB(v archsimd.Int32x4, idx uint8) (caught bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			caught = true
+		}
+	}()
+	_ = v.GetElem(idx)
+	return false
+}
+
+//go:noinline
+func catchSetElemOOB(v archsimd.Int32x4, idx uint8) (caught bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			caught = true
+		}
+	}()
+	fn := archsimd.Int32x4.SetElem
+	_ = fn(v, idx, 123)
+	return false
 }
 
 func testIntArithBitwiseShift() {

@@ -14,30 +14,31 @@ import (
 
 // Emitter carries Stage 6 lowering state for emitting LIR vector instructions.
 type Emitter struct {
-	Target          *target.Spec
-	PkgPath         string
-	WordSize        int64
-	AddrSize        int64
-	GoFnSym         string
-	CGU             *lir.CGU
-	SeenFuncs       map[string]bool
-	LIRFn           *lir.Func
-	CurBlk          ssa.BlockID
-	VoidT           lir.TypeID
-	I1T             lir.TypeID
-	I8T             lir.TypeID
-	I16T            lir.TypeID
-	I32T            lir.TypeID
-	I64T            lir.TypeID
-	WordT           lir.TypeID
-	PtrT            lir.TypeID
-	F32T            lir.TypeID
-	F64T            lir.TypeID
-	GetVal          func(ssa.ValueID) ssa.ValueID
-	Bind            func(goir.Value, ssa.ValueID)
-	DataResultTypes func(goir.Value) []goir.Type
-	LowerSSAType    func(goir.TypeID) (lir.TypeID, error)
-	EmitNilCheckPtr func(ptr ssa.ValueID)
+	Target           *target.Spec
+	PkgPath          string
+	WordSize         int64
+	AddrSize         int64
+	GoFnSym          string
+	CGU              *lir.CGU
+	SeenFuncs        map[string]bool
+	LIRFn            *lir.Func
+	CurBlk           ssa.BlockID
+	VoidT            lir.TypeID
+	I1T              lir.TypeID
+	I8T              lir.TypeID
+	I16T             lir.TypeID
+	I32T             lir.TypeID
+	I64T             lir.TypeID
+	WordT            lir.TypeID
+	PtrT             lir.TypeID
+	F32T             lir.TypeID
+	F64T             lir.TypeID
+	GetVal           func(ssa.ValueID) ssa.ValueID
+	Bind             func(goir.Value, ssa.ValueID)
+	DataResultTypes  func(goir.Value) []goir.Type
+	LowerSSAType     func(goir.TypeID) (lir.TypeID, error)
+	EmitNilCheckPtr  func(ptr ssa.ValueID)
+	FinishPanicBlock func(bPanic ssa.BlockID, pCall ssa.ValueID)
 
 	vecCache map[vecKey]lir.TypeID
 }

@@ -66,6 +66,15 @@ func TestLowerSIMDCoreOpsAndLLVMVerify(t *testing.T) {
 			fb0.Set(goir.Ret(fres[0].ID()))
 			pkg.AddFunc(ffb)
 
+			// Function exercising dynamic-index GetElem/SetElem bounds checking.
+			elemSig := pkg.AddFuncType([]goir.TypeID{v4i32, u8, i32}, []goir.TypeID{i32}, directive.CallConvGo, false)
+			efb := pkg.NewFuncBuilder("demo/simdunit.KernelElem", elemSig)
+			eb0 := efb.NewBlock()
+			setR, emem := eb0.AddCall(efb.InitMem(), pkg.InternSymbol("(simd/archsimd.Int32x4).SetElem"), []goir.TypeID{v4i32}, efb.Param(0), efb.Param(1), efb.Param(2))
+			getR, _ := eb0.AddCall(emem.ID(), pkg.InternSymbol("(simd/archsimd.Int32x4).GetElem"), []goir.TypeID{i32}, setR[0].ID(), efb.Param(1))
+			eb0.Set(goir.Ret(getR[0].ID()))
+			pkg.AddFunc(efb)
+
 			pkg.Freeze()
 			cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
 			if err != nil {
@@ -84,10 +93,14 @@ func TestLowerSIMDCoreOpsAndLLVMVerify(t *testing.T) {
 				"shufflevector <4 x i32>",
 				"icmp eq <4 x i32>",
 				"llvm.fma.v4f32",
+				`"runtime.panicBoundsCode"`,
 			} {
 				if !strings.Contains(ir, want) {
 					t.Errorf("IR missing %q:\n%s", want, ir)
 				}
+			}
+			if strings.Contains(ir, "runtime.panicIndex") {
+				t.Errorf("IR must not reference non-existent runtime.panicIndex:\n%s", ir)
 			}
 
 			if _, err := exec.LookPath("clang"); err == nil {

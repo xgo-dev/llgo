@@ -53,6 +53,35 @@ func TestLoadStoreBroadcastAndElem(t *testing.T) {
 	if bc.GetElem(0) != -77 || bc.GetElem(2) != 999 || bc.Len() != 4 {
 		t.Fatalf("Broadcast/SetElem/GetElem got (%d, %d, %d)", bc.GetElem(0), bc.GetElem(2), bc.Len())
 	}
+	if !catchGetElemOOB(bc, 4) || catchGetElemOOB(bc, 2) {
+		t.Fatalf("GetElem OOB recover failed")
+	}
+	if !catchSetElemOOB(bc, 5) {
+		t.Fatalf("SetElem OOB recover failed")
+	}
+}
+
+//go:noinline
+func catchGetElemOOB(v archsimd.Int32x4, idx uint8) (caught bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			caught = true
+		}
+	}()
+	_ = v.GetElem(idx)
+	return false
+}
+
+//go:noinline
+func catchSetElemOOB(v archsimd.Int32x4, idx uint8) (caught bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			caught = true
+		}
+	}()
+	fn := archsimd.Int32x4.SetElem
+	_ = fn(v, idx, 1)
+	return false
 }
 
 func TestIntArithmeticBitwiseShiftAndSaturated(t *testing.T) {
