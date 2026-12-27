@@ -102,7 +102,7 @@ func (r *darwinExtReader) read(dst unsafe.Pointer, n uintptr) bool {
 		if take > avail {
 			take = avail
 		}
-		memmove(unsafe.Add(dst, copied), unsafe.Pointer(&r.buf[r.pos]), take)
+		memmove(unsafe.Add(dst, copied), unsafe.Add(unsafe.Pointer(&r.buf[0]), r.pos), take)
 		r.pos += take
 		copied += take
 	}
@@ -165,12 +165,10 @@ func rtExtReadBinaryBuildID(fd int32, fpKind uint32, out *[32]byte) bool {
 		}
 		consumed += cmdsize
 		if cmd == darwinMachOLCUUID && cmdsize == 24 {
-			if !r.read(unsafe.Pointer(&out[0]), 16) {
+			if !r.read(unsafe.Pointer(out), 16) {
 				return false
 			}
-			for j := 16; j < 32; j++ {
-				out[j] = 0
-			}
+			memclrNoHeapPointers(unsafe.Add(unsafe.Pointer(out), 16), 16)
 			return true
 		}
 		if !r.skip(uintptr(cmdsize - 8)) {

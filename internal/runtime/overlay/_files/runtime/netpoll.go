@@ -52,18 +52,6 @@ var (
 )
 
 //go:nosplit
-func rtRawFn1Ptr(fn func(unsafe.Pointer)) unsafe.Pointer {
-	mp := rtCurrentM()
-	mp.scratchPollFn1 = fn
-	fv := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchPollFn1))
-	mp.scratchPollFn1 = nil
-	if fv == nil {
-		return nil
-	}
-	return *(*unsafe.Pointer)(fv)
-}
-
-//go:nosplit
 func rtPollWaiterCount() int {
 	return int(rtAtomicLoadRelaxed32(&rtPollWaiters))
 }
@@ -520,10 +508,10 @@ func rtPollSetDeadline(ctx uintptr, d int64, mode int) {
 	// onto the live timer heap only after rtPollLock is released.
 	if deadline > 0 {
 		if mode == 'r' || mode == 'r'+'w' {
-			newRT = rtTimerAllocPoll(rtRawFn1Ptr(rtPollReadDeadline), unsafe.Pointer(pd))
+			newRT = rtTimerAllocPoll(rtTimerPollRead, unsafe.Pointer(pd))
 		}
 		if mode == 'w' || mode == 'r'+'w' {
-			newWT = rtTimerAllocPoll(rtRawFn1Ptr(rtPollWriteDeadline), unsafe.Pointer(pd))
+			newWT = rtTimerAllocPoll(rtTimerPollWrite, unsafe.Pointer(pd))
 		}
 	}
 

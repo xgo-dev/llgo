@@ -43,26 +43,14 @@ func rtTimerNewWithFunc(when, period int64, f func(any, uintptr, int64), arg any
 	return unsafe.Pointer(t)
 }
 
-//go:nosplit
-func rtTimerNewRaw(when, period int64, cb, arg unsafe.Pointer) unsafe.Pointer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.when = when
-	t.period = period
-	t.rawCb = cb
-	t.rawArg = arg
-	t.heapIdx = -1
-	rtTimerPushNew(t)
-	return unsafe.Pointer(t)
-}
-
 // rtTimerAllocPoll allocates an unarmed netpoll deadline timer strictly outside
 // rtPollLock and rtTimerLock. rawArg points to t itself so GC keeps both t and
 // t.pollPD rooted while in rtTimerFireBatch.
 //
 //go:nosplit
-func rtTimerAllocPoll(cb, pd unsafe.Pointer) *rtTimer {
+func rtTimerAllocPoll(pollMode uint8, pd unsafe.Pointer) *rtTimer {
 	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-	t.rawCb = cb
+	t.pollMode = pollMode
 	t.rawArg = unsafe.Pointer(t)
 	t.pollPD = pd
 	t.heapIdx = -1

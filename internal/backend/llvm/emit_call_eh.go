@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -328,6 +329,32 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 	return nil
 }
 
+// needLandingPadSelectorSink reports whether emitLandingPad must anchor field 1
+// (the i32 EH selector in $x1 on AArch64) with a non-removable sideeffect
+// inline asm sink. At -O0 on AArch64, LLVM's RegAllocFast can leave live-in $x1
+// dead and drop a PHI reload when many pointer PHIs enter a shared landingpad;
+// Clang 18-20 strip pure (non-sideeffect) inline asm even at -O0. Optimized
+// builds (-O1..-O3/-Os/-Oz) use the greedy allocator and omit the sink so empty
+// cleanup pads fold away with zero overhead.
+func (e *emitter) needLandingPadSelectorSink() bool {
+	return e.opts.OptLevel == backend.OptO0 && e.rt.isAArch64 && !e.rt.isWasm && !e.rt.isEmbedded
+}
+
+func (e *emitter) emitLandingPadSelectorSink(fs *funcState, lpExpr string) {
+	if !e.needLandingPadSelectorSink() {
+		return
+	}
+	sel := fs.nextTmp("lpad.sel")
+	e.out.WriteString("  ")
+	e.out.WriteString(sel)
+	e.out.WriteString(" = extractvalue { ptr, i32 } ")
+	e.out.WriteString(lpExpr)
+	e.out.WriteString(", 1\n")
+	e.out.WriteString("  call void asm sideeffect \"\", \"r\"(i32 ")
+	e.out.WriteString(sel)
+	e.out.WriteString(") nounwind willreturn\n")
+}
+
 func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 	// Include `cleanup` alongside `catch ptr null` so LLVM's DwarfEHPrepare
 	// (pruneUnreachableResumes) never proves `resume` unreachable and replaces
@@ -353,6 +380,7 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 		e.out.WriteString(" = extractvalue { ptr, i32 } ")
 		e.out.WriteString(raw)
 		e.out.WriteString(", 0\n")
+		e.emitLandingPadSelectorSink(fs, raw)
 		return nil
 	}
 
@@ -367,6 +395,9 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 	e.out.WriteString("\n          ")
 	e.out.WriteString(clause)
 	e.out.WriteByte('\n')
+	if tyStr == "{ ptr, i32 }" {
+		e.emitLandingPadSelectorSink(fs, fs.valExpr[idx])
+	}
 	return nil
 }
 

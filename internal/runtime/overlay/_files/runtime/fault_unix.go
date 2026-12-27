@@ -495,6 +495,11 @@ func ehFindSlotFrame(st *ehRecoverWalkState, startIdx int, slot *llgoEHSlot) int
 	return -1
 }
 
+//go:nosplit
+func ehRecoverFrameAt(st *ehRecoverWalkState, idx int) *ehRecoverFrame {
+	return (*ehRecoverFrame)(unsafe.Add(unsafe.Pointer(&st.frames[0]), uintptr(idx)*unsafe.Sizeof(ehRecoverFrame{})))
+}
+
 // ehRecoverDirect implements Go's direct-defer recover() semantics:
 // recover() returns the active panic value if and only if it is called directly
 // by a deferred function of the panicking frame (passing only through
@@ -546,7 +551,7 @@ func ehRecoverDirect() any {
 		if nextFP <= curFP || nextFP > stopFP || (nextFP-sp) > ehMaxFPDelta || (nextFP&(ptrSz-1)) != 0 {
 			break
 		}
-		st.frames[st.count] = ehRecoverFrame{ip: retPC, fp: nextFP}
+		*ehRecoverFrameAt(&st, st.count) = ehRecoverFrame{ip: retPC, fp: nextFP}
 		st.count++
 		curFP = nextFP
 	}
@@ -563,12 +568,12 @@ func ehRecoverDirect() any {
 		return nil
 	}
 
-	callerName, callerLen := ehFrameSymCStr(st.frames[callerIdx])
+	callerName, callerLen := ehFrameSymCStr(*ehRecoverFrameAt(&st, callerIdx))
 	if ehIsDeferThunkName(callerName, callerLen) {
 		// `defer recover()` thunk: find host function H that ran `defer recover()`.
 		hostIdx := callerIdx + 1
 		for hostIdx < st.count {
-			hn, hl := ehFrameSymCStr(st.frames[hostIdx])
+			hn, hl := ehFrameSymCStr(*ehRecoverFrameAt(&st, hostIdx))
 			if !ehIsCoroDeferUnwindName(hn, hl) {
 				break
 			}
@@ -598,9 +603,9 @@ func ehRecoverDirect() any {
 		if ownerIdx <= hostIdx {
 			return nil
 		}
-		prevName, prevLen := ehFrameSymCStr(st.frames[hostIdx])
+		prevName, prevLen := ehFrameSymCStr(*ehRecoverFrameAt(&st, hostIdx))
 		for k := hostIdx + 1; k < ownerIdx; k++ {
-			kn, kl := ehFrameSymCStr(st.frames[k])
+			kn, kl := ehFrameSymCStr(*ehRecoverFrameAt(&st, k))
 			if !ehIsTransparentWrapper(kn, kl, prevName, prevLen) {
 				return nil
 			}
@@ -620,7 +625,7 @@ func ehRecoverDirect() any {
 	}
 	prevName, prevLen := callerName, callerLen
 	for k := callerIdx + 1; k < ownerIdx; k++ {
-		kn, kl := ehFrameSymCStr(st.frames[k])
+		kn, kl := ehFrameSymCStr(*ehRecoverFrameAt(&st, k))
 		if !ehIsTransparentWrapper(kn, kl, prevName, prevLen) {
 			return nil
 		}

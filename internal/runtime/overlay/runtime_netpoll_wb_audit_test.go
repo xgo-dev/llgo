@@ -36,24 +36,50 @@ func auditNetpollAndWriteBarrierWiring(sources map[string]string) []string {
 		}
 	}
 
-	// 2. rtPollSetDeadline must obey strict leaf-lock ordering:
-	//    - allocate unarmed timers via rtTimerAllocPoll strictly BEFORE rtPollLock.lock()
+	// 2. rtPollSetDeadline must obey strict leaf-lock ordering and pollMode
+	//    direct dispatch (zero indirect raw function-pointer callbacks):
+	//    - allocate unarmed timers via rtTimerAllocPoll(rtTimerPollRead/Write, ...)
+	//      strictly BEFORE rtPollLock.lock()
 	//    - check pd.closing strictly INSIDE rtPollLock
 	//    - cancel old timers (rtTimerCancel) and arm new timers (rtTimerArmCancelable)
 	//      strictly AFTER rtPollLock.unlock()
-	//    - never push live timers via rtTimerNewRaw / rtTimerPushNew.
+	//    - never push live timers via rtTimerNew / rtTimerNewWithFunc / rtTimerPushNew.
 	if fn := idx.funcs["rtPollSetDeadline"]; fn == nil || fn.Body == nil {
 		fail("missing rtPollSetDeadline")
 	} else {
-		if funcCallsAny(fn, "rtTimerNewRaw") || funcCallsAny(fn, "rtTimerPushNew") {
+		if funcCallsAny(fn, "rtTimerNew") || funcCallsAny(fn, "rtTimerNewWithFunc") || funcCallsAny(fn, "rtTimerPushNew") {
 			fail("rtPollSetDeadline must not push live timers before checking pd.closing under rtPollLock")
 		}
-		for _, want := range []string{"closing", "rseq", "wseq", "rtTimerAllocPoll", "rtTimerCancel", "rtTimerArmCancelable"} {
+		for _, want := range []string{"closing", "rseq", "wseq", "rtTimerAllocPoll", "rtTimerPollRead", "rtTimerPollWrite", "rtTimerCancel", "rtTimerArmCancelable"} {
 			if !funcHasIdent(fn, want) {
 				fail("rtPollSetDeadline missing %s", want)
 			}
 		}
 		auditNetpollSetDeadlineLockOrder(fn, fail)
+	}
+	if fn := idx.funcs["rtTimerAllocPoll"]; fn == nil || fn.Body == nil {
+		fail("missing rtTimerAllocPoll")
+	} else {
+		if funcCallsAny(fn, "rtTimerPushNew") || funcCallsAny(fn, "rtTimerLockForPush") || funcCallsAny(fn, "rtTimerLock.lock") {
+			fail("rtTimerAllocPoll must return an unarmed timer without locking or pushing to the timer heap")
+		}
+		for _, want := range []string{"pollMode", "pollPD", "heapIdx"} {
+			if !funcHasIdent(fn, want) {
+				fail("rtTimerAllocPoll missing %s initialization", want)
+			}
+		}
+	}
+	if fn := idx.funcs["rtTimersPoll"]; fn == nil || fn.Body == nil {
+		fail("missing rtTimersPoll")
+	} else {
+		if funcCallsAny(fn, "rtCallRawFn1") {
+			fail("rtTimersPoll must dispatch poll timers via pollMode enum, not rtCallRawFn1")
+		}
+		for _, want := range []string{"pollMode", "rtTimerPollRead", "rtTimerPollWrite", "rtPollReadDeadline", "rtPollWriteDeadline"} {
+			if !funcHasIdent(fn, want) {
+				fail("rtTimersPoll missing %s direct poll timer dispatch", want)
+			}
+		}
 	}
 
 	// 3. Reflect bulk clear/copy hooks, map typedmemmove/typedmemclr, and all
