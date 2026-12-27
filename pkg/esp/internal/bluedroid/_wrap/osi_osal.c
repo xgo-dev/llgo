@@ -2295,7 +2295,14 @@ static int llgo_ulp_regi2c_xfer(uint8_t addr, uint8_t *data, int write) {
 
 void llgo_osal_phy_enable(void) {
     extern int ets_printf(const char *, ...);
+    extern void llgo_osal_wifi_clock_enable(void);
     ets_printf("[phyen] enter\n");
+    /* The WiFi blob calls _wifi_clock_enable before it reaches the PHY, but a
+     * BT-only build has no WiFi blob, so the MODEM_SYSCON clock deps for the
+     * PHY/calibration domains stay gated (clk_conf1=0x705ff, req=0) and the
+     * first PHY register access inside register_chipv7_phy wedges the HP
+     * bus. Store the full modem-clock state here so every caller sees it. */
+    llgo_osal_wifi_clock_enable();
     /* RF-window watchdog policy: the blob's ROM enable path re-arms the
      * HP watchdog mid-enable (observed: the old cold-boot wedge reset the
      * core before any diagnostic could land). Save the three WDT_EN bits,
