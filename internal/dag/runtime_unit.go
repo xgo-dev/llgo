@@ -9,6 +9,7 @@ import (
 	gotypes "go/types"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const runtimeUnitRevision = "llgo-purego-runtime-unit-v10"
+const runtimeUnitRevision = "llgo-purego-runtime-unit-v11"
 
 type cachedOverlay struct {
 	files  map[string][]byte
@@ -423,10 +424,14 @@ func (d *Driver) effectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolch
 }
 
 func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+	return d.effectiveOverlayMapWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false, user)
+}
+
+func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
 	var base cachedOverlay
 	if goTC != nil && goTC.GOROOT != "" && spec != nil {
 		var err error
-		base, err = d.cachedRuntimeOverlay(spec, goTC, gcProf, sched, sanitizer, buildTags)
+		base, err = d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile)
 		if err != nil {
 			return nil, [32]byte{}, fmt.Errorf("dag: build runtime overlay map: %w", err)
 		}
@@ -448,7 +453,12 @@ func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolcha
 }
 
 func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string) (cachedOverlay, error) {
+	return d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false)
+}
+
+func (d *Driver) cachedRuntimeOverlayWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool) (cachedOverlay, error) {
 	ovCfg := buildOverlayConfig(spec, goTC, gcProf, sched, sanitizer, false, buildTags)
+	ovCfg.DisableMemProfile = disableMemProfile
 	key := ovCfg.CacheKey()
 	d.overlayMu.Lock()
 	if m, ok := d.overlayMaps[key]; ok {
@@ -469,4 +479,127 @@ func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolc
 	d.overlayMaps[key] = entry
 	d.overlayMu.Unlock()
 	return entry, nil
+}
+
+func shouldPruneRuntimeMemProfile(cfg build.Config, spec *target.Spec, facts *ipa.ProgramFacts) bool {
+	if cfg.Mode != build.ModeExe || spec == nil || spec.IsFreestanding() || facts == nil {
+		return false
+	}
+	return !facts.UsesMemProfile()
+}
+
+func userOverlayTouchesDir(user map[string][]byte, dirs ...string) bool {
+	if len(user) == 0 {
+		return false
+	}
+	for k := range user {
+		kDir := filepath.Clean(filepath.Dir(k))
+		for _, dir := range dirs {
+			if dir != "" && kDir == filepath.Clean(dir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maybePruneRuntimeMemProfile switches package "runtime" to the zero-overhead
+// MemProfile-pruned overlay variant after whole-program IPA proves MemProfile
+// is unreachable in a closed-world executable build. Exported runtime API
+// (including MemProfileRate) is unchanged, and pruned runtime L2/L3 cache keys
+// remain strictly isolated from enabled builds via content-addressed digests.
+func (d *Driver) maybePruneRuntimeMemProfile(
+	ctx context.Context,
+	cfg build.Config,
+	spec *target.Spec,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	effectiveTags []string,
+	trace *traceRecorder,
+) error {
+	if !shouldPruneRuntimeMemProfile(cfg, spec, prep.facts) {
+		return nil
+	}
+	origRTNode := prep.nodeByPkg["runtime"]
+	if origRTNode == nil || prep.goTC == nil || prep.goTC.GOROOT == "" {
+		return nil
+	}
+	rtOverlayDir := filepath.Clean(filepath.Join(prep.goTC.GOROOT, "src", "runtime"))
+	if userOverlayTouchesDir(cfg.Overlay, rtOverlayDir, origRTNode.Dir) {
+		return nil
+	}
+	prunedOverlay, prunedDigest, err := d.effectiveOverlayMapWithMemProfile(
+		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, true, cfg.Overlay,
+	)
+	if err != nil {
+		return err
+	}
+
+	seen := make(map[string]bool, len(origRTNode.GoFiles)+2)
+	goFiles := make([]string, 0, len(origRTNode.GoFiles))
+	for _, gf := range origRTNode.GoFiles {
+		if data, inOrig := lookupOverlay(gf, nil, prep.effectiveOverlay); inOrig && data != nil {
+			if next, inPruned := lookupOverlay(gf, nil, prunedOverlay); !inPruned || next == nil {
+				continue
+			}
+		}
+		goFiles = append(goFiles, gf)
+		seen[filepath.Clean(gf)] = true
+	}
+	for k, v := range prunedOverlay {
+		if v == nil || !strings.HasSuffix(k, ".go") {
+			continue
+		}
+		clean := filepath.Clean(k)
+		if filepath.Dir(clean) == rtOverlayDir && !seen[clean] {
+			goFiles = append(goFiles, k)
+			seen[clean] = true
+		}
+	}
+	slices.Sort(goFiles)
+	if slices.Equal(goFiles, origRTNode.GoFiles) {
+		return nil
+	}
+
+	rtNode := *origRTNode
+	rtNode.GoFiles = goFiles
+
+	srcDigest, err := d.computeNodeSourceDigest(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedOverlay)
+	if err != nil {
+		return fmt.Errorf("dag: digest pruned runtime: %w", err)
+	}
+	transDeps := prep.transDepsByPkg["runtime"]
+	depExportHashes := make([][32]byte, 0, len(transDeps))
+	for _, depPkgPath := range transDeps {
+		if depL1 := prep.l1ByPkg[depPkgPath]; depL1 != nil {
+			depExportHashes = append(depExportHashes, depL1.exportHash)
+		}
+	}
+	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
+
+	var prunedL2 *l2Entry
+	if cached, ok := d.l2Cache.Get(prunedL2Key); ok {
+		prunedL2 = cached
+	} else if diskL2, ok := loadDiskL2Index(diskCache, prunedL2Key); ok {
+		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
+		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+	} else {
+		_, builtL2, _, _, cerr := d.compileStage12Package(
+			ctx, cfg, spec, prep.goTC, diskCache, prunedOverlay, prunedDigest,
+			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, 2,
+		)
+		if cerr != nil {
+			return cerr
+		}
+		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(builtL2.pkg)+4096)
+		saveDiskL2Index(diskCache, prunedL2Key, builtL2)
+		saveDiskL2ExportIR(diskCache, prunedL2Key, builtL2.pkg)
+		prunedL2 = builtL2
+	}
+
+	prep.effectiveOverlay = prunedOverlay
+	prep.overlayDigest = prunedDigest
+	prep.nodeByPkg["runtime"] = &rtNode
+	prep.l2ByPkg["runtime"] = prunedL2
+	return nil
 }

@@ -15,7 +15,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 10
+const planCodecVersion uint32 = 11
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table
@@ -40,6 +40,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		p.caps.UsesReflectTypeSynth,
 		p.hasPanicOnFault,
 		p.loopPreemptActive,
+		p.usesMemProfile,
 	))
 	w.WriteUint8(uint8(p.caps.RuntimeInitFlags))
 
@@ -137,7 +138,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 
 	p := &ProgramFacts{}
 	hdrFlags := r.ReadUvarint()
-	if r.Err() == nil && hdrFlags & ^uint64(0x1fff) != 0 {
+	if r.Err() == nil && hdrFlags & ^uint64(0x3fff) != 0 {
 		r.Failf("invalid header flags 0x%x", hdrFlags)
 	}
 	p.hasCCallback = hdrFlags&(1<<0) != 0
@@ -153,6 +154,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	p.caps.UsesReflectTypeSynth = hdrFlags&(1<<10) != 0
 	p.hasPanicOnFault = hdrFlags&(1<<11) != 0
 	p.loopPreemptActive = hdrFlags&(1<<12) != 0
+	p.usesMemProfile = hdrFlags&(1<<13) != 0
 	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(r.ReadUint8())
 
 	p.visibleTypes = r.readStringSet()

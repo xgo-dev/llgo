@@ -461,6 +461,25 @@ type diskL2Index struct {
 	AsmSymAliases map[string]string           `json:"asm_sym_aliases,omitempty"`
 }
 
+func newL2EntryFromDisk(pkgPath string, srcDigest, l2Key [32]byte, diskL2 *diskL2Index) *l2Entry {
+	return &l2Entry{
+		pkgPath:       pkgPath,
+		srcDigest:     srcDigest,
+		l2Key:         l2Key,
+		summaryDigest: diskL2.SummaryDigest,
+		hasPkgInit:    diskL2.HasPkgInit,
+		definesMain:   diskL2.DefinesMain,
+		hasGCRoots:    diskL2.HasGCRoots,
+		hasTypelinks:  diskL2.HasTypelinks,
+		goVersion:     diskL2.GoVersion,
+		cgoMeta:       fromDiskCgoMeta(diskL2.CgoMeta),
+		hasAsm:        diskL2.HasAsm,
+		asmSigs:       diskL2.AsmSigs,
+		asmGoAsmH:     diskL2.AsmGoAsmH,
+		asmSymAliases: diskL2.AsmSymAliases,
+	}
+}
+
 func loadDiskL2Index(dc *DiskCache, l2Key [32]byte) (*diskL2Index, bool) {
 	if dc == nil {
 		return nil, false

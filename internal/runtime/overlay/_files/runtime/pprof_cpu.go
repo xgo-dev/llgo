@@ -31,7 +31,57 @@ var (
 	// Drain scratch buffers (owned exclusively by rtPprofReadProfile under rtProfLock).
 	rtProfDrainData [rtProfDataCap]uint64
 	rtProfDrainTags [rtProfTagsCap]unsafe.Pointer
+
+	// Linked Go executable text PC bounds derived once from .llgo_pcln
+	// (lock-free, zero allocations) shared by CPU and heap profilers.
+	rtPCLNTextInit uint32
+	rtPCLNTextLo   uintptr
+	rtPCLNTextHi   uintptr
 )
+
+// rtPCLNTextBounds returns the linked Go executable text PC bounds [lo, hi)
+// scanned once from .llgo_pcln without locks or heap allocations.
+//
+//go:noinline
+//go:nosplit
+func rtPCLNTextBounds() (lo, hi uintptr) {
+	if rtAtomicLoad32(&rtPCLNTextInit) == 2 {
+		return rtPCLNTextLo, rtPCLNTextHi
+	}
+	if rtAtomicCas32(&rtPCLNTextInit, 0, 1) {
+		start := rtPCLNStart()
+		end := rtPCLNEnd()
+		entSz := unsafe.Sizeof(pclnRawEntry{})
+		var minPC, maxPC uintptr
+		if start != 0 && end > start && end-start >= entSz {
+			n := (end - start) / entSz
+			for i := uintptr(0); i < n; i++ {
+				e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), i*entSz))
+				if e.fnAddr == 0 {
+					continue
+				}
+				endPC := e.fnAddr + uintptr(e.fnSize)
+				if e.fnSize == 0 {
+					endPC = e.fnAddr + 1
+				}
+				if minPC == 0 || e.fnAddr < minPC {
+					minPC = e.fnAddr
+				}
+				if endPC > maxPC {
+					maxPC = endPC
+				}
+			}
+		}
+		rtPCLNTextLo = minPC
+		rtPCLNTextHi = maxPC
+		rtAtomicStoreSeq32(&rtPCLNTextInit, 2)
+		return minPC, maxPC
+	}
+	for rtAtomicLoad32(&rtPCLNTextInit) != 2 {
+		rtProcPause()
+	}
+	return rtPCLNTextLo, rtPCLNTextHi
+}
 
 // rtProfRecordSample is invoked from the async-signal-safe SIGPROF handler
 // (Color 0). It uses a non-blocking CAS try-lock so it can never deadlock
