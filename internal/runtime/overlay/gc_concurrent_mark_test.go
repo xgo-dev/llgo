@@ -385,6 +385,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -457,33 +458,42 @@ func main() {
 		}
 	}()
 
-	// Warm up once, then measure 3 consecutive GC cycles.
+	// Warm up once, then measure 5 consecutive GC cycles and compare medians
+	// so a single OS/VM scheduling preemption spike cannot skew the result.
 	runtime.GC()
 	maxGapNs.Store(0)
 
-	var maxSTW1, maxSTW2, maxWall, maxFullPause uint64
+	const iters = 5
+	stw1s := make([]uint64, iters)
+	stw2s := make([]uint64, iters)
+	stwMaxs := make([]uint64, iters)
+	walls := make([]uint64, iters)
+	durs := make([]uint64, iters)
 	var c0, m0, b0, a0, s10, s20, w0 uint64
 	readGCConcStats(&c0, &m0, &b0, &a0, &s10, &s20, &w0)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < iters; i++ {
 		t0 := time.Now().UnixNano()
 		runtime.GC()
 		dur := uint64(time.Now().UnixNano() - t0)
 		var cycles, marked, bg, assist, stw1, stw2, wall uint64
 		readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
 		fmt.Printf("ITER i=%d dur=%d stw1=%d stw2=%d wall=%d\n", i, dur, stw1, stw2, wall)
-		if stw1 > maxSTW1 {
-			maxSTW1 = stw1
+		stw1s[i] = stw1
+		stw2s[i] = stw2
+		m := stw1
+		if stw2 > m {
+			m = stw2
 		}
-		if stw2 > maxSTW2 {
-			maxSTW2 = stw2
-		}
-		if wall > maxWall {
-			maxWall = wall
-		}
-		if dur > maxFullPause {
-			maxFullPause = dur
-		}
+		stwMaxs[i] = m
+		walls[i] = wall
+		durs[i] = dur
 	}
+	slices.Sort(stw1s)
+	slices.Sort(stw2s)
+	slices.Sort(stwMaxs)
+	slices.Sort(walls)
+	slices.Sort(durs)
+	mid := iters / 2
 
 	stopProbe.Store(true)
 	<-probeDone
@@ -494,8 +504,8 @@ func main() {
 	}
 	var cycles, marked, bg, assist, stw1, stw2, wall uint64
 	readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
-	fmt.Printf("METRIC cycles=%d maxSTW1Ns=%d maxSTW2Ns=%d maxWallNs=%d maxFullNs=%d maxGapNs=%d marked=%d bg=%d assist=%d\n",
-		cycles, maxSTW1, maxSTW2, maxWall, maxFullPause, maxGapNs.Load(), marked-m0, bg-b0, assist-a0)
+	fmt.Printf("METRIC cycles=%d medSTW1Ns=%d medSTW2Ns=%d medSTWMaxNs=%d medWallNs=%d medFullNs=%d maxGapNs=%d marked=%d bg=%d assist=%d\n",
+		cycles, stw1s[mid], stw2s[mid], stwMaxs[mid], walls[mid], durs[mid], maxGapNs.Load(), marked-m0, bg-b0, assist-a0)
 	runtime.KeepAlive(root)
 }
 `
@@ -507,23 +517,20 @@ func main() {
 
 		cm := parseKeyValueMetrics(t, concOut)
 		sm := parseKeyValueMetrics(t, stwOut)
-		if cm["cycles"] < 3 {
-			t.Fatalf("expected >= 3 concurrent cycles on GOMAXPROCS=4, got %v", cm)
+		if cm["cycles"] < 5 {
+			t.Fatalf("expected >= 5 concurrent cycles on GOMAXPROCS=4, got %v", cm)
 		}
-		if cm["marked"] == 0 || cm["bg"] == 0 {
-			t.Fatalf("expected background concurrent mark work > 0, got %v", cm)
+		const minConcMarkedBytes = 5 * 14 * 1024 * 1024
+		if cm["marked"] < minConcMarkedBytes || cm["bg"] == 0 {
+			t.Fatalf("expected concurrent marking to cover live tree (>= %d B) with bg > 0, got %v", minConcMarkedBytes, cm)
 		}
 		if sm["cycles"] != 0 {
 			t.Fatalf("expected 0 concurrent cycles on GOMAXPROCS=1 fallback, got %v", sm)
 		}
-		concMaxSTW := cm["maxSTW1Ns"]
-		if cm["maxSTW2Ns"] > concMaxSTW {
-			concMaxSTW = cm["maxSTW2Ns"]
-		}
-		t.Logf("STW pause comparison: concurrent max(STW1=%d us, STW2=%d us) = %d us vs full-STW GC = %d us (concurrent mark wall=%d us, bgMark=%d B, assist=%d B)",
-			cm["maxSTW1Ns"]/1000, cm["maxSTW2Ns"]/1000, concMaxSTW/1000, sm["maxFullNs"]/1000, cm["maxWallNs"]/1000, cm["bg"], cm["assist"])
-		if concMaxSTW >= sm["maxFullNs"] {
-			t.Errorf("expected concurrent STW pause (%d ns) < full-STW GC pause (%d ns)", concMaxSTW, sm["maxFullNs"])
+		t.Logf("STW pause comparison (median of 5): concurrent STW1=%d us STW2=%d us max(STW1,STW2)=%d us vs full-STW GC=%d us (concurrent wall=%d us, marked=%d B, bgMark=%d B, assist=%d B)",
+			cm["medSTW1Ns"]/1000, cm["medSTW2Ns"]/1000, cm["medSTWMaxNs"]/1000, sm["medFullNs"]/1000, cm["medWallNs"]/1000, cm["marked"], cm["bg"], cm["assist"])
+		if cm["medSTWMaxNs"] >= sm["medFullNs"] {
+			t.Errorf("expected median concurrent STW pause (%d ns) < median full-STW GC pause (%d ns)", cm["medSTWMaxNs"], sm["medFullNs"])
 		}
 	})
 
