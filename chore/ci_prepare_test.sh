@@ -179,17 +179,82 @@ assert "github.event.pull_request.draft" in macos_if and "github.event_name != '
 )
 print(f"PASS [macos.if]: {macos_if}")
 
-formal_steps = jobs.get("formal-models", {}).get("steps", [])
-formal_run = "\n".join(str(s.get("run", "")) for s in formal_steps)
-assert "|| STATUS=$?" in formal_run, "formal-models must capture go test exit status before printing $OUT"
-print_pos = formal_run.find('printf \'%s\\n\' "$OUT"')
-exit_pos = formal_run.find('exit "$STATUS"')
-assert print_pos != -1 and exit_pos != -1 and print_pos < exit_pos, (
-    "formal-models must print $OUT before exiting on non-zero $STATUS"
+assert "formal-models" not in jobs, "formal-models job must be folded into linux (no duplicate runner)"
+linux_run = "\n".join(str(s.get("run", "")) for s in jobs["linux"]["steps"])
+assert "TestFormal" in linux_run and "go test -json" in linux_run, (
+    "linux job must fold zero-skip TestFormal audit over go test -json output"
 )
-print("PASS [formal-models]: prints failure output before exiting")
+assert "|| RC_RACE=$?" in linux_run and "|| RC_OVERLAY=$?" in linux_run, (
+    "linux job must preserve go test exit status so failure diagnostics are printed before exiting"
+)
+print("PASS [linux formal audit]: formal-models folded into linux with go test -json zero-skip audit")
 
-import subprocess
+# Unit-test the embedded formal-audit Python script from linux job on synthetic go test -json logs.
+import subprocess, tempfile
+audit_marker = 'python3 - "$TMP_DIR/expected_formal.txt" "$RC_RACE"'
+audit_start = linux_run.find(audit_marker)
+assert audit_start != -1, "linux job missing formal audit python3 block"
+py_start = linux_run.find("<<'PYEOF'\n", audit_start)
+assert py_start != -1, "linux job missing formal audit PYEOF start"
+py_start += len("<<'PYEOF'\n")
+py_end = linux_run.find("\nPYEOF", py_start)
+assert py_end != -1, "linux job missing formal audit PYEOF end"
+audit_py = linux_run[py_start:py_end]
+
+with tempfile.TemporaryDirectory() as td:
+    exp_path = os.path.join(td, "expected.txt")
+    with open(exp_path, "w", encoding="utf-8") as fh:
+        fh.write("example.com/p1\tTestFormalA\nexample.com/p2\tTestFormalB\n")
+    empty_log = os.path.join(td, "empty.json")
+    open(empty_log, "w", encoding="utf-8").close()
+
+    def run_audit(events, rcs=("0", "0", "0")):
+        log_path = os.path.join(td, "run.json")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            for ev in events:
+                fh.write(ev + "\n")
+        return subprocess.run(
+            [sys.executable, "-c", audit_py, exp_path, *rcs, log_path, empty_log, empty_log],
+            capture_output=True, text=True,
+        )
+
+    import json as _json
+    p_ok = run_audit([
+        _json.dumps({"Action": "pass", "Package": "example.com/p1", "Test": "TestFormalA"}),
+        _json.dumps({"Action": "pass", "Package": "example.com/p1", "Elapsed": 0.1}),
+        _json.dumps({"Action": "pass", "Package": "example.com/p2", "Test": "TestFormalB"}),
+        _json.dumps({"Action": "pass", "Package": "example.com/p2", "Elapsed": 0.2}),
+    ])
+    assert p_ok.returncode == 0 and "PASS: formal verification audit" in p_ok.stdout, (
+        f"formal audit pass case failed: rc={p_ok.returncode} out={p_ok.stdout} err={p_ok.stderr}"
+    )
+
+    p_skip = run_audit([
+        _json.dumps({"Action": "pass", "Package": "example.com/p1", "Test": "TestFormalA"}),
+        _json.dumps({"Action": "skip", "Package": "example.com/p2", "Test": "TestFormalB/sub"}),
+        _json.dumps({"Action": "pass", "Package": "example.com/p2", "Test": "TestFormalB"}),
+    ])
+    assert p_skip.returncode != 0 and "skipped" in p_skip.stderr, (
+        f"formal audit must reject skipped TestFormal subtest: rc={p_skip.returncode} err={p_skip.stderr}"
+    )
+
+    p_miss = run_audit([
+        _json.dumps({"Action": "pass", "Package": "example.com/p1", "Test": "TestFormalA"}),
+    ])
+    assert p_miss.returncode != 0 and "missed expected tests" in p_miss.stderr, (
+        f"formal audit must reject missing TestFormal test: rc={p_miss.returncode} err={p_miss.stderr}"
+    )
+
+    p_fail = run_audit([
+        _json.dumps({"Action": "output", "Package": "example.com/p1", "Test": "TestOther", "Output": "boom-detail\n"}),
+        _json.dumps({"Action": "fail", "Package": "example.com/p1", "Test": "TestOther"}),
+        _json.dumps({"Action": "fail", "Package": "example.com/p1", "Elapsed": 0.1}),
+    ], rcs=("1", "0", "0"))
+    assert p_fail.returncode != 0 and "boom-detail" in p_fail.stderr, (
+        f"formal audit must preserve failing test output: rc={p_fail.returncode} err={p_fail.stderr}"
+    )
+print("PASS [linux formal audit unit tests]: pass, subtest-skip, missing-test, and failure-output verified")
+
 gate_run = str(jobs["ci-gate"]["steps"][0]["run"])
 gate_cases = [
     ("draft_pr_macos_skipped_pass", 0, {
@@ -197,56 +262,63 @@ gate_cases = [
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("draft_pr_macos_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "failure", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("draft_pr_linux_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_windows_gate_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "failure", "LEAN4_RESULT": "success",
     }),
     ("ready_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("ready_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("push_dev_macos_skipped_fail", 1, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("push_dev_all_success_pass", 0, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
-        "FORMAL_RESULT": "success", "LEAN4_RESULT": "success",
+        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
     }),
     ("doc_only_pr_all_skipped_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
         "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
         "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "skipped",
-        "FORMAL_RESULT": "skipped", "LEAN4_RESULT": "skipped",
+        "WINDOWS_GATE_RESULT": "skipped", "LEAN4_RESULT": "skipped",
     }),
 ]
 for name, want_rc, env_overrides in gate_cases:
@@ -256,103 +328,19 @@ for name, want_rc, env_overrides in gate_cases:
     assert proc.returncode == want_rc, f"ci-gate [{name}]: rc={proc.returncode} want={want_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
     print(f"PASS [ci-gate {name}]: rc={proc.returncode}")
 
-macos_run = "\n".join(str(s.get("run", "")) for s in jobs["macos"]["steps"])
-filter_end = macos_run.find("go test ")
-assert filter_end != -1, "macos step missing go test invocation"
-mock_pkgs = [
-    "github.com/xgo-dev/llgo/build",
-    "github.com/xgo-dev/llgo/cmd/llgo",
-    "github.com/xgo-dev/llgo/dev/scratch",
-    "github.com/xgo-dev/llgo/diag",
-    "github.com/xgo-dev/llgo/directive",
-    "github.com/xgo-dev/llgo/internal",
-    "github.com/xgo-dev/llgo/internal/backend/llvm",
-    "github.com/xgo-dev/llgo/internal/bincodec",
-    "github.com/xgo-dev/llgo/internal/bitvec",
-    "github.com/xgo-dev/llgo/internal/cgo",
-    "github.com/xgo-dev/llgo/internal/coro",
-    "github.com/xgo-dev/llgo/internal/dag",
-    "github.com/xgo-dev/llgo/internal/diskcache",
-    "github.com/xgo-dev/llgo/internal/futurepkg",
-    "github.com/xgo-dev/llgo/internal/goir",
-    "github.com/xgo-dev/llgo/internal/ipa",
-    "github.com/xgo-dev/llgo/internal/linker",
-    "github.com/xgo-dev/llgo/internal/lir",
-    "github.com/xgo-dev/llgo/internal/lower",
-    "github.com/xgo-dev/llgo/internal/lower/liveness",
-    "github.com/xgo-dev/llgo/internal/objpcln",
-    "github.com/xgo-dev/llgo/internal/opt",
-    "github.com/xgo-dev/llgo/internal/opt/escape",
-    "github.com/xgo-dev/llgo/internal/parser",
-    "github.com/xgo-dev/llgo/internal/plan9asm",
-    "github.com/xgo-dev/llgo/internal/rtcontract",
-    "github.com/xgo-dev/llgo/internal/runtime/gc",
-    "github.com/xgo-dev/llgo/internal/runtime/overlay",
-    "github.com/xgo-dev/llgo/internal/specialize",
-    "github.com/xgo-dev/llgo/internal/ssa",
-    "github.com/xgo-dev/llgo/internal/testrun",
-    "github.com/xgo-dev/llgo/internal/toolcompile",
-    "github.com/xgo-dev/llgo/packages",
-    "github.com/xgo-dev/llgo/target",
-    "github.com/xgo-dev/llgo/toolchain",
-    "github.com/xgo-dev/llgo/types",
-]
-src_expr = "<(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')"
-assert src_expr in macos_run[:filter_end], "macos filter missing go list source"
-filter_script = (
-    macos_run[:filter_end].replace(
-        src_expr,
-        "<(printf '%s\\n' \"$MOCK_PKGS\" | grep -v '^github.com/xgo-dev/llgo/dev/')",
+# Verify macOS, Windows, and Linux all discover packages cleanly via go list ./... (no hardcoded package exclusions).
+for jname in ("linux", "macos", "windows"):
+    jrun = "\n".join(str(s.get("run", "")) for s in jobs[jname]["steps"])
+    assert "<(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')" in jrun, (
+        f"{jname} job must discover packages via go list ./... excluding only dev/"
     )
-    + '\nprintf "%s\\n" "${PKGS[@]}"\n'
+    assert "case \"$line\" in" not in jrun, f"{jname} job must not hardcode a package exclusion case loop"
+win_run = "\n".join(str(s.get("run", "")) for s in jobs["windows"]["steps"])
+win_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["windows-gate"]["steps"])
+assert "--stage fast" in win_run and "--stage curated" in win_gate_run, (
+    "windows and windows-gate must together cover --stage fast and --stage curated"
 )
-env = os.environ.copy()
-env["MOCK_PKGS"] = "\n".join(mock_pkgs)
-proc = subprocess.run(["bash", "-c", filter_script], env=env, capture_output=True, text=True, check=True)
-selected = set(line.strip() for line in proc.stdout.splitlines() if line.strip())
-for must_include in [
-    "github.com/xgo-dev/llgo/build",
-    "github.com/xgo-dev/llgo/cmd/llgo",
-    "github.com/xgo-dev/llgo/internal",
-    "github.com/xgo-dev/llgo/internal/backend/llvm",
-    "github.com/xgo-dev/llgo/internal/cgo",
-    "github.com/xgo-dev/llgo/internal/dag",
-    "github.com/xgo-dev/llgo/internal/diskcache",
-    "github.com/xgo-dev/llgo/internal/futurepkg",
-    "github.com/xgo-dev/llgo/internal/linker",
-    "github.com/xgo-dev/llgo/internal/objpcln",
-    "github.com/xgo-dev/llgo/internal/rtcontract",
-    "github.com/xgo-dev/llgo/internal/runtime/gc",
-    "github.com/xgo-dev/llgo/internal/runtime/overlay",
-    "github.com/xgo-dev/llgo/internal/testrun",
-    "github.com/xgo-dev/llgo/internal/toolcompile",
-    "github.com/xgo-dev/llgo/packages",
-    "github.com/xgo-dev/llgo/target",
-    "github.com/xgo-dev/llgo/toolchain",
-]:
-    assert must_include in selected, f"macos package filter dropped required package {must_include}"
-for must_exclude in [
-    "github.com/xgo-dev/llgo/dev/scratch",
-    "github.com/xgo-dev/llgo/diag",
-    "github.com/xgo-dev/llgo/directive",
-    "github.com/xgo-dev/llgo/types",
-    "github.com/xgo-dev/llgo/internal/bincodec",
-    "github.com/xgo-dev/llgo/internal/bitvec",
-    "github.com/xgo-dev/llgo/internal/coro",
-    "github.com/xgo-dev/llgo/internal/goir",
-    "github.com/xgo-dev/llgo/internal/ipa",
-    "github.com/xgo-dev/llgo/internal/lir",
-    "github.com/xgo-dev/llgo/internal/lower",
-    "github.com/xgo-dev/llgo/internal/lower/liveness",
-    "github.com/xgo-dev/llgo/internal/opt",
-    "github.com/xgo-dev/llgo/internal/opt/escape",
-    "github.com/xgo-dev/llgo/internal/parser",
-    "github.com/xgo-dev/llgo/internal/plan9asm",
-    "github.com/xgo-dev/llgo/internal/specialize",
-    "github.com/xgo-dev/llgo/internal/ssa",
-]:
-    assert must_exclude not in selected, f"macos package filter failed to exclude pure-Go package {must_exclude}"
-print(f"PASS [macos pkg filter]: selected={len(selected)} packages (safe-by-default verified)")
+print("PASS [package discovery & windows split]: clean go list ./... and balanced windows fast+curated stages verified")
 
 # 11. Validate compat.yml workflow invariants and sharded compat runners.
 compat_path = os.path.join(root, ".github/workflows/compat.yml")

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/packages"
@@ -86,19 +87,14 @@ func typeCheckFiles(t *testing.T, pkgPath string, fset *token.FileSet, files []*
 	}
 }
 
-func runGoProgram(t *testing.T, files map[string][]byte) (stdout, stderr string) {
-	t.Helper()
-	if runtime.GOARCH == "wasm" {
-		t.Skip("subprocess go run unavailable under wasm")
-	}
-	dir := t.TempDir()
+func execGoProgram(dir string, files map[string][]byte) (stdout, stderr string, err error) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/spectest\n\ngo 1.24\n"), 0o644); err != nil {
-		t.Fatalf("write go.mod: %v", err)
+		return "", "", fmt.Errorf("write go.mod: %w", err)
 	}
 	for name, content := range files {
 		p := filepath.Join(dir, filepath.Base(name))
 		if err := os.WriteFile(p, content, 0o644); err != nil {
-			t.Fatalf("write %s: %v", p, err)
+			return "", "", fmt.Errorf("write %s: %w", p, err)
 		}
 	}
 	cmd := exec.Command("go", "run", ".")
@@ -108,9 +104,37 @@ func runGoProgram(t *testing.T, files map[string][]byte) (stdout, stderr string)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("go run failed: %v\n--- stdout ---\n%s\n--- stderr ---\n%s", err, outBuf.String(), errBuf.String())
+		return outBuf.String(), errBuf.String(), fmt.Errorf("go run failed: %w\n--- stdout ---\n%s\n--- stderr ---\n%s", err, outBuf.String(), errBuf.String())
 	}
-	return outBuf.String(), errBuf.String()
+	return outBuf.String(), errBuf.String(), nil
+}
+
+func runGoProgramPair(t *testing.T, origFiles, specFiles map[string][]byte) (wantOut, wantErr, gotOut, gotErr string) {
+	t.Helper()
+	if runtime.GOARCH == "wasm" {
+		t.Skip("subprocess go run unavailable under wasm")
+	}
+	origDir := t.TempDir()
+	specDir := t.TempDir()
+	var errOrig, errSpec error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		wantOut, wantErr, errOrig = execGoProgram(origDir, origFiles)
+	}()
+	go func() {
+		defer wg.Done()
+		gotOut, gotErr, errSpec = execGoProgram(specDir, specFiles)
+	}()
+	wg.Wait()
+	if errOrig != nil {
+		t.Fatalf("orig %v", errOrig)
+	}
+	if errSpec != nil {
+		t.Fatalf("spec %v", errSpec)
+	}
+	return wantOut, wantErr, gotOut, gotErr
 }
 
 func makeFmtStdGraph(entryImports []string) *packages.Graph {
@@ -311,7 +335,9 @@ func main() {
 }
 
 func TestEdgeCasesPrecedenceShadowingNestingAnd32Bit(t *testing.T) {
+	t.Parallel()
 	t.Run("PrecedenceSelfShadowAndNestedBinaryFmt", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (
@@ -372,8 +398,7 @@ func main() {
 		}
 		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
 
-		wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-		gotOut, gotErr := runGoProgram(t, res.Overlays)
+		wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 		if gotOut != wantOut || gotErr != wantErr {
 			t.Fatalf("output mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 		}
