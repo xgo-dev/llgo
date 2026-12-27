@@ -62,6 +62,7 @@ func decoderune(s string, k int) (rune, int) {
 // internal/runtime/maps dependency). Reads key/elem sizes, kinds, and equality
 // from the LLGo map RTTI descriptor emitted by internal/reflectdata.
 
+//go:nosplit
 func rtABIMapTypeSize() uintptr {
 	cs := unsafe.Sizeof(rtABIType{})
 	ws := unsafe.Sizeof(uintptr(0))
