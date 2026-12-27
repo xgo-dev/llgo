@@ -337,9 +337,19 @@ int32_t espradio_s31_wifi_init(void) {
      * Do not route anything else onto line 1: 112 and 114 are
      * MSPI_PSRAM / PCNT0 on the S31 interrupt map. */
     if (!s_coex_ready) {
-        (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
-        (void)coex_pre_init();
-        (void)coex_init();
+        /* The BT glue arms the coex module during bluedroid bring-up and the
+         * module then holds the live BT scheduler's registration: a second
+         * coex_init from here resets that state under the running
+         * controller. coex_pti_tab_ptr is set exactly by that BT-side
+         * arming, so a non-zero value means coex is already armed and this
+         * side only marks itself ready. WiFi-only builds read zero and take
+         * the arm path here. */
+        extern uint32_t coex_pti_tab_ptr;
+        if (coex_pti_tab_ptr == 0) {
+            (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
+            (void)coex_pre_init();
+            (void)coex_init();
+        }
         s_coex_ready = true;
     }
 
