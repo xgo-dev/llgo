@@ -160,6 +160,15 @@ extern volatile uint32_t llgo_osal_isr_pc[];
 extern volatile uint32_t llgo_osal_isr_pc_n;
 
 uint32_t llgo_osal_trap_count_get(void) { return llgo_osal_trap_count; }
+
+/* Per-CPU-line interrupt hit counts, indexed like the num passed to
+ * llgo_osal_set_intr(). The total trap count cannot tell "the peripheral
+ * never asserts" from "the line fires but its handler is a no-op"; these
+ * separate the two (used by the BT interrupt-delivery probes). */
+volatile uint32_t llgo_osal_line_hits[OSAL_INT_COUNT];
+uint32_t llgo_osal_line_hits_get(uint32_t line) {
+    return line < OSAL_INT_COUNT ? llgo_osal_line_hits[line] : 0u;
+}
 uint32_t llgo_osal_trap_last_get(void) { return llgo_osal_trap_last_cause; }
 uint32_t llgo_osal_isr_yield_get(void) { return llgo_osal_yield_from_isr_count; }
 uint32_t llgo_osal_isr_pc_last_get(void) { return llgo_osal_isr_pc_n ? llgo_osal_isr_pc[(llgo_osal_isr_pc_n - 1) % 8] : 0; }
@@ -910,6 +919,7 @@ void llgo_osal_clic_dispatch(uint32_t raw_mcause) {
     if (cause >= OSAL_INT_OFFSET) {
         uint32_t line = cause - OSAL_INT_OFFSET;
         if (line < OSAL_INT_COUNT) {
+            llgo_osal_line_hits[line]++;
             osal_isr_fn fn = s_rom_slots[line].fn;
             void *arg = s_rom_slots[line].arg;
             if (fn != 0) {

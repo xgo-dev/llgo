@@ -41,6 +41,9 @@ func btIntrDiag()
 //go:linkname btEmsDump C.llgo_bt_ems_dump
 func btEmsDump()
 
+//go:linkname btIntrLineDump C.llgo_bt_intr_line_dump
+func btIntrLineDump()
+
 func main() {
 	println("=== bt-radio-probe: classic + BLE side by side ===")
 
@@ -92,6 +95,9 @@ func main() {
 		c0, y0 := trapCountGet(), isrYieldGet()
 		time.Sleep(2 * time.Second)
 		println("irq probe", i, "trap", int(trapCountGet()-c0), "yield", int(isrYieldGet()-y0), "pc=0x", pcHex(isrPcLastGet()))
+		if i == 2 {
+			btIntrLineDump()
+		}
 	}
 
 	// Resident accept loop: the board stays discoverable and accept-waiting

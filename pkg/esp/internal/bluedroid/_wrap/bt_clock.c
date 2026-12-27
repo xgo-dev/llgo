@@ -310,3 +310,36 @@ void llgo_bt_ems_dump(void)
                addr, r[0], r[1], r[2], r[3]);
     }
 }
+
+
+/* ---- interrupt-delivery diagnosis for the BT lines ----
+ * The total trap counter cannot tell "the peripheral never asserts" from
+ * "the line fires but its handler is a no-op". This dumps the per-CPU-line
+ * hit counts (indexed like llgo_osal_set_intr's num), each line's CLIC
+ * control word (IE bit 8, IP bit 0, SHV bit 16), the interrupt-matrix
+ * entries for the three sources the BT stack allocates (124 BT_MAC, 127
+ * MODEM_LP_TIMER, 133 BT_MAC_INT1), and the modem LP timer register block
+ * (0x2010d000) that the btdm clock-timer module drives. The LP timer line
+ * being the driver of the OLC alarm (r_btdm_clkn_timer_isr ->
+ * r_olc_event_set(10)), a zero hit count next to a pending alarm is the
+ * "hardware never raises the interrupt" signature. */
+void llgo_bt_intr_line_dump(void)
+{
+    extern int printf(const char *, ...);
+    extern uint32_t llgo_osal_line_hits_get(uint32_t line);
+    extern uint32_t llgo_osal_trap_count_get(void);
+    volatile uint32_t *im = (volatile uint32_t *)(uintptr_t)0x20585000u;
+    volatile uint32_t *clic = (volatile uint32_t *)(uintptr_t)0x10801000u;
+    volatile uint32_t *lpt = (volatile uint32_t *)(uintptr_t)0x2010d000u;
+    printf("[linedump] traps=%u\n", llgo_osal_trap_count_get());
+    for (uint32_t l = 0; l < 10; l++) {
+        printf("[linedump] line %u hits=%u ctrl=%08x\n", l,
+               llgo_osal_line_hits_get(l), clic[l + 16u]);
+    }
+    printf("[linedump] im[124]=%08x im[127]=%08x im[133]=%08x\n",
+           im[124u], im[127u], im[133u]);
+    for (int w = 0; w < 0x50 / 4; w += 4) {
+        printf("[linedump] lpt+%02x %08x %08x %08x %08x\n", w * 4,
+               lpt[w], lpt[w + 1], lpt[w + 2], lpt[w + 3]);
+    }
+}
