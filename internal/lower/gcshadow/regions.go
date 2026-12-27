@@ -5,6 +5,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -52,13 +53,7 @@ type shadowPlan struct {
 // internal/runtime/maps.fatal are normal Go functions that root their own
 // arguments in their own shadow frames and never return to the caller).
 func isPrePopTrapCall(v *lir.Value) bool {
-	if v == nil || v.Op != lir.OpCall {
-		return false
-	}
-	if IsNoHeapArgTrapCall(v) {
-		return true
-	}
-	return v.AuxSym == "runtime.gopanic" || v.AuxSym == "internal/runtime/maps.fatal"
+	return v != nil && v.Op == lir.OpCall && rtcontract.HasAttr(v.AuxSym, rtcontract.AttrPrePopTrap)
 }
 
 // isNoCallerFrameTrap reports whether safepoint sp in block bid of a !HasDefer

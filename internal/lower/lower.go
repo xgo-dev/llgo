@@ -289,53 +289,21 @@ func targetHasNoReturnTrap(spec *target.Spec) bool {
 	return false
 }
 
-func isNoReturnTrapSym(sym string) bool {
-	switch sym {
-	case "runtime.panicdivide", "runtime.panicshift",
-		"runtime.gopanic", "internal/runtime/maps.fatal":
-		return true
-	}
-	return false
-}
-
-func isColdCheckSym(sym string) bool {
-	switch sym {
-	case "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.rtPanicWrap":
-		return true
-	}
-	return false
-}
-
-func isReadOnlyNoUnwindSym(sym string) bool {
-	switch sym {
-	case "runtime.memequal", "runtime.memequal8", "runtime.memequal16",
-		"runtime.memequal32", "runtime.memequal64", "runtime.memequal128",
-		"runtime.memequal_varlen",
-		"internal/bytealg.Equal", "internal/bytealg.Compare",
-		"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
-		"internal/bytealg.Count", "internal/bytealg.CountString",
-		"internal/runtime/maps.memHashAES", "internal/runtime/maps.memHash64AES",
-		"internal/runtime/maps.memHash32AES", "internal/runtime/maps.memHashFallback",
-		"internal/runtime/maps.memHash64Fallback", "internal/runtime/maps.memHash32Fallback":
-		return true
-	}
-	return false
-}
-
 func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
-	if isNoReturnTrapSym(sym) {
+	a := rtcontract.Lookup(sym)
+	if a.Has(rtcontract.AttrNoReturn) {
 		if targetHasNoReturnTrap(spec) {
 			return lir.AttrCold | lir.AttrNoReturn, true
 		}
 		return lir.AttrCold, true
 	}
-	if sym == "runtime.preemptCheck" || sym == "runtime.preemptPoll" {
+	if a.Has(rtcontract.AttrCold) && a.Has(rtcontract.AttrNoPanic) {
 		return lir.AttrCold | lir.AttrNoUnwind, true
 	}
-	if isColdCheckSym(sym) {
+	if a.Has(rtcontract.AttrCold) {
 		return lir.AttrCold, true
 	}
-	if isReadOnlyNoUnwindSym(sym) {
+	if a.Has(rtcontract.AttrReadOnly) {
 		return lir.AttrReadOnly | lir.AttrNoUnwind, true
 	}
 	return 0, false
@@ -474,13 +442,11 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 	return gcshadow.AttachRuntimeInlineHooks(cgu, wordSize)
 }
 
-// AttachRuntimeInlineHooksForTarget attaches Stage 6 alwaysinline LIR fast-path
-// bodies configured for spec (native TLS on OS targets, atomic gcPhase loads on
-// non-Wasm targets).
+// AttachRuntimeInlineHooksForTarget attaches alwaysinline LIR fast-path bodies
+// configured for spec (native TLS on hosted OS targets).
 func AttachRuntimeInlineHooksForTarget(cgu *lir.CGU, wordSize int64, spec *target.Spec) error {
 	return gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, wordSize, gcshadow.InlineHookOptions{
-		UseNativeTLS:   targetSupportsNativeTLS(spec),
-		UseAtomicPhase: spec == nil || (!spec.IsWasm() && !spec.IsBareMetal()),
+		UseNativeTLS: targetSupportsNativeTLS(spec),
 	})
 }
 

@@ -253,13 +253,7 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 }
 
 func isFreestandingTarget(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	if spec.IsWasm() || spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.GOARCH == "wasm" {
-		return true
-	}
-	return spec.IsEmbedded() || spec.IsFreestanding() || spec.GOOS == "none" || spec.GOOS == "baremetal"
+	return spec.IsFreestanding()
 }
 
 func gorootReuseFiles() []string {
@@ -336,8 +330,7 @@ func parseGoMinor(ver string) int {
 }
 
 func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer bool) func(string) bool {
-	isWasm := spec.IsWasm() || spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
-		spec.GOOS == "wasip1" || spec.GOOS == "js"
+	isWasm := spec.IsWasm()
 	isEmbedded := spec.IsBareMetal()
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
 	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")

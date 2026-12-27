@@ -218,7 +218,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				}
 			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall:
 				isC, isIndirect, rawSym, _, _, _ := fl.resolveCCallSite(v)
-				if isC && !v.HasFlag(goir.FlagNonBlock) && (isIndirect || !isAllowlistedNonBlockingC(rawSym)) {
+				if isC && !v.HasFlag(goir.FlagNonBlock) && (isIndirect || !directive.IsAllowlistedNonBlockingC(stripCPrefix(rawSym))) {
 					fl.hasBlockingC = true
 				}
 				resTypes := fl.dataResultTypes(v)

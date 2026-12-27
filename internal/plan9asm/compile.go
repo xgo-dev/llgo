@@ -48,8 +48,7 @@ const builtinFuncdataH = `
 #define PCDATA_RestartAtEntry -5
 #define GO_ARGS FUNCDATA $FUNCDATA_ArgsPointerMaps, go_args_stackmap(SB)
 #define GO_RESULTS_INITIALIZED PCDATA $PCDATA_StackMapIndex, $1
-#define NO_LOCAL_POINTERS FUNCDATA $FUNCDATA_LocalsPointerMaps, runtime·no_pointers_stackmap(SB)
-`
+` + "#define NO_LOCAL_POINTERS FUNCDATA $FUNCDATA_LocalsPointerMaps, runtime\u00b7no_pointers_stackmap(SB)\n"
 
 const builtinAsmAMD64H = `
 #ifdef GOAMD64_v2
@@ -444,7 +443,7 @@ func effectiveWordSize(spec *target.Spec) int64 {
 	goarch := strings.ToLower(strings.TrimSpace(spec.GOARCH))
 	triple := strings.ToLower(strings.TrimSpace(spec.Triple))
 	switch {
-	case spec.IsWasm() || goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" || strings.HasPrefix(triple, "wasm"):
+	case spec.IsWasm():
 		return 8
 	case goarch == "386" || goarch == "arm" || goarch == "riscv32" || goarch == "mips" || goarch == "mipsle" || goarch == "xtensa" || goarch == "thumb" ||
 		strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i686") ||
