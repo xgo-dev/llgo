@@ -46,15 +46,16 @@ func IsOverlaid(pkgPath string) bool {
 
 // Config configures resolution of overlaid stdlib packages and GOROOT reuse.
 type Config struct {
-	Target       *target.Spec
-	GOROOT       string   // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
-	GoVersion    string   // Optional version string (e.g. "go1.27.4" or "1.24")
-	GoMinor      int      // Optional explicit minor version override (>= 24); 0 auto-detects
-	Freestanding bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
-	GCProfile    string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
-	Scheduler    string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
-	Sanitizer    bool     // True for -asan/-race builds (selects pthread_create workers on Linux)
-	BuildTags    []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
+	Target            *target.Spec
+	GOROOT            string   // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
+	GoVersion         string   // Optional version string (e.g. "go1.27.4" or "1.24")
+	GoMinor           int      // Optional explicit minor version override (>= 24); 0 auto-detects
+	Freestanding      bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
+	GCProfile         string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
+	Scheduler         string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
+	Sanitizer         bool     // True for -asan/-race builds (selects pthread_create workers on Linux)
+	DisableMemProfile bool     // True when closed-world IPA proves MemProfile is unreachable (selects llgo_mprof_pruned)
+	BuildTags         []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
 }
 
 // CacheKey returns a deterministic cache key for BuildOverlayMap / Resolve
@@ -104,6 +105,7 @@ func (c Config) CacheKey() string {
 	writeField(gcProfile)
 	writeField(scheduler)
 	writeField(strconv.FormatBool(c.Sanitizer))
+	writeField(strconv.FormatBool(c.DisableMemProfile))
 	tags := NormalizeBuildTags(c.BuildTags)
 	writeField(strconv.Itoa(len(tags)))
 	for _, tag := range tags {
@@ -130,23 +132,24 @@ var protectedArch = map[string]bool{
 }
 
 var protectedRuntimeTags = map[string]bool{
-	"unix":           true,
-	"llgo":           true,
-	"gc":             true,
-	"gccgo":          true,
-	"cgo":            true,
-	"embedded":       true,
-	"baremetal":      true,
-	"freestanding":   true,
-	"32bit":          true,
-	"64bit":          true,
-	"asan":           true,
-	"race":           true,
-	"msan":           true,
-	"tsan":           true,
-	"llgo_sanitizer": true,
-	"go1":            true,
-	"goexperiment":   true,
+	"unix":              true,
+	"llgo":              true,
+	"gc":                true,
+	"gccgo":             true,
+	"cgo":               true,
+	"embedded":          true,
+	"baremetal":         true,
+	"freestanding":      true,
+	"32bit":             true,
+	"64bit":             true,
+	"asan":              true,
+	"race":              true,
+	"msan":              true,
+	"tsan":              true,
+	"llgo_sanitizer":    true,
+	"llgo_mprof_pruned": true,
+	"go1":               true,
+	"goexperiment":      true,
 }
 
 // IsProtectedBuildTag reports whether tag is reserved for target, OS, arch,
@@ -203,18 +206,19 @@ type SourceFile struct {
 // PackageSet is the deterministic set of source files and metadata for one
 // resolved overlaid standard library package.
 type PackageSet struct {
-	ImportPath   string
-	Dir          string
-	GoVersion    string
-	GoMinor      int
-	Freestanding bool
-	GCProfile    string
-	Scheduler    string
-	Sanitizer    bool
-	BuildTags    []string
-	Sources      []SourceFile
-	ReusedGOROOT []string
-	Hash         [32]byte
+	ImportPath        string
+	Dir               string
+	GoVersion         string
+	GoMinor           int
+	Freestanding      bool
+	GCProfile         string
+	Scheduler         string
+	Sanitizer         bool
+	DisableMemProfile bool
+	BuildTags         []string
+	Sources           []SourceFile
+	ReusedGOROOT      []string
+	Hash              [32]byte
 }
 
 // Resolve selects and materializes the Go source files for pkgPath ("runtime",
@@ -261,18 +265,19 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 	})
 
 	buildTags := NormalizeBuildTags(cfg.BuildTags)
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer, buildTags)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
 
 	ps := &PackageSet{
-		ImportPath:   pkgPath,
-		Dir:          "<llgo/overlay/" + pkgPath + ">",
-		GoVersion:    goVer,
-		GoMinor:      goMinor,
-		Freestanding: freestanding,
-		GCProfile:    gcProfile,
-		Scheduler:    scheduler,
-		Sanitizer:    cfg.Sanitizer,
-		BuildTags:    buildTags,
+		ImportPath:        pkgPath,
+		Dir:               "<llgo/overlay/" + pkgPath + ">",
+		GoVersion:         goVer,
+		GoMinor:           goMinor,
+		Freestanding:      freestanding,
+		GCProfile:         gcProfile,
+		Scheduler:         scheduler,
+		Sanitizer:         cfg.Sanitizer,
+		DisableMemProfile: cfg.DisableMemProfile,
+		BuildTags:         buildTags,
 	}
 
 	if pkgPath == "runtime" {
@@ -469,7 +474,7 @@ func parseGoMinor(ver string) int {
 	return v
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer bool, buildTags []string) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmbedded := spec.IsBareMetal()
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
@@ -513,6 +518,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return isSchedNone
 		case "llgo_sanitizer":
 			return sanitizer
+		case "llgo_mprof_pruned":
+			return disableMemProfile
 		case "32bit":
 			return is32BitTarget(spec)
 		case "64bit":
@@ -593,6 +600,11 @@ func computePackageHash(ps *PackageSet) [32]byte {
 		h.Write([]byte{0})
 	}
 	if ps.Sanitizer {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	if ps.DisableMemProfile {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})

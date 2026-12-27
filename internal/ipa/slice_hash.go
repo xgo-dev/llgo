@@ -67,6 +67,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	writeBool(p.hasCCallback)
 	writeBool(p.hasPanicOnFault)
 	writeBool(p.loopPreemptActive)
+	if pkg.PkgPath == "runtime" {
+		writeBool(p.usesMemProfile)
+	}
 	facts, present := p.packages[pkg.PkgPath]
 	writeBool(present)
 	writeBool(facts.Reachable)
@@ -500,6 +503,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		inlineSummaries: make(map[string]goir.FuncSummary),
 		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		hasPanicOnFault: opts.PluginHostOpenWorld,
+		usesMemProfile:  opts.PluginHostOpenWorld || opts.EntryID == "runtime",
 	}
 	liveMethodSet := make(map[string]bool)
 	for _, s := range summaries {
@@ -528,6 +532,9 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		pf.packages[s.PkgPath] = pkg
 		if s.HasCCallback {
 			pf.hasCCallback = true
+		}
+		if summaryUsesMemProfile(s) {
+			pf.usesMemProfile = true
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]

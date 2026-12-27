@@ -184,6 +184,23 @@ func pprof_goroutineProfileWithLabels(p []profilerecord.StackRecord, labels []un
 	return rtPprofGoroutineProfile(p, labels)
 }
 
+func rtPprofGoroutineProfile(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
+	if len(p) < 1 {
+		return 1, false
+	}
+	var pcs [32]uintptr
+	cnt := Callers(2, pcs[:])
+	stk := make([]uintptr, cnt)
+	copy(stk, pcs[:cnt])
+	p[0] = profilerecord.StackRecord{Stack: stk}
+	if len(labels) > 0 {
+		if gp := rtCurrentG(); gp != nil {
+			labels[0] = gp.profLabels
+		}
+	}
+	return 1, true
+}
+
 func pprof_goroutineLeakProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
 	_, _ = p, labels
 	return 0, true

@@ -43,7 +43,7 @@ func winGetThreadContext(h uintptr, ctx *winContext) int32
 func winProfThreadEntry(arg unsafe.Pointer) unsafe.Pointer {
 	_ = arg
 	ctx := winAlignContext(&winProfCtxRaw[0])
-	textLo, textHi := gcMProfTextBounds()
+	textLo, textHi := rtPCLNTextBounds()
 
 	for rtAtomicLoadSeq32(&winProfStopReq) == 0 && rtAtomicLoadRelaxed32(&rtProfActive) != 0 {
 		ms := rtAtomicLoad32(&winProfIntervalMs)
@@ -55,7 +55,7 @@ func winProfThreadEntry(arg unsafe.Pointer) unsafe.Pointer {
 			break
 		}
 		if textHi <= textLo {
-			textLo, textHi = gcMProfTextBounds()
+			textLo, textHi = rtPCLNTextBounds()
 		}
 		cnt := rtAtomicLoad32(&winLiveThreadCount)
 		if cnt > uint32(len(winLiveThreadHandles)) {

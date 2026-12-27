@@ -454,7 +454,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect bool) unsafe.P
 	bin := (cls << 1) | int(ns)
 	rtAtomicStorePtr(&mp.tlab[bin][0], nil)
 	rtAtomicStorePtr(&mp.tlab[bin][1], nil)
-	mp.tlabCharged &^= uint64(1) << uint(bin)
+	gcMProfClearTLABCharged(mp, bin)
 	sp := (*gcSpan)(mp.mcache[bin])
 	if sp == nil || sp.nalloc >= sp.nelems {
 		sp = gcAcquireSmallSpan(cls, ns)
@@ -626,9 +626,10 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 
 //go:nosplit
 func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
-	bit := uint64(1) << uint(bin)
-	charged := (mp.tlabCharged & bit) != 0
-	mp.tlabCharged &^= bit
+	charged := gcMProfEnabled() && (mp.tlabCharged&(uint64(1)<<uint(bin))) != 0
+	if charged {
+		mp.tlabCharged &^= uint64(1) << uint(bin)
+	}
 	cur := mp.tlab[bin][0]
 	end := mp.tlab[bin][1]
 	if cur == nil || end == nil || uintptr(cur) >= uintptr(end) {

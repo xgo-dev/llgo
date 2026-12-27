@@ -326,22 +326,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 				if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
 					if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
-						l2 := &l2Entry{
-							pkgPath:       pkgPath,
-							srcDigest:     srcDigest,
-							l2Key:         l2Key,
-							summaryDigest: diskL2.SummaryDigest,
-							hasPkgInit:    diskL2.HasPkgInit,
-							definesMain:   diskL2.DefinesMain,
-							hasGCRoots:    diskL2.HasGCRoots,
-							hasTypelinks:  diskL2.HasTypelinks,
-							goVersion:     diskL2.GoVersion,
-							cgoMeta:       fromDiskCgoMeta(diskL2.CgoMeta),
-							hasAsm:        diskL2.HasAsm,
-							asmSigs:       diskL2.AsmSigs,
-							asmGoAsmH:     diskL2.AsmGoAsmH,
-							asmSymAliases: diskL2.AsmSymAliases,
-						}
+						l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
 						d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
 						d.l2Cache.Put(l2Key, l2, 1024)
 						l1Results[pkgIdx] = diskL1
@@ -498,6 +483,9 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 	prep.facts = facts
 	prep.reachableOrder = reachableOrder
+	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
+		return nil, err
+	}
 	prep.spec = applySanitizerCFlags(spec, cfg)
 	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil

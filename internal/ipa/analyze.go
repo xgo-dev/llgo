@@ -535,7 +535,7 @@ func (a *analyzeState) drainWorklists() {
 			if r := s.Reach; r != nil {
 				a.includeCaps(r.ReachUses)
 				for _, asmSym := range r.AsmRefs {
-					a.markSymReachable(asmSym)
+					a.markSymReachableFrom(pkgPath, asmSym)
 				}
 				if isShared {
 					// Keep all init statements in a shared stdlib package so its
@@ -603,7 +603,7 @@ func (a *analyzeState) drainWorklists() {
 			stmt := &s.Reach.InitStmts[key.idx]
 			a.includeCaps(stmt.ReachUses)
 			for _, ref := range stmt.Refs {
-				a.markSymReachable(ref)
+				a.markSymReachableFrom(key.pkgPath, ref)
 			}
 		}
 
@@ -620,7 +620,7 @@ func (a *analyzeState) drainWorklists() {
 				a.markPkgReachable(ownerPkg)
 				if s := a.pkgByPath[ownerPkg]; s != nil && s.Reach != nil {
 					for _, ref := range s.Reach.SymbolRefs[sym] {
-						a.markSymReachable(ref)
+						a.markSymReachableFrom(ownerPkg, ref)
 					}
 				}
 			}
@@ -653,10 +653,10 @@ func (a *analyzeState) drainWorklists() {
 				}
 			}
 			for _, callee := range fs.DirectCalls {
-				a.markSymReachable(callee)
+				a.markSymReachableFrom(rec.pkgPath, callee)
 			}
 			for _, ref := range fs.DataRefs {
-				a.markSymReachable(ref)
+				a.markSymReachableFrom(rec.pkgPath, ref)
 			}
 			for _, sl := range fs.IfaceCallSlots {
 				a.markSlotCalled(sl)
