@@ -15,8 +15,7 @@ type rtTimer struct {
 	c         unsafe.Pointer
 	initTimer bool
 	pollMode  uint8
-	canceled  bool // One-way latch under t.mu preventing arm-after-cancel leaks on poll timers.
-	_pad0     uint8
+	_pad0     [2]uint8
 	mu        rtMutex
 	state     uint32
 	astate    uint32
@@ -31,8 +30,7 @@ type rtTimer struct {
 	ts        *pTimers // Owning P's timer heap while timerHeaped is set.
 	wakeG     *g
 	rawArg    unsafe.Pointer
-	pollPD    unsafe.Pointer // *pollDesc for embedded netpoll deadline timers (immutable).
-	pollSeq   uint64         // Monotonic rseq/wseq guarded under t.mu for embedded poll timers.
+	pollSeq   uint64 // Monotonic rseq/wseq guarded under t.mu for embedded poll timers.
 }
 
 //go:noinline
@@ -110,7 +108,7 @@ func rtChanDrainTimer(ch *rtChan) bool {
 }
 
 // maybeAdd inserts an already-published timer into the current P's timer heap
-// if still armed, uncanceled, and not already heaped (strict ts.mu -> t.mu order).
+// if still armed and not already heaped (strict ts.mu -> t.mu order).
 //
 //go:noinline
 //go:nosplit
@@ -120,7 +118,7 @@ func (t *rtTimer) maybeAdd() {
 	adjMin := ts.lockForPushWithM(mp)
 	t.mu.lockWithM(mp)
 	var wakeWhen int64
-	if !t.canceled && (t.state&(timerHeaped|timerDraining)) == 0 && t.when > 0 {
+	if (t.state&(timerHeaped|timerDraining)) == 0 && t.when > 0 {
 		t.state = (t.state | timerHeaped) &^ (timerModified | timerZombie)
 		t.ts = ts
 		wakeWhen = t.when
@@ -301,10 +299,6 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 	mp := rtTimerCurM()
 	for spins := 0; ; spins++ {
 		t.mu.lockWithM(mp)
-		if t.canceled {
-			t.mu.unlockWithM(mp)
-			return false
-		}
 		if (t.state & (timerSending | timerDraining)) != 0 {
 			t.mu.unlockWithM(mp)
 			gcSTWCheck()
@@ -327,10 +321,6 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 			drained = rtChanDrainTimer(t.ch)
 			t.mu.lockWithM(mp)
 			t.state &^= timerDraining
-			if t.canceled {
-				t.unlockWithM(mp)
-				return was || drained
-			}
 		}
 		t.when = when
 		t.period = period
@@ -375,10 +365,6 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 	t := (*rtTimer)(p)
 	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
-	if t.canceled {
-		t.mu.unlockWithM(mp)
-		return false
-	}
 	oldState := t.state
 	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoad32(&t.ch.qcount) != 0) {
 		t.mu.unlockWithM(mp)

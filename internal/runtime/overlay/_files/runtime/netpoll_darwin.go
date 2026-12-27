@@ -150,7 +150,7 @@ func netpollArm(pd *pollDesc, mode int) {
 }
 
 //go:nosplit
-func darwinTriggerWakeup(kq int32) {
+func darwinTriggerWakeup(kq int32) bool {
 	var ev darwinKeventT
 	ev.ident = 0
 	ev.filter = darwinEvfiltUser
@@ -158,12 +158,12 @@ func darwinTriggerWakeup(kq int32) {
 	for {
 		n := darwinKevent(kq, unsafe.Pointer(&ev), 1, nil, 0, nil)
 		if n >= 0 {
-			return
+			return true
 		}
 		if p := darwinErrnoPtr(); p != nil && *p == darwinEINTR {
 			continue
 		}
-		return
+		return false
 	}
 }
 
@@ -176,7 +176,9 @@ func netpollBreak() {
 	if !rtAtomicCas32(&darwinNetpollWakeSig, 0, 1) {
 		return
 	}
-	darwinTriggerWakeup(kq)
+	if !darwinTriggerWakeup(kq) {
+		rtAtomicStore32(&darwinNetpollWakeSig, 0)
+	}
 }
 
 //go:nosplit
@@ -244,7 +246,9 @@ func netpollPoll(delayNs int64) int {
 			if nonBlocking {
 				// EV_CLEAR auto-cleared the user filter on a non-blocking poll;
 				// relay the wakeup so the blocking poller still observes it.
-				darwinTriggerWakeup(kq)
+				if !darwinTriggerWakeup(kq) {
+					rtAtomicStore32(&darwinNetpollWakeSig, 0)
+				}
 			} else {
 				rtAtomicStore32(&darwinNetpollWakeSig, 0)
 			}
