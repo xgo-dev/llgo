@@ -13,9 +13,7 @@ import "unsafe"
 // gcScanExtThreadRoots explicitly scans all live callback frames and active
 // external goroutine roots during STW mark.
 
-const (
-	cbFrameInlineCap = 16
-)
+const cbFrameInlineCap = 16
 
 // cbSavedFrame captures the caller's scheduler, GC shadow-stack, and EH state
 // across one C-to-Go callback frame so nested Go->C->Go->C->Go reentry on both
@@ -447,7 +445,11 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 		}
 	}
 	if mp.extNode != nil {
-		(*gcExtThreadNode)(mp.extNode).extG.status = gIdle
+		extG := &(*gcExtThreadNode)(mp.extNode).extG
+		extG.status = gIdle
+		if !extG.cachedSelectInUse {
+			extG.cachedSelect = nil
+		}
 	}
 	if mp.id < 0 && mp.locks == 0 {
 		gcFlushAndReleaseMCache(mp)
@@ -651,18 +653,15 @@ func rtExtThreadDtorCodePtr() unsafe.Pointer {
 	return *(*unsafe.Pointer)(fv)
 }
 
-// gcScanExtGAuxRoots scans auxiliary root fields on an external thread's g
-// whose gcFrame and rootFrame were already walked by gcScanOneM via mp.tls.curG.
+// gcScanExtGAuxRoots scans auxiliary roots on an active external thread's g.
 //
 //go:nosplit
 func gcScanExtGAuxRoots(gp *g) {
 	gcScanGAuxRoots(gp)
 }
 
-// gcScanExtThreadRoots scans swapped-out outer callback roots (closureCtx,
-// activePanic, unwindRoot, suspFrame) across every M's nested callback stack
-// plus active external goroutine state during STW mark without re-walking
-// shadow-stack or curG chains already scanned by gcScanOneM.
+// gcScanExtThreadRoots scans nested callback stacks and active external
+// goroutine roots during STW mark without re-walking chains scanned by gcScanOneM.
 //
 //go:nosplit
 func gcScanExtThreadRoots() {
@@ -685,6 +684,8 @@ func gcScanExtThreadRoots() {
 				} else {
 					gcScanOneG(&node.extG)
 				}
+			} else if node.extG.cachedSelect != nil {
+				gcShade(unsafe.Pointer(node.extG.cachedSelect))
 			}
 		}
 		if mp.cbStack == nil {
@@ -733,8 +734,7 @@ func gcScanExtThreadRoots() {
 	}
 }
 
-// rtReadExtThreadStats reports cumulative external-thread attach, pool-reuse,
-// and destructor-detach counts for diagnostics and tests.
+// rtReadExtThreadStats reports external-thread attach/reuse/detach counts.
 //
 //go:nosplit
 func rtReadExtThreadStats(attaches, reuses, detaches *uint64) {

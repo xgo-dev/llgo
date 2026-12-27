@@ -22,7 +22,7 @@ type sudog struct {
 	isSelect, isSend, isInline, success, closed bool
 }
 
-type waitq struct{ first, last *sudog }
+type waitq struct{ head, last *sudog }
 
 var (
 	rtSudogPool              *sudog
@@ -39,7 +39,7 @@ func (q *waitq) enqueue(sg *sudog) {
 	if q.last != nil {
 		q.last.next = sg
 	} else {
-		q.first = sg
+		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg))
 	}
 	q.last = sg
 }
@@ -51,8 +51,8 @@ func (q *waitq) remove(sg *sudog) {
 	}
 	if sg.prev != nil {
 		sg.prev.next = sg.next
-	} else if q.first == sg {
-		q.first = sg.next
+	} else if q.head == sg {
+		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg.next))
 	}
 	if sg.next != nil {
 		sg.next.prev = sg.prev
@@ -64,10 +64,11 @@ func (q *waitq) remove(sg *sudog) {
 
 //go:nosplit
 func (q *waitq) dequeue() *sudog {
-	for sg := q.first; sg != nil; sg = q.first {
-		q.first = sg.next
-		if q.first != nil {
-			q.first.prev = nil
+	for sg := q.head; sg != nil; sg = q.head {
+		next := sg.next
+		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(next))
+		if next != nil {
+			next.prev = nil
 		} else {
 			q.last = nil
 		}
@@ -129,6 +130,7 @@ type rtChan struct {
 	elemSize              uintptr
 	cap, sendIdx, recvIdx int
 	closed, elemHasPtr    bool
+	closedFlag            uint32
 	recvq, sendq          waitq
 }
 
@@ -136,12 +138,10 @@ type leafChanSendFrame struct {
 	hdr coroFrameHeader
 	sg  *sudog
 }
-
 type leafChanRecvFrame struct {
 	hdr coroFrameHeader
 	sg  *sudog
 }
-
 type leafChanRecvGoFrame struct {
 	hdr      coroFrameHeader
 	sg       *sudog
@@ -698,6 +698,7 @@ func closechan(chRaw unsafe.Pointer) {
 		return
 	}
 	ch.closed = true
+	rtAtomicStore32(&ch.closedFlag, 1)
 	var wakeBatch [64]*g
 	nWake := 0
 	var extraWake *g
