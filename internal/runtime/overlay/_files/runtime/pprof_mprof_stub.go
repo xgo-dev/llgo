@@ -9,6 +9,12 @@ import "unsafe"
 const gcMProfDirectMaxRate = 16384
 
 //go:nosplit
+func gcMProfEnabled() bool { return false }
+
+//go:nosplit
+func gcMProfClearTLABCharged(mp *mState, bin int) { _, _ = mp, bin }
+
+//go:nosplit
 func gcMProfRate() int { return 0 }
 
 //go:nosplit

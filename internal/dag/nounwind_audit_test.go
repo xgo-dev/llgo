@@ -185,9 +185,11 @@ func TestFormalNoUnwindRuntimeAudit(t *testing.T) {
 		cfg  overlay.Config
 	}{
 		{"linux/amd64", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless"}},
+		{"linux/amd64+mprof-pruned", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless", DisableMemProfile: true}},
 		{"linux/amd64+san", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless", Sanitizer: true}},
 		{"linux/arm64", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "arm64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless"}},
 		{"darwin/arm64", overlay.Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless"}},
+		{"darwin/arm64+mprof-pruned", overlay.Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless", DisableMemProfile: true}},
 		{"darwin/amd64", overlay.Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "amd64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless"}},
 		{"windows/amd64", overlay.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, GOROOT: goroot, GoMinor: goMinor, GCProfile: "precise", Scheduler: "stackless"}},
 		{"wasip1/wasm+freestanding", overlay.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, GoMinor: goMinor, Freestanding: true, GCProfile: "compact", Scheduler: "cooperative"}},

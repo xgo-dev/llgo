@@ -646,6 +646,7 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 	a.pf.hasPanicOnFault = a.pf.hasPanicOnFault || a.pf.caps.PluginHostOpenWorld || a.anyMissingReach ||
 		a.funcReachable["runtime/debug.SetPanicOnFault"] ||
 		a.funcReachable["runtime/debug.setPanicOnFault"]
+	a.finalizeMemProfileReach()
 
 	if !a.pf.caps.NeedsAllMethodTables() && len(a.liveMethodNames) > 0 {
 		names := make([]string, 0, len(a.liveMethodNames))

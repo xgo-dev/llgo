@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding
+//go:build llgo && !freestanding && !llgo_mprof_pruned
 
 package runtime
 
@@ -77,6 +77,16 @@ var gcMProfLog2Tab = [64]uint16{
 //go:noinline
 //go:nosplit
 func rtFrameAddress() uintptr { return 0 }
+
+//go:nosplit
+func gcMProfEnabled() bool {
+	return true
+}
+
+//go:nosplit
+func gcMProfClearTLABCharged(mp *mState, bin int) {
+	mp.tlabCharged &^= uint64(1) << uint(bin)
+}
 
 //go:nosplit
 func gcMProfRate() int {
@@ -725,21 +735,4 @@ func rtPprofMemProfileInternal(p []profilerecord.MemProfileRecord, inuseZero boo
 	}
 	osFreePages(snapBuf, snapBytes)
 	return actual, true
-}
-
-func rtPprofGoroutineProfile(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
-	if len(p) < 1 {
-		return 1, false
-	}
-	var pcs [32]uintptr
-	cnt := Callers(2, pcs[:])
-	stk := make([]uintptr, cnt)
-	copy(stk, pcs[:cnt])
-	p[0] = profilerecord.StackRecord{Stack: stk}
-	if len(labels) > 0 {
-		if gp := rtCurrentG(); gp != nil {
-			labels[0] = gp.profLabels
-		}
-	}
-	return 1, true
 }

@@ -103,6 +103,9 @@ func TestProgramFactsBinaryRoundTrip(t *testing.T) {
 	if decoded.HasPanicOnFault() != orig.HasPanicOnFault() {
 		t.Fatalf("HasPanicOnFault mismatch")
 	}
+	if decoded.UsesMemProfile() != orig.UsesMemProfile() {
+		t.Fatalf("UsesMemProfile mismatch")
+	}
 	for _, pkg := range []string{"main", "example.com/dep"} {
 		pf1, ok1 := orig.PkgFacts(pkg)
 		pf2, ok2 := decoded.PkgFacts(pkg)
