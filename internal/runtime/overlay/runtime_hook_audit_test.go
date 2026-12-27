@@ -486,6 +486,10 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 				t.Fatalf("%s/%s netpoll/WB wiring violations:\n  %s",
 					tc.goos, tc.goarch, strings.Join(errs, "\n  "))
 			}
+			if errs := auditOsSigpipeHookWiring(sources); len(errs) > 0 {
+				t.Fatalf("%s/%s os.sigpipe wiring violations:\n  %s",
+					tc.goos, tc.goarch, strings.Join(errs, "\n  "))
+			}
 		})
 	}
 
@@ -653,6 +657,41 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			errs := auditNetpollAndWriteBarrierWiring(cloneWith(t, tc.file, tc.oldText, tc.newText))
+			for _, e := range errs {
+				if strings.Contains(e, tc.wantMatch) {
+					return
+				}
+			}
+			t.Fatalf("%s was NOT caught (want %q, got %v)", tc.name, tc.wantMatch, errs)
+		})
+	}
+
+	sigpipeMutants := []struct {
+		name      string
+		file      string
+		oldText   string
+		newText   string
+		wantMatch string
+	}{
+		{
+			name:      "Mutant_EmptyOsSigpipeStub",
+			file:      "stdlib_hooks.go",
+			oldText:   "func osSigpipe() { rtSignalSigpipe() }",
+			newText:   "func osSigpipe() {}",
+			wantMatch: "empty no-op stub",
+		},
+		{
+			name:      "Mutant_OsSigpipeMissingRaise",
+			file:      "signal_unix.go",
+			oldText:   "\tosSigUnblockAndRaise(rtSigPIPE)\n\tosYield()\n\tosYield()\n\tosYield()\n\t_ = osSigaction(rtSigPIPE, &dfl, nil)\n\tosSigUnblockAndRaise(rtSigPIPE)",
+			newText:   "\t// raise omitted",
+			wantMatch: "missing osSigUnblockAndRaise",
+		},
+	}
+	for _, tc := range sigpipeMutants {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errs := auditOsSigpipeHookWiring(cloneWith(t, tc.file, tc.oldText, tc.newText))
 			for _, e := range errs {
 				if strings.Contains(e, tc.wantMatch) {
 					return

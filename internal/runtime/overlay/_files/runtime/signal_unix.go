@@ -473,6 +473,59 @@ func rtSignalIgnored(sig uint32) bool {
 	return rc == 0 && osSigActionGetHandler(&cur) == rtSigIGN
 }
 
+// rtSignalSigpipe implements os.sigpipe for EPIPE writes to stdout/stderr
+// (fd 1 or fd 2). If SIGPIPE is ignored (via os/signal.Ignore, inherited
+// SIG_IGN, or a custom non-runtime C handler), it returns without terminating.
+// If os/signal.Notify is watching SIGPIPE, it enqueues SIGPIPE for delivery
+// and returns. Otherwise it resets SIGPIPE to SIG_DFL and re-raises SIGPIPE
+// so the process terminates with signal SIGPIPE (with a PID 1 exit fallback).
+func rtSignalSigpipe() {
+	rtSigLock.lock()
+	st := rtSigState[rtSigPIPE]
+	if st == 2 {
+		rtSigLock.unlock()
+		return
+	}
+	if st == 1 {
+		rtAtomicXadd32(&rtSigInHandler, 1)
+		rtSigAtomicOr32(&rtSigPending0, uint32(1)<<rtSigPIPE)
+		fd := int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&rtSigPipeW))))
+		if fd >= 0 {
+			_ = osWriteFD(uintptr(fd), unsafe.Pointer(&rtSigWakeByte), 1)
+		}
+		rtAtomicXadd32(&rtSigInHandler, -1)
+		rtSigLock.unlock()
+		return
+	}
+	var cur rtSigActionBuf
+	if osSigaction(rtSigPIPE, nil, &cur) == 0 {
+		h := osSigActionGetHandler(&cur)
+		if h == rtSigIGN || (h != rtSigDFL && h != rtSigHandlerCodePtr()) {
+			rtSigLock.unlock()
+			return
+		}
+	} else if !rtSigPipeDefault || rtSigIsIgnored(rtSigPIPE) {
+		rtSigLock.unlock()
+		return
+	}
+	var dfl rtSigActionBuf
+	osSigActionMake(&dfl, rtSigDFL, 0)
+	_ = osSigaction(rtSigPIPE, &dfl, nil)
+	rtSigPipeDefault = false
+	rtSigLock.unlock()
+
+	osSigUnblockAndRaise(rtSigPIPE)
+	osYield()
+	osYield()
+	osYield()
+	_ = osSigaction(rtSigPIPE, &dfl, nil)
+	osSigUnblockAndRaise(rtSigPIPE)
+	osYield()
+	osYield()
+	osYield()
+	osExit(128 + rtSigPIPE)
+}
+
 // rtPollArmSignalWait registers gp as the sole self-pipe reader on pd.rg for
 // os/signal without holding any mutex.
 //

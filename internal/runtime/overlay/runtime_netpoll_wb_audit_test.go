@@ -239,3 +239,48 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 		fail("rtPollSetDeadline missing rtTimerSetPoll after pd.mu.unlock()")
 	}
 }
+
+func auditOsSigpipeHookWiring(sources map[string]string) []string {
+	idx, err := parseHookAuditSources(sources)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var errs []string
+	fail := func(format string, args ...any) {
+		errs = append(errs, fmt.Sprintf(format, args...))
+	}
+
+	if fn := idx.funcs["osSigpipe"]; fn == nil || fn.Body == nil {
+		fail("missing osSigpipe definition")
+	} else {
+		if len(fn.Body.List) == 0 {
+			fail("osSigpipe is an empty no-op stub (must wire rtSignalSigpipe)")
+		}
+		if !funcDocContains(fn, "//go:linkname osSigpipe os.sigpipe") {
+			fail("osSigpipe missing //go:linkname to os.sigpipe")
+		}
+		if !funcCallsAny(fn, "rtSignalSigpipe") {
+			fail("osSigpipe does not invoke rtSignalSigpipe")
+		}
+	}
+
+	if fn := idx.funcs["rtSignalSigpipe"]; fn == nil || fn.Body == nil {
+		fail("missing rtSignalSigpipe implementation")
+	} else {
+		if len(fn.Body.List) == 0 {
+			fail("rtSignalSigpipe is an empty no-op stub on Unix")
+		}
+		for _, call := range []string{"rtSigLock.lock", "rtSigLock.unlock", "osSigaction", "osSigActionMake", "osSigUnblockAndRaise", "osExit"} {
+			if !funcCallsAny(fn, call) {
+				fail("rtSignalSigpipe missing %s call", call)
+			}
+		}
+		for _, want := range []string{"rtSigState", "rtSigPIPE", "rtSigIGN", "rtSigDFL", "rtSigHandlerCodePtr", "rtSigPending0"} {
+			if !funcHasIdent(fn, want) {
+				fail("rtSignalSigpipe missing %s handling", want)
+			}
+		}
+	}
+
+	return errs
+}

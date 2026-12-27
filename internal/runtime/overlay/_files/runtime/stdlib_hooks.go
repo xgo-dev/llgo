@@ -338,7 +338,7 @@ func osRuntimeArgs() []string { return rtArgs }
 func osBeforeExit(exitCode int) { _ = exitCode }
 
 //go:linkname osSigpipe os.sigpipe
-func osSigpipe() {}
+func osSigpipe() { rtSignalSigpipe() }
 
 //go:linkname osExecutablePath os.executablePath
 var osExecutablePath string
