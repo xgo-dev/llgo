@@ -143,6 +143,12 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if len(cfg.LDFlags) > 0 {
 		args = append(args, "-ldflags="+strings.Join(cfg.LDFlags, " "))
 	}
+	if cfg.CompressDWARFSet {
+		parsedLD, _ := ParseLDFlags(cfg.LDFlags)
+		if !parsedLD.CompressDWARFSet {
+			args = append(args, "-ldflags=-compressdwarf="+strconv.FormatBool(cfg.CompressDWARF))
+		}
+	}
 	if cfg.PCLNMode != PCLNEmbedded {
 		args = append(args, "-pclntab="+cfg.PCLNMode.String())
 	}
@@ -151,6 +157,24 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	}
 	if cfg.CacheDir != "" {
 		args = append(args, "-cache-dir="+cfg.CacheDir)
+	}
+	if cfg.ForceRebuild {
+		args = append(args, "-a")
+	}
+	if cfg.ModMode != "" {
+		args = append(args, "-mod="+cfg.ModMode)
+	}
+	if cfg.ModFile != "" {
+		args = append(args, "-modfile="+cfg.ModFile)
+	}
+	if cfg.ModCacheRW {
+		args = append(args, "-modcacherw")
+	}
+	if cfg.OverlayFile != "" {
+		args = append(args, "-overlay="+cfg.OverlayFile)
+	}
+	if cfg.GoVersion != "" {
+		args = append(args, "-gcflags=-lang="+cfg.GoVersion)
 	}
 	if cfg.DebugTrace != "" {
 		args = append(args, "-debug-trace="+cfg.DebugTrace)
@@ -200,6 +224,12 @@ func appendTestExecArgs(args []string, opts TestOptions) []string {
 	if opts.CompileOnly {
 		args = append(args, "-c")
 	}
+	if opts.JSON {
+		args = append(args, "-json")
+	}
+	if opts.Exec != "" {
+		args = append(args, "-exec="+opts.Exec)
+	}
 	if opts.Verbose {
 		args = append(args, "-v")
 	}
@@ -235,6 +265,33 @@ func appendTestExecArgs(args []string, opts TestOptions) []string {
 	}
 	if opts.List != "" {
 		args = append(args, "-list="+opts.List)
+	}
+	if opts.FullPath {
+		args = append(args, "-fullpath")
+	}
+	if opts.Shuffle != "" {
+		args = append(args, "-shuffle="+opts.Shuffle)
+	}
+	if opts.OutputDir != "" {
+		args = append(args, "-outputdir="+opts.OutputDir)
+	}
+	if opts.CPUProfile != "" {
+		args = append(args, "-cpuprofile="+opts.CPUProfile)
+	}
+	if opts.MemProfile != "" {
+		args = append(args, "-memprofile="+opts.MemProfile)
+	}
+	if opts.HasMemProfileRate || opts.MemProfileRate > 0 {
+		args = append(args, "-memprofilerate="+strconv.Itoa(opts.MemProfileRate))
+	}
+	if opts.BlockProfile != "" {
+		args = append(args, "-blockprofile="+opts.BlockProfile)
+	}
+	if opts.MutexProfile != "" {
+		args = append(args, "-mutexprofile="+opts.MutexProfile)
+	}
+	if opts.Trace != "" {
+		args = append(args, "-trace="+opts.Trace)
 	}
 	return args
 }

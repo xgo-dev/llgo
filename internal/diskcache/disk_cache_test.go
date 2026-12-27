@@ -588,3 +588,41 @@ func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 		}
 	})
 }
+
+func TestDiskCacheBypassReads(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "bypass-cache")
+	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	key := sha256.Sum256([]byte("bypass-action"))
+	if _, err := dc.PutBytes(key, []byte("initial-value")); err != nil {
+		t.Fatalf("PutBytes(initial): %v", err)
+	}
+	if !dc.Has(key) {
+		t.Fatal("expected normal cache Has(key) == true")
+	}
+
+	bypass, err := OpenDiskCache(cacheDir, DiskCacheOptions{BypassReads: true})
+	if err != nil {
+		t.Fatalf("OpenDiskCache(BypassReads): %v", err)
+	}
+	if bypass.Has(key) {
+		t.Fatal("expected BypassReads Has(key) == false")
+	}
+	if _, hit, err := bypass.Get(key); err != nil || hit {
+		t.Fatalf("BypassReads Get(key) = (hit=%v, err=%v), want (false, nil)", hit, err)
+	}
+	if _, err := bypass.PutBytes(key, []byte("rebuilt-value")); err != nil {
+		t.Fatalf("BypassReads PutBytes(rebuilt): %v", err)
+	}
+
+	ref, hit, err := dc.Get(key)
+	if err != nil || !hit {
+		t.Fatalf("normal cache Get after BypassReads Put = (hit=%v, err=%v), want (true, nil)", hit, err)
+	}
+	got, err := os.ReadFile(ref.Path)
+	if err != nil || string(got) != "rebuilt-value" {
+		t.Fatalf("cached payload = (%q, %v), want %q", got, err, "rebuilt-value")
+	}
+}

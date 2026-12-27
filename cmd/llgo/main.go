@@ -56,13 +56,25 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 }
 
 type cleanFlags struct {
+	dir      string
 	cache    bool
 	cacheDir string
 }
 
 func bindCleanFlags(fs *flag.FlagSet, f *cleanFlags) {
+	fs.StringVar(&f.dir, "C", "", "change to dir before running the command (must be first flag)")
 	fs.BoolVar(&f.cache, "cache", false, "remove the LLGo build artifact cache (required to delete cached artifacts)")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory to clean (used with -cache)")
+}
+
+type runCLIFlags struct {
+	cliFlags
+	execProg string
+}
+
+func (f *runCLIFlags) bind(fs *flag.FlagSet) {
+	f.cliFlags.bindWithOutput(fs, false)
+	fs.StringVar(&f.execProg, "exec", "", "invoke the compiled binary using xprog")
 }
 
 type cliCommand struct {
@@ -70,12 +82,24 @@ type cliCommand struct {
 	usage      string
 	summary    string
 	long       string
-	run        func(args []string, stdin io.Reader, stdout, stderr io.Writer) int
+	run        func(workDir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int
 	bindFlags  func(*flag.FlagSet)
 	extraFlags string
 }
 
 var cliCommands []cliCommand
+
+func goDelegatedCommand(name, usage, summary, long string, buildAware bool) cliCommand {
+	return cliCommand{
+		name:    name,
+		usage:   usage,
+		summary: summary,
+		long:    long,
+		run: func(workDir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+			return runGoCommand(name, buildAware, workDir, args, stdin, stdout, stderr)
+		},
+	}
+}
 
 func init() {
 	cliCommands = []cliCommand{
@@ -84,12 +108,25 @@ func init() {
 			usage:   "llgo build [flags] [packages]",
 			summary: "compile and link Go packages into a native executable or library",
 			long:    "Compile and link Go packages into a native executable or library.",
-			run: func(args []string, _ io.Reader, _, stderr io.Writer) int {
-				return runBuild(args, stderr)
+			run: func(workDir string, args []string, _ io.Reader, _, stderr io.Writer) int {
+				return runBuild(workDir, args, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl cliFlags
 				fl.bind(fs)
+			},
+		},
+		{
+			name:    "install",
+			usage:   "llgo install [flags] [packages]",
+			summary: "compile and install Go packages and executables",
+			long:    "Compile and install Go packages and executables into GOBIN or GOPATH/bin.",
+			run: func(workDir string, args []string, _ io.Reader, _, stderr io.Writer) int {
+				return runInstall(workDir, args, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl cliFlags
+				fl.bindWithOutput(fs, false)
 			},
 		},
 		{
@@ -99,8 +136,8 @@ func init() {
 			long:    "Compile and execute a Go program.",
 			run:     runExec,
 			bindFlags: func(fs *flag.FlagSet) {
-				var fl cliFlags
-				fl.bindWithOutput(fs, false)
+				var fl runCLIFlags
+				fl.bind(fs)
 			},
 		},
 		{
@@ -108,8 +145,8 @@ func init() {
 			usage:   "llgo test [flags] [packages] [-args ...]",
 			summary: "compile and run Go package tests",
 			long:    "Compile and run Go package tests.",
-			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
-				return runTest(args, stdout, stderr)
+			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runTest(workDir, args, stdout, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl testCLIFlags
@@ -120,19 +157,17 @@ func init() {
 		{
 			name:    "tool",
 			usage:   "llgo tool <tool> [args...]",
-			summary: "run specified llgo tool (e.g. compile)",
-			long:    "Run an LLGo compiler tool (currently supported: compile).",
-			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
-				return runTool(args, stdout, stderr)
-			},
+			summary: "run specified llgo tool (compile, symbolize)",
+			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
+			run:     runTool,
 		},
 		{
 			name:    "ir",
 			usage:   "llgo ir [flags] [packages]",
 			summary: "emit LLVM textual IR for Go packages",
 			long:    "Emit LLVM textual IR for Go packages.",
-			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
-				return runIR(args, stdout, stderr)
+			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runIR(workDir, args, stdout, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl cliFlags
@@ -141,11 +176,11 @@ func init() {
 		},
 		{
 			name:    "env",
-			usage:   "llgo env [-json] [-changed] [-target name] [-w NAME=VALUE ...] [-u NAME ...] [var ...]",
+			usage:   "llgo env [-C dir] [-json] [-changed] [-target name] [-w NAME=VALUE ...] [-u NAME ...] [var ...]",
 			summary: "print or update LLGo environment configuration",
 			long:    "Print or update LLGo environment configuration. Pass -json for JSON output, -target to inspect resolved target defaults, -changed to print only non-default values, -w NAME=VALUE to persist user overrides, or -u NAME to unset persisted user overrides.",
-			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
-				return runEnv(args, stdout, stderr)
+			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runEnv(workDir, args, stdout, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl envFlags
@@ -157,8 +192,8 @@ func init() {
 			usage:   "llgo clean -cache [-cache-dir dir]",
 			summary: "remove cached build artifacts",
 			long:    "Remove cached build artifacts. Pass -cache to remove the build artifact cache; without -cache, clean exits without deleting anything.",
-			run: func(args []string, _ io.Reader, _, stderr io.Writer) int {
-				return runClean(args, stderr)
+			run: func(workDir string, args []string, _ io.Reader, _, stderr io.Writer) int {
+				return runClean(workDir, args, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl cleanFlags
@@ -166,11 +201,33 @@ func init() {
 			},
 		},
 		{
+			name:    "bug",
+			usage:   "llgo bug [-C dir] [-n]",
+			summary: "start a bug report",
+			long:    "Prepare an LLGo bug report containing LLGo, LLVM/Clang, and Go environment details. Pass -n to print the report to stdout without opening a browser.",
+			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runBug(workDir, args, stdout, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl bugFlags
+				bindBugFlags(fs, &fl)
+			},
+		},
+		goDelegatedCommand("doc", "llgo doc [doc flags] [package|[package.]symbol[.methodOrField]]", "show documentation for package or symbol", "Show Go documentation for a package or symbol via the Go toolchain.", false),
+		goDelegatedCommand("fix", "llgo fix [-target name] [fix flags] [packages]", "update packages to use new APIs", "Run go fix on packages with LLGo build tags and target selection.", true),
+		goDelegatedCommand("fmt", "llgo fmt [-n] [-x] [packages]", "gofmt (reformat) package sources", "Format Go package sources via the Go toolchain.", false),
+		goDelegatedCommand("generate", "llgo generate [-target name] [generate flags] [file.go... | packages]", "generate Go files by processing source", "Run go generate with LLGo build tags and target selection.", true),
+		goDelegatedCommand("get", "llgo get [-target name] [get flags] [packages]", "add dependencies to current module and install them", "Update module dependencies via the Go toolchain with LLGo build tags and target selection.", true),
+		goDelegatedCommand("list", "llgo list [-target name] [list flags] [packages]", "list packages or modules", "List packages or modules via the Go toolchain with LLGo build tags and target selection.", true),
+		goDelegatedCommand("mod", "llgo mod <command> [arguments]", "module maintenance", "Run Go module maintenance commands via the Go toolchain.", false),
+		goDelegatedCommand("vet", "llgo vet [-target name] [vet flags] [packages]", "report likely mistakes in packages", "Run go vet on packages with LLGo build tags and target selection.", true),
+		goDelegatedCommand("work", "llgo work <command> [arguments]", "workspace maintenance", "Run Go workspace maintenance commands via the Go toolchain.", false),
+		{
 			name:    "version",
 			usage:   "llgo version",
 			summary: "print llgo version and LLVM toolchain info",
 			long:    "Print llgo version and LLVM toolchain info.",
-			run: func(_ []string, _ io.Reader, stdout, _ io.Writer) int {
+			run: func(_ string, _ []string, _ io.Reader, stdout, _ io.Writer) int {
 				return runVersion(stdout)
 			},
 		},
@@ -179,7 +236,7 @@ func init() {
 			usage:   "llgo help [command]",
 			summary: "show help for a command",
 			long:    "Show usage information for llgo or a specific subcommand.",
-			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+			run: func(_ string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
 				return runHelp(args, stdout, stderr)
 			},
 		},
@@ -298,12 +355,25 @@ func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
 }
 
 func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
+	dirFlag, rem, foundDir, err := extractLeadingDirFlag(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo: %v\n", err)
+		return 2
+	}
+	workDir := ""
+	if foundDir {
+		workDir, err = resolveWorkDir("", dirFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "llgo: %v\n", err)
+			return 1
+		}
+	}
+	if len(rem) == 0 {
 		usage(stderr)
 		return 2
 	}
-	cmd := args[0]
-	rest := args[1:]
+	cmd := rem[0]
+	rest := rem[1:]
 
 	switch cmd {
 	case "-h", "-help", "--help":
@@ -312,7 +382,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	for _, c := range cliCommands {
 		if c.name == cmd {
-			return c.run(rest, stdin, stdout, stderr)
+			return c.run(workDir, rest, stdin, stdout, stderr)
 		}
 	}
 	fmt.Fprintf(stderr, "llgo: unknown subcommand %q\n", cmd)
@@ -320,12 +390,24 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 2
 }
 
-func runClean(args []string, stderr io.Writer) int {
+func runClean(preWorkDir string, args []string, stderr io.Writer) int {
+	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo clean: %v\n", err)
+		return code
+	}
 	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl cleanFlags
 	bindCleanFlags(fs, &fl)
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(fl.dir) != "" {
+		fmt.Fprintln(stderr, "llgo clean: -C flag must be first")
 		return 2
 	}
 	if !fl.cache {
@@ -348,6 +430,7 @@ func runClean(args []string, stderr io.Writer) int {
 			return 1
 		}
 	}
+	_ = wd
 	if dir == "" || !filepath.IsAbs(dir) {
 		fmt.Fprintf(stderr, "llgo clean: refusing to remove relative or empty cache path %q\n", dir)
 		return 1
@@ -380,20 +463,32 @@ func runClean(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func runBuild(args []string, stderr io.Writer) int {
+func runBuild(preWorkDir string, args []string, stderr io.Writer) int {
+	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo build: %v\n", err)
+		return code
+	}
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo build: read LLGOENV: %v\n", err)
+		return 1
+	}
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl cliFlags
 	fl.bind(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := applyGOFLAGS(fs, fileEnv); err != nil {
+		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 2
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
-	cfg, err := fl.toBuildConfig(wd)
+	cfg, err := fl.toBuildConfigWithEnv(wd, false, fileEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -426,13 +521,54 @@ func runBuild(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func buildRunExecCommand(execProg, binPath string, progArgs []string) (*exec.Cmd, error) {
+	if strings.TrimSpace(execProg) == "" {
+		return exec.Command(binPath, progArgs...), nil
+	}
+	parts, err := build.SplitFlagString(execProg)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -exec %q: %w", execProg, err)
+	}
+	if len(parts) == 0 {
+		return exec.Command(binPath, progArgs...), nil
+	}
+	argv := make([]string, 0, len(parts)-1+1+len(progArgs))
+	argv = append(argv, parts[1:]...)
+	argv = append(argv, binPath)
+	argv = append(argv, progArgs...)
+	return exec.Command(parts[0], argv...), nil
+}
+
+func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
+		return code
+	}
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo run: read LLGOENV: %v\n", err)
+		return 1
+	}
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var fl cliFlags
-	fl.bindWithOutput(fs, false)
-	if err := fs.Parse(args); err != nil {
+	var fl runCLIFlags
+	fl.bind(fs)
+	if err := applyGOFLAGS(fs, fileEnv); err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 2
+	}
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(fl.execProg) != "" {
+		if _, err := build.SplitFlagString(fl.execProg); err != nil {
+			fmt.Fprintf(stderr, "llgo run: invalid -exec %q: %v\n", fl.execProg, err)
+			return 2
+		}
 	}
 	pos := fs.Args()
 	var patterns []string
@@ -455,12 +591,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		patterns = []string{"."}
 	}
 
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo run: %v\n", err)
-		return 1
-	}
-	cfg, err := fl.toBuildConfig(wd)
+	cfg, err := fl.toBuildConfigWithEnv(wd, false, fileEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -500,7 +631,12 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printMetrics(stderr, drv.LastMetrics())
 	}
 
-	cmd := exec.Command(binPath, progArgs...)
+	cmd, err := buildRunExecCommand(fl.execProg, binPath, progArgs)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
+		return 1
+	}
+	cmd.Dir = wd
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -515,20 +651,32 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runIR(args []string, stdout, stderr io.Writer) int {
+func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
+	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
+		return code
+	}
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo ir: read LLGOENV: %v\n", err)
+		return 1
+	}
 	fs := flag.NewFlagSet("ir", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl cliFlags
 	fl.bind(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := applyGOFLAGS(fs, fileEnv); err != nil {
+		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 2
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
-		return 1
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
-	cfg, err := fl.toBuildConfigFor(wd, true)
+	cfg, err := fl.toBuildConfigWithEnv(wd, true, fileEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
@@ -570,8 +718,9 @@ func runIR(args []string, stdout, stderr io.Writer) int {
 		sb.WriteString(artifacts[p].IR)
 	}
 	if fl.output != "" {
-		if err := os.WriteFile(fl.output, []byte(sb.String()), 0o644); err != nil {
-			fmt.Fprintf(stderr, "llgo ir: write %s: %v\n", fl.output, err)
+		outPath := resolvePathFromDir(wd, fl.output)
+		if err := os.WriteFile(outPath, []byte(sb.String()), 0o644); err != nil {
+			fmt.Fprintf(stderr, "llgo ir: write %s: %v\n", outPath, err)
 			return 1
 		}
 		return 0

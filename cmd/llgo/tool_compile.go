@@ -225,27 +225,30 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.traceprofile, "traceprofile", "", "write execution trace to file")
 }
 
-func runTool(args []string, stdout, stderr io.Writer) int {
+func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: llgo tool <tool> [args...]")
-		fmt.Fprintln(stderr, "available tools: compile")
+		fmt.Fprintln(stderr, "available tools: compile, symbolize")
 		return 2
 	}
 	switch args[0] {
 	case "-h", "-help", "--help":
 		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
 		fmt.Fprintln(stdout, "available tools:")
-		fmt.Fprintln(stdout, "  compile  parse, typecheck, and emit LLGo export data for Go source files")
+		fmt.Fprintln(stdout, "  compile    parse, typecheck, and emit LLGo export data for Go source files")
+		fmt.Fprintln(stdout, "  symbolize  symbolize raw hex PCs or stack traces using .llgo_pcln or .pclntab")
 		return 0
 	case "compile":
-		return runToolCompile(args[1:], stdout, stderr)
+		return runToolCompile(workDir, args[1:], stdout, stderr)
+	case "symbolize":
+		return runToolSymbolize(workDir, args[1:], stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "llgo tool: unknown tool %q\n", args[0])
 		return 2
 	}
 }
 
-func runToolCompile(args []string, stdout, stderr io.Writer) int {
+func runToolCompile(workDir string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl toolCompileFlags
@@ -281,10 +284,14 @@ func runToolCompile(args []string, stdout, stderr io.Writer) int {
 		envOverrides[strings.TrimSpace(k)] = v
 	}
 
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
-		return 2
+	wd := workDir
+	if wd == "" {
+		var err error
+		wd, err = os.Getwd()
+		if err != nil {
+			fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
+			return 2
+		}
 	}
 
 	res, err := toolcompile.Compile(context.Background(), toolcompile.Options{

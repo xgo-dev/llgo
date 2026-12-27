@@ -42,6 +42,7 @@ type workspace struct {
 	vendorPkgs   map[string]*vendorPkgEntry // importPath -> vendor metadata
 	dirGoVersion map[string]string          // modRoot -> normalized go version cache
 	dirExists    func(string) bool          // Optional overlay-aware directory existence check
+	overlay      map[string][]byte          // Optional file overlay for go.mod/vendor reads
 }
 
 func (ws *workspace) hasDir(dir string) bool {
@@ -72,6 +73,9 @@ func loadWorkspace(cfg *Config, goroot string, goMinor int) (*workspace, error) 
 	}
 	absWD = filepath.Clean(absWD)
 
+	if err := validateWorkspaceModMode(cfg.ModMode); err != nil {
+		return nil, err
+	}
 	ws := &workspace{
 		dir:          absWD,
 		goroot:       goroot,
@@ -83,6 +87,7 @@ func loadWorkspace(cfg *Config, goroot string, goMinor int) (*workspace, error) 
 		verReplace:   make(map[string]replaceTarget),
 		excludes:     make(map[string]bool),
 		dirGoVersion: make(map[string]string),
+		overlay:      cfg.Overlay,
 	}
 
 	// 1. Discover enclosing go.work unless -modfile is explicitly provided or GOWORK=off.
@@ -98,7 +103,11 @@ func loadWorkspace(cfg *Config, goroot string, goMinor int) (*workspace, error) 
 			modPath = filepath.Join(absWD, modPath)
 		}
 		modPath = filepath.Clean(modPath)
-		m, err := ws.parseAndAddGoMod(filepath.Dir(modPath), modPath, true)
+		modDir, ok := findEnclosingFile(absWD, "go.mod")
+		if !ok {
+			modDir = filepath.Dir(modPath)
+		}
+		m, err := ws.parseAndAddGoMod(modDir, modPath, true)
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +152,7 @@ func loadWorkspace(cfg *Config, goroot string, goMinor int) (*workspace, error) 
 }
 
 func (ws *workspace) parseAndAddGoMod(modDir, modFilePath string, primary bool) (*moduleEntry, error) {
-	raw, err := os.ReadFile(modFilePath)
+	raw, err := readWorkspaceFile(ws.overlay, ws.dir, modFilePath)
 	if err != nil {
 		return nil, fmt.Errorf("packages: read %s: %w", modFilePath, err)
 	}
@@ -185,8 +194,9 @@ func (ws *workspace) parseAndAddGoMod(modDir, modFilePath string, primary bool) 
 		ws.addRequire(req.Mod.Path, req.Mod.Version)
 	}
 	if primary || ws.workDir != "" {
+		replaceBase := filepath.Clean(filepath.Dir(modFilePath))
 		for _, rep := range mf.Replace {
-			ws.addReplace(cleanDir, rep.Old, rep.New, false)
+			ws.addReplace(replaceBase, rep.Old, rep.New, false)
 		}
 	}
 	return entry, nil

@@ -44,6 +44,11 @@ type DiskCacheOptions struct {
 	// match any existing action entry.
 	Verify bool
 
+	// BypassReads forces Get and Has to report misses (for `llgo -a` forced
+	// rebuilds) while Put, PutBytes, and Alias still compute and publish fresh
+	// cache entries to disk.
+	BypassReads bool
+
 	// MtimeInterval throttles markUsed os.Chtimes updates to avoid inode write storms.
 	// Defaults to DefaultMtimeInterval (1h).
 	MtimeInterval time.Duration
@@ -77,6 +82,7 @@ type TrimStats struct {
 type DiskCache struct {
 	dir           string
 	verify        bool
+	bypassReads   bool
 	mtimeInterval time.Duration
 	trimInterval  time.Duration
 	trimLimit     time.Duration
@@ -142,6 +148,7 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 	return &DiskCache{
 		dir:           clean,
 		verify:        opts.Verify,
+		bypassReads:   opts.BypassReads,
 		mtimeInterval: mtimeInt,
 		trimInterval:  trimInt,
 		trimLimit:     trimLim,
@@ -173,9 +180,9 @@ func IsDiskCacheDir(dir string) bool {
 }
 
 // Has reports whether actionID already has a valid action+payload entry on disk.
-// In Verify mode it returns false so callers still recompute and verify outputs.
+// In Verify or BypassReads mode it returns false so callers still recompute outputs.
 func (c *DiskCache) Has(actionID [32]byte) bool {
-	if c == nil || c.verify {
+	if c == nil || c.verify || c.bypassReads {
 		return false
 	}
 	_, hit, err := c.getUnchecked(actionID)
@@ -267,10 +274,10 @@ func (c *DiskCache) markUsed(path string, info os.FileInfo) {
 // size-checked regular payload file on disk (rejecting symlinks and non-regular
 // files, matching cmd/go/internal/cache; full content re-hashing is performed
 // on Put when Verify mode is enabled).
-// In Verify mode, Get always reports a miss so the caller rebuilds and Put can
-// cross-check determinism against the prior cached output.
+// In Verify or BypassReads mode, Get always reports a miss so the caller rebuilds
+// and writes fresh cache entries (and cross-checks determinism in Verify mode).
 func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
-	if c == nil || c.verify {
+	if c == nil || c.verify || c.bypassReads {
 		return ArtifactRef{}, false, nil
 	}
 	return c.getUnchecked(actionID)
