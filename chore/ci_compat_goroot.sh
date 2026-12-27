@@ -136,30 +136,15 @@ emit_merged_xfail_yaml() {
   - directive: run
     case: fixedbugs/issue29504.go
     reason: dev panicBoundsCode traceback frame marker differs from gc runtime.gopanic layout
-  # 4 amd64 run -race cases (skipped by directive-mode ci; executed here in coverage mode):
-  - directive: run
-    case: fixedbugs/bug513.go
-    reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
+  # 1 amd64 run -race case (skipped by directive-mode ci; executed here in coverage mode):
   - directive: run
     case: fixedbugs/issue20780b.go
     reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
-  - directive: run
-    case: fixedbugs/issue29329.go
-    reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
-  - directive: run
-    case: fixedbugs/issue36516.go
-    reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
-  # 3 amd64-only Plan9 assembly buildrundir/runindir cases (not yet listed in notapplicable.yaml):
-  - directive: buildrundir
-    case: linknameasm.go
-    reason: amd64-only Plan9 assembly case (a_amd64.s) outside LLVM build path
+  # 1 amd64-only Plan9 assembly buildrundir case (not yet listed in notapplicable.yaml):
   - directive: buildrundir
     case: fixedbugs/issue37513.go
     reason: amd64-only Plan9 assembly case (sigill_amd64.s) outside LLVM build path
-  - directive: runindir
-    case: fixedbugs/issue74648.go
-    reason: amd64-only Plan9 assembly case (a.s) outside LLVM build path
-  # 11 amd64-only gc SSA/race/frame-size errorcheck diagnostics (not yet listed in notapplicable.yaml):
+  # 7 amd64-only gc SSA/race/frame-size errorcheck diagnostics (not yet listed in notapplicable.yaml):
   - directive: errorcheck
     case: checkbce.go
     reason: amd64-only gc SSA bounds-check-elimination diagnostic (-d=ssa/check_bce/debug=3)
@@ -176,27 +161,12 @@ emit_merged_xfail_yaml() {
     case: fixedbugs/bug385_64.go
     reason: amd64-only cmd/compile static data size diagnostic
   - directive: errorcheck
-    case: fixedbugs/issue13265.go
-    reason: amd64-only gc -race diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue15091.go
-    reason: amd64-only gc -race diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue16008.go
-    reason: amd64-only gc -race diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue17449.go
-    reason: amd64-only gc -race diagnostic
-  - directive: errorcheck
     case: fixedbugs/issue20529.go
     reason: amd64-only cmd/compile stack-frame size diagnostic
   - directive: errorcheck
     case: fixedbugs/issue24651a.go
     reason: amd64-only gc -race -m diagnostic
-  # 65 empirically verified dev frontend errorcheck wording/recovery mismatches:
-  - directive: errorcheck
-    case: alias.go
-    reason: dev tool compile diagnostic wording/recovery gap
+  # 64 empirically verified dev frontend errorcheck wording/recovery mismatches:
   - directive: errorcheck
     case: directive.go
     reason: dev tool compile diagnostic wording/recovery gap

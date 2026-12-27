@@ -70,6 +70,7 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 		"RtlLookupFunctionEntry":      true,
 		"RtlVirtualUnwind":            true,
 		"AddVectoredExceptionHandler": true,
+		"SetConsoleCtrlHandler":       true,
 		// bcrypt.lib CSPRNG
 		"BCryptGenRandom": true,
 	}

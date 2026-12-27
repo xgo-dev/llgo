@@ -164,7 +164,7 @@ func parseCIStdExclusions(scriptPath string) (common []string, winOnly []string,
 var repoInventoryGapManifest = []irGapEntry{
 	{id: "ci_std_enabled:./std/runtime/abicall", reason: "excluded in chore/ci_compat_std.sh: uses retired legacy LLGoFiles directive (LLGO0105)"},
 	{id: "ci_std_enabled:./std/simd", reason: "excluded in chore/ci_compat_std.sh: gated on GOEXPERIMENT=simd and portable simd Midway"},
-	{id: "ci_std_enabled:./go", reason: "excluded in chore/ci_compat_std.sh: TestInterfaceMapReflectAssignment reflect.unsafe_New arg 0 type mismatch"},
+	{id: "ci_std_enabled:./go", reason: "excluded in chore/ci_compat_std.sh: builds cleanly; remaining runtime failures in escape-alloc, caller-traceback, hostlayout, and iface-forward-recover tests"},
 	{id: "ci_std_enabled:./escape", reason: "excluded in chore/ci_compat_std.sh: uses retired public builtin link target llgo.noescape (LLGO0106)"},
 	{id: "ci_std_enabled_windows:./std/runtime/pprof", reason: "excluded on windows in chore/ci_compat_std.sh: links C.llgo_cpu_profile_test_fault_recovery"},
 	{id: "ci_suite_enabled:test/cgo_root", reason: "deferred in chore/ci_compat_extras.sh: narrow.go unresolved C.narrow_s8 and legacy LLGoFiles testdata"},

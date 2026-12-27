@@ -134,9 +134,10 @@ func (p *Package) VerifyCalls() error {
 				return fmt.Errorf("goir: %s %s call to %s passes %d args, want %d",
 					f.Sym(), v, calleeSym, gotArgs, nParams)
 			}
+			isDecl := callee.IsDecl()
 			for i := range nParams {
 				argVal := v.Arg(i)
-				if !typesIdentical(argVal.Type(), sig.Param(i)) {
+				if !typesCallCompat(argVal.Type(), sig.Param(i), isDecl) {
 					return fmt.Errorf("goir: %s %s call to %s arg %d type %s, want %s",
 						f.Sym(), v, calleeSym, i, argVal.Type(), sig.Param(i))
 				}
@@ -155,7 +156,7 @@ func (p *Package) VerifyCalls() error {
 						f.Sym(), v, calleeSym, resTuple, nResults)
 				}
 				for i := range nResults {
-					if !typesIdentical(resTuple.TupleElem(i), sig.Result(i)) {
+					if !typesCallCompat(resTuple.TupleElem(i), sig.Result(i), isDecl) {
 						return fmt.Errorf("goir: %s %s call to %s result %d type %s, want %s",
 							f.Sym(), v, calleeSym, i, resTuple.TupleElem(i), sig.Result(i))
 					}
@@ -164,6 +165,26 @@ func (p *Package) VerifyCalls() error {
 		}
 	}
 	return nil
+}
+
+// typesCallCompat reports whether call operand/result type got is compatible
+// with callee signature type want. Defined functions require exact GoIR type
+// identity. Bodyless external declarations (e.g. cross-package //go:linkname
+// aliases such as reflect.unsafe_New declared with unsafe.Pointer alongside
+// inlined callers passing *internal/abi.Type) permit ABI-identical single-word
+// pointer interchange (*T <-> unsafe.Pointer <-> *U), matching lower_calls.go.
+func typesCallCompat(got, want Type, isDecl bool) bool {
+	if typesIdentical(got, want) {
+		return true
+	}
+	if !isDecl || !got.Valid() || !want.Valid() {
+		return false
+	}
+	return isSingleWordPtrKind(got.Kind()) && isSingleWordPtrKind(want.Kind())
+}
+
+func isSingleWordPtrKind(k TypeKind) bool {
+	return k == TypePointer || k == TypeUnsafePtr
 }
 
 // checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants

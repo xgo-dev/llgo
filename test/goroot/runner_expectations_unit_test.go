@@ -196,7 +196,7 @@ func TestNilPointerSemanticsRemainApplicable(t *testing.T) {
 			if match, reason := cfg.Match("go1.27.0", platform, tc); match {
 				t.Errorf("%s on %s incorrectly excludes language semantics: %s", path, platform, reason)
 			}
-			want := path == "nilptr.go" && platform == "darwin/amd64"
+			want := path == "nilptr.go" && (platform == "darwin/amd64" || platform == "linux/amd64")
 			if match := targetLayoutSkip(platform, tc) != ""; match != want {
 				t.Errorf("%s on %s host skip = %v, want %v", path, platform, match, want)
 			}

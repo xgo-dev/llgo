@@ -1,10 +1,10 @@
-//go:build llgo && !freestanding && !darwin && !linux
+//go:build llgo && !freestanding && !darwin && !linux && !windows
 
 package runtime
 
 import "unsafe"
 
-// Non-Unix stub signal delivery (Windows and other non-POSIX targets).
+// Non-Unix/non-Windows stub signal delivery (wasm and other targets).
 
 //go:nosplit
 func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {

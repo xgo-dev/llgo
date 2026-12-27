@@ -425,7 +425,11 @@ func ehRttiThunkMatchesCallee(wName *byte, wn int, cName *byte, cn int) bool {
 //go:nosplit
 func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 	if wName == nil || wn == 0 {
-		return false
+		// reflect.makeFuncStub and reflect.methodValueCall are emitted as raw
+		// LLVM IR trampolines by plan9asm without .llgo_pcln records, so on
+		// Linux/stripped builds their frame name is empty. They are the
+		// exclusive callers of runtime.rtReflectMakeFuncCall.
+		return ehCStrEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
 	if ehIsCoroDeferUnwindName(wName, wn) || ehIsDeferThunkName(wName, wn) || ehIsReflectWrapperName(wName, wn) {
 		return true
