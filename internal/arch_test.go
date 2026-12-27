@@ -61,7 +61,7 @@ var packageLayerRules = map[string]layerRule{
 
 	// CLI entrypoint (wires internal/dag, internal/toolcompile, and internal/backend/llvm)
 	"cmd/llgo": {
-		allowedModuleImports: []string{"build", "target", "toolchain", "internal/dag", "internal/toolcompile", "internal/backend/llvm"},
+		allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/dag", "internal/objpcln", "internal/toolcompile", "internal/backend/llvm"},
 		allowLLVM:            true,
 	},
 
@@ -69,6 +69,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/bincodec":          {stdlibOnly: true},
 	"internal/bitvec":            {stdlibOnly: true},
 	"internal/diskcache":         {stdlibOnly: true},
+	"internal/test2json":         {stdlibOnly: true},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":            {allowedModuleImports: []string{"diag", "directive"}},
@@ -102,7 +103,7 @@ var packageLayerRules = map[string]layerRule{
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain"}},
+	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/test2json"}},
 	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
 	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/token"
 	gotypes "go/types"
 	"maps"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/packages"
@@ -116,53 +114,6 @@ func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
 
 const maxPreParsedBytes = 2 << 20
 
-type parsedNodeFiles struct {
-	node       *packages.GraphNode
-	fset       *token.FileSet
-	files      []*parser.ParsedFile
-	rawSources map[string][]byte
-	rawBytes   int64
-	diags      []diag.Diagnostic
-}
-
-func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
-	res := &parsedNodeFiles{
-		node:       node,
-		fset:       token.NewFileSet(),
-		files:      make([]*parser.ParsedFile, 0, len(node.GoFiles)),
-		rawSources: make(map[string][]byte, len(node.GoFiles)),
-	}
-	var hook func(string)
-	if d != nil {
-		if fn := d.parseHook.Load(); fn != nil {
-			hook = *fn
-		}
-	}
-	for _, gf := range node.GoFiles {
-		srcBytes, err := readSourceBytes(gf, node, overlay)
-		if err != nil {
-			return res, fmt.Errorf("dag: read %s: %w", gf, err)
-		}
-		res.rawSources[gf] = srcBytes
-		res.rawBytes += int64(len(srcBytes))
-		if hook != nil {
-			hook(gf)
-		}
-		pf, parseErr := parser.ParseFile(res.fset, gf, srcBytes, spec.GOOS, spec.GOARCH, node.Scope())
-		if pf != nil {
-			res.diags = append(res.diags, pf.Diagnostics()...)
-		}
-		if parseErr != nil {
-			return res, fmt.Errorf("dag: parse %s: %w", gf, parseErr)
-		}
-		if pf == nil || pf.AST == nil {
-			return res, fmt.Errorf("dag: parse %s: empty AST", gf)
-		}
-		res.files = append(res.files, pf)
-	}
-	return res, nil
-}
-
 func (d *Driver) prepareFrontendAndIPA(ctx context.Context, cfg build.Config, patterns []string, diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
 	return d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, sched, metrics, trace)
 }
@@ -180,7 +131,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, cfg.Overlay)
+	userOverlay, err := effectiveUserOverlay(cfg)
+	if err != nil {
+		return nil, err
+	}
+	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, userOverlay)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +145,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	loadStart := time.Now()
 	graph := preloaded
 	if graph == nil {
-		pkgCfg := packages.Config{Dir: cfg.Dir, Target: spec, GoToolchain: goTC, BuildTags: effectiveTags, Overlay: effectiveOverlay}
+		pkgCfg := packages.Config{
+			Dir: cfg.Dir, Target: spec, GoToolchain: goTC, BuildTags: effectiveTags,
+			ModMode: cfg.ModMode, ModFile: cfg.ModFile, ModCacheRW: cfg.ModCacheRW, Overlay: effectiveOverlay,
+		}
 		graph, err = pkgCfg.LoadGraph(patterns...)
 		if err != nil {
 			return nil, fmt.Errorf("dag: load graph: %w", err)
@@ -255,8 +213,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		if n.ID == entryNode.ID && n.Name == "main" {
 			p = "main"
 		}
-		pkgPathByID[n.ID] = p
-		nodeByPkg[p] = n
+		eff := applyEffectiveGoVersion(n, cfg)
+		topo[i] = eff
+		pkgPathByID[eff.ID] = p
+		nodeByPkg[p] = eff
 		idxByPkg[p] = i
 	}
 	entryPkgPath := pkgPathByID[entryNode.ID]
@@ -275,7 +235,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		pkgPath := pkgPathByID[pkgNode.ID]
 
 		var preParsed *parsedNodeFiles
-		if entryParsed != nil && pkgNode == entryParsed.node {
+		if entryParsed != nil && entryParsed.node != nil && pkgNode.ID == entryParsed.node.ID {
 			preParsed = entryParsed
 			entryParsed = nil
 		}
@@ -302,6 +262,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
+				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
+				if err != nil {
+					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
+				}
 
 				transDeps := transDepsByPkg[pkgPath]
 				depExportHashes := make([][32]byte, 0, len(transDeps))
@@ -316,11 +280,13 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
 				l2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir)
 
-				if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
-					if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
-						l1Results[pkgIdx] = l1
-						l2Results[pkgIdx] = l2
-						return nil
+				if !cfg.ForceRebuild {
+					if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
+						if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
+							l1Results[pkgIdx] = l1
+							l2Results[pkgIdx] = l2
+							return nil
+						}
 					}
 				}
 
@@ -427,7 +393,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
-	facts, planHit := d.planCache.Get(planKey)
+	var facts *ipa.ProgramFacts
+	var planHit bool
+	if !cfg.ForceRebuild {
+		facts, planHit = d.planCache.Get(planKey)
+	}
 	if !planHit {
 		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {
 			facts = diskFacts
@@ -506,7 +476,7 @@ func (d *Driver) compileStage12Package(
 	var timings stage12Timings
 	s1Start := time.Now()
 	parsed := preParsed
-	if parsed == nil || parsed.node != node || parsed.fset == nil || len(parsed.files) != len(node.GoFiles) {
+	if parsed == nil || parsed.node == nil || parsed.node.ID != node.ID || parsed.fset == nil || len(parsed.files) != len(node.GoFiles) {
 		var perr error
 		if parsed, perr = d.parseNodeGoFiles(node, spec, effectiveOverlay); perr != nil {
 			if parsed != nil {

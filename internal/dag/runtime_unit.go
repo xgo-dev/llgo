@@ -578,7 +578,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
 
 	var prunedL2 *l2Entry
-	if cached, ok := d.l2Cache.Get(prunedL2Key); ok {
+	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && !cfg.ForceRebuild {
 		prunedL2 = cached
 	} else if diskL2, ok := loadDiskL2Index(diskCache, prunedL2Key); ok {
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)

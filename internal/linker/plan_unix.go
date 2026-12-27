@@ -44,13 +44,17 @@ func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
 }
 
 func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
+	extLD := strings.TrimSpace(cfg.ExtLD)
 	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	if extLD != "" && !isDirectLinkerTool(extLD) {
+		directLD = false
+	}
 	platform, minVer := darwinPlatformVersion(cfg.Target)
-	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.Frameworks)*2)
+	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.Frameworks)*2+len(cfg.ExtLDFlags))
 
 	var tool string
 	if !directLD {
-		tool = cmp.Or(tools.Clang, "clang")
+		tool = cmp.Or(extLD, tools.Clang, "clang")
 		if platform != "macos" && isClangDriver(tool) {
 			args = append(args, "--target="+effectiveTriple(cfg.Target))
 		}
@@ -63,7 +67,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	}
 
 	if directLD {
-		tool = normalizeDirectLinker(cmp.Or(tools.Linker, "/usr/bin/ld"), platformDarwin)
+		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
 		if isSharedMode(cfg.BuildMode) {
 			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
@@ -103,25 +107,35 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	}
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
+	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
 func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
-	isLLD := isLLDLinker(tools.Linker)
-	isMold := isMoldLinker(tools.Linker)
+	extLD := strings.TrimSpace(cfg.ExtLD)
+	effLinker := tools.Linker
+	if extLD != "" && isDirectLinkerTool(extLD) {
+		effLinker = extLD
+	}
+	isLLD := isLLDLinker(effLinker)
+	isMold := isMoldLinker(effLinker)
 	directLD := isLinuxDirectLD(cfg)
-	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
+	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.ExtLDFlags))
 
 	var tool string
 	usesLLD := directLD && isLLD
 	usesMold := directLD && isMold
 	if directLD {
-		tool = normalizeDirectLinker(tools.Linker, platformLinux)
-		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) {
+		tool = normalizeDirectLinker(effLinker, platformLinux)
+		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) && !hasEmulationFlag(cfg.ExtLDFlags) {
 			args = append(args, "-m", emul)
 		}
 	} else {
-		tool = cmp.Or(tools.Clang, "clang")
+		if extLD != "" && !isDirectLinkerTool(extLD) {
+			tool = extLD
+		} else {
+			tool = cmp.Or(tools.Clang, "clang")
+		}
 		if triple := effectiveTriple(cfg.Target); triple != "" && isClangDriver(tool) {
 			args = append(args, "--target="+triple)
 		}
@@ -131,22 +145,22 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	}
 	if !directLD {
 		switch {
-		case tools.Linker == "":
+		case effLinker == "":
 			// Use the driver's default linker instead of assuming lld is installed.
-		case tools.Linker == "lld" || tools.Linker == "ld.lld":
+		case effLinker == "lld" || effLinker == "ld.lld":
 			usesLLD = true
 			args = append(args, "-fuse-ld=lld")
 		case isLLD:
 			usesLLD = true
-			args = append(args, "-fuse-ld="+normalizeDirectLinker(tools.Linker, platformLinux))
-		case tools.Linker == "mold" || tools.Linker == "ld.mold":
+			args = append(args, "-fuse-ld="+normalizeDirectLinker(effLinker, platformLinux))
+		case effLinker == "mold" || effLinker == "ld.mold":
 			usesMold = true
 			args = append(args, "-fuse-ld=mold")
 		case isMold:
 			usesMold = true
-			args = append(args, "-fuse-ld="+tools.Linker)
+			args = append(args, "-fuse-ld="+effLinker)
 		default:
-			args = append(args, "-fuse-ld="+tools.Linker)
+			args = append(args, "-fuse-ld="+effLinker)
 		}
 	}
 
@@ -202,6 +216,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
+	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
 	if !directLD && crt != CRTNone && !cfg.NoDefaultLibs && !hasUnixNoStdlibFlag(cfg) {
 		if hasLinuxStaticLinkFlag(cfg) {
 			args = append(args, "-Wl,--as-needed", "-lm", "-lpthread", "-Wl,--no-as-needed")
@@ -233,7 +248,7 @@ func hasLinuxStaticLinkFlag(cfg Config) bool {
 	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isStatic) {
 		return true
 	}
-	return forEachFlagToken(cfg.ExtraFlags, isStatic)
+	return forEachFlagToken(cfg.ExtraFlags, isStatic) || forEachFlagToken(cfg.ExtLDFlags, isStatic)
 }
 
 func appendStripFlags(args []string, cfg Config, debugFlag, allFlag, keepDebugStripFlag string, stripNeedsBoth bool) []string {
@@ -564,6 +579,20 @@ func isMoldLinker(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "mold" || base == "ld.mold" ||
 		strings.HasPrefix(base, "mold-") || strings.HasPrefix(base, "ld.mold-")
+}
+
+func isDirectLinkerTool(name string) bool {
+	if name == "" {
+		return false
+	}
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
+	switch base {
+	case "ld", "ld64", "ld64.lld", "lld", "ld.lld", "ld.bfd", "ld.gold", "mold", "ld.mold", "lld-link", "wasm-ld":
+		return true
+	}
+	return strings.HasPrefix(base, "ld.lld-") || strings.HasPrefix(base, "mold-") ||
+		strings.HasPrefix(base, "ld.mold-") || strings.HasPrefix(base, "ld64.lld-") ||
+		strings.HasPrefix(base, "lld-link-") || strings.HasPrefix(base, "wasm-ld-")
 }
 
 func isClangDriver(name string) bool {

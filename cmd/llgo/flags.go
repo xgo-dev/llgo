@@ -20,13 +20,17 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
+	dir          string
 	output       string
+	forceRebuild bool
 	optO0        bool
 	optO1        bool
 	optO2        bool
 	optO3        bool
 	optOs        bool
 	optOz        bool
+	optSelected  bool
+	optVal       build.OptLevel
 	gcflags      multiStringFlag
 	ldflags      multiStringFlag
 	pclntab      string
@@ -39,6 +43,10 @@ type cliFlags struct {
 	tags         string
 	buildMode    string
 	lto          string
+	modMode      string
+	modFile      string
+	modCacheRW   bool
+	overlayFile  string
 	trimpath     bool
 	debugInfo    bool
 	race         bool
@@ -62,6 +70,9 @@ func (f *cliFlags) optLevel() build.OptLevel {
 	if gcFlagsDisableOpt([]string(f.gcflags)) {
 		return build.OptO0
 	}
+	if f.optSelected {
+		return f.optVal
+	}
 	switch {
 	case f.optO3:
 		return build.OptO3
@@ -76,6 +87,23 @@ func (f *cliFlags) optLevel() build.OptLevel {
 	default:
 		return build.OptO0
 	}
+}
+
+func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level build.OptLevel, usage string) {
+	fs.BoolFunc(name, usage, func(v string) error {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return err
+		}
+		*field = b
+		if b {
+			f.optSelected = true
+			f.optVal = level
+		} else if f.optSelected && f.optVal == level {
+			f.optVal = build.OptO0
+		}
+		return nil
+	})
 }
 
 // gcFlagsDisableOpt parses Go-compatible -gcflags="[pattern=]arg list" entries
@@ -160,17 +188,19 @@ func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
 }
 
 func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
+	fs.StringVar(&f.dir, "C", "", "change to dir before running the command (must be first flag)")
 	if allowOutput {
 		fs.StringVar(&f.output, "o", "", "output file path")
 	}
-	fs.BoolVar(&f.optO0, "O0", false, "optimization level O0")
-	fs.BoolVar(&f.optO1, "O1", false, "optimization level O1")
-	fs.BoolVar(&f.optO2, "O2", false, "optimization level O2")
-	fs.BoolVar(&f.optO3, "O3", false, "optimization level O3")
-	fs.BoolVar(&f.optOs, "Os", false, "optimization level Os")
-	fs.BoolVar(&f.optOz, "Oz", false, "optimization level Oz")
-	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N and -l=1 to disable optimization; ignores other gc-specific flags)")
-	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val)")
+	fs.BoolVar(&f.forceRebuild, "a", false, "force rebuilding of packages that are already up-to-date")
+	f.bindOptFlag(fs, &f.optO0, "O0", build.OptO0, "optimization level O0")
+	f.bindOptFlag(fs, &f.optO1, "O1", build.OptO1, "optimization level O1")
+	f.bindOptFlag(fs, &f.optO2, "O2", build.OptO2, "optimization level O2")
+	f.bindOptFlag(fs, &f.optO3, "O3", build.OptO3, "optimization level O3")
+	f.bindOptFlag(fs, &f.optOs, "Os", build.OptOs, "optimization level Os")
+	f.bindOptFlag(fs, &f.optOz, "Oz", build.OptOz, "optimization level Oz")
+	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N, -l=1, and -lang=go1.XX; ignores other gc-specific flags)")
+	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val, -s, -w, -extld, -extldflags, -compressdwarf)")
 	fs.StringVar(&f.pclntab, "pclntab", "embedded", "PCLN metadata mode: embedded, external, or none")
 	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy (required, background, and none are not yet implemented)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
@@ -181,6 +211,10 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.tags, "tags", "", "comma- or space-separated build tags")
 	fs.StringVar(&f.buildMode, "buildmode", "exe", "build mode (exe|c-archive|c-shared|plugin)")
 	fs.StringVar(&f.lto, "lto", "", "LTO mode (off|thin|full)")
+	fs.StringVar(&f.modMode, "mod", "", "module download mode to use (readonly|vendor|mod)")
+	fs.StringVar(&f.modFile, "modfile", "", "read an alternate go.mod file")
+	fs.BoolVar(&f.modCacheRW, "modcacherw", false, "leave newly-created directories in the module cache read-write")
+	fs.StringVar(&f.overlayFile, "overlay", "", "read a JSON config file that provides an overlay for build operations")
 	fs.BoolVar(&f.trimpath, "trimpath", false, "remove all file system paths from the resulting executable")
 	fs.BoolVar(&f.debugInfo, "g", false, "emit DWARF debug information")
 	fs.BoolVar(&f.race, "race", false, "enable thread sanitizer instrumentation")
@@ -189,8 +223,9 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.pgo, "pgo", "", "Go CPU pprof profile path (not yet supported)")
 	fs.StringVar(&f.llvmPGO, "llvmpgo", "", "LLVM IR PGO mode or .profdata path")
 	fs.IntVar(&f.jobs, "j", 0, "parallel build jobs")
+	fs.IntVar(&f.jobs, "p", 0, "parallel build jobs (alias for -j)")
 	if includeVerbose {
-		fs.BoolVar(&f.verbose, "v", false, "print structured stage timings and cache metrics")
+		fs.BoolVar(&f.verbose, "v", false, "print structured build timings and cache metrics")
 	}
 	fs.StringVar(&f.targetName, "target", "", "named target preset or target JSON path")
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
@@ -203,6 +238,12 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 }
 
 func (f *cliFlags) validate() error {
+	if strings.TrimSpace(f.dir) != "" {
+		return errors.New("-C flag must be first")
+	}
+	if f.jobs < 0 {
+		return fmt.Errorf("parallel build jobs must be >= 0 (got %d)", f.jobs)
+	}
 	if f.cover {
 		return errors.New("-cover coverage instrumentation is not yet supported")
 	}
@@ -211,6 +252,9 @@ func (f *cliFlags) validate() error {
 	}
 	if lto := strings.ToLower(strings.TrimSpace(f.lto)); lto != "" && lto != "off" && lto != "thin" && lto != "full" {
 		return fmt.Errorf("unsupported -lto %q (expected off|thin|full)", f.lto)
+	}
+	if err := build.ValidateModMode(f.modMode); err != nil {
+		return err
 	}
 	if _, err := build.ParseLDFlags([]string(f.ldflags)); err != nil {
 		return err
@@ -221,10 +265,8 @@ func (f *cliFlags) validate() error {
 	if _, err := build.ParsePCLNLoadPolicy(f.pclntabLoad); err != nil {
 		return err
 	}
-	for _, entry := range f.gcflags {
-		if _, err := build.SplitFlagString(entry); err != nil {
-			return fmt.Errorf("invalid -gcflags %q: %w", entry, err)
-		}
+	if _, err := build.ParseGCFlagsLang([]string(f.gcflags)); err != nil {
+		return err
 	}
 	return nil
 }
@@ -234,10 +276,26 @@ func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
 }
 
 func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error) {
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		return build.Config{}, fmt.Errorf("read LLGOENV: %w", err)
+	}
+	return f.toBuildConfigWithEnv(dir, isIR, fileEnv)
+}
+
+func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[string]string) (build.Config, error) {
 	if err := f.validate(); err != nil {
 		return build.Config{}, err
 	}
 	mode, err := f.parseBuildMode()
+	if err != nil {
+		return build.Config{}, err
+	}
+	ldSpec, err := build.ParseLDFlags([]string(f.ldflags))
+	if err != nil {
+		return build.Config{}, err
+	}
+	goVersion, err := build.ParseGCFlagsLang([]string(f.gcflags))
 	if err != nil {
 		return build.Config{}, err
 	}
@@ -249,16 +307,15 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	if err != nil {
 		return build.Config{}, err
 	}
-	fileEnv, err := loadCLIConfigEnv()
-	if err != nil {
-		return build.Config{}, fmt.Errorf("read LLGOENV: %w", err)
-	}
 	goos := pickEnvValue("GOOS", fileEnv, "")
 	goarch := pickEnvValue("GOARCH", fileEnv, "")
-	llgoRoot := resolveEffectiveLLGORoot(fileEnv)
+	llgoRoot := resolveEffectiveLLGORootInDir(fileEnv, dir)
 	targetName := strings.TrimSpace(f.targetName)
 	if targetName == "" {
 		targetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
+	}
+	if targetName != "" && (strings.HasSuffix(targetName, ".json") || strings.ContainsAny(targetName, `/\`)) {
+		targetName = resolvePathFromDir(dir, targetName)
 	}
 	spec, err := resolveTargetSpecForEnv(goos, goarch, targetName, llgoRoot)
 	if err != nil {
@@ -280,7 +337,7 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		spec.Features = s
 	}
 	if s := strings.TrimSpace(f.linkerScript); s != "" {
-		spec.LinkerScript = s
+		spec.LinkerScript = resolvePathFromDir(dir, s)
 	}
 	if s := strings.TrimSpace(f.wasmProfile); s != "" {
 		spec.WasmProfile = s
@@ -326,30 +383,52 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		}
 	}
 	cacheDir := strings.TrimSpace(f.cacheDir)
-	if cacheDir == "" {
+	if cacheDir != "" {
+		cacheDir = resolvePathFromDir(dir, cacheDir)
+	} else {
 		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
 	}
+	debugTrace := strings.TrimSpace(f.debugTrace)
+	if debugTrace != "" {
+		debugTrace = resolvePathFromDir(dir, debugTrace)
+	}
+	modFile := strings.TrimSpace(f.modFile)
+	if modFile != "" {
+		modFile = resolvePathFromDir(dir, modFile)
+	}
+	overlayFile := strings.TrimSpace(f.overlayFile)
+	if overlayFile != "" {
+		overlayFile = resolvePathFromDir(dir, overlayFile)
+	}
 	return build.Config{
-		Dir:        dir,
-		OutputPath: f.output,
-		Target:     spec,
-		Mode:       mode,
-		CRTMode:    crtMode,
-		OptLevel:   f.optLevel(),
-		LTO:        f.lto,
-		CoroMode:   coroMode,
-		GCProfile:  gcProfile,
-		BuildTags:  tags,
-		LDFlags:    slices.Clone([]string(f.ldflags)),
-		PCLNMode:   pclnMode,
-		PCLNLoad:   pclnLoad,
-		CacheDir:   cacheDir,
-		TrimPath:   f.trimpath,
-		DebugInfo:  f.debugInfo,
-		Race:       f.race,
-		ASan:       f.asan,
-		LLVMPGO:    f.llvmPGO,
-		DebugTrace: f.debugTrace,
-		Jobs:       f.jobs,
+		Dir:              dir,
+		OutputPath:       f.output,
+		Target:           spec,
+		Mode:             mode,
+		CRTMode:          crtMode,
+		OptLevel:         f.optLevel(),
+		LTO:              f.lto,
+		CoroMode:         coroMode,
+		GCProfile:        gcProfile,
+		BuildTags:        tags,
+		LDFlags:          slices.Clone([]string(f.ldflags)),
+		PCLNMode:         pclnMode,
+		PCLNLoad:         pclnLoad,
+		CacheDir:         cacheDir,
+		ForceRebuild:     f.forceRebuild,
+		ModMode:          strings.TrimSpace(f.modMode),
+		ModFile:          modFile,
+		ModCacheRW:       f.modCacheRW,
+		OverlayFile:      overlayFile,
+		GoVersion:        goVersion,
+		CompressDWARF:    ldSpec.CompressDWARF,
+		CompressDWARFSet: ldSpec.CompressDWARFSet,
+		TrimPath:         f.trimpath,
+		DebugInfo:        f.debugInfo,
+		Race:             f.race,
+		ASan:             f.asan,
+		LLVMPGO:          f.llvmPGO,
+		DebugTrace:       debugTrace,
+		Jobs:             f.jobs,
 	}, nil
 }

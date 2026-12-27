@@ -284,34 +284,6 @@ func (d *Driver) Close() error {
 	return nil
 }
 
-func validateBuildConfig(cfg build.Config) error {
-	if cfg.ASan && cfg.Race {
-		return errors.New("dag: -asan and -race cannot be enabled together")
-	}
-	if cfg.Cover {
-		return errors.New("dag: -cover coverage instrumentation is not yet supported")
-	}
-	if pgo := strings.TrimSpace(cfg.PGOProfile); pgo != "" && !strings.EqualFold(pgo, "off") {
-		return fmt.Errorf("dag: -pgo=%q is not yet supported (omit -pgo or pass -pgo=off)", cfg.PGOProfile)
-	}
-	if _, err := parseLTOMode(cfg.LTO); err != nil {
-		return err
-	}
-	if !cfg.CRTMode.Valid() {
-		return fmt.Errorf("dag: unsupported CRT mode %s", cfg.CRTMode)
-	}
-	if _, err := build.ParseWindowsCRT(cfg.WindowsCRT); err != nil {
-		return fmt.Errorf("dag: %w", err)
-	}
-	if !cfg.PCLNMode.Valid() {
-		return fmt.Errorf("dag: invalid PCLN mode %d", uint8(cfg.PCLNMode))
-	}
-	if !cfg.PCLNLoad.Valid() {
-		return fmt.Errorf("dag: invalid PCLN loading policy %q", cfg.PCLNLoad)
-	}
-	return nil
-}
-
 func (d *Driver) newSessionScheduler(jobs int) *Scheduler {
 	if jobs <= 0 {
 		jobs = max(runtime.GOMAXPROCS(0), 1)
@@ -352,7 +324,7 @@ func (d *Driver) buildWithGraph(
 	metrics := &BuildMetrics{}
 	trace := newTraceRecorder(cfg.DebugTrace != "")
 
-	diskCache, err := d.effectiveDiskCache(cfg.CacheDir)
+	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -481,8 +453,8 @@ func (d *Driver) buildWithGraph(
 		}
 	}
 
-	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.Extra)+len(cgoExtraFlags))
-	extraLinkFlags = append(extraLinkFlags, prepared.ldSpec.Extra...)
+	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.DirectExtra)+len(cgoExtraFlags))
+	extraLinkFlags = append(extraLinkFlags, prepared.ldSpec.DirectExtra...)
 	extraLinkFlags = append(extraLinkFlags, cgoExtraFlags...)
 
 	linkerCRT, err := toLinkerCRTMode(cfg.CRTMode)
@@ -501,12 +473,15 @@ func (d *Driver) buildWithGraph(
 		WindowsCRT: linkerWinCRT,
 		Libs:       cgoLibs,
 		ExtraFlags: extraLinkFlags,
+		ExtLD:      prepared.ldSpec.ExtLD,
+		ExtLDFlags: prepared.ldSpec.ExtLDFlags,
 	}
 	effectiveCRT, err := linker.ResolveCRTMode(crtProbeCfg)
 	if err != nil {
 		return nil, metrics, err
 	}
-	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
+	allExtraLinkFlags := append(extraLinkFlags[:len(extraLinkFlags):len(extraLinkFlags)], prepared.ldSpec.ExtLDFlags...)
+	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, allExtraLinkFlags)
 	if effectiveCRT == linker.CRTNone && hasCInterop {
 		return nil, metrics, fmt.Errorf(
 			"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
@@ -557,7 +532,9 @@ func (d *Driver) buildWithGraph(
 		ltoCacheDir = filepath.Join(diskCache.Dir(), "lto")
 	}
 
-	extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
+	if !hasBuildIDFlag(prepared.ldSpec.ExtLDFlags) {
+		extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
+	}
 
 	linkCfg := linker.Config{
 		Target:        prepared.spec,
@@ -582,6 +559,8 @@ func (d *Driver) buildWithGraph(
 		Race:          cfg.Race,
 		ASan:          cfg.ASan,
 		ExtraFlags:    extraLinkFlags,
+		ExtLD:         prepared.ldSpec.ExtLD,
+		ExtLDFlags:    prepared.ldSpec.ExtLDFlags,
 		NoDefaultLibs: noDefaultLibs,
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
@@ -671,7 +650,7 @@ func (d *Driver) InspectPackages(
 	metrics := &BuildMetrics{}
 	trace := newTraceRecorder(cfg.DebugTrace != "")
 
-	diskCache, err := d.effectiveDiskCache(cfg.CacheDir)
+	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
 		return nil, metrics, err
 	}
