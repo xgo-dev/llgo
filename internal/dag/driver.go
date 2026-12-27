@@ -24,7 +24,7 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-// DriverConfig configures an in-process 7-stage NewGen compiler Driver.
+// DriverConfig configures an in-process compiler Driver.
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
 // through Backend so internal/dag stays cleanly decoupled from LLVM/CGo.
 type DriverConfig struct {
@@ -79,7 +79,7 @@ type PackageArtifact struct {
 	Bitcode []byte
 }
 
-// Driver orchestrates the full 7-stage LLGo NewGen compiler pipeline with
+// Driver orchestrates the full LLGo compiler pipeline with
 // StatIndex, L1/L2 in-memory caches, Stage 3 PlanCache, L3/L4 DiskCache,
 // ArtifactFlight single-flight deduplication, and bounded DAG scheduling.
 type Driver struct {

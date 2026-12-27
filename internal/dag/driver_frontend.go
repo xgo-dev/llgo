@@ -180,7 +180,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.Overlay)
+	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, cfg.Overlay)
 	if err != nil {
 		return nil, err
 	}
