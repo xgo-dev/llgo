@@ -236,7 +236,7 @@ func emitDeprecated(
 		Code:     "LLGO0105",
 		Severity: diag.SeverityError,
 		Span:     spanFromPos(fset, pos),
-		Message:  fmt.Sprintf("legacy directive %s is retired in LLGo NewGen (#3337): %s", legacy, replacement),
+		Message:  fmt.Sprintf("legacy directive %s is retired in LLGo (#3337): %s", legacy, replacement),
 		FixHint:  replacement,
 	})
 }
@@ -619,7 +619,7 @@ func isLLVMTypeOverloadSuffix(seg string) bool {
 	if seg[0] == 'i' && len(seg) > 1 && isAllDigits(seg[1:]) {
 		return true
 	}
-	// Pointer overload: p0, p0i8, p1, ...
+	// Pointer overload: p<addrspace>[<elem>] (e.g. p0i8)
 	if seg[0] == 'p' && len(seg) > 1 && seg[1] >= '0' && seg[1] <= '9' {
 		j := 1
 		for j < len(seg) && seg[j] >= '0' && seg[j] <= '9' {

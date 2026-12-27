@@ -49,8 +49,8 @@ func isUnresolvedEscapeCall(p *Package, v Value, knownCallee map[string]LocalEsc
 
 // propagateEscapeProvenance computes forward fixed-point parameter, closure-env,
 // and local-alloc provenance across f's SSA graph. When skipUnresolved is true,
-// unresolved direct OpCall return flows are excluded so Stage 3 IPA can resolve
-// them accurately through EscapeCallEdge entries.
+// unresolved direct OpCall return flows are excluded so IPA can resolve them
+// accurately through EscapeCallEdge entries.
 func propagateEscapeProvenance(
 	p *Package,
 	f Func,
@@ -395,19 +395,10 @@ func collectEscapeSinks(
 	var retUseSlots []uint64
 	if collectEdges {
 		nVals := f.NumValues()
-		users = make([][]ssa.ValueID, nVals)
+		users = BuildValueUsers(f)
 		retUseSlots = make([]uint64, nVals)
 		for bi := range f.NumBlocks() {
 			blk := f.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				vid := blk.ValueID(vi)
-				v := f.Value(vid)
-				for ai := range v.NumArgs() {
-					if arg := v.ArgID(ai); int(arg) < nVals {
-						users[arg] = append(users[arg], vid)
-					}
-				}
-			}
 			if blk.Kind() == BlockRet {
 				for r := range min(blk.NumControls(), min(nResults, 64)) {
 					if rv := blk.Control(r); int(rv) < nVals {

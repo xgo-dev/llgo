@@ -276,7 +276,7 @@ func clangProbeCachePath() string {
 	if err != nil || strings.TrimSpace(ucd) == "" {
 		return ""
 	}
-	dir := filepath.Join(ucd, "llgo-newgen-cache")
+	dir := filepath.Join(ucd, "llgo-cache")
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
 		return filepath.Join(dir, clangProbeCacheName)
 	}
@@ -511,9 +511,9 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	return out, nil
 }
 
-// CompileIR compiles pre-generated LLVM textual IR (such as Stage 7 Plan 9
-// assembly translated by github.com/xgo-dev/p9ir) to object code (.o) and/or
-// bitcode (.bc) using the backend's configured clang toolchain.
+// CompileIR compiles pre-generated LLVM textual IR (such as Plan 9 assembly
+// translated by github.com/xgo-dev/p9ir) to object code (.o) and/or bitcode
+// (.bc) using the backend's configured clang toolchain.
 func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.CompileOutput, error) {
 	if b == nil {
 		return nil, errors.New("llvm: nil Backend")

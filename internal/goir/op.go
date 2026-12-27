@@ -1,12 +1,8 @@
-// Package goir defines Layer 1 (Go-semantic SSA IR) consumed across Stages 2-5.
-// Types, blocks, values, and operands live in flat arenas behind immutable
-// value handles, organized along cmd/compile/internal/ssa conventions
-// (op.go, type.go, value.go, block.go, func.go, pkg.go, check.go, print.go).
 package goir
 
 import "fmt"
 
-// Op enumerates Layer-1 Go-semantic SSA operations (monotonically shrunk in Stages 5-6).
+// Op enumerates Layer-1 Go-semantic SSA operations.
 type Op uint16
 
 const (
@@ -58,7 +54,7 @@ const (
 	OpCmpGE
 	OpConvert // Int/Float/Complex/Ptr/String/Slice/Rune conversions
 
-	// Safety checks (eliminated by Stage 4 prove)
+	// Safety checks (eliminated by opt/prove)
 	OpBoundsCheck
 	OpSliceBoundsCheck
 	OpNilCheck
@@ -78,7 +74,7 @@ const (
 	OpMakeTuple
 	OpSelectN // Project element AuxInt from a TypeTuple (matching cmd/compile/internal/ssa.OpSelectN)
 
-	// Go maps (lowered to SwissMap fast/slow paths in Stage 6)
+	// Go maps (lowered to SwissMap fast/slow paths during LIR lowering)
 	OpMapMake
 	OpMapLookup
 	OpMapAssign
@@ -88,7 +84,7 @@ const (
 	OpMapIterInit
 	OpMapIterNext
 
-	// Go concurrency & channels (lowered in Stage 5 coro + Stage 6)
+	// Go concurrency & channels (lowered by coro and LIR lowering)
 	OpChanMake
 	OpChanSend
 	OpChanRecv
@@ -99,7 +95,7 @@ const (
 	OpGoSpawn
 	OpPreemptCheck
 
-	// Go interfaces & closures (devirtualized in Stage 4; lowered in Stage 6)
+	// Go interfaces & closures (devirtualized in opt; lowered to LIR)
 	OpMakeIface
 	OpIfaceData
 	OpIfaceType
@@ -108,7 +104,7 @@ const (
 	OpMakeClosure
 	OpClosureEnv
 
-	// Go defer, panic & recover (lowered in Stage 6)
+	// Go defer, panic & recover (lowered to LIR)
 	OpDeferPush
 	OpDeferRun
 	OpPanic
@@ -124,7 +120,7 @@ const (
 	OpLLVMIntrinsic
 	OpKeepAlive
 
-	// Stage 5 stackless-only ops (emitted ONLY by internal/coro, lowered in Stage 6)
+	// Stackless coroutine ops (emitted ONLY by internal/coro, lowered to LIR)
 	OpCoroAllocFrame
 	OpCoroSuspend
 )
@@ -300,17 +296,17 @@ type ValueFlags uint32
 
 const (
 	FlagNoScan        ValueFlags = 1 << iota // Proven pointer-free allocation
-	FlagInBounds                             // Proven in-bounds by Stage 4 prove
-	FlagNonNil                               // Proven non-nil by Stage 4 prove
+	FlagInBounds                             // Proven in-bounds by opt/prove
+	FlagNonNil                               // Proven non-nil by opt/prove
 	FlagDStack                               // Routed to Per-G LIFO data side-stack
 	FlagStackMap                             // Non-escaping small map allocated on stack/dstack
 	FlagCWrapSafe                            // Requires lazy detach-M / per-site CFence check
 	FlagNonBlock                             // //llgo:nonblocking or IsAllowlistedNonBlockingC
 	FlagNoCFence                             // #cgo nocallback or IsNoCFenceC
-	FlagNoEnterC                             // Coalesced by Stage 4 CWrapCoalesce
-	FlagNoExitC                              // Coalesced by Stage 4 CWrapCoalesce
+	FlagNoEnterC                             // Coalesced by CWrapCoalesce
+	FlagNoExitC                              // Coalesced by CWrapCoalesce
 	FlagGuardedWPD                           // Carries 1-2 target guarded WPD hint
-	FlagDirectCall                           // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
+	FlagDirectCall                           // OpCallIndirect target is a raw code pointer (not Go *funcval); lowerCallIndirect invokes it directly without closure context setup
 	FlagStackBuf                             // Non-escaping []byte/string conversion backed by stack tmpBuf
 	FlagNoEscape                             // Callee carries //go:noescape or #cgo noescape (args do not escape)
 	FlagUnlikely                             // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))

@@ -147,7 +147,7 @@ func isZeroSizedConcreteMakeIface(v Value) bool {
 // IsZeroAllocClosure reports whether v is an OpMakeClosure whose captured
 // environment occupies zero bytes (no captured arguments, or every captured
 // argument has zero size such as empty struct{} / [0]T method values).
-// Stage 6 lowers such closures directly to the static read-only `$fval`
+// LIR lowering emits such closures directly as the static read-only `$fval`
 // descriptor with zero stack slot, zero heap allocation, and no safepoint.
 func IsZeroAllocClosure(v Value) bool {
 	if !v.Valid() || v.Op() != OpMakeClosure {
@@ -162,8 +162,8 @@ func IsZeroAllocClosure(v Value) bool {
 }
 
 // IsLocalSafepointValue reports whether v is a local GC safepoint instruction
-// independent of callee summaries (canonical classifier shared by Stage 2
-// summary building and Stage 4 derived-fact analysis).
+// independent of callee summaries (canonical classifier shared by GoIR
+// summary building and opt derived-fact analysis).
 func IsLocalSafepointValue(v Value) bool {
 	if !v.Valid() {
 		return false
@@ -193,7 +193,7 @@ func IsLocalSafepointValue(v Value) bool {
 		}
 		return true
 	case OpConvert:
-		return isTupleWithTrailingMem(v.Type())
+		return IsTupleWithTrailingMem(v.Type())
 	case OpForeignCall:
 		return !v.HasFlag(FlagNonBlock)
 	case OpIntrinsic:

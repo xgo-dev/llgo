@@ -38,33 +38,10 @@ func (c *pkgContext) rewriteFuncDecl(fn *ast.FuncDecl, sc *scope) {
 	// Resolve receiver, parameter, and result types in the outer/type-param scope
 	// before binding their local names so signatures like func(fmt int, s fmt.Stringer)
 	// resolve consistently with Go scoping rules.
-	var bindings []struct {
-		name string
-		et   exprType
-	}
-	collectFields := func(fl *ast.FieldList) {
-		if fl == nil {
-			return
-		}
-		for _, field := range fl.List {
-			et := c.resolveTypeExpr(field.Type, fsc)
-			for _, name := range field.Names {
-				if name != nil && name.Name != "_" {
-					bindings = append(bindings, struct {
-						name string
-						et   exprType
-					}{name: name.Name, et: et})
-				}
-			}
-		}
-	}
-	collectFields(fn.Recv)
 	if fn.Type != nil {
-		collectFields(fn.Type.Params)
-		collectFields(fn.Type.Results)
-	}
-	for _, b := range bindings {
-		fsc.defineVar(b.name, b.et)
+		c.bindFieldLists(fsc, fn.Recv, fn.Type.Params, fn.Type.Results)
+	} else {
+		c.bindFieldLists(fsc, fn.Recv)
 	}
 	c.rewriteBlockStmts(fn.Body, fsc)
 }
@@ -98,22 +75,24 @@ func bindTypeParamNames(recv *ast.FieldList, sc *scope) {
 	}
 }
 
-func (c *pkgContext) bindFieldList(fl *ast.FieldList, sc *scope) {
-	if fl == nil {
-		return
-	}
+func (c *pkgContext) bindFieldLists(sc *scope, lists ...*ast.FieldList) {
 	var bindings []struct {
 		name string
 		et   exprType
 	}
-	for _, field := range fl.List {
-		et := c.resolveTypeExpr(field.Type, sc)
-		for _, name := range field.Names {
-			if name != nil && name.Name != "_" {
-				bindings = append(bindings, struct {
-					name string
-					et   exprType
-				}{name: name.Name, et: et})
+	for _, fl := range lists {
+		if fl == nil {
+			continue
+		}
+		for _, field := range fl.List {
+			et := c.resolveTypeExpr(field.Type, sc)
+			for _, name := range field.Names {
+				if name != nil && name.Name != "_" {
+					bindings = append(bindings, struct {
+						name string
+						et   exprType
+					}{name: name.Name, et: et})
+				}
 			}
 		}
 	}
@@ -139,26 +118,10 @@ func (c *pkgContext) rewriteGenDecl(gd *ast.GenDecl, sc *scope, topLevel bool) {
 					for _, name := range vs.Names {
 						sc.defineVar(name.Name, et)
 					}
-				} else if len(vs.Names) == len(vs.Values) {
-					for i, name := range vs.Names {
-						et := c.inferExprType(vs.Values[i], sc)
-						et.prim = et.prim.defaultTyped()
-						sc.defineVar(name.Name, et)
-					}
-				} else if len(vs.Values) == 1 {
-					rets := c.inferMultiReturnTypes(vs.Values[0], sc)
-					for i, name := range vs.Names {
-						et := unknownExprType()
-						if i < len(rets) {
-							et = rets[i]
-							et.prim = et.prim.defaultTyped()
-						}
-						sc.defineVar(name.Name, et)
-					}
 				} else {
-					for _, name := range vs.Names {
-						sc.defineVar(name.Name, unknownExprType())
-					}
+					c.bindInferredValues(sc, vs.Values, len(vs.Names), func(i int, et exprType) {
+						sc.defineVar(vs.Names[i].Name, et)
+					})
 				}
 			}
 		}
@@ -166,44 +129,24 @@ func (c *pkgContext) rewriteGenDecl(gd *ast.GenDecl, sc *scope, topLevel bool) {
 		if topLevel {
 			return
 		}
-		var prevType ast.Expr
-		var prevVals []ast.Expr
-		for idx, spec := range gd.Specs {
-			vs, ok := spec.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			curType := vs.Type
-			curVals := vs.Values
-			if len(curVals) == 0 {
-				curType = prevType
-				curVals = prevVals
-			} else {
-				prevType = curType
-				prevVals = curVals
-			}
-			for j, name := range vs.Names {
-				if name == nil || name.Name == "_" {
-					continue
-				}
-				if j < len(curVals) {
-					if ci, ok := c.evalConstExpr(curVals[j], sc, int64(idx), nil); ok {
-						if curType != nil {
-							et := c.resolveTypeExpr(curType, sc)
-							if et.prim.isFmtPrimitive() && constMatchesPrim(ci.val, et.prim) {
-								ci.typ = et
-								sc.defineConst(name.Name, ci)
-								continue
-							}
-						} else {
-							sc.defineConst(name.Name, ci)
-							continue
+		iterConstDecl(gd, func(name string, curType, valExpr ast.Expr, iotaVal int64, _ bool) {
+			if valExpr != nil {
+				if ci, ok := c.evalConstExpr(valExpr, sc, iotaVal, nil); ok {
+					if curType != nil {
+						et := c.resolveTypeExpr(curType, sc)
+						if et.prim.isFmtPrimitive() && constMatchesPrim(ci.val, et.prim) {
+							ci.typ = et
+							sc.defineConst(name, ci)
+							return
 						}
+					} else {
+						sc.defineConst(name, ci)
+						return
 					}
 				}
-				sc.defineShadow(name.Name)
 			}
-		}
+			sc.defineShadow(name)
+		})
 	case token.TYPE:
 		if !topLevel {
 			for _, spec := range gd.Specs {
@@ -242,39 +185,11 @@ func (c *pkgContext) rewriteStmt(stmt ast.Stmt, sc *scope) {
 			s.Rhs[i] = c.rewriteExpr(rhs, sc, callCtxExpr, false)
 		}
 		if s.Tok == token.DEFINE {
-			if len(s.Lhs) == len(s.Rhs) {
-				for i, lhs := range s.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-						if !sc.isDeclaredInCurrentBlock(id.Name) {
-							et := c.inferExprType(s.Rhs[i], sc)
-							et.prim = et.prim.defaultTyped()
-							sc.defineVar(id.Name, et)
-						}
-					}
+			c.bindInferredValues(sc, s.Rhs, len(s.Lhs), func(i int, et exprType) {
+				if id, ok := s.Lhs[i].(*ast.Ident); ok && id.Name != "_" && !sc.isDeclaredInCurrentBlock(id.Name) {
+					sc.defineVar(id.Name, et)
 				}
-			} else if len(s.Rhs) == 1 {
-				rets := c.inferMultiReturnTypes(s.Rhs[0], sc)
-				for i, lhs := range s.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-						if !sc.isDeclaredInCurrentBlock(id.Name) {
-							et := unknownExprType()
-							if i < len(rets) {
-								et = rets[i]
-								et.prim = et.prim.defaultTyped()
-							}
-							sc.defineVar(id.Name, et)
-						}
-					}
-				}
-			} else {
-				for _, lhs := range s.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-						if !sc.isDeclaredInCurrentBlock(id.Name) {
-							sc.defineVar(id.Name, unknownExprType())
-						}
-					}
-				}
-			}
+			})
 		} else {
 			for i, lhs := range s.Lhs {
 				s.Lhs[i] = c.rewriteExpr(lhs, sc, callCtxExpr, false)
@@ -471,8 +386,7 @@ func (c *pkgContext) rewriteExpr(expr ast.Expr, sc *scope, callCtx callSiteConte
 	case *ast.FuncLit:
 		fsc := sc.push()
 		if e.Type != nil {
-			c.bindFieldList(e.Type.Params, fsc)
-			c.bindFieldList(e.Type.Results, fsc)
+			c.bindFieldLists(fsc, e.Type.Params, e.Type.Results)
 		}
 		c.rewriteBlockStmts(e.Body, fsc)
 		return e

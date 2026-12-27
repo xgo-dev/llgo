@@ -8,6 +8,42 @@ import (
 	"strconv"
 )
 
+// iterConstDecl walks a token.CONST GenDecl, tracking Go's inherited type/value
+// expressions and iota index across specs.
+func iterConstDecl(
+	gd *ast.GenDecl,
+	visit func(name string, typeExpr, valExpr ast.Expr, iotaVal int64, matchedLen bool),
+) {
+	var prevType ast.Expr
+	var prevVals []ast.Expr
+	for idx, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		curType := vs.Type
+		curVals := vs.Values
+		if len(curVals) == 0 {
+			curType = prevType
+			curVals = prevVals
+		} else {
+			prevType = curType
+			prevVals = curVals
+		}
+		matchedLen := len(vs.Names) == len(curVals)
+		for j, name := range vs.Names {
+			if name == nil || name.Name == "_" {
+				continue
+			}
+			var valExpr ast.Expr
+			if j < len(curVals) {
+				valExpr = curVals[j]
+			}
+			visit(name.Name, curType, valExpr, int64(idx), matchedLen)
+		}
+	}
+}
+
 // collectPkgConsts resolves package-level constant specs with cycle detection.
 func (c *pkgContext) collectPkgConsts() {
 	type rawConst struct {
@@ -22,36 +58,16 @@ func (c *pkgContext) collectPkgConsts() {
 			if !ok || gd.Tok != token.CONST {
 				continue
 			}
-			var prevType ast.Expr
-			var prevVals []ast.Expr
-			for idx, spec := range gd.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
+			iterConstDecl(gd, func(name string, typeExpr, valExpr ast.Expr, iotaVal int64, matchedLen bool) {
+				if !matchedLen || valExpr == nil {
+					return
 				}
-				curType := vs.Type
-				curVals := vs.Values
-				if len(curVals) == 0 {
-					curType = prevType
-					curVals = prevVals
-				} else {
-					prevType = curType
-					prevVals = curVals
+				raw[name] = rawConst{
+					typeExpr: typeExpr,
+					valExpr:  valExpr,
+					iotaVal:  iotaVal,
 				}
-				if len(vs.Names) != len(curVals) {
-					continue
-				}
-				for j, name := range vs.Names {
-					if name == nil || name.Name == "_" {
-						continue
-					}
-					raw[name.Name] = rawConst{
-						typeExpr: curType,
-						valExpr:  curVals[j],
-						iotaVal:  int64(idx),
-					}
-				}
-			}
+			})
 		}
 	}
 

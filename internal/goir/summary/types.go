@@ -1,0 +1,297 @@
+// Package summary defines the serializable per-package GoIR metadata schema
+// (RawSummary, FuncSummary, LocalEscape, ReachSummary), its canonical SHA-256
+// Digest, compact binary codec, and pure symbol/type-key classifiers.
+//
+// This package is intentionally a pure-data leaf depending only on
+// internal/bincodec and the Go standard library so IPA and cache consumers
+// do not need to pull in SSA IR structures or the AST/go/types builder.
+package summary
+
+import (
+	"maps"
+	"slices"
+)
+
+// RuntimeInitFlags names optional runtime startup services.
+type RuntimeInitFlags uint8
+
+const (
+	UsesAlloc RuntimeInitFlags = 1 << iota
+	UsesConcurrency
+	UsesArgs
+	UsesPanic
+	UsesGoSpawn
+	AllRuntimeInit = UsesAlloc | UsesConcurrency | UsesArgs | UsesPanic | UsesGoSpawn
+)
+
+// ReachUses is recorded on functions and init statements so the fixed point
+// can combine capabilities from reachable code only:
+//   - UsesMethodMetadata (Level 1): observes concrete method-table metadata
+//     (e.g. reflect.Type.NumMethod, reflect.Value.NumMethod) without requiring
+//     uncalled method bodies to remain callable.
+//   - UsesReflect (Level 2): dynamically looks up/invokes methods via
+//     Method / MethodByName / Methods, requiring callable method bodies.
+//   - UsesDynamicIfaceAssert: performs dynamic interface assertions.
+//   - UsesTypeLinks: performs dynamic RTTI typelinks lookup (typesByString /
+//     PointerTo / SliceOf / StructOf / etc.).
+//   - UsesStructOf: dynamically constructs/matches unnamed structs via StructOf.
+//   - UsesDirectTypeLinks: directly invokes reflect.typelinks / compiledTypelinks
+//     outside standard reflect type-constructor helpers.
+//   - UsesReflectTypeSynth: dynamically derives or synthesizes composite types
+//     (New / Zero / Addr / PointerTo / SliceOf / MapOf / MakeSlice / etc.).
+type ReachUses struct {
+	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert                bool
+	UsesTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth bool
+	RuntimeInit                                                            RuntimeInitFlags
+}
+
+// InitStmtSummary describes one initializer in canonical source order.
+// Pure means that skipping it preserves observable effects if its outputs
+// are unused. Defines and Refs use qualified symbol identities.
+type InitStmtSummary struct {
+	ReachUses
+	Pure          bool
+	Defines, Refs []string
+}
+
+// ReachSummary records local per-package reachability inputs before any
+// binary-specific pruning. A missing record requires conservative
+// initialization and RTTI.
+type ReachSummary struct {
+	ReachUses
+	Imports, AsmRefs []string
+	// SymbolRefs holds outgoing references of static globals and method tables.
+	SymbolRefs map[string][]string
+	// GlobalFuncValSigs maps a statically initialized global symbol to the
+	// Go function values embedded in its static initializer so IPA activates
+	// their indirect-call signatures only when the global is reachable.
+	GlobalFuncValSigs map[string][]FuncSigTarget
+	InitPure          bool
+	InitStmts         []InitStmtSummary
+}
+
+// Clone returns a deep copy of r (or nil if r is nil).
+func (r *ReachSummary) Clone() *ReachSummary {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Imports = slices.Clone(r.Imports)
+	out.AsmRefs = slices.Clone(r.AsmRefs)
+	out.SymbolRefs = maps.Clone(r.SymbolRefs)
+	for sym, refs := range r.SymbolRefs {
+		out.SymbolRefs[sym] = slices.Clone(refs)
+	}
+	out.GlobalFuncValSigs = maps.Clone(r.GlobalFuncValSigs)
+	for sym, fvts := range r.GlobalFuncValSigs {
+		out.GlobalFuncValSigs[sym] = slices.Clone(fvts)
+	}
+	out.InitStmts = slices.Clone(r.InitStmts)
+	for i, stmt := range r.InitStmts {
+		out.InitStmts[i].Defines = slices.Clone(stmt.Defines)
+		out.InitStmts[i].Refs = slices.Clone(stmt.Refs)
+	}
+	return &out
+}
+
+// EscapeCallEdge records one unresolved direct-call parameter-flow edge so
+// IPA can propagate EscapeSummary across package boundaries using metadata
+// alone (zero IR decoding).
+type EscapeCallEdge struct {
+	Callee        string   // Direct call target symbol
+	ArgParamMasks []uint64 // ArgParamMasks[j] bit k: caller param k flows into callee arg j
+	RetEscapes    bool     // Callee return value escapes locally in caller
+	RetMutated    bool     // Callee return value is mutated locally in caller
+	RetSlotMask   uint64   // Bit r: callee return value flows into caller return slot r
+}
+
+// LocalEscape records intra-procedural parameter and closure-environment escape
+// masks extracted during GoIR summary construction and propagated to a
+// whole-program fixed point by IPA. ReadOnlyParamMask and RetSlotParamMasks
+// preserve cross-package precision for non-inlined calls (zero-copy `[]byte(s)`
+// and per-return-slot pointer flow).
+type LocalEscape struct {
+	NoEscapeParamMask    uint64           // Bit k: param k does not locally escape
+	ReadOnlyParamMask    uint64           // Bit k: callee never mutates memory reachable via param k
+	RetAliasParamMask    uint64           // Bit k: param k only aliases into return values (coarse union)
+	RetSlotParamMasks    []uint64         // RetSlotParamMasks[r] bit k: param k may flow into return slot r
+	EnvFieldNoEscapeMask uint64           // Bit f: closure .env field f does not locally escape
+	BaseNoEscapeMask     uint64           `json:",omitempty"` // NoEscapeParamMask before conservative CallEdges fallback
+	BaseReadOnlyMask     uint64           `json:",omitempty"` // ReadOnlyParamMask before conservative CallEdges fallback
+	BaseRetAliasMask     uint64           `json:",omitempty"` // RetAliasParamMask before conservative CallEdges fallback
+	BaseRetSlotMasks     []uint64         `json:",omitempty"` // RetSlotParamMasks before conservative CallEdges fallback
+	CallEdges            []EscapeCallEdge `json:",omitempty"` // Unresolved direct-call edges for IPA propagation
+}
+
+// Clone returns a deep copy of le.
+func (le LocalEscape) Clone() LocalEscape {
+	le.RetSlotParamMasks = slices.Clone(le.RetSlotParamMasks)
+	le.BaseRetSlotMasks = slices.Clone(le.BaseRetSlotMasks)
+	if len(le.CallEdges) > 0 {
+		edges := make([]EscapeCallEdge, len(le.CallEdges))
+		for i, e := range le.CallEdges {
+			e.ArgParamMasks = slices.Clone(e.ArgParamMasks)
+			edges[i] = e
+		}
+		le.CallEdges = edges
+	}
+	return le
+}
+
+// FuncSigTarget records one reachable function-value or closure target keyed
+// by its canonical Go function signature so IPA can partition OpCallIndirect
+// MaySuspend propagation by signature instead of tainting all indirect callers.
+type FuncSigTarget struct {
+	SigKey    string // Canonical Go function signature key (CanonicalFuncSigKey)
+	TargetSym string // Concrete function or closure body symbol
+}
+
+// FuncSummary captures local per-function facts needed by pure-metadata IPA.
+type FuncSummary struct {
+	ReachUses
+	Sym                 string
+	MethodSlotKey       string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
+	DataRefs            []string        // Referenced global, method-table and address-taken symbols
+	DirectCalls         []string        // Direct static call targets
+	IfaceCallSlots      []string        // Canonical interface slot keys invoked dynamically
+	IfaceMethodNames    []string        // Canonical interface method keys from calls, type asserts, and conversions
+	BoxedImpls          []IfaceImpl     // Concrete types boxed into interfaces inside this function
+	BoxedTypes          []string        // Canonical keys of concrete types boxed via OpMakeIface
+	TypeAssertTypes     []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
+	FuncValSigs         []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
+	IndirectCallSigs    []string        // Canonical Go function signatures invoked via typed OpCallIndirect
+	HasIndirectCall     bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
+	LocalSuspend        bool            // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint      bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
+	HasLoop             bool            // Contains a CFG cycle
+	LoopsNoSuspend      bool            // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
+	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
+	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
+	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
+	Escape              LocalEscape     // Local parameter & closure-env escape masks
+	FactoryReturnType   string          // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost          int32           // Estimated instruction cost for inlining
+	InlineCandidate     bool            // Small body eligible for cross-package inlining
+	InlineBodyHash      [32]byte        // Canonical digest of inline candidate body
+}
+
+// IsLocallyPureLeaf reports whether f has no local suspend sites, safepoints,
+// loops, calls, or panic paths.
+func (f FuncSummary) IsLocallyPureLeaf() bool {
+	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
+		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
+		len(f.IndirectCallSigs) == 0 && f.RuntimeInit&UsesPanic == 0
+}
+
+// Clone returns a deep copy of f.
+func (f FuncSummary) Clone() FuncSummary {
+	f.DataRefs = slices.Clone(f.DataRefs)
+	f.DirectCalls = slices.Clone(f.DirectCalls)
+	f.IfaceCallSlots = slices.Clone(f.IfaceCallSlots)
+	f.IfaceMethodNames = slices.Clone(f.IfaceMethodNames)
+	f.BoxedImpls = slices.Clone(f.BoxedImpls)
+	f.BoxedTypes = slices.Clone(f.BoxedTypes)
+	f.TypeAssertTypes = slices.Clone(f.TypeAssertTypes)
+	f.FuncValSigs = slices.Clone(f.FuncValSigs)
+	f.IndirectCallSigs = slices.Clone(f.IndirectCallSigs)
+	f.Escape = f.Escape.Clone()
+	return f
+}
+
+// IfaceImpl records one concrete type boxed into an interface slot within the package.
+type IfaceImpl struct {
+	SlotKey        string // Canonical structural interface method slot key
+	ConcreteMethod string // Concrete implementing method symbol
+	Receiver       string // Optional canonical concrete boxed receiver type name
+}
+
+// MethodTypeEdge records the non-receiver parameter and result canonical type
+// keys of one defined concrete method so IPA can propagate reflect-visibility
+// across method signatures whenever that method's metadata is observable.
+type MethodTypeEdge struct {
+	Receiver  string
+	MethodKey string
+	Types     []string
+}
+
+// RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by goir.
+type RawSummary struct {
+	PkgPath            string
+	Hash               [32]byte
+	Reach              *ReachSummary
+	Funcs              []FuncSummary
+	BoxedImpls         []IfaceImpl         // Concrete types converted to interfaces in this package
+	HasFuncBoxedImpls  bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
+	IfaceMethodSets    map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
+	TypeChildren       map[string][]string // Canonical type key -> sorted direct structural child type keys
+	MethodTypeChildren []MethodTypeEdge    // Defined concrete method signature param/result type edges
+	StructTypes        []string            // Canonical keys of named field-bearing structs in this package
+	TypelinkLeafTypes  []string            // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
+	HasTypelinks       bool                // True when package contains at least one complete data type descriptor
+	HasCCallback       bool                // True if package exports C->Go callbacks
+}
+
+// Clone returns a deep copy of s (or nil if s is nil).
+func (s *RawSummary) Clone() *RawSummary {
+	if s == nil {
+		return nil
+	}
+	var ims map[string][]string
+	if len(s.IfaceMethodSets) > 0 {
+		ims = make(map[string][]string, len(s.IfaceMethodSets))
+		for k, v := range s.IfaceMethodSets {
+			ims[k] = slices.Clone(v)
+		}
+	}
+	var tc map[string][]string
+	if len(s.TypeChildren) > 0 {
+		tc = make(map[string][]string, len(s.TypeChildren))
+		for k, v := range s.TypeChildren {
+			tc[k] = slices.Clone(v)
+		}
+	}
+	var mtc []MethodTypeEdge
+	if len(s.MethodTypeChildren) > 0 {
+		mtc = make([]MethodTypeEdge, len(s.MethodTypeChildren))
+		for i, e := range s.MethodTypeChildren {
+			mtc[i] = MethodTypeEdge{
+				Receiver:  e.Receiver,
+				MethodKey: e.MethodKey,
+				Types:     slices.Clone(e.Types),
+			}
+		}
+	}
+	cp := &RawSummary{
+		PkgPath:            s.PkgPath,
+		Hash:               s.Hash,
+		Reach:              s.Reach.Clone(),
+		Funcs:              make([]FuncSummary, len(s.Funcs)),
+		BoxedImpls:         slices.Clone(s.BoxedImpls),
+		HasFuncBoxedImpls:  s.HasFuncBoxedImpls,
+		IfaceMethodSets:    ims,
+		TypeChildren:       tc,
+		MethodTypeChildren: mtc,
+		StructTypes:        slices.Clone(s.StructTypes),
+		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
+		HasTypelinks:       s.HasTypelinks,
+		HasCCallback:       s.HasCCallback,
+	}
+	for i := range s.Funcs {
+		cp.Funcs[i] = s.Funcs[i].Clone()
+	}
+	return cp
+}
+
+// Func returns a defensive copy of the FuncSummary for sym, if present.
+func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
+	if s == nil {
+		return FuncSummary{}, false
+	}
+	for i := range s.Funcs {
+		if s.Funcs[i].Sym == sym {
+			return s.Funcs[i].Clone(), true
+		}
+	}
+	return FuncSummary{}, false
+}

@@ -1,4 +1,4 @@
-package goir
+package summary
 
 import (
 	"bytes"
@@ -150,7 +150,7 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	orig := buildRichRawSummary()
 	// Guard against newly added RawSummary fields silently missing from the
 	// binary codec: every exported field on RawSummary must be non-zero in
-	// buildRichRawSummary and survive EncodeRawSummary -> DecodeRawSummary.
+	// buildRichRawSummary and survive Encode -> Decode.
 	v := reflect.ValueOf(*orig)
 	rt := v.Type()
 	for i := range rt.NumField() {
@@ -163,37 +163,37 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 		}
 	}
 	// Also verify nested FuncSummary, ReachSummary, and LocalEscape field counts
-	// stay in sync with summary_codec.go.
+	// stay in sync with codec.go.
 	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 13 {
-		t.Fatalf("RawSummary field count changed (%d != 13); update summary_codec.go", got)
+		t.Fatalf("RawSummary field count changed (%d != 13); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
-		t.Fatalf("ReachSummary field count changed (%d != 7); update summary_codec.go", got)
+		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
 	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 26 {
-		t.Fatalf("FuncSummary field count changed (%d != 26); update summary_codec.go", got)
+		t.Fatalf("FuncSummary field count changed (%d != 26); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
-		t.Fatalf("ReachUses field count changed (%d != 8); update summary_codec.go", got)
+		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)
 	}
 	if got := reflect.TypeOf(LocalEscape{}).NumField(); got != 10 {
-		t.Fatalf("LocalEscape field count changed (%d != 10); update summary_codec.go", got)
+		t.Fatalf("LocalEscape field count changed (%d != 10); update codec.go", got)
 	}
 }
 
 func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 	orig := buildRichRawSummary()
 
-	bin1, err := EncodeRawSummary(orig)
+	bin1, err := Encode(orig)
 	if err != nil {
-		t.Fatalf("EncodeRawSummary(1): %v", err)
+		t.Fatalf("Encode(1): %v", err)
 	}
-	bin2, err := EncodeRawSummary(orig)
+	bin2, err := Encode(orig)
 	if err != nil {
-		t.Fatalf("EncodeRawSummary(2): %v", err)
+		t.Fatalf("Encode(2): %v", err)
 	}
 	if !bytes.Equal(bin1, bin2) {
-		t.Fatalf("EncodeRawSummary is not deterministic")
+		t.Fatalf("Encode is not deterministic")
 	}
 
 	// Verify binary representation is substantially smaller than JSON due to string interning.
@@ -205,9 +205,9 @@ func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 		t.Fatalf("expected binary RawSummary (%d B) < 50%% of JSON (%d B)", len(bin1), len(jsonBytes))
 	}
 
-	decoded, err := DecodeRawSummary(bin1)
+	decoded, err := Decode(bin1)
 	if err != nil {
-		t.Fatalf("DecodeRawSummary: %v", err)
+		t.Fatalf("Decode: %v", err)
 	}
 	if !reflect.DeepEqual(decoded, orig) {
 		t.Fatalf("round-trip RawSummary mismatch:\ngot:  %#v\nwant: %#v", decoded, orig)
@@ -217,9 +217,9 @@ func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 	}
 
 	// Re-encoding decoded must yield identical bytes.
-	bin3, err := EncodeRawSummary(decoded)
+	bin3, err := Encode(decoded)
 	if err != nil {
-		t.Fatalf("EncodeRawSummary(decoded): %v", err)
+		t.Fatalf("Encode(decoded): %v", err)
 	}
 	if !bytes.Equal(bin1, bin3) {
 		t.Fatalf("re-encoded RawSummary differs from original")
@@ -227,13 +227,13 @@ func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 
 	// Empty / nil-Reach summary round-trip.
 	minimal := &RawSummary{PkgPath: "example.com/min"}
-	minBin, err := EncodeRawSummary(minimal)
+	minBin, err := Encode(minimal)
 	if err != nil {
-		t.Fatalf("EncodeRawSummary(minimal): %v", err)
+		t.Fatalf("Encode(minimal): %v", err)
 	}
-	minDec, err := DecodeRawSummary(minBin)
+	minDec, err := Decode(minBin)
 	if err != nil {
-		t.Fatalf("DecodeRawSummary(minimal): %v", err)
+		t.Fatalf("Decode(minimal): %v", err)
 	}
 	if !reflect.DeepEqual(minDec, minimal) {
 		t.Fatalf("minimal round-trip mismatch: got %#v want %#v", minDec, minimal)
@@ -241,13 +241,13 @@ func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 }
 
 func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
-	if _, err := EncodeRawSummary(nil); err == nil {
+	if _, err := Encode(nil); err == nil {
 		t.Fatal("expected error encoding nil RawSummary")
 	}
-	if _, err := DecodeRawSummary(nil); err == nil {
+	if _, err := Decode(nil); err == nil {
 		t.Fatal("expected error decoding nil")
 	}
-	if _, err := DecodeRawSummary([]byte("BADMAGIC0000")); err == nil {
+	if _, err := Decode([]byte("BADMAGIC0000")); err == nil {
 		t.Fatal("expected error decoding bad magic")
 	}
 
@@ -255,24 +255,24 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	var badVer []byte
 	badVer = append(badVer, rawSummaryCodecMagic[:]...)
 	badVer = binary.LittleEndian.AppendUint32(badVer, 999)
-	if _, err := DecodeRawSummary(badVer); err == nil {
+	if _, err := Decode(badVer); err == nil {
 		t.Fatal("expected error decoding unsupported version")
 	}
 
 	// Truncating at EVERY prefix position must return an error without panicking.
 	orig := buildRichRawSummary()
-	full, err := EncodeRawSummary(orig)
+	full, err := Encode(orig)
 	if err != nil {
-		t.Fatalf("EncodeRawSummary: %v", err)
+		t.Fatalf("Encode: %v", err)
 	}
 	for cut := range len(full) {
-		if _, err := DecodeRawSummary(full[:cut]); err == nil {
+		if _, err := Decode(full[:cut]); err == nil {
 			t.Fatalf("expected error on truncated payload at offset %d/%d", cut, len(full))
 		}
 	}
 
 	// Trailing bytes must fail.
-	if _, err := DecodeRawSummary(append(bytes.Clone(full), 0x00)); err == nil {
+	if _, err := Decode(append(bytes.Clone(full), 0x00)); err == nil {
 		t.Fatal("expected error on trailing bytes")
 	}
 
@@ -281,7 +281,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	hostile = append(hostile, rawSummaryCodecMagic[:]...)
 	hostile = binary.LittleEndian.AppendUint32(hostile, rawSummaryCodecVersion)
 	hostile = binary.AppendUvarint(hostile, 1<<20) // 1M strings in tiny buffer
-	if _, err := DecodeRawSummary(hostile); err == nil {
+	if _, err := Decode(hostile); err == nil {
 		t.Fatal("expected error on hostile string table count")
 	}
 
@@ -291,7 +291,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	hostileBlob = binary.LittleEndian.AppendUint32(hostileBlob, rawSummaryCodecVersion)
 	hostileBlob = binary.AppendUvarint(hostileBlob, 1)
 	hostileBlob = binary.AppendUvarint(hostileBlob, 1<<30)
-	if _, err := DecodeRawSummary(hostileBlob); err == nil {
+	if _, err := Decode(hostileBlob); err == nil {
 		t.Fatal("expected error on hostile string blob length")
 	}
 
@@ -303,7 +303,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badSum = binary.AppendUvarint(badSum, 5) // blobLen = 5
 	badSum = binary.AppendUvarint(badSum, 3) // entry len = 3 != 5
 	badSum = append(badSum, "abcde"...)
-	if _, err := DecodeRawSummary(badSum); err == nil {
+	if _, err := Decode(badSum); err == nil {
 		t.Fatal("expected error on string table length mismatch")
 	}
 
@@ -315,7 +315,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	zeroEntry = binary.AppendUvarint(zeroEntry, 1)
 	zeroEntry = binary.AppendUvarint(zeroEntry, 0)
 	zeroEntry = append(zeroEntry, 'a')
-	if _, err := DecodeRawSummary(zeroEntry); err == nil {
+	if _, err := Decode(zeroEntry); err == nil {
 		t.Fatal("expected error on zero-length string table entry")
 	}
 
@@ -328,7 +328,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badTop = binary.AppendUvarint(badTop, 0) // PkgPath = ""
 	badTop = append(badTop, make([]byte, 32)...)
 	badTop = append(badTop, 0x80) // invalid top flag
-	if _, err := DecodeRawSummary(badTop); err == nil {
+	if _, err := Decode(badTop); err == nil {
 		t.Fatal("expected error on invalid top flags")
 	}
 
@@ -339,7 +339,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badStrID = binary.AppendUvarint(badStrID, 0) // 0 strings
 	badStrID = binary.AppendUvarint(badStrID, 0) // 0 blob bytes
 	badStrID = binary.AppendUvarint(badStrID, 5) // string id 5 out of range
-	if _, err := DecodeRawSummary(badStrID); err == nil {
+	if _, err := Decode(badStrID); err == nil {
 		t.Fatal("expected error on out-of-range string ID")
 	}
 
@@ -356,7 +356,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
 	badFF = binary.AppendUvarint(badFF, 1<<10)
 	badFF = append(badFF, make([]byte, 20)...)
-	if _, err := DecodeRawSummary(badFF); err == nil {
+	if _, err := Decode(badFF); err == nil {
 		t.Fatal("expected error on invalid FuncSummary flags")
 	}
 }
