@@ -135,6 +135,17 @@ func errOf(code int32) error {
 	return esperr.Coded(code, bt.ErrName(code))
 }
 
+// subscription is the slice of bt.Subscription this package uses. The
+// btReady/btSubscribe indirections let host tests fake the shared stack's
+// readiness and event delivery without a running poller.
+type subscription interface {
+	Next(timeoutMs int32) (bt.Event, error)
+	Close()
+}
+
+var btReady = bt.Ready
+var btSubscribe = func(kinds ...bt.EventKind) subscription { return bt.Subscribe(kinds...) }
+
 // ---- constants ----
 const (
 	// GlueWaitMs bounds Enable's and SetConfig's waits for the profile's
@@ -225,10 +236,10 @@ func Enable() error {
 	if abi() != glueABIVersion {
 		return ErrGlueABI
 	}
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
-	sub := bt.Subscribe(EvProfState)
+	sub := btSubscribe(EvProfState)
 	defer sub.Close()
 	if err := errOf(enable()); err != nil {
 		return err
@@ -255,7 +266,7 @@ func Enable() error {
 // invalid-state error.
 func Disable() error {
 	initSentinels()
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
 	return errOf(disable())
@@ -269,10 +280,10 @@ func Disable() error {
 // disconnect during the wait surfaces as that disconnect's reason.
 func Connect(addr [6]uint8, timeoutMs int32) (uint32, error) {
 	initSentinels()
-	if !bt.Ready() {
+	if !btReady() {
 		return 0, ErrNotReady
 	}
-	sub := bt.Subscribe(EvConnected, EvDisconnected)
+	sub := btSubscribe(EvConnected, EvDisconnected)
 	defer sub.Close()
 	if err := errOf(connect(&addr[0])); err != nil {
 		return 0, err
@@ -296,10 +307,10 @@ func Connect(addr [6]uint8, timeoutMs int32) (uint32, error) {
 // reports the stack's invalid-state error.
 func Disconnect(conn uint32, timeoutMs int32) error {
 	initSentinels()
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
-	sub := bt.Subscribe(EvDisconnected)
+	sub := btSubscribe(EvDisconnected)
 	defer sub.Close()
 	if err := errOf(disconnect(conn)); err != nil {
 		return err
@@ -336,10 +347,10 @@ func SetConfig(conn uint32, sampleRate, channels int) error {
 	if channels != 1 && channels != 2 {
 		return esperr.Wrap("a2dpsrc: config", errOf(0x102))
 	}
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
-	sub := bt.Subscribe(EvSetCfg)
+	sub := btSubscribe(EvSetCfg)
 	defer sub.Close()
 	if err := errOf(setPrefMCC(conn, int32(sampleRate), int32(channels))); err != nil {
 		return err
@@ -381,10 +392,10 @@ func MediaSuspend(conn uint32, timeoutMs int32) error {
 // rounds.
 func mediaHandshake(conn uint32, cmds []int32, timeoutMs int32) error {
 	initSentinels()
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
-	sub := bt.Subscribe(EvMediaAck)
+	sub := btSubscribe(EvMediaAck)
 	defer sub.Close()
 	deadline := nowMs() + bound(timeoutMs)
 	for _, cmd := range cmds {
@@ -466,7 +477,7 @@ func ArenaStats() (used, total uint32) {
 // A2DP connection is up (the AVRCP channel rides it).
 func SetVolume(volume uint8) error {
 	initSentinels()
-	if !bt.Ready() {
+	if !btReady() {
 		return ErrNotReady
 	}
 	return errOf(volumeSet(int32(volume)))
@@ -495,7 +506,7 @@ func bound(timeoutMs int32) int32 {
 // package consumes, but they must not terminate a wait that would otherwise
 // still have time left. The first real event wins; a drained bound reports
 // ErrTimeout.
-func waitEvent(sub *bt.Subscription, timeoutMs int32) (bt.Event, error) {
+func waitEvent(sub subscription, timeoutMs int32) (bt.Event, error) {
 	for {
 		ev, err := sub.Next(bound(timeoutMs))
 		if err != nil {
