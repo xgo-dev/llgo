@@ -113,7 +113,7 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 				}
 				if shouldDesugarCoroDefers(fn, scan) {
 					ensureScratch()
-					dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers)
+					dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers, a.facts, a.localMaySusp)
 					if err != nil {
 						return nil, err
 					}

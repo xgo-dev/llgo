@@ -10,11 +10,13 @@ import (
 
 func buildDeferStateLayout(
 	work *goir.Package,
-	fnSym string,
+	fn goir.Func,
 	h *coroHelpers,
 	pushes []deferPushDesc,
 	useDynList bool,
+	embeddedLocals []deferEmbeddedLocal,
 ) *deferStateLayout {
+	fnSym := fn.Sym()
 	dl := &deferStateLayout{
 		useDynList: useDynList,
 		u64TID:     h.findOrAddBasic(goir.TypeUint64),
@@ -22,17 +24,33 @@ func buildDeferStateLayout(
 	}
 	if !useDynList {
 		dl.nMaskWords = (len(pushes) + 63) / 64
-		fields := make([]goir.FieldDesc, 0, dl.nMaskWords+len(pushes)*2)
+		fields := make([]goir.FieldDesc, 0, dl.nMaskWords+len(pushes)*2+len(embeddedLocals))
 		for w := range dl.nMaskWords {
 			fields = append(fields, goir.FieldDesc{
 				Name:   "mask" + strconv.Itoa(w),
 				TypeID: dl.u64TID,
 			})
 		}
+		embedFieldByPtr := make(map[ssa.ValueID]int, len(embeddedLocals))
+		for i := range embeddedLocals {
+			fidx := len(fields)
+			embeddedLocals[i].fieldIdx = fidx
+			embedFieldByPtr[embeddedLocals[i].ptrID] = fidx
+			fields = append(fields, goir.FieldDesc{
+				Name:   "loc" + strconv.Itoa(i),
+				TypeID: embeddedLocals[i].elemTID,
+			})
+		}
 		for i := range dl.pushes {
+			dv := fn.Value(dl.pushes[i].val)
 			for j, z := range dl.pushes[i].argZeroSized {
 				if z {
 					dl.pushes[i].argFields[j] = -1
+					continue
+				}
+				if ef, ok := embedFieldByPtr[dv.ArgID(j)]; ok {
+					dl.pushes[i].argFields[j] = -1
+					dl.pushes[i].argEmbedFields[j] = ef
 					continue
 				}
 				dl.pushes[i].argFields[j] = len(fields)
@@ -226,6 +244,10 @@ func emitDeferDrainFromState(
 
 			callArgs := make([]ssa.ValueID, len(d.argTypes))
 			for j, atid := range d.argTypes {
+				if j < len(d.argEmbedFields) && d.argEmbedFields[j] >= 0 {
+					callArgs[j] = fb.Block(bRun).AddOp(goir.OpFieldAddr, atid, ssa.NoValue, int64(d.argEmbedFields[j]), 0, 0, stVal).ID()
+					continue
+				}
 				if d.argFields[j] < 0 {
 					callArgs[j] = emitTypedZero(work, fb, bRun, atid)
 					continue

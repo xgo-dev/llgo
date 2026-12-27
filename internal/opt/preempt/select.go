@@ -68,6 +68,11 @@ func escapeSummaryToLocal(fn goir.Func, es ipa.EscapeSummary) goir.LocalEscape {
 			loc.NoEscapeParamMask |= 1 << uint(i)
 		}
 	}
+	for i := range 64 {
+		if !es.EnvFieldEscapes(i) {
+			loc.EnvFieldNoEscapeMask |= 1 << uint(i)
+		}
+	}
 	return loc
 }
 

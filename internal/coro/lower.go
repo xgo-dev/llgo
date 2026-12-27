@@ -64,7 +64,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 					if helpers == nil {
 						helpers = newCoroHelpers(work)
 					}
-					desugared, changed, err := desugarCoroDefers(work, fn, helpers)
+					desugared, changed, err := desugarCoroDefers(work, fn, helpers, facts, localMaySusp)
 					if err != nil {
 						return fmt.Errorf("coro: desugar defers %s: %w", fn.Sym(), err)
 					}

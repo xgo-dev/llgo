@@ -326,6 +326,9 @@ func FuncHasStackAllocPressure(fn Func, esc LocalEscape) bool {
 			}
 		}
 	}
+	if esc.EnvFieldNoEscapeMask != 0 && funcHasPointerEnvField(fn, esc.EnvFieldNoEscapeMask) {
+		return true
+	}
 	if !fn.HasFeature(FeatHasAllocSite) {
 		return false
 	}
@@ -342,6 +345,30 @@ func FuncHasStackAllocPressure(fn Func, esc LocalEscape) bool {
 				}
 			case OpConvert:
 				if isStringBytesConvert(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func funcHasPointerEnvField(fn Func, noEscMask uint64) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() != OpClosureEnv {
+				continue
+			}
+			envT := v.Type()
+			if !envT.Valid() || envT.Kind() != TypePointer || envT.Elem().Kind() != TypeStruct {
+				continue
+			}
+			st := envT.Elem()
+			n := min(st.NumFields(), 64)
+			for fi := range n {
+				if noEscMask&(1<<uint(fi)) != 0 && st.FieldType(fi).HasPointers() {
 					return true
 				}
 			}
