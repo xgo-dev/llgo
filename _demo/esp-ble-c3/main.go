@@ -96,7 +96,7 @@ func main() {
 
 	// Long connectable window so a peer has time to scan, connect, and
 	// exchange GATT traffic; every lifecycle event is echoed to the console.
-	evSub := ble.Subscribe(ble.EvPeriphConnect, ble.EvPeriphDisconnect, ble.EvCharWrite)
+	evSub := ble.Subscribe(ble.EvPeriphConnect, ble.EvPeriphDisconnect, ble.EvCharWrite, ble.EvSubscribed)
 	defer evSub.Close()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
@@ -111,6 +111,13 @@ func main() {
 			println("EVT disconnect conn=", int(ev.ConnID))
 		case ble.EvCharWrite:
 			println("EVT write handle=", ev.AttHandle, "len=", ev.DataLen, "data=", string(ev.DataBytes()))
+			if err := ble.Notify(ev.ConnID, ev.AttHandle, []byte("pong-from-board")); err != nil {
+				println("FAIL Notify:", err.Error())
+			} else {
+				println("EVT notify sent")
+			}
+		case ble.EvSubscribed:
+			println("EVT subscribed conn=", int(ev.ConnID), "handle=", ev.AttHandle)
 		}
 	}
 
