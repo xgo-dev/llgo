@@ -346,17 +346,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	if !f.IsDecl() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
 	}
-	switch sym {
-	case "runtime.GC", "runtime.rtRunGC", "runtime.gcCollect",
-		"runtime.gcSTWPark", "runtime.gcBeforeFork", "syscall.runtime_BeforeFork",
-		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
-		"runtime.gcAlloc", "runtime.gcAllocNoScan",
-		"runtime.SetFinalizer", "runtime.gcAddCleanup":
+	symAttrs := rtcontract.Lookup(sym)
+	if symAttrs.Has(rtcontract.AttrLocalSafepoint) {
 		fs.LocalSafepoint = true
-	case "runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
-		"runtime.rtCallFuncVal0", "runtime.rtCallResume",
-		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll":
-		fs.LocalSafepoint = true
+	}
+	if symAttrs.Has(rtcontract.AttrDirectPanic) {
 		fs.LocalMayPanic = true
 	}
 	isReflectImpl := isReflectInternalMethodImpl(sym)
@@ -372,7 +366,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 		if f.Sig().IsNativeFunc() && f.Policy()&PolicyNonBlocking == 0 {
 			fs.LocalSafepoint = true
 			fs.LocalMayPanic = true
-		} else if !f.Sig().IsNativeFunc() && !isNonPanicRuntimeSym(sym) {
+		} else if !f.Sig().IsNativeFunc() && !rtcontract.IsNoPanicDecl(sym, p.WordSize()) {
 			fs.LocalMayPanic = true
 		}
 		return fs
@@ -380,9 +374,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	if p.PkgPath() == "runtime" && f.Sym() == "runtime.rtPublishLeafFrame" {
 		fs.LocalSuspend = true
-	}
-	if isDirectPanicSym(sym) {
-		fs.LocalMayPanic = true
 	}
 
 	directCalls := make(map[string]struct{})

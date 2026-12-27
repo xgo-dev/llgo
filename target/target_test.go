@@ -227,3 +227,52 @@ func TestJSONCRTModeAndWindowsCRTInheritance(t *testing.T) {
 		t.Fatalf("child ApplyTo = (%q, %q), want (host-owned, dynamic)", spec.CRTMode, spec.WindowsCRT)
 	}
 }
+
+func TestSpecIsWasmAndUsesDwarfEHNilAndUnfinalized(t *testing.T) {
+	var nilSpec *Spec
+	if nilSpec.IsWasm() || nilSpec.UsesDwarfEH() {
+		t.Fatal("nil *Spec must return false for IsWasm and UsesDwarfEH")
+	}
+
+	wasmCases := []*Spec{
+		{GOOS: "wasip1", GOARCH: "wasm"},
+		{GOOS: "js", GOARCH: "wasm"},
+		{GOARCH: "wasm32"},
+		{GOARCH: "wasm64"},
+		{Triple: "wasm32-unknown-unknown"},
+	}
+	for _, s := range wasmCases {
+		if !s.IsWasm() {
+			t.Errorf("IsWasm(%+v) = false, want true", s)
+		}
+		if s.UsesDwarfEH() {
+			t.Errorf("UsesDwarfEH(%+v) = true on Wasm, want false", s)
+		}
+	}
+
+	ehCases := []struct {
+		spec Spec
+		want bool
+	}{
+		{Spec{GOOS: "linux", GOARCH: "amd64"}, true},
+		{Spec{GOOS: "darwin", GOARCH: "arm64"}, true},
+		{Spec{GOOS: "freebsd", GOARCH: "amd64"}, true},
+		{Spec{GOOS: "netbsd", GOARCH: "amd64"}, true},
+		{Spec{GOOS: "openbsd", GOARCH: "arm64"}, true},
+		{Spec{Triple: "x86_64-apple-macosx"}, true},
+		{Spec{GOOS: "windows", GOARCH: "amd64"}, false},
+		{Spec{Triple: "x86_64-w64-mingw32"}, false},
+		{Spec{GOOS: "linux", GOARCH: "arm", BuildTags: []string{"baremetal"}}, false},
+		{Spec{GOOS: "none", GOARCH: "riscv32"}, false},
+	}
+	for _, tc := range ehCases {
+		s := tc.spec
+		if got := s.UsesDwarfEH(); got != tc.want {
+			t.Errorf("unfinalized UsesDwarfEH(%+v) = %v, want %v", tc.spec, got, tc.want)
+		}
+		s.Finalize()
+		if got := s.UsesDwarfEH(); got != tc.want {
+			t.Errorf("finalized UsesDwarfEH(%+v) = %v, want %v", tc.spec, got, tc.want)
+		}
+	}
+}

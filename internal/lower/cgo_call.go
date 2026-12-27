@@ -11,6 +11,12 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+func stripCPrefix(sym string) string {
+	sym = strings.TrimPrefix(sym, "C.")
+	sym = strings.TrimPrefix(sym, "stdcall.")
+	return sym
+}
+
 // resolveCCallSite inspects a GoIR call op and returns (isC, isIndirect, rawSym,
 // cc, variadic, nFixedArgs) so entry_slots.go and lowerCCall stay in exact sync.
 func (fl *funcLowerer) resolveCCallSite(v goir.Value) (isC, isIndirect bool, rawSym string, cc directive.CallConv, variadic bool, nFixed int) {
@@ -161,7 +167,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or bare-metal
 	// freestanding C call -> direct zero-overhead call (no inCSince, no TLS,
 	// no CFence, no DWARF EH landingpad, no GC safepoint).
-	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && isAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
+	if v.HasFlag(goir.FlagNonBlock) || (!isIndirect && directive.IsAllowlistedNonBlockingC(cSym)) || (fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal()) {
 		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		return fl.bindCallResults(v, ls, callID, sretSlot)
@@ -171,7 +177,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	keepAlives := fl.collectCallKeepAlivesFrom(v, argStart)
 	needEnter := !v.HasFlag(goir.FlagNoEnterC)
 	needExit := !v.HasFlag(goir.FlagNoExitC)
-	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !isNoCFenceC(cSym)) &&
+	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !directive.IsNoCFenceC(cSym)) &&
 		(v.HasFlag(goir.FlagCWrapSafe) || (fl.pl.facts != nil && fl.pl.facts.HasCCallback()))
 
 	tlsLayout := gc.TLSLayoutForTarget(fl.tl.wordSize, fl.tl.addrSize)

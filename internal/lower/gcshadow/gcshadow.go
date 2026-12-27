@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -54,20 +55,7 @@ type Input struct {
 // function to pop its GC shadow frame immediately before calling the trap
 // instead of emitting a BlockInvoke + cleanup landingpad + LSDA entry.
 func IsNoHeapArgTrapCall(v *lir.Value) bool {
-	if v == nil || v.Op != lir.OpCall {
-		return false
-	}
-	switch v.AuxSym {
-	case "runtime.checkBounds",
-		"runtime.checkSliceBounds",
-		"runtime.checkNil",
-		"runtime.panicdivide",
-		"runtime.panicshift",
-		"runtime.panicAssert",
-		"runtime.rtPanicWrap":
-		return true
-	}
-	return false
+	return v != nil && v.Op == lir.OpCall && rtcontract.HasAttr(v.AuxSym, rtcontract.AttrNoHeapArgTrap)
 }
 
 // PushHelperName returns the runtime shadow-stack push helper symbol for

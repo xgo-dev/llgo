@@ -332,7 +332,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	localCostCache := make(map[string]int32)
 
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, ok bool) {
-		if rtcontract.IsStage6LoweredBuiltin(sym, opts.Target) {
+		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
 			return goir.Func{}, -1, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {

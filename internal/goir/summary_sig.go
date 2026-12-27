@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
 func sortedKeys(m map[string]struct{}) []string {
@@ -239,81 +241,10 @@ func typeMayPanicAlg(t Type) bool {
 	return false
 }
 
-func isDirectPanicSym(sym string) bool {
-	switch sym {
-	case "runtime.gopanic",
-		"runtime.Goexit",
-		"runtime.ehRaiseGoexit",
-		"runtime.ehRaisePanicVal",
-		"runtime.ehBacktrace",
-		"runtime.unwindForcedUnwind",
-		"runtime.unwindBacktrace",
-		"runtime.rtCallRawFn0",
-		"runtime.rtCallRawFn1",
-		"runtime.rtCallFuncVal0",
-		"runtime.rtCallResume",
-		"runtime.rtRuntimeErrorPanic",
-		"runtime.rtPanicTypeAssertion",
-		"runtime.checkBounds",
-		"runtime.checkSliceBounds",
-		"runtime.checkNil",
-		"runtime.panicdivide",
-		"runtime.panicshift",
-		"runtime.panicAssert",
-		"_Unwind_ForcedUnwind",
-		"_Unwind_Backtrace",
-		"_Unwind_RaiseException",
-		"_Unwind_Resume":
-		return true
-	}
-	return false
-}
-
-var nonPanicRuntimeSyms = []string{
-	"runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
-	"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
-	"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
-	"runtime.strequal", "runtime.strequalVal", "runtime.memequal", "runtime.cmpstring",
-	"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
-	"runtime.convT", "runtime.makeClosure",
-	"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcPop",
-	"runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN",
-	"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
-	"runtime.slicebytetostring", "runtime.stringtoslicebyte",
-	"runtime.intstring",
-	"runtime.decoderuneAt",
-	"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-	"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-	"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-	"runtime.mapiterinit", "runtime.mapiternext", "runtime.maplen",
-	"runtime.assertI2TCheck", "runtime.itabType",
-	"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
-	"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
-	"runtime.newproc", "runtime.newprocFunc",
-	"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
-	"runtime.memclrNoHeapPointers", "runtime.memmove",
-	"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
-	"crypto/internal/constanttime.boolToUint8",
-}
-
-var nonPanicRuntimeSymSet = func() map[string]bool {
-	m := make(map[string]bool, len(nonPanicRuntimeSyms))
-	for _, sym := range nonPanicRuntimeSyms {
-		m[sym] = true
-	}
-	return m
-}()
-
 // NonPanicRuntimeSyms returns a copy of the runtime/stdlib helper symbols
 // assumed never to panic when summarizing bodyless external declarations.
 func NonPanicRuntimeSyms() []string {
-	out := make([]string, len(nonPanicRuntimeSyms))
-	copy(out, nonPanicRuntimeSyms)
-	return out
-}
-
-func isNonPanicRuntimeSym(sym string) bool {
-	return nonPanicRuntimeSymSet[sym]
+	return rtcontract.NoPanicRuntimeSyms()
 }
 
 // valueLocalMayPanic reports whether a single GoIR instruction can directly
@@ -420,14 +351,14 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 		}
 		return false
 	case OpForeignCall:
-		if isDirectPanicSym(v.SymName()) {
+		if rtcontract.IsDirectPanicSym(v.SymName()) {
 			return true
 		}
 		return !v.HasFlag(FlagNonBlock)
 	case OpIntrinsic:
 		return true
 	case OpCall:
-		return isDirectPanicSym(v.SymName())
+		return rtcontract.IsDirectPanicSym(v.SymName())
 	case OpDeferPush:
 		return v.SymName() == ""
 	}

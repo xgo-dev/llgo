@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -49,9 +50,7 @@ func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
 }
 
 func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
-	if sym == "runtime.tlsPtr" || sym == "runtime.keepAlive" || sym == "runtime.ehPayloadData" ||
-		sym == "runtime.cgocallbackExit" || sym == "runtime.cgocallbackUnwind" ||
-		sym == "runtime.coroFreeFrame" {
+	if rtcontract.HasAttr(sym, rtcontract.AttrNoSafepoint) {
 		return false
 	}
 	if fl.pl.facts != nil {
@@ -167,52 +166,14 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 	return nil
 }
 
-var noUnwindRuntimeCalls = []string{
-	"runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
-	"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
-	"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
-	"runtime.strequal", "runtime.strequalVal", "runtime.memequal", "runtime.cmpstring",
-	"runtime.strhash", "runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.indexByte",
-	"runtime.convT", "runtime.makeClosure",
-	"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcPop",
-	"runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN",
-	"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange", "runtime.gcRegisterRootTable",
-	"runtime.slicebytetostring", "runtime.stringtoslicebyte",
-	"runtime.intstring",
-	"runtime.decoderuneAt",
-	"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-	"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-	"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-	"runtime.mapiterinit", "runtime.mapiternext", "runtime.maplen",
-	"runtime.assertI2TCheck", "runtime.itabType",
-	"runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gorecover",
-	"runtime.chanrecvGo", "runtime.chanlen", "runtime.chancap",
-	"runtime.newproc", "runtime.newprocFunc",
-	"runtime.entersyscall", "runtime.exitsyscall", "runtime.preemptCheck", "runtime.preemptPoll",
-	"runtime.printbool", "runtime.printcomplex64", "runtime.printcomplex128",
-	"runtime.printeface", "runtime.printfloat", "runtime.printfloat32", "runtime.printfloat64",
-	"runtime.printint", "runtime.printnl", "runtime.printpointer", "runtime.printslice",
-	"runtime.printsp", "runtime.printstring", "runtime.printuint",
-}
-
-var noUnwindRuntimeCallSet = func() map[string]bool {
-	m := make(map[string]bool, len(noUnwindRuntimeCalls))
-	for _, sym := range noUnwindRuntimeCalls {
-		m[sym] = true
-	}
-	return m
-}()
-
 // NoUnwindRuntimeCalls returns a copy of the authoritative list of runtime
 // helper symbols assumed never to unwind via DWARF exception handling.
 func NoUnwindRuntimeCalls() []string {
-	out := make([]string, len(noUnwindRuntimeCalls))
-	copy(out, noUnwindRuntimeCalls)
-	return out
+	return rtcontract.NoPanicRuntimeSyms()
 }
 
 func isNoUnwindRuntimeCall(sym string) bool {
-	return noUnwindRuntimeCallSet[sym]
+	return rtcontract.HasAttr(sym, rtcontract.AttrNoPanic)
 }
 
 func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal ssa.ValueID, rawArgs []ssa.ValueID, ls loweredSig, sretSlot ssa.ValueID, keepAlives []ssa.ValueID, safepoint bool) error {

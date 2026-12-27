@@ -1,99 +1,295 @@
 // Package rtcontract centralizes compiler-to-runtime symbol contracts and
-// target-aware Stage 6 hardware intrinsic availability so Stage 2 (goir),
-// Stage 4 (opt/inline), and Stage 6 (lower, lower/target) share a single source
-// of truth without drifting across stages.
+// target-aware hardware intrinsic availability so GoIR summary construction,
+// inlining, and lowering share a single source of truth without drift.
 package rtcontract
 
-import (
-	"strings"
+import "slices"
 
-	"github.com/xgo-dev/llgo/target"
+// SymAttr is a bitmask of compiler-known runtime and stdlib symbol contracts.
+type SymAttr uint32
+
+const (
+	// AttrNoPanic marks runtime/stdlib helpers proven never to panic or unwind
+	// via DWARF exception handling (audited by TestFormalNoUnwindRuntimeAudit).
+	AttrNoPanic SymAttr = 1 << iota
+
+	// AttrDirectPanic marks runtime/libunwind entrypoints that directly initiate
+	// a Go panic, Goexit, or DWARF unwind.
+	AttrDirectPanic
+
+	// AttrNoSafepoint marks runtime helpers that never allocate, trigger GC,
+	// or execute user Go code (not a GC safepoint).
+	AttrNoSafepoint
+
+	// AttrLocalSafepoint marks runtime helpers that are GC safepoints even when
+	// declared or before IPA call-graph closure.
+	AttrLocalSafepoint
+
+	// AttrReadOnly marks external/defined helpers whose memory effect is
+	// read-only (LLVM memory(read)) and non-unwinding.
+	AttrReadOnly
+
+	// AttrNoReturn marks non-returning panic/fatal trap functions on targets
+	// where osExit does not return.
+	AttrNoReturn
+
+	// AttrCold marks cold runtime check, trap, or preemption helpers.
+	AttrCold
+
+	// AttrNoHeapArgTrap marks non-returning runtime trap calls whose arguments
+	// carry zero live Go-heap pointers, allowing a non-deferring caller to pop
+	// its GC shadow frame immediately before calling the trap.
+	AttrNoHeapArgTrap
+
+	// AttrPrePopTrap marks non-returning traps/panics (including runtime.gopanic
+	// and internal/runtime/maps.fatal) that a non-deferring caller can invoke
+	// after popping its own shadow frame.
+	AttrPrePopTrap
+
+	// AttrAlloc marks runtime heap allocation entrypoints.
+	AttrAlloc
+
+	// AttrNoAllocMapsLookup marks read-only SwissMap fast lookup helpers that
+	// skip GC shadow-stack setup when proven allocation-free.
+	AttrNoAllocMapsLookup
+
+	// AttrNonSuspendingIndirect marks runtime-internal functions whose
+	// OpCallIndirect sites only invoke non-suspending compiler/runtime hooks.
+	AttrNonSuspendingIndirect
+
+	// AttrNeedsUnwindTable marks runtime stack-walking entrypoints that must
+	// never be tagged AttrNoUnwind.
+	AttrNeedsUnwindTable
+
+	// AttrLowerIntrinsic marks stdlib/runtime symbols lowered directly to
+	// target-baseline hardware/LLVM intrinsics or bitcasts during lowering.
+	AttrLowerIntrinsic
 )
 
-// IsWasm reports whether spec targets WebAssembly (wasip1, js, or wasm32/64).
-func IsWasm(spec *target.Spec) bool {
-	if spec == nil {
-		return false
+// Has reports whether a contains every flag in mask.
+func (a SymAttr) Has(mask SymAttr) bool { return a&mask == mask }
+
+// HasAny reports whether a contains at least one flag in mask.
+func (a SymAttr) HasAny(mask SymAttr) bool { return a&mask != 0 }
+
+var symTable = map[string]SymAttr{
+	// Core non-panicking, non-safepoint runtime helpers.
+	"runtime.tlsPtr":            AttrNoPanic | AttrNoSafepoint,
+	"runtime.keepAlive":         AttrNoPanic | AttrNoSafepoint,
+	"runtime.ehPayloadData":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.cgocallbackEnter":  AttrNoPanic,
+	"runtime.cgocallbackExit":   AttrNoPanic | AttrNoSafepoint,
+	"runtime.cgocallbackUnwind": AttrNoPanic | AttrNoSafepoint,
+	"runtime.coroFreeFrame":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.coroAllocFrame":    AttrNoPanic,
+	"runtime.coroSuspend":       AttrNoPanic,
+
+	// String, memory, hash, and byte-search helpers.
+	"runtime.strequal":                         AttrNoPanic,
+	"runtime.strequalVal":                      AttrNoPanic,
+	"runtime.memequal":                         AttrNoPanic | AttrReadOnly,
+	"runtime.memequal8":                        AttrReadOnly,
+	"runtime.memequal16":                       AttrReadOnly,
+	"runtime.memequal32":                       AttrReadOnly,
+	"runtime.memequal64":                       AttrReadOnly,
+	"runtime.memequal128":                      AttrReadOnly,
+	"runtime.memequal_varlen":                  AttrReadOnly,
+	"runtime.cmpstring":                        AttrNoPanic,
+	"runtime.strhash":                          AttrNoPanic,
+	"runtime.memhash":                          AttrNoPanic,
+	"runtime.memhash32":                        AttrNoPanic,
+	"runtime.memhash64":                        AttrNoPanic,
+	"runtime.indexByte":                        AttrNoPanic,
+	"runtime.memclrNoHeapPointers":             AttrNoPanic,
+	"runtime.memmove":                          AttrNoPanic,
+	"internal/bytealg.Equal":                   AttrReadOnly,
+	"internal/bytealg.Compare":                 AttrReadOnly,
+	"internal/bytealg.IndexByte":               AttrNoPanic | AttrReadOnly,
+	"internal/bytealg.IndexByteString":         AttrNoPanic | AttrReadOnly,
+	"internal/bytealg.Count":                   AttrReadOnly,
+	"internal/bytealg.CountString":             AttrReadOnly,
+	"crypto/internal/constanttime.boolToUint8": AttrNoPanic,
+
+	// Allocation, GC shadow-stack, write-barrier, and finalizer helpers.
+	"runtime.convT":                   AttrNoPanic,
+	"runtime.makeClosure":             AttrNoPanic | AttrAlloc,
+	"runtime.gcAlloc":                 AttrNoPanic | AttrAlloc | AttrLocalSafepoint,
+	"runtime.gcAllocNoScan":           AttrNoPanic | AttrAlloc | AttrLocalSafepoint,
+	"runtime.growslice":               AttrAlloc,
+	"runtime.growsliceNoScan":         AttrAlloc,
+	"runtime.makemap":                 AttrAlloc,
+	"internal/runtime/maps.newobject": AttrAlloc,
+	"internal/runtime/maps.newarray":  AttrAlloc,
+	"runtime.gcPop":                   AttrNoPanic,
+	"runtime.gcPush1":                 AttrNoPanic,
+	"runtime.gcPush2":                 AttrNoPanic,
+	"runtime.gcPush3":                 AttrNoPanic,
+	"runtime.gcPush4":                 AttrNoPanic,
+	"runtime.gcPushN":                 AttrNoPanic,
+	"runtime.gcWriteBarrier":          AttrNoPanic,
+	"runtime.gcWriteBarrierRange":     AttrNoPanic,
+	"runtime.gcRegisterRootTable":     AttrNoPanic,
+	"runtime.GC":                      AttrLocalSafepoint,
+	"runtime.rtRunGC":                 AttrLocalSafepoint,
+	"runtime.gcCollect":               AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.gcCollectImpl":           AttrNonSuspendingIndirect,
+	"runtime.gcSTWPark":               AttrLocalSafepoint,
+	"runtime.gcBeforeFork":            AttrLocalSafepoint,
+	"syscall.runtime_BeforeFork":      AttrLocalSafepoint,
+	"runtime.SetFinalizer":            AttrLocalSafepoint,
+	"runtime.gcAddCleanup":            AttrLocalSafepoint,
+
+	// String/slice/rune conversion helpers.
+	"runtime.slicebytetostring": AttrNoPanic,
+	"runtime.stringtoslicebyte": AttrNoPanic,
+	"runtime.intstring":         AttrNoPanic,
+	"runtime.decoderuneAt":      AttrNoPanic,
+
+	// SwissMap runtime and internal/runtime/maps helpers.
+	"runtime.mapaccess1":                                     AttrNonSuspendingIndirect,
+	"runtime.mapaccess2":                                     AttrNonSuspendingIndirect,
+	"runtime.mapassign":                                      AttrNonSuspendingIndirect,
+	"runtime.mapdelete":                                      AttrNonSuspendingIndirect,
+	"runtime.mapclear":                                       AttrNonSuspendingIndirect,
+	"runtime.mapaccess1_faststr":                             AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapaccess2_faststr":                             AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapassign_faststr":                              AttrNonSuspendingIndirect,
+	"runtime.mapdelete_faststr":                              AttrNonSuspendingIndirect,
+	"runtime.mapaccess1_fast64":                              AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapaccess2_fast64":                              AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapassign_fast64":                               AttrNonSuspendingIndirect,
+	"runtime.mapdelete_fast64":                               AttrNonSuspendingIndirect,
+	"runtime.mapaccess1_fast32":                              AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapaccess2_fast32":                              AttrNoPanic | AttrNoAllocMapsLookup | AttrNonSuspendingIndirect,
+	"runtime.mapassign_fast32":                               AttrNonSuspendingIndirect,
+	"runtime.mapdelete_fast32":                               AttrNonSuspendingIndirect,
+	"runtime.mapiterinit":                                    AttrNoPanic,
+	"runtime.mapiternext":                                    AttrNoPanic,
+	"runtime.maplen":                                         AttrNoPanic,
+	"(*internal/runtime/maps.Map).getWithoutKeySmallFastStr": AttrNoAllocMapsLookup,
+	"internal/runtime/maps.longStringQuickEqualityTest":      AttrNoAllocMapsLookup,
+	"internal/runtime/maps.memHashAES":                       AttrReadOnly,
+	"internal/runtime/maps.memHash64AES":                     AttrReadOnly,
+	"internal/runtime/maps.memHash32AES":                     AttrReadOnly,
+	"internal/runtime/maps.memHashFallback":                  AttrReadOnly,
+	"internal/runtime/maps.memHash64Fallback":                AttrReadOnly,
+	"internal/runtime/maps.memHash32Fallback":                AttrReadOnly,
+	"internal/runtime/maps.fatal":                            AttrNoReturn | AttrCold | AttrPrePopTrap,
+
+	// Interface, closure, channel, scheduler, syscall, and preemption helpers.
+	"runtime.assertI2TCheck":             AttrNoPanic,
+	"runtime.itabType":                   AttrNoPanic,
+	"runtime.ifaceEq":                    AttrNonSuspendingIndirect,
+	"runtime.rtTypeHash":                 AttrNonSuspendingIndirect,
+	"runtime.ifaceHashValue":             AttrNonSuspendingIndirect,
+	"runtime.fsKeyEqual":                 AttrNonSuspendingIndirect,
+	"runtime.godebugNotify":              AttrNonSuspendingIndirect,
+	"runtime.rtReadGodebugMetric":        AttrNonSuspendingIndirect,
+	"runtime.darwinRawCall9":             AttrNonSuspendingIndirect,
+	"crypto/x509/internal/macos.syscall": AttrNonSuspendingIndirect,
+	"runtime.getClosureCtx":              AttrNoPanic,
+	"runtime.setClosureCtx":              AttrNoPanic,
+	"runtime.gorecover":                  AttrNoPanic,
+	"runtime.chanrecvGo":                 AttrNoPanic,
+	"runtime.chanlen":                    AttrNoPanic,
+	"runtime.chancap":                    AttrNoPanic,
+	"runtime.newproc":                    AttrNoPanic,
+	"runtime.newprocFunc":                AttrNoPanic,
+	"runtime.entersyscall":               AttrNoPanic | AttrLocalSafepoint,
+	"runtime.entersyscallblock":          AttrLocalSafepoint,
+	"runtime.exitsyscall":                AttrNoPanic | AttrLocalSafepoint,
+	"runtime.preemptCheck":               AttrNoPanic | AttrCold,
+	"runtime.preemptPoll":                AttrNoPanic | AttrCold,
+
+	// Builtin print/println runtime helpers (audited non-panicking).
+	"runtime.printbool":       AttrNoPanic,
+	"runtime.printcomplex64":  AttrNoPanic,
+	"runtime.printcomplex128": AttrNoPanic,
+	"runtime.printeface":      AttrNoPanic,
+	"runtime.printfloat":      AttrNoPanic,
+	"runtime.printfloat32":    AttrNoPanic,
+	"runtime.printfloat64":    AttrNoPanic,
+	"runtime.printint":        AttrNoPanic,
+	"runtime.printnl":         AttrNoPanic,
+	"runtime.printpointer":    AttrNoPanic,
+	"runtime.printslice":      AttrNoPanic,
+	"runtime.printsp":         AttrNoPanic,
+	"runtime.printstring":     AttrNoPanic,
+	"runtime.printuint":       AttrNoPanic,
+
+	// Indirect runtime dispatchers (safepoint + may panic, non-suspending indirect).
+	"runtime.rtCallRawFn0":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallRawFn1":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallFuncVal0":  AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallResume":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallCoroFn":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallTimerFunc": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtTimersPoll":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+
+	// Direct panic, Goexit, trap, and libunwind entrypoints.
+	"runtime.gopanic":              AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,
+	"runtime.Goexit":               AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehRaiseGoexit":        AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehRaisePanicVal":      AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehBacktrace":          AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.unwindForcedUnwind":   AttrDirectPanic,
+	"runtime.unwindBacktrace":      AttrDirectPanic,
+	"runtime.rtRuntimeErrorPanic":  AttrDirectPanic,
+	"runtime.rtPanicTypeAssertion": AttrDirectPanic,
+	"runtime.checkBounds":          AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.checkSliceBounds":     AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.checkNil":             AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicdivide":          AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicshift":           AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicAssert":          AttrDirectPanic | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.rtPanicWrap":          AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"_Unwind_ForcedUnwind":         AttrDirectPanic,
+	"_Unwind_Backtrace":            AttrDirectPanic,
+	"_Unwind_RaiseException":       AttrDirectPanic,
+	"_Unwind_Resume":               AttrDirectPanic,
+
+	// Stack walkers requiring unwind tables.
+	"runtime.Callers": AttrNeedsUnwindTable,
+	"runtime.Caller":  AttrNeedsUnwindTable,
+	"runtime.Stack":   AttrNeedsUnwindTable,
+}
+
+var noPanicRuntimeSymsSorted = func() []string {
+	var out []string
+	for sym, attr := range symTable {
+		if attr.Has(AttrNoPanic) {
+			out = append(out, sym)
+		}
 	}
-	if spec.IsWasm() {
-		return true
+	slices.Sort(out)
+	return out
+}()
+
+// Lookup returns the combined SymAttr bitmask for sym.
+func Lookup(sym string) SymAttr {
+	a := symTable[sym]
+	if _, ok := intrinsicTable[sym]; ok {
+		a |= AttrLowerIntrinsic
 	}
-	return spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
-		spec.GOOS == "wasip1" || spec.GOOS == "js" ||
-		strings.HasPrefix(strings.ToLower(spec.Triple), "wasm")
+	return a
 }
 
-// IsARM64 reports whether spec targets AArch64 (arm64).
-func IsARM64(spec *target.Spec) bool {
-	return spec != nil && spec.GOARCH == "arm64"
+// HasAttr reports whether sym carries all flags in mask.
+func HasAttr(sym string, mask SymAttr) bool {
+	return Lookup(sym).Has(mask)
 }
 
-// HasBaselineRoundFP reports whether the target baseline ISA provides hardware
-// floating-point floor/ceil/trunc instructions without requiring optional CPU
-// feature flags (ARM64 FRINT* and WebAssembly f64.{floor,ceil,trunc}).
-func HasBaselineRoundFP(spec *target.Spec) bool {
-	return IsARM64(spec) || IsWasm(spec)
+// NoPanicRuntimeSyms returns a sorted copy of the authoritative runtime and
+// compiler-lowered helper symbols verified never to panic or unwind via DWARF
+// exception handling.
+func NoPanicRuntimeSyms() []string {
+	return slices.Clone(noPanicRuntimeSymsSorted)
 }
 
-// IsStage6LoweredBuiltin reports whether sym is lowered directly in Stage 6
-// (hardware intrinsic, bitcast, or compiler builtin such as internal/abi.NoEscape)
-// so Stage 4 inlining preserves the semantic call site.
-func IsStage6LoweredBuiltin(sym string, spec *target.Spec) bool {
-	return sym == "internal/abi.NoEscape" || HasStage6HardwareIntrinsic(sym, spec)
-}
-
-// HasStage6HardwareIntrinsic reports whether sym is lowered directly to a
-// hardware LLVM intrinsic or bitcast in Stage 6 (internal/lower/target) for the
-// given target spec. When spec is nil (target-agnostic unit tests), target-
-// conditional intrinsics conservatively return true.
-func HasStage6HardwareIntrinsic(sym string, spec *target.Spec) bool {
-	switch sym {
-	// Portable IEEE-754 / bitcast / bit-manipulation / runtime memory intrinsics.
-	case "math.Sqrt", "math.Abs",
-		"math.Float64bits", "math.Float64frombits", "math.Float32bits", "math.Float32frombits",
-		"math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32",
-		"math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
-		"math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32",
-		"math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
-		"math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32",
-		"math/bits.OnesCount16", "math/bits.OnesCount8",
-		"math/bits.ReverseBytes", "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
-		"math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8",
-		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
-		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
-		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32",
-		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8",
-		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32", "internal/runtime/sys.LeadingZeros8",
-		"internal/runtime/sys.OnesCount64", "internal/runtime/sys.OnesCount32", "internal/runtime/sys.OnesCount8",
-		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32",
-		"runtime.gcTrailingZeros64", "runtime.memclrNoHeapPointers", "runtime.memmove":
-		return true
-
-	// Baseline FP rounding (ARM64 FRINT*, Wasm f64.{floor,ceil,trunc}).
-	case "math.Floor", "math.Ceil", "math.Trunc":
-		return spec == nil || HasBaselineRoundFP(spec)
-
-	// ARM64-baseline rounding and fused multiply-add (FRINTA/FRINTN/FMADD).
-	case "math.Round", "math.RoundToEven", "math.FMA":
-		return spec == nil || IsARM64(spec)
-
-	// Non-Wasm hardware atomic and pause intrinsics for pure-Go M:N runtime.
-	case "runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicLoadRelaxed32",
-		"runtime.rtAtomicStore32", "runtime.rtAtomicStoreSeq32", "runtime.rtAtomicStoreRelaxed32",
-		"runtime.rtAtomicCas32", "runtime.rtAtomicXadd32", "runtime.rtAtomicXchg32",
-		"runtime.rtAtomicLoad64", "runtime.rtAtomicLoadRelaxed64",
-		"runtime.rtAtomicStore64", "runtime.rtAtomicStoreRelaxed64",
-		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
-		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
-		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr",
-		"runtime.rtAtomicFence", "runtime.rtProcPause", "runtime.rtFrameAddress":
-		return spec == nil || !IsWasm(spec)
-
-	// Zero-libc Linux 64-bit clone syscall trampoline.
-	case "runtime.linuxCloneThread":
-		return spec != nil && spec.GOOS == "linux" && (spec.GOARCH == "amd64" || spec.GOARCH == "arm64")
-	}
-	return false
+// IsDirectPanicSym reports whether sym directly initiates a Go panic, Goexit,
+// or DWARF unwind.
+func IsDirectPanicSym(sym string) bool {
+	return HasAttr(sym, AttrDirectPanic)
 }
 
 // IsNonSuspendingRuntimeIndirect identifies runtime-internal functions whose
@@ -105,68 +301,16 @@ func IsNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
 	if pkgPath == "internal/runtime/maps" {
 		return true
 	}
-	switch sym {
-	case "runtime.gcCollect",
-		"runtime.gcCollectImpl",
-		"runtime.ifaceEq",
-		"runtime.rtTypeHash",
-		"runtime.ifaceHashValue",
-		"runtime.fsKeyEqual",
-		"runtime.godebugNotify",
-		"runtime.rtReadGodebugMetric",
-		"runtime.rtCallRawFn0",
-		"runtime.rtCallRawFn1",
-		"runtime.rtCallFuncVal0",
-		"runtime.rtCallResume",
-		"runtime.rtCallCoroFn",
-		"runtime.rtCallTimerFunc",
-		"runtime.rtTimersPoll",
-		"runtime.darwinRawCall9",
-		"runtime.mapaccess1",
-		"runtime.mapaccess2",
-		"runtime.mapassign",
-		"runtime.mapdelete",
-		"runtime.mapclear",
-		"runtime.mapaccess1_faststr",
-		"runtime.mapaccess2_faststr",
-		"runtime.mapassign_faststr",
-		"runtime.mapdelete_faststr",
-		"runtime.mapaccess1_fast64",
-		"runtime.mapaccess2_fast64",
-		"runtime.mapassign_fast64",
-		"runtime.mapdelete_fast64",
-		"runtime.mapaccess1_fast32",
-		"runtime.mapaccess2_fast32",
-		"runtime.mapassign_fast32",
-		"runtime.mapdelete_fast32",
-		"crypto/x509/internal/macos.syscall":
-		return true
-	}
-	return false
+	return HasAttr(sym, AttrNonSuspendingIndirect)
 }
 
 // IsNoAllocMapsLookupSym identifies read-only SwissMap fast lookup helpers
 // that skip GC shadow-stack setup when proven allocation-free.
 func IsNoAllocMapsLookupSym(sym string) bool {
-	switch sym {
-	case "runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-		"(*internal/runtime/maps.Map).getWithoutKeySmallFastStr",
-		"internal/runtime/maps.longStringQuickEqualityTest":
-		return true
-	}
-	return false
+	return HasAttr(sym, AttrNoAllocMapsLookup)
 }
 
 // IsAllocRuntimeSym reports whether sym is a runtime heap allocation entrypoint.
 func IsAllocRuntimeSym(sym string) bool {
-	switch sym {
-	case "runtime.gcAlloc", "runtime.gcAllocNoScan",
-		"runtime.growslice", "runtime.growsliceNoScan",
-		"runtime.makemap", "runtime.makeClosure",
-		"internal/runtime/maps.newobject", "internal/runtime/maps.newarray":
-		return true
-	}
-	return false
+	return HasAttr(sym, AttrAlloc)
 }

@@ -11,19 +11,6 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// IsWasm reports whether spec targets WebAssembly (wasip1, js, or wasm32/64).
-func IsWasm(spec *target.Spec) bool {
-	return rtcontract.IsWasm(spec)
-}
-
-// IsFreestandingOrWasm reports whether spec is a freestanding/bare-metal or Wasm target.
-func IsFreestandingOrWasm(spec *target.Spec) bool {
-	if IsWasm(spec) {
-		return true
-	}
-	return spec != nil && (spec.IsBareMetal() || spec.GOOS == "none" || spec.GOOS == "baremetal")
-}
-
 // IsARM64 reports whether spec targets 64-bit ARM.
 func IsARM64(spec *target.Spec) bool {
 	return rtcontract.IsARM64(spec)
