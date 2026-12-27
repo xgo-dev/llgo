@@ -2,8 +2,8 @@
 
 > **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
 > **Depends On**: [02-ir-ssa-opt-lowering.md](./02-ir-ssa-opt-lowering.md), [05-runtime-sys-eh-cfence.md](./05-runtime-sys-eh-cfence.md)  
-> **Pipeline Stage**: Stage 7  
-> **Packages**: `internal/backend/llvm`, `internal/plan9asm`, `internal/linker`, `target/` + `targets/`
+> **Pipeline Layer**: Backend, Assembly, Linking, Packaging & Debugging  
+> **Packages**: `internal/backend/llvm`, `internal/llvmfmv`, `internal/objpcln`, `internal/plan9asm`, `internal/linker`, `internal/sizereport`, `internal/dwarfcompress`, `internal/crosscompile`, `internal/debugabi`, `internal/debuggers/*`, `internal/wasm*`, `internal/browser*`, `internal/gohex`, `internal/firmware`, `internal/flash`, `internal/monitor`, `target/` + `targets/`
 
 ---
 
@@ -19,20 +19,12 @@ The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu 
 
 ---
 
-## 2. Dual LLVM Backend Adapters (Side-by-Side Evaluation)
+## 2. Pure-Go Textual LLVM IR Backend & Future Adapter Options
 
-Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the LLVM backend is purely mechanical translation + LLVM PassManager invocation (including dynamic `lir.OpLLVMIntrinsic` resolution via `llvm::Intrinsic::lookupIntrinsicID` and IIT `immarg` validation, plus OS `TLSModel` emission for `//llgointernal:tls`). We retain **two interchangeable implementations** behind `backend.Backend` so Phase 2 can select the default using measured data rather than assumptions:
+Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the LLVM backend is purely mechanical translation + LLVM optimization/object emission (including dynamic `lir.OpLLVMIntrinsic` resolution, `simd/archsimd` vectors, pure-Go LIR FMV via [internal/llvmfmv/fmv.go](../../internal/llvmfmv/fmv.go), and OS `TLSModel` emission for `//llgointernal:tls`).
 
-| Dimension | Adapter A: Pure-Go LLVM Bindings (`xgo-dev/llvm` / C-API) | Adapter B: Thin C++ Shim (~3k LOC + Binary Wire) |
-|---|---|---|
-| **In-Repo C++** | **0 LOC** (pure Go calling LLVM C-API) | **~2.5k–3.5k LOC** (strictly forbidden from hosting any Go semantic or GC passes!) |
-| **CGo Call Granularity** | One CGo call per LLVM IR instruction/value | **1 CGo call per CGU** (serializes `lir.CGU` into a compact zero-copy binary wire buffer) |
-| **LLVM Feature Reach** | Constrained by what LLVM C-API exposes (DWARF `InlTree`, in-process `llvm::lto::LTO`, Guarded WPD pass, fine-grained PassManager tuning may need small upstream C-API additions) | Direct access to LLVM 22/23 C++ PassManager, `llvm::lto::LTO` + `localCache`, full DWARF metadata (`DW_OP_plus_uconst`, `InlTree`), Guarded WPD |
-| **Evaluation Criteria** | Cold/warm compile speed on `net/http` & large repos, peak compiler RSS, generated code quality, ThinLTO latency, maintenance cost across LLVM major upgrades | Same benchmark matrix |
-
----
-
-Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint()`. These join the codegen configuration, CGU content, and package slice digest in the L3 key. The backend fingerprint covers its wire format, emitter build and ABI revisions. Toolchain, target and output options remain explicit configuration inputs. Phase 1–3 cover LLVM code generation. The LIR interface also permits a later backend to emit compatible objects with distinct cache identities.
+- **Active Shipped Backend (`internal/backend/llvm`, `backendID = "llvm-ir"`, 0 LOC C++, 0 CGo)**: Emits portable textual LLVM IR (`.ll`) directly from frozen `*lir.CGU` ([backend.go](../../internal/backend/llvm/backend.go), `emit*.go`, `internal/backend/llvm/cabi`), compiling to `.o`/`.bc` via `clang` (`clang -cc1` fast path when available) while `EmitIR` succeeds with zero external binaries.
+- **Planned Optional In-Process Adapters (Deferred Evaluation)**: The verified `backend.Backend` boundary (`Backend.ID()` + `Backend.Fingerprint()` in L3 keys) keeps room to benchmark an optional in-process Go C-API or thin C++ shim (`~2.5k–3.5k LOC` binary-wire emitter + `llvm::lto::LTO`) against the shipped pure-Go textual IR emitter without changing any upstream compiler package.
 
 ### 2.1 Calling-Convention & `ptr swiftself %tls` Register Pinning *(Implemented)*
 
@@ -43,7 +35,9 @@ Stage 6.4e ([swiftself_tls.go](../../internal/lower/swiftself_tls.go)), LIR (`Pa
 
 ## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
 
-- Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) via pure-Go `github.com/xgo-dev/p9ir` (zero LLVM C++/CGo bindings, full `amd64`/`386`/`arm64`/`arm`/`wasm` ISA coverage including hardware crypto/SIMD/SVE/AVX-512/x87/LL-SC intrinsics) into per-file portable LLVM IR text (`.ll`), compiled directly by Stage 7 `backend.IRCompiler` (`internal/backend/llvm.Backend.CompileIR`).
+- Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) via pure-Go `github.com/xgo-dev/p9ir` (zero LLVM C++/CGo bindings, full `amd64`/`386`/`arm64`/`arm`/`wasm` ISA coverage including hardware crypto/SIMD/SVE/AVX-512/x87/LL-SC intrinsics) into per-file portable LLVM IR text (`.ll`), compiled directly by `backend.IRCompiler` (`internal/backend/llvm.Backend.CompileIR`).
+- **ARM64 SHA256 `VMOV` State-Copy Preservation (`#3558`, [arm64_sha256.go](../../internal/plan9asm/arm64_sha256.go))**: Preserves Plan 9 vector backup copies (`VMOV V2.B16, V8.B16` feeding `@llvm.aarch64.crypto.sha256h2`) via a pure `readnone` register copy so LLVM's `mem2reg` + `TwoAddressInstructionPass` never inserts critical-path `mov.16b` stalls before `@llvm.aarch64.crypto.sha256h`.
+- **AMD64 `VPERM2F128`/`VPERM2I128` Lane-Pair Fix (`#3562`, [amd64_vperm2.go](../../internal/plan9asm/amd64_vperm2.go))**: Rewrites `shufflevector <4 x i64>` lane-selection masks inside `VPERM2F128`/`VPERM2I128` blocks to select consecutive 64-bit lane pairs (`<2*lo, 2*lo+1, 2*hi, 2*hi+1>`) cleanly.
 - Guarantees hardware-accelerated cryptography (`AES-GCM`, `SHA256`, `CRC32`) out of the box with zero GOROOT patches and full IEEE-754-2019 NaN-propagating `FMAX`/`FMIN` compliance.
 
 ---
@@ -68,10 +62,10 @@ Stage 6.4e ([swiftself_tls.go](../../internal/lower/swiftself_tls.go)), LIR (`Pa
 ### 4.3 Build Modes, Sanitizers, Coverage & PGO
 - **Build Modes & Host-Owned Library Startup (`internal/dag/entry_c_init.go`)**: `-buildmode=exe` (default), `-buildmode=c-archive`, `-buildmode=c-shared`, and Go `plugin` shared objects. Host-owned and library builds (`c-archive`, `c-shared`, `plugin`, or `CRTHostOwned`) never emit C `main`; instead they synthesize `llgo.entry.cinit` exporting an idempotent, reentrancy-safe `llgo_rt_ensure_init()` (atomic state `0->1->2` with TLS reentrancy guard and target CPU spin-pause hint) registered in `@llvm.global_ctors` on Unix, Wasm, and Windows `c-archive` (omitted on Windows `c-shared`/`plugin` DLLs to avoid `DllMain` OS loader-lock hazards, where host consumers call `llgo_rt_ensure_init()` explicitly before invoking exported Go functions), with automatic ELF `-fPIC` codegen.
 - **Sanitizers**: `-race` (per-function LLVM ThreadSanitizer `sanitize_thread`, atomic runtime/stdlib lowering including provenance-gated monotonic loads for stdlib `internal/sync.Mutex` spin-reads, and `llgo_sanitizer` Linux `pthread_create` worker registration; LLGo does not set Go's `race` build tag) and `-asan` (LLVM AddressSanitizer), mutually exclusive and seamlessly pairable with `-coro=pthread` or `-coro=stackless`.
-- **Coverage & Dual Orthogonal PGO (Preserving Existing CLI Contract)**:
-  - `-cover` (`-covermode=set|count|atomic`, `-coverpkg`, `GOCOVERDIR`) and `-trimpath`;
-  - **Go pprof PGO (`-pgo=auto|off|<cpu.pprof>`, honoring `default.pgo`)**: Feeds Stage 4 Go profile-guided inlining (`build.Config.PGOProfile` → `internal/inline`), matching Go's standard `-pgo` semantics;
-  - **LLVM IR PGO (`-llvmpgo=off|generate|<indexed.profdata>`)**: Feeds Stage 7 LLVM backend IR instrumentation and indexed profile consumption (`build.Config.LLVMPGO` → `backend.Options.LLVMPGO`). Both `-pgo` and `-llvmpgo` are orthogonal and may be enabled simultaneously.
+- **Pure-Go LIR Function Multi-Versioning (`#3549`, [internal/llvmfmv/fmv.go](../../internal/llvmfmv/fmv.go))**: Detects runtime CPU feature guards (`simd/archsimd.X86.*` and `ARM64.*`), clones feature-specialized `noinline` variants tagged with LLVM `target-features` (`+avx2`, `+avx512*`, `+vpclmulqdq`, `+vbmi2`, `+pmull`, etc.), outlines isolated feature-requiring intrinsics, and synthesizes baseline-safe dispatchers directly on frozen `*lir.CGU` before LLVM IR emission with zero LLVM CGo deps.
+- **Coverage & Dual Orthogonal PGO (Current Status)**:
+  - **Implemented**: `-trimpath`, `-llvmpgo=off|generate|<indexed.profdata>` (LLVM IR PGO instrumentation & indexed profile consumption), `-lto=thin|full`, `-race`, `-asan`, and `-buildmode=exe|c-archive|c-shared|plugin`;
+  - **Planned Follow-Ups**: `-cover` (`-covermode=set|count|atomic`, `-coverpkg`, `GOCOVERDIR`) and `-pgo=auto|off|<cpu.pprof>` (Go CPU pprof profile-guided inlining; currently explicitly rejected by `cmd/llgo` validation until wired). Both `-pgo` and `-llvmpgo` are designed to remain orthogonal.
 
 ---
 
@@ -85,26 +79,26 @@ Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify complet
 2. **`gojs` (`js/wasm`, profile `j32` + provider `gojs`, Zero-`emcc` / Zero-Binaryen)**: Lightweight standalone JS glue runtime (~11.8 KB vs. >1.8 MB in Stock Go) with a zero-dependency Node.js/browser host runner that refreshes `exports.memory.buffer` views automatically across `memory.grow`.
 3. **`emscripten` (profile `j32` + provider `emscripten`)**: Full Emscripten browser/C-interop integration.
 4. **`emscripten-memory64` (profile `j64` + provider `emscripten`)**: 64-bit WebAssembly `memory64` profile.
-- **Pure-Go `wasmpack` Post-Processing & Debugging Controls**:
-  - `-pclntab=embedded|external|none`, `-pclntab-load=lazy|required|background|none`, `-wasm-strip=none|debug|all`, `-debug-artifact=embedded|external|host|none`;
-  - Pure-Go Wasm custom-section manipulation (`build_id`, `external_debug_info` verification, `sourceMappingURL`, external DWARF sidecar + **SourceMap v3** generation compatible with Chrome DevTools and `wasmtime`).
+- **Pure-Go Wasm Packaging, Workers & Debugging Core (`#3538`, `#3547`)**:
+  - `-pclntab=embedded|external|none`, `-pclntab-load=lazy` (extended policies `required`/`background`/`none` planned);
+  - Pure-Go [internal/wasmworkers](../../internal/wasmworkers/artifacts.go) (`#3538`: worker preloads, browser virtual FS snapshots, custom-section stripping) and [internal/wasmdebug](../../internal/wasmdebug/wasmdebug.go) / [internal/browserdebug](../../internal/browserdebug/builder.go) / [internal/wasmdecoder](../../internal/wasmdecoder/assets.go) / [internal/wasidebug](../../internal/wasidebug/wasidebug.go) / [internal/browser](../../internal/browser/browser.go) (`#3547`: DWARF/runtime layout v3 inspection, WASI `wasmtime` adapter, local browser debug server) are **landed and tested as pure-Go core packages**; wiring them into `cmd/llgo` flags/subcommands remains a CLI integration follow-up.
 
-### 5.2 Embedded Microcontrollers (`target/presets.go`, `targets/*.json`, Pure-Go Firmware & Flash)
+### 5.2 Embedded Microcontrollers (`target/presets.go`, `targets/*.json`, Pure-Go Firmware, Flash & Monitor)
 Defaults to single-goroutine `-scheduler=none` (`sched_baremetal.go`) and monotonic bump `-gc=none` (`alloc_bump.go` bounded by `extern_weak` `__heap_start..__heap_end` with 4 KiB static SRAM fallback), with opt-in `-scheduler=cooperative` (`stackless`) and `-gc=compact`/`tiny`:
-- **Built-in Bare-Metal Presets & Layer-1 Native Targets**: ARM Cortex-M (`cortex-m0`/`thumbv6m-none-eabi`, `cortex-m3`/`thumbv7m-none-eabi`, `cortex-m4`/`thumbv7em-none-eabi`, `cortex-m4f`/`thumbv7em-none-eabihf`), RISC-V (`riscv32-none`, `esp32c3-none`, `riscv64-none`), and AArch64 (`aarch64-none-elf`), plus `-mcpu`/`-mattr`/`-T <script.ld>` CLI overrides compiled via upstream LLVM (`-ffunction-sections -fdata-sections`) and linked with `ld.lld --gc-sections`.
+- **Built-in Bare-Metal Presets & Native Bare-Metal Targets**: ARM Cortex-M (`cortex-m0`/`thumbv6m-none-eabi`, `cortex-m3`/`thumbv7m-none-eabi`, `cortex-m4`/`thumbv7em-none-eabi`, `cortex-m4f`/`thumbv7em-none-eabihf`), RISC-V (`riscv32-none`, `esp32c3-none`, `riscv64-none`), and AArch64 (`aarch64-none-elf`), plus `-mcpu`/`-mattr`/`-T <script.ld>` CLI overrides compiled via upstream LLVM (`-ffunction-sections -fdata-sections`) and linked with `ld.lld --gc-sections`.
 - **Embedded MMIO, Sibling Native Startup & Board Hooks**: Supports `runtime/volatile.Register*.{Load,Store}` (plus `.{Get,Set}` aliases), sibling `.c`/`.S` startup/ISR/section code, static flash relocation tables, and runtime `//llgointernal:weak` board hooks (`llgo_baremetal_write`, `llgo_baremetal_abort`, `llgo_baremetal_nanotime`, `llgo_baremetal_sleep_ns`, plus weak `memcpy`/`memmove`/`memset`/`__aeabi_*`).
-- **Layer-2 Xtensa IR Handoff**: ESP32 / ESP32-S3 (`xtensa-esp32-elf`) emit clean LLVM IR handed off to `esp-clang` (`LLGO_ESP_CLANG`).
-- **Board Configuration Compatibility**: Full compatibility with `xgo-dev/llgo/targets/*.json` and TinyGo multi-inheritance (`inherits`) board JSON specs (`{root}` token expansion, `extra-files` such as RP2040 boot stage2 `.S`, `rp2040-boot-patch`, `default-stack-size`, `emulator`).
-- **Pure-Go Firmware Packaging**: Built-in emitters for `-obin` (raw `.bin`), `-ohex` (Intel `.hex`), `-ouf2` (`.uf2` with family ID), `-oimg` (4 MiB ESP32 `0xE9` + SHA-256 bootable flash image), and `-ozip` (Nordic DFU `.zip` with legacy init packet + CRC16-CCITT).
-- **Pure-Go Board Flashing, Emulation & Live Serial Symbolization**:
-  - `llgo flash`: supports `command` (template `{bin}`, `{hex}`, `{uf2}`, `{elf}`, `{zip}`, `{port}`, `{root}`), `openocd` (SWD/JTAG), `msd` (USB Mass Storage bootloader auto-copy), and `bmp` (Black Magic Probe via GDB), plus **1200-bps serial bootloader touch reset (`flash-1200-bps-reset`)**;
-  - `-emulator`: runs embedded ELF directly inside the target's configured QEMU emulator;
-  - `llgo monitor`: attaches to serial port (`-port`, `-baudrate`) and **symbolizes device panic addresses live** against the ELF/DWARF image.
+- **Xtensa IR Handoff & Cross-Compile Toolchain Manager (`#3541`)**: Pure-Go [internal/crosscompile](../../internal/crosscompile/crosscompile.go) (with `compile`, `compile/libc`, `compile/rtlib`) implements automated SDK/sysroot caching (macOS SDK, Linux sysroot, Windows toolchain, `picolibc`, `newlib-esp32`, `compiler-rt`, ESP bundle & QEMU pins); full driver/CLI integration and end-to-end Xtensa (`esp-clang`) CI gates remain follow-ups.
+- **Board Configuration Compatibility**: Full compatibility with `xgo-dev/llgo/targets/*.json` (213 presets) and TinyGo multi-inheritance (`inherits`) board JSON specs (`{root}` token expansion, `extra-files` such as RP2040 boot2 `.S`, `rp2040-boot-patch`, `default-stack-size`, `emulator`).
+- **Pure-Go Firmware, Flashing & Serial Monitor Core Packages (`#3538`, `#3546` — Core Landed, CLI Wiring Follow-Up)**:
+  - [internal/gohex](../../internal/gohex/gohex.go) + [internal/firmware](../../internal/firmware/firmware.go): pure-Go emitters for raw `.bin`, Intel `.hex`, `.uf2` (with family ID), RP2040 boot2 checksum patching, 4 MiB ESP32 `0xE9` + SHA-256 bootable flash `.img`, and Nordic DFU `.zip` (init packet + CRC16-CCITT);
+  - [internal/flash](../../internal/flash/flash.go): pure-Go board flashing supporting `command` templates, `openocd` (SWD/JTAG), `msd` (USB Mass Storage auto-copy), `bmp` (Black Magic Probe via GDB), and 1200-bps serial bootloader touch reset;
+  - [internal/monitor](../../internal/monitor/monitor.go): pure-Go serial monitor (Darwin/Linux/Windows TTY) with live `.llgo_pcln` / ELF panic address symbolization.
 
 ---
 
-## 6. Unified Debugging & Binary Inspection Ecosystem
-- **Full DWARF v5 (`internal/dwarfgen`)**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer), attached strictly on Layer-2 `lir` via [internal/dwarfgen/dwarfgen.go](../../internal/dwarfgen/dwarfgen.go).
-- **External `.pcln` & Stripped Binaries**: Optional detached `.pcln` symbol files for minimal production binaries with post-mortem symbolization (`llgo tool symbolize`).
-- **Unified `llgo debug` Command (4 Debug Backends)**:
-  - Builds with DWARF and auto-dispatches across **Native** (`lldb` 18+ / Apple LLDB or GNU `gdb` 12+ with embedded Python `llgo_debug_plugin.py` providing `goroutines`, `go-bt`, and Go `string`/`slice`/`map`/`iface` pretty-printers), **Embedded** (OpenOCD + GDB remote), **WASI** (`wasmtime` DWARF), and **Browser** (built-in local HTTP server + SourceMap v3 / external DWARF DevTools session), alongside direct `llgo gdb` and `llgo lldb` subcommands.
+## 6. Unified Debugging, Binary Size & Inspection Ecosystem
+- **Full DWARF v5 (`internal/lower/dwarfgen`) & Pure-Go DWARF Compression / Size Report (`#3540`)**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer), attached strictly on Layer-2 `lir` via [internal/lower/dwarfgen/dwarfgen.go](../../internal/lower/dwarfgen/dwarfgen.go). Pure-Go [internal/dwarfcompress](../../internal/dwarfcompress/compress.go) (ELF/Mach-O/PE DWARF compression) and [internal/sizereport](../../internal/sizereport/size_report.go) (ELF/Mach-O/PE/Wasm size breakdown) are landed as core packages awaiting CLI wiring.
+- **Compact `.llgo_pcln` v2 & Post-Mortem Symbolization (`#3542`, `#3553`)**: Deduplicated embedded `.llgo_pcln` v2 ([internal/objpcln/compact_encode.go](../../internal/objpcln/compact_encode.go)), optional external `.pcln` files (`-pclntab=external`), and wired `llgo tool symbolize` ([cmd/llgo/tool_symbolize.go](../../cmd/llgo/tool_symbolize.go)).
+- **Debugger ABI v3 & Pure-Go Native/Wasm Debuggers (`#3544`, `#3547`, `#3548` — Core Landed, CLI Wiring Follow-Up)**:
+  - [internal/debugabi](../../internal/debugabi/schema.go) defines schema v1 and **runtime layout v3** (Go 1.24+ SwissMap `internal/runtime/maps.Map`, `runtime.rtChan`, `232 B` 64-bit / `164 B` 32-bit stackless `runtime.g` updated in `#3548` for `g.timer`, and `runtime.rtAllGPtr`/`runtime.rtAllGLen`);
+  - [internal/debuggers/gdb](../../internal/debuggers/gdb/gdb.go), [internal/debuggers/lldb](../../internal/debuggers/lldb/lldb.go) (embedded Python plugins providing `goroutines`, `go-bt`, and Go pretty-printers), and [internal/debuggers/session](../../internal/debuggers/session/session.go) (native + remote debug session controller) alongside `internal/wasmdebug` / `internal/browserdebug` / `internal/wasidebug` / `internal/browser` are implemented and unit-tested; wiring the top-level `llgo debug` / `llgo gdb` / `llgo lldb` CLI subcommands remains a follow-up.
