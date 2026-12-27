@@ -78,6 +78,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/test2json":         {stdlibOnly: true},
 	"internal/gohex":             {stdlibOnly: true},
 	"internal/firmware":          {allowedModuleImports: []string{"target", "toolchain", "internal/gohex"}},
+	"internal/flash":             {allowedModuleImports: []string{"target", "toolchain", "internal/firmware"}},
+	"internal/monitor":           {allowedModuleImports: []string{"target", "internal/flash", "internal/objpcln"}},
 	"internal/wasmworkers":       {allowedModuleImports: []string{"target"}},
 	"internal/rtcontract":        {allowedModuleImports: []string{"target"}},
 	"internal/specialize":        {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
