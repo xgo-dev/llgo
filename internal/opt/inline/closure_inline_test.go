@@ -153,3 +153,71 @@ func TestInlineLocalClosureKeepsEscapingMakeClosure(t *testing.T) {
 		t.Fatalf("escaping OpMakeClosure MUST be preserved, got %d:\n%s", got, fn.String())
 	}
 }
+
+// TestBottomUpOrderIgnoresNonCalledFuncAddr ensures taking OpFuncAddr of a
+// caller inside a callee (e.g. registering a callback) does not introduce a
+// spurious cycle in bottomUpFuncOrder that breaks bottom-up transitive
+// inlining (regression for runtime.gcCollect -> rtCurrentM -> tlsPtr).
+func TestBottomUpOrderIgnoresNonCalledFuncAddr(t *testing.T) {
+	pkg := goir.NewPackage("example.com/fnaddrorder", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	sinkSig := pkg.AddFuncType([]goir.TypeID{sig}, nil, directive.CallConvGo, false)
+
+	// External sink that receives a function pointer.
+	sfb := pkg.NewFuncBuilder("example.com/ext.Register", sinkSig)
+	pkg.AddFunc(sfb)
+	symRegister := pkg.AddSymbol("example.com/ext.Register")
+
+	// Define Mid (0) -> Leaf (1) -> Caller (2) where Leaf takes OpFuncAddr(Caller).
+	// If bottomUpFuncOrder wrongly adds an edge for non-called OpFuncAddr, DFS
+	// from Mid visits Leaf -> Caller -> (cycle to Mid), placing Caller BEFORE Mid
+	// in postorder so Caller inlines Mid before Mid inlines Leaf, leaving a live
+	// call to Leaf inside Caller.
+	symCaller := pkg.AddSymbol("example.com/fnaddrorder.Caller")
+	symMid := pkg.AddSymbol("example.com/fnaddrorder.Mid")
+	symLeaf := pkg.AddSymbol("example.com/fnaddrorder.Leaf")
+
+	midFB := pkg.NewFuncBuilder("example.com/fnaddrorder.Mid", sig)
+	mb0 := midFB.NewBlock()
+	mRes, _ := mb0.AddMemOp(goir.OpCall, midFB.InitMem(), 0, symLeaf, 0, []goir.TypeID{i64}, midFB.Param(0))
+	mb0.Set(goir.Ret(mRes[0].ID()))
+	pkg.AddFunc(midFB)
+
+	// Leaf takes OpFuncAddr(Caller) and passes it to ext.Register (never called
+	// directly), then returns x + 1.
+	leafFB := pkg.NewFuncBuilder("example.com/fnaddrorder.Leaf", sig)
+	lb0 := leafFB.NewBlock()
+	fa := lb0.AddOp(goir.OpFuncAddr, sig, ssa.NoValue, 0, symCaller, 0)
+	_, _ = lb0.AddMemOp(goir.OpCall, leafFB.InitMem(), 0, symRegister, 0, nil, fa.ID())
+	one := lb0.AddConstInt(i64, 1)
+	inc := lb0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, leafFB.Param(0), one.ID())
+	lb0.Set(goir.Ret(inc.ID()))
+	pkg.AddFunc(leafFB)
+
+	callerFB := pkg.NewFuncBuilder("example.com/fnaddrorder.Caller", sig)
+	cb0 := callerFB.NewBlock()
+	cRes, _ := cb0.AddMemOp(goir.OpCall, callerFB.InitMem(), 0, symMid, 0, []goir.TypeID{i64}, callerFB.Param(0))
+	cb0.Set(goir.Ret(cRes[0].ID()))
+	pkg.AddFunc(callerFB)
+
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("initial Verify failed: %v", err)
+	}
+	if err := inline.Run(pkg, nil, inline.Options{}); err != nil {
+		t.Fatalf("inline.Run failed: %v", err)
+	}
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("post-inline Verify failed: %v", err)
+	}
+	fn := pkg.Func("example.com/fnaddrorder.Caller")
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpCall && (v.SymName() == "example.com/fnaddrorder.Leaf" || v.SymName() == "example.com/fnaddrorder.Mid") {
+				t.Fatalf("Caller still has un-inlined call to %s:\n%s", v.SymName(), fn.String())
+			}
+		}
+	}
+}

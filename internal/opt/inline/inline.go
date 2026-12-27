@@ -265,10 +265,12 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 							adj[i] = append(adj[i], targetIdx)
 						}
 					}
-				case goir.OpMakeClosure, goir.OpFuncAddr:
-					if targetIdx, ok := idxBySym[v.SymName()]; ok && targetIdx != i && !seen[targetIdx] {
-						seen[targetIdx] = true
-						adj[i] = append(adj[i], targetIdx)
+				case goir.OpCallIndirect:
+					if sym, _, ok := resolveIndirectClosureCall(f, v); ok {
+						if targetIdx, ok := idxBySym[sym]; ok && targetIdx != i && !seen[targetIdx] {
+							seen[targetIdx] = true
+							adj[i] = append(adj[i], targetIdx)
+						}
 					}
 				}
 			}
