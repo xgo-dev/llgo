@@ -49,3 +49,27 @@ func TestPromotedForeignUnexportedMethod(t *testing.T) {
 		t.Fatalf("Inspect = (%q, %d), want (\"ok\", 77)", name, code)
 	}
 }
+
+// TestLargeMapMissingKeyZeroVal verifies that missing-key lookups on maps with
+// large value types (up to abi.ZeroValSize = 1024 bytes) read strictly zeroed
+// bytes from runtime.zeroVal without overflowing into adjacent globals.
+func TestLargeMapMissingKeyZeroVal(t *testing.T) {
+	mi := make(map[string][10]any)
+	a, b := mi["x"], mi["y"]
+	if a != b {
+		t.Fatalf("missing-key [10]any equality returned false")
+	}
+	for i, v := range a {
+		if v != nil {
+			t.Fatalf("missing-key [10]any[%d] = %#v, want nil", i, v)
+		}
+	}
+
+	mb := make(map[string][1024]byte)
+	z := mb["missing"]
+	for i, v := range z {
+		if v != 0 {
+			t.Fatalf("missing-key [1024]byte[%d] = %d, want 0", i, v)
+		}
+	}
+}
