@@ -73,7 +73,7 @@ func rtTimerNotifySched() {
 	if rtIdleWorkerCount() > 0 {
 		rtWakeP()
 	}
-	rtWakeExtTimerWaiter()
+	rtWakeExtPoller()
 	rtWakeMainM()
 }
 
@@ -238,9 +238,11 @@ func rtTimersPoll(now int64) int {
 					}
 					switch item.pollMode {
 					case rtTimerPollRead:
-						rtPollReadDeadline(item.rawArg)
+						rtPollReadDeadline(item.rawArg, item.pollSeq)
 					case rtTimerPollWrite:
-						rtPollWriteDeadline(item.rawArg)
+						rtPollWriteDeadline(item.rawArg, item.pollSeq)
+					case rtTimerPollBoth:
+						rtPollDeadline(item.rawArg, item.pollSeq)
 					}
 					if item.f != nil {
 						if item.ch != nil {

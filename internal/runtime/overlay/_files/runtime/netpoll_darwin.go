@@ -22,6 +22,7 @@ const (
 	darwinNoteTrigger uint32 = 0x01000000
 	darwinFSetFD      int32  = 2
 	darwinFDCloexec   int32  = 1
+	darwinEINTR       int32  = 4
 )
 
 // darwinKeventT matches Darwin struct kevent on both arm64 and amd64 (32 bytes).
@@ -35,11 +36,12 @@ type darwinKeventT struct {
 }
 
 var (
-	darwinKQ          int32 = -1
-	darwinPollEvents  [64]darwinKeventT
-	darwinBootEv      [2]darwinKeventT
-	darwinBootOut     [2]darwinKeventT
-	darwinScratchPoll darwinTimespec
+	darwinKQ             int32 = -1
+	darwinNetpollWakeSig uint32
+	darwinPollEvents     [64]darwinKeventT
+	darwinBootEv         [2]darwinKeventT
+	darwinBootOut        [2]darwinKeventT
+	darwinScratchPoll    darwinTimespec
 )
 
 //go:nosplit
@@ -148,18 +150,33 @@ func netpollArm(pd *pollDesc, mode int) {
 }
 
 //go:nosplit
+func darwinTriggerWakeup(kq int32) {
+	var ev darwinKeventT
+	ev.ident = 0
+	ev.filter = darwinEvfiltUser
+	ev.fflags = darwinNoteTrigger
+	for {
+		n := darwinKevent(kq, unsafe.Pointer(&ev), 1, nil, 0, nil)
+		if n >= 0 {
+			return
+		}
+		if p := darwinErrnoPtr(); p != nil && *p == darwinEINTR {
+			continue
+		}
+		return
+	}
+}
+
+//go:nosplit
 func netpollBreak() {
 	kq := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&darwinKQ))))
 	if kq < 0 {
 		return
 	}
-	ev, _ := darwinEvScratch()
-	ev[0] = darwinKeventT{
-		ident:  0,
-		filter: darwinEvfiltUser,
-		fflags: darwinNoteTrigger,
+	if !rtAtomicCas32(&darwinNetpollWakeSig, 0, 1) {
+		return
 	}
-	darwinKevent(kq, unsafe.Pointer(&ev[0]), 1, nil, 0, nil)
+	darwinTriggerWakeup(kq)
 }
 
 //go:nosplit
@@ -182,8 +199,14 @@ func netpollPoll(delayNs int64) int {
 		darwinScratchPoll.nsec = 0
 		tsp = &darwinScratchPoll
 	} else if delayNs > 0 {
-		darwinScratchPoll.sec = delayNs / 1_000_000_000
-		darwinScratchPoll.nsec = delayNs % 1_000_000_000
+		sec := delayNs / 1_000_000_000
+		nsec := delayNs % 1_000_000_000
+		if sec > 1_000_000 {
+			sec = 1_000_000
+			nsec = 0
+		}
+		darwinScratchPoll.sec = sec
+		darwinScratchPoll.nsec = nsec
 		tsp = &darwinScratchPoll
 	}
 
@@ -217,7 +240,17 @@ func netpollPoll(delayNs int64) int {
 	woken := 0
 	for i := int32(0); i < n; i++ {
 		ev := &darwinPollEvents[i]
-		if ev.filter == darwinEvfiltUser || ev.udata == nil {
+		if ev.filter == darwinEvfiltUser {
+			if nonBlocking {
+				// EV_CLEAR auto-cleared the user filter on a non-blocking poll;
+				// relay the wakeup so the blocking poller still observes it.
+				darwinTriggerWakeup(kq)
+			} else {
+				rtAtomicStore32(&darwinNetpollWakeSig, 0)
+			}
+			continue
+		}
+		if ev.udata == nil {
 			continue
 		}
 		pd := (*pollDesc)(ev.udata)

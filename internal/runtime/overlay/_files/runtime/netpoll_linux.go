@@ -6,7 +6,7 @@ import "unsafe"
 
 // Linux thread-safe edge-triggered epoll netpoll backend using 100% direct
 // Linux kernel syscalls (SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_pwait,
-// SYS_eventfd2, SYS_write via llgointernal.syscall; zero libc / zero C.* calls).
+// SYS_eventfd2, SYS_write, SYS_read via llgointernal.syscall; zero libc).
 
 const (
 	linuxEpollIn       uint32 = 0x00000001
@@ -20,13 +20,17 @@ const (
 	linuxEpollCtlDel          = 2
 	linuxEfdNonblock          = 0x00800
 	linuxEfdCloexec           = 0x80000
+	linuxEINTR                = uintptr(4)
+	linuxEAGAIN               = uintptr(11)
 	linuxNetpollWakeID        = uintptr(1)
 )
 
 var (
-	linuxEpfd       int32 = -1
-	linuxWakeFD     int32 = -1
-	linuxPollEvents [64]linuxEpollEvent
+	linuxEpfd           int32 = -1
+	linuxWakeFD         int32 = -1
+	linuxNetpollWakeSig uint32
+	linuxWakeVal        uint64 = 1
+	linuxPollEvents     [64]linuxEpollEvent
 )
 
 //go:nosplit
@@ -41,8 +45,11 @@ func netpollInit() {
 	epfd := int32(r)
 	wfd := rawSyscall5(sysNrEventfd2, 0, linuxEfdNonblock|linuxEfdCloexec, 0, 0, 0)
 	if !linuxSyscallErr(wfd) {
+		// Register eventfd level-triggered (matching Stock Go netpoll_epoll.go)
+		// so a non-blocking poll that skips draining never drops a wakeup meant
+		// for a blocking poller, and blocking polls drain the 8-byte counter.
 		var ev linuxEpollEvent
-		ev.events = linuxEpollIn | linuxEpollET
+		ev.events = linuxEpollIn
 		*(*uintptr)(unsafe.Pointer(&ev.data[0])) = linuxNetpollWakeID
 		rawSyscall5(sysNrEpollCtl, uintptr(epfd), linuxEpollCtlAdd, wfd, uintptr(unsafe.Pointer(&ev)), 0)
 		rtAtomicStore32((*uint32)(unsafe.Pointer(&linuxWakeFD)), uint32(wfd))
@@ -96,15 +103,30 @@ func netpollArm(pd *pollDesc, mode int) {
 	_, _ = pd, mode
 }
 
-var linuxWakeVal uint64 = 1
-
 //go:nosplit
 func netpollBreak() {
 	wfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxWakeFD))))
 	if wfd < 0 {
 		return
 	}
-	rawSyscall5(sysNrWrite, uintptr(wfd), uintptr(unsafe.Pointer(&linuxWakeVal)), 8, 0, 0)
+	if !rtAtomicCas32(&linuxNetpollWakeSig, 0, 1) {
+		return
+	}
+	for {
+		r := rawSyscall5(sysNrWrite, uintptr(wfd), uintptr(unsafe.Pointer(&linuxWakeVal)), 8, 0, 0)
+		if !linuxSyscallErr(r) {
+			return
+		}
+		errno := ^r + 1
+		if errno == linuxEINTR {
+			continue
+		}
+		if errno == linuxEAGAIN {
+			return
+		}
+		rtAtomicStore32(&linuxNetpollWakeSig, 0)
+		return
+	}
 }
 
 //go:nosplit
@@ -164,7 +186,18 @@ func netpollPoll(delayNs int64) int {
 	for i := 0; i < n; i++ {
 		ev := &linuxPollEvents[i]
 		pdPtr := *(*uintptr)(unsafe.Pointer(&ev.data[0]))
-		if pdPtr == 0 || pdPtr == linuxNetpollWakeID {
+		if pdPtr == 0 {
+			continue
+		}
+		if pdPtr == linuxNetpollWakeID {
+			if !nonBlocking {
+				wfd := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&linuxWakeFD))))
+				if wfd >= 0 {
+					var one uint64
+					rawSyscall5(linuxNrRead(), uintptr(wfd), uintptr(unsafe.Pointer(&one)), 8, 0, 0)
+				}
+				rtAtomicStore32(&linuxNetpollWakeSig, 0)
+			}
 			continue
 		}
 		pd := (*pollDesc)(unsafe.Pointer(pdPtr))

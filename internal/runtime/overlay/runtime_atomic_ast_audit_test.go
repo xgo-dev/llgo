@@ -76,12 +76,10 @@ var auditedStructFields = []structFieldRule{
 	},
 	{structName: "pState", fieldName: "directHandoffs", mode: atomicWriteOnly, unambiguousField: true},
 	{structName: "rtChan", fieldName: "closedFlag", mode: atomicReadWrite, unambiguousField: true},
-	{
-		structName:         "waitq",
-		fieldName:          "head",
-		mode:               atomicWriteOnly,
-		crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true},
-	},
+	{structName: "pollDesc", fieldName: "atomicInfo", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "pollDesc", fieldName: "rg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
+	{structName: "pollDesc", fieldName: "wg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
+	{structName: "waitq", fieldName: "head", mode: atomicWriteOnly, crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true}},
 }
 
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
@@ -91,7 +89,7 @@ var auditedGlobals = []string{
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",
-	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtNetpollOwnerG", "gcExtTimerLeaderDeadline",
+	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtTimerWaiters", "rtExtPollWaiters",
 	"rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
 }
 

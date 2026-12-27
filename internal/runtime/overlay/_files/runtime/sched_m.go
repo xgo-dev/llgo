@@ -53,7 +53,8 @@ var (
 	rtLockedWorkerMs       uint32             // Runtime-spawned worker Ms (id > 0) parked synchronously for LockOSThread
 	rtRunnableExtCallbacks uint32             // Foreign C threads (mp.id < 0) in a C-to-Go callback and not parked on a Go wait
 	rtMainLockedParkG      unsafe.Pointer     // *g currently parked synchronously on gMainM (for all-idle deadlock wakeups)
-	rtExtNetpollOwnerG     unsafe.Pointer     // *g currently owning foreign netpoll (rtNetpollOwner == 3)
+	rtExtTimerWaiters      uint32             // Foreign C threads (mp.id < 0) parked in rtLockedMParkWaitFlag
+	rtExtPollWaiters       uint32             // Foreign C threads (mp.id < 0) parked in rtLockedMParkPoll
 	rtNeedWorkerMs         uint32             // Child goroutines migrating off gMainM for LockOSThread
 	rtRunningPMask         uint64             // Authoritative atomic bitmask of currently owned Ps
 	rtActivePMask          uint64             // Bitmask of running Ps and idle Ps with local runnable work
@@ -328,25 +329,6 @@ func rtWakeP() {
 	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
 		netpollBreak()
 	}
-}
-
-//go:nosplit
-func rtWakeAllWorkers() {
-	if rtMultiM == 0 {
-		return
-	}
-	for {
-		st := rtAtomicLoad64(&rtWorkerPark)
-		w := st >> 32
-		if w == 0 {
-			break
-		}
-		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|w) {
-			break
-		}
-	}
-	rtAtomicXadd32(&rtWorkerWakeSeq, 1)
-	osFutexWake(&rtWorkerWakeSeq, 0x7fffffff)
 }
 
 //go:nosplit
@@ -674,10 +656,7 @@ func rtWorkerLoop(mp *mState) {
 				(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty())) {
 				netpollPoll(delayNs)
 			}
-			rtAtomicStore32(&rtNetpollOwner, 0)
-			if rtPollWaiterCount() > 0 {
-				rtWakeOneExtPollWaiter()
-			}
+			rtNetpollReleaseOwner(mp.p != nil || rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty())
 			gcSTWCheck()
 			if rtTimerCount() > 0 {
 				if mp.p == nil {
@@ -685,8 +664,10 @@ func rtWorkerLoop(mp *mState) {
 						rtAttachP(mp, gotP)
 					}
 				}
-				if mp.p != nil {
-					rtTimersPoll(osNanotime())
+				if mp.p != nil || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+					if rtTimersPoll(osNanotime()) > 0 {
+						cachesFlushed = false
+					}
 				}
 			}
 			dispTracked = rtPreemptEnterDispatch(mp)
@@ -704,15 +685,16 @@ func rtWorkerLoop(mp *mState) {
 		rtNotifyMainIfAllIdle()
 
 		hasIdleP := rtHasIdleP()
+		extTimers := !hasIdleP && rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0
 		var waitNs int64 = -1
-		if hasIdleP {
+		if hasIdleP || extTimers {
 			waitNs = rtDelayUntil(rtNextTimerDeadlineNs())
 		}
 		watchdog := false
 		canSleep := waitNs != 0 && (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&
 			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
-			(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() &&
-				(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0)))
+			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
+			(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork()))
 		if canSleep && hasIdleP && rtAnyPDirectHandoff() {
 			if rtAtomicCas32(&rtWatchdogArmed, 0, 1) {
 				watchdog = true
@@ -738,6 +720,12 @@ func rtWorkerLoop(mp *mState) {
 			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
 				rtTimersPoll(osNanotime())
+			} else if rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0 {
+				if rtTimersPoll(osNanotime()) > 0 {
+					cachesFlushed = false
+				} else if waitNs == 0 {
+					osYield()
+				}
 			}
 		}
 		dispTracked = rtPreemptEnterDispatch(mp)

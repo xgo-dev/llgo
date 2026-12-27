@@ -31,8 +31,8 @@ type rtTimer struct {
 	ts        *pTimers // Owning P's timer heap while timerHeaped is set.
 	wakeG     *g
 	rawArg    unsafe.Pointer
-	pollPD    unsafe.Pointer // *pollDesc for netpoll deadline timers (immutable once published).
-	pollSeq   uint64         // Monotonic rseq/wseq captured under rtPollLock (immutable once published).
+	pollPD    unsafe.Pointer // *pollDesc for embedded netpoll deadline timers (immutable).
+	pollSeq   uint64         // Monotonic rseq/wseq guarded under t.mu for embedded poll timers.
 }
 
 //go:noinline
@@ -189,54 +189,54 @@ func rtTimerNewWithChan(when, period int64, f func(any, uintptr, int64), arg any
 	return unsafe.Pointer(t)
 }
 
-// rtTimerAllocPoll allocates an unarmed netpoll deadline timer strictly outside
-// rtPollLock and pTimers.mu. rawArg points to t itself so GC keeps both t and
-// t.pollPD rooted while firing.
+// rtTimerSetPoll atomically updates an embedded pollDesc deadline timer
+// strictly outside pd.mu (preserving leaf-lock ordering). Monotonic seq
+// guards against out-of-order concurrent SetDeadline / Unblock / Close calls.
 //
 //go:nosplit
-func rtTimerAllocPoll(pollMode uint8, pd unsafe.Pointer) *rtTimer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+func rtTimerSetPoll(t *rtTimer, pollMode uint8, when int64, seq uint64) {
+	if t == nil {
+		return
+	}
+	mp := rtTimerCurM()
+	t.mu.lockWithM(mp)
+	if seq <= t.pollSeq {
+		t.mu.unlockWithM(mp)
+		return
+	}
+	t.pollSeq = seq
 	t.pollMode = pollMode
-	t.rawArg = unsafe.Pointer(t)
-	t.pollPD = pd
-	return t
-}
-
-// rtTimerArmCancelable pushes a pre-allocated poll timer onto the current P's
-// timer heap unless rtTimerCancel already marked it canceled.
-//
-//go:nosplit
-func rtTimerArmCancelable(t *rtTimer) {
-	if t == nil || t.when <= 0 {
+	if when <= 0 {
+		t.when = 0
+		t.markZombieLocked()
+		t.unlockWithM(mp)
 		return
 	}
-	mp := rtTimerCurM()
-	t.mu.lockWithM(mp)
-	canceled := t.canceled || t.when <= 0
+	t.when = when
+	oldState := t.state
+	if (oldState & timerHeaped) != 0 {
+		ts := t.ts
+		wasZombie := (oldState & timerZombie) != 0
+		st := (oldState | timerModified) &^ timerZombie
+		if st != oldState {
+			t.state = st
+			rtAtomicStoreSeq32(&t.astate, st)
+		}
+		if ts != nil {
+			w := uint64(when)
+			if minMod := rtAtomicLoadSeq64(&ts.minWhenModified); minMod == 0 || w < minMod {
+				ts.updateMinWhenModifiedSlow(w)
+			}
+			if wasZombie {
+				ts.addCounts(rtTimerCntZombieToActive)
+			}
+		}
+		t.mu.unlockWithM(mp)
+		rtTimerNotifySchedIfEarlier(when)
+		return
+	}
 	t.mu.unlockWithM(mp)
-	if canceled {
-		return
-	}
 	t.maybeAdd()
-}
-
-// rtTimerCancel permanently cancels a one-shot poll timer, marking it as a
-// zombie in O(1) without locking ts.mu and blocking any racing arm call.
-//
-//go:nosplit
-func rtTimerCancel(p unsafe.Pointer) bool {
-	if p == nil {
-		return false
-	}
-	t := (*rtTimer)(p)
-	mp := rtTimerCurM()
-	t.mu.lockWithM(mp)
-	t.canceled = true
-	was := t.when > 0
-	t.when = 0
-	t.markZombieLocked()
-	t.unlockWithM(mp)
-	return was
 }
 
 //go:noinline
