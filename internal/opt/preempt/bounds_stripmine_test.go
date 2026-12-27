@@ -193,9 +193,10 @@ func TestPreemptBoundsEdgeCases(t *testing.T) {
 	}
 }
 
-// TestPreemptStripMineVariantsAndRejections verifies strip-mining for swapped/
-// inverted headers, unsigned 32/64-bit loops, multi-block loop bodies, and clean
-// fallback to direct polling for stride!=1, early-exit, and panic-exit loops.
+// TestPreemptStripMineVariantsAndRejections verifies counted strip-mining for
+// swapped/inverted unit-stride headers, trip-counter strip-mining for
+// non-unit-stride and descending pure loops, and clean fallback to direct
+// polling for narrow <32-bit, early-exit, and panic-exit loops.
 func TestPreemptStripMineVariantsAndRejections(t *testing.T) {
 	buildLoop := func(kind goir.TypeKind, op goir.Op, swap, invert bool, step int64, earlyBreak, bodyPanic bool) *goir.Package {
 		p := goir.NewPackage("example.com/smvar", 8, 8)
@@ -273,7 +274,8 @@ func TestPreemptStripMineVariantsAndRejections(t *testing.T) {
 		{"u64_lt_swapped", goir.TypeUint64, goir.OpCmpGT, true, false, 1, false, false, 2},
 		{"i32_le_normal", goir.TypeInt32, goir.OpCmpLE, false, false, 1, false, false, 2},
 		{"i8_rejected_too_narrow", goir.TypeInt8, goir.OpCmpLT, false, false, 1, false, false, 1},
-		{"stride2_rejected", goir.TypeInt64, goir.OpCmpLT, false, false, 2, false, false, 1},
+		{"stride2_counter_stripmined", goir.TypeInt64, goir.OpCmpLT, false, false, 2, false, false, 2},
+		{"countdown_counter_stripmined", goir.TypeInt64, goir.OpCmpGT, false, false, -1, false, false, 2},
 		{"early_break_rejected", goir.TypeInt64, goir.OpCmpLT, false, false, 1, true, false, 1},
 		{"body_panic_rejected", goir.TypeInt64, goir.OpCmpLT, false, false, 1, false, true, 1},
 	}
@@ -359,5 +361,62 @@ func TestPreemptStripMineRejectsMultiEntryGotoLoop(t *testing.T) {
 	}
 	if got := len(fn.Loops()); got > 1 {
 		t.Fatalf("multi-entry goto loop must NOT be strip-mined into nested loops, got %d loops:\n%s", got, fn)
+	}
+}
+
+// TestPreemptCounterStripMineVariableStrideSieve verifies that a variable-stride
+// inner sieve loop (`for j := start; j <= limit; j += step { buf[j] = 1 }`)
+// receives trip-counter strip-mining into a 2-level loop nest with 1 outer
+// OpPreemptCheck and passes full SSA verification.
+func TestPreemptCounterStripMineVariableStrideSieve(t *testing.T) {
+	p := goir.NewPackage("example.com/sieve", 8, 8)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	u8T := p.AddBasicType(goir.TypeUint8)
+	u8PtrT := p.AddPointerType(u8T)
+	sliceT := p.AddSliceType(u8T)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sig := p.AddFuncType([]goir.TypeID{sliceT, i64T, i64T, i64T}, []goir.TypeID{i64T}, 0, false)
+
+	fb := p.NewFuncBuilder("example.com/sieve.Mark", sig)
+	b0, bHdr, bBody, bExit := fb.AddBlock(), fb.AddBlock(), fb.AddBlock(), fb.AddBlock()
+	m0 := fb.InitMem()
+	buf := fb.Param(0)
+	start := fb.Param(1)
+	limit := fb.Param(2)
+	step := fb.Param(3)
+	cOne := fb.AddConstInt(b0, u8T, 1)
+	fb.SetBlock(b0, goir.Plain(bHdr))
+
+	mPhi := fb.AddPhi(bHdr, p.MemType(), m0)
+	jPhi := fb.AddPhi(bHdr, i64T, start)
+	cond := fb.Block(bHdr).AddOp(goir.OpCmpLE, boolT, ssa.NoValue, 0, 0, 0, jPhi, limit)
+	fb.SetBlock(bHdr, goir.If(cond.ID(), bBody, bExit))
+
+	elemPtr := fb.Block(bBody).AddOp(goir.OpIndexAddr, u8PtrT, ssa.NoValue, 0, 0, 0, buf, jPhi)
+	_, m1 := fb.Block(bBody).AddMemOp(goir.OpStore, mPhi, 0, 0, 0, nil, elemPtr.ID(), cOne)
+	jNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, jPhi, step)
+	fb.SetBlock(bBody, goir.Plain(bHdr,
+		goir.PhiIncoming{Phi: mPhi, Value: m1.ID()},
+		goir.PhiIncoming{Phi: jPhi, Value: jNext.ID()},
+	))
+	fb.SetBlock(bExit, goir.Ret(jPhi))
+	p.AddFunc(fb)
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+
+	facts := buildActiveLoopPreemptFacts(p)
+	w := p.Derive()
+	if err := preempt.Run(w, facts, preempt.Options{}); err != nil {
+		t.Fatalf("preempt.Run(sieve): %v", err)
+	}
+	if err := w.Verify(); err != nil {
+		t.Fatalf("Verify(sieve): %v\n%s", err, w.Func("example.com/sieve.Mark"))
+	}
+	fn := w.Func("example.com/sieve.Mark")
+	if got := countPreemptChecks(fn); got != 1 {
+		t.Fatalf("expected 1 outer OpPreemptCheck, got %d", got)
+	}
+	if got := len(fn.Loops()); got != 2 {
+		t.Fatalf("expected variable-stride sieve loop to be counter-strip-mined into 2 loops, got %d:\n%s", got, fn)
 	}
 }

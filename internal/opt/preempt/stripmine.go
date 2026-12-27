@@ -7,13 +7,29 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// stripMineChunk is the number of iterations executed per cooperative poll in
-// a strip-mined pure counted leaf loop (4096 iterations = ~0.5us, ~10,000x
-// shorter than the 5ms sysmon tick while letting LLVM fully vectorize/unroll
-// the unpolled inner strip).
-const stripMineChunk int64 = 4096
+// stripMineChunkDefault is the number of iterations executed per cooperative
+// poll in a strip-mined small/medium pure leaf loop (65536 iterations =
+// ~15-100us on scalar/vector compute, ~50-300x shorter than the 5ms sysmon
+// tick while keeping outer strip overhead negligible and letting LLVM fully
+// vectorize/unroll the unpolled inner strip).
+const stripMineChunkDefault int64 = 65536
+
+// stripMineChunkLargeBody caps the strip chunk for large leaf loop bodies
+// (> 64 SSA values) so each strip still finishes well under 1ms.
+const stripMineChunkLargeBody int64 = 4096
+
+const stripMineLargeBodyMaxVals = 64
+
+type stripMineMode uint8
+
+const (
+	stripModeCounted stripMineMode = iota
+	stripModeCounter
+)
 
 type stripMinePlan struct {
+	mode      stripMineMode
+	chunk     int64
 	loop      *ssa.Loop
 	header    ssa.BlockID
 	bodySucc  ssa.BlockID
@@ -188,6 +204,7 @@ func analyzeStripMineLoop(
 			hVariant[v.ID()] = true
 		}
 	}
+	hVariantUsedOut := false
 	if len(hVariant) > 0 {
 		if *usedOutsideDef == nil {
 			*usedOutsideDef = computeUsedOutsideDefBlock(fn)
@@ -195,14 +212,21 @@ func analyzeStripMineLoop(
 		usedOut := *usedOutsideDef
 		for vid := range hVariant {
 			if usedOut[vid] {
-				return nil
+				hVariantUsedOut = true
+				break
 			}
 		}
 	}
 
 	// Verify every body block is free of calls, safepoints, atomics, and panics
-	// that could delay completion of a 4096-iteration strip.
+	// that could delay completion of a strip, and size the chunk adaptively.
 	bodyMemOp := false
+	bodyVals := 0
+	for vi := range hBlk.NumValues() {
+		if hBlk.Value(vi).Op() != goir.OpPhi {
+			bodyVals++
+		}
+	}
 	for _, bid := range L.Blocks {
 		if bid == h {
 			continue
@@ -216,19 +240,31 @@ func analyzeStripMineLoop(
 			if !isStripMineSafeOp(v) {
 				return nil
 			}
-			if v.Op() != goir.OpPhi && v.IsMemory() {
-				bodyMemOp = true
+			if v.Op() != goir.OpPhi {
+				bodyVals++
+				if v.IsMemory() {
+					bodyMemOp = true
+				}
 			}
 		}
 	}
+	chunk := stripMineChunkDefault
+	if bodyVals > stripMineLargeBodyMaxVals {
+		chunk = stripMineChunkLargeBody
+	}
 
-	// Match canonical unit-stride counted condition: iv < bound or iv <= bound.
+	// Match header integer comparison on a >=32-bit header Phi.
 	cond := fn.Value(hBlk.Control(0))
 	op := cond.Op()
 	if !yesIn {
 		op = goir.InvertCmpOp(op)
 	}
-	if (op != goir.OpCmpLT && op != goir.OpCmpLE && op != goir.OpCmpGT && op != goir.OpCmpGE) || cond.NumArgs() != 2 {
+	if cond.NumArgs() != 2 {
+		return nil
+	}
+	switch op {
+	case goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE, goir.OpCmpNE, goir.OpCmpEQ:
+	default:
 		return nil
 	}
 	isLoopInvariant := func(v goir.Value) bool {
@@ -239,15 +275,15 @@ func analyzeStripMineLoop(
 	}
 	lhs, rhs := cond.Arg(0), cond.Arg(1)
 	var ivVal, boundVal goir.Value
-	if lhs.Op() == goir.OpPhi && lhs.BlockID() == h && isLoopInvariant(rhs) {
+	hasInvariantBound := false
+	if lhs.Op() == goir.OpPhi && lhs.BlockID() == h {
 		ivVal, boundVal = lhs, rhs
-	} else if rhs.Op() == goir.OpPhi && rhs.BlockID() == h && isLoopInvariant(lhs) {
+		hasInvariantBound = isLoopInvariant(rhs)
+	} else if rhs.Op() == goir.OpPhi && rhs.BlockID() == h {
 		ivVal, boundVal = rhs, lhs
 		op = goir.SwapCmpOp(op)
+		hasInvariantBound = isLoopInvariant(lhs)
 	} else {
-		return nil
-	}
-	if op != goir.OpCmpLT && op != goir.OpCmpLE {
 		return nil
 	}
 
@@ -256,31 +292,46 @@ func analyzeStripMineLoop(
 		return nil
 	}
 
-	// Verify the single back-edge from latch advances iv by exactly +1.
-	latchFound := false
-	for pi := range hBlk.NumPreds() {
-		if hBlk.Pred(pi) != latch {
-			continue
+	// Prefer HotSpot C2 counted strip-mining (overflow-proof sat+min limit) for
+	// canonical unit-stride ascending loops so LLVM SCEV/LoopVectorize fully
+	// vectorizes the inner strip.
+	if !hVariantUsedOut && hasInvariantBound && (op == goir.OpCmpLT || op == goir.OpCmpLE) {
+		for pi := range hBlk.NumPreds() {
+			if hBlk.Pred(pi) != latch {
+				continue
+			}
+			if st, okStep := goir.ExtractConstStep(ivVal.Arg(pi), ivVal.ID(), bits); okStep && st == 1 {
+				return &stripMinePlan{
+					mode:      stripModeCounted,
+					chunk:     chunk,
+					loop:      L,
+					header:    h,
+					bodySucc:  bodySucc,
+					exitSucc:  exitSucc,
+					latch:     latch,
+					ivPhi:     ivVal.ID(),
+					boundVal:  boundVal.ID(),
+					cmpOp:     op,
+					signed:    signed,
+					bits:      bits,
+					bodyMemOp: bodyMemOp,
+					inLoop:    inLoop,
+				}
+			}
 		}
-		st, okStep := goir.ExtractConstStep(ivVal.Arg(pi), ivVal.ID(), bits)
-		if !okStep || st != 1 {
-			return nil
-		}
-		latchFound = true
-	}
-	if !latchFound {
-		return nil
 	}
 
+	// Fall back to trip-counter strip-mining for non-unit-stride, variable-stride
+	// (e.g. sieve `for j := i*i; j <= limit; j += i`), or descending pure leaf loops.
 	return &stripMinePlan{
+		mode:      stripModeCounter,
+		chunk:     chunk,
 		loop:      L,
 		header:    h,
 		bodySucc:  bodySucc,
 		exitSucc:  exitSucc,
 		latch:     latch,
 		ivPhi:     ivVal.ID(),
-		boundVal:  boundVal.ID(),
-		cmpOp:     op,
 		signed:    signed,
 		bits:      bits,
 		bodyMemOp: bodyMemOp,
@@ -315,6 +366,7 @@ type stripMineState struct {
 	stripJoin   ssa.BlockID
 	innerHdr    ssa.BlockID
 	limitVal    ssa.ValueID
+	cntPhi      ssa.ValueID // NoValue when mode == stripModeCounted
 	innerMemPhi ssa.ValueID // NoValue when !plan.bodyMemOp
 	innerMemOut ssa.ValueID
 	innerData   []clonedDataPhi
@@ -436,7 +488,7 @@ func emitStripMinedHeader(
 		cOne := fb.AddConstInt(st.stripInit, ivTID, 1)
 		nLast = initB.AddOp(goir.OpSub, ivTID, ssa.NoValue, 0, 0, 0, boundNew, cOne).ID()
 	}
-	stepSpan := stripMineChunk - 1
+	stepSpan := pl.chunk - 1
 	maxVal := maxIntForType(pl.signed, pl.bits)
 	maxSafeVal := maxVal - stepSpan
 	cMaxVal := fb.AddConstInt(st.stripInit, ivTID, maxVal)
@@ -483,4 +535,113 @@ func emitStripMinedHeader(
 		bodyEdgeIdx = 1
 	}
 	wiredOrigPreds[pl.bodySucc] = append(wiredOrigPreds[pl.bodySucc], origBlk.SuccEdge(bodyEdgeIdx).Index())
+}
+
+// emitStripMinedCounterHeader emits trip-counter strip-mining for non-unit-stride,
+// variable-stride, or descending pure leaf loops:
+//
+//	H_outer (poll rtPreemptFlag) -> {H_preempt, H_stripInit}
+//	H_stripInit (cnt = chunk) -> H_inner
+//	H_inner (inner Phis + cntPhi + original header condition) -> {bodySucc, exitSucc}
+//
+// Because H_inner is the unique predecessor of both bodySucc and exitSucc, it
+// strictly dominates every block originally dominated by H, so updating valMap
+// to H_inner's cloned Phis and values preserves exact SSA dominance everywhere.
+func emitStripMinedCounterHeader(
+	fb *goir.FuncBuilder,
+	fn goir.Func,
+	pl *stripMinePlan,
+	hb ssa.BlockID,
+	curMem ssa.ValueID,
+	outerPhis []clonedDataPhi,
+	valMap []ssa.ValueID,
+	lookup func(ssa.ValueID) ssa.ValueID,
+	pt *pollTypes,
+	st *stripMineState,
+	headBlk []ssa.BlockID,
+	visited []bool,
+	wiredOrigPreds [][]int,
+	memPhiOf []ssa.ValueID,
+	dataPhisOf [][]clonedDataPhi,
+) {
+	origBlk := fn.Block(pl.header)
+
+	// 1. H_outer: relaxed atomic load of runtime.rtPreemptFlag + cold branch.
+	pollB := fb.Block(hb)
+	flagAddr := pollB.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
+	loadRes, mAtomic := pollB.AddMemOp(goir.OpAtomic, curMem, atomicMonotonic, 0, 0, []goir.TypeID{pt.u32TID}, flagAddr.ID())
+	zero32 := fb.AddConstInt(hb, pt.u32TID, 0)
+	need := pollB.AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, loadRes[0].ID(), zero32)
+	need.AddFlags(goir.FlagUnlikely)
+	fb.SetBlock(hb, goir.If(need.ID(), st.preemptBlk, st.stripInit))
+
+	// 2. H_preempt (cold slow path): OpPreemptCheck.
+	preemptB := fb.Block(st.preemptBlk)
+	_, mPreempt := preemptB.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+	if pl.noSuspend {
+		mPreempt.AddFlags(goir.FlagNonBlock)
+	}
+	fb.SetBlock(st.preemptBlk, goir.Plain(st.stripInit))
+
+	// 3. H_stripInit: merge poll memory and seed uint32 trip counter = pl.chunk.
+	memStrip := fb.AddPhi(st.stripInit, pt.memTID, mAtomic.ID(), mPreempt.ID())
+	cChunk := fb.AddConstInt(st.stripInit, pt.u32TID, pl.chunk)
+	fb.SetBlock(st.stripInit, goir.Plain(st.innerHdr))
+
+	// 4. H_inner: inner Phis mirroring H_outer's Phis + cntPhi, followed by
+	//    the original pure header instructions and exit branch.
+	if pl.bodyMemOp {
+		st.innerMemPhi = fb.AddPhi(st.innerHdr, pt.memTID, memStrip)
+		st.innerMemOut = st.innerMemPhi
+	} else {
+		st.innerMemPhi = ssa.NoValue
+		st.innerMemOut = memStrip
+	}
+	st.cntPhi = fb.AddPhi(st.innerHdr, pt.u32TID, cChunk)
+	st.innerData = make([]clonedDataPhi, 0, len(outerPhis))
+	for _, dp := range outerPhis {
+		inPhi := fb.AddPhi(st.innerHdr, fn.Value(dp.origID).TypeID(), dp.newID)
+		copyValMeta(fb.Value(inPhi), fn.Value(dp.origID))
+		st.innerData = append(st.innerData, clonedDataPhi{origID: dp.origID, newID: inPhi})
+		st.outerToIn[dp.origID] = inPhi
+		valMap[dp.origID] = inPhi
+	}
+
+	inDst := fb.Block(st.innerHdr)
+	for vi := range origBlk.NumValues() {
+		v := origBlk.Value(vi)
+		if v.Op() == goir.OpPhi {
+			continue
+		}
+		newID, _ := cloneInstruction(inDst, fb, v, st.innerMemOut, lookup)
+		valMap[v.ID()] = newID
+	}
+
+	condID := lookup(origBlk.Control(0))
+	spec := goir.If(condID, headBlk[origBlk.Succ(0)], headBlk[origBlk.Succ(1)])
+	for ei := range origBlk.NumSuccs() {
+		se := origBlk.SuccEdge(ei)
+		succOrig := se.Block()
+		origPredIdx := se.Index()
+		if !visited[succOrig] {
+			wiredOrigPreds[succOrig] = append(wiredOrigPreds[succOrig], origPredIdx)
+			continue
+		}
+		var phis []goir.PhiIncoming
+		if mp := memPhiOf[succOrig]; mp != ssa.NoValue {
+			phis = append(phis, goir.PhiIncoming{Phi: mp, Value: st.innerMemOut})
+		}
+		for _, dp := range dataPhisOf[succOrig] {
+			origPhi := fn.Value(dp.origID)
+			phis = append(phis, goir.PhiIncoming{
+				Phi:   dp.newID,
+				Value: lookup(origPhi.ArgID(origPredIdx)),
+			})
+		}
+		if len(phis) > 0 {
+			spec = spec.WithEdgePhis(ei, phis...)
+		}
+	}
+	fb.SetBlock(st.innerHdr, spec)
+	fb.SetBlockLoc(st.innerHdr, origBlk.TermLoc(), origBlk.TermInlSite())
 }

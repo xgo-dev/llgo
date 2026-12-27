@@ -662,38 +662,58 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 		}
 
 		unsigned := isUnsignedKind(va.Type().Kind()) || isUnsignedKind(vb.Type().Kind())
+		ca, cb := ft.resolveCanon(a), ft.resolveCanon(b)
+		recordRel := func(x, y ssa.ValueID, strict bool) {
+			ft.addRel(x, y, strict, unsigned)
+			cx, cy := ft.resolveCanon(x), ft.resolveCanon(y)
+			if cx != x || cy != y {
+				ft.addRel(cx, cy, strict, unsigned)
+			}
+		}
 		switch op {
 		case goir.OpCmpEQ:
-			ft.addRel(a, b, false, unsigned)
-			ft.addRel(b, a, false, unsigned)
+			recordRel(a, b, false)
+			recordRel(b, a, false)
 		case goir.OpCmpNE:
 			if unsigned {
 				// Unsigned values are non-negative, so x != 0 implies 0 < x (1 <= x).
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 {
-					ft.addRel(b, a, true, true)
+					recordRel(b, a, true)
 					ft.tightenUintRange(a, 1, math.MaxUint64)
+					if ca != a {
+						ft.tightenUintRange(ca, 1, math.MaxUint64)
+					}
 				} else if va.Op() == goir.OpConstInt && va.AuxInt() == 0 {
-					ft.addRel(a, b, true, true)
+					recordRel(a, b, true)
 					ft.tightenUintRange(b, 1, math.MaxUint64)
+					if cb != b {
+						ft.tightenUintRange(cb, 1, math.MaxUint64)
+					}
 				}
 			} else {
 				// If a >= 0 and b == 0, then a != 0 implies 0 < a.
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 && ft.isNonNeg(a) {
-					ft.addRel(b, a, true, false)
+					recordRel(b, a, true)
 					ft.tightenRange(a, 1, math.MaxInt64)
+					if ca != a {
+						ft.tightenRange(ca, 1, math.MaxInt64)
+					}
 				} else if va.Op() == goir.OpConstInt && va.AuxInt() == 0 && ft.isNonNeg(b) {
-					ft.addRel(a, b, true, false)
+					recordRel(a, b, true)
 					ft.tightenRange(b, 1, math.MaxInt64)
+					if cb != b {
+						ft.tightenRange(cb, 1, math.MaxInt64)
+					}
 				}
 			}
 		case goir.OpCmpLT:
-			ft.addRel(a, b, true, unsigned)
+			recordRel(a, b, true)
 		case goir.OpCmpLE:
-			ft.addRel(a, b, false, unsigned)
+			recordRel(a, b, false)
 		case goir.OpCmpGT:
-			ft.addRel(b, a, true, unsigned)
+			recordRel(b, a, true)
 		case goir.OpCmpGE:
-			ft.addRel(b, a, false, unsigned)
+			recordRel(b, a, false)
 		}
 	}
 }

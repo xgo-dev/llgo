@@ -276,7 +276,7 @@ func latchesGuardedAscending(fn goir.Func, dt *ssa.DomTree, L *ssa.Loop, iv ssa.
 					branchTruth = false
 					matched = true
 				}
-				if matched && condGuardsAscendingStep(fn, pb.Control(0), branchTruth, iv, step, maxSigned) {
+				if matched && condGuardsAscendingStep(fn, dt, L.Header, pb.Control(0), branchTruth, iv, step, maxSigned) {
 					guarded = true
 					break
 				}
@@ -293,7 +293,7 @@ func latchesGuardedAscending(fn goir.Func, dt *ssa.DomTree, L *ssa.Loop, iv ssa.
 	return true
 }
 
-func condGuardsAscendingStep(fn goir.Func, cond ssa.ValueID, truth bool, iv ssa.ValueID, step, maxSigned int64) bool {
+func condGuardsAscendingStep(fn goir.Func, dt *ssa.DomTree, hdr ssa.BlockID, cond ssa.ValueID, truth bool, iv ssa.ValueID, step, maxSigned int64) bool {
 	v := fn.Value(cond)
 	if !v.Valid() {
 		return false
@@ -301,12 +301,12 @@ func condGuardsAscendingStep(fn goir.Func, cond ssa.ValueID, truth bool, iv ssa.
 	switch v.Op() {
 	case goir.OpNot:
 		if v.NumArgs() == 1 {
-			return condGuardsAscendingStep(fn, v.ArgID(0), !truth, iv, step, maxSigned)
+			return condGuardsAscendingStep(fn, dt, hdr, v.ArgID(0), !truth, iv, step, maxSigned)
 		}
 	case goir.OpAnd:
 		if truth && v.NumArgs() == 2 {
-			return condGuardsAscendingStep(fn, v.ArgID(0), true, iv, step, maxSigned) ||
-				condGuardsAscendingStep(fn, v.ArgID(1), true, iv, step, maxSigned)
+			return condGuardsAscendingStep(fn, dt, hdr, v.ArgID(0), true, iv, step, maxSigned) ||
+				condGuardsAscendingStep(fn, dt, hdr, v.ArgID(1), true, iv, step, maxSigned)
 		}
 	case goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
 		if v.NumArgs() != 2 {
@@ -356,6 +356,44 @@ func condGuardsAscendingStep(fn goir.Func, cond ssa.ValueID, truth bool, iv ssa.
 			}
 			return c <= maxSigned-step
 		}
+		if !strict && step == 1 && isProvablyBelowMaxSigned(fn, dt, hdr, limit) {
+			// iv <= limit < maxSigned ==> iv + 1 <= maxSigned (cannot overflow!).
+			return true
+		}
+	}
+	return false
+}
+
+// isProvablyBelowMaxSigned reports whether limit is provably < maxSigned at
+// blk (e.g. because a dominating OpSliceMake succeeded with length limit + 1,
+// which proves limit + 1 >= 0 and hence limit < maxSigned in two's complement).
+func isProvablyBelowMaxSigned(fn goir.Func, dt *ssa.DomTree, blk ssa.BlockID, limit ssa.ValueID) bool {
+	lv := fn.Value(limit)
+	if !lv.Valid() || !isSignedIntKind(lv.Type().Kind()) {
+		return false
+	}
+	kind := lv.Type().Kind()
+	cur := blk
+	for cur != ssa.NoBlock {
+		parent := dt.IDom(cur)
+		if parent == ssa.NoBlock || parent == cur {
+			break
+		}
+		pb := fn.Block(parent)
+		for vi := range pb.NumValues() {
+			v := pb.Value(vi)
+			if v.Op() != goir.OpSliceMake || v.NumArgs() < 1 {
+				continue
+			}
+			lenV := v.Arg(0)
+			if lenV.Op() == goir.OpAdd && lenV.NumArgs() == 2 && lenV.Type().Kind() == kind {
+				if (lenV.ArgID(0) == limit && lenV.Arg(1).Op() == goir.OpConstInt && lenV.Arg(1).AuxInt() == 1) ||
+					(lenV.ArgID(1) == limit && lenV.Arg(0).Op() == goir.OpConstInt && lenV.Arg(0).AuxInt() == 1) {
+					return true
+				}
+			}
+		}
+		cur = parent
 	}
 	return false
 }
@@ -455,6 +493,7 @@ func rebuildFuncWithoutChecks(
 	fn goir.Func,
 	dt *ssa.DomTree,
 	eliminate map[ssa.ValueID]bool,
+	replaceTupleData map[ssa.ValueID]ssa.ValueID,
 	addFlags map[ssa.ValueID]goir.ValueFlags,
 ) {
 	rpo := dt.RPO()
@@ -530,15 +569,21 @@ func rebuildFuncWithoutChecks(
 				if v.IsMemory() {
 					valMap[oldID] = valMap[v.MemoryArg()]
 				} else if isTupleWithTrailingMem(v.Type()) {
-					// Tuple-returning check (e.g. (ptr, mem)): forward arg0 and incoming mem.
+					// Tuple-returning check/load (e.g. (val, mem)): forward replacement or arg0 and incoming mem.
 					elems := make([]ssa.ValueID, v.Type().NumTupleElems())
-					for ri := range len(elems) - 1 {
-						if ri < v.NumArgs() {
-							elems[ri] = valMap[v.ArgID(ri)]
+					if repl, ok := replaceTupleData[oldID]; ok {
+						elems[0] = valMap[repl]
+					} else {
+						for ri := range len(elems) - 1 {
+							if ri < v.NumArgs() {
+								elems[ri] = valMap[v.ArgID(ri)]
+							}
 						}
 					}
 					elems[len(elems)-1] = valMap[v.MemoryArg()]
 					tupleMap[oldID] = elems
+				} else if repl, ok := replaceTupleData[oldID]; ok {
+					valMap[oldID] = valMap[repl]
 				} else if v.NumArgs() > 0 {
 					valMap[oldID] = valMap[v.ArgID(0)]
 				}

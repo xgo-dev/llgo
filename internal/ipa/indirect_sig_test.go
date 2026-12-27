@@ -148,3 +148,99 @@ func TestSignaturePartitionedIndirectCallMaySuspend(t *testing.T) {
 		t.Fatal("reachable reflect.MakeFunc must disable closed-world signature partitioning")
 	}
 }
+
+func TestReflectMakeFuncScopedIndirectSigPartitioning(t *testing.T) {
+	const (
+		sigHash  = "func(unsafe.Pointer,uintptr)->(uintptr)"
+		sigEqual = "func(unsafe.Pointer,unsafe.Pointer)->(bool)"
+		sigUser  = "func(int64)->(int64)"
+	)
+	salt := sha256.Sum256([]byte("makefunc-scoped-sig-salt"))
+
+	build := func(boxUserSig, userCallsFuncOf bool) []*goir.RawSummary {
+		mainBoxed := []string{`N("main.Model")`}
+		if boxUserSig {
+			mainBoxed = append(mainBoxed, sigUser)
+		}
+		mainCalls := []string{"internal/sync.HashTrieLoad", "main.callUser", "reflect.MakeFunc", "(*reflect.rtype).Method"}
+		if userCallsFuncOf {
+			mainCalls = append(mainCalls, "reflect.FuncOf")
+		}
+		mainSum := &goir.RawSummary{
+			PkgPath: "main",
+			Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"internal/sync", "reflect"}},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:         "main.main",
+					IsRoot:      true,
+					DirectCalls: mainCalls,
+					DataRefs:    []string{"main.hashImpl", "main.eqImpl", "main.userImpl"},
+					BoxedTypes:  mainBoxed,
+					FuncValSigs: []goir.FuncSigTarget{
+						{SigKey: sigHash, TargetSym: "main.hashImpl"},
+						{SigKey: sigEqual, TargetSym: "main.eqImpl"},
+						{SigKey: sigUser, TargetSym: "main.userImpl"},
+					},
+				},
+				{Sym: "main.hashImpl"},
+				{Sym: "main.eqImpl"},
+				{Sym: "main.userImpl"},
+				{Sym: "main.callUser", IndirectCallSigs: []string{sigUser}, LocalSafepoint: true},
+			},
+		}
+		syncSum := &goir.RawSummary{
+			PkgPath: "internal/sync",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:              "internal/sync.HashTrieLoad",
+					IndirectCallSigs: []string{sigHash, sigEqual},
+					LocalSafepoint:   true,
+				},
+			},
+		}
+		reflectSum := &goir.RawSummary{
+			PkgPath: "reflect",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "reflect.MakeFunc", LocalSafepoint: true},
+				{Sym: "reflect.FuncOf", LocalSafepoint: true},
+				{Sym: "(*reflect.rtype).Method", DirectCalls: []string{"reflect.FuncOf"}, LocalSafepoint: true},
+			},
+		}
+		return []*goir.RawSummary{mainSum, syncSum, reflectSum}
+	}
+
+	// 1. Closed type domain with MakeFunc + rtype.Method->FuncOf:
+	//    runtime hash/equal signatures (basic param 0, not in visibleTypes) stay closed & MaySuspend=false.
+	pf := Analyze(build(false, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if pf.Func("internal/sync.HashTrieLoad").MaySuspend() {
+		t.Fatal("HashTrieLoad must stay MaySuspend == false when MakeFunc cannot produce hash/equal sigs")
+	}
+	if pf.FuncSigMaySuspendForPkg("internal/sync", sigHash) || pf.FuncSigMaySuspendForPkg("internal/sync", sigEqual) {
+		t.Fatal("sigHash and sigEqual must stay closed and non-suspending")
+	}
+
+	// 2. Boxing sigUser puts it in visibleTypes -> sigUser flips to MaySuspend=true while hash/equal stay false.
+	pfBoxUser := Analyze(build(true, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if !pfBoxUser.Func("main.callUser").MaySuspend() || !pfBoxUser.FuncSigMaySuspendForPkg("main", sigUser) {
+		t.Fatal("visible sigUser must flip to MaySuspend == true when reflect.MakeFunc is reachable")
+	}
+	if pfBoxUser.Func("internal/sync.HashTrieLoad").MaySuspend() {
+		t.Fatal("HashTrieLoad must stay MaySuspend == false when only sigUser is visible")
+	}
+
+	// 3. Even if abi.MapType boxes sigHash directly or user code calls reflect.FuncOf,
+	//    internal/sync's compiler-generated keyHash/valEqual remain non-suspending (while
+	//    user indirect calls conservatively flip to MaySuspend == true).
+	pfUserFuncOf := Analyze(build(false, true), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+	if pfUserFuncOf.Func("internal/sync.HashTrieLoad").MaySuspend() {
+		t.Fatal("internal/sync.HashTrieLoad must stay MaySuspend == false for compiler-synthesized keyHash/valEqual")
+	}
+	if !pfUserFuncOf.Func("internal/sync.HashTrieLoad").MaySafepoint() {
+		t.Fatal("internal/sync.HashTrieLoad must remain MaySafepoint == true")
+	}
+	if !pfUserFuncOf.Func("main.callUser").MaySuspend() || !pfUserFuncOf.FuncSigMaySuspendForPkg("main", sigUser) {
+		t.Fatal("user reflect.FuncOf + MakeFunc must conservatively mark main.callUser MaySuspend == true")
+	}
+}

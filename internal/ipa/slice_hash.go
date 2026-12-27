@@ -553,17 +553,32 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 			unresolvedIface := len(fs.IfaceCallSlots) > 0 &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
-			unresolvedIndirect := len(fs.IndirectCallSigs) > 0 &&
+			hasUnknownIndirectSusp := false
+			for _, sk := range fs.IndirectCallSigs {
+				if sk != "" && !isNonSuspendingRuntimeSig(fs.Sym, s.PkgPath, sk) {
+					hasUnknownIndirectSusp = true
+					break
+				}
+			}
+			unresolvedIndirect := hasUnknownIndirectSusp &&
+				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
+			unresolvedIndirectAny := len(fs.IndirectCallSigs) > 0 &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
-			maySP := fs.LocalSafepoint || maySusp
-			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect || s.Reach == nil
+			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
+			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
+			pureIntrinsic := isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym))
+			if pureIntrinsic {
+				maySusp = false
+				maySP = false
+				mayPan = false
+			}
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
 				maySuspend:        maySusp,
 				maySafepoint:      maySP,
 				mayPanic:          mayPan,
-				noNormalSafepoint: !maySP && fs.IsLocallyPureLeaf(),
+				noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
 				escape:            escapeSummaryFromLocal(fs.Escape),
 			}
 			if fs.InlineCandidate {
