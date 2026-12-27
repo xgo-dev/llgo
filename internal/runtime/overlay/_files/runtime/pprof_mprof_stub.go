@@ -15,14 +15,26 @@ func gcMProfRate() int { return 0 }
 func gcMProfDirect() bool { return false }
 
 //go:nosplit
+func gcMProfSize(reqSize, allocSize uintptr, noscan bool) uintptr {
+	_, _ = reqSize, noscan
+	return allocSize
+}
+
+//go:nosplit
+func gcMProfTLABScale(bytes uintptr, bin int) uintptr {
+	_ = bin
+	return bytes
+}
+
+//go:nosplit
 func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bool {
 	_, _, _, _ = mp, charge, rate, carryOvershoot
 	return false
 }
 
 //go:nosplit
-func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, noscan bool, rate int) {
-	_, _, _, _, _, _ = mp, p, reqSize, allocSize, noscan, rate
+func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
+	_, _, _, _ = mp, p, size, rate
 }
 
 //go:nosplit
