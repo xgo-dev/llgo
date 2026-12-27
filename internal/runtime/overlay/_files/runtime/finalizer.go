@@ -40,13 +40,13 @@ const (
 var (
 	gcFinLock rtMutex
 
-	gcFinBoot [64]gcFinEntry
+	gcFinBoot [gcFinBootCap]gcFinEntry
 	gcFinPtr  *gcFinEntry
 	gcFinLen  uintptr
 	gcFinCap  uintptr
 	gcFinOSB  uintptr
 
-	gcFinPendBoot [64]gcFinEntry
+	gcFinPendBoot [gcFinBootCap]gcFinEntry
 	gcFinPendPtr  *gcFinEntry
 	gcFinPendHead uintptr
 	gcFinPendLen  uintptr
@@ -68,62 +68,21 @@ func gcFinEntryAt(base *gcFinEntry, i uintptr) *gcFinEntry {
 }
 
 //go:nosplit
-func gcFinEnsureCap(ptr **gcFinEntry, length, capVal, osBytes *uintptr, boot *gcFinEntry, bootCap uintptr) {
-	if *ptr == nil {
-		*ptr = boot
-		*capVal = bootCap
-	}
-	if *length < *capVal {
-		return
-	}
-	entrySz := unsafe.Sizeof(gcFinEntry{})
-	newCap := (*capVal) * 2
-	newBytes, ok := gcAlignPage(newCap * entrySz)
-	if !ok {
-		rtOOM()
-	}
-	newBuf := osAllocPages(newBytes)
-	if newBuf == nil {
-		rtOOM()
-	}
-	memmove(newBuf, unsafe.Pointer(*ptr), (*length)*entrySz)
-	if *osBytes > 0 {
-		osFreePages(unsafe.Pointer(*ptr), *osBytes)
-	}
-	*ptr = (*gcFinEntry)(newBuf)
-	*capVal = newBytes / entrySz
-	*osBytes = newBytes
-}
-
-//go:nosplit
-func gcFinPush(e gcFinEntry) {
-	gcFinEnsureCap(&gcFinPtr, &gcFinLen, &gcFinCap, &gcFinOSB, &gcFinBoot[0], uintptr(len(gcFinBoot)))
-	*gcFinEntryAt(gcFinPtr, gcFinLen) = e
-	gcFinLen++
-}
-
-//go:nosplit
-func gcFinRemoveAt(i uintptr) {
-	last := gcFinLen - 1
-	if i != last {
-		*gcFinEntryAt(gcFinPtr, i) = *gcFinEntryAt(gcFinPtr, last)
-	}
-	memclrNoHeapPointers(unsafe.Pointer(gcFinEntryAt(gcFinPtr, last)), unsafe.Sizeof(gcFinEntry{}))
-	gcFinLen = last
-}
-
-//go:nosplit
 func gcFinPendEnsureCap() {
 	if gcFinPendPtr == nil {
 		gcFinPendPtr = &gcFinPendBoot[0]
-		gcFinPendCap = uintptr(len(gcFinPendBoot))
+		gcFinPendCap = gcFinBootCap
 		gcFinPendHead = 0
 	}
 	if gcFinPendLen < gcFinPendCap {
 		return
 	}
+	maxCap := (^uintptr(0)) >> gcFinMaxCapShift
 	entrySz := unsafe.Sizeof(gcFinEntry{})
-	newCap := gcFinPendCap * 2
+	newCap := gcFinPendCap << 1
+	if newCap <= gcFinPendCap || newCap > maxCap {
+		rtOOM()
+	}
 	newBytes, ok := gcAlignPage(newCap * entrySz)
 	if !ok {
 		rtOOM()
@@ -143,9 +102,11 @@ func gcFinPendEnsureCap() {
 	}
 	if gcFinPendOSB > 0 {
 		osFreePages(unsafe.Pointer(gcFinPendPtr), gcFinPendOSB)
+	} else if gcFinPendPtr == &gcFinPendBoot[0] {
+		memclrNoHeapPointers(unsafe.Pointer(&gcFinPendBoot[0]), unsafe.Sizeof(gcFinPendBoot))
 	}
 	gcFinPendPtr = (*gcFinEntry)(newBuf)
-	gcFinPendCap = newBytes / entrySz
+	gcFinPendCap = gcFinPow2FitCap(newCap, newBytes, entrySz)
 	gcFinPendOSB = newBytes
 	gcFinPendHead = 0
 }
@@ -258,61 +219,65 @@ func gcProcessFinalizers() {
 		return
 	}
 
-	// Pass 0: Propagate reachability from unmarked SetFinalizer targets to
-	// their outgoing children without marking the targets themselves.
-	scannedChildren := false
-	for i := uintptr(0); i < gcFinLen; i++ {
-		e := gcFinEntryAt(gcFinPtr, i)
-		if e.kind == gcFinKindFinalizer && e.objBase != nil && !gcIsMarked(e.objBase) {
-			if sp, slot, _, ok := gcFindObject(e.objBase); ok {
-				gcScanObjectSlot(sp, slot)
-				scannedChildren = true
+	if gcFinObjIdx.count > 0 {
+		// Pass 0: Propagate reachability from unmarked SetFinalizer targets to
+		// their outgoing children without marking the targets themselves.
+		scannedChildren := false
+		for i := uintptr(0); i < gcFinLen; i++ {
+			e := gcFinEntryAt(gcFinPtr, i)
+			if e.kind == gcFinKindFinalizer && e.objBase != nil {
+				if sp, slot, _, ok := gcFindObject(e.objBase); ok && (sp.markBits[slot>>6]&(uint64(1)<<uint64(slot&63))) == 0 {
+					gcScanObjectSlot(sp, slot)
+					scannedChildren = true
+				}
 			}
 		}
-	}
-	if scannedChildren {
-		gcDrainMarkStack()
+		if scannedChildren {
+			gcDrainMarkStack()
+		}
+
+		// Pass 1: Enqueue still-unmarked SetFinalizer roots (resurrect target).
+		resurrected := false
+		for i := uintptr(0); i < gcFinLen; {
+			e := gcFinEntryAt(gcFinPtr, i)
+			if e.kind == gcFinKindFinalizer && !gcIsMarked(e.objBase) {
+				entry := *e
+				gcFinRemoveAt(i)
+				gcFinPendPush(entry)
+				if entry.fn != nil {
+					gcShade(entry.fn)
+				}
+				if entry.fnArgIface != nil {
+					gcShade(entry.fnArgIface)
+				}
+				if entry.objBase != nil {
+					gcShade(entry.objBase)
+				}
+				resurrected = true
+				continue
+			}
+			i++
+		}
+		if resurrected {
+			gcDrainMarkStack()
+		}
 	}
 
-	// Pass 1: Enqueue still-unmarked SetFinalizer roots (resurrect target).
-	resurrected := false
-	for i := uintptr(0); i < gcFinLen; {
-		e := gcFinEntryAt(gcFinPtr, i)
-		if e.kind == gcFinKindFinalizer && !gcIsMarked(e.objBase) {
-			entry := *e
-			gcFinRemoveAt(i)
-			gcFinPendPush(entry)
-			if entry.fn != nil {
-				gcShade(entry.fn)
+	if gcFinIDIdx.count > 0 {
+		// Pass 2: AddCleanup entries (do not resurrect target object).
+		for i := uintptr(0); i < gcFinLen; {
+			e := gcFinEntryAt(gcFinPtr, i)
+			if e.kind == gcFinKindCleanup && !gcIsMarked(e.objBase) {
+				entry := *e
+				gcFinRemoveAt(i)
+				gcFinPendPush(entry)
+				if entry.fn != nil {
+					gcShade(entry.fn)
+				}
+				continue
 			}
-			if entry.fnArgIface != nil {
-				gcShade(entry.fnArgIface)
-			}
-			if entry.objBase != nil {
-				gcShade(entry.objBase)
-			}
-			resurrected = true
-			continue
+			i++
 		}
-		i++
-	}
-	if resurrected {
-		gcDrainMarkStack()
-	}
-
-	// Pass 2: AddCleanup entries (do not resurrect target object).
-	for i := uintptr(0); i < gcFinLen; {
-		e := gcFinEntryAt(gcFinPtr, i)
-		if e.kind == gcFinKindCleanup && !gcIsMarked(e.objBase) {
-			entry := *e
-			gcFinRemoveAt(i)
-			gcFinPendPush(entry)
-			if entry.fn != nil {
-				gcShade(entry.fn)
-			}
-			continue
-		}
-		i++
 	}
 }
 
@@ -407,11 +372,24 @@ func gcFinalizerLoop() {
 		gcFinLock.lock()
 		e, ok := gcPopPendingFinalizerLocked()
 		if !ok {
+			var oldPend unsafe.Pointer
+			var oldPendB uintptr
+			if gcFinPendOSB > 0 && osAllocChunkSize() >= 1<<20 {
+				oldPend = unsafe.Pointer(gcFinPendPtr)
+				oldPendB = gcFinPendOSB
+				gcFinPendPtr = &gcFinPendBoot[0]
+				gcFinPendCap = gcFinBootCap
+				gcFinPendHead = 0
+				gcFinPendOSB = 0
+			}
 			gcFinRunning = false
 			gcFinScheduled = false
 			gcFinG = nil
 			rtAtomicStorePtr(&gcFinGPtr, nil)
 			gcFinLock.unlock()
+			if oldPend != nil {
+				osFreePages(oldPend, oldPendB)
+			}
 			return
 		}
 		gcFinRunning = true
@@ -432,12 +410,20 @@ func gcFinalizerLoop() {
 //go:nosplit
 func gcScheduleFinalizers() {
 	gcFinLock.lock()
-	if gcFinPendLen == 0 || gcFinScheduled {
-		gcFinLock.unlock()
+	var oldEnt, oldObj, oldID unsafe.Pointer
+	var oldEntB, oldObjB, oldIDB uintptr
+	if gcFinNeedsShrinkLocked() {
+		oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB = gcFinMaybeShrinkLocked()
+	}
+	needStart := gcFinPendLen > 0 && !gcFinScheduled
+	if needStart {
+		gcFinScheduled = true
+	}
+	gcFinLock.unlock()
+	gcFinFreeDetached(oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB)
+	if !needStart {
 		return
 	}
-	gcFinScheduled = true
-	gcFinLock.unlock()
 	_ = rtCurrentG()
 	rtEnableMultiM()
 	mp := rtCurrentM()
@@ -537,24 +523,27 @@ func SetFinalizer(obj any, finalizer any) {
 	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(objPtr)
 	gcHeapLock.unlock()
-	if !ok {
+	if !ok || base == nil {
 		// Non-heap object (e.g. static global or zero-sized allocation):
 		// match Go runtime by ignoring quietly rather than crashing.
 		return
 	}
 
+	key := uint64(uintptr(base))
 	ff := *(*efaceWord)(unsafe.Pointer(&finalizer))
 	if ff.typ == nil || ff.data == nil {
+		var oldEnt, oldObj, oldID unsafe.Pointer
+		var oldEntB, oldObjB, oldIDB uintptr
 		gcFinLock.lock()
-		for i := uintptr(0); i < gcFinLen; i++ {
-			e := gcFinEntryAt(gcFinPtr, i)
-			if e.kind == gcFinKindFinalizer && e.objBase == base {
-				gcFinRemoveAt(i)
-				gcFinLock.unlock()
-				return
+		if idx, found := gcFinObjIdx.lookup(key); found {
+			gcFinRemoveAt(idx)
+			if gcFinNeedsShrinkLocked() {
+				oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB = gcFinMaybeShrinkLocked()
 			}
 		}
 		gcFinLock.unlock()
+		gcFinFreeDetached(oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB)
+		keepAlive(objPtr)
 		return
 	}
 	ft := (*rtABIType)(ff.typ)
@@ -624,16 +613,32 @@ func SetFinalizer(obj any, finalizer any) {
 		outSRetBytes: outSRetBytes,
 	}
 	gcFinLock.lock()
-	for i := uintptr(0); i < gcFinLen; i++ {
-		e := gcFinEntryAt(gcFinPtr, i)
-		if e.kind == gcFinKindFinalizer && e.objBase == base {
-			*e = entry
-			gcFinLock.unlock()
-			return
-		}
+	if idx, found := gcFinObjIdx.lookup(key); found {
+		*gcFinEntryAt(gcFinPtr, idx) = entry
+		gcFinLock.unlock()
+		keepAlive(objPtr)
+		keepAlive(entry.fn)
+		keepAlive(entry.fnArgIface)
+		return
 	}
-	gcFinPush(entry)
+	objTbl := gcFinObjTable()
+	gcFinEnsureRoomForInsertLocked(objTbl)
+	if idx, found := objTbl.lookup(key); found {
+		*gcFinEntryAt(gcFinPtr, idx) = entry
+		gcFinLock.unlock()
+		keepAlive(objPtr)
+		keepAlive(entry.fn)
+		keepAlive(entry.fnArgIface)
+		return
+	}
+	denseIdx := gcFinLen
+	*gcFinEntryAt(gcFinPtr, denseIdx) = entry
+	gcFinLen = denseIdx + 1
+	objTbl.insertNew(key, denseIdx)
 	gcFinLock.unlock()
+	keepAlive(objPtr)
+	keepAlive(entry.fn)
+	keepAlive(entry.fnArgIface)
 }
 
 func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
@@ -643,7 +648,7 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(ptr)
 	gcHeapLock.unlock()
-	if !ok {
+	if !ok || base == nil {
 		return 0
 	}
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&cb))
@@ -651,15 +656,25 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 		return 0
 	}
 	gcFinLock.lock()
+	idTbl := gcFinIDTable()
+	gcFinEnsureRoomForInsertLocked(idTbl)
 	gcFinNextID++
+	if gcFinNextID == 0 {
+		gcFinNextID = 1
+	}
 	id := gcFinNextID
-	gcFinPush(gcFinEntry{
+	denseIdx := gcFinLen
+	*gcFinEntryAt(gcFinPtr, denseIdx) = gcFinEntry{
 		objBase: base,
 		fn:      fnPtr,
 		id:      id,
 		kind:    gcFinKindCleanup,
-	})
+	}
+	gcFinLen = denseIdx + 1
+	idTbl.insertNew(id, denseIdx)
 	gcFinLock.unlock()
+	keepAlive(ptr)
+	keepAlive(fnPtr)
 	return id
 }
 
@@ -670,14 +685,15 @@ func gcStopCleanup(id uint64) {
 	if id == 0 {
 		return
 	}
+	var oldEnt, oldObj, oldID unsafe.Pointer
+	var oldEntB, oldObjB, oldIDB uintptr
 	gcFinLock.lock()
-	for i := uintptr(0); i < gcFinLen; i++ {
-		e := gcFinEntryAt(gcFinPtr, i)
-		if e.kind == gcFinKindCleanup && e.id == id {
-			gcFinRemoveAt(i)
-			gcFinLock.unlock()
-			return
+	if idx, found := gcFinIDIdx.lookup(id); found {
+		gcFinRemoveAt(idx)
+		if gcFinNeedsShrinkLocked() {
+			oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB = gcFinMaybeShrinkLocked()
 		}
 	}
 	gcFinLock.unlock()
+	gcFinFreeDetached(oldEnt, oldEntB, oldObj, oldObjB, oldID, oldIDB)
 }
