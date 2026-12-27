@@ -313,3 +313,31 @@ func gcMarkFreeDetachedChunks(c *gcMarkChunk) {
 		c = next
 	}
 }
+
+// rtReadGCConcStats exports concurrent tri-color marking telemetry for runtime
+// diagnostics and latency/concurrency verification tests.
+//
+//go:nosplit
+func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, lastSTW2Ns, lastMarkNs *uint64) {
+	if cycles != nil {
+		*cycles = rtAtomicLoad64(&gcConcCycles)
+	}
+	if markedBytes != nil {
+		*markedBytes = rtAtomicLoad64(&gcConcMarkedBytes)
+	}
+	if bgBytes != nil {
+		*bgBytes = rtAtomicLoad64(&gcConcBgMarkBytes)
+	}
+	if assistBytes != nil {
+		*assistBytes = rtAtomicLoad64(&gcConcAssistBytes)
+	}
+	if lastSTW1Ns != nil {
+		*lastSTW1Ns = rtAtomicLoad64(&gcConcLastSTW1Ns)
+	}
+	if lastSTW2Ns != nil {
+		*lastSTW2Ns = rtAtomicLoad64(&gcConcLastSTW2Ns)
+	}
+	if lastMarkNs != nil {
+		*lastMarkNs = rtAtomicLoad64(&gcConcLastMarkNs)
+	}
+}

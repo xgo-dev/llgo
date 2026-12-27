@@ -466,7 +466,14 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
 			mp.mprofNextSample = 0
 		}
 	}
-	if p == nil || rtAtomicLoadRelaxed32(&gcInProgress) != 0 {
+	if p == nil {
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		if rtAtomicLoadRelaxed32(&gcInProgress) != 0 {
+			return
+		}
+	} else if rtAtomicLoadPtr(&gcCollectorM) == unsafe.Pointer(mp) {
 		return
 	}
 	if mp != nil && mp.locks > 0 {

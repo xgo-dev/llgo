@@ -469,7 +469,9 @@ func gcAccountAssist(mp *mState, allocBytes uintptr) {
 		charge = 64
 	}
 	mp.gcAssistDebt += int64(charge)
-	if mp.gcAssistDebt >= gcAssistMinWork || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
+	if mp.gcAssistDebt >= gcAssistMinWork ||
+		rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 ||
+		rtAtomicLoadRelaxed32(&gcConcState) == gcConcMarkTerm {
 		gcMutatorAssist(mp)
 	}
 }
@@ -480,41 +482,57 @@ func gcMutatorAssist(mp *mState) {
 	if mp == nil || mp.locks > 0 {
 		return
 	}
-	gcSTWCheck()
-	if rtAtomicLoadRelaxed32(&gcConcState) != gcConcMarking {
-		mp.gcAssistDebt = 0
-		return
-	}
-	if rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
-		gcConcTryMarkTerm(mp)
-		mp.gcAssistDebt = 0
-		return
-	}
-	debt := mp.gcAssistDebt
-	if debt <= 0 {
-		return
-	}
-	want := uintptr(debt)
-	if want > gcAssistMaxChunk {
-		want = gcAssistMaxChunk
-	}
-	scanned, wantTerm := gcConcScanSlice(mp, nil, want, 0, 0, false, nil)
-	if scanned > 0 {
-		rtAtomicXadd64(&gcConcAssistBytes, int64(scanned))
-		if int64(scanned) >= mp.gcAssistDebt {
-			mp.gcAssistDebt = 0
-		} else {
-			mp.gcAssistDebt -= int64(scanned)
-		}
-	} else if !wantTerm && rtAtomicLoad32(&gcMemoryLimited) != 0 && rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
-		osYield()
+	for {
 		gcSTWCheck()
-		mp.gcAssistDebt = 0
-	} else {
-		mp.gcAssistDebt = 0
-	}
-	if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
-		gcConcTryMarkTerm(mp)
+		st := rtAtomicLoadSeq32(&gcConcState)
+		if st == gcConcMarkTerm {
+			osYield()
+			continue
+		}
+		if st != gcConcMarking {
+			mp.gcAssistDebt = 0
+			return
+		}
+		if rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
+			gcConcTryMarkTerm(mp)
+			mp.gcAssistDebt = 0
+			return
+		}
+		debt := mp.gcAssistDebt
+		if debt <= 0 {
+			return
+		}
+		want := uintptr(debt)
+		if want > gcAssistMaxChunk {
+			want = gcAssistMaxChunk
+		}
+		scanned, wantTerm := gcConcScanSlice(mp, nil, want, 0, 0, false, nil)
+		if scanned > 0 {
+			rtAtomicXadd64(&gcConcAssistBytes, int64(scanned))
+			if int64(scanned) >= mp.gcAssistDebt {
+				mp.gcAssistDebt = 0
+			} else {
+				mp.gcAssistDebt -= int64(scanned)
+			}
+		}
+		if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
+			gcConcTryMarkTerm(mp)
+			mp.gcAssistDebt = 0
+			return
+		}
+		if rtAtomicLoad32(&gcMemoryLimited) != 0 {
+			target := rtAtomicLoad64(&gcNextTarget)
+			if target != ^uint64(0) && rtAtomicLoad64(&gcLiveBytes)+mp.localLiveBytes >= target {
+				if scanned == 0 {
+					osYield()
+				}
+				continue
+			}
+		}
+		if scanned == 0 {
+			mp.gcAssistDebt = 0
+		}
+		return
 	}
 }
 
@@ -710,33 +728,5 @@ func gcDriveAndWaitConcurrentCycle(self *mState, startSeq uint32) {
 			continue
 		}
 		osYield()
-	}
-}
-
-// rtReadGCConcStats exports concurrent tri-color marking telemetry for runtime
-// diagnostics and latency/concurrency verification tests.
-//
-//go:nosplit
-func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, lastSTW2Ns, lastMarkNs *uint64) {
-	if cycles != nil {
-		*cycles = rtAtomicLoad64(&gcConcCycles)
-	}
-	if markedBytes != nil {
-		*markedBytes = rtAtomicLoad64(&gcConcMarkedBytes)
-	}
-	if bgBytes != nil {
-		*bgBytes = rtAtomicLoad64(&gcConcBgMarkBytes)
-	}
-	if assistBytes != nil {
-		*assistBytes = rtAtomicLoad64(&gcConcAssistBytes)
-	}
-	if lastSTW1Ns != nil {
-		*lastSTW1Ns = rtAtomicLoad64(&gcConcLastSTW1Ns)
-	}
-	if lastSTW2Ns != nil {
-		*lastSTW2Ns = rtAtomicLoad64(&gcConcLastSTW2Ns)
-	}
-	if lastMarkNs != nil {
-		*lastMarkNs = rtAtomicLoad64(&gcConcLastMarkNs)
 	}
 }
