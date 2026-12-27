@@ -40,23 +40,9 @@ func ehUnwindResume(ex unsafe.Pointer) {
 //go:noinline
 //go:nosplit
 func ehRaisePanicVal(ef efaceWord) {
-	rtFatalWrite("panic: ")
-	if ef.typ != nil {
-		rt := (*rtABIType)(ef.typ)
-		if (rt.kind&abiKindMask) == abiKindString && ef.data != nil {
-			s := (*llgoString)(ef.data)
-			if s.ptr != nil && s.len > 0 {
-				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
-			}
-		} else if name := rtTypeName(rt); name != "" {
-			rtFatalWrite(name)
-		} else {
-			rtFatalWrite("<value>")
-		}
-	} else {
-		rtFatalWrite("nil")
-	}
-	rtFatalWrite("\n")
+	ehWriteStr("panic: ")
+	ehPrintPanicVal(ef)
+	ehWriteStr("\n")
 	osExit(2)
 }
 

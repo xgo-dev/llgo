@@ -99,7 +99,10 @@ type llgoUnwindException struct {
 	private2         uintptr
 	panicVal         efaceWord
 	prevInFlight     *llgoUnwindException
+	prevPanic        *llgoUnwindException
+	trace            *ehPanicTrace
 	recovered        uint32
+	repanicked       uint32
 	isGoexit         uint32
 	goexitCaught     uint32
 	atOutermost      uint32
@@ -235,10 +238,14 @@ func ehScanPanicPtr(raw unsafe.Pointer) {
 	if !ehIsGoException(raw) {
 		return
 	}
-	e := (*llgoUnwindException)(raw)
-	gcShade(raw)
-	if e.panicVal.data != nil {
-		gcShade(e.panicVal.data)
+	for e := (*llgoUnwindException)(raw); e != nil; e = e.prevPanic {
+		gcShade(unsafe.Pointer(e))
+		if e.panicVal.data != nil {
+			gcShade(e.panicVal.data)
+		}
+		if e.trace != nil {
+			gcShade(unsafe.Pointer(e.trace))
+		}
 	}
 }
 
@@ -250,6 +257,9 @@ func ehLinkInFlight(ex *llgoUnwindException) {
 	rtEHLock.lock()
 	ex.prevInFlight, gInFlightPanic = gInFlightPanic, ex
 	rtEHLock.unlock()
+	if ex.isGoexit == 0 && ex.trace == nil {
+		ehInitPanicChainAndTrace(ex)
+	}
 }
 
 //go:nosplit
@@ -301,28 +311,6 @@ func ehPersonalityCodePtr() unsafe.Pointer {
 		return *(*unsafe.Pointer)(fv)
 	}
 	return nil
-}
-
-//go:nosplit
-func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
-	rtFatalWrite("panic: ")
-	if ex != nil && ex.panicVal.typ != nil {
-		rt := (*rtABIType)(ex.panicVal.typ)
-		if (rt.kind&abiKindMask) == abiKindString && ex.panicVal.data != nil {
-			s := (*llgoString)(ex.panicVal.data)
-			if s.ptr != nil && s.len > 0 {
-				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
-			}
-		} else if name := rtTypeName(rt); name != "" {
-			rtFatalWrite(name)
-		} else {
-			rtFatalWrite("<value>")
-		}
-	} else {
-		rtFatalWrite("nil")
-	}
-	rtFatalWrite("\n")
-	osExit(2)
 }
 
 // ehWinUnwind performs single-pass forced unwinding over Win64 .pdata/.xdata

@@ -51,6 +51,7 @@ func rtTypeString(t unsafe.Pointer) string {
 	return "<type>"
 }
 
+//go:nosplit
 func rtABIMapTypeSize() uintptr {
 	return unsafe.Sizeof(abiMapType{})
 }
