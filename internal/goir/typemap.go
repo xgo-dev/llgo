@@ -150,6 +150,8 @@ func (m *TypeMapper) canMapRec(want Type, visiting map[TypeID]bool) bool {
 		return m.canMapRec(want.Elem(), visiting)
 	case TypeMap:
 		return m.canMapRec(want.Key(), visiting) && m.canMapRec(want.Elem(), visiting)
+	case TypeInterface:
+		return want.NumMethods() == 0
 	case TypeFunc:
 		for i := range want.NumParams() {
 			if !m.canMapRec(want.Param(i), visiting) {
@@ -353,6 +355,12 @@ func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID
 			id := m.pkg.AddMapType(keyID, elemID)
 			m.Sync()
 			return cache(id)
+		case TypeInterface:
+			if want.NumMethods() == 0 {
+				id := m.pkg.AddInterfaceType("", nil)
+				m.Sync()
+				return cache(id)
+			}
 		case TypeFunc:
 			params := make([]TypeID, want.NumParams())
 			for i := range want.NumParams() {

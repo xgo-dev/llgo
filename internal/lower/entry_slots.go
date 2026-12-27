@@ -691,6 +691,7 @@ func (fl *funcLowerer) emitNilCheckPtr(ptr ssa.ValueID, src goir.Value) {
 	}
 	nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", ptr, nilPtr)
+	fl.lirFn.Value(isNil).AddFlags(lir.FlagUnlikely)
 	bTrap := fl.lirFn.AddBlock()
 	bOK := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})

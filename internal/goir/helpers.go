@@ -3,6 +3,7 @@ package goir
 import (
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -24,8 +25,10 @@ func OpInlineCost(op Op) int32 {
 		return 0
 	case OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall:
 		return 5
-	case OpGoSpawn, OpChanSelect, OpPanic:
+	case OpGoSpawn, OpChanSelect:
 		return 40
+	case OpPanic:
+		return 1
 	case OpAlloc, OpHeapAlloc, OpSliceMake, OpMapMake, OpChanMake, OpMakeClosure, OpMakeIface:
 		return 2
 	default:
@@ -33,15 +36,98 @@ func OpInlineCost(op Op) int32 {
 	}
 }
 
+// IsRuntimeInlineHelper reports whether sym is an audited tiny hot runtime
+// helper eligible for selective cross-package inlining.
+func IsRuntimeInlineHelper(sym string) bool {
+	return rtcontract.IsCrossPkgInlineRuntimeSym(sym)
+}
+
+// ColdPanicBlocks marks live blocks in fn that unconditionally terminate in a
+// panic, noreturn trap, or BlockUnreachable without ever being able to reach a
+// BlockRet or enter a cycle. Computed by fixed-point backward induction over
+// liveBlks:
+//   - Base case: live block with BlockExit, BlockUnreachable, OpPanic, or a
+//     direct OpCall to an rtcontract.AttrNoReturn trap/fatal entrypoint.
+//   - Inductive step: live block with at least one live successor whose live
+//     successors are all marked cold.
+//
+// Because induction marks a block only after every live successor is already
+// marked cold, cycles (including infinite loops) and blocks that can reach any
+// BlockRet are guaranteed never to be marked cold.
+func ColdPanicBlocks(fn Func, liveBlks []bool) []bool {
+	n := fn.NumBlocks()
+	cold := make([]bool, n)
+	if n == 0 || len(liveBlks) < n {
+		return cold
+	}
+	var queue []ssa.BlockID
+	for bi := range n {
+		if !liveBlks[bi] {
+			continue
+		}
+		b := fn.BlockAt(bi)
+		isBase := b.Kind() == BlockExit || b.Kind() == BlockUnreachable
+		if !isBase {
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == OpPanic || (v.Op() == OpCall && rtcontract.HasAttr(v.SymName(), rtcontract.AttrNoReturn)) {
+					isBase = true
+					break
+				}
+			}
+		}
+		if isBase {
+			cold[bi] = true
+			queue = append(queue, ssa.BlockID(bi))
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		cb := fn.Block(queue[head])
+		for pi := range cb.NumPreds() {
+			p := cb.Pred(pi)
+			if int(p) < 0 || int(p) >= n || !liveBlks[p] || cold[p] {
+				continue
+			}
+			pb := fn.Block(p)
+			if pb.Kind() == BlockRet {
+				continue
+			}
+			allCold := false
+			for si := range pb.NumSuccs() {
+				s := pb.Succ(si)
+				if int(s) < 0 || int(s) >= n || !liveBlks[s] {
+					continue
+				}
+				if !cold[s] {
+					allCold = false
+					break
+				}
+				allCold = true
+			}
+			if allCold {
+				cold[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+	return cold
+}
+
 // ComputeInlineCost estimates the instruction/CFG inlining cost of fn over its
-// reachable CFG. Returns a negative value if fn has no reachable BlockRet or
-// contains an op that must never be inlined.
+// reachable CFG, excluding cold panic/trap/unreachable blocks from the hot-path
+// budget. Returns a negative value if fn has no reachable BlockRet, always
+// terminates in a panic/trap, or contains an op that must never be inlined.
 func ComputeInlineCost(fn Func) int32 {
 	if !fn.Valid() || !fn.IsDefined() {
 		return -1
 	}
 	rpo := fn.DomTree().RPO()
 	liveBlks := ConstReachableBlocks(fn)
+	coldBlks := ColdPanicBlocks(fn, liveBlks)
+	if len(coldBlks) > 0 && coldBlks[0] {
+		return -1
+	}
+	isRuntimeNoSplit := fn.IsNoSplit() && fn.SkipCrossPkgInline()
 	var cost int32
 	hasRet := false
 	for idx, bid := range rpo {
@@ -52,13 +138,36 @@ func ComputeInlineCost(fn Func) int32 {
 		if b.Kind() == BlockRet {
 			hasRet = true
 		}
-		if idx > 0 {
+		isCold := coldBlks[bid]
+		if !isCold && idx > 0 {
 			cost += 2
 		}
 		for vi := range b.NumValues() {
-			c := OpInlineCost(b.Value(vi).Op())
+			v := b.Value(vi)
+			op := v.Op()
+			c := OpInlineCost(op)
 			if c < 0 {
 				return -1
+			}
+			if isCold && op != OpGoSpawn && op != OpChanSelect {
+				continue
+			}
+			switch op {
+			case OpNilCheck:
+				if v.HasFlag(FlagNonNil) || isRuntimeNoSplit {
+					c = 0
+				}
+			case OpBoundsCheck, OpSliceBoundsCheck:
+				if v.HasFlag(FlagInBounds) || isRuntimeNoSplit {
+					c = 0
+				}
+			case OpCall:
+				sym := v.SymName()
+				if sym == "internal/abi.NoEscape" {
+					c = 0
+				} else if rtcontract.HasHardwareIntrinsic(sym, nil) {
+					c = 1
+				}
 			}
 			cost += c
 		}

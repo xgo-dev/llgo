@@ -52,6 +52,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				srcNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", srcTab, nullPtr)
 				tabIsNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tabPtr, nullPtr)
 				failed := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", srcNonNil, tabIsNil)
+				fl.lirFn.Value(failed).AddFlags(lir.FlagUnlikely)
 				bFail := fl.lirFn.AddBlock()
 				bOK := fl.lirFn.AddBlock()
 				fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{failed}, []ssa.BlockID{bFail, bOK})
@@ -219,6 +220,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		}
 		bHit := fl.lirFn.AddBlock()
 		bFail := fl.lirFn.AddBlock()
+		fl.lirFn.Value(ok).AddFlags(lir.FlagLikely)
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 		pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
 		fl.finishPanicBlock(bFail, pCall, v)
@@ -380,6 +382,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 
 	bHit := fl.lirFn.AddBlock()
 	bFail := fl.lirFn.AddBlock()
+	fl.lirFn.Value(ok).AddFlags(lir.FlagLikely)
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 	pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
 	fl.finishPanicBlock(bFail, pCall, v)

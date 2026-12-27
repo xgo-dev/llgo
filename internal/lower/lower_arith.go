@@ -177,6 +177,7 @@ func maskConst(val int64, width int64) uint64 {
 
 func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, src goir.Value) {
 	fl.setValDebug(pCall, src)
+	fl.lirFn.Value(pCall).AddFlags(lir.FlagCold)
 	if fl.hasDefer {
 		fl.markSafepoint(pCall, nil)
 		bNorm := fl.lirFn.AddBlock()
@@ -193,6 +194,9 @@ func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, s
 }
 
 func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, src goir.Value) {
+	if fl.lirFn.Value(cond).Op != lir.OpConstInt {
+		fl.lirFn.Value(cond).AddFlags(lir.FlagUnlikely)
+	}
 	bPanic := fl.lirFn.AddBlock()
 	bCont := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bPanic, bCont})
@@ -495,6 +499,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if arrLen := dstT.Elem().ArrayLen(); arrLen > 0 {
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
 			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
+			fl.lirFn.Value(oob).AddFlags(lir.FlagUnlikely)
 			bTrap := fl.lirFn.AddBlock()
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
@@ -513,6 +518,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if arrLen := dstT.ArrayLen(); arrLen > 0 {
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
 			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
+			fl.lirFn.Value(oob).AddFlags(lir.FlagUnlikely)
 			bTrap := fl.lirFn.AddBlock()
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})

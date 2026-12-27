@@ -2,6 +2,7 @@ package dag
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -64,13 +65,17 @@ func (d *Driver) lowerPackageToCGU(
 		return nil, 0, 0, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
 	}
 	work := gpkg.Derive()
-	var readFn func(string) (goir.Func, bool)
+	var readFn, readRuntimeFn func(string) (goir.Func, bool)
 	if br != nil {
 		readFn = br.read
+		if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
+			readRuntimeFn = br.readRuntime
+		}
 	}
 	if err := opt.RunOn(work, prep.facts, opt.Options{
-		Target:   prep.spec,
-		ReadBody: readFn,
+		Target:          prep.spec,
+		ReadBody:        readFn,
+		ReadRuntimeBody: readRuntimeFn,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -226,6 +231,9 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.pkgCfg = StringOverridesConfig(baseCodegenCfg, prep.pkgOverrides[pPath])
 				if pPath == prep.entryPkgPath {
 					pl.pkgCfg = StartupConfig(pl.pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
+				}
+				if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pPath) {
+					pl.pkgCfg = runtimeInlineConfig(pl.pkgCfg, prep.l2ByPkg["runtime"].l2Key)
 				}
 				pl.sliceHash = prep.facts.SliceHash(pPath)
 				pkgShardOpts := d.shardOpts
@@ -509,9 +517,39 @@ func (d *Driver) compileReachableCGUs(
 }
 
 type bodyReader struct {
-	mu       sync.Mutex
-	firstErr error
-	read     func(sym string) (goir.Func, bool)
+	mu          sync.Mutex
+	firstErr    error
+	read        func(sym string) (goir.Func, bool)
+	readRuntime func(sym string) (goir.Func, bool)
+}
+
+func pkgUsesRuntimeInlineHelpers(prep *preparedBuild, pkgPath string) bool {
+	if prep == nil || pkgPath == "" || pkgPath == "runtime" || prep.l2ByPkg["runtime"] == nil {
+		return false
+	}
+	switch pkgPath {
+	case "sync", "sync/atomic", "reflect", "internal/abi", "crypto/subtle", "internal/runtime/sys":
+		return true
+	}
+	if node := prep.nodeByPkg[pkgPath]; node != nil {
+		for _, imp := range node.Imports {
+			switch imp {
+			case "runtime", "internal/abi", "internal/runtime/sys":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runtimeInlineConfig(config [32]byte, rtL2Key [32]byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("llgo-rt-inline-v1\x00"))
+	h.Write(config[:])
+	h.Write(rtL2Key[:])
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
 }
 
 func (b *bodyReader) err() error {
@@ -575,6 +613,28 @@ func (d *Driver) makeBodyReader(
 			}
 		}
 		return goir.Func{}, false
+	}
+	if prep.l2ByPkg["runtime"] != nil {
+		var rtOnce sync.Once
+		var rtPkg *goir.Package
+		br.readRuntime = func(sym string) (goir.Func, bool) {
+			if br.err() != nil || !goir.IsRuntimeInlineHelper(sym) {
+				return goir.Func{}, false
+			}
+			rtOnce.Do(func() {
+				p, err := d.loadExportGoIR(ctx, cfg, prep, "runtime", diskCache)
+				if err != nil {
+					br.recordErr(fmt.Errorf("dag: materialize runtime body %s: %w", sym, err))
+					return
+				}
+				rtPkg = p
+			})
+			if rtPkg == nil {
+				return goir.Func{}, false
+			}
+			fn := rtPkg.Func(sym)
+			return fn, fn.Valid() && fn.IsDefined()
+		}
 	}
 	return br
 }

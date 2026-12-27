@@ -337,7 +337,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	indirectCallSigs := make(map[string]struct{})
 	nonEscSpawnDefer := collectNonEscapingSpawnOrDeferVals(f)
 
-	var inlineCost int32
 	disallowInline := false
 
 	for bi := range f.NumBlocks() {
@@ -349,10 +348,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 		for vi := range blk.NumValues() {
 			v := f.Value(blk.ValueID(vi))
 			op := v.Op()
-			if c := OpInlineCost(op); c < 0 {
+			if OpInlineCost(op) < 0 {
 				disallowInline = true
-			} else {
-				inlineCost += c
 			}
 
 			if IsLocalSafepointValue(v) {
@@ -536,7 +533,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				disallowInline = true
 			case OpPanic:
 				fs.RuntimeInit |= UsesPanic
-				disallowInline = true
 				if v.NumArgs() >= 1 {
 					argT := v.Arg(0).Type()
 					if argT.Valid() && argT.Kind() != TypeInterface && !isNonDataKind(argT.Kind()) {
@@ -580,7 +576,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	fs.HasLoop = f.HasLoops()
 	fs.SuppressLoopPreempt = f.SuppressLoopPreempt() || f.IsNoSplit() || p.Policy().SuppressLoopPreempt()
-	if fs.HasLoop {
+	inlineCost := ComputeInlineCost(f)
+	if inlineCost < 0 {
+		disallowInline = true
+	} else if fs.HasLoop {
 		inlineCost += 20
 	}
 

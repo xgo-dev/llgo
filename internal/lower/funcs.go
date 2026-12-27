@@ -252,6 +252,8 @@ type funcLowerer struct {
 	slicePtrCache   map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
 	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
 	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
+	coldBlocks      []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
+	inColdBlock     bool                        // True while lowering a block in coldBlocks
 
 	// Defer / EH state
 	hasDefer        bool
@@ -355,8 +357,9 @@ func (fl *funcLowerer) run() error {
 	}
 	b0 := fl.entryBlk[0]
 
-	// Compute RPO once and reuse it for both entry-slot scanning and lowering.
+	// Compute RPO and cold panic/trap blocks once for entry-slot scanning and lowering.
 	rpo := fl.goFn.DomTree().RPO()
+	fl.coldBlocks = goir.ColdPanicBlocks(fl.goFn, goir.ConstReachableBlocks(fl.goFn))
 
 	// 1. Emit ParamSRet at physical index 0 (if present), followed by GoIR OpParams.
 	if fl.lsig.hasSRet {
@@ -424,11 +427,15 @@ func (fl *funcLowerer) run() error {
 		}
 		gb := fl.goFn.BlockAt(bi)
 		fl.curBlk = fl.entryBlk[bi]
+		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
 			if err := fl.lowerValue(v); err != nil {
 				return err
+			}
+			if fl.inColdBlock {
+				fl.markColdCallsFrom(beforeVals)
 			}
 			fl.stampLoweredLoc(beforeVals, v)
 			fl.postLowerValue(gb, vi, v, beforeVals)
@@ -661,11 +668,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockPlain, nil, succs)
 
 	case goir.BlockIf:
-		cond := fl.getVal(gb.Control(0))
-		if fl.goFn.Value(gb.Control(0)).HasFlag(goir.FlagUnlikely) {
-			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
-			cond = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", cond, cFalse)
-		}
+		cond := fl.lowerColdBlockIfCond(gb, fl.getVal(gb.Control(0)))
 		succs := fl.recordOutgoingEdges(gb)
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
 
@@ -710,30 +713,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		}
 
 	case goir.BlockExit:
-		payload := fl.getVal(gb.Control(0))
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gopanic", payload)
-		if fl.pl.opts.DebugInfo {
-			if tl := fl.pl.mapLoc(gb.TermLoc()); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
-				fl.lirFn.Value(callID).SetLoc(tl)
-			}
-			if ti := gb.TermInlSite(); ti != 0 {
-				fl.lirFn.Value(callID).SetInlSite(ti)
-			}
-		}
-		fl.markSafepoint(callID, nil)
-		if fl.hasDefer {
-			bNorm := fl.lirFn.AddBlock()
-			bLPad := fl.lirFn.AddBlock()
-			fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
-			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-
-			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-			fl.routeUnwindToDeferDrain(bLPad, ex)
-		} else {
-			fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
-		}
+		fl.lowerBlockExit(gb)
 
 	case goir.BlockUnreachable:
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)

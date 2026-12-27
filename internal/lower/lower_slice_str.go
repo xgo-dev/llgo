@@ -632,6 +632,7 @@ func (fl *funcLowerer) lowerBoundsCheck(v goir.Value) error {
 		lenW := fl.coerceToWord(lenGo, lenRaw)
 		oob = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGE, "", idxW, lenW)
 	}
+	fl.lirFn.Value(oob).AddFlags(lir.FlagUnlikely)
 	bTrap := fl.lirFn.AddBlock()
 	bOK := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
@@ -688,6 +689,7 @@ func (fl *funcLowerer) lowerSliceBoundsCheck(v goir.Value) error {
 		badHi := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[1], args64[2])
 		badLo := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[0], args64[1])
 		oob := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", badHi, badLo)
+		fl.lirFn.Value(oob).AddFlags(lir.FlagUnlikely)
 		bTrap := fl.lirFn.AddBlock()
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
@@ -711,6 +713,7 @@ func (fl *funcLowerer) lowerSliceBoundsCheck(v goir.Value) error {
 	}
 	if nArgs == 2 {
 		oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args64[0], args64[1])
+		fl.lirFn.Value(oob).AddFlags(lir.FlagUnlikely)
 		bTrap := fl.lirFn.AddBlock()
 		bOK := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})

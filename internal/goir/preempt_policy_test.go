@@ -199,3 +199,92 @@ func normalLoop(n int) int {
 		t.Fatalf("expected runtime.SetFinalizer call to set UsesGoSpawn; got ok=%v fs=%+v", ok, finFS)
 	}
 }
+
+func TestLoopMaySpinOrBlockIgnoresColdPanicGuardExits(t *testing.T) {
+	const src = `package guardloop
+
+type box struct {
+	self *box
+	n    int
+}
+
+func CountedWithColdPanicGuard(b *box, xs []int) int {
+	sum := 0
+	for i := 0; i < len(xs); i++ {
+		if b.self != b {
+			panic("copied box")
+		}
+		sum += xs[i]
+	}
+	return sum
+}
+
+func InfiniteWithOnlyColdPanicExit(b *box) int {
+	for {
+		if b.self != b {
+			panic("copied box")
+		}
+		b.n++
+	}
+}
+`
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "guardloop.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := directive.ParseFile(fset, file, spec.GOOS, spec.GOARCH, directive.ScopeUser)
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+	}
+	tcfg := types.Config{
+		Target:    spec,
+		GoVersion: "go1.24",
+		Scope:     directive.ScopeUser,
+	}
+	tpkg, err := tcfg.Check(fset, "example.com/guardloop", []*ast.File{file}, []*directive.FileDirectives{fd}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:         []*directive.FileDirectives{fd},
+		GOOS:         spec.GOOS,
+		GOARCH:       spec.GOARCH,
+		Scope:        directive.ScopeUser,
+		GoWordSize:   spec.WordSize(),
+		PhysAddrSize: spec.PtrSize(),
+	}, tpkg, fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fnCounted := pkg.Func("example.com/guardloop.CountedWithColdPanicGuard")
+	dtC := fnCounted.DomTree()
+	loopsC := fnCounted.Loops()
+	if len(loopsC) != 1 {
+		t.Fatalf("CountedWithColdPanicGuard loops = %d, want 1", len(loopsC))
+	}
+	if goir.LoopMaySpinOrBlock(fnCounted, dtC, loopsC[0], loopsC, nil, nil) {
+		t.Fatal("counted loop with cold panic guard exit must not be classified as spin-wait")
+	}
+
+	fnInf := pkg.Func("example.com/guardloop.InfiniteWithOnlyColdPanicExit")
+	dtI := fnInf.DomTree()
+	loopsI := fnInf.Loops()
+	if len(loopsI) != 1 {
+		t.Fatalf("InfiniteWithOnlyColdPanicExit loops = %d, want 1", len(loopsI))
+	}
+	if !goir.LoopMaySpinOrBlock(fnInf, dtI, loopsI[0], loopsI, nil, nil) {
+		t.Fatal("infinite loop whose only exit is a cold panic guard must be classified as spin-wait")
+	}
+}
