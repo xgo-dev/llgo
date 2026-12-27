@@ -20,9 +20,10 @@
 //     - Saturated multi-P with unpolled netpoll waiter -> preempts and polls.
 //     - Idle-P with GC STW requested -> BitSTW preempts and STW completes.
 //     - Saturated multi-P with returning syscall P waiter -> preempts and hands off.
-//     - Idle-P with mainG pinned under a child step -> preempts and resumes mainG.
+//     - Idle-P with retired P after GOMAXPROCS shrink -> preempts to release retired P.
+//     - Idle-P with mainG pinned under a child step (!isMainCoro) -> preempts and resumes mainG.
 //
-// Negative mutants (all 8 deterministically caught with counterexample traces):
+// Negative mutants (all 10 deterministically caught with counterexample traces):
 //  1. idleMutLegacyAnyTimerPreempts: preempts on rtTimerCount() > 0 (future timer).
 //  2. idleMutLegacyAnyNetpollPreempts: preempts on rtPollWaiterCount() > 0 with idle P.
 //  3. idleMutPreemptDespiteIdleP: preempts compute M on runnable sibling despite idle P.
@@ -32,6 +33,8 @@
 //  7. idleMutSkipSTWWhenIdleP: suppresses GC STW preemption when an idle P exists.
 //  8. idleMutSkipMainUnderChildWhenIdleP: omits main-under-child preemption when idle P exists.
 //  9. idleMutArmPLessM: arms a P-less M in mCStateGo -> poisons rtPreemptFlag with no loop backedge to clear it.
+//
+// 10. idleMutSkipRetiredP: omits retired-P preemption after GOMAXPROCS shrink when an idle P exists.
 package coro_test
 
 import (
@@ -53,11 +56,13 @@ const (
 	idleMutSkipSTWWhenIdleP
 	idleMutSkipMainUnderChildWhenIdleP
 	idleMutArmPLessM
+	idleMutSkipRetiredP
 )
 
-// idleSysmonDecision mirrors rtPreemptSysmonTick's exact preemption predicate
+// idleSysmonInput mirrors rtPreemptSysmonTick's exact preemption predicate
 // (with optional fault injection for negative mutants).
 type idleSysmonInput struct {
+	multiM             bool
 	hasIdleP           bool
 	runnableWaiting    bool
 	pWaiter            bool
@@ -66,7 +71,10 @@ type idleSysmonInput struct {
 	hasIdleTimerPoller bool
 	hasPollWaiter      bool
 	netpollCovered     bool
-	mainUnderChild     bool
+	retiredP           bool
+	isMain             bool
+	inStepG            bool
+	isMainCoro         bool
 }
 
 func evalIdleSysmonShouldPreempt(in idleSysmonInput, mut idlePreemptMutant) bool {
@@ -100,8 +108,10 @@ func evalIdleSysmonShouldPreempt(in idleSysmonInput, mut idlePreemptMutant) bool
 		runnableNeedsPreempt = !in.hasIdleP && (in.runnableWaiting || pWaitNeeds)
 	}
 
-	mainNeeds := in.mainUnderChild && mut != idleMutSkipMainUnderChildWhenIdleP
-	return runnableNeedsPreempt || timerNeedsPreempt || unpolledNetpoll || mainNeeds
+	retiredNeeds := in.multiM && in.retiredP && mut != idleMutSkipRetiredP
+	mainUnderChild := in.isMain && in.inStepG && (!in.multiM || !in.isMainCoro)
+	mainNeeds := mainUnderChild && mut != idleMutSkipMainUnderChildWhenIdleP
+	return runnableNeedsPreempt || timerNeedsPreempt || unpolledNetpoll || retiredNeeds || mainNeeds
 }
 
 // evalIdleSysmonCanArmM mirrors rtPreemptSysmonTick's per-M eligibility check:
@@ -233,12 +243,16 @@ func exploreIdleCoreEfficiencyModel(cs idleEffCase, mut idlePreemptMutant) (stat
 				kicked = true
 			}
 			in := idleSysmonInput{
+				multiM:             true,
 				hasIdleP:           hasIdleP,
 				runnableWaiting:    s.siblingState == 0,
 				hasFutureTimer:     true, // active 10s timer throughout compute
 				hasIdleTimerPoller: s.netpollCovered,
 				hasPollWaiter:      true, // active idle TCP listener throughout compute
 				netpollCovered:     s.netpollCovered,
+				isMain:             true,
+				inStepG:            true,
+				isMainCoro:         true, // normal rtRunMain execution must NOT trigger mainUnderChild
 			}
 			if s.computeQuanta < 3 && !s.armedCoreA {
 				if s.sysmonStalled == 0 {
@@ -290,7 +304,7 @@ func exploreIdleCoreEfficiencyModel(cs idleEffCase, mut idlePreemptMutant) (stat
 	return len(visited), "", nil
 }
 
-// --- Sub-model 2: Bounded Liveness across all 8 required preemption triggers ---
+// --- Sub-model 2: Bounded Liveness across all 9 required preemption triggers ---
 
 type idleLivenessScenario uint8
 
@@ -302,6 +316,7 @@ const (
 	scSaturatedUnpolledNetpoll
 	scIdlePGCSTW
 	scSaturatedPWaiter
+	scIdlePRetiredP
 	scIdlePMainUnderChild
 )
 
@@ -321,6 +336,8 @@ func (sc idleLivenessScenario) String() string {
 		return "IdleP_GCSTW"
 	case scSaturatedPWaiter:
 		return "Saturated_PWaiter"
+	case scIdlePRetiredP:
+		return "IdleP_RetiredP"
 	case scIdlePMainUnderChild:
 		return "IdleP_MainUnderChild"
 	default:
@@ -453,30 +470,52 @@ func exploreIdleCoreLivenessModel(sc idleLivenessScenario, mut idlePreemptMutant
 				in := idleSysmonInput{}
 				switch sc {
 				case scSinglePRunnable:
+					in.multiM = true
 					in.hasIdleP = false
 					in.runnableWaiting = true
+					in.isMainCoro = true
 				case scMultiPSaturatedRunnable:
+					in.multiM = true
 					in.hasIdleP = false
 					in.runnableWaiting = true
+					in.isMainCoro = true
 				case scSinglePFutureThenDueTimer:
+					in.multiM = true
 					in.hasIdleP = false
 					in.hasFutureTimer = s.timerState == 1
 					in.timerDue = s.timerState == 2
+					in.isMainCoro = true
 				case scIdlePDueTimerNoPoller:
+					in.multiM = true
 					in.hasIdleP = true
 					in.hasFutureTimer = s.timerState == 1
 					in.timerDue = s.timerState == 2
 					in.hasIdleTimerPoller = false
+					in.isMainCoro = true
 				case scSaturatedUnpolledNetpoll:
+					in.multiM = true
 					in.hasIdleP = false
 					in.hasPollWaiter = true
 					in.netpollCovered = false
+					in.isMainCoro = true
 				case scSaturatedPWaiter:
+					in.multiM = true
 					in.hasIdleP = false
 					in.pWaiter = true
-				case scIdlePMainUnderChild:
+					in.isMainCoro = true
+				case scIdlePRetiredP:
+					in.multiM = true
 					in.hasIdleP = true
-					in.mainUnderChild = true
+					in.retiredP = true
+					in.isMainCoro = true
+				case scIdlePMainUnderChild:
+					// Non-rtRunMain / init entry path where !isMainCoro pins
+					// mainG on gMainM's OS stack underneath rtStepG.
+					in.multiM = true
+					in.hasIdleP = true
+					in.isMain = true
+					in.inStepG = true
+					in.isMainCoro = false
 				}
 				if evalIdleSysmonShouldPreempt(in, mut) {
 					ns := s
@@ -534,7 +573,7 @@ func exploreIdleCoreLivenessModel(sc idleLivenessScenario, mut idlePreemptMutant
 
 // TestFormalPreemptIdleCoreModel exhaustively verifies both zero-spurious-
 // preemption efficiency when idle Ps exist and bounded liveness across all
-// preemption triggers, plus 8 negative mutants catching both efficiency and
+// preemption triggers, plus 10 negative mutants catching both efficiency and
 // liveness regressions.
 func TestFormalPreemptIdleCoreModel(t *testing.T) {
 	totalStates := 0
@@ -562,6 +601,7 @@ func TestFormalPreemptIdleCoreModel(t *testing.T) {
 		scSaturatedUnpolledNetpoll,
 		scIdlePGCSTW,
 		scSaturatedPWaiter,
+		scIdlePRetiredP,
 		scIdlePMainUnderChild,
 	}
 	for _, sc := range allLiveScenarios {
@@ -572,7 +612,7 @@ func TestFormalPreemptIdleCoreModel(t *testing.T) {
 		}
 		totalStates += st
 	}
-	t.Logf("Idle-P preemption reference model GREEN: %d reachable states across 2 efficiency + 8 liveness models, 0 violations, 0 deadlocks",
+	t.Logf("Idle-P preemption reference model GREEN: %d reachable states across 2 efficiency + 9 liveness models, 0 violations, 0 deadlocks",
 		totalStates)
 
 	// Negative efficiency mutants.
@@ -605,6 +645,7 @@ func TestFormalPreemptIdleCoreModel(t *testing.T) {
 		{"Mutant7_SkipSTWWhenIdleP", scIdlePGCSTW, idleMutSkipSTWWhenIdleP},
 		{"Mutant8_SkipMainUnderChildWhenIdleP", scIdlePMainUnderChild, idleMutSkipMainUnderChildWhenIdleP},
 		{"Mutant9_ArmPLessMPoisonsFlag", scMultiPSaturatedRunnable, idleMutArmPLessM},
+		{"Mutant10_SkipRetiredP", scIdlePRetiredP, idleMutSkipRetiredP},
 	}
 	for _, tc := range liveMutants {
 		st, viol, tr := exploreIdleCoreLivenessModel(tc.sc, tc.mut)

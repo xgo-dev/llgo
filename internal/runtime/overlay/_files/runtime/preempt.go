@@ -247,7 +247,6 @@ func rtPreemptAfterGC() {
 //go:noinline
 //go:nosplit
 func rtPreemptCheck() bool {
-	rtStatIncPreemptCheck()
 	gcSTWCheck()
 	mp := gTLS.m
 	if mp == nil || mp.id < 0 || mp.locks > 0 ||
@@ -261,6 +260,7 @@ func rtPreemptCheck() bool {
 	if !rtPreemptClearM(mp) {
 		return false
 	}
+	rtStatIncPreemptCheck()
 	if gp.isCoro {
 		return false
 	}
@@ -274,11 +274,20 @@ func rtPreemptCheck() bool {
 		}
 		gp.parked = false
 		gp.waitReason = waitReasonGosched
-		// Force the next scheduler dispatch tick to poll due timers and
-		// unpolled netpoll immediately instead of waiting up to 64 ticks.
-		mp.schedPollTicks |= 63
-		if pp := (*pState)(mp.p); pp != nil {
-			pp.schedTick |= 63
+		// Force the next scheduler dispatch tick to poll timers/netpoll
+		// immediately only when a timer is due or netpoll has no active
+		// poller, avoiding extra poll syscalls on sibling-only preemptions.
+		needSysPoll := rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0
+		if !needSysPoll && rtTimerCount() > 0 {
+			if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= osNanotime() {
+				needSysPoll = true
+			}
+		}
+		if needSysPoll {
+			mp.schedPollTicks |= 63
+			if pp := (*pState)(mp.p); pp != nil {
+				pp.schedTick |= 63
+			}
 		}
 		rtStatIncPreemptSuspend()
 		return true
@@ -298,7 +307,6 @@ func rtPreemptCheck() bool {
 //go:noinline
 //go:nosplit
 func preemptPoll() {
-	rtStatIncPreemptPoll()
 	gcSTWCheck()
 	mp := gTLS.m
 	if mp == nil || mp.id < 0 || mp.locks > 0 ||
@@ -312,6 +320,7 @@ func preemptPoll() {
 	if !rtPreemptClearM(mp) {
 		return
 	}
+	rtStatIncPreemptPoll()
 	if gp.isCoro {
 		return
 	}
@@ -387,7 +396,7 @@ func rtPreemptSysmonTick(now int64) bool {
 	unpolledNetpoll := !hasIdleP && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 	runnableNeedsPreempt := !hasIdleP && (rtPreemptAnyRunnable() || rtAtomicLoadRelaxed32(&rtPWaiters) > 0)
 	anyWork := runnableNeedsPreempt || timerNeedsPreempt || unpolledNetpoll
-	needFast := !hasIdleP && timerSoon
+	needFast := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.id < 0 {
 			continue
@@ -415,6 +424,11 @@ func rtPreemptSysmonTick(now int64) bool {
 			(!multiM || !rtSched.mainG.isMainCoro)
 		shouldPreempt := anyWork || retiredP || mainUnderChild
 		if !shouldPreempt {
+			// Only keep sysmon at fast cadence ahead of an upcoming timer when
+			// an M is actually stalled on a saturated scheduler.
+			if !hasIdleP && timerSoon && elapsed >= rtPreemptQuantumNs/2 {
+				needFast = true
+			}
 			continue
 		}
 		if elapsed >= rtPreemptQuantumNs {

@@ -3,16 +3,21 @@
 package runtime
 
 // rtPreemptStatsBlock holds exact cold-path counters for cooperative loop
-// preemption and GC STW preemption signals, padded on both sides to prevent
-// false sharing with rtPreemptFlag and neighboring scheduler globals.
+// preemption and GC STW preemption signals, with each counter isolated on its
+// own 64-byte cache line to avoid false sharing with rtPreemptFlag, neighboring
+// globals, or concurrent sysmon/GC/mutator updates.
 type rtPreemptStatsBlock struct {
 	_padPre  [64]byte
 	arms     uint64
+	_pad0    [56]byte
 	checks   uint64
+	_pad1    [56]byte
 	suspends uint64
+	_pad2    [56]byte
 	polls    uint64
+	_pad3    [56]byte
 	stws     uint64
-	_padPost [64]byte
+	_padPost [56]byte
 }
 
 var rtPreemptStats rtPreemptStatsBlock

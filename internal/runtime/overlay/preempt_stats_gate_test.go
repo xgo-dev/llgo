@@ -193,17 +193,7 @@ func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
 			}
 
 			asmIdx := newAsmIndex(asm, tc.arch)
-			for _, sym := range []string{
-				"runtime.rtStepG",
-				"runtime.rtStepGResume",
-				"runtime.pRunqPut",
-				"runtime.pRunqGet",
-				"runtime.goreadyMode",
-				"runtime.rtWakeP",
-				"runtime.rtFindRunnableFast",
-				"runtime.gcAllocObject",
-				"runtime.selectgo",
-			} {
+			for _, sym := range preemptStatsHotPathSyms {
 				fn, ferr := asmIdx.parseFunc(sym)
 				if ferr != nil {
 					t.Fatalf("%s: %v", tc.triple, ferr)
@@ -213,7 +203,12 @@ func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
 				}
 			}
 
-			for _, sym := range []string{"runtime.rtPreemptCheck", "runtime.preemptPoll"} {
+			for _, sym := range []string{
+				"runtime.rtPreemptArmM",
+				"runtime.rtPreemptCheck",
+				"runtime.preemptPoll",
+				"runtime.rtPreemptSetSTW",
+			} {
 				fn, ferr := asmIdx.parseFunc(sym)
 				if ferr != nil {
 					t.Fatalf("%s: %v", tc.triple, ferr)
@@ -230,7 +225,8 @@ func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
 				}
 			}
 
-			t.Logf("[%s] preempt stats zero-hot-path-overhead gate PASSED: 0 hot-path refs across 9 core functions, cold-path stats verified", tc.triple)
+			t.Logf("[%s] preempt stats zero-hot-path-overhead gate PASSED: 0 hot-path refs across %d core functions, all 4 cold-path stats verified",
+				tc.triple, len(preemptStatsHotPathSyms))
 		})
 	}
 

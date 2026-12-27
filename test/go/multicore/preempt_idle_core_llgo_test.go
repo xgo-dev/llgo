@@ -109,7 +109,7 @@ func TestPreemptIdleCore(t *testing.T) {
 		if chunks == 0 || acc == 0 {
 			t.Fatalf("unexpected compute result: chunks=%d acc=%d", chunks, acc)
 		}
-		if delta.arms != 0 || delta.suspends != 0 || delta.polls != 0 || (delta.stws == 0 && delta.checks != 0) {
+		if delta.arms != 0 || delta.suspends != 0 || (delta.stws == 0 && (delta.checks != 0 || delta.polls != 0)) {
 			t.Fatalf("spurious preemption during %v idle-core compute (chunks=%d): arms=%d checks=%d suspends=%d polls=%d stws=%d",
 				elapsed, chunks, delta.arms, delta.checks, delta.suspends, delta.polls, delta.stws)
 		}
@@ -227,8 +227,8 @@ func TestPreemptIdleCore(t *testing.T) {
 			t.Fatalf("expected >= 1 preemption arm and suspend on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d polls=%d stws=%d",
 				delta.arms, delta.checks, delta.suspends, delta.polls, delta.stws)
 		}
-		if delta.arms > 16 || delta.checks > 4096 {
-			t.Fatalf("excessive preemption overhead on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d (want arms<=16, checks<=4096)",
+		if delta.arms > 16 || delta.checks > 16 {
+			t.Fatalf("excessive preemption overhead on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d (want arms<=16, checks<=16)",
 				delta.arms, delta.checks, delta.suspends)
 		}
 		t.Logf("saturated GOMAXPROCS(2) extra runnable fairness: arms=%d checks=%d suspends=%d",
