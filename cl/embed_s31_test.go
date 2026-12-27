@@ -1133,3 +1133,130 @@ func TestC3WifiLink(t *testing.T) {
 	)
 	buildTargetELF(t, "esp32c3-flash", "./testdata/esp-link/c3-wifi", t.TempDir())
 }
+
+// esp32s31ConsoleTarget is the full esp32s31 profile: its device C sends the
+// Go console to the USB-Serial/JTAG console, which is what the demo goldens
+// capture.
+var esp32s31ConsoleTarget = espEmuTarget{
+	target:     "esp32s31",
+	emuArg:     "esp32s31",
+	imageID:    0x0020,
+	flashOff:   0x2000,
+	ramWindows: [][2]uint64{{0x2f000000, 0x2f080000}},
+}
+
+// buildDemoELF builds a _demo program in its own module directory. The
+// caller must pass an absolute demoDir so paths resolved before the chdir
+// stay valid afterwards.
+func buildDemoELF(t *testing.T, target, demoDir string) string {
+	t.Helper()
+	elfPath := filepath.Join(t.TempDir(), "app.elf")
+	conf := build.NewDefaultConf(build.ModeBuild)
+	conf.Target = target
+	conf.OutFile = elfPath
+	t.Chdir(demoDir)
+	if _, err := build.Do([]string{"."}, conf); err != nil {
+		t.Fatalf("build %s failed: %v", demoDir, err)
+	}
+	return elfPath
+}
+
+// filterEspEmuDemoOutput keeps the marker-bounded application window,
+// stripping CRLF line endings, emulator log lines and the non-golden
+// bm-bench measurement lines, matching the README comparison pipeline.
+func filterEspEmuDemoOutput(raw, start, end string) string {
+	var kept []string
+	inWindow := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, start) {
+			inWindow = true
+		}
+		if !inWindow {
+			continue
+		}
+		if !espEmuLogLine.MatchString(line) && !strings.HasPrefix(line, "bm-bench") {
+			kept = append(kept, line)
+		}
+		if strings.HasPrefix(line, end) {
+			break
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return strings.Join(kept, "\n") + "\n"
+}
+
+// runEspEmuDemoGolden boots a full esp32s31 demo image on the USB-Serial/JTAG
+// console and compares the marker-bounded output with its golden file.
+func runEspEmuDemoGolden(t *testing.T, emu string, tgt espEmuTarget, elfPath, goldenPath, start, end string) {
+	t.Helper()
+	_, expected, err := cltest.ReadGolden(goldenPath)
+	if err != nil {
+		t.Fatal("ReadGolden failed:", err)
+	}
+	imgPath := filepath.Join(t.TempDir(), "flash.bin")
+	buildESPEmuFlashImage(t, tgt, elfPath, imgPath)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, emu,
+		"--chip", tgt.emuArg, "--firmware", imgPath,
+		"--console", "usb-jtag", "--timeout", "90s",
+		"--exit-on", end)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("esp-emu failed: %v\n%s", err, espOutputTail(buf.String()))
+	}
+	raw := buf.String()
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "fatal error" || strings.HasPrefix(line, "fatal error:") || strings.HasPrefix(line, "panic:") {
+			t.Fatalf("emulator runtime failure: %s\n%s", line, espOutputTail(raw))
+		}
+	}
+	filtered := filterEspEmuDemoOutput(raw, start, end)
+	if test.Diff(t, goldenPath+".new", normalizeGoldenOutput(filtered), normalizeGoldenOutput(string(expected))) {
+		t.Fatal("unexpected output")
+	}
+}
+
+// TestS31PeriphGolden runs _demo/esp-baremetal-periph under esp-emu and pins
+// the gpio/i2c/spi/uart/adc/i2s/touch/temp register sequence and the model's
+// deterministic answers against its golden file.
+func TestS31PeriphGolden(t *testing.T) {
+	requireEmbedTest(t)
+	emu, ok := findEspEmu()
+	if !ok {
+		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
+	}
+	demoDir, err := filepath.Abs(filepath.Join("..", "_demo", "esp-baremetal-periph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goldenPath := filepath.Join(demoDir, "golden", "esp32s31.txt")
+	elfPath := buildDemoELF(t, "esp32s31", demoDir)
+	runEspEmuDemoGolden(t, emu, esp32s31ConsoleTarget, elfPath, goldenPath,
+		"esp-baremetal-periph:", "esp-baremetal-periph: done")
+}
+
+// TestS31InitSmokeGolden runs _demo/esp-init-smoke under esp-emu and pins the
+// package-init and var-init shape checks against its golden file.
+func TestS31InitSmokeGolden(t *testing.T) {
+	requireEmbedTest(t)
+	emu, ok := findEspEmu()
+	if !ok {
+		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
+	}
+	demoDir, err := filepath.Abs(filepath.Join("..", "_demo", "esp-init-smoke"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goldenPath := filepath.Join(demoDir, "golden", "esp32s31.txt")
+	elfPath := buildDemoELF(t, "esp32s31", demoDir)
+	runEspEmuDemoGolden(t, emu, esp32s31ConsoleTarget, elfPath, goldenPath,
+		"esp-init-smoke:", "smoke done")
+}

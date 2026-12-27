@@ -135,8 +135,8 @@ jobs:
             x86_64) ;;
             *) echo "unexpected runner architecture: $(uname -m)" >&2; exit 1 ;;
           esac
-          esp_emu_version=1.2.0
-          esp_emu_sha256=560236344fd69dc8d74bc862c79aea01f7a69ac626ae3f54b1b0946bbce078c1
+          esp_emu_version=1.5.0
+          esp_emu_sha256=6913e0dca08023ed0e298499a05ef05518feecfca8c6812ca93ebd9fe5adb9c9
           archive="esp-emu-${esp_emu_version}-x86_64-unknown-linux-gnu.tar.gz"
           url="https://github.com/espressif/esp-emulator/releases/download/v${esp_emu_version}/${archive}"
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" "$url"
@@ -172,6 +172,10 @@ jobs:
       - name: Fiber stack guard emu tests
         if: ${{ !cancelled() && steps.emu.outcome == 'success' }}
         run: go test ./cl/ -run 'TestFiberStackGuardEmu|TestS31FiberStackSafe' -count=1
+
+      - name: esp demo golden emu suite
+        if: ${{ !cancelled() && steps.emu.outcome == 'success' }}
+        run: go test ./cl/ -run 'TestS31PeriphGolden|TestS31InitSmokeGolden' -count=1
 
       - name: Baremetal sync backend selection matrix
         if: ${{ !cancelled() }}

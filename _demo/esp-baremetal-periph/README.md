@@ -77,16 +77,15 @@ so strip the CR; the emulator's own `[INFO ...]` log lines and the ROM banner ar
 not part of the comparison):
 
 ```
-esp-emu ... --i2s-wav-in in.wav --i2s-wav out.wav \
+esp-emu ... \
   | sed -n '/^esp-baremetal-periph:/,/^esp-baremetal-periph: done/p' \
   | grep -vE '^(bm-bench|\[INFO)' | tr -d '\r' | diff -u golden/esp32s31.txt -
 ```
 
 The `bm-bench` lines carry the cycle-per-byte bench numbers; they are
 deliberately not golden-pinned (any code change moves the instruction
-counts). The report tabulates a reference run. The `--i2s-wav*` flags make
-the emulator log `[INFO ...]` source/capture lines into the console;
-they are filtered the same way.
+counts) and are dropped before the comparison. The golden is the unconnected
+run: with no source feeding the I2S line, the RX samples read 0xff.
 
 ## What the emulator proves, and what it does not
 
@@ -177,13 +176,13 @@ change):
   (second Start refusing, Stop without Start refusing, Deinit before Init
   reporting `ErrNotInit`) and the call-path cycle counts are the verified
   part.
-- the I2S TX streaming handshake: the model's GDMA stops at the first
-  `suc_eof` descriptor without handing ownership back and answers no
-  interrupt flags, so the polled `Write` path times out there
-  (`i2s tx write n=0 err=esp error 263`) instead of streaming. On silicon the
-  same call hands descriptors back per descriptor and reports the accepted
-  byte count; the RX read/bench numbers move from one round to the full
-  sample-clock-paced 64. The clock tree itself (the HP_SYS_CLKRST division
+- the I2S TX streaming handshake: the model's GDMA completes the first
+  `Write` (`i2s tx write n=1024`) but stops at the first `suc_eof` descriptor
+  without handing ownership back and answers no interrupt flags, so the bench
+  loop's next `Write` times out there (`i2s bench write error: esp error 263`)
+  instead of streaming. On silicon the same call hands descriptors back per
+  descriptor and reports the accepted byte count; the RX read/bench numbers
+  move from one round to the full sample-clock-paced 64. The clock tree itself (the HP_SYS_CLKRST division
   search and the bck divider) is host-tested in `pkg/esp/i2s/i2s_timing_test.go`
   and unobservable on the model.
 - a real device's behaviour: register maps, clock stretching, arbitration.
