@@ -498,7 +498,7 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyNoSplit | PolicyNoLoopPreempt
 					case directive.KindGoNoEscape:
 						pol |= PolicyNoEscape
-					case directive.KindGoUintptrEscapes:
+					case directive.KindGoUintptrEscapes, directive.KindGoUintptrKeepAlive:
 						pol |= PolicyUintptrEscapes
 					case directive.KindLLGoNonBlocking:
 						pol |= PolicyNonBlocking

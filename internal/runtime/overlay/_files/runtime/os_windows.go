@@ -37,7 +37,25 @@ type winFutexBucket struct {
 	_pad     [32]byte
 }
 
-var winFutexBuckets [winFutexBucketCount]winFutexBucket
+var (
+	winFutexBuckets      [winFutexBucketCount]winFutexBucket
+	winLiveThreadHandles [512]uint64
+	winLiveThreadCount   uint32
+)
+
+//go:nosplit
+func winRegisterThreadHandle(h uintptr) bool {
+	if h == 0 {
+		return false
+	}
+	idx := uint32(rtAtomicXadd32(&winLiveThreadCount, 1) - 1)
+	if idx >= uint32(len(winLiveThreadHandles)) {
+		rtAtomicStore32(&winLiveThreadCount, uint32(len(winLiveThreadHandles)))
+		return false
+	}
+	rtAtomicStore64(&winLiveThreadHandles[idx], uint64(h))
+	return true
+}
 
 type winFiletime struct {
 	low  uint32
@@ -366,11 +384,18 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if fn == nil || unsafe.Sizeof(uintptr(0)) < 8 {
 		return false
 	}
+	savedErr := winGetLastError()
 	h := winCreateThread(nil, winWorkerStackSize, fn, arg, winStackSizeParamIsAReservation, nil)
 	if h == 0 {
+		winSetLastError(savedErr)
 		return false
 	}
-	_ = winCloseHandle(h)
+	// Keep worker M thread handles (arg != nil) for CPU profiling; close
+	// sysmon (arg == nil) or overflow handles immediately.
+	if arg == nil || !winRegisterThreadHandle(h) {
+		_ = winCloseHandle(h)
+	}
+	winSetLastError(savedErr)
 	return true
 }
 

@@ -1,8 +1,8 @@
-//go:build llgo && !freestanding && !darwin && !linux
+//go:build llgo && !freestanding && !darwin && !linux && !(windows && amd64)
 
 package runtime
 
-// Non-Unix CPU profiler timer stubs (Windows).
+// Fallback CPU profiler timer stubs for targets without OS sampling support.
 
 func rtProfStartTimer(hz int) { _ = hz }
 func rtProfStopTimer()        {}

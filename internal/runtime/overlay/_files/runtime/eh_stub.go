@@ -1,4 +1,4 @@
-//go:build llgo && !darwin && !linux
+//go:build llgo && !darwin && !linux && !(windows && amd64 && !freestanding)
 
 package runtime
 
@@ -114,3 +114,6 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 	_, _, _, _, _ = skip, pcs, entries, maxFrames, maxEntries
 	return 0
 }
+
+//go:nosplit
+func winInitEH() {}
