@@ -615,3 +615,40 @@ func TestFormalWindowsFutexBucketModel(t *testing.T) {
 	}
 	t.Logf("Windows futex bucket BFS model PASSED: %d states, %d terminal states, 0 lost wakeups", len(seen), terminal)
 }
+
+// TestWindowsFullRuntimeFiveColorGate runs the full non-freestanding 5-color
+// effect gate for windows/amd64 at both -O0 and -O2 on every host platform so
+// Windows-only indirect calls or MaySuspend taint regressions are caught
+// locally on macOS/Linux as well as on Windows runners.
+func TestWindowsFullRuntimeFiveColorGate(t *testing.T) {
+	t.Parallel()
+	spec := resolveSpec(t, "windows", "amd64")
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+
+	for _, ol := range []struct {
+		name string
+		opt  backend.OptLevel
+	}{
+		{"O0", backend.OptO0},
+		{"O2", backend.OptO2},
+	} {
+		t.Run(ol.name, func(t *testing.T) {
+			t.Parallel()
+			out := compileFullRuntimePipeline(t, spec, ol.opt)
+			auditFiveColorsPipeline(t, "windows/amd64/full/"+ol.name, out, true)
+			compiled, cerr := be.CompileCGU(out.cgu, backend.Options{
+				Target:   spec,
+				OptLevel: ol.opt,
+				EmitIR:   true,
+			})
+			if cerr != nil {
+				t.Fatalf("CompileCGU(%s): %v", ol.name, cerr)
+			}
+			auditPostLLVMIRInvariants(t, ol.name, compiled.IR)
+		})
+	}
+}
