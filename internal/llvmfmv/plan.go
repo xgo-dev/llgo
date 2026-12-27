@@ -20,7 +20,11 @@ func x86NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 		if x86MidwayFloorFeatures(fn.Spec.Sym) != "" {
 			return true
 		}
+		if x86SigWideBits(cgu, fn.Spec.Sig) > 0 {
+			return true
+		}
 		fnFeats := x86FuncFeatures(fn, baseline)
+		fnRegBits := x86TargetRegBits(spec, fn.Spec.Platform.TargetFeatures)
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
@@ -33,16 +37,25 @@ func x86NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 						return true
 					}
 				}
+				if x86CallWideBits(cgu, fn, v) > fnRegBits {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
+const x86VecGuardFeatures = featAVX | featAVX2 | featAVX512 | featFMA |
+	featAVXAES | featVAES | featAVXVNNI | featAVX512VAES | featAVX512GFNI |
+	featAVX512VPCLMULQDQ | featAVX512VBMI | featAVX512VBMI2 |
+	featAVX512BITALG | featAVX512VPOPCNTDQ | featAVX512VNNI
+
 func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 	baseline := x86BaselineFeatures(spec)
 	nOrig := len(cgu.Funcs)
 	leaves := newOutlineCache(cgu)
+	adapters := newWideAdapterCache(cgu)
 	changed := false
 
 	for idx := range nOrig {
@@ -58,11 +71,23 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 				changed = true
 			}
 		}
+		// Functions whose own Go signature carries 256-bit or 512-bit vectors
+		// must compile with at least +avx / +avx,+avx512f so their fixed YMM/ZMM
+		// calling convention matches callers across packages without folding
+		// independent Go CPU feature queries.
+		if sigFloor := x86WidthFeatureString(x86SigWideBits(cgu, fn.Spec.Sig)); sigFloor != "" {
+			merged := mergeFeatureStrings(fn.Spec.Platform.TargetFeatures, sigFloor)
+			if merged != fn.Spec.Platform.TargetFeatures {
+				fn.Spec.Platform.TargetFeatures = merged
+				changed = true
+			}
+		}
 		fnFeats := x86FuncFeatures(fn, baseline)
+		fnRegBits := x86TargetRegBits(spec, fn.Spec.Platform.TargetFeatures)
 		usedQueries := funcUsesQueries(fn, x86QuerySymToBit)
 
 		// Collect baseline-guaranteed queries that can fold to true immediately.
-		// Midway representation floors grant machine ISA capabilities without
+		// Midway and wide-signature floors grant machine ISA capabilities without
 		// folding independent source-level CPU queries (e.g. GODEBUG=cpu.*=off).
 		guaranteedFold := make(map[string]bool)
 		dynamicQueries := make(map[string]uint64)
@@ -77,6 +102,7 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 		var guards []uint64
 		var guardedISA uint64
 		var unguardedIntrReq uint64
+		var unguardedCallWideBits int
 		if usedQueries != 0 {
 			guards = blockGuards(fn, dynamicQueries)
 		}
@@ -85,6 +111,7 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 			if guards != nil {
 				facts = guards[bi]
 			}
+			factsRegBits := x86MaskRegBits(facts)
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
 				v := fn.Value(b.ValueID(vi))
@@ -94,10 +121,15 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 					// Guarded 128-bit or wider vector work under AVX/AVX2/AVX-512
 					// benefits from VEX/EVEX encoding in the specialized clone.
 					if isVectorWork(v) {
-						guardedISA |= facts & (featAVX | featAVX2 | featAVX512 | featFMA | featAVX512VPCLMULQDQ | featAVX512VBMI2 | featAVX512BITALG | featAVX512VPOPCNTDQ)
+						guardedISA |= facts & x86VecGuardFeatures
 					}
 				} else if v.Op == lir.OpLLVMIntrinsic {
 					unguardedIntrReq |= x86IntrinsicSymRequirement(v.AuxSym)
+				}
+				if callW := x86CallWideBits(cgu, fn, v); callW > max(fnRegBits, factsRegBits) {
+					if callW > unguardedCallWideBits {
+						unguardedCallWideBits = callW
+					}
 				}
 			}
 		}
@@ -105,6 +137,11 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 		// Strip features already guaranteed by baseline/fn attributes.
 		guardedISA &^= fnFeats
 		unguardedIntrReq &^= fnFeats
+		if unguardedCallWideBits >= 512 && fnRegBits < 512 {
+			guardedISA |= featAVX512
+		} else if unguardedCallWideBits >= 256 && fnRegBits < 256 {
+			guardedISA |= featAVX
+		}
 
 		// Case 1: Function has guarded feature regions -> emit FMV clones + dispatcher.
 		if guardedISA != 0 {
@@ -127,45 +164,49 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 			for vi := len(versionMasks) - 1; vi >= 0; vi-- {
 				m := versionMasks[vi]
 				qBits := x86MinimalQueryBits(m)
-				trueBits := fnFeats | x86ExpandImplied(m)
+				enabled := fnFeats | x86ExpandImplied(m)
+				foldTrueBits := queryBaseline | x86ExpandImplied(m)
 				falseBits := x86CloseRuledOut(ruledOut)
 				for _, prevQ := range priorMultiChecks {
-					rem := prevQ &^ trueBits
+					rem := prevQ &^ foldTrueBits
 					if rem != 0 && rem&(rem-1) == 0 {
 						falseBits |= rem
 					}
 				}
-				falseBits = x86CloseRuledOut(falseBits) &^ trueBits
+				falseBits = x86CloseRuledOut(falseBits) &^ foldTrueBits
 
 				cloneFold := make(map[string]bool, len(guaranteedFold)+len(x86Predicates))
 				for k, v := range guaranteedFold {
 					cloneFold[k] = v
 				}
 				for _, p := range x86Predicates {
-					if trueBits&p.bit != 0 {
+					if foldTrueBits&p.bit != 0 {
 						cloneFold[p.sym] = true
 					} else if falseBits&p.bit != 0 {
 						cloneFold[p.sym] = false
 					}
 				}
 
-				enabled := trueBits
 				featsStr := formatX86Features(m)
-				cloneRewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool) {
+				cloneRegBits := x86TargetRegBits(spec, mergeFeatureStrings(fn.Spec.Platform.TargetFeatures, featsStr))
+				cloneRewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, isInvoke bool) (rewriteResult, bool) {
+					if callW := x86CallWideBits(c, fn, orig); callW > cloneRegBits {
+						return adapters.adaptWideCall(fn, dst, b, orig, valMap, callW, isInvoke), true
+					}
 					if enabled&featAVX512VPCLMULQDQ != 0 {
 						if nid, ok := rewriteX86VPCLMUL(c, dst, b, orig, valMap); ok {
-							return nid, true
+							return rewriteResult{valID: nid}, true
 						}
 						if orig.Op == lir.OpSIMD && lir.SIMDOp(orig.AuxInt) == lir.SIMDClmul {
-							return leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(featAVX512VPCLMULQDQ)), true
+							return rewriteResult{valID: leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(featAVX512VPCLMULQDQ))}, true
 						}
 					}
 					if orig.Op == lir.OpLLVMIntrinsic {
 						if req := x86IntrinsicSymRequirement(orig.AuxSym); req&^enabled != 0 {
-							return leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req)), true
+							return rewriteResult{valID: leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req))}, true
 						}
 					}
-					return ssa.NoValue, false
+					return rewriteResult{}, false
 				}
 				cloneFn := cloneFuncFolded(cgu, fn, fn.Spec.Sym+x86Suffix(m), featsStr, cloneFold, cloneRewriter)
 				cgu.Funcs = append(cgu.Funcs, cloneFn)
@@ -183,8 +224,8 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 
 			// Emit the baseline fallback clone with every ruled-out predicate folded
 			// to false (pruning dead AVX2/AVX-512 branches) and any remaining
-			// feature-requiring intrinsics safely outlined into noinline leaves.
-			baseFalseBits := x86CloseRuledOut(ruledOut) &^ fnFeats
+			// feature-requiring intrinsics or wide calls safely adapted.
+			baseFalseBits := x86CloseRuledOut(ruledOut) &^ queryBaseline
 			baseFold := make(map[string]bool, len(guaranteedFold)+len(x86Predicates))
 			for k, v := range guaranteedFold {
 				baseFold[k] = v
@@ -194,26 +235,29 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 					baseFold[p.sym] = false
 				}
 			}
-			baseRewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool) {
+			baseRewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, isInvoke bool) (rewriteResult, bool) {
+				if callW := x86CallWideBits(c, fn, orig); callW > fnRegBits {
+					return adapters.adaptWideCall(fn, dst, b, orig, valMap, callW, isInvoke), true
+				}
 				if orig.Op == lir.OpLLVMIntrinsic {
 					if req := x86IntrinsicSymRequirement(orig.AuxSym); req&^fnFeats != 0 {
-						return leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req)), true
+						return rewriteResult{valID: leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req))}, true
 					}
 				}
-				return ssa.NoValue, false
+				return rewriteResult{}, false
 			}
 			baseClone := cloneFuncFolded(cgu, fn, fn.Spec.Sym+symbolPrefix+"guard_base", "", baseFold, baseRewriter)
 			cgu.Funcs = append(cgu.Funcs, baseClone)
 
-			disp := buildDispatcher(cgu, fn, baseClone.Spec.Sym, choices)
+			disp := buildDispatcher(cgu, spec, fn, baseClone.Spec.Sym, choices)
 			cgu.ReplaceFunc(idx, disp)
 			stripDispatcherDebug(cgu, fn.Spec.Sym)
 			changed = true
 			continue
 		}
 
-		// Case 2: No dynamic FMV clones needed, but baseline-guaranteed queries or
-		// unguarded feature-specific LLVM intrinsics need folding / leaf outlining.
+		// Case 2: No dynamic FMV clones needed, but baseline-guaranteed queries,
+		// unguarded feature-specific LLVM intrinsics, or wide calls need rewriting.
 		hasGuaranteedQuery := false
 		for sym := range guaranteedFold {
 			if usedQueries&x86QuerySymToBit[sym] != 0 {
@@ -221,19 +265,22 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 				break
 			}
 		}
-		if hasGuaranteedQuery || unguardedIntrReq != 0 {
-			rewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool) {
+		if hasGuaranteedQuery || unguardedIntrReq != 0 || unguardedCallWideBits > fnRegBits {
+			rewriter := func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, isInvoke bool) (rewriteResult, bool) {
+				if callW := x86CallWideBits(c, fn, orig); callW > fnRegBits {
+					return adapters.adaptWideCall(fn, dst, b, orig, valMap, callW, isInvoke), true
+				}
 				if fnFeats&featAVX512VPCLMULQDQ != 0 {
 					if nid, ok := rewriteX86VPCLMUL(c, dst, b, orig, valMap); ok {
-						return nid, true
+						return rewriteResult{valID: nid}, true
 					}
 				}
 				if orig.Op == lir.OpLLVMIntrinsic {
 					if req := x86IntrinsicSymRequirement(orig.AuxSym); req&^fnFeats != 0 {
-						return leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req)), true
+						return rewriteResult{valID: leaves.outlineIntrinsic(dst, b, orig, valMap, formatX86Features(req))}, true
 					}
 				}
-				return ssa.NoValue, false
+				return rewriteResult{}, false
 			}
 			rewritten := cloneFuncFolded(cgu, fn, fn.Spec.Sym, "", guaranteedFold, rewriter)
 			rewritten.Spec.Linkage = fn.Spec.Linkage
@@ -247,19 +294,23 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 	return changed, nil
 }
 
-// buildDispatcher creates a baseline-safe branch dispatcher keeping orig's
-// exact symbol, linkage, visibility, signature, and section, with ZERO extra
-// target-features. Each choice checks its runtime CPU feature query method(s)
-// in priority order and tail-calls the matching noinline FMV clone.
-func buildDispatcher(cgu *lir.CGU, orig *lir.Func, baseSym string, choices []dispatchChoice) *lir.Func {
+// buildDispatcher creates a branch dispatcher keeping orig's exact symbol,
+// linkage, visibility, signature, and section (retaining only orig's baseline
+// or signature/Midway floor features). Each choice checks its runtime CPU
+// feature query method(s) in priority order and forwards to the matching FMV clone.
+func buildDispatcher(cgu *lir.CGU, targetSpec *target.Spec, orig *lir.Func, baseSym string, choices []dispatchChoice) *lir.Func {
 	spec := orig.Spec
-	// Keep the dispatcher strictly baseline-safe.
 	disp := cgu.NewDetachedFunc(spec)
 	b0 := disp.AddBlock()
 
 	nParams := len(spec.Sig.Params)
 	params := make([]ssa.ValueID, nParams)
 	canTail := !spec.Sig.Variadic
+	if targetSpec != nil && targetSpec.IsWindows() && x86SigWideBits(cgu, spec.Sig) > 0 {
+		// On Windows x64, wide vector arguments are passed via caller-owned
+		// indirect stack copies, so tail-calling would alias invalid frame slots.
+		canTail = false
+	}
 	tlsParamIdx := -1
 	for i, p := range spec.Sig.Params {
 		params[i] = disp.AddValue(b0, lir.OpParam, p.TypeID, int64(i), "")

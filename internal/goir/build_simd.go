@@ -77,11 +77,17 @@ func archsimdTagBytes(t gotypes.Type) int64 {
 	return bytes
 }
 
-// isArchSIMDFeatureQuery reports whether sym is a runtime CPU feature query
-// method on simd/archsimd.X86Features or simd/archsimd.ARM64Features. Keeping
-// these non-inlined across packages preserves explicit FMV guard calls down to
-// Stage 7 LIR without breaking normal Go execution.
+// isArchSIMDFeatureQuery reports whether sym must remain non-inlined through
+// GoIR optimization so downstream lowering observes the canonical archsimd call:
+//   - simd/archsimd.X86Features.* and ARM64Features.* runtime CPU queries (FMV)
+//   - simd/archsimd.Load*Part partial slice loads (guard-page-safe masked load)
 func isArchSIMDFeatureQuery(sym string) bool {
-	return strings.HasPrefix(sym, "(simd/archsimd.X86Features).") ||
-		strings.HasPrefix(sym, "(simd/archsimd.ARM64Features).")
+	if strings.HasPrefix(sym, "(simd/archsimd.X86Features).") ||
+		strings.HasPrefix(sym, "(simd/archsimd.ARM64Features).") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(sym, "simd/archsimd.Load"); ok && strings.HasSuffix(rest, "Part") {
+		return true
+	}
+	return false
 }
