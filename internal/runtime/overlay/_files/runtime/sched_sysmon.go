@@ -7,11 +7,14 @@ import "unsafe"
 // Lazy sysmon OS thread, blocking syscall P handoff (entersyscallblock),
 // and single-word atomic syscall exit slow path (exitsyscallSlow).
 //
-// sysmon starts lazily only after rtMultiM transitions to 1 on a thread-capable
-// OS, backs off to 10ms while Ps are active, parks at 0 Hz when all Ps are
-// idle, and retakes Ps from Ms blocked in mCStateInC for >= 5ms whenever
-// runnable work, netpoll waiters, timers, or P waiters require progress.
-// Modular rtSysmonTick also provides the hook point for cooperative preemption.
+// sysmon starts lazily on a thread-capable OS either when rtMultiM transitions
+// to 1 or at rtMultiM == 0 once rtLiveGoroutines() > 1, backs off to 10ms while
+// Ps or pollers are active, stays awake whenever rtSysmonNeedsPoller() reports
+// unpolled netpoll waiters or pending timers with no active poller, parks at
+// 0 Hz when all Ps and pollers are idle, and retakes Ps from Ms blocked in
+// mCStateInC for >= 5ms whenever runnable work, netpoll waiters, timers, or P
+// waiters require progress. Modular rtSysmonTick also provides the hook point
+// for cooperative preemption.
 
 const (
 	rtSysmonMinSleepNs int64 = 2_000_000  // 2ms active polling quantum
@@ -74,6 +77,10 @@ func rtSysmonWake() {
 	osFutexWake(&rtSysmonFutex, 1)
 }
 
+// rtSysmonNeedsPoller reports whether netpoll waiters or pending timers lack
+// an active poller (netpoll owner, idle worker, or parked main M), keeping
+// sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick can wake or spawn one.
+//
 //go:nosplit
 func rtSysmonNeedsPoller() bool {
 	if rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {

@@ -3,7 +3,7 @@
 //  1. Main LockOSThread + active worker M running child G1 never triggers false
 //     deadlock (rtTotalParkedWorkers counts only rtLockedWorkerMs + idleWorkers,
 //     excluding gMainM, and deadlock checks require rtRunningPMask == 0), while
-//     rtLockedParkEnter/Leave never underflows rtLockedMs or rtLockedWorkerMs
+//     rtLockedParkBegin/End never underflows rtLockedMs or rtLockedWorkerMs
 //     under concurrent goreadyMode, and genuine deadlocks remain detected.
 //  2. GOMAXPROCS=1 + LockOSThread on main + pending timer publishes rtLockedMs
 //     before releasing P (so rtSpawnWorkerMIfAllowed spawns a replacement M) and
@@ -64,8 +64,8 @@ type lockMainState struct {
 	futexSeq        uint8
 	m0SeenSeq       uint8
 	m0Woken         bool
-	mainLockedParkG bool // rtMainLockedParkG != nil
-	foreignParked   bool // foreign C thread (mp.id == -1) parked via LockOSThread
+	mainLockedParkG bool  // rtMainLockedParkG != nil
+	foreignPC       uint8 // 0=absent, 1=running, 2=parked via LockOSThread, 3=exited
 	falseDeadlock   bool
 	trueDeadlock    bool
 	g1WillSend      bool
@@ -85,6 +85,9 @@ func (s lockMainState) checkSafety() string {
 }
 
 func (s lockMainState) isTerminal() bool {
+	if s.foreignPC != 0 && s.foreignPC != 3 {
+		return false
+	}
 	if !s.g1WillSend {
 		return s.trueDeadlock && s.lockedMs == 0 && s.lockedWorkers == 0 && !s.mainLockedParkG
 	}
@@ -94,17 +97,14 @@ func (s lockMainState) isTerminal() bool {
 
 func exploreLockMainWorkerModel(mut lockMainMutant, g1WillSend, withForeignLocked bool) (states int, viol string, trace []string, deadlocked bool) {
 	init := lockMainState{
-		m0PC:          lmInit,
-		w1PC:          lwRunningG1,
-		m0HasP:        true,
-		w1HasP:        true,
-		g1WillSend:    g1WillSend,
-		foreignParked: withForeignLocked,
+		m0PC:       lmInit,
+		w1PC:       lwRunningG1,
+		m0HasP:     true,
+		w1HasP:     true,
+		g1WillSend: g1WillSend,
 	}
-	if withForeignLocked && mut == lockMainMutantCountForeignThreadAsWorker {
-		// Buggy !mp.isMain classification counts foreign C thread (id == -1)
-		// in rtLockedWorkerMs even though rtActiveWorkers excludes it.
-		init.lockedWorkers = 1
+	if withForeignLocked {
+		init.foreignPC = 1
 	}
 	type pinfo struct {
 		prev  lockMainState
@@ -338,6 +338,31 @@ func exploreLockMainWorkerModel(mut lockMainMutant, g1WillSend, withForeignLocke
 			add("W1:releaseP+parkIdle+notifyMain", ns)
 		}
 
+		// --- Foreign C callback thread (mp.id == -1) parking via LockOSThread ---
+		switch s.foreignPC {
+		case 1:
+			ns := s
+			ns.foreignPC = 2
+			if mut == lockMainMutantCountForeignThreadAsWorker {
+				// Buggy !mp.isMain classification counts foreign C thread (id == -1)
+				// in rtLockedWorkerMs even though rtActiveWorkers excludes it.
+				ns.lockedWorkers++
+				add("F:mutantPark(lockedWorkers++)", ns)
+			} else {
+				// Fixed runtime: mp.id < 0 is excluded from rtLockedMs and rtLockedWorkerMs.
+				add("F:rtLockedParkBegin(id=-1,excluded)", ns)
+			}
+		case 2:
+			ns := s
+			ns.foreignPC = 3
+			if mut == lockMainMutantCountForeignThreadAsWorker {
+				ns.lockedWorkers--
+				add("F:mutantLeave(lockedWorkers--)", ns)
+			} else {
+				add("F:rtLockedParkEnd(id=-1)", ns)
+			}
+		}
+
 		for _, e := range edges {
 			revAdj[e.next] = append(revAdj[e.next], s)
 			if _, seen := visited[e.next]; !seen {
@@ -466,7 +491,7 @@ func exploreSinglePLockTimerModel(mut singlePLockMutant, allowTransientSpawnFail
 				ns := s
 				ns.lockedMs = 1
 				ns.m0PC = 1
-				add("M0:rtLockedParkEnter(lockedMs=1)", ns)
+				add("M0:rtLockedParkBegin(lockedMs=1)", ns)
 			}
 		case 1:
 			ns := s

@@ -33,8 +33,9 @@ type extMutexState struct {
 	m0State rmCState
 
 	// Foreign C thread F calls gcExtEnableMultiM, then acquires/releases mu.
-	extPC   uint8 // 0=enableMultiM, 1=lockMu, 2=csMu, 3=unlockMu, 4=done
-	extInCS bool
+	extPC    uint8 // 0=enableMultiM, 1=lockMu, 2=csMu, 3=unlockMu, 4=done
+	extInCS  bool
+	extLocks int8 // signed to detect F's own mState.locks underflow or misattribution
 
 	// Independent STW GC collector (starts after rtMultiM == true).
 	stwPC   uint8 // 0=idle, 1=waitM0, 2=scan, 3=done
@@ -52,6 +53,9 @@ func (s extMutexState) checkSafety() string {
 	if s.m0Locks < 0 {
 		return fmt.Sprintf("Invariant 2 (Lock Underflow): gMainM.locks=%d < 0", s.m0Locks)
 	}
+	if s.extLocks < 0 {
+		return fmt.Sprintf("Invariant 2b (Foreign Lock Underflow): F.locks=%d < 0 (rtSingleMainM misattribution)", s.extLocks)
+	}
 	if s.extInCS && s.muState == 0 {
 		return "Invariant 3 (Foreign Unlock Corruption): mu.state cleared to 0 while F holds mu"
 	}
@@ -63,11 +67,20 @@ func (s extMutexState) checkSafety() string {
 
 func (s extMutexState) isTerminal() bool {
 	return s.m0PC == 6 && s.extPC == 4 && s.stwPC == 3 &&
-		!s.m0InCS && !s.extInCS && s.m0Locks == 0 &&
+		!s.m0InCS && !s.extInCS && s.m0Locks == 0 && s.extLocks == 0 &&
 		s.muState == 0 && s.muOwner == -1 && !s.stwReq && !s.stwScan
 }
 
-func exploreExtEnableMultiMRTMutex(bypassOnSingleM, extAcquiresSameMu bool) (states int, viol string, trace []string, deadlocked bool) {
+type extMutexMutant uint8
+
+const (
+	extMutexFixed extMutexMutant = iota
+	extMutexMutantBypassOnSingleM
+	extMutexMutantDelayClearSingleMainM
+)
+
+func exploreExtEnableMultiMRTMutex(mut extMutexMutant, extAcquiresSameMu bool) (states int, viol string, trace []string, deadlocked bool) {
+	bypassOnSingleM := mut == extMutexMutantBypassOnSingleM
 	init := extMutexState{
 		rtSingleMainM: true,
 		m0State:       rmGo,
@@ -220,28 +233,51 @@ func exploreExtEnableMultiMRTMutex(bypassOnSingleM, extAcquiresSameMu bool) (sta
 		}
 
 		// --- Foreign C thread F ---
+		// Models atomic.go's rtSingleMainM check: when rtSingleMainM is true,
+		// rtMutex.lock/unlock resolves mp = &gMainM (m0Locks); once cleared,
+		// F resolves mp = gTLS.m (extLocks).
 		switch s.extPC {
 		case 0:
 			ns := s
-			ns.rtSingleMainM = false
-			ns.rtMultiM = true
+			if mut == extMutexMutantDelayClearSingleMainM {
+				// Buggy ordering: flip rtMultiM=1 without clearing rtSingleMainM
+				// before F acquires its first rtMutex (e.g. gcExtMLock).
+				ns.rtMultiM = true
+			} else {
+				ns.rtSingleMainM = false
+				ns.rtMultiM = true
+			}
 			if extAcquiresSameMu {
 				ns.extPC = 1
 			} else {
 				ns.extPC = 4
 			}
-			add("F:gcExtEnableMultiM(rtSingleMainM=0,rtMultiM=1)", ns)
+			if mut == extMutexMutantDelayClearSingleMainM {
+				add("F:mutantEnableMultiM(rtMultiM=1,rtSingleMainM=1)", ns)
+			} else {
+				add("F:gcExtEnableMultiM(rtSingleMainM=0,rtMultiM=1)", ns)
+			}
 		case 1:
 			if s.muState == 0 {
 				ns := s
 				ns.muState = 1
 				ns.muOwner = 1
+				if ns.rtSingleMainM {
+					ns.m0Locks++
+				} else {
+					ns.extLocks++
+				}
 				ns.extInCS = true
 				ns.extPC = 2
 				add("F:atomicLockMu(CAS 0->1)", ns)
 			}
 		case 2:
 			ns := s
+			if mut == extMutexMutantDelayClearSingleMainM && ns.rtSingleMainM {
+				ns.rtSingleMainM = false
+				add("F:mutantLateClearSingleMainM", ns)
+				break
+			}
 			ns.extPC = 3
 			add("F:finishCS", ns)
 		case 3:
@@ -249,6 +285,11 @@ func exploreExtEnableMultiMRTMutex(bypassOnSingleM, extAcquiresSameMu bool) (sta
 			ns.extInCS = false
 			ns.muState = 0
 			ns.muOwner = -1
+			if ns.rtSingleMainM {
+				ns.m0Locks--
+			} else {
+				ns.extLocks--
+			}
 			ns.extPC = 4
 			add("F:atomicUnlockMu(Xchg 0)", ns)
 		}
@@ -313,7 +354,7 @@ func exploreExtEnableMultiMRTMutex(bypassOnSingleM, extAcquiresSameMu bool) (sta
 // when a foreign C thread triggers gcExtEnableMultiM concurrently with M0.
 func TestFormalModel_ExtEnableMultiM_RTMutexAndSTW(t *testing.T) {
 	t.Run("Fixed_AlwaysAtomicRTMutexAndSymmetricLocks", func(t *testing.T) {
-		states, viol, trace, dl := exploreExtEnableMultiMRTMutex(false, true)
+		states, viol, trace, dl := exploreExtEnableMultiMRTMutex(extMutexFixed, true)
 		if viol != "" || dl || states < 40 {
 			t.Fatalf("fixed gcExtEnableMultiM x rtMutex model failed (%d states, viol=%q, dl=%v)\ntrace: %s",
 				states, viol, dl, strings.Join(trace, " -> "))
@@ -322,7 +363,7 @@ func TestFormalModel_ExtEnableMultiM_RTMutexAndSTW(t *testing.T) {
 	})
 
 	t.Run("Mutant1_OldDev_BypassRTMutex_SameMutexCorruption", func(t *testing.T) {
-		states, viol, trace, _ := exploreExtEnableMultiMRTMutex(true, true)
+		states, viol, trace, _ := exploreExtEnableMultiMRTMutex(extMutexMutantBypassOnSingleM, true)
 		if !strings.Contains(viol, "Invariant 1") {
 			t.Fatalf("expected Invariant 1 mutual-exclusion violation, got viol=%q (%d states)", viol, states)
 		}
@@ -330,10 +371,18 @@ func TestFormalModel_ExtEnableMultiM_RTMutexAndSTW(t *testing.T) {
 	})
 
 	t.Run("Mutant2_OldDev_BypassRTMutex_DisjointLocksUnderflow", func(t *testing.T) {
-		states, viol, trace, _ := exploreExtEnableMultiMRTMutex(true, false)
+		states, viol, trace, _ := exploreExtEnableMultiMRTMutex(extMutexMutantBypassOnSingleM, false)
 		if !strings.Contains(viol, "Invariant 2") {
 			t.Fatalf("expected Invariant 2 gMainM.locks underflow violation, got viol=%q (%d states)", viol, states)
 		}
 		t.Logf("Mutant 2 caught (%d states): %s\n  trace: %s", states, viol, strings.Join(trace, " -> "))
+	})
+
+	t.Run("Mutant3_LateClearSingleMainM_ForeignLockMisattribution", func(t *testing.T) {
+		states, viol, trace, _ := exploreExtEnableMultiMRTMutex(extMutexMutantDelayClearSingleMainM, true)
+		if !strings.Contains(viol, "Invariant 2b") {
+			t.Fatalf("expected Invariant 2b foreign lock underflow violation, got viol=%q (%d states)", viol, states)
+		}
+		t.Logf("Mutant 3 caught (%d states): %s\n  trace: %s", states, viol, strings.Join(trace, " -> "))
 	})
 }
