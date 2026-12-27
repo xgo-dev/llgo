@@ -167,19 +167,38 @@ func (f *cliFlags) applyWasmTooling(
 	if resolved.Workers.Enabled() {
 		cfg.BuildTags = append(cfg.BuildTags, resolved.Workers.BuildTags()...)
 		spec.CFlags = append(spec.CFlags, resolved.Workers.CFlags()...)
-		spec.LDFlags = append(spec.LDFlags, resolved.Workers.LinkArgs(llgoRoot)...)
+		if isEmccLinker(spec, ldSpec) {
+			spec.LDFlags = append(spec.LDFlags, resolved.Workers.LinkArgs(llgoRoot)...)
+		}
 	}
 	if spec.IsWasm() && strings.EqualFold(spec.WasmProvider, "emscripten") && resolved.FS != "" {
 		if resolved.FS == wasmworkers.FSNone {
 			if err := wasmworkers.CheckNoFilesystemSettings(spec.LDFlags, pickEnvValue("EMCC_CFLAGS", fileEnv, "")); err != nil {
 				return err
 			}
-			spec.LDFlags = wasmworkers.ApplyFSLinkArgs(resolved.FS, spec.LDFlags, llgoRoot, true)
-		} else {
+			if isEmccLinker(spec, ldSpec) {
+				spec.LDFlags = wasmworkers.ApplyFSLinkArgs(resolved.FS, spec.LDFlags, llgoRoot, true)
+			}
+		} else if isEmccLinker(spec, ldSpec) {
 			spec.LDFlags = wasmworkers.ApplyFSLinkArgs(resolved.FS, spec.LDFlags, llgoRoot, false)
 		}
 	}
 	return nil
+}
+
+func isEmccLinker(spec *target.Spec, ldSpec build.LDFlagsSpec) bool {
+	tool := strings.TrimSpace(ldSpec.ExtLD)
+	if tool == "" && spec != nil {
+		tool = strings.TrimSpace(spec.Linker)
+	}
+	if tool == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(tool, `\`, "/")))
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".bat")
+	base = strings.TrimSuffix(base, ".py")
+	return base == "emcc" || base == "em++"
 }
 
 func resolveFirmwareBase(elfPath string) string {

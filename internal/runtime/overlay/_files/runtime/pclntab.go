@@ -71,11 +71,10 @@ func rtPCLNBackgroundPreload() {
 	_ = rtEnsurePCLNTable()
 }
 
-// rtInitPCLNLoad applies the configured external PCLN loading policy at
+// rtInitPCLNLoad applies non-background external PCLN loading policies at
 // program startup before user package initializers and main.main execute:
 //   - lazy (0): load on first lookup, soft-failing on missing sidecar.
 //   - required (1): load eagerly at startup and abort fatally if unavailable.
-//   - background (2): kick off eager loading in a background goroutine.
 //   - none (3): disable runtime sidecar loading while keeping offline sidecars.
 func rtInitPCLNLoad(policy uint32) {
 	rtAtomicStore32(&rtPCLNLoadPolicy, policy)
@@ -95,12 +94,19 @@ func rtInitPCLNLoad(policy uint32) {
 			rtFatalWrite("fatal error: runtime: failed to load required external pclntab\n")
 			osExit(2)
 		}
-	case pclnLoadPolicyBackground:
-		if !rtPCLNExternalEnabled() {
-			return
-		}
-		go rtPCLNBackgroundPreload()
 	}
+}
+
+// rtInitPCLNBackground starts eager external PCLN preloading on a background
+// goroutine using a raw function pointer supplied by the synthesized startup
+// entry so package runtime avoids a syntactic `go` statement (which would
+// activate loop-preemption IPA in single-goroutine programs).
+func rtInitPCLNBackground(fn unsafe.Pointer) {
+	rtAtomicStore32(&rtPCLNLoadPolicy, pclnLoadPolicyBackground)
+	if !rtPCLNExternalEnabled() || fn == nil {
+		return
+	}
+	newproc(fn, nil)
 }
 
 func pclnScanLinesV2(p uintptr, numFiles, pcOff uint64, pcShift uint, needEnd bool) (initFile uint32, initLine int64, leafFile, leafLine uint32, hasLine bool, nextP uintptr) {

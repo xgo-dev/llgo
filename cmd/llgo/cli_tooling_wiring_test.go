@@ -257,7 +257,7 @@ func TestWasmDebugArtifactStripAndWorkersTooling(t *testing.T) {
 	})
 
 	t.Run("wasm_workers_and_fs_config", func(t *testing.T) {
-		newSpec := func() *target.Spec {
+		newSpec := func(linker string) *target.Spec {
 			s := &target.Spec{
 				Name:         "emscripten",
 				GOOS:         "js",
@@ -265,13 +265,14 @@ func TestWasmDebugArtifactStripAndWorkersTooling(t *testing.T) {
 				Triple:       "wasm32-unknown-emscripten",
 				WasmProfile:  "j32",
 				WasmProvider: "emscripten",
+				Linker:       linker,
 			}
 			s.Finalize()
 			return s
 		}
 
-		// Multi-worker Emscripten with full FS attaches worker build tags, -pthread, and browser FS hooks.
-		specWorkers := newSpec()
+		// Multi-worker Emscripten with emcc and full FS attaches worker build tags, -pthread, and browser FS hooks.
+		specWorkers := newSpec("emcc")
 		flWorkers := &cliFlags{wasmStrip: "debug", wasmFS: "full"}
 		cfgWorkers := build.Config{Mode: build.ModeExe}
 		envWorkers := map[string]string{wasmworkers.EnvVar: "4"}
@@ -284,6 +285,9 @@ func TestWasmDebugArtifactStripAndWorkersTooling(t *testing.T) {
 		if !slices.Contains(specWorkers.CFlags, "-pthread") {
 			t.Fatalf("expected -pthread in spec.CFlags: %v", specWorkers.CFlags)
 		}
+		if !slices.Contains(specWorkers.LDFlags, "--js-library") {
+			t.Fatalf("expected --js-library for emcc in spec.LDFlags: %v", specWorkers.LDFlags)
+		}
 		if flWorkers.resolvedWasmStrip != wasmworkers.StripDebug || flWorkers.resolvedWasmFS != wasmworkers.FSFull {
 			t.Fatalf("resolved wasm modes mismatch: strip=%s fs=%s", flWorkers.resolvedWasmStrip, flWorkers.resolvedWasmFS)
 		}
@@ -291,12 +295,12 @@ func TestWasmDebugArtifactStripAndWorkersTooling(t *testing.T) {
 		// Multi-worker Emscripten with -wasm-fs=none must be rejected cleanly.
 		flBad := &cliFlags{wasmFS: "none"}
 		cfgBad := build.Config{Mode: build.ModeExe}
-		if err := flBad.applyWasmTooling(newSpec(), &cfgBad, build.LDFlagsSpec{}, envWorkers, "/fake/root", false); err == nil {
+		if err := flBad.applyWasmTooling(newSpec("emcc"), &cfgBad, build.LDFlagsSpec{}, envWorkers, "/fake/root", false); err == nil {
 			t.Fatal("expected error for multi-worker Emscripten with -wasm-fs=none")
 		}
 
-		// Single-worker Emscripten with -wasm-fs=none injects -sFILESYSTEM=0.
-		specNoFS := newSpec()
+		// Single-worker Emscripten with emcc and -wasm-fs=none injects -sFILESYSTEM=0.
+		specNoFS := newSpec("emcc")
 		flNoFS := &cliFlags{wasmFS: "none"}
 		cfgNoFS := build.Config{Mode: build.ModeExe}
 		if err := flNoFS.applyWasmTooling(specNoFS, &cfgNoFS, build.LDFlagsSpec{}, nil, "/fake/root", false); err != nil {
@@ -304,6 +308,21 @@ func TestWasmDebugArtifactStripAndWorkersTooling(t *testing.T) {
 		}
 		if !slices.Contains(specNoFS.LDFlags, "-sFILESYSTEM=0") {
 			t.Fatalf("expected -sFILESYSTEM=0 in spec.LDFlags: %v", specNoFS.LDFlags)
+		}
+
+		// Raw wasm-ld (default when Linker is empty or wasm-ld) must NEVER receive emcc-only flags.
+		for _, ldName := range []string{"", "wasm-ld"} {
+			specLD := newSpec(ldName)
+			flLD := &cliFlags{}
+			cfgLD := build.Config{Mode: build.ModeExe}
+			if err := flLD.applyWasmTooling(specLD, &cfgLD, build.LDFlagsSpec{}, nil, "/fake/root", false); err != nil {
+				t.Fatalf("applyWasmTooling(linker=%q): %v", ldName, err)
+			}
+			for _, f := range specLD.LDFlags {
+				if f == "--pre-js" || f == "--js-library" || strings.HasPrefix(f, "-s") {
+					t.Fatalf("raw wasm-ld (linker=%q) unexpectedly received emcc flag %q in %v", ldName, f, specLD.LDFlags)
+				}
+			}
 		}
 	})
 }

@@ -149,7 +149,20 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		})
 	}
 	wantPCLNInit := opts.pclnLoadPolicy != 0 && !isEmbedded && (spec == nil || !spec.IsWasm())
-	if wantPCLNInit {
+	wantPCLNBackground := wantPCLNInit && opts.pclnLoadPolicy == encodePCLNLoadPolicy(build.PCLNLoadBackground)
+	if wantPCLNBackground {
+		declareVoidGoFunc("runtime.rtPCLNBackgroundPreload")
+		declared["runtime.rtInitPCLNBackground"] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: "runtime.rtInitPCLNBackground",
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   appendSwiftSelf([]lir.ParamSpec{{TypeID: tyPtr}}),
+			},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	} else if wantPCLNInit {
 		declared["runtime.rtInitPCLNLoad"] = true
 		cgu.AddFunc(lir.FuncSpec{
 			Sym: "runtime.rtInitPCLNLoad",
@@ -246,8 +259,13 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	emitPCLNInit := func() {
 		if wantPCLNInit && !pclnInitEmitted {
 			pclnInitEmitted = true
-			polVal := blk.AddValue(lir.OpConstInt, tyI32, int64(opts.pclnLoadPolicy), "")
-			callGo("runtime.rtInitPCLNLoad", polVal.ID)
+			if wantPCLNBackground {
+				bgPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "runtime.rtPCLNBackgroundPreload")
+				callGo("runtime.rtInitPCLNBackground", bgPtr.ID)
+			} else {
+				polVal := blk.AddValue(lir.OpConstInt, tyI32, int64(opts.pclnLoadPolicy), "")
+				callGo("runtime.rtInitPCLNLoad", polVal.ID)
+			}
 		}
 	}
 	hasRuntimeInitSym := slices.Contains(initSyms, "runtime.init")

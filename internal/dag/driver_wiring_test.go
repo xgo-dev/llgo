@@ -181,6 +181,20 @@ func TestEntryMainPCLNLoadAndWorkerStackIR(t *testing.T) {
 		t.Fatalf("unexpected startup call order (stack=%d rtInit=%d pcln=%d mainInit=%d):\n%s",
 			idxStack, idxRtInit, idxPCLN, idxMainInit, ir)
 	}
+
+	bgCGU, err := buildEntryMainCGUWithOpts(spec, []string{"runtime.init"}, "main.main", entryMainOpts{
+		pclnLoadPolicy: encodePCLNLoadPolicy(build.PCLNLoadBackground),
+	})
+	if err != nil {
+		t.Fatalf("buildEntryMainCGUWithOpts(background): %v", err)
+	}
+	bgIR, err := llvm.EmitIR(bgCGU, backend.Options{Target: spec, EmitIR: true})
+	if err != nil {
+		t.Fatalf("EmitIR(background): %v", err)
+	}
+	if !strings.Contains(bgIR, `call void @"runtime.rtInitPCLNBackground"(ptr @"runtime.rtPCLNBackgroundPreload"`) {
+		t.Fatalf("expected runtime.rtInitPCLNBackground call with raw func ptr:\n%s", bgIR)
+	}
 }
 
 func TestResolveNativeToolchainPartialOverlay(t *testing.T) {
