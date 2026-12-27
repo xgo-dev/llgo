@@ -1,15 +1,16 @@
-//go:build llgo
+//go:build llgo && !embedded
 
 package runtime
 
 import "unsafe"
 
 // Pure-Go, zero-allocation, non-unwinding uncaught panic value formatting
-// shared across all native, Wasm, and bare-metal targets. Formats built-in
-// runtime and stdlib error values, predeclared scalar types, named basic types
+// shared across all hosted and Wasm targets. Formats built-in runtime and
+// stdlib error values, predeclared scalar types, named basic types
 // (e.g. pkg.myInt8(-128)), and fallback "(type) 0x..." pointers matching Go's
 // runtime panic output without triggering GC allocations, write barriers, or
-// unwinding user callbacks.
+// unwinding user callbacks. Bare-metal embedded targets use the minimal
+// zero-libcall formatter in eh_panic_print_embedded.go.
 
 const (
 	abiKindBool    uint8 = 1
