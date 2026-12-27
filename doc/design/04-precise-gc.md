@@ -71,6 +71,13 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
   - Finalizers and cleanups execute asynchronously on a dedicated system worker goroutine (never inside STW).
 - **On-Demand Per-M Poisson Heap Allocation Profiler (`runtime.MemProfile` / `MemProfileRate`)**: Gated on `MemProfileRate > 0` with zero sampling overhead when `MemProfileRate == 0`; maintains lock-free, atomic-free per-M exponential sampling cursors (`mState.mprofNextSample`), captures 32-frame stack buckets via a stack-bounds- and `.llgo_pcln`-validated frame-pointer walk (falling back to DWARF `_Unwind_Backtrace`), and credits `freeObjects` during STW sweep to power `runtime.MemProfile` and `runtime/pprof` heap profiles.
 
+### 4.4 `GOMEMLIMIT` Soft Memory-Limit Pacing *(In-Flight `#3510`)*
+
+- **Go 1.19+ Grammar, API & Metrics (`gc_memlimit.go`)**: Pure-Go IEC byte-count parser matching Stock Go's `runtime.parseByteCount` grammar (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `off`, overflow rejection, fatal abort on malformed input) plus `GOGC` env parsing (`off` / signed `int32`), wired into `runtime/debug.SetMemoryLimit` (`limit < 0` queries without mutation; `limit >= 0` atomically updates `gcMemLimit`, trims excess idle spans strictly outside `gcHeapLock`, recomputes `gcNextTarget`, and nudges GC when footprint still exceeds the limit). Live `runtime/metrics` expose `/gc/gomemlimit:bytes` and `/gc/limiter/last-enabled:gc-cycle`.
+- **Zero Fast-Path Overhead**: [gc_mcache.go](../../internal/runtime/overlay/_files/runtime/gc_mcache.go) (`gcAllocObject` / `gcAllocObjectMultiM` TLAB fast paths) remains completely untouched, mechanically enforced by an LIR audit gate (`memlimit_audit_test.go`) verifying zero atomics and zero memory-limit references on the allocation fast path.
+- **Anti-Thrashing GC CPU Limiter & `GOGC=off` Deferral Ceiling**: Combines `GOGC` and soft limit (`min(gogcGoal, limitGoal)`, accounting for non-live active spans and headroom) with a conservation-law leaky-bucket GC CPU limiter (~50% GC CPU ceiling with exponential deferral-step backoff) to prevent GC livelock when live memory exceeds `GOMEMLIMIT`, while capping post-GC live-heap deferral under `GOGC=off` at `<= 1.5x` so memory cannot grow unboundedly while the limiter is active.
+- **Multi-M Trigger Race Protection & Unlocked Scavenging**: Coordinates `gcMaybeTrigger` and `gcCollectImpl` under multi-M concurrency so concurrent allocators cannot drop soft-limit nudges or double-trigger cycles, while clamping `gcIdleWarmBudget` to the active `GOMEMLIMIT` cap and returning excess idle spans via unlocked `osFreePages` / `osScavengePages`.
+
 ---
 
 ## 5. Additional Swappable GC Profiles & Memory-Management Extensibility
