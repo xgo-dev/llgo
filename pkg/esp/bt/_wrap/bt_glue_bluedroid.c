@@ -288,11 +288,6 @@ static volatile int32_t s_acl_links;
 
 
 
-/* [S31-BT-P2 probe - NOT for commit] classic bring-up markers */
-static void p2c_mark(const char *site, long v) {
-    extern int ets_printf(const char *, ...);
-    ets_printf("[P2C] %s rc=0x%lx\n", site, v);
-}
 void llgo_bt_console_trace(const char *s, uintptr_t slen, uintptr_t v);
 void llgo_bt_console_trace(const char *s, uintptr_t slen, uintptr_t v) {
     /* (ptr,len,id) - the llgo string ABI; bounded print to the ROM UART
@@ -558,7 +553,6 @@ int32_t llgo_bt_set_name(const uint8_t *name, int32_t len)
     memcpy(s_dev_name, name, (size_t)len);
     s_dev_name[len] = '\0';
     esp_err_t dn_rc = esp_bt_gap_set_device_name(s_dev_name);
-    p2c_mark("set_name", (long)dn_rc);
     return dn_rc;
 }
 
@@ -577,7 +571,6 @@ int32_t llgo_bt_set_scan_mode(int32_t discoverable)
         sm_rc = esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,
                                          ESP_BT_NON_DISCOVERABLE);
     }
-    p2c_mark("scan_mode", (long)sm_rc);
     return sm_rc;
 }
 
@@ -624,16 +617,6 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
     s_srv_name[len] = '\0';
     esp_err_t err = esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, scn,
                                       s_srv_name);
-    p2c_mark("spp_start_srv", (long)err);
-    { volatile uint32_t *lc = (volatile uint32_t *)0x2010F000u;
-      extern int ets_printf(const char *, ...);
-      ets_printf("[P2C] lp_timer_conf=%08x clk_conf=%08x\n", lc[1], lc[6]); }
-    /* [S31-BT-P2 probe - NOT for commit] reverse radio test: inquiry-scan
-     * the neighbours; gap_cb prints every result. No results while the air
-     * is busy = the RF front end is dead even though every control API
-     * acks. */
-    p2c_mark("disc_start",
-        (long)esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 8, 0));
     if (err == ESP_OK) {
         /* Later ROM calls re-point mtvec at the ROM vectored table, which
          * buries synchronous faults in ROM handler frames; route them back
