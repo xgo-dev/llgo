@@ -87,7 +87,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/lower/reflectdata": {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir", "internal/lower/typelayout"}},
 	"internal/lower/staticdata":  {allowedModuleImports: []string{"internal/goir", "internal/lir", "internal/lower/typelayout"}},
 	"internal/lower/liveness":    {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/lir", "internal/runtime/gc"}},
-	"internal/lower/gcshadow":    {allowedModuleImports: []string{"internal/ssa", "internal/lir", "internal/lower/liveness", "internal/runtime/gc"}},
+	"internal/lower/gcshadow":    {allowedModuleImports: []string{"internal/ssa", "internal/lir", "internal/rtcontract", "internal/lower/liveness", "internal/runtime/gc"}},
 	"internal/lower/dwarfgen":    {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/lower/target":      {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/lir", "internal/rtcontract"}},
 	"internal/lower":             {allowedModuleImports: []string{"directive", "target", "internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/lir", "internal/rtcontract", "internal/runtime/gc", "internal/lower/typelayout", "internal/lower/reflectdata", "internal/lower/staticdata", "internal/lower/liveness", "internal/lower/gcshadow", "internal/lower/dwarfgen", "internal/lower/target"}},
@@ -97,7 +97,6 @@ var packageLayerRules = map[string]layerRule{
 	"internal/backend/llvm/cabi": {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm": {
 		allowedModuleImports: []string{"internal/lir", "internal/backend", "internal/backend/llvm/cabi", "internal/objpcln", "target"},
-		allowCGo:             true,
 		allowLLVM:            true,
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},

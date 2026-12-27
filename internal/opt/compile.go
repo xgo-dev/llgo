@@ -36,8 +36,7 @@ type Options struct {
 	DebugOpt    int                      // -m verbosity (inline, escape, devirtualize)
 	DebugProve  int                      // -d=prove verbosity
 	CheckIR     bool                     // -d=checkir: run work.Verify() after every pass
-	EnableFMV   bool                     // Enable CPU-feature Function Multi-Versioning outlining
-	SpecFacts   map[string]ipa.FuncFacts // Optional Stage 4 overlay populated by devirtualize and consumed by escape
+	SpecFacts   map[string]ipa.FuncFacts // Optional overlay populated by devirtualize and consumed by escape
 }
 
 // Pass describes one strictly forward Stage 4 optimization pass mutating the

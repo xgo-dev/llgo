@@ -71,7 +71,7 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 	case "bindings":
 		tags["cgobindings"] = true
 	default:
-		isWasm := (spec != nil && spec.IsWasm()) || goarch == "wasm"
+		isWasm := spec.IsWasm() || goarch == "wasm"
 		if !isWasm && !isBareMetal {
 			tags["cgo"] = true
 		}

@@ -366,14 +366,24 @@ func TestLinuxDriverPlanLinksLibmAsNeeded(t *testing.T) {
 	tools := &toolchain.NativeToolchain{Clang: "/usr/bin/clang"}
 
 	for _, tc := range []struct {
-		name     string
-		cfg      Config
-		wantLibm bool
+		name           string
+		cfg            Config
+		wantLibm       bool
+		wantLibpthread bool
+		wantForceU     bool
+		wantDirectU    bool
+		forbidFlags    []string
 	}{
-		{"crt_system_exe", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem}, true},
-		{"crt_host_shared", Config{Target: linuxSpec, Tools: tools, Output: "libapp.so", BuildMode: BuildModeCShared, Inputs: in}, true},
-		{"crt_none_freestanding", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTNone}, false},
-		{"direct_lld_crt_none", Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, CRTMode: CRTNone}, false},
+		{"crt_system_exe", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem}, true, true, false, false, nil},
+		{"crt_host_shared", Config{Target: linuxSpec, Tools: tools, Output: "libapp.so", BuildMode: BuildModeCShared, Inputs: in}, true, true, false, false, nil},
+		{"crt_system_static_purego", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, ExtraFlags: []string{"-static"}}, true, true, false, false, nil},
+		{"crt_system_static_cgo", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, HasCInterop: true, ExtraFlags: []string{"-static"}}, true, true, true, false, nil},
+		{"crt_system_double_dash_static_cgo", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, HasCInterop: true, ExtraFlags: []string{"--static"}}, true, true, true, false, nil},
+		{"crt_system_wl_static_cgo", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, HasCInterop: true, ExtraFlags: []string{"-Wl,--as-needed,--static"}}, true, true, true, false, nil},
+		{"crt_system_target_static_pie_cgo", Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64", LDFlags: []string{"-static-pie"}}, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, HasCInterop: true}, true, true, true, false, []string{"-Wl,-static-pie"}},
+		{"direct_lld_static_cgo", Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: []Input{{Path: "/usr/lib/crt1.o"}, {Path: "main.o"}}, CRTMode: CRTSystem, HasCInterop: true, ExtraFlags: []string{"-static"}}, false, false, false, true, nil},
+		{"crt_none_freestanding", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTNone}, false, false, false, false, nil},
+		{"direct_lld_crt_none", Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, CRTMode: CRTNone}, false, false, false, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := PlanLink(tc.cfg)
@@ -384,8 +394,31 @@ func TestLinuxDriverPlanLinksLibmAsNeeded(t *testing.T) {
 			if hasLM != tc.wantLibm {
 				t.Fatalf("PlanLink(%s) has -lm = %v, want %v (args=%v)", tc.name, hasLM, tc.wantLibm, p.Args)
 			}
+			hasLPthread := slices.Contains(p.Args, "-lpthread")
+			if hasLPthread != tc.wantLibpthread {
+				t.Fatalf("PlanLink(%s) has -lpthread = %v, want %v (args=%v)", tc.name, hasLPthread, tc.wantLibpthread, p.Args)
+			}
 			if tc.wantLibm && (!slices.Contains(p.Args, "-Wl,--as-needed") || !slices.Contains(p.Args, "-Wl,--no-as-needed")) {
 				t.Fatalf("PlanLink(%s) must bracket -lm with --as-needed/--no-as-needed: %v", tc.name, p.Args)
+			}
+			hasForceU := slices.Contains(p.Args, "-Wl,-u,pthread_create") && slices.Contains(p.Args, "-Wl,-u,pthread_attr_setstacksize")
+			if hasForceU != tc.wantForceU {
+				t.Fatalf("PlanLink(%s) has -Wl,-u,pthread_* = %v, want %v (args=%v)", tc.name, hasForceU, tc.wantForceU, p.Args)
+			}
+			hasDirectU := false
+			for i := 0; i+1 < len(p.Args); i++ {
+				if p.Args[i] == "-u" && p.Args[i+1] == "pthread_create" {
+					hasDirectU = true
+					break
+				}
+			}
+			if hasDirectU != tc.wantDirectU {
+				t.Fatalf("PlanLink(%s) has direct -u pthread_create = %v, want %v (args=%v)", tc.name, hasDirectU, tc.wantDirectU, p.Args)
+			}
+			for _, forbid := range tc.forbidFlags {
+				if slices.Contains(p.Args, forbid) {
+					t.Fatalf("PlanLink(%s) unexpectedly emitted %q: %v", tc.name, forbid, p.Args)
+				}
 			}
 		})
 	}

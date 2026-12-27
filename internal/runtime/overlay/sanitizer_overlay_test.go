@@ -140,11 +140,39 @@ func TestLinuxWeakPthreadWorkersIRAndSummary(t *testing.T) {
 				t.Fatalf("linux/%s runtime RawSummary.HasCCallback must remain false", arch)
 			}
 			for _, sym := range []string{"runtime.osThreadStart", "runtime.linuxPthreadStart", "runtime.rtWakeP"} {
-				if ff := art.pipe.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
+				ff := art.pipe.facts.Func(sym)
+				if !ff.Reachable() {
+					t.Fatalf("linux/%s: %s must be reachable in runtime IPA facts", arch, sym)
+				}
+				if ff.MaySuspend() {
 					t.Fatalf("linux/%s: %s must have MaySuspend=false", arch, sym)
 				}
 			}
 
+			// Verify osThreadStart and linuxPthreadStart hold no rtMutex and
+			// perform zero Go-heap allocations (stack-local attr/tid via
+			// internal/abi.NoEscape, without //go:noescape on pthread_create).
+			for _, fnSym := range []string{"runtime.osThreadStart", "runtime.linuxPthreadStart"} {
+				fn := art.pipe.cgu.Func(fnSym)
+				if fn == nil {
+					t.Fatalf("linux/%s: missing LIR func %s", arch, fnSym)
+				}
+				for bi := range fn.NumBlocks() {
+					blk := fn.BlockAt(bi)
+					for vi := range blk.NumValues() {
+						v := blk.Value(vi)
+						if v.Op != lir.OpCall {
+							continue
+						}
+						if v.AuxSym == "(*runtime.rtMutex).lock" ||
+							v.AuxSym == "(*runtime.rtMutex).lockSlow" ||
+							strings.HasPrefix(v.AuxSym, "runtime.gcAlloc") ||
+							strings.HasPrefix(v.AuxSym, "runtime.rtAlloc") {
+							t.Fatalf("linux/%s: %s must not call %s", arch, fnSym, v.AuxSym)
+						}
+					}
+				}
+			}
 			for _, sym := range weakSyms {
 				wantWeak := "declare extern_weak i32 @" + sym + "("
 				if !strings.Contains(art.ir, wantWeak) {

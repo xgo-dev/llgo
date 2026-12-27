@@ -578,7 +578,7 @@ func gcIdleWarmBudget() uint64 {
 	if budget > gcIdleWarmMaxBytes {
 		budget = gcIdleWarmMaxBytes
 	}
-	return budget
+	return gcMemLimitClampIdleBudgetLocked(budget)
 }
 
 // --- Large Allocation (OS page mapping, zeroing & index cleanup strictly unlocked) ---

@@ -12,7 +12,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
 	"github.com/xgo-dev/llgo/internal/lower/staticdata"
-	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -275,7 +275,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.facts != nil {
 		esc = pl.facts.Func(fn.Sym()).Escape()
 	}
-	noWrapNative := fn.IsWeak() && (targetlower.IsFreestandingOrWasm(pl.opts.Target) || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime")
+	noWrapNative := fn.IsWeak() && (pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime")
 	if fn.IsDefined() && fn.Sig().IsNativeFunc() && !noWrapNative {
 		return pl.lowerNativeDefinedFunc(fn, esc)
 	}
@@ -303,7 +303,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		if attr, ok := runtimeDeclAttrs(fn.Sym(), pl.opts.Target); ok {
 			spec.Attr = attr
 		}
-	} else if isReadOnlyNoUnwindSym(fn.Sym()) {
+	} else if rtcontract.HasAttr(fn.Sym(), rtcontract.AttrReadOnly) {
 		spec.Attr |= lir.AttrReadOnly | lir.AttrNoUnwind
 	}
 	if fn.IsNoInline() {
@@ -320,7 +320,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	applyResumeFuncAttrs(pl.pkg, fn, &spec)
 	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
-	if targetlower.IsWasm(pl.opts.Target) {
+	if pl.opts.Target.IsWasm() {
 		if fn.IsDefined() && fn.WasmExportName() != "" {
 			spec.Platform.WasmExportName = fn.WasmExportName()
 		} else if fn.IsDecl() && fn.WasmImportMod() != "" && fn.WasmImportName() != "" {

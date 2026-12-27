@@ -191,14 +191,49 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		args = appendLinkerKeyValues(args, directLD, "-T", []string{script})
 	}
 	args = appendLinkerKeyValues(args, directLD, "-u", cfg.KeepSymbols)
+	if crt != CRTNone && !cfg.NoDefaultLibs && !hasUnixNoStdlibFlag(cfg) && hasLinuxStaticLinkFlag(cfg) && cfg.HasCInterop {
+		// Static libc/libpthread archives extract members lazily; pull the
+		// full pthread worker attribute set before inputs/archives on both
+		// clang-driver and direct-LD paths so static CGo workers never fall
+		// back to raw clone(2) or undersized libc default stacks.
+		args = appendLinkerKeyValues(args, directLD, "-u", linuxStaticCGoPthreadSyms)
+	}
 	args = appendLinkerKeyValues(args, directLD, "-rpath", cfg.RPaths)
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	if !directLD && crt != CRTNone && !cfg.NoDefaultLibs && !hasUnixNoStdlibFlag(cfg) {
-		args = append(args, "-Wl,--as-needed", "-lm", "-Wl,--no-as-needed")
+		if hasLinuxStaticLinkFlag(cfg) {
+			args = append(args, "-Wl,--as-needed", "-lm", "-lpthread", "-Wl,--no-as-needed")
+		} else {
+			// Pass -lpthread under --no-as-needed so glibc < 2.34 (where
+			// pthread_create lives in libpthread.so rather than libc.so) still
+			// resolves weak runtime pthread symbols even without user -lpthread.
+			// On glibc >= 2.34 and musl, libpthread is an empty stub archive and
+			// introduces no extra DT_NEEDED entry.
+			args = append(args, "-Wl,--no-as-needed", "-lpthread", "-Wl,--as-needed", "-lm", "-Wl,--no-as-needed")
+		}
 	}
 	return newDirectPlan(tool, args, outIdx, "")
+}
+
+var linuxStaticCGoPthreadSyms = []string{
+	"pthread_create",
+	"pthread_detach",
+	"pthread_attr_init",
+	"pthread_attr_setstacksize",
+	"pthread_attr_setdetachstate",
+	"pthread_attr_destroy",
+}
+
+func hasLinuxStaticLinkFlag(cfg Config) bool {
+	isStatic := func(tok string) bool {
+		return tok == "-static" || tok == "--static" || tok == "-static-pie"
+	}
+	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isStatic) {
+		return true
+	}
+	return forEachFlagToken(cfg.ExtraFlags, isStatic)
 }
 
 func appendStripFlags(args []string, cfg Config, debugFlag, allFlag, keepDebugStripFlag string, stripNeedsBoth bool) []string {
@@ -356,7 +391,7 @@ func isClangDriverFlag(f string) bool {
 		return true
 	}
 	switch f {
-	case "-nostdlib", "-nodefaultlibs", "-nostartfiles", "-static", "-shared",
+	case "-nostdlib", "-nodefaultlibs", "-nostartfiles", "-static", "--static", "-static-pie", "-shared",
 		"-pie", "-no-pie", "-rdynamic", "-pthread", "-dynamiclib", "-isysroot":
 		return true
 	}

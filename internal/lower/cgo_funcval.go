@@ -39,7 +39,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		cSym = rawSym
 	}
 	nonBlock := (callee.Policy()&goir.PolicyNonBlocking != 0) ||
-		isAllowlistedNonBlockingC(cSym) ||
+		directive.IsAllowlistedNonBlockingC(cSym) ||
 		(pl.opts.Target != nil && pl.opts.Target.IsBareMetal())
 
 	spec := lir.FuncSpec{

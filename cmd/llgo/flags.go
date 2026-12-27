@@ -4,13 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/target"
 )
 
 type multiStringFlag []string
@@ -177,9 +175,9 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy (required, background, and none are not yet implemented)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
-	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear|bdwgc|arena)")
-	fs.StringVar(&f.coroMode, "coro", "", "coroutine mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")
-	fs.StringVar(&f.scheduler, "scheduler", "", "scheduler mode (none|single|cooperative|stackless|tasks|cores|stackful|pthread)")
+	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear; bdwgc and arena are not yet implemented)")
+	fs.StringVar(&f.coroMode, "coro", "", "coroutine mode (none|single|cooperative|stackless|tasks|cores; stackful and pthread are not yet implemented)")
+	fs.StringVar(&f.scheduler, "scheduler", "", "scheduler mode (none|single|cooperative|stackless|tasks|cores; stackful and pthread are not yet implemented)")
 	fs.StringVar(&f.tags, "tags", "", "comma- or space-separated build tags")
 	fs.StringVar(&f.buildMode, "buildmode", "exe", "build mode (exe|c-archive|c-shared|plugin)")
 	fs.StringVar(&f.lto, "lto", "", "LTO mode (off|thin|full)")
@@ -251,9 +249,18 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	if err != nil {
 		return build.Config{}, err
 	}
-	goos := os.Getenv("GOOS")
-	goarch := os.Getenv("GOARCH")
-	spec, err := target.Resolve(goos, goarch, f.targetName)
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		return build.Config{}, fmt.Errorf("read LLGOENV: %w", err)
+	}
+	goos := pickEnvValue("GOOS", fileEnv, "")
+	goarch := pickEnvValue("GOARCH", fileEnv, "")
+	llgoRoot := resolveEffectiveLLGORoot(fileEnv)
+	targetName := strings.TrimSpace(f.targetName)
+	if targetName == "" {
+		targetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
+	}
+	spec, err := resolveTargetSpecForEnv(goos, goarch, targetName, llgoRoot)
 	if err != nil {
 		return build.Config{}, err
 	}
@@ -278,15 +285,29 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	if s := strings.TrimSpace(f.wasmProfile); s != "" {
 		spec.WasmProfile = s
 	}
-	if s := strings.TrimSpace(f.gcProfile); s != "" {
-		spec.GC = s
+	gcProfile := strings.TrimSpace(f.gcProfile)
+	if gcProfile == "" {
+		gcProfile = pickEnvValue("LLGO_GC", fileEnv, "")
+	}
+	if gcProfile != "" {
+		spec.GC = gcProfile
 	}
 	coroMode := strings.TrimSpace(f.coroMode)
 	if coroMode == "" {
 		coroMode = strings.TrimSpace(f.scheduler)
 	}
+	if coroMode == "" {
+		coroMode = pickEnvValue("LLGO_SCHEDULER", fileEnv, "")
+	}
 	if coroMode != "" {
 		spec.Scheduler = coroMode
+	}
+	crtMode := build.CRTAuto
+	if rawCRT := pickEnvValue("LLGO_CRT", fileEnv, ""); rawCRT != "" {
+		crtMode, err = build.ParseCRTMode(rawCRT)
+		if err != nil {
+			return build.Config{}, fmt.Errorf("invalid LLGO_CRT %q: %w", rawCRT, err)
+		}
 	}
 	spec.Finalize()
 	if f.asan && f.race {
@@ -306,17 +327,18 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	}
 	cacheDir := strings.TrimSpace(f.cacheDir)
 	if cacheDir == "" {
-		cacheDir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
+		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
 	}
 	return build.Config{
 		Dir:        dir,
 		OutputPath: f.output,
 		Target:     spec,
 		Mode:       mode,
+		CRTMode:    crtMode,
 		OptLevel:   f.optLevel(),
 		LTO:        f.lto,
 		CoroMode:   coroMode,
-		GCProfile:  f.gcProfile,
+		GCProfile:  gcProfile,
 		BuildTags:  tags,
 		LDFlags:    slices.Clone([]string(f.ldflags)),
 		PCLNMode:   pclnMode,

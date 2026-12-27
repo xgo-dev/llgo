@@ -94,8 +94,8 @@ type Config struct {
 	WindowsCRT string  // "" / auto | static (/MT) | dynamic (/MD)
 	OptLevel   OptLevel
 	LTO        string // off | thin | full
-	CoroMode   string // stackless | stackful | pthread
-	GCProfile  string // precise | linear | tiny | nogc | bdwgc | arena
+	CoroMode   string // stackless | none (stackful, pthread not yet implemented)
+	GCProfile  string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
 	BuildTags  []string
 	LDFlags    []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
 	PCLNMode   PCLNMode          // PCLN metadata mode: embedded (default) | external | none

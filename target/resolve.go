@@ -425,7 +425,7 @@ func finalizeSpec(spec *Spec) {
 		caps |= CapDarwin | CapMachO | CapDwarfEH | CapNativeGoGC
 	case "linux":
 		caps |= CapLinux | CapELF | CapDwarfEH | CapNativeGoGC
-	case "freebsd":
+	case "freebsd", "netbsd", "openbsd":
 		caps |= CapELF | CapDwarfEH | CapNativeGoGC
 	case "windows":
 		caps |= CapWindows | CapCOFF | CapNativeGoGC
@@ -433,6 +433,17 @@ func finalizeSpec(spec *Spec) {
 		caps |= CapWasm
 	case "none", "baremetal":
 		caps |= CapEmbedded | CapELF
+	case "":
+		switch {
+		case strings.Contains(tripleLower, "darwin") || strings.Contains(tripleLower, "macosx") || strings.Contains(tripleLower, "ios"):
+			caps |= CapDarwin | CapMachO | CapDwarfEH | CapNativeGoGC
+		case strings.Contains(tripleLower, "windows") || strings.Contains(tripleLower, "mingw"):
+			caps |= CapWindows | CapCOFF | CapNativeGoGC
+		case strings.Contains(tripleLower, "linux"):
+			caps |= CapLinux | CapELF | CapDwarfEH | CapNativeGoGC
+		case strings.Contains(tripleLower, "freebsd") || strings.Contains(tripleLower, "netbsd") || strings.Contains(tripleLower, "openbsd"):
+			caps |= CapELF | CapDwarfEH | CapNativeGoGC
+		}
 	}
 	if goarchLower == "wasm" || goarchLower == "wasm32" || goarchLower == "wasm64" || strings.HasPrefix(tripleLower, "wasm") {
 		caps |= CapWasm
