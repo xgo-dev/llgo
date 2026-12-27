@@ -6,6 +6,7 @@ import (
 )
 
 func TestBinaryFixedEndianSpecialization(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -79,8 +80,7 @@ func main() {
 	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files)
 
 	// Verify runtime behavior (including single-evaluation and short-slice panic) matches stdlib.
-	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	wantOut, wantErr, gotOut, gotErr := runGoProgramPair(t, map[string][]byte{"main.go": []byte(src)}, res.Overlays)
 	if gotOut != wantOut || gotErr != wantErr {
 		t.Fatalf("binary output mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 	}
