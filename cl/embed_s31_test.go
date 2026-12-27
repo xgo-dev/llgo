@@ -1062,3 +1062,74 @@ func espOutputTail(s string) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// requireEspBlobFiles skips a link test when the closed-source ESP-IDF
+// archives it links have not been extracted into pkg/esp/internal/blobs
+// (they are gitignored and produced by the blob scripts).
+func requireEspBlobFiles(t *testing.T, relPaths ...string) {
+	t.Helper()
+	root := env.LLGoROOT()
+	for _, rel := range relPaths {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Skipf("ESP-IDF blob archive %s is not extracted", rel)
+		}
+	}
+}
+
+// TestS31BTOnlyLink builds a program that imports only pkg/esp/bt for the
+// S31 flash profile. A BT-only link must resolve every symbol the bluedroid
+// glue references from its own archives; pulling in a WiFi-only hook here is
+// a link failure, the shape of the cnx_*_timeout / llgo_pp_inst_fill
+// regression that host tests cannot see. The IDF v6.1.1 archives carry the
+// single-float ABI, so the flash profile is the hard-float esp32s31-f-flash.
+func TestS31BTOnlyLink(t *testing.T) {
+	requireEmbedTest(t)
+	requireEspBlobFiles(t,
+		"pkg/esp/internal/blobs/esp32s31/_lib/libbluedroid_btdm.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_heap.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_log.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_libc.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_soc.a",
+	)
+	buildTargetELF(t, "esp32s31-f-flash", "./testdata/esp-link/bt", t.TempDir())
+}
+
+// TestS31WifiLink links the WiFi + ESP-NOW radio stack on the S31 flash
+// profile: the S31 radio wrappers, the IDF net80211/pp/core/espnow archives
+// and the bluedroid OSAL they share.
+func TestS31WifiLink(t *testing.T) {
+	requireEmbedTest(t)
+	requireEspBlobFiles(t,
+		"pkg/esp/internal/blobs/esp32s31/_lib/libnet80211.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libpp.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libcore.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libespnow.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libwpa_supplicant.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libregulatory.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_heap.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_log.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_libc.a",
+		"pkg/esp/internal/blobs/esp32s31/_lib/libidf_soc.a",
+	)
+	buildTargetELF(t, "esp32s31-f-flash", "./testdata/esp-link/wifi-espnow", t.TempDir())
+}
+
+// TestC3WifiLink links the ESP32-C3 WiFi stack with the lwIP backend, the C3
+// radio wrappers and the IDF v6.1.1 C3 archives.
+func TestC3WifiLink(t *testing.T) {
+	requireEmbedTest(t)
+	requireEspBlobFiles(t,
+		"pkg/esp/internal/blobs/esp32c3/_lib/libcore.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libespnow.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libmesh.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libnet80211.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libpp.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libsmartconfig.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libwapi.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libphy.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libcoexist.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libwpa_supplicant.a",
+		"pkg/esp/internal/blobs/esp32c3/_lib/libregulatory.a",
+	)
+	buildTargetELF(t, "esp32c3-flash", "./testdata/esp-link/c3-wifi", t.TempDir())
+}

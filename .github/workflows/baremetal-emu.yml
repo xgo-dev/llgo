@@ -165,6 +165,10 @@ jobs:
         if: ${{ !cancelled() && steps.emu.outcome == 'success' }}
         run: go test ./cl/ -run 'TestRunEmbedEmulator/esp32c3-basic' -count=1
 
+      - name: pkg/esp link regression suite
+        if: ${{ !cancelled() }}
+        run: go test ./cl/ -run 'TestS31BTOnlyLink|TestS31WifiLink|TestC3WifiLink' -count=1
+
       - name: Fiber stack guard emu tests
         if: ${{ !cancelled() && steps.emu.outcome == 'success' }}
         run: go test ./cl/ -run 'TestFiberStackGuardEmu|TestS31FiberStackSafe' -count=1
