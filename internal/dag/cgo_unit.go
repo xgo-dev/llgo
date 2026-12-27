@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -38,10 +39,45 @@ type cgoPkgMeta struct {
 	cgoHash          [32]byte
 	cppFlags         []string
 	cFlags           []string
+	cxxFlags         []string
 	ldFlags          []string
 	darwinFrameworks []string
 	companionC       []byte
 	exportHeader     []byte
+}
+
+func cgoCXXFlagsCacheKey(cgoHash [32]byte) [32]byte {
+	return deriveDiskKey("llgo-cgo-cxxflags-v1", cgoHash)
+}
+
+func saveCachedCgoCXXFlags(dc *DiskCache, cgoHash [32]byte, flags []string) {
+	if dc == nil || cgoHash == ([32]byte{}) || len(flags) == 0 {
+		return
+	}
+	raw, err := json.Marshal(flags)
+	if err != nil {
+		return
+	}
+	_, _ = dc.PutBytes(cgoCXXFlagsCacheKey(cgoHash), raw)
+}
+
+func loadCachedCgoCXXFlags(dc *DiskCache, cgoHash [32]byte) []string {
+	if dc == nil || cgoHash == ([32]byte{}) {
+		return nil
+	}
+	ref, hit, err := dc.Get(cgoCXXFlagsCacheKey(cgoHash))
+	if err != nil || !hit || ref.Path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(ref.Path)
+	if err != nil {
+		return nil
+	}
+	var flags []string
+	if err := json.Unmarshal(raw, &flags); err != nil {
+		return nil
+	}
+	return flags
 }
 
 func (d *Driver) runStage15CGo(
@@ -135,8 +171,16 @@ func (d *Driver) runStage15CGo(
 	if cgoRes.Flags != nil {
 		meta.cppFlags = slices.Clone(cgoRes.Flags.CPPFLAGS)
 		meta.cFlags = slices.Clone(cgoRes.Flags.CFLAGS)
+		meta.cxxFlags = slices.Clone(cgoRes.Flags.CXXFLAGS)
 		meta.ldFlags = slices.Clone(cgoRes.Flags.LDFLAGS)
 		meta.darwinFrameworks = slices.Clone(cgoRes.Flags.DarwinFrameworks)
+	}
+	if len(meta.cxxFlags) > 0 && meta.cgoHash != ([32]byte{}) {
+		dc := diskCache
+		if dc == nil {
+			dc = d.diskCache
+		}
+		saveCachedCgoCXXFlags(dc, meta.cgoHash, meta.cxxFlags)
 	}
 	if cgoRes.CompanionCSource != nil {
 		meta.companionC = slices.Clone(cgoRes.CompanionCSource.Content)
