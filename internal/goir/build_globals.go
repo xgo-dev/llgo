@@ -140,6 +140,9 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 	if linkOnce {
 		pol |= PolicyLinkOnce
 	}
+	if isArchSIMDFeatureQuery(sym) {
+		pol |= PolicyNoInline | PolicySkipCrossInl
+	}
 
 	sigID := b.types.lowerFuncSig(sig, cc, true, cVariadic)
 

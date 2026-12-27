@@ -137,6 +137,8 @@ func canonicalGoIRTypeName(ct Type, active []TypeID) string {
 		return "[]" + canonicalGoIRTypeName(ct.Elem(), active)
 	case TypeArray:
 		return fmt.Sprintf("[%d]%s", ct.ArrayLen(), canonicalGoIRTypeName(ct.Elem(), active))
+	case TypeVector:
+		return fmt.Sprintf("vec[%d]%s", ct.ArrayLen(), canonicalGoIRTypeName(ct.Elem(), active))
 	case TypeMap:
 		return fmt.Sprintf("map[%s]%s", canonicalGoIRTypeName(ct.Key(), active), canonicalGoIRTypeName(ct.Elem(), active))
 	case TypeChan:

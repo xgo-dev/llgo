@@ -193,7 +193,7 @@ func (pl *pkgLowerer) debugTypeOf(gt goir.Type) lir.DebugTypeID {
 			Elem:       elem,
 		})
 		return id
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		id := pl.cgu.AddDebugType(lir.DebugType{
 			Kind:       lir.DebugTypeArray,
 			Name:       shortDebugTypeName(gt.Name()),

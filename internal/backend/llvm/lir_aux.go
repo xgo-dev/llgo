@@ -318,6 +318,10 @@ const (
 	HWSMulOverflow HWIntrinsic = lir.HWSMulOverflow
 	HWUMulOverflow HWIntrinsic = lir.HWUMulOverflow
 	HWUMulFull     HWIntrinsic = lir.HWUMulFull
+	HWSAddSat      HWIntrinsic = lir.HWSAddSat
+	HWUAddSat      HWIntrinsic = lir.HWUAddSat
+	HWSSubSat      HWIntrinsic = lir.HWSSubSat
+	HWUSubSat      HWIntrinsic = lir.HWUSubSat
 )
 
 func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
@@ -394,6 +398,14 @@ func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 		return "umul.with.overflow", nil
 	case HWUMulFull:
 		return "umul.full", nil
+	case HWSAddSat:
+		return "sadd.sat", nil
+	case HWUAddSat:
+		return "uadd.sat", nil
+	case HWSSubSat:
+		return "ssub.sat", nil
+	case HWUSubSat:
+		return "usub.sat", nil
 	default:
 		return "", fmt.Errorf("llvm: unknown HWIntrinsic %d", h)
 	}
@@ -403,22 +415,42 @@ func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 type SIMDOp = lir.SIMDOp
 
 const (
-	SIMDAdd     SIMDOp = lir.SIMDAdd
-	SIMDSub     SIMDOp = lir.SIMDSub
-	SIMDMul     SIMDOp = lir.SIMDMul
-	SIMDFAdd    SIMDOp = lir.SIMDFAdd
-	SIMDFSub    SIMDOp = lir.SIMDFSub
-	SIMDFMul    SIMDOp = lir.SIMDFMul
-	SIMDFDiv    SIMDOp = lir.SIMDFDiv
-	SIMDAnd     SIMDOp = lir.SIMDAnd
-	SIMDOr      SIMDOp = lir.SIMDOr
-	SIMDXor     SIMDOp = lir.SIMDXor
-	SIMDShl     SIMDOp = lir.SIMDShl
-	SIMDLShr    SIMDOp = lir.SIMDLShr
-	SIMDAShr    SIMDOp = lir.SIMDAShr
-	SIMDExtract SIMDOp = lir.SIMDExtract
-	SIMDInsert  SIMDOp = lir.SIMDInsert
-	SIMDSplat   SIMDOp = lir.SIMDSplat
+	SIMDAdd              SIMDOp = lir.SIMDAdd
+	SIMDSub              SIMDOp = lir.SIMDSub
+	SIMDMul              SIMDOp = lir.SIMDMul
+	SIMDFAdd             SIMDOp = lir.SIMDFAdd
+	SIMDFSub             SIMDOp = lir.SIMDFSub
+	SIMDFMul             SIMDOp = lir.SIMDFMul
+	SIMDFDiv             SIMDOp = lir.SIMDFDiv
+	SIMDAnd              SIMDOp = lir.SIMDAnd
+	SIMDOr               SIMDOp = lir.SIMDOr
+	SIMDXor              SIMDOp = lir.SIMDXor
+	SIMDShl              SIMDOp = lir.SIMDShl
+	SIMDLShr             SIMDOp = lir.SIMDLShr
+	SIMDAShr             SIMDOp = lir.SIMDAShr
+	SIMDExtract          SIMDOp = lir.SIMDExtract
+	SIMDInsert           SIMDOp = lir.SIMDInsert
+	SIMDSplat            SIMDOp = lir.SIMDSplat
+	SIMDShuffle          SIMDOp = lir.SIMDShuffle
+	SIMDConstIntVec      SIMDOp = lir.SIMDConstIntVec
+	SIMDMaskToBits       SIMDOp = lir.SIMDMaskToBits
+	SIMDMaskFromBits     SIMDOp = lir.SIMDMaskFromBits
+	SIMDMaskedLoad       SIMDOp = lir.SIMDMaskedLoad
+	SIMDMaskedStore      SIMDOp = lir.SIMDMaskedStore
+	SIMDMaskedExpandLoad SIMDOp = lir.SIMDMaskedExpandLoad
+	SIMDCompress         SIMDOp = lir.SIMDCompress
+	SIMDReduceAdd        SIMDOp = lir.SIMDReduceAdd
+	SIMDReduceSMin       SIMDOp = lir.SIMDReduceSMin
+	SIMDReduceSMax       SIMDOp = lir.SIMDReduceSMax
+	SIMDReduceUMin       SIMDOp = lir.SIMDReduceUMin
+	SIMDReduceUMax       SIMDOp = lir.SIMDReduceUMax
+	SIMDReduceFMin       SIMDOp = lir.SIMDReduceFMin
+	SIMDReduceFMax       SIMDOp = lir.SIMDReduceFMax
+	SIMDReduceOr         SIMDOp = lir.SIMDReduceOr
+	SIMDReduceAnd        SIMDOp = lir.SIMDReduceAnd
+	SIMDClmul            SIMDOp = lir.SIMDClmul
+	SIMDExtractSubvec    SIMDOp = lir.SIMDExtractSubvec
+	SIMDInsertSubvec     SIMDOp = lir.SIMDInsertSubvec
 )
 
 // EncodeInlineAsm encodes an assembly template and LLVM constraint string into OpInlineAsm.AuxSym.

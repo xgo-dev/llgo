@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm/cabi"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 )
 
 // EmitIR validates cgu via cgu.VerifyForRead() and mechanically emits
@@ -32,6 +33,10 @@ func EmitIRWithCABIRegistry(cgu *lir.CGU, opts backend.Options, reg *cabi.Regist
 		return "", fmt.Errorf("llvm: CGU verification failed: %w", err)
 	}
 	rt, err := resolveTarget(opts.Target, cgu.AddrSize)
+	if err != nil {
+		return "", err
+	}
+	cgu, err = llvmfmv.Run(cgu, opts.Target)
 	if err != nil {
 		return "", err
 	}
