@@ -4,9 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Per-timer lifecycle APIs (create, cancel, stop, reset, Go 1.23+ channel
-// stale-tick drain, and goroutine-aware time.Sleep) backed by per-P 4-ary
-// heaps in timer_heap.go and multi-P polling in timer_poll.go.
+// Per-timer lifecycle APIs (create, cancel, stop, reset, and Go 1.23+ channel
+// stale-tick drain) backed by per-P 4-ary heaps in timer_heap.go and multi-P
+// polling in timer_poll.go.
 
 type rtTimer struct {
 	// Prefix matching Go 1.23+ stdlib time.Timer and time.Ticker layouts
@@ -64,10 +64,6 @@ func rtCurrentPTimersWithM(mp *mState) *pTimers {
 
 //go:nosplit
 func (t *rtTimer) unlockWithM(mp *mState) {
-	if rtMultiM == 0 {
-		rtAtomicStoreRelaxed32(&t.astate, t.state)
-		return
-	}
 	rtAtomicStore32(&t.astate, t.state)
 	t.mu.unlockWithM(mp)
 }
@@ -119,14 +115,8 @@ func rtChanDrainTimer(ch *rtChan) bool {
 //go:noinline
 //go:nosplit
 func (t *rtTimer) maybeAdd() {
-	var mp *mState
-	var ts *pTimers
-	if rtMultiM == 0 {
-		ts = &rtAllP[0].timers
-	} else {
-		mp = gTLS.m
-		ts = rtCurrentPTimersWithM(mp)
-	}
+	mp := rtTimerCurM()
+	ts := rtCurrentPTimersWithM(mp)
 	adjMin := ts.lockForPushWithM(mp)
 	t.mu.lockWithM(mp)
 	var wakeWhen int64
@@ -146,10 +136,16 @@ func (t *rtTimer) maybeAdd() {
 	}
 }
 
-//go:noinline
+// rtTimerPushNew inserts a newly allocated (unpublished) timer into the current
+// P's timer heap with zero t.mu locking.
+//
 //go:nosplit
-func rtTimerPushNewMulti(t *rtTimer, when int64) {
-	mp := gTLS.m
+func rtTimerPushNew(t *rtTimer) {
+	when := t.when
+	if when <= 0 {
+		return
+	}
+	mp := rtTimerCurM()
 	ts := rtCurrentPTimersWithM(mp)
 	adjMin := ts.lockForPushWithM(mp)
 	t.state = timerHeaped
@@ -162,37 +158,6 @@ func rtTimerPushNewMulti(t *rtTimer, when int64) {
 		when = adjMin
 	}
 	rtTimerNotifySchedIfEarlier(when)
-}
-
-// rtTimerPushNew inserts a newly allocated (unpublished) timer into the current
-// P's timer heap with zero t.mu locking. Single-M runs inline without TLS or atomics.
-//
-//go:nosplit
-func rtTimerPushNew(t *rtTimer) {
-	when := t.when
-	if when <= 0 {
-		return
-	}
-	if rtMultiM != 0 {
-		rtTimerPushNewMulti(t, when)
-		return
-	}
-	ts := &rtAllP[0].timers
-	if ts.heapLen >= ts.heapCap {
-		if adjMin := ts.growHeapForPushSlow(nil); adjMin > 0 && adjMin < when {
-			when = adjMin
-		}
-	}
-	t.state = timerHeaped
-	rtAtomicStoreRelaxed32(&t.astate, timerHeaped)
-	t.ts = ts
-	ts.addHeapLocked(t)
-	rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
-	w := uint64(when)
-	if cur := rtAtomicLoadRelaxed64(&rtTimerNextWhen); cur == 0 || w < cur {
-		rtAtomicStoreRelaxed64(&rtTimerNextWhen, w)
-		rtSysmonWake()
-	}
 }
 
 //go:nosplit
@@ -245,15 +210,10 @@ func rtTimerArmCancelable(t *rtTimer) {
 	if t == nil || t.when <= 0 {
 		return
 	}
-	var mp *mState
-	if rtMultiM != 0 {
-		mp = gTLS.m
-		t.mu.lockWithM(mp)
-	}
+	mp := rtTimerCurM()
+	t.mu.lockWithM(mp)
 	canceled := t.canceled || t.when <= 0
-	if rtMultiM != 0 {
-		t.mu.unlockWithM(mp)
-	}
+	t.mu.unlockWithM(mp)
 	if canceled {
 		return
 	}
@@ -269,11 +229,8 @@ func rtTimerCancel(p unsafe.Pointer) bool {
 		return false
 	}
 	t := (*rtTimer)(p)
-	var mp *mState
-	if rtMultiM != 0 {
-		mp = gTLS.m
-		t.mu.lockWithM(mp)
-	}
+	mp := rtTimerCurM()
+	t.mu.lockWithM(mp)
 	t.canceled = true
 	was := t.when > 0
 	t.when = 0
@@ -285,10 +242,7 @@ func rtTimerCancel(p unsafe.Pointer) bool {
 //go:noinline
 //go:nosplit
 func rtTimerStopSlow(t *rtTimer) bool {
-	var mp *mState
-	if rtMultiM != 0 {
-		mp = gTLS.m
-	}
+	mp := rtTimerCurM()
 	for spins := 0; ; spins++ {
 		t.mu.lockWithM(mp)
 		if (t.state & (timerSending | timerDraining)) != 0 {
@@ -318,10 +272,16 @@ func rtTimerStopSlow(t *rtTimer) bool {
 	}
 }
 
-//go:noinline
+// rtTimerStop stops t in O(1) without locking ts.mu. For channel timers,
+// Go 1.23+ guarantees no stale tick can be received after Stop returns.
+//
 //go:nosplit
-func rtTimerStopMulti(t *rtTimer) bool {
-	mp := gTLS.m
+func rtTimerStop(p unsafe.Pointer) bool {
+	if p == nil {
+		return false
+	}
+	t := (*rtTimer)(p)
+	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
 	if (t.state&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoad32(&t.ch.qcount) != 0) {
 		t.mu.unlockWithM(mp)
@@ -335,35 +295,10 @@ func rtTimerStopMulti(t *rtTimer) bool {
 	return was
 }
 
-// rtTimerStop stops t in O(1) without locking ts.mu. For channel timers,
-// Go 1.23+ guarantees no stale tick can be received after Stop returns.
-//
-//go:nosplit
-func rtTimerStop(p unsafe.Pointer) bool {
-	if p == nil {
-		return false
-	}
-	t := (*rtTimer)(p)
-	if rtMultiM != 0 {
-		return rtTimerStopMulti(t)
-	}
-	if (t.state&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoadRelaxed32(&t.ch.qcount) != 0) {
-		return rtTimerStopSlow(t)
-	}
-	was := t.when > 0
-	t.when = 0
-	t.markZombieLocked()
-	rtAtomicStoreRelaxed32(&t.astate, t.state)
-	return was
-}
-
 //go:noinline
 //go:nosplit
 func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
-	var mp *mState
-	if rtMultiM != 0 {
-		mp = gTLS.m
-	}
+	mp := rtTimerCurM()
 	for spins := 0; ; spins++ {
 		t.mu.lockWithM(mp)
 		if t.canceled {
@@ -405,18 +340,10 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 			wasZombie := (t.state & timerZombie) != 0
 			st := (t.state | timerModified) &^ timerZombie
 			t.state = st
-			if rtMultiM == 0 {
-				rtAtomicStoreRelaxed32(&t.astate, st)
-			} else {
-				rtAtomicStoreSeq32(&t.astate, st)
-			}
+			rtAtomicStoreSeq32(&t.astate, st)
 			if ts != nil {
 				w := uint64(when)
-				if rtMultiM == 0 {
-					if m := rtAtomicLoadRelaxed64(&ts.minWhenModified); m == 0 || w < m {
-						rtAtomicStoreRelaxed64(&ts.minWhenModified, w)
-					}
-				} else if m := rtAtomicLoadSeq64(&ts.minWhenModified); m == 0 || w < m {
+				if m := rtAtomicLoadSeq64(&ts.minWhenModified); m == 0 || w < m {
 					ts.updateMinWhenModifiedSlow(w)
 				}
 				if wasZombie {
@@ -433,10 +360,20 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 	}
 }
 
-//go:noinline
+// rtTimerReset updates t's deadline and period. For an already-heaped timer
+// with an empty channel, Reset updates t in place with zero ts.mu locking and
+// zero scheduler wakeups when not earlier than rtTimerNextWhen.
+//
 //go:nosplit
-func rtTimerResetMulti(t *rtTimer, when, period int64) bool {
-	mp := gTLS.m
+func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
+	if p == nil {
+		return false
+	}
+	if when <= 0 {
+		return rtTimerStop(p)
+	}
+	t := (*rtTimer)(p)
+	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
 	if t.canceled {
 		t.mu.unlockWithM(mp)
@@ -473,60 +410,6 @@ func rtTimerResetMulti(t *rtTimer, when, period int64) bool {
 		return was
 	}
 	t.mu.unlockWithM(mp)
-	t.maybeAdd()
-	return was
-}
-
-// rtTimerReset updates t's deadline and period. For an already-heaped timer
-// with an empty channel, Reset updates t in place with zero ts.mu locking and
-// zero scheduler wakeups when not earlier than rtTimerNextWhen.
-//
-//go:nosplit
-func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
-	if p == nil {
-		return false
-	}
-	if when <= 0 {
-		return rtTimerStop(p)
-	}
-	t := (*rtTimer)(p)
-	if rtMultiM != 0 {
-		return rtTimerResetMulti(t, when, period)
-	}
-	if t.canceled {
-		return false
-	}
-	oldState := t.state
-	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoadRelaxed32(&t.ch.qcount) != 0) {
-		return rtTimerResetSlow(t, when, period)
-	}
-	was := t.when > 0
-	t.when = when
-	t.period = period
-	rtAtomicStoreRelaxed32(&t.fired, 0)
-	if (oldState & timerHeaped) != 0 {
-		ts := t.ts
-		wasZombie := (oldState & timerZombie) != 0
-		st := (oldState | timerModified) &^ timerZombie
-		if st != oldState {
-			t.state = st
-			rtAtomicStoreRelaxed32(&t.astate, st)
-		}
-		w := uint64(when)
-		if ts != nil {
-			if minMod := rtAtomicLoadRelaxed64(&ts.minWhenModified); minMod == 0 || w < minMod {
-				rtAtomicStoreRelaxed64(&ts.minWhenModified, w)
-			}
-			if wasZombie {
-				ts.addCounts(rtTimerCntZombieToActive)
-			}
-		}
-		if cur := rtAtomicLoadRelaxed64(&rtTimerNextWhen); cur == 0 || w < cur {
-			rtAtomicStoreRelaxed64(&rtTimerNextWhen, w)
-			rtSysmonWake()
-		}
-		return was
-	}
 	t.maybeAdd()
 	return was
 }

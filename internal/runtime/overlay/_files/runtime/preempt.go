@@ -135,11 +135,26 @@ func rtPreemptEnterDispatch(mp *mState) bool {
 		return false
 	}
 	prev := mp.preemptInStepG
-	rtAtomicStoreRelaxed32(&mp.preemptInStepG, prev+1)
-	if prev == 0 && rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
-		rtSysmonWake()
+	if prev == 0 {
+		// RCsc Dekker ordering (StoreSeq + LoadSeq) against sysmon's
+		// rtSysmonParked=1 + rtAtomicFence + rtPreemptAnyInStepG check so
+		// the parked load cannot hoist ahead of publishing preemptInStepG.
+		rtAtomicStoreSeq32(&mp.preemptInStepG, 1)
+		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
+	} else {
+		rtAtomicStoreRelaxed32(&mp.preemptInStepG, prev+1)
 	}
 	return true
+}
+
+//go:nosplit
+func rtPreemptEnsureDispatch(mp *mState) bool {
+	if mp == nil || mp.id < 0 || mp.preemptInStepG != 0 {
+		return false
+	}
+	return rtPreemptEnterDispatch(mp)
 }
 
 //go:nosplit
@@ -172,8 +187,8 @@ func rtPreemptResumeDispatch(mp *mState, saved uint32) {
 	if saved == 0 || mp == nil || mp.id < 0 {
 		return
 	}
-	rtAtomicStoreRelaxed32(&mp.preemptInStepG, saved)
-	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+	rtAtomicStoreSeq32(&mp.preemptInStepG, saved)
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
 }
@@ -195,7 +210,7 @@ func rtPreemptOnStepStartWakeOrClear(mp *mState) {
 	if rtAtomicLoadRelaxed32(&mp.preemptState) == rtPreemptStateArmed {
 		rtPreemptClearM(mp)
 	}
-	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
 }
@@ -308,7 +323,7 @@ func rtPreemptAnyRunnable() bool {
 //go:nosplit
 func rtPreemptAnyInStepG() bool {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.id >= 0 && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 {
+		if mp.id >= 0 && rtAtomicLoadSeq32(&mp.preemptInStepG) != 0 {
 			return true
 		}
 	}

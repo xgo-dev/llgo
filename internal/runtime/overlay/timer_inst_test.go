@@ -25,9 +25,7 @@ func auditTimerLIR(t *testing.T, label string, cgu *lir.CGU) {
 
 	for _, fnName := range []string{
 		"runtime.rtTimerReset",
-		"runtime.rtTimerResetMulti",
 		"runtime.rtTimerStop",
-		"runtime.rtTimerStopMulti",
 		"runtime.rtTimerNotifySchedIfEarlier",
 	} {
 		fn := cgu.Func(fnName)
@@ -178,19 +176,11 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 				{
 					sym: "runtime.rtTimerNotifySchedIfEarlier",
 					allowed: map[string]bool{
-						"runtime.rtSysmonWake":           true,
 						"runtime.rtTimerNotifySchedSlow": true,
 					},
 				},
 				{
 					sym: "runtime.rtTimerStop",
-					allowed: map[string]bool{
-						"runtime.rtTimerStopMulti": true,
-						"runtime.rtTimerStopSlow":  true,
-					},
-				},
-				{
-					sym: "runtime.rtTimerStopMulti",
 					allowed: map[string]bool{
 						"(*runtime.rtMutex).lockSlow":   true,
 						"(*runtime.rtMutex).unlockSlow": true,
@@ -200,18 +190,8 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 				{
 					sym: "runtime.rtTimerReset",
 					allowed: map[string]bool{
-						"runtime.rtTimerStop":         true,
-						"runtime.rtTimerStopMulti":    true,
-						"runtime.rtTimerStopSlow":     true,
-						"runtime.rtTimerResetMulti":   true,
-						"runtime.rtTimerResetSlow":    true,
-						"(*runtime.rtTimer).maybeAdd": true,
-						"runtime.rtSysmonWake":        true,
-					},
-				},
-				{
-					sym: "runtime.rtTimerResetMulti",
-					allowed: map[string]bool{
+						"runtime.rtTimerStop":                          true,
+						"runtime.rtTimerStopSlow":                      true,
 						"(*runtime.rtMutex).lockSlow":                  true,
 						"(*runtime.rtMutex).unlockSlow":                true,
 						"runtime.rtTimerResetSlow":                     true,
@@ -219,7 +199,6 @@ func TestPerPTimerHotPathInstructionGate(t *testing.T) {
 						"(*runtime.rtTimer).maybeAdd":                  true,
 						"runtime.rtTimerNotifySchedIfEarlier":          true,
 						"runtime.rtTimerNotifySchedSlow":               true,
-						"runtime.rtSysmonWake":                         true,
 					},
 				},
 			}

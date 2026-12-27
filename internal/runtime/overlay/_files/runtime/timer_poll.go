@@ -37,14 +37,6 @@ func rtTimerNotifySchedIfEarlier(when int64) {
 		return
 	}
 	w := uint64(when)
-	if rtMultiM == 0 {
-		cur := rtAtomicLoadRelaxed64(&rtTimerNextWhen)
-		if cur == 0 || w < cur {
-			rtAtomicStoreRelaxed64(&rtTimerNextWhen, w)
-			rtSysmonWake()
-		}
-		return
-	}
 	cur := rtAtomicLoadSeq64(&rtTimerNextWhen)
 	if cur != 0 && w >= cur {
 		return
@@ -81,12 +73,13 @@ func rtTimerNotifySched() {
 	if rtIdleWorkerCount() > 0 {
 		rtWakeP()
 	}
+	rtWakeExtTimerWaiter()
 	rtWakeMainM()
 }
 
 //go:nosplit
 func rtTimerCount() int {
-	mask := rtAtomicLoad64(&rtTimerActiveMask)
+	mask := rtAtomicLoadSeq64(&rtTimerActiveMask)
 	total := 0
 	for m := mask; m != 0; {
 		i := rtTrailingZeros64(m)
@@ -96,15 +89,13 @@ func rtTimerCount() int {
 		}
 		total += int(rtAllP[i].timers.activeCount())
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
-		total += int(rtAtomicLoadSeq32(&rtTimersRunning))
-	}
+	total += int(rtAtomicLoadSeq32(&rtTimersRunning))
 	return total
 }
 
 //go:nosplit
 func rtTimerPeekMinWhen() int64 {
-	mask := rtAtomicLoad64(&rtTimerActiveMask)
+	mask := rtAtomicLoadSeq64(&rtTimerActiveMask)
 	var minWhen int64
 	for m := mask; m != 0; {
 		i := rtTrailingZeros64(m)
@@ -131,11 +122,6 @@ func rtNextTimerDeadlinePeekNs() int64 { return rtTimerPeekMinWhen() }
 //
 //go:nosplit
 func rtTimerRefreshNextWhen() int64 {
-	if rtMultiM == 0 {
-		minWhen := rtTimerPeekMinWhen()
-		rtAtomicStoreRelaxed64(&rtTimerNextWhen, uint64(minWhen))
-		return minWhen
-	}
 	rtTimerScanLock.lock()
 	rtAtomicXchg64(&rtTimerNextWhen, 0)
 	rtAtomicFence()
@@ -163,9 +149,6 @@ func rtTimerRefreshNextWhen() int64 {
 
 //go:nosplit
 func rtNextTimerDeadlineNs() int64 {
-	if rtMultiM == 0 {
-		return rtTimerRefreshNextWhen()
-	}
 	cur := rtAtomicLoadSeq64(&rtTimerNextWhen)
 	mask := rtAtomicLoadSeq64(&rtTimerActiveMask)
 	if cur == 0 {
@@ -192,14 +175,14 @@ func rtNextTimerDeadlineNs() int64 {
 
 //go:nosplit
 func rtTimersPoll(now int64) int {
-	mp := gTLS.m
+	mp := rtTimerCurM()
 	if mp != nil && mp.firingTimer != nil {
 		return 0
 	}
-	if next := int64(rtAtomicLoad64(&rtTimerNextWhen)); next > now {
+	if next := int64(rtAtomicLoadSeq64(&rtTimerNextWhen)); next > now {
 		return 0
 	}
-	mask := rtAtomicLoad64(&rtTimerActiveMask)
+	mask := rtAtomicLoadSeq64(&rtTimerActiveMask)
 	if mask == 0 {
 		return 0
 	}
@@ -275,7 +258,7 @@ func rtTimersPoll(now int64) int {
 					if mp != nil {
 						mp.firingTimer = nil
 					}
-					rtTimerAddU32(&rtTimersRunning, -1)
+					rtAtomicXadd32(&rtTimersRunning, -1)
 					now = osNanotime()
 					ts.mu.lockWithM(mp)
 				}
@@ -323,22 +306,12 @@ func rtSleepNs(ns int64) {
 		t.wakeG = gp
 		frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
 		frame.tm = t
-		var mp *mState
-		var ts *pTimers
-		if rtMultiM == 0 {
-			ts = &rtAllP[0].timers
-		} else {
-			mp = gTLS.m
-			ts = rtCurrentPTimersWithM(mp)
-		}
+		mp := rtTimerCurM()
+		ts := rtCurrentPTimersWithM(mp)
 		adjMin := ts.lockForPushWithM(mp)
 		goparkOnG(gp, waitReasonSleep)
 		t.state = timerHeaped
-		if rtMultiM == 0 {
-			rtAtomicStoreRelaxed32(&t.astate, timerHeaped)
-		} else {
-			rtAtomicStore32(&t.astate, timerHeaped)
-		}
+		rtAtomicStore32(&t.astate, timerHeaped)
 		t.ts = ts
 		ts.addHeapLocked(t)
 		rtAtomicStore32(&ts.len, uint32(ts.heapLen))

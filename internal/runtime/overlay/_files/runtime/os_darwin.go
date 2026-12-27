@@ -399,14 +399,7 @@ func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 func darwinSyscallN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	entersyscall()
 	r1, r2, err = darwinSyscallRawN(fn, args...)
-	t := (*tlsState)(tlsPtr())
-	if t.m != nil {
-		if rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-			t.m.activePanic = nil
-		} else {
-			exitsyscall()
-		}
-	}
+	exitsyscall()
 	return r1, r2, err
 }
 
@@ -428,13 +421,6 @@ func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
 	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(pp))
 	*pp = nil
 	r := f(a1, a2, a3, a4, a5, f1)
-	t := (*tlsState)(tlsPtr())
-	if t.m != nil {
-		if rtAtomicCas32((*uint32)(unsafe.Pointer(&t.m.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-			t.m.activePanic = nil
-		} else {
-			exitsyscall()
-		}
-	}
+	exitsyscall()
 	return r
 }

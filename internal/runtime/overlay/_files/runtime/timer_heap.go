@@ -68,23 +68,15 @@ type poppedTimer struct {
 }
 
 //go:nosplit
-func rtTimerAddU32(p *uint32, delta int32) {
-	if rtMultiM == 0 {
-		rtAtomicStoreRelaxed32(p, uint32(int32(rtAtomicLoadRelaxed32(p))+delta))
-		return
+func rtTimerCurM() *mState {
+	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		return &gMainM
 	}
-	rtAtomicXadd32(p, delta)
+	return gTLS.m
 }
 
 //go:nosplit
-func (ts *pTimers) addCounts(delta int64) {
-	if rtMultiM == 0 {
-		cur := rtAtomicLoadRelaxed64(&ts.counts)
-		rtAtomicStoreRelaxed64(&ts.counts, uint64(int64(cur)+delta))
-		return
-	}
-	rtAtomicXadd64(&ts.counts, delta)
-}
+func (ts *pTimers) addCounts(delta int64) { rtAtomicXadd64(&ts.counts, delta) }
 
 //go:nosplit
 func (ts *pTimers) activeCount() uint32 { return uint32(rtAtomicLoad64(&ts.counts)) }
@@ -97,6 +89,20 @@ func (ts *pTimers) slot(i int) *rtTimerWhen {
 	return (*rtTimerWhen)(unsafe.Add(ts.heapBuf, uintptr(i)*unsafe.Sizeof(rtTimerWhen{})))
 }
 
+//go:noinline
+//go:nosplit
+func rtTimerClearActiveBit(bit uint64) {
+	for {
+		old := rtAtomicLoadSeq64(&rtTimerActiveMask)
+		if (old & bit) == 0 {
+			return
+		}
+		if rtAtomicCas64(&rtTimerActiveMask, old, old&^bit) {
+			return
+		}
+	}
+}
+
 //go:nosplit
 func (ts *pTimers) unlockWithM(mp *mState) {
 	n := uint32(ts.heapLen)
@@ -105,12 +111,8 @@ func (ts *pTimers) unlockWithM(mp *mState) {
 		rtAtomicStore64(&ts.minWhenHeap, 0)
 		rtAtomicStore64(&ts.minWhenModified, 0)
 		bit := uint64(1) << uint32(ts.id)
-		if (rtAtomicLoadRelaxed64(&rtTimerActiveMask) & bit) != 0 {
-			if rtMultiM == 0 {
-				rtAtomicStoreRelaxed64(&rtTimerActiveMask, rtAtomicLoadRelaxed64(&rtTimerActiveMask)&^bit)
-			} else {
-				rtAtomicAnd64(&rtTimerActiveMask, ^bit)
-			}
+		if (rtAtomicLoadSeq64(&rtTimerActiveMask) & bit) != 0 {
+			rtTimerClearActiveBit(bit)
 		}
 	}
 	ts.mu.unlockWithM(mp)
@@ -279,11 +281,7 @@ func (ts *pTimers) addHeapLocked(t *rtTimer) {
 	w := t.when
 	*ts.slot(idx) = rtTimerWhen{timer: t, when: w}
 	if idx == 0 {
-		if rtMultiM == 0 {
-			rtAtomicStoreRelaxed64(&ts.minWhenHeap, uint64(w))
-		} else {
-			rtAtomicStore64(&ts.minWhenHeap, uint64(w))
-		}
+		rtAtomicStore64(&ts.minWhenHeap, uint64(w))
 	} else if w < ts.slot((idx-1)>>2).when {
 		ts.siftUpLocked(idx)
 		if ts.slot(0).timer == t {
@@ -293,11 +291,7 @@ func (ts *pTimers) addHeapLocked(t *rtTimer) {
 	ts.addCounts(rtTimerCntAddActive)
 	bit := uint64(1) << uint32(ts.id)
 	if (rtAtomicLoadRelaxed64(&rtTimerActiveMask) & bit) == 0 {
-		if rtMultiM == 0 {
-			rtAtomicStoreRelaxed64(&rtTimerActiveMask, rtAtomicLoadRelaxed64(&rtTimerActiveMask)|bit)
-		} else {
-			rtAtomicOr64(&rtTimerActiveMask, bit)
-		}
+		rtAtomicOr64(&rtTimerActiveMask, bit)
 	}
 }
 
@@ -475,7 +469,7 @@ func (ts *pTimers) popDueLocked(mp *mState, now int64, out *poppedTimer) bool {
 		if mp != nil {
 			mp.firingTimer = unsafe.Pointer(cand)
 		}
-		rtTimerAddU32(&rtTimersRunning, 1)
+		rtAtomicXadd32(&rtTimersRunning, 1)
 		delay := now - cand.when
 		*out = poppedTimer{
 			t: cand, wakeG: cand.wakeG, rawArg: cand.rawArg, ch: cand.ch,
