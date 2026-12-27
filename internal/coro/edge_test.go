@@ -28,7 +28,8 @@ func TestLowerCrossSuspendAllocPromotion(t *testing.T) {
 
 	sig := pkg.AddFuncType([]goir.TypeID{uptr, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 
-	// 1. Live cross-suspend OpAlloc + strictly post-suspend OpAlloc:
+	// 1. Live cross-suspend OpAlloc + strictly post-suspend OpAlloc (multi-store so
+	//    neither collapses via single-store alloca-to-SSA compression):
 	//    preLoc survives across recv -> MUST promote to OpHeapAlloc!
 	//    postLoc allocated AFTER recv -> MUST stay OpAlloc on native stack!
 	fb1 := pkg.NewFuncBuilder("demo.PreAndPostAlloc", sig)
@@ -36,11 +37,14 @@ func TestLowerCrossSuspendAllocPromotion(t *testing.T) {
 	m0 := fb1.InitMem()
 	ch := fb1.Param(0)
 	x := fb1.Param(1)
+	c1 := b0.AddConstInt(i64, 1)
 	preAlloc, m1 := b0.AddMemOp(goir.OpAlloc, m0, 0, 0, i64, []goir.TypeID{ptrI64})
-	_, m2 := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, preAlloc[0].ID(), x)
+	_, m1b := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, preAlloc[0].ID(), c1.ID())
+	_, m2 := b0.AddMemOp(goir.OpStore, m1b.ID(), 0, 0, 0, nil, preAlloc[0].ID(), x)
 	recvRes, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, ch)
 	postAlloc, m4 := b0.AddMemOp(goir.OpAlloc, m3.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
-	_, m5 := b0.AddMemOp(goir.OpStore, m4.ID(), 0, 0, 0, nil, postAlloc[0].ID(), recvRes[0].ID())
+	_, m4b := b0.AddMemOp(goir.OpStore, m4.ID(), 0, 0, 0, nil, postAlloc[0].ID(), c1.ID())
+	_, m5 := b0.AddMemOp(goir.OpStore, m4b.ID(), 0, 0, 0, nil, postAlloc[0].ID(), recvRes[0].ID())
 	vPre, m6 := b0.AddMemOp(goir.OpLoad, m5.ID(), 0, 0, 0, []goir.TypeID{i64}, preAlloc[0].ID())
 	vPost, _ := b0.AddMemOp(goir.OpLoad, m6.ID(), 0, 0, 0, []goir.TypeID{i64}, postAlloc[0].ID())
 	sum := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, vPre[0].ID(), vPost[0].ID())
@@ -84,7 +88,8 @@ func TestLowerCrossSuspendAllocPromotion(t *testing.T) {
 	lbHdr.Set(goir.If(lcond.ID(), lbBody.BlockID(), lbExit.BlockID()))
 
 	lLoc, lm1 := lbBody.AddMemOp(goir.OpAlloc, lmPhi.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
-	_, lm2 := lbBody.AddMemOp(goir.OpStore, lm1.ID(), 0, 0, 0, nil, lLoc[0].ID(), liPhi.ID())
+	_, lm1b := lbBody.AddMemOp(goir.OpStore, lm1.ID(), 0, 0, 0, nil, lLoc[0].ID(), lc0.ID())
+	_, lm2 := lbBody.AddMemOp(goir.OpStore, lm1b.ID(), 0, 0, 0, nil, lLoc[0].ID(), liPhi.ID())
 	_, lm3 := lbBody.AddMemOp(goir.OpChanRecv, lm2.ID(), 0, 0, 0, []goir.TypeID{i64}, lch)
 	lVal, lm4 := lbBody.AddMemOp(goir.OpLoad, lm3.ID(), 0, 0, 0, []goir.TypeID{i64}, lLoc[0].ID())
 	liNext := lbBody.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, lVal[0].ID(), lc1.ID())
@@ -292,9 +297,10 @@ func TestLowerTortureCFGs(t *testing.T) {
 		x := fb.Param(2)
 		emptyVal := fb.Param(3)
 
-		// Safe pre-suspend-only OpAlloc (loaded before suspend, address never escapes or survives) -> NOT promoted!
+		// Safe pre-suspend-only OpAlloc (multi-store loaded before suspend, address never escapes or survives) -> NOT promoted!
 		preOnly, m1 := b0.AddMemOp(goir.OpAlloc, m0, 0, 0, i64, []goir.TypeID{ptrI64})
-		_, m2 := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, preOnly[0].ID(), x)
+		_, m1b := b0.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, preOnly[0].ID(), b0.AddConstInt(i64, 1).ID())
+		_, m2 := b0.AddMemOp(goir.OpStore, m1b.ID(), 0, 0, 0, nil, preOnly[0].ID(), x)
 		preLoaded, m3 := b0.AddMemOp(goir.OpLoad, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, preOnly[0].ID())
 
 		// Escaped OpAlloc: *outSlot = &escLoc BEFORE suspend (&escLoc not used again in SSA) -> MUST promote!

@@ -374,21 +374,33 @@ func TestFormalCoroROILivenessEquivalence(t *testing.T) {
 		nSites := 1 + int(seed%4)
 		pkg, facts, sym := buildRandomLargePreSuspendPkg(seed, preBlocks, nSites)
 		fn := pkg.Func(sym)
+		rawSites, gotRaw := coro.ComputeROIRawLiveSetsForTest(pkg, fn, facts)
+		if len(rawSites) == 0 {
+			t.Fatalf("seed=%d expected non-empty sites", seed)
+		}
+		want := referenceFullCFGLiveSets(fn, rawSites)
+		for si := range rawSites {
+			if !slices.Equal(gotRaw[si], want[si]) {
+				t.Fatalf("seed=%d site %d raw ROI LiveAcross mismatch:\n  got:  %v\n  want: %v",
+					seed, si, gotRaw[si], want[si])
+			}
+		}
+		// Also verify full pre-split compression + remat AnalyzeFrame & Lower stay sound
+		// and never inflate per-site spill count beyond raw ROI liveness.
 		fl, err := coro.AnalyzeFrame(pkg, fn, facts, coro.Options{Mode: coro.ModeStackless})
 		if err != nil {
 			t.Fatalf("seed=%d AnalyzeFrame: %v", seed, err)
 		}
-		if fl == nil || len(fl.Sites) == 0 {
-			t.Fatalf("seed=%d expected non-empty sites", seed)
+		if fl == nil || len(fl.Sites) != len(rawSites) {
+			t.Fatalf("seed=%d AnalyzeFrame sites=%v, want %d", seed, fl, len(rawSites))
 		}
-		want := referenceFullCFGLiveSets(fn, fl.Sites)
 		for si, site := range fl.Sites {
-			// Note: synthetic graphs have no cond-remat ops (only Add/Sub/Xor/Phi),
-			// so fl.Sites[si].LiveAcross must be 100% bit-identical to full-CFG raw live set.
-			if !slices.Equal(site.LiveAcross, want[si]) {
-				t.Fatalf("seed=%d site %d LiveAcross mismatch:\n  got:  %v\n  want: %v",
-					seed, si, site.LiveAcross, want[si])
+			if len(site.LiveAcross) > len(want[si]) {
+				t.Fatalf("seed=%d site %d post-remat spill count %d > raw %d", seed, si, len(site.LiveAcross), len(want[si]))
 			}
+		}
+		if _, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless}); err != nil {
+			t.Fatalf("seed=%d coro.Lower: %v", seed, err)
 		}
 	}
 }

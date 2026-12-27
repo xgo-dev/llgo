@@ -42,7 +42,7 @@ func ValueMaySuspend(
 		}
 		return facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
-		return true
+		return !v.HasFlag(goir.FlagNonBlock)
 	case goir.OpPreemptCheck:
 		return !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock)
 	case goir.OpDeferRun:

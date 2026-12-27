@@ -27,7 +27,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 
 	origCount := work.NumFuncs()
 	liveSet := facts.LiveDefinedFuncsForPkg(work, nil)
-	deadSusp := computeDeadMethodMaySuspend(work, facts, liveSet)
+	localMaySusp := computePostOptLocalMaySuspend(work, facts, liveSet)
 	var helpers *coroHelpers
 
 	for fi := range origCount {
@@ -44,16 +44,9 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			// primitives must never be coroutine-split themselves.
 			continue
 		}
-		if deadSusp != nil {
-			if ms, isDead := deadSusp[fn.Sym()]; isDead {
-				if !ms {
-					continue
-				}
-			} else if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
-				continue
-			}
-		} else if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
-			// Proven non-suspending: skip with zero cloning!
+		if !lookupLocalOrFactMaySuspend(work, facts, localMaySusp, fn.Sym()) {
+			// Proven non-suspending (either by Stage 3 IPA or post-Stage-4 local fixed point):
+			// skip with zero cloning!
 			continue
 		}
 
@@ -63,7 +56,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		// multi-suspending defers execute in strict LIFO order across resumes.
 		if fn.HasFeature(goir.FeatHasDefer) && fn.HasFeature(goir.FeatHasSuspendOp) {
 			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
-				preScan := scanFuncSuspendInfo(work, fn, rpo, facts)
+				preScan := scanFuncSuspendInfoWithLocal(work, fn, rpo, facts, localMaySusp)
 				if len(preScan.sites) == 0 {
 					continue
 				}
@@ -82,11 +75,34 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			}
 		}
 
-		plan, err := analyzeFunc(work, fn, facts, opts)
+		// Pre-split frame compression (safe non-address-taken alloca promotion,
+		// frame-safe dominator-scoped pure CSE, and pure DCE) before alloca
+		// promotion and liveness analysis.
+		if compressed, changed, err := compressFuncBeforeCoroSplit(work, fn, facts, localMaySusp); err != nil {
+			return fmt.Errorf("coro: compress %s: %w", fn.Sym(), err)
+		} else if changed {
+			fn = compressed
+		}
+
+		plan, err := analyzeFunc(work, fn, facts, opts, localMaySusp)
 		if err != nil {
 			return fmt.Errorf("coro: analyze %s: %w", fn.Sym(), err)
 		}
-		if plan == nil || len(plan.sites) == 0 {
+		if plan == nil {
+			continue
+		}
+		if plan.tailPassthrough {
+			// Whole-function pure tail-suspend passthrough: zero $resume and
+			// zero wrapper frame, while still promoting unsafe stack locals
+			// passed into the tail-suspending callee.
+			if len(plan.promotedAllocs) > 0 {
+				if err := promoteAllocsOnly(work, fn, plan.promotedAllocs); err != nil {
+					return fmt.Errorf("coro: promote tail allocs %s: %w", fn.Sym(), err)
+				}
+			}
+			continue
+		}
+		if len(plan.sites) == 0 {
 			continue
 		}
 
@@ -113,102 +129,17 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 	return nil
 }
 
-// computeDeadMethodMaySuspend computes an intra-package MaySuspend fixed point
-// for functions retained solely for reflection method tables (HasFunc && !Reachable).
-// Because IPA stores conservative unknownFuncFacts (MaySuspend=true) for
-// unreachable symbols to keep SliceHash independent of dead code, evaluating
-// these reflect-retained functions locally avoids emitting bogus $resume state
-// machines for pure arithmetic/getter methods (e.g. math/big.Float.Abs/Copy).
-func computeDeadMethodMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
-	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
-		return nil
+func lookupLocalOrFactMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, localMaySusp map[string]bool, sym string) bool {
+	// Strict monotone refinement: never override a proven false IPA fact to true.
+	if !lookupFuncMaySuspend(pkg, facts, sym) {
+		return false
 	}
-	pkgPath := pkg.PkgPath()
-	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
-		return nil
-	}
-	deadFuncs := make(map[string]goir.Func)
-	for fi := range pkg.NumFuncs() {
-		fn := pkg.FuncAt(fi)
-		if !fn.Valid() || !fn.IsDefined() {
-			continue
-		}
-		sym := fn.Sym()
-		if liveSet != nil && !liveSet[sym] {
-			continue
-		}
-		if facts.HasFunc(sym) && !facts.Func(sym).Reachable() {
-			deadFuncs[sym] = fn
+	if localMaySusp != nil {
+		if ms, ok := localMaySusp[sym]; ok {
+			return ms
 		}
 	}
-	if len(deadFuncs) == 0 {
-		return nil
-	}
-	maySusp := make(map[string]bool, len(deadFuncs))
-	callersOf := make(map[string][]string, len(deadFuncs))
-	var queue []string
-	mark := func(sym string) {
-		if !maySusp[sym] {
-			maySusp[sym] = true
-			queue = append(queue, sym)
-		}
-	}
-	for sym, fn := range deadFuncs {
-		maySusp[sym] = false
-		for bi := range fn.NumBlocks() {
-			b := fn.BlockAt(bi)
-			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				switch v.Op() {
-				case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
-					if !v.HasFlag(goir.FlagNonBlock) {
-						mark(sym)
-					}
-				case goir.OpCoroSuspend:
-					mark(sym)
-				case goir.OpPreemptCheck:
-					if !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock) {
-						mark(sym)
-					}
-				case goir.OpIfaceCall:
-					if facts.IsSharedStdPkg(pkgPath) || facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MaySuspend() {
-						mark(sym)
-					}
-				case goir.OpCallIndirect:
-					if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 ||
-						facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
-						mark(sym)
-					}
-				case goir.OpCall, goir.OpDeferPush:
-					callee := v.SymName()
-					if callee == "" {
-						if v.Op() == goir.OpDeferPush && v.NumArgs() > 0 {
-							if !facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
-								continue
-							}
-						}
-						mark(sym)
-						continue
-					}
-					if callee == SymRuntimeTLSPtr || callee == SymRuntimeCoroFreeFrame {
-						continue
-					}
-					if _, isDeadLocal := deadFuncs[callee]; isDeadLocal {
-						callersOf[callee] = append(callersOf[callee], sym)
-					} else if lookupFuncMaySuspend(pkg, facts, callee) {
-						mark(sym)
-					}
-				}
-			}
-		}
-	}
-	for head := 0; head < len(queue); head++ {
-		c := queue[head]
-		for _, caller := range callersOf[c] {
-			mark(caller)
-		}
-	}
-	return maySusp
+	return true
 }
 
 type predEdgeRef struct {
@@ -271,6 +202,10 @@ func lowerInitialFunc(
 	}
 
 	symResume := h.internSym(plan.layout.resumeSym)
+	var sharedSusp *sharedSuspCollector
+	if canUseSharedSuspendBlock(plan) {
+		sharedSusp = newSharedSuspCollector(fb, fn, plan)
+	}
 	valMap := make([]ssa.ValueID, fn.NumValues())
 	visited := make([]bool, nOrigBlocks)
 	exitMem := make([]ssa.ValueID, nOrigBlocks)
@@ -416,7 +351,11 @@ func lowerInitialFunc(
 					bCont := fb.AddBlock()
 					fb.SetBlock(curBlk, goir.If(isSusp, bSusp, bCont))
 
-					if err := emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, valMap); err != nil {
+					if sharedSusp != nil {
+						if err := sharedSusp.addEdge(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, valMap); err != nil {
+							return err
+						}
+					} else if err := emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, valMap); err != nil {
 						return err
 					}
 
@@ -472,6 +411,12 @@ func lowerInitialFunc(
 		}
 		fb.SetBlock(curBlk, spec)
 		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
+	}
+
+	if sharedSusp != nil {
+		if err := sharedSusp.finalize(fb, fn, plan, h, framePtrTID, slotTIDs, symResume); err != nil {
+			return err
+		}
 	}
 
 	remap := func(id ssa.ValueID) ssa.ValueID {

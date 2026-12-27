@@ -1,8 +1,6 @@
 package coro
 
 import (
-	"cmp"
-	"fmt"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -23,32 +21,43 @@ type siteInfo struct {
 	rematValues []ssa.ValueID // conditionally rematerializable values recreated in rnChildDone
 }
 
+type slotCastMode uint8
+
+const (
+	slotCastNone         slotCastMode = iota
+	slotCastValueConvert              // zero-cost value OpConvert (single-word GC ptr -> unsafe.Pointer, or same-width ints -> uintN)
+	slotCastAddrPtr                   // bit-exact slot pointer cast (*slotT -> unsafe.Pointer -> *valT) for mixed non-ptr scalars
+)
+
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
 type funcPlan struct {
-	dt               *ssa.DomTree
-	reachable        []bool
-	layout           *FrameLayout
-	sites            []siteInfo
-	sitesByBlock     map[ssa.BlockID][]int // ordered site indices within each block
-	valToSlot        map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
-	slotNeedsPtrCast []bool                // true when slot holds mixed single-word ptr types as unsafe.Pointer
-	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
-	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
-	deferUnwindSym   string                // synthesized fn$deferUnwind symbol when defers were desugared
-	deferStateVal    ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
+	dt              *ssa.DomTree
+	reachable       []bool
+	layout          *FrameLayout
+	sites           []siteInfo
+	sitesByBlock    map[ssa.BlockID][]int // ordered site indices within each block
+	valToSlot       map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
+	slotCast        []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
+	promotedAllocs  map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
+	uncondRemat     map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
+	deferUnwindSym  string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferStateVal   ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
+	tailPassthrough bool                  // true when all suspend sites are pure tail calls (no $resume)
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
 // Stage 5 frame analysis across multiple functions in pkg without mutating or
 // freezing pkg. Both frozen and mutable packages analyze the exact same
-// desugared view that Lower/LowerInto lowers.
+// desugared and pre-compressed view that Lower/LowerInto lowers.
 type FrameAnalyzer struct {
-	src       *goir.Package
-	scratch   *goir.Package
-	helpers   *coroHelpers
-	desugared map[string]goir.Func
-	facts     *ipa.ProgramFacts
-	opts      Options
+	src              *goir.Package
+	scratch          *goir.Package
+	helpers          *coroHelpers
+	prepared         map[string]goir.Func
+	localMaySusp     map[string]bool
+	localMaySuspInit bool
+	facts            *ipa.ProgramFacts
+	opts             Options
 }
 
 // NewFrameAnalyzer creates a reusable Stage 5 frame analyzer bound to pkg.
@@ -62,9 +71,10 @@ func NewFrameAnalyzer(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) 
 }
 
 // Analyze runs read-only Stage 5 suspend-site, loop, alloca-promotion,
-// liveness, rematerialization, interference-coloring, and pointer-first frame
-// layout analysis on fn using the cached package scratch view when defer
-// desugaring is required. Returns (nil, nil) if fn does not need splitting.
+// pre-split compression, liveness, rematerialization, interference-coloring,
+// and pointer-first frame layout analysis on fn using the cached package
+// scratch view when defer desugaring or compression is required. Returns
+// (nil, nil) if fn does not need splitting.
 func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if a == nil || a.src == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
@@ -75,39 +85,72 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if !a.opts.Mode.NeedsSplitting() {
 		return nil, nil
 	}
-	if !lookupFuncMaySuspend(a.src, a.facts, fn.Sym()) {
+	if !a.localMaySuspInit {
+		a.localMaySusp = computePostOptLocalMaySuspend(a.src, a.facts, nil)
+		a.localMaySuspInit = true
+	}
+	if !lookupLocalOrFactMaySuspend(a.src, a.facts, a.localMaySusp, fn.Sym()) {
 		return nil, nil
 	}
 	pkgView, fnView := a.src, fn
-	if fn.HasFeature(goir.FeatHasDefer) && fn.HasFeature(goir.FeatHasSuspendOp) {
-		if cached, ok := a.desugared[fn.Sym()]; ok {
-			pkgView, fnView = a.scratch, cached
-		} else if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
-			scan := scanFuncSuspendInfo(a.src, fn, rpo, a.facts)
-			if len(scan.sites) == 0 {
-				return nil, nil
+	if cached, ok := a.prepared[fn.Sym()]; ok {
+		pkgView, fnView = a.scratch, cached
+	} else if fn.HasFeature(goir.FeatHasSuspendOp) {
+		ensureScratch := func() {
+			if a.scratch == nil {
+				a.scratch = a.src.DeriveScratch()
+				a.helpers = newCoroHelpers(a.scratch)
 			}
-			if shouldDesugarCoroDefers(fn, scan) {
-				if a.scratch == nil {
-					a.scratch = a.src.DeriveScratch()
-					a.helpers = newCoroHelpers(a.scratch)
+		}
+		if fn.HasFeature(goir.FeatHasDefer) {
+			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
+				scan := scanFuncSuspendInfoWithLocal(a.src, fn, rpo, a.facts, a.localMaySusp)
+				if len(scan.sites) == 0 {
+					return nil, nil
 				}
-				dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers)
+				if shouldDesugarCoroDefers(fn, scan) {
+					ensureScratch()
+					dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers)
+					if err != nil {
+						return nil, err
+					}
+					if changed {
+						pkgView, fnView = a.scratch, dfn
+					}
+				}
+			}
+		}
+		// Run pre-split frame compression on scratch when it makes changes.
+		if a.scratch != nil && pkgView == a.scratch {
+			cfn, changed, err := compressFuncBeforeCoroSplit(a.scratch, fnView, a.facts, a.localMaySusp)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				fnView = cfn
+			}
+		} else {
+			// Check cheaply if compression would transform fn before deriving scratch.
+			if rpo := fnView.DomTree().RPO(); len(rpo) > 0 {
+				ensureScratch()
+				cfn, changed, err := compressFuncBeforeCoroSplit(a.scratch, a.scratch.Func(fn.Sym()), a.facts, a.localMaySusp)
 				if err != nil {
 					return nil, err
 				}
 				if changed {
-					if a.desugared == nil {
-						a.desugared = make(map[string]goir.Func)
-					}
-					a.desugared[fn.Sym()] = dfn
-					pkgView, fnView = a.scratch, dfn
+					pkgView, fnView = a.scratch, cfn
 				}
 			}
 		}
+		if pkgView == a.scratch {
+			if a.prepared == nil {
+				a.prepared = make(map[string]goir.Func)
+			}
+			a.prepared[fn.Sym()] = fnView
+		}
 	}
-	plan, err := analyzeFunc(pkgView, fnView, a.facts, a.opts)
-	if err != nil || plan == nil {
+	plan, err := analyzeFunc(pkgView, fnView, a.facts, a.opts, a.localMaySusp)
+	if err != nil || plan == nil || plan.tailPassthrough {
 		return nil, err
 	}
 	return plan.layout, nil
@@ -122,7 +165,7 @@ func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts
 	return NewFrameAnalyzer(pkg, facts, opts).Analyze(fn)
 }
 
-func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*funcPlan, error) {
+func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, localMaySusp map[string]bool) (*funcPlan, error) {
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasSuspendOp) {
 		return nil, nil
 	}
@@ -139,7 +182,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 1. Single RPO scan discovering defer pushes, suspend sites, unconditional
 	//    remat ops, per-block last OpDeferRun positions, and non-dstack OpAllocs.
-	scan := scanFuncSuspendInfo(pkg, fn, rpo, facts)
+	scan := scanFuncSuspendInfoWithLocal(pkg, fn, rpo, facts, localMaySusp)
 	if len(scan.sites) == 0 {
 		return nil, nil
 	}
@@ -267,18 +310,77 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// 5. Apply conditional pure-value rematerialization (OpFieldAddr, slice/string/iface
-	//    projections whose base value is already live across the same site) to trim
-	//    unnecessary frame spills.
+	// 4.5. Filter pure tail-suspend sites AFTER findPromotedAllocs so unsafe
+	//      stack allocas passed to tail-suspending callees are still promoted.
+	keptSites, keptByBlock, allTail := filterTailSuspendSites(pkg, fn, sites, sitesByBlock, reachable, facts)
+	if allTail {
+		return &funcPlan{
+			promotedAllocs:  promotedAllocs,
+			tailPassthrough: true,
+		}, nil
+	}
+	if len(keptSites) != len(sites) {
+		oldByCall := make(map[ssa.ValueID]int, len(sites))
+		for si := range sites {
+			oldByCall[sites[si].callVal] = si
+		}
+		newRawLive := make([]bitvec.BitVec, len(keptSites))
+		for ni := range keptSites {
+			newRawLive[ni] = rawLive[oldByCall[keptSites[ni].callVal]]
+		}
+		sites = keptSites
+		sitesByBlock = keptByBlock
+		rawLive = newRawLive
+
+		postSuspendBlocks = computePostSuspendBlocks(fn, sites, reachable)
+		postSuspendHasLoop = false
+		for _, L := range loops {
+			if postSuspendBlocks[L.Header] {
+				postSuspendHasLoop = true
+				break
+			}
+		}
+		postSuspendInsts = countPostSuspendInsts(fn, sites, sitesByBlock, postSuspendBlocks)
+	}
+
+	// 5. Apply GC-sound conditional pure-value rematerialization (Phase-1
+	//    multi-field base consolidation + Phase-2 bounded-depth pure expr remat)
+	//    to trim unnecessary frame spills.
+	//    A non-rawLive Phase-1 base is only pulled into site si when si is NOT
+	//    reachable from any earlier suspend site (or every reaching site already
+	//    has base in rawLive / base is defined strictly after that site), so
+	//    $resume never lacks an SSA definition for a consolidated base!
+	wordSize := pkg.WordSize()
 	siteLiveLists := make([][]ssa.ValueID, len(sites))
 	for si := range sites {
-		liveSlice, rematVals := pruneCondRemat(fn, rawLive[si], uncondRemat, isTracked)
+		s := &sites[si]
+		inResume := postSuspendBlocks[s.block]
+		if !inResume {
+			if bs := sitesByBlock[s.block]; len(bs) > 0 && bs[0] != si {
+				inResume = true
+			}
+		}
+		allowNewBase := func(base ssa.ValueID) bool {
+			if !inResume {
+				return true
+			}
+			baseBlk := fn.Value(base).BlockID()
+			for s0 := range sites {
+				if s0 == si {
+					continue
+				}
+				if !rawLive[s0].Get(int32(base)) && dt.Dominates(baseBlk, sites[s0].block) {
+					return false
+				}
+			}
+			return true
+		}
+		liveSlice, rematVals := pruneCondRemat(fn, dt, s.block, rawLive[si], uncondRemat, isTracked, wordSize, allowNewBase)
 		siteLiveLists[si] = liveSlice
 		sites[si].rematValues = rematVals
 	}
 
 	// 6. Build interference-colored, pointer-first FrameLayout anchored to target ABI.
-	wordSize := pkg.WordSize()
 	addrSize := pkg.AddrSize()
 	fl := NewFrameLayout(wordSize, addrSize)
 	fl.resumeSym = fn.Sym() + ResumeSymSuffix
@@ -335,8 +437,22 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		maxInterf = DefaultMaxInterferenceValues
 	}
 
-	valToSlot, slotNeedsPtrCast, usedLinear := colorAndPackSlots(
-		fn, fl, allSpilled, siteLiveLists, maxInterf,
+	var preservedVals map[ssa.ValueID]bool
+	if deferStateVal != ssa.NoValue || len(trackedNamedRes) > 0 {
+		preservedVals = make(map[ssa.ValueID]bool, 1+len(trackedNamedRes))
+		if deferStateVal != ssa.NoValue {
+			preservedVals[deferStateVal] = true
+		}
+		for _, rs := range trackedNamedRes {
+			if rs != ssa.NoValue {
+				preservedVals[rs] = true
+			}
+		}
+	}
+
+	allowAddrCast := len(sites) < 3
+	valToSlot, slotCast, usedLinear := colorAndPackSlots(
+		fn, fl, allSpilled, siteLiveLists, maxInterf, allowAddrCast, preservedVals,
 	)
 	fl.linearSlotFallback = usedLinear
 
@@ -378,19 +494,23 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	return &funcPlan{
-		dt:               dt,
-		reachable:        reachable,
-		layout:           fl,
-		sites:            sites,
-		sitesByBlock:     sitesByBlock,
-		valToSlot:        valToSlot,
-		slotNeedsPtrCast: slotNeedsPtrCast,
-		promotedAllocs:   promotedAllocs,
-		uncondRemat:      uncondRemat,
-		deferUnwindSym:   deferUnwindSym,
-		deferStateVal:    deferStateVal,
-	}, nil
+	plan := &funcPlan{
+		dt:             dt,
+		reachable:      reachable,
+		layout:         fl,
+		sites:          sites,
+		sitesByBlock:   sitesByBlock,
+		valToSlot:      valToSlot,
+		slotCast:       slotCast,
+		promotedAllocs: promotedAllocs,
+		uncondRemat:    uncondRemat,
+		deferUnwindSym: deferUnwindSym,
+		deferStateVal:  deferStateVal,
+	}
+	if err := verifyFrameLayout(fn, plan); err != nil {
+		return nil, err
+	}
+	return plan, nil
 }
 
 func computeLiveAfterSite(fn goir.Func, lv *postSuspendLiveness, s *siteInfo, isTracked func(ssa.ValueID) bool) bitvec.BitVec {
@@ -514,226 +634,4 @@ func alignUp(offset, align int64) int64 {
 		return offset
 	}
 	return (offset + align - 1) &^ (align - 1)
-}
-
-type rawSlot struct {
-	hasPtr       bool
-	singlePtr    bool
-	needsPtrCast bool
-	typ          goir.Type
-	size         int64
-	align        int64
-	values       []ssa.ValueID
-}
-
-func colorAndPackSlots(
-	fn goir.Func,
-	fl *FrameLayout,
-	allSpilled []ssa.ValueID,
-	siteLiveLists [][]ssa.ValueID,
-	maxInterf int,
-) (map[ssa.ValueID]int, []bool, bool) {
-	valToSlot := make(map[ssa.ValueID]int, len(allSpilled))
-	wordSize := fl.ABI.WordSize
-
-	if len(allSpilled) == 0 {
-		fl.useCFrame = fl.Size <= CFrameMaxSize && fl.PtrData <= CFrameMaxPtrData && fl.Align <= CFrameMaxAlign
-		return valToSlot, nil, false
-	}
-
-	// Build site-membership index: two spilled coroutine values interfere for
-	// frame slot reuse iff they are co-live at some suspend site.
-	valSites := make(map[ssa.ValueID][]int, len(allSpilled))
-	for si, list := range siteLiveLists {
-		for _, vid := range list {
-			valSites[vid] = append(valSites[vid], si)
-		}
-	}
-	coLive := func(a, b ssa.ValueID) bool {
-		sa, sb := valSites[a], valSites[b]
-		i, j := 0, 0
-		for i < len(sa) && j < len(sb) {
-			if sa[i] == sb[j] {
-				return true
-			}
-			if sa[i] < sb[j] {
-				i++
-			} else {
-				j++
-			}
-		}
-		return false
-	}
-
-	types := make([]goir.Type, len(allSpilled))
-	hasPtr := make([]bool, len(allSpilled))
-	singlePtr := make([]bool, len(allSpilled))
-	for i, vid := range allSpilled {
-		t := fn.Value(vid).Type()
-		types[i] = t
-		hp := t.HasPointers()
-		hasPtr[i] = hp
-		singlePtr[i] = hp && isSingleWordGCPtr(t, wordSize)
-	}
-
-	// Partition spilled values into explicit equivalence classes for ssa.ColorCompatible:
-	//   - Class 0: all single-word GC pointers (shareable via unsafe.Pointer cast).
-	//   - Class 1..K: distinct exact Go types (via goir.Type.Identical).
-	classOf := make([]int32, len(allSpilled))
-	var typeClasses []goir.Type
-	for i, t := range types {
-		if singlePtr[i] {
-			classOf[i] = 0
-			continue
-		}
-		cls := int32(-1)
-		for ci, ct := range typeClasses {
-			if ct.Identical(t) {
-				cls = int32(ci + 1)
-				break
-			}
-		}
-		if cls < 0 {
-			typeClasses = append(typeClasses, t)
-			cls = int32(len(typeClasses))
-		}
-		classOf[i] = cls
-	}
-
-	// Delegate greedy interference-graph coloring + O(N) linear fallback to shared
-	// ssa.ColorCompatible (matching verify/lean/SlotAlloc.lean).
-	colors, nColors, useLinearFallback := ssa.ColorCompatible(
-		len(allSpilled),
-		nil,
-		classOf,
-		maxInterf,
-		func(a, b int) bool {
-			va, vb := allSpilled[a], allSpilled[b]
-			if va == vb {
-				return false
-			}
-			return coLive(va, vb)
-		},
-	)
-
-	slots := make([]rawSlot, nColors)
-	for i, vid := range allSpilled {
-		c := colors[i]
-		sl := &slots[c]
-		if len(sl.values) == 0 {
-			sl.hasPtr = hasPtr[i]
-			sl.singlePtr = singlePtr[i]
-			sl.typ = types[i]
-			sl.size = types[i].Size()
-			sl.align = max(types[i].Align(), 1)
-		} else if !sl.typ.Identical(types[i]) {
-			sl.needsPtrCast = true
-		}
-		sl.values = append(sl.values, vid)
-	}
-
-	var ptrSlots []rawSlot
-	var scalarSlots []rawSlot
-	for i := range slots {
-		if slots[i].hasPtr {
-			ptrSlots = append(ptrSlots, slots[i])
-		} else {
-			scalarSlots = append(scalarSlots, slots[i])
-		}
-	}
-
-	// Deterministic pointer-first packing:
-	// 1. All pointer slots first (largest align first, then smallest first ValueID
-	//    to minimize internal padding and PtrData).
-	// 2. All scalar slots second (largest align first to minimize internal padding).
-	sortSlots := func(s []rawSlot) {
-		slices.SortFunc(s, func(a, b rawSlot) int {
-			if c := cmp.Compare(b.align, a.align); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(b.size, a.size); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.values[0], b.values[0])
-		})
-	}
-	sortSlots(ptrSlots)
-	sortSlots(scalarSlots)
-
-	totalSlots := len(ptrSlots) + len(scalarSlots)
-	fl.Slots = make([]FrameSlot, 0, totalSlots)
-	slotNeedsPtrCast := make([]bool, 0, totalSlots)
-
-	offset := fl.HeaderBytes
-	maxAlign := fl.Align
-	maxPtrWord := int64(0) // Word 0 is always Child @0.
-	var ptrWordList []int64
-
-	packGroup := func(group []rawSlot) {
-		for _, rs := range group {
-			offset = alignUp(offset, rs.align)
-			maxAlign = max(maxAlign, rs.align)
-			slotIdx := len(fl.Slots)
-
-			dwarfName := dwarfNameForValue(fn, rs.values[0])
-			fl.Slots = append(fl.Slots, FrameSlot{
-				Offset:    offset,
-				Size:      rs.size,
-				Align:     rs.align,
-				Type:      rs.typ,
-				hasPtr:    rs.hasPtr,
-				Values:    rs.values,
-				DWARFName: dwarfName,
-			})
-			slotNeedsPtrCast = append(slotNeedsPtrCast, rs.needsPtrCast)
-
-			for _, vid := range rs.values {
-				valToSlot[vid] = slotIdx
-			}
-			if rs.hasPtr {
-				if rs.needsPtrCast {
-					w := offset / wordSize
-					ptrWordList = append(ptrWordList, w)
-					if w > maxPtrWord {
-						maxPtrWord = w
-					}
-				} else {
-					goir.VisitPtrWords(rs.typ, offset, wordSize, func(w int64) {
-						ptrWordList = append(ptrWordList, w)
-						if w > maxPtrWord {
-							maxPtrWord = w
-						}
-					})
-				}
-			}
-			offset += rs.size
-		}
-	}
-
-	packGroup(ptrSlots)
-	packGroup(scalarSlots)
-
-	fl.Align = maxAlign
-	fl.Size = alignUp(offset, maxAlign)
-	fl.PtrData = (maxPtrWord + 1) * wordSize
-
-	bv := bitvec.New(int32(maxPtrWord + 1))
-	bv.Set(0) // Word 0 (offset 0) is Child unsafe.Pointer.
-	for _, w := range ptrWordList {
-		bv.Set(int32(w))
-	}
-	fl.PtrBitmap = bv.Bytes()
-
-	fl.useCFrame = fl.Size <= CFrameMaxSize && fl.PtrData <= CFrameMaxPtrData && fl.Align <= CFrameMaxAlign
-	return valToSlot, slotNeedsPtrCast, useLinearFallback
-}
-
-// dwarfNameForValue returns a deterministic placeholder label for a slot's
-// primary SSA value ("paramN" or "vN") until GoIR carries source variable names.
-func dwarfNameForValue(fn goir.Func, vid ssa.ValueID) string {
-	v := fn.Value(vid)
-	if v.Op() == goir.OpParam {
-		return fmt.Sprintf("param%d", v.AuxInt())
-	}
-	return vid.String()
 }
