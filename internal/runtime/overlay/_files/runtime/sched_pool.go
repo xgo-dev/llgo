@@ -267,6 +267,9 @@ func gcScanGAuxRoots(gp *g) {
 	if gp.profLabels != nil {
 		gcShade(gp.profLabels)
 	}
+	if gp.timer != nil {
+		gcShade(unsafe.Pointer(gp.timer))
+	}
 	if gp.hasFlag(gFlagInlineSudog) {
 		if gp.inlineWait.elem != nil {
 			gcShade(gp.inlineWait.elem)
@@ -429,13 +432,14 @@ func rtResetGInlineSlow(gp *g) {
 //
 //go:nosplit
 func rtResetGInlineFields(gp *g) {
-	gp.rootFrame = nil
-	gp.activeFrame = nil
+	gp.rootFrame, gp.activeFrame = nil, nil
 	if (gp.flags & gFlagResetSlowMask) != 0 {
 		rtResetGInlineSlow(gp)
 	}
-	gp.fn = nil
-	gp.profLabels = nil
+	if gp.timer != nil {
+		rtDetachGTimer(gp)
+	}
+	gp.fn, gp.profLabels = nil, nil
 	gp.inlineLeaf.cframeRaw[1] = 0
 }
 
@@ -469,6 +473,9 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	}
 	if (gp.flags & gFlagResetSlowMask) != 0 {
 		rtResetGInlineSlow(gp)
+	}
+	if gp.timer != nil {
+		rtDetachGTimer(gp)
 	}
 	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil

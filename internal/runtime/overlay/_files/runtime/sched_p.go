@@ -46,24 +46,19 @@ func rtTrailingZeros64(x uint64) uint32 {
 	}
 	var n uint32
 	if (x & 0x00000000FFFFFFFF) == 0 {
-		n += 32
-		x >>= 32
+		n, x = n+32, x>>32
 	}
 	if (x & 0x0000FFFF) == 0 {
-		n += 16
-		x >>= 16
+		n, x = n+16, x>>16
 	}
 	if (x & 0x00FF) == 0 {
-		n += 8
-		x >>= 8
+		n, x = n+8, x>>8
 	}
 	if (x & 0x0F) == 0 {
-		n += 4
-		x >>= 4
+		n, x = n+4, x>>4
 	}
 	if (x & 0x03) == 0 {
-		n += 2
-		x >>= 2
+		n, x = n+2, x>>2
 	}
 	if (x & 0x01) == 0 {
 		n++
@@ -75,10 +70,7 @@ func rtTrailingZeros64(x uint64) uint32 {
 func rtAtomicOr64(p *uint64, mask uint64) {
 	for {
 		old := rtAtomicLoad64(p)
-		if (old & mask) == mask {
-			return
-		}
-		if rtAtomicCas64(p, old, old|mask) {
+		if (old&mask) == mask || rtAtomicCas64(p, old, old|mask) {
 			return
 		}
 	}
@@ -88,10 +80,7 @@ func rtAtomicOr64(p *uint64, mask uint64) {
 func rtAtomicAnd64(p *uint64, mask uint64) {
 	for {
 		old := rtAtomicLoad64(p)
-		if (old & mask) == old {
-			return
-		}
-		if rtAtomicCas64(p, old, old&mask) {
+		if (old&mask) == old || rtAtomicCas64(p, old, old&mask) {
 			return
 		}
 	}
@@ -276,6 +265,9 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
 			rtAtomicXadd32(&rtPIdleSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
 			osFutexWake(&rtPIdleSeq, 1)
 		}
 	}
@@ -373,6 +365,48 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 	return true
 }
 
+// rtWaitForIdlePLoop blocks in mCStateIdle on rtPIdleSeq until an idle P in
+// [0, GOMAXPROCS) is reserved in rtRunningPMask, cooperating with STW GC and
+// posting a single yield ticket per waiter.
+//
+//go:nosplit
+func rtWaitForIdlePLoop(prefer *pState) *pState {
+	rtAtomicXadd32(&rtPWaiters, 1)
+	rtEnsurePYieldTicket()
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	var got *pState
+	for spins := 0; ; spins++ {
+		seq := rtAtomicLoad32(&rtPIdleSeq)
+		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			stwSeq := rtAtomicLoad32(&gcSTWSeq)
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWWait(stwSeq)
+			}
+			continue
+		}
+		got = rtAcquireIdleP(prefer)
+		if got != nil {
+			break
+		}
+		if spins < 16 {
+			rtProcPause()
+		} else {
+			rtEnsurePYieldTicket()
+			osFutexWait(&rtPIdleSeq, seq, 250_000)
+		}
+	}
+	rtAtomicXadd32(&rtPWaiters, -1)
+	rtTrimPYieldTickets()
+	rtAtomicXadd32(&rtPWaitersSeq, 1)
+	if rtSchedStatsOn {
+		rtSchedStatIncFutexWake()
+	}
+	osFutexWake(&rtPWaitersSeq, 2)
+	return got
+}
+
 // rtReacquirePFromSyscall reacquires a P for an M currently in mCStateIdle (or
 // mCStateDetachedSTW) with mp.p == nil, cooperating with STW GC and posting a
 // single yield ticket per waiter via rtPYieldTickets / rtPWaitersSeq to prevent
@@ -418,40 +452,43 @@ func rtReacquirePFromSyscall(mp *mState) {
 			}
 		}
 
-		rtAtomicXadd32(&rtPWaiters, 1)
-		rtEnsurePYieldTicket()
-		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-			rtSysmonWake()
-		}
-		var got *pState
-		for spins := 0; ; spins++ {
-			seq := rtAtomicLoad32(&rtPIdleSeq)
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-				stwSeq := rtAtomicLoad32(&gcSTWSeq)
-				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-					gcSTWWait(stwSeq)
-				}
-				continue
-			}
-			got = rtAcquireIdleP((*pState)(mp.oldP))
-			if got != nil {
-				break
-			}
-			if spins < 16 {
-				rtProcPause()
-			} else {
-				rtEnsurePYieldTicket()
-				osFutexWait(&rtPIdleSeq, seq, 250_000)
-			}
-		}
-		rtAtomicXadd32(&rtPWaiters, -1)
-		rtTrimPYieldTickets()
-		rtAtomicXadd32(&rtPWaitersSeq, 1)
-		osFutexWake(&rtPWaitersSeq, 2)
+		got := rtWaitForIdlePLoop((*pState)(mp.oldP))
 		rtExitIdleM(mp)
 		if got.id < rtNumProcs() {
 			rtAttachP(mp, got)
 			return
+		}
+		rtReleasePCommon(mp, got, false, false)
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	}
+}
+
+// rtAcquirePForForeignPin acquires an exclusive valid P in [0, GOMAXPROCS) for
+// an attached foreign C thread (mp.id < 0, mp.p == nil) during rtSyncProcPinSlow,
+// cooperating with STW GC and P yield tickets if all Ps are busy.
+//
+//go:noinline
+//go:nosplit
+func rtAcquirePForForeignPin(mp *mState) *pState {
+	if mp == nil || rtMultiM == 0 {
+		return nil
+	}
+	if pp := rtAcquireIdleP(nil); pp != nil {
+		rtAttachP(mp, pp)
+		return pp
+	}
+	prevPanic := mp.activePanic
+	if prevPanic == nil {
+		mp.activePanic = ehActivePanicPtr()
+	}
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	for {
+		got := rtWaitForIdlePLoop(nil)
+		rtExitIdleM(mp)
+		if got.id < rtNumProcs() {
+			rtAttachP(mp, got)
+			mp.activePanic = prevPanic
+			return got
 		}
 		rtReleasePCommon(mp, got, false, false)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
@@ -612,6 +649,9 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 				}
 			}
 		}
+		if rtSchedStatsOn {
+			rtSchedStatIncPark()
+		}
 		osFutexWait(&gp.mParkFutex, seq, -1)
 		if mp.id != 0 {
 			rtLockedWorkerLeave(gp)
@@ -658,6 +698,9 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
 		if !pollNet {
 			rtNotifyMainIfAllIdle()
+		}
+		if rtSchedStatsOn {
+			rtSchedStatIncPark()
 		}
 		osFutexWait(&gp.mParkFutex, seq, -1)
 		if mp.id != 0 {

@@ -258,11 +258,18 @@ func validateCRTContract(cfg Config) (CRTMode, WindowsCRT, error) {
 }
 
 func isLinuxDirectLD(cfg Config) bool {
+	if extLD := strings.TrimSpace(cfg.ExtLD); extLD != "" && !isDirectLinkerTool(extLD) {
+		return false
+	}
 	if cfg.Tools == nil {
 		return false
 	}
+	effLinker := cfg.Tools.Linker
+	if extLD := strings.TrimSpace(cfg.ExtLD); extLD != "" && isDirectLinkerTool(extLD) {
+		effLinker = extLD
+	}
 	return cfg.Tools.Clang == "" &&
-		(isLLDLinker(cfg.Tools.Linker) || isMoldLinker(cfg.Tools.Linker)) &&
+		(isLLDLinker(effLinker) || isMoldLinker(effLinker)) &&
 		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
 }
 
@@ -367,13 +374,13 @@ func crtNoneBypassFlagReason(cfg Config, plat platformFamily) string {
 	if cfg.Target != nil {
 		targetLD = cfg.Target.LDFlags
 	}
-	if forEachFlagToken(targetLD, isResponseFileToken) || forEachFlagToken(cfg.ExtraFlags, isResponseFileToken) {
+	if forEachFlagToken(targetLD, isResponseFileToken) || forEachFlagToken(cfg.ExtraFlags, isResponseFileToken) || forEachFlagToken(cfg.ExtLDFlags, isResponseFileToken) {
 		return "@response files"
 	}
-	if forEachFlagToken(targetLD, isJustSymbolsToken) || forEachFlagToken(cfg.ExtraFlags, isJustSymbolsToken) {
+	if forEachFlagToken(targetLD, isJustSymbolsToken) || forEachFlagToken(cfg.ExtraFlags, isJustSymbolsToken) || forEachFlagToken(cfg.ExtLDFlags, isJustSymbolsToken) {
 		return "--just-symbols"
 	}
-	if plat != platformEmbedded && (HasLinkerScriptFlags(targetLD) || HasLinkerScriptFlags(cfg.ExtraFlags)) {
+	if plat != platformEmbedded && (HasLinkerScriptFlags(targetLD) || HasLinkerScriptFlags(cfg.ExtraFlags) || HasLinkerScriptFlags(cfg.ExtLDFlags)) {
 		return "custom linker scripts (-T/--script) on non-embedded targets"
 	}
 	return ""
@@ -425,7 +432,7 @@ func hasEmbeddedFreestandingOptOut(cfg Config) bool {
 			return true
 		}
 	}
-	return forEachFlagToken(cfg.ExtraFlags, isFreestandingLinkFlag)
+	return forEachFlagToken(cfg.ExtraFlags, isFreestandingLinkFlag) || forEachFlagToken(cfg.ExtLDFlags, isFreestandingLinkFlag)
 }
 
 func hasFreestandingOptOut(cfg Config) bool {
@@ -459,7 +466,7 @@ func hasUnixNoStdlibFlag(cfg Config) bool {
 	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isNoStdlib) {
 		return true
 	}
-	return forEachFlagToken(cfg.ExtraFlags, isNoStdlib)
+	return forEachFlagToken(cfg.ExtraFlags, isNoStdlib) || forEachFlagToken(cfg.ExtLDFlags, isNoStdlib)
 }
 
 func hasExplicitLibcRef(cfg Config) bool {
@@ -471,7 +478,7 @@ func hasExplicitLibcRef(cfg Config) bool {
 	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isStandardLibcToken) {
 		return true
 	}
-	return forEachFlagToken(cfg.ExtraFlags, isStandardLibcToken)
+	return forEachFlagToken(cfg.ExtraFlags, isStandardLibcToken) || forEachFlagToken(cfg.ExtLDFlags, isStandardLibcToken)
 }
 
 func isStandardLibcToken(tok string) bool {
@@ -614,6 +621,9 @@ func classifyWindowsCRTLibs(cfg Config) (staticLibs, dynamicLibs []string) {
 	for _, f := range cfg.ExtraFlags {
 		check(f)
 	}
+	for _, f := range cfg.ExtLDFlags {
+		check(f)
+	}
 	return staticLibs, dynamicLibs
 }
 
@@ -655,6 +665,11 @@ func hasWindowsNoDefaultLibFlag(cfg Config) bool {
 		}
 	}
 	for _, f := range cfg.ExtraFlags {
+		if isWindowsNoDefaultLibFlag(f) {
+			return true
+		}
+	}
+	for _, f := range cfg.ExtLDFlags {
 		if isWindowsNoDefaultLibFlag(f) {
 			return true
 		}

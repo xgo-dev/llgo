@@ -8,11 +8,9 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +121,9 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		Target:      spec,
 		GoToolchain: goTC,
 		BuildTags:   effectiveTags,
+		ModMode:     cfg.ModMode,
+		ModFile:     cfg.ModFile,
+		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
 		Tests:       true,
 	}
@@ -158,9 +159,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 				Passed:      true,
 				NoTestFiles: true,
 			})
-			if cfg.Test.Stdout != nil {
-				fmt.Fprintf(cfg.Test.Stdout, "?   \t%s\t[no test files]\n", tgt.pkgPath)
-			}
+			emitNoTestFilesOutput(cfg.Test.Stdout, tgt.pkgPath, cfg.Test.JSON)
 			continue
 		}
 
@@ -223,9 +222,7 @@ func runSinglePackageTest(
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
 	buildRes, buildErr := host.BuildWithGraph(ctx, buildCfg, testGraph)
 	if buildErr != nil {
-		if cfg.Test.Stdout != nil {
-			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s [build failed]\n", tgt.pkgPath)
-		}
+		emitBuildFailedOutput(cfg.Test.Stdout, tgt.pkgPath, buildErr, cfg.Test.JSON)
 		return &build.TestResult{
 			PkgPath: tgt.pkgPath,
 			Passed:  false,
@@ -245,70 +242,17 @@ func runSinglePackageTest(
 		}, nil
 	}
 
-	binArgs := buildTestBinaryArgs(cfg.Test)
-	stream := cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != ""
-	var outBuf lockedBuffer
-	var outMu sync.Mutex
-
-	start := time.Now()
-	runErr := RunWithETXTBSYRetry(ctx, func() error {
-		outBuf.Reset()
-		cmd := exec.CommandContext(ctx, buildRes.OutputPath, binArgs...)
-		cmd.Dir = tgt.dir
-		if stream && cfg.Test.Stdout != nil {
-			cmd.Stdout = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-		} else {
-			cmd.Stdout = &outBuf
-		}
-		if stream && cfg.Test.Stderr != nil {
-			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stderr})
-		} else if stream && cfg.Test.Stdout != nil {
-			cmd.Stderr = io.MultiWriter(&outBuf, &lockedWriter{mu: &outMu, w: cfg.Test.Stdout})
-		} else {
-			cmd.Stderr = &outBuf
-		}
-		return cmd.Run()
-	})
-	dur := time.Since(start)
-	outBytes := outBuf.Bytes()
-
-	passed := runErr == nil
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(runErr, &exitErr) {
-			return &build.TestResult{
-				PkgPath:     tgt.pkgPath,
-				Passed:      false,
-				Compiled:    compiledPath,
-				Duration:    dur,
-				Output:      outBytes,
-				Diagnostics: buildRes.Diagnostics,
-			}, fmt.Errorf("dag: exec test %s: %w", tgt.pkgPath, runErr)
-		}
-	}
-
-	if cfg.Test.Stdout != nil {
-		if !passed && !stream && len(outBytes) > 0 {
-			_, _ = cfg.Test.Stdout.Write(outBytes)
-			if outBytes[len(outBytes)-1] != '\n' {
-				_, _ = io.WriteString(cfg.Test.Stdout, "\n")
-			}
-		}
-		if passed {
-			fmt.Fprintf(cfg.Test.Stdout, "ok  \t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
-		} else {
-			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
-		}
-	}
-
-	return &build.TestResult{
+	binArgs := buildTestBinaryArgsForDir(cfg.Test, cfg.Dir)
+	outBytes, dur, passed, execErr := runTestBinaryWithOutput(ctx, cfg, tgt, buildRes.OutputPath, binArgs)
+	res := &build.TestResult{
 		PkgPath:     tgt.pkgPath,
 		Passed:      passed,
 		Compiled:    compiledPath,
 		Duration:    dur,
 		Output:      outBytes,
 		Diagnostics: buildRes.Diagnostics,
-	}, nil
+	}
+	return res, execErr
 }
 
 func withTestBinaryLDFlags(ldflags []string) []string {
@@ -328,6 +272,14 @@ func validateTestOptions(opts build.TestOptions) error {
 	if s := strings.TrimSpace(opts.Timeout); s != "" {
 		if _, err := time.ParseDuration(s); err != nil {
 			return fmt.Errorf("dag: invalid test -timeout %q: %w", opts.Timeout, err)
+		}
+	}
+	if err := validateShuffleOption(opts.Shuffle); err != nil {
+		return err
+	}
+	if strings.TrimSpace(opts.Exec) != "" {
+		if _, err := build.SplitFlagString(opts.Exec); err != nil {
+			return fmt.Errorf("dag: invalid test -exec %q: %w", opts.Exec, err)
 		}
 	}
 	return nil
@@ -426,6 +378,9 @@ func loadTestHarnessGraph(
 		Target:      spec,
 		GoToolchain: goTC,
 		BuildTags:   effectiveTestBuildTags(cfg.BuildTags, cfg.GCProfile, spec),
+		ModMode:     cfg.ModMode,
+		ModFile:     cfg.ModFile,
+		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     ov,
 	}
 	return pkgCfg.LoadGraph(virtualDir)
@@ -654,45 +609,5 @@ func resolveTestOutputPath(cfg build.Config, tgt *testTarget, spec *target.Spec,
 }
 
 func buildTestBinaryArgs(opts build.TestOptions) []string {
-	var args []string
-	if opts.Verbose {
-		args = append(args, "-test.v")
-	}
-	if opts.Run != "" {
-		args = append(args, "-test.run="+opts.Run)
-	}
-	if opts.Skip != "" {
-		args = append(args, "-test.skip="+opts.Skip)
-	}
-	if opts.Bench != "" {
-		args = append(args, "-test.bench="+opts.Bench)
-	}
-	if opts.BenchTime != "" {
-		args = append(args, "-test.benchtime="+opts.BenchTime)
-	}
-	if opts.BenchMem {
-		args = append(args, "-test.benchmem")
-	}
-	if opts.HasCount || opts.Count > 0 {
-		args = append(args, "-test.count="+strconv.Itoa(opts.Count))
-	}
-	if opts.Short {
-		args = append(args, "-test.short")
-	}
-	if opts.Timeout != "" {
-		args = append(args, "-test.timeout="+opts.Timeout)
-	}
-	if opts.Parallel > 0 {
-		args = append(args, "-test.parallel="+strconv.Itoa(opts.Parallel))
-	}
-	if opts.FailFast {
-		args = append(args, "-test.failfast")
-	}
-	if opts.List != "" {
-		args = append(args, "-test.list="+opts.List)
-	}
-	if len(opts.Args) > 0 {
-		args = append(args, opts.Args...)
-	}
-	return args
+	return buildTestBinaryArgsForDir(opts, "")
 }

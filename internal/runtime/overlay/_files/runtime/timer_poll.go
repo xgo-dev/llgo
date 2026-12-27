@@ -68,6 +68,9 @@ func rtTimerNotifySched() {
 	}
 	rtAtomicFence()
 	if rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		if rtSchedStatsOn {
+			rtSchedStatIncNetpollBreak()
+		}
 		netpollBreak()
 	}
 	if rtIdleWorkerCount() > 0 {
@@ -228,13 +231,24 @@ func rtTimersPoll(now int64) int {
 				continue
 			}
 			var adjMin int64
+			batchWake := 0
 			ts.mu.lockWithM(mp)
 			if ts.heapLen > 0 {
 				adjMin = ts.adjustLocked(mp, now, zombiesOnly)
 				for ts.heapLen > 0 && ts.popDueLocked(mp, now, &item) {
 					totalFired++
 					if item.wakeG != nil {
-						goready(item.wakeG)
+						if item.f == nil && item.pollMode == rtTimerPollNone {
+							if goreadyNoWake(item.wakeG, ts.heapLen == 0) {
+								batchWake++
+							}
+						} else {
+							goready(item.wakeG)
+						}
+					}
+					if batchWake > 0 && (item.f != nil || item.pollMode != rtTimerPollNone) {
+						rtWakePN(batchWake)
+						batchWake = 0
 					}
 					switch item.pollMode {
 					case rtTimerPollRead:
@@ -271,6 +285,9 @@ func rtTimersPoll(now int64) int {
 				}
 			}
 			ts.unlockWithM(mp)
+			if batchWake > 0 {
+				rtWakePN(batchWake)
+			}
 			if adjMin > 0 {
 				rtTimerNotifySchedIfEarlier(adjMin)
 			}
@@ -280,16 +297,122 @@ func rtTimersPoll(now int64) int {
 	return totalFired
 }
 
+// rtDetachGTimer safely stops and clears any lazily cached per-g sleep timer
+// before g exits or is recycled into gFree, preventing dangling references or
+// stale wakeups across goroutine reuse.
+//
+//go:noinline
+//go:nosplit
+func rtDetachGTimer(gp *g) {
+	t := gp.timer
+	if t == nil {
+		return
+	}
+	gp.timer = nil
+	mp := rtTimerCurM()
+	t.mu.lockWithM(mp)
+	t.when = 0
+	t.wakeG = nil
+	t.markZombieLocked()
+	t.unlockWithM(mp)
+}
+
+//go:nosplit
+func initInlineSleepLeaf(gp *g, tm *rtTimer) unsafe.Pointer {
+	gp.setFlag(gFlagInlineLeaf)
+	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
+	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	f := (*leafSleepFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
+	f.tm = tm
+	return unsafe.Pointer(&f.hdr)
+}
+
 //go:nosplit
 func leafSleepResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_, _ = tls, retOut
+	_ = retOut
 	f := (*leafSleepFrame)(frame)
 	if f.tm == nil || rtAtomicLoad32(&f.tm.fired) == 0 {
 		gopark(waitReasonSleep)
 		return coroSuspended
 	}
 	f.tm = nil
+	var gp *g
+	if tls != nil {
+		gp = (*g)((*tlsState)(tls).curG)
+	}
+	if gp == nil {
+		gp = rtCurrentG()
+	}
+	if gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+		gp.inlineLeaf.cframeRaw[1] = 0
+		gp.clearFlag(gFlagInlineLeaf)
+	}
 	return coroDone
+}
+
+// rtSleepArmTimer inserts or re-arms gp's reusable sleep timer in strict
+// ts.mu -> t.mu lock order. Acquiring t.mu on reuse synchronizes with the
+// prior popDueLocked's t.unlockWithM so reusing gp.timer is 100% TSan-clean.
+//
+//go:nosplit
+func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, parkG bool) {
+	ts := rtCurrentPTimersWithM(mp)
+	adjMin := ts.lockForPushWithM(mp)
+	if reused {
+		t.mu.lockWithM(mp)
+		if (t.state & timerHeaped) != 0 {
+			// Defensive: timer still heaped on a P; update in place without nesting locks.
+			t.when = deadline
+			t.wakeG = gp
+			rtAtomicStoreRelaxed32(&t.fired, 0)
+			wasZombie := (t.state & timerZombie) != 0
+			st := (t.state | timerModified) &^ timerZombie
+			t.state = st
+			if ots := t.ts; ots != nil {
+				w := uint64(deadline)
+				if minMod := rtAtomicLoadSeq64(&ots.minWhenModified); minMod == 0 || w < minMod {
+					ots.updateMinWhenModifiedSlow(w)
+				}
+				if wasZombie {
+					ots.addCounts(rtTimerCntZombieToActive)
+				}
+			}
+			if parkG {
+				goparkOnG(gp, waitReasonSleep)
+			}
+			t.unlockWithM(mp)
+			ts.mu.unlockWithM(mp)
+		} else {
+			t.when = deadline
+			t.wakeG = gp
+			rtAtomicStoreRelaxed32(&t.fired, 0)
+			t.state = timerHeaped
+			t.ts = ts
+			if parkG {
+				goparkOnG(gp, waitReasonSleep)
+			}
+			ts.addHeapLocked(t)
+			rtAtomicStore32(&ts.len, uint32(ts.heapLen))
+			t.unlockWithM(mp)
+			ts.mu.unlockWithM(mp)
+		}
+	} else {
+		t.when = deadline
+		t.wakeG = gp
+		if parkG {
+			goparkOnG(gp, waitReasonSleep)
+		}
+		t.state = timerHeaped
+		rtAtomicStore32(&t.astate, timerHeaped)
+		t.ts = ts
+		ts.addHeapLocked(t)
+		rtAtomicStore32(&ts.len, uint32(ts.heapLen))
+		ts.mu.unlockWithM(mp)
+	}
+	if adjMin > 0 && adjMin < deadline {
+		deadline = adjMin
+	}
+	rtTimerNotifySchedIfEarlier(deadline)
 }
 
 //go:nosplit
@@ -303,30 +426,48 @@ func rtSleepNs(ns int64) {
 	}
 	if rtCanSuspend() {
 		gp := rtCurrentG()
-		t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-		t.when = deadline
-		t.wakeG = gp
-		frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
-		frame.tm = t
 		mp := rtTimerCurM()
-		ts := rtCurrentPTimersWithM(mp)
-		adjMin := ts.lockForPushWithM(mp)
-		goparkOnG(gp, waitReasonSleep)
-		t.state = timerHeaped
-		rtAtomicStore32(&t.astate, timerHeaped)
-		t.ts = ts
-		ts.addHeapLocked(t)
-		rtAtomicStore32(&ts.len, uint32(ts.heapLen))
-		ts.mu.unlockWithM(mp)
-		if adjMin > 0 && adjMin < deadline {
-			deadline = adjMin
+		var t *rtTimer
+		reused := false
+		if gp != nil {
+			t = gp.timer
 		}
-		rtTimerNotifySchedIfEarlier(deadline)
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSleepResume))
+		if t == nil {
+			t = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+			t.wakeG = gp
+			if gp != nil {
+				gp.timer = t
+			}
+		} else {
+			reused = true
+		}
+		var frameRaw unsafe.Pointer
+		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
+			frameRaw = initInlineSleepLeaf(gp, t)
+		} else {
+			frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
+			frame.tm = t
+			frameRaw = unsafe.Pointer(frame)
+		}
+		rtSleepArmTimer(mp, gp, t, deadline, reused, true)
+		pc := rtLeafSleepResumePC
+		if pc == 0 {
+			pc = rtResumeCodePtr(leafSleepResume)
+		}
+		rtPublishLeafFrame(frameRaw, pc)
 		return
 	}
-	if rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
-		t := rtTimerNew(deadline, 0, rtCurrentG())
+	if gp := rtCurrentG(); gp != nil && (rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0) {
+		mp := rtTimerCurM()
+		t := gp.timer
+		reused := true
+		if t == nil {
+			t = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+			t.wakeG = gp
+			gp.timer = t
+			reused = false
+		}
+		rtSleepArmTimer(mp, gp, t, deadline, reused, false)
 		rtMainWaitFlag(&t.fired)
 		return
 	}

@@ -200,6 +200,9 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 //
 //go:nosplit
 func rtCommitParkedG(mp *mState, gp *g) {
+	if rtSchedStatsOn {
+		rtSchedStatIncSuspend()
+	}
 	if !gp.hasFlag(gFlagParked) {
 		gp.status = gRunnable
 		if gp.hasFlag(gFlagNeedWorkerM) && mp != nil && mp.isMain {
@@ -224,11 +227,17 @@ func rtCommitParkedG(mp *mState, gp *g) {
 		return
 	}
 	if rtMultiM == 0 {
+		if rtSchedStatsOn {
+			rtSchedStatIncPark()
+		}
 		gp.status, gp.parkState = gWaiting, gParkWaiting
 		return
 	}
 	gp.status = gWaiting
 	if rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting) {
+		if rtSchedStatsOn {
+			rtSchedStatIncPark()
+		}
 		return
 	}
 	rtAtomicStore32(&gp.parkState, gParkNone)
@@ -249,6 +258,82 @@ func rtCommitParkedG(mp *mState, gp *g) {
 		return
 	}
 	rtWakeP()
+}
+
+// rtStepGHandleUnwind skips defer-free ancestors and either terminates gp
+// (returning true) or prepares rethrow inside parent$resume (returning false).
+//
+//go:noinline
+//go:nosplit
+func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
+	ex := mp.pendingUnwindEx
+	mp.pendingUnwindEx = nil
+	rtClearRetBuf(mp)
+	hdr := (*coroFrameHeader)(af)
+	if ch := hdr.child; ch != nil {
+		hdr.child = nil
+		rtFreeCoroChain(ch)
+	}
+	child := af
+	parent := cframeGetParent(child)
+	for parent != nil && parent != gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0 {
+		(*coroFrameHeader)(parent).child = nil
+		gp.activeFrame = parent
+		coroFreeFrame(child)
+		child = parent
+		parent = cframeGetParent(child)
+	}
+	if parent == nil || (parent == gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0) {
+		root := gp.rootFrame
+		gp.rootFrame = nil
+		gp.activeFrame = nil
+		rtFreeCoroChain(root)
+		ehFinishOrCrashUnwind(ex)
+		gp.gcFrame = nil
+		rtFinishGOnM(mp, gp)
+		return true
+	}
+	(*coroFrameHeader)(child).resume = rtRethrowChildResumePC
+	mp.pendingUnwindEx = ex
+	gp.activeFrame = parent
+	return false
+}
+
+// rtStepGHandleDoneSusp links a newly suspended replacement frame when a
+// resumed frame completed with a non-nil tls.suspFrame and commits the park.
+//
+//go:noinline
+//go:nosplit
+func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Pointer, isRoot bool) {
+	rtClearRetBuf(mp)
+	if isRoot {
+		oldRoot := gp.rootFrame
+		gp.rootFrame = susp
+		if cframeHasHeader() {
+			cframeSetParent(susp, nil)
+		}
+		rtAdvanceCursor(gp, susp)
+		rtFreeCoroChain(oldRoot)
+	} else {
+		parent := cframeGetParent(af)
+		if parent != nil {
+			(*coroFrameHeader)(parent).child = susp
+			cframeSetParent(susp, parent)
+			gp.activeFrame = parent
+			coroFreeFrame(af)
+			rtAdvanceCursor(gp, susp)
+		} else {
+			oldRoot := gp.rootFrame
+			gp.rootFrame = susp
+			if cframeHasHeader() {
+				cframeSetParent(susp, nil)
+			}
+			rtAdvanceCursor(gp, susp)
+			rtFreeCoroChain(oldRoot)
+		}
+	}
+	gp.gcFrame = t.gcFrame
+	rtCommitParkedG(mp, gp)
 }
 
 // rtStepG runs or resumes a single runnable goroutine for one cooperative step,
@@ -342,71 +427,14 @@ func rtStepG(gp *g) {
 			}
 
 			if status == coroUnwind {
-				ex := mp.pendingUnwindEx
-				mp.pendingUnwindEx = nil
-				rtClearRetBuf(mp)
-				hdr := (*coroFrameHeader)(af)
-				if ch := hdr.child; ch != nil {
-					hdr.child = nil
-					rtFreeCoroChain(ch)
-				}
-				// Skip defer-free non-root ancestors directly without re-entering libunwind.
-				child := af
-				parent := cframeGetParent(child)
-				for parent != nil && parent != gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0 {
-					(*coroFrameHeader)(parent).child = nil
-					gp.activeFrame = parent
-					coroFreeFrame(child)
-					child = parent
-					parent = cframeGetParent(child)
-				}
-				if parent == nil || (parent == gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0) {
-					root := gp.rootFrame
-					gp.rootFrame = nil
-					gp.activeFrame = nil
-					rtFreeCoroChain(root)
-					ehFinishOrCrashUnwind(ex)
-					gp.gcFrame = nil
-					rtFinishGOnM(mp, gp)
+				if rtStepGHandleUnwind(mp, gp, af) {
 					break
 				}
-				// parent has active defers: rethrow ex directly inside parent$resume.
-				(*coroFrameHeader)(child).resume = rtRethrowChildResumePC
-				mp.pendingUnwindEx = ex
-				gp.activeFrame = parent
 				continue
 			}
 
 			if status == coroDone && susp != nil {
-				rtClearRetBuf(mp)
-				if isRoot {
-					oldRoot := gp.rootFrame
-					gp.rootFrame = susp
-					if cframeHasHeader() {
-						cframeSetParent(susp, nil)
-					}
-					rtAdvanceCursor(gp, susp)
-					rtFreeCoroChain(oldRoot)
-				} else {
-					parent := cframeGetParent(af)
-					if parent != nil {
-						(*coroFrameHeader)(parent).child = susp
-						cframeSetParent(susp, parent)
-						gp.activeFrame = parent
-						coroFreeFrame(af)
-						rtAdvanceCursor(gp, susp)
-					} else {
-						oldRoot := gp.rootFrame
-						gp.rootFrame = susp
-						if cframeHasHeader() {
-							cframeSetParent(susp, nil)
-						}
-						rtAdvanceCursor(gp, susp)
-						rtFreeCoroChain(oldRoot)
-					}
-				}
-				gp.gcFrame = t.gcFrame
-				rtCommitParkedG(mp, gp)
+				rtStepGHandleDoneSusp(mp, t, gp, af, susp, isRoot)
 				break
 			}
 
@@ -487,7 +515,11 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		return true
 	}
 	if gp := rtFindRunnableLocal(mp); gp != nil {
-		rtStepG(gp)
+		if allowBlock {
+			rtRunCoroChain(mp, gp, done)
+		} else {
+			rtStepG(gp)
+		}
 		return true
 	}
 	if !allowBlock {
@@ -541,7 +573,11 @@ func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
 				netpollPoll(0)
 			}
 		}
-		rtStepG(gp)
+		if allowBlock {
+			rtRunCoroChain(mp, gp, done)
+		} else {
+			rtStepG(gp)
+		}
 		return true
 	}
 	return rtStepSingleMSlow(mp, allowBlock, done)

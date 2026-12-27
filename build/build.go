@@ -63,55 +63,75 @@ type Driver interface {
 
 // TestOptions configures test compilation and execution for Session.Test / Driver.Test.
 type TestOptions struct {
-	CompileOnly bool      // -c: compile test binary without running
-	Verbose     bool      // -v: forward -test.v and stream test output
-	Run         string    // -run: forward -test.run=<re>
-	Skip        string    // -skip: forward -test.skip=<re>
-	Bench       string    // -bench: forward -test.bench=<re>
-	BenchTime   string    // -benchtime: forward -test.benchtime=<d>
-	BenchMem    bool      // -benchmem: forward -test.benchmem
-	Count       int       // -count: forward -test.count=<n> when HasCount or Count > 0
-	HasCount    bool      // True when -count was explicitly set (including -count=0)
-	Short       bool      // -short: forward -test.short
-	Timeout     string    // -timeout: forward -test.timeout=<d>
-	Parallel    int       // -parallel: forward -test.parallel=<n> when > 0
-	FailFast    bool      // -failfast: forward -test.failfast
-	List        string    // -list: forward -test.list=<re>
-	Args        []string  // -args: trailing arguments forwarded to the test binary
-	Stdout      io.Writer // Optional output writer for streaming logs and Go-style ok/FAIL/? lines
-	Stderr      io.Writer // Optional error writer for streaming stderr
+	CompileOnly       bool      // -c: compile test binary without running
+	JSON              bool      // -json: stream Go test JSON events
+	Exec              string    // -exec: wrapper command invoked as <xprog> <binary> [args...]
+	Verbose           bool      // -v: forward -test.v and stream test output
+	Run               string    // -run: forward -test.run=<re>
+	Skip              string    // -skip: forward -test.skip=<re>
+	Bench             string    // -bench: forward -test.bench=<re>
+	BenchTime         string    // -benchtime: forward -test.benchtime=<d>
+	BenchMem          bool      // -benchmem: forward -test.benchmem
+	Count             int       // -count: forward -test.count=<n> when HasCount or Count > 0
+	HasCount          bool      // True when -count was explicitly set (including -count=0)
+	Short             bool      // -short: forward -test.short
+	Timeout           string    // -timeout: forward -test.timeout=<d>
+	Parallel          int       // -parallel: forward -test.parallel=<n> when > 0
+	FailFast          bool      // -failfast: forward -test.failfast
+	List              string    // -list: forward -test.list=<re>
+	FullPath          bool      // -fullpath: forward -test.fullpath
+	Shuffle           string    // -shuffle: forward -test.shuffle=<off|on|N>
+	OutputDir         string    // -outputdir: forward -test.outputdir=<dir>
+	CPUProfile        string    // -cpuprofile: forward -test.cpuprofile=<file>
+	MemProfile        string    // -memprofile: forward -test.memprofile=<file>
+	MemProfileRate    int       // -memprofilerate: forward -test.memprofilerate=<n> when HasMemProfileRate or > 0
+	HasMemProfileRate bool      // True when -memprofilerate was explicitly set
+	BlockProfile      string    // -blockprofile: forward -test.blockprofile=<file>
+	MutexProfile      string    // -mutexprofile: forward -test.mutexprofile=<file>
+	Trace             string    // -trace: forward -test.trace=<file> (Go runtime execution trace)
+	Args              []string  // -args: trailing arguments forwarded to the test binary
+	Stdout            io.Writer // Optional output writer for streaming logs and Go-style ok/FAIL/? lines
+	Stderr            io.Writer // Optional error writer for streaming stderr
 }
 
 // Config configures a programmatic build or test session.
 type Config struct {
-	Dir        string
-	OutputPath string
-	Target     *target.Spec
-	Toolchain  *toolchain.Set
-	Driver     Driver // Explicit in-process driver or ExecDriver(llgoBin)
-	Mode       BuildMode
-	CRTMode    CRTMode // auto | system | none | host-owned
-	WindowsCRT string  // "" / auto | static (/MT) | dynamic (/MD)
-	OptLevel   OptLevel
-	LTO        string // off | thin | full
-	CoroMode   string // stackless | none (stackful, pthread not yet implemented)
-	GCProfile  string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
-	BuildTags  []string
-	LDFlags    []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
-	PCLNMode   PCLNMode          // PCLN metadata mode: embedded (default) | external | none
-	PCLNLoad   PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
-	CacheDir   string            // Optional on-disk artifact cache directory
-	Overlay    map[string][]byte // Virtual in-memory source files
-	TrimPath   bool              // Strip local filesystem path prefixes (like go build -trimpath)
-	DebugInfo  bool
-	Race       bool
-	ASan       bool
-	Cover      bool
-	PGOProfile string // Go pprof CPU profile (-pgo=auto|off|<path>, Stage 4 inlining)
-	LLVMPGO    string // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>, Stage 7)
-	DebugTrace string // Optional Chrome/Perfetto JSON build trace path
-	Jobs       int
-	Test       TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
+	Dir              string
+	OutputPath       string
+	Target           *target.Spec
+	Toolchain        *toolchain.Set
+	Driver           Driver // Explicit in-process driver or ExecDriver(llgoBin)
+	Mode             BuildMode
+	CRTMode          CRTMode // auto | system | none | host-owned
+	WindowsCRT       string  // "" / auto | static (/MT) | dynamic (/MD)
+	OptLevel         OptLevel
+	LTO              string // off | thin | full
+	CoroMode         string // stackless | none (stackful, pthread not yet implemented)
+	GCProfile        string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
+	BuildTags        []string
+	LDFlags          []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
+	PCLNMode         PCLNMode          // PCLN metadata mode: embedded (default) | external | none
+	PCLNLoad         PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
+	CacheDir         string            // Optional on-disk artifact cache directory
+	ForceRebuild     bool              // -a: force rebuild bypassing cache reads while still writing fresh entries
+	ModMode          string            // -mod: "" | "readonly" | "vendor" | "mod"
+	ModFile          string            // -modfile: alternate go.mod file path
+	ModCacheRW       bool              // -modcacherw: leave newly-created module cache directories writable
+	OverlayFile      string            // -overlay: JSON file mapping source path replacements
+	Overlay          map[string][]byte // Virtual in-memory source files
+	GoVersion        string            // Explicit frontend Go language version override (e.g. from -gcflags=-lang=go1.XX)
+	CompressDWARF    bool              // Parsed -ldflags -compressdwarf preference (when CompressDWARFSet is true)
+	CompressDWARFSet bool              // True when -compressdwarf was explicitly set
+	TrimPath         bool              // Strip local filesystem path prefixes (like go build -trimpath)
+	DebugInfo        bool
+	Race             bool
+	ASan             bool
+	Cover            bool
+	PGOProfile       string // Go pprof CPU profile (-pgo=auto|off|<path>, inlining)
+	LLVMPGO          string // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
+	DebugTrace       string // Optional Chrome/Perfetto JSON build trace path
+	Jobs             int
+	Test             TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
 }
 
 // SizeItem reports section/module/package byte size in a SizeReport.

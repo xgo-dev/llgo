@@ -2,11 +2,20 @@
 
 package runtime
 
-import "unsafe"
-
-// Processor count controls (NumCPU, GOMAXPROCS) and lock-free per-P sync.Pool
-// pinning (rtSyncProcPin / rtSyncProcUnpin) coordinated with live GOMAXPROCS
-// shrinks and foreign C thread borrowers.
+// Processor count controls (NumCPU, GOMAXPROCS) and STW-shrink zero-atomic
+// per-P sync.Pool pinning (rtSyncProcPin / rtSyncProcUnpin).
+//
+// Soundness contract:
+//  1. Every M executing Go code (mCStateGo) with mp.p != nil exclusively owns
+//     its P in rtRunningPMask and satisfies (*pState)(mp.p).id < GOMAXPROCS.
+//  2. GOMAXPROCS shrink (n < prev) executes under cooperative STW
+//     (gcStopTheWorld), which waits for every other M to reach mp.locks == 0
+//     (zero active procPins), updates rtMaxProcsVal, and atomically detaches
+//     and drains every retired P (pp.id >= n) before resuming any mutator.
+//  3. Foreign C threads (mp.id < 0, mp.p == nil) acquire a real idle P in
+//     [0, GOMAXPROCS) inside rtSyncProcPinSlow and release it on outermost
+//     rtSyncProcUnpinSlow, preserving strict per-P shard exclusivity with zero
+//     atomics or fences on the Go M fast path.
 
 //go:noinline
 //go:nosplit
@@ -31,93 +40,83 @@ func NumCPU() int {
 	return rtNumCPU()
 }
 
-const (
-	rtPoolPinSlowBit     int32 = 1 << 30
-	rtPoolPinBorrowerBit int32 = 1 << 29
-	rtPoolPinPIDMask     int32 = (1 << 29) - 1
-)
+var rtProcsUpdating uint32 // Serializes concurrent GOMAXPROCS(n >= 1) updates (STW-safe)
 
-// rtPoolFastLine isolates the read-mostly procPin fast-path gate and cached
-// GOMAXPROCS limit onto a dedicated 128-byte cache line so hot multi-core
-// sync.Pool.Get/Put calls never false-share against sched_m.go's frequently
-// mutated scheduler bitmasks (rtRunningPMask, rtWorkerPark, rtSpinningMs).
-type rtPoolFastLine struct {
-	_padPre  [16]uint64 // 128B leading isolation + 8B alignment so slowFlag/maxProcs share one 8B word
-	slowFlag uint32     // >0 while GOMAXPROCS shrink or non-owner borrower is active
-	maxProcs uint32     // Read-mostly mirror of rtMaxProcsVal (0 until synced)
-	_padPost [120]byte
-}
-
-var (
-	rtPoolFast      rtPoolFastLine
-	rtPoolSlowPins  uint32         // Active slow-path pin count (scanned by GOMAXPROCS shrink & GC)
-	rtProcsUpdating uint32         // Serializes concurrent GOMAXPROCS(n >= 1) updates (STW-safe)
-	rtPoolBorrow    [rtMaxP]uint32 // Per-P exclusive borrow locks for slow-path callers (0=free, 1=held)
-)
-
-//go:noinline
-//go:nosplit
-func rtWaitProcPinsDrain() {
-	selfFastPID := int32(-1)
-	var selfSlow uint32
-	if mp := gTLS.m; mp != nil && mp.poolPinDepth > 0 {
-		if (mp.poolPinP & rtPoolPinSlowBit) != 0 {
-			selfSlow = 1
-		} else {
-			selfFastPID = mp.poolPinP
-		}
-	}
-	for {
-		busy := rtAtomicLoadSeq32(&rtPoolSlowPins) > selfSlow
-		if !busy {
-			hi := int32(rtAtomicLoadSeq32(&rtHighWaterP))
-			if hi < 1 {
-				hi = 1
-			} else if hi > rtMaxP {
-				hi = rtMaxP
-			}
-			for i := int32(0); i < hi; i++ {
-				if i == selfFastPID {
-					continue
-				}
-				if rtAtomicLoadSeq32(&rtAllP[i].poolPinned) != 0 {
-					busy = true
-					break
-				}
-			}
-		}
-		if !busy {
-			return
-		}
-		gcSTWCheck()
-		osYield()
-	}
-}
-
-// rtHasAnyProcPin reports whether any M currently holds an active sync.Pool
-// procPin. Called only from gcCollectImpl (single-M or during STW after
-// gcStopTheWorld's fence), eliminating per-pin global RMW contention.
+// rtHasAnyProcPin reports whether the calling collector M currently holds an
+// active lock / sync.Pool procPin (e.g., sync.Pool.pinSlow allocating while
+// pinned). Called only from gcCollectImpl during STW after gcStopTheWorld, at
+// which point all other Go Ms are stopped outside mp.locks > 0 and idle/C Ms
+// cannot hold a sync.Pool pin.
 //
 //go:nosplit
 func rtHasAnyProcPin() bool {
-	if mp := gTLS.m; mp != nil && mp.poolPinDepth > 0 {
-		return true
+	mp := gTLS.m
+	return mp != nil && mp.locks > 0
+}
+
+// rtShrinkDetachRetiredPsSTW runs strictly under STW during GOMAXPROCS shrink
+// (n < prev). Detaches every retired P (id >= n) from stopped Ms, drains all
+// local runqueues on retired Ps (both detached and idle) to the global runq,
+// and returns the count of drained goroutines.
+//
+//go:nosplit
+func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
+	drained := 0
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp == self {
+			continue
+		}
+		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+		if pp == nil || pp.id < int32(n) {
+			continue
+		}
+		rtAtomicStorePtr(&mp.p, nil)
+		rtAtomicStorePtr(&pp.m, nil)
+		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+			rtAtomicStore32(&pp.directHandoffs, 0)
+		}
+		for {
+			stranded := pRunqGet(pp)
+			if stranded == nil {
+				break
+			}
+			globRunqPush(stranded)
+			drained++
+		}
+		bit := uint64(1) << uint32(pp.id)
+		rtAtomicAnd64(&rtActivePMask, ^bit)
+		rtAtomicAnd64(&rtRunningPMask, ^bit)
+		rtPreemptArmDetachedGoM(mp)
 	}
-	if rtAtomicLoad32(&rtPoolSlowPins) != 0 {
-		return true
+	hi := int32(rtAtomicLoad32(&rtHighWaterP))
+	if int32(prev) > hi {
+		hi = int32(prev)
 	}
-	hi := rtAtomicLoad32(&rtHighWaterP)
-	if hi < 1 {
-		hi = 1
-	} else if hi > rtMaxP {
+	if hi > rtMaxP {
 		hi = rtMaxP
 	}
-	for i := uint32(0); i < hi; i++ {
-		if rtAtomicLoad32(&rtAllP[i].poolPinned) != 0 {
-			return true
+	for i := int32(n); i < hi; i++ {
+		bit := uint64(1) << uint32(i)
+		if (rtAtomicLoad64(&rtRunningPMask) & bit) != 0 {
+			// Reserved transiently in rtReacquirePFromSyscall before rtExitIdleM;
+			// that M checks pp.id < rtNumProcs() upon wakeup and drains it itself.
+			continue
 		}
+		pp := &rtAllP[i]
+		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+			rtAtomicStore32(&pp.directHandoffs, 0)
+		}
+		for {
+			stranded := pRunqGet(pp)
+			if stranded == nil {
+				break
+			}
+			globRunqPush(stranded)
+			drained++
+		}
+		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
-	return false
+	return drained
 }
 
 func GOMAXPROCS(n int) int {
@@ -130,7 +129,6 @@ func GOMAXPROCS(n int) int {
 				def = rtMaxP
 			}
 			if rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def)) {
-				rtAtomicCas32(&rtPoolFast.maxProcs, 0, uint32(def))
 				return def
 			}
 			prev = int(rtAtomicLoad32(&rtMaxProcsVal))
@@ -141,64 +139,97 @@ func GOMAXPROCS(n int) int {
 		n = rtMaxP
 	}
 
-	// Coordinate shrinks using a two-step protocol so rtProcsUpdating is NEVER
-	// held across rtWaitProcPinsDrain(). That guarantees a pinned M calling a
-	// non-shrinking GOMAXPROCS(n >= cur) cannot deadlock behind a shrinker
-	// waiting for its pin to drain.
-	var prev int
-	drained := false
-	for {
-		cur := int(rtAtomicLoad32(&rtMaxProcsVal))
-		if cur < 1 {
-			def := rtNumCPU()
-			if def > rtMaxP {
-				def = rtMaxP
-			}
-			if rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def)) {
-				rtAtomicCas32(&rtPoolFast.maxProcs, 0, uint32(def))
-				cur = def
-			} else {
-				cur = int(rtAtomicLoad32(&rtMaxProcsVal))
-			}
+	for !rtAtomicCas32(&rtProcsUpdating, 0, 1) {
+		gcSTWCheck()
+		osYield()
+	}
+
+	prev := int(rtAtomicLoad32(&rtMaxProcsVal))
+	if prev < 1 {
+		prev = rtNumCPU()
+		if prev > rtMaxP {
+			prev = rtMaxP
 		}
-		if n < cur && !drained {
-			// Step 1: block new pins (both fast-path owners and slow-path
-			// borrowers) and drain all in-flight pins outside rtProcsUpdating.
-			rtAtomicXadd32(&rtProcsShrinking, 1)
-			rtAtomicXadd32(&rtPoolFast.slowFlag, 1)
-			rtWaitProcPinsDrain()
-			drained = true
-		}
-		for !rtAtomicCas32(&rtProcsUpdating, 0, 1) {
-			gcSTWCheck()
-			osYield()
-		}
-		prev = int(rtAtomicLoad32(&rtMaxProcsVal))
-		if prev < 1 {
-			prev = rtNumCPU()
-			if prev > rtMaxP {
-				prev = rtMaxP
-			}
-		}
-		if n < prev && !drained {
-			// A concurrent grow raised rtMaxProcsVal above n before we
-			// entered Step 2; release and perform the Step 1 pin drain.
-			rtAtomicStore32(&rtProcsUpdating, 0)
-			continue
-		}
+	}
+	if n == prev {
 		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
-		rtAtomicStoreSeq32(&rtPoolFast.maxProcs, uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
-		if drained {
-			rtAtomicXadd32(&rtPoolFast.slowFlag, -1)
-			rtAtomicXadd32(&rtProcsShrinking, -1)
+		return prev
+	}
+	if n > prev {
+		// Grow: existing Ps in [0, prev) remain valid and exclusive; no STW needed.
+		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+		rtAtomicStore32(&rtProcsUpdating, 0)
+		if n > 1 && rtLiveGoroutines() > 1 {
+			rtEnableMultiM()
 		}
-		break
+		rtOnSetGOMAXPROCS(prev, n)
+		return prev
 	}
-	if n > 1 && rtLiveGoroutines() > 1 {
-		rtEnableMultiM()
+
+	// Shrink (n < prev): execute under STW so zero Ms are mid-procPin and all
+	// retired Ps (id >= n) are detached and drained atomically.
+	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+		for !rtAtomicCas32(&gcInProgress, 0, 1) {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+			} else {
+				rtProcPause()
+			}
+		}
+		if rtAtomicLoadSeq32(&rtMultiM) == 0 {
+			rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+			rtAtomicStoreSeq32(&gcInProgress, 0)
+			rtAtomicStore32(&rtProcsUpdating, 0)
+			return prev
+		}
+	} else {
+		for !rtAtomicCas32(&gcInProgress, 0, 1) {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+			} else {
+				osYield()
+			}
+		}
 	}
-	rtOnSetGOMAXPROCS(prev, n)
+
+	self := rtCurrentM()
+	prevPanic := self.activePanic
+	self.activePanic = ehActivePanicPtr()
+	gcStopTheWorld(self)
+
+	rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+	drained := rtShrinkDetachRetiredPsSTW(self, prev, n)
+	needEnsureSelfP := false
+	if self != nil && self.id >= 0 {
+		if sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {
+			rtReleasePIdle(self)
+			needEnsureSelfP = true
+		}
+	}
+
+	gcStartTheWorld(self)
+	self.activePanic = prevPanic
+	rtAtomicStore32(&gcInProgress, 0)
+	rtAtomicStore32(&rtProcsUpdating, 0)
+
+	if needEnsureSelfP {
+		rtEnsurePForGo(self)
+	}
+	if glob := int(rtAtomicLoadRelaxed32(&rtSched.globLen)); drained > 0 || glob > 0 || rtAnyPNonEmpty() {
+		wake := drained
+		if glob > wake {
+			wake = glob
+		}
+		if wake < 1 {
+			wake = 1
+		}
+		rtWakePN(wake)
+	}
+	rtWakeAllWorkers()
+	if n == 1 {
+		rtWakeMainM()
+	}
 	return prev
 }
 
@@ -210,50 +241,25 @@ func SetDefaultGOMAXPROCS() {
 	GOMAXPROCS(n)
 }
 
-// rtOnSetGOMAXPROCS drains any idle Ps retired by a GOMAXPROCS shrink and
-// wakes workers so active Ms holding retired Ps migrate cleanly.
+// rtOnSetGOMAXPROCS wakes idle workers on GOMAXPROCS grow when runnable work
+// is available so newly enabled Ps pick up work immediately.
 //
 //go:nosplit
 func rtOnSetGOMAXPROCS(prev, n int) {
 	if rtMultiM == 0 {
 		return
 	}
-	drained := false
-	if n < prev {
-		hi := int32(prev)
-		if hi > rtMaxP {
-			hi = rtMaxP
-		}
-		for i := int32(n); i < hi; i++ {
-			bit := uint64(1) << uint32(i)
-			for {
-				old := rtAtomicLoad64(&rtRunningPMask)
-				if (old & bit) != 0 {
-					// Active M currently owns rtAllP[i]; it will drain on next loop check.
-					break
-				}
-				if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
-					pp := &rtAllP[i]
-					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-						rtAtomicStore32(&pp.directHandoffs, 0)
-					}
-					for {
-						stranded := pRunqGet(pp)
-						if stranded == nil {
-							break
-						}
-						globRunqPush(stranded)
-						drained = true
-					}
-					rtAtomicAnd64(&rtActivePMask, ^bit)
-					rtAtomicAnd64(&rtRunningPMask, ^bit)
-					break
-				}
+	if n > prev {
+		if glob := int(rtAtomicLoadRelaxed32(&rtSched.globLen)); glob > 0 || rtAnyPNonEmpty() {
+			wake := n - prev
+			if glob > 0 && glob < wake {
+				wake = glob
 			}
+			if wake < 1 {
+				wake = 1
+			}
+			rtWakePN(wake)
 		}
-	}
-	if drained || (n > prev && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty())) {
-		rtWakeP()
 	}
 	rtWakeAllWorkers()
 	if n == 1 {
@@ -296,42 +302,30 @@ func rtInitProcsFromEnv(envs []string) {
 				val = rtMaxP
 			}
 			rtAtomicStore32(&rtMaxProcsVal, uint32(val))
-			rtAtomicStore32(&rtPoolFast.maxProcs, uint32(val))
 		}
 	}
 }
 
-// rtSyncProcPin pins the calling M to an active P index strictly in
-// [0, GOMAXPROCS(0)) and coordinates with dynamic GOMAXPROCS shrinks and
-// foreign/overflow slow-path callers without global atomic RMW contention.
-//
-// Unified fast path (M owning pp = mp.p with pp.id < GOMAXPROCS):
-//   - Always publishes pp.poolPinned = 1 (StoreSeq32 on pp's owner-private
-//     128B cache line) BEFORE reading rtPoolFast.slowFlag (LoadSeq32, RCsc
-//     Dekker pair) and rtPoolFast.maxProcs on one cold read-only line.
-//   - Using the same Dekker handshake even before rtMultiM flips to 1 ensures
-//     a foreign C callback activating multi-M via gcExtEnableMultiM cannot
-//     collide with gMainM on processor 0.
-//   - Zero global RMWs, zero per-P CAS.
+// rtSyncProcPin pins the calling M to its exclusively owned P in
+// [0, GOMAXPROCS(0)) with zero atomics and zero memory barriers:
+//   - Single-M fast path: increments gMainM.locks and returns 0.
+//   - Multi-M owner fast path: increments mp.locks and returns pp.id.
+//     Because GOMAXPROCS shrink runs under STW (which waits for mp.locks == 0
+//     and detaches retired Ps), any non-nil mp.p in mCStateGo is guaranteed
+//     valid and exclusive for the full pin duration.
+//   - Slow path (mp == nil or mp.p == nil): attaches/acquires a real P.
 //
 //go:nosplit
 func rtSyncProcPin() int {
+	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		gMainM.locks++
+		return 0
+	}
 	mp := gTLS.m
 	if mp != nil {
-		if mp.poolPinDepth > 0 {
-			mp.poolPinDepth++
-			return int(mp.poolPinP & rtPoolPinPIDMask)
-		}
 		if pp := (*pState)(mp.p); pp != nil {
-			pid := pp.id
-			rtAtomicStoreSeq32(&pp.poolPinned, 1)
-			if rtAtomicLoadSeq32(&rtPoolFast.slowFlag) == 0 &&
-				uint32(pid) < rtAtomicLoad32(&rtPoolFast.maxProcs) {
-				mp.poolPinP = pid
-				mp.poolPinDepth = 1
-				return int(pid)
-			}
-			rtAtomicStore32(&pp.poolPinned, 0)
+			mp.locks++
+			return int(pp.id)
 		}
 	}
 	return rtSyncProcPinSlow(mp)
@@ -341,124 +335,266 @@ func rtSyncProcPin() int {
 //go:nosplit
 func rtSyncProcPinSlow(mp *mState) int {
 	if mp == nil {
-		// Bind an M before acquiring any borrow lock so a subsequent
-		// rtInitMainThread (e.g. from sync.Pool.pinSlow -> GOMAXPROCS(0))
-		// cannot leave rtSyncProcUnpin observing a non-nil M with depth 0.
 		mp = rtAttachForeignM()
-		if mp != nil && mp.poolPinDepth > 0 {
-			mp.poolPinDepth++
-			return int(mp.poolPinP & rtPoolPinPIDMask)
+		if mp == nil {
+			return 0
 		}
-	}
-	for {
-		for rtAtomicLoadRelaxed32(&rtProcsShrinking) != 0 {
-			gcSTWCheck()
-			rtProcPause()
-		}
-		rtAtomicXadd32(&rtPoolSlowPins, 1)
-		if rtAtomicLoadSeq32(&rtProcsShrinking) == 0 {
-			break
-		}
-		rtAtomicXadd32(&rtPoolSlowPins, -1)
-	}
-	maxP := int32(rtAtomicLoad32(&rtMaxProcsVal))
-	if maxP < 1 {
-		maxP = 1
-	} else if maxP > rtMaxP {
-		maxP = rtMaxP
-	}
-	if rtAtomicLoadRelaxed32(&rtPoolFast.maxProcs) == 0 {
-		rtAtomicCas32(&rtPoolFast.maxProcs, 0, uint32(maxP))
-	}
-
-	var id int32
-	isBorrower := true
-	if mp != nil {
 		if pp := (*pState)(mp.p); pp != nil {
-			id = pp.id
-			if id >= 0 && id < maxP {
-				isBorrower = false
-			}
-		} else {
-			// Foreign Ms are page-aligned (4 KiB / 16 KiB), so mix bits above
-			// the page offset to distribute concurrent callbacks across shards.
-			h := uintptr(unsafe.Pointer(mp)) >> 12
-			h ^= h >> 7
-			h *= 0x9e3779b1
-			id = int32((h >> 16) % uintptr(maxP))
+			mp.locks++
+			return int(pp.id)
 		}
 	}
-	if id < 0 || id >= maxP {
-		id = id % maxP
-		if id < 0 {
-			id = 0
+	gcSTWCheck()
+	if mp.id >= 0 {
+		rtEnsurePForGo(mp)
+		if pp := (*pState)(mp.p); pp != nil {
+			mp.locks++
+			return int(pp.id)
 		}
+		return 0
 	}
-
-	// Only true non-owner borrowers (foreign C threads without a P or overflow
-	// Ms with pp.id >= maxP) raise rtPoolFast.slowFlag. Diverted P owners still
-	// serialize via rtPoolBorrow[id] and rtPoolSlowPins, so busy owners cannot
-	// perpetuate global slow mode once the last borrower or shrink finishes.
-	if isBorrower {
-		rtAtomicXadd32(&rtPoolFast.slowFlag, 1)
+	// Foreign C thread (mp.id < 0, mp.p == nil): acquire an exclusive real P
+	// for the duration of the outermost pin and release it in rtSyncProcUnpinSlow.
+	pp := rtAcquirePForForeignPin(mp)
+	if pp == nil {
+		mp.locks++
+		return 0
 	}
-
-	for !rtAtomicCas32(&rtPoolBorrow[id], 0, 1) {
-		gcSTWCheck()
-		rtProcPause()
-	}
-	if isBorrower {
-		for rtAtomicLoadSeq32(&rtAllP[id].poolPinned) != 0 {
-			gcSTWCheck()
-			rtProcPause()
-		}
-	}
-	if mp != nil {
-		tag := id | rtPoolPinSlowBit
-		if isBorrower {
-			tag |= rtPoolPinBorrowerBit
-		}
-		mp.poolPinP = tag
-		mp.poolPinDepth = 1
-	}
-	return int(id)
+	mp.poolPinP = mp.locks
+	mp.poolPinDepth = 1
+	mp.locks++
+	return int(pp.id)
 }
 
+// rtSyncProcUnpin releases one pin depth on the calling M with zero atomics
+// and zero memory barriers on the Go M fast path.
+//
 //go:nosplit
 func rtSyncProcUnpin() {
+	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		if gMainM.locks > 0 {
+			gMainM.locks--
+		}
+		return
+	}
 	mp := gTLS.m
-	if mp == nil {
-		rtSyncProcUnpinSlow(0, true)
+	if mp != nil && mp.poolPinDepth == 0 {
+		if mp.locks > 0 {
+			mp.locks--
+		}
 		return
 	}
-	if mp.poolPinDepth == 0 {
-		return
-	}
-	mp.poolPinDepth--
-	if mp.poolPinDepth > 0 {
-		return
-	}
-	raw := mp.poolPinP
-	if (raw & rtPoolPinSlowBit) != 0 {
-		rtSyncProcUnpinSlow(raw&rtPoolPinPIDMask, (raw&rtPoolPinBorrowerBit) != 0)
-		return
-	}
-	if uint32(raw) < rtMaxP {
-		// Always Release-publish pool shard writes before clearing poolPinned
-		// so a foreign C thread activating multi-M via gcExtEnableMultiM and
-		// waiting on LoadSeq32(&rtAllP[pid].poolPinned) observes them cleanly.
-		rtAtomicStore32(&rtAllP[raw].poolPinned, 0)
-	}
+	rtSyncProcUnpinSlow(mp)
 }
 
 //go:noinline
 //go:nosplit
-func rtSyncProcUnpinSlow(pid int32, wasBorrower bool) {
-	if uint32(pid) < rtMaxP {
-		rtAtomicStore32(&rtPoolBorrow[pid], 0)
+func rtSyncProcUnpinSlow(mp *mState) {
+	if mp == nil {
+		return
 	}
-	if wasBorrower {
-		rtAtomicXadd32(&rtPoolFast.slowFlag, -1)
+	if mp.locks > 0 {
+		mp.locks--
 	}
-	rtAtomicXadd32(&rtPoolSlowPins, -1)
+	if mp.poolPinDepth != 0 && mp.locks <= mp.poolPinP {
+		mp.poolPinDepth = 0
+		mp.poolPinP = 0
+		if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+			rtReleasePCommon(mp, pp, true, true)
+		}
+	}
+}
+
+// --- Batch Goroutine Readiness & Coordinated Multi-P Wakeups (rtWakePN) ---
+
+// goreadyNoWake transitions gp to runnable and enqueues it onto the caller's
+// local runqueue (or global runq) without issuing rtWakeP, returning true iff
+// gp was enqueued under multi-M and should be counted toward a batched
+// rtWakePN(n) wakeup.
+//
+//go:nosplit
+func goreadyNoWake(gp *g, next bool) bool {
+	if gp == nil {
+		return false
+	}
+	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+		if rtMultiM != 0 {
+			rtWakeDirectParkedG(gp)
+		}
+		return false
+	}
+	if rtMultiM == 0 {
+		if gp.isMain && gp.parkState == gParkNone {
+			return false
+		}
+		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+			return false
+		}
+		if gp.hasFlag(gFlagNeedWorkerM) {
+			gp.clearFlag(gFlagNeedWorkerM)
+			rtAtomicXadd32(&rtNeedWorkerMs, -1)
+		}
+		gp.clearFlag(gFlagParked)
+		gp.parkState, gp.waitReason, gp.status = gParkNone, waitReasonZero, gRunnable
+		pRunqPut((*pState)(gMainM.p), gp, next)
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
+		return false
+	}
+	for {
+		st := rtAtomicLoad32(&gp.parkState)
+		if st == gParkParking {
+			if rtAtomicCas32(&gp.parkState, gParkParking, gParkWoken) {
+				return false
+			}
+			continue
+		}
+		if st == gParkWaiting {
+			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
+				if gp.hasFlag(gFlagNeedWorkerM) {
+					gp.clearFlag(gFlagNeedWorkerM)
+					rtAtomicXadd32(&rtNeedWorkerMs, -1)
+				}
+				gp.clearFlag(gFlagParked)
+				gp.waitReason, gp.status = waitReasonZero, gRunnable
+				mp := rtCurrentM()
+				var pp *pState
+				if mp != nil {
+					pp = (*pState)(mp.p)
+				}
+				if pp == nil {
+					globRunqPush(gp)
+				} else {
+					pRunqPut(pp, gp, next)
+				}
+				return true
+			}
+			continue
+		}
+		rtWakeDirectParkedG(gp)
+		return false
+	}
+}
+
+// goreadyPair wakes up to two distinct goroutines with a single coordinated
+// rtWakePN call when both are enqueued in multi-M mode.
+//
+//go:nosplit
+func goreadyPair(g1, g2 *g) {
+	if g1 != nil && g2 != nil && g2 != g1 {
+		n := 0
+		if goreadyNoWake(g1, false) {
+			n++
+		}
+		if goreadyNoWake(g2, true) {
+			n++
+		}
+		if n > 0 {
+			rtWakePN(n)
+		}
+		return
+	}
+	if g1 != nil {
+		goready(g1)
+	} else if g2 != nil {
+		goready(g2)
+	}
+}
+
+// rtWakePN wakes up to n idle Ps in a single coordinated Dekker sweep, issuing
+// up to min(n, idlePs, availableParkedWorkers) wake tokens with one batched
+// osFutexWake call and spawning any remaining needed worker Ms up to idle Ps.
+// Eliminates redundant per-goroutine fence and futex wake storms on fanout
+// wakeups (close(ch), sync.Cond.Broadcast, netpoll/timer batches).
+//
+//go:nosplit
+func rtWakePN(n int) {
+	if n <= 0 || rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return
+	}
+	if n == 1 {
+		rtWakeP()
+		return
+	}
+	rtAtomicFence()
+	np := rtNumProcs()
+	valid := rtValidPMask(np)
+	running := rtAtomicLoad64(&rtRunningPMask) & valid
+	if running == valid {
+		return
+	}
+	idlePs := np - rtPopcount64(running)
+	if idlePs <= 0 {
+		return
+	}
+	want := int32(n)
+	if want > idlePs {
+		want = idlePs
+	}
+	if spinning := int32(rtAtomicLoad32(&rtSpinningMs)); want <= spinning {
+		return
+	} else {
+		want -= spinning
+	}
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	if rtSchedStatsOn {
+		rtSchedStatIncWakeP()
+	}
+	if np == 1 && rtAtomicLoadRelaxed32(&rtActiveWorkers) == 0 &&
+		rtAtomicLoadSeq32(&rtMainParked) != 0 &&
+		rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
+		rtWakeMainM()
+		return
+	}
+	var woke int32
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := int32(st >> 32)
+		tok := int32(st & 0xFFFFFFFF)
+		avail := w - tok
+		if avail <= 0 {
+			break
+		}
+		need := want - tok
+		if need <= 0 {
+			return
+		}
+		issue := need
+		if issue > avail {
+			issue = avail
+		}
+		next := (uint64(uint32(w)) << 32) | uint64(uint32(tok+issue))
+		if rtAtomicCas64(&rtWorkerPark, st, next) {
+			woke = issue
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
+			osFutexWake(&rtWorkerWakeSeq, woke)
+			break
+		}
+	}
+	rem := want - woke
+	if rem <= 0 {
+		return
+	}
+	for i := int32(0); i < rem; i++ {
+		curIdle := rtIdlePCount()
+		if curIdle <= int32(rtAtomicLoad32(&rtSpawningMs)) {
+			break
+		}
+		rtSpawnWorkerMIfAllowed(curIdle)
+	}
+	if rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 {
+		if (rtAtomicLoadRelaxed32(&rtMainParked) != 0 && rtAtomicCas32(&rtMainParked, 1, 0)) ||
+			rtAtomicLoad32(&rtNetpollOwner) == 2 {
+			rtWakeMainM()
+		}
+	}
+	if rtAtomicLoad32(&rtNetpollOwner) == 1 {
+		rtNetpollBreak()
+	}
 }
