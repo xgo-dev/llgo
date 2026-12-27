@@ -174,6 +174,7 @@ func TestHasHardwareIntrinsicTargetAware(t *testing.T) {
 		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll",
 		"runtime.rtTypeHash", "runtime.ifaceHashValue",
 		"runtime.fsKeyEqual", "runtime.godebugNotify", "runtime.rtReadGodebugMetric",
+		"runtime.winSyscallCallN", "runtime.winRawVoidCall2",
 	} {
 		if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", sym) {
 			t.Errorf("expected %q to be non-suspending runtime indirect", sym)

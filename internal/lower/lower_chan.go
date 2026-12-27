@@ -248,13 +248,17 @@ func (fl *funcLowerer) synthesizeGoSpawnThunk(sym string, isCapturingClosure boo
 	}
 	fl.pl.seenFuncs[wrapSym] = true
 
+	wrapLinkage := lir.LinkInternal
+	if fl.goFn.IsLinkOnce() || isGenericInstSym(fl.goFn.Sym()) {
+		wrapLinkage = lir.LinkWeakODR
+	}
 	wrapFn := fl.pl.cgu.AddFunc(lir.FuncSpec{
 		Sym: wrapSym,
 		Sig: lir.FuncSig{
 			CallConv: lir.CCGo,
 			Params:   []lir.ParamSpec{{TypeID: fl.tl.ptrT}},
 		},
-		Linkage: lir.LinkInternal,
+		Linkage: wrapLinkage,
 		Vis:     lir.VisHidden,
 		Attr:    lir.AttrPreserveFP,
 	})

@@ -33,10 +33,10 @@ type rtReflectPackedArgs struct {
 	stkBytes      uintptr
 	maxIntRegs    int
 	maxFloatRegs  int
+	winFloatMask  uint8
 	win64         bool
 	darwinARM64   bool
 	overflow      bool
-	hasFloatOnWin bool
 }
 
 type rtReflectGoCursor struct {
@@ -239,7 +239,19 @@ func (p *rtReflectPackedArgs) pushInt(v uintptr, sz uintptr) {
 
 func (p *rtReflectPackedArgs) pushFloat(bits uint64, sz uintptr) {
 	if p.win64 {
-		p.hasFloatOnWin = true
+		if p.intIdx < p.maxIntRegs {
+			p.winFloatMask |= 1 << uint(p.intIdx)
+			p.floats[p.intIdx] = bits
+			p.intIdx++
+			return
+		}
+		p.stkBytes = rtReflectAlignUp(p.stkBytes, 8)
+		if p.stkBytes+8 > unsafe.Sizeof(p.stk) {
+			p.overflow = true
+			return
+		}
+		*(*uint64)(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes)) = bits
+		p.stkBytes += 8
 		return
 	}
 	if p.floatIdx < p.maxFloatRegs {

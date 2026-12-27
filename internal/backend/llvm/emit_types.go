@@ -201,7 +201,11 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	}
 	if spec.HasAttr(lir.AttrNoUnwind) {
 		attrs = append(attrs, "nounwind")
-	} else if isDef && e.opts.Target != nil && e.opts.Target.UsesDwarfEH() {
+	}
+	// Windows x64/ARM64 SEH ABI requires .pdata/.xdata unwind tables on every
+	// defined non-leaf function (including nounwind functions) so RtlVirtualUnwind
+	// can walk through runtime helpers during panic/recover and backtracing.
+	if isDef && e.opts.Target != nil && (e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH())) {
 		attrs = append(attrs, "uwtable(sync)")
 	}
 	if spec.HasAttr(lir.AttrNoReturn) {

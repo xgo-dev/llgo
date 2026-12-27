@@ -197,17 +197,17 @@ func pollServerInit() { rtPollServerInit() }
 func pollOpen(fd uintptr) (uintptr, int) { return rtPollOpen(fd) }
 
 //go:linkname pollClose internal/poll.runtime_pollClose
-func pollClose(ctx uintptr) { rtPollClose(ctx) }
+func pollClose(ctx uintptr) { netpollCloseCtx(ctx) }
 
 //go:linkname pollReset internal/poll.runtime_pollReset
-func pollReset(ctx uintptr, mode int) int { return rtPollReset(ctx, mode) }
+func pollReset(ctx uintptr, mode int) int { return netpollResetCtx(ctx, mode) }
 
 //go:linkname pollWait internal/poll.runtime_pollWait
 //go:nosplit
 func pollWait(ctx uintptr, mode int) int { return rtPollWait(ctx, mode) }
 
 //go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled
-func pollWaitCanceled(ctx uintptr, mode int) { rtPollWaitCanceled(ctx, mode) }
+func pollWaitCanceled(ctx uintptr, mode int) { netpollWaitCanceled(ctx, mode) }
 
 //go:linkname pollSetDeadline internal/poll.runtime_pollSetDeadline
 func pollSetDeadline(ctx uintptr, d int64, mode int) { rtPollSetDeadline(ctx, d, mode) }

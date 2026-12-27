@@ -19,43 +19,43 @@ func TestReflectCallAndFinalizerFileSelectionAcrossTargets(t *testing.T) {
 	}{
 		{
 			goos: "darwin", goarch: "arm64",
-			want:   []string{"reflectcall.go", "reflectcall_arm64.go", "finalizer.go"},
-			forbid: []string{"reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"reflectcall.go", "reflectcall_arm64.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "linux", goarch: "arm64",
-			want:   []string{"reflectcall.go", "reflectcall_arm64.go", "finalizer.go"},
-			forbid: []string{"reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"reflectcall.go", "reflectcall_arm64.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "linux", goarch: "amd64",
-			want:   []string{"reflectcall.go", "reflectcall_amd64.go", "finalizer.go"},
-			forbid: []string{"reflectcall_arm64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"reflectcall.go", "reflectcall_amd64.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_arm64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "windows", goarch: "amd64",
-			want:   []string{"reflectcall.go", "reflectcall_windows_amd64.go", "finalizer.go"},
-			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"reflectcall.go", "reflectcall_windows_amd64.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "linux", goarch: "386",
-			want:   []string{"reflectcall.go", "reflectcall_generic.go", "finalizer.go"},
-			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go"},
+			want:   []string{"reflectcall.go", "reflectcall_generic.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "linux", goarch: "arm",
-			want:   []string{"reflectcall.go", "reflectcall_generic.go", "finalizer.go"},
-			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go"},
+			want:   []string{"reflectcall.go", "reflectcall_generic.go", "finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "wasip1", goarch: "wasm",
-			want:   []string{"finalizer.go"},
-			forbid: []string{"reflectcall.go", "reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall.go", "reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 		{
 			goos: "js", goarch: "wasm",
-			want:   []string{"finalizer.go"},
-			forbid: []string{"reflectcall.go", "reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go"},
+			want:   []string{"finalizer.go", "finalizer_index.go"},
+			forbid: []string{"reflectcall.go", "reflectcall_arm64.go", "reflectcall_amd64.go", "reflectcall_windows_amd64.go", "reflectcall_generic.go", "finalizer_stub.go"},
 		},
 	}
 
@@ -180,5 +180,111 @@ func TestRuntimeStdSymbolsAndPushesAudit(t *testing.T) {
 				t.Fatalf("%s/%s: missing expected push %q", tc.goos, tc.goarch, tgt)
 			}
 		}
+	}
+}
+
+// TestFinalizerIndexAudit verifies that finalizer_index.go and finalizer.go
+// remain division-free (zero integer '/' or '%'), keep every package global
+// under the unmanaged gcFin prefix, and stay excluded on bare-metal stub
+// configurations.
+func TestFinalizerIndexAudit(t *testing.T) {
+	// Bare-metal targets with gc_nogc select finalizer_stub.go only, while
+	// bare-metal compact+cooperative selects finalizer.go + finalizer_index.go.
+	bmSpec, err := target.Resolve("", "", "cortex-m4")
+	if err != nil {
+		t.Fatalf("target.Resolve(cortex-m4): %v", err)
+	}
+	for _, tc := range []struct {
+		gc, sched string
+		wantStub  bool
+	}{
+		{"none", "none", true},
+		{"none", "cooperative", true},
+		{"compact", "cooperative", false},
+	} {
+		ps, err := overlay.Resolve("runtime", overlay.Config{
+			Target:       bmSpec,
+			GoMinor:      27,
+			Freestanding: true,
+			GCProfile:    tc.gc,
+			Scheduler:    tc.sched,
+		})
+		if err != nil {
+			t.Fatalf("Resolve(baremetal gc=%s sched=%s): %v", tc.gc, tc.sched, err)
+		}
+		var names []string
+		for _, sf := range ps.Sources {
+			names = append(names, sf.Name)
+		}
+		if tc.wantStub {
+			if !slices.Contains(names, "finalizer_stub.go") {
+				t.Fatalf("baremetal gc=%s sched=%s: missing finalizer_stub.go", tc.gc, tc.sched)
+			}
+			for _, forbidden := range []string{"finalizer.go", "finalizer_index.go", "finalizer_drain.go"} {
+				if slices.Contains(names, forbidden) {
+					t.Fatalf("baremetal gc=%s sched=%s: unexpected %s", tc.gc, tc.sched, forbidden)
+				}
+			}
+		} else {
+			if slices.Contains(names, "finalizer_stub.go") {
+				t.Fatalf("baremetal gc=%s sched=%s: unexpected finalizer_stub.go", tc.gc, tc.sched)
+			}
+			for _, want := range []string{"finalizer.go", "finalizer_index.go", "finalizer_drain.go"} {
+				if !slices.Contains(names, want) {
+					t.Fatalf("baremetal gc=%s sched=%s: missing %s", tc.gc, tc.sched, want)
+				}
+			}
+		}
+	}
+
+	ps, err := overlay.Resolve("runtime", overlay.Config{
+		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+		GoMinor: 27,
+	})
+	if err != nil {
+		t.Fatalf("Resolve(darwin/arm64): %v", err)
+	}
+	fset := token.NewFileSet()
+	checked := map[string]bool{}
+	for _, sf := range ps.Sources {
+		if sf.Name != "finalizer.go" && sf.Name != "finalizer_index.go" {
+			continue
+		}
+		checked[sf.Name] = true
+		file, perr := parser.ParseFile(fset, sf.Name, sf.Src, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", sf.Name, perr)
+		}
+		for _, decl := range file.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, sp := range gd.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, name := range vs.Names {
+						if len(name.Name) < 5 || name.Name[:5] != "gcFin" {
+							t.Errorf("%s: package global %q must start with gcFin to stay excluded from strong GC root scanning", sf.Name, name.Name)
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BinaryExpr:
+				if x.Op == token.QUO || x.Op == token.REM {
+					t.Errorf("%s:%d: forbidden integer division/modulo %s in finalizer runtime", sf.Name, fset.Position(x.Pos()).Line, x.Op)
+				}
+			case *ast.AssignStmt:
+				if x.Tok == token.QUO_ASSIGN || x.Tok == token.REM_ASSIGN {
+					t.Errorf("%s:%d: forbidden integer division/modulo assignment %s in finalizer runtime", sf.Name, fset.Position(x.Pos()).Line, x.Tok)
+				}
+			}
+			return true
+		})
+	}
+	if !checked["finalizer.go"] || !checked["finalizer_index.go"] {
+		t.Fatalf("missing audited files: %v", checked)
 	}
 }

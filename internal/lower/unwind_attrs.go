@@ -26,7 +26,12 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
-		spec.Linkage = lir.LinkInternal
+		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$deferUnwind"), "$resumeUnwind")
+		if isParentLinkOnce(pkg, fn, baseSym) {
+			spec.Linkage = lir.LinkWeakODR
+		} else {
+			spec.Linkage = lir.LinkInternal
+		}
 		spec.Vis = lir.VisHidden
 		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		return
@@ -36,10 +41,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	baseSym := strings.TrimSuffix(sym, "$resume")
-	parentFn := pkg.Func(baseSym)
-	parentLinkOnce := fn.IsLinkOnce() || isGenericInstSym(baseSym) ||
-		(parentFn.Valid() && parentFn.IsDefined() && !parentFn.IsExported() && parentFn.IsLinkOnce())
-	if parentLinkOnce {
+	if isParentLinkOnce(pkg, fn, baseSym) {
 		spec.Linkage = lir.LinkWeakODR
 	} else {
 		spec.Linkage = lir.LinkInternal
@@ -53,6 +55,14 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	} else if fn.IsNoInline() {
 		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 	}
+}
+
+func isParentLinkOnce(pkg *goir.Package, fn goir.Func, baseSym string) bool {
+	if fn.IsLinkOnce() || isGenericInstSym(baseSym) {
+		return true
+	}
+	parentFn := pkg.Func(baseSym)
+	return parentFn.Valid() && parentFn.IsDefined() && !parentFn.IsExported() && parentFn.IsLinkOnce()
 }
 
 // classifyNormalFuncSizeAttr marks only genuinely cold functions (such as

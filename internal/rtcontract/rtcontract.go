@@ -186,6 +186,8 @@ var symTable = map[string]SymAttr{
 	"runtime.godebugNotify":              AttrNonSuspendingIndirect,
 	"runtime.rtReadGodebugMetric":        AttrNonSuspendingIndirect,
 	"runtime.darwinRawCall9":             AttrNonSuspendingIndirect,
+	"runtime.winSyscallCallN":            AttrNonSuspendingIndirect,
+	"runtime.winRawVoidCall2":            AttrNonSuspendingIndirect,
 	"crypto/x509/internal/macos.syscall": AttrNonSuspendingIndirect,
 	"runtime.getClosureCtx":              AttrNoPanic,
 	"runtime.setClosureCtx":              AttrNoPanic,

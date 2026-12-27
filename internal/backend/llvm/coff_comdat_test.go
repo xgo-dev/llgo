@@ -156,7 +156,7 @@ func TestWindowsCOFFComdatDeduplicatesODRGlobalsAndFuncs(t *testing.T) {
 		`@"rtti.type.string.abc" = linkonce_odr hidden constant [4 x i8] c"test", comdat, align 8`,
 		`@simple_odr = weak_odr constant i64 zeroinitializer, comdat, align 8`,
 		`define linkonce_odr hidden i64 @"rtti.eq.string.abc"() #0 section ".text$startup" comdat`,
-		`define weak_odr i64 @"generic.Inst[int]"() comdat personality ptr @__gxx_personality_v0`,
+		`define weak_odr i64 @"generic.Inst[int]"() #1 comdat personality ptr @__gxx_personality_v0`,
 	)
 	if strings.Contains(irA, `$"ext.decl.only" = comdat`) || strings.Contains(irA, `$"pkg.a.$use" = comdat`) {
 		t.Fatalf("non-ODR or extern-decl global unexpectedly emitted comdat:\n%s", irA)
@@ -230,5 +230,55 @@ define i32 @__gxx_personality_v0(...) { ret i32 0 }
 	cmd := exec.Command(lldLinkPath, "/nodefaultlib", "/noentry", "/dll", "/out:"+dllOut, objA, objB, stubObj)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("lld-link duplicate ODR COFF symbols failed: %v\n%s", err, string(out))
+	}
+}
+
+// TestWindowsNoUnwindEmitsUWTable verifies that defined AttrNoUnwind functions
+// on Windows targets retain both `nounwind` and `uwtable(sync)` so LLVM emits
+// Win64 .pdata/.xdata (.seh_proc) unwind metadata required by RtlVirtualUnwind.
+func TestWindowsNoUnwindEmitsUWTable(t *testing.T) {
+	spec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	cgu := lir.NewCGU("win.uwtable", 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.winNoUnwindHelper",
+		Sig:     lir.FuncSig{CallConv: lir.CCGo, Results: []lir.TypeID{i64T}},
+		Linkage: lir.LinkExternal,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrPreserveFP,
+	})
+	b := fn.AddBlock()
+	z := fn.AddValue(b, lir.OpConstInt, i64T, 0, "")
+	fn.SetBlock(b, lir.BlockRet, []ssa.ValueID{z}, nil)
+
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
+	if err != nil {
+		t.Fatalf("EmitIR(windows/amd64): %v", err)
+	}
+	if !strings.Contains(ir, "nounwind") || !strings.Contains(ir, "uwtable(sync)") {
+		t.Fatalf("windows/amd64 AttrNoUnwind function missing nounwind or uwtable(sync):\n%s", ir)
+	}
+
+	// Verify clang emits .seh_proc for the nounwind + uwtable(sync) function.
+	if clangPath, errC := exec.LookPath("clang"); errC == nil {
+		tmpDir := t.TempDir()
+		llPath := filepath.Join(tmpDir, "uw.ll")
+		asmPath := filepath.Join(tmpDir, "uw.s")
+		if err := os.WriteFile(llPath, []byte(ir), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(clangPath, "-x", "ir", "-O2", "-Wno-override-module", "--target=x86_64-pc-windows-msvc", "-S", llPath, "-o", asmPath).CombinedOutput(); err != nil {
+			t.Fatalf("clang -S windows/amd64 failed: %v\n%s", err, string(out))
+		}
+		asmBytes, err := os.ReadFile(asmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(asmBytes), ".seh_proc") {
+			t.Fatalf("windows/amd64 asm for nounwind+uwtable(sync) missing .seh_proc:\n%s", string(asmBytes))
+		}
 	}
 }

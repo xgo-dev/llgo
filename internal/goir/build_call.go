@@ -334,6 +334,10 @@ func (fl *funcLowerer) packVariadicSlice(sliceGoT, elemGoT gotypes.Type, elems [
 		ePtr := fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxV}, pos: pos, slotID: -1})
 		fl.emitStore(ePtr, ev, pos)
 	}
+	if fl.variadicElems == nil {
+		fl.variadicElems = make(map[int][]int)
+	}
+	fl.variadicElems[slVal] = elems
 	return slVal
 }
 
@@ -409,13 +413,32 @@ func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos t
 		return
 	}
 	for _, a := range args {
-		v := fl.vals[a]
-		if fl.b.pkg.Type(v.typeID).Kind() == TypeUintptr && v.op == OpConvert && len(v.args) == 1 {
-			src := fl.vals[v.args[0]]
-			if fl.b.pkg.Type(src.typeID).HasPointers() {
-				fl.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, src.id)
+		fl.emitUintptrKeepAliveVal(a, pos)
+		if elems := fl.variadicElems[a]; len(elems) > 0 {
+			for _, ev := range elems {
+				fl.emitUintptrKeepAliveVal(ev, pos)
 			}
 		}
+	}
+}
+
+func (fl *funcLowerer) emitUintptrKeepAliveVal(valID int, pos token.Pos) {
+	if valID <= 0 || valID >= len(fl.vals) {
+		return
+	}
+	v := fl.vals[valID]
+	if fl.b.pkg.Type(v.typeID).Kind() != TypeUintptr {
+		return
+	}
+	if v.op == OpConvert && len(v.args) == 1 {
+		src := fl.vals[v.args[0]]
+		if fl.b.pkg.Type(src.typeID).HasPointers() {
+			fl.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, src.id)
+		}
+		return
+	}
+	if (v.op == OpAdd || v.op == OpSub) && len(v.args) == 2 {
+		fl.emitUintptrKeepAliveVal(v.args[0], pos)
 	}
 }
 

@@ -110,7 +110,7 @@ func bindAndValidateDirectives(
 					}
 				}
 
-			case directive.KindGoUintptrEscapes:
+			case directive.KindGoUintptrEscapes, directive.KindGoUintptrKeepAlive:
 				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok {
 					if fn := idx.funcObjByDecl[fnDecl]; fn != nil {
 						ensureObj(fn).uintptrEscapes = true

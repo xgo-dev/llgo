@@ -214,3 +214,68 @@ func Call(x *int) uintptr {
 		t.Fatalf("cross-package //go:uintptrescapes call must emit OpKeepAlive, got %d:\n%s", got, appPkg.Func("example.com/app.Call").String())
 	}
 }
+
+func TestVariadicUintptrKeepAlive(t *testing.T) {
+	spec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	sysSrc := `package sys
+
+import "unsafe"
+
+//go:nosplit
+//go:uintptrkeepalive
+func SyscallN(trap uintptr, args ...uintptr) uintptr {
+	if len(args) > 0 {
+		return args[0]
+	}
+	return trap
+}
+
+func SamePkgCall(a *int, b *byte) uintptr {
+	return SyscallN(1, uintptr(unsafe.Pointer(a)), 42, uintptr(unsafe.Pointer(b)))
+}
+`
+	sysFile, err := parser.ParseFile(fset, "sys.go", sysSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysTpkg, err := (&types.Config{
+		Target:    spec,
+		GoVersion: "go1.26",
+		Scope:     directive.ScopeStdPatch,
+	}).Check(fset, "example.com/sys", []*ast.File{sysFile}, nil, nil)
+	if err != nil {
+		t.Fatalf("check sys failed: %v", err)
+	}
+	sysPkg := buildFromSource(t, "example.com/sys", sysSrc, spec, directive.ScopeStdPatch, nil, nil)
+	if !sysPkg.Func("example.com/sys.SyscallN").HasUintptrEscapes() {
+		t.Fatal("//go:uintptrkeepalive must set PolicyUintptrEscapes on SyscallN")
+	}
+	if got := countOp(sysPkg.Func("example.com/sys.SamePkgCall"), goir.OpKeepAlive); got != 2 {
+		t.Fatalf("same-package variadic //go:uintptrkeepalive call must emit 2 OpKeepAlive ops, got %d:\n%s",
+			got, sysPkg.Func("example.com/sys.SamePkgCall").String())
+	}
+
+	imp := types.ImporterFromExportData(map[string][]byte{
+		"example.com/sys": sysTpkg.ExportData(),
+	}, nil)
+	appSrc := `package app
+
+import (
+	"example.com/sys"
+	"unsafe"
+)
+
+func CrossPkgCall(a *int, b *byte, c *uint16) uintptr {
+	return sys.SyscallN(7, uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)), 0, uintptr(unsafe.Pointer(c)))
+}
+`
+	appPkg := buildFromSource(t, "example.com/app", appSrc, spec, directive.ScopeUser, imp, nil)
+	if got := countOp(appPkg.Func("example.com/app.CrossPkgCall"), goir.OpKeepAlive); got != 3 {
+		t.Fatalf("cross-package variadic //go:uintptrkeepalive call must emit 3 OpKeepAlive ops, got %d:\n%s",
+			got, appPkg.Func("example.com/app.CrossPkgCall").String())
+	}
+}

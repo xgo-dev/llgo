@@ -663,14 +663,14 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 
 	// 6. //go:nosplit rtStepGResume (with defer ehCatchGoexit) must have zero
 	// return results so Go SSA never heap-allocates an unrooted return cell.
-	stepRes := parseFunc("sched_loop.go", "rtStepGResume")
+	stepRes := parseFunc("sched_step.go", "rtStepGResume")
 	if stepRes.Type.Results != nil && len(stepRes.Type.Results.List) > 0 {
-		t.Fatalf("sched_loop.go:rtStepGResume must not declare return values alongside defer (causes unrooted gcAllocNoScan under //go:nosplit)")
+		t.Fatalf("sched_step.go:rtStepGResume must not declare return values alongside defer (causes unrooted gcAllocNoScan under //go:nosplit)")
 	}
 
 	// 7. rtMainWaitFlag must anchor done on mp.mainWaitRoot and gcScanOneM must scan it.
 	for _, tc := range []struct{ file, fn string }{
-		{"sched_loop.go", "rtMainWaitFlag"},
+		{"sched_main.go", "rtMainWaitFlag"},
 		{"gc_stw.go", "gcScanOneM"},
 	} {
 		fn := parseFunc(tc.file, tc.fn)
@@ -687,7 +687,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 	}
 
 	// 8. rtCommitParkedG must store gp.status = gWaiting before rtAtomicCas32(parkState).
-	commitG := parseFunc("sched_loop.go", "rtCommitParkedG")
+	commitG := parseFunc("sched_step.go", "rtCommitParkedG")
 	var waitingPos, casPos token.Pos
 	ast.Inspect(commitG.Body, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok {
@@ -700,7 +700,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		return true
 	})
 	if waitingPos == 0 || casPos == 0 || waitingPos > casPos {
-		t.Fatalf("sched_loop.go:rtCommitParkedG must set gp.status = gWaiting before rtAtomicCas32 to gParkWaiting")
+		t.Fatalf("sched_step.go:rtCommitParkedG must set gp.status = gWaiting before rtAtomicCas32 to gParkWaiting")
 	}
 
 	// 9. Mutex spin hooks must stay strictly in userspace (zero OS yield/sysconf
@@ -718,7 +718,7 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 		{"stdlib_hooks.go", "syncDoSpin"},
 		{"sync_sema.go", "rtSyncCanSpin"},
 		{"sync_sema.go", "rtSyncDoSpin"},
-		{"sched_coro.go", "rtNumCPU"},
+		{"sched_procs.go", "rtNumCPU"},
 	} {
 		fn := parseFunc(tc.file, tc.fn)
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
