@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -125,7 +124,7 @@ func unboxDeferOnlyClosures(pkg *goir.Package, facts *ipa.ProgramFacts, specFact
 			continue
 		}
 		sig := callee.Sig()
-		if !sig.Valid() || sig.CallConv() != directive.CallConvGo || sig.IsVariadic() {
+		if !sig.Valid() || sig.Kind() != goir.TypeFunc || sig.IsNativeFunc() || sig.IsVariadic() {
 			continue
 		}
 		candsByCreator[st.creatorIdx] = append(candsByCreator[st.creatorIdx], sym)
