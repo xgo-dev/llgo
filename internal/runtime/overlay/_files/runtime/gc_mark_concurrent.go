@@ -72,24 +72,6 @@ func gcHasPendingMarkWork() bool {
 		rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0
 }
 
-// gcConcResetAfterCOWFork clears concurrent mark state in a copy-on-write fork
-// child process (invoked from gcAfterCOWForkInChild).
-//
-//go:nosplit
-func gcConcResetAfterCOWFork() {
-	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
-	rtAtomicStoreSeq32(&gcConcMarkingFlag, 0)
-	rtAtomicStoreSeq32(&gcConcWorkersActive, 0)
-	rtAtomicStoreSeq32(&gcConcBgWorkers, 0)
-	rtAtomicStoreSeq32(&gcConcTargetWorkers, 0)
-	rtAtomicStoreSeq32(&gcConcTermWanted, 0)
-	rtAtomicStoreSeq32(&gcConcCycleForced, 0)
-	rtAtomicStore32(&gcWorkFullCnt, 0)
-	rtAtomicStore32(&gcMarkOverflowFlag, 0)
-	rtAtomicStore32(&gcWorkSlabLock.state, 0)
-	rtAtomicStore32(&gcWBSlabLock.state, 0)
-}
-
 // gcConcPrepareBeforeSTW1 pre-allocates initial workbuf and per-M write-barrier
 // slabs strictly outside STW so STW1 executes zero OS page allocations.
 //
@@ -516,9 +498,12 @@ func gcMutatorAssist(mp *mState) {
 			}
 		}
 		if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
-			gcConcTryMarkTerm(mp)
-			mp.gcAssistDebt = 0
-			return
+			if gcConcTryMarkTerm(mp) {
+				mp.gcAssistDebt = 0
+				return
+			}
+			osYield()
+			continue
 		}
 		if rtAtomicLoad32(&gcMemoryLimited) != 0 {
 			target := rtAtomicLoad64(&gcNextTarget)
@@ -537,6 +522,22 @@ func gcMutatorAssist(mp *mState) {
 }
 
 // --- STW2 Mark Termination & Concurrent Cycle Wait ---
+
+// gcConcWaitSTWWindow parks or yields mutators arriving while another M has
+// already claimed STW1 (gcConcSetup) or STW2 (gcConcMarkTerm), preventing
+// multi-goroutine allocation bursts from overshooting GOMEMLIMIT before STW.
+//
+//go:nosplit
+func gcConcWaitSTWWindow() {
+	for {
+		gcSTWCheck()
+		st := rtAtomicLoadSeq32(&gcConcState)
+		if st != gcConcSetup && st != gcConcMarkTerm {
+			return
+		}
+		osYield()
+	}
+}
 
 // gcConcTryMarkTerm attempts to claim exclusive STW2 mark termination once
 // concurrent grey queues have drained.

@@ -597,9 +597,9 @@ func gcCollectImpl(fromExplicit bool) {
 	// short STW2 + sweep) on multi-core hosted targets (GOMAXPROCS > 1).
 	self := rtCurrentM()
 	for {
-		if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+		if st := rtAtomicLoadSeq32(&gcConcState); st != gcConcIdle {
 			if !fromExplicit {
-				gcSTWCheck()
+				gcConcWaitSTWWindow()
 				return
 			}
 			seq := rtAtomicLoadSeq32(&gcConcCycleSeq)
@@ -613,7 +613,7 @@ func gcCollectImpl(fromExplicit bool) {
 		}
 		if !rtAtomicCas32(&gcConcState, gcConcIdle, gcConcSetup) {
 			if !fromExplicit {
-				gcSTWCheck()
+				gcConcWaitSTWWindow()
 				return
 			}
 			continue

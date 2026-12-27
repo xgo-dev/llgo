@@ -341,3 +341,21 @@ func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, la
 		*lastMarkNs = rtAtomicLoad64(&gcConcLastMarkNs)
 	}
 }
+
+// gcConcResetAfterCOWFork clears concurrent mark state in a copy-on-write fork
+// child process (invoked from gcAfterCOWForkInChild).
+//
+//go:nosplit
+func gcConcResetAfterCOWFork() {
+	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
+	rtAtomicStoreSeq32(&gcConcMarkingFlag, 0)
+	rtAtomicStoreSeq32(&gcConcWorkersActive, 0)
+	rtAtomicStoreSeq32(&gcConcBgWorkers, 0)
+	rtAtomicStoreSeq32(&gcConcTargetWorkers, 0)
+	rtAtomicStoreSeq32(&gcConcTermWanted, 0)
+	rtAtomicStoreSeq32(&gcConcCycleForced, 0)
+	rtAtomicStore32(&gcWorkFullCnt, 0)
+	rtAtomicStore32(&gcMarkOverflowFlag, 0)
+	rtAtomicStore32(&gcWorkSlabLock.state, 0)
+	rtAtomicStore32(&gcWBSlabLock.state, 0)
+}
