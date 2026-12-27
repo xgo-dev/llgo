@@ -34,6 +34,13 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 
 Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint()`. These join the codegen configuration, CGU content, and package slice digest in the L3 key. The backend fingerprint covers its wire format, emitter build and ABI revisions. Toolchain, target and output options remain explicit configuration inputs. Phase 1–3 cover LLVM code generation. The LIR interface also permits a later backend to emit compatible objects with distinct cache identities.
 
+### 2.1 Calling-Convention & `ptr swiftself %tls` Register Pinning *(Approved, Scheduled Post-Cleanup)*
+
+`internal/backend/llvm/cabi` ([plan.go](../../internal/backend/llvm/cabi/plan.go#L66), [plan.go](../../internal/backend/llvm/cabi/plan.go#L236-L237)) already plumbs `lir.ParamSwiftSelf` directly to LLVM's `swiftself` parameter attribute:
+- **64-Bit Native Register Mapping**: Passing `&gTLS` as `ptr swiftself nonnull dereferenceable(64) %tls` binds directly to **ARM64 `x20`** and **AMD64 `r13`** — C-ABI callee-saved registers across Linux, macOS, and Windows — requiring zero C-call save/restore and zero private OS register offsets (full two-tier design in [03-concurrency-coro-scheduler.md](./03-concurrency-coro-scheduler.md)).
+- **Clean Fallback on Wasm & 32-Bit Targets**: On WebAssembly and 32-bit architectures without a dedicated callee-saved `swiftself` register, LLVM degrades `swiftself` cleanly to a standard pointer argument without target-specific ABI hacks.
+- **Legacy Retirement**: Once unified `ptr swiftself %tls` lands, Darwin-specific cold-TLS workarounds (`#3508`'s `preserve_mostcc` `__llgo.tls.cold.<sym>` helper) are retired so all targets maintain one consistent LLVM IR lowering path.
+
 ## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
 
 - Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) via pure-Go `github.com/xgo-dev/p9ir` (zero LLVM C++/CGo bindings, full `amd64`/`386`/`arm64`/`arm`/`wasm` ISA coverage including hardware crypto/SIMD/SVE/AVX-512/x87/LL-SC intrinsics) into per-file portable LLVM IR text (`.ll`), compiled directly by Stage 7 `backend.IRCompiler` (`internal/backend/llvm.Backend.CompileIR`).

@@ -184,3 +184,19 @@ All three concurrency modes share one Go-first `G/M/P` scheduler implementing th
 3. **Verifiable Performance & Cost Gates**:
    - Portable `Benchmark*` scheduler cost suite runnable identically under `go test -bench -benchmem` and `llgo test -bench -benchmem` covering spawn/join (`ns/g` & `allocs/g`), 10k parked goroutines (`B/g`), ping-pong (`ns/hop`), 64/256-way fanout wake latency, idle-core compute preemption overhead, and `chan`/`select`/`mutex`/`sync.Pool`/timer/`netpoll` hot paths;
    - Compile-time `sizeof(g)` budget gate paired with the two-layer exact efficiency counting gates (§4.7).
+
+### 4.9 Fast `g`/`m`/`p`/`tls` Access Architecture *(Approved, Scheduled Post-Cleanup)*
+- **Motivation & Stock-Go Comparison**: Stock Go (`ABIInternal`) pins `g` in a dedicated register (`x28` on ARM64, `R14` on AMD64) for 0-instruction `g` access and 1-load `m`/`p` lookup. LLGo currently resolves `@runtime.gTLS` via OS TLS (`tlsPtr()` / `rtCurTLS()`), paying 9–11 indirect Darwin `_tlv_get_addr` calls per channel hop alongside lazy `if t.m == nil` and `rtSingleMainM` checks.
+- **2-Tier Pure-LLVM-IR Design *(scheduled strictly after current runtime cleanup)***:
+  - **Tier 1 (Zero-ABI-Change Runtime Cleanup)**:
+    - Thread explicit `tls`/`mp`/`gp` parameters through hot internal runtime call chains (`rtStepG`, `chansend`, `goready`, `pRunqPut`, `rtAllocG`, `gcAllocObject`) so internal helpers stop re-fetching TLS;
+    - Consolidate [tlsState](../../internal/runtime/overlay/_files/runtime/sched.go#L125-L131) into a single 64-byte cache line (`gcFrame`, `suspFrame`, `m`, `curG`, `p`/`mcache`, `closureCtx`, per-`M` `preemptFlag`);
+    - Remove the lazy `if t.m == nil` initialization check from hot `tlsPtr()`, initializing thread TLS eagerly at thread and callback entry.
+  - **Tier 2 (LLVM `ptr swiftself %tls` — ARM64 `x20` / AMD64 `r13`)**:
+    - Pass `&gTLS` as an LLVM `ptr swiftself nonnull dereferenceable(64)` parameter mapped to a C-ABI callee-saved register (`x20` on ARM64, `r13` on AMD64; see [06-backend-llvm-targets-debug.md](./06-backend-llvm-targets-debug.md)), delivering **0 instructions** for `tls`, **1 load** for `gcFrame`/`suspFrame`/`m`/`curG`/`p`/`mcache`/per-`M` `preemptFlag`, **zero** reliance on Apple private `tpidrro_el0` offsets, and **zero** save/restore across foreign C calls;
+    - **Two-Step Rollout**: **Step 2A** enables `ptr swiftself %tls` on non-address-taken direct Go and runtime functions; **Step 2B** unifies the Go calling ABI with OS-TLS reload strictly at C-to-Go entry boundaries (`main`, `rtWorkerEntry`, `cgocallbackEnter`).
+- **Legacy Retirement & Consistency Mandate**: Once `ptr swiftself %tls` lands, retire every superseded path so a single unified implementation remains with zero parallel legacy code:
+  - Retire `#3508`'s Darwin cold-TLS `preserve_mostcc` helper (`__llgo.tls.cold.<sym>`);
+  - Retire lazy `if t.m == nil` checks in `tlsPtr()`;
+  - Retire redundant `rtSingleMainM` TLS dispatch branches in `rtCurTLS()` / `rtCurrentM()`;
+  - Retire global `rtPreemptFlag` cross-core polling in favor of the per-`M` `preemptFlag` inside the 64-byte `tlsState` cache line.
