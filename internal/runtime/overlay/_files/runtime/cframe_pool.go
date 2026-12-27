@@ -56,9 +56,9 @@ func coroPoolStats(outAllocs, outFrees, outReuses, outSlabs *uint64) {
 	cframeLock.lock()
 	var mAllocs, mFrees, mReuses uint64
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		mAllocs += mp.cframeAllocs
-		mFrees += mp.cframeFrees
-		mReuses += mp.cframeReuses
+		mAllocs += rtAtomicLoadRelaxed64(&mp.cframeAllocs)
+		mFrees += rtAtomicLoadRelaxed64(&mp.cframeFrees)
+		mReuses += rtAtomicLoadRelaxed64(&mp.cframeReuses)
 	}
 	if outAllocs != nil {
 		*outAllocs = cframeAllocCnt + mAllocs
