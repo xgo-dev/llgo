@@ -631,11 +631,17 @@ static uint32_t s_rec_ring_i;
 /* Bookkeeping only (the parked blocks stay in SRAM), so the table lives in
  * PSRAM: 16 size buckets filled up after connect and every later size (the
  * 242-byte TX ebs) then fell back to leaking in the bump pool. */
+#if defined(__riscv)
+#define OSAL_REC_BUCKETS_SECTION __attribute__((section(".psram_bss.recbuckets")))
+#else
+/* Host builds (coverage harness) have no .psram_bss window. */
+#define OSAL_REC_BUCKETS_SECTION
+#endif
 static struct {
     uint32_t size;
     uint32_t blocks[OSAL_REC_BUCKET_CAP];
     int top;
-} s_rec_buckets[OSAL_REC_BUCKET_N] __attribute__((section(".psram_bss.recbuckets")));
+} s_rec_buckets[OSAL_REC_BUCKET_N] OSAL_REC_BUCKETS_SECTION;
 
 static void osal_rec_note(uint32_t ptr, uint32_t size) {
     uint32_t i = s_rec_ring_i++ % OSAL_REC_RING_N;

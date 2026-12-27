@@ -42,10 +42,12 @@ var bluedroidBlobArchives = []string{
 	"libidf_soc.a",
 }
 
-// commonExternalSymbols are the newlib, ROM and IDF symbols both the BT and
-// WiFi links consume without defining them.
+// commonExternalSymbols are the newlib, ROM, IDF and linker symbols both the BT
+// and WiFi links consume without defining them.
 var commonExternalSymbols = map[string]bool{
 	"__getreent":                true,
+	"__osal_arena_end":          true, // linker-defined SRAM arena window
+	"__osal_arena_start":        true, // linker-defined SRAM arena window
 	"__real_phy_change_channel": true,
 	"__sinit":                   true,
 	"_fstat_r":                  true,
@@ -80,7 +82,7 @@ var (
 	blockCmtRE = regexp.MustCompile(`(?s)/\*.*?\*/`)
 	lineCmtRE  = regexp.MustCompile(`//[^\n]*`)
 	funcDefRE  = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_\s\*]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{`)
-	globalRE   = regexp.MustCompile(`^\s*(?:const\s+|volatile\s+|unsigned\s+|signed\s+|static\s+|struct\s+[A-Za-z_]\w*\s+)*[A-Za-z_]\w*\s*\**\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])*\s*(?:=|;)`)
+	globalRE   = regexp.MustCompile(`^\s*(?:const\s+|volatile\s+|unsigned\s+|signed\s+|static\s+|struct\s+[A-Za-z_]\w*\s+)*[A-Za-z_]\w*\s*\**\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])*\s*(?:[A-Za-z_]\w*\s*)?(?:=|;)`)
 	externRE   = regexp.MustCompile(`(?m)^\s*extern\s+.*?\b([A-Za-z_]\w*)\s*(?:\(|\[|;)`)
 	romSymRE   = regexp.MustCompile(`(?m)(?:PROVIDE\s*\(\s*)?([A-Za-z_]\w*)\s*=\s*0x[0-9a-fA-F]+`)
 	linknameRE = regexp.MustCompile(`//go:linkname\s+(\w+)\s+C\.(\w+)`)
