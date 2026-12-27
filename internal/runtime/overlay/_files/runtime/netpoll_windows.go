@@ -13,6 +13,7 @@ const (
 	winDwordMax           = uint32(0xFFFFFFFF)
 	winNetpollKeyBreak    = uintptr(1)
 	winNetpollKeyReadyTag = uintptr(2)
+	winNetpollKeySignal   = uintptr(3)
 	winNetpollKeyTagMask  = uintptr(3)
 
 	winPollStaticCap     = 4096
@@ -61,6 +62,7 @@ var (
 	winIOCP           uint64
 	winNetpollWakeSig uint32
 	winPollEntries    [64]winOverlappedEntry
+	rtWinSigWaitG     unsafe.Pointer
 
 	winPollStateLock rtMutex
 	winPollStatic    [winPollStaticCap]winPollSlot
@@ -486,11 +488,16 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	}
 	evCount := 0
 	gotBreak := false
+	gotSignal := false
 	for i := 0; i < n; i++ {
 		e := &winPollEntries[i]
 		if e.key == winNetpollKeyBreak {
 			rtAtomicStoreSeq32(&winNetpollWakeSig, 0)
 			gotBreak = true
+			continue
+		}
+		if e.key == winNetpollKeySignal {
+			gotSignal = true
 			continue
 		}
 		if (e.key & winNetpollKeyTagMask) != winNetpollKeyReadyTag {
@@ -516,7 +523,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	if gotBreak && nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
 		netpollBreak()
 	}
-	var readyGs [128]*g
+	var readyGs [129]*g
 	nReady := 0
 	var delta int32
 	for i := 0; i < evCount; i++ {
@@ -531,6 +538,13 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			nReady++
 		}
 		delta += d
+	}
+	if gotSignal {
+		if sg := (*g)(rtAtomicXchgPtr(&rtWinSigWaitG, nil)); sg != nil && nReady < len(readyGs) {
+			readyGs[nReady] = sg
+			nReady++
+			delta--
+		}
 	}
 	if nReady == 0 {
 		if hadP {

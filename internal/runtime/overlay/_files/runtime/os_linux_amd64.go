@@ -29,3 +29,10 @@ type linuxEpollEvent struct {
 	events uint32
 	data   [8]byte
 }
+
+// vdsoGettimeofdaySym is read by GOROOT syscall/asm_linux_amd64.s
+// (syscall.gettimeofday). Leaving it zero takes the direct SYS_gettimeofday
+// kernel syscall fallback without requiring vDSO ELF symbol resolution.
+//
+//go:linkname vdsoGettimeofdaySym runtime.vdsoGettimeofdaySym
+var vdsoGettimeofdaySym uintptr

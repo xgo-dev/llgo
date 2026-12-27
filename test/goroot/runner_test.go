@@ -409,8 +409,13 @@ func TestGoRootRunCases(t *testing.T) {
 }
 
 func targetLayoutSkip(targetPlatform string, tc testCase) string {
-	if targetPlatform == "darwin/amd64" && tc.Directive == "run" && tc.RelPath == "nilptr.go" {
-		return "nilptr.go requires dummy below 256 MiB, but LLD's 64-bit Mach-O image starts at 4 GiB; TestNilArrayPointerSlicesPanic and TestNilGlobalPointerLoadsPanic cover the nil semantics without that layout precondition"
+	if tc.Directive == "run" && tc.RelPath == "nilptr.go" {
+		switch targetPlatform {
+		case "darwin/amd64":
+			return "nilptr.go requires dummy below 256 MiB, but LLD's 64-bit Mach-O image starts at 4 GiB; TestNilArrayPointerSlicesPanic and TestNilGlobalPointerLoadsPanic cover the nil semantics without that layout precondition"
+		case "linux/amd64":
+			return "nilptr.go requires dummy below 256 MiB, but default Linux/amd64 PIE executables load above 256 MiB under ASLR; TestNilArrayPointerSlicesPanic and TestNilGlobalPointerLoadsPanic cover the nil semantics without that layout precondition"
+		}
 	}
 	return ""
 }

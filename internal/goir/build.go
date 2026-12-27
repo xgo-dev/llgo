@@ -690,8 +690,9 @@ func (b *pkgBuilder) funcSym(fn *gotypes.Func) string {
 				b.funcSyms[fn] = s
 				return s
 			case ls.TargetSym != "":
-				b.funcSyms[fn] = ls.TargetSym
-				return ls.TargetSym
+				s := canonicalLinkTargetForFunc(ls.Origin, ls.TargetSym, fn)
+				b.funcSyms[fn] = s
+				return s
 			}
 		}
 	}

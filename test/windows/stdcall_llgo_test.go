@@ -78,16 +78,29 @@ func TestStdcallValuesAsGoFuncs(t *testing.T) {
 	token := new(byte)
 	var context unsafe.Pointer
 	native := initOnceCallback(recordInitOnce)
-	if got := callGoInitOnceCallback(native, &once, unsafe.Pointer(token), &context); got != 1 {
-		t.Fatalf("adapted callback returned %d, want 1", got)
+	if got := native(&once, unsafe.Pointer(token), &context); got != 1 {
+		t.Fatalf("direct stdcall callback returned %d, want 1", got)
 	}
 	if initOnceCallbackCalls != 1 || context != unsafe.Pointer(token) {
+		t.Fatalf("direct stdcall callback calls = %d, context = %p", initOnceCallbackCalls, context)
+	}
+
+	// Calling a //llgo:stdcall function type via a Go function value uses an
+	// explicit closure adapter (direct conversion to a Go func type is rejected
+	// by LLGO0202).
+	context = nil
+	adapted := func(o *initOnce, p unsafe.Pointer, c *unsafe.Pointer) int32 {
+		return native(o, p, c)
+	}
+	if got := callGoInitOnceCallback(adapted, &once, unsafe.Pointer(token), &context); got != 1 {
+		t.Fatalf("adapted callback returned %d, want 1", got)
+	}
+	if initOnceCallbackCalls != 2 || context != unsafe.Pointer(token) {
 		t.Fatalf("adapted callback calls = %d, context = %p", initOnceCallbackCalls, context)
 	}
 
 	var nilNative initOnceCallback
-	var nilGo func(*initOnce, unsafe.Pointer, *unsafe.Pointer) int32 = nilNative
-	if nilGo != nil {
-		t.Fatal("nil stdcall function became a non-nil Go function")
+	if nilNative != nil {
+		t.Fatal("zero-value stdcall function is unexpectedly non-nil")
 	}
 }
