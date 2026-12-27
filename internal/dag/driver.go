@@ -506,15 +506,12 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	hasCInterop := false
-	if effectiveCRT == linker.CRTNone {
-		hasCInterop = detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
-		if hasCInterop {
-			return nil, metrics, fmt.Errorf(
-				"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
-				cfg.Mode,
-			)
-		}
+	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
+	if effectiveCRT == linker.CRTNone && hasCInterop {
+		return nil, metrics, fmt.Errorf(
+			"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+			cfg.Mode,
+		)
 	}
 	noDefaultLibs := prepared.spec.IsBareMetal() && effectiveCRT == linker.CRTNone
 	emitMain, err := linker.ShouldEmitMain(crtProbeCfg)

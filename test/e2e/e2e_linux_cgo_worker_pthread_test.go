@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,7 +75,7 @@ func TestE2E_LinuxCGoWorkerPthreadTCB(t *testing.T) {
 		writeTestFile(t, modDir, "main.go", `package main
 
 /*
-#cgo LDFLAGS: -lpthread
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -122,6 +123,20 @@ static int64_t c_gettid(void) {
 	return (int64_t)syscall(SYS_gettid);
 }
 
+static int64_t c_worker_stack_size(void) {
+	pthread_attr_t attr;
+	if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+		return -1;
+	}
+	size_t sz = 0;
+	int rc = pthread_attr_getstacksize(&attr, &sz);
+	pthread_attr_destroy(&attr);
+	if (rc != 0) {
+		return -2;
+	}
+	return (int64_t)sz;
+}
+
 static int64_t c_probe_pthread_tls_errno(int64_t seed) {
 	pthread_t self = pthread_self();
 	if (self == 0) {
@@ -163,10 +178,12 @@ func main() {
 	mainTID0 := int64(C.c_gettid())
 
 	// 1. Deterministically prove an unpinned goroutine runs on a worker M
-	// (tid != mainTID0) by holding M0 inside a blocking C wait until the
-	// worker goroutine completes its glibc pthread/TLS/errno probe.
+	// (tid != mainTID0) with a >= 2 MiB stack by holding M0 inside a blocking
+	// C wait until the worker goroutine completes its glibc pthread/TLS/errno probe.
 	var detWorkerTID atomic.Int64
+	var detWorkerStack atomic.Int64
 	go func() {
+		detWorkerStack.Store(int64(C.c_worker_stack_size()))
 		tid := int64(C.c_probe_pthread_tls_errno(777))
 		if tid <= 0 {
 			panic("deterministic worker pthread/TLS/errno probe failed")
@@ -177,6 +194,9 @@ func main() {
 	C.c_wait_worker_done()
 	if detWorkerTID.Load() == mainTID0 {
 		panic("expected unpinned goroutine to run on a worker M while M0 blocked in C")
+	}
+	if detWorkerStack.Load() < 2<<20 {
+		panic("expected worker M stack size >= 2 MiB")
 	}
 
 	// 2. Concurrent stress burst across multiple unpinned goroutines.
@@ -266,7 +286,6 @@ func main() {
 		writeTestFile(t, modDir, "main.go", `package main
 
 /*
-#cgo LDFLAGS: -lpthread
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -429,18 +448,22 @@ func main() {
 			Coro:    "stackless",
 			LDFlags: []string{"-static"},
 		})
-		if nmPath, err := exec.LookPath("nm"); err == nil {
-			out, err := exec.Command(nmPath, binPath).CombinedOutput()
-			if err == nil {
-				for _, line := range strings.Split(string(out), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 2 && fields[len(fields)-1] == "pthread_create" {
-						symType := fields[len(fields)-2]
-						if symType != "w" {
-							t.Fatalf("static pure-Go binary unexpectedly linked strong pthread_create (%q)", line)
-						}
-					}
-				}
+		ef, err := elf.Open(binPath)
+		if err != nil {
+			t.Fatalf("elf.Open(%s): %v", binPath, err)
+		}
+		defer ef.Close()
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
+		}
+		for _, s := range syms {
+			if s.Name != "pthread_create" {
+				continue
+			}
+			if s.Section != elf.SHN_UNDEF || elf.ST_BIND(s.Info) != elf.STB_WEAK {
+				t.Fatalf("static pure-Go binary unexpectedly linked strong pthread_create (section=%v bind=%v)",
+					s.Section, elf.ST_BIND(s.Info))
 			}
 		}
 		for i := 0; i < 5; i++ {
@@ -451,18 +474,21 @@ func main() {
 		}
 	})
 
-	t.Run("static_cgo_weak_pthread_with_nil_attr_guard", func(t *testing.T) {
+	t.Run("static_cgo_pulls_full_pthread_stack_and_tcb", func(t *testing.T) {
 		t.Parallel()
 		if !hasStaticLibc(t) {
 			t.Skip("static libc.a not available on host")
 		}
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/linuxstaticcgo\n\ngo 1.24\n")
-		// Exercises static linking where user C code pulls pthread_create out of
-		// libc.a while optional pthread_attr_* / pthread_detach may remain nil.
+		// Exercises static linking with CGo (note: C code does NOT call
+		// pthread_attr_setstacksize or pthread_detach directly; the linker's
+		// -Wl,-u,pthread_* flags for static HasCInterop must pull all 6 symbols
+		// from libc.a so worker Ms get a full TCB and >= 2 MiB stack).
 		writeTestFile(t, modDir, "main.go", `package main
 
 /*
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -474,6 +500,15 @@ static int64_t g_static_worker_tid = 0;
 static void *static_child(void *arg) { return arg; }
 
 static int64_t c_static_tid(void) { return (int64_t)syscall(SYS_gettid); }
+
+static int64_t c_static_worker_stack_size(void) {
+	pthread_attr_t attr;
+	if (pthread_getattr_np(pthread_self(), &attr) != 0) return -1;
+	size_t sz = 0;
+	int rc = pthread_attr_getstacksize(&attr, &sz);
+	pthread_attr_destroy(&attr);
+	return rc == 0 ? (int64_t)sz : -2;
+}
 
 static void c_publish_static_tid(int64_t tid) {
 	__atomic_store_n(&g_static_worker_tid, tid, __ATOMIC_RELEASE);
@@ -503,6 +538,7 @@ import "C"
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 func main() {
@@ -510,8 +546,10 @@ func main() {
 	mainTID := int64(C.c_static_tid())
 
 	// Hold M0 inside C.c_wait_static_tid so the spawned goroutine MUST execute
-	// on a worker M and verify glibc pthread_create/join/self/errno there.
+	// on a worker M and verify glibc pthread_create/join/self/errno and >= 2 MiB stack.
+	var workerStack atomic.Int64
 	go func() {
+		workerStack.Store(int64(C.c_static_worker_stack_size()))
 		tid := int64(C.c_static_probe(555))
 		if tid <= 0 {
 			panic("deterministic static CGo pthread probe failed")
@@ -520,6 +558,9 @@ func main() {
 	}()
 	if int64(C.c_wait_static_tid()) == mainTID {
 		panic("expected static CGo worker on distinct TID while M0 blocked in C")
+	}
+	if workerStack.Load() < 2<<20 {
+		panic("expected static CGo worker M stack size >= 2 MiB")
 	}
 
 	var wg sync.WaitGroup
@@ -551,6 +592,29 @@ func main() {
 			Coro:    "stackless",
 			LDFlags: []string{"-static"},
 		})
+		ef, err := elf.Open(binPath)
+		if err != nil {
+			t.Fatalf("elf.Open(%s): %v", binPath, err)
+		}
+		defer ef.Close()
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
+		}
+		resolved := make(map[string]bool, 6)
+		for _, s := range syms {
+			if s.Section != elf.SHN_UNDEF {
+				resolved[s.Name] = true
+			}
+		}
+		for _, sym := range []string{
+			"pthread_create", "pthread_detach", "pthread_attr_init",
+			"pthread_attr_setstacksize", "pthread_attr_setdetachstate", "pthread_attr_destroy",
+		} {
+			if !resolved[sym] {
+				t.Fatalf("static CGo binary missing defined ELF symbol %q", sym)
+			}
+		}
 		for i := 0; i < 5; i++ {
 			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
 			if !strings.Contains(got, "LINUX_STATIC_CGO_PTHREAD_OK") {
