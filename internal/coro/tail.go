@@ -159,8 +159,17 @@ func isPureTailSuspendSite(pkg *goir.Package, fn goir.Func, s *siteInfo, facts *
 	if len(s.resultTypes) != nRes {
 		return false
 	}
+	// Reject large-aggregate / sret return signatures (> 64B): Stage 6 lowers
+	// sret BlockRet via OpMemmove/OpStore into the caller's sretParam (which
+	// may be a GC-scanned ShadowFrame stack range), so a tail-passthrough
+	// wrapper must not fall through to BlockRet when the callee suspended with
+	// OpUndef results.
+	if retSize, _ := goir.MultiResultLayout(sig); retSize > CoroCursorMaxRetBytes {
+		return false
+	}
 	for ri := range nRes {
-		if !sig.Result(ri).Identical(pkg.Type(s.resultTypes[ri])) {
+		rt := sig.Result(ri)
+		if isLargeAggregateSlot(rt) || !rt.Identical(pkg.Type(s.resultTypes[ri])) {
 			return false
 		}
 	}

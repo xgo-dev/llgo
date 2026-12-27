@@ -385,12 +385,29 @@ func TestTailSuspendPassthroughAndUnsafeAllocaPromo(t *testing.T) {
 		pkg.AddFunc(fb)
 	}
 
+	// 4. Negative control: large-aggregate / sret return (> 64B) MUST NOT use
+	//    tail passthrough (avoids falling through to sret OpMemmove/OpStore on
+	//    OpUndef suspend returns).
+	arr16 := pkg.AddArrayType(i64, 16) // 128B > CoroCursorMaxRetBytes (64B)
+	bigSig := pkg.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{arr16}, directive.CallConvGo, false)
+	pkg.NewFunc("demo.BigCallee", bigSig)
+	symBigCallee := pkg.AddSymbol("demo.BigCallee")
+	{
+		fb := pkg.NewFuncBuilder("demo.TailLargeSRet", bigSig)
+		b0 := fb.NewBlock()
+		res, _ := b0.AddCall(fb.InitMem(), symBigCallee, []goir.TypeID{arr16}, fb.Param(0))
+		b0.Set(goir.Ret(res[0].ID()))
+		pkg.AddFunc(fb)
+	}
+
 	facts := makeFacts("demo",
 		goir.FuncSummary{Sym: "demo.SuspCallee", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.BigCallee", LocalSuspend: true},
 		goir.FuncSummary{Sym: "demo.Clean"},
 		goir.FuncSummary{Sym: "demo.TailLocalAddr", DirectCalls: []string{"demo.SuspCallee"}},
 		goir.FuncSummary{Sym: "demo.EarlyTailAndMid", DirectCalls: []string{"demo.SuspCallee"}},
 		goir.FuncSummary{Sym: "demo.TailWithDefer", DirectCalls: []string{"demo.SuspCallee", "demo.Clean"}},
+		goir.FuncSummary{Sym: "demo.TailLargeSRet", DirectCalls: []string{"demo.BigCallee"}},
 	)
 	layouts := make(map[string]*coro.FrameLayout)
 	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
@@ -414,6 +431,9 @@ func TestTailSuspendPassthroughAndUnsafeAllocaPromo(t *testing.T) {
 	}
 	if !out.Func("demo.TailWithDefer$resume").Valid() {
 		t.Fatal("TailWithDefer must retain $resume when defer is present")
+	}
+	if !out.Func("demo.TailLargeSRet$resume").Valid() {
+		t.Fatal("TailLargeSRet must retain $resume for >64B sret return signature")
 	}
 }
 
