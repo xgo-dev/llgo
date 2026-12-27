@@ -64,6 +64,60 @@ func isBytesToString(v goir.Value) bool {
 	return rt.Valid() && rt.Kind() == goir.TypeString
 }
 
+func applyStaticDeferPushEscape(
+	pkg *goir.Package,
+	fn goir.Func,
+	v goir.Value,
+	facts *ipa.ProgramFacts,
+	specFacts map[string]ipa.FuncFacts,
+	escapes, mutated []bool,
+) bool {
+	sym := v.SymName()
+	argOffset := 0
+	if sym == "" {
+		if v.NumArgs() < 1 {
+			return false
+		}
+		cSym, _, ok := resolveStaticFuncVal(fn, v.ArgID(0))
+		if !ok {
+			return false
+		}
+		sym = cSym
+		argOffset = 1
+	} else if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() == goir.TypeFunc {
+		if callee := pkg.Func(sym); callee.Valid() && callee.Sig().NumParams() == v.NumArgs()-1 {
+			argOffset = 1
+		}
+	}
+	callee := pkg.Func(sym)
+	if callee.Valid() {
+		if callee.HasUintptrEscapes() {
+			return false
+		}
+		if callee.Sig().NumParams() != v.NumArgs()-argOffset {
+			return false
+		}
+	}
+	es := lookupFuncFacts(pkg, facts, specFacts, sym).Escape()
+	if !es.Known() {
+		return false
+	}
+	if argOffset == 1 {
+		mutated[v.ArgID(0)] = true
+	}
+	for ai := argOffset; ai < v.NumArgs(); ai++ {
+		paramIdx := ai - argOffset
+		arg := v.ArgID(ai)
+		if es.ParamEscapes(paramIdx) {
+			escapes[arg] = true
+		}
+		if !es.ParamReadOnly(paramIdx) {
+			mutated[arg] = true
+		}
+	}
+	return true
+}
+
 // applyCallEscapeSummary applies an IPA EscapeSummary against a call site's
 // arguments and OpSelectN return-slot projections, honoring exact per-slot
 // aliasing when available and falling back conservatively when coarse.

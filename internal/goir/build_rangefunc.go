@@ -19,6 +19,13 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	}
 	intTID := fl.b.types.basic(TypeInt)
 	boolTID := fl.b.types.basic(TypeBool)
+	strTID := fl.b.types.basic(TypeString)
+	const (
+		rangeFuncStateReady     int64 = 0
+		rangeFuncStateDone      int64 = 1
+		rangeFuncStatePanic     int64 = 2
+		rangeFuncStateExhausted int64 = 3
+	)
 	yieldParamGoT := fl.substType(iterSig.Params().At(0).Type())
 	yieldSig, ok := gotypes.Unalias(yieldParamGoT).Underlying().(*gotypes.Signature)
 	if !ok {
@@ -158,6 +165,14 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		}
 		addCap(fl.varPtr[fv])
 	}
+	// Always capture a per-loop state word so calling yield after early exit,
+	// loop body panic, or whole-loop exit panics with Go's exact runtime errors.
+	stateSlot := fl.emitAllocInCurBlock(intTID, gotypes.Typ[gotypes.Int])
+	fl.promoteSlotToHeap(stateSlot.id)
+	fl.emitStore(stateSlot.ptrVal, fl.emitConstInt(intTID, rangeFuncStateReady), s.Pos())
+	stateSlotPtr := stateSlot.ptrVal
+	stateCapIdx := addCap(stateSlotPtr)
+
 	var exitSlotPtr int
 	exitCapIdx := -1
 	if needExit {
@@ -204,6 +219,7 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	for i := range yParams {
 		yParams[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: ySigT.ParamID(i), auxInt: int64(i), slotID: -1})
 	}
+	var subStatePtr int
 	var subExitPtr int
 	var subRetPtrs []int
 	if len(capArgs) > 0 {
@@ -217,6 +233,7 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		for i, fv := range freeVars {
 			sub.varPtr[fv] = loadCap(i)
 		}
+		subStatePtr = loadCap(stateCapIdx)
 		if exitCapIdx >= 0 {
 			subExitPtr = loadCap(exitCapIdx)
 		}
@@ -230,6 +247,31 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 			sub.deferChainHead = loadCap(deferChainCapIdx)
 		}
 	}
+
+	runBlk := sub.newBlock()
+	panicDoneBlk := sub.newBlock()
+	panicBodyBlk := sub.newBlock()
+	panicExhaustedBlk := sub.newBlock()
+	curState := sub.emitLoad(intTID, subStatePtr, s.Pos())
+	sub.termSwitch(
+		curState,
+		panicExhaustedBlk,
+		[]int64{rangeFuncStateReady, rangeFuncStateDone, rangeFuncStatePanic},
+		[]int{runBlk, panicDoneBlk, panicBodyBlk},
+	)
+
+	emitSubRangePanic := func(blk int, msg string) {
+		sub.curBlk = blk
+		msgVal := sub.emit(irVal{op: OpConstString, typeID: strTID, auxSym: fl.b.internSym(msg), pos: s.Pos(), slotID: -1})
+		sub.emitDirectCall("runtime.rtRuntimeErrorPanic", nil, []int{msgVal}, s.Pos())
+		sub.termUnreachable()
+	}
+	emitSubRangePanic(panicDoneBlk, "range function continued iteration after function for loop body returned false")
+	emitSubRangePanic(panicBodyBlk, "range function continued iteration after loop body panic")
+	emitSubRangePanic(panicExhaustedBlk, "range function continued iteration after whole loop exit")
+
+	sub.curBlk = runBlk
+	sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStatePanic), s.Pos())
 
 	isDefine := s.Tok == token.DEFINE
 	var kt, vt lhsTarget
@@ -286,15 +328,19 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		sub.hasDefer = false
 		sub.deferRetBlk = -1
 		sub.curBlk = retTrampBlk
+		sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStateDone), s.Pos())
 		sub.emitStore(subExitPtr, sub.emitConstInt(intTID, 1), s.Pos())
 		sub.termRet(sub.emitConstBool(false))
 	}
 	sub.curBlk = contBlk
+	sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStateReady), s.Pos())
 	sub.termRet(sub.emitConstBool(true))
 	sub.curBlk = breakBlk
+	sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStateDone), s.Pos())
 	sub.termRet(sub.emitConstBool(false))
 	for _, oe := range outerExits {
 		sub.curBlk = oe.subBlk
+		sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStateDone), s.Pos())
 		sub.emitStore(subExitPtr, sub.emitConstInt(intTID, oe.code), s.Pos())
 		sub.termRet(sub.emitConstBool(false))
 	}
@@ -319,6 +365,34 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	} else {
 		fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, nil, s.Pos(), iterVal, yieldVal)
 	}
+
+	// If the iterator recovered a loop body panic and returned without re-panicking,
+	// panic with Go's missing-panic runtime error; otherwise mark the loop exhausted.
+	afterIterState := fl.emitLoad(intTID, stateSlotPtr, s.Pos())
+	missingPanic := fl.emit(irVal{
+		op:     OpCmpEQ,
+		typeID: boolTID,
+		args:   []int{afterIterState, fl.emitConstInt(intTID, rangeFuncStatePanic)},
+		pos:    s.Pos(),
+		slotID: -1,
+	})
+	missingPanicBlk := fl.newBlock()
+	afterIterBlk := fl.newBlock()
+	fl.termIf(missingPanic, missingPanicBlk, afterIterBlk)
+
+	fl.curBlk = missingPanicBlk
+	mpMsg := fl.emit(irVal{
+		op:     OpConstString,
+		typeID: strTID,
+		auxSym: fl.b.internSym("range function recovered a loop body panic and did not resume panicking"),
+		pos:    s.Pos(),
+		slotID: -1,
+	})
+	fl.emitDirectCall("runtime.rtRuntimeErrorPanic", nil, []int{mpMsg}, s.Pos())
+	fl.termUnreachable()
+
+	fl.curBlk = afterIterBlk
+	fl.emitStore(stateSlotPtr, fl.emitConstInt(intTID, rangeFuncStateExhausted), s.Pos())
 
 	if !needExit {
 		return

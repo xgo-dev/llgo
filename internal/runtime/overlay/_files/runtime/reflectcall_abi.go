@@ -45,6 +45,7 @@ type rtReflectGoCursor struct {
 	fregs      int
 }
 
+//go:nosplit
 func rtReflectAlignUp(v, align uintptr) uintptr {
 	if align <= 1 {
 		return v
@@ -82,6 +83,7 @@ func rtReflectSetFloatReg(regArgs *abi.RegArgs, idx int, bits uint64) {
 	}
 }
 
+//go:nosplit
 func rtReflectFuncParamBase(ftyp *rtABIFuncType) unsafe.Pointer {
 	off := unsafe.Sizeof(rtABIFuncType{})
 	if (ftyp.tflag & abiTFlagUncommon) != 0 {
@@ -90,10 +92,12 @@ func rtReflectFuncParamBase(ftyp *rtABIFuncType) unsafe.Pointer {
 	return unsafe.Add(unsafe.Pointer(ftyp), off)
 }
 
+//go:nosplit
 func rtReflectFuncParamAt(base unsafe.Pointer, idx int) *rtABIType {
 	return *(**rtABIType)(unsafe.Add(base, uintptr(idx)*unsafe.Sizeof(uintptr(0))))
 }
 
+//go:nosplit
 func rtReflectIsLargeCCGoAggregate(t *rtABIType) bool {
 	if t == nil {
 		return false
@@ -507,8 +511,29 @@ func (p *rtReflectPackedArgs) emitABITypeFromRegs(t *rtABIType, regArgs *abi.Reg
 		}
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
-		for i := range st.fields {
-			p.emitABITypeFromRegs(st.fields[i].typ, regArgs, ireg, freg)
+		packed, tailPad := rtStructCCGoPadding(t)
+		if packed {
+			var curOff uintptr
+			for i := range st.fields {
+				f := &st.fields[i]
+				for ; curOff < f.offset; curOff++ {
+					p.pushInt(0, 1)
+				}
+				p.emitABITypeFromRegs(f.typ, regArgs, ireg, freg)
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			for ; curOff < t.size; curOff++ {
+				p.pushInt(0, 1)
+			}
+		} else {
+			for i := range st.fields {
+				p.emitABITypeFromRegs(st.fields[i].typ, regArgs, ireg, freg)
+			}
+			for i := uintptr(0); i < tailPad; i++ {
+				p.pushInt(0, 1)
+			}
 		}
 	}
 }
@@ -571,9 +596,30 @@ func (p *rtReflectPackedArgs) emitABITypeFromMem(t *rtABIType, src unsafe.Pointe
 		}
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
-		for i := range st.fields {
-			f := &st.fields[i]
-			p.emitABITypeFromMem(f.typ, unsafe.Add(src, f.offset))
+		packed, tailPad := rtStructCCGoPadding(t)
+		if packed {
+			var curOff uintptr
+			for i := range st.fields {
+				f := &st.fields[i]
+				for ; curOff < f.offset; curOff++ {
+					p.pushInt(uintptr(*(*uint8)(unsafe.Add(src, curOff))), 1)
+				}
+				p.emitABITypeFromMem(f.typ, unsafe.Add(src, f.offset))
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			for ; curOff < t.size; curOff++ {
+				p.pushInt(uintptr(*(*uint8)(unsafe.Add(src, curOff))), 1)
+			}
+		} else {
+			for i := range st.fields {
+				f := &st.fields[i]
+				p.emitABITypeFromMem(f.typ, unsafe.Add(src, f.offset))
+			}
+			for i := uintptr(0); i < tailPad; i++ {
+				p.pushInt(0, 1)
+			}
 		}
 	}
 }
@@ -635,6 +681,7 @@ func rtReflectUnpackSRetToGoABI(ftyp *rtABIFuncType, sretBuf unsafe.Pointer, sre
 		return true
 	}
 	base := rtReflectFuncParamBase(ftyp)
+	explicitSRet := rtFuncUsesExplicitSRet(ftyp)
 	var goOut rtReflectGoCursor
 	var tupleOff uintptr
 	for i := 0; i < numOut; i++ {
@@ -643,7 +690,12 @@ func rtReflectUnpackSRetToGoABI(ftyp *rtABIFuncType, sretBuf unsafe.Pointer, sre
 		if t == nil {
 			continue
 		}
-		al := uintptr(t.align)
+		var al uintptr
+		if explicitSRet {
+			al = uintptr(t.align)
+		} else {
+			al = rtLLVMAlign(t)
+		}
 		if al < 1 {
 			al = 1
 		}

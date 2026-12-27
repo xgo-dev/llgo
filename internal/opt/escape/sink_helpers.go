@@ -124,6 +124,68 @@ func funcContainsRecover(fn goir.Func) bool {
 	return false
 }
 
+// canUseStaticDeferEscape reports whether fn uses open-coded stack defers
+// (<= 64 reachable OpDeferPush sites and none inside a CFG cycle, mirroring
+// lower's useDynamicDefer check).
+func canUseStaticDeferEscape(fn goir.Func, rpo []ssa.BlockID) bool {
+	if !fn.HasFeature(goir.FeatHasDefer) {
+		return false
+	}
+	nBlks := fn.NumBlocks()
+	var deferBlks []ssa.BlockID
+	count := 0
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		hasPush := false
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpDeferPush {
+				count++
+				if count > 64 {
+					return false
+				}
+				hasPush = true
+			}
+		}
+		if hasPush {
+			deferBlks = append(deferBlks, bid)
+		}
+	}
+	if count == 0 {
+		return false
+	}
+	visited := make([]bool, nBlks)
+	queue := make([]ssa.BlockID, 0, 16)
+	for _, start := range deferBlks {
+		clear(visited)
+		queue = queue[:0]
+		sb := fn.Block(start)
+		for si := range sb.NumSuccs() {
+			succ := sb.Succ(si)
+			if succ == start {
+				return false
+			}
+			if int(succ) >= 0 && int(succ) < nBlks && !visited[succ] {
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		for head := 0; head < len(queue); head++ {
+			cur := fn.Block(queue[head])
+			for si := range cur.NumSuccs() {
+				succ := cur.Succ(si)
+				if succ == start {
+					return false
+				}
+				if int(succ) >= 0 && int(succ) < nBlks && !visited[succ] {
+					visited[succ] = true
+					queue = append(queue, succ)
+				}
+			}
+		}
+	}
+	return true
+}
+
 // resolveStaticFuncVal unwraps a direct OpFuncAddr or OpSelectN[0](OpMakeClosure)
 // to its static callee symbol and optional OpMakeClosure ValueID.
 func resolveStaticFuncVal(fn goir.Func, id ssa.ValueID) (sym string, cloID ssa.ValueID, ok bool) {

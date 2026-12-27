@@ -8,7 +8,7 @@ import "unsafe"
 // EstablisherFrame matching and .llgo_pcln symbol classification.
 
 const (
-	ehWinMaxRecoverFrames = 32
+	ehWinMaxRecoverFrames = 256
 	ehWinMaxGorecoverSize = 4096
 )
 
@@ -84,6 +84,77 @@ func ehWinIsDeferThunk(p *byte, n int) bool {
 	}
 	const marker = "$defer"
 	if i+1 < len(marker) {
+		return false
+	}
+	mp := unsafe.StringData(marker)
+	start := i + 1 - len(marker)
+	for j := 0; j < len(marker); j++ {
+		if ehWinByte(p, start+j) != ehWinByte(mp, j) {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+func ehWinStripResume(p *byte, n int) int {
+	const suffix = "$resume"
+	if ehWinHasSuffix(p, n, suffix) {
+		return n - len(suffix)
+	}
+	return n
+}
+
+//go:nosplit
+func ehWinIsMethodValueThunk(p *byte, n int) bool {
+	if p == nil {
+		return false
+	}
+	n = ehWinStripResume(p, n)
+	if n < 6 {
+		return false
+	}
+	i := n - 1
+	if ehWinByte(p, i) < '0' || ehWinByte(p, i) > '9' {
+		return false
+	}
+	for i >= 0 && ehWinByte(p, i) >= '0' && ehWinByte(p, i) <= '9' {
+		i--
+	}
+	const marker = "$mval"
+	if i+1 < len(marker) {
+		return false
+	}
+	mp := unsafe.StringData(marker)
+	start := i + 1 - len(marker)
+	for j := 0; j < len(marker); j++ {
+		if ehWinByte(p, start+j) != ehWinByte(mp, j) {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+func ehWinIsDeferChainWrap(p *byte, n int) bool {
+	if p == nil {
+		return false
+	}
+	n = ehWinStripResume(p, n)
+	const marker = "$dwrap"
+	if n <= len(marker) {
+		return false
+	}
+	i := n - 1
+	for i >= 0 {
+		c := ehWinByte(p, i)
+		if (c >= '0' && c <= '9') || c == '_' {
+			i--
+			continue
+		}
+		break
+	}
+	if i == n-1 || i+1 < len(marker) {
 		return false
 	}
 	mp := unsafe.StringData(marker)
@@ -256,7 +327,12 @@ func ehWinIsTransparent(wName *byte, wn int, cName *byte, cn int) bool {
 		// the exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehWinEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	if ehWinIsCoroDeferUnwind(wName, wn) || ehWinIsDeferThunk(wName, wn) || ehWinIsReflectWrapper(wName, wn) {
+	if ehWinIsCoroDeferUnwind(wName, wn) ||
+		ehWinIsDeferThunk(wName, wn) ||
+		ehWinIsDeferChainWrap(wName, wn) ||
+		ehWinIsMethodValueThunk(wName, wn) ||
+		ehWinIsReflectWrapper(wName, wn) ||
+		ehWinHasPrefix(wName, wn, "rtti.promoted.") {
 		return true
 	}
 	if ehWinRttiThunkMatches(wName, wn, cName, cn) {
@@ -420,8 +496,9 @@ func ehWinRecoverDirect() any {
 		}
 		prevName, prevLen := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))
 		for k := hostIdx + 1; k < ownerIdx; k++ {
-			kn, kl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, k))
-			if !ehWinIsTransparent(kn, kl, prevName, prevLen) {
+			kf := *ehWinRecoverFrameAt(&st, k)
+			kn, kl := ehWinFrameSym(kf)
+			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
 				return nil
 			}
 			prevName, prevLen = kn, kl
@@ -440,8 +517,9 @@ func ehWinRecoverDirect() any {
 	}
 	prevName, prevLen := callerName, callerLen
 	for k := callerIdx + 1; k < ownerIdx; k++ {
-		kn, kl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, k))
-		if !ehWinIsTransparent(kn, kl, prevName, prevLen) {
+		kf := *ehWinRecoverFrameAt(&st, k)
+		kn, kl := ehWinFrameSym(kf)
+		if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
 			return nil
 		}
 		prevName, prevLen = kn, kl

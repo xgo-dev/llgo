@@ -338,3 +338,59 @@ func AssignTwoLevelEmbeddedPtr(o2 O2) {
 		}
 	}
 }
+
+func TestNilFieldArrayAddressEvalOrder(t *testing.T) {
+	src := `package addrorder
+
+type S struct {
+	i int
+	x [2]int
+}
+
+var sp *S
+
+func idx() int { return 0 }
+
+func FieldArrayAddr() *int {
+	return &sp.x[idx()]
+}
+
+func ArrayPtrAddr(p *[2]int) *int {
+	return &p[idx()]
+}
+`
+	pkg := buildGoIRPkg(t, "example.com/addrorder", src, nil)
+	for _, name := range []string{"example.com/addrorder.FieldArrayAddr", "example.com/addrorder.ArrayPtrAddr"} {
+		fn := pkg.Func(name)
+		if !fn.Valid() {
+			t.Fatalf("missing %s", name)
+		}
+		callPos, nilPos, boundsPos := -1, -1, -1
+		pos := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				switch v.Op() {
+				case goir.OpCall:
+					if v.SymName() == "example.com/addrorder.idx" && callPos < 0 {
+						callPos = pos
+					}
+				case goir.OpNilCheck:
+					if nilPos < 0 {
+						nilPos = pos
+					}
+				case goir.OpBoundsCheck:
+					if boundsPos < 0 {
+						boundsPos = pos
+					}
+				}
+				pos++
+			}
+		}
+		if !(callPos >= 0 && callPos < nilPos && nilPos < boundsPos) {
+			t.Fatalf("%s: expected idx() call (%d) < OpNilCheck (%d) < OpBoundsCheck (%d)\n%s",
+				name, callPos, nilPos, boundsPos, fn.String())
+		}
+	}
+}

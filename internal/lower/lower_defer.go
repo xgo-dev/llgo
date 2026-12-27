@@ -237,6 +237,47 @@ func (fl *funcLowerer) applyExplicitDeferRetSlots() {
 	fl.deferRetSlots = slots
 }
 
+// recordDeferCapturedStackSlots appends any stack-allocated closure funcval or
+// captured local stack slot referenced by an OpDeferPush to deferLiveSlots so
+// fault-recovery builds mark their stores volatile and preserve them across
+// synchronous faults.
+func (fl *funcLowerer) recordDeferCapturedStackSlots() {
+	seen := make(map[ssa.ValueID]bool, len(fl.meta.deferLiveSlots))
+	for _, s := range fl.meta.deferLiveSlots {
+		seen[s] = true
+	}
+	var addFromGoIR func(v goir.Value, depth int)
+	addFromGoIR = func(v goir.Value, depth int) {
+		if !v.Valid() || depth > 8 {
+			return
+		}
+		if v.Op() == goir.OpSelectN && v.NumArgs() == 1 && !v.IsMemory() {
+			v = v.Arg(0)
+		}
+		if slot, ok := fl.preAllocSlot[v.ID()]; ok && fl.stackAllocSet[slot] && !seen[slot] {
+			seen[slot] = true
+			fl.meta.deferLiveSlots = append(fl.meta.deferLiveSlots, slot)
+		}
+		switch v.Op() {
+		case goir.OpMakeClosure:
+			for ai := range v.NumArgs() {
+				addFromGoIR(v.Arg(ai), depth+1)
+			}
+		case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+			goir.OpSliceSub, goir.OpSlicePtr, goir.OpConvert:
+			if v.NumArgs() > 0 {
+				addFromGoIR(v.Arg(0), depth+1)
+			}
+		}
+	}
+	for vid := range fl.deferByGoIRVal {
+		dv := fl.goFn.Value(vid)
+		for ai := range dv.NumArgs() {
+			addFromGoIR(dv.Arg(ai), 0)
+		}
+	}
+}
+
 func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	fl.applyExplicitDeferRetSlots()
 
@@ -259,6 +300,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 			}
 		}
 	}
+	fl.recordDeferCapturedStackSlots()
 
 	afterDrain, finalEx, err := fl.emitDeferDrain(bDrain, exPhi)
 	if err != nil {

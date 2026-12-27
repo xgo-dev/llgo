@@ -7,11 +7,21 @@ import "unsafe"
 // Lock-free panic-origin backtrace ring and defer-landingpad stack splicing.
 
 const (
-	rtPanicRingSize  = 32
-	rtPanicMaxFrames = 64
+	rtPanicRingSize     = 32
+	rtPanicInlineFrames = 64
+	rtPanicOverflowSize = 8
+	rtPanicMaxFrames    = 1024
 )
 
 type rtPanicTrace struct {
+	ex      unsafe.Pointer
+	n       int32
+	ovIdx   int32 // 1-based index into rtPanicOverflowRing when truncated at inline cap
+	pcs     [rtPanicInlineFrames]uintptr
+	entries [rtPanicInlineFrames]uintptr
+}
+
+type rtPanicOverflowTrace struct {
 	ex      unsafe.Pointer
 	n       int32
 	pcs     [rtPanicMaxFrames]uintptr
@@ -19,8 +29,10 @@ type rtPanicTrace struct {
 }
 
 var (
-	rtPanicRingSeq uint32
-	rtPanicRing    [rtPanicRingSize]rtPanicTrace
+	rtPanicRingSeq      uint32
+	rtPanicRing         [rtPanicRingSize]rtPanicTrace
+	rtPanicOverflowSeq  uint32
+	rtPanicOverflowRing [rtPanicOverflowSize]rtPanicOverflowTrace
 )
 
 //go:linkname rtCapturePanicStack __llgo_rt_capture_panic_stack
@@ -39,11 +51,26 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 	idx := uintptr(seq) & (rtPanicRingSize - 1)
 	slot := (*rtPanicTrace)(unsafe.Add(unsafe.Pointer(&rtPanicRing[0]), idx*unsafe.Sizeof(rtPanicTrace{})))
 	rtAtomicStorePtr(&slot.ex, nil)
+	rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), 0)
 	pcsPtr := (*uintptr)(unsafe.Pointer(&slot.pcs))
 	entPtr := (*uintptr)(unsafe.Pointer(&slot.entries))
 	// Skip ehBacktrace (0) and rtCapturePanicStack (1) so pcs[0] begins at
 	// runtime.gopanic (or the function into which gopanic was inlined).
-	n := ehBacktrace(2, pcsPtr, entPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+	n := ehBacktrace(2, pcsPtr, entPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	if n == rtPanicInlineFrames {
+		ovSeq := rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1
+		ovIdx := uintptr(ovSeq) & (rtPanicOverflowSize - 1)
+		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), ovIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
+		rtAtomicStorePtr(&ov.ex, nil)
+		ovPCs := (*uintptr)(unsafe.Pointer(&ov.pcs))
+		ovEnt := (*uintptr)(unsafe.Pointer(&ov.entries))
+		ovN := ehBacktrace(2, ovPCs, ovEnt, rtPanicMaxFrames, rtPanicMaxFrames)
+		if ovN > 0 {
+			rtAtomicStore32((*uint32)(unsafe.Pointer(&ov.n)), uint32(ovN))
+			rtAtomicStorePtr(&ov.ex, ex)
+			rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), uint32(ovIdx+1))
+		}
+	}
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.n)), uint32(n))
 	rtAtomicStorePtr(&slot.ex, ex)
 }
@@ -57,6 +84,12 @@ func rtClearPanicTrace(ex unsafe.Pointer) {
 		slot := (*rtPanicTrace)(unsafe.Add(unsafe.Pointer(&rtPanicRing[0]), uintptr(i)*unsafe.Sizeof(rtPanicTrace{})))
 		if rtAtomicLoadPtr(&slot.ex) == ex {
 			rtAtomicStorePtr(&slot.ex, nil)
+		}
+	}
+	for i := 0; i < rtPanicOverflowSize; i++ {
+		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), uintptr(i)*unsafe.Sizeof(rtPanicOverflowTrace{})))
+		if rtAtomicLoadPtr(&ov.ex) == ex {
+			rtAtomicStorePtr(&ov.ex, nil)
 		}
 	}
 }
@@ -116,11 +149,27 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 	if pt == nil {
 		return curPCs, curEntries
 	}
+	panPCs := pt.pcs[:]
+	panEntries := pt.entries[:]
 	panN := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.n))))
-	if panN > rtPanicMaxFrames {
-		panN = rtPanicMaxFrames
+	if panN > rtPanicInlineFrames {
+		panN = rtPanicInlineFrames
 	}
-	panN = rtTrimAfterMainEntry(pt.pcs[:panN])
+	if ovIdx := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.ovIdx)))); ovIdx > 0 && ovIdx <= rtPanicOverflowSize {
+		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), uintptr(ovIdx-1)*unsafe.Sizeof(rtPanicOverflowTrace{})))
+		if rtAtomicLoadPtr(&ov.ex) == ex {
+			ovN := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&ov.n))))
+			if ovN > rtPanicMaxFrames {
+				ovN = rtPanicMaxFrames
+			}
+			if ovN > 0 {
+				panPCs = ov.pcs[:]
+				panEntries = ov.entries[:]
+				panN = ovN
+			}
+		}
+	}
+	panN = rtTrimAfterMainEntry(panPCs[:panN])
 	if panN == 0 {
 		return curPCs, curEntries
 	}
@@ -130,14 +179,14 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 	// where the defer-unwind landingpad diverged from the panic origin stack.
 	ci := curN - 1
 	pi := panN - 1
-	for ci >= 0 && pi >= 0 && curPCs[ci] == pt.pcs[pi] {
+	for ci >= 0 && pi >= 0 && curPCs[ci] == panPCs[pi] {
 		ci--
 		pi--
 	}
 	prefixEnd := -1
 	if ci >= 0 && pi >= 0 {
 		ce := rtFuncEntryForPC(curPCs[ci], curEntries[ci])
-		pe := rtFuncEntryForPC(pt.pcs[pi], pt.entries[pi])
+		pe := rtFuncEntryForPC(panPCs[pi], panEntries[pi])
 		if ce != 0 && ce == pe {
 			prefixEnd = ci
 		}
@@ -151,7 +200,7 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 				continue
 			}
 			for j := panN - 1; j >= 0; j-- {
-				if rtFuncEntryForPC(pt.pcs[j], pt.entries[j]) == ce {
+				if rtFuncEntryForPC(panPCs[j], panEntries[j]) == ce {
 					prefixEnd = i
 					break
 				}
@@ -182,8 +231,8 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 		outEntries[i] = curEntries[i]
 	}
 	for i := 0; i < panN; i++ {
-		outPCs[prefixEnd+i] = pt.pcs[i]
-		outEntries[prefixEnd+i] = pt.entries[i]
+		outPCs[prefixEnd+i] = panPCs[i]
+		outEntries[prefixEnd+i] = panEntries[i]
 	}
 	return outPCs, outEntries
 }

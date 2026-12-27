@@ -214,6 +214,10 @@ func findPromotedAllocs(
 						if uv.NumArgs() >= 2 && uv.ArgID(1) == cur {
 							unsafe = true
 						}
+					case goir.OpChanSelect:
+						if !uv.HasFlag(goir.FlagNonBlock) || siteSet[uid] {
+							unsafe = true
+						}
 					case goir.OpDeferPush:
 						// Captured by a defer that may execute on normal return or panic unwind after a suspend site.
 						unsafe = true

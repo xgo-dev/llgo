@@ -50,11 +50,33 @@ func rtCCGoCountLeaves(t *rtABIType) (ints, floats int) {
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
 		hdr := (*rtSliceHeader)(unsafe.Pointer(&st.fields))
-		for i := 0; i < hdr.len; i++ {
-			f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
-			fi, ff := rtCCGoCountLeaves(f.typ)
-			ints += fi
-			floats += ff
+		packed, tailPad := rtStructCCGoPadding(t)
+		if packed {
+			var curOff uintptr
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				if f.offset > curOff {
+					ints += int(f.offset - curOff)
+					curOff = f.offset
+				}
+				fi, ff := rtCCGoCountLeaves(f.typ)
+				ints += fi
+				floats += ff
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			if t.size > curOff {
+				ints += int(t.size - curOff)
+			}
+		} else {
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				fi, ff := rtCCGoCountLeaves(f.typ)
+				ints += fi
+				floats += ff
+			}
+			ints += int(tailPad)
 		}
 		return ints, floats
 	default:
@@ -374,9 +396,31 @@ func (r *rtCCGoArgReader) readValue(t *rtABIType, dst unsafe.Pointer, topLevel b
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
 		hdr := (*rtSliceHeader)(unsafe.Pointer(&st.fields))
-		for i := 0; i < hdr.len; i++ {
-			f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
-			r.readValue(f.typ, unsafe.Add(dst, f.offset), false)
+		packed, tailPad := rtStructCCGoPadding(t)
+		var dummy uint8
+		if packed {
+			var curOff uintptr
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				for ; curOff < f.offset; curOff++ {
+					r.readIntLeaf(unsafe.Pointer(&dummy), 1)
+				}
+				r.readValue(f.typ, unsafe.Add(dst, f.offset), false)
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			for ; curOff < t.size; curOff++ {
+				r.readIntLeaf(unsafe.Pointer(&dummy), 1)
+			}
+		} else {
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				r.readValue(f.typ, unsafe.Add(dst, f.offset), false)
+			}
+			for i := uintptr(0); i < tailPad; i++ {
+				r.readIntLeaf(unsafe.Pointer(&dummy), 1)
+			}
 		}
 	}
 }
@@ -414,6 +458,7 @@ func rtPackGoABIResultsToTupleBuf(ftyp *rtABIFuncType, retOffset uintptr, regs *
 
 	var out rtGoABICursor
 	out.stackBytes = retOffset
+	explicitSRet := rtFuncUsesExplicitSRet(ftyp)
 	var tupleOff uintptr
 	for i := 0; i < numOut; i++ {
 		t := rtFuncTypeParamAt(base, numIn+i)
@@ -421,7 +466,12 @@ func rtPackGoABIResultsToTupleBuf(ftyp *rtABIFuncType, retOffset uintptr, regs *
 		if t == nil {
 			continue
 		}
-		al := uintptr(t.align)
+		var al uintptr
+		if explicitSRet {
+			al = uintptr(t.align)
+		} else {
+			al = rtLLVMAlign(t)
+		}
 		if al < 1 {
 			al = 1
 		}
@@ -530,9 +580,30 @@ func (w *rtCCGoRetWriter) writeValue(t *rtABIType, src unsafe.Pointer) {
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
 		hdr := (*rtSliceHeader)(unsafe.Pointer(&st.fields))
-		for i := 0; i < hdr.len; i++ {
-			f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
-			w.writeValue(f.typ, unsafe.Add(src, f.offset))
+		packed, tailPad := rtStructCCGoPadding(t)
+		if packed {
+			var curOff uintptr
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				for ; curOff < f.offset; curOff++ {
+					w.writeIntWord(0)
+				}
+				w.writeValue(f.typ, unsafe.Add(src, f.offset))
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			for ; curOff < t.size; curOff++ {
+				w.writeIntWord(0)
+			}
+		} else {
+			for i := 0; i < hdr.len; i++ {
+				f := (*rtABIStructField)(unsafe.Add(hdr.data, uintptr(i)*unsafe.Sizeof(rtABIStructField{})))
+				w.writeValue(f.typ, unsafe.Add(src, f.offset))
+			}
+			for i := uintptr(0); i < tailPad; i++ {
+				w.writeIntWord(0)
+			}
 		}
 	}
 }
