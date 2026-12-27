@@ -104,8 +104,8 @@ const (
 	SwissMapIndirectElem  = 1 << 3
 	RTChanSize64          = 88
 	RTChanSize32          = 52
-	GStructSize64         = 224
-	GStructSize32         = 160
+	GStructSize64         = 232
+	GStructSize32         = 164
 	CoroFrameHeaderSize64 = 24
 	CoroFrameHeaderSize32 = 16
 

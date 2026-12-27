@@ -3,7 +3,7 @@
 `schema_v1.json` is shared by LLDB, GDB, and portable debugger frontends.
 Schema version 1 describes the 16-byte record; runtime layout version 3
 describes the stackless coroutine runtime (`internal/abi.Type`, Go 1.24+
-SwissMap `internal/runtime/maps.Map`, `runtime.rtChan`, 224-byte `runtime.g`,
+SwissMap `internal/runtime/maps.Map`, `runtime.rtChan`, 232-byte `runtime.g`,
 and `runtime.rtAllGPtr`/`runtime.rtAllGLen`). Runtime layout changes require a
 new version even when the record encoding stays unchanged.
 
@@ -42,8 +42,8 @@ for native targets and the WebAssembly `llgo.debugger` custom section.
 - **Channel (`runtime.rtChan`)**: `88` bytes on 64-bit (`52` bytes on 32-bit)
   with `qcount`, `buf`, `elemSize`, `cap`, `sendIdx`, `recvIdx`, `closed`,
   `elemHasPtr`, `closedFlag`, `recvq`, and `sendq`.
-- **Goroutine (`runtime.g`)**: `224`-byte stackless goroutine on 64-bit
-  (`160` bytes on 32-bit). Active goroutines are enumerated from
+- **Goroutine (`runtime.g`)**: `232`-byte stackless goroutine on 64-bit
+  (`164` bytes on 32-bit). Active goroutines are enumerated from
   `runtime.rtSched.mainG` (when `mainInited != 0`) and the dense pointer table
   `runtime.rtAllGPtr[0:runtime.rtAllGLen]` (backed initially by
   `runtime.rtAllGBoot`). Suspended goroutines expose a stackless coroutine
