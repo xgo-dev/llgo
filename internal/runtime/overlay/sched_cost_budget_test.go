@@ -23,10 +23,12 @@ type schedStructBudget struct {
 	shortName string
 	maxSize   int64
 	align     int64
-	// requiredOffsets asserts key ABI/cache-line field offsets when present.
+	// requiredOffsets asserts exact ABI/cache-line field offsets; any listed
+	// field must exist.
 	requiredOffsets map[string]int64
-	// maxFieldOffsets asserts upper bounds on field offsets (e.g. g.allNext
-	// clears [0, offsetof(g.allNext)) on every goroutine reuse).
+	// maxFieldOffsets asserts upper bounds on field offsets (e.g. rtAllocG
+	// clears [0, offsetof(g.allNext)) via memclrNoHeapPointers on reuse); any
+	// listed field must exist.
 	maxFieldOffsets map[string]int64
 	// multipleOf asserts total struct size is a multiple of cache-line stride.
 	multipleOf int64

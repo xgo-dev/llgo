@@ -38,6 +38,23 @@ func subDelta(after, before uint64) uint64 {
 	return 0
 }
 
+func waitArmedDeadline(tb testing.TB, counter *atomic.Int64, want int64, timeout time.Duration, label string, onTimeout func()) {
+	if counter.Load() >= want {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for spins := 0; counter.Load() < want; spins++ {
+		if spins&63 == 63 && time.Now().After(deadline) {
+			if onTimeout != nil {
+				onTimeout()
+			}
+			tb.Helper()
+			tb.Fatalf("%s timed out: got=%d want=%d", label, counter.Load(), want)
+		}
+		runtime.Gosched()
+	}
+}
+
 //go:noinline
 func schedSpawnJoinWorker(done chan uint64, v uint64) {
 	done <- (v * 0x9e3779b97f4a7c15) ^ (v >> 13) ^ 1
@@ -82,8 +99,10 @@ func schedParkedWaiter(gate <-chan struct{}, parked *atomic.Int64, wg *sync.Wait
 }
 
 // runParkedGoroutineCycle spawns n goroutines parked on a shared channel,
-// waits until all n are parked, runs onParked if non-nil, then releases all n.
-func runParkedGoroutineCycle(n int, onParked func()) {
+// waits with a bounded deadline until all n reach the receive path, runs
+// onParked if non-nil, then releases all n goroutines cleanly via close(gate).
+func runParkedGoroutineCycle(tb testing.TB, n int, onParked func()) {
+	tb.Helper()
 	gate := make(chan struct{})
 	var parked atomic.Int64
 	var wg sync.WaitGroup
@@ -91,13 +110,14 @@ func runParkedGoroutineCycle(n int, onParked func()) {
 	for range n {
 		go schedParkedWaiter(gate, &parked, &wg)
 	}
-	for parked.Load() < int64(n) {
-		runtime.Gosched()
-	}
+	waitArmedDeadline(tb, &parked, int64(n), 10*time.Second, fmt.Sprintf("parked cycle (n=%d)", n), func() { close(gate) })
 	for range 16 {
 		runtime.Gosched()
 	}
 	if onParked != nil {
+		// Brief settle window so the final goroutines finish entering chanrecv
+		// before MemStats is sampled.
+		time.Sleep(2 * time.Millisecond)
 		onParked()
 	}
 	close(gate)
@@ -105,18 +125,18 @@ func runParkedGoroutineCycle(n int, onParked func()) {
 }
 
 type parkedFootprint struct {
-	count                           int
-	heapDelta, stackDelta, sysDelta uint64
-	heapPerG, stackPerG, livePerG   float64
-	sysPerG                         float64
+	count                                        int
+	heapDelta, stackDelta, cframeDelta, sysDelta uint64
+	heapPerG, framePerG, livePerG, sysPerG       float64
 }
 
-func buildParkedFootprint(n int, heapD, stackD, sysD uint64) parkedFootprint {
+func buildParkedFootprint(n int, heapD, stackD, cframeD, sysD uint64) parkedFootprint {
 	nf := float64(n)
+	frameD := stackD + cframeD
 	return parkedFootprint{
-		count: n, heapDelta: heapD, stackDelta: stackD, sysDelta: sysD,
-		heapPerG: float64(heapD) / nf, stackPerG: float64(stackD) / nf,
-		livePerG: float64(heapD+stackD) / nf, sysPerG: float64(sysD) / nf,
+		count: n, heapDelta: heapD, stackDelta: stackD, cframeDelta: cframeD, sysDelta: sysD,
+		heapPerG: float64(heapD) / nf, framePerG: float64(frameD) / nf,
+		livePerG: float64(heapD+frameD) / nf, sysPerG: float64(sysD) / nf,
 	}
 }
 
@@ -128,17 +148,32 @@ func readSettledMemStats() runtime.MemStats {
 	return ms
 }
 
-func measureParkedFootprintInProcess(n int) parkedFootprint {
+func measureParkedFootprintInProcess(tb testing.TB, n int) parkedFootprint {
+	tb.Helper()
 	defer withGOMAXPROCS(1)()
 	before := readSettledMemStats()
 	var during runtime.MemStats
-	runParkedGoroutineCycle(n, func() { during = readSettledMemStats() })
-	return buildParkedFootprint(
-		n,
-		subDelta(during.HeapAlloc, before.HeapAlloc),
-		subDelta(during.StackInuse, before.StackInuse),
-		subDelta(during.Sys, before.Sys),
-	)
+	runParkedGoroutineCycle(tb, n, func() { during = readSettledMemStats() })
+
+	// On LLGo, Sys = osHeap + cframeOSBytes and HeapSys = osHeap, so
+	// (Sys - HeapSys) isolates coroutine-frame OS slabs while StackInuse is 0.
+	var cframeD uint64
+	if isLLGoRuntime {
+		cframeD = subDelta(subDelta(during.Sys, during.HeapSys), subDelta(before.Sys, before.HeapSys))
+	}
+	return buildParkedFootprint(n, subDelta(during.HeapAlloc, before.HeapAlloc),
+		subDelta(during.StackInuse, before.StackInuse), cframeD, subDelta(during.Sys, before.Sys))
+}
+
+func withEnvOverride(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, prefix+val)
 }
 
 // TestSchedCostParkedFootprintHelper runs inside a fresh subprocess when
@@ -153,14 +188,14 @@ func TestSchedCostParkedFootprintHelper(t *testing.T) {
 	if err != nil || n <= 0 {
 		t.Fatalf("invalid %s=%q", schedFootprintEnv, raw)
 	}
-	fp := measureParkedFootprintInProcess(n)
-	fmt.Printf("%s%d %d %d %d\n", schedFootprintPrefix, fp.count, fp.heapDelta, fp.stackDelta, fp.sysDelta)
+	fp := measureParkedFootprintInProcess(t, n)
+	fmt.Printf("%s%d %d %d %d %d\n", schedFootprintPrefix, fp.count, fp.heapDelta, fp.stackDelta, fp.cframeDelta, fp.sysDelta)
 }
 
 func measureParkedFootprintFresh(tb testing.TB, n int) parkedFootprint {
 	tb.Helper()
 	if runtime.GOARCH == "wasm" {
-		return measureParkedFootprintInProcess(n)
+		tb.Skip("subprocess footprint isolation unsupported on wasm")
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -169,28 +204,20 @@ func measureParkedFootprintFresh(tb testing.TB, n int) parkedFootprint {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestSchedCostParkedFootprintHelper$", "-test.v")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", schedFootprintEnv, n))
+	cmd.Env = withEnvOverride(os.Environ(), schedFootprintEnv, strconv.Itoa(n))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		tb.Fatalf("footprint subprocess (n=%d) failed: %v\noutput:\n%s", n, err, strings.TrimSpace(string(out)))
+		tb.Fatalf("footprint subprocess (n=%d) failed: %v\n%s", n, err, strings.TrimSpace(string(out)))
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, schedFootprintPrefix) {
-			continue
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, schedFootprintPrefix) {
+			var cnt int
+			var heapD, stackD, cframeD, sysD uint64
+			if _, err := fmt.Sscanf(line, schedFootprintPrefix+"%d %d %d %d %d", &cnt, &heapD, &stackD, &cframeD, &sysD); err != nil || cnt != n {
+				tb.Fatalf("parse footprint output %q failed: %v", line, err)
+			}
+			return buildParkedFootprint(n, heapD, stackD, cframeD, sysD)
 		}
-		fields := strings.Fields(strings.TrimPrefix(line, schedFootprintPrefix))
-		if len(fields) != 4 {
-			tb.Fatalf("malformed footprint output line: %q", line)
-		}
-		cnt, err0 := strconv.Atoi(fields[0])
-		heapD, err1 := strconv.ParseUint(fields[1], 10, 64)
-		stackD, err2 := strconv.ParseUint(fields[2], 10, 64)
-		sysD, err3 := strconv.ParseUint(fields[3], 10, 64)
-		if err0 != nil || err1 != nil || err2 != nil || err3 != nil || cnt != n {
-			tb.Fatalf("parse footprint output %q failed", line)
-		}
-		return buildParkedFootprint(n, heapD, stackD, sysD)
 	}
 	tb.Fatalf("missing %q in subprocess output:\n%s", schedFootprintPrefix, strings.TrimSpace(string(out)))
 	return parkedFootprint{}
@@ -202,13 +229,14 @@ func BenchmarkSchedGoroutineParkedFootprint_10k(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		runParkedGoroutineCycle(count, nil)
+		runParkedGoroutineCycle(b, count, nil)
 	}
 	b.StopTimer()
 	fp := measureParkedFootprintFresh(b, count)
 	b.ReportMetric(fp.livePerG, "B/parked-g")
 	b.ReportMetric(fp.heapPerG, "B/heap-g")
-	b.ReportMetric(fp.stackPerG, "B/stack-g")
+	b.ReportMetric(fp.framePerG, "B/frame-g")
+	b.ReportMetric(fp.sysPerG, "B/sys-g")
 }
 
 func runSchedPingPong(b *testing.B, procs int) {
@@ -254,7 +282,7 @@ type fanoutRound struct {
 func BenchmarkSchedFanoutWake_CloseChan_64(b *testing.B) {
 	defer withGOMAXPROCS(4)()
 	cmds := make([]chan fanoutRound, schedFanoutWaiters)
-	var armed atomic.Int32
+	var armed atomic.Int64
 	var acc atomic.Uint64
 	var workersWG sync.WaitGroup
 	for w := range schedFanoutWaiters {
@@ -273,10 +301,12 @@ func BenchmarkSchedFanoutWake_CloseChan_64(b *testing.B) {
 		}()
 	}
 
-	var totalWakeNs int64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		// Exclude gate setup, worker arming, and the settle wait from ns/op
+		// and b.N calibration so only close(gate) -> all-64-done is timed.
+		b.StopTimer()
 		gate := make(chan struct{})
 		armed.Store(0)
 		var roundWG sync.WaitGroup
@@ -285,18 +315,16 @@ func BenchmarkSchedFanoutWake_CloseChan_64(b *testing.B) {
 		for w := range schedFanoutWaiters {
 			cmds[w] <- r
 		}
-		for armed.Load() < schedFanoutWaiters {
-			runtime.Gosched()
-		}
-		// Let all waiters park on <-gate and idle worker Ms settle.
-		time.Sleep(150 * time.Microsecond)
+		waitArmedDeadline(b, &armed, schedFanoutWaiters, 5*time.Second, fmt.Sprintf("fanout round %d", i), func() { close(gate) })
+		// Give workers time to finish entering <-r.gate and let idle Ps park.
+		time.Sleep(100 * time.Microsecond)
 
-		t0 := time.Now()
+		b.StartTimer()
 		close(gate)
 		roundWG.Wait()
-		totalWakeNs += time.Since(t0).Nanoseconds()
 	}
 	b.StopTimer()
+	elapsedNs := b.Elapsed().Nanoseconds()
 
 	for w := range schedFanoutWaiters {
 		close(cmds[w])
@@ -304,7 +332,7 @@ func BenchmarkSchedFanoutWake_CloseChan_64(b *testing.B) {
 	workersWG.Wait()
 	schedBenchSink.Add(acc.Load())
 	if b.N > 0 {
-		wakePerFanout := float64(totalWakeNs) / float64(b.N)
+		wakePerFanout := float64(elapsedNs) / float64(b.N)
 		b.ReportMetric(wakePerFanout, "ns/fanout")
 		b.ReportMetric(wakePerFanout/float64(schedFanoutWaiters), "ns/waiter")
 	}
@@ -340,7 +368,10 @@ func BenchmarkSchedComputeWithIdleCores(b *testing.B) {
 			_ = conn.Close()
 		}
 	}()
-	idleTimer := time.NewTimer(10 * time.Second)
+	// Keep a long-horizon pending timer armed alongside the idle netpoll
+	// listener so both runtime timer and netpoll structures stay active while
+	// 3 of 4 Ps remain idle (1h avoids firing mid-run under long -benchtime).
+	idleTimer := time.NewTimer(time.Hour)
 	defer func() {
 		idleTimer.Stop()
 		_ = ln.Close()
@@ -420,7 +451,7 @@ func BenchmarkSchedSelect4WayBlock_Procs1(b *testing.B) {
 	defer withGOMAXPROCS(1)()
 	c0, c1, c2, c3 := make(chan uint64), make(chan uint64), make(chan uint64), make(chan uint64)
 	ack, done := make(chan uint64), make(chan uint64, 1)
-	var armed atomic.Int32
+	var armed atomic.Int64
 	go func() {
 		var acc uint64
 		for {
@@ -432,7 +463,7 @@ func BenchmarkSchedSelect4WayBlock_Procs1(b *testing.B) {
 			case v = <-c2:
 			case v = <-c3:
 			}
-			armed.Store(2)
+			armed.Store(0)
 			if v == 0 {
 				done <- acc
 				return
@@ -444,9 +475,7 @@ func BenchmarkSchedSelect4WayBlock_Procs1(b *testing.B) {
 
 	chs := [4]chan uint64{c0, c1, c2, c3}
 	waitArmed := func() {
-		for armed.Load() != 1 {
-			runtime.Gosched()
-		}
+		waitArmedDeadline(b, &armed, 1, 5*time.Second, "4-way select worker", nil)
 		runtime.Gosched()
 	}
 	var acc uint64
@@ -455,18 +484,26 @@ func BenchmarkSchedSelect4WayBlock_Procs1(b *testing.B) {
 		chs[i&3] <- uint64(i + 1)
 		acc ^= <-ack
 	}
+	// Time only the send -> wake -> ack span via t0 (ns/select-wake) while
+	// keeping the arming handshake out of the measured wake metric.
+	var totalSelectNs int64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		waitArmed()
+		t0 := time.Now()
 		chs[i&3] <- uint64(i + 1)
 		acc ^= <-ack
+		totalSelectNs += time.Since(t0).Nanoseconds()
 	}
 	b.StopTimer()
 	waitArmed()
 	c0 <- 0
 	acc ^= <-done
 	schedBenchSink.Add(acc)
+	if b.N > 0 {
+		b.ReportMetric(float64(totalSelectNs)/float64(b.N), "ns/select-wake")
+	}
 }
 
 func BenchmarkSchedMutexUncontended_Procs1(b *testing.B) {
@@ -581,6 +618,12 @@ func runSchedTimerReset(b *testing.B, procs int) {
 func BenchmarkSchedTimerReset_Procs1(b *testing.B) { runSchedTimerReset(b, 1) }
 func BenchmarkSchedTimerReset_Procs8(b *testing.B) { runSchedTimerReset(b, 8) }
 
+func setTCPNoDelay(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+}
+
 func dialLoopbackEcho(tb testing.TB) (net.Conn, func()) {
 	tb.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -595,9 +638,7 @@ func dialLoopbackEcho(tb testing.TB) (net.Conn, func()) {
 			return
 		}
 		defer conn.Close()
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
+		setTCPNoDelay(conn)
 		var buf [schedTCPEchoPayloadSz]byte
 		for {
 			if _, rerr := io.ReadFull(conn, buf[:]); rerr != nil {
@@ -615,25 +656,21 @@ func dialLoopbackEcho(tb testing.TB) (net.Conn, func()) {
 		<-srvDone
 		tb.Fatalf("net.Dial: %v", err)
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	return conn, func() {
-		_ = conn.Close()
-		_ = ln.Close()
-		<-srvDone
-	}
+	setTCPNoDelay(conn)
+	return conn, func() { _ = conn.Close(); _ = ln.Close(); <-srvDone }
 }
 
 func echoRoundTrip(tb testing.TB, conn net.Conn, req, resp *[schedTCPEchoPayloadSz]byte) {
-	tb.Helper()
 	if _, err := conn.Write(req[:]); err != nil {
+		tb.Helper()
 		tb.Fatalf("tcp write: %v", err)
 	}
 	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		tb.Helper()
 		tb.Fatalf("tcp read: %v", err)
 	}
 	if resp[0] != req[0]^0x5A {
+		tb.Helper()
 		tb.Fatalf("tcp echo mismatch: got %x, want %x", resp[0], req[0]^0x5A)
 	}
 }
@@ -674,22 +711,19 @@ func BenchmarkSchedNetpollTCPEcho_Procs4(b *testing.B) {
 func TestSchedCostBenchSanity(t *testing.T) {
 	const sanityN = 1000
 	fp := measureParkedFootprintFresh(t, sanityN)
-	t.Logf("parked-g footprint (llgo=%v, n=%d): live=%.1f B/g (heap=%.1f B/g, stack=%.1f B/g, sys=%.1f B/g)",
-		isLLGoRuntime, fp.count, fp.livePerG, fp.heapPerG, fp.stackPerG, fp.sysPerG)
+	t.Logf("parked-g footprint (llgo=%v, n=%d): live=%.1f B/g (heap=%.1f B/g, frame=%.1f B/g, sys=%.1f B/g)",
+		isLLGoRuntime, fp.count, fp.livePerG, fp.heapPerG, fp.framePerG, fp.sysPerG)
 
-	if fp.livePerG <= 0 || fp.heapPerG <= 0 {
-		t.Fatalf("expected positive parked-g footprint, got live=%.1f heap=%.1f B/g", fp.livePerG, fp.heapPerG)
+	if fp.livePerG <= 0 || fp.heapPerG <= 0 || fp.heapPerG >= 1024 {
+		t.Fatalf("unexpected per-G heap/live footprint: live=%.1f heap=%.1f B/g", fp.livePerG, fp.heapPerG)
 	}
-	if fp.heapPerG >= 1024 {
-		t.Fatalf("per-G heap footprint %.1f B/g exceeds 1024 B/g ceiling", fp.heapPerG)
-	}
-	if isLLGoRuntime && fp.livePerG >= 1024 {
-		t.Fatalf("LLGo parked-g footprint %.1f B/g (heap=%.1f, stack=%.1f) exceeds 1024 B/g stackless budget",
-			fp.livePerG, fp.heapPerG, fp.stackPerG)
+	if isLLGoRuntime && (fp.livePerG >= 1024 || fp.sysPerG >= 2048) {
+		t.Fatalf("LLGo parked-g footprint exceeds budget: live=%.1f (heap=%.1f, frame=%.1f) sys=%.1f B/g",
+			fp.livePerG, fp.heapPerG, fp.framePerG, fp.sysPerG)
 	}
 
 	baseG := runtime.NumGoroutine()
-	runParkedGoroutineCycle(256, nil)
+	runParkedGoroutineCycle(t, 256, nil)
 	deadline := time.Now().Add(time.Second)
 	for runtime.NumGoroutine() > baseG+4 && time.Now().Before(deadline) {
 		runtime.Gosched()
