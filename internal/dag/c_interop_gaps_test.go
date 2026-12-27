@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -91,7 +92,11 @@ func TestEntryMainCGU_ExportsArgcArgvGlobals(t *testing.T) {
 			// Verify stores happen before initArgsEnv / runtime.init / main.main.
 			idxArgcStore := strings.Index(ir, "store i32 %p0, ptr @__llgo_argc")
 			idxArgvStore := strings.Index(ir, "store ptr %p1, ptr @__llgo_argv")
-			idxMainCall := strings.Index(ir, `call void @"main.main"()`)
+			wantMainCall := `call void @"main.main"()`
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				wantMainCall = `call void @"main.main"(ptr swiftself nonnull dereferenceable(64) %v`
+			}
+			idxMainCall := strings.Index(ir, wantMainCall)
 			if idxArgcStore < 0 || idxArgvStore < 0 || idxMainCall < 0 ||
 				idxArgcStore >= idxMainCall || idxArgvStore >= idxMainCall {
 				t.Fatalf("%s argc/argv stores must precede main.main:\n%s", tc.name, ir)
@@ -124,10 +129,15 @@ func TestEntryMainCGU_ExportsArgcArgvGlobals(t *testing.T) {
 			"@__llgo_argv = global ptr zeroinitializer, align 8",
 			"store i32 %p0, ptr @__llgo_argc, align 4",
 			"store ptr %p1, ptr @__llgo_argv, align 8",
+			"alloca [64 x i8], align 8",
+			`call void @"main.main"(ptr swiftself nonnull dereferenceable(64) %v`,
 		} {
 			if !strings.Contains(ir, want) {
 				t.Fatalf("minimal entry IR missing %q:\n%s", want, ir)
 			}
+		}
+		if strings.Contains(ir, "runtime.gTLS") {
+			t.Fatalf("minimal direct-main must NOT reference runtime.gTLS:\n%s", ir)
 		}
 	})
 

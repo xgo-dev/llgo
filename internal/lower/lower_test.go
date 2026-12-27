@@ -208,8 +208,11 @@ func TestLowerBasicFunctionsAndFeatures(t *testing.T) {
 	if got := countCallSym(featFn, "runtime.gcWriteBarrier"); got != 2 {
 		t.Fatalf("expected 2 runtime.gcWriteBarrier (heap pointer store + heap closure capture), got %d", got)
 	}
-	if got := countCallSym(featFn, "runtime.tlsPtr"); got != 1 {
-		t.Fatalf("expected single hoisted runtime.tlsPtr, got %d", got)
+	if got := countCallSym(featFn, "runtime.tlsPtr"); got != 0 {
+		t.Fatalf("expected 0 runtime.tlsPtr calls on swiftself target, got %d", got)
+	}
+	if n := len(featFn.Spec.Sig.Params); n == 0 || !featFn.Spec.Sig.Params[n-1].IsSwiftSelf() || !featFn.Spec.Sig.Params[n-1].IsNonNull() || featFn.Spec.Sig.Params[n-1].DerefBytes != 64 {
+		t.Fatalf("Features missing trailing swiftself nonnull dereferenceable(64) param: %+v", featFn.Spec.Sig.Params)
 	}
 	if err := verifyLIRShadowFrameBalance(featFn, nil); err != nil {
 		t.Fatalf("Features shadow-frame balance failed: %v", err)

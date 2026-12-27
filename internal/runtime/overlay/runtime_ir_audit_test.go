@@ -142,13 +142,13 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject": true, "runtime.gcAllocObjectMultiM": true,
+		"runtime.gcAllocObject":     true,
 		"runtime.gcAllocObjectSlow": true,
 		"runtime.rtGCWriteBarrier":  true, "runtime.rtGCWriteBarrierRange": true,
 	}
 	forbiddenCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject": true, "runtime.gcAllocObjectMultiM": true,
+		"runtime.gcAllocObject":     true,
 		"runtime.gcAllocObjectSlow": true,
 		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
@@ -269,7 +269,7 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 	t.Helper()
 	for _, name := range []string{
 		"rtInitMainThread", "rtAttachForeignM", "rtWorkerEntry",
-		"gcSTWPark", "gcAllocObjectMultiM", "gcAllocObjectSlow", "gcAllocSmallRefill",
+		"gcSTWPark", "gcAllocObjectSlow", "gcAllocSmallRefill",
 		"gcAcquireSmallSpan", "gcFreeDetachedSpansUnlocked",
 		"gcScavengeDetachedSpansUnlocked", "(*rtMutex).lockSlow",
 		"pRunqPutSlow", "rtStepGRunInitial", "rtStepGResume",
@@ -364,8 +364,12 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 			case lir.OpLoad:
 				if v.NumArgs() > 0 {
 					base := v.Arg(0)
-					if (base.Op == lir.OpGEP || base.Op == lir.OpFieldPtr) && base.NumArgs() > 0 && base.Arg(0).Op == lir.OpSymAddr && base.Arg(0).AuxSym == "runtime.gTLS" {
-						return "tls.m"
+					if (base.Op == lir.OpGEP || base.Op == lir.OpFieldPtr) && base.NumArgs() > 0 {
+						root := base.Arg(0)
+						if (root.Op == lir.OpSymAddr && root.AuxSym == "runtime.gTLS") ||
+							(root.Op == lir.OpParam && root.AuxSym == "tls") {
+							return "tls.m"
+						}
 					}
 				}
 				return ""

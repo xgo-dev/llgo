@@ -100,6 +100,9 @@ func rtInitMainThread() {
 	gMainM.randState = 0x9e3779b97f4a7c15
 	rtAllP[0].m = unsafe.Pointer(&gMainM)
 	gTLS.m = &gMainM
+	gTLS.p = unsafe.Pointer(&rtAllP[0])
+	gTLS.mcache = unsafe.Pointer(&gMainM.tlab[0])
+	gTLS.preemptFlag = 0
 
 	if rtAtomicCas32(&rtMainInited, 0, 1) {
 		for i := int32(0); i < rtMaxP; i++ {
@@ -340,6 +343,9 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	gTLS.gcFrame = nil
 	gTLS.suspFrame = nil
 	gTLS.closureCtx = nil
+	gTLS.p = nil
+	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
+	gTLS.preemptFlag = 0
 	mp.randState = uint64(osNanotime()) ^ (uint64(mp.id+1) * 0x9e3779b97f4a7c15)
 	if mp.randState == 0 {
 		mp.randState = uint64(mp.id+1) * 0x2545f4914f6cdd1d

@@ -188,7 +188,6 @@ func auditPrunedMemProfileIR(ir string) []string {
 	}
 	for _, fnSym := range []string{
 		"runtime.gcAllocObject",
-		"runtime.gcAllocObjectMultiM",
 		"runtime.gcAllocObjectSlow",
 		"runtime.gcAllocSmallRefill",
 		"runtime.gcFlushTLABBin",
@@ -320,7 +319,6 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 			prunedIdx := newAsmIndex(prunedAsm, tc.arch)
 			for _, fnSym := range []string{
 				"runtime.gcAllocObject",
-				"runtime.gcAllocObjectMultiM",
 				"runtime.gcAllocObjectSlow",
 				"runtime.gcAllocSmallRefill",
 				"runtime.gcFlushTLABBin",
@@ -339,7 +337,7 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 				}
 			}
 
-			for _, hotSym := range []string{"runtime.gcAllocObject", "runtime.gcAllocObjectMultiM", "runtime.gcAllocObjectSlow", "runtime.gcFlushTLABBin"} {
+			for _, hotSym := range []string{"runtime.gcAllocObject", "runtime.gcAllocObjectSlow", "runtime.gcFlushTLABBin"} {
 				eFn, ferr := enabledIdx.parseFunc(hotSym)
 				if ferr != nil {
 					t.Fatalf("[%s/%s] parse enabled %s: %v", tc.goos, tc.goarch, hotSym, ferr)

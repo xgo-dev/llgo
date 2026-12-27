@@ -154,51 +154,43 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		})
 	}
 
-	// 3. gcAllocObject / gcAllocObjectMultiM fast paths must stay lock-free and
-	// free of global counter/phase/STW touches, and gcAllocObject must route
-	// single-M directly through gMainM without referencing gTLS (preventing LLVM
-	// SimplifyCFG from hoisting Darwin TLV calls onto the single-M path).
+	// 3. Unified gcAllocObject fast path must stay lock-free, atomic-free, and
+	// free of global counter/phase/STW/rtSingleMainM touches, reading the
+	// owning M's TLAB directly via register-pinned gTLS.mcache.
 	mcacheFuncs := parseFileFuncs("gc_mcache.go")
+	if mcacheFuncs["gcAllocObjectMultiM"] != nil {
+		t.Errorf("gc_mcache.go must retire legacy gcAllocObjectMultiM wrapper")
+	}
 	forbid := map[string]bool{
 		"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
 		"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
-		"gcSTWRequested": true, "rtAtomicLoad32": true,
+		"gcSTWRequested": true, "rtAtomicLoad32": true, "rtSingleMainM": true,
 		"mprofNextSample": true, "mprofRate": true, "tlabCharged": true,
 		"gcMProfCharge": true, "gcMProfSample": true, "gcMProfSize": true,
 		"gcMProfTLABScale": true, "gcMProfExpRand": true, "gcMProfBacktrace": true,
 		"gcMProfLock": true,
 	}
-	for _, fastName := range []string{"gcAllocObject", "gcAllocObjectMultiM"} {
-		fn := mcacheFuncs[fastName]
-		if fn == nil {
-			t.Fatalf("gc_mcache.go missing %s", fastName)
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				if forbid[id.Name] {
-					t.Errorf("gc_mcache.go:%s fast path must not touch %s", fastName, id.Name)
-				}
-				if fastName == "gcAllocObject" && id.Name == "gTLS" {
-					t.Errorf("gc_mcache.go:gcAllocObject must not reference gTLS directly (dispatch to //go:noinline gcAllocObjectMultiM)")
-				}
-			}
-			return true
-		})
+	fn := mcacheFuncs["gcAllocObject"]
+	if fn == nil {
+		t.Fatal("gc_mcache.go missing gcAllocObject")
 	}
-	foundSingleMainM, foundMainM := false, false
-	ast.Inspect(mcacheFuncs["gcAllocObject"].Body, func(n ast.Node) bool {
+	foundGTLS, foundMCache := false, false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok {
-			if id.Name == "rtSingleMainM" {
-				foundSingleMainM = true
+			if forbid[id.Name] {
+				t.Errorf("gc_mcache.go:gcAllocObject fast path must not touch %s", id.Name)
 			}
-			if id.Name == "gMainM" {
-				foundMainM = true
+			if id.Name == "gTLS" {
+				foundGTLS = true
+			}
+			if id.Name == "mcache" {
+				foundMCache = true
 			}
 		}
 		return true
 	})
-	if !foundSingleMainM || !foundMainM {
-		t.Fatalf("gc_mcache.go:gcAllocObject must check rtSingleMainM and use gMainM (rtSingleMainM=%v gMainM=%v)", foundSingleMainM, foundMainM)
+	if !foundGTLS || !foundMCache {
+		t.Fatalf("gc_mcache.go:gcAllocObject must read gTLS.mcache directly (gTLS=%v mcache=%v)", foundGTLS, foundMCache)
 	}
 
 	// 3b. gcAllocLarge must recycle from gcIdleLarge and zero outside gcHeapLock,
@@ -696,7 +688,7 @@ func TestRuntimeMCacheMemProfileZeroOverheadIR(t *testing.T) {
 			if cerr != nil {
 				t.Fatalf("CompileCGU(%s/%s): %v", tc.goos, tc.goarch, cerr)
 			}
-			for _, fnName := range []string{"runtime.gcAllocObject", "runtime.gcAllocObjectMultiM"} {
+			for _, fnName := range []string{"runtime.gcAllocObject"} {
 				body, ok := extractMProfIRFunc(out.IR, fnName)
 				if !ok {
 					t.Fatalf("missing IR body for %s", fnName)

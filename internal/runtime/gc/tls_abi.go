@@ -23,25 +23,32 @@ const (
 // target with Go pointer-storage width goWordSize (4 or 8) and physical C
 // address width physAddrSize (4 or 8).
 //
-// Canonical hot prefix shared across Stage 5 (internal/coro), Stage 6
-// (internal/lower), and runtime/overlay (_files/runtime/sched.go):
+// Canonical single-cache-line layout shared across Stage 5 (internal/coro),
+// Stage 6 (internal/lower), and runtime/overlay (_files/runtime/sched.go):
 //
-//	GCFrame    @ 0
-//	SuspFrame  @ 1 * goWordSize
-//	CurM       @ 2 * goWordSize  (*mState, with atomic CState at offset 0)
-//	CurG       @ 3 * goWordSize
-//	ClosureCtx @ 4 * goWordSize
+//	GCFrame     @ 0
+//	SuspFrame   @ 1 * goWordSize
+//	CurM        @ 2 * goWordSize  (*mState, with atomic CState at offset 0)
+//	CurG        @ 3 * goWordSize
+//	ClosureCtx  @ 4 * goWordSize
+//	CurP        @ 5 * goWordSize  (*pState, cached active P)
+//	MCache      @ 6 * goWordSize  (&mp.tlab[0], cached per-M TLAB table)
+//	PreemptFlag @ 7 * goWordSize  (uint32, per-M atomic preemption flag)
+//	_pad        @ 7 * goWordSize + 4 (uint32, pads 64-bit tlsState to exact 64B)
 type TLSLayout struct {
-	WordSize         int64
-	AddrSize         int64
-	GCFrameOffset    int64 // *ShadowFrame (precise shadow stack top)
-	SuspFrameOffset  int64 // unsafe.Pointer (temporary 2-symbol coro suspend frame)
-	CurMOffset       int64 // *mState (current OS thread M; m.cState lives at offset 0)
-	CurGOffset       int64 // unsafe.Pointer (current *g)
-	ClosureCtxOffset int64 // unsafe.Pointer (fallback closure env slot)
-	MCStateOffset    int64 // uint32 offset of atomic CState word inside *mState (0)
-	Size             int64
-	Align            int64
+	WordSize          int64
+	AddrSize          int64
+	GCFrameOffset     int64 // *ShadowFrame (precise shadow stack top)
+	SuspFrameOffset   int64 // unsafe.Pointer (temporary 2-symbol coro suspend frame)
+	CurMOffset        int64 // *mState (current OS thread M; m.cState lives at offset 0)
+	CurGOffset        int64 // unsafe.Pointer (current *g)
+	ClosureCtxOffset  int64 // unsafe.Pointer (closure env slot)
+	CurPOffset        int64 // unsafe.Pointer (cached active *pState)
+	MCacheOffset      int64 // unsafe.Pointer (cached &mp.tlab[0])
+	PreemptFlagOffset int64 // uint32 (per-M atomic preemption flag)
+	MCStateOffset     int64 // uint32 offset of atomic CState word inside *mState (0)
+	Size              int64
+	Align             int64
 }
 
 // TLSLayoutForTarget computes the canonical runtime.tlsState layout for a target.
@@ -53,16 +60,19 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 		panic("gc: unsupported physical address size")
 	}
 	return TLSLayout{
-		WordSize:         goWordSize,
-		AddrSize:         physAddrSize,
-		GCFrameOffset:    0,
-		SuspFrameOffset:  goWordSize,
-		CurMOffset:       2 * goWordSize,
-		CurGOffset:       3 * goWordSize,
-		ClosureCtxOffset: 4 * goWordSize,
-		MCStateOffset:    0,
-		Size:             5 * goWordSize,
-		Align:            goWordSize,
+		WordSize:          goWordSize,
+		AddrSize:          physAddrSize,
+		GCFrameOffset:     0,
+		SuspFrameOffset:   goWordSize,
+		CurMOffset:        2 * goWordSize,
+		CurGOffset:        3 * goWordSize,
+		ClosureCtxOffset:  4 * goWordSize,
+		CurPOffset:        5 * goWordSize,
+		MCacheOffset:      6 * goWordSize,
+		PreemptFlagOffset: 7 * goWordSize,
+		MCStateOffset:     0,
+		Size:              7*goWordSize + 8,
+		Align:             goWordSize,
 	}
 }
 

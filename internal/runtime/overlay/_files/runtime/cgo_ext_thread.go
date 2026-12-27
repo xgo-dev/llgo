@@ -272,6 +272,9 @@ func rtAttachForeignM() *mState {
 		// gcSTWPark inside rtExitIdleM, gcSTWPark parks mp (not gMainM!).
 		// mp.tls stays nil until rtExitIdleM returns safely outside STW.
 		gTLS.m = mp
+		gTLS.p = nil
+		gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
+		gTLS.preemptFlag = 0
 		rtExitIdleM(mp)
 	} else {
 		sz, ok := gcExtAlignPage(unsafe.Sizeof(gcExtThreadNode{}))
@@ -300,6 +303,9 @@ func rtAttachForeignM() *mState {
 		node.extG.m = mp
 		node.extG.status = gIdle
 		gTLS.m = mp
+		gTLS.p = nil
+		gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
+		gTLS.preemptFlag = 0
 		rtRegisterM(mp)
 		rtExitIdleM(mp)
 	}
@@ -323,6 +329,9 @@ func rtAttachForeignM() *mState {
 	gTLS.closureCtx = nil
 	gTLS.curG = unsafe.Pointer(&node.extG)
 	gTLS.m = mp
+	gTLS.p = nil
+	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
+	gTLS.preemptFlag = 0
 	mp.tls = &gTLS
 	rtExtCallbackBegin(mp)
 	return mp
@@ -438,7 +447,7 @@ func cgocallbackEnter() int32 {
 //go:nosplit
 func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 	if mp.id < 0 {
-		if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+		if pp := rtClearMP(mp); pp != nil {
 			rtReleasePCommon(mp, pp, true, true)
 		}
 	}
@@ -592,9 +601,10 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	// Bind gTLS.m before rtExitIdleM so any gcSTWPark parks mp, not gMainM,
 	// and synchronize with any active STW before detaching mp.tls.
 	gTLS.m = mp
+	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
 	rtExitIdleM(mp)
 
-	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
+	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	rtLockedWorkerLeave(&node.extG)
@@ -603,10 +613,8 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	node.extG.status = gIdle
 	node.extG.gcFrame = nil
 	rtResetGInlineFields(&node.extG)
-	mp.activePanic = nil
-	mp.cbUnwindRoot = nil
-	mp.mainWaitRoot = nil
-	mp.pendingUnwindEx = nil
+	mp.ehPanic, mp.ehSlot, mp.activePanic = nil, nil, nil
+	mp.cbUnwindRoot, mp.mainWaitRoot, mp.pendingUnwindEx = nil, nil, nil
 	mp.completedRetSize = 0
 	mp.stackLo = 0
 	mp.stackHi = 0
@@ -621,6 +629,9 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	gTLS.gcFrame = nil
 	gTLS.suspFrame = nil
 	gTLS.closureCtx = nil
+	gTLS.p = nil
+	gTLS.mcache = nil
+	gTLS.preemptFlag = 0
 
 	rtAtomicXadd64(&gcExtThreadDetaches, 1)
 	gcExtMLock.lock()

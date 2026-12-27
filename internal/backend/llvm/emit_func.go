@@ -188,8 +188,12 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 }
 
 func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
+	emitted := 0
 	for i, p := range sig.Params {
-		if i > 0 {
+		if e.omitZeroSizedGoParam(sig.CallConv, sig.Params, i, p.TypeID) {
+			continue
+		}
+		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
 		tyStr, err := e.llvmType(p.TypeID)
@@ -205,9 +209,10 @@ func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
 			e.out.WriteString(" %p")
 			e.out.WriteString(strconv.Itoa(i))
 		}
+		emitted++
 	}
 	if sig.Variadic {
-		if len(sig.Params) > 0 {
+		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
 		e.out.WriteString("...")
@@ -283,7 +288,12 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 						}
 					}
 				} else {
-					fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+					pIdx := int(v.AuxInt)
+					if e.omitZeroSizedGoParam(fn.Spec.Sig.CallConv, fn.Spec.Sig.Params, pIdx, v.TypeID) {
+						fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+					} else {
+						fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+					}
 				}
 				fs.isInlineVal[idx] = true
 			case lir.OpConstInt:

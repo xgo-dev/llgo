@@ -185,15 +185,25 @@ func TestPreemptLoopIRAndAsmGates(t *testing.T) {
 			if callAsm == "" {
 				t.Fatalf("missing CountedCallLoop %s asm", tc.triple)
 			}
-			hdrBlk := extractInnerLoopHeaderBlock(callAsm)
+			hdrBlk, loopBlks := extractInnerLoopBlocks(callAsm)
 			if hdrBlk == "" {
 				t.Fatalf("CountedCallLoop %s asm missing inner loop header:\n%s", tc.triple, callAsm)
 			}
-			if !tc.strideRE.MatchString(hdrBlk) {
-				t.Fatalf("CountedCallLoop %s loop header missing strided 1024-iter test:\n%s", tc.triple, hdrBlk)
-			}
 			if strings.Contains(hdrBlk, "rtPreemptFlag") || strings.Contains(hdrBlk, "preemptCheck") || strings.Contains(hdrBlk, "preemptPoll") {
 				t.Fatalf("CountedCallLoop %s loop header must not load rtPreemptFlag or call preemptCheck directly:\n%s", tc.triple, hdrBlk)
+			}
+			strideBlk := ""
+			for _, blk := range loopBlks {
+				if tc.strideRE.MatchString(blk) {
+					strideBlk = blk
+					break
+				}
+			}
+			if strideBlk == "" {
+				t.Fatalf("CountedCallLoop %s inner loop missing strided 1024-iter test:\n%s", tc.triple, strings.Join(loopBlks, "\n---\n"))
+			}
+			if strings.Contains(strideBlk, "rtPreemptFlag") || strings.Contains(strideBlk, "preemptCheck") || strings.Contains(strideBlk, "preemptPoll") {
+				t.Fatalf("CountedCallLoop %s strided loop block must not load rtPreemptFlag or call preemptCheck directly:\n%s", tc.triple, strideBlk)
 			}
 			if !strings.Contains(callAsm, "rtPreemptFlag") || !strings.Contains(callAsm, "preemptCheck") {
 				t.Fatalf("CountedCallLoop %s asm missing cold rtPreemptFlag / preemptCheck block:\n%s", tc.triple, callAsm)
@@ -437,29 +447,45 @@ func extractAsmSection(asm, sym string, darwin bool) string {
 	return b.String()
 }
 
-func extractInnerLoopHeaderBlock(fnAsm string) string {
+func extractInnerLoopBlocks(fnAsm string) (string, []string) {
 	lines := strings.Split(fnAsm, "\n")
-	start := -1
+	isBlockStart := func(tr string) bool {
+		return strings.HasPrefix(tr, "LBB") || strings.HasPrefix(tr, ".LBB") ||
+			strings.HasPrefix(tr, "; %bb.") || strings.HasPrefix(tr, "# %bb.")
+	}
+	collectBlock := func(start int) (string, int) {
+		var b strings.Builder
+		i := start + 1
+		for ; i < len(lines); i++ {
+			tr := strings.TrimSpace(lines[i])
+			if isBlockStart(tr) {
+				break
+			}
+			b.WriteString(lines[i])
+			b.WriteByte('\n')
+		}
+		return b.String(), i
+	}
+	hdrIdx := -1
 	for i, l := range lines {
 		if strings.Contains(l, "=>This Inner Loop Header:") {
-			start = i
+			hdrIdx = i
 			break
 		}
 	}
-	if start < 0 {
-		return ""
+	if hdrIdx < 0 {
+		return "", nil
 	}
-	var b strings.Builder
-	for i := start + 1; i < len(lines); i++ {
-		tr := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(tr, "LBB") || strings.HasPrefix(tr, ".LBB") ||
-			strings.HasPrefix(tr, "; %bb.") || strings.HasPrefix(tr, "# %bb.") {
-			break
+	hdrBlk, next := collectBlock(hdrIdx)
+	blocks := []string{hdrBlk}
+	for i := next; i < len(lines); i++ {
+		if strings.Contains(lines[i], "in Loop: Header=") && strings.Contains(lines[i], "Depth=1") {
+			blk, end := collectBlock(i)
+			blocks = append(blocks, blk)
+			i = end - 1
 		}
-		b.WriteString(lines[i])
-		b.WriteByte('\n')
 	}
-	return b.String()
+	return hdrBlk, blocks
 }
 
 func TestVerifyStridedPreemptIRSwitchInLoop(t *testing.T) {

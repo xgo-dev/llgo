@@ -20,15 +20,13 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		return fmt.Errorf("llvm: %s %s OpCall requires non-empty AuxSym", fs.fn.Spec.Sym, v)
 	}
 	callee := e.definedFuncs[v.AuxSym]
-	if e.tryEmitColdRuntimeTLSPtrCall(fs, v, callee, isInvoke) {
-		return nil
-	}
 	retTy, err := e.llvmType(v.TypeID)
 	if err != nil {
 		return err
 	}
 
 	var cc string
+	var callConv lir.CallConv
 	var explicitFnTy string
 	var paramSpecs []lir.ParamSpec
 	if callee != nil {
@@ -39,7 +37,8 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		if v.Type().Kind() == lir.PhysVoid {
 			retTy = calleeRetTy
 		}
-		cc, err = e.llvmCallConv(callee.Spec.Sig.CallConv)
+		callConv = callee.Spec.Sig.CallConv
+		cc, err = e.llvmCallConv(callConv)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
@@ -66,7 +65,7 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	} else {
 		callSig, hasCallSig := fs.fn.CallSig(v.ID)
 		decl, hasDecl := e.autoFuncs[v.AuxSym]
-		callConv := e.resolveCallConv(v, callSig, hasCallSig, hasDecl)
+		callConv = e.resolveCallConv(v, callSig, hasCallSig, hasDecl)
 		cc, err = e.llvmCallConv(callConv)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
@@ -154,11 +153,15 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	}
 	e.out.WriteString(quoteSym(v.AuxSym))
 	e.out.WriteByte('(')
+	emitted := 0
 	for i := 0; i < v.NumArgs(); i++ {
-		if i > 0 {
+		a := v.Arg(i)
+		if e.omitZeroSizedGoParam(callConv, paramSpecs, i, a.TypeID) {
+			continue
+		}
+		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
-		a := v.Arg(i)
 		at, err := e.llvmType(a.TypeID)
 		if err != nil {
 			return err
@@ -172,6 +175,7 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		}
 		e.out.WriteByte(' ')
 		e.out.WriteString(fs.valExpr[int(a.ID)])
+		emitted++
 	}
 	e.out.WriteByte(')')
 	if v.Flags&FlagCold != 0 {
@@ -212,13 +216,18 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
 
-	argTys := make([]string, v.NumArgs()-1)
+	argTys := make([]string, 0, v.NumArgs()-1)
+	argKeep := make([]int, 0, v.NumArgs()-1)
 	for i := 1; i < v.NumArgs(); i++ {
+		if hasCallSig && e.omitZeroSizedGoParam(callConv, callSig.Params, i-1, v.Arg(i).TypeID) {
+			continue
+		}
 		at, err := e.llvmType(v.Arg(i).TypeID)
 		if err != nil {
 			return err
 		}
-		argTys[i-1] = at
+		argTys = append(argTys, at)
+		argKeep = append(argKeep, i)
 	}
 
 	e.out.WriteString("  ")
@@ -248,11 +257,11 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 	e.out.WriteString(") ")
 	e.out.WriteString(fs.valExpr[int(fnPtr.ID)])
 	e.out.WriteByte('(')
-	for i := 1; i < v.NumArgs(); i++ {
-		if i > 1 {
+	for ki, i := range argKeep {
+		if ki > 0 {
 			e.out.WriteString(", ")
 		}
-		e.out.WriteString(argTys[i-1])
+		e.out.WriteString(argTys[ki])
 		if hasCallSig && i-1 < len(callSig.Params) {
 			if pa := e.formatParamAttrs(callSig.Params[i-1]); pa != "" {
 				e.out.WriteByte(' ')

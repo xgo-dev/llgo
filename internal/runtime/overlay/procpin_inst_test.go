@@ -58,12 +58,8 @@ func auditProcPinLIR(t *testing.T, label string, cgu *lir.CGU) {
 			for vi := range blk.NumValues() {
 				v := blk.Value(vi)
 				switch v.Op {
-				case lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpAtomicStore:
+				case lir.OpAtomicLoad, lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpAtomicStore:
 					t.Errorf("[%s] %s emitted forbidden atomic op %v", label, fnName, v.Op)
-				case lir.OpAtomicLoad:
-					if ord := lir.AtomicOrdering(v.AuxInt); ord != lir.OrderMonotonic {
-						t.Errorf("[%s] %s emitted strong atomic load %v, want only relaxed rtSingleMainM check", label, fnName, ord)
-					}
 				case lir.OpFence:
 					t.Errorf("[%s] %s emitted forbidden fence op", label, fnName)
 				case lir.OpCall:
@@ -73,8 +69,8 @@ func auditProcPinLIR(t *testing.T, label string, cgu *lir.CGU) {
 						t.Errorf("[%s] %s calls unexpected %s", label, fnName, v.AuxSym)
 					}
 				case lir.OpSymAddr:
-					if removedSyms[v.AuxSym] {
-						t.Errorf("[%s] %s still references removed global %s", label, fnName, v.AuxSym)
+					if removedSyms[v.AuxSym] || v.AuxSym == "runtime.gTLS" || v.AuxSym == "runtime.rtSingleMainM" {
+						t.Errorf("[%s] %s still references forbidden/removed global %s", label, fnName, v.AuxSym)
 					}
 				case lir.OpFieldPtr:
 					if v.AuxSym == "locks" {
@@ -98,7 +94,7 @@ func auditProcPinLIR(t *testing.T, label string, cgu *lir.CGU) {
 	auditOne("runtime.rtSyncProcUnpin", "runtime.rtSyncProcUnpinSlow")
 }
 
-func auditProcPinZeroAtomicAsm(fn *asmFunc, slowSym string, maxSingleInsts, maxMultiInsts int) (singleInsts, multiInsts int, errs []string) {
+func auditProcPinZeroAtomicAsm(fn *asmFunc, slowSym string, maxFastInsts int) (fastInsts int, errs []string) {
 	ws := fn.wholeStats()
 	if ws.barriers != 0 {
 		errs = append(errs, fmt.Sprintf("whole function has %d memory barrier(s), want 0", ws.barriers))
@@ -116,8 +112,10 @@ func auditProcPinZeroAtomicAsm(fn *asmFunc, slowSym string, maxSingleInsts, maxM
 				errs = append(errs, fmt.Sprintf("block %d contains forbidden memory xchg %q", i, in.raw))
 			}
 		}
-		if fn.blockHasSym(i, "rtPoolFast") || fn.blockHasSym(i, "rtPoolBorrow") || fn.blockHasSym(i, "rtProcsShrinking") {
-			errs = append(errs, fmt.Sprintf("block %d references removed slow-flag/borrow global", i))
+		for _, sym := range []string{"rtPoolFast", "rtPoolBorrow", "rtProcsShrinking", "rtSingleMainM", "gMainM", "gTLS", "tlv_get_addr", "__llgo.tls.cold"} {
+			if fn.blockHasSym(i, sym) {
+				errs = append(errs, fmt.Sprintf("block %d references forbidden/legacy symbol %s", i, sym))
+			}
 		}
 	}
 	for _, c := range append(ws.directCalls, ws.tailCalls...) {
@@ -126,71 +124,24 @@ func auditProcPinZeroAtomicAsm(fn *asmFunc, slowSym string, maxSingleInsts, maxM
 		}
 	}
 
+	// Unified single-M / multi-M owner fast path runs purely off swiftself %tls
+	// (x20/r13) to ret without calling slowSym.
 	noSlow := func(id int) bool { return !fn.blockCalls(id, slowSym) }
-	// Single-M fast path passes through gMainM without calling slowSym.
-	mainBlk := -1
-	for i := range fn.blocks {
-		if fn.blockHasSym(i, "gMainM") {
-			mainBlk = i
-			break
-		}
-	}
-	if mainBlk < 0 {
-		errs = append(errs, "missing single-M gMainM fast-path block")
+	path, ok := fn.shortestPath(0, fn.blockEndsWithRet, noSlow)
+	if !ok {
+		errs = append(errs, "could not trace unified swiftself fast path to ret without slow call")
 	} else {
-		p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == mainBlk }, func(id int) bool {
-			return noSlow(id) && (id == mainBlk || !fn.blockEndsWithRet(id))
-		})
-		p2, ok2 := fn.shortestPath(mainBlk, fn.blockEndsWithRet, noSlow)
-		if !ok1 || !ok2 {
-			errs = append(errs, "could not trace single-M fast path through gMainM to ret")
-		} else {
-			full := append(append([]int(nil), p1...), p2[1:]...)
-			st := fn.statsForPath(full, false)
-			singleInsts = st.insts
-			if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
-				errs = append(errs, fmt.Sprintf("single-M fast path has barriers=%d atoms=%d calls=%v tails=%v, want all 0",
-					st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
-			}
-			if singleInsts > maxSingleInsts {
-				errs = append(errs, fmt.Sprintf("single-M fast path = %d insts, budget <= %d", singleInsts, maxSingleInsts))
-			}
+		st := fn.statsForPath(path, false)
+		fastInsts = st.insts
+		if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
+			errs = append(errs, fmt.Sprintf("unified fast path has barriers=%d atoms=%d calls=%v tails=%v, want all 0",
+				st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
+		}
+		if fastInsts > maxFastInsts {
+			errs = append(errs, fmt.Sprintf("unified fast path = %d insts, budget <= %d", fastInsts, maxFastInsts))
 		}
 	}
-
-	// Multi-M owner fast path goes through gTLS (avoiding gMainM and slowSym) to ret.
-	tlsBlk := -1
-	for i := range fn.blocks {
-		if fn.blockHasSym(i, "gTLS") {
-			tlsBlk = i
-			break
-		}
-	}
-	if tlsBlk < 0 {
-		errs = append(errs, "missing multi-M gTLS owner fast-path block")
-	} else {
-		noMainOrSlow := func(id int) bool { return noSlow(id) && id != mainBlk }
-		p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == tlsBlk }, func(id int) bool {
-			return noMainOrSlow(id) && (id == tlsBlk || !fn.blockEndsWithRet(id))
-		})
-		p2, ok2 := fn.shortestPath(tlsBlk, fn.blockEndsWithRet, noMainOrSlow)
-		if !ok1 || !ok2 {
-			errs = append(errs, "could not trace multi-M owner fast path through gTLS to ret without slow call")
-		} else {
-			full := append(append([]int(nil), p1...), p2[1:]...)
-			st := fn.statsForPath(full, false)
-			multiInsts = st.insts
-			if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
-				errs = append(errs, fmt.Sprintf("multi-M owner fast path has barriers=%d atoms=%d calls=%v tails=%v, want all 0",
-					st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
-			}
-			if multiInsts > maxMultiInsts {
-				errs = append(errs, fmt.Sprintf("multi-M owner fast path = %d insts, budget <= %d", multiInsts, maxMultiInsts))
-			}
-		}
-	}
-
-	return singleInsts, multiInsts, errs
+	return fastInsts, errs
 }
 
 func TestProcPinForbiddenRMWClassifier(t *testing.T) {
@@ -298,7 +249,7 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 			if perr != nil {
 				t.Fatalf("%s: %v", tc.triple, perr)
 			}
-			pinSingle, pinMulti, errs := auditProcPinZeroAtomicAsm(pinFn, "runtime.rtSyncProcPinSlow", 14, 24)
+			pinInsts, errs := auditProcPinZeroAtomicAsm(pinFn, "runtime.rtSyncProcPinSlow", 12)
 			for _, e := range errs {
 				t.Errorf("[%s] runtime.rtSyncProcPin: %s", tc.triple, e)
 			}
@@ -307,13 +258,13 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 			if uerr != nil {
 				t.Fatalf("%s: %v", tc.triple, uerr)
 			}
-			unpinSingle, unpinMulti, uerrs := auditProcPinZeroAtomicAsm(unpinFn, "runtime.rtSyncProcUnpinSlow", 16, 22)
+			unpinInsts, uerrs := auditProcPinZeroAtomicAsm(unpinFn, "runtime.rtSyncProcUnpinSlow", 14)
 			for _, e := range uerrs {
 				t.Errorf("[%s] runtime.rtSyncProcUnpin: %s", tc.triple, e)
 			}
 
-			t.Logf("[%s] STW-shrink zero-atomic procPin inst counts: rtSyncProcPin(single=%d multi=%d) rtSyncProcUnpin(single=%d multi=%d)",
-				tc.triple, pinSingle, pinMulti, unpinSingle, unpinMulti)
+			t.Logf("[%s] unified swiftself zero-atomic procPin inst counts: rtSyncProcPin=%d rtSyncProcUnpin=%d",
+				tc.triple, pinInsts, unpinInsts)
 		})
 	}
 }

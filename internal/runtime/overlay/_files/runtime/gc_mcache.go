@@ -568,58 +568,31 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 	return p
 }
 
-// gcAllocObjectMultiM is the multi-M per-thread TLAB fast path. Kept
-// //go:noinline so LLVM SimplifyCFG cannot speculatively hoist Darwin TLV
-// calls (gTLS.m) onto gcAllocObject's single-M fast path.
-//
-//go:noinline
-//go:nosplit
-func gcAllocObjectMultiM(size uintptr, noscan bool) unsafe.Pointer {
-	mp := gTLS.m
-	if mp != nil && size <= 512 && !gcMProfDirect() {
-		cls := int(gcSmallClassTable[((size-1)>>3)&63])
-		bin := cls << 1
-		if noscan {
-			bin |= 1
-		}
-		p := mp.tlab[bin][0]
-		end := mp.tlab[bin][1]
-		if uintptr(p) < uintptr(end) {
-			mp.tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
-			return p
-		}
-	}
-	return gcAllocObjectSlow(mp, size, noscan)
-}
-
-// gcAllocObject is the lock-free per-M TLAB fast path for small allocations
-// (<= 512 B, both scan and noscan): zero locks, zero atomics, zero global
-// counter touches, straight-line bump pointer on gMainM.tlab[bin] in single-M
-// mode (zero Darwin TLV call) and tail-call dispatch to gcAllocObjectMultiM
-// once multi-M is enabled.
+// gcAllocObject is the unified lock-free per-M TLAB fast path for small
+// allocations (<= 512 B, both scan and noscan): zero locks, zero atomics, zero
+// global counter touches, reading the owning M's TLAB array directly from
+// register-pinned gTLS.mcache in both single-M and multi-M modes.
 //
 //go:nosplit
 func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	if rtSingleMainM == 0 {
-		return gcAllocObjectMultiM(size, noscan)
-	}
-	if size <= 512 && !gcMProfDirect() {
+	tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
+	if tlab != nil && size <= 512 && !gcMProfDirect() {
 		cls := int(gcSmallClassTable[((size-1)>>3)&63])
 		bin := cls << 1
 		if noscan {
 			bin |= 1
 		}
-		p := gMainM.tlab[bin][0]
-		end := gMainM.tlab[bin][1]
+		p := tlab[bin][0]
+		end := tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
-			gMainM.tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
+			tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
 			return p
 		}
 	}
-	return gcAllocObjectSlow(&gMainM, size, noscan)
+	return gcAllocObjectSlow(gTLS.m, size, noscan)
 }
 
 // --- Exact TLAB Tail Rollback & Worker Retirement Flush ---

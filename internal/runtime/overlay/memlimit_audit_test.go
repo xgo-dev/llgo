@@ -136,11 +136,10 @@ func TestMemLimitRuntimeInvariantsAndZeroFastPathOverhead(t *testing.T) {
 		})
 	}
 
-	// Verify LIR of gcAllocObject and gcAllocObjectMultiM contains zero
-	// references to GOMEMLIMIT / CPU-limiter globals or helpers, and zero
-	// atomic operations on the TLAB fast path.
+	// Verify LIR of unified gcAllocObject contains zero references to
+	// GOMEMLIMIT / CPU-limiter globals or helpers, and zero atomic operations.
 	cgu := compileRuntimeOverlayCGU(t, spec)
-	for _, sym := range []string{"runtime.gcAllocObject", "runtime.gcAllocObjectMultiM"} {
+	for _, sym := range []string{"runtime.gcAllocObject"} {
 		fn := cgu.Func(sym)
 		if fn == nil {
 			t.Fatalf("missing LIR function %s", sym)

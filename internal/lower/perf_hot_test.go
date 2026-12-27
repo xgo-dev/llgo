@@ -622,12 +622,16 @@ func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
 	if countCallSym(fnL, "runtime.tlsPtr") != 0 {
 		t.Fatalf("LeafWB emitted unexpected runtime.tlsPtr")
 	}
+	wantWBArity := 2
+	if lower.TargetSupportsSwiftSelfTLS(spec) {
+		wantWBArity = 3
+	}
 	for bi := range fnL.NumBlocks() {
 		b := fnL.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := fnL.Value(b.ValueID(vi))
-			if v.Op == lir.OpCall && (v.AuxSym == "__llgo.inline.gcWriteBarrier" || v.AuxSym == "__llgo.inline.gcWriteBarrierRange") && v.NumArgs() != 2 {
-				t.Fatalf("%s arity = %d, want 2", v.AuxSym, v.NumArgs())
+			if v.Op == lir.OpCall && (v.AuxSym == "__llgo.inline.gcWriteBarrier" || v.AuxSym == "__llgo.inline.gcWriteBarrierRange") && v.NumArgs() != wantWBArity {
+				t.Fatalf("%s arity = %d, want %d", v.AuxSym, v.NumArgs(), wantWBArity)
 			}
 		}
 	}

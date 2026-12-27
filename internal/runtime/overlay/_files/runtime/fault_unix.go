@@ -511,10 +511,11 @@ func ehRecoverFrameAt(st *ehRecoverWalkState, idx int) *ehRecoverFrame {
 //
 //go:noinline
 func ehRecoverDirect() any {
-	slot := gActiveEHSlot
-	if slot == nil {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil {
 		return nil
 	}
+	slot := (*llgoEHSlot)(mp.ehSlot)
 
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	var st ehRecoverWalkState

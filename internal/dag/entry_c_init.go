@@ -180,10 +180,27 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 	)
 
 	uniqueInits := dedupeNonEmptySyms(initSyms)
+	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec) && len(uniqueInits) > 0
+	var initParams []lir.ParamSpec
+	if useSwiftSelf {
+		tlsLayout := gc.TLSLayoutForTarget(addrSize, addrSize)
+		initParams = []lir.ParamSpec{{
+			TypeID:     tyPtr,
+			Attr:       lir.ParamSwiftSelf | lir.ParamNonNull,
+			DerefBytes: tlsLayout.Size,
+		}}
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:        "runtime.gTLS",
+			TypeID:     tyI8,
+			Linkage:    lir.LinkExternal,
+			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+		})
+	}
 	for _, sym := range uniqueInits {
 		cgu.AddFunc(lir.FuncSpec{
 			Sym:     sym,
-			Sig:     lir.FuncSig{CallConv: lir.CCGo},
+			Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: initParams},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
 		})
@@ -244,8 +261,16 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 	// b4: mark current thread as initializing, run uniqueInits once, clear flag, publish state = 2 (release).
 	c1i8 := bDoInit.AddValue(lir.OpConstInt, tyI8, 1, "")
 	bDoInit.AddValue(lir.OpStore, tyVoid, 1, "", inProgAddr.ID, c1i8.ID)
+	var tlsVal *lir.Value
+	if useSwiftSelf {
+		tlsVal = bDoInit.AddValue(lir.OpSymAddr, tyPtr, 0, "runtime.gTLS")
+	}
 	for _, sym := range uniqueInits {
-		bDoInit.AddValue(lir.OpCall, tyVoid, 0, sym)
+		if useSwiftSelf {
+			bDoInit.AddValue(lir.OpCall, tyVoid, 0, sym, tlsVal.ID)
+		} else {
+			bDoInit.AddValue(lir.OpCall, tyVoid, 0, sym)
+		}
 	}
 	bDoInit.AddValue(lir.OpStore, tyVoid, 1, "", inProgAddr.ID, c0i8.ID)
 	bDoInit.AddValue(lir.OpAtomicStore, tyVoid, lir.AtomicRelease, "", stateAddr.ID, c2.ID)

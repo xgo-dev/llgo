@@ -346,7 +346,7 @@ func rtStepG(gp *g) {
 	}
 	gcSTWCheck()
 
-	t := rtCurTLS()
+	t := &gTLS
 	mp := t.m
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	var prevEHPanic, prevEHSlot unsafe.Pointer
@@ -370,10 +370,10 @@ func rtStepG(gp *g) {
 	if mp.preemptInStepG == 0 {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 1)
 		preemptTracked = true
-		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 			rtPreemptOnStepStartWakeOrClear(mp)
 		}
-	} else if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+	} else if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 		rtPreemptOnStepEndClear(mp)
 	}
 
@@ -469,7 +469,7 @@ func rtStepG(gp *g) {
 	if preemptTracked {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
 	}
-	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+	if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
 		rtPreemptOnStepEndClear(mp)
 	}
 	mp.activeLoop = prevActive
