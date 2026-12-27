@@ -11,6 +11,12 @@
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
 !runtime/internal/clite/ffi/riscv32/libffi.a
+# Closed-source ESP-IDF/wakenet/opus/mbedtls archives shipped for baremetal builds
+!pkg/esp/internal/blobs/esp32c3/_lib/*.a
+!pkg/esp/internal/blobs/esp32s31/_lib/*.a
+!pkg/esp/internal/mbedtls/_lib-f/*.a
+!pkg/esp/internal/espsr/_lib/*.a
+!pkg/esp/internal/opus/_lib/*.a
 
 llgo
 test.db
