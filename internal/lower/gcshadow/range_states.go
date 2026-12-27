@@ -1,0 +1,184 @@
+package gcshadow
+
+import (
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func meetRangeState(a, b rangeState) rangeState {
+	if a == rangeUninit {
+		return b
+	}
+	if b == rangeUninit {
+		return a
+	}
+	if a == b {
+		return a
+	}
+	return rangeUnknown
+}
+
+// initRegionRangePlans computes each region's push-time initial range states,
+// immutable-RTTI flags, and forward per-block entry range states so back-to-back
+// safepoints emit zero redundant ShadowFrame.Ranges stores.
+func initRegionRangePlans(
+	preFn *lir.Func,
+	rpo []ssa.BlockID,
+	in *Input,
+	sp *shadowPlan,
+	rplan *rangeLivenessPlan,
+) [][]rangeState {
+	if rplan == nil || sp.maxRangeCount == 0 {
+		return nil
+	}
+	nBlocks := preFn.NumBlocks()
+	inState := make([][]rangeState, nBlocks)
+	for i := range sp.regions {
+		r := &sp.regions[i]
+		nr := len(r.ranges)
+		if nr == 0 {
+			continue
+		}
+		r.rangeInit = make([]rangeState, nr)
+		r.rangeRTTIConst = make([]bool, nr)
+		r.rangeConstRTTI = make([]rangeState, nr)
+		seenDead := make([]bool, nr)
+		seenStrong := make([]bool, nr)
+		seenDemand := make([]bool, nr)
+		for _, bid := range rpo {
+			if sp.regionOf[bid] != r.id {
+				continue
+			}
+			ob := preFn.Block(bid)
+			invokeCtrlID := ssa.NoValue
+			if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
+				invokeCtrlID = ob.Control(0)
+			}
+			for vi := range ob.NumValues() {
+				pv := ob.Value(vi)
+				prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
+					vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
+				if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+					continue
+				}
+				for ri, sr := range r.ranges {
+					switch rplan.stateAt(pv.ID, sr) {
+					case rangeDead:
+						seenDead[ri] = true
+					case rangeStrong:
+						seenStrong[ri] = true
+					case rangeDemand:
+						seenDemand[ri] = true
+					}
+				}
+			}
+		}
+		for ri := range nr {
+			switch {
+			case !seenStrong[ri] && !seenDemand[ri]:
+				r.rangeInit[ri] = rangeDead
+				r.rangeRTTIConst[ri] = true
+				r.rangeConstRTTI[ri] = rangeStrong
+			case !seenDead[ri] && !seenDemand[ri]:
+				r.rangeInit[ri] = rangeStrong
+				r.rangeRTTIConst[ri] = true
+				r.rangeConstRTTI[ri] = rangeStrong
+			case !seenDead[ri] && !seenStrong[ri]:
+				r.rangeInit[ri] = rangeDemand
+				r.rangeRTTIConst[ri] = true
+				r.rangeConstRTTI[ri] = rangeDemand
+			case !seenDemand[ri]:
+				r.rangeInit[ri] = rangeDead
+				r.rangeRTTIConst[ri] = true
+				r.rangeConstRTTI[ri] = rangeStrong
+			case !seenStrong[ri]:
+				r.rangeInit[ri] = rangeDead
+				r.rangeRTTIConst[ri] = true
+				r.rangeConstRTTI[ri] = rangeDemand
+			default:
+				r.rangeInit[ri] = rangeDead
+				r.rangeRTTIConst[ri] = false
+				r.rangeConstRTTI[ri] = rangeStrong
+			}
+		}
+		for _, bid := range rpo {
+			if sp.regionOf[bid] == r.id {
+				inState[bid] = make([]rangeState, nr)
+			}
+		}
+	}
+
+	queue := make([]ssa.BlockID, 0, len(rpo))
+	inQueue := make([]bool, nBlocks)
+	enqueue := func(b ssa.BlockID) {
+		if !inQueue[b] {
+			inQueue[b] = true
+			queue = append(queue, b)
+		}
+	}
+	for i := range sp.regions {
+		r := &sp.regions[i]
+		if len(r.ranges) == 0 {
+			continue
+		}
+		copy(inState[r.pushBlock], r.rangeInit)
+		enqueue(r.pushBlock)
+	}
+	if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && len(inState[in.DeferDrainBlk]) > 0 {
+		for ri := range inState[in.DeferDrainBlk] {
+			inState[in.DeferDrainBlk][ri] = rangeUnknown
+		}
+		enqueue(in.DeferDrainBlk)
+	}
+
+	cur := make([]rangeState, sp.maxRangeCount)
+	for head := 0; head < len(queue); head++ {
+		bid := queue[head]
+		inQueue[bid] = false
+		rid := sp.regionOf[bid]
+		if rid == 0 {
+			continue
+		}
+		r := &sp.regions[rid-1]
+		nr := len(r.ranges)
+		if nr == 0 {
+			continue
+		}
+		copy(cur[:nr], inState[bid])
+		ob := preFn.Block(bid)
+		invokeCtrlID := ssa.NoValue
+		if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
+			invokeCtrlID = ob.Control(0)
+		}
+		for vi := range ob.NumValues() {
+			pv := ob.Value(vi)
+			prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
+				vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
+			if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+				continue
+			}
+			for ri, sr := range r.ranges {
+				cur[ri] = rplan.stateAt(pv.ID, sr)
+			}
+		}
+		for si := range ob.NumSuccs() {
+			succ := ob.Succ(si)
+			if sp.regionOf[succ] != rid {
+				continue
+			}
+			dst := inState[succ]
+			changed := false
+			for ri := range nr {
+				m := meetRangeState(dst[ri], cur[ri])
+				if m != dst[ri] {
+					dst[ri] = m
+					changed = true
+				}
+			}
+			if changed {
+				enqueue(succ)
+			}
+		}
+	}
+	return inState
+}

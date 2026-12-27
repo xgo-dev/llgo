@@ -98,6 +98,7 @@ func gcMarkReset() {
 	}
 	gcMarkCur = &gcMarkBoot
 	gcMarkOverflow = false
+	gcStackObjReset()
 }
 
 //go:nosplit
@@ -157,6 +158,9 @@ func gcShade(ptr unsafe.Pointer) {
 	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
+		if gcStackObjLen > 0 {
+			gcShadeStackObject(ptr)
+		}
 		return
 	}
 	w := slot >> 6
@@ -181,6 +185,9 @@ func gcMarkOnly(ptr unsafe.Pointer) {
 	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
+		if gcStackObjLen > 0 {
+			gcShadeStackObject(ptr)
+		}
 		return
 	}
 	sp.markBits[slot>>6] |= uint64(1) << uint64(slot&63)
@@ -273,24 +280,6 @@ func gcRegisterRootTable(nodeRaw unsafe.Pointer) {
 	node.next = gcRootTables
 	gcRootTables = node
 	gcRootRegLock.unlock()
-}
-
-//go:nosplit
-func gcGrowUnmanagedTable(curPtr unsafe.Pointer, curLen, curCap, curOSB, entrySz uintptr) (newPtr unsafe.Pointer, newCap, newOSB uintptr, oldPtr unsafe.Pointer, oldOSB uintptr) {
-	newBytes, ok := gcAlignPage((curCap * 2) * entrySz)
-	if !ok {
-		rtOOM()
-	}
-	newPtr = osAllocPages(newBytes)
-	if newPtr == nil {
-		rtOOM()
-	}
-	memmove(newPtr, curPtr, curLen*entrySz)
-	if curOSB > 0 {
-		oldPtr = curPtr
-		oldOSB = curOSB
-	}
-	return newPtr, newBytes / entrySz, newBytes, oldPtr, oldOSB
 }
 
 //go:nosplit
@@ -461,7 +450,7 @@ func gcScanShadowStack(top *shadowFrame) {
 				rr := unsafe.Add(rangesBase, i*rangeSz)
 				base := *(*unsafe.Pointer)(rr)
 				rtti := *(*unsafe.Pointer)(unsafe.Add(rr, ptrSz))
-				if base == nil || rtti == nil {
+				if base == nil || rtti == nil || (uintptr(rtti)&1) != 0 {
 					continue
 				}
 				rt := (*rtABIType)(rtti)
@@ -541,6 +530,11 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 
 //go:nosplit
 func gcScanAllRoots() {
+	// 0. Pre-register and sort all demand-tagged stack objects across every M,
+	//    goroutine, external thread, and nested callback stack before shading
+	//    any roots so cross-chain pointers always resolve via O(log n) lookup.
+	gcCollectAllStackObjs()
+
 	// 1. Scan all registered Ms (main + workers) shadow stacks, transient
 	//    suspFrame handoffs, active closureCtx, and per-M caches.
 	scannedAnyM := false
@@ -709,6 +703,9 @@ func gcDrainMarkStack() {
 				break
 			}
 			gcScanObjectSlot(sp, slot)
+		}
+		if gcDrainStackObjects() {
+			continue
 		}
 		if !gcMarkOverflow {
 			break

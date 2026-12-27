@@ -137,6 +137,61 @@ func gcScanOneG(gp *g) {
 	gcScanGAuxRoots(gp)
 }
 
+// gcCollectSchedStackObjs pre-registers demand-tagged stack objects from all
+// scheduler-managed goroutines, external CGo threads, and nested callback
+// stacks before STW root shading begins.
+//
+//go:nosplit
+func gcCollectSchedStackObjs() {
+	if rtSched.mainInited && rtSched.mainG.status != gDead && rtSched.mainG.status != gIdle && rtSched.mainG.gcFrame != nil {
+		gcCollectShadowStackObjs(rtSched.mainG.gcFrame)
+	}
+	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
+		if gp.status != gDead && gp.status != gIdle && gp.gcFrame != nil {
+			gcCollectShadowStackObjs(gp.gcFrame)
+		}
+	}
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		var activeGC *shadowFrame
+		var activeCurG unsafe.Pointer
+		if t := mp.tls; t != nil {
+			activeGC = t.gcFrame
+			activeCurG = t.curG
+		}
+		var extGPtr unsafe.Pointer
+		if mp.extNode != nil {
+			node := (*gcExtThreadNode)(mp.extNode)
+			extGPtr = unsafe.Pointer(&node.extG)
+			if node.extG.status != gIdle && activeCurG != extGPtr && node.extG.gcFrame != nil {
+				gcCollectShadowStackObjs(node.extG.gcFrame)
+			}
+		}
+		if mp.cbStack == nil {
+			continue
+		}
+		st := (*rtCBStack)(mp.cbStack)
+		if st.depth == 0 {
+			continue
+		}
+		walkedShadow := activeGC != nil
+		lastCurG := activeCurG
+		for i := st.depth; i > 0; i-- {
+			f := cbStackAt(st, i-1)
+			if !walkedShadow && f.shadowTop != nil {
+				gcCollectShadowStackObjs(f.shadowTop)
+				walkedShadow = true
+			}
+			if f.curG != nil && f.curG != activeCurG && f.curG != lastCurG && f.curG != extGPtr {
+				gp := (*g)(f.curG)
+				if gp.gcFrame != nil && gp.gcFrame != activeGC {
+					gcCollectShadowStackObjs(gp.gcFrame)
+				}
+				lastCurG = f.curG
+			}
+		}
+	}
+}
+
 // gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
 // mainG, and pooled) and their exact shadow stacks / coroutine frame chains.
 //
@@ -379,6 +434,13 @@ func chanZeroElem8(dst unsafe.Pointer, hasPtr bool) {
 }
 
 //go:nosplit
+func chanZeroRecvSlot(ch *rtChan, dst unsafe.Pointer) {
+	if dst != nil && ch.elemHasPtr && ch.elemSize > 0 {
+		memclrNoHeapPointers(dst, ch.elemSize)
+	}
+}
+
+//go:nosplit
 func rtIncNumG() {
 	if mp := rtCurrentM(); mp != nil {
 		if pp := (*pState)(mp.p); pp != nil {
@@ -501,5 +563,6 @@ func rtFinishG(gp *g) {
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnExitG(gp)
 	}
+	gcFinOnGExit(unsafe.Pointer(gp))
 	rtFreeG(gp)
 }

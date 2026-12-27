@@ -60,7 +60,7 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
   1. **STW1 (sub-ms)**: Park active mutators, enable `wbEnabled` and allocate-black, scan global/G roots into chunked 4 KiB gray work buffers, immediately resume mutators.
   2. **Concurrent Parallel Mark (0 ms mutator pause)**: Dedicated parallel mark workers drain 4 KiB work-stealing gray buffers with early tree-splitting across P-cores while mutators allocate and run freely.
   3. **STW2 (sub-ms)**: Suspend mutators, flush per-M write-barrier buffers, rescan dirty roots, drain residual gray buffers, disable `wbEnabled`, kick off parallel bitmap sweep, resume mutators.
-- **Explicit `runtime.GC()`**: Executes synchronous parallel mark + parallel sweep.
+- **Explicit `runtime.GC()`**: Executes synchronous mark + sweep and gives newly scheduled finalizers/cleanups a bounded, non-blocking cooperative turn (`gcWaitFinalizersAfterGC`) while finalizer bodies remain on the dedicated worker goroutine (never inside STW).
 
 ### 4.3 Pacing, `GOMEMLIMIT`, Scavenging, Lifecycle Hooks & Heap Profiling
 - **`GOGC` + `GOMEMLIMIT` Adaptive Pacer**: Computes next GC trigger from live heap size, `GOGC`, and soft memory limit (`runtime/debug.SetMemoryLimit`), tightening trigger thresholds gracefully as RSS approaches `GOMEMLIMIT` to suppress peak-RSS spikes.

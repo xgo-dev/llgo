@@ -54,7 +54,12 @@ var (
 	gcFinPendOSB  uintptr
 
 	gcFinNextID    uint64
+	gcFinQueued    uint64
+	gcFinDone      uint64
+	gcFinG         *g
+	gcFinGPtr      unsafe.Pointer
 	gcFinScheduled bool
+	gcFinRunning   bool
 )
 
 //go:nosplit
@@ -154,6 +159,7 @@ func gcFinPendPush(e gcFinEntry) {
 	}
 	*gcFinEntryAt(gcFinPendPtr, tail) = e
 	gcFinPendLen++
+	gcFinQueued++
 }
 
 // Caller holds gcFinLock.
@@ -401,12 +407,20 @@ func gcFinalizerLoop() {
 		gcFinLock.lock()
 		e, ok := gcPopPendingFinalizerLocked()
 		if !ok {
+			gcFinRunning = false
 			gcFinScheduled = false
+			gcFinG = nil
+			rtAtomicStorePtr(&gcFinGPtr, nil)
 			gcFinLock.unlock()
 			return
 		}
+		gcFinRunning = true
 		gcFinLock.unlock()
 		gcInvokeFinalizer(e)
+		gcFinLock.lock()
+		gcFinRunning = false
+		gcFinDone++
+		gcFinLock.unlock()
 	}
 }
 
@@ -435,7 +449,11 @@ func gcScheduleFinalizers() {
 	gp.isFuncVal = true
 	gp.status = gRunnable
 	rtIncNumG()
-	runqPut(gp, false)
+	gcFinLock.lock()
+	gcFinG = gp
+	rtAtomicStorePtr(&gcFinGPtr, unsafe.Pointer(gp))
+	gcFinLock.unlock()
+	runqPut(gp, true)
 	rtSysmonEnsureStarted()
 	rtWakeP()
 }

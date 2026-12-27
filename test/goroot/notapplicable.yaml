@@ -5,12 +5,6 @@
 # Applicability is global: entries must not select a Go version or platform.
 not_applicable:
   - directive: run
-    case: fixedbugs/issue75764.go
-    reason: "not applicable: this case asserts cmd/compile's promoted-interface-wrapper tail-call optimization through a wall-clock ratio for 1,000 versus 10,000 wrappers; LLGo delegates optimization to LLVM and does not require gc's constant-time wrapper-chain performance, so this compiler-specific optimization benchmark is outside language compatibility goals"
-  - directive: run
-    case: fixedbugs/issue79909.go
-    reason: "not applicable: this case requires gc's exact capacity after four int64 appends; LLGo rounds slice growth to its allocator's size classes, and matching gc's capacity is outside its compatibility goals. TestSliceRangeAfterAppendReallocation checks the same range semantics with an explicit capacity bound."
-  - directive: run
     case: finprofiled.go
     reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; although LLGo's pprof_sampling.go reports small noscan allocations as 16-byte tiny profile units, its mark-sweep allocator does not coalesce allocations into gc tiny blocks or maintain private bookkeeping for finalizer-resurrected subobjects, so reproducing that gc-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
@@ -340,9 +334,6 @@ not_applicable:
   - directive: run
     case: maymorestack.go
     reason: "not applicable: LLGo uses fixed native stacks, so gc's growable-stack maymorestack debug hook has no corresponding behavior; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: run
-    case: stack.go
-    reason: "not applicable: this case recursively grows through 8,000 large frames to validate cmd/compile's stack-splitting implementation; LLGo executes synchronous recursion on fixed native C stacks alongside stackless coroutines for suspendable calls, so reproducing Go's growable-stack splitting mechanism is not currently an LLGo compatibility goal"
   - directive: errorcheckandrundir
     case: intrinsic.go
     reason: "not applicable: this case asserts gc SSA intrinsic diagnostics; LLGo uses LLVM's optimization pipeline instead of gc SSA; the language-level run stage remains covered separately; supporting this toolchain-specific behavior is not an LLGo compatibility goal"

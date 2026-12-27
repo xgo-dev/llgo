@@ -547,6 +547,7 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
+	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
@@ -652,6 +653,7 @@ func gcCollectImpl(fromExplicit bool) {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
+	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
@@ -683,7 +685,9 @@ func gcCollect() {
 
 //go:nosplit
 func rtRunGC() {
+	prevQueued := gcFinQueuedSnapshot()
 	gcCollectImpl(true)
+	gcWaitFinalizersAfterGC(prevQueued)
 }
 
 //go:linkname debugSetGCPercent runtime/debug.setGCPercent

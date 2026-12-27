@@ -137,6 +137,9 @@ func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 }
 
 //go:nosplit
+func gcCollectSchedStackObjs() {}
+
+//go:nosplit
 func gcScanSchedRoots() {}
 
 //go:nosplit

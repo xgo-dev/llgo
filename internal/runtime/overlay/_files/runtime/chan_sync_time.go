@@ -550,6 +550,7 @@ func chanrecvFinish(ok bool, wakeG *g) bool {
 //go:noinline
 //go:nosplit
 func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selected, received bool) {
+	chanZeroRecvSlot(ch, dst)
 	gp, canSusp := rtChanCurG()
 	sg := acquireSudog()
 	sg.g, sg.ch, sg.elem = gp, ch, dst
@@ -616,6 +617,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	}
 	gp, canSusp := rtChanCurG()
 	if gp != nil && !gp.inlineSudogInUse && (!canSusp || !gp.inlineLeafInUse) {
+		chanZeroRecvSlot(ch, val)
 		if canSusp {
 			frameRaw := chanParkInlineSuspend(gp, ch, val, 0, false, false, waitReasonChanRecv)
 			ch.lock.unlock()
@@ -648,6 +650,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 	}
 	gp, canSusp := rtChanCurG()
 	if gp != nil && !gp.inlineSudogInUse && (!canSusp || (!gp.inlineLeafInUse && ch.elemSize <= inlineLeafBufSize)) {
+		chanZeroRecvSlot(ch, dst)
 		if canSusp {
 			var elemPtr unsafe.Pointer
 			if ch.elemSize > 0 {
