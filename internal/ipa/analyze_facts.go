@@ -163,7 +163,7 @@ func (a *analyzeState) propagateCallFacts() {
 				pan = true
 				continue
 			}
-			if !funcSigIdx.enabled || isShared {
+			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				susp = true
 				sp = true
 				pan = true
@@ -237,7 +237,7 @@ func (a *analyzeState) propagateCallFacts() {
 				}
 			}
 		}
-		if funcSigIdx.enabled && !isShared {
+		if funcSigIdx.enabled && !isShared && rec.pkgPath != "runtime" {
 			for _, sk := range fs.IndirectCallSigs {
 				if sk == "" || isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
 					continue

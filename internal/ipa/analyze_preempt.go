@@ -481,102 +481,21 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 	return false
 }
 
-// userCallsReflectFuncOf reports whether any reachable function other than
-// reflect's own Method/MethodByName helpers references reflect.FuncOf.
-func (a *analyzeState) userCallsReflectFuncOf() bool {
-	if !a.funcReachable["reflect.FuncOf"] {
-		return false
-	}
-	for sym := range a.funcReachable {
-		switch sym {
-		case "(*reflect.rtype).Method", "(*reflect.rtype).MethodByName",
-			"(*reflect.interfaceType).Method", "(*reflect.interfaceType).MethodByName",
-			"reflect.FuncOf":
-			continue
-		}
-		rec, ok := a.funcBySym[sym]
-		if !ok {
-			continue
-		}
-		if slices.Contains(rec.fs.DirectCalls, "reflect.FuncOf") ||
-			slices.Contains(rec.fs.DataRefs, "reflect.FuncOf") {
-			return true
-		}
-	}
-	return false
-}
-
-// firstFuncSigParam extracts the canonical type key of the first parameter in
-// a canonical function signature key `func(p0,p1,...)->(...)`.
-func firstFuncSigParam(sigKey string) (string, bool) {
-	rest, ok := strings.CutPrefix(sigKey, "func(")
-	if !ok {
-		return "", false
-	}
-	depth := 0
-	for i := 0; i < len(rest); i++ {
-		switch rest[i] {
-		case '(', '[', '{':
-			depth++
-		case ')', ']', '}':
-			if depth == 0 {
-				p := strings.TrimSpace(strings.TrimSuffix(rest[:i], "..."))
-				return p, p != ""
-			}
-			depth--
-		case ',':
-			if depth == 0 {
-				p := strings.TrimSpace(strings.TrimSuffix(rest[:i], "..."))
-				return p, p != ""
-			}
-		}
-	}
-	return "", false
-}
-
-// canMakeFuncProduceSig reports whether reachable reflect.MakeFunc can
-// construct a function value matching canonical signature sigKey in a closed
-// type domain. A signature is producible if it is directly in visibleTypes,
-// if user code calls reflect.FuncOf, or if reflect.FuncOf (via rtype.Method)
-// can synthesize a method-expression signature whose receiver (param 0) is a
-// non-basic type. Internal runtime signatures taking basic-type param 0 (such
-// as hash/equal helpers `func(unsafe.Pointer,uintptr)->(uintptr)`) remain
-// provably closed even when text/template pulls in Value.Seq -> MakeFunc.
-func (a *analyzeState) canMakeFuncProduceSig(sigKey string, userFuncOf bool) bool {
-	if a.pf.visibleTypes[sigKey] {
-		return true
-	}
-	if userFuncOf {
-		return true
-	}
-	if a.funcReachable["reflect.FuncOf"] {
-		// (*reflect.rtype).Method synthesizes func(Recv, ...) only for a
-		// non-basic receiver type Recv already reachable in visibleTypes.
-		if p0, hasParam := firstFuncSigParam(sigKey); hasParam && !goir.IsBasicTypeKey(p0) &&
-			(a.pf.visibleTypes[p0] || a.pf.visibleTypes[strings.TrimPrefix(p0, "*")]) {
-			return true
-		}
-	}
-	return false
-}
-
 // collectClosedFuncSigs indexes reachable typed OpCallIndirect signatures and
 // matching address-taken/closure FuncValSigs targets when closed-world indirect
-// signature partitioning is sound. When reflect.MakeFunc is reachable inside a
-// closed type domain with visible types, only signatures producible by
-// MakeFunc/FuncOf are marked unknown while non-visible internal signatures stay
-// partitioned.
+// signature partitioning is sound (closed world, complete Reach metadata, and
+// reflect.MakeFunc unreachable). Package runtime is excluded because its
+// non-whitelisted trampolines (rtReflectCallDispatch, gcInvokeFinalizer) cast
+// raw unsafe.Pointer code pointers to synthetic ABI signatures; compiler-owned
+// internal/sync HashTrieMap hash/equal hooks stay handled independently by
+// isNonSuspendingRuntimeSig even when reflect.MakeFunc is reachable.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int) closedFuncSigIndex {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
-		return closedFuncSigIndex{}
-	}
-	makeFuncReach := a.funcReachable["reflect.MakeFunc"]
-	if makeFuncReach && (!a.pf.closedTypeDomain || a.pf.caps.UsesDirectTypeLinks || len(a.pf.visibleTypes) == 0) {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach || a.funcReachable["reflect.MakeFunc"] {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})
 	for _, rec := range reachFuncs {
-		if a.effectiveSharedStd[rec.pkgPath] {
+		if a.effectiveSharedStd[rec.pkgPath] || rec.pkgPath == "runtime" {
 			continue
 		}
 		for _, sk := range rec.fs.IndirectCallSigs {
@@ -597,12 +516,8 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 	idx.nodeID = make(map[string]int, len(idx.sigs))
 	idx.targets = make(map[string][]int, len(idx.sigs))
 	idx.unknown = make(map[string]bool)
-	userFuncOf := makeFuncReach && a.userCallsReflectFuncOf()
 	for i, sk := range idx.sigs {
 		idx.nodeID[sk] = nodeBase + i
-		if makeFuncReach && a.canMakeFuncProduceSig(sk, userFuncOf) {
-			idx.unknown[sk] = true
-		}
 	}
 	seenEdge := make(map[uint64]struct{})
 	for _, rec := range reachFuncs {

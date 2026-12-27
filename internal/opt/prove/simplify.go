@@ -382,7 +382,7 @@ func isProvablyBelowMaxSigned(fn goir.Func, dt *ssa.DomTree, blk ssa.BlockID, li
 		pb := fn.Block(parent)
 		for vi := range pb.NumValues() {
 			v := pb.Value(vi)
-			if v.Op() != goir.OpSliceMake || v.NumArgs() < 1 {
+			if v.Op() != goir.OpSliceMake || v.NumArgs() != 2 {
 				continue
 			}
 			lenV := v.Arg(0)

@@ -337,3 +337,75 @@ func RunRelu2() int64 {
 		}
 	}
 }
+
+// TestProveSliceLoadInvalidatedAcrossIfaceAndIndirectCalls verifies that
+// OpIfaceCall and OpCallIndirect strictly invalidate cached *[]byte loads so
+// slice headers mutated by callbacks or interface methods are never forwarded.
+func TestProveSliceLoadInvalidatedAcrossIfaceAndIndirectCalls(t *testing.T) {
+	p := goir.NewPackage("example.com/slcbarrier", 8, 8)
+	intT := p.AddBasicType(goir.TypeInt)
+	byteT := p.AddBasicType(goir.TypeUint8)
+	byteSliceT := p.AddSliceType(byteT)
+	ptrByteSliceT := p.AddPointerType(byteSliceT)
+	ifaceT := p.AddInterfaceType("io.Reader", nil)
+	cbT := p.AddFuncType(nil, nil, 0, false)
+	readSym := p.InternSymbol("Read")
+
+	checkBarrier := func(name string, emitCall func(fb *goir.FuncBuilder, b0 ssa.BlockID, m ssa.ValueID) ssa.ValueID, param2 goir.TypeID) {
+		t.Helper()
+		fb := p.NewFuncBuilder("example.com/slcbarrier."+name, p.AddFuncType([]goir.TypeID{ptrByteSliceT, param2}, []goir.TypeID{intT}, 0, false))
+		b0 := fb.AddBlock()
+		m0 := fb.InitMem()
+		ptrP := fb.Param(0)
+		l1Res, m1 := fb.Block(b0).AddMemOp(goir.OpLoad, m0, 0, 0, 0, []goir.TypeID{byteSliceT}, ptrP)
+		len1 := fb.Block(b0).AddOp(goir.OpSliceLen, intT, ssa.NoValue, 0, 0, 0, l1Res[0].ID())
+		m2 := emitCall(fb, b0, m1.ID())
+		l2Res, _ := fb.Block(b0).AddMemOp(goir.OpLoad, m2, 0, 0, 0, []goir.TypeID{byteSliceT}, ptrP)
+		len2 := fb.Block(b0).AddOp(goir.OpSliceLen, intT, ssa.NoValue, 0, 0, 0, l2Res[0].ID())
+		sum := fb.Block(b0).AddOp(goir.OpAdd, intT, ssa.NoValue, 0, 0, 0, len1.ID(), len2.ID())
+		fb.SetBlock(b0, goir.Ret(sum.ID()))
+		p.AddFunc(fb)
+	}
+
+	checkBarrier("AfterIfaceCall", func(fb *goir.FuncBuilder, b0 ssa.BlockID, m ssa.ValueID) ssa.ValueID {
+		_, mOut := fb.Block(b0).AddMemOp(goir.OpIfaceCall, m, 0, readSym, 0, nil, fb.Param(1))
+		return mOut.ID()
+	}, ifaceT)
+	checkBarrier("AfterIndirectCall", func(fb *goir.FuncBuilder, b0 ssa.BlockID, m ssa.ValueID) ssa.ValueID {
+		_, mOut := fb.Block(b0).AddMemOp(goir.OpCallIndirect, m, 0, 0, 0, nil, fb.Param(1))
+		return mOut.ID()
+	}, cbT)
+
+	// 3-arg OpSliceMake(ptr, len, cap) header packing must NOT confuse len (arg1) with cap (arg2).
+	ptrByteT := p.AddPointerType(byteT)
+	fb3 := p.NewFuncBuilder("example.com/slcbarrier.SliceMake3Arg", p.AddFuncType([]goir.TypeID{ptrByteT, intT, intT}, []goir.TypeID{byteSliceT}, 0, false))
+	b3 := fb3.AddBlock()
+	m3 := fb3.InitMem()
+	mk3Res, m3a := fb3.Block(b3).AddMemOp(goir.OpSliceMake, m3, 0, 0, byteSliceT, []goir.TypeID{byteSliceT}, fb3.Param(0), fb3.Param(1), fb3.Param(2))
+	cap3 := fb3.Block(b3).AddOp(goir.OpSliceCap, intT, ssa.NoValue, 0, 0, 0, mk3Res[0].ID())
+	// Must keep OpSliceBoundsCheck(Param(2), cap3) because Param(1) != cap3 in 3-arg form.
+	_, _ = fb3.Block(b3).AddMemOp(goir.OpSliceBoundsCheck, m3a.ID(), 0, 0, 0, nil, fb3.Param(2), cap3.ID())
+	fb3.SetBlock(b3, goir.Ret(mk3Res[0].ID()))
+	p.AddFunc(fb3)
+
+	if err := p.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+	work := p.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	for _, sym := range []string{"example.com/slcbarrier.AfterIfaceCall", "example.com/slcbarrier.AfterIndirectCall"} {
+		fn := work.Func(sym)
+		if got := countOp(fn, goir.OpLoad); got != 2 {
+			t.Fatalf("%s: expected 2 OpLoad (no forwarding across call barrier), got %d:\n%s", sym, got, fn)
+		}
+	}
+	fn3 := work.Func("example.com/slcbarrier.SliceMake3Arg")
+	if got := countOp(fn3, goir.OpSliceBoundsCheck); got != 1 {
+		t.Fatalf("SliceMake3Arg: expected 1 surviving OpSliceBoundsCheck, got %d:\n%s", got, fn3)
+	}
+}

@@ -204,7 +204,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 							ft.markNonNil(vid)
 						}
 					case goir.OpSliceMake:
-						if v.AuxInt() == 0 && src.NumArgs() >= 2 {
+						// Only 2-arg allocation form make([]T, len, cap) proves 0 <= len <= cap
+						// (3-arg form (ptr, len, cap) packs an explicit slice header).
+						if v.AuxInt() == 0 && src.NumArgs() == 2 {
 							lenID, capID := src.ArgID(0), src.ArgID(1)
 							lv, cv := fn.Value(lenID), fn.Value(capID)
 							if lv.Valid() && isSignedIntKind(lv.Type().Kind()) {
@@ -213,14 +215,14 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 								if lv.Type().Size() == pkg.WordSize() {
 									ft.setSliceLen(vid, lenID)
 								}
-							}
-							if cv.Valid() && isSignedIntKind(cv.Type().Kind()) {
-								ft.tightenRange(capID, 0, math.MaxInt64)
-								if lv.Valid() && isSignedIntKind(lv.Type().Kind()) && lv.Type().Size() == cv.Type().Size() {
-									ft.addRel(lenID, capID, false, false)
-								}
-								if cv.Type().Size() == pkg.WordSize() {
-									ft.setSliceCap(vid, capID)
+								if cv.Valid() && isSignedIntKind(cv.Type().Kind()) {
+									ft.tightenRange(capID, 0, math.MaxInt64)
+									if lv.Type().Size() == cv.Type().Size() {
+										ft.addRel(lenID, capID, false, false)
+									}
+									if cv.Type().Size() == pkg.WordSize() {
+										ft.setSliceCap(vid, capID)
+									}
 								}
 							}
 						}
@@ -412,9 +414,6 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						ft.markNonNil(ptr)
 					}
 				}
-				if slc.enabled && !isSafeScalarElementStore(v) {
-					slc.clear()
-				}
 
 			case goir.OpIfaceCall, goir.OpCallIndirect:
 				if v.NumArgs() >= 1 && !v.HasFlag(goir.FlagDirectCall) {
@@ -537,10 +536,14 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						ft.addRel(high, limit, false, unsigned)
 					}
 				}
-			default:
-				if slc.enabled && !isSliceHeaderPreservingOp(v) {
-					slc.clear()
-				}
+			}
+
+			// Invalidate cached slice/string header loads after ANY non-preserving
+			// op (including OpCall, OpIfaceCall, OpCallIndirect, non-scalar-element
+			// OpStore, OpAtomic, OpChan*, OpGoSpawn, OpDeferRun, etc.) so no case
+			// in the switch above can ever silently bypass invalidation.
+			if slc.enabled && !isSliceHeaderPreservingOp(v) {
+				slc.clear()
 			}
 		}
 

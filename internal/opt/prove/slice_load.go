@@ -179,7 +179,7 @@ func isSafeScalarElementStore(v goir.Value) bool {
 }
 
 func isSliceHeaderPreservingOp(v goir.Value) bool {
-	if !v.IsMemory() && !isTupleWithTrailingMem(v.Type()) {
+	if v.IsPure() {
 		return true
 	}
 	switch v.Op() {

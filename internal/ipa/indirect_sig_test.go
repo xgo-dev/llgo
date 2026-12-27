@@ -211,28 +211,30 @@ func TestReflectMakeFuncScopedIndirectSigPartitioning(t *testing.T) {
 		return []*goir.RawSummary{mainSum, syncSum, reflectSum}
 	}
 
-	// 1. Closed type domain with MakeFunc + rtype.Method->FuncOf:
-	//    runtime hash/equal signatures (basic param 0, not in visibleTypes) stay closed & MaySuspend=false.
+	// 1. Even when reflect.MakeFunc is reachable in a closed type domain,
+	//    internal/sync's compiler-synthesized keyHash/valEqual hooks stay
+	//    MaySuspend == false while user indirect calls conservatively flip to
+	//    MaySuspend == true (sound for named func types and bound method values).
 	pf := Analyze(build(false, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
 	if pf.Func("internal/sync.HashTrieLoad").MaySuspend() {
-		t.Fatal("HashTrieLoad must stay MaySuspend == false when MakeFunc cannot produce hash/equal sigs")
+		t.Fatal("HashTrieLoad must stay MaySuspend == false for compiler-synthesized keyHash/valEqual")
 	}
-	if pf.FuncSigMaySuspendForPkg("internal/sync", sigHash) || pf.FuncSigMaySuspendForPkg("internal/sync", sigEqual) {
-		t.Fatal("sigHash and sigEqual must stay closed and non-suspending")
+	if !pf.Func("internal/sync.HashTrieLoad").MaySafepoint() {
+		t.Fatal("HashTrieLoad must remain MaySafepoint == true")
+	}
+	if !pf.Func("main.callUser").MaySuspend() || !pf.FuncSigMaySuspendForPkg("main", sigUser) {
+		t.Fatal("reachable reflect.MakeFunc must conservatively mark main.callUser MaySuspend == true")
 	}
 
-	// 2. Boxing sigUser puts it in visibleTypes -> sigUser flips to MaySuspend=true while hash/equal stay false.
+	// 2. Boxing sigUser or calling user reflect.FuncOf preserves the same invariant.
 	pfBoxUser := Analyze(build(true, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
 	if !pfBoxUser.Func("main.callUser").MaySuspend() || !pfBoxUser.FuncSigMaySuspendForPkg("main", sigUser) {
-		t.Fatal("visible sigUser must flip to MaySuspend == true when reflect.MakeFunc is reachable")
+		t.Fatal("visible sigUser must stay MaySuspend == true when reflect.MakeFunc is reachable")
 	}
 	if pfBoxUser.Func("internal/sync.HashTrieLoad").MaySuspend() {
-		t.Fatal("HashTrieLoad must stay MaySuspend == false when only sigUser is visible")
+		t.Fatal("HashTrieLoad must stay MaySuspend == false when sigUser is visible")
 	}
 
-	// 3. Even if abi.MapType boxes sigHash directly or user code calls reflect.FuncOf,
-	//    internal/sync's compiler-generated keyHash/valEqual remain non-suspending (while
-	//    user indirect calls conservatively flip to MaySuspend == true).
 	pfUserFuncOf := Analyze(build(false, true), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
 	if pfUserFuncOf.Func("internal/sync.HashTrieLoad").MaySuspend() {
 		t.Fatal("internal/sync.HashTrieLoad must stay MaySuspend == false for compiler-synthesized keyHash/valEqual")
@@ -242,5 +244,131 @@ func TestReflectMakeFuncScopedIndirectSigPartitioning(t *testing.T) {
 	}
 	if !pfUserFuncOf.Func("main.callUser").MaySuspend() || !pfUserFuncOf.FuncSigMaySuspendForPkg("main", sigUser) {
 		t.Fatal("user reflect.FuncOf + MakeFunc must conservatively mark main.callUser MaySuspend == true")
+	}
+}
+
+func TestRuntimeUnsafeIndirectAlwaysMaySuspend(t *testing.T) {
+	const (
+		sigReflectABI = "func(uintptr,uintptr,uintptr,uintptr)->(uintptr,uintptr)"
+		sigFinalizer  = "func(unsafe.Pointer)->()"
+		sigMapHash    = "func(unsafe.Pointer,uintptr)->(uintptr)"
+	)
+	salt := sha256.Sum256([]byte("runtime-unsafe-indirect-salt"))
+
+	for _, withMakeFunc := range []bool{false, true} {
+		mainCalls := []string{"runtime.reflectcall", "runtime.gcFinalizerLoop", "runtime.mapaccess1"}
+		if withMakeFunc {
+			mainCalls = append(mainCalls, "reflect.MakeFunc")
+		}
+		mainSum := &goir.RawSummary{
+			PkgPath: "main",
+			Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"runtime", "reflect"}},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:         "main.main",
+					IsRoot:      true,
+					DirectCalls: mainCalls,
+					BoxedTypes:  []string{`N("main.Item")`},
+				},
+			},
+		}
+		rtSum := &goir.RawSummary{
+			PkgPath: "runtime",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:            "runtime.reflectcall",
+					DirectCalls:    []string{"runtime.rtReflectCallDispatch"},
+					LocalSafepoint: true,
+				},
+				{
+					Sym:              "runtime.rtReflectCallDispatch",
+					IndirectCallSigs: []string{sigReflectABI},
+					LocalSafepoint:   true,
+				},
+				{
+					Sym:            "runtime.gcFinalizerLoop",
+					DirectCalls:    []string{"runtime.gcInvokeFinalizer"},
+					LocalSafepoint: true,
+				},
+				{
+					Sym:              "runtime.gcInvokeFinalizer",
+					IndirectCallSigs: []string{sigFinalizer},
+					LocalSafepoint:   true,
+				},
+				{
+					// rtcontract.IsNonSuspendingRuntimeIndirect omits mapaccess1's
+					// indirect call from IndirectCallSigs during summary build.
+					Sym:            "runtime.mapaccess1",
+					LocalSafepoint: true,
+				},
+			},
+		}
+		reflectSum := &goir.RawSummary{
+			PkgPath: "reflect",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "reflect.MakeFunc", LocalSafepoint: true},
+			},
+		}
+
+		pf := Analyze([]*goir.RawSummary{mainSum, rtSum, reflectSum}, PlanOptions{
+			EntryID:         "main",
+			BuildConfigSalt: salt,
+		})
+		for _, sym := range []string{
+			"runtime.rtReflectCallDispatch",
+			"runtime.reflectcall",
+			"runtime.gcInvokeFinalizer",
+			"runtime.gcFinalizerLoop",
+		} {
+			if !pf.Func(sym).MaySuspend() {
+				t.Fatalf("withMakeFunc=%v: %s must have MaySuspend == true (unsafe type-punned ABI indirect call)", withMakeFunc, sym)
+			}
+			if !pf.Func(sym).MayPanic() {
+				t.Fatalf("withMakeFunc=%v: %s must have MayPanic == true", withMakeFunc, sym)
+			}
+		}
+		if !pf.FuncSigMaySuspendForPkg("runtime", sigReflectABI) || !pf.FuncSigMayPanicForPkg("runtime", sigReflectABI) {
+			t.Fatalf("withMakeFunc=%v: runtime FuncSigMaySuspend/MayPanic must stay conservatively true", withMakeFunc)
+		}
+		if pf.Func("runtime.mapaccess1").MaySuspend() {
+			t.Fatalf("withMakeFunc=%v: runtime.mapaccess1 must remain MaySuspend == false", withMakeFunc)
+		}
+
+		// Verify ValueMaySuspend agrees for runtime.rtReflectCallDispatch vs runtime.mapaccess1.
+		rtPkg := goir.NewPackage("runtime", 8, 8)
+		uptrT := rtPkg.AddBasicType(goir.TypeUintptr)
+		upT := rtPkg.AddBasicType(goir.TypeUnsafePtr)
+		fnDispatchT := rtPkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT, uptrT}, []goir.TypeID{uptrT, uptrT}, 0, false)
+		fbDisp := rtPkg.NewFuncBuilder("runtime.rtReflectCallDispatch", rtPkg.AddFuncType([]goir.TypeID{fnDispatchT, uptrT}, nil, 0, false))
+		b0 := fbDisp.AddBlock()
+		m0 := fbDisp.InitMem()
+		fnP, a0 := fbDisp.Param(0), fbDisp.Param(1)
+		resDisp, _ := fbDisp.Block(b0).AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{uptrT, uptrT}, fnP, a0, a0, a0, a0)
+		dispCallID := resDisp[0].ArgID(0)
+		fbDisp.SetBlock(b0, goir.Ret())
+		rtPkg.AddFunc(fbDisp)
+
+		fnHashT := rtPkg.AddFuncType([]goir.TypeID{upT, uptrT}, []goir.TypeID{uptrT}, 0, false)
+		fbMap := rtPkg.NewFuncBuilder("runtime.mapaccess1", rtPkg.AddFuncType([]goir.TypeID{fnHashT, upT, uptrT}, nil, 0, false))
+		mb0 := fbMap.AddBlock()
+		mm0 := fbMap.InitMem()
+		resMap, _ := fbMap.Block(mb0).AddMemOp(goir.OpCallIndirect, mm0, 0, 0, 0, []goir.TypeID{uptrT}, fbMap.Param(0), fbMap.Param(1), fbMap.Param(2))
+		mapCallID := resMap[0].ArgID(0)
+		fbMap.SetBlock(mb0, goir.Ret())
+		rtPkg.AddFunc(fbMap)
+
+		if err := rtPkg.VerifyAndFreeze(); err != nil {
+			t.Fatalf("VerifyAndFreeze: %v", err)
+		}
+		dispFn := rtPkg.Func("runtime.rtReflectCallDispatch")
+		if !ValueMaySuspend(rtPkg, dispFn, dispFn.Value(dispCallID), pf, nil, false) {
+			t.Fatalf("withMakeFunc=%v: ValueMaySuspend(rtReflectCallDispatch OpCallIndirect) = false, want true", withMakeFunc)
+		}
+		mapFn := rtPkg.Func("runtime.mapaccess1")
+		if ValueMaySuspend(rtPkg, mapFn, mapFn.Value(mapCallID), pf, nil, false) {
+			t.Fatalf("withMakeFunc=%v: ValueMaySuspend(mapaccess1 OpCallIndirect, sig=%s) = true, want false", withMakeFunc, sigMapHash)
+		}
 	}
 }
