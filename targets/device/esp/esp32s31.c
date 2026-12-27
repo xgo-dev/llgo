@@ -377,6 +377,16 @@ static inline int usb_serial_jtag_ll_write_txfifo(const uint8_t *buf, uint32_t w
 // USB_SERIAL_JTAG base: ep1_conf.serial_in_ep_data_free lives at +0x4 bit 1.
 #define ESP_USB_SJ_BASE 0x20391000u
 
+// UART0 fallback: boards whose only host link is the UART bridge wired to
+// UART0 never see a USB-Serial/JTAG packet. The ROM has already programmed
+// UART0 (115200 8N1) for its boot banner, so a fallback byte only needs the
+// TX FIFO: STATUS bits 16..23 carry TXFIFO_CNT against the 128-byte depth
+// (SOC_UART_FIFO_LEN, soc_caps.h:511; register/soc/uart_reg.h).
+#define ESP_UART0_BASE 0x2038A000u
+#define ESP_UART0_FIFO_REG (ESP_UART0_BASE + 0x00)
+#define ESP_UART0_STATUS_REG (ESP_UART0_BASE + 0x1C)
+#define ESP_UART0_TXFIFO_FULL 0x7Cu
+
 static void esp_disable_hp_wdt(void) {
   volatile uint32_t *rwdt_config0 = (volatile uint32_t *)ESP_RWDT_CONFIG0_REG;
   volatile uint32_t *rwdt_feed = (volatile uint32_t *)ESP_RWDT_FEED_REG;
@@ -421,6 +431,20 @@ static void esp_disable_hp_wdt(void) {
 // degrades to dropped output instead of hanging the program.
 #define USB_SJ_FLUSH_SPIN 500000
 
+/* Byte-at-a-time UART0 output, used once USB-Serial/JTAG has proven hostless.
+ * The FIFO drains at the programmed baud, so the wait below is what paces the
+ * caller; it never spins forever because every ROM banner has already enabled
+ * and clocked the port. */
+static void esp_uart0_push(const uint8_t *buf, size_t len) {
+    volatile uint32_t *fifo = (volatile uint32_t *)ESP_UART0_FIFO_REG;
+    volatile uint32_t *status = (volatile uint32_t *)ESP_UART0_STATUS_REG;
+    for (size_t i = 0; i < len; i++) {
+        while (((*status >> 16) & 0xFFu) >= ESP_UART0_TXFIFO_FULL) {
+        }
+        *fifo = buf[i];
+    }
+}
+
 /**
  * @brief Push buf into the TX FIFO, handing full packets to the host as needed.
  */
@@ -431,6 +455,12 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
     // chip, so the enumeration window itself produces no reader, and a
     // permanent "no host" latch would silence every line printed afterwards.
     static unsigned int lost_chunks;
+    static int uart0_pending; /* one timeout seen; a second consecutive one latches */
+    static int on_uart0;
+    if (on_uart0) {
+        esp_uart0_push(buf, len);
+        return;
+    }
     if (lost_chunks != 0 && (lost_chunks & 63u) != 0) {
         lost_chunks++;
         return;
@@ -445,9 +475,25 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
                 // Busy wait until the host drains the packet
             }
             if (spin <= 0) {
-                lost_chunks++;
-                return; // no host is reading; drop this packet
+                // No USB host is draining this packet. One timeout proves
+                // nothing yet: on a native USB-Serial/JTAG board the first
+                // writes race the host's enumeration after the port-open
+                // reset, so a lone early timeout must not abandon the port.
+                // Only a second consecutive timeout (no successful push in
+                // between) latches the console to the ROM-programmed UART0 -
+                // the shape a UART-bridge board shows from the first byte.
+                if (uart0_pending) {
+                    on_uart0 = 1;
+                    esp_uart0_push(buf + off, len - off);
+                    lost_chunks = 0;
+                    uart0_pending = 0;
+                    return;
+                }
+                uart0_pending = 1;
+                lost_chunks = 0;
+                return;
             }
+            uart0_pending = 0;
             lost_chunks = 0;
         }
     }
