@@ -54,6 +54,7 @@ static uint8_t *free_list;   /* singly-linked list of free blocks */
  * the other core. */
 static volatile unsigned int arena_core_lock;
 
+#if defined(__riscv)
 #if __riscv_atomic
 /* Dual-hart targets (S31): the amoswap orders both harts. Mask local
  * interrupts before the spin: an interrupt handler that allocates would
@@ -88,6 +89,12 @@ static uint32_t arena_spin_lock(void) {
 static void arena_spin_unlock(uint32_t mstatus_g) {
     __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus_g));
 }
+#endif
+#else
+/* Host builds (coverage harness) run single-threaded. */
+static uint32_t arena_spin_lock(void) { return 0; }
+
+static void arena_spin_unlock(uint32_t mstatus_g) { (void)mstatus_g; }
 #endif
 
 #if 0
@@ -308,7 +315,11 @@ static void arena_lock_give(void) {
     }
 }
 
+#if defined(__riscv)
 static uint8_t s_static_wifi_arena[60 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
+#else
+static uint8_t s_static_wifi_arena[60 * 1024] __attribute__((aligned(16)));
+#endif
 
 static void arena_ensure_init(void) {
     if (!arena_base) {
