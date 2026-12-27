@@ -69,6 +69,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/bincodec":          {stdlibOnly: true},
 	"internal/bitvec":            {stdlibOnly: true},
 	"internal/diskcache":         {stdlibOnly: true},
+	"internal/dwarfcompress":     {stdlibOnly: true},
+	"internal/sizereport":        {stdlibOnly: true},
 	"internal/gohex":             {stdlibOnly: true},
 	"internal/firmware":          {allowedModuleImports: []string{"target", "toolchain", "internal/gohex"}},
 	"internal/wasmworkers":       {allowedModuleImports: []string{"target"}},
