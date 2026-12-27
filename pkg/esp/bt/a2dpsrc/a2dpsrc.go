@@ -297,7 +297,13 @@ func Connect(addr [6]uint8, timeoutMs int32) (uint32, error) {
 			return ev.Handle, nil
 		}
 		if ev.Kind == int32(EvDisconnected) {
-			return 0, errOf(ev.Status)
+			if ev.Status != 0 {
+				return 0, errOf(ev.Status)
+			}
+			// Status 0 is the normal-disconnect reason, not a success:
+			// errOf(0) is nil and would report a zero handle as a live
+			// connection. The connect attempt ended without one.
+			return 0, esperr.Wrap("a2dpsrc: connect", errOf(0x103))
 		}
 	}
 }

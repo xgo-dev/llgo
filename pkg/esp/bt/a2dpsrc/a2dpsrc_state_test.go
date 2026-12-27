@@ -199,6 +199,13 @@ func TestConnect(t *testing.T) {
 			t.Fatalf("Connect = %v, want status 3", err)
 		}
 	})
+	t.Run("normal disconnect is still a failed connect", func(t *testing.T) {
+		readyBT(t, newFakeSub(bt.Event{Kind: int32(EvDisconnected), Status: 0}))
+		override(t, &connect, func(a *uint8) int32 { return 0 })
+		if h, err := Connect(addr, 100); err == nil || h != 0 {
+			t.Fatalf("Connect = %#x, %v; want error", h, err)
+		}
+	})
 	t.Run("timeout", func(t *testing.T) {
 		readyBT(t, newFakeSub())
 		override(t, &connect, func(a *uint8) int32 { return 0 })
