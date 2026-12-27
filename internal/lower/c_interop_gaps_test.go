@@ -12,13 +12,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )
 
-func buildCrossPkgForLower(t *testing.T, depPath, depSrc, mainSrc string, spec *target.Spec) *goir.Package {
+func buildMultiPkgForLower(t *testing.T, deps []struct{ path, src string }, mainPath, mainSrc string, spec *target.Spec) *goir.Package {
 	t.Helper()
 	check := func(pkgPath, src string, imp gotypes.Importer) (*types.Package, *token.FileSet, *ast.File, *directive.FileDirectives, *gotypes.Info) {
 		fset := token.NewFileSet()
@@ -48,9 +49,14 @@ func buildCrossPkgForLower(t *testing.T, depPath, depSrc, mainSrc string, spec *
 		return tpkg, fset, file, fd, info
 	}
 
-	depTpkg, _, _, _, _ := check(depPath, depSrc, nil)
-	imp := types.ImporterFromExportData(map[string][]byte{depPath: depTpkg.ExportData()}, nil)
-	mainTpkg, mainFset, mainFile, mainFD, mainInfo := check("main", mainSrc, imp)
+	exports := make(map[string][]byte, len(deps))
+	for _, dep := range deps {
+		imp := types.ImporterFromExportData(exports, nil)
+		depTpkg, _, _, _, _ := check(dep.path, dep.src, imp)
+		exports[dep.path] = depTpkg.ExportData()
+	}
+	imp := types.ImporterFromExportData(exports, nil)
+	mainTpkg, mainFset, mainFile, mainFD, mainInfo := check(mainPath, mainSrc, imp)
 	pkg, err := goir.BuildPackage(goir.BuildConfig{
 		Dirs:         []*directive.FileDirectives{mainFD},
 		GOOS:         spec.GOOS,
@@ -60,7 +66,7 @@ func buildCrossPkgForLower(t *testing.T, depPath, depSrc, mainSrc string, spec *
 		PhysAddrSize: spec.PtrSize(),
 	}, mainTpkg, mainFset, []*ast.File{mainFile}, mainInfo)
 	if err != nil {
-		t.Fatalf("BuildPackage(main): %v", err)
+		t.Fatalf("BuildPackage(%s): %v", mainPath, err)
 	}
 	return pkg
 }
@@ -89,7 +95,7 @@ func CallCross(fmt *byte, i int32, f32 float32, f64 float64, s8 int8, u16 uint16
 			if err != nil {
 				t.Fatal(err)
 			}
-			pkg := buildCrossPkgForLower(t, depPath, depSrc, mainSrc, spec)
+			pkg := buildMultiPkgForLower(t, []struct{ path, src string }{{depPath, depSrc}}, "main", mainSrc, spec)
 			cgu, err := lower.Run(pkg, nil, lower.Options{
 				Target: spec,
 				GCCaps: gc.ProfilePrecise.Caps(),
@@ -155,11 +161,29 @@ func TestInlinedVariadicOpForeignCallUsesAuxIntWithoutLocalDecl(t *testing.T) {
 	}
 }
 
-func TestRawCFuncPtrBoxVsGoIndirectFuncVal(t *testing.T) {
+func TestRawCFuncPtrExtractionVsAnyBoxGoWrap(t *testing.T) {
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	const cLibPath = "github.com/goplus/lib/c"
+	const cLibSrc = `package c
+
+import "unsafe"
+
+type Pointer = unsafe.Pointer
+
+func Func(fn any) Pointer {
+	if fn == nil {
+		return nil
+	}
+	data := (*[2]Pointer)(Pointer(&fn))[1]
+	if data == nil {
+		return nil
+	}
+	return *(*Pointer)(data)
+}
+`
 	const depPath = "example.com/cfuncdep"
 	const depSrc = `package cfuncdep
 
@@ -178,25 +202,21 @@ func Printf(format *byte, __llgo_va_list ...any) int32
 import (
 	"unsafe"
 	"example.com/cfuncdep"
+	"github.com/goplus/lib/c"
 )
 
 //go:linkname localDemo C.local_demo
 func localDemo(q cfuncdep.Quad) int32
 
 //go:noinline
-func cFunc(fn any) unsafe.Pointer {
-	if fn == nil {
-		return nil
-	}
-	data := (*[2]unsafe.Pointer)(unsafe.Pointer(&fn))[1]
-	if data == nil {
-		return nil
-	}
-	return *(*unsafe.Pointer)(data)
-}
+func boxAny(v any) any { return v }
 
 func ExtractRaw() (unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) {
-	return cFunc(localDemo), cFunc(cfuncdep.Demo1), cFunc(cfuncdep.Printf)
+	return c.Func(localDemo), c.Func(cfuncdep.Demo1), c.Func(cfuncdep.Printf)
+}
+
+func BoxForReflect() (any, any) {
+	return boxAny(localDemo), boxAny(cfuncdep.Demo1)
 }
 
 func CallViaGoFuncVal() (func(cfuncdep.Quad) int32, func(cfuncdep.Quad) int32) {
@@ -205,7 +225,10 @@ func CallViaGoFuncVal() (func(cfuncdep.Quad) int32, func(cfuncdep.Quad) int32) {
 	return f1, f2
 }
 `
-	pkg := buildCrossPkgForLower(t, depPath, depSrc, mainSrc, spec)
+	pkg := buildMultiPkgForLower(t, []struct{ path, src string }{
+		{cLibPath, cLibSrc},
+		{depPath, depSrc},
+	}, "main", mainSrc, spec)
 	cgu, err := lower.Run(pkg, nil, lower.Options{
 		Target: spec,
 		GCCaps: gc.ProfilePrecise.Caps(),
@@ -221,17 +244,24 @@ func CallViaGoFuncVal() (func(cfuncdep.Quad) int32, func(cfuncdep.Quad) int32) {
 		t.Fatalf("llvm.EmitIR: %v", err)
 	}
 
-	// ExtractRaw must box raw @local_demo, @demo1, @printf (NOT $gowrap$fval).
-	start := strings.Index(ir, `define `)
-	extIdx := strings.Index(ir, `@"main.ExtractRaw"(`)
-	if start < 0 || extIdx < 0 {
-		t.Fatalf("missing main.ExtractRaw in IR:\n%s", ir)
+	extractBody := func(fnName string) string {
+		t.Helper()
+		idx := strings.Index(ir, fnName)
+		if idx < 0 {
+			t.Fatalf("missing %s in IR:\n%s", fnName, ir)
+		}
+		end := strings.Index(ir[idx:], "\n}\n")
+		if end < 0 {
+			t.Fatalf("unterminated %s in IR", fnName)
+		}
+		return ir[idx : idx+end]
 	}
-	extEnd := strings.Index(ir[extIdx:], "\n}\n")
-	extBody := ir[extIdx : extIdx+extEnd]
-	for _, want := range []string{"store ptr @local_demo", "store ptr @demo1", "store ptr @printf"} {
+
+	// 1. c.Func(...) must return raw @local_demo, @demo1, @printf with zero $gowrap.
+	extBody := extractBody(`@"main.ExtractRaw"(`)
+	for _, want := range []string{"@local_demo", "@demo1", "@printf"} {
 		if !strings.Contains(extBody, want) {
-			t.Fatalf("ExtractRaw missing raw C symbol store %q:\n%s", want, extBody)
+			t.Fatalf("ExtractRaw missing raw C symbol %q:\n%s", want, extBody)
 		}
 	}
 	for _, forbid := range []string{"local_demo$gowrap", "demo1$gowrap", "printf$gowrap"} {
@@ -240,10 +270,170 @@ func CallViaGoFuncVal() (func(cfuncdep.Quad) int32, func(cfuncdep.Quad) int32) {
 		}
 	}
 
-	// CallViaGoFuncVal must still synthesize and use $gowrap for Go indirect calls.
+	// 2. Boxing into ordinary any (such as reflect.ValueOf) must box $gowrap$fval (not raw C ptr).
+	boxBody := extractBody(`@"main.BoxForReflect"(`)
+	for _, want := range []string{`@"local_demo$gowrap$fval"`, `@"demo1$gowrap$fval"`} {
+		if !strings.Contains(boxBody, want) {
+			t.Fatalf("BoxForReflect missing Go funcval %q:\n%s", want, boxBody)
+		}
+	}
+
+	// 3. CallViaGoFuncVal must still synthesize and use $gowrap for Go indirect calls.
 	for _, want := range []string{`define internal i32 @"local_demo$gowrap"`, `define internal i32 @"demo1$gowrap"`} {
 		if !strings.Contains(ir, want) {
 			t.Fatalf("IR missing Go indirect wrapper %q:\n%s", want, ir)
 		}
 	}
+}
+
+func TestLower_LinkMethodItabNoCFenceWithoutCallbacksAndMathBodies(t *testing.T) {
+	t.Run("link_methods_and_no_cfence_without_callbacks", func(t *testing.T) {
+		spec, err := target.Resolve("linux", "amd64", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const src = `package main
+
+type Box struct{ X int32 }
+
+//llgo:link (*Box).AddNonBlock C.c_obj_add
+//llgo:nonblocking
+func (b *Box) AddNonBlock(y int32) int32 { return 0 }
+
+//llgo:link (*Box).AddBlock C.c_obj_add_blk
+func (b *Box) AddBlock(y int32) int32 { return 0 }
+
+//llgo:link Box.ValNonBlock C.c_val_add
+//llgo:nonblocking
+func (b Box) ValNonBlock(y int32) int32 { return 0 }
+
+type Adder interface {
+	AddNonBlock(int32) int32
+	AddBlock(int32) int32
+}
+
+func UseIface(b *Box, y int32) int32 {
+	var a Adder = b
+	return a.AddNonBlock(y) + a.AddBlock(y) + b.ValNonBlock(y)
+}
+
+func main() {
+	var b Box
+	_ = UseIface(&b, 3)
+}
+`
+		pkg := buildMultiPkgForLower(t, nil, "main", src, spec)
+		facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{EntryID: "main"})
+		if facts.HasCCallback() {
+			t.Fatal("expected HasCCallback() == false when zero //export or Go cdecl callbacks exist")
+		}
+		cgu, err := lower.Run(pkg, facts, lower.Options{
+			Target: spec,
+			GCCaps: gc.ProfilePrecise.Caps(),
+		})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+		if err != nil {
+			t.Fatalf("llvm.EmitIR: %v", err)
+		}
+		// 1. Go-ABI method wrappers must be defined and referenced by itab.
+		for _, want := range []string{
+			`define i32 @"(*main.Box).AddNonBlock"`,
+			`define i32 @"(*main.Box).AddBlock"`,
+			`call i32 @c_obj_add(`,
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("missing %q in lowered IR:\n%s", want, ir)
+			}
+		}
+		// 2. Zero $cfence wrappers / safe-token checks when HasCCallback == false.
+		for _, forbid := range []string{"$cfence", "__llgo_cfence_safe_token"} {
+			if strings.Contains(ir, forbid) {
+				t.Fatalf("non-callback program unexpectedly emitted %q:\n%s", forbid, ir)
+			}
+		}
+	})
+
+	t.Run("math_intrinsic_function_bodies", func(t *testing.T) {
+		const mathSrc = `package math
+
+func Sqrt(x float64) float64 {
+	var r float64
+	for i := 0; i < 4; i++ {
+		r += x
+	}
+	return r
+}
+
+func Abs(x float64) float64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func Floor(x float64) float64 { return x }
+func Ceil(x float64) float64  { return x }
+func Trunc(x float64) float64 { return x }
+func Round(x float64) float64 { return x }
+func RoundToEven(x float64) float64 { return x }
+func FMA(x, y, z float64) float64 { return x*y + z }
+`
+		for _, tc := range []struct {
+			goos, goarch string
+			want         []string
+			forbid       []string
+		}{
+			{
+				goos: "linux", goarch: "amd64",
+				want:   []string{`"llvm.sqrt.f64"`, `"llvm.fabs.f64"`},
+				forbid: []string{`"llvm.floor.f64"`, `"llvm.fma.f64"`},
+			},
+			{
+				goos: "darwin", goarch: "arm64",
+				want: []string{
+					`"llvm.sqrt.f64"`, `"llvm.fabs.f64"`,
+					`"llvm.floor.f64"`, `"llvm.ceil.f64"`, `"llvm.trunc.f64"`,
+					`"llvm.round.f64"`, `"llvm.roundeven.f64"`, `"llvm.fma.f64"`,
+				},
+			},
+		} {
+			t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+				spec, err := target.Resolve(tc.goos, tc.goarch, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				pkg := buildMultiPkgForLower(t, nil, "math", mathSrc, spec)
+				cgu, err := lower.Run(pkg, nil, lower.Options{
+					Target: spec,
+					GCCaps: gc.ProfilePrecise.Caps(),
+				})
+				if err != nil {
+					t.Fatalf("lower.Run(math): %v", err)
+				}
+				if err := cgu.Verify(); err != nil {
+					t.Fatalf("cgu.Verify(math): %v", err)
+				}
+				ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+				if err != nil {
+					t.Fatalf("llvm.EmitIR(math): %v", err)
+				}
+				for _, w := range tc.want {
+					if !strings.Contains(ir, w) {
+						t.Fatalf("%s/%s math IR missing %q:\n%s", tc.goos, tc.goarch, w, ir)
+					}
+				}
+				for _, f := range tc.forbid {
+					if strings.Contains(ir, f) {
+						t.Fatalf("%s/%s math IR unexpectedly contained %q:\n%s", tc.goos, tc.goarch, f, ir)
+					}
+				}
+			})
+		}
+	})
 }

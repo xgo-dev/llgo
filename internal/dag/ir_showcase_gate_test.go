@@ -3,7 +3,9 @@ package dag_test
 import (
 	"context"
 	"fmt"
-	"os"
+	"go/ast"
+	goparser "go/parser"
+	"go/token"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -17,9 +19,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/target"
-	"go/ast"
-	goparser "go/parser"
-	"go/token"
 )
 
 func verifyArtifactsParallel(clangPath string, arts map[string]*dag.PackageArtifact) error {
@@ -66,85 +65,44 @@ func verifyArtifactsParallel(clangPath string, arts map[string]*dag.PackageArtif
 	return nil
 }
 
-const specZeroReflectSrc = `package main
-
-import (
-	"encoding/binary"
-	"encoding/json"
-	"fmt"
-)
-
-type wireMsg struct {
-	Tag   string ` + "`json:\"tag\"`" + `
-	Count int    ` + "`json:\"count\"`" + `
-	OK    bool   ` + "`json:\"ok\"`" + `
+func checkPoisonAndNonCoroUndef(mods map[string]*parsedIRModule) []string {
+	var errs []string
+	labels := make([]string, 0, len(mods))
+	for k := range mods {
+		labels = append(labels, k)
+	}
+	slices.Sort(labels)
+	for _, label := range labels {
+		mod := mods[label]
+		for _, name := range mod.order {
+			fn := mod.funcs[name]
+			if fn.hasPoisonRet {
+				errs = append(errs, fmt.Sprintf("%s:%s returns poison", label, name))
+			}
+			isSuspending := strings.HasSuffix(name, "$resume") || mod.funcs[name+"$resume"] != nil
+			if !isSuspending {
+				if base, ok := strings.CutSuffix(name, "$go"); ok && mod.funcs[base+"$resume"] != nil {
+					isSuspending = true
+				}
+			}
+			if !isSuspending && fn.hasUndefRet {
+				errs = append(errs, fmt.Sprintf("%s:%s (non-suspending) returns undef", label, name))
+			}
+		}
+	}
+	return errs
 }
 
-//go:noinline
-func FmtConstOnly(name string, n int) string {
-	return fmt.Sprintf("hi=%s n=%d ok=%t", name, n, true)
-}
-
-//go:noinline
-func SpecZeroReflect(tag string, n int) int {
-	s := FmtConstOnly(tag, n)
-	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], uint32(n))
-	u := binary.LittleEndian.Uint32(b[:])
-	raw, _ := json.Marshal(wireMsg{Tag: tag, Count: n, OK: true})
-	var out wireMsg
-	_ = json.Unmarshal(raw, &out)
-	return len(s) + int(u) + out.Count
-}
-
-func main() {
-	fmt.Println("spec-ready", SpecZeroReflect("llgo", 7))
-}
-`
-
-const langShowcaseSrc = `package main
+const syntaxBuiltinsShowcaseSrc = `package main
 
 import (
 	_ "embed"
-	"encoding/binary"
-	"encoding/json"
-	"fmt"
-	"iter"
-	"math"
-	"math/bits"
-	"reflect"
 	"structs"
-	"sync"
-	"sync/atomic"
 	"unsafe"
 )
 
 //go:embed data.txt
 var embeddedText string
-
-//go:linkname cStrlen C.strlen
-//llgo:nonblocking
-func cStrlen(s *byte) uintptr
-
-//llgo:link cFastAbs C.abs
-//llgo:nonblocking
-func cFastAbs(x int32) int32 { return 0 }
-
-//go:linkname cSnprintf C.snprintf
-func cSnprintf(dst *byte, cap uintptr, format *byte, __llgo_va_list ...any) int32
-
-//go:linkname srcFile llgo.file
-var srcFile *byte
-
-//go:linkname srcLine llgo.line
-var srcLine int32
-
-//llgo:cdecl
-type cdeclUnary func(int32) int32
-
-//llgo:cdecl
-//export showcase_cdecl_inc
-func ShowcaseCdeclInc(x int32) int32 { return x + 1 }
 
 type hostLayoutRec struct {
 	_ structs.HostLayout
@@ -179,21 +137,6 @@ func makeGenAdder[T numConstraint](base T) func(T) T {
 		st.cur += d
 		return st.cur
 	}
-}
-
-type f64Caller interface{ Call(float64) float64 }
-type f64Wrap struct{ fn func(float64) float64 }
-
-func (w f64Wrap) Call(x float64) float64 { return w.fn(x) }
-
-type jsonItem struct {
-	ID   int    ` + "`json:\"id\"`" + `
-	Name string ` + "`json:\"name\"`" + `
-}
-
-//go:noinline
-func invokeCStrlen(fn func(*byte) uintptr, p *byte) uintptr {
-	return fn(p)
 }
 
 //go:noinline
@@ -233,6 +176,15 @@ func ShowcaseTypesHostLayout(v any) int {
 }
 
 //go:noinline
+func ShowcaseSliceBCE(xs []int) int {
+	acc := 0
+	for i := 0; i < len(xs); i++ {
+		acc += xs[i]
+	}
+	return acc
+}
+
+//go:noinline
 func ShowcaseGenerics(xs []int64) int64 {
 	add := makeGenAdder[int64](sumGeneric(xs))
 	box := &genBox[int64]{}
@@ -240,6 +192,21 @@ func ShowcaseGenerics(xs []int64) int64 {
 	var g genGetter[int64] = box
 	return g.Get()
 }
+
+func main() {
+	_ = ShowcaseBuiltins(3, 5, 1.5, -2.5)
+	_ = ShowcaseTypesHostLayout(42)
+	_ = ShowcaseSliceBCE([]int{1, 2, 3, 4})
+	_ = ShowcaseGenerics([]int64{1, 2, 3})
+}
+`
+
+const controlDeferIterShowcaseSrc = `package main
+
+import (
+	"iter"
+	"sync"
+)
 
 //go:noinline
 func ShowcaseRangeIter(s string) int {
@@ -293,6 +260,16 @@ func ShowcaseDeferRecover(x int) (res int) {
 }
 
 //go:noinline
+func ShowcaseClosures(base int) int {
+	acc := base
+	add := func(d int) int {
+		acc += d
+		return acc
+	}
+	return add(3) + add(4)
+}
+
+//go:noinline
 func ShowcaseSelectGo(seed int) int {
 	ch := make(chan int, 1)
 	var mu sync.Mutex
@@ -312,20 +289,71 @@ func ShowcaseSelectGo(seed int) int {
 	}
 }
 
-//go:noinline
-func ShowcaseNonBlockingC(p *byte) int {
-	return int(cStrlen(p)) + int(cFastAbs(-9)) + int(srcLine) + int(cStrlen(srcFile))
+func main() {
+	_ = ShowcaseRangeIter("hi")
+	_ = ShowcaseDeferRecover(5)
+	_ = ShowcaseClosures(10)
+	_ = ShowcaseSelectGo(1)
+}
+`
+
+const specZeroReflectSrc = `package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+)
+
+type wireMsg struct {
+	Tag   string ` + "`json:\"tag\"`" + `
+	Count int    ` + "`json:\"count\"`" + `
+	OK    bool   ` + "`json:\"ok\"`" + `
 }
 
 //go:noinline
-func ShowcaseCInteropVariadicAndFuncVal(dst, format *byte, x int32) int {
-	n := int(cSnprintf(dst, 64, format, x))
-	var rawAny any = cStrlen
-	cb := cdeclUnary(ShowcaseCdeclInc)
-	if rawAny == nil {
-		return 0
-	}
-	return n + int(invokeCStrlen(cStrlen, format)) + int(cb(x))
+func FmtConstOnly(name string, n int) string {
+	return fmt.Sprintf("hi=%s n=%d ok=%t", name, n, true)
+}
+
+//go:noinline
+func SpecZeroReflect(tag string, n int) int {
+	s := FmtConstOnly(tag, n)
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(n))
+	u := binary.LittleEndian.Uint32(b[:])
+	raw, _ := json.Marshal(wireMsg{Tag: tag, Count: n, OK: true})
+	var out wireMsg
+	_ = json.Unmarshal(raw, &out)
+	return len(s) + int(u) + out.Count
+}
+
+func main() {
+	fmt.Println("spec-ready", SpecZeroReflect("llgo", 7))
+}
+`
+
+const intrinsicsSpecialFuncsShowcaseSrc = `package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/bits"
+	"reflect"
+	"sync/atomic"
+	"unsafe"
+)
+
+type f64Caller interface{ Call(float64) float64 }
+type f64Wrap struct{ fn func(float64) float64 }
+
+func (w f64Wrap) Call(x float64) float64 { return w.fn(x) }
+
+type jsonItem struct {
+	ID   int    ` + "`json:\"id\"`" + `
+	Name string ` + "`json:\"name\"`" + `
 }
 
 //go:noinline
@@ -347,6 +375,9 @@ func ShowcaseSpecialFuncs5Forms(x float64, u uint64, ap *int64, ai *atomic.Int64
 	clSqrt := func(v float64) float64 { return math.Sqrt(v) + math.FMA(v, 1.0, 2.0) }
 	rvSqrt := reflect.ValueOf(math.Sqrt).Call([]reflect.Value{reflect.ValueOf(x)})
 
+	var fvAbs func(float64) float64 = math.Abs
+	rvAbs := reflect.ValueOf(math.Abs).Call([]reflect.Value{reflect.ValueOf(-x)})
+
 	var fvPop func(uint64) int = bits.OnesCount64
 	rvPop := reflect.ValueOf(bits.OnesCount64).Call([]reflect.Value{reflect.ValueOf(u)})
 
@@ -361,7 +392,7 @@ func ShowcaseSpecialFuncs5Forms(x float64, u uint64, ap *int64, ai *atomic.Int64
 	up := unsafe.Add(unsafe.Pointer(&arr[0]), 1)
 	us := unsafe.String((*byte)(up), 1)
 
-	return int(fvSqrt(x)+ifSqrt.Call(x)+anySqrt.(func(float64) float64)(x)+clSqrt(x)+rvSqrt[0].Float()) +
+	return int(fvSqrt(x)+ifSqrt.Call(x)+anySqrt.(func(float64) float64)(x)+clSqrt(x)+rvSqrt[0].Float()+fvAbs(-x)+rvAbs[0].Float()) +
 		fvPop(u) + int(rvPop[0].Int()) +
 		int(fvAtom(ap, 1)+mvAtom(1)+rvAtom[0].Int()) +
 		len(dynFmt) + int(mvBin(raw4)) + len(jBytes) + len(us)
@@ -370,17 +401,7 @@ func ShowcaseSpecialFuncs5Forms(x float64, u uint64, ap *int64, ai *atomic.Int64
 func main() {
 	var a int64
 	var ai atomic.Int64
-	var buf [64]byte
-	fmtStr := [4]byte{'%', 'd', '\n', 0}
 	raw4 := []byte{1, 2, 3, 4}
-	_ = ShowcaseBuiltins(3, 5, 1.5, -2.5)
-	_ = ShowcaseTypesHostLayout(42)
-	_ = ShowcaseGenerics([]int64{1, 2, 3})
-	_ = ShowcaseRangeIter("hi")
-	_ = ShowcaseDeferRecover(5)
-	_ = ShowcaseSelectGo(1)
-	_ = ShowcaseNonBlockingC(&fmtStr[0])
-	_ = ShowcaseCInteropVariadicAndFuncVal(&buf[0], &fmtStr[0], 7)
 	_ = ShowcaseMathBitsAtomicPure(9.0, 0x55, &a, &ai)
 	_ = ShowcaseSpecialFuncs5Forms(16.0, 0x33, &a, &ai, raw4)
 }
@@ -438,19 +459,23 @@ func main() {
 }
 `
 
-// irShowcaseGapManifest tracks confirmed IR quality gaps discovered on dev so
-// fixing any gap triggers unexpected-pass and locks it permanently green.
-var irShowcaseGapManifest = []irGapEntry{}
+type showcaseEnv struct {
+	drv       *dag.Driver
+	clangPath string
+	linSpec   *target.Spec
+	cacheDir  string
+}
 
-func TestIRShowcaseFullSnapshot(t *testing.T) {
+func newShowcaseEnv(t *testing.T) *showcaseEnv {
+	t.Helper()
 	be, err := llvm.New(llvm.Config{})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	cacheDir := sharedE2ECache(t)
+	drv := newTestDriver(t, be, cacheDir)
 	t.Cleanup(func() { _ = drv.Close() })
-	clangPath := be.ClangPath()
 
 	// Pin linux/amd64 with TrimPath so normalized golden snapshots are 100%
 	// byte-identical across Linux, macOS arm64, and Windows amd64 CI hosts.
@@ -458,198 +483,243 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("target.Resolve(linux/amd64): %v", err)
 	}
-
-	var checks []irCheckResult
-	add := func(id string, passed bool, detail string) {
-		checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
+	return &showcaseEnv{
+		drv:       drv,
+		clangPath: be.ClangPath(),
+		linSpec:   linSpec,
+		cacheDir:  cacheDir,
 	}
+}
 
-	// 1. Fast AST-level fmt_const specialization check (< 2ms): zero reflect, < 5 user funcs.
-	fmtFset := token.NewFileSet()
-	const fmtOnlyMini = "package main\nimport \"fmt\"\nfunc FmtConstOnly(s string, n int) string { return fmt.Sprintf(\"hi=%s n=%d ok=%t\", s, n, true) }\nfunc main() { fmt.Println(FmtConstOnly(\"llgo\", 42)) }\n"
-	fmtAST, err := goparser.ParseFile(fmtFset, "main.go", fmtOnlyMini, 0)
+func (env *showcaseEnv) inspectO2(t *testing.T, dir string) map[string]*dag.PackageArtifact {
+	t.Helper()
+	arts, _, err := env.drv.InspectPackages(context.Background(), build.Config{
+		Dir:      dir,
+		Target:   env.linSpec,
+		OptLevel: build.OptO2,
+		TrimPath: true,
+		CacheDir: env.cacheDir,
+	}, false, ".")
 	if err != nil {
-		t.Fatalf("parse fmt_const mini: %v", err)
+		t.Fatalf("InspectPackages(-O2): %v", err)
 	}
-	fmtSpecRes, fmtSpecErr := specialize.AnalyzeAndRewrite(fmtFset, nil, "main", []*ast.File{fmtAST}, specialize.DefaultOptions(linSpec))
-	fmtDeclCnt := 0
-	if fmtSpecErr == nil && fmtSpecRes != nil {
-		for _, f := range fmtSpecRes.Files {
-			for _, d := range f.Decls {
-				if _, ok := d.(*ast.FuncDecl); ok {
-					fmtDeclCnt++
+	return arts
+}
+
+func TestIRShowcaseFullSnapshot(t *testing.T) {
+	env := newShowcaseEnv(t)
+
+	t.Run("syntax_builtins", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, dir, "go.mod", "module example.com/syntaxbuiltins\n\ngo 1.24\n")
+		writeTestFile(t, dir, "data.txt", "llgo-ir-embed-ok")
+		writeTestFile(t, dir, "main.go", syntaxBuiltinsShowcaseSrc)
+
+		arts := env.inspectO2(t, dir)
+		verifyErr := verifyArtifactsParallel(env.clangPath, arts)
+		mod := parseIRModule(arts["main"].IR)
+		poisonErrs := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{"syntaxO2": mod})
+
+		bceFn := mod.funcs["main.ShowcaseSliceBCE"]
+		var checks []irCheckResult
+		add := func(id string, passed bool, detail string) {
+			checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
+		}
+		add("syntax_builtins:opt_verify_O2_all_modules", verifyErr == nil, fmt.Sprintf("%v", verifyErr))
+		add("syntax_builtins:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
+		add("syntax_builtins:bce_loop_zero_bounds_panic",
+			bceFn != nil && !strings.Contains(bceFn.raw, "panicIndex"),
+			"ShowcaseSliceBCE must eliminate slice bounds-check panics")
+		add("syntax_builtins:pure_funcs_no_resume_coro",
+			mod.funcs["main.ShowcaseBuiltins$resume"] == nil &&
+				mod.funcs["main.ShowcaseSliceBCE$resume"] == nil &&
+				mod.funcs["main.ShowcaseGenerics$resume"] == nil,
+			"pure builtins/BCE/generics functions must not split into $resume coroutines")
+
+		snap := buildFullIRSnapshot(mod, []string{
+			"main.ShowcaseBuiltins",
+			"main.ShowcaseTypesHostLayout",
+			"main.ShowcaseSliceBCE",
+			"main.ShowcaseGenerics",
+		})
+		assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "syntax_builtins.ir.snap"), snap)
+		enforceIRRatchet(t, "IR Showcase: syntax_builtins", checks, nil)
+	})
+
+	t.Run("control_defer_iter", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, dir, "go.mod", "module example.com/controldeferiter\n\ngo 1.24\n")
+		writeTestFile(t, dir, "main.go", controlDeferIterShowcaseSrc)
+
+		arts := env.inspectO2(t, dir)
+		verifyErr := verifyArtifactsParallel(env.clangPath, arts)
+		mod := parseIRModule(arts["main"].IR)
+		poisonErrs := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{"ctrlO2": mod})
+
+		deferFn := mod.funcs["main.ShowcaseDeferRecover"]
+		deferRecFn := mod.funcs["main.ShowcaseDeferRecover$func1"]
+		var checks []irCheckResult
+		add := func(id string, passed bool, detail string) {
+			checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
+		}
+		add("control_defer_iter:opt_verify_O2_all_modules", verifyErr == nil, fmt.Sprintf("%v", verifyErr))
+		add("control_defer_iter:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
+		add("control_defer_iter:defer_recover_lpad_and_gorecover",
+			deferFn != nil && strings.Contains(deferFn.raw, "landingpad") &&
+				deferRecFn != nil && slices.Contains(deferRecFn.calls, "runtime.gorecover"),
+			"ShowcaseDeferRecover must emit landingpad and ShowcaseDeferRecover$func1 must call runtime.gorecover")
+		add("control_defer_iter:pure_closure_no_resume",
+			mod.funcs["main.ShowcaseClosures$resume"] == nil,
+			"ShowcaseClosures must not split into $resume")
+
+		snap := buildFullIRSnapshot(mod, []string{
+			"main.ShowcaseRangeIter",
+			"main.ShowcaseDeferRecover",
+			"main.ShowcaseDeferRecover$func1",
+			"main.ShowcaseClosures",
+			"main.ShowcaseSelectGo",
+		})
+		assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "control_defer_iter.ir.snap"), snap)
+		enforceIRRatchet(t, "IR Showcase: control_defer_iter", checks, nil)
+	})
+
+	t.Run("cgo_cinterop", func(t *testing.T) {
+		runCGoCInteropShowcase(t, env)
+	})
+
+	t.Run("intrinsics_specialfuncs", func(t *testing.T) {
+		var checks []irCheckResult
+		add := func(id string, passed bool, detail string) {
+			checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
+		}
+
+		// 1. Fast AST-level fmt_const specialization check (< 2ms): zero reflect, < 5 user funcs.
+		fmtFset := token.NewFileSet()
+		const fmtOnlyMini = "package main\nimport \"fmt\"\nfunc FmtConstOnly(s string, n int) string { return fmt.Sprintf(\"hi=%s n=%d ok=%t\", s, n, true) }\nfunc main() { fmt.Println(FmtConstOnly(\"llgo\", 42)) }\n"
+		fmtAST, err := goparser.ParseFile(fmtFset, "main.go", fmtOnlyMini, 0)
+		if err != nil {
+			t.Fatalf("parse fmt_const mini: %v", err)
+		}
+		fmtSpecRes, fmtSpecErr := specialize.AnalyzeAndRewrite(fmtFset, nil, "main", []*ast.File{fmtAST}, specialize.DefaultOptions(env.linSpec))
+		fmtDeclCnt := 0
+		if fmtSpecErr == nil && fmtSpecRes != nil {
+			for _, f := range fmtSpecRes.Files {
+				for _, d := range f.Decls {
+					if _, ok := d.(*ast.FuncDecl); ok {
+						fmtDeclCnt++
+					}
 				}
 			}
 		}
-	}
-	add("specialize:fmt_const_prunes_fmt_and_tiny_funcs",
-		fmtSpecErr == nil && fmtSpecRes != nil && fmtSpecRes.Stats.FmtCallsRewritten == 2 &&
-			slices.Contains(fmtSpecRes.PrunedImports, "fmt") && fmtDeclCnt > 0 && fmtDeclCnt < 5,
-		fmt.Sprintf("err=%v rewrites=%d pruned=%v funcs=%d", fmtSpecErr, fmtSpecRes.Stats.FmtCallsRewritten, fmtSpecRes.PrunedImports, fmtDeclCnt))
+		add("specialize:fmt_const_prunes_fmt_and_tiny_funcs",
+			fmtSpecErr == nil && fmtSpecRes != nil && fmtSpecRes.Stats.FmtCallsRewritten == 2 &&
+				slices.Contains(fmtSpecRes.PrunedImports, "fmt") && fmtDeclCnt > 0 && fmtDeclCnt < 5,
+			fmt.Sprintf("err=%v rewrites=%d pruned=%v funcs=%d", fmtSpecErr, fmtSpecRes.Stats.FmtCallsRewritten, fmtSpecRes.PrunedImports, fmtDeclCnt))
 
-	// 2. Combined fmt + encoding/binary + encoding/json zero-reflect specialization (-O0 and -O2).
-	specDir := t.TempDir()
-	writeTestFile(t, specDir, "go.mod", "module example.com/specgate\n\ngo 1.24\n")
-	writeTestFile(t, specDir, "main.go", specZeroReflectSrc)
-	specArtsO0, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir:      specDir,
-		Target:   linSpec,
-		OptLevel: build.OptO0,
-		TrimPath: true,
-		CacheDir: sharedE2ECache(t),
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(spec_zero_reflect -O0): %v", err)
-	}
-	specArts, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir:      specDir,
-		Target:   linSpec,
-		OptLevel: build.OptO2,
-		TrimPath: true,
-		CacheDir: sharedE2ECache(t),
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(spec_zero_reflect -O2): %v", err)
-	}
-	specVerifyO0Err := verifyArtifactsParallel(clangPath, specArtsO0)
-	specVerifyO2Err := verifyArtifactsParallel(clangPath, specArts)
-	specMod := parseIRModule(specArts["main"].IR)
-	_, hasFmtPkg := specArts["fmt"]
-	_, hasBinPkg := specArts["encoding/binary"]
-	_, hasJSONPkg := specArts["encoding/json"]
-	_, hasReflectPkg := specArts["reflect"]
-	add("specialize:opt_verify_O0_all_modules", specVerifyO0Err == nil, fmt.Sprintf("%v", specVerifyO0Err))
-	add("specialize:opt_verify_O2_all_modules", specVerifyO2Err == nil, fmt.Sprintf("%v", specVerifyO2Err))
-	add("specialize:fmt_binary_json_prunes_reflect",
-		!specMod.hasReflect && !hasReflectPkg && !hasFmtPkg && !hasBinPkg && !hasJSONPkg,
-		fmt.Sprintf("modReflect=%v pkgs(reflect=%v fmt=%v binary=%v json=%v)", specMod.hasReflect, hasReflectPkg, hasFmtPkg, hasBinPkg, hasJSONPkg))
-
-	// 3. Comprehensive all-feature language + special-funcs 5-form showcase (-O2).
-	showDir := t.TempDir()
-	writeTestFile(t, showDir, "go.mod", "module example.com/langshowcase\n\ngo 1.24\n")
-	writeTestFile(t, showDir, "data.txt", "llgo-ir-embed-ok")
-	writeTestFile(t, showDir, "main.go", langShowcaseSrc)
-
-	artsO2, _, err := drv.InspectPackages(context.Background(), build.Config{
-		Dir:      showDir,
-		Target:   linSpec,
-		OptLevel: build.OptO2,
-		TrimPath: true,
-		CacheDir: sharedE2ECache(t),
-	}, false, ".")
-	if err != nil {
-		t.Fatalf("InspectPackages(lang_showcase -O2): %v", err)
-	}
-
-	verifyO2Err := verifyArtifactsParallel(clangPath, artsO2)
-	add("showcase:opt_verify_O2_all_modules", verifyO2Err == nil, fmt.Sprintf("%v", verifyO2Err))
-
-	mainO2 := parseIRModule(artsO2["main"].IR)
-	specO0 := parseIRModule(specArtsO0["main"].IR)
-
-	// Enforce zero poison returns everywhere, and zero undef returns on all
-	// non-suspending functions (functions without a companion $resume split).
-	var poisonUndefErrs []string
-	for label, mod := range map[string]*parsedIRModule{"specO0": specO0, "specO2": specMod, "showO2": mainO2} {
-		for _, name := range mod.order {
-			fn := mod.funcs[name]
-			if fn.hasPoisonRet {
-				poisonUndefErrs = append(poisonUndefErrs, fmt.Sprintf("%s:%s returns poison", label, name))
-			}
-			isSuspending := strings.HasSuffix(name, "$resume") || mod.funcs[name+"$resume"] != nil
-			if !isSuspending && fn.hasUndefRet {
-				poisonUndefErrs = append(poisonUndefErrs, fmt.Sprintf("%s:%s (non-suspending) returns undef", label, name))
-			}
-		}
-	}
-	add("showcase:zero_poison_and_noncoro_undef_returns", len(poisonUndefErrs) == 0, strings.Join(poisonUndefErrs, "; "))
-
-	nbFn := mainO2.funcs["main.ShowcaseNonBlockingC"]
-	cVarFn := mainO2.funcs["main.ShowcaseCInteropVariadicAndFuncVal"]
-	mathFn := mainO2.funcs["main.ShowcaseMathBitsAtomicPure"]
-	add("showcase:c_nonblocking_zero_exitsyscall",
-		nbFn != nil && !nbFn.hasExitSys && slices.Contains(nbFn.calls, "strlen"),
-		"ShowcaseNonBlockingC must call @strlen with zero exitsyscall")
-	add("showcase:c_variadic_snprintf_sig",
-		cVarFn != nil && strings.Contains(artsO2["main"].IR, "declare i32 @snprintf(ptr, i64, ptr, ...)"),
-		"variadic C.snprintf must emit (ptr, i64, ptr, ...)")
-	add("showcase:c_funcval_gowrap_emitted",
-		mainO2.funcs["strlen$gowrap"] != nil,
-		"escaping Go funcval of C.strlen must synthesize strlen$gowrap")
-	add("showcase:math_bits_atomic_hw_intrinsics",
-		mathFn != nil &&
-			slices.Contains(mathFn.intrinsics, "llvm.sqrt.f64") &&
-			slices.Contains(mathFn.intrinsics, "llvm.fabs.f64") &&
-			slices.Contains(mathFn.intrinsics, "llvm.ctpop.i64") &&
-			slices.Contains(mathFn.intrinsics, "llvm.fshl.i64") &&
-			strings.Contains(mathFn.raw, "atomicrmw") &&
-			strings.Contains(mathFn.raw, "cmpxchg"),
-		"ShowcaseMathBitsAtomicPure must emit hardware LLVM ops for sqrt/fabs/ctpop/fshl/atomic")
-	add("showcase:math_pure_no_resume_coro",
-		mainO2.funcs["main.ShowcaseMathBitsAtomicPure$resume"] == nil,
-		"pure math/bits/atomic function split into spurious $resume coroutine")
-	add("showcase:rtcontract_intrinsics_nonempty",
-		len(rtcontract.HardwareIntrinsicSyms()) >= 60 &&
-			rtcontract.HasHardwareIntrinsic("math.Sqrt", linSpec) &&
-			rtcontract.HasHardwareIntrinsic("math/bits.OnesCount64", linSpec) &&
-			rtcontract.HasHardwareIntrinsic("sync/atomic.AddInt64", linSpec),
-		fmt.Sprintf("HardwareIntrinsicSyms=%d", len(rtcontract.HardwareIntrinsicSyms())))
-
-	// 4. Full normalized LLVM IR golden snapshot comparison (main showcase + specializations).
-	snapshotFuncs := []string{
-		"main.ShowcaseBuiltins",
-		"main.ShowcaseTypesHostLayout",
-		"main.ShowcaseGenerics",
-		"main.ShowcaseRangeIter",
-		"main.ShowcaseDeferRecover",
-		"main.ShowcaseSelectGo",
-		"main.ShowcaseNonBlockingC",
-		"main.ShowcaseCInteropVariadicAndFuncVal",
-		"main.ShowcaseMathBitsAtomicPure",
-		"main.ShowcaseSpecialFuncs5Forms",
-		"showcase_cdecl_inc",
-		"strlen$gowrap",
-	}
-	snapText := buildFullIRSnapshot(mainO2, snapshotFuncs) +
-		"; --- Package Specialization: fmt_const (zero reflect) ---\n\n" +
-		normalizeFuncBodyIR(specMod.funcs["main.FmtConstOnly"].raw) + "\n\n" +
-		"; --- Package Specialization: fmt + encoding/binary + encoding/json (zero reflect) ---\n\n" +
-		normalizeFuncBodyIR(specMod.funcs["main.SpecZeroReflect"].raw) + "\n"
-	assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "lang_showcase.ir.snap"), snapText)
-
-	// 5. Go 1.27+ simd/archsimd IR verification & full normalized golden snapshot.
-	if _, statErr := os.Stat(filepath.Join(runtime.GOROOT(), "src", "simd", "archsimd")); statErr == nil {
-		t.Setenv("GOEXPERIMENT", "simd")
-		simdDir := t.TempDir()
-		writeTestFile(t, simdDir, "go.mod", "module example.com/simdshowcase\n\ngo 1.27\n")
-		writeTestFile(t, simdDir, "main.go", simdShowcaseSrc)
-		simdArts, _, err := drv.InspectPackages(context.Background(), build.Config{
-			Dir:      simdDir,
-			Target:   linSpec,
-			OptLevel: build.OptO2,
+		// 2. Combined fmt + encoding/binary + encoding/json zero-reflect specialization (-O0 and -O2).
+		specDir := t.TempDir()
+		writeTestFile(t, specDir, "go.mod", "module example.com/specgate\n\ngo 1.24\n")
+		writeTestFile(t, specDir, "main.go", specZeroReflectSrc)
+		specArtsO0, _, err := env.drv.InspectPackages(context.Background(), build.Config{
+			Dir:      specDir,
+			Target:   env.linSpec,
+			OptLevel: build.OptO0,
 			TrimPath: true,
-			CacheDir: sharedE2ECache(t),
+			CacheDir: env.cacheDir,
 		}, false, ".")
 		if err != nil {
-			t.Fatalf("InspectPackages(simd_showcase -O2): %v", err)
+			t.Fatalf("InspectPackages(spec_zero_reflect -O0): %v", err)
 		}
-		simdVerifyErr := verifyArtifactsParallel(clangPath, simdArts)
-		simdMod := parseIRModule(simdArts["main"].IR)
-		simdDirectFn := simdMod.funcs["main.ShowcaseSIMDDirectAndMasks"]
-		add("simd_showcase:opt_verify_O2_all_modules", simdVerifyErr == nil, fmt.Sprintf("%v", simdVerifyErr))
-		add("simd_showcase:hw_vector_ops_emitted",
-			simdDirectFn != nil &&
-				strings.Contains(simdDirectFn.raw, "add <4 x i32>") &&
-				strings.Contains(simdDirectFn.raw, "llvm.smax.v4i32") &&
-				strings.Contains(simdDirectFn.raw, "llvm.sadd.sat.v8i16") &&
-				strings.Contains(simdDirectFn.raw, "llvm.sqrt.v4f32"),
-			"ShowcaseSIMDDirectAndMasks must emit native LLVM vector ops")
-		simdSnap := buildFullIRSnapshot(simdMod, []string{
-			"main.ShowcaseSIMDDirectAndMasks",
-			"main.ShowcaseSIMD5FormsAndFMV",
-		})
-		assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "simd_showcase.ir.snap"), simdSnap)
-	}
+		specArtsO2 := env.inspectO2(t, specDir)
+		specVerifyO0Err := verifyArtifactsParallel(env.clangPath, specArtsO0)
+		specVerifyO2Err := verifyArtifactsParallel(env.clangPath, specArtsO2)
+		specO0 := parseIRModule(specArtsO0["main"].IR)
+		specMod := parseIRModule(specArtsO2["main"].IR)
+		_, hasFmtPkg := specArtsO2["fmt"]
+		_, hasBinPkg := specArtsO2["encoding/binary"]
+		_, hasJSONPkg := specArtsO2["encoding/json"]
+		_, hasReflectPkg := specArtsO2["reflect"]
+		add("specialize:opt_verify_O0_all_modules", specVerifyO0Err == nil, fmt.Sprintf("%v", specVerifyO0Err))
+		add("specialize:opt_verify_O2_all_modules", specVerifyO2Err == nil, fmt.Sprintf("%v", specVerifyO2Err))
+		add("specialize:fmt_binary_json_prunes_reflect",
+			!specMod.hasReflect && !hasReflectPkg && !hasFmtPkg && !hasBinPkg && !hasJSONPkg,
+			fmt.Sprintf("modReflect=%v pkgs(reflect=%v fmt=%v binary=%v json=%v)", specMod.hasReflect, hasReflectPkg, hasFmtPkg, hasBinPkg, hasJSONPkg))
 
-	enforceIRRatchet(t, "Language and IR Showcase", checks, irShowcaseGapManifest)
+		// 3. Hardware math/bits/atomic + 5-form specialfuncs + lowered 1-insn math.Sqrt/math.Abs bodies.
+		dir := t.TempDir()
+		writeTestFile(t, dir, "go.mod", "module example.com/intrinsicsshow\n\ngo 1.24\n")
+		writeTestFile(t, dir, "main.go", intrinsicsSpecialFuncsShowcaseSrc)
+		arts := env.inspectO2(t, dir)
+		verifyErr := verifyArtifactsParallel(env.clangPath, arts)
+		mainMod := parseIRModule(arts["main"].IR)
+		mathPkgMod := parseIRModule(arts["math"].IR)
+		poisonErrs := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{
+			"specO0": specO0, "specO2": specMod, "intrMain": mainMod, "mathPkg": mathPkgMod,
+		})
+
+		mathFn := mainMod.funcs["main.ShowcaseMathBitsAtomicPure"]
+		sqrtBody := mathPkgMod.funcs["math.Sqrt"]
+		absBody := mathPkgMod.funcs["math.Abs"]
+		add("intrinsics:opt_verify_O2_all_modules", verifyErr == nil, fmt.Sprintf("%v", verifyErr))
+		add("intrinsics:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
+		add("intrinsics:math_bits_atomic_hw_intrinsics",
+			mathFn != nil &&
+				slices.Contains(mathFn.intrinsics, "llvm.sqrt.f64") &&
+				slices.Contains(mathFn.intrinsics, "llvm.fabs.f64") &&
+				slices.Contains(mathFn.intrinsics, "llvm.ctpop.i64") &&
+				slices.Contains(mathFn.intrinsics, "llvm.fshl.i64") &&
+				strings.Contains(mathFn.raw, "atomicrmw") &&
+				strings.Contains(mathFn.raw, "cmpxchg"),
+			"ShowcaseMathBitsAtomicPure must emit hardware LLVM ops for sqrt/fabs/ctpop/fshl/atomic")
+		add("intrinsics:math_pure_no_resume_coro",
+			mainMod.funcs["main.ShowcaseMathBitsAtomicPure$resume"] == nil,
+			"pure math/bits/atomic function must not split into $resume")
+		add("intrinsics:math_sqrt_body_single_hw_insn",
+			sqrtBody != nil && slices.Contains(sqrtBody.intrinsics, "llvm.sqrt.f64") &&
+				len(sqrtBody.calls) == 0 && strings.Count(sqrtBody.raw, "\n") <= 8,
+			fmt.Sprintf("math.Sqrt body must lower to 1 llvm.sqrt.f64 insn (lines=%d calls=%v)",
+				strings.Count(func() string {
+					if sqrtBody == nil {
+						return ""
+					}
+					return sqrtBody.raw
+				}(), "\n"), func() []string {
+					if sqrtBody == nil {
+						return nil
+					}
+					return sqrtBody.calls
+				}()))
+		add("intrinsics:math_abs_body_single_hw_insn",
+			absBody != nil && slices.Contains(absBody.intrinsics, "llvm.fabs.f64") &&
+				len(absBody.calls) == 0 && strings.Count(absBody.raw, "\n") <= 8,
+			"math.Abs body must lower to 1 llvm.fabs.f64 insn")
+		add("intrinsics:rtcontract_intrinsics_nonempty",
+			len(rtcontract.HardwareIntrinsicSyms()) >= 60 &&
+				rtcontract.HasHardwareIntrinsic("math.Sqrt", env.linSpec) &&
+				rtcontract.HasHardwareIntrinsic("math/bits.OnesCount64", env.linSpec) &&
+				rtcontract.HasHardwareIntrinsic("sync/atomic.AddInt64", env.linSpec),
+			fmt.Sprintf("HardwareIntrinsicSyms=%d", len(rtcontract.HardwareIntrinsicSyms())))
+
+		snap := buildFullIRSnapshot(mainMod, []string{
+			"main.ShowcaseMathBitsAtomicPure",
+			"main.ShowcaseSpecialFuncs5Forms",
+		}) +
+			"; --- Lowered Stdlib Hardware Intrinsic Bodies (package math) ---\n\n" +
+			normalizeFuncBodyIR(sqrtBody.raw) + "\n\n" +
+			normalizeFuncBodyIR(absBody.raw) + "\n\n" +
+			"; --- Package Specialization: fmt_const (zero reflect) ---\n\n" +
+			normalizeFuncBodyIR(specMod.funcs["main.FmtConstOnly"].raw) + "\n\n" +
+			"; --- Package Specialization: fmt + encoding/binary + encoding/json (zero reflect) ---\n\n" +
+			normalizeFuncBodyIR(specMod.funcs["main.SpecZeroReflect"].raw) + "\n"
+		assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "intrinsics_specialfuncs.ir.snap"), snap)
+		enforceIRRatchet(t, "IR Showcase: intrinsics_specialfuncs", checks, nil)
+	})
+
+	t.Run("async_coloring", func(t *testing.T) {
+		runAsyncColoringShowcase(t, env)
+	})
+
+	t.Run("simd_archsimd", func(t *testing.T) {
+		runSIMDShowcase(t, env)
+	})
 }

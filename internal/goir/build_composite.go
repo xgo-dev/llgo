@@ -130,6 +130,7 @@ func (fl *funcLowerer) lowerMethodExprForExpr(x *ast.SelectorExpr, sel *gotypes.
 		gotRecv := fl.b.types.lower(exprSig.Params().At(0).Type())
 		if wantRecv == gotRecv {
 			sym, _ := fl.resolveMethodInst(fn, wantRecvT, x.Sel)
+			fl.b.ensureForeignNativeDecl(fn, sym, fnSig)
 			return fl.emitFuncAddr(fn, sym, fnSig, exprTID, x.Pos())
 		}
 	}

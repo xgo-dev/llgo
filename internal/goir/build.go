@@ -677,6 +677,11 @@ func (b *pkgBuilder) funcSym(fn *gotypes.Func) string {
 	if s, ok := b.funcSyms[fn]; ok {
 		return s
 	}
+	if _, ok := b.isForeignNonVariadicMethod(fn); ok {
+		sym := canonicalFuncSym(fn)
+		b.funcSyms[fn] = sym
+		return sym
+	}
 	if obj := b.lookupObject(fn); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok {
 			switch {
@@ -685,8 +690,9 @@ func (b *pkgBuilder) funcSym(fn *gotypes.Func) string {
 				b.funcSyms[fn] = s
 				return s
 			case ls.TargetSym != "":
-				b.funcSyms[fn] = ls.TargetSym
-				return ls.TargetSym
+				s := canonicalLinkTargetForFunc(ls.Origin, ls.TargetSym, fn)
+				b.funcSyms[fn] = s
+				return s
 			}
 		}
 	}

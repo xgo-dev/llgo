@@ -207,7 +207,34 @@ func main() {
 	t.Run("raw_c_func_ptr_extraction_and_go_indirect", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
-		writeTestFile(t, modDir, "go.mod", "module example.com/cfuncptr\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "go.mod", `module example.com/cfuncptr
+
+go 1.24
+
+require github.com/goplus/lib v0.0.0
+
+replace github.com/goplus/lib => ./lib
+`)
+		writeTestFile(t, modDir, "lib/go.mod", "module github.com/goplus/lib\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "lib/c/c.go", `package c
+
+import "unsafe"
+
+type Pointer = unsafe.Pointer
+
+// Matches github.com/goplus/lib/c.Func implementation.
+//go:noinline
+func Func(fn any) Pointer {
+	if fn == nil {
+		return nil
+	}
+	data := (*[2]Pointer)(Pointer(&fn))[1]
+	if data == nil {
+		return nil
+	}
+	return *(*Pointer)(data)
+}
+`)
 		writeTestFile(t, modDir, "cdep/cdep.go", `package cdep
 
 import "unsafe"
@@ -256,9 +283,11 @@ void *cfunc_snprintf_addr(void) {
 
 import (
 	"fmt"
+	"reflect"
 	"unsafe"
 
 	"example.com/cfuncptr/cdep"
+	"github.com/goplus/lib/c"
 )
 
 //go:linkname localDemo1 C.cfunc_demo1
@@ -267,36 +296,28 @@ func localDemo1(q cdep.Quad) int32
 //go:linkname localDemo2 C.cfunc_demo2
 func localDemo2(fn unsafe.Pointer) int32
 
-// Matches github.com/goplus/lib/c.Func implementation.
-//go:noinline
-func cFunc(fn any) unsafe.Pointer {
-	if fn == nil {
-		return nil
-	}
-	data := (*[2]unsafe.Pointer)(unsafe.Pointer(&fn))[1]
-	if data == nil {
-		return nil
-	}
-	return *(*unsafe.Pointer)(data)
-}
-
 //go:noinline
 func invokeQuad(fn func(cdep.Quad) int32, q cdep.Quad) int32 {
 	return fn(q)
 }
 
 func main() {
-	rSame := localDemo2(cFunc(localDemo1))
-	rCross := cdep.Demo2(cFunc(cdep.Demo1))
-	sameSnprintf := cFunc(cdep.Snprintf) == cdep.SnprintfAddr()
+	rSame := localDemo2(c.Func(localDemo1))
+	rCross := cdep.Demo2(c.Func(cdep.Demo1))
+	sameSnprintf := c.Func(cdep.Snprintf) == cdep.SnprintfAddr()
 
-	// Go indirect calls via func variables must still invoke $gowrap cleanly.
+	// Go indirect calls via func variables, any type assertion, and reflect.ValueOf
+	// must all invoke $gowrap cleanly (bridging struct Quad across Go/C ABI).
 	q := cdep.Quad{X: 5, Y: 6, Z: 7, K: 8}
 	gSame := invokeQuad(localDemo1, q)
 	gCross := invokeQuad(cdep.Demo1, q)
+	var anySame any = localDemo1
+	aSame := anySame.(func(cdep.Quad) int32)(q)
+	refSame := int32(reflect.ValueOf(localDemo1).Call([]reflect.Value{reflect.ValueOf(q)})[0].Int())
+	refCross := int32(reflect.ValueOf(cdep.Demo1).Call([]reflect.Value{reflect.ValueOf(q)})[0].Int())
 
-	fmt.Printf("same=%d cross=%d snprintf=%t goSame=%d goCross=%d\n",
-		rSame, rCross, sameSnprintf, gSame, gCross)
+	fmt.Printf("same=%d cross=%d snprintf=%t goSame=%d goCross=%d any=%d refSame=%d refCross=%d\n",
+		rSame, rCross, sameSnprintf, gSame, gCross, aSame, refSame, refCross)
 }
 `)
 
@@ -308,7 +329,7 @@ func main() {
 			Coro:   "stackless",
 		})
 		got := strings.TrimSpace(string(runNativeBinaryRaw(t, binPath)))
-		want := "same=1234 cross=1234 snprintf=true goSame=5678 goCross=5678"
+		want := "same=1234 cross=1234 snprintf=true goSame=5678 goCross=5678 any=5678 refSame=5678 refCross=5678"
 		if got != want {
 			t.Fatalf("cfuncptr output = %q, want %q", got, want)
 		}

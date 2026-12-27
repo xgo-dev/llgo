@@ -670,39 +670,8 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	}
 
 	// Float -> Int.
-	// Use saturating LLVM intrinsics (fptosi.sat / fptoui.sat) so out-of-range
-	// inputs never trigger LLVM fptosi/fptoui poison and match Go's ARM64/portable
-	// semantics:
-	//  - signed <= 32-bit, uint8, uint16: fptosi.sat.i32 (+ trunc if < 32-bit)
-	//  - signed 64-bit:                   fptosi.sat.i64
-	//  - uint32:                          fptosi.sat.i64 + trunc
-	//  - uint64:                          fptoui.sat.i64
 	if isFloatTypeKind(sk) && isIntTypeKind(dk) {
-		dw := intBitWidth(dk, fl.tl.wordSize)
-		if isSignedIntKind(dk) {
-			if dw <= 32 {
-				sat32 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i32T, int64(lir.HWFPToSISat), "fptosi.sat", src)
-				if dw < 32 {
-					fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat32)
-				} else {
-					fl.valMap[v.ID()] = sat32
-				}
-				return nil
-			}
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, dstPhys, int64(lir.HWFPToSISat), "fptosi.sat", src)
-			return nil
-		}
-		if dw < 32 {
-			sat32 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i32T, int64(lir.HWFPToSISat), "fptosi.sat", src)
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat32)
-			return nil
-		}
-		if dw < 64 {
-			sat64 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i64T, int64(lir.HWFPToSISat), "fptosi.sat", src)
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat64)
-			return nil
-		}
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, dstPhys, int64(lir.HWFPToUISat), "fptoui.sat", src)
+		fl.lowerFloatToInt(v, sk, dk, src, dstPhys)
 		return nil
 	}
 

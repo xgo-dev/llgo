@@ -241,16 +241,20 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 				delete(fileSigs, "syscall.rawVforkSyscall")
 			}
 			if len(parsed.Funcs) > 0 || len(parsed.Data) > 0 || len(parsed.Globl) > 0 {
+				needsVPerm2Fix := parsedUsesAMD64VPerm2X128(arch, parsed)
 				irText, err = p9ir.Translate(parsed, p9ir.Options{
 					TargetTriple:    triple,
 					ResolveSym:      resolveSym,
 					Sigs:            fileSigs,
 					Goarch:          cfg.Target.GOARCH,
-					AnnotateSource:  cfg.AnnotateSource,
+					AnnotateSource:  cfg.AnnotateSource || needsVPerm2Fix,
 					VolatileGlobals: cfg.VolatileGlobals,
 				})
 				if err != nil {
 					return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
+				}
+				if needsVPerm2Fix {
+					irText = fixAMD64VPerm2X128IR(irText, cfg.AnnotateSource)
 				}
 			}
 			if hasLinuxRawVfork {
