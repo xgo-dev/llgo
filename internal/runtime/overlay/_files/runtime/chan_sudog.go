@@ -81,6 +81,15 @@ func (q *waitq) remove(sg *sudog) {
 
 //go:nosplit
 func (q *waitq) dequeue() *sudog {
+	if q.head == nil {
+		return nil
+	}
+	return q.dequeueSlow()
+}
+
+//go:noinline
+//go:nosplit
+func (q *waitq) dequeueSlow() *sudog {
 	for sg := q.head; sg != nil; sg = q.head {
 		next := sg.next
 		rtAtomicStorePtrWB((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(next))

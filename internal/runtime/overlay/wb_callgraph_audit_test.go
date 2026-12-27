@@ -84,7 +84,7 @@ func TestRuntimeWriteBarrierCallGraphAudit(t *testing.T) {
 		"runtime.selectgoLarge",
 		"(*runtime.waitq).enqueue",
 		"(*runtime.waitq).remove",
-		"(*runtime.waitq).dequeue",
+		"(*runtime.waitq).dequeueSlow",
 		"runtime.claimSudog",
 		"(*runtime.pTimers).addHeapLocked",
 		"(*runtime.pTimers).siftUpLocked",
