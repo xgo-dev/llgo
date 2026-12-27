@@ -223,6 +223,13 @@ const (
 	mediaSuspendCmd int32 = 3
 )
 
+// SBC's mandatory bitpool range (A2DP spec, SBC CIE): the preferred codec
+// record carries it until the sink's caps report narrows it in the glue.
+const (
+	sbcMinBitpool int32 = 2
+	sbcMaxBitpool int32 = 53
+)
+
 // ---- lifecycle ----
 
 // Enable brings the A2DP source profile up: data-callback registration (the
@@ -358,7 +365,8 @@ func SetConfig(conn uint32, sampleRate, channels int) error {
 	}
 	sub := btSubscribe(EvSetCfg)
 	defer sub.Close()
-	if err := errOf(setPrefMCC(conn, int32(sampleRate), int32(channels))); err != nil {
+	if err := errOf(setPrefMCC(conn, int32(sampleRate), int32(channels),
+		sbcMinBitpool, sbcMaxBitpool)); err != nil {
 		return err
 	}
 	for {

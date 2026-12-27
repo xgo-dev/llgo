@@ -44,7 +44,7 @@ func disconnect(conn uint32) int32
 func mediaCtrl(conn uint32, ctrl int32) int32
 
 //go:linkname setPrefMCC C.llgo_a2dpsrc_set_pref_mcc
-func setPrefMCC(conn uint32, rateHz int32, channels int32) int32
+func setPrefMCC(conn uint32, rateHz int32, channels int32, minBP int32, maxBP int32) int32
 
 //go:linkname write C.llgo_a2dpsrc_write
 func write(pcm *uint8, n int32) int32
@@ -74,4 +74,3 @@ func vTaskDelay(ticks uint32) {
 
 //go:linkname gosched github.com/xgo-dev/llgo/runtime/internal/runtime.Gosched
 func gosched()
-

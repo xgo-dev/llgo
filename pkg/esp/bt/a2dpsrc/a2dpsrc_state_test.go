@@ -68,7 +68,7 @@ func TestHostBindingDefaults(t *testing.T) {
 	var u1, u2 uint32
 	if enable() != codeUnsupport || disable() != codeUnsupport ||
 		connect(&b[0]) != codeUnsupport || disconnect(1) != codeUnsupport ||
-		mediaCtrl(1, 1) != codeUnsupport || setPrefMCC(1, 44100, 2) != codeUnsupport ||
+		mediaCtrl(1, 1) != codeUnsupport || setPrefMCC(1, 44100, 2, 2, 53) != codeUnsupport ||
 		volumeSet(1) != codeUnsupport {
 		t.Error("control defaults wrong")
 	}
@@ -260,7 +260,7 @@ func TestSetConfig(t *testing.T) {
 	}
 	t.Run("submit error", func(t *testing.T) {
 		readyBT(t, newFakeSub())
-		override(t, &setPrefMCC, func(conn uint32, rateHz, channels int32) int32 { return 0x103 })
+		override(t, &setPrefMCC, func(conn uint32, rateHz, channels, minBP, maxBP int32) int32 { return 0x103 })
 		if err := SetConfig(1, 44100, 2); codeOf(err) != 0x103 {
 			t.Fatalf("SetConfig = %v", err)
 		}
@@ -273,25 +273,26 @@ func TestSetConfig(t *testing.T) {
 		)
 		readyBT(t, sub)
 		var gotConn uint32
-		var gotRate, gotCh int32
-		override(t, &setPrefMCC, func(conn uint32, rateHz, channels int32) int32 {
-			gotConn, gotRate, gotCh = conn, rateHz, channels
+		var gotRate, gotCh, gotMinBP, gotMaxBP int32
+		override(t, &setPrefMCC, func(conn uint32, rateHz, channels, minBP, maxBP int32) int32 {
+			gotConn, gotRate, gotCh, gotMinBP, gotMaxBP = conn, rateHz, channels, minBP, maxBP
 			return 0
 		})
-		if err := SetConfig(4, 48000, 1); err != nil || gotConn != 4 || gotRate != 48000 || gotCh != 1 {
-			t.Fatalf("SetConfig = %v args %d/%d/%d", err, gotConn, gotRate, gotCh)
+		if err := SetConfig(4, 48000, 1); err != nil || gotConn != 4 || gotRate != 48000 || gotCh != 1 ||
+			gotMinBP != sbcMinBitpool || gotMaxBP != sbcMaxBitpool {
+			t.Fatalf("SetConfig = %v args %d/%d/%d bp %d..%d", err, gotConn, gotRate, gotCh, gotMinBP, gotMaxBP)
 		}
 	})
 	t.Run("status failure", func(t *testing.T) {
 		readyBT(t, newFakeSub(bt.Event{Kind: int32(EvSetCfg), Status: 2}))
-		override(t, &setPrefMCC, func(conn uint32, rateHz, channels int32) int32 { return 0 })
+		override(t, &setPrefMCC, func(conn uint32, rateHz, channels, minBP, maxBP int32) int32 { return 0 })
 		if err := SetConfig(1, 44100, 2); codeOf(err) != 2 {
 			t.Fatalf("SetConfig = %v, want status 2", err)
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
 		readyBT(t, newFakeSub())
-		override(t, &setPrefMCC, func(conn uint32, rateHz, channels int32) int32 { return 0 })
+		override(t, &setPrefMCC, func(conn uint32, rateHz, channels, minBP, maxBP int32) int32 { return 0 })
 		if err := SetConfig(1, 44100, 2); err != ErrTimeout {
 			t.Fatalf("SetConfig = %v, want ErrTimeout", err)
 		}

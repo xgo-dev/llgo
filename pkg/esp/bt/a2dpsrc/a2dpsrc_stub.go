@@ -26,8 +26,8 @@ var mediaCtrl = func(conn uint32, ctrl int32) int32 {
 	_, _ = conn, ctrl
 	return codeUnsupport
 }
-var setPrefMCC = func(conn uint32, rateHz, channels int32) int32 {
-	_, _, _ = conn, rateHz, channels
+var setPrefMCC = func(conn uint32, rateHz, channels, minBP, maxBP int32) int32 {
+	_, _, _, _, _ = conn, rateHz, channels, minBP, maxBP
 	return codeUnsupport
 }
 var write = func(pcm *uint8, n int32) int32 {
