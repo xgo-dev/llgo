@@ -283,24 +283,6 @@ func gcRegisterRootTable(nodeRaw unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcGrowUnmanagedTable(curPtr unsafe.Pointer, curLen, curCap, curOSB, entrySz uintptr) (newPtr unsafe.Pointer, newCap, newOSB uintptr, oldPtr unsafe.Pointer, oldOSB uintptr) {
-	newBytes, ok := gcAlignPage((curCap * 2) * entrySz)
-	if !ok {
-		rtOOM()
-	}
-	newPtr = osAllocPages(newBytes)
-	if newPtr == nil {
-		rtOOM()
-	}
-	memmove(newPtr, curPtr, curLen*entrySz)
-	if curOSB > 0 {
-		oldPtr = curPtr
-		oldOSB = curOSB
-	}
-	return newPtr, newBytes / entrySz, newBytes, oldPtr, oldOSB
-}
-
-//go:nosplit
 func gcRegisterRoot(addr unsafe.Pointer, size uintptr, ptrMask *byte) {
 	if addr == nil || size == 0 {
 		return

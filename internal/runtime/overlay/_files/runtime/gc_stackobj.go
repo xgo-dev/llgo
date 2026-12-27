@@ -39,6 +39,83 @@ var (
 )
 
 //go:nosplit
+func gcMulNoOverflow(a, b uintptr) (uintptr, bool) {
+	const halfBits = unsafe.Sizeof(uintptr(0)) * 4
+	const halfMask = (uintptr(1) << halfBits) - 1
+	ah := a >> halfBits
+	bh := b >> halfBits
+	if ah != 0 && bh != 0 {
+		return 0, false
+	}
+	al := a & halfMask
+	bl := b & halfMask
+	mid := ah*bl + bh*al
+	if mid > halfMask {
+		return 0, false
+	}
+	lo := al * bl
+	hi := mid << halfBits
+	prod := lo + hi
+	if prod < lo {
+		return 0, false
+	}
+	return prod, true
+}
+
+// gcGrowUnmanagedTable doubles an unmanaged runtime table using only
+// shift/multiply arithmetic (no integer division) so NoUnwind callers such as
+// gcWriteBarrierRange -> gcShade -> gcShadeStackObject stay unwind-free.
+//
+//go:nosplit
+func gcGrowUnmanagedTable(curPtr unsafe.Pointer, curLen, curCap, curOSB, entrySz uintptr) (newPtr unsafe.Pointer, newCap, newOSB uintptr, oldPtr unsafe.Pointer, oldOSB uintptr) {
+	if entrySz == 0 {
+		rtOOM()
+	}
+	newCap = curCap << 1
+	if newCap == 0 {
+		newCap = 64
+	}
+	if newCap <= curCap {
+		rtOOM()
+	}
+	reqBytes, mulOK := gcMulNoOverflow(newCap, entrySz)
+	if !mulOK {
+		rtOOM()
+	}
+	newBytes, ok := gcAlignPage(reqBytes)
+	if !ok {
+		rtOOM()
+	}
+	for {
+		nextCap := newCap << 1
+		if nextCap <= newCap {
+			break
+		}
+		nextBytes, fitOK := gcMulNoOverflow(nextCap, entrySz)
+		if !fitOK || nextBytes > newBytes {
+			break
+		}
+		newCap = nextCap
+	}
+	newPtr = osAllocPages(newBytes)
+	if newPtr == nil {
+		rtOOM()
+	}
+	if curLen > 0 {
+		copyBytes, copyOK := gcMulNoOverflow(curLen, entrySz)
+		if !copyOK || copyBytes > newBytes {
+			rtOOM()
+		}
+		memmove(newPtr, curPtr, copyBytes)
+	}
+	if curOSB > 0 {
+		oldPtr = curPtr
+		oldOSB = curOSB
+	}
+	return newPtr, newCap, newBytes, oldPtr, oldOSB
+}
+
+//go:nosplit
 func gcStackObjEntryAt(i uintptr) *gcStackObjEntry {
 	return (*gcStackObjEntry)(unsafe.Add(unsafe.Pointer(gcStackObjPtr), i*unsafe.Sizeof(gcStackObjEntry{})))
 }
