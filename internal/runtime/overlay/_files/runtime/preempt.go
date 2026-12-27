@@ -421,7 +421,7 @@ func rtPreemptSysmonTick(now int64) bool {
 		elapsed := now - mp.preemptSinceNs
 		retiredP := multiM && pp != nil && pp.id >= np
 		mainUnderChild := mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 &&
-			(!multiM || !rtSched.mainG.isMainCoro)
+			(!multiM || rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0)
 		shouldPreempt := anyWork || retiredP || mainUnderChild
 		if !shouldPreempt {
 			// Only keep sysmon at fast cadence ahead of an upcoming timer when

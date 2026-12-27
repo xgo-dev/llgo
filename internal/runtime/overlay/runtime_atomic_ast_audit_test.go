@@ -46,17 +46,15 @@ func isAtomicOrFutexHelper(name string) bool {
 	return false
 }
 
-// auditedStructFields lists cross-M shared mState/pState fields whose accesses
-// must go through rtAtomic* / osFutex* helpers outside explicit single-thread
-// initialization functions. mState.cState, mState.p, and pState.m fail closed
-// if a receiver type cannot be resolved, preventing silent exemptions.
+// auditedStructFields lists cross-M shared g/mState/pState/chan fields whose
+// accesses must go through rtAtomic* / osFutex* helpers outside explicit
+// single-thread initialization functions. mState.cState, mState.p, and pState.m
+// fail closed if a receiver type cannot be resolved, preventing silent exemptions.
 var auditedStructFields = []structFieldRule{
+	{structName: "g", fieldName: "isMainCoro", mode: atomicReadWrite, unambiguousField: true},
 	{
-		structName: "mState", fieldName: "cState", mode: atomicReadWrite,
-		failClosedOnUnknown: true,
-		initAllowedFuncs: map[string]bool{
-			"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true,
-		},
+		structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true,
+		initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true},
 	},
 	{structName: "mState", fieldName: "retakePending", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "syscallTick", mode: atomicReadWrite, unambiguousField: true},
@@ -729,6 +727,8 @@ func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
 		{"Mutant_PlainChanClosedFlagWrite", "package runtime\nfunc bad(ch *rtChan) { ch.closedFlag = 1 }", "rtChan.closedFlag"},
 		{"Mutant_PlainWaitqHeadWrite", "package runtime\nfunc bad(q *waitq, sg *sudog) { q.head = sg }", "waitq.head"},
 		{"Mutant_PlainWaitqHeadHintRead", "package runtime\ntype rtChan struct{ recvq waitq }\nfunc chanCanSendHint(ch *rtChan) bool { return ch.recvq.head != nil }", "waitq.head"},
+		{"Mutant_PlainGIsMainCoroRead", "package runtime\nfunc bad() bool { return rtSched.mainG.isMainCoro != 0 }", "g.isMainCoro"},
+		{"Mutant_PlainGIsMainCoroWrite", "package runtime\nfunc bad(gp *g) { gp.isMainCoro = 0 }", "g.isMainCoro"},
 	}
 
 	for _, tc := range mutants {

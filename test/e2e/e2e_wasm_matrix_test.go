@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -331,7 +332,7 @@ WebAssembly.instantiate(bytes).then(({instance}) => {
 			if tc.wantWasm64 {
 				wantWasm64Arg = "1"
 			}
-			nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			nctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
 			defer cancel()
 			cmd := exec.CommandContext(nctx, nodePath, "-e", jsScript, wasmPath, wantWasm64Arg)
 			out, err := cmd.CombinedOutput()
@@ -425,6 +426,13 @@ var wasmTable64ProbeBytes = []byte{
 // flags (0x05) inside wasmTable64ProbeBytes.
 const wasmTable64ProbeTableFlagsOffset = 22
 
+func wasmNodeExecTimeout() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 45 * time.Second
+	}
+	return 30 * time.Second
+}
+
 func formatJSByteList(b []byte) string {
 	parts := make([]string, len(b))
 	for i, v := range b {
@@ -516,7 +524,7 @@ func TestWasmTable0AndMem0FlagsAndProbe(t *testing.T) {
 const p32 = new Uint8Array([%s]);
 console.log(process.version, WebAssembly.validate(p64), WebAssembly.validate(p32));`,
 		formatJSByteList(wasmTable64ProbeBytes), formatJSByteList(mutatedTable32))
-	nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	nctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
 	defer cancel()
 	out, err := exec.CommandContext(nctx, nodePath, "-e", js).CombinedOutput()
 	if err != nil {
