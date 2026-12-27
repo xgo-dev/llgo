@@ -68,6 +68,9 @@ func cloneFuncFolded(
 
 	// Step 3: Emit instructions for every reachable block; track pending Phis.
 	valMap := make([]ssa.ValueID, nVals)
+	for i := range valMap {
+		valMap[i] = ssa.NoValue
+	}
 	type phiPending struct {
 		oldBlk ssa.BlockID
 		oldPhi *lir.Value
@@ -96,6 +99,7 @@ func cloneFuncFolded(
 			nid := dst.AddValue(newB, lir.OpPhi, sv.TypeID, sv.AuxInt, sv.AuxSym)
 			dst.Value(nid).SetFlags(sv.Flags)
 			dst.Value(nid).SetLoc(sv.Loc)
+			dst.Value(nid).InlSite = sv.InlSite
 			valMap[sv.ID] = nid
 			pendingPhis = append(pendingPhis, phiPending{oldBlk: oldB, oldPhi: sv, newPhi: nid})
 		}
@@ -118,12 +122,15 @@ func cloneFuncFolded(
 					}
 					nid := dst.AddValue(newB, lir.OpConstInt, sv.TypeID, iv, "")
 					dst.Value(nid).SetLoc(sv.Loc)
+					dst.Value(nid).InlSite = sv.InlSite
 					valMap[sv.ID] = nid
 					continue
 				}
 			}
 			if rewrite != nil {
 				if nid, ok := rewrite(cgu, dst, newB, sv, valMap); ok {
+					dst.Value(nid).SetLoc(sv.Loc)
+					dst.Value(nid).InlSite = sv.InlSite
 					valMap[sv.ID] = nid
 					continue
 				}
@@ -138,6 +145,7 @@ func cloneFuncFolded(
 			nid := dst.AddValue(newB, sv.Op, sv.TypeID, sv.AuxInt, sv.AuxSym, args...)
 			dst.Value(nid).SetFlags(sv.Flags)
 			dst.Value(nid).SetLoc(sv.Loc)
+			dst.Value(nid).InlSite = sv.InlSite
 			if csig, hasSig := src.CallSig(sv.ID); hasSig {
 				dst.SetCallSig(nid, csig)
 			}
@@ -187,6 +195,7 @@ func cloneFuncFolded(
 			dst.SetBlock(newB, sb.Kind(), newCtrls, succs)
 		}
 		dst.Block(newB).SetTermLoc(sb.TermLoc())
+		dst.Block(newB).SetTermInlSite(sb.TermInlSite())
 	}
 
 	// Step 4: Wire OpPhi operands matching exact surviving LIR predecessor order.
@@ -199,22 +208,51 @@ func cloneFuncFolded(
 		dst.SetValueArgs(pp.newPhi, args...)
 	}
 
-	// Register clone subprogram in cgu.Debug if src had one (with InlSites cleared
-	// because we intentionally dropped Value.InlSite on cloned instructions).
-	if cgu.Debug != nil && newSym != src.Spec.Sym {
+	// Update or clone DWARF subprogram metadata, preserving original source display
+	// name and inlined call-site trees while clearing remapped SSA variable bindings.
+	if cgu.Debug != nil {
 		for i := range cgu.Debug.Subprograms {
 			sp := cgu.Debug.Subprograms[i]
-			if sp.Sym == src.Spec.Sym {
+			if sp.Sym != src.Spec.Sym {
+				continue
+			}
+			remappedInl := remapInlSites(sp.InlSites, valMap)
+			if newSym != src.Spec.Sym {
 				cloneSP := sp
 				cloneSP.Sym = newSym
+				if cloneSP.Name == "" {
+					cloneSP.Name = sp.Sym
+				}
+				cloneSP.LinkageName = newSym
 				cloneSP.Vars = nil
-				cloneSP.InlSites = nil
+				cloneSP.InlSites = remappedInl
 				cgu.Debug.Subprograms = append(cgu.Debug.Subprograms, cloneSP)
-				break
+			} else {
+				cgu.Debug.Subprograms[i].Vars = nil
+				cgu.Debug.Subprograms[i].InlSites = remappedInl
 			}
+			break
 		}
 	}
 	return dst
+}
+
+func remapInlSites(sites []lir.DebugInlSite, valMap []ssa.ValueID) []lir.DebugInlSite {
+	if len(sites) == 0 {
+		return nil
+	}
+	out := slices.Clone(sites)
+	for i := range out {
+		if out[i].CallVal == ssa.NoValue {
+			continue
+		}
+		if int(out[i].CallVal) < len(valMap) {
+			out[i].CallVal = valMap[out[i].CallVal]
+		} else {
+			out[i].CallVal = ssa.NoValue
+		}
+	}
+	return out
 }
 
 func recordSurvivingEdge(src *lir.Func, oldFrom, oldTo ssa.BlockID, survivingPreds [][]int) {
@@ -338,6 +376,7 @@ func stripDispatcherDebug(cgu *lir.CGU, sym string) {
 	}
 	for i := range cgu.Debug.Subprograms {
 		if cgu.Debug.Subprograms[i].Sym == sym {
+			cgu.Debug.Subprograms[i].IsArtificial = true
 			cgu.Debug.Subprograms[i].Vars = nil
 			cgu.Debug.Subprograms[i].InlSites = nil
 			return

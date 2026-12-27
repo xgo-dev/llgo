@@ -26,6 +26,18 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		return nil
 	}
 	m := make(map[string]cguFuncMeta, len(cgu.Funcs))
+	var fmvDispatchers map[string]bool
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 {
+			continue
+		}
+		if idx := strings.Index(fn.Spec.Sym, ".__llgo_fmv_guard_"); idx > 0 {
+			if fmvDispatchers == nil {
+				fmvDispatchers = make(map[string]bool)
+			}
+			fmvDispatchers[fn.Spec.Sym[:idx]] = true
+		}
+	}
 	leadingUnderscore := format == FormatMachO || (format == FormatCOFF && ptrSize == 4)
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 {
@@ -38,11 +50,15 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		} else if leadingUnderscore {
 			asmSym = "_" + asmSym
 		}
+		flags := ClassifyFlags(cgu.ID, sym)
+		if fmvDispatchers[sym] {
+			flags |= FlagSkip
+		}
 		meta := cguFuncMeta{
 			sym:    sym,
 			asmSym: asmSym,
 			goName: FormatGoFuncName(cgu.ID, sym),
-			flags:  ClassifyFlags(cgu.ID, sym),
+			flags:  flags,
 		}
 		m[asmSym] = meta
 		// Go's debug/macho strips the leading '_' from symbols containing '.'

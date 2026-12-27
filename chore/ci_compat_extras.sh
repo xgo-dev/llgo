@@ -12,6 +12,7 @@
 #   5. test/sizebuild Python harness unit tests (runtest_test.py)
 #   6. test/wasm native oracle Go tests (interface-domain, reflect-method-value)
 #   7. _demo/c/cabisret (native C ABI sret demo via llgo run; Unix only)
+#   8. test/simd/..., test/std/simd, test/go/archsimd (GOEXPERIMENT=simd, -O0/-O2 + GODEBUG=simd=0)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
 #   - test/buildcache/test.sh     : expects legacy -compiler-verbose CACHE snapshots (dev uses -v + internal/diskcache)
@@ -19,7 +20,6 @@
 #   - test/syncpool               : sync_pool_thread_llgo_test.go runtime worker pool mismatch
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
 #   - test/ (root pkg)            : imports retired github.com/goplus/lib/c (llgo.cstr)
-#   - test/simd & test/std/simd   : gated on GOEXPERIMENT=simd; awaiting archsimd lowering on dev
 #   - test/debug/*                : requires llgo debug CLI / debugger session integration
 #   - test/sizebuild/runtest.py   : requires -deadcodedrop / -globaldce flags not yet wired in dev cmd/llgo
 #   - test/wasm/{reflect-method-alias,frontendcache,optimization} : reflect alias mismatch or main-only fixtures
@@ -206,6 +206,26 @@ if [[ "$MODE" == "unix" ]]; then
   SEC=$(( $(date +%s) - T0 ))
   SUMMARY_ROWS+=("| _demo/c/cabisret | 1 program | ${SEC}s |")
   echo "==> [compat-extras] _demo/c/cabisret passed (${SEC}s)"
+fi
+
+# 8. Go 1.27 SIMD suites (archsimd + portable simd + std/simd)
+GOROOT_DIR="$(go env GOROOT)"
+if [[ -f "$GOROOT_DIR/src/simd/simd_stubs.go" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 8. test/simd/... test/std/simd test/go/archsimd (GOEXPERIMENT=simd)"
+  (
+    cd "$REPO_ROOT/test"
+    GOEXPERIMENT=simd "$LLGO_ABS" test -O0 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd ./go/archsimd
+    GOEXPERIMENT=simd "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/... ./std/simd ./go/archsimd
+    GOEXPERIMENT=simd GODEBUG=simd=0 "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" ./simd/portable ./std/simd
+    if [[ "$(go env GOARCH)" == "arm64" ]]; then
+      GOEXPERIMENT=simd GODEBUG=cpu.pmull=off "$LLGO_ABS" test -O2 -count=1 -cache-dir="$CACHE_NATIVE" \
+        -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./simd ./simd/portable
+    fi
+  )
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| test/simd + test/std/simd (GOEXPERIMENT=simd) | O0/O2 + simd=0 | ${SEC}s |")
+  echo "==> [compat-extras] test/simd + test/std/simd passed (${SEC}s)"
 fi
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))

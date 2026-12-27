@@ -18,6 +18,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/midway"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/packages"
@@ -534,6 +535,29 @@ func (d *Driver) compileStage12Package(
 	}
 	if checkErr != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: typecheck %s: %w", pkgPath, checkErr)
+	}
+	if changed, _, merr := midway.Rewrite(fset, tpkg.GoPackage(), info, astFiles, spec.GOARCH); merr != nil {
+		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: midway %s: %w", pkgPath, merr)
+	} else if changed {
+		for i, f := range astFiles {
+			fileDirs[i] = directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, node.Scope())
+		}
+		info = &gotypes.Info{
+			Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+			Instances:  make(map[*ast.Ident]gotypes.Instance),
+			Defs:       make(map[*ast.Ident]gotypes.Object),
+			Uses:       make(map[*ast.Ident]gotypes.Object),
+			Implicits:  make(map[ast.Node]gotypes.Object),
+			Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+			Scopes:     make(map[ast.Node]*gotypes.Scope),
+		}
+		tpkg, checkErr = tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
+		if tpkg != nil {
+			pkgDiags = append(pkgDiags, tpkg.Diagnostics()...)
+		}
+		if checkErr != nil {
+			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: midway re-typecheck %s: %w", pkgPath, checkErr)
+		}
 	}
 	s1End := time.Now()
 	timings.parseType = s1End.Sub(s1Start)

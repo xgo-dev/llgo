@@ -419,20 +419,27 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		return nil
 	}
 	fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
-	// Compute exact closure funcval layout: { codePtr @ 0, env fields @ wordSize... }.
-	off := fl.tl.wordSize
-	fieldOffs := make([]int64, v.NumArgs())
+	// Compute exact closure funcval layout: { codePtr @ 0, env fields @ alignUp(wordSize, envAlign)... }.
+	envAlign := int64(1)
 	hasPtrs := false
 	for i := range v.NumArgs() {
 		ft := v.Arg(i).Type()
 		if ft.HasPointers() {
 			hasPtrs = true
 		}
+		if a := max(ft.Align(), 1); a > envAlign {
+			envAlign = a
+		}
+	}
+	off := alignUp(fl.tl.wordSize, envAlign)
+	fieldOffs := make([]int64, v.NumArgs())
+	for i := range v.NumArgs() {
+		ft := v.Arg(i).Type()
 		off = alignUp(off, max(ft.Align(), 1))
 		fieldOffs[i] = off
 		off += ft.Size()
 	}
-	totalSz := alignUp(off, fl.tl.wordSize)
+	totalSz := alignUp(off, max(fl.tl.wordSize, envAlign))
 	var clo ssa.ValueID
 	if slot, ok := fl.preAllocSlot[v.ID()]; ok {
 		// Non-escaping closure: allocate funcval directly on the stack.
@@ -486,7 +493,12 @@ func (fl *funcLowerer) lowerClosureEnv(v goir.Value) error {
 		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
 		fl.registerGCRoot(clo, v.TypeID())
 	}
-	env := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "closure.env", clo)
+	envAlign := int64(1)
+	if vt := v.Type(); vt.Valid() && vt.Kind() == goir.TypePointer && vt.Elem().Valid() {
+		envAlign = max(vt.Elem().Align(), 1)
+	}
+	envOff := alignUp(fl.tl.wordSize, envAlign)
+	env := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, envOff, "closure.env", clo)
 	fl.registerBaseOf(env, clo)
 	fl.valMap[v.ID()] = env
 	return nil

@@ -1,7 +1,6 @@
 package simd_test
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	gobuild "go/build"
@@ -9,7 +8,6 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -283,45 +281,6 @@ func isLoweredSIMDDecl(fn *lir.Func) bool {
 	return true
 }
 
-func verifySIMDModuleIR(irText, modName string) error {
-	var optCands, asCands, clangCands []string
-	optCands = append(optCands, "opt")
-	asCands = append(asCands, "llvm-as")
-	clangCands = append(clangCands, "clang")
-	for _, v := range []string{"23", "22", "21", "20", "19", "18"} {
-		optCands = append(optCands, "opt-"+v)
-		asCands = append(asCands, "llvm-as-"+v)
-		clangCands = append(clangCands, "clang-"+v)
-	}
-	optCands = append(optCands, "/opt/homebrew/opt/llvm/bin/opt", "/opt/homebrew/bin/opt", "/usr/local/opt/llvm/bin/opt")
-
-	runVerify := func(cmd *exec.Cmd, tool string) error {
-		cmd.Stdin = strings.NewReader(irText)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%s verify %s: %v\n%s", tool, modName, err, strings.TrimSpace(stderr.String()))
-		}
-		return nil
-	}
-	for _, cand := range optCands {
-		if p, err := exec.LookPath(cand); err == nil {
-			return runVerify(exec.Command(p, "-passes=verify", "-disable-output"), "opt")
-		}
-	}
-	for _, cand := range asCands {
-		if p, err := exec.LookPath(cand); err == nil {
-			return runVerify(exec.Command(p, "-o", os.DevNull), "llvm-as")
-		}
-	}
-	for _, cand := range clangCands {
-		if p, err := exec.LookPath(cand); err == nil {
-			return runVerify(exec.Command(p, "-x", "ir", "-O0", "-S", "-emit-llvm", "-Wno-override-module", "-o", os.DevNull, "-"), "clang")
-		}
-	}
-	return nil
-}
-
 func auditArchSIMDDeclarations(archName, goos, goarch string) archCoverageAudit {
 	res := archCoverageAudit{
 		arch:      archName,
@@ -568,28 +527,10 @@ func countPortableSIMDStubs() (stubCount, bridgeFiles int, err error) {
 	return stubCount, bridgeFiles, nil
 }
 
-// simdDeclGapManifest explicitly tracks every missing Go 1.27 SIMD declaration
-// family on dev. The moment a future change implements any tracked op, the
-// ratchet fails with unexpected-pass until removed from this manifest.
-var simdDeclGapManifest = []simdGap{
-	{id: "archsimd/wasm:op:BitSelect", reason: "Wasm SIMD128 BitSelect (v128.bitselect) not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastFloat32x4", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastFloat64x2", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastInt16x8", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastInt32x4", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastInt64x2", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastInt8x16", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastUint16x8", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastUint32x4", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastUint64x2", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:BroadcastUint8x16", reason: "Wasm SIMD128 package-level Broadcast* decls not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:MulWidenHi", reason: "Wasm SIMD128 MulWidenHi not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:RotateAllLeft", reason: "Wasm SIMD128 RotateAllLeft not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:RotateAllRight", reason: "Wasm SIMD128 RotateAllRight not yet lowered in internal/lower/simd"},
-	{id: "archsimd/wasm:op:ToMask", reason: "Wasm SIMD128 ToMask not yet lowered in internal/lower/simd"},
-	{id: "simd/internal/bridge:named_vec_bitcast", reason: "goir archsimdVectorShape only matches pkg simd/archsimd; defined wrapper types like bridge.Int32x4 lower as struct and emit invalid LLVM bitcast from <4 x i32> to struct"},
-	{id: "portable_simd:midway_rewriter", reason: "portable simd Midway AST/type specialization rewriter for simd_stubs.go not yet implemented on dev"},
-}
+// simdDeclGapManifest explicitly tracks any missing Go 1.27 SIMD declaration
+// family on dev. Every resolved family is removed immediately so the ratchet
+// enforces zero regressions.
+var simdDeclGapManifest = []simdGap{}
 
 func TestSIMDDeclarationCoverageRatchet(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(runtime.GOROOT(), "src", "simd", "archsimd")); err != nil {
@@ -653,10 +594,10 @@ func TestSIMDDeclarationCoverageRatchet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("countPortableSIMDStubs: %v", err)
 	}
-	t.Logf("portable simd: 0 / %d simd_stubs.go decls lowered; %d files in simd/internal/bridge; bridge bitcast=%v",
-		stubCount, bridgeFiles, bridgeErr)
+	rewrittenStubs, midwayErr := verifyPortableSIMDMidwayRewrite()
+	t.Logf("portable simd: %d / %d simd_stubs.go decls rewritten via internal/midway; %d files in simd/internal/bridge; bridge bitcast=%v; midway=%v",
+		rewrittenStubs, stubCount, bridgeFiles, bridgeErr, midwayErr)
 
-	_, midwayErr := os.Stat(filepath.Join("..", "..", "midway"))
 	checks = append(checks,
 		simdCheck{
 			id:     "portable_simd:goroot_stubs_discovered",
@@ -665,8 +606,8 @@ func TestSIMDDeclarationCoverageRatchet(t *testing.T) {
 		},
 		simdCheck{
 			id:     "portable_simd:midway_rewriter",
-			passed: midwayErr == nil,
-			detail: fmt.Sprintf("0/%d portable simd_stubs.go declarations lowered; Midway rewriter not yet on dev", stubCount),
+			passed: midwayErr == nil && rewrittenStubs == stubCount,
+			detail: fmt.Sprintf("rewritten=%d/%d err=%v", rewrittenStubs, stubCount, midwayErr),
 		},
 	)
 

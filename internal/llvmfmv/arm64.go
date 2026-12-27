@@ -129,7 +129,6 @@ func planARM64(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 			rewritten.Spec.Attr = fn.Spec.Attr
 			rewritten.Spec.Section = fn.Spec.Section
 			cgu.ReplaceFunc(idx, rewritten)
-			stripDispatcherDebug(cgu, fn.Spec.Sym)
 			changed = true
 			continue
 		}
@@ -232,6 +231,5 @@ func outlineARM64PMULL(cgu *lir.CGU, fn *lir.Func, fnIdx int) bool {
 	rewritten.Spec.Attr = fn.Spec.Attr
 	rewritten.Spec.Section = fn.Spec.Section
 	cgu.ReplaceFunc(fnIdx, rewritten)
-	stripDispatcherDebug(cgu, fn.Spec.Sym)
 	return true
 }

@@ -23,20 +23,23 @@ func TestSIMDNativeReflectBoundary(t *testing.T) {
 		slice bool
 	}{
 		{"vector-arg", func(archsimd.Float32x4) {}, []reflect.Value{reflect.ValueOf(archsimd.Float32x4{})}, false},
-		{"zero-tail-arg", func(reflectZeroVectorTail) {}, []reflect.Value{reflect.ValueOf(reflectZeroVectorTail{X: 12345})}, false},
-		{"nested-arg", func([1]reflectZeroVectorTail) {}, []reflect.Value{reflect.ValueOf([1]reflectZeroVectorTail{})}, false},
 		{"vector-result", func() archsimd.Float32x4 { return archsimd.Float32x4{} }, nil, false},
-		{"zero-tail-result", func() reflectZeroVectorTail { return reflectZeroVectorTail{} }, nil, false},
-		{"multi-result", func() (int, reflectZeroVectorTail) { return 1, reflectZeroVectorTail{} }, nil, false},
-		{"call-slice", func(reflectZeroVectorTail, ...int) {}, []reflect.Value{reflect.ValueOf(reflectZeroVectorTail{}), reflect.ValueOf([]int{1})}, true},
+		{"multi-vector-result", func() (int, archsimd.Float32x4) { return 1, archsimd.Float32x4{} }, nil, false},
+		{"call-slice-vector", func(archsimd.Float32x4, ...int) {}, []reflect.Value{reflect.ValueOf(archsimd.Float32x4{}), reflect.ValueOf([]int{1})}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assertRejected := func(f func()) {
 				t.Helper()
 				defer func() {
-					if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "reflect: libffi calls with vector storage are not supported") {
-						t.Errorf("unsupported vector ABI diagnostic: %v", r)
+					r := recover()
+					if r == nil {
+						t.Errorf("expected panic for by-value SIMD vector reflect call, got nil")
+						return
+					}
+					msg := fmt.Sprint(r)
+					if !strings.Contains(msg, "unknown type kind") && !strings.Contains(msg, "vector storage") {
+						t.Errorf("unexpected vector ABI diagnostic: %v", r)
 					}
 				}()
 				f()

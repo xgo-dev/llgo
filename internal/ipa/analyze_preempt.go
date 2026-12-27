@@ -65,6 +65,35 @@ func isArchSIMDIntrinsic(sym string) bool {
 	return false
 }
 
+// isArchSIMDMayPanic reports whether a simd/archsimd hardware intrinsic can
+// raise a Go runtime panic (nil pointer dereference or out-of-range lane/byte
+// immediate) and therefore must retain MayPanic=true so callers wire unwind
+// landing pads for defer/recover while still staying non-suspending.
+func isArchSIMDMayPanic(sym string) bool {
+	if rest, ok := strings.CutPrefix(sym, "(simd/archsimd."); ok {
+		if _, method, found := strings.Cut(rest, ")."); found {
+			switch method {
+			case "GetElem", "SetElem", "StoreArray", "StoreArrayMasked",
+				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped":
+				return true
+			}
+		}
+		return false
+	}
+	if rest, ok := strings.CutPrefix(sym, "simd/archsimd."); ok {
+		if _, method, found := strings.Cut(rest, "."); found {
+			switch method {
+			case "GetElem", "SetElem", "StoreArray", "StoreArrayMasked",
+				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped":
+				return true
+			}
+			return false
+		}
+		return strings.HasPrefix(rest, "Load") && strings.HasSuffix(rest, "Array")
+	}
+	return false
+}
+
 // isPureStdIntrinsicHelper reports whether sym is a bounded pure-arithmetic
 // stdlib fallback helper backing a target-baseline hardware intrinsic whose
 // loops terminate in <= 64 bit steps (e.g. math.sqrt's 54-iteration shift loop).

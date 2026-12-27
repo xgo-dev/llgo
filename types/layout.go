@@ -444,6 +444,12 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 	if isSyncAtomicAlign64(u) {
 		return 8
 	}
+	if a := archsimdVectorAlign(u); a > 0 {
+		return a
+	}
+	if isRuntimeGCZeroSentinel(u) {
+		return 64
+	}
 	if seen[u] {
 		if cyclic != nil {
 			*cyclic = true
@@ -540,6 +546,12 @@ func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool, cyclic 
 	u := gotypes.Unalias(T)
 	if s.callConvOf(u).IsNative() {
 		return s.physPtrSize
+	}
+	if a := archsimdVectorAlign(u); a > 0 {
+		return a
+	}
+	if isRuntimeGCZeroSentinel(u) {
+		return 64
 	}
 	if seen[u] {
 		if cyclic != nil {
@@ -658,6 +670,12 @@ func (s *targetSizes) layoutOf(T gotypes.Type) LayoutInfo {
 	}
 	if isSyncAtomicAlign64(u) {
 		return LayoutInfo{Size: 0, Align: 8}
+	}
+	if a := archsimdVectorAlign(u); a > 0 {
+		return LayoutInfo{Size: a, Align: a, FieldOffsets: []int64{0, 0}}
+	}
+	if isRuntimeGCZeroSentinel(u) {
+		return LayoutInfo{Size: 64, Align: 64, FieldOffsets: []int64{0}}
 	}
 	if st, ok := u.Underlying().(*gotypes.Struct); ok {
 		li := s.structLayout(st, nil, nil)

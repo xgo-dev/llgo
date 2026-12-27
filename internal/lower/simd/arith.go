@@ -19,7 +19,7 @@ func (e *Emitter) tryLowerArithOp(cs callSpec) (ssa.ValueID, bool) {
 		return e.lowerUnaryArith(cs, sh)
 	case "AddSaturated", "SubSaturated", "Min", "Max", "Average":
 		return e.lowerSatMinMaxAvg(cs, sh)
-	case "bitSelect", "bitSelectNot", "blend", "blendMasked":
+	case "BitSelect", "bitSelect", "bitSelectNot", "blend", "blendMasked":
 		return e.lowerBitSelectBlend(cs, sh)
 	case "tern":
 		return e.lowerTernaryLogic(cs, sh)
@@ -27,13 +27,13 @@ func (e *Emitter) tryLowerArithOp(cs callSpec) (ssa.ValueID, bool) {
 		return e.lowerFMAOrAlt(cs, sh)
 	case "ShiftAllLeft", "ShiftAllRight", "ShiftLeft", "ShiftRight", "Shift", "ShiftSaturated":
 		return e.lowerShift(cs, sh)
-	case "RotateLeft", "RotateRight":
+	case "RotateAllLeft", "RotateAllRight", "RotateLeft", "RotateRight":
 		return e.lowerRotate(cs, sh)
 	case "OnesCount", "LeadingZeros", "LeadingSignBits":
 		return e.lowerBitCounts(cs, sh)
 	case "reduceSum", "reduceMin", "reduceMax":
 		return e.lowerReduce(cs, sh)
-	case "MulSign", "MulHigh", "MulWidenLo", "MulWidenEven",
+	case "MulSign", "MulHigh", "MulWidenLo", "MulWidenHi", "MulWidenEven",
 		"DotProductPairs", "DotProductPairsSaturated", "SumOf8AbsDiff":
 		return e.lowerProducts(cs, sh)
 	case "ConcatAddPairs", "ConcatAddPairsGrouped",
@@ -257,7 +257,7 @@ func (e *Emitter) lowerBitSelectBlend(cs callSpec, sh vecShape) (ssa.ValueID, bo
 	x, y, mask := cs.argVals[0], cs.argVals[1], cs.argVals[2]
 	vecT := e.LIRFn.Value(x).TypeID
 	switch cs.name {
-	case "bitSelect":
+	case "BitSelect", "bitSelect":
 		// Bitwise: (x & mask) | (y & ^mask)
 		ivT := e.intVecType(sh.elemBits, sh.lanes)
 		xi, yi, mi := e.bitcast(x, ivT), e.bitcast(y, ivT), e.bitcast(mask, ivT)
