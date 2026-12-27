@@ -8,3 +8,7 @@ func pclnScanRoots() {
 }
 
 func rtPCLNLoadExternal() *rtPCLNTable { return nil }
+
+func rtInitPCLNLoad(policy uint32) {
+	rtAtomicStore32(&rtPCLNLoadPolicy, policy)
+}

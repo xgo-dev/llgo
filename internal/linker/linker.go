@@ -111,10 +111,13 @@ type Config struct {
 	Strip                 bool
 	StripDebug            bool
 	PreserveDebug         bool   // Explicit -w=false: preserve DWARF even when Strip (-s) is set
+	CompressDWARF         bool   // Emit --compress-debug-sections=zlib for Linux ELF when preserving DWARF
 	MapFile               string // Optional linker map output path (e.g. Darwin -map); excluded from cache key
 	FastLink              bool   // Dev incremental link mode: skip expensive ICF passes
 	Race                  bool
 	ASan                  bool
+	MSan                  bool
+	PthreadStackSize      int64 // Custom thread/Wasm stack size in bytes (0 uses platform default)
 	PGOProfile            string
 	KeepSymbols           []string
 	ExportDynamic         bool
@@ -264,7 +267,11 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("linker: %s not supported in %s mode", feat, cfg.BuildMode)
 		}
 		switch plat := classifyPlatform(cfg.Target); plat {
-		case platformDarwin, platformLinux:
+		case platformDarwin:
+			if cfg.MSan {
+				return fmt.Errorf("linker: MSan is not supported on %s targets", plat)
+			}
+		case platformLinux:
 		default:
 			return fmt.Errorf("linker: %s not supported on %s targets", feat, plat)
 		}
@@ -287,6 +294,9 @@ func instrumentationDesc(cfg Config) string {
 	}
 	if cfg.ASan {
 		parts = append(parts, "ASan")
+	}
+	if cfg.MSan {
+		parts = append(parts, "MSan")
 	}
 	if cfg.PGOProfile != "" {
 		parts = append(parts, "PGOProfile")

@@ -308,7 +308,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	darwinSpawnLock.lock()
 	var attrPtr unsafe.Pointer
 	if darwinPthreadAttrInit(&darwinSpawnAttr) == 0 {
-		_ = darwinPthreadAttrSetStackSize(&darwinSpawnAttr, darwinWorkerStackSize)
+		_ = darwinPthreadAttrSetStackSize(&darwinSpawnAttr, rtEffectiveWorkerStackSize(darwinWorkerStackSize))
 		_ = darwinPthreadAttrSetDetachState(&darwinSpawnAttr, darwinPthreadCreateDetached)
 		attrPtr = unsafe.Pointer(&darwinSpawnAttr)
 	}

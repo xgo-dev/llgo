@@ -138,6 +138,8 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	}
 	if cfg.Target.WasmStackSize > 0 {
 		args = append(args, "-z", "stack-size="+strconv.FormatUint(cfg.Target.WasmStackSize, 10))
+	} else if cfg.PthreadStackSize > 0 {
+		args = append(args, "-z", "stack-size="+strconv.FormatInt(cfg.PthreadStackSize, 10))
 	}
 
 	wasiLibDir := ""

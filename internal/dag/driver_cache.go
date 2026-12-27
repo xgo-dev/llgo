@@ -312,9 +312,9 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
-	effDbg := !build.EffectiveOmitDWARF(spec, cfg.Mode, false, cfg.DebugInfo, ldSpec)
+	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v7")
+	writeLenStr(h, "llgo-codegen-cfg-v8")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -331,10 +331,12 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 		byte(cfg.OptLevel),
 		byte(cfg.Mode),
 		byte(cfg.PCLNMode),
+		byte(cfg.DebugArtifact),
 		boolByte(effDbg),
 		boolByte(cfg.TrimPath),
 		boolByte(cfg.Race),
 		boolByte(cfg.ASan),
+		boolByte(cfg.MSan),
 		boolByte(spec.IsBareMetal()),
 	})
 	var out [32]byte

@@ -64,8 +64,28 @@ func (d *Driver) resolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, e
 }
 
 func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
+	var partialOverlay *toolchain.NativeToolchain
 	if cfg.Toolchain != nil && cfg.Toolchain.Native != nil {
-		return cfg.Toolchain.Native, nil
+		if strings.TrimSpace(cfg.Toolchain.Native.Clang) != "" || strings.TrimSpace(cfg.Toolchain.Native.Linker) != "" {
+			return cfg.Toolchain.Native, nil
+		}
+		partialOverlay = cfg.Toolchain.Native
+	}
+	mergeOverlay := func(base *toolchain.NativeToolchain) *toolchain.NativeToolchain {
+		if partialOverlay == nil || base == nil {
+			return base
+		}
+		cp := *base
+		if partialOverlay.SDKPath != "" {
+			cp.SDKPath = partialOverlay.SDKPath
+		}
+		if partialOverlay.EspClang != "" {
+			cp.EspClang = partialOverlay.EspClang
+		}
+		if partialOverlay.ClangXX != "" {
+			cp.ClangXX = partialOverlay.ClangXX
+		}
+		return &cp
 	}
 	cleanCacheDir := ""
 	if cacheDir != "" {
@@ -75,11 +95,11 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	d.tcMu.Lock()
 	if nt, ok := d.nativeByID[key]; ok {
 		d.tcMu.Unlock()
-		return nt, nil
+		return mergeOverlay(nt), nil
 	}
 	if nt, ok := d.nativeByID["default"]; ok {
 		d.tcMu.Unlock()
-		return nt, nil
+		return mergeOverlay(nt), nil
 	}
 	d.tcMu.Unlock()
 
@@ -124,7 +144,7 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 						fallback.Linker = lld
 					}
 				}
-				return fallback, nil
+				return mergeOverlay(fallback), nil
 			}
 		}
 		return nil, err
@@ -133,7 +153,7 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	d.tcMu.Lock()
 	d.nativeByID[key] = nt
 	d.tcMu.Unlock()
-	return nt, nil
+	return mergeOverlay(nt), nil
 }
 
 func findWindowsFallbackLinker(clangPath string) string {
@@ -371,7 +391,7 @@ func toBackendPCLNMode(m build.PCLNMode) backend.PCLNMode {
 }
 
 func effectiveBuildDebugInfo(spec *target.Spec, cfg build.Config, ldSpec build.LDFlagsSpec, isIR bool) bool {
-	return !build.EffectiveOmitDWARF(spec, cfg.Mode, isIR, cfg.DebugInfo, ldSpec)
+	return effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, isIR)
 }
 
 // makeLowerOptions configures lowering for one package. On native OS targets,
@@ -469,6 +489,7 @@ func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR,
 		PCLNMode:    toBackendPCLNMode(cfg.PCLNMode),
 		Race:        cfg.Race,
 		ASan:        cfg.ASan,
+		MSan:        cfg.MSan,
 		LLVMPGO:     cfg.LLVMPGO,
 	}
 }
@@ -573,7 +594,7 @@ func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoT
 	if err != nil {
 		return nil, err
 	}
-	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, userOverlay)
+	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, userOverlay)
 	return ov, err
 }
 

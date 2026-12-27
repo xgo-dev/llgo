@@ -45,7 +45,7 @@ func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
 
 func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	extLD := strings.TrimSpace(cfg.ExtLD)
-	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && !cfg.MSan && cfg.PGOProfile == ""
 	if extLD != "" && !isDirectLinkerTool(extLD) {
 		directLD = false
 	}
@@ -201,6 +201,9 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		args = append(args, ldFlag("--export-dynamic"))
 	}
 	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
+	if cfg.CompressDWARF && (!cfg.Strip || cfg.PreserveDebug) && !cfg.StripDebug && !hasCompressDebugFlag(cfg) {
+		args = append(args, ldFlag("--compress-debug-sections=zlib"))
+	}
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = appendLinkerKeyValues(args, directLD, "-T", []string{script})
 	}
@@ -251,6 +254,16 @@ func hasLinuxStaticLinkFlag(cfg Config) bool {
 	return forEachFlagToken(cfg.ExtraFlags, isStatic) || forEachFlagToken(cfg.ExtLDFlags, isStatic)
 }
 
+func hasCompressDebugFlag(cfg Config) bool {
+	isCompress := func(tok string) bool {
+		return tok == "--compress-debug-sections" || strings.HasPrefix(tok, "--compress-debug-sections=")
+	}
+	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, isCompress) {
+		return true
+	}
+	return forEachFlagToken(cfg.ExtraFlags, isCompress) || forEachFlagToken(cfg.ExtLDFlags, isCompress)
+}
+
 func appendStripFlags(args []string, cfg Config, debugFlag, allFlag, keepDebugStripFlag string, stripNeedsBoth bool) []string {
 	if cfg.Strip {
 		if cfg.PreserveDebug {
@@ -289,6 +302,9 @@ func appendSanitizersAndPGO(args []string, cfg Config) []string {
 	}
 	if cfg.ASan {
 		args = append(args, "-fsanitize=address")
+	}
+	if cfg.MSan {
+		args = append(args, "-fsanitize=memory")
 	}
 	if cfg.PGOProfile == "generate" {
 		args = append(args, "-fprofile-instr-generate")

@@ -16,9 +16,11 @@ import (
 )
 
 type entryMainOpts struct {
-	initArgsEnvSym string
-	runMainSym     string
-	noUnwind       bool
+	initArgsEnvSym  string
+	runMainSym      string
+	pclnLoadPolicy  uint32
+	workerStackSize uint64
+	noUnwind        bool
 }
 
 // buildEntryMainCGU synthesizes the minimal executable startup entry CGU
@@ -55,7 +57,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 
 	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec)
-	usesRuntimeTLS := useSwiftSelf && (len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "")
+	usesRuntimeTLS := useSwiftSelf && (len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "" || opts.pclnLoadPolicy != 0 || opts.workerStackSize > 0)
 	var tlsSpec lir.ParamSpec
 	if useSwiftSelf {
 		tlsLayout := gc.TLSLayoutForTarget(addrSize, addrSize)
@@ -126,6 +128,34 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 					{TypeID: tyPtr},
 					{TypeID: tyPtr},
 				}),
+			},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	}
+	var tyI64 lir.TypeID
+	wantWorkerStack := opts.workerStackSize > 0 && !isEmbedded && (spec == nil || !spec.IsWasm())
+	if wantWorkerStack {
+		tyI64 = cgu.AddType(lir.PhysI64, 8, 8)
+		declared["runtime.rtSetWorkerStackSize"] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: "runtime.rtSetWorkerStackSize",
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   appendSwiftSelf([]lir.ParamSpec{{TypeID: tyI64}}),
+			},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	}
+	wantPCLNInit := opts.pclnLoadPolicy != 0 && !isEmbedded && (spec == nil || !spec.IsWasm())
+	if wantPCLNInit {
+		declared["runtime.rtInitPCLNLoad"] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: "runtime.rtInitPCLNLoad",
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   appendSwiftSelf([]lir.ParamSpec{{TypeID: tyI32}}),
 			},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
@@ -208,11 +238,31 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			callGo(initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
 		}
 	}
+	if wantWorkerStack {
+		szVal := blk.AddValue(lir.OpConstInt, tyI64, int64(opts.workerStackSize), "")
+		callGo("runtime.rtSetWorkerStackSize", szVal.ID)
+	}
+	pclnInitEmitted := false
+	emitPCLNInit := func() {
+		if wantPCLNInit && !pclnInitEmitted {
+			pclnInitEmitted = true
+			polVal := blk.AddValue(lir.OpConstInt, tyI32, int64(opts.pclnLoadPolicy), "")
+			callGo("runtime.rtInitPCLNLoad", polVal.ID)
+		}
+	}
+	hasRuntimeInitSym := slices.Contains(initSyms, "runtime.init")
+	if !hasRuntimeInitSym {
+		emitPCLNInit()
+	}
 	for _, sym := range initSyms {
 		if sym != "" {
 			callGo(sym)
+			if sym == "runtime.init" {
+				emitPCLNInit()
+			}
 		}
 	}
+	emitPCLNInit()
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo(opts.runMainSym, mainPtr.ID)
@@ -267,7 +317,10 @@ func shouldUseMinimalDirectMain(
 	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || hasGCRoots || hasPkgInits || hasNativeOrCgo {
 		return false
 	}
-	if cfg.Race || cfg.ASan {
+	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {
+		return false
+	}
+	if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad != build.PCLNLoadLazy {
 		return false
 	}
 	if slices.Contains(prepared.reachableOrder, "runtime") {
@@ -446,12 +499,21 @@ func planExeEntryMain(
 			hasRtSchedMain = true
 		}
 	}
+	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() {
+		if cfg.PthreadStackSize > 0 {
+			opts.workerStackSize = uint64(cfg.PthreadStackSize)
+		}
+		if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad != build.PCLNLoadLazy {
+			opts.pclnLoadPolicy = encodePCLNLoadPolicy(cfg.PCLNLoad)
+		}
+	}
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRtSchedMain && prepared.facts != nil {
 		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == coro.ModeStackless {
 			mainSym := prepared.entryPkgPath + ".main"
 			caps := prepared.facts.ProgramCaps()
 			if prepared.facts.Func(mainSym).MaySuspend() ||
 				(caps.RuntimeInitFlags&goir.UsesConcurrency) != 0 ||
+				cfg.PCLNLoad == build.PCLNLoadBackground ||
 				!prepared.facts.ClosedTypeDomain() {
 				opts.runMainSym = "runtime.rtRunMain"
 			}

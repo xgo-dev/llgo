@@ -16,3 +16,5 @@ func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
 	_ = pc
 	return 0
 }
+
+func rtInitPCLNLoad(policy uint32) { _ = policy }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/wasmworkers"
 )
 
 type multiStringFlag []string
@@ -20,50 +21,70 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
-	dir          string
-	output       string
-	forceRebuild bool
-	optO0        bool
-	optO1        bool
-	optO2        bool
-	optO3        bool
-	optOs        bool
-	optOz        bool
-	optSelected  bool
-	optVal       build.OptLevel
-	gcflags      multiStringFlag
-	ldflags      multiStringFlag
-	pclntab      string
-	pclntabLoad  string
-	debugTrace   string
-	cacheDir     string
-	gcProfile    string
-	coroMode     string
-	scheduler    string
-	tags         string
-	buildMode    string
-	lto          string
-	modMode      string
-	modFile      string
-	modCacheRW   bool
-	overlayFile  string
-	trimpath     bool
-	debugInfo    bool
-	race         bool
-	asan         bool
-	cover        bool
-	pgo          string
-	llvmPGO      string
-	jobs         int
-	verbose      bool
-	targetName   string
-	triple       string
-	cpu          string
-	mcpu         string
-	features     string
-	mattr        string
-	linkerScript string
-	wasmProfile  string
+	dir                 string
+	output              string
+	forceRebuild        bool
+	optO0               bool
+	optO1               bool
+	optO2               bool
+	optO3               bool
+	optOs               bool
+	optOz               bool
+	optSelected         bool
+	optVal              build.OptLevel
+	gcflags             multiStringFlag
+	ldflags             multiStringFlag
+	pclntab             string
+	pclntabLoad         string
+	debugTrace          string
+	cacheDir            string
+	gcProfile           string
+	coroMode            string
+	scheduler           string
+	tags                string
+	buildMode           string
+	lto                 string
+	modMode             string
+	modFile             string
+	modCacheRW          bool
+	overlayFile         string
+	trimpath            bool
+	debugInfo           bool
+	race                bool
+	asan                bool
+	msan                bool
+	cover               bool
+	pgo                 string
+	llvmPGO             string
+	pthreadStackSize    byteSizeFlag
+	jobs                int
+	verbose             bool
+	targetName          string
+	triple              string
+	cpu                 string
+	mcpu                string
+	features            string
+	mattr               string
+	linkerScript        string
+	wasmProfile         string
+	sizeReport          bool
+	sizeFormat          string
+	sizeLevel           string
+	debugArtifact       string
+	outBin              bool
+	outHex              bool
+	outImg              bool
+	outUF2              bool
+	outZip              bool
+	emulator            bool
+	port                string
+	baudRate            int
+	wasmStrip           string
+	wasmFS              string
+	forceEspClang       bool
+	resolvedWasmStrip   wasmworkers.StripMode
+	resolvedWasmFS      wasmworkers.FSMode
+	resolvedWasmWorkers wasmworkers.Config
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
@@ -202,7 +223,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N, -l=1, and -lang=go1.XX; ignores other gc-specific flags)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val, -s, -w, -extld, -extldflags, -compressdwarf)")
 	fs.StringVar(&f.pclntab, "pclntab", "embedded", "PCLN metadata mode: embedded, external, or none")
-	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy (required, background, and none are not yet implemented)")
+	fs.StringVar(&f.pclntabLoad, "pclntab-load", "lazy", "PCLN loading policy: lazy, required, background, or none (non-lazy requires -pclntab=external)")
 	fs.StringVar(&f.debugTrace, "debug-trace", "", "write Chrome/Perfetto JSON build trace to path")
 	fs.StringVar(&f.cacheDir, "cache-dir", "", "on-disk artifact cache directory")
 	fs.StringVar(&f.gcProfile, "gc", "", "GC profile (none|nogc|bump|leaking|tiny|compact|conservative|precise|linear; bdwgc and arena are not yet implemented)")
@@ -235,6 +256,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.mattr, "mattr", "", "override target CPU features (alias for -features)")
 	fs.StringVar(&f.linkerScript, "T", "", "linker script path for embedded/bare-metal targets (forwarded to ld.lld)")
 	fs.StringVar(&f.wasmProfile, "wasm-profile", "", "override Wasm profile (wasi|j32|j64)")
+	f.bindToolingFlags(fs, allowOutput)
 }
 
 func (f *cliFlags) validate() error {
@@ -268,7 +290,7 @@ func (f *cliFlags) validate() error {
 	if _, err := build.ParseGCFlagsLang([]string(f.gcflags)); err != nil {
 		return err
 	}
-	return nil
+	return f.validateToolingFlags()
 }
 
 func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
@@ -304,6 +326,10 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		return build.Config{}, err
 	}
 	pclnLoad, err := build.ParsePCLNLoadPolicy(f.pclntabLoad)
+	if err != nil {
+		return build.Config{}, err
+	}
+	debugArt, err := build.ParseDebugArtifactMode(f.debugArtifact)
 	if err != nil {
 		return build.Config{}, err
 	}
@@ -370,7 +396,13 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	if f.asan && f.race {
 		return build.Config{}, errors.New("-asan and -race cannot be enabled together")
 	}
+	if f.msan && (f.asan || f.race) {
+		return build.Config{}, errors.New("-msan cannot be enabled together with -asan or -race")
+	}
 	if err := build.ValidatePCLNConfig(spec, mode, pclnMode, pclnLoad, f.lto, isIR); err != nil {
+		return build.Config{}, err
+	}
+	if err := build.ValidateDebugArtifactConfig(spec, mode, debugArt, ldSpec, isIR); err != nil {
 		return build.Config{}, err
 	}
 
@@ -400,7 +432,7 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	if overlayFile != "" {
 		overlayFile = resolvePathFromDir(dir, overlayFile)
 	}
-	return build.Config{
+	cfg := build.Config{
 		Dir:              dir,
 		OutputPath:       f.output,
 		Target:           spec,
@@ -423,12 +455,20 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		GoVersion:        goVersion,
 		CompressDWARF:    ldSpec.CompressDWARF,
 		CompressDWARFSet: ldSpec.CompressDWARFSet,
+		DebugArtifact:    debugArt,
 		TrimPath:         f.trimpath,
 		DebugInfo:        f.debugInfo,
 		Race:             f.race,
 		ASan:             f.asan,
+		MSan:             f.msan,
+		PthreadStackSize: f.pthreadStackSize.value,
+		ForceEspClang:    f.forceEspClang,
 		LLVMPGO:          f.llvmPGO,
 		DebugTrace:       debugTrace,
 		Jobs:             f.jobs,
-	}, nil
+	}
+	if err := f.applyWasmTooling(spec, &cfg, ldSpec, fileEnv, llgoRoot, isIR); err != nil {
+		return build.Config{}, err
+	}
+	return cfg, nil
 }

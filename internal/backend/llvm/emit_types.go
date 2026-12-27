@@ -250,6 +250,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if isDef && e.opts.ASan {
 		attrs = append(attrs, "sanitize_address")
 	}
+	if isDef && e.opts.MSan {
+		attrs = append(attrs, "sanitize_memory")
+	}
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	}

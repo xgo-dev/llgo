@@ -15,7 +15,6 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
-	"github.com/xgo-dev/llgo/toolchain"
 )
 
 func main() {
@@ -70,11 +69,13 @@ func bindCleanFlags(fs *flag.FlagSet, f *cleanFlags) {
 type runCLIFlags struct {
 	cliFlags
 	execProg string
+	browser  bool
 }
 
 func (f *runCLIFlags) bind(fs *flag.FlagSet) {
 	f.cliFlags.bindWithOutput(fs, false)
 	fs.StringVar(&f.execProg, "exec", "", "invoke the compiled binary using xprog")
+	fs.BoolVar(&f.browser, "browser", false, "serve js/wasm output over a local loopback HTTP server with COOP/COEP headers")
 }
 
 type cliCommand struct {
@@ -108,8 +109,8 @@ func init() {
 			usage:   "llgo build [flags] [packages]",
 			summary: "compile and link Go packages into a native executable or library",
 			long:    "Compile and link Go packages into a native executable or library.",
-			run: func(workDir string, args []string, _ io.Reader, _, stderr io.Writer) int {
-				return runBuild(workDir, args, stderr)
+			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
+				return runBuild(workDir, args, stdout, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
 				var fl cliFlags
@@ -161,6 +162,11 @@ func init() {
 			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
 			run:     runTool,
 		},
+		flashCommand(),
+		monitorCommand(),
+		debugCommand(),
+		gdbCommand(),
+		lldbCommand(),
 		{
 			name:    "ir",
 			usage:   "llgo ir [flags] [packages]",
@@ -317,41 +323,8 @@ func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read LLGOENV: %w", err)
 	}
-	effCacheDir := strings.TrimSpace(cacheDir)
-	if effCacheDir == "" {
-		effCacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
-	}
-	if effCacheDir == "" {
-		dir, err := dag.DefaultCacheDir()
-		if err != nil {
-			return nil, err
-		}
-		effCacheDir = dir
-	}
-	clangPath := pickEnvValue("LLGO_CLANG", fileEnv, "")
-	be, err := llvm.New(llvm.Config{ClangPath: clangPath})
-	if err != nil {
-		return nil, err
-	}
-	var goTC *toolchain.GoToolchain
-	if goroot := pickEnvValue("GOROOT", fileEnv, ""); goroot != "" {
-		goTC, err = toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
-		if err != nil {
-			_ = be.Close()
-			return nil, err
-		}
-	}
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:     be,
-		CacheDir:    effCacheDir,
-		GoToolchain: goTC,
-		ClangPath:   be.ClangPath(),
-	})
-	if err != nil {
-		_ = be.Close()
-		return nil, err
-	}
-	return drv, nil
+	cfg := build.Config{CacheDir: cacheDir}
+	return newDriverForBuildConfig(&cfg, fileEnv, "")
 }
 
 func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -463,7 +436,7 @@ func runClean(preWorkDir string, args []string, stderr io.Writer) int {
 	return 0
 }
 
-func runBuild(preWorkDir string, args []string, stderr io.Writer) int {
+func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
@@ -493,7 +466,7 @@ func runBuild(preWorkDir string, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -511,12 +484,17 @@ func runBuild(preWorkDir string, args []string, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	if _, err := sess.Build(context.Background(), patterns...); err != nil {
+	res, err := sess.Build(context.Background(), patterns...)
+	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
 	}
 	if fl.verbose {
 		printMetrics(stderr, drv.LastMetrics())
+	}
+	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, &fl, stderr, stdout, true); err != nil {
+		fmt.Fprintf(stderr, "llgo build: %v\n", err)
+		return 1
 	}
 	return 0
 }
@@ -596,6 +574,18 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
+	if fl.browser && (cfg.Target == nil || !cfg.Target.IsWasm() || cfg.Target.GOOS != "js") {
+		fmt.Fprintln(stderr, "llgo run: -browser requires a js/wasm target")
+		return 2
+	}
+	if fl.emulator && (cfg.Target == nil || strings.TrimSpace(cfg.Target.Emulator) == "") {
+		name := ""
+		if cfg.Target != nil {
+			name = cfg.Target.Name
+		}
+		fmt.Fprintf(stderr, "llgo run: target %q does not define an emulator\n", name)
+		return 1
+	}
 	tmpDir, err := os.MkdirTemp("", "llgo-run-*")
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
@@ -603,13 +593,10 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 	}
 	defer os.RemoveAll(tmpDir)
 
-	binPath := filepath.Join(tmpDir, "llgo-run-bin")
-	if cfg.Target != nil && cfg.Target.IsWindows() {
-		binPath += ".exe"
-	}
+	binPath := filepath.Join(tmpDir, runBinaryFileName(cfg.Target))
 	cfg.OutputPath = binPath
 
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -623,32 +610,19 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 	}
 	defer sess.Close()
 
-	if _, err := sess.Build(context.Background(), patterns...); err != nil {
+	res, err := sess.Build(context.Background(), patterns...)
+	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
 	if fl.verbose {
 		printMetrics(stderr, drv.LastMetrics())
 	}
-
-	cmd, err := buildRunExecCommand(fl.execProg, binPath, progArgs)
-	if err != nil {
+	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, &fl.cliFlags, stderr, stderr, false); err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
-	cmd.Dir = wd
-	cmd.Stdin = stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		fmt.Fprintf(stderr, "llgo run: exec %s: %v\n", binPath, err)
-		return 1
-	}
-	return 0
+	return executeRunTarget(wd, res.OutputPath, cfg, &fl, progArgs, fileEnv, stdin, stdout, stderr)
 }
 
 func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
@@ -681,7 +655,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
