@@ -2,7 +2,14 @@
 
 package espnow
 
-import _ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+import (
+	_ "unsafe"
+
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+)
+
+//go:linkname vTaskDelay C.vTaskDelay
+func vTaskDelay(ticks uint32)
 
 // LLGoFiles compiles the bare-metal ESP-NOW C glue on demand against the
 // vendored ESP-IDF v6.1.1 ESP32-C3 headers. Programs that do not import
