@@ -60,17 +60,18 @@ var (
 	gcMProfTextHi   uintptr
 )
 
-// gcMProfLog2Tab stores round(log2(1 + (i+0.5)/64) * 65536) for fast
-// integer-only exponential sampling (zero floating-point / libm dependency).
+// gcMProfLog2Tab stores round(log2(1 + i/64) * 65536) for i in [0, 63]
+// (with endpoint i=64 equal to 65536). Linear interpolation between adjacent
+// entries yields smooth Q24 exponential sampling with zero FP / libm usage.
 var gcMProfLog2Tab = [64]uint16{
-	736, 2190, 3623, 5034, 6425, 7795, 9146, 10477,
-	11791, 13086, 14363, 15624, 16868, 18096, 19308, 20505,
-	21687, 22854, 24007, 25146, 26272, 27384, 28484, 29571,
-	30645, 31707, 32758, 33797, 34825, 35841, 36847, 37842,
-	38827, 39802, 40767, 41722, 42667, 43603, 44530, 45448,
-	46357, 47258, 48150, 49034, 49909, 50776, 51636, 52488,
-	53332, 54169, 54998, 55820, 56635, 57443, 58245, 59039,
-	59827, 60609, 61384, 62152, 62915, 63671, 64421, 65166,
+	0, 1466, 2909, 4331, 5732, 7112, 8473, 9814,
+	11136, 12440, 13727, 14996, 16248, 17484, 18704, 19909,
+	21098, 22272, 23433, 24579, 25711, 26830, 27936, 29029,
+	30109, 31178, 32234, 33279, 34312, 35334, 36346, 37346,
+	38336, 39316, 40286, 41246, 42196, 43137, 44068, 44990,
+	45904, 46809, 47705, 48593, 49472, 50344, 51207, 52063,
+	52911, 53751, 54584, 55410, 56229, 57040, 57845, 58643,
+	59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794,
 }
 
 // rtFrameAddress returns the enclosing function's hardware frame pointer once
@@ -95,6 +96,54 @@ func gcMProfRate() int {
 //go:nosplit
 func gcMProfDirect() bool {
 	return uint(MemProfileRate-1) < gcMProfDirectMaxRate
+}
+
+// gcMProfSize returns the profiled object size in bytes for an allocation of
+// reqSize bytes backed by an allocSize-byte slot/span. Both gcMProfCharge and
+// gcMProfSample use this identical size so pprof unsampling is unbiased.
+//
+//go:nosplit
+func gcMProfSize(reqSize, allocSize uintptr, noscan bool) uintptr {
+	if reqSize <= 512 {
+		if noscan && reqSize <= 16 {
+			return 16
+		}
+		return allocSize
+	}
+	v := reqSize - 1
+	var shift uint
+	if v >= 1<<17 {
+		shift = 13 // cap rounding step at 8 KiB
+	} else {
+		var e uint
+		for tmp, s := v, uint(16); s > 0; s >>= 1 {
+			if tmp>>s != 0 {
+				tmp >>= s
+				e += s
+			}
+		}
+		shift = e - 4 // <= 6.25% step, <= 16 buckets per octave
+	}
+	mask := (uintptr(1) << shift) - 1
+	if reqSize > (^uintptr(0))-mask {
+		return allocSize
+	}
+	profSize := (reqSize + mask) &^ mask
+	if profSize > allocSize {
+		profSize = allocSize
+	}
+	return profSize
+}
+
+// gcMProfTLABScale adjusts lump TLAB charge/rollback bytes for bin 1 (1..8 B
+// noscan slots) so 8-byte TLAB slots match their 16-byte tiny profile unit.
+//
+//go:nosplit
+func gcMProfTLABScale(bytes uintptr, bin int) uintptr {
+	if bin == 1 {
+		return bytes << 1
+	}
+	return bytes
 }
 
 // gcMProfExpRand draws an integer sample from Exp(mean = min(rate, gcMProfMaxMean))
@@ -133,24 +182,35 @@ func gcMProfExpRand(mp *mState, rate int) int64 {
 			e += s
 		}
 	}
-	var idx uint64
-	if e >= 6 {
+	var idx, rem uint64
+	if e >= 14 {
+		bits := q >> (e - 14)
+		idx = (bits >> 8) & 63
+		rem = bits & 255
+	} else if e >= 6 {
 		idx = (q >> (e - 6)) & 63
+		rem = (q << (14 - e)) & 255
 	} else {
 		idx = (q << (6 - e)) & 63
 	}
-	base := uint64(32-e) << 16
-	frac := uint64(gcMProfLog2Tab[idx])
-	var negLog2 uint64
-	if base > frac {
-		negLog2 = base - frac
+	loTab := uint64(gcMProfLog2Tab[idx])
+	hiTab := uint64(65536)
+	if idx < 63 {
+		hiTab = uint64(gcMProfLog2Tab[idx+1])
 	}
-	// 45426 = round(ln(2) * 65536). step <= 22.18 * 65536 (< 2^21).
-	// Split multiply avoids uint64 overflow up to gcMProfMaxMean (128 TiB).
-	step := (negLog2 * 45426) >> 16
-	hi := step >> 16
-	lo := step & 0xFFFF
-	val := hi*mean + ((lo * mean) >> 16)
+	frac24 := (loTab << 8) + (hiTab-loTab)*rem
+	base24 := uint64(32-e) << 24
+	var negLog2 uint64
+	if base24 > frac24 {
+		negLog2 = base24 - frac24
+	}
+	// 11629080 = round(ln(2) * 2^24). step24 <= 22.18 * 2^24 (< 2^29).
+	// 12-bit split multiply avoids uint64 overflow up to gcMProfMaxMean (128 TiB).
+	step24 := (negLog2 * 11629080) >> 24
+	hi := step24 >> 24
+	mid := (step24 >> 12) & 0xFFF
+	low := step24 & 0xFFF
+	val := hi*mean + ((mid*mean + ((low * mean) >> 12)) >> 12)
 	return int64(val) + 1
 }
 
@@ -382,54 +442,41 @@ func gcMProfStackEqual(b *gcMProfBucket, stk *uintptr, n int) bool {
 }
 
 //go:nosplit
-func gcMProfEnsureBucketCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
-	if gcMProfBucketLen < gcMProfBucketCap {
-		return nil, 0
+func gcMProfGrowBufLocked(cur unsafe.Pointer, length, curCap, curOSB, entrySz uintptr) (newPtr, oldBuf unsafe.Pointer, newCap, newOSB, oldBytes uintptr) {
+	if length < curCap {
+		return cur, nil, curCap, curOSB, 0
 	}
-	entrySz := unsafe.Sizeof(gcMProfBucket{})
-	newCap := gcMProfBucketCap * 2
-	newBytes, ok := gcAlignPage(newCap * entrySz)
+	newBytes, ok := gcAlignPage(curCap * 2 * entrySz)
 	if !ok {
-		return nil, 0
+		return cur, nil, curCap, curOSB, 0
 	}
 	newBuf := osAllocPages(newBytes)
 	if newBuf == nil {
-		return nil, 0
+		return cur, nil, curCap, curOSB, 0
 	}
-	memmove(newBuf, unsafe.Pointer(gcMProfBucketPtr), gcMProfBucketLen*entrySz)
-	if gcMProfBucketOSB > 0 {
-		oldBuf = unsafe.Pointer(gcMProfBucketPtr)
-		oldBytes = gcMProfBucketOSB
+	memmove(newBuf, cur, length*entrySz)
+	if curOSB > 0 {
+		oldBuf = cur
+		oldBytes = curOSB
 	}
-	gcMProfBucketPtr = (*gcMProfBucket)(newBuf)
-	gcMProfBucketCap = newBytes / entrySz
-	gcMProfBucketOSB = newBytes
+	return newBuf, oldBuf, newBytes / entrySz, newBytes, oldBytes
+}
+
+//go:nosplit
+func gcMProfEnsureBucketCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
+	var ptr unsafe.Pointer
+	ptr, oldBuf, gcMProfBucketCap, gcMProfBucketOSB, oldBytes = gcMProfGrowBufLocked(
+		unsafe.Pointer(gcMProfBucketPtr), gcMProfBucketLen, gcMProfBucketCap, gcMProfBucketOSB, unsafe.Sizeof(gcMProfBucket{}))
+	gcMProfBucketPtr = (*gcMProfBucket)(ptr)
 	return oldBuf, oldBytes
 }
 
 //go:nosplit
 func gcMProfEnsureObjCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
-	if gcMProfObjLen < gcMProfObjCap {
-		return nil, 0
-	}
-	entrySz := unsafe.Sizeof(gcMProfObj{})
-	newCap := gcMProfObjCap * 2
-	newBytes, ok := gcAlignPage(newCap * entrySz)
-	if !ok {
-		return nil, 0
-	}
-	newBuf := osAllocPages(newBytes)
-	if newBuf == nil {
-		return nil, 0
-	}
-	memmove(newBuf, unsafe.Pointer(gcMProfObjPtr), gcMProfObjLen*entrySz)
-	if gcMProfObjOSB > 0 {
-		oldBuf = unsafe.Pointer(gcMProfObjPtr)
-		oldBytes = gcMProfObjOSB
-	}
-	gcMProfObjPtr = (*gcMProfObj)(newBuf)
-	gcMProfObjCap = newBytes / entrySz
-	gcMProfObjOSB = newBytes
+	var ptr unsafe.Pointer
+	ptr, oldBuf, gcMProfObjCap, gcMProfObjOSB, oldBytes = gcMProfGrowBufLocked(
+		unsafe.Pointer(gcMProfObjPtr), gcMProfObjLen, gcMProfObjCap, gcMProfObjOSB, unsafe.Sizeof(gcMProfObj{}))
+	gcMProfObjPtr = (*gcMProfObj)(ptr)
 	return oldBuf, oldBytes
 }
 
@@ -439,7 +486,7 @@ func gcMProfEnsureObjCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 //
 //go:noinline
 //go:nosplit
-func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, noscan bool, rate int) {
+func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
 	if mp != nil {
 		mp.mprofRate = rate
 		if rate > 1 {
@@ -459,11 +506,7 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, nos
 		return
 	}
 
-	profSize := int64(allocSize)
-	if noscan && reqSize <= 16 {
-		// Match Go runtime tiny-allocator 16-byte profile accounting unit.
-		profSize = 16
-	}
+	profSize := int64(size)
 	var stk [gcMProfMaxStack]uintptr
 	n := gcMProfBacktrace(mp, &stk[0], gcMProfMaxStack)
 	if n == 0 {
@@ -534,8 +577,8 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, reqSize, allocSize uintptr, nos
 	}
 }
 
-// gcMProfSweep runs during STW after mark drain and before span sweep to
-// credit freed objects to their allocation profile buckets.
+// gcMProfSweep runs during STW after finalizer resurrection and before span
+// sweep to credit freed objects to their allocation profile buckets.
 //
 //go:nosplit
 func gcMProfSweep() {

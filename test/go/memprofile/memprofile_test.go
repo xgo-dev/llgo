@@ -3,9 +3,13 @@ package memprofile
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/pprof"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 var tinySink []*int32
@@ -92,5 +96,221 @@ func allocateTinyObjects(n int) {
 		p := new(int32)
 		*p = int32(i)
 		tinySink = append(tinySink, p)
+	}
+}
+
+type finResurrectBox struct {
+	id  int
+	pad [40]byte
+}
+
+var (
+	resurrectMu    sync.Mutex
+	resurrectBoxes []*finResurrectBox
+)
+
+//go:noinline
+func allocResurrectedBox(id int) {
+	b := &finResurrectBox{id: id}
+	runtime.SetFinalizer(b, func(p *finResurrectBox) {
+		resurrectMu.Lock()
+		resurrectBoxes = append(resurrectBoxes, p)
+		resurrectMu.Unlock()
+	})
+}
+
+func TestRuntimeMemProfileFinalizerResurrection(t *testing.T) {
+	oldRate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	defer func() {
+		runtime.MemProfileRate = oldRate
+		resurrectMu.Lock()
+		resurrectBoxes = nil
+		resurrectMu.Unlock()
+	}()
+
+	const n = 256
+	resurrectMu.Lock()
+	resurrectBoxes = make([]*finResurrectBox, 0, n)
+	resurrectMu.Unlock()
+	for i := 0; i < n; i++ {
+		allocResurrectedBox(i)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		resurrectMu.Lock()
+		got := len(resurrectBoxes)
+		resurrectMu.Unlock()
+		if got >= n {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	resurrectMu.Lock()
+	gotResurrected := len(resurrectBoxes)
+	resurrectMu.Unlock()
+	if gotResurrected < n {
+		t.Fatalf("resurrected finalizer count = %d, want %d", gotResurrected, n)
+	}
+	runtime.GC()
+	runtime.GC()
+
+	records := readMemProfile(t)
+	var liveObjs, liveBytes int64
+	for _, r := range records {
+		if r.InUseObjects() <= 0 {
+			continue
+		}
+		frames := runtime.CallersFrames(r.Stack())
+		for {
+			fr, more := frames.Next()
+			if strings.Contains(fr.Function, "allocResurrectedBox") {
+				liveObjs += r.InUseObjects()
+				liveBytes += r.InUseBytes()
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	if liveObjs < n {
+		t.Fatalf("finalizer-resurrected live objects in MemProfile = %d (bytes=%d), want >= %d", liveObjs, liveBytes, n)
+	}
+	resurrectMu.Lock()
+	runtime.KeepAlive(resurrectBoxes)
+	resurrectMu.Unlock()
+}
+
+var (
+	sampleSink17k *[17 * 1024]byte
+	sampleSink18k *[18 * 1024]byte
+	sampleSink256 *[256]byte
+	sampleSink33k *[33 * 1024]byte
+)
+
+//go:noinline
+func allocSampledSizes(n int) {
+	for i := 0; i < n; i++ {
+		sampleSink17k = new([17 * 1024]byte)
+		sampleSink18k = new([18 * 1024]byte)
+		sampleSink256 = new([256]byte)
+		runtime.Gosched()
+	}
+}
+
+func scaleSample(count, size, rate int64) (int64, int64) {
+	if count == 0 || size == 0 || rate <= 1 {
+		return count, size
+	}
+	avg := float64(size) / float64(count)
+	s := 1 / (1 - math.Exp(-avg/float64(rate)))
+	return int64(float64(count) * s), int64(float64(size) * s)
+}
+
+func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
+	oldRate := runtime.MemProfileRate
+	defer func() {
+		runtime.MemProfileRate = oldRate
+		sampleSink17k = nil
+		sampleSink18k = nil
+		sampleSink256 = nil
+		sampleSink33k = nil
+	}()
+
+	// 1. Large non-16KiB-aligned allocation (33 KiB) at MemProfileRate=1 must
+	// not inflate profile size to the 48 KiB OS page span.
+	runtime.MemProfileRate = 1
+	sampleSink33k = new([33 * 1024]byte)
+	sampleSink33k[0] = 1
+	runtime.GC()
+	runtime.GC()
+	found33k := false
+	for _, r := range readMemProfile(t) {
+		if r.InUseObjects() <= 0 {
+			continue
+		}
+		sz := r.InUseBytes() / r.InUseObjects()
+		if sz >= 33*1024 && sz <= 40*1024 {
+			frames := runtime.CallersFrames(r.Stack())
+			for {
+				fr, more := frames.Next()
+				if strings.Contains(fr.Function, "TestRuntimeMemProfileNonPowerOfTwoSizes") {
+					found33k = true
+					break
+				}
+				if !more {
+					break
+				}
+			}
+		}
+	}
+	if !found33k {
+		t.Fatalf("MemProfile did not report 33 KiB allocation with tight size in [33KiB, 40KiB]")
+	}
+
+	// 2. Poisson sampling at MemProfileRate=16 KiB over interleaved 17 KiB,
+	// 18 KiB, and 256 B allocations must unsample accurately without coarse
+	// size-class inflation or log2 quantization bias.
+	type stat struct{ obj, bytes int64 }
+	readSampledLines := func() map[int]stat {
+		runtime.GC()
+		runtime.GC()
+		var recs []runtime.MemProfileRecord
+		for {
+			n, ok := runtime.MemProfile(recs, true)
+			if ok {
+				recs = recs[:n]
+				break
+			}
+			recs = make([]runtime.MemProfileRecord, n+32)
+		}
+		out := map[int]stat{}
+		for _, r := range recs {
+			frames := runtime.CallersFrames(r.Stack())
+			for {
+				fr, more := frames.Next()
+				if strings.Contains(fr.Function, "allocSampledSizes") {
+					s := out[fr.Line]
+					s.obj += r.AllocObjects
+					s.bytes += r.AllocBytes
+					out[fr.Line] = s
+					break
+				}
+				if !more {
+					break
+				}
+			}
+		}
+		return out
+	}
+	const iters = 30000
+	runtime.MemProfileRate = 16 * 1024
+	before := readSampledLines()
+	allocSampledSizes(iters)
+	after := readSampledLines()
+	if len(after) < 3 {
+		t.Fatalf("expected 3 sampled allocation lines in allocSampledSizes, got %d: %#v", len(after), after)
+	}
+	var minLine int
+	for ln := range after {
+		if minLine == 0 || ln < minLine {
+			minLine = ln
+		}
+	}
+	wantSizes := []int64{17 * 1024, 18 * 1024, 256}
+	for i, w := range wantSizes {
+		a := after[minLine+i]
+		b := before[minLine+i]
+		uObj, uBytes := scaleSample(a.obj-b.obj, a.bytes-b.bytes, int64(runtime.MemProfileRate))
+		loObj, hiObj := int64(iters*80/100), int64(iters*120/100)
+		loBytes, hiBytes := int64(iters)*w*80/100, int64(iters)*w*120/100
+		if uObj < loObj || uObj > hiObj {
+			t.Fatalf("size=%d unsampled objects=%d outside [%d, %d]", w, uObj, loObj, hiObj)
+		}
+		if uBytes < loBytes || uBytes > hiBytes {
+			t.Fatalf("size=%d unsampled bytes=%d outside [%d, %d]", w, uBytes, loBytes, hiBytes)
+		}
 	}
 }

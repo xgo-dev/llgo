@@ -519,17 +519,47 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	if fn := mcacheFuncs["gcAllocObjectSlow"]; fn == nil {
 		t.Fatal("gc_mcache.go missing gcAllocObjectSlow")
 	} else {
-		// Every call to gcMProfCharge or gcMProfSample inside gcAllocObjectSlow
-		// must be guarded inside an if statement (zero calls when MemProfileRate == 0).
+		// Every call to gcMProf* inside gcAllocObjectSlow must be guarded
+		// inside an if statement (zero calls when MemProfileRate == 0).
 		for _, st := range fn.Body.List {
 			if es, ok := st.(*ast.ExprStmt); ok {
 				if ce, ok := es.X.(*ast.CallExpr); ok {
 					name := callName(ce.Fun)
-					if name == "gcMProfCharge" || name == "gcMProfSample" {
+					if name == "gcMProfCharge" || name == "gcMProfSample" || name == "gcMProfSize" || name == "gcMProfTLABScale" {
 						t.Errorf("gc_mcache.go:gcAllocObjectSlow must guard %s behind MemProfileRate > 0", name)
 					}
 				}
 			}
+		}
+	}
+
+	// 8. gcMProfSweep must run AFTER gcProcessFinalizers (not inside weakSweepClear)
+	// so finalizer-resurrected objects are not prematurely marked freed in MemProfile.
+	weakFuncs := parseFileFuncs("weak_ptr.go")
+	if fn := weakFuncs["weakSweepClear"]; fn == nil {
+		t.Fatal("weak_ptr.go missing weakSweepClear")
+	} else if hasIdent(fn, "gcMProfSweep") {
+		t.Error("weak_ptr.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
+	}
+	for _, sweepFnName := range []string{"rtGCEndMarkAndSweepImpl", "gcCollectImpl"} {
+		fn := sweepFuncs[sweepFnName]
+		if fn == nil {
+			t.Fatalf("gc_sweep.go missing %s", sweepFnName)
+		}
+		finPos, mprofPos := token.NoPos, token.NoPos
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if ce, ok := n.(*ast.CallExpr); ok {
+				switch callName(ce.Fun) {
+				case "gcProcessFinalizers":
+					finPos = ce.Pos()
+				case "gcMProfSweep":
+					mprofPos = ce.Pos()
+				}
+			}
+			return true
+		})
+		if finPos == token.NoPos || mprofPos == token.NoPos || mprofPos <= finPos {
+			t.Errorf("gc_sweep.go:%s must call gcMProfSweep after gcProcessFinalizers (fin=%v mprof=%v)", sweepFnName, finPos, mprofPos)
 		}
 	}
 }

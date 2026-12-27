@@ -193,9 +193,6 @@ xfails:
     reason: llgo parser recovery emits additional byte-order-mark diagnostics
 
   - directive: run
-    case: heapsampling.go
-    reason: LLGo does not currently report the heap-profile samples required by this runtime test
-  - directive: run
     case: fixedbugs/issue15281.go
     reason: LLGo lowers channel receive through a stack-alloca buffer registered in gcPushN for the full function activation without clearing it after loading x, retaining the 10 MiB slice after x = nil
   - directive: run
