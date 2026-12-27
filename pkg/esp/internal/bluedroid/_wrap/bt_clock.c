@@ -343,3 +343,55 @@ void llgo_bt_intr_line_dump(void)
                mpwr[w], mpwr[w + 1], mpwr[w + 2], mpwr[w + 3]);
     }
 }
+
+/* One-line LP timer state: the two BT interrupt line hit counts plus the
+ * MODEM_PWR words the btdm LP-timer module reads/writes (0x10/0x14 enable,
+ * 0x24 start/clear, 0x6c target, 0x38/0x58/0x44/0x48 status). Poll it while
+ * an alarm is pending to see whether the timer is armed and whether the
+ * MODEM_LP_TIMER interrupt (line 2) ever fires. */
+void llgo_bt_lp_timer_state(void)
+{
+    extern int printf(const char *, ...);
+    extern uint32_t llgo_osal_line_hits_get(uint32_t line);
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)0x2010d000u;
+    volatile uint32_t *lpc = (volatile uint32_t *)(uintptr_t)0x2010f000u;
+    printf("[lpt] h2=%u h3=%u r10=%08x r14=%08x r24=%08x r2c=%08x r38=%08x "
+           "r44=%08x r48=%08x r58=%08x r6c=%08x lpc04=%08x lpc08=%08x lpc0c=%08x lpc18=%08x lpc1c=%08x\n",
+           llgo_osal_line_hits_get(2), llgo_osal_line_hits_get(3),
+           p[0x10 / 4], p[0x14 / 4], p[0x24 / 4], p[0x2c / 4], p[0x38 / 4],
+           p[0x44 / 4], p[0x48 / 4], p[0x58 / 4], p[0x6c / 4],
+           lpc[1], lpc[2], lpc[3], lpc[6], lpc[7]);
+}
+
+/* Write/read-back probe for the MODEM_PWR register block: does a store at
+ * 0x2010d000+0x58 stick, or does the block read as zero regardless? The
+ * blob's LP-timer init ORs 0x11 into that word, so a dropped write means
+ * the block is held in reset / unpowered on the baremetal bring-up. */
+void llgo_bt_mpwr_probe(void)
+{
+    extern int printf(const char *, ...);
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)0x2010d000u;
+    uint32_t before = p[0x58 / 4];
+    p[0x58 / 4] = before | 0x11u;
+    uint32_t after = p[0x58 / 4];
+    printf("[mpwr-probe] before=%08x after=%08x\n", before, after);
+    p[0x58 / 4] = before;
+    printf("[mpwr-probe] restored=%08x\n", p[0x58 / 4]);
+}
+
+/* PMU window dump (same dump points the IDF working-state diff used):
+ * read-only probe of 0x20704000+0..0x40. */
+void llgo_bt_pmu_dump(void)
+{
+    extern int printf(const char *, ...);
+    volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)0x20704000u;
+    for (int w = 0; w < 0x120 / 4; w += 4) {
+        printf("[pmu] +%02x %08x %08x %08x %08x\n", w * 4,
+               pmu[w], pmu[w + 1], pmu[w + 2], pmu[w + 3]);
+    }
+    volatile uint32_t *sysc = (volatile uint32_t *)(uintptr_t)0x20109c00u;
+    for (int w = 0; w < 0x100 / 4; w += 4) {
+        printf("[sysc] +%02x %08x %08x %08x %08x\n", w * 4,
+               sysc[w], sysc[w + 1], sysc[w + 2], sysc[w + 3]);
+    }
+}

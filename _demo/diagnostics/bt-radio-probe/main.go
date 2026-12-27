@@ -44,19 +44,24 @@ func btEmsDump()
 //go:linkname btIntrLineDump C.llgo_bt_intr_line_dump
 func btIntrLineDump()
 
+//go:linkname btPmuDump C.llgo_bt_pmu_dump
+func btPmuDump()
+
 func main() {
 	println("=== bt-radio-probe: classic + BLE side by side ===")
+	btPmuDump()
 
 	if err := bt.Init(); err != nil {
 		println("FAIL bt.Init:", err.Error())
 		return
 	}
 	println("B1 PASS bt.Init ready=", bt.Ready())
+	btClockDump()
 
 	// BLE advertising asserts inside the controller firmware (id 711) and is
 	// disabled for the classic-radio verdict; re-enable for the BLE verdict
 	// once the scheduler issue is closed.
-	const bleAdv = true
+	const bleAdv = false
 	if bleAdv {
 		if err := ble.Init(); err != nil {
 			println("WARN ble.Init:", err.Error())
