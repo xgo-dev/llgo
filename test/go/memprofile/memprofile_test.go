@@ -120,8 +120,8 @@ func allocResurrectedBox(id int) {
 }
 
 func TestRuntimeMemProfileFinalizerResurrection(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("symbolized MemProfile stack frames require darwin or linux")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && !(runtime.GOOS == "windows" && runtime.GOARCH == "amd64") {
+		t.Skip("symbolized MemProfile stack frames require darwin, linux, or windows/amd64")
 	}
 	oldRate := runtime.MemProfileRate
 	runtime.MemProfileRate = 1
@@ -228,8 +228,8 @@ func scaleSample(count, size, rate int64) (int64, int64) {
 }
 
 func TestRuntimeMemProfileNonPowerOfTwoSizes(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("symbolized MemProfile stack frames require darwin or linux")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && !(runtime.GOOS == "windows" && runtime.GOARCH == "amd64") {
+		t.Skip("symbolized MemProfile stack frames require darwin, linux, or windows/amd64")
 	}
 	oldRate := runtime.MemProfileRate
 	defer func() {

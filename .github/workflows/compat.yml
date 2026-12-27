@@ -18,6 +18,7 @@ on:
           - all
           - compat
           - arm64
+          - windows
           - embedded-wasm
           - self-host
 
@@ -153,6 +154,60 @@ jobs:
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+
+  windows-compat:
+    name: Full compatibility (Windows amd64)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Verify Windows LLVM 23 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
+            $cmd = Get-Command $tool -ErrorAction Stop
+            Write-Host "${tool}: $($cmd.Source)"
+            & $cmd.Source --version
+          }
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-windows
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run Windows deep compatibility suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          bash ./chore/ci_full_compat.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
 
   embedded-wasm:
     name: Embedded bare-metal (QEMU) and Wasm matrix

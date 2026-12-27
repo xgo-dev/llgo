@@ -1,4 +1,4 @@
-//go:build llgo && windows && amd64 && !freestanding
+//go:build llgo && windows && amd64
 
 package runtime
 
@@ -104,6 +104,7 @@ type llgoUnwindException struct {
 	goexitCaught     uint32
 	atOutermost      uint32
 	coroPause        uint32
+	isFault          uint32     // 1 = raised by synchronous hardware fault (VEH)
 	winCtxBuf        [1248]byte // 16-byte-alignable storage for RtlRestoreContext
 	winFrameBuf      [1248]byte // 16-byte-alignable scratch for frame context snapshot
 }
@@ -369,7 +370,8 @@ func ehWinUnwind(ex *llgoUnwindException) {
 			if ip > 0 {
 				ip--
 			}
-			if lp := ehWinLookupLP(handlerData, regionStart, ip); lp != 0 {
+			if lp := ehWinLookupLP(handlerData, regionStart, ip, ex.isFault != 0); lp != 0 {
+				ex.isFault = 0
 				frameCtx.rip = uint64(lp)
 				frameCtx.rax = uint64(uintptr(unsafe.Pointer(ex)))
 				frameCtx.rdx = 0
@@ -673,4 +675,22 @@ func gopanic(e any) {
 //go:noinline
 func gorecover() any {
 	return ehWinRecoverDirect()
+}
+
+// winRawVoidCall2 invokes a 2-argument Win64 C/stdcall function pointer without
+// entering Go's C-call fence (used for RtlRestoreContext inside ehWinUnwind).
+//
+//go:nosplit
+func winRawVoidCall2(fn, a0, a1 uintptr) {
+	fv := &winBootFV.fn
+	pp := &winBootPtr
+	if mp := gTLS.m; mp != nil {
+		fv = &mp.scratchFV
+		pp = &mp.scratchPtr
+	}
+	*fv = fn
+	*pp = unsafe.Pointer(fv)
+	f := *(*func(uintptr, uintptr))(unsafe.Pointer(pp))
+	*pp = nil
+	f(a0, a1)
 }
