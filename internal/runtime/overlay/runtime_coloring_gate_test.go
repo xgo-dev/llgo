@@ -1,33 +1,17 @@
 package overlay_test
 
 import (
-	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
-	gotypes "go/types"
-	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
-	"github.com/xgo-dev/llgo/internal/opt/escape"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
-	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
-	"github.com/xgo-dev/llgo/types"
 )
 
 type runtimePipelineOutput struct {
@@ -36,207 +20,16 @@ type runtimePipelineOutput struct {
 	cgu        *lir.CGU
 }
 
-func stage4PassesForOpt(optLevel backend.OptLevel) []opt.Pass {
-	if optLevel != backend.OptO0 {
-		return nil // opt.DefaultPasses()
-	}
-	// -O0 disables devirtualize/inline/prove while retaining mandatory escape
-	// placement so stack/heap invariants hold equally at -O0 and -O2.
-	return []opt.Pass{
-		{
-			Name:     "escape",
-			Required: true,
-			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts opt.Options) error {
-				return escape.Run(work, facts, escape.Options{
-					Cache:      opts.Cache,
-					Debug:      opts.DebugOpt,
-					DiagWriter: opts.DiagWriter,
-					SpecFacts:  opts.SpecFacts,
-				})
-			},
-		},
-	}
-}
-
 func compileFreestandingRuntimePipeline(t *testing.T, spec *target.Spec, optLevel backend.OptLevel) runtimePipelineOutput {
 	t.Helper()
-	ps, err := overlay.Resolve("runtime", overlay.Config{
-		Target:       spec,
-		GoMinor:      27,
-		Freestanding: true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve(runtime): %v", err)
-	}
-	fset := token.NewFileSet()
-	astFiles := make([]*ast.File, 0, len(ps.Sources))
-	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-	for _, sf := range ps.Sources {
-		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-		if perr != nil {
-			t.Fatalf("parse %s: %v", sf.Name, perr)
-		}
-		fd := directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
-		if ds := fd.Diagnostics(); len(ds) != 0 {
-			t.Fatalf("directive errors in %s: %v", sf.Name, ds)
-		}
-		astFiles = append(astFiles, f)
-		fileDirs = append(fileDirs, fd)
-	}
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-	}
-	tpkg, err := (&types.Config{Target: spec, Scope: directive.ScopeRuntime, GoVersion: "go1.27"}).Check(fset, "runtime", astFiles, fileDirs, info)
-	if err != nil {
-		t.Fatalf("types.Check(runtime): %v", err)
-	}
-	goPkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        directive.ScopeRuntime,
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-	}, tpkg, fset, astFiles, info)
-	if err != nil {
-		t.Fatalf("goir.BuildPackage(runtime): %v", err)
-	}
-	rawSum := goPkg.Summary()
-	facts := ipa.Analyze([]*goir.RawSummary{rawSum}, ipa.PlanOptions{
-		EntryID:             "runtime",
-		PluginHostOpenWorld: true,
-	})
-	optPkg, err := opt.Run(goPkg, facts, opt.Options{
-		Target: spec,
-		Passes: stage4PassesForOpt(optLevel),
-	})
-	if err != nil {
-		t.Fatalf("opt.Run(runtime): %v", err)
-	}
-	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-	if err != nil {
-		t.Fatalf("coro.Lower(runtime): %v", err)
-	}
-	cgu, err := lower.Run(coroPkg, facts, lower.Options{
-		Target: spec,
-		GCCaps: gc.ProfilePrecise.Caps(),
-	})
-	if err != nil {
-		t.Fatalf("lower.Run(runtime): %v", err)
-	}
-	return runtimePipelineOutput{rawSummary: rawSum, facts: facts, cgu: cgu}
+	art := getSharedRuntimePipeline(t, spec, freestandingOpenWorldConfig(optLevel))
+	return runtimePipelineOutput{rawSummary: art.rawSummary, facts: art.facts, cgu: art.cgu}
 }
 
 func compileFullRuntimePipeline(t *testing.T, spec *target.Spec, optLevel backend.OptLevel) runtimePipelineOutput {
 	t.Helper()
-	goroot := runtime.GOROOT()
-	if goroot == "" {
-		t.Skip("runtime.GOROOT() is empty")
-	}
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
-	if err != nil {
-		t.Fatalf("ResolveGo: %v", err)
-	}
-	goVer := fmt.Sprintf("go1.%d", goTC.Minor)
-	ov, err := overlay.BuildOverlayMap(overlay.Config{
-		Target: spec, GOROOT: goroot, GoMinor: goTC.Minor, Freestanding: false,
-	})
-	if err != nil {
-		t.Fatalf("BuildOverlayMap: %v", err)
-	}
-	g, err := (&packages.Config{Target: spec, GoToolchain: goTC, Overlay: ov}).LoadGraph("runtime")
-	if err != nil {
-		t.Fatalf("LoadGraph(runtime): %v", err)
-	}
-	imp := make(mapImporter, len(g.Nodes))
-	var rawSums []*goir.RawSummary
-	var rtGoPkg *goir.Package
-	var rtSum *goir.RawSummary
-	for _, node := range g.TopologicalOrder() {
-		fset := token.NewFileSet()
-		astFiles := make([]*ast.File, 0, len(node.GoFiles))
-		fileDirs := make([]*directive.FileDirectives, 0, len(node.GoFiles))
-		scope := directive.ScopeStdPatch
-		if node.PkgPath == "runtime" {
-			scope = directive.ScopeRuntime
-		}
-		for _, gf := range node.GoFiles {
-			src, ok := ov[gf]
-			if !ok {
-				src, err = os.ReadFile(gf)
-				if err != nil {
-					t.Fatalf("read %s: %v", gf, err)
-				}
-			}
-			af, perr := parser.ParseFile(fset, gf, src, parser.ParseComments)
-			if perr != nil {
-				t.Fatalf("parse %s: %v", gf, perr)
-			}
-			fd := directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope)
-			if ds := fd.Diagnostics(); len(ds) != 0 {
-				t.Fatalf("directive errors in %s: %v", gf, ds)
-			}
-			astFiles = append(astFiles, af)
-			fileDirs = append(fileDirs, fd)
-		}
-		info := &gotypes.Info{
-			Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-			Defs:       make(map[*ast.Ident]gotypes.Object),
-			Uses:       make(map[*ast.Ident]gotypes.Object),
-			Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-			Scopes:     make(map[ast.Node]*gotypes.Scope),
-			Implicits:  make(map[ast.Node]gotypes.Object),
-			Instances:  make(map[*ast.Ident]gotypes.Instance),
-		}
-		tpkg, terr := (&types.Config{
-			Target: spec, Scope: scope, GoVersion: goVer, Importer: imp,
-		}).Check(fset, node.PkgPath, astFiles, fileDirs, info)
-		if terr != nil {
-			t.Fatalf("types.Check(%s): %v", node.PkgPath, terr)
-		}
-		imp[node.PkgPath] = tpkg.GoPackage()
-		gp, berr := goir.BuildPackage(goir.BuildConfig{
-			Dirs: fileDirs, GOOS: spec.GOOS, GOARCH: spec.GOARCH,
-			Scope: scope, GoWordSize: spec.WordSize(), PhysAddrSize: spec.PtrSize(),
-		}, tpkg, fset, astFiles, info)
-		if berr != nil {
-			t.Fatalf("goir.BuildPackage(%s): %v", node.PkgPath, berr)
-		}
-		s := gp.Summary()
-		rawSums = append(rawSums, s)
-		if node.PkgPath == "runtime" {
-			rtGoPkg = gp
-			rtSum = s
-		}
-	}
-	facts := ipa.Analyze(rawSums, ipa.PlanOptions{
-		EntryID:             "runtime",
-		PluginHostOpenWorld: true,
-	})
-	optPkg, err := opt.Run(rtGoPkg, facts, opt.Options{
-		Target: spec,
-		Passes: stage4PassesForOpt(optLevel),
-	})
-	if err != nil {
-		t.Fatalf("opt.Run(runtime): %v", err)
-	}
-	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-	if err != nil {
-		t.Fatalf("coro.Lower(runtime): %v", err)
-	}
-	cgu, err := lower.Run(coroPkg, facts, lower.Options{
-		Target: spec, GCCaps: gc.ProfilePrecise.Caps(),
-	})
-	if err != nil {
-		t.Fatalf("lower.Run(runtime): %v", err)
-	}
-	return runtimePipelineOutput{rawSummary: rtSum, facts: facts, cgu: cgu}
+	art := getSharedRuntimePipeline(t, spec, fullOpenWorldConfig(optLevel))
+	return runtimePipelineOutput{rawSummary: art.rawSummary, facts: art.facts, cgu: art.cgu}
 }
 
 // TestRuntimeFiveColorEffectGate enforces the 5-Color Runtime Effect Coloring
@@ -269,10 +62,10 @@ func TestRuntimeFiveColorEffectGate(t *testing.T) {
 
 	for _, tc := range multiTargets {
 		spec := resolveSpec(t, tc.goos, tc.goarch)
-		fsAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: true})
-		fullAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: false})
-
 		t.Run("ast_switch_allowlist_"+tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			fsAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: true})
+			fullAST := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: false})
 			auditColor1And2ASTBoundaries(t, tc.goos+"/"+tc.goarch+"/fs", fsAST)
 			auditColor1And2ASTBoundaries(t, tc.goos+"/"+tc.goarch+"/full", fullAST)
 		})
@@ -289,27 +82,17 @@ func TestRuntimeFiveColorEffectGate(t *testing.T) {
 	// Full non-freestanding host runtime check at BOTH -O0 and -O2 (covers maps,
 	// slices, time.Sleep, memhash, SetFinalizer, gcAddCleanup, plus LLVM IR!).
 	hostSpec := hostTarget()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-
 	for _, ol := range optLevels {
 		t.Run("full_host_"+ol.name, func(t *testing.T) {
 			t.Parallel()
-			out := compileFullRuntimePipeline(t, hostSpec, ol.opt)
-			auditFiveColorsPipeline(t, hostSpec.GOOS+"/"+hostSpec.GOARCH+"/full/"+ol.name, out, true)
-
-			compiled, cerr := be.CompileCGU(out.cgu, backend.Options{
-				Target:   hostSpec,
-				OptLevel: ol.opt,
-				EmitIR:   true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(%s): %v", ol.name, cerr)
+			art := getSharedRuntimeIR(t, hostSpec, fullOpenWorldConfig(ol.opt), ol.opt)
+			out := runtimePipelineOutput{
+				rawSummary: art.pipe.rawSummary,
+				facts:      art.pipe.facts,
+				cgu:        art.pipe.cgu,
 			}
-			auditPostLLVMIRInvariants(t, ol.name, compiled.IR)
+			auditFiveColorsPipeline(t, hostSpec.GOOS+"/"+hostSpec.GOARCH+"/full/"+ol.name, out, true)
+			auditPostLLVMIRInvariants(t, ol.name, art.ir)
 		})
 	}
 }
