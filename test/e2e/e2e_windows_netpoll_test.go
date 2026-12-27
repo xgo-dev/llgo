@@ -53,6 +53,10 @@ func winGetProcAddress(mod uintptr, name *byte) unsafe.Pointer { panic("llgo:lin
 //llgo:nonblocking
 func winGetCurrentThreadId() uint32 { panic("llgo:link") }
 
+//llgo:link winGetLastError stdcall.GetLastError
+//llgo:nonblocking
+func winGetLastError() uint32 { panic("llgo:link") }
+
 //llgo:link winCancelIoEx stdcall.CancelIoEx
 //llgo:nonblocking
 func winCancelIoEx(h uintptr, ov unsafe.Pointer) int32 { panic("llgo:link") }
@@ -101,13 +105,14 @@ type fnWSARecv func(s uintptr, bufs unsafe.Pointer, cnt uint32, recvd, flags *ui
 type fnWSAGetOverlappedResult func(s uintptr, ov unsafe.Pointer, transfer *uint32, wait int32, flags *uint32) int32
 
 const (
-	winAFInet        = 2
-	winSockStream    = 1
-	winIPProtoTCP    = 6
-	winInvalidSocket = ^uintptr(0)
-	winWSAIOPending  = 997
-	pollErrClosing   = 1
-	pollErrTimeout   = 2
+	winAFInet          = 2
+	winSockStream      = 1
+	winIPProtoTCP      = 6
+	winInvalidSocket   = ^uintptr(0)
+	winWSAIOIncomplete = 996
+	winWSAIOPending    = 997
+	pollErrClosing     = 1
+	pollErrTimeout     = 2
 )
 
 type winSockaddrIn struct {
@@ -130,11 +135,17 @@ type winOverlapped struct {
 	hEvent       uintptr
 }
 
-// wsaPollOp matches GOROOT internal/poll.operation and runtime.winPollOperation.
+// wsaPollOp matches GOROOT internal/poll.operation and runtime.winPollOperation
+// in its leading fields (ov, ctx, mode). Trailing fields keep the WSABUF,
+// overlapped flags/qty cells, and backing slice GC-rooted across async I/O.
 type wsaPollOp struct {
-	ov   winOverlapped
-	ctx  uintptr
-	mode int32
+	ov      winOverlapped
+	ctx     uintptr
+	mode    int32
+	flags   uint32
+	qty     uint32
+	buf     winWSABuf
+	backing []byte
 }
 
 type ws2API struct {
@@ -153,6 +164,11 @@ type ws2API struct {
 	getOverlappedResult fnWSAGetOverlappedResult
 }
 
+func failCode(label string, rc, wsaErr, winErr int) {
+	println("fail:", label, "rc=", rc, "wsa=", wsaErr, "win=", winErr)
+	panic(label)
+}
+
 func cstr(s string) *byte {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
@@ -162,12 +178,12 @@ func cstr(s string) *byte {
 func loadWS2() *ws2API {
 	mod := winLoadLibraryA(cstr("ws2_32.dll"))
 	if mod == 0 {
-		panic("LoadLibraryA(ws2_32.dll) failed")
+		failCode("LoadLibraryA(ws2_32.dll)", 0, 0, int(winGetLastError()))
 	}
 	proc := func(name string) unsafe.Pointer {
 		p := winGetProcAddress(mod, cstr(name))
 		if p == nil {
-			panic("GetProcAddress failed: " + name)
+			failCode("GetProcAddress:"+name, 0, 0, int(winGetLastError()))
 		}
 		return p
 	}
@@ -202,6 +218,7 @@ func loadWS2() *ws2API {
 }
 
 func testMultiMFutexAndThreads() {
+	println("step:multim:start")
 	runtime.GOMAXPROCS(4)
 
 	const workers = 8
@@ -210,7 +227,7 @@ func testMultiMFutexAndThreads() {
 	var shared int
 	var wg sync.WaitGroup
 	var startBarrier atomic.Int32
-	tids := make([]uint32, workers)
+	tids := make([]uint32, workers*2)
 
 	for i := range workers {
 		wg.Add(1)
@@ -221,12 +238,13 @@ func testMultiMFutexAndThreads() {
 			for startBarrier.Load() < workers {
 				runtime.Gosched()
 			}
-			// Burn brief CPU work while recording OS thread ID so parallel Ms run concurrently.
+			tids[idx*2] = winGetCurrentThreadId()
+			// Burn brief CPU work while recording OS thread IDs across parallel Ms.
 			var spin uint64 = uint64(idx + 1)
-			for k := 0; k < 200000; k++ {
+			for k := 0; k < 600000; k++ {
 				spin = spin*1664525 + 1013904223
 			}
-			tids[idx] = winGetCurrentThreadId()
+			tids[idx*2+1] = winGetCurrentThreadId()
 			for range iters {
 				mu.Lock()
 				shared++
@@ -242,20 +260,21 @@ func testMultiMFutexAndThreads() {
 	wg.Wait()
 
 	if shared != workers*iters {
-		panic("mutex contention counter mismatch")
+		failCode("mutex counter mismatch", shared, workers*iters, 0)
 	}
 	distinct := make(map[uint32]bool)
 	for _, tid := range tids {
 		if tid == 0 {
-			panic("zero Win32 thread id")
+			failCode("zero Win32 thread id", 0, 0, int(winGetLastError()))
 		}
 		distinct[tid] = true
 	}
 	if runtime.NumCPU() >= 2 && len(distinct) < 2 {
-		panic("expected >= 2 distinct Win32 worker OS threads")
+		failCode("expected >= 2 distinct Win32 OS threads", len(distinct), runtime.NumCPU(), 0)
 	}
+	println("step:multim:threads-ok")
 
-	// Verify sync.Cond + channel + STW GC storm exercising osFutexWait/Wake.
+	// Verify sync.Cond + STW GC storm exercising osFutexWait/Wake.
 	var condMu sync.Mutex
 	cond := sync.NewCond(&condMu)
 	ready := false
@@ -280,8 +299,9 @@ func testMultiMFutexAndThreads() {
 	condMu.Unlock()
 	wg.Wait()
 	if condDone.Load() != 4 {
-		panic("cond broadcast wake mismatch")
+		failCode("cond broadcast wake mismatch", int(condDone.Load()), 4, 0)
 	}
+	println("step:multim:cond-gc-ok")
 }
 
 var (
@@ -295,33 +315,48 @@ func keepCanceledOp(op *wsaPollOp) {
 	keptCanceledMu.Unlock()
 }
 
+// cancelAndDrainOp cancels a pending IOCP socket operation and polls
+// WSAGetOverlappedResult with fWait=0 (never fWait=1 on an IOCP socket with
+// hEvent==NULL), keeping op and its buffer pinned until process exit.
+func cancelAndDrainOp(api *ws2API, sock uintptr, op *wsaPollOp) {
+	_ = winCancelIoEx(sock, unsafe.Pointer(&op.ov))
+	for range 200 {
+		ok := api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &op.qty, 0, &op.flags)
+		if ok != 0 || api.getLastError() != winWSAIOIncomplete {
+			break
+		}
+		winSleepMs(1)
+	}
+	keepCanceledOp(op)
+}
+
 func iocpSendAll(api *ws2API, sock, ctx uintptr, data []byte) {
 	off := 0
 	for off < len(data) {
 		if err := pollReset(ctx, 'w'); err != 0 {
-			panic("pollReset write failed")
+			failCode("pollReset write", err, 0, 0)
 		}
-		op := &wsaPollOp{ctx: ctx, mode: 'w'}
-		wb := &winWSABuf{len: uint32(len(data) - off), buf: &data[off]}
-		var sent uint32
-		rc := api.wsaSend(sock, unsafe.Pointer(wb), 1, &sent, 0, unsafe.Pointer(&op.ov), nil)
-		if rc != 0 && api.getLastError() != winWSAIOPending {
-			panic("WSASend failed")
+		op := &wsaPollOp{
+			ctx:     ctx,
+			mode:    'w',
+			buf:     winWSABuf{len: uint32(len(data) - off), buf: &data[off]},
+			backing: data,
+		}
+		rc := api.wsaSend(sock, unsafe.Pointer(&op.buf), 1, nil, 0, unsafe.Pointer(&op.ov), nil)
+		if rc != 0 {
+			if wsaErr := api.getLastError(); wsaErr != winWSAIOPending {
+				failCode("WSASend", int(rc), int(wsaErr), int(winGetLastError()))
+			}
 		}
 		if perr := pollWait(ctx, 'w'); perr != 0 {
-			winCancelIoEx(sock, unsafe.Pointer(&op.ov))
-			var qty, flags uint32
-			api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &qty, 1, &flags)
-			keepCanceledOp(op)
-			panic("pollWait write unexpected error")
+			cancelAndDrainOp(api, sock, op)
+			failCode("pollWait write", perr, int(api.getLastError()), int(winGetLastError()))
 		}
-		var qty, flags uint32
-		ok := api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &qty, 0, &flags)
+		ok := api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &op.qty, 0, &op.flags)
+		qty := op.qty
 		runtime.KeepAlive(op)
-		runtime.KeepAlive(wb)
-		runtime.KeepAlive(data)
 		if ok == 0 || qty == 0 {
-			panic("WSAGetOverlappedResult write failed")
+			failCode("WSAGetOverlappedResult write", int(ok), int(api.getLastError()), int(qty))
 		}
 		off += int(qty)
 	}
@@ -333,34 +368,30 @@ func iocpRecvFull(api *ws2API, sock, ctx uintptr, buf []byte, pendingCnt *atomic
 		if err := pollReset(ctx, 'r'); err != 0 {
 			return err
 		}
-		op := &wsaPollOp{ctx: ctx, mode: 'r'}
-		wb := &winWSABuf{len: uint32(len(buf) - off), buf: &buf[off]}
-		var recvd, flags uint32
-		rc := api.wsaRecv(sock, unsafe.Pointer(wb), 1, &recvd, &flags, unsafe.Pointer(&op.ov), nil)
+		op := &wsaPollOp{
+			ctx:     ctx,
+			mode:    'r',
+			buf:     winWSABuf{len: uint32(len(buf) - off), buf: &buf[off]},
+			backing: buf,
+		}
+		rc := api.wsaRecv(sock, unsafe.Pointer(&op.buf), 1, nil, &op.flags, unsafe.Pointer(&op.ov), nil)
 		if rc != 0 {
-			if api.getLastError() != winWSAIOPending {
-				panic("WSARecv failed")
+			if wsaErr := api.getLastError(); wsaErr != winWSAIOPending {
+				failCode("WSARecv", int(rc), int(wsaErr), int(winGetLastError()))
 			}
 			if pendingCnt != nil {
 				pendingCnt.Add(1)
 			}
 		}
 		if perr := pollWait(ctx, 'r'); perr != 0 {
-			winCancelIoEx(sock, unsafe.Pointer(&op.ov))
-			var qty, rflags uint32
-			api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &qty, 1, &rflags)
-			keepCanceledOp(op)
-			runtime.KeepAlive(wb)
-			runtime.KeepAlive(buf)
+			cancelAndDrainOp(api, sock, op)
 			return perr
 		}
-		var qty, rflags uint32
-		ok := api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &qty, 0, &rflags)
+		ok := api.getOverlappedResult(sock, unsafe.Pointer(&op.ov), &op.qty, 0, &op.flags)
+		qty := op.qty
 		runtime.KeepAlive(op)
-		runtime.KeepAlive(wb)
-		runtime.KeepAlive(buf)
 		if ok == 0 || qty == 0 {
-			panic("WSAGetOverlappedResult read failed")
+			failCode("WSAGetOverlappedResult read", int(ok), int(api.getLastError()), int(qty))
 		}
 		off += int(qty)
 	}
@@ -370,36 +401,38 @@ func iocpRecvFull(api *ws2API, sock, ctx uintptr, buf []byte, pendingCnt *atomic
 func testIOCPLoopbackEchoDeadlineAndUnblock() {
 	api := loadWS2()
 	var wsaData [512]byte
-	if api.startup(0x0202, unsafe.Pointer(&wsaData[0])) != 0 {
-		panic("WSAStartup failed")
+	if rc := api.startup(0x0202, unsafe.Pointer(&wsaData[0])); rc != 0 {
+		failCode("WSAStartup", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
 	defer api.cleanup()
+	println("step:iocp:ws2-ok")
 
 	pollServerInit()
 
 	listenSock := api.socket(winAFInet, winSockStream, winIPProtoTCP)
 	if listenSock == winInvalidSocket {
-		panic("socket(listen) failed")
+		failCode("socket(listen)", -1, int(api.getLastError()), int(winGetLastError()))
 	}
 	defer api.closesocket(listenSock)
 	if pollIsDesc(listenSock) {
-		panic("socket handle misidentified as poll descriptor")
+		failCode("pollIsDesc(listenSock)", 1, 0, 0)
 	}
 
 	var bindAddr winSockaddrIn
 	bindAddr.family = winAFInet
 	bindAddr.addr = [4]byte{127, 0, 0, 1}
-	if api.bind(listenSock, unsafe.Pointer(&bindAddr), int32(unsafe.Sizeof(bindAddr))) != 0 {
-		panic("bind loopback failed")
+	if rc := api.bind(listenSock, unsafe.Pointer(&bindAddr), int32(unsafe.Sizeof(bindAddr))); rc != 0 {
+		failCode("bind loopback", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
-	if api.listen(listenSock, 16) != 0 {
-		panic("listen failed")
+	if rc := api.listen(listenSock, 16); rc != 0 {
+		failCode("listen", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
 	var boundAddr winSockaddrIn
 	addrLen := int32(unsafe.Sizeof(boundAddr))
-	if api.getsockname(listenSock, unsafe.Pointer(&boundAddr), &addrLen) != 0 {
-		panic("getsockname failed")
+	if rc := api.getsockname(listenSock, unsafe.Pointer(&boundAddr), &addrLen); rc != 0 {
+		failCode("getsockname", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
+	println("step:iocp:listen-ok")
 
 	// 1. Concurrent loopback TCP echo across 4 connections + STW GC.
 	const numConns = 4
@@ -413,14 +446,14 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 		for range numConns {
 			conn := api.accept(listenSock, nil, nil)
 			if conn == winInvalidSocket {
-				panic("accept failed")
+				failCode("accept", -1, int(api.getLastError()), int(winGetLastError()))
 			}
 			srvWG.Add(1)
 			go func(s uintptr) {
 				defer srvWG.Done()
 				ctx, errno := pollOpen(s)
 				if errno != 0 || ctx == 0 {
-					panic("pollOpen(server) failed")
+					failCode("pollOpen(server)", errno, int(api.getLastError()), int(winGetLastError()))
 				}
 				defer func() {
 					api.closesocket(s)
@@ -429,7 +462,7 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 				buf := make([]byte, 32)
 				for range rounds {
 					if perr := iocpRecvFull(api, s, ctx, buf, &pendingIO); perr != 0 {
-						panic("server recv unexpected poll error")
+						failCode("server recv poll error", perr, int(api.getLastError()), 0)
 					}
 					for j := range buf {
 						buf[j] ^= 0x5A
@@ -447,14 +480,14 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 			defer cliWG.Done()
 			s := api.socket(winAFInet, winSockStream, winIPProtoTCP)
 			if s == winInvalidSocket {
-				panic("socket(client) failed")
+				failCode("socket(client)", -1, int(api.getLastError()), int(winGetLastError()))
 			}
-			if api.connect(s, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))) != 0 {
-				panic("connect failed")
+			if rc := api.connect(s, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))); rc != 0 {
+				failCode("connect(client)", int(rc), int(api.getLastError()), int(winGetLastError()))
 			}
 			ctx, errno := pollOpen(s)
 			if errno != 0 || ctx == 0 {
-				panic("pollOpen(client) failed")
+				failCode("pollOpen(client)", errno, int(api.getLastError()), int(winGetLastError()))
 			}
 			defer func() {
 				api.closesocket(s)
@@ -467,16 +500,15 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 					req[j] = byte(id*31 + r*7 + j)
 				}
 				if r == 0 {
-					// Brief pause lets server WSARecv park in WSA_IO_PENDING on IOCP.
 					winSleepMs(5)
 				}
 				iocpSendAll(api, s, ctx, req)
 				if perr := iocpRecvFull(api, s, ctx, resp, &pendingIO); perr != 0 {
-					panic("client recv unexpected poll error")
+					failCode("client recv poll error", perr, int(api.getLastError()), 0)
 				}
 				for j := range resp {
 					if resp[j] != (req[j] ^ 0x5A) {
-						panic("echo payload mismatch")
+						failCode("echo payload mismatch", int(resp[j]), int(req[j]^0x5A), j)
 					}
 				}
 				if r == rounds/2 {
@@ -488,8 +520,9 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 	cliWG.Wait()
 	srvWG.Wait()
 	if pendingIO.Load() == 0 {
-		panic("expected >= 1 asynchronous WSA_IO_PENDING IOCP completion")
+		failCode("expected async WSA_IO_PENDING IOCP completion", 0, 0, 0)
 	}
+	println("step:iocp:echo-ok")
 
 	// 2. Read deadline timeout test on idle connected socket.
 	var deadlinePeer uintptr
@@ -501,27 +534,30 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 	}()
 	idleCli := api.socket(winAFInet, winSockStream, winIPProtoTCP)
 	if idleCli == winInvalidSocket {
-		panic("socket(deadline) failed")
+		failCode("socket(deadline)", -1, int(api.getLastError()), int(winGetLastError()))
 	}
-	if api.connect(idleCli, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))) != 0 {
-		panic("connect(deadline) failed")
+	if rc := api.connect(idleCli, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))); rc != 0 {
+		failCode("connect(deadline)", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
 	peerWG.Wait()
 	if deadlinePeer == winInvalidSocket {
-		panic("accept(deadline) failed")
+		failCode("accept(deadline)", -1, int(api.getLastError()), int(winGetLastError()))
 	}
 	dCtx, dErrno := pollOpen(idleCli)
 	if dErrno != 0 || dCtx == 0 {
-		panic("pollOpen(deadline) failed")
+		failCode("pollOpen(deadline)", dErrno, int(api.getLastError()), int(winGetLastError()))
 	}
+	// Defer pollClose(dCtx) until after the unblock test so a late canceled
+	// IOCP packet for dCtx cannot collide with a reused pollDesc slot.
+	defer pollClose(dCtx)
 	pollSetDeadline(dCtx, 30_000_000, 'r')
 	idleBuf := make([]byte, 16)
 	if gotErr := iocpRecvFull(api, idleCli, dCtx, idleBuf, nil); gotErr != pollErrTimeout {
-		panic("expected pollErrTimeout from read deadline")
+		failCode("read deadline mismatch", gotErr, pollErrTimeout, 0)
 	}
 	api.closesocket(idleCli)
-	pollClose(dCtx)
 	api.closesocket(deadlinePeer)
+	println("step:iocp:deadline-ok")
 
 	// 3. Explicit pollUnblock wakeup test.
 	var unblockPeer uintptr
@@ -532,18 +568,21 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 	}()
 	ubCli := api.socket(winAFInet, winSockStream, winIPProtoTCP)
 	if ubCli == winInvalidSocket {
-		panic("socket(unblock) failed")
+		failCode("socket(unblock)", -1, int(api.getLastError()), int(winGetLastError()))
 	}
-	if api.connect(ubCli, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))) != 0 {
-		panic("connect(unblock) failed")
+	if rc := api.connect(ubCli, unsafe.Pointer(&boundAddr), int32(unsafe.Sizeof(boundAddr))); rc != 0 {
+		failCode("connect(unblock)", int(rc), int(api.getLastError()), int(winGetLastError()))
 	}
 	peerWG.Wait()
 	if unblockPeer == winInvalidSocket {
-		panic("accept(unblock) failed")
+		failCode("accept(unblock)", -1, int(api.getLastError()), int(winGetLastError()))
 	}
 	uCtx, uErrno := pollOpen(ubCli)
 	if uErrno != 0 || uCtx == 0 {
-		panic("pollOpen(unblock) failed")
+		failCode("pollOpen(unblock)", uErrno, int(api.getLastError()), int(winGetLastError()))
+	}
+	if uCtx == dCtx {
+		failCode("pollOpen(unblock) reused active dCtx", 0, 0, 0)
 	}
 	unblockStarted := make(chan struct{})
 	unblockRes := make(chan int, 1)
@@ -556,11 +595,12 @@ func testIOCPLoopbackEchoDeadlineAndUnblock() {
 	winSleepMs(10)
 	pollUnblock(uCtx)
 	if got := <-unblockRes; got != pollErrClosing {
-		panic("expected pollErrClosing from pollUnblock")
+		failCode("pollUnblock mismatch", got, pollErrClosing, 0)
 	}
 	api.closesocket(ubCli)
 	pollClose(uCtx)
 	api.closesocket(unblockPeer)
+	println("step:iocp:unblock-ok")
 }
 
 func main() {
@@ -668,11 +708,27 @@ func TestE2E_WindowsNativeMultiMAndIOCPLoopback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := runBuiltBinaryCombinedOutput(ctx, binPath)
-	if err != nil {
-		t.Fatalf("native Windows IOCP/multi-M binary failed: %v\noutput:\n%s", err, string(out))
-	}
 	got := strings.TrimSpace(strings.ReplaceAll(string(out), "\r\n", "\n"))
-	if got != "windows-iocp-multim-ok" {
-		t.Fatalf("unexpected Windows binary output: got %q, want %q", got, "windows-iocp-multim-ok")
+	if err != nil {
+		t.Fatalf("native Windows IOCP/multi-M binary failed: %v (ctx=%v)\noutput:\n%s", err, ctx.Err(), got)
+	}
+	wantMarkers := []string{
+		"step:multim:start",
+		"step:multim:threads-ok",
+		"step:multim:cond-gc-ok",
+		"step:iocp:ws2-ok",
+		"step:iocp:listen-ok",
+		"step:iocp:echo-ok",
+		"step:iocp:deadline-ok",
+		"step:iocp:unblock-ok",
+		"windows-iocp-multim-ok",
+	}
+	for _, want := range wantMarkers {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing Windows step marker %q in output:\n%s", want, got)
+		}
+	}
+	if !strings.HasSuffix(got, "windows-iocp-multim-ok") {
+		t.Fatalf("unexpected Windows binary output suffix:\n%s", got)
 	}
 }

@@ -71,7 +71,7 @@ func winPackNetpollKey(pd *pollDesc) uintptr {
 
 //go:nosplit
 func netpollInit() {
-	if rtAtomicLoadRelaxed64(&winIOCP) != 0 {
+	if rtAtomicLoad64(&winIOCP) != 0 {
 		return
 	}
 	h := winCreateIoCompletionPort(winInvalidHandle, 0, 0, winDwordMax)
@@ -83,7 +83,7 @@ func netpollInit() {
 
 //go:nosplit
 func netpollIsPollDescriptor(fd uintptr) bool {
-	h := uintptr(rtAtomicLoadRelaxed64(&winIOCP))
+	h := uintptr(rtAtomicLoad64(&winIOCP))
 	return h != 0 && fd == h
 }
 
@@ -121,7 +121,7 @@ func netpollArm(pd *pollDesc, mode int) {
 
 //go:nosplit
 func netpollBreak() {
-	iocp := uintptr(rtAtomicLoadRelaxed64(&winIOCP))
+	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp == 0 {
 		return
 	}
@@ -135,7 +135,7 @@ func netpollBreak() {
 
 //go:nosplit
 func netpollPoll(delayNs int64) int {
-	iocp := uintptr(rtAtomicLoadRelaxed64(&winIOCP))
+	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp == 0 {
 		return 0
 	}
