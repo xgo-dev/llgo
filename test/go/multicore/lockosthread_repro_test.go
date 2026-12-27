@@ -13,8 +13,11 @@ import (
 
 const lockOSThreadReproEnv = "LLGO_LOCKOSTHREAD_REPRO_MODE"
 
+var multicoreSubprocessModes = map[string]func(){}
+
 func TestMain(m *testing.M) {
-	switch os.Getenv(lockOSThreadReproEnv) {
+	mode := os.Getenv(lockOSThreadReproEnv)
+	switch mode {
 	case "main_lock_chan":
 		runMainLockChanRepro()
 		os.Exit(0)
@@ -26,6 +29,10 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "single_p_worker_lock_sleep_chan":
 		runSinglePWorkerLockSleepChanRepro()
+		os.Exit(0)
+	}
+	if fn := multicoreSubprocessModes[mode]; fn != nil {
+		fn()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -124,6 +131,11 @@ func runSinglePWorkerLockSleepChanRepro() {
 
 func runLockOSThreadSubprocess(t *testing.T, mode string, timeout time.Duration) (string, error) {
 	t.Helper()
+	return runMulticoreSubprocessWithEnv(t, mode, timeout)
+}
+
+func runMulticoreSubprocessWithEnv(t *testing.T, mode string, timeout time.Duration, extraEnv ...string) (string, error) {
+	t.Helper()
 	if runtime.GOARCH == "wasm" {
 		t.Skip("subprocess exec unsupported on wasm")
 	}
@@ -134,7 +146,16 @@ func runLockOSThreadSubprocess(t *testing.T, mode string, timeout time.Duration)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe)
-	cmd.Env = append(os.Environ(), lockOSThreadReproEnv+"="+mode)
+	env := make([]string, 0, len(os.Environ())+len(extraEnv)+1)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOMAXPROCS=") || strings.HasPrefix(kv, lockOSThreadReproEnv+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, extraEnv...)
+	env = append(env, lockOSThreadReproEnv+"="+mode)
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		return string(out), ctx.Err()

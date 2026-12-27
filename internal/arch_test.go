@@ -59,10 +59,18 @@ var packageLayerRules = map[string]layerRule{
 	"packages":  {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"build":     {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages"}},
 
-	// CLI entrypoint (wires internal/dag, internal/toolcompile, and internal/backend/llvm)
+	// CLI entrypoint (wires internal/dag, internal/toolcompile, internal/backend/llvm, and pure-Go CLI tooling)
 	"cmd/llgo": {
-		allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/dag", "internal/objpcln", "internal/toolcompile", "internal/backend/llvm"},
-		allowLLVM:            true,
+		allowedModuleImports: []string{
+			"build", "packages", "target", "toolchain",
+			"internal/dag", "internal/objpcln", "internal/toolcompile", "internal/backend/llvm",
+			"internal/sizereport", "internal/dwarfcompress",
+			"internal/firmware", "internal/flash", "internal/monitor",
+			"internal/debugabi", "internal/debuggers/gdb", "internal/debuggers/lldb", "internal/debuggers/session",
+			"internal/wasmdebug", "internal/browserdebug", "internal/wasidebug", "internal/browser",
+			"internal/wasmworkers", "internal/crosscompile",
+		},
+		allowLLVM: true,
 	},
 
 	// Internal strictly one-way compiler pipeline
@@ -131,6 +139,8 @@ var packageLayerRules = map[string]layerRule{
 	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
+	"internal/irgate":          {stdlibOnly: true},
+	"internal/audit":           {stdlibOnly: true},
 }
 
 var excludedTopLevelDirs = map[string]bool{

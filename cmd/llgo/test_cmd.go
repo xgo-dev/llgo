@@ -44,8 +44,9 @@ type testCLIFlags struct {
 }
 
 type testCLIExtras struct {
-	metrics   bool
-	printCmds bool
+	metrics    bool
+	printCmds  bool
+	buildFlags cliFlags
 }
 
 func (f *testCLIFlags) bind(fs *flag.FlagSet) {
@@ -252,8 +253,9 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 		Args:              binArgs,
 	}
 	extras := testCLIExtras{
-		metrics:   fl.metrics,
-		printCmds: fl.printCmds,
+		metrics:    fl.metrics,
+		printCmds:  fl.printCmds,
+		buildFlags: fl.build,
 	}
 	return cfg, patterns, extras, nil
 }
@@ -279,8 +281,25 @@ func runTest(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	}
 	cfg.Test.Stdout = stdout
 	cfg.Test.Stderr = stderr
+	if extras.buildFlags.emulator && strings.TrimSpace(cfg.Test.Exec) == "" {
+		llgoRoot := resolveEffectiveLLGORootInDir(fileEnv, wd)
+		emExec, err := resolveTestEmulatorExec(cfg.Target, llgoRoot)
+		if err != nil {
+			fmt.Fprintf(stderr, "llgo test: %v\n", err)
+			return 1
+		}
+		cfg.Test.Exec = emExec
+	}
+	reportOut := stderr
+	if cfg.Test.CompileOnly && !cfg.Test.JSON {
+		reportOut = stdout
+	}
+	cfg.Test.OnCompiled = func(_, binPath string) error {
+		_, err := finalizePostLinkArtifacts(binPath, cfg.Target, cfg, &extras.buildFlags, stderr, reportOut, true)
+		return err
+	}
 
-	drv, err := newDriverForCLI(cfg.CacheDir)
+	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo test: %v\n", err)
 		return 1

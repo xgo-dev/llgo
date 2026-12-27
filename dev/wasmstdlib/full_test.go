@@ -796,7 +796,7 @@ func TestFullLargeStackCommandsAreTargeted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, pkg := range []string{"test/escape", "test/std/crypto/mldsa", "test/std/go/types", "test/std/fmt"} {
+		for _, pkg := range []string{"test/go/escape", "test/std/crypto/mldsa", "test/std/go/types", "test/std/fmt"} {
 			cmd := fullCommand(p, "go", "llgo", "/goroot", pkg)
 			want := !p.Reference && p.GOOS == "js" && pkg != "test/std/fmt"
 			if got := slices.Contains(cmd.Args, "-goroutine-stack-size=1MB"); got != want {

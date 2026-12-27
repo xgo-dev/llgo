@@ -81,7 +81,7 @@ func TestFullCommandsRetainPCLNOnlyForMetadataConsumers(t *testing.T) {
 			t.Errorf("%s lost PCLN coverage: %+v", pkg, cmd)
 		}
 	}
-	for _, pkg := range []string{"test/std/encoding/ascii85", "test/std/crypto/rsa", "test/std/net", "test/syncpool"} {
+	for _, pkg := range []string{"test/std/encoding/ascii85", "test/std/crypto/rsa", "test/std/net", "test/std/sync"} {
 		if cmd := fullCommand(p, "go", "llgo", "/goroot", pkg); !slices.Contains(cmd.Args, "-pclntab=none") {
 			t.Errorf("%s retained unrelated PCLN link work: %+v", pkg, cmd)
 		}

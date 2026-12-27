@@ -176,6 +176,9 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if cfg.GoVersion != "" {
 		args = append(args, "-gcflags=-lang="+cfg.GoVersion)
 	}
+	if cfg.DebugArtifact != DebugArtifactDefault {
+		args = append(args, "-debug-artifact="+cfg.DebugArtifact.String())
+	}
 	if cfg.DebugTrace != "" {
 		args = append(args, "-debug-trace="+cfg.DebugTrace)
 	}
@@ -190,6 +193,15 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	}
 	if cfg.ASan {
 		args = append(args, "-asan")
+	}
+	if cfg.MSan {
+		args = append(args, "-msan")
+	}
+	if cfg.PthreadStackSize > 0 {
+		args = append(args, "-pthread-stack-size="+strconv.FormatInt(cfg.PthreadStackSize, 10))
+	}
+	if cfg.ForceEspClang {
+		args = append(args, "-force-esp-clang")
 	}
 	if cfg.Cover && subcmd == "test" {
 		args = append(args, "-cover")

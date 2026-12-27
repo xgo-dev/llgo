@@ -6,7 +6,7 @@
 #     [--suite all|std|goroot|extras]
 #
 # Delegates to the modular sharded runners used by .github/workflows/compat.yml:
-#   - chore/ci_compat_std.sh    : full test/std + test/go (+ solo ./go/multicore) + test/escape + test/coverageprobe (+ test/windows) + _demo/go
+#   - chore/ci_compat_std.sh    : full test/std + test/go (+ solo ./go/multicore) + test/coverageprobe (+ test/windows) + _demo/go
 #   - chore/ci_compat_goroot.sh : full GOROOT/test coverage (or windows-smoke on Windows)
 #   - chore/ci_compat_extras.sh : test/cmd/llgo, test/cgo/c11, test/e2e, test/installer, test/sizebuild unit tests, test/wasm oracles, _demo/c
 

@@ -40,6 +40,7 @@ type Options struct {
 	PCLNMode         PCLNMode
 	Race             bool   // LLVM ThreadSanitizer instrumentation
 	ASan             bool   // LLVM AddressSanitizer instrumentation
+	MSan             bool   // LLVM MemorySanitizer instrumentation
 	LLVMPGO          string // -llvmpgo: "off" | "generate" | indexed .profdata path
 	FloatToUint32Sat bool   // Saturating float->uint conversion (-gcflags -d=converthash=qy)
 }

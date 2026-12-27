@@ -20,12 +20,13 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-// applySanitizerCFlags returns a cloned Target spec with -fsanitize=address
-// or -fsanitize=thread appended to CFlags when cfg enables ASan or Race
-// so sibling native sources and CGo preamble C code compile with matching
-// sanitizer instrumentation without mutating shared *target.Spec values.
+// applySanitizerCFlags returns a cloned Target spec with -fsanitize=address,
+// -fsanitize=thread, or -fsanitize=memory appended to CFlags when cfg enables
+// ASan, Race, or MSan so sibling native sources and CGo preamble C code
+// compile with matching sanitizer instrumentation without mutating shared
+// *target.Spec values.
 func applySanitizerCFlags(spec *target.Spec, cfg build.Config) *target.Spec {
-	if spec == nil || (!cfg.ASan && !cfg.Race) {
+	if spec == nil || (!cfg.ASan && !cfg.Race && !cfg.MSan) {
 		return spec
 	}
 	cp := *spec
@@ -35,6 +36,9 @@ func applySanitizerCFlags(spec *target.Spec, cfg build.Config) *target.Spec {
 	}
 	if cfg.Race && !slices.Contains(cp.CFlags, "-fsanitize=thread") {
 		cp.CFlags = append(cp.CFlags, "-fsanitize=thread")
+	}
+	if cfg.MSan && !slices.Contains(cp.CFlags, "-fsanitize=memory") {
+		cp.CFlags = append(cp.CFlags, "-fsanitize=memory")
 	}
 	return &cp
 }

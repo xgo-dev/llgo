@@ -58,6 +58,7 @@ func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolved
 		DebugInfo:  opts.DebugInfo,
 		Race:       opts.Race,
 		ASan:       opts.ASan,
+		MSan:       opts.MSan,
 		LLVMPGO:    opts.LLVMPGO,
 	})
 	if err != nil {

@@ -228,6 +228,14 @@ func runSinglePackageTest(
 			Passed:  false,
 		}, fmt.Errorf("dag: build test %s: %w", tgt.pkgPath, buildErr)
 	}
+	if cfg.Test.OnCompiled != nil {
+		if err := cfg.Test.OnCompiled(tgt.pkgPath, buildRes.OutputPath); err != nil {
+			return &build.TestResult{
+				PkgPath: tgt.pkgPath,
+				Passed:  false,
+			}, err
+		}
+	}
 
 	compiledPath := ""
 	if keepBin {

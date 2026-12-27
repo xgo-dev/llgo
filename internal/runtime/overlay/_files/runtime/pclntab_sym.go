@@ -15,6 +15,11 @@ const (
 	pclnFlagCompact   uint32 = 1 << 2
 	pclnFlagPCShift2  uint32 = 1 << 3
 
+	pclnLoadPolicyLazy       uint32 = 0
+	pclnLoadPolicyRequired   uint32 = 1
+	pclnLoadPolicyBackground uint32 = 2
+	pclnLoadPolicyNone       uint32 = 3
+
 	rtJoinHashSize = 8192
 )
 
@@ -35,8 +40,9 @@ type (
 )
 
 var (
-	rtPCLNTablePtr  unsafe.Pointer
-	rtPCLNInitState uint32
+	rtPCLNTablePtr   unsafe.Pointer
+	rtPCLNInitState  uint32
+	rtPCLNLoadPolicy uint32
 
 	rtPCLNStrLock rtMutex
 	rtPCLNJoinTab unsafe.Pointer
@@ -139,9 +145,14 @@ func rtEnsurePCLNTable() *rtPCLNTable {
 			}
 		}
 	}
-	tbl := rtPCLNLoadExternal()
-	if tbl == nil {
-		tbl = rtLoadEmbeddedPCLN()
+	var tbl *rtPCLNTable
+	if rtAtomicLoad32(&rtPCLNLoadPolicy) == pclnLoadPolicyNone {
+		tbl = &rtPCLNTable{}
+	} else {
+		tbl = rtPCLNLoadExternal()
+		if tbl == nil {
+			tbl = rtLoadEmbeddedPCLN()
+		}
 	}
 	atomicStorePointer(&rtPCLNTablePtr, unsafe.Pointer(tbl))
 	rtAtomicStore32(&rtPCLNInitState, 2)

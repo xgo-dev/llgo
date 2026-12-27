@@ -65,6 +65,11 @@ func (p PCLNLoadPolicy) String() string {
 	return string(p)
 }
 
+// StartsAtEntry reports whether p initiates external PCLN loading during startup.
+func (p PCLNLoadPolicy) StartsAtEntry() bool {
+	return p == PCLNLoadRequired || p == PCLNLoadBackground
+}
+
 // Valid reports whether p is a recognized PCLNLoadPolicy value.
 func (p PCLNLoadPolicy) Valid() bool {
 	switch p {
@@ -128,7 +133,6 @@ func ValidatePCLNConfig(spec *target.Spec, mode BuildMode, pclnMode PCLNMode, lo
 		if pclnMode != PCLNExternal {
 			return fmt.Errorf("build: -pclntab-load=%s requires -pclntab=external", loadPolicy)
 		}
-		return fmt.Errorf("build: -pclntab-load=%s is not yet supported (only lazy is currently implemented)", loadPolicy)
 	default:
 		return fmt.Errorf("build: invalid PCLN loading policy %q", loadPolicy)
 	}

@@ -2,6 +2,8 @@
 
 package runtime
 
+import "unsafe"
+
 //go:nosplit
 func pclnScanRoots() {}
 
@@ -16,3 +18,9 @@ func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {
 	_ = pc
 	return 0
 }
+
+func rtInitPCLNLoad(policy uint32) { _ = policy }
+
+func rtPCLNBackgroundPreload() {}
+
+func rtInitPCLNBackground(fn unsafe.Pointer) { _ = fn }

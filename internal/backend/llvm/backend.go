@@ -497,6 +497,7 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 				DebugInfo:   opts.DebugInfo,
 				Race:        opts.Race,
 				ASan:        opts.ASan,
+				MSan:        opts.MSan,
 				LLVMPGO:     opts.LLVMPGO,
 			})
 			if err != nil {
