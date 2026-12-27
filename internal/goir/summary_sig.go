@@ -241,8 +241,11 @@ func typeMayPanicAlg(t Type) bool {
 	return false
 }
 
-// NonPanicRuntimeSyms returns a copy of the runtime/stdlib helper symbols
-// assumed never to panic when summarizing bodyless external declarations.
+// NonPanicRuntimeSyms returns a copy of the audited AttrNoPanic runtime and
+// compiler-lowered stdlib helper symbols (rtcontract.NoPanicRuntimeSyms).
+// Bodyless declaration summarization in build_summary.go consults the broader
+// rtcontract.IsNoPanicDecl(sym, wordSize), which also admits AttrReadOnly
+// assembly helpers and word-size-eligible hardware intrinsics.
 func NonPanicRuntimeSyms() []string {
 	return rtcontract.NoPanicRuntimeSyms()
 }

@@ -243,10 +243,18 @@ func TestSpecIsWasmAndUsesDwarfEHNilAndUnfinalized(t *testing.T) {
 	}
 	for _, s := range wasmCases {
 		if !s.IsWasm() {
-			t.Errorf("IsWasm(%+v) = false, want true", s)
+			t.Errorf("unfinalized IsWasm(%+v) = false, want true", s)
 		}
 		if s.UsesDwarfEH() {
-			t.Errorf("UsesDwarfEH(%+v) = true on Wasm, want false", s)
+			t.Errorf("unfinalized UsesDwarfEH(%+v) = true on Wasm, want false", s)
+		}
+		if s.IsBareMetal() || !s.IsFreestanding() {
+			t.Errorf("unfinalized Wasm(%+v) IsBareMetal=%v IsFreestanding=%v, want false/true", s, s.IsBareMetal(), s.IsFreestanding())
+		}
+		cp := *s
+		cp.Finalize()
+		if !cp.IsWasm() || cp.UsesDwarfEH() || cp.IsBareMetal() || !cp.IsFreestanding() {
+			t.Errorf("finalized Wasm(%+v) wasm=%v dwarf=%v bare=%v free=%v", s, cp.IsWasm(), cp.UsesDwarfEH(), cp.IsBareMetal(), cp.IsFreestanding())
 		}
 	}
 
@@ -270,9 +278,15 @@ func TestSpecIsWasmAndUsesDwarfEHNilAndUnfinalized(t *testing.T) {
 		if got := s.UsesDwarfEH(); got != tc.want {
 			t.Errorf("unfinalized UsesDwarfEH(%+v) = %v, want %v", tc.spec, got, tc.want)
 		}
+		if s.IsWasm() {
+			t.Errorf("unfinalized IsWasm(%+v) = true, want false", tc.spec)
+		}
 		s.Finalize()
 		if got := s.UsesDwarfEH(); got != tc.want {
 			t.Errorf("finalized UsesDwarfEH(%+v) = %v, want %v", tc.spec, got, tc.want)
+		}
+		if s.IsWasm() {
+			t.Errorf("finalized IsWasm(%+v) = true, want false", tc.spec)
 		}
 	}
 }

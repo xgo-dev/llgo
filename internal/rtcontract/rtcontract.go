@@ -265,13 +265,20 @@ var noPanicRuntimeSymsSorted = func() []string {
 	return out
 }()
 
-// Lookup returns the combined SymAttr bitmask for sym.
-func Lookup(sym string) SymAttr {
-	a := symTable[sym]
-	if _, ok := intrinsicTable[sym]; ok {
-		a |= AttrLowerIntrinsic
+var mergedSymTable = func() map[string]SymAttr {
+	out := make(map[string]SymAttr, len(symTable)+len(intrinsicTable))
+	for sym, attr := range symTable {
+		out[sym] = attr
 	}
-	return a
+	for sym := range intrinsicTable {
+		out[sym] |= AttrLowerIntrinsic
+	}
+	return out
+}()
+
+// Lookup returns the combined SymAttr bitmask for sym in a single map lookup.
+func Lookup(sym string) SymAttr {
+	return mergedSymTable[sym]
 }
 
 // HasAttr reports whether sym carries all flags in mask.

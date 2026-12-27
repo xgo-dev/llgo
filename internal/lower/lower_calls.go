@@ -166,8 +166,9 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 	return nil
 }
 
-// NoUnwindRuntimeCalls returns a copy of the authoritative list of runtime
-// helper symbols assumed never to unwind via DWARF exception handling.
+// NoUnwindRuntimeCalls returns a copy of the authoritative AttrNoPanic runtime
+// and compiler-lowered stdlib helper symbols (rtcontract.NoPanicRuntimeSyms)
+// verified never to unwind via DWARF exception handling.
 func NoUnwindRuntimeCalls() []string {
 	return rtcontract.NoPanicRuntimeSyms()
 }

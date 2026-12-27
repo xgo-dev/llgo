@@ -80,8 +80,8 @@ type Spec struct {
 	CPU                string
 	Features           string
 	BuildTags          []string
-	GC                 string // precise | linear | tiny | nogc | bdwgc | arena
-	Scheduler          string // stackless | stackful | pthread
+	GC                 string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
+	Scheduler          string // stackless | none (stackful, pthread not yet implemented)
 	Libc               string
 	CRTMode            string // auto | system | none | host-owned
 	WindowsCRT         string // auto | static | dynamic
@@ -141,13 +141,17 @@ func (s *Spec) IsLinux() bool {
 }
 
 // IsWasm reports whether s targets WebAssembly (wasip1, js, or wasm32/64).
-// Works reliably on nil and manually constructed Spec values before Finalize().
+// Uses an O(1) capability bit check on finalized specs and falls back to raw
+// GOOS/GOARCH/Triple fields on manually constructed specs before Finalize().
 func (s *Spec) IsWasm() bool {
 	if s == nil {
 		return false
 	}
 	if s.info.Caps.Has(CapWasm) {
 		return true
+	}
+	if s.info.Caps != 0 {
+		return false
 	}
 	goos := strings.ToLower(strings.TrimSpace(s.GOOS))
 	goarch := strings.ToLower(strings.TrimSpace(s.GOARCH))
@@ -185,16 +189,20 @@ func (s *Spec) UsesDwarfEH() bool {
 }
 
 // IsBareMetal reports whether s targets a bare-metal embedded environment
-// without a host OS or WebAssembly runtime. Works reliably even on manually
-// constructed Spec values before Finalize() is called.
+// without a host OS or WebAssembly runtime. Uses an O(1) capability check on
+// finalized specs and works reliably on manually constructed specs before
+// Finalize().
 func (s *Spec) IsBareMetal() bool {
 	if s == nil {
 		return false
 	}
+	if s.info.Caps != 0 {
+		return s.info.Caps.Has(CapEmbedded) && !s.info.Caps.Has(CapWasm)
+	}
 	if s.IsWasm() {
 		return false
 	}
-	return s.IsEmbedded() || isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
+	return isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
 }
 
 // IsFreestanding reports whether s targets a freestanding environment without
@@ -203,7 +211,10 @@ func (s *Spec) IsFreestanding() bool {
 	if s == nil {
 		return false
 	}
-	return s.IsBareMetal() || s.IsWasm()
+	if s.info.Caps != 0 {
+		return s.info.Caps.Has(CapWasm) || s.info.Caps.Has(CapEmbedded)
+	}
+	return s.IsWasm() || isBareMetalSpec(s.Triple, s.GOOS, s.Libc, s.BuildTags)
 }
 
 func isBareMetalSpec(triple, goos, libc string, buildTags []string) bool {
