@@ -220,13 +220,12 @@ type effStdlibBase struct {
 	goPkgs  map[string]*goir.Package
 }
 
-func loadEffStdlibBase(t *testing.T, roots ...string) *effStdlibBase {
+func loadEffStdlibBase(t *testing.T, spec *target.Spec, roots ...string) *effStdlibBase {
 	t.Helper()
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("runtime.GOROOT() is empty")
 	}
-	spec := hostTarget()
 	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
 	if err != nil {
 		t.Fatalf("toolchain.ResolveGo: %v", err)
@@ -602,8 +601,31 @@ func assertEffEntryBlockClean(t *testing.T, m effFuncMetrics) {
 // exact MaySuspend, suspend-site, $resume, coroAllocFrame, heap-alloc, and
 // gcPush regression gates plus a negative self-test proving non-vacuity.
 func TestEfficiencySuspendAndAllocGate(t *testing.T) {
-	base := loadEffStdlibBase(t, "sync", "sync/atomic")
-	userOut, stdOuts := compileEffPipeline(t, base, "main", effGatePkgSrc, "sync", "internal/sync")
+	for _, tc := range []struct {
+		goos, goarch    string
+		lockSlowEntryGP int
+		lockSlowResGP   int
+	}{
+		{"darwin", "arm64", 3, 4},
+		{"linux", "amd64", 4, 6},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			base := loadEffStdlibBase(t, spec, "sync", "sync/atomic")
+			userOut, stdOuts := compileEffPipeline(t, base, "main", effGatePkgSrc, "sync", "internal/sync")
+			runEffSuspendAndAllocChecks(t, userOut, stdOuts, tc.lockSlowEntryGP, tc.lockSlowResGP)
+		})
+	}
+}
+
+func runEffSuspendAndAllocChecks(
+	t *testing.T,
+	userOut *effCompiledPkg,
+	stdOuts map[string]*effCompiledPkg,
+	lockSlowEntryGP, lockSlowResGP int,
+) {
+	t.Helper()
 
 	t.Run("ZeroSuspendFunctions", func(t *testing.T) {
 		for _, sym := range []string{
@@ -673,7 +695,7 @@ func TestEfficiencySuspendAndAllocGate(t *testing.T) {
 			assertEffEntryBlockClean(t, iLock)
 
 			assertEffSuspending(t, measureEffFunc(intSync, "(*internal/sync.Mutex).lockSlow"),
-				effSuspendExpect{sites: 2, maxEntryGCPush: 3, maxResGCPush: 4})
+				effSuspendExpect{sites: 2, maxEntryGCPush: lockSlowEntryGP, maxResGCPush: lockSlowResGP})
 
 			iUnlock := measureEffFunc(intSync, "(*internal/sync.Mutex).Unlock")
 			assertEffSuspending(t, iUnlock, effSuspendExpect{sites: 1})
