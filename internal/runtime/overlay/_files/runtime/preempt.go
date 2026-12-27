@@ -369,7 +369,7 @@ func rtPreemptSysmonTick(now int64) bool {
 	}
 	var nextTimer int64
 	if rtTimerCount() > 0 {
-		nextTimer = rtNextTimerDeadlineNs()
+		nextTimer = rtNextTimerDeadlinePeekNs()
 	}
 	timerDue := nextTimer > 0 && nextTimer <= now
 	timerSoon := nextTimer > now && nextTimer-now <= rtPreemptQuantumNs

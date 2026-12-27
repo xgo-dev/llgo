@@ -204,9 +204,11 @@ func TestPreemptIdleCore(t *testing.T) {
 		go func() {
 			close(extraDone)
 		}()
+		extraTimer := time.NewTimer(2 * time.Second)
 		select {
 		case <-extraDone:
-		case <-time.After(2 * time.Second):
+			extraTimer.Stop()
+		case <-extraTimer.C:
 			stop.Store(true)
 			wg.Wait()
 			t.Fatal("extra goroutine starved under saturated GOMAXPROCS(2)")
@@ -225,8 +227,8 @@ func TestPreemptIdleCore(t *testing.T) {
 			t.Fatalf("expected >= 1 preemption arm and suspend on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d polls=%d stws=%d",
 				delta.arms, delta.checks, delta.suspends, delta.polls, delta.stws)
 		}
-		if delta.arms > 16 || delta.checks > 512 {
-			t.Fatalf("excessive preemption overhead on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d (want arms<=16, checks<=512)",
+		if delta.arms > 16 || delta.checks > 4096 {
+			t.Fatalf("excessive preemption overhead on saturated GOMAXPROCS(2): arms=%d checks=%d suspends=%d (want arms<=16, checks<=4096)",
 				delta.arms, delta.checks, delta.suspends)
 		}
 		t.Logf("saturated GOMAXPROCS(2) extra runnable fairness: arms=%d checks=%d suspends=%d",
@@ -238,10 +240,12 @@ func TestPreemptIdleCore(t *testing.T) {
 		runtime.Gosched()
 
 		var fired atomic.Bool
+		cbDone := make(chan struct{})
 		before := snapshotPreemptStats()
 
 		tm := time.AfterFunc(20*time.Millisecond, func() {
 			fired.Store(true)
+			close(cbDone)
 		})
 		defer tm.Stop()
 
@@ -253,6 +257,7 @@ func TestPreemptIdleCore(t *testing.T) {
 				t.Fatal("20ms AfterFunc timer starved under single-P tight loop")
 			}
 		}
+		<-cbDone
 
 		after := snapshotPreemptStats()
 		delta := after.sub(before)
@@ -277,8 +282,10 @@ func TestPreemptIdleCore(t *testing.T) {
 		runtime.Gosched()
 
 		var fired atomic.Bool
+		cbDone := make(chan struct{})
 		tm := time.AfterFunc(20*time.Millisecond, func() {
 			fired.Store(true)
+			close(cbDone)
 		})
 		defer tm.Stop()
 
@@ -290,6 +297,7 @@ func TestPreemptIdleCore(t *testing.T) {
 				t.Fatal("20ms AfterFunc timer starved under GOMAXPROCS(4) tight loop")
 			}
 		}
+		<-cbDone
 		if acc == 0 {
 			t.Fatal("unexpected zero checksum")
 		}

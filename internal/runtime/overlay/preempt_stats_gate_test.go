@@ -99,8 +99,9 @@ func auditPreemptStatsLIR(t *testing.T, label string, cgu *lir.CGU) {
 		t.Errorf("[%s] rtReadPreemptStats has %d atomic loads, want >= 5 (arms, checks, suspends, polls, stws)", label, atomicLoads)
 	}
 
-	// 4. rtPreemptSysmonTick must inspect rtRunningPMask and rtNextTimerDeadlineNs
-	// so idle-P awareness and due-timer gating cannot silently regress.
+	// 4. rtPreemptSysmonTick must inspect rtRunningPMask and the lock-free
+	// earliest-timer peek helper so idle-P awareness and due-timer gating
+	// cannot silently regress.
 	tickFn := cgu.Func("runtime.rtPreemptSysmonTick")
 	if tickFn == nil {
 		t.Fatalf("[%s] missing LIR function runtime.rtPreemptSysmonTick", label)
@@ -113,7 +114,9 @@ func auditPreemptStatsLIR(t *testing.T, label string, cgu *lir.CGU) {
 			if v.AuxSym == "runtime.rtRunningPMask" {
 				sawRunningMask = true
 			}
-			if v.AuxSym == "runtime.rtNextTimerDeadlineNs" || v.AuxSym == "runtime.rtTimerNextWhen" {
+			if v.AuxSym == "runtime.rtNextTimerDeadlinePeekNs" ||
+				v.AuxSym == "runtime.rtTimerPeekMinWhen" ||
+				v.AuxSym == "runtime.rtTimerActiveMask" {
 				sawNextTimer = true
 			}
 		}
@@ -122,7 +125,7 @@ func auditPreemptStatsLIR(t *testing.T, label string, cgu *lir.CGU) {
 		t.Errorf("[%s] rtPreemptSysmonTick missing runtime.rtRunningPMask check (idle-P awareness regression)", label)
 	}
 	if !sawNextTimer {
-		t.Errorf("[%s] rtPreemptSysmonTick missing rtNextTimerDeadlineNs/rtTimerNextWhen check (due-timer gating regression)", label)
+		t.Errorf("[%s] rtPreemptSysmonTick missing rtNextTimerDeadlinePeekNs/rtTimerPeekMinWhen check (due-timer gating regression)", label)
 	}
 }
 
@@ -148,7 +151,7 @@ func auditHotFuncNoPreemptStatsAsm(fn *asmFunc) []string {
 //  2. Cold preemption paths (rtPreemptArmM, rtPreemptCheck, preemptPoll,
 //     rtPreemptSetSTW) update rtPreemptStats atomically, and rtReadPreemptStats
 //     reads all 5 counters lock-free with zero allocations.
-//  3. rtPreemptSysmonTick checks rtRunningPMask and rtNextTimerDeadlineNs.
+//  3. rtPreemptSysmonTick checks rtRunningPMask and rtNextTimerDeadlinePeekNs.
 //  4. Negative self-test confirms hot-path leakage is caught deterministically.
 func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
 	be, err := llvm.New(llvm.Config{})
