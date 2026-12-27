@@ -199,7 +199,7 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 				rtMetricSetUint64(&s.value, uint64(pct))
 			}
 		case "/gc/gomemlimit:bytes":
-			rtMetricSetUint64(&s.value, uint64(rtMemoryLimit))
+			rtMetricSetUint64(&s.value, rtGetMemoryLimit())
 		case "/gc/cycles/total:gc-cycles":
 			rtEnsureMemSnapshot(&snap, &memLoaded)
 			rtMetricSetUint64(&s.value, uint64(snap.numGC))
@@ -254,13 +254,15 @@ func metricsRead(samplesp unsafe.Pointer, length, capacity int) {
 			rtEnsureMemSnapshot(&snap, &memLoaded)
 			rtMetricSetUint64(&s.value, snap.sys)
 
+		case "/gc/limiter/last-enabled:gc-cycle":
+			rtMetricSetUint64(&s.value, gcLimiterLastEnabledCycle())
+
 		case "/cgo/go-to-c-calls:calls",
 			"/gc/cleanups/executed:cleanups",
 			"/gc/cleanups/queued:cleanups",
 			"/gc/finalizers/executed:finalizers",
 			"/gc/finalizers/queued:finalizers",
 			"/gc/heap/tiny/allocs:objects",
-			"/gc/limiter/last-enabled:gc-cycle",
 			"/gc/scan/globals:bytes",
 			"/gc/scan/heap:bytes",
 			"/gc/scan/stack:bytes",
