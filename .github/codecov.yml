@@ -22,3 +22,18 @@ flags:
     paths:
       - "test/"
     carryforward: false
+  esp:
+    paths:
+      - "pkg/esp/**"
+    carryforward: false
+
+coverage:
+  status:
+    project:
+      esp:
+        target: 90%
+        flags:
+          - esp
+    patch:
+      default:
+        target: 80%

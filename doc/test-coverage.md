@@ -70,3 +70,44 @@ The differential cases explicitly include main in `-coverpkg`: the local Go 1.27
 The existing native LLGo core lanes collect atomic coverage in the same test invocation by setting `LLGO_TEST_COVERPROFILE=coverage-llgo.txt` and `LLGO_TEST_COVERPKG=github.com/xgo-dev/llgo/test/...` for `dev/test_go_version.sh`. The package pattern includes helpers exercised by another package's tests, but only within the selected test dependency graph. The lanes upload only that profile with Codecov's `llgo-tests` flag. This does not add jobs, repeat the tests, or expand the core package selection to the full compatibility suite. As with Go, `_test.go` files themselves are not instrumented.
 
 Host `go test` still runs the repository tests, but its uploaded profiles exclude every source under `test/`. Those filtered profiles use the `go-tests` flag; the compiler-only dev LTO profiles retain their existing flag. Explicit file lists and disabled upload discovery prevent incidental child-process profiles from mixing the two sources. `test/go` is no longer globally ignored in Codecov, so its ordinary source files can contribute LLGo coverage without host Go results inflating it.
+
+## Baremetal pkg/esp coverage
+
+`pkg/esp` is measured in three separate scopes so the large baremetal and C
+surfaces are not hidden by the host-compiled Go files:
+
+- **M1 host Go**: the Go files a host `go test` compiles (untagged files, host
+  stubs and the `esp32s31`/`esp32c3` register files when tagged). This is the
+  scope behind Codecov's `esp` flag (`pkg/esp/**`, project target 90%,
+  default patch target 80%). CI runs both the untagged suite and the
+  target-tagged suites.
+- **M2 baremetal-tag Go**: files compiled only under
+  `llgo && baremetal && esp32s31` or `esp32c3` + `esp32c3flash` (radio,
+  bluedroid, lwip, mmio and the per-chip wrappers). CI gates that these
+  profiles at least type-check; they are not in the M1 coverage numbers until
+  host tests can supply the C symbols their `//go:linkname` declarations pull.
+- **M3 C**: the `_wrap/*.c`, `_wrap_s31/*.c` and `bluedroid/_wrap/*.c` sources.
+  `llgo -cover` does not instrument C and embedded targets reject coverage, so
+  these files are outside the Go profiles. They are currently gated by the
+  demo build matrix, the `cl` build-only link tests, the bluedroid symbol
+  boundary test and the esp-emu golden runs.
+
+Commands:
+
+```sh
+# M1: host Go, default host build
+go test ./pkg/esp/... -coverpkg=./pkg/esp/... -coverprofile=esp-m1.out
+
+# M1: target-tagged host Go (adds the register/timing test files)
+go test -tags esp32s31 ./pkg/esp/... -coverpkg=./pkg/esp/... -coverprofile=esp-m1-s31.out
+go test -tags esp32c3 ./pkg/esp/... -coverpkg=./pkg/esp/... -coverprofile=esp-m1-c3.out
+
+# M2: baremetal-tag type-check gates
+go build -tags "llgo baremetal esp32s31" ./pkg/esp/...
+go build -tags "llgo baremetal esp32c3 esp32c3flash" ./pkg/esp/...
+
+# Link and emulator gates
+bash dev/test_esp_demos.sh
+LLGO_EMBED_TESTS=1 go test ./cl -run 'TestS31BTOnlyLink|TestS31WifiLink|TestC3WifiLink' -count=1
+LLGO_EMBED_TESTS=1 ESP_EMU=/path/to/esp-emu go test ./cl -run 'TestS31PeriphGolden|TestS31InitSmokeGolden' -count=1
+```
