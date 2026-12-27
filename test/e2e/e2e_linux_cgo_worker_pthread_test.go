@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -447,18 +448,22 @@ func main() {
 			Coro:    "stackless",
 			LDFlags: []string{"-static"},
 		})
-		if nmPath, err := exec.LookPath("nm"); err == nil {
-			out, err := exec.Command(nmPath, binPath).CombinedOutput()
-			if err == nil {
-				for _, line := range strings.Split(string(out), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 2 && fields[len(fields)-1] == "pthread_create" {
-						symType := fields[len(fields)-2]
-						if symType != "w" {
-							t.Fatalf("static pure-Go binary unexpectedly linked strong pthread_create (%q)", line)
-						}
-					}
-				}
+		ef, err := elf.Open(binPath)
+		if err != nil {
+			t.Fatalf("elf.Open(%s): %v", binPath, err)
+		}
+		defer ef.Close()
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
+		}
+		for _, s := range syms {
+			if s.Name != "pthread_create" {
+				continue
+			}
+			if s.Section != elf.SHN_UNDEF || elf.ST_BIND(s.Info) != elf.STB_WEAK {
+				t.Fatalf("static pure-Go binary unexpectedly linked strong pthread_create (section=%v bind=%v)",
+					s.Section, elf.ST_BIND(s.Info))
 			}
 		}
 		for i := 0; i < 5; i++ {
@@ -587,24 +592,27 @@ func main() {
 			Coro:    "stackless",
 			LDFlags: []string{"-static"},
 		})
-		if nmPath, err := exec.LookPath("nm"); err == nil {
-			out, err := exec.Command(nmPath, binPath).CombinedOutput()
-			if err == nil {
-				resolved := map[string]bool{}
-				for _, line := range strings.Split(string(out), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 3 && (fields[1] == "T" || fields[1] == "W") {
-						resolved[fields[2]] = true
-					}
-				}
-				for _, sym := range []string{
-					"pthread_create", "pthread_detach", "pthread_attr_init",
-					"pthread_attr_setstacksize", "pthread_attr_setdetachstate", "pthread_attr_destroy",
-				} {
-					if !resolved[sym] {
-						t.Fatalf("static CGo binary missing resolved symbol %q", sym)
-					}
-				}
+		ef, err := elf.Open(binPath)
+		if err != nil {
+			t.Fatalf("elf.Open(%s): %v", binPath, err)
+		}
+		defer ef.Close()
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
+		}
+		resolved := make(map[string]bool, 6)
+		for _, s := range syms {
+			if s.Section != elf.SHN_UNDEF {
+				resolved[s.Name] = true
+			}
+		}
+		for _, sym := range []string{
+			"pthread_create", "pthread_detach", "pthread_attr_init",
+			"pthread_attr_setstacksize", "pthread_attr_setdetachstate", "pthread_attr_destroy",
+		} {
+			if !resolved[sym] {
+				t.Fatalf("static CGo binary missing defined ELF symbol %q", sym)
 			}
 		}
 		for i := 0; i < 5; i++ {

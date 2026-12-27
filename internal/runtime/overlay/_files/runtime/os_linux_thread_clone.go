@@ -5,16 +5,18 @@ package runtime
 import "unsafe"
 
 // Linux worker thread creation for non-sanitizer builds:
-//   - On dynamic hosted Linux builds (glibc >= 2.34 in libc.so, glibc < 2.34
-//     via linker -Wl,--no-as-needed -lpthread, and musl in libc.so), the weak
-//     C.pthread_* symbols resolve to libc/libpthread so every worker M and
-//     sysmon thread receives a valid libc pthread_t TCB and 2 MiB detached stack
-//     (required when unpinned goroutines migrate to worker Ms and call C/libc
-//     APIs such as pthread_join, pthread_create, pthread_self, errno, locale,
-//     or C++ thread_local).
-//   - On static hosted Linux builds with CGo/C-interop (-static + HasCInterop),
-//     the linker pulls all six pthread_* archive members via -Wl,-u so workers
-//     still receive a full libc TCB and 2 MiB detached stack.
+//   - On dynamic hosted Linux builds driven via clang (glibc >= 2.34 in
+//     libc.so, glibc < 2.34 via -Wl,--no-as-needed -lpthread, and musl in
+//     libc.so), the weak C.pthread_* symbols resolve to libc/libpthread so
+//     every worker M and sysmon thread receives a valid libc pthread_t TCB and
+//     2 MiB detached stack (required when unpinned goroutines migrate to worker
+//     Ms and call C/libc APIs such as pthread_join, pthread_create,
+//     pthread_self, errno, locale, or C++ thread_local). Direct-LD dynamic
+//     links rely on the caller's explicit library inputs for libc/libpthread.
+//   - On static hosted Linux builds with CGo/C-interop (-static/--static/
+//     -static-pie + HasCInterop), planLinux pulls all six pthread_* archive
+//     members via -u on both clang-driver and direct-LD paths so workers still
+//     receive a full libc TCB and 2 MiB detached stack.
 //   - On freestanding CRTNone Linux builds (zero libc) and static pure-Go
 //     builds (without CGo/C-interop), the weak symbols resolve to nil and
 //     osThreadStart falls back to the zero-libc raw clone(2) syscall trampoline
@@ -61,7 +63,13 @@ type linuxPthreadAttrSetDetachStateFn func(attr *linuxPthreadAttr, detachstate i
 //llgo:cdecl
 type linuxPthreadAttrDestroyFn func(attr *linuxPthreadAttr) int32
 
-//go:noescape
+//go:linkname linuxThreadNoEscape internal/abi.NoEscape
+func linuxThreadNoEscape(p unsafe.Pointer) unsafe.Pointer
+
+// Intentionally omits //go:noescape: startRoutine and arg remain live on the
+// newly created thread after pthread_create returns. Only the synchronous
+// stack-local tid and attr pointers are shielded via linuxThreadNoEscape.
+//
 //llgointernal:weak
 //llgo:nonblocking
 //go:linkname linuxWeakPthreadCreate C.pthread_create
@@ -148,7 +156,12 @@ func linuxPthreadStart(fn, arg unsafe.Pointer) bool {
 		return false
 	}
 	var tid uintptr
-	rc := linuxWeakPthreadCreate(&tid, unsafe.Pointer(&attr), fn, arg)
+	rc := linuxWeakPthreadCreate(
+		(*uintptr)(linuxThreadNoEscape(unsafe.Pointer(&tid))),
+		linuxThreadNoEscape(unsafe.Pointer(&attr)),
+		fn,
+		arg,
+	)
 	_ = linuxWeakPthreadAttrDestroy(&attr)
 	if rc != 0 {
 		return false

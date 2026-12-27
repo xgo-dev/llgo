@@ -240,7 +240,8 @@ func TestLinuxWeakPthreadWorkersIRAndSummary(t *testing.T) {
 			}
 
 			// Verify osThreadStart and linuxPthreadStart hold no rtMutex and
-			// perform zero Go-heap allocations (stack-local attr/tid via //go:noescape).
+			// perform zero Go-heap allocations (stack-local attr/tid via
+			// internal/abi.NoEscape, without //go:noescape on pthread_create).
 			for _, fnSym := range []string{"runtime.osThreadStart", "runtime.linuxPthreadStart"} {
 				fn := cgu.Func(fnSym)
 				if fn == nil {
@@ -253,9 +254,10 @@ func TestLinuxWeakPthreadWorkersIRAndSummary(t *testing.T) {
 						if v.Op != lir.OpCall {
 							continue
 						}
-						switch v.AuxSym {
-						case "(*runtime.rtMutex).lock", "(*runtime.rtMutex).lockSlow",
-							"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.rtAllocZeroed":
+						if v.AuxSym == "(*runtime.rtMutex).lock" ||
+							v.AuxSym == "(*runtime.rtMutex).lockSlow" ||
+							strings.HasPrefix(v.AuxSym, "runtime.gcAlloc") ||
+							strings.HasPrefix(v.AuxSym, "runtime.rtAlloc") {
 							t.Fatalf("linux/%s: %s must not call %s", arch, fnSym, v.AuxSym)
 						}
 					}

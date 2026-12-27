@@ -20,7 +20,13 @@ type linuxPthreadAttr struct {
 	opaque [16]uint64
 }
 
-//go:noescape
+//go:linkname linuxThreadNoEscape internal/abi.NoEscape
+func linuxThreadNoEscape(p unsafe.Pointer) unsafe.Pointer
+
+// Intentionally omits //go:noescape: startRoutine and arg remain live on the
+// newly created thread after pthread_create returns. Only the synchronous
+// stack-local tid and attr pointers are shielded via linuxThreadNoEscape.
+//
 //llgo:nonblocking
 //go:linkname linuxPthreadCreate C.pthread_create
 func linuxPthreadCreate(thread *uintptr, attr unsafe.Pointer, startRoutine, arg unsafe.Pointer) int32
@@ -64,7 +70,12 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	detachedByAttr := linuxPthreadAttrSetDetachState(&attr, linuxPthreadCreateDetached) == 0
 	var tid uintptr
-	rc := linuxPthreadCreate(&tid, unsafe.Pointer(&attr), fn, arg)
+	rc := linuxPthreadCreate(
+		(*uintptr)(linuxThreadNoEscape(unsafe.Pointer(&tid))),
+		linuxThreadNoEscape(unsafe.Pointer(&attr)),
+		fn,
+		arg,
+	)
 	_ = linuxPthreadAttrDestroy(&attr)
 	if rc != 0 {
 		return false
