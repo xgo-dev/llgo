@@ -1715,6 +1715,25 @@ static int llgo_ulp_regi2c_xfer(uint8_t addr, uint8_t *data, int write) {
     return 0;
 }
 
+/* S31 radio bring-up order, shared by the WiFi and the Bluedroid stacks:
+ *   1. modem clocks   (llgo_osal_radio_clock_preinit)
+ *   2. CLIC vector table  (llgo_osal_intr_init)
+ *   3. coex init      (the caller: it needs the adapter funcs live)
+ *   4. PHY calibration  (llgo_osal_phy_enable, reached through the blob's
+ *                        _phy_enable slot)
+ * The WiFi init runs steps 1-2 back to back (espradio_s31_wifi_init). The
+ * Bluedroid acquire path takes step 1 before coex as well, but leaves
+ * step 2 until esp_bt_controller_init has returned: the controller init's
+ * ROM helper re-points mtvec, so a table installed earlier is discarded
+ * and the controller ends up running on the ROM's table (observed: the OLC
+ * supervision timeout fires and olm_conn asserts). llgo_osal_phy_enable
+ * repeats the clock step (idempotent) so a standalone _phy_enable caller
+ * stays correct too. */
+void llgo_osal_radio_clock_preinit(void) {
+    extern void llgo_osal_wifi_clock_enable(void);
+    llgo_osal_wifi_clock_enable();
+}
+
 void llgo_osal_phy_enable(void) {
     extern int ets_printf(const char *, ...);
     extern void llgo_osal_wifi_clock_enable(void);

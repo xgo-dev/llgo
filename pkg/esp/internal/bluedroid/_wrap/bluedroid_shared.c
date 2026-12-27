@@ -141,6 +141,16 @@ esp_err_t llgo_bluedroid_acquire(void) {
     }
     llgo_bt_stage_probe(1); /* cpu1 released */
 
+    /* Shared radio bring-up order: the modem clock step runs first, before
+     * coex and the controller init (same position as espradio_s31_wifi_init
+     * takes; a BT-only build has no WiFi blob to do it). The CLIC table
+     * install stays after esp_bt_controller_init - its ROM helper re-points
+     * mtvec, so an earlier table would be discarded. */
+    {
+        extern void llgo_osal_radio_clock_preinit(void);
+        llgo_osal_radio_clock_preinit();
+    }
+
     if (!s_coex_armed) {
         (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
         (void)coex_pre_init();
