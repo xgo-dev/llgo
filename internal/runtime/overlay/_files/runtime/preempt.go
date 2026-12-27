@@ -49,6 +49,7 @@ func leafPreemptYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtPreemptInitTrampoline() {
 	rtPreemptYieldResumePC = rtResumeCodePtr(leafPreemptYieldResume)
 }

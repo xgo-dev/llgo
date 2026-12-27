@@ -399,6 +399,7 @@ func (ts *pTimers) adjustLocked(mp *mState, now int64, force bool) int64 {
 // immediately without adding zombie-cleanup overhead to the hot push path.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtTimersCleanZombiesSTW() {
 	mask := rtAtomicLoadRelaxed64(&rtTimerActiveMask)
 	for m := mask; m != 0; {

@@ -298,7 +298,7 @@ func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
 		rtFreeCoroChain(child)
 	}
 	if retOut != nil && wrap.retSz > 0 {
-		memclrNoHeapPointers(retOut, wrap.retSz)
+		rtMemclrHasPointers(retOut, wrap.retSz)
 		for i := int32(0); i < wrap.nNamed; i++ {
 			var nc *rtNamedCopy
 			if i < 4 {
@@ -459,6 +459,7 @@ const rtCoroChainMaxHops = 64
 // released mp.p (matching rtStepOrDeferMain).
 //
 //go:nosplit
+//go:nowritebarrier
 func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	if gp == nil {
 		return true

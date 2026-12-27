@@ -48,6 +48,7 @@ func gcWeakEntryAt(i uintptr) *gcWeakEntry {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWeakInitLocked() {
 	if gcWeakInited {
 		return
@@ -95,6 +96,7 @@ func gcWeakRebuildBuckets() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcWeakEnsureCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	gcWeakInitLocked()
 	if gcWeakLen < gcWeakCap {
@@ -136,6 +138,7 @@ func gcWeakObjMarked(ptr unsafe.Pointer) bool {
 	return (sp.markBits[slot>>6] & (uint64(1) << uint64(slot&63))) != 0
 }
 
+//go:nowritebarrierrec
 func gcWeakRegister(p unsafe.Pointer) unsafe.Pointer {
 	if p == nil {
 		return nil
@@ -204,6 +207,7 @@ func gcWeakMakeStrong(u unsafe.Pointer) unsafe.Pointer {
 // their handle cell marked so repeated weak.Make calls preserve identity.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func weakSweepClear() {
 	if gcWeakLen > 0 && gcWeakPtr != nil {
 		removed := false

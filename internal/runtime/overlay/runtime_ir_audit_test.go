@@ -22,6 +22,7 @@ type rtASTFunc struct {
 	decl     *ast.FuncDecl
 	noSplit  bool
 	noInline bool
+	noWB     bool
 }
 
 type rtASTIndex struct {
@@ -146,30 +147,42 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 		"runtime.gcAllocObjectSlow": true,
 		"runtime.rtGCWriteBarrier":  true, "runtime.rtGCWriteBarrierRange": true,
 	}
-	forbiddenCalls := map[string]bool{
+	forbiddenNoSplit := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
 		"runtime.gcAllocObject":     true,
 		"runtime.gcAllocObjectSlow": true,
 		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
-		"runtime.gcPop": true, "runtime.gcWriteBarrier": true,
-		"runtime.gcWriteBarrierRange": true, "runtime.checkNil": true,
+		"runtime.gcPop": true, "runtime.checkNil": true,
 		"runtime.checkBounds": true,
+	}
+	forbiddenNoWB := map[string]bool{
+		"runtime.gcWriteBarrier":            true,
+		"runtime.gcWriteBarrierRange":       true,
+		"__llgo.inline.gcWriteBarrier":      true,
+		"__llgo.inline.gcWriteBarrierRange": true,
 	}
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 || allocatorEntrypoints[fn.Spec.Sym] {
 			continue
 		}
 		info := idx.byLIR[fn.Spec.Sym]
-		if info == nil || !info.noSplit {
+		if info == nil || (!info.noSplit && !info.noWB) {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
 			blk := fn.BlockAt(bi)
 			for vi := range blk.NumValues() {
 				v := blk.Value(vi)
-				if v.Op == lir.OpCall && forbiddenCalls[v.AuxSym] {
+				if v.Op != lir.OpCall {
+					continue
+				}
+				if info.noSplit && forbiddenNoSplit[v.AuxSym] {
 					t.Errorf("[Gate 1] %s: //go:nosplit %s (%s) emits forbidden call to %s",
+						label, fn.Spec.Sym, info.file, v.AuxSym)
+				}
+				if info.noWB && forbiddenNoWB[v.AuxSym] {
+					t.Errorf("[Gate 1] %s: //go:nowritebarrier* %s (%s) emits forbidden call to %s",
 						label, fn.Spec.Sym, info.file, v.AuxSym)
 				}
 			}

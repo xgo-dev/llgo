@@ -368,6 +368,7 @@ func gcFinEnsureRoomForInsertLocked(idx *gcFinHashTable) {
 // Caller holds gcFinLock or runs during STW (gcProcessFinalizers).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcFinRemoveAt(i uintptr) {
 	dead := *gcFinEntryAt(gcFinPtr, i)
 	if dead.kind == gcFinKindFinalizer {

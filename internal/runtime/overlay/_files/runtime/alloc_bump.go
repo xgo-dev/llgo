@@ -26,6 +26,7 @@ var (
 func gcSTWCheck() {}
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcSTWPark() {}
 
 //go:nosplit
@@ -85,6 +86,7 @@ func rtOOM() {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	_ = noscan
 	if size == 0 {
@@ -99,11 +101,13 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 	return gcAllocObject(size, noscan)
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtAllocZeroed(size uintptr) unsafe.Pointer {
 	return gcAllocObject(size, false)
 }
@@ -123,6 +127,7 @@ func gcAllocNoScan(size uintptr) unsafe.Pointer {
 func rtRunGC() {}
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcShade(p unsafe.Pointer) { _ = p }
 
 //go:nosplit
@@ -138,11 +143,13 @@ func gcScanShadowStack(top *shadowFrame) { _ = top }
 func gcScanCoroFrameChain(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
+//go:nowritebarrierrec
 func coroAllocFrame(size uintptr) unsafe.Pointer {
 	return rtAllocZeroed(size)
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrame(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit

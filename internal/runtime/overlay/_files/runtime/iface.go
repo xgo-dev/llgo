@@ -186,8 +186,11 @@ func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 		}
 		if table != nil && reflectOffNext > 1 {
 			memmove(newBuf, table, uintptr(reflectOffNext)*ptrSz)
+			if rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+				gcWriteBarrierRange(newBuf, uintptr(reflectOffNext)*ptrSz)
+			}
 		}
-		rtAtomicStorePtr(&reflectOffPtrs, newBuf)
+		rtAtomicStorePtrWB(&reflectOffPtrs, newBuf)
 		reflectOffCapN = newCap
 		table = newBuf
 	}

@@ -75,6 +75,7 @@ var (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtRegisterM(mp *mState) {
 	for {
 		head := rtAtomicLoadPtr(&rtAllM)
@@ -87,6 +88,7 @@ func rtRegisterM(mp *mState) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func rtInitMainThread() {
 	if gTLS.m != nil {
 		return
@@ -382,6 +384,7 @@ func rtLeaveWorkerLoop(mp *mState, dispTracked, prevInWorker bool) {
 // and pollers are idle (deadlock or drain completion).
 //
 //go:nosplit
+//go:nowritebarrier
 func rtWorkerLoop(mp *mState, done *uint32) bool {
 	prevInWorker := mp.inWorkerLoop
 	mp.inWorkerLoop = true

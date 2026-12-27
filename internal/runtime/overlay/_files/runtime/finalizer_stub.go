@@ -22,6 +22,7 @@ func gcStopCleanup(id uint64) { _ = id }
 func gcScanFinRoots() {}
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcProcessFinalizers() {}
 
 //go:nosplit

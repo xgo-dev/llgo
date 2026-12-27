@@ -155,6 +155,7 @@ var (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtInitCursorTrampolines() {
 	rtCompletedChildResumePC = rtResumeCodePtr(rtCompletedChildResume)
 	rtForwardWrapResumePC = rtResumeCodePtr(rtForwardWrapResume)

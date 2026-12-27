@@ -155,7 +155,7 @@ func selectMainWait(gp *g, mp *mState, st *selectWaitState) (int, bool) {
 	_ = gp
 	rtMainWaitFlag(&st.done)
 	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
-	rtAtomicStoreRelaxedPtr(&st.winner, nil)
+	rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
 	if winner != nil {
 		ws := rtAtomicLoadRelaxed32(&winner.completed)
@@ -557,7 +557,7 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		st.count = 0
 		rtAtomicStoreRelaxed32(&st.won, 0)
 		rtAtomicStoreRelaxed32(&st.done, 0)
-		rtAtomicStoreRelaxedPtr(&st.winner, nil)
+		rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	} else {
 		st = selectAllocStateSlow(gp)
 	}

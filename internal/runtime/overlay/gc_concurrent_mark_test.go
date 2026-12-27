@@ -597,4 +597,130 @@ func main() {
 			t.Fatalf("expected 0 concurrent cycles on GOMAXPROCS=1, got %v", m)
 		}
 	})
+
+	// Regression guard for runtime-internal write barriers during concurrent
+	// marking: hammers multi-case select (>4 cases -> selectgoLarge + sudog
+	// pool + waitq) and timer stop/reset churn across 4 Ps under GOGC=1 so any
+	// missing write barrier inside //go:nosplit runtime code surfaces rapidly.
+	t.Run("SelectSudogAndTimerPoolConcurrentGC", func(t *testing.T) {
+		const src = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+)
+
+//go:linkname readGCConcStats runtime.rtReadGCConcStats
+func readGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, lastSTW2Ns, lastMarkNs *uint64)
+
+type payload struct {
+	id   uint64
+	pad  [6]uint64
+	next *payload
+}
+
+var selectStressSink [8][]*payload
+
+func main() {
+	runtime.GOMAXPROCS(4)
+	anchor := make([]*payload, 4096)
+	for i := range anchor {
+		anchor[i] = &payload{id: uint64(i)}
+	}
+	done := make(chan struct{})
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				runtime.GC()
+				runtime.Gosched()
+			}
+		}
+	}()
+	const workers = 6
+	const rounds = 800
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			c1 := make(chan *payload)
+			c2 := make(chan *payload)
+			c3 := make(chan *payload)
+			c4 := make(chan *payload)
+			c5 := make(chan *payload)
+			c6 := make(chan *payload)
+			stop := make(chan struct{})
+			go func() {
+				for i := 0; i < rounds; i++ {
+					p := &payload{id: uint64(wid*10000 + i), next: &payload{id: uint64(i)}}
+					switch i % 6 {
+					case 0:
+						c1 <- p
+					case 1:
+						c2 <- p
+					case 2:
+						c3 <- p
+					case 3:
+						c4 <- p
+					case 4:
+						c5 <- p
+					default:
+						c6 <- p
+					}
+				}
+				close(stop)
+			}()
+			tm := time.NewTimer(time.Hour)
+			defer tm.Stop()
+			for i := 0; i < rounds; i++ {
+				tm.Reset(250 * time.Millisecond)
+				var got *payload
+				select {
+				case got = <-c1:
+				case got = <-c2:
+				case got = <-c3:
+				case got = <-c4:
+				case got = <-c5:
+				case got = <-c6:
+				case <-tm.C:
+					panic("unexpected timer expiration")
+				}
+				if got == nil || got.next == nil || got.id != uint64(wid*10000+i) {
+					panic("corrupted payload")
+				}
+				tm.Stop()
+				if i%4 == 0 {
+					buf := make([]*payload, 256)
+					buf[0] = got
+					selectStressSink[wid] = buf
+				}
+			}
+			<-stop
+		}(w)
+	}
+	wg.Wait()
+	close(done)
+	gcWG.Wait()
+	runtime.KeepAlive(anchor)
+	var cycles, marked, bg, assist, stw1, stw2, wall uint64
+	readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
+	fmt.Printf("METRIC cycles=%d marked=%d\n", cycles, marked)
+}
+`
+		bin := compileLLGOProgram(t, llgoBin, cacheDir, src)
+		out := runCompiledProgram(t, bin, nil, []string{"GOMAXPROCS=4", "GOGC=1"}, 60*time.Second)
+		t.Logf("select/sudog/timer concurrent GC output:\n%s", strings.TrimSpace(out))
+		m := parseKeyValueMetrics(t, out)
+		if m["cycles"] == 0 || m["marked"] == 0 {
+			t.Fatalf("expected concurrent GC cycles during select/sudog/timer churn, got %v", m)
+		}
+	})
 }

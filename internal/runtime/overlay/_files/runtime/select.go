@@ -303,7 +303,7 @@ func selectScrubInlineSudog(sg *sudog) {
 //go:nosplit
 func selectResetState(st *selectWaitState, mp *mState) {
 	st.count = 0
-	rtAtomicStoreRelaxedPtr(&st.winner, nil)
+	rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	if st.extra != nil {
 		if st.extraOSBytes != 0 {
 			selectReleaseExtraOS(st, mp)
@@ -379,7 +379,7 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 		mp = selectCurM()
 	}
 	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
-	rtAtomicStoreRelaxedPtr(&st.winner, nil)
+	rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
 	if winner != nil {
 		ws := rtAtomicLoadRelaxed32(&winner.completed)
@@ -507,7 +507,7 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 		st = (*selectWaitState)(gp.fn)
 		rtAtomicStoreRelaxed32(&st.won, 0)
 		rtAtomicStoreRelaxed32(&st.done, 0)
-		rtAtomicStoreRelaxedPtr(&st.winner, nil)
+		rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	} else {
 		st = selectAllocStateSlow(gp)
 	}

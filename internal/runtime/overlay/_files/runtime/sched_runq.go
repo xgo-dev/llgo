@@ -8,6 +8,7 @@ import "unsafe"
 // overflow runqueue for the M:N scheduler.
 
 //go:nosplit
+//go:nowritebarrierrec
 func globRunqPush(gp *g) {
 	gp.schedNext = nil
 	rtSchedLock.lock()
@@ -26,6 +27,7 @@ func globRunqPush(gp *g) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func globRunqPushBatch(head, tail *g, n uint32) {
 	if head == nil || n == 0 {
 		return
@@ -47,6 +49,7 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func globRunqPop(pp *pState, maxBatch uint32) *g {
 	if rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
 		return nil
@@ -119,6 +122,7 @@ func runqPut(gp *g, next bool) bool {
 // runnext while pp's local ring buffer was also empty (single-waiter handoff).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func pRunqPut(pp *pState, gp *g, next bool) bool {
 	if pp == nil {
 		globRunqPush(gp)
@@ -188,6 +192,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 	n := (t - h) / 2
 	if n != rtLocalQSize/2 {
@@ -403,6 +408,7 @@ func pRunqDrainToGlobal(pp *pState) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 	if victim == nil || dst == nil || dst == victim {
 		return nil

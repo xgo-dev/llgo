@@ -113,6 +113,7 @@ func rtOOM() {
 func cframeHasHeader() bool { return true }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtAllocZeroed(size uintptr) unsafe.Pointer { return gcAllocObjectNoTrigger(size, false) }
 
 //go:nosplit
@@ -224,6 +225,7 @@ func cframeTrackRange(start, limit uintptr) {
 func cframeClassPayload(cls int) uintptr { return cframeMinPayload << uintptr(cls) }
 
 //go:nosplit
+//go:nowritebarrierrec
 func cframeCarveSlab(blockBytes uintptr) unsafe.Pointer {
 	slab := cframeCurSlab
 	if slab == nil || slab.used+blockBytes > cframeSlabSize {
@@ -248,6 +250,7 @@ func cframeCarveSlab(blockBytes uintptr) unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func coroAllocFrame(size uintptr) unsafe.Pointer {
 	mp := gTLS.m
 	if mp != nil && size <= 32 {
@@ -266,6 +269,7 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroAllocFrameOnM(mp *mState, size uintptr) unsafe.Pointer {
 	if size == 0 {
 		size = cframeMinPayload
@@ -291,6 +295,7 @@ func coroAllocFrameOnM(mp *mState, size uintptr) unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroAllocFrameSlow(mp *mState, cls int) unsafe.Pointer {
 	cframeLock.lock()
 	if head := cframeFree[cls]; head != nil {
@@ -332,6 +337,7 @@ func coroAllocFrameSlow(mp *mState, cls int) unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroAllocFrameLarge(size uintptr) unsafe.Pointer {
 	if size > (^uintptr(0))-cframeLargeHdrSize {
 		rtOOM()
@@ -377,6 +383,7 @@ func cframeZeroPayloadSlow(frame unsafe.Pointer, cls int) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreePoolFrameSlow(mp *mState, frame unsafe.Pointer, hdr *cframeHeader) {
 	cls := int(hdr.class)
 	if cls >= cframeNumClasses {
@@ -407,6 +414,7 @@ func coroFreePoolFrameSlow(mp *mState, frame unsafe.Pointer, hdr *cframeHeader) 
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrame(frame unsafe.Pointer) {
 	if frame == nil {
 		return
@@ -438,6 +446,7 @@ func coroFreeFrame(frame unsafe.Pointer) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrameSlow(frame unsafe.Pointer) {
 	addr := uintptr(frame)
 	minAddr := uintptr(rtAtomicLoadPtr(&cframeMinAddr))
@@ -497,6 +506,7 @@ func coroFreeFrameSlow(frame unsafe.Pointer) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrameSpill(mp *mState, cls int) {
 	var head, tail unsafe.Pointer
 	var n uint64
@@ -532,6 +542,7 @@ func coroFreeFrameSpill(mp *mState, cls int) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrameCentral(frame unsafe.Pointer, cls int) {
 	cframeLock.lock()
 	*(*unsafe.Pointer)(frame) = cframeFree[cls]

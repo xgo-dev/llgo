@@ -177,6 +177,7 @@ func rtNextTimerDeadlineNs() int64 {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func rtTimersPoll(now int64) int {
 	mp := rtTimerCurM()
 	if mp != nil && mp.firingTimer != nil {
