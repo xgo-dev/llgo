@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
@@ -113,25 +115,122 @@ func readEnvFile(path string) (map[string]string, error) {
 	return out, nil
 }
 
-func writeEnvFile(path string, vals map[string]string) error {
+var envFileMu sync.Mutex
+
+func acquireEnvFileLock(lockPath string) (func(), error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		if info, serr := os.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for lock %s", lockPath)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func updateEnvFile(path string, updates map[string]string, unset []string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("cannot determine LLGOENV file path")
 	}
+	envFileMu.Lock()
+	defer envFileMu.Unlock()
+
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	keys := make([]string, 0, len(vals))
-	for k := range vals {
-		keys = append(keys, k)
+	unlock, err := acquireEnvFileLock(path + ".lock")
+	if err != nil {
+		return err
 	}
-	slices.Sort(keys)
+	defer unlock()
+
+	perm := os.FileMode(0o644)
+	var existingLines []string
+	existed := false
+	if info, serr := os.Stat(path); serr == nil {
+		perm = info.Mode().Perm()
+		existed = true
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		content := strings.TrimSuffix(string(raw), "\n")
+		content = strings.TrimSuffix(content, "\r")
+		if content != "" {
+			existingLines = strings.Split(content, "\n")
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return serr
+	}
+
+	if !existed && len(updates) == 0 {
+		return nil
+	}
+
+	unsetSet := make(map[string]bool, len(unset))
+	for _, k := range unset {
+		unsetSet[k] = true
+	}
+	emitted := make(map[string]bool, len(updates))
+	outLines := make([]string, 0, len(existingLines)+len(updates))
+	changed := false
+
+	for i, rawLine := range existingLines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			outLines = append(outLines, line)
+			continue
+		}
+		k, _, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) == "" || strings.ContainsAny(k, " \t") {
+			return fmt.Errorf("invalid line %d in %s", i+1, path)
+		}
+		if unsetSet[k] {
+			changed = true
+			continue
+		}
+		if newVal, hasUpd := updates[k]; hasUpd {
+			if !emitted[k] {
+				outLines = append(outLines, k+"="+newVal)
+				emitted[k] = true
+			}
+			changed = true
+			continue
+		}
+		outLines = append(outLines, line)
+	}
+
+	var addedKeys []string
+	for k := range updates {
+		if !emitted[k] {
+			addedKeys = append(addedKeys, k)
+		}
+	}
+	slices.Sort(addedKeys)
+	for _, k := range addedKeys {
+		outLines = append(outLines, k+"="+updates[k])
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
 
 	var sb strings.Builder
-	for _, k := range keys {
-		sb.WriteString(k)
-		sb.WriteByte('=')
-		sb.WriteString(vals[k])
+	for _, line := range outLines {
+		sb.WriteString(line)
 		sb.WriteByte('\n')
 	}
 
@@ -151,7 +250,10 @@ func writeEnvFile(path string, vals map[string]string) error {
 		_ = tmp.Close()
 		return err
 	}
-	_ = tmp.Chmod(0o644)
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
@@ -239,19 +341,18 @@ func resolveEffectiveLLGORoot(fileEnv map[string]string) string {
 }
 
 func resolveDefaultGOROOT() string {
-	if strings.TrimSpace(os.Getenv("GOROOT")) == "" {
-		if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{}); err == nil {
-			return goTC.GOROOT
-		}
-		return ""
-	}
+	// 1. Discover from `go` on PATH independently of $GOROOT.
 	if goBin, err := exec.LookPath("go"); err == nil {
-		cand := filepath.Dir(filepath.Dir(goBin))
-		if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: cand}); err == nil {
-			return goTC.GOROOT
+		var cands []string
+		addBin := func(bin string) {
+			parent := filepath.Dir(filepath.Dir(bin))
+			cands = append(cands, parent, filepath.Join(parent, "libexec"))
 		}
-		if resolved, err := filepath.EvalSymlinks(goBin); err == nil {
-			cand = filepath.Dir(filepath.Dir(resolved))
+		if resolved, err := filepath.EvalSymlinks(goBin); err == nil && resolved != "" {
+			addBin(resolved)
+		}
+		addBin(goBin)
+		for _, cand := range cands {
 			if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: cand}); err == nil {
 				return goTC.GOROOT
 			}
@@ -270,8 +371,34 @@ func resolveDefaultGOROOT() string {
 			}
 		}
 	}
-	if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
-		return gr
+	// 2. When $GOROOT is unset, runtime.GOROOT() reflects the compiled-in default;
+	//    when $GOROOT is set, runtime.GOROOT() echoes $GOROOT and must be skipped.
+	if strings.TrimSpace(os.Getenv("GOROOT")) == "" {
+		if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{}); err == nil {
+			return goTC.GOROOT
+		}
+		if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
+			return gr
+		}
+	}
+	// 3. On Linux, probe distro-versioned Go installations (/usr/lib/go-1.*).
+	if runtime.GOOS == "linux" {
+		if entries, err := os.ReadDir("/usr/lib"); err == nil {
+			bestMinor, bestRoot := 0, ""
+			for _, e := range entries {
+				if rest, ok := strings.CutPrefix(e.Name(), "go-1."); ok {
+					var minor int
+					if _, err := fmt.Sscanf(rest, "%d", &minor); err == nil && minor >= toolchain.MinGoMinor && minor >= bestMinor {
+						if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: filepath.Join("/usr/lib", e.Name())}); err == nil {
+							bestMinor, bestRoot = minor, goTC.GOROOT
+						}
+					}
+				}
+			}
+			if bestRoot != "" {
+				return bestRoot
+			}
+		}
 	}
 	return ""
 }
@@ -293,16 +420,15 @@ func resolveEffectiveGOROOT(fileEnv map[string]string, defaultGOROOT string) str
 }
 
 func resolveDefaultClang() string {
-	if strings.TrimSpace(os.Getenv("LLGO_CLANG")) == "" {
-		if be, err := llvm.New(llvm.Config{}); err == nil {
-			p := be.ClangPath()
-			_ = be.Close()
-			return p
-		}
-		return ""
+	if resolved, err := exec.LookPath("clang"); err == nil {
+		return resolved
 	}
-	if p, err := exec.LookPath("clang"); err == nil {
-		return p
+	if runtime.GOOS == "windows" {
+		for _, cand := range toolchain.WellKnownWindowsLLVMPaths("clang", os.Getenv) {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand
+			}
+		}
 	}
 	return ""
 }
@@ -338,6 +464,25 @@ func resolveTargetSpecForEnv(goos, goarch, namedTarget, llgoRoot string) (*targe
 	return target.Resolve(goos, goarch, namedTarget)
 }
 
+type specFields struct {
+	goos, goarch, triple, cpu, features, gc, sched, crt string
+}
+
+func extractSpecFields(spec *target.Spec, fallbackGOOS, fallbackGOARCH string) specFields {
+	out := specFields{goos: fallbackGOOS, goarch: fallbackGOARCH, crt: "auto"}
+	if spec != nil {
+		out.goos = spec.GOOS
+		out.goarch = spec.GOARCH
+		out.triple = spec.EffectiveTriple()
+		out.cpu = spec.CPU
+		out.features = spec.Features
+		out.gc = spec.GC
+		out.sched = spec.Scheduler
+		out.crt = dag.ResolveDefaultCRTMode(spec, "")
+	}
+	return out
+}
+
 func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath string) ([]envVarEntry, error) {
 	defEnvPath := defaultLLGOEnvPath()
 	defCacheDir := ""
@@ -353,13 +498,10 @@ func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath str
 	effCacheDir := pickEnvValue("LLGO_CACHE", fileEnv, defCacheDir)
 
 	defSpec, _ := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
-
-	explicitTargetFlag := strings.TrimSpace(targetFlag)
-	effTargetName := explicitTargetFlag
+	effTargetName := strings.TrimSpace(targetFlag)
 	if effTargetName == "" {
 		effTargetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
 	}
-
 	reqGOOS := pickEnvValue("GOOS", fileEnv, runtime.GOOS)
 	reqGOARCH := pickEnvValue("GOARCH", fileEnv, runtime.GOARCH)
 
@@ -368,64 +510,27 @@ func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath str
 		return nil, specErr
 	}
 
-	effGOOS := reqGOOS
-	effGOARCH := reqGOARCH
-	effTriple := ""
-	effCPU := ""
-	effFeatures := ""
-	effGC := ""
-	effSched := ""
-	effCRT := "auto"
-	if effSpec != nil {
-		effGOOS = effSpec.GOOS
-		effGOARCH = effSpec.GOARCH
-		effTriple = effSpec.EffectiveTriple()
-		effCPU = effSpec.CPU
-		effFeatures = effSpec.Features
-		effGC = effSpec.GC
-		effSched = effSpec.Scheduler
-		effCRT = dag.ResolveDefaultCRTMode(effSpec, "")
-	}
-	if explicitTargetFlag == "" {
-		effGC = pickEnvValue("LLGO_GC", fileEnv, effGC)
-		effSched = pickEnvValue("LLGO_SCHEDULER", fileEnv, effSched)
-		effCRT = pickEnvValue("LLGO_CRT", fileEnv, effCRT)
-	}
-
-	defGOOS := runtime.GOOS
-	defGOARCH := runtime.GOARCH
-	defTriple := ""
-	defCPU := ""
-	defFeatures := ""
-	defGC := ""
-	defSched := ""
-	defCRT := "auto"
-	if defSpec != nil {
-		defGOOS = defSpec.GOOS
-		defGOARCH = defSpec.GOARCH
-		defTriple = defSpec.EffectiveTriple()
-		defCPU = defSpec.CPU
-		defFeatures = defSpec.Features
-		defGC = defSpec.GC
-		defSched = defSpec.Scheduler
-		defCRT = dag.ResolveDefaultCRTMode(defSpec, "")
-	}
+	eff := extractSpecFields(effSpec, reqGOOS, reqGOARCH)
+	eff.gc = pickEnvValue("LLGO_GC", fileEnv, eff.gc)
+	eff.sched = pickEnvValue("LLGO_SCHEDULER", fileEnv, eff.sched)
+	eff.crt = pickEnvValue("LLGO_CRT", fileEnv, eff.crt)
+	def := extractSpecFields(defSpec, runtime.GOOS, runtime.GOARCH)
 
 	entries := []envVarEntry{
-		{name: "GOARCH", value: effGOARCH, defVal: defGOARCH},
-		{name: "GOOS", value: effGOOS, defVal: defGOOS},
+		{name: "GOARCH", value: eff.goarch, defVal: def.goarch},
+		{name: "GOOS", value: eff.goos, defVal: def.goos},
 		{name: "GOROOT", value: effGOROOT, defVal: defGOROOT},
 		{name: "LLGOENV", value: envPath, defVal: defEnvPath},
 		{name: "LLGO_CACHE", value: effCacheDir, defVal: defCacheDir},
 		{name: "LLGO_CLANG", value: effClang, defVal: defClang},
-		{name: "LLGO_CPU", value: effCPU, defVal: defCPU},
-		{name: "LLGO_CRT", value: effCRT, defVal: defCRT},
-		{name: "LLGO_FEATURES", value: effFeatures, defVal: defFeatures},
-		{name: "LLGO_GC", value: effGC, defVal: defGC},
+		{name: "LLGO_CPU", value: eff.cpu, defVal: def.cpu},
+		{name: "LLGO_CRT", value: eff.crt, defVal: def.crt},
+		{name: "LLGO_FEATURES", value: eff.features, defVal: def.features},
+		{name: "LLGO_GC", value: eff.gc, defVal: def.gc},
 		{name: "LLGO_ROOT", value: effLLGORoot, defVal: defLLGORoot},
-		{name: "LLGO_SCHEDULER", value: effSched, defVal: defSched},
+		{name: "LLGO_SCHEDULER", value: eff.sched, defVal: def.sched},
 		{name: "LLGO_TARGET", value: effTargetName, defVal: ""},
-		{name: "LLGO_TRIPLE", value: effTriple, defVal: defTriple},
+		{name: "LLGO_TRIPLE", value: eff.triple, defVal: def.triple},
 	}
 	for i := range entries {
 		entries[i].changed = entries[i].value != entries[i].defVal
@@ -473,16 +578,8 @@ func runEnvWrite(args []string, envPath string, disabled bool, stderr io.Writer)
 		updates[key] = val
 	}
 
-	cur, err := readEnvFile(envPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo env -w: read %s: %v\n", envPath, err)
-		return 1
-	}
-	for k, v := range updates {
-		cur[k] = v
-	}
-	if err := writeEnvFile(envPath, cur); err != nil {
-		fmt.Fprintf(stderr, "llgo env -w: write %s: %v\n", envPath, err)
+	if err := updateEnvFile(envPath, updates, nil); err != nil {
+		fmt.Fprintf(stderr, "llgo env -w: update %s: %v\n", envPath, err)
 		return 1
 	}
 	return 0
@@ -517,26 +614,34 @@ func runEnvUnset(args []string, envPath string, disabled bool, stderr io.Writer)
 		}
 	}
 
-	cur, err := readEnvFile(envPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo env -u: read %s: %v\n", envPath, err)
-		return 1
-	}
-	changed := false
-	for _, key := range args {
-		if _, ok := cur[key]; ok {
-			delete(cur, key)
-			changed = true
-		}
-	}
-	if !changed {
-		return 0
-	}
-	if err := writeEnvFile(envPath, cur); err != nil {
-		fmt.Fprintf(stderr, "llgo env -u: write %s: %v\n", envPath, err)
+	if err := updateEnvFile(envPath, nil, args); err != nil {
+		fmt.Fprintf(stderr, "llgo env -u: update %s: %v\n", envPath, err)
 		return 1
 	}
 	return 0
+}
+
+func envMutateConflict(fl envFlags) string {
+	op := ""
+	switch {
+	case fl.write && fl.unset:
+		return "cannot use -w with -u"
+	case fl.write:
+		op = "-w"
+	case fl.unset:
+		op = "-u"
+	default:
+		return ""
+	}
+	switch {
+	case fl.jsonOut:
+		return "cannot use " + op + " with -json"
+	case fl.changed:
+		return "cannot use " + op + " with -changed"
+	case strings.TrimSpace(fl.target) != "":
+		return "cannot use " + op + " with -target"
+	}
+	return ""
 }
 
 func runEnv(args []string, stdout, stderr io.Writer) int {
@@ -548,34 +653,9 @@ func runEnv(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if fl.write {
-		switch {
-		case fl.unset:
-			fmt.Fprintln(stderr, "llgo env: cannot use -w with -u")
-			return 2
-		case fl.jsonOut:
-			fmt.Fprintln(stderr, "llgo env: cannot use -w with -json")
-			return 2
-		case fl.changed:
-			fmt.Fprintln(stderr, "llgo env: cannot use -w with -changed")
-			return 2
-		case strings.TrimSpace(fl.target) != "":
-			fmt.Fprintln(stderr, "llgo env: cannot use -w with -target")
-			return 2
-		}
-	}
-	if fl.unset {
-		switch {
-		case fl.jsonOut:
-			fmt.Fprintln(stderr, "llgo env: cannot use -u with -json")
-			return 2
-		case fl.changed:
-			fmt.Fprintln(stderr, "llgo env: cannot use -u with -changed")
-			return 2
-		case strings.TrimSpace(fl.target) != "":
-			fmt.Fprintln(stderr, "llgo env: cannot use -u with -target")
-			return 2
-		}
+	if msg := envMutateConflict(fl); msg != "" {
+		fmt.Fprintln(stderr, "llgo env: "+msg)
+		return 2
 	}
 
 	envPath, disabled := resolveLLGOEnvPath()

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -159,6 +160,32 @@ func TestEnvTargetResolution(t *testing.T) {
 	code, _, errOut = runEnvTest(t, "-target=does-not-exist-target-xyz")
 	if code == 0 || !strings.Contains(errOut, "llgo env:") {
 		t.Fatalf("expected error for unknown target, code=%d stderr=%q", code, errOut)
+	}
+
+	// -target and LLGO_TARGET apply LLGO_GC / LLGO_SCHEDULER / LLGO_CRT overrides identically.
+	if code, _, errOut = runEnvTest(t, "-w", "LLGO_GC=tiny", "LLGO_SCHEDULER=none", "LLGO_CRT=system"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w overrides exited %d stderr=%q", code, errOut)
+	}
+	code, outFlag, errOut := runEnvTest(t, "-json", "-target=wasi", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT")
+	if code != 0 || errOut != "" {
+		t.Fatalf("llgo env -target=wasi with overrides exited %d stderr=%q", code, errOut)
+	}
+	if code, _, errOut = runEnvTest(t, "-w", "LLGO_TARGET=wasi"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w LLGO_TARGET=wasi exited %d stderr=%q", code, errOut)
+	}
+	code, outEnv, errOut := runEnvTest(t, "-json", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT")
+	if code != 0 || errOut != "" {
+		t.Fatalf("llgo env with LLGO_TARGET=wasi exited %d stderr=%q", code, errOut)
+	}
+	if outFlag != outEnv {
+		t.Fatalf("-target=wasi and LLGO_TARGET=wasi diverged:\n-target:\n%s\nLLGO_TARGET:\n%s", outFlag, outEnv)
+	}
+	var over map[string]string
+	if err := json.Unmarshal([]byte(outFlag), &over); err != nil {
+		t.Fatalf("unmarshal override json: %v", err)
+	}
+	if over["LLGO_GC"] != "tiny" || over["LLGO_SCHEDULER"] != "none" || over["LLGO_CRT"] != "system" {
+		t.Fatalf("expected overrides applied with -target=wasi, got %v", over)
 	}
 }
 
@@ -357,6 +384,126 @@ func TestEnvPersistedOverridesApplyToBuildAndClean(t *testing.T) {
 	}
 	if _, err := newDriverForCLI(filepath.Join(t.TempDir(), "c")); err == nil {
 		t.Fatalf("expected newDriverForCLI to validate persisted GOROOT and fail on nonexistent path")
+	}
+	if code, _, errOut := runEnvTest(t, "-u", "GOROOT", "LLGO_ROOT", "LLGO_TARGET", "LLGO_GC", "LLGO_SCHEDULER", "LLGO_CRT", "LLGO_CACHE"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -u cleanup exited %d stderr=%q", code, errOut)
+	}
+
+	// End-to-end CLI `llgo ir` reflects persisted GOOS/GOARCH and restores on -u.
+	modDir := t.TempDir()
+	irCache := filepath.Join(t.TempDir(), "ir-cache")
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/envir\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte("package main\n\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(modDir)
+	if code, _, errOut := runEnvTest(t, "-w", "GOOS=linux", "GOARCH=amd64"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w linux/amd64 exited %d stderr=%q", code, errOut)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"ir", "-cache-dir=" + irCache, "."}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("llgo ir with persisted GOOS/GOARCH exited %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `target triple = "x86_64-unknown-linux-gnu"`) {
+		t.Fatalf("expected linux/amd64 target triple in llgo ir output:\n%s", out.String()[:min(len(out.String()), 400)])
+	}
+	if code, _, errOut := runEnvTest(t, "-u", "GOOS", "GOARCH"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -u GOOS GOARCH exited %d stderr=%q", code, errOut)
+	}
+	cfgRestored, err := fl.toBuildConfig(modDir)
+	if err != nil {
+		t.Fatalf("toBuildConfig after -u: %v", err)
+	}
+	if cfgRestored.Target.GOOS != runtime.GOOS || cfgRestored.Target.GOARCH != runtime.GOARCH {
+		t.Fatalf("target after -u = %s/%s, want %s/%s", cfgRestored.Target.GOOS, cfgRestored.Target.GOARCH, runtime.GOOS, runtime.GOARCH)
+	}
+}
+
+func TestEnvFilePreservesCommentsModeAndConcurrentWrites(t *testing.T) {
+	envFile := isolateEnvTest(t)
+	initial := "# user header comment\n\nGOOS=linux\n# trailing comment\n"
+	if err := os.WriteFile(envFile, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, _, errOut := runEnvTest(t, "-w", "GOARCH=amd64"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -w GOARCH exited %d stderr=%q", code, errOut)
+	}
+	raw, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{"# user header comment", "# trailing comment", "GOOS=linux", "GOARCH=amd64"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("env file missing %q after -w:\n%s", want, text)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("env file perm = %04o, want 0600", got)
+		}
+	}
+
+	if code, _, errOut := runEnvTest(t, "-u", "GOOS"); code != 0 || errOut != "" {
+		t.Fatalf("llgo env -u GOOS exited %d stderr=%q", code, errOut)
+	}
+	raw, err = os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "GOOS=") || !strings.Contains(string(raw), "# user header comment") {
+		t.Fatalf("unexpected env file after -u:\n%s", string(raw))
+	}
+
+	// Concurrent writes to different keys must not lose either update.
+	var wg sync.WaitGroup
+	errs := make(chan string, 2)
+	for _, kv := range []string{"LLGO_GC=tiny", "LLGO_SCHEDULER=none"} {
+		wg.Add(1)
+		go func(arg string) {
+			defer wg.Done()
+			var out, errBuf bytes.Buffer
+			if code := runCLI([]string{"env", "-w", arg}, nil, &out, &errBuf); code != 0 {
+				errs <- errBuf.String()
+			}
+		}(kv)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("concurrent -w failed: %s", msg)
+	}
+	raw, err = os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "LLGO_GC=tiny") || !strings.Contains(string(raw), "LLGO_SCHEDULER=none") {
+		t.Fatalf("concurrent -w lost an update:\n%s", string(raw))
+	}
+}
+
+func TestEnvDefaultGOROOTChangedWithoutGoOnPATH(t *testing.T) {
+	isolateEnvTest(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GOROOT", "/custom/explicit/goroot")
+	code, out, errOut := runEnvTest(t, "-changed", "-json", "GOROOT")
+	if code != 0 || errOut != "" {
+		t.Fatalf("llgo env -changed -json GOROOT exited %d stderr=%q", code, errOut)
+	}
+	var got map[string]string
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if got["GOROOT"] != "/custom/explicit/goroot" {
+		t.Fatalf("expected GOROOT override in -changed when go not on PATH, got %v", got)
 	}
 }
 

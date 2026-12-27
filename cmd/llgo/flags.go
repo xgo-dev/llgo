@@ -256,8 +256,7 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	goos := pickEnvValue("GOOS", fileEnv, "")
 	goarch := pickEnvValue("GOARCH", fileEnv, "")
 	llgoRoot := resolveEffectiveLLGORoot(fileEnv)
-	explicitTarget := strings.TrimSpace(f.targetName)
-	targetName := explicitTarget
+	targetName := strings.TrimSpace(f.targetName)
 	if targetName == "" {
 		targetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
 	}
@@ -287,7 +286,7 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 		spec.WasmProfile = s
 	}
 	gcProfile := strings.TrimSpace(f.gcProfile)
-	if gcProfile == "" && explicitTarget == "" {
+	if gcProfile == "" {
 		gcProfile = pickEnvValue("LLGO_GC", fileEnv, "")
 	}
 	if gcProfile != "" {
@@ -297,19 +296,17 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 	if coroMode == "" {
 		coroMode = strings.TrimSpace(f.scheduler)
 	}
-	if coroMode == "" && explicitTarget == "" {
+	if coroMode == "" {
 		coroMode = pickEnvValue("LLGO_SCHEDULER", fileEnv, "")
 	}
 	if coroMode != "" {
 		spec.Scheduler = coroMode
 	}
 	crtMode := build.CRTAuto
-	if explicitTarget == "" {
-		if rawCRT := pickEnvValue("LLGO_CRT", fileEnv, ""); rawCRT != "" {
-			crtMode, err = build.ParseCRTMode(rawCRT)
-			if err != nil {
-				return build.Config{}, fmt.Errorf("invalid LLGO_CRT %q: %w", rawCRT, err)
-			}
+	if rawCRT := pickEnvValue("LLGO_CRT", fileEnv, ""); rawCRT != "" {
+		crtMode, err = build.ParseCRTMode(rawCRT)
+		if err != nil {
+			return build.Config{}, fmt.Errorf("invalid LLGO_CRT %q: %w", rawCRT, err)
 		}
 	}
 	spec.Finalize()
