@@ -114,8 +114,13 @@ func main() {
 	}()
 
 	deadline := time.Now().Add(180 * time.Second)
+	tick := 0
 	for time.Now().Before(deadline) {
+		tick++
 		ev, err := sub.Next(2000)
+		if tick%5 == 0 {
+			println("AP tick=", tick, "stations=", len(mustStations()))
+		}
 		if err == nil {
 			switch ev.Kind {
 			case wifi.EvAPStaConnected:
@@ -137,6 +142,14 @@ func main() {
 		}
 	}
 	println("=== AP DONE ===")
+}
+
+func mustStations() []wifi.Station {
+	stas, err := wifi.APStations()
+	if err != nil {
+		return nil
+	}
+	return stas
 }
 
 func fmtMAC(m [6]uint8) string {
