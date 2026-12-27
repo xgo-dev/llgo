@@ -162,8 +162,9 @@ with open(ci_path, "r", encoding="utf-8") as fh:
     ci_data = yaml.safe_load(fh)
 on_cfg = ci_data.get("on", ci_data.get(True, {}))
 pr_types = set((on_cfg.get("pull_request") or {}).get("types") or [])
-want_pr_types = {"opened", "synchronize", "reopened", "ready_for_review"}
-assert want_pr_types.issubset(pr_types), f"pull_request.types={sorted(pr_types)} missing {sorted(want_pr_types - pr_types)}"
+want_pr_types = {"opened", "synchronize", "reopened"}
+assert pr_types == want_pr_types, f"pull_request.types={sorted(pr_types)} want={sorted(want_pr_types)}"
+assert "ready_for_review" not in pr_types, "pull_request.types must not re-trigger CI on ready_for_review"
 print(f"PASS [ci.yml pull_request.types]: {sorted(pr_types)}")
 
 jobs = ci_data.get("jobs", {})

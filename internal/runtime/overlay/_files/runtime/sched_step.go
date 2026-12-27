@@ -4,10 +4,109 @@ package runtime
 
 import "unsafe"
 
+// Cooperative goroutine stepping engine, low-level //go:nosplit function/resume
+// trampolines, and park commit protocol shared by M0 and worker Ms.
+
+// --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
+
+//go:nosplit
+func rtResumeCodePtr(fn func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32) uintptr {
+	mp := rtCurrentM()
+	mp.scratchResumeFn = fn
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchResumeFn))
+	mp.scratchResumeFn = nil
+	if fv == nil {
+		return 0
+	}
+	return *(*uintptr)(fv)
+}
+
+//go:nosplit
+func rtCallRawFn0(fnAddr unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchFV = uintptr(fnAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f()
+}
+
+//go:nosplit
+func rtCallRawFn1(fnAddr, arg unsafe.Pointer) {
+	if fnAddr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchFV = uintptr(fnAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	f := *(*func(unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f(arg)
+}
+
+//go:nosplit
+func rtCallFuncVal0(fvPtr unsafe.Pointer) {
+	if fvPtr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	mp.scratchPtr = fvPtr
+	f := *(*func())(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	f()
+}
+
+//go:noinline
+//go:nosplit
+func rtResolveResumeFV(resumePC uintptr, tls unsafe.Pointer) unsafe.Pointer {
+	var mp *mState
+	if tls != nil {
+		mp = (*tlsState)(tls).m
+	}
+	if mp == nil {
+		mp = rtCurrentM()
+	}
+	mp.scratchFV = resumePC
+	return unsafe.Pointer(&mp.scratchFV)
+}
+
+//go:nosplit
+func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
+	if resumePC == 0 {
+		return coroDone
+	}
+	var fvp unsafe.Pointer
+	if frame != nil && (*coroFrameHeader)(frame).resume == resumePC {
+		fvp = unsafe.Pointer(&(*coroFrameHeader)(frame).resume)
+	} else {
+		fvp = rtResolveResumeFV(resumePC, tls)
+	}
+	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
+	return f(tls, frame, retOut)
+}
+
+//go:nosplit
+func rtCallCoroFn(fn func(*coro), c *coro) {
+	if fn != nil {
+		fn(c)
+	}
+}
+
+//go:nosplit
+func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	return coroDone
+}
+
+// --- Cooperative Goroutine Step Engine & Park Commit ---
+
 // rtStepGRunInitial runs gp's entry function inside a DWARF EH catch boundary
 // so runtime.Goexit() unwinds all defers in gp and terminates only gp cleanly.
-// Marked //go:nosplit so Stage 5 does not coroutine-split the trampoline and
-// Stage 6 does not push an extra GC shadow frame onto gp.gcFrame.
+// Marked //go:nosplit so coroutine lowering does not split the trampoline and
+// shadow-stack lowering does not push an extra GC shadow frame onto gp.gcFrame.
 //
 //go:noinline
 //go:nosplit
@@ -196,7 +295,7 @@ func rtStepG(gp *g) {
 			gp.gcFrame = nil
 			rtFinishG(gp)
 		} else if susp != nil {
-			// Proposal 03 section 2.2: anchor on g.rootFrame FIRST, clear tls.suspFrame SECOND.
+			// Anchor on g.rootFrame FIRST, clear tls.suspFrame SECOND.
 			gp.rootFrame = susp
 			if cframeHasHeader() {
 				cframeSetParent(susp, nil)
@@ -223,7 +322,7 @@ func rtStepG(gp *g) {
 			t.suspFrame = nil
 
 			if gp.goexitForceKill {
-				// Proposal 03 section 3.1: unlink root/active FIRST, free SECOND.
+				// Unlink root/active FIRST, free SECOND.
 				root := gp.rootFrame
 				gp.rootFrame = nil
 				gp.activeFrame = nil
@@ -350,45 +449,6 @@ func rtStepG(gp *g) {
 	gcSTWCheck()
 }
 
-//go:nosplit
-func rtFindRunnableFast(mp *mState) *g {
-	pp := (*pState)(mp.p)
-	if pp != nil {
-		if rtMultiM != 0 {
-			pp.schedTick++
-			if (pp.schedTick % 61) == 0 {
-				if gp := globRunqPop(pp, 1); gp != nil {
-					return gp
-				}
-			}
-		}
-		if gp := pRunqGet(pp); gp != nil {
-			return gp
-		}
-	}
-	return globRunqPop(pp, rtLocalQSize/2)
-}
-
-//go:nosplit
-func rtFindRunnableLocal(mp *mState) *g {
-	if gp := rtFindRunnableFast(mp); gp != nil {
-		return gp
-	}
-	if rtMultiM != 0 {
-		return rtStealWork(mp, false)
-	}
-	return nil
-}
-
-//go:nosplit
-func rtScheduleStep(allowBlock bool) bool {
-	mp := rtCurrentM()
-	disp := rtPreemptEnsureDispatch(mp)
-	res := rtScheduleStepWait(allowBlock, nil, false)
-	rtPreemptLeaveDispatch(mp, disp)
-	return res
-}
-
 // rtStepOrDeferMain runs gp on mp, or defers gp to a worker M when gp is a
 // child goroutine migrating off gMainM for LockOSThread.
 //
@@ -404,240 +464,64 @@ func rtStepOrDeferMain(mp *mState, gp *g) bool {
 	return true
 }
 
+// rtStepSingleMSlow handles timer/netpoll polling, stealing fallback, and
+// single-M blocking wait when rtFindRunnableFast found no immediate runnable G.
+//
+//go:noinline
 //go:nosplit
-func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
-	gcSTWCheck()
-	mp := rtCurrentM()
-	if rtMultiM != 0 {
-		// When mainG waits on gMainM's OS stack (not the top-level mainLoop),
-		// skip child steps so a blocking C call cannot pin mainG underneath.
-		skipMainStep := mp.isMain && done != nil && !mainLoop
-		if !skipMainStep {
-			pp := (*pState)(mp.p)
-			if pp != nil && pp.id >= rtNumProcs() {
-				rtReleasePIdle(mp)
-				pp = nil
-			}
-			if pp != nil && (done == nil || rtAtomicLoad32(done) == 0) && rtTryYieldPForWaiter(mp) {
-				pp = nil
-			}
-			if pp == nil {
-				if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
-					rtAttachP(mp, got)
-					pp = got
-				}
-			}
-			if done != nil && rtAtomicLoad32(done) != 0 {
-				rtEnsurePForGo(mp)
-				return true
-			}
-			if pp != nil {
-				if gp := rtFindRunnableFast(mp); gp != nil {
-					mp.schedPollTicks++
-					if (mp.schedPollTicks & 63) == 0 {
-						if rtTimerCount() > 0 {
-							rtTimersPoll(osNanotime())
-						}
-						if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-							netpollPoll(0)
-						}
-					}
-					if rtStepOrDeferMain(mp, gp) {
-						return true
-					}
-					pp = nil
-				}
-				if pp != nil && rtTimerCount() > 0 {
-					rtTimersPoll(osNanotime())
-				}
-				if pp != nil && rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-					netpollPoll(0)
-				}
-				if done != nil && rtAtomicLoad32(done) != 0 {
-					rtEnsurePForGo(mp)
-					return true
-				}
-				if pp != nil {
-					if gp := rtFindRunnableLocal(mp); gp != nil {
-						if rtStepOrDeferMain(mp, gp) {
-							return true
-						}
-						pp = nil
-					}
-				}
-				if !allowBlock {
-					rtEnsurePForGo(mp)
-					return false
-				}
-				if pp != nil && done != nil {
-					var seenP int32 = -1
-					var seenG unsafe.Pointer
-					var seenGen uint32
-					for spin := 0; spin < 32; spin++ {
-						if rtAtomicLoadRelaxed32(done) != 0 {
-							return true
-						}
-						if rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || pp.id >= rtNumProcs() {
-							break
-						}
-						if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
-							gcSTWCheck()
-						}
-						if gp := pRunqGet(pp); gp != nil {
-							if rtStepOrDeferMain(mp, gp) {
-								return true
-							}
-							pp = nil
-							break
-						}
-						if spin == 15 || spin == 31 {
-							if gp := rtStealWorkHysteresis(mp, spin == 31, &seenP, &seenG, &seenGen); gp != nil {
-								if rtStepOrDeferMain(mp, gp) {
-									return true
-								}
-								pp = nil
-								break
-							}
-						}
-						if rtTotalParkedWorkers() >= rtAtomicLoadRelaxed32(&rtActiveWorkers) &&
-							rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
-							break
-						}
-						rtProcPause()
-					}
-					if rtAtomicLoad32(done) != 0 {
-						rtEnsurePForGo(mp)
-						return true
-					}
-				}
-			} else if !allowBlock {
-				rtEnsurePForGo(mp)
-				return false
-			}
-		}
-
-		// Release P before netpoll or parking on gMainM.parkFutex so workers
-		// can freely execute runnable goroutines on all GOMAXPROCS Ps.
-		if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
-			rtReleasePCommon(mp, pp, skipMainStep, skipMainStep)
-		}
-		rtAtomicFence()
-		if done != nil && rtAtomicLoad32(done) != 0 {
-			rtEnsurePForGo(mp)
-			return true
-		}
-
-		hasPollers := rtPollWaiterCount() > 0
-		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, 2) {
+func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
+	if rtTimerCount() > 0 {
+		rtTimersPoll(osNanotime())
+	}
+	if rtPollWaiterCount() > 0 {
+		netpollPoll(0)
+	}
+	if done != nil && rtAtomicLoadSeq32(done) != 0 {
+		return true
+	}
+	if gp := rtFindRunnableLocal(mp); gp != nil {
+		rtStepG(gp)
+		return true
+	}
+	if !allowBlock {
+		return false
+	}
+	nextDeadline := rtNextTimerDeadlineNs()
+	hasPollers := rtPollWaiterCount() > 0
+	if nextDeadline == 0 && !hasPollers {
+		return false
+	}
+	delayNs := rtDelayUntil(nextDeadline)
+	if hasPollers {
+		if rtAtomicCas32(&rtNetpollOwner, 0, 2) {
 			rtAtomicFence()
-			delayNs := rtDelayUntil(rtNextTimerDeadlineNs())
+			delayNs = rtDelayUntil(rtNextTimerDeadlineNs())
 			if delayNs == 0 {
 				delayNs = rtNetpollZeroOwned
 			}
-			if (done == nil || rtAtomicLoad32(done) == 0) &&
+			if (done == nil || rtAtomicLoadSeq32(done) == 0) &&
+				rtPollWaiterCount() > 0 &&
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
 				netpollPoll(delayNs)
 			}
-			rtNetpollReleaseOwner(true)
-			gcSTWCheck()
-			if rtTimerCount() > 0 {
-				if mp.p == nil {
-					if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-						rtAttachP(mp, gotP)
-					}
-				}
-				if mp.p != nil {
-					rtTimersPoll(osNanotime())
-				}
-			}
-			if done != nil && rtAtomicLoad32(done) != 0 {
-				rtEnsurePForGo(mp)
-			}
-			return true
+			rtNetpollReleaseOwner(rtMultiM != 0)
+		} else {
+			osYield()
 		}
-
-		if !skipMainStep && rtHasIdleP() && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0 &&
-			(rtAtomicLoad32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
-				(rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-				rtAttachP(mp, gotP)
-				return true
-			}
-		}
-		if skipMainStep && rtHasIdleP() &&
-			(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
-			rtWakeP()
-		}
-
-		nextDeadline := rtNextTimerDeadlineNs()
-		if !rtHasActiveNonMainWork() && nextDeadline == 0 && !hasPollers {
-			rtAtomicFence()
-			if done != nil && rtAtomicLoad32(done) != 0 {
-				rtEnsurePForGo(mp)
-				return true
-			}
-			if rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() &&
-				!rtHasActiveNonMainWork() &&
-				rtTimerCount() == 0 && rtPollWaiterCount() == 0 {
-				return false
-			}
-		}
-
-		seq := rtAtomicLoad32(&gMainM.parkFutex)
-		rtAtomicStoreSeq32(&rtMainParked, 1)
-		mp.activePanic = ehActivePanicPtr()
-		savedInStep := rtPreemptPauseDispatch(mp)
-		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-		rtAtomicFence()
-		nextDeadline = rtNextTimerDeadlineNs()
-		waitNs := rtDelayUntil(nextDeadline)
-		needWork := rtAtomicLoadRelaxed32(&rtNeedWorkerMs) != 0
-		if (skipMainStep || needWork) &&
-			(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()) {
-			rtWakeP()
-		}
-		stillActive := rtHasActiveNonMainWork() || needWork ||
-			nextDeadline > 0 || rtPollWaiterCount() > 0
-		watchdog := false
-		canSleep := waitNs != 0 && stillActive && (done == nil || rtAtomicLoad32(done) == 0) &&
-			(skipMainStep || needWork || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty())) &&
-			rtAtomicLoadSeq32(&gcSTWRequested) == 0
-		if canSleep && !skipMainStep && rtHasIdleP() && rtAnyPDirectHandoff() {
-			if rtAtomicCas32(&rtWatchdogArmed, 0, 1) {
-				watchdog = true
-				if waitNs < 0 || waitNs > rtWatchdogTimeoutNs {
-					waitNs = rtWatchdogTimeoutNs
-				}
-			} else if rtAtomicLoadSeq32(&rtWatchdogArmed) == 0 {
-				canSleep = false
-			}
-		}
-		if canSleep {
-			osFutexWait(&gMainM.parkFutex, seq, waitNs)
-		}
-		rtAtomicStoreSeq32(&rtMainParked, 0)
-		if watchdog {
-			rtAtomicStoreSeq32(&rtWatchdogArmed, 0)
-			rtAtomicFence()
-		}
-		rtExitIdleM(mp)
-		rtPreemptResumeDispatch(mp, savedInStep)
-		mp.activePanic = nil
-		if rtTimerCount() > 0 {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-				rtAttachP(mp, gotP)
-				rtTimersPoll(osNanotime())
-			} else if waitNs == 0 {
-				osYield()
-			}
-		}
-		if done != nil && rtAtomicLoad32(done) != 0 {
-			rtEnsurePForGo(mp)
-		}
-		return true
+	} else if delayNs > 0 {
+		osSleepNs(delayNs)
 	}
+	rtTimersPoll(osNanotime())
+	return !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
+		rtAtomicLoadRelaxed32(&rtMultiM) != 0 || (done != nil && rtAtomicLoadSeq32(done) != 0)
+}
 
-	if done != nil && rtAtomicLoad32(done) != 0 {
+// rtStepSingleM runs one cooperative step on the single-M (rtMultiM == 0) path.
+//
+//go:nosplit
+func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
+	gcSTWCheck()
+	if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
 		return true
 	}
 	if gp := rtFindRunnableFast(mp); gp != nil {
@@ -653,87 +537,61 @@ func rtScheduleStepWait(allowBlock bool, done *uint32, mainLoop bool) bool {
 		rtStepG(gp)
 		return true
 	}
-	if rtTimerCount() > 0 {
-		rtTimersPoll(osNanotime())
-	}
-	if rtPollWaiterCount() > 0 {
-		netpollPoll(0)
-	}
-	if done != nil && rtAtomicLoad32(done) != 0 {
-		return true
-	}
-	if gp := rtFindRunnableLocal(mp); gp != nil {
-		rtStepG(gp)
-		return true
-	}
-	if !allowBlock {
-		return false
-	}
-
-	nextDeadline := rtNextTimerDeadlineNs()
-	hasPollers := rtPollWaiterCount() > 0
-	if nextDeadline == 0 && !hasPollers {
-		return false
-	}
-	delayNs := rtDelayUntil(nextDeadline)
-	if hasPollers {
-		if rtAtomicCas32(&rtNetpollOwner, 0, 2) {
-			rtAtomicFence()
-			delayNs = rtDelayUntil(rtNextTimerDeadlineNs())
-			if delayNs == 0 {
-				delayNs = rtNetpollZeroOwned
-			}
-			if (done == nil || rtAtomicLoad32(done) == 0) &&
-				rtPollWaiterCount() > 0 &&
-				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
-				netpollPoll(delayNs)
-			}
-			rtNetpollReleaseOwner(rtMultiM != 0)
-		} else {
-			osYield()
-		}
-	} else if delayNs > 0 {
-		osSleepNs(delayNs)
-	}
-	rtTimersPoll(osNanotime())
-	return !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0
+	return rtStepSingleMSlow(mp, allowBlock, done)
 }
 
-// rtMainWaitFlag drives the scheduler on M0 while waiting for *done != 0,
-// anchoring done on mp.mainWaitRoot across STW GC. When pinned via
-// LockOSThread, parks synchronously on mp while releasing P.
+// rtScheduleStepOnce performs one non-blocking cooperative step on mp.
 //
 //go:nosplit
-func rtMainWaitFlag(done *uint32) {
+func rtScheduleStepOnce(mp *mState) bool {
+	gcSTWCheck()
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return rtStepSingleM(mp, false, nil)
+	}
+	pp := (*pState)(mp.p)
+	if pp != nil && pp.id >= rtNumProcs() {
+		rtReleasePIdle(mp)
+		pp = nil
+	}
+	if pp != nil && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
+		pp = nil
+	}
+	if pp == nil {
+		if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
+			rtAttachP(mp, got)
+			pp = got
+		}
+	}
+	if pp == nil {
+		rtEnsurePForGo(mp)
+		return false
+	}
+	if gp := rtFindRunnableWorker(mp, true, false); gp != nil {
+		if rtStepOrDeferMain(mp, gp) {
+			return true
+		}
+	}
+	rtEnsurePForGo(mp)
+	return false
+}
+
+//go:nosplit
+func rtScheduleStep(allowBlock bool) bool {
 	mp := rtCurrentM()
-	gp := rtCurrentG()
-	if rtMultiM != 0 && rtNeedsDirectMPark(mp, gp) {
-		rtLockedMParkWaitFlag(mp, gp, done)
-		return
-	}
-	prev := mp.mainWaitRoot
-	mp.mainWaitRoot = unsafe.Pointer(done)
 	disp := rtPreemptEnsureDispatch(mp)
-	countedMainWait := false
-	for rtAtomicLoad32(done) == 0 {
-		if !countedMainWait && rtMultiM != 0 && mp.isMain {
-			countedMainWait = true
-			rtAtomicXadd32(&rtMainWaiting, 1)
-		}
-		if !rtScheduleStepWait(true, done, false) && rtAtomicLoad32(done) == 0 {
-			if countedMainWait {
-				rtAtomicXadd32(&rtMainWaiting, -1)
-			}
-			rtPreemptLeaveDispatch(mp, disp)
-			mp.mainWaitRoot = prev
-			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-			osExit(2)
-		}
-	}
-	if countedMainWait {
-		rtAtomicXadd32(&rtMainWaiting, -1)
+	var res bool
+	if !allowBlock {
+		res = rtScheduleStepOnce(mp)
+	} else if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		res = rtStepSingleM(mp, true, nil)
+	} else if rtScheduleStepOnce(mp) {
+		res = true
+	} else {
+		rtReleasePIdle(mp)
+		osYield()
+		rtEnsurePForGo(mp)
+		res = !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 || rtHasActiveNonMainWork()
 	}
 	rtPreemptLeaveDispatch(mp, disp)
-	mp.mainWaitRoot = prev
-	rtEnsurePForGo(mp)
+	return res
 }

@@ -178,7 +178,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.coroPoolAlloc", "runtime.coroPoolFree",
 		"runtime.runqPut", "runtime.pRunqPut", "runtime.pRunqGet", "runtime.pRunqSteal",
 		"runtime.pRunqPutSlow", "runtime.goready", "runtime.rtWakeP", "runtime.rtWakeMainM",
-		"runtime.rtCommitParkedG", "runtime.netpollInit", "runtime.netpollOpen",
+		"runtime.rtWakeDirectParkedG", "runtime.rtCommitParkedG", "runtime.netpollInit", "runtime.netpollOpen",
 		"runtime.netpollClose", "runtime.rtTimerNotifySched",
 	}
 	for _, sym := range color1 {
@@ -205,7 +205,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.gcScanOneM", "runtime.gcScanOneG", "runtime.gcScanAllRoots",
 		"runtime.gcCollect", "runtime.gcCollectImpl",
 		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume",
-		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepWait",
+		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepOnce",
+		"runtime.rtStepSingleM", "runtime.rtStepSingleMSlow", "runtime.rtStepOrDeferMain",
 		"runtime.rtWorkerLoop", "runtime.rtExitIdleM", "runtime.rtMainWaitFlag",
 		"runtime.rtRunMain", "runtime.rtFinishMainG",
 		"runtime.rtTimersPoll", "runtime.netpollPoll",
@@ -327,7 +328,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"(*rtMutex).lock", "(*rtMutex).lockSlow", "(*rtMutex).unlock",
 		"coroAllocFrame", "coroFreeFrame", "coroPoolAlloc", "coroPoolFree",
 		"runqPut", "pRunqPut", "pRunqGet", "pRunqSteal", "pRunqPutSlow",
-		"goready", "rtWakeP", "rtWakeMainM", "rtCommitParkedG",
+		"goready", "rtWakeP", "rtWakeMainM", "rtWakeDirectParkedG", "rtCommitParkedG",
 		"netpollInit", "netpollOpen", "netpollClose", "rtTimerNotifySched",
 	}
 	for _, name := range color1Names {
@@ -373,7 +374,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"gcStopTheWorld": true, "gcStartTheWorld": true, "gcSTWPark": true,
 		"rtInitMainThread": true, "rtAttachForeignM": true, "rtSpawnWorkerM": true,
 		"rtAllocWorkerM": true, "rtWorkerEntry": true, "rtWorkerLoop": true,
-		"rtExitIdleM": true, "rtScheduleStepWait": true, "rtFinishMainG": true, "netpollPoll": true,
+		"rtExitIdleM": true, "rtFinishMainG": true, "netpollPoll": true,
 		"entersyscall": true, "entersyscallblock": true,
 		"exitsyscall": true, "exitsyscallSlow": true,
 		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,

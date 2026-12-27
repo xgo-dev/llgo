@@ -411,7 +411,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 		{sym: "runtime.rtExitIdleM"},
 		{sym: "runtime.rtTimersPoll"},
 		{sym: "runtime.rtWakeMainM"},
-		{sym: "runtime.rtScheduleStepWait"},
+		{sym: "runtime.rtWakeDirectParkedG"},
 		{sym: "runtime.rtWorkerLoop", watchCall: map[string]bool{"runtime.rtNotifyMainIfAllIdle": true}},
 		{sym: "runtime.rtTimerNotifySched", seedEntry: "caller:rtTimerLock.unlock"},
 	}
