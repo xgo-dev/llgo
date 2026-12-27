@@ -16,11 +16,14 @@ on:
         type: choice
         options:
           - all
-          - compat
-          - arm64
+          - std
+          - goroot
           - windows
+          - extras
+          - arm64
           - embedded-wasm
           - self-host
+          - macos
 
 permissions:
   contents: read
@@ -56,12 +59,16 @@ jobs:
           fi
           echo "suite=${INPUT_SUITE:-all}" >> "$GITHUB_OUTPUT"
 
-  compat-std-goroot:
-    name: Full compatibility (std, go, goroot, demos)
+  compat-std:
+    name: Compatibility std + go (Linux shard ${{ matrix.shard }}/4)
     needs: prepare
-    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'compat'
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'std'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
 
@@ -75,10 +82,79 @@ jobs:
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-llgo-cache
         with:
-          scope: full-compat
+          scope: compat-std-${{ matrix.shard }}
           clang-version: ${{ steps.clang.outputs.clang-version }}
 
-      - name: Build llgo and run deep compatibility suite
+      - name: Build llgo and run sharded std + go compatibility suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          EXTRA_ARGS=()
+          if [[ "$SHARD" == "3" ]]; then
+            EXTRA_ARGS+=(--with-demos)
+          fi
+          if [[ "$SHARD" == "4" ]]; then
+            EXTRA_ARGS+=(--with-multicore)
+          fi
+          bash ./chore/ci_compat_std.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --shard "$SHARD" \
+            --shards 4 \
+            "${EXTRA_ARGS[@]}"
+
+  compat-goroot:
+    name: Compatibility GOROOT/test (Linux ${{ matrix.label }})
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: compile-errorcheck-nonrun
+            profile: compile-errorcheck-nonrun
+            shard: 1
+            shards: 1
+          - label: run-1-of-3
+            profile: run-shard
+            shard: 1
+            shards: 3
+          - label: run-2-of-3
+            profile: run-shard
+            shard: 2
+            shards: 3
+          - label: run-3-of-3
+            profile: run-shard
+            shard: 3
+            shards: 3
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-goroot-${{ matrix.label }}
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run GOROOT/test shard
         shell: bash
         env:
           GOMEMLIMIT: 2GiB
@@ -89,7 +165,192 @@ jobs:
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
-          bash ./chore/ci_full_compat.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE"
+          bash ./chore/ci_compat_goroot.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --profile "${{ matrix.profile }}" \
+            --shard "${{ matrix.shard }}" \
+            --shards "${{ matrix.shards }}"
+
+  compat-extras:
+    name: Compatibility extras (cmd, cgo, e2e, installer, wasm, demos)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'extras'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-extras
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Install shells for installer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh fish
+
+      - name: Build llgo and run active extra compatibility suites
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_compat_extras.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix
+
+  windows-std:
+    name: Compatibility std + go + windows (Windows shard ${{ matrix.shard }}/3)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Verify Windows LLVM 23 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
+            $cmd = Get-Command $tool -ErrorAction Stop
+            Write-Host "${tool}: $($cmd.Source)"
+            & $cmd.Source --version
+          }
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-win-std-${{ matrix.shard }}
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run Windows sharded compatibility suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          EXTRA_ARGS=()
+          if [[ "$SHARD" == "2" ]]; then
+            EXTRA_ARGS+=(--with-demos)
+          fi
+          if [[ "$SHARD" == "3" ]]; then
+            EXTRA_ARGS+=(--with-multicore)
+          fi
+          bash ./chore/ci_compat_std.sh \
+            --llgo "$TMP_DIR/llgo.exe" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode windows \
+            --shard "$SHARD" \
+            --shards 3 \
+            "${EXTRA_ARGS[@]}"
+
+  windows-goroot-e2e:
+    name: Compatibility GOROOT + e2e + extras (Windows amd64)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Verify Windows LLVM 23 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
+            $cmd = Get-Command $tool -ErrorAction Stop
+            Write-Host "${tool}: $($cmd.Source)"
+            & $cmd.Source --version
+          }
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-win-goroot-e2e
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run Windows GOROOT + e2e + extras
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          bash ./chore/ci_compat_extras.sh \
+            --llgo "$TMP_DIR/llgo.exe" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode windows
+          bash ./chore/ci_compat_goroot.sh \
+            --llgo "$TMP_DIR/llgo.exe" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode windows \
+            --profile windows-smoke
 
   linux-arm64:
     name: Native Linux arm64 packages and curated gate
@@ -154,60 +415,6 @@ jobs:
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
-
-  windows-compat:
-    name: Full compatibility (Windows amd64)
-    needs: prepare
-    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
-    runs-on: windows-2022
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: ./.github/actions/setup-go
-
-      - name: Configure Visual Studio SDK
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
-          $null = Enter-LLGoVisualStudio -GoArch amd64
-          Export-LLGoVisualStudioEnvironment
-
-      - name: Set up Clang and LLD
-        id: clang
-        uses: ./.github/actions/setup-clang
-
-      - name: Verify Windows LLVM 23 tools
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($tool in @("clang", "lld-link", "llvm-ar")) {
-            $cmd = Get-Command $tool -ErrorAction Stop
-            Write-Host "${tool}: $($cmd.Source)"
-            & $cmd.Source --version
-          }
-
-      - name: Set up LLGo cache
-        uses: ./.github/actions/setup-llgo-cache
-        with:
-          scope: full-windows
-          clang-version: ${{ steps.clang.outputs.clang-version }}
-
-      - name: Build llgo and run Windows deep compatibility suite
-        shell: bash
-        env:
-          GOMEMLIMIT: 2GiB
-          GOGC: "50"
-        run: |
-          set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
-          "$TMP_DIR/llgo.exe" version
-          bash ./chore/ci_full_compat.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows
 
   embedded-wasm:
     name: Embedded bare-metal (QEMU) and Wasm matrix
@@ -310,8 +517,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
-      - name: WASI-P1 build and Wasmtime smoke (non-blocking readiness tracker)
-        continue-on-error: true
+      - name: WASI-P1 build and Wasmtime smoke
         shell: bash
         env:
           GOMEMLIMIT: 2GiB
@@ -342,12 +548,11 @@ jobs:
           )
 
   self-host:
-    name: Self-host readiness (bootstrap -> self-hosted llgo)
+    name: Self-host bootstrap and smoke
     needs: prepare
     if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'self-host'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
     timeout-minutes: 30
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -405,3 +610,52 @@ jobs:
             OUT="$(timeout --kill-after=30s 10m "$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-selfhost-ok" ]]
           )
+
+  macos-compat:
+    name: Nightly compatibility (macOS arm64)
+    needs: prepare
+    # Minimal macOS runner policy: never run on dev pushes (ci.yml already runs
+    # Packages + curated gate on macOS); run only on daily schedule or manual dispatch.
+    if: (github.event_name == 'schedule' && needs.prepare.outputs.suite == 'all') || (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.suite == 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-macos-nightly
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run macOS std + go + demos + extras compatibility
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_compat_std.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --shard 1 \
+            --shards 1 \
+            --with-multicore \
+            --with-demos
+          bash ./chore/ci_compat_extras.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --skip-e2e

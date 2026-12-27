@@ -366,19 +366,16 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 					if ls.Origin == directive.LinkOriginStdcall {
 						targetSym = "stdcall." + targetSym
 					}
-					res, _ = fl.emitMemTuple(OpForeignCall, 0, fl.b.internSym(targetSym), 0, flags, resTIDs, pos, args...)
+					var varAuxInt int64
+					if declSig, isVar, ok := fl.b.ensureForeignNativeDecl(fn, ls.TargetSym, sig); ok && isVar {
+						varAuxInt = int64(fl.b.pkg.Type(declSig).NumParams() + 1)
+					}
+					res, _ = fl.emitMemTuple(OpForeignCall, varAuxInt, fl.b.internSym(targetSym), 0, flags, resTIDs, pos, args...)
 					fl.emitUintptrKeepAlives(fn, args, pos)
 					return res
 				}
-				// Cross-package call to an exported C/stdcall Go function: ensure a
-				// bodyless native declaration exists so Stage 6 lowers the call with
-				// the target C/stdcall ABI.
-				if fn.Pkg() != fl.b.rawPkg && !fl.b.pkg.Func(sym).Valid() {
-					cc, _ := directive.CallConvFromLinkOrigin(ls.Origin)
-					declSig := fl.b.types.lowerFuncSig(sig, cc, false, ls.Variadic)
-					fb := fl.b.pkg.NewFuncBuilder(sym, declSig)
-					fl.b.pkg.AddFunc(fb)
-				}
+				// Ensure a bodyless native decl exists for cross-package C/stdcall exports.
+				fl.b.ensureForeignNativeDecl(fn, sym, sig)
 			case directive.LinkOriginLLVM:
 				name := ls.TargetSym
 				if ls.LLVMIntrinsic != nil && ls.LLVMIntrinsic.FullName != "" {
@@ -400,6 +397,65 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 	res = fl.emitDirectCall(sym, resTIDs, args, pos)
 	fl.emitUintptrKeepAlives(fn, args, pos)
 	return res
+}
+
+func (b *pkgBuilder) ensureForeignNativeDecl(fn *gotypes.Func, sym string, sig *gotypes.Signature) (TypeID, bool, bool) {
+	obj := b.lookupObject(fn)
+	if obj == nil {
+		return 0, false, false
+	}
+	ls, ok := obj.LinkSpec()
+	if !ok || (ls.Origin != directive.LinkOriginC && ls.Origin != directive.LinkOriginStdcall) {
+		return 0, false, false
+	}
+	cc, ok := directive.CallConvFromLinkOrigin(ls.Origin)
+	if !ok {
+		return 0, false, false
+	}
+	isVar := !ls.IsExport && cc.SupportsNativeVariadic() && (ls.Variadic || (sig.Variadic() && hasVaListParam(sig)))
+	declSig := b.types.lowerFuncSig(sig, cc, !ls.IsExport, isVar)
+	if fn.Pkg() != b.rawPkg && sym != "" && !b.pkg.Func(sym).Valid() {
+		fb := b.pkg.NewFuncBuilder(sym, declSig)
+		if !ls.IsExport {
+			pol := b.basePkgPolicy()
+			if obj.IsNonBlocking() {
+				pol |= PolicyNonBlocking
+			}
+			if obj.IsNoEscape() {
+				pol |= PolicyNoEscape
+			}
+			if obj.IsUintptrEscapes() {
+				pol |= PolicyUintptrEscapes
+			}
+			if obj.IsWeak() {
+				pol |= PolicyWeak
+			}
+			fb.SetPolicy(pol)
+		}
+		b.pkg.AddFunc(fb)
+	}
+	return declSig, isVar, true
+}
+
+func (fl *funcLowerer) directFuncExpr(e ast.Expr) (*gotypes.Func, *ast.Ident) {
+	switch x := e.(type) {
+	case *ast.Ident:
+		fn, _ := fl.b.info.Uses[x].(*gotypes.Func)
+		return fn, x
+	case *ast.SelectorExpr:
+		if sel, hasSel := fl.b.info.Selections[x]; !hasSel {
+			fn, _ := fl.b.info.Uses[x.Sel].(*gotypes.Func)
+			return fn, x.Sel
+		} else if sel.Kind() == gotypes.MethodExpr {
+			if mfn, idx, isIface := fl.resolveSelectionMethod(sel); !isIface && len(idx) == 1 {
+				fnSig, exprSig := fl.substType(mfn.Type()).(*gotypes.Signature), fl.substType(fl.exprConcreteType(x)).(*gotypes.Signature)
+				if fnSig.Recv() != nil && exprSig.Params().Len() > 0 && fl.b.types.lower(fnSig.Recv().Type()) == fl.b.types.lower(exprSig.Params().At(0).Type()) {
+					return mfn, x.Sel
+				}
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos token.Pos) {

@@ -162,6 +162,9 @@ func TestArchSIMDNativeExecution(t *testing.T) {
 				t.Fatalf("NewDriver: %v", err)
 			}
 			binPath := filepath.Join(t.TempDir(), "archsimd_"+tc.name)
+			if runtime.GOOS == "windows" {
+				binPath += ".exe"
+			}
 			res, err := drv.Build(context.Background(), build.Config{
 				Dir:        modDir,
 				OutputPath: binPath,
