@@ -543,6 +543,23 @@ func goparkOnG(gp *g, reason uint8) {
 	rtAtomicStoreSeq32(&gp.parkState, gParkParking)
 }
 
+// rtWakeDirectParkedG wakes a goroutine parked synchronously on its owning
+// OS thread's gp.mParkFutex (LockOSThread, external C thread, stack-pinned
+// mainG, or Go->C->Go callback on a Go thread). Publishes mParkFutex BEFORE
+// rtLockedWorkerWake + rtLockedMs check to preserve full Dekker ordering even
+// on done==nil netpoll/signal/trace waits.
+//
+//go:noinline
+//go:nosplit
+func rtWakeDirectParkedG(gp *g) {
+	wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
+	rtAtomicFence()
+	rtLockedWorkerWake(gp, wakeSeq)
+	if gp.lockedCount > 0 || gp.isMain || rtAtomicLoadSeq32(&rtLockedMs) > 0 {
+		osFutexWake(&gp.mParkFutex, 1)
+	}
+}
+
 //go:nosplit
 func goready(gp *g) { goreadyMode(gp, true) }
 
@@ -558,26 +575,9 @@ func goreadyMode(gp *g, next bool) {
 		gp.needWorkerM = false
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
-	isExtG := rtIsExtG(gp)
-	if gp.lockedCount > 0 || isExtG {
+	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
 		if rtMultiM != 0 {
-			// Publish mParkFutex increment BEFORE rtLockedWorkerWake so even
-			// done==nil netpoll waits form a full Dekker pair with
-			// rtLockedWorkerTryCommit, and pass wakeSeq so a delayed wake from
-			// wait #1 ignores any newer wait generation (parkGen >= wakeSeq).
-			wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
-			rtAtomicFence()
-			rtLockedWorkerWake(gp, wakeSeq)
-			osFutexWake(&gp.mParkFutex, 1)
-			if gp.isMain && !isExtG {
-				rtWakeMainM()
-			}
-		}
-		return
-	}
-	if gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0 {
-		if rtMultiM != 0 {
-			rtWakeMainM()
+			rtWakeDirectParkedG(gp)
 		}
 		return
 	}
@@ -627,9 +627,9 @@ func goreadyMode(gp *g, next bool) {
 			}
 			continue
 		}
-		if gp.isMain && rtAtomicLoadRelaxed32(&rtMainWaiting) != 0 {
-			rtWakeMainM()
-		}
+		// Cold path (st == gParkNone): gp may be direct-parked on its OS thread
+		// (e.g. a Go->C->Go callback blocking on a Go thread).
+		rtWakeDirectParkedG(gp)
 		return
 	}
 }

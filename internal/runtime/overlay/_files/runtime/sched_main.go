@@ -25,28 +25,37 @@ func rtIsExtG(gp *g) bool {
 }
 
 // rtNeedsDirectMPark reports whether gp must park synchronously on its own
-// OS thread's gp.mParkFutex (LockOSThread-pinned goroutine or external C
-// thread root g) rather than driving the M0 scheduler loop.
+// OS thread's gp.mParkFutex (LockOSThread-pinned goroutine, external C thread,
+// non-activeLoop Go->C->Go callback, or stack-pinned mainG outside rtRunMain)
+// rather than driving the M0 scheduler loop.
 //
 //go:nosplit
 func rtNeedsDirectMPark(mp *mState, gp *g) bool {
-	return gp != nil && (gp.lockedCount > 0 || (rtIsExtG(gp) && (mp == nil || mp.id < 0)))
+	if gp == nil {
+		return false
+	}
+	if gp.lockedCount > 0 || (rtIsExtG(gp) && (mp == nil || mp.id < 0)) {
+		return true
+	}
+	if mp != nil && !mp.activeLoop {
+		return true
+	}
+	return gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0
 }
 
 // rtBlockForeverDeadlock blocks the current goroutine forever (nil channel or
-// empty select{}). Direct-parked goroutines (LockOSThread-pinned or foreign
-// C callbacks) park via rtLockedMParkWaitFlag on rtNeverDone so they release P,
-// update parked/runnable counters, and notify main for genuine deadlock checks.
+// empty select{}). Direct-parked goroutines (LockOSThread-pinned, foreign C
+// callbacks, or stack-pinned mainG under multi-M) park via rtLockedMParkWaitFlag
+// on rtNeverDone so they release P and update parked/runnable counters.
 //
 //go:nosplit
 func rtBlockForeverDeadlock() {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
-	if rtMultiM != 0 && rtNeedsDirectMPark(mp, gp) {
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtNeedsDirectMPark(mp, gp) {
 		rtLockedMParkWaitFlag(mp, gp, &rtNeverDone)
 	}
-	for rtScheduleStep(true) {
-	}
+	rtScheduleLoop()
 	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 	osExit(2)
 }
@@ -74,54 +83,84 @@ func rtFreeUnstartedWorkerM(mp *mState) {
 	gcWorkerMLock.unlock()
 }
 
-// rtOnSetGOMAXPROCS drains any idle Ps retired by a GOMAXPROCS shrink and
-// wakes workers so active Ms holding retired Ps migrate cleanly.
-//
 //go:nosplit
-func rtOnSetGOMAXPROCS(prev, n int) {
-	if rtMultiM == 0 {
+func rtSpawnWorkerM() bool {
+	entry := rtWorkerEntryPC
+	if entry == nil {
+		return false
+	}
+	mp := rtAllocWorkerM()
+	if mp == nil {
+		return false
+	}
+	if !osThreadStart(entry, unsafe.Pointer(mp)) {
+		rtFreeUnstartedWorkerM(mp)
+		return false
+	}
+	return true
+}
+
+//go:nosplit
+func rtSpawnWorkerMIfAllowed(idle int32) {
+	if idle <= 0 {
 		return
 	}
-	drained := false
-	if n < prev {
-		hi := int32(prev)
-		if hi > rtMaxP {
-			hi = rtMaxP
-		}
-		for i := int32(n); i < hi; i++ {
-			bit := uint64(1) << uint32(i)
-			for {
-				old := rtAtomicLoad64(&rtRunningPMask)
-				if (old & bit) != 0 {
-					// Active M currently owns rtAllP[i]; it will drain on next loop check.
-					break
-				}
-				if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
-					pp := &rtAllP[i]
-					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-						rtAtomicStore32(&pp.directHandoffs, 0)
-					}
-					for {
-						stranded := pRunqGet(pp)
-						if stranded == nil {
-							break
-						}
-						globRunqPush(stranded)
-						drained = true
-					}
-					rtAtomicAnd64(&rtActivePMask, ^bit)
-					rtAtomicAnd64(&rtRunningPMask, ^bit)
-					break
-				}
+	np := rtNumProcs()
+	detached := int32(rtAtomicLoadRelaxed32(&rtDetachedMs))
+	locked := int32(rtAtomicLoadRelaxed32(&rtLockedMs))
+	needWorker := int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs))
+	// gMainM is thread #1 while active, so worker Ms are bounded by
+	// (GOMAXPROCS-1) + detached + locked + needWorker.
+	maxWorkers := (np - 1) + detached + locked + needWorker
+	if maxWorkers <= 0 {
+		return
+	}
+	if maxWorkers > rtMaxM-1 {
+		maxWorkers = rtMaxM - 1
+	}
+	activeWorkers := int32(rtAtomicLoadRelaxed32(&rtActiveWorkers))
+	if activeWorkers >= maxWorkers {
+		return
+	}
+	if detached == 0 && locked == 0 && needWorker == 0 {
+		globLen := int32(rtAtomicLoadRelaxed32(&rtSched.globLen))
+		if globLen <= activeWorkers {
+			numG := rtLiveGoroutines()
+			if numG <= 1 && (globLen > 0 || rtAnyPNonEmpty() ||
+				rtTimerCount() > 0 || rtPollWaiterCount() > 0) {
+				numG = 2
+			}
+			if numG >= 1 && numG-1 < uint64(maxWorkers) {
+				maxWorkers = int32(numG - 1)
+			}
+			if maxWorkers <= 0 || activeWorkers >= maxWorkers {
+				return
 			}
 		}
 	}
-	if drained || (n > prev && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty())) {
-		rtWakeP()
+	for {
+		sp := int32(rtAtomicLoad32(&rtSpawningMs))
+		curIdle := rtIdlePCount()
+		if curIdle <= 0 || sp >= curIdle {
+			return
+		}
+		if rtAtomicCas32(&rtSpawningMs, uint32(sp), uint32(sp+1)) {
+			break
+		}
 	}
-	rtWakeAllWorkers()
-	if n == 1 {
-		rtWakeMainM()
+	for {
+		cur := int32(rtAtomicLoad32(&rtActiveWorkers))
+		if cur >= maxWorkers {
+			rtAtomicXadd32(&rtSpawningMs, -1)
+			return
+		}
+		if rtAtomicCas32(&rtActiveWorkers, uint32(cur), uint32(cur+1)) {
+			if !rtSpawnWorkerM() {
+				rtAtomicXadd32(&rtActiveWorkers, -1)
+				rtAtomicXadd32(&rtSpawningMs, -1)
+			}
+			return
+		}
 	}
 }
 
@@ -332,6 +371,21 @@ func rtHasActiveNonMainWork() bool {
 		rtAtomicLoad32(&rtRunnableExtCallbacks) != 0
 }
 
+// rtWakeMainLockedParkG wakes a direct-parked goroutine on gMainM from the
+// all-idle notification path so it can recheck for genuine deadlock, without
+// spuriously waking pinned main on unrelated timer/scheduler events.
+//
+//go:nosplit
+func rtWakeMainLockedParkG() {
+	if rtMultiM == 0 || gTLS.m == &gMainM {
+		return
+	}
+	if gp := (*g)(rtAtomicLoadPtr(&rtMainLockedParkG)); gp != nil {
+		rtAtomicXadd32(&gp.mParkFutex, 1)
+		osFutexWake(&gp.mParkFutex, 1)
+	}
+}
+
 //go:nosplit
 func rtNotifyMainIfAllIdle() {
 	if !rtHasActiveNonMainWork() &&
@@ -404,9 +458,44 @@ func rtFinishMainG(gp *g) {
 	}
 }
 
+// rtMainWaitFlag waits until *done != 0 on a non-suspendable execution path,
+// anchoring done on mp.mainWaitRoot across STW GC. Under multi-M, parks
+// directly via rtLockedMParkWaitFlag (releasing P so workers make progress
+// without pinning mainG underneath child C calls).
+//
+//go:nosplit
+func rtMainWaitFlag(done *uint32) {
+	mp := rtCurrentM()
+	gp := rtCurrentG()
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+		rtLockedMParkWaitFlag(mp, gp, done)
+		return
+	}
+	prev := mp.mainWaitRoot
+	mp.mainWaitRoot = unsafe.Pointer(done)
+	disp := rtPreemptEnsureDispatch(mp)
+	for rtAtomicLoad32(done) == 0 {
+		if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+			rtPreemptLeaveDispatch(mp, disp)
+			mp.mainWaitRoot = prev
+			rtLockedMParkWaitFlag(mp, gp, done)
+			return
+		}
+		if !rtStepSingleM(mp, true, done) && rtAtomicLoad32(done) == 0 && rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+			rtPreemptLeaveDispatch(mp, disp)
+			mp.mainWaitRoot = prev
+			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+			osExit(2)
+		}
+	}
+	rtPreemptLeaveDispatch(mp, disp)
+	mp.mainWaitRoot = prev
+	rtEnsurePForGo(mp)
+}
+
 // rtRunMain launches main.main as the root stackless goroutine (&rtSched.mainG)
-// and drives the M:N scheduler on gMainM until main.main returns (or all
-// remaining goroutines finish/deadlock after main called runtime.Goexit).
+// and drives the unified M:N scheduler loop (rtWorkerLoop) on gMainM until
+// main.main returns (or all remaining goroutines finish/deadlock after Goexit).
 //
 //go:nosplit
 func rtRunMain(mainFn unsafe.Pointer) {
@@ -432,30 +521,12 @@ func rtRunMain(mainFn unsafe.Pointer) {
 
 	prevActive := mp.activeLoop
 	mp.activeLoop = true
-	dispTracked := rtPreemptEnterDispatch(mp)
 	t.curG = nil
 
 	rtStepG(gp)
 
-	for rtAtomicLoadRelaxed32(&rtMainDone) == 0 {
-		if pp := (*pState)(mp.p); pp != nil &&
-			(rtMultiM == 0 || (pp.id < rtNumProcs() && rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0)) {
-			if nextG := rtFindRunnableFast(mp); nextG != nil {
-				mp.schedPollTicks++
-				if (mp.schedPollTicks & 63) == 0 {
-					if rtTimerCount() > 0 {
-						rtTimersPoll(osNanotime())
-					}
-					if rtPollWaiterCount() > 0 && (rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0) {
-						netpollPoll(0)
-					}
-				}
-				if rtStepOrDeferMain(mp, nextG) {
-					continue
-				}
-			}
-		}
-		if !rtScheduleStepWait(true, &rtMainDone, true) && rtAtomicLoad32(&rtMainDone) == 0 {
+	if rtAtomicLoadRelaxed32(&rtMainDone) == 0 {
+		if !rtWorkerLoop(mp, &rtMainDone) && rtAtomicLoad32(&rtMainDone) == 0 {
 			if rtAtomicLoad32(&rtMainGoexited) != 0 {
 				rtFatalWrite("fatal error: no goroutines (main called runtime.Goexit) - deadlock!\n")
 				osExit(2)
@@ -467,7 +538,6 @@ func rtRunMain(mainFn unsafe.Pointer) {
 
 	// Synchronize with rtFinishMainG on a worker M before clearing mainG state.
 	_ = rtAtomicLoad32(&rtMainDone)
-	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prevActive
 	rtAtomicStore32(&gp.isMainCoro, 0)
 	t.curG = unsafe.Pointer(gp)
@@ -477,7 +547,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 }
 
 // rtScheduleLoop drives all runnable goroutines, timers, and netpoll waiters
-// to completion.
+// to completion using the unified scheduler loop.
 //
 //go:nosplit
 func rtScheduleLoop() {
@@ -485,14 +555,7 @@ func rtScheduleLoop() {
 	mp := rtCurrentM()
 	prev := mp.activeLoop
 	mp.activeLoop = true
-	dispTracked := rtPreemptEnterDispatch(mp)
-	for !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
-		(rtMultiM != 0 && (rtHasMultipleGoroutines() || rtTotalParkedWorkers() < rtAtomicLoad32(&rtActiveWorkers))) {
-		if !rtScheduleStep(true) {
-			break
-		}
-	}
-	rtPreemptLeaveDispatch(mp, dispTracked)
+	_ = rtWorkerLoop(mp, nil)
 	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
 }
@@ -574,7 +637,6 @@ func rtWakeExtPoller() {
 	}
 	np := rtNumProcs()
 	maxWorkers := (np - 1) +
-		int32(rtAtomicLoadRelaxed32(&rtMainWaiting)) +
 		int32(rtAtomicLoadRelaxed32(&rtDetachedMs)) +
 		int32(rtAtomicLoadRelaxed32(&rtLockedMs)) +
 		int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs)) + 1
