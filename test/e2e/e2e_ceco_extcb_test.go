@@ -310,11 +310,6 @@ func foreignCB() {
 }
 
 func main() {
-	// Pin main to the glibc OS main thread because it calls pthread_join after
-	// suspending on <-done (Linux raw-clone workers lack a glibc pthread TCB).
-	// foreignCB itself remains unpinned.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	runtime.GOMAXPROCS(2)
 	r, w, err := os.Pipe()
 	if err != nil {

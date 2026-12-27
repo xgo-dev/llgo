@@ -262,11 +262,6 @@ func spinUntilDone() {
 }
 
 func main() {
-	// Pin main to the glibc OS main thread because it calls pthread_create and
-	// pthread_join after suspending on <-ack (Linux raw-clone workers lack a
-	// glibc pthread TCB). sleeperCB remains unpinned.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	runtime.GOMAXPROCS(2)
 	ack := make(chan struct{})
 	go func() {
