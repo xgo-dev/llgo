@@ -8,27 +8,32 @@ package adc
 
 const errUnsupported = 0x7F00
 
-func init_(unit int32, bitwidth int32) int32 {
-	_, _ = unit, bitwidth
-	return errUnsupported
-}
-func config_(pin int32, atten int32) int32 {
-	_, _ = pin, atten
-	return errUnsupported
-}
-func read_(pin int32, outRaw *int32) int32 {
-	_, _ = pin, outRaw
-	return errUnsupported
-}
-func readMillivolts_(pin int32, outMV *int32) int32 {
-	_, _ = pin, outMV
-	return errUnsupported
-}
-func deinit_(unit int32) int32 {
-	_ = unit
-	return errUnsupported
-}
-func efuseVersion(outVer *int32) int32 {
-	_ = outVer
-	return errUnsupported
-}
+// The bindings are package-level variables so host tests can substitute a
+// scripted driver and exercise the state machine in adc.go. The default
+// bodies are the honest stub: errUnsupported, never a fake conversion.
+var (
+	init_ = func(unit int32, bitwidth int32) int32 {
+		_, _ = unit, bitwidth
+		return errUnsupported
+	}
+	config_ = func(pin int32, atten int32) int32 {
+		_, _ = pin, atten
+		return errUnsupported
+	}
+	read_ = func(pin int32, outRaw *int32) int32 {
+		_, _ = pin, outRaw
+		return errUnsupported
+	}
+	readMillivolts_ = func(pin int32, outMV *int32) int32 {
+		_, _ = pin, outMV
+		return errUnsupported
+	}
+	deinit_ = func(unit int32) int32 {
+		_ = unit
+		return errUnsupported
+	}
+	efuseVersion = func(outVer *int32) int32 {
+		_ = outVer
+		return errUnsupported
+	}
+)
