@@ -443,3 +443,237 @@ func rtWrapAddNamedResult(wrapRaw unsafe.Pointer, dstOff uintptr, srcPtr unsafe.
 	dst.sz = sz
 	wrap.nNamed = idx + 1
 }
+
+// --- Bounded 64-Hop Direct-Handoff Coroutine Chain Dispatcher ---
+
+const rtCoroChainMaxHops = 64
+
+// rtRunCoroChain executes gp and chains up to rtCoroChainMaxHops (64) direct
+// runnext handoffs on mp's current P without returning to the outer scheduler
+// loop, amortizing TLS/EH/STW-entry overhead across hot ping-pong chains while
+// yielding immediately for done, STW/preemption, global runq fairness (% 61),
+// FIFO runq fairness (runnextStreakCap), timer/netpoll polls (& 63), yield
+// tickets, retired Ps, or LockOSThread main-M migration.
+//
+// Returns false iff mp.isMain deferred a gFlagNeedWorkerM goroutine and
+// released mp.p (matching rtStepOrDeferMain).
+//
+//go:nosplit
+func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
+	if gp == nil {
+		return true
+	}
+	if mp != nil && mp.isMain && gp.hasFlag(gFlagNeedWorkerM) {
+		globRunqPush(gp)
+		rtReleasePIdle(mp)
+		rtWakeP()
+		return false
+	}
+	gcSTWCheck()
+
+	var t *tlsState
+	if mp != nil && mp.tls != nil {
+		t = mp.tls
+	} else {
+		t = rtCurTLS()
+		mp = t.m
+	}
+	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
+	var prevEHPanic, prevEHSlot unsafe.Pointer
+	var prevSavedGC *shadowFrame
+	if prevG != nil {
+		prevEHPanic, prevEHSlot = ehSaveAndClear()
+		prevSavedGC = (*g)(prevG).gcFrame
+		(*g)(prevG).gcFrame = prevGC
+	} else {
+		_, _ = ehSaveAndClear()
+	}
+	mp.activeLoop = true
+
+	preemptTracked := false
+	if mp.preemptInStepG == 0 {
+		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 1)
+		preemptTracked = true
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 || rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+			rtPreemptOnStepStartWakeOrClear(mp)
+		}
+	} else if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		rtPreemptOnStepEndClear(mp)
+	}
+
+	startMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
+	deferredMain := false
+
+	for hops := 0; hops < rtCoroChainMaxHops; hops++ {
+		t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
+		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
+		gp.clearFlag(gFlagParked)
+		rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
+
+		if !gp.hasFlag(gFlagStarted) {
+			gp.setFlag(gFlagStarted)
+			rtStepGRunInitial(gp)
+			susp := t.suspFrame
+			if gp.hasFlag(gFlagGoexitForceKill) {
+				t.suspFrame = nil
+				rtFreeCoroChain(susp)
+				gp.gcFrame = nil
+				rtFinishGOnM(mp, gp)
+			} else if susp != nil {
+				gp.rootFrame = susp
+				if cframeHasHeader() {
+					cframeSetParent(susp, nil)
+				}
+				rtAdvanceCursor(gp, susp)
+				t.suspFrame = nil
+				gp.gcFrame = t.gcFrame
+				rtCommitParkedG(mp, gp)
+			} else {
+				gp.gcFrame = nil
+				rtFinishGOnM(mp, gp)
+			}
+		} else if gp.rootFrame != nil {
+			prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
+			prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
+			mp.pendingUnwindEx = nil
+			for {
+				rtStepGResume(mp, t, gp)
+				af := gp.activeFrame
+				isRoot := af == gp.rootFrame
+				status := mp.scratchResumeStatus
+				susp := t.suspFrame
+				t.suspFrame = nil
+				if gp.hasFlag(gFlagGoexitForceKill) {
+					root := gp.rootFrame
+					gp.rootFrame, gp.activeFrame = nil, nil
+					rtClearRetBuf(mp)
+					rtFreeCoroChain(root)
+					rtFreeCoroChain(susp)
+					gp.gcFrame = nil
+					rtFinishGOnM(mp, gp)
+					break
+				}
+				if status == coroUnwind {
+					if rtStepGHandleUnwind(mp, gp, af) {
+						break
+					}
+					continue
+				}
+				if status == coroDone && susp != nil {
+					rtStepGHandleDoneSusp(mp, t, gp, af, susp, isRoot)
+					break
+				}
+				if status == coroDone {
+					root := gp.rootFrame
+					gp.rootFrame, gp.activeFrame = nil, nil
+					rtClearRetBuf(mp)
+					rtFreeCoroChain(root)
+					gp.gcFrame = nil
+					rtFinishGOnM(mp, gp)
+					break
+				}
+				rtAdvanceCursor(gp, af)
+				gp.gcFrame = t.gcFrame
+				rtCommitParkedG(mp, gp)
+				break
+			}
+			mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
+			mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
+		} else {
+			gp.gcFrame = nil
+			rtFinishGOnM(mp, gp)
+		}
+
+		if hops+1 >= rtCoroChainMaxHops {
+			break
+		}
+		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
+			break
+		}
+		if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+			break
+		}
+		curMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
+		if curMultiM != startMultiM {
+			break
+		}
+		pp := (*pState)(mp.p)
+		if pp == nil {
+			break
+		}
+		if curMultiM == 0 {
+			if (mp.schedPollTicks & 63) == 63 {
+				break
+			}
+			rn := (*g)(pp.runnext)
+			if rn == nil {
+				break
+			}
+			if pp.runqHead != pp.runqTail {
+				if pp.runnextStreak >= runnextStreakCap {
+					break
+				}
+				pp.runnextStreak++
+			} else {
+				pp.runnextStreak = 0
+			}
+			mp.schedPollTicks++
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
+			gp = rn
+			continue
+		}
+		if pp.id >= rtNumProcs() || rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 {
+			break
+		}
+		if (pp.schedTick&63) == 63 || ((pp.schedTick+1)%61) == 0 {
+			break
+		}
+		h := rtAtomicLoad32(&pp.runqHead)
+		tail := pp.runqTail
+		rn := rtAtomicLoadPtr(&pp.runnext)
+		if rn == nil || (h != tail && pp.runnextStreak >= runnextStreakCap) {
+			break
+		}
+		if !rtAtomicCasPtr(&pp.runnext, rn, nil) {
+			break
+		}
+		pp.schedTick++
+		if h != tail {
+			pp.runnextStreak++
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+				rtAtomicStore32(&pp.directHandoffs, 0)
+			}
+		} else {
+			pp.runnextStreak = 0
+			if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
+				rtAtomicStore32(&pp.directHandoffs, dh+1)
+			}
+		}
+		next := (*g)(rn)
+		if mp.isMain && next.hasFlag(gFlagNeedWorkerM) {
+			globRunqPush(next)
+			rtReleasePIdle(mp)
+			rtWakeP()
+			deferredMain = true
+			break
+		}
+		gp = next
+	}
+
+	if preemptTracked {
+		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
+	}
+	if rtAtomicLoadRelaxed32(&rtPreemptFlag) != 0 {
+		rtPreemptOnStepEndClear(mp)
+	}
+	mp.activeLoop = prevActive
+	if prevG != nil {
+		(*g)(prevG).gcFrame = prevSavedGC
+		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
+		ehRestore(prevEHPanic, prevEHSlot)
+	} else {
+		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
+	}
+	gcSTWCheck()
+	return !deferredMain
+}

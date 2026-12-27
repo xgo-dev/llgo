@@ -634,14 +634,48 @@ func closechan(chRaw unsafe.Pointer) {
 		}
 	}
 	ch.lock.unlock()
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		for i := 0; i < nWake; i++ {
+			rtSynctestWakeAndReady(wakeBatch[i])
+		}
+		for extraWake != nil {
+			gp := extraWake
+			extraWake = gp.schedNext
+			gp.schedNext = nil
+			rtSynctestWakeAndReady(gp)
+		}
+		return
+	}
+	if nWake == 1 && extraWake == nil {
+		goready(wakeBatch[0])
+		return
+	}
+	if nWake == 0 && extraWake == nil {
+		return
+	}
+	if rtMultiM != 0 {
+		if mp := rtCurrentM(); mp != nil {
+			if pp := (*pState)(mp.p); pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+				rtAtomicStore32(&pp.directHandoffs, 0)
+			}
+		}
+	}
+	woken := 0
 	for i := 0; i < nWake; i++ {
-		rtSynctestWakeAndReady(wakeBatch[i])
+		if goreadyNoWake(wakeBatch[i], extraWake == nil && i == nWake-1) {
+			woken++
+		}
 	}
 	for extraWake != nil {
 		gp := extraWake
 		extraWake = gp.schedNext
 		gp.schedNext = nil
-		rtSynctestWakeAndReady(gp)
+		if goreadyNoWake(gp, extraWake == nil) {
+			woken++
+		}
+	}
+	if woken > 0 {
+		rtWakePN(woken)
 	}
 }
 

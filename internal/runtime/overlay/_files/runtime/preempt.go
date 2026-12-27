@@ -96,6 +96,9 @@ func rtPreemptArmM(mp *mState) {
 		rtAtomicXadd32(&rtPreemptFlag, int32(rtPreemptSchedInc))
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateArmed)
 		rtStatIncPreemptArm()
+		if rtSchedStatsOn {
+			rtSchedStatIncForcedPreempt()
+		}
 	}
 }
 
@@ -348,6 +351,21 @@ func rtPreemptAnyInStepG() bool {
 		}
 	}
 	return false
+}
+
+// rtPreemptArmDetachedGoM arms one-shot cooperative preemption during STW
+// GOMAXPROCS shrink when a retired P is detached from a stopped M executing
+// inside rtStepG/rtRunCoroChain (mCStateGo && activeLoop), ensuring it yields
+// promptly back to rtWorkerLoop on resume without arming P-less idle Ms.
+//
+//go:nosplit
+func rtPreemptArmDetachedGoM(mp *mState) {
+	if mp == nil || mp.id < 0 || !mp.activeLoop {
+		return
+	}
+	if int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateGo {
+		rtPreemptArmM(mp)
+	}
 }
 
 // rtPreemptSysmonTick runs inside the shared sysmon loop (sched_sysmon.go) and

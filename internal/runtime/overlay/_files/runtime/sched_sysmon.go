@@ -71,10 +71,13 @@ func rtSysmonQuiesceForGC() {
 //go:noinline
 //go:nosplit
 func rtSysmonWake() {
-	if rtAtomicLoadSeq32(&rtSysmonParked) == 0 {
+	if !rtAtomicCas32(&rtSysmonParked, 1, 0) {
 		return
 	}
 	rtAtomicXadd32(&rtSysmonFutex, 1)
+	if rtSchedStatsOn {
+		rtSchedStatIncFutexWake()
+	}
 	osFutexWake(&rtSysmonFutex, 1)
 }
 
@@ -219,7 +222,7 @@ func rtSysmonTick(now int64) (retook, hasWork bool) {
 		hasWork = true
 	}
 	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		netpollBreak()
+		rtNetpollBreak()
 	}
 	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtSysmonNeedsPoller() &&
 		(rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0) {
@@ -286,6 +289,9 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	if pp != nil {
 		rtAtomicStore32(&mp.inSyscallDetached, 1)
 		rtAtomicXadd32(&rtDetachedMs, 1)
+		if rtSchedStatsOn {
+			rtSchedStatIncSyscallRetake()
+		}
 		rtReleasePCommon(mp, pp, true, false)
 	}
 	rtAtomicXadd32(&mp.retakePending, -1)

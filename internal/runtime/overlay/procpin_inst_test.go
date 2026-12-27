@@ -7,21 +7,14 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
-	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
-const (
-	rtPoolFastSlowFlagOff = 128 // offsetof(rtPoolFastLine, slowFlag)
-	rtPoolFastMaxProcsOff = 132 // offsetof(rtPoolFastLine, maxProcs)
-)
-
 // isProcPinForbiddenRMWOp classifies hardware locked/RMW instructions.
-// On ARM64, all LSE atomic RMWs (ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/
-// ldumin), store-only LSE aliases (stadd/stclr/steor/stset/stsmax/stsmin/
-// stumax/stumin), CAS/SWP, and LL/SC exclusive ops are forbidden in
-// rtSyncProcPin and rtSyncProcUnpin. On AMD64, all lock-prefixed instructions
-// are forbidden, and memory xchg* is checked separately.
+// On ARM64, all LSE atomic RMWs, store-only LSE aliases, CAS/SWP, and LL/SC
+// exclusive ops are forbidden in rtSyncProcPin and rtSyncProcUnpin. On AMD64,
+// all lock-prefixed instructions are forbidden, and memory xchg* is checked
+// separately.
 func isProcPinForbiddenRMWOp(in asmInst, arch asmArch) bool {
 	op := in.op
 	if arch == asmArchARM64 {
@@ -43,388 +36,76 @@ func isAMD64MemXchg(in asmInst) bool {
 	return strings.HasPrefix(in.op, "xchg") && strings.Contains(in.operands, "(")
 }
 
-// lirSymAndOffset traces a pointer SSA value through OpFieldPtr/casts back to
-// an OpSymAddr symbol and returns (sym, accumulatedByteOffset, ok).
-func lirSymAndOffset(fn *lir.Func, id ssa.ValueID) (string, int64, bool) {
-	cur := id
-	var off int64
-	for step := 0; step < 16 && cur != ssa.NoValue; step++ {
-		v := fn.Value(cur)
-		if v == nil {
-			return "", 0, false
-		}
-		switch v.Op {
-		case lir.OpSymAddr:
-			return v.AuxSym, off, true
-		case lir.OpFieldPtr:
-			if v.NumArgs() == 0 {
-				return "", 0, false
-			}
-			off += v.AuxInt
-			cur = v.ArgID(0)
-		case lir.OpBitCast, lir.OpIntToPtr, lir.OpPtrToInt:
-			if v.NumArgs() == 0 {
-				return "", 0, false
-			}
-			cur = v.ArgID(0)
-		default:
-			return "", 0, false
-		}
-	}
-	return "", 0, false
-}
-
-func lirStripCasts(fn *lir.Func, id ssa.ValueID) *lir.Value {
-	cur := id
-	for step := 0; step < 8 && cur != ssa.NoValue; step++ {
-		v := fn.Value(cur)
-		if v == nil {
-			return nil
-		}
-		switch v.Op {
-		case lir.OpBitCast, lir.OpIntToPtr, lir.OpPtrToInt:
-			if v.NumArgs() == 0 {
-				return nil
-			}
-			cur = v.ArgID(0)
-		default:
-			return v
-		}
-	}
-	return nil
-}
-
-// isTLSMPtr reports whether id is loaded from runtime.gTLS.m (either via
-// OpSelectN(2, OpLoad(OpSymAddr("runtime.gTLS"))) or OpLoad(OpFieldPtr("m", runtime.gTLS))).
-func isTLSMPtr(fn *lir.Func, id ssa.ValueID) bool {
-	v := lirStripCasts(fn, id)
-	if v == nil || v.NumArgs() == 0 {
-		return false
-	}
-	if v.Op == lir.OpSelectN && v.AuxInt == 2 {
-		ld := lirStripCasts(fn, v.ArgID(0))
-		if ld == nil || ld.Op != lir.OpLoad || ld.NumArgs() == 0 {
-			return false
-		}
-		sym, off, ok := lirSymAndOffset(fn, ld.ArgID(0))
-		return ok && sym == "runtime.gTLS" && off == 0
-	}
-	if v.Op == lir.OpLoad {
-		sym, off, ok := lirSymAndOffset(fn, v.ArgID(0))
-		return ok && sym == "runtime.gTLS" && off > 0
-	}
-	return false
-}
-
-// isOwnerPoolPinnedPtr verifies ptrID is specifically &(*pState)(gTLS.m.p).poolPinned:
-// OpFieldPtr("poolPinned", off>0) whose base comes from OpLoad(OpFieldPtr("p", gTLS.m)).
-func isOwnerPoolPinnedPtr(fn *lir.Func, ptrID ssa.ValueID) bool {
-	pinPtr := lirStripCasts(fn, ptrID)
-	if pinPtr == nil || pinPtr.Op != lir.OpFieldPtr || pinPtr.AuxSym != "poolPinned" || pinPtr.AuxInt <= 0 || pinPtr.NumArgs() == 0 {
-		return false
-	}
-	ppVal := lirStripCasts(fn, pinPtr.ArgID(0))
-	if ppVal == nil || ppVal.Op != lir.OpLoad || ppVal.NumArgs() == 0 {
-		return false
-	}
-	mpPField := lirStripCasts(fn, ppVal.ArgID(0))
-	if mpPField == nil || mpPField.Op != lir.OpFieldPtr || mpPField.AuxSym != "p" || mpPField.AuxInt <= 0 || mpPField.NumArgs() == 0 {
-		return false
-	}
-	return isTLSMPtr(fn, mpPField.ArgID(0))
-}
-
-// isNestedPinIncrement reports whether v stores an incremented poolPinDepth
-// (mp.poolPinDepth = prev + 1) on the legitimate reentrant pin fast return.
-func isNestedPinIncrement(fn *lir.Func, v *lir.Value) bool {
-	if v.Op != lir.OpStore || v.NumArgs() < 2 {
-		return false
-	}
-	val := lirStripCasts(fn, v.ArgID(1))
-	if val == nil || val.Op != lir.OpIAdd || val.NumArgs() < 2 {
-		return false
-	}
-	dst := lirStripCasts(fn, v.ArgID(0))
-	if dst == nil || dst.Op != lir.OpFieldPtr || dst.AuxSym != "poolPinDepth" || dst.AuxInt <= 0 || dst.NumArgs() == 0 {
-		return false
-	}
-	return isTLSMPtr(fn, dst.ArgID(0))
-}
-
-func auditProcPinLIR(t *testing.T, label string, cgu *lir.CGU, arch asmArch) {
+func auditProcPinLIR(t *testing.T, label string, cgu *lir.CGU) {
 	t.Helper()
 
-	pinFn := cgu.Func("runtime.rtSyncProcPin")
-	if pinFn == nil {
-		t.Fatalf("[%s] missing LIR function runtime.rtSyncProcPin", label)
-	}
-	var sawSlowCall bool
-	for bi := range pinFn.NumBlocks() {
-		blk := pinFn.BlockAt(bi)
-		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			switch v.Op {
-			case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
-				t.Errorf("[%s] runtime.rtSyncProcPin emitted forbidden atomic RMW/CAS op %v", label, v.Op)
-			case lir.OpFence:
-				t.Errorf("[%s] runtime.rtSyncProcPin emitted forbidden fence op", label)
-			case lir.OpCall:
-				if v.AuxSym == "runtime.rtSyncProcPinSlow" {
-					sawSlowCall = true
-				} else {
-					t.Errorf("[%s] runtime.rtSyncProcPin calls unexpected %s", label, v.AuxSym)
-				}
-			case lir.OpSymAddr:
-				if v.AuxSym == "runtime.syncPinDepth" {
-					t.Errorf("[%s] runtime.rtSyncProcPin still references removed global runtime.syncPinDepth", label)
-				}
-			}
-		}
-	}
-	if !sawSlowCall {
-		t.Errorf("[%s] runtime.rtSyncProcPin missing out-of-line call to runtime.rtSyncProcPinSlow", label)
+	removedSyms := map[string]bool{
+		"runtime.syncPinDepth":     true,
+		"runtime.rtPoolFast":       true,
+		"runtime.rtProcsShrinking": true,
+		"runtime.rtPoolSlowPins":   true,
+		"runtime.rtPoolBorrow":     true,
 	}
 
-	// Verify on EVERY CFG path reaching a non-slow BlockRet:
-	//   - Nested reentrant returns increment mp.poolPinDepth (dkNested).
-	//   - EVERY first-time owner return MUST complete the exact 3-step handshake
-	//     in order:
-	//       1. OrderSeqCst store to &(*pState)(gTLS.m.p).poolPinned (dkStoredP)
-	//       2. OrderSeqCst load of runtime.rtPoolFast+128 (slowFlag) (dkLoadedSlow)
-	//       3. OrderAcquire/OrderSeqCst load of runtime.rtPoolFast+132 (maxProcs) (dkMaxProcsOK)
-	type dekkerState uint8
-	const (
-		dkInit       dekkerState = iota
-		dkNested                 // legitimate nested mp.poolPinDepth++ return
-		dkStoredP                // saw SeqCst store to &(*pState)(gTLS.m.p).poolPinned
-		dkLoadedSlow             // subsequently saw SeqCst load of rtPoolFast.slowFlag (+128)
-		dkMaxProcsOK             // subsequently saw Acquire/SeqCst load of rtPoolFast.maxProcs (+132)
-	)
-	type qItem struct {
-		bid     ssa.BlockID
-		pred    ssa.BlockID
-		hasPred bool
-		st      dekkerState
-	}
-	visited := make(map[qItem]bool, pinFn.NumBlocks()*2)
-	startItem := qItem{bid: 0, st: dkInit}
-	queue := []qItem{startItem}
-	visited[startItem] = true
-	verifiedOwnerReturn := false
-	verifiedNestedReturn := false
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		blk := pinFn.Block(cur.bid)
-		st := cur.st
-		callsSlow := false
-		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			switch v.Op {
-			case lir.OpCall:
-				if v.AuxSym == "runtime.rtSyncProcPinSlow" {
-					callsSlow = true
-				}
-			case lir.OpStore:
-				if st == dkInit && isNestedPinIncrement(pinFn, v) {
-					st = dkNested
-				}
-			case lir.OpAtomicStore:
-				if lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst && v.NumArgs() >= 2 {
-					val := lirStripCasts(pinFn, v.ArgID(1))
-					if !isOwnerPoolPinnedPtr(pinFn, v.ArgID(0)) {
-						t.Errorf("[%s] runtime.rtSyncProcPin SeqCst store does not target &(*pState)(gTLS.m.p).poolPinned", label)
-					} else if val == nil || val.Op != lir.OpConstInt || val.AuxInt != 1 {
-						t.Errorf("[%s] runtime.rtSyncProcPin SeqCst store must publish constant 1, got %v", label, val)
-					} else if st == dkInit {
-						st = dkStoredP
-					}
-				}
-			case lir.OpAtomicLoad:
-				if v.NumArgs() == 0 {
-					continue
-				}
-				sym, off, ok := lirSymAndOffset(pinFn, v.ArgID(0))
-				if !ok || sym != "runtime.rtPoolFast" {
-					continue
-				}
-				ord := lir.AtomicOrdering(v.AuxInt)
-				switch off {
-				case rtPoolFastSlowFlagOff:
-					if ord != lir.OrderSeqCst {
-						t.Errorf("[%s] runtime.rtSyncProcPin loads rtPoolFast.slowFlag with ordering %v, want OrderSeqCst (ARMv8.3-A RCsc Dekker)", label, ord)
-					} else if st == dkInit {
-						t.Errorf("[%s] runtime.rtSyncProcPin loads rtPoolFast.slowFlag before publishing pp.poolPinned", label)
-					} else if st == dkStoredP {
-						st = dkLoadedSlow
-					}
-				case rtPoolFastMaxProcsOff:
-					if ord != lir.OrderAcquire && ord != lir.OrderSeqCst {
-						t.Errorf("[%s] runtime.rtSyncProcPin loads rtPoolFast.maxProcs with ordering %v, want Acquire or SeqCst (must acquire rtMaxProcsVal on grow)", label, ord)
-					} else if st == dkLoadedSlow {
-						st = dkMaxProcsOK
-					}
-				default:
-					t.Errorf("[%s] runtime.rtSyncProcPin atomic load at unexpected rtPoolFast offset %d", label, off)
-				}
-			}
+	auditOne := func(fnName, wantSlow string) {
+		fn := cgu.Func(fnName)
+		if fn == nil {
+			t.Fatalf("[%s] missing LIR function %s", label, fnName)
 		}
-		if callsSlow {
-			continue
-		}
-		if blk.Kind() == lir.BlockRet {
-			switch st {
-			case dkMaxProcsOK:
-				verifiedOwnerReturn = true
-			case dkNested:
-				verifiedNestedReturn = true
-			default:
-				t.Errorf("[%s] runtime.rtSyncProcPin block %v returns without completing owner handshake (state=%d; expected dkMaxProcsOK or dkNested)", label, cur.bid, st)
-			}
-		}
-		// Prune infeasible short-circuit && edges where a BlockIf's OpPhi
-		// control evaluates to constant 0 (false) from cur.pred.
-		skipSucc := -1
-		if blk.Kind() == lir.BlockIf && blk.NumControls() > 0 && blk.NumSuccs() == 2 && cur.hasPred {
-			if phi := pinFn.Value(blk.Control(0)); phi != nil && phi.Op == lir.OpPhi {
-				for pi := range blk.NumPreds() {
-					if blk.Pred(pi) == cur.pred && pi < phi.NumArgs() {
-						if cv := pinFn.Value(phi.ArgID(pi)); cv != nil && cv.Op == lir.OpConstInt {
-							if cv.AuxInt == 0 {
-								skipSucc = 0
-							} else {
-								skipSucc = 1
-							}
-						}
-						break
+		var sawSlowCall, sawLocksField bool
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				switch v.Op {
+				case lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpAtomicStore:
+					t.Errorf("[%s] %s emitted forbidden atomic op %v", label, fnName, v.Op)
+				case lir.OpAtomicLoad:
+					if ord := lir.AtomicOrdering(v.AuxInt); ord != lir.OrderMonotonic {
+						t.Errorf("[%s] %s emitted strong atomic load %v, want only relaxed rtSingleMainM check", label, fnName, ord)
+					}
+				case lir.OpFence:
+					t.Errorf("[%s] %s emitted forbidden fence op", label, fnName)
+				case lir.OpCall:
+					if v.AuxSym == wantSlow {
+						sawSlowCall = true
+					} else {
+						t.Errorf("[%s] %s calls unexpected %s", label, fnName, v.AuxSym)
+					}
+				case lir.OpSymAddr:
+					if removedSyms[v.AuxSym] {
+						t.Errorf("[%s] %s still references removed global %s", label, fnName, v.AuxSym)
+					}
+				case lir.OpFieldPtr:
+					if v.AuxSym == "locks" {
+						sawLocksField = true
+					}
+					if v.AuxSym == "poolPinned" {
+						t.Errorf("[%s] %s still references removed pState.poolPinned", label, fnName)
 					}
 				}
 			}
 		}
-		for si := range blk.NumSuccs() {
-			if si == skipSucc {
-				continue
-			}
-			next := qItem{bid: blk.Succ(si), pred: cur.bid, hasPred: true, st: st}
-			if !visited[next] {
-				visited[next] = true
-				queue = append(queue, next)
-			}
+		if !sawSlowCall {
+			t.Errorf("[%s] %s missing out-of-line call to %s", label, fnName, wantSlow)
 		}
-	}
-	if !verifiedOwnerReturn || !verifiedNestedReturn {
-		t.Errorf("[%s] runtime.rtSyncProcPin return-path audit incomplete: verifiedOwnerReturn=%v verifiedNestedReturn=%v",
-			label, verifiedOwnerReturn, verifiedNestedReturn)
+		if !sawLocksField {
+			t.Errorf("[%s] %s missing plain mState.locks update", label, fnName)
+		}
 	}
 
-	unpinFn := cgu.Func("runtime.rtSyncProcUnpin")
-	if unpinFn == nil {
-		t.Fatalf("[%s] missing LIR function runtime.rtSyncProcUnpin", label)
-	}
-	var sawUnpinSlowCall, sawReleaseStore bool
-	for bi := range unpinFn.NumBlocks() {
-		blk := unpinFn.BlockAt(bi)
-		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			switch v.Op {
-			case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
-				t.Errorf("[%s] runtime.rtSyncProcUnpin emitted forbidden atomic RMW/CAS op %v", label, v.Op)
-			case lir.OpFence:
-				t.Errorf("[%s] runtime.rtSyncProcUnpin emitted forbidden fence op", label)
-			case lir.OpAtomicStore:
-				if lir.AtomicOrdering(v.AuxInt) == lir.OrderRelease && v.NumArgs() >= 2 {
-					dst := lirStripCasts(unpinFn, v.ArgID(0))
-					val := lirStripCasts(unpinFn, v.ArgID(1))
-					if dst != nil && dst.Op == lir.OpFieldPtr && dst.AuxSym == "poolPinned" &&
-						val != nil && val.Op == lir.OpConstInt && val.AuxInt == 0 {
-						sawReleaseStore = true
-					}
-				}
-			case lir.OpCall:
-				if v.AuxSym == "runtime.rtSyncProcUnpinSlow" {
-					sawUnpinSlowCall = true
-				} else {
-					t.Errorf("[%s] runtime.rtSyncProcUnpin calls unexpected %s", label, v.AuxSym)
-				}
-			case lir.OpSymAddr:
-				if v.AuxSym == "runtime.syncPinDepth" {
-					t.Errorf("[%s] runtime.rtSyncProcUnpin still references removed global runtime.syncPinDepth", label)
-				}
-			}
-		}
-	}
-	if !sawUnpinSlowCall || !sawReleaseStore {
-		t.Errorf("[%s] runtime.rtSyncProcUnpin LIR shape mismatch: sawUnpinSlowCall=%v sawReleaseStore=%v",
-			label, sawUnpinSlowCall, sawReleaseStore)
-	}
+	auditOne("runtime.rtSyncProcPin", "runtime.rtSyncProcPinSlow")
+	auditOne("runtime.rtSyncProcUnpin", "runtime.rtSyncProcUnpinSlow")
 }
 
-func auditProcPinAsm(fn *asmFunc) (fastInsts int, errs []string) {
+func auditProcPinZeroAtomicAsm(fn *asmFunc, slowSym string, maxSingleInsts, maxMultiInsts int) (singleInsts, multiInsts int, errs []string) {
 	ws := fn.wholeStats()
 	if ws.barriers != 0 {
 		errs = append(errs, fmt.Sprintf("whole function has %d memory barrier(s), want 0", ws.barriers))
 	}
-	memXchgs := 0
-	for i := range fn.blocks {
-		for _, in := range fn.blocks[i].insts {
-			if isProcPinForbiddenRMWOp(in, fn.arch) {
-				errs = append(errs, fmt.Sprintf("block %d contains forbidden locked/RMW instruction %q", i, in.raw))
-			}
-			if fn.arch == asmArchAMD64 && isAMD64MemXchg(in) {
-				memXchgs++
-				if strings.Contains(in.operands, "%rip") {
-					errs = append(errs, fmt.Sprintf("block %d contains RIP-relative global xchg %q (only per-P register-indirect SeqCst store allowed)", i, in.raw))
-				}
-			}
-		}
-	}
-	if fn.arch == asmArchAMD64 && memXchgs > 1 {
-		errs = append(errs, fmt.Sprintf("whole function has %d memory xchg instructions, want <= 1 (only per-P SeqCst store)", memXchgs))
-	}
-	for _, c := range append(ws.directCalls, ws.tailCalls...) {
-		if c != "runtime.rtSyncProcPinSlow" {
-			errs = append(errs, fmt.Sprintf("calls unexpected %s (only runtime.rtSyncProcPinSlow allowed)", c))
-		}
-	}
-
-	fastBlk := -1
-	for i := range fn.blocks {
-		if fn.blockHasSym(i, "rtPoolFast") {
-			fastBlk = i
-			break
-		}
-	}
-	if fastBlk < 0 {
-		errs = append(errs, "missing rtPoolFast check block")
-		return 0, errs
-	}
-	noSlow := func(id int) bool {
-		return !fn.blockCalls(id, "runtime.rtSyncProcPinSlow")
-	}
-	p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == fastBlk }, func(id int) bool {
-		return noSlow(id) && (id == fastBlk || !fn.blockEndsWithRet(id))
-	})
-	p2, ok2 := fn.shortestPath(fastBlk, fn.blockEndsWithRet, noSlow)
-	if !ok1 || !ok2 {
-		errs = append(errs, "could not trace owner fast path through rtPoolFast to ret without calling rtSyncProcPinSlow")
-		return 0, errs
-	}
-	full := append(append([]int(nil), p1...), p2[1:]...)
-	st := fn.statsForPath(full, false)
-	fastInsts = st.insts
-	if st.barriers != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 || st.osWakes != 0 || st.osWaits != 0 {
-		errs = append(errs, fmt.Sprintf("owner fast path has barriers=%d calls=%v tails=%v osWakes=%d osWaits=%d, want all 0",
-			st.barriers, st.directCalls, st.tailCalls, st.osWakes, st.osWaits))
-	}
-	if fastInsts > 36 {
-		errs = append(errs, fmt.Sprintf("owner fast path = %d insts, budget <= 36", fastInsts))
-	}
-	return fastInsts, errs
-}
-
-func auditProcUnpinAsm(fn *asmFunc) (fastInsts int, errs []string) {
-	ws := fn.wholeStats()
-	if ws.barriers != 0 {
-		errs = append(errs, fmt.Sprintf("whole function has %d memory barrier(s), want 0", ws.barriers))
+	if ws.strongAtoms != 0 || ws.anyAtoms != 0 {
+		errs = append(errs, fmt.Sprintf("whole function has atomics strong=%d any=%d, want 0 (STW-shrink zero-atomic path)",
+			ws.strongAtoms, ws.anyAtoms))
 	}
 	for i := range fn.blocks {
 		for _, in := range fn.blocks[i].insts {
@@ -432,48 +113,84 @@ func auditProcUnpinAsm(fn *asmFunc) (fastInsts int, errs []string) {
 				errs = append(errs, fmt.Sprintf("block %d contains forbidden locked/RMW instruction %q", i, in.raw))
 			}
 			if fn.arch == asmArchAMD64 && isAMD64MemXchg(in) {
-				errs = append(errs, fmt.Sprintf("block %d contains forbidden memory xchg %q (Release store on amd64 must be plain mov)", i, in.raw))
+				errs = append(errs, fmt.Sprintf("block %d contains forbidden memory xchg %q", i, in.raw))
 			}
+		}
+		if fn.blockHasSym(i, "rtPoolFast") || fn.blockHasSym(i, "rtPoolBorrow") || fn.blockHasSym(i, "rtProcsShrinking") {
+			errs = append(errs, fmt.Sprintf("block %d references removed slow-flag/borrow global", i))
 		}
 	}
 	for _, c := range append(ws.directCalls, ws.tailCalls...) {
-		if c != "runtime.rtSyncProcUnpinSlow" {
-			errs = append(errs, fmt.Sprintf("calls unexpected %s (only runtime.rtSyncProcUnpinSlow allowed)", c))
+		if c != slowSym {
+			errs = append(errs, fmt.Sprintf("calls unexpected %s (only %s allowed)", c, slowSym))
 		}
 	}
-	allPBlk := -1
+
+	noSlow := func(id int) bool { return !fn.blockCalls(id, slowSym) }
+	// Single-M fast path passes through gMainM without calling slowSym.
+	mainBlk := -1
 	for i := range fn.blocks {
-		if fn.blockHasSym(i, "rtAllP") {
-			allPBlk = i
+		if fn.blockHasSym(i, "gMainM") {
+			mainBlk = i
 			break
 		}
 	}
-	if allPBlk < 0 {
-		errs = append(errs, "missing rtAllP owner-unpin block")
-		return 0, errs
+	if mainBlk < 0 {
+		errs = append(errs, "missing single-M gMainM fast-path block")
+	} else {
+		p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == mainBlk }, func(id int) bool {
+			return noSlow(id) && (id == mainBlk || !fn.blockEndsWithRet(id))
+		})
+		p2, ok2 := fn.shortestPath(mainBlk, fn.blockEndsWithRet, noSlow)
+		if !ok1 || !ok2 {
+			errs = append(errs, "could not trace single-M fast path through gMainM to ret")
+		} else {
+			full := append(append([]int(nil), p1...), p2[1:]...)
+			st := fn.statsForPath(full, false)
+			singleInsts = st.insts
+			if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
+				errs = append(errs, fmt.Sprintf("single-M fast path has barriers=%d atoms=%d calls=%v tails=%v, want all 0",
+					st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
+			}
+			if singleInsts > maxSingleInsts {
+				errs = append(errs, fmt.Sprintf("single-M fast path = %d insts, budget <= %d", singleInsts, maxSingleInsts))
+			}
+		}
 	}
-	noSlow := func(id int) bool {
-		return !fn.blockCalls(id, "runtime.rtSyncProcUnpinSlow")
+
+	// Multi-M owner fast path goes through gTLS (avoiding gMainM and slowSym) to ret.
+	tlsBlk := -1
+	for i := range fn.blocks {
+		if fn.blockHasSym(i, "gTLS") {
+			tlsBlk = i
+			break
+		}
 	}
-	p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == allPBlk }, func(id int) bool {
-		return noSlow(id) && (id == allPBlk || !fn.blockEndsWithRet(id))
-	})
-	p2, ok2 := fn.shortestPath(allPBlk, fn.blockEndsWithRet, noSlow)
-	if !ok1 || !ok2 {
-		errs = append(errs, "could not trace fast owner-unpin path to ret without calling rtSyncProcUnpinSlow")
-		return 0, errs
+	if tlsBlk < 0 {
+		errs = append(errs, "missing multi-M gTLS owner fast-path block")
+	} else {
+		noMainOrSlow := func(id int) bool { return noSlow(id) && id != mainBlk }
+		p1, ok1 := fn.shortestPath(0, func(id int) bool { return id == tlsBlk }, func(id int) bool {
+			return noMainOrSlow(id) && (id == tlsBlk || !fn.blockEndsWithRet(id))
+		})
+		p2, ok2 := fn.shortestPath(tlsBlk, fn.blockEndsWithRet, noMainOrSlow)
+		if !ok1 || !ok2 {
+			errs = append(errs, "could not trace multi-M owner fast path through gTLS to ret without slow call")
+		} else {
+			full := append(append([]int(nil), p1...), p2[1:]...)
+			st := fn.statsForPath(full, false)
+			multiInsts = st.insts
+			if st.barriers != 0 || st.anyAtoms != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
+				errs = append(errs, fmt.Sprintf("multi-M owner fast path has barriers=%d atoms=%d calls=%v tails=%v, want all 0",
+					st.barriers, st.anyAtoms, st.directCalls, st.tailCalls))
+			}
+			if multiInsts > maxMultiInsts {
+				errs = append(errs, fmt.Sprintf("multi-M owner fast path = %d insts, budget <= %d", multiInsts, maxMultiInsts))
+			}
+		}
 	}
-	full := append(append([]int(nil), p1...), p2[1:]...)
-	st := fn.statsForPath(full, false)
-	fastInsts = st.insts
-	if st.barriers != 0 || len(st.directCalls) != 0 || len(st.tailCalls) != 0 {
-		errs = append(errs, fmt.Sprintf("fast owner-unpin path has barriers=%d calls=%v tails=%v, want all 0",
-			st.barriers, st.directCalls, st.tailCalls))
-	}
-	if fastInsts > 30 {
-		errs = append(errs, fmt.Sprintf("fast owner-unpin path = %d insts, budget <= 30", fastInsts))
-	}
-	return fastInsts, errs
+
+	return singleInsts, multiInsts, errs
 }
 
 func TestProcPinForbiddenRMWClassifier(t *testing.T) {
@@ -534,16 +251,13 @@ func TestProcPinForbiddenRMWClassifier(t *testing.T) {
 	}
 }
 
-// TestProcPinLockFreeHotPathAudit locks down that rtSyncProcPin and
-// rtSyncProcUnpin have zero global RMW contention (no syncPinDepth, no
-// ARM64 LSE/LLSC RMWs or AMD64 lock-* ops, at most one register-indirect per-P
-// xchg on amd64 pin and zero on unpin), enforce the exact 3-step handshake
-// (SeqCst store(pp.poolPinned) -> SeqCst load(rtPoolFast.slowFlag) ->
-// Acquire/SeqCst load(rtPoolFast.maxProcs)) on every first-time owner return,
-// and keep slow paths out of line on darwin/arm64 and linux/amd64.
+// TestProcPinLockFreeHotPathAudit locks down that STW-coordinated GOMAXPROCS
+// shrink collapses rtSyncProcPin and rtSyncProcUnpin to a zero-atomic,
+// zero-barrier fast path (plain mState.locks++/-- and pp.id load) with all
+// removed slow-flag/borrow machinery deleted and strict instruction budgets
+// enforced on both darwin/arm64 and linux/amd64.
 func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 	t.Parallel()
-	// Source-level check: syncPinDepth must be completely removed.
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
 		GoMinor: 27,
@@ -555,8 +269,11 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 		if sf.FromGOROOT {
 			continue
 		}
-		if strings.Contains(string(sf.Src), "syncPinDepth") {
-			t.Errorf("%s still references removed global syncPinDepth", sf.Name)
+		src := string(sf.Src)
+		for _, removed := range []string{"syncPinDepth", "rtPoolFast", "rtProcsShrinking", "rtPoolSlowPins", "rtPoolBorrow", "poolPinned"} {
+			if strings.Contains(src, removed) {
+				t.Errorf("%s still references removed symbol %s", sf.Name, removed)
+			}
 		}
 	}
 
@@ -572,7 +289,7 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			art := getSharedRuntimeAsmFixture(t, spec, tc.arch)
-			auditProcPinLIR(t, tc.triple, art.cgu, tc.arch)
+			auditProcPinLIR(t, tc.triple, art.cgu)
 			if art.skipReason != "" {
 				t.Skip(art.skipReason)
 			}
@@ -581,7 +298,7 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 			if perr != nil {
 				t.Fatalf("%s: %v", tc.triple, perr)
 			}
-			pinN, errs := auditProcPinAsm(pinFn)
+			pinSingle, pinMulti, errs := auditProcPinZeroAtomicAsm(pinFn, "runtime.rtSyncProcPinSlow", 14, 24)
 			for _, e := range errs {
 				t.Errorf("[%s] runtime.rtSyncProcPin: %s", tc.triple, e)
 			}
@@ -590,13 +307,440 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 			if uerr != nil {
 				t.Fatalf("%s: %v", tc.triple, uerr)
 			}
-			unpinN, uerrs := auditProcUnpinAsm(unpinFn)
+			unpinSingle, unpinMulti, uerrs := auditProcPinZeroAtomicAsm(unpinFn, "runtime.rtSyncProcUnpinSlow", 16, 22)
 			for _, e := range uerrs {
 				t.Errorf("[%s] runtime.rtSyncProcUnpin: %s", tc.triple, e)
 			}
 
-			t.Logf("[%s] lock-free procPin inst counts: rtSyncProcPin(fast=%d) rtSyncProcUnpin(fast=%d)",
-				tc.triple, pinN, unpinN)
+			t.Logf("[%s] STW-shrink zero-atomic procPin inst counts: rtSyncProcPin(single=%d multi=%d) rtSyncProcUnpin(single=%d multi=%d)",
+				tc.triple, pinSingle, pinMulti, unpinSingle, unpinMulti)
+		})
+	}
+}
+
+// --- Exhaustive BFS Formal Model: STW-Shrink + Zero-Atomic procPin + Foreign C Thread ---
+
+type stwPinMutant uint8
+
+const (
+	stwPinMutantNone stwPinMutant = iota
+	stwPinMutantShrinkWithoutSTW
+	stwPinMutantForeignSkipsPAcquire
+	stwPinMutantSTWBreaksPinLock
+	stwPinMutantShrinkSkipsDetachP
+)
+
+type stwShPC uint8
+
+const (
+	ssInit stwShPC = iota
+	ssReqSTW
+	ssInSTW
+	ssDone
+)
+
+type stwM1PC uint8
+
+const (
+	smRun stwM1PC = iota
+	smIdle
+	smPinned
+	smPinned2
+	smSTWParked
+	smDone
+)
+
+type stwFPC uint8
+
+const (
+	sfInit stwFPC = iota
+	sfNeedP
+	sfPinned
+	sfPinned2
+	sfSTWParked
+	sfDone
+)
+
+// stwPinState models:
+//   - Shrinker M0 calling GOMAXPROCS(1) from maxProcs=2 under STW (gcStopTheWorld).
+//   - Go worker M1 initially owning P1 (p=1), doing zero-atomic procPin/procUnpin,
+//     sync.Pool.pinSlow (reading GOMAXPROCS(0) while pinned), and STW parking when locks==0.
+//   - Foreign C thread F (mp.id < 0, initially p=-1) calling sync.Pool.Get() via
+//     rtSyncProcPinSlow -> rtAcquirePForForeignPin (acquiring a real idle P in
+//     [0, maxProcs)) and releasing P in rtSyncProcUnpinSlow.
+type stwPinState struct {
+	shPC     stwShPC
+	m1PC     stwM1PC
+	fPC      stwFPC
+	maxProcs uint8 // 2 or 1
+	stwReq   bool
+	m1P      int8 // -1 = none, 0 or 1
+	fP       int8 // -1 = none, 0 or 1
+	m1PinID  int8 // -1 = unpinned, else pinned pid
+	fPinID   int8 // -1 = unpinned, else pinned pid
+	m1Locks  uint8
+	fLocks   uint8
+	p0Busy   bool // P0 held by M0/M1/F
+	p1Busy   bool // P1 held by M1/F
+	m0Holds0 bool // M0 holds P0 (releases transiently when F requests P if needed)
+}
+
+func (s stwPinState) checkSafety() string {
+	// Invariant 1 (Per-P Shard Exclusivity): M1 and F never hold active pins on the same pid.
+	if s.m1PinID >= 0 && s.fPinID >= 0 && s.m1PinID == s.fPinID {
+		return fmt.Sprintf("Invariant 1 (Shard Exclusivity): M1 and foreign F both pinned pid=%d", s.m1PinID)
+	}
+	// Invariant 2 (Bounds Safety): every active pin satisfies pid < maxProcs.
+	if s.m1PinID >= 0 && uint8(s.m1PinID) >= s.maxProcs {
+		return fmt.Sprintf("Invariant 2 (Bounds Safety): M1 pinned retired pid=%d >= maxProcs=%d", s.m1PinID, s.maxProcs)
+	}
+	if s.fPinID >= 0 && uint8(s.fPinID) >= s.maxProcs {
+		return fmt.Sprintf("Invariant 2 (Bounds Safety): foreign F pinned retired pid=%d >= maxProcs=%d", s.fPinID, s.maxProcs)
+	}
+	return ""
+}
+
+func (s stwPinState) isTerminal() bool {
+	return s.shPC == ssDone && s.m1PC == smDone && s.fPC == sfDone &&
+		s.m1PinID < 0 && s.fPinID < 0 && !s.stwReq && s.maxProcs == 1 && !s.p1Busy
+}
+
+func stwPinNextStates(s stwPinState, mut stwPinMutant) []struct {
+	label string
+	next  stwPinState
+} {
+	type edge = struct {
+		label string
+		next  stwPinState
+	}
+	var out []edge
+	add := func(lbl string, ns stwPinState) { out = append(out, edge{lbl, ns}) }
+
+	// --- Shrinker M0 (GOMAXPROCS 2 -> 1) ---
+	switch s.shPC {
+	case ssInit:
+		if s.m0Holds0 {
+			// M0 may yield P0 before shrink so M1 or foreign F can exercise P0 prior to STW.
+			ny := s
+			ny.m0Holds0 = false
+			ny.p0Busy = false
+			add("M0:yieldP0BeforeShrink", ny)
+			if mut == stwPinMutantShrinkWithoutSTW {
+				ns := s
+				ns.maxProcs = 1
+				ns.shPC = ssDone
+				add("M0:mutantShrinkWithoutSTW", ns)
+			} else {
+				ns := s
+				ns.stwReq = true
+				ns.shPC = ssReqSTW
+				add("M0:gcStopTheWorld_request", ns)
+			}
+		} else if !s.p0Busy {
+			nr := s
+			nr.m0Holds0 = true
+			nr.p0Busy = true
+			add("M0:reacquireP0ForShrink", nr)
+		}
+	case ssReqSTW:
+		m1Stopped := s.m1PC == smIdle || s.m1PC == smSTWParked || s.m1PC == smDone
+		fStopped := s.fPC == sfInit || s.fPC == sfNeedP || s.fPC == sfSTWParked || s.fPC == sfDone
+		if m1Stopped && fStopped {
+			ns := s
+			ns.shPC = ssInSTW
+			add("M0:gcStopTheWorld_allStopped", ns)
+		}
+	case ssInSTW:
+		ns := s
+		ns.maxProcs = 1
+		if mut != stwPinMutantShrinkSkipsDetachP {
+			if ns.m1P >= 1 {
+				ns.m1P = -1
+				ns.p1Busy = false
+			}
+			if ns.fP >= 1 {
+				ns.fP = -1
+				ns.p1Busy = false
+			}
+		}
+		ns.stwReq = false
+		ns.shPC = ssDone
+		add("M0:shrinkCommit_detachRetiredP_startTheWorld", ns)
+	}
+
+	// M0 yields P0 outside STW when done shrinking so foreign F or M1 can acquire P0.
+	if s.shPC == ssDone && s.m0Holds0 && s.p0Busy && (s.fPC == sfNeedP || (s.m1PC == smRun && s.m1P < 0) || s.m1PC == smIdle) {
+		ns := s
+		ns.m0Holds0 = false
+		ns.p0Busy = false
+		add("M0:yieldP0ForWaiter", ns)
+	}
+
+	// --- Go Worker M1 ---
+	switch s.m1PC {
+	case smRun:
+		// If STW requested and locks == 0, park at gcSTWCheck.
+		if s.stwReq && s.m1Locks == 0 {
+			ns := s
+			ns.m1PC = smSTWParked
+			add("M1:gcSTWPark", ns)
+		}
+		// M1 may release its P (entersyscall / idle) so foreign F can compete for P1 before shrink.
+		if !s.stwReq && s.m1P >= 0 && s.m1Locks == 0 {
+			ns := s
+			if ns.m1P == 1 {
+				ns.p1Busy = false
+			} else if ns.m1P == 0 {
+				ns.p0Busy = false
+			}
+			ns.m1P = -1
+			ns.m1PC = smIdle
+			add("M1:releaseP_idle", ns)
+		}
+		// Zero-atomic rtSyncProcPin fast path when mp.p != nil.
+		if s.m1P >= 0 {
+			ns := s
+			ns.m1Locks++
+			ns.m1PinID = s.m1P
+			ns.m1PC = smPinned
+			add("M1:procPinFast", ns)
+		} else if !s.stwReq {
+			// Slow path: mp.p == nil (detached during STW shrink) -> rtEnsurePForGo acquires valid P < maxProcs.
+			if !s.p0Busy {
+				ns := s
+				ns.p0Busy = true
+				ns.m1P = 0
+				ns.m1Locks++
+				ns.m1PinID = 0
+				ns.m1PC = smPinned
+				add("M1:procPinSlow_acquireP0", ns)
+			}
+		}
+		// M1 may finish and release its P once shrink is done.
+		if !s.stwReq && s.shPC == ssDone {
+			ns := s
+			if ns.m1P == 1 {
+				ns.p1Busy = false
+			} else if ns.m1P == 0 {
+				ns.p0Busy = false
+			}
+			ns.m1P = -1
+			ns.m1PC = smDone
+			add("M1:releaseP_done", ns)
+		}
+	case smIdle:
+		if !s.stwReq {
+			if !s.p0Busy {
+				ns := s
+				ns.p0Busy = true
+				ns.m1P = 0
+				ns.m1PC = smRun
+				add("M1:reacquireP0", ns)
+			}
+			if s.maxProcs > 1 && !s.p1Busy {
+				ns := s
+				ns.p1Busy = true
+				ns.m1P = 1
+				ns.m1PC = smRun
+				add("M1:reacquireP1", ns)
+			}
+			if s.shPC == ssDone {
+				ns := s
+				ns.m1PC = smDone
+				add("M1:idleDone", ns)
+			}
+		}
+	case smPinned:
+		if mut == stwPinMutantSTWBreaksPinLock && s.stwReq {
+			// Mutant: M1 illegally parks for STW while pinned (ignoring mp.locks > 0).
+			ns := s
+			ns.m1PC = smSTWParked
+			add("M1:mutantParkWhilePinned", ns)
+		}
+		// Nested pin (mp.locks 1 -> 2) stays on the same P.
+		nsNested := s
+		nsNested.m1Locks++
+		nsNested.m1PC = smPinned2
+		add("M1:procPinFast_nested", nsNested)
+		// Unpin (mp.locks 1 -> 0).
+		ns := s
+		ns.m1Locks--
+		ns.m1PinID = -1
+		ns.m1PC = smRun
+		add("M1:procUnpinFast", ns)
+	case smPinned2:
+		ns := s
+		ns.m1Locks--
+		ns.m1PC = smPinned
+		add("M1:procUnpinFast_nested", ns)
+	case smSTWParked:
+		if !s.stwReq {
+			ns := s
+			ns.m1PC = smRun
+			add("M1:gcSTWWake", ns)
+		}
+	}
+
+	// --- Foreign C Thread F (mp.id < 0, mp.p == nil) ---
+	switch s.fPC {
+	case sfInit:
+		if !s.stwReq {
+			ns := s
+			ns.fPC = sfNeedP
+			add("F:enterCallback_procPinSlow", ns)
+		}
+	case sfNeedP:
+		if mut == stwPinMutantForeignSkipsPAcquire {
+			// Mutant: foreign C thread hashes onto pid=1 without acquiring rtRunningPMask.
+			ns := s
+			ns.fLocks++
+			ns.fPinID = 1
+			ns.fPC = sfPinned
+			add("F:mutantBorrowBusyP1WithoutMask", ns)
+		} else if !s.stwReq {
+			if !s.p0Busy {
+				ns := s
+				ns.p0Busy = true
+				ns.fP = 0
+				ns.fLocks++
+				ns.fPinID = 0
+				ns.fPC = sfPinned
+				add("F:rtAcquirePForForeignPin_P0", ns)
+			} else if s.maxProcs > 1 && !s.p1Busy {
+				ns := s
+				ns.p1Busy = true
+				ns.fP = 1
+				ns.fLocks++
+				ns.fPinID = 1
+				ns.fPC = sfPinned
+				add("F:rtAcquirePForForeignPin_P1", ns)
+			}
+		}
+	case sfPinned:
+		// Nested pin on foreign C thread (uses fast path since mp.p != nil; poolPinP preserves outer release).
+		nsNested := s
+		nsNested.fLocks++
+		nsNested.fPC = sfPinned2
+		add("F:procPinFast_nestedOnForeignP", nsNested)
+		// Outermost unpin releases the acquired P.
+		ns := s
+		ns.fLocks--
+		ns.fPinID = -1
+		if ns.fP == 0 {
+			ns.p0Busy = false
+		} else if ns.fP == 1 {
+			ns.p1Busy = false
+		}
+		ns.fP = -1
+		if ns.stwReq {
+			ns.fPC = sfSTWParked
+		} else {
+			ns.fPC = sfDone
+		}
+		add("F:procUnpinSlow_releaseP", ns)
+	case sfPinned2:
+		// Inner nested unpin keeps mp.p held (locks > poolPinP).
+		ns := s
+		ns.fLocks--
+		ns.fPC = sfPinned
+		add("F:procUnpinFast_nestedOnForeignP", ns)
+	case sfSTWParked:
+		if !s.stwReq {
+			ns := s
+			ns.fPC = sfDone
+			add("F:gcSTWWake_done", ns)
+		}
+	}
+
+	return out
+}
+
+func exploreSTWShrinkPinModel(mut stwPinMutant) (states int, violation string, deadlock bool) {
+	init := stwPinState{
+		maxProcs: 2,
+		m1P:      1,
+		fP:       -1,
+		m1PinID:  -1,
+		fPinID:   -1,
+		p0Busy:   true,
+		p1Busy:   true,
+		m0Holds0: true,
+	}
+	visited := map[stwPinState]bool{init: true}
+	queue := []stwPinState{init}
+	revAdj := make(map[stwPinState][]stwPinState)
+	var terminals []stwPinState
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if v := cur.checkSafety(); v != "" {
+			return len(visited), v, false
+		}
+		if cur.isTerminal() {
+			terminals = append(terminals, cur)
+			continue
+		}
+		for _, e := range stwPinNextStates(cur, mut) {
+			revAdj[e.next] = append(revAdj[e.next], cur)
+			if !visited[e.next] {
+				visited[e.next] = true
+				queue = append(queue, e.next)
+			}
+		}
+	}
+	canFinish := make(map[stwPinState]bool, len(visited))
+	rq := append([]stwPinState(nil), terminals...)
+	for _, ts := range terminals {
+		canFinish[ts] = true
+	}
+	for head := 0; head < len(rq); head++ {
+		for _, p := range revAdj[rq[head]] {
+			if !canFinish[p] {
+				canFinish[p] = true
+				rq = append(rq, p)
+			}
+		}
+	}
+	for _, st := range queue {
+		if !canFinish[st] {
+			return len(visited), "", true
+		}
+	}
+	return len(visited), "", false
+}
+
+// TestFormalModel_STWShrinkZeroAtomicProcPin exhaustively verifies the
+// STW-shrink + zero-atomic rtSyncProcPin/rtSyncProcUnpin + foreign C thread
+// P-acquisition protocol and confirms all 4 negative mutants are caught.
+func TestFormalModel_STWShrinkZeroAtomicProcPin(t *testing.T) {
+	states, viol, dl := exploreSTWShrinkPinModel(stwPinMutantNone)
+	if viol != "" || dl {
+		t.Fatalf("reference STW-shrink procPin model failed (%d states): viol=%q deadlock=%v", states, viol, dl)
+	}
+	if states < 100 {
+		t.Fatalf("state space unexpectedly small: %d", states)
+	}
+	t.Logf("STW-shrink zero-atomic procPin BFS model PASSED: %d reachable states, 0 violations, 0 deadlocks", states)
+
+	for _, tc := range []struct {
+		name      string
+		mut       stwPinMutant
+		wantMatch string
+	}{
+		{"Mutant1_ShrinkWithoutSTW", stwPinMutantShrinkWithoutSTW, "Invariant 2"},
+		{"Mutant2_ForeignSkipsPAcquire", stwPinMutantForeignSkipsPAcquire, "Invariant 1"},
+		{"Mutant3_STWBreaksPinLock", stwPinMutantSTWBreaksPinLock, "Invariant 2"},
+		{"Mutant4_ShrinkSkipsDetachP", stwPinMutantShrinkSkipsDetachP, "Invariant 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms, mv, mdl := exploreSTWShrinkPinModel(tc.mut)
+			if mv == "" && !mdl {
+				t.Fatalf("mutant %s unexpectedly passed (%d states)", tc.name, ms)
+			}
+			if !strings.Contains(mv, tc.wantMatch) {
+				t.Fatalf("mutant %s failed with %q (dl=%v), want match %q", tc.name, mv, mdl, tc.wantMatch)
+			}
+			t.Logf("mutant %s rejected cleanly (%d states): %s", tc.name, ms, mv)
 		})
 	}
 }
