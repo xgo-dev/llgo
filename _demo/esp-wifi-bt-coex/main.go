@@ -133,7 +133,7 @@ func main() {
 		println("FAIL Connect:", err.Error())
 		return
 	}
-	println("PASS a2dp connected")
+	println("PASS a2dp connected, handle:", int(conn))
 	if err := a2dpsrc.SetConfig(conn, sampleRate, 2); err != nil {
 		println("FAIL SetConfig:", err.Error())
 		return
