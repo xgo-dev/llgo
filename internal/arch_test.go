@@ -74,6 +74,8 @@ var packageLayerRules = map[string]layerRule{
 	},
 
 	// Internal strictly one-way compiler pipeline
+	"internal/pgo":                        {stdlibOnly: true},
+	"internal/cover":                      {stdlibOnly: true},
 	"internal/bincodec":                   {stdlibOnly: true},
 	"internal/bitvec":                     {stdlibOnly: true},
 	"internal/debugabi":                   {stdlibOnly: true},
@@ -108,7 +110,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/goir":                       {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
 	"internal/ipa":                        {allowedModuleImports: []string{"internal/bincodec", "internal/goir"}},
 	"internal/opt/devirtualize":           {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
-	"internal/opt/inline":                 {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract"}},
+	"internal/opt/inline":                 {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract", "internal/pgo"}},
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/preempt":                {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/prove":                  {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
@@ -134,8 +136,8 @@ var packageLayerRules = map[string]layerRule{
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/test2json"}},
-	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/midway", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
+	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/cover", "internal/test2json"}},
+	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/midway", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/cover", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay"}},
 	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},

@@ -54,6 +54,8 @@ type cliFlags struct {
 	asan                bool
 	msan                bool
 	cover               bool
+	coverMode           string
+	coverPkg            string
 	pgo                 string
 	llvmPGO             string
 	pthreadStackSize    byteSizeFlag
@@ -240,8 +242,10 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.debugInfo, "g", false, "emit DWARF debug information")
 	fs.BoolVar(&f.race, "race", false, "enable thread sanitizer instrumentation")
 	fs.BoolVar(&f.asan, "asan", false, "enable address sanitizer instrumentation")
-	fs.BoolVar(&f.cover, "cover", false, "enable coverage instrumentation (not yet supported)")
-	fs.StringVar(&f.pgo, "pgo", "", "Go CPU pprof profile path (not yet supported)")
+	fs.BoolVar(&f.cover, "cover", false, "enable coverage analysis")
+	fs.StringVar(&f.coverMode, "covermode", "", "set mode for coverage analysis: set, count, atomic (default set, or atomic with -race)")
+	fs.StringVar(&f.coverPkg, "coverpkg", "", "comma-separated list of package patterns to apply coverage analysis to")
+	fs.StringVar(&f.pgo, "pgo", "", "enable profile-guided optimization: off, auto, or path to CPU pprof file")
 	fs.StringVar(&f.llvmPGO, "llvmpgo", "", "LLVM IR PGO mode or .profdata path")
 	fs.IntVar(&f.jobs, "j", 0, "parallel build jobs")
 	fs.IntVar(&f.jobs, "p", 0, "parallel build jobs (alias for -j)")
@@ -266,11 +270,11 @@ func (f *cliFlags) validate() error {
 	if f.jobs < 0 {
 		return fmt.Errorf("parallel build jobs must be >= 0 (got %d)", f.jobs)
 	}
-	if f.cover {
-		return errors.New("-cover coverage instrumentation is not yet supported")
-	}
-	if pgo := strings.TrimSpace(f.pgo); pgo != "" && !strings.EqualFold(pgo, "off") {
-		return fmt.Errorf("-pgo=%q is not yet supported (omit -pgo or pass -pgo=off)", f.pgo)
+	coverEnabled := f.cover || strings.TrimSpace(f.coverMode) != "" || strings.TrimSpace(f.coverPkg) != ""
+	if coverEnabled {
+		if _, err := build.ResolveCoverMode(f.coverMode, f.race); err != nil {
+			return err
+		}
 	}
 	if lto := strings.ToLower(strings.TrimSpace(f.lto)); lto != "" && lto != "off" && lto != "thin" && lto != "full" {
 		return fmt.Errorf("unsupported -lto %q (expected off|thin|full)", f.lto)
@@ -432,6 +436,18 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	if overlayFile != "" {
 		overlayFile = resolvePathFromDir(dir, overlayFile)
 	}
+	coverEnabled := f.cover || strings.TrimSpace(f.coverMode) != "" || strings.TrimSpace(f.coverPkg) != ""
+	var coverMode string
+	if coverEnabled {
+		coverMode, err = build.ResolveCoverMode(f.coverMode, f.race)
+		if err != nil {
+			return build.Config{}, err
+		}
+	}
+	pgoProfile := strings.TrimSpace(f.pgo)
+	if pgoProfile != "" && !strings.EqualFold(pgoProfile, "off") && !strings.EqualFold(pgoProfile, "auto") {
+		pgoProfile = resolvePathFromDir(dir, pgoProfile)
+	}
 	cfg := build.Config{
 		Dir:              dir,
 		OutputPath:       f.output,
@@ -461,6 +477,10 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		Race:             f.race,
 		ASan:             f.asan,
 		MSan:             f.msan,
+		Cover:            coverEnabled,
+		CoverMode:        coverMode,
+		CoverPkg:         build.ParseCoverPkg(f.coverPkg),
+		PGOProfile:       pgoProfile,
 		PthreadStackSize: f.pthreadStackSize.value,
 		ForceEspClang:    f.forceEspClang,
 		LLVMPGO:          f.llvmPGO,

@@ -94,11 +94,11 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 		t.Fatalf("expected llgo run -o rejection with code 2, got %d stderr=%q", code, errBuf.String())
 	}
 
-	// Unsupported flags (-cover, -pgo) must fail explicitly, never be silently ignored.
+	// Invalid -covermode and missing -pgo files must fail explicitly.
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"build", "-cover", "."}, nil, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "-cover") {
-		t.Fatalf("expected -cover rejection, code=%d stderr=%q", code, errBuf.String())
+	if code := runCLI([]string{"build", "-covermode=bogus", "."}, nil, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "-covermode") {
+		t.Fatalf("expected -covermode rejection, code=%d stderr=%q", code, errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()

@@ -19,6 +19,8 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/midway"
+	"github.com/xgo-dev/llgo/internal/opt/inline"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/packages"
@@ -96,6 +98,9 @@ type preparedBuild struct {
 	reachableOrder   []string
 	ldSpec           build.LDFlagsSpec
 	pkgOverrides     map[string]map[string]string
+	pgoProfile       *pgo.Profile
+	pgoDigest        [32]byte
+	pgoUnbind        func()
 	diags            []diag.Diagnostic
 }
 
@@ -163,11 +168,21 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		return nil, errors.New("dag: pattern matched zero packages")
 	}
 	entryNode := graph.Roots[0]
+	spec, pgoProf, pgoDigest, pgoUnbind, err := setupBuildPGOAndCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, graph, preloaded)
+	if err != nil {
+		return nil, err
+	}
+	keepPGO := false
+	defer func() {
+		if !keepPGO {
+			pgoUnbind()
+		}
+	}()
 
 	var entryParsed *parsedNodeFiles
 	// Entry specialization: rewrite statically safe fmt, encoding/binary, and
 	// encoding/json calls on the entry root and prune dead stdlib subgraphs.
-	if hasSpecializableImport(graph, entryNode) && len(entryNode.GoFiles) > 0 {
+	if !isBuildCoverEnabled(cfg) && hasSpecializableImport(graph, entryNode) && len(entryNode.GoFiles) > 0 {
 		specStart := time.Now()
 		if parsed, perr := d.parseNodeGoFiles(entryNode, spec, effectiveOverlay); perr == nil && len(parsed.files) > 0 {
 			specASTs := make([]*ast.File, len(parsed.files))
@@ -279,7 +294,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir)
+				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), inline.PGOInlineCostLimit(spec, pkgPath))
 
 				if !cfg.ForceRebuild {
 					if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
@@ -457,7 +472,9 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
 		return nil, err
 	}
-	prep.spec = applySanitizerCFlags(spec, cfg)
+	prep.spec, prep.pgoUnbind = finalizeBuildSpecPGO(spec, cfg, pgoProf, pgoUnbind)
+	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
+	keepPGO = true
 	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil
 }
@@ -579,14 +596,15 @@ func (d *Driver) compileStage12Package(
 	// Stage 2: Canonical GoIR (100% -ldflags -X free).
 	s2Start := time.Now()
 	gpkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        node.Scope(),
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-		EmbedFiles:   embeds,
-		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
+		Dirs:          fileDirs,
+		GOOS:          spec.GOOS,
+		GOARCH:        spec.GOARCH,
+		Scope:         node.Scope(),
+		GoWordSize:    spec.WordSize(),
+		PhysAddrSize:  spec.PtrSize(),
+		EmbedFiles:    embeds,
+		MaxInlineCost: inline.PGOInlineCostLimit(spec, pkgPath),
+		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}, tpkg, fset, astFiles, info)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)

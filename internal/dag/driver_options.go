@@ -6,15 +6,21 @@ import (
 	"fmt"
 	"go/token"
 	"go/version"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/cover"
+	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 type parsedNodeFiles struct {
@@ -77,11 +83,15 @@ func validateBuildConfig(cfg build.Config) error {
 	if !cfg.DebugArtifact.Valid() {
 		return fmt.Errorf("dag: invalid debug artifact mode %d", uint8(cfg.DebugArtifact))
 	}
-	if cfg.Cover {
-		return errors.New("dag: -cover coverage instrumentation is not yet supported")
+	if isBuildCoverEnabled(cfg) {
+		if _, err := build.ResolveCoverMode(cfg.CoverMode, cfg.Race); err != nil {
+			return fmt.Errorf("dag: %w", err)
+		}
 	}
-	if pgo := strings.TrimSpace(cfg.PGOProfile); pgo != "" && !strings.EqualFold(pgo, "off") {
-		return fmt.Errorf("dag: -pgo=%q is not yet supported (omit -pgo or pass -pgo=off)", cfg.PGOProfile)
+	if pgoVal := strings.TrimSpace(cfg.PGOProfile); pgoVal != "" && !strings.EqualFold(pgoVal, "off") && !strings.EqualFold(pgoVal, "auto") {
+		if _, _, err := pgo.ResolvePath(pgoVal, cfg.Dir, ""); err != nil {
+			return fmt.Errorf("dag: -pgo=%q: %w", cfg.PGOProfile, err)
+		}
 	}
 	if _, err := parseLTOMode(cfg.LTO); err != nil {
 		return err
@@ -243,4 +253,231 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 		Overlay:     effectiveOverlay,
 	}
 	return pkgCfg.LoadGraph(patterns...)
+}
+
+func isBuildCoverEnabled(cfg build.Config) bool {
+	return cfg.Cover || strings.TrimSpace(cfg.CoverMode) != "" || len(cfg.CoverPkg) > 0
+}
+
+func resolveBuildPGO(cfg build.Config, entryNode *packages.GraphNode) (*pgo.Profile, [32]byte, error) {
+	mainDir := ""
+	if entryNode != nil && strings.TrimSpace(entryNode.Dir) != "" {
+		mainDir = entryNode.Dir
+		if filepath.Base(mainDir) == "__llgo_testmain__.test" {
+			mainDir = filepath.Dir(mainDir)
+		}
+	}
+	resolved, enabled, err := pgo.ResolvePath(cfg.PGOProfile, cfg.Dir, mainDir)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("dag: -pgo=%q: %w", cfg.PGOProfile, err)
+	}
+	if !enabled {
+		return nil, [32]byte{}, nil
+	}
+	prof, digest, err := pgo.LoadFile(resolved)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("dag: -pgo=%q: %w", cfg.PGOProfile, err)
+	}
+	return prof, digest, nil
+}
+
+func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
+	if spec == nil || prof == nil {
+		return spec, func() {}
+	}
+	cp := *spec
+	return &cp, inline.BindPGO(&cp, prof)
+}
+
+func setupBuildPGOAndCover(
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveTags []string,
+	effectiveOverlay map[string][]byte,
+	graph *packages.Graph,
+	preloaded *packages.Graph,
+) (*target.Spec, *pgo.Profile, [32]byte, func(), error) {
+	pgoProf, pgoDigest, err := resolveBuildPGO(cfg, graph.Roots[0])
+	if err != nil {
+		return spec, nil, [32]byte{}, func() {}, err
+	}
+	boundSpec, unbind := bindBuildPGO(spec, pgoProf)
+	if isBuildCoverEnabled(cfg) && preloaded == nil {
+		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, graph); err != nil {
+			unbind()
+			return spec, nil, [32]byte{}, func() {}, err
+		}
+	}
+	return boundSpec, pgoProf, pgoDigest, unbind, nil
+}
+
+func finalizeBuildSpecPGO(spec *target.Spec, cfg build.Config, prof *pgo.Profile, unbind func()) (*target.Spec, func()) {
+	finalSpec := applySanitizerCFlags(spec, cfg)
+	if finalSpec != spec && prof != nil {
+		if unbind != nil {
+			unbind()
+		}
+		return bindBuildPGO(finalSpec, prof)
+	}
+	return finalSpec, unbind
+}
+
+func mixL2InlineCostKey(l2Key [32]byte, maxInlineCost int32) [32]byte {
+	if maxInlineCost <= 0 {
+		return l2Key
+	}
+	h := sha256.New()
+	writeLenStr(h, "llgo-l2-pgo-inl-v1")
+	h.Write(l2Key[:])
+	writeU64(h, uint64(maxInlineCost))
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func mixCodegenPGOAndCoverDigest(base [32]byte, cfg build.Config, pgoDigest [32]byte) [32]byte {
+	coverOn := isBuildCoverEnabled(cfg)
+	if pgoDigest == ([32]byte{}) && !coverOn {
+		return base
+	}
+	h := sha256.New()
+	writeLenStr(h, "llgo-codegen-pgo-cover-v1")
+	h.Write(base[:])
+	h.Write(pgoDigest[:])
+	h.Write([]byte{boolByte(coverOn)})
+	if coverOn {
+		mode, _ := build.ResolveCoverMode(cfg.CoverMode, cfg.Race)
+		writeLenStr(h, mode)
+		pkgs := slices.Clone(cfg.CoverPkg)
+		slices.Sort(pkgs)
+		writeU64(h, uint64(len(pkgs)))
+		for _, p := range pkgs {
+			writeLenStr(h, p)
+		}
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func instrumentBuildGraphForCover(
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveTags []string,
+	effectiveOverlay map[string][]byte,
+	graph *packages.Graph,
+) error {
+	if !isBuildCoverEnabled(cfg) || graph == nil {
+		return nil
+	}
+	mode, err := cover.ResolveMode(cfg.CoverMode, cfg.Race)
+	if err != nil {
+		return fmt.Errorf("dag: %w", err)
+	}
+
+	var explicitPkgs map[string]bool
+	if len(cfg.CoverPkg) > 0 {
+		pkgCfg := packages.Config{
+			Dir:         cfg.Dir,
+			Target:      spec,
+			GoToolchain: goTC,
+			BuildTags:   effectiveTags,
+			ModMode:     cfg.ModMode,
+			ModFile:     cfg.ModFile,
+			ModCacheRW:  cfg.ModCacheRW,
+			Overlay:     effectiveOverlay,
+			Mode:        packages.NeedName,
+		}
+		loaded, err := pkgCfg.Load(cfg.CoverPkg...)
+		if err != nil {
+			return fmt.Errorf("dag: load -coverpkg packages: %w", err)
+		}
+		explicitPkgs = make(map[string]bool, len(loaded))
+		for _, p := range loaded {
+			if p != nil && p.PkgPath != "" {
+				explicitPkgs[p.PkgPath] = true
+			}
+		}
+	}
+
+	needAtomicPkg := false
+	nodeIDs := make([]string, 0, len(graph.Nodes))
+	for id := range graph.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	slices.Sort(nodeIDs)
+
+	for _, id := range nodeIDs {
+		node := graph.Nodes[id]
+		if node == nil || cover.ShouldSkipPackage(node.PkgPath, mode) {
+			continue
+		}
+		if explicitPkgs != nil {
+			if !explicitPkgs[node.PkgPath] {
+				continue
+			}
+		} else if node.IsStd() {
+			continue
+		}
+
+		files := slices.Clone(node.GoFiles)
+		slices.Sort(files)
+		pkgChanged := false
+		for _, gf := range files {
+			if strings.HasSuffix(filepath.Base(gf), "_test.go") {
+				continue
+			}
+			raw, err := readSourceBytes(gf, node, effectiveOverlay)
+			if err != nil {
+				return fmt.Errorf("dag: read %s for coverage: %w", gf, err)
+			}
+			displayName := cover.DisplayFileName(node.PkgPath, gf)
+			res, err := cover.InstrumentFile(node.PkgPath, gf, displayName, raw, mode)
+			if err != nil {
+				return fmt.Errorf("dag: instrument %s: %w", gf, err)
+			}
+			if !res.Changed {
+				continue
+			}
+			if node.SourceOverlay == nil {
+				node.SourceOverlay = make(map[string][]byte, len(files))
+			} else {
+				node.SourceOverlay = maps.Clone(node.SourceOverlay)
+			}
+			node.SourceOverlay[gf] = res.Source
+			pkgChanged = true
+		}
+		if pkgChanged && mode == cover.ModeAtomic && node.PkgPath != "sync/atomic" {
+			if !slices.Contains(node.Imports, "sync/atomic") {
+				node.Imports = append(node.Imports, "sync/atomic")
+				slices.Sort(node.Imports)
+			}
+			needAtomicPkg = true
+		}
+	}
+
+	if needAtomicPkg && graph.Nodes["sync/atomic"] == nil {
+		pkgCfg := packages.Config{
+			Dir:         cfg.Dir,
+			Target:      spec,
+			GoToolchain: goTC,
+			BuildTags:   effectiveTags,
+			ModMode:     cfg.ModMode,
+			ModFile:     cfg.ModFile,
+			ModCacheRW:  cfg.ModCacheRW,
+			Overlay:     effectiveOverlay,
+		}
+		atomicGraph, err := pkgCfg.LoadGraph("sync/atomic")
+		if err != nil {
+			return fmt.Errorf("dag: load sync/atomic for -covermode=atomic: %w", err)
+		}
+		for id, n := range atomicGraph.Nodes {
+			if graph.Nodes[id] == nil {
+				graph.Nodes[id] = n
+			}
+		}
+	}
+	return nil
 }

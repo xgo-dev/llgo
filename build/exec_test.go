@@ -105,6 +105,32 @@ func TestBuildExecArgsTestFlags(t *testing.T) {
 	if !slices.Equal(args, want) {
 		t.Fatalf("buildExecArgs(test) mismatch:\ngot:  %q\nwant: %q", args, want)
 	}
+
+	covArgs := buildExecArgs("test", Config{
+		Cover:      true,
+		CoverMode:  "atomic",
+		CoverPkg:   []string{"./a", "./b"},
+		PGOProfile: "auto",
+		Test: TestOptions{
+			CoverProfile: "cov.out",
+		},
+	}, []string{"./..."})
+	for _, flag := range []string{"-cover", "-covermode=atomic", "-coverpkg=./a,./b", "-pgo=auto", "-coverprofile=cov.out"} {
+		if !slices.Contains(covArgs, flag) {
+			t.Fatalf("buildExecArgs(test cover/pgo) missing %q in %q", flag, covArgs)
+		}
+	}
+
+	buildCovArgs := buildExecArgs("build", Config{
+		Cover:      true,
+		CoverMode:  "count",
+		PGOProfile: "cpu.pprof",
+	}, []string{"."})
+	for _, flag := range []string{"-cover", "-covermode=count", "-pgo=cpu.pprof"} {
+		if !slices.Contains(buildCovArgs, flag) {
+			t.Fatalf("buildExecArgs(build cover/pgo) missing %q in %q", flag, buildCovArgs)
+		}
+	}
 }
 
 func TestBuildExecArgsForwardsFullTargetConfig(t *testing.T) {

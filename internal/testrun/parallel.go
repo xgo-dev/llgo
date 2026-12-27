@@ -20,6 +20,8 @@ const maxParallelTestPackages = 4
 type testHarnessKey struct {
 	goVersion   string
 	needReflect bool
+	needCover   bool
+	needAtomic  bool
 }
 
 type testHarnessEntry struct {
@@ -47,13 +49,17 @@ func (c *testHarnessCache) get(
 	virtualDir string,
 	goVersion string,
 	needReflect bool,
+	needCover bool,
+	needAtomic bool,
 ) (*packages.Graph, error) {
 	if c == nil {
-		return loadTestHarnessGraph(cfg, spec, goTC, effectiveOverlay, virtualDir, needReflect)
+		return loadTestHarnessGraphWithCover(cfg, spec, goTC, effectiveOverlay, virtualDir, needReflect, needCover, needAtomic)
 	}
 	key := testHarnessKey{
 		goVersion:   goVersion,
 		needReflect: needReflect,
+		needCover:   needCover,
+		needAtomic:  needAtomic,
 	}
 	c.mu.Lock()
 	if ent, ok := c.entries[key]; ok {
@@ -65,7 +71,7 @@ func (c *testHarnessCache) get(
 	c.entries[key] = ent
 	c.mu.Unlock()
 
-	ent.graph, ent.err = loadTestHarnessGraph(cfg, spec, goTC, effectiveOverlay, virtualDir, needReflect)
+	ent.graph, ent.err = loadTestHarnessGraphWithCover(cfg, spec, goTC, effectiveOverlay, virtualDir, needReflect, needCover, needAtomic)
 	if ent.err != nil {
 		c.mu.Lock()
 		if c.entries[key] == ent {
@@ -114,6 +120,8 @@ func runTargetsParallel(
 	targets []*testTarget,
 	multiPkg bool,
 	harness *testHarnessCache,
+	covState *testCoverState,
+	perPkgProfiles []string,
 	workers int,
 	perPkgJobs int,
 ) ([]*build.TestResult, error) {
@@ -188,7 +196,7 @@ func runTargetsParallel(
 	if cfg.Test.Stdout != nil {
 		warmCfg.Test.Stdout = &warmOut
 	}
-	warmRes, warmErr := runSinglePackageTest(ctx, host, warmCfg, spec, goTC, effectiveOverlay, testsGraph, targets[warmIdx], multiPkg, harness)
+	warmRes, warmErr := runSinglePackageTest(ctx, host, warmCfg, spec, goTC, effectiveOverlay, testsGraph, targets[warmIdx], multiPkg, harness, covState, perPkgProfiles[warmIdx])
 	mu.Lock()
 	slots[warmIdx] = targetSlot{
 		done: true,
@@ -235,7 +243,7 @@ func runTargetsParallel(
 				if cfg.Test.Stdout != nil {
 					pkgCfg.Test.Stdout = &outBuf
 				}
-				res, err := runSinglePackageTest(pCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph, targets[idx], multiPkg, harness)
+				res, err := runSinglePackageTest(pCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph, targets[idx], multiPkg, harness, covState, perPkgProfiles[idx])
 				mu.Lock()
 				slots[idx] = targetSlot{
 					done: true,

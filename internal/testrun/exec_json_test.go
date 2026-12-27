@@ -35,6 +35,7 @@ func TestBuildTestBinaryArgsStandardFlags(t *testing.T) {
 	want := []string{
 		"-test.v=test2json",
 		"-test.run=TestA",
+		"-test.timeout=10m0s",
 		"-test.fullpath",
 		"-test.shuffle=123",
 		"-test.outputdir=" + wantOutDir,

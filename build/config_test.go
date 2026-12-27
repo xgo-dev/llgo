@@ -121,3 +121,24 @@ func TestExecDriverRejectsUnsupportedCRTOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverModeAndPkgParsing(t *testing.T) {
+	if got, err := ResolveCoverMode("", false); err != nil || got != "set" {
+		t.Fatalf("ResolveCoverMode(\"\", false) = (%q, %v), want (set, nil)", got, err)
+	}
+	if got, err := ResolveCoverMode("", true); err != nil || got != "atomic" {
+		t.Fatalf("ResolveCoverMode(\"\", true) = (%q, %v), want (atomic, nil)", got, err)
+	}
+	if got, err := ResolveCoverMode("count", false); err != nil || got != "count" {
+		t.Fatalf("ResolveCoverMode(\"count\", false) = (%q, %v), want (count, nil)", got, err)
+	}
+	if _, err := ResolveCoverMode("set", true); err == nil {
+		t.Fatal("expected error for set mode with -race")
+	}
+	if _, err := ResolveCoverMode("bogus", false); err == nil {
+		t.Fatal("expected error for invalid covermode")
+	}
+	if got := ParseCoverPkg(" ./a , ./b ,, ./... "); !slices.Equal(got, []string{"./a", "./b", "./..."}) {
+		t.Fatalf("ParseCoverPkg = %q", got)
+	}
+}

@@ -589,6 +589,73 @@ func TestTestBinaryLDFlagsInjection(t *testing.T) {
 	}
 }
 
+func TestDefaultTestTimeoutAndOverrides(t *testing.T) {
+	t.Run("default_10m0s", func(t *testing.T) {
+		args := buildTestBinaryArgs(build.TestOptions{})
+		if !slices.Contains(args, "-test.timeout=10m0s") {
+			t.Fatalf("omitted -timeout args = %q, want -test.timeout=10m0s", args)
+		}
+	})
+	t.Run("explicit_zero_disables_timeout", func(t *testing.T) {
+		args := buildTestBinaryArgs(build.TestOptions{Timeout: "0"})
+		if !slices.Contains(args, "-test.timeout=0") || slices.Contains(args, "-test.timeout=10m0s") {
+			t.Fatalf("explicit -timeout=0 args = %q, want -test.timeout=0", args)
+		}
+	})
+	t.Run("explicit_30s", func(t *testing.T) {
+		args := buildTestBinaryArgs(build.TestOptions{Timeout: "30s"})
+		if !slices.Contains(args, "-test.timeout=30s") || slices.Contains(args, "-test.timeout=10m0s") {
+			t.Fatalf("explicit -timeout=30s args = %q, want -test.timeout=30s", args)
+		}
+	})
+}
+
+func TestGenerateTestMainWithCoverParsesAndFormats(t *testing.T) {
+	dt := &discoveredTests{
+		PkgPath:            "example.com/pkg",
+		InternalImportPath: "example.com/pkg",
+		ImportTest:         true,
+		NeedTest:           true,
+		Tests:              []discoveredTestFunc{{PkgAlias: "_test", Name: "TestOne"}},
+	}
+	cov := &testMainCoverInfo{
+		Mode:        "atomic",
+		CoveredDesc: " in example.com/pkg, example.com/dep",
+		ExtraImports: []coveredImport{
+			{Alias: "_cover0", ImportPath: "example.com/dep"},
+		},
+		Files: []coveredFileRef{
+			{FileName: "example.com/pkg/a.go", PkgAlias: "_test", VarName: "GoCover_111111111111"},
+			{FileName: "example.com/dep/b.go", PkgAlias: "_cover0", VarName: "GoCover_222222222222"},
+		},
+	}
+	src, err := generateTestMainSourceWithCover(dt, cov)
+	if err != nil {
+		t.Fatalf("generateTestMainSourceWithCover: %v", err)
+	}
+	fset := token.NewFileSet()
+	if _, err := goparser.ParseFile(fset, "_testmain.go", src, goparser.AllErrors); err != nil {
+		t.Fatalf("parse _testmain.go: %v\n%s", err, src)
+	}
+	if _, err := format.Source(src); err != nil {
+		t.Fatalf("format _testmain.go: %v\n%s", err, src)
+	}
+	text := string(src)
+	for _, want := range []string{
+		`"sync/atomic"`,
+		`_cover0 "example.com/dep"`,
+		`testdeps.Cover = true`,
+		`testdeps.CoverMode = "atomic"`,
+		`testdeps.CoverSnapshotFunc = _llgoCoverSnapshot`,
+		`testdeps.CoverProcessTestDirFunc = _llgoCoverReport`,
+		`atomic.LoadUint32(p)`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("generated _testmain.go missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func writeUnitFile(t *testing.T, dir, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(dir, filepath.FromSlash(rel))
