@@ -99,12 +99,13 @@ type funcLowerer struct {
 	instTypeArgNames  []string
 	resTIDs           []TypeID
 
-	blocks  []*irBlock
-	vals    []*irVal // 1-indexed (vals[0] is nil sentinel)
-	curBlk  int
-	slots   []*localSlot
-	varPtr  map[*gotypes.Var]int // var -> pointer ValueID (*T)
-	varSlot map[*gotypes.Var]int // var -> slotID (for local allocas)
+	blocks        []*irBlock
+	vals          []*irVal // 1-indexed (vals[0] is nil sentinel)
+	curBlk        int
+	slots         []*localSlot
+	varPtr        map[*gotypes.Var]int // var -> pointer ValueID (*T)
+	varSlot       map[*gotypes.Var]int // var -> slotID (for local allocas)
+	variadicElems map[int][]int        // packed variadic slice ValueID -> original element ValueIDs
 
 	// Closure capture environment (when lowering a capturing FuncLit).
 	captures    []closureCapture
