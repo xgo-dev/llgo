@@ -14,12 +14,13 @@
 #   7. _demo/c/cabisret (native C ABI sret demo via llgo run; Unix only)
 #   8. test/simd/... and test/std/simd (GOEXPERIMENT=simd, -O0/-O2 + GODEBUG=simd=0)
 #   9. test/ root package (builtin print formatting probe)
+#  10. test/debug (CLI validation, hardware opt-in guard, embedded cortex-m3 DWARF build, live LLDB/GDB sessions & plugin ABI guards)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
 #   - test/buildcache/test.sh     : expects legacy -compiler-verbose CACHE snapshots (dev uses -v + internal/diskcache)
 #   - test/cgo (root pkg)         : narrow.go unresolved C.narrow_s8 / testdata/allthreadsownership legacy LLGoFiles / lib/c c_test
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
-#   - test/debug/*                : requires llgo debug CLI / debugger session integration
+#   - test/debug/{native,runtime,embedded/runtest.py,wasi,wasm} : sub-fixtures pending retired LLGoFiles/C.llgo_traceback_* cleanup, native __llgo_debugger_abi_v1 emission, embedded extra-files, or custom WASI/Chrome hosts
 #   - test/sizebuild/runtest.py   : requires -deadcodedrop / -globaldce flags not yet wired in dev cmd/llgo
 #   - test/wasm/{reflect-method-alias,frontendcache,optimization} : reflect alias mismatch or main-only fixtures
 #   - _demo/c/* (other 17 dirs)   : depend on retired github.com/goplus/lib/c, LLGoFiles, or LLGoPackage
@@ -237,6 +238,17 @@ echo "==> [compat-extras] 9. test/ root (builtin print probe)"
 SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| test/ root (builtin print) | 1 package | ${SEC}s |")
 echo "==> [compat-extras] test/ root passed (${SEC}s)"
+
+# 10. test/debug (CLI validation, hardware opt-in guard, embedded DWARF build, live LLDB/GDB sessions)
+T0="$(date +%s)"
+echo "==> [compat-extras] 10. test/debug"
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 ./debug
+)
+SEC=$(( $(date +%s) - T0 ))
+SUMMARY_ROWS+=("| test/debug | CLI + hardware + embedded + live debugger | ${SEC}s |")
+echo "==> [compat-extras] test/debug passed (${SEC}s)"
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))
 echo "==> [compat-extras] ALL EXTRAS PASSED (${TOTAL_SEC}s total)"

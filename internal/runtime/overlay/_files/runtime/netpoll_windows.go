@@ -15,11 +15,6 @@ const (
 	winNetpollKeyReadyTag = uintptr(2)
 	winNetpollKeySignal   = uintptr(3)
 	winNetpollKeyTagMask  = uintptr(3)
-
-	winPollStaticCap     = 4096
-	winPollSlotTombstone = uintptr(1)
-	winPollDoneRead      = uint32(1)
-	winPollDoneWrite     = uint32(2)
 )
 
 // winOverlapped matches Win32 OVERLAPPED and GOROOT syscall.Overlapped.
@@ -47,32 +42,13 @@ type winOverlappedEntry struct {
 	qty      uint32
 }
 
-// winPollSlot tracks whether the Windows IOCP completion packet for an active
-// overlapped read or write on pollDesc ctx has been dequeued. Go's
-// internal/poll/fd_windows.go calls CancelIoEx + runtime_pollWaitCanceled on
-// deadline/close and immediately invokes WSAGetOverlappedResult(..., fWait=false)
-// and recycles its operation struct, so runtime_pollWaitCanceled must wait until
-// the actual IOCP completion arrives.
-type winPollSlot struct {
-	ctx   uintptr // 0 = empty, 1 = tombstone, else *pollDesc address
-	flags uint32  // bit 0 = 'r' completed, bit 1 = 'w' completed
-}
-
 var (
 	winIOCP           uint64
 	winNetpollWakeSig uint32
 	winPollEntries    [64]winOverlappedEntry
 	rtWinSigWaitG     unsafe.Pointer
-
-	winPollStateLock rtMutex
-	winPollStatic    [winPollStaticCap]winPollSlot
-	winPollDynBase   unsafe.Pointer
-	winPollDynCap    uintptr
-	winPollDynBytes  uintptr
-	winPollUsed      uintptr
-	winPollTomb      uintptr
-	winCancelSeq     uint32
-	winCancelWaiters uint32
+	winCancelSeq      uint32
+	winCancelWaiters  uint32
 )
 
 //llgo:nonblocking
@@ -89,240 +65,48 @@ func winGetQueuedCompletionStatusEx(port uintptr, entries unsafe.Pointer, count 
 func winPostQueuedCompletionStatus(port uintptr, transferred uint32, completionKey uintptr, overlapped unsafe.Pointer) int32
 
 //go:nosplit
-func winPollModeMask(mode int) uint32 {
-	switch mode {
-	case 'r':
-		return winPollDoneRead
-	case 'w':
-		return winPollDoneWrite
-	case 'r' + 'w':
-		return winPollDoneRead | winPollDoneWrite
-	default:
-		return 0
-	}
-}
-
-//go:nosplit
-func winPollTableLocked() (unsafe.Pointer, uintptr) {
-	if winPollDynBase != nil {
-		return winPollDynBase, winPollDynCap
-	}
-	return unsafe.Pointer(&winPollStatic), winPollStaticCap
-}
-
-//go:nosplit
-func winPollSlotAt(base unsafe.Pointer, idx uintptr) *winPollSlot {
-	return (*winPollSlot)(unsafe.Add(base, idx*unsafe.Sizeof(winPollSlot{})))
-}
-
-//go:nosplit
-func winPollHash(ctx, mask uintptr) uintptr {
-	h := (ctx >> 4) ^ (ctx >> 16)
-	return h & mask
-}
-
-//go:nosplit
-func winPollRehashLocked() {
-	oldBase, oldCap := winPollTableLocked()
-	newCap := oldCap
-	if winPollUsed*2 >= oldCap {
-		newCap = oldCap * 2
-	}
-	newBytes := newCap * unsafe.Sizeof(winPollSlot{})
-	if rem := newBytes & 4095; rem != 0 {
-		newBytes += 4096 - rem
-	}
-	newBase := osAllocPages(newBytes)
-	if newBase == nil {
-		return
-	}
-	newMask := newCap - 1
-	for i := uintptr(0); i < oldCap; i++ {
-		s := winPollSlotAt(oldBase, i)
-		if s.ctx <= winPollSlotTombstone {
-			continue
-		}
-		idx := winPollHash(s.ctx, newMask)
-		for {
-			dst := winPollSlotAt(newBase, idx)
-			if dst.ctx == 0 {
-				*dst = *s
-				break
-			}
-			idx = (idx + 1) & newMask
-		}
-	}
-	prevDyn := winPollDynBase
-	prevBytes := winPollDynBytes
-	winPollDynBase = newBase
-	winPollDynCap = newCap
-	winPollDynBytes = newBytes
-	winPollTomb = 0
-	if prevDyn != nil {
-		osFreePages(prevDyn, prevBytes)
-	}
-}
-
-//go:nosplit
-func winPollFindOrInsertLocked(ctx uintptr, insert bool) *winPollSlot {
-	if ctx <= winPollSlotTombstone {
-		return nil
-	}
-	if insert {
-		_, capN := winPollTableLocked()
-		if (winPollUsed+winPollTomb+1)*2 >= capN {
-			winPollRehashLocked()
-		}
-	}
-	base, capN := winPollTableLocked()
-	mask := capN - 1
-	idx := winPollHash(ctx, mask)
-	var firstTomb *winPollSlot
-	for probe := uintptr(0); probe < capN; probe++ {
-		s := winPollSlotAt(base, idx)
-		if s.ctx == ctx {
-			return s
-		}
-		if s.ctx == 0 {
-			if !insert {
-				return nil
-			}
-			dst := s
-			if firstTomb != nil {
-				dst = firstTomb
-				winPollTomb--
-			}
-			dst.ctx = ctx
-			dst.flags = 0
-			winPollUsed++
-			return dst
-		}
-		if s.ctx == winPollSlotTombstone && firstTomb == nil {
-			firstTomb = s
-		}
-		idx = (idx + 1) & mask
-	}
-	if insert && firstTomb != nil {
-		firstTomb.ctx = ctx
-		firstTomb.flags = 0
-		winPollTomb--
-		winPollUsed++
-		return firstTomb
-	}
-	return nil
-}
-
-//go:nosplit
-func winPollTrackOpen(ctx uintptr) {
-	if ctx <= winPollSlotTombstone {
-		return
-	}
-	winPollStateLock.lock()
-	if s := winPollFindOrInsertLocked(ctx, true); s != nil {
-		s.flags = 0
-	}
-	winPollStateLock.unlock()
-}
-
-//go:nosplit
-func winPollTrackReset(ctx uintptr, mode int) {
-	bit := winPollModeMask(mode)
-	if ctx <= winPollSlotTombstone || bit == 0 {
-		return
-	}
-	winPollStateLock.lock()
-	if s := winPollFindOrInsertLocked(ctx, true); s != nil {
-		s.flags &^= bit
-	}
-	winPollStateLock.unlock()
-}
-
-//go:nosplit
-func winPollTrackComplete(ctx uintptr, mode int) {
-	bit := winPollModeMask(mode)
-	if ctx <= winPollSlotTombstone || bit == 0 {
-		return
-	}
-	winPollStateLock.lock()
-	if s := winPollFindOrInsertLocked(ctx, true); s != nil {
-		s.flags |= bit
-	}
-	winPollStateLock.unlock()
-	rtAtomicXadd32(&winCancelSeq, 1)
-	if rtAtomicLoadSeq32(&winCancelWaiters) > 0 {
-		osFutexWake(&winCancelSeq, 1<<30)
-	}
-}
-
-//go:nosplit
-func winPollTrackConsume(ctx uintptr, mode int) bool {
-	bit := winPollModeMask(mode)
-	if ctx <= winPollSlotTombstone || bit == 0 {
-		return true
-	}
-	winPollStateLock.lock()
-	s := winPollFindOrInsertLocked(ctx, false)
-	if s == nil {
-		winPollStateLock.unlock()
-		return true
-	}
-	if (s.flags & bit) != 0 {
-		s.flags &^= bit
-		winPollStateLock.unlock()
-		return true
-	}
-	winPollStateLock.unlock()
-	return false
-}
-
-//go:nosplit
-func winPollTrackClose(ctx uintptr) {
-	if ctx <= winPollSlotTombstone {
-		return
-	}
-	winPollStateLock.lock()
-	if s := winPollFindOrInsertLocked(ctx, false); s != nil {
-		s.ctx = winPollSlotTombstone
-		s.flags = 0
-		winPollUsed--
-		winPollTomb++
-	}
-	winPollStateLock.unlock()
-}
-
-//go:nosplit
 func netpollCloseCtx(ctx uintptr) {
-	winPollTrackClose(ctx)
 	rtPollClose(ctx)
 }
 
 //go:nosplit
 func netpollResetCtx(ctx uintptr, mode int) int {
-	winPollTrackReset(ctx, mode)
 	return rtPollReset(ctx, mode)
 }
 
+// netpollWaitCanceled blocks until the Windows IOCP completion packet for a
+// canceled overlapped operation on (ctx, mode) has been dequeued and processed
+// by rtPollCollectOne (publishing pollReadyPtr() into pd.rg/pd.wg), then
+// atomically consumes pollReadyPtr() before returning. Using pd.rg/pd.wg as
+// the single atomic completion token (matching Stock Go's
+// poll_runtime_pollWaitCanceled) guarantees both that internal/poll never
+// recycles its operation struct before kernel completion and that no delayed
+// rtPollCollectOne can inject a spurious pollReadyPtr() into a subsequent
+// Read/Write or recycled pollDesc (which would trigger WSA_IO_INCOMPLETE).
+//
 //go:nosplit
 func netpollWaitCanceled(ctx uintptr, mode int) {
-	rtPollWaitCanceled(ctx, mode)
-	if ctx <= winPollSlotTombstone || winPollModeMask(mode) == 0 {
+	if ctx == 0 || (mode != 'r' && mode != 'w') {
 		return
 	}
+	rtPollWaitCanceled(ctx, mode)
+	pd := (*pollDesc)(unsafe.Pointer(ctx))
+	gpp, readyPtr := rtPollSlot(pd, mode), pollReadyPtr()
 	for spins := 0; ; spins++ {
 		seq := rtAtomicLoadSeq32(&winCancelSeq)
-		if winPollTrackConsume(ctx, mode) {
+		if rtAtomicCasPtr(gpp, readyPtr, nil) {
 			return
 		}
 		if rtMultiM == 0 || rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
 			netpollPoll(0)
-			if winPollTrackConsume(ctx, mode) {
+			if rtAtomicCasPtr(gpp, readyPtr, nil) {
 				return
 			}
-		} else if spins > 0 {
-			// Ensure forward progress even if an active netpoll owner is
-			// momentarily between GetQueuedCompletionStatusEx calls.
+		} else if spins > 0 || rtAtomicLoadSeq32(&rtNetpollBusy) == 0 {
+			// Ensure forward progress when an active netpoll owner is not
+			// currently inside GetQueuedCompletionStatusEx.
 			netpollPoll(rtNetpollZeroOwned)
-			if winPollTrackConsume(ctx, mode) {
+			if rtAtomicCasPtr(gpp, readyPtr, nil) {
 				return
 			}
 		}
@@ -330,7 +114,7 @@ func netpollWaitCanceled(ctx uintptr, mode int) {
 			continue
 		}
 		rtAtomicXadd32(&winCancelWaiters, 1)
-		if winPollTrackConsume(ctx, mode) {
+		if rtAtomicCasPtr(gpp, readyPtr, nil) {
 			rtAtomicXadd32(&winCancelWaiters, -1)
 			return
 		}
@@ -387,7 +171,6 @@ func netpollOpen(fd uintptr, pd *pollDesc) int32 {
 		}
 		return 1
 	}
-	winPollTrackOpen(uintptr(unsafe.Pointer(pd)))
 	return 0
 }
 
@@ -520,14 +303,14 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		evCount++
 	}
 	rtAtomicStore32(&rtNetpollBusy, 0)
-	if gotBreak && nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+	if gotBreak && nonBlocking && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 &&
+		(delayNs != rtNetpollZeroOwned || rtAtomicLoadPtr(&rtNetpollOwnerM) != unsafe.Pointer(callerM)) {
 		netpollBreak()
 	}
 	var readyGs [129]*g
 	nReady := 0
 	var delta int32
 	for i := 0; i < evCount; i++ {
-		winPollTrackComplete(uintptr(unsafe.Pointer(readyPDs[i])), readyModes[i])
 		rg, wg, d := rtPollCollectOne(readyPDs[i], readyModes[i])
 		if rg != nil && nReady < len(readyGs) {
 			readyGs[nReady] = rg
@@ -538,6 +321,12 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			nReady++
 		}
 		delta += d
+	}
+	if evCount > 0 {
+		rtAtomicXadd32(&winCancelSeq, 1)
+		if rtAtomicLoadSeq32(&winCancelWaiters) > 0 {
+			osFutexWake(&winCancelSeq, 1<<30)
+		}
 	}
 	if gotSignal {
 		if sg := (*g)(rtAtomicXchgPtr(&rtWinSigWaitG, nil)); sg != nil && nReady < len(readyGs) {

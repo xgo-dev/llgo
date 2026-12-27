@@ -5,7 +5,6 @@ package gotest
 import (
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -21,7 +20,7 @@ func TestCallerRepanicTraceback(t *testing.T) {
 }
 
 func TestPanicNamedIntegerText(t *testing.T) {
-	if runtime.Compiler != "llgo" {
+	if !callerPanicIsLLGO {
 		t.Skip("checks LLGo panic formatting")
 	}
 	type panicInt8 int8
