@@ -91,7 +91,7 @@ func gcUpdateTrigger() {
 
 //go:nosplit
 func gcMaybeTrigger(allocBytes uintptr) {
-	if rtAtomicLoadRelaxed32(&gcInProgress) != 0 || rtAtomicLoad32(&gcPhase) != gcPhaseOff {
+	if rtAtomicLoad32(&gcPhase) != gcPhaseOff {
 		gcSTWCheck()
 		return
 	}
@@ -115,6 +115,8 @@ func gcMaybeTrigger(allocBytes uintptr) {
 			return
 		}
 		gcCollect()
+	} else if rtAtomicLoadRelaxed32(&gcInProgress) != 0 {
+		gcSTWCheck()
 	}
 }
 
@@ -597,15 +599,32 @@ func gcCollectImpl(fromExplicit bool) {
 
 	// Multi-M cooperative STW: race atomically to become the sole collector.
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {
+		parked := false
+		spins := 0
 		for rtAtomicLoad32(&gcInProgress) != 0 {
 			if rtAtomicLoad32(&gcSTWRequested) != 0 {
 				gcSTWPark()
+				parked = true
 				break
 			}
-			rtProcPause()
+			spins++
+			if spins&63 == 0 {
+				osYield()
+			} else {
+				rtProcPause()
+			}
 		}
 		if !fromExplicit {
-			return
+			if parked {
+				return
+			}
+			// Another collector cleared gcInProgress without us parking (e.g.
+			// right after gcStartTheWorld or a multi-M transition). Only retry
+			// collecting if the live heap still meets the active trigger.
+			target := rtAtomicLoad64(&gcNextTarget)
+			if target == ^uint64(0) || rtAtomicLoad64(&gcLiveBytes) < target {
+				return
+			}
 		}
 	}
 
