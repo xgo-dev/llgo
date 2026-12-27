@@ -7,9 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 )
 
 func auditRTStepGAsm(fn *asmFunc) (preemptInsts, entryInsts int, errs []string) {
@@ -540,12 +537,7 @@ func clangAsmTimeoutContext(t *testing.T) (context.Context, context.CancelFunc) 
 // paths on darwin/arm64 (arm64-apple-macosx) and linux/amd64
 // (x86_64-unknown-linux-gnu).
 func TestSchedHotPathInstructions(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
-
+	t.Parallel()
 	for _, tc := range []struct {
 		goos, goarch string
 		triple       string
@@ -555,34 +547,16 @@ func TestSchedHotPathInstructions(t *testing.T) {
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
-			cgu := compileRuntimeOverlayCGU(t, spec)
-			out, cerr := be.CompileCGU(cgu, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(%s): %v", tc.triple, cerr)
-			}
-			auditSchedHotPathsLIRAndIR(t, tc.triple, cgu, out.IR)
-
-			if !be.SupportsIR21Clang() {
-				t.Skipf("skipping -O2 asm audit for %s (clang=%q ver=%q major=%d; requires non-Apple LLVM >= 21)",
-					tc.triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion())
+			art := getSharedRuntimeAsmFixture(t, spec, tc.arch)
+			auditSchedHotPathsLIRAndIR(t, tc.triple, art.cgu, art.ir)
+			if art.skipReason != "" {
+				t.Skip(art.skipReason)
 			}
 
-			ctx, cancel := clangAsmTimeoutContext(t)
-			defer cancel()
-			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
-					t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
-				}
-				t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
-			}
-
-			asmIdx := newAsmIndex(asm, tc.arch)
 			mustParse := func(sym string) *asmFunc {
-				fn, perr := asmIdx.parseFunc(sym)
+				fn, perr := art.index.parseFunc(sym)
 				if perr != nil {
 					t.Fatalf("%s: %v", tc.triple, perr)
 				}

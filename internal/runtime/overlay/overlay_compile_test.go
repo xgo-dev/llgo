@@ -10,24 +10,18 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/toolchain"
 	"github.com/xgo-dev/llgo/types"
 )
 
@@ -40,159 +34,12 @@ func (m mapImporter) Import(path string) (*gotypes.Package, error) {
 	return nil, fmt.Errorf("package %q not loaded", path)
 }
 
-type runtimeOverlayCGUEntry struct {
-	done chan struct{}
-	cgu  *lir.CGU
-	err  error
-}
-
-const runtimeOverlayCGUCacheMax = 2
-
-type runtimeOverlayCGUCached struct {
-	key string
-	cgu *lir.CGU
-}
-
-var (
-	runtimeOverlayCGUMu       sync.Mutex
-	runtimeOverlayCGUInflight = make(map[string]*runtimeOverlayCGUEntry)
-	runtimeOverlayCGULRU      []runtimeOverlayCGUCached // MRU at tail, capped at runtimeOverlayCGUCacheMax
-)
-
-func runtimeOverlayCacheKey(spec *target.Spec) string {
-	tags := slices.Clone(spec.BuildTags)
-	slices.Sort(tags)
-	return fmt.Sprintf("%s|%s|%s|%d|%d|%t|%t|%q|%q|%q|%q|%q|%q|%q",
-		spec.GOOS, spec.GOARCH, spec.EffectiveTriple(),
-		spec.WordSize(), spec.PtrSize(), spec.IsBareMetal(), spec.IsWasm(),
-		spec.GC, spec.Scheduler, spec.WasmProfile, spec.WasmProvider,
-		spec.CPU, spec.Features, strings.Join(tags, ","))
-}
-
-// compileRuntimeOverlayCGU compiles and caches the freestanding runtime overlay
-// CGU in a bounded 2-entry strong LRU cache keyed on target config fields (so
-// reuse is deterministic across sequential and parallel tests while memory
-// stays bounded under GOMEMLIMIT). Concurrent callers for the same key share
-// one in-flight build. Callers MUST treat the returned *lir.CGU as shared
-// read-only state and must not mutate it.
+// compileRuntimeOverlayCGU returns the shared frozen freestanding runtime
+// overlay CGU for spec via the per-config sync.Once fixture cache. Callers
+// MUST treat the returned *lir.CGU as read-only and must not mutate it.
 func compileRuntimeOverlayCGU(t *testing.T, spec *target.Spec) *lir.CGU {
 	t.Helper()
-	cacheKey := runtimeOverlayCacheKey(spec)
-
-	runtimeOverlayCGUMu.Lock()
-	if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
-		item := runtimeOverlayCGULRU[i]
-		if i != len(runtimeOverlayCGULRU)-1 {
-			runtimeOverlayCGULRU = append(slices.Delete(runtimeOverlayCGULRU, i, i+1), item)
-		}
-		runtimeOverlayCGUMu.Unlock()
-		return item.cgu
-	}
-	if ent, ok := runtimeOverlayCGUInflight[cacheKey]; ok {
-		runtimeOverlayCGUMu.Unlock()
-		<-ent.done
-		if ent.err != nil {
-			t.Fatalf("%v", ent.err)
-		}
-		return ent.cgu
-	}
-	ent := &runtimeOverlayCGUEntry{done: make(chan struct{})}
-	runtimeOverlayCGUInflight[cacheKey] = ent
-	runtimeOverlayCGUMu.Unlock()
-
-	var cgu *lir.CGU
-	var cerr error
-	defer func() {
-		// Always remove the in-flight entry and close done so waiters never
-		// deadlock if buildRuntimeOverlayCGU returns an error or panics.
-		ent.cgu = cgu
-		ent.err = cerr
-		runtimeOverlayCGUMu.Lock()
-		delete(runtimeOverlayCGUInflight, cacheKey)
-		if cerr == nil && cgu != nil {
-			if i := slices.IndexFunc(runtimeOverlayCGULRU, func(c runtimeOverlayCGUCached) bool { return c.key == cacheKey }); i >= 0 {
-				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, i, i+1)
-			} else if len(runtimeOverlayCGULRU) >= runtimeOverlayCGUCacheMax {
-				runtimeOverlayCGULRU = slices.Delete(runtimeOverlayCGULRU, 0, 1)
-			}
-			runtimeOverlayCGULRU = append(runtimeOverlayCGULRU, runtimeOverlayCGUCached{key: cacheKey, cgu: cgu})
-		}
-		runtimeOverlayCGUMu.Unlock()
-		close(ent.done)
-	}()
-
-	cgu, cerr = buildRuntimeOverlayCGU(spec)
-	if cerr != nil {
-		t.Fatalf("%v", cerr)
-	}
-	return cgu
-}
-
-func buildRuntimeOverlayCGU(spec *target.Spec) (*lir.CGU, error) {
-	ps, err := overlay.Resolve("runtime", overlay.Config{
-		Target:       spec,
-		GoMinor:      27,
-		Freestanding: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("Resolve(runtime): %w", err)
-	}
-	fset := token.NewFileSet()
-	astFiles := make([]*ast.File, 0, len(ps.Sources))
-	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-	for _, sf := range ps.Sources {
-		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-		if perr != nil {
-			return nil, fmt.Errorf("parse %s: %w", sf.Name, perr)
-		}
-		fd := directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
-		if ds := fd.Diagnostics(); len(ds) != 0 {
-			return nil, fmt.Errorf("directive errors in %s: %v", sf.Name, ds)
-		}
-		astFiles = append(astFiles, f)
-		fileDirs = append(fileDirs, fd)
-	}
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-	}
-	tpkg, err := (&types.Config{Target: spec, Scope: directive.ScopeRuntime, GoVersion: "go1.27"}).Check(fset, "runtime", astFiles, fileDirs, info)
-	if err != nil {
-		return nil, fmt.Errorf("types.Check(runtime): %w", err)
-	}
-	goPkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        directive.ScopeRuntime,
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-	}, tpkg, fset, astFiles, info)
-	if err != nil {
-		return nil, fmt.Errorf("goir.BuildPackage(runtime): %w", err)
-	}
-	facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
-	optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
-	if err != nil {
-		return nil, fmt.Errorf("opt.Run(runtime): %w", err)
-	}
-	coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-	if err != nil {
-		return nil, fmt.Errorf("coro.Lower(runtime): %w", err)
-	}
-	cgu, err := lower.Run(coroPkg, facts, lower.Options{
-		Target: spec,
-		GCCaps: gc.ProfilePrecise.Caps(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("lower.Run(runtime): %w", err)
-	}
-	return cgu, nil
+	return getSharedRuntimePipeline(t, spec, freestandingClosedO2Config()).cgu
 }
 
 // TestGCNoSplitSuppressesRecursiveHooks verifies at LIR level that low-level
@@ -244,6 +91,7 @@ func TestGCNoSplitSuppressesRecursiveHooks(t *testing.T) {
 }
 
 func TestPprofTraceSignalDebugDeclsAndLinknames(t *testing.T) {
+	t.Parallel()
 	wantDecls := []string{
 		"MemProfileRate", "SetBlockProfileRate", "SetMutexProfileFraction", "SetCPUProfileRate",
 		"StartTrace", "StopTrace", "ReadTrace",
@@ -475,21 +323,6 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 // desktop OS/arch targets.
 func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 	t.Parallel()
-	goroot := runtime.GOROOT()
-	if goroot == "" {
-		t.Skip("runtime.GOROOT() is empty")
-	}
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
-	if err != nil {
-		t.Fatalf("toolchain.ResolveGo: %v", err)
-	}
-	goVer := fmt.Sprintf("go1.%d", goTC.Minor)
-
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
 
 	targets := []struct {
 		goos, goarch string
@@ -531,33 +364,43 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 	for _, tc := range targets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
+			goroot := runtime.GOROOT()
+			if goroot == "" {
+				t.Skip("runtime.GOROOT() is empty")
+			}
 			spec := resolveSpec(t, tc.goos, tc.goarch)
+			cfg := fullClosedO2Config()
+			goTC, err := loadSharedGoToolchain(goroot)
+			if err != nil {
+				t.Fatalf("ResolveGo: %v", err)
+			}
+			goVer := fmt.Sprintf("go1.%d", goTC.Minor)
 			ov, err := overlay.BuildOverlayMap(overlay.Config{
-				Target:       spec,
-				GOROOT:       goroot,
-				GoMinor:      goTC.Minor,
-				Freestanding: false,
+				Target: spec, GOROOT: goroot, GoMinor: goTC.Minor, Freestanding: false,
 			})
 			if err != nil {
 				t.Fatalf("BuildOverlayMap: %v", err)
 			}
 			g, err := (&packages.Config{
-				Target:      spec,
-				GoToolchain: goTC,
-				Overlay:     ov,
+				Target: spec, GoToolchain: goTC, Overlay: ov,
 			}).LoadGraph("runtime", "plugin", "runtime/cgo")
 			if err != nil {
 				t.Fatalf("LoadGraph: %v", err)
 			}
 
+			// Type-check runtime, plugin, and runtime/cgo locally so checkedDeps
+			// and overlayMap are never pinned on sharedFrontendCache. On shared
+			// full-runtime targets, omit gotypes.Info for runtime and reuse the
+			// cached frozen GoIR frontend in getSharedRuntimeIR below.
+			useSharedRT := isSharedFullRuntimeTarget(spec)
 			imp := make(mapImporter, len(g.Nodes))
 			var (
-				rtFset          *token.FileSet
-				rtFiles         []*ast.File
-				rtDirs          []*directive.FileDirectives
-				rtInfo          *gotypes.Info
-				rtPkg           *types.Package
-				sawPlug, sawCgo bool
+				rtFset                 *token.FileSet
+				rtFiles                []*ast.File
+				rtDirs                 []*directive.FileDirectives
+				rtInfo                 *gotypes.Info
+				rtPkg                  *types.Package
+				sawRT, sawPlug, sawCgo bool
 			)
 			for _, node := range g.TopologicalOrder() {
 				fset := token.NewFileSet()
@@ -589,16 +432,8 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 					fileDirs = append(fileDirs, fd)
 				}
 				var info *gotypes.Info
-				if node.PkgPath == "runtime" {
-					info = &gotypes.Info{
-						Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-						Defs:       make(map[*ast.Ident]gotypes.Object),
-						Uses:       make(map[*ast.Ident]gotypes.Object),
-						Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-						Scopes:     make(map[ast.Node]*gotypes.Scope),
-						Implicits:  make(map[ast.Node]gotypes.Object),
-						Instances:  make(map[*ast.Ident]gotypes.Instance),
-					}
+				if node.PkgPath == "runtime" && !useSharedRT {
+					info = newFullTypesInfo()
 				}
 				tpkg, cerr := (&types.Config{
 					Target: spec, Scope: scope, GoVersion: goVer, Importer: imp,
@@ -609,46 +444,48 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				imp[node.PkgPath] = tpkg.GoPackage()
 				switch node.PkgPath {
 				case "runtime":
-					rtFset, rtFiles, rtDirs, rtInfo, rtPkg = fset, astFiles, fileDirs, info, tpkg
+					if !useSharedRT {
+						rtFset, rtFiles, rtDirs, rtInfo, rtPkg = fset, astFiles, fileDirs, info, tpkg
+					}
+					sawRT = true
 				case "plugin":
 					sawPlug = true
 				case "runtime/cgo":
 					sawCgo = true
 				}
 			}
-			if rtPkg == nil || !sawPlug || !sawCgo {
-				t.Fatalf("expected runtime/plugin/runtime/cgo checked, got runtime=%v plugin=%v cgo=%v", rtPkg != nil, sawPlug, sawCgo)
+			if !sawRT || !sawPlug || !sawCgo {
+				t.Fatalf("expected runtime/plugin/runtime/cgo checked, got runtime=%v plugin=%v cgo=%v", sawRT, sawPlug, sawCgo)
 			}
 
-			goPkg, err := goir.BuildPackage(goir.BuildConfig{
-				Dirs: rtDirs, GOOS: tc.goos, GOARCH: tc.goarch, Scope: directive.ScopeRuntime,
-			}, rtPkg, rtFset, rtFiles, rtInfo)
-			if err != nil {
-				t.Fatalf("goir.BuildPackage: %v", err)
+			var art *runtimeIRArtifact
+			if useSharedRT {
+				art = getSharedRuntimeIR(t, spec, cfg, backend.OptO2)
+			} else {
+				goPkg, berr := goir.BuildPackage(goir.BuildConfig{
+					Dirs: rtDirs, GOOS: tc.goos, GOARCH: tc.goarch, Scope: directive.ScopeRuntime,
+				}, rtPkg, rtFset, rtFiles, rtInfo)
+				if berr != nil {
+					t.Fatalf("goir.BuildPackage: %v", berr)
+				}
+				sum := goPkg.Summary()
+				fe := &runtimeFrontendArtifact{goPkg: goPkg, rawSummary: sum}
+				facts := ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "runtime"})
+				pipe, perr := runRuntimePipelineFromFrontend(spec, fe, facts, cfg, false)
+				if perr != nil {
+					t.Fatalf("%v", perr)
+				}
+				out, cerr := getSharedLLVMBackend(t).CompileCGU(pipe.cgu, backend.Options{
+					Target: spec, OptLevel: backend.OptO2, EmitIR: true,
+				})
+				if cerr != nil {
+					t.Fatalf("llvm.CompileCGU: %v", cerr)
+				}
+				art = &runtimeIRArtifact{pipe: pipe, ir: out.IR}
 			}
-			facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
-			optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
-			if err != nil {
-				t.Fatalf("opt.Run: %v", err)
-			}
-			coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-			if err != nil {
-				t.Fatalf("coro.Lower: %v", err)
-			}
-			cgu, err := lower.Run(coroPkg, facts, lower.Options{
-				Target: spec, GCCaps: gc.ProfilePrecise.Caps(),
-			})
-			if err != nil {
-				t.Fatalf("lower.Run: %v", err)
-			}
-			out, err := be.CompileCGU(cgu, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if err != nil {
-				t.Fatalf("llvm.CompileCGU: %v", err)
-			}
-			seenDefined := make(map[string]bool, len(cgu.Funcs))
-			for _, line := range strings.Split(out.IR, "\n") {
+
+			seenDefined := make(map[string]bool, len(art.pipe.cgu.Funcs))
+			for _, line := range strings.Split(art.ir, "\n") {
 				if !strings.HasPrefix(line, "define ") {
 					continue
 				}
@@ -677,7 +514,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				seenDefined[sym] = true
 			}
 			for _, w := range tc.wantIR {
-				if !strings.Contains(out.IR, w) {
+				if !strings.Contains(art.ir, w) {
 					t.Fatalf("non-freestanding runtime LLVM IR missing %q", w)
 				}
 			}
@@ -690,11 +527,7 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 // via host clang on any host OS.
 func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 	t.Parallel()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
+	be := getSharedLLVMBackend(t)
 	if be.ClangPath() == "" {
 		t.Skip("clang not available; skipping Windows COFF object codegen check")
 	}
@@ -703,36 +536,45 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 
 	t.Run("freestanding", func(t *testing.T) {
 		t.Parallel()
-		cgu := compileRuntimeOverlayCGU(t, spec)
-		out, err := be.CompileCGU(cgu, backend.Options{
-			Target: spec, OptLevel: backend.OptO2, EmitIR: true, EmitObject: true,
-		})
+		art := getSharedRuntimeIR(t, spec, freestandingClosedO2Config(), backend.OptO2)
+		if !strings.Contains(art.ir, `define hidden void @"_Unwind_Resume"`) &&
+			!strings.Contains(art.ir, `define void @"_Unwind_Resume"`) &&
+			!strings.Contains(art.ir, `define hidden void @_Unwind_Resume`) &&
+			!strings.Contains(art.ir, `define void @_Unwind_Resume`) {
+			t.Fatal("windows/amd64 runtime IR missing _Unwind_Resume definition required by lld-link")
+		}
+		var (
+			out *backend.CompileOutput
+			err error
+		)
+		if be.SupportsIR21Clang() {
+			out, err = be.CompileIR(art.ir, backend.Options{
+				Target: spec, OptLevel: backend.OptO2, EmitObject: true,
+			})
+		} else {
+			out, err = be.CompileCGU(art.pipe.cgu, backend.Options{
+				Target: spec, OptLevel: backend.OptO2, EmitObject: true,
+			})
+		}
 		if err != nil {
 			t.Fatalf("CompileCGU(windows/amd64 freestanding runtime): %v", err)
 		}
 		if len(out.Object) == 0 {
 			t.Fatal("expected non-empty windows/amd64 COFF runtime object")
 		}
-		if !strings.Contains(out.IR, `define hidden void @"_Unwind_Resume"`) &&
-			!strings.Contains(out.IR, `define void @"_Unwind_Resume"`) &&
-			!strings.Contains(out.IR, `define hidden void @_Unwind_Resume`) &&
-			!strings.Contains(out.IR, `define void @_Unwind_Resume`) {
-			t.Fatal("windows/amd64 runtime IR missing _Unwind_Resume definition required by lld-link")
-		}
 	})
 
 	t.Run("non_freestanding", func(t *testing.T) {
 		t.Parallel()
-		cgu := compileFullRuntimePipeline(t, spec, backend.OptO2).cgu
-		filtered := make([]*lir.Func, 0, len(cgu.Funcs))
-		for _, fn := range cgu.Funcs {
-			if fn.Spec.Sym == "runtime.complex128div" || fn.Spec.Sym == "(*runtime.Frames).Next" {
-				continue
-			}
-			filtered = append(filtered, fn)
+		srcCGU := compileFullRuntimePipeline(t, spec, backend.OptO2).cgu
+		filteredCGU, err := cloneFilteredFrozenCGU(srcCGU, map[string]bool{
+			"runtime.complex128div":  true,
+			"(*runtime.Frames).Next": true,
+		})
+		if err != nil {
+			t.Fatalf("cloneFilteredFrozenCGU: %v", err)
 		}
-		cgu.Funcs = filtered
-		out, err := be.CompileCGU(cgu, backend.Options{
+		out, err := be.CompileCGU(filteredCGU, backend.Options{
 			Target: spec, OptLevel: backend.OptO2, EmitObject: true,
 		})
 		if err != nil {

@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -225,12 +223,7 @@ func auditSelectSmallAndResumeAsm(smallFn, resumeFn *asmFunc) []string {
 //  3. selectgoSmall and leafSelectResume emit zero gcAlloc, zero acquireSudog,
 //     and zero memory barriers on the <=4-case cached inline path.
 func TestSelectGoFastPathInstAudit(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
-
+	t.Parallel()
 	for _, tc := range []struct {
 		goos, goarch string
 		triple       string
@@ -240,31 +233,15 @@ func TestSelectGoFastPathInstAudit(t *testing.T) {
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
-			cgu := compileRuntimeOverlayCGU(t, spec)
-			auditSelectFastPathLIR(t, tc.triple, cgu)
-
-			out, cerr := be.CompileCGU(cgu, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(%s): %v", tc.triple, cerr)
-			}
-			if !be.SupportsIR21Clang() {
-				t.Skipf("skipping -O2 asm audit for %s (requires non-Apple LLVM >= 21)", tc.triple)
-			}
-			ctx, cancel := clangAsmTimeoutContext(t)
-			defer cancel()
-			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
-					t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
-				}
-				t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
+			art := getSharedRuntimeAsmFixture(t, spec, tc.arch)
+			auditSelectFastPathLIR(t, tc.triple, art.cgu)
+			if art.skipReason != "" {
+				t.Skip(art.skipReason)
 			}
 
-			asmIdx := newAsmIndex(asm, tc.arch)
-			selFn, serr := asmIdx.parseFunc("runtime.selectgo")
+			selFn, serr := art.index.parseFunc("runtime.selectgo")
 			if serr != nil {
 				t.Fatalf("%s: %v", tc.triple, serr)
 			}
@@ -273,11 +250,11 @@ func TestSelectGoFastPathInstAudit(t *testing.T) {
 				t.Errorf("[%s] runtime.selectgo: %s", tc.triple, e)
 			}
 
-			smallFn, smErr := asmIdx.parseFunc("runtime.selectgoSmall")
+			smallFn, smErr := art.index.parseFunc("runtime.selectgoSmall")
 			if smErr != nil {
 				t.Fatalf("%s: %v", tc.triple, smErr)
 			}
-			resFn, rErr := asmIdx.parseFunc("runtime.leafSelectResume")
+			resFn, rErr := art.index.parseFunc("runtime.leafSelectResume")
 			if rErr != nil {
 				t.Fatalf("%s: %v", tc.triple, rErr)
 			}

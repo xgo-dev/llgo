@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -544,6 +542,7 @@ func TestProcPinForbiddenRMWClassifier(t *testing.T) {
 // Acquire/SeqCst load(rtPoolFast.maxProcs)) on every first-time owner return,
 // and keep slow paths out of line on darwin/arm64 and linux/amd64.
 func TestProcPinLockFreeHotPathAudit(t *testing.T) {
+	t.Parallel()
 	// Source-level check: syncPinDepth must be completely removed.
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
@@ -561,12 +560,6 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 		}
 	}
 
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
-
 	for _, tc := range []struct {
 		goos, goarch string
 		triple       string
@@ -576,31 +569,15 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
-			cgu := compileRuntimeOverlayCGU(t, spec)
-			auditProcPinLIR(t, tc.triple, cgu, tc.arch)
-
-			out, cerr := be.CompileCGU(cgu, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(%s): %v", tc.triple, cerr)
-			}
-			if !be.SupportsIR21Clang() {
-				t.Skipf("skipping -O2 asm audit for %s (requires non-Apple LLVM >= 21)", tc.triple)
-			}
-			ctx, cancel := clangAsmTimeoutContext(t)
-			defer cancel()
-			asm, asmErr, err := be.CompileIRToAsm(ctx, out.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
-					t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
-				}
-				t.Fatalf("clang -O2 -S (%s) failed: %v\n%s", tc.triple, err, asmErr)
+			art := getSharedRuntimeAsmFixture(t, spec, tc.arch)
+			auditProcPinLIR(t, tc.triple, art.cgu, tc.arch)
+			if art.skipReason != "" {
+				t.Skip(art.skipReason)
 			}
 
-			asmIdx := newAsmIndex(asm, tc.arch)
-			pinFn, perr := asmIdx.parseFunc("runtime.rtSyncProcPin")
+			pinFn, perr := art.index.parseFunc("runtime.rtSyncProcPin")
 			if perr != nil {
 				t.Fatalf("%s: %v", tc.triple, perr)
 			}
@@ -609,7 +586,7 @@ func TestProcPinLockFreeHotPathAudit(t *testing.T) {
 				t.Errorf("[%s] runtime.rtSyncProcPin: %s", tc.triple, e)
 			}
 
-			unpinFn, uerr := asmIdx.parseFunc("runtime.rtSyncProcUnpin")
+			unpinFn, uerr := art.index.parseFunc("runtime.rtSyncProcUnpin")
 			if uerr != nil {
 				t.Fatalf("%s: %v", tc.triple, uerr)
 			}

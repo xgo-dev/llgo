@@ -462,6 +462,7 @@ func resolveOverlaySources(t *testing.T, cfg overlay.Config) map[string]string {
 // resolved runtime overlay across all Unix targets, plus netpoll stale-timer
 // and reflect/chan write-barrier hook wiring, with synthetic-AST mutants.
 func TestFormalBeforeForkHookWiring(t *testing.T) {
+	t.Parallel()
 	unixTargets := []struct{ goos, goarch string }{
 		{"linux", "amd64"},
 		{"linux", "arm64"},
@@ -470,6 +471,7 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 	}
 	for _, tc := range unixTargets {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			sources := resolveOverlaySources(t, overlay.Config{
 				Target:    &target.Spec{GOOS: tc.goos, GOARCH: tc.goarch},
 				GoMinor:   27,
@@ -506,6 +508,7 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		},
 	} {
 		t.Run("resolve_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			sources := resolveOverlaySources(t, tc.cfg)
 			if _, err := parseHookAuditSources(sources); err != nil {
 				t.Fatalf("parse %s: %v", tc.name, err)
@@ -592,6 +595,7 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 	}
 	for _, tc := range forkMutants {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			errs := auditBeforeForkHookWiring(cloneWith(t, tc.file, tc.oldText, tc.newText))
 			for _, e := range errs {
 				if strings.Contains(e, tc.wantMatch) {
@@ -647,6 +651,7 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 	}
 	for _, tc := range netpollWBMutants {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			errs := auditNetpollAndWriteBarrierWiring(cloneWith(t, tc.file, tc.oldText, tc.newText))
 			for _, e := range errs {
 				if strings.Contains(e, tc.wantMatch) {
