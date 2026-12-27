@@ -11,8 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -492,8 +490,9 @@ func TestNonFreestandingRuntimeOverlayIRAndSymbols(t *testing.T) {
 				if berr != nil {
 					t.Fatalf("goir.BuildPackage: %v", berr)
 				}
-				fe := &runtimeFrontendArtifact{goPkg: goPkg, rawSummary: goPkg.Summary()}
-				facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
+				sum := goPkg.Summary()
+				fe := &runtimeFrontendArtifact{goPkg: goPkg, rawSummary: sum}
+				facts := ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "runtime"})
 				pipe, perr := runRuntimePipelineFromFrontend(spec, fe, facts, cfg, false)
 				if perr != nil {
 					t.Fatalf("%v", perr)
@@ -589,19 +588,15 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 
 	t.Run("non_freestanding", func(t *testing.T) {
 		t.Parallel()
-		// Reuse the shared windows/amd64 frontend GoIR and IPA facts into a
-		// private non-cached CGU so filtering out the two unsupported functions
-		// never mutates any shared fixture.
-		privCGU := getPrivateRuntimePipeline(t, spec, fullOpenWorldConfig(backend.OptO2)).cgu
-		filtered := make([]*lir.Func, 0, len(privCGU.Funcs))
-		for _, fn := range privCGU.Funcs {
-			if fn.Spec.Sym == "runtime.complex128div" || fn.Spec.Sym == "(*runtime.Frames).Next" {
-				continue
-			}
-			filtered = append(filtered, fn)
+		srcCGU := compileFullRuntimePipeline(t, spec, backend.OptO2).cgu
+		filteredCGU, err := cloneFilteredFrozenCGU(srcCGU, map[string]bool{
+			"runtime.complex128div":  true,
+			"(*runtime.Frames).Next": true,
+		})
+		if err != nil {
+			t.Fatalf("cloneFilteredFrozenCGU: %v", err)
 		}
-		privCGU.Funcs = filtered
-		out, err := be.CompileCGU(privCGU, backend.Options{
+		out, err := be.CompileCGU(filteredCGU, backend.Options{
 			Target: spec, OptLevel: backend.OptO2, EmitObject: true,
 		})
 		if err != nil {
@@ -611,59 +606,4 @@ func TestWindowsAMD64RuntimeCOFFObjectCodegen(t *testing.T) {
 			t.Fatal("expected non-empty windows/amd64 non-freestanding COFF runtime object")
 		}
 	})
-}
-
-// TestRuntimeFixtureCacheConcurrencyAndFreezeInvariants verifies onceCache
-// deduplication, cross-key parallelism, frozen GoIR/LIR invariants, and config
-// key isolation.
-func TestRuntimeFixtureCacheConcurrencyAndFreezeInvariants(t *testing.T) {
-	t.Parallel()
-
-	var cache onceCache[string, int]
-	var sameBuilds atomic.Int32
-	var wg sync.WaitGroup
-	wg.Add(8)
-	for range 8 {
-		go func() {
-			defer wg.Done()
-			v, err := cache.get("same", func() (int, error) { sameBuilds.Add(1); return 42, nil })
-			if err != nil || v != 42 {
-				t.Errorf("cache.get(same) = (%d, %v), want (42, nil)", v, err)
-			}
-		}()
-	}
-	wg.Wait()
-	if got := sameBuilds.Load(); got != 1 {
-		t.Fatalf("identical key built %d times, want 1", got)
-	}
-
-	enteredA, enteredB := make(chan struct{}), make(chan struct{})
-	var pwg sync.WaitGroup
-	pwg.Add(2)
-	go func() {
-		defer pwg.Done()
-		_, _ = cache.get("keyA", func() (int, error) { close(enteredA); <-enteredB; return 1, nil })
-	}()
-	go func() {
-		defer pwg.Done()
-		_, _ = cache.get("keyB", func() (int, error) { close(enteredB); <-enteredA; return 2, nil })
-	}()
-	pwg.Wait()
-
-	spec := hostTarget()
-	if fe := getSharedRuntimeFrontend(t, spec, freestandingClosedO2Config()); !fe.goPkg.IsFrozen() {
-		t.Fatal("cached frontend *goir.Package must be frozen")
-	}
-	kClosed, closedPipe, err := loadRuntimePipeline(spec, freestandingClosedO2Config(), false)
-	if err != nil || !closedPipe.cgu.IsFrozen() {
-		t.Fatalf("closed pipeline invalid/unfrozen: err=%v", err)
-	}
-	kOpen, openPipe, err := loadRuntimePipeline(spec, freestandingOpenWorldConfig(backend.OptO2), false)
-	if err != nil || openPipe.coroPkg == nil || !openPipe.coroPkg.IsFrozen() || !openPipe.cgu.IsFrozen() {
-		t.Fatalf("open-world pipeline invalid/unfrozen: err=%v", err)
-	}
-	kO0 := runtimePipelineKey{ipa: kOpen.ipa, optLevel: backend.OptO0, gcCapsProfile: gc.ProfilePrecise}
-	if kClosed == kOpen || kO0 == kOpen {
-		t.Fatal("distinct runtime compilation configs must map to distinct pipeline keys")
-	}
 }

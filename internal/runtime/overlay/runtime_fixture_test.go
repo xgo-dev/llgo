@@ -1,7 +1,6 @@
 package overlay_test
 
 import (
-	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -12,8 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -42,17 +41,31 @@ func TestMain(m *testing.M) {
 }
 
 type onceEntry[V any] struct {
-	once sync.Once
-	val  V
-	err  error
+	once  sync.Once
+	ready atomic.Bool
+	val   V
+	err   error
 }
 
 // onceCache deduplicates read-only test fixtures per exact config key.
 // Distinct keys build concurrently in parallel; identical keys build once and
-// share the resulting immutable artifact.
+// share the resulting immutable artifact. Panics in build() are recovered and
+// stored as errors so concurrent waiters never observe a zero value with a nil
+// error.
 type onceCache[K comparable, V any] struct {
 	mu      sync.Mutex
 	entries map[K]*onceEntry[V]
+}
+
+func (c *onceCache[K, V]) peek(key K) (V, error, bool) {
+	c.mu.Lock()
+	ent := c.entries[key]
+	c.mu.Unlock()
+	if ent != nil && ent.ready.Load() {
+		return ent.val, ent.err, true
+	}
+	var zero V
+	return zero, nil, false
 }
 
 func (c *onceCache[K, V]) get(key K, build func() (V, error)) (V, error) {
@@ -66,10 +79,30 @@ func (c *onceCache[K, V]) get(key K, build func() (V, error)) (V, error) {
 		c.entries[key] = ent
 	}
 	c.mu.Unlock()
-	ent.once.Do(func() { ent.val, ent.err = build() })
+	ent.once.Do(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				var zero V
+				ent.val = zero
+				ent.err = fmt.Errorf("fixture build panic: %v", r)
+			}
+			ent.ready.Store(true)
+		}()
+		ent.val, ent.err = build()
+	})
 	return ent.val, ent.err
 }
 
+// Process-wide read-only fixture caches with strictly bounded cardinality:
+//   - sharedRuntimeASTCache: <= 10 entries (5 shared targets x fs/full)
+//   - sharedFrontendCache:   <= 9 entries (6 shared fs + 2-3 shared full targets)
+//   - sharedPipelineCache:   <= 10 entries (O0 and one-shot configs stay ephemeral;
+//     coroPkg is retained for at most 1 host entry)
+//   - sharedIRCache:         <= 3 entries (darwin/arm64, linux/amd64, windows/amd64)
+//   - sharedAsmCache:        <= 2 entries (darwin/arm64, linux/amd64 -O2 -S)
+//
+// Measured footprint under GOMEMLIMIT=2GiB GOGC=50: ~484 MB live heap at exit
+// and ~1.42 GiB peak RSS across the full package suite.
 var (
 	sharedLLVMBackendOnce  sync.Once
 	sharedLLVMBackendInst  *llvm.Backend
@@ -105,29 +138,10 @@ func loadSharedGoToolchain(goroot string) (*toolchain.GoToolchain, error) {
 	})
 }
 
-type runtimeTargetKey struct {
-	name, goos, goarch, triple                      string
-	wordSize, ptrSize                               int64
-	bareMetal, wasm                                 bool
-	gc, scheduler, libc, crtMode, windowsCRT, rtLib string
-	codeModel, targetABI, relocationModel           string
-	wasmProfile, wasmProvider, cpu, features        string
-	buildTags, cflags                               string
-}
-
-func makeRuntimeTargetKey(spec *target.Spec) runtimeTargetKey {
-	tags := slices.Clone(spec.BuildTags)
-	slices.Sort(tags)
-	return runtimeTargetKey{
-		name: spec.Name, goos: spec.GOOS, goarch: spec.GOARCH, triple: spec.EffectiveTriple(),
-		wordSize: spec.WordSize(), ptrSize: spec.PtrSize(), bareMetal: spec.IsBareMetal(), wasm: spec.IsWasm(),
-		gc: spec.GC, scheduler: spec.Scheduler, libc: spec.Libc, crtMode: spec.CRTMode,
-		windowsCRT: spec.WindowsCRT, rtLib: spec.RTLib, codeModel: spec.CodeModel,
-		targetABI: spec.TargetABI, relocationModel: spec.RelocationModel,
-		wasmProfile: spec.WasmProfile, wasmProvider: spec.WasmProvider, cpu: spec.CPU, features: spec.Features,
-		buildTags: strings.Join(tags, "\x00"), cflags: strings.Join(spec.CFlags, "\x00"),
-	}
-}
+// runtimeTargetKey is a canonical length-prefixed SHA-256 digest over every
+// compilation-relevant field and derived capability of target.Spec (computed
+// by makeRuntimeTargetKey in runtime_fixture_cache_test.go).
+type runtimeTargetKey [32]byte
 
 func isSharedFreestandingTarget(spec *target.Spec) bool {
 	if spec == nil || spec.IsBareMetal() || spec.WasmProfile == "emscripten-memory64" || spec.Name == "emscripten-memory64" {
@@ -181,60 +195,6 @@ func getSharedRuntimeAST(t *testing.T, cfg overlay.Config) *rtASTIndex {
 		t.Fatalf("%v", err)
 	}
 	return idx
-}
-
-func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
-	ps, err := overlay.Resolve("runtime", cfg)
-	if err != nil {
-		return nil, fmt.Errorf("overlay.Resolve(%s/%s fs=%v): %w", cfg.Target.GOOS, cfg.Target.GOARCH, cfg.Freestanding, err)
-	}
-	idx := &rtASTIndex{
-		byName: make(map[string]*rtASTFunc), byLIR: make(map[string]*rtASTFunc),
-		sources: make(map[string]string, len(ps.Sources)),
-	}
-	fset := token.NewFileSet()
-	for _, sf := range ps.Sources {
-		idx.sources[sf.Name] = string(sf.Src)
-		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-		if perr != nil {
-			return nil, fmt.Errorf("parse %s: %w", sf.Name, perr)
-		}
-		fd := directive.ParseFile(fset, f, cfg.Target.GOOS, cfg.Target.GOARCH, directive.ScopeRuntime)
-		if ds := fd.Diagnostics(); len(ds) != 0 {
-			return nil, fmt.Errorf("directive errors in %s: %v", sf.Name, ds)
-		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Name == nil || fn.Name.Name == "_" {
-				continue
-			}
-			info := &rtASTFunc{name: fn.Name.Name, file: sf.Name, decl: fn}
-			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				info.name = recvTypeName(fn.Recv.List[0].Type) + "." + fn.Name.Name
-				info.lirSym = formatMethodLIRSym(fn.Recv.List[0].Type, fn.Name.Name)
-			} else {
-				info.lirSym = "runtime." + fn.Name.Name
-			}
-			for _, d := range fd.ForNode(fn) {
-				switch d.Kind {
-				case directive.KindGoNoSplit:
-					info.noSplit = true
-				case directive.KindGoNoInline:
-					info.noInline = true
-				case directive.KindGoLinkname:
-					if d.LinkTarget != "" && d.LinkOrigin == directive.LinkOriginGo {
-						info.lirSym = d.LinkTarget
-					}
-				}
-			}
-			idx.all = append(idx.all, info)
-			if fn.Body != nil {
-				idx.byName[info.name] = info
-				idx.byLIR[info.lirSym] = info
-			}
-		}
-	}
-	return idx, nil
 }
 
 type runtimeFrontendKey struct {
@@ -590,7 +550,7 @@ func runRuntimePipelineFromFrontend(spec *target.Spec, fe *runtimeFrontendArtifa
 	return art, nil
 }
 
-func loadRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig, forcePrivate bool) (runtimePipelineKey, *runtimePipelineArtifact, error) {
+func loadRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig) (runtimePipelineKey, *runtimePipelineArtifact, error) {
 	feKey, fe, err := loadRuntimeFrontend(spec, cfg)
 	if err != nil {
 		return runtimePipelineKey{}, nil, err
@@ -603,9 +563,9 @@ func loadRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig, forcePriv
 		return runtimePipelineKey{}, nil, err
 	}
 	pipeKey := runtimePipelineKey{ipa: ipaKey, optLevel: cfg.optLevel, gcCapsProfile: cfg.gcCapsProfile}
-	retainCoro := !forcePrivate && cfg.freestanding && cfg.openWorld && cfg.optLevel == backend.OptO2 &&
+	retainCoro := cfg.freestanding && cfg.openWorld && cfg.optLevel == backend.OptO2 &&
 		spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH
-	if forcePrivate || !shouldCacheRuntimePipeline(spec, cfg) {
+	if !shouldCacheRuntimePipeline(spec, cfg) {
 		art, berr := runRuntimePipelineFromFrontend(spec, fe, facts, cfg, retainCoro)
 		return pipeKey, art, berr
 	}
@@ -615,9 +575,9 @@ func loadRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig, forcePriv
 	return pipeKey, art, err
 }
 
-func getRuntimePipeline(t *testing.T, spec *target.Spec, cfg runtimePipelineConfig, forcePrivate bool) *runtimePipelineArtifact {
+func getSharedRuntimePipeline(t *testing.T, spec *target.Spec, cfg runtimePipelineConfig) *runtimePipelineArtifact {
 	t.Helper()
-	_, art, err := loadRuntimePipeline(spec, cfg, forcePrivate)
+	_, art, err := loadRuntimePipeline(spec, cfg)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -625,16 +585,6 @@ func getRuntimePipeline(t *testing.T, spec *target.Spec, cfg runtimePipelineConf
 		t.Skip(art.skipReason)
 	}
 	return art
-}
-
-func getSharedRuntimePipeline(t *testing.T, spec *target.Spec, cfg runtimePipelineConfig) *runtimePipelineArtifact {
-	t.Helper()
-	return getRuntimePipeline(t, spec, cfg, false)
-}
-
-func getPrivateRuntimePipeline(t *testing.T, spec *target.Spec, cfg runtimePipelineConfig) *runtimePipelineArtifact {
-	t.Helper()
-	return getRuntimePipeline(t, spec, cfg, true)
 }
 
 type runtimeIRKey struct {
@@ -648,7 +598,7 @@ type runtimeIRArtifact struct {
 }
 
 func loadRuntimeIR(spec *target.Spec, cfg runtimePipelineConfig, emitOpt backend.OptLevel) (runtimeIRKey, *runtimeIRArtifact, error) {
-	pipeKey, pipe, err := loadRuntimePipeline(spec, cfg, false)
+	pipeKey, pipe, err := loadRuntimePipeline(spec, cfg)
 	if err != nil {
 		return runtimeIRKey{}, nil, err
 	}
@@ -696,22 +646,33 @@ type runtimeAsmKey struct {
 
 type runtimeAsmArtifact struct {
 	cgu        *lir.CGU
-	ir, asm    string
+	ir         string
 	index      *asmIndex
 	skipReason string
 }
 
 // getSharedRuntimeAsmFixture returns the frozen freestanding -O2 runtime CGU,
 // emitted LLVM IR, and (when LLVM >= 21 clang supports the target) the clang
-// -O2 -S assembly and pre-built *asmIndex. Callers run LIR/IR checks first and
-// honor art.skipReason before running assembly checks.
+// -O2 -S pre-indexed assembly. Callers run LIR/IR checks first and honor
+// art.skipReason before running assembly checks.
 func getSharedRuntimeAsmFixture(t *testing.T, spec *target.Spec, arch asmArch) *runtimeAsmArtifact {
 	t.Helper()
 	irKey, irArt, err := loadRuntimeIR(spec, freestandingClosedO2Config(), backend.OptO2)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	art, err := sharedAsmCache.get(runtimeAsmKey{irKey: irKey, arch: arch}, func() (*runtimeAsmArtifact, error) {
+	asmKey := runtimeAsmKey{irKey: irKey, arch: arch}
+	if cached, cerr, ok := sharedAsmCache.peek(asmKey); ok {
+		if cerr != nil {
+			t.Fatalf("%v", cerr)
+		}
+		return cached
+	}
+	// Derive timeout from t.Deadline() outside once.Do so short `go test -timeout`
+	// runs fail fast cleanly while keeping t.Fatalf out of sync.Once.
+	ctx, cancel := clangAsmTimeoutContext(t)
+	defer cancel()
+	art, err := sharedAsmCache.get(asmKey, func() (*runtimeAsmArtifact, error) {
 		be, berr := loadSharedLLVMBackend()
 		if berr != nil {
 			return nil, fmt.Errorf("llvm.New: %w", berr)
@@ -724,8 +685,6 @@ func getSharedRuntimeAsmFixture(t *testing.T, spec *target.Spec, arch asmArch) *
 					triple, be.ClangPath(), be.ClangVersion(), be.ClangMajorVersion()),
 			}, nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
 		asm, asmErr, cerr := be.CompileIRToAsm(ctx, irArt.ir, backend.Options{Target: spec, OptLevel: backend.OptO2})
 		if cerr != nil {
 			if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
@@ -736,7 +695,7 @@ func getSharedRuntimeAsmFixture(t *testing.T, spec *target.Spec, arch asmArch) *
 			}
 			return nil, fmt.Errorf("clang -O2 -S (%s) failed: %w\n%s", triple, cerr, asmErr)
 		}
-		return &runtimeAsmArtifact{cgu: irArt.pipe.cgu, ir: irArt.ir, asm: asm, index: newAsmIndex(asm, arch)}, nil
+		return &runtimeAsmArtifact{cgu: irArt.pipe.cgu, ir: irArt.ir, index: newAsmIndex(asm, arch)}, nil
 	})
 	if err != nil {
 		t.Fatalf("%v", err)
