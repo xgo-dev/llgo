@@ -22,11 +22,19 @@ var (
 	rtTraceActive     bool
 	rtTraceHeaderSent bool
 
-	rtCrashFD     = ^uintptr(0)
-	rtMaxStack    = 1 << 30
-	rtMaxThreads  = 10000
-	rtMemoryLimit = int64(^uint64(0) >> 1)
+	rtCrashFD    = ^uintptr(0)
+	rtMaxStack   = 1 << 30
+	rtMaxThreads = 10000
 )
+
+func init() {
+	if v, ok := rtLookupEnv("GOGC"); ok {
+		gcInitPercentFromEnv(v)
+	}
+	if v, ok := rtLookupEnv("GOMEMLIMIT"); ok {
+		gcInitMemLimitFromEnv(v)
+	}
+}
 
 // StackRecord describes a single execution stack.
 type StackRecord struct {
@@ -370,11 +378,7 @@ func debugSetMaxThreads(in int) int {
 
 //go:linkname debugSetMemoryLimit runtime/debug.setMemoryLimit
 func debugSetMemoryLimit(in int64) int64 {
-	prev := rtMemoryLimit
-	if in >= 0 {
-		rtMemoryLimit = in
-	}
-	return prev
+	return rtSetMemoryLimit(in)
 }
 
 //go:linkname debugWriteHeapDump runtime/debug.WriteHeapDump
