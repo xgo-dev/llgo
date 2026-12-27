@@ -780,12 +780,34 @@ void api_sched_txn_bredrIsEnabled(bool en) { (void)en; }
  * btdm_log.c.obj stays unpulled when only wr_btdm_assert is needed). Print
  * the caller return address so the assert site can be attributed, and
  * RETURN instead of aborting so a full assert sequence can be captured in
- * one boot. */
+ * one boot.
+ *
+ * The controller re-fires the same assert on every pass of its wait loop
+ * when a hardware status bit never comes up (btdm_sched.c:1928 alone fires
+ * tens of thousands of times a second), so each site logs its first few
+ * hits and then every 65536th - the count stays visible without drowning
+ * the console. */
 extern int ets_printf(const char *, ...);
+struct va_site { const char *file; int line; unsigned n; };
+static struct va_site s_va_sites[8];
 void __wrap_wr_btdm_assert(const char *file, int line, int p0, int p1,
                            unsigned char type) {
-  ets_printf("[VA] %s,%d p:0x%x,0x%x t:%u ra:%p\n", file, line, p0, p1, type,
-             __builtin_return_address(0));
+  int i, slot = 8;
+  for (i = 0; i < 8; i++) {
+    if (s_va_sites[i].file == file && s_va_sites[i].line == line) { slot = i; break; }
+    if (!s_va_sites[i].file && slot == 8) slot = i;
+  }
+  if (slot == 8) slot = 7; /* table full: fold the overflow into the last slot */
+  if (s_va_sites[slot].file != file || s_va_sites[slot].line != line) {
+    s_va_sites[slot].file = file;
+    s_va_sites[slot].line = line;
+    s_va_sites[slot].n = 0;
+  }
+  s_va_sites[slot].n++;
+  if (s_va_sites[slot].n <= 4 || (s_va_sites[slot].n & 65535u) == 0) {
+    ets_printf("[VA] %s,%d p:0x%x,0x%x t:%u ra:%p n:%u\n", file, line, p0, p1, type,
+               __builtin_return_address(0), s_va_sites[slot].n);
+  }
 }
 
 void *pvPortMalloc(size_t size) {
