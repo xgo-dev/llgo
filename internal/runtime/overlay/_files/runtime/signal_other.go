@@ -27,6 +27,8 @@ func rtSignalIgnored(sig uint32) bool {
 	return false
 }
 
+func rtSignalSigpipe() {}
+
 //go:nosplit
 func rtSignalRecv() uint32 {
 	if rtCanSuspend() {
