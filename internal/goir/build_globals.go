@@ -144,6 +144,10 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 		pol |= PolicyNoInline | PolicySkipCrossInl
 	}
 
+	if ls, ok := b.isForeignNonVariadicMethod(fn); ok {
+		return b.buildForeignMethodWrapper(fn, decl, sym, ls, sig, subst, pol)
+	}
+
 	sigID := b.types.lowerFuncSig(sig, cc, true, cVariadic)
 
 	// External declaration (bodyless prototype, //llgo:link placeholder, //go:wasmimport).

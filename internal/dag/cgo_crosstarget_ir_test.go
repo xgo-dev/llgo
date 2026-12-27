@@ -25,7 +25,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-func compileTwoPkgInMemoryIR(spec *target.Spec, depPath, depSrc, mainPath, mainSrc string) (string, error) {
+func compileMultiPkgInMemoryIR(spec *target.Spec, deps []struct{ path, src string }, mainPath, mainSrc string) (string, error) {
 	checkOne := func(pkgPath, src string, imp gotypes.Importer) (*types.Package, *token.FileSet, *ast.File, *directive.FileDirectives, *gotypes.Info, error) {
 		fset := token.NewFileSet()
 		file, err := goparser.ParseFile(fset, "pkg.go", src, goparser.ParseComments)
@@ -51,13 +51,18 @@ func compileTwoPkgInMemoryIR(spec *target.Spec, depPath, depSrc, mainPath, mainS
 		return tpkg, fset, file, fd, info, err
 	}
 
-	var imp gotypes.Importer
-	if depPath != "" {
-		depTP, _, _, _, _, err := checkOne(depPath, depSrc, nil)
+	exports := make(map[string][]byte, len(deps))
+	for _, dep := range deps {
+		imp := types.ImporterFromExportData(exports, nil)
+		depTP, _, _, _, _, err := checkOne(dep.path, dep.src, imp)
 		if err != nil {
-			return "", fmt.Errorf("typecheck %s: %w", depPath, err)
+			return "", fmt.Errorf("typecheck %s: %w", dep.path, err)
 		}
-		imp = types.ImporterFromExportData(map[string][]byte{depPath: depTP.ExportData()}, nil)
+		exports[dep.path] = depTP.ExportData()
+	}
+	var imp gotypes.Importer
+	if len(exports) > 0 {
+		imp = types.ImporterFromExportData(exports, nil)
 	}
 	mainTP, fset, file, fd, info, err := checkOne(mainPath, mainSrc, imp)
 	if err != nil {
@@ -83,6 +88,13 @@ func compileTwoPkgInMemoryIR(spec *target.Spec, depPath, depSrc, mainPath, mainS
 		return "", fmt.Errorf("cgu.Verify %s: %w", mainPath, err)
 	}
 	return llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+}
+
+func compileTwoPkgInMemoryIR(spec *target.Spec, depPath, depSrc, mainPath, mainSrc string) (string, error) {
+	if depPath == "" {
+		return compileMultiPkgInMemoryIR(spec, nil, mainPath, mainSrc)
+	}
+	return compileMultiPkgInMemoryIR(spec, []struct{ path, src string }{{depPath, depSrc}}, mainPath, mainSrc)
 }
 
 var cgoCrossTargetGapManifest = []irGapEntry{}
@@ -184,7 +196,12 @@ func UseCGo(s string) int {
 		fmt.Sprintf("err=%v genTypes=%s", cgoErr, genTypes))
 	add("cgo:export_header_and_wrapper", cgoErr == nil && strings.Contains(expHeader, "GoCgoCallback"), fmt.Sprintf("%v", cgoErr))
 
-	// 2. Cross-package variadic C call + c.Func raw pointer extraction vs $gowrap.
+	// 2. Cross-package variadic C call + c.Func raw pointer extraction vs any/$gowrap.
+	const cLibSrc = `package c
+import "unsafe"
+type Pointer = unsafe.Pointer
+func Func(fn any) Pointer { return nil }
+`
 	const depSrc = `package cdep
 type Pair struct { A, B int32 }
 //go:linkname CrossFixed C.cross_fixed
@@ -196,22 +213,29 @@ func CrossVar(dst *byte, cap uintptr, fmt *byte, __llgo_va_list ...any) int32
 import (
 	"unsafe"
 	"example.com/cdep"
+	"github.com/goplus/lib/c"
 )
-func takeAny(fn any) unsafe.Pointer { return nil }
+func takeAny(fn any) any { return fn }
 func invokePair(fn func(cdep.Pair) int32, p cdep.Pair) int32 { return fn(p) }
 func CallCross(buf, fmtPtr *byte, x int32) int32 { return cdep.CrossVar(buf, 64, fmtPtr, x) }
-func ExtractRaw() (unsafe.Pointer, unsafe.Pointer) { return takeAny(cdep.CrossFixed), takeAny(cdep.CrossVar) }
+func ExtractRaw() (unsafe.Pointer, unsafe.Pointer) { return c.Func(cdep.CrossFixed), c.Func(cdep.CrossVar) }
+func BoxForReflect() any { return takeAny(cdep.CrossFixed) }
 func CallIndirect(p cdep.Pair) int32 { return invokePair(cdep.CrossFixed, p) }
 `
-	xIR, xErr := compileTwoPkgInMemoryIR(linSpec, "example.com/cdep", depSrc, "example.com/caller", callerSrc)
+	xIR, xErr := compileMultiPkgInMemoryIR(linSpec, []struct{ path, src string }{
+		{"github.com/goplus/lib/c", cLibSrc},
+		{"example.com/cdep", depSrc},
+	}, "example.com/caller", callerSrc)
 	var xVerErr error
 	if xErr == nil {
 		xVerErr = verifyLLVMIRModule(clangPath, "cross_c_interop", xIR)
 	}
 	xMod := parseIRModule(xIR)
 	extFn := xMod.funcs["example.com/caller.ExtractRaw"]
+	boxFn := xMod.funcs["example.com/caller.BoxForReflect"]
 	add("cgo:cross_pkg_variadic_ir", xErr == nil && xVerErr == nil && strings.Contains(xIR, "declare i32 @cross_var(ptr, i64, ptr, ...)"), fmt.Sprintf("err=%v verify=%v", xErr, xVerErr))
 	add("cgo:cross_pkg_raw_c_func_ptr", xErr == nil && xVerErr == nil && extFn != nil && strings.Contains(extFn.raw, "@cross_fixed") && !strings.Contains(extFn.raw, "$gowrap"), fmt.Sprintf("err=%v verify=%v", xErr, xVerErr))
+	add("cgo:cross_pkg_any_box_uses_gowrap", xErr == nil && xVerErr == nil && boxFn != nil && strings.Contains(boxFn.raw, `"cross_fixed$gowrap$fval"`), fmt.Sprintf("err=%v verify=%v", xErr, xVerErr))
 	add("cgo:cross_pkg_gowrap_thunk", xErr == nil && xVerErr == nil && xMod.funcs["cross_fixed$gowrap"] != nil, fmt.Sprintf("err=%v verify=%v", xErr, xVerErr))
 
 	// 3. Cross-target windows/386 //llgo:stdcall and wasip1/wasm //go:wasmimport + //go:wasmexport.
