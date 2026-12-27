@@ -347,6 +347,10 @@ func (m *Mapper) LowerSSAType(tid goir.TypeID) (lir.TypeID, error) {
 func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	align := max(t.Align(), 1)
 	if t.NumFields() == 0 {
+		if t.Size() > 0 {
+			pad := []lir.TypeID{m.InternArrayType(m.I8T, t.Size())}
+			return m.InternStructTypeWithPadding(t.Size(), align, false, pad, []bool{true}), nil
+		}
 		return m.InternStructType(t.Size(), align, false), nil
 	}
 	fields := make([]lir.TypeID, t.NumFields())
@@ -362,7 +366,7 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		fields[i] = ftID
 		physIdx[i] = i
 		ft := m.CGU.Type(ftID)
-		fa := max(ft.Align(), 1)
+		fa := ft.LLVMNaturalAlign()
 		maxFA = max(maxFA, fa)
 		aligned := AlignUp(natOff, fa)
 		if aligned != f.Offset {
@@ -371,15 +375,17 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		natOff = aligned + ft.Size()
 	}
 	if naturalOK && align >= maxFA && t.Size()%align == 0 {
-		natSize := AlignUp(natOff, align)
+		natSize := AlignUp(natOff, maxFA)
 		if natSize == t.Size() {
 			m.structPhysFieldIdx[t.ID()] = physIdx
 			return m.InternStructType(t.Size(), align, false, fields...), nil
 		}
 		if natSize < t.Size() {
-			// Trailing zero-sized fields increase Go's ABI size beyond the natural
-			// layout size. Append an explicit [N x i8] padding field to an unpacked
-			// struct so natural field alignment is preserved without packing.
+			// Trailing zero-sized fields or Go over-alignment (t.Align() > LLVM's
+			// natural struct alignment maxFA) increase Go's ABI size beyond LLVM's
+			// natural unpacked struct size. Append an explicit [N x i8] padding
+			// field so LLVM allocates exact t.Size() bytes (and arrays of this
+			// struct have stride t.Size()) while keeping natural field alignment.
 			padBytes := t.Size() - natOff
 			unpacked := make([]lir.TypeID, len(fields)+1)
 			copy(unpacked, fields)

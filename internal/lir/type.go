@@ -124,6 +124,35 @@ func (t PhysType) IsPaddingField(i int) bool {
 }
 func (t PhysType) HasPaddingFields() bool { return len(t.rec().padFields) > 0 }
 
+// LLVMNaturalAlign returns the ABI alignment that LLVM's DataLayout assigns to
+// this physical type syntax (which ignores any Go-level over-alignment carried
+// only on globals/allocas and sets packed struct alignment to 1).
+func (t PhysType) LLVMNaturalAlign() int64 {
+	if !t.Valid() {
+		return 1
+	}
+	r := t.rec()
+	switch r.kind {
+	case PhysVoid:
+		return 1
+	case PhysArray:
+		return t.Elem().LLVMNaturalAlign()
+	case PhysStruct:
+		if r.packed {
+			return 1
+		}
+		var maxAl int64 = 1
+		for _, fid := range r.fields {
+			if fa := t.cgu.Type(fid).LLVMNaturalAlign(); fa > maxAl {
+				maxAl = fa
+			}
+		}
+		return maxAl
+	default:
+		return max(r.align, 1)
+	}
+}
+
 // FieldOffset returns the physical byte offset of field i inside a PhysStruct.
 func (t PhysType) FieldOffset(i int) int64 {
 	r := t.rec()
@@ -134,14 +163,14 @@ func (t PhysType) FieldOffset(i int) int64 {
 	for k := 0; k < i; k++ {
 		ft := t.cgu.Type(r.fields[k])
 		if !r.packed {
-			al := max(ft.Align(), 1)
+			al := ft.LLVMNaturalAlign()
 			off = (off + al - 1) &^ (al - 1)
 		}
 		off += ft.Size()
 	}
 	if !r.packed {
 		ft := t.cgu.Type(r.fields[i])
-		al := max(ft.Align(), 1)
+		al := ft.LLVMNaturalAlign()
 		off = (off + al - 1) &^ (al - 1)
 	}
 	return off

@@ -119,6 +119,13 @@ var (
 // values safely via aligned instructions.
 var zeroVal [abi.ZeroValSize / 64]gcZeroSentinel
 
+const (
+	_ uint = uint(int64(unsafe.Sizeof(zeroVal)) - abi.ZeroValSize)
+	_ uint = uint(abi.ZeroValSize - int64(unsafe.Sizeof(zeroVal)))
+	_ uint = uint(int64(unsafe.Alignof(zeroVal)) - 64)
+	_ uint = uint(64 - int64(unsafe.Alignof(zeroVal)))
+)
+
 var staticuint64s [256]uint64
 
 func init() {
