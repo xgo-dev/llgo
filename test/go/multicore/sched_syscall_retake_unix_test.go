@@ -4,7 +4,6 @@ package multicore
 
 import (
 	"fmt"
-	"os/signal"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -12,15 +11,6 @@ import (
 	"testing"
 	"time"
 )
-
-// ignoreSigpipeForNetRace works around LLGo's Unix runtime not yet installing
-// a default SIGPIPE handler at startup (unlike Go's runtime.initsig), so
-// concurrent Write vs peer Close exercises netpoll EPIPE error handling cleanly.
-func ignoreSigpipeForNetRace() {
-	if isLLGoRuntime {
-		signal.Ignore(syscall.SIGPIPE)
-	}
-}
 
 func openBlockingRawPipe() (int, int, error) {
 	var fds [2]int

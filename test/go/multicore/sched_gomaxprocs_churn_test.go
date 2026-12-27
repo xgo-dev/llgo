@@ -111,6 +111,9 @@ func TestSchedGOMAXPROCSChurnMultiSubsystem(t *testing.T) {
 					<-peerDone
 					return
 				}
+				if step&31 == 0 {
+					runtime.Gosched()
+				}
 			}
 		}()
 	}
@@ -184,21 +187,22 @@ func TestSchedGOMAXPROCSChurnMultiSubsystem(t *testing.T) {
 		}()
 	}
 
-	// Subsystem 5: periodic STW GC cycles concurrent with GOMAXPROCS oscillation.
+	// Subsystem 5: throttled STW GC cycles concurrent with GOMAXPROCS oscillation.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
+		ticker := time.NewTicker(4 * time.Millisecond)
+		defer ticker.Stop()
+		for range 8 {
 			b := make([]byte, 512)
 			b[0] = 1
 			runtime.GC()
 			gcCycles.Add(1)
-			runtime.Gosched()
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 

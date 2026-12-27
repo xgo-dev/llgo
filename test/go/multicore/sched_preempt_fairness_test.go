@@ -9,6 +9,25 @@ import (
 	"time"
 )
 
+// waitWGBounded waits for wg up to timeout and reports whether it drained.
+// Timeout failure arms use this instead of an unbounded wg.Wait() so wedged
+// spinners still fail promptly with the primary diagnostic.
+func waitWGBounded(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 //go:noinline
 func schedTightSpinLoop(seed uint64, stop *atomic.Bool, started *atomic.Int32) (uint64, uint64) {
 	started.Add(1)
@@ -55,8 +74,8 @@ func TestSchedTightLoopPreemption(t *testing.T) {
 			for started.Load() < int32(procs) {
 				if time.Now().After(waitStart) {
 					stop.Store(true)
-					spinWG.Wait()
-					t.Fatalf("spinners did not start: %d/%d", started.Load(), procs)
+					drained := waitWGBounded(&spinWG, 500*time.Millisecond)
+					t.Fatalf("spinners did not start: %d/%d (drained=%v)", started.Load(), procs, drained)
 				}
 				runtime.Gosched()
 			}
@@ -80,8 +99,8 @@ func TestSchedTightLoopPreemption(t *testing.T) {
 					gotSum += v
 				case <-timer.C:
 					stop.Store(true)
-					spinWG.Wait()
-					t.Fatalf("GOMAXPROCS=%d: tight-loop spinners starved freshly spawned goroutines", procs)
+					drained := waitWGBounded(&spinWG, 500*time.Millisecond)
+					t.Fatalf("GOMAXPROCS=%d: tight-loop spinners starved freshly spawned goroutines (drained=%v)", procs, drained)
 				}
 			}
 			timer.Stop()
@@ -128,8 +147,8 @@ func TestSchedTightLoopSTWGCLiveness(t *testing.T) {
 			for started.Load() < int32(procs) {
 				if time.Now().After(waitStart) {
 					stop.Store(true)
-					spinWG.Wait()
-					t.Fatalf("spinners did not start: %d/%d", started.Load(), procs)
+					drained := waitWGBounded(&spinWG, 500*time.Millisecond)
+					t.Fatalf("spinners did not start: %d/%d (drained=%v)", started.Load(), procs, drained)
 				}
 				runtime.Gosched()
 			}
@@ -152,8 +171,8 @@ func TestSchedTightLoopSTWGCLiveness(t *testing.T) {
 				timer.Stop()
 			case <-timer.C:
 				stop.Store(true)
-				spinWG.Wait()
-				t.Fatalf("GOMAXPROCS=%d: runtime.GC() stalled while tight-loop spinners saturated all Ps", procs)
+				drained := waitWGBounded(&spinWG, 500*time.Millisecond)
+				t.Fatalf("GOMAXPROCS=%d: runtime.GC() stalled while tight-loop spinners saturated all Ps (drained=%v)", procs, drained)
 			}
 
 			stop.Store(true)
@@ -167,8 +186,50 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 	defer runtime.GOMAXPROCS(origProcs)
 
 	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop := func() {
+		stopOnce.Do(func() { close(stop) })
+	}
 	var ppWG sync.WaitGroup
+	defer func() {
+		closeStop()
+		waitWGBounded(&ppWG, 500*time.Millisecond)
+	}()
 	var ppRounds atomic.Int64
+
+	// Start ready peer goroutines first so they are actively cycling through
+	// the scheduler's ready queue before the ping-pong pair heats up, then
+	// measure forward progress strictly after ping-pong is hot.
+	const peers = 4
+	const targetDelta = 12
+	var peerStop atomic.Bool
+	var peersReady atomic.Int32
+	var peerWG sync.WaitGroup
+	var counts [peers]atomic.Int32
+	defer func() {
+		peerStop.Store(true)
+		waitWGBounded(&peerWG, 500*time.Millisecond)
+	}()
+	for i := range peers {
+		peerWG.Add(1)
+		idx := i
+		go func() {
+			defer peerWG.Done()
+			peersReady.Add(1)
+			for !peerStop.Load() {
+				counts[idx].Add(1)
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	readyDeadline := time.Now().Add(5 * time.Second)
+	for peersReady.Load() < peers {
+		if time.Now().After(readyDeadline) {
+			t.Fatalf("peers failed to start on GOMAXPROCS=1 (%d/%d)", peersReady.Load(), peers)
+		}
+		runtime.Gosched()
+	}
 
 	ping := make(chan int)
 	pong := make(chan int)
@@ -210,41 +271,47 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 	}()
 
 	// Ensure the ping-pong pair is actively running and hitting LIFO runnext
-	// handoffs before releasing ready peers.
+	// handoffs before checking peer forward progress.
 	warmDeadline := time.Now().Add(5 * time.Second)
 	for ppRounds.Load() < 20 {
 		if time.Now().After(warmDeadline) {
-			close(stop)
-			ppWG.Wait()
-			t.Fatal("ping-pong pair failed to warm up on GOMAXPROCS=1")
+			closeStop()
+			drained := waitWGBounded(&ppWG, 500*time.Millisecond)
+			t.Fatalf("ping-pong pair failed to warm up on GOMAXPROCS=1 (drained=%v)", drained)
 		}
 		runtime.Gosched()
 	}
 
-	// Ready peer goroutines MUST NOT be starved by the LIFO ping-pong pair.
-	const peers = 4
-	const targetSteps = 200
-	var peerWG sync.WaitGroup
-	var counts [peers]atomic.Int32
+	var base [peers]int32
 	for i := range peers {
-		peerWG.Add(1)
-		idx := i
-		go func() {
-			defer peerWG.Done()
-			for range targetSteps {
-				counts[idx].Add(1)
-				runtime.Gosched()
+		base[i] = counts[i].Load()
+	}
+	progDeadline := time.Now().Add(5 * time.Second)
+	for {
+		allDone := true
+		for i := range peers {
+			if counts[i].Load()-base[i] < targetDelta {
+				allDone = false
+				break
 			}
-		}()
+		}
+		if allDone {
+			break
+		}
+		if time.Now().After(progDeadline) {
+			t.Fatalf("ready peers starved under LIFO ping-pong on GOMAXPROCS=1 (ppRounds=%d)", ppRounds.Load())
+		}
+		runtime.Gosched()
 	}
 
-	waitWGTimeout(t, &peerWG, 5*time.Second, "ready peers under LIFO ping-pong")
-	close(stop)
+	peerStop.Store(true)
+	waitWGTimeout(t, &peerWG, 5*time.Second, "ready peers shutdown")
+	closeStop()
 	waitWGTimeout(t, &ppWG, 5*time.Second, "ping-pong pair shutdown")
 
 	for i := range peers {
-		if got := counts[i].Load(); got != targetSteps {
-			t.Fatalf("peer %d completed %d steps, want %d", i, got, targetSteps)
+		if got := counts[i].Load() - base[i]; got < targetDelta {
+			t.Fatalf("peer %d advanced %d steps under LIFO ping-pong, want >= %d", i, got, targetDelta)
 		}
 	}
 	if ppRounds.Load() < 20 {

@@ -1,21 +1,22 @@
-// Exhaustive BFS formal model verifying LLGo's dynamic GOMAXPROCS shrink
-// protocol (sched_coro.go GOMAXPROCS, sched_main.go rtOnSetGOMAXPROCS, and
-// sched_p.go rtReleasePCommon / rtAcquireIdleP) under concurrent sync.Pool
-// procPin, concurrent GOMAXPROCS writers, and retired-P runnable work draining.
+// Exhaustive BFS formal model verifying LLGo's dynamic GOMAXPROCS shrink and
+// concurrent grow protocol (sched_coro.go GOMAXPROCS, sched_main.go
+// rtOnSetGOMAXPROCS, and sched_p.go rtReleasePCommon / rtAcquireIdleP) under
+// concurrent sync.Pool procPin, concurrent GOMAXPROCS writers, and retired-P
+// runnable work draining.
 //
 // Scenario (GOMAXPROCS starts at 2 with procA=0 and procB=1; runnable work G
 // initially sits in procB's local queue; Shrinker calls GOMAXPROCS(1); Worker
 // M1 owns procB and may pin sync.Pool, call non-shrinking GOMAXPROCS(2) while
 // pinned, release procB, or re-acquire procB while valid; an optional concurrent
-// Writer M2 races GOMAXPROCS(2) -> GOMAXPROCS(1) through rtProcsUpdating;
-// Runner M0 owns procA):
-//   - Invariant 1 (Pin Drain Safety): Once GOMAXPROCS commits shrink to 1,
-//     no M holds an active sync.Pool pin on retired procB.
-//   - Invariant 2 (Retired P Exclusion): Once maxProcs == 1 and M1 has
-//     released procB, M1 never re-acquires retired procB.
+// Writer M2 calls GOMAXPROCS(2) through rtProcsUpdating, unconditionally stores
+// maxProcs=2, and runs rtOnSetGOMAXPROCS(prev, 2); Runner M0 owns procA):
+//   - Invariant 1 (Pin Drain Safety): Whenever maxProcs == 1, no M holds an
+//     active sync.Pool pin on retired procB.
+//   - Invariant 2 (Retired P Exclusion): Whenever maxProcs == 1, M1 never
+//     re-acquires retired procB.
 //   - Progress (Zero Stranded Work / Zero Pin-Update Deadlock): Every reachable
-//     state can reach the terminal state (maxProcs == 1, G completed on procA,
-//     procB idle and empty, zero active pins).
+//     state can reach a terminal state (all writers finished, G completed on
+//     procA or grown procB, procB idle and empty, zero active pins).
 //
 // Mutants:
 //  1. rtOnSetGOMAXPROCS skips draining idle retired procB -> stranded-G deadlock.
@@ -60,6 +61,7 @@ const (
 	sm1OwnedB shrinkM1PC = iota
 	sm1PinnedB
 	sm1PinnedCallGrow
+	sm1PinnedGrowLocked
 	sm1ReleasedB
 	sm1Done
 )
@@ -68,7 +70,9 @@ type shrinkWriterPC uint8
 
 const (
 	swIdle shrinkWriterPC = iota
-	swLockForGrow
+	swLockUpdate
+	swCommit
+	swOnSet
 	swDone
 )
 
@@ -76,6 +80,7 @@ type shrinkState struct {
 	shPC           shrinkerPC
 	m1PC           shrinkM1PC
 	w2PC           shrinkWriterPC
+	w2Prev         uint8 // prev observed by Writer2 under rtProcsUpdating
 	maxProcs       uint8 // 2 or 1
 	procsShrinking bool
 	slowFlag       bool
@@ -84,14 +89,15 @@ type shrinkState struct {
 	shOwnsIdleB    bool // Shrinker temporarily holds procB bit during rtOnSetGOMAXPROCS drain
 	procBHasG      bool // runnable G currently in procB's local runq
 	globHasG       bool // runnable G drained to global runq
-	gDone          bool // G executed to completion on procA
+	gDone          bool // G executed to completion
 	procBPinned    bool // active sync.Pool pin on procB
 	m1ReacquiredB  bool // invariant detector for retired-P reacquisition
+	w2WokeWorkers  bool // Writer2 called rtOnSetGOMAXPROCS(prev, 2) after growing
 }
 
 func (s shrinkState) checkSafety() string {
 	if s.maxProcs == 1 && s.procBPinned {
-		return "Invariant 1 (Pin Drain Safety): sync.Pool pin still active on retired procB after maxProcs shrank to 1"
+		return "Invariant 1 (Pin Drain Safety): sync.Pool pin still active on retired procB while maxProcs == 1"
 	}
 	if s.m1ReacquiredB {
 		return "Invariant 2 (Retired P Exclusion): worker M1 re-acquired retired procB while maxProcs == 1"
@@ -103,7 +109,6 @@ func (s shrinkState) isTerminal() bool {
 	return s.shPC == shDone &&
 		s.m1PC == sm1Done &&
 		s.w2PC == swDone &&
-		s.maxProcs == 1 &&
 		s.gDone &&
 		!s.procBHasG &&
 		!s.globHasG &&
@@ -206,25 +211,41 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 		}
 	}
 
-	// --- Optional concurrent writer M2 calling non-shrinking GOMAXPROCS(2) while maxProcs == 2 ---
+	// --- Optional concurrent Writer2 calling GOMAXPROCS(2) ---
+	// Mirrors sched_coro.go GOMAXPROCS(2): acquires rtProcsUpdating, reads
+	// prev, unconditionally stores maxProcs=2, unlocks rtProcsUpdating, and
+	// invokes rtOnSetGOMAXPROCS(prev, 2) to wake workers when growing.
 	switch s.w2PC {
 	case swIdle:
-		if s.maxProcs == 2 {
-			ns := s
-			ns.w2PC = swLockForGrow
-			add("Writer2:enterNonShrinkingGOMAXPROCS2", ns)
-		}
+		nsEnter := s
+		nsEnter.w2PC = swLockUpdate
+		add("Writer2:enterGOMAXPROCS2", nsEnter)
+
 		nsSkip := s
 		nsSkip.w2PC = swDone
-		add("Writer2:noOpDone", nsSkip)
-	case swLockForGrow:
+		add("Writer2:skipDone", nsSkip)
+	case swLockUpdate:
 		if !s.procsUpdating {
-			// Non-shrinking writer locks rtProcsUpdating, observes cur, releases.
-			// Only writes 2 if still 2 (models same-value GOMAXPROCS(2) racing shrink).
 			ns := s
-			ns.w2PC = swDone
-			add("Writer2:lockUpdate_noopCheck_unlock", ns)
+			ns.procsUpdating = true
+			ns.w2Prev = s.maxProcs
+			ns.w2PC = swCommit
+			add("Writer2:lockProcsUpdating", ns)
 		}
+	case swCommit:
+		ns := s
+		ns.maxProcs = 2
+		ns.procsUpdating = false
+		ns.w2PC = swOnSet
+		add("Writer2:storeMaxProcs2_unlock", ns)
+	case swOnSet:
+		ns := s
+		if ns.w2Prev < 2 && (ns.globHasG || ns.procBHasG) {
+			ns.w2WokeWorkers = true
+		}
+		ns.w2Prev = 0
+		ns.w2PC = swDone
+		add("Writer2:rtOnSetGOMAXPROCS(prev,2)_done", ns)
 	}
 
 	// --- Worker M1 (procB owner, sync.Pool pin user, pinned non-shrinking writer) ---
@@ -235,6 +256,14 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 			ns.procBPinned = true
 			ns.m1PC = sm1PinnedB
 			add("M1:procPinFast(procB)", ns)
+		}
+		// If Writer2 grew maxProcs back to 2 after Shrinker committed (and
+		// procB still holds G), M1 may run G directly on valid procB.
+		if s.maxProcs == 2 && s.procBHasG && !s.gDone && s.shPC == shDone && s.w2PC == swDone {
+			nsRun := s
+			nsRun.procBHasG = false
+			nsRun.gDone = true
+			add("M1(procB):runG_afterGrowTo2", nsRun)
 		}
 		nsRel := s
 		nsRel.runningB = false
@@ -259,9 +288,16 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 	case sm1PinnedCallGrow:
 		if !s.procsUpdating {
 			ns := s
-			ns.m1PC = sm1PinnedB
-			add("M1:nonShrinkingGOMAXPROCS2_acquiredAndReleasedUpdateLock", ns)
+			ns.procsUpdating = true
+			ns.m1PC = sm1PinnedGrowLocked
+			add("M1:pinnedGOMAXPROCS2_lockProcsUpdating", ns)
 		}
+	case sm1PinnedGrowLocked:
+		ns := s
+		ns.maxProcs = 2
+		ns.procsUpdating = false
+		ns.m1PC = sm1PinnedB
+		add("M1:pinnedGOMAXPROCS2_store2_unlock", ns)
 	case sm1ReleasedB:
 		if !s.runningB && (s.maxProcs > 1 || mut == shrinkMutantAcquireIgnoresShrink) {
 			ns := s
@@ -272,10 +308,19 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 			ns.m1PC = sm1OwnedB
 			add("M1:rtAcquireIdleP(procB)", ns)
 		}
-		if s.maxProcs == 1 {
+		if s.maxProcs == 1 || (s.gDone && !s.procBHasG && s.shPC == shDone && s.w2PC == swDone) {
 			ns := s
 			ns.m1PC = sm1Done
-			add("M1:parkedExcessWorkerDone", ns)
+			add("M1:parkedWorkerDone", ns)
+		}
+	case sm1Done:
+		// If Writer2 woke parked workers after growing maxProcs back to 2 while
+		// procB still holds G, M1 wakes up and re-enters sm1ReleasedB to claim procB.
+		if s.maxProcs == 2 && s.w2WokeWorkers && s.procBHasG && !s.gDone {
+			ns := s
+			ns.w2WokeWorkers = false
+			ns.m1PC = sm1ReleasedB
+			add("M1:wokenByGrowTo2", ns)
 		}
 	}
 
@@ -375,8 +420,8 @@ func exploreGOMAXPROCSShrinkModel(mut shrinkMutant) shrinkBFSReport {
 }
 
 // TestFormalModel_GOMAXPROCSShrinkAndPinDrain exhaustively verifies LLGo's
-// 2-step GOMAXPROCS shrink + sync.Pool pin drain + retired-P work drain
-// protocol and confirms all 5 negative mutants are rejected.
+// 2-step GOMAXPROCS shrink + concurrent grow + sync.Pool pin drain + retired-P
+// work drain protocol and confirms all 5 negative mutants are rejected.
 func TestFormalModel_GOMAXPROCSShrinkAndPinDrain(t *testing.T) {
 	rep := exploreGOMAXPROCSShrinkModel(shrinkMutantNone)
 	if rep.violation != "" {
@@ -387,10 +432,10 @@ func TestFormalModel_GOMAXPROCSShrinkAndPinDrain(t *testing.T) {
 		t.Fatalf("reference GOMAXPROCS shrink protocol deadlocked (%d states): %+v\ntrace: %s",
 			rep.states, *rep.deadlockState, strings.Join(rep.deadlockTrace, " -> "))
 	}
-	if rep.states < 80 {
+	if rep.states < 200 {
 		t.Fatalf("state space unexpectedly small (%d states)", rep.states)
 	}
-	t.Logf("GOMAXPROCS shrink + sync.Pool pin drain formal model PASSED: %d reachable states, 0 violations, 100%% terminal-reachable", rep.states)
+	t.Logf("GOMAXPROCS shrink/grow + sync.Pool pin drain formal model PASSED: %d reachable states, 0 violations, 100%% terminal-reachable", rep.states)
 
 	mutants := []struct {
 		name         string
