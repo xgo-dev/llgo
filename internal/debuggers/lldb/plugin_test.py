@@ -498,17 +498,17 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
         self.mem.put(0x7900, struct.pack("<QQiI", 0x7940, 0x8200, 1, 0))
         self.mem.put(0x7940, struct.pack("<QQiI", 0, 0x8300, 2, 0))
 
-        sched = bytearray(232)
+        sched = bytearray(240)
         struct.pack_into("<Q", sched, 24, 0x7800)
         struct.pack_into("<Q", sched, 32, 1)
         struct.pack_into("<Q", sched, 40, 0x8000)
         sched[90] = 2
         sched[92] = 1
-        sched[224] = 1
+        sched[232] = 1
         self.mem.put(0x7000, sched)
 
         self.mem.put(0x7A00, struct.pack("<Q", 0x8100))
-        g2 = bytearray(224)
+        g2 = bytearray(232)
         struct.pack_into("<Q", g2, 8, 0x7900)
         struct.pack_into("<Q", g2, 32, 2)
         struct.pack_into("<Q", g2, 40, 0x7A00)
