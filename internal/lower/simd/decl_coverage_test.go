@@ -284,25 +284,39 @@ func isLoweredSIMDDecl(fn *lir.Func) bool {
 }
 
 func verifySIMDModuleIR(irText, modName string) error {
-	for _, cand := range []string{"opt", "/opt/homebrew/opt/llvm/bin/opt", "/opt/homebrew/bin/opt", "/usr/local/opt/llvm/bin/opt"} {
-		if p, err := exec.LookPath(cand); err == nil {
-			cmd := exec.Command(p, "-passes=verify", "-disable-output")
-			cmd.Stdin = strings.NewReader(irText)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("opt verify %s: %v\n%s", modName, err, strings.TrimSpace(stderr.String()))
-			}
-			return nil
-		}
+	var optCands, asCands, clangCands []string
+	optCands = append(optCands, "opt")
+	asCands = append(asCands, "llvm-as")
+	clangCands = append(clangCands, "clang")
+	for _, v := range []string{"23", "22", "21", "20", "19", "18"} {
+		optCands = append(optCands, "opt-"+v)
+		asCands = append(asCands, "llvm-as-"+v)
+		clangCands = append(clangCands, "clang-"+v)
 	}
-	if p, err := exec.LookPath("llvm-as"); err == nil {
-		cmd := exec.Command(p, "-o", os.DevNull)
+	optCands = append(optCands, "/opt/homebrew/opt/llvm/bin/opt", "/opt/homebrew/bin/opt", "/usr/local/opt/llvm/bin/opt")
+
+	runVerify := func(cmd *exec.Cmd, tool string) error {
 		cmd.Stdin = strings.NewReader(irText)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("llvm-as %s: %v\n%s", modName, err, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("%s verify %s: %v\n%s", tool, modName, err, strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+	for _, cand := range optCands {
+		if p, err := exec.LookPath(cand); err == nil {
+			return runVerify(exec.Command(p, "-passes=verify", "-disable-output"), "opt")
+		}
+	}
+	for _, cand := range asCands {
+		if p, err := exec.LookPath(cand); err == nil {
+			return runVerify(exec.Command(p, "-o", os.DevNull), "llvm-as")
+		}
+	}
+	for _, cand := range clangCands {
+		if p, err := exec.LookPath(cand); err == nil {
+			return runVerify(exec.Command(p, "-x", "ir", "-O0", "-S", "-emit-llvm", "-Wno-override-module", "-o", os.DevNull, "-"), "clang")
 		}
 	}
 	return nil

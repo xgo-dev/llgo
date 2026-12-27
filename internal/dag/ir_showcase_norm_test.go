@@ -119,46 +119,63 @@ func enforceIRRatchet(t *testing.T, surface string, checks []irCheckResult, gaps
 	}
 }
 
+func llvmToolCandidates(base, clangPath string) []string {
+	var cands []string
+	if clangPath != "" {
+		dir := filepath.Dir(clangPath)
+		stem := strings.TrimSuffix(filepath.Base(clangPath), filepath.Ext(clangPath))
+		if _, ver, ok := strings.Cut(stem, "-"); ok && ver != "" {
+			cands = append(cands, filepath.Join(dir, base+"-"+ver))
+		}
+		cands = append(cands, filepath.Join(dir, base))
+	}
+	cands = append(cands, base)
+	for _, v := range []string{"23", "22", "21", "20", "19", "18"} {
+		cands = append(cands, base+"-"+v)
+	}
+	cands = append(cands,
+		filepath.Join("/opt/homebrew/opt/llvm/bin", base),
+		filepath.Join("/opt/homebrew/bin", base),
+		filepath.Join("/usr/local/opt/llvm/bin", base),
+	)
+	return cands
+}
+
 func resolveLLVMIRVerifier(clangPath string) (kind, path string) {
 	irVerifierOnce.Do(func() {
-		cands := []string{"opt"}
-		if clangPath != "" {
-			cands = append(cands, filepath.Join(filepath.Dir(clangPath), "opt"))
-		}
-		cands = append(cands,
-			"/opt/homebrew/opt/llvm/bin/opt",
-			"/opt/homebrew/bin/opt",
-			"/usr/local/opt/llvm/bin/opt",
-		)
-		for _, cand := range cands {
+		for _, cand := range llvmToolCandidates("opt", clangPath) {
 			if p, err := exec.LookPath(cand); err == nil {
 				irVerifierKind = "opt"
 				irVerifierPath = p
 				return
 			}
 		}
-		if p, err := exec.LookPath("llvm-as"); err == nil {
-			irVerifierKind = "llvm-as"
-			irVerifierPath = p
-			return
+		for _, cand := range llvmToolCandidates("llvm-as", clangPath) {
+			if p, err := exec.LookPath(cand); err == nil {
+				irVerifierKind = "llvm-as"
+				irVerifierPath = p
+				return
+			}
 		}
 		if clangPath != "" {
 			irVerifierKind = "clang"
 			irVerifierPath = clangPath
+			return
+		}
+		for _, cand := range llvmToolCandidates("clang", "") {
+			if p, err := exec.LookPath(cand); err == nil {
+				irVerifierKind = "clang"
+				irVerifierPath = p
+				return
+			}
 		}
 	})
 	return irVerifierKind, irVerifierPath
 }
 
-// verifyLLVMIRModule runs LLVM `opt -passes=verify -disable-output` (falling
-// back to llvm-as or clang only when opt is absent on the host).
-func verifyLLVMIRModule(clangPath, modName, irText string) error {
+func verifyLLVMIRWithTool(kind, path, modName, irText string) error {
 	if strings.TrimSpace(irText) == "" {
 		return fmt.Errorf("empty LLVM IR for %s", modName)
-	}
-	kind, path := resolveLLVMIRVerifier(clangPath)
-	if path == "" {
-		return fmt.Errorf("no LLVM IR verifier (opt/llvm-as/clang) found on host")
 	}
 	var cmd *exec.Cmd
 	switch kind {
@@ -167,7 +184,7 @@ func verifyLLVMIRModule(clangPath, modName, irText string) error {
 	case "llvm-as":
 		cmd = exec.Command(path, "-o", os.DevNull)
 	case "clang":
-		cmd = exec.Command(path, "-x", "ir", "-fsyntax-only", "-Wno-override-module", "-")
+		cmd = exec.Command(path, "-x", "ir", "-O0", "-S", "-emit-llvm", "-Wno-override-module", "-o", os.DevNull, "-")
 	default:
 		return fmt.Errorf("unknown verifier kind %q", kind)
 	}
@@ -178,6 +195,17 @@ func verifyLLVMIRModule(clangPath, modName, irText string) error {
 		return fmt.Errorf("%s verify %s failed: %v\n%s", kind, modName, err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+// verifyLLVMIRModule runs LLVM `opt -passes=verify -disable-output` (including
+// versioned opt-23..opt-18, falling back to llvm-as or `clang -x ir -O0 -S
+// -emit-llvm -o <DevNull> -` when opt is absent on the host).
+func verifyLLVMIRModule(clangPath, modName, irText string) error {
+	kind, path := resolveLLVMIRVerifier(clangPath)
+	if path == "" {
+		return fmt.Errorf("no LLVM IR verifier (opt/llvm-as/clang) found on host")
+	}
+	return verifyLLVMIRWithTool(kind, path, modName, irText)
 }
 
 type parsedIRFunc struct {
@@ -428,5 +456,43 @@ func TestIRGateRatchetCounterexamples(t *testing.T) {
 	_, _, vStale := evaluateIRRatchet("demo", []irCheckResult{{id: "x", passed: true}}, []irGapEntry{{id: "ghost", reason: "old"}}, "linux", "amd64")
 	if len(vStale) != 1 || !strings.Contains(vStale[0], "stale-gap:") {
 		t.Fatalf("expected stale-gap, got %v", vStale)
+	}
+}
+
+func TestLLVMIRVerifierPaths(t *testing.T) {
+	const validIR = "target triple = \"wasm32-unknown-wasi\"\ndefine i32 @ok(i32 %a) {\n  ret i32 %a\n}\n"
+	const badTypeIR = "define i64 @bad_type(i32 %a) {\n  ret i32 %a\n}\n"
+	const badDomIR = "define i32 @bad_dom(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  %x = add i32 1, 2\n  br label %b\nb:\n  ret i32 %x\n}\n"
+
+	checkTool := func(t *testing.T, kind, path string) {
+		t.Helper()
+		if err := verifyLLVMIRWithTool(kind, path, "valid", validIR); err != nil {
+			t.Fatalf("%s (%s) rejected valid IR: %v", kind, path, err)
+		}
+		if err := verifyLLVMIRWithTool(kind, path, "bad_type", badTypeIR); err == nil {
+			t.Fatalf("%s (%s) accepted invalid type-mismatch IR", kind, path)
+		}
+		if err := verifyLLVMIRWithTool(kind, path, "bad_dom", badDomIR); err == nil {
+			t.Fatalf("%s (%s) accepted invalid SSA dominance IR", kind, path)
+		}
+	}
+
+	testedAny := false
+	for _, cand := range llvmToolCandidates("opt", "") {
+		if p, err := exec.LookPath(cand); err == nil {
+			testedAny = true
+			t.Run("opt", func(t *testing.T) { checkTool(t, "opt", p) })
+			break
+		}
+	}
+	for _, cand := range llvmToolCandidates("clang", "") {
+		if p, err := exec.LookPath(cand); err == nil {
+			testedAny = true
+			t.Run("clang_fallback", func(t *testing.T) { checkTool(t, "clang", p) })
+			break
+		}
+	}
+	if !testedAny {
+		t.Skip("neither opt nor clang found on PATH")
 	}
 }
