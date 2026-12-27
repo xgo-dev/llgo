@@ -379,6 +379,13 @@ func chanZeroElem8(dst unsafe.Pointer, hasPtr bool) {
 }
 
 //go:nosplit
+func chanZeroRecvSlot(ch *rtChan, dst unsafe.Pointer) {
+	if dst != nil && ch.elemHasPtr && ch.elemSize > 0 {
+		memclrNoHeapPointers(dst, ch.elemSize)
+	}
+}
+
+//go:nosplit
 func rtIncNumG() {
 	if mp := rtCurrentM(); mp != nil {
 		if pp := (*pState)(mp.p); pp != nil {
@@ -501,5 +508,6 @@ func rtFinishG(gp *g) {
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnExitG(gp)
 	}
+	gcFinOnGExit(unsafe.Pointer(gp))
 	rtFreeG(gp)
 }

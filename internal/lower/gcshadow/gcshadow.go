@@ -370,10 +370,16 @@ func Apply(
 			preFn, rpo, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths,
 		)
 	}
+	var rangePlan *rangeLivenessPlan
+	var rangeInStates [][]rangeState
+	if needShadow && sp.maxRangeCount > 0 {
+		rangePlan = analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, &in, activeRanges)
+		rangeInStates = initRegionRangePlans(preFn, rpo, &in, &sp, rangePlan)
+	}
 	shadowEmit := newShadowFrameEmitter(
 		cgu, preFn, postFn, types, sfLayout, valMap,
 		physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
-		dynamicNSlots, slotInStates,
+		dynamicNSlots, slotInStates, rangePlan, rangeInStates, sp.maxRangeCount,
 	)
 
 	var preheaderByEdge map[blockEdge]int
@@ -413,6 +419,7 @@ func Apply(
 		emitZeroSlots(blk, r.zeroSlots)
 		shadowEmit.tlsVal = r.tlsVal
 		shadowEmit.activeRanges = r.ranges
+		shadowEmit.curReg = r
 		shadowEmit.emitPush(blk)
 	}
 
@@ -549,10 +556,12 @@ func Apply(
 					emitRegionPush(nb, curReg)
 				} else {
 					shadowEmit.tlsVal = curReg.tlsVal
+					shadowEmit.activeRanges = curReg.ranges
+					shadowEmit.curReg = curReg
 				}
 			}
 		}
-		if needSlots && curReg != nil {
+		if curReg != nil {
 			shadowEmit.enterBlock(origBID, origBID == curReg.pushBlock && curReg.preheaderSrc == ssa.NoBlock)
 		}
 
@@ -581,6 +590,9 @@ func Apply(
 					if sm, isSP := plan.Maps[pv.ID]; isSP {
 						shadowEmit.emitSafepointSpills(curBlk, sm)
 					}
+				}
+				if len(curReg.ranges) > 0 && in.RootInput.Safepoints[pv.ID] {
+					shadowEmit.emitSafepointRanges(curBlk, pv.ID)
 				}
 				if pv.Op == lir.OpResume {
 					shadowEmit.tlsVal = curReg.tlsVal

@@ -98,6 +98,7 @@ func gcMarkReset() {
 	}
 	gcMarkCur = &gcMarkBoot
 	gcMarkOverflow = false
+	gcStackObjReset()
 }
 
 //go:nosplit
@@ -157,6 +158,9 @@ func gcShade(ptr unsafe.Pointer) {
 	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
+		if gcStackObjLen > 0 {
+			gcShadeStackObject(ptr)
+		}
 		return
 	}
 	w := slot >> 6
@@ -181,6 +185,9 @@ func gcMarkOnly(ptr unsafe.Pointer) {
 	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
+		if gcStackObjLen > 0 {
+			gcShadeStackObject(ptr)
+		}
 		return
 	}
 	sp.markBits[slot>>6] |= uint64(1) << uint64(slot&63)
@@ -443,6 +450,7 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 
 //go:nosplit
 func gcScanShadowStack(top *shadowFrame) {
+	gcCollectShadowStackObjs(top)
 	hdrSz := unsafe.Sizeof(shadowFrame{})
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	for f := top; f != nil; f = f.prev {
@@ -461,7 +469,7 @@ func gcScanShadowStack(top *shadowFrame) {
 				rr := unsafe.Add(rangesBase, i*rangeSz)
 				base := *(*unsafe.Pointer)(rr)
 				rtti := *(*unsafe.Pointer)(unsafe.Add(rr, ptrSz))
-				if base == nil || rtti == nil {
+				if base == nil || rtti == nil || (uintptr(rtti)&1) != 0 {
 					continue
 				}
 				rt := (*rtABIType)(rtti)
@@ -709,6 +717,9 @@ func gcDrainMarkStack() {
 				break
 			}
 			gcScanObjectSlot(sp, slot)
+		}
+		if gcDrainStackObjects() {
+			continue
 		}
 		if !gcMarkOverflow {
 			break

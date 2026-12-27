@@ -1,0 +1,192 @@
+//go:build llgo && !(embedded && gc_nogc)
+
+package runtime
+
+import "unsafe"
+
+// Demand-scanned stack-object registry for address-taken stack allocas whose
+// ShadowFrame.Ranges entries carry the low tag bit (uintptr(rtti) | 1).
+//
+// During STW root scanning, each shadow frame registers its demand-tagged
+// stack ranges here rather than scanning them unconditionally. Whenever
+// gcShade encounters a non-heap pointer falling inside [base, base+size), the
+// matching stack object is marked and queued onto an iterative unmanaged
+// worklist drained by gcDrainMarkStack (zero recursion, zero Go-heap
+// allocation). All globals are prefixed with `gcStackObj` so lower's
+// isGCTrackedGlobal excludes them from automatic strong-root scanning.
+
+type gcStackObjEntry struct {
+	base   uintptr
+	size   uintptr
+	rt     *rtABIType
+	marked uint8
+}
+
+var (
+	gcStackObjBoot    [64]gcStackObjEntry
+	gcStackObjPtr     *gcStackObjEntry
+	gcStackObjLen     uintptr
+	gcStackObjCap     uintptr
+	gcStackObjOSB     uintptr
+	gcStackObjMinAddr uintptr
+	gcStackObjMaxAddr uintptr
+
+	gcStackObjWorkBoot [64]uint32
+	gcStackObjWorkPtr  *uint32
+	gcStackObjWorkLen  uintptr
+	gcStackObjWorkCap  uintptr
+	gcStackObjWorkOSB  uintptr
+)
+
+//go:nosplit
+func gcStackObjEntryAt(i uintptr) *gcStackObjEntry {
+	return (*gcStackObjEntry)(unsafe.Add(unsafe.Pointer(gcStackObjPtr), i*unsafe.Sizeof(gcStackObjEntry{})))
+}
+
+//go:nosplit
+func gcStackObjWorkAt(i uintptr) *uint32 {
+	return (*uint32)(unsafe.Add(unsafe.Pointer(gcStackObjWorkPtr), i*unsafe.Sizeof(uint32(0))))
+}
+
+//go:nosplit
+func gcStackObjReset() {
+	gcStackObjLen = 0
+	gcStackObjWorkLen = 0
+	gcStackObjMinAddr = ^uintptr(0)
+	gcStackObjMaxAddr = 0
+}
+
+//go:nosplit
+func gcStackObjRegister(base unsafe.Pointer, rt *rtABIType) {
+	if base == nil || rt == nil || rt.size == 0 || rt.ptrBytes == 0 {
+		return
+	}
+	b := uintptr(base)
+	for i := uintptr(0); i < gcStackObjLen; i++ {
+		e := gcStackObjEntryAt(i)
+		if e.base == b {
+			if rt.size > e.size {
+				e.size = rt.size
+				e.rt = rt
+				if end := b + rt.size; end > gcStackObjMaxAddr {
+					gcStackObjMaxAddr = end
+				}
+			}
+			return
+		}
+	}
+	if gcStackObjPtr == nil {
+		gcStackObjPtr = &gcStackObjBoot[0]
+		gcStackObjCap = uintptr(len(gcStackObjBoot))
+	}
+	if gcStackObjLen >= gcStackObjCap {
+		var oldBuf unsafe.Pointer
+		var oldBytes uintptr
+		var nb unsafe.Pointer
+		nb, gcStackObjCap, gcStackObjOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
+			unsafe.Pointer(gcStackObjPtr), gcStackObjLen, gcStackObjCap, gcStackObjOSB, unsafe.Sizeof(gcStackObjEntry{}))
+		gcStackObjPtr = (*gcStackObjEntry)(nb)
+		if oldBuf != nil {
+			osFreePages(oldBuf, oldBytes)
+		}
+	}
+	e := gcStackObjEntryAt(gcStackObjLen)
+	e.base = b
+	e.size = rt.size
+	e.rt = rt
+	e.marked = 0
+	gcStackObjLen++
+	if b < gcStackObjMinAddr {
+		gcStackObjMinAddr = b
+	}
+	if end := b + rt.size; end > gcStackObjMaxAddr {
+		gcStackObjMaxAddr = end
+	}
+}
+
+//go:nosplit
+func gcStackObjWorkPush(idx uint32) {
+	if gcStackObjWorkPtr == nil {
+		gcStackObjWorkPtr = &gcStackObjWorkBoot[0]
+		gcStackObjWorkCap = uintptr(len(gcStackObjWorkBoot))
+	}
+	if gcStackObjWorkLen >= gcStackObjWorkCap {
+		var oldBuf unsafe.Pointer
+		var oldBytes uintptr
+		var nb unsafe.Pointer
+		nb, gcStackObjWorkCap, gcStackObjWorkOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
+			unsafe.Pointer(gcStackObjWorkPtr), gcStackObjWorkLen, gcStackObjWorkCap, gcStackObjWorkOSB, unsafe.Sizeof(uint32(0)))
+		gcStackObjWorkPtr = (*uint32)(nb)
+		if oldBuf != nil {
+			osFreePages(oldBuf, oldBytes)
+		}
+	}
+	*gcStackObjWorkAt(gcStackObjWorkLen) = idx
+	gcStackObjWorkLen++
+}
+
+//go:nosplit
+func gcShadeStackObject(ptr unsafe.Pointer) {
+	if gcStackObjLen == 0 || ptr == nil {
+		return
+	}
+	addr := uintptr(ptr)
+	if addr < gcStackObjMinAddr || addr >= gcStackObjMaxAddr {
+		return
+	}
+	for i := uintptr(0); i < gcStackObjLen; i++ {
+		e := gcStackObjEntryAt(i)
+		if addr >= e.base && addr-e.base < e.size {
+			if e.marked == 0 {
+				e.marked = 1
+				gcStackObjWorkPush(uint32(i))
+			}
+			return
+		}
+	}
+}
+
+//go:nosplit
+func gcDrainStackObjects() bool {
+	if gcStackObjWorkLen == 0 {
+		return false
+	}
+	for gcStackObjWorkLen > 0 {
+		gcStackObjWorkLen--
+		idx := *gcStackObjWorkAt(gcStackObjWorkLen)
+		e := gcStackObjEntryAt(uintptr(idx))
+		rt := e.rt
+		if rt == nil || rt.ptrBytes == 0 {
+			continue
+		}
+		if rt.gcData != nil {
+			gcScanMaskWords(unsafe.Pointer(e.base), rt.ptrBytes, rt.gcData, 0)
+		} else {
+			gcShadeRangeWords(unsafe.Pointer(e.base), rt.ptrBytes)
+		}
+	}
+	return true
+}
+
+//go:nosplit
+func gcCollectShadowStackObjs(top *shadowFrame) {
+	hdrSz := unsafe.Sizeof(shadowFrame{})
+	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
+	rangeSz := 2 * ptrSz
+	for f := top; f != nil; f = f.prev {
+		if f.nranges == 0 {
+			continue
+		}
+		rangesBase := unsafe.Add(unsafe.Pointer(f), hdrSz+uintptr(f.nslots)*ptrSz)
+		for i := uintptr(0); i < uintptr(f.nranges); i++ {
+			rr := unsafe.Add(rangesBase, i*rangeSz)
+			base := *(*unsafe.Pointer)(rr)
+			rtti := *(*unsafe.Pointer)(unsafe.Add(rr, ptrSz))
+			if base == nil || rtti == nil || (uintptr(rtti)&1) == 0 {
+				continue
+			}
+			rt := (*rtABIType)(unsafe.Pointer(uintptr(rtti) &^ 1))
+			gcStackObjRegister(base, rt)
+		}
+	}
+}

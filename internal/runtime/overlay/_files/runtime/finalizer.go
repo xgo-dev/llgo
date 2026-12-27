@@ -54,6 +54,10 @@ var (
 	gcFinPendOSB  uintptr
 
 	gcFinNextID    uint64
+	gcFinQueued    uint64
+	gcFinDone      uint64
+	gcFinG         *g
+	gcFinGPtr      unsafe.Pointer
 	gcFinScheduled bool
 )
 
@@ -154,6 +158,7 @@ func gcFinPendPush(e gcFinEntry) {
 	}
 	*gcFinEntryAt(gcFinPendPtr, tail) = e
 	gcFinPendLen++
+	gcFinQueued++
 }
 
 // Caller holds gcFinLock.
@@ -402,11 +407,16 @@ func gcFinalizerLoop() {
 		e, ok := gcPopPendingFinalizerLocked()
 		if !ok {
 			gcFinScheduled = false
+			gcFinG = nil
+			rtAtomicStorePtr(&gcFinGPtr, nil)
 			gcFinLock.unlock()
 			return
 		}
 		gcFinLock.unlock()
 		gcInvokeFinalizer(e)
+		gcFinLock.lock()
+		gcFinDone++
+		gcFinLock.unlock()
 	}
 }
 
@@ -435,7 +445,11 @@ func gcScheduleFinalizers() {
 	gp.isFuncVal = true
 	gp.status = gRunnable
 	rtIncNumG()
-	runqPut(gp, false)
+	gcFinLock.lock()
+	gcFinG = gp
+	rtAtomicStorePtr(&gcFinGPtr, unsafe.Pointer(gp))
+	gcFinLock.unlock()
+	runqPut(gp, true)
 	rtSysmonEnsureStarted()
 	rtWakeP()
 }

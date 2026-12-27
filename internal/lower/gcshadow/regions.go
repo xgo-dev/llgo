@@ -30,14 +30,17 @@ func domLCA(dt *ssa.DomTree, blocks []ssa.BlockID) ssa.BlockID {
 // All regions in a shadowPlan are pairwise disjoint, and pushBlock dominates
 // every block assigned to the region (regionOf[b] == id).
 type shadowRegion struct {
-	id           int
-	pushBlock    ssa.BlockID
-	preheaderSrc ssa.BlockID // != NoBlock when pushBlock has a back-edge and a single outside pred
-	preheaderBlk ssa.BlockID // Synthesized postFn preheader block for preheaderSrc -> pushBlock
-	useSharedTLS bool        // Reuse function-wide tlsVal (e.g. $resume Param(0) or dominating tlsBlock)
-	tlsVal       ssa.ValueID
-	ranges       []StackRange
-	zeroSlots    []ssa.ValueID
+	id             int
+	pushBlock      ssa.BlockID
+	preheaderSrc   ssa.BlockID // != NoBlock when pushBlock has a back-edge and a single outside pred
+	preheaderBlk   ssa.BlockID // Synthesized postFn preheader block for preheaderSrc -> pushBlock
+	useSharedTLS   bool        // Reuse function-wide tlsVal (e.g. $resume Param(0) or dominating tlsBlock)
+	tlsVal         ssa.ValueID
+	ranges         []StackRange
+	zeroSlots      []ssa.ValueID
+	rangeInit      []rangeState
+	rangeRTTIConst []bool
+	rangeConstRTTI []rangeState
 }
 
 type shadowPlan struct {

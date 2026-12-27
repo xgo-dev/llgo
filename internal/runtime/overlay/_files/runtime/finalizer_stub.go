@@ -26,3 +26,9 @@ func gcProcessFinalizers() {}
 
 //go:nosplit
 func gcScheduleFinalizers() {}
+
+//go:nosplit
+func gcWaitFinalizersAfterGC() {}
+
+//go:nosplit
+func gcFinOnGExit(gpRaw unsafe.Pointer) { _ = gpRaw }
