@@ -30,7 +30,11 @@ func main() {
 		println("FAIL SPPListen:", err.Error())
 		return
 	}
-	println("PASS listening on SCN 1, waiting for a peer (forever)")
+	if err := bt.SetDiscoverable(true); err != nil {
+		println("FAIL SetDiscoverable:", err.Error())
+		return
+	}
+	println("PASS discoverable: page scan on, waiting for a peer (forever)")
 
 	for {
 		conn, err := bt.SPPAccept(60000)
