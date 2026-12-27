@@ -366,14 +366,18 @@ func TestLinuxDriverPlanLinksLibmAsNeeded(t *testing.T) {
 	tools := &toolchain.NativeToolchain{Clang: "/usr/bin/clang"}
 
 	for _, tc := range []struct {
-		name     string
-		cfg      Config
-		wantLibm bool
+		name           string
+		cfg            Config
+		wantLibm       bool
+		wantLibpthread bool
+		wantForceU     bool
 	}{
-		{"crt_system_exe", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem}, true},
-		{"crt_host_shared", Config{Target: linuxSpec, Tools: tools, Output: "libapp.so", BuildMode: BuildModeCShared, Inputs: in}, true},
-		{"crt_none_freestanding", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTNone}, false},
-		{"direct_lld_crt_none", Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, CRTMode: CRTNone}, false},
+		{"crt_system_exe", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem}, true, true, false},
+		{"crt_host_shared", Config{Target: linuxSpec, Tools: tools, Output: "libapp.so", BuildMode: BuildModeCShared, Inputs: in}, true, true, false},
+		{"crt_system_static_purego", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, ExtraFlags: []string{"-static"}}, true, true, false},
+		{"crt_system_static_cgo", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTSystem, HasCInterop: true, ExtraFlags: []string{"-static"}}, true, true, true},
+		{"crt_none_freestanding", Config{Target: linuxSpec, Tools: tools, Output: "app", Inputs: in, CRTMode: CRTNone}, false, false, false},
+		{"direct_lld_crt_none", Config{Target: linuxSpec, Tools: &toolchain.NativeToolchain{Linker: "ld.lld"}, Output: "app", Inputs: in, CRTMode: CRTNone}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := PlanLink(tc.cfg)
@@ -384,8 +388,16 @@ func TestLinuxDriverPlanLinksLibmAsNeeded(t *testing.T) {
 			if hasLM != tc.wantLibm {
 				t.Fatalf("PlanLink(%s) has -lm = %v, want %v (args=%v)", tc.name, hasLM, tc.wantLibm, p.Args)
 			}
+			hasLPthread := slices.Contains(p.Args, "-lpthread")
+			if hasLPthread != tc.wantLibpthread {
+				t.Fatalf("PlanLink(%s) has -lpthread = %v, want %v (args=%v)", tc.name, hasLPthread, tc.wantLibpthread, p.Args)
+			}
 			if tc.wantLibm && (!slices.Contains(p.Args, "-Wl,--as-needed") || !slices.Contains(p.Args, "-Wl,--no-as-needed")) {
 				t.Fatalf("PlanLink(%s) must bracket -lm with --as-needed/--no-as-needed: %v", tc.name, p.Args)
+			}
+			hasForceU := slices.Contains(p.Args, "-Wl,-u,pthread_create") && slices.Contains(p.Args, "-Wl,-u,pthread_attr_setstacksize")
+			if hasForceU != tc.wantForceU {
+				t.Fatalf("PlanLink(%s) has -Wl,-u,pthread_* = %v, want %v (args=%v)", tc.name, hasForceU, tc.wantForceU, p.Args)
 			}
 		})
 	}
