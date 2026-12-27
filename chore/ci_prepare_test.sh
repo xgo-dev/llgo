@@ -353,6 +353,125 @@ for must_exclude in [
 ]:
     assert must_exclude not in selected, f"macos package filter failed to exclude pure-Go package {must_exclude}"
 print(f"PASS [macos pkg filter]: selected={len(selected)} packages (safe-by-default verified)")
+
+# 11. Validate compat.yml workflow invariants and sharded compat runners.
+compat_path = os.path.join(root, ".github/workflows/compat.yml")
+with open(compat_path, "r", encoding="utf-8") as fh:
+    compat_data = yaml.safe_load(fh)
+compat_on = compat_data.get("on", compat_data.get(True, {}))
+suite_opts = set(
+    ((compat_on.get("workflow_dispatch") or {}).get("inputs") or {})
+    .get("suite", {})
+    .get("options")
+    or []
+)
+required_suites = {"all", "std", "goroot", "windows", "extras", "arm64", "embedded-wasm", "self-host"}
+assert required_suites.issubset(suite_opts), f"compat.yml missing suite options: {sorted(required_suites - suite_opts)}"
+print(f"PASS [compat.yml suites]: {sorted(suite_opts)}")
+
+compat_jobs = compat_data.get("jobs", {})
+assert compat_jobs["compat-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4], "compat-std must have 4 shards"
+assert compat_jobs["windows-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3], "windows-std must have 3 shards"
+goroot_inc = compat_jobs["compat-goroot"]["strategy"]["matrix"]["include"]
+assert len(goroot_inc) == 4, f"compat-goroot must have 4 shards, got {len(goroot_inc)}"
+assert {e["profile"] for e in goroot_inc} == {"compile-errorcheck-nonrun", "run-shard"}
+run_shards = sorted((e["shard"], e["shards"]) for e in goroot_inc if e["profile"] == "run-shard")
+assert run_shards == [(1, 3), (2, 3), (3, 3)], f"unexpected compat-goroot run shards: {run_shards}"
+print("PASS [compat.yml matrices]: compat-std=4, compat-goroot=4, windows-std=3")
+
+# Verify blocking promotions (no continue-on-error on self-host or embedded-wasm WASI smoke).
+assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be blocking (no continue-on-error)"
+for step in compat_jobs["embedded-wasm"]["steps"]:
+    assert not step.get("continue-on-error"), f"embedded-wasm step {step.get('name')!r} must be blocking"
+print("PASS [compat.yml blocking]: self-host and embedded-wasm WASI smoke are blocking")
+
+# Verify minimal macOS runner policy: no macOS job runs on push, and no macOS matrix fan-out.
+for jname, jcfg in compat_jobs.items():
+    runs_on = str(jcfg.get("runs-on", ""))
+    if "macos" in runs_on.lower():
+        jif = str(jcfg.get("if", ""))
+        assert "schedule" in jif and "push" not in jif, (
+            f"macOS job {jname!r} must only run on schedule/workflow_dispatch, not push: {jif!r}"
+        )
+        assert "matrix" not in (jcfg.get("strategy") or {}), (
+            f"macOS job {jname!r} must not fan out a matrix"
+        )
+print("PASS [compat.yml macOS policy]: zero macOS jobs on push, no macOS matrix fan-out")
+
+# Verify ci_compat_goroot.sh --print-xfail produces valid YAML with zero duplicates and zero overlap with notapplicable.yaml.
+xfail_proc = subprocess.run(
+    ["bash", os.path.join(root, "chore/ci_compat_goroot.sh"), "--print-xfail"],
+    capture_output=True, text=True, check=True,
+)
+merged_xfail = yaml.safe_load(xfail_proc.stdout)
+assert isinstance(merged_xfail, dict) and isinstance(merged_xfail.get("xfails"), list)
+assert isinstance(merged_xfail.get("timeouts"), list) and len(merged_xfail["timeouts"]) > 0
+with open(os.path.join(root, "test/goroot/notapplicable.yaml"), "r", encoding="utf-8") as fh:
+    na_data = yaml.safe_load(fh)
+na_keys = {(e.get("directive", ""), e.get("case", "")) for e in (na_data.get("not_applicable") or [])}
+seen_xf = set()
+for entry in merged_xfail["xfails"]:
+    key = (
+        entry.get("directive", ""),
+        entry.get("case", ""),
+        entry.get("platform", ""),
+        entry.get("version", ""),
+    )
+    assert key not in seen_xf, f"duplicate goroot xfail entry: {key}"
+    seen_xf.add(key)
+    na_key = (entry.get("directive", ""), entry.get("case", ""))
+    assert na_key not in na_keys, f"goroot xfail overlaps notapplicable.yaml: {na_key}"
+print(f"PASS [compat goroot xfail overlay]: {len(seen_xf)} xfails, zero duplicates, zero notapplicable overlap")
+
+# Verify ci_compat_std.sh deterministic shard coverage across Unix (4 shards) and Windows (3 shards).
+def check_std_sharding(mode, shards, goos, expected_excluded):
+    all_assigned = []
+    for s in range(1, shards + 1):
+        cmd = [
+            "bash", os.path.join(root, "chore/ci_compat_std.sh"),
+            "--mode", mode, "--shard", str(s), "--shards", str(shards), "--list-only",
+        ]
+        if s == shards:
+            cmd.append("--with-multicore")
+        env = os.environ.copy()
+        env["GOOS"] = goos
+        env["GOARCH"] = "amd64"
+        env["GOWORK"] = "off"
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+        pkgs = [l.strip() for l in out if l.strip().startswith("./")]
+        solos = [l.strip() for l in out if l.strip().startswith("SOLO ")]
+        assert "./go/multicore" not in pkgs, f"{mode} shard {s} mixed ./go/multicore into concurrent batch"
+        if s == shards:
+            assert solos == ["SOLO ./go/multicore"], f"{mode} final shard missing SOLO ./go/multicore: {solos}"
+        assert len(pkgs) > 0, f"{mode} shard {s} is empty"
+        all_assigned.extend(pkgs)
+
+    assert len(all_assigned) == len(set(all_assigned)), f"{mode} sharding has duplicate packages"
+    assigned_set = set(all_assigned)
+
+    env = os.environ.copy()
+    env["GOOS"] = goos
+    env["GOARCH"] = "amd64"
+    env["GOWORK"] = "off"
+    std_raw = subprocess.run(
+        ["go", "list", "-tags", "llgo", "./std/..."],
+        cwd=os.path.join(root, "test"), env=env, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    std_all = {"./" + l.strip().removeprefix("github.com/xgo-dev/llgo/test/") for l in std_raw if l.strip()}
+    expected_std = std_all - expected_excluded
+    actual_std = {p for p in assigned_set if p.startswith("./std/")}
+    assert actual_std == expected_std, (
+        f"{mode} test/std mismatch: missing={sorted(expected_std - actual_std)} extra={sorted(actual_std - expected_std)}"
+    )
+    if mode == "windows":
+        assert "./windows" in assigned_set, "windows mode must include ./windows"
+        assert "./std/runtime/pprof" not in assigned_set, "windows mode must exclude ./std/runtime/pprof"
+    else:
+        assert "./std/runtime/pprof" in assigned_set, "unix mode must include ./std/runtime/pprof"
+    print(f"PASS [compat std sharding {mode}]: {shards} shards, {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
+
+check_std_sharding("unix", 4, "linux", {"./std/runtime/abicall"})
+check_std_sharding("windows", 3, "windows", {"./std/runtime/abicall", "./std/runtime/pprof"})
 PYEOF
 fi
 
