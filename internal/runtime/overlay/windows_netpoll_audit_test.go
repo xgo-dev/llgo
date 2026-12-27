@@ -649,6 +649,30 @@ func TestWindowsFullRuntimeFiveColorGate(t *testing.T) {
 				t.Fatalf("CompileCGU(%s): %v", ol.name, cerr)
 			}
 			auditPostLLVMIRInvariants(t, ol.name, compiled.IR)
+			// Verify Windows IOCP waitCanceled helpers remain non-suspending and
+			// never emit GC heap allocations or unexpected $resume splits.
+			for _, sym := range []string{
+				"runtime.netpollWaitCanceled",
+				"runtime.winPollTrackComplete",
+				"runtime.winPollTrackConsume",
+				"runtime.winPollTrackReset",
+			} {
+				fn := out.cgu.Func(sym)
+				if fn == nil {
+					t.Fatalf("%s: missing %s in windows/amd64 runtime CGU", ol.name, sym)
+				}
+				if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
+					t.Errorf("%s: %s must have MaySuspend==false", ol.name, sym)
+				}
+				if out.cgu.Func(sym+"$resume") != nil {
+					t.Errorf("%s: %s must not generate $resume", ol.name, sym)
+				}
+				for _, callee := range collectLIRCalls(fn) {
+					if strings.HasPrefix(callee, "runtime.gcAlloc") {
+						t.Errorf("%s: %s must not call GC allocator %s", ol.name, sym, callee)
+					}
+				}
+			}
 		})
 	}
 }
