@@ -4,11 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Platform-independent Stock-Go-aligned lock-free netpoll state machine:
-// atomic per-FD rg/wg binary semaphores (nil, pdReady, pdWait, or *g),
-// per-FD leaf mutex for rare closing/deadline metadata updates, embedded
-// reusable rt/wt deadline timers (zero heap allocation per SetDeadline),
-// and inline g.inlineLeaf stackless goroutine parking/wakeup.
+// Platform-independent lock-free netpoll state machine: atomic per-FD rg/wg
+// semaphores, per-FD leaf mutex, embedded rt/wt deadline timers, and inline
+// g.inlineLeaf stackless goroutine parking/wakeup.
 
 const (
 	pollNoError        = 0
@@ -24,11 +22,8 @@ const (
 	pollParkDone   uint8 = 1
 	pollParkRetry  uint8 = 2
 
-	pollBlockSize uintptr = 4096
-
-	// rtNetpollZeroOwned requests a non-blocking poll by the current
-	// rtNetpollOwner without triggering the non-owner opportunistic abort.
-	rtNetpollZeroOwned int64 = -2
+	pollBlockSize      uintptr = 4096
+	rtNetpollZeroOwned int64   = -2 // Non-blocking poll by current rtNetpollOwner
 )
 
 // pollDesc lives in unmanaged type-stable OS page slabs (matching Stock Go's
@@ -55,10 +50,9 @@ type pollDesc struct {
 }
 
 type leafPollWaitFrame struct {
-	hdr  coroFrameHeader
-	pd   *pollDesc
-	seq  uint64
-	mode int32
+	hdr coroFrameHeader
+	pd  *pollDesc
+	seq uint64
 }
 
 var (
@@ -394,20 +388,21 @@ func rtPollReset(ctx uintptr, mode int) int {
 }
 
 //go:nosplit
-func initInlinePollLeaf(gp *g, pd *pollDesc, seq uint64, mode int) unsafe.Pointer {
-	gp.inlineLeafInUse = true
+func initInlinePollLeaf(gp *g, pd *pollDesc, seq uint64) unsafe.Pointer {
+	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
 	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
 	f := (*leafPollWaitFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
-	f.pd, f.seq, f.mode = pd, seq, int32(mode)
+	f.pd, f.seq = pd, seq
 	return unsafe.Pointer(&f.hdr)
 }
 
 //go:nosplit
 func rtPollFinishLeaf(gp *g, f *leafPollWaitFrame, retOut unsafe.Pointer, err int) int32 {
-	f.pd, f.seq, f.mode = nil, 0, 0
+	f.pd, f.seq = nil, 0
 	if gp != nil && unsafe.Pointer(f) == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
-		gp.inlineLeafInUse = false
+		gp.inlineLeaf.cframeRaw[1] = 0
+		gp.clearFlag(gFlagInlineLeaf)
 	}
 	if retOut != nil {
 		*(*int)(retOut) = err
@@ -417,7 +412,8 @@ func rtPollFinishLeaf(gp *g, f *leafPollWaitFrame, retOut unsafe.Pointer, err in
 
 //go:nosplit
 func rtPollUndoParkState(gp *g) {
-	gp.parked, gp.waitReason = false, waitReasonZero
+	gp.clearFlag(gFlagParked)
+	gp.waitReason = waitReasonZero
 	if rtMultiM != 0 {
 		rtAtomicStoreSeq32(&gp.parkState, gParkNone)
 	} else {
@@ -507,7 +503,11 @@ func rtPollWakeIfNoOwner() {
 //go:nosplit
 func leafPollWaitResume(tls, frame, retOut unsafe.Pointer) int32 {
 	f := (*leafPollWaitFrame)(frame)
-	pd, mode := f.pd, int(f.mode)
+	pd := f.pd
+	mode := int('r')
+	if (f.hdr.flags & cframeFlagLeafAux) != 0 {
+		mode = 'w'
+	}
 	var gp *g
 	if tls != nil {
 		gp = (*g)((*tlsState)(tls).curG)
@@ -577,11 +577,11 @@ func rtPollWait(ctx uintptr, mode int) int {
 				continue
 			}
 			var frame unsafe.Pointer
-			if gp != nil && !gp.inlineLeafInUse {
-				frame = initInlinePollLeaf(gp, pd, seq, mode)
+			if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
+				frame = initInlinePollLeaf(gp, pd, seq)
 			} else {
 				f := (*leafPollWaitFrame)(coroPoolAlloc(unsafe.Sizeof(leafPollWaitFrame{})))
-				f.pd, f.seq, f.mode = pd, seq, int32(mode)
+				f.pd, f.seq = pd, seq
 				frame = unsafe.Pointer(f)
 			}
 			netpollArm(pd, mode)
@@ -591,6 +591,9 @@ func rtPollWait(ctx uintptr, mode int) int {
 				pc = rtResumeCodePtr(leafPollWaitResume)
 			}
 			rtPublishLeafFrame(frame, pc)
+			if mode == 'w' {
+				(*coroFrameHeader)(frame).flags |= cframeFlagLeafAux
+			}
 			return pollNoError
 		}
 	}

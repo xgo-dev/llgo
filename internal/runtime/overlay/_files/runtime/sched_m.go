@@ -33,7 +33,9 @@ type pState struct {
 	coroDelta      uint64 // Owner-written two's-complement live goroutine delta (isolated 128B line)
 	coroCreated    uint64 // Owner-written created goroutine counter
 	poolPinned     uint32
-	_pad1          [108]byte
+	gFreeCnt       uint32 // Owner-private per-P warm g freelist count
+	gFreeHead      *g     // Owner-private per-P warm g freelist head
+	_pad1          [96]byte
 	timers         pTimers // Isolated 128B cache line for per-P 4-ary timer heap
 }
 
@@ -666,11 +668,13 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 
 		if mp.isMain {
 			rtAtomicStoreSeq32(&rtMainParked, 0)
-			mp.activePanic = nil
 		} else {
 			rtWorkerParkExit()
 		}
 		rtExitIdleM(mp)
+		if mp.isMain {
+			mp.activePanic = nil
+		}
 		wokenFromPark = true
 		if watchdog {
 			rtAtomicStoreSeq32(&rtWatchdogArmed, 0)

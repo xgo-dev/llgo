@@ -445,8 +445,9 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 	if mp.extNode != nil {
 		extG := &(*gcExtThreadNode)(mp.extNode).extG
 		extG.status = gIdle
-		if !extG.cachedSelectInUse {
-			extG.cachedSelect = nil
+		if extG.hasFlag(gFlagHasCachedSelect) && !extG.hasFlag(gFlagCachedSelectUse) {
+			extG.fn = nil
+			extG.clearFlag(gFlagHasCachedSelect)
 		}
 	}
 	if mp.id < 0 && mp.locks == 0 {
@@ -555,19 +556,6 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 func gcExtDrainMCaches(mp *mState) {
 	gcFlushAndReleaseMCache(mp)
 	rtFlushMCFrameCache(mp)
-	if mp.gFreeCache != nil {
-		head := (*g)(mp.gFreeCache)
-		tail := head
-		for tail.schedNext != nil {
-			tail = tail.schedNext
-		}
-		mp.gFreeCache = nil
-		mp.gFreeCacheCnt = 0
-		rtGPoolLock.lock()
-		tail.schedNext = rtSched.freeG
-		rtSched.freeG = head
-		rtGPoolLock.unlock()
-	}
 	if mp.sudogCache != nil {
 		head := (*sudog)(mp.sudogCache)
 		tail := head
@@ -682,8 +670,8 @@ func gcScanExtThreadRoots() {
 				} else {
 					gcScanOneG(&node.extG)
 				}
-			} else if node.extG.cachedSelect != nil {
-				gcShade(unsafe.Pointer(node.extG.cachedSelect))
+			} else if node.extG.hasFlag(gFlagHasCachedSelect) && node.extG.fn != nil {
+				gcShade(node.extG.fn)
 			}
 		}
 		if mp.cbStack == nil {

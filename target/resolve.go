@@ -126,7 +126,36 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 		spec.Triple = defaultTriple(spec.GOOS, spec.GOARCH)
 	}
 	finalizeSpec(spec)
+	if err := spec.Validate(); err != nil {
+		return nil, fmt.Errorf("target: invalid target %q: %w", spec.Name, err)
+	}
 	return spec, nil
+}
+
+// ListNamedTargets returns the sorted list of named JSON targets available in
+// targetsDir (or in the auto-discovered targets/ directory when targetsDir is empty).
+func ListNamedTargets(targetsDir string) ([]string, error) {
+	dir := strings.TrimSpace(targetsDir)
+	if dir == "" {
+		var err error
+		dir, err = findTargetsDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("target: read targets directory %s: %w", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		names = append(names, strings.TrimSuffix(entry.Name(), ".json"))
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 var executablePath = os.Executable

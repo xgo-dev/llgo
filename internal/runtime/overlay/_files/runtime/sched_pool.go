@@ -4,8 +4,177 @@ package runtime
 
 import "unsafe"
 
-// Goroutine pool, exact G root scanning, sudog pool, inline leaf channel
-// helpers, and fast channel element copy/zero helpers.
+// Per-P goroutine freelist, bounded/reclaimable allG tracking, exact G root
+// scanning, sudog pool, inline leaf channel helpers, and fast element copy/zero.
+
+const rtAllGBootCap = 256
+
+var (
+	rtAllGBoot        [rtAllGBootCap]*g
+	rtAllGPtr         **g
+	rtAllGLen         uint32
+	rtAllGCap         uint32
+	rtAllGOSBytes     uintptr
+	rtAllGDetachedPtr unsafe.Pointer
+	rtAllGDetachedOSB uintptr
+)
+
+//go:nosplit
+func rtAllGAt(idx uint32) *g {
+	return *(**g)(unsafe.Add(unsafe.Pointer(rtAllGPtr), uintptr(idx)*unsafe.Sizeof((*g)(nil))))
+}
+
+//go:nosplit
+func rtAllGSet(idx uint32, gp *g) {
+	*(**g)(unsafe.Add(unsafe.Pointer(rtAllGPtr), uintptr(idx)*unsafe.Sizeof((*g)(nil)))) = gp
+}
+
+//go:nosplit
+func rtRegisterG(gp *g) {
+	ptrSz := unsafe.Sizeof((*g)(nil))
+	var oldPtr unsafe.Pointer
+	var oldOSB uintptr
+	rtGPoolLock.lock()
+	if rtAllGPtr == nil {
+		rtAllGPtr = &rtAllGBoot[0]
+		rtAllGCap = rtAllGBootCap
+	}
+	if rtAllGLen >= rtAllGCap {
+		newCap := rtAllGCap * 2
+		if newCap < rtAllGCap {
+			rtGPoolLock.unlock()
+			rtOOM()
+		}
+		needBytes, ok := rtAlignUp(uintptr(newCap)*ptrSz, 4096)
+		if !ok {
+			rtGPoolLock.unlock()
+			rtOOM()
+		}
+		raw := osAllocPages(needBytes)
+		if raw == nil {
+			rtGPoolLock.unlock()
+			rtOOM()
+		}
+		if rtAllGLen > 0 {
+			memmove(raw, unsafe.Pointer(rtAllGPtr), uintptr(rtAllGLen)*ptrSz)
+		}
+		if rtAllGOSBytes > 0 {
+			oldPtr = unsafe.Pointer(rtAllGPtr)
+			oldOSB = rtAllGOSBytes
+		}
+		rtAllGPtr = (**g)(raw)
+		rtAllGCap = uint32(needBytes / ptrSz)
+		rtAllGOSBytes = needBytes
+	}
+	idx := rtAllGLen
+	rtAllGSet(idx, gp)
+	rtAllGLen = idx + 1
+	gp.allGIdx = idx + 1
+	rtGPoolLock.unlock()
+	if oldPtr != nil && oldOSB > 0 {
+		osFreePages(oldPtr, oldOSB)
+	}
+}
+
+//go:nosplit
+func rtUnregisterGLocked(gp *g) {
+	idx1 := gp.allGIdx
+	if idx1 == 0 || rtAllGLen == 0 {
+		return
+	}
+	idx := idx1 - 1
+	lastIdx := rtAllGLen - 1
+	if idx > lastIdx {
+		gp.allGIdx = 0
+		return
+	}
+	if idx != lastIdx {
+		last := rtAllGAt(lastIdx)
+		rtAllGSet(idx, last)
+		if last != nil {
+			last.allGIdx = idx + 1
+		}
+	}
+	rtAllGSet(lastIdx, nil)
+	rtAllGLen = lastIdx
+	gp.allGIdx = 0
+}
+
+// rtTrimGPoolSTW trims excess cached dead Gs from per-P and global freelists
+// during STW GC (before stack-object collection and root shading), unregisters
+// them from rtAllG so GC reclaims peak-G memory, and shrinks an oversized
+// OS-backed rtAllG table back to rtAllGBoot when demand subsides.
+//
+//go:nosplit
+func rtTrimGPoolSTW() {
+	np := rtNumProcs()
+	hi := int32(rtAtomicLoadRelaxed32(&rtHighWaterP))
+	if hi < 1 {
+		hi = 1
+	} else if hi > rtMaxP {
+		hi = rtMaxP
+	}
+	for i := int32(0); i < hi; i++ {
+		pp := &rtAllP[i]
+		keep := uint32(rtPFreeGGCKeep)
+		if i >= np {
+			keep = 0
+		}
+		for pp.gFreeCnt > keep && pp.gFreeHead != nil {
+			gp := pp.gFreeHead
+			pp.gFreeHead = gp.schedNext
+			gp.schedNext = nil
+			pp.gFreeCnt--
+			rtUnregisterGLocked(gp)
+		}
+	}
+	for rtSched.freeGCnt > rtSchedFreeGGCKeep && rtSched.freeG != nil {
+		gp := rtSched.freeG
+		rtSched.freeG = gp.schedNext
+		gp.schedNext = nil
+		rtSched.freeGCnt--
+		rtUnregisterGLocked(gp)
+	}
+	if rtAllGOSBytes > 0 && rtAllGLen <= rtAllGBootCap && rtAllGDetachedPtr == nil {
+		if rtAllGLen > 0 {
+			memmove(unsafe.Pointer(&rtAllGBoot[0]), unsafe.Pointer(rtAllGPtr), uintptr(rtAllGLen)*unsafe.Sizeof((*g)(nil)))
+		}
+		rtAllGDetachedPtr = unsafe.Pointer(rtAllGPtr)
+		rtAllGDetachedOSB = rtAllGOSBytes
+		rtAllGPtr = &rtAllGBoot[0]
+		rtAllGCap = rtAllGBootCap
+		rtAllGOSBytes = 0
+	}
+}
+
+//go:nosplit
+func rtAllGDetachOS() (unsafe.Pointer, uintptr) {
+	ptr, osb := rtAllGDetachedPtr, rtAllGDetachedOSB
+	rtAllGDetachedPtr, rtAllGDetachedOSB = nil, 0
+	return ptr, osb
+}
+
+//go:nosplit
+func rtAllGFreeDetachedOS(ptr unsafe.Pointer, osb uintptr) {
+	if ptr != nil && osb > 0 {
+		osFreePages(ptr, osb)
+	}
+}
+
+// rtReadGPoolStats exports current rtAllG slot count and global cached freeG
+// count for runtime tests and diagnostics.
+//
+//go:nosplit
+func rtReadGPoolStats(allGLen, freeGCnt *uint64) {
+	rtGPoolLock.lock()
+	if allGLen != nil {
+		*allGLen = uint64(rtAllGLen)
+	}
+	if freeGCnt != nil {
+		*freeGCnt = uint64(rtSched.freeGCnt)
+	}
+	rtGPoolLock.unlock()
+}
 
 //go:nosplit
 func rtNextGoid(mp *mState) uint64 {
@@ -30,44 +199,61 @@ func rtNextGoid(mp *mState) uint64 {
 	return uint64(rtAtomicXadd64(&rtSched.nextGoid, 1))
 }
 
+//go:noinline
 //go:nosplit
-func rtAllocG() *g {
-	mp := rtCurrentM()
-	var gp *g
-	if mp != nil && mp.gFreeCache != nil {
-		gp = (*g)(mp.gFreeCache)
-		mp.gFreeCache = unsafe.Pointer(gp.schedNext)
-		mp.gFreeCacheCnt--
-	} else {
+func rtAllocGSlow(mp *mState, pp *pState) *g {
+	if rtAtomicLoadRelaxed32(&rtSched.freeGCnt) != 0 {
 		rtGPoolLock.lock()
-		if rtSched.freeG != nil {
-			gp = rtSched.freeG
+		if gp := rtSched.freeG; gp != nil {
 			rtSched.freeG = gp.schedNext
-			if mp != nil {
-				for i := 1; i < gFreeBatchSize && rtSched.freeG != nil; i++ {
+			gp.schedNext = nil
+			rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-1)
+			if pp != nil {
+				for i := 1; i < pGFreeChunk && rtSched.freeG != nil && pp.gFreeCnt < pGFreeCap; i++ {
 					g2 := rtSched.freeG
 					rtSched.freeG = g2.schedNext
-					g2.schedNext = (*g)(mp.gFreeCache)
-					mp.gFreeCache = unsafe.Pointer(g2)
-					mp.gFreeCacheCnt++
+					rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-1)
+					g2.schedNext = pp.gFreeHead
+					pp.gFreeHead = g2
+					pp.gFreeCnt++
 				}
 			}
-			rtGPoolLock.unlock()
-		} else {
-			rtGPoolLock.unlock()
-			gp = (*g)(rtAllocZeroed(unsafe.Sizeof(g{})))
-			rtGPoolLock.lock()
-			gp.allNext = rtSched.allG
-			rtSched.allG = gp
 			rtGPoolLock.unlock()
 			gp.goid = rtNextGoid(mp)
 			return gp
 		}
+		rtGPoolLock.unlock()
 	}
-	memclrNoHeapPointers(unsafe.Pointer(gp), unsafe.Offsetof(g{}.allNext))
+	gp := (*g)(rtAllocZeroed(unsafe.Sizeof(g{})))
+	rtRegisterG(gp)
 	gp.goid = rtNextGoid(mp)
 	return gp
 }
+
+//go:nosplit
+func rtAllocGOnMP(mp *mState, pp *pState) *g {
+	if pp != nil && pp.gFreeHead != nil {
+		gp := pp.gFreeHead
+		pp.gFreeHead = gp.schedNext
+		pp.gFreeCnt--
+		gp.schedNext = nil
+		gp.goid = rtNextGoid(mp)
+		return gp
+	}
+	return rtAllocGSlow(mp, pp)
+}
+
+//go:nosplit
+func rtAllocGOnM(mp *mState) *g {
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
+	}
+	return rtAllocGOnMP(mp, pp)
+}
+
+//go:nosplit
+func rtAllocG() *g { return rtAllocGOnM(rtCurrentM()) }
 
 // gcScanGAuxRoots shades auxiliary pointer fields and inline waiter structs on
 // gp. Shared by gcScanOneG and cgo_ext_thread.go:gcScanExtGAuxRoots so regular
@@ -78,42 +264,34 @@ func gcScanGAuxRoots(gp *g) {
 	if gp.fn != nil {
 		gcShade(gp.fn)
 	}
-	if gp.arg != nil {
-		gcShade(gp.arg)
-	}
-	if gp.param != nil {
-		gcShade(gp.param)
-	}
-	if gp.coroArg != nil {
-		gcShade(unsafe.Pointer(gp.coroArg))
-	}
 	if gp.profLabels != nil {
 		gcShade(gp.profLabels)
 	}
-	if gp.inlineSudogInUse {
-		if gp.inlineSudog.elem != nil {
-			gcShade(gp.inlineSudog.elem)
+	if gp.hasFlag(gFlagInlineSudog) {
+		if gp.inlineWait.elem != nil {
+			gcShade(gp.inlineWait.elem)
 		}
-		if gp.inlineSudog.ch != nil {
-			gcShade(unsafe.Pointer(gp.inlineSudog.ch))
+		if gp.inlineWait.ch != nil {
+			gcShade(unsafe.Pointer(gp.inlineWait.ch))
 		}
+	} else if gp.hasFlag(gFlagInlineSema) {
+		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
+		if w.addr != nil {
+			gcShade(unsafe.Pointer(w.addr))
+		}
+		if w.next != nil {
+			gcShade(unsafe.Pointer(w.next))
+		}
+	} else if gp.hasFlag(gFlagHasArg) && gp.inlineWait.elem != nil {
+		gcShade(gp.inlineWait.elem)
 	}
-	if gp.inlineLeafInUse {
+	if gp.hasFlag(gFlagInlineLeaf) {
 		if gp.inlineLeaf.frame.sg != nil {
 			gcShade(unsafe.Pointer(gp.inlineLeaf.frame.sg))
 		}
-		gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-	}
-	if gp.inlineSemaInUse {
-		if gp.inlineSema.addr != nil {
-			gcShade(unsafe.Pointer(gp.inlineSema.addr))
+		if gp.hasFlag(gFlagInlineSudog) {
+			gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
 		}
-		if gp.inlineSema.next != nil {
-			gcShade(unsafe.Pointer(gp.inlineSema.next))
-		}
-	}
-	if gp.cachedSelect != nil {
-		gcShade(unsafe.Pointer(gp.cachedSelect))
 	}
 }
 
@@ -137,17 +315,19 @@ func gcScanOneG(gp *g) {
 	gcScanGAuxRoots(gp)
 }
 
-// gcCollectSchedStackObjs pre-registers demand-tagged stack objects from all
-// scheduler-managed goroutines, external CGo threads, and nested callback
-// stacks before STW root shading begins.
+// gcCollectSchedStackObjs trims excess pooled dead Gs, then pre-registers
+// demand-tagged stack objects from all scheduler-managed goroutines, external
+// CGo threads, and nested callback stacks before STW root shading begins.
 //
 //go:nosplit
 func gcCollectSchedStackObjs() {
+	rtTrimGPoolSTW()
 	if rtSched.mainInited && rtSched.mainG.status != gDead && rtSched.mainG.status != gIdle && rtSched.mainG.gcFrame != nil {
 		gcCollectShadowStackObjs(rtSched.mainG.gcFrame)
 	}
-	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
-		if gp.status != gDead && gp.status != gIdle && gp.gcFrame != nil {
+	for i := uint32(0); i < rtAllGLen; i++ {
+		gp := rtAllGAt(i)
+		if gp != nil && gp.status != gDead && gp.status != gIdle && gp.gcFrame != nil {
 			gcCollectShadowStackObjs(gp.gcFrame)
 		}
 	}
@@ -193,184 +373,152 @@ func gcCollectSchedStackObjs() {
 }
 
 // gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
-// mainG, and pooled) and their exact shadow stacks / coroutine frame chains.
+// mainG, and bounded warm pooled Gs) and their exact shadow stacks / coroutine
+// frame chains.
 //
 //go:nosplit
 func gcScanSchedRoots() {
 	if rtSched.mainInited {
 		gcScanOneG(&rtSched.mainG)
 	}
-	for gp := rtSched.allG; gp != nil; gp = gp.allNext {
-		gcScanOneG(gp)
+	for i := uint32(0); i < rtAllGLen; i++ {
+		gcScanOneG(rtAllGAt(i))
 	}
 	gcScanSelectRoots()
 }
 
-// rtResetGInlineFields clears heap-pointer fields and inline waiter state on
-// gp before pooling or recycling. Shared by rtFreeG, rtFinishMainG, and
+//go:noinline
+//go:nosplit
+func rtResetGInlineSlow(gp *g) {
+	if gp.hasFlag(gFlagHasCachedSelect) && gp.fn != nil {
+		if st := (*selectWaitState)(gp.fn); st.extraOSBytes != 0 {
+			selectReleaseExtraOS(st, nil)
+		}
+	}
+	if gp.hasFlag(gFlagInlineSudog) {
+		gp.inlineWait.g = nil
+		gp.inlineWait.next = nil
+		gp.inlineWait.prev = nil
+		gp.inlineWait.elem = nil
+		gp.inlineWait.ch = nil
+		gp.inlineWait.selectState = nil
+		gp.inlineWait.completed = 0
+		gp.inlineWait.meta = 0
+	} else if gp.hasFlag(gFlagInlineSema) {
+		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
+		w.addr = nil
+		w.g = nil
+		w.next = nil
+		w.woken = 0
+		w.isInline = false
+	} else if gp.hasFlag(gFlagHasArg) {
+		gp.inlineWait.elem = nil
+	}
+	if gp.hasFlag(gFlagInlineLeaf) {
+		gp.inlineLeaf.cframeRaw[1] = 0
+		gp.inlineLeaf.frame.hdr.child = nil
+		gp.inlineLeaf.frame.sg = nil
+		gp.inlineLeaf.buf = [3]uint64{}
+	}
+	gp.clearFlag(gFlagResetSlowMask)
+}
+
+// rtResetGInlineFields clears heap-pointer fields and any active inline waiter
+// state on gp before pooling or recycling. Shared by rtFinishMainG and
 // cgo_ext_thread.go:rtExtThreadDestructor.
 //
 //go:nosplit
 func rtResetGInlineFields(gp *g) {
 	gp.rootFrame = nil
 	gp.activeFrame = nil
+	if (gp.flags & gFlagResetSlowMask) != 0 {
+		rtResetGInlineSlow(gp)
+	}
 	gp.fn = nil
-	gp.arg = nil
-	gp.param = nil
-	gp.coroArg = nil
 	gp.profLabels = nil
-	gp.inlineSudogInUse = false
-	gp.inlineSudog.g = nil
-	gp.inlineSudog.elem = nil
-	gp.inlineSudog.ch = nil
-	gp.inlineSudog.next = nil
-	gp.inlineSudog.prev = nil
-	if gp.inlineLeafInUse {
-		gp.inlineLeaf.cframeRaw[1] = 0
-		gp.inlineLeaf.frame.hdr.child = nil
-		gp.inlineLeaf.frame.sg = nil
-		memclrNoHeapPointers(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-		gp.inlineLeafInUse = false
-	} else {
-		gp.inlineLeaf.frame.sg = nil
-	}
-	if gp.inlineSemaInUse {
-		gp.inlineSema.addr = nil
-		gp.inlineSema.g = nil
-		gp.inlineSema.next = nil
-		gp.inlineSema.woken = 0
-		gp.inlineSemaInUse = false
-	}
-	if gp.cachedSelect != nil && gp.cachedSelect.extraOSBytes != 0 {
-		selectReleaseExtraOS(gp.cachedSelect, nil)
-	}
-	gp.cachedSelect = nil
-	gp.cachedSelectInUse = false
-}
-
-//go:nosplit
-func rtFreeG(gp *g) {
-	if gp == nil || gp.isMain {
-		return
-	}
-	gp.status = gDead
-	gp.parkState = gParkNone
-	rtResetGInlineFields(gp)
-	mp := rtCurrentM()
-	if mp != nil {
-		gp.schedNext = (*g)(mp.gFreeCache)
-		mp.gFreeCache = unsafe.Pointer(gp)
-		mp.gFreeCacheCnt++
-		if mp.gFreeCacheCnt < gFreeCacheCap {
-			return
-		}
-		var batchHead, batchTail *g
-		for i := 0; i < gFreeBatchSize && mp.gFreeCache != nil; i++ {
-			node := (*g)(mp.gFreeCache)
-			mp.gFreeCache = unsafe.Pointer(node.schedNext)
-			mp.gFreeCacheCnt--
-			if batchHead == nil {
-				batchHead = node
-			} else {
-				batchTail.schedNext = node
-			}
-			batchTail = node
-		}
-		if batchHead != nil {
-			rtGPoolLock.lock()
-			batchTail.schedNext = rtSched.freeG
-			rtSched.freeG = batchHead
-			rtGPoolLock.unlock()
-		}
-		return
-	}
-	rtGPoolLock.lock()
-	gp.schedNext = rtSched.freeG
-	rtSched.freeG = gp
-	rtGPoolLock.unlock()
-}
-
-// --- Sudog Pool & Inline Leaf Channel Helpers ---
-
-//go:nosplit
-func acquireSudog() *sudog {
-	if mp := rtCurrentM(); mp != nil && mp.sudogCache != nil {
-		sg := (*sudog)(mp.sudogCache)
-		mp.sudogCache = unsafe.Pointer(sg.next)
-		mp.sudogCacheCnt--
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-		return sg
-	}
-	rtSudogLock.lock()
-	if sg := rtSudogPool; sg != nil {
-		rtSudogPool = sg.next
-		rtSudogLock.unlock()
-		memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-		return sg
-	}
-	rtSudogLock.unlock()
-	return (*sudog)(rtAllocZeroed(unsafe.Sizeof(sudog{})))
+	gp.inlineLeaf.cframeRaw[1] = 0
 }
 
 //go:noinline
 //go:nosplit
-func releaseSudogPool(sg *sudog) {
-	memclrNoHeapPointers(unsafe.Pointer(sg), unsafe.Sizeof(sudog{}))
-	if mp := rtCurrentM(); mp != nil && mp.sudogCacheCnt < sudogCacheCap {
-		sg.next, mp.sudogCache = (*sudog)(mp.sudogCache), unsafe.Pointer(sg)
-		mp.sudogCacheCnt++
+func rtFreeGSpillChunk(head, tail *g, n uint32) {
+	if head == nil || n == 0 {
 		return
 	}
-	rtSudogLock.lock()
-	sg.next, rtSudogPool = rtSudogPool, sg
-	rtSudogLock.unlock()
+	rtGPoolLock.lock()
+	if rtSched.freeGCnt < rtSchedFreeGCap {
+		tail.schedNext = rtSched.freeG
+		rtSched.freeG = head
+		rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt+n)
+		rtGPoolLock.unlock()
+		return
+	}
+	for cur := head; cur != nil; {
+		next := cur.schedNext
+		cur.schedNext = nil
+		rtUnregisterGLocked(cur)
+		cur = next
+	}
+	rtGPoolLock.unlock()
 }
 
 //go:nosplit
-func releaseSudog(sg *sudog) {
-	if sg == nil {
+func rtFreeGOnP(pp *pState, gp *g) {
+	if gp == nil || gp.isMain {
 		return
 	}
-	if sg.isInline {
-		gp := sg.g
-		sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
-		if gp != nil {
-			gp.inlineSudogInUse = false
+	if (gp.flags & gFlagResetSlowMask) != 0 {
+		rtResetGInlineSlow(gp)
+	}
+	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
+	gp.fn, gp.profLabels = nil, nil
+	gp.parkState, gp.lockedParked, gp.mParkFutex, gp.flags = gParkNone, 0, 0, 0
+	gp.lockedCount, gp.status, gp.waitReason = 0, gDead, waitReasonZero
+	gp.isFuncVal, gp.isCoro, gp.panicOnFault = false, false, false
+	if pp != nil {
+		gp.schedNext = pp.gFreeHead
+		pp.gFreeHead = gp
+		pp.gFreeCnt++
+		if pp.gFreeCnt < pGFreeCap {
+			return
+		}
+		var chunkHead, chunkTail *g
+		var n uint32
+		for n < pGFreeChunk && pp.gFreeHead != nil {
+			node := pp.gFreeHead
+			pp.gFreeHead = node.schedNext
+			pp.gFreeCnt--
+			if chunkHead == nil {
+				chunkHead = node
+			} else {
+				chunkTail.schedNext = node
+			}
+			chunkTail = node
+			n++
+		}
+		if chunkTail != nil {
+			chunkTail.schedNext = nil
+			rtFreeGSpillChunk(chunkHead, chunkTail, n)
 		}
 		return
 	}
-	releaseSudogPool(sg)
+	gp.schedNext = nil
+	rtFreeGSpillChunk(gp, gp, 1)
 }
 
 //go:nosplit
-func rtChanCurG() (*g, bool) {
-	t := rtCurTLS()
-	mp, gp := t.m, (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
+func rtFreeGOnM(mp *mState, gp *g) {
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
 	}
-	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	rtFreeGOnP(pp, gp)
 }
 
 //go:nosplit
-func initInlineSudog(gp *g, ch *rtChan, elem unsafe.Pointer, isSend bool) *sudog {
-	gp.inlineSudogInUse = true
-	sg := &gp.inlineSudog
-	sg.g, sg.next, sg.prev, sg.elem, sg.ch = gp, nil, nil, elem, ch
-	sg.selectWon, sg.selectDone, sg.caseIdx = nil, nil, 0
-	sg.isSelect, sg.isSend, sg.isInline = false, isSend, true
-	sg.completed, sg.success, sg.closed = 0, false, false
-	return sg
-}
+func rtFreeG(gp *g) { rtFreeGOnM(rtCurrentM(), gp) }
 
-//go:nosplit
-func initInlineLeafFrame(gp *g, sg *sudog, elemSize uintptr, hasOk bool) unsafe.Pointer {
-	gp.inlineLeafInUse = true
-	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
-	gp.inlineLeaf.frame.sg, gp.inlineLeaf.frame.elemSize, gp.inlineLeaf.frame.hasOk = sg, elemSize, hasOk
-	return unsafe.Pointer(&gp.inlineLeaf.frame.hdr)
-}
+// --- Fast Channel Element Copy / Zero Helpers ---
 
 //go:noinline
 //go:nosplit
@@ -441,13 +589,11 @@ func chanZeroRecvSlot(ch *rtChan, dst unsafe.Pointer) {
 }
 
 //go:nosplit
-func rtIncNumG() {
-	if mp := rtCurrentM(); mp != nil {
-		if pp := (*pState)(mp.p); pp != nil {
-			rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)+1)
-			rtAtomicStoreRelaxed64(&pp.coroCreated, rtAtomicLoadRelaxed64(&pp.coroCreated)+1)
-			return
-		}
+func rtIncNumGOnP(pp *pState) {
+	if pp != nil {
+		rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)+1)
+		rtAtomicStoreRelaxed64(&pp.coroCreated, rtAtomicLoadRelaxed64(&pp.coroCreated)+1)
+		return
 	}
 	if rtMultiM == 0 {
 		rtAtomicStore64(&rtNumG, rtAtomicLoadRelaxed64(&rtNumG)+1)
@@ -459,18 +605,34 @@ func rtIncNumG() {
 }
 
 //go:nosplit
-func rtDecNumG() {
+func rtIncNumG() {
+	var pp *pState
 	if mp := rtCurrentM(); mp != nil {
-		if pp := (*pState)(mp.p); pp != nil {
-			rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)-1)
-			return
-		}
+		pp = (*pState)(mp.p)
+	}
+	rtIncNumGOnP(pp)
+}
+
+//go:nosplit
+func rtDecNumGOnP(pp *pState) {
+	if pp != nil {
+		rtAtomicStoreRelaxed64(&pp.coroDelta, rtAtomicLoadRelaxed64(&pp.coroDelta)-1)
+		return
 	}
 	if rtMultiM == 0 {
 		rtAtomicStore64(&rtNumG, rtAtomicLoadRelaxed64(&rtNumG)-1)
 	} else {
 		rtAtomicXadd64(&rtNumG, -1)
 	}
+}
+
+//go:nosplit
+func rtDecNumG() {
+	var pp *pState
+	if mp := rtCurrentM(); mp != nil {
+		pp = (*pState)(mp.p)
+	}
+	rtDecNumGOnP(pp)
 }
 
 // rtHasMultipleGoroutines reports whether more than one goroutine is live
@@ -540,7 +702,7 @@ func rtTotalGoroutinesCreated() uint64 {
 }
 
 //go:nosplit
-func rtFinishG(gp *g) {
+func rtFinishGOnM(mp *mState, gp *g) {
 	if gp == nil {
 		return
 	}
@@ -548,21 +710,27 @@ func rtFinishG(gp *g) {
 		rtFinishMainG(gp)
 		return
 	}
-	if gp.needWorkerM {
-		gp.needWorkerM = false
+	if gp.hasFlag(gFlagNeedWorkerM) {
+		gp.clearFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
 	if gp.lockedCount > 0 {
-		if mp := gp.lockedM; mp != nil {
-			mp.lockedThread = 0
+		if lmp := gp.m; lmp != nil {
+			lmp.lockedThread = 0
 		}
 		gp.lockedCount = 0
-		gp.lockedM = nil
 	}
-	rtDecNumG()
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
+	}
+	rtDecNumGOnP(pp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnExitG(gp)
 	}
 	gcFinOnGExit(unsafe.Pointer(gp))
-	rtFreeG(gp)
+	rtFreeGOnP(pp, gp)
 }
+
+//go:nosplit
+func rtFinishG(gp *g) { rtFinishGOnM(rtCurrentM(), gp) }

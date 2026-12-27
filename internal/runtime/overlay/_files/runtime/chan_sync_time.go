@@ -5,123 +5,9 @@ package runtime
 import "unsafe"
 
 // Pure-Go thread-safe unbuffered/buffered channels with per-channel rtMutex,
-// inline g.inlineSudog + g.inlineLeaf fast path (single ch.lock per blocking
+// inline g.inlineWait + g.inlineLeaf fast path (single ch.lock per blocking
 // op, zero pool alloc/free), 8B/16B fast copy, and lock-outside goready.
-
-const sudogCacheCap = 32
-
-type sudog struct {
-	g                                           *g
-	next, prev                                  *sudog
-	elem                                        unsafe.Pointer
-	ch                                          *rtChan
-	selectWon                                   *uint32
-	selectDone                                  *uint32
-	caseIdx                                     int
-	completed                                   uint32
-	isSelect, isSend, isInline, success, closed bool
-}
-
-type waitq struct{ head, last *sudog }
-
-var (
-	rtSudogPool              *sudog
-	rtSudogLock              rtMutex
-	rtLeafChanNilResumePC    uintptr
-	rtLeafChanSendResumePC   uintptr
-	rtLeafChanRecvResumePC   uintptr
-	rtLeafChanRecvGoResumePC uintptr
-)
-
-//go:nosplit
-func (q *waitq) enqueue(sg *sudog) {
-	sg.next, sg.prev = nil, q.last
-	if q.last != nil {
-		q.last.next = sg
-	} else {
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg))
-	}
-	q.last = sg
-}
-
-//go:nosplit
-func (q *waitq) remove(sg *sudog) {
-	if sg == nil {
-		return
-	}
-	if sg.prev != nil {
-		sg.prev.next = sg.next
-	} else if q.head == sg {
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(sg.next))
-	}
-	if sg.next != nil {
-		sg.next.prev = sg.prev
-	} else if q.last == sg {
-		q.last = sg.prev
-	}
-	sg.prev, sg.next = nil, nil
-}
-
-//go:nosplit
-func (q *waitq) dequeue() *sudog {
-	for sg := q.head; sg != nil; sg = q.head {
-		next := sg.next
-		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&q.head)), unsafe.Pointer(next))
-		if next != nil {
-			next.prev = nil
-		} else {
-			q.last = nil
-		}
-		sg.prev, sg.next = nil, nil
-		if sg.selectWon == nil || rtAtomicLoadRelaxed32(sg.selectWon) == 0 {
-			return sg
-		}
-	}
-	return nil
-}
-
-//go:nosplit
-func claimSudog(sg *sudog) bool {
-	if sg.selectWon != nil {
-		if !rtAtomicCas32(sg.selectWon, 0, 1) {
-			return false
-		}
-		if sg.g != nil {
-			rtAtomicStorePtr(&sg.g.param, unsafe.Pointer(sg))
-		}
-	}
-	return true
-}
-
-//go:nosplit
-func completeSudog(sg *sudog, success, closed bool) *g {
-	gp := sg.g
-	done := sg.selectDone
-	sg.success, sg.closed = success, closed
-	if rtMultiM == 0 {
-		sg.completed = 1
-		if done != nil {
-			*done = 1
-		}
-		return gp
-	}
-	rtAtomicStore32(&sg.completed, 1)
-	if done != nil {
-		rtAtomicStore32(done, 1)
-	}
-	return gp
-}
-
-//go:nosplit
-func sudogCompleted(sg *sudog) bool {
-	if sg == nil {
-		return false
-	}
-	if rtMultiM == 0 {
-		return sg.completed != 0
-	}
-	return rtAtomicLoad32(&sg.completed) != 0
-}
+// sudog/waitq types and pool helpers live in chan_sudog.go.
 
 type rtChan struct {
 	lock                  rtMutex
@@ -146,7 +32,6 @@ type leafChanRecvGoFrame struct {
 	hdr      coroFrameHeader
 	sg       *sudog
 	elemSize uintptr
-	hasOk    bool
 }
 
 type rtRecvResult struct{ selected, received bool }
@@ -160,12 +45,13 @@ func leafChanNilResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 //go:nosplit
 func releaseInlineLeaf(sg *sudog, frame unsafe.Pointer, sz uintptr) {
-	if sg.isInline {
+	if sg.isInline() {
 		if gp := sg.g; gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
 			if sz > 0 && sz <= inlineLeafBufSize {
 				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz, sg.ch != nil && sg.ch.elemHasPtr)
 			}
-			gp.inlineLeafInUse = false
+			gp.inlineLeaf.cframeRaw[1] = 0
+			gp.clearFlag(gFlagInlineLeaf)
 		}
 	}
 	releaseSudog(sg)
@@ -174,15 +60,16 @@ func releaseInlineLeaf(sg *sudog, frame unsafe.Pointer, sz uintptr) {
 //go:noinline
 //go:nosplit
 func leafChanSendResumeSlow(f *leafChanSendFrame, sg *sudog, retOut unsafe.Pointer) int32 {
-	if !sudogCompleted(sg) {
+	st := sudogLoadCompleted(sg)
+	if (st & sudogDoneBit) == 0 {
 		gopark(waitReasonChanSend)
 		return coroSuspended
 	}
-	wasClosed := sg.closed
+	wasClosed := (st & sudogClosedBit) != 0
 	f.sg = nil
 	var sz uintptr
-	if sg.isInline && sg.g != nil {
-		sz = sg.g.inlineLeaf.frame.elemSize
+	if sg.isInline() {
+		sz = uintptr((f.hdr.flags & cframeLeafSizeMask) >> cframeLeafSizeShift)
 	}
 	releaseInlineLeaf(sg, unsafe.Pointer(f), sz)
 	if wasClosed {
@@ -200,23 +87,27 @@ func leafChanSendResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafChanSendFrame)(frame)
 	sg := f.sg
-	if sg != nil && sg.isInline && !sg.closed && sudogCompleted(sg) {
-		gp := sg.g
-		f.sg = nil
-		if gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
-			hasPtr := sg.ch != nil && sg.ch.elemHasPtr
-			if sz := gp.inlineLeaf.frame.elemSize; sz == 8 {
-				chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
-			} else if sz > 0 && sz <= inlineLeafBufSize {
-				chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz, hasPtr)
+	if sg != nil && sg.isInline() {
+		st := sudogLoadCompleted(sg)
+		if (st & (sudogDoneBit | sudogClosedBit)) == sudogDoneBit {
+			gp := sg.g
+			f.sg = nil
+			if gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+				hasPtr := sg.ch != nil && sg.ch.elemHasPtr
+				if sz := uintptr((f.hdr.flags & cframeLeafSizeMask) >> cframeLeafSizeShift); sz == 8 {
+					chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
+				} else if sz > 0 && sz <= inlineLeafBufSize {
+					chanZeroElem(unsafe.Pointer(&gp.inlineLeaf.buf[0]), sz, hasPtr)
+				}
+				gp.inlineLeaf.cframeRaw[1] = 0
+				gp.clearFlag(gFlagInlineLeaf | gFlagInlineSudog)
 			}
-			gp.inlineLeafInUse, gp.inlineSudogInUse = false, false
+			sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
+			if retOut != nil {
+				*(*bool)(retOut) = true
+			}
+			return coroDone
 		}
-		sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
-		if retOut != nil {
-			*(*bool)(retOut) = true
-		}
-		return coroDone
 	}
 	return leafChanSendResumeSlow(f, sg, retOut)
 }
@@ -226,11 +117,12 @@ func leafChanRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
 	f := (*leafChanRecvFrame)(frame)
 	sg := f.sg
-	if !sudogCompleted(sg) {
+	st := sudogLoadCompleted(sg)
+	if (st & sudogDoneBit) == 0 {
 		gopark(waitReasonChanRecv)
 		return coroSuspended
 	}
-	ok := sg.success
+	ok := (st & sudogSuccessBit) != 0
 	f.sg = nil
 	releaseInlineLeaf(sg, frame, 0)
 	if retOut != nil {
@@ -242,12 +134,21 @@ func leafChanRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 //go:noinline
 //go:nosplit
-func leafChanRecvGoResumeSlow(f *leafChanRecvGoFrame, sg *sudog, retOut unsafe.Pointer) int32 {
-	if !sudogCompleted(sg) {
+func leafChanRecvGoResumeSlow(frame unsafe.Pointer, sg *sudog, retOut unsafe.Pointer) int32 {
+	st := sudogLoadCompleted(sg)
+	if (st & sudogDoneBit) == 0 {
 		gopark(waitReasonChanRecv)
 		return coroSuspended
 	}
-	ok, elemSize, hasOk, payload := sg.success, f.elemSize, f.hasOk, sg.elem
+	f := (*leafChanSendFrame)(frame)
+	hasOk := (f.hdr.flags & cframeFlagLeafAux) != 0
+	var elemSize uintptr
+	if sg.isInline() {
+		elemSize = uintptr((f.hdr.flags & cframeLeafSizeMask) >> cframeLeafSizeShift)
+	} else {
+		elemSize = (*leafChanRecvGoFrame)(frame).elemSize
+	}
+	ok, payload := (st&sudogSuccessBit) != 0, sg.elem
 	hasPtr := sg.ch != nil && sg.ch.elemHasPtr
 	if retOut != nil {
 		if elemSize > 0 {
@@ -262,30 +163,35 @@ func leafChanRecvGoResumeSlow(f *leafChanRecvGoFrame, sg *sudog, retOut unsafe.P
 		}
 	}
 	f.sg = nil
-	releaseInlineLeaf(sg, unsafe.Pointer(f), elemSize)
+	releaseInlineLeaf(sg, frame, elemSize)
 	return coroDone
 }
 
 //go:nosplit
 func leafChanRecvGoResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = tls
-	f := (*leafChanRecvGoFrame)(frame)
+	f := (*leafChanSendFrame)(frame)
 	sg := f.sg
-	if sg != nil && sg.isInline && f.elemSize == 8 && !f.hasOk && sg.success &&
-		(uintptr(retOut)&7) == 0 && sudogCompleted(sg) {
-		gp, hasPtr := sg.g, sg.ch != nil && sg.ch.elemHasPtr
-		if retOut != nil && sg.elem != nil {
-			chanCopyElem8(retOut, sg.elem, hasPtr)
+	if sg != nil && sg.isInline() &&
+		(f.hdr.flags&(cframeFlagLeafAux|cframeLeafSizeMask)) == (8<<cframeLeafSizeShift) &&
+		(uintptr(retOut)&7) == 0 {
+		st := sudogLoadCompleted(sg)
+		if (st & (sudogDoneBit | sudogSuccessBit)) == (sudogDoneBit | sudogSuccessBit) {
+			gp, hasPtr := sg.g, sg.ch != nil && sg.ch.elemHasPtr
+			if retOut != nil && sg.elem != nil {
+				chanCopyElem8(retOut, sg.elem, hasPtr)
+			}
+			f.sg = nil
+			if gp != nil {
+				chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
+				gp.inlineLeaf.cframeRaw[1] = 0
+				gp.clearFlag(gFlagInlineLeaf | gFlagInlineSudog)
+			}
+			sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
+			return coroDone
 		}
-		f.sg = nil
-		if gp != nil {
-			chanZeroElem8(unsafe.Pointer(&gp.inlineLeaf.buf[0]), hasPtr)
-			gp.inlineLeafInUse, gp.inlineSudogInUse = false, false
-		}
-		sg.g, sg.elem, sg.ch, sg.completed = nil, nil, nil, 0
-		return coroDone
 	}
-	return leafChanRecvGoResumeSlow(f, sg, retOut)
+	return leafChanRecvGoResumeSlow(frame, sg, retOut)
 }
 
 func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
@@ -427,7 +333,7 @@ func chanParkNil(reason uint8) {
 //go:nosplit
 func chanMainWaitSend(sg *sudog) bool {
 	rtMainWaitFlag(&sg.completed)
-	wasClosed := sg.closed
+	wasClosed := (rtAtomicLoadRelaxed32(&sg.completed) & sudogClosedBit) != 0
 	releaseSudog(sg)
 	return chansendFinish(wasClosed, nil)
 }
@@ -435,7 +341,7 @@ func chanMainWaitSend(sg *sudog) bool {
 //go:nosplit
 func chanMainWaitRecv(sg *sudog, dst unsafe.Pointer, elemSize uintptr, zeroOnClose bool) bool {
 	rtMainWaitFlag(&sg.completed)
-	ok := sg.success
+	ok := (rtAtomicLoadRelaxed32(&sg.completed) & sudogSuccessBit) != 0
 	if zeroOnClose && !ok && dst != nil && elemSize > 0 {
 		chanZeroElem(dst, elemSize, sg.ch != nil && sg.ch.elemHasPtr)
 	}
@@ -448,7 +354,7 @@ func chanMainWaitRecv(sg *sudog, dst unsafe.Pointer, elemSize uintptr, zeroOnClo
 func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 	gp, canSusp := rtChanCurG()
 	sg := acquireSudog()
-	sg.g, sg.ch, sg.elem, sg.isSend = gp, ch, val, true
+	sg.g, sg.ch, sg.elem, sg.meta = gp, ch, val, sudogMetaSendBit
 	var frameRaw unsafe.Pointer
 	if canSusp {
 		hdrSz := unsafe.Sizeof(leafChanSendFrame{})
@@ -484,9 +390,9 @@ func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 }
 
 //go:nosplit
-func chanParkInlineSuspend(gp *g, ch *rtChan, elem unsafe.Pointer, elemSize uintptr, isSend, hasOk bool, reason uint8) unsafe.Pointer {
+func chanParkInlineSuspend(gp *g, ch *rtChan, elem unsafe.Pointer, isSend bool, reason uint8) unsafe.Pointer {
 	sg := initInlineSudog(gp, ch, elem, isSend)
-	frameRaw := initInlineLeafFrame(gp, sg, elemSize, hasOk)
+	frameRaw := initInlineLeafFrame(gp, sg)
 	if isSend {
 		ch.sendq.enqueue(sg)
 	} else {
@@ -516,7 +422,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		return false
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.inlineSudogInUse && (!canSusp || (!gp.inlineLeafInUse && ch.elemSize <= inlineLeafBufSize)) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
 		if canSusp {
 			elemPtr := val
 			if ch.elemSize > 0 {
@@ -525,10 +431,11 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 					chanCopyElem(elemPtr, val, ch.elemSize, ch.elemHasPtr)
 				}
 			}
-			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, ch.elemSize, true, false, waitReasonChanSend)
+			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, true, waitReasonChanSend)
 			ch.lock.unlock()
-			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanSendResumePC)
+			(*coroFrameHeader)(frameRaw).flags |= uint32(ch.elemSize) << cframeLeafSizeShift
 			return false
 		}
 		sg := initInlineSudog(gp, ch, val, true)
@@ -564,7 +471,7 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 				sg.elem = unsafe.Add(frameRaw, hdrSz)
 			}
 			f := (*leafChanRecvGoFrame)(frameRaw)
-			f.sg, f.elemSize, f.hasOk = sg, ch.elemSize, hasOk
+			f.sg, f.elemSize = sg, ch.elemSize
 		} else {
 			frameRaw = coroPoolAlloc(unsafe.Sizeof(leafChanRecvFrame{}))
 			(*leafChanRecvFrame)(frameRaw).sg = sg
@@ -584,11 +491,14 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 		goparkOnG(gp, waitReasonChanRecv)
 		ch.lock.unlock()
 		rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
-		pc := rtLeafChanRecvResumePC
 		if isGo {
-			pc = rtLeafChanRecvGoResumePC
+			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
+			if hasOk {
+				(*coroFrameHeader)(frameRaw).flags |= cframeFlagLeafAux
+			}
+		} else {
+			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
 		}
-		rtPublishLeafFrame(frameRaw, pc)
 		return false, false
 	}
 	ch.lock.unlock()
@@ -616,12 +526,12 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		return false, false
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.inlineSudogInUse && (!canSusp || !gp.inlineLeafInUse) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || !gp.hasFlag(gFlagInlineLeaf)) {
 		chanZeroRecvSlot(ch, val)
 		if canSusp {
-			frameRaw := chanParkInlineSuspend(gp, ch, val, 0, false, false, waitReasonChanRecv)
+			frameRaw := chanParkInlineSuspend(gp, ch, val, false, waitReasonChanRecv)
 			ch.lock.unlock()
-			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
 			return false, false
 		}
@@ -649,17 +559,22 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		return chanrecvFinish(ok, wakeG)
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.inlineSudogInUse && (!canSusp || (!gp.inlineLeafInUse && ch.elemSize <= inlineLeafBufSize)) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
 		chanZeroRecvSlot(ch, dst)
 		if canSusp {
 			var elemPtr unsafe.Pointer
 			if ch.elemSize > 0 {
 				elemPtr = unsafe.Pointer(&gp.inlineLeaf.buf[0])
 			}
-			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, ch.elemSize, false, hasOk, waitReasonChanRecv)
+			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, false, waitReasonChanRecv)
 			ch.lock.unlock()
-			rtSynctestChanBlock(chRaw, gp, &gp.inlineSudog.completed)
+			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
 			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
+			extra := uint32(ch.elemSize) << cframeLeafSizeShift
+			if hasOk {
+				extra |= cframeFlagLeafAux
+			}
+			(*coroFrameHeader)(frameRaw).flags |= extra
 			return false
 		}
 		sg := initInlineSudog(gp, ch, dst, false)

@@ -38,21 +38,6 @@ func effTakeCFrameSnap(ms *runtime.MemStats, out *effCFrameSnap) {
 	effReadCoroPoolStats(&out.poolAllocs, &out.poolFrees, &out.poolReuses, &out.poolSlabs)
 }
 
-func effWaitCFrameQuiesce(ms *runtime.MemStats, out *effCFrameSnap, baseInUse uint64, baseG int) {
-	deadline := time.Now().Add(2 * time.Second)
-	for i := 0; ; i++ {
-		effTakeCFrameSnap(ms, out)
-		if (out.inUse <= baseInUse && runtime.NumGoroutine() <= baseG) || !time.Now().Before(deadline) {
-			return
-		}
-		if i < 64 {
-			runtime.Gosched()
-		} else {
-			time.Sleep(time.Millisecond)
-		}
-	}
-}
-
 //go:noinline
 func effCFrameRecv(ch chan uint64) uint64 {
 	return <-ch
@@ -314,7 +299,12 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 			req := make(chan uint64)
 			rep := make(chan uint64, 1)
 			var armed atomic.Int32
+			// Suspend once before recording baseSnap so this subtest is already
+			// at its steady-state coroutine frame depth across baseSnap/before/after.
+			runtime.Gosched()
 			baseG := runtime.NumGoroutine()
+			var baseSnap effCFrameSnap
+			effTakeCFrameSnap(&ms, &baseSnap)
 			var sink uint64
 
 			runOne := func() {
@@ -361,12 +351,31 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 			for range 64 {
 				runOne()
 			}
-			effTakeCFrameSnap(&ms, &before)
-			effWaitCFrameQuiesce(&ms, &before, before.inUse, baseG)
+			// Quiesce warmup directly at steady-state frame depth using strictly
+			// allocation-free Gosched yields (no extra helper frame, no time.Sleep).
+			for deadline, i := time.Now().Add(2*time.Second), 0; ; i++ {
+				effTakeCFrameSnap(&ms, &before)
+				if before.inUse <= baseSnap.inUse && runtime.NumGoroutine() <= baseG {
+					break
+				}
+				if (i&63) == 63 && !time.Now().Before(deadline) {
+					break
+				}
+				runtime.Gosched()
+			}
 			for range spawns {
 				runOne()
 			}
-			effWaitCFrameQuiesce(&ms, &after, before.inUse, baseG)
+			for deadline, i := time.Now().Add(2*time.Second), 0; ; i++ {
+				effTakeCFrameSnap(&ms, &after)
+				if after.inUse <= before.inUse && runtime.NumGoroutine() <= baseG {
+					break
+				}
+				if (i&63) == 63 && !time.Now().Before(deadline) {
+					break
+				}
+				runtime.Gosched()
+			}
 
 			mallocDelta := after.mallocs - before.mallocs
 			reusedDelta := after.reused - before.reused

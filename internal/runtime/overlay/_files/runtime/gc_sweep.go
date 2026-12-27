@@ -552,6 +552,7 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
 	extraMarks := gcMarkDetachExtraChunks()
+	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcNumCycles++
 	if forced {
@@ -563,6 +564,7 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	gcUpdateTrigger()
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 	gcMarkFreeDetachedChunks(extraMarks)
+	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
 	gcScavengeDetachedSpansUnlocked(scavList)
 }
@@ -658,6 +660,7 @@ func gcCollectImpl(fromExplicit bool) {
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
 	extraMarks := gcMarkDetachExtraChunks()
+	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcNumCycles++
 	if fromExplicit {
@@ -670,9 +673,10 @@ func gcCollectImpl(fromExplicit bool) {
 	self.activePanic = nil
 	rtAtomicStore32(&gcInProgress, 0)
 
-	// Return dead spans, overflow mark chunks, and scavenged idle spans to the
-	// OS strictly OUTSIDE STW and OUTSIDE gcHeapLock so mutators never stall.
+	// Return dead spans, overflow mark chunks, oversized allG buffers, and
+	// scavenged idle spans to the OS strictly OUTSIDE STW and gcHeapLock.
 	gcMarkFreeDetachedChunks(extraMarks)
+	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
 	gcScavengeDetachedSpansUnlocked(scavList)
 	gcScheduleFinalizers()

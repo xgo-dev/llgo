@@ -9,7 +9,8 @@
 #      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. All platforms (Linux, macOS, Windows when clang is installed):
-#      - Curated 12 test/std + 8 test/go + 2 test/escape packages via `llgo test`
+#      - Curated 18 test/std + 10 test/go + 2 test/escape packages via `llgo test`
+#      - test/goroot run smoke (`heapsampling.go`, `method.go`)
 #      - Solo ./go/multicore - CPU-scaling timing test
 #   3. All platforms (Linux, macOS, Windows):
 #      - Black-box CLI test/e2e/... (cross-target IR/object/Wasm/embedded tests
@@ -118,7 +119,7 @@ echo "==> [gate] Stage 1B: test/goroot compile/errorcheck smoke (6 cases)"
 )
 echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 
-# Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
+# Curated test/std (18 pkgs) + test/go (10 pkgs) + test/escape (2 pkgs) via llgo test.
 if ! command -v clang >/dev/null 2>&1; then
   echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
 else
@@ -135,10 +136,18 @@ else
     ./std/encoding/json
     ./std/regexp
     ./std/text/template
+    ./std/reflect
+    ./std/net
+    ./std/net/http
+    ./std/runtime
+    ./std/runtime/debug
+    ./std/os/exec
     ./go/linkname
     ./go/reflectmethod
     ./go/coro
     ./go/defersemantics
+    ./go/faultrecover
+    ./go/memprofile
     ./go/reflectabi
     ./go/runtimeabi
     ./go/runtimehooks
@@ -154,6 +163,20 @@ else
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
   )
   echo "==> [gate] curated test/std + test/go + test/escape passed ($(( $(date +%s) - T0 ))s)"
+
+  # Verify upstream GOROOT heapsampling.go (MemProfile) and method.go (freestanding SEH).
+  T0="$(date +%s)"
+  echo "==> [gate] test/goroot run smoke: heapsampling.go, method.go"
+  (
+    cd "$REPO_ROOT/test"
+    go test -count=1 -run '^TestGoRootRunCases$' ./goroot -args \
+      -goroot "$GOROOT_NATIVE" \
+      -llgo "$LLGO_NATIVE" \
+      -dirs . \
+      -directive-mode coverage \
+      -case '^(heapsampling|method)\.go$'
+  )
+  echo "==> [gate] heapsampling.go + method.go passed ($(( $(date +%s) - T0 ))s)"
 
   # TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
   T0="$(date +%s)"

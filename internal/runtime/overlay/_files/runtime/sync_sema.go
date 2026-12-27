@@ -98,7 +98,7 @@ func rtCanSemaAcquireSeq(s *uint32) bool {
 
 //go:nosplit
 func initInlineSemaLeaf(gp *g, w *semaWaiter) unsafe.Pointer {
-	gp.inlineLeafInUse = true
+	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
 	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
 	f := (*leafSemaFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
@@ -118,12 +118,14 @@ func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	f.w = nil
 	if w.isInline {
 		gp := w.g
-		w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
+		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
 		if gp != nil {
 			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
-				gp.inlineLeafInUse = false
+				gp.inlineLeaf.cframeRaw[1] = 0
+				gp.clearFlag(gFlagInlineLeaf | gFlagInlineSema)
+			} else {
+				gp.clearFlag(gFlagInlineSema)
 			}
-			gp.inlineSemaInUse = false
 		}
 	}
 	return coroDone
@@ -150,9 +152,9 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 	gp := rtCurrentG()
 	var w *semaWaiter
-	if gp != nil && !gp.inlineSemaInUse {
-		gp.inlineSemaInUse = true
-		w = &gp.inlineSema
+	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog) {
+		gp.setFlag(gFlagInlineSema)
+		w = (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
 		w.addr, w.g, w.next, w.woken, w.isInline = s, gp, nil, 0, true
 	} else {
 		// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
@@ -165,8 +167,8 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		rtAtomicXadd32(&lst.nwait, -1)
 		lst.lock.unlock()
 		if w.isInline {
-			w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
-			gp.inlineSemaInUse = false
+			w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+			gp.clearFlag(gFlagInlineSema)
 		}
 		return
 	}
@@ -185,7 +187,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		gopark(waitReasonSema)
 		lst.lock.unlock()
 		var frameRaw unsafe.Pointer
-		if gp != nil && !gp.inlineLeafInUse {
+		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
 			frameRaw = initInlineSemaLeaf(gp, w)
 		} else {
 			frame := (*leafSemaFrame)(coroPoolAlloc(unsafe.Sizeof(leafSemaFrame{})))
@@ -202,8 +204,8 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	lst.lock.unlock()
 	rtMainWaitFlag(&w.woken)
 	if w.isInline {
-		w.addr, w.g, w.next, w.woken = nil, nil, nil, 0
-		gp.inlineSemaInUse = false
+		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		gp.clearFlag(gFlagInlineSema)
 	}
 }
 

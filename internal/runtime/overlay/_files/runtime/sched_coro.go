@@ -22,7 +22,7 @@ func Gosched() {
 		return
 	}
 	if rtCanSuspend() {
-		gp.parked = false
+		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 		rtPublishLeafFrame(frame, rtResumeCodePtr(leafYieldResume))
@@ -38,18 +38,18 @@ func Goexit() {
 	gp := rtCurrentG()
 	mp := rtCurrentM()
 	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) {
-		gp.goexitPending = true
-		gp.parked = false
+		gp.setFlag(gFlagGoexitPending)
+		gp.clearFlag(gFlagParked)
 		if ehRaiseGoexit() {
 			return
 		}
-		gp.goexitForceKill = true
+		gp.setFlag(gFlagGoexitForceKill)
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 		rtPublishLeafFrame(frame, rtResumeCodePtr(leafYieldResume))
 		return
 	}
 	if gp != nil {
-		gp.goexitPending = true
+		gp.setFlag(gFlagGoexitPending)
 	}
 	if ehRaiseGoexit() {
 		return
@@ -73,15 +73,15 @@ func leafLockOSThreadResume(tls, frame, retOut unsafe.Pointer) int32 {
 		return coroDone
 	}
 	if mp.isMain && !gp.isMain && rtMultiM != 0 {
-		gp.parked = false
+		gp.clearFlag(gFlagParked)
 		return coroSuspended
 	}
-	if gp.needWorkerM {
-		gp.needWorkerM = false
+	if gp.hasFlag(gFlagNeedWorkerM) {
+		gp.clearFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
 	gp.lockedCount++
-	gp.lockedM = mp
+	gp.m = mp
 	mp.lockedThread++
 	return coroDone
 }
@@ -97,16 +97,16 @@ func LockOSThread() {
 	// A child goroutine executing on gMainM must migrate onto a worker M before
 	// locking so blocking while locked never traps gMainM or mainG.
 	if mp.isMain && !gp.isMain && rtMultiM != 0 && rtCanSuspend() {
-		gp.needWorkerM = true
+		gp.setFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, 1)
-		gp.parked = false
+		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 		rtPublishLeafFrame(frame, rtResumeCodePtr(leafLockOSThreadResume))
 		return
 	}
 	gp.lockedCount++
-	gp.lockedM = mp
+	gp.m = mp
 	mp.lockedThread++
 }
 
@@ -121,9 +121,6 @@ func UnlockOSThread() {
 	}
 	if mp.lockedThread > 0 {
 		mp.lockedThread--
-	}
-	if gp.lockedCount == 0 {
-		gp.lockedM = nil
 	}
 }
 
@@ -158,9 +155,8 @@ func newcoro(f func(*coro)) *coro {
 	gp := rtAllocG()
 	gp.isCoro = true
 	gp.status = gWaiting
-	gp.parked = true
+	gp.setFlag(gFlagParked)
 	gp.waitReason = waitReasonCoroutine
-	gp.coroArg = c
 	c.gp = gp
 	return c
 }
@@ -210,10 +206,11 @@ func coroswitch(c *coro) {
 	t.suspFrame = nil
 	mp.activeLoop = true
 	c.gp.status = gRunning
-	c.gp.parked = false
+	c.gp.clearFlag(gFlagParked)
 
-	if !c.gp.started {
-		c.gp.started = true
+	var doneGP *g
+	if !c.gp.hasFlag(gFlagStarted) {
+		c.gp.setFlag(gFlagStarted)
 		rtCallCoroFn(c.fn, c)
 		susp := t.suspFrame
 		if susp != nil {
@@ -221,11 +218,13 @@ func coroswitch(c *coro) {
 			t.suspFrame = nil
 			c.gp.gcFrame = t.gcFrame
 			c.gp.status = gWaiting
-			c.gp.parked = true
+			c.gp.setFlag(gFlagParked)
 		} else {
 			c.done = true
-			c.gp.gcFrame = nil
-			c.gp.status = gDead
+			doneGP = c.gp
+			c.gp = nil
+			doneGP.gcFrame = nil
+			doneGP.status = gDead
 		}
 	} else if c.gp.rootFrame != nil {
 		hdr := (*coroFrameHeader)(c.gp.rootFrame)
@@ -236,16 +235,20 @@ func coroswitch(c *coro) {
 			c.gp.rootFrame = nil
 			rtFreeCoroChain(root)
 			c.done = true
-			c.gp.gcFrame = nil
-			c.gp.status = gDead
+			doneGP = c.gp
+			c.gp = nil
+			doneGP.gcFrame = nil
+			doneGP.status = gDead
 		} else {
 			c.gp.gcFrame = t.gcFrame
 			c.gp.status = gWaiting
-			c.gp.parked = true
+			c.gp.setFlag(gFlagParked)
 		}
 	} else {
 		c.done = true
-		c.gp.status = gDead
+		doneGP = c.gp
+		c.gp = nil
+		doneGP.status = gDead
 	}
 
 	mp.activeLoop = prevActive
@@ -255,6 +258,9 @@ func coroswitch(c *coro) {
 	t.curG = prevG
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp
+	if doneGP != nil {
+		rtFreeGOnM(mp, doneGP)
+	}
 }
 
 // --- Recovery wrapper preserving named results across suspending defers ---

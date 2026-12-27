@@ -494,7 +494,7 @@ func rtSynctestReadyG(gp *g) {
 		return
 	}
 	if rtMultiM == 0 && gp.parkState == gParkParking {
-		gp.parked = false
+		gp.clearFlag(gFlagParked)
 		gp.parkState = gParkNone
 		gp.waitReason = waitReasonZero
 		return

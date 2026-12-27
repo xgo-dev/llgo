@@ -137,6 +137,12 @@ func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 }
 
 //go:nosplit
+func rtAllGDetachOS() (unsafe.Pointer, uintptr) { return nil, 0 }
+
+//go:nosplit
+func rtAllGFreeDetachedOS(ptr unsafe.Pointer, osb uintptr) { _, _ = ptr, osb }
+
+//go:nosplit
 func gcCollectSchedStackObjs() {}
 
 //go:nosplit

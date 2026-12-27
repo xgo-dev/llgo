@@ -272,9 +272,9 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 			if head := gMainM.cframeCache[0]; head != nil {
 				gMainM.cframeCache[0] = *(*unsafe.Pointer)(head)
 				*(*unsafe.Pointer)(head) = nil
-				gMainM.cframeCacheCnt[0]--
-				gMainM.cframeAllocs++
-				gMainM.cframeReuses++
+				rtAtomicStoreRelaxed32(&gMainM.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0])-1)
+				rtAtomicStoreRelaxed64(&gMainM.cframeAllocs, rtAtomicLoadRelaxed64(&gMainM.cframeAllocs)+1)
+				rtAtomicStoreRelaxed64(&gMainM.cframeReuses, rtAtomicLoadRelaxed64(&gMainM.cframeReuses)+1)
 				(*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize))).magic = cframeMagicPool
 				return head
 			}
@@ -297,9 +297,9 @@ func coroAllocFrameOnM(mp *mState, size uintptr) unsafe.Pointer {
 				next := *(*unsafe.Pointer)(head)
 				mp.cframeCache[cls] = next
 				*(*unsafe.Pointer)(head) = nil
-				mp.cframeCacheCnt[cls]--
-				mp.cframeAllocs++
-				mp.cframeReuses++
+				rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[cls])-1)
+				rtAtomicStoreRelaxed64(&mp.cframeAllocs, rtAtomicLoadRelaxed64(&mp.cframeAllocs)+1)
+				rtAtomicStoreRelaxed64(&mp.cframeReuses, rtAtomicLoadRelaxed64(&mp.cframeReuses)+1)
 				(*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize))).magic = cframeMagicPool
 				return head
 			}
@@ -323,15 +323,17 @@ func coroAllocFrameSlow(mp *mState, cls int) unsafe.Pointer {
 		cframeReusedCnt++
 		// Batch-refill per-M cache to amortize cframeLock across future allocs.
 		if mp != nil {
-			for i := 1; i < cframeCacheBatch && cframeFree[cls] != nil && mp.cframeCacheCnt[cls] < cframeCacheCap; i++ {
+			cnt := rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[cls])
+			for i := 1; i < cframeCacheBatch && cframeFree[cls] != nil && cnt < cframeCacheCap; i++ {
 				node := cframeFree[cls]
 				cframeFree[cls] = *(*unsafe.Pointer)(node)
 				cframeFreeCount[cls]--
 				*(*unsafe.Pointer)(node) = mp.cframeCache[cls]
 				mp.cframeCache[cls] = node
-				mp.cframeCacheCnt[cls]++
+				cnt++
 				cframeInUseCount++
 			}
+			rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], cnt)
 		}
 		cframeLock.unlock()
 		hdr := (*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize)))
@@ -419,9 +421,10 @@ func coroFreePoolFrameSlow(frame unsafe.Pointer, hdr *cframeHeader) {
 	if mp != nil {
 		*(*unsafe.Pointer)(frame) = mp.cframeCache[cls]
 		mp.cframeCache[cls] = frame
-		mp.cframeCacheCnt[cls]++
-		mp.cframeFrees++
-		if mp.cframeCacheCnt[cls] >= cframeCacheCap {
+		cnt := rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[cls]) + 1
+		rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], cnt)
+		rtAtomicStoreRelaxed64(&mp.cframeFrees, rtAtomicLoadRelaxed64(&mp.cframeFrees)+1)
+		if cnt >= cframeCacheCap {
 			coroFreeFrameSpill(mp, cls)
 		}
 		return
@@ -439,14 +442,14 @@ func coroFreeFrame(frame unsafe.Pointer) {
 		if hdr.magic != cframeMagicPool {
 			return
 		}
-		if rtSingleMainM != 0 && hdr.class == 0 && gMainM.cframeCacheCnt[0] < cframeCacheCap-1 {
+		if rtSingleMainM != 0 && hdr.class == 0 && rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0]) < cframeCacheCap-1 {
 			hdr.magic, hdr.flags, hdr.parent = cframeMagicFree, 0, nil
 			p := (*[4]uint64)(frame)
 			p[0], p[1], p[2], p[3] = 0, 0, 0, 0
 			*(*unsafe.Pointer)(frame) = gMainM.cframeCache[0]
 			gMainM.cframeCache[0] = frame
-			gMainM.cframeCacheCnt[0]++
-			gMainM.cframeFrees++
+			rtAtomicStoreRelaxed32(&gMainM.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0])+1)
+			rtAtomicStoreRelaxed64(&gMainM.cframeFrees, rtAtomicLoadRelaxed64(&gMainM.cframeFrees)+1)
 			return
 		}
 		coroFreePoolFrameSlow(frame, hdr)
@@ -525,7 +528,6 @@ func coroFreeFrameSpill(mp *mState, cls int) {
 	for n < cframeCacheBatch && mp.cframeCache[cls] != nil {
 		node := mp.cframeCache[cls]
 		mp.cframeCache[cls] = *(*unsafe.Pointer)(node)
-		mp.cframeCacheCnt[cls]--
 		*(*unsafe.Pointer)(node) = head
 		if tail == nil {
 			tail = node
@@ -537,6 +539,11 @@ func coroFreeFrameSpill(mp *mState, cls int) {
 		return
 	}
 	cframeLock.lock()
+	if curCnt := rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[cls]); uint64(curCnt) >= n {
+		rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], curCnt-uint32(n))
+	} else {
+		rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], 0)
+	}
 	*(*unsafe.Pointer)(tail) = cframeFree[cls]
 	cframeFree[cls] = head
 	cframeFreeCount[cls] += n
@@ -593,7 +600,8 @@ func rtFlushMCFrameCache(mp *mState) {
 			tail = next
 			n++
 		}
-		mp.cframeCache[cls], mp.cframeCacheCnt[cls] = nil, 0
+		mp.cframeCache[cls] = nil
+		rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[cls], 0)
 		*(*unsafe.Pointer)(tail) = cframeFree[cls]
 		cframeFree[cls] = head
 		cframeFreeCount[cls] += n
@@ -669,9 +677,9 @@ func rtReadCFrameStats(inUse, freeSlots, reused, osBytes *uint64) {
 	var cached, mReuses uint64
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		for i := 0; i < cframeNumClasses; i++ {
-			cached += uint64(mp.cframeCacheCnt[i])
+			cached += uint64(rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[i]))
 		}
-		mReuses += mp.cframeReuses
+		mReuses += rtAtomicLoadRelaxed64(&mp.cframeReuses)
 	}
 	if inUse != nil {
 		if cframeInUseCount >= cached {
@@ -702,9 +710,7 @@ func memmove(to, from unsafe.Pointer, n uintptr) {
 		return
 	}
 	const wordSize = unsafe.Sizeof(uintptr(0))
-	dst := uintptr(to)
-	src := uintptr(from)
-	if dst < src || dst >= src+n {
+	if dst, src := uintptr(to), uintptr(from); dst < src || dst >= src+n {
 		var i uintptr
 		for ; i+wordSize <= n; i += wordSize {
 			*(*uintptr)(unsafe.Add(to, i)) = *(*uintptr)(unsafe.Add(from, i))

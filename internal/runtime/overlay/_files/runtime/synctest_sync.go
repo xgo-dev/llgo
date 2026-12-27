@@ -427,7 +427,7 @@ func rtSynctestSemaRelease(s *uint32, handoff bool) {
 				rtSynctestSemaLock.unlock()
 				rtSynctestWakeG(gp)
 				if rtMultiM == 0 && gp != nil && gp.parkState == gParkParking {
-					gp.parked = false
+					gp.clearFlag(gFlagParked)
 					gp.parkState = gParkNone
 					gp.waitReason = waitReasonZero
 				} else if handoff {
