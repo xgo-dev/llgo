@@ -1,8 +1,6 @@
 package coro
 
 import (
-	"slices"
-
 	"github.com/xgo-dev/llgo/internal/bitvec"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -17,115 +15,6 @@ func isUncondRematOp(op goir.Op) bool {
 		return true
 	}
 	return false
-}
-
-func isCondRematOp(v goir.Value) bool {
-	if !v.IsPure() {
-		return false
-	}
-	switch v.Op() {
-	case goir.OpFieldAddr, goir.OpPtrAdd,
-		goir.OpSlicePtr, goir.OpSliceLen, goir.OpSliceCap,
-		goir.OpStringPtr, goir.OpStringLen,
-		goir.OpIfaceData, goir.OpIfaceType,
-		goir.OpClosureEnv:
-		return v.NumArgs() > 0
-	}
-	return false
-}
-
-func pruneCondRemat(
-	fn goir.Func,
-	rawLive bitvec.BitVec,
-	uncondRemat map[ssa.ValueID]bool,
-	isTracked func(ssa.ValueID) bool,
-) (spilled []ssa.ValueID, remat []ssa.ValueID) {
-	kept := bitvec.New(rawLive.N)
-	kept.Copy(rawLive)
-
-	var candidates []ssa.ValueID
-	for u := rawLive.Next(0); u >= 0; u = rawLive.Next(u + 1) {
-		vid := ssa.ValueID(u)
-		if isCondRematOp(fn.Value(vid)) {
-			candidates = append(candidates, vid)
-		}
-	}
-
-	rematSet := make(map[ssa.ValueID]bool)
-	// Fixed-point loop over candidates (collected in ascending ValueID order):
-	// drop a cond-remat candidate iff every operand is unconditionally
-	// rematerializable, already in rematSet, or still in kept. Because the loop
-	// iterates until convergence, chains like FieldAddr(FieldAddr(base, 0), 1)
-	// resolve regardless of candidate order, and topoSortRemat orders emission.
-	changed := true
-	for changed {
-		changed = false
-		for _, vid := range candidates {
-			if rematSet[vid] {
-				continue
-			}
-			v := fn.Value(vid)
-			allAvail := true
-			for ai := range v.NumArgs() {
-				arg := v.ArgID(ai)
-				if uncondRemat[arg] || rematSet[arg] {
-					continue
-				}
-				if !isTracked(arg) || !kept.Get(int32(arg)) {
-					allAvail = false
-					break
-				}
-			}
-			if allAvail {
-				// Any remaining kept value is spilled directly and does not depend
-				// on vid for reconstruction; any rematerialized user sees vid in
-				// rematSet and topoSortRemat emits vid before it.
-				rematSet[vid] = true
-				kept.Unset(int32(vid))
-				changed = true
-			}
-		}
-	}
-
-	for u := kept.Next(0); u >= 0; u = kept.Next(u + 1) {
-		spilled = append(spilled, ssa.ValueID(u))
-	}
-	// Order remat values topologically so operands are rematerialized before users.
-	remat = topoSortRemat(fn, rematSet)
-	return spilled, remat
-}
-
-func topoSortRemat(fn goir.Func, rematSet map[ssa.ValueID]bool) []ssa.ValueID {
-	if len(rematSet) == 0 {
-		return nil
-	}
-	keys := make([]ssa.ValueID, 0, len(rematSet))
-	for vid := range rematSet {
-		keys = append(keys, vid)
-	}
-	slices.Sort(keys)
-
-	visited := make(map[ssa.ValueID]bool, len(keys))
-	out := make([]ssa.ValueID, 0, len(keys))
-	var visit func(vid ssa.ValueID)
-	visit = func(vid ssa.ValueID) {
-		if visited[vid] {
-			return
-		}
-		visited[vid] = true
-		v := fn.Value(vid)
-		for ai := range v.NumArgs() {
-			arg := v.ArgID(ai)
-			if rematSet[arg] {
-				visit(arg)
-			}
-		}
-		out = append(out, vid)
-	}
-	for _, k := range keys {
-		visit(k)
-	}
-	return out
 }
 
 // findPromotedAllocs identifies native-stack OpAlloc instructions whose address

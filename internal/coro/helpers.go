@@ -204,9 +204,22 @@ func (h *coroHelpers) buildFrameStructType(fn goir.Func, plan *funcPlan) (struct
 	slotTIDs = make([]goir.TypeID, len(fl.Slots))
 	for i := range fl.Slots {
 		tid := fl.Slots[i].Type.ID()
-		if plan.slotNeedsPtrCast[i] {
-			tid = h.uptrTID
-			fl.Slots[i].Type = h.pkg.Type(h.uptrTID)
+		if plan.slotCast[i] == slotCastValueConvert {
+			if fl.Slots[i].hasPtr {
+				tid = h.uptrTID
+			} else {
+				switch fl.Slots[i].Size {
+				case 8:
+					tid = h.findOrAddBasic(goir.TypeUint64)
+				case 4:
+					tid = h.findOrAddBasic(goir.TypeUint32)
+				case 2:
+					tid = h.findOrAddBasic(goir.TypeUint16)
+				case 1:
+					tid = h.findOrAddBasic(goir.TypeUint8)
+				}
+			}
+			fl.Slots[i].Type = h.pkg.Type(tid)
 		}
 		slotTIDs[i] = tid
 		name := slotNames[i]
@@ -249,14 +262,22 @@ func emitStoreSlot(
 	slotIdx int,
 	slotTID goir.TypeID,
 	valID ssa.ValueID,
+	cast slotCastMode,
 ) ssa.ValueID {
 	b := fb.Block(blk)
-	slotPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(slotTID), ssa.NoValue, int64(4+slotIdx), 0, 0, framePtr)
+	slotPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(slotTID), ssa.NoValue, int64(4+slotIdx), 0, 0, framePtr).ID()
 	storeVal := valID
-	if !fb.Value(valID).Type().Identical(h.pkg.Type(slotTID)) {
-		storeVal = b.AddOp(goir.OpConvert, slotTID, ssa.NoValue, 0, 0, slotTID, valID).ID()
+	valT := fb.Value(valID).Type()
+	if !valT.Identical(h.pkg.Type(slotTID)) {
+		if cast == slotCastAddrPtr {
+			rawPtr := b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotPtr).ID()
+			dstPtrTID := h.ptrTo(valT.ID())
+			slotPtr = b.AddOp(goir.OpConvert, dstPtrTID, ssa.NoValue, 0, 0, dstPtrTID, rawPtr).ID()
+		} else {
+			storeVal = b.AddOp(goir.OpConvert, slotTID, ssa.NoValue, 0, 0, slotTID, valID).ID()
+		}
 	}
-	_, nextMem := b.AddMemOp(goir.OpStore, curMem, 0, 0, 0, nil, slotPtr.ID(), storeVal)
+	_, nextMem := b.AddMemOp(goir.OpStore, curMem, 0, 0, 0, nil, slotPtr, storeVal)
 	return nextMem.ID()
 }
 
@@ -285,10 +306,18 @@ func emitLoadSlot(
 	slotIdx int,
 	slotTID goir.TypeID,
 	wantTID goir.TypeID,
+	cast slotCastMode,
 ) (ssa.ValueID, ssa.ValueID) {
 	b := fb.Block(blk)
-	slotPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(slotTID), ssa.NoValue, int64(4+slotIdx), 0, 0, framePtr)
-	res, nextMem := b.AddMemOp(goir.OpLoad, curMem, 0, 0, 0, []goir.TypeID{slotTID}, slotPtr.ID())
+	slotPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(slotTID), ssa.NoValue, int64(4+slotIdx), 0, 0, framePtr).ID()
+	if !h.pkg.Type(slotTID).Identical(h.pkg.Type(wantTID)) && cast == slotCastAddrPtr {
+		rawPtr := b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slotPtr).ID()
+		wantPtrTID := h.ptrTo(wantTID)
+		slotPtr = b.AddOp(goir.OpConvert, wantPtrTID, ssa.NoValue, 0, 0, wantPtrTID, rawPtr).ID()
+		res, nextMem := b.AddMemOp(goir.OpLoad, curMem, 0, 0, 0, []goir.TypeID{wantTID}, slotPtr)
+		return res[0].ID(), nextMem.ID()
+	}
+	res, nextMem := b.AddMemOp(goir.OpLoad, curMem, 0, 0, 0, []goir.TypeID{slotTID}, slotPtr)
 	val := res[0].ID()
 	if !h.pkg.Type(slotTID).Identical(h.pkg.Type(wantTID)) {
 		val = b.AddOp(goir.OpConvert, wantTID, ssa.NoValue, 0, 0, wantTID, val).ID()
@@ -322,7 +351,7 @@ func emitSpillAndZeroDead(
 		if err != nil {
 			return ssa.NoValue, err
 		}
-		m = emitStoreSlot(h, fb, blk, m, framePtr, slotIdx, slotTIDs[slotIdx], v)
+		m = emitStoreSlot(h, fb, blk, m, framePtr, slotIdx, slotTIDs[slotIdx], v, plan.slotCast[slotIdx])
 	}
 	for _, deadIdx := range site.DeadPtrSlot {
 		if skipZero != nil && skipZero(deadIdx) {

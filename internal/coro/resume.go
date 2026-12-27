@@ -88,6 +88,9 @@ type resumeEmitter struct {
 	retMergeInVals  [][]ssa.ValueID
 	retMergeLoc     goir.SrcLoc
 	retMergeInlSite int32
+
+	nodeReachesSafepoint []bool
+	sharedResusp         *sharedResuspCollector
 }
 
 func (e *resumeEmitter) getGlobalRemat(origID ssa.ValueID) (ssa.ValueID, bool, error) {
@@ -264,7 +267,7 @@ func buildResumeFunc(
 		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
 			stTID := fn.Value(plan.deferStateVal).TypeID()
 			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
-			stVal, mLoadSt := emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID)
+			stVal, mLoadSt := emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
 			_, mPush := fb.Block(b0).AddMemOp(goir.OpDeferPush, mLoadSt, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
 			mCur = mPush.ID()
 		}
@@ -467,6 +470,9 @@ func buildResumeFunc(
 		fb.SetBlock(bDoneCommon, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, swCases...))
 	}
 
+	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
+	sharedResusp := newSharedResuspCollector(fb, plan, g, ssaPlan)
+
 	em := &resumeEmitter{
 		work:                 work,
 		fn:                   fn,
@@ -493,6 +499,8 @@ func buildResumeFunc(
 		siteRetSlotType:      siteRetSlotType,
 		siteRetSlotAllocType: siteRetSlotAllocType,
 		retMergeBlk:          ssa.NoBlock,
+		nodeReachesSafepoint: nodeReachesSafepoint,
+		sharedResusp:         sharedResusp,
 	}
 	em.absGoIR[ssaPlan.memOut[g.dispatchID]] = mDispatch
 	em.nodeVisited[g.dispatchID] = true
@@ -518,6 +526,7 @@ func buildResumeFunc(
 		}
 	}
 	em.finalizeResumeReturn()
+	em.sharedResusp.finalize(em)
 
 	work.AddFunc(fb)
 	return nil

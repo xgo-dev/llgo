@@ -243,6 +243,95 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 	// 4. Synthesize package-private fn$deferUnwind(st *F$deferState).
 	symUnwind := buildDeferUnwindFunc(work, fn, h, dl, unwindSym)
 
+	// 4.5. Identify mergeable tail OpDeferRun + BlockRet blocks sharing the
+	//      exact same reachable defer subset (e.g. multiple early returns after
+	//      `mu.Lock(); defer mu.Unlock()`) so all matching returns share ONE
+	//      inline defer drain (and ONE suspend site) instead of duplicating K!
+	type deferRetGroup struct {
+		key      string
+		canReach []bool
+		bMerge   ssa.BlockID
+		inMem    []ssa.ValueID
+		inVals   [][]ssa.ValueID
+		loc      goir.SrcLoc
+		inlSite  int32
+	}
+	sig := fn.Sig()
+	nRes := sig.NumResults()
+	canMergeDeferRet := true
+	for ri := range nRes {
+		if isLargeAggregateSlot(sig.Result(ri)) {
+			canMergeDeferRet = false
+			break
+		}
+	}
+	blockDeferRetKey := make(map[ssa.BlockID]string)
+	blockDeferRetPos := make(map[ssa.BlockID]int)
+	keyCount := make(map[string]int)
+	keyReach := make(map[string][]bool)
+	keyLoc := make(map[string]goir.SrcLoc)
+	keyInl := make(map[string]int32)
+	if canMergeDeferRet {
+		for _, bid := range rpo {
+			ob := fn.Block(bid)
+			if ob.Kind() != goir.BlockRet {
+				continue
+			}
+			runPos := -1
+			for pos := ob.NumValues() - 1; pos >= 0; pos-- {
+				v := fn.Value(ob.ValueID(pos))
+				if v.Op() == goir.OpDeferRun {
+					runPos = pos
+					break
+				}
+				if v.Op() == goir.OpSelectN {
+					continue
+				}
+				break
+			}
+			if runPos < 0 {
+				continue
+			}
+			runVID := ob.ValueID(runPos)
+			allSelectOfRun := true
+			for pos := runPos + 1; pos < ob.NumValues(); pos++ {
+				pv := fn.Value(ob.ValueID(pos))
+				if pv.Op() != goir.OpSelectN || pv.ArgID(0) != runVID {
+					allSelectOfRun = false
+					break
+				}
+			}
+			if !allSelectOfRun {
+				continue
+			}
+			buf := make([]byte, len(dl.pushes))
+			reach := make([]bool, len(dl.pushes))
+			anyReach := false
+			for i, d := range dl.pushes {
+				if deferCanReach(d, bid, runPos) {
+					buf[i] = '1'
+					reach[i] = true
+					anyReach = true
+				} else {
+					buf[i] = '0'
+				}
+			}
+			if !anyReach {
+				continue
+			}
+			k := string(buf)
+			blockDeferRetKey[bid] = k
+			blockDeferRetPos[bid] = runPos
+			keyCount[k]++
+			if _, ok := keyReach[k]; !ok {
+				keyReach[k] = reach
+				rv := fn.Value(runVID)
+				keyLoc[k] = rv.Loc()
+				keyInl[k] = rv.InlSite()
+			}
+		}
+	}
+
 	// 5. Rebuild fn in RPO order with OpDeferPush/OpDeferRun lowered against st
 	//    and OpDeferPush @fn$deferUnwind(st) installed in b0.
 	fb := fn.CloneInto(work)
@@ -255,6 +344,26 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 	}
 	for _, bid := range rpo {
 		segEntry[bid] = fb.AddBlock()
+	}
+
+	var mergeGroupOrder []string
+	mergeGroups := make(map[string]*deferRetGroup)
+	for _, bid := range rpo {
+		k, ok := blockDeferRetKey[bid]
+		if !ok || keyCount[k] < 2 {
+			continue
+		}
+		if _, exists := mergeGroups[k]; !exists {
+			mergeGroupOrder = append(mergeGroupOrder, k)
+			mergeGroups[k] = &deferRetGroup{
+				key:      k,
+				canReach: keyReach[k],
+				bMerge:   fb.AddBlock(),
+				inVals:   make([][]ssa.ValueID, nRes),
+				loc:      keyLoc[k],
+				inlSite:  keyInl[k],
+			}
+		}
 	}
 
 	valMap := make([]ssa.ValueID, fn.NumValues())
@@ -380,6 +489,14 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 			}
 
 			if v.Op() == goir.OpDeferRun {
+				if mk, ok := blockDeferRetKey[origB]; ok && pos == blockDeferRetPos[origB] && mergeGroups[mk] != nil {
+					if v.IsMemory() {
+						valMap[vid] = curMem
+					} else if !v.Type().IsTuple() {
+						valMap[vid] = emitTypedZero(work, fb, curBlk, v.TypeID())
+					}
+					continue
+				}
 				curBlk, curMem = emitDeferDrainFromState(work, fb, h, dl, curBlk, curMem, stVal, v.Loc(), v.InlSite(), func(d deferPushDesc) bool {
 					return deferCanReach(d, origB, pos)
 				})
@@ -406,6 +523,22 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 
 		visited[origB] = true
 		exitMem[origB] = curMem
+
+		if mk, ok := blockDeferRetKey[origB]; ok {
+			if grp := mergeGroups[mk]; grp != nil {
+				grp.inMem = append(grp.inMem, curMem)
+				for ri := range nRes {
+					old := ob.Control(ri)
+					if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
+						return goir.Func{}, false, fmt.Errorf("coro: %s missing SSA binding for merged defer return %s", fn.Sym(), old)
+					}
+					grp.inVals[ri] = append(grp.inVals[ri], valMap[old])
+				}
+				fb.SetBlock(curBlk, goir.Plain(grp.bMerge))
+				fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
+				continue
+			}
+		}
 
 		spec, err := translateTerminator(ob, segEntry, func(old ssa.ValueID) (ssa.ValueID, error) {
 			if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
@@ -447,6 +580,24 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 		}
 		fb.SetBlock(curBlk, spec)
 		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
+	}
+
+	for _, k := range mergeGroupOrder {
+		grp := mergeGroups[k]
+		if len(grp.inMem) == 0 {
+			fb.SetBlock(grp.bMerge, goir.Unreachable())
+			continue
+		}
+		mMerge := phiOrSingle(fb, grp.bMerge, h.memTID, grp.inMem)
+		rets := make([]ssa.ValueID, nRes)
+		for ri := range nRes {
+			rets[ri] = phiOrSingle(fb, grp.bMerge, sig.ResultID(ri), grp.inVals[ri])
+		}
+		endBlk, _ := emitDeferDrainFromState(work, fb, h, dl, grp.bMerge, mMerge, stVal, grp.loc, grp.inlSite, func(d deferPushDesc) bool {
+			return d.idx < len(grp.canReach) && grp.canReach[d.idx]
+		})
+		fb.SetBlock(endBlk, goir.Ret(rets...))
+		fb.SetBlockLoc(endBlk, grp.loc, grp.inlSite)
 	}
 
 	remap := func(id ssa.ValueID) ssa.ValueID {

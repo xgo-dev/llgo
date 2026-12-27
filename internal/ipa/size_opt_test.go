@@ -376,7 +376,13 @@ func TestLiveDefinedFuncsValueMaySuspendAndDerivedOverlay(t *testing.T) {
 	_ = indCall
 	cZero := b0.AddConstInt(vIntT, 0)
 	_, m5 := b0.AddMemOp(goir.OpChanSend, m4.ID(), 0, 0, 0, nil, fb.Param(2), cZero.ID())
-	pc := b0.AddOp(goir.OpPreemptCheck, vpkg.MemType(), m5.ID(), 0, 0, 0)
+	_, m5nb := b0.AddMemOp(goir.OpChanSend, m5.ID(), 0, 0, 0, nil, fb.Param(2), cZero.ID())
+	m5nb.AddFlags(goir.FlagNonBlock)
+	selBlk, m5s := b0.AddMemOp(goir.OpChanSelect, m5nb.ID(), 0, 0, 0, []goir.TypeID{vIntT}, fb.Param(2))
+	_ = selBlk
+	selNB, m5snb := b0.AddMemOp(goir.OpChanSelect, m5s.ID(), 0, 0, 0, []goir.TypeID{vIntT}, fb.Param(2))
+	selNB[0].Arg(0).AddFlags(goir.FlagNonBlock)
+	pc := b0.AddOp(goir.OpPreemptCheck, vpkg.MemType(), m5snb.ID(), 0, 0, 0)
 	dr := b0.AddOp(goir.OpDeferRun, vpkg.MemType(), pc.ID(), 0, 0, 0)
 	b0.Set(goir.Ret())
 	vpkg.AddFunc(fb)
@@ -386,6 +392,7 @@ func TestLiveDefinedFuncsValueMaySuspendAndDerivedOverlay(t *testing.T) {
 
 	fn := vpkg.Func("example.com/vsusp.Check")
 	blk := fn.BlockAt(0)
+	var seenNBChan, seenBlkSelect, seenNBSelect bool
 	for vi := range blk.NumValues() {
 		v := blk.Value(vi)
 		switch v.Op() {
@@ -406,8 +413,25 @@ func TestLiveDefinedFuncsValueMaySuspendAndDerivedOverlay(t *testing.T) {
 				t.Fatal("nil facts OpCallIndirect must conservatively suspend")
 			}
 		case goir.OpChanSend:
-			if !ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
-				t.Fatal("OpChanSend must suspend")
+			if v.HasFlag(goir.FlagNonBlock) {
+				seenNBChan = true
+				if ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
+					t.Fatal("non-blocking OpChanSend must not suspend")
+				}
+			} else if !ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
+				t.Fatal("blocking OpChanSend must suspend")
+			}
+		case goir.OpChanSelect:
+			if v.HasFlag(goir.FlagNonBlock) {
+				seenNBSelect = true
+				if ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
+					t.Fatal("non-blocking OpChanSelect must not suspend")
+				}
+			} else {
+				seenBlkSelect = true
+				if !ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
+					t.Fatal("blocking OpChanSelect must suspend")
+				}
 			}
 		case goir.OpPreemptCheck:
 			if !ValueMaySuspend(vpkg, fn, v, pf, nil, false) {
@@ -418,6 +442,9 @@ func TestLiveDefinedFuncsValueMaySuspendAndDerivedOverlay(t *testing.T) {
 				t.Fatal("OpDeferRun must reflect anyDeferMaySuspend")
 			}
 		}
+	}
+	if !seenNBChan || !seenBlkSelect || !seenNBSelect {
+		t.Fatalf("missing non-blocking channel/select assertions: nbChan=%v blkSel=%v nbSel=%v", seenNBChan, seenBlkSelect, seenNBSelect)
 	}
 	_ = dr
 

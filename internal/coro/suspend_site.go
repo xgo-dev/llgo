@@ -56,18 +56,21 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	}
 
 	// 4. Reload ONLY demanded values live across this suspend site from frame,
-	//    and immediately clear non-result pointer-bearing spill slots so dead
-	//    heap objects are never pinned in an active coroutine frame across
-	//    post-resume calls. Tracked named-result slots stay intact so
-	//    emitResumeRecoverReturn can read them after panic+recover.
+	//    and immediately clear non-result pointer-bearing spill slots when a GC
+	//    safepoint is reachable before returning CoroDone so dead heap objects
+	//    are never pinned in an active coroutine frame across post-resume calls.
+	//    When no safepoint/call/panic/resuspend is reachable before CoroDone,
+	//    the parent immediately unlinks and frees this frame upon return, so
+	//    clearing pointer slots here is provably dead.
+	needClearPtrs := e.nodeReachesSafepoint[nid]
 	for _, origV := range site.LiveAcross {
 		slotIdx := e.plan.valToSlot[origV]
 		if e.ssa.isValDemanded(nid, origV) {
-			loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID())
+			loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID(), e.plan.slotCast[slotIdx])
 			m = mLoad
 			e.bindLocal(nid, origV, loaded)
 		}
-		if slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) &&
+		if needClearPtrs && slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) &&
 			e.plan.layout.Slots[slotIdx].hasPtr && !e.plan.isPreservedPtrSlot(slotIdx) {
 			m = emitZeroSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx])
 		}
@@ -259,6 +262,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 //  5. Zeroes all site.DeadPtrSlot pointer slots.
 //  6. Emits OpCoroSuspend and returns CoroSuspended (1) without writing *retOut or freeing frame.
 func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChildVal ssa.ValueID, si, nid int, segTuples map[ssa.ValueID]ssa.ValueID) error {
+	if e.sharedResusp != nil {
+		return e.sharedResusp.addEdge(e, bResusp, curMem, newChildVal, si, nid, segTuples)
+	}
 	b := e.fb.Block(bResusp)
 	site := &e.plan.layout.Sites[si]
 	h := e.h
@@ -426,15 +432,25 @@ type funcSuspendScan struct {
 	sitesByBlock      map[ssa.BlockID][]int
 }
 
-// scanFuncSuspendInfo merges defer-push collection, suspend-site discovery,
-// unconditional-remat classification, and native-stack OpAlloc detection into
-// one RPO pass over reachable instructions (ignoring suspend sites inside
-// statically-dead constant branches such as `if boring.Enabled`).
 func scanFuncSuspendInfo(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	facts *ipa.ProgramFacts,
+) funcSuspendScan {
+	return scanFuncSuspendInfoWithLocal(pkg, fn, rpo, facts, nil)
+}
+
+// scanFuncSuspendInfoWithLocal merges defer-push collection, suspend-site
+// discovery, unconditional-remat classification, and native-stack OpAlloc
+// detection into one RPO pass over reachable instructions (ignoring suspend
+// sites inside statically-dead constant branches such as `if boring.Enabled`).
+func scanFuncSuspendInfoWithLocal(
+	pkg *goir.Package,
+	fn goir.Func,
+	rpo []ssa.BlockID,
+	facts *ipa.ProgramFacts,
+	localMaySusp map[string]bool,
 ) funcSuspendScan {
 	pkgPath := ""
 	if pkg != nil {
@@ -484,7 +500,7 @@ func scanFuncSuspendInfo(
 				sym := v.SymName()
 				maySusp := true
 				if sym != "" {
-					maySusp = lookupFuncMaySuspend(pkg, facts, sym)
+					maySusp = lookupLocalOrFactMaySuspend(pkg, facts, localMaySusp, sym)
 				}
 				if maySusp {
 					hasSuspDefer = true
@@ -522,7 +538,7 @@ func scanFuncSuspendInfo(
 				hasDeferRun = true
 				cands = append(cands, siteCand{block: bid, pos: pos, vid: vid, isDeferRun: true})
 			default:
-				if blkLive && isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts) {
+				if blkLive && isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts, localMaySusp) {
 					cands = append(cands, siteCand{block: bid, pos: pos, vid: vid})
 				}
 			}
@@ -599,9 +615,9 @@ func scanFuncSuspendInfo(
 	}
 }
 
-func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
+func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts, localMaySusp map[string]bool) bool {
 	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
-		return lookupFuncMaySuspend(pkg, facts, sym)
+		return lookupLocalOrFactMaySuspend(pkg, facts, localMaySusp, sym)
 	}, false)
 }
 
