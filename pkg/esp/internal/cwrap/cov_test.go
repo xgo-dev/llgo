@@ -141,6 +141,7 @@ func TestCCoverage(t *testing.T) {
 		targets []string
 	}{
 		{"arena_test", 90, []string{"arena.c"}},
+		{"osal_pure_test", 90, []string{"osal_pure.c"}},
 	}
 	for _, h := range harnesses {
 		if _, err := os.Stat(filepath.Join("src", h.name+".c")); err != nil {
