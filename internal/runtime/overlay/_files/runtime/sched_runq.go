@@ -517,3 +517,67 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 	*seenG = nil
 	return nil
 }
+
+//go:nosplit
+func rtFindRunnableFast(mp *mState) *g {
+	pp := (*pState)(mp.p)
+	if pp != nil {
+		if rtMultiM != 0 {
+			pp.schedTick++
+			if (pp.schedTick % 61) == 0 {
+				if gp := globRunqPop(pp, 1); gp != nil {
+					return gp
+				}
+			}
+		}
+		if gp := pRunqGet(pp); gp != nil {
+			return gp
+		}
+	}
+	return globRunqPop(pp, rtLocalQSize/2)
+}
+
+//go:nosplit
+func rtFindRunnableLocal(mp *mState) *g {
+	if gp := rtFindRunnableFast(mp); gp != nil {
+		return gp
+	}
+	if rtMultiM != 0 {
+		return rtStealWork(mp, false)
+	}
+	return nil
+}
+
+//go:nosplit
+func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
+	pp := (*pState)(mp.p)
+	if pp == nil {
+		return nil
+	}
+	if (pp.schedTick & 63) == 63 {
+		if rtTimerCount() > 0 {
+			rtTimersPoll(osNanotime())
+		}
+		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			netpollPoll(0)
+		}
+	}
+	if gp := rtFindRunnableFast(mp); gp != nil {
+		return gp
+	}
+	if pollSys {
+		if rtTimerCount() > 0 {
+			rtTimersPoll(osNanotime())
+		}
+		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			netpollPoll(0)
+		}
+		if gp := pRunqGet(pp); gp != nil {
+			return gp
+		}
+	}
+	if gp := rtStealWork(mp, stealRunNext); gp != nil {
+		return gp
+	}
+	return globRunqPop(pp, rtLocalQSize/2)
+}

@@ -389,7 +389,7 @@ func rtPreemptSysmonTick(now int64) bool {
 		} else {
 			hasIdleTimerPoller := rtIdleWorkerCount() > 0 ||
 				rtAtomicLoadSeq32(&rtNetpollOwner) != 0 ||
-				(rtAtomicLoadSeq32(&rtMainParked) != 0 && rtAtomicLoadRelaxed32(&rtMainWaiting) == 0)
+				rtAtomicLoadSeq32(&rtMainParked) != 0
 			timerNeedsPreempt = !hasIdleTimerPoller
 		}
 	}

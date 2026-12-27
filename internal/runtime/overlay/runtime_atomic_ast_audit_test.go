@@ -86,7 +86,7 @@ var auditedGlobals = []string{
 	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters", "gcForkState", "gcForkWaiters",
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
-	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",
+	"rtMainParked", "rtSpinningMs", "rtWatchdogArmed",
 	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtTimerWaiters", "rtExtPollWaiters",
 	"rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
 }

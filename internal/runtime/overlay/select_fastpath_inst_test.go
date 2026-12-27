@@ -122,7 +122,7 @@ func auditSelectGoAsm(fn *asmFunc) (unreadyDefInsts int, errs []string) {
 			"runtime.selectTryHintedCase",
 			"runtime.selectgoSmall", "runtime.selectgoLarge",
 			"runtime.selectSynctestCheckAll", "runtime.rtCanSuspend",
-			"runtime.rtScheduleStepWait", "runtime.coroAllocFrame",
+			"runtime.rtScheduleStep", "runtime.rtWorkerLoop", "runtime.coroAllocFrame",
 			"runtime.selectSeedRand",
 		) {
 			return false
