@@ -335,7 +335,12 @@ for jname in ("linux", "macos", "windows"):
         f"{jname} job must discover packages via go list ./... excluding only dev/"
     )
     assert "case \"$line\" in" not in jrun, f"{jname} job must not hardcode a package exclusion case loop"
-print("PASS [package discovery]: linux, macos, and windows run clean go list ./... without hardcoded exclusion loops")
+win_run = "\n".join(str(s.get("run", "")) for s in jobs["windows"]["steps"])
+win_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["windows-gate"]["steps"])
+assert "--stage fast" in win_run and "--stage curated" in win_gate_run, (
+    "windows and windows-gate must together cover --stage fast and --stage curated"
+)
+print("PASS [package discovery & windows split]: clean go list ./... and balanced windows fast+curated stages verified")
 
 # 11. Validate compat.yml workflow invariants and sharded compat runners.
 compat_path = os.path.join(root, ".github/workflows/compat.yml")
