@@ -145,3 +145,223 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 		t.Fatal("decoded SliceHash mismatch")
 	}
 }
+
+func TestLoopPreemptPrecisionOSFinalizerAndAllMT(t *testing.T) {
+	salt := sha256.Sum256([]byte("preempt-precision-salt"))
+
+	build := func(boxWaitGroup, userFinalizer bool) []*goir.RawSummary {
+		var mainBoxed []string
+		mainCalls := []string{"os.newFile", "reflect.ValueOf", "sync.touch", "(*unique.canonMap[net/netip.addrDetail]).LoadOrStore"}
+		if boxWaitGroup {
+			mainBoxed = append(mainBoxed, `*N("sync.WaitGroup")`)
+		} else {
+			mainBoxed = append(mainBoxed, `N("main.Item")`)
+		}
+		if userFinalizer {
+			mainCalls = append(mainCalls, "main.registerCleanup")
+		}
+		osSum := &goir.RawSummary{
+			PkgPath: "os",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:         "os.newFile",
+					DirectCalls: []string{"runtime.SetFinalizer"},
+					ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+				},
+				{
+					Sym:         "(*os.file).close",
+					DirectCalls: []string{"runtime.SetFinalizer"},
+					ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+				},
+			},
+		}
+		uniqueSum := &goir.RawSummary{
+			PkgPath: "unique",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:         "(*unique.canonMap[net/netip.addrDetail]).LoadOrStore",
+					DirectCalls: []string{"runtime.gcAddCleanup"},
+					ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+				},
+			},
+		}
+		syncSum := &goir.RawSummary{
+			PkgPath: "sync",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "sync.touch"},
+				{
+					// Reproduces Go 1.27 sync.WaitGroup.Add -> abi.Escape[*sync.WaitGroup]
+					// circular self-boxing under allMTActivated!
+					Sym:         "(*sync.WaitGroup).Add",
+					DirectCalls: []string{"internal/abi.Escape[*sync.WaitGroup]"},
+				},
+				{
+					Sym:        "internal/abi.Escape[*sync.WaitGroup]",
+					BoxedTypes: []string{`*N("sync.WaitGroup")`},
+				},
+				{
+					Sym:         "(*sync.WaitGroup).Go",
+					DirectCalls: []string{"(*sync.WaitGroup).Add", "runtime.newproc"},
+					ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+				},
+			},
+		}
+		reflectSum := &goir.RawSummary{
+			PkgPath: "reflect",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:       "reflect.ValueOf",
+					ReachUses: goir.ReachUses{UsesReflect: true},
+				},
+			},
+		}
+		rtSum := &goir.RawSummary{
+			PkgPath: "runtime",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "runtime.SetFinalizer"},
+				{Sym: "runtime.gcAddCleanup"},
+				{Sym: "runtime.newproc"},
+			},
+		}
+		mainSum := &goir.RawSummary{
+			PkgPath: "main",
+			Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"os", "unique", "sync", "reflect", "runtime"}},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:         "main.main",
+					IsRoot:      true,
+					DirectCalls: append(mainCalls, "main.hotLoop"),
+					BoxedTypes:  mainBoxed,
+				},
+				{
+					Sym:     "main.hotLoop",
+					HasLoop: true,
+				},
+				{
+					Sym:         "main.registerCleanup",
+					DirectCalls: []string{"runtime.SetFinalizer"},
+					ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+				},
+			},
+		}
+		return []*goir.RawSummary{mainSum, osSum, uniqueSum, syncSum, reflectSum, rtSum}
+	}
+
+	// 1. Single-goroutine program importing os + reflect + sync (unboxed WaitGroup):
+	//    (*sync.WaitGroup).Go stays Reachable for RTTI tables, yet LoopPreemptActive == false!
+	pfSingle := ipa.Analyze(build(false, false), ipa.PlanOptions{
+		EntryID:           "main",
+		EnableLoopPreempt: true,
+		BuildConfigSalt:   salt,
+	})
+	if pfSingle.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == false for os.newFile + unboxed (*sync.WaitGroup).Go")
+	}
+	if !pfSingle.Func("(*sync.WaitGroup).Go").Reachable() {
+		t.Fatal("(*sync.WaitGroup).Go must stay Reachable for RTTI method table linking under allMTActivated")
+	}
+	if pfSingle.Func("main.hotLoop").MaySuspend() {
+		t.Fatal("main.hotLoop must stay MaySuspend == false when LoopPreemptActive == false")
+	}
+
+	// 2. Boxing *sync.WaitGroup under reflect makes (*sync.WaitGroup).Go reflect-callable -> active!
+	pfBoxed := ipa.Analyze(build(true, false), ipa.PlanOptions{
+		EntryID:           "main",
+		EnableLoopPreempt: true,
+		BuildConfigSalt:   salt,
+	})
+	if !pfBoxed.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == true when *sync.WaitGroup is boxed under reflect")
+	}
+	if !pfBoxed.Func("main.hotLoop").MaySuspend() {
+		t.Fatal("main.hotLoop must flip to MaySuspend == true when *sync.WaitGroup is reflect-callable")
+	}
+
+	// 3. User runtime.SetFinalizer activates LoopPreemptActive == true!
+	pfFinal := ipa.Analyze(build(false, true), ipa.PlanOptions{
+		EntryID:           "main",
+		EnableLoopPreempt: true,
+		BuildConfigSalt:   salt,
+	})
+	if !pfFinal.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == true when user code calls runtime.SetFinalizer")
+	}
+}
+
+func TestPureStdIntrinsicsNeverSuspend(t *testing.T) {
+	salt := sha256.Sum256([]byte("pure-std-intrinsics-salt"))
+	mathSum := &goir.RawSummary{
+		PkgPath: "math",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{
+			{Sym: "math.Sqrt", DirectCalls: []string{"math.sqrt"}},
+			{Sym: "math.sqrt", HasLoop: true},
+			{Sym: "math.Abs"},
+			{Sym: "math.Floor", DirectCalls: []string{"math.archFloor"}},
+			{Sym: "math.archFloor", IsDecl: true, LocalMayPanic: true},
+		},
+	}
+	simdSum := &goir.RawSummary{
+		PkgPath: "simd/archsimd",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{
+			{Sym: "(simd/archsimd.Int32x4).Add", IsDecl: true, LocalMayPanic: true},
+		},
+	}
+	mainSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"math", "simd/archsimd"}},
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:         "main.main",
+				IsRoot:      true,
+				DirectCalls: []string{"main.advanceBodies", "main.numericOps", "main.vecAdd"},
+				ReachUses:   goir.ReachUses{RuntimeInit: goir.UsesGoSpawn | goir.UsesConcurrency},
+			},
+			{
+				Sym:            "main.advanceBodies",
+				HasLoop:        true,
+				LoopsNoSuspend: true,
+				DirectCalls:    []string{"math.Sqrt", "math.Abs"},
+			},
+			{
+				Sym:         "main.numericOps",
+				DirectCalls: []string{"math.Sqrt", "math.Abs", "math.Floor", "math/bits.TrailingZeros64"},
+			},
+			{
+				Sym:         "main.vecAdd",
+				DirectCalls: []string{"(simd/archsimd.Int32x4).Add"},
+			},
+		},
+	}
+
+	pf := ipa.Analyze([]*goir.RawSummary{mainSum, mathSum, simdSum}, ipa.PlanOptions{
+		EntryID:           "main",
+		EnableLoopPreempt: true,
+		BuildConfigSalt:   salt,
+	})
+	if !pf.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == true")
+	}
+	for _, sym := range []string{"math.Sqrt", "math.Abs", "math.Floor", "(simd/archsimd.Int32x4).Add"} {
+		ff := pf.Func(sym)
+		if ff.MaySuspend() || ff.MaySafepoint() || ff.MayPanic() || !ff.IsPureLeaf() {
+			t.Fatalf("%s must be pure leaf non-suspending intrinsic: susp=%v sp=%v panic=%v pure=%v",
+				sym, ff.MaySuspend(), ff.MaySafepoint(), ff.MayPanic(), ff.IsPureLeaf())
+		}
+	}
+	if pf.Func("main.advanceBodies").MaySuspend() {
+		t.Fatal("main.advanceBodies (bounded loop + math.Sqrt/Abs) must stay MaySuspend == false")
+	}
+	if pf.Func("main.numericOps").MaySuspend() || pf.Func("main.numericOps").MaySafepoint() {
+		t.Fatal("main.numericOps calling math.Sqrt/Abs/Floor/bits must be non-suspending, non-safepoint")
+	}
+	if pf.Func("main.vecAdd").MaySuspend() || pf.Func("main.vecAdd").MaySafepoint() {
+		t.Fatal("main.vecAdd calling archsimd.Int32x4.Add must be non-suspending, non-safepoint")
+	}
+}

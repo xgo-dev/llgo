@@ -389,9 +389,11 @@ func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
 
 // FuncSigMaySuspendForPkg reports whether a typed Go OpCallIndirect with
 // canonical signature sigKey inside pkgPath may suspend. Shared stdlib packages,
-// open-world hosts, and unknown signatures conservatively return true.
+// open-world hosts, package runtime (which type-puns raw unsafe.Pointer code
+// pointers to synthetic ABI signatures in reflectcall/finalizer trampolines),
+// and unknown signatures conservatively return true.
 func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
-	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
 	return !p.funcSigNoSuspend[sigKey]
@@ -399,9 +401,10 @@ func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
 
 // FuncSigMayPanicForPkg reports whether a typed Go OpCallIndirect with
 // canonical signature sigKey inside pkgPath may panic / unwind. Shared stdlib
-// packages, open-world hosts, and unknown signatures conservatively return true.
+// packages, open-world hosts, package runtime, and unknown signatures
+// conservatively return true.
 func (p *ProgramFacts) FuncSigMayPanicForPkg(pkgPath, sigKey string) bool {
-	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
 	return !p.funcSigNoPanic[sigKey]

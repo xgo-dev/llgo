@@ -260,6 +260,9 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		if len(dynTrampolines) > 0 {
 			irText = widenDynamicTrampolines(irText, dynTrampolines, cfg.Target.GOARCH)
 		}
+		if cfg.Target.GOARCH == "arm64" {
+			irText = preserveARM64SHA256StateCopies(irText)
+		}
 		irText = weakenCrossPackageDefs(irText, cfg.PkgPath)
 		irText = ensureExternalCallDecls(irText)
 

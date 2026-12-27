@@ -21,7 +21,7 @@ func ValueMaySuspend(
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
-		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" || sym == "internal/abi.NoEscape" {
+		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" || isPureStdIntrinsic(sym) || isArchSIMDIntrinsic(sym) {
 			return false
 		}
 		if funcMaySuspend != nil {
@@ -37,10 +37,24 @@ func ValueMaySuspend(
 		}
 		return facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MaySuspend()
 	case goir.OpCallIndirect:
-		if facts == nil || v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
+		if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
 			return true
 		}
-		return facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))
+		sigKey := goir.CanonicalFuncSigKey(v.Arg(0).Type())
+		fnSym := ""
+		if fn.Valid() {
+			fnSym = fn.Sym()
+		}
+		if isNonSuspendingRuntimeSig(fnSym, pkgPath, sigKey) {
+			return false
+		}
+		if facts == nil {
+			return true
+		}
+		if pkgPath == "runtime" && fnSym != "" && !facts.Func(fnSym).MaySuspend() {
+			return false
+		}
+		return facts.FuncSigMaySuspendForPkg(pkgPath, sigKey)
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 		return !v.HasFlag(goir.FlagNonBlock)
 	case goir.OpPreemptCheck:

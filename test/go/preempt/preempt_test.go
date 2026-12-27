@@ -63,6 +63,34 @@ func stripHighUnsigned(start, end uint64) uint64 {
 }
 
 //go:noinline
+func stripStrideSum(n, step int64) int64 {
+	var s int64
+	for i := int64(0); i < n; i += step {
+		s += i
+	}
+	return s
+}
+
+//go:noinline
+func stripSieveCount(limit int) int {
+	comp := make([]bool, limit+1)
+	for i := 2; i*i <= limit; i++ {
+		if !comp[i] {
+			for j := i * i; j <= limit; j += i {
+				comp[j] = true
+			}
+		}
+	}
+	cnt := 0
+	for i := 2; i <= limit; i++ {
+		if !comp[i] {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+//go:noinline
 func burnCounted(n int64) int64 {
 	var x int64 = 1
 	for i := int64(0); i < n; i++ {
@@ -131,7 +159,7 @@ func runDeferUnwindLoopPreempt(t *testing.T) {
 
 func runStripMineBoundaries(t *testing.T) {
 	t.Helper()
-	for _, n := range []int64{0, 1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 10000} {
+	for _, n := range []int64{0, 1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 10000, 65535, 65536, 65537, 131071, 131072, 131073} {
 		wantLT := n * (n - 1) / 2
 		if got := stripSumLT(n); got != wantLT {
 			t.Fatalf("stripSumLT(%d) = %d, want %d", n, got, wantLT)
@@ -140,6 +168,16 @@ func runStripMineBoundaries(t *testing.T) {
 		if got := stripSumLE(n); got != wantLE {
 			t.Fatalf("stripSumLE(%d) = %d, want %d", n, got, wantLE)
 		}
+	}
+	for _, n := range []int64{0, 1, 2, 65535, 65536, 65537, 200000} {
+		k := (n + 1) / 2
+		wantS2 := k * (k - 1)
+		if got := stripStrideSum(n, 2); got != wantS2 {
+			t.Fatalf("stripStrideSum(%d, 2) = %d, want %d", n, got, wantS2)
+		}
+	}
+	if got := stripSieveCount(200000); got != 17984 {
+		t.Fatalf("stripSieveCount(200000) = %d, want 17984", got)
 	}
 	buf := make([]int64, 9000)
 	gotFill := stripFillAndSum(buf)

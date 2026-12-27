@@ -142,12 +142,16 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		}
 	}
 	a.finalizeSortedSlotTargets()
-	a.pf.loopPreemptActive = a.opts.EnableLoopPreempt && (a.pf.caps.RuntimeInitFlags&goir.UsesGoSpawn != 0 || a.pf.hasCCallback || a.opts.PluginHostOpenWorld)
+	a.analyzeTypeDomain()
+	var activeGoSpawn bool
+	a.pf.loopPreemptActive, activeGoSpawn = a.computeLoopPreemptActive()
+	if !activeGoSpawn && !a.anyMissingReach && !a.opts.PluginHostOpenWorld {
+		a.pf.caps.RuntimeInitFlags &^= goir.UsesGoSpawn
+	}
 	a.propagateCallFacts()
 	a.buildIfaceSlots()
 	a.buildFactoryMethods()
 	a.publishInlineCandidates()
-	a.analyzeTypeDomain()
 	a.finalizePackagesAndCaps()
 	return a.pf
 }
@@ -691,60 +695,4 @@ type closedFuncSigIndex struct {
 	nodeID  map[string]int
 	targets map[string][]int
 	unknown map[string]bool
-}
-
-// collectClosedFuncSigs indexes reachable typed OpCallIndirect signatures and
-// matching address-taken/closure FuncValSigs targets when closed-world indirect
-// signature partitioning is sound (closed world, complete Reach metadata, and
-// reflect.MakeFunc unreachable).
-func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int) closedFuncSigIndex {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach || a.funcReachable["reflect.MakeFunc"] {
-		return closedFuncSigIndex{}
-	}
-	sigSet := make(map[string]struct{})
-	for _, rec := range reachFuncs {
-		if a.effectiveSharedStd[rec.pkgPath] {
-			continue
-		}
-		for _, sk := range rec.fs.IndirectCallSigs {
-			if sk != "" {
-				sigSet[sk] = struct{}{}
-			}
-		}
-	}
-	idx := closedFuncSigIndex{enabled: true}
-	if len(sigSet) == 0 {
-		return idx
-	}
-	idx.sigs = make([]string, 0, len(sigSet))
-	for sk := range sigSet {
-		idx.sigs = append(idx.sigs, sk)
-	}
-	slices.Sort(idx.sigs)
-	idx.nodeID = make(map[string]int, len(idx.sigs))
-	idx.targets = make(map[string][]int, len(idx.sigs))
-	idx.unknown = make(map[string]bool)
-	for i, sk := range idx.sigs {
-		idx.nodeID[sk] = nodeBase + i
-	}
-	seenEdge := make(map[uint64]struct{})
-	for _, rec := range reachFuncs {
-		for _, fvt := range rec.fs.FuncValSigs {
-			sid, needed := idx.nodeID[fvt.SigKey]
-			if !needed {
-				continue
-			}
-			if tid, ok := funcID[fvt.TargetSym]; ok {
-				ek := (uint64(sid) << 32) | uint64(uint32(tid))
-				if _, dup := seenEdge[ek]; !dup {
-					seenEdge[ek] = struct{}{}
-					idx.targets[fvt.SigKey] = append(idx.targets[fvt.SigKey], tid)
-				}
-			} else {
-				idx.unknown[fvt.SigKey] = true
-			}
-		}
-	}
-	a.collectReachableGlobalFuncValSigs(&idx, funcID, seenEdge)
-	return idx
 }

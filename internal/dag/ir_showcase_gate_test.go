@@ -440,12 +440,7 @@ func main() {
 
 // irShowcaseGapManifest tracks confirmed IR quality gaps discovered on dev so
 // fixing any gap triggers unexpected-pass and locks it permanently green.
-var irShowcaseGapManifest = []irGapEntry{
-	{
-		id:     "showcase:math_pure_no_resume_coro",
-		reason: "IPA marks math.Sqrt as MaySuspend despite hardware llvm.sqrt.f64 lowering, causing a spurious $resume split and runtime.coroAllocFrame in ShowcaseMathBitsAtomicPure",
-	},
-}
+var irShowcaseGapManifest = []irGapEntry{}
 
 func TestIRShowcaseFullSnapshot(t *testing.T) {
 	be, err := llvm.New(llvm.Config{})
