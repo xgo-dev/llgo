@@ -1602,16 +1602,22 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
  */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
-/* AUDIT FINDING: the ROM's lmacTxFrame TX path seeds the TXOP grant
- * mask with esp_random(): mask = ~(all-ones << ac_width) & rand
- * (ROM 2f8346b0-2f8346d2). With a full random that zeroes the low
- * ac_width bits one draw in 2^w - the observed ~1/8 frame-death rate
- * matches ac_width 3 exactly. The hardware TRNG register is therefore
- * NOT safe to expose raw here; return all-ones so every frame's grant
- * mask is the full width. Non-security use only (the blob uses rand
- * for jitter, not keys). */
+/* Random source. Two blob consumers pull draws back to back and must see
+ * them change: the ESP-NOW vendor action frame builder
+ * (ieee80211_add_action_vendor_spec_esp) retries until the draw differs
+ * from the previous one - a constant source hangs there forever - and the
+ * ROM lmacTxFrame seeds its TXOP grant mask from the low bits
+ * (mask = ~(all-ones << w) & rand), so the sequence has to keep moving.
+ * xorshift32 mixed with the TRNG data register gives both. Non-security
+ * use only (jitter and frame nonces, not keys). */
 uint32_t llgo_osal_rand(void) {
-    return OSAL_REG32(0x20814000u) | 0xFFFFFFFFu;
+    static uint32_t s_state = 0x9e3779b9u;
+    uint32_t t = OSAL_REG32(0x20814000u);
+    s_state ^= t + 0x85ebca6bu + (s_state << 6) + (s_state >> 2);
+    s_state ^= s_state << 13;
+    s_state ^= s_state >> 17;
+    s_state ^= s_state << 5;
+    return s_state;
 }
 
 unsigned long llgo_osal_random(void) {
