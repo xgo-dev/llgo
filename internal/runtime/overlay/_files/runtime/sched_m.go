@@ -34,6 +34,7 @@ type pState struct {
 	coroCreated    uint64 // Owner-written created goroutine counter
 	poolPinned     uint32
 	_pad1          [108]byte
+	timers         pTimers // Isolated 128B cache line for per-P 4-ary timer heap
 }
 
 var (
@@ -101,6 +102,7 @@ func rtInitMainThread() {
 	if rtAtomicCas32(&rtMainInited, 0, 1) {
 		for i := int32(0); i < rtMaxP; i++ {
 			rtAllP[i].id = i
+			rtAllP[i].timers.id = i
 		}
 		rtAtomicStore64(&rtRunningPMask, 1)
 		rtAtomicStore64(&rtActivePMask, 1)
@@ -126,17 +128,10 @@ func rtInitMainThread() {
 		rtSched.mainG.status = gRunning
 		rtSched.mainG.isMain = true
 		rtSched.mainG.m = &gMainM
-		ncpu := osNumCPU()
-		if ncpu < 1 {
-			ncpu = 1
-		}
+		ncpu := max(osNumCPU(), 1)
 		rtAtomicStore32(&rtNumCPUVal, uint32(ncpu))
 		if rtAtomicLoad32(&rtMaxProcsVal) == 0 {
-			n := ncpu
-			if n > rtMaxP {
-				n = rtMaxP
-			}
-			rtAtomicStore32(&rtMaxProcsVal, uint32(n))
+			rtAtomicStore32(&rtMaxProcsVal, uint32(min(ncpu, rtMaxP)))
 		}
 		if rtMultiM == 0 {
 			rtAtomicStoreSeq32(&rtSingleMainM, 1)

@@ -66,14 +66,15 @@ func rtSynctestSleepNs(ns int64) {
 	rtMainWaitFlag(&tm.fired)
 }
 
+//go:noinline
+//go:nosplit
 func rtSynctestNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	_ = cp
 	b := rtSynctestCurBubble()
 	if b == nil {
-		return rtTimerNewWithFunc(when, period, f, arg, 0)
+		return rtTimerNewWithChan(when, period, f, arg, 0, cp)
 	}
 	// Allocate standard *rtTimer (when=0 so it is NOT put into the real OS timer heap).
-	raw := rtTimerNewWithFunc(0, 0, f, arg, 0)
+	raw := rtTimerNewWithChan(0, 0, f, arg, 0, cp)
 	tm := (*rtSynctestTimer)(rtAllocZeroed(unsafe.Sizeof(rtSynctestTimer{})))
 	tm.timerPtr = raw
 	tm.bubble = b
@@ -103,6 +104,7 @@ func rtSynctestNewTimer(when, period int64, f func(any, uintptr, int64), arg any
 	return raw
 }
 
+//go:nosplit
 func rtSynctestLookupTimer(p unsafe.Pointer) *rtSynctestTimer {
 	if p == nil || rtAtomicLoadRelaxed32(&rtSynctestHooksOn) == 0 {
 		return nil
@@ -121,13 +123,16 @@ func rtSynctestLookupTimer(p unsafe.Pointer) *rtSynctestTimer {
 	return nil
 }
 
+//go:noinline
+//go:nosplit
 func rtSynctestStopTimer(p unsafe.Pointer) bool {
 	tm := rtSynctestLookupTimer(p)
 	if tm == nil {
 		return rtTimerStop(p)
 	}
 	if rtSynctestCurBubble() != tm.bubble {
-		gopanic(plainError("synctest: timer operated on from outside bubble"))
+		rtFatalWrite("fatal error: synctest: timer operated on from outside bubble\n")
+		osExit(2)
 	}
 	b := tm.bubble
 	b.mu.lock()
@@ -137,13 +142,16 @@ func rtSynctestStopTimer(p unsafe.Pointer) bool {
 	return was
 }
 
+//go:noinline
+//go:nosplit
 func rtSynctestResetTimer(p unsafe.Pointer, when, period int64) bool {
 	tm := rtSynctestLookupTimer(p)
 	if tm == nil {
 		return rtTimerReset(p, when, period)
 	}
 	if rtSynctestCurBubble() != tm.bubble {
-		gopanic(plainError("synctest: timer operated on from outside bubble"))
+		rtFatalWrite("fatal error: synctest: timer operated on from outside bubble\n")
+		osExit(2)
 	}
 	b := tm.bubble
 	b.mu.lock()

@@ -68,6 +68,7 @@ func rtSysmonQuiesceForGC() {
 	}
 }
 
+//go:noinline
 //go:nosplit
 func rtSysmonWake() {
 	if rtAtomicLoadSeq32(&rtSysmonParked) == 0 {
@@ -303,7 +304,7 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 		return false, false
 	}
 	if rtTimerCount() > 0 {
-		if next := rtNextTimerDeadlineNs(); next > 0 && next <= now {
+		if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= now {
 			overdueTimer = true
 		}
 	}

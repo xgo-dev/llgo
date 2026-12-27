@@ -60,10 +60,10 @@ func auditNetpollAndWriteBarrierWiring(sources map[string]string) []string {
 	if fn := idx.funcs["rtTimerAllocPoll"]; fn == nil || fn.Body == nil {
 		fail("missing rtTimerAllocPoll")
 	} else {
-		if funcCallsAny(fn, "rtTimerPushNew") || funcCallsAny(fn, "rtTimerLockForPush") || funcCallsAny(fn, "rtTimerLock.lock") {
+		if funcCallsAny(fn, "rtTimerPushNew") || funcCallsAny(fn, "maybeAdd") || funcCallsAny(fn, "lockForPush") || funcCallsAny(fn, "lockForPushWithM") || funcCallsAny(fn, "rtTimerLock.lock") {
 			fail("rtTimerAllocPoll must return an unarmed timer without locking or pushing to the timer heap")
 		}
-		for _, want := range []string{"pollMode", "pollPD", "heapIdx"} {
+		for _, want := range []string{"pollMode", "pollPD", "rawArg"} {
 			if !funcHasIdent(fn, want) {
 				fail("rtTimerAllocPoll missing %s initialization", want)
 			}
