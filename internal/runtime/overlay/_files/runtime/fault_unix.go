@@ -151,7 +151,7 @@ func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr) bool {
 // --- Direct-defer recover() frame depth enforcement ---
 
 const (
-	ehMaxRecoverFrames     = 24
+	ehMaxRecoverSteps      = 4096
 	ehMinValidAddr         = uintptr(4096)      // Reject low/null page pointers before dereferencing
 	ehMaxLeafFPDelta       = uintptr(512 << 10) // 512 KiB max SP->FP delta for leaf check (matches pprof_sampling_unix)
 	ehMaxLeafFuncScanBytes = uintptr(4096)      // Max arm64 leaf function prologue scan distance
@@ -164,11 +164,6 @@ const (
 type ehRecoverFrame struct {
 	ip uintptr
 	fp uintptr
-}
-
-type ehRecoverWalkState struct {
-	frames [ehMaxRecoverFrames]ehRecoverFrame
-	count  int
 }
 
 //go:nosplit
@@ -255,6 +250,82 @@ func ehIsDeferThunkName(p *byte, n int) bool {
 	}
 	const marker = "$defer"
 	if i+1 < len(marker) {
+		return false
+	}
+	start := i + 1 - len(marker)
+	for j := 0; j < len(marker); j++ {
+		if ehCStrByte(p, start+j) != marker[j] {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+func ehStripResumeSuffix(p *byte, n int) int {
+	const resumeSuffix = "$resume"
+	if ehCStrHasSuffix(p, n, resumeSuffix) {
+		return n - len(resumeSuffix)
+	}
+	return n
+}
+
+// ehIsMethodValueThunkName reports whether a symbol ends with `$mval<digits>`
+// (optionally followed by `$resume`), synthesized for bound method values.
+//
+//go:nosplit
+func ehIsMethodValueThunkName(p *byte, n int) bool {
+	if p == nil {
+		return false
+	}
+	n = ehStripResumeSuffix(p, n)
+	if n < 6 {
+		return false
+	}
+	i := n - 1
+	if ehCStrByte(p, i) < '0' || ehCStrByte(p, i) > '9' {
+		return false
+	}
+	for i >= 0 && ehCStrByte(p, i) >= '0' && ehCStrByte(p, i) <= '9' {
+		i--
+	}
+	const marker = "$mval"
+	if i+1 < len(marker) {
+		return false
+	}
+	start := i + 1 - len(marker)
+	for j := 0; j < len(marker); j++ {
+		if ehCStrByte(p, start+j) != marker[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// ehIsDeferChainWrapName reports whether a symbol is a range-over-func defer
+// chain argument wrapper (`$dwrap<digits>` or `$dwrap_<typeIDs>`, optionally
+// followed by `$resume`).
+//
+//go:nosplit
+func ehIsDeferChainWrapName(p *byte, n int) bool {
+	if p == nil {
+		return false
+	}
+	n = ehStripResumeSuffix(p, n)
+	const marker = "$dwrap"
+	if n <= len(marker) {
+		return false
+	}
+	i := n - 1
+	for i >= 0 {
+		c := ehCStrByte(p, i)
+		if (c >= '0' && c <= '9') || c == '_' {
+			i--
+			continue
+		}
+		break
+	}
+	if i == n-1 || i+1 < len(marker) {
 		return false
 	}
 	start := i + 1 - len(marker)
@@ -431,7 +502,12 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 		// exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehCStrEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	if ehIsCoroDeferUnwindName(wName, wn) || ehIsDeferThunkName(wName, wn) || ehIsReflectWrapperName(wName, wn) {
+	if ehIsCoroDeferUnwindName(wName, wn) ||
+		ehIsDeferThunkName(wName, wn) ||
+		ehIsDeferChainWrapName(wName, wn) ||
+		ehIsMethodValueThunkName(wName, wn) ||
+		ehIsReflectWrapperName(wName, wn) ||
+		ehCStrHasPrefix(wName, wn, "rtti.promoted.") {
 		return true
 	}
 	if ehRttiThunkMatchesCallee(wName, wn, cName, cn) {
@@ -482,26 +558,32 @@ func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	return p, ehCStrLen(p)
 }
 
-// ehFindSlotFrame locates the stack frame index owning `slot` by matching the
-// frame pointer captured by ehEnterLpad in `slot.ownerFP`.
+// ehStepFP advances one frame upward along the frame-pointer chain, staying
+// strictly within [sp, stopFP].
 //
 //go:nosplit
-func ehFindSlotFrame(st *ehRecoverWalkState, startIdx int, slot *llgoEHSlot) int {
-	if slot == nil || slot.ownerFP == 0 || startIdx < 0 || startIdx >= st.count {
-		return -1
+func ehStepFP(curFP, sp, stopFP uintptr) (ehRecoverFrame, bool) {
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	if curFP == 0 || curFP >= stopFP {
+		return ehRecoverFrame{}, false
 	}
-	wantFP := slot.ownerFP
-	for j := startIdx; j < st.count; j++ {
-		if st.frames[j].fp == wantFP {
-			return j
-		}
+	nextFP := *(*uintptr)(unsafe.Pointer(curFP))
+	retPC := *(*uintptr)(unsafe.Pointer(curFP + ptrSz))
+	if nextFP == 0 || retPC == 0 {
+		return ehRecoverFrame{}, false
 	}
-	return -1
+	if nextFP <= curFP || nextFP > stopFP || (nextFP-sp) > ehMaxFPDelta || (nextFP&(ptrSz-1)) != 0 {
+		return ehRecoverFrame{}, false
+	}
+	return ehRecoverFrame{ip: retPC, fp: nextFP}, true
 }
 
-//go:nosplit
-func ehRecoverFrameAt(st *ehRecoverWalkState, idx int) *ehRecoverFrame {
-	return (*ehRecoverFrame)(unsafe.Add(unsafe.Pointer(&st.frames[0]), uintptr(idx)*unsafe.Sizeof(ehRecoverFrame{})))
+func ehIsTransparentFrame(f ehRecoverFrame, cName *byte, cn int) (bool, *byte, int) {
+	wn, wl := ehFrameSymCStr(f)
+	if rtPCLNIsWrapperPC(f.ip) {
+		return true, wn, wl
+	}
+	return ehIsTransparentWrapper(wn, wl, cName, cn), wn, wl
 }
 
 // ehRecoverDirect implements Go's direct-defer recover() semantics:
@@ -522,12 +604,11 @@ func ehRecoverDirect() any {
 	slot := (*llgoEHSlot)(mp.ehSlot)
 
 	ptrSz := unsafe.Sizeof(uintptr(0))
-	var st ehRecoverWalkState
-	sp := uintptr(unsafe.Pointer(&st))
 	curFP := uintptr(ehLLVMFrameAddress(0))
-	if curFP < sp || curFP-sp > ehMaxFPDelta || (curFP&(ptrSz-1)) != 0 {
+	if curFP < ehMinValidAddr || (curFP&(ptrSz-1)) != 0 {
 		return nil
 	}
+	sp := curFP
 
 	// Bound the walk strictly to the live Go stack range [curFP, stopFP] where
 	// stopFP is the highest active ownerFP (slot or slot.prevSlot) within the
@@ -545,49 +626,41 @@ func ehRecoverDirect() any {
 		return nil
 	}
 
-	st.frames[0] = ehRecoverFrame{fp: curFP}
-	st.count = 1
-	for st.count < ehMaxRecoverFrames && curFP < stopFP {
-		nextFP := *(*uintptr)(unsafe.Pointer(curFP))
-		retPC := *(*uintptr)(unsafe.Pointer(curFP + ptrSz))
-		if nextFP == 0 || retPC == 0 {
-			break
-		}
-		if nextFP <= curFP || nextFP > stopFP || (nextFP-sp) > ehMaxFPDelta || (nextFP&(ptrSz-1)) != 0 {
-			break
-		}
-		*ehRecoverFrameAt(&st, st.count) = ehRecoverFrame{ip: retPC, fp: nextFP}
-		st.count++
-		curFP = nextFP
-	}
-	if st.count < 2 {
+	f1, ok := ehStepFP(curFP, sp, stopFP)
+	if !ok {
 		return nil
 	}
-
-	callerIdx := 1
+	caller := f1
 	gorecEntry := ehGorecoverCodePtr()
-	if gorecEntry != 0 && st.frames[1].ip > gorecEntry && st.frames[1].ip-gorecEntry < ehMaxGorecoverCodeSize {
-		callerIdx = 2
-	}
-	if callerIdx >= st.count {
-		return nil
-	}
-
-	callerName, callerLen := ehFrameSymCStr(*ehRecoverFrameAt(&st, callerIdx))
-	if ehIsDeferThunkName(callerName, callerLen) {
-		// `defer recover()` thunk: find host function H that ran `defer recover()`.
-		hostIdx := callerIdx + 1
-		for hostIdx < st.count {
-			hn, hl := ehFrameSymCStr(*ehRecoverFrameAt(&st, hostIdx))
-			if !ehIsCoroDeferUnwindName(hn, hl) {
-				break
-			}
-			hostIdx++
-		}
-		if hostIdx >= st.count {
+	if gorecEntry != 0 && f1.ip > gorecEntry && f1.ip-gorecEntry < ehMaxGorecoverCodeSize {
+		f2, ok2 := ehStepFP(f1.fp, sp, stopFP)
+		if !ok2 {
 			return nil
 		}
-		if ehFindSlotFrame(&st, callerIdx, slot) == hostIdx {
+		caller = f2
+	}
+
+	callerName, callerLen := ehFrameSymCStr(caller)
+	if ehIsDeferThunkName(callerName, callerLen) {
+		// `defer recover()` thunk: find host function H that ran `defer recover()`.
+		host, okH := ehStepFP(caller.fp, sp, stopFP)
+		if !okH {
+			return nil
+		}
+		var hostName *byte
+		var hostLen int
+		for steps := 0; steps < ehMaxRecoverSteps; steps++ {
+			hostName, hostLen = ehFrameSymCStr(host)
+			if !ehIsCoroDeferUnwindName(hostName, hostLen) {
+				break
+			}
+			next, okN := ehStepFP(host.fp, sp, stopFP)
+			if !okN {
+				return nil
+			}
+			host = next
+		}
+		if host.fp == slot.ownerFP {
 			// If H still has an unrecovered panic or active Goexit, `defer recover()`
 			// is running as a direct defer of H and must be a no-op (test2 / test7).
 			// If H's own panic was already recovered, H is returning normally and its
@@ -597,45 +670,55 @@ func ehRecoverDirect() any {
 			}
 			slot = slot.prevSlot
 		}
-		if slot == nil {
+		if slot == nil || slot.ownerFP <= host.fp {
 			return nil
 		}
 		ex := slot.ex
 		if ex == nil || ex.isGoexit != 0 || ex.recovered != 0 {
 			return nil
 		}
-		ownerIdx := ehFindSlotFrame(&st, callerIdx, slot)
-		if ownerIdx <= hostIdx {
-			return nil
-		}
-		prevName, prevLen := ehFrameSymCStr(*ehRecoverFrameAt(&st, hostIdx))
-		for k := hostIdx + 1; k < ownerIdx; k++ {
-			kn, kl := ehFrameSymCStr(*ehRecoverFrameAt(&st, k))
-			if !ehIsTransparentWrapper(kn, kl, prevName, prevLen) {
+		prevName, prevLen := hostName, hostLen
+		walkFP := host.fp
+		for steps := 0; steps < ehMaxRecoverSteps; steps++ {
+			fr, okN := ehStepFP(walkFP, sp, stopFP)
+			if !okN {
 				return nil
 			}
-			prevName, prevLen = kn, kl
+			if fr.fp == slot.ownerFP {
+				ex.recovered = 1
+				return *(*any)(unsafe.Pointer(&ex.panicVal))
+			}
+			var transparent bool
+			transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
+			if !transparent {
+				return nil
+			}
+			walkFP = fr.fp
 		}
-		ex.recovered = 1
-		return *(*any)(unsafe.Pointer(&ex.panicVal))
+		return nil
 	}
 
 	ex := slot.ex
-	if ex == nil || ex.isGoexit != 0 || ex.recovered != 0 {
-		return nil
-	}
-	ownerIdx := ehFindSlotFrame(&st, callerIdx, slot)
-	if ownerIdx <= callerIdx {
+	if ex == nil || ex.isGoexit != 0 || ex.recovered != 0 || slot.ownerFP <= caller.fp {
 		return nil
 	}
 	prevName, prevLen := callerName, callerLen
-	for k := callerIdx + 1; k < ownerIdx; k++ {
-		kn, kl := ehFrameSymCStr(*ehRecoverFrameAt(&st, k))
-		if !ehIsTransparentWrapper(kn, kl, prevName, prevLen) {
+	walkFP := caller.fp
+	for steps := 0; steps < ehMaxRecoverSteps; steps++ {
+		fr, okN := ehStepFP(walkFP, sp, stopFP)
+		if !okN {
 			return nil
 		}
-		prevName, prevLen = kn, kl
+		if fr.fp == slot.ownerFP {
+			ex.recovered = 1
+			return *(*any)(unsafe.Pointer(&ex.panicVal))
+		}
+		var transparent bool
+		transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
+		if !transparent {
+			return nil
+		}
+		walkFP = fr.fp
 	}
-	ex.recovered = 1
-	return *(*any)(unsafe.Pointer(&ex.panicVal))
+	return nil
 }

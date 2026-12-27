@@ -454,8 +454,9 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 		return fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxVal}, pos: checkPos, slotID: -1})
 
 	case *gotypes.Array:
-		arrPtr := fl.lowerAddr(x.X)
+		baseVal, steps := fl.prepareAddrTarget(x.X)
 		rawIdx := fl.lowerRawIndex(x.Index)
+		arrPtr := fl.resolveLHSTarget(lhsTarget{addrVal: baseVal, steps: steps})
 		arrLen := fl.emitConstInt(intTID, u.Len())
 		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, arrLen)
 		idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())
@@ -466,8 +467,8 @@ func (fl *funcLowerer) lowerIndexAddr(x *ast.IndexExpr) int {
 	case *gotypes.Pointer:
 		arrT := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 		arrPtr := fl.lowerExpr(x.X)
-		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, checkPos, arrPtr)
 		rawIdx := fl.lowerRawIndex(x.Index)
+		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, checkPos, arrPtr)
 		arrLen := fl.emitConstInt(intTID, arrT.Len())
 		fl.emitMemTuple(OpBoundsCheck, 0, 0, 0, 0, nil, checkPos, rawIdx, arrLen)
 		idxVal := fl.indexValToInt(rawIdx, x.Index.Pos())

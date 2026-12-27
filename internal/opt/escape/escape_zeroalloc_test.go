@@ -556,13 +556,17 @@ func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
 	uptr := p.AddBasicType(goir.TypeUnsafePtr)
 	sliceI64 := p.AddSliceType(i64)
 
-	fb := p.NewFuncBuilder("example.com/escintr.UseIntrinsics", p.AddFuncType([]goir.TypeID{uptr, strT}, nil, directive.CallConvGo, false))
+	fb := p.NewFuncBuilder("example.com/escintr.UseIntrinsics", p.AddFuncType([]goir.TypeID{uptr, strT}, []goir.TypeID{sliceI64}, directive.CallConvGo, false))
 	b0 := fb.NewBlock()
 	c1, c8 := b0.AddConstInt(i64, 1), b0.AddConstInt(i64, 8)
 
-	aSlice, m1 := b0.AddMemOp(goir.OpAlloc, fb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
-	aSliceID := aSlice[0].Arg(0).ID()
-	_, m2 := b0.AddMemOp(goir.OpIntrinsic, m1.ID(), 0, p.AddSymbol("unsafe.Slice"), 0, []goir.TypeID{sliceI64}, aSlice[0].ID(), c1.ID())
+	aSliceLocal, m0b := b0.AddMemOp(goir.OpHeapAlloc, fb.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aSliceLocalID := aSliceLocal[0].Arg(0).ID()
+	_, m1 := b0.AddMemOp(goir.OpIntrinsic, m0b.ID(), 0, p.AddSymbol("unsafe.Slice"), 0, []goir.TypeID{sliceI64}, aSliceLocal[0].ID(), c1.ID())
+
+	aSliceEsc, m1b := b0.AddMemOp(goir.OpAlloc, m1.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	aSliceEscID := aSliceEsc[0].Arg(0).ID()
+	retSlice, m2 := b0.AddMemOp(goir.OpIntrinsic, m1b.ID(), 0, p.AddSymbol("unsafe.Slice"), 0, []goir.TypeID{sliceI64}, aSliceEsc[0].ID(), c1.ID())
 
 	aSys, m3 := b0.AddMemOp(goir.OpAlloc, m2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
 	aSysID := aSys[0].Arg(0).ID()
@@ -576,7 +580,7 @@ func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
 	conv, m9 := b0.AddMemOp(goir.OpConvert, m8.ID(), 0, 0, bytesT, []goir.TypeID{bytesT}, fb.Param(1))
 	convID := conv[0].Arg(0).ID()
 	_, _ = b0.AddMemOp(goir.OpLLVMIntrinsic, m9.ID(), 0, symMemcpy, 0, nil, conv[0].ID(), fb.Param(0), c8.ID())
-	b0.Set(goir.Ret())
+	b0.Set(goir.Ret(retSlice[0].ID()))
 	_ = p.AddFunc(fb)
 
 	// 2. Loop alloc stored into outer-loop box stays heap; stored into inner-loop box promotes to stack.
@@ -617,10 +621,13 @@ func TestEscapeIntrinsicsAndLoopStoreSoundness(t *testing.T) {
 	}
 
 	fn := work.Func("example.com/escintr.UseIntrinsics")
+	if got := fn.Value(aSliceLocalID).Op(); got != goir.OpAlloc {
+		t.Fatalf("non-escaping unsafe.Slice arg must promote to OpAlloc, got %s", got)
+	}
 	for _, tc := range []struct {
 		name string
 		id   ssa.ValueID
-	}{{"unsafe.Slice", aSliceID}, {"llgointernal.syscall", aSysID}, {"llvm.memcpy", aMemID}} {
+	}{{"escaping unsafe.Slice", aSliceEscID}, {"llgointernal.syscall", aSysID}, {"llvm.memcpy", aMemID}} {
 		if got := fn.Value(tc.id).Op(); got != goir.OpHeapAlloc {
 			t.Fatalf("%s arg must remain OpHeapAlloc, got %s", tc.name, got)
 		}

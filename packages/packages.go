@@ -5,6 +5,8 @@
 package packages
 
 import (
+	"cmp"
+	"container/heap"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
@@ -89,52 +91,100 @@ func (g *Graph) Node(id string) *GraphNode {
 	return g.Nodes[id]
 }
 
-// TopologicalOrder returns all nodes in deterministic dependency-first order
-// (every dependency precedes all packages that import it).
+// TopologicalOrder returns all nodes in Go's canonical lexical ready-set
+// initialization order (Go spec: repeatedly select the lexicographically
+// smallest package whose imported packages have all been emitted).
 func (g *Graph) TopologicalOrder() []*GraphNode {
 	if g == nil || len(g.Nodes) == 0 {
 		return nil
 	}
-	visited := make(map[string]bool, len(g.Nodes))
-	active := make(map[string]bool, len(g.Nodes))
-	out := make([]*GraphNode, 0, len(g.Nodes))
-
-	var visit func(id string)
-	visit = func(id string) {
-		if visited[id] || active[id] {
-			return
-		}
-		n := g.Nodes[id]
+	inDeg := make(map[string]int, len(g.Nodes))
+	dependents := make(map[string][]string, len(g.Nodes))
+	for id, n := range g.Nodes {
 		if n == nil {
-			return
+			continue
 		}
-		active[id] = true
+		inDeg[id] = 0
+	}
+	for id, n := range g.Nodes {
+		if n == nil {
+			continue
+		}
+		seenDep := make(map[string]bool, len(n.Imports))
 		for _, dep := range n.Imports {
-			visit(dep)
+			if dep == id || seenDep[dep] || g.Nodes[dep] == nil {
+				continue
+			}
+			seenDep[dep] = true
+			inDeg[id]++
+			dependents[dep] = append(dependents[dep], id)
 		}
-		delete(active, id)
-		visited[id] = true
-		out = append(out, n)
 	}
 
-	for _, root := range g.Roots {
-		if root != nil {
-			visit(root.ID)
+	ready := make(topoNodeHeap, 0, len(inDeg))
+	for id, deg := range inDeg {
+		if deg == 0 {
+			ready = append(ready, g.Nodes[id])
 		}
 	}
-	if len(visited) < len(g.Nodes) {
-		extra := make([]string, 0, len(g.Nodes)-len(visited))
-		for id := range g.Nodes {
-			if !visited[id] {
-				extra = append(extra, id)
+	heap.Init(&ready)
+
+	out := make([]*GraphNode, 0, len(inDeg))
+	emitted := make(map[string]bool, len(inDeg))
+	for len(ready) > 0 {
+		n := heap.Pop(&ready).(*GraphNode)
+		if emitted[n.ID] {
+			continue
+		}
+		emitted[n.ID] = true
+		out = append(out, n)
+		for _, depID := range dependents[n.ID] {
+			inDeg[depID]--
+			if inDeg[depID] == 0 {
+				heap.Push(&ready, g.Nodes[depID])
 			}
 		}
-		slices.Sort(extra)
-		for _, id := range extra {
-			visit(id)
+	}
+
+	// Defensive fallback for malformed cyclic graphs: emit remaining nodes
+	// deterministically in lexical order so callers still receive every node.
+	if len(emitted) < len(inDeg) {
+		rest := make([]*GraphNode, 0, len(inDeg)-len(emitted))
+		for id := range inDeg {
+			if !emitted[id] {
+				rest = append(rest, g.Nodes[id])
+			}
 		}
+		slices.SortFunc(rest, compareGraphNodeOrder)
+		out = append(out, rest...)
 	}
 	return out
+}
+
+func graphNodeOrderKey(n *GraphNode) string {
+	if n.PkgPath != "" {
+		return n.PkgPath
+	}
+	return n.ID
+}
+
+func compareGraphNodeOrder(a, b *GraphNode) int {
+	return cmp.Or(cmp.Compare(graphNodeOrderKey(a), graphNodeOrderKey(b)), cmp.Compare(a.ID, b.ID))
+}
+
+type topoNodeHeap []*GraphNode
+
+func (h topoNodeHeap) Len() int           { return len(h) }
+func (h topoNodeHeap) Less(i, j int) bool { return compareGraphNodeOrder(h[i], h[j]) < 0 }
+func (h topoNodeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *topoNodeHeap) Push(x any)        { *h = append(*h, x.(*GraphNode)) }
+func (h *topoNodeHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return item
 }
 
 // Package is the full read-only snapshot returned by Config.Load for IDE/LSP/xgo/llcppg tools.

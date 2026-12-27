@@ -196,7 +196,7 @@ func propagateEscapeProvenance(
 					if isPureReadOnlyIntrinsic(name) {
 						break
 					}
-					if name == "unsafe.String" && v.NumArgs() > 0 {
+					if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 {
 						a0 := v.ArgID(0)
 						po = ep.valParamOrigin(a0)
 						eo = ep.valEnvOrigin(a0)
@@ -496,7 +496,7 @@ func collectEscapeSinks(
 					res.envEscapes |= ep.valEnvOrigin(a)
 				}
 			case OpIntrinsic, OpForeignCall:
-				if v.Op() == OpIntrinsic && (isPureReadOnlyIntrinsic(v.SymName()) || v.SymName() == "unsafe.String") {
+				if v.Op() == OpIntrinsic && (isPureReadOnlyIntrinsic(v.SymName()) || v.SymName() == "unsafe.String" || v.SymName() == "unsafe.Slice") {
 					break
 				}
 				noEsc := v.HasFlag(FlagNoEscape)
@@ -508,7 +508,17 @@ func collectEscapeSinks(
 						res.envEscapes |= ep.valEnvOrigin(a)
 					}
 				}
-			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpCallIndirect, OpIfaceCall, OpGoSpawn, OpDeferPush:
+			case OpCallIndirect:
+				if v.NumArgs() > 0 {
+					res.mutated |= ep.paramOrigin[v.ArgID(0)]
+				}
+				for k := 1; k < v.NumArgs(); k++ {
+					a := v.ArgID(k)
+					res.mutated |= ep.paramOrigin[a]
+					res.escapes |= ep.valParamOrigin(a)
+					res.envEscapes |= ep.valEnvOrigin(a)
+				}
+			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpIfaceCall, OpGoSpawn, OpDeferPush:
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
 					res.mutated |= ep.valParamOrigin(a)

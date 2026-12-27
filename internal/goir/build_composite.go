@@ -236,14 +236,18 @@ func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.
 
 func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Signature, sel *gotypes.Selection, selIdent *ast.Ident) {
 	sigID := fl.b.types.lowerFuncSig(exprSig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, exprSig, sigID, fl.b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
+	fn, indices, _ := fl.resolveSelectionMethod(sel)
+	pol := fl.b.basePkgPolicy() | PolicyLinkOnce
+	if fl.isUintptrEscapesFunc(fn) {
+		pol |= PolicyUintptrEscapes
+	}
+	sub := newFuncLowerer(fl.b, sym, exprSig, sigID, pol, nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	params := make([]int, sigT.NumParams())
 	for i := range sigT.NumParams() {
 		params[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: sigT.ParamID(i), auxInt: int64(i), slotID: -1})
 	}
-	fn, indices, _ := fl.resolveSelectionMethod(sel)
 	recvGoT := fl.substType(exprSig.Params().At(0).Type())
 
 	if _, isIface := gotypes.Unalias(recvGoT).Underlying().(*gotypes.Interface); isIface {

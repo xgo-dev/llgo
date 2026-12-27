@@ -548,7 +548,7 @@ bb8:
   store ptr %v49, ptr %v51, align 8
   %v52 = getelementptr i8, ptr %v1, i64 32
   store ptr null, ptr %v52, align 8
-  %v53 = call i64 @"main.invokeCStrlen"(ptr @"strlen$gowrap$fval", ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v53 = call i64 @"main.invokeCStrlen"(ptr captures(none) @"strlen$gowrap$fval", ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v54 = load ptr, ptr %v44, align 8
   %v55 = icmp ne ptr %v54, null
   %v56 = call i1 @"llvm.expect.i1"(i1 %v55, i1 false)

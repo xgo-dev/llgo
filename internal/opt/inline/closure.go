@@ -16,11 +16,32 @@ type closureEnvPlan struct {
 // resolveIndirectClosureCall recognizes OpCallIndirect sites whose callee
 // operand is a direct OpFuncAddr or OpSelectN[0](OpMakeClosure) in the same
 // function, returning (sym, captureArgIDs, true).
+func unwrapStaticFuncVal(caller goir.Func, id ssa.ValueID) goir.Value {
+	for range 8 {
+		v := caller.Value(id)
+		switch v.Op() {
+		case goir.OpConvert:
+			if v.NumArgs() == 1 && v.Type().Kind() == goir.TypeFunc && v.Arg(0).Type().Kind() == goir.TypeFunc &&
+				v.Type().IsNativeFunc() == v.Arg(0).Type().IsNativeFunc() {
+				id = v.ArgID(0)
+				continue
+			}
+		case goir.OpPhi:
+			if v.NumArgs() == 1 {
+				id = v.ArgID(0)
+				continue
+			}
+		}
+		return v
+	}
+	return caller.Value(id)
+}
+
 func resolveIndirectClosureCall(caller goir.Func, callVal goir.Value) (string, []ssa.ValueID, bool) {
 	if callVal.Op() != goir.OpCallIndirect || callVal.NumArgs() < 1 {
 		return "", nil, false
 	}
-	fnVal := caller.Value(callVal.ArgID(0))
+	fnVal := unwrapStaticFuncVal(caller, callVal.ArgID(0))
 	if fnVal.Op() == goir.OpFuncAddr {
 		if sym := fnVal.SymName(); sym != "" {
 			return sym, nil, true

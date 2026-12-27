@@ -82,10 +82,13 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
+		buf := [8]uintptr{r0, r1, r2, r3, r4, r5, r6, r7}
+		if info.retHasPad && rtReflectUnpackRegsToGoABI(info.ftyp, buf[:], nil, stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
 		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2], regArgs.Ints[3] = r0, r1, r2, r3
 		regArgs.Ints[4], regArgs.Ints[5], regArgs.Ints[6], regArgs.Ints[7] = r4, r5, r6, r7
 		if stackArgsSize > stackRetOffset {
-			buf := [8]uintptr{r0, r1, r2, r3, r4, r5, r6, r7}
 			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
 		}
 
@@ -133,18 +136,21 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
+		intBuf := [4]uintptr{r0, r1, r2, r3}
+		fltBuf := [4]uint64{
+			rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1),
+			rtReflectFloat64ToBits(rf2), rtReflectFloat64ToBits(rf3),
+		}
+		if info.retHasPad && rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
 		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2], regArgs.Ints[3] = r0, r1, r2, r3
-		regArgs.Floats[0] = rtReflectFloat64ToBits(rf0)
-		regArgs.Floats[1] = rtReflectFloat64ToBits(rf1)
-		regArgs.Floats[2] = rtReflectFloat64ToBits(rf2)
-		regArgs.Floats[3] = rtReflectFloat64ToBits(rf3)
+		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3] = fltBuf[0], fltBuf[1], fltBuf[2], fltBuf[3]
 		if stackArgsSize > stackRetOffset {
 			if info.retIntWords == 0 && info.retFloatWords > 0 {
-				buf := [4]uint64{regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3]}
-				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 			} else {
-				buf := [4]uintptr{r0, r1, r2, r3}
-				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&intBuf[0]), unsafe.Sizeof(intBuf))
 			}
 		}
 	}

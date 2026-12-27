@@ -572,27 +572,24 @@ func TestEfficiencyExactAllocGates(t *testing.T) {
 			return delta
 		}
 
-		// Exact 0 allocs/op invariants on both Stock Go and LLGo.
+		// Exact 0 allocs/op invariants on both Stock Go and LLGo (including
+		// capturing closures and Go 1.23+ iter.Seq factory/literal loops).
 		checkMax("NonCapturingClosure", 0, effNonCapturingClosure)
 		checkMax("StackSliceAppend", 0, effStackSliceAppend)
 		checkMax("StackSmallMap", 0, effStackSmallMap)
 		checkMax("IfaceValLocal", 0, effIfaceValCall)
 		checkMax("IfacePtrLocal", 0, effIfacePtrCall)
+		checkMax("CapturingClosure", 0, effCapturingClosure)
 
-		// Tight verified baseline ceilings for capturing closure and iter.Seq
-		// (0/op on Stock Go; exact current baseline on LLGo so any +1 alloc/op
-		// regression fails immediately).
-		checkMax("CapturingClosure", 2*runs, effCapturingClosure)
-
-		iter16 := checkMax("IterSeq16", 4*runs, func(i int) int { return effIterSeqLoop(16 + (i & 1)) })
-		iter64 := checkMax("IterSeq64", 4*runs, func(i int) int { return effIterSeqLoop(64 + (i & 1)) })
+		iter16 := checkMax("IterSeq16", 0, func(i int) int { return effIterSeqLoop(16 + (i & 1)) })
+		iter64 := checkMax("IterSeq64", 0, func(i int) int { return effIterSeqLoop(64 + (i & 1)) })
 		// Iterating 4x more elements must not allocate more objects (proves 0 allocs/element).
 		if !raceOn && iter64 != iter16 {
 			t.Fatalf("IterSeq allocs grew with element count: len16=%d vs len64=%d (want O(1) per loop, 0 per element)", iter16, iter64)
 		}
 
-		lit16 := checkMax("IterLiteral16", 4*runs, func(i int) int { return effIterLiteralLoop(16 + (i & 1)) })
-		lit64 := checkMax("IterLiteral64", 4*runs, func(i int) int { return effIterLiteralLoop(64 + (i & 1)) })
+		lit16 := checkMax("IterLiteral16", 0, func(i int) int { return effIterLiteralLoop(16 + (i & 1)) })
+		lit64 := checkMax("IterLiteral64", 0, func(i int) int { return effIterLiteralLoop(64 + (i & 1)) })
 		if !raceOn && lit64 != lit16 {
 			t.Fatalf("IterLiteral allocs grew with element count: len16=%d vs len64=%d (want O(1) per loop, 0 per element)", lit16, lit64)
 		}

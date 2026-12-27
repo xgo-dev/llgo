@@ -41,7 +41,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 			if obj := fl.b.lookupObject(fn); obj == nil || !hasSpecialLink(obj) {
 				sym, sig := fl.resolveFuncRef(id, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), args...)
+				fl.emitAsyncDirectCall(op, fn, sym, fl.sigResultTIDs(sig), args, call.Pos())
 				return
 			}
 		}
@@ -83,17 +83,18 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				recvVal, _ := fl.resolveMethodReceiver(prep)
 				allArgs := append([]int{recvVal}, args...)
-				fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), allArgs...)
+				fl.emitAsyncDirectCall(op, fn, sym, fl.sigResultTIDs(sig), allArgs, call.Pos())
 				return
 
 			case gotypes.MethodExpr:
+				fn, _, _ := fl.resolveSelectionMethod(sel)
 				fnVal := fl.lowerMethodExprForExpr(selExpr, sel, funExpr)
 				sig := fl.substType(fl.exprConcreteType(funExpr)).(*gotypes.Signature)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				if fl.vals[fnVal].op == OpFuncAddr {
-					fnSym := fl.vals[fnVal].auxSym
+					fnSym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
 					fl.vals[fnVal].dead = true
-					fl.emitMemTuple(op, 0, fnSym, 0, 0, nil, call.Pos(), args...)
+					fl.emitAsyncDirectCall(op, fn, fnSym, fl.sigResultTIDs(sig), args, call.Pos())
 					return
 				}
 				allArgs := append([]int{fnVal}, args...)
@@ -105,7 +106,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 			if obj := fl.b.lookupObject(fn); obj == nil || !hasSpecialLink(obj) {
 				sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), args...)
+				fl.emitAsyncDirectCall(op, fn, sym, fl.sigResultTIDs(sig), args, call.Pos())
 				return
 			}
 		}
@@ -138,6 +139,41 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 	args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 	allArgs := append([]int{calleeVal}, args...)
 	fl.emitMemTuple(op, 0, fl.b.internSym(""), 0, 0, nil, call.Pos(), allArgs...)
+}
+
+func (fl *funcLowerer) emitAsyncDirectCall(op Op, fn *gotypes.Func, targetSym string, resTIDs []TypeID, args []int, pos token.Pos) {
+	if fl.isUintptrEscapesFunc(fn) {
+		if keepPtrs := fl.collectUintptrKeepAlives(args); len(keepPtrs) > 0 {
+			fl.nextDeferIdx++
+			kind := "defer"
+			if op == OpGoSpawn {
+				kind = "go"
+			}
+			thunkSym := fmt.Sprintf("%s$%s%d", fl.sym, kind, fl.nextDeferIdx)
+			allArgs := make([]int, 0, len(args)+len(keepPtrs))
+			allArgs = append(allArgs, args...)
+			allArgs = append(allArgs, keepPtrs...)
+			paramTIDs := make([]TypeID, len(allArgs))
+			for i, a := range allArgs {
+				paramTIDs[i] = fl.vals[a].typeID
+			}
+			thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
+			sub := newFuncLowerer(fl.b, thunkSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+			pVals := make([]int, len(paramTIDs))
+			for i, pt := range paramTIDs {
+				pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
+			}
+			sub.emitDirectCall(targetSym, resTIDs, pVals[:len(args)], pos)
+			for _, kp := range pVals[len(args):] {
+				sub.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, kp)
+			}
+			sub.termRet()
+			fl.setErr(sub.finish())
+			fl.emitMemTuple(op, 0, fl.b.internSym(thunkSym), 0, 0, nil, pos, allArgs...)
+			return
+		}
+	}
+	fl.emitMemTuple(op, 0, fl.b.internSym(targetSym), 0, 0, nil, pos, args...)
 }
 
 func hasSpecialLink(obj *types.Object) bool {
@@ -391,6 +427,11 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 				sym, sig := fl.resolveFuncRef(id, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				resTIDs := fl.sigResultTIDs(sig)
+				if fl.isUintptrEscapesFunc(fn) {
+					if keepPtrs := fl.collectUintptrKeepAlives(args); len(keepPtrs) > 0 {
+						return fl.makeDeferChainUintptrThunk(fn0TID, sym, resTIDs, args, keepPtrs, call.Pos())
+					}
+				}
 				if len(args) == 0 && len(resTIDs) == 0 {
 					return fl.emitFuncAddr(fn, sym, sig, fn0TID, call.Pos())
 				}
@@ -443,15 +484,27 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 				recvVal, _ := fl.resolveMethodReceiver(prep)
 				resTIDs := fl.sigResultTIDs(sig)
 				allArgs := append([]int{recvVal}, args...)
+				if fl.isUintptrEscapesFunc(fn) {
+					if keepPtrs := fl.collectUintptrKeepAlives(allArgs); len(keepPtrs) > 0 {
+						return fl.makeDeferChainUintptrThunk(fn0TID, sym, resTIDs, allArgs, keepPtrs, call.Pos())
+					}
+				}
 				return fl.makeDeferChainDirectThunk(fn0TID, sym, resTIDs, allArgs, call.Pos())
 
 			case gotypes.MethodExpr:
+				fn, _, _ := fl.resolveSelectionMethod(sel)
 				fnVal := fl.lowerMethodExprForExpr(selExpr, sel, funExpr)
 				sig := fl.substType(fl.exprConcreteType(funExpr)).(*gotypes.Signature)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				resTIDs := fl.sigResultTIDs(sig)
 				if fl.vals[fnVal].op == OpFuncAddr {
 					sym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
+					if fl.isUintptrEscapesFunc(fn) {
+						if keepPtrs := fl.collectUintptrKeepAlives(args); len(keepPtrs) > 0 {
+							fl.vals[fnVal].dead = true
+							return fl.makeDeferChainUintptrThunk(fn0TID, sym, resTIDs, args, keepPtrs, call.Pos())
+						}
+					}
 					if len(args) == 0 && len(resTIDs) == 0 {
 						return fnVal
 					}
@@ -470,6 +523,11 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 				sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
 				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 				resTIDs := fl.sigResultTIDs(sig)
+				if fl.isUintptrEscapesFunc(fn) {
+					if keepPtrs := fl.collectUintptrKeepAlives(args); len(keepPtrs) > 0 {
+						return fl.makeDeferChainUintptrThunk(fn0TID, sym, resTIDs, args, keepPtrs, call.Pos())
+					}
+				}
 				if len(args) == 0 && len(resTIDs) == 0 {
 					return fl.emitFuncAddr(fn, sym, sig, fn0TID, call.Pos())
 				}
@@ -552,6 +610,20 @@ func (fl *funcLowerer) makeDeferChainDirectThunk(fn0TID TypeID, targetSym string
 	}
 	res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(sym), 0, 0, []TypeID{fn0TID}, pos, capVals...)
 	return res[0]
+}
+
+func (fl *funcLowerer) makeDeferChainUintptrThunk(fn0TID TypeID, targetSym string, resTIDs []TypeID, args, keepPtrs []int, pos token.Pos) int {
+	allCaps := make([]int, 0, len(args)+len(keepPtrs))
+	allCaps = append(allCaps, args...)
+	allCaps = append(allCaps, keepPtrs...)
+	nOrig := len(args)
+	return fl.makeDeferChainThunk(fn0TID, allCaps, pos, func(sub *funcLowerer, caps []int) {
+		sub.emitDirectCall(targetSym, resTIDs, caps[:nOrig], pos)
+		for _, kp := range caps[nOrig:] {
+			sub.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, kp)
+		}
+		sub.termRet()
+	})
 }
 
 func (fl *funcLowerer) makeDeferChainThunk(fn0TID TypeID, capVals []int, pos token.Pos, emitBody func(sub *funcLowerer, caps []int)) int {

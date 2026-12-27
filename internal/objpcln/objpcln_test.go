@@ -46,6 +46,45 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 	}
 }
 
+func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
+	cgu := lir.NewCGU("example.com/pkg", 8)
+	cgu.Debug = &lir.DebugInfo{}
+	voidSig := lir.FuncSig{}
+
+	addFn := func(sym string, line uint32) {
+		fn := cgu.AddFunc(lir.FuncSpec{Sym: sym, Sig: voidSig})
+		b0 := fn.AddBlock()
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+		if line > 0 {
+			fn.DebugMeta = &lir.FuncDebugMeta{Loc: lir.SrcLoc{Line: line}}
+		}
+	}
+	addFn("rtti.promoted.example.com/pkg.Wrap.Catch", 0)
+	addFn("(*example.com/pkg.Wrap).Catch", 0)
+	addFn("(*example.com/pkg.Wrap).UserMethod", 42)
+	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0)
+
+	m := buildCGUFuncMap(FormatMachO, 8, cgu)
+	for _, sym := range []string{"_rtti.promoted.example.com/pkg.Wrap.Catch", "_(*example.com/pkg.Wrap).Catch"} {
+		meta, ok := m[sym]
+		if !ok {
+			t.Fatalf("missing metadata for %s", sym)
+		}
+		if meta.flags&FlagWrapper == 0 {
+			t.Fatalf("%s flags = %#x, want FlagWrapper set", sym, meta.flags)
+		}
+	}
+	for _, sym := range []string{"_(*example.com/pkg.Wrap).UserMethod", "_(*example.com/pkg.Wrap).UserMethod$func1"} {
+		meta, ok := m[sym]
+		if !ok {
+			t.Fatalf("missing metadata for %s", sym)
+		}
+		if meta.flags&FlagWrapper != 0 {
+			t.Fatalf("%s flags = %#x, want FlagWrapper clear", sym, meta.flags)
+		}
+	}
+}
+
 func TestPayloadUnitAndExternalContainerRoundTrip(t *testing.T) {
 	rec1 := &FuncRecord{
 		AsmSym:  "_main.alpha",

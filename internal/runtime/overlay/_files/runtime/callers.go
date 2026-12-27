@@ -472,13 +472,10 @@ func Callers(skip int, pc []uintptr) int {
 	}
 	activePanic := ehActivePanicPtr() != nil
 	want := rtMaxUnwindFrames
-	if skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
+	if !activePanic && skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
 		if sum := skip + len(pc) + 8; sum < want {
 			want = sum
 		}
-	}
-	if activePanic && want < rtPanicMaxFrames {
-		want = rtPanicMaxFrames
 	}
 
 	limit := want
@@ -495,14 +492,27 @@ func Callers(skip int, pc []uintptr) int {
 	physPCs := smallPCs[:rawN]
 	physEntries := smallEntries[:rawN]
 	if rawN == limit && want > limit {
-		bigPCs := make([]uintptr, want)
-		bigEntries := make([]uintptr, want)
-		rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], want, want)
-		if rawN == 0 {
-			return 0
+		capN := want
+		if activePanic && capN > 256 {
+			capN = 256
 		}
-		physPCs = bigPCs[:rawN]
-		physEntries = bigEntries[:rawN]
+		for {
+			bigPCs := make([]uintptr, capN)
+			bigEntries := make([]uintptr, capN)
+			rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], capN, capN)
+			if rawN == 0 {
+				return 0
+			}
+			physPCs = bigPCs[:rawN]
+			physEntries = bigEntries[:rawN]
+			if rawN < capN || capN >= want {
+				break
+			}
+			capN *= 4
+			if capN > want {
+				capN = want
+			}
+		}
 	}
 	if activePanic {
 		physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries)
@@ -587,64 +597,6 @@ func FuncForPC(pc uintptr) *Func {
 	return f.Func
 }
 
-func rtAppendStr(dst []byte, s string) []byte {
-	rem := cap(dst) - len(dst)
-	if rem <= 0 {
-		return dst
-	}
-	if len(s) > rem {
-		s = s[:rem]
-	}
-	return append(dst, s...)
-}
-
-func rtAppendBytes(dst, src []byte) []byte {
-	rem := cap(dst) - len(dst)
-	if rem <= 0 {
-		return dst
-	}
-	if len(src) > rem {
-		src = src[:rem]
-	}
-	return append(dst, src...)
-}
-
-func rtAppendUint(dst []byte, v uint64) []byte {
-	var buf [20]byte
-	i := len(buf)
-	if v == 0 {
-		i--
-		buf[i] = '0'
-	} else {
-		for v > 0 {
-			i--
-			buf[i] = byte('0' + v%10)
-			v /= 10
-		}
-	}
-	return rtAppendBytes(dst, buf[i:])
-}
-
-func rtAppendHex(dst []byte, v uintptr) []byte {
-	const hex = "0123456789abcdef"
-	var tmp [18]byte
-	tmp[0] = '0'
-	tmp[1] = 'x'
-	if v == 0 {
-		tmp[2] = '0'
-		return rtAppendBytes(dst, tmp[:3])
-	}
-	var digits [16]byte
-	i := len(digits)
-	for v > 0 {
-		i--
-		digits[i] = hex[v&0xf]
-		v >>= 4
-	}
-	n := copy(tmp[2:], digits[i:])
-	return rtAppendBytes(dst, tmp[:2+n])
-}
-
 // Stack formats a stack trace of the calling goroutine into buf and returns
 // the number of bytes written (strictly bounded by len(buf)).
 //
@@ -657,53 +609,5 @@ func Stack(buf []byte, all bool) int {
 	if len(buf) == 0 {
 		return 0
 	}
-	var pcs [64]uintptr
-	n := Callers(2, pcs[:])
-	out := buf[:0:len(buf)]
-	goid := uint64(1)
-	if gp := rtCurrentG(); gp != nil && gp.goid != 0 {
-		goid = gp.goid
-	}
-	out = rtAppendStr(out, "goroutine ")
-	out = rtAppendUint(out, goid)
-	out = rtAppendStr(out, " [running]:\n")
-	if n == 0 || len(out) >= len(buf) {
-		return len(out)
-	}
-	frames := CallersFrames(pcs[:n])
-	for {
-		fr, more := frames.Next()
-		name := fr.Function
-		if name == "" {
-			name = "unknown"
-		}
-		out = rtAppendStr(out, name)
-		out = rtAppendStr(out, "()\n\t")
-		if fr.File != "" {
-			out = rtAppendStr(out, fr.File)
-		} else {
-			out = rtAppendStr(out, "???")
-		}
-		out = rtAppendStr(out, ":")
-		if fr.Line > 0 {
-			out = rtAppendUint(out, uint64(fr.Line))
-		} else {
-			out = rtAppendStr(out, "0")
-		}
-		out = rtAppendStr(out, " +")
-		dispPC := fr.PC
-		if vf := rtLookupVirtFrame(fr.PC); vf != nil {
-			dispPC = vf.physPC
-		}
-		if fr.Entry != 0 && dispPC >= fr.Entry {
-			out = rtAppendHex(out, dispPC-fr.Entry)
-		} else {
-			out = rtAppendHex(out, dispPC)
-		}
-		out = rtAppendStr(out, "\n")
-		if !more || len(out) >= len(buf) {
-			break
-		}
-	}
-	return len(out)
+	return rtFormatStack(buf[:0:len(buf)], len(buf))
 }

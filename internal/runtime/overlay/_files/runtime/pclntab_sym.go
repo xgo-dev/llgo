@@ -14,6 +14,7 @@ const (
 	pclnFlagMainEntry uint32 = 1 << 1
 	pclnFlagCompact   uint32 = 1 << 2
 	pclnFlagPCShift2  uint32 = 1 << 3
+	pclnFlagWrapper   uint32 = 1 << 4
 
 	pclnLoadPolicyLazy       uint32 = 0
 	pclnLoadPolicyRequired   uint32 = 1
@@ -371,6 +372,18 @@ func rtPCLNEntryName(e *pclnRawEntry) string {
 }
 
 func rtPCLNSymName(pc uintptr) string { return rtPCLNEntryName(rtPCLNFindEntry(pc)) }
+
+func rtPCLNIsWrapperPC(pc uintptr) bool {
+	if pc == 0 {
+		return false
+	}
+	qpc := pc
+	if qpc > 1 {
+		qpc--
+	}
+	e := rtPCLNFindEntry(qpc)
+	return e != nil && (e.flags&pclnFlagWrapper) != 0
+}
 
 //go:nosplit
 func rtPCLNEntryAddrNoAlloc(pc uintptr) uintptr {

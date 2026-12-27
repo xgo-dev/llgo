@@ -31,6 +31,7 @@ type rtReflectSigInfo struct {
 	retFloatWords int
 	retTotalBytes uintptr
 	retKnown      bool
+	retHasPad     bool
 	paramsStr     string
 	retStr        string
 }
@@ -83,6 +84,9 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		return rtRetShapeSRet
 	}
 	if GOARCH == "amd64" {
+		if info.retKnown && (info.retIntWords > 8 || info.retFloatWords > 8) {
+			return rtRetShapeSRet
+		}
 		if info.retKnown && (info.retIntWords > 3 || info.retFloatWords > 2) {
 			if info.retFloatWords == 0 {
 				return rtRetShapeInt8
@@ -121,6 +125,9 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		return rtRetShapeDefault
 	}
 	if GOARCH == "arm64" {
+		if info.retKnown && (info.retIntWords > 8 || info.retFloatWords > 8) {
+			return rtRetShapeSRet
+		}
 		if stackRetBytes > 32 && info.retFloatWords == 0 {
 			return rtRetShapeInt8
 		}
@@ -254,53 +261,86 @@ func rtLookupTypelinkByName(name string, wantKind uint8) *rtABIType {
 	return found
 }
 
-func rtReflectClassifyABIType(t *rtABIType) (intWords, floatWords int, size, align uintptr) {
+func rtReflectClassifyABIType(t *rtABIType) (intWords, floatWords int, size, align uintptr, hasPad bool) {
 	if t == nil {
-		return 0, 0, 0, 1
+		return 0, 0, 0, 1, false
 	}
 	al := uintptr(t.align)
 	if al < 1 {
 		al = 1
 	}
 	if t.size == 0 {
-		return 0, 0, 0, al
+		return 0, 0, 0, al, false
 	}
 	ws := unsafe.Sizeof(uintptr(0))
 	switch abi.Kind(t.kind & abiKindMask) {
 	case abi.UnsafePointer, abi.Pointer, abi.Chan, abi.Map, abi.Func,
 		abi.Bool, abi.Int, abi.Uint, abi.Int8, abi.Uint8,
 		abi.Int16, abi.Uint16, abi.Int32, abi.Uint32, abi.Uintptr:
-		return 1, 0, t.size, al
+		return 1, 0, t.size, al, false
 	case abi.Int64, abi.Uint64:
 		if ws == 4 {
-			return 2, 0, 8, al
+			return 2, 0, 8, al, false
 		}
-		return 1, 0, 8, al
+		return 1, 0, 8, al, false
 	case abi.Float32, abi.Float64:
-		return 0, 1, t.size, al
+		return 0, 1, t.size, al, false
 	case abi.Complex64, abi.Complex128:
-		return 0, 2, t.size, al
+		return 0, 2, t.size, al, false
 	case abi.String, abi.Interface:
-		return 2, 0, 2 * ws, al
+		return 2, 0, 2 * ws, al, false
 	case abi.Slice:
-		return 3, 0, 3 * ws, al
+		return 3, 0, 3 * ws, al, false
 	case abi.Array:
 		at := (*rtABIArrayType)(unsafe.Pointer(t))
 		if at.len == 0 || at.elem == nil {
-			return 0, 0, 0, al
+			return 0, 0, 0, al, false
 		}
-		ei, ef, _, _ := rtReflectClassifyABIType(at.elem)
-		return int(at.len) * ei, int(at.len) * ef, t.size, al
+		ei, ef, _, _, ep := rtReflectClassifyABIType(at.elem)
+		return int(at.len) * ei, int(at.len) * ef, t.size, al, ep
 	case abi.Struct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
-		for i := range st.fields {
-			fi, ff, _, _ := rtReflectClassifyABIType(st.fields[i].typ)
-			intWords += fi
-			floatWords += ff
+		packed, tailPad := rtStructCCGoPadding(t)
+		if packed {
+			var curOff uintptr
+			for i := range st.fields {
+				f := &st.fields[i]
+				if f.offset > curOff {
+					intWords += int(f.offset - curOff)
+					hasPad = true
+					curOff = f.offset
+				}
+				fi, ff, _, _, fp := rtReflectClassifyABIType(f.typ)
+				intWords += fi
+				floatWords += ff
+				if fp {
+					hasPad = true
+				}
+				if f.typ != nil {
+					curOff = f.offset + f.typ.size
+				}
+			}
+			if t.size > curOff {
+				intWords += int(t.size - curOff)
+				hasPad = true
+			}
+		} else {
+			for i := range st.fields {
+				fi, ff, _, _, fp := rtReflectClassifyABIType(st.fields[i].typ)
+				intWords += fi
+				floatWords += ff
+				if fp {
+					hasPad = true
+				}
+			}
+			if tailPad > 0 {
+				intWords += int(tailPad)
+				hasPad = true
+			}
 		}
-		return intWords, floatWords, t.size, al
+		return intWords, floatWords, t.size, al, hasPad
 	default:
-		return 1, 0, t.size, al
+		return 1, 0, t.size, al, false
 	}
 }
 
@@ -361,19 +401,22 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		numIn := int(ftyp.inCount)
 		numOut := int(ftyp.outCount & ((1 << 15) - 1))
 		for i := 0; i < numIn; i++ {
-			ai, af, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
+			ai, af, _, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
 			info.argIntWords += ai
 			info.argFloatWords += af
 		}
 		var maxAlign uintptr = 1
 		for i := 0; i < numOut; i++ {
-			ri, rf, sz, al := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
+			ri, rf, sz, al, rp := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
 			if al > maxAlign {
 				maxAlign = al
 			}
 			info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, al) + sz
 			info.retIntWords += ri
 			info.retFloatWords += rf
+			if rp {
+				info.retHasPad = true
+			}
 		}
 		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
 		return info
@@ -518,7 +561,7 @@ func rtReflectEstimateToken(tok string, ws uintptr) (intWords, floatWords int, s
 		}
 	}
 	if t := rtLookupTypelinkByName(tok, 0); t != nil {
-		iw, fw, sz, al := rtReflectClassifyABIType(t)
+		iw, fw, sz, al, _ := rtReflectClassifyABIType(t)
 		var c rtReflectGoCursor
 		return iw, fw, sz, al, c.canRegAssignType(t), true
 	}

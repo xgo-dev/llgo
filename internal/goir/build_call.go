@@ -227,13 +227,16 @@ func (fl *funcLowerer) tryLowerMethodSelectorCall(selExpr *ast.SelectorExpr, sel
 		fnVal := fl.lowerMethodExprForExpr(selExpr, sel, exprNode)
 		args := fl.lowerCallArgs(exprSig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 		resTIDs := fl.sigResultTIDs(exprSig)
+		var res []int
 		if fl.vals[fnVal].op == OpFuncAddr {
 			sym := fl.b.pkg.Symbol(fl.vals[fnVal].auxSym)
 			fl.vals[fnVal].dead = true
-			return fl.emitDirectOrForeignCall(sym, resTIDs, args, call.Pos()), true
+			res = fl.emitDirectOrForeignCall(sym, resTIDs, args, call.Pos())
+		} else {
+			allArgs := append([]int{fnVal}, args...)
+			res, _ = fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, call.Pos(), allArgs...)
 		}
-		allArgs := append([]int{fnVal}, args...)
-		res, _ := fl.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, call.Pos(), allArgs...)
+		fl.emitUintptrKeepAlives(fn, args, call.Pos())
 		return res, true
 	}
 	return nil, false
@@ -416,43 +419,58 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 	return res
 }
 
-func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos token.Pos) {
-	isUintptrEsc := fl.b.funcPolicy[fn]&PolicyUintptrEscapes != 0
-	if !isUintptrEsc {
-		if obj := fl.b.lookupObject(fn); obj != nil && obj.IsUintptrEscapes() {
-			isUintptrEsc = true
+func (fl *funcLowerer) isUintptrEscapesFunc(fn *gotypes.Func) bool {
+	if fn == nil {
+		return false
+	}
+	if fl.b.funcPolicy[fn]&PolicyUintptrEscapes != 0 {
+		return true
+	}
+	if obj := fl.b.lookupObject(fn); obj != nil && obj.IsUintptrEscapes() {
+		return true
+	}
+	return false
+}
+
+func (fl *funcLowerer) collectUintptrKeepAlives(args []int) []int {
+	var ptrs []int
+	var walk func(valID int)
+	walk = func(valID int) {
+		if valID <= 0 || valID >= len(fl.vals) {
+			return
+		}
+		v := fl.vals[valID]
+		if fl.b.pkg.Type(v.typeID).Kind() != TypeUintptr {
+			return
+		}
+		if v.op == OpConvert && len(v.args) == 1 {
+			src := fl.vals[v.args[0]]
+			if fl.b.pkg.Type(src.typeID).HasPointers() {
+				ptrs = append(ptrs, src.id)
+			}
+			return
+		}
+		if (v.op == OpAdd || v.op == OpSub) && len(v.args) == 2 {
+			walk(v.args[0])
 		}
 	}
-	if !isUintptrEsc {
-		return
-	}
 	for _, a := range args {
-		fl.emitUintptrKeepAliveVal(a, pos)
+		walk(a)
 		if elems := fl.variadicElems[a]; len(elems) > 0 {
 			for _, ev := range elems {
-				fl.emitUintptrKeepAliveVal(ev, pos)
+				walk(ev)
 			}
 		}
 	}
+	return ptrs
 }
 
-func (fl *funcLowerer) emitUintptrKeepAliveVal(valID int, pos token.Pos) {
-	if valID <= 0 || valID >= len(fl.vals) {
+func (fl *funcLowerer) emitUintptrKeepAlives(fn *gotypes.Func, args []int, pos token.Pos) {
+	if !fl.isUintptrEscapesFunc(fn) {
 		return
 	}
-	v := fl.vals[valID]
-	if fl.b.pkg.Type(v.typeID).Kind() != TypeUintptr {
-		return
-	}
-	if v.op == OpConvert && len(v.args) == 1 {
-		src := fl.vals[v.args[0]]
-		if fl.b.pkg.Type(src.typeID).HasPointers() {
-			fl.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, src.id)
-		}
-		return
-	}
-	if (v.op == OpAdd || v.op == OpSub) && len(v.args) == 2 {
-		fl.emitUintptrKeepAliveVal(v.args[0], pos)
+	for _, kp := range fl.collectUintptrKeepAlives(args) {
+		fl.emitMemTuple(OpKeepAlive, 0, 0, 0, 0, nil, pos, kp)
 	}
 }
 

@@ -204,6 +204,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	var lazyUsers [][]ssa.ValueID
+	var nonBlockSelectArgs []ssa.ValueID
+	staticDeferNoSusp := facts != nil &&
+		!lookupFuncFacts(pkg, facts, opts.SpecFacts, fn.Sym()).MaySuspend() &&
+		canUseStaticDeferEscape(fn, rpo)
 
 	// Pass 1: Build value-flow edges, direct escape sinks, and mutation sinks.
 	for _, bid := range rpo {
@@ -276,9 +280,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 				}
 
-			case goir.OpMakeTuple, goir.OpMakeClosure, goir.OpMakeIface:
+			case goir.OpMakeTuple, goir.OpMakeIface:
 				for ai := range v.NumArgs() {
 					addFlow(v.ArgID(ai), vid)
+				}
+
+			case goir.OpMakeClosure:
+				es := lookupFuncFacts(pkg, facts, opts.SpecFacts, v.SymName()).Escape()
+				for ai := range v.NumArgs() {
+					capArg := v.ArgID(ai)
+					addFlow(capArg, vid)
+					mutated[capArg] = true
+					if es.EnvFieldEscapes(ai) {
+						escapes[capArg] = true
+					}
 				}
 
 			case goir.OpSliceMake:
@@ -369,7 +384,15 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpChanSelect:
-				// Conservatively treat all select case operands (send values, recv buffers) as escaping and mutated.
+				if v.HasFlag(goir.FlagNonBlock) {
+					for ai := range v.NumArgs() {
+						arg := v.ArgID(ai)
+						mutated[arg] = true
+						nonBlockSelectArgs = append(nonBlockSelectArgs, arg)
+					}
+					continue
+				}
+				// Conservatively treat all blocking select case operands (send values, recv buffers) as escaping and mutated.
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
@@ -386,7 +409,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 				}
 
-			case goir.OpGoSpawn, goir.OpDeferPush:
+			case goir.OpGoSpawn:
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
+			case goir.OpDeferPush:
+				if staticDeferNoSusp && applyStaticDeferPushEscape(pkg, fn, v, facts, opts.SpecFacts, escapes, mutated) {
+					continue
+				}
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
@@ -430,7 +462,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if name == "runtime.decoderune" || name == "complex" || name == "real" || name == "imag" {
 					continue
 				}
-				if name == "unsafe.String" && v.NumArgs() > 0 {
+				if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 {
 					addFlow(v.ArgID(0), vid)
 					continue
 				}
@@ -471,8 +503,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 							continue
 						}
 					}
+					mutated[v.ArgID(0)] = true
+					for _, p := range callProjs[vid] {
+						addFlow(v.ArgID(0), p.vid)
+					}
 				}
-				for ai := range v.NumArgs() {
+				for ai := 1; ai < v.NumArgs(); ai++ {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
 				}
@@ -498,6 +534,31 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		for _, storedVal := range storedIntoRoot[root] {
 			for _, loadedVal := range loads {
 				addFlow(storedVal, loadedVal)
+			}
+		}
+	}
+	// Non-blocking OpChanSelect (default: present) does not park sudogs or
+	// retain its case descriptor array, so the local cas0 struct may stay on
+	// the stack, while external pointers stored into it (e.g. send payloads)
+	// still escape.
+	for _, arg := range nonBlockSelectArgs {
+		roots, sinkEsc := resolveStoreRoots(fn, arg)
+		if sinkEsc {
+			escapes[arg] = true
+		}
+		for _, r := range roots {
+			for _, storedVal := range storedIntoRoot[r] {
+				svRoots, svSink := resolveStoreRoots(fn, storedVal)
+				if svSink {
+					escapes[storedVal] = true
+					continue
+				}
+				for _, sr := range svRoots {
+					if sr != r {
+						escapes[storedVal] = true
+						break
+					}
+				}
 			}
 		}
 	}
@@ -621,11 +682,18 @@ func resolveStoreRoots(fn goir.Func, dst ssa.ValueID) (roots []ssa.ValueID, sink
 		case goir.OpSelectN:
 			if cv.NumArgs() > 0 {
 				src := cv.Arg(0)
-				if isAllocSite(src) || src.Op() == goir.OpSliceSub || src.Op() == goir.OpSliceAppend {
+				if isAllocSite(src) || src.Op() == goir.OpSliceSub || src.Op() == goir.OpSliceAppend ||
+					(src.Op() == goir.OpIntrinsic && (src.SymName() == "unsafe.Slice" || src.SymName() == "unsafe.String")) {
 					stack = append(stack, src.ID())
 				} else {
 					sinkEscapes = true
 				}
+			}
+		case goir.OpIntrinsic:
+			if (cv.SymName() == "unsafe.Slice" || cv.SymName() == "unsafe.String") && cv.NumArgs() > 0 {
+				stack = append(stack, cv.ArgID(0))
+			} else {
+				sinkEscapes = true
 			}
 		case goir.OpPhi:
 			for ai := range cv.NumArgs() {

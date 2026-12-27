@@ -54,6 +54,11 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		if fmvDispatchers[sym] {
 			flags |= FlagSkip
 		}
+		if strings.HasPrefix(sym, "rtti.promoted.") ||
+			(cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") &&
+				(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0)) {
+			flags |= FlagWrapper
+		}
 		meta := cguFuncMeta{
 			sym:    sym,
 			asmSym: asmSym,

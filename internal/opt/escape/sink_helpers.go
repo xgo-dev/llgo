@@ -124,13 +124,92 @@ func funcContainsRecover(fn goir.Func) bool {
 	return false
 }
 
+// canUseStaticDeferEscape reports whether fn uses open-coded stack defers
+// (<= 64 reachable OpDeferPush sites and none inside a CFG cycle, mirroring
+// lower's useDynamicDefer check).
+func canUseStaticDeferEscape(fn goir.Func, rpo []ssa.BlockID) bool {
+	if !fn.HasFeature(goir.FeatHasDefer) {
+		return false
+	}
+	nBlks := fn.NumBlocks()
+	var deferBlks []ssa.BlockID
+	count := 0
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		hasPush := false
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpDeferPush {
+				count++
+				if count > 64 {
+					return false
+				}
+				hasPush = true
+			}
+		}
+		if hasPush {
+			deferBlks = append(deferBlks, bid)
+		}
+	}
+	if count == 0 {
+		return false
+	}
+	visited := make([]bool, nBlks)
+	queue := make([]ssa.BlockID, 0, 16)
+	for _, start := range deferBlks {
+		clear(visited)
+		queue = queue[:0]
+		sb := fn.Block(start)
+		for si := range sb.NumSuccs() {
+			succ := sb.Succ(si)
+			if succ == start {
+				return false
+			}
+			if int(succ) >= 0 && int(succ) < nBlks && !visited[succ] {
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		for head := 0; head < len(queue); head++ {
+			cur := fn.Block(queue[head])
+			for si := range cur.NumSuccs() {
+				succ := cur.Succ(si)
+				if succ == start {
+					return false
+				}
+				if int(succ) >= 0 && int(succ) < nBlks && !visited[succ] {
+					visited[succ] = true
+					queue = append(queue, succ)
+				}
+			}
+		}
+	}
+	return true
+}
+
 // resolveStaticFuncVal unwraps a direct OpFuncAddr or OpSelectN[0](OpMakeClosure)
-// to its static callee symbol and optional OpMakeClosure ValueID.
+// (peeling same-ABI named/unnamed func conversions and trivial copies/phis) to
+// its static callee symbol and optional OpMakeClosure ValueID.
 func resolveStaticFuncVal(fn goir.Func, id ssa.ValueID) (sym string, cloID ssa.ValueID, ok bool) {
 	if id == ssa.NoValue {
 		return "", ssa.NoValue, false
 	}
 	v := fn.Value(id)
+	for range 8 {
+		switch v.Op() {
+		case goir.OpConvert:
+			if v.NumArgs() == 1 && v.Type().Kind() == goir.TypeFunc && v.Arg(0).Type().Kind() == goir.TypeFunc &&
+				v.Type().IsNativeFunc() == v.Arg(0).Type().IsNativeFunc() {
+				v = fn.Value(v.ArgID(0))
+				continue
+			}
+		case goir.OpPhi:
+			if v.NumArgs() == 1 {
+				v = fn.Value(v.ArgID(0))
+				continue
+			}
+		}
+		break
+	}
 	if v.Op() == goir.OpFuncAddr {
 		if s := v.SymName(); s != "" {
 			return s, ssa.NoValue, true

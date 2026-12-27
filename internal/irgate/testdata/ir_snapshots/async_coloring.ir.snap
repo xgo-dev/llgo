@@ -67,7 +67,7 @@ bb0:
   ret i64 %v1
 }
 
-define hidden i64 @"main.AsyncFuncVal"(ptr %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+define hidden i64 @"main.AsyncFuncVal"(ptr captures(none) %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
   %v0 = icmp eq ptr %arg0, null
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
@@ -136,7 +136,7 @@ bb7:
   ret i32 0
 }
 
-define hidden i64 @"main.PureFuncVal"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+define hidden i64 @"main.PureFuncVal"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
   %v0 = icmp eq ptr %arg0, null
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)

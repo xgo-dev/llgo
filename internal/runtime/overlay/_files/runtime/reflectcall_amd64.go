@@ -179,16 +179,18 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
+		intBuf := [3]uintptr{r0, r1, r2}
+		fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
+		if info.retHasPad && rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
 		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
-		regArgs.Floats[0] = rtReflectFloat64ToBits(rf0)
-		regArgs.Floats[1] = rtReflectFloat64ToBits(rf1)
+		regArgs.Floats[0], regArgs.Floats[1] = fltBuf[0], fltBuf[1]
 		if stackArgsSize > stackRetOffset {
 			if info.retIntWords == 0 && info.retFloatWords > 0 {
-				buf := [2]uint64{regArgs.Floats[0], regArgs.Floats[1]}
-				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 			} else {
-				buf := [3]uintptr{r0, r1, r2}
-				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&intBuf[0]), unsafe.Sizeof(intBuf))
 			}
 		}
 	}
