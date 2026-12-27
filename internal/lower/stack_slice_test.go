@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -424,6 +425,9 @@ func TestPointerBearingStackSliceLiveGCStress(t *testing.T) {
 	}
 	tmpDir := t.TempDir()
 	llgoBin := filepath.Join(tmpDir, "llgo")
+	if runtime.GOOS == "windows" {
+		llgoBin += ".exe"
+	}
 	buildCmd := exec.Command("go", "build", "-o", llgoBin, "./cmd/llgo")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {

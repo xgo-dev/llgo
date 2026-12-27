@@ -2,6 +2,7 @@ package lower_test
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -316,7 +317,7 @@ func CallValueAndExpr(sw SingleWrap, pw PairWrap, bw BigWrap, fmt *byte, tr cvar
 
 			// Verify LLVM IR parses cleanly under clang verifier when clang is present.
 			if clangPath != "" {
-				cmd := exec.Command(clangPath, "-x", "ir", "-O0", "-S", "-emit-llvm", "-Wno-override-module", "-o", "/dev/null", "-")
+				cmd := exec.Command(clangPath, "-x", "ir", "-O0", "-S", "-emit-llvm", "-Wno-override-module", "-o", os.DevNull, "-")
 				cmd.Stdin = strings.NewReader(ir)
 				var stderr bytes.Buffer
 				cmd.Stderr = &stderr
