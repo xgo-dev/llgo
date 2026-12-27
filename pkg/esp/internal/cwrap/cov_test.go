@@ -144,6 +144,7 @@ func TestCCoverage(t *testing.T) {
 		{"osal_pure_test", 90, []string{"osal_pure.c"}},
 		{"osi_pure_test", 90, []string{"osi_pure.c"}},
 		{"netif_pure_test", 90, []string{"netif_pure.c"}},
+		{"s31_pure_test", 90, []string{"s31_pure.c"}},
 	}
 	for _, h := range harnesses {
 		if _, err := os.Stat(filepath.Join("src", h.name+".c")); err != nil {
