@@ -139,9 +139,12 @@ func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
 }
 
 //go:linkname timeRuntimeNano time.runtimeNano
+//go:nosplit
 func timeRuntimeNano() int64 {
-	if ns, ok := rtSynctestTimeNano(); ok {
-		return ns
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		if ns, ok := rtSynctestTimeNano(); ok {
+			return ns
+		}
 	}
 	return osNanotime()
 }
@@ -154,16 +157,30 @@ func timeRuntimeIsBubbled() bool { return rtSynctestIsInBubble() }
 func timeSleep(ns int64) { rtSynctestSleepNs(ns) }
 
 //go:linkname timeNewTimer time.newTimer
+//go:nosplit
 func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	return rtSynctestNewTimer(when, period, f, arg, cp)
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		return rtSynctestNewTimer(when, period, f, arg, cp)
+	}
+	return rtTimerNewWithChan(when, period, f, arg, 0, cp)
 }
 
 //go:linkname timeStopTimer time.stopTimer
-func timeStopTimer(p unsafe.Pointer) bool { return rtSynctestStopTimer(p) }
+//go:nosplit
+func timeStopTimer(p unsafe.Pointer) bool {
+	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) != 0 {
+		return rtSynctestStopTimer(p)
+	}
+	return rtTimerStop(p)
+}
 
 //go:linkname timeResetTimer time.resetTimer
+//go:nosplit
 func timeResetTimer(p unsafe.Pointer, when, period int64) bool {
-	return rtSynctestResetTimer(p, when, period)
+	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) != 0 {
+		return rtSynctestResetTimer(p, when, period)
+	}
+	return rtTimerReset(p, when, period)
 }
 
 //go:linkname pollSemacquire internal/poll.runtime_Semacquire

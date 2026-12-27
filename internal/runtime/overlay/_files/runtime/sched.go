@@ -105,10 +105,11 @@ type mState struct {
 	coroRetBuf       [8]uint64
 	pendingUnwindEx  unsafe.Pointer
 
-	// Published EH active-panic, C-callback unwind, and main-wait roots scanned by STW GC.
+	// Published EH active-panic, C-callback unwind, main-wait, and active-timer roots scanned by STW GC.
 	activePanic  unsafe.Pointer
 	cbUnwindRoot unsafe.Pointer
 	mainWaitRoot unsafe.Pointer
+	firingTimer  unsafe.Pointer
 
 	// External C thread node and nested C-to-Go callback reentry stack (unmanaged).
 	extNode unsafe.Pointer

@@ -389,7 +389,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 	t.Helper()
 	coordGlobals := map[string]bool{
 		"runtime.gcSTWRequested": true, "runtime.rtNetpollOwner": true,
-		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true,
+		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true, "runtime.rtTimerActiveMask": true,
 		"runtime.rtWorkerPark": true, "runtime.rtSched": true, "runtime.gMainM": true,
 	}
 	ptrCoordTag := func(fn *lir.Func, id ssa.ValueID) string {

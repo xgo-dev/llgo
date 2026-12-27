@@ -17,6 +17,7 @@ const (
 
 	darwinClockRealtime  = 0
 	darwinClockMonotonic = 6
+	darwinClockUptimeRaw = 8
 
 	darwinSCPagesize      = 29
 	darwinSCNProcessorsOn = 58
@@ -40,7 +41,6 @@ type darwinPthreadAttr struct {
 }
 
 var (
-	darwinBootTS    darwinTimespec
 	darwinBootFV    rtFuncVal
 	darwinBootPtr   unsafe.Pointer
 	darwinSpawnLock rtMutex
@@ -69,6 +69,10 @@ func darwinMadvise(addr unsafe.Pointer, length uintptr, advice int32) int32
 //llgo:nonblocking
 //go:linkname darwinClockGettime C.clock_gettime
 func darwinClockGettime(clkID int32, tp *darwinTimespec) int32
+
+//llgo:nonblocking
+//go:linkname darwinClockGettimeNsec C.clock_gettime_nsec_np
+func darwinClockGettimeNsec(clkID int32) uint64
 
 //go:noescape
 //llgo:nonblocking
@@ -156,14 +160,6 @@ func darwinPthreadGetStackAddr(thread uintptr) uintptr
 func darwinPthreadGetStackSize(thread uintptr) uintptr
 
 //go:nosplit
-func darwinTSPtr() *darwinTimespec {
-	if mp := gTLS.m; mp != nil {
-		return (*darwinTimespec)(unsafe.Pointer(&mp.scratchTS[0]))
-	}
-	return &darwinBootTS
-}
-
-//go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -204,15 +200,13 @@ func osScavengePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
-	ts := darwinTSPtr()
-	darwinClockGettime(darwinClockMonotonic, ts)
-	return ts.sec*1_000_000_000 + ts.nsec
+	return int64(darwinClockGettimeNsec(darwinClockUptimeRaw))
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
-	ts := darwinTSPtr()
-	darwinClockGettime(darwinClockRealtime, ts)
+	var ts darwinTimespec
+	darwinClockGettime(darwinClockRealtime, &ts)
 	return ts.sec*1_000_000_000 + ts.nsec
 }
 
@@ -233,10 +227,10 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	ts := darwinTSPtr()
+	var ts darwinTimespec
 	ts.sec = ns / 1_000_000_000
 	ts.nsec = ns % 1_000_000_000
-	darwinNanosleep(ts, nil)
+	darwinNanosleep(&ts, nil)
 }
 
 //go:nosplit

@@ -17,7 +17,13 @@ type rtMutex struct {
 func (mu *rtMutex) lock() { _ = mu }
 
 //go:nosplit
+func (mu *rtMutex) lockWithM(mp *mState) { _, _ = mu, mp }
+
+//go:nosplit
 func (mu *rtMutex) unlock() { _ = mu }
+
+//go:nosplit
+func (mu *rtMutex) unlockWithM(mp *mState) { _, _ = mu, mp }
 
 //go:nosplit
 func rtAtomicLoad32(p *uint32) uint32 { return *p }
@@ -61,10 +67,16 @@ func rtAtomicXchg32(p *uint32, newVal uint32) uint32 {
 func rtAtomicLoad64(p *uint64) uint64 { return *p }
 
 //go:nosplit
+func rtAtomicLoadSeq64(p *uint64) uint64 { return *p }
+
+//go:nosplit
 func rtAtomicLoadRelaxed64(p *uint64) uint64 { return *p }
 
 //go:nosplit
 func rtAtomicStore64(p *uint64, v uint64) { *p = v }
+
+//go:nosplit
+func rtAtomicStoreSeq64(p *uint64, v uint64) { *p = v }
 
 //go:nosplit
 func rtAtomicStoreRelaxed64(p *uint64, v uint64) { *p = v }
