@@ -23,12 +23,14 @@ const (
 )
 
 var (
-	rtSysmonStarted        uint32 // Atomic: 0=not started, 1=started
-	rtSysmonParked         uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
-	rtSysmonFutex          uint32 // Atomic futex wake sequence for sysmon
-	rtSysmonInRetake       uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
-	rtSysmonLastRunnext    [rtMaxP]unsafe.Pointer
-	rtSysmonLastRunnextGen [rtMaxP]uint32
+	rtSysmonStarted         uint32 // Atomic: 0=not started, 1=started
+	rtSysmonParked          uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
+	rtSysmonFutex           uint32 // Atomic futex wake sequence for sysmon
+	rtSysmonInRetake        uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
+	rtSysmonLastRunnext     [rtMaxP]unsafe.Pointer
+	rtSysmonLastRunnextGen  [rtMaxP]uint32
+	rtSysmonLastNetpollGen  uint32
+	rtSysmonNetpollObserved bool
 )
 
 //go:nosplit
@@ -88,6 +90,41 @@ func rtSysmonWake() {
 //go:nosplit
 func rtSysmonNeedsPoller() bool {
 	if rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		return true
+	}
+	return rtTimerCount() > 0 &&
+		rtIdleWorkerCount() == 0 &&
+		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
+}
+
+// rtSysmonNetpollStalled reports whether netpoll waiters have made zero poll
+// progress across a full sysmon tick while no blocking netpoll owner exists.
+// Prevents sysmon from waking parked idle workers every 2ms during active
+// low-latency socket ping-pong while preserving 2ms stall recovery if all
+// running Ms enter long CPU loops or blocking syscalls.
+//
+//go:nosplit
+func rtSysmonNetpollStalled() bool {
+	if rtPollWaiterCount() == 0 || rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+		rtSysmonNetpollObserved = false
+		return false
+	}
+	gen := rtAtomicLoadRelaxed32(&rtNetpollGen)
+	if !rtSysmonNetpollObserved || gen != rtSysmonLastNetpollGen {
+		rtSysmonLastNetpollGen = gen
+		rtSysmonNetpollObserved = true
+		return false
+	}
+	return true
+}
+
+// rtSysmonPollerStalled reports whether timers lack any active poller or
+// netpoll waiters have stalled without poll progress across a full tick.
+//
+//go:nosplit
+func rtSysmonPollerStalled() bool {
+	if rtSysmonNetpollStalled() {
 		return true
 	}
 	return rtTimerCount() > 0 &&
@@ -338,11 +375,23 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 	hasWork := rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
 		rtAnyIdlePHasWork() ||
 		staleRunning ||
-		rtSysmonNeedsPoller()
+		rtSysmonPollerStalled()
 	if !hasWork && !overdueTimer {
 		return false, false
 	}
 	return true, overdueTimer
+}
+
+// rtEnterSyscallEnableMultiMSlow is the cold one-time bootstrap path for
+// entersyscall when rtMultiM == 0. Kept noinline so entersyscall stays small
+// enough to inline into syscall wrappers and spill minimal registers.
+//
+//go:noinline
+//go:nosplit
+func rtEnterSyscallEnableMultiMSlow() {
+	if rtLiveGoroutines() > 1 {
+		rtEnableMultiMForce()
+	}
 }
 
 // entersyscallblock eagerly detaches mp's P before a known blocking OS wait
@@ -358,8 +407,10 @@ func entersyscallblock() {
 	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
 		rtEnableMultiMForce()
 	}
-	mp.activePanic = ehActivePanicPtr()
-	rtAtomicXadd32(&mp.syscallTick, 1)
+	if p := ehActivePanicPtr(); p != nil {
+		mp.activePanic = p
+	}
+	rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
 	if rtMultiM == 0 || mp.id < 0 {
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
 		return

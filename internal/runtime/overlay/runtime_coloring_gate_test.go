@@ -375,7 +375,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"gcStopTheWorld": true, "gcStartTheWorld": true, "gcSTWPark": true,
 		"rtInitMainThread": true, "rtAttachForeignM": true, "rtSpawnWorkerM": true,
 		"rtAllocWorkerM": true, "rtWorkerEntry": true, "rtWorkerLoop": true,
-		"rtExitIdleM": true, "rtFinishMainG": true, "netpollPoll": true,
+		"rtExitIdleM": true, "rtFinishMainG": true, "netpollPoll": true, "netpollPollDispatch": true,
 		"entersyscall": true, "entersyscallblock": true,
 		"exitsyscall": true, "exitsyscallSlow": true,
 		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,

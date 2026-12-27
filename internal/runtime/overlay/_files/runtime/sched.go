@@ -34,6 +34,7 @@ type mState struct {
 	isMain            bool
 	spinning          bool
 	activeLoop        bool
+	inWorkerLoop      bool
 	lockedThread      int32
 	locks             int32
 	forkDepth         uint32
@@ -466,13 +467,15 @@ func entersyscall() {
 	if mp == nil {
 		return
 	}
-	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
-		rtEnableMultiMForce()
+	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		rtEnterSyscallEnableMultiMSlow()
 	}
-	mp.activePanic = ehActivePanicPtr()
-	rtAtomicXadd32(&mp.syscallTick, 1)
+	if p := ehActivePanicPtr(); p != nil {
+		mp.activePanic = p
+	}
+	rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
-	if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
 	}
 }
@@ -486,15 +489,21 @@ func exitsyscall() {
 	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
-		}
-		if mp.id >= 0 && rtMultiM != 0 {
-			if pp := (*pState)(mp.p); pp != nil && pp.id >= rtNumProcs() {
-				rtReleasePIdle(mp)
-				rtEnsurePForGo(mp)
+			if mp.id >= 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+				if pp := (*pState)(mp.p); pp == nil || pp.id >= rtNumProcs() {
+					if pp != nil {
+						rtReleasePIdle(mp)
+					}
+					rtEnsurePForGo(mp)
+				}
 			}
 		}
-		mp.activePanic = nil
-		mp.cbUnwindRoot = nil
+		if mp.activePanic != nil {
+			mp.activePanic = nil
+		}
+		if mp.cbUnwindRoot != nil {
+			mp.cbUnwindRoot = nil
+		}
 		return
 	}
 	exitsyscallSlow(mp)

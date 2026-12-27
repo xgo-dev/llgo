@@ -63,6 +63,7 @@ var (
 	rtPollFree             *pollDesc
 	rtPollWaiters          uint32 // Atomic count of parked netpoll waiters
 	rtNetpollBusy          uint32 // Atomic single-poller guard for netpollPoll
+	rtNetpollGen           uint32 // Atomic monotonic poll progress counter for sysmon stall detection
 	rtLeafPollWaitResumePC uintptr
 	rtPollReadySentinel    byte
 	rtPollWaitSentinel     byte
@@ -163,24 +164,6 @@ func rtPollUnblockSlot(pd *pollDesc, mode int, ioready bool) (*g, int32) {
 			return (*g)(old), -1
 		}
 	}
-}
-
-// rtPollReady is invoked by the OS netpoll backend when fd reports readiness.
-//
-//go:nosplit
-func rtPollReady(pd *pollDesc, mode int) {
-	if pd == nil {
-		return
-	}
-	var rg, wg *g
-	var d1, d2 int32
-	if mode == 'r' || mode == 'r'+'w' {
-		rg, d1 = rtPollUnblockSlot(pd, 'r', true)
-	}
-	if mode == 'w' || mode == 'r'+'w' {
-		wg, d2 = rtPollUnblockSlot(pd, 'w', true)
-	}
-	rtPollWakePair(rg, wg, d1+d2)
 }
 
 //go:nosplit
@@ -489,10 +472,20 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 
 //go:nosplit
 func rtPollWakeIfNoOwner() {
-	rtSysmonWake()
-	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-		rtWakeP()
+	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
 	}
+	if rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
+		return
+	}
+	mp := rtCurrentM()
+	if mp != nil && mp.inWorkerLoop {
+		pp := (*pState)(mp.p)
+		if pp != nil && pRunqEmpty(pp) && rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
+			return
+		}
+	}
+	rtWakeP()
 }
 
 //go:nosplit
@@ -627,7 +620,9 @@ func rtPollWait(ctx uintptr, mode int) int {
 			if st == pollParkRetry {
 				continue
 			}
-			rtSysmonWake()
+			if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+				rtSysmonWake()
+			}
 			netpollArm(pd, mode)
 		}
 		if firstPoll {

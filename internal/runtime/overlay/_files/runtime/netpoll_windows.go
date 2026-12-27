@@ -416,18 +416,22 @@ func netpollBreak() {
 }
 
 //go:nosplit
-func netpollPoll(delayNs int64) int {
+func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, int, int) {
 	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp == 0 {
-		return 0
+		return nil, 0, 0
+	}
+	if delayNs == 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
+		return nil, 0, 0
 	}
 	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
-		return 0
+		return nil, 0, 0
 	}
 	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
 		rtAtomicStore32(&rtNetpollBusy, 0)
-		return 0
+		return nil, 0, 0
 	}
+	rtAtomicStoreRelaxed32(&rtNetpollGen, rtAtomicLoadRelaxed32(&rtNetpollGen)+1)
 	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
 	var timeoutMs uint32
 	if nonBlocking {
@@ -439,12 +443,17 @@ func netpollPoll(delayNs int64) int {
 	var mp *mState
 	hadP := false
 	if !nonBlocking && rtMultiM != 0 {
-		mp = rtCurrentM()
+		mp = callerM
+		if mp == nil {
+			mp = rtCurrentM()
+		}
 		if mp.p != nil {
 			hadP = true
 			rtReleasePIdle(mp)
 		}
-		mp.activePanic = ehActivePanicPtr()
+		if p := ehActivePanicPtr(); p != nil {
+			mp.activePanic = p
+		}
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
 	var removed uint32
@@ -458,14 +467,16 @@ func netpollPoll(delayNs int64) int {
 	)
 	if mp != nil {
 		rtExitIdleM(mp)
-		mp.activePanic = nil
+		if mp.activePanic != nil {
+			mp.activePanic = nil
+		}
 	}
 	if ok == 0 || removed == 0 {
 		rtAtomicStore32(&rtNetpollBusy, 0)
 		if hadP {
 			rtEnsurePForGo(mp)
 		}
-		return 0
+		return nil, 0, 0
 	}
 	var readyPDs [64]*pollDesc
 	var readyModes [64]int
@@ -473,7 +484,7 @@ func netpollPoll(delayNs int64) int {
 	if n > len(winPollEntries) {
 		n = len(winPollEntries)
 	}
-	woken := 0
+	evCount := 0
 	gotBreak := false
 	for i := 0; i < n; i++ {
 		e := &winPollEntries[i]
@@ -497,25 +508,59 @@ func netpollPoll(delayNs int64) int {
 		if mode != 'r' && mode != 'w' {
 			continue
 		}
-		readyPDs[woken] = op.pd
-		readyModes[woken] = mode
-		woken++
+		readyPDs[evCount] = op.pd
+		readyModes[evCount] = mode
+		evCount++
 	}
 	rtAtomicStore32(&rtNetpollBusy, 0)
-	if gotBreak && nonBlocking && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+	if gotBreak && nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
 		netpollBreak()
 	}
-	if mp != nil && woken > 0 && mp.p == nil {
-		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
-			rtAttachP(mp, gotP)
+	var readyGs [128]*g
+	nReady := 0
+	var delta int32
+	for i := 0; i < evCount; i++ {
+		winPollTrackComplete(uintptr(unsafe.Pointer(readyPDs[i])), readyModes[i])
+		rg, wg, d := rtPollCollectOne(readyPDs[i], readyModes[i])
+		if rg != nil && nReady < len(readyGs) {
+			readyGs[nReady] = rg
+			nReady++
+		}
+		if wg != nil && nReady < len(readyGs) {
+			readyGs[nReady] = wg
+			nReady++
+		}
+		delta += d
+	}
+	if nReady == 0 {
+		if hadP {
+			rtEnsurePForGo(mp)
+		}
+		return nil, 0, 0
+	}
+	dispM := callerM
+	if dispM == nil {
+		dispM = mp
+	}
+	if !nonBlocking && dispM != nil && dispM.p == nil && (!dispM.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
+		if gotP := rtAcquireIdleP((*pState)(dispM.oldP)); gotP != nil {
+			rtAttachP(dispM, gotP)
 		}
 	}
-	for i := 0; i < woken; i++ {
-		winPollTrackComplete(uintptr(unsafe.Pointer(readyPDs[i])), readyModes[i])
-		rtPollReady(readyPDs[i], readyModes[i])
+	canClaim := returnFirst && dispM != nil && dispM.p != nil
+	globBudget := rtPollBatchGlobBudget(nReady)
+	var firstG, globHead, globTail *g
+	var globN uint32
+	wakeN := 0
+	for i := 0; i < nReady; i++ {
+		var w int
+		firstG, globHead, globTail, globN, w = rtPollDispatchBatchStep(dispM, readyGs[i], firstG, globHead, globTail, globN, globBudget, canClaim)
+		wakeN += w
 	}
+	rtPollFlushGlobBatch(globHead, globTail, globN)
+	rtPollAdjustWaiters(delta)
 	if hadP {
 		rtEnsurePForGo(mp)
 	}
-	return woken
+	return firstG, wakeN, nReady
 }

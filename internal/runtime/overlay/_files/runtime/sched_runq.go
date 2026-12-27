@@ -68,7 +68,10 @@ func globRunqPop(pp *pState, maxBatch uint32) *g {
 		if maxP < 1 {
 			maxP = 1
 		}
-		n := uint32(rem)/maxP + 1
+		// Stock Go fair-share split: gp already took 1 item, so only pull
+		// additional batch items when rem >= maxP (ensuring <= maxP items
+		// distribute 1-per-waking-P instead of starving sibling woken Ms).
+		n := uint32(rem) / maxP
 		if n > maxBatch-1 {
 			n = maxBatch - 1
 		}
@@ -573,25 +576,25 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 		return nil
 	}
 	if (pp.schedTick & 63) == 63 {
-		if rtTimerCount() > 0 {
+		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 			rtTimersPoll(osNanotime())
 		}
-		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-			netpollPoll(0)
+		if gp := netpollPollNonBlock(mp); gp != nil {
+			return gp
 		}
 	}
 	if gp := rtFindRunnableFast(mp); gp != nil {
 		return gp
 	}
 	if pollSys {
-		if rtTimerCount() > 0 {
-			rtTimersPoll(osNanotime())
-		}
-		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-			netpollPoll(0)
-		}
-		if gp := pRunqGet(pp); gp != nil {
+		if gp := netpollPollNonBlock(mp); gp != nil {
 			return gp
+		}
+		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+			rtTimersPoll(osNanotime())
+			if gp := pRunqGet(pp); gp != nil {
+				return gp
+			}
 		}
 	}
 	if gp := rtStealWork(mp, stealRunNext); gp != nil {
