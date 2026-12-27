@@ -30,10 +30,11 @@ var (
 	// and serialized with gcHeapLock for updates.
 	gcMemLimit uint64 = gcMemLimitOff
 
-	// Last GOGC-derived goal and whether the current gcNextTarget is governed
-	// by GOMEMLIMIT rather than GOGC (accessed atomically).
-	gcGoalGOGC      uint64 = ^uint64(0)
-	gcMemoryLimited uint32
+	// Upper heap-byte ceiling on CPU-limiter deferral (min of GOGC goal and
+	// 1.5x post-GC live fallback) and whether gcNextTarget is governed by
+	// GOMEMLIMIT rather than GOGC (accessed atomically).
+	gcLimiterDeferCeiling uint64 = ^uint64(0)
+	gcMemoryLimited       uint32
 
 	// Anti-thrashing GC CPU limiter state.
 	// gcLimiterFillNs and gcLimiterLastEndNs are updated strictly under STW
@@ -319,11 +320,32 @@ func gcMemoryLimitGoalLocked(live uint64) uint64 {
 }
 
 // gcApplyMemLimitTriggerLocked combines the GOGC goal and GOMEMLIMIT goal and
-// publishes gcNextTarget atomically. Caller holds gcHeapLock or STW.
+// publishes gcNextTarget and gcLimiterDeferCeiling atomically.
+// Caller holds gcHeapLock or STW.
 //
 //go:nosplit
 func gcApplyMemLimitTriggerLocked(live, gogcGoal uint64) {
-	rtAtomicStore64(&gcGoalGOGC, gogcGoal)
+	const maxU64 = ^uint64(0)
+
+	// Bound how far the CPU limiter may defer memory-limit GCs: never exceed
+	// gogcGoal, and when GOGC=off (or >50%), cap deferral growth at
+	// max(live/2, gcMinTarget()) so a slow GC pause cannot permit unbounded
+	// heap growth before the next collection runs.
+	fallbackGrowth := live >> 1
+	if minT := gcMinTarget(); fallbackGrowth < minT {
+		fallbackGrowth = minT
+	}
+	var ceiling uint64
+	if live > maxU64-fallbackGrowth {
+		ceiling = maxU64
+	} else {
+		ceiling = live + fallbackGrowth
+	}
+	if gogcGoal < ceiling {
+		ceiling = gogcGoal
+	}
+	rtAtomicStore64(&gcLimiterDeferCeiling, ceiling)
+
 	limitGoal := gcMemoryLimitGoalLocked(live)
 	if limitGoal < gogcGoal {
 		rtAtomicStore32(&gcMemoryLimited, 1)
@@ -465,7 +487,7 @@ func gcLimiterRecordCycle(startNs, endNs int64, cycle uint64, fromExplicit bool)
 		gcLimiterFillNs -= mutDur
 	}
 
-	if fromExplicit {
+	if fromExplicit || rtAtomicLoad64(&gcMemLimit) >= gcMemLimitOff {
 		if gcLimiterFillNs < gcLimiterBucketCapNs {
 			rtAtomicStore32(&gcLimiterActive, 0)
 			rtAtomicStore64(&gcLimiterNextAllowedNs, 0)
@@ -523,8 +545,8 @@ func gcLimiterShouldDefer(live, add uint64) bool {
 	} else {
 		after = live + add
 	}
-	gogcGoal := rtAtomicLoad64(&gcGoalGOGC)
-	if gogcGoal != maxU64 && after >= gogcGoal {
+	ceiling := rtAtomicLoad64(&gcLimiterDeferCeiling)
+	if ceiling != maxU64 && after >= ceiling {
 		return false
 	}
 	nextAllowed := int64(rtAtomicLoad64(&gcLimiterNextAllowedNs))
@@ -548,9 +570,9 @@ func gcLimiterShouldDefer(live, add uint64) bool {
 		} else {
 			bumped = after + step
 		}
-		gGoal := rtAtomicLoad64(&gcGoalGOGC)
-		if gGoal != maxU64 && bumped > gGoal {
-			bumped = gGoal
+		ceil := rtAtomicLoad64(&gcLimiterDeferCeiling)
+		if ceil != maxU64 && bumped > ceil {
+			bumped = ceil
 		}
 		if bumped > rtAtomicLoad64(&gcNextTarget) {
 			rtAtomicStore64(&gcNextTarget, bumped)

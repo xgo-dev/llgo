@@ -12,9 +12,10 @@ import (
 const (
 	testMemLimitOff uint64 = ^uint64(0) >> 1
 
-	testMinStepNative uint64 = 64 << 10
-	testHeadroomCap   uint64 = 1 << 20
-	testHeadroomDiv   uint64 = 20
+	testMinTargetNative uint64 = 4 << 20
+	testMinStepNative   uint64 = 64 << 10
+	testHeadroomCap     uint64 = 1 << 20
+	testHeadroomDiv     uint64 = 20
 
 	testBucketCapNs uint64 = 50_000_000
 	testMaxDebtNs   uint64 = 250_000_000
@@ -225,7 +226,23 @@ type cpuLimiterModel struct {
 	lastCycle     uint64
 }
 
-func (l *cpuLimiterModel) record(startNs, endNs int64, cycle uint64, fromExplicit bool) {
+func deferCeilingModel(live, gogcGoal uint64) uint64 {
+	const maxU64 = ^uint64(0)
+	fallbackGrowth := live >> 1
+	if fallbackGrowth < testMinTargetNative {
+		fallbackGrowth = testMinTargetNative
+	}
+	ceiling := maxU64
+	if live <= maxU64-fallbackGrowth {
+		ceiling = live + fallbackGrowth
+	}
+	if gogcGoal < ceiling {
+		ceiling = gogcGoal
+	}
+	return ceiling
+}
+
+func (l *cpuLimiterModel) record(startNs, endNs int64, cycle uint64, fromExplicit, limitEnabled bool) {
 	if startNs <= 0 || endNs <= 0 {
 		return
 	}
@@ -242,7 +259,7 @@ func (l *cpuLimiterModel) record(startNs, endNs int64, cycle uint64, fromExplici
 	} else {
 		l.fillNs -= mutDur
 	}
-	if fromExplicit {
+	if fromExplicit || !limitEnabled {
 		if l.fillNs < testBucketCapNs {
 			l.active = false
 			l.nextAllowedNs = 0
@@ -266,7 +283,13 @@ func (l *cpuLimiterModel) record(startNs, endNs int64, cycle uint64, fromExplici
 			waitNs = testMinWaitNs
 		}
 		waitNs += excess
-		l.nextAllowedNs = endNs + int64(waitNs)
+		nextNs := uint64(endNs)
+		if waitNs > testMemLimitOff-nextNs {
+			nextNs = testMemLimitOff
+		} else {
+			nextNs += waitNs
+		}
+		l.nextAllowedNs = int64(nextNs)
 		l.deferStep = testStepInit
 		return
 	}
@@ -275,7 +298,7 @@ func (l *cpuLimiterModel) record(startNs, endNs int64, cycle uint64, fromExplici
 	l.deferStep = testStepInit
 }
 
-func (l *cpuLimiterModel) shouldDefer(memLimited bool, live, add, gogcGoal uint64, now int64, curTarget *uint64) bool {
+func (l *cpuLimiterModel) shouldDefer(memLimited bool, live, add, ceiling uint64, now int64, curTarget *uint64) bool {
 	if !memLimited || !l.active {
 		return false
 	}
@@ -284,7 +307,7 @@ func (l *cpuLimiterModel) shouldDefer(memLimited bool, live, add, gogcGoal uint6
 	if live <= maxU64-add {
 		after = live + add
 	}
-	if gogcGoal != maxU64 && after >= gogcGoal {
+	if ceiling != maxU64 && after >= ceiling {
 		return false
 	}
 	if l.nextAllowedNs <= 0 || now <= 0 || now >= l.nextAllowedNs {
@@ -298,8 +321,8 @@ func (l *cpuLimiterModel) shouldDefer(memLimited bool, live, add, gogcGoal uint6
 	if after <= maxU64-step {
 		bumped = after + step
 	}
-	if gogcGoal != maxU64 && bumped > gogcGoal {
-		bumped = gogcGoal
+	if ceiling != maxU64 && bumped > ceiling {
+		bumped = ceiling
 	}
 	if bumped > *curTarget {
 		*curTarget = bumped
@@ -355,61 +378,27 @@ func TestMemLimitParseByteCount(t *testing.T) {
 		{"8796093022207MiB", 8796093022207 << 20, true},
 		{"8589934591GiB", 8589934591 << 30, true},
 		{"8388607TiB", 8388607 << 40, true},
-
-		// Exact overflow boundaries (+1 over max).
-		{"9223372036854775808", 0, false},
-		{"9223372036854775808B", 0, false},
-		{"18446744073709551615", 0, false},
-		{"9999999999999999999999", 0, false},
-		{"9007199254740992KiB", 0, false},
-		{"8796093022208MiB", 0, false},
-		{"8589934592GiB", 0, false},
-		{"8388608TiB", 0, false},
-
-		// Invalid syntax, signs, SI suffixes, unsupported units.
-		{"", 0, false},
-		{"-", 0, false},
-		{"+", 0, false},
-		{"off", 0, false},
-		{"-1", 0, false},
-		{"-1B", 0, false},
-		{"-120KiB", 0, false},
-		{"-891MiB", 0, false},
-		{"-9223372036854775808", 0, false},
-		{"a12345", 0, false},
-		{"12345x", 0, false},
-		{"0x12345", 0, false},
-		{"B", 0, false},
-		{"iB", 0, false},
-		{"KiB", 0, false},
-		{"MiB", 0, false},
-		{"GiB", 0, false},
-		{"TiB", 0, false},
-		{"1Ki", 0, false},
-		{"10Mi", 0, false},
-		{"100Gi", 0, false},
-		{"99Ti", 0, false},
-		{"22iB", 0, false},
-		{"555EiB", 0, false},
-		{"1PiB", 0, false},
-		{"1KB", 0, false},
-		{"1MB", 0, false},
-		{"10MB", 0, false},
-		{"1GB", 0, false},
-		{"1TB", 0, false},
-		{"1K", 0, false},
-		{"10M", 0, false},
-		{"100G", 0, false},
-		{"99T", 0, false},
-		{"1mib", 0, false},
-		{"1gib", 0, false},
-		{" 10MiB", 0, false},
-		{"10MiB ", 0, false},
 	}
 	for _, tc := range cases {
 		got, ok := parseByteCountModel(tc.in)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("parseByteCount(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Overflow boundaries (+1 over max), invalid syntax, signs, SI suffixes, unsupported units.
+	badInputs := []string{
+		"9223372036854775808", "9223372036854775808B", "18446744073709551615", "9999999999999999999999",
+		"9007199254740992KiB", "8796093022208MiB", "8589934592GiB", "8388608TiB",
+		"", "-", "+", "off", "-1", "-1B", "-120KiB", "-891MiB", "-9223372036854775808",
+		"a12345", "12345x", "0x12345", "B", "iB", "KiB", "MiB", "GiB", "TiB",
+		"1Ki", "10Mi", "100Gi", "99Ti", "22iB", "555EiB", "1PiB",
+		"1KB", "1MB", "10MB", "1GB", "1TB", "1K", "10M", "100G", "99T",
+		"1mib", "1gib", " 10MiB", "10MiB ",
+	}
+	for _, in := range badInputs {
+		if got, ok := parseByteCountModel(in); got != 0 || ok {
+			t.Errorf("parseByteCount(%q) = (%d, %v), want (0, false)", in, got, ok)
 		}
 	}
 }
@@ -510,7 +499,7 @@ func TestMemLimitCPULimiterAntiThrashing(t *testing.T) {
 			now += 4_000_000 // 4 ms mutator
 			start := now
 			now += 500_000 // 0.5 ms GC
-			l.record(start, now, cycle, false)
+			l.record(start, now, cycle, false, true)
 			if l.active {
 				t.Fatalf("cycle %d: limiter falsely activated on 11%% GC CPU", cycle)
 			}
@@ -538,7 +527,7 @@ func TestMemLimitCPULimiterAntiThrashing(t *testing.T) {
 				postMut += mut
 				postGC += gcDur
 			}
-			l.record(start, now, cycle, false)
+			l.record(start, now, cycle, false, true)
 			if saturatedAt == 0 && l.active {
 				saturatedAt = cycle
 			}
@@ -570,7 +559,7 @@ func TestMemLimitCPULimiterAntiThrashing(t *testing.T) {
 				postMut += mut
 				postGC += gcDur
 			}
-			l.record(start, now, cycle, false)
+			l.record(start, now, cycle, false, true)
 			if !saturated && l.active {
 				saturated = true
 			}
@@ -602,7 +591,7 @@ func TestMemLimitCPULimiterAntiThrashing(t *testing.T) {
 				postMut += mut
 				postGC += gcDur
 			}
-			l.record(start, now, cycle, false)
+			l.record(start, now, cycle, false, true)
 			if !saturated && l.active {
 				saturated = true
 			}
@@ -619,54 +608,125 @@ func TestMemLimitCPULimiterAntiThrashing(t *testing.T) {
 	t.Run("recovery_and_explicit_gc_and_defer_backoff", func(t *testing.T) {
 		var l cpuLimiterModel
 		now := int64(1_000_000_000)
-		for cycle := uint64(1); cycle <= 12; cycle++ {
+
+		// Normal GOGC cycles while GOMEMLIMIT=off must not pre-fill the bucket.
+		for cycle := uint64(1); cycle <= 5; cycle++ {
+			now += 10_000
+			start := now
+			now += 30_000_000
+			l.record(start, now, cycle, false, false)
+		}
+		if l.active || l.fillNs != 0 {
+			t.Fatalf("GOMEMLIMIT=off must not fill limiter bucket: active=%v fill=%d", l.active, l.fillNs)
+		}
+
+		for cycle := uint64(6); cycle <= 17; cycle++ {
 			now += 10_000
 			start := now
 			now += 5_000_000
-			l.record(start, now, cycle, false)
+			l.record(start, now, cycle, false, true)
 		}
 		if !l.active {
 			t.Fatal("expected limiter active after 60ms of GC")
 		}
 
-		// Verify exponential backoff deferral and GOGC cap.
+		// Verify exponential backoff deferral and deferral ceiling.
 		live := uint64(20 << 20)
 		target := live + testMinStepNative
-		gogcGoal := uint64(40 << 20)
-		if !l.shouldDefer(true, live, 64<<10, gogcGoal, now+100_000, &target) {
+		ceiling := deferCeilingModel(live, ^uint64(0)) // GOGC=off => 30 MiB
+		if ceiling != 30<<20 {
+			t.Fatalf("deferCeiling(20MiB, off) = %d, want %d", ceiling, uint64(30<<20))
+		}
+		if !l.shouldDefer(true, live, 64<<10, ceiling, now+100_000, &target) {
 			t.Fatal("expected deferral inside mandatory mutator window")
 		}
 		if target <= live+64<<10 {
 			t.Fatalf("expected bumped target > live+64KiB, got %d", target)
 		}
-		// Reaching gogcGoal bypasses memory-limit deferral.
-		if l.shouldDefer(true, gogcGoal, 64<<10, gogcGoal, now+100_000, &target) {
-			t.Fatal("expected GOGC threshold to bypass memory-limit deferral")
+		// Reaching deferCeiling bypasses memory-limit deferral even with GOGC=off.
+		if l.shouldDefer(true, ceiling, 64<<10, ceiling, now+100_000, &target) {
+			t.Fatal("expected deferral ceiling to force GC even with GOGC=off")
 		}
 		// Past nextAllowedNs allows GC to run.
-		if l.shouldDefer(true, live, 64<<10, gogcGoal, l.nextAllowedNs, &target) {
+		if l.shouldDefer(true, live, 64<<10, ceiling, l.nextAllowedNs, &target) {
 			t.Fatal("expected GC allowed once nextAllowedNs reached")
 		}
 
 		// Long mutator interval drains bucket and disables limiter.
 		now += 200_000_000 // 200 ms mutator
-		l.record(now, now+500_000, 13, false)
+		l.record(now, now+500_000, 18, false, true)
 		if l.active {
 			t.Fatal("expected limiter to turn off after 200ms mutator recovery")
 		}
 
 		// Explicit GC does not fill bucket.
-		for c := uint64(14); c <= 40; c++ {
+		for c := uint64(19); c <= 40; c++ {
 			now += 1_000
 			start := now
 			now += 10_000_000
-			l.record(start, now, c, true)
+			l.record(start, now, c, true, true)
 		}
 		if l.active {
 			t.Fatal("explicit runtime.GC() must not activate CPU limiter")
 		}
 
 		// Zero clock is a safe no-op.
-		l.record(0, 0, 41, false)
+		l.record(0, 0, 41, false, true)
+	})
+
+	t.Run("slow_runner_long_pause_bounds_deferral_under_gogc_off", func(t *testing.T) {
+		// Reproduces a slow 2-vCPU runner where a single GC pause (80 ms) right
+		// after lowering SetMemoryLimit(2MiB) with 20 MiB live exceeds the 50 ms
+		// burst cap and opens a 110 ms deferral window, followed by a fast 24 MiB
+		// allocation loop completing in 15 ms with GOGC=off.
+		const (
+			baseLive  uint64 = 20 << 20
+			softLimit uint64 = 2 << 20
+			chunk     uint64 = 64 << 10
+			totalStep        = (24 << 20) / chunk // 384 x 64 KiB = 24 MiB
+		)
+		var l cpuLimiterModel
+		now := int64(1_000_000_000)
+
+		// Single 80 ms GC pause activates the limiter with a 110 ms deferral window.
+		l.record(now, now+80_000_000, 20, false, true)
+		now += 80_000_000
+		if !l.active {
+			t.Fatal("expected 80 ms pause to activate limiter")
+		}
+
+		live := baseLive
+		target := memLimitGoalModel(live, live, 0, softLimit)
+		ceiling := deferCeilingModel(live, ^uint64(0)) // 30 MiB
+		cycles := 0
+		var peakLive uint64
+		for i := uint64(0); i < totalStep; i++ {
+			now += 40_000 // ~15 ms total across 384 chunks (< 110 ms deferral window)
+			if live+chunk >= target {
+				if !l.shouldDefer(true, live, chunk, ceiling, now, &target) {
+					cycles++
+					start := now
+					now += 80_000_000 // slow 80 ms GC reclaims transient allocations
+					live = baseLive
+					l.record(start, now, uint64(20+cycles), false, true)
+					target = memLimitGoalModel(live, live, 0, softLimit)
+					ceiling = deferCeilingModel(live, ^uint64(0))
+				}
+			}
+			live += chunk
+			if live > peakLive {
+				peakLive = live
+			}
+		}
+		if cycles < 2 {
+			t.Fatalf("expected GC to fire at deferral ceiling under GOGC=off on slow runner, got cycles=%d (peak=%dMiB)",
+				cycles, peakLive>>20)
+		}
+		if cycles > 8 {
+			t.Fatalf("anti-thrashing limiter failed to curb GC frequency: got cycles=%d (unthrottled=384)", cycles)
+		}
+		if peakLive > ceiling+chunk {
+			t.Fatalf("peak heap %dMiB exceeded deferral ceiling %dMiB", peakLive>>20, ceiling>>20)
+		}
 	})
 }
