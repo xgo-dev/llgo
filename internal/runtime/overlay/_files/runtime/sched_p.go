@@ -568,7 +568,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	}
 	prevRoot := mp.mainWaitRoot
 	mp.mainWaitRoot = unsafe.Pointer(done)
-	gp.parked = true
+	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
 
 	// Reserve spawn budget (rtLockedMs) and main's all-idle wake target BEFORE
@@ -623,7 +623,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	}
 
 	rtLockedParkEnd(mp, counted, prevMainParkG)
-	gp.parked = false
+	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
 	mp.activePanic = nil
@@ -636,7 +636,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 //go:noinline
 //go:nosplit
 func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
-	gp.parked = true
+	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil)); pp != nil {
@@ -668,7 +668,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		rtAtomicXadd32(&rtExtPollWaiters, -1)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
-	gp.parked = false
+	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
 	mp.activePanic = nil

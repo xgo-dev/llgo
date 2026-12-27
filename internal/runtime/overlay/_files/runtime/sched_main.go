@@ -415,16 +415,16 @@ func rtFinishMainG(gp *g) {
 		return
 	}
 	if gp.lockedCount > 0 {
-		if mp := gp.lockedM; mp != nil {
-			mp.lockedThread = 0
+		if lmp := gp.m; lmp != nil {
+			lmp.lockedThread = 0
 		}
 		gp.lockedCount = 0
-		gp.lockedM = nil
 	}
-	isGoexit := gp.goexitPending || gp.goexitForceKill
+	isGoexit := gp.hasFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	gp.status = gDead
 	gp.parkState = gParkNone
 	rtResetGInlineFields(gp)
+	gp.clearFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	if isGoexit {
 		rtDecNumG()
 		rtAtomicStoreSeq32(&rtMainGoexited, 1)
@@ -503,16 +503,17 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	t := &gTLS
 	mp := t.m
 	gp := &rtSched.mainG
+	if gp.hasFlag(gFlagHasCachedSelect) && gp.fn != nil {
+		if st := (*selectWaitState)(gp.fn); st.extraOSBytes != 0 {
+			selectReleaseExtraOS(st, nil)
+		}
+	}
 	gp.fn = mainFn
-	gp.arg = nil
-	gp.hasArg = false
 	gp.isFuncVal = false
-	gp.started = false
 	gp.rootFrame = nil
 	gp.activeFrame = nil
 	gp.gcFrame = nil
-	gp.goexitPending = false
-	gp.goexitForceKill = false
+	gp.flags = 0
 	gp.status = gRunnable
 	rtAtomicStoreRelaxed32(&rtMainDone, 0)
 	rtAtomicStoreRelaxed32(&rtMainExited, 0)
