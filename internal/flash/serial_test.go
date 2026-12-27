@@ -324,8 +324,13 @@ func TestDiscoverLinuxSysfsPorts(t *testing.T) {
 	mustWrite(filepath.Join(devDir, "tty0"), "")
 
 	// 2. USB CDC ACM device ttyACM0 with parent idVendor/idProduct.
+	// Windows forbids ':' in directory names, so use a Windows-safe interface name there.
+	ifaceName := "1-2:1.0"
+	if runtime.GOOS == "windows" {
+		ifaceName = "1-2_1.0"
+	}
 	usbDev := filepath.Join(root, "sys", "devices", "pci0", "usb1", "1-2")
-	usbIface := filepath.Join(usbDev, "1-2:1.0")
+	usbIface := filepath.Join(usbDev, ifaceName)
 	mustWrite(filepath.Join(usbDev, "idVendor"), "2e8a\n")
 	mustWrite(filepath.Join(usbDev, "idProduct"), "000a\n")
 	mustWrite(filepath.Join(usbDev, "serial"), "E660583883\n")
