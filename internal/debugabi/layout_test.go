@@ -321,8 +321,8 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 		}
 	}
 
-	// Add minimal stub for selectWaitState referenced only by pointer in sudog.
-	stubFile, err := parser.ParseFile(fset, "stubs.go", "package runtime\ntype selectWaitState struct{}\n", 0)
+	// Add minimal stubs for opaque pointer-only types referenced by g/sudog.
+	stubFile, err := parser.ParseFile(fset, "stubs.go", "package runtime\ntype selectWaitState struct{}\ntype rtTimer struct{}\n", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 				t.Fatal("failed to typecheck runtime overlay struct declarations")
 			}
 
-			// Verify runtime.g layout (224B on 64-bit, 160B on 32-bit).
+			// Verify runtime.g layout (232B on 64-bit, 164B on 32-bit).
 			gSz, gOffs := structLayout(t, pkg, sizes, "g")
 			assertOffset(t, "goroutine.g_size", tc.gOffs["g_size"], gSz)
 			for schemaKey, fieldName := range map[string]string{
@@ -375,6 +375,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 				"panic_on_fault": "panicOnFault",
 				"inline_wait":    "inlineWait",
 				"inline_leaf":    "inlineLeaf",
+				"timer":          "timer",
 			} {
 				assertOffset(t, "g."+fieldName, tc.gOffs[schemaKey], gOffs[fieldName])
 			}
