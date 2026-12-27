@@ -128,7 +128,8 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	nbJoin.Set(goir.Ret(c0.ID()))
 	_ = p.AddFunc(fbNoMem)
 
-	// 7. Two Mode-2 allocs sharing one non-terminal block -> conflict guard keeps second safely in b0.
+	// 7. Two Mode-2 allocs sharing one non-terminal block with surviving calls
+	//    -> BOTH split cleanly into bCold (0 allocs in b0)!
 	fbM2C := p.NewFuncBuilder("example.com/sub5b.Mode2ConflictGuard", p.AddFuncType([]goir.TypeID{boolT, valT, valT}, nil, directive.CallConvGo, false))
 	cb0 := fbM2C.NewBlock()
 	cbCold := fbM2C.NewBlock()
@@ -151,7 +152,7 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	_ = p.AddFunc(fbM2C)
 
 	// 8. Two Mode-2 allocs sharing the exact same call in a terminal BlockRet
-	//    -> shared matByVal guard keeps the second safely in b0.
+	//    -> BOTH materialize sequentially before the shared call (0 allocs in b0)!
 	fbTermC := p.NewFuncBuilder("example.com/sub5b.Mode2SharedTerminalCallGuard", p.AddFuncType([]goir.TypeID{boolT, valT, valT}, nil, directive.CallConvGo, false))
 	tb0 := fbTermC.NewBlock()
 	tbCold := fbTermC.NewBlock()
@@ -166,6 +167,32 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	tbCold.Set(goir.Ret())
 	tbFast.Set(goir.Ret())
 	_ = p.AddFunc(fbTermC)
+
+	// 9. Exact Mode-2 surviving-memory-op conflict guard: plan2's SSA-prefix
+	//    store is the SOLE memory op in plan1's non-terminal Mode-2 block, and
+	//    its single-pred successor has NO memory OpPhi, so plan2 MUST stay in b0
+	//    to avoid stranding plan1's materialized memory!
+	fbSoleMem := p.NewFuncBuilder("example.com/sub5b.Mode2SoleMemGuard", p.AddFuncType([]goir.TypeID{boolT, valT, valT}, []goir.TypeID{i64}, directive.CallConvGo, false))
+	sb0 := fbSoleMem.NewBlock()
+	sbCold := fbSoleMem.NewBlock()
+	sbNext := fbSoleMem.NewBlock()
+	sbFast := fbSoleMem.NewBlock()
+	sa1, sm1 := sb0.AddMemOp(goir.OpAlloc, fbSoleMem.InitMem(), 0, 0, valT, []goir.TypeID{ptrValT})
+	_, sm2 := sb0.AddMemOp(goir.OpStore, sm1.ID(), 0, 0, 0, nil, sa1[0].ID(), fbSoleMem.Param(1))
+	sa2, sm3 := sb0.AddMemOp(goir.OpAlloc, sm2.ID(), 0, 0, valT, []goir.TypeID{ptrValT})
+	_, sm4 := sb0.AddMemOp(goir.OpStore, sm3.ID(), 0, 0, 0, nil, sa2[0].ID(), fbSoleMem.Param(2))
+	sb0.Set(goir.If(fbSoleMem.Param(0), sbCold.BlockID(), sbFast.BlockID()))
+	sf1 := sbCold.AddOp(goir.OpFieldAddr, ptrUptr, ssa.NoValue, 1, 0, 0, sa1[0].ID())
+	su1 := sbCold.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, sf1.ID())
+	_, sm5 := sbCold.AddMemOp(goir.OpStore, sm4.ID(), 0, 0, 0, nil, sa2[0].ID(), fbSoleMem.Param(1))
+	sbCold.Set(goir.Plain(sbNext.BlockID()))
+	_, smCall := sbNext.AddCall(sm5.ID(), symUE, nil, su1.ID())
+	_, smSusp := sbNext.AddCall(smCall.ID(), symSusp, nil)
+	sld2 := sbNext.AddOp(goir.OpLoad, valT, smSusp.ID(), 0, 0, 0, sa2[0].ID())
+	sfl2 := sbNext.AddOp(goir.OpSelectN, i64, ssa.NoValue, 2, 0, 0, sld2.ID())
+	sbNext.Set(goir.Ret(sfl2.ID()))
+	sbFast.Set(goir.Ret(sbFast.AddConstInt(i64, 0).ID()))
+	_ = p.AddFunc(fbSoleMem)
 
 	if err := p.VerifyAndFreeze(); err != nil {
 		t.Fatalf("VerifyAndFreeze: %v", err)
@@ -187,6 +214,7 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 			{Sym: "example.com/sub5b.RejectMode2PureSucc", DirectCalls: []string{"example.com/sub5b.ueCall"}},
 			{Sym: "example.com/sub5b.Mode2ConflictGuard", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaNoEsc"}},
 			{Sym: "example.com/sub5b.Mode2SharedTerminalCallGuard", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaNoEscPair"}},
+			{Sym: "example.com/sub5b.Mode2SoleMemGuard", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ueCall"}},
 		},
 	}}, [32]byte{4})
 
@@ -220,12 +248,23 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	}
 
 	fnM2C := work.Func("example.com/sub5b.Mode2ConflictGuard")
-	if b0S, b0H := countAllocOpsInBlock(fnM2C, 0); b0S != 0 || b0H != 1 {
-		t.Fatalf("Mode2ConflictGuard want 1 split + 1 b0 heap alloc, got b0 stack=%d heap=%d:\n%s", b0S, b0H, fnM2C.String())
+	if b0S, b0H := countAllocOpsInBlock(fnM2C, 0); b0S != 0 || b0H != 0 {
+		t.Fatalf("Mode2ConflictGuard want both allocs split out of b0, got b0 stack=%d heap=%d:\n%s", b0S, b0H, fnM2C.String())
+	}
+	if allS, allH := countAllAllocOps(fnM2C); allS != 2 || allH != 0 {
+		t.Fatalf("Mode2ConflictGuard want 2 stack allocs in cold block, got stack=%d heap=%d:\n%s", allS, allH, fnM2C.String())
 	}
 
 	fnTermC := work.Func("example.com/sub5b.Mode2SharedTerminalCallGuard")
-	if b0S, b0H := countAllocOpsInBlock(fnTermC, 0); b0S != 0 || b0H != 1 {
-		t.Fatalf("Mode2SharedTerminalCallGuard want 1 split + 1 b0 heap alloc, got b0 stack=%d heap=%d:\n%s", b0S, b0H, fnTermC.String())
+	if b0S, b0H := countAllocOpsInBlock(fnTermC, 0); b0S != 0 || b0H != 0 {
+		t.Fatalf("Mode2SharedTerminalCallGuard want both allocs split out of b0, got b0 stack=%d heap=%d:\n%s", b0S, b0H, fnTermC.String())
+	}
+	if allS, allH := countAllAllocOps(fnTermC); allS != 2 || allH != 0 {
+		t.Fatalf("Mode2SharedTerminalCallGuard want 2 stack allocs before shared call, got stack=%d heap=%d:\n%s", allS, allH, fnTermC.String())
+	}
+
+	fnSole := work.Func("example.com/sub5b.Mode2SoleMemGuard")
+	if b0S, b0H := countAllocOpsInBlock(fnSole, 0); b0S+b0H != 1 {
+		t.Fatalf("Mode2SoleMemGuard want 1 split + 1 b0 alloc preserved by surviving-mem guard, got b0 stack=%d heap=%d:\n%s", b0S, b0H, fnSole.String())
 	}
 }

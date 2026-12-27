@@ -267,8 +267,13 @@ func buildResumeFunc(
 		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
 			stTID := fn.Value(plan.deferStateVal).TypeID()
 			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
-			stVal, mLoadSt := emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
-			_, mPush := fb.Block(b0).AddMemOp(goir.OpDeferPush, mLoadSt, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
+			var stVal ssa.ValueID
+			if plan.deferStateInline {
+				stVal = fb.Block(b0).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, framePtr).ID()
+			} else {
+				stVal, mCur = emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
+			}
+			_, mPush := fb.Block(b0).AddMemOp(goir.OpDeferPush, mCur, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
 			mCur = mPush.ID()
 		}
 	}

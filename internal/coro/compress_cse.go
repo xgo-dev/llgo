@@ -264,7 +264,7 @@ func rebuildCompressedFunc(
 				}
 				continue
 			}
-			if v.Op() == goir.OpSelectN && v.NumArgs() == 1 && ap != nil && ap.elimOp[v.ArgID(0)] {
+			if v.Op() == goir.OpSelectN && v.NumArgs() == 1 && ap != nil && ap.elimOp[v.ArgID(0)] && fn.Value(v.ArgID(0)).Op() == goir.OpAlloc {
 				if v.IsMemory() {
 					valMap[vid] = curMem
 				}

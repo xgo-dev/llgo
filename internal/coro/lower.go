@@ -488,7 +488,8 @@ func emitInitialColdSuspend(
 
 	// 3 & 4. Per-site direct spills of live values + dead pointer slot zeroing.
 	// If fn has a stack-allocated $deferState live across this suspend site,
-	// lazily promote a heap copy on this cold suspend edge before spilling it.
+	// copy it inline into the coroutine frame when eligible (zero heap alloc),
+	// or lazily promote a heap copy for >64B defer state.
 	var heapDeferState ssa.ValueID
 	if plan.deferStateVal != ssa.NoValue {
 		for _, origV := range site.LiveAcross {
@@ -499,22 +500,33 @@ func emitInitialColdSuspend(
 			if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
 				stTID := stOrig.Arg(0).AuxType()
 				stPtrTID := stOrig.TypeID()
-				heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
-				if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
-					heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-				}
-				heapDeferState = heapRes[0].ID()
 				stSz := h.pkg.Type(stTID).Size()
-				_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[origV])
-				m = mCopy.ID()
+				if plan.deferStateInline {
+					dsSlot := plan.valToSlot[origV]
+					dstPtr := b.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+dsSlot), 0, 0, framePtr).ID()
+					_, mCopy := b.AddMemOp(goir.OpMemCopy, m, stSz, 0, 0, nil, dstPtr, valMap[origV])
+					m = mCopy.ID()
+				} else {
+					heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
+					if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
+						heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+					}
+					heapDeferState = heapRes[0].ID()
+					_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[origV])
+					m = mCopy.ID()
+				}
 			}
 			break
 		}
 	}
 	// OpCoroAllocFrame returns zero-initialized frame memory, so dead pointer
 	// slots are already nil on initial suspend.
+	var skipSpill func(ssa.ValueID) bool
+	if plan.deferStateInline {
+		skipSpill = func(origV ssa.ValueID) bool { return origV == plan.deferStateVal }
+	}
 	var err error
-	m, err = emitSpillAndZeroDead(h, fb, bSusp, m, framePtr, site, plan, slotTIDs, nil, func(int32) bool { return true }, func(origV ssa.ValueID) (ssa.ValueID, error) {
+	m, err = emitSpillAndZeroDead(h, fb, bSusp, m, framePtr, site, plan, slotTIDs, skipSpill, func(int32) bool { return true }, func(origV ssa.ValueID) (ssa.ValueID, error) {
 		if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
 			return heapDeferState, nil
 		}

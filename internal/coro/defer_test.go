@@ -119,13 +119,26 @@ func TestLowerPreSuspendDeferExecutesInResume(t *testing.T) {
 	verifyUnlinkBeforeFree(t, fResUnwind)
 	verifyConditionalRetOutStore(t, fRes)
 
-	// Spilled *demo.PreSuspendDefer$deferState MUST be tracked in FrameLayout.PtrSlots and PtrBitmap!
+	// Small $deferState ({mask0 uint64, a0_0 *int64, a0_1 int64}) MUST be embedded
+	// inline inside FrameLayout (0 OpHeapAlloc on suspend) with exact GC PtrBitmap
+	// bit set ONLY at the pointer field word (offset + 8), NOT the mask word!
+	if got := countOp(fInit, goir.OpHeapAlloc); got != 0 {
+		t.Fatalf("expected 0 OpHeapAlloc in PreSuspendDefer with inline $deferState, got %d:\n%s", got, fInit.String())
+	}
 	fl := layouts["demo.PreSuspendDefer"]
 	if fl == nil || len(fl.PtrSlots()) != 1 {
-		t.Fatalf("expected 1 GC pointer slot for pre-suspend defer state, got %+v", fl)
+		t.Fatalf("expected 1 GC pointer slot for inline pre-suspend defer state, got %+v", fl)
 	}
-	if !fl.HasPtrAtWord(int(fl.PtrSlots()[0].Offset / fl.ABI.WordSize)) {
-		t.Fatalf("expected PtrBitmap bit set for defer state pointer slot @%d", fl.PtrSlots()[0].Offset)
+	if fl.PtrSlots()[0].Type.Kind() != goir.TypeStruct {
+		t.Fatalf("expected inline struct $deferState slot, got %s", fl.PtrSlots()[0].Type)
+	}
+	maskWord := int(fl.PtrSlots()[0].Offset / fl.ABI.WordSize)
+	ptrWord := maskWord + 1
+	if fl.HasPtrAtWord(maskWord) {
+		t.Fatalf("mask0 uint64 word %d must NOT be marked as GC pointer in PtrBitmap", maskWord)
+	}
+	if !fl.HasPtrAtWord(ptrWord) {
+		t.Fatalf("expected PtrBitmap bit set for inline defer arg ptr word %d (offset %d)", ptrWord, fl.PtrSlots()[0].Offset+fl.ABI.WordSize)
 	}
 }
 
@@ -188,9 +201,12 @@ func TestLowerConditionalDeferBeforeSuspend(t *testing.T) {
 	assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, 1)
 	assertNoTrivialPhis(t, fRes)
 
+	if got := countOp(out.Func("demo.CondDefer"), goir.OpHeapAlloc); got != 0 {
+		t.Fatalf("expected 0 OpHeapAlloc in CondDefer with inline $deferState, got %d:\n%s", got, out.Func("demo.CondDefer").String())
+	}
 	fl := layouts["demo.CondDefer"]
 	if fl == nil || len(fl.PtrSlots()) != 1 || len(fl.Slots) != 1 {
-		t.Fatalf("expected single spilled *CondDefer$deferState GC ptr slot in CondDefer layout, got %+v", fl)
+		t.Fatalf("expected single inline CondDefer$deferState GC ptr slot in CondDefer layout, got %+v", fl)
 	}
 	// AnalyzeFrame on frozen pkg must match Lower's layout!
 	roFL, err := coro.AnalyzeFrame(pkg, pkg.Func("demo.CondDefer"), facts, coro.Options{Mode: coro.ModeStackless})

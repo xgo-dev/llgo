@@ -66,9 +66,15 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	for _, origV := range site.LiveAcross {
 		slotIdx := e.plan.valToSlot[origV]
 		if e.ssa.isValDemanded(nid, origV) {
-			loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID(), e.plan.slotCast[slotIdx])
-			m = mLoad
-			e.bindLocal(nid, origV, loaded)
+			if e.plan.deferStateInline && origV == e.plan.deferStateVal {
+				stPtrTID := e.fn.Value(origV).TypeID()
+				stAddr := b.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+slotIdx), 0, 0, e.framePtr).ID()
+				e.bindLocal(nid, origV, stAddr)
+			} else {
+				loaded, mLoad := emitLoadSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx], e.fn.Value(origV).TypeID(), e.plan.slotCast[slotIdx])
+				m = mLoad
+				e.bindLocal(nid, origV, loaded)
+			}
 		}
 		if needClearPtrs && slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) &&
 			e.plan.layout.Slots[slotIdx].hasPtr && !e.plan.isPreservedPtrSlot(slotIdx) {
@@ -292,7 +298,9 @@ func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChil
 	var err error
 	m, err = emitSpillAndZeroDead(
 		h, e.fb, bResusp, m, e.framePtr, site, e.plan, e.slotTIDs,
-		func(origV ssa.ValueID) bool { return e.ssa.alreadyInFrame(nid, origV) },
+		func(origV ssa.ValueID) bool {
+			return (e.plan.deferStateInline && origV == e.plan.deferStateVal) || e.ssa.alreadyInFrame(nid, origV)
+		},
 		func(slotIdx int32) bool { return e.ssa.alreadyZeroSlot(nid, slotIdx) },
 		func(origV ssa.ValueID) (ssa.ValueID, error) {
 			return e.lookupAt(nid, segTuples, origV)
