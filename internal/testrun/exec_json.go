@@ -99,8 +99,10 @@ func buildTestBinaryArgsForDir(opts build.TestOptions, cfgDir string) []string {
 	if opts.Short {
 		args = append(args, "-test.short")
 	}
-	if opts.Timeout != "" {
-		args = append(args, "-test.timeout="+opts.Timeout)
+	if s := strings.TrimSpace(opts.Timeout); s != "" {
+		args = append(args, "-test.timeout="+s)
+	} else {
+		args = append(args, "-test.timeout="+defaultTestTimeout)
 	}
 	if opts.Parallel > 0 {
 		args = append(args, "-test.parallel="+strconv.Itoa(opts.Parallel))
@@ -139,6 +141,9 @@ func buildTestBinaryArgsForDir(opts build.TestOptions, cfgDir string) []string {
 	}
 	if s := strings.TrimSpace(opts.Trace); s != "" {
 		args = append(args, "-test.trace="+s)
+	}
+	if s := strings.TrimSpace(opts.CoverProfile); s != "" {
+		args = append(args, "-test.coverprofile="+s)
 	}
 	if len(opts.Args) > 0 {
 		args = append(args, opts.Args...)
@@ -265,6 +270,12 @@ func runTestBinaryWithOutput(
 			}
 		}
 		if passed {
+			if !stream && isTestCoverageEnabled(cfg) {
+				if covLine := extractCoverageSummaryLine(outBytes); covLine != "" {
+					fmt.Fprintf(cfg.Test.Stdout, "ok  \t%s\t%.3fs\t%s\n", tgt.pkgPath, dur.Seconds(), covLine)
+					return outBytes, dur, passed, nil
+				}
+			}
 			fmt.Fprintf(cfg.Test.Stdout, "ok  \t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
 		} else {
 			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())

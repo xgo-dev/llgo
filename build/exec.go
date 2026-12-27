@@ -203,8 +203,14 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if cfg.ForceEspClang {
 		args = append(args, "-force-esp-clang")
 	}
-	if cfg.Cover && subcmd == "test" {
+	if cfg.Cover {
 		args = append(args, "-cover")
+	}
+	if s := strings.TrimSpace(cfg.CoverMode); s != "" {
+		args = append(args, "-covermode="+s)
+	}
+	if len(cfg.CoverPkg) > 0 {
+		args = append(args, "-coverpkg="+strings.Join(cfg.CoverPkg, ","))
 	}
 	if cfg.PGOProfile != "" {
 		args = append(args, "-pgo="+cfg.PGOProfile)
@@ -304,6 +310,9 @@ func appendTestExecArgs(args []string, opts TestOptions) []string {
 	}
 	if opts.Trace != "" {
 		args = append(args, "-trace="+opts.Trace)
+	}
+	if opts.CoverProfile != "" {
+		args = append(args, "-coverprofile="+opts.CoverProfile)
 	}
 	return args
 }

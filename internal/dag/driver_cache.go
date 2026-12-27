@@ -311,6 +311,10 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 }
 
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
+	return computeCodegenConfigDigestWithPGO(spec, cfg, gcName, coroMode, [32]byte{})
+}
+
+func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode, pgoDigest [32]byte) [32]byte {
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
@@ -341,7 +345,7 @@ func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName stri
 	})
 	var out [32]byte
 	h.Sum(out[:0])
-	return out
+	return mixCodegenPGOAndCoverDigest(out, cfg, pgoDigest)
 }
 
 func estimateGoIRBytes(p *goir.Package) int64 {

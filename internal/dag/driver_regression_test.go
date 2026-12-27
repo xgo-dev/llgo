@@ -347,8 +347,8 @@ func TestRegression_DriverFlagsTestAndTrim(t *testing.T) {
 	if len(tRes) != 1 || !tRes[0].Passed || !tRes[0].NoTestFiles || tRes[0].PkgPath != "example.com/notests" {
 		t.Fatalf("unexpected Driver.Test result for no-test package: %+v", tRes)
 	}
-	if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{Cover: true}, "."); err == nil || !strings.Contains(err.Error(), "-cover") {
-		t.Fatalf("expected explicit -cover error, got %v", err)
+	if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{Cover: true, CoverMode: "bogus"}, "."); err == nil || !strings.Contains(err.Error(), "-cover") {
+		t.Fatalf("expected explicit -covermode error, got %v", err)
 	}
 	if _, _, err := drv.BuildWithMetrics(context.Background(), build.Config{PGOProfile: "cpu.prof"}, "."); err == nil || !strings.Contains(err.Error(), "-pgo") {
 		t.Fatalf("expected explicit -pgo error, got %v", err)
