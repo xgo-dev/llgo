@@ -21,7 +21,7 @@ var (
 //
 //go:nosplit
 func rtIsExtG(gp *g) bool {
-	return gp != nil && gp.isMain && !gp.isMainCoro && gp.m != nil && gp.m.id < 0
+	return gp != nil && gp.isMain && rtAtomicLoad32(&gp.isMainCoro) == 0 && gp.m != nil && gp.m.id < 0
 }
 
 // rtNeedsDirectMPark reports whether gp must park synchronously on its own
@@ -357,7 +357,7 @@ func rtMaxSpinningMs(np int32) uint32 {
 //
 //go:nosplit
 func rtFinishMainG(gp *g) {
-	if gp == nil || !gp.isMainCoro {
+	if gp == nil || rtAtomicLoad32(&gp.isMainCoro) == 0 {
 		return
 	}
 	if gp.lockedCount > 0 {
@@ -424,11 +424,11 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	gp.gcFrame = nil
 	gp.goexitPending = false
 	gp.goexitForceKill = false
-	gp.isMainCoro = true
 	gp.status = gRunnable
 	rtAtomicStoreRelaxed32(&rtMainDone, 0)
 	rtAtomicStoreRelaxed32(&rtMainExited, 0)
 	rtAtomicStoreRelaxed32(&rtMainGoexited, 0)
+	rtAtomicStore32(&gp.isMainCoro, 1)
 
 	prevActive := mp.activeLoop
 	mp.activeLoop = true
@@ -469,7 +469,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	_ = rtAtomicLoad32(&rtMainDone)
 	rtPreemptLeaveDispatch(mp, dispTracked)
 	mp.activeLoop = prevActive
-	gp.isMainCoro = false
+	rtAtomicStore32(&gp.isMainCoro, 0)
 	t.curG = unsafe.Pointer(gp)
 	rtAtomicStoreSeq32(&rtMainExited, 1)
 	osFutexWake(&rtMainExited, 0x7fffffff)

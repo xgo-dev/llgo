@@ -167,11 +167,11 @@ const (
 	cframeRetSizeMask  uint32  = 0xFFFF << cframeRetSizeShift
 	cframeRetBufBytes  uintptr = 64
 
-	gIdle     uint32 = 0
-	gRunnable uint32 = 1
-	gRunning  uint32 = 2
-	gWaiting  uint32 = 3
-	gDead     uint32 = 4
+	gIdle     uint8 = 0
+	gRunnable uint8 = 1
+	gRunning  uint8 = 2
+	gWaiting  uint8 = 3
+	gDead     uint8 = 4
 
 	gParkNone    uint32 = 0
 	gParkParking uint32 = 1
@@ -222,18 +222,18 @@ type g struct {
 	param             unsafe.Pointer
 	coroArg           *coro
 	profLabels        unsafe.Pointer
-	status            uint32
+	isMainCoro        uint32 // 1 while rtSched.mainG runs as stackless coroutine (atomic)
 	parkState         uint32
 	lockedCount       uint32
 	lockedParked      uint32
 	mParkFutex        uint32
 	pollErr           int32
+	status            uint8
 	waitReason        uint8
 	parked            bool
 	goexitPending     bool
 	goexitForceKill   bool
 	isMain            bool
-	isMainCoro        bool
 	isCoro            bool
 	started           bool
 	hasArg            bool
@@ -298,7 +298,7 @@ func rtCurrentM() *mState {
 //go:nosplit
 func rtCurrentG() *g {
 	t := rtCurTLS()
-	if t.curG == nil && t.m != nil && t.m.isMain && !rtSched.mainG.isMainCoro {
+	if t.curG == nil && t.m != nil && t.m.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
 		t.curG = unsafe.Pointer(&rtSched.mainG)
 	}
 	return (*g)(t.curG)
@@ -312,10 +312,10 @@ func rtCanSuspend() bool {
 		return false
 	}
 	gp := (*g)(t.curG)
-	if gp == nil && mp.isMain && !rtSched.mainG.isMainCoro {
+	if gp == nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
 		gp = &rtSched.mainG
 	}
-	return gp != nil && (!gp.isMain || gp.isCoro || gp.isMainCoro) && gp.lockedCount == 0
+	return gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
 }
 
 //go:nosplit
@@ -575,7 +575,7 @@ func goreadyMode(gp *g, next bool) {
 		}
 		return
 	}
-	if gp.isMain && !gp.isMainCoro {
+	if gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0 {
 		if rtMultiM != 0 {
 			rtWakeMainM()
 		}
