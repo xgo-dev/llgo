@@ -11,7 +11,11 @@
 #include <string.h>
 
 #include "sdkconfig.h"
+#if __has_include("include.h")
+#include "include.h"
+#else
 #include "esp_wifi.h"
+#endif
 #include "esp_now.h"
 
 enum { EN_EV_RECV = 1, EN_EV_SEND_DONE = 2 };
