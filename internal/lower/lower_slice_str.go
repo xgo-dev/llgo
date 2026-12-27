@@ -483,6 +483,7 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, p)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, l)
+		fl.registerBaseOf(s2, p)
 		fl.bindSingleOrTuple(v, s2)
 		return nil
 
@@ -498,6 +499,7 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, p)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, l)
 		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, l)
+		fl.registerBaseOf(s3, p)
 		fl.bindSingleOrTuple(v, s3)
 		return nil
 
