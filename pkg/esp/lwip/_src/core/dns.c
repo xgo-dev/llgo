@@ -313,8 +313,11 @@ static struct udp_pcb        *dns_pcbs[DNS_MAX_SOURCE_PORTS];
 #if ((LWIP_DNS_SECURE & LWIP_DNS_SECURE_RAND_SRC_PORT) != 0)
 static u8_t                   dns_last_pcb_idx;
 #endif
-static u8_t                   dns_seqno;
-static struct dns_table_entry dns_table[DNS_TABLE_SIZE];
+/* The resolver table parks in the PSRAM NOLOAD section: CPU-only lookup
+ * state, first touched after the PSRAM bring-up (coex SRAM budget). */
+static u8_t                   dns_seqno __attribute__((section(".psram_bss.lwipdns")));
+static struct dns_table_entry dns_table[DNS_TABLE_SIZE]
+    __attribute__((section(".psram_bss.lwipdns")));
 static struct dns_req_entry   dns_requests[DNS_MAX_REQUESTS];
 static ip_addr_t              dns_servers[DNS_MAX_SERVERS];
 

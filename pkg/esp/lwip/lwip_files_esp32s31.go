@@ -7,7 +7,7 @@ package lwip
 const LLGoFiles = "-I${LLGO_PKG_DIR}/_src/include " +
 	"-I${LLGO_PKG_DIR}/_include " +
 	"-include sys/fcntl.h " +
-	"-DLP_SRAM_POOL_BYTES=(8u*1024u) " +
+	"-DLP_SRAM_POOL_BYTES=0u " +
 	"-Wno-unused-but-set-variable -Wno-unused-function -Wno-unused-variable -Wno-address-of-packed-member: " +
 	"_wrap/sys_arch.c; _wrap/psram_heap.c; _wrap/dhcps.c; _wrap/netif_wifi.c; _wrap/net_glue.c; _wrap/wrap.c; " +
 	"_src/core/altcp.c; _src/core/altcp_alloc.c; _src/core/altcp_tcp.c; " +

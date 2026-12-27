@@ -540,8 +540,8 @@ void llgo_osal_log_writev(unsigned int level, const char *tag, const char *forma
  * without flooding the log.
  */
 void llgo_osal_note_stub(const char *what) {
-    static const char *s_seen[16];
-    static int s_count[16];
+    static const char *s_seen[16] __attribute__((section(".psram_bss.osaldiag")));
+    static int s_count[16] __attribute__((section(".psram_bss.osaldiag")));
     static int s_n;
     char buf[64];
     for (int i = 0; i < s_n; i++) {
@@ -609,8 +609,11 @@ volatile uint32_t llgo_osal_alloc_max;
  * coalescing/splitting code path is gone here. The ROM derives descriptor
  * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
  * prefix space absorbs that convention. Freed pool pointers are ignored.
- * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
-#define WIFI_SRAM_SIZE (64u * 1024u)
+ * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window.
+ * The measured watermark after Start + a 16-AP Scan is ~33.5 KiB, and the
+ * WPA 4-way handshake adds another frame's worth of buffers on top: 60 KiB
+ * covers association + handshake without starving the coex SRAM window. */
+#define WIFI_SRAM_SIZE (60u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
@@ -1110,12 +1113,16 @@ volatile uint32_t llgo_osal_coextbl_snap_n;
 volatile uint32_t llgo_osal_slot_free_n[3];
 volatile uint32_t llgo_osal_slot_free_ra[3];
 #define COEXTBL_SNAP 64
-static volatile uint32_t s_coextbl_snap[COEXTBL_SNAP];
-static volatile uint32_t s_coextbl_val[COEXTBL_SNAP];
-static volatile uint32_t s_coextbl_nf[COEXTBL_SNAP];
-static volatile uint32_t s_coextbl_nfv[COEXTBL_SNAP];
-static volatile uint32_t s_coextbl_wf[COEXTBL_SNAP];
-static volatile uint32_t s_coextbl_sig[COEXTBL_SNAP];
+/* Diagnostic snapshot rings park in the PSRAM NOLOAD section: written
+ * from CPU0 fiber context only, never read by the controller's inquiry
+ * path (the engine reads the ROM tables directly; these are copies). */
+#define OSAL_DIAG_BSS __attribute__((section(".psram_bss.osaldiag")))
+static volatile uint32_t s_coextbl_snap[COEXTBL_SNAP] OSAL_DIAG_BSS;
+static volatile uint32_t s_coextbl_val[COEXTBL_SNAP] OSAL_DIAG_BSS;
+static volatile uint32_t s_coextbl_nf[COEXTBL_SNAP] OSAL_DIAG_BSS;
+static volatile uint32_t s_coextbl_nfv[COEXTBL_SNAP] OSAL_DIAG_BSS;
+static volatile uint32_t s_coextbl_wf[COEXTBL_SNAP] OSAL_DIAG_BSS;
+static volatile uint32_t s_coextbl_sig[COEXTBL_SNAP] OSAL_DIAG_BSS;
 void llgo_osal_coextbl_note(void) {
     uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
     uint32_t v = (slot >= 0x2f000000u && slot < 0x2f080000u)
@@ -1151,7 +1158,7 @@ void llgo_osal_coextbl_dump(void) {
         /* ieee80211_timer_process dispatch table: sig -> cb for non-NULL
          * entries. The GROUP base pointer for sig=8 stays raw: the table
          * is only partially populated, so no field walks. */
-        static char tb[240];
+        static char tb[240] OSAL_DIAG_BSS;
         int n2 = 0;
         n2 += snprintf(tb, sizeof tb, "wifi-raw: tdisp");
         for (int i = 0; i < 0x2e; i++) {
@@ -1235,7 +1242,7 @@ volatile uint32_t llgo_osal_minternal_last;
  * call site and size. */
 #define ALLOC_RING_N 64
 volatile uint32_t llgo_osal_alloc_ring_n;
-volatile uint32_t llgo_osal_alloc_ring[ALLOC_RING_N][3];
+volatile uint32_t llgo_osal_alloc_ring[ALLOC_RING_N][3] OSAL_DIAG_BSS;
 static void alloc_ring_note(uint32_t ra, uint32_t size, void *p) {
     uint32_t i = llgo_osal_alloc_ring_n++ % ALLOC_RING_N;
     llgo_osal_alloc_ring[i][0] = ra;
@@ -1253,7 +1260,7 @@ static void alloc_ring_note(uint32_t ra, uint32_t size, void *p) {
 #define LLGO_OSAL_MINTERNAL_PREFIX 0u
 #define MI_RING_N 64
 volatile uint32_t llgo_osal_mi_ring_n;
-volatile uint32_t llgo_osal_mi_ring[MI_RING_N][3];
+volatile uint32_t llgo_osal_mi_ring[MI_RING_N][3] OSAL_DIAG_BSS;
 static void mi_ring_note(uint32_t ra, uint32_t size, void *ret) {
     uint32_t i = llgo_osal_mi_ring_n++ % MI_RING_N;
     llgo_osal_mi_ring[i][0] = ra;
@@ -1440,7 +1447,7 @@ int llgo_osal_get_time(void *t);
  * at effectively 1 ms granularity. Armed from Go around wifi.Connect. */
 #define RXPOL_RING_N 48
 static volatile int s_rxpol_armed;
-static uint32_t s_rxpol_ring[RXPOL_RING_N][7];
+static uint32_t s_rxpol_ring[RXPOL_RING_N][7] OSAL_DIAG_BSS;
 static volatile uint32_t s_rxpol_ring_n;
 static uint32_t s_rxpol_last[6];
 static int s_rxpol_last_valid;
@@ -1848,7 +1855,11 @@ void llgo_osal_phy_enable(void) {
         /* No NVS (P1 stubs): no stored calibration data -> full calibration,
          * exactly IDF's first-boot path. The cal record is dropped instead of
          * persisted; every boot recalibrates. */
-        static esp_phy_calibration_data_t s_phy_cal_buf;
+        /* PSRAM NOLOAD: touches happen after the chip bring-up zeroed the
+         * section (phy_enable runs after psram init in both the wifi-only
+         * and the bt-first flows). */
+        static esp_phy_calibration_data_t s_phy_cal_buf
+            __attribute__((section(".psram_bss.phytmp")));
         esp_phy_calibration_data_t *cal = &s_phy_cal_buf;
         memset(cal, 0, sizeof(*cal));
         ets_printf("[phyen] cal=%p\n", (void *)cal);
@@ -2297,10 +2308,10 @@ int coex_configure_preemption_end_cb(bool is_register, int (*cb)(uint32_t)) { (v
  * hook (llgo_osal_schm_trace_dump). This makes the phase rotation and the
  * callback selection visible without gdb. */
 #define SCHMTRACE_N 32
-static uint8_t s_schm_tag[SCHMTRACE_N];
-static uint32_t s_schm_a0[SCHMTRACE_N];
-static uint32_t s_schm_a1[SCHMTRACE_N];
-static int32_t s_schm_ret[SCHMTRACE_N];
+static uint8_t s_schm_tag[SCHMTRACE_N] OSAL_DIAG_BSS;
+static uint32_t s_schm_a0[SCHMTRACE_N] OSAL_DIAG_BSS;
+static uint32_t s_schm_a1[SCHMTRACE_N] OSAL_DIAG_BSS;
+static int32_t s_schm_ret[SCHMTRACE_N] OSAL_DIAG_BSS;
 static volatile uint32_t s_schm_n;
 void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret);
 static void schm_rec(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) {
@@ -2332,8 +2343,8 @@ void llgo_osal_schm_ring_get(uint32_t *out_n, uint8_t *out_tag,
  * so the transient NULL window around the deinit/init rebuild is visible
  * after the fact. */
 #define WDEVRING_N 64
-static uint32_t s_wdev_wf[WDEVRING_N];
-static uint32_t s_wdev_f4d0[WDEVRING_N];
+static uint32_t s_wdev_wf[WDEVRING_N] OSAL_DIAG_BSS;
+static uint32_t s_wdev_f4d0[WDEVRING_N] OSAL_DIAG_BSS;
 static volatile uint32_t s_wdev_n;
 static uint32_t s_wdev_last_wf;
 static uint32_t s_wdev_last_f4d0 = 0xdeadbeefu;

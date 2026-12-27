@@ -28,21 +28,27 @@ extern void llgo_dhcps_stop(void);
 #define TX_FRAME_MAX  1600
 #define TX_RING_SLOTS 1
 
-static struct netif s_sta_netif;
-static int s_netif_added;
-static uint8_t s_mac[6];
-static uint32_t s_last_ip;
-static struct netif s_ap_netif;
-static int s_ap_netif_added;
-static uint8_t s_ap_mac[6];
+/* Netif state and the traffic counters park in the PSRAM NOLOAD section:
+ * lwip state is CPU-only traffic (the WiFi blob's RX path copies into
+ * pbufs; no DMA descriptor points into lwip memory). The TX ring stays in
+ * SRAM: its slot pointer is handed to esp_wifi_internal_tx, which DMAs
+ * from it asynchronously. */
+#define LWIP_PSRAM_BSS __attribute__((section(".psram_bss.lwipnetif")))
+static struct netif s_sta_netif LWIP_PSRAM_BSS;
+static int s_netif_added LWIP_PSRAM_BSS;
+static uint8_t s_mac[6] LWIP_PSRAM_BSS;
+static uint32_t s_last_ip LWIP_PSRAM_BSS;
+static struct netif s_ap_netif LWIP_PSRAM_BSS;
+static int s_ap_netif_added LWIP_PSRAM_BSS;
+static uint8_t s_ap_mac[6] LWIP_PSRAM_BSS;
 static uint8_t s_tx_ring[TX_RING_SLOTS][TX_FRAME_MAX];
 static uint32_t s_tx_next;
 
-static volatile uint32_t s_tx_frames;
-static volatile uint32_t s_tx_errors;
-static volatile uint32_t s_rx_frames;
-static volatile uint32_t s_rx_drop_pool;
-static volatile uint32_t s_rx_drop_mbox;
+static volatile uint32_t s_tx_frames LWIP_PSRAM_BSS;
+static volatile uint32_t s_tx_errors LWIP_PSRAM_BSS;
+static volatile uint32_t s_rx_frames LWIP_PSRAM_BSS;
+static volatile uint32_t s_rx_drop_pool LWIP_PSRAM_BSS;
+static volatile uint32_t s_rx_drop_mbox LWIP_PSRAM_BSS;
 
 static void
 lwip_rx_hook(const void *buf, uint16_t len)

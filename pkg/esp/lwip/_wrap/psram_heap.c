@@ -55,7 +55,9 @@ extern uint8_t __psram_bss_end[] __attribute__((weak));
 #define LP_SRAM_POOL_BYTES (48u * 1024u)
 #endif
 
+#if LP_SRAM_POOL_BYTES > 0
 static uint8_t s_lwip_sram_pool[LP_SRAM_POOL_BYTES] __attribute__((aligned(16)));
+#endif
 
 static uint8_t *lp_pool;
 static size_t   lp_pool_cap;
@@ -67,8 +69,13 @@ static int lp_in_pool(const void *p) {
 }
 
 static int lp_in_sram(const void *p) {
+#if LP_SRAM_POOL_BYTES > 0
     const uint8_t *b = (const uint8_t *)p;
     return b >= s_lwip_sram_pool && b < s_lwip_sram_pool + sizeof(s_lwip_sram_pool);
+#else
+    (void)p;
+    return 0;
+#endif
 }
 
 /* Locking rides lwip's own critical section (sys_arch.c): portable across
@@ -208,6 +215,7 @@ static int lp_ensure(void) {
             lp_free_list = lp_pool;
             ok = 1;
         } else {
+#if LP_SRAM_POOL_BYTES > 0
             /* No PSRAM (esp32c3flash): serve out of the static SRAM pool
              * with the same allocator. Blocks stay outside the GC heap. */
             lp_pool = s_lwip_sram_pool;
@@ -217,6 +225,11 @@ static int lp_ensure(void) {
             LP_FREE_NEXT(lp_pool) = NULL;
             lp_free_list = lp_pool;
             ok = 1;
+#else
+            /* No SRAM fallback pool on this target (the f-flash world
+             * always has the PSRAM heap, so the pool would be dead .bss). */
+            ok = 0;
+#endif
         }
         lp_psram_ok = ok;
     }

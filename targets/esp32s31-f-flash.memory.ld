@@ -77,6 +77,19 @@ SECTIONS
   {
     __psram_bss_start = .;
     *(.psram_bss*)
+    /* Inert net80211 module state: the 802.11 TWT/mesh/NAN management
+     * blocks, the NVS config mirror, and the rx-trigger test scaffolding
+     * are CPU-only and idle in the coex flows - their storage joins the
+     * PSRAM section ahead of the .bss wildcard in the app script. */
+    *(.bss.s_dp)
+    *(.bss.btwt_setup_timer)
+    *(.bss.s_wifi_nvs)
+    *(.bss.test_rx_trig_bfrp)
+    *(.bss.s_sd)
+    *(.bss.s_ni)
+    *(.bss.attr_buf.0)
+    *(.bss.itwt_information_timer)
+    *(.bss.esp_mesh_quick_funcs)
     __psram_bss_end = .;
   } > psram_seg
 }

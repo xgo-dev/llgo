@@ -119,10 +119,16 @@ typedef struct {
     uint8_t addr[6];
 } ctrl_slot_t;
 
-static ctrl_slot_t s_ctrl[CTRL_SLOTS];
-static volatile uint32_t s_ctrl_head; /* producer side: BTC task only */
-static volatile uint32_t s_ctrl_tail; /* consumer side: Go poller only */
-static volatile uint32_t s_ctrl_drop; /* producer-owned counter */
+/* Host-side mailboxes park in the PSRAM NOLOAD section: the BTC task is a
+ * CPU0-hosted context and the controller never touches these, the same
+ * passenger class as the a2dpsrc PCM ring. The f-flash .psram_bss window
+ * zeroes at chip bring-up inside bt.Init, before any first touch. */
+#define BT_PSRAM_BSS __attribute__((section(".psram_bss.btmail")))
+
+static ctrl_slot_t s_ctrl[CTRL_SLOTS] BT_PSRAM_BSS;
+static volatile uint32_t s_ctrl_head BT_PSRAM_BSS; /* producer side: BTC task only */
+static volatile uint32_t s_ctrl_tail BT_PSRAM_BSS; /* consumer side: Go poller only */
+static volatile uint32_t s_ctrl_drop BT_PSRAM_BSS; /* producer-owned counter */
 
 /* ---- SPP data ring ---- */
 
@@ -136,14 +142,16 @@ typedef struct {
     uint8_t data[SPP_DATA_CAP];
 } data_slot_t;
 
-static data_slot_t s_data[SPP_DATA_SLOTS];
-static volatile uint32_t s_data_head; /* producer side: BTC task only */
-static volatile uint32_t s_data_tail; /* consumer side: Go reader only */
-static volatile uint32_t s_data_drop; /* producer-owned counter */
+/* The SPP RX slot ring is streaming-time payload staging (the a2dpsrc PCM
+ * ring class): the reset path re-zeroes the used flags before reuse. */
+static data_slot_t s_data[SPP_DATA_SLOTS] BT_PSRAM_BSS;
+static volatile uint32_t s_data_head BT_PSRAM_BSS; /* producer side: BTC task only */
+static volatile uint32_t s_data_tail BT_PSRAM_BSS; /* consumer side: Go reader only */
+static volatile uint32_t s_data_drop BT_PSRAM_BSS; /* producer-owned counter */
 
 /* The Go poller's seen-snapshot of the drop counters (consumer side only). */
-static uint32_t s_drop_seen_ctrl;
-static uint32_t s_drop_seen_data;
+static uint32_t s_drop_seen_ctrl BT_PSRAM_BSS;
+static uint32_t s_drop_seen_data BT_PSRAM_BSS;
 
 /* ctrl_push publishes one lifecycle event. BTC task context. Non-static on
  * purpose: the a2dp sister glue (bt_glue_a2dp.c, same main component)
@@ -205,16 +213,16 @@ static void data_push(uint32_t handle, int len, const uint8_t *data)
  * semaphore, llgo_bt_deinit takes it before touching the host. The wait is a
  * one-shot freeze of the llgo task inside a C call - the same class as the
  * OS-semaphore park inside esp_bluedroid_enable/disable themselves. */
-static SemaphoreHandle_t s_uninit_sem;
+static SemaphoreHandle_t s_uninit_sem BT_PSRAM_BSS;
 
 extern int ets_printf(const char *, ...);
 
 /* ACL handle of the live link (from the ACL connect-complete event):
  * lets SPPDisconnect tear the ACL down with the session (see
  * llgo_bt_spp_disconnect). */
-static volatile uint16_t s_acl_handle;
-static uint8_t s_last_peer[6];
-static volatile int32_t s_last_peer_valid;
+static volatile uint16_t s_acl_handle BT_PSRAM_BSS;
+static uint8_t s_last_peer[6] BT_PSRAM_BSS;
+static volatile int32_t s_last_peer_valid BT_PSRAM_BSS;
 
 static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 {
@@ -284,7 +292,7 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
  * link loss behind an SPP close (status in the 0x100+ HCI range). Adding
  * discovery/pairing later means new cases here and new kinds in bt.go,
  * nothing else. */
-static volatile int32_t s_acl_links;
+static volatile int32_t s_acl_links BT_PSRAM_BSS;
 
 
 
@@ -350,7 +358,7 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 
 /* Non-static: the a2dp sister glue gates its control calls on it too. */
 volatile int32_t s_ready;
-static StaticSemaphore_t s_uninit_sem_buf;
+static StaticSemaphore_t s_uninit_sem_buf BT_PSRAM_BSS;
 
 /* Bring-up stage bookkeeping. Init can fail between stages, and without a
  * record of how far it got the intermediate state is unrecoverable: a retry
@@ -363,8 +371,8 @@ static StaticSemaphore_t s_uninit_sem_buf;
 #define BT_STAGE_CTRL_EN   2 /* controller enabled (BTDM) */
 #define BT_STAGE_HOST_INIT 3 /* esp_bluedroid_init done */
 #define BT_STAGE_READY     4 /* bluedroid enabled, GAP registered */
-static volatile int32_t s_stage;
-static volatile int32_t s_spp_up; /* the SPP profile came up (SPPListen) */
+static volatile int32_t s_stage BT_PSRAM_BSS;
+static volatile int32_t s_spp_up BT_PSRAM_BSS; /* the SPP profile came up (SPPListen) */
 
 /* Tear down whatever came up, in reverse order. Best-effort: every step
  * runs regardless of the previous one's result, and the first error is
@@ -537,7 +545,7 @@ int32_t llgo_bt_deinit(void)
 
 /* ---- GAP control ---- */
 
-static char s_dev_name[ESP_BT_GAP_MAX_BDNAME_LEN + 1]; /* async-read storage */
+static char s_dev_name[ESP_BT_GAP_MAX_BDNAME_LEN + 1] BT_PSRAM_BSS; /* async-read storage */
 
 int32_t llgo_bt_set_name(const uint8_t *name, int32_t len)
 {
@@ -600,7 +608,7 @@ int32_t llgo_bt_spp_init(void)
     return err;
 }
 
-static char s_srv_name[65]; /* async-read storage (see llgo_bt_set_name) */
+static char s_srv_name[65] BT_PSRAM_BSS; /* async-read storage (see llgo_bt_set_name) */
 
 int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
 {

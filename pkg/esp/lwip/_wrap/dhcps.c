@@ -46,7 +46,8 @@ typedef struct {
 
 static struct udp_pcb *s_pcb;
 static struct netif   *s_ap_if;
-static dhcps_lease_t   s_leases[DHCPS_MAX_LEASES];
+static dhcps_lease_t   s_leases[DHCPS_MAX_LEASES]
+    __attribute__((section(".psram_bss.lwipdhcp"))); /* AP-only staging, PSRAM park */
 
 /* 192.168.4.<octet> in network byte order. */
 static inline uint32_t ap_ip_be(uint8_t last_octet) {
@@ -128,7 +129,7 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                        const ip_addr_t *addr, u16_t port)
 {
     (void)arg; (void)addr; (void)port;
-    static uint8_t pkt[576];
+    static uint8_t pkt[576] __attribute__((section(".psram_bss.lwipdhcp")));
 
     if (p == NULL) return;
     if (p->tot_len < 240) {

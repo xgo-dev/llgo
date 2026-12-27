@@ -635,7 +635,7 @@ static struct {
     uint32_t size;
     uint32_t blocks[OSAL_REC_BUCKET_CAP];
     int top;
-} s_rec_buckets[OSAL_REC_BUCKET_N] OSAL_PSRAM_BSS;
+} s_rec_buckets[OSAL_REC_BUCKET_N] __attribute__((section(".psram_bss.recbuckets")));
 
 static void osal_rec_note(uint32_t ptr, uint32_t size) {
     uint32_t i = s_rec_ring_i++ % OSAL_REC_RING_N;

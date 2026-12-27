@@ -28,7 +28,11 @@ import (
 // slot plus 12 single slots, matching the dozen-plus radio fibers) is the
 // largest pool that still leaves the collector a usable SRAM share; slots
 // that run out fall back to the collector heap.
-var s31FiberPool [112 * 1024]byte
+// 13 slots of the configured 8 KiB goroutine stack (1 double + 12 single):
+// the coexistence build needs the SRAM for the GC seed window. A spawn
+// beyond the pool falls back to the collector heap with the loud
+// [fiberpool] hint.
+var s31FiberPool [13 * 8192]byte
 
 // Slot layout is derived from goroutineStackSize at init, so one array
 // serves every -goroutine-stack-size build: one double-size slot hosts the

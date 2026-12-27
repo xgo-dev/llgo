@@ -41,9 +41,11 @@ static void blob_cb_noop(void) { }
 #define NET80211_FUNCS_MAX_ENTRIES  128
 #define PHY_FUNCS_TABLE_WORDS  166
 #if ESPRADIO_RELOCATE_BLOB_TABLES
-static uint32_t s_pp_wdev_save[PP_WDEV_FUNCS_ENTRIES];
-static uint32_t s_net80211_funcs_save[NET80211_FUNCS_MAX_ENTRIES];
-static uint32_t s_phyFuns_save[PHY_FUNCS_TABLE_WORDS];
+/* Restore-path saves park in the PSRAM NOLOAD section: read from CPU0
+ * only, never DMA targets (coex SRAM budget). */
+static uint32_t s_pp_wdev_save[PP_WDEV_FUNCS_ENTRIES] __attribute__((section(".psram_bss.radiosave")));
+static uint32_t s_net80211_funcs_save[NET80211_FUNCS_MAX_ENTRIES] __attribute__((section(".psram_bss.radiosave")));
+static uint32_t s_phyFuns_save[PHY_FUNCS_TABLE_WORDS] __attribute__((section(".psram_bss.radiosave")));
 #endif
 extern void *g_phyFuns;
 

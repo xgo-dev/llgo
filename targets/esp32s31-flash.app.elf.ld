@@ -22,7 +22,7 @@ STACK_SIZE = 8K;
 
 /* SRAM kept for the Go collector heap above the OSAL SRAM arena (the arena
    window is carved from the slack between .bss and this reserve). */
-OSAL_ARENA_HEAP_RESERVE = 48K;
+OSAL_ARENA_HEAP_RESERVE = 24K;
 
 /* Default entry point */
 ENTRY(_start)

@@ -103,7 +103,10 @@ struct etharp_entry {
   u8_t state;
 };
 
-static struct etharp_entry arp_table[ARP_TABLE_SIZE];
+/* The ARP table parks in the PSRAM NOLOAD section: CPU-only lookup
+ * state, first touched after the PSRAM bring-up (coex SRAM budget). */
+static struct etharp_entry arp_table[ARP_TABLE_SIZE]
+    __attribute__((section(".psram_bss.lwiparp")));
 
 #if !LWIP_NETIF_HWADDRHINT
 static netif_addr_idx_t etharp_cached_entry;

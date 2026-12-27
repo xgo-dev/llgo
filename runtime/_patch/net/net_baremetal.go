@@ -95,7 +95,10 @@ const (
 	lwipENOTCONN     = 128
 
 	lwipPollQuantumMs = 20
-	lwipMaxFDs        = 64
+	// The C side's socket table caps out at MEMP_NUM_NETCONN (12, lwipopts.h),
+	// so 16 slots cover every descriptor with margin; the array is static
+	// .bss and the coexistence build's SRAM budget is tight.
+	lwipMaxFDs = 16
 )
 
 type lwipFDState struct {
