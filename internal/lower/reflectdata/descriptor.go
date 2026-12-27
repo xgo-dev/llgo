@@ -109,9 +109,9 @@ func isComparable(t goir.Type) bool {
 		return false
 	}
 	switch t.Kind() {
-	case goir.TypeSlice, goir.TypeMap, goir.TypeFunc:
+	case goir.TypeSlice, goir.TypeMap, goir.TypeFunc, goir.TypeVector:
 		return false
-	case goir.TypeArray, goir.TypeVector:
+	case goir.TypeArray:
 		return isComparable(t.Elem())
 	case goir.TypeStruct:
 		for i := range t.NumFields() {

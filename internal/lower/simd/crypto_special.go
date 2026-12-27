@@ -50,7 +50,7 @@ func (e *Emitter) lowerARM64PMULL(cs callSpec, sh vecShape) (ssa.ValueID, bool) 
 		e.SeenFuncs[helperSym] = true
 		hFn := e.CGU.AddFunc(lir.FuncSpec{
 			Sym:     helperSym,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkOnceODR,
 			Vis:     lir.VisHidden,
 			Attr:    lir.AttrNoInline | lir.AttrNoUnwind,
 			Platform: lir.PlatformAttr{
@@ -102,7 +102,7 @@ func (e *Emitter) lowerClearAVXUpperBits() (ssa.ValueID, bool) {
 		e.SeenFuncs[leafSym] = true
 		hFn := e.CGU.AddFunc(lir.FuncSpec{
 			Sym:     leafSym,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkOnceODR,
 			Vis:     lir.VisHidden,
 			Attr:    lir.AttrNoInline | lir.AttrNoUnwind,
 			Platform: lir.PlatformAttr{
@@ -238,7 +238,13 @@ func (e *Emitter) lowerX86Special(cs callSpec, sh vecShape) (ssa.ValueID, bool) 
 		}
 	}
 
-	leafSym := fmt.Sprintf("__llgo_simd_%s_%d_%d", cs.name, sh.totalBits, desc.roundMod)
+	kindCh := 'i'
+	if sh.isFloat {
+		kindCh = 'f'
+	} else if sh.isUnsigned {
+		kindCh = 'u'
+	}
+	leafSym := fmt.Sprintf("__llgo_simd_%s_%c%dx%d_%d", cs.name, kindCh, sh.elemBits, sh.lanes, desc.roundMod)
 	if fixedImm >= 0 {
 		leafSym += "_imm" + strconv.Itoa(fixedImm)
 	}
@@ -257,7 +263,7 @@ func (e *Emitter) lowerX86Special(cs callSpec, sh vecShape) (ssa.ValueID, bool) 
 		e.SeenFuncs[leafSym] = true
 		hFn := e.CGU.AddFunc(lir.FuncSpec{
 			Sym:      leafSym,
-			Linkage:  lir.LinkInternal,
+			Linkage:  lir.LinkOnceODR,
 			Vis:      lir.VisHidden,
 			Attr:     lir.AttrNoInline | lir.AttrNoUnwind,
 			Platform: lir.PlatformAttr{TargetFeatures: desc.features},

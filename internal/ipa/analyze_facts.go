@@ -104,9 +104,15 @@ func (a *analyzeState) propagateCallFacts() {
 
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
-		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
+		if isPureStdIntrinsic(fs.Sym) {
 			// Unconditionally lowered to a pure hardware LLVM intrinsic or
 			// non-allocating leaf routine: zero safepoint, zero panic, zero suspension.
+			continue
+		}
+		if fs.IsDecl && isArchSIMDIntrinsic(fs.Sym) {
+			if isArchSIMDMayPanic(fs.Sym) {
+				mayPanic[uid] = true
+			}
 			continue
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
@@ -126,6 +132,9 @@ func (a *analyzeState) propagateCallFacts() {
 			if cid, ok := funcID[callee]; ok {
 				revDeg[cid]++
 			} else if isArchSIMDIntrinsic(callee) {
+				if isArchSIMDMayPanic(callee) {
+					pan = true
+				}
 				continue
 			} else {
 				// Unknown external callee: share unknownFuncFacts fallback.

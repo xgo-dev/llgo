@@ -156,6 +156,30 @@ func x86FuncFeatures(fn *lir.Func, baseline uint64) uint64 {
 	return baseline | x86BaselineFeatures(&target.Spec{Features: fn.Spec.Platform.TargetFeatures})
 }
 
+// x86MidwayFloorFeatures returns the LLVM target-features floor guaranteed by
+// a portable SIMD Midway specialization symbol on amd64:
+//   - __llgo_simd128 -> +avx
+//   - __llgo_simd256 -> +avx,+avx2
+//   - __llgo_simd512 -> +avx,+avx2,+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl
+func x86MidwayFloorFeatures(sym string) string {
+	_, rest, ok := strings.Cut(sym, "__llgo_simd")
+	if !ok {
+		return ""
+	}
+	isEnd := func(i int) bool {
+		return i >= len(rest) || rest[i] == ')' || rest[i] == '[' || rest[i] == '.' || rest[i] == '$'
+	}
+	switch {
+	case strings.HasPrefix(rest, "128") && isEnd(3):
+		return "+avx"
+	case strings.HasPrefix(rest, "256") && isEnd(3):
+		return "+avx,+avx2"
+	case strings.HasPrefix(rest, "512") && isEnd(3):
+		return avx512CoreFeatures
+	}
+	return ""
+}
+
 // x86VersionMasks computes ascending FMV clone feature levels for required bits.
 // Single guarded feature families get one dedicated clone; mixed families use
 // the canonical escalating x86 levels (AVX -> AVX2 -> AVX2+FMA -> AVX2+FMA+AVX512)

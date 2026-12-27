@@ -17,6 +17,9 @@ func x86NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 		if fn.NumBlocks() == 0 || isGeneratedFMVFunc(fn.Spec.Sym) {
 			continue
 		}
+		if x86MidwayFloorFeatures(fn.Spec.Sym) != "" {
+			return true
+		}
 		fnFeats := x86FuncFeatures(fn, baseline)
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
@@ -47,14 +50,24 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 		if fn.NumBlocks() == 0 || isGeneratedFMVFunc(fn.Spec.Sym) {
 			continue
 		}
+		queryBaseline := x86FuncFeatures(fn, baseline)
+		if floor := x86MidwayFloorFeatures(fn.Spec.Sym); floor != "" {
+			merged := mergeFeatureStrings(fn.Spec.Platform.TargetFeatures, floor)
+			if merged != fn.Spec.Platform.TargetFeatures {
+				fn.Spec.Platform.TargetFeatures = merged
+				changed = true
+			}
+		}
 		fnFeats := x86FuncFeatures(fn, baseline)
 		usedQueries := funcUsesQueries(fn, x86QuerySymToBit)
 
 		// Collect baseline-guaranteed queries that can fold to true immediately.
+		// Midway representation floors grant machine ISA capabilities without
+		// folding independent source-level CPU queries (e.g. GODEBUG=cpu.*=off).
 		guaranteedFold := make(map[string]bool)
 		dynamicQueries := make(map[string]uint64)
 		for sym, bit := range x86QuerySymToBit {
-			if fnFeats&bit != 0 {
+			if queryBaseline&bit != 0 {
 				guaranteedFold[sym] = true
 			} else {
 				dynamicQueries[sym] = bit
@@ -228,7 +241,6 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 			rewritten.Spec.Attr = fn.Spec.Attr
 			rewritten.Spec.Section = fn.Spec.Section
 			cgu.ReplaceFunc(idx, rewritten)
-			stripDispatcherDebug(cgu, fn.Spec.Sym)
 			changed = true
 		}
 	}

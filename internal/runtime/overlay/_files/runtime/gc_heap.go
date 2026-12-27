@@ -46,8 +46,8 @@ var gcClassSizeTab = [gcNumSizeClasses]uint16{
 	768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768,
 }
 
-// gcZeroBase is the stable non-nil sentinel returned for zero-byte allocations.
-var gcZeroBase uintptr
+// gcZeroBase is the stable non-nil 64-byte-aligned sentinel returned for zero-byte allocations.
+var gcZeroBase gcZeroSentinel
 
 // gcSpan describes one contiguous small-object or large-object page run.
 // Always passed by pointer (exceeds 64-byte scalar aggregate limit).

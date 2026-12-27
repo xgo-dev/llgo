@@ -90,6 +90,7 @@ func buildTieredX86CGU(linkage lir.Linkage) *lir.CGU {
 }
 
 func extractLLVMFunc(ir, sym string) string {
+	ir = strings.ReplaceAll(ir, "\r\n", "\n")
 	needle := `@"` + sym + `"(`
 	offset := 0
 	for {

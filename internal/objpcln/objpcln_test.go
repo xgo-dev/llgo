@@ -28,6 +28,8 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 		{"main", "main.main$func1$func2", "main.main.func1.2"},
 		{"main", "example.com/pkg.Run$resume", "example.com/pkg.Run"},
 		{"main", "example.com/pkg.Run$coro$rescoro", "example.com/pkg.Run"},
+		{"main", "example.com/pkg.Kernel.__llgo_fmv_guard_avx2", "example.com/pkg.Kernel"},
+		{"main", "(*example.com/pkg.Box).Eval.__llgo_fmv_guard_base", "example.com/pkg.(*Box).Eval"},
 	} {
 		if got := FormatGoFuncName(tc.cguID, tc.sym); got != tc.want {
 			t.Errorf("FormatGoFuncName(%q, %q) = %q, want %q", tc.cguID, tc.sym, got, tc.want)

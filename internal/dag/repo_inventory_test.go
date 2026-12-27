@@ -168,8 +168,7 @@ var repoInventoryGapManifest = []irGapEntry{
 	{id: "ci_std_enabled:./escape", reason: "excluded in chore/ci_compat_std.sh: uses retired public builtin link target llgo.noescape (LLGO0106)"},
 	{id: "ci_std_enabled_windows:./std/runtime/pprof", reason: "excluded on windows in chore/ci_compat_std.sh: links C.llgo_cpu_profile_test_fault_recovery"},
 	{id: "ci_suite_enabled:test/cgo_root", reason: "deferred in chore/ci_compat_extras.sh: narrow.go unresolved C.narrow_s8 and legacy LLGoFiles testdata"},
-	{id: "ci_suite_enabled:test/simd", reason: "deferred in chore/ci_compat_extras.sh: awaiting full archsimd and portable simd enablement on dev"},
-	{id: "ci_suite_enabled:test/std/simd", reason: "deferred in chore/ci_compat_extras.sh: awaiting portable simd Midway on dev"},
+	{id: "ci_suite_enabled:test/std/simd", reason: "excluded in chore/ci_compat_std.sh without GOEXPERIMENT=simd (runs under GOEXPERIMENT=simd in chore/ci_compat_extras.sh)"},
 }
 
 func TestRepoSuiteInventoryRatchet(t *testing.T) {

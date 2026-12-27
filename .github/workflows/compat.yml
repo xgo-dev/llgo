@@ -174,7 +174,7 @@ jobs:
             --shards "${{ matrix.shards }}"
 
   compat-extras:
-    name: Compatibility extras (cmd, cgo, e2e, installer, wasm, demos)
+    name: Compatibility extras (cmd, cgo, e2e, installer, wasm, simd, demos)
     needs: prepare
     if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'extras'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
@@ -415,6 +415,14 @@ jobs:
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+          (
+            cd test
+            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O0 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd ./go/archsimd
+            GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd ./go/archsimd
+            GOEXPERIMENT=simd GODEBUG=simd=0 "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" ./simd/portable ./std/simd
+            GOEXPERIMENT=simd GODEBUG=cpu.pmull=off "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" \
+              -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./simd ./simd/portable
+          )
 
   embedded-wasm:
     name: Embedded bare-metal (QEMU) and Wasm matrix

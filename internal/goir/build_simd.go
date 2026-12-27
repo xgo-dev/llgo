@@ -6,13 +6,13 @@ import (
 )
 
 // archsimdVectorShape recognizes official Go 1.26+ simd/archsimd fixed-width
-// vector and mask types (v128/v256/v512 tag struct + scalar array field).
+// vector and mask types (v128/v256/v512 tag struct + scalar array field),
+// including defined wrapper types in other packages such as simd/internal/bridge
+// (e.g. `type Int32x4 archsimd.Int32x4`). Because v128/v256/v512 are unexported
+// tag types inside simd/archsimd, archsimdTagBytes strictly guarantees only real
+// archsimd-derived vector types match.
 func archsimdVectorShape(named *gotypes.Named) (elemKind TypeKind, length int64, ok bool) {
 	if named == nil {
-		return 0, 0, false
-	}
-	obj := named.Obj()
-	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" {
 		return 0, 0, false
 	}
 	st, ok := named.Underlying().(*gotypes.Struct)

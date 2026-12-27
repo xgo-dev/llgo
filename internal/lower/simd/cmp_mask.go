@@ -13,6 +13,8 @@ func (e *Emitter) tryLowerCmpMaskOp(cs callSpec) (ssa.ValueID, bool) {
 		return e.lowerIsNaN(cs)
 	case "IsZero":
 		return e.lowerIsZero(cs)
+	case "ToMask":
+		return e.lowerToMask(cs)
 	case "asMask":
 		return e.lowerBitcastIdentity(cs)
 	}
@@ -125,6 +127,22 @@ func (e *Emitter) lowerIsZero(cs callSpec) (ssa.ValueID, bool) {
 	_ = vecT
 	zero64 := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I64T, 0, "")
 	return e.LIRFn.AddValue(e.CurBlk, lir.OpICmp, e.I1T, lir.ICmpEQ, "", orVal, zero64), true
+}
+
+func (e *Emitter) lowerToMask(cs callSpec) (ssa.ValueID, bool) {
+	if len(cs.argVals) != 1 || len(cs.resTypes) != 1 {
+		return ssa.NoValue, false
+	}
+	sh, ok := shapeOf(cs.argTypes[0])
+	if !ok || sh.isFloat {
+		return ssa.NoValue, false
+	}
+	dstT, err := e.LowerSSAType(cs.resTypes[0].ID())
+	if err != nil {
+		return ssa.NoValue, false
+	}
+	cond := e.nonZeroMaskI1(cs.argVals[0], sh.lanes)
+	return e.LIRFn.AddValue(e.CurBlk, lir.OpSExt, dstT, 0, "", cond), true
 }
 
 func (e *Emitter) lowerMaskToBits(cs callSpec) (ssa.ValueID, bool) {

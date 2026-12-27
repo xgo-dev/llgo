@@ -9,8 +9,10 @@ import (
 )
 
 // parseArchSIMDSym extracts (recvName, methodName, ok) from canonical GoIR
-// symbols belonging to package "simd/archsimd".
+// symbols belonging to package "simd/archsimd", including go:linkname method
+// spellings ("simd/archsimd.Type.Method").
 //   - "(simd/archsimd.Int32x4).Add" -> ("Int32x4", "Add", true)
+//   - "simd/archsimd.Int32x4.Add" -> ("Int32x4", "Add", true)
 //   - "simd/archsimd.LoadInt32x4Array" -> ("", "LoadInt32x4Array", true)
 func parseArchSIMDSym(sym string) (recv, name string, ok bool) {
 	if rest, found := strings.CutPrefix(sym, "(simd/archsimd."); found {
@@ -21,6 +23,12 @@ func parseArchSIMDSym(sym string) (recv, name string, ok bool) {
 		return rest[:idx], rest[idx+2:], true
 	}
 	if rest, found := strings.CutPrefix(sym, "simd/archsimd."); found && rest != "" {
+		if recvName, methodName, hasDot := strings.Cut(rest, "."); hasDot {
+			if recvName == "" || methodName == "" || strings.Contains(methodName, ".") {
+				return "", "", false
+			}
+			return recvName, methodName, true
+		}
 		return "", rest, true
 	}
 	return "", "", false
@@ -135,6 +143,8 @@ func (e *Emitter) lowerOp(cs callSpec) (ssa.ValueID, bool) {
 		switch {
 		case strings.HasPrefix(cs.name, "Load") && strings.HasSuffix(cs.name, "Array"):
 			return e.lowerLoadArray(cs)
+		case strings.HasPrefix(cs.name, "Broadcast"):
+			return e.lowerBroadcastScalar(cs)
 		case strings.HasPrefix(cs.name, "Mask") && strings.HasSuffix(cs.name, "FromBits"):
 			return e.lowerMaskFromBits(cs)
 		case cs.name == "ClearAVXUpperBits":

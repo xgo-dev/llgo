@@ -40,8 +40,8 @@ type mapGroupSpec struct {
 
 func computeMapGroupSpec(mapT goir.Type, wordSize, i64Align int64) mapGroupSpec {
 	keyT, elemT := mapT.Key(), mapT.Elem()
-	indirectKey := keyT.Size() > abiMapMaxKeyBytes
-	indirectElem := elemT.Size() > abiMapMaxElemBytes
+	indirectKey := keyT.Size() > abiMapMaxKeyBytes || keyT.Align() > wordSize
+	indirectElem := elemT.Size() > abiMapMaxElemBytes || elemT.Align() > wordSize
 
 	storedKeySize, storedKeyAlign := keyT.Size(), max(keyT.Align(), 1)
 	if indirectKey {
