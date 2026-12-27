@@ -25,13 +25,15 @@ func isExpectedNetRaceErr(err error) bool {
 		return true
 	}
 	// Peer reset / broken pipe / aborted connection errors are expected when
-	// one side closes concurrently during active Read/Write.
-	var opErr *net.OpError
-	return errors.As(err, &opErr)
+	// one side closes concurrently during active Read/Write. OS-specific errno
+	// allow-lists live in sched_netpoll_err_{unix,windows,other}_test.go.
+	return isExpectedPeerCloseErr(err)
 }
 
 func TestSchedNetpollDeadlineCloseRace(t *testing.T) {
-	ignoreSigpipeForNetRace()
+	if isExpectedNetRaceErr(&net.OpError{Op: "read", Net: "tcp", Err: errors.New("synthetic")}) {
+		t.Fatal("isExpectedNetRaceErr must not accept arbitrary *net.OpError values")
+	}
 	origProcs := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(origProcs)
 
@@ -318,48 +320,60 @@ func TestSchedTimerStopResetIntegrity(t *testing.T) {
 				}
 			})
 
-			t.Run("ResetExpiredDrainsStaleTick", func(t *testing.T) {
-				if isLLGoRuntime {
-					t.Skip("known dev runtime gap: Reset/Stop does not yet drain already-expired timer channels (Go 1.23+ synchronous timer channel contract)")
-				}
+			t.Run("ResetAndStopExpiredDrainStaleTick", func(t *testing.T) {
 				// Verify Go 1.23+ synchronous timer channel contract: an already-fired
-				// timer whose Reset(10s) returns false must NOT retain a stale tick.
+				// timer whose Reset(10s) or Stop() returns false must NOT retain a
+				// stale tick in t.C.
 				const count = 16
-				timers := make([]*time.Timer, count)
+				resetTimers := make([]*time.Timer, count)
+				stopTimers := make([]*time.Timer, count)
 				for i := range count {
-					timers[i] = time.NewTimer(time.Millisecond)
+					resetTimers[i] = time.NewTimer(time.Millisecond)
+					stopTimers[i] = time.NewTimer(time.Millisecond)
 				}
 				time.Sleep(15 * time.Millisecond)
-				stale := 0
+				staleReset := 0
+				staleStop := 0
 				for i := range count {
-					timers[i].Reset(10 * time.Second)
+					resetTimers[i].Reset(10 * time.Second)
 					select {
-					case <-timers[i].C:
-						stale++
+					case <-resetTimers[i].C:
+						staleReset++
 					default:
 					}
-					timers[i].Stop()
+					resetTimers[i].Stop()
+
+					stopTimers[i].Stop()
+					select {
+					case <-stopTimers[i].C:
+						staleStop++
+					default:
+					}
 				}
-				if stale > 0 {
-					t.Fatalf("observed %d/%d stale ticks on Reset(10s) after expiry", stale, count)
+				if staleReset > 0 || staleStop > 0 {
+					t.Fatalf("observed stale ticks after expiry: reset=%d/%d stop=%d/%d",
+						staleReset, count, staleStop, count)
 				}
 			})
 
 			t.Run("AfterFuncConcurrentStopReset", func(t *testing.T) {
 				const count = 48
 				var fired [count]atomic.Int32
+				var armedFinal [count]atomic.Bool
+				var baseline [count]atomic.Int32
+				var stoppedFinal [count]atomic.Bool
 				timers := make([]*time.Timer, count)
-				stoppedFinal := make([]atomic.Bool, count)
 				var fireWG sync.WaitGroup
 				fireWG.Add(count / 2)
 
-				// Use a generous 200ms initial/churn deadline so slow CI runners
-				// cannot fire callbacks prematurely during the churn loop.
+				// Use a 10s deadline during churn and record a per-timer baseline
+				// after stopping churn so arbitrary scheduling pauses under
+				// GOMAXPROCS(1) -race cannot produce false positives.
 				for i := range count {
 					idx := i
-					timers[idx] = time.AfterFunc(200*time.Millisecond, func() {
+					timers[idx] = time.AfterFunc(10*time.Second, func() {
 						n := fired[idx].Add(1)
-						if idx%2 == 1 && n == 1 {
+						if idx%2 == 1 && armedFinal[idx].Load() && n-baseline[idx].Load() == 1 {
 							fireWG.Done()
 						}
 					})
@@ -373,18 +387,21 @@ func TestSchedTimerStopResetIntegrity(t *testing.T) {
 						defer wg.Done()
 						for step := range 5 {
 							if step%2 == 0 {
-								timers[idx].Reset(200 * time.Millisecond)
+								timers[idx].Reset(10 * time.Second)
 							} else {
 								timers[idx].Stop()
 							}
 							runtime.Gosched()
 						}
+						timers[idx].Stop()
+						baseline[idx].Store(fired[idx].Load())
 						if idx%2 == 0 {
 							// Arm a short 25ms deadline and immediately Stop() so any
 							// leaked timer would fire during the post-wait margin.
 							timers[idx].Reset(25 * time.Millisecond)
 							stoppedFinal[idx].Store(timers[idx].Stop())
 						} else {
+							armedFinal[idx].Store(true)
 							timers[idx].Reset(5 * time.Millisecond)
 						}
 					}()
@@ -398,15 +415,15 @@ func TestSchedTimerStopResetIntegrity(t *testing.T) {
 
 				stoppedObserved := 0
 				for i := range count {
-					n := fired[i].Load()
+					delta := fired[i].Load() - baseline[i].Load()
 					if i%2 == 0 && stoppedFinal[i].Load() {
 						stoppedObserved++
-						if n != 0 {
-							t.Fatalf("AfterFunc %d ran %d times after final Stop() returned true", i, n)
+						if delta != 0 {
+							t.Fatalf("AfterFunc %d ran %d times after final Stop() returned true", i, delta)
 						}
 					}
-					if i%2 == 1 && n != 1 {
-						t.Fatalf("AfterFunc %d fired %d times after final Reset(5ms), want 1", i, n)
+					if i%2 == 1 && delta != 1 {
+						t.Fatalf("AfterFunc %d fired %d times after final Reset(5ms), want 1", i, delta)
 					}
 				}
 				if stoppedObserved == 0 {
