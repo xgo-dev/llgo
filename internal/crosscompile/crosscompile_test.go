@@ -137,7 +137,7 @@ func TestCompileWithConfigRejectsFileAsOutputDir(t *testing.T) {
 // configuration test runs deterministically offline.
 func targetConfiguration(t *testing.T, name string, level OptLevel, mode LTOMode) (Export, error) {
 	t.Helper()
-	fakeRoot := t.TempDir()
+	fakeRoot := safeTempDir(t)
 	writeFakeESPClangFixture(t, fakeRoot)
 	cfg := EnvConfig{
 		CacheDir:   t.TempDir(),
@@ -194,14 +194,14 @@ func TestUseTarget(t *testing.T) {
 			expectMarch: "-march=rv32imac",
 		},
 		{
-			name:        "ESP32 Target (Xtensa)",
+			name:        "ESP32 Target Xtensa",
 			targetName:  "esp32",
 			expectError: false,
 			expectLLVM:  "xtensa",
 			expectCPU:   "esp32",
 		},
 		{
-			name:        "ESP32-C3 Target (ESP RISC-V)",
+			name:        "ESP32-C3 Target ESP RISC-V",
 			targetName:  "esp32c3",
 			expectError: false,
 			expectLLVM:  "riscv32-esp-elf",
@@ -261,7 +261,7 @@ func TestUseTarget(t *testing.T) {
 }
 
 func TestUseTargetESPClangPathsOffline(t *testing.T) {
-	fakeRoot := t.TempDir()
+	fakeRoot := safeTempDir(t)
 	embeddedRoot := writeFakeESPClangFixture(t, fakeRoot)
 	cfg := EnvConfig{
 		CacheDir:   t.TempDir(),

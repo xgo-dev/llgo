@@ -103,7 +103,7 @@ func TestShouldUseESPClangPolicy(t *testing.T) {
 }
 
 func TestResolveESPClangWithExplicitEnvConfig(t *testing.T) {
-	root := t.TempDir()
+	root := safeTempDir(t)
 	fakeClang := writeFakeESPClangFixture(t, root)
 	cfg := EnvConfig{LLGORoot: root, CacheDir: t.TempDir()}
 

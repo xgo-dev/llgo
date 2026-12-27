@@ -27,6 +27,19 @@ func repoTargetsDir(t *testing.T) string {
 	return filepath.Join(repoRootDir(t), "targets")
 }
 
+// safeTempDir returns a temporary directory whose path never contains subtest
+// names or cmd.exe metacharacters such as parentheses, preventing Windows
+// .cmd wrapper execution failures.
+func safeTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "llgo-xcompile-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // writeTestLLGORoot creates a temporary valid LLGO_ROOT containing targets/wasi.json
 // (required by target.IsValidLLGORoot) and optionally a named target JSON.
 func writeTestLLGORoot(t *testing.T, targetName, targetJSON string) string {

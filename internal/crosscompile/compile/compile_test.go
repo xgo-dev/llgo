@@ -190,7 +190,11 @@ func writeFakeArchiverScript(t *testing.T, dir string) string {
 }
 
 func TestCompileOfflineWithFakeTools(t *testing.T) {
-	toolDir := t.TempDir()
+	toolDir, err := os.MkdirTemp("", "llgo-compile-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(toolDir) })
 	fakeAr := writeFakeArchiverScript(t, toolDir)
 	baseOpts := CompileOptions{
 		CC:       os.Args[0],
