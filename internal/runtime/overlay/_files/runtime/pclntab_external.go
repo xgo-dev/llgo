@@ -186,7 +186,7 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	// Open the running executable first to record its owner UID and verify
 	// its pairing build ID without trusting unowned or world-writable sidecars.
-	pathBuf[exeLen] = 0
+	*(*byte)(unsafe.Add(unsafe.Pointer(&pathBuf[0]), exeLen)) = 0
 	exeFD := rtExtOpenNonBlock(&pathBuf[0])
 	if exeFD < 0 {
 		return &rtPCLNTable{}
@@ -199,10 +199,8 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	// Build "<exe>.pclntab\x00" in place.
 	const suffix = ".pclntab"
-	for i := 0; i < len(suffix); i++ {
-		pathBuf[exeLen+i] = suffix[i]
-	}
-	pathBuf[exeLen+len(suffix)] = 0
+	memmove(unsafe.Add(unsafe.Pointer(&pathBuf[0]), exeLen), unsafe.Pointer(unsafe.StringData(suffix)), uintptr(len(suffix)))
+	*(*byte)(unsafe.Add(unsafe.Pointer(&pathBuf[0]), exeLen+len(suffix))) = 0
 
 	fd := rtExtOpenNonBlock(&pathBuf[0])
 	if fd < 0 {
@@ -277,21 +275,26 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 		prevPC = linkedPC
 	}
 
-	entries := make([]pclnRawEntry, int(entryCount))
+	entSz := unsafe.Sizeof(pclnRawEntry{})
+	if entryCount > (^uintptr(0))/entSz {
+		osFreePages(buf, allocSz)
+		return &rtPCLNTable{}
+	}
+	entries := gcAllocNoScan(entryCount * entSz)
 	for i := uintptr(0); i < entryCount; i++ {
 		ep := entBase + i*extPCLNEntrySize
 		linkedPC := extReadU64LE(ep)
 		fnSize := extReadU32LE(ep + 8)
 		flags := extReadU32LE(ep + 12)
 		payOff := uintptr(extReadU32LE(ep + 16))
-		entries[i] = pclnRawEntry{
+		*rtPCLNEntryAt(entries, int(i)) = pclnRawEntry{
 			fnAddr:  uintptr(linkedPC) + slide,
 			payload: unsafe.Pointer(payBase + payOff),
 			fnSize:  fnSize,
 			flags:   flags,
 		}
 	}
-	return &rtPCLNTable{entries: entries}
+	return &rtPCLNTable{entries: entries, count: int(entryCount)}
 }
 
 func extVerifySidecarHeaderAndHash(base, fileLen uintptr, exeFD int32) bool {
@@ -332,10 +335,8 @@ func extVerifySidecarHeaderAndHash(base, fileLen uintptr, exeFD int32) bool {
 	scHash.init()
 	scHash.writePtr(unsafe.Pointer(base), bodyLen)
 	gotTrailer := scHash.sum()
-	for i := 0; i < 32; i++ {
-		if gotTrailer[i] != *(*byte)(unsafe.Pointer(base + bodyLen + uintptr(i))) {
-			return false
-		}
+	if !memequal(unsafe.Pointer(&gotTrailer[0]), unsafe.Pointer(base+bodyLen), 32) {
+		return false
 	}
 
 	// Check binary pairing fingerprint to detect stale/mismatched sidecars.
@@ -366,10 +367,8 @@ func extVerifySidecarHeaderAndHash(base, fileLen uintptr, exeFD int32) bool {
 	default:
 		return false
 	}
-	for i := 0; i < 32; i++ {
-		if gotExe[i] != *(*byte)(unsafe.Pointer(base + 16 + uintptr(i))) {
-			return false
-		}
+	if !memequal(unsafe.Pointer(&gotExe[0]), unsafe.Pointer(base+16), 32) {
+		return false
 	}
 	return true
 }
@@ -406,6 +405,7 @@ var rtSHA256K = [64]uint32{
 	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
+//go:nosplit
 func (d *rtSHA256) init() {
 	d.h[0] = 0x6a09e667
 	d.h[1] = 0xbb67ae85
@@ -419,6 +419,7 @@ func (d *rtSHA256) init() {
 	d.len = 0
 }
 
+//go:nosplit
 func (d *rtSHA256) block(p unsafe.Pointer) {
 	var w [64]uint32
 	for i := 0; i < 16; i++ {
@@ -462,6 +463,7 @@ func (d *rtSHA256) block(p unsafe.Pointer) {
 	d.h[7] += h
 }
 
+//go:nosplit
 func (d *rtSHA256) writePtr(p unsafe.Pointer, n uintptr) {
 	d.len += uint64(n)
 	var off uintptr
@@ -488,6 +490,7 @@ func (d *rtSHA256) writePtr(p unsafe.Pointer, n uintptr) {
 	}
 }
 
+//go:nosplit
 func (d *rtSHA256) sum() [32]byte {
 	bitLen := d.len << 3
 	var pad [64]byte

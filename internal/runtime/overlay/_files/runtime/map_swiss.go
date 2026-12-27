@@ -45,7 +45,12 @@ func ensureMapsAlgInit() {
 // --- Runtime hooks pushed into unmodified GOROOT internal/runtime/maps ---
 
 //go:linkname mapsFatal internal/runtime/maps.fatal
-func mapsFatal(s string) { gopanic(plainError(s)) }
+func mapsFatal(s string) {
+	rtFatalWrite("fatal error: ")
+	rtFatalWrite(s)
+	rtFatalWrite("\n")
+	osExit(2)
+}
 
 //go:noinline
 //go:nosplit

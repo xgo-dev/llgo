@@ -35,13 +35,11 @@ const (
 const mapMaxDirectBytes int64 = 128
 
 func classifyMapKey(mapT, kt goir.Type, wordSize int64) mapFastKeyKind {
-	if kt.Size() > mapMaxDirectBytes {
+	if mapT.Valid() && mapT.Kind() == goir.TypeMap && !goir.IsFastNoUnwindMapLookup(mapT) {
 		return mapKeyGeneric
 	}
-	if mapT.Valid() && mapT.Kind() == goir.TypeMap {
-		if mapT.Key().Size() > mapMaxDirectBytes || mapT.Elem().Size() > mapMaxDirectBytes {
-			return mapKeyGeneric
-		}
+	if kt.Size() > mapMaxDirectBytes {
+		return mapKeyGeneric
 	}
 	switch kt.Kind() {
 	case goir.TypeString:
@@ -307,33 +305,11 @@ func (fl *funcLowerer) lowerMapOp(v goir.Value) error {
 	}
 }
 
-func mapKeyMayPanicAlg(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypeInterface:
-		return true
-	case goir.TypeArray, goir.TypeVector:
-		return t.ArrayLen() > 0 && mapKeyMayPanicAlg(t.Elem())
-	case goir.TypeStruct:
-		for i := range t.NumFields() {
-			if t.Field(i).Name != "_" && mapKeyMayPanicAlg(t.FieldType(i)) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (fl *funcLowerer) lowerMapMake(v goir.Value) error {
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	var hintWord ssa.ValueID
-	constValidHint := true
 	if v.NumArgs() >= 1 {
 		hintWord = fl.coerceToWord(v.Arg(0), fl.getVal(v.ArgID(0)))
-		h := v.Arg(0)
-		constValidHint = h.Op() == goir.OpConstInt && h.AuxInt() >= 0 && h.AuxInt() <= 1<<20
 	} else {
 		hintWord = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 	}
@@ -360,7 +336,7 @@ func (fl *funcLowerer) lowerMapMake(v goir.Value) error {
 	} else {
 		mapArg = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	}
-	callID := fl.emitMapCall(v, "runtime.makemap", fl.tl.ptrT, true, constValidHint, nil, rttiPtr, hintWord, mapArg)
+	callID := fl.emitMapCall(v, "runtime.makemap", fl.tl.ptrT, true, false, nil, rttiPtr, hintWord, mapArg)
 	if stackSlot != ssa.NoValue {
 		// Link callID to stackSlot so filterActiveStackRanges tracks every
 		// subsequent map op on callID across blocks and loops while avoiding
@@ -395,10 +371,10 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 	elemT := resTypes[0]
 	aggSlot := fl.preMapSlots[v.ID()].agg
 	// Fast SwissMap lookups (string/64-bit/32-bit integer keys) are read-only,
-	// never allocate/GC, and never throw a recoverable panic. Generic lookups on
-	// non-interface keys also never panic.
+	// never allocate/GC, and never throw a recoverable panic. Generic lookups
+	// dispatch through typ.Hasher/Equal and mapKeyError, so leave them unwindable.
 	safepoint := fastKind == mapKeyGeneric
-	noUnwind := fastKind != mapKeyGeneric || !mapKeyMayPanicAlg(keyGo.Type())
+	noUnwind := fastKind != mapKeyGeneric
 
 	if len(resTypes) >= 2 {
 		sym := "runtime.mapaccess2" + fastKind.suffix()
@@ -474,13 +450,12 @@ func (fl *funcLowerer) lowerMapDelete(v goir.Value) error {
 	mVal := fl.getVal(v.ArgID(0))
 	keyGo := v.Arg(1)
 	fastKind := classifyMapKey(mapT, keyGo.Type(), fl.tl.wordSize)
-	noUnwind := fastKind != mapKeyGeneric || !mapKeyMayPanicAlg(keyGo.Type())
 	if fastKind != mapKeyGeneric {
-		_ = fl.emitMapCall(v, "runtime.mapdelete"+fastKind.suffix(), fl.tl.voidT, true, noUnwind, nil, rttiPtr, mVal, fl.getVal(keyGo.ID()))
+		_ = fl.emitMapCall(v, "runtime.mapdelete"+fastKind.suffix(), fl.tl.voidT, true, false, nil, rttiPtr, mVal, fl.getVal(keyGo.ID()))
 		return nil
 	}
 	keyPtr := fl.spillMapKey(v.ID(), keyGo)
-	_ = fl.emitMapCall(v, "runtime.mapdelete", fl.tl.voidT, true, noUnwind, nil, rttiPtr, mVal, keyPtr)
+	_ = fl.emitMapCall(v, "runtime.mapdelete", fl.tl.voidT, true, false, nil, rttiPtr, mVal, keyPtr)
 	return nil
 }
 
@@ -490,7 +465,7 @@ func (fl *funcLowerer) lowerMapClear(v goir.Value) error {
 	}
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	mVal := fl.getVal(v.ArgID(0))
-	_ = fl.emitMapCall(v, "runtime.mapclear", fl.tl.voidT, true, true, nil, rttiPtr, mVal)
+	_ = fl.emitMapCall(v, "runtime.mapclear", fl.tl.voidT, true, false, nil, rttiPtr, mVal)
 	return nil
 }
 
