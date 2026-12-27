@@ -277,8 +277,24 @@ func loopExitPollsExternalState(fn Func, L *ssa.Loop, loops []*ssa.Loop, inLoop 
 		return false
 	}
 
+	coldBlks := ColdPanicBlocks(fn, ConstReachableBlocks(fn))
+	hasNormalExit := false
 	for _, ebID := range L.Exits {
 		eb := fn.Block(ebID)
+		exitsNormally := false
+		for si := range eb.NumSuccs() {
+			s := eb.Succ(si)
+			if !inLoop[s] && !coldBlks[s] {
+				exitsNormally = true
+				break
+			}
+		}
+		if !exitsNormally {
+			// Cold panic/trap guards leaving L only to unwind/abort are not
+			// normal spin-wait loop exits.
+			continue
+		}
+		hasNormalExit = true
 		if (eb.Kind() != BlockIf && eb.Kind() != BlockSwitch) || eb.NumControls() == 0 {
 			continue
 		}
@@ -287,7 +303,7 @@ func loopExitPollsExternalState(fn Func, L *ssa.Loop, loops []*ssa.Loop, inLoop 
 			return true
 		}
 	}
-	return false
+	return !hasNormalExit
 }
 
 // FuncHasStackAllocPressure reports whether marking fn MaySuspend=true would

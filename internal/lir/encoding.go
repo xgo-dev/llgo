@@ -28,6 +28,7 @@ const (
 // explicit alignment field).
 const (
 	FlagNoInline uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
+	FlagCold                               // Mark call/invoke site cold (bit 25)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

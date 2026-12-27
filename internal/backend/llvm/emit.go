@@ -78,6 +78,9 @@ type emitter struct {
 	dbg                *debugState
 	dbgBuf             strings.Builder
 	lineTableOnly      bool
+	profLikelyMD       int
+	profUnlikelyMD     int
+	extraMD            []string
 	pclnNeedELFStart   bool
 	pclnNeedELFEnd     bool
 	pclnNeedCOFFA      bool
@@ -114,6 +117,8 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 		autoFuncs:       make(map[string]*autoFuncDecl),
 		refExtGlobals:   make(map[string]bool),
 		attrGroupID:     make(map[string]int),
+		profLikelyMD:    -1,
+		profUnlikelyMD:  -1,
 	}
 
 	if err := e.prescanModule(); err != nil {
@@ -217,8 +222,42 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 
 	// DWARF debug metadata trailer (!llvm.dbg.cu, !llvm.module.flags, !DI*).
 	e.emitDebugTrailer()
+	if e.dbg == nil && len(e.extraMD) > 0 {
+		e.out.WriteByte('\n')
+		for i, body := range e.extraMD {
+			e.out.WriteByte('!')
+			e.out.WriteString(strconv.Itoa(i))
+			e.out.WriteString(" = ")
+			e.out.WriteString(body)
+			e.out.WriteByte('\n')
+		}
+	}
 
 	return e.out.String(), nil
+}
+
+func (e *emitter) internBranchWeightsMD(likely bool) int {
+	if likely {
+		if e.profLikelyMD >= 0 {
+			return e.profLikelyMD
+		}
+		e.profLikelyMD = e.addExtraMD(`!{!"branch_weights", i32 2000, i32 1}`)
+		return e.profLikelyMD
+	}
+	if e.profUnlikelyMD >= 0 {
+		return e.profUnlikelyMD
+	}
+	e.profUnlikelyMD = e.addExtraMD(`!{!"branch_weights", i32 1, i32 2000}`)
+	return e.profUnlikelyMD
+}
+
+func (e *emitter) addExtraMD(body string) int {
+	if e.dbg != nil {
+		return e.dbg.addMD(body)
+	}
+	id := len(e.extraMD)
+	e.extraMD = append(e.extraMD, body)
+	return id
 }
 
 func (e *emitter) prescanModule() error {

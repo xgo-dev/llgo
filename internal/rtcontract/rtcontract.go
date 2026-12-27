@@ -64,6 +64,10 @@ const (
 	// AttrLowerIntrinsic marks stdlib/runtime symbols lowered directly to
 	// target-baseline hardware/LLVM intrinsics or bitcasts during lowering.
 	AttrLowerIntrinsic
+
+	// AttrCrossPkgInline marks tiny, audited, non-suspending runtime helpers
+	// eligible for selective cross-package inlining into caller packages.
+	AttrCrossPkgInline
 )
 
 // Has reports whether a contains every flag in mask.
@@ -202,6 +206,24 @@ var symTable = map[string]SymAttr{
 	"runtime.exitsyscall":                AttrNoPanic | AttrLocalSafepoint,
 	"runtime.preemptCheck":               AttrNoPanic | AttrCold,
 	"runtime.preemptPoll":                AttrNoPanic | AttrCold,
+	"runtime.rtSyncProcPinSlow":          AttrCold,
+	"runtime.rtSyncProcUnpinSlow":        AttrCold | AttrNoSafepoint,
+
+	// Audited tiny hot runtime helpers eligible for selective cross-package inlining.
+	"sync.runtime_procPin":              AttrCrossPkgInline,
+	"sync.runtime_procUnpin":            AttrNoSafepoint | AttrCrossPkgInline,
+	"runtime.rtSyncProcPin":             AttrCrossPkgInline,
+	"runtime.rtSyncProcUnpin":           AttrNoSafepoint | AttrCrossPkgInline,
+	"sync/atomic.runtime_procPin":       AttrNoSafepoint | AttrCrossPkgInline,
+	"sync/atomic.runtime_procUnpin":     AttrNoSafepoint | AttrCrossPkgInline,
+	"sync.runtime_notifyListCheck":      AttrNoSafepoint | AttrCrossPkgInline,
+	"reflect.verifyNotInHeapPtr":        AttrNoSafepoint | AttrCrossPkgInline,
+	"reflect.adjustAIXGCDataForRuntime": AttrNoSafepoint | AttrCrossPkgInline,
+	"crypto/subtle.setDITEnabled":       AttrNoSafepoint | AttrCrossPkgInline,
+	"crypto/subtle.setDITDisabled":      AttrNoSafepoint | AttrCrossPkgInline,
+	"internal/runtime/sys.GetCallerPC":  AttrNoSafepoint | AttrCrossPkgInline,
+	"internal/abi.FuncPCABI0":           AttrNoSafepoint | AttrCrossPkgInline,
+	"internal/abi.FuncPCABIInternal":    AttrNoSafepoint | AttrCrossPkgInline,
 
 	// Builtin print/println runtime helpers (audited non-panicking).
 	"runtime.printbool":       AttrNoPanic,
@@ -229,26 +251,36 @@ var symTable = map[string]SymAttr{
 	"runtime.rtTimersPoll":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 
 	// Direct panic, Goexit, trap, and libunwind entrypoints.
-	"runtime.gopanic":              AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,
-	"runtime.Goexit":               AttrDirectPanic | AttrNeedsUnwindTable,
-	"runtime.ehRaiseGoexit":        AttrDirectPanic | AttrNeedsUnwindTable,
-	"runtime.ehRaisePanicVal":      AttrDirectPanic | AttrNeedsUnwindTable,
-	"runtime.ehBacktrace":          AttrDirectPanic | AttrNeedsUnwindTable,
-	"runtime.unwindForcedUnwind":   AttrDirectPanic,
-	"runtime.unwindBacktrace":      AttrDirectPanic,
-	"runtime.rtRuntimeErrorPanic":  AttrDirectPanic,
-	"runtime.rtPanicTypeAssertion": AttrDirectPanic,
-	"runtime.checkBounds":          AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.checkSliceBounds":     AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.checkNil":             AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.panicdivide":          AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.panicshift":           AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.panicAssert":          AttrDirectPanic | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"runtime.rtPanicWrap":          AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
-	"_Unwind_ForcedUnwind":         AttrDirectPanic,
-	"_Unwind_Backtrace":            AttrDirectPanic,
-	"_Unwind_RaiseException":       AttrDirectPanic,
-	"_Unwind_Resume":               AttrDirectPanic,
+	"runtime.gopanic":                 AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,
+	"runtime.Goexit":                  AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehRaiseGoexit":           AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehRaisePanicVal":         AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehBacktrace":             AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.unwindForcedUnwind":      AttrDirectPanic,
+	"runtime.unwindBacktrace":         AttrDirectPanic,
+	"runtime.rtRuntimeErrorPanic":     AttrDirectPanic | AttrNoReturn | AttrCold,
+	"runtime.rtPanicTypeAssertion":    AttrDirectPanic | AttrNoReturn | AttrCold,
+	"runtime.checkBounds":             AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.checkSliceBounds":        AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.checkNil":                AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicBoundsCode":         AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicSliceConvert":       AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicdivide":             AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicshift":              AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicunsafeslicelen":     AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicunsafeslicenilptr":  AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicunsafestringlen":    AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicunsafestringnilptr": AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicAssert":             AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.rtPanicWrap":             AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"sync.fatal":                      AttrDirectPanic | AttrNoReturn | AttrCold,
+	"sync.throw":                      AttrDirectPanic | AttrNoReturn | AttrCold,
+	"internal/sync.fatal":             AttrDirectPanic | AttrNoReturn | AttrCold,
+	"internal/sync.throw":             AttrDirectPanic | AttrNoReturn | AttrCold,
+	"_Unwind_ForcedUnwind":            AttrDirectPanic,
+	"_Unwind_Backtrace":               AttrDirectPanic,
+	"_Unwind_RaiseException":          AttrDirectPanic,
+	"_Unwind_Resume":                  AttrDirectPanic,
 
 	// Stack walkers requiring unwind tables.
 	"runtime.Callers": AttrNeedsUnwindTable,
@@ -322,4 +354,10 @@ func IsNoAllocMapsLookupSym(sym string) bool {
 // IsAllocRuntimeSym reports whether sym is a runtime heap allocation entrypoint.
 func IsAllocRuntimeSym(sym string) bool {
 	return HasAttr(sym, AttrAlloc)
+}
+
+// IsCrossPkgInlineRuntimeSym reports whether sym is an audited tiny hot runtime
+// helper eligible for selective cross-package inlining.
+func IsCrossPkgInlineRuntimeSym(sym string) bool {
+	return HasAttr(sym, AttrCrossPkgInline)
 }

@@ -578,9 +578,10 @@ func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
 		return
 	}
 	var inlineSyms map[string]bool
+	isRuntime := pkg.PkgPath() == "runtime"
 	if sum := pkg.Summary(); sum != nil {
 		for _, fs := range sum.Funcs {
-			if fs.InlineCandidate {
+			if fs.InlineCandidate || (isRuntime && goir.IsRuntimeInlineHelper(fs.Sym)) {
 				if inlineSyms == nil {
 					inlineSyms = make(map[string]bool)
 				}
