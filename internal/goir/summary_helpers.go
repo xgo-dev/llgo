@@ -13,28 +13,9 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// IfaceMethodKey returns the canonical method-table key matching
-// reflectdata.methodKey: exported methods use their bare Name; unexported
-// methods are qualified with their declaring package path.
-func IfaceMethodKey(name, pkgPath, fallbackPkg string) string {
-	if name == "" {
-		return ""
-	}
-	if token.IsExported(name) {
-		return name
-	}
-	if pkgPath == "" {
-		pkgPath = fallbackPkg
-	}
-	if pkgPath == "" {
-		return name
-	}
-	return pkgPath + "." + name
-}
-
 // MethodSlotKey returns the canonical signature-qualified method key
 // (`<IfaceMethodKey>(params)(results)`) for matching concrete methods against
-// reachable interface methods during Stage 3 IPA RTA and Stage 6 RTTI pruning.
+// reachable interface methods during IPA RTA and RTTI pruning.
 // Set skipRecv to true when sig is a concrete method signature whose Param(0)
 // is the receiver, and false when sig is an interface method signature.
 func MethodSlotKey(name, pkgPath, fallbackPkg string, sig Type, skipRecv bool) string {
@@ -213,8 +194,8 @@ func canonicalGoIRTypeName(ct Type, active []TypeID) string {
 // test keys) return v.SymName() directly; multi-method interfaces append a
 // deterministic 8-hex digest of the full sorted interface method set so
 // distinct interfaces sharing a method signature (such as fmt.State.Write,
-// hash.Hash.Write, and net.Conn.Write) do not collide during Stage 3 IPA
-// RTA, devirtualization, escape, or coroutine coloring.
+// hash.Hash.Write, and net.Conn.Write) do not collide during IPA RTA,
+// devirtualization, escape, or coroutine coloring.
 func IfaceCallSlotKey(v Value) string {
 	slot, _ := ifaceCallSlotInfo(v)
 	return slot
@@ -314,110 +295,6 @@ func ifaceCallMethodKey(v Value) string {
 		return namePart
 	}
 	return namePart
-}
-
-// isReflectMethodLookupSym reports whether sym performs dynamic reflection
-// method lookup (mirroring cmd/compile/internal/walk/expr.go usemethod).
-func isReflectMethodLookupSym(sym string) bool {
-	switch sym {
-	case "(reflect.Value).Method",
-		"(reflect.Value).MethodByName",
-		"(reflect.Value).Methods",
-		"(*reflect.Value).Method",
-		"(*reflect.Value).MethodByName",
-		"(*reflect.Value).Methods",
-		"(*reflect.rtype).Method",
-		"(*reflect.rtype).MethodByName",
-		"(*reflect.rtype).Methods",
-		"(*reflect.interfaceType).Method",
-		"(*reflect.interfaceType).MethodByName",
-		"(*reflect.interfaceType).Methods",
-		"(*internal/reflectlite.rtype).Method",
-		"(*internal/reflectlite.rtype).MethodByName":
-		return true
-	}
-	return false
-}
-
-// isReflectInternalMethodImpl reports whether sym is one of the reflect
-// package's own Method/MethodByName/Methods implementation bodies (matching
-// cmd/compile/internal/walk/expr.go's exclusion so storing (*rtype).Method in
-// reflect.Type's UncommonType for slice.(reflect.Type) does not falsely enable
-// NeedsAllMethodTables unless an external caller invokes Method/MethodByName).
-func isReflectInternalMethodImpl(sym string) bool {
-	if isReflectMethodLookupSym(sym) {
-		return true
-	}
-	switch sym {
-	case "(*reflect.rtype).Methods$func1",
-		"(reflect.Value).Methods$func1":
-		return true
-	}
-	return false
-}
-
-// isReflectMethodLookupSlot reports whether an OpIfaceCall bare slot key
-// invokes reflect.Type.Method / MethodByName / Methods dynamically.
-func isReflectMethodLookupSlot(bareSlot string) bool {
-	if !strings.Contains(bareSlot, "reflect.Method") {
-		return false
-	}
-	return strings.HasPrefix(bareSlot, "Method(") ||
-		strings.HasPrefix(bareSlot, "MethodByName(") ||
-		strings.HasPrefix(bareSlot, "Methods(")
-}
-
-// isReflectMethodMetadataSym reports whether sym observes concrete type
-// method-table metadata (such as exported method counts via NumMethod) without
-// requiring arbitrary uncalled method bodies to remain callable (Level 1 IPA).
-func isReflectMethodMetadataSym(sym string) bool {
-	switch sym {
-	case "(reflect.Value).NumMethod",
-		"(*reflect.Value).NumMethod",
-		"(*reflect.rtype).NumMethod",
-		"(*reflect.interfaceType).NumMethod",
-		"reflect.StructOf",
-		"(internal/reflectlite.Value).NumMethod",
-		"(*internal/reflectlite.Value).NumMethod",
-		"(internal/reflectlite.rtype).NumMethod",
-		"(*internal/reflectlite.rtype).NumMethod",
-		"(*internal/abi.Type).NumMethod",
-		"(*internal/abi.Type).ExportedMethods",
-		"(*internal/abi.UncommonType).ExportedMethods",
-		"(*internal/abi.UncommonType).Methods":
-		return true
-	}
-	return false
-}
-
-// isReflectInternalMethodMetaImpl excludes internal reflect/reflectlite/abi
-// helpers (such as packIfaceValueIntoEmptyIface or Value.Elem checking
-// NumMethod()==0 strictly on interface types) from falsely enabling Level 1
-// concrete method metadata unless external code observes method metadata.
-func isReflectInternalMethodMetaImpl(sym string) bool {
-	if sym == "reflect.StructOf" {
-		return false
-	}
-	return isAnyReflectPkgSym(sym) ||
-		strings.HasPrefix(sym, "internal/abi.") ||
-		strings.HasPrefix(sym, "(internal/abi.") ||
-		strings.HasPrefix(sym, "(*internal/abi.")
-}
-
-// isReflectMethodMetadataSlot reports whether an OpIfaceCall bare slot key
-// observes Type.NumMethod() dynamically (e.g. reflect.Type.NumMethod or
-// internal/reflectlite.Type.NumMethod).
-func isReflectMethodMetadataSlot(bareSlot string) bool {
-	return bareSlot == "NumMethod()(int)" || strings.HasPrefix(bareSlot, "NumMethod()(int)#")
-}
-
-func isAnyReflectPkgSym(sym string) bool {
-	return strings.HasPrefix(sym, "reflect.") ||
-		strings.HasPrefix(sym, "(reflect.") ||
-		strings.HasPrefix(sym, "(*reflect.") ||
-		strings.HasPrefix(sym, "internal/reflectlite.") ||
-		strings.HasPrefix(sym, "(internal/reflectlite.") ||
-		strings.HasPrefix(sym, "(*internal/reflectlite.")
 }
 
 // collectNonEscapingSpawnOrDeferVals identifies OpFuncAddr and OpMakeClosure

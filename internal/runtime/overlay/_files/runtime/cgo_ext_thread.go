@@ -46,13 +46,11 @@ type rtCBStack struct {
 // unmanaged allocation that is recycled across short-lived C threads via
 // pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64).
 type gcExtThreadNode struct {
-	m            mState
-	extG         g
-	cbStack      rtCBStack
-	cbActive     bool
-	extTimerNode rtExtWaitNode
-	extPollNode  rtExtWaitNode
-	freeNext     *gcExtThreadNode
+	m        mState
+	extG     g
+	cbStack  rtCBStack
+	cbActive bool
+	freeNext *gcExtThreadNode
 }
 
 var (

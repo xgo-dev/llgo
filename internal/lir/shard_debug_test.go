@@ -107,7 +107,7 @@ func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 	}
 
 	cgu.Debug = &lir.DebugInfo{
-		Producer:     "llgo-newgen",
+		Producer:     "llgo",
 		UnitName:     cgu.ID,
 		Triple:       "arm64-apple-macosx14.0.0",
 		GOOS:         "darwin",

@@ -192,6 +192,23 @@ xfails:
     case: bombad.go
     reason: llgo parser recovery emits additional byte-order-mark diagnostics
 
-  - directive: run
+  - platform: js/wasm
+    directive: run
     case: heapsampling.go
-    reason: LLGo does not currently report the heap-profile samples required by this runtime test
+    reason: freestanding wasm runtime excludes non-freestanding runtime.MemProfile APIs
+  - platform: wasip1/wasm
+    directive: run
+    case: heapsampling.go
+    reason: freestanding wasm runtime excludes non-freestanding runtime.MemProfile APIs
+  - platform: windows/amd64
+    directive: run
+    case: heapsampling.go
+    reason: Windows runtime does not yet implement symbolized MemProfile stack backtraces
+  - platform: windows/arm64
+    directive: run
+    case: heapsampling.go
+    reason: Windows runtime does not yet implement symbolized MemProfile stack backtraces
+  - platform: windows/386
+    directive: run
+    case: heapsampling.go
+    reason: Windows runtime does not yet implement symbolized MemProfile stack backtraces

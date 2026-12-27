@@ -15,8 +15,7 @@ type rtTimer struct {
 	c         unsafe.Pointer
 	initTimer bool
 	pollMode  uint8
-	canceled  bool // One-way latch under t.mu preventing arm-after-cancel leaks on poll timers.
-	_pad0     uint8
+	_pad0     [2]uint8
 	mu        rtMutex
 	state     uint32
 	astate    uint32
@@ -31,8 +30,7 @@ type rtTimer struct {
 	ts        *pTimers // Owning P's timer heap while timerHeaped is set.
 	wakeG     *g
 	rawArg    unsafe.Pointer
-	pollPD    unsafe.Pointer // *pollDesc for netpoll deadline timers (immutable once published).
-	pollSeq   uint64         // Monotonic rseq/wseq captured under rtPollLock (immutable once published).
+	pollSeq   uint64 // Monotonic rseq/wseq guarded under t.mu for embedded poll timers.
 }
 
 //go:noinline
@@ -110,7 +108,7 @@ func rtChanDrainTimer(ch *rtChan) bool {
 }
 
 // maybeAdd inserts an already-published timer into the current P's timer heap
-// if still armed, uncanceled, and not already heaped (strict ts.mu -> t.mu order).
+// if still armed and not already heaped (strict ts.mu -> t.mu order).
 //
 //go:noinline
 //go:nosplit
@@ -120,7 +118,7 @@ func (t *rtTimer) maybeAdd() {
 	adjMin := ts.lockForPushWithM(mp)
 	t.mu.lockWithM(mp)
 	var wakeWhen int64
-	if !t.canceled && (t.state&(timerHeaped|timerDraining)) == 0 && t.when > 0 {
+	if (t.state&(timerHeaped|timerDraining)) == 0 && t.when > 0 {
 		t.state = (t.state | timerHeaped) &^ (timerModified | timerZombie)
 		t.ts = ts
 		wakeWhen = t.when
@@ -189,54 +187,54 @@ func rtTimerNewWithChan(when, period int64, f func(any, uintptr, int64), arg any
 	return unsafe.Pointer(t)
 }
 
-// rtTimerAllocPoll allocates an unarmed netpoll deadline timer strictly outside
-// rtPollLock and pTimers.mu. rawArg points to t itself so GC keeps both t and
-// t.pollPD rooted while firing.
+// rtTimerSetPoll atomically updates an embedded pollDesc deadline timer
+// strictly outside pd.mu (preserving leaf-lock ordering). Monotonic seq
+// guards against out-of-order concurrent SetDeadline / Unblock / Close calls.
 //
 //go:nosplit
-func rtTimerAllocPoll(pollMode uint8, pd unsafe.Pointer) *rtTimer {
-	t := (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+func rtTimerSetPoll(t *rtTimer, pollMode uint8, when int64, seq uint64) {
+	if t == nil {
+		return
+	}
+	mp := rtTimerCurM()
+	t.mu.lockWithM(mp)
+	if seq <= t.pollSeq {
+		t.mu.unlockWithM(mp)
+		return
+	}
+	t.pollSeq = seq
 	t.pollMode = pollMode
-	t.rawArg = unsafe.Pointer(t)
-	t.pollPD = pd
-	return t
-}
-
-// rtTimerArmCancelable pushes a pre-allocated poll timer onto the current P's
-// timer heap unless rtTimerCancel already marked it canceled.
-//
-//go:nosplit
-func rtTimerArmCancelable(t *rtTimer) {
-	if t == nil || t.when <= 0 {
+	if when <= 0 {
+		t.when = 0
+		t.markZombieLocked()
+		t.unlockWithM(mp)
 		return
 	}
-	mp := rtTimerCurM()
-	t.mu.lockWithM(mp)
-	canceled := t.canceled || t.when <= 0
+	t.when = when
+	oldState := t.state
+	if (oldState & timerHeaped) != 0 {
+		ts := t.ts
+		wasZombie := (oldState & timerZombie) != 0
+		st := (oldState | timerModified) &^ timerZombie
+		if st != oldState {
+			t.state = st
+			rtAtomicStoreSeq32(&t.astate, st)
+		}
+		if ts != nil {
+			w := uint64(when)
+			if minMod := rtAtomicLoadSeq64(&ts.minWhenModified); minMod == 0 || w < minMod {
+				ts.updateMinWhenModifiedSlow(w)
+			}
+			if wasZombie {
+				ts.addCounts(rtTimerCntZombieToActive)
+			}
+		}
+		t.mu.unlockWithM(mp)
+		rtTimerNotifySchedIfEarlier(when)
+		return
+	}
 	t.mu.unlockWithM(mp)
-	if canceled {
-		return
-	}
 	t.maybeAdd()
-}
-
-// rtTimerCancel permanently cancels a one-shot poll timer, marking it as a
-// zombie in O(1) without locking ts.mu and blocking any racing arm call.
-//
-//go:nosplit
-func rtTimerCancel(p unsafe.Pointer) bool {
-	if p == nil {
-		return false
-	}
-	t := (*rtTimer)(p)
-	mp := rtTimerCurM()
-	t.mu.lockWithM(mp)
-	t.canceled = true
-	was := t.when > 0
-	t.when = 0
-	t.markZombieLocked()
-	t.unlockWithM(mp)
-	return was
 }
 
 //go:noinline
@@ -301,10 +299,6 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 	mp := rtTimerCurM()
 	for spins := 0; ; spins++ {
 		t.mu.lockWithM(mp)
-		if t.canceled {
-			t.mu.unlockWithM(mp)
-			return false
-		}
 		if (t.state & (timerSending | timerDraining)) != 0 {
 			t.mu.unlockWithM(mp)
 			gcSTWCheck()
@@ -327,10 +321,6 @@ func rtTimerResetSlow(t *rtTimer, when, period int64) bool {
 			drained = rtChanDrainTimer(t.ch)
 			t.mu.lockWithM(mp)
 			t.state &^= timerDraining
-			if t.canceled {
-				t.unlockWithM(mp)
-				return was || drained
-			}
 		}
 		t.when = when
 		t.period = period
@@ -375,10 +365,6 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 	t := (*rtTimer)(p)
 	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
-	if t.canceled {
-		t.mu.unlockWithM(mp)
-		return false
-	}
 	oldState := t.state
 	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoad32(&t.ch.qcount) != 0) {
 		t.mu.unlockWithM(mp)

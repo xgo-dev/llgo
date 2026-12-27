@@ -46,17 +46,15 @@ func isAtomicOrFutexHelper(name string) bool {
 	return false
 }
 
-// auditedStructFields lists cross-M shared mState/pState fields whose accesses
-// must go through rtAtomic* / osFutex* helpers outside explicit single-thread
-// initialization functions. mState.cState, mState.p, and pState.m fail closed
-// if a receiver type cannot be resolved, preventing silent exemptions.
+// auditedStructFields lists cross-M shared g/mState/pState/chan fields whose
+// accesses must go through rtAtomic* / osFutex* helpers outside explicit
+// single-thread initialization functions. mState.cState, mState.p, and pState.m
+// fail closed if a receiver type cannot be resolved, preventing silent exemptions.
 var auditedStructFields = []structFieldRule{
+	{structName: "g", fieldName: "isMainCoro", mode: atomicReadWrite, unambiguousField: true},
 	{
-		structName: "mState", fieldName: "cState", mode: atomicReadWrite,
-		failClosedOnUnknown: true,
-		initAllowedFuncs: map[string]bool{
-			"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true,
-		},
+		structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true,
+		initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true},
 	},
 	{structName: "mState", fieldName: "retakePending", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "syscallTick", mode: atomicReadWrite, unambiguousField: true},
@@ -76,12 +74,10 @@ var auditedStructFields = []structFieldRule{
 	},
 	{structName: "pState", fieldName: "directHandoffs", mode: atomicWriteOnly, unambiguousField: true},
 	{structName: "rtChan", fieldName: "closedFlag", mode: atomicReadWrite, unambiguousField: true},
-	{
-		structName:         "waitq",
-		fieldName:          "head",
-		mode:               atomicWriteOnly,
-		crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true},
-	},
+	{structName: "pollDesc", fieldName: "atomicInfo", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "pollDesc", fieldName: "rg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
+	{structName: "pollDesc", fieldName: "wg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
+	{structName: "waitq", fieldName: "head", mode: atomicWriteOnly, crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true}},
 }
 
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
@@ -91,7 +87,7 @@ var auditedGlobals = []string{
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtMainWaiting", "rtSpinningMs", "rtWatchdogArmed",
-	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtNetpollOwnerG", "gcExtTimerLeaderDeadline",
+	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtTimerWaiters", "rtExtPollWaiters",
 	"rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
 }
 
@@ -729,6 +725,8 @@ func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
 		{"Mutant_PlainChanClosedFlagWrite", "package runtime\nfunc bad(ch *rtChan) { ch.closedFlag = 1 }", "rtChan.closedFlag"},
 		{"Mutant_PlainWaitqHeadWrite", "package runtime\nfunc bad(q *waitq, sg *sudog) { q.head = sg }", "waitq.head"},
 		{"Mutant_PlainWaitqHeadHintRead", "package runtime\ntype rtChan struct{ recvq waitq }\nfunc chanCanSendHint(ch *rtChan) bool { return ch.recvq.head != nil }", "waitq.head"},
+		{"Mutant_PlainGIsMainCoroRead", "package runtime\nfunc bad() bool { return rtSched.mainG.isMainCoro != 0 }", "g.isMainCoro"},
+		{"Mutant_PlainGIsMainCoroWrite", "package runtime\nfunc bad(gp *g) { gp.isMainCoro = 0 }", "g.isMainCoro"},
 	}
 
 	for _, tc := range mutants {

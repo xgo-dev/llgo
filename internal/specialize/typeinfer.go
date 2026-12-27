@@ -183,7 +183,7 @@ type scope struct {
 
 func newRootScope(c *pkgContext) *scope {
 	return &scope{
-		pkgDecls: c.pkgDecls,
+		pkgDecls: c.schema.pkgDecls,
 	}
 }
 
@@ -191,7 +191,7 @@ func newFileScope(c *pkgContext, fi *fileImportInfo) *scope {
 	return &scope{
 		parent:   newRootScope(c),
 		fileImp:  fi,
-		pkgDecls: c.pkgDecls,
+		pkgDecls: c.schema.pkgDecls,
 	}
 }
 
@@ -323,15 +323,18 @@ func (s *scope) lookupConst(c *pkgContext, name string) (constInfo, bool) {
 	return constInfo{}, false
 }
 
-func (c *pkgContext) resolveTypeExpr(expr ast.Expr, sc *scope) exprType {
+func unwrapParens(expr ast.Expr) ast.Expr {
 	for {
 		p, ok := expr.(*ast.ParenExpr)
 		if !ok {
-			break
+			return expr
 		}
 		expr = p.X
 	}
-	switch t := expr.(type) {
+}
+
+func (c *pkgContext) resolveTypeExpr(expr ast.Expr, sc *scope) exprType {
+	switch t := unwrapParens(expr).(type) {
 	case *ast.Ident:
 		if pk := lookupPredeclaredPrim(t.Name); pk != primUnknown {
 			if sc.isShadowed(t.Name) {
@@ -340,8 +343,8 @@ func (c *pkgContext) resolveTypeExpr(expr ast.Expr, sc *scope) exprType {
 			return primExprType(pk)
 		}
 		// Check if id names an unshadowed package-local struct type.
-		if !c.structDupes[t.Name] {
-			if _, ok := c.structTypes[t.Name]; ok {
+		if !c.schema.structDupes[t.Name] {
+			if _, ok := c.schema.structTypes[t.Name]; ok {
 				if sc.isLocalShadowed(t.Name) {
 					return unknownExprType()
 				}
@@ -397,8 +400,8 @@ func (c *pkgContext) inferExprType(expr ast.Expr, sc *scope) exprType {
 	case *ast.SelectorExpr:
 		// Allow accessing a field on a provably local struct or *struct.
 		base := c.inferExprType(e.X, sc)
-		if base.structName != "" && !base.isSlice && !c.structDupes[base.structName] {
-			if st := c.structTypes[base.structName]; st != nil && st.Fields != nil {
+		if base.structName != "" && !base.isSlice && !c.schema.structDupes[base.structName] {
+			if st := c.schema.structTypes[base.structName]; st != nil && st.Fields != nil {
 				for _, fld := range st.Fields.List {
 					for _, n := range fld.Names {
 						if n != nil && n.Name == e.Sel.Name {
@@ -533,6 +536,33 @@ func (c *pkgContext) inferExprType(expr ast.Expr, sc *scope) exprType {
 	}
 }
 
+// bindInferredValues infers default-typed expression types for count LHS targets
+// from rhs expressions (handling 1-to-1, single multi-return call, or mismatch).
+func (c *pkgContext) bindInferredValues(sc *scope, rhs []ast.Expr, count int, assign func(i int, et exprType)) {
+	switch {
+	case count == len(rhs):
+		for i := range count {
+			et := c.inferExprType(rhs[i], sc)
+			et.prim = et.prim.defaultTyped()
+			assign(i, et)
+		}
+	case len(rhs) == 1:
+		rets := c.inferMultiReturnTypes(rhs[0], sc)
+		for i := range count {
+			et := unknownExprType()
+			if i < len(rets) {
+				et = rets[i]
+				et.prim = et.prim.defaultTyped()
+			}
+			assign(i, et)
+		}
+	default:
+		for i := range count {
+			assign(i, unknownExprType())
+		}
+	}
+}
+
 func (c *pkgContext) resolvePkgFuncsAndVars(pkgFuncDecls map[string]*ast.FuncType) {
 	rootScope := newRootScope(c)
 	for name, ft := range pkgFuncDecls {
@@ -572,25 +602,12 @@ func (c *pkgContext) resolvePkgFuncsAndVars(pkgFuncDecls map[string]*ast.FuncTyp
 					}
 					continue
 				}
-				if len(vs.Names) == len(vs.Values) {
-					for i, name := range vs.Names {
-						if name == nil || name.Name == "_" {
-							continue
+				if len(vs.Names) == len(vs.Values) || len(vs.Values) == 1 {
+					c.bindInferredValues(rootScope, vs.Values, len(vs.Names), func(i int, et exprType) {
+						if name := vs.Names[i]; name != nil && name.Name != "_" && et.isKnown() {
+							c.pkgVars[name.Name] = et
 						}
-						et := c.inferExprType(vs.Values[i], rootScope)
-						et.prim = et.prim.defaultTyped()
-						c.pkgVars[name.Name] = et
-					}
-				} else if len(vs.Values) == 1 {
-					rets := c.inferMultiReturnTypes(vs.Values[0], rootScope)
-					for i, name := range vs.Names {
-						if name == nil || name.Name == "_" || i >= len(rets) {
-							continue
-						}
-						et := rets[i]
-						et.prim = et.prim.defaultTyped()
-						c.pkgVars[name.Name] = et
-					}
+					})
 				}
 			}
 		}

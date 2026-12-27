@@ -1,5 +1,5 @@
-// Package specialize implements Stage 1.5 entry-point specialization and
-// dependency graph pruning prior to full package compilation.
+// Package specialize implements entry-point specialization and dependency graph
+// pruning prior to full package compilation.
 //
 // When every use of a supported standard-library package ("fmt",
 // "encoding/binary", or "encoding/json") in an entry package is statically
@@ -39,10 +39,10 @@ const (
 	pkgPathStrconv = "strconv"
 	pkgPathUnsafe  = "unsafe"
 
-	specHashDomain = "llgo-stage15-specialize-v1\x00"
+	specHashDomain = "llgo-specialize-v1\x00"
 )
 
-// Options controls Stage 1.5 entry-point specialization.
+// Options controls entry-point specialization.
 type Options struct {
 	Target       *target.Spec
 	EnableFmt    bool
@@ -56,7 +56,7 @@ type Options struct {
 	MaxRewrites  int // <= 0 means unlimited
 }
 
-// DefaultOptions returns Options with all supported Stage 1.5 passes enabled.
+// DefaultOptions returns Options with all supported specialization passes enabled.
 func DefaultOptions(spec *target.Spec) Options {
 	return Options{
 		Target:       spec,
@@ -81,7 +81,7 @@ func (s Stats) TotalRewrites() int {
 
 // Result holds the virtual rewritten ASTs, formatted source overlays, pruned
 // import list, pruned package graph, rewrite statistics, and deterministic
-// specialization hash for Stage 1.5 / L2 cache keying.
+// specialization hash for L2 cache keying.
 type Result struct {
 	FileSet       *token.FileSet
 	Files         []*ast.File
@@ -180,6 +180,7 @@ func AnalyzeAndRewrite(
 	res.PrunedImports = prunedImports
 
 	// Synthesize helper file if any specialized call needed helpers.
+	entryRoot := findEntryRoot(graph, entryPkgPath)
 	var helperPath string
 	var helperSrc []byte
 	helperImportPaths := ctx.helpers.importPaths()
@@ -189,17 +190,17 @@ func AnalyzeAndRewrite(
 			pkgName = workFiles[0].Name.Name
 		}
 		helperDir := ""
-		if root := findEntryRoot(graph, entryPkgPath); root != nil && root.Dir != "" {
-			helperDir = root.Dir
+		if entryRoot != nil && entryRoot.Dir != "" {
+			helperDir = entryRoot.Dir
 		} else if len(filePaths) > 0 {
 			d := filepath.Dir(filePaths[0])
 			if d != "." {
 				helperDir = d
 			}
 		}
-		helperPath = chooseHelperPath(helperDir, filePaths, findEntryRoot(graph, entryPkgPath))
+		helperPath = chooseHelperPath(helperDir, filePaths, entryRoot)
 		var err error
-		_, helperSrc, err = synthesizeHelperFile(workFset, pkgName, helperPath, ctx.helpers)
+		helperSrc, err = synthesizeHelperSource(pkgName, ctx.helpers)
 		if err != nil {
 			return nil, fmt.Errorf("specialize: synthesize helper file: %w", err)
 		}
@@ -218,7 +219,7 @@ func AnalyzeAndRewrite(
 	if graph != nil {
 		prunedGraph, prunedCount, err := pruneGraph(
 			graph,
-			entryPkgPath,
+			entryRoot,
 			remainingPkgImports,
 			prunedImports,
 			helperImportPaths,
@@ -346,16 +347,11 @@ type pkgContext struct {
 	osAvailable         bool
 	strconvAvailable    bool
 	directStdoutAllowed bool
-	pkgDecls            map[string]bool
+	schema              jsonSchemaEnv
 	pkgVars             map[string]exprType
 	pkgFuncs            map[string][]exprType
 	pkgFuncDupes        map[string]bool
 	pkgConsts           map[string]constInfo
-	structTypes         map[string]*ast.StructType
-	structDupes         map[string]bool
-	structMethods       map[string]map[string]bool
-	jsonSpecs           map[string]*JSONStructSpec
-	jsonChecked         map[string]bool
 	fileImports         []*fileImportInfo
 	fileEdits           [][]sourceEdit
 	curFileIdx          int
@@ -373,16 +369,11 @@ func newPkgContext(fset *token.FileSet, graph *packages.Graph, files []*ast.File
 		opts:             opts,
 		osAvailable:      graph == nil || findPkgNodeID(graph, pkgPathOS) != "",
 		strconvAvailable: graph == nil || findPkgNodeID(graph, pkgPathStrconv) != "",
-		pkgDecls:         make(map[string]bool),
+		schema:           newJSONSchemaEnv(),
 		pkgVars:          make(map[string]exprType),
 		pkgFuncs:         make(map[string][]exprType),
 		pkgFuncDupes:     make(map[string]bool),
 		pkgConsts:        make(map[string]constInfo),
-		structTypes:      make(map[string]*ast.StructType),
-		structDupes:      make(map[string]bool),
-		structMethods:    make(map[string]map[string]bool),
-		jsonSpecs:        make(map[string]*JSONStructSpec),
-		jsonChecked:      make(map[string]bool),
 		fileImports:      make([]*fileImportInfo, len(files)),
 		fileEdits:        make([][]sourceEdit, len(files)),
 		blockedPkgs:      make(map[string]bool),
@@ -428,7 +419,7 @@ func (c *pkgContext) rewrittenTargets() map[string]bool {
 
 func (c *pkgContext) pkgBuiltinShadowed(names ...string) bool {
 	for _, n := range names {
-		if c.pkgDecls[n] {
+		if c.schema.pkgDecls[n] {
 			return true
 		}
 	}
@@ -437,7 +428,6 @@ func (c *pkgContext) pkgBuiltinShadowed(names ...string) bool {
 
 func (c *pkgContext) analyzePackage() {
 	// Pass 1: Collect imports, top-level declarations, struct definitions, methods, and linkname blockers.
-	pkgFuncDecls := make(map[string]*ast.FuncType)
 	for i, f := range c.files {
 		fi := collectFileImports(f)
 		c.fileImports[i] = fi
@@ -452,58 +442,9 @@ func (c *pkgContext) analyzePackage() {
 			}
 		}
 		scanLinknameBlockers(f, c.blockedPkgs)
-
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Recv == nil {
-					if d.Name != nil && d.Name.Name != "_" && d.Name.Name != "init" {
-						c.pkgDecls[d.Name.Name] = true
-						if d.Type != nil && (d.Type.TypeParams == nil || len(d.Type.TypeParams.List) == 0) {
-							if _, exists := pkgFuncDecls[d.Name.Name]; exists {
-								c.pkgFuncDupes[d.Name.Name] = true
-							} else {
-								pkgFuncDecls[d.Name.Name] = d.Type
-							}
-						} else {
-							c.pkgFuncDupes[d.Name.Name] = true
-						}
-					}
-				} else if recvName := receiverBaseTypeName(d.Recv); recvName != "" && d.Name != nil {
-					if c.structMethods[recvName] == nil {
-						c.structMethods[recvName] = make(map[string]bool)
-					}
-					c.structMethods[recvName][d.Name.Name] = true
-				}
-			case *ast.GenDecl:
-				for _, spec := range d.Specs {
-					switch s := spec.(type) {
-					case *ast.TypeSpec:
-						if s.Name == nil || s.Name.Name == "_" {
-							continue
-						}
-						c.pkgDecls[s.Name.Name] = true
-						if st, ok := s.Type.(*ast.StructType); ok && !s.Assign.IsValid() &&
-							(s.TypeParams == nil || len(s.TypeParams.List) == 0) {
-							if _, exists := c.structTypes[s.Name.Name]; exists {
-								c.structDupes[s.Name.Name] = true
-							} else {
-								c.structTypes[s.Name.Name] = st
-							}
-						} else {
-							c.structDupes[s.Name.Name] = true
-						}
-					case *ast.ValueSpec:
-						for _, name := range s.Names {
-							if name != nil && name.Name != "_" {
-								c.pkgDecls[name.Name] = true
-							}
-						}
-					}
-				}
-			}
-		}
 	}
+	pkgFuncDecls := make(map[string]*ast.FuncType)
+	c.schema.indexDecls(c.files, pkgFuncDecls, c.pkgFuncDupes)
 
 	// Pass 2: Evaluate DirectStdout eligibility (only when opted in and no non-fmt
 	// package imports "os", ensuring os.Stdout cannot be reassigned).

@@ -8,10 +8,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/goir/summary"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
-// ComputeSummary computes a fresh canonical Stage 2 *RawSummary directly from p's
+// ComputeSummary computes a fresh canonical *RawSummary directly from p's
 // functions, types, globals, and existing Reach metadata (if any).
 func ComputeSummary(p *Package) *RawSummary {
 	if p == nil {
@@ -22,7 +23,7 @@ func ComputeSummary(p *Package) *RawSummary {
 	var existingFuncBoxed map[string][]IfaceImpl
 	hasFuncBoxed := false
 	if prev := p.summary; prev != nil {
-		existingReach = prev.Reach.clone()
+		existingReach = prev.Reach.Clone()
 		existingBoxed = slices.Clone(prev.BoxedImpls)
 		if prev.HasFuncBoxedImpls {
 			hasFuncBoxed = true
@@ -46,29 +47,42 @@ func ComputeSummary(p *Package) *RawSummary {
 		HasFuncBoxedImpls: hasFuncBoxed,
 	}
 
-	boxedMethods := boxedMethodSet(existingBoxed)
+	var funcBoxedFn func(sym string) []IfaceImpl
+	if hasFuncBoxed {
+		funcBoxedFn = func(sym string) []IfaceImpl { return existingFuncBoxed[sym] }
+	}
+	var imports []string
+	if raw.Reach != nil {
+		imports = raw.Reach.Imports
+	}
+	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn)
+	return raw
+}
+
+func finalizeRawSummary(
+	p *Package,
+	raw *RawSummary,
+	maxInlineCost int32,
+	imports []string,
+	funcBoxed func(sym string) []IfaceImpl,
+) {
+	boxedMethods := boxedMethodSet(raw.BoxedImpls)
 	var ifaceMethodSets map[string][]string
 	for i := range p.NumFuncs() {
 		f := p.FuncAt(i)
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(p, f, defaultInlineCostLimit, boxedMethods, &ifaceMethodSets)
-		if hasFuncBoxed {
-			fs.BoxedImpls = existingFuncBoxed[fs.Sym]
+		fs := summarizeFunc(p, f, maxInlineCost, boxedMethods, &ifaceMethodSets)
+		if funcBoxed != nil {
+			fs.BoxedImpls = funcBoxed(fs.Sym)
 		}
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
-	var imports []string
-	if raw.Reach != nil {
-		imports = raw.Reach.Imports
-	}
 	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(p, imports)
 	refinePkgLocalEscapes(p, raw.Funcs)
-
 	raw.Hash = raw.Digest()
-	return raw
 }
 
 func (b *pkgBuilder) buildRawSummary() *RawSummary {
@@ -138,24 +152,11 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		HasCCallback:      b.hasCCallback,
 	}
 
-	boxedMethods := boxedMethodSet(raw.BoxedImpls)
 	directImplCache := make(map[gotypes.Type][]IfaceImpl)
 	compImplCache := make(map[gotypes.Type][]IfaceImpl)
-	var ifaceMethodSets map[string][]string
-	for i := range b.pkg.NumFuncs() {
-		f := b.pkg.FuncAt(i)
-		if f.IsExported() {
-			raw.HasCCallback = true
-		}
-		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, boxedMethods, &ifaceMethodSets)
-		fs.BoxedImpls = b.collectFuncBoxedImpls(f.Sym(), directImplCache, compImplCache)
-		raw.Funcs = append(raw.Funcs, fs)
-	}
-	raw.IfaceMethodSets = ifaceMethodSets
-	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(b.pkg, imports)
-	refinePkgLocalEscapes(b.pkg, raw.Funcs)
-
-	raw.Hash = raw.Digest()
+	finalizeRawSummary(b.pkg, raw, b.maxInlineCost, imports, func(sym string) []IfaceImpl {
+		return b.collectFuncBoxedImpls(sym, directImplCache, compImplCache)
+	})
 	return raw
 }
 
@@ -247,48 +248,11 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 		if !ok || concreteGoT == nil {
 			continue
 		}
-		mset := gotypes.NewMethodSet(concreteGoT)
-		if mset == nil || mset.Len() == 0 {
-			continue
-		}
-
 		// Record the concrete type's entire method set whenever it is boxed into
 		// ANY interface (empty or non-empty) so downstream dynamic assertions such
 		// as `w.(io.StringWriter)` or `r.(flate.Reader)` never miss implementations
-		// during Stage 3 IPA RTA / devirtualization.
-		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
-		for i := range mset.Len() {
-			sel := mset.At(i)
-			fn, ok := sel.Obj().(*gotypes.Func)
-			if !ok || fn == nil {
-				continue
-			}
-			// For unexported promoted methods owned by a foreign package, retain
-			// the underlying embedded concrete method target so IPA keeps
-			// its defining package reachable when boxed against a matching interface.
-			if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
-				fnSig, _ := fn.Type().(*gotypes.Signature)
-				if fnSig == nil || fnSig.Recv() == nil {
-					continue
-				}
-				if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
-					continue
-				}
-				out = append(out, IfaceImpl{
-					SlotKey:        canonicalIfaceSlotKey(fn, b.localNamedScope),
-					ConcreteMethod: b.funcSym(fn),
-					Receiver:       recvName,
-				})
-				continue
-			}
-			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
-			concreteSym := b.boxedMethodSym(concreteGoT, sel, fn)
-			out = append(out, IfaceImpl{
-				SlotKey:        slotKey,
-				ConcreteMethod: concreteSym,
-				Receiver:       recvName,
-			})
-		}
+		// during IPA RTA / devirtualization.
+		out = append(out, b.computeTypeBoxedImpls(concreteGoT, true)...)
 	}
 	slices.SortFunc(out, func(a, c IfaceImpl) int {
 		return cmp.Or(
@@ -298,19 +262,6 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 		)
 	})
 	return slices.Compact(out)
-}
-
-func mergeReachUses(a, b ReachUses) ReachUses {
-	return ReachUses{
-		UsesReflect:            a.UsesReflect || b.UsesReflect,
-		UsesMethodMetadata:     a.UsesMethodMetadata || b.UsesMethodMetadata,
-		UsesDynamicIfaceAssert: a.UsesDynamicIfaceAssert || b.UsesDynamicIfaceAssert,
-		UsesTypeLinks:          a.UsesTypeLinks || b.UsesTypeLinks,
-		UsesStructOf:           a.UsesStructOf || b.UsesStructOf,
-		UsesDirectTypeLinks:    a.UsesDirectTypeLinks || b.UsesDirectTypeLinks,
-		UsesReflectTypeSynth:   a.UsesReflectTypeSynth || b.UsesReflectTypeSynth,
-		RuntimeInit:            a.RuntimeInit | b.RuntimeInit,
-	}
 }
 
 func boxedMethodSet(impls []IfaceImpl) map[string]bool {
@@ -335,7 +286,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	// boxed interface methods (eligible for closed-world devirtualization in
 	// callees) can ever be cross-package inlined. Omitting InlineCandidate for
 	// non-boxed main functions (like main.main$func1 handlers) keeps main's
-	// RawSummary.Digest() and Stage 3 PlanKey stable across body/constant edits.
+	// RawSummary.Digest() and IPA PlanKey stable across body/constant edits.
 	// Intra-package inlining resolves local pkg.Func(sym) directly.
 	unimportableMain := pkgPath == "main" && !boxedMethods[sym] && !f.IsExported()
 
@@ -353,9 +304,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	if symAttrs.Has(rtcontract.AttrDirectPanic) {
 		fs.LocalMayPanic = true
 	}
-	isReflectImpl := isReflectInternalMethodImpl(sym)
-	isReflectMetaImpl := isReflectInternalMethodMetaImpl(sym)
-	if isAnyReflectPkgSym(sym) {
+	isReflectImpl := summary.IsReflectInternalMethodImpl(sym)
+	isReflectMetaImpl := summary.IsReflectInternalMethodMetaImpl(sym)
+	if summary.IsAnyReflectPkgSym(sym) {
 		fs.RuntimeInit |= UsesPanic | UsesAlloc
 	}
 
@@ -417,7 +368,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpCall:
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
-					recordReflectTypeCapRef(sym, name, &fs)
+					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
@@ -430,15 +381,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 						name == "runtime.gcAddCleanup" || strings.HasPrefix(name, "runtime.AddCleanup[")) {
 						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 					}
-					if !isReflectImpl && isReflectMethodLookupSym(name) {
-						fs.UsesReflect = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
-						fs.UsesMethodMetadata = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					} else if isAnyReflectPkgSym(name) {
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					}
+					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, true, &fs)
 				}
 			case OpCallIndirect:
 				if !v.HasFlag(FlagDirectCall) && !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
@@ -476,10 +419,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				if mk := ifaceCallMethodKey(v); mk != "" {
 					ifaceMethodNames[mk] = struct{}{}
 				}
-				if !isReflectImpl && isReflectMethodLookupSlot(v.SymName()) {
+				if !isReflectImpl && summary.IsReflectMethodLookupSlot(v.SymName()) {
 					fs.UsesReflect = true
 					fs.RuntimeInit |= UsesPanic | UsesAlloc
-				} else if !isReflectMetaImpl && isReflectMethodMetadataSlot(v.SymName()) {
+				} else if !isReflectMetaImpl && summary.IsReflectMethodMetadataSlot(v.SymName()) {
 					fs.UsesMethodMetadata = true
 					fs.RuntimeInit |= UsesPanic | UsesAlloc
 				}
@@ -493,14 +436,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpFuncAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
-					recordReflectTypeCapRef(sym, name, &fs)
-					if !isReflectImpl && isReflectMethodLookupSym(name) {
-						fs.UsesReflect = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
-						fs.UsesMethodMetadata = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					}
+					summary.RecordReflectTypeCapRef(sym, name, &fs)
+					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
 					if !nonEscSpawnDefer[v.ID()] {
 						if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
 							funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
@@ -513,14 +450,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				}
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
-					recordReflectTypeCapRef(sym, name, &fs)
-					if !isReflectImpl && isReflectMethodLookupSym(name) {
-						fs.UsesReflect = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					} else if !isReflectMetaImpl && isReflectMethodMetadataSym(name) {
-						fs.UsesMethodMetadata = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					}
+					summary.RecordReflectTypeCapRef(sym, name, &fs)
+					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
 					if !nonEscSpawnDefer[v.ID()] {
 						ft := v.Type()
 						if ft.IsTuple() && ft.NumTupleElems() > 0 {
@@ -566,7 +497,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					}
 				}
 			case OpConvert:
-				if isTupleWithTrailingMem(v.Type()) {
+				if IsTupleWithTrailingMem(v.Type()) {
 					fs.RuntimeInit |= UsesAlloc
 				}
 			case OpChanMake:
@@ -583,14 +514,14 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
-					recordReflectTypeCapRef(sym, name, &fs)
+					summary.RecordReflectTypeCapRef(sym, name, &fs)
 				}
 			case OpDeferPush:
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
-					recordReflectTypeCapRef(sym, name, &fs)
+					summary.RecordReflectTypeCapRef(sym, name, &fs)
 				} else if v.NumArgs() > 0 {
 					if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
 						indirectCallSigs[sk] = struct{}{}

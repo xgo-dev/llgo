@@ -4,7 +4,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	gotypes "go/types"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,16 +13,8 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/coro"
-	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/types"
 )
 
 func hostTarget() *target.Spec {
@@ -91,6 +82,7 @@ func TestOverlaidPackagesAndGoVersionFloor(t *testing.T) {
 }
 
 func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
+	t.Parallel()
 	type check struct {
 		goos, goarch string
 		minor        int
@@ -205,6 +197,7 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 //     Itanium _Unwind_*), Windows (stdcall.* only), and Wasm (//go:wasmimport only).
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
 func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
+	t.Parallel()
 	darwinAllowedC := map[string]bool{
 		"write": true, "read": true, "close": true, "pipe": true,
 		"sigaction": true, "setitimer": true, "pthread_sigmask": true, "raise": true,
@@ -265,106 +258,109 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	}
 
 	for _, tc := range targets {
-		spec := resolveSpec(t, tc.goos, tc.goarch)
-		for _, minor := range []int{24, 25, 26, 27} {
-			var sawSyscall, sawStdcall, sawWasmImp bool
-			for _, pkgPath := range overlay.OverlaidPackages {
-				ps, err := overlay.Resolve(pkgPath, overlay.Config{Target: spec, GoMinor: minor})
-				if err != nil {
-					t.Fatalf("Resolve(%s, %s/%s go1.%d): %v", pkgPath, tc.goos, tc.goarch, minor, err)
-				}
-				scope := directive.ScopeStdPatch
-				if pkgPath == "runtime" {
-					scope = directive.ScopeRuntime
-				}
-				fset := token.NewFileSet()
-				for _, sf := range ps.Sources {
-					file, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-					if perr != nil {
-						t.Fatalf("parse %s/%s: %v", pkgPath, sf.Name, perr)
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			for _, minor := range []int{24, 25, 26, 27} {
+				var sawSyscall, sawStdcall, sawWasmImp bool
+				for _, pkgPath := range overlay.OverlaidPackages {
+					ps, err := overlay.Resolve(pkgPath, overlay.Config{Target: spec, GoMinor: minor})
+					if err != nil {
+						t.Fatalf("Resolve(%s, %s/%s go1.%d): %v", pkgPath, tc.goos, tc.goarch, minor, err)
 					}
-					fd := directive.ParseFile(fset, file, tc.goos, tc.goarch, scope)
-					if ds := fd.Diagnostics(); len(ds) != 0 {
-						t.Fatalf("%s/%s (%s/%s go1.%d) directive errors: %v", pkgPath, sf.Name, tc.goos, tc.goarch, minor, ds)
+					scope := directive.ScopeStdPatch
+					if pkgPath == "runtime" {
+						scope = directive.ScopeRuntime
 					}
-					for _, d := range fd.All() {
-						if d.Kind == directive.KindGoWasmImport {
-							sawWasmImp = true
+					fset := token.NewFileSet()
+					for _, sf := range ps.Sources {
+						file, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
+						if perr != nil {
+							t.Fatalf("parse %s/%s: %v", pkgPath, sf.Name, perr)
 						}
-						if !d.IsLink() {
-							continue
+						fd := directive.ParseFile(fset, file, tc.goos, tc.goarch, scope)
+						if ds := fd.Diagnostics(); len(ds) != 0 {
+							t.Fatalf("%s/%s (%s/%s go1.%d) directive errors: %v", pkgPath, sf.Name, tc.goos, tc.goarch, minor, ds)
 						}
-						switch d.LinkOrigin {
-						case directive.LinkOriginLLGoInternal:
-							if d.Builtin == directive.BuiltinSyscall {
-								sawSyscall = true
+						for _, d := range fd.All() {
+							if d.Kind == directive.KindGoWasmImport {
+								sawWasmImp = true
 							}
-						case directive.LinkOriginStdcall:
-							sawStdcall = true
-							if tc.goos != "windows" {
-								t.Fatalf("%s/%s on %s/%s used stdcall.%s", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
-							}
-						case directive.LinkOriginC:
-							if pkgPath == "plugin" && (tc.goos == "linux" || tc.goos == "darwin") {
-								if d.LinkTarget != "dlopen" && d.LinkTarget != "dlsym" && d.LinkTarget != "dlerror" {
-									t.Fatalf("plugin on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
-								}
+							if !d.IsLink() {
 								continue
 							}
-							if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
-								if !dwarfUnwindAllowedC[d.LinkTarget] {
-									t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+							switch d.LinkOrigin {
+							case directive.LinkOriginLLGoInternal:
+								if d.Builtin == directive.BuiltinSyscall {
+									sawSyscall = true
 								}
-								continue
-							}
-							if pkgPath == "runtime" && sf.Name == "cgo_ext_thread_posix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
-								if !extThreadAllowedC[d.LinkTarget] {
-									t.Fatalf("runtime/cgo_ext_thread_posix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+							case directive.LinkOriginStdcall:
+								sawStdcall = true
+								if tc.goos != "windows" {
+									t.Fatalf("%s/%s on %s/%s used stdcall.%s", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
 								}
-								continue
-							}
-							if pkgPath == "runtime" && sf.Name == "os_linux_thread_clone.go" && tc.goos == "linux" {
-								if !linuxWeakPthreadAllowedC[d.LinkTarget] {
-									t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
-								}
-								hasWeak := false
-								for _, nd := range fd.ForNode(d.Target) {
-									if nd.Kind == directive.KindLLGoInternalWeak {
-										hasWeak = true
-										break
+							case directive.LinkOriginC:
+								if pkgPath == "plugin" && (tc.goos == "linux" || tc.goos == "darwin") {
+									if d.LinkTarget != "dlopen" && d.LinkTarget != "dlsym" && d.LinkTarget != "dlerror" {
+										t.Fatalf("plugin on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
 									}
+									continue
 								}
-								if !hasWeak {
-									t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s C.%s must carry //llgointernal:weak", tc.goos, tc.goarch, d.LinkTarget)
+								if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+									if !dwarfUnwindAllowedC[d.LinkTarget] {
+										t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									continue
 								}
-								continue
-							}
-							if pkgPath == "runtime" && tc.goarch == "wasm" &&
-								(sf.Name == "os_wasip1.go" || sf.Name == "os_freestanding_other.go") &&
-								d.LinkTarget == "__multi3" {
-								// Pure-Go weak compiler-rt definition for LLVM 128-bit mul lowering on Wasm (zero libc).
-								continue
-							}
-							if !tc.allowLibSysC {
-								t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
-							}
-							if !darwinAllowedC[d.LinkTarget] {
-								t.Fatalf("darwin %s/%s used non-allowlisted C symbol %q", pkgPath, sf.Name, d.LinkTarget)
+								if pkgPath == "runtime" && sf.Name == "cgo_ext_thread_posix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+									if !extThreadAllowedC[d.LinkTarget] {
+										t.Fatalf("runtime/cgo_ext_thread_posix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									continue
+								}
+								if pkgPath == "runtime" && sf.Name == "os_linux_thread_clone.go" && tc.goos == "linux" {
+									if !linuxWeakPthreadAllowedC[d.LinkTarget] {
+										t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									hasWeak := false
+									for _, nd := range fd.ForNode(d.Target) {
+										if nd.Kind == directive.KindLLGoInternalWeak {
+											hasWeak = true
+											break
+										}
+									}
+									if !hasWeak {
+										t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s C.%s must carry //llgointernal:weak", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									continue
+								}
+								if pkgPath == "runtime" && tc.goarch == "wasm" &&
+									(sf.Name == "os_wasip1.go" || sf.Name == "os_freestanding_other.go") &&
+									d.LinkTarget == "__multi3" {
+									// Pure-Go weak compiler-rt definition for LLVM 128-bit mul lowering on Wasm (zero libc).
+									continue
+								}
+								if !tc.allowLibSysC {
+									t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)
+								}
+								if !darwinAllowedC[d.LinkTarget] {
+									t.Fatalf("darwin %s/%s used non-allowlisted C symbol %q", pkgPath, sf.Name, d.LinkTarget)
+								}
 							}
 						}
 					}
 				}
+				if tc.wantSyscall && !sawSyscall {
+					t.Fatalf("%s/%s go1.%d: expected direct llgointernal.syscall linkname", tc.goos, tc.goarch, minor)
+				}
+				if tc.wantStdcall && !sawStdcall {
+					t.Fatalf("%s/%s go1.%d: expected direct stdcall.* linkname", tc.goos, tc.goarch, minor)
+				}
+				if tc.wantWasmImp && !sawWasmImp {
+					t.Fatalf("%s/%s go1.%d: expected //go:wasmimport directive", tc.goos, tc.goarch, minor)
+				}
 			}
-			if tc.wantSyscall && !sawSyscall {
-				t.Fatalf("%s/%s go1.%d: expected direct llgointernal.syscall linkname", tc.goos, tc.goarch, minor)
-			}
-			if tc.wantStdcall && !sawStdcall {
-				t.Fatalf("%s/%s go1.%d: expected direct stdcall.* linkname", tc.goos, tc.goarch, minor)
-			}
-			if tc.wantWasmImp && !sawWasmImp {
-				t.Fatalf("%s/%s go1.%d: expected //go:wasmimport directive", tc.goos, tc.goarch, minor)
-			}
-		}
+		})
 	}
 }
 
@@ -377,11 +373,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 // (inline svc #0), windows/amd64 (stdcall), and wasip1/wasm (wasmimport).
 func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 	t.Parallel()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
+	be := getSharedLLVMBackend(t)
 
 	matrix := []struct {
 		goos, goarch, board string
@@ -452,109 +444,56 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 			} else {
 				spec = resolveSpec(t, tc.goos, tc.goarch)
 			}
-			ps, err := overlay.Resolve("runtime", overlay.Config{
-				Target:       spec,
-				GoMinor:      27,
-				Freestanding: true,
-			})
-			if err != nil {
-				t.Fatalf("Resolve: %v", err)
-			}
 
-			fset := token.NewFileSet()
-			astFiles := make([]*ast.File, 0, len(ps.Sources))
-			fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-			for _, sf := range ps.Sources {
-				f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-				if perr != nil {
-					t.Fatalf("parse %s: %v", sf.Name, perr)
-				}
-				fd := directive.ParseFile(fset, f, tc.goos, tc.goarch, directive.ScopeRuntime)
-				if ds := fd.Diagnostics(); len(ds) != 0 {
-					t.Fatalf("directive errors in %s: %v", sf.Name, ds)
-				}
-				astFiles = append(astFiles, f)
-				fileDirs = append(fileDirs, fd)
-			}
-
-			info := &gotypes.Info{
-				Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-				Defs:       make(map[*ast.Ident]gotypes.Object),
-				Uses:       make(map[*ast.Ident]gotypes.Object),
-				Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-				Scopes:     make(map[ast.Node]*gotypes.Scope),
-				Implicits:  make(map[ast.Node]gotypes.Object),
-				Instances:  make(map[*ast.Ident]gotypes.Instance),
-			}
-			tcfg := &types.Config{
-				Target:    spec,
-				Scope:     directive.ScopeRuntime,
-				GoVersion: "go1.27",
-			}
-			tpkg, err := tcfg.Check(fset, "runtime", astFiles, fileDirs, info)
-			if err != nil {
-				t.Fatalf("types.Check(runtime) failed: %v", err)
-			}
-
-			goPkg, err := goir.BuildPackage(goir.BuildConfig{
-				Dirs:         fileDirs,
-				GOOS:         tc.goos,
-				GOARCH:       tc.goarch,
-				Scope:        directive.ScopeRuntime,
-				GoWordSize:   spec.WordSize(),
-				PhysAddrSize: spec.PtrSize(),
-			}, tpkg, fset, astFiles, info)
-			if err != nil {
-				t.Fatalf("goir.BuildPackage(runtime): %v", err)
-			}
-
-			facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{EntryID: "runtime"})
-			optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
-			if err != nil {
-				t.Fatalf("opt.Run(runtime): %v", err)
-			}
-			coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-			if err != nil {
-				t.Fatalf("coro.Lower(runtime): %v", err)
-			}
-			cgu, err := lower.Run(coroPkg, facts, lower.Options{
-				Target: spec,
-				GCCaps: gc.ProfilePrecise.Caps(),
-			})
-			if err != nil {
-				t.Fatalf("lower.Run(runtime): %v", err)
-			}
-
-			emitObj := be.ClangPath() != "" && tc.goos == runtime.GOOS && tc.goarch == runtime.GOARCH
-			out, err := be.CompileCGU(cgu, backend.Options{
-				Target:     spec,
-				OptLevel:   backend.OptO2,
-				EmitIR:     true,
-				EmitObject: emitObj,
-			})
-			if err != nil {
-				t.Fatalf("llvm.CompileCGU(runtime): %v", err)
-			}
+			art := getSharedRuntimeIR(t, spec, freestandingClosedO2Config(), backend.OptO2)
+			cgu := art.pipe.cgu
 			for _, w := range tc.wantIR {
-				if !strings.Contains(out.IR, w) {
+				if !strings.Contains(art.ir, w) {
 					t.Fatalf("LLVM IR missing %q", w)
 				}
 			}
 			for _, f := range tc.forbidIR {
-				if strings.Contains(out.IR, f) {
+				if strings.Contains(art.ir, f) {
 					t.Fatalf("LLVM IR contains forbidden symbol %q", f)
 				}
 			}
-			if emitObj && len(out.Object) == 0 {
-				t.Fatal("expected non-empty native runtime.o compiled by host clang")
+
+			var objLen int
+			emitObj := be.ClangPath() != "" && tc.goos == runtime.GOOS && tc.goarch == runtime.GOARCH
+			if emitObj {
+				var (
+					out *backend.CompileOutput
+					err error
+				)
+				if be.SupportsIR21Clang() {
+					out, err = be.CompileIR(art.ir, backend.Options{
+						Target:     spec,
+						OptLevel:   backend.OptO2,
+						EmitObject: true,
+					})
+				} else {
+					out, err = be.CompileCGU(cgu, backend.Options{
+						Target:     spec,
+						OptLevel:   backend.OptO2,
+						EmitObject: true,
+					})
+				}
+				if err != nil {
+					t.Fatalf("llvm.CompileCGU(runtime): %v", err)
+				}
+				objLen = len(out.Object)
+				if objLen == 0 {
+					t.Fatal("expected non-empty native runtime.o compiled by host clang")
+				}
 			}
 			t.Logf("%s/%s: pure-Go runtime compiled cleanly (funcs=%d, globals=%d, ir=%d B, obj=%d B)",
-				tc.goos, tc.goarch, len(cgu.Funcs), len(cgu.Globals), len(out.IR), len(out.Object))
+				tc.goos, tc.goarch, len(cgu.Funcs), len(cgu.Globals), len(art.ir), objLen)
 		})
 	}
 }
 
 func TestAuditLinknamesAgainstHostGOROOT(t *testing.T) {
+	t.Parallel()
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("runtime.GOROOT() is empty")

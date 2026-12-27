@@ -3,13 +3,11 @@ package overlay_test
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
@@ -35,58 +33,7 @@ type rtASTIndex struct {
 
 func parseRuntimeOverlayAST(t *testing.T, cfg overlay.Config) *rtASTIndex {
 	t.Helper()
-	ps, err := overlay.Resolve("runtime", cfg)
-	if err != nil {
-		t.Fatalf("overlay.Resolve(%s/%s fs=%v): %v", cfg.Target.GOOS, cfg.Target.GOARCH, cfg.Freestanding, err)
-	}
-	idx := &rtASTIndex{
-		byName:  make(map[string]*rtASTFunc),
-		byLIR:   make(map[string]*rtASTFunc),
-		sources: make(map[string]string, len(ps.Sources)),
-	}
-	fset := token.NewFileSet()
-	for _, sf := range ps.Sources {
-		idx.sources[sf.Name] = string(sf.Src)
-		f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-		if perr != nil {
-			t.Fatalf("parse %s: %v", sf.Name, perr)
-		}
-		fd := directive.ParseFile(fset, f, cfg.Target.GOOS, cfg.Target.GOARCH, directive.ScopeRuntime)
-		if ds := fd.Diagnostics(); len(ds) != 0 {
-			t.Fatalf("directive errors in %s: %v", sf.Name, ds)
-		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Name == nil || fn.Name.Name == "_" {
-				continue
-			}
-			info := &rtASTFunc{name: fn.Name.Name, file: sf.Name, decl: fn}
-			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				info.name = recvTypeName(fn.Recv.List[0].Type) + "." + fn.Name.Name
-				info.lirSym = formatMethodLIRSym(fn.Recv.List[0].Type, fn.Name.Name)
-			} else {
-				info.lirSym = "runtime." + fn.Name.Name
-			}
-			for _, d := range fd.ForNode(fn) {
-				switch d.Kind {
-				case directive.KindGoNoSplit:
-					info.noSplit = true
-				case directive.KindGoNoInline:
-					info.noInline = true
-				case directive.KindGoLinkname:
-					if d.LinkTarget != "" && d.LinkOrigin == directive.LinkOriginGo {
-						info.lirSym = d.LinkTarget
-					}
-				}
-			}
-			idx.all = append(idx.all, info)
-			if fn.Body != nil {
-				idx.byName[info.name] = info
-				idx.byLIR[info.lirSym] = info
-			}
-		}
-	}
-	return idx
+	return getSharedRuntimeAST(t, cfg)
 }
 
 func recvTypeName(expr ast.Expr) string {

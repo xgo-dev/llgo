@@ -249,6 +249,7 @@ type funcLowerer struct {
 	nextGoWrap      int
 	blockTLS        map[ssa.BlockID]ssa.ValueID
 	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+	slicePtrCache   map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
 	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
 	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
 

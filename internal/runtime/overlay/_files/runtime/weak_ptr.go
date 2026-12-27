@@ -231,6 +231,5 @@ func weakSweepClear() {
 			gcWeakRebuildBuckets()
 		}
 	}
-	gcMProfSweep()
 	gcSynctestSweep()
 }

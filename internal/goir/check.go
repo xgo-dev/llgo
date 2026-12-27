@@ -434,10 +434,6 @@ func joinMemState(a, b memState) memState {
 	return memState{kind: memConflict}
 }
 
-func isTupleWithTrailingMem(t Type) bool {
-	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
-}
-
 // memCheck enforces single-live-memory-state linearity along every reachable CFG
 // path (mirroring cmd/compile/internal/ssa/check.go:memCheck).
 func memCheck(f Func, dt *ssa.DomTree) error {
@@ -587,7 +583,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 				}
 			}
 
-			if isTupleWithTrailingMem(v.Type()) {
+			if IsTupleWithTrailingMem(v.Type()) {
 				if vd.mem == ssa.NoValue {
 					return fmt.Errorf("goir: %s %s tuple-mem op %s missing incoming TypeMem", f.Sym(), b, vid)
 				}

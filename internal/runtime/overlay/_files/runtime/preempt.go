@@ -68,6 +68,7 @@ func rtPreemptSetSTW() {
 			return
 		}
 		if rtAtomicCas32(&rtPreemptFlag, cur, cur|rtPreemptBitSTW) {
+			rtStatIncPreemptSTW()
 			return
 		}
 	}
@@ -94,6 +95,7 @@ func rtPreemptArmM(mp *mState) {
 	if rtAtomicCas32(&mp.preemptState, rtPreemptStateClear, rtPreemptStateArming) {
 		rtAtomicXadd32(&rtPreemptFlag, int32(rtPreemptSchedInc))
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateArmed)
+		rtStatIncPreemptArm()
 	}
 }
 
@@ -258,6 +260,7 @@ func rtPreemptCheck() bool {
 	if !rtPreemptClearM(mp) {
 		return false
 	}
+	rtStatIncPreemptCheck()
 	if gp.isCoro {
 		return false
 	}
@@ -271,6 +274,22 @@ func rtPreemptCheck() bool {
 		}
 		gp.parked = false
 		gp.waitReason = waitReasonGosched
+		// Force the next scheduler dispatch tick to poll timers/netpoll
+		// immediately only when a timer is due or netpoll has no active
+		// poller, avoiding extra poll syscalls on sibling-only preemptions.
+		needSysPoll := rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0
+		if !needSysPoll && rtTimerCount() > 0 {
+			if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= osNanotime() {
+				needSysPoll = true
+			}
+		}
+		if needSysPoll {
+			mp.schedPollTicks |= 63
+			if pp := (*pState)(mp.p); pp != nil {
+				pp.schedTick |= 63
+			}
+		}
+		rtStatIncPreemptSuspend()
 		return true
 	}
 	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
@@ -301,6 +320,7 @@ func preemptPoll() {
 	if !rtPreemptClearM(mp) {
 		return
 	}
+	rtStatIncPreemptPoll()
 	if gp.isCoro {
 		return
 	}
@@ -332,23 +352,62 @@ func rtPreemptAnyInStepG() bool {
 
 // rtPreemptSysmonTick runs inside the shared sysmon loop (sched_sysmon.go) and
 // arms cooperative loop preemption on any M whose preemptRunSeq has stalled in
-// mCStateGo for >= rtPreemptQuantumNs while peers, timers, netpoll, P waiters,
-// or mainG-under-child require scheduling progress.
+// mCStateGo for >= rtPreemptQuantumNs only when scheduling progress genuinely
+// requires preempting a running M:
+//   - When multi-M has an idle P available (hasIdleP), compute-bound Ms run
+//     uninterrupted while idle workers handle runnable goroutines, netpoll,
+//     and timers (preempting only when a due timer has no idle poller, an M
+//     still holds a retired P after GOMAXPROCS shrink, or mainG is pinned
+//     under a child step on gMainM).
+//   - Distant future timers (nextTimer > now) and netpoll waiters already
+//     covered by an active rtNetpollOwner never force spurious preemption.
+//   - When all Ps are busy (!hasIdleP), any runnable goroutine, P waiter, due
+//     timer, or unpolled netpoll waiter preempts stalled Ms promptly.
 //
 //go:nosplit
 func rtPreemptSysmonTick(now int64) bool {
 	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 		return false
 	}
-	anyWork := rtPreemptAnyRunnable() || rtTimerCount() > 0 ||
-		rtPollWaiterCount() > 0 || rtAtomicLoadRelaxed32(&rtPWaiters) > 0
+	multiM := rtAtomicLoadRelaxed32(&rtMultiM) != 0
+	np := rtNumProcs()
+	hasIdleP := false
+	if multiM && np > 1 {
+		valid := rtValidPMask(np)
+		hasIdleP = (rtAtomicLoad64(&rtRunningPMask) & valid) != valid
+	}
+	var nextTimer int64
+	if rtTimerCount() > 0 {
+		nextTimer = rtNextTimerDeadlinePeekNs()
+	}
+	timerDue := nextTimer > 0 && nextTimer <= now
+	timerSoon := nextTimer > now && nextTimer-now <= rtPreemptQuantumNs
+	timerNeedsPreempt := false
+	if timerDue {
+		if !hasIdleP {
+			timerNeedsPreempt = true
+		} else {
+			hasIdleTimerPoller := rtIdleWorkerCount() > 0 ||
+				rtAtomicLoadSeq32(&rtNetpollOwner) != 0 ||
+				(rtAtomicLoadSeq32(&rtMainParked) != 0 && rtAtomicLoadRelaxed32(&rtMainWaiting) == 0)
+			timerNeedsPreempt = !hasIdleTimerPoller
+		}
+	}
+	unpolledNetpoll := !hasIdleP && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0
+	runnableNeedsPreempt := !hasIdleP && (rtPreemptAnyRunnable() || rtAtomicLoadRelaxed32(&rtPWaiters) > 0)
+	anyWork := runnableNeedsPreempt || timerNeedsPreempt || unpolledNetpoll
 	needFast := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.id < 0 {
 			continue
 		}
 		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-		if st != mCStateGo {
+		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+		// Never arm preemption on an M that is not running Go code or does not
+		// own a P in multi-M mode: a P-less M executing runtime scheduler loops
+		// has no user loop backedge to clear preemptState and would otherwise
+		// hold rtPreemptFlag non-zero across all other Ms.
+		if st != mCStateGo || (multiM && pp == nil) {
 			mp.preemptSinceNs = 0
 			rtPreemptClearM(mp)
 			continue
@@ -360,10 +419,16 @@ func rtPreemptSysmonTick(now int64) bool {
 			continue
 		}
 		elapsed := now - mp.preemptSinceNs
-		shouldPreempt := anyWork ||
-			(mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 &&
-				(rtAtomicLoadRelaxed32(&rtMultiM) == 0 || !rtSched.mainG.isMainCoro))
+		retiredP := multiM && pp != nil && pp.id >= np
+		mainUnderChild := mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 &&
+			(!multiM || rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0)
+		shouldPreempt := anyWork || retiredP || mainUnderChild
 		if !shouldPreempt {
+			// Only keep sysmon at fast cadence ahead of an upcoming timer when
+			// an M is actually stalled on a saturated scheduler.
+			if !hasIdleP && timerSoon && elapsed >= rtPreemptQuantumNs/2 {
+				needFast = true
+			}
 			continue
 		}
 		if elapsed >= rtPreemptQuantumNs {

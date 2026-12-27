@@ -15,57 +15,56 @@ func auditNetpollAndWriteBarrierWiring(sources map[string]string) []string {
 		errs = append(errs, fmt.Sprintf(format, args...))
 	}
 
-	// 1. Netpoll deadline callbacks must validate closing, timer identity, and seq.
-	for _, tc := range []struct {
-		fnName   string
-		timerFld string
-		seqFld   string
-	}{
-		{"rtPollReadDeadline", "rt", "rseq"},
-		{"rtPollWriteDeadline", "wt", "wseq"},
-	} {
-		fn := idx.funcs[tc.fnName]
+	// 1. Netpoll deadline callbacks must validate closing and monotonic seq
+	//    against the captured pollSeq snapshot.
+	if fn := idx.funcs["rtPollDeadlineImpl"]; fn == nil || fn.Body == nil {
+		fail("missing rtPollDeadlineImpl")
+	} else {
+		for _, want := range []string{"closing", "rseq", "wseq", "pollSeq", "publishInfoLocked"} {
+			if !funcHasIdent(fn, want) {
+				fail("rtPollDeadlineImpl missing %s stale-timer guard", want)
+			}
+		}
+	}
+	for _, fnName := range []string{"rtPollReadDeadline", "rtPollWriteDeadline", "rtPollDeadline"} {
+		fn := idx.funcs[fnName]
 		if fn == nil || fn.Body == nil {
-			fail("missing %s", tc.fnName)
+			fail("missing %s", fnName)
 			continue
 		}
-		for _, want := range []string{"closing", tc.timerFld, tc.seqFld, "pollSeq"} {
+		for _, want := range []string{"rtPollDeadlineImpl", "pollSeq"} {
 			if !funcHasIdent(fn, want) {
-				fail("%s missing %s stale-timer guard", tc.fnName, want)
+				fail("%s missing %s wiring", fnName, want)
 			}
 		}
 	}
 
-	// 2. rtPollSetDeadline must obey strict leaf-lock ordering and pollMode
-	//    direct dispatch (zero indirect raw function-pointer callbacks):
-	//    - allocate unarmed timers via rtTimerAllocPoll(rtTimerPollRead/Write, ...)
-	//      strictly BEFORE rtPollLock.lock()
-	//    - check pd.closing strictly INSIDE rtPollLock
-	//    - cancel old timers (rtTimerCancel) and arm new timers (rtTimerArmCancelable)
-	//      strictly AFTER rtPollLock.unlock()
-	//    - never push live timers via rtTimerNew / rtTimerNewWithFunc / rtTimerPushNew.
+	// 2. rtPollSetDeadline must obey zero-alloc embedded-timer leaf-lock order
+	//    and pollMode direct dispatch (zero indirect raw function pointers):
+	//    - never heap-allocate timers (no rtAllocZeroed / rtTimerNew* / rtTimerAllocPoll)
+	//    - check pd.closing strictly INSIDE pd.mu
+	//    - update embedded pd.rt / pd.wt via rtTimerSetPoll strictly AFTER pd.mu.unlock().
 	if fn := idx.funcs["rtPollSetDeadline"]; fn == nil || fn.Body == nil {
 		fail("missing rtPollSetDeadline")
 	} else {
-		if funcCallsAny(fn, "rtTimerNew") || funcCallsAny(fn, "rtTimerNewWithFunc") || funcCallsAny(fn, "rtTimerPushNew") {
-			fail("rtPollSetDeadline must not push live timers before checking pd.closing under rtPollLock")
+		for _, bad := range []string{"rtTimerNew", "rtTimerNewWithFunc", "rtTimerPushNew", "rtTimerAllocPoll", "rtAllocZeroed"} {
+			if funcCallsAny(fn, bad) {
+				fail("rtPollSetDeadline must not allocate or push live timers via %s", bad)
+			}
 		}
-		for _, want := range []string{"closing", "rseq", "wseq", "rtTimerAllocPoll", "rtTimerPollRead", "rtTimerPollWrite", "rtTimerCancel", "rtTimerArmCancelable"} {
+		for _, want := range []string{"closing", "rseq", "wseq", "rtTimerPollRead", "rtTimerPollWrite", "rtTimerPollBoth", "rtTimerSetPoll", "publishInfoLocked"} {
 			if !funcHasIdent(fn, want) {
 				fail("rtPollSetDeadline missing %s", want)
 			}
 		}
 		auditNetpollSetDeadlineLockOrder(fn, fail)
 	}
-	if fn := idx.funcs["rtTimerAllocPoll"]; fn == nil || fn.Body == nil {
-		fail("missing rtTimerAllocPoll")
+	if fn := idx.funcs["rtTimerSetPoll"]; fn == nil || fn.Body == nil {
+		fail("missing rtTimerSetPoll")
 	} else {
-		if funcCallsAny(fn, "rtTimerPushNew") || funcCallsAny(fn, "maybeAdd") || funcCallsAny(fn, "lockForPush") || funcCallsAny(fn, "lockForPushWithM") || funcCallsAny(fn, "rtTimerLock.lock") {
-			fail("rtTimerAllocPoll must return an unarmed timer without locking or pushing to the timer heap")
-		}
-		for _, want := range []string{"pollMode", "pollPD", "rawArg"} {
+		for _, want := range []string{"pollSeq", "pollMode", "markZombieLocked", "maybeAdd"} {
 			if !funcHasIdent(fn, want) {
-				fail("rtTimerAllocPoll missing %s initialization", want)
+				fail("rtTimerSetPoll missing %s", want)
 			}
 		}
 	}
@@ -75,7 +74,7 @@ func auditNetpollAndWriteBarrierWiring(sources map[string]string) []string {
 		if funcCallsAny(fn, "rtCallRawFn1") {
 			fail("rtTimersPoll must dispatch poll timers via pollMode enum, not rtCallRawFn1")
 		}
-		for _, want := range []string{"pollMode", "rtTimerPollRead", "rtTimerPollWrite", "rtPollReadDeadline", "rtPollWriteDeadline"} {
+		for _, want := range []string{"pollMode", "pollSeq", "rtTimerPollRead", "rtTimerPollWrite", "rtTimerPollBoth", "rtPollReadDeadline", "rtPollWriteDeadline", "rtPollDeadline"} {
 			if !funcHasIdent(fn, want) {
 				fail("rtTimersPoll missing %s direct poll timer dispatch", want)
 			}
@@ -119,10 +118,8 @@ type netpollLockOrderState struct {
 	held              bool
 	seenLock          bool
 	seenUnlock        bool
-	seenAllocBefore   bool
 	seenClosingInLock bool
-	seenCancelAfter   bool
-	seenArmAfter      bool
+	seenSetPollAfter  bool
 }
 
 func exprHasSelector(e ast.Expr, sel string) bool {
@@ -156,21 +153,23 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 			switch s := stmt.(type) {
 			case *ast.ExprStmt:
 				if ce, ok := s.X.(*ast.CallExpr); ok {
-					switch hookCallName(ce.Fun) {
-					case "rtPollLock.lock":
-						if cur.held {
-							fail("rtPollSetDeadline re-locks rtPollLock while already held")
+					if se, ok := ce.Fun.(*ast.SelectorExpr); ok && exprHasSelector(se.X, "mu") {
+						switch se.Sel.Name {
+						case "lock":
+							if cur.held {
+								fail("rtPollSetDeadline re-locks pd.mu while already held")
+							}
+							cur.held = true
+							cur.seenLock = true
+							continue
+						case "unlock":
+							if !cur.held {
+								fail("rtPollSetDeadline unlocks pd.mu without holding it")
+							}
+							cur.held = false
+							cur.seenUnlock = true
+							continue
 						}
-						cur.held = true
-						cur.seenLock = true
-						continue
-					case "rtPollLock.unlock":
-						if !cur.held {
-							fail("rtPollSetDeadline unlocks rtPollLock without holding it")
-						}
-						cur.held = false
-						cur.seenUnlock = true
-						continue
 					}
 				}
 			case *ast.IfStmt:
@@ -184,12 +183,10 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 				walk(s.Body.List, &thenState)
 				thenReturns := blockAlwaysReturns(s.Body.List)
 				if thenReturns && thenState.held {
-					fail("rtPollSetDeadline returns early while still holding rtPollLock")
+					fail("rtPollSetDeadline returns early while still holding pd.mu")
 				}
-				cur.seenAllocBefore = cur.seenAllocBefore || thenState.seenAllocBefore
 				cur.seenClosingInLock = cur.seenClosingInLock || thenState.seenClosingInLock
-				cur.seenCancelAfter = cur.seenCancelAfter || thenState.seenCancelAfter
-				cur.seenArmAfter = cur.seenArmAfter || thenState.seenArmAfter
+				cur.seenSetPollAfter = cur.seenSetPollAfter || thenState.seenSetPollAfter
 				if s.Else != nil {
 					elseState := *cur
 					switch el := s.Else.(type) {
@@ -198,10 +195,8 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 					case *ast.IfStmt:
 						walk([]ast.Stmt{el}, &elseState)
 					}
-					cur.seenAllocBefore = cur.seenAllocBefore || elseState.seenAllocBefore
 					cur.seenClosingInLock = cur.seenClosingInLock || elseState.seenClosingInLock
-					cur.seenCancelAfter = cur.seenCancelAfter || elseState.seenCancelAfter
-					cur.seenArmAfter = cur.seenArmAfter || elseState.seenArmAfter
+					cur.seenSetPollAfter = cur.seenSetPollAfter || elseState.seenSetPollAfter
 				} else if !thenReturns {
 					cur.held = thenState.held
 					cur.seenLock = cur.seenLock || thenState.seenLock
@@ -213,7 +208,7 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 				continue
 			case *ast.ReturnStmt:
 				if cur.held {
-					fail("rtPollSetDeadline returns while holding rtPollLock")
+					fail("rtPollSetDeadline returns while holding pd.mu")
 				}
 				continue
 			}
@@ -222,24 +217,11 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 				if !ok {
 					return true
 				}
-				switch hookCallName(ce.Fun) {
-				case "rtTimerAllocPoll":
-					if cur.held || cur.seenLock {
-						fail("rtPollSetDeadline must call rtTimerAllocPoll strictly before rtPollLock.lock()")
-					} else {
-						cur.seenAllocBefore = true
-					}
-				case "rtTimerCancel":
+				if hookCallName(ce.Fun) == "rtTimerSetPoll" {
 					if cur.held || !cur.seenUnlock {
-						fail("rtPollSetDeadline must call rtTimerCancel strictly after rtPollLock.unlock()")
+						fail("rtPollSetDeadline must call rtTimerSetPoll strictly after pd.mu.unlock()")
 					} else {
-						cur.seenCancelAfter = true
-					}
-				case "rtTimerArmCancelable":
-					if cur.held || !cur.seenUnlock {
-						fail("rtPollSetDeadline must call rtTimerArmCancelable strictly after rtPollLock.unlock()")
-					} else {
-						cur.seenArmAfter = true
+						cur.seenSetPollAfter = true
 					}
 				}
 				return true
@@ -248,18 +230,12 @@ func auditNetpollSetDeadlineLockOrder(fn *ast.FuncDecl, fail func(string, ...any
 	}
 	walk(fn.Body.List, &st)
 	if !st.seenLock || !st.seenUnlock || st.held {
-		fail("rtPollSetDeadline missing balanced rtPollLock.lock/unlock pair")
-	}
-	if !st.seenAllocBefore {
-		fail("rtPollSetDeadline missing rtTimerAllocPoll before rtPollLock.lock()")
+		fail("rtPollSetDeadline missing balanced pd.mu.lock/unlock pair")
 	}
 	if !st.seenClosingInLock {
-		fail("rtPollSetDeadline missing pd.closing check inside rtPollLock")
+		fail("rtPollSetDeadline missing pd.closing check inside pd.mu")
 	}
-	if !st.seenCancelAfter {
-		fail("rtPollSetDeadline missing rtTimerCancel after rtPollLock.unlock()")
-	}
-	if !st.seenArmAfter {
-		fail("rtPollSetDeadline missing rtTimerArmCancelable after rtPollLock.unlock()")
+	if !st.seenSetPollAfter {
+		fail("rtPollSetDeadline missing rtTimerSetPoll after pd.mu.unlock()")
 	}
 }

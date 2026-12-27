@@ -22,7 +22,7 @@ func hasBlockedBinaryUsage(c *pkgContext) bool {
 		if !fi.allPaths[pkgPathBinary] {
 			continue
 		}
-		walkWithScope(f, fi, c.pkgDecls, func(sel *ast.SelectorExpr, sc *scope) {
+		walkWithScope(f, fi, c.schema.pkgDecls, func(sel *ast.SelectorExpr, sc *scope) {
 			if found || sel.Sel == nil {
 				return
 			}
@@ -143,7 +143,7 @@ func (c *pkgContext) tryRewriteBinaryCall(
 // --- Fixed-Schema encoding/json Schema Analysis ---
 
 // JSONPrimitiveKind classifies a field or slice element type supported by
-// Stage 1.5 JSON specialization.
+// JSON specialization.
 type JSONPrimitiveKind uint8
 
 const (
@@ -200,6 +200,83 @@ type jsonSchemaEnv struct {
 	checked       map[string]bool
 }
 
+func newJSONSchemaEnv() jsonSchemaEnv {
+	return jsonSchemaEnv{
+		pkgDecls:      make(map[string]bool),
+		structTypes:   make(map[string]*ast.StructType),
+		structDupes:   make(map[string]bool),
+		structMethods: make(map[string]map[string]bool),
+		specs:         make(map[string]*JSONStructSpec),
+		checked:       make(map[string]bool),
+	}
+}
+
+func (e *jsonSchemaEnv) indexDecls(
+	files []*ast.File,
+	funcDecls map[string]*ast.FuncType,
+	funcDupes map[string]bool,
+) {
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					if d.Name != nil && d.Name.Name != "_" && d.Name.Name != "init" {
+						e.pkgDecls[d.Name.Name] = true
+						if funcDecls != nil {
+							if d.Type != nil && (d.Type.TypeParams == nil || len(d.Type.TypeParams.List) == 0) {
+								if _, exists := funcDecls[d.Name.Name]; exists {
+									funcDupes[d.Name.Name] = true
+								} else {
+									funcDecls[d.Name.Name] = d.Type
+								}
+							} else {
+								funcDupes[d.Name.Name] = true
+							}
+						}
+					}
+					continue
+				}
+				if recvName := receiverBaseTypeName(d.Recv); recvName != "" && d.Name != nil {
+					if e.structMethods[recvName] == nil {
+						e.structMethods[recvName] = make(map[string]bool)
+					}
+					e.structMethods[recvName][d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if s.Name == nil || s.Name.Name == "_" {
+							continue
+						}
+						e.pkgDecls[s.Name.Name] = true
+						if st, ok := s.Type.(*ast.StructType); ok && !s.Assign.IsValid() &&
+							(s.TypeParams == nil || len(s.TypeParams.List) == 0) {
+							if _, exists := e.structTypes[s.Name.Name]; exists {
+								e.structDupes[s.Name.Name] = true
+							} else {
+								e.structTypes[s.Name.Name] = st
+							}
+						} else {
+							e.structDupes[s.Name.Name] = true
+						}
+					case *ast.ValueSpec:
+						for _, n := range s.Names {
+							if n != nil && n.Name != "_" {
+								e.pkgDecls[n.Name] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // CanSpecializeJSONStruct reports whether structName declared in files is
 // eligible for zero-reflection JSON Marshal/Unmarshal specialization.
 // Eligible structs contain exported fields of primitive types (string, bool,
@@ -212,64 +289,8 @@ func CanSpecializeJSONStruct(files []*ast.File, structName string) (*JSONStructS
 		return nil, false
 	}
 
-	env := &jsonSchemaEnv{
-		pkgDecls:      make(map[string]bool),
-		structTypes:   make(map[string]*ast.StructType),
-		structDupes:   make(map[string]bool),
-		structMethods: make(map[string]map[string]bool),
-		specs:         make(map[string]*JSONStructSpec),
-		checked:       make(map[string]bool),
-	}
-
-	for _, f := range files {
-		if f == nil {
-			continue
-		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Recv == nil {
-					if d.Name != nil && d.Name.Name != "_" && d.Name.Name != "init" {
-						env.pkgDecls[d.Name.Name] = true
-					}
-					continue
-				}
-				if recvName := receiverBaseTypeName(d.Recv); recvName != "" && d.Name != nil {
-					if env.structMethods[recvName] == nil {
-						env.structMethods[recvName] = make(map[string]bool)
-					}
-					env.structMethods[recvName][d.Name.Name] = true
-				}
-			case *ast.GenDecl:
-				for _, spec := range d.Specs {
-					switch s := spec.(type) {
-					case *ast.TypeSpec:
-						if s.Name == nil || s.Name.Name == "_" {
-							continue
-						}
-						env.pkgDecls[s.Name.Name] = true
-						if st, ok := s.Type.(*ast.StructType); ok && !s.Assign.IsValid() &&
-							(s.TypeParams == nil || len(s.TypeParams.List) == 0) {
-							if _, exists := env.structTypes[s.Name.Name]; exists {
-								env.structDupes[s.Name.Name] = true
-							} else {
-								env.structTypes[s.Name.Name] = st
-							}
-						} else {
-							env.structDupes[s.Name.Name] = true
-						}
-					case *ast.ValueSpec:
-						for _, n := range s.Names {
-							if n != nil && n.Name != "_" {
-								env.pkgDecls[n.Name] = true
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
+	env := newJSONSchemaEnv()
+	env.indexDecls(files, nil, nil)
 	return env.analyzeStruct(structName, make(map[string]bool))
 }
 
@@ -396,14 +417,7 @@ func (e *jsonSchemaEnv) analyzeStructFields(
 }
 
 func (e *jsonSchemaEnv) classifyFieldType(expr ast.Expr, visiting map[string]bool) (JSONTypeSpec, bool) {
-	for {
-		p, ok := expr.(*ast.ParenExpr)
-		if !ok {
-			break
-		}
-		expr = p.X
-	}
-	switch t := expr.(type) {
+	switch t := unwrapParens(expr).(type) {
 	case *ast.ArrayType:
 		// Reject fixed-size arrays; accept slices of eligible non-byte elements.
 		if t.Len != nil {
@@ -474,15 +488,7 @@ func isValidJSONTagName(s string) bool {
 }
 
 func (c *pkgContext) jsonStructSpec(structName string) (*JSONStructSpec, bool) {
-	env := &jsonSchemaEnv{
-		pkgDecls:      c.pkgDecls,
-		structTypes:   c.structTypes,
-		structDupes:   c.structDupes,
-		structMethods: c.structMethods,
-		specs:         c.jsonSpecs,
-		checked:       c.jsonChecked,
-	}
-	return env.analyzeStruct(structName, make(map[string]bool))
+	return c.schema.analyzeStruct(structName, make(map[string]bool))
 }
 
 type jsonStructCaps struct {

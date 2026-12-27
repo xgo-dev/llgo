@@ -473,6 +473,34 @@ func rtSignalIgnored(sig uint32) bool {
 	return rc == 0 && osSigActionGetHandler(&cur) == rtSigIGN
 }
 
+// rtPollArmSignalWait registers gp as the sole self-pipe reader on pd.rg for
+// os/signal without holding any mutex.
+//
+//go:nosplit
+func rtPollArmSignalWait(pd *pollDesc, gp *g, suspend bool) {
+	if suspend {
+		goparkOnG(gp, waitReasonNetpoll)
+	}
+	rtPollAdjustWaiters(1)
+	if old := rtAtomicXchgPtr(&pd.rg, unsafe.Pointer(gp)); old == unsafe.Pointer(gp) {
+		rtPollAdjustWaiters(-1)
+	}
+}
+
+// rtPollCancelSignalWait unregisters gp from pd.rg after a Dekker recheck in
+// os/signal observed a pending signal before suspending.
+//
+//go:nosplit
+func rtPollCancelSignalWait(pd *pollDesc, gp *g, suspend bool) {
+	if rtAtomicCasPtr(&pd.rg, unsafe.Pointer(gp), nil) {
+		rtPollAdjustWaiters(-1)
+		rtPollBreakIfNoWaiters()
+	}
+	if suspend {
+		rtPollUndoParkState(gp)
+	}
+}
+
 //go:nosplit
 func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, frame
@@ -489,29 +517,18 @@ func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 		gopark(waitReasonSema)
 		return coroSuspended
 	}
-	rtPollLock.lock()
-	if sig, ok := rtSigPopPending(); ok {
-		rtPollLock.unlock()
-		if retOut != nil {
-			*(*uint32)(retOut) = sig
-		}
-		return coroDone
-	}
-	pd.rready = false
-	rtPollSetWaiterLocked(pd, 'r', rtCurrentG())
+	gp := rtCurrentG()
+	rtPollArmSignalWait(pd, gp, true)
 	rtAtomicStoreSeq32(&rtSigRecvIdle, 1)
 	rtAtomicFence()
 	if sig, ok := rtSigPopPending(); ok {
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 0)
-		rtPollSetWaiterLocked(pd, 'r', nil)
-		rtPollLock.unlock()
+		rtPollCancelSignalWait(pd, gp, true)
 		if retOut != nil {
 			*(*uint32)(retOut) = sig
 		}
 		return coroDone
 	}
-	gopark(waitReasonNetpoll)
-	rtPollLock.unlock()
 	rtSysmonWake()
 	rtSigWakeIdleWaiters()
 	if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
@@ -544,26 +561,23 @@ func rtSignalRecv() uint32 {
 			rtBlockForeverDeadlock()
 			return 0
 		}
-		rtPollLock.lock()
-		if sig, ok := rtSigPopPending(); ok {
-			rtPollLock.unlock()
-			return sig
-		}
-		pd.rready = false
 		mp := rtCurrentM()
 		gp := rtCurrentG()
-		rtPollSetWaiterLocked(pd, 'r', gp)
+		canSusp := rtCanSuspend()
+		var parkSeq uint32
+		directPark := !canSusp && rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
+		if directPark {
+			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
+		}
+		rtPollArmSignalWait(pd, gp, canSusp)
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 1)
 		rtAtomicFence()
 		if sig, ok := rtSigPopPending(); ok {
 			rtAtomicStoreSeq32(&rtSigRecvIdle, 0)
-			rtPollSetWaiterLocked(pd, 'r', nil)
-			rtPollLock.unlock()
+			rtPollCancelSignalWait(pd, gp, canSusp)
 			return sig
 		}
-		if rtCanSuspend() {
-			gopark(waitReasonNetpoll)
-			rtPollLock.unlock()
+		if canSusp {
 			rtSysmonWake()
 			rtSigWakeIdleWaiters()
 			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
@@ -574,12 +588,6 @@ func rtSignalRecv() uint32 {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
 			return 0
 		}
-		var parkSeq uint32
-		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
-		if directPark {
-			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
-		}
-		rtPollLock.unlock()
 		rtSysmonWake()
 		rtSigWakeIdleWaiters()
 		if directPark {

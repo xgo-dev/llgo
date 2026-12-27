@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -142,11 +141,15 @@ func init() {
 		},
 		{
 			name:    "env",
-			usage:   "llgo env [var ...]",
-			summary: "print LLGo environment configuration",
-			long:    "Print LLGo environment configuration.",
+			usage:   "llgo env [-json] [-changed] [-target name] [-w NAME=VALUE ...] [-u NAME ...] [var ...]",
+			summary: "print or update LLGo environment configuration",
+			long:    "Print or update LLGo environment configuration. Pass -json for JSON output, -target to inspect resolved target defaults, -changed to print only non-default values, -w NAME=VALUE to persist user overrides, or -u NAME to unset persisted user overrides.",
 			run: func(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 				return runEnv(args, stdout, stderr)
+			},
+			bindFlags: func(fs *flag.FlagSet) {
+				var fl envFlags
+				bindEnvFlags(fs, &fl)
 			},
 		},
 		{
@@ -184,7 +187,11 @@ func init() {
 }
 
 func runVersion(stdout io.Writer) int {
-	be, err := llvm.New(llvm.Config{})
+	clangPath := ""
+	if fileEnv, err := loadCLIConfigEnv(); err == nil {
+		clangPath = pickEnvValue("LLGO_CLANG", fileEnv, "")
+	}
+	be, err := llvm.New(llvm.Config{ClangPath: clangPath})
 	clangVer := "none"
 	if err == nil {
 		clangVer = be.ClangVersion()
@@ -249,9 +256,13 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 }
 
 func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
+	fileEnv, err := loadCLIConfigEnv()
+	if err != nil {
+		return nil, fmt.Errorf("read LLGOENV: %w", err)
+	}
 	effCacheDir := strings.TrimSpace(cacheDir)
 	if effCacheDir == "" {
-		effCacheDir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
+		effCacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
 	}
 	if effCacheDir == "" {
 		dir, err := dag.DefaultCacheDir()
@@ -260,14 +271,24 @@ func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
 		}
 		effCacheDir = dir
 	}
-	be, err := llvm.New(llvm.Config{})
+	clangPath := pickEnvValue("LLGO_CLANG", fileEnv, "")
+	be, err := llvm.New(llvm.Config{ClangPath: clangPath})
 	if err != nil {
 		return nil, err
 	}
+	var goTC *toolchain.GoToolchain
+	if goroot := pickEnvValue("GOROOT", fileEnv, ""); goroot != "" {
+		goTC, err = toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
+		if err != nil {
+			_ = be.Close()
+			return nil, err
+		}
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:   be,
-		CacheDir:  effCacheDir,
-		ClangPath: be.ClangPath(),
+		Backend:     be,
+		CacheDir:    effCacheDir,
+		GoToolchain: goTC,
+		ClangPath:   be.ClangPath(),
 	})
 	if err != nil {
 		_ = be.Close()
@@ -299,70 +320,6 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 2
 }
 
-func runEnv(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("env", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	goos := os.Getenv("GOOS")
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	goarch := os.Getenv("GOARCH")
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
-	goroot := os.Getenv("GOROOT")
-	if goTC, err := toolchain.ResolveGo(toolchain.GoOptions{}); err == nil {
-		goroot = goTC.GOROOT
-	}
-	cacheDir := strings.TrimSpace(os.Getenv("LLGO_CACHE"))
-	if cacheDir == "" {
-		if dir, err := dag.DefaultCacheDir(); err == nil {
-			cacheDir = dir
-		}
-	}
-	clangPath := ""
-	if be, err := llvm.New(llvm.Config{}); err == nil {
-		clangPath = be.ClangPath()
-		_ = be.Close()
-	}
-
-	vars := []struct {
-		k string
-		v string
-	}{
-		{"GOOS", goos},
-		{"GOARCH", goarch},
-		{"GOROOT", goroot},
-		{"LLGO_ROOT", resolveLLGORoot()},
-		{"LLGO_CACHE", cacheDir},
-		{"LLGO_CLANG", clangPath},
-	}
-
-	want := fs.Args()
-	if len(want) == 0 {
-		for _, kv := range vars {
-			fmt.Fprintf(stdout, "%s=%q\n", kv.k, kv.v)
-		}
-		return 0
-	}
-	lookup := make(map[string]string, len(vars))
-	for _, kv := range vars {
-		lookup[kv.k] = kv.v
-	}
-	for _, name := range want {
-		if v, ok := lookup[name]; ok {
-			fmt.Fprintln(stdout, v)
-		} else {
-			fmt.Fprintln(stdout, os.Getenv(name))
-		}
-	}
-	return 0
-}
-
 func runClean(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -376,7 +333,12 @@ func runClean(args []string, stderr io.Writer) int {
 	}
 	dir := strings.TrimSpace(fl.cacheDir)
 	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("LLGO_CACHE"))
+		var err error
+		dir, err = effectiveConfigValue("LLGO_CACHE")
+		if err != nil {
+			fmt.Fprintf(stderr, "llgo clean: read LLGOENV: %v\n", err)
+			return 1
+		}
 	}
 	if dir == "" {
 		var err error

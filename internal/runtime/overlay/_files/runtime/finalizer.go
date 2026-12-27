@@ -59,6 +59,7 @@ var (
 	gcFinG         *g
 	gcFinGPtr      unsafe.Pointer
 	gcFinScheduled bool
+	gcFinRunning   bool
 )
 
 //go:nosplit
@@ -406,15 +407,18 @@ func gcFinalizerLoop() {
 		gcFinLock.lock()
 		e, ok := gcPopPendingFinalizerLocked()
 		if !ok {
+			gcFinRunning = false
 			gcFinScheduled = false
 			gcFinG = nil
 			rtAtomicStorePtr(&gcFinGPtr, nil)
 			gcFinLock.unlock()
 			return
 		}
+		gcFinRunning = true
 		gcFinLock.unlock()
 		gcInvokeFinalizer(e)
 		gcFinLock.lock()
+		gcFinRunning = false
 		gcFinDone++
 		gcFinLock.unlock()
 	}

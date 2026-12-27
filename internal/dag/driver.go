@@ -24,7 +24,7 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-// DriverConfig configures an in-process 7-stage NewGen compiler Driver.
+// DriverConfig configures an in-process compiler Driver.
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
 // through Backend so internal/dag stays cleanly decoupled from LLVM/CGo.
 type DriverConfig struct {
@@ -79,7 +79,7 @@ type PackageArtifact struct {
 	Bitcode []byte
 }
 
-// Driver orchestrates the full 7-stage LLGo NewGen compiler pipeline with
+// Driver orchestrates the full LLGo compiler pipeline with
 // StatIndex, L1/L2 in-memory caches, Stage 3 PlanCache, L3/L4 DiskCache,
 // ArtifactFlight single-flight deduplication, and bounded DAG scheduling.
 type Driver struct {
@@ -113,7 +113,8 @@ type Driver struct {
 	metricsMu   sync.Mutex
 	lastMetrics *BuildMetrics
 
-	closed atomic.Bool
+	parseHook atomic.Pointer[func(string)]
+	closed    atomic.Bool
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -505,15 +506,12 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	hasCInterop := false
-	if effectiveCRT == linker.CRTNone {
-		hasCInterop = detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
-		if hasCInterop {
-			return nil, metrics, fmt.Errorf(
-				"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
-				cfg.Mode,
-			)
-		}
+	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, extraLinkFlags)
+	if effectiveCRT == linker.CRTNone && hasCInterop {
+		return nil, metrics, fmt.Errorf(
+			"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+			cfg.Mode,
+		)
 	}
 	noDefaultLibs := prepared.spec.IsBareMetal() && effectiveCRT == linker.CRTNone
 	emitMain, err := linker.ShouldEmitMain(crtProbeCfg)
@@ -703,9 +701,7 @@ func (d *Driver) InspectPackages(
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
 	for i, pkgPath := range prepared.reachableOrder {
 		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
-		cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace,
-		)
+		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace)
 		if err != nil {
 			return nil, metrics, err
 		}
@@ -720,14 +716,7 @@ func (d *Driver) InspectPackages(
 		metrics.StageDurations.LLVM += time.Since(llvmStart)
 		metrics.CGUsRebuilt++
 
-		out[pkgPath] = &PackageArtifact{
-			PkgPath: pkgPath,
-			Facts:   prepared.facts,
-			CGU:     cgu,
-			IR:      compiled.IR,
-			Object:  compiled.Object,
-			Bitcode: compiled.Bitcode,
-		}
+		out[pkgPath] = &PackageArtifact{PkgPath: pkgPath, Facts: prepared.facts, CGU: cgu, IR: compiled.IR, Object: compiled.Object, Bitcode: compiled.Bitcode}
 	}
 
 	metrics.StageDurations.Total = time.Since(totalStart)
@@ -736,4 +725,18 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	return out, metrics, nil
+}
+
+// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
+func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
+	if spec == nil {
+		return linker.CRTAuto.String()
+	}
+	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
+		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
+	}
+	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
+		return m.String()
+	}
+	return linker.CRTAuto.String()
 }

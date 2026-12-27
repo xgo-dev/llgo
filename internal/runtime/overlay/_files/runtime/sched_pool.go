@@ -346,10 +346,10 @@ func releaseSudog(sg *sudog) {
 func rtChanCurG() (*g, bool) {
 	t := rtCurTLS()
 	mp, gp := t.m, (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && !rtSched.mainG.isMainCoro {
+	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
 		gp = &rtSched.mainG
 	}
-	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || gp.isMainCoro) && gp.lockedCount == 0
+	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
 }
 
 //go:nosplit

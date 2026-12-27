@@ -20,12 +20,13 @@ type linuxPthreadAttr struct {
 	opaque [16]uint64
 }
 
-var (
-	linuxSpawnLock rtMutex
-	linuxSpawnAttr linuxPthreadAttr
-	linuxSpawnTID  uintptr
-)
+//go:linkname linuxThreadNoEscape internal/abi.NoEscape
+func linuxThreadNoEscape(p unsafe.Pointer) unsafe.Pointer
 
+// Intentionally omits //go:noescape: startRoutine and arg remain live on the
+// newly created thread after pthread_create returns. Only the synchronous
+// stack-local tid and attr pointers are shielded via linuxThreadNoEscape.
+//
 //llgo:nonblocking
 //go:linkname linuxPthreadCreate C.pthread_create
 func linuxPthreadCreate(thread *uintptr, attr unsafe.Pointer, startRoutine, arg unsafe.Pointer) int32
@@ -34,18 +35,22 @@ func linuxPthreadCreate(thread *uintptr, attr unsafe.Pointer, startRoutine, arg 
 //go:linkname linuxPthreadDetach C.pthread_detach
 func linuxPthreadDetach(thread uintptr) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname linuxPthreadAttrInit C.pthread_attr_init
 func linuxPthreadAttrInit(attr *linuxPthreadAttr) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname linuxPthreadAttrSetStackSize C.pthread_attr_setstacksize
 func linuxPthreadAttrSetStackSize(attr *linuxPthreadAttr, stacksize uintptr) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname linuxPthreadAttrSetDetachState C.pthread_attr_setdetachstate
 func linuxPthreadAttrSetDetachState(attr *linuxPthreadAttr, detachstate int32) int32
 
+//go:noescape
 //llgo:nonblocking
 //go:linkname linuxPthreadAttrDestroy C.pthread_attr_destroy
 func linuxPthreadAttrDestroy(attr *linuxPthreadAttr) int32
@@ -55,24 +60,28 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if fn == nil || unsafe.Sizeof(uintptr(0)) < 8 {
 		return false
 	}
-	linuxSpawnLock.lock()
-	var attrPtr unsafe.Pointer
-	detachedByAttr := false
-	if linuxPthreadAttrInit(&linuxSpawnAttr) == 0 {
-		_ = linuxPthreadAttrSetStackSize(&linuxSpawnAttr, linuxWorkerStackSize)
-		if linuxPthreadAttrSetDetachState(&linuxSpawnAttr, linuxPthreadCreateDetached) == 0 {
-			detachedByAttr = true
-		}
-		attrPtr = unsafe.Pointer(&linuxSpawnAttr)
+	var attr linuxPthreadAttr
+	if linuxPthreadAttrInit(&attr) != 0 {
+		return false
 	}
-	linuxSpawnTID = 0
-	rc := linuxPthreadCreate(&linuxSpawnTID, attrPtr, fn, arg)
-	if attrPtr != nil {
-		_ = linuxPthreadAttrDestroy(&linuxSpawnAttr)
+	if linuxPthreadAttrSetStackSize(&attr, linuxWorkerStackSize) != 0 {
+		_ = linuxPthreadAttrDestroy(&attr)
+		return false
 	}
-	if rc == 0 && !detachedByAttr && linuxSpawnTID != 0 {
-		_ = linuxPthreadDetach(linuxSpawnTID)
+	detachedByAttr := linuxPthreadAttrSetDetachState(&attr, linuxPthreadCreateDetached) == 0
+	var tid uintptr
+	rc := linuxPthreadCreate(
+		(*uintptr)(linuxThreadNoEscape(unsafe.Pointer(&tid))),
+		linuxThreadNoEscape(unsafe.Pointer(&attr)),
+		fn,
+		arg,
+	)
+	_ = linuxPthreadAttrDestroy(&attr)
+	if rc != 0 {
+		return false
 	}
-	linuxSpawnLock.unlock()
-	return rc == 0
+	if !detachedByAttr && tid != 0 {
+		_ = linuxPthreadDetach(tid)
+	}
+	return true
 }

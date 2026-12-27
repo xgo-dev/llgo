@@ -15,6 +15,7 @@ func gcFinOnGExit(gpRaw unsafe.Pointer) {
 	gcFinLock.lock()
 	resched := false
 	if unsafe.Pointer(gcFinG) == gpRaw {
+		gcFinRunning = false
 		gcFinG = nil
 		rtAtomicStorePtr(&gcFinGPtr, nil)
 		gcFinScheduled = false
@@ -86,15 +87,17 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 		gcFinLock.lock()
 		curDone := gcFinDone
 		curFinG := gcFinG
-		var st uint32
+		running := gcFinRunning
+		var parked bool
 		if curFinG != nil {
-			st = rtAtomicLoad32(&curFinG.status)
+			ps := rtAtomicLoad32(&curFinG.parkState)
+			parked = ps == gParkParking || ps == gParkWaiting
 		}
 		gcFinLock.unlock()
-		if curDone >= target || curFinG == nil || st == gWaiting || st == gDead || st == gIdle {
+		if curDone >= target || curFinG == nil || parked {
 			return
 		}
-		if st == gRunnable {
+		if !running || !multiP {
 			if steps >= maxSteps {
 				return
 			}
@@ -112,7 +115,7 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 				wokeP = true
 				rtWakeP()
 			}
-		} else if !multiP || !newlyQueued {
+		} else if !newlyQueued {
 			return
 		}
 		yields++

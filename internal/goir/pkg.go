@@ -40,7 +40,7 @@ func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
 func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 
 // GlobalRelocKind classifies how a static GlobalReloc target symbol is resolved
-// during Stage 6 staticdata lowering.
+// during staticdata lowering.
 type GlobalRelocKind uint8
 
 const (
@@ -124,197 +124,10 @@ func (e *EmbedBlob) SetData(b []byte) {
 	e.hasDigest = true
 }
 
-// EscapeCallEdge records one unresolved direct-call parameter-flow edge so
-// Stage 3 IPA can propagate EscapeSummary across package boundaries using
-// metadata alone (zero IR decoding).
-type EscapeCallEdge struct {
-	Callee        string   // Direct call target symbol
-	ArgParamMasks []uint64 // ArgParamMasks[j] bit k: caller param k flows into callee arg j
-	RetEscapes    bool     // Callee return value escapes locally in caller
-	RetMutated    bool     // Callee return value is mutated locally in caller
-	RetSlotMask   uint64   // Bit r: callee return value flows into caller return slot r
-}
-
-// LocalEscape records intra-procedural parameter and closure-environment escape masks
-// extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
-// ReadOnlyParamMask and RetSlotParamMasks preserve llgo2's cross-package precision
-// for non-inlined calls (zero-copy `[]byte(s)` and per-return-slot pointer flow).
-type LocalEscape struct {
-	NoEscapeParamMask    uint64           // Bit k: param k does not locally escape
-	ReadOnlyParamMask    uint64           // Bit k: callee never mutates memory reachable via param k
-	RetAliasParamMask    uint64           // Bit k: param k only aliases into return values (coarse union)
-	RetSlotParamMasks    []uint64         // RetSlotParamMasks[r] bit k: param k may flow into return slot r
-	EnvFieldNoEscapeMask uint64           // Bit f: closure .env field f does not locally escape
-	BaseNoEscapeMask     uint64           `json:",omitempty"` // NoEscapeParamMask before conservative CallEdges fallback
-	BaseReadOnlyMask     uint64           `json:",omitempty"` // ReadOnlyParamMask before conservative CallEdges fallback
-	BaseRetAliasMask     uint64           `json:",omitempty"` // RetAliasParamMask before conservative CallEdges fallback
-	BaseRetSlotMasks     []uint64         `json:",omitempty"` // RetSlotParamMasks before conservative CallEdges fallback
-	CallEdges            []EscapeCallEdge `json:",omitempty"` // Unresolved direct-call edges for Stage 3 IPA propagation
-}
-
-func cloneLocalEscape(le LocalEscape) LocalEscape {
-	le.RetSlotParamMasks = slices.Clone(le.RetSlotParamMasks)
-	le.BaseRetSlotMasks = slices.Clone(le.BaseRetSlotMasks)
-	if len(le.CallEdges) > 0 {
-		edges := make([]EscapeCallEdge, len(le.CallEdges))
-		for i, e := range le.CallEdges {
-			e.ArgParamMasks = slices.Clone(e.ArgParamMasks)
-			edges[i] = e
-		}
-		le.CallEdges = edges
-	}
-	return le
-}
-
-// FuncSigTarget records one reachable function-value or closure target keyed
-// by its canonical Go function signature so Stage 3 IPA can partition
-// OpCallIndirect MaySuspend propagation by signature instead of tainting all
-// indirect callers globally.
-type FuncSigTarget struct {
-	SigKey    string // Canonical Go function signature key (CanonicalFuncSigKey)
-	TargetSym string // Concrete function or closure body symbol
-}
-
-// FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
-type FuncSummary struct {
-	ReachUses
-	Sym                 string
-	MethodSlotKey       string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
-	DataRefs            []string        // Referenced global, method-table and address-taken symbols
-	DirectCalls         []string        // Direct static call targets
-	IfaceCallSlots      []string        // Canonical interface slot keys invoked dynamically
-	IfaceMethodNames    []string        // Canonical interface method keys from calls, type asserts, and conversions
-	BoxedImpls          []IfaceImpl     // Concrete types boxed into interfaces inside this function
-	BoxedTypes          []string        // Canonical keys of concrete types boxed via OpMakeIface
-	TypeAssertTypes     []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
-	FuncValSigs         []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
-	IndirectCallSigs    []string        // Canonical Go function signatures invoked via typed OpCallIndirect
-	HasIndirectCall     bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
-	LocalSuspend        bool            // Contains direct suspend site (chan/select/park/yield)
-	LocalSafepoint      bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
-	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
-	HasLoop             bool            // Contains a CFG cycle
-	LoopsNoSuspend      bool            // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
-	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
-	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
-	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
-	Escape              LocalEscape     // Local parameter & closure-env escape masks
-	FactoryReturnType   string          // Concrete type returned via interface (e.g. "*sha256.digest")
-	InlineCost          int32           // Estimated instruction cost for inlining
-	InlineCandidate     bool            // Small body eligible for cross-package inlining
-	InlineBodyHash      [32]byte        // Canonical digest of inline candidate body
-}
-
-func (f FuncSummary) IsLocallyPureLeaf() bool {
-	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
-		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
-		len(f.IndirectCallSigs) == 0 && f.RuntimeInit&UsesPanic == 0
-}
-
-// IfaceImpl records one concrete type boxed into an interface slot within the package.
-type IfaceImpl struct {
-	SlotKey        string // Canonical structural interface method slot key
-	ConcreteMethod string // Concrete implementing method symbol
-	Receiver       string // Optional canonical concrete boxed receiver type name
-}
-
-// RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
-type RawSummary struct {
-	PkgPath            string
-	Hash               [32]byte
-	Reach              *ReachSummary
-	Funcs              []FuncSummary
-	BoxedImpls         []IfaceImpl         // Concrete types converted to interfaces in this package
-	HasFuncBoxedImpls  bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
-	IfaceMethodSets    map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
-	TypeChildren       map[string][]string // Canonical type key -> sorted direct structural child type keys
-	MethodTypeChildren []MethodTypeEdge    // Defined concrete method signature param/result type edges
-	StructTypes        []string            // Canonical keys of named field-bearing structs in this package
-	TypelinkLeafTypes  []string            // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
-	HasTypelinks       bool                // True when package contains at least one complete data type descriptor
-	HasCCallback       bool                // True if package exports C->Go callbacks
-}
-
-func cloneFuncSummary(fs FuncSummary) FuncSummary {
-	fs.DataRefs = slices.Clone(fs.DataRefs)
-	fs.DirectCalls = slices.Clone(fs.DirectCalls)
-	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
-	fs.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
-	fs.BoxedImpls = slices.Clone(fs.BoxedImpls)
-	fs.BoxedTypes = slices.Clone(fs.BoxedTypes)
-	fs.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
-	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
-	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
-	fs.Escape = cloneLocalEscape(fs.Escape)
-	return fs
-}
-
-func cloneRawSummary(s *RawSummary) *RawSummary {
-	if s == nil {
-		return nil
-	}
-	var ims map[string][]string
-	if len(s.IfaceMethodSets) > 0 {
-		ims = make(map[string][]string, len(s.IfaceMethodSets))
-		for k, v := range s.IfaceMethodSets {
-			ims[k] = slices.Clone(v)
-		}
-	}
-	var tc map[string][]string
-	if len(s.TypeChildren) > 0 {
-		tc = make(map[string][]string, len(s.TypeChildren))
-		for k, v := range s.TypeChildren {
-			tc[k] = slices.Clone(v)
-		}
-	}
-	var mtc []MethodTypeEdge
-	if len(s.MethodTypeChildren) > 0 {
-		mtc = make([]MethodTypeEdge, len(s.MethodTypeChildren))
-		for i, e := range s.MethodTypeChildren {
-			mtc[i] = MethodTypeEdge{
-				Receiver:  e.Receiver,
-				MethodKey: e.MethodKey,
-				Types:     slices.Clone(e.Types),
-			}
-		}
-	}
-	cp := &RawSummary{
-		PkgPath:            s.PkgPath,
-		Hash:               s.Hash,
-		Reach:              s.Reach.clone(),
-		Funcs:              make([]FuncSummary, len(s.Funcs)),
-		BoxedImpls:         slices.Clone(s.BoxedImpls),
-		HasFuncBoxedImpls:  s.HasFuncBoxedImpls,
-		IfaceMethodSets:    ims,
-		TypeChildren:       tc,
-		MethodTypeChildren: mtc,
-		StructTypes:        slices.Clone(s.StructTypes),
-		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
-		HasTypelinks:       s.HasTypelinks,
-		HasCCallback:       s.HasCCallback,
-	}
-	for i := range s.Funcs {
-		cp.Funcs[i] = cloneFuncSummary(s.Funcs[i])
-	}
-	return cp
-}
-
-func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
-	if s == nil {
-		return FuncSummary{}, false
-	}
-	for i := range s.Funcs {
-		if s.Funcs[i].Sym == sym {
-			return cloneFuncSummary(s.Funcs[i]), true
-		}
-	}
-	return FuncSummary{}, false
-}
-
-// Package holds one stage's Go-semantic SSA IR snapshot.
+// Package holds a Go-semantic SSA IR snapshot for one compilation unit.
 // Functions are stored in deterministic insertion order alongside an O(1)
 // symbol-to-index map. Calling Freeze() or Derive() runs full Package.Verify()
-// and permanently freezes p (via atomic.Bool) so downstream stages and parallel
+// and permanently freezes p (via atomic.Bool) so downstream passes and parallel
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
 	pkgPath      string
@@ -427,24 +240,13 @@ func (p *Package) PkgPath() string { return p.pkgPath }
 // SetPkgShortName records a declared Go package name for pkgPath when it
 // differs from the default import-path basename (e.g. `package p` in
 // `test/embed0`) so RTTI type strings match Go reflect output.
-func (p *Package) SetPkgShortName(pkgPath, name string) {
-	p.requireMutable()
-	if pkgPath == "" || name == "" {
-		return
-	}
-	if p.pkgNames == nil {
-		p.pkgNames = make(map[string]string, 4)
-	}
-	p.pkgNames[pkgPath] = name
-}
+func (p *Package) SetPkgShortName(pkgPath, name string) { p.SetPkgName(pkgPath, name) }
 
 // PkgShortName returns the declared Go package name recorded for pkgPath, or
 // the empty string when the default import-path basename applies.
 func (p *Package) PkgShortName(pkgPath string) string {
-	if p == nil || p.pkgNames == nil {
-		return ""
-	}
-	return p.pkgNames[pkgPath]
+	name, _ := p.PkgName(pkgPath)
+	return name
 }
 func (p *Package) NumTypes() int              { return len(p.types) }
 func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
@@ -467,7 +269,7 @@ func (p *Package) NumEmbeds() int           { return len(p.embeds) }
 func (p *Package) Embed(i int) EmbedBlob    { return p.embeds[i] }
 func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
 func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
-func (p *Package) Summary() *RawSummary     { return cloneRawSummary(p.summary) }
+func (p *Package) Summary() *RawSummary     { return p.summary.Clone() }
 
 func (p *Package) AddSymbol(sym string) SymID {
 	p.requireMutable()
@@ -482,8 +284,8 @@ func (p *Package) AddSymbol(sym string) SymID {
 }
 
 // InternSymbol returns the existing SymID for sym if already registered in p,
-// or appends sym and returns its new SymID. Use InternSymbol in Stage 4/5
-// passes to avoid unbounded duplicate symbol table growth across rewrites.
+// or appends sym and returns its new SymID. Use InternSymbol in optimization
+// and coroutine passes to avoid unbounded duplicate symbol table growth.
 func (p *Package) InternSymbol(sym string) SymID {
 	p.requireMutable()
 	if p.symIndex == nil {
@@ -530,7 +332,7 @@ func (p *Package) AddInitSym(id SymID) {
 
 func (p *Package) SetSummary(s *RawSummary) {
 	p.requireMutable()
-	p.summary = cloneRawSummary(s)
+	p.summary = s.Clone()
 }
 
 // SetPkgName records the declared Go package name (go/types.Package.Name) for
@@ -588,10 +390,10 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 	return false
 }
 
-// Derive freezes p and returns a new mutable output Package for Stage 4/5
-// transformations retaining unmodified functions zero-clone alongside isolated
-// copies of p's type, symbol, function-index, global, embed, pkgNames, and
-// summary tables.
+// Derive freezes p and returns a new mutable output Package for optimization
+// and coroutine transformations retaining unmodified functions zero-clone
+// alongside isolated copies of p's type, symbol, function-index, global,
+// embed, pkgNames, and summary tables.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}
@@ -627,7 +429,7 @@ func (p *Package) DeriveScratch() *Package {
 		funcIndex:    maps.Clone(p.funcIndex),
 		initSyms:     slices.Clone(p.initSyms),
 		embeds:       slices.Clone(p.embeds),
-		summary:      cloneRawSummary(p.summary),
+		summary:      p.summary.Clone(),
 		pkgNames:     maps.Clone(p.pkgNames),
 		coroFrames:   cloneCoroFramesMap(p.coroFrames),
 		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),

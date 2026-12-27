@@ -1,27 +1,17 @@
 package overlay_test
 
 import (
-	"go/ast"
 	"go/parser"
 	"go/token"
-	gotypes "go/types"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/internal/coro"
-	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/types"
 )
 
 func TestLinuxSanitizerOverlaySelectsPthreadWorkers(t *testing.T) {
@@ -132,12 +122,6 @@ func TestLinuxArm64CPUInitFileSelection(t *testing.T) {
 
 func TestLinuxWeakPthreadWorkersIRAndSummary(t *testing.T) {
 	t.Parallel()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-
 	weakSyms := []string{
 		"pthread_create",
 		"pthread_detach",
@@ -151,111 +135,57 @@ func TestLinuxWeakPthreadWorkersIRAndSummary(t *testing.T) {
 		t.Run("linux_"+arch, func(t *testing.T) {
 			t.Parallel()
 			spec := resolveSpec(t, "linux", arch)
-			ps, err := overlay.Resolve("runtime", overlay.Config{
-				Target:       spec,
-				GoMinor:      27,
-				Freestanding: true,
-			})
-			if err != nil {
-				t.Fatalf("Resolve(linux/%s): %v", arch, err)
-			}
-
-			fset := token.NewFileSet()
-			astFiles := make([]*ast.File, 0, len(ps.Sources))
-			fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-			for _, sf := range ps.Sources {
-				f, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
-				if perr != nil {
-					t.Fatalf("parse %s: %v", sf.Name, perr)
-				}
-				fd := directive.ParseFile(fset, f, "linux", arch, directive.ScopeRuntime)
-				if ds := fd.Diagnostics(); len(ds) != 0 {
-					t.Fatalf("directive errors in %s: %v", sf.Name, ds)
-				}
-				astFiles = append(astFiles, f)
-				fileDirs = append(fileDirs, fd)
-			}
-
-			info := &gotypes.Info{
-				Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-				Defs:       make(map[*ast.Ident]gotypes.Object),
-				Uses:       make(map[*ast.Ident]gotypes.Object),
-				Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-				Scopes:     make(map[ast.Node]*gotypes.Scope),
-				Implicits:  make(map[ast.Node]gotypes.Object),
-				Instances:  make(map[*ast.Ident]gotypes.Instance),
-			}
-			tpkg, err := (&types.Config{
-				Target:    spec,
-				Scope:     directive.ScopeRuntime,
-				GoVersion: "go1.27",
-			}).Check(fset, "runtime", astFiles, fileDirs, info)
-			if err != nil {
-				t.Fatalf("types.Check: %v", err)
-			}
-			goPkg, err := goir.BuildPackage(goir.BuildConfig{
-				Dirs:         fileDirs,
-				GOOS:         "linux",
-				GOARCH:       arch,
-				Scope:        directive.ScopeRuntime,
-				GoWordSize:   spec.WordSize(),
-				PhysAddrSize: spec.PtrSize(),
-			}, tpkg, fset, astFiles, info)
-			if err != nil {
-				t.Fatalf("goir.BuildPackage: %v", err)
-			}
-			rawSum := goPkg.Summary()
-			if rawSum.HasCCallback {
+			art := getSharedRuntimeIR(t, spec, freestandingOpenWorldConfig(backend.OptO2), backend.OptO2)
+			if art.pipe.rawSummary.HasCCallback {
 				t.Fatalf("linux/%s runtime RawSummary.HasCCallback must remain false", arch)
 			}
-
-			facts := ipa.Analyze([]*goir.RawSummary{rawSum}, ipa.PlanOptions{
-				EntryID:             "runtime",
-				PluginHostOpenWorld: true,
-			})
 			for _, sym := range []string{"runtime.osThreadStart", "runtime.linuxPthreadStart", "runtime.rtWakeP"} {
-				if ff := facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
+				ff := art.pipe.facts.Func(sym)
+				if !ff.Reachable() {
+					t.Fatalf("linux/%s: %s must be reachable in runtime IPA facts", arch, sym)
+				}
+				if ff.MaySuspend() {
 					t.Fatalf("linux/%s: %s must have MaySuspend=false", arch, sym)
 				}
 			}
 
-			optPkg, err := opt.Run(goPkg, facts, opt.Options{Target: spec})
-			if err != nil {
-				t.Fatalf("opt.Run: %v", err)
-			}
-			coroPkg, err := coro.Lower(optPkg, facts, coro.Options{Mode: coro.ModeStackless})
-			if err != nil {
-				t.Fatalf("coro.Lower: %v", err)
-			}
-			cgu, err := lower.Run(coroPkg, facts, lower.Options{
-				Target: spec,
-				GCCaps: gc.ProfilePrecise.Caps(),
-			})
-			if err != nil {
-				t.Fatalf("lower.Run: %v", err)
-			}
-
-			out, err := be.CompileCGU(cgu, backend.Options{
-				Target:   spec,
-				OptLevel: backend.OptO2,
-				EmitIR:   true,
-			})
-			if err != nil {
-				t.Fatalf("CompileCGU: %v", err)
+			// Verify osThreadStart and linuxPthreadStart hold no rtMutex and
+			// perform zero Go-heap allocations (stack-local attr/tid via
+			// internal/abi.NoEscape, without //go:noescape on pthread_create).
+			for _, fnSym := range []string{"runtime.osThreadStart", "runtime.linuxPthreadStart"} {
+				fn := art.pipe.cgu.Func(fnSym)
+				if fn == nil {
+					t.Fatalf("linux/%s: missing LIR func %s", arch, fnSym)
+				}
+				for bi := range fn.NumBlocks() {
+					blk := fn.BlockAt(bi)
+					for vi := range blk.NumValues() {
+						v := blk.Value(vi)
+						if v.Op != lir.OpCall {
+							continue
+						}
+						if v.AuxSym == "(*runtime.rtMutex).lock" ||
+							v.AuxSym == "(*runtime.rtMutex).lockSlow" ||
+							strings.HasPrefix(v.AuxSym, "runtime.gcAlloc") ||
+							strings.HasPrefix(v.AuxSym, "runtime.rtAlloc") {
+							t.Fatalf("linux/%s: %s must not call %s", arch, fnSym, v.AuxSym)
+						}
+					}
+				}
 			}
 			for _, sym := range weakSyms {
 				wantWeak := "declare extern_weak i32 @" + sym + "("
-				if !strings.Contains(out.IR, wantWeak) {
+				if !strings.Contains(art.ir, wantWeak) {
 					t.Fatalf("linux/%s LLVM IR missing %q", arch, wantWeak)
 				}
 				forbidStrong := "declare i32 @" + sym + "("
-				if strings.Contains(out.IR, forbidStrong) {
+				if strings.Contains(art.ir, forbidStrong) {
 					t.Fatalf("linux/%s LLVM IR contains strong %q", arch, forbidStrong)
 				}
 			}
 
 			// Verify sharding preserves weak linkage on every shard declaring pthread_*.
-			shards, err := lir.ShardCGU(cgu, lir.ShardOptions{
+			shards, err := lir.ShardCGU(art.pipe.cgu, lir.ShardOptions{
 				TargetShardWeight: 4096,
 				SoloFuncWeight:    16384,
 				MinFuncsToShard:   16,
