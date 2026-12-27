@@ -1,0 +1,188 @@
+//go:build llgo && windows && amd64 && !freestanding
+
+package runtime
+
+import "unsafe"
+
+// Win64 Itanium LSDA call-site parser and RtlVirtualUnwind stack backtracer.
+
+//go:nosplit
+func ehReadU8(p uintptr) (byte, uintptr) {
+	return *(*byte)(unsafe.Pointer(p)), p + 1
+}
+
+//go:nosplit
+func ehReadULEB128(p uintptr) (uintptr, uintptr) {
+	var res uintptr
+	var shift uint
+	for {
+		b := *(*byte)(unsafe.Pointer(p))
+		p++
+		res |= uintptr(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return res, p
+		}
+		shift += 7
+	}
+}
+
+//go:nosplit
+func ehReadSLEB128(p uintptr) (int64, uintptr) {
+	var res int64
+	var shift uint
+	var b byte
+	for {
+		b = *(*byte)(unsafe.Pointer(p))
+		p++
+		res |= int64(b&0x7f) << shift
+		if b&0x80 == 0 {
+			break
+		}
+		shift += 7
+	}
+	if shift < 64 && b&0x40 != 0 {
+		res |= -(int64(1) << shift)
+	}
+	return res, p
+}
+
+//go:nosplit
+func ehReadEncoded(p uintptr, enc byte) (uintptr, uintptr) {
+	if enc == dwEHPEOmit {
+		return 0, p
+	}
+	baseAddr := p
+	var val uintptr
+	switch enc & 0x0f {
+	case dwEHPEAbsPtr:
+		val, p = *(*uintptr)(unsafe.Pointer(p)), p+unsafe.Sizeof(uintptr(0))
+	case dwEHPEULEB128:
+		val, p = ehReadULEB128(p)
+	case dwEHPEUData2:
+		val, p = uintptr(*(*uint16)(unsafe.Pointer(p))), p+2
+	case dwEHPEUData4:
+		val, p = uintptr(*(*uint32)(unsafe.Pointer(p))), p+4
+	case dwEHPEUData8:
+		val, p = uintptr(*(*uint64)(unsafe.Pointer(p))), p+8
+	case dwEHPESLEB128:
+		var sv int64
+		sv, p = ehReadSLEB128(p)
+		val = uintptr(sv)
+	case dwEHPESData2:
+		val, p = uintptr(int64(*(*int16)(unsafe.Pointer(p)))), p+2
+	case dwEHPESData4:
+		val, p = uintptr(int64(*(*int32)(unsafe.Pointer(p)))), p+4
+	case dwEHPESData8:
+		val, p = uintptr(*(*int64)(unsafe.Pointer(p))), p+8
+	default:
+		return 0, p
+	}
+	if val != 0 {
+		if enc&0x70 == dwEHPEPCRel {
+			val += baseAddr
+		}
+		if enc&dwEHPEIndirect != 0 {
+			val = *(*uintptr)(unsafe.Pointer(val))
+		}
+	}
+	return val, p
+}
+
+//go:nosplit
+func ehWinLookupLP(lsda unsafe.Pointer, start, ip uintptr) uintptr {
+	if lsda == nil {
+		return 0
+	}
+	p := uintptr(lsda)
+	lpStartEnc, p := ehReadU8(p)
+	lpStart := start
+	if lpStartEnc != dwEHPEOmit {
+		lpStart, p = ehReadEncoded(p, lpStartEnc)
+	}
+	ttypeEnc, p := ehReadU8(p)
+	if ttypeEnc != dwEHPEOmit {
+		_, p = ehReadULEB128(p)
+	}
+	csEnc, p := ehReadU8(p)
+	csLen, p := ehReadULEB128(p)
+	csEnd := p + csLen
+
+	for p < csEnd {
+		var csStart, csSize, csLP uintptr
+		csStart, p = ehReadEncoded(p, csEnc)
+		csSize, p = ehReadEncoded(p, csEnc)
+		csLP, p = ehReadEncoded(p, csEnc)
+		_, p = ehReadULEB128(p) // action
+		if ip >= start+csStart && ip < start+csStart+csSize {
+			if csLP != 0 {
+				return lpStart + csLP
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+//go:nosplit
+func ehBacktraceSupported() bool { return true }
+
+// ehBacktrace captures up to maxFrames return addresses and function entry
+// addresses using Win64 RtlCaptureContext + RtlVirtualUnwind.
+//
+//go:noinline
+//go:nosplit
+func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
+	if maxFrames <= 0 || pcs == nil {
+		return 0
+	}
+	if skip < 0 {
+		skip = 0
+	}
+	ctx, slot, page := winAcquireContext()
+	if ctx == nil {
+		return 0
+	}
+	winRtlCaptureContext(ctx)
+
+	seen := 0
+	count := 0
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	for step := 0; step < 4096 && count < maxFrames; step++ {
+		pc := uintptr(ctx.rip)
+		if pc == 0 {
+			break
+		}
+		var imageBase uintptr
+		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
+		var entry uintptr
+		if fn != nil {
+			entry = imageBase + uintptr(fn.beginAddress)
+		}
+		if seen < skip {
+			seen++
+		} else {
+			off := uintptr(count) * ptrSz
+			*(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), off)) = pc
+			if entries != nil && count < maxEntries {
+				*(*uintptr)(unsafe.Add(unsafe.Pointer(entries), off)) = entry
+			}
+			count++
+			if count >= maxFrames {
+				break
+			}
+		}
+		if fn == nil {
+			if ctx.rsp == 0 {
+				break
+			}
+			ctx.rip = *(*uint64)(unsafe.Pointer(uintptr(ctx.rsp)))
+			ctx.rsp += 8
+			continue
+		}
+		var handlerData unsafe.Pointer
+		var establisher uintptr
+		winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
+	}
+	winReleaseContext(slot, page)
+	return count
+}

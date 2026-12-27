@@ -485,16 +485,10 @@ func (bc *buildContext) matchFilenameSuffix(name string) bool {
 		if prev != "" && knownOS[prev] && prev != bc.goos {
 			return false
 		}
-		if prev == "unix" && !bc.tags["unix"] {
-			return false
-		}
 		return true
 	}
 	if knownOS[last] {
 		return last == bc.goos
-	}
-	if last == "unix" {
-		return bc.tags["unix"]
 	}
 	return true
 }

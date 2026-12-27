@@ -54,6 +54,21 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 		// kernel32.lib FLS cleanup hook
 		"FlsAlloc":    true,
 		"FlsSetValue": true,
+		// kernel32.lib DLL, CPU, thread handles, SEH unwind, and CPU profiling
+		"GetModuleHandleA":          true,
+		"GetProcAddress":            true,
+		"LoadLibraryExW":            true,
+		"GetSystemDirectoryA":       true,
+		"IsProcessorFeaturePresent": true,
+		"GetCurrentProcess":         true,
+		"GetCurrentThread":          true,
+		"DuplicateHandle":           true,
+		"SuspendThread":             true,
+		"ResumeThread":              true,
+		"GetThreadContext":          true,
+		"RtlCaptureContext":         true,
+		"RtlLookupFunctionEntry":    true,
+		"RtlVirtualUnwind":          true,
 		// bcrypt.lib CSPRNG
 		"BCryptGenRandom": true,
 	}
@@ -74,7 +89,7 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 				fset := token.NewFileSet()
 				for _, sf := range ps.Sources {
 					names = append(names, sf.Name)
-					if sf.Name != "os_windows.go" && sf.Name != "netpoll_windows.go" && sf.Name != "cgo_ext_thread_windows.go" {
+					if !strings.Contains(sf.Name, "_windows") {
 						continue
 					}
 					af, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
@@ -161,7 +176,7 @@ func TestWindowsNetpollStructLayoutMatchesWin32ABI(t *testing.T) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       resolveSpec(t, "windows", "amd64"),
 		GoMinor:      27,
-		Freestanding: true,
+		Freestanding: false,
 	})
 	if err != nil {
 		t.Fatalf("Resolve(windows/amd64): %v", err)
@@ -209,6 +224,11 @@ func TestWindowsNetpollStructLayoutMatchesWin32ABI(t *testing.T) {
 	})...)
 	decls = append(decls, extractDecls("os_windows.go", map[string]bool{
 		"winFutexBucket": true,
+	})...)
+	decls = append(decls, extractDecls("eh_windows_amd64.go", map[string]bool{
+		"winRuntimeFunction": true,
+		"winM128A":           true,
+		"winContext":         true,
 	})...)
 
 	trimmed := &ast.File{
@@ -263,6 +283,26 @@ func TestWindowsNetpollStructLayoutMatchesWin32ABI(t *testing.T) {
 			checkStruct("winPollOperation", 48, []int64{0, 32, 40})
 			checkStruct("winOverlappedEntry", 32, []int64{0, 8, 16, 24})
 			checkStruct("winFutexBucket", 64, []int64{0, 8, 16, 24, 28, 32})
+			checkStruct("winRuntimeFunction", 12, []int64{0, 4, 8})
+			ctxObj := pkg.Scope().Lookup("winContext")
+			ctxSt := ctxObj.Type().Underlying().(*gotypes.Struct)
+			if gotSz := sizes.Sizeof(ctxSt); gotSz != 1232 {
+				t.Fatalf("ws=8: sizeof(winContext) = %d, want 1232", gotSz)
+			}
+			ctxFields := make([]*gotypes.Var, ctxSt.NumFields())
+			for i := range ctxFields {
+				ctxFields[i] = ctxSt.Field(i)
+			}
+			ctxOffs := sizes.Offsetsof(ctxFields)
+			wantCtxOffs := map[string]int64{
+				"contextFlags": 48, "rax": 120, "rdx": 136,
+				"rsp": 152, "rbp": 160, "rip": 248,
+			}
+			for i, f := range ctxFields {
+				if want, ok := wantCtxOffs[f.Name()]; ok && ctxOffs[i] != want {
+					t.Fatalf("ws=8: winContext.%s offset = %d, want %d", f.Name(), ctxOffs[i], want)
+				}
+			}
 		} else {
 			checkStruct("winOverlapped", 20, []int64{0, 4, 8, 12, 16})
 			checkStruct("winPollOperation", 28, []int64{0, 20, 24})
