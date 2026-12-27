@@ -200,6 +200,12 @@ func TestRunServerCOOPCOEPAndWasmWorkers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "app.worker.js"), []byte("// worker"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "helper.js"), []byte("// helper"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	srv, err := StartRunServer(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +219,7 @@ func TestRunServerCOOPCOEPAndWasmWorkers(t *testing.T) {
 		{"/", "text/html"},
 		{"/app.wasm", "application/wasm"},
 		{"/app.worker.js", "text/javascript"},
+		{"/sub/helper.js", "text/javascript"},
 		{"/wasm_fs.js", "text/javascript"},
 	} {
 		resp, err := http.Get(strings.TrimSuffix(srv.URL, "/") + tc.route)
@@ -242,6 +249,27 @@ func TestRunServerCOOPCOEPAndWasmWorkers(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("foreign host status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestCleanRunServerPath(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"/", "index.html", true},
+		{"", "index.html", true},
+		{"/.", "index.html", true},
+		{"/app.wasm", "app.wasm", true},
+		{"/sub/helper.js", "sub/helper.js", true},
+		{"/../app.wasm", "app.wasm", true},
+		{"/sub\\helper.js", "", false},
+	} {
+		got, ok := cleanRunServerPath(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("cleanRunServerPath(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
 	}
 }
 

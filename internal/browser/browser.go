@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	urlpath "path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -590,9 +591,10 @@ func StartRunServer(dir string) (*RunServer, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		clean := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
-		if clean == "" {
-			clean = "index.html"
+		clean, ok := cleanRunServerPath(r.URL.Path)
+		if !ok {
+			http.NotFound(w, r)
+			return
 		}
 		if clean == wasmworkers.WasmFSScriptName && len(fsHostData) > 0 {
 			if _, statErr := root.Stat(clean); os.IsNotExist(statErr) {
@@ -645,8 +647,19 @@ func (s *RunServer) Close() error {
 	return err
 }
 
-func contentTypeForPath(path string) string {
-	switch strings.ToLower(filepath.Ext(path)) {
+func cleanRunServerPath(raw string) (string, bool) {
+	if strings.ContainsRune(raw, '\\') {
+		return "", false
+	}
+	clean := strings.TrimPrefix(urlpath.Clean("/"+raw), "/")
+	if clean == "" || clean == "." {
+		return "index.html", true
+	}
+	return clean, true
+}
+
+func contentTypeForPath(p string) string {
+	switch strings.ToLower(urlpath.Ext(p)) {
 	case ".html":
 		return "text/html; charset=utf-8"
 	case ".js", ".mjs":
