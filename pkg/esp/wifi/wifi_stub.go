@@ -1,13 +1,10 @@
 //go:build !llgo || !baremetal
 
 // Host build (go build / go vet / gopls): the C glue only exists in the
-// ESP-IDF link environment, so every binding returns errUnsupported and
-// vTaskDelay is a no-op. Nothing here is meant to run on a host - the
-// package's hosted tests exercise the pure-Go layer (config validation,
-// error naming, event fan-out) and check that the driver calls report
-// errUnsupported instead of pretending to work. In particular the
-// Subscribe poller must not be started on a host: vTaskDelay is a no-op
-// there, so its loop would spin at full CPU (see wifi_test.go).
+// ESP-IDF link environment, so every binding is a package-level function
+// value whose default returns errUnsupported (or a zero value) and
+// vTaskDelay is a no-op. Host tests replace the values to drive the
+// wrapper/state-machine paths.
 package wifi
 
 // errUnsupported is what every stub below returns: it lies between the real
@@ -19,99 +16,100 @@ const errUnsupported = 0x7F00
 // stands in for, so it always speaks the current version: the version check
 // exists to catch stale copies of the C template, which a host build has none
 // of, and Setup must keep reporting errUnsupported rather than a fake mismatch.
-func glueABI() int32 { return glueABIVersion }
+var glueABI = func() int32 { return glueABIVersion }
 
-func setup() int32          { return errUnsupported }
-func eventsRegister() int32 { return errUnsupported }
-func printVersion() int32   { return errUnsupported }
-func start() int32          { return errUnsupported }
-func stop() int32           { return errUnsupported }
-func setMode(mode int32) int32 {
+var setup = func() int32 { return errUnsupported }
+var eventsRegister = func() int32 { return errUnsupported }
+var printVersion = func() int32 { return errUnsupported }
+var start = func() int32 { return errUnsupported }
+var stop = func() int32 { return errUnsupported }
+var setMode = func(mode int32) int32 {
 	_ = mode
 	return errUnsupported
 }
-func setSTA(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) int32 {
+var setSTA = func(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) int32 {
 	_, _, _, _ = ssid, ssidLen, pass, passLen
 	return errUnsupported
 }
-func setAP(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
+var setAP = func(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	channel int32, hidden int32, maxSTA int32, authMode int32) int32 {
 	_, _, _, _, _, _, _, _ = ssid, ssidLen, pass, passLen, channel, hidden, maxSTA, authMode
 	return errUnsupported
 }
-func getAPConfig(ssid *uint8, ssidMax int32, ssidLen *int32,
+var getAPConfig = func(ssid *uint8, ssidMax int32, ssidLen *int32,
 	channel *int32, hidden *int32, maxSTA *int32, authMode *int32) int32 {
 	_, _, _, _, _, _, _ = ssid, ssidMax, ssidLen, channel, hidden, maxSTA, authMode
 	return errUnsupported
 }
-func scanStart(blocking int32) int32 { _ = blocking; return errUnsupported }
+var scanStart = func(blocking int32) int32 { _ = blocking; return errUnsupported }
 
 // ScratchMark is a no-op on the stub build (no SRAM scratch pool).
 func ScratchMark() uint32 { return 0 }
-func scanFetch(out *ApInfo, max int32, count *int32) int32 {
+
+var scanFetch = func(out *ApInfo, max int32, count *int32) int32 {
 	_, _, _ = out, max, count
 	return errUnsupported
 }
-func setPowerSave(ps int32) int32 {
+var setPowerSave = func(ps int32) int32 {
 	_ = ps
 	return errUnsupported
 }
-func getPowerSave(ps *int32) int32 {
+var getPowerSave = func(ps *int32) int32 {
 	_ = ps
 	return errUnsupported
 }
 
-func setMaxTxPower(qdbm int32) int32 {
+var setMaxTxPower = func(qdbm int32) int32 {
 	_ = qdbm
 	return errUnsupported
 }
-func connect() int32    { return errUnsupported }
-func disconnect() int32 { return errUnsupported }
-func getIP() uint32     { return 0 }
-func getAPIP(ip *uint32) int32 {
+var connect = func() int32 { return errUnsupported }
+var disconnect = func() int32 { return errUnsupported }
+var getIP = func() uint32 { return 0 }
+var getAPIP = func(ip *uint32) int32 {
 	_ = ip
 	return errUnsupported
 }
-func apStaList(out *Station, max int32, count *int32) int32 {
+var apStaList = func(out *Station, max int32, count *int32) int32 {
 	_, _, _ = out, max, count
 	return errUnsupported
 }
-func maxSTA() int32 { return MaxAPStations }
-func deauthSta(mac *uint8) int32 {
+var maxSTA = func() int32 { return MaxAPStations }
+var deauthSta = func(mac *uint8) int32 {
 	_ = mac
 	return errUnsupported
 }
-func defaultSTA(ssid *uint8, ssidMax int32, ssidLen *int32,
+var defaultSTA = func(ssid *uint8, ssidMax int32, ssidLen *int32,
 	pass *uint8, passMax int32, passLen *int32) {
 	_, _, _, _, _, _ = ssid, ssidMax, ssidLen, pass, passMax, passLen
 }
-func finish()          {}
-func heapFree() uint32 { return 0 }
+var finish = func() {}
+var heapFree = func() uint32 { return 0 }
 
-func heapInternalFree() uint32 { return 0 }
+var heapInternalFree = func() uint32 { return 0 }
 
-func heapSpiramFree() uint32 { return 0 }
-func heapMin() uint32        { return 0 }
-func poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
+var heapSpiramFree = func() uint32 { return 0 }
+var heapMin = func() uint32 { return 0 }
+var poll = func(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
 	_, _, _, _, _ = kind, aux, ip, mac, aid
 	return 0
 }
 
-func vTaskDelay(ticks uint32) { _ = ticks }
+var vTaskDelay = func(ticks uint32) { _ = ticks }
 
 // promProbe has no host counterpart: promiscuous taps only exist in the C
 // glue on the device. PromProbe keeps its type-checking home here.
-func promProbe(en int32) int32 { return errUnsupported }
+var promProbe = func(en int32) int32 { return errUnsupported }
 
 func PromProbe(en bool) {}
 
-func txProbe() int32 { return errUnsupported }
+var txProbe = func() int32 { return errUnsupported }
 
 func TxProbe() {}
 
-func lockBSSID(bssid *uint8, channel int32) int32 { return errUnsupported }
+var lockBSSID = func(bssid *uint8, channel int32) int32 { return errUnsupported }
 
-func setMgmtRate(rate int32) int32 { return errUnsupported }
+var setMgmtRate = func(rate int32) int32 { return errUnsupported }
 
 func SetMgmtRate(rate int) error { return errOf(errUnsupported) }
 
@@ -128,6 +126,6 @@ func TaskStats()  {}
 
 // gosched is a no-op on the host: the stub build never runs the subscriber
 // poller, and the host scheduler has no fibers to hand off to.
-func gosched() {}
+var gosched = func() {}
 
-func getMAC(out *uint8) int32 { return errUnsupported }
+var getMAC = func(out *uint8) int32 { return errUnsupported }
