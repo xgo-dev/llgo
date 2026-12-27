@@ -187,12 +187,29 @@ func canUseStaticDeferEscape(fn goir.Func, rpo []ssa.BlockID) bool {
 }
 
 // resolveStaticFuncVal unwraps a direct OpFuncAddr or OpSelectN[0](OpMakeClosure)
-// to its static callee symbol and optional OpMakeClosure ValueID.
+// (peeling same-ABI named/unnamed func conversions and trivial copies/phis) to
+// its static callee symbol and optional OpMakeClosure ValueID.
 func resolveStaticFuncVal(fn goir.Func, id ssa.ValueID) (sym string, cloID ssa.ValueID, ok bool) {
 	if id == ssa.NoValue {
 		return "", ssa.NoValue, false
 	}
 	v := fn.Value(id)
+	for range 8 {
+		switch v.Op() {
+		case goir.OpConvert:
+			if v.NumArgs() == 1 && v.Type().Kind() == goir.TypeFunc && v.Arg(0).Type().Kind() == goir.TypeFunc &&
+				v.Type().IsNativeFunc() == v.Arg(0).Type().IsNativeFunc() {
+				v = fn.Value(v.ArgID(0))
+				continue
+			}
+		case goir.OpPhi:
+			if v.NumArgs() == 1 {
+				v = fn.Value(v.ArgID(0))
+				continue
+			}
+		}
+		break
+	}
 	if v.Op() == goir.OpFuncAddr {
 		if s := v.SymName(); s != "" {
 			return s, ssa.NoValue, true

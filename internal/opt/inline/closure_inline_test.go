@@ -221,3 +221,53 @@ func TestBottomUpOrderIgnoresNonCalledFuncAddr(t *testing.T) {
 		}
 	}
 }
+
+// TestInlineClosureThroughNamedFuncConvert verifies that an indirect call to a
+// local closure wrapped in a same-ABI named-func OpConvert (e.g. an iter.Seq[T]
+// factory returning a closure) is unwrapped and inlined completely.
+func TestInlineClosureThroughNamedFuncConvert(t *testing.T) {
+	pkg := goir.NewPackage("example.com/namedconv", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	rawFnT := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	envT := pkg.AddStructType("", []goir.FieldDesc{{Name: "k", TypeID: i64}})
+	envPtrT := pkg.AddPointerType(envT)
+	i64PtrT := pkg.AddPointerType(i64)
+	callerSig := pkg.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	symClo := pkg.AddSymbol("example.com/namedconv.Caller$func1")
+	cloFB := pkg.NewFuncBuilder("example.com/namedconv.Caller$func1", rawFnT)
+	cb0 := cloFB.NewBlock()
+	env := cb0.AddOp(goir.OpClosureEnv, envPtrT, ssa.NoValue, 0, 0, 0)
+	fAddr := cb0.AddOp(goir.OpFieldAddr, i64PtrT, ssa.NoValue, 0, 0, 0, env.ID())
+	kVal := cb0.AddOp(goir.OpLoad, i64, cloFB.InitMem(), 0, 0, 0, fAddr.ID())
+	sum := cb0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, cloFB.Param(0), kVal.ID())
+	cb0.Set(goir.Ret(sum.ID()))
+	pkg.AddFunc(cloFB)
+
+	callerFB := pkg.NewFuncBuilder("example.com/namedconv.Caller", callerSig)
+	b0 := callerFB.NewBlock()
+	clo, m1 := b0.AddMemOp(goir.OpMakeClosure, callerFB.InitMem(), 0, symClo, 0, []goir.TypeID{rawFnT}, callerFB.Param(1))
+	conv := b0.AddOp(goir.OpConvert, rawFnT, ssa.NoValue, 0, 0, rawFnT, clo[0].ID())
+	res, _ := b0.AddMemOp(goir.OpCallIndirect, m1.ID(), 0, 0, 0, []goir.TypeID{i64}, conv.ID(), callerFB.Param(0))
+	b0.Set(goir.Ret(res[0].ID()))
+	pkg.AddFunc(callerFB)
+
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("initial Verify failed: %v", err)
+	}
+	if err := inline.Run(pkg, nil, inline.Options{}); err != nil {
+		t.Fatalf("inline.Run failed: %v", err)
+	}
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("post-inline Verify failed: %v", err)
+	}
+	fn := pkg.Func("example.com/namedconv.Caller")
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpCallIndirect {
+				t.Fatalf("Caller still has un-inlined OpCallIndirect through named func OpConvert:\n%s", fn.String())
+			}
+		}
+	}
+}
