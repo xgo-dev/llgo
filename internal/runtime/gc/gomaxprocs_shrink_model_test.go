@@ -62,6 +62,7 @@ const (
 	sm1PinnedB
 	sm1PinnedCallGrow
 	sm1PinnedGrowLocked
+	sm1PinnedOnSet
 	sm1ReleasedB
 	sm1Done
 )
@@ -81,6 +82,7 @@ type shrinkState struct {
 	m1PC           shrinkM1PC
 	w2PC           shrinkWriterPC
 	w2Prev         uint8 // prev observed by Writer2 under rtProcsUpdating
+	m1Prev         uint8 // prev observed by pinned M1 under rtProcsUpdating
 	maxProcs       uint8 // 2 or 1
 	procsShrinking bool
 	slowFlag       bool
@@ -91,15 +93,15 @@ type shrinkState struct {
 	globHasG       bool // runnable G drained to global runq
 	gDone          bool // G executed to completion
 	procBPinned    bool // active sync.Pool pin on procB
-	m1ReacquiredB  bool // invariant detector for retired-P reacquisition
-	w2WokeWorkers  bool // Writer2 called rtOnSetGOMAXPROCS(prev, 2) after growing
+	m1ReacquiredB  bool // true while M1 holds retired procB acquired under maxProcs == 1
+	workersWoken   bool // pending worker wakeup from rtOnSetGOMAXPROCS (rtWakeAllWorkers / rtWakeP)
 }
 
 func (s shrinkState) checkSafety() string {
 	if s.maxProcs == 1 && s.procBPinned {
 		return "Invariant 1 (Pin Drain Safety): sync.Pool pin still active on retired procB while maxProcs == 1"
 	}
-	if s.m1ReacquiredB {
+	if s.maxProcs == 1 && s.m1ReacquiredB {
 		return "Invariant 2 (Retired P Exclusion): worker M1 re-acquired retired procB while maxProcs == 1"
 	}
 	return ""
@@ -212,9 +214,11 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 	}
 
 	// --- Optional concurrent Writer2 calling GOMAXPROCS(2) ---
-	// Mirrors sched_coro.go GOMAXPROCS(2): acquires rtProcsUpdating, reads
-	// prev, unconditionally stores maxProcs=2, unlocks rtProcsUpdating, and
-	// invokes rtOnSetGOMAXPROCS(prev, 2) to wake workers when growing.
+	// Mirrors sched_coro.go GOMAXPROCS(2) + sched_main.go rtOnSetGOMAXPROCS:
+	// acquires rtProcsUpdating, reads prev, unconditionally stores maxProcs=2,
+	// unlocks rtProcsUpdating, then calls rtOnSetGOMAXPROCS(prev, 2) which
+	// conditionally calls rtWakeP() on grow-with-work and unconditionally calls
+	// rtWakeAllWorkers().
 	switch s.w2PC {
 	case swIdle:
 		nsEnter := s
@@ -235,17 +239,25 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 	case swCommit:
 		ns := s
 		ns.maxProcs = 2
+		ns.m1ReacquiredB = false
 		ns.procsUpdating = false
 		ns.w2PC = swOnSet
 		add("Writer2:storeMaxProcs2_unlock", ns)
 	case swOnSet:
 		ns := s
-		if ns.w2Prev < 2 && (ns.globHasG || ns.procBHasG) {
-			ns.w2WokeWorkers = true
+		wakeP := ns.w2Prev < 2 && (ns.globHasG || ns.procBHasG)
+		// rtOnSetGOMAXPROCS always calls rtWakeAllWorkers(), waking any parked
+		// worker (modeled when M1 is parked in sm1Done).
+		if ns.m1PC == sm1Done {
+			ns.workersWoken = true
 		}
 		ns.w2Prev = 0
 		ns.w2PC = swDone
-		add("Writer2:rtOnSetGOMAXPROCS(prev,2)_done", ns)
+		if wakeP {
+			add("Writer2:rtOnSetGOMAXPROCS_wakeP+wakeAll_done", ns)
+		} else {
+			add("Writer2:rtOnSetGOMAXPROCS_wakeAll_done", ns)
+		}
 	}
 
 	// --- Worker M1 (procB owner, sync.Pool pin user, pinned non-shrinking writer) ---
@@ -289,15 +301,30 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 		if !s.procsUpdating {
 			ns := s
 			ns.procsUpdating = true
+			ns.m1Prev = s.maxProcs
 			ns.m1PC = sm1PinnedGrowLocked
 			add("M1:pinnedGOMAXPROCS2_lockProcsUpdating", ns)
 		}
 	case sm1PinnedGrowLocked:
 		ns := s
 		ns.maxProcs = 2
+		ns.m1ReacquiredB = false
 		ns.procsUpdating = false
-		ns.m1PC = sm1PinnedB
+		ns.m1PC = sm1PinnedOnSet
 		add("M1:pinnedGOMAXPROCS2_store2_unlock", ns)
+	case sm1PinnedOnSet:
+		// Mirrors sched_main.go rtOnSetGOMAXPROCS(m1Prev, 2): conditionally
+		// calls rtWakeP() on grow-with-work and unconditionally calls
+		// rtWakeAllWorkers() (symmetric with Writer2's swOnSet step).
+		ns := s
+		wakeP := ns.m1Prev < 2 && (ns.globHasG || ns.procBHasG)
+		ns.m1Prev = 0
+		ns.m1PC = sm1PinnedB
+		if wakeP {
+			add("M1:pinnedGOMAXPROCS2_rtOnSet_wakeP+wakeAll", ns)
+		} else {
+			add("M1:pinnedGOMAXPROCS2_rtOnSet_wakeAll", ns)
+		}
 	case sm1ReleasedB:
 		if !s.runningB && (s.maxProcs > 1 || mut == shrinkMutantAcquireIgnoresShrink) {
 			ns := s
@@ -314,13 +341,17 @@ func shrinkNextStates(s shrinkState, mut shrinkMutant) []shrinkEdge {
 			add("M1:parkedWorkerDone", ns)
 		}
 	case sm1Done:
-		// If Writer2 woke parked workers after growing maxProcs back to 2 while
-		// procB still holds G, M1 wakes up and re-enters sm1ReleasedB to claim procB.
-		if s.maxProcs == 2 && s.w2WokeWorkers && s.procBHasG && !s.gDone {
+		// If rtOnSetGOMAXPROCS woke parked workers after growing maxProcs back
+		// to 2 while procB still holds G, M1 wakes up and re-enters sm1ReleasedB.
+		if s.workersWoken {
 			ns := s
-			ns.w2WokeWorkers = false
-			ns.m1PC = sm1ReleasedB
-			add("M1:wokenByGrowTo2", ns)
+			ns.workersWoken = false
+			if s.maxProcs == 2 && s.procBHasG && !s.gDone {
+				ns.m1PC = sm1ReleasedB
+				add("M1:wokenByGrowTo2_recheckWork", ns)
+			} else {
+				add("M1:wokenSpurious_reParkDone", ns)
+			}
 		}
 	}
 

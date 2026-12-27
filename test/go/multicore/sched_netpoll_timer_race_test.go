@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -26,12 +25,9 @@ func isExpectedNetRaceErr(err error) bool {
 		return true
 	}
 	// Peer reset / broken pipe / aborted connection errors are expected when
-	// one side closes concurrently during active Read/Write. Keep this an
-	// explicit allow-list rather than matching every *net.OpError.
-	return errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ENOTCONN)
+	// one side closes concurrently during active Read/Write. OS-specific errno
+	// allow-lists live in sched_netpoll_err_{unix,windows,other}_test.go.
+	return isExpectedPeerCloseErr(err)
 }
 
 func TestSchedNetpollDeadlineCloseRace(t *testing.T) {

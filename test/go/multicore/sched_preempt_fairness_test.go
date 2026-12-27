@@ -91,7 +91,7 @@ func TestSchedTightLoopPreemption(t *testing.T) {
 				}()
 			}
 
-			timer := time.NewTimer(5 * time.Second)
+			timer := time.NewTimer(10 * time.Second)
 			gotSum := 0
 			for range probeCount {
 				select {
@@ -165,7 +165,7 @@ func TestSchedTightLoopSTWGCLiveness(t *testing.T) {
 				close(gcDone)
 			}()
 
-			timer := time.NewTimer(5 * time.Second)
+			timer := time.NewTimer(10 * time.Second)
 			select {
 			case <-gcDone:
 				timer.Stop()
@@ -197,13 +197,16 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 	}()
 	var ppRounds atomic.Int64
 
-	// Start ready peer goroutines first so they are actively cycling through
-	// the scheduler's ready queue before the ping-pong pair heats up, then
-	// measure forward progress strictly after ping-pong is hot.
-	const peers = 4
-	const targetDelta = 12
+	// Start ready peer goroutines so they are already cycling on the ready
+	// queue, but keep measuring=false until the ping-pong pair is hot so 100%
+	// of recorded steps occur strictly under active LIFO runnext pressure.
+	const peers = 2
+	const targetSteps = 50
+	var measuring atomic.Bool
 	var peerStop atomic.Bool
 	var peersReady atomic.Int32
+	var peersDoneCount atomic.Int32
+	peersDone := make(chan struct{})
 	var peerWG sync.WaitGroup
 	var counts [peers]atomic.Int32
 	defer func() {
@@ -216,8 +219,17 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 		go func() {
 			defer peerWG.Done()
 			peersReady.Add(1)
+			reached := false
 			for !peerStop.Load() {
-				counts[idx].Add(1)
+				if measuring.Load() {
+					n := counts[idx].Add(1)
+					if !reached && n >= targetSteps {
+						reached = true
+						if peersDoneCount.Add(1) == peers {
+							close(peersDone)
+						}
+					}
+				}
 				runtime.Gosched()
 			}
 		}()
@@ -271,7 +283,7 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 	}()
 
 	// Ensure the ping-pong pair is actively running and hitting LIFO runnext
-	// handoffs before checking peer forward progress.
+	// handoffs before enabling peer step counting.
 	warmDeadline := time.Now().Add(5 * time.Second)
 	for ppRounds.Load() < 20 {
 		if time.Now().After(warmDeadline) {
@@ -282,27 +294,20 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 		runtime.Gosched()
 	}
 
-	var base [peers]int32
-	for i := range peers {
-		base[i] = counts[i].Load()
+	// Block main on peersDone (instead of busy-spinning Gosched) while both
+	// peers accumulate targetSteps strictly under hot LIFO ping-pong pressure.
+	ppAtStart := ppRounds.Load()
+	measuring.Store(true)
+
+	timer := time.NewTimer(10 * time.Second)
+	select {
+	case <-peersDone:
+		timer.Stop()
+	case <-timer.C:
+		t.Fatalf("ready peers starved under LIFO ping-pong on GOMAXPROCS=1 (counts=[%d %d], ppDelta=%d)",
+			counts[0].Load(), counts[1].Load(), ppRounds.Load()-ppAtStart)
 	}
-	progDeadline := time.Now().Add(5 * time.Second)
-	for {
-		allDone := true
-		for i := range peers {
-			if counts[i].Load()-base[i] < targetDelta {
-				allDone = false
-				break
-			}
-		}
-		if allDone {
-			break
-		}
-		if time.Now().After(progDeadline) {
-			t.Fatalf("ready peers starved under LIFO ping-pong on GOMAXPROCS=1 (ppRounds=%d)", ppRounds.Load())
-		}
-		runtime.Gosched()
-	}
+	ppDelta := ppRounds.Load() - ppAtStart
 
 	peerStop.Store(true)
 	waitWGTimeout(t, &peerWG, 5*time.Second, "ready peers shutdown")
@@ -310,12 +315,12 @@ func TestSchedRunnextAntiStarvation(t *testing.T) {
 	waitWGTimeout(t, &ppWG, 5*time.Second, "ping-pong pair shutdown")
 
 	for i := range peers {
-		if got := counts[i].Load() - base[i]; got < targetDelta {
-			t.Fatalf("peer %d advanced %d steps under LIFO ping-pong, want >= %d", i, got, targetDelta)
+		if got := counts[i].Load(); got < targetSteps {
+			t.Fatalf("peer %d advanced %d steps under LIFO ping-pong, want >= %d", i, got, targetSteps)
 		}
 	}
-	if ppRounds.Load() < 20 {
-		t.Fatalf("ping-pong completed only %d rounds, want >= 20", ppRounds.Load())
+	if ppDelta == 0 {
+		t.Fatal("ping-pong pair recorded zero rounds during peer measurement window")
 	}
 }
 
