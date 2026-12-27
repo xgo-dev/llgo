@@ -174,24 +174,23 @@ timeouts:
 flakes:
 xfails:
   - directive: errorcheck
-    case: fixedbugs/issue4776.go
-    reason: llgo parser uses a different missing-package-clause diagnostic
-  - directive: errorcheck
     case: fixedbugs/issue4405.go
-    reason: llgo parser recovery emits additional malformed-statement diagnostics
-  - directive: errorcheck
-    case: fixedbugs/issue13266.go
-    reason: llgo parser uses a different malformed-package-clause diagnostic
+    reason: go/scanner returns token.ILLEGAL for control characters, causing go/parser recovery to emit line-11 ILLEGAL and cross-line EOF diagnostics on line 15
   - directive: errorcheck
     case: fixedbugs/issue20789.go
-    reason: llgo parser does not emit the expected malformed-name diagnostic
-  - directive: errorcheck
-    case: fixedbugs/bug050.go
-    reason: llgo parser emits an additional malformed-declaration diagnostic
+    reason: go/parser emits "expected '(', found u" instead of cmd/compile's "unexpected name u" plus 14 cascade recovery diagnostics on line 13 under -e
   - directive: errorcheck
     case: bombad.go
-    reason: llgo parser recovery emits additional byte-order-mark diagnostics
+    reason: go/scanner spells out "illegal byte order mark" instead of "BOM" and returns token.ILLEGAL on line 14, causing go/parser recovery to emit line-14 ILLEGAL and cross-line EOF diagnostics on line 18
 
+  - platform: js/wasm
+    directive: run
+    case: finprofiled.go
+    reason: freestanding wasm runtime excludes non-freestanding runtime.MemProfile APIs
+  - platform: wasip1/wasm
+    directive: run
+    case: finprofiled.go
+    reason: freestanding wasm runtime excludes non-freestanding runtime.MemProfile APIs
   - platform: js/wasm
     directive: run
     case: heapsampling.go
