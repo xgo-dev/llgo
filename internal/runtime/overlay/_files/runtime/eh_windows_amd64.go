@@ -104,6 +104,7 @@ type llgoUnwindException struct {
 	goexitCaught     uint32
 	atOutermost      uint32
 	coroPause        uint32
+	isFault          uint32     // 1 = raised by synchronous hardware fault (VEH)
 	winCtxBuf        [1248]byte // 16-byte-alignable storage for RtlRestoreContext
 	winFrameBuf      [1248]byte // 16-byte-alignable scratch for frame context snapshot
 }
@@ -369,7 +370,8 @@ func ehWinUnwind(ex *llgoUnwindException) {
 			if ip > 0 {
 				ip--
 			}
-			if lp := ehWinLookupLP(handlerData, regionStart, ip); lp != 0 {
+			if lp := ehWinLookupLP(handlerData, regionStart, ip, ex.isFault != 0); lp != 0 {
+				ex.isFault = 0
 				frameCtx.rip = uint64(lp)
 				frameCtx.rax = uint64(uintptr(unsafe.Pointer(ex)))
 				frameCtx.rdx = 0

@@ -89,7 +89,7 @@ func ehReadEncoded(p uintptr, enc byte) (uintptr, uintptr) {
 }
 
 //go:nosplit
-func ehWinLookupLP(lsda unsafe.Pointer, start, ip uintptr) uintptr {
+func ehWinLookupLP(lsda unsafe.Pointer, start, ip uintptr, isFault bool) uintptr {
 	if lsda == nil {
 		return 0
 	}
@@ -107,18 +107,26 @@ func ehWinLookupLP(lsda unsafe.Pointer, start, ip uintptr) uintptr {
 	csLen, p := ehReadULEB128(p)
 	csEnd := p + csLen
 
+	var faultFallbackLP, faultFallbackAction uintptr
+	matched := false
 	for p < csEnd {
-		var csStart, csSize, csLP uintptr
+		var csStart, csSize, csLP, action uintptr
 		csStart, p = ehReadEncoded(p, csEnc)
 		csSize, p = ehReadEncoded(p, csEnc)
 		csLP, p = ehReadEncoded(p, csEnc)
-		_, p = ehReadULEB128(p) // action
-		if ip >= start+csStart && ip < start+csStart+csSize {
+		action, p = ehReadULEB128(p)
+		if csLP != 0 && (faultFallbackLP == 0 || (faultFallbackAction == 0 && action != 0)) {
+			faultFallbackLP, faultFallbackAction = lpStart+csLP, action
+		}
+		if !matched && ip >= start+csStart && ip < start+csStart+csSize {
+			matched = true
 			if csLP != 0 {
 				return lpStart + csLP
 			}
-			return 0
 		}
+	}
+	if isFault && faultFallbackLP != 0 {
+		return faultFallbackLP
 	}
 	return 0
 }

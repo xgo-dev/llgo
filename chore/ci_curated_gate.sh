@@ -118,9 +118,14 @@ echo "==> [gate] Stage 1B: test/goroot compile/errorcheck smoke (6 cases)"
 )
 echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 
-# Curated test/std (12 pkgs) + test/go (8 pkgs) + test/escape (2 pkgs) via llgo test.
+# Curated test/std (18 pkgs) + test/go (10 pkgs) + test/escape (2 pkgs) via llgo test.
 if ! command -v clang >/dev/null 2>&1; then
   echo "==> [gate] clang not found in PATH; skipping native test/std + test/go + test/escape execution"
+elif [[ "$MODE" == "windows" ]]; then
+  # Draft PR verification probe: execute the full Windows deep-compat script
+  # (all 68 test/std + 11 test/go + 23 test/goroot + 6 _demo/go targets) on
+  # windows-2022 before restoring the fast curated gate for final merge.
+  bash "$REPO_ROOT/chore/ci_full_compat.sh" --llgo "$LLGO_ABS" --cache-dir "$CACHE_ABS" --mode windows
 else
   CURATED_PKGS=(
     ./std/bytes
@@ -135,10 +140,18 @@ else
     ./std/encoding/json
     ./std/regexp
     ./std/text/template
+    ./std/reflect
+    ./std/net
+    ./std/net/http
+    ./std/runtime
+    ./std/runtime/debug
+    ./std/os/exec
     ./go/linkname
     ./go/reflectmethod
     ./go/coro
     ./go/defersemantics
+    ./go/faultrecover
+    ./go/memprofile
     ./go/reflectabi
     ./go/runtimeabi
     ./go/runtimehooks
@@ -154,6 +167,20 @@ else
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
   )
   echo "==> [gate] curated test/std + test/go + test/escape passed ($(( $(date +%s) - T0 ))s)"
+
+  # Verify upstream GOROOT heapsampling.go runtime MemProfile backtraces.
+  T0="$(date +%s)"
+  echo "==> [gate] test/goroot run smoke: heapsampling.go"
+  (
+    cd "$REPO_ROOT/test"
+    go test -count=1 -run '^TestGoRootRunCases$' ./goroot -args \
+      -goroot "$GOROOT_NATIVE" \
+      -llgo "$LLGO_NATIVE" \
+      -dirs . \
+      -directive-mode coverage \
+      -case '^heapsampling\.go$'
+  )
+  echo "==> [gate] heapsampling.go passed ($(( $(date +%s) - T0 ))s)"
 
   # TestMulticoreParallelCPUScaling measures multi-core wall-clock scaling; keep it isolated from the gate's own concurrent package compiles.
   T0="$(date +%s)"
