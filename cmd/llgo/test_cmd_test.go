@@ -63,6 +63,11 @@ func TestCLITestHelpAndUsage(t *testing.T) {
 		"-blockprofile",
 		"-mutexprofile",
 		"-trace",
+		"-cover",
+		"-covermode",
+		"-coverpkg",
+		"-coverprofile",
+		"-pgo",
 		"-args",
 	} {
 		if !strings.Contains(helpText, want) {
@@ -207,13 +212,42 @@ func TestParseTestCLIArgs(t *testing.T) {
 		}
 	})
 
+	t.Run("cover_and_pgo_flags", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		cfg, patterns, _, err := parseTestCLIArgs([]string{
+			"-covermode=count",
+			"-coverpkg=./a,./b",
+			"-coverprofile=cov.out",
+			"-pgo=auto",
+			"./a",
+		}, wd, &errBuf)
+		if err != nil {
+			t.Fatalf("parseTestCLIArgs(cover/pgo): %v", err)
+		}
+		if !cfg.Cover || cfg.CoverMode != "count" || !slices.Equal(cfg.CoverPkg, []string{"./a", "./b"}) || cfg.Test.CoverProfile != "cov.out" {
+			t.Fatalf("unexpected cover config: cover=%v mode=%q pkg=%v profile=%q", cfg.Cover, cfg.CoverMode, cfg.CoverPkg, cfg.Test.CoverProfile)
+		}
+		if cfg.PGOProfile != "auto" || !slices.Equal(patterns, []string{"./a"}) {
+			t.Fatalf("unexpected pgo/patterns: pgo=%q patterns=%v", cfg.PGOProfile, patterns)
+		}
+
+		// -coverprofile alone implies -cover with default set mode (atomic with -race).
+		cfgRace, _, _, err := parseTestCLIArgs([]string{"-race", "-coverprofile=race.out", "."}, wd, &errBuf)
+		if err != nil {
+			t.Fatalf("parseTestCLIArgs(race+coverprofile): %v", err)
+		}
+		if !cfgRace.Cover || cfgRace.CoverMode != "atomic" || cfgRace.Test.CoverProfile != "race.out" {
+			t.Fatalf("unexpected race cover config: cover=%v mode=%q profile=%q", cfgRace.Cover, cfgRace.CoverMode, cfgRace.Test.CoverProfile)
+		}
+	})
+
 	t.Run("validation_errors", func(t *testing.T) {
 		badCases := [][]string{
 			{"-count=-1", "."},
 			{"-parallel=0", "."},
 			{"-timeout=notaduration", "."},
-			{"-cover", "."},
-			{"-pgo=cpu.prof", "."},
+			{"-covermode=invalid", "."},
+			{"-race", "-covermode=count", "."},
 			{"-unknown-test-flag", "."},
 		}
 		for _, tc := range badCases {

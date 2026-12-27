@@ -330,7 +330,9 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.curBlk = e.CurBlk
 		return nil
 	}
-	if se := fl.simdEmitter(v); se.TryLowerCall(v, sym) {
+	se := fl.simdEmitter(v)
+	se.BindTuple = func(tv goir.Value, vals []ssa.ValueID) { fl.tupleResults[tv.ID()] = vals }
+	if se.TryLowerCall(v, sym) {
 		fl.curBlk = se.CurBlk
 		return nil
 	}

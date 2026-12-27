@@ -74,7 +74,8 @@ func isArchSIMDMayPanic(sym string) bool {
 		if _, method, found := strings.Cut(rest, ")."); found {
 			switch method {
 			case "GetElem", "SetElem", "StoreArray", "StoreArrayMasked",
-				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped":
+				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped",
+				"ConcatPermute128Scalars":
 				return true
 			}
 		}
@@ -84,7 +85,8 @@ func isArchSIMDMayPanic(sym string) bool {
 		if _, method, found := strings.Cut(rest, "."); found {
 			switch method {
 			case "GetElem", "SetElem", "StoreArray", "StoreArrayMasked",
-				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped":
+				"ConcatShiftBytesRight", "ConcatShiftBytesRightGrouped",
+				"ConcatPermute128Scalars":
 				return true
 			}
 			return false

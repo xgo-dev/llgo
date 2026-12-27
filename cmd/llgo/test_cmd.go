@@ -38,6 +38,7 @@ type testCLIFlags struct {
 	blockProfile   string
 	mutexProfile   string
 	trace          string
+	coverProfile   string
 	compileOnly    bool
 	metrics        bool
 	printCmds      bool
@@ -64,7 +65,7 @@ func (f *testCLIFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.benchMem, "benchmem", false, "print memory allocation statistics for benchmarks")
 	fs.IntVar(&f.count, "count", 0, "run each test and benchmark n times")
 	fs.BoolVar(&f.short, "short", false, "tell long-running tests to shorten their run time")
-	fs.StringVar(&f.timeout, "timeout", "", "panic test binary after duration d (0 disables)")
+	fs.StringVar(&f.timeout, "timeout", "", "panic test binary after duration d (default 10m, 0 disables)")
 	fs.IntVar(&f.parallel, "parallel", 0, "allow parallel execution of test functions up to n")
 	fs.BoolVar(&f.failFast, "failfast", false, "do not start new tests after the first test failure")
 	fs.StringVar(&f.list, "list", "", "list tests, benchmarks, and examples matching regexp then exit")
@@ -77,6 +78,7 @@ func (f *testCLIFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.blockProfile, "blockprofile", "", "write a goroutine blocking profile to the specified file when all tests are complete")
 	fs.StringVar(&f.mutexProfile, "mutexprofile", "", "write a mutex contention profile to the specified file when all tests are complete")
 	fs.StringVar(&f.trace, "trace", "", "write an execution trace to the specified file before exiting (forwards -test.trace)")
+	fs.StringVar(&f.coverProfile, "coverprofile", "", "write a coverage profile to the file after all tests have passed")
 	fs.BoolVar(&f.compileOnly, "c", false, "compile the test binary to pkg.test but do not run it")
 }
 
@@ -113,6 +115,7 @@ var testPrefixAliases = map[string]bool{
 	"blockprofile":   true,
 	"mutexprofile":   true,
 	"trace":          true,
+	"coverprofile":   true,
 }
 
 func splitTestCLIArgs(fs *flag.FlagSet, args []string) (flagArgs, patterns, binArgs []string) {
@@ -219,6 +222,10 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 		}
 	}
 
+	if strings.TrimSpace(fl.coverProfile) != "" {
+		fl.build.cover = true
+	}
+
 	cfg, err := fl.build.toBuildConfigWithEnv(wd, false, fileEnv)
 	if err != nil {
 		return build.Config{}, nil, testCLIExtras{}, err
@@ -250,6 +257,7 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 		BlockProfile:      strings.TrimSpace(fl.blockProfile),
 		MutexProfile:      strings.TrimSpace(fl.mutexProfile),
 		Trace:             strings.TrimSpace(fl.trace),
+		CoverProfile:      strings.TrimSpace(fl.coverProfile),
 		Args:              binArgs,
 	}
 	extras := testCLIExtras{

@@ -335,6 +335,9 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if prepared.pgoUnbind != nil {
+		defer prepared.pgoUnbind()
+	}
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
 	}
@@ -355,7 +358,7 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	baseCodegenCfg := computeCodegenConfigDigest(prepared.spec, cfg, gcName, coroMode)
+	baseCodegenCfg := computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 
 	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
@@ -664,6 +667,9 @@ func (d *Driver) InspectPackages(
 	prepared, err := d.prepareFrontendAndIPA(ctx, cfg, patterns, diskCache, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
+	}
+	if prepared.pgoUnbind != nil {
+		defer prepared.pgoUnbind()
 	}
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
 		return nil, metrics, err

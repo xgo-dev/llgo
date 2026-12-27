@@ -162,7 +162,7 @@ func planARM64(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 				baseClone := cloneFuncFolded(cgu, fn, fn.Spec.Sym+baseSuf, "", map[string]bool{arm64PMULLQuerySym: false}, nil)
 				fastClone := cloneFuncFolded(cgu, fn, fn.Spec.Sym+fastSuf, "+aes", map[string]bool{arm64PMULLQuerySym: true}, rewriteARM64PMULLInline)
 				cgu.Funcs = append(cgu.Funcs, baseClone, fastClone)
-				disp := buildDispatcher(cgu, fn, baseClone.Spec.Sym, []dispatchChoice{
+				disp := buildDispatcher(cgu, spec, fn, baseClone.Spec.Sym, []dispatchChoice{
 					{querySyms: []string{arm64PMULLQuerySym}, targetSym: fastClone.Spec.Sym},
 				})
 				cgu.ReplaceFunc(idx, disp)
@@ -182,9 +182,9 @@ func planARM64(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 
 // rewriteARM64PMULLInline lowers calls to __llgo_simd_arm64_pmull64 directly
 // into llvm.aarch64.neon.pmull64 inside an authorized +aes body.
-func rewriteARM64PMULLInline(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool) {
+func rewriteARM64PMULLInline(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, _ bool) (rewriteResult, bool) {
 	if orig.Op != lir.OpCall || orig.AuxSym != arm64PMULLHelperSym || orig.NumArgs() != 2 {
-		return ssa.NoValue, false
+		return rewriteResult{}, false
 	}
 	x := valMap[orig.ArgID(0)]
 	y := valMap[orig.ArgID(1)]
@@ -198,7 +198,7 @@ func rewriteARM64PMULLInline(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *l
 	ly := dst.AddValue(b, lir.OpSIMD, i64T, int64(lir.SIMDExtract), "", y, c0)
 	prod := dst.AddValue(b, lir.OpLLVMIntrinsic, v16i8, 0, arm64PMULLIntrinsic, lx, ly)
 	res := dst.AddValue(b, lir.OpBitCast, vecT, 0, "", prod)
-	return res, true
+	return rewriteResult{valID: res}, true
 }
 
 func outlineARM64PMULL(cgu *lir.CGU, fn *lir.Func, fnIdx int) bool {
@@ -220,11 +220,11 @@ func outlineARM64PMULL(cgu *lir.CGU, fn *lir.Func, fnIdx int) bool {
 		return false
 	}
 	leaves := newOutlineCache(cgu)
-	rewritten := cloneFuncFolded(cgu, fn, fn.Spec.Sym, "", nil, func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool) {
+	rewritten := cloneFuncFolded(cgu, fn, fn.Spec.Sym, "", nil, func(c *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, _ bool) (rewriteResult, bool) {
 		if orig.Op != lir.OpLLVMIntrinsic || orig.AuxSym != arm64PMULLIntrinsic {
-			return ssa.NoValue, false
+			return rewriteResult{}, false
 		}
-		return leaves.outlineIntrinsic(dst, b, orig, valMap, "+aes"), true
+		return rewriteResult{valID: leaves.outlineIntrinsic(dst, b, orig, valMap, "+aes")}, true
 	})
 	rewritten.Spec.Linkage = fn.Spec.Linkage
 	rewritten.Spec.Vis = fn.Spec.Vis

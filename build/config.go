@@ -127,3 +127,49 @@ func ParseByteSize(raw string) (int64, error) {
 	}
 	return int64(n * mul), nil
 }
+
+// ParseCoverMode parses a non-empty Go coverage mode ("set", "count", "atomic").
+func ParseCoverMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "set":
+		return "set", nil
+	case "count":
+		return "count", nil
+	case "atomic":
+		return "atomic", nil
+	default:
+		return "", fmt.Errorf("build: invalid -covermode %q (expected set, count, or atomic)", raw)
+	}
+}
+
+// ResolveCoverMode resolves the effective coverage mode for a build/test config.
+// When raw is empty, it defaults to "atomic" if race is enabled and "set"
+// otherwise. Combining race with a non-atomic covermode returns an error.
+func ResolveCoverMode(raw string, race bool) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		if race {
+			return "atomic", nil
+		}
+		return "set", nil
+	}
+	mode, err := ParseCoverMode(s)
+	if err != nil {
+		return "", err
+	}
+	if race && mode != "atomic" {
+		return "", fmt.Errorf("build: -covermode must be \"atomic\", not %q, when -race is enabled", mode)
+	}
+	return mode, nil
+}
+
+// ParseCoverPkg splits a comma-separated -coverpkg flag into cleaned patterns.
+func ParseCoverPkg(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}

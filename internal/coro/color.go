@@ -82,6 +82,7 @@ func colorAndPackSlots(
 	hasPtr := make([]bool, len(allSpilled))
 	singlePtr := make([]bool, len(allSpilled))
 	sameInt := make([]bool, len(allSpilled))
+	overAligned := make([]bool, len(allSpilled))
 	for i, vid := range allSpilled {
 		isInline := vid == inlineVal && inlineType.Valid()
 		t := fn.Value(vid).Type()
@@ -89,6 +90,12 @@ func colorAndPackSlots(
 			t = inlineType
 		}
 		types[i] = t
+		if !isInline && t.Align() > CFrameMaxAlign {
+			overAligned[i] = true
+			hasPtr[i] = true
+			singlePtr[i] = true
+			continue
+		}
 		hp := typeHasFramePtrs(t, uintptrEscapes)
 		hasPtr[i] = hp
 		singlePtr[i] = !isInline && t.HasPointers() && isSingleWordGCPtr(t, wordSize)
@@ -97,6 +104,7 @@ func colorAndPackSlots(
 
 	// Partition spilled values into explicit equivalence classes for ssa.ColorCompatible:
 	//   - Class 0: all single-word GC pointers (shareable via unsafe.Pointer cast).
+	//   - Class 1: all over-aligned (> CFrameMaxAlign) values (heap-boxed into unsafe.Pointer).
 	//   - Non-pointer values:
 	//     * when allowAddrCast: share any non-pointer types with identical (Size, Align)
 	//       (via zero-cost int OpConvert when all are same-width ints, or bit-exact
@@ -109,7 +117,7 @@ func colorAndPackSlots(
 		align int64
 	}
 	classOf := make([]int32, len(allSpilled))
-	nextClass := int32(1)
+	nextClass := int32(2)
 	intWidthClass := make(map[int64]int32)
 	scalarSAClass := make(map[sizeAlignKey]int32)
 	var typeClasses []goir.Type
@@ -119,6 +127,10 @@ func colorAndPackSlots(
 		if allSpilled[i] == inlineVal && inlineType.Valid() {
 			classOf[i] = nextClass
 			nextClass++
+			continue
+		}
+		if overAligned[i] {
+			classOf[i] = 1
 			continue
 		}
 		if singlePtr[i] {
@@ -194,11 +206,16 @@ func colorAndPackSlots(
 			sl.typ = types[i]
 			sl.size = types[i].Size()
 			sl.align = max(types[i].Align(), 1)
+			if overAligned[i] {
+				sl.cast = slotCastHeapBox
+				sl.size = wordSize
+				sl.align = wordSize
+			}
 		} else {
 			if !sameInt[i] {
 				sl.allSameInt = false
 			}
-			if !sl.typ.Identical(types[i]) {
+			if sl.cast != slotCastHeapBox && !sl.typ.Identical(types[i]) {
 				if sl.singlePtr {
 					sl.cast = slotCastValueConvert
 				} else if sl.allSameInt && (sl.size == 1 || sl.size == 2 || sl.size == 4 || sl.size == 8) {
@@ -223,7 +240,11 @@ func colorAndPackSlots(
 	var scalarSlots []rawSlot
 	for i := range slots {
 		if slots[i].hasPtr {
-			slots[i].trailingNonPtr = trailingNonPtrBytes(slots[i].typ, slots[i].size, wordSize, uintptrEscapes, slots[i].singlePtr)
+			if slots[i].cast == slotCastHeapBox {
+				slots[i].trailingNonPtr = 0
+			} else {
+				slots[i].trailingNonPtr = trailingNonPtrBytes(slots[i].typ, slots[i].size, wordSize, uintptrEscapes, slots[i].singlePtr)
+			}
 			ptrSlots = append(ptrSlots, slots[i])
 		} else {
 			scalarSlots = append(scalarSlots, slots[i])
@@ -296,7 +317,7 @@ func colorAndPackSlots(
 				valToSlot[vid] = slotIdx
 			}
 			if rs.hasPtr {
-				if rs.cast == slotCastValueConvert && rs.singlePtr {
+				if rs.cast == slotCastHeapBox || (rs.cast == slotCastValueConvert && rs.singlePtr) {
 					w := offset / wordSize
 					ptrWordList = append(ptrWordList, w)
 					if w > maxPtrWord {

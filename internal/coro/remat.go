@@ -426,7 +426,7 @@ func verifyFrameLayout(fn goir.Func, plan *funcPlan) error {
 			if sl.Offset >= fl.PtrData {
 				return fmt.Errorf("coro verify %s: pointer slot %d off=%d >= PtrData=%d", fn.Sym(), i, sl.Offset, fl.PtrData)
 			}
-			if plan.slotCast[i] == slotCastValueConvert && isSingleWordGCPtr(sl.Type, ws) {
+			if (plan.slotCast[i] == slotCastValueConvert && isSingleWordGCPtr(sl.Type, ws)) || plan.slotCast[i] == slotCastHeapBox {
 				wantWords[sl.Offset/ws] = true
 			} else {
 				visitFramePtrWords(sl.Type, sl.Offset, ws, uintptrEscapes, func(w int64) {

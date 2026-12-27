@@ -573,10 +573,17 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 			flags |= FrameHeaderFlagHasDefer
 		}
 	}
-	retSize, _ := goir.MultiResultLayout(fn.Sig())
-	if retSize >= 0 && retSize <= CoroCursorMaxRetBytes {
+	sig := fn.Sig()
+	retSize, _ := goir.MultiResultLayout(sig)
+	retAlign := int64(1)
+	for i := range sig.NumResults() {
+		if a := sig.Result(i).Align(); a > retAlign {
+			retAlign = a
+		}
+	}
+	if retSize >= 0 && retSize <= CoroCursorMaxRetBytes && retAlign <= h.pkg.WordSize() {
 		flags |= FrameHeaderFlagCursorOK | (uint32(retSize) << FrameHeaderRetSizeShift)
-	} else if retSize > CoroCursorMaxRetBytes && retSize <= CoroMaxEncodedRetBytes {
+	} else if retSize > 0 && retSize <= CoroMaxEncodedRetBytes {
 		flags |= uint32(retSize) << FrameHeaderRetSizeShift
 	}
 	return flags

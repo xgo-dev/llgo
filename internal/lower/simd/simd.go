@@ -79,6 +79,13 @@ func (e *Emitter) TryLowerCall(v goir.Value, sym string) bool {
 		argVals:  argVals,
 		resTypes: resTypes,
 	}
+	if recv == "" && strings.HasPrefix(name, "Load") && strings.HasSuffix(name, "Part") {
+		if vals, ok := e.lowerLoadPart(cs); ok {
+			e.BindTuple(v, vals)
+			return true
+		}
+		return false
+	}
 	res, handled := e.lowerOp(cs)
 	if !handled {
 		return false

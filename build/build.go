@@ -89,6 +89,7 @@ type TestOptions struct {
 	BlockProfile      string                              // -blockprofile: forward -test.blockprofile=<file>
 	MutexProfile      string                              // -mutexprofile: forward -test.mutexprofile=<file>
 	Trace             string                              // -trace: forward -test.trace=<file> (Go runtime execution trace)
+	CoverProfile      string                              // -coverprofile: write merged coverage profile to file
 	Args              []string                            // -args: trailing arguments forwarded to the test binary
 	Stdout            io.Writer                           // Optional output writer for streaming logs and Go-style ok/FAIL/? lines
 	Stderr            io.Writer                           // Optional error writer for streaming stderr
@@ -130,11 +131,13 @@ type Config struct {
 	ASan             bool
 	MSan             bool
 	Cover            bool
-	PGOProfile       string // Go pprof CPU profile (-pgo=auto|off|<path>, inlining)
-	LLVMPGO          string // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
-	PthreadStackSize int64  // Custom worker thread / Wasm stack size in bytes (0 uses platform default)
-	ForceEspClang    bool   // Force using Espressif Clang toolchain (-force-esp-clang)
-	DebugTrace       string // Optional Chrome/Perfetto JSON build trace path
+	CoverMode        string   // Coverage counter mode: "" (default set, atomic with -race) | set | count | atomic
+	CoverPkg         []string // Package patterns to instrument for coverage (-coverpkg)
+	PGOProfile       string   // Go pprof CPU profile (-pgo=auto|off|<path>, inlining)
+	LLVMPGO          string   // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
+	PthreadStackSize int64    // Custom worker thread / Wasm stack size in bytes (0 uses platform default)
+	ForceEspClang    bool     // Force using Espressif Clang toolchain (-force-esp-clang)
+	DebugTrace       string   // Optional Chrome/Perfetto JSON build trace path
 	Jobs             int
 	Test             TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
 }

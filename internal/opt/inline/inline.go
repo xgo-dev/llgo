@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
@@ -42,6 +43,7 @@ type Options struct {
 	Target          *target.Spec
 	MaxCost         int32
 	HotMaxCost      int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
+	PGO             *pgo.Profile      // Optional parsed Go CPU pprof profile for hot-edge inlining
 	HotEdges        map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
 	ReadBody        BodyReader        // Resolves imported frozen callee bodies from L2 cache
 	ReadRuntimeBody BodyReader        // Resolves audited tiny hot runtime helper bodies from package runtime
@@ -328,6 +330,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if hotMaxCost <= 0 {
 		hotMaxCost = maxCost * 4
 	}
+	pgoProf := opts.PGO
+	if pgoProf == nil && len(opts.HotEdges) == 0 {
+		pgoProf = lookupBoundPGO(opts.Target)
+	}
 
 	typeIdx := goir.NewTypeMapper(pkg)
 
@@ -410,7 +416,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	order, localCallCount := bottomUpFuncOrder(pkg)
 
-	budgetForSite := func(callerSym, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
+	budgetForSite := func(callerSym string, callLine int64, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
 		budget := maxCost
 		if loopDepth > 0 {
 			bonus := int32(loopDepth) * loopDepthBonusStep
@@ -419,13 +425,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			budget += bonus
 		}
-		if len(opts.HotEdges) > 0 {
-			if weight := opts.HotEdges[callerSym+"->"+calleeSym]; weight > 0 {
-				if hotMaxCost > budget {
-					budget = hotMaxCost
-				}
-			}
-		}
+		budget = applyPGOBudget(pgoProf, opts.HotEdges, callerSym, callLine, calleeSym, maxCost, hotMaxCost, budget)
 		if isThinWrapperCall && !crossPkg && localCallCount[calleeSym] <= thinWrapperMaxCallSites {
 			wrapperBudget := min(maxCost*thinWrapperBudgetFactor, thinWrapperMaxBudget)
 			if wrapperBudget > budget {
@@ -448,7 +448,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			!(pkgSuppressLoopPreempt || caller.SuppressLoopPreempt() || caller.IsNoSplit()) {
 			return false
 		}
-		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {
+		callLine := int64(callVal.Loc().Line)
+		if cost < 0 || cost > budgetForSite(caller.Sym(), callLine, callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {
 			return false
 		}
 		sig := callee.Sig()

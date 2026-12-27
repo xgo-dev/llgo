@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -24,6 +25,7 @@ import (
 const (
 	testMainVirtualDirName = "__llgo_testmain__.test"
 	testMainFallbackPkg    = "_llgo_test_main"
+	defaultTestTimeout     = "10m0s"
 )
 
 type testTarget struct {
@@ -136,6 +138,28 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		return nil, errors.New("dag: pattern matched zero packages")
 	}
 
+	covState, err := prepareTestCoverState(cfg, spec, goTC, effectiveOverlay, effectiveTags)
+	if err != nil {
+		return nil, err
+	}
+	var coverTmpDir string
+	finalCoverProfile := resolveCoverProfileOutputPath(cfg.Test.CoverProfile, cfg.Test.OutputDir, cfg.Dir)
+	if covState.enabled && finalCoverProfile != "" && !cfg.Test.CompileOnly {
+		coverTmpDir, err = os.MkdirTemp("", "llgo-cover-*")
+		if err != nil {
+			return nil, fmt.Errorf("dag: create temp coverprofile dir: %w", err)
+		}
+		defer os.RemoveAll(coverTmpDir)
+	}
+	perPkgProfiles := make([]string, len(targets))
+	if coverTmpDir != "" {
+		for i, tgt := range targets {
+			if tgt.internalNode != nil || tgt.externalNode != nil {
+				perPkgProfiles[i] = filepath.Join(coverTmpDir, fmt.Sprintf("cov-%d.out", i))
+			}
+		}
+	}
+
 	testableCount := 0
 	for _, tgt := range targets {
 		if tgt.internalNode != nil || tgt.externalNode != nil {
@@ -145,11 +169,17 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	multiPkg := testableCount > 1
 	harness := newTestHarnessCache()
 	if workers, perPkgJobs := testPackageConcurrency(cfg, testableCount); workers > 1 {
-		return runTargetsParallel(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, targets, multiPkg, harness, workers, perPkgJobs)
+		results, runErr := runTargetsParallel(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, targets, multiPkg, harness, covState, perPkgProfiles, workers, perPkgJobs)
+		if finalCoverProfile != "" && !cfg.Test.CompileOnly && runErr == nil {
+			if merr := cover.MergeProfiles(covState.mode, perPkgProfiles, finalCoverProfile); merr != nil {
+				return results, merr
+			}
+		}
+		return results, runErr
 	}
 
 	results := make([]*build.TestResult, 0, len(targets))
-	for _, tgt := range targets {
+	for i, tgt := range targets {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
@@ -163,7 +193,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 			continue
 		}
 
-		res, err := runSinglePackageTest(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, tgt, multiPkg, harness)
+		res, err := runSinglePackageTest(ctx, host, cfg, spec, goTC, effectiveOverlay, testsGraph, tgt, multiPkg, harness, covState, perPkgProfiles[i])
 		if res != nil {
 			results = append(results, res)
 		}
@@ -172,6 +202,11 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		}
 		if cfg.Test.FailFast && res != nil && !res.Passed {
 			break
+		}
+	}
+	if finalCoverProfile != "" && !cfg.Test.CompileOnly {
+		if merr := cover.MergeProfiles(covState.mode, perPkgProfiles, finalCoverProfile); merr != nil {
+			return results, merr
 		}
 	}
 	return results, nil
@@ -188,23 +223,40 @@ func runSinglePackageTest(
 	tgt *testTarget,
 	multiPkg bool,
 	harness *testHarnessCache,
+	covState *testCoverState,
+	perPkgCoverProfile string,
 ) (*build.TestResult, error) {
 	dt, err := discoverPackageTests(tgt, effectiveOverlay)
 	if err != nil {
 		return nil, fmt.Errorf("dag: inspect tests for %s: %w", tgt.pkgPath, err)
 	}
-	testMainSrc, err := generateTestMainSource(dt)
-	if err != nil {
-		return nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
-	}
 
+	needCover := covState != nil && covState.enabled
+	needAtomic := needCover && covState.mode == cover.ModeAtomic
 	virtualDir := filepath.Join(tgt.dir, testMainVirtualDirName)
-	harnessGraph, err := harness.get(cfg, spec, goTC, effectiveOverlay, virtualDir, tgt.goVersion, dt.TestMain != nil)
+	harnessGraph, err := harness.get(cfg, spec, goTC, effectiveOverlay, virtualDir, tgt.goVersion, dt.TestMain != nil, needCover, needAtomic)
 	if err != nil {
 		return nil, fmt.Errorf("dag: load test harness for %s: %w", tgt.pkgPath, err)
 	}
-	testGraph, err := assembleTestGraph(tgt, testsGraph, harnessGraph, dt, virtualDir, testMainSrc)
+	testGraph, err := assembleTestGraph(tgt, testsGraph, harnessGraph, dt, virtualDir, nil)
 	if err != nil {
+		return nil, fmt.Errorf("dag: assemble test graph for %s: %w", tgt.pkgPath, err)
+	}
+
+	var covInfo *testMainCoverInfo
+	if needCover {
+		covInfo, err = instrumentTestGraph(testGraph, tgt, testsGraph, dt, effectiveOverlay, covState)
+		if err != nil {
+			return nil, fmt.Errorf("dag: instrument coverage for %s: %w", tgt.pkgPath, err)
+		}
+	}
+	testMainSrc, err := generateTestMainSourceWithCover(dt, covInfo)
+	if err != nil {
+		return nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
+	}
+	testMainPath := filepath.Join(virtualDir, "_testmain.go")
+	testGraph.Roots[0].SourceOverlay[testMainPath] = slices.Clone(testMainSrc)
+	if err := checkTestGraphAcyclic(testGraph); err != nil {
 		return nil, fmt.Errorf("dag: assemble test graph for %s: %w", tgt.pkgPath, err)
 	}
 
@@ -220,6 +272,10 @@ func runSinglePackageTest(
 	buildCfg.Mode = build.ModeExe
 	buildCfg.OutputPath = outPath
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
+	if needCover {
+		buildCfg.Cover = true
+		buildCfg.CoverMode = string(covState.mode)
+	}
 	buildRes, buildErr := host.BuildWithGraph(ctx, buildCfg, testGraph)
 	if buildErr != nil {
 		emitBuildFailedOutput(cfg.Test.Stdout, tgt.pkgPath, buildErr, cfg.Test.JSON)
@@ -250,7 +306,9 @@ func runSinglePackageTest(
 		}, nil
 	}
 
-	binArgs := buildTestBinaryArgsForDir(cfg.Test, cfg.Dir)
+	execTestOpts := cfg.Test
+	execTestOpts.CoverProfile = perPkgCoverProfile
+	binArgs := buildTestBinaryArgsForDir(execTestOpts, cfg.Dir)
 	outBytes, dur, passed, execErr := runTestBinaryWithOutput(ctx, cfg, tgt, buildRes.OutputPath, binArgs)
 	res := &build.TestResult{
 		PkgPath:     tgt.pkgPath,
@@ -367,11 +425,31 @@ func loadTestHarnessGraph(
 	virtualDir string,
 	needReflect bool,
 ) (*packages.Graph, error) {
+	return loadTestHarnessGraphWithCover(cfg, spec, goTC, effectiveOverlay, virtualDir, needReflect, false, false)
+}
+
+func loadTestHarnessGraphWithCover(
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveOverlay map[string][]byte,
+	virtualDir string,
+	needReflect bool,
+	needCover bool,
+	needAtomic bool,
+) (*packages.Graph, error) {
 	var stub strings.Builder
 	stub.WriteString("package main\n\nimport (\n")
+	if needCover {
+		stub.WriteString("\t_ \"fmt\"\n")
+		stub.WriteString("\t_ \"io\"\n")
+	}
 	stub.WriteString("\t_ \"os\"\n")
 	if needReflect {
 		stub.WriteString("\t_ \"reflect\"\n")
+	}
+	if needAtomic {
+		stub.WriteString("\t_ \"sync/atomic\"\n")
 	}
 	stub.WriteString("\t_ \"testing\"\n")
 	stub.WriteString("\t_ \"testing/internal/testdeps\"\n")

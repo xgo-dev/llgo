@@ -27,6 +27,7 @@ const (
 	slotCastNone         slotCastMode = iota
 	slotCastValueConvert              // zero-cost value OpConvert (single-word GC ptr -> unsafe.Pointer, or same-width ints -> uintN)
 	slotCastAddrPtr                   // bit-exact slot pointer cast (*slotT -> unsafe.Pointer -> *valT) for mixed non-ptr scalars
+	slotCastHeapBox                   // heap-boxed pointer slot (unsafe.Pointer) for >CFrameMaxAlign (32B/64B SIMD) values
 )
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
@@ -312,7 +313,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				promotedList = slices.DeleteFunc(promotedList, func(id ssa.ValueID) bool { return id == allocID })
 			}
 			if stTID := stSrc.Arg(0).AuxType(); stTID != 0 {
-				if stT := pkg.Type(stTID); stT.Valid() && stT.Size() > 0 && !isLargeAggregateSlot(stT) {
+				if stT := pkg.Type(stTID); stT.Valid() && stT.Size() > 0 && stT.Align() <= CFrameMaxAlign && !isLargeAggregateSlot(stT) {
 					deferStateTID = stTID
 					deferStateInline = true
 				}

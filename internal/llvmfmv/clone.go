@@ -7,7 +7,13 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-type instRewriter func(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID) (ssa.ValueID, bool)
+type rewriteResult struct {
+	valID     ssa.ValueID
+	invCallID ssa.ValueID
+	retSlot   ssa.ValueID
+}
+
+type instRewriter func(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *lir.Value, valMap []ssa.ValueID, isInvoke bool) (rewriteResult, bool)
 
 // cloneFuncFolded clones src into a fresh detached *lir.Func bound to cgu,
 // folding CPU feature query calls in foldMap to constant booleans, pruning
@@ -108,6 +114,11 @@ func cloneFuncFolded(
 	for _, oldB := range emitOrder {
 		sb := src.Block(oldB)
 		newB := blkMap[oldB]
+		var (
+			invokeOrigVal *lir.Value
+			invokeCallID  ssa.ValueID
+			invokeRetSlot ssa.ValueID
+		)
 		for vi := range sb.NumValues() {
 			sv := src.Value(sb.ValueID(vi))
 			if sv.Op == lir.OpPhi {
@@ -127,11 +138,20 @@ func cloneFuncFolded(
 					continue
 				}
 			}
+			isInvoke := sb.Kind() == lir.BlockInvoke && sb.NumControls() > 0 && sb.Control(0) == sv.ID
 			if rewrite != nil {
-				if nid, ok := rewrite(cgu, dst, newB, sv, valMap); ok {
-					dst.Value(nid).SetLoc(sv.Loc)
-					dst.Value(nid).InlSite = sv.InlSite
-					valMap[sv.ID] = nid
+				if rr, ok := rewrite(cgu, dst, newB, sv, valMap, isInvoke); ok {
+					if rr.retSlot != ssa.NoValue && isInvoke {
+						dst.Value(rr.invCallID).SetLoc(sv.Loc)
+						dst.Value(rr.invCallID).InlSite = sv.InlSite
+						invokeOrigVal = sv
+						invokeCallID = rr.invCallID
+						invokeRetSlot = rr.retSlot
+						continue
+					}
+					dst.Value(rr.valID).SetLoc(sv.Loc)
+					dst.Value(rr.valID).InlSite = sv.InlSite
+					valMap[sv.ID] = rr.valID
 					continue
 				}
 			}
@@ -153,6 +173,23 @@ func cloneFuncFolded(
 		}
 
 		// Emit terminator (folding constant BlockIf to BlockPlain).
+		if sb.Kind() == lir.BlockInvoke && invokeRetSlot != ssa.NoValue {
+			oldNorm, oldUnw := sb.Succ(0), sb.Succ(1)
+			bReload := dst.AddBlock()
+			loaded := dst.AddValue(bReload, lir.OpLoad, invokeOrigVal.TypeID, 8, "", invokeRetSlot)
+			dst.Value(loaded).SetLoc(invokeOrigVal.Loc)
+			dst.Value(loaded).InlSite = invokeOrigVal.InlSite
+			valMap[invokeOrigVal.ID] = loaded
+			dst.SetBlock(newB, lir.BlockInvoke, []ssa.ValueID{invokeCallID}, []ssa.BlockID{bReload, blkMap[oldUnw]})
+			dst.Block(newB).SetTermLoc(sb.TermLoc())
+			dst.Block(newB).SetTermInlSite(sb.TermInlSite())
+			dst.SetBlock(bReload, lir.BlockPlain, nil, []ssa.BlockID{blkMap[oldNorm]})
+			dst.Block(bReload).SetTermLoc(sb.TermLoc())
+			dst.Block(bReload).SetTermInlSite(sb.TermInlSite())
+			recordSurvivingEdge(src, oldB, oldNorm, survivingPreds)
+			recordSurvivingEdge(src, oldB, oldUnw, survivingPreds)
+			continue
+		}
 		newCtrls := make([]ssa.ValueID, sb.NumControls())
 		for ci := range sb.NumControls() {
 			newCtrls[ci] = valMap[sb.Control(ci)]

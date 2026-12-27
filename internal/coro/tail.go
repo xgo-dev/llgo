@@ -531,7 +531,7 @@ func canFullMergeSuspendSpills(plan *funcPlan) bool {
 	phiWords := int64(0)
 	deadEdgeWords := int64(0)
 	for i, sl := range fl.Slots {
-		if isLargeAggregateSlot(sl.Type) || plan.slotCast[i] == slotCastAddrPtr {
+		if isLargeAggregateSlot(sl.Type) || plan.slotCast[i] == slotCastAddrPtr || plan.slotCast[i] == slotCastHeapBox {
 			return false
 		}
 		if plan.deferStateVal != ssa.NoValue && plan.valToSlot[plan.deferStateVal] == i {

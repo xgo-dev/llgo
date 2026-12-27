@@ -176,9 +176,19 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 		} else {
 			parts = append(parts, "sret(i8)")
 		}
+		if p.LogicalType != 0 {
+			if a := e.cgu.Type(p.LogicalType).Align(); a > 8 {
+				parts = append(parts, fmt.Sprintf("align %d", a))
+			}
+		}
 	}
 	if p.IsByVal() {
 		parts = append(parts, fmt.Sprintf("byval([%d x i8])", p.ByValSize))
+		if p.LogicalType != 0 {
+			if a := e.cgu.Type(p.LogicalType).Align(); a > 8 {
+				parts = append(parts, fmt.Sprintf("align %d", a))
+			}
+		}
 	}
 	if p.IsNoCapture() {
 		if e.legacyNoCapture {

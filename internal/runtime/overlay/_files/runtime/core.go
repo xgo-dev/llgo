@@ -114,7 +114,10 @@ var (
 )
 
 // zeroVal is the shared zero buffer pulled by internal/runtime/maps and reflect.
-var zeroVal [abi.ZeroValSize]byte
+// Using gcZeroSentinel elements preserves abi.ZeroValSize bytes while guaranteeing
+// 64-byte static alignment so missing-key map lookups can load 16B/32B/64B SIMD
+// values safely via aligned instructions.
+var zeroVal [abi.ZeroValSize / 64]gcZeroSentinel
 
 var staticuint64s [256]uint64
 

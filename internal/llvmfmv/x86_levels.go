@@ -47,14 +47,14 @@ var x86Predicates = []x86Predicate{
 	{method: "SHA", sym: "(simd/archsimd.X86Features).SHA", bit: featSHA, regBits: 128, features: "+sha"},
 	{method: "AVXVNNI", sym: "(simd/archsimd.X86Features).AVXVNNI", bit: featAVXVNNI, implies: featAVX | featAVX2, regBits: 256, features: "+avx,+avx2,+avxvnni"},
 	{method: "AVX512", sym: "(simd/archsimd.X86Features).AVX512", bit: featAVX512, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures},
-	{method: "AVX512VAES", sym: "(simd/archsimd.X86Features).AVX512VAES", bit: featAVX512VAES, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+vaes"},
-	{method: "AVX512GFNI", sym: "(simd/archsimd.X86Features).AVX512GFNI", bit: featAVX512GFNI, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+gfni"},
-	{method: "AVX512BITALG", sym: "(simd/archsimd.X86Features).AVX512BITALG", bit: featAVX512BITALG, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+avx512bitalg"},
-	{method: "AVX512VBMI", sym: "(simd/archsimd.X86Features).AVX512VBMI", bit: featAVX512VBMI, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+avx512vbmi"},
-	{method: "AVX512VBMI2", sym: "(simd/archsimd.X86Features).AVX512VBMI2", bit: featAVX512VBMI2, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+avx512vbmi2"},
-	{method: "AVX512VNNI", sym: "(simd/archsimd.X86Features).AVX512VNNI", bit: featAVX512VNNI, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+avx512vnni"},
+	{method: "AVX512VAES", sym: "(simd/archsimd.X86Features).AVX512VAES", bit: featAVX512VAES, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+vaes"},
+	{method: "AVX512GFNI", sym: "(simd/archsimd.X86Features).AVX512GFNI", bit: featAVX512GFNI, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+gfni"},
+	{method: "AVX512BITALG", sym: "(simd/archsimd.X86Features).AVX512BITALG", bit: featAVX512BITALG, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+avx512bitalg"},
+	{method: "AVX512VBMI", sym: "(simd/archsimd.X86Features).AVX512VBMI", bit: featAVX512VBMI, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+avx512vbmi"},
+	{method: "AVX512VBMI2", sym: "(simd/archsimd.X86Features).AVX512VBMI2", bit: featAVX512VBMI2, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+avx512vbmi2"},
+	{method: "AVX512VNNI", sym: "(simd/archsimd.X86Features).AVX512VNNI", bit: featAVX512VNNI, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+avx512vnni"},
 	{method: "AVX512VPCLMULQDQ", sym: "(simd/archsimd.X86Features).AVX512VPCLMULQDQ", bit: featAVX512VPCLMULQDQ, implies: featAVX, regBits: 512, features: "+avx,+avx512f,+pclmul,+vpclmulqdq"},
-	{method: "AVX512VPOPCNTDQ", sym: "(simd/archsimd.X86Features).AVX512VPOPCNTDQ", bit: featAVX512VPOPCNTDQ, implies: featAVX | featAVX2 | featAVX512, regBits: 512, features: avx512CoreFeatures + ",+avx512vpopcntdq"},
+	{method: "AVX512VPOPCNTDQ", sym: "(simd/archsimd.X86Features).AVX512VPOPCNTDQ", bit: featAVX512VPOPCNTDQ, implies: featAVX | featAVX2, regBits: 512, features: avx512CoreFeatures + ",+avx512vpopcntdq"},
 }
 
 var x86QuerySymToBit = func() map[string]uint64 {
@@ -360,7 +360,7 @@ func x86OpRequirement(v *lir.Value) uint64 {
 			if isFloat {
 				req |= featAVX
 			} else {
-				req |= featAVX2
+				req |= featAVX | featAVX2
 			}
 		}
 	}
