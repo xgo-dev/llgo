@@ -206,23 +206,33 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		return w
 	}
 	var units []plannedUnit
+	companionSuffixes := [3]string{"$resume", "$deferUnwind", "$resumeUnwind"}
 	for _, fi := range defFuncIdxs {
 		ff := fc.FuncAt(fi)
 		sym := ff.Sym()
-		if strings.HasSuffix(sym, "$resume") {
-			base := strings.TrimSuffix(sym, "$resume")
-			if _, hasParent := defFuncIdxBySym[base]; hasParent {
-				continue
+		isCompanion := false
+		for _, sfx := range companionSuffixes {
+			if strings.HasSuffix(sym, sfx) {
+				base := strings.TrimSuffix(sym, sfx)
+				if _, hasParent := defFuncIdxBySym[base]; hasParent {
+					isCompanion = true
+					break
+				}
 			}
+		}
+		if isCompanion {
+			continue
 		}
 		u := plannedUnit{
 			baseSym:  sym,
 			funcIdxs: []int{fi},
 			weight:   cachedFuncWeight(fi),
 		}
-		if resIdx, hasRes := defFuncIdxBySym[sym+"$resume"]; hasRes {
-			u.funcIdxs = append(u.funcIdxs, resIdx)
-			u.weight += cachedFuncWeight(resIdx)
+		for _, sfx := range companionSuffixes {
+			if cIdx, hasC := defFuncIdxBySym[sym+sfx]; hasC {
+				u.funcIdxs = append(u.funcIdxs, cIdx)
+				u.weight += cachedFuncWeight(cIdx)
+			}
 		}
 		units = append(units, u)
 	}
