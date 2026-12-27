@@ -83,22 +83,29 @@ func selectSharedTLSBlock(
 			sp.regions[i].useSharedTLS = true
 		}
 		return 0
-	case len(existingTLSBlocks) > 0 && needShadow && len(sp.regions) == 1 && sp.regions[0].preheaderSrc == ssa.NoBlock:
-		tlsBlocks := make([]ssa.BlockID, 0, len(existingTLSBlocks)+1)
-		tlsBlocks = append(tlsBlocks, sp.regions[0].pushBlock)
-		tlsBlocks = append(tlsBlocks, existingTLSBlocks...)
-		sp.regions[0].useSharedTLS = true
-		return domLCA(dt, tlsBlocks)
 	case len(existingTLSBlocks) > 0:
 		tlsBlock := domLCA(dt, existingTLSBlocks)
-		for i := range sp.regions {
-			r := &sp.regions[i]
-			domTarget := r.pushBlock
-			if r.preheaderSrc != ssa.NoBlock {
-				domTarget = r.preheaderSrc
+		if needShadow {
+			// Only hoist tlsBlock up to a shadow region's pushBlock when that
+			// region already unconditionally loads TLS and dominates tlsBlock;
+			// never take domLCA(pushBlock, existingTLSBlocks) across disjoint
+			// cold branches, which would hoist runtime.tlsPtr() onto a hot spine.
+			for i := range sp.regions {
+				r := &sp.regions[i]
+				if r.preheaderSrc == ssa.NoBlock && dt.Dominates(r.pushBlock, tlsBlock) {
+					tlsBlock = r.pushBlock
+					break
+				}
 			}
-			if dt.Dominates(tlsBlock, domTarget) {
-				r.useSharedTLS = true
+			for i := range sp.regions {
+				r := &sp.regions[i]
+				domTarget := r.pushBlock
+				if r.preheaderSrc != ssa.NoBlock {
+					domTarget = r.preheaderSrc
+				}
+				if dt.Dominates(tlsBlock, domTarget) {
+					r.useSharedTLS = true
+				}
 			}
 		}
 		return tlsBlock
