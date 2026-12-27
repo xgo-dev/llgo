@@ -61,17 +61,12 @@ var (
 )
 
 // gcMProfLog2Tab stores round(log2(1 + i/64) * 65536) for i in [0, 63]
-// (with endpoint i=64 equal to 65536). Linear interpolation between adjacent
-// entries yields smooth Q24 exponential sampling with zero FP / libm usage.
+// (endpoint i=64 is 65536). Linear interpolation yields Q24 Exp sampling without FP/libm.
 var gcMProfLog2Tab = [64]uint16{
-	0, 1466, 2909, 4331, 5732, 7112, 8473, 9814,
-	11136, 12440, 13727, 14996, 16248, 17484, 18704, 19909,
-	21098, 22272, 23433, 24579, 25711, 26830, 27936, 29029,
-	30109, 31178, 32234, 33279, 34312, 35334, 36346, 37346,
-	38336, 39316, 40286, 41246, 42196, 43137, 44068, 44990,
-	45904, 46809, 47705, 48593, 49472, 50344, 51207, 52063,
-	52911, 53751, 54584, 55410, 56229, 57040, 57845, 58643,
-	59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794,
+	0, 1466, 2909, 4331, 5732, 7112, 8473, 9814, 11136, 12440, 13727, 14996, 16248, 17484, 18704, 19909,
+	21098, 22272, 23433, 24579, 25711, 26830, 27936, 29029, 30109, 31178, 32234, 33279, 34312, 35334, 36346, 37346,
+	38336, 39316, 40286, 41246, 42196, 43137, 44068, 44990, 45904, 46809, 47705, 48593, 49472, 50344, 51207, 52063,
+	52911, 53751, 54584, 55410, 56229, 57040, 57845, 58643, 59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794,
 }
 
 // rtFrameAddress returns the enclosing function's hardware frame pointer once
@@ -442,24 +437,24 @@ func gcMProfStackEqual(b *gcMProfBucket, stk *uintptr, n int) bool {
 }
 
 //go:nosplit
-func gcMProfGrowBufLocked(cur unsafe.Pointer, length, curCap, curOSB, entrySz uintptr) (newPtr, oldBuf unsafe.Pointer, newCap, newOSB, oldBytes uintptr) {
-	if length < curCap {
+func gcMProfGrowBufLocked(cur unsafe.Pointer, length, curCap, curOSB, entrySz uintptr) (newBuf, oldBuf unsafe.Pointer, newCap, newBytes, oldBytes uintptr) {
+	if length < curCap || curCap > ((^uintptr(0))>>10) {
 		return cur, nil, curCap, curOSB, 0
 	}
-	newBytes, ok := gcAlignPage(curCap * 2 * entrySz)
+	newCap = curCap << 1
+	newBytes, ok := gcAlignPage(newCap * entrySz)
 	if !ok {
 		return cur, nil, curCap, curOSB, 0
 	}
-	newBuf := osAllocPages(newBytes)
+	newBuf = osAllocPages(newBytes)
 	if newBuf == nil {
 		return cur, nil, curCap, curOSB, 0
 	}
 	memmove(newBuf, cur, length*entrySz)
 	if curOSB > 0 {
-		oldBuf = cur
-		oldBytes = curOSB
+		oldBuf, oldBytes = cur, curOSB
 	}
-	return newBuf, oldBuf, newBytes / entrySz, newBytes, oldBytes
+	return newBuf, oldBuf, newCap, newBytes, oldBytes
 }
 
 //go:nosplit
