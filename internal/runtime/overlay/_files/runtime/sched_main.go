@@ -382,8 +382,19 @@ func rtWakeMainLockedParkG() {
 	}
 	if gp := (*g)(rtAtomicLoadPtr(&rtMainLockedParkG)); gp != nil {
 		rtAtomicXadd32(&gp.mParkFutex, 1)
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
 		osFutexWake(&gp.mParkFutex, 1)
 	}
+}
+
+//go:nosplit
+func rtNetpollBreak() {
+	if rtSchedStatsOn {
+		rtSchedStatIncNetpollBreak()
+	}
+	netpollBreak()
 }
 
 //go:nosplit
@@ -543,6 +554,9 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	rtAtomicStore32(&gp.isMainCoro, 0)
 	t.curG = unsafe.Pointer(gp)
 	rtAtomicStoreSeq32(&rtMainExited, 1)
+	if rtSchedStatsOn {
+		rtSchedStatIncFutexWake()
+	}
 	osFutexWake(&rtMainExited, 0x7fffffff)
 	rtEnsurePForGo(mp)
 }
@@ -566,6 +580,7 @@ func rtWakeAllWorkers() {
 	if rtMultiM == 0 {
 		return
 	}
+	woke := false
 	for {
 		st := rtAtomicLoad64(&rtWorkerPark)
 		w := st >> 32
@@ -573,11 +588,17 @@ func rtWakeAllWorkers() {
 			break
 		}
 		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|w) {
+			woke = true
 			break
 		}
 	}
 	rtAtomicXadd32(&rtWorkerWakeSeq, 1)
-	osFutexWake(&rtWorkerWakeSeq, 0x7fffffff)
+	if woke {
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
+		osFutexWake(&rtWorkerWakeSeq, 0x7fffffff)
+	}
 }
 
 // rtNetpollReleaseOwner clears rtNetpollOwner with Dekker ordering and hands
@@ -614,7 +635,7 @@ func rtWakeExtPoller() {
 		rtSysmonWake()
 	}
 	if rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-		netpollBreak()
+		rtNetpollBreak()
 		return
 	}
 	for {
@@ -629,6 +650,9 @@ func rtWakeExtPoller() {
 		}
 		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
 			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
 			osFutexWake(&rtWorkerWakeSeq, 1)
 			return
 		}

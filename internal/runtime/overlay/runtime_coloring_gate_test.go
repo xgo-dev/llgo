@@ -177,7 +177,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.coroAllocFrame", "runtime.coroFreeFrame",
 		"runtime.coroPoolAlloc", "runtime.coroPoolFree",
 		"runtime.runqPut", "runtime.pRunqPut", "runtime.pRunqGet", "runtime.pRunqSteal",
-		"runtime.pRunqPutSlow", "runtime.goready", "runtime.rtWakeP", "runtime.rtWakeMainM",
+		"runtime.pRunqPutSlow", "runtime.goready", "runtime.goreadyNoWake", "runtime.goreadyPair",
+		"runtime.rtWakeP", "runtime.rtWakePN", "runtime.rtWakeMainM",
 		"runtime.rtWakeDirectParkedG", "runtime.rtCommitParkedG", "runtime.netpollInit", "runtime.netpollOpen",
 		"runtime.netpollClose", "runtime.rtTimerNotifySched",
 	}
@@ -204,7 +205,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.gcStopTheWorld", "runtime.gcStartTheWorld", "runtime.gcSTWPark",
 		"runtime.gcScanOneM", "runtime.gcScanOneG", "runtime.gcScanAllRoots",
 		"runtime.gcCollect", "runtime.gcCollectImpl",
-		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume",
+		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume", "runtime.rtRunCoroChain",
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepOnce",
 		"runtime.rtStepSingleM", "runtime.rtStepSingleMSlow", "runtime.rtStepOrDeferMain",
 		"runtime.rtWorkerLoop", "runtime.rtExitIdleM", "runtime.rtMainWaitFlag",
@@ -213,7 +214,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.preemptPoll",
 		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
 		"runtime.exitsyscallSlow", "runtime.rtSysmonRetakeOne", "runtime.rtSysmonLoop",
-		"runtime.rtReacquirePFromSyscall", "runtime.rtEnsurePForGo",
+		"runtime.rtReacquirePFromSyscall", "runtime.rtAcquirePForForeignPin", "runtime.rtEnsurePForGo",
 		"runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
 	}
 	for _, sym := range color2 {
@@ -328,7 +329,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"(*rtMutex).lock", "(*rtMutex).lockSlow", "(*rtMutex).unlock",
 		"coroAllocFrame", "coroFreeFrame", "coroPoolAlloc", "coroPoolFree",
 		"runqPut", "pRunqPut", "pRunqGet", "pRunqSteal", "pRunqPutSlow",
-		"goready", "rtWakeP", "rtWakeMainM", "rtWakeDirectParkedG", "rtCommitParkedG",
+		"goready", "goreadyNoWake", "goreadyPair", "rtWakeP", "rtWakePN", "rtWakeMainM", "rtWakeDirectParkedG", "rtCommitParkedG",
 		"netpollInit", "netpollOpen", "netpollClose", "rtTimerNotifySched",
 	}
 	for _, name := range color1Names {
@@ -365,7 +366,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 
 	// Explicit allowlists of runtime functions permitted to mutate curG or cState.
 	allowedCurGWriters := map[string]bool{
-		"rtStepG": true, "coroswitch": true, "rtInitMainThread": true,
+		"rtStepG": true, "rtRunCoroChain": true, "coroswitch": true, "rtInitMainThread": true,
 		"rtCurrentG": true, "rtWorkerEntry": true, "rtSysmonEntry": true,
 		"rtRunMain": true, "rtAttachForeignM": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
@@ -378,7 +379,8 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"entersyscall": true, "entersyscallblock": true,
 		"exitsyscall": true, "exitsyscallSlow": true,
 		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,
-		"rtEnsurePForGo": true, "rtTryYieldPForWaiter": true,
+		"rtAcquirePForForeignPin": true,
+		"rtEnsurePForGo":          true, "rtTryYieldPForWaiter": true,
 		"rtLockedMParkWaitFlag": true,
 		"rtLockedMParkPoll":     true, "rtLockedMYield": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,

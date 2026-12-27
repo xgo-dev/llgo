@@ -39,6 +39,7 @@ type Config struct {
 	BuildTags   []string
 	ModMode     string            // "" | "readonly" | "vendor" | "mod"
 	ModFile     string            // Optional -modfile override
+	ModCacheRW  bool              // Optional -modcacherw flag
 	Overlay     map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers; nil bytes deletes path)
 	Tests       bool              // Include internal & external _test packages
 	Mode        LoadMode          // Used by Load(); ignored by LoadGraph()

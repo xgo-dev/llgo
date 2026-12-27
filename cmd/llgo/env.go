@@ -10,10 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
@@ -22,6 +19,7 @@ import (
 )
 
 type envFlags struct {
+	dir     string
 	jsonOut bool
 	target  string
 	changed bool
@@ -30,6 +28,7 @@ type envFlags struct {
 }
 
 func bindEnvFlags(fs *flag.FlagSet, f *envFlags) {
+	fs.StringVar(&f.dir, "C", "", "change to dir before running the command (must be first flag)")
 	fs.BoolVar(&f.jsonOut, "json", false, "print the environment in JSON format")
 	fs.StringVar(&f.target, "target", "", "resolve target-specific environment defaults for a named preset or JSON path")
 	fs.BoolVar(&f.changed, "changed", false, "print only settings whose effective value differs from the default")
@@ -47,6 +46,7 @@ const (
 
 var llgoEnvKeyAccess = map[string]envKeyAccess{
 	"GOARCH":         envKeyWritable,
+	"GOFLAGS":        envKeyWritable,
 	"GOOS":           envKeyWritable,
 	"GOROOT":         envKeyWritable,
 	"LLGOENV":        envKeyReadOnly,
@@ -69,235 +69,7 @@ type envVarEntry struct {
 	changed bool
 }
 
-func defaultLLGOEnvPath() string {
-	cfgDir, err := os.UserConfigDir()
-	if err != nil || strings.TrimSpace(cfgDir) == "" {
-		return ""
-	}
-	return filepath.Join(cfgDir, "llgo", "env")
-}
-
-func resolveLLGOEnvPath() (path string, disabled bool) {
-	if raw := strings.TrimSpace(os.Getenv("LLGOENV")); raw != "" {
-		if strings.EqualFold(raw, "off") {
-			return "off", true
-		}
-		return raw, false
-	}
-	return defaultLLGOEnvPath(), false
-}
-
-func readEnvFile(path string) (map[string]string, error) {
-	out := make(map[string]string)
-	if path == "" {
-		return out, nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return out, nil
-		}
-		return nil, err
-	}
-	lines := strings.Split(string(raw), "\n")
-	for i, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) == "" || strings.ContainsAny(k, " \t") {
-			return nil, fmt.Errorf("invalid line %d in %s", i+1, path)
-		}
-		out[k] = v
-	}
-	return out, nil
-}
-
-var envFileMu sync.Mutex
-
-func acquireEnvFileLock(lockPath string) (func(), error) {
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if info, serr := os.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for lock %s", lockPath)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-func updateEnvFile(path string, updates map[string]string, unset []string) error {
-	if strings.TrimSpace(path) == "" {
-		return errors.New("cannot determine LLGOENV file path")
-	}
-	envFileMu.Lock()
-	defer envFileMu.Unlock()
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	unlock, err := acquireEnvFileLock(path + ".lock")
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	perm := os.FileMode(0o644)
-	var existingLines []string
-	existed := false
-	if info, serr := os.Stat(path); serr == nil {
-		perm = info.Mode().Perm()
-		existed = true
-		raw, rerr := os.ReadFile(path)
-		if rerr != nil {
-			return rerr
-		}
-		content := strings.TrimSuffix(string(raw), "\n")
-		content = strings.TrimSuffix(content, "\r")
-		if content != "" {
-			existingLines = strings.Split(content, "\n")
-		}
-	} else if !errors.Is(serr, os.ErrNotExist) {
-		return serr
-	}
-
-	if !existed && len(updates) == 0 {
-		return nil
-	}
-
-	unsetSet := make(map[string]bool, len(unset))
-	for _, k := range unset {
-		unsetSet[k] = true
-	}
-	emitted := make(map[string]bool, len(updates))
-	outLines := make([]string, 0, len(existingLines)+len(updates))
-	changed := false
-
-	for i, rawLine := range existingLines {
-		line := strings.TrimSuffix(rawLine, "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			outLines = append(outLines, line)
-			continue
-		}
-		k, _, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) == "" || strings.ContainsAny(k, " \t") {
-			return fmt.Errorf("invalid line %d in %s", i+1, path)
-		}
-		if unsetSet[k] {
-			changed = true
-			continue
-		}
-		if newVal, hasUpd := updates[k]; hasUpd {
-			if !emitted[k] {
-				outLines = append(outLines, k+"="+newVal)
-				emitted[k] = true
-			}
-			changed = true
-			continue
-		}
-		outLines = append(outLines, line)
-	}
-
-	var addedKeys []string
-	for k := range updates {
-		if !emitted[k] {
-			addedKeys = append(addedKeys, k)
-		}
-	}
-	slices.Sort(addedKeys)
-	for _, k := range addedKeys {
-		outLines = append(outLines, k+"="+updates[k])
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-
-	var sb strings.Builder
-	for _, line := range outLines {
-		sb.WriteString(line)
-		sb.WriteByte('\n')
-	}
-
-	tmp, err := os.CreateTemp(dir, ".llgo-env-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := io.WriteString(tmp, sb.String()); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-func loadCLIConfigEnv() (map[string]string, error) {
-	envPath, disabled := resolveLLGOEnvPath()
-	if disabled || envPath == "" {
-		return nil, nil
-	}
-	return readEnvFile(envPath)
-}
-
-func effectiveConfigValue(key string) (string, error) {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v, nil
-	}
-	fileEnv, err := loadCLIConfigEnv()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(fileEnv[key]), nil
-}
-
-func pickEnvValue(key string, fileEnv map[string]string, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(fileEnv[key]); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func resolveDefaultLLGORoot() string {
+func resolveDefaultLLGORootFrom(wd string) string {
 	if executablePath != nil {
 		if exe, err := executablePath(); err == nil && strings.TrimSpace(exe) != "" {
 			candidates := []string{exe}
@@ -314,7 +86,10 @@ func resolveDefaultLLGORoot() string {
 			}
 		}
 	}
-	if wd, err := os.Getwd(); err == nil {
+	if wd == "" {
+		wd, _ = os.Getwd()
+	}
+	if wd != "" {
 		cur := wd
 		for {
 			if target.IsValidLLGORoot(cur) {
@@ -330,14 +105,21 @@ func resolveDefaultLLGORoot() string {
 	return ""
 }
 
-func resolveEffectiveLLGORoot(fileEnv map[string]string) string {
+func resolveEffectiveLLGORootInDir(fileEnv map[string]string, wd string) string {
 	if root := strings.TrimSpace(os.Getenv("LLGO_ROOT")); target.IsValidLLGORoot(root) {
 		return resolveLLGORoot()
 	}
 	if root := strings.TrimSpace(fileEnv["LLGO_ROOT"]); target.IsValidLLGORoot(root) {
 		return root
 	}
+	if root := resolveDefaultLLGORootFrom(wd); root != "" {
+		return root
+	}
 	return resolveLLGORoot()
+}
+
+func resolveEffectiveLLGORoot(fileEnv map[string]string) string {
+	return resolveEffectiveLLGORootInDir(fileEnv, "")
 }
 
 func resolveDefaultGOROOT() string {
@@ -483,29 +265,34 @@ func extractSpecFields(spec *target.Spec, fallbackGOOS, fallbackGOARCH string) s
 	return out
 }
 
-func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath string) ([]envVarEntry, error) {
+func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPath, workDir string) ([]envVarEntry, error) {
 	defEnvPath := defaultLLGOEnvPath()
 	defCacheDir := ""
 	if dir, err := dag.DefaultCacheDir(); err == nil {
 		defCacheDir = dir
 	}
-	defLLGORoot := resolveDefaultLLGORoot()
-	effLLGORoot := resolveEffectiveLLGORoot(fileEnv)
+	defLLGORoot := resolveDefaultLLGORootFrom(workDir)
+	effLLGORoot := resolveEffectiveLLGORootInDir(fileEnv, workDir)
 	defGOROOT := resolveDefaultGOROOT()
 	effGOROOT := resolveEffectiveGOROOT(fileEnv, defGOROOT)
 	defClang := resolveDefaultClang()
 	effClang := resolveEffectiveClang(fileEnv, defClang)
 	effCacheDir := pickEnvValue("LLGO_CACHE", fileEnv, defCacheDir)
+	effGOFLAGS := resolveGOFLAGSValue(fileEnv)
 
 	defSpec, _ := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	effTargetName := strings.TrimSpace(targetFlag)
 	if effTargetName == "" {
 		effTargetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
 	}
+	resolveTargetArg := effTargetName
+	if resolveTargetArg != "" && (strings.HasSuffix(resolveTargetArg, ".json") || strings.ContainsAny(resolveTargetArg, `/\`)) {
+		resolveTargetArg = resolvePathFromDir(workDir, resolveTargetArg)
+	}
 	reqGOOS := pickEnvValue("GOOS", fileEnv, runtime.GOOS)
 	reqGOARCH := pickEnvValue("GOARCH", fileEnv, runtime.GOARCH)
 
-	effSpec, specErr := resolveTargetSpecForEnv(reqGOOS, reqGOARCH, effTargetName, effLLGORoot)
+	effSpec, specErr := resolveTargetSpecForEnv(reqGOOS, reqGOARCH, resolveTargetArg, effLLGORoot)
 	if specErr != nil && effTargetName != "" {
 		return nil, specErr
 	}
@@ -518,6 +305,7 @@ func collectEnvEntries(targetFlag string, fileEnv map[string]string, envPath str
 
 	entries := []envVarEntry{
 		{name: "GOARCH", value: eff.goarch, defVal: def.goarch},
+		{name: "GOFLAGS", value: effGOFLAGS, defVal: ""},
 		{name: "GOOS", value: eff.goos, defVal: def.goos},
 		{name: "GOROOT", value: effGOROOT, defVal: defGOROOT},
 		{name: "LLGOENV", value: envPath, defVal: defEnvPath},
@@ -644,12 +432,25 @@ func envMutateConflict(fl envFlags) string {
 	return ""
 }
 
-func runEnv(args []string, stdout, stderr io.Writer) int {
+func runEnv(preWorkDir string, args []string, stdout, stderr io.Writer) int {
+	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo env: %v\n", err)
+		return code
+	}
+
 	fs := flag.NewFlagSet("env", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl envFlags
 	bindEnvFlags(fs, &fl)
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(fl.dir) != "" {
+		fmt.Fprintln(stderr, "llgo env: -C flag must be first")
 		return 2
 	}
 
@@ -677,7 +478,7 @@ func runEnv(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	entries, err := collectEnvEntries(fl.target, fileEnv, envPath)
+	entries, err := collectEnvEntriesInDir(fl.target, fileEnv, envPath, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo env: %v\n", err)
 		return 1

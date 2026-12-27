@@ -14,11 +14,25 @@ import (
 // LDFlagsSpec holds parsed Go-compatible `-ldflags` options shared by build,
 // cmd/llgo, and internal/dag.
 type LDFlagsSpec struct {
-	StringOverrides map[string]string
-	Strip           bool
-	StripDebug      bool
-	StripDebugSet   bool
-	Extra           []string
+	StringOverrides  map[string]string
+	Strip            bool
+	StripDebug       bool
+	StripDebugSet    bool
+	CompressDWARF    bool
+	CompressDWARFSet bool
+	ExtLD            string
+	ExtLDFlags       []string
+	DirectExtra      []string
+	Extra            []string
+}
+
+// EffectiveCompressDWARF reports whether DWARF compression is enabled
+// (defaulting to true when -compressdwarf was not explicitly specified).
+func (s LDFlagsSpec) EffectiveCompressDWARF() bool {
+	if s.CompressDWARFSet {
+		return s.CompressDWARF
+	}
+	return true
 }
 
 // EffectiveStripDebug reports whether -ldflags requests omitting DWARF debug
@@ -141,16 +155,46 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 				return spec, fmt.Errorf("build: invalid -ldflags %q (expected -X=importpath.name=value)", tok)
 			}
 			spec.StringOverrides[sym] = val
-		case tok == "-extldflags" || strings.HasPrefix(tok, "-extldflags="):
+		case tok == "-compressdwarf" || tok == "--compressdwarf":
+			spec.CompressDWARF = true
+			spec.CompressDWARFSet = true
+		case strings.HasPrefix(tok, "-compressdwarf=") || strings.HasPrefix(tok, "--compressdwarf="):
+			_, valStr, _ := strings.Cut(tok, "=")
+			val, err := strconv.ParseBool(valStr)
+			if err != nil {
+				return spec, fmt.Errorf("build: invalid -ldflags %q: %w", tok, err)
+			}
+			spec.CompressDWARF = val
+			spec.CompressDWARFSet = true
+		case tok == "-extld" || tok == "--extld" || strings.HasPrefix(tok, "-extld=") || strings.HasPrefix(tok, "--extld="):
+			var extLD string
+			if tok == "-extld" || tok == "--extld" {
+				if i+1 >= len(tokens) {
+					return spec, errors.New("build: -ldflags -extld missing argument")
+				}
+				i++
+				extLD = tokens[i]
+			} else {
+				_, extLD, _ = strings.Cut(tok, "=")
+			}
+			if err := validateControlChars(extLD); err != nil {
+				return spec, err
+			}
+			extLD = strings.TrimSpace(extLD)
+			if extLD == "" {
+				return spec, errors.New("build: -ldflags -extld requires a non-empty linker path")
+			}
+			spec.ExtLD = extLD
+		case tok == "-extldflags" || tok == "--extldflags" || strings.HasPrefix(tok, "-extldflags=") || strings.HasPrefix(tok, "--extldflags="):
 			var extRaw string
-			if tok == "-extldflags" {
+			if tok == "-extldflags" || tok == "--extldflags" {
 				if i+1 >= len(tokens) {
 					return spec, errors.New("build: -ldflags -extldflags missing argument")
 				}
 				i++
 				extRaw = tokens[i]
 			} else {
-				extRaw = strings.TrimPrefix(tok, "-extldflags=")
+				_, extRaw, _ = strings.Cut(tok, "=")
 			}
 			extTokens, err := SplitFlagString(extRaw)
 			if err != nil {
@@ -160,6 +204,7 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 				if err := validateExtraLDFlag(extTok); err != nil {
 					return spec, err
 				}
+				spec.ExtLDFlags = append(spec.ExtLDFlags, extTok)
 				spec.Extra = append(spec.Extra, extTok)
 			}
 		default:
@@ -172,6 +217,7 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 			if err := validateExtraLDFlag(tok); err != nil {
 				return spec, err
 			}
+			spec.DirectExtra = append(spec.DirectExtra, tok)
 			spec.Extra = append(spec.Extra, tok)
 		}
 	}
@@ -214,7 +260,7 @@ func consumeGoLinkerOnlyFlag(tokens []string, idx int) (consumed int, matched bo
 
 	switch name {
 	// Go cmd/link boolean flags (accept -flag and -flag=<bool>).
-	case "aslr", "bindnow", "checklinkname", "compressdwarf", "debugnosplit",
+	case "aslr", "bindnow", "checklinkname", "debugnosplit",
 		"dumpdep", "linkshared", "pruneweakmap", "setcfg":
 		if err := validateControlChars(tok); err != nil {
 			return 0, false, err
@@ -224,7 +270,7 @@ func consumeGoLinkerOnlyFlag(tokens []string, idx int) (consumed int, matched bo
 	// Go cmd/link value flags (accept -flag=<val> or -flag <val>).
 	case "H", "benchmark", "benchmarkprofile", "buildid", "buildmode",
 		"capturehostobjs", "cpuprofile", "debugtextsize", "debugtramp",
-		"extar", "extld", "fipso", "funcalign", "importcfg", "installsuffix",
+		"extar", "fipso", "funcalign", "importcfg", "installsuffix",
 		"k", "libgcc", "linkmode", "macos", "macsdk", "memprofile",
 		"memprofilerate", "pkgdir", "pluginpath", "randlayout", "strictdups",
 		"tmpdir":
