@@ -65,7 +65,10 @@ stage3 wifi up:          arena: 129560 / 611608
 with a2dpsrc.Connect still timing out on S31 (the BT ACL/AVDTP link is not
 up yet; the BT-only demo times out the same way). The concurrency probes
 (`GapDiscovery` + `wifi.Scan` + WiFi churn during the stream) are in the
-demo's tail; they only run once the A2DP stream is up.
+demo's tail; they only run once the A2DP stream is up. The churn target is
+the `churnAddr` variable (default the gateway, override in
+`creds_local.go`); fetches that fall inside a running `wifi.Scan` (the STA
+is off-channel) are counted separately instead of as coex failures.
 
 ## Emulator
 
