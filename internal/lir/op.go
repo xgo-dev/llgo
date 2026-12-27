@@ -46,7 +46,8 @@ const (
 	ParamByVal                           // Pass aggregate by value on stack
 	ParamNoCapture                       // Pointer does not escape callee
 	ParamReadOnly                        // Memory referenced by pointer is read-only
-	ParamSwiftSelf                       // Closure env / MakeFunc context register (X20/R13)
+	ParamSwiftSelf                       // Register-pinned TLS / context register (X20/R13)
+	ParamNonNull                         // Pointer parameter is guaranteed non-null
 )
 
 // IntSign records backend-agnostic integer signedness semantics so backends
@@ -66,6 +67,7 @@ type ParamSpec struct {
 	Attr        ParamAttr
 	Sign        IntSign
 	ByValSize   int64 // Byte size of aggregate when IsByVal() or IsSRet()
+	DerefBytes  int64 // Optional guaranteed dereferenceable byte count on PhysPtr
 }
 
 func (p ParamSpec) IsSRet() bool      { return p.Attr&ParamSRet != 0 }
@@ -73,6 +75,7 @@ func (p ParamSpec) IsByVal() bool     { return p.Attr&ParamByVal != 0 }
 func (p ParamSpec) IsNoCapture() bool { return p.Attr&ParamNoCapture != 0 }
 func (p ParamSpec) IsReadOnly() bool  { return p.Attr&ParamReadOnly != 0 }
 func (p ParamSpec) IsSwiftSelf() bool { return p.Attr&ParamSwiftSelf != 0 }
+func (p ParamSpec) IsNonNull() bool   { return p.Attr&ParamNonNull != 0 }
 func (p ParamSpec) EffectiveType() TypeID {
 	if p.LogicalType != 0 {
 		return p.LogicalType

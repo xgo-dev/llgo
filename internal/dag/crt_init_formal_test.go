@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -414,14 +415,20 @@ func TestFormalLibraryInitCGUAndLLVMIR(t *testing.T) {
 			if strings.Contains(ir, "define i32 @main") || strings.Contains(ir, "define void @main") {
 				t.Fatalf("emitted IR must never define @main:\n%s", ir)
 			}
+			wantRuntimeInit := `@"runtime.init"()`
+			wantLibInit := `@"example.com/lib.init"()`
+			if lower.TargetSupportsSwiftSelfTLS(spec) {
+				wantRuntimeInit = `@"runtime.init"(ptr swiftself nonnull dereferenceable(64) %v`
+				wantLibInit = `@"example.com/lib.init"(ptr swiftself nonnull dereferenceable(64) %v`
+			}
 			for _, want := range []string{
 				`@"llgo.rt.initState" = internal global i32 zeroinitializer, align 4`,
 				`define void @llgo_rt_ensure_init()`,
 				`load atomic i32, ptr @"llgo.rt.initState" acquire, align 4`,
 				`cmpxchg ptr @"llgo.rt.initState", i32 0, i32 1 acq_rel acquire, align 4`,
 				`store atomic i32 2, ptr @"llgo.rt.initState" release, align 4`,
-				`@"runtime.init"()`,
-				`@"example.com/lib.init"()`,
+				wantRuntimeInit,
+				wantLibInit,
 			} {
 				if !strings.Contains(ir, want) {
 					t.Fatalf("IR missing %q:\n%s", want, ir)

@@ -182,13 +182,16 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		if dv.Name == "" || dv.Name == "sret" {
 			continue
 		}
-		// Never emit hidden ParamSRet as a user variable.
+		// Never emit hidden ParamSRet or ParamSwiftSelf as a user variable.
 		if dv.ValueID != lir.NoValue && int(dv.ValueID) < fs.fn.NumValues() {
 			lv := fs.fn.Value(dv.ValueID)
 			if lv.Op == lir.OpParam {
 				pIdx := int(lv.AuxInt)
-				if pIdx >= 0 && pIdx < len(fs.fn.Spec.Sig.Params) && fs.fn.Spec.Sig.Params[pIdx].IsSRet() {
-					continue
+				if pIdx >= 0 && pIdx < len(fs.fn.Spec.Sig.Params) {
+					ps := fs.fn.Spec.Sig.Params[pIdx]
+					if ps.IsSRet() || ps.IsSwiftSelf() {
+						continue
+					}
 				}
 			}
 		}
@@ -633,7 +636,7 @@ func (e *emitter) emitOptimizedParamDebugValue(
 	}
 
 	// Non-CABI Go-ABI parameter at -O2.
-	if lv.Type().Kind() == lir.PhysVoid {
+	if lv.Type().Kind() == lir.PhysVoid || e.omitZeroSizedGoParam(fs.fn.Spec.Sig.CallConv, fs.fn.Spec.Sig.Params, pIdx, lv.TypeID) {
 		return nil
 	}
 	pExpr := "%p" + strconv.Itoa(pIdx)

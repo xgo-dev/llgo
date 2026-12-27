@@ -357,3 +357,25 @@ func extractSubOne(v goir.Value) (ssa.ValueID, bool) {
 	}
 	return ssa.NoValue, false
 }
+
+// recordNonNegAddOne derives `x >= -1 && x < x+1` when `v = OpAdd(x, 1)` is
+// proven non-negative (e.g. as the length argument of a non-panicking
+// OpSliceMake(limit+1, ...)). In two's-complement arithmetic, `x + 1 >= 0`
+// implies `x != MaxSigned` and `x >= -1`, so `x < x + 1` holds unconditionally.
+func (ft *factsTable) recordNonNegAddOne(v ssa.ValueID) {
+	val := ft.fn.Value(v)
+	if !val.Valid() || val.Op() != goir.OpAdd || val.NumArgs() != 2 || !isSignedIntKind(val.Type().Kind()) {
+		return
+	}
+	var xID ssa.ValueID
+	if val.Arg(1).Op() == goir.OpConstInt && val.Arg(1).AuxInt() == 1 && val.Arg(0).Type().Kind() == val.Type().Kind() {
+		xID = val.ArgID(0)
+	} else if val.Arg(0).Op() == goir.OpConstInt && val.Arg(0).AuxInt() == 1 && val.Arg(1).Type().Kind() == val.Type().Kind() {
+		xID = val.ArgID(1)
+	} else {
+		return
+	}
+	maxS := maxSignedForType(val.Type())
+	ft.tightenRange(xID, -1, maxS-1)
+	ft.addRel(xID, v, true, false)
+}

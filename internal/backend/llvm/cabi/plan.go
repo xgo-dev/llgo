@@ -236,6 +236,9 @@ func formatNonABIAttrs(attr lir.ParamAttr, legacyNoCapture bool) []string {
 	if attr&lir.ParamSwiftSelf != 0 {
 		parts = append(parts, "swiftself")
 	}
+	if attr&lir.ParamNonNull != 0 {
+		parts = append(parts, "nonnull")
+	}
 	return parts
 }
 

@@ -282,17 +282,28 @@ func rewriteFuncWithPolls(
 		hb := fb.AddBlock()
 		headBlk[ob] = hb
 		if pl := stripPlans[ob]; pl != nil {
-			st := &stripMineState{
-				plan:       pl,
-				pollBlk:    fb.AddBlock(),
-				preemptBlk: fb.AddBlock(),
-				stripInit:  fb.AddBlock(),
-				addSpanBlk: fb.AddBlock(),
-				satJoin:    fb.AddBlock(),
-				useSatBlk:  fb.AddBlock(),
-				stripJoin:  fb.AddBlock(),
-				innerHdr:   fb.AddBlock(),
-				outerToIn:  make(map[ssa.ValueID]ssa.ValueID),
+			var st *stripMineState
+			if pl.mode == stripModeCounter {
+				st = &stripMineState{
+					plan:       pl,
+					preemptBlk: fb.AddBlock(),
+					stripInit:  fb.AddBlock(),
+					innerHdr:   fb.AddBlock(),
+					outerToIn:  make(map[ssa.ValueID]ssa.ValueID),
+				}
+			} else {
+				st = &stripMineState{
+					plan:       pl,
+					pollBlk:    fb.AddBlock(),
+					preemptBlk: fb.AddBlock(),
+					stripInit:  fb.AddBlock(),
+					addSpanBlk: fb.AddBlock(),
+					satJoin:    fb.AddBlock(),
+					useSatBlk:  fb.AddBlock(),
+					stripJoin:  fb.AddBlock(),
+					innerHdr:   fb.AddBlock(),
+					outerToIn:  make(map[ssa.ValueID]ssa.ValueID),
+				}
 			}
 			stripStates[ob] = st
 			for b := range pl.inLoop {
@@ -406,15 +417,23 @@ func rewriteFuncWithPolls(
 			}
 		}
 
-		// 2a. Strip-mined loop header: emit H_outer, H_poll, H_preempt, limit
-		//     computation, and H_inner; skip standard body/terminator cloning.
+		// 2a. Strip-mined loop header: emit H_outer, poll/preempt, strip init,
+		//     and H_inner; skip standard body/terminator cloning.
 		if st := stripStates[ob]; st != nil {
-			outMem[ob] = curMem
 			visited[ob] = true
-			emitStripMinedHeader(
-				fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
-				headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
-			)
+			if st.plan.mode == stripModeCounter {
+				emitStripMinedCounterHeader(
+					fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
+					headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
+				)
+				outMem[ob] = st.innerMemOut
+			} else {
+				outMem[ob] = curMem
+				emitStripMinedHeader(
+					fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
+					headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
+				)
+			}
 			continue
 		}
 
@@ -492,19 +511,27 @@ func rewriteFuncWithPolls(
 		outMem[ob] = curMem
 		visited[ob] = true
 
-		// 4a. Latch of a strip-mined loop: branch on pre-increment ivInner < limit
-		//     to H_inner (fast unpolled inner back-edge) vs H_outer (polled outer strip).
+		// 4a. Latch of a strip-mined loop: branch to H_inner (fast unpolled
+		//     inner back-edge) vs H_outer (polled outer strip).
 		if owner != nil && ob == owner.plan.latch {
 			tb := tailBlk[ob]
 			se := origBlk.SuccEdge(0)
 			origPredIdx := se.Index()
 			hdrOrig := owner.plan.header
-			ivInner := owner.outerToIn[owner.plan.ivPhi]
-			cont := fb.Block(tb).AddOp(goir.OpCmpLT, pt.boolTID, ssa.NoValue, 0, 0, 0, ivInner, owner.limitVal)
-
+			var cont goir.Value
 			var innerPhis []goir.PhiIncoming
 			if owner.innerMemPhi != ssa.NoValue {
 				innerPhis = append(innerPhis, goir.PhiIncoming{Phi: owner.innerMemPhi, Value: curMem})
+			}
+			if owner.plan.mode == stripModeCounter {
+				cOne := fb.AddConstInt(tb, pt.u32TID, 1)
+				cZero := fb.AddConstInt(tb, pt.u32TID, 0)
+				cntNext := fb.Block(tb).AddOp(goir.OpSub, pt.u32TID, ssa.NoValue, 0, 0, 0, owner.cntPhi, cOne)
+				cont = fb.Block(tb).AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, cntNext.ID(), cZero)
+				innerPhis = append(innerPhis, goir.PhiIncoming{Phi: owner.cntPhi, Value: cntNext.ID()})
+			} else {
+				ivInner := owner.outerToIn[owner.plan.ivPhi]
+				cont = fb.Block(tb).AddOp(goir.OpCmpLT, pt.boolTID, ssa.NoValue, 0, 0, 0, ivInner, owner.limitVal)
 			}
 			for _, dp := range owner.innerData {
 				origPhi := fn.Value(dp.origID)

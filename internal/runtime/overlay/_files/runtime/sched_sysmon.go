@@ -167,6 +167,9 @@ func rtSysmonEntry(arg unsafe.Pointer) unsafe.Pointer {
 	gTLS.gcFrame = nil
 	gTLS.suspFrame = nil
 	gTLS.closureCtx = nil
+	gTLS.p = nil
+	gTLS.mcache = nil
+	gTLS.preemptFlag = 0
 	rtSysmonLoop()
 	return nil
 }
@@ -321,7 +324,7 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 		rtAtomicXadd32(&mp.retakePending, -1)
 		return false
 	}
-	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	pp := rtClearMP(mp)
 	mp.sysmonInCSince = 0
 	if pp != nil {
 		rtAtomicStore32(&mp.inSyscallDetached, 1)
@@ -400,7 +403,7 @@ func rtEnterSyscallEnableMultiMSlow() {
 //
 //go:nosplit
 func entersyscallblock() {
-	mp := rtCurrentM()
+	mp := gTLS.m
 	if mp == nil {
 		return
 	}
@@ -417,7 +420,7 @@ func entersyscallblock() {
 	}
 	rtAtomicXadd32(&mp.retakePending, 1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
-	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	pp := rtClearMP(mp)
 	if pp != nil {
 		rtAtomicStore32(&mp.inSyscallDetached, 1)
 		rtAtomicXadd32(&rtDetachedMs, 1)

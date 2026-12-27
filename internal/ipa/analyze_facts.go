@@ -104,22 +104,29 @@ func (a *analyzeState) propagateCallFacts() {
 
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
+		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
+			// Unconditionally lowered to a pure hardware LLVM intrinsic or
+			// non-allocating leaf routine: zero safepoint, zero panic, zero suspension.
+			continue
+		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
 		s := a.pkgByPath[rec.pkgPath]
 
 		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
-		loopPreempt := loopPoll && !fs.LoopsNoSuspend
+		loopPreempt := loopPoll && !fs.LoopsNoSuspend && !isPureStdIntrinsicHelper(fs.Sym)
 		susp := fs.LocalSuspend || fs.HasIndirectCall || loopPreempt
 		sp := fs.LocalSafepoint || susp || loopPoll
 		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil
 
 		for _, callee := range fs.DirectCalls {
-			if callee == "" {
+			if callee == "" || isPureStdIntrinsic(callee) {
 				continue
 			}
 			if cid, ok := funcID[callee]; ok {
 				revDeg[cid]++
+			} else if isArchSIMDIntrinsic(callee) {
+				continue
 			} else {
 				// Unknown external callee: share unknownFuncFacts fallback.
 				susp = true
@@ -151,7 +158,12 @@ func (a *analyzeState) propagateCallFacts() {
 			if sk == "" {
 				continue
 			}
-			if !funcSigIdx.enabled || isShared {
+			if isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
+				sp = true
+				pan = true
+				continue
+			}
+			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				susp = true
 				sp = true
 				pan = true
@@ -201,9 +213,12 @@ func (a *analyzeState) propagateCallFacts() {
 	}
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
+		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
+			continue
+		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
 		for _, callee := range fs.DirectCalls {
-			if callee == "" {
+			if callee == "" || isPureStdIntrinsic(callee) {
 				continue
 			}
 			if cid, ok := funcID[callee]; ok {
@@ -222,9 +237,9 @@ func (a *analyzeState) propagateCallFacts() {
 				}
 			}
 		}
-		if funcSigIdx.enabled && !isShared {
+		if funcSigIdx.enabled && !isShared && rec.pkgPath != "runtime" {
 			for _, sk := range fs.IndirectCallSigs {
-				if sk == "" {
+				if sk == "" || isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
 					continue
 				}
 				if sid, ok := funcSigIdx.nodeID[sk]; ok {
@@ -286,12 +301,13 @@ func (a *analyzeState) propagateCallFacts() {
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
 		sp := maySP[uid]
+		pureLeaf := !sp && (fs.IsLocallyPureLeaf() || isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)))
 		a.pf.funcs[fs.Sym] = FuncFacts{
 			reachable:         true,
 			maySuspend:        maySusp[uid],
 			maySafepoint:      sp,
 			mayPanic:          mayPanic[uid],
-			noNormalSafepoint: !sp && fs.IsLocallyPureLeaf(),
+			noNormalSafepoint: pureLeaf,
 			escape:            escapeSummaryFromLocal(fs.Escape),
 		}
 	}

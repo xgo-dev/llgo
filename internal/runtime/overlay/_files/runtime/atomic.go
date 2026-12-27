@@ -188,14 +188,15 @@ type rtMutex struct {
 	state uint32
 }
 
+// Eagerly initialize M0 and gTLS before any later runtime file init() runs
+// (atomic.go sorts ahead of core.go, map_swiss.go, sched.go, etc.).
+func init() {
+	rtInitMainThread()
+}
+
 //go:nosplit
 func (mu *rtMutex) lock() {
-	var mp *mState
-	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
-		mp = &gMainM
-	} else {
-		mp = gTLS.m
-	}
+	mp := gTLS.m
 	if mp != nil {
 		mp.locks++
 	}
@@ -244,13 +245,7 @@ func (mu *rtMutex) unlock() {
 	if rtAtomicXchg32(&mu.state, 0) == 2 {
 		mu.unlockSlow()
 	}
-	var mp *mState
-	if rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
-		mp = &gMainM
-	} else {
-		mp = gTLS.m
-	}
-	if mp != nil {
+	if mp := gTLS.m; mp != nil {
 		mp.locks--
 	}
 }

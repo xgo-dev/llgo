@@ -34,12 +34,12 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 
 Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint()`. These join the codegen configuration, CGU content, and package slice digest in the L3 key. The backend fingerprint covers its wire format, emitter build and ABI revisions. Toolchain, target and output options remain explicit configuration inputs. Phase 1–3 cover LLVM code generation. The LIR interface also permits a later backend to emit compatible objects with distinct cache identities.
 
-### 2.1 Calling-Convention & `ptr swiftself %tls` Register Pinning *(Approved, Scheduled Post-Cleanup)*
+### 2.1 Calling-Convention & `ptr swiftself %tls` Register Pinning *(Implemented)*
 
-`internal/backend/llvm/cabi` ([plan.go](../../internal/backend/llvm/cabi/plan.go#L66), [plan.go](../../internal/backend/llvm/cabi/plan.go#L236-L237)) already plumbs `lir.ParamSwiftSelf` directly to LLVM's `swiftself` parameter attribute:
-- **64-Bit Native Register Mapping**: Passing `&gTLS` as `ptr swiftself nonnull dereferenceable(64) %tls` binds directly to **ARM64 `x20`** and **AMD64 `r13`** — C-ABI callee-saved registers across Linux, macOS, and Windows — requiring zero C-call save/restore and zero private OS register offsets (full two-tier design in [03-concurrency-coro-scheduler.md](./03-concurrency-coro-scheduler.md)).
-- **Clean Fallback on Wasm & 32-Bit Targets**: On WebAssembly and 32-bit architectures without a dedicated callee-saved `swiftself` register, LLVM degrades `swiftself` cleanly to a standard pointer argument without target-specific ABI hacks.
-- **Legacy Retirement**: Once unified `ptr swiftself %tls` lands, Darwin-specific cold-TLS workarounds (`#3508`'s `preserve_mostcc` `__llgo.tls.cold.<sym>` helper) are retired so all targets maintain one consistent LLVM IR lowering path.
+Stage 6.4e ([swiftself_tls.go](../../internal/lower/swiftself_tls.go)), LIR (`ParamSwiftSelf`, `ParamNonNull`, `ParamSpec.DerefBytes`), and `internal/backend/llvm` ([cabi/plan.go](../../internal/backend/llvm/cabi/plan.go#L66), [emit_types.go](../../internal/backend/llvm/emit_types.go)) pass `&runtime.gTLS` in a register-pinned LLVM `swiftself` parameter across the unified Go ABI:
+- **64-Bit Native Register Mapping**: On 64-bit native-TLS targets (`darwin/{arm64,amd64}`, `linux/{arm64,amd64}`, `windows/{arm64,amd64}`), every non-entry `CCGo` function carries a trailing `ptr swiftself nonnull dereferenceable(64) %tls` parameter binding directly to **ARM64 `x20`** and **AMD64 `r13`** (C-ABI callee-saved registers across Linux, macOS, and Windows). This requires zero C-call save/restore, zero private OS register offsets, and zero shifts to general/stack/sret arguments (full two-tier design in [03-concurrency-coro-scheduler.md](./03-concurrency-coro-scheduler.md#49-fast-gmptls-access-architecture-implemented)).
+- **32-Bit, Wasm & Bare-Metal Preservation**: On 32-bit targets (`386`, `arm`, `riscv32`), WebAssembly (`wasip1/wasm`, `js/wasm`), and bare-metal targets without native OS TLS (`TargetSupportsSwiftSelfTLS == false`), the Go ABI stays completely untouched so `plan9asm`, Wasm `.functype` signatures, and static-global bare-metal TLS remain zero-overhead.
+- **Legacy Retirement**: Darwin's `#3508` `preserve_mostcc` `__llgo.tls.cold.<sym>` helper has been retired so `emitTLSSymAddr` emits one uniform `@llvm.threadlocal.address.p0` lowering path across all platforms (only at C-to-Go / OS entry boundaries).
 
 ## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
 

@@ -50,8 +50,21 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 
 	cgu := lir.NewCGU("llgo.entry.main", addrSize)
 	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
+	tyI8 := cgu.AddType(lir.PhysI8, 1, 1)
 	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+
+	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec)
+	usesRuntimeTLS := useSwiftSelf && (len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "")
+	var tlsSpec lir.ParamSpec
+	if useSwiftSelf {
+		tlsLayout := gc.TLSLayoutForTarget(addrSize, addrSize)
+		tlsSpec = lir.ParamSpec{
+			TypeID:     tyPtr,
+			Attr:       lir.ParamSwiftSelf | lir.ParamNonNull,
+			DerefBytes: tlsLayout.Size,
+		}
+	}
 
 	isEmbedded := spec != nil && spec.IsBareMetal()
 	if !isEmbedded {
@@ -72,6 +85,22 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			},
 		)
 	}
+	if usesRuntimeTLS {
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:        "runtime.gTLS",
+			TypeID:     tyI8,
+			Linkage:    lir.LinkExternal,
+			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+		})
+	}
+
+	appendSwiftSelf := func(ps []lir.ParamSpec) []lir.ParamSpec {
+		if !useSwiftSelf {
+			return ps
+		}
+		return append(ps, tlsSpec)
+	}
 
 	declared := make(map[string]bool, len(initSyms)+2)
 	declareVoidGoFunc := func(sym string) {
@@ -81,7 +110,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declared[sym] = true
 		cgu.AddFunc(lir.FuncSpec{
 			Sym:     sym,
-			Sig:     lir.FuncSig{CallConv: lir.CCGo},
+			Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: appendSwiftSelf(nil)},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
 		})
@@ -92,11 +121,11 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			Sym: initArgsEnvSym,
 			Sig: lir.FuncSig{
 				CallConv: lir.CCGo,
-				Params: []lir.ParamSpec{
+				Params: appendSwiftSelf([]lir.ParamSpec{
 					{TypeID: tyI32},
 					{TypeID: tyPtr},
 					{TypeID: tyPtr},
-				},
+				}),
 			},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
@@ -112,9 +141,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			Sym: opts.runMainSym,
 			Sig: lir.FuncSig{
 				CallConv: lir.CCGo,
-				Params: []lir.ParamSpec{
+				Params: appendSwiftSelf([]lir.ParamSpec{
 					{TypeID: tyPtr},
-				},
+				}),
 			},
 			Linkage: lir.LinkExternal,
 			Vis:     lir.VisDefault,
@@ -154,6 +183,19 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		Attr:    mainAttr,
 	})
 	blk := mainFn.NewBlock()
+	var tlsVal *lir.Value
+	if usesRuntimeTLS {
+		tlsVal = blk.AddValue(lir.OpSymAddr, tyPtr, 0, "runtime.gTLS")
+	} else if useSwiftSelf {
+		tlsVal = blk.AddValue(lir.OpStackAlloc, tyPtr, tlsSpec.DerefBytes, "dummy_tls")
+		tlsVal.AddFlags(lir.EncodeAlignFlag(addrSize))
+	}
+	callGo := func(sym string, args ...lir.ValueID) {
+		if useSwiftSelf {
+			args = append(args, tlsVal.ID)
+		}
+		blk.AddValue(lir.OpCall, tyVoid, 0, sym, args...)
+	}
 	if !isEmbedded {
 		pArgc := blk.AddValue(lir.OpParam, tyI32, 0, "")
 		pArgv := blk.AddValue(lir.OpParam, tyPtr, 1, "")
@@ -163,19 +205,19 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		blk.AddValue(lir.OpStore, tyVoid, addrSize, "", argvAddr.ID, pArgv.ID)
 		if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
 			pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
-			blk.AddValue(lir.OpCall, tyVoid, 0, initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
+			callGo(initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
 		}
 	}
 	for _, sym := range initSyms {
 		if sym != "" {
-			blk.AddValue(lir.OpCall, tyVoid, 0, sym)
+			callGo(sym)
 		}
 	}
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
-		blk.AddValue(lir.OpCall, tyVoid, 0, opts.runMainSym, mainPtr.ID)
+		callGo(opts.runMainSym, mainPtr.ID)
 	} else {
-		blk.AddValue(lir.OpCall, tyVoid, 0, mainSym)
+		callGo(mainSym)
 	}
 	zero := blk.AddValue(lir.OpConstInt, tyI32, 0, "")
 	blk.Set(lir.BlockRet, []lir.ValueID{zero.ID}, nil)

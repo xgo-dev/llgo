@@ -130,22 +130,10 @@ func cframeInSlabFast(addr uintptr) bool {
 	return s != nil && addr >= uintptr(s.base)+cframeSlabHdrSize+cframeHdrSize && addr < s.limit
 }
 
-//go:noinline
-//go:nosplit
-func cframeIsInlineMultiM(frame unsafe.Pointer) bool {
-	if gTLS.m == nil || gTLS.curG == nil {
-		return false
-	}
-	return frame == unsafe.Pointer(&(*g)(gTLS.curG).inlineLeaf.frame.hdr)
-}
-
 //go:nosplit
 func cframeIsInline(frame unsafe.Pointer) bool {
-	if rtSingleMainM != 0 {
-		t := gMainM.tls
-		return t != nil && t.curG != nil && frame == unsafe.Pointer(&(*g)(t.curG).inlineLeaf.frame.hdr)
-	}
-	return cframeIsInlineMultiM(frame)
+	curG := gTLS.curG
+	return curG != nil && frame == unsafe.Pointer(&(*g)(curG).inlineLeaf.frame.hdr)
 }
 
 //go:noinline
@@ -259,29 +247,21 @@ func cframeCarveSlab(blockBytes uintptr) unsafe.Pointer {
 	return blk
 }
 
-//go:noinline
-//go:nosplit
-func coroAllocFrameMultiM(size uintptr) unsafe.Pointer {
-	return coroAllocFrameOnM(gTLS.m, size)
-}
-
 //go:nosplit
 func coroAllocFrame(size uintptr) unsafe.Pointer {
-	if rtSingleMainM != 0 {
-		if size <= 32 {
-			if head := gMainM.cframeCache[0]; head != nil {
-				gMainM.cframeCache[0] = *(*unsafe.Pointer)(head)
-				*(*unsafe.Pointer)(head) = nil
-				rtAtomicStoreRelaxed32(&gMainM.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0])-1)
-				rtAtomicStoreRelaxed64(&gMainM.cframeAllocs, rtAtomicLoadRelaxed64(&gMainM.cframeAllocs)+1)
-				rtAtomicStoreRelaxed64(&gMainM.cframeReuses, rtAtomicLoadRelaxed64(&gMainM.cframeReuses)+1)
-				(*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize))).magic = cframeMagicPool
-				return head
-			}
+	mp := gTLS.m
+	if mp != nil && size <= 32 {
+		if head := mp.cframeCache[0]; head != nil {
+			mp.cframeCache[0] = *(*unsafe.Pointer)(head)
+			*(*unsafe.Pointer)(head) = nil
+			rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[0])-1)
+			rtAtomicStoreRelaxed64(&mp.cframeAllocs, rtAtomicLoadRelaxed64(&mp.cframeAllocs)+1)
+			rtAtomicStoreRelaxed64(&mp.cframeReuses, rtAtomicLoadRelaxed64(&mp.cframeReuses)+1)
+			(*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize))).magic = cframeMagicPool
+			return head
 		}
-		return coroAllocFrameOnM(&gMainM, size)
 	}
-	return coroAllocFrameMultiM(size)
+	return coroAllocFrameOnM(mp, size)
 }
 
 //go:noinline
@@ -397,7 +377,7 @@ func cframeZeroPayloadSlow(frame unsafe.Pointer, cls int) {
 
 //go:noinline
 //go:nosplit
-func coroFreePoolFrameSlow(frame unsafe.Pointer, hdr *cframeHeader) {
+func coroFreePoolFrameSlow(mp *mState, frame unsafe.Pointer, hdr *cframeHeader) {
 	cls := int(hdr.class)
 	if cls >= cframeNumClasses {
 		return
@@ -411,12 +391,6 @@ func coroFreePoolFrameSlow(frame unsafe.Pointer, hdr *cframeHeader) {
 		p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7] = 0, 0, 0, 0, 0, 0, 0, 0
 	} else {
 		cframeZeroPayloadSlow(frame, cls)
-	}
-	var mp *mState
-	if rtSingleMainM != 0 {
-		mp = &gMainM
-	} else {
-		mp = gTLS.m
 	}
 	if mp != nil {
 		*(*unsafe.Pointer)(frame) = mp.cframeCache[cls]
@@ -442,17 +416,18 @@ func coroFreeFrame(frame unsafe.Pointer) {
 		if hdr.magic != cframeMagicPool {
 			return
 		}
-		if rtSingleMainM != 0 && hdr.class == 0 && rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0]) < cframeCacheCap-1 {
+		mp := gTLS.m
+		if mp != nil && hdr.class == 0 && rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[0]) < cframeCacheCap-1 {
 			hdr.magic, hdr.flags, hdr.parent = cframeMagicFree, 0, nil
 			p := (*[4]uint64)(frame)
 			p[0], p[1], p[2], p[3] = 0, 0, 0, 0
-			*(*unsafe.Pointer)(frame) = gMainM.cframeCache[0]
-			gMainM.cframeCache[0] = frame
-			rtAtomicStoreRelaxed32(&gMainM.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&gMainM.cframeCacheCnt[0])+1)
-			rtAtomicStoreRelaxed64(&gMainM.cframeFrees, rtAtomicLoadRelaxed64(&gMainM.cframeFrees)+1)
+			*(*unsafe.Pointer)(frame) = mp.cframeCache[0]
+			mp.cframeCache[0] = frame
+			rtAtomicStoreRelaxed32(&mp.cframeCacheCnt[0], rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[0])+1)
+			rtAtomicStoreRelaxed64(&mp.cframeFrees, rtAtomicLoadRelaxed64(&mp.cframeFrees)+1)
 			return
 		}
-		coroFreePoolFrameSlow(frame, hdr)
+		coroFreePoolFrameSlow(mp, frame, hdr)
 		return
 	}
 	if cframeIsInline(frame) {
@@ -478,7 +453,7 @@ func coroFreeFrameSlow(frame unsafe.Pointer) {
 			cframeLock.unlock()
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
 			if hdr.magic == cframeMagicPool {
-				coroFreePoolFrameSlow(frame, hdr)
+				coroFreePoolFrameSlow(gTLS.m, frame, hdr)
 			}
 			return
 		}
