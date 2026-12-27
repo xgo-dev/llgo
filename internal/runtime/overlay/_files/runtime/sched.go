@@ -77,14 +77,12 @@ type mState struct {
 
 	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer
-	cframeCacheCnt [8]uint16
+	cframeCacheCnt [8]uint32
 	cframeAllocs   uint64
 	cframeFrees    uint64
 	cframeReuses   uint64
 	sudogCache     unsafe.Pointer // *sudog
 	sudogCacheCnt  uint16
-	gFreeCache     unsafe.Pointer // *g
-	gFreeCacheCnt  uint16
 
 	// Per-M scratch slots (zero heap allocation, zero cross-thread races).
 	scratchFV               uintptr
@@ -160,12 +158,15 @@ const (
 	coroUnwind    int32 = 2
 
 	// CoroFrameHeader.Flags bits matching internal/coro/coro.go.
-	cframeFlagHasDefer uint32  = 1 << 1
-	cframeFlagCursorOK uint32  = 1 << 2
-	cframeFlagLeaf     uint32  = 1 << 3
-	cframeRetSizeShift         = 16
-	cframeRetSizeMask  uint32  = 0xFFFF << cframeRetSizeShift
-	cframeRetBufBytes  uintptr = 64
+	cframeFlagHasDefer  uint32  = 1 << 1
+	cframeFlagCursorOK  uint32  = 1 << 2
+	cframeFlagLeaf      uint32  = 1 << 3
+	cframeFlagLeafAux   uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
+	cframeLeafSizeShift         = 5
+	cframeLeafSizeMask  uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
+	cframeRetSizeShift          = 16
+	cframeRetSizeMask   uint32  = 0xFFFF << cframeRetSizeShift
+	cframeRetBufBytes   uintptr = 64
 
 	gIdle     uint8 = 0
 	gRunnable uint8 = 1
@@ -177,6 +178,21 @@ const (
 	gParkParking uint32 = 1
 	gParkWaiting uint32 = 2
 	gParkWoken   uint32 = 3
+
+	// Non-atomic owner-only g.flags bits (concurrent/atomic state stays in its
+	// own 4-byte-aligned uint32 slots and immutable isMain in its own bool).
+	gFlagParked          uint32 = 1 << 0
+	gFlagGoexitPending   uint32 = 1 << 1
+	gFlagGoexitForceKill uint32 = 1 << 2
+	gFlagStarted         uint32 = 1 << 3
+	gFlagHasArg          uint32 = 1 << 4
+	gFlagInlineSudog     uint32 = 1 << 5
+	gFlagInlineLeaf      uint32 = 1 << 6
+	gFlagInlineSema      uint32 = 1 << 7
+	gFlagHasCachedSelect uint32 = 1 << 8
+	gFlagCachedSelectUse uint32 = 1 << 9
+	gFlagNeedWorkerM     uint32 = 1 << 10
+	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagHasCachedSelect | gFlagCachedSelectUse
 
 	waitReasonZero       uint8 = 0
 	waitReasonChanSend   uint8 = 1
@@ -191,65 +207,61 @@ const (
 
 	runnextStreakCap      = 4
 	rtMaxInlineSpawnDepth = 8
-	gFreeCacheCap         = 128
-	gFreeBatchSize        = 64
-	goidBatchSize         = 16
+	pGFreeCap             = 64
+	pGFreeChunk           = 32
+	rtSchedFreeGCap       = 256
+	rtSchedFreeGGCKeep    = 64
+	rtPFreeGGCKeep        = 32
+	goidBatchSize         = 64
 	cbSavedActiveBit      = int32(1 << 8)
-	inlineLeafBufSize     = 32
+	inlineLeafBufSize     = 24
 )
 
-// gInlineLeaf embeds a 16-byte cframeHeader prefix (matching cframeHdrSize on
-// both 32-bit and 64-bit targets), a leafChanRecvGoFrame-compatible header, and
-// a 32-byte aligned payload buffer directly inside g to eliminate pool alloc/free
-// on channel suspension.
+// gInlineLeaf embeds a 16B cframeHeader, 32B leaf frame header, and 24B
+// payload buffer (scalars, pointers, strings, interfaces, slices, time.Time).
 type gInlineLeaf struct {
 	cframeRaw [2]uint64
-	frame     leafChanRecvGoFrame
-	buf       [4]uint64
+	frame     leafChanSendFrame
+	buf       [3]uint64
 }
 
-// g represents a stackless goroutine scheduled by the pure-Go M:N runtime.
+// g represents a stackless goroutine (224B 64-bit, 0B padding, 256B GC class).
+// Atomic fields sit in isolated uint32 slots; isMain is immutable; inlineWait
+// overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect.
 type g struct {
-	gcFrame           *shadowFrame
-	rootFrame         unsafe.Pointer
-	activeFrame       unsafe.Pointer
-	m                 *mState
-	goid              uint64
-	fn                unsafe.Pointer
-	arg               unsafe.Pointer
-	schedNext         *g
-	lockedM           *mState
-	param             unsafe.Pointer
-	coroArg           *coro
-	profLabels        unsafe.Pointer
-	isMainCoro        uint32 // 1 while rtSched.mainG runs as stackless coroutine (atomic)
-	parkState         uint32
-	lockedCount       uint32
-	lockedParked      uint32
-	mParkFutex        uint32
-	pollErr           int32
-	status            uint8
-	waitReason        uint8
-	parked            bool
-	goexitPending     bool
-	goexitForceKill   bool
-	isMain            bool
-	isCoro            bool
-	started           bool
-	hasArg            bool
-	isFuncVal         bool
-	inlineSudogInUse  bool
-	inlineLeafInUse   bool
-	inlineSemaInUse   bool
-	cachedSelectInUse bool
-	panicOnFault      bool
-	needWorkerM       bool
-	allNext           *g
-	inlineSudog       sudog
-	inlineLeaf        gInlineLeaf
-	inlineSema        semaWaiter
-	cachedSelect      *selectWaitState
+	gcFrame      *shadowFrame
+	rootFrame    unsafe.Pointer
+	activeFrame  unsafe.Pointer
+	m            *mState
+	goid         uint64
+	fn           unsafe.Pointer
+	schedNext    *g
+	profLabels   unsafe.Pointer
+	isMainCoro   uint32 // 1 while rtSched.mainG runs as stackless coroutine (atomic)
+	parkState    uint32
+	lockedParked uint32
+	mParkFutex   uint32
+	flags        uint32
+	allGIdx      uint32 // 1-based slot index in rtAllG (0 = untracked)
+	lockedCount  uint16
+	status       uint8
+	waitReason   uint8
+	isMain       bool
+	isFuncVal    bool
+	isCoro       bool
+	panicOnFault bool
+	inlineWait   sudog
+	inlineLeaf   gInlineLeaf
 }
+
+//go:nosplit
+func (gp *g) hasFlag(bit uint32) bool { return (gp.flags & bit) != 0 }
+
+//go:nosplit
+func (gp *g) setFlag(bit uint32) { gp.flags |= bit }
+
+//go:nosplit
+func (gp *g) clearFlag(bit uint32) { gp.flags &^= bit }
 
 type schedState struct {
 	mainG      g
@@ -258,7 +270,7 @@ type schedState struct {
 	globTail   *g
 	globLen    uint32
 	freeG      *g
-	allG       *g
+	freeGCnt   uint32
 	nextGoid   uint64
 }
 
@@ -353,41 +365,29 @@ func gcPush(tls, frame unsafe.Pointer) {
 
 //go:nosplit
 func gcPush1(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 1
-	f.nranges = 0
-	f.prev = t.gcFrame
+	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
+	f.nslots, f.nranges, f.prev = 1, 0, t.gcFrame
 	t.gcFrame = f
 }
 
 //go:nosplit
 func gcPush2(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 2
-	f.nranges = 0
-	f.prev = t.gcFrame
+	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
+	f.nslots, f.nranges, f.prev = 2, 0, t.gcFrame
 	t.gcFrame = f
 }
 
 //go:nosplit
 func gcPush3(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 3
-	f.nranges = 0
-	f.prev = t.gcFrame
+	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
+	f.nslots, f.nranges, f.prev = 3, 0, t.gcFrame
 	t.gcFrame = f
 }
 
 //go:nosplit
 func gcPush4(tls, frame unsafe.Pointer) {
-	t := (*tlsState)(tls)
-	f := (*shadowFrame)(frame)
-	f.nslots = 4
-	f.nranges = 0
-	f.prev = t.gcFrame
+	t, f := (*tlsState)(tls), (*shadowFrame)(frame)
+	f.nslots, f.nranges, f.prev = 4, 0, t.gcFrame
 	t.gcFrame = f
 }
 
@@ -535,7 +535,8 @@ func goparkOnG(gp *g, reason uint8) {
 	if gp == nil {
 		return
 	}
-	gp.waitReason, gp.parked = reason, true
+	gp.waitReason = reason
+	gp.setFlag(gFlagParked)
 	if rtMultiM == 0 {
 		gp.status, gp.parkState = gWaiting, gParkParking
 		return
@@ -571,10 +572,6 @@ func goreadyMode(gp *g, next bool) {
 	if gp == nil {
 		return
 	}
-	if gp.needWorkerM {
-		gp.needWorkerM = false
-		rtAtomicXadd32(&rtNeedWorkerMs, -1)
-	}
 	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
 		if rtMultiM != 0 {
 			rtWakeDirectParkedG(gp)
@@ -588,7 +585,12 @@ func goreadyMode(gp *g, next bool) {
 		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
 			return
 		}
-		gp.parked, gp.parkState, gp.waitReason, gp.status = false, gParkNone, waitReasonZero, gRunnable
+		if gp.hasFlag(gFlagNeedWorkerM) {
+			gp.clearFlag(gFlagNeedWorkerM)
+			rtAtomicXadd32(&rtNeedWorkerMs, -1)
+		}
+		gp.clearFlag(gFlagParked)
+		gp.parkState, gp.waitReason, gp.status = gParkNone, waitReasonZero, gRunnable
 		pRunqPut((*pState)(gMainM.p), gp, next)
 		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
@@ -605,7 +607,12 @@ func goreadyMode(gp *g, next bool) {
 		}
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
-				gp.parked, gp.waitReason, gp.status = false, waitReasonZero, gRunnable
+				if gp.hasFlag(gFlagNeedWorkerM) {
+					gp.clearFlag(gFlagNeedWorkerM)
+					rtAtomicXadd32(&rtNeedWorkerMs, -1)
+				}
+				gp.clearFlag(gFlagParked)
+				gp.waitReason, gp.status = waitReasonZero, gRunnable
 				mp := rtCurrentM()
 				var pp *pState
 				if mp != nil {
@@ -635,21 +642,26 @@ func goreadyMode(gp *g, next bool) {
 }
 
 //go:nosplit
-func rtMaybeStepNewG(gp *g) {
+func rtMaybeStepNewGOnMP(mp *mState, pp *pState, gp *g) {
 	rtSysmonEnsureStarted()
-	mp := rtCurrentM()
 	if rtMultiM != 0 {
-		if mp != nil {
-			if pp := (*pState)(mp.p); pp != nil && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+		if pp != nil {
+			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
+			pRunqPut(pp, gp, true)
+		} else {
+			globRunqPush(gp)
 		}
-		runqPut(gp, true)
 		rtWakeP()
 		return
 	}
 	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
-		runqPut(gp, true)
+		if pp != nil {
+			pRunqPut(pp, gp, true)
+		} else {
+			runqPut(gp, true)
+		}
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 			rtSysmonWake()
@@ -670,15 +682,27 @@ func newproc(fn, args unsafe.Pointer) {
 	if fn == nil {
 		return
 	}
-	_ = rtCurrentG()
+	t := rtCurTLS()
+	if t.curG == nil {
+		_ = rtCurrentG()
+	}
+	mp := t.m
 	rtEnableMultiM()
-	gp := rtAllocG()
-	gp.fn, gp.arg, gp.hasArg, gp.isFuncVal, gp.status = fn, args, args != nil, false, gRunnable
-	rtIncNumG()
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
+	}
+	gp := rtAllocGOnMP(mp, pp)
+	gp.fn, gp.status = fn, gRunnable
+	if args != nil {
+		gp.inlineWait.elem = args
+		gp.setFlag(gFlagHasArg)
+	}
+	rtIncNumGOnP(pp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
 	}
-	rtMaybeStepNewG(gp)
+	rtMaybeStepNewGOnMP(mp, pp, gp)
 }
 
 //go:nosplit
@@ -686,17 +710,24 @@ func newprocFunc(f func()) {
 	if f == nil {
 		return
 	}
-	_ = rtCurrentG()
+	t := rtCurTLS()
+	if t.curG == nil {
+		_ = rtCurrentG()
+	}
+	mp := t.m
 	rtEnableMultiM()
-	mp := rtCurrentM()
 	mp.scratchFn0 = f
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
-	gp := rtAllocG()
+	var pp *pState
+	if mp != nil {
+		pp = (*pState)(mp.p)
+	}
+	gp := rtAllocGOnMP(mp, pp)
 	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
-	rtIncNumG()
+	rtIncNumGOnP(pp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestOnNewG(gp)
 	}
-	rtMaybeStepNewG(gp)
+	rtMaybeStepNewGOnMP(mp, pp, gp)
 }

@@ -56,7 +56,7 @@ func selectCleanupExtra(st *selectWaitState, winner *sudog, mp *mState) {
 		if sg != winner && sg.ch != nil {
 			ch := sg.ch
 			chanLockRaw(ch)
-			if sg.isSend {
+			if sg.isSend() {
 				ch.sendq.remove(sg)
 			} else {
 				ch.recvq.remove(sg)
@@ -152,12 +152,14 @@ func selectTryCaseNoPanic(c *rtSelectCase, mp *mState) (done, closedPanic, ok bo
 //go:noinline
 //go:nosplit
 func selectMainWait(gp *g, mp *mState, st *selectWaitState) (int, bool) {
+	_ = gp
 	rtMainWaitFlag(&st.done)
-	winner := (*sudog)(rtAtomicLoadPtr(&gp.param))
-	rtAtomicStoreRelaxedPtr(&gp.param, nil)
+	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
+	rtAtomicStoreRelaxedPtr(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
 	if winner != nil {
-		chosen, recvOK, wasClosed = winner.caseIdx, winner.success, winner.closed
+		ws := rtAtomicLoadRelaxed32(&winner.completed)
+		chosen, recvOK, wasClosed = winner.caseIdx(), (ws&sudogSuccessBit) != 0, (ws&sudogClosedBit) != 0
 	}
 	selectCleanup(st, winner, mp)
 	if wasClosed {
@@ -278,9 +280,9 @@ func selectPass2aSmallReady(locksPtr unsafe.Pointer, nLocks int, mp *mState, st 
 		si := *(*int)(unsafe.Add(ordPtr, uintptr(k)*intSz))
 		sg := (*sudog)(unsafe.Add(base, uintptr(si)*sgSz))
 		ch := sg.ch
-		if sg.isSend {
+		if sg.isSend() {
 			if sent, closed, wakeG := chansendTryLocked(ch, sg.elem); sent || closed {
-				idx := sg.caseIdx
+				idx := sg.caseIdx()
 				selectUnlockOrderM(locksPtr, nLocks, mp)
 				selectReleaseUnusedSudogs(st, mp)
 				if closed {
@@ -294,7 +296,7 @@ func selectPass2aSmallReady(locksPtr unsafe.Pointer, nLocks int, mp *mState, st 
 			}
 		} else {
 			if sel, ok, wakeG := chanrecvTryLocked(ch, sg.elem); sel {
-				idx := sg.caseIdx
+				idx := sg.caseIdx()
 				selectUnlockOrderM(locksPtr, nLocks, mp)
 				selectReleaseUnusedSudogs(st, mp)
 				if wakeG != nil {
@@ -321,7 +323,7 @@ func selectEnqueueSmallShuffled(st *selectWaitState, mp *mState) {
 	for k := 0; k < st.count; k++ {
 		si := *(*int)(unsafe.Add(ordPtr, uintptr(k)*intSz))
 		sg := (*sudog)(unsafe.Add(base, uintptr(si)*sgSz))
-		if sg.isSend {
+		if sg.isSend() {
 			sg.ch.sendq.enqueue(sg)
 		} else {
 			sg.ch.recvq.enqueue(sg)
@@ -549,12 +551,13 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
 	var st *selectWaitState
-	if gp != nil && gp.cachedSelect != nil && !gp.cachedSelectInUse {
-		gp.cachedSelectInUse = true
-		st = gp.cachedSelect
+	if gp != nil && (gp.flags&(gFlagHasCachedSelect|gFlagCachedSelectUse)) == gFlagHasCachedSelect {
+		gp.setFlag(gFlagCachedSelectUse)
+		st = (*selectWaitState)(gp.fn)
 		st.count = 0
 		rtAtomicStoreRelaxed32(&st.won, 0)
 		rtAtomicStoreRelaxed32(&st.done, 0)
+		rtAtomicStoreRelaxedPtr(&st.winner, nil)
 	} else {
 		st = selectAllocStateSlow(gp)
 	}
@@ -585,9 +588,12 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			sg = acquireSudog()
 			*(**sudog)(unsafe.Add(st.extra, uintptr(st.count-selectInlineSudogCap)*ptrSz)) = sg
 		}
-		sg.g, sg.ch, sg.elem = gp, (*rtChan)(c.ch), c.val
-		sg.isSelect, sg.isSend = true, c.dir == 1
-		sg.selectWon, sg.selectDone, sg.caseIdx = &st.won, &st.done, idx
+		sg.g, sg.ch, sg.elem, sg.selectState = gp, (*rtChan)(c.ch), c.val, st
+		meta := uint32(idx) & sudogMetaCaseMask
+		if c.dir == 1 {
+			meta |= sudogMetaSendBit
+		}
+		sg.completed, sg.meta = 0, meta
 		st.count++
 	}
 
@@ -612,7 +618,7 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		} else {
 			sg = *(**sudog)(unsafe.Add(st.extra, uintptr(i-selectInlineSudogCap)*ptrSz))
 		}
-		if sg.isSend {
+		if sg.isSend() {
 			sg.ch.sendq.enqueue(sg)
 		} else {
 			sg.ch.recvq.enqueue(sg)
@@ -626,7 +632,7 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
 		}
 		var frameRaw unsafe.Pointer
-		if !gp.inlineLeafInUse {
+		if !gp.hasFlag(gFlagInlineLeaf) {
 			frameRaw = initInlineSelectLeaf(gp, st)
 		} else {
 			frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))

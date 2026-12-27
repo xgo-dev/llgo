@@ -32,6 +32,8 @@ type schedStructBudget struct {
 	maxFieldOffsets map[string]int64
 	// multipleOf asserts total struct size is a multiple of cache-line stride.
 	multipleOf int64
+	// requireZeroPad asserts total_padding == 0 B across all struct fields and tail.
+	requireZeroPad bool
 }
 
 // 64-bit scheduler struct size ceilings enforced by TestSchedCostStructSizeBudget.
@@ -39,18 +41,22 @@ type schedStructBudget struct {
 // updating the measured baseline and justifying the per-G / cache-line impact.
 var schedStructBudgets64 = []schedStructBudget{
 	{
-		goirName:  "runtime.g",
-		shortName: "g",
-		maxSize:   360, // Fits in the 384-byte GC size class today; target compaction <= 224B.
-		align:     8,
-		maxFieldOffsets: map[string]int64{
-			"allNext": 136, // rtAllocG clears [0, offsetof(g.allNext)) on reuse.
+		goirName:       "runtime.g",
+		shortName:      "g",
+		maxSize:        224, // Fits in the 256-byte GC size class (down from 360B / 384B class).
+		align:          8,
+		requireZeroPad: true,
+		requiredOffsets: map[string]int64{
+			"gcFrame":    0,
+			"rootFrame":  8,
+			"inlineWait": 96,
+			"inlineLeaf": 152,
 		},
 	},
 	{
 		goirName:   "runtime.pState",
 		shortName:  "pState",
-		maxSize:    2688, // 21 x 128B cache lines (head/tail/counters + 256-slot runq + isolated pTimers).
+		maxSize:    2688, // 21 x 128B cache lines (head/tail/counters+gFree + 256-slot runq + isolated pTimers).
 		align:      8,
 		multipleOf: 128,
 		requiredOffsets: map[string]int64{
@@ -59,6 +65,8 @@ var schedStructBudgets64 = []schedStructBudget{
 			"runqTail":  256,
 			"runq":      384,
 			"coroDelta": 2432,
+			"gFreeCnt":  2452,
+			"gFreeHead": 2456,
 			"timers":    2560,
 		},
 	},
@@ -83,16 +91,18 @@ var schedStructBudgets64 = []schedStructBudget{
 		},
 	},
 	{
-		goirName:  "runtime.sudog",
-		shortName: "sudog",
-		maxSize:   80,
-		align:     8,
+		goirName:       "runtime.sudog",
+		shortName:      "sudog",
+		maxSize:        56, // Down from 80B (selectState + packed completed/meta); 0B padding.
+		align:          8,
+		requireZeroPad: true,
 	},
 	{
-		goirName:  "runtime.gInlineLeaf",
-		shortName: "gInlineLeaf",
-		maxSize:   96,
-		align:     8,
+		goirName:       "runtime.gInlineLeaf",
+		shortName:      "gInlineLeaf",
+		maxSize:        72, // Down from 96B (16B cframeHeader + 32B frame + 24B buf); 0B padding.
+		align:          8,
+		requireZeroPad: true,
 	},
 	{
 		goirName:  "runtime.semaWaiter",
@@ -167,6 +177,22 @@ func findGoIRNamedStruct(pkg *goir.Package, fullName string) (goir.Type, bool) {
 		}
 	}
 	return goir.Type{}, false
+}
+
+func structTotalPadding(ty goir.Type) int64 {
+	var cursor, totalPad int64
+	for i := range ty.NumFields() {
+		f := ty.Field(i)
+		ft := ty.FieldType(i)
+		if f.Offset > cursor {
+			totalPad += f.Offset - cursor
+		}
+		cursor = f.Offset + ft.Size()
+	}
+	if ty.Size() > cursor {
+		totalPad += ty.Size() - cursor
+	}
+	return totalPad
 }
 
 func formatStructBreakdown(ty goir.Type) string {
@@ -263,6 +289,12 @@ func TestSchedCostStructSizeBudget(t *testing.T) {
 				if budget.multipleOf > 0 && goTy.Size()%budget.multipleOf != 0 {
 					t.Errorf("%s/%s: %s size=%dB is not a multiple of %dB",
 						tc.goos, tc.goarch, budget.goirName, goTy.Size(), budget.multipleOf)
+				}
+				if budget.requireZeroPad {
+					if pad := structTotalPadding(goTy); pad != 0 {
+						t.Errorf("%s/%s: %s total_padding=%dB, want 0B\n%s",
+							tc.goos, tc.goarch, budget.goirName, pad, formatStructBreakdown(goTy))
+					}
 				}
 
 				// Cross-check every GoIR field offset against both go/types and LIR physical layout.

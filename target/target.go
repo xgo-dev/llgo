@@ -140,6 +140,51 @@ func (s *Spec) IsLinux() bool {
 	return s != nil && s.info.Caps.Has(CapLinux)
 }
 
+// IsEmpty reports whether s is nil or has no core identification fields set.
+func (s *Spec) IsEmpty() bool {
+	return s == nil || (s.Name == "" && s.Triple == "" && s.GOOS == "" && s.GOARCH == "")
+}
+
+// FormatDetail returns format-specific metadata for firmware generation
+// (for example, UF2FamilyID when BinaryFormat is "uf2").
+func (s *Spec) FormatDetail() string {
+	if s == nil {
+		return ""
+	}
+	if s.BinaryFormat == "uf2" {
+		return s.UF2FamilyID
+	}
+	return ""
+}
+
+// Validate checks target field invariants that cannot be caught by JSON syntax alone.
+func (s *Spec) Validate() error {
+	if s == nil {
+		return fmt.Errorf("target: nil spec")
+	}
+	if s.WasmInitialMemory != 0 || s.WasmMaxMemory != 0 || s.WasmStackSize != 0 {
+		if s.GOOS != "wasip1" || s.GOARCH != "wasm" || s.WasmProfile != "w32" || s.WasmProvider != "wasi" {
+			return fmt.Errorf("wasm memory/stack settings require the w32/wasi profile")
+		}
+		for _, field := range []struct {
+			name  string
+			value uint64
+		}{
+			{"wasm-initial-memory", s.WasmInitialMemory},
+			{"wasm-max-memory", s.WasmMaxMemory},
+		} {
+			if field.value > 1<<32 || field.value%65536 != 0 {
+				return fmt.Errorf("%s must be a multiple of 65536 bytes and at most 4 GiB", field.name)
+			}
+		}
+		// Linear memory can span 4 GiB, but a wasm32 stack pointer cannot hold 2^32.
+		if s.WasmStackSize >= 1<<32 || s.WasmStackSize%16 != 0 {
+			return fmt.Errorf("wasm-stack-size must be a multiple of 16 bytes and below 4 GiB")
+		}
+	}
+	return nil
+}
+
 // IsWasm reports whether s targets WebAssembly (wasip1, js, or wasm32/64).
 // Uses an O(1) capability bit check on finalized specs and falls back to raw
 // GOOS/GOARCH/Triple fields on manually constructed specs before Finalize().

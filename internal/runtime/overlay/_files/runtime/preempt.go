@@ -272,7 +272,7 @@ func rtPreemptCheck() bool {
 		if rtPreemptYieldResumePC == 0 {
 			return false
 		}
-		gp.parked = false
+		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
 		// Force the next scheduler dispatch tick to poll timers/netpoll
 		// immediately only when a timer is due or netpoll has no active

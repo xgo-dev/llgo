@@ -27,8 +27,9 @@ type rtSelectResult struct {
 }
 
 type selectWaitState struct {
-	won           uint32 // Atomic claim guard (0 -> 1 in claimSudog)
-	done          uint32 // Atomic publish flag (0 -> 1 AFTER memmove/success/param)
+	won           uint32         // Atomic claim guard (0 -> 1 in claimSudog)
+	done          uint32         // Atomic publish flag (0 -> 1 AFTER memmove/winner)
+	winner        unsafe.Pointer // Atomic winning *sudog stored in claimSudog
 	count         int
 	smallExtraCap int
 	extraCap      int
@@ -171,9 +172,10 @@ func selectSeedRand(mp *mState) uint64 {
 //go:nosplit
 func selectAllocStateSlow(gp *g) *selectWaitState {
 	st := (*selectWaitState)(rtAllocZeroed(unsafe.Sizeof(selectWaitState{})))
-	if gp != nil && gp.cachedSelect == nil && !gp.cachedSelectInUse {
+	if gp != nil && gp.fn == nil && !gp.hasFlag(gFlagHasCachedSelect|gFlagCachedSelectUse) {
 		st.cached, st.ownerG = true, gp
-		gp.cachedSelect, gp.cachedSelectInUse = st, true
+		gp.fn = unsafe.Pointer(st)
+		gp.setFlag(gFlagHasCachedSelect | gFlagCachedSelectUse)
 	}
 	return st
 }
@@ -287,7 +289,7 @@ func selectTryCaseInline(c *rtSelectCase, mp *mState) (bool, bool) {
 
 //go:nosplit
 func initInlineSelectLeaf(gp *g, st *selectWaitState) unsafe.Pointer {
-	gp.inlineLeafInUse = true
+	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
 	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
 	f := (*leafSelectFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
@@ -297,15 +299,14 @@ func initInlineSelectLeaf(gp *g, st *selectWaitState) unsafe.Pointer {
 
 //go:nosplit
 func selectScrubInlineSudog(sg *sudog) {
-	sg.g, sg.next, sg.prev, sg.elem, sg.ch = nil, nil, nil, nil, nil
-	sg.selectWon, sg.selectDone = nil, nil
-	sg.caseIdx, sg.completed = 0, 0
-	sg.isSelect, sg.isSend, sg.success, sg.closed = false, false, false, false
+	sg.g, sg.next, sg.prev, sg.elem, sg.ch, sg.selectState = nil, nil, nil, nil, nil, nil
+	sg.completed, sg.meta = 0, 0
 }
 
 //go:nosplit
 func selectResetState(st *selectWaitState, mp *mState) {
 	st.count = 0
+	rtAtomicStoreRelaxedPtr(&st.winner, nil)
 	if st.extra != nil {
 		if st.extraOSBytes != 0 {
 			selectReleaseExtraOS(st, mp)
@@ -320,7 +321,7 @@ func selectResetState(st *selectWaitState, mp *mState) {
 	rtAtomicStoreRelaxed32(&st.won, 0)
 	rtAtomicStoreRelaxed32(&st.done, 0)
 	if st.cached && st.ownerG != nil {
-		st.ownerG.cachedSelectInUse = false
+		st.ownerG.clearFlag(gFlagCachedSelectUse)
 	}
 }
 
@@ -341,7 +342,7 @@ func selectCleanup(st *selectWaitState, winner *sudog, mp *mState) {
 		if sg != winner && sg.ch != nil {
 			ch := sg.ch
 			chanLockRaw(ch)
-			if sg.isSend {
+			if sg.isSend() {
 				ch.sendq.remove(sg)
 			} else {
 				ch.recvq.remove(sg)
@@ -380,15 +381,17 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if mp == nil {
 		mp = selectCurM()
 	}
-	winner := (*sudog)(rtAtomicLoadPtr(&gp.param))
-	rtAtomicStoreRelaxedPtr(&gp.param, nil)
+	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
+	rtAtomicStoreRelaxedPtr(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
 	if winner != nil {
-		chosen, recvOK, wasClosed = winner.caseIdx, winner.success, winner.closed
+		ws := rtAtomicLoadRelaxed32(&winner.completed)
+		chosen, recvOK, wasClosed = winner.caseIdx(), (ws&sudogSuccessBit) != 0, (ws&sudogClosedBit) != 0
 	}
 	f.st = nil
 	if gp != nil && frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
-		gp.inlineLeafInUse = false
+		gp.inlineLeaf.cframeRaw[1] = 0
+		gp.clearFlag(gFlagInlineLeaf)
 	}
 	n := st.count
 	if n <= selectInlineSudogCap {
@@ -401,7 +404,7 @@ func leafSelectResume(tls, frame, retOut unsafe.Pointer) int32 {
 			if sg != winner && sg.ch != nil {
 				ch := sg.ch
 				chanLockRaw(ch)
-				if sg.isSend {
+				if sg.isSend() {
 					ch.sendq.remove(sg)
 				} else {
 					ch.recvq.remove(sg)
@@ -502,11 +505,12 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 	}
 	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
 	var st *selectWaitState
-	if gp != nil && gp.cachedSelect != nil && !gp.cachedSelectInUse {
-		gp.cachedSelectInUse = true
-		st = gp.cachedSelect
+	if gp != nil && (gp.flags&(gFlagHasCachedSelect|gFlagCachedSelectUse)) == gFlagHasCachedSelect {
+		gp.setFlag(gFlagCachedSelectUse)
+		st = (*selectWaitState)(gp.fn)
 		rtAtomicStoreRelaxed32(&st.won, 0)
 		rtAtomicStoreRelaxed32(&st.done, 0)
+		rtAtomicStoreRelaxedPtr(&st.winner, nil)
 	} else {
 		st = selectAllocStateSlow(gp)
 	}
@@ -519,9 +523,12 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 			continue
 		}
 		sg := (*sudog)(sgPtr)
-		sg.g, sg.ch, sg.elem = gp, (*rtChan)(c.ch), c.val
-		sg.isSelect, sg.isSend = true, c.dir == 1
-		sg.selectWon, sg.selectDone, sg.caseIdx = &st.won, &st.done, i
+		sg.g, sg.ch, sg.elem, sg.selectState = gp, (*rtChan)(c.ch), c.val, st
+		meta := uint32(i) & sudogMetaCaseMask
+		if c.dir == 1 {
+			meta |= sudogMetaSendBit
+		}
+		sg.completed, sg.meta = 0, meta
 		sgPtr = unsafe.Add(sgPtr, sgSz)
 		cnt++
 	}
@@ -550,7 +557,7 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 	for i := 0; i < cnt; i++ {
 		sg := (*sudog)(sgPtr)
 		ch := sg.ch
-		if sg.isSend {
+		if sg.isSend() {
 			if ch.closed || ch.recvq.head != nil || int(ch.qcount) < ch.cap {
 				lockedReady |= uint32(1) << uint(i)
 			}
@@ -574,7 +581,7 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 		sgPtr = base
 		for i := 0; i < cnt; i++ {
 			sg := (*sudog)(sgPtr)
-			if sg.isSend {
+			if sg.isSend() {
 				sg.ch.sendq.enqueue(sg)
 			} else {
 				sg.ch.recvq.enqueue(sg)
@@ -590,7 +597,7 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 			rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
 		}
 		var frameRaw unsafe.Pointer
-		if !gp.inlineLeafInUse {
+		if !gp.hasFlag(gFlagInlineLeaf) {
 			frameRaw = initInlineSelectLeaf(gp, st)
 		} else {
 			frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))

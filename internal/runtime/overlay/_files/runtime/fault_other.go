@@ -1,8 +1,8 @@
-//go:build llgo && !darwin && !linux
+//go:build llgo && !darwin && !linux && !(windows && amd64)
 
 package runtime
 
-// Fallback fault-handling stubs for non-Unix targets (Windows, Wasm, embedded).
+// Fallback fault-handling stubs for targets without hardware fault redirection.
 // rtFaultInstall is called by debugSetPanicOnFault(true) on all platforms.
 
 var rtPanicOnFault bool

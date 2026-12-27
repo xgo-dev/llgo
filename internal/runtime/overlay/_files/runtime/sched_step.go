@@ -112,12 +112,17 @@ func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 //go:nosplit
 func rtStepGRunInitial(gp *g) {
 	defer ehCatchGoexit()
+	fn := gp.fn
+	gp.fn = nil
 	if gp.isFuncVal {
-		rtCallFuncVal0(gp.fn)
-	} else if gp.hasArg {
-		rtCallRawFn1(gp.fn, gp.arg)
+		rtCallFuncVal0(fn)
+	} else if gp.hasFlag(gFlagHasArg) {
+		arg := gp.inlineWait.elem
+		gp.inlineWait.elem = nil
+		gp.clearFlag(gFlagHasArg)
+		rtCallRawFn1(fn, arg)
 	} else {
-		rtCallRawFn0(gp.fn)
+		rtCallRawFn0(fn)
 	}
 }
 
@@ -162,7 +167,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 		status := rtCallResume(hdr.resume, unsafe.Pointer(t), af, retOut)
 		mp.scratchDirectNoRetFrame = nil
 		mp.scratchResumeStatus = status
-		if status != coroDone || isRoot || gp.goexitForceKill || t.suspFrame != nil {
+		if status != coroDone || isRoot || gp.hasFlag(gFlagGoexitForceKill) || t.suspFrame != nil {
 			return
 		}
 		if cursorOK {
@@ -195,9 +200,9 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g) {
 //
 //go:nosplit
 func rtCommitParkedG(mp *mState, gp *g) {
-	if !gp.parked {
+	if !gp.hasFlag(gFlagParked) {
 		gp.status = gRunnable
-		if gp.needWorkerM && mp != nil && mp.isMain {
+		if gp.hasFlag(gFlagNeedWorkerM) && mp != nil && mp.isMain {
 			globRunqPush(gp)
 			if rtMultiM != 0 {
 				rtWakeP()
@@ -227,7 +232,8 @@ func rtCommitParkedG(mp *mState, gp *g) {
 		return
 	}
 	rtAtomicStore32(&gp.parkState, gParkNone)
-	gp.parked, gp.waitReason, gp.status = false, waitReasonZero, gRunnable
+	gp.clearFlag(gFlagParked)
+	gp.waitReason, gp.status = waitReasonZero, gRunnable
 	var pp *pState
 	if mp != nil {
 		pp = (*pState)(mp.p)
@@ -272,7 +278,8 @@ func rtStepG(gp *g) {
 	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 	mp.activeLoop = true
 
-	gp.m, gp.status, gp.parked, gp.parkState = mp, gRunning, false, gParkNone
+	gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
+	gp.clearFlag(gFlagParked)
 	preemptTracked := false
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
 	if mp.preemptInStepG == 0 {
@@ -285,15 +292,15 @@ func rtStepG(gp *g) {
 		rtPreemptOnStepEndClear(mp)
 	}
 
-	if !gp.started {
-		gp.started = true
+	if !gp.hasFlag(gFlagStarted) {
+		gp.setFlag(gFlagStarted)
 		rtStepGRunInitial(gp)
 		susp := t.suspFrame
-		if gp.goexitForceKill {
+		if gp.hasFlag(gFlagGoexitForceKill) {
 			t.suspFrame = nil
 			rtFreeCoroChain(susp)
 			gp.gcFrame = nil
-			rtFinishG(gp)
+			rtFinishGOnM(mp, gp)
 		} else if susp != nil {
 			// Anchor on g.rootFrame FIRST, clear tls.suspFrame SECOND.
 			gp.rootFrame = susp
@@ -306,7 +313,7 @@ func rtStepG(gp *g) {
 			rtCommitParkedG(mp, gp)
 		} else {
 			gp.gcFrame = nil
-			rtFinishG(gp)
+			rtFinishGOnM(mp, gp)
 		}
 	} else if gp.rootFrame != nil {
 		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
@@ -321,7 +328,7 @@ func rtStepG(gp *g) {
 			susp := t.suspFrame
 			t.suspFrame = nil
 
-			if gp.goexitForceKill {
+			if gp.hasFlag(gFlagGoexitForceKill) {
 				// Unlink root/active FIRST, free SECOND.
 				root := gp.rootFrame
 				gp.rootFrame = nil
@@ -330,7 +337,7 @@ func rtStepG(gp *g) {
 				rtFreeCoroChain(root)
 				rtFreeCoroChain(susp)
 				gp.gcFrame = nil
-				rtFinishG(gp)
+				rtFinishGOnM(mp, gp)
 				break
 			}
 
@@ -360,7 +367,7 @@ func rtStepG(gp *g) {
 					rtFreeCoroChain(root)
 					ehFinishOrCrashUnwind(ex)
 					gp.gcFrame = nil
-					rtFinishG(gp)
+					rtFinishGOnM(mp, gp)
 					break
 				}
 				// parent has active defers: rethrow ex directly inside parent$resume.
@@ -411,7 +418,7 @@ func rtStepG(gp *g) {
 				rtClearRetBuf(mp)
 				rtFreeCoroChain(root)
 				gp.gcFrame = nil
-				rtFinishG(gp)
+				rtFinishGOnM(mp, gp)
 				break
 			}
 
@@ -428,7 +435,7 @@ func rtStepG(gp *g) {
 		mp.pendingUnwindEx = prevPendingEx
 	} else {
 		gp.gcFrame = nil
-		rtFinishG(gp)
+		rtFinishGOnM(mp, gp)
 	}
 
 	if preemptTracked {
@@ -454,7 +461,7 @@ func rtStepG(gp *g) {
 //
 //go:nosplit
 func rtStepOrDeferMain(mp *mState, gp *g) bool {
-	if mp != nil && mp.isMain && gp.needWorkerM {
+	if mp != nil && mp.isMain && gp.hasFlag(gFlagNeedWorkerM) {
 		globRunqPush(gp)
 		rtReleasePIdle(mp)
 		rtWakeP()
