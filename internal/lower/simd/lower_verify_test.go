@@ -93,7 +93,7 @@ func TestLowerSIMDCoreOpsAndLLVMVerify(t *testing.T) {
 				"shufflevector <4 x i32>",
 				"icmp eq <4 x i32>",
 				"llvm.fma.v4f32",
-				`"runtime.panicBoundsCode"`,
+				`"runtime.panicSimdImm"`,
 			} {
 				if !strings.Contains(ir, want) {
 					t.Errorf("IR missing %q:\n%s", want, ir)

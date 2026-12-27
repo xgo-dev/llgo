@@ -217,7 +217,9 @@ func IsFastNoUnwindMapLookup(mapT Type) bool {
 	kt := mapT.Key()
 	et := mapT.Elem()
 	const mapMaxDirectBytes int64 = 128
-	if !kt.Valid() || kt.Size() > mapMaxDirectBytes || (et.Valid() && et.Size() > mapMaxDirectBytes) {
+	ws := mapT.pkg.WordSize()
+	if !kt.Valid() || kt.Size() > mapMaxDirectBytes || kt.Align() > ws ||
+		(et.Valid() && (et.Size() > mapMaxDirectBytes || et.Align() > ws)) {
 		return false
 	}
 	switch kt.Kind() {

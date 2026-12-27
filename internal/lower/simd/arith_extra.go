@@ -108,11 +108,18 @@ func (e *Emitter) lowerRotate(cs callSpec, sh vecShape) (ssa.ValueID, bool) {
 	}
 	x, amt := cs.argVals[0], cs.argVals[1]
 	vecT := e.LIRFn.Value(x).TypeID
+	var amtVec ssa.ValueID
+	if cs.name == "RotateAllLeft" || cs.name == "RotateAllRight" {
+		sElem := e.coerceIntScalar(amt, e.intScalarType(sh.elemBits), false)
+		amtVec = e.LIRFn.AddValue(e.CurBlk, lir.OpSIMD, vecT, int64(lir.SIMDSplat), "", sElem)
+	} else {
+		amtVec = e.bitcast(amt, vecT)
+	}
 	hw := lir.HWFshl
-	if cs.name == "RotateRight" {
+	if cs.name == "RotateRight" || cs.name == "RotateAllRight" {
 		hw = lir.HWFshr
 	}
-	return e.LIRFn.AddValue(e.CurBlk, lir.OpHWIntrinsic, vecT, int64(hw), "", x, x, e.bitcast(amt, vecT)), true
+	return e.LIRFn.AddValue(e.CurBlk, lir.OpHWIntrinsic, vecT, int64(hw), "", x, x, amtVec), true
 }
 
 func (e *Emitter) lowerFunnelShift(cs callSpec, sh vecShape) (ssa.ValueID, bool) {
@@ -226,12 +233,15 @@ func (e *Emitter) lowerProducts(cs callSpec, sh vecShape) (ssa.ValueID, bool) {
 		posOrZero := e.LIRFn.AddValue(e.CurBlk, lir.OpSelect, xT, 0, "", pos, x, zero)
 		return e.LIRFn.AddValue(e.CurBlk, lir.OpSelect, xT, 0, "", neg, negX, posOrZero), true
 
-	case "MulWidenLo", "MulWidenEven":
+	case "MulWidenLo", "MulWidenHi", "MulWidenEven":
 		mask := make([]int, resSh.lanes)
 		for i := range mask {
-			if cs.name == "MulWidenEven" {
+			switch cs.name {
+			case "MulWidenEven":
 				mask[i] = 2 * i
-			} else {
+			case "MulWidenHi":
+				mask[i] = resSh.lanes + i
+			default:
 				mask[i] = i
 			}
 		}

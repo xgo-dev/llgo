@@ -40,6 +40,13 @@ func cpuSysctlbynameBytes(name, out []byte) int32 {
 //go:linkname cpuDoinit internal/cpu.doinit
 func cpuDoinit()
 
+//go:linkname cpuProcessOptions internal/cpu.processOptions
+func cpuProcessOptions(env string)
+
 func init() {
 	cpuDoinit()
+	godebugEnsureEnv()
+	if godebugEnvVal != "" {
+		cpuProcessOptions(godebugEnvVal)
+	}
 }

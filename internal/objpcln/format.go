@@ -138,6 +138,9 @@ func FormatGoFuncName(cguID, sym string) string {
 		return "runtime.main"
 	}
 	s := sym
+	if idx := strings.Index(s, ".__llgo_fmv_"); idx >= 0 {
+		s = s[:idx]
+	}
 	for {
 		switch {
 		case strings.HasSuffix(s, "$rescoro"):

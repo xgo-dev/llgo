@@ -101,10 +101,7 @@ func (e *Emitter) emitCheckedLaneIndex(idxVal ssa.ValueID, limit int) ssa.ValueI
 	e.LIRFn.SetBlock(e.CurBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bPanic, bOK})
 
 	e.CurBlk = bPanic
-	idx64 := e.coerceIntScalar(idxVal, e.I64T, false)
-	lim64 := e.LIRFn.AddValue(bPanic, lir.OpConstInt, e.I64T, int64(limit), "")
-	codeV := e.LIRFn.AddValue(bPanic, lir.OpConstInt, e.I8T, 0, "")
-	pCall := e.LIRFn.AddValue(bPanic, lir.OpCall, e.VoidT, int64(lir.CCGo), "runtime.panicBoundsCode", idx64, lim64, codeV)
+	pCall := e.LIRFn.AddValue(bPanic, lir.OpCall, e.VoidT, int64(lir.CCGo), "runtime.panicSimdImm")
 	if e.FinishPanicBlock != nil {
 		e.FinishPanicBlock(bPanic, pCall)
 	} else {
@@ -143,6 +140,20 @@ func (e *Emitter) lowerSetElem(cs callSpec) (ssa.ValueID, bool) {
 	vecT := e.LIRFn.Value(cs.argVals[0]).TypeID
 	idx := e.emitCheckedLaneIndex(cs.argVals[1], sh.lanes)
 	return e.LIRFn.AddValue(e.CurBlk, lir.OpSIMD, vecT, int64(lir.SIMDInsert), "", cs.argVals[0], cs.argVals[2], idx), true
+}
+
+func (e *Emitter) lowerBroadcastScalar(cs callSpec) (ssa.ValueID, bool) {
+	if len(cs.argVals) != 1 || len(cs.resTypes) != 1 {
+		return ssa.NoValue, false
+	}
+	if _, ok := shapeOf(cs.resTypes[0]); !ok {
+		return ssa.NoValue, false
+	}
+	dstT, err := e.LowerSSAType(cs.resTypes[0].ID())
+	if err != nil {
+		return ssa.NoValue, false
+	}
+	return e.LIRFn.AddValue(e.CurBlk, lir.OpSIMD, dstT, int64(lir.SIMDSplat), "", cs.argVals[0]), true
 }
 
 func (e *Emitter) lowerBroadcastLane0(cs callSpec) (ssa.ValueID, bool) {

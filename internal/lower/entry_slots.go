@@ -197,6 +197,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				allocT := fl.allocElemType(v)
 				if allocT.Size() > 0 && allocT.Size() <= maxStackSlotBytes {
 					slot := allocSlot(allocT.Size(), fmt.Sprintf("local_%d", v.ID()))
+					if align := allocT.Align(); align > fl.tl.wordSize {
+						fl.lirFn.Value(slot).AddFlags(lir.EncodeAlignFlag(align))
+					}
 					fl.preAllocSlot[v.ID()] = slot
 					if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
 						fl.registerStackRange(slot, 0, allocT)
@@ -206,6 +209,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				resTypes := fl.dataResultTypes(v)
 				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
 					slot := allocSlot(resTypes[0].Size(), fmt.Sprintf("agg_%d", v.ID()))
+					if align := resTypes[0].Align(); align > fl.tl.wordSize {
+						fl.lirFn.Value(slot).AddFlags(lir.EncodeAlignFlag(align))
+					}
 					fl.preAllocSlot[v.ID()] = slot
 					fl.registerStackRange(slot, 0, resTypes[0])
 				}
@@ -213,6 +219,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				resTypes := fl.dataResultTypes(v)
 				if len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
 					slot := allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("assert_%d", v.ID()))
+					if align := resTypes[0].Align(); align > fl.tl.wordSize {
+						fl.lirFn.Value(slot).AddFlags(lir.EncodeAlignFlag(align))
+					}
 					fl.preAllocSlot[v.ID()] = slot
 					fl.registerStackRange(slot, 0, resTypes[0])
 				}
@@ -333,7 +342,13 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				}
 			case goir.OpMakeClosure:
 				if !goir.IsZeroAllocClosure(v) && v.HasFlag(goir.FlagDStack) {
-					off := fl.tl.wordSize
+					envAlign := int64(1)
+					for i := range v.NumArgs() {
+						if a := max(v.Arg(i).Type().Align(), 1); a > envAlign {
+							envAlign = a
+						}
+					}
+					off := alignUp(fl.tl.wordSize, envAlign)
 					fieldOffs := make([]int64, v.NumArgs())
 					for i := range v.NumArgs() {
 						ft := v.Arg(i).Type()
@@ -341,9 +356,12 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						fieldOffs[i] = off
 						off += ft.Size()
 					}
-					totalSz := alignUp(off, fl.tl.wordSize)
+					totalSz := alignUp(off, max(fl.tl.wordSize, envAlign))
 					if totalSz > 0 && totalSz <= 4096 {
 						slot := allocSlot(totalSz, fmt.Sprintf("clo_%d", v.ID()))
+						if envAlign > fl.tl.wordSize {
+							fl.lirFn.Value(slot).AddFlags(lir.EncodeAlignFlag(envAlign))
+						}
 						fl.preAllocSlot[v.ID()] = slot
 						for i := range v.NumArgs() {
 							fl.registerStackRange(slot, fieldOffs[i], v.Arg(i).Type())

@@ -25,6 +25,9 @@ var linuxProcSelfAuxv = [...]byte{
 //go:linkname cpuDoinit internal/cpu.doinit
 func cpuDoinit()
 
+//go:linkname cpuProcessOptions internal/cpu.processOptions
+func cpuProcessOptions(env string)
+
 func linuxReadAuxvHWCap() (uint, bool) {
 	fd := rawSyscall5(sysNrOpenat, linuxAtFDCWD, uintptr(unsafe.Pointer(&linuxProcSelfAuxv[0])), 0, 0, 0)
 	if linuxSyscallErr(fd) {
@@ -60,4 +63,8 @@ func init() {
 		cpu.HWCap = hwcap
 	}
 	cpuDoinit()
+	godebugEnsureEnv()
+	if godebugEnvVal != "" {
+		cpuProcessOptions(godebugEnvVal)
+	}
 }

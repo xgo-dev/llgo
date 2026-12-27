@@ -71,7 +71,7 @@ func (oc *outlineCache) outlineIntrinsic(
 		if clean == "" {
 			clean = fmt.Sprintf("op%d_%d", orig.Op, orig.AuxInt)
 		}
-		leafSym = fmt.Sprintf("%sop_%s_%d", symbolPrefix, clean, oc.nextID)
+		leafSym = fmt.Sprintf("%s%sop_%s_%d", oc.cgu.ID, symbolPrefix, clean, oc.nextID)
 		oc.leaves[key] = leafSym
 
 		params := make([]lir.ParamSpec, len(paramTs))
@@ -84,7 +84,7 @@ func (oc *outlineCache) outlineIntrinsic(
 		}
 		leaf := oc.cgu.AddFunc(lir.FuncSpec{
 			Sym:      leafSym,
-			Linkage:  lir.LinkInternal,
+			Linkage:  lir.LinkOnceODR,
 			Vis:      lir.VisHidden,
 			Attr:     lir.AttrNoInline | lir.AttrNoUnwind,
 			Platform: lir.PlatformAttr{TargetFeatures: features},

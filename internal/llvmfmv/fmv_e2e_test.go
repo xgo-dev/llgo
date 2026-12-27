@@ -107,6 +107,7 @@ func runE2ECmd(t *testing.T, dir string, env []string, name string, args ...stri
 }
 
 func extractAsmFunc(asm, sym string) string {
+	asm = strings.ReplaceAll(asm, "\r\n", "\n")
 	for _, label := range []string{sym + ":", "_" + sym + ":"} {
 		idx := strings.Index(asm, "\n"+label)
 		start := -1
@@ -153,6 +154,9 @@ func clangCompileIR(t *testing.T, clangPath, triple, ir string, emitAsm bool) st
 	raw, err := os.ReadFile(outPath)
 	if err != nil {
 		t.Fatalf("read clang output: %v", err)
+	}
+	if emitAsm {
+		return strings.ReplaceAll(string(raw), "\r\n", "\n")
 	}
 	return string(raw)
 }
