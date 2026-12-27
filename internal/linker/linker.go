@@ -117,7 +117,7 @@ type Config struct {
 	Race                  bool
 	ASan                  bool
 	MSan                  bool
-	PthreadStackSize      int64 // Custom thread/Wasm stack size in bytes (0 uses platform default)
+	PthreadStackSize      int64 // Custom thread/Wasm/Windows PE stack reserve size in bytes (0 uses platform default)
 	PGOProfile            string
 	KeepSymbols           []string
 	ExportDynamic         bool
