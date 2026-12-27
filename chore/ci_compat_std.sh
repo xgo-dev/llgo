@@ -110,7 +110,7 @@ export GOWORK=off
 #   ./std/simd/internal/iface      - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/pkg        - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/simd       - internal helper under ./std/simd (GOEXPERIMENT=simd)
-#   ./go                           - builds & links cleanly; remaining runtime failures in escape-alloc, caller-traceback, hostlayout, and iface-forward-recover tests
+#   ./go                           - builds & links cleanly; remaining runtime failures in caller/traceback/stack-all, escape-alloc, defer/recover/rangefunc, reflect empty-field/hosttail, nointerface, init-order, and uintptrescapes tests
 #   ./go/escape                    - uses retired public builtin link target llgo.noescape (LLGO0106)
 #
 # WINDOWS_EXCLUDED_PKGS (excluded only on windows):

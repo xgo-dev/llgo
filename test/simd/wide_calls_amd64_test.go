@@ -102,7 +102,7 @@ func TestSIMD256Calls(t *testing.T) {
 	checkSIMD256Lanes(t, updated.Values[0], func(i int) float32 { return a[i]*b[i] + a[i] })
 	checkSIMD256Lanes(t, updated.Values[1], func(i int) float32 { return b[i] })
 	wantOffset, wantSize, wantAlign := uintptr(8), uintptr(80), uintptr(8)
-	if runtime.Compiler == "llgo" {
+	if wideCallsIsLLGO {
 		wantOffset, wantSize, wantAlign = 32, 128, 32
 	}
 	if unsafe.Offsetof(block.Values) != wantOffset || unsafe.Sizeof(block) != wantSize || unsafe.Alignof(block) != wantAlign {

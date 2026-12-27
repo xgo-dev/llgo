@@ -195,12 +195,12 @@ jobs:
           scope: compat-extras
           clang-version: ${{ steps.clang.outputs.clang-version }}
 
-      - name: Install shells for installer tests
+      - name: Install shells and GDB for installer and debug tests
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends zsh fish
+          sudo apt-get install -y --no-install-recommends zsh fish gdb
 
       - name: Build llgo and run active extra compatibility suites
         shell: bash

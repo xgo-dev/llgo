@@ -438,7 +438,7 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 		return pollParkDone, pollErrClosing
 	}
 	if e := rtPollCheckErr(pd, mode); e != pollNoError {
-		if !rtAtomicCasPtr(gpp, waitPtr, nil) && rtAtomicCasPtr(gpp, readyPtr, nil) && e != pollErrClosing {
+		if !rtAtomicCasPtr(gpp, waitPtr, nil) && e != pollErrClosing && rtAtomicCasPtr(gpp, readyPtr, nil) {
 			return pollParkDone, pollNoError
 		}
 		return pollParkDone, e

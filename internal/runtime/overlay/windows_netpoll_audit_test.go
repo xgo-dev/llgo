@@ -655,9 +655,8 @@ func TestWindowsFullRuntimeFiveColorGate(t *testing.T) {
 			// never emit GC heap allocations or unexpected $resume splits.
 			for _, sym := range []string{
 				"runtime.netpollWaitCanceled",
-				"runtime.winPollTrackComplete",
-				"runtime.winPollTrackConsume",
-				"runtime.winPollTrackReset",
+				"runtime.netpollResetCtx",
+				"runtime.netpollCloseCtx",
 			} {
 				fn := out.cgu.Func(sym)
 				if fn == nil {

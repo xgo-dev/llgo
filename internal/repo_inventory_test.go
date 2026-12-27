@@ -225,7 +225,7 @@ func parseCIStdExclusions(scriptPath string) (common []string, winOnly []string,
 var repoInventoryGapManifest = []inventoryGapEntry{
 	{id: "ci_std_enabled:./std/runtime/abicall", reason: "excluded in chore/ci_compat_std.sh: uses retired legacy LLGoFiles directive (LLGO0105)"},
 	{id: "ci_std_enabled:./std/simd", reason: "excluded in chore/ci_compat_std.sh: gated on GOEXPERIMENT=simd and portable simd Midway"},
-	{id: "ci_std_enabled:./go", reason: "excluded in chore/ci_compat_std.sh: builds cleanly; remaining runtime failures in escape-alloc, caller-traceback, hostlayout, and iface-forward-recover tests"},
+	{id: "ci_std_enabled:./go", reason: "excluded in chore/ci_compat_std.sh: builds cleanly; remaining runtime failures in caller/traceback/stack-all, escape-alloc, defer/recover/rangefunc, reflect empty-field/hosttail, nointerface, init-order, and uintptrescapes tests"},
 	{id: "ci_std_enabled:./go/escape", reason: "excluded in chore/ci_compat_std.sh: uses retired public builtin link target llgo.noescape (LLGO0106)"},
 	{id: "ci_std_enabled_windows:./std/runtime/pprof", reason: "excluded on windows in chore/ci_compat_std.sh: links C.llgo_cpu_profile_test_fault_recovery"},
 	{id: "ci_suite_enabled:test/cgo_root", reason: "deferred in chore/ci_compat_extras.sh: narrow.go unresolved C.narrow_s8 and legacy LLGoFiles testdata"},
@@ -356,15 +356,17 @@ func TestRepoSuiteInventoryRatchet(t *testing.T) {
 	simdPkgs, _ := discoverTestPkgsUnder(testDir, "simd")
 	cgoPkgs, _ := discoverTestPkgsUnder(testDir, "cgo")
 	e2ePkgs, _ := discoverTestPkgsUnder(testDir, "e2e")
+	debugPkgs, _ := discoverTestPkgsUnder(testDir, "debug")
 	checks = append(checks,
 		inventoryCheckResult{id: "ci_suite_enabled:test/e2e", passed: len(e2ePkgs) > 0 && strings.Contains(ciExtras, "./e2e/..."), detail: "test/e2e must be enabled"},
 		inventoryCheckResult{id: "ci_suite_enabled:test/cgo/c11", passed: slices.Contains(cgoPkgs, "./cgo/c11") && strings.Contains(ciExtras, "./cgo/c11"), detail: "test/cgo/c11 must be enabled"},
 		inventoryCheckResult{id: "ci_suite_enabled:test/cgo_root", passed: !strings.Contains(ciExtras, "- test/cgo (root pkg)"), detail: "deferred in ci_compat_extras.sh"},
+		inventoryCheckResult{id: "ci_suite_enabled:test/debug", passed: len(debugPkgs) > 0 && strings.Contains(ciExtras, "./debug") && !strings.Contains(ciExtras, "- test/debug/*"), detail: "test/debug must be enabled in ci_compat_extras.sh"},
 		inventoryCheckResult{id: "ci_suite_enabled:test/simd", passed: len(simdPkgs) > 0 && slices.Contains(simdPkgs, "./simd/archsimd") && !strings.Contains(ciExtras, "- test/simd & test/std/simd"), detail: "test/simd including archsimd must be enabled in ci_compat_extras.sh"},
 		inventoryCheckResult{id: "ci_suite_enabled:test/std/simd", passed: !commonSet["./std/simd"] && !strings.Contains(ciExtras, "- test/simd & test/std/simd"), detail: "excluded/deferred in CI scripts"},
 	)
 
-	t.Logf("repo suite inventory: test/std=%d test/go=%d test/simd=%d test/cgo=%d test/e2e=%d goroot_xfails=%d goroot_na=%d",
-		len(stdPkgs), len(goPkgs), len(simdPkgs), len(cgoPkgs), len(e2ePkgs), len(xfailEntries), len(naEntries))
+	t.Logf("repo suite inventory: test/std=%d test/go=%d test/simd=%d test/cgo=%d test/e2e=%d test/debug=%d goroot_xfails=%d goroot_na=%d",
+		len(stdPkgs), len(goPkgs), len(simdPkgs), len(cgoPkgs), len(e2ePkgs), len(debugPkgs), len(xfailEntries), len(naEntries))
 	enforceInventoryRatchet(t, "Repo Suite Inventory", checks, repoInventoryGapManifest)
 }
