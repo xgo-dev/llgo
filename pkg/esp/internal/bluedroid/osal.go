@@ -231,21 +231,36 @@ var (
 	semMu   sync.Mutex
 	sems    []*semaphore
 	semDead = make(map[uintptr]bool, 64)
+	// semFree lists the indices of deleted semaphores available for reuse.
+	// Handles must be recycled: lwIP creates and deletes a semaphore on
+	// every tcpip_api_call/netifapi call, and the C-side counter mirror is
+	// a fixed 256-slot table indexed by handle, so an ever-growing handle
+	// index wraps and aliases a live semaphore (observed as the SoftAP
+	// coex semaphore losing its count when station association started).
+	semFree []uintptr
 )
 
 func allocSem(max, init uint32) uintptr {
 	owner := curTaskValue()
 	semMu.Lock()
-	defer semMu.Unlock()
+	var idx uintptr
+	if n := len(semFree); n > 0 {
+		idx = semFree[n-1]
+		semFree = semFree[:n-1]
+		delete(semDead, idx)
+	} else {
+		sems = append(sems, &semaphore{})
+		idx = uintptr(len(sems))
+	}
 	if max == 0 {
 		max = 1
 	}
-	s := &semaphore{}
-	sems = append(sems, s)
-	cSemInit(uintptr(len(sems)), max, init)
-	h := uintptr(len(sems)) | handleTagS
+	cSemInit(idx, max, init)
+	h := idx | handleTagS
+	semMu.Unlock()
 	blkMu.Lock()
 	semOwner[h] = owner
+	delete(semParked, h)
 	blkMu.Unlock()
 	return h
 }
@@ -313,9 +328,17 @@ func semByHandle(h uintptr) *semaphore {
 }
 
 func freeSem(h uintptr) {
+	if h&handleTagS == 0 {
+		return
+	}
+	idx := h & handleIdx
 	semMu.Lock()
 	defer semMu.Unlock()
-	semDead[h] = true
+	if idx == 0 || int(idx) > len(sems) || semDead[idx] {
+		return
+	}
+	semDead[idx] = true
+	semFree = append(semFree, idx)
 }
 
 // semTake blocks up to tickMs milliseconds. The curTask save/restore is the
@@ -323,6 +346,26 @@ func freeSem(h uintptr) {
 // we park and may overwrite the package variable, so the parked frame owns
 // the restore.
 var semProbeCount [64]int
+
+// BlockDiag turns on slow-block diagnostics: a task parked in an OSAL
+// primitive for over a second prints a [stuck] line with the primitive,
+// handle and task identity, so a cooperative-scheduler wedge names the
+// primitive instead of just going silent.
+var blockDiag bool
+
+func SetBlockDiag(on bool) { blockDiag = on }
+
+var stuckTicks [4]uint32
+
+func stuckNote(slot int, what string, h, self uintptr) {
+	if !blockDiag {
+		return
+	}
+	stuckTicks[slot]++
+	if stuckTicks[slot]%1000 == 0 {
+		println("[stuck]", what, "h=", int(h), "self=", int(self), "ms=", int(stuckTicks[slot]))
+	}
+}
 
 func semTake(h uintptr, tickMs uint32) (ok bool) {
 	if h > 0 && h < 64 && semProbeCount[h] < 3 {
@@ -350,6 +393,7 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 				slotSet(prev)
 				return true
 			}
+			stuckNote(0, "sem", h, prev)
 			time.Sleep(queuePollSlice)
 		}
 	}
@@ -399,12 +443,25 @@ var (
 	mutexDead = make(map[uintptr]bool, 64)
 )
 
+var mutexFree []uintptr
+
 func allocMutex() uintptr {
 	mutexMu.Lock()
-	defer mutexMu.Unlock()
-	mutexes = append(mutexes, &mutex{})
-	h := uintptr(len(mutexes)) | handleTagM
+	var idx uintptr
+	if n := len(mutexFree); n > 0 {
+		idx = mutexFree[n-1]
+		mutexFree = mutexFree[:n-1]
+		delete(mutexDead, idx)
+		m := mutexes[idx-1]
+		m.owner = 0
+		m.count = 0
+	} else {
+		mutexes = append(mutexes, &mutex{})
+		idx = uintptr(len(mutexes))
+	}
+	h := idx | handleTagM
 	cMutInit(h)
+	mutexMu.Unlock()
 	return h
 }
 
@@ -422,9 +479,17 @@ func mutexByHandle(h uintptr) *mutex {
 }
 
 func freeMutex(h uintptr) {
+	if h&handleTagM == 0 {
+		return
+	}
+	idx := h & handleIdx
 	mutexMu.Lock()
 	defer mutexMu.Unlock()
-	mutexDead[h] = true
+	if idx == 0 || int(idx) > len(mutexes) || mutexDead[idx] {
+		return
+	}
+	mutexDead[idx] = true
+	mutexFree = append(mutexFree, idx)
 }
 
 // mutexLock implements xSemaphoreTake on a (recursive) mutex. tickMs==0 is
@@ -462,6 +527,13 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
+		owner := uintptr(0)
+		mutexMu.Lock()
+		if m := mutexByHandle(h); m != nil {
+			owner = m.owner
+		}
+		mutexMu.Unlock()
+		stuckNote(1, "mutex owner="+hexU(owner), h, self)
 		time.Sleep(queuePollSlice)
 	}
 }
@@ -549,9 +621,13 @@ func queueByHandle(h uintptr) *queue {
 }
 
 func freeQueue(h uintptr) {
+	if h&handleTagQ == 0 {
+		return
+	}
+	idx := h & handleIdx
 	queueMu.Lock()
 	defer queueMu.Unlock()
-	queueDead[h] = true
+	queueDead[idx] = true
 }
 
 // queueSend copies one item to the back (front=false) or front and wakes a
@@ -767,6 +843,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		}
 		// Zero-allocation sleep-poll (blob-task fiber - see semTake). The
 		// wake channel stays for senders to close; receivers just poll.
+		stuckNote(2, "qrecv", h, prev)
 		time.Sleep(queuePollSlice)
 	}
 }
@@ -1213,7 +1290,16 @@ func TaskStats() {
 
 // TimerStats prints the timer callback count and worst-case lateness.
 func TimerStats() {
-	println("bt-raw: timer fires=", timerFireCount, "max_late_us=", int64(timerMaxLate/time.Microsecond))
+	timerMu.Lock()
+	armed := 0
+	for _, t := range timers {
+		if !t.dead && t.armed {
+			armed++
+		}
+	}
+	timerMu.Unlock()
+	println("bt-raw: timer fires=", timerFireCount, "max_late_us=", int64(timerMaxLate/time.Microsecond),
+		"loops=", int(tsvcLoops), "armed=", armed)
 }
 
 var (
@@ -1347,6 +1433,7 @@ func timerService() {
 		if d < time.Millisecond {
 			d = time.Millisecond
 		}
+		stuckNote(3, "timersvc", 0, 0)
 		parkIdle()
 		// Sleep-poll only. The runtime time.NewTimer/Stop/Reset machinery
 		// races the runtime's own timer list across scheduling bubbles and

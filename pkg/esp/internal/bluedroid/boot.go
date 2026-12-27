@@ -25,7 +25,9 @@ func Boot() {
 	// fixed blocking-primitive tag strings).
 	taskSlots = make(map[uintptr]uintptr, 128)
 	semDead = make(map[uintptr]bool, 64)
+	semFree = nil
 	mutexDead = make(map[uintptr]bool, 64)
+	mutexFree = nil
 	queueDead = make(map[uintptr]bool, 64)
 	egDead = make(map[uintptr]bool, 64)
 	timers = make(map[uintptr]*timerState, 64)

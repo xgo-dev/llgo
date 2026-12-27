@@ -266,6 +266,13 @@ func ModemGrant() int32 { return modemGrant() }
 // TimerStats prints the OSAL timer service counters (fires, lateness).
 func TimerStats() { bluedroidTimerStats() }
 
+// BlockDiag turns on the bluedroid OSAL slow-block diagnostics ([stuck]
+// lines naming the primitive, handle and task identity of a parked task).
+func BlockDiag(on bool) { bluedroidBlockDiag(on) }
+
+//go:linkname bluedroidBlockDiag github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.SetBlockDiag
+func bluedroidBlockDiag(on bool)
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
