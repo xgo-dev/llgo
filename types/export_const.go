@@ -24,11 +24,12 @@ type objectMeta struct {
 	noCallback     bool
 	uintptrEscapes bool
 	weak           bool
+	noInterface    bool
 }
 
 func (m objectMeta) hasAny() bool {
 	return m.hasLink || m.storage != StorageDefault ||
-		m.nonBlocking || m.noEscape || m.noCallback || m.uintptrEscapes || m.weak
+		m.nonBlocking || m.noEscape || m.noCallback || m.uintptrEscapes || m.weak || m.noInterface
 }
 
 func (m objectMeta) clone() objectMeta {
@@ -60,6 +61,7 @@ func (m objectMeta) toObject(raw gotypes.Object) *Object {
 		noCallback:     cp.noCallback,
 		uintptrEscapes: cp.uintptrEscapes,
 		weak:           cp.weak,
+		noInterface:    cp.noInterface,
 	}
 }
 
@@ -129,6 +131,7 @@ func writeFuncMeta(buf *bytes.Buffer, oh *Object) {
 		writeBool(buf, false)
 		writeBool(buf, false)
 		writeBool(buf, false)
+		writeBool(buf, false)
 		return
 	}
 	writeOptLinkSpec(buf, oh.hasLink, oh.link)
@@ -137,6 +140,7 @@ func writeFuncMeta(buf *bytes.Buffer, oh *Object) {
 	writeBool(buf, oh.noCallback)
 	writeBool(buf, oh.uintptrEscapes)
 	writeBool(buf, oh.weak)
+	writeBool(buf, oh.noInterface)
 }
 
 func writeOptLinkSpec(buf *bytes.Buffer, has bool, ls LinkSpec) {
@@ -426,12 +430,17 @@ func (r *binReader) readFuncMeta() (objectMeta, error) {
 	if err != nil {
 		return objectMeta{}, err
 	}
+	noIface, err := r.readBool()
+	if err != nil {
+		return objectMeta{}, err
+	}
 	m := objectMeta{
 		nonBlocking:    nb,
 		noEscape:       ne,
 		noCallback:     nc,
 		uintptrEscapes: ue,
 		weak:           weak,
+		noInterface:    noIface,
 	}
 	if ls != nil {
 		m.hasLink = true

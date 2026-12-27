@@ -564,7 +564,7 @@ func (a *analyzeState) drainWorklists() {
 				if fs.Sym == "" {
 					continue
 				}
-				if retainAll || fs.IsRoot || (a.allMTActivated && !fs.IsDecl && isMethodFuncSym(fs.Sym)) {
+				if retainAll || fs.IsRoot || (a.allMTActivated && !fs.IsDecl && !fs.NoInterface && isMethodFuncSym(fs.Sym)) {
 					a.markFuncReachable(fs.Sym)
 				}
 			}

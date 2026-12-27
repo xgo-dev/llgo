@@ -17,7 +17,7 @@ import (
 
 const (
 	exportMagic   = "LLGOEX01"
-	exportVersion = uint64(6)
+	exportVersion = uint64(7)
 )
 
 // ExportVersion returns the canonical L1 ExportData binary format version.
@@ -65,6 +65,7 @@ type ExportFunc struct {
 	NoCallback     bool
 	UintptrEscapes bool
 	Weak           bool
+	NoInterface    bool
 }
 
 // ExportType is one decoded type entry from L1 ExportData.
@@ -304,7 +305,7 @@ func objectHasLLGoMeta(o *Object) bool {
 	if o == nil {
 		return false
 	}
-	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback || o.uintptrEscapes || o.weak
+	return o.hasLink || o.storage != StorageDefault || o.nonBlocking || o.noEscape || o.noCallback || o.uintptrEscapes || o.weak || o.noInterface
 }
 
 func typeHasMethodLLGoMeta(pkg *Package, tn *gotypes.TypeName) bool {
@@ -563,6 +564,7 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			NoCallback:     fm.noCallback,
 			UintptrEscapes: fm.uintptrEscapes,
 			Weak:           fm.weak,
+			NoInterface:    fm.noInterface,
 		}
 		out.funcs[i] = decodedFunc{name: name, typeIdx: uint32(tIdx), meta: fm}
 	}
@@ -650,6 +652,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 				NoEscape:       fm.noEscape,
 				NoCallback:     fm.noCallback,
 				UintptrEscapes: fm.uintptrEscapes,
+				Weak:           fm.weak,
+				NoInterface:    fm.noInterface,
 			}
 		}
 		out.summary.Types[i] = ExportType{

@@ -279,6 +279,9 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 			}
 		}
 
+		if f.IsNoInterface() {
+			continue
+		}
 		mk := methodSlotKeyForFunc(p, f)
 		if mk == "" {
 			continue

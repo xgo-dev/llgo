@@ -110,6 +110,13 @@ func bindAndValidateDirectives(
 					}
 				}
 
+			case directive.KindGoNoInterface:
+				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok && fnDecl.Recv != nil {
+					if fn := idx.funcObjByDecl[fnDecl]; fn != nil {
+						ensureObj(fn).noInterface = true
+					}
+				}
+
 			case directive.KindGoUintptrEscapes, directive.KindGoUintptrKeepAlive:
 				if fnDecl, ok := d.Target.(*ast.FuncDecl); ok {
 					if fn := idx.funcObjByDecl[fnDecl]; fn != nil {

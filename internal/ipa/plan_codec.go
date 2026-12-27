@@ -15,7 +15,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 11
+const planCodecVersion uint32 = 12
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table

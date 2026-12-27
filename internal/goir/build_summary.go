@@ -291,10 +291,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	unimportableMain := pkgPath == "main" && !boxedMethods[sym] && !f.IsExported()
 
 	fs := FuncSummary{
-		Sym:    sym,
-		IsRoot: isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
+		Sym:         sym,
+		IsRoot:      isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
+		NoInterface: f.IsNoInterface(),
 	}
-	if !f.IsDecl() {
+	if !f.IsDecl() && !f.IsNoInterface() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
 	}
 	symAttrs := rtcontract.Lookup(sym)

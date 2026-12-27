@@ -159,6 +159,7 @@ type Object struct {
 	noCallback     bool
 	uintptrEscapes bool
 	weak           bool
+	noInterface    bool
 }
 
 func (o *Object) GoObject() gotypes.Object {
@@ -210,6 +211,7 @@ func (o *Object) IsNoEscape() bool       { return o != nil && o.noEscape }
 func (o *Object) IsNoCallback() bool     { return o != nil && o.noCallback }
 func (o *Object) IsUintptrEscapes() bool { return o != nil && o.uintptrEscapes }
 func (o *Object) IsWeak() bool           { return o != nil && o.weak }
+func (o *Object) IsNoInterface() bool    { return o != nil && o.noInterface }
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {

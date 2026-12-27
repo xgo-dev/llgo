@@ -506,6 +506,10 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyExported
 					case directive.KindLLGoInternalWeak:
 						pol |= PolicyWeak
+					case directive.KindGoNoInterface:
+						if d.Recv != nil {
+							pol |= PolicyNoInterface
+						}
 					}
 				}
 				if obj := b.tpkg.Object(fn); obj != nil {
@@ -520,6 +524,9 @@ func (b *pkgBuilder) indexDeclarations() {
 					}
 					if obj.IsWeak() {
 						pol |= PolicyWeak
+					}
+					if obj.IsNoInterface() {
+						pol |= PolicyNoInterface
 					}
 				}
 				if hasNoPreemptComment(d.Doc) {

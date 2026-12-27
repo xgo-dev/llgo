@@ -66,7 +66,7 @@ func (a *analyzeState) indexPkgMethodKeys(pkgPath string, s *goir.RawSummary) {
 	var byKey map[string][]string
 	for i := range s.Funcs {
 		fs := &s.Funcs[i]
-		if fs.IsDecl || fs.Sym == "" {
+		if fs.IsDecl || fs.NoInterface || fs.Sym == "" {
 			continue
 		}
 		mk, ok := methodKeyForSym(fs.Sym, pkgPath)
@@ -302,7 +302,7 @@ func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
 	}
 	for i := range s.Funcs {
 		fs := &s.Funcs[i]
-		if !fs.IsDecl && isMethodFuncSym(fs.Sym) {
+		if !fs.IsDecl && !fs.NoInterface && isMethodFuncSym(fs.Sym) {
 			a.markFuncReachable(fs.Sym)
 		}
 	}
@@ -370,7 +370,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 			fn.IsWeak() ||
 			isInitFuncSym(pkgPath, sym) ||
 			sym == "main.main" ||
-			(needsAllMT && isMethodFuncSym(sym)) {
+			(needsAllMT && !fn.IsNoInterface() && isMethodFuncSym(sym)) {
 			enqueue(sym)
 		}
 	}

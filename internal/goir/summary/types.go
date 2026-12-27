@@ -169,6 +169,7 @@ type FuncSummary struct {
 	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
 	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
+	NoInterface         bool            // //go:nointerface method omitted from runtime RTTI method tables and itabs
 	Escape              LocalEscape     // Local parameter & closure-env escape masks
 	FactoryReturnType   string          // Concrete type returned via interface (e.g. "*sha256.digest")
 	InlineCost          int32           // Estimated instruction cost for inlining

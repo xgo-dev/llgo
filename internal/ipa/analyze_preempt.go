@@ -290,7 +290,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 			}
 			for i := range s.Funcs {
 				fs := &s.Funcs[i]
-				if fs.IsDecl || !isMethodFuncSym(fs.Sym) {
+				if fs.IsDecl || fs.NoInterface || !isMethodFuncSym(fs.Sym) {
 					continue
 				}
 				if nk, ok := methodRecvNamedKey(fs.Sym); ok {
@@ -401,7 +401,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 			}
 			for i := range s.Funcs {
 				fs := &s.Funcs[i]
-				if !fs.IsDecl && isMethodFuncSym(fs.Sym) {
+				if !fs.IsDecl && !fs.NoInterface && isMethodFuncSym(fs.Sym) {
 					markFunc(fs.Sym)
 				}
 			}

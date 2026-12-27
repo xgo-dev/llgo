@@ -126,6 +126,7 @@ func (f Func) BlockAt(i int) Block        { return Block{fn: f.rec, id: ssa.Bloc
 func (f Func) Value(id ssa.ValueID) Value { return Value{fn: f.rec, id: id} }
 func (f Func) IsNoInline() bool           { return f.rec.policy&PolicyNoInline != 0 }
 func (f Func) IsNoSplit() bool            { return f.rec.policy&PolicyNoSplit != 0 }
+func (f Func) IsNoInterface() bool        { return f.rec != nil && f.rec.policy&PolicyNoInterface != 0 }
 func (f Func) IsNoWriteBarrier() bool     { return f.rec.policy&PolicyNoWriteBarrier != 0 }
 func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEscapes != 0 }
 func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }

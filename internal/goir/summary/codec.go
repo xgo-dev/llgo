@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 2
+const rawSummaryCodecVersion uint32 = 3
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 	return bincodec.PackBits8(
@@ -251,6 +251,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.InlineCandidate,
 		fs.SuppressLoopPreempt,
 		fs.LoopsNoSuspend,
+		fs.NoInterface,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -410,7 +411,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	b, rt := r.ReadUint8(), r.ReadUint8()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x3ff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x7ff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -426,6 +427,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.InlineCandidate = flags&(1<<7) != 0
 	fs.SuppressLoopPreempt = flags&(1<<8) != 0
 	fs.LoopsNoSuspend = flags&(1<<9) != 0
+	fs.NoInterface = flags&(1<<10) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
