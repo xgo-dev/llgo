@@ -137,6 +137,14 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	//   - Step 3: M_X executes rtAcquireIdlePPostCheck (rolls P back + re-wakes M_A
 	//     unless mutant omits post-check or omits re-waking granted M_A).
 	if s.pOwner == 4 {
+		// Mutant: Yielder checks !rtHasIdleP() while speculative non-worker X
+		// transiently holds P (pOwner==4) before rtAcquireIdlePPostCheck, exits
+		// handoff early, and clears rtPWorkHandWaiters (handTarget=spHandNone).
+		if mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP && s.handTarget == spHandWorker {
+			emit("Yielder:mutantExitHandoffEarlyOnNoIdleP", func(ns *spFairState) {
+				ns.handTarget = spHandNone
+			})
+		}
 		for i := uint8(0); i < 3; i++ {
 			if s.prod[i] == spProdFastTempHold {
 				if s.grantM >= 0 && s.prod[s.grantM] == spProdWokenP {

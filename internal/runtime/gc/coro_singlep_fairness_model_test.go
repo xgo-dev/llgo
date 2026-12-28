@@ -37,6 +37,7 @@ const (
 	spMutantRollbackOmitsReWakeGranted
 	spMutantSpeculativeAcquireAcksWorkerHandoff
 	spMutantBusyZeroIdleTimeExpiresGrant
+	spMutantYielderBreaksWorkerHandoffOnNoIdleP
 )
 
 const (
