@@ -23,3 +23,12 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 func linuxEpollPwaitCall(epfd, evPtr, maxEv, timeout uintptr) uintptr {
 	return rawSyscall6(sysNrEpollPwait, epfd, evPtr, maxEv, timeout, 0, 0)
 }
+
+//go:nosplit
+func linuxAllThreadsDirectSyscall(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
+	r := rawSyscall6(trap, a1, a2, a3, a4, a5, a6)
+	if linuxSyscallErr(r) {
+		return ^uintptr(0), 0, -r
+	}
+	return r, 0, 0
+}

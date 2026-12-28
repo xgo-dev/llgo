@@ -227,13 +227,12 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 			t.Fatalf("4-way blocking select allocated %d times across %d hops, want exact 0", got, hops)
 		}
 		effAssertZeroCFrameGrowth(t, "Select4WayBlocking", before, after)
-		reusedDelta := after.reused - before.reused
-		if reusedDelta < uint64(hops) {
-			t.Fatalf("4-way blocking select cframe reusedDelta=%d across %d hops, want >= %d",
-				reusedDelta, hops, hops)
+		if allocDelta := after.poolAllocs - before.poolAllocs; allocDelta != 0 {
+			t.Fatalf("4-way blocking select cframe poolAllocs=%d across %d hops, want exact 0 (inline leaf)",
+				allocDelta, hops)
 		}
-		t.Logf("Select4WayBlocking(%d): mallocs=0 inUse=(%d->%d) osBytes=%d reusedDelta=%d",
-			hops, before.inUse, after.inUse, after.osBytes, reusedDelta)
+		t.Logf("Select4WayBlocking(%d): mallocs=0 inUse=(%d->%d) osBytes=%d poolAllocs=0",
+			hops, before.inUse, after.inUse, after.osBytes)
 	})
 
 	t.Run("SyncPoolSteadyStateZeroAllocZeroCFrameGrowth", func(t *testing.T) {

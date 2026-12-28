@@ -469,12 +469,12 @@ func entersyscall() {
 	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		rtEnterSyscallEnableMultiMSlow()
 	}
-	if p := ehActivePanicPtr(); p != nil {
-		mp.activePanic = p
+	if mp.ehPanic != nil {
+		mp.activePanic = mp.ehPanic
 	}
 	rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 		rtSysmonWake()
 	}
 }

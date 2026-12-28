@@ -36,12 +36,14 @@ type darwinKeventT struct {
 }
 
 var (
-	darwinKQ             int32 = -1
-	darwinNetpollWakeSig uint32
-	darwinPollEvents     [64]darwinKeventT
-	darwinBootEv         [2]darwinKeventT
-	darwinBootOut        [2]darwinKeventT
-	darwinScratchPoll    darwinTimespec
+	darwinKQ              int32 = -1
+	darwinNetpollWakeSig  uint32
+	darwinPollEvents      [128]darwinKeventT
+	darwinPollEventsBlock [128]darwinKeventT
+	darwinBootEv          [2]darwinKeventT
+	darwinBootOut         [2]darwinKeventT
+	darwinZeroTimespec    darwinTimespec
+	darwinScratchPoll     darwinTimespec
 )
 
 //go:nosplit
@@ -187,21 +189,22 @@ func netpollBreak() {
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func netpollFinishDarwinMany(kq, n int32, nonBlocking bool, delayNs int64, callerM, mp *mState, hadP, returnFirst bool) (*g, int, int, bool) {
-	var readyGs [128]*g
+func netpollFinishDarwinMany(kq, n int32, nonBlocking, isBlock bool, delayNs int64, callerM, mp *mState, hadP, returnFirst bool) (*g, int, int, bool) {
+	events := &darwinPollEvents
+	if isBlock {
+		events = &darwinPollEventsBlock
+	}
+	var readyGs [256]*g
 	nReady := 0
 	var delta int32
 	gotBreak := false
 	for i := int32(0); i < n; i++ {
-		ev := &darwinPollEvents[i]
+		ev := &events[i]
 		if ev.filter == darwinEvfiltUser {
 			gotBreak = true
-			if nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-				if !darwinTriggerWakeup(kq) {
-					rtAtomicStore32(&darwinNetpollWakeSig, 0)
-				}
-			} else {
-				rtAtomicStore32(&darwinNetpollWakeSig, 0)
+			rtAtomicXchg32(&darwinNetpollWakeSig, 0)
+			if !isBlock && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+				netpollBreak()
 			}
 			continue
 		}
@@ -238,13 +241,21 @@ func netpollFinishDarwinMany(kq, n int32, nonBlocking bool, delayNs int64, calle
 			rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
 			return nil, 0, 0, true
 		}
-		rtAtomicStore32(&rtNetpollBusy, 0)
+		if isBlock {
+			rtAtomicStore32(&rtNetpollBusyPad.blockBusy, 0)
+		} else {
+			rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
+		}
 		if hadP {
 			rtEnsurePForGo(mp)
 		}
 		return nil, 0, 0, false
 	}
-	rtAtomicStore32(&rtNetpollBusy, 0)
+	if isBlock {
+		rtAtomicStore32(&rtNetpollBusyPad.blockBusy, 0)
+	} else {
+		rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
+	}
 	dispM := callerM
 	if dispM == nil {
 		dispM = mp
@@ -282,20 +293,43 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	if delayNs == 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
 		return nil, 0, 0
 	}
-	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
-		return nil, 0, 0
-	}
-	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
-		return nil, 0, 0
+	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
+	isBlock := delayNs != 0
+	events := &darwinPollEvents
+	if !isBlock {
+		if rtAtomicLoadRelaxed32(&rtNetpollBusyPad.busy) != 0 || !rtAtomicCas32(&rtNetpollBusyPad.busy, 0, 1) {
+			return nil, 0, 0
+		}
+		if rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+			rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
+			return nil, 0, 0
+		}
+	} else {
+		events = &darwinPollEventsBlock
+		if !rtAtomicCas32(&rtNetpollBusyPad.blockBusy, 0, 1) {
+			for {
+				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 ||
+					rtPollWaiterCount() == 0 ||
+					(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
+					return nil, 0, 0
+				}
+				if rtAtomicLoadRelaxed32(&rtNetpollBusyPad.blockBusy) == 0 &&
+					rtAtomicCas32(&rtNetpollBusyPad.blockBusy, 0, 1) {
+					break
+				}
+				rtProcPause()
+			}
+			if rtPollWaiterCount() == 0 ||
+				(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
+				rtAtomicStore32(&rtNetpollBusyPad.blockBusy, 0)
+				return nil, 0, 0
+			}
+		}
 	}
 	rtAtomicStoreRelaxed32(&rtNetpollGen, rtAtomicLoadRelaxed32(&rtNetpollGen)+1)
-	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
 	var tsp *darwinTimespec
 	if nonBlocking {
-		darwinScratchPoll.sec = 0
-		darwinScratchPoll.nsec = 0
-		tsp = &darwinScratchPoll
+		tsp = &darwinZeroTimespec
 	} else if delayNs > 0 {
 		sec := delayNs / 1_000_000_000
 		nsec := delayNs % 1_000_000_000
@@ -325,12 +359,12 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	var delta int32
 	for {
 		if mp != nil {
-			if p := ehActivePanicPtr(); p != nil {
-				mp.activePanic = p
+			if mp.ehPanic != nil {
+				mp.activePanic = mp.ehPanic
 			}
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 		}
-		n := darwinKevent(kq, nil, 0, unsafe.Pointer(&darwinPollEvents[0]), int32(len(darwinPollEvents)), tsp)
+		n := darwinKevent(kq, nil, 0, unsafe.Pointer(&events[0]), int32(len(events)), tsp)
 		if mp != nil {
 			rtExitIdleM(mp)
 			if mp.activePanic != nil {
@@ -341,7 +375,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			break
 		}
 		if n > 2 {
-			firstG, wakeN, nr, retry := netpollFinishDarwinMany(kq, n, nonBlocking, delayNs, callerM, mp, hadP, returnFirst)
+			firstG, wakeN, nr, retry := netpollFinishDarwinMany(kq, n, nonBlocking, isBlock, delayNs, callerM, mp, hadP, returnFirst)
 			if retry {
 				continue
 			}
@@ -349,15 +383,12 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		}
 		gotBreak := false
 		for i := int32(0); i < n; i++ {
-			ev := &darwinPollEvents[i]
+			ev := &events[i]
 			if ev.filter == darwinEvfiltUser {
 				gotBreak = true
-				if nonBlocking && delayNs != rtNetpollZeroOwned && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-					if !darwinTriggerWakeup(kq) {
-						rtAtomicStore32(&darwinNetpollWakeSig, 0)
-					}
-				} else {
-					rtAtomicStore32(&darwinNetpollWakeSig, 0)
+				rtAtomicXchg32(&darwinNetpollWakeSig, 0)
+				if !isBlock && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
+					netpollBreak()
 				}
 				continue
 			}
@@ -412,7 +443,11 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			break
 		}
 	}
-	rtAtomicStore32(&rtNetpollBusy, 0)
+	if isBlock {
+		rtAtomicStore32(&rtNetpollBusyPad.blockBusy, 0)
+	} else {
+		rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
+	}
 	if nReady == 0 {
 		if hadP {
 			rtEnsurePForGo(mp)
@@ -429,6 +464,20 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		}
 	}
 	canClaim := returnFirst && dispM != nil && dispM.p != nil
+	if nReady == 1 {
+		var firstG *g
+		wakeN := 0
+		if canClaim && rtPollTryClaimDirect(dispM, g0) {
+			firstG = g0
+		} else if goreadyNoWake(g0, false) {
+			wakeN = 1
+		}
+		rtPollAdjustWaiters(delta)
+		if hadP {
+			rtEnsurePForGo(mp)
+		}
+		return firstG, wakeN, 1
+	}
 	globBudget := rtPollBatchGlobBudget(nReady)
 	var firstG, globHead, globTail *g
 	var globN uint32

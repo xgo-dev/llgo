@@ -238,7 +238,9 @@ func (a *analyzeState) solveSafepointAndPanic(
 			}
 			if goir.IsNoReturnTrapSym(c) {
 				sp = true
-				pan = true
+				if goir.IsDirectPanicTrapSym(c) {
+					pan = true
+				}
 				continue
 			}
 			if cid, ok := funcID[c]; ok {

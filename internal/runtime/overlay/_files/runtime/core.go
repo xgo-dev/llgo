@@ -33,6 +33,19 @@ func (e errorString) Error() string { return "runtime error: " + string(e) }
 
 func rtRuntimeErrorPanic(msg string) { gopanic(errorString(msg)) }
 
+func rtRangeFuncPanic(code int) {
+	switch code {
+	case 1:
+		gopanic(errorString("range function continued iteration after function for loop body returned false"))
+	case 2:
+		gopanic(errorString("range function continued iteration after loop body panic"))
+	case 4:
+		gopanic(errorString("range function recovered a loop body panic and did not resume panicking"))
+	default:
+		gopanic(errorString("range function continued iteration after whole loop exit"))
+	}
+}
+
 type _type = abi.Type
 
 type rtype struct {

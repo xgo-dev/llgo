@@ -61,8 +61,6 @@ var (
 	rtPollInited           uint32
 	rtPollAll              *pollDesc // Unused (slabs are unmanaged non-GC memory); kept for gc_mark.go
 	rtPollFree             *pollDesc
-	rtPollWaiters          uint32 // Atomic count of parked netpoll waiters
-	rtNetpollBusy          uint32 // Atomic single-poller guard for netpollPoll
 	rtNetpollGen           uint32 // Atomic monotonic poll progress counter for sysmon stall detection
 	rtLeafPollWaitResumePC uintptr
 	rtPollReadySentinel    byte
@@ -81,23 +79,6 @@ func rtPollSlot(pd *pollDesc, mode int) *unsafe.Pointer {
 		return &pd.wg
 	}
 	return &pd.rg
-}
-
-//go:nosplit
-func rtPollWaiterCount() int { return int(rtAtomicLoadRelaxed32(&rtPollWaiters)) }
-
-//go:nosplit
-func rtPollAdjustWaiters(delta int32) {
-	if delta != 0 {
-		rtAtomicXadd32(&rtPollWaiters, delta)
-	}
-}
-
-//go:nosplit
-func rtPollBreakIfNoWaiters() {
-	if rtMultiM != 0 && rtPollWaiterCount() == 0 && rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		rtNetpollBreak()
-	}
 }
 
 //go:nosplit
@@ -121,6 +102,9 @@ func (pd *pollDesc) publishInfoLocked() {
 		info |= pollInfoExpiredWrite
 	}
 	rtAtomicStoreSeq32(&pd.atomicInfo, info)
+	// Full barrier orders seq/atomicInfo publication ahead of rtPollUnblockSlot's
+	// acquire-PC load on ARMv8.3, pairing with CASAL -> LDAR in rtPollTryPark.
+	rtAtomicFence()
 }
 
 //go:nosplit
@@ -361,7 +345,10 @@ func rtPollReset(ctx uintptr, mode int) int {
 	if err := rtPollCheckErr(pd, mode); err != pollNoError {
 		return err
 	}
-	rtAtomicStorePtr(rtPollSlot(pd, mode), nil)
+	gpp := rtPollSlot(pd, mode)
+	if rtAtomicLoadPtr(gpp) != nil {
+		rtAtomicStorePtr(gpp, nil)
+	}
 	return pollNoError
 }
 
@@ -430,10 +417,10 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 		rtProcPause()
 	}
 
-	// Recheck seq and atomicInfo AFTER publishing pdWait (Dekker pair with
-	// publishInfoLocked -> rtPollUnblockSlot in Close/Unblock/Deadline).
-	rtAtomicFence()
-	if rtAtomicLoad64(&pd.seq) != seq {
+	// Recheck seq and atomicInfo AFTER publishing pdWait (SC Dekker pair:
+	// CASAL(gpp) -> LDAR(seq)/LDAR(atomicInfo) pairs with publishInfoLocked's
+	// STLR(atomicInfo) -> fence -> rtPollUnblockSlot).
+	if rtAtomicLoadSeq64(&pd.seq) != seq {
 		rtAtomicCasPtr(gpp, waitPtr, nil)
 		return pollParkDone, pollErrClosing
 	}
@@ -468,23 +455,6 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 		return pollParkDone, e
 	}
 	return pollParkRetry, pollNoError
-}
-
-//go:nosplit
-func rtPollWakeIfNoOwner(t *tlsState, mp *mState) {
-	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
-		rtSysmonWake()
-	}
-	if rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
-		return
-	}
-	if mp != nil && mp.inWorkerLoop {
-		pp := (*pState)(t.p)
-		if pp != nil && pRunqEmpty(pp) && rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
-			return
-		}
-	}
-	rtWakeP()
 }
 
 //go:nosplit
@@ -705,13 +675,19 @@ func rtPollSetDeadline(ctx uintptr, d int64, mode int) {
 		return
 	}
 	rd0, wd0 := pd.rd, pd.wd
-	combo0 := rd0 > 0 && rd0 == wd0
+	newRD, newWD := rd0, wd0
 	if mode == 'r' || mode == 'r'+'w' {
-		pd.rd = deadline
+		newRD = deadline
 	}
 	if mode == 'w' || mode == 'r'+'w' {
-		pd.wd = deadline
+		newWD = deadline
 	}
+	if newRD == rd0 && newWD == wd0 {
+		pd.mu.unlock()
+		return
+	}
+	combo0 := rd0 > 0 && rd0 == wd0
+	pd.rd, pd.wd = newRD, newWD
 	pd.publishInfoLocked()
 	combo := pd.rd > 0 && pd.rd == pd.wd
 	rtMode := rtTimerPollRead

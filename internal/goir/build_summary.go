@@ -12,12 +12,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
-// IsNoReturnTrapSym reports whether sym is a non-returning panic/fatal trap
-// entrypoint whose call never returns normally.
-func IsNoReturnTrapSym(sym string) bool {
-	return rtcontract.Lookup(sym).Has(rtcontract.AttrNoReturn) || sym == "runtime.rtRangeFuncPanic"
-}
-
 // ComputeSummary computes a fresh canonical *RawSummary directly from p's
 // functions, types, globals, and existing Reach metadata (if any).
 func ComputeSummary(p *Package) *RawSummary {

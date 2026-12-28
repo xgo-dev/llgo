@@ -4,6 +4,67 @@ package runtime
 
 import "unsafe"
 
+type rtPollWaitersLine struct {
+	_     [128]byte
+	count uint32 // Atomic count of parked netpoll waiters
+	_     [124]byte
+}
+
+type rtNetpollBusyLine struct {
+	busy      uint32 // Atomic guard for non-blocking netpollPoll
+	_         [124]byte
+	blockBusy uint32 // Atomic guard for blocking / owner-held netpollPoll
+	_         [124]byte
+}
+
+var (
+	rtPollWaitersPad rtPollWaitersLine
+	rtNetpollBusyPad rtNetpollBusyLine
+)
+
+//go:nosplit
+func rtPollWaiterCount() int { return int(rtAtomicLoadRelaxed32(&rtPollWaitersPad.count)) }
+
+//go:nosplit
+func rtPollAdjustWaiters(delta int32) {
+	if delta != 0 {
+		rtAtomicXadd32(&rtPollWaitersPad.count, delta)
+	}
+}
+
+//go:nosplit
+func rtPollBreakIfNoWaiters() {
+	if rtMultiM != 0 && rtPollWaiterCount() == 0 && rtAtomicLoad32(&rtNetpollOwner) != 0 {
+		rtNetpollBreak()
+	}
+}
+
+//go:nosplit
+func rtPollWakeIfNoOwner(t *tlsState, mp *mState) {
+	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	if rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
+		return
+	}
+	if mp != nil && mp.inWorkerLoop {
+		pp := (*pState)(t.p)
+		if pp != nil {
+			if pRunqEmpty(pp) && rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
+				return
+			}
+			selfBit := uint64(1) << uint32(pp.id)
+			if (rtAtomicLoad64(&rtRunningPMask) &^ selfBit) != 0 {
+				return
+			}
+		}
+	}
+	if rtAtomicLoadSeq32(&rtSpinningMs) > 0 || !rtHasIdleP() {
+		return
+	}
+	rtWakeP()
+}
+
 // Batched netpoll readiness collection and direct-handoff goroutine dispatch.
 // Keeps all ready-goroutine buffers strictly stack-local (zero address-of
 // escapes and zero runtime.gcAlloc calls under //go:nosplit), coalesces
@@ -117,11 +178,26 @@ func rtPollBatchGlobBudget(nReady int) uint32 {
 	if nReady <= 1 || rtMultiM == 0 {
 		return 0
 	}
-	idle := rtIdlePCount()
+	idle := int(rtIdlePCount())
 	if idle <= 0 {
 		return 0
 	}
-	return uint32(idle)
+	if idle >= nReady-1 {
+		return uint32(nReady - 1)
+	}
+	shift := uint(1)
+	for (1<<shift) <= idle && shift < 6 {
+		shift++
+	}
+	keep := nReady >> shift
+	if keep < 1 {
+		keep = 1
+	}
+	share := nReady - keep
+	if share < idle {
+		share = idle
+	}
+	return uint32(share)
 }
 
 //go:nosplit
@@ -157,6 +233,12 @@ func rtPollFlushGlobBatch(head, tail *g, n uint32) {
 //
 //go:nosplit
 func netpollPollNonBlock(mp *mState) *g {
+	if mp != nil && mp.p != nil {
+		pp := (*pState)(mp.p)
+		if (pp.schedTick & 63) == 63 {
+			pp.schedTick++
+		}
+	}
 	if rtPollWaiterCount() == 0 {
 		return nil
 	}
@@ -164,7 +246,9 @@ func netpollPollNonBlock(mp *mState) *g {
 		return nil
 	}
 	firstG, wakeN, _ := netpollPollDispatch(0, mp, mp != nil && mp.p != nil)
-	if wakeN > 0 {
+	if wakeN >= 16 {
+		rtWakePN(wakeN)
+	} else if wakeN > 0 {
 		rtWakeP()
 	}
 	return firstG
@@ -205,24 +289,28 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	hasIdleP := rtHasIdleP()
 	if (done == nil || rtAtomicLoadSeq32(done) == 0) &&
 		rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
-		(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty())) {
+		(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() &&
+			(rtIdleWorkerCount() > 0 || !rtAnyStealableWork()))) {
 		firstG, wakeN, _ = netpollPollDispatch(delayNs, mp, true)
 	}
 	rtAtomicStorePtr(&rtNetpollOwnerM, nil)
 	exitingMain := mp.isMain && done != nil && rtAtomicLoadRelaxed32(done) != 0
-	multiWaiterSoleM := false
-	if firstG != nil && wakeN == 0 && rtPollWaiterCount() >= 2 {
-		if pp := (*pState)(mp.p); pp != nil {
-			selfBit := uint64(1) << uint32(pp.id)
-			multiWaiterSoleM = (rtAtomicLoad64(&rtRunningPMask) &^ selfBit) == 0
-		}
-	}
-	handoff := exitingMain || multiWaiterSoleM ||
-		(firstG != nil && rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0) ||
-		(firstG == nil && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyPNonEmpty()))
-	rtNetpollReleaseOwner(handoff)
 	if wakeN > 0 {
-		rtWakeP()
+		rtNetpollReleaseOwner(false)
+		if wakeN >= 16 {
+			rtWakePN(wakeN)
+		} else {
+			rtWakeP()
+		}
+		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+			rtWakeExtPoller()
+		}
+	} else {
+		handoff := exitingMain ||
+			(firstG != nil && rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0) ||
+			(firstG == nil && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
+				(rtIdleWorkerCount() == 0 && rtAnyStealableWork())))
+		rtNetpollReleaseOwner(handoff)
 	}
 	gcSTWCheck()
 	if firstG != nil && mp.p == nil {
