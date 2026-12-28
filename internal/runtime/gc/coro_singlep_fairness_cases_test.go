@@ -122,6 +122,16 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerHasP,
 		runqOrdActive: true, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
+	// Two concurrent yielders Y0 and Y1 in rtPWorkHandRing (handCount==2):
+	// one worker commit pops/acks ONLY Y0 (keeping handCount==1 for Y1 so
+	// speculative X still rolls back and Y1's worker gets P).
+	twoYielderPerRoundInit := spFairState{
+		mode: spModeTwoYielderPerRoundAck, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod:     [3]uint8{spProdYielding, spProdYielding, spProdFastPreChecked},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerIdle,
+		runqOrdActive: true, handTarget: spHandWorker, handCount: 2,
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -144,6 +154,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"14_FastPathStalePreCheckCommitAndRollback", fastStalePreCheckInit},
 		{"15_SpeculativeNonWorkerMustNotAckWorkerHandoff", speculativeHandoffAckInit},
 		{"16_BusyZeroIdleWindowDoesNotExpireResponsiveGrant", busyWindowGrantInit},
+		{"17_TwoConcurrentYieldersPerRoundAckIsolation", twoYielderPerRoundInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -183,6 +194,8 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_RollbackOmitsReWakeGranted", fastStalePreCheckInit, spMutantRollbackOmitsReWakeGranted, "", false, false, true},
 		{"Mutant_SpeculativeAcquireAcksWorkerHandoff", speculativeHandoffAckInit, spMutantSpeculativeAcquireAcksWorkerHandoff, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_YielderBreaksWorkerHandoffOnNoIdleP", speculativeHandoffAckInit, spMutantYielderBreaksWorkerHandoffOnNoIdleP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_WorkerHandoffSharesWaitersSeq", speculativeHandoffAckInit, spMutantWorkerHandoffSharesWaitersSeq, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_GlobalWorkHandSeqWakesBothYielders", twoYielderPerRoundInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1", false, false, false},
 		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

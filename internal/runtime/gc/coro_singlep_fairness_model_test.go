@@ -38,6 +38,8 @@ const (
 	spMutantSpeculativeAcquireAcksWorkerHandoff
 	spMutantBusyZeroIdleTimeExpiresGrant
 	spMutantYielderBreaksWorkerHandoffOnNoIdleP
+	spMutantWorkerHandoffSharesWaitersSeq
+	spMutantGlobalWorkHandSeqWakesBothYielders
 )
 
 const (
@@ -56,6 +58,7 @@ const (
 	spModeFastPathStalePreCheck   uint8 = 12
 	spModeSpeculativeHandoffAck   uint8 = 13
 	spModeBusyWindowGrant         uint8 = 14
+	spModeTwoYielderPerRoundAck   uint8 = 15
 )
 
 const (
@@ -126,6 +129,7 @@ type spFairState struct {
 	runqOrdActive     bool     // true in reverse-starve mode: ordinary Gs continuously refill runq
 	ordRuns           uint8    // bounded ordinary G slices run in reverse-starve mode
 	handTarget        uint8    // spHand* for current procA release handoff
+	handCount         uint8    // active yielders in rtPWorkHandRing (per-M workHandAck isolation)
 	turnParity        uint8    // 0/1 fair alternation between Worker turn and FIFO P-waiter turn
 	qLen              uint8    // entries currently in rtPWaitRing
 	q                 [3]uint8 // FIFO/LIFO queue of waiting slots
@@ -202,10 +206,12 @@ func (s spFairState) checkSafety() string {
 		return fmt.Sprintf("LOST_OVERFLOW_WAKE: qLen=%d cap=%d overflow=%d", s.qLen, s.capLimit(), s.overflowCount)
 	}
 	// 4. Non-tautological worker-handoff invariant: a speculative non-worker M2
-	// must never acknowledge rtPWorkHandWaiters and steal P while Yielder0 still
-	// awaits worker dispatch.
+	// must never steal a worker-handoff P while any yielder awaits worker commit.
 	if s.mode == spModeSpeculativeHandoffAck && s.prod[0] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0"
+	}
+	if s.mode == spModeTwoYielderPerRoundAck && s.prod[1] == spProdYielding && s.pOwner == 2 {
+		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1"
 	}
 	// 5. Non-tautological busy-window grant invariant: time spent with 0 idle Ps
 	// must never cause head B(1) to revoke a responsive grantee A(0).

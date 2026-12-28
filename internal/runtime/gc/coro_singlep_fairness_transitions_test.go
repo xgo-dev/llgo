@@ -137,13 +137,28 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	//   - Step 3: M_X executes rtAcquireIdlePPostCheck (rolls P back + re-wakes M_A
 	//     unless mutant omits post-check or omits re-waking granted M_A).
 	if s.pOwner == 4 {
-		// Mutant: Yielder checks !rtHasIdleP() while speculative non-worker X
-		// transiently holds P (pOwner==4) before rtAcquireIdlePPostCheck, exits
-		// handoff early, and clears rtPWorkHandWaiters (handTarget=spHandNone).
-		if mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP && s.handTarget == spHandWorker {
-			emit("Yielder:mutantExitHandoffEarlyOnNoIdleP", func(ns *spFairState) {
+		// Mutants: Yielder exits handoff early on speculative !rtHasIdleP() OR on
+		// an unrelated rtPWaitersSeq increment from a prior FIFO waiter completion.
+		if (mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP || mut == spMutantWorkerHandoffSharesWaitersSeq) && s.handTarget == spHandWorker {
+			emit("Yielder:mutantExitHandoffEarly", func(ns *spFairState) {
 				ns.handTarget = spHandNone
 			})
+		}
+		// Two concurrent yielders Y0, Y1 active (handCount==2): ONE worker commits
+		// an unrelated P and acknowledges ONLY Y0 (handCount: 2->1, keeping
+		// handTarget==spHandWorker for Y1!), unless global-seq mutant wakes BOTH!
+		if s.mode == spModeTwoYielderPerRoundAck && s.handCount == 2 {
+			emit("Worker1:commitP->ackOnlyY0", func(ns *spFairState) {
+				ns.prod[0] = spProdDone
+				if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
+					// Global counter falsely wakes BOTH Y0 and Y1!
+					ns.handCount = 0
+					ns.handTarget = spHandNone
+				} else {
+					ns.handCount = 1
+				}
+			})
+			return out
 		}
 		for i := uint8(0); i < 3; i++ {
 			if s.prod[i] == spProdFastTempHold {
@@ -400,7 +415,12 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 			emit("Worker:acquireP(procA)", func(ns *spFairState) {
 				ns.pOwner = 3
 				ns.freeWorker = spWorkerHasP
-				ns.handTarget = spHandNone
+				if ns.handCount > 1 {
+					ns.handCount--
+				} else {
+					ns.handCount = 0
+					ns.handTarget = spHandNone
+				}
 				for i := uint8(0); i < 3; i++ {
 					if ns.prod[i] == spProdYielding {
 						ns.prod[i] = spProdWaitingP
