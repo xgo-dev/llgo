@@ -7,261 +7,6 @@ import (
 	gotypes "go/types"
 )
 
-const (
-	fnvOffset64 uint64 = 14695981039346656037
-	fnvPrime64  uint64 = 1099511628211
-)
-
-func hashMixU64(h, v uint64) uint64 {
-	h ^= v
-	return h * fnvPrime64
-}
-
-func hashMixString(h uint64, s string) uint64 {
-	h = hashMixU64(h, uint64(len(s)))
-	for i := range len(s) {
-		h ^= uint64(s[i])
-		h *= fnvPrime64
-	}
-	return h
-}
-
-func hashTypeArgsDAG(args []gotypes.Type) uint64 {
-	memo := make(map[gotypes.Type]uint64)
-	h := hashMixU64(fnvOffset64, uint64(len(args)))
-	for _, arg := range args {
-		h = hashMixU64(h, hashTypeDAG(arg, memo))
-	}
-	return h
-}
-
-// hashTypeDAG computes a structural 64-bit hash over a go/types Type graph in
-// O(V+E) time by memoizing every visited pointer-identical type node, avoiding
-// exponential TypeString expansion on shared anonymous composite DAGs.
-func hashTypeDAG(t gotypes.Type, memo map[gotypes.Type]uint64) uint64 {
-	if t == nil {
-		return 0
-	}
-	u := gotypes.Unalias(t)
-	if h, ok := memo[u]; ok {
-		return h
-	}
-	// Mark in-progress to break recursive type cycles deterministically.
-	memo[u] = fnvOffset64 ^ 0x9e3779b97f4a7c15
-
-	var h uint64 = fnvOffset64
-	switch x := u.(type) {
-	case *gotypes.Basic:
-		h = hashMixU64(h, 1)
-		h = hashMixU64(h, uint64(x.Kind()))
-	case *gotypes.TypeParam:
-		h = hashMixU64(h, 2)
-		h = hashMixU64(h, uint64(x.Index()))
-		if obj := x.Obj(); obj != nil {
-			h = hashMixString(h, obj.Name())
-		}
-	case *gotypes.Named:
-		h = hashMixU64(h, 3)
-		if obj := x.Origin().Obj(); obj != nil {
-			if obj.Pkg() != nil {
-				h = hashMixString(h, obj.Pkg().Path())
-			}
-			h = hashMixString(h, obj.Name())
-			h = hashMixU64(h, uint64(obj.Pos()))
-		}
-		if ta := x.TypeArgs(); ta != nil {
-			h = hashMixU64(h, uint64(ta.Len()))
-			for i := range ta.Len() {
-				h = hashMixU64(h, hashTypeDAG(ta.At(i), memo))
-			}
-		} else if isLocalNamedType(x) {
-			h = hashMixU64(h, hashTypeDAG(x.Underlying(), memo))
-		}
-	case *gotypes.Pointer:
-		h = hashMixU64(h, 4)
-		h = hashMixU64(h, hashTypeDAG(x.Elem(), memo))
-	case *gotypes.Slice:
-		h = hashMixU64(h, 5)
-		h = hashMixU64(h, hashTypeDAG(x.Elem(), memo))
-	case *gotypes.Array:
-		h = hashMixU64(h, 6)
-		h = hashMixU64(h, uint64(x.Len()))
-		h = hashMixU64(h, hashTypeDAG(x.Elem(), memo))
-	case *gotypes.Chan:
-		h = hashMixU64(h, 7)
-		h = hashMixU64(h, uint64(x.Dir()))
-		h = hashMixU64(h, hashTypeDAG(x.Elem(), memo))
-	case *gotypes.Map:
-		h = hashMixU64(h, 8)
-		h = hashMixU64(h, hashTypeDAG(x.Key(), memo))
-		h = hashMixU64(h, hashTypeDAG(x.Elem(), memo))
-	case *gotypes.Struct:
-		h = hashMixU64(h, 9)
-		h = hashMixU64(h, uint64(x.NumFields()))
-		for i := range x.NumFields() {
-			f := x.Field(i)
-			h = hashMixString(h, f.Name())
-			if f.Embedded() {
-				h = hashMixU64(h, 1)
-			} else {
-				h = hashMixU64(h, 0)
-			}
-			h = hashMixString(h, x.Tag(i))
-			h = hashMixU64(h, hashTypeDAG(f.Type(), memo))
-		}
-	case *gotypes.Tuple:
-		h = hashMixU64(h, 10)
-		h = hashMixU64(h, uint64(x.Len()))
-		for i := range x.Len() {
-			h = hashMixU64(h, hashTypeDAG(x.At(i).Type(), memo))
-		}
-	case *gotypes.Signature:
-		h = hashMixU64(h, 11)
-		if x.Variadic() {
-			h = hashMixU64(h, 1)
-		}
-		h = hashMixU64(h, hashTypeDAG(x.Params(), memo))
-		h = hashMixU64(h, hashTypeDAG(x.Results(), memo))
-	case *gotypes.Interface:
-		h = hashMixU64(h, 12)
-		h = hashMixU64(h, uint64(x.NumMethods()))
-		for i := range x.NumMethods() {
-			m := x.Method(i)
-			h = hashMixString(h, m.Name())
-			h = hashMixU64(h, hashTypeDAG(m.Type(), memo))
-		}
-		h = hashMixU64(h, uint64(x.NumEmbeddeds()))
-		for i := range x.NumEmbeddeds() {
-			h = hashMixU64(h, hashTypeDAG(x.EmbeddedType(i), memo))
-		}
-	case *gotypes.Union:
-		h = hashMixU64(h, 13)
-		h = hashMixU64(h, uint64(x.Len()))
-		for i := range x.Len() {
-			tm := x.Term(i)
-			if tm.Tilde() {
-				h = hashMixU64(h, 1)
-			}
-			h = hashMixU64(h, hashTypeDAG(tm.Type(), memo))
-		}
-	}
-	memo[u] = h
-	return h
-}
-
-func identicalTypeArgsDAG(a, b []gotypes.Type) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	memo := make(map[[2]gotypes.Type]bool)
-	for i := range a {
-		if !identicalTypeDAG(a[i], b[i], memo) {
-			return false
-		}
-	}
-	return true
-}
-
-// identicalTypeDAG checks Go type identity over arbitrary DAG-shared composite
-// types in O(V+E) time by memoizing identical pairs.
-func identicalTypeDAG(a, b gotypes.Type, memo map[[2]gotypes.Type]bool) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	ua := gotypes.Unalias(a)
-	ub := gotypes.Unalias(b)
-	if ua == ub {
-		return true
-	}
-	pair := [2]gotypes.Type{ua, ub}
-	if prev, ok := memo[pair]; ok {
-		return prev
-	}
-	// Assume true while active to handle co-inductive cycles; overwrite on return.
-	memo[pair] = true
-	eq := false
-	switch xa := ua.(type) {
-	case *gotypes.Basic:
-		if xb, ok := ub.(*gotypes.Basic); ok {
-			eq = xa.Kind() == xb.Kind()
-		}
-	case *gotypes.TypeParam:
-		eq = false
-	case *gotypes.Named:
-		if xb, ok := ub.(*gotypes.Named); ok {
-			if xa.Origin().Obj() == xb.Origin().Obj() {
-				ta, tb := xa.TypeArgs(), xb.TypeArgs()
-				if (ta == nil || ta.Len() == 0) && (tb == nil || tb.Len() == 0) {
-					eq = identicalTypeDAG(xa.Underlying(), xb.Underlying(), memo)
-				} else if ta != nil && tb != nil && ta.Len() == tb.Len() {
-					eq = true
-					for i := range ta.Len() {
-						if !identicalTypeDAG(ta.At(i), tb.At(i), memo) {
-							eq = false
-							break
-						}
-					}
-				}
-			}
-		}
-	case *gotypes.Pointer:
-		if xb, ok := ub.(*gotypes.Pointer); ok {
-			eq = identicalTypeDAG(xa.Elem(), xb.Elem(), memo)
-		}
-	case *gotypes.Slice:
-		if xb, ok := ub.(*gotypes.Slice); ok {
-			eq = identicalTypeDAG(xa.Elem(), xb.Elem(), memo)
-		}
-	case *gotypes.Array:
-		if xb, ok := ub.(*gotypes.Array); ok {
-			eq = xa.Len() == xb.Len() && identicalTypeDAG(xa.Elem(), xb.Elem(), memo)
-		}
-	case *gotypes.Chan:
-		if xb, ok := ub.(*gotypes.Chan); ok {
-			eq = xa.Dir() == xb.Dir() && identicalTypeDAG(xa.Elem(), xb.Elem(), memo)
-		}
-	case *gotypes.Map:
-		if xb, ok := ub.(*gotypes.Map); ok {
-			eq = identicalTypeDAG(xa.Key(), xb.Key(), memo) && identicalTypeDAG(xa.Elem(), xb.Elem(), memo)
-		}
-	case *gotypes.Struct:
-		if xb, ok := ub.(*gotypes.Struct); ok && xa.NumFields() == xb.NumFields() {
-			eq = true
-			for i := range xa.NumFields() {
-				fa, fb := xa.Field(i), xb.Field(i)
-				if fa.Name() != fb.Name() || fa.Embedded() != fb.Embedded() || xa.Tag(i) != xb.Tag(i) ||
-					(!fa.Exported() && fa.Pkg() != fb.Pkg()) ||
-					!identicalTypeDAG(fa.Type(), fb.Type(), memo) {
-					eq = false
-					break
-				}
-			}
-		}
-	case *gotypes.Tuple:
-		if xb, ok := ub.(*gotypes.Tuple); ok && xa.Len() == xb.Len() {
-			eq = true
-			for i := range xa.Len() {
-				if !identicalTypeDAG(xa.At(i).Type(), xb.At(i).Type(), memo) {
-					eq = false
-					break
-				}
-			}
-		}
-	case *gotypes.Signature:
-		if xb, ok := ub.(*gotypes.Signature); ok && xa.Variadic() == xb.Variadic() {
-			eq = identicalTypeDAG(xa.Params(), xb.Params(), memo) &&
-				identicalTypeDAG(xa.Results(), xb.Results(), memo)
-		}
-	default:
-		eq = gotypes.Identical(ua, ub)
-	}
-	memo[pair] = eq
-	return eq
-}
-
 func constBool(info *gotypes.Info, expr ast.Expr) (bool, bool) {
 	if info == nil || expr == nil {
 		return false, false
@@ -305,7 +50,13 @@ func stmtTerminatesWithLabel(st ast.Stmt, label string, info *gotypes.Info, goto
 		}
 		return x.Else != nil && stmtTerminates(x.Body, info, gotoTargets) && stmtTerminates(x.Else, info, gotoTargets)
 	case *ast.ForStmt:
-		return x.Cond == nil && !hasBreakTargeting(x.Body, label)
+		alwaysTrue := x.Cond == nil
+		if !alwaysTrue {
+			if b, ok := constBool(info, x.Cond); ok && b {
+				alwaysTrue = true
+			}
+		}
+		return alwaysTrue && !hasReachableBranchTargeting(x.Body, token.BREAK, label, info, gotoTargets)
 	case *ast.SelectStmt:
 		if x.Body == nil {
 			return false
@@ -313,7 +64,7 @@ func stmtTerminatesWithLabel(st ast.Stmt, label string, info *gotypes.Info, goto
 		if len(x.Body.List) == 0 {
 			return true
 		}
-		if hasBreakTargeting(x.Body, label) {
+		if hasReachableBranchTargeting(x.Body, token.BREAK, label, info, gotoTargets) {
 			return false
 		}
 		for _, item := range x.Body.List {
@@ -324,7 +75,7 @@ func stmtTerminatesWithLabel(st ast.Stmt, label string, info *gotypes.Info, goto
 		}
 		return true
 	case *ast.SwitchStmt:
-		if x.Body == nil || hasBreakTargeting(x.Body, label) {
+		if x.Body == nil || hasReachableBranchTargeting(x.Body, token.BREAK, label, info, gotoTargets) {
 			return false
 		}
 		clauses := make([]*ast.CaseClause, 0, len(x.Body.List))
@@ -357,7 +108,7 @@ func stmtTerminatesWithLabel(st ast.Stmt, label string, info *gotypes.Info, goto
 		}
 		return true
 	case *ast.TypeSwitchStmt:
-		if x.Body == nil || hasBreakTargeting(x.Body, label) {
+		if x.Body == nil || hasReachableBranchTargeting(x.Body, token.BREAK, label, info, gotoTargets) {
 			return false
 		}
 		hasDefault := false
@@ -404,8 +155,8 @@ func stmtListTerminates(stmts []ast.Stmt, info *gotypes.Info, gotoTargets map[st
 			continue
 		}
 		if terminated {
-			if ls, ok := st.(*ast.LabeledStmt); ok && ls.Label != nil && gotoTargets[ls.Label.Name] {
-				terminated = stmtTerminates(ls, info, gotoTargets)
+			if matched := firstGotoTargetInLabelStack(st, gotoTargets); matched != nil {
+				terminated = stmtTerminates(matched, info, gotoTargets)
 			}
 			continue
 		}
@@ -414,6 +165,20 @@ func stmtListTerminates(stmts []ast.Stmt, info *gotypes.Info, gotoTargets map[st
 		}
 	}
 	return terminated
+}
+
+func firstGotoTargetInLabelStack(st ast.Stmt, gotoTargets map[string]bool) *ast.LabeledStmt {
+	cur := st
+	for {
+		ls, ok := cur.(*ast.LabeledStmt)
+		if !ok {
+			return nil
+		}
+		if ls.Label != nil && gotoTargets[ls.Label.Name] {
+			return ls
+		}
+		cur = ls.Stmt
+	}
 }
 
 func isPanicCall(expr ast.Expr, info *gotypes.Info) bool {
@@ -432,32 +197,56 @@ func isPanicCall(expr ast.Expr, info *gotypes.Info) bool {
 	return ok && bi.Name() == "panic"
 }
 
-func hasBreakTargeting(body *ast.BlockStmt, loopLabel string) bool {
+// hasReachableBranchTargeting reports whether body contains a reachable break
+// or continue statement targeting the enclosing construct (labeled loopLabel),
+// respecting constant if/for conditions and terminating statements.
+func hasReachableBranchTargeting(
+	body *ast.BlockStmt,
+	targetTok token.Token,
+	loopLabel string,
+	info *gotypes.Info,
+	gotoTargets map[string]bool,
+) bool {
 	if body == nil {
 		return false
 	}
 	found := false
-	var walk func(n ast.Node, nestedBreakable int)
-	walk = func(n ast.Node, nestedBreakable int) {
+	var walk func(n ast.Node, nested int)
+	var walkList func(stmts []ast.Stmt, nested int)
+	var walkDeadLabeled func(n ast.Node, nested int)
+
+	walkDeadLabeled = func(n ast.Node, nested int) {
 		if n == nil || found {
 			return
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
 			return
-		case *ast.BranchStmt:
-			if x.Tok == token.BREAK {
-				if x.Label == nil {
-					if nestedBreakable == 0 {
-						found = true
+		case *ast.LabeledStmt:
+			if x.Label != nil && gotoTargets[x.Label.Name] {
+				walk(x.Stmt, nested)
+				return
+			}
+			walkDeadLabeled(x.Stmt, nested)
+			return
+		case *ast.BlockStmt:
+			for i, st := range x.List {
+				if matched := firstGotoTargetInLabelStack(st, gotoTargets); matched != nil {
+					walk(matched.Stmt, nested)
+					if !stmtTerminates(matched, info, gotoTargets) {
+						walkList(x.List[i+1:], nested)
 					}
-				} else if loopLabel != "" && x.Label.Name == loopLabel {
-					found = true
+					continue
 				}
+				walkDeadLabeled(st, nested)
 			}
 			return
-		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-			nestedBreakable++
+		case *ast.ForStmt, *ast.RangeStmt:
+			nested++
+		case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			if targetTok == token.BREAK {
+				nested++
+			}
 		}
 		ast.Inspect(n, func(child ast.Node) bool {
 			if child == nil || found {
@@ -466,17 +255,118 @@ func hasBreakTargeting(body *ast.BlockStmt, loopLabel string) bool {
 			if child == n {
 				return true
 			}
-			walk(child, nestedBreakable)
+			walkDeadLabeled(child, nested)
 			return false
 		})
 	}
-	for _, st := range body.List {
-		walk(st, 0)
-		if found {
-			return true
+
+	walkList = func(stmts []ast.Stmt, nested int) {
+		terminated := false
+		for _, st := range stmts {
+			if st == nil || found {
+				continue
+			}
+			if terminated {
+				if matched := firstGotoTargetInLabelStack(st, gotoTargets); matched != nil {
+					terminated = false
+					walk(matched.Stmt, nested)
+					if stmtTerminates(matched, info, gotoTargets) {
+						terminated = true
+					}
+					continue
+				}
+				if stmtContainsLabel(st) {
+					walkDeadLabeled(st, nested)
+				}
+				continue
+			}
+			walk(st, nested)
+			if stmtTerminates(st, info, gotoTargets) {
+				terminated = true
+			}
 		}
 	}
-	return false
+
+	walk = func(n ast.Node, nested int) {
+		if n == nil || found {
+			return
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return
+		case *ast.BranchStmt:
+			if x.Tok == targetTok {
+				if x.Label == nil {
+					if nested == 0 {
+						found = true
+					}
+				} else if loopLabel != "" && x.Label.Name == loopLabel {
+					found = true
+				}
+			}
+			return
+		case *ast.BlockStmt:
+			walkList(x.List, nested)
+			return
+		case *ast.CaseClause:
+			walkList(x.Body, nested)
+			return
+		case *ast.CommClause:
+			walkList(x.Body, nested)
+			return
+		case *ast.LabeledStmt:
+			walk(x.Stmt, nested)
+			return
+		case *ast.IfStmt:
+			if b, ok := constBool(info, x.Cond); ok {
+				if b {
+					walk(x.Body, nested)
+					walkDeadLabeled(x.Else, nested)
+				} else {
+					walkDeadLabeled(x.Body, nested)
+					walk(x.Else, nested)
+				}
+				return
+			}
+			walk(x.Body, nested)
+			walk(x.Else, nested)
+			return
+		case *ast.ForStmt:
+			if b, ok := constBool(info, x.Cond); ok && !b {
+				walkDeadLabeled(x.Body, nested+1)
+				return
+			}
+			walk(x.Body, nested+1)
+			return
+		case *ast.RangeStmt:
+			walk(x.Body, nested+1)
+			return
+		case *ast.SwitchStmt:
+			next := nested
+			if targetTok == token.BREAK {
+				next++
+			}
+			walk(x.Body, next)
+			return
+		case *ast.TypeSwitchStmt:
+			next := nested
+			if targetTok == token.BREAK {
+				next++
+			}
+			walk(x.Body, next)
+			return
+		case *ast.SelectStmt:
+			next := nested
+			if targetTok == token.BREAK {
+				next++
+			}
+			walk(x.Body, next)
+			return
+		}
+	}
+
+	walkList(body.List, 0)
+	return found
 }
 
 func stmtContainsLabel(st ast.Stmt) bool {

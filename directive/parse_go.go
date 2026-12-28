@@ -100,11 +100,32 @@ func parseGoDirective(
 	add func(Directive),
 	bag *diag.Bag,
 ) {
-	name, ok := ParseGoCommentDirective(raw)
-	if !ok {
+	body, hasPrefix := strings.CutPrefix(raw, "//go:")
+	if !hasPrefix || body == "" {
 		return
 	}
-	body := strings.TrimPrefix(raw, "//go:")
+	if r, _ := utf8.DecodeRuneInString(body); r == utf8.RuneError || unicode.IsSpace(r) {
+		return
+	}
+	// Go function pragmas and linkname/wasm directives terminate their verb only
+	// at ASCII space ' ' or EOL (matching cmd/compile), whereas //go:embed and
+	// //go:cgo_* also accept ASCII tab '\t' after the directive name (matching
+	// packages/scan.go and cmd/compile's cgo_ prefix dispatch).
+	spaceName := body
+	if i := strings.IndexByte(body, ' '); i >= 0 {
+		spaceName = body[:i]
+	}
+	name := spaceName
+	if i := strings.IndexAny(body, " \t"); i >= 0 {
+		wsName := body[:i]
+		switch wsName {
+		case "embed", "cgo_import_dynamic", "cgo_import_static", "cgo_ldflag":
+			name = wsName
+		}
+	}
+	if name == "" {
+		return
+	}
 	args := strings.Fields(body[len(name):])
 
 	switch name {

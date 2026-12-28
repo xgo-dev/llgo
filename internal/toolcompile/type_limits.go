@@ -101,11 +101,11 @@ func checkCompileTypeLimits(
 	}
 
 	var walker *genericReachWalker
-	checkShallow := func(pos token.Pos, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type) {
+	checkShallow := func(pos token.Pos, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type, localNamed map[*gotypes.Named]*gotypes.Named) {
 		if t == nil {
 			return
 		}
-		t = substituteType(walker.ctxt, t, subst, nil)
+		t = substituteType(walker.ctxt, t, subst, nil, localNamed)
 		if t == nil || containsTypeParam(t, nil) {
 			return
 		}
@@ -168,17 +168,17 @@ func checkCompileTypeLimits(
 	}
 
 	walker = makeGenericReachWalker(fset, files, tpkg, info, fallbackImp, nil,
-		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, reportPos token.Pos, isLocal bool) {
+		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, localNamed map[*gotypes.Named]*gotypes.Named, reportPos token.Pos, isLocal bool) {
 			switch x := n.(type) {
 			case *ast.ValueSpec:
 				for _, name := range x.Names {
 					if obj := curInfo.Defs[name]; obj != nil {
-						checkShallow(reportPos, obj.Type(), subst)
+						checkShallow(reportPos, obj.Type(), subst, localNamed)
 					}
 				}
 			case *ast.TypeSpec:
 				if obj := curInfo.Defs[x.Name]; obj != nil {
-					checkShallow(reportPos, obj.Type(), subst)
+					checkShallow(reportPos, obj.Type(), subst, localNamed)
 				}
 			case *ast.Field:
 				if x.Type != nil {
@@ -187,26 +187,26 @@ func checkCompileTypeLimits(
 						if isLocal {
 							pos = x.Type.Pos()
 						}
-						checkShallow(pos, tv.Type, subst)
+						checkShallow(pos, tv.Type, subst, localNamed)
 					}
 				}
 			case *ast.ChanType:
 				if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
-					checkShallow(reportPos, tv.Type, subst)
+					checkShallow(reportPos, tv.Type, subst, localNamed)
 				}
 			case *ast.MapType:
 				if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
-					checkShallow(reportPos, tv.Type, subst)
+					checkShallow(reportPos, tv.Type, subst, localNamed)
 				}
 			case *ast.ArrayType:
 				if x.Len != nil {
 					if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
-						checkShallow(reportPos, tv.Type, subst)
+						checkShallow(reportPos, tv.Type, subst, localNamed)
 					}
 				}
 			case *ast.Ident:
 				if inst, ok := curInfo.Instances[x]; ok && inst.Type != nil {
-					sub := substituteType(walker.ctxt, inst.Type, subst, nil)
+					sub := substituteType(walker.ctxt, inst.Type, subst, nil, localNamed)
 					checkDeep(reportPos, sub, make(map[gotypes.Type]bool))
 				}
 			}

@@ -143,4 +143,17 @@ func TestFilterDiagnosticsAndGoDirectiveParsingEdgeCases(t *testing.T) {
 	if len(lineAll) != 1 || lineAll[0].Kind != KindGoNoEscape || lineAll[0].LocalName != "f" || lineAll[0].Target == nil {
 		t.Fatalf("expected blank-line //go:noescape after //line to bind to f, got %+v", lineAll)
 	}
+
+	// Tab-separated //go:embed must still parse as KindGoEmbed (agreeing with
+	// packages.LoadGraph's TestLoadGraphEmbedTabAndBuildConstraints), while
+	// tab-separated //go:noinline\textra remains ignored as a plain comment.
+	embedTabSrc := "package p\nimport _ \"embed\"\n//go:embed\tdata/hello.txt\nvar msg string\n//go:noinline\textra\nvar x int\n"
+	_, embedTabFD := parseTestSource(t, embedTabSrc, "linux", "amd64", ScopeUser)
+	if ds := embedTabFD.Diagnostics(); len(ds) != 0 {
+		t.Fatalf("unexpected diagnostics for tab-separated //go:embed: %v", ds)
+	}
+	embedAll := embedTabFD.All()
+	if len(embedAll) != 1 || embedAll[0].Kind != KindGoEmbed || len(embedAll[0].Patterns) != 1 || embedAll[0].Patterns[0] != "data/hello.txt" {
+		t.Fatalf("expected single KindGoEmbed with pattern data/hello.txt, got %+v", embedAll)
+	}
 }

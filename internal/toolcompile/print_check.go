@@ -46,8 +46,8 @@ func checkPrintBuiltinArgs(
 	}
 
 	var walker *genericReachWalker
-	checkArgType := func(pos token.Pos, builtinName string, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type) {
-		t = substituteType(walker.ctxt, t, subst, nil)
+	checkArgType := func(pos token.Pos, builtinName string, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type, localNamed map[*gotypes.Named]*gotypes.Named) {
+		t = substituteType(walker.ctxt, t, subst, nil, localNamed)
 		if t == nil {
 			return
 		}
@@ -70,7 +70,7 @@ func checkPrintBuiltinArgs(
 	}
 
 	walker = makeGenericReachWalker(fset, files, tpkg, info, fallbackImp, pkgContainsPrint,
-		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, reportPos token.Pos, _ bool) {
+		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, localNamed map[*gotypes.Named]*gotypes.Named, reportPos token.Pos, _ bool) {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return
@@ -91,12 +91,12 @@ func checkPrintBuiltinArgs(
 				if len(call.Args) == 1 {
 					if tup, ok := tv.Type.(*gotypes.Tuple); ok {
 						for i := range tup.Len() {
-							checkArgType(reportPos, bi.Name(), tup.At(i).Type(), subst)
+							checkArgType(reportPos, bi.Name(), tup.At(i).Type(), subst, localNamed)
 						}
 						continue
 					}
 				}
-				checkArgType(reportPos, bi.Name(), tv.Type, subst)
+				checkArgType(reportPos, bi.Name(), tv.Type, subst, localNamed)
 			}
 		},
 	)
@@ -160,13 +160,18 @@ func typeListToSlice(tl *gotypes.TypeList) []gotypes.Type {
 	return out
 }
 
-func substituteTypeList(ctxt *gotypes.Context, tl *gotypes.TypeList, subst map[*gotypes.TypeParam]gotypes.Type) []gotypes.Type {
+func substituteTypeList(
+	ctxt *gotypes.Context,
+	tl *gotypes.TypeList,
+	subst map[*gotypes.TypeParam]gotypes.Type,
+	localNamed map[*gotypes.Named]*gotypes.Named,
+) []gotypes.Type {
 	if tl == nil || tl.Len() == 0 {
 		return nil
 	}
 	out := make([]gotypes.Type, tl.Len())
 	for i := range tl.Len() {
-		out[i] = substituteType(ctxt, tl.At(i), subst, nil)
+		out[i] = substituteType(ctxt, tl.At(i), subst, nil, localNamed)
 	}
 	return out
 }
@@ -176,6 +181,7 @@ func substituteType(
 	t gotypes.Type,
 	subst map[*gotypes.TypeParam]gotypes.Type,
 	seen map[gotypes.Type]gotypes.Type,
+	localNamed map[*gotypes.Named]*gotypes.Named,
 ) gotypes.Type {
 	if t == nil || len(subst) == 0 {
 		return t
@@ -204,15 +210,25 @@ func substituteType(
 		ta := u.TypeArgs()
 		if ta == nil || ta.Len() == 0 {
 			if isLocalNamedType(u) {
+				if cached, ok := localNamed[u]; ok {
+					seen[t] = cached
+					return cached
+				}
 				freshObj := gotypes.NewTypeName(u.Obj().Pos(), u.Obj().Pkg(), u.Obj().Name(), nil)
 				fresh := gotypes.NewNamed(freshObj, nil, nil)
 				seen[t] = fresh
-				subUnder := substituteType(ctxt, u.Underlying(), subst, seen)
+				if localNamed != nil {
+					localNamed[u] = fresh
+				}
+				subUnder := substituteType(ctxt, u.Underlying(), subst, seen, localNamed)
 				if subUnder != u.Underlying() {
 					fresh.SetUnderlying(subUnder)
 					res = fresh
 				} else {
 					seen[t] = u
+					if localNamed != nil {
+						localNamed[u] = u
+					}
 				}
 			}
 			return res
@@ -221,7 +237,7 @@ func substituteType(
 		newArgs := make([]gotypes.Type, ta.Len())
 		for i := range ta.Len() {
 			origArg := ta.At(i)
-			subArg := substituteType(ctxt, origArg, subst, seen)
+			subArg := substituteType(ctxt, origArg, subst, seen, localNamed)
 			if subArg != origArg {
 				changed = true
 			}
@@ -233,24 +249,24 @@ func substituteType(
 			}
 		}
 	case *gotypes.Pointer:
-		if el := substituteType(ctxt, u.Elem(), subst, seen); el != u.Elem() {
+		if el := substituteType(ctxt, u.Elem(), subst, seen, localNamed); el != u.Elem() {
 			res = gotypes.NewPointer(el)
 		}
 	case *gotypes.Slice:
-		if el := substituteType(ctxt, u.Elem(), subst, seen); el != u.Elem() {
+		if el := substituteType(ctxt, u.Elem(), subst, seen, localNamed); el != u.Elem() {
 			res = gotypes.NewSlice(el)
 		}
 	case *gotypes.Array:
-		if el := substituteType(ctxt, u.Elem(), subst, seen); el != u.Elem() {
+		if el := substituteType(ctxt, u.Elem(), subst, seen, localNamed); el != u.Elem() {
 			res = gotypes.NewArray(el, u.Len())
 		}
 	case *gotypes.Chan:
-		if el := substituteType(ctxt, u.Elem(), subst, seen); el != u.Elem() {
+		if el := substituteType(ctxt, u.Elem(), subst, seen, localNamed); el != u.Elem() {
 			res = gotypes.NewChan(u.Dir(), el)
 		}
 	case *gotypes.Map:
-		k := substituteType(ctxt, u.Key(), subst, seen)
-		v := substituteType(ctxt, u.Elem(), subst, seen)
+		k := substituteType(ctxt, u.Key(), subst, seen, localNamed)
+		v := substituteType(ctxt, u.Elem(), subst, seen, localNamed)
 		if k != u.Key() || v != u.Elem() {
 			res = gotypes.NewMap(k, v)
 		}
@@ -262,7 +278,7 @@ func substituteType(
 			tags := make([]string, n)
 			for i := range n {
 				f := u.Field(i)
-				ft := substituteType(ctxt, f.Type(), subst, seen)
+				ft := substituteType(ctxt, f.Type(), subst, seen, localNamed)
 				if ft != f.Type() {
 					changed = true
 					fields[i] = gotypes.NewField(f.Pos(), f.Pkg(), f.Name(), ft, f.Embedded())
@@ -282,7 +298,7 @@ func substituteType(
 			vars := make([]*gotypes.Var, n)
 			for i := range n {
 				v := u.At(i)
-				vt := substituteType(ctxt, v.Type(), subst, seen)
+				vt := substituteType(ctxt, v.Type(), subst, seen, localNamed)
 				if vt != v.Type() {
 					changed = true
 					vars[i] = gotypes.NewVar(v.Pos(), v.Pkg(), v.Name(), vt)
@@ -295,8 +311,8 @@ func substituteType(
 			}
 		}
 	case *gotypes.Signature:
-		params := substituteType(ctxt, u.Params(), subst, seen)
-		results := substituteType(ctxt, u.Results(), subst, seen)
+		params := substituteType(ctxt, u.Params(), subst, seen, localNamed)
+		results := substituteType(ctxt, u.Results(), subst, seen, localNamed)
 		if params != u.Params() || results != u.Results() {
 			pTup, _ := params.(*gotypes.Tuple)
 			rTup, _ := results.(*gotypes.Tuple)
@@ -310,7 +326,7 @@ func substituteType(
 			methods := make([]*gotypes.Func, nm)
 			for i := range nm {
 				m := u.ExplicitMethod(i)
-				mt := substituteType(ctxt, m.Type(), subst, seen)
+				mt := substituteType(ctxt, m.Type(), subst, seen, localNamed)
 				if sig, ok := mt.(*gotypes.Signature); ok && mt != m.Type() {
 					changed = true
 					methods[i] = gotypes.NewFunc(m.Pos(), m.Pkg(), m.Name(), sig)
@@ -321,7 +337,7 @@ func substituteType(
 			embeddeds := make([]gotypes.Type, ne)
 			for i := range ne {
 				et := u.EmbeddedType(i)
-				st := substituteType(ctxt, et, subst, seen)
+				st := substituteType(ctxt, et, subst, seen, localNamed)
 				if st != et {
 					changed = true
 				}
@@ -338,7 +354,7 @@ func substituteType(
 			terms := make([]*gotypes.Term, n)
 			for i := range n {
 				tm := u.Term(i)
-				st := substituteType(ctxt, tm.Type(), subst, seen)
+				st := substituteType(ctxt, tm.Type(), subst, seen, localNamed)
 				if st != tm.Type() {
 					changed = true
 					terms[i] = gotypes.NewTerm(tm.Tilde(), st)

@@ -70,9 +70,10 @@ func scanLineTokens(line []byte) []scannedTok {
 }
 
 // hasUnclosedDelimiterAfter reports whether src has an independent unclosed
-// (), [], or {} token at EOF opened after minOffset once delimiter nesting has
-// returned to top level (depth 0). When minOffset < 0, any unclosed delimiter
-// in src counts.
+// (), [], or {} token at EOF that was opened AFTER parsing recovered past
+// minOffset (either because minOffset was at depth 0, or because a subsequent
+// closing delimiter closed the delimiter scope containing minOffset). When
+// minOffset < 0, any unclosed delimiter in src counts.
 func hasUnclosedDelimiterAfter(src []byte, minOffset int) bool {
 	if len(src) == 0 {
 		return false
@@ -85,7 +86,8 @@ func hasUnclosedDelimiterAfter(src []byte, minOffset int) bool {
 		independent bool
 	}
 	var parens, bracks, braces []openDelim
-	reachedTopAfterErr := minOffset < 0
+	errDepth := -1
+	recovered := minOffset < 0
 	for {
 		pos, tok, _ := sc.Scan()
 		if tok == token.EOF {
@@ -93,31 +95,36 @@ func hasUnclosedDelimiterAfter(src []byte, minOffset int) bool {
 		}
 		off := tf.Offset(pos)
 		depth := len(parens) + len(bracks) + len(braces)
-		if !reachedTopAfterErr && off > minOffset && depth == 0 {
-			reachedTopAfterErr = true
+		if !recovered && off > minOffset {
+			if errDepth < 0 {
+				errDepth = depth
+			}
+			if errDepth == 0 {
+				recovered = true
+			}
 		}
 		switch tok {
 		case token.LPAREN:
-			parens = append(parens, openDelim{independent: reachedTopAfterErr})
+			parens = append(parens, openDelim{independent: recovered})
 		case token.RPAREN:
 			if len(parens) > 0 {
 				parens = parens[:len(parens)-1]
 			}
 		case token.LBRACK:
-			bracks = append(bracks, openDelim{independent: reachedTopAfterErr})
+			bracks = append(bracks, openDelim{independent: recovered})
 		case token.RBRACK:
 			if len(bracks) > 0 {
 				bracks = bracks[:len(bracks)-1]
 			}
 		case token.LBRACE:
-			braces = append(braces, openDelim{independent: reachedTopAfterErr})
+			braces = append(braces, openDelim{independent: recovered})
 		case token.RBRACE:
 			if len(braces) > 0 {
 				braces = braces[:len(braces)-1]
 			}
 		}
-		if !reachedTopAfterErr && off > minOffset && len(parens)+len(bracks)+len(braces) == 0 {
-			reachedTopAfterErr = true
+		if !recovered && errDepth > 0 && len(parens)+len(bracks)+len(braces) < errDepth {
+			recovered = true
 		}
 	}
 	for _, list := range [][]openDelim{parens, bracks, braces} {

@@ -47,7 +47,7 @@ func coreContainerType(t gotypes.Type) gotypes.Type {
 	if !isTP {
 		return u.Underlying()
 	}
-	terms, ok := collectConstraintUnderlyingTypes(tp.Constraint(), nil)
+	terms, ok := collectConstraintUnderlyingTypes(tp.Constraint(), nil, nil)
 	if !ok || len(terms) == 0 {
 		return nil
 	}
@@ -81,7 +81,7 @@ func coreMapKeyType(t gotypes.Type) gotypes.Type {
 		}
 		return nil
 	}
-	terms, ok := collectConstraintUnderlyingTypes(tp.Constraint(), nil)
+	terms, ok := collectConstraintUnderlyingTypes(tp.Constraint(), nil, nil)
 	if !ok || len(terms) == 0 {
 		return nil
 	}
@@ -100,7 +100,16 @@ func coreMapKeyType(t gotypes.Type) gotypes.Type {
 	return keyType
 }
 
-func collectConstraintUnderlyingTypes(t gotypes.Type, seen map[gotypes.Type]bool) ([]gotypes.Type, bool) {
+type constraintTermsResult struct {
+	terms []gotypes.Type
+	ok    bool
+}
+
+func collectConstraintUnderlyingTypes(
+	t gotypes.Type,
+	visiting map[gotypes.Type]bool,
+	memo map[gotypes.Type]constraintTermsResult,
+) ([]gotypes.Type, bool) {
 	if t == nil {
 		return nil, false
 	}
@@ -108,52 +117,66 @@ func collectConstraintUnderlyingTypes(t gotypes.Type, seen map[gotypes.Type]bool
 	if iface, ok := u.Underlying().(*gotypes.Interface); ok {
 		u = iface
 	}
-	if seen[u] {
+	if cached, ok := memo[u]; ok {
+		return cached.terms, cached.ok
+	}
+	if visiting[u] {
 		return nil, false
 	}
-	if seen == nil {
-		seen = make(map[gotypes.Type]bool)
+	if visiting == nil {
+		visiting = make(map[gotypes.Type]bool)
 	}
-	seen[u] = true
+	if memo == nil {
+		memo = make(map[gotypes.Type]constraintTermsResult)
+	}
+	visiting[u] = true
+	defer delete(visiting, u)
 
+	var resTerms []gotypes.Type
+	var resOK bool
 	switch x := u.(type) {
 	case *gotypes.Interface:
-		if x.NumEmbeddeds() == 0 {
-			return nil, false
-		}
-		var result []gotypes.Type
-		hasTerms := false
-		for i := range x.NumEmbeddeds() {
-			sub, ok := collectConstraintUnderlyingTypes(x.EmbeddedType(i), seen)
-			if !ok {
-				continue
+		if x.NumEmbeddeds() > 0 {
+			var result []gotypes.Type
+			hasTerms := false
+			for i := range x.NumEmbeddeds() {
+				sub, ok := collectConstraintUnderlyingTypes(x.EmbeddedType(i), visiting, memo)
+				if !ok {
+					continue
+				}
+				if !hasTerms {
+					result = sub
+					hasTerms = true
+					continue
+				}
+				result = intersectUnderlyingTypes(result, sub)
 			}
-			if !hasTerms {
-				result = sub
-				hasTerms = true
-				continue
-			}
-			result = intersectUnderlyingTypes(result, sub)
+			resTerms, resOK = result, hasTerms
 		}
-		return result, hasTerms
 	case *gotypes.Union:
 		var out []gotypes.Type
+		allOK := true
 		for i := range x.Len() {
 			termType := gotypes.Unalias(x.Term(i).Type())
 			if iface, ok := termType.Underlying().(*gotypes.Interface); ok {
-				sub, ok := collectConstraintUnderlyingTypes(iface, seen)
+				sub, ok := collectConstraintUnderlyingTypes(iface, visiting, memo)
 				if !ok {
-					return nil, false
+					allOK = false
+					break
 				}
 				out = append(out, sub...)
 				continue
 			}
 			out = append(out, termType.Underlying())
 		}
-		return out, len(out) > 0
+		if allOK && len(out) > 0 {
+			resTerms, resOK = out, true
+		}
 	default:
-		return []gotypes.Type{u.Underlying()}, true
+		resTerms, resOK = []gotypes.Type{u.Underlying()}, true
 	}
+	memo[u] = constraintTermsResult{terms: resTerms, ok: resOK}
+	return resTerms, resOK
 }
 
 func intersectUnderlyingTypes(a, b []gotypes.Type) []gotypes.Type {
