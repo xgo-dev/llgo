@@ -171,7 +171,11 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 	for gi, sk := range s.funcSigIdx.sigs {
 		if s.funcSigIdx.unknown[sk] {
 			s.sigMaySusp[gi] = true
-			a.trace.recordSigEdge(sk, "unknown-funcval-target", "")
+			why := "unknown-funcval-target"
+			if s.funcSigIdx.makeFuncUnknown[sk] {
+				why = "makefunc-sig:" + sk
+			}
+			a.trace.recordSigEdge(sk, why, "")
 		}
 		for _, tid := range s.funcSigIdx.targets[sk] {
 			s.dynCalled[tid] = true
@@ -266,7 +270,8 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			continue
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
-		if fs.IsRoot || fs.IsDecl || isShared || a.opts.PluginHostOpenWorld || a.anyMissingReach {
+		if fs.IsRoot || fs.IsDecl || isShared || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
+			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
 			s.dynCalled[uid] = true
 		}
 		if len(fs.ParamCallSigs) > 0 {
@@ -380,9 +385,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			}
 			if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				why := "indirect-sig-disabled:" + sk
-				if a.funcReachable["reflect.MakeFunc"] {
-					why = "makefunc-disabled:" + sk
-				} else if rec.pkgPath == "runtime" {
+				if rec.pkgPath == "runtime" {
 					why = "runtime-indirect:" + sk
 				} else if isShared {
 					why = "shared-indirect:" + sk
@@ -411,9 +414,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 				s.setBase(uid, "has-indirect-call", "")
 			} else if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				why := "indirect-sig-disabled:" + sk
-				if a.funcReachable["reflect.MakeFunc"] {
-					why = "makefunc-disabled:" + sk
-				} else if rec.pkgPath == "runtime" {
+				if rec.pkgPath == "runtime" {
 					why = "runtime-indirect:" + sk
 				} else if isShared {
 					why = "shared-indirect:" + sk

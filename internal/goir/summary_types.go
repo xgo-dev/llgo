@@ -154,6 +154,16 @@ func isImportedNonGenericNamed(p *Package, t Type, importedPkgs map[string]bool)
 	return declPkg != p.PkgPath() && importedPkgs[declPkg]
 }
 
+type pkgTypeGraph struct {
+	typeChildren       map[string][]string
+	methodEdges        []MethodTypeEdge
+	funcTypes          []FuncTypeMeta
+	exportedMethodSigs []MethodFuncSig
+	structTypes        []string
+	typelinkLeafTypes  []string
+	hasTypelinks       bool
+}
+
 // collectPkgTypeGraph builds the pruned per-package type graph required by
 // IPA closed-world visibility analysis and SliceHash soundness:
 //   - TypeChildren is seeded ONLY from types that can enter or propagate inside
@@ -163,14 +173,19 @@ func isImportedNonGenericNamed(p *Package, t Type, importedPkgs map[string]bool)
 //     stops at non-generic imported named types (whose declaring package summary
 //     already contributes their internal children), keeping purely body-local
 //     unboxed unnamed composites out of RawSummary.Digest() and PlanKey.
+//   - FuncTypes records canonical signature and func-parameter metadata for Go
+//     function types visited in the type graph (including imported named func
+//     types) so IPA can soundly scope reflect.MakeFunc.
+//   - ExportedMethodSigs records receiverless and receiver-prepended canonical
+//     signatures for exported concrete methods in this package.
 //   - StructTypes records only named field-bearing structs (matching reflectdata's
 //     shouldDropStructFields eligibility).
 //   - TypelinkLeafTypes records non-basic leaf types (named types and rare
 //     unnamed non-constructible types such as non-empty unnamed interfaces) whose
 //     visibility governs reflectdata isReflectConstructible typelinks filtering.
-func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []MethodTypeEdge, []string, []string, bool) {
+func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 	if p == nil {
-		return nil, nil, nil, nil, false
+		return pkgTypeGraph{}
 	}
 	importedPkgs := make(map[string]bool, len(imports))
 	for _, imp := range imports {
@@ -205,6 +220,43 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 		s[child] = struct{}{}
 	}
 
+	funcTypeMap := make(map[string]FuncTypeMeta)
+	recordFuncType := func(t Type) {
+		if !t.Valid() || !t.IsComplete() || t.Kind() != TypeFunc || t.IsNativeFunc() {
+			return
+		}
+		tk := typeKey(t)
+		if tk == "" {
+			return
+		}
+		if _, exists := funcTypeMap[tk]; exists {
+			return
+		}
+		sk := CanonicalFuncSigKey(t)
+		if sk == "" {
+			return
+		}
+		var paramSigs []ParamSig
+		for pi := range t.NumParams() {
+			if t.IsVariadic() && pi == t.NumParams()-1 {
+				continue
+			}
+			if pi >= 63 {
+				break
+			}
+			if pt := t.Param(pi); pt.Valid() && pt.Kind() == TypeFunc && !pt.IsNativeFunc() {
+				if psk := CanonicalFuncSigKey(pt); psk != "" {
+					paramSigs = append(paramSigs, ParamSig{ParamIdx: uint8(pi), SigKey: psk})
+				}
+			}
+		}
+		funcTypeMap[tk] = FuncTypeMeta{
+			TypeKey:   tk,
+			SigKey:    sk,
+			ParamSigs: paramSigs,
+		}
+	}
+
 	var worklist []TypeID
 	seen := make(map[TypeID]bool)
 	enqueue := func(tid TypeID) {
@@ -234,6 +286,9 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 			if t.Kind() == TypeStruct && t.NumFields() > 0 {
 				structSet[pk] = struct{}{}
 			}
+			if t.Kind() == TypeFunc && !t.IsNativeFunc() {
+				recordFuncType(t)
+			}
 			if !isImportedNonGenericNamed(p, t, importedPkgs) {
 				enqueue(t.ID())
 			}
@@ -248,6 +303,7 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 	}
 
 	var methodEdges []MethodTypeEdge
+	var exportedMethodSigs []MethodFuncSig
 	for fi := range p.NumFuncs() {
 		f := p.FuncAt(fi)
 		if !f.Valid() || f.IsDecl() {
@@ -296,6 +352,38 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 			continue
 		}
 		enqueue(recvT.ID())
+		if _, exported := exportedMethodNameForFunc(f.Sym()); exported && !sig.IsNativeFunc() {
+			noRecvSig := CanonicalFuncSigKeySkipRecv(sig)
+			recvSig := CanonicalFuncSigKey(sig)
+			if noRecvSig != "" {
+				recvFuncSig := ""
+				if recvT.Kind() == TypeFunc && !recvT.IsNativeFunc() {
+					recvFuncSig = CanonicalFuncSigKey(recvT)
+					recordFuncType(recvT)
+				}
+				var mParams []ParamSig
+				for pi := 1; pi < sig.NumParams(); pi++ {
+					if sig.IsVariadic() && pi == sig.NumParams()-1 {
+						continue
+					}
+					if pi-1 >= 63 {
+						break
+					}
+					if pt := sig.Param(pi); pt.Valid() && pt.Kind() == TypeFunc && !pt.IsNativeFunc() {
+						if psk := CanonicalFuncSigKey(pt); psk != "" {
+							mParams = append(mParams, ParamSig{ParamIdx: uint8(pi - 1), SigKey: psk})
+						}
+					}
+				}
+				exportedMethodSigs = append(exportedMethodSigs, MethodFuncSig{
+					Receiver:     recvKey,
+					NoRecvSigKey: noRecvSig,
+					RecvSigKey:   recvSig,
+					RecvFuncSig:  recvFuncSig,
+					ParamSigs:    mParams,
+				})
+			}
+		}
 		tset := make(map[string]struct{})
 		for pi := 1; pi < sig.NumParams(); pi++ {
 			pt := sig.Param(pi)
@@ -323,6 +411,9 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 
 	for head := 0; head < len(worklist); head++ {
 		t := p.Type(worklist[head])
+		if t.Kind() == TypeFunc && !t.IsNativeFunc() {
+			recordFuncType(t)
+		}
 		if isImportedNonGenericNamed(p, t, importedPkgs) {
 			continue
 		}
@@ -331,6 +422,9 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 			continue
 		}
 		visitChild := func(ct Type) {
+			if ct.Kind() == TypeFunc && !ct.IsNativeFunc() {
+				recordFuncType(ct)
+			}
 			if ck := typeKey(ct); ck != "" {
 				addChild(pk, ck)
 				enqueue(ct.ID())
@@ -381,5 +475,48 @@ func collectPkgTypeGraph(p *Package, imports []string) (map[string][]string, []M
 		})
 	}
 
-	return typeChildren, methodEdges, sortedKeys(structSet), sortedKeys(leafSet), hasTypelinks
+	var funcTypes []FuncTypeMeta
+	if len(funcTypeMap) > 0 {
+		funcTypes = make([]FuncTypeMeta, 0, len(funcTypeMap))
+		for _, ft := range funcTypeMap {
+			funcTypes = append(funcTypes, ft)
+		}
+		slices.SortFunc(funcTypes, func(a, b FuncTypeMeta) int {
+			return cmp.Or(cmp.Compare(a.TypeKey, b.TypeKey), cmp.Compare(a.SigKey, b.SigKey))
+		})
+	}
+
+	if len(exportedMethodSigs) > 0 {
+		cmpParamSigs := func(a, b []ParamSig) int {
+			for i := 0; i < len(a) && i < len(b); i++ {
+				if c := cmp.Or(cmp.Compare(a[i].ParamIdx, b[i].ParamIdx), cmp.Compare(a[i].SigKey, b[i].SigKey)); c != 0 {
+					return c
+				}
+			}
+			return cmp.Compare(len(a), len(b))
+		}
+		cmpMethodSig := func(a, b MethodFuncSig) int {
+			return cmp.Or(
+				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.NoRecvSigKey, b.NoRecvSigKey),
+				cmp.Compare(a.RecvSigKey, b.RecvSigKey),
+				cmp.Compare(a.RecvFuncSig, b.RecvFuncSig),
+				cmpParamSigs(a.ParamSigs, b.ParamSigs),
+			)
+		}
+		slices.SortFunc(exportedMethodSigs, cmpMethodSig)
+		exportedMethodSigs = slices.CompactFunc(exportedMethodSigs, func(a, b MethodFuncSig) bool {
+			return cmpMethodSig(a, b) == 0
+		})
+	}
+
+	return pkgTypeGraph{
+		typeChildren:       typeChildren,
+		methodEdges:        methodEdges,
+		funcTypes:          funcTypes,
+		exportedMethodSigs: exportedMethodSigs,
+		structTypes:        sortedKeys(structSet),
+		typelinkLeafTypes:  sortedKeys(leafSet),
+		hasTypelinks:       hasTypelinks,
+	}
 }

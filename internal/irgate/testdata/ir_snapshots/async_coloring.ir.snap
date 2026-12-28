@@ -2642,3 +2642,38 @@ bb2:
   %v4 = call i64 @"main.pureAddRef"(i64 %arg1, i64 %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret i64 %v4
 }
+
+define hidden i64 @"main.PureIndirectUnrelatedSig"(ptr captures(none) %arg0, { ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb2:
+  %v2 = getelementptr i8, ptr %arg2, i64 32
+  store ptr %arg0, ptr %v2, align 8
+  %v3 = load ptr, ptr %arg0, align 8
+  %v4 = call i64 ({ ptr, i64 }, ptr) %v3({ ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v5 = add i64 %v4, 1
+  ret i64 %v5
+}
+
+define hidden i64 @"main.PureIfaceUnrelatedSig"({ ptr, ptr } %arg0, { ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = extractvalue { ptr, ptr } %arg0, 0
+  %v1 = extractvalue { ptr, ptr } %arg0, 1
+  %v2 = icmp eq ptr %v0, null
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  unreachable
+bb2:
+  %v4 = getelementptr i8, ptr %v0, i64 24
+  %v5 = load ptr, ptr %v4, align 8
+  %v6 = call i64 (ptr, { ptr, i64 }, i64, ptr) %v5(ptr %v1, { ptr, i64 } %arg1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v7 = add i64 %v6, 1
+  ret i64 %v7
+}

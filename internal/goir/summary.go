@@ -32,6 +32,8 @@ type (
 	GlobalFuncCall         = summary.GlobalFuncCall
 	GlobalIfaceCall        = summary.GlobalIfaceCall
 	FuncSummary            = summary.FuncSummary
+	FuncTypeMeta           = summary.FuncTypeMeta
+	MethodFuncSig          = summary.MethodFuncSig
 	IfaceImpl              = summary.IfaceImpl
 	MethodTypeEdge         = summary.MethodTypeEdge
 	RawSummary             = summary.RawSummary
@@ -47,6 +49,7 @@ const (
 	ImmutableGlobalNil     = summary.ImmutableGlobalNil
 	ImmutableGlobalFunc    = summary.ImmutableGlobalFunc
 	ImmutableGlobalFactory = summary.ImmutableGlobalFactory
+	MakeFuncGeneralBit     = summary.MakeFuncGeneralBit
 )
 
 // BasicTypeKeys lists the sorted canonical type keys of all 18 predeclared Go
