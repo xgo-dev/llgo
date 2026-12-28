@@ -249,13 +249,14 @@ var symTable = map[string]SymAttr{
 	"runtime.printuint":       AttrNoPanic,
 
 	// Indirect runtime dispatchers (safepoint + may panic, non-suspending indirect).
-	"runtime.rtCallRawFn0":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallRawFn1":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallFuncVal0":  AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallResume":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallCoroFn":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallTimerFunc": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtTimersPoll":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallRawFn0":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallRawFn1":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallFuncVal0":         AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallResume":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.ehDrivePanicDeferChild": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallCoroFn":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallTimerFunc":        AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtTimersPoll":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 
 	// Direct panic, Goexit, trap, and libunwind entrypoints.
 	"runtime.gopanic":                 AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,

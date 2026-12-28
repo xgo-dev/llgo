@@ -26,7 +26,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
-		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$deferUnwind"), "$resumeUnwind")
+		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$resumeUnwind"), "$deferUnwind")
 		if isParentLinkOnce(pkg, fn, baseSym) {
 			spec.Linkage = lir.LinkWeakODR
 		} else {
@@ -41,12 +41,17 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	baseSym := strings.TrimSuffix(sym, "$resume")
-	if isParentLinkOnce(pkg, fn, baseSym) {
+	parentSym := strings.TrimSuffix(baseSym, "$deferUnwind")
+	if isParentLinkOnce(pkg, fn, parentSym) {
 		spec.Linkage = lir.LinkWeakODR
 	} else {
 		spec.Linkage = lir.LinkInternal
 	}
 	spec.Vis = lir.VisHidden
+	if strings.HasSuffix(baseSym, "$deferUnwind") {
+		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+		return
+	}
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
 		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
 			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
@@ -218,6 +223,7 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 		}
 		sym := fn.Sym()
 		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+			strings.HasSuffix(sym, "$deferUnwind$resume") ||
 			strings.HasSuffix(sym, ".$deferChain") ||
 			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
@@ -425,6 +431,7 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 	}
 	sym := goFn.Sym()
 	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
 		strings.HasSuffix(sym, ".$deferChain")
 	isExprWrapper := strings.HasSuffix(sym, "$expr")
 	if isUnwindHelper || isExprWrapper {

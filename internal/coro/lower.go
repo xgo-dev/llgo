@@ -29,6 +29,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 	liveSet := facts.LiveDefinedFuncsForPkg(work, nil)
 	localMaySusp := computePostOptLocalMaySuspend(work, facts, liveSet)
 	var helpers *coroHelpers
+	var pendingUnwinds []string
 
 	for fi := range origCount {
 		fn := work.FuncAt(fi)
@@ -50,26 +51,28 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			continue
 		}
 
-		// If fn contains defers AND has at least one suspend site, desugar
-		// OpDeferPush/OpDeferRun into coroutine-frame-tracked SSA bitmask/args
-		// + LIFO drain before splitting so pre-suspend, conditional, and
-		// multi-suspending defers execute in strict LIFO order across resumes.
-		if fn.HasFeature(goir.FeatHasDefer) && fn.HasFeature(goir.FeatHasSuspendOp) {
+		// If fn contains defers AND either has a body suspend site or can run a
+		// suspending defer followed by another defer on unwind, desugar
+		// OpDeferPush/OpDeferRun into $deferState + LIFO drain before splitting.
+		if fn.HasFeature(goir.FeatHasDefer) {
 			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
 				preScan := scanFuncSuspendInfoWithLocal(work, fn, rpo, facts, localMaySusp)
-				if len(preScan.sites) == 0 {
+				if len(preScan.sites) == 0 && !needsUnwindSuspendDesugar(fn, preScan) {
 					continue
 				}
 				if shouldDesugarCoroDefers(fn, preScan) {
 					if helpers == nil {
 						helpers = newCoroHelpers(work)
 					}
-					desugared, changed, err := desugarCoroDefers(work, fn, helpers, facts, localMaySusp)
+					desugared, changed, unwindNeedsSplit, err := desugarCoroDefers(work, fn, helpers, facts, localMaySusp)
 					if err != nil {
 						return fmt.Errorf("coro: desugar defers %s: %w", fn.Sym(), err)
 					}
 					if changed {
 						fn = desugared
+						if unwindNeedsSplit {
+							pendingUnwinds = append(pendingUnwinds, fn.Sym()+DeferUnwindSymSuffix)
+						}
 					}
 				}
 			}
@@ -130,6 +133,40 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 		if opts.RecordLayout != nil {
 			opts.RecordLayout(fn.Sym(), plan.layout)
+		}
+	}
+
+	// Coroutine-split synthesized $deferUnwind helpers that can suspend before
+	// draining subsequent defers (always dual-body, never re-desugared, and
+	// skipping pre-split CSE so no interior FieldAddr of stParam crosses suspend).
+	for _, unwSym := range pendingUnwinds {
+		ufn := work.Func(unwSym)
+		if !ufn.Valid() || !ufn.IsDefined() {
+			continue
+		}
+		plan, err := analyzeFunc(work, ufn, facts, opts, localMaySusp)
+		if err != nil {
+			return fmt.Errorf("coro: analyze %s: %w", ufn.Sym(), err)
+		}
+		if plan == nil || plan.tailPassthrough || len(plan.sites) == 0 {
+			continue
+		}
+		if helpers == nil {
+			helpers = newCoroHelpers(work)
+		}
+		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(ufn, plan)
+		if err := lowerInitialFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+			return fmt.Errorf("coro: lower initial %s: %w", ufn.Sym(), err)
+		}
+		if err := buildResumeFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+			return fmt.Errorf("coro: build resume %s: %w", ufn.Sym(), err)
+		}
+		work.SetCoroFrameMeta(ufn.Sym(), plan.layout.toGoIRMeta(ufn.Sym()))
+		if opts.Layouts != nil {
+			opts.Layouts[ufn.Sym()] = plan.layout
+		}
+		if opts.RecordLayout != nil {
+			opts.RecordLayout(ufn.Sym(), plan.layout)
 		}
 	}
 	return nil
@@ -504,10 +541,7 @@ func emitInitialColdSuspend(
 			if origV != plan.deferStateVal {
 				continue
 			}
-			stOrig := fn.Value(origV)
-			if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
-				stTID := stOrig.Arg(0).AuxType()
-				stPtrTID := stOrig.TypeID()
+			if stTID, stPtrTID, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
 				stSz := h.pkg.Type(stTID).Size()
 				if plan.deferStateInline {
 					dsSlot := plan.valToSlot[origV]
@@ -589,7 +623,7 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 			retAlign = a
 		}
 	}
-	if retSize >= 0 && retSize <= CoroCursorMaxRetBytes && retAlign <= h.pkg.WordSize() {
+	if !plan.deferStateByParam && retSize >= 0 && retSize <= CoroCursorMaxRetBytes && retAlign <= h.pkg.WordSize() {
 		flags |= FrameHeaderFlagCursorOK | (uint32(retSize) << FrameHeaderRetSizeShift)
 	} else if retSize > 0 && retSize <= CoroMaxEncodedRetBytes {
 		flags |= uint32(retSize) << FrameHeaderRetSizeShift

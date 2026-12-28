@@ -361,7 +361,8 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 		retSz, offsets := goir.MultiResultLayout(sig)
 		if retSz > 0 || fl.singleBodyFrameLIR != ssa.NoValue {
 			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
-			if hasCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
+			_, hasUnwCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym() + "$deferUnwind")
+			if hasCoro || hasUnwCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
 				nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
 				frameArg := nilPtr
 				if fl.singleBodyFrameLIR != ssa.NoValue {

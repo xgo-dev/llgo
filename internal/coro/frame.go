@@ -33,20 +33,21 @@ const (
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
 type funcPlan struct {
-	dt               *ssa.DomTree
-	reachable        []bool
-	layout           *FrameLayout
-	sites            []siteInfo
-	sitesByBlock     map[ssa.BlockID][]int // ordered site indices within each block
-	valToSlot        map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
-	slotCast         []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
-	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
-	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
-	deferUnwindSym   string                // synthesized fn$deferUnwind symbol when defers were desugared
-	deferStateVal    ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
-	deferStateTID    goir.TypeID           // struct TypeID of fn$deferState when embedded inline in frame
-	deferStateInline bool                  // true when small stack $deferState is embedded inline inside F$frame
-	tailPassthrough  bool                  // true when all suspend sites are pure tail calls (no $resume)
+	dt                *ssa.DomTree
+	reachable         []bool
+	layout            *FrameLayout
+	sites             []siteInfo
+	sitesByBlock      map[ssa.BlockID][]int // ordered site indices within each block
+	valToSlot         map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
+	slotCast          []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
+	promotedAllocs    map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
+	uncondRemat       map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
+	deferUnwindSym    string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferStateVal     ssa.ValueID
+	deferStateTID     goir.TypeID
+	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
+	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
+	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
@@ -114,7 +115,7 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 				}
 				if shouldDesugarCoroDefers(fn, scan) {
 					ensureScratch()
-					dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers, a.facts, a.localMaySusp)
+					dfn, changed, _, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers, a.facts, a.localMaySusp)
 					if err != nil {
 						return nil, err
 					}
@@ -258,15 +259,18 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// inside emitInitialColdSuspend only if a suspend site actually suspends.
 	var deferUnwindSym string
 	var deferStateVal ssa.ValueID
+	var deferStateByParam bool
 	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	isSelfUnwind := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	for _, dp := range deferPushes {
 		if dp.block != 0 {
 			continue
 		}
 		dpv := fn.Value(dp.val)
-		if dpv.SymName() == wantUnwindSym && dpv.NumArgs() == 1 {
-			deferUnwindSym = wantUnwindSym
+		if dpv.NumArgs() == 1 && (dpv.SymName() == wantUnwindSym || (isSelfUnwind && dpv.SymName() == fn.Sym())) {
+			deferUnwindSym = dpv.SymName()
 			deferStateVal = dpv.ArgID(0)
+			deferStateByParam = isSelfUnwind && dpv.SymName() == fn.Sym()
 			break
 		}
 	}
@@ -523,19 +527,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	plan := &funcPlan{
-		dt:               dt,
-		reachable:        reachable,
-		layout:           fl,
-		sites:            sites,
-		sitesByBlock:     sitesByBlock,
-		valToSlot:        valToSlot,
-		slotCast:         slotCast,
-		promotedAllocs:   promotedAllocs,
-		uncondRemat:      uncondRemat,
-		deferUnwindSym:   deferUnwindSym,
-		deferStateVal:    deferStateVal,
-		deferStateTID:    deferStateTID,
-		deferStateInline: deferStateInline,
+		dt:                dt,
+		reachable:         reachable,
+		layout:            fl,
+		sites:             sites,
+		sitesByBlock:      sitesByBlock,
+		valToSlot:         valToSlot,
+		slotCast:          slotCast,
+		promotedAllocs:    promotedAllocs,
+		uncondRemat:       uncondRemat,
+		deferUnwindSym:    deferUnwindSym,
+		deferStateVal:     deferStateVal,
+		deferStateTID:     deferStateTID,
+		deferStateInline:  deferStateInline,
+		deferStateByParam: deferStateByParam,
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err

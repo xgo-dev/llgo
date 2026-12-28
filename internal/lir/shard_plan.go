@@ -206,7 +206,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		return w
 	}
 	var units []plannedUnit
-	companionSuffixes := [3]string{"$resume", "$deferUnwind", "$resumeUnwind"}
+	companionSuffixes := [5]string{"$resume", "$deferUnwind", "$resumeUnwind", "$deferUnwind$resume", "$deferUnwind$resumeUnwind"}
 	for _, fi := range defFuncIdxs {
 		ff := fc.FuncAt(fi)
 		sym := ff.Sym()

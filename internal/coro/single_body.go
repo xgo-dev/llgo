@@ -2,6 +2,7 @@ package coro
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -32,7 +33,7 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool 
 	if work == nil || plan == nil || plan.layout == nil || len(plan.sites) == 0 {
 		return false
 	}
-	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) {
+	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) || strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) {
 		return false
 	}
 	sig := fn.Sig()

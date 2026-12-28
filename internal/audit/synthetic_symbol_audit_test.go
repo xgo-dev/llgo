@@ -175,6 +175,7 @@ func checkDeferUnwindPredicateParity(
 	sharedUnwindSuffixes := []string{
 		coro.DeferUnwindSymSuffix,
 		coro.ResumeUnwindSymSuffix,
+		coro.DeferUnwindSymSuffix + coro.ResumeSymSuffix,
 		deferChainSuffix,
 	}
 	for _, suf := range sharedUnwindSuffixes {

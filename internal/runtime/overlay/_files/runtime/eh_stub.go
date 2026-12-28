@@ -89,6 +89,15 @@ func ehRethrow(exRaw unsafe.Pointer) { _ = exRaw }
 func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) { _ = exRaw }
 
 //go:nosplit
+func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	return 0
+}
+
+//go:nosplit
+func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = frame, resumePC }
+
+//go:nosplit
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
 //go:nosplit

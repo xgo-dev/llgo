@@ -427,3 +427,183 @@ func TestAnalyzeFrameMutableVsFrozenAndFrameAnalyzer(t *testing.T) {
 	assertLayoutsEqual("FrameAnalyzer vs Lower (F1)", faMutF1, layouts["demo.F1"])
 	assertLayoutsEqual("FrameAnalyzer vs Lower (F2)", faMutF2, layouts["demo.F2"])
 }
+
+// TestLowerDeferUnwindCoroutineSplitAndHeapPromote verifies that:
+//  1. Multi-defer functions whose non-last defer may suspend coroutine-split
+//     F$deferUnwind into dual-body F$deferUnwind + F$deferUnwind$resume +
+//     F$deferUnwind$resumeUnwind, lazily heap-promote *stParam via
+//     OpHeapAlloc + OpMemCopy on cold suspend, clear CursorOK, and lower
+//     cleanly through Stage 6 LIR + sharding co-location.
+//  2. Multi-defer functions where only the LAST defer may suspend do NOT emit
+//     a redundant F$deferUnwind$resume.
+//  3. Panic-only multi-defer functions (zero OpDeferRun, zero body suspend
+//     sites) still desugar and split F$deferUnwind without splitting F itself.
+//  4. 3+ suspending defers (sharedSuspCollector) and loop-resident suspending
+//     defers both split F$deferUnwind and heap-promote *stParam on suspend.
+func TestLowerDeferUnwindCoroutineSplitAndHeapPromote(t *testing.T) {
+	pkg := goir.NewPackage("demo", 8, 8)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64 := pkg.AddPointerType(i64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	anyT := pkg.AddInterfaceType("", nil)
+
+	cleanSig := pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+	pkg.NewFunc("demo.SuspA", cleanSig)
+	pkg.NewFunc("demo.SuspB", cleanSig)
+	pkg.NewFunc("demo.SuspC", cleanSig)
+	pkg.NewFunc("demo.SyncD", cleanSig)
+	symA := pkg.AddSymbol("demo.SuspA")
+	symB := pkg.AddSymbol("demo.SuspB")
+	symC := pkg.AddSymbol("demo.SuspC")
+	symD := pkg.AddSymbol("demo.SyncD")
+
+	// 1. Multi-defer where D1 (SuspB, runs first) may suspend, followed by D0 (SuspA).
+	sig2 := pkg.AddFuncType([]goir.TypeID{uptr, ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb1 := pkg.NewFuncBuilder("demo.MultiSuspUnwind", sig2)
+	b0 := fb1.NewBlock()
+	_, m1 := b0.AddMemOp(goir.OpDeferPush, fb1.InitMem(), 0, symA, 0, nil, fb1.Param(1))
+	_, m2 := b0.AddMemOp(goir.OpDeferPush, m1.ID(), 0, symB, 0, nil, fb1.Param(1))
+	r1, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, fb1.Param(0))
+	_, _ = b0.AddMemOp(goir.OpDeferRun, m3.ID(), 0, 0, 0, nil)
+	b0.Set(goir.Ret(r1[0].ID()))
+	pkg.AddFunc(fb1)
+
+	// 2. Multi-defer where ONLY the last defer (SuspA) may suspend; D1 (SyncD) is non-suspending.
+	fb2 := pkg.NewFuncBuilder("demo.OnlyLastSuspUnwind", sig2)
+	b2 := fb2.NewBlock()
+	_, m21 := b2.AddMemOp(goir.OpDeferPush, fb2.InitMem(), 0, symA, 0, nil, fb2.Param(1))
+	_, m22 := b2.AddMemOp(goir.OpDeferPush, m21.ID(), 0, symD, 0, nil, fb2.Param(1))
+	r2, m23 := b2.AddMemOp(goir.OpChanRecv, m22.ID(), 0, 0, 0, []goir.TypeID{i64}, fb2.Param(0))
+	_, _ = b2.AddMemOp(goir.OpDeferRun, m23.ID(), 0, 0, 0, nil)
+	b2.Set(goir.Ret(r2[0].ID()))
+	pkg.AddFunc(fb2)
+
+	// 3. Panic-only multi-defer function (NO OpDeferRun, NO body suspend ops).
+	sigPanicOnly := pkg.AddFuncType([]goir.TypeID{ptrI64, anyT}, nil, directive.CallConvGo, false)
+	fb3 := pkg.NewFuncBuilder("demo.PanicOnlyMultiSusp", sigPanicOnly)
+	b3 := fb3.NewBlock()
+	_, m31 := b3.AddMemOp(goir.OpDeferPush, fb3.InitMem(), 0, symA, 0, nil, fb3.Param(0))
+	_, _ = b3.AddMemOp(goir.OpDeferPush, m31.ID(), 0, symB, 0, nil, fb3.Param(0))
+	b3.Set(goir.Exit(fb3.Param(1)))
+	pkg.AddFunc(fb3)
+
+	// 4. Three suspending defers (exercises sharedSuspCollector on $deferUnwind).
+	fb4 := pkg.NewFuncBuilder("demo.ThreeSuspUnwind", sig2)
+	b4 := fb4.NewBlock()
+	_, m41 := b4.AddMemOp(goir.OpDeferPush, fb4.InitMem(), 0, symA, 0, nil, fb4.Param(1))
+	_, m42 := b4.AddMemOp(goir.OpDeferPush, m41.ID(), 0, symB, 0, nil, fb4.Param(1))
+	_, m43 := b4.AddMemOp(goir.OpDeferPush, m42.ID(), 0, symC, 0, nil, fb4.Param(1))
+	r4, m44 := b4.AddMemOp(goir.OpChanRecv, m43.ID(), 0, 0, 0, []goir.TypeID{i64}, fb4.Param(0))
+	_, _ = b4.AddMemOp(goir.OpDeferRun, m44.ID(), 0, 0, 0, nil)
+	b4.Set(goir.Ret(r4[0].ID()))
+	pkg.AddFunc(fb4)
+
+	// 5. Loop-resident suspending defer.
+	sigLoop := pkg.AddFuncType([]goir.TypeID{i64, ptrI64}, nil, directive.CallConvGo, false)
+	fb5 := pkg.NewFuncBuilder("demo.LoopSuspUnwind", sigLoop)
+	lb0, lbH, lbB, lbE := fb5.NewBlock(), fb5.NewBlock(), fb5.NewBlock(), fb5.NewBlock()
+	c0 := lb0.AddConstInt(i64, 0)
+	c1 := lb0.AddConstInt(i64, 1)
+	lb0.Set(goir.Plain(lbH.BlockID()))
+	lmPhi := lbH.AddPhi(pkg.MemType(), fb5.InitMem())
+	liPhi := lbH.AddPhi(i64, c0.ID())
+	lcmp := lbH.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, liPhi.ID(), fb5.Param(0))
+	lbH.Set(goir.If(lcmp.ID(), lbB.BlockID(), lbE.BlockID()))
+	_, lmPush := lbB.AddMemOp(goir.OpDeferPush, lmPhi.ID(), 0, symB, 0, nil, fb5.Param(1))
+	liNext := lbB.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, liPhi.ID(), c1.ID())
+	lbB.Set(goir.Plain(lbH.BlockID(),
+		goir.PhiIncoming{Phi: lmPhi.ID(), Value: lmPush.ID()},
+		goir.PhiIncoming{Phi: liPhi.ID(), Value: liNext.ID()},
+	))
+	_, _ = lbE.AddMemOp(goir.OpDeferRun, lmPhi.ID(), 0, 0, 0, nil)
+	lbE.Set(goir.Ret())
+	pkg.AddFunc(fb5)
+
+	facts := makeFacts("demo",
+		goir.FuncSummary{Sym: "demo.SuspA", LocalSuspend: true, LocalSafepoint: true},
+		goir.FuncSummary{Sym: "demo.SuspB", LocalSuspend: true, LocalSafepoint: true},
+		goir.FuncSummary{Sym: "demo.SuspC", LocalSuspend: true, LocalSafepoint: true},
+		goir.FuncSummary{Sym: "demo.SyncD", LocalSafepoint: true},
+		goir.FuncSummary{Sym: "demo.MultiSuspUnwind", LocalSuspend: true, DirectCalls: []string{"demo.SuspA", "demo.SuspB"}},
+		goir.FuncSummary{Sym: "demo.OnlyLastSuspUnwind", LocalSuspend: true, DirectCalls: []string{"demo.SuspA", "demo.SyncD"}},
+		goir.FuncSummary{Sym: "demo.PanicOnlyMultiSusp", DirectCalls: []string{"demo.SuspA", "demo.SuspB"}},
+		goir.FuncSummary{Sym: "demo.ThreeSuspUnwind", LocalSuspend: true, DirectCalls: []string{"demo.SuspA", "demo.SuspB", "demo.SuspC"}},
+		goir.FuncSummary{Sym: "demo.LoopSuspUnwind", DirectCalls: []string{"demo.SuspB"}},
+	)
+
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower failed: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("post-coro Verify failed: %v", err)
+	}
+
+	// Verify 1, 3, 4, 5 all coroutine-split their $deferUnwind (dual-body!) with
+	// OpHeapAlloc + OpMemCopy lazy promotion of *stParam and $deferUnwind$resumeUnwind.
+	for _, base := range []string{
+		"demo.MultiSuspUnwind",
+		"demo.PanicOnlyMultiSusp",
+		"demo.ThreeSuspUnwind",
+		"demo.LoopSuspUnwind",
+	} {
+		unwSym := base + coro.DeferUnwindSymSuffix
+		unwFn := out.Func(unwSym)
+		unwRes := out.Func(unwSym + coro.ResumeSymSuffix)
+		unwResUnw := out.Func(unwSym + coro.ResumeUnwindSymSuffix)
+		if !unwFn.Valid() || !unwRes.Valid() || !unwResUnw.Valid() {
+			t.Fatalf("%s missing split unwind symbols: unw=%v res=%v resUnw=%v",
+				base, unwFn.Valid(), unwRes.Valid(), unwResUnw.Valid())
+		}
+		if countCallsTo(unwRes, unwSym) != 0 {
+			t.Fatalf("%s$resume must be dual-body (must not trampoline-call %s)", unwSym, unwSym)
+		}
+		if countOp(unwFn, goir.OpCoroSuspend) == 0 {
+			t.Fatalf("%s missing OpCoroSuspend checks:\n%s", unwSym, unwFn.String())
+		}
+		if countOp(unwFn, goir.OpHeapAlloc) == 0 || countOp(unwFn, goir.OpMemCopy) == 0 {
+			t.Fatalf("%s missing lazy OpHeapAlloc+OpMemCopy promotion of *stParam on cold suspend:\n%s",
+				unwSym, unwFn.String())
+		}
+		verifyUnlinkBeforeFree(t, unwResUnw)
+		if _, hasMeta := out.CoroFrameMeta(unwSym); !hasMeta {
+			t.Fatalf("%s missing CoroFrameMeta", unwSym)
+		}
+	}
+
+	// Verify PanicOnlyMultiSusp did NOT needlessly split itself (only its $deferUnwind).
+	if out.Func("demo.PanicOnlyMultiSusp$resume").Valid() {
+		t.Fatal("PanicOnlyMultiSusp should not emit $resume for F itself")
+	}
+
+	// Verify OnlyLastSuspUnwind did NOT needlessly split its $deferUnwind.
+	if out.Func("demo.OnlyLastSuspUnwind$deferUnwind$resume").Valid() {
+		t.Fatal("OnlyLastSuspUnwind$deferUnwind should not be split when only the last defer may suspend")
+	}
+
+	// Lower through Stage 6 LIR + Verify + check cold/noinline/visibility attrs and sharding!
+	cgu, err := lower.Run(out, facts, lower.Options{
+		GCCaps: gc.GCModeCaps{NeedsShadowRoots: true, NeedsWriteBarrier: true},
+	})
+	if err != nil {
+		t.Fatalf("Stage 6 lower.Run failed: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("Stage 6 cgu.Verify failed: %v", err)
+	}
+	for _, base := range []string{"demo.MultiSuspUnwind", "demo.PanicOnlyMultiSusp", "demo.ThreeSuspUnwind", "demo.LoopSuspUnwind"} {
+		unwResSym := base + "$deferUnwind$resume"
+		lf := cgu.Func(unwResSym)
+		if lf == nil {
+			t.Fatalf("missing LIR func %s", unwResSym)
+		}
+		if lf.Spec.Linkage != lir.LinkInternal || lf.Spec.Vis != lir.VisHidden {
+			t.Fatalf("%s linkage/vis = (%v,%v), want (Internal,Hidden)", unwResSym, lf.Spec.Linkage, lf.Spec.Vis)
+		}
+		if !lf.Spec.HasAttr(lir.AttrCold) || !lf.Spec.HasAttr(lir.AttrNoInline) {
+			t.Fatalf("%s missing AttrCold|AttrNoInline: %#x", unwResSym, lf.Spec.Attr)
+		}
+		assertLIRFuncHasUnwindDeferHandler(t, cgu, unwResSym, base+"$deferUnwind$resumeUnwind")
+	}
+}

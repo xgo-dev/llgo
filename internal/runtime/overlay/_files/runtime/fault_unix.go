@@ -341,6 +341,7 @@ func ehIsDeferChainWrapName(p *byte, n int) bool {
 func ehIsCoroDeferUnwindName(p *byte, n int) bool {
 	return ehCStrHasSuffix(p, n, "$deferUnwind") ||
 		ehCStrHasSuffix(p, n, "$resumeUnwind") ||
+		ehCStrHasSuffix(p, n, "$deferUnwind$resume") ||
 		ehCStrHasSuffix(p, n, ".$deferChain") ||
 		ehCStrHasSuffix(p, n, ".$deferChain$resume")
 }

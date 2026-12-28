@@ -110,6 +110,7 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 	if best != gp.rootFrame && (hdr.flags&cframeFlagCursorOK) == 0 {
 		best = gp.rootFrame
 	}
+	underPanic := rtPanicDeferResumePC != 0 && hdr.resume == rtPanicDeferResumePC
 	cur := start
 	for steps := 0; steps < 65536; steps++ {
 		next := (*coroFrameHeader)(cur).child
@@ -121,7 +122,10 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 			break
 		}
 		cframeSetParent(next, cur)
-		if (nextHdr.flags & cframeFlagCursorOK) != 0 {
+		if rtPanicDeferResumePC != 0 && nextHdr.resume == rtPanicDeferResumePC {
+			underPanic = true
+		}
+		if !underPanic && (nextHdr.flags&cframeFlagCursorOK) != 0 {
 			best = next
 		}
 		cur = next
@@ -379,6 +383,7 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 	for parent != nil && parent != gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0 {
 		(*coroFrameHeader)(parent).child = nil
 		gp.activeFrame = parent
+		ehFreePanicDeferWrapIf(child, (*coroFrameHeader)(child).resume)
 		coroFreeFrame(child)
 		child = parent
 		parent = cframeGetParent(child)
@@ -442,6 +447,7 @@ var (
 	rtForwardWrapResumePC    uintptr
 	rtRecoverWrapResumePC    uintptr
 	rtRethrowChildResumePC   uintptr
+	rtPanicDeferResumePC     uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
@@ -455,6 +461,7 @@ func rtInitCursorTrampolines() {
 	rtForwardWrapResumePC = rtResumeCodePtr(rtForwardWrapResume)
 	rtRecoverWrapResumePC = rtResumeCodePtr(rtRecoverWrapResume)
 	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
+	rtPanicDeferResumePC = rtResumeCodePtr(panicDeferResume)
 	rtLeafYieldResumePC = rtResumeCodePtr(leafYieldResume)
 	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
 	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)

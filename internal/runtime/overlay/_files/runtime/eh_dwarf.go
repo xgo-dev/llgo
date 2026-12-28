@@ -409,24 +409,6 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	s.ex, mp.ehPanic = e, ex
 }
 
-//go:nosplit
-func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_ = retOut
-	hdr := (*coroFrameHeader)(frame)
-	if hdr.child != nil {
-		chdr := (*coroFrameHeader)(hdr.child)
-		status := rtCallResume(chdr.resume, tls, hdr.child, nil)
-		if status != coroDone {
-			return coroSuspended
-		}
-		child := hdr.child
-		hdr.child = nil
-		rtFreeCoroChain(child)
-	}
-	ehRaiseGoexit()
-	return coroDone
-}
-
 //go:linkname ehEndCatch __llgo_eh_end_catch
 //go:nosplit
 //go:nowritebarrierrec
@@ -450,12 +432,18 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		if e != nil {
 			ehUnlinkInFlight(e)
 		}
-		wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
-		wrap.child = gTLS.suspFrame
-		wrap.resume = rtResumeCodePtr(goexitDeferResume)
-		wrap.state = 1
-		wrap.flags = cframeFlagCFrame
-		gTLS.suspFrame = unsafe.Pointer(wrap)
+		ehWrapSuspendedGoexitDefer()
+		return true
+	}
+
+	// If a defer suspended during an unrecovered panic unwind, wrap tls.suspFrame
+	// in panicDeferWrapFrame (keeping e rooted in gInFlightPanic) so remaining
+	// defers run in strict LIFO order before rethrowing or completing recovery.
+	if gTLS.suspFrame != nil && e != nil && e.recovered == 0 {
+		if savedGoexit != nil && savedGoexit != e {
+			ehUnlinkInFlight(savedGoexit)
+		}
+		ehWrapSuspendedPanicDefer(e)
 		return true
 	}
 

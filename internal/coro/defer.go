@@ -2,6 +2,7 @@ package coro
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -61,14 +62,83 @@ type deferStateLayout struct {
 	pushes      []deferPushDesc
 }
 
-func shouldDesugarCoroDefers(fn goir.Func, scan funcSuspendScan) bool {
-	if len(scan.sites) == 0 || len(scan.deferPushes) == 0 {
+func isAlreadyDesugaredUnwindPush(fn goir.Func, scan funcSuspendScan) bool {
+	if len(scan.deferPushes) == 1 && !scan.hasDeferRun {
+		sym := fn.Value(scan.deferPushes[0].val).SymName()
+		if sym == fn.Sym()+DeferUnwindSymSuffix || sym == fn.Sym() {
+			return true
+		}
+	}
+	return false
+}
+
+// needsUnwindSuspendDesugar reports whether fn has no normal suspend sites yet
+// still requires desugaring defers into a coroutine-splittable $deferUnwind
+// helper because an unwind path (panic / runtime.Goexit) can invoke a
+// suspending defer followed by another defer (multi-defer, loop-resident defer,
+// or range-over-func .$deferChain).
+func needsUnwindSuspendDesugar(fn goir.Func, scan funcSuspendScan) bool {
+	if len(scan.deferPushes) == 0 || isAlreadyDesugaredUnwindPush(fn, scan) {
 		return false
 	}
-	if len(scan.deferPushes) == 1 && !scan.hasDeferRun {
-		if fn.Value(scan.deferPushes[0].val).SymName() == fn.Sym()+DeferUnwindSymSuffix {
-			return false
+	hasSusp := false
+	hasChain := false
+	for _, dp := range scan.deferPushes {
+		if dp.maySuspend {
+			hasSusp = true
 		}
+		if strings.HasSuffix(fn.Value(dp.val).SymName(), ".$deferChain") {
+			hasChain = true
+		}
+	}
+	if !hasSusp {
+		return false
+	}
+	if len(scan.deferPushes) >= 2 || hasChain {
+		return true
+	}
+	// Single defer push: needs desugaring iff it resides inside a CFG cycle (loop).
+	start := scan.deferPushes[0].block
+	nBlocks := fn.NumBlocks()
+	seen := make([]bool, nBlocks)
+	queue := make([]ssa.BlockID, 0, 8)
+	b0 := fn.Block(start)
+	for si := range b0.NumSuccs() {
+		s := b0.Succ(si)
+		if s == start {
+			return true
+		}
+		if int(s) < nBlocks && !seen[s] {
+			seen[s] = true
+			queue = append(queue, s)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := fn.Block(queue[head])
+		for si := range cur.NumSuccs() {
+			s := cur.Succ(si)
+			if s == start {
+				return true
+			}
+			if int(s) < nBlocks && !seen[s] {
+				seen[s] = true
+				queue = append(queue, s)
+			}
+		}
+	}
+	return false
+}
+
+func shouldDesugarCoroDefers(fn goir.Func, scan funcSuspendScan) bool {
+	if len(scan.deferPushes) == 0 || isAlreadyDesugaredUnwindPush(fn, scan) {
+		return false
+	}
+	return len(scan.sites) > 0 || needsUnwindSuspendDesugar(fn, scan)
+}
+
+func deferPushMaySuspend(work *goir.Package, facts *ipa.ProgramFacts, localMaySusp map[string]bool, d deferPushDesc) bool {
+	if d.symName != "" && !d.isClosureCall {
+		return lookupLocalOrFactMaySuspend(work, facts, localMaySusp, d.symName)
 	}
 	return true
 }
@@ -86,14 +156,14 @@ func shouldDesugarCoroDefers(fn goir.Func, scan funcSuspendScan) bool {
 //     suspensions return via BlockRet without triggering $deferUnwind, leaving
 //     $deferState spilled in the coroutine frame; panics unwind through Stage 6
 //     to $deferUnwind / $resumeUnwind and drain all remaining unpopped defers.
-func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *ipa.ProgramFacts, localMaySusp map[string]bool) (goir.Func, bool, error) {
+func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *ipa.ProgramFacts, localMaySusp map[string]bool) (goir.Func, bool, bool, error) {
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasDefer) {
-		return fn, false, nil
+		return fn, false, false, nil
 	}
 	dt := fn.DomTree()
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
-		return fn, false, nil
+		return fn, false, false, nil
 	}
 
 	nBlocks := fn.NumBlocks()
@@ -175,11 +245,11 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 		}
 	}
 	if len(pushes) == 0 {
-		return fn, false, nil
+		return fn, false, false, nil
 	}
 	unwindSym := fn.Sym() + DeferUnwindSymSuffix
-	if len(pushes) == 1 && !hasDeferRun && pushes[0].symName == unwindSym {
-		return fn, false, nil
+	if len(pushes) == 1 && !hasDeferRun && (pushes[0].symName == unwindSym || pushes[0].symName == fn.Sym()) {
+		return fn, false, false, nil
 	}
 
 	// 2. Build reachable pred/succ tables and forward reachability from push blocks.
@@ -260,8 +330,26 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 		embedByPtr[el.ptrID] = el
 	}
 
-	// 4. Synthesize package-private fn$deferUnwind(st *F$deferState).
+	// 4. Synthesize package-private fn$deferUnwind(st *F$deferState) and check
+	//    whether $deferUnwind itself must be coroutine-split (whenever a
+	//    suspending defer may be followed by another defer on unwind).
 	symUnwind := buildDeferUnwindFunc(work, fn, h, dl, unwindSym)
+	unwindNeedsSplit := false
+	if dl.useDynList {
+		for _, d := range dl.pushes {
+			if deferPushMaySuspend(work, facts, localMaySusp, d) {
+				unwindNeedsSplit = true
+				break
+			}
+		}
+	} else if len(dl.pushes) > 1 {
+		for i := 1; i < len(dl.pushes); i++ {
+			if deferPushMaySuspend(work, facts, localMaySusp, dl.pushes[i]) {
+				unwindNeedsSplit = true
+				break
+			}
+		}
+	}
 
 	// 4.5. Identify mergeable tail OpDeferRun + BlockRet blocks sharing the
 	//      exact same reachable defer subset (e.g. multiple early returns after
@@ -502,7 +590,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 					}
 					argID := valMap[v.ArgID(j)]
 					if argID == ssa.NoValue {
-						return goir.Func{}, false, fmt.Errorf("coro: %s missing SSA binding for defer arg %s", fn.Sym(), v.ArgID(j))
+						return goir.Func{}, false, false, fmt.Errorf("coro: %s missing SSA binding for defer arg %s", fn.Sym(), v.ArgID(j))
 					}
 					argIDs[j] = argID
 				}
@@ -545,7 +633,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 				return valMap[old], nil
 			})
 			if err != nil {
-				return goir.Func{}, false, err
+				return goir.Func{}, false, false, err
 			}
 			valMap[vid] = newID
 			curMem = nextMem
@@ -560,7 +648,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 				for ri := range nRes {
 					old := ob.Control(ri)
 					if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-						return goir.Func{}, false, fmt.Errorf("coro: %s missing SSA binding for merged defer return %s", fn.Sym(), old)
+						return goir.Func{}, false, false, fmt.Errorf("coro: %s missing SSA binding for merged defer return %s", fn.Sym(), old)
 					}
 					grp.inVals[ri] = append(grp.inVals[ri], valMap[old])
 				}
@@ -577,7 +665,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 			return valMap[old], nil
 		})
 		if err != nil {
-			return goir.Func{}, false, err
+			return goir.Func{}, false, false, err
 		}
 		for edgeIdx := range ob.NumSuccs() {
 			se := ob.SuccEdge(edgeIdx)
@@ -639,5 +727,5 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 	fn.RemapResultSlots(fb, remap)
 	fn.RemapVars(fb, remap)
 	work.ReplaceFunc(fb)
-	return work.Func(fn.Sym()), true, nil
+	return work.Func(fn.Sym()), true, unwindNeedsSplit, nil
 }

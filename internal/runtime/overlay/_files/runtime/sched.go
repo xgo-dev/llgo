@@ -529,6 +529,7 @@ func rtFreeCoroChain(frame unsafe.Pointer) {
 		hdr := (*coroFrameHeader)(frame)
 		child := hdr.child
 		hdr.child = nil
+		ehFreePanicDeferWrapIf(frame, hdr.resume)
 		coroFreeFrame(frame)
 		frame = child
 	}

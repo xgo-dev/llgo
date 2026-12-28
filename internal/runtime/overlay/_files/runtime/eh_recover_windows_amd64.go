@@ -171,6 +171,7 @@ func ehWinIsDeferChainWrap(p *byte, n int) bool {
 func ehWinIsCoroDeferUnwind(p *byte, n int) bool {
 	return ehWinHasSuffix(p, n, "$deferUnwind") ||
 		ehWinHasSuffix(p, n, "$resumeUnwind") ||
+		ehWinHasSuffix(p, n, "$deferUnwind$resume") ||
 		ehWinHasSuffix(p, n, ".$deferChain") ||
 		ehWinHasSuffix(p, n, ".$deferChain$resume")
 }

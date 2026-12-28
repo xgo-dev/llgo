@@ -432,7 +432,9 @@ func rtIsSkipLogicalFunc(name string) bool {
 		return true
 	}
 	n := len(name)
-	return (n > 12 && name[n-12:] == "$deferUnwind") || (n > 13 && name[n-13:] == "$resumeUnwind")
+	return (n > 12 && name[n-12:] == "$deferUnwind") ||
+		(n > 13 && name[n-13:] == "$resumeUnwind") ||
+		(n > 19 && name[n-19:] == "$deferUnwind$resume")
 }
 
 func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {

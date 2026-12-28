@@ -128,6 +128,7 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
+		"runtime.ehDrivePanicDeferChild",
 		"runtime.rtCallCoroFn",
 		"runtime.rtCallFuncVal0",
 		"runtime.rtCallRawFn0",
