@@ -52,7 +52,10 @@ type Options struct {
 	StringOverrides                 map[string]string
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
+	DisableInline                   bool // Honor per-package -gcflags=-l (AttrNoInline + call-site FlagNoInline)
+	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
+	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
@@ -255,7 +258,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
-	if opts.InlineRuntimeHooks {
+	if opts.InlineRuntimeHooks && !opts.DisableInline {
 		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
@@ -267,6 +270,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
+
+	// Honor per-package -gcflags=-N and -gcflags=-l through LLVM optimization/LTO.
+	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {

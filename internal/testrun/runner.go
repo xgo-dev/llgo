@@ -138,6 +138,26 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		return nil, errors.New("dag: pattern matched zero packages")
 	}
 
+	// Share the complete command-line selected package set across every test
+	// binary so unscoped -gcflags (e.g. `llgo test -gcflags=-d=converthash=qy ./...`)
+	// apply consistently when one tested package imports another tested package.
+	allCmdPkgs := slices.Clone(cfg.CmdLinePkgs)
+	addCmdPkg := func(p string) {
+		if p != "" && !slices.Contains(allCmdPkgs, p) {
+			allCmdPkgs = append(allCmdPkgs, p)
+		}
+	}
+	for _, tgt := range targets {
+		addCmdPkg(tgt.pkgPath)
+		if tgt.internalNode != nil {
+			addCmdPkg(tgt.internalNode.PkgPath)
+		}
+		if tgt.externalNode != nil {
+			addCmdPkg(tgt.externalNode.PkgPath)
+		}
+	}
+	cfg.CmdLinePkgs = allCmdPkgs
+
 	covState, err := prepareTestCoverState(cfg, spec, goTC, effectiveOverlay, effectiveTags)
 	if err != nil {
 		return nil, err
@@ -272,6 +292,23 @@ func runSinglePackageTest(
 	buildCfg.Mode = build.ModeExe
 	buildCfg.OutputPath = outPath
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
+	cmdPkgs := slices.Clone(cfg.CmdLinePkgs)
+	addCmdPkg := func(p string) {
+		if p != "" && !slices.Contains(cmdPkgs, p) {
+			cmdPkgs = append(cmdPkgs, p)
+		}
+	}
+	addCmdPkg(tgt.pkgPath)
+	if tgt.internalNode != nil {
+		addCmdPkg(tgt.internalNode.PkgPath)
+	}
+	if tgt.externalNode != nil {
+		addCmdPkg(tgt.externalNode.PkgPath)
+	}
+	if len(testGraph.Roots) > 0 && testGraph.Roots[0] != nil {
+		addCmdPkg(testGraph.Roots[0].PkgPath)
+	}
+	buildCfg.CmdLinePkgs = cmdPkgs
 	if needCover {
 		buildCfg.Cover = true
 		buildCfg.CoverMode = string(covState.mode)

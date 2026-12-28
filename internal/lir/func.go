@@ -370,3 +370,80 @@ func (f *Func) SetBlock(blk ssa.BlockID, kind BlockKind, controls []ssa.ValueID,
 		f.blocks[tgt].preds = append(f.blocks[tgt].preds, blk)
 	}
 }
+
+func (f *Func) callHasSwiftSelfParam(v *Value, funcsBySym map[string]*Func) bool {
+	if sig, ok := f.CallSig(v.ID); ok && len(sig.Params) > 0 {
+		return sig.Params[len(sig.Params)-1].Attr&ParamSwiftSelf != 0
+	}
+	if v.Op == OpCall {
+		var callee *Func
+		if funcsBySym != nil {
+			callee = funcsBySym[v.AuxSym]
+		} else if f.cgu != nil {
+			callee = f.cgu.Func(v.AuxSym)
+		}
+		if callee != nil && len(callee.Spec.Sig.Params) > 0 {
+			return callee.Spec.Sig.Params[len(callee.Spec.Sig.Params)-1].Attr&ParamSwiftSelf != 0
+		}
+	}
+	return false
+}
+
+// UsesSwiftSelfNonPassthrough reports whether f accesses its hidden swiftself
+// TLS parameter for anything other than forwarding it untouched as the hidden
+// swiftself argument of a Go-ABI call (for example, loading from or taking the
+// address of a //go:linkname runtime.gTLS symbol after swiftself rewriting).
+func (f *Func) UsesSwiftSelfNonPassthrough(funcsBySym map[string]*Func) bool {
+	if f == nil {
+		return false
+	}
+	tlsIdx := -1
+	for i, p := range f.Spec.Sig.Params {
+		if p.Attr&ParamSwiftSelf != 0 {
+			tlsIdx = i
+			break
+		}
+	}
+	if tlsIdx < 0 {
+		return false
+	}
+	var tlsVals map[ssa.ValueID]bool
+	for bi := range f.NumBlocks() {
+		b := f.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == OpParam && v.AuxInt == int64(tlsIdx) {
+				if tlsVals == nil {
+					tlsVals = make(map[ssa.ValueID]bool, 2)
+				}
+				tlsVals[v.ID] = true
+			}
+		}
+	}
+	if len(tlsVals) == 0 {
+		return false
+	}
+	for bi := range f.NumBlocks() {
+		b := f.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			nArgs := v.NumArgs()
+			for k := range nArgs {
+				if !tlsVals[f.ValueArg(v.ID, k)] {
+					continue
+				}
+				if (v.Op == OpCall || v.Op == OpCallIndirect) &&
+					k == nArgs-1 && f.callHasSwiftSelfParam(v, funcsBySym) {
+					continue
+				}
+				return true
+			}
+		}
+		for c := range b.NumControls() {
+			if tlsVals[b.Control(c)] {
+				return true
+			}
+		}
+	}
+	return false
+}

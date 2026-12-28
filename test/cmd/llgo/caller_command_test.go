@@ -171,6 +171,92 @@ func init() {
 	}
 }
 
+func TestLogicalRuntimeCallerTailSuspendingMain(t *testing.T) {
+	dir := t.TempDir()
+	const mainSource = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+func main() {
+	want := []string{"main.main", "runtime.main", "runtime.goexit"}
+	for skip, name := range want {
+		pc, _, _, ok := runtime.Caller(skip)
+		got := "<missing>"
+		if ok {
+			got = runtime.FuncForPC(pc).Name()
+		}
+		if got != name {
+			panic("bad suspending runtime caller tail: got " + got + ", want " + name)
+		}
+	}
+	var buf [4096]byte
+	stack := string(buf[:runtime.Stack(buf[:], false)])
+	if !strings.Contains(stack, "main.main()") {
+		panic("runtime.Stack missing main.main():\n" + stack)
+	}
+	for _, forbid := range []string{"runtime.rtCallRawFn0", "runtime.rtRunMain", "runtime.main("} {
+		if strings.Contains(stack, forbid) {
+			panic("runtime.Stack leaked " + forbid + ":\n" + stack)
+		}
+	}
+	fmt.Println("SUSP_CALLER_TAIL_OK")
+}
+`
+	writeCommandTestFiles(t, dir, map[string]string{
+		"main.go": mainSource,
+		"go.mod":  "module susp-caller-tail\n\ngo 1.21\n",
+	})
+	output, err := runCompiler(t, dir, "run", ".")
+	if err != nil || !strings.Contains(output, "SUSP_CALLER_TAIL_OK") {
+		t.Fatalf("%s suspending caller-tail probe failed: %v\n%s", toolCompilerName, err, output)
+	}
+}
+
+func TestChildGoroutinePanicTracebackStopsBeforeWorkerLoop(t *testing.T) {
+	dir := t.TempDir()
+	const mainSource = `package main
+
+//go:noinline
+func child(ch chan struct{}) {
+	close(ch)
+	panic("boom-child")
+}
+
+func main() {
+	ch := make(chan struct{})
+	go child(ch)
+	<-ch
+	select {}
+}
+`
+	writeCommandTestFiles(t, dir, map[string]string{
+		"main.go": mainSource,
+		"go.mod":  "module child-panic\n\ngo 1.21\n",
+	})
+	runs := [][]string{{"run", "."}}
+	if toolCompilerName == "llgo" {
+		runs = append(runs, []string{"run", "-O0", "."})
+	}
+	for _, args := range runs {
+		output, err := runCompiler(t, dir, args...)
+		if err == nil {
+			t.Fatalf("%s %v child panic unexpectedly exited 0:\n%s", toolCompilerName, args, output)
+		}
+		if !strings.Contains(output, "panic: boom-child") || !strings.Contains(output, "main.child(") {
+			t.Fatalf("%s %v child panic missing expected frames:\n%s", toolCompilerName, args, output)
+		}
+		for _, forbid := range []string{"runtime.rtWorkerLoop", "runtime.rtCallRawFn0", "runtime.rtStepGRunInitial"} {
+			if strings.Contains(output, forbid) {
+				t.Fatalf("%s %v child panic traceback leaked %s:\n%s", toolCompilerName, args, forbid, output)
+			}
+		}
+	}
+}
+
 func writeCommandTestFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {

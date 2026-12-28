@@ -30,6 +30,7 @@ type Options struct {
 	Cache           *ssa.Cache
 	ReadBody        inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
 	ReadRuntimeBody inline.BodyReader        // Optional audited runtime helper body lookup for inline
+	DisableInline   bool                     // Honor per-package -gcflags=-l by skipping GoIR inlining
 	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
 	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter      io.Writer                // Output sink for SSAFuncDump
@@ -67,6 +68,9 @@ func DefaultPasses() []Pass {
 		{
 			Name: "inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.DisableInline {
+					return nil
+				}
 				return inline.Run(work, facts, inline.Options{
 					Target:          opts.Target,
 					MaxCost:         inline.DefaultMaxCost,

@@ -114,56 +114,15 @@ emit_merged_xfail_yaml() {
   local overlay_file="$1"
   cat > "$overlay_file" <<'YAML'
   # --- dev-branch compat xfail overlay (audited against GOROOT/test) ---
-  # 6 empirically verified run failures on dev:
-  - directive: run
-    case: convert5.go
-    reason: dev float-to-uint32 negative overflow conversion differs from gc baseline
-  - directive: run
-    case: inline_caller.go
-    reason: dev caller frame tail reports runtime.rtCallRawFn0 instead of runtime.main
-  - directive: run
-    case: fixedbugs/issue22605.go
-    reason: dev type assertion error behavior differs on interface conversion
-  - directive: run
-    case: fixedbugs/issue24491a.go
-    reason: dev go-statement argument evaluation differs on issue24491a
-  - directive: run
-    case: fixedbugs/issue26335.go
-    reason: dev slice check mismatch on issue26335
-  - directive: run
-    case: fixedbugs/issue29504.go
-    reason: dev panicBoundsCode traceback frame marker differs from gc runtime.gopanic layout
   # 1 amd64 run -race case (skipped by directive-mode ci; executed here in coverage mode):
   - directive: run
     case: fixedbugs/issue20780b.go
     reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
-  # 1 amd64-only Plan9 assembly buildrundir case (not yet listed in notapplicable.yaml):
+  # 1 amd64 buildrundir SIGILL diagnostic case:
   - directive: buildrundir
     case: fixedbugs/issue37513.go
-    reason: amd64-only Plan9 assembly case (sigill_amd64.s) outside LLVM build path
-  # 7 amd64-only gc SSA/race/frame-size errorcheck diagnostics (not yet listed in notapplicable.yaml):
-  - directive: errorcheck
-    case: checkbce.go
-    reason: amd64-only gc SSA bounds-check-elimination diagnostic (-d=ssa/check_bce/debug=3)
-  - directive: errorcheck
-    case: inline_math_bits_rotate.go
-    reason: amd64-only gc -m inlining diagnostic
-  - directive: errorcheck
-    case: loopbce.go
-    reason: amd64-only gc SSA prove diagnostic (-d=ssa/prove/debug=1)
-  - directive: errorcheck
-    case: opt_branchlikely.go
-    reason: amd64-only gc SSA likelyadjust diagnostic
-  - directive: errorcheck
-    case: fixedbugs/bug385_64.go
-    reason: amd64-only cmd/compile static data size diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue20529.go
-    reason: amd64-only cmd/compile stack-frame size diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue24651a.go
-    reason: amd64-only gc -race -m diagnostic
-  # 64 empirically verified dev frontend errorcheck wording/recovery mismatches:
+    reason: amd64 SIGILL instruction-bytes diagnostic output differs from gc runtime
+  # 63 empirically verified dev frontend errorcheck wording/recovery mismatches:
   - directive: errorcheck
     case: directive.go
     reason: dev tool compile diagnostic wording/recovery gap
@@ -173,9 +132,6 @@ emit_merged_xfail_yaml() {
   - directive: errorcheck
     case: goto.go
     reason: dev tool compile diagnostic wording/recovery gap
-  - directive: errorcheck
-    case: known_bits.go
-    reason: gc SSA known_bits debug diagnostic not emitted by LLVM backend
   - directive: errorcheck
     case: linkname3.go
     reason: dev tool compile diagnostic wording/recovery gap

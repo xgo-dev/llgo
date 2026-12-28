@@ -90,9 +90,6 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
-	if gcFlagsDisableOpt([]string(f.gcflags)) {
-		return build.OptO0
-	}
 	if f.optSelected {
 		return f.optVal
 	}
@@ -135,7 +132,8 @@ func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level
 //   - -l is a counter where 0 means default (inlining enabled), 1 (-l or -l=1)
 //     disables inlining, and >= 2 enables more aggressive inlining.
 //
-// Other gc-specific flags (e.g. -d=converthash=qy, -l=4) are ignored.
+// Other gc-specific flags (e.g. -l=4) are ignored here; -d=converthash is
+// parsed separately via build.ParseGCFlagsConverthash.
 func gcFlagsDisableOpt(entries []string) bool {
 	nCount := 0
 	lCount := 0
@@ -291,7 +289,7 @@ func (f *cliFlags) validate() error {
 	if _, err := build.ParsePCLNLoadPolicy(f.pclntabLoad); err != nil {
 		return err
 	}
-	if _, err := build.ParseGCFlagsLang([]string(f.gcflags)); err != nil {
+	if err := build.ValidateGCFlags([]string(f.gcflags)); err != nil {
 		return err
 	}
 	return f.validateToolingFlags()
@@ -459,6 +457,7 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		CoroMode:         coroMode,
 		GCProfile:        gcProfile,
 		BuildTags:        tags,
+		GCFlags:          slices.Clone([]string(f.gcflags)),
 		LDFlags:          slices.Clone([]string(f.ldflags)),
 		PCLNMode:         pclnMode,
 		PCLNLoad:         pclnLoad,

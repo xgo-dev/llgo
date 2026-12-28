@@ -698,6 +698,10 @@ func (d *Driver) InspectPackages(
 
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
 	for i, pkgPath := range prepared.reachableOrder {
+		pkgBackendOpts, gcErr := pkgBackendOptions(backendOpts, cfg, prepared, pkgPath)
+		if gcErr != nil {
+			return nil, metrics, gcErr
+		}
 		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
 		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace)
 		if err != nil {
@@ -707,7 +711,7 @@ func (d *Driver) InspectPackages(
 		metrics.StageDurations.Lower += lowDur
 
 		llvmStart := time.Now()
-		compiled, err := d.backend.CompileCGU(cgu, backendOpts)
+		compiled, err := d.backend.CompileCGU(cgu, pkgBackendOpts)
 		if err != nil {
 			return nil, metrics, fmt.Errorf("dag: stage 7 llvm %s: %w", pkgPath, err)
 		}

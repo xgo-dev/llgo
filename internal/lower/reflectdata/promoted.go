@@ -127,7 +127,7 @@ func (e *emitter) collectPromotedEmbeddedMethods() {
 		if !hasEmbed {
 			continue
 		}
-		targets = append(targets, structTarget{t: t, ptrT: e.ptrToType[t.ID()]})
+		targets = append(targets, structTarget{t: t, ptrT: e.ptrToType[e.typeDesc(t)]})
 	}
 	if len(targets) == 0 {
 		return
@@ -316,7 +316,7 @@ func (e *emitter) promoteStructMethods(
 		if hasPtr {
 			if mk := typeMethodSetKey(node.fieldT); mk != "" {
 				fieldMethods = e.embeddableMethodsByKey("*" + mk)
-			} else if pt, ok := e.ptrToType[node.fieldT.ID()]; ok {
+			} else if pt, ok := e.ptrToType[e.typeDesc(node.fieldT)]; ok {
 				fieldMethods = e.embeddableMethodsFor(pt)
 			}
 			if len(fieldMethods) == 0 {
