@@ -140,53 +140,76 @@ func rtIdlePCount() int32 {
 	return np - rtPopcount64(running)
 }
 
+// rtTryAcquirePSlotLocked reserves P slot idx under rtPWaitLock, clearing
+// rtPWaitGrantSince when the last idle P transitions 1 -> 0 while a grant is active.
+//
 //go:nosplit
-func rtTryAcquirePSlot(idx int32) *pState {
-	if idx < 0 || idx >= rtNumProcs() {
+//go:nowritebarrierrec
+func rtTryAcquirePSlotLocked(idx int32) *pState {
+	np := int32(rtAtomicLoadRelaxed32(&rtMaxProcsVal))
+	if np < 1 {
+		np = 1
+	}
+	if idx < 0 || idx >= np {
 		return nil
 	}
 	bit := uint64(1) << uint32(idx)
-	for {
-		old := rtAtomicLoad64(&rtRunningPMask)
-		if (old & bit) != 0 {
-			return nil
-		}
-		if rtAtomicCas64(&rtRunningPMask, old, old|bit) {
-			pp := &rtAllP[idx]
-			hi := uint32(idx + 1)
-			for cur := rtAtomicLoadRelaxed32(&rtHighWaterP); hi > cur; cur = rtAtomicLoadRelaxed32(&rtHighWaterP) {
-				if rtAtomicCas32(&rtHighWaterP, cur, hi) {
-					break
-				}
-			}
-			rtAtomicOr64(&rtActivePMask, bit)
-			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-				rtSysmonWake()
-			}
-			return pp
-		}
+	old := rtAtomicLoadRelaxed64(&rtRunningPMask)
+	if (old & bit) != 0 {
+		return nil
 	}
+	newMask := old | bit
+	rtAtomicStore64(&rtRunningPMask, newMask)
+	if rtPWaitGrantM != 0 && (newMask&rtValidPMask(np)) == rtValidPMask(np) {
+		rtPWaitGrantSince = 0
+	}
+	pp := &rtAllP[idx]
+	hi := uint32(idx + 1)
+	if hi > rtAtomicLoadRelaxed32(&rtHighWaterP) {
+		rtAtomicStore32(&rtHighWaterP, hi)
+	}
+	rtAtomicOr64(&rtActivePMask, bit)
+	return pp
 }
 
-// rtAcquireIdleP acquires an idle P in [0, GOMAXPROCS), preferring an idle P
-// that already holds local runnable work, then prefer for cache affinity, then
-// any remaining idle P.
+//go:nosplit
+func rtTryAcquirePSlot(idx int32) *pState {
+	rtPWaitLock.lock()
+	pp := rtTryAcquirePSlotLocked(idx)
+	rtPWaitLock.unlock()
+	if pp != nil && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	return pp
+}
+
+// rtAcquireIdlePLocked acquires an idle P in [0, GOMAXPROCS) under rtPWaitLock,
+// preferring an idle P holding local runnable work, then prefer for cache
+// affinity, then any remaining idle P.
 //
 //go:nosplit
-func rtAcquireIdleP(prefer *pState) *pState {
-	np := rtNumProcs()
+//go:nowritebarrierrec
+func rtAcquireIdlePLocked(prefer *pState) *pState {
+	np := int32(rtAtomicLoadRelaxed32(&rtMaxProcsVal))
+	if np < 1 {
+		np = 1
+	}
 	valid := rtValidPMask(np)
+	running := rtAtomicLoadRelaxed64(&rtRunningPMask)
+	idleMask := valid &^ running
+	if idleMask == 0 {
+		return nil
+	}
 
 	// 1. Prefer previous P if idle and holding local runnable work.
 	if prefer != nil && prefer.id >= 0 && prefer.id < np && !pRunqEmpty(prefer) {
-		if got := rtTryAcquirePSlot(prefer.id); got != nil {
+		if got := rtTryAcquirePSlotLocked(prefer.id); got != nil {
 			return got
 		}
 	}
 
-	// 2. Prefer any idle P that already holds local runnable work (e.g. handed
-	//    off from a blocking syscall) so work resumes immediately in L1.
-	idleWork := (valid &^ rtAtomicLoad64(&rtRunningPMask)) & rtAtomicLoad64(&rtActivePMask)
+	// 2. Prefer any idle P that already holds local runnable work.
+	idleWork := idleMask & rtAtomicLoadRelaxed64(&rtActivePMask)
 	for idleWork != 0 {
 		i := int32(rtTrailingZeros64(idleWork))
 		idleWork &= idleWork - 1
@@ -194,7 +217,7 @@ func rtAcquireIdleP(prefer *pState) *pState {
 			break
 		}
 		if !pRunqEmpty(&rtAllP[i]) {
-			if got := rtTryAcquirePSlot(i); got != nil {
+			if got := rtTryAcquirePSlotLocked(i); got != nil {
 				return got
 			}
 		}
@@ -202,28 +225,30 @@ func rtAcquireIdleP(prefer *pState) *pState {
 
 	// 3. Prefer previous P for cache affinity.
 	if prefer != nil && prefer.id >= 0 && prefer.id < np {
-		if got := rtTryAcquirePSlot(prefer.id); got != nil {
+		if got := rtTryAcquirePSlotLocked(prefer.id); got != nil {
 			return got
 		}
 	}
 
-	// 4. Claim any remaining idle P in [0, GOMAXPROCS). Re-read rtNumProcs()
-	//    each iteration so a concurrent GOMAXPROCS shrink cannot trap the loop
-	//    retrying a retired P index that rtTryAcquirePSlot rejects.
-	for {
-		curNP := rtNumProcs()
-		idleMask := rtValidPMask(curNP) &^ rtAtomicLoad64(&rtRunningPMask)
-		if idleMask == 0 {
-			return nil
-		}
-		i := int32(rtTrailingZeros64(idleMask))
-		if i >= curNP {
-			return nil
-		}
-		if got := rtTryAcquirePSlot(i); got != nil {
-			return got
-		}
+	// 4. Claim any remaining idle P in [0, GOMAXPROCS).
+	i := int32(rtTrailingZeros64(idleMask))
+	if i >= np {
+		return nil
 	}
+	return rtTryAcquirePSlotLocked(i)
+}
+
+// rtAcquireIdleP acquires an idle P in [0, GOMAXPROCS) serialized under rtPWaitLock.
+//
+//go:nosplit
+func rtAcquireIdleP(prefer *pState) *pState {
+	rtPWaitLock.lock()
+	pp := rtAcquireIdlePLocked(prefer)
+	rtPWaitLock.unlock()
+	if pp != nil && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	return pp
 }
 
 //go:nosplit

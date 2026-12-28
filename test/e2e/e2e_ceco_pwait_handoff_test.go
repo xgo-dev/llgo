@@ -63,6 +63,9 @@ func rtReleasePCommonMode(mp, pp unsafe.Pointer, clearHandoffs, wakeOnWork, wake
 //go:linkname rtPWaitersSeq runtime.rtPWaitersSeq
 var rtPWaitersSeq uint32
 
+//go:linkname rtPWaiters runtime.rtPWaiters
+var rtPWaiters uint32
+
 //go:linkname osFutexWake runtime.osFutexWake
 func osFutexWake(addr *uint32, count uint32)
 
@@ -77,6 +80,9 @@ var rtPWorkHandWaiters uint32
 
 //go:linkname rtAtomicLoadSeq32 runtime.rtAtomicLoadSeq32
 func rtAtomicLoadSeq32(addr *uint32) uint32
+
+//go:linkname rtAtomicStoreSeq32 runtime.rtAtomicStoreSeq32
+func rtAtomicStoreSeq32(addr *uint32, val uint32)
 
 //go:linkname rtAtomicXadd32 runtime.rtAtomicXadd32
 func rtAtomicXadd32(addr *uint32, delta int32) uint32
@@ -96,8 +102,20 @@ func rtMWorkHandAckWait(mp unsafe.Pointer, timeoutNs int64)
 //go:linkname rtAcquireIdleP runtime.rtAcquireIdleP
 func rtAcquireIdleP(prefer unsafe.Pointer) unsafe.Pointer
 
-//go:linkname rtAcquireIdlePPostCheck runtime.rtAcquireIdlePPostCheck
-func rtAcquireIdlePPostCheck(pp unsafe.Pointer) unsafe.Pointer
+//go:linkname rtAcquireIdlePUncontended runtime.rtAcquireIdlePUncontended
+func rtAcquireIdlePUncontended(prefer unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtPWorkHandRing runtime.rtPWorkHandRing
+var rtPWorkHandRing [128]uintptr
+
+//go:linkname rtPWorkHandTail runtime.rtPWorkHandTail
+var rtPWorkHandTail uint32
+
+//go:linkname rtPWorkHandCount runtime.rtPWorkHandCount
+var rtPWorkHandCount uint32
+
+//go:linkname rtActiveWorkers runtime.rtActiveWorkers
+var rtActiveWorkers uint32
 
 //go:linkname rtAcquireIdlePForWorker runtime.rtAcquireIdlePForWorker
 func rtAcquireIdlePForWorker(prefer unsafe.Pointer) unsafe.Pointer
@@ -121,31 +139,25 @@ func main() {
 	var fakeA [512]uint64
 	pA := unsafe.Pointer(&fakeA[0])
 
-	// 1. 20/20 speculative non-worker acquire MUST NOT acknowledge
-	// rtPWorkHandWaiters; only committed rtAcquireIdlePForWorker pops/acks it.
+	// 1. 20/20 uncontended non-worker acquire is refused linearly under rtPWaitLock
+	// during active worker handoff; only committed rtAcquireIdlePForWorker pops/acks it.
 	for round := 0; round < 20; round++ {
 		if !rtPWaitBeginWorkerHandoff(mMain) {
 			panic("begin handoff 1 failed")
 		}
-		ppTemp := rtAcquireIdleP(nil)
-		if ppTemp == nil {
-			rtPWaitEndWorkerHandoff(mMain)
-			panic("expected speculative rtAcquireIdleP to transiently reserve sole idle P")
-		}
-		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 1 {
-			releaseRealP(ppTemp)
-			rtPWaitEndWorkerHandoff(mMain)
-			panic("speculative non-worker rtAcquireIdleP prematurely acknowledged rtPWorkHandWaiters")
-		}
-		if ppX := rtAcquireIdlePPostCheck(ppTemp); ppX != nil {
+		if ppX := rtAcquireIdlePUncontended(nil); ppX != nil {
 			releaseRealP(ppX)
 			rtPWaitEndWorkerHandoff(mMain)
-			panic("post-check failed to roll back speculative non-worker acquire during handoff")
+			panic("rtAcquireIdlePUncontended stole P during active worker handoff")
+		}
+		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 1 {
+			rtPWaitEndWorkerHandoff(mMain)
+			panic("uncontended non-worker check prematurely acknowledged rtPWorkHandWaiters")
 		}
 		ppW := rtAcquireIdlePForWorker(nil)
 		if ppW == nil {
 			rtPWaitEndWorkerHandoff(mMain)
-			panic("worker failed to acquire rolled-back P during handoff")
+			panic("worker failed to acquire idle P during handoff")
 		}
 		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
 			releaseRealP(ppW)
@@ -157,62 +169,90 @@ func main() {
 	}
 
 	// 2. 20/20 real mutex contention replay: A enters rtPWaitTryClaimP while
-	// rtPWorkHandWaiters==0 and genuinely contends on rtPWaitLock (state==2);
-	// main publishes rtPWorkHandWaiters=1 before unlocking -> A yields 20/20!
-	runtime.GOMAXPROCS(3)
+	// rtPWorkHandCount==0 and genuinely contends on rtPWaitLock (state==2);
+	// main publishes rtPWorkHandCount=1 before unlocking -> A yields 20/20!
+	// Start A at GOMAXPROCS(2) so strictly 1 worker M (bound to A) spawns, then
+	// cap rtActiveWorkers while growing to 3 Ps so 0 background workers pop mMain.
+	runtime.GOMAXPROCS(2)
 	runtime.LockOSThread()
-	for round := 0; round < 20; round++ {
-		var readyA, goA, claimed, doneA atomic.Int32
-		go func() {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			readyA.Store(1)
-			for goA.Load() == 0 {
+	a2Ch := make(chan int32, 1)
+	var a2Locked, a2Ready, a2Go, a2Claimed, a2Done, a2Exit atomic.Int32
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		a2Locked.Store(1)
+		for r := range a2Ch {
+			a2Ready.Store(r)
+			for a2Go.Load() < r {
 			}
 			if pp := rtPWaitTryClaimP(pA, nil); pp != nil {
-				claimed.Store(1)
+				a2Claimed.Store(1)
 				releaseRealP(pp)
 			}
-			doneA.Store(1)
-		}()
-		for readyA.Load() == 0 {
+			a2Done.Store(r)
+		}
+		a2Exit.Store(1)
+	}()
+	for a2Locked.Load() == 0 {
+		runtime.Gosched()
+	}
+	savedAct2 := rtAtomicLoadSeq32(&rtActiveWorkers)
+	rtAtomicStoreSeq32(&rtActiveWorkers, 256)
+	runtime.GOMAXPROCS(3)
+	for round := int32(1); round <= 20; round++ {
+		a2Claimed.Store(0)
+		a2Ch <- round
+		for a2Ready.Load() < round {
 			runtime.Gosched()
 		}
 		if _, ok := rtPWaitPush(pA); !ok {
+			rtAtomicStoreSeq32(&rtActiveWorkers, savedAct2)
+			close(a2Ch)
 			panic("push A2 failed")
 		}
 		rtWakeOnePWaiter()
 		rtPWaitLockAcquire(&rtPWaitLock)
-		goA.Store(1)
+		a2Go.Store(round)
 		// Deterministically wait until A transitions rtPWaitLock to contended state 2.
 		for rtAtomicLoadSeq32(&rtPWaitLock) != 2 {
 		}
-		rtAtomicXadd32(&rtPWorkHandWaiters, 1)
+		rtPWorkHandRing[rtPWorkHandTail] = uintptr(mMain)
+		rtPWorkHandTail = (rtPWorkHandTail + 1) % uint32(len(rtPWorkHandRing))
+		rtPWorkHandCount++
+		rtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)
 		rtPWaitLockRelease(&rtPWaitLock)
-		for doneA.Load() == 0 {
+		for a2Done.Load() < round {
 		}
-		if claimed.Load() != 0 {
-			rtAtomicXadd32(&rtPWorkHandWaiters, -1)
+		if a2Claimed.Load() != 0 {
+			rtPWaitEndWorkerHandoff(mMain)
 			rtPWaitFinish(pA, false)
-			panic("A stole idle P inside rtPWaitTryClaimP despite active rtPWorkHandWaiters")
+			rtAtomicStoreSeq32(&rtActiveWorkers, savedAct2)
+			close(a2Ch)
+			panic("A stole idle P inside rtPWaitTryClaimP despite active rtPWorkHandCount")
 		}
 		var ppW unsafe.Pointer
 		for i := 0; ppW == nil && i < 100000; i++ {
 			ppW = rtAcquireIdlePForWorker(nil)
 		}
 		if ppW == nil {
-			rtAtomicXadd32(&rtPWorkHandWaiters, -1)
+			rtPWaitEndWorkerHandoff(mMain)
 			rtPWaitFinish(pA, false)
+			rtAtomicStoreSeq32(&rtActiveWorkers, savedAct2)
+			close(a2Ch)
 			panic("worker failed to acquire sole idle P after A yielded in-lock")
 		}
 		releaseRealP(ppW)
-		rtAtomicXadd32(&rtPWorkHandWaiters, -1)
+		rtPWaitEndWorkerHandoff(mMain)
 		rtPWaitFinish(pA, false)
 	}
+	rtAtomicStoreSeq32(&rtActiveWorkers, savedAct2)
+	close(a2Ch)
+	for a2Exit.Load() == 0 {
+	}
 
-	// 3. 5/5 real kernel-blocked 5s osFutexWait rollback replay: verify mA
-	// still has unchanged parkFutex right before rollback, then rollback
-	// advances parkFutex and wakes A in < 500ms (vs 5s timeout) to claim P!
+	// 3. 5/5 real kernel-blocked 5s osFutexWait wake replay: verify mA sleeps in
+	// kernel osFutexWait while all Ps are occupied, rtAcquireIdlePUncontended
+	// refuses while A is granted, and releasing P wakes A in < 500ms to claim P!
 	for round := 0; round < 5; round++ {
 		var readyA, startPush, pushedA, tempTaken, aBlocked, aClaimed, doneA atomic.Int32
 		var mARaw atomic.Uintptr
@@ -233,7 +273,7 @@ func main() {
 			}
 			if pp := rtPWaitTryClaimP(mA, nil); pp != nil {
 				releaseRealP(pp)
-				panic("real mA unexpectedly claimed P while X held it")
+				panic("real mA unexpectedly claimed P while all Ps occupied")
 			}
 			seq, ok := rtPWaitPush(mA)
 			if !ok {
@@ -257,38 +297,52 @@ func main() {
 		}
 		rtWakeOnePWaiter()
 		var ppTemp unsafe.Pointer
-		for i := 0; ppTemp == nil && i < 100000; i++ {
+		dl3 := osNanotime() + 2_000_000_000
+		for ppTemp == nil && osNanotime() < dl3 {
 			ppTemp = rtAcquireIdleP(nil)
 		}
 		if ppTemp == nil {
-			panic("expected to grab sole idle P for kernel-blocked rollback test")
+			panic("expected to occupy sole idle P for kernel-blocked wake test")
 		}
 		tempTaken.Store(1)
 		for aBlocked.Load() == 0 {
 		}
-		// Spin briefly without releasing main P so A enters kernel osFutexWait.
-		waitUntil := osNanotime() + 15_000_000
+		// Wait 3ms (< 10ms sysmon quantum) so mA enters kernel osFutexWait
+		// without triggering a spurious sysmon preemption on main.
+		waitUntil := osNanotime() + 3_000_000
 		for osNanotime() < waitUntil {
 		}
 		mAPtr := unsafe.Pointer(mARaw.Load())
 		seqBefore, okBefore := rtPWaitPush(mAPtr)
 		if !okBefore || seqBefore != waitSeq.Load() {
 			releaseRealP(ppTemp)
-			panic("expected granted mA parkFutex seq unchanged before rollback")
+			panic("expected granted mA parkFutex seq unchanged before release")
 		}
-		t0 := osNanotime()
-		if ppX := rtAcquireIdlePPostCheck(ppTemp); ppX != nil {
+		// Release ppTemp WITHOUT waking mA yet -> verify rtAcquireIdlePUncontended
+		// refuses the idle P linearly under rtPWaitLock while mA is granted!
+		rtReleasePCommonMode(nil, ppTemp, false, false, false)
+		if ppX := rtAcquireIdlePUncontended(nil); ppX != nil {
 			releaseRealP(ppX)
-			panic("X stole P from kernel-blocked grantee A")
+			panic("rtAcquireIdlePUncontended stole idle P from kernel-blocked grantee A")
 		}
+		// Re-occupy ppTemp, then release WITH wakePWaiters=true and verify mA
+		// wakes promptly (< 500ms vs 5s timeout) and claims the released P!
+		ppTemp = rtAcquireIdleP(ppTemp)
+		if ppTemp == nil {
+			panic("expected to re-occupy ppTemp before waking grantee A")
+		}
+		rtAtomicXadd32(&rtPWaiters, 1)
+		t0 := osNanotime()
+		rtReleasePCommonMode(nil, ppTemp, false, false, true)
 		for doneA.Load() == 0 {
 		}
+		rtAtomicXadd32(&rtPWaiters, -1)
 		elapsedNs := osNanotime() - t0
 		if aClaimed.Load() != 1 {
-			panic("kernel-blocked grantee A failed to claim rolled-back P")
+			panic("kernel-blocked grantee A failed to claim released P")
 		}
 		if elapsedNs > 500_000_000 {
-			panic("rollback failed to promptly wake kernel-blocked grantee A (fell back to 5s timeout)")
+			panic("release failed to promptly wake kernel-blocked grantee A (fell back to 5s timeout)")
 		}
 	}
 
@@ -371,13 +425,14 @@ func main() {
 			}
 			continue
 		}
-		if ppX := rtAcquireIdlePPostCheck(ppTemp); ppX != nil {
+		if ppX := rtAcquireIdlePUncontended(nil); ppX != nil {
 			releaseRealP(ppX)
+			releaseRealP(ppTemp)
 			endY.Store(round)
-			panic("X stole P instead of rolling back during active worker handoff")
+			panic("rtAcquireIdlePUncontended stole P during active worker handoff in 4")
 		}
-		// Either a real worker woken by rtAcquireIdlePPostCheck's rtWakeP()
-		// commits the rolled-back P and pops Y, or main commits it here.
+		releaseRealP(ppTemp)
+		// Commit the released P as a worker to pop Y cleanly.
 		var ppW unsafe.Pointer
 		for retY.Load() < round {
 			if ppW == nil && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {

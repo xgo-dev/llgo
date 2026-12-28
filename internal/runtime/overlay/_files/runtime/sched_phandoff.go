@@ -4,21 +4,27 @@ package runtime
 
 import "unsafe"
 
-// Per-round worker-handoff admission queue (mp.workHandAck), unified atomic
-// worker admission/rollback, RCsc commit-and-rollback fast-path P acquisition,
-// balanced P-release handoff, and extended-quota rtLockedMYield.
+// Linearizable per-round worker-handoff admission (mp.workHandAck under
+// rtPWaitLock), atomic (rtWorkerPark, rtWorkerWaking) wakeup snapshots under
+// disjoint leaf lock rtWorkerWakeLock, balanced P-release handoff, and
+// extended-quota rtLockedMYield.
 
-// rtWorkerWaking counts non-main workers in flight between rtWorkerParkExit()
-// and their next rtAcquireIdlePForWorker() call so rtWakePForHandoff never
-// aborts a worker handoff during that wakeup window at worker cap.
-var rtWorkerWaking uint32
+// rtWorkerWakeLock serializes transitions between parked (rtWorkerPark upper
+// 32 bits) and in-flight waking workers (rtWorkerWaking) with rtWakePForHandoff.
+// Disjoint leaf lock: never nested with rtPWaitLock, zero futex calls inside.
+var (
+	rtWorkerWakeLock rtMutex
+	rtWorkerWaking   uint32
+)
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtWorkerWakingMark(waking *bool) {
 	if !*waking {
+		rtWorkerWakeLock.lock()
 		rtAtomicXadd32(&rtWorkerWaking, 1)
 		*waking = true
+		rtWorkerWakeLock.unlock()
 	}
 }
 
@@ -26,9 +32,43 @@ func rtWorkerWakingMark(waking *bool) {
 //go:nowritebarrierrec
 func rtWorkerWakingClear(waking *bool) {
 	if *waking {
+		rtWorkerWakeLock.lock()
+		rtAtomicXadd32(&rtWorkerWaking, -1)
+		*waking = false
+		rtWorkerWakeLock.unlock()
+	}
+}
+
+// rtWorkerParkEnterFromWaking atomically transitions a worker from waking to
+// parked under rtWorkerWakeLock and returns the rtWorkerWakeSeq snapshot.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtWorkerParkEnterFromWaking(waking *bool) uint32 {
+	rtWorkerWakeLock.lock()
+	rtWorkerParkEnter()
+	if *waking {
 		rtAtomicXadd32(&rtWorkerWaking, -1)
 		*waking = false
 	}
+	seq := rtAtomicLoad32(&rtWorkerWakeSeq)
+	rtWorkerWakeLock.unlock()
+	return seq
+}
+
+// rtWorkerParkExitToWaking atomically transitions a worker from parked to
+// waking under rtWorkerWakeLock.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtWorkerParkExitToWaking(waking *bool) {
+	rtWorkerWakeLock.lock()
+	if !*waking {
+		rtAtomicXadd32(&rtWorkerWaking, 1)
+		*waking = true
+	}
+	rtWorkerParkExit()
+	rtWorkerWakeLock.unlock()
 }
 
 //go:nosplit
@@ -73,7 +113,7 @@ func rtPWaitBeginWorkerHandoff(mp *mState) bool {
 
 // rtPWaitEndWorkerHandoff removes mp from the active worker-handoff queue if
 // still present (timeout/STW/cap fallback) and refreshes any paused grant's
-// idle mask and timestamp under rtPWaitLock BEFORE reopening FIFO admission.
+// stall clock under rtPWaitLock BEFORE reopening FIFO admission.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -102,9 +142,7 @@ func rtPWaitEndWorkerHandoff(mp *mState) {
 		}
 	}
 	if removed && rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {
-		postIdle := rtIdlePMaskSnapshot()
-		rtPWaitGrantIdleMask = postIdle
-		if postIdle != 0 {
+		if rtHasIdlePLocked() {
 			rtPWaitGrantSince = osNanotime()
 		} else {
 			rtPWaitGrantSince = 0
@@ -128,7 +166,7 @@ func rtHasIdlePForWorker() bool {
 		return false
 	}
 	if idle == 1 &&
-		rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 &&
+		rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0 &&
 		(rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
 		return false
 	}
@@ -136,8 +174,8 @@ func rtHasIdlePForWorker() bool {
 }
 
 // rtHasEligibleNetpollOwner reports whether an active netpoll owner can be
-// woken by rtWakeP() to acquire a P: worker M owner (1, distinct from mp) or
-// main M owner (2) ONLY when mp != &gMainM and rtNeedWorkerMs == 0.
+// woken by rtWakePForHandoff to acquire a P: worker M owner (1, distinct from
+// mp) or main M owner (2) ONLY when mp != &gMainM and rtNeedWorkerMs == 0.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -149,108 +187,76 @@ func rtHasEligibleNetpollOwner(mp *mState) bool {
 	return owner == 2 && mp != &gMainM && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0
 }
 
-// rtAcquireIdlePPostCheck validates after rtAcquireIdleP's seq_cst CAS that no
-// FIFO P-waiter or worker-turn handoff became active concurrently. On rollback,
-// it publishes pp back to rtRunningPMask FIRST, then re-reads rtPWorkHandWaiters
-// and rtPWaitActive so it always wakes the currently eligible recipient.
+// rtAcquireIdlePUncontended reserves an idle P under rtPWaitLock strictly when
+// no FIFO P-waiter or worker handoff is active (zero speculative steals).
 //
 //go:nosplit
-//go:nowritebarrierrec
-func rtAcquireIdlePPostCheck(pp *pState) *pState {
-	if pp == nil {
-		return nil
-	}
-	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0 && rtAtomicLoadSeq32(&rtPWaitActive) == 0 {
-		return pp
-	}
-	needWake := rtReleasePCommonMode(nil, pp, false, false, false)
-	rtAtomicFence()
-	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
-		rtWakeP()
-	} else if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
-		rtWakeOnePWaiter()
-	} else if needWake {
-		rtWakeP()
-	}
-	return nil
-}
-
-// rtAcquireIdlePUncontended performs a lock-free idle-P reservation only when
-// no FIFO P-waiter or worker handoff is active, backed by RCsc commit-and-
-// rollback revalidation in rtAcquireIdlePPostCheck.
-//
-//go:nosplit
-//go:nowritebarrierrec
 func rtAcquireIdlePUncontended(prefer *pState) *pState {
 	if rtAtomicLoadRelaxed32(&rtPWaitActive) != 0 || rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) != 0 {
 		return nil
 	}
-	return rtAcquireIdlePPostCheck(rtAcquireIdleP(prefer))
+	rtPWaitLock.lock()
+	if rtAtomicLoadRelaxed32(&rtPWaitActive) != 0 || rtPWorkHandCount != 0 {
+		rtPWaitLock.unlock()
+		return nil
+	}
+	pp := rtAcquireIdlePLocked(prefer)
+	rtPWaitLock.unlock()
+	if pp != nil && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	return pp
 }
 
-// rtAcquireIdlePForWorker acquires an idle P for a worker/netpoll M. When
-// either a worker handoff or FIFO grant is active, it performs ONE unified
-// admission decision under rtPWaitLock: either popping and acknowledging ONE
-// handoff yielder (workHandAck = 1 strictly before publishing rtPWorkHandWaiters)
-// OR marking needRollback if a FIFO grantee needs the sole remaining P.
+// rtAcquireIdlePForWorker acquires an idle P for a worker/netpoll M under ONE
+// linearizable rtPWaitLock decision: refuses the sole idle P reserved for an
+// active FIFO grantee when rtPWorkHandCount == 0, or acquires a P and pops &
+// acknowledges strictly ONE worker-handoff yielder when rtPWorkHandCount > 0.
 //
 //go:nosplit
-//go:nowritebarrierrec
 func rtAcquireIdlePForWorker(prefer *pState) *pState {
-	if rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 &&
-		(rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 &&
-		rtIdlePCount() <= 1 {
+	if !rtHasIdlePForWorker() {
 		return nil
 	}
-	pp := rtAcquireIdleP(prefer)
-	if pp == nil {
-		return nil
+	rtPWaitLock.lock()
+	np := int32(rtAtomicLoadRelaxed32(&rtMaxProcsVal))
+	if np < 1 {
+		np = 1
 	}
-	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 ||
-		(rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
-		var ackRaw uintptr
-		needRollback := false
-		rtPWaitLock.lock()
-		if rtPWorkHandCount > 0 {
-			ackRaw = rtPWorkHandRing[rtPWorkHandHead]
-			rtPWorkHandRing[rtPWorkHandHead] = 0
-			rtPWorkHandHead = (rtPWorkHandHead + 1) % rtPWorkHandCap
-			rtPWorkHandCount--
-			y := (*mState)(unsafe.Pointer(ackRaw))
-			rtAtomicStoreSeq32(&y.workHandAck, 1)
-			if rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {
-				postIdle := rtIdlePMaskSnapshot()
-				rtPWaitGrantIdleMask = postIdle
-				if postIdle != 0 {
-					rtPWaitGrantSince = osNanotime()
-				} else {
-					rtPWaitGrantSince = 0
-				}
-			}
-			rtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)
-		} else if rtPWaitGrantM != 0 && !rtHasIdleP() {
-			needRollback = true
-		}
+	valid := rtValidPMask(np)
+	idle := np - rtPopcount64(rtAtomicLoadRelaxed64(&rtRunningPMask)&valid)
+	if idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1) {
 		rtPWaitLock.unlock()
-		if needRollback {
-			needWake := rtReleasePCommonMode(nil, pp, false, false, false)
-			rtAtomicFence()
-			if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
-				rtWakeP()
-			} else if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
-				rtWakeOnePWaiter()
-			} else if needWake {
-				rtWakeP()
+		return nil
+	}
+	pp := rtAcquireIdlePLocked(prefer)
+	var ackRaw uintptr
+	if pp != nil && rtPWorkHandCount > 0 {
+		ackRaw = rtPWorkHandRing[rtPWorkHandHead]
+		rtPWorkHandRing[rtPWorkHandHead] = 0
+		rtPWorkHandHead = (rtPWorkHandHead + 1) % rtPWorkHandCap
+		rtPWorkHandCount--
+		y := (*mState)(unsafe.Pointer(ackRaw))
+		rtAtomicStoreSeq32(&y.workHandAck, 1)
+		if rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {
+			if (rtAtomicLoadRelaxed64(&rtRunningPMask) & valid) != valid {
+				rtPWaitGrantSince = osNanotime()
+			} else {
+				rtPWaitGrantSince = 0
 			}
-			return nil
 		}
-		if ackRaw != 0 {
-			y := (*mState)(unsafe.Pointer(ackRaw))
-			if rtSchedStatsOn {
-				rtSchedStatIncFutexWake()
-			}
-			osFutexWake(&y.workHandAck, 1)
+		rtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)
+	}
+	rtPWaitLock.unlock()
+	if pp != nil && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+	if ackRaw != 0 {
+		y := (*mState)(unsafe.Pointer(ackRaw))
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
 		}
+		osFutexWake(&y.workHandAck, 1)
 	}
 	return pp
 }
@@ -270,32 +276,6 @@ func rtMWorkHandAckWait(mp *mState, timeoutNs int64) {
 			return
 		}
 		osFutexWait(&mp.workHandAck, 0, rem)
-	}
-}
-
-// rtWakeOneParkedWorkerForHandoff attempts to issue a wake token to one parked
-// worker in rtWorkerPark and reports (wokeOrCovered, hadPendingTok).
-//
-//go:nosplit
-func rtWakeOneParkedWorkerForHandoff() (bool, bool) {
-	for {
-		st := rtAtomicLoad64(&rtWorkerPark)
-		w := st >> 32
-		tok := st & 0xFFFFFFFF
-		if tok > 0 && uint64(rtAtomicLoadRelaxed32(&rtSched.globLen)) <= tok {
-			return true, true
-		}
-		if w <= tok {
-			return false, tok > 0
-		}
-		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
-			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
-			if rtSchedStatsOn {
-				rtSchedStatIncFutexWake()
-			}
-			osFutexWake(&rtWorkerWakeSeq, 1)
-			return true, true
-		}
 	}
 }
 
@@ -320,11 +300,9 @@ func rtWaitWorkerHandoffCommit(mp *mState) {
 }
 
 // rtWakePForHandoff wakes or spawns an eligible worker (or eligible gMainM)
-// for a worker-turn P handoff and returns true iff an eligible worker was
-// woken/spawned/active OR no idle P remained (e.g. speculative X or a worker
-// already reserved it). Returning the wake decision directly eliminates any
-// race with a freshly woken worker consuming its rtWorkerPark token before
-// rtReleasePFairYield inspects rtWorkerHasPendingWake().
+// for a worker-turn P handoff, inspecting (rtWorkerPark, rtWorkerWaking)
+// atomically under rtWorkerWakeLock so waking <-> parked transitions never slip
+// between scans.
 //
 //go:nosplit
 func rtWakePForHandoff(mp *mState) bool {
@@ -353,21 +331,42 @@ func rtWakePForHandoff(mp *mState) bool {
 		rtWakeMainM()
 		return true
 	}
-	woke, hadTok := rtWakeOneParkedWorkerForHandoff()
-	if woke {
+	covered := false
+	needWake := false
+	rtWorkerWakeLock.lock()
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		tok := st & 0xFFFFFFFF
+		if tok > 0 && uint64(rtAtomicLoadRelaxed32(&rtSched.globLen)) <= tok {
+			covered = true
+			break
+		}
+		if w <= tok {
+			covered = tok > 0 || rtAtomicLoadRelaxed32(&rtWorkerWaking) > 0
+			break
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			needWake = true
+			covered = true
+			break
+		}
+	}
+	rtWorkerWakeLock.unlock()
+	if needWake {
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
+		osFutexWake(&rtWorkerWakeSeq, 1)
+	}
+	if covered {
 		return true
 	}
 	if rtSpawnWorkerMIfAllowedReport(np - rtPopcount64(running)) {
 		return true
 	}
-	if hadTok || rtAtomicLoadSeq32(&rtWorkerWaking) > 0 || rtAtomicLoad32(&rtSpawningMs) > 0 {
-		return true
-	}
-	// Dekker recheck after observing rtWorkerWaking == 0: a worker that ran
-	// rtWorkerParkEnter() -> rtWorkerWakingClear() after our first scan is now
-	// guaranteed visible in rtWorkerPark.
-	rtAtomicFence()
-	if woke2, hadTok2 := rtWakeOneParkedWorkerForHandoff(); woke2 || hadTok2 {
+	if rtAtomicLoad32(&rtSpawningMs) > 0 {
 		return true
 	}
 	if mainEligible {
@@ -388,7 +387,7 @@ func rtWakePForHandoff(mp *mState) bool {
 // fairly between worker work (queued runq, unpolled netpoll, or due/unpolled
 // timers) and FIFO rtPWaiters, publishing rtPWaitBeginWorkerHandoff strictly
 // BEFORE releasing pp on a worker turn and preserving the handoff whenever
-// rtWakePForHandoff woke/found an eligible worker or speculative X holds P.
+// rtWakePForHandoff woke/found an eligible worker or a worker already claimed P.
 //
 //go:nosplit
 //go:nowritebarrier

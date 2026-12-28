@@ -442,9 +442,9 @@ func isExactSeqLoadNeqZero(expr ast.Expr, varName string) bool {
 }
 
 // pwaitTryClaimLockContinuous verifies rtPWaitTryClaimP acquires rtPWaitLock,
-// rechecks exact `rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0` inside the lock
-// before validation/reservation, holds the lock continuously across ALL
-// continuing control-flow paths into rtAcquireIdleP, and unlocks afterwards.
+// rechecks `rtPWorkHandCount != 0` inside the lock before validation/reservation,
+// holds the lock continuously across ALL continuing control-flow paths into
+// rtAcquireIdlePLocked, and unlocks afterwards.
 func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
 	idxLock, idxAcquire, idxFinalUnlock := -1, -1, -1
 	inLockHandoffCheck := false
@@ -455,10 +455,10 @@ func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
 		}
 		if idxLock >= 0 && idxAcquire < 0 {
 			if ifs, ok := st.(*ast.IfStmt); ok && astHasReturn(ifs.Body) &&
-				isExactSeqLoadNeqZero(ifs.Cond, "rtPWorkHandWaiters") {
+				exprRequiresIdentNeqZero(ifs.Cond, "rtPWorkHandCount") {
 				inLockHandoffCheck = true
 			}
-			if astHasCall(st, "rtAcquireIdleP") {
+			if astHasCall(st, "rtAcquireIdlePLocked") {
 				if hasContinuingPWaitUnlock([]ast.Stmt{st}) {
 					return false
 				}
@@ -555,9 +555,9 @@ func astAssignsIdent(node ast.Node, name string) bool {
 }
 
 // pwaitEndWorkerHandoffOrdered verifies rtPWaitEndWorkerHandoff acquires
-// rtPWaitLock, actually assigns BOTH rtPWaitGrantIdleMask and rtPWaitGrantSince
-// under positive `rtPWaitGrantM != 0` strictly BEFORE publishing
-// rtPWorkHandWaiters = rtPWorkHandCount, and unlocks afterwards.
+// rtPWaitLock, actually assigns rtPWaitGrantSince under positive
+// `rtPWaitGrantM != 0` strictly BEFORE publishing rtPWorkHandWaiters =
+// rtPWorkHandCount, and unlocks afterwards.
 func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 	idxLock, idxRefresh, idxPublish, idxUnlock := -1, -1, -1, -1
 	for i, st := range fn.Body.List {
@@ -568,7 +568,7 @@ func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 			idxUnlock = i
 		}
 		if ifs, ok := st.(*ast.IfStmt); ok && exprRequiresIdentNeqZero(ifs.Cond, "rtPWaitGrantM") {
-			if astAssignsIdent(ifs.Body, "rtPWaitGrantSince") && astAssignsIdent(ifs.Body, "rtPWaitGrantIdleMask") && idxRefresh < 0 {
+			if astAssignsIdent(ifs.Body, "rtPWaitGrantSince") && idxRefresh < 0 {
 				idxRefresh = i
 			}
 		}

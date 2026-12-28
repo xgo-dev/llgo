@@ -129,7 +129,7 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		}
 		bit := uint64(1) << uint32(pp.id)
 		rtAtomicAnd64(&rtActivePMask, ^bit)
-		rtAtomicAnd64(&rtRunningPMask, ^bit)
+		rtReleaseRunningBitWithGrantRefresh(bit, pp.id, int32(n))
 		if mp.id >= 0 {
 			st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 			if st == mCStateInC || st == mCStateDetachedSTW {
@@ -208,14 +208,14 @@ func GOMAXPROCS(n int) int {
 		}
 	}
 	if n == prev {
-		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+		rtPublishMaxProcs(uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
 		return prev
 	}
 	if n > prev {
 		// Grow: existing Ps in [0, prev) remain valid and exclusive; no STW needed.
-		// Publish wider rtMaxProcsVal indivisibly with grant refresh under rtPWaitLock.
-		rtPublishMaxProcsGrow(uint32(n))
+		// Publish wider rtMaxProcsVal indivisibly with grant clock under rtPWaitLock.
+		rtPublishMaxProcs(uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
 		if n > 1 && rtLiveGoroutines() > 1 {
 			rtEnableMultiM()
@@ -235,7 +235,7 @@ func GOMAXPROCS(n int) int {
 			}
 		}
 		if rtAtomicLoadSeq32(&rtMultiM) == 0 {
-			rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+			rtPublishMaxProcs(uint32(n))
 			rtAtomicStoreSeq32(&gcInProgress, 0)
 			rtAtomicStore32(&rtProcsUpdating, 0)
 			return prev
@@ -255,7 +255,7 @@ func GOMAXPROCS(n int) int {
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
 
-	rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+	rtPublishMaxProcs(uint32(n))
 	drained := rtShrinkDetachRetiredPsSTW(self, prev, n)
 	needEnsureSelfP := false
 	if self != nil && self.id >= 0 {

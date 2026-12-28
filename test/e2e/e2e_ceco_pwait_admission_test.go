@@ -17,9 +17,9 @@ import (
 //  2. Two workers (W1 + W2) competing for ONE worker handoff while grantee A
 //     owns the active FIFO grant: unified rtPWaitLock admission lets strictly
 //     1 worker keep a P, rolls back the 2nd worker, and lets A claim its P 20/20.
-//  3. Speculative X reserving the sole idle P across rtWakeP() inside
-//     rtReleasePFairYield: !rtHasIdleP() preserves the worker handoff so X's
-//     rtAcquireIdlePPostCheck rolls back (0/20 steals) and wakes the real parked worker.
+//  3. Uncontended non-worker X racing rtAcquireIdlePUncontended(nil) against
+//     rtReleasePFairYield: unified rtPWaitLock refuses X linearly (xRefused > 0,
+//     0/20 steals) and wakes the real parked worker.
 func TestE2E_CECO_PWaitAdmissionBoundaries(t *testing.T) {
 	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
 		(runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
@@ -75,8 +75,8 @@ func rtHasEligibleNetpollOwner(mp unsafe.Pointer) bool
 //go:linkname rtAcquireIdleP runtime.rtAcquireIdleP
 func rtAcquireIdleP(prefer unsafe.Pointer) unsafe.Pointer
 
-//go:linkname rtAcquireIdlePPostCheck runtime.rtAcquireIdlePPostCheck
-func rtAcquireIdlePPostCheck(pp unsafe.Pointer) unsafe.Pointer
+//go:linkname rtAcquireIdlePUncontended runtime.rtAcquireIdlePUncontended
+func rtAcquireIdlePUncontended(prefer unsafe.Pointer) unsafe.Pointer
 
 //go:linkname rtAcquireIdlePForWorker runtime.rtAcquireIdlePForWorker
 func rtAcquireIdlePForWorker(prefer unsafe.Pointer) unsafe.Pointer
@@ -236,20 +236,19 @@ func main() {
 
 	// 2. 20/20 two-worker (W1 + W2) 1-handoff contention with granted A:
 	// Run BEFORE Subcase 3 while 0 extra idle workers exist so only W1 and W2
-	// contend on the 2 idle Ps! Unified rtPWaitLock admission MUST let strictly
-	// 1 worker keep a P, roll back the 2nd worker, and let grantee A claim P 20/20!
+	// contend on the 2 idle Ps! W1 and W2 wake via channels between rounds so
+	// sysmon never preempts them into spawning extra background workers.
 	runtime.GOMAXPROCS(5) // main(1) + W1(1) + W2(1) + 2 idle Ps = 5
-	var r1, r2, req, done1, done2, rel, stopW, ex1, ex2 atomic.Int32
+	w1Ch := make(chan int32, 1)
+	w2Ch := make(chan int32, 1)
+	var ready1, ready2, goW, done1, done2, rel, ex1, ex2 atomic.Int32
 	var got1, got2 atomic.Uintptr
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		r1.Store(1)
-		for r := int32(1); r <= 20; r++ {
-			for req.Load() < r && stopW.Load() == 0 {
-			}
-			if stopW.Load() != 0 {
-				break
+		for r := range w1Ch {
+			ready1.Store(r)
+			for goW.Load() < r {
 			}
 			got1.Store(uintptr(rtAcquireIdlePForWorker(nil)))
 			done1.Store(r)
@@ -261,12 +260,9 @@ func main() {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		r2.Store(1)
-		for r := int32(1); r <= 20; r++ {
-			for req.Load() < r && stopW.Load() == 0 {
-			}
-			if stopW.Load() != 0 {
-				break
+		for r := range w2Ch {
+			ready2.Store(r)
+			for goW.Load() < r {
 			}
 			got2.Store(uintptr(rtAcquireIdlePForWorker(nil)))
 			done2.Store(r)
@@ -275,11 +271,13 @@ func main() {
 		}
 		ex2.Store(1)
 	}()
-	for r1.Load() == 0 || r2.Load() == 0 {
-		runtime.Gosched()
-	}
 
 	for round := int32(1); round <= 20; round++ {
+		w1Ch <- round
+		w2Ch <- round
+		for ready1.Load() < round || ready2.Load() < round {
+			runtime.Gosched()
+		}
 		// Hold both spare Ps (5/5 Ps occupied) while setting up A's grant and the
 		// sole handoff entry so no parked background worker can pop mMain first!
 		var ppH1, ppH2 unsafe.Pointer
@@ -293,17 +291,23 @@ func main() {
 		if ppH1 == nil || ppH2 == nil {
 			releaseRealP(ppH1)
 			releaseRealP(ppH2)
+			close(w1Ch)
+			close(w2Ch)
 			panic("expected 2 spare Ps in 2-worker contention test")
 		}
 		if _, ok := rtPWaitPush(pA); !ok {
 			releaseRealP(ppH1)
 			releaseRealP(ppH2)
+			close(w1Ch)
+			close(w2Ch)
 			panic("push A failed")
 		}
 		rtWakeOnePWaiter() // grants A
 		if !rtPWaitBeginWorkerHandoff(mMain) {
 			releaseRealP(ppH1)
 			releaseRealP(ppH2)
+			close(w1Ch)
+			close(w2Ch)
 			panic("begin handoff failed")
 		}
 		// Release both spare Ps without waking background workers, then unleash W1+W2!
@@ -311,7 +315,7 @@ func main() {
 		releaseRealP(ppH2)
 		got1.Store(0)
 		got2.Store(0)
-		req.Store(round)
+		goW.Store(round)
 		for done1.Load() < round || done2.Load() < round {
 		}
 		pp1 := unsafe.Pointer(got1.Load())
@@ -330,6 +334,8 @@ func main() {
 			rtPWaitEndWorkerHandoff(mMain)
 			rtPWaitFinish(pA, false)
 			rel.Store(round)
+			close(w1Ch)
+			close(w2Ch)
 			panic("expected strictly 1 of 2 competing workers to keep a P when handCount==1 and A is granted")
 		}
 		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
@@ -338,6 +344,8 @@ func main() {
 			rtPWaitEndWorkerHandoff(mMain)
 			rtPWaitFinish(pA, false)
 			rel.Store(round)
+			close(w1Ch)
+			close(w2Ch)
 			panic("winning worker failed to pop sole handoff entry")
 		}
 		ppA := rtPWaitTryClaimP(pA, nil)
@@ -347,6 +355,8 @@ func main() {
 			rtPWaitEndWorkerHandoff(mMain)
 			rtPWaitFinish(pA, false)
 			rel.Store(round)
+			close(w1Ch)
+			close(w2Ch)
 			panic("grantee A denied P after 2-worker single-handoff contention")
 		}
 		releaseRealP(ppA)
@@ -355,19 +365,18 @@ func main() {
 		rtPWaitEndWorkerHandoff(mMain)
 		rel.Store(round)
 	}
-	stopW.Store(1)
+	close(w1Ch)
+	close(w2Ch)
 	for ex1.Load() == 0 || ex2.Load() == 0 {
 	}
 
-	// 3. 20/20 speculative X suppressing rtWakePForHandoff inside rtReleasePFairYield:
-	// X receives each round over armCh (resetting X's preemptRunSeq each round
-	// so sysmon never preempts X into rtPWaiters), then races rtAcquireIdleP(nil)
-	// against rtReleasePFairYield(pW, ppY). The queued goroutine holds its P until
-	// xDone>=r so X can never acquire a post-handoff P after the worker finishes.
+	// 3. 20/20 uncontended non-worker X racing rtAcquireIdlePUncontended(nil)
+	// against rtReleasePFairYield: unified rtPWaitLock linearly refuses X while
+	// rtPWorkHandCount > 0 (0 steals, xRefused > 0) and wakes the real parked worker!
 	runtime.GOMAXPROCS(3) // main(1) + X(1) + 1 spare P = 3
 	armCh := make(chan int32, 1)
 	var xReadyRound, xStartSpin, xSpinning, yReturned, xDone, exitX atomic.Int32
-	var xStole, xRolledBack, run2 atomic.Int32
+	var xStole, xRefused, run2 atomic.Int32
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -376,25 +385,19 @@ func main() {
 			for xStartSpin.Load() < r {
 			}
 			xSpinning.Store(r)
-			var pp unsafe.Pointer
-			for pp == nil && yReturned.Load() < r {
-				pp = rtAcquireIdleP(nil)
-			}
-			if pp != nil {
-				for yReturned.Load() < r {
-				}
-				if kept := rtAcquireIdlePPostCheck(pp); kept != nil {
+			for yReturned.Load() < r {
+				if pp := rtAcquireIdlePUncontended(nil); pp != nil {
 					xStole.Add(1)
-					releaseRealP(kept)
-				} else {
-					xRolledBack.Add(1)
+					releaseRealP(pp)
+				} else if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
+					xRefused.Add(1)
 				}
 			}
 			xDone.Store(r)
 		}
 		exitX.Store(1)
 	}()
-	for round := int32(1); round <= 40 && (round <= 20 || xRolledBack.Load() < 3); round++ {
+	for round := int32(1); round <= 40 && (round <= 20 || xRefused.Load() < 5); round++ {
 		// Wait for at least one real idle worker to park in rtWorkerPark.
 		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
 		}
@@ -408,7 +411,7 @@ func main() {
 		}
 		if ppY == nil {
 			close(armCh)
-			panic("expected ppY in speculative wakeP test")
+			panic("expected ppY in uncontended handoff refusal test")
 		}
 		// 3/3 Ps occupied -> queue a real runnable G so hasWorkerWork == true!
 		// It holds the worker's P until xDone>=round so X never grabs a post-handoff P.
@@ -428,12 +431,12 @@ func main() {
 		if !hand {
 			rtPWaitEndWorkerHandoff(pW)
 			close(armCh)
-			panic("rtReleasePFairYield aborted handoff while speculative X suppressed rtWakeP()")
+			panic("rtReleasePFairYield aborted handoff while real parked worker was available")
 		}
 		if xStole.Load() != 0 {
 			rtPWaitEndWorkerHandoff(pW)
 			close(armCh)
-			panic("speculative X stole P after suppressing rtWakeP() inside rtReleasePFairYield")
+			panic("rtAcquireIdlePUncontended stole P during active worker handoff")
 		}
 		for run2.Load() < round {
 		}
@@ -442,8 +445,8 @@ func main() {
 	close(armCh)
 	for exitX.Load() == 0 {
 	}
-	if xRolledBack.Load() == 0 {
-		panic("speculative X never intercepted and rolled back sole P across rtReleasePFairYield")
+	if xRefused.Load() == 0 {
+		panic("uncontended X never contended against active rtPWorkHandCount during rtReleasePFairYield")
 	}
 
 	runtime.UnlockOSThread()

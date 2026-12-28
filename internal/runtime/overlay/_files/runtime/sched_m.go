@@ -594,7 +594,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			rtWorkerWakingClear(&workerWaking)
 			if !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {
 				rtWorkerWakingMark(&workerWaking)
-				rtNetpollReleaseOwner(false)
+				rtNetpollReleaseOwner(true)
 				continue
 			}
 			rtPreemptLeaveDispatch(mp, dispTracked)
@@ -644,9 +644,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				mp.activePanic = p
 			}
 		} else {
-			rtWorkerParkEnter()
-			rtWorkerWakingClear(&workerWaking)
-			seq = rtAtomicLoad32(&rtWorkerWakeSeq)
+			seq = rtWorkerParkEnterFromWaking(&workerWaking)
 		}
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 		rtAtomicFence()
@@ -716,8 +714,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		if mp.isMain {
 			rtAtomicStoreSeq32(&rtMainParked, 0)
 		} else {
-			rtWorkerWakingMark(&workerWaking)
-			rtWorkerParkExit()
+			rtWorkerParkExitToWaking(&workerWaking)
 		}
 		rtExitIdleM(mp)
 		if mp.isMain && mp.activePanic != nil {
