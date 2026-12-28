@@ -73,6 +73,12 @@ const (
 	// that directly publish a coroutine leaf suspend frame via
 	// runtime.rtPublishLeafFrame.
 	AttrLeafSuspendInitiator
+
+	// AttrStackRealign marks signal-redirected runtime entrypoints (such as
+	// runtime.rtPanicFault) that may be entered with misaligned SP from a
+	// shrink-wrapped leaf fault on x86_64 and therefore require LLVM
+	// "stackrealign" alongside "frame-pointer"="all".
+	AttrStackRealign
 )
 
 // Has reports whether a contains every flag in mask.
@@ -94,6 +100,7 @@ var symTable = map[string]SymAttr{
 	"runtime.rtFreeCoroChain":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroAllocFrame":    AttrNoPanic,
 	"runtime.coroSuspend":       AttrNoPanic,
+	"runtime.rtPanicFault":      AttrStackRealign,
 
 	// String, memory, hash, and byte-search helpers.
 	"runtime.strequal":                         AttrNoPanic,

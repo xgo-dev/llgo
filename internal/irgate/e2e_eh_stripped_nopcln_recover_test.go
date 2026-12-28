@@ -576,54 +576,104 @@ func testZeroArgDwrapAndPromotedWrappers() {
 	}
 }
 
+var faultHelperSink byte
+
 //go:noinline
-func triggerHardwareFaultLoad(addr uintptr) byte {
+func faultNoopHelper(v byte) byte {
+	faultHelperSink ^= v
+	return v
+}
+
+//go:noinline
+func hardwareFaultNonLeafSite(addr uintptr) byte {
+	// Side-effecting noinline call AFTER the load keeps a real frame live
+	// across the faulting instruction at both -O0 and -O2 on arm64 and amd64.
+	v := *(*byte)(unsafe.Pointer(addr))
+	return faultNoopHelper(v)
+}
+
+//go:noinline
+func triggerHardwareFaultLeaf(addr uintptr) byte {
+	// Leaf load deliberately exercises x86_64 -O2 shrink-wrapping (rsp%16==8
+	// entering runtime.rtPanicFault) and arm64 leaf fault handling.
 	return *(*byte)(unsafe.Pointer(addr))
 }
 
 var faultSink byte
 
-// 8. Hardware fault defer-before-recover trace inside iter.Pull must drop
-//    runtime.rtPanicFault identically in default PCLN, unstripped -pclntab=none,
-//    and stripped -s -w (matching exact bounded producer frame count).
-func testHardwareFaultDeferCallers() int {
-	var n int
-	var recovered any
-	next, stop := iter.Pull(func(yield func(int) bool) {
-		old := debug.SetPanicOnFault(true)
-		defer debug.SetPanicOnFault(old)
-		defer func() {
-			var pcs [64]uintptr
-			n = runtime.Callers(1, pcs[:])
-			frames := runtime.CallersFrames(pcs[:n])
-			for {
-				fr, more := frames.Next()
-				if strings.Contains(fr.Function, "rtPanicFault") || strings.Contains(fr.Function, "ehRaiseFaultVal") {
-					panic(fmt.Sprintf("8 fault trace leaked internal trampoline %q", fr.Function))
+func supportsHardwareFaultTest() bool {
+	if runtime.GOOS == "windows" {
+		return runtime.GOARCH == "amd64"
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		return runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64"
+	}
+	return false
+}
+
+// 8. Hardware fault defer-before-recover traces inside iter.Pull must drop
+//    runtime.rtPanicFault identically across default PCLN, unstripped
+//    -pclntab=none, and stripped -s -w, while keeping the faulting user frame
+//    intact (proving skip=4 never over-skips) and realigning misaligned SP on
+//    shrink-wrapped x86_64 -O2 leaf faults.
+func testHardwareFaultDeferCallers() (int, int) {
+	if !supportsHardwareFaultTest() {
+		return 0, 0
+	}
+	runFaultCase := func(label string, wantSiteName string, doFault func(uintptr) byte) int {
+		var n int
+		var recovered any
+		var sawSite bool
+		var hasSyms bool
+		next, stop := iter.Pull(func(yield func(int) bool) {
+			old := debug.SetPanicOnFault(true)
+			defer debug.SetPanicOnFault(old)
+			defer func() {
+				var pcs [64]uintptr
+				n = runtime.Callers(1, pcs[:])
+				frames := runtime.CallersFrames(pcs[:n])
+				for {
+					fr, more := frames.Next()
+					if fr.Function != "" {
+						hasSyms = true
+					}
+					if strings.Contains(fr.Function, "rtPanicFault") || strings.Contains(fr.Function, "ehRaiseFaultVal") {
+						panic(fmt.Sprintf("8 %s fault trace leaked internal trampoline %q", label, fr.Function))
+					}
+					if wantSiteName != "" && strings.Contains(fr.Function, wantSiteName) {
+						sawSite = true
+					}
+					if !more {
+						break
+					}
 				}
-				if !more {
-					break
-				}
+				recovered = recover()
+			}()
+			if !yield(1) {
+				return
 			}
-			recovered = recover()
-		}()
-		if !yield(1) {
-			return
+			badAddr := uintptr(0x1000)
+			faultSink = doFault(badAddr)
+		})
+		if v, ok := next(); !ok || v != 1 {
+			panic(fmt.Sprintf("8 %s iter.Pull first yield got (%d,%v)", label, v, ok))
 		}
-		badAddr := uintptr(0x1000)
-		faultSink = triggerHardwareFaultLoad(badAddr)
-	})
-	if v, ok := next(); !ok || v != 1 {
-		panic(fmt.Sprintf("8 iter.Pull first yield got (%d,%v)", v, ok))
+		if _, ok := next(); ok {
+			panic(fmt.Sprintf("8 %s iter.Pull unexpectedly continued after recovered fault", label))
+		}
+		stop()
+		if recovered == nil || n < 3 {
+			panic(fmt.Sprintf("8 %s hardware fault defer got recovered=%v n=%d", label, recovered, n))
+		}
+		if wantSiteName != "" && hasSyms && !sawSite {
+			panic(fmt.Sprintf("8 %s fault trace over-skipped faulting frame %q (n=%d)", label, wantSiteName, n))
+		}
+		return n
 	}
-	if _, ok := next(); ok {
-		panic("8 iter.Pull unexpectedly continued after recovered fault")
-	}
-	stop()
-	if recovered == nil || n < 3 {
-		panic(fmt.Sprintf("8 hardware fault defer got recovered=%v n=%d", recovered, n))
-	}
-	return n
+
+	nonLeafN := runFaultCase("nonleaf", "hardwareFaultNonLeafSite", hardwareFaultNonLeafSite)
+	leafN := runFaultCase("leaf", "", triggerHardwareFaultLeaf)
+	return nonLeafN, leafN
 }
 
 func main() {
@@ -634,12 +684,12 @@ func main() {
 	testNegativeBoundaryControls()
 	testZeroArgDwrapAndPromotedWrappers()
 	testReflectMakeFuncAndMethodByNameRecover()
-	faultN := testHardwareFaultDeferCallers()
-	fmt.Printf("STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=%d\n", faultN)
+	nonLeafN, leafN := testHardwareFaultDeferCallers()
+	fmt.Printf("STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=%d FAULT_LEAF=%d\n", nonLeafN, leafN)
 }
 `)
 
-	wantFaultN := make(map[build.OptLevel]string, 2)
+	wantFaultLine := make(map[build.OptLevel]string, 2)
 	for _, tc := range []struct {
 		name      string
 		opt       build.OptLevel
@@ -678,13 +728,13 @@ func main() {
 			}
 			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
 			line := strings.TrimSpace(gotOut)
-			if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=") || gotErr != "" {
-				t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=<n> / \"\"", tc.name, gotOut, gotErr)
+			if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=") || gotErr != "" {
+				t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=... / \"\"", tc.name, gotOut, gotErr)
 			}
 			if tc.pcln == build.PCLNEmbedded {
-				wantFaultN[tc.opt] = line
-			} else if want := wantFaultN[tc.opt]; want != "" && line != want {
-				t.Fatalf("%s: fault Callers count diverged from default PCLN (rtPanicFault leaked?): got %q, want %q", tc.name, line, want)
+				wantFaultLine[tc.opt] = line
+			} else if want := wantFaultLine[tc.opt]; want != "" && line != want {
+				t.Fatalf("%s: fault Callers count diverged from default PCLN: got %q, want %q", tc.name, line, want)
 			}
 		})
 	}

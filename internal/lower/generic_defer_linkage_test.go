@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -32,29 +33,35 @@ func TestGenericDeferUnwindLinkWeakODRAndCOFFComdat(t *testing.T) {
 	unwSig := pkg.AddFuncType([]goir.TypeID{uptrT}, nil, directive.CallConvGo, false)
 	resSig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
 
-	addRetVoid := func(sym string, sig goir.TypeID) {
+	addRetVoid := func(sym string, sig goir.TypeID, pol goir.FuncPolicy) {
 		fb := pkg.NewFuncBuilder(sym, sig)
+		if pol != 0 {
+			fb.SetPolicy(pol)
+		}
 		fb.NewBlock().Set(goir.Ret())
 		pkg.AddFunc(fb)
 	}
-	addRetZero := func(sym string, sig goir.TypeID) {
+	addRetZero := func(sym string, sig goir.TypeID, pol goir.FuncPolicy) {
 		fb := pkg.NewFuncBuilder(sym, sig)
+		if pol != 0 {
+			fb.SetPolicy(pol)
+		}
 		b := fb.NewBlock()
 		b.Set(goir.Ret(b.AddConstInt(i32T, 0).ID()))
 		pkg.AddFunc(fb)
 	}
 
 	genBase := "sync.OnceValue[bool]$func1$func1"
-	addRetVoid(genBase, voidSig)
-	addRetVoid(genBase+"$deferUnwind", unwSig)
-	addRetVoid(genBase+"$resumeUnwind", unwSig)
-	addRetZero(genBase+"$resume", resSig)
+	addRetVoid(genBase, voidSig, 0)
+	addRetVoid(genBase+"$deferUnwind", unwSig, 0)
+	addRetVoid(genBase+"$resumeUnwind", unwSig, goir.PolicyCoroResumeUnwind)
+	addRetZero(genBase+"$resume", resSig, goir.PolicyCoroResume)
 
 	plainBase := "demo.Plain"
-	addRetVoid(plainBase, voidSig)
-	addRetVoid(plainBase+"$deferUnwind", unwSig)
-	addRetVoid(plainBase+"$resumeUnwind", unwSig)
-	addRetZero(plainBase+"$resume", resSig)
+	addRetVoid(plainBase, voidSig, 0)
+	addRetVoid(plainBase+"$deferUnwind", unwSig, 0)
+	addRetVoid(plainBase+"$resumeUnwind", unwSig, goir.PolicyCoroResumeUnwind)
+	addRetZero(plainBase+"$resume", resSig, goir.PolicyCoroResume)
 	pkg.Freeze()
 
 	cgu, err := lower.Run(pkg, nil, lower.Options{
@@ -152,5 +159,122 @@ func TestGenericDeferUnwindLinkWeakODRAndCOFFComdat(t *testing.T) {
 		if !strings.Contains(out.IR, wantComdat) {
 			t.Fatalf("windows/amd64 IR missing COFF comdat %q", wantComdat)
 		}
+	}
+}
+
+// TestUserLinknameResumeSuffixNotMisclassified verifies that user-defined
+// functions //go:linkname'd with a "$resume" or "$resumeUnwind" suffix (even
+// when non-suspending and matching the (ptr,ptr,ptr)->int32 ABI signature!)
+// are NOT misclassified as Stage 5 companions because they lack positive
+// PolicyCoroResume / PolicyCoroResumeUnwind provenance:
+//  1. Both keep LinkExternal (never forced LinkInternal).
+//  2. main.F$resume uses runtime.tlsPtr() for GC shadow pushes (never treats
+//     user Param(0) as tls) and registers user pointer params as GC roots.
+//  3. OpFuncAddr("main.F$resume") interns a Go funcval (main.F$resume$fval)
+//     rather than returning a raw code pointer.
+func TestUserLinknameResumeSuffixNotMisclassified(t *testing.T) {
+	// Use linux/386 (non-swiftself TLS) so runtime.tlsPtr() is directly
+	// observable in LIR and unmistakably distinct from user Param(0).
+	spec, err := target.Resolve("linux", "386", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	pkg := goir.NewPackage("main", spec.WordSize(), spec.PtrSize())
+	u8T := pkg.AddBasicType(goir.TypeUint8)
+	ptrByte := pkg.AddPointerType(u8T)
+	i32T := pkg.AddBasicType(goir.TypeInt32)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	userResSig := pkg.AddFuncType([]goir.TypeID{ptrByte, ptrByte, ptrByte}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+	userUnwSig := pkg.AddFuncType([]goir.TypeID{ptrByte}, nil, directive.CallConvGo, false)
+	getFnSig := pkg.AddFuncType(nil, []goir.TypeID{userResSig}, directive.CallConvGo, false)
+
+	pkg.NewFunc("main.safepoint", voidSig)
+	symSP := pkg.InternSymbol("main.safepoint")
+
+	// User non-suspending func(a, b, c *byte) int32 linknamed "main.F$resume".
+	fbRes := pkg.NewFuncBuilder("main.F$resume", userResSig)
+	b0 := fbRes.NewBlock()
+	m0 := fbRes.InitMem()
+	p0 := fbRes.Param(0)
+	_, m1 := b0.AddCall(m0, symSP, nil)
+	loaded, _ := b0.AddMemOp(goir.OpLoad, m1.ID(), 0, 0, 0, []goir.TypeID{u8T}, p0)
+	zext := b0.AddOp(goir.OpConvert, i32T, ssa.NoValue, 0, 0, i32T, loaded[0].ID())
+	b0.Set(goir.Ret(zext.ID()))
+	pkg.AddFunc(fbRes)
+
+	// User non-suspending func(a *byte) linknamed "main.F$resumeUnwind".
+	fbUnw := pkg.NewFuncBuilder("main.F$resumeUnwind", userUnwSig)
+	fbUnw.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(fbUnw)
+
+	// Caller taking function value of main.F$resume via OpFuncAddr.
+	symUserRes := pkg.InternSymbol("main.F$resume")
+	fbGet := pkg.NewFuncBuilder("main.GetResumeFn", getFnSig)
+	gb := fbGet.NewBlock()
+	fnVal := gb.AddOp(goir.OpFuncAddr, userResSig, ssa.NoValue, 0, symUserRes, 0)
+	gb.Set(goir.Ret(fnVal.ID()))
+	pkg.AddFunc(fbGet)
+	pkg.Freeze()
+
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+
+	for _, sym := range []string{"main.F$resume", "main.F$resumeUnwind"} {
+		lf := cgu.Func(sym)
+		if lf == nil {
+			t.Fatalf("missing lowered func %q", sym)
+		}
+		if lf.Spec.Linkage != lir.LinkExternal {
+			t.Fatalf("user linknamed %q got linkage=%v, want LinkExternal", sym, lf.Spec.Linkage)
+		}
+	}
+
+	lfRes := cgu.Func("main.F$resume")
+	if got := countCallSym(lfRes, "runtime.tlsPtr"); got == 0 {
+		t.Fatal("user main.F$resume omitted runtime.tlsPtr() (wrongly treated user Param(0) as tls)")
+	}
+	sawPush := false
+	for bi := range lfRes.NumBlocks() {
+		blk := lfRes.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpCall && strings.HasPrefix(v.AuxSym, "runtime.gcPush") {
+				sawPush = true
+				arg0 := lfRes.Value(v.ArgID(0))
+				if arg0.Op == lir.OpParam && arg0.AuxInt == 0 {
+					t.Fatalf("user main.F$resume passed user Param(0) as tls to %s", v.AuxSym)
+				}
+			}
+		}
+	}
+	if !sawPush {
+		t.Fatal("user main.F$resume missing gcPush for live user *byte param across safepoint")
+	}
+
+	lfGet := cgu.Func("main.GetResumeFn")
+	if lfGet == nil {
+		t.Fatal("missing main.GetResumeFn")
+	}
+	sawFval := false
+	for bi := range lfGet.NumBlocks() {
+		blk := lfGet.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpSymAddr {
+				if v.AuxSym == "main.F$resume$fval" {
+					sawFval = true
+				} else if v.AuxSym == "main.F$resume" {
+					t.Fatal("OpFuncAddr(main.F$resume) emitted raw code symbol instead of Go funcval")
+				}
+			}
+		}
+	}
+	if !sawFval {
+		t.Fatal("OpFuncAddr(main.F$resume) did not emit main.F$resume$fval")
 	}
 }

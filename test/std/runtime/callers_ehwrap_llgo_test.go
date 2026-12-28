@@ -28,24 +28,29 @@ func captureWithFPRecurse(depth int, pcs, entries, fps []uintptr) int {
 }
 
 //go:noinline
-func unmarkedSingleBodyProbe(outPCs *[]uintptr, selfPC *uintptr) int {
-	pc, _, _, _ := runtime.Caller(0)
-	*selfPC = pc
-	n := innerCallersAfterMark(outPCs)
+func invokeSingleBodyMarkProbe(mark bool, outPCs *[]uintptr) int {
+	n := singleBodyMarkProbe(mark, outPCs)
 	runtime.KeepAlive(outPCs)
-	return n
+	return n + 1
 }
 
 //go:noinline
-func markedSingleBodyProbe(outPCs *[]uintptr, selfPC *uintptr) int {
-	// Kind 3 == ehWrapKindSingleBody: only this frame's FP is marked, never its
-	// callee's FP.
-	pc, _, _, _ := runtime.Caller(0)
-	*selfPC = pc
-	tok := rtEHEnterWrap(3)
+func singleBodyMarkProbe(mark bool, outPCs *[]uintptr) int {
+	// Kind 3 == ehWrapKindSingleBody: marks strictly this frame's FP, never its
+	// callee or caller. Using a single call site (with non-tail return n+1)
+	// guarantees unmarked[1] is the exact return PC of this probe and
+	// unmarked[2] is the exact return PC of invokeSingleBodyMarkProbe at both
+	// -O0 and -O2 (zero byte-window heuristics).
+	var tok uint32
+	if mark {
+		tok = rtEHEnterWrap(3)
+	}
 	n := innerCallersAfterMark(outPCs)
-	rtEHLeaveWrap(tok)
-	return n
+	if mark {
+		rtEHLeaveWrap(tok)
+	}
+	runtime.KeepAlive(outPCs)
+	return n + 1
 }
 
 //go:noinline
@@ -58,14 +63,7 @@ func innerCallersAfterMark(outPCs *[]uintptr) int {
 	return n
 }
 
-func pcDistance(a, b uintptr) uintptr {
-	if a >= b {
-		return a - b
-	}
-	return b - a
-}
-
-func assertExactProbeFrameDropped(t *testing.T, label string, unmarked, marked []uintptr, unmarkedSelf, markedSelf uintptr) {
+func assertExactProbeFrameDropped(t *testing.T, label string, unmarked, marked []uintptr) {
 	t.Helper()
 	if len(unmarked) < 3 {
 		t.Fatalf("%s: unmarked stack too short: len=%d", label, len(unmarked))
@@ -79,24 +77,19 @@ func assertExactProbeFrameDropped(t *testing.T, label string, unmarked, marked [
 		t.Fatalf("%s: callee innerCallersAfterMark PC changed: marked[0]=%#x != unmarked[0]=%#x",
 			label, marked[0], unmarked[0])
 	}
-	// 2. unmarked[1] belongs to unmarkedSingleBodyProbe; marked[1] must NOT be
-	//    markedSingleBodyProbe (it must be the caller frame adjacent to unmarked[2]).
-	if unmarkedSelf != 0 && pcDistance(unmarked[1], unmarkedSelf) >= 512 {
-		t.Fatalf("%s: unmarked[1]=%#x not inside unmarkedSingleBodyProbe (self=%#x)",
-			label, unmarked[1], unmarkedSelf)
-	}
-	if markedSelf != 0 {
-		for i, pc := range marked {
-			if pcDistance(pc, markedSelf) < 256 {
-				t.Fatalf("%s: markedSingleBodyProbe PC (%#x) survived at marked[%d]=%#x",
-					label, markedSelf, i, pc)
-			}
+	// 2. unmarked[1] is the exact return PC inside singleBodyMarkProbe; it MUST
+	//    disappear completely from marked (exact PC inequality, no byte window).
+	probePC := unmarked[1]
+	for i, pc := range marked {
+		if pc == probePC {
+			t.Fatalf("%s: singleBodyMarkProbe exact PC (%#x) survived at marked[%d]", label, probePC, i)
 		}
 	}
-	// 3. Every ancestor caller frame above the probe must match PC-for-PC.
-	for i := 2; i < len(marked); i++ {
+	// 3. Immediate caller invokeSingleBodyMarkProbe (unmarked[2]) AND every
+	//    ancestor frame above it MUST shift cleanly to marked[1:] PC-for-PC.
+	for i := 1; i < len(marked); i++ {
 		if marked[i] != unmarked[i+1] {
-			t.Fatalf("%s: ancestor PC mismatch at marked[%d]=%#x vs unmarked[%d]=%#x",
+			t.Fatalf("%s: caller/ancestor PC mismatch at marked[%d]=%#x vs unmarked[%d]=%#x",
 				label, i, marked[i], i+1, unmarked[i+1])
 		}
 	}
@@ -142,28 +135,31 @@ func TestEHBacktraceWithFPStrictlyAscendingAndMarkIsolation(t *testing.T) {
 		}
 	}
 
-	// 3. Mark isolation with exact PC identity checks:
+	// 3. Mark isolation with exact call-site PC identity checks:
+	//    Calling invokeSingleBodyMarkProbe inside a loop guarantees unmarked
+	//    and marked invocations share the exact same call-site PC at every
+	//    frame above singleBodyMarkProbe (zero byte-window heuristics).
 	//    - In -pclntab=none mode, Callers uses mp.ehWrap directly.
 	//    - In ALL modes, active-panic filtering uses ehFilterSingleBodyPCs.
 	_, file, _, _ := runtime.Caller(0)
 	noPCLN := file == "" || file == "???"
 	if noPCLN {
-		var unmarkedPCs, markedPCs []uintptr
-		var unmarkedSelf, markedSelf uintptr
-		_ = unmarkedSingleBodyProbe(&unmarkedPCs, &unmarkedSelf)
-		_ = markedSingleBodyProbe(&markedPCs, &markedSelf)
-		assertExactProbeFrameDropped(t, "-pclntab=none", unmarkedPCs, markedPCs, unmarkedSelf, markedSelf)
+		var captures [2][]uintptr
+		for i, mark := range []bool{false, true} {
+			_ = invokeSingleBodyMarkProbe(mark, &captures[i])
+		}
+		assertExactProbeFrameDropped(t, "-pclntab=none", captures[0], captures[1])
 	}
 
-	var panicUnmarkedPCs, panicMarkedPCs []uintptr
-	var panicUnmarkedSelf, panicMarkedSelf uintptr
+	var panicCaptures [2][]uintptr
 	func() {
 		defer func() {
-			_ = unmarkedSingleBodyProbe(&panicUnmarkedPCs, &panicUnmarkedSelf)
-			_ = markedSingleBodyProbe(&panicMarkedPCs, &panicMarkedSelf)
+			for i, mark := range []bool{false, true} {
+				_ = invokeSingleBodyMarkProbe(mark, &panicCaptures[i])
+			}
 			_ = recover()
 		}()
 		panic("ehwrap-mark-isolation")
 	}()
-	assertExactProbeFrameDropped(t, "active-panic", panicUnmarkedPCs, panicMarkedPCs, panicUnmarkedSelf, panicMarkedSelf)
+	assertExactProbeFrameDropped(t, "active-panic", panicCaptures[0], panicCaptures[1])
 }

@@ -79,14 +79,15 @@ func rtSTWSnapPrepare() {}
 func rtSTWSnapRelease() {}
 
 // rtWalkSTWMStack walks mp's frozen OS stack starting at mp.stwFP, storing
-// return PCs into dst[0:maxN] and setting flags[i]=1 when PCLN is absent and
-// nextFP matches a single-body $sb$resume mark (deferred to outside-STW symbol
-// disambiguation so frameless helpers sharing nextFP are never falsely dropped
-// and dladdr is never invoked during STW). Caller holds STW.
+// return PCs into dst[0:maxN]. When PCLN is present, pe.flags&pclnFlagSkip is
+// authoritative. When PCLN is absent and nextFP carries ehWrapKindSingleBody,
+// dropMarked=true (stripped binary / no local symbols) skips the frame directly
+// without consuming dst/pcUsed budget, whereas dropMarked=false tags flags[i]=1
+// for outside-STW symbol disambiguation (never invoking dladdr during STW).
 //
 //go:nosplit
 //go:nowritebarrierrec
-func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int) int {
+func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
 	if mp == nil || dst == nil || maxN <= 0 || mp.stwFP == 0 {
 		return 0
 	}
@@ -120,10 +121,10 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int) int {
 			// non-skip frameless helper that inherited a marked outer wrapper FP.
 			skipFrame = (pe.flags & pclnFlagSkip) != 0
 		} else if nextFP != 0 && ehWrapCursorKind(mp, &wrapCur, nextFP) == ehWrapKindSingleBody {
-			if fbase != nil {
-				flag = 1
-			} else {
+			if dropMarked || fbase == nil {
 				skipFrame = true
+			} else {
+				flag = 1
 			}
 		}
 		if !skipFrame {

@@ -340,6 +340,7 @@ func TestLowerTransientResumeRetSlotThroughPhi(t *testing.T) {
 	resSig := pkg.AddFuncType([]goir.TypeID{uptr, uptr, uptr}, []goir.TypeID{i32}, directive.CallConvGo, false)
 
 	fb := pkg.NewFuncBuilder("example.com/resphi.F$resume", resSig)
+	fb.SetPolicy(goir.PolicyCoroResume)
 	b0 := fb.NewBlock()
 	bPick1 := fb.NewBlock()
 	bPick2 := fb.NewBlock()
@@ -403,6 +404,7 @@ func TestLowerTransientResumeRetSlotDisqualifiedGuards(t *testing.T) {
 	symPing := pkg.InternSymbol("example.com/resdisq.Ping")
 
 	fb := pkg.NewFuncBuilder("example.com/resdisq.G$resume", resSig)
+	fb.SetPolicy(goir.PolicyCoroResume)
 	b0 := fb.NewBlock()
 	bA := fb.NewBlock()
 	bB := fb.NewBlock()
@@ -581,6 +583,7 @@ func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 	// Acyclic multi-site $resume vs NoInline $resume vs hot loop $resume.
 	resSig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
 	fbBig := pkg.NewFuncBuilder("text/template.big$resume", resSig)
+	fbBig.SetPolicy(goir.PolicyCoroResume)
 	prev := fbBig.NewBlock()
 	for range 10 {
 		next := fbBig.NewBlock()
@@ -592,12 +595,13 @@ func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 	pkg.SetCoroFrameMeta("text/template.big", goir.CoroFrameMeta{Size: 64, NumSites: 4})
 
 	fbNI := pkg.NewFuncBuilder("text/template.ni$resume", resSig)
-	fbNI.SetPolicy(goir.PolicyNoInline)
+	fbNI.SetPolicy(goir.PolicyNoInline | goir.PolicyCoroResume)
 	nb := fbNI.NewBlock()
 	nb.Set(goir.Ret(nb.AddConstInt(i32T, 0).ID()))
 	pkg.AddFunc(fbNI)
 
 	fbLoop := pkg.NewFuncBuilder("text/template.hotloop$resume", resSig)
+	fbLoop.SetPolicy(goir.PolicyCoroResume)
 	lb := fbLoop.NewBlock()
 	lb.Set(goir.Ret(lb.AddConstInt(i32T, 0).ID()))
 	pkg.AddFunc(fbLoop)

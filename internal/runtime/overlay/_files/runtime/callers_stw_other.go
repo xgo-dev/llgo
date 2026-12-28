@@ -26,7 +26,7 @@ func rtSTWSnapRelease() {}
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int) int {
-	_, _, _, _ = mp, dst, flags, maxN
+func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
+	_, _, _, _, _ = mp, dst, flags, maxN, dropMarked
 	return 0
 }

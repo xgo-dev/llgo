@@ -223,7 +223,7 @@ func buildResumeFunc(
 
 	// 3. Create FuncBuilder for package-private pkg.F$resume(tls, frame, retOut) -> int32.
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	resPolicy := fn.Policy() &^ goir.PolicyExported
+	resPolicy := (fn.Policy() &^ goir.PolicyExported) | goir.PolicyCoroResume
 	if fl.ResumeCold() {
 		resPolicy |= goir.PolicyNoInline
 	}
@@ -436,7 +436,7 @@ func buildResumeUnwindFunc(
 	symDeferUnwind := h.internSym(deferUnwindSym)
 
 	fb := work.NewFuncBuilder(resUnwindSym, sigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper | goir.PolicyCoroResumeUnwind)
 
 	b0 := fb.AddBlock()
 	bFree := fb.AddBlock()

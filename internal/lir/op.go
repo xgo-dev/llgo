@@ -36,8 +36,9 @@ const (
 	AttrReadOnly
 	AttrMinSize
 	AttrOptNone
-	AttrNoTailCalls // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
-	AttrWrapper     // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
+	AttrNoTailCalls  // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
+	AttrWrapper      // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
+	AttrStackRealign // Emit LLVM "stackrealign" for signal-redirected entrypoints (e.g. x86_64 rtPanicFault)
 )
 
 type ParamAttr uint16

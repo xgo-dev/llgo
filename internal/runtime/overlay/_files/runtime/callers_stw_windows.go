@@ -99,7 +99,8 @@ func rtClearSTWFrame(mp *mState) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int) int {
+func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
+	_ = dropMarked
 	if mp == nil || dst == nil || maxN <= 0 || mp.stwFP == 0 || mp.id < 0 || mp.id >= rtMaxM {
 		return 0
 	}

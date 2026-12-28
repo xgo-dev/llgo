@@ -155,8 +155,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpFuncAddr:
 		sym := v.SymName()
-		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !strings.HasSuffix(sym, "$resume") {
-			if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
+		callee := fl.pl.pkg.Func(sym)
+		isSynthResume := callee.Valid() && (callee.IsCoroResume() || callee.IsCoroResumeUnwind())
+		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !isSynthResume {
+			if callee.Valid() && callee.Sig().IsNativeFunc() {
 				if callee.IsDefined() {
 					sym = fl.pl.internFuncVal(sym + "$go")
 				} else {

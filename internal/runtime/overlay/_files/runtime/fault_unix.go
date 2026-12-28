@@ -104,38 +104,36 @@ func rtFaultCurrentGPanicOnFault() bool {
 // registers cannot fault recursively inside the signal handler.
 //
 //go:nosplit
-func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr) bool {
+func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr, regsBase unsafe.Pointer) bool {
 	if faultPC < ehMinValidAddr || (faultPC&3) != 0 {
 		return false
 	}
-	if sp != 0 && fp >= sp && fp-sp < ehMaxLeafFPDelta && (fp&7) == 0 {
-		if *(*uintptr)(unsafe.Pointer(fp + 8)) == lr {
-			return false
-		}
+	if sp != 0 && fp >= sp && fp-sp < ehMaxLeafFPDelta && (fp&7) == 0 && *(*uintptr)(unsafe.Pointer(fp + 8)) == lr {
+		return false
 	}
 	target := rtPCLNEntryAddrNoAlloc(faultPC)
 	if target == 0 {
 		if lr < ehMinValidAddr || (lr&3) != 0 {
 			return false
 		}
-		var dist uintptr
-		if lr >= faultPC {
-			dist = lr - faultPC
-		} else {
-			dist = faultPC - lr
-		}
-		if dist >= ehMaxArm64BLDist {
-			return false
-		}
 		callInsn := *(*uint32)(unsafe.Pointer(lr - 4))
-		if (callInsn & 0xfc000000) != 0x94000000 {
+		if (callInsn & 0xfc000000) == 0x94000000 {
+			if (lr >= faultPC && lr-faultPC >= ehMaxArm64BLDist) || (lr < faultPC && faultPC-lr >= ehMaxArm64BLDist) {
+				return false
+			}
+			imm26 := int32(callInsn & 0x03ffffff)
+			if (imm26 & 0x02000000) != 0 {
+				imm26 |= ^int32(0x03ffffff)
+			}
+			target = uintptr(int64(lr-4) + int64(imm26)*4)
+		} else if (callInsn&0xfffffc1f) == 0xd63f0000 && regsBase != nil {
+			// Indirect `blr Xn`: recover target entry from Xn when preserved.
+			if rn := (callInsn >> 5) & 31; rn < 29 {
+				target = uintptr(*(*uint64)(unsafe.Add(regsBase, uintptr(rn)*8)))
+			}
+		} else {
 			return false
 		}
-		imm26 := int32(callInsn & 0x03ffffff)
-		if (imm26 & 0x02000000) != 0 {
-			imm26 |= ^int32(0x03ffffff)
-		}
-		target = uintptr(int64(lr-4) + int64(imm26)*4)
 	}
 	if target < ehMinValidAddr || target > faultPC || faultPC-target >= ehMaxLeafFuncScanBytes {
 		return false

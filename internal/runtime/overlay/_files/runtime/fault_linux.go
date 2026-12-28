@@ -123,8 +123,9 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		lr := uintptr(*(*uint64)(unsafe.Add(uctx, 424)))
 		sp := uintptr(*(*uint64)(unsafe.Add(uctx, 432)))
 		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
+		isLeaf := rtArm64IsLeafFrame(pc, lr, fp, sp, unsafe.Add(uctx, 184))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr
-		if !rtArm64IsLeafFrame(pc, lr, fp, sp) {
+		if !isLeaf {
 			*(*uint64)(unsafe.Add(uctx, 424)) = uint64(pc + 4) // lr = next insn after fault
 		}
 		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(panicPC) // pc = rtPanicFault

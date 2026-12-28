@@ -5,7 +5,6 @@ package coro_test
 import (
 	"iter"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,9 +40,7 @@ func recurseSingleBodyPanic(yield func(int) bool, depth int) int {
 }
 
 //go:noinline
-func spinUntilStopped(ready chan struct{}, stop *atomic.Bool, livePC *atomic.Uintptr) int {
-	pc, _, _, _ := runtime.Caller(0)
-	livePC.Store(pc)
+func spinUntilStopped(ready chan struct{}, stop *atomic.Bool) int {
 	close(ready)
 	acc := 1
 	for !stop.Load() {
@@ -57,7 +54,31 @@ func spinUntilStopped(ready chan struct{}, stop *atomic.Bool, livePC *atomic.Uin
 }
 
 //go:noinline
-func liveOtherMSingleBody(ready chan struct{}, stop *atomic.Bool, release chan struct{}, livePC *atomic.Uintptr) int {
+func spinDepth1(ready chan struct{}, stop *atomic.Bool) int {
+	r := spinUntilStopped(ready, stop)
+	runtime.KeepAlive(r)
+	return r
+}
+
+//go:noinline
+func spinDepth2(ready chan struct{}, stop *atomic.Bool) int {
+	r := spinDepth1(ready, stop)
+	runtime.KeepAlive(r)
+	return r
+}
+
+//go:noinline
+func spinDepth3(ready chan struct{}, stop *atomic.Bool) int {
+	// 4 live-only physical frames (spinDepth3 -> spinDepth2 -> spinDepth1 ->
+	// spinUntilStopped) that never exist in parked coroPCs, distinguishing a
+	// genuine physical STW walk from a logical-only fallback even when stripped.
+	r := spinDepth2(ready, stop)
+	runtime.KeepAlive(r)
+	return r
+}
+
+//go:noinline
+func liveOtherMSingleBody(ready chan struct{}, stop *atomic.Bool, release chan struct{}) int {
 	// Loop-free and defer-free with >=2 suspension sites and >=40 non-plumbing
 	// instructions so Stage 5 unconditionally selects single-body ($sb$resume).
 	a := 1
@@ -74,7 +95,7 @@ func liveOtherMSingleBody(ready chan struct{}, stop *atomic.Bool, release chan s
 		acc = -acc
 	}
 	<-release
-	acc += spinUntilStopped(ready, stop, livePC)
+	acc += spinDepth3(ready, stop)
 	runtime.Gosched()
 	acc += a*2 + b*3 + c*4 + d*5 + e*6 + f*7 + g*8 + h*9
 	acc = acc*5 + a*31 + b*37 + c*41 + d*43 + e*47 + f*53 + g*59 + h*61
@@ -83,10 +104,10 @@ func liveOtherMSingleBody(ready chan struct{}, stop *atomic.Bool, release chan s
 }
 
 //go:noinline
-func liveOtherMDualBody(ready chan struct{}, stop *atomic.Bool, release chan struct{}, livePC *atomic.Uintptr) int {
+func liveOtherMDualBody(ready chan struct{}, stop *atomic.Bool, release chan struct{}) int {
 	// Compact (<24 insts) so Stage 5 selects dual-body ($resume, no trampoline).
 	<-release
-	return spinUntilStopped(ready, stop, livePC)
+	return spinDepth3(ready, stop)
 }
 
 //go:noinline
@@ -118,24 +139,10 @@ func parkedSingleBodyCoroutine(depth int, ready chan<- struct{}, hold chan<- str
 	return acc
 }
 
-func countStackFramesAndPCs(block string) (int, []uintptr) {
-	lines := strings.Split(block, "\n")
-	count := 0
-	var pcs []uintptr
-	for i := 1; i < len(lines); i++ {
-		ln := lines[i]
-		if strings.HasPrefix(ln, "created by ") {
-			break
-		}
-		if strings.HasSuffix(ln, "()") {
-			count++
-		} else if idx := strings.LastIndex(ln, "+0x"); idx >= 0 {
-			if v, err := strconv.ParseUint(strings.TrimSpace(ln[idx+3:]), 16, 64); err == nil {
-				pcs = append(pcs, uintptr(v))
-			}
-		}
-	}
-	return count, pcs
+func currentGoroutineID() string {
+	var buf [128]byte
+	n := runtime.Stack(buf[:], false)
+	return parseGoroutineID(string(buf[:n]))
 }
 
 func parseGoroutineID(block string) string {
@@ -151,24 +158,58 @@ func parseGoroutineID(block string) string {
 	return rest[:sp]
 }
 
+func countStackFrames(block string) int {
+	lines := strings.Split(block, "\n")
+	count := 0
+	for i := 1; i < len(lines); i++ {
+		ln := lines[i]
+		if strings.HasPrefix(ln, "created by ") {
+			break
+		}
+		if strings.HasSuffix(ln, "()") {
+			count++
+		}
+	}
+	return count
+}
+
+func supportsPhysicalSTWWalk() bool {
+	if runtime.GOOS == "windows" {
+		return runtime.GOARCH == "amd64"
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		return runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64" || runtime.GOARCH == "386"
+	}
+	return false
+}
+
 // runSuspendedSingleBodyStackRetained verifies that parked single-body
 // coroutine frames remain visible in runtime.Stack(buf, true) across all 6
-// modes (including stripped -s -w). Unbuffered chan send yields a unique
-// [chan send]: block created by this test goroutine whose frame count (>= 6
-// for 5 nested frames + launcher) is hard-asserted.
+// modes (including stripped -s -w). Worker reports its own goroutine ID so
+// identification does not rely on created-by PCs.
 func runSuspendedSingleBodyStackRetained(t *testing.T) {
 	_, _, probeNames := captureRawCallersAndSkip(8)
 	hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
 
+	idCh := make(chan string, 1)
 	ready := make(chan struct{}, 1)
 	hold := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		idCh <- currentGoroutineID()
 		parkedSingleBodyCoroutine(4, ready, hold)
 	}()
+	workerID := <-idCh
+	if workerID == "" {
+		<-ready
+		<-hold
+		<-done
+		t.Fatal("failed to read parked worker goroutine ID")
+	}
 	<-ready
 
+	wantHeader := "goroutine " + workerID + " [chan send]:"
 	buf := make([]byte, 64<<10)
 	var foundBlock string
 	for attempt := 0; attempt < 25; attempt++ {
@@ -178,12 +219,8 @@ func runSuspendedSingleBodyStackRetained(t *testing.T) {
 			<-done
 			t.Fatalf("runtime.Stack(buf, true) returned n=%d, want > 0", n)
 		}
-		blocks := strings.Split(string(buf[:n]), "\n\n")
-		selfID := parseGoroutineID(blocks[0])
-		createdTag := " in goroutine " + selfID
-		for bi := 1; bi < len(blocks); bi++ {
-			block := blocks[bi]
-			if strings.Contains(block, " [chan send]:") && (selfID == "" || strings.Contains(block, createdTag)) {
+		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.HasPrefix(block, wantHeader) {
 				foundBlock = block
 				break
 			}
@@ -197,9 +234,9 @@ func runSuspendedSingleBodyStackRetained(t *testing.T) {
 	<-done
 
 	if foundBlock == "" {
-		t.Fatal("runtime.Stack(buf, true) missed parked single-body [chan send] goroutine")
+		t.Fatalf("runtime.Stack(buf, true) missed parked worker %q", wantHeader)
 	}
-	frames, _ := countStackFramesAndPCs(foundBlock)
+	frames := countStackFrames(foundBlock)
 	if frames < 6 {
 		t.Fatalf("suspended single-body goroutine dropped frames: got %d frames (want >= 6):\n%s", frames, foundBlock)
 	}
@@ -262,34 +299,82 @@ func runDeferBeforeRecoverSplicedSingleBodyNoDuplicate(t *testing.T) {
 }
 
 // runLiveOtherMSingleBodyStackNoDuplicate verifies runtime.Stack(buf, true)
-// while another M is running inside a resumed single-body function hard-asserts
-// worker observation AND matches frame count against an identical dual-body
-// resumed worker (catching leaked $sb$resume trampolines even when stripped).
+// while another M is running inside a resumed single-body function:
+//  1. Identifies the worker by its own reported goroutine ID (no created-by reliance).
+//  2. Observes the worker parked in [chan receive] BEFORE closing release
+//     (guaranteeing resumption via $sb$resume / $resume and recording parkedFrames).
+//  3. Requires frames >= parkedFrames + 4 in the [running] sample (proving the
+//     4-deep live-only spinDepth3..spinUntilStopped physical chain was walked).
+//  4. Asserts exact 1 occurrence of liveOtherMSingleBody( when symbolized AND
+//     singleFrames == dualFrames across ALL 6 modes including stripped -s -w.
 func runLiveOtherMSingleBodyStackNoDuplicate(t *testing.T) {
+	if !supportsPhysicalSTWWalk() {
+		t.Skipf("physical STW stack walk unsupported on %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
 	prev := runtime.GOMAXPROCS(2)
 	defer runtime.GOMAXPROCS(prev)
 	_, _, probeNames := captureRawCallersAndSkip(8)
 	hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
 
-	sampleRunningOtherM := func(label, sym string, run func(chan struct{}, *atomic.Bool, chan struct{}, *atomic.Uintptr) int) (int, string) {
+	sampleRunningOtherM := func(label, sym string, run func(chan struct{}, *atomic.Bool, chan struct{}) int) (int, string) {
+		idCh := make(chan string, 1)
 		ready := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan struct{})
 		var stopFlag atomic.Bool
-		var livePC atomic.Uintptr
 		go func() {
 			defer close(done)
-			run(ready, &stopFlag, release, &livePC)
+			idCh <- currentGoroutineID()
+			run(ready, &stopFlag, release)
 		}()
-		time.Sleep(time.Millisecond)
+		workerID := <-idCh
+		if workerID == "" {
+			close(release)
+			stopFlag.Store(true)
+			<-done
+			t.Fatalf("%s: failed to read worker goroutine ID", label)
+		}
+
+		// 1. Poll runtime.Stack until worker is genuinely parked in [chan receive]
+		//    and record its parked logical-only frame count.
+		buf := make([]byte, 64<<10)
+		wantParked := "goroutine " + workerID + " [chan receive]:"
+		parkedFrames := 0
+		for attempt := 0; attempt < 50; attempt++ {
+			n := runtime.Stack(buf, true)
+			if n <= 0 {
+				close(release)
+				stopFlag.Store(true)
+				<-done
+				t.Fatalf("%s: parked-check runtime.Stack returned n=%d, want > 0", label, n)
+			}
+			for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+				if strings.HasPrefix(block, wantParked) {
+					parkedFrames = countStackFrames(block)
+					break
+				}
+			}
+			if parkedFrames > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if parkedFrames == 0 {
+			close(release)
+			stopFlag.Store(true)
+			<-done
+			t.Fatalf("%s: worker %s never observed parked in [chan receive]", label, workerID)
+		}
+
+		// 2. Wake the parked worker so it resumes through $sb$resume / $resume
+		//    and enters the 4-deep live-only spinDepth3..spinUntilStopped chain.
 		close(release)
 		<-ready
-		targetPC := livePC.Load()
 
-		buf := make([]byte, 64<<10)
+		wantRunning := "goroutine " + workerID + " [running]:"
 		var matched, lastStack string
 		var matchedFrames int
-		for attempt := 0; attempt < 40; attempt++ {
+		for attempt := 0; attempt < 50; attempt++ {
 			n := runtime.Stack(buf, true)
 			if n <= 0 {
 				stopFlag.Store(true)
@@ -297,22 +382,17 @@ func runLiveOtherMSingleBodyStackNoDuplicate(t *testing.T) {
 				t.Fatalf("%s: runtime.Stack(buf, true) returned n=%d, want > 0", label, n)
 			}
 			lastStack = string(buf[:n])
-			blocks := strings.Split(lastStack, "\n\n")
-			selfID := parseGoroutineID(blocks[0])
-			createdTag := " in goroutine " + selfID
-			for bi := 1; bi < len(blocks); bi++ {
-				block := blocks[bi]
-				if !strings.Contains(block, " [running]:") {
+			for _, block := range strings.Split(lastStack, "\n\n") {
+				if !strings.HasPrefix(block, wantRunning) {
 					continue
 				}
-				if selfID != "" && !strings.Contains(block, createdTag) {
+				frames := countStackFrames(block)
+				// Require >= parkedFrames + 4 live physical frames so a
+				// logical-only fallback (when rtWalkSTWMStack returns 0) fails.
+				if frames < parkedFrames+4 {
 					continue
 				}
-				if hasSymbols && !strings.Contains(block, sym) {
-					continue
-				}
-				frames, _ := countStackFramesAndPCs(block)
-				if frames < 2 {
+				if hasSymbols && (!strings.Contains(block, sym) || !strings.Contains(block, "spinUntilStopped")) {
 					continue
 				}
 				matched = block
@@ -327,7 +407,8 @@ func runLiveOtherMSingleBodyStackNoDuplicate(t *testing.T) {
 		stopFlag.Store(true)
 		<-done
 		if matched == "" {
-			t.Fatalf("%s: failed to observe live other-M [running] goroutine (targetPC=%#x)\nlast stack:\n%s", label, targetPC, lastStack)
+			t.Fatalf("%s: failed to observe live physical stack for %q (parkedFrames=%d, need >=%d)\nlast stack:\n%s",
+				label, wantRunning, parkedFrames, parkedFrames+4, lastStack)
 		}
 		return matchedFrames, matched
 	}

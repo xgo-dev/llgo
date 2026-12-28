@@ -266,6 +266,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	}
+	if spec.HasAttr(lir.AttrStackRealign) {
+		attrs = append(attrs, `"stackrealign"`)
+	}
 	if spec.HasAttr(lir.AttrNoTailCalls) {
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}

@@ -1,8 +1,13 @@
 package overlay_test
 
 import (
+	"bytes"
+	"os/exec"
+	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -67,10 +72,9 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 	}
 
 	filterLinear := func(pcs, fps []uintptr, marksDesc []uintptr) (kept []uintptr, steps int) {
-		// Mirror ehWrapCursorKind 1:1: marksDesc stores largest FP at 0,
-		// smallest FP at len-1. Out-of-range FPs return false in O(1);
-		// out-of-order FPs recover via O(log M) binary search without
-		// discarding any valid mark.
+		// Mirror ehWrapCursorKind 1:1 (exponential galloping search):
+		// strictly O(N + M) for dense and sparse ascending FP walks, O(1) for
+		// out-of-range FPs, and O(log M) recovery on out-of-order reversals.
 		if len(marksDesc) == 0 {
 			return append([]uintptr(nil), pcs...), 0
 		}
@@ -85,34 +89,42 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 					var bSteps int
 					marked, cur, bSteps = binarySearch(marksDesc, idx, len(marksDesc), fp)
 					steps += bSteps
-				} else {
-					scanSteps := 0
-					for idx > 0 {
-						steps++
-						efp := marksDesc[idx-1]
-						if efp < fp {
-							idx--
-							scanSteps++
-							if scanSteps >= 8 && idx > 0 {
-								var bSteps int
-								marked, cur, bSteps = binarySearch(marksDesc, 0, idx, fp)
-								steps += bSteps
-								idx = -1
+				} else if idx > 0 {
+					steps++
+					efp0 := marksDesc[idx-1]
+					if efp0 == fp {
+						cur = idx - 1
+						marked = true
+					} else if efp0 > fp {
+						cur = idx
+					} else {
+						hi := idx - 1
+						step := 1
+						for hi > 0 {
+							next := hi - step
+							if next < 0 {
+								next = 0
+							}
+							steps++
+							efp := marksDesc[next]
+							if efp == fp {
+								cur = next
+								marked = true
 								break
 							}
-							continue
+							if efp < fp {
+								hi = next
+								step <<= 1
+								continue
+							}
+							var bSteps int
+							marked, cur, bSteps = binarySearch(marksDesc, next+1, hi, fp)
+							steps += bSteps
+							break
 						}
-						if efp == fp {
-							cur = idx - 1
-							marked = true
-						} else {
-							cur = idx
+						if hi == 0 && !marked {
+							cur = 0
 						}
-						idx = -1
-						break
-					}
-					if idx == 0 {
-						cur = 0
 					}
 				}
 			}
@@ -123,8 +135,8 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 		return kept, steps
 	}
 
-	trimDescLinear := func(fpsDesc []uintptr, marksDesc []uintptr) (trimmed int, steps int) {
-		// Mirror ehWrapCursorKindDesc 1:1 for rtSplicePanicStack prefix trim.
+	trimDescLinear := func(fpsDesc []uintptr, marksDesc []uintptr, stopOnMiss bool) (matched int, steps int) {
+		// Mirror ehWrapCursorKindDesc 1:1 (exponential galloping search).
 		if len(marksDesc) == 0 {
 			return 0, 0
 		}
@@ -144,48 +156,57 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 					} else {
 						cur = pos
 					}
-				} else {
-					scanSteps := 0
-					for idx < len(marksDesc) {
-						steps++
-						efp := marksDesc[idx]
-						if efp > fp {
-							idx++
-							scanSteps++
-							if scanSteps >= 8 && idx < len(marksDesc) {
-								var pos, bSteps int
-								marked, pos, bSteps = binarySearch(marksDesc, idx, len(marksDesc), fp)
-								steps += bSteps
-								if marked {
-									cur = pos + 1
-								} else {
-									cur = pos
-								}
-								idx = -1
+				} else if idx < len(marksDesc) {
+					steps++
+					efp0 := marksDesc[idx]
+					if efp0 == fp {
+						cur = idx + 1
+						marked = true
+					} else if efp0 < fp {
+						cur = idx
+					} else {
+						lo := idx
+						step := 1
+						for lo+1 < len(marksDesc) {
+							next := lo + step
+							if next >= len(marksDesc) {
+								next = len(marksDesc) - 1
+							}
+							steps++
+							efp := marksDesc[next]
+							if efp == fp {
+								cur = next + 1
+								marked = true
 								break
 							}
-							continue
+							if efp > fp {
+								lo = next
+								step <<= 1
+								continue
+							}
+							var pos, bSteps int
+							marked, pos, bSteps = binarySearch(marksDesc, lo+1, next, fp)
+							steps += bSteps
+							if marked {
+								cur = pos + 1
+							} else {
+								cur = pos
+							}
+							break
 						}
-						if efp == fp {
-							cur = idx + 1
-							marked = true
-						} else {
-							cur = idx
+						if lo+1 >= len(marksDesc) && !marked {
+							cur = len(marksDesc)
 						}
-						idx = -1
-						break
-					}
-					if idx == len(marksDesc) {
-						cur = len(marksDesc)
 					}
 				}
 			}
-			if !marked {
+			if marked {
+				matched++
+			} else if stopOnMiss {
 				break
 			}
-			trimmed++
 		}
-		return trimmed, steps
+		return matched, steps
 	}
 
 	// 1. Minimal 3-frame frameless helper case:
@@ -314,12 +335,65 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 	descFPs := make([]uintptr, spliceMarks+1)
 	copy(descFPs, descMarks)
 	descFPs[spliceMarks] = 0x20 // stops trim cleanly
-	trimmed, descSteps := trimDescLinear(descFPs, descMarks)
+	trimmed, descSteps := trimDescLinear(descFPs, descMarks, true)
 	if trimmed != spliceMarks {
 		t.Fatalf("descending splice trim stopped at %d, want %d", trimmed, spliceMarks)
 	}
 	if descSteps > 2*spliceMarks {
 		t.Fatalf("descending splice trim took %d steps (> %d); expected O(N+M)", descSteps, 2*spliceMarks)
+	}
+
+	// 2c. Sparse monotone walks (querying every 9th mark over M=1024 marks)
+	//     must remain strictly O(N + M) in BOTH ascending and descending
+	//     directions (galloping search avoids Theta(N log M) full-range rescans).
+	var sparseAscPCs, sparseAscFPs, sparseDescFPs []uintptr
+	for i := spliceMarks - 1; i >= 0; i -= 9 {
+		sparseAscPCs = append(sparseAscPCs, uintptr(0x5000+i))
+		sparseAscFPs = append(sparseAscFPs, descMarks[i])
+	}
+	for i := 0; i < spliceMarks; i += 9 {
+		sparseDescFPs = append(sparseDescFPs, descMarks[i])
+	}
+	sparseKept, sparseAscSteps := filterLinear(sparseAscPCs, sparseAscFPs, descMarks)
+	if len(sparseKept) != 0 {
+		t.Fatalf("sparse ascending walk missed %d marked frames", len(sparseKept))
+	}
+	if sparseAscSteps > len(sparseAscFPs)+spliceMarks {
+		t.Fatalf("sparse ascending walk took %d steps (> N+M=%d)", sparseAscSteps, len(sparseAscFPs)+spliceMarks)
+	}
+	sparseDescMatched, sparseDescSteps := trimDescLinear(sparseDescFPs, descMarks, false)
+	if sparseDescMatched != len(sparseDescFPs) {
+		t.Fatalf("sparse descending walk matched %d/%d marks", sparseDescMatched, len(sparseDescFPs))
+	}
+	if sparseDescSteps > len(sparseDescFPs)+spliceMarks {
+		t.Fatalf("sparse descending walk took %d steps (> N+M=%d)", sparseDescSteps, len(sparseDescFPs)+spliceMarks)
+	}
+
+	// 2d. STW PC-budget preservation: with a 2-slot buffer over
+	//     [marked wrapper, user A, user B], dropMarked=true skips the marked
+	//     frame during capture so BOTH user A and user B survive.
+	walkSTWModel := func(frames []rawFrame, marks map[uintptr]bool, maxN int, dropMarked bool) []uintptr {
+		dst := make([]uintptr, 0, maxN)
+		for _, fr := range frames {
+			if len(dst) >= maxN {
+				break
+			}
+			if marks[fr.fp] && dropMarked {
+				continue
+			}
+			dst = append(dst, fr.pc)
+		}
+		return dst
+	}
+	stwFrames := []rawFrame{{pc: 0xA0, fp: 0x2000}, {pc: 0xA1, fp: 0x3000}, {pc: 0xA2, fp: 0x4000}}
+	stwMarks := map[uintptr]bool{0x2000: true}
+	gotDrop := walkSTWModel(stwFrames, stwMarks, 2, true)
+	if len(gotDrop) != 2 || gotDrop[0] != 0xA1 || gotDrop[1] != 0xA2 {
+		t.Fatalf("dropMarked=true STW walk got %x, want [a1 a2]", gotDrop)
+	}
+	gotKeep := walkSTWModel(stwFrames, stwMarks, 2, false)
+	if len(gotKeep) != 2 || gotKeep[0] != 0xA0 || gotKeep[1] != 0xA1 {
+		t.Fatalf("dropMarked=false negative control got %x, want [a0 a1]", gotKeep)
 	}
 	_ = kindSingleBody
 
@@ -394,6 +468,121 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 			}
 			if !hasDescCursor {
 				t.Fatalf("%s/%s: runtime.rtSplicePanicStack missing call to runtime.ehWrapCursorKindDesc", tc.goos, tc.goarch)
+			}
+
+			// Verify rtLocalSymProbeAnchor stays LinkInternal + VisHidden even
+			// after CGU sharding (so Darwin c-shared strip -x strips it identically
+			// to compiler-synthesized LinkInternal $sb$resume trampolines).
+			var anchor *lir.Global
+			for i := range cgu.Globals {
+				if cgu.Globals[i].Sym == "runtime.rtLocalSymProbeAnchor" {
+					anchor = &cgu.Globals[i]
+					break
+				}
+			}
+			if anchor == nil || anchor.Linkage != lir.LinkInternal || anchor.Vis != lir.VisHidden {
+				t.Fatalf("%s/%s: runtime.rtLocalSymProbeAnchor linkage/vis invalid: %+v", tc.goos, tc.goarch, anchor)
+			}
+			shards, err := lir.ShardCGU(cgu, lir.ShardOptions{})
+			if err != nil {
+				t.Fatalf("%s/%s: ShardCGU: %v", tc.goos, tc.goarch, err)
+			}
+			var shardedAnchor *lir.Global
+			for _, sc := range shards {
+				for i := range sc.Globals {
+					if sc.Globals[i].Sym == "runtime.rtLocalSymProbeAnchor" && !sc.Globals[i].ExternDecl {
+						shardedAnchor = &sc.Globals[i]
+					}
+				}
+			}
+			if shardedAnchor == nil || shardedAnchor.Linkage != lir.LinkInternal || shardedAnchor.Vis != lir.VisHidden {
+				t.Fatalf("%s/%s: sharded runtime.rtLocalSymProbeAnchor lost LinkInternal/VisHidden: %+v", tc.goos, tc.goarch, shardedAnchor)
+			}
+		})
+	}
+}
+
+// TestFaultPanicStackRealignX86_64 verifies that runtime.rtPanicFault emits
+// LLVM "frame-pointer"="all" and "stackrealign" on linux/amd64 and darwin/amd64
+// so a shrink-wrapped leaf hardware fault entering rtPanicFault with rsp%16==0
+// realigns %rsp (andq $-16, %rsp) with CFA=RBP+16 before calling libgcc/libunwind.
+func TestFaultPanicStackRealignX86_64(t *testing.T) {
+	t.Parallel()
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Skipf("llvm backend unavailable: %v", err)
+	}
+	defer be.Close()
+	clangPath := be.ClangPath()
+	if clangPath == "" {
+		t.Skip("clang unavailable")
+	}
+	for _, tc := range []struct {
+		goos, goarch, triple string
+	}{
+		{"linux", "amd64", "x86_64-unknown-linux-gnu"},
+		{"darwin", "amd64", "x86_64-apple-macosx14.0.0"},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			irArt := getSharedRuntimeIR(t, spec, fullClosedO2Config(), backend.OptO2)
+			ir := irArt.ir
+			defMarker := `define `
+			idx := strings.Index(ir, `@"runtime.rtPanicFault"(`)
+			if idx < 0 {
+				idx = strings.Index(ir, `@runtime.rtPanicFault(`)
+			}
+			if idx < 0 {
+				t.Fatalf("%s/%s: missing runtime.rtPanicFault in IR", tc.goos, tc.goarch)
+			}
+			lineStart := strings.LastIndexByte(ir[:idx], '\n') + 1
+			lineEnd := strings.IndexByte(ir[idx:], '\n')
+			if lineEnd < 0 {
+				lineEnd = len(ir) - idx
+			}
+			defLine := ir[lineStart : idx+lineEnd]
+			if !strings.Contains(defLine, defMarker) {
+				t.Fatalf("%s/%s: unexpected rtPanicFault line: %q", tc.goos, tc.goarch, defLine)
+			}
+			hashIdx := strings.LastIndexByte(defLine, '#')
+			if hashIdx < 0 {
+				t.Fatalf("%s/%s: missing attr group on rtPanicFault: %q", tc.goos, tc.goarch, defLine)
+			}
+			grp := strings.Fields(defLine[hashIdx:])[0]
+			attrMarker := "attributes " + grp + " = {"
+			aIdx := strings.Index(ir, attrMarker)
+			if aIdx < 0 {
+				t.Fatalf("%s/%s: missing %q in IR", tc.goos, tc.goarch, attrMarker)
+			}
+			aEnd := strings.IndexByte(ir[aIdx:], '\n')
+			attrLine := ir[aIdx : aIdx+aEnd]
+			if !strings.Contains(attrLine, `"frame-pointer"="all"`) || !strings.Contains(attrLine, `"stackrealign"`) {
+				t.Fatalf("%s/%s: rtPanicFault attrs missing frame-pointer=all / stackrealign: %s", tc.goos, tc.goarch, attrLine)
+			}
+
+			cmd := exec.Command(clangPath, "--target="+tc.triple, "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
+			cmd.Stdin = strings.NewReader(ir)
+			var out, stderr bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("%s/%s: clang -O2 -S failed: %v\n%s", tc.goos, tc.goarch, err, stderr.String())
+			}
+			asm := out.String()
+			fnIdx := strings.Index(asm, "runtime.rtPanicFault:")
+			if fnIdx < 0 {
+				t.Fatalf("%s/%s: missing runtime.rtPanicFault label in ASM", tc.goos, tc.goarch)
+			}
+			chunk := asm[fnIdx:]
+			if len(chunk) > 1024 {
+				chunk = chunk[:1024]
+			}
+			if !strings.Contains(chunk, "andq\t$-16, %rsp") && !strings.Contains(chunk, "andq $-16, %rsp") {
+				t.Fatalf("%s/%s: rtPanicFault ASM missing stack realignment (andq $-16, %%rsp):\n%s", tc.goos, tc.goarch, chunk)
+			}
+			if !strings.Contains(chunk, ".cfi_def_cfa_register %rbp") {
+				t.Fatalf("%s/%s: rtPanicFault ASM missing .cfi_def_cfa_register %%rbp:\n%s", tc.goos, tc.goarch, chunk)
 			}
 		})
 	}

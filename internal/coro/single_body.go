@@ -557,7 +557,7 @@ func buildSingleBodyResumeTrampoline(
 ) error {
 	fl := plan.layout
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper | goir.PolicyCoroResume)
 	fb.SetLoc(fn.Loc())
 
 	b0 := fb.AddBlock()

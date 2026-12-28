@@ -14,48 +14,17 @@ import (
 // chain walked when checking whether a memory op targets a defer-live slot.
 const maxSlotDeriveDepth = 8
 
-func isPtrOrUnsafePtrKind(k goir.TypeKind) bool {
-	return k == goir.TypeUnsafePtr || k == goir.TypePointer
+// isCoroResumeFunc reports whether fn is a Stage 5 compiler-synthesized
+// $resume / $sb$resume companion (positive compiler provenance, never matching
+// user functions that happen to be //go:linkname'd with a "$resume" suffix).
+func isCoroResumeFunc(_ *goir.Package, fn goir.Func) bool {
+	return fn.IsCoroResume()
 }
 
-// isCoroResumeFunc reports whether fn is a Stage 5 compiler-generated
-// $resume(tls, frame, retOut unsafe.Pointer) int32 companion (excluding user
-// functions that happen to be //go:linkname'd with a "$resume" suffix).
-func isCoroResumeFunc(pkg *goir.Package, fn goir.Func) bool {
-	sym := fn.Sym()
-	if !strings.HasSuffix(sym, "$resume") {
-		return false
-	}
-	if pkg != nil {
-		if _, hasOwnMeta := pkg.CoroFrameMeta(sym); hasOwnMeta {
-			return false
-		}
-	}
-	sig := fn.Sig()
-	return sig.NumParams() == 3 &&
-		isPtrOrUnsafePtrKind(sig.Param(0).Kind()) &&
-		isPtrOrUnsafePtrKind(sig.Param(1).Kind()) &&
-		isPtrOrUnsafePtrKind(sig.Param(2).Kind()) &&
-		sig.NumResults() == 1 &&
-		sig.Result(0).Kind() == goir.TypeInt32
-}
-
-// isCoroResumeUnwindFunc reports whether fn is a Stage 5 compiler-generated
-// $resumeUnwind companion (excluding user functions linknamed "$resumeUnwind").
-func isCoroResumeUnwindFunc(pkg *goir.Package, fn goir.Func) bool {
-	sym := fn.Sym()
-	if !strings.HasSuffix(sym, "$resumeUnwind") {
-		return false
-	}
-	if pkg != nil {
-		if _, hasOwnMeta := pkg.CoroFrameMeta(sym); hasOwnMeta {
-			return false
-		}
-	}
-	sig := fn.Sig()
-	return sig.NumParams() >= 1 &&
-		isPtrOrUnsafePtrKind(sig.Param(0).Kind()) &&
-		sig.NumResults() == 0
+// isCoroResumeUnwindFunc reports whether fn is a Stage 5 compiler-synthesized
+// $resumeUnwind companion (positive compiler provenance).
+func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool {
+	return fn.IsCoroResumeUnwind()
 }
 
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size
@@ -63,6 +32,9 @@ func isCoroResumeUnwindFunc(pkg *goir.Package, fn goir.Func) bool {
 // ($resume, $deferUnwind, $resumeUnwind), and cold normal functions.
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	sym := fn.Sym()
+	if fn.IsDefined() && rtcontract.HasAttr(sym, rtcontract.AttrStackRealign) {
+		spec.Attr |= lir.AttrStackRealign
+	}
 	if isLowerInitSym(pkg.PkgPath(), sym) {
 		if !pkg.Policy().IsRuntimePkg() {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
@@ -247,12 +219,13 @@ func isMethodValueThunkSym(sym string) bool {
 	return strings.HasSuffix(sym[:i+1], "$mval")
 }
 
-func isCoroDeferUnwindSym(sym string) bool {
+func isCoroDeferUnwindFunc(fn goir.Func) bool {
+	sym := fn.Sym()
 	return strings.HasSuffix(sym, "$deferUnwind") ||
-		strings.HasSuffix(sym, "$deferUnwind$resume") ||
-		strings.HasSuffix(sym, "$resumeUnwind") ||
+		(strings.HasSuffix(sym, "$resumeUnwind") && fn.IsCoroResumeUnwind()) ||
+		(strings.HasSuffix(sym, "$deferUnwind$resume") && fn.IsCoroResume()) ||
 		strings.HasSuffix(sym, ".$deferChain") ||
-		strings.HasSuffix(sym, ".$deferChain$resume")
+		(strings.HasSuffix(sym, ".$deferChain$resume") && fn.IsCoroResume())
 }
 
 func isRecoverOnlyDeferThunk(fn goir.Func) bool {
@@ -314,7 +287,7 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 		return 0
 	}
 	sym := fl.goFn.Sym()
-	if strings.HasSuffix(sym, "$sb$resume") && fl.pl.pkg.PkgPath() != "runtime" {
+	if fl.isResumeFn && strings.HasSuffix(sym, "$sb$resume") && fl.pl.pkg.PkgPath() != "runtime" {
 		return ehWrapKindSingleBody
 	}
 	if isReflectTransparentBridgeSym(sym) {
@@ -323,7 +296,7 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 	if fl.pl.pkg.PkgPath() == "runtime" {
 		return 0
 	}
-	if isCoroDeferUnwindSym(sym) {
+	if isCoroDeferUnwindFunc(fl.goFn) {
 		return ehWrapKindDeferUnwind
 	}
 	baseSym := trimResumeSuffix(sym)
@@ -438,9 +411,11 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 			continue
 		}
 		sym := fn.Sym()
-		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
-			strings.HasSuffix(sym, "$deferUnwind$resume") ||
-			strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume") ||
+		if strings.HasSuffix(sym, "$deferUnwind") ||
+			(strings.HasSuffix(sym, "$resumeUnwind") && fn.IsCoroResumeUnwind()) ||
+			(strings.HasSuffix(sym, "$deferUnwind$resume") && fn.IsCoroResume()) ||
+			strings.HasSuffix(sym, ".$deferChain") ||
+			(strings.HasSuffix(sym, ".$deferChain$resume") && fn.IsCoroResume()) ||
 			isDeferThunkSym(sym) || isAnyDeferChainWrapSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
@@ -646,9 +621,11 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		}
 	}
 	sym := goFn.Sym()
-	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
-		strings.HasSuffix(sym, "$deferUnwind$resume") ||
-		strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume")
+	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") ||
+		(strings.HasSuffix(sym, "$resumeUnwind") && goFn.IsCoroResumeUnwind()) ||
+		(strings.HasSuffix(sym, "$deferUnwind$resume") && goFn.IsCoroResume()) ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		(strings.HasSuffix(sym, ".$deferChain$resume") && goFn.IsCoroResume())
 	isExprWrapper := strings.HasSuffix(sym, "$expr")
 	hasEHWrap := meta != nil && meta.hasEHWrap
 	if isUnwindHelper || isExprWrapper || hasEHWrap {

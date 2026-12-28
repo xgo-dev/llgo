@@ -165,11 +165,11 @@ func ehWrapBinarySearch(mp *mState, lo, hi uint32, fp uintptr) (uint32, uint32) 
 }
 
 // ehWrapCursorKind advances *cursor monotonically downward through mp.ehWrap
-// (from innermost/smallest FP toward base/largest FP) in O(N + M) total time
-// across an ascending sequence of physical frame pointers. Out-of-range FPs
-// return 0 in O(1) without mutating *cursor; an out-of-order FP inside
-// [minFP, maxFP] (e.g. a frameless helper reusing RBP as a GP register) recovers
-// via O(log M) binary search without discarding any valid mark.
+// (from innermost/smallest FP toward base/largest FP) using exponential
+// galloping search: strictly O(N + M) (and O(N log(M/N))) for both dense and
+// sparse ascending FP sequences, O(1) for out-of-range FPs without mutating
+// *cursor, and O(log M) binary-search recovery on out-of-order FP reversals
+// without discarding any valid mark.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -197,43 +197,60 @@ func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
 	if idx < n {
 		prevFP := (*ehWrapEntryAt(mp, idx)) &^ ehWrapKindMask
 		if fp <= prevFP {
-			// Out-of-order FP relative to *cursor: recover via binary search in
-			// [idx, n) and resync *cursor so subsequent ascending frames stay O(1).
 			kind, pos := ehWrapBinarySearch(mp, idx, n, fp)
 			*cursor = pos
 			return kind
 		}
 	}
-	steps := 0
-	for idx > base {
-		w := *ehWrapEntryAt(mp, idx-1)
-		efp := w &^ ehWrapKindMask
-		if efp < fp {
-			idx--
-			steps++
-			if steps >= 8 && idx > base {
-				kind, pos := ehWrapBinarySearch(mp, base, idx, fp)
-				*cursor = pos
-				return kind
-			}
-			continue
-		}
-		if efp == fp {
-			*cursor = idx - 1
-			return uint32(w & ehWrapKindMask)
-		}
+	if idx == base {
+		*cursor = base
+		return 0
+	}
+	// Fast O(1) check on the immediately adjacent mark (common dense stack).
+	w0 := *ehWrapEntryAt(mp, idx-1)
+	efp0 := w0 &^ ehWrapKindMask
+	if efp0 == fp {
+		*cursor = idx - 1
+		return uint32(w0 & ehWrapKindMask)
+	}
+	if efp0 > fp {
 		*cursor = idx
 		return 0
+	}
+	// Exponential galloping downward from hi=idx-1 (entry[hi] < fp) toward base.
+	hi := idx - 1
+	step := uint32(1)
+	for hi > base {
+		var next uint32
+		if hi-base > step {
+			next = hi - step
+		} else {
+			next = base
+		}
+		w := *ehWrapEntryAt(mp, next)
+		efp := w &^ ehWrapKindMask
+		if efp == fp {
+			*cursor = next
+			return uint32(w & ehWrapKindMask)
+		}
+		if efp < fp {
+			hi = next
+			step <<= 1
+			continue
+		}
+		kind, pos := ehWrapBinarySearch(mp, next+1, hi, fp)
+		*cursor = pos
+		return kind
 	}
 	*cursor = base
 	return 0
 }
 
 // ehWrapCursorKindDesc advances *cursor monotonically upward through mp.ehWrap
-// (from base/largest FP toward n/smallest FP) in O(N + M) total time across a
-// descending sequence of physical frame pointers (used by rtSplicePanicStack
-// prefix trimming). Out-of-range FPs return 0 in O(1) without mutating *cursor;
-// out-of-order FPs recover via O(log M) binary search.
+// (from base/largest FP toward n/smallest FP) using exponential galloping
+// search: strictly O(N + M) for dense and sparse descending FP sequences (used
+// by rtSplicePanicStack prefix trimming), O(1) for out-of-range FPs, and
+// O(log M) binary-search recovery on out-of-order FP reversals.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -270,30 +287,49 @@ func ehWrapCursorKindDesc(mp *mState, cursor *uint32, fp uintptr) uint32 {
 			return kind
 		}
 	}
-	steps := 0
-	for idx < n {
-		w := *ehWrapEntryAt(mp, idx)
-		efp := w &^ ehWrapKindMask
-		if efp > fp {
-			idx++
-			steps++
-			if steps >= 8 && idx < n {
-				kind, pos := ehWrapBinarySearch(mp, idx, n, fp)
-				if kind != 0 {
-					*cursor = pos + 1
-				} else {
-					*cursor = pos
-				}
-				return kind
-			}
-			continue
-		}
-		if efp == fp {
-			*cursor = idx + 1
-			return uint32(w & ehWrapKindMask)
-		}
+	if idx == n {
+		*cursor = n
+		return 0
+	}
+	// Fast O(1) check on the immediately adjacent mark (common consecutive trim).
+	w0 := *ehWrapEntryAt(mp, idx)
+	efp0 := w0 &^ ehWrapKindMask
+	if efp0 == fp {
+		*cursor = idx + 1
+		return uint32(w0 & ehWrapKindMask)
+	}
+	if efp0 < fp {
 		*cursor = idx
 		return 0
+	}
+	// Exponential galloping upward from lo=idx (entry[lo] > fp) toward n-1.
+	lo := idx
+	step := uint32(1)
+	for lo+1 < n {
+		var next uint32
+		if n-1-lo > step {
+			next = lo + step
+		} else {
+			next = n - 1
+		}
+		w := *ehWrapEntryAt(mp, next)
+		efp := w &^ ehWrapKindMask
+		if efp == fp {
+			*cursor = next + 1
+			return uint32(w & ehWrapKindMask)
+		}
+		if efp > fp {
+			lo = next
+			step <<= 1
+			continue
+		}
+		kind, pos := ehWrapBinarySearch(mp, lo+1, next, fp)
+		if kind != 0 {
+			*cursor = pos + 1
+		} else {
+			*cursor = pos
+		}
+		return kind
 	}
 	*cursor = n
 	return 0
