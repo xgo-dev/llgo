@@ -534,10 +534,30 @@ func exprRequiresIdentNeqZero(expr ast.Expr, identName string) bool {
 	return false
 }
 
+// astAssignsIdent reports whether node contains an actual *ast.AssignStmt
+// writing directly to identName (rejecting blank `_ = identName` or reads).
+func astAssignsIdent(node ast.Node, name string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			if isIdent(lhs, name) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // pwaitEndWorkerHandoffOrdered verifies rtPWaitEndWorkerHandoff acquires
-// rtPWaitLock, refreshes rtPWaitGrantSince under positive `rtPWaitGrantM != 0`
-// strictly BEFORE publishing rtPWorkHandWaiters = rtPWorkHandCount, and
-// unlocks afterwards.
+// rtPWaitLock, actually assigns BOTH rtPWaitGrantIdleMask and rtPWaitGrantSince
+// under positive `rtPWaitGrantM != 0` strictly BEFORE publishing
+// rtPWorkHandWaiters = rtPWorkHandCount, and unlocks afterwards.
 func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 	idxLock, idxRefresh, idxPublish, idxUnlock := -1, -1, -1, -1
 	for i, st := range fn.Body.List {
@@ -548,13 +568,9 @@ func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 			idxUnlock = i
 		}
 		if ifs, ok := st.(*ast.IfStmt); ok && exprRequiresIdentNeqZero(ifs.Cond, "rtPWaitGrantM") {
-			ast.Inspect(ifs.Body, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitGrantSince" && idxRefresh < 0 {
-					idxRefresh = i
-					return false
-				}
-				return true
-			})
+			if astAssignsIdent(ifs.Body, "rtPWaitGrantSince") && astAssignsIdent(ifs.Body, "rtPWaitGrantIdleMask") && idxRefresh < 0 {
+				idxRefresh = i
+			}
 		}
 		ast.Inspect(st, func(n ast.Node) bool {
 			if ce, ok := n.(*ast.CallExpr); ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 {
@@ -569,7 +585,8 @@ func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 }
 
 // funcWritesWorkHandAckNonZero reports whether fn writes any non-zero value
-// (or non-0 atomic store/xchg/cas/add) to a .workHandAck field.
+// (including rtAtomicCas* Args[2] replacement value, rtAtomicStore/Xchg/Xadd
+// Args[1], or plain assignment) to a .workHandAck field.
 func funcWritesWorkHandAckNonZero(fn *ast.FuncDecl) bool {
 	writes := false
 	isAddrWorkHandAck := func(e ast.Expr) bool {
@@ -589,7 +606,11 @@ func funcWritesWorkHandAckNonZero(fn *ast.FuncDecl) bool {
 			}
 			if len(id.Name) > 8 && id.Name[:8] == "rtAtomic" &&
 				id.Name != "rtAtomicLoad32" && id.Name != "rtAtomicLoadRelaxed32" && id.Name != "rtAtomicLoadSeq32" {
-				if !isIntLit(x.Args[1], "0") {
+				valIdx := 1
+				if len(id.Name) >= 11 && id.Name[:11] == "rtAtomicCas" && len(x.Args) >= 3 {
+					valIdx = 2
+				}
+				if !isIntLit(x.Args[valIdx], "0") {
 					writes = true
 					return false
 				}

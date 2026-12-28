@@ -357,25 +357,12 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	rtRegisterM(mp)
 	rtExitIdleM(mp)
 	mp.tls = &gTLS
+	if pp := rtAcquireIdlePForWorker(nil); pp != nil {
+		rtAttachP(mp, pp)
+	}
 	rtAtomicXadd32(&rtSpawningMs, -1)
 	_ = rtWorkerLoop(mp, nil)
 	return nil
-}
-
-//go:nosplit
-func rtStopSpinning(mp *mState, foundWork bool) {
-	if !mp.spinning {
-		return
-	}
-	mp.spinning = false
-	if rtAtomicXadd32(&rtSpinningMs, -1) == 0 && foundWork {
-		if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
-			!pRunqEmpty((*pState)(mp.p)) ||
-			rtAnyPNonEmpty() ||
-			rtExtPollWaiterCount() > 0 {
-			rtWakeP()
-		}
-	}
 }
 
 //go:nosplit
@@ -412,11 +399,10 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 	}
 
-	rechecked := false
-	wokenFromPark := false
-	cachesFlushed := false
+	rechecked, wokenFromPark, cachesFlushed, workerWaking := false, false, false, false
 	for {
 		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
+			rtWorkerWakingClear(&workerWaking)
 			rtLeaveWorkerLoop(mp, dispTracked, prevInWorker)
 			return true
 		}
@@ -443,11 +429,15 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			curP = rtAcquireIdlePForWorker((*pState)(mp.oldP))
 			if curP != nil {
 				rtAttachP(mp, curP)
+				rtWorkerWakingClear(&workerWaking)
 			}
 			if done != nil && rtAtomicLoadSeq32(done) != 0 {
+				rtWorkerWakingClear(&workerWaking)
 				rtLeaveWorkerLoop(mp, dispTracked, prevInWorker)
 				return true
 			}
+		} else if curP != nil {
+			rtWorkerWakingClear(&workerWaking)
 		}
 
 		if curP != nil {
@@ -560,10 +550,14 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 
 		if curP != nil {
 			wokenFromPark = false
+			if !mp.isMain {
+				rtWorkerWakingMark(&workerWaking)
+			}
 			rtReleasePIdle(mp)
 			curP = nil
 			rtAtomicFence()
 			if done != nil && rtAtomicLoadSeq32(done) != 0 {
+				rtWorkerWakingClear(&workerWaking)
 				rtLeaveWorkerLoop(mp, dispTracked, prevInWorker)
 				return true
 			}
@@ -574,6 +568,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 					rechecked = true
 					rtAttachP(mp, gotP)
+					rtWorkerWakingClear(&workerWaking)
 					continue
 				}
 			}
@@ -594,6 +589,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 		hasPollers := rtPollWaiterCount() > 0
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, ownerID) {
+			rtWorkerWakingClear(&workerWaking)
 			rtPreemptLeaveDispatch(mp, dispTracked)
 			firstG, clearFlushed := rtWorkerNetpollBlock(mp, done)
 			if clearFlushed {
@@ -642,6 +638,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			}
 		} else {
 			rtWorkerParkEnter()
+			rtWorkerWakingClear(&workerWaking)
 			seq = rtAtomicLoad32(&rtWorkerWakeSeq)
 		}
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
@@ -712,6 +709,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		if mp.isMain {
 			rtAtomicStoreSeq32(&rtMainParked, 0)
 		} else {
+			rtWorkerWakingMark(&workerWaking)
 			rtWorkerParkExit()
 		}
 		rtExitIdleM(mp)
@@ -726,6 +724,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 			if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
+				rtWorkerWakingClear(&workerWaking)
 				rtTimersPoll(osNanotime())
 			} else if rtExtTimerWaiterCount() > 0 {
 				if rtTimersPoll(osNanotime()) > 0 {

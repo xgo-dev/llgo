@@ -116,8 +116,13 @@ func rtSpawnWorkerM() bool {
 
 //go:nosplit
 func rtSpawnWorkerMIfAllowed(idle int32) {
+	_ = rtSpawnWorkerMIfAllowedReport(idle)
+}
+
+//go:nosplit
+func rtSpawnWorkerMIfAllowedReport(idle int32) bool {
 	if idle <= 0 {
-		return
+		return false
 	}
 	np := rtNumProcs()
 	detached := int32(rtAtomicLoadRelaxed32(&rtDetachedMs))
@@ -127,14 +132,14 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 	// (GOMAXPROCS-1) + detached + locked + needWorker.
 	maxWorkers := (np - 1) + detached + locked + needWorker
 	if maxWorkers <= 0 {
-		return
+		return false
 	}
 	if maxWorkers > rtMaxM-1 {
 		maxWorkers = rtMaxM - 1
 	}
 	activeWorkers := int32(rtAtomicLoadRelaxed32(&rtActiveWorkers))
 	if activeWorkers >= maxWorkers {
-		return
+		return false
 	}
 	if detached == 0 && locked == 0 && needWorker == 0 && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 {
 		globLen := int32(rtAtomicLoadRelaxed32(&rtSched.globLen))
@@ -148,15 +153,18 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 				maxWorkers = int32(numG - 1)
 			}
 			if maxWorkers <= 0 || activeWorkers >= maxWorkers {
-				return
+				return false
 			}
 		}
 	}
 	for {
 		sp := int32(rtAtomicLoad32(&rtSpawningMs))
 		curIdle := rtIdlePCount()
-		if curIdle <= 0 || sp >= curIdle {
-			return
+		if curIdle <= 0 {
+			return true
+		}
+		if sp >= curIdle {
+			return sp > 0
 		}
 		if rtAtomicCas32(&rtSpawningMs, uint32(sp), uint32(sp+1)) {
 			break
@@ -166,14 +174,15 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 		cur := int32(rtAtomicLoad32(&rtActiveWorkers))
 		if cur >= maxWorkers {
 			rtAtomicXadd32(&rtSpawningMs, -1)
-			return
+			return false
 		}
 		if rtAtomicCas32(&rtActiveWorkers, uint32(cur), uint32(cur+1)) {
 			if !rtSpawnWorkerM() {
 				rtAtomicXadd32(&rtActiveWorkers, -1)
 				rtAtomicXadd32(&rtSpawningMs, -1)
+				return false
 			}
-			return
+			return true
 		}
 	}
 }

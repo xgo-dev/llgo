@@ -67,6 +67,15 @@ var rtPWaitActive uint32
 //go:linkname rtPWaitGrantSince runtime.rtPWaitGrantSince
 var rtPWaitGrantSince int64
 
+//go:linkname rtPWaitGrantIdleMask runtime.rtPWaitGrantIdleMask
+var rtPWaitGrantIdleMask uint64
+
+//go:linkname rtRunningPMask runtime.rtRunningPMask
+var rtRunningPMask uint64
+
+//go:linkname rtAtomicAnd64 runtime.rtAtomicAnd64
+func rtAtomicAnd64(addr *uint64, mask uint64)
+
 //go:linkname rtPIdleSeq runtime.rtPIdleSeq
 var rtPIdleSeq uint32
 
@@ -273,6 +282,12 @@ func main() {
 			}
 			releaseRealP(ppBusy2)
 			runtime.GOMAXPROCS(2)
+			// Shrinking back to 2 retired the grown P that was in rtPWaitGrantIdleMask;
+			// B's claim resets rtPWaitGrantIdleMask to the surviving idle P and returns nil.
+			if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
+				releaseRealP(pp)
+				panic("B promoted immediately after GOMAXPROCS shrink retired idle P")
+			}
 		}
 		// Explicitly age rtPWaitGrantSince past 500us while idle P exists -> B promotes!
 		rtPWaitGrantSince = osNanotime() - 1_000_000
@@ -339,6 +354,191 @@ func main() {
 	}
 	if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
 		panic("expected rtPWaitActive==0 after full drain")
+	}
+
+	// 4. Release fast-path vs grant creation + 2ms busy-hold replay (20 rounds):
+	// Fast releaser R holds a P while another P is idle at grant creation for A
+	// (grantIdleMask={otherP}). Worker steals otherP (0 idle Ps) for 2ms, then
+	// fast releaser R clears its bit in rtRunningPMask BEFORE rtPWaitRefreshGrant.
+	// Head B MUST see curIdle & rtPWaitGrantIdleMask == 0 and NEVER revoke A!
+	runtime.GOMAXPROCS(3)
+	for round := 0; round < 20; round++ {
+		ppHoldR := rtAcquireIdleP(nil) // R holds 1 P (read rtPWaitActive==0 before grant)
+		if ppHoldR == nil {
+			panic("expected R to hold a P in fast-release replay")
+		}
+		pidR := *(*int32)(ppHoldR) // pState.id is first field (int32)
+		if _, ok := rtPWaitPush(pA); !ok {
+			panic("push A4 failed")
+		}
+		if _, ok := rtPWaitPush(pB); !ok {
+			panic("push B4 failed")
+		}
+		rtWakeOnePWaiter() // grants A with grantIdleMask={3rd P} (NOT pidR!)
+		if (rtPWaitGrantIdleMask & (uint64(1) << uint32(pidR))) != 0 {
+			releaseRealP(ppHoldR)
+			panic("grantIdleMask unexpectedly included busy R's P")
+		}
+		ppOpp := rtAcquireIdleP(nil) // opportunistic worker takes 3rd P -> 0 idle Ps
+		if ppOpp == nil {
+			releaseRealP(ppHoldR)
+			panic("expected opportunistic worker to take 3rd P")
+		}
+		if round == 0 {
+			// Real 2ms busy-hold on round 0 matching Codex replay.
+			until := osNanotime() + 2_000_000
+			for osNanotime() < until {
+			}
+		} else {
+			rtPWaitGrantSince = osNanotime() - 2_000_000
+		}
+		// Simulate fast-path R clearing its running bit BEFORE rtPWaitRefreshGrant runs!
+		rtAtomicAnd64(&rtRunningPMask, ^(uint64(1) << uint32(pidR)))
+		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
+			releaseRealP(pp)
+			releaseRealP(ppOpp)
+			panic("B revoked responsive A on fast-path release before rtPWaitRefreshGrant")
+		}
+		ppA := rtPWaitTryClaimP(pA, nil)
+		if ppA == nil {
+			releaseRealP(ppOpp)
+			panic("responsive A denied fast-released P")
+		}
+		releaseRealP(ppA)
+		releaseRealP(ppOpp)
+		rtPWaitFinish(pB, false)
+	}
+
+	// 5. GOMAXPROCS 2->3 grow while worker steals last idle P + 2ms busy-hold
+	// replay (20 rounds): unconditional rtPWaitLock in rtPublishMaxProcsGrow
+	// narrows rtPWaitGrantIdleMask &= 0 and refreshes to the newly grown P!
+	runtime.GOMAXPROCS(2)
+	for round := 0; round < 20; round++ {
+		if _, ok := rtPWaitPush(pA); !ok {
+			panic("push A5 failed")
+		}
+		if _, ok := rtPWaitPush(pB); !ok {
+			panic("push B5 failed")
+		}
+		rtWakeOnePWaiter() // grants A while 2nd P is idle
+		ppOpp := rtAcquireIdleP(nil)
+		if ppOpp == nil {
+			panic("expected worker to steal last idle P before grow")
+		}
+		staleTS := osNanotime() - 2_000_000
+		if round == 0 {
+			until := osNanotime() + 2_000_000
+			for osNanotime() < until {
+			}
+			staleTS = rtPWaitGrantSince
+		} else {
+			rtPWaitGrantSince = staleTS
+		}
+		runtime.GOMAXPROCS(3)
+		if rtPWaitGrantSince <= staleTS {
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("GOMAXPROCS grow failed to refresh grant clock after worker took last idle P")
+		}
+		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
+			releaseRealP(pp)
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("B revoked responsive A immediately after GOMAXPROCS grow")
+		}
+		ppA := rtPWaitTryClaimP(pA, nil)
+		if ppA == nil {
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("responsive A denied newly grown P")
+		}
+		releaseRealP(ppA)
+		releaseRealP(ppOpp)
+		rtPWaitFinish(pB, false)
+		runtime.GOMAXPROCS(2)
+	}
+
+	// 6. Stalled A + Fixed idle P (real >= 600us wall-clock wait):
+	// B MUST promote and claim the idle P on its VERY FIRST attempt!
+	runtime.GOMAXPROCS(2)
+	for round := 0; round < 5; round++ {
+		if _, ok := rtPWaitPush(pA); !ok {
+			panic("push A6 failed")
+		}
+		if _, ok := rtPWaitPush(pB); !ok {
+			panic("push B6 failed")
+		}
+		rtWakeOnePWaiter()
+		until := osNanotime() + 650_000
+		for osNanotime() < until {
+		}
+		ppB := rtPWaitTryClaimP(pB, nil)
+		if ppB == nil {
+			rtPWaitFinish(pA, false)
+			rtPWaitFinish(pB, false)
+			panic("B failed to take over stalled A on fixed idle P on first attempt after 650us")
+		}
+		releaseRealP(ppB)
+		rtPWaitFinish(pA, false)
+	}
+
+	// 7. Stalled A + Rotating idle P (1 -> 2 -> 1 identity rotation at BOTH
+	// 250us cadence and 1ms cadence): at least 1 P is ALWAYS idle across every
+	// rotation (never dropping to 0 idle Ps!), rotating directly between ppHold
+	// and ppIdle via rtAcquireIdleP(ppIdle). Unioning the newly released P into
+	// rtPWaitGrantIdleMask on 1 -> 2 releases MUST preserve the 500us clock so B
+	// succeeds on its VERY FIRST attempt once >= 500us has elapsed!
+	runtime.GOMAXPROCS(3)
+	for _, cadenceNs := range []int64{250_000, 1_000_000} {
+		rotations := 4
+		if cadenceNs >= 1_000_000 {
+			rotations = 2
+		}
+		for round := 0; round < 5; round++ {
+			ppHold := rtAcquireIdleP(nil)
+			ppIdle := rtAcquireIdleP(nil)
+			if ppHold == nil || ppIdle == nil {
+				releaseRealP(ppHold)
+				releaseRealP(ppIdle)
+				panic("expected 2 non-main Ps in rotating-idle test")
+			}
+			// Release ppIdle BEFORE creating grant so exactly 1 P (ppIdle) is idle!
+			releaseRealP(ppIdle)
+			if _, ok := rtPWaitPush(pA); !ok {
+				releaseRealP(ppHold)
+				panic("push A7 failed")
+			}
+			if _, ok := rtPWaitPush(pB); !ok {
+				releaseRealP(ppHold)
+				panic("push B7 failed")
+			}
+			rtWakeOnePWaiter() // grants A while ppIdle is the sole idle P (1 idle P)
+			for step := 0; step < rotations; step++ {
+				until := osNanotime() + cadenceNs
+				for osNanotime() < until {
+				}
+				// Release ppHold (1 -> 2 idle!) so continuity unions ppHold into grantIdleMask.
+				releaseRealP(ppHold)
+				// Acquire ppIdle directly (2 -> 1 idle, NEVER drops to 0 idle Ps!).
+				got := rtAcquireIdleP(ppIdle)
+				if got != ppIdle {
+					releaseRealP(got)
+					panic("expected rtAcquireIdleP(ppIdle) to directly claim ppIdle in 1->2->1 rotation")
+				}
+				// Now ppIdle is held and ppHold is the sole idle P -> identity rotated!
+				ppHold, ppIdle = ppIdle, ppHold
+			}
+			ppB := rtPWaitTryClaimP(pB, nil)
+			if ppB == nil {
+				releaseRealP(ppHold)
+				rtPWaitFinish(pA, false)
+				rtPWaitFinish(pB, false)
+				panic("B starved across 1->2->1 rotating idle P identities while A stalled")
+			}
+			releaseRealP(ppB)
+			releaseRealP(ppHold)
+			rtPWaitFinish(pA, false)
+		}
 	}
 
 	println("FIFO_NON_BARGING_ABC_OK")

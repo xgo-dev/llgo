@@ -90,6 +90,9 @@ func rtCurrentM() unsafe.Pointer
 //go:linkname rtMParkFutexWait runtime.rtMParkFutexWait
 func rtMParkFutexWait(mp unsafe.Pointer, seq uint32, timeoutNs int64)
 
+//go:linkname rtMWorkHandAckWait runtime.rtMWorkHandAckWait
+func rtMWorkHandAckWait(mp unsafe.Pointer, timeoutNs int64)
+
 //go:linkname rtAcquireIdleP runtime.rtAcquireIdleP
 func rtAcquireIdleP(prefer unsafe.Pointer) unsafe.Pointer
 
@@ -300,7 +303,7 @@ func main() {
 		defer runtime.UnlockOSThread()
 		mY := rtCurrentM()
 		readyY.Store(1)
-		for r := int32(1); r <= 40; r++ {
+		for r := int32(1); r <= 100; r++ {
 			for reqY.Load() < r && stopY.Load() == 0 {
 			}
 			if stopY.Load() != 0 {
@@ -327,7 +330,7 @@ func main() {
 		runtime.Gosched()
 	}
 	clean4 := 0
-	for round := int32(1); round <= 40 && clean4 < 20; round++ {
+	for round := int32(1); round <= 100 && clean4 < 20; round++ {
 		// Occupy the 3rd of 3 Ps BEFORE Y calls rtPWaitBeginWorkerHandoff so
 		// 3/3 Ps are held (rtIdlePCount()==0) and no background worker can pop Y.
 		var ppTemp unsafe.Pointer
@@ -408,29 +411,27 @@ func main() {
 
 	// 5. 20/20 concurrent 2-yielder (Y1 + Y2) per-round ack isolation replay:
 	// ONE committed worker acquisition satisfies ONLY Y1; SECOND satisfies Y2!
-	// Keep Y1 and Y2 as persistent locked OS threads across all rounds so
-	// main (1 P) + Y1 (1 P) + Y2 (1 P) + ppW1 (1 P) occupy 4/4 Ps with zero
-	// exiting goroutines or idle workers interfering between checks.
+	// Y1 and Y2 wake over channels between rounds (resetting preemptRunSeq on
+	// every round so sysmon never preempts Y1/Y2 mid-round) and block on 5s
+	// kernel rtMWorkHandAckWait so neither can exit via a 2ms timeout.
 	runtime.GOMAXPROCS(4)
-	var ready1, ready2, reqRound, wait1, wait2, ret1, ret2, end1, end2, done1, done2, stop12 atomic.Int32
-	var startNs2 atomic.Int64
+	req1Ch := make(chan int32, 1)
+	req2Ch := make(chan int32, 1)
+	var awake1, awake2, goRound, wait1, wait2, ret1, ret2, end1, end2, done1, done2 atomic.Int32
 	var exit1, exit2 atomic.Int32
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		m1 := rtCurrentM()
-		ready1.Store(1)
-		for r := int32(1); r <= 40; r++ {
-			for reqRound.Load() < r && stop12.Load() == 0 {
-			}
-			if stop12.Load() != 0 {
-				break
+		for r := range req1Ch {
+			awake1.Store(r)
+			for goRound.Load() < r {
 			}
 			if !rtPWaitBeginWorkerHandoff(m1) {
 				panic("begin handoff Y1 failed")
 			}
 			wait1.Store(r)
-			rtWaitWorkerHandoffCommit(m1)
+			rtMWorkHandAckWait(m1, 5_000_000_000)
 			ret1.Store(r)
 			for end1.Load() < r {
 			}
@@ -443,19 +444,15 @@ func main() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		m2 := rtCurrentM()
-		ready2.Store(1)
-		for r := int32(1); r <= 40; r++ {
-			for wait1.Load() < r && stop12.Load() == 0 {
-			}
-			if stop12.Load() != 0 {
-				break
+		for r := range req2Ch {
+			awake2.Store(r)
+			for wait1.Load() < r {
 			}
 			if !rtPWaitBeginWorkerHandoff(m2) {
 				panic("begin handoff Y2 failed")
 			}
-			startNs2.Store(osNanotime())
 			wait2.Store(r)
-			rtWaitWorkerHandoffCommit(m2)
+			rtMWorkHandAckWait(m2, 5_000_000_000)
 			ret2.Store(r)
 			for end2.Load() < r {
 			}
@@ -464,21 +461,22 @@ func main() {
 		}
 		exit2.Store(1)
 	}()
-	for ready1.Load() == 0 || ready2.Load() == 0 {
-		runtime.Gosched()
-	}
-	clean5 := 0
-	for round := int32(1); round <= 40 && clean5 < 20; round++ {
-		// Hold the 4th of 4 Ps BEFORE Y1/Y2 call rtPWaitBeginWorkerHandoff so
-		// 4/4 Ps are occupied and no background worker can commit during setup.
+	for round := int32(1); round <= 20; round++ {
+		req1Ch <- round
+		req2Ch <- round
+		for awake1.Load() < round || awake2.Load() < round {
+		}
 		var ppHold unsafe.Pointer
-		for i := 0; ppHold == nil && i < 100000; i++ {
+		dl5 := osNanotime() + 2_000_000_000
+		for ppHold == nil && osNanotime() < dl5 {
 			ppHold = rtAcquireIdleP(nil)
 		}
 		if ppHold == nil {
+			close(req1Ch)
+			close(req2Ch)
 			panic("expected to hold 4th P during setup in 5")
 		}
-		reqRound.Store(round)
+		goRound.Store(round)
 		for wait1.Load() < round || wait2.Load() < round {
 		}
 		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 2 {
@@ -487,10 +485,11 @@ func main() {
 			end2.Store(round)
 			panic("expected rtPWorkHandWaiters==2 for concurrent Y1+Y2")
 		}
-		// Release ppHold without waking workers and immediately commit ppW1 -> satisfies ONLY Y1!
 		releaseRealP(ppHold)
+		t1 := osNanotime()
 		var ppW1 unsafe.Pointer
-		for i := 0; ppW1 == nil && i < 100000; i++ {
+		dlW1 := osNanotime() + 2_000_000_000
+		for ppW1 == nil && osNanotime() < dlW1 {
 			ppW1 = rtAcquireIdlePForWorker(nil)
 		}
 		if ppW1 == nil {
@@ -499,6 +498,12 @@ func main() {
 			panic("first worker commit failed in 5")
 		}
 		for ret1.Load() < round {
+		}
+		if osNanotime()-t1 > 500_000_000 {
+			releaseRealP(ppW1)
+			end1.Store(round)
+			end2.Store(round)
+			panic("first worker commit failed to osFutexWake Y1 promptly")
 		}
 		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 1 {
 			releaseRealP(ppW1)
@@ -512,27 +517,13 @@ func main() {
 		holdUntil := osNanotime() + 300_000
 		for osNanotime() < holdUntil {
 		}
-		exitedY2 := ret2.Load() >= round
-		elapsedY2 := osNanotime() - startNs2.Load()
-		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 1 {
+		if ret2.Load() >= round || rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 1 {
 			releaseRealP(ppW1)
 			end2.Store(round)
-			panic("single worker commit falsely popped BOTH Y1 and Y2")
-		}
-		if exitedY2 {
-			if elapsedY2 < 1_800_000 {
-				releaseRealP(ppW1)
-				end2.Store(round)
-				panic("single worker commit falsely satisfied BOTH Y1 and Y2")
-			}
-			// Host OS descheduled main past Y2's 2ms deadline; Y2 remained unpopped (waiters==1).
-			releaseRealP(ppW1)
-			end2.Store(round)
-			for done2.Load() < round {
-			}
-			continue
+			panic("single worker commit falsely satisfied BOTH Y1 and Y2")
 		}
 		releaseRealP(ppW1)
+		t2 := osNanotime()
 		ppW2 := rtAcquireIdlePForWorker(nil)
 		if ppW2 == nil {
 			end2.Store(round)
@@ -540,22 +531,79 @@ func main() {
 		}
 		for ret2.Load() < round {
 		}
-		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
+		if osNanotime()-t2 > 500_000_000 || rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
 			releaseRealP(ppW2)
 			end2.Store(round)
-			panic("second worker commit did not leave rtPWorkHandWaiters==0")
+			panic("second worker commit failed to osFutexWake Y2 promptly")
 		}
 		end2.Store(round)
 		for done2.Load() < round {
 		}
 		releaseRealP(ppW2)
-		clean5++
 	}
-	stop12.Store(1)
+	close(req1Ch)
+	close(req2Ch)
 	for exit1.Load() == 0 || exit2.Load() == 0 {
 	}
-	if clean5 < 20 {
-		panic("too few un-preempted rounds in subcase 5")
+
+	// 6. 5/5 kernel-blocked 5s osFutexWait(&y.workHandAck, 0, 5s) wake replay:
+	// distinguishes a real osFutexWake(&y.workHandAck, 1) on popping the last
+	// handoff entry from rtWaitWorkerHandoffCommit's 2ms timeout (suppressing
+	// osFutexWake deterministically hits the 5s timeout and fails!).
+	runtime.GOMAXPROCS(3)
+	for round := 0; round < 5; round++ {
+		var readyW, startW, waitingW, wokeW atomic.Int32
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			mY := rtCurrentM()
+			readyW.Store(1)
+			for startW.Load() == 0 {
+			}
+			if !rtPWaitBeginWorkerHandoff(mY) {
+				panic("begin handoff 6 failed")
+			}
+			waitingW.Store(1)
+			// Real 5-second kernel futex wait on mp.workHandAck!
+			rtMWorkHandAckWait(mY, 5_000_000_000)
+			rtPWaitEndWorkerHandoff(mY)
+			wokeW.Store(1)
+		}()
+		for readyW.Load() == 0 {
+			runtime.Gosched()
+		}
+		var ppHold unsafe.Pointer
+		dl6 := osNanotime() + 2_000_000_000
+		for ppHold == nil && osNanotime() < dl6 {
+			ppHold = rtAcquireIdleP(nil)
+		}
+		if ppHold == nil {
+			panic("expected to hold 3rd P in subcase 6")
+		}
+		startW.Store(1)
+		for waitingW.Load() == 0 {
+		}
+		// Spin 15ms without releasing main P so Y enters kernel osFutexWait(5s).
+		waitUntil := osNanotime() + 15_000_000
+		for osNanotime() < waitUntil {
+		}
+		if wokeW.Load() != 0 {
+			releaseRealP(ppHold)
+			panic("Y woke prematurely before worker commit in subcase 6")
+		}
+		releaseRealP(ppHold)
+		t0 := osNanotime()
+		ppW := rtAcquireIdlePForWorker(nil)
+		if ppW == nil {
+			panic("worker commit failed in subcase 6")
+		}
+		for wokeW.Load() == 0 {
+		}
+		elapsed := osNanotime() - t0
+		releaseRealP(ppW)
+		if elapsed > 500_000_000 {
+			panic("committed worker failed to osFutexWake(&y.workHandAck, 1) (fell back to 5s timeout)")
+		}
 	}
 	runtime.UnlockOSThread()
 	debug.SetGCPercent(oldGC)

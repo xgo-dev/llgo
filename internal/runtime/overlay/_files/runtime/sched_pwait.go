@@ -6,35 +6,44 @@ import "unsafe"
 
 // Fair non-barging FIFO P-waiter queue with indivisible packed admission state
 // (rtPWaitActive = grantedBit | (count + overflow)), explicit wake-to-claim
-// grant ownership, idle-P-bounded elapsed-time stalled-grant promotion,
-// indivisible 0 -> 1 idle-P / GOMAXPROCS-grow grant refresh, atomic
-// rtPWaitTryClaimP, and in-lock overflow registration.
+// grant ownership, per-P continuous-idle mask (rtPWaitGrantIdleMask) + elapsed
+// stall clock (rtPWaitGrantSince), unconditional-lock GOMAXPROCS grow refresh,
+// atomic rtPWaitTryClaimP, and in-lock overflow registration.
 
 const (
 	rtPWaitRingSize   = rtMaxP * 2
 	rtPWorkHandCap    = rtMaxP * 2
 	rtPWaitGrantedBit = uint32(1) << 31
 	rtPWaitCountMask  = rtPWaitGrantedBit - 1
-	rtPWaitStallNS    = int64(500_000) // 500us real elapsed idle-P time before head promotes stalled grant
+	rtPWaitStallNS    = int64(500_000) // 500us real continuous idle-P time before head promotes stalled grant
 )
 
 var (
-	rtPWaitLock        rtMutex
-	rtPWaitRing        [rtPWaitRingSize]uintptr // *mState stored as uintptr (no GC write barriers)
-	rtPWaitHead        uint32
-	rtPWaitTail        uint32
-	rtPWaitCount       uint32  // ring length (strictly under rtPWaitLock)
-	rtPWaitGrantM      uintptr // *mState popped & granted P ownership (strictly under rtPWaitLock)
-	rtPWaitGrantSince  int64   // osNanotime() when idle P became available for grant (0=paused, under rtPWaitLock)
-	rtPWaitOverflow    uint32  // overflow waiters sleeping on rtPIdleSeq (strictly under rtPWaitLock)
-	rtPWaitActive      uint32  // atomic packed (grantedBit | (rtPWaitCount + rtPWaitOverflow))
-	rtPReleaseTurn     uint32
-	rtPWorkHandWaiters uint32                  // atomic count mirroring rtPWorkHandCount under rtPWaitLock
-	rtPWorkHandRing    [rtPWorkHandCap]uintptr // active worker-handoff *mState queue (under rtPWaitLock)
-	rtPWorkHandHead    uint32
-	rtPWorkHandTail    uint32
-	rtPWorkHandCount   uint32
+	rtPWaitLock          rtMutex
+	rtPWaitRing          [rtPWaitRingSize]uintptr // *mState stored as uintptr (no GC write barriers)
+	rtPWaitHead          uint32
+	rtPWaitTail          uint32
+	rtPWaitCount         uint32  // ring length (strictly under rtPWaitLock)
+	rtPWaitGrantM        uintptr // *mState popped & granted P ownership (strictly under rtPWaitLock)
+	rtPWaitGrantSince    int64   // osNanotime() when idle Ps in rtPWaitGrantIdleMask became available (0=paused)
+	rtPWaitGrantIdleMask uint64  // bitmask of Ps continuously idle since rtPWaitGrantSince (under rtPWaitLock)
+	rtPWaitOverflow      uint32  // overflow waiters sleeping on rtPIdleSeq (strictly under rtPWaitLock)
+	rtPWaitActive        uint32  // atomic packed (grantedBit | (rtPWaitCount + rtPWaitOverflow))
+	rtPReleaseTurn       uint32
+	rtPWorkHandWaiters   uint32                  // atomic count mirroring rtPWorkHandCount under rtPWaitLock
+	rtPWorkHandRing      [rtPWorkHandCap]uintptr // active worker-handoff *mState queue (under rtPWaitLock)
+	rtPWorkHandHead      uint32
+	rtPWorkHandTail      uint32
+	rtPWorkHandCount     uint32
 )
+
+// rtIdlePMaskSnapshot returns the bitmask of valid Ps currently not running.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtIdlePMaskSnapshot() uint64 {
+	return rtValidPMask(rtNumProcs()) &^ rtAtomicLoad64(&rtRunningPMask)
+}
 
 // rtPWaitPublishActiveLocked indivisibly publishes grant ownership and total
 // queued/overflow waiter count into a single atomic word under rtPWaitLock.
@@ -47,14 +56,6 @@ func rtPWaitPublishActiveLocked() {
 		v |= rtPWaitGrantedBit
 	}
 	rtAtomicStoreSeq32(&rtPWaitActive, v)
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtWorkerHasPendingWake() bool {
-	return rtAtomicLoadRelaxed32(&rtSpawningMs) > 0 ||
-		rtAtomicLoadRelaxed32(&rtSpinningMs) > 0 ||
-		(rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0
 }
 
 // rtPWaitPush enqueues mp at the tail of the FIFO ring (checking membership
@@ -112,16 +113,18 @@ func rtPWaitLeaveOverflow() {
 	rtPWaitLock.unlock()
 }
 
-// rtPWaitRefreshGrant resets rtPWaitGrantSince when an idle P transitions
-// 0 -> 1 so time spent with zero available idle Ps never counts toward the
-// 500us stall expiration of a responsive grantee.
+// rtPWaitRefreshGrant resets rtPWaitGrantIdleMask and rtPWaitGrantSince when
+// idle P availability restarts so time spent with zero available idle Ps never
+// counts toward the 500us stall expiration of a responsive grantee.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtPWaitRefreshGrant() {
 	rtPWaitLock.lock()
 	if rtPWaitGrantM != 0 {
-		if rtHasIdleP() {
+		postIdle := rtIdlePMaskSnapshot()
+		rtPWaitGrantIdleMask = postIdle
+		if postIdle != 0 {
 			rtPWaitGrantSince = osNanotime()
 		} else {
 			rtPWaitGrantSince = 0
@@ -130,10 +133,11 @@ func rtPWaitRefreshGrant() {
 	rtPWaitLock.unlock()
 }
 
-// rtReleaseRunningBitWithGrantRefresh clears bit in rtRunningPMask. When a
-// FIFO grant is active (rtPWaitGrantedBit != 0), it holds rtPWaitLock across
-// clearing bit and refreshing rtPWaitGrantSince on 0 -> 1 idle-P transitions
-// so head B can never observe the newly idle P with a stale pre-busy timestamp.
+// rtReleaseRunningBitWithGrantRefresh clears bit in rtRunningPMask. On the
+// uncontended fast path (rtPWaitGrantedBit == 0) it runs lock-free and
+// rtPWaitGrantIdleMask guarantees no fast-released P can match a grant created
+// before the clear; when a grant is active it narrows rtPWaitGrantIdleMask and
+// refreshes rtPWaitGrantSince indivisibly under rtPWaitLock.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -143,8 +147,20 @@ func rtReleaseRunningBitWithGrantRefresh(bit uint64, pid, np int32) {
 		curNP := rtNumProcs()
 		valid := rtValidPMask(curNP)
 		oldRunning := rtAtomicAnd64Old(&rtRunningPMask, ^bit)
-		if pid < curNP && ((oldRunning&valid) == valid || rtPWaitGrantSince == 0) && rtPWaitGrantM != 0 {
-			rtPWaitGrantSince = osNanotime()
+		if rtPWaitGrantM != 0 {
+			preIdle := valid &^ oldRunning
+			postIdle := valid &^ (oldRunning &^ bit)
+			if rtPWaitGrantSince != 0 && (preIdle&rtPWaitGrantIdleMask) != 0 {
+				// Idle continuity (1 -> 2): keep still-idle tracked Ps AND union
+				// newly released P so rotating P identities never reset the 500us clock.
+				rtPWaitGrantIdleMask = (rtPWaitGrantIdleMask & preIdle) | (postIdle & bit)
+			} else if postIdle != 0 {
+				rtPWaitGrantIdleMask = postIdle
+				rtPWaitGrantSince = osNanotime()
+			} else {
+				rtPWaitGrantIdleMask = 0
+				rtPWaitGrantSince = 0
+			}
 		}
 		rtPWaitLock.unlock()
 		return
@@ -156,29 +172,29 @@ func rtReleaseRunningBitWithGrantRefresh(bit uint64, pid, np int32) {
 	}
 }
 
-// rtPublishMaxProcsGrow widens rtMaxProcsVal. When a FIFO grant is active, it
-// acquires rtPWaitLock BEFORE publishing the wider rtMaxProcsVal so 0 -> 1
-// idle-P publication and rtPWaitGrantSince refresh are indivisible with
-// rtPWaitTryClaimP.
+// rtPublishMaxProcsGrow widens rtMaxProcsVal unconditionally under rtPWaitLock
+// so preserving 1 -> 2 idle continuity or refreshing 0 -> 1 grant clocks is
+// indivisible with rtPWaitTryClaimP.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtPublishMaxProcsGrow(n uint32) {
-	if (rtAtomicLoadSeq32(&rtPWaitActive) & rtPWaitGrantedBit) != 0 {
-		rtPWaitLock.lock()
-		hadIdle := rtHasIdleP()
-		rtAtomicStoreSeq32(&rtMaxProcsVal, n)
-		if (!hadIdle || rtPWaitGrantSince == 0) && rtPWaitGrantM != 0 && rtHasIdleP() {
-			rtPWaitGrantSince = osNanotime()
-		}
-		rtPWaitLock.unlock()
-		return
-	}
-	hadIdle := rtHasIdleP()
+	rtPWaitLock.lock()
+	preIdle := rtIdlePMaskSnapshot()
 	rtAtomicStoreSeq32(&rtMaxProcsVal, n)
-	if !hadIdle && (rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
-		rtPWaitRefreshGrant()
+	if rtPWaitGrantM != 0 {
+		postIdle := rtIdlePMaskSnapshot()
+		if rtPWaitGrantSince != 0 && (preIdle&rtPWaitGrantIdleMask) != 0 {
+			rtPWaitGrantIdleMask = (rtPWaitGrantIdleMask & preIdle) | postIdle
+		} else if postIdle != 0 {
+			rtPWaitGrantIdleMask = postIdle
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantIdleMask = 0
+			rtPWaitGrantSince = 0
+		}
 	}
+	rtPWaitLock.unlock()
 }
 
 // rtMParkFutexWait blocks the calling OS thread on mp.parkFutex.
@@ -217,8 +233,15 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 			rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
 			rtPWaitCount = cnt - 1
 			rtPWaitGrantM = headRaw
-			rtPWaitGrantSince = osNanotime()
+			// Publish rtPWaitGrantedBit (SeqCst) STRICTLY BEFORE snapshotting idle mask.
 			rtPWaitPublishActiveLocked()
+			idle := rtIdlePMaskSnapshot()
+			rtPWaitGrantIdleMask = idle
+			if idle != 0 {
+				rtPWaitGrantSince = osNanotime()
+			} else {
+				rtPWaitGrantSince = 0
+			}
 			admitOv := rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0
 			rtPWaitLock.unlock()
 			target := (*mState)(unsafe.Pointer(headRaw))
@@ -237,13 +260,19 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 			return nil
 		}
 	} else if cnt > 0 && rtPWaitRing[rtPWaitHead] == want {
-		if !rtHasIdleP() {
+		curIdle := rtIdlePMaskSnapshot()
+		if curIdle == 0 {
+			rtPWaitGrantIdleMask = 0
 			rtPWaitGrantSince = 0
-		} else if rtPWaitGrantSince == 0 {
+		} else if rtPWaitGrantSince == 0 || (curIdle&rtPWaitGrantIdleMask) == 0 {
+			rtPWaitGrantIdleMask = curIdle
 			rtPWaitGrantSince = osNanotime()
-		} else if osNanotime()-rtPWaitGrantSince >= rtPWaitStallNS {
-			allowed = true
-			promoted = true
+		} else {
+			rtPWaitGrantIdleMask &= curIdle
+			if osNanotime()-rtPWaitGrantSince >= rtPWaitStallNS {
+				allowed = true
+				promoted = true
+			}
 		}
 	}
 	if !allowed {
@@ -256,14 +285,22 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 		cnt--
 		rtPWaitCount = cnt
 		rtPWaitGrantM = want
-		rtPWaitGrantSince = osNanotime()
+		// Publish rtPWaitGrantedBit (SeqCst) STRICTLY BEFORE snapshotting idle mask.
 		rtPWaitPublishActiveLocked()
+		idle := rtIdlePMaskSnapshot()
+		rtPWaitGrantIdleMask = idle
+		if idle != 0 {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
 	}
 	got := rtAcquireIdleP(prefer)
 	if got == nil {
 		if rtPWaitGrantM == want {
 			// Grantee proved responsiveness while 0 idle Ps existed; pause
-			// stall clock until an idle P becomes available.
+			// stall clock and clear idle mask until capacity returns.
+			rtPWaitGrantIdleMask = 0
 			rtPWaitGrantSince = 0
 		}
 		admitOverflow := promoted && rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0
@@ -295,6 +332,7 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	clearedGrant := false
 	if rtPWaitGrantM == want {
 		rtPWaitGrantM = 0
+		rtPWaitGrantIdleMask = 0
 		rtPWaitGrantSince = 0
 		clearedGrant = true
 	}
@@ -309,7 +347,6 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 			cnt--
 			rtPWaitCount = cnt
 			rtPWaitGrantM = nextRaw
-			rtPWaitGrantSince = osNanotime()
 		} else if rtAtomicLoadSeq32(&rtPWaiters) > 1 {
 			wakeOverflow = true
 		}
@@ -317,8 +354,18 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	if cnt < rtPWaitRingSize && rtPWaitOverflow > 0 {
 		wakeOverflow = true
 	}
-	// Publish worker eligibility (seq_cst) STRICTLY BEFORE reading runq work!
+	// Mandatory top-level SeqCst publish STRICTLY BEFORE snapshotting chained
+	// grant idle mask AND strictly before reading runq work for wakeWorker!
 	rtPWaitPublishActiveLocked()
+	if nextRaw != 0 {
+		idle := rtIdlePMaskSnapshot()
+		rtPWaitGrantIdleMask = idle
+		if idle != 0 {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
+	}
 	wakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&
 		(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())
 	rtPWaitLock.unlock()
@@ -345,7 +392,8 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 
 // rtPWaitFinish removes mp from rtPWaitRing, releases rtPWaitGrantM if held by
 // mp, optionally chain-wakes the next FIFO head, publishes packed rtPWaitActive
-// strictly before checking runnable work, and wakes a worker if eligible.
+// strictly before snapshotting grant idle mask / checking runnable work, and
+// wakes a worker if eligible.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -375,6 +423,7 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 	clearedGrant := false
 	if rtPWaitGrantM == want {
 		rtPWaitGrantM = 0
+		rtPWaitGrantIdleMask = 0
 		rtPWaitGrantSince = 0
 		clearedGrant = true
 	}
@@ -388,7 +437,6 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 			cnt--
 			rtPWaitCount = cnt
 			rtPWaitGrantM = nextRaw
-			rtPWaitGrantSince = osNanotime()
 		} else if rtAtomicLoadSeq32(&rtPWaiters) > 1 {
 			wakeOverflow = true
 		}
@@ -396,8 +444,18 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 	if cnt < rtPWaitRingSize && rtPWaitOverflow > 0 {
 		wakeOverflow = true
 	}
-	// Publish worker eligibility (seq_cst) STRICTLY BEFORE reading runq work!
+	// Mandatory top-level SeqCst publish STRICTLY BEFORE snapshotting chained
+	// grant idle mask AND strictly before reading runq work for wakeWorker!
 	rtPWaitPublishActiveLocked()
+	if nextRaw != 0 {
+		idle := rtIdlePMaskSnapshot()
+		rtPWaitGrantIdleMask = idle
+		if idle != 0 {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
+	}
 	wakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&
 		(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())
 	rtPWaitLock.unlock()
@@ -422,9 +480,9 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 }
 
 // rtWakeOnePWaiter grants P ownership to the oldest waiter in the FIFO ring
-// (or re-wakes an already-granted rtPWaitGrantM), transitions packed
-// rtPWaitActive indivisibly from (0|1) -> (grantedBit|0), admits an overflow
-// waiter whenever a ring slot opens, and falls back to rtPIdleSeq when empty.
+// (or re-wakes an already-granted rtPWaitGrantM), publishes packed rtPWaitActive
+// strictly BEFORE snapshotting rtPWaitGrantIdleMask, admits an overflow waiter
+// whenever a ring slot opens, and falls back to rtPIdleSeq when empty.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -434,8 +492,15 @@ func rtWakeOnePWaiter() {
 	rtPWaitLock.lock()
 	if rtPWaitGrantM != 0 {
 		raw = rtPWaitGrantM
-		if rtPWaitGrantSince == 0 && rtHasIdleP() {
+		idle := rtIdlePMaskSnapshot()
+		if idle == 0 {
+			rtPWaitGrantIdleMask = 0
+			rtPWaitGrantSince = 0
+		} else if rtPWaitGrantSince == 0 || (idle&rtPWaitGrantIdleMask) == 0 {
+			rtPWaitGrantIdleMask = idle
 			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantIdleMask &= idle
 		}
 	} else if rtPWaitCount > 0 {
 		raw = rtPWaitRing[rtPWaitHead]
@@ -443,12 +508,15 @@ func rtWakeOnePWaiter() {
 		rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
 		rtPWaitCount--
 		rtPWaitGrantM = raw
-		if rtHasIdleP() {
+		// Publish rtPWaitGrantedBit (SeqCst) STRICTLY BEFORE snapshotting idle mask.
+		rtPWaitPublishActiveLocked()
+		idle := rtIdlePMaskSnapshot()
+		rtPWaitGrantIdleMask = idle
+		if idle != 0 {
 			rtPWaitGrantSince = osNanotime()
 		} else {
 			rtPWaitGrantSince = 0
 		}
-		rtPWaitPublishActiveLocked()
 		if rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0 {
 			admitOverflow = true
 		}
