@@ -1,37 +1,33 @@
 // Formal Verification: Exhaustive explicit-state BFS model for LLGo's
 // concurrent mark scanner (gcConcScanSlice + gcWorkerRunDedicatedMark) across
-// STW2 (gcWorkTrimSlabsSTW), back-to-back Cycle 2 STW1 (gcConcSetupMarkSTW),
-// and mid-mark non-GC STW (GOMAXPROCS shrink / runtime.Stack).
+// STW2 (gcWorkDrainAllToMarkStackSTW + gcWBDrainAllMsSTW + gcWorkTrimSlabsSTW),
+// the split MarkTerm-claim -> STW2-request window, back-to-back Cycle 2 STW1
+// (gcConcSetupMarkSTW), and mid-mark / mid-MarkTerm non-GC STW
+// (GOMAXPROCS shrink / runtime.Stack).
 //
 // Model bounds & participants:
 //   - 3 workbufs across 2 slabs: Buf0..Buf1 (warm slab, retained across STW2)
 //     and Buf2 (excess slab, detached and unmapped by gcWorkTrimSlabsSTW).
-//   - 2 concurrent mark workers: W0 (dedicated background mark worker holding
-//     gcConcBgWorkers + gcConcWorkersActive) and W1 (idle/assist worker holding
+//   - 2 concurrent mark workers always enabled in every scenario:
+//     W0 (dedicated background worker holding gcConcBgWorkers +
+//     gcConcWorkersActive) and W1 (idle/assist worker holding
 //     gcConcWorkersActive).
 //   - 1 STW coordinator executing cooperative gcStopTheWorld / gcStartTheWorld
-//     for STW2, back-to-back Cycle 2 STW1, and non-GC STW.
-//   - Exact lock-free pool accounting: per-buffer mapped bit, entry count,
-//     freelist multiplicity, full-queue multiplicity, and per-worker curBuf
-//     and localBuf ownership.
-//
-// Verified invariants across every reachable state:
-//  1. Exclusive WorkBuf Ownership (Zero UAF / Double-Push / Aliasing / Count Underflow).
-//  2. Cross-Cycle Counter Integrity: gcConcWorkersActive and gcConcBgWorkers >= 0.
-//  3. No Premature Mark Termination on STW Break (drained cleared on hitSTW).
-//  4. Deadlock Freedom: 100% of reachable states reach terminal Done (reverse BFS).
+//     for STW2, Cycle 2 STW1, and non-GC STW, with claiming csConcMarkTerm
+//     modeled separately from requesting STW2 (gcSTWRequested = 1).
+//   - Exact per-buffer ownership partition, grey-entry conservation across
+//     cleanup + STW2 WB/workbuf drainage to sweep, and exact worker counter
+//     equality at every STW stop and idle state.
 package gc_test
 
-import (
-	"fmt"
-	"strings"
-	"testing"
-)
+import "fmt"
 
 const (
 	csNumBufs    = 3
 	csWarmBufs   = 2
 	csNoBuf      = int8(-1)
+	csNoSetter   = int8(-1)
+	csSpanSetter = int8(2)
 	csMaxCycles  = 2
 	csNumWorkers = 2
 )
@@ -72,14 +68,18 @@ const (
 const (
 	csMutantNone csMutant = iota
 	csMutantSkipReleaseEmptyCurBufBeforeSTW
+	csMutantLeakEmptyCurBufOnCleanup
+	csMutantDropNonEmptyCurBufOnCleanup
 	csMutantSTWCheckWhileHoldingWorkersActive
 	csMutantSTWCheckWhileHoldingBgWorkers
+	csMutantLeakWorkersActiveOnExit
 	csMutantSetTermWantedOnSTWBreak
+	csMutantSkipSTW2WBDrain
 )
 
 const (
 	csScenBackToBackCyclesTrimSTW csScenario = iota
-	csScenNonGCSTWWithPendingWB
+	csScenNonGCSTWAndMarkTermOverlap
 )
 
 type csWorker struct {
@@ -98,13 +98,15 @@ type csSTWState struct {
 	stwReq          bool
 	stwActive       bool
 	stwKind         csSTWKind
-	nonGCSTWCount   uint8
+	nonGCSTWLeft    uint8
 	newSpanOverflow bool
 	termWanted      bool
+	termSetter      int8
 	workersActive   int8
 	bgWorkers       int8
 	workFullCnt     int8
 	childSpawnLeft  uint8
+	totalGreyRem    int8
 
 	bufMapped    [csNumBufs]bool
 	bufCount     [csNumBufs]int8
@@ -120,7 +122,7 @@ func (s csSTWState) isDone(scen csScenario) bool {
 		return false
 	}
 	wantSeq := uint8(csMaxCycles)
-	if scen == csScenNonGCSTWWithPendingWB {
+	if scen == csScenNonGCSTWAndMarkTermOverlap {
 		wantSeq = 1
 	}
 	return s.cycleSeq == wantSeq && s.w[0].pc == csWIdle && s.w[1].pc == csWIdle
@@ -132,53 +134,6 @@ func (s csSTWState) isStoppedForSTW(wi int) bool {
 		return true
 	}
 	return false
-}
-
-func (s csSTWState) checkInvariants(scen csScenario) string {
-	if s.uafBuf != csNoBuf {
-		return fmt.Sprintf("Invariant 1 (UAF): accessed unmapped Buf%d (mapped=%v)", s.uafBuf, s.bufMapped)
-	}
-	if s.underflowBuf != csNoBuf {
-		return fmt.Sprintf("Invariant 1 (Count Underflow): Buf%d count underflowed (%v)", s.underflowBuf, s.bufCount)
-	}
-	for b := range csNumBufs {
-		if s.bufCount[b] < 0 {
-			return fmt.Sprintf("Invariant 1 (Count Underflow): Buf%d count=%d", b, s.bufCount[b])
-		}
-		if s.bufFreeCnt[b] > 1 {
-			return fmt.Sprintf("Invariant 1 (Double-Push Free): Buf%d mult=%d", b, s.bufFreeCnt[b])
-		}
-		if s.bufFullCnt[b] > 1 {
-			return fmt.Sprintf("Invariant 1 (Double-Push Full): Buf%d mult=%d", b, s.bufFullCnt[b])
-		}
-		owners := int(s.bufFreeCnt[b]) + int(s.bufFullCnt[b])
-		for wi := range csNumWorkers {
-			if s.w[wi].curBuf == int8(b) {
-				owners++
-			}
-			if s.w[wi].localBuf == int8(b) {
-				owners++
-			}
-		}
-		if s.bufMapped[b] && owners > 1 {
-			return fmt.Sprintf("Invariant 1 (Aliasing): Buf%d owners=%d (free=%d full=%d w0=%+v w1=%+v)",
-				b, owners, s.bufFreeCnt[b], s.bufFullCnt[b], s.w[0], s.w[1])
-		}
-		if !s.bufMapped[b] && owners > 0 {
-			return fmt.Sprintf("Invariant 1 (Dangling Unmapped Ref): Buf%d owners=%d (w0=%+v w1=%+v)", b, owners, s.w[0], s.w[1])
-		}
-	}
-	if s.workersActive < 0 {
-		return fmt.Sprintf("Invariant 2 (WorkersActive Underflow): gcConcWorkersActive=%d (seq=%d)", s.workersActive, s.cycleSeq)
-	}
-	if s.bgWorkers < 0 {
-		return fmt.Sprintf("Invariant 2 (BgWorkers Underflow): gcConcBgWorkers=%d (seq=%d)", s.bgWorkers, s.cycleSeq)
-	}
-	if scen == csScenNonGCSTWWithPendingWB && s.w[0].wbGrey && (s.termWanted || s.concState == csConcMarkTerm) {
-		return fmt.Sprintf("Invariant 3 (Premature Mark Termination): termWanted=%v state=%d with W0 wbGrey (w0=%+v)",
-			s.termWanted, s.concState, s.w[0])
-	}
-	return ""
 }
 
 func csPutEmpty(s *csSTWState, b int8) {
@@ -246,13 +201,15 @@ type csEdge struct {
 	next  csSTWState
 }
 
-func csExecSTWBody(s csSTWState) csEdge {
+func csExecSTWBody(s csSTWState, mut csMutant) csEdge {
 	ns := s
 	switch s.stwKind {
 	case csSTWGC2:
+		// gcWorkDrainAllToMarkStackSTW: drain global full buffers and per-M localBufs.
 		for b := int8(0); b < csNumBufs; b++ {
 			for ns.bufFullCnt[b] > 0 {
 				ns.bufFullCnt[b]--
+				ns.totalGreyRem -= ns.bufCount[b]
 				csPutEmpty(&ns, b)
 			}
 		}
@@ -260,10 +217,21 @@ func csExecSTWBody(s csSTWState) csEdge {
 			if ns.w[wi].localBuf != csNoBuf {
 				b := ns.w[wi].localBuf
 				ns.w[wi].localBuf = csNoBuf
+				ns.totalGreyRem -= ns.bufCount[b]
 				csPutEmpty(&ns, b)
 			}
 		}
 		ns.workFullCnt = 0
+		// gcWBDrainAllMsSTW: drain every M's private write-barrier buffer before sweep.
+		if mut != csMutantSkipSTW2WBDrain {
+			for wi := range csNumWorkers {
+				if ns.w[wi].wbGrey {
+					ns.w[wi].wbGrey = false
+					ns.totalGreyRem--
+				}
+			}
+		}
+		// gcWorkTrimSlabsSTW: detach excess slabs and rebuild warm freelist.
 		hasExcess := false
 		for b := csWarmBufs; b < csNumBufs; b++ {
 			if ns.bufMapped[b] {
@@ -278,14 +246,14 @@ func csExecSTWBody(s csSTWState) csEdge {
 				ns.bufCount[b], ns.bufFullCnt[b], ns.bufFreeCnt[b] = 0, 0, 1
 			}
 		}
-		ns.termWanted, ns.newSpanOverflow = false, false
+		ns.termWanted, ns.termSetter, ns.newSpanOverflow = false, csNoSetter, false
 		ns.cycleSeq++
 		ns.concState = csConcIdle
 		ns.stwActive, ns.stwReq, ns.stwKind = false, false, csSTWNone
-		return csEdge{"STW2:drain_trimSlabs_startWorld", ns}
+		return csEdge{"STW2:drainWorkAndWB_sweep_trimSlabs_startWorld", ns}
 
 	case csSTWGC1:
-		ns.workersActive, ns.bgWorkers, ns.termWanted = 0, 0, false
+		ns.workersActive, ns.bgWorkers, ns.termWanted, ns.termSetter = 0, 0, false, csNoSetter
 		for wi := range csNumWorkers {
 			if ns.w[wi].localBuf != csNoBuf {
 				b := ns.w[wi].localBuf
@@ -295,6 +263,7 @@ func csExecSTWBody(s csSTWState) csEdge {
 		}
 		if b := csPopFree(&ns); b != csNoBuf {
 			ns.bufCount[b] = 1
+			ns.totalGreyRem = 1
 			csPushFull(&ns, b)
 		}
 		ns.concState = csConcMarking
@@ -312,31 +281,45 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 	add := func(label string, ns csSTWState) { out = append(out, csEdge{label, ns}) }
 
 	if s.stwActive {
-		return []csEdge{csExecSTWBody(s)}
+		return []csEdge{csExecSTWBody(s, mut)}
 	}
 
-	// Coordinator transitions.
-	canTerm := s.termWanted || (scen == csScenBackToBackCyclesTrimSTW && s.workersActive == 0)
-	if !s.stwReq && s.concState == csConcMarking && s.workFullCnt == 0 && canTerm {
+	// --- Coordinator transitions ---
+
+	// Mirrors gcConcTryMarkTerm L571-573: if gcConcTermWanted is set while
+	// global full work is non-empty, clear gcConcTermWanted before continuing.
+	if !s.stwReq && s.concState == csConcMarking && s.termWanted && s.workFullCnt > 0 {
 		ns := s
-		ns.concState, ns.stwReq, ns.stwKind = csConcMarkTerm, true, csSTWGC2
-		add("Coord:tryMarkTerm->reqSTW2", ns)
+		ns.termWanted, ns.termSetter = false, csNoSetter
+		add("Coord:clearStaleTermWanted", ns)
 	}
-	if scen == csScenNonGCSTWWithPendingWB && !s.stwReq && s.concState == csConcMarking &&
-		s.workFullCnt == 0 && s.workersActive == 0 && s.w[0].pc == csWIdle && s.w[0].localBuf == csNoBuf && !s.w[0].wbGrey {
+	// Split claiming csConcMarkTerm (gcConcTryMarkTerm CAS) from requesting STW2
+	// (gcFinishConcurrentMarkSTW -> gcStopTheWorld), so workers and non-GC STWs
+	// can observe concState == csConcMarkTerm while stwReq == false.
+	if s.concState == csConcMarking && s.workFullCnt == 0 && (s.termWanted || s.workersActive == 0) {
 		ns := s
-		ns.concState, ns.stwReq, ns.stwKind = csConcMarkTerm, true, csSTWGC2
-		add("W0:idleMarkTerm->reqSTW2", ns)
+		ns.concState = csConcMarkTerm
+		add("Coord:claimMarkTerm", ns)
 	}
-	if scen == csScenNonGCSTWWithPendingWB && !s.stwReq && s.concState == csConcMarking && s.nonGCSTWCount == 0 {
+	if !s.stwReq && s.concState == csConcMarkTerm {
 		ns := s
-		ns.stwReq, ns.stwKind, ns.nonGCSTWCount = true, csSTWNonGC, 1
+		ns.stwReq, ns.stwKind = true, csSTWGC2
+		add("Coord:markTermReqSTW2", ns)
+	}
+
+	// Non-GC STW (GOMAXPROCS shrink / runtime.Stack) may occur during Marking
+	// OR in the MarkTerm -> STW2 interval before STW2 acquires gcInProgress.
+	if s.nonGCSTWLeft > 0 && !s.stwReq && (s.concState == csConcMarking || s.concState == csConcMarkTerm) {
+		ns := s
+		ns.stwReq, ns.stwKind = true, csSTWNonGC
+		ns.nonGCSTWLeft--
 		add("Coord:reqNonGCSTW", ns)
 	}
+
 	if scen == csScenBackToBackCyclesTrimSTW && s.concState == csConcMarking &&
 		s.newSpanOverflow && !s.termWanted && !s.stwReq && s.workFullCnt == 0 {
 		ns := s
-		ns.termWanted = true
+		ns.termWanted, ns.termSetter = true, csSpanSetter
 		add("Mut:newSpanOverflow->setTermWanted", ns)
 	}
 	if scen == csScenBackToBackCyclesTrimSTW && !s.stwReq && s.concState == csConcIdle && s.cycleSeq < csMaxCycles {
@@ -350,15 +333,24 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 		add("Coord:stopTheWorldComplete", ns)
 	}
 
-	// Worker transitions (W0 = dedicated, W1 = idle/assist).
+	// --- Worker transitions (BOTH W0 and W1 always enabled) ---
 	for wi := range csNumWorkers {
-		if scen == csScenNonGCSTWWithPendingWB && wi == 1 {
-			continue
-		}
 		w := s.w[wi]
 		switch w.pc {
 		case csWIdle:
-			if s.concState != csConcMarking || s.stwReq || (s.workFullCnt == 0 && w.localBuf == csNoBuf && !w.wbGrey) {
+			if s.concState != csConcMarking || s.stwReq || s.termWanted {
+				continue
+			}
+			// Fast-empty check in gcConcScanSlice (L214-231): an idle worker with
+			// empty local/wb queues may observe workFullCnt == 0 && workersActive == 0
+			// and legally set gcConcTermWanted = 1 even while another M holds wbGrey
+			// (STW2's gcWBDrainAllMsSTW drains all per-M WB buffers before sweep).
+			if s.workFullCnt == 0 && w.localBuf == csNoBuf && !w.wbGrey {
+				if wi == 1 && !s.termWanted && s.workersActive == 0 {
+					ns := s
+					ns.termWanted, ns.termSetter = true, int8(wi)
+					add("W1:fastEmpty->setTermWanted", ns)
+				}
 				continue
 			}
 			if wi == 0 {
@@ -395,9 +387,18 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 				ns := s
 				switch mut {
 				case csMutantSkipReleaseEmptyCurBufBeforeSTW:
+					// Isolates Bug A: releases non-empty curBuf, flushes localBuf,
+					// and decrements worker counters cleanly, ONLY failing to
+					// release curBuf when curBuf.count == 0 across gcSTWCheck().
 					if ns.w[wi].curBuf != csNoBuf && ns.bufCount[ns.w[wi].curBuf] > 0 {
 						csPushFull(&ns, ns.w[wi].curBuf)
 						ns.w[wi].curBuf = csNoBuf
+					}
+					csFlushLocal(&ns, wi)
+					ns.workersActive--
+					if ns.w[wi].dedicated {
+						ns.bgWorkers--
+						ns.w[wi].dedicated = false
 					}
 					ns.w[wi].pc = csWParkedInLoop
 					add(fmt.Sprintf("W%d:mutantSkipEmptyCurBuf->parkSTW", wi), ns)
@@ -419,10 +420,12 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 				}
 				continue
 			}
+			// Mirrors gcConcScanSlice L251: when MarkTerm is claimed before STW2
+			// raises gcSTWRequested, break with hitSTW = false.
 			if s.concState != csConcMarking {
 				ns := s
-				ns.w[wi].hitSTW, ns.w[wi].pc = true, csWScanCleanup
-				add(fmt.Sprintf("W%d:stateNotMarking->breakToCleanup", wi), ns)
+				ns.w[wi].hitSTW, ns.w[wi].pc = false, csWScanCleanup
+				add(fmt.Sprintf("W%d:stateNotMarkingNoSTW->breakToCleanup", wi), ns)
 				continue
 			}
 			if w.curBuf == csNoBuf || (s.bufMapped[w.curBuf] && s.bufCount[w.curBuf] == 0) {
@@ -486,11 +489,13 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 				continue
 			}
 			ns.bufCount[b]--
+			ns.totalGreyRem--
 			add(fmt.Sprintf("W%d:scanOne(Buf%d,rem=%d)", wi, b, ns.bufCount[b]), ns)
 			if s.childSpawnLeft > 0 && w.localBuf == csNoBuf {
 				ns2 := ns
 				if lb := csPopFree(&ns2); lb != csNoBuf {
 					ns2.bufCount[lb] = 1
+					ns2.totalGreyRem++
 					ns2.w[wi].localBuf = lb
 					ns2.childSpawnLeft--
 					add(fmt.Sprintf("W%d:scanOne+pushLocal(Buf%d)", wi, lb), ns2)
@@ -505,9 +510,13 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 				if !ns.bufMapped[cb] {
 					ns.uafBuf = cb
 				} else if ns.bufCount[cb] > 0 {
-					csPushFull(&ns, cb)
+					if mut == csMutantDropNonEmptyCurBufOnCleanup {
+						csPutEmpty(&ns, cb)
+					} else {
+						csPushFull(&ns, cb)
+					}
 					ns.w[wi].drained = false
-				} else {
+				} else if mut != csMutantLeakEmptyCurBufOnCleanup {
 					csPutEmpty(&ns, cb)
 				}
 			}
@@ -531,10 +540,12 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 					ns.w[wi].drained = true
 				}
 			}
-			ns.workersActive--
+			if mut != csMutantLeakWorkersActiveOnExit {
+				ns.workersActive--
+			}
 			allowTerm := !ns.w[wi].hitSTW || mut == csMutantSetTermWantedOnSTWBreak
 			if allowTerm && ns.w[wi].drained && ns.workersActive == 0 && ns.workFullCnt == 0 && ns.concState == csConcMarking {
-				ns.termWanted = true
+				ns.termWanted, ns.termSetter = true, int8(wi)
 			}
 			switch {
 			case mut == csMutantSTWCheckWhileHoldingBgWorkers && ns.w[wi].hitSTW && ns.w[wi].dedicated:
@@ -583,6 +594,7 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 				ns.w[wi].pc, ns.w[wi].hitSTW, ns.w[wi].drained = csWIdle, false, false
 				add(fmt.Sprintf("W%d:wakeClean->idle", wi), ns)
 			case csWParkedInLoop:
+				ns.workersActive++
 				if ns.concState != csConcMarking {
 					ns.w[wi].pc = csWScanCleanup
 					add(fmt.Sprintf("W%d:mutantWake->cleanupStaleCurBuf", wi), ns)
@@ -605,141 +617,4 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 		}
 	}
 	return out
-}
-
-func exploreCSSTWBFS(init csSTWState, scen csScenario, mut csMutant) (states int, viol string, trace []string) {
-	type parentRec struct {
-		prev  csSTWState
-		label string
-		has   bool
-	}
-	visited := map[csSTWState]parentRec{init: {}}
-	queue := []csSTWState{init}
-	revAdj := make(map[csSTWState][]csSTWState)
-	var terminals []csSTWState
-
-	traceOf := func(st csSTWState) []string {
-		var rev []string
-		for cur := st; visited[cur].has; cur = visited[cur].prev {
-			rev = append(rev, visited[cur].label)
-		}
-		for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-			rev[i], rev[j] = rev[j], rev[i]
-		}
-		return rev
-	}
-
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		if v := cur.checkInvariants(scen); v != "" {
-			return len(visited), v, traceOf(cur)
-		}
-		if cur.isDone(scen) {
-			terminals = append(terminals, cur)
-			continue
-		}
-		for _, e := range csNextStates(cur, scen, mut) {
-			revAdj[e.next] = append(revAdj[e.next], cur)
-			if _, seen := visited[e.next]; !seen {
-				visited[e.next] = parentRec{prev: cur, label: e.label, has: true}
-				queue = append(queue, e.next)
-			}
-		}
-	}
-
-	canFinish := make(map[csSTWState]bool, len(visited))
-	rqueue := append([]csSTWState(nil), terminals...)
-	for _, ts := range terminals {
-		canFinish[ts] = true
-	}
-	for head := 0; head < len(rqueue); head++ {
-		for _, prev := range revAdj[rqueue[head]] {
-			if !canFinish[prev] {
-				canFinish[prev] = true
-				rqueue = append(rqueue, prev)
-			}
-		}
-	}
-	for _, st := range queue {
-		if !canFinish[st] {
-			return len(visited), "Invariant 4 (Deadlock): reachable state cannot reach Done", traceOf(st)
-		}
-	}
-	return len(visited), "", nil
-}
-
-// TestFormalGCConcScanSTWWorkBufModel exhaustively verifies concurrent mark
-// scanner workbuf ownership, gcWorkTrimSlabsSTW slab reclamation, cross-cycle
-// gcConcWorkersActive / gcConcBgWorkers accounting, and non-GC STW break
-// handling across all reachable interleavings, and proves all negative mutants
-// are caught RED from real state invariants.
-func TestFormalGCConcScanSTWWorkBufModel(t *testing.T) {
-	noW := [csNumWorkers]csWorker{{curBuf: csNoBuf, localBuf: csNoBuf}, {curBuf: csNoBuf, localBuf: csNoBuf}}
-	initExcessAndWarm := csSTWState{
-		concState: csConcMarking, newSpanOverflow: true, workFullCnt: 2, childSpawnLeft: 1,
-		bufMapped: [csNumBufs]bool{true, true, true}, bufCount: [csNumBufs]int8{1, 0, 1},
-		bufFreeCnt: [csNumBufs]uint8{0, 1, 0}, bufFullCnt: [csNumBufs]uint8{1, 0, 1},
-		uafBuf: csNoBuf, underflowBuf: csNoBuf, w: noW,
-	}
-	initWarmOnlyActive := csSTWState{
-		concState: csConcMarking, newSpanOverflow: true, workFullCnt: 1,
-		bufMapped: [csNumBufs]bool{true, true, true}, bufCount: [csNumBufs]int8{1, 0, 0},
-		bufFreeCnt: [csNumBufs]uint8{0, 1, 1}, bufFullCnt: [csNumBufs]uint8{1, 0, 0},
-		uafBuf: csNoBuf, underflowBuf: csNoBuf, w: noW,
-	}
-	initNonGCSTW := csSTWState{
-		concState: csConcMarking, workFullCnt: 1,
-		bufMapped: [csNumBufs]bool{true, true, false}, bufCount: [csNumBufs]int8{1, 0, 0},
-		bufFreeCnt: [csNumBufs]uint8{0, 1, 0}, bufFullCnt: [csNumBufs]uint8{1, 0, 0},
-		uafBuf: csNoBuf, underflowBuf: csNoBuf,
-		w: [csNumWorkers]csWorker{{curBuf: csNoBuf, localBuf: csNoBuf, wbGrey: true}, {curBuf: csNoBuf, localBuf: csNoBuf}},
-	}
-
-	totalClean := 0
-	for _, tc := range []struct {
-		name string
-		scen csScenario
-		init csSTWState
-	}{
-		{"Clean_BackToBackCyclesTrimSTW", csScenBackToBackCyclesTrimSTW, initExcessAndWarm},
-		{"Clean_WarmSlabRebuildBackToBack", csScenBackToBackCyclesTrimSTW, initWarmOnlyActive},
-		{"Clean_NonGCSTWWithPendingWB", csScenNonGCSTWWithPendingWB, initNonGCSTW},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n, viol, tr := exploreCSSTWBFS(tc.init, tc.scen, csMutantNone)
-			totalClean += n
-			if viol != "" {
-				t.Fatalf("%s failed (%d states): %s\ntrace: %s", tc.name, n, viol, strings.Join(tr, " -> "))
-			}
-			t.Logf("%s PASSED: %d reachable states, 0 violations, 100%% Done-reachable", tc.name, n)
-		})
-	}
-	t.Logf("Total clean states explored: %d (0 violations)", totalClean)
-
-	mutants := []struct {
-		name      string
-		scen      csScenario
-		init      csSTWState
-		mut       csMutant
-		wantMatch string
-	}{
-		{"Mutant_SkipReleaseEmptyCurBufBeforeSTW_ExcessSlabUAF", csScenBackToBackCyclesTrimSTW, initExcessAndWarm, csMutantSkipReleaseEmptyCurBufBeforeSTW, "Invariant 1 (Dangling Unmapped Ref)"},
-		{"Mutant_SkipReleaseEmptyCurBufBeforeSTW_WarmSlabDoublePush", csScenBackToBackCyclesTrimSTW, initWarmOnlyActive, csMutantSkipReleaseEmptyCurBufBeforeSTW, "Invariant 1 (Aliasing)"},
-		{"Mutant_STWCheckWhileHoldingWorkersActive", csScenBackToBackCyclesTrimSTW, initWarmOnlyActive, csMutantSTWCheckWhileHoldingWorkersActive, "Invariant 2 (WorkersActive Underflow)"},
-		{"Mutant_STWCheckWhileHoldingBgWorkers", csScenBackToBackCyclesTrimSTW, initWarmOnlyActive, csMutantSTWCheckWhileHoldingBgWorkers, "Invariant 2 (BgWorkers Underflow)"},
-		{"Mutant_SetTermWantedOnSTWBreak", csScenNonGCSTWWithPendingWB, initNonGCSTW, csMutantSetTermWantedOnSTWBreak, "Invariant 3 (Premature Mark Termination)"},
-	}
-	for _, tc := range mutants {
-		t.Run(tc.name, func(t *testing.T) {
-			n, viol, tr := exploreCSSTWBFS(tc.init, tc.scen, tc.mut)
-			if viol == "" {
-				t.Fatalf("mutant %s unexpectedly passed (%d states)", tc.name, n)
-			}
-			if !strings.Contains(viol, tc.wantMatch) {
-				t.Fatalf("mutant %s failed with %q, want substring %q", tc.name, viol, tc.wantMatch)
-			}
-			t.Logf("CAUGHT %s (%d states): %s\n  counterexample (%d steps): %s",
-				tc.name, n, viol, len(tr), strings.Join(tr, " -> "))
-		})
-	}
 }

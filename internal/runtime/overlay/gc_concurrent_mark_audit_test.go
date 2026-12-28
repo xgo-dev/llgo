@@ -298,37 +298,17 @@ func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 						if wbHotFuncs[fn.Name.Name] && (lockAcq[cn] || cn == "gcFindObject" || cn == "gcWorkAllocSlab") {
 							t.Errorf("%s:%s hot path must not call %s", file, fn.Name.Name, cn)
 						}
-						if fn.Name.Name == "gcConcScanSlice" && (cn == "gcSTWCheck" || cn == "gcSTWPark") {
-							t.Errorf("%s:%s must not park for STW via %s while holding curBuf or worker counters", file, fn.Name.Name, cn)
-						}
 					}
 					return true
 				})
-				if fn.Name.Name == "gcWorkerRunDedicatedMark" {
-					sawScan, sawDecBg := false, false
-					for _, st := range fn.Body.List {
-						ast.Inspect(st, func(n ast.Node) bool {
-							ce, ok := n.(*ast.CallExpr)
-							if !ok {
-								return true
-							}
-							cn := callName(ce.Fun)
-							if cn == "gcConcScanSlice" {
-								sawScan = true
-							} else if sawScan && cn == "rtAtomicXadd32" && len(ce.Args) >= 1 {
-								if ue, ok := ce.Args[0].(*ast.UnaryExpr); ok {
-									if id, ok := ue.X.(*ast.Ident); ok && id.Name == "gcConcBgWorkers" {
-										sawDecBg = true
-									}
-								}
-							} else if sawScan && !sawDecBg && (cn == "gcSTWCheck" || cn == "gcSTWPark" || cn == "gcConcTryMarkTerm") {
-								t.Errorf("%s:%s calls %s before decrementing gcConcBgWorkers", file, fn.Name.Name, cn)
-							}
-							return true
-						})
+				if fn.Name.Name == "gcConcScanSlice" {
+					for _, msg := range auditConcScanSliceNoSTW(fn) {
+						t.Errorf("%s: %s", file, msg)
 					}
-					if !sawScan || !sawDecBg {
-						t.Errorf("%s:%s missing expected gcConcScanSlice -> gcConcBgWorkers decrement sequence (sawScan=%v sawDecBg=%v)", file, fn.Name.Name, sawScan, sawDecBg)
+				}
+				if fn.Name.Name == "gcWorkerRunDedicatedMark" {
+					for _, msg := range auditDedicatedMarkBgWorkersOrder(fn) {
+						t.Errorf("%s: %s", file, msg)
 					}
 				}
 			}

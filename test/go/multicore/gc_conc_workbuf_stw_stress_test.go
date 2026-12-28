@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type wbStressNode struct {
@@ -107,8 +108,9 @@ func TestConcGCWorkBufSTWTrimAndEmptyCurBuf(t *testing.T) {
 }
 
 // TestConcGCBackToBackSTWAndNonGCSTWChurn hammers concurrent marking under
-// GOGC=1 with rapid pointer writes, explicit runtime.GC() storms, GOMAXPROCS
-// shrink/grow STWs, and runtime.Stack(buf, true) non-GC STWs.
+// GOGC=1 with mutators active throughout while independent concurrent
+// goroutines simultaneously issue runtime.GC(), GOMAXPROCS 4->1->4 shrink/grow
+// STWs, and runtime.Stack(buf, true) non-GC STWs.
 func TestConcGCBackToBackSTWAndNonGCSTWChurn(t *testing.T) {
 	origProcs := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(origProcs)
@@ -127,15 +129,17 @@ func TestConcGCBackToBackSTWAndNonGCSTWChurn(t *testing.T) {
 	}
 
 	var stop atomic.Bool
-	var wg sync.WaitGroup
+	var mutSteps, gcDone, procsDone, stackDone atomic.Int64
+	var mutWG, ctrlWG sync.WaitGroup
 
-	// Mutator goroutines churning heap graphs and triggering hybrid WB flushes.
+	// Mutators stay continuously active until all independent stop requesters
+	// complete, yielding periodically so GOMAXPROCS(1) windows stay responsive.
 	for w := range 3 {
-		wg.Add(1)
+		mutWG.Add(1)
 		go func(wid int) {
-			defer wg.Done()
+			defer mutWG.Done()
 			ring := make([]*wbStressNode, 64)
-			for i := 0; i < 6000 && !stop.Load(); i++ {
+			for i := 0; !stop.Load(); i++ {
 				id := uint64(wid*100000 + i + 1)
 				a := &wbStressNode{id: id, tag: wbStressMagic ^ id}
 				b := &wbStressNode{id: id + 500000, tag: wbStressMagic ^ (id + 500000), next: a}
@@ -151,6 +155,8 @@ func TestConcGCBackToBackSTWAndNonGCSTWChurn(t *testing.T) {
 					tmp[0] = a
 					tmp[127] = b
 					_ = tmp
+					mutSteps.Add(1)
+					runtime.Gosched()
 				}
 			}
 			for _, nd := range ring {
@@ -161,31 +167,63 @@ func TestConcGCBackToBackSTWAndNonGCSTWChurn(t *testing.T) {
 		}(w)
 	}
 
-	// Coordinator interleaving explicit STW2/STW1 cycles with non-GC STWs.
-	wg.Add(1)
+	// Independent concurrent stop requesters: explicit GC, GOMAXPROCS 4->1->4
+	// shrink/grow, and runtime.Stack(buf, true) running in parallel.
+	const reqRounds = 24
+	ctrlWG.Add(3)
 	go func() {
-		defer wg.Done()
-		stackBuf := make([]byte, 4096)
-		procs := [4]int{4, 2, 4, 3}
-		for step := 0; step < 32; step++ {
-			switch step & 3 {
-			case 0:
-				runtime.GC()
-			case 1:
-				runtime.GOMAXPROCS(procs[(step>>2)&3])
-			case 2:
-				_ = runtime.Stack(stackBuf, true)
-			default:
-				runtime.GOMAXPROCS(4)
-				runtime.GC()
-			}
+		defer ctrlWG.Done()
+		for range reqRounds {
+			runtime.GC()
+			gcDone.Add(1)
+			runtime.Gosched()
+		}
+	}()
+	go func() {
+		defer ctrlWG.Done()
+		seq := [4]int{1, 4, 2, 4}
+		for step := range reqRounds {
+			runtime.GOMAXPROCS(seq[step&3])
+			procsDone.Add(1)
 			runtime.Gosched()
 		}
 		runtime.GOMAXPROCS(4)
-		stop.Store(true)
+	}()
+	go func() {
+		defer ctrlWG.Done()
+		stackBuf := make([]byte, 4096)
+		for range reqRounds {
+			if n := runtime.Stack(stackBuf, true); n <= 0 {
+				panic("empty runtime.Stack snapshot")
+			}
+			stackDone.Add(1)
+			runtime.Gosched()
+		}
 	}()
 
-	wg.Wait()
+	finished := make(chan struct{})
+	go func() {
+		ctrlWG.Wait()
+		runtime.GOMAXPROCS(4)
+		stop.Store(true)
+		mutWG.Wait()
+		close(finished)
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		stop.Store(true)
+		runtime.GOMAXPROCS(4)
+		t.Fatalf("concurrent stop requester watchdog timeout (gc=%d procs=%d stack=%d mut=%d)",
+			gcDone.Load(), procsDone.Load(), stackDone.Load(), mutSteps.Load())
+	}
+
+	if gcDone.Load() != reqRounds || procsDone.Load() != reqRounds || stackDone.Load() != reqRounds || mutSteps.Load() == 0 {
+		t.Fatalf("incomplete concurrent churn progress: gc=%d procs=%d stack=%d mut=%d",
+			gcDone.Load(), procsDone.Load(), stackDone.Load(), mutSteps.Load())
+	}
+
 	runtime.GC()
 	for i, nd := range nodes {
 		wantID := uint64(i + 1)
