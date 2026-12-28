@@ -459,37 +459,24 @@ func spFairExtNextStates(
 		case 0:
 			emit("Waiter1:rtPWaitPush_atOldRingCap", func(ns *spFairState) {
 				if mut == spMutantBoundedRingOverflowLaterArrivalBarges {
-					// Old bounded ring (cap=1) rejects waiter 1 to unordered overflow!
 					ns.ringCap = 1
-					ns.prod[1] = spProdOverflowWait
-					ns.overflowCount++
-				} else {
-					// Unbounded intrusive tail append: always enqueued in order!
+				}
+				if spQueuePush(ns, 1, mut) {
 					ns.prod[1] = spProdWaitingP
-					ns.q[ns.qLen] = 1
-					ns.qLen++
 				}
 				ns.extStep = 1
 			})
 		case 1:
 			emit("Waiter0:popAndComplete->freeSlot", func(ns *spFairState) {
-				// Pop waiter 0 from head.
-				for i := uint8(0); i+1 < ns.qLen; i++ {
-					ns.q[i] = ns.q[i+1]
-				}
-				ns.qLen--
-				ns.q[ns.qLen] = 0
+				spQueueRemove(ns, 0, mut)
 				ns.prod[0] = spProdDone
-				if ns.overflowCount > 0 {
-					ns.overflowWoken = true
-				}
 				ns.extStep = 2
 			})
 		case 2:
 			emit("Waiter2:lateArrivalPush", func(ns *spFairState) {
-				ns.prod[2] = spProdWaitingP
-				ns.q[ns.qLen] = 2
-				ns.qLen++
+				if spQueuePush(ns, 2, mut) {
+					ns.prod[2] = spProdWaitingP
+				}
 				ns.extStep = 3
 			})
 		case 3:

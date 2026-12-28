@@ -27,7 +27,11 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []spEdge {
 	if s.stwStep == 1 {
 		for i := uint8(0); i < 3; i++ {
 			if s.prod[i] == spProdWokenP {
-				emit(fmt.Sprintf("Waiter%d:enterSTWPark(clearGrant)", i), func(ns *spFairState) {
+				emitKind(spEventSTWCancel, fmt.Sprintf("Waiter%d:enterSTWPark(clearGrant)", i), func(ns *spFairState) {
+					if mut == spMutantSTWCancelForgesCommitAndAck {
+						ns.workerCommits++
+						ns.handoffAcks++
+					}
 					if mut != spMutantSTWOmitsClearGrant && ns.grantM == int8(i) {
 						ns.grantM = -1
 					}

@@ -317,6 +317,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_WorkerSleepsDuringActiveHandoff", atomicParkWakingInit, spMutantWorkerSleepsDuringActiveHandoff, "", true, false, false},
 		{"Mutant_BoundedRingOverflowLaterArrivalBarges", unboundedIntrusiveFIFOInit, spMutantBoundedRingOverflowLaterArrivalBarges, "FIFO_ORDER_VIOLATION: later=2 served before earlier=1", false, false, false},
 		{"Mutant_TimeoutCancelForgesCommitAndAck", workerHandoffTimeoutInit, spMutantTimeoutCancelForgesCommitAndAck, "EDGE_CANCEL_FORGED_COMMIT: commits 0->1 acks 0->1 label=Yielder:workerHandoffTimeout->fallbackWakeWaiter", false, false, false},
+		{"Mutant_STWCancelForgesCommitAndAck", stwClearGrantInit, spMutantSTWCancelForgesCommitAndAck, "EDGE_CANCEL_FORGED_COMMIT: commits 0->1 acks 0->1 label=Waiter0:enterSTWPark(clearGrant)", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

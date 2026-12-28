@@ -56,6 +56,7 @@ const (
 	spMutantWorkerSleepsDuringActiveHandoff
 	spMutantBoundedRingOverflowLaterArrivalBarges
 	spMutantTimeoutCancelForgesCommitAndAck
+	spMutantSTWCancelForgesCommitAndAck
 )
 
 // spEventKind classifies transition edges structurally so edge invariants NEVER
@@ -351,6 +352,12 @@ func spQueuePush(ns *spFairState, id uint8, mut singlePPreemptMutant) bool {
 		if ns.q[i] == id {
 			return true
 		}
+	}
+	// Clean unbounded intrusive FIFO enqueues unconditionally (no ring cap).
+	if ns.mode == spModeUnboundedIntrusiveFIFO && mut != spMutantBoundedRingOverflowLaterArrivalBarges {
+		ns.q[ns.qLen] = id
+		ns.qLen++
+		return true
 	}
 	if ns.qLen >= ns.capLimit() {
 		if mut == spMutantOverflowRegisterOutsideLock {
