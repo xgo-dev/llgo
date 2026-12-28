@@ -177,17 +177,24 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				}
 			})
 		}
-		// Two concurrent yielders Y0, Y1 active (handCount==2): ONE worker commits
-		// an unrelated P and acknowledges ONLY Y0 (handCount: 2->1, keeping
-		// handTarget==spHandWorker for Y1!), unless global-seq mutant wakes BOTH!
-		if s.mode == spModeTwoYielderPerRoundAck && s.handCount == 2 {
-			emit("Worker1:commitP->ackOnlyY0", func(ns *spFairState) {
+		// Two concurrent yielders Y0, Y1 active (handCount==2) with a genuinely
+		// idle second P (np == 2 && procBOwner == -1): Worker1 ACTUALLY acquires
+		// idle procB (procBOwner: -1 -> 3, workerCommits++), committing procB and
+		// acking strictly ONE yielder Y0 (handCount: 2->1, keeping Y1 in
+		// spProdYielding and handTarget==spHandWorker!). When np == 1, NO idle P
+		// exists while X holds procA, so no worker can ack until X rolls back.
+		if s.mode == spModeTwoYielderPerRoundAck && s.handCount == 2 && s.np == 2 && s.procBOwner == -1 {
+			emit("Worker1:acquireIdleProcB->ackOnlyY0", func(ns *spFairState) {
+				ns.procBOwner = 3
+				ns.workerCommits++
 				ns.prod[0] = spProdDone
 				if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
-					// Global counter falsely wakes BOTH Y0 and Y1!
+					// Global counter falsely wakes BOTH Y0 and Y1 on 1 commit!
+					ns.handoffAcks += 2
 					ns.handCount = 0
 					ns.handTarget = spHandNone
 				} else {
+					ns.handoffAcks++
 					ns.handCount = 1
 				}
 			})
@@ -450,17 +457,25 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 			emit("Worker:acquireP(procA)", func(ns *spFairState) {
 				ns.pOwner = 3
 				ns.freeWorker = spWorkerHasP
-				if ns.handCount > 1 {
-					if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
+				if ns.handTarget == spHandWorker {
+					ns.workerCommits++
+					if ns.handCount > 1 {
+						if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
+							ns.handoffAcks += ns.handCount
+							ns.handCount = 0
+							ns.handTarget = spHandNone
+						} else {
+							ns.handoffAcks++
+							ns.handCount--
+						}
+					} else {
+						if ns.handCount == 1 {
+							ns.handoffAcks++
+						}
 						ns.handCount = 0
 						ns.handTarget = spHandNone
-					} else {
-						ns.handCount--
+						ns.yCheckedNoIdle = false
 					}
-				} else {
-					ns.handCount = 0
-					ns.handTarget = spHandNone
-					ns.yCheckedNoIdle = false
 				}
 				// Ordinary worker commit pops/acks strictly ONE yielding producer
 				// (leaving sibling yielding producers in spProdYielding unless the
@@ -529,6 +544,12 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 					}
 				}
 				if mut == spMutantUnfairWorkerAlwaysWins {
+					ns.handTarget = spHandWorker
+					return
+				}
+				// If a second yielder is still waiting in rtPWorkHandRing (handCount > 0),
+				// keep handTarget = spHandWorker so the next worker commit pops it!
+				if ns.handCount > 0 {
 					ns.handTarget = spHandWorker
 					return
 				}

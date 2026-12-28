@@ -133,11 +133,21 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerHasP,
 		runqOrdActive: true, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
-	// Two concurrent yielders Y0 and Y1 in rtPWorkHandRing (handCount==2):
-	// one worker commit pops/acks ONLY Y0 (keeping handCount==1 for Y1 so
-	// speculative X still rolls back and Y1's worker gets P).
-	twoYielderPerRoundInit := spFairState{
+	// Two concurrent yielders Y0 and Y1 at np=1: speculative X holds the sole P
+	// so NO worker can ack Y0 until X rolls back and Worker actually acquires procA;
+	// first worker commit pops ONLY Y0 (leaving Y1 in spProdYielding until 2nd commit).
+	twoYielderSinglePInit := spFairState{
 		mode: spModeTwoYielderPerRoundAck, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod:     [3]uint8{spProdYielding, spProdYielding, spProdFastPreChecked},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerIdle,
+		runqOrdActive: true, handTarget: spHandWorker, handCount: 2,
+	}
+	// Two concurrent yielders Y0 and Y1 at np=2 (procB genuinely idle while X holds procA):
+	// Worker1 actually acquires idle procB and acks strictly ONE yielder Y0 (keeping
+	// handCount==1 and Y1 in spProdYielding so X still rolls back procA).
+	twoYielderTwoPInit := spFairState{
+		mode: spModeTwoYielderPerRoundAck, multiM: true, np: 2, pOwner: -1, procBOwner: -1, grantM: -1,
 		prod:     [3]uint8{spProdYielding, spProdYielding, spProdFastPreChecked},
 		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerIdle,
@@ -202,7 +212,8 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"14_FastPathStalePreCheckCommitAndRollback", fastStalePreCheckInit},
 		{"15_SpeculativeNonWorkerMustNotAckWorkerHandoff", speculativeHandoffAckInit},
 		{"16_BusyZeroIdleWindowDoesNotExpireResponsiveGrant", busyWindowGrantInit},
-		{"17_TwoConcurrentYieldersPerRoundAckIsolation", twoYielderPerRoundInit},
+		{"17a_TwoConcurrentYieldersSingleP_AckRequiresRealCommit", twoYielderSinglePInit},
+		{"17b_TwoConcurrentYieldersTwoP_OneCommitAcksOnlyY0", twoYielderTwoPInit},
 		{"18_GrantIdleMaskReleaseFastPathRace", grantIdleMaskFastRelInit},
 		{"19_GrowMaxProcsBusyWindowRefresh", growBusyRefreshInit},
 		{"20_SpeculativeXSuppressesWakeP", specSuppressWakePInit},
@@ -248,7 +259,8 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_SpeculativeAcquireAcksWorkerHandoff", speculativeHandoffAckInit, spMutantSpeculativeAcquireAcksWorkerHandoff, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_YielderBreaksWorkerHandoffOnNoIdleP", speculativeHandoffAckInit, spMutantYielderBreaksWorkerHandoffOnNoIdleP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_WorkerHandoffSharesWaitersSeq", speculativeHandoffAckInit, spMutantWorkerHandoffSharesWaitersSeq, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
-		{"Mutant_GlobalWorkHandSeqWakesBothYielders", twoYielderPerRoundInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1", false, false, false},
+		{"Mutant_GlobalWorkHandSeqWakesBothYielders_TwoP", twoYielderTwoPInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_ACK_WITHOUT_COMMIT: acks=2 commits=1", false, false, false},
+		{"Mutant_GlobalWorkHandSeqWakesBothYielders_SingleP", twoYielderSinglePInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_ACK_WITHOUT_COMMIT: acks=2 commits=1", false, false, false},
 		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_FairYieldIgnoresNetpollOwner", lockedSpinnersNetpollOwnerInit, spMutantFairYieldIgnoresNetpollOwner, "", false, true, false},

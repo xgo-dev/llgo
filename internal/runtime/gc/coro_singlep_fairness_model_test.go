@@ -92,9 +92,9 @@ const (
 )
 
 const (
-	spWorkerNone     uint8 = 0 // No free worker available yet
-	spWorkerSpawning uint8 = 1 // Spawned via rtSpawnWorkerMIfAllowed, not yet calling acquireP
-	spWorkerIdle     uint8 = 2 // Idle worker woken and ready to call acquireP
+	spWorkerNone              uint8 = 0 // No free worker available yet
+	spWorkerSpawning          uint8 = 1 // Spawned via rtSpawnWorkerMIfAllowed, not yet calling acquireP
+	spWorkerIdle              uint8 = 2 // Idle worker woken and ready to call acquireP
 	spWorkerHasP              uint8 = 3 // Worker acquired procA, ready to call dispatchRunq
 	spWorkerNetpoll           uint8 = 4 // Eligible netpoll owner (owner==1 or eligible main owner==2)
 	spWorkerMainNetpollInelig uint8 = 5 // Ineligible main netpoll owner (owner==2 with rtNeedWorkerMs!=0)
@@ -129,6 +129,8 @@ type spFairState struct {
 	curIdleMask       uint8    // current bitmask of idle Ps in multi-P grant/grow/2-worker modes
 	extStep           uint8    // deterministic sub-step in grant-mask / grow / 2-worker / wakeP modes
 	w2KeptGrantP      bool     // derived state: second worker kept sole P needed by active grantM
+	workerCommits     uint8    // count of real idle-P acquisitions committed by workers
+	handoffAcks       uint8    // count of worker-handoff acks delivered to yielders
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
 	ringCap           uint8    // bounded rtPWaitRing capacity (0 means default 3; 1 exercises full-ring overflow)
 	overflowCount     uint8    // rtPWaitOverflow count of overflow waiters registered on rtPIdleSeq
@@ -253,6 +255,11 @@ func (s spFairState) checkSafety() string {
 	if s.mode == spModeIneligibleMainNetpollOwner && s.handTarget == spHandWorker && s.freeWorker == spWorkerMainNetpollInelig {
 		return "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner"
 	}
+	// 8. Non-tautological 1:1 ack-to-commit invariant: every worker handoff ack
+	// MUST correspond to an actual idle-P acquisition committed by a worker.
+	if s.handoffAcks > s.workerCommits {
+		return fmt.Sprintf("HANDOFF_ACK_WITHOUT_COMMIT: acks=%d commits=%d", s.handoffAcks, s.workerCommits)
+	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
 		if s.prod[i] == spProdRunning && s.procBOwner != int8(i) {
@@ -280,6 +287,9 @@ func (s spFairState) checkSafety() string {
 func (s spFairState) isTerminal() bool {
 	if s.mode == spModeReverseWaiterStarve {
 		return s.prod[0] == spProdDone
+	}
+	if s.mode == spModeTwoYielderPerRoundAck {
+		return s.finishedCount() == 3
 	}
 	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
