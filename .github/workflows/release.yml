@@ -6,8 +6,22 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      tag:
+        description: "Existing v* release tag to build and verify (e.g. v1.2.0-pre.0); leave empty for a snapshot dry-run of the current ref"
+        required: false
+        type: string
+      publish:
+        description: "Publish GitHub Release assets, GHCR image, and (for stable tags) Gemfury packages for the selected tag"
+        required: false
+        default: false
+        type: boolean
+      skip_macos_verify:
+        description: "Skip macOS archive verification during manual recovery when GitHub-hosted macOS arm64 runners are unavailable"
+        required: false
+        default: false
+        type: boolean
       version:
-        description: "Optional version label for dry-run verification"
+        description: "Optional version label for snapshot dry-run logging"
         required: false
         type: string
   pull_request:
@@ -30,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -41,13 +55,22 @@ jobs:
     outputs:
       linux_runner: ${{ steps.meta.outputs.linux_runner }}
       linux_large_runner: ${{ steps.meta.outputs.linux_large_runner }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
       is_stable: ${{ steps.meta.outputs.is_stable }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      verify_matrix: ${{ steps.meta.outputs.verify_matrix }}
     steps:
       - name: Compute runners and tag classification
         id: meta
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_SKIP_MACOS: ${{ inputs.skip_macos_verify }}
           DRY_RUN_VERSION: ${{ inputs.version }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
@@ -56,23 +79,79 @@ jobs:
             echo "Dry-run version label: ${DRY_RUN_VERSION}"
           fi
           if [[ "${REPO_OWNER}" == "xgo-dev" ]]; then
-            echo 'linux_runner=["qiniu", "ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
-            echo 'linux_large_runner=["qiniu", "ubuntu-24.04-large"]' >> "$GITHUB_OUTPUT"
+            linux_runner='["qiniu", "ubuntu-24.04"]'
+            linux_large_runner='["qiniu", "ubuntu-24.04-large"]'
           else
-            echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
-            echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            linux_runner='["ubuntu-24.04"]'
+            linux_large_runner='["ubuntu-24.04"]'
           fi
 
+          release_tag=""
           is_tag=false
           is_stable=false
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            is_tag=true
-            if [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          should_publish=false
+
+          if [[ "${EVENT_NAME:-}" == "push" ]]; then
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              release_tag="${GITHUB_REF_NAME:-}"
+              is_tag=true
+              should_publish=true
+            fi
+          elif [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            trimmed_tag="${INPUT_TAG:-}"
+            trimmed_tag="${trimmed_tag#"${trimmed_tag%%[![:space:]]*}"}"
+            trimmed_tag="${trimmed_tag%"${trimmed_tag##*[![:space:]]}"}"
+            if [[ -n "$trimmed_tag" ]]; then
+              if [[ ! "$trimmed_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ || "$trimmed_tag" == *".."* ]]; then
+                echo "Invalid release tag input: ${trimmed_tag} (expected vX.Y.Z or vX.Y.Z-prerelease)" >&2
+                exit 1
+              fi
+              release_tag="$trimmed_tag"
+              is_tag=true
+            elif [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              release_tag="${GITHUB_REF_NAME:-}"
+              is_tag=true
+            fi
+            if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
+              if [[ "$is_tag" != "true" ]]; then
+                echo "publish=true requires a v* release tag (via 'tag' input or tag ref)" >&2
+                exit 1
+              fi
+              should_publish=true
+            fi
+          fi
+
+          checkout_ref=""
+          if [[ "$is_tag" == "true" ]]; then
+            checkout_ref="refs/tags/${release_tag}"
+            if [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               is_stable=true
             fi
           fi
-          echo "is_tag=${is_tag}" >> "$GITHUB_OUTPUT"
-          echo "is_stable=${is_stable}" >> "$GITHUB_OUTPUT"
+
+          include_macos=true
+          if [[ "${EVENT_NAME:-}" == "pull_request" && "${PR_DRAFT:-false}" == "true" ]]; then
+            include_macos=false
+          elif [[ "${EVENT_NAME:-}" == "workflow_dispatch" && "${INPUT_SKIP_MACOS:-false}" == "true" ]]; then
+            include_macos=false
+          fi
+
+          if [[ "$include_macos" == "true" ]]; then
+            verify_matrix="[{\"os\":\"linux\",\"arch\":\"amd64\",\"runs_on\":${linux_large_runner}},{\"os\":\"darwin\",\"arch\":\"arm64\",\"runs_on\":[\"macos-latest\"]},{\"os\":\"windows\",\"arch\":\"amd64\",\"runs_on\":[\"windows-2022\"]}]"
+          else
+            verify_matrix="[{\"os\":\"linux\",\"arch\":\"amd64\",\"runs_on\":${linux_large_runner}},{\"os\":\"windows\",\"arch\":\"amd64\",\"runs_on\":[\"windows-2022\"]}]"
+          fi
+
+          {
+            echo "linux_runner=${linux_runner}"
+            echo "linux_large_runner=${linux_large_runner}"
+            echo "release_tag=${release_tag}"
+            echo "checkout_ref=${checkout_ref}"
+            echo "is_tag=${is_tag}"
+            echo "is_stable=${is_stable}"
+            echo "should_publish=${should_publish}"
+            echo "verify_matrix=${verify_matrix}"
+          } >> "$GITHUB_OUTPUT"
 
   build-artifacts:
     name: Build pure-Go release artifacts
@@ -81,10 +160,13 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.verify.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Go
         uses: ./.github/actions/setup-go
@@ -93,6 +175,7 @@ jobs:
         uses: goreleaser/goreleaser-action@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ needs.prepare.outputs.release_tag }}
         with:
           distribution: goreleaser
           version: "~> v2"
@@ -101,11 +184,27 @@ jobs:
       - name: Verify generated artifacts and checksums
         id: verify
         shell: bash
+        env:
+          IS_TAG: ${{ needs.prepare.outputs.is_tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
-          ver="$(python3 -c 'import json; print(json.load(open(".dist/metadata.json"))["version"])')"
+          meta_out="$(python3 -c 'import json; m = json.load(open(".dist/metadata.json")); print(m["version"]); print(m["commit"]); print(m.get("tag", ""))')"
+          {
+            IFS= read -r ver
+            IFS= read -r commit
+            IFS= read -r meta_tag
+          } <<<"$meta_out"
           test -n "$ver"
+          test -n "$commit"
+          if [[ "${IS_TAG:-false}" == "true" ]]; then
+            if [[ "$meta_tag" != "$RELEASE_TAG" || "$ver" != "${RELEASE_TAG#v}" ]]; then
+              echo "GoReleaser metadata mismatch: tag=${meta_tag} version=${ver} want tag=${RELEASE_TAG} version=${RELEASE_TAG#v}" >&2
+              exit 1
+            fi
+          fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
           expected_files=(
             "llgo${ver}.linux-amd64.tar.gz"
@@ -187,20 +286,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            arch: amd64
-            runs_on: ${{ needs.prepare.outputs.linux_large_runner }}
-          - os: darwin
-            arch: arm64
-            runs_on: '["macos-latest"]'
-          - os: windows
-            arch: amd64
-            runs_on: '["windows-2022"]'
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+        include: ${{ fromJSON(needs.prepare.outputs.verify_matrix) }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Set up Go
         uses: ./.github/actions/setup-go
@@ -462,6 +554,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -495,7 +589,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release, GHCR image, and Gemfury packages
     needs: [prepare, build-artifacts, verify-archives, verify-linux-packages]
-    if: needs.prepare.outputs.is_tag == 'true' && github.repository == 'xgo-dev/llgo'
+    if: needs.prepare.outputs.should_publish == 'true' && github.repository == 'xgo-dev/llgo'
     permissions:
       contents: write
       packages: write
@@ -503,6 +597,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Download verified release artifacts
         uses: actions/download-artifact@v4
@@ -511,13 +607,16 @@ jobs:
           path: .dist
 
       - name: Publish GitHub Release
+        id: gh_release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
           VER: ${{ needs.build-artifacts.outputs.version }}
           IS_STABLE: ${{ needs.prepare.outputs.is_stable }}
         run: |
           set -euo pipefail
+          test -n "${TAG:-}"
           assets=(
             ".dist/llgo${VER}.linux-amd64.tar.gz"
             ".dist/llgo${VER}.linux-arm64.tar.gz"
@@ -532,20 +631,28 @@ jobs:
             ".dist/llgo${VER}.linux-arm64.rpm"
             ".dist/llgo${VER}.checksums.txt"
           )
-          flags=(--generate-notes --verify-tag)
-          if [[ "$IS_STABLE" != "true" ]]; then
-            flags+=(--prerelease)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; uploading verified assets with --clobber."
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            flags=(--generate-notes --verify-tag)
+            if [[ "$IS_STABLE" != "true" ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${flags[@]}" "${assets[@]}"
+            echo "created=true" >> "$GITHUB_OUTPUT"
           fi
-          gh release create "$GITHUB_REF_NAME" "${flags[@]}" "${assets[@]}"
 
       # A release created with GITHUB_TOKEN does not start a second
       # release workflow. Notify after GitHub has accepted the assets.
       - name: Request release benchmarks
+        if: github.event_name == 'push' && steps.gh_release.outputs.created == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.BENCHMARKS_DISPATCH_TOKEN }}
           BENCHMARKS_REPOSITORY: ${{ vars.BENCHMARKS_REPOSITORY || 'llgo-test/benchmarks' }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: bash chore/notify_benchmarks.sh
 
       - name: Set up QEMU
@@ -596,7 +703,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/xgo-dev/llgo
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.version=${{ needs.build-artifacts.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.build-artifacts.outputs.commit }}
 
       - name: Upload stable DEB and RPM packages to Gemfury
         if: needs.prepare.outputs.is_stable == 'true'

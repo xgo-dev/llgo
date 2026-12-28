@@ -464,6 +464,209 @@ def check_std_sharding(mode, shards, goos, expected_excluded):
 
 check_std_sharding("unix", 4, "linux", {"./std/runtime/abicall"})
 check_std_sharding("windows", 3, "windows", {"./std/runtime/abicall", "./std/runtime/pprof"})
+
+# Verify release.yml structure, prepare metadata classification, and idempotent GitHub Release publishing.
+release_path = os.path.join(root, ".github/workflows/release.yml")
+with open(release_path, "r", encoding="utf-8") as fh:
+    release_data = yaml.safe_load(fh)
+release_on = release_data.get("on", release_data.get(True, {}))
+wd_inputs = (release_on.get("workflow_dispatch") or {}).get("inputs") or {}
+for req_in in ("tag", "publish", "skip_macos_verify"):
+    assert req_in in wd_inputs, f"release.yml workflow_dispatch missing input {req_in!r}"
+release_jobs = release_data.get("jobs", {})
+pub_job = release_jobs["publish-release"]
+assert "should_publish == 'true'" in str(pub_job.get("if", "")), (
+    f"publish-release.if must check should_publish == 'true': {pub_job.get('if')!r}"
+)
+assert "xgo-dev/llgo" in str(pub_job.get("if", "")), (
+    f"publish-release.if must restrict publishing to xgo-dev/llgo: {pub_job.get('if')!r}"
+)
+assert set(pub_job.get("needs", [])) == {"prepare", "build-artifacts", "verify-archives", "verify-linux-packages"}
+print("PASS [release.yml structure]: workflow_dispatch inputs and publish-release gate verified")
+
+prepare_script = release_jobs["prepare"]["steps"][0]["run"]
+publish_step = next(s for s in pub_job["steps"] if s.get("id") == "gh_release")
+publish_script = publish_step["run"]
+bench_step = next(s for s in pub_job["steps"] if s.get("name") == "Request release benchmarks")
+assert "steps.gh_release.outputs.created == 'true'" in str(bench_step.get("if", "")), (
+    f"Request release benchmarks must only run when gh_release created a new release: {bench_step.get('if')!r}"
+)
+
+def run_release_prepare(extra_env):
+    with tempfile.TemporaryDirectory() as td:
+        gh_out = os.path.join(td, "github_output")
+        open(gh_out, "w", encoding="utf-8").close()
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GITHUB_OUTPUT": gh_out,
+            "REPO_OWNER": "xgo-dev",
+            "EVENT_NAME": "",
+            "PR_DRAFT": "",
+            "INPUT_TAG": "",
+            "INPUT_PUBLISH": "",
+            "INPUT_SKIP_MACOS": "",
+            "DRY_RUN_VERSION": "",
+            "GITHUB_REF": "",
+            "GITHUB_REF_TYPE": "",
+            "GITHUB_REF_NAME": "",
+        }
+        env.update(extra_env)
+        proc = subprocess.run(["bash", "-c", prepare_script], env=env, capture_output=True, text=True)
+        outputs = {}
+        with open(gh_out, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    outputs[k] = v
+        return proc.returncode, outputs, proc.stderr
+
+# 1) Push stable tag
+rc, out, err = run_release_prepare({
+    "EVENT_NAME": "push",
+    "GITHUB_REF_TYPE": "tag",
+    "GITHUB_REF": "refs/tags/v1.2.0",
+    "GITHUB_REF_NAME": "v1.2.0",
+})
+assert rc == 0, f"push stable failed: {err}"
+assert out["is_tag"] == "true" and out["is_stable"] == "true" and out["should_publish"] == "true"
+assert out["release_tag"] == "v1.2.0" and out["checkout_ref"] == "refs/tags/v1.2.0"
+mat = _json.loads(out["verify_matrix"])
+assert [m["os"] for m in mat] == ["linux", "darwin", "windows"]
+assert mat[0]["runs_on"] == ["qiniu", "ubuntu-24.04-large"]
+
+# 2) Push prerelease tag
+rc, out, err = run_release_prepare({
+    "EVENT_NAME": "push",
+    "GITHUB_REF_TYPE": "tag",
+    "GITHUB_REF": "refs/tags/v1.2.0-pre.0",
+    "GITHUB_REF_NAME": "v1.2.0-pre.0",
+})
+assert rc == 0, f"push prerelease failed: {err}"
+assert out["is_tag"] == "true" and out["is_stable"] == "false" and out["should_publish"] == "true"
+assert out["release_tag"] == "v1.2.0-pre.0" and out["checkout_ref"] == "refs/tags/v1.2.0-pre.0"
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "darwin", "windows"]
+
+# 3) Draft PR skips macOS arm64; ready PR keeps macOS arm64
+rc, out, err = run_release_prepare({"EVENT_NAME": "pull_request", "PR_DRAFT": "true"})
+assert rc == 0 and out["is_tag"] == "false" and out["should_publish"] == "false"
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "windows"]
+
+rc, out, err = run_release_prepare({"EVENT_NAME": "pull_request", "PR_DRAFT": "false"})
+assert rc == 0 and out["is_tag"] == "false" and out["should_publish"] == "false"
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "darwin", "windows"]
+
+# 4) workflow_dispatch dry-run on dev (empty tag)
+rc, out, err = run_release_prepare({
+    "EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REF_TYPE": "branch",
+    "GITHUB_REF": "refs/heads/dev",
+    "GITHUB_REF_NAME": "dev",
+    "INPUT_PUBLISH": "false",
+})
+assert rc == 0 and out["is_tag"] == "false" and out["should_publish"] == "false" and out["checkout_ref"] == ""
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "darwin", "windows"]
+
+# 5) workflow_dispatch tag dry-run vs publish with optional skip_macos_verify
+rc, out, err = run_release_prepare({
+    "EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REF_TYPE": "branch",
+    "GITHUB_REF": "refs/heads/dev",
+    "INPUT_TAG": " v1.2.0-pre.0 ",
+    "INPUT_PUBLISH": "false",
+})
+assert rc == 0 and out["is_tag"] == "true" and out["is_stable"] == "false" and out["should_publish"] == "false"
+assert out["release_tag"] == "v1.2.0-pre.0" and out["checkout_ref"] == "refs/tags/v1.2.0-pre.0"
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "darwin", "windows"]
+
+rc, out, err = run_release_prepare({
+    "EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REF_TYPE": "branch",
+    "GITHUB_REF": "refs/heads/dev",
+    "INPUT_TAG": "v1.2.0-pre.0",
+    "INPUT_PUBLISH": "true",
+    "INPUT_SKIP_MACOS": "true",
+})
+assert rc == 0 and out["is_tag"] == "true" and out["is_stable"] == "false" and out["should_publish"] == "true"
+assert [m["os"] for m in _json.loads(out["verify_matrix"])] == ["linux", "windows"]
+
+# 6) workflow_dispatch validation errors (publish without tag, bad tag format)
+rc, _, err = run_release_prepare({
+    "EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REF_TYPE": "branch",
+    "GITHUB_REF": "refs/heads/dev",
+    "INPUT_PUBLISH": "true",
+})
+assert rc != 0 and "requires a v* release tag" in err, f"expected publish-without-tag failure, got rc={rc} err={err!r}"
+
+for bad_tag in ("dev", "1.2.0", "v1.2.0/../../bad", "v1.2.0..1"):
+    rc, _, err = run_release_prepare({
+        "EVENT_NAME": "workflow_dispatch",
+        "INPUT_TAG": bad_tag,
+    })
+    assert rc != 0 and "Invalid release tag" in err, f"expected invalid tag rejection for {bad_tag!r}, got rc={rc}"
+
+# 7) Fork uses standard ubuntu-24.04
+rc, out, err = run_release_prepare({"EVENT_NAME": "pull_request", "REPO_OWNER": "forkuser"})
+assert rc == 0 and _json.loads(out["linux_runner"]) == ["ubuntu-24.04"]
+assert _json.loads(out["verify_matrix"])[0]["runs_on"] == ["ubuntu-24.04"]
+print("PASS [release.yml prepare unit tests]: push, draft/ready PR, dispatch recovery, validation, and fork runners verified")
+
+# 8) Unit-test Publish GitHub Release script with a stub gh binary.
+def run_release_publish(release_exists, is_stable, tag, ver):
+    with tempfile.TemporaryDirectory() as td:
+        stub_dir = os.path.join(td, "bin")
+        os.makedirs(stub_dir)
+        log_file = os.path.join(td, "gh.log")
+        gh_out = os.path.join(td, "github_output")
+        open(gh_out, "w", encoding="utf-8").close()
+        gh_stub = os.path.join(stub_dir, "gh")
+        with open(gh_stub, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env bash\n"
+                "set -eu\n"
+                "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
+                "if [[ \"$1 $2\" == 'release view' ]]; then\n"
+                "  exit \"$GH_VIEW_RC\"\n"
+                "fi\n"
+                "exit 0\n"
+            )
+        os.chmod(gh_stub, 0o755)
+        env = {
+            "PATH": stub_dir + ":" + os.environ.get("PATH", ""),
+            "GH_LOG": log_file,
+            "GH_VIEW_RC": "0" if release_exists else "1",
+            "GH_TOKEN": "fixture",
+            "GITHUB_OUTPUT": gh_out,
+            "TAG": tag,
+            "VER": ver,
+            "IS_STABLE": is_stable,
+        }
+        proc = subprocess.run(["bash", "-c", publish_script], env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, f"publish script failed: rc={proc.returncode} err={proc.stderr}"
+        with open(log_file, "r", encoding="utf-8") as fh:
+            cmds = [l.rstrip("\n") for l in fh]
+        with open(gh_out, "r", encoding="utf-8") as fh:
+            outs = dict(l.rstrip("\n").split("=", 1) for l in fh if "=" in l)
+        return cmds, outs
+
+cmds, outs = run_release_publish(True, "false", "v1.2.0-pre.0", "1.2.0-pre.0")
+assert cmds[0] == "release view v1.2.0-pre.0"
+assert cmds[1].startswith("release upload v1.2.0-pre.0 .dist/llgo1.2.0-pre.0.linux-amd64.tar.gz ")
+assert cmds[1].endswith(" .dist/llgo1.2.0-pre.0.checksums.txt --clobber")
+assert outs.get("created") == "false"
+
+cmds, outs = run_release_publish(False, "false", "v1.2.0-pre.0", "1.2.0-pre.0")
+assert cmds[0] == "release view v1.2.0-pre.0"
+assert cmds[1].startswith("release create v1.2.0-pre.0 --generate-notes --verify-tag --prerelease .dist/llgo1.2.0-pre.0.linux-amd64.tar.gz ")
+assert outs.get("created") == "true"
+
+cmds, outs = run_release_publish(False, "true", "v1.2.0", "1.2.0")
+assert cmds[0] == "release view v1.2.0"
+assert cmds[1].startswith("release create v1.2.0 --generate-notes --verify-tag .dist/llgo1.2.0.linux-amd64.tar.gz ")
+assert "--prerelease" not in cmds[1]
+assert outs.get("created") == "true"
+print("PASS [release.yml publish unit tests]: existing-release clobber upload, new prerelease create, and new stable create verified")
 PYEOF
 fi
 
