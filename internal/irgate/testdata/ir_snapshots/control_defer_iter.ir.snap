@@ -12,10 +12,10 @@ bb0:
   %v6 = alloca [64 x i8], align 8
   %v7 = alloca [8 x i8], align 8
   %v8 = alloca [56 x i8], align 8
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 16, i1 true)
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 16, i1 false)
   store volatile i64 0, ptr %v5, align 8
-  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 true)
-  store volatile i64 0, ptr %v0, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
   br label %bb1
 bb1:
   %v9 = phi i64 [ 0, %bb0 ], [ %v10, %bb31 ]
@@ -58,10 +58,10 @@ bb5:
 bb6:
   call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
   store i64 0, ptr %v1, align 8
-  store volatile ptr @"main.ShowcaseRangeIter$func1$func1", ptr %v2, align 8
+  store ptr @"main.ShowcaseRangeIter$func1$func1", ptr %v2, align 8
   %v29 = getelementptr i8, ptr %v2, i64 8
-  store volatile ptr %v0, ptr %v29, align 8
-  store volatile ptr %v2, ptr %v7, align 8
+  store ptr %v0, ptr %v29, align 8
+  store ptr %v2, ptr %v7, align 8
   %v30 = load volatile i64, ptr %v5, align 8
   %v31 = or i64 %v30, 1
   store volatile i64 %v31, ptr %v5, align 8
@@ -79,9 +79,9 @@ bb9:
   br i1 %v37, label %bb29, label %bb10
 bb10:
   store i64 2, ptr %v1, align 8
-  %v38 = load volatile i64, ptr %v0, align 8
+  %v38 = load i64, ptr %v0, align 8
   %v39 = add i64 %v38, %v32
-  store volatile i64 %v39, ptr %v0, align 8
+  store i64 %v39, ptr %v0, align 8
   %v40 = icmp eq i64 %v32, 2
   br i1 %v40, label %bb12, label %bb11
 bb11:
@@ -123,10 +123,10 @@ bb20:
   br i1 %v52, label %bb27, label %bb21
 bb21:
   store i64 2, ptr %v3, align 8
-  %v53 = load volatile i64, ptr %v0, align 8
+  %v53 = load i64, ptr %v0, align 8
   %v54 = add i64 %v46, %v49
   %v55 = add i64 %v53, %v54
-  store volatile i64 %v55, ptr %v0, align 8
+  store i64 %v55, ptr %v0, align 8
   store i64 0, ptr %v3, align 8
   %v56 = xor i1 true, true
   br i1 %v56, label %bb23, label %bb22
@@ -142,7 +142,7 @@ bb24:
   br i1 %v59, label %bb26, label %bb25
 bb25:
   store i64 3, ptr %v3, align 8
-  %v60 = load volatile i64, ptr %v0, align 8
+  %v60 = load i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret i64 %v60
 bb26:
@@ -178,21 +178,21 @@ bb30:
   %v70 = extractvalue { ptr, i64 } %arg0, 1
   %v71 = call i32 @"runtime.decoderuneAt"(ptr %v69, i64 %v70, i64 %v21, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v22 = load i64, ptr %v4, align 8
-  %v72 = load volatile i64, ptr %v0, align 8
+  %v72 = load i64, ptr %v0, align 8
   %v73 = sext i32 %v71 to i64
   %v74 = add i64 %v72, %v73
-  store volatile i64 %v74, ptr %v0, align 8
+  store i64 %v74, ptr %v0, align 8
   br label %bb3
 bb31:
-  %v75 = load volatile i64, ptr %v0, align 8
+  %v75 = load i64, ptr %v0, align 8
   %v76 = add i64 %v75, %v9
-  store volatile i64 %v76, ptr %v0, align 8
+  store i64 %v76, ptr %v0, align 8
   %v10 = add i64 %v9, 1
   br label %bb1
 bb32:
   %v77 = and i64 %v43, -2
   store volatile i64 %v77, ptr %v5, align 8
-  %v78 = load volatile ptr, ptr %v7, align 8
+  %v78 = load ptr, ptr %v7, align 8
   %v79 = getelementptr i8, ptr %v8, i64 16
   store ptr null, ptr %v79, align 8
   %v80 = getelementptr i8, ptr %v8, i64 40
@@ -239,7 +239,7 @@ bb40:
 bb41:
   %v93 = and i64 %v89, -2
   store volatile i64 %v93, ptr %v5, align 8
-  %v94 = load volatile ptr, ptr %v7, align 8
+  %v94 = load ptr, ptr %v7, align 8
   %v95 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v94, ptr %v95, align 8
   %v96 = getelementptr i8, ptr %v8, i64 16
@@ -264,7 +264,7 @@ bb43:
   call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v101, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb42
 bb44:
-  %v104 = load volatile i64, ptr %v0, align 8
+  %v104 = load i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret i64 %v104
 bb45:
@@ -299,23 +299,23 @@ bb0:
   store ptr @"rtti.type.ptr.<hash>", ptr %v13, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v2, align 8
-  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 true)
-  store volatile i64 0, ptr %v0, align 8
-  store volatile ptr %v0, ptr %v4, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  store ptr %v0, ptr %v4, align 8
   %v14 = load volatile i64, ptr %v2, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v2, align 8
-  store volatile ptr %v0, ptr %v5, align 8
+  store ptr %v0, ptr %v5, align 8
   %v16 = load volatile i64, ptr %v2, align 8
   %v17 = or i64 %v16, 2
   store volatile i64 %v17, ptr %v2, align 8
-  store volatile i64 %arg0, ptr %v0, align 8
+  store i64 %arg0, ptr %v0, align 8
   %v18 = icmp slt i64 %arg0, 0
   %v19 = call i1 @"llvm.expect.i1"(i1 %v18, i1 false)
   br i1 %v19, label %bb2, label %bb1
 bb1:
-  %v20 = load volatile i64, ptr %v0, align 8
-  store volatile i64 %v20, ptr %v0, align 8
+  %v20 = load i64, ptr %v0, align 8
+  store i64 %v20, ptr %v0, align 8
   %v21 = load volatile i64, ptr %v2, align 8
   %v22 = and i64 %v21, 2
   %v23 = icmp ne i64 %v22, 0
@@ -335,7 +335,7 @@ bb2:
 bb3:
   %v31 = and i64 %v21, -3
   store volatile i64 %v31, ptr %v2, align 8
-  %v32 = load volatile ptr, ptr %v5, align 8
+  %v32 = load ptr, ptr %v5, align 8
   invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v32, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb4 unwind label %bb5
 bb4:
@@ -360,11 +360,11 @@ bb6:
 bb7:
   %v44 = and i64 %v33, -2
   store volatile i64 %v44, ptr %v2, align 8
-  %v45 = load volatile ptr, ptr %v4, align 8
+  %v45 = load ptr, ptr %v4, align 8
   invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb8 unwind label %bb9
 bb8:
-  %v46 = load volatile i64, ptr %v0, align 8
+  %v46 = load i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret i64 %v46
 bb9:
@@ -390,7 +390,7 @@ bb11:
 bb12:
   %v50 = and i64 %v41, -3
   store volatile i64 %v50, ptr %v2, align 8
-  %v51 = load volatile ptr, ptr %v5, align 8
+  %v51 = load ptr, ptr %v5, align 8
   %v52 = getelementptr i8, ptr %v6, i64 16
   store ptr null, ptr %v52, align 8
   %v53 = getelementptr i8, ptr %v6, i64 24
@@ -416,7 +416,7 @@ bb14:
 bb15:
   %v61 = and i64 %v57, -2
   store volatile i64 %v61, ptr %v2, align 8
-  %v62 = load volatile ptr, ptr %v4, align 8
+  %v62 = load ptr, ptr %v4, align 8
   %v63 = getelementptr i8, ptr %v6, i64 16
   store ptr null, ptr %v63, align 8
   %v64 = getelementptr i8, ptr %v6, i64 24
@@ -438,7 +438,7 @@ bb17:
   call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v67, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb16
 bb18:
-  %v70 = load volatile i64, ptr %v0, align 8
+  %v70 = load i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret i64 %v70
 bb19:

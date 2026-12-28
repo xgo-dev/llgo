@@ -55,6 +55,10 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
+	if info.ftyp != nil && info.ftyp.ptrBytes == 0 {
+		entersyscall()
+		defer exitsyscall()
+	}
 	rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
 	gTLS.closureCtx = prevCtx
 

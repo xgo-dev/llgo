@@ -324,11 +324,17 @@ func gcInvokeFinalizer(e gcFinEntry) {
 		return
 	}
 	win64NativeByPtr := e.isNativeCABI && GOOS == "windows" && GOARCH == "amd64"
+	var buf unsafe.Pointer
 	if e.outSRetBytes > 0 {
-		// Allocate exact-size GC-managed sret buffer: scannable (noscan=false)
-		// whenever any return type contains pointers so objects stored into
-		// the result area survive GC triggered inside the finalizer.
-		buf := gcAllocObject(e.outSRetBytes, !e.outHasPtrs)
+		// Allocate GC-managed sret buffer (noscan=false when return has pointers)
+		// before entersyscall for native C-ABI finalizers.
+		buf = gcAllocObject(e.outSRetBytes, !e.outHasPtrs)
+	}
+	if e.isNativeCABI {
+		entersyscall()
+		defer exitsyscall()
+	}
+	if buf != nil {
 		switch e.argMode {
 		case gcFinArgEface:
 			var arg any
