@@ -389,8 +389,9 @@ func main() {
 		}
 		// Release ppHoldR (0 -> 1), immediately re-acquire ppHoldR (1 -> 0), then
 		// release ppHoldR again (0 -> 1 ABA on same P): clock MUST be fresh!
+		tBefore1 := osNanotime()
 		releaseRealP(ppHoldR)
-		if rtPWaitGrantSince <= origTS {
+		if rtPWaitGrantSince < tBefore1 || rtPWaitGrantSince <= origTS {
 			releaseRealP(ppOpp)
 			panic("0->1 release failed to restart rtPWaitGrantSince")
 		}
@@ -400,11 +401,15 @@ func main() {
 			releaseRealP(ppOpp)
 			panic("1->0 ABA re-acquire failed to clear rtPWaitGrantSince = 0")
 		}
+		tBefore2 := osNanotime()
 		releaseRealP(ppABA)
-		if rtPWaitGrantSince <= origTS {
+		if rtPWaitGrantSince < tBefore2 || rtPWaitGrantSince <= origTS {
 			releaseRealP(ppOpp)
 			panic("second 0->1 ABA release failed to restart rtPWaitGrantSince")
 		}
+		// Anchor unexpired clock after verifying actual restart so >500us host
+		// preemption between release and B's poll cannot flake.
+		rtPWaitGrantSince = osNanotime()
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			releaseRealP(ppOpp)
@@ -445,12 +450,14 @@ func main() {
 			for osNanotime() < until {
 			}
 		}
+		tBeforeGrow := osNanotime()
 		runtime.GOMAXPROCS(3)
-		if rtPWaitGrantSince <= origTS {
+		if rtPWaitGrantSince < tBeforeGrow || rtPWaitGrantSince <= origTS {
 			releaseRealP(ppOpp)
 			runtime.GOMAXPROCS(2)
 			panic("GOMAXPROCS 0->1 grow failed to start fresh grant clock")
 		}
+		rtPWaitGrantSince = osNanotime()
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			releaseRealP(ppOpp)
@@ -493,10 +500,12 @@ func main() {
 			for osNanotime() < until {
 			}
 		}
-		runtime.GOMAXPROCS(2) // 1 -> 2 restores idle P -> MUST start fresh clock > origTS!
-		if rtPWaitGrantSince <= origTS {
+		tBeforeRestore := osNanotime()
+		runtime.GOMAXPROCS(2) // 1 -> 2 restores idle P -> MUST start fresh clock >= tBeforeRestore!
+		if rtPWaitGrantSince < tBeforeRestore || rtPWaitGrantSince <= origTS {
 			panic("1->2 GOMAXPROCS grow after 2->1 shrink failed to restart rtPWaitGrantSince")
 		}
+		rtPWaitGrantSince = osNanotime()
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			panic("B revoked responsive A after 2->1->2 shrink-busy-grow")

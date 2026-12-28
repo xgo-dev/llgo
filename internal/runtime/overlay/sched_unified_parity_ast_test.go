@@ -627,3 +627,82 @@ func funcWritesWorkHandAckNonZero(fn *ast.FuncDecl) bool {
 	})
 	return writes
 }
+
+func exprRequiresNotIdent(expr ast.Expr, name string) bool {
+	switch e := unwrapParen(expr).(type) {
+	case *ast.UnaryExpr:
+		return e.Op == token.NOT && isIdent(e.X, name)
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return exprRequiresNotIdent(e.X, name) || exprRequiresNotIdent(e.Y, name)
+		}
+	}
+	return false
+}
+
+func exprRequiresNotSel(expr ast.Expr, recv, field string) bool {
+	switch e := unwrapParen(expr).(type) {
+	case *ast.UnaryExpr:
+		return e.Op == token.NOT && isSelector(e.X, recv, field)
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return exprRequiresNotSel(e.X, recv, field) || exprRequiresNotSel(e.Y, recv, field)
+		}
+	}
+	return false
+}
+
+func exprRequiresCallNoArg(expr ast.Expr, callee string) bool {
+	switch e := unwrapParen(expr).(type) {
+	case *ast.CallExpr:
+		return isIdent(e.Fun, callee) && len(e.Args) == 0
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return exprRequiresCallNoArg(e.X, callee) || exprRequiresCallNoArg(e.Y, callee)
+		}
+	}
+	return false
+}
+
+func astAssignsIdentZero(node ast.Node, name string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 && isIdent(as.Lhs[0], name) && isIntLit(as.Rhs[0], "0") {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func astAssignsIdentCall(node ast.Node, name, callee string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 && isIdent(as.Lhs[0], name) && astHasCall(as.Rhs[0], callee) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func astHasCallWithBoolArg(node ast.Node, callee string, want bool) bool {
+	wantLit := "false"
+	if want {
+		wantLit = "true"
+	}
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		ce, ok := n.(*ast.CallExpr)
+		if ok && isIdent(ce.Fun, callee) && len(ce.Args) == 1 && isIdent(unwrapParen(ce.Args[0]), wantLit) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}

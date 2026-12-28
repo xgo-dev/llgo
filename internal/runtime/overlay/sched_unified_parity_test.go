@@ -553,7 +553,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	if _, ok := rtFiles["sched_maxp_single.go"]; !ok {
 		errs = append(errs, "missing sched_maxp_single.go for single-P baremetal/wasm rtMaxP = 1")
 	}
-	auditPWaitAndHandoffParity(funcs, checkFunc, func(msg string) {
+	auditPWaitAndHandoffParity(funcs, fileFuncs, checkFunc, func(msg string) {
 		errs = append(errs, msg)
 	})
 	checkFunc("rtPreemptArmDetachedGoM", func(idents, sels, calls map[string]bool) {

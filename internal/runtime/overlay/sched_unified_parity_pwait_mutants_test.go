@@ -192,7 +192,40 @@ func pwaitParityMutants(
 					"\t\trtAtomicAnd64(&rtRunningPMask, ^bit)")
 				return model, f
 			},
-			wantMatch: "rtShrinkDetachRetiredPsSTW mutates rtRunningPMask outside rtPWaitLock-serialized helpers",
+			wantMatch: "sched_procs.go:rtShrinkDetachRetiredPsSTW mutates or aliases rtRunningPMask outside rtPWaitLock-serialized helpers",
+		},
+		{
+			name: "Mutant_ShadowedPlatformFileWritesRunningPMask",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "netpoll_linux.go",
+					"\tif gotP := rtAcquireIdlePForWorker((*pState)(dispM.oldP)); gotP != nil {",
+					"\trtAtomicOr64(&rtRunningPMask, 1)\n\tif gotP := rtAcquireIdlePForWorker((*pState)(dispM.oldP)); gotP != nil {")
+				return model, f
+			},
+			wantMatch: "netpoll_linux.go:",
+		},
+		{
+			name: "Mutant_PlainCompoundAssignRunningPMask",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\t\trtReleaseRunningBitWithGrantRefresh(bit, pp.id, int32(n))",
+					"\t\trtRunningPMask &^= bit")
+				return model, f
+			},
+			wantMatch: "sched_procs.go:rtShrinkDetachRetiredPsSTW mutates or aliases rtRunningPMask",
+		},
+		{
+			name: "Mutant_AliasedPtrWriteRunningPMask",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\trtReleaseRunningBitWithGrantRefresh(bit, pid, np)",
+					"\tp := &rtRunningPMask\n\trtAtomicAnd64(p, ^bit)")
+				return model, f
+			},
+			wantMatch: "sched_p.go:rtReleasePCommonMode mutates or aliases rtRunningPMask",
 		},
 		{
 			name: "Mutant_PublishMaxProcsOmitsShrinkClear",
@@ -305,6 +338,28 @@ func pwaitParityMutants(
 			wantMatch: "rtAcquireIdlePForWorker must execute one linearizable rtPWaitLock decision",
 		},
 		{
+			name: "Mutant_WorkerAcquireSoleGuardUsesLessThanOne",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1) {",
+					"\tif idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle < 1) {")
+				return model, f
+			},
+			wantMatch: "guard sole granted P with idle <= 1",
+		},
+		{
+			name: "Mutant_WorkerParkEnterOutsideWakeLock",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\trtWorkerWakeLock.lock()\n\trtWorkerParkEnter()\n\tif *waking {\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\t*waking = false\n\t}\n\tseq := rtAtomicLoad32(&rtWorkerWakeSeq)\n\trtWorkerWakeLock.unlock()",
+					"\trtWorkerWakeLock.lock()\n\tif *waking {\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\t*waking = false\n\t}\n\tseq := rtAtomicLoad32(&rtWorkerWakeSeq)\n\trtWorkerWakeLock.unlock()\n\trtWorkerParkEnter()")
+				return model, f
+			},
+			wantMatch: "rtWorkerParkEnterFromWaking must execute rtWorkerParkEnter() and rtWorkerWaking update strictly inside rtWorkerWakeLock",
+		},
+		{
 			name: "Mutant_WorkerAcquirePublishesWaitersBeforeWorkHandAck",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -360,7 +415,7 @@ func pwaitParityMutants(
 					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {")
 				return model, f
 			},
-			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP() and call rtNetpollReleaseOwner(true)",
+			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP(), call rtNetpollReleaseOwner(true), and continue",
 		},
 		{
 			name: "Mutant_WorkerLoopPreNetpollReleasesOwnerFalse",
@@ -371,7 +426,29 @@ func pwaitParityMutants(
 					"\t\t\t\trtNetpollReleaseOwner(false)\n\t\t\t\tcontinue")
 				return model, f
 			},
-			wantMatch: "call rtNetpollReleaseOwner(true) before rtWorkerNetpollBlock",
+			wantMatch: "call rtNetpollReleaseOwner(true), and continue before rtWorkerNetpollBlock",
+		},
+		{
+			name: "Mutant_WorkerLoopPreNetpollOmitsContinue",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\trtNetpollReleaseOwner(true)\n\t\t\t\tcontinue",
+					"\t\t\t\trtNetpollReleaseOwner(true)")
+				return model, f
+			},
+			wantMatch: "call rtNetpollReleaseOwner(true), and continue before rtWorkerNetpollBlock",
+		},
+		{
+			name: "Mutant_WorkerLoopParkSleepsDuringActiveHandoff",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&\n\t\t\t\t\t(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark) & 0xFFFFFFFF) == 0")
+				return model, f
+			},
+			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
 		},
 		{
 			name: "Mutant_LockedMYieldDecrementsLockedMsEarly",

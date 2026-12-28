@@ -674,7 +674,8 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				stillActive := rtHasActiveNonMainWork() || needWork || nextDeadline > 0 || rtPollWaiterCount() > 0
 				canSleep = stillActive && (done == nil || rtAtomicLoadSeq32(done) == 0)
 			} else {
-				canSleep = (rtAtomicLoad64(&rtWorkerPark) & 0xFFFFFFFF) == 0
+				canSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&
+					(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)
 			}
 		}
 		if canSleep && workerHasIdleP && !needWork && rtAnyPDirectHandoff() {

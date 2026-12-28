@@ -176,11 +176,14 @@ func main() {
 	runtime.GOMAXPROCS(2)
 	runtime.LockOSThread()
 	a2Ch := make(chan int32, 1)
-	var a2Locked, a2Ready, a2Go, a2Claimed, a2Done, a2Exit atomic.Int32
+	var a2Locked, a2Capped, a2Ready, a2Go, a2Claimed, a2Done, a2Exit atomic.Int32
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		a2Locked.Store(1)
+		// Do not park on a2Ch (which bumps rtLockedMs) until main caps rtActiveWorkers!
+		for a2Capped.Load() == 0 {
+		}
 		for r := range a2Ch {
 			a2Ready.Store(r)
 			for a2Go.Load() < r {
@@ -198,6 +201,7 @@ func main() {
 	}
 	savedAct2 := rtAtomicLoadSeq32(&rtActiveWorkers)
 	rtAtomicStoreSeq32(&rtActiveWorkers, 256)
+	a2Capped.Store(1)
 	runtime.GOMAXPROCS(3)
 	for round := int32(1); round <= 20; round++ {
 		a2Claimed.Store(0)

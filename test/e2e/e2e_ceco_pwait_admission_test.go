@@ -36,6 +36,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -80,6 +81,24 @@ func rtAcquireIdlePUncontended(prefer unsafe.Pointer) unsafe.Pointer
 
 //go:linkname rtAcquireIdlePForWorker runtime.rtAcquireIdlePForWorker
 func rtAcquireIdlePForWorker(prefer unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtIdlePCount runtime.rtIdlePCount
+func rtIdlePCount() int32
+
+//go:linkname rtWakePForHandoff runtime.rtWakePForHandoff
+func rtWakePForHandoff(mp unsafe.Pointer) bool
+
+//go:linkname rtMWorkHandAckWait runtime.rtMWorkHandAckWait
+func rtMWorkHandAckWait(mp unsafe.Pointer, timeoutNs int64)
+
+//go:linkname rtAtomicXadd32 runtime.rtAtomicXadd32
+func rtAtomicXadd32(addr *uint32, delta int32) uint32
+
+//go:linkname osFutexWake runtime.osFutexWake
+func osFutexWake(addr *uint32, n int32)
+
+//go:linkname rtWorkerWakeSeq runtime.rtWorkerWakeSeq
+var rtWorkerWakeSeq uint32
 
 //go:linkname rtCurrentM runtime.rtCurrentM
 func rtCurrentM() unsafe.Pointer
@@ -370,7 +389,45 @@ func main() {
 	for ex1.Load() == 0 || ex2.Load() == 0 {
 	}
 
-	// 3. 20/20 uncontended non-worker X racing rtAcquireIdlePUncontended(nil)
+	// 3a. 20/20 deterministic staged idle-P + active-handoff refusal replay:
+	// Wait until both W1/W2 worker Ms are parked in rtWorkerPark so 0 workers
+	// run during setup and >= 1 idle P is genuinely present; then verify
+	// rtAcquireIdlePUncontended(nil) returns nil strictly because of
+	// rtPWorkHandCount > 0 (not lack of idle P), and succeeds immediately after!
+	runtime.GOMAXPROCS(3)
+	for (rtAtomicLoad64(&rtWorkerPark)>>32) < 2 ||
+		(rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0 ||
+		rtIdlePCount() < 2 {
+	}
+	for round := 0; round < 20; round++ {
+		if rtIdlePCount() < 1 {
+			ppWait := rtAcquireIdleP(nil)
+			releaseRealP(ppWait)
+		}
+		if rtIdlePCount() < 1 {
+			panic("expected >= 1 idle P in staged handoff refusal test")
+		}
+		if !rtPWaitBeginWorkerHandoff(mMain) {
+			panic("staged begin handoff failed")
+		}
+		if rtIdlePCount() < 1 {
+			rtPWaitEndWorkerHandoff(mMain)
+			panic("idle P vanished before staged rtAcquireIdlePUncontended refusal check")
+		}
+		if pp := rtAcquireIdlePUncontended(nil); pp != nil {
+			releaseRealP(pp)
+			rtPWaitEndWorkerHandoff(mMain)
+			panic("rtAcquireIdlePUncontended stole available idle P during staged active handoff")
+		}
+		rtPWaitEndWorkerHandoff(mMain)
+		ppAfter := rtAcquireIdlePUncontended(nil)
+		if ppAfter == nil {
+			panic("rtAcquireIdlePUncontended failed to acquire available idle P after staged handoff ended")
+		}
+		releaseRealP(ppAfter)
+	}
+
+	// 3b. 20/20 uncontended non-worker X racing rtAcquireIdlePUncontended(nil)
 	// against rtReleasePFairYield: unified rtPWaitLock linearly refuses X while
 	// rtPWorkHandCount > 0 (0 steals, xRefused > 0) and wakes the real parked worker!
 	runtime.GOMAXPROCS(3) // main(1) + X(1) + 1 spare P = 3
@@ -424,6 +481,7 @@ func main() {
 		xStartSpin.Store(round)
 		for xSpinning.Load() < round {
 		}
+		rtAtomicStoreSeq32(&rtPReleaseTurn, 0)
 		hand := rtReleasePFairYield(pW, ppY)
 		yReturned.Store(round)
 		for xDone.Load() < round {
@@ -447,6 +505,54 @@ func main() {
 	}
 	if xRefused.Load() == 0 {
 		panic("uncontended X never contended against active rtPWorkHandCount during rtReleasePFairYield")
+	}
+
+	// 4. 20/20 worker park-abort during active handoff with future timer & 0 runnable Gs:
+	// Arm a 2s future timer, hold the 2nd P, spuriously wake the parked worker
+	// (tok==0) so it transitions waking -> fails top-of-loop acquire -> enters
+	// rtWorkerParkEnterFromWaking, while main publishes handoff, releases the P,
+	// and calls rtWakePForHandoff(mMain). Even when rtWakePForHandoff sees
+	// rtWorkerWaking > 0 (issuing no token), the worker's post-park canSleep
+	// rtPWorkHandWaiters == 0 check aborts sleep and acks mMain in < 500ms!
+	runtime.GOMAXPROCS(2)
+	var timerArmed atomic.Int32
+	go func() {
+		timerArmed.Store(1)
+		time.Sleep(2 * time.Second)
+	}()
+	for timerArmed.Load() == 0 {
+		runtime.Gosched()
+	}
+	for round := 0; round < 20; round++ {
+		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
+		}
+		var ppHold unsafe.Pointer
+		dl4 := osNanotime() + 2_000_000_000
+		for ppHold == nil && osNanotime() < dl4 {
+			ppHold = rtAcquireIdleP(nil)
+		}
+		if ppHold == nil {
+			panic("expected ppHold in worker park-abort handoff test")
+		}
+		// Wake parked worker with tok==0 so it enters waking->park transition!
+		rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+		osFutexWake(&rtWorkerWakeSeq, 1)
+		if !rtPWaitBeginWorkerHandoff(mMain) {
+			releaseRealP(ppHold)
+			panic("begin handoff 4 failed")
+		}
+		releaseRealP(ppHold)
+		if !rtWakePForHandoff(mMain) {
+			rtPWaitEndWorkerHandoff(mMain)
+			panic("rtWakePForHandoff returned false despite live worker in subcase 4")
+		}
+		t0 := osNanotime()
+		rtMWorkHandAckWait(mMain, 5_000_000_000)
+		elapsed := osNanotime() - t0
+		rtPWaitEndWorkerHandoff(mMain)
+		if elapsed > 500_000_000 {
+			panic("worker slept through active handoff instead of aborting park on rtPWorkHandWaiters != 0")
+		}
 	}
 
 	runtime.UnlockOSThread()
